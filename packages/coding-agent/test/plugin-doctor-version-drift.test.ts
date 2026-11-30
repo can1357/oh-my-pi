@@ -1,22 +1,22 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
-import * as os from "node:os";
 import * as path from "node:path";
 import { PluginManager } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/manager";
-import type { PluginRuntimeState } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/types";
+import type { DoctorCheck, PluginRuntimeState } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/types";
 import * as piUtils from "@oh-my-pi/pi-utils";
-import { removeWithRetries } from "@oh-my-pi/pi-utils";
 
 // Regression for #11090: `omp-plugins.lock.json` can diverge from the package
 // version in node_modules. `plugin doctor` must surface the stale copy instead
 // of treating the on-disk manifest alone as proof of health.
 describe("PluginManager.doctor version drift", () => {
+	let tmp: piUtils.TempDir;
 	let tmpRoot: string;
 	let pluginsDir: string;
 	let pluginsNodeModules: string;
 
 	beforeEach(async () => {
-		tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "omp-plugin-drift-"));
+		tmp = piUtils.TempDir.createSync("@omp-plugin-drift-");
+		tmpRoot = tmp.path();
 		pluginsDir = path.join(tmpRoot, "plugins");
 		pluginsNodeModules = path.join(pluginsDir, "node_modules");
 		await fs.mkdir(pluginsNodeModules, { recursive: true });
@@ -31,7 +31,7 @@ describe("PluginManager.doctor version drift", () => {
 
 	afterEach(async () => {
 		vi.restoreAllMocks();
-		await removeWithRetries(tmpRoot);
+		await tmp.remove();
 	});
 
 	async function seed(name: string, diskVersion: string, lockVersion: string): Promise<void> {
@@ -52,104 +52,78 @@ describe("PluginManager.doctor version drift", () => {
 		);
 	}
 
+	const NAME = "@scope/plugin";
+	const check = (checks: DoctorCheck[], suffix = "") => checks.find(c => c.name === `plugin:${NAME}${suffix}`);
+
+	/** Makes `bun install` "reinstall" the plugin with `manifest`, or fail when it is undefined. */
+	function mockInstall(manifest?: Record<string, unknown>) {
+		const install = Bun.spawn([process.execPath, "-e", manifest ? "" : "process.exit(1)"], {
+			stdin: "ignore",
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		if (manifest) {
+			Object.defineProperty(install, "exited", {
+				get: async () => {
+					await Bun.write(path.join(pluginsNodeModules, NAME, "package.json"), JSON.stringify(manifest));
+					return 0;
+				},
+			});
+		}
+		return vi.spyOn(Bun, "spawn").mockReturnValue(install);
+	}
+
 	test("reports an error when the lock version differs from the installed version", async () => {
-		await seed("@scope/plugin", "1.0.2", "1.0.3");
-
-		const checks = await new PluginManager(tmpRoot).doctor();
-		const drift = checks.find(c => c.name === "plugin:@scope/plugin:version");
-
-		expect(drift).toBeDefined();
+		await seed(NAME, "1.0.2", "1.0.3");
+		const drift = check(await new PluginManager(tmpRoot).doctor(), ":version");
 		expect(drift?.status).toBe("error");
 		expect(drift?.message).toContain("v1.0.3");
 		expect(drift?.message).toContain("v1.0.2");
 	});
 
 	test("reconciles version drift by re-extracting only the drifted package", async () => {
-		const name = "@scope/plugin";
-		const expectedVersion = "1.0.3";
-		await seed(name, "1.0.2", expectedVersion);
-		const packagePath = path.join(pluginsNodeModules, name, "package.json");
-		const reinstalled = JSON.stringify({ name, version: expectedVersion, omp: { version: expectedVersion } });
-		const install = Bun.spawn([process.execPath, "-e", ""], { stdin: "ignore", stdout: "pipe", stderr: "pipe" });
-		Object.defineProperty(install, "exited", {
-			get: async () => {
-				await Bun.write(packagePath, reinstalled);
-				return 0;
-			},
-		});
-		const spawnSpy = vi.spyOn(Bun, "spawn").mockReturnValue(install);
-
+		await seed(NAME, "1.0.2", "1.0.3");
+		const spawnSpy = mockInstall({ name: NAME, version: "1.0.3", omp: { version: "1.0.3" } });
 		const checks = await new PluginManager(tmpRoot).doctor({ fix: true });
-
-		// Targeted repair: bare `bun install` (no global `--force` that would
-		// re-extract sibling plugins).
+		// Targeted repair: bare `bun install`, no global `--force` re-extracting sibling plugins.
 		expect(spawnSpy).toHaveBeenCalledWith(
 			[process.execPath, "install"],
 			expect.objectContaining({ cwd: pluginsDir }),
 		);
-		expect(checks.find(c => c.name === `plugin:${name}:version`)).toEqual({
-			name: `plugin:${name}:version`,
+		expect(check(checks, ":version")).toEqual({
+			name: `plugin:${NAME}:version`,
 			status: "ok",
-			message: `Reconciled version drift: node_modules now matches lock v${expectedVersion}`,
+			message: "Reconciled version drift: node_modules now matches lock v1.0.3",
 			fixed: true,
 		});
 		// Rescan: the plugin check reflects the freshly installed version.
-		expect(checks.find(c => c.name === `plugin:${name}`)?.message).toBe(`v${expectedVersion}`);
+		expect(check(checks)).toMatchObject({ message: "v1.0.3" });
 	});
 
 	test("restores the stale package when repair fails", async () => {
-		const name = "@scope/plugin";
-		await seed(name, "1.0.2", "1.0.3");
-		const install = Bun.spawn([process.execPath, "-e", "process.exit(1)"], {
-			stdin: "ignore",
-			stdout: "pipe",
-			stderr: "pipe",
-		});
-		vi.spyOn(Bun, "spawn").mockReturnValue(install);
-
+		await seed(NAME, "1.0.2", "1.0.3");
+		mockInstall();
 		const checks = await new PluginManager(tmpRoot).doctor({ fix: true });
-
-		expect(checks.find(c => c.name === `plugin:${name}:version`)).toMatchObject({
-			status: "error",
-			fixed: false,
-		});
-		expect(await Bun.file(path.join(pluginsNodeModules, name, "package.json")).json()).toMatchObject({
+		expect(check(checks, ":version")).toMatchObject({ status: "error", fixed: false });
+		expect(await Bun.file(path.join(pluginsNodeModules, NAME, "package.json")).json()).toMatchObject({
 			version: "1.0.2",
 		});
 	});
 
 	test("revalidates the repaired plugin so a newly broken manifest surfaces", async () => {
-		const name = "@scope/plugin";
-		const expectedVersion = "1.0.3";
-		await seed(name, "1.0.2", expectedVersion);
-		const packagePath = path.join(pluginsNodeModules, name, "package.json");
-		// The repaired version declares a tools entry that is missing on disk.
-		const reinstalled = JSON.stringify({
-			name,
-			version: expectedVersion,
-			omp: { version: expectedVersion, tools: "./missing.js" },
-		});
-		const install = Bun.spawn([process.execPath, "-e", ""], { stdin: "ignore", stdout: "pipe", stderr: "pipe" });
-		Object.defineProperty(install, "exited", {
-			get: async () => {
-				await Bun.write(packagePath, reinstalled);
-				return 0;
-			},
-		});
-		vi.spyOn(Bun, "spawn").mockReturnValue(install);
-
+		await seed(NAME, "1.0.2", "1.0.3");
+		mockInstall({ name: NAME, version: "1.0.3", omp: { version: "1.0.3", tools: "./missing.js" } });
 		const checks = await new PluginManager(tmpRoot).doctor({ fix: true });
-
-		expect(checks.find(c => c.name === `plugin:${name}:version`)?.fixed).toBe(true);
-		expect(checks.find(c => c.name === `plugin:${name}:tools`)).toEqual({
-			name: `plugin:${name}:tools`,
+		expect(check(checks, ":version")).toMatchObject({ fixed: true });
+		expect(check(checks, ":tools")).toEqual({
+			name: `plugin:${NAME}:tools`,
 			status: "error",
 			message: `Tools entry "./missing.js" not found`,
 		});
 	});
 
 	test("does not report version drift for a config-only local link", async () => {
-		const name = "@scope/plugin";
+		const name = NAME;
 		await seed(name, "1.0.2", "1.0.2");
 		const sourcePath = path.join(tmpRoot, "linked-plugin");
 		await fs.mkdir(sourcePath, { recursive: true });
@@ -166,17 +140,14 @@ describe("PluginManager.doctor version drift", () => {
 		);
 
 		const checks = await new PluginManager(tmpRoot).doctor();
-
-		expect(checks.find(c => c.name === `plugin:${name}`)?.message).toBe("v1.0.3");
-		expect(checks.some(c => c.name === `plugin:${name}:version`)).toBe(false);
+		expect(check(checks)).toMatchObject({ message: "v1.0.3" });
+		expect(check(checks, ":version")).toBeUndefined();
 	});
 
 	test("does not report drift when the lock version matches the installed version", async () => {
-		await seed("@scope/plugin", "1.0.3", "1.0.3");
-
+		await seed(NAME, "1.0.3", "1.0.3");
 		const checks = await new PluginManager(tmpRoot).doctor();
-
-		expect(checks.some(c => c.name === "plugin:@scope/plugin:version")).toBe(false);
+		expect(check(checks, ":version")).toBeUndefined();
 		expect(checks.filter(c => c.status === "error")).toHaveLength(0);
 	});
 });

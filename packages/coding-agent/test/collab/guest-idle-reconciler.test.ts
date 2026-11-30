@@ -1,23 +1,24 @@
 /**
- * Regression: a guest that received `agent_start` over the wire but missed
- * the matching `agent_end` across a reconnect must close its UI state when
- * the next host `state` frame reports the session idle. Without this, the
- * per-session `time_spent` meter and the `Working…` row linger after the host
- * has yielded, so `time_spent` ticks forever and the spinner never stops.
- *
- * The `state`-frame reconciler runs inside `CollabGuestLink.#applyFrame`,
- * which is private — exercising it through the full host/relay/welcome
- * train is heavyweight. The host-idle close logic is therefore extracted
- * as {@link reconcileGuestIdleHostState}; this test drives it directly.
+ * Regression: a guest that missed the host's `agent_end` (or `agent_start`) across a reconnect
+ * must reconcile its time meter and `Working…` row from the next host `state`/welcome snapshot.
+ * The reconcilers are extracted from the private frame handler; this drives them directly.
  */
-import { describe, expect, it, mock } from "bun:test";
+import { expect, it, mock } from "bun:test";
 import {
 	type GuestSnapshotActivityReconcilerCtx,
 	reconcileGuestIdleHostState,
 	reconcileGuestSnapshotHostState,
 } from "@oh-my-pi/pi-coding-agent/collab/guest";
 
-function makeCtx() {
+it.each([
+	// Idle state frame: close the meter and only the turn's row (a compaction or retry row is not the turn's).
+	["idle state", reconcileGuestIdleHostState, false, { end: 1, start: 0, clear: [["turn"]], ensure: 0 }],
+	// Streaming state frame: live turns keep the meter open.
+	["streaming state", reconcileGuestIdleHostState, true, { end: 0, start: 0, clear: [], ensure: 0 }],
+	["idle snapshot", reconcileGuestSnapshotHostState, false, { end: 1, start: 0, clear: [["turn"]], ensure: 0 }],
+	// F4: a guest that missed `agent_start` mid-stream showed no spinner while the host kept working.
+	["streaming snapshot", reconcileGuestSnapshotHostState, true, { end: 0, start: 1, clear: [], ensure: 1 }],
+] as const)("reconciles a guest's activity UI from an %s", (_, reconcile, streaming, expected) => {
 	const markActivityEnd = mock(() => {});
 	const markActivityStart = mock(() => {});
 	const clearWorking = mock((_kind?: string) => true);
@@ -27,50 +28,12 @@ function makeCtx() {
 		clearWorking,
 		ensureWorkingRow,
 	};
-	return {
-		ctx,
-		markActivityEnd,
-		markActivityStart,
-		clearWorking,
-		ensureWorkingRow,
+	reconcile(ctx, streaming);
+	const received: Record<string, unknown> = {
+		end: markActivityEnd.mock.calls.length,
+		start: markActivityStart.mock.calls.length,
+		clear: clearWorking.mock.calls,
+		ensure: ensureWorkingRow.mock.calls.length,
 	};
-}
-
-describe("reconcileGuestIdleHostState", () => {
-	it("closes the active-time window and takes down the turn's working row when the host reports idle", () => {
-		const { ctx, markActivityEnd, clearWorking } = makeCtx();
-		reconcileGuestIdleHostState(ctx, false);
-		expect(markActivityEnd).toHaveBeenCalledTimes(1);
-		expect(clearWorking).toHaveBeenCalledTimes(1);
-		// Only the turn's row: a compaction or retry row the guest shows is not the turn's.
-		expect(clearWorking.mock.calls[0]).toEqual(["turn"]);
-	});
-
-	it("is a no-op while the host is still streaming so live turns keep the meter open", () => {
-		const { ctx, markActivityEnd, clearWorking } = makeCtx();
-		reconcileGuestIdleHostState(ctx, true);
-		expect(markActivityEnd).not.toHaveBeenCalled();
-		expect(clearWorking).not.toHaveBeenCalled();
-	});
-});
-
-describe("reconcileGuestSnapshotHostState", () => {
-	it("stops the active meter when an idle welcome snapshot finalizes after reconnect", () => {
-		const { ctx, markActivityEnd, ensureWorkingRow } = makeCtx();
-		reconcileGuestSnapshotHostState(ctx, false);
-		expect(markActivityEnd).toHaveBeenCalledTimes(1);
-		expect(ensureWorkingRow).not.toHaveBeenCalled();
-	});
-
-	it("shows the working row for a streaming snapshot", () => {
-		// Regression (F4): a guest that missed the earlier `agent_start` — most
-		// often a reconnect dropped it mid-stream — showed no spinner while the
-		// host kept working. `ensureWorkingRow` leaves a compaction or retry row
-		// that holds the status row in place.
-		const { ctx, markActivityStart, ensureWorkingRow, clearWorking } = makeCtx();
-		reconcileGuestSnapshotHostState(ctx, true);
-		expect(markActivityStart).toHaveBeenCalledTimes(1);
-		expect(ensureWorkingRow).toHaveBeenCalledTimes(1);
-		expect(clearWorking).not.toHaveBeenCalled();
-	});
+	expect(received).toEqual(expected);
 });

@@ -1,26 +1,18 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, ToolCall, Usage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ToolCall } from "@oh-my-pi/pi-ai";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
 import type { ToolActivityMode } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { activityClock } from "../../../src/ui/overlays/pickers/agent-hub-model";
-import { initTheme } from "../../../src/ui/theme/service";
 import { contextDisplay, createInteractiveModeContext, renderTranscript } from "../../helpers/interactive-mode-context";
 import { nativeShell } from "../../helpers/native-shell";
-
-const usage: Usage = {
-	input: 0,
-	output: 0,
-	cacheRead: 0,
-	cacheWrite: 0,
-	totalTokens: 0,
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-};
+import { useTruecolorTheme } from "../../helpers/tcodingagen30-composer";
+import { assistantMessage } from "../../helpers/ucodingagen12";
 
 const LIST_OUTPUT = "LIST-OUTPUT-MARKER";
 const FILE_CONTENT = "FILE-CONTENT-MARKER";
@@ -41,18 +33,8 @@ const testCall: ToolCall = {
 	arguments: { command: "bun test", i: "Running tests" },
 };
 
-function assistant(content: AssistantMessage["content"], timestamp = 1): AssistantMessage {
-	return {
-		role: "assistant",
-		content,
-		api: "anthropic-messages",
-		provider: "anthropic",
-		model: "claude-sonnet",
-		usage,
-		stopReason: "toolUse",
-		timestamp,
-	};
-}
+const assistant = (content: AssistantMessage["content"], timestamp = 1) =>
+	assistantMessage(content, { model: "claude-sonnet", stopReason: "toolUse", timestamp });
 
 function context(toolActivity: ToolActivityMode): InteractiveModeContext {
 	const ctx = createInteractiveModeContext({ settings: Settings.isolated() });
@@ -79,6 +61,26 @@ async function start(controller: EventController, call: ToolCall): Promise<void>
 	});
 }
 
+/** A concise-mode context whose controller has streamed one assistant message calling `calls`. */
+async function streamed(...calls: ToolCall[]) {
+	const ctx = context("concise");
+	const controller = new EventController(ctx);
+	const message = assistant(calls);
+	await send(controller, { type: "message_start", message: assistant([]) });
+	await send(controller, {
+		type: "message_update",
+		message,
+		assistantMessageEvent: {
+			type: "toolcall_end",
+			contentIndex: calls.length - 1,
+			toolCall: calls.at(-1),
+			partial: message,
+		},
+	});
+	await send(controller, { type: "message_end", message });
+	return { ctx, controller };
+}
+
 async function end(controller: EventController, call: ToolCall, output: string, isError = false): Promise<void> {
 	await send(controller, {
 		type: "tool_execution_end",
@@ -89,13 +91,8 @@ async function end(controller: EventController, call: ToolCall, output: string, 
 	});
 }
 
-const restoreTheme = currentTheme();
-
-beforeAll(() => {
-	initTheme();
-});
-
-afterAll(() => setCurrentTheme(restoreTheme));
+// Glyphs follow the test terminal's emoji support, not the host terminal's.
+useTruecolorTheme();
 
 beforeEach(async () => {
 	resetSettingsForTest();
@@ -108,16 +105,7 @@ afterEach(() => {
 
 describe("concise tool activity", () => {
 	it("draws a live turn as one status row per call: running, done and failed, without arguments or output", async () => {
-		const ctx = context("concise");
-		const controller = new EventController(ctx);
-		const message = assistant([listCall, readCall, testCall]);
-		await send(controller, { type: "message_start", message: assistant([]) });
-		await send(controller, {
-			type: "message_update",
-			message,
-			assistantMessageEvent: { type: "toolcall_end", contentIndex: 2, toolCall: testCall, partial: message },
-		});
-		await send(controller, { type: "message_end", message });
+		const { ctx, controller } = await streamed(listCall, readCall, testCall);
 
 		await start(controller, listCall);
 		const running = rowsWith(ctx, "Listing files");
@@ -144,12 +132,7 @@ describe("concise tool activity", () => {
 	});
 
 	it("opens every call's full card with Ctrl+O and folds back to rows", async () => {
-		const ctx = context("concise");
-		const controller = new EventController(ctx);
-		const message = assistant([listCall]);
-		await send(controller, { type: "message_start", message: assistant([]) });
-		await send(controller, { type: "message_update", message });
-		await send(controller, { type: "message_end", message });
+		const { ctx, controller } = await streamed(listCall);
 		await start(controller, listCall);
 		await end(controller, listCall, LIST_OUTPUT);
 		expect(text(ctx)).not.toContain(LIST_OUTPUT);
@@ -165,25 +148,19 @@ describe("concise tool activity", () => {
 
 	it("draws a rebuilt transcript by the current mode, clocked by the recorded call times", async () => {
 		const at = Date.UTC(2026, 10, 3, 14, 2, 11);
+		const result = (call: ToolCall, output: string, timestamp: number): AgentMessage => ({
+			role: "toolResult",
+			toolCallId: call.id,
+			toolName: call.name,
+			content: [{ type: "text", text: output }],
+			isError: false,
+			timestamp,
+		});
 		const messages: AgentMessage[] = [
 			assistant([listCall], at),
-			{
-				role: "toolResult",
-				toolCallId: listCall.id,
-				toolName: "bash",
-				content: [{ type: "text", text: LIST_OUTPUT }],
-				isError: false,
-				timestamp: at + 5,
-			},
+			result(listCall, LIST_OUTPUT, at + 5),
 			assistant([readCall], at + 60_000),
-			{
-				role: "toolResult",
-				toolCallId: readCall.id,
-				toolName: "read",
-				content: [{ type: "text", text: FILE_CONTENT }],
-				isError: false,
-				timestamp: at + 60_005,
-			},
+			result(readCall, FILE_CONTENT, at + 60_005),
 		];
 		const render = (mode: ToolActivityMode) => {
 			const ctx = context(mode);
@@ -221,13 +198,8 @@ describe("concise tool activity", () => {
 	});
 
 	it("sends Tern a folded inline row that unfolds into the full card", async () => {
-		const ctx = context("concise");
-		const controller = new EventController(ctx);
+		const { ctx, controller } = await streamed(testCall);
 		await using ui = await nativeShell(ctx.shell);
-		const message = assistant([testCall]);
-		await send(controller, { type: "message_start", message: assistant([]) });
-		await send(controller, { type: "message_update", message });
-		await send(controller, { type: "message_end", message });
 		await start(controller, testCall);
 		expect(ui.node("tool").p).toMatchObject({ status: "running", frame: "inline", collapsed: true });
 

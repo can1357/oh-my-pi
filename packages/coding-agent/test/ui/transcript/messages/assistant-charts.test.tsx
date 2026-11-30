@@ -21,6 +21,7 @@ import {
 import { Transcript } from "../../../../src/ui/shell/transcript";
 import * as figure from "../../../../src/ui/transcript/figures/svg";
 import { AssistantMessageBlock } from "../../../../src/ui/transcript/messages/assistant-message";
+import { createAssistantMessage } from "../../../helpers/agent-session-setup";
 import { nativeShell } from "../../../helpers/native-shell";
 import { KITTY } from "../figures/harness";
 import "../../../../src/ui/styles/messages";
@@ -28,26 +29,6 @@ import "../../../../src/ui/styles/messages";
 const TABLE =
 	"| Model | Latency (ms) |\n| --- | --- |\n| alpha | 120 |\n| beta | 340 |\n| gamma | 95 |\n| delta | 610 |\n| epsilon | 220 |\n";
 const REPLY = `Latencies:\n\n${TABLE}\nDelta is the slowest.\n\n\`\`\`ts\nif (x) {\n\treturn 1;\n}\n\`\`\``;
-
-function reply(text: string): AssistantMessage {
-	return {
-		role: "assistant",
-		content: [{ type: "text", text }],
-		usage: {
-			input: 1,
-			output: 1,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 2,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
-		stopReason: "stop",
-		provider: "p",
-		model: "m",
-		api: "x",
-		timestamp: 1,
-	} as AssistantMessage;
-}
 
 /** A reference before the charted table whose definition comes after it. */
 const REFERENCED = `See [details][d].\n\n${TABLE}\nMore.\n\n[d]: https://example.com/x\n`;
@@ -79,7 +60,7 @@ describe("table charts", () => {
 describe("a reply's table charts in Tern", () => {
 	async function show(text: string, options: { tableCharts: boolean; transient?: boolean }) {
 		const ui = await nativeShell();
-		const message = signal<AssistantMessage | undefined>(reply(text));
+		const message = signal<AssistantMessage | undefined>(createAssistantMessage(text));
 		ui.shell.transcript.append(() => (
 			<AssistantMessageBlock
 				model={{
@@ -150,7 +131,14 @@ function terminalReply(
 	const figureCell = signal<typeof figure.DEFAULT_FIGURE_CELL | undefined>(figure.DEFAULT_FIGURE_CELL);
 	const block = transcript.append(() => (
 		<AssistantMessageBlock
-			model={{ message: reply(text), finalized, transient: live, tableCharts: true, figureCell, figureRows }}
+			model={{
+				message: createAssistantMessage(text),
+				finalized,
+				transient: live,
+				tableCharts: true,
+				figureCell,
+				figureRows,
+			}}
 		/>
 	));
 	return { block, finalized, figureCell, images, paint: () => paintNode(env, block.node, 80), transcript };

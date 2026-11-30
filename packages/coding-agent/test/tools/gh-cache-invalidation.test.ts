@@ -20,65 +20,23 @@ import {
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 
 const REPO = "owner/example";
+type Kind = "issue" | "pr" | "mr" | "mr-diff";
+/** A cache row: `[kind, number, repo]`. */
+type Row = [Kind, number, string?];
 
-function issuePayload(number: number) {
-	return {
-		number,
-		title: `Issue #${number}`,
-		state: "OPEN",
-		author: { login: "octocat" },
-		body: "body",
-		createdAt: "2026-04-01T09:00:00Z",
-		updatedAt: "2026-04-01T10:00:00Z",
-		url: `https://github.com/${REPO}/issues/${number}`,
-		labels: [],
-		comments: [],
-	};
-}
-
-function prPayload(number: number) {
-	return {
-		number,
-		title: `PR #${number}`,
-		state: "OPEN",
-		isDraft: false,
-		baseRefName: "main",
-		headRefName: "feature/x",
-		author: { login: "octocat" },
-		body: "body",
-		createdAt: "2026-04-01T09:00:00Z",
-		updatedAt: "2026-04-01T10:00:00Z",
-		url: `https://github.com/${REPO}/pull/${number}`,
-		labels: [],
-		files: [],
-		reviews: [],
-		comments: [],
-	};
-}
-
-function seedIssue(number: number, repo = REPO): void {
+function seed([kind, number, repo = REPO]: Row): void {
 	putCached({
 		repo,
-		kind: "issue",
+		kind,
 		number,
-		includeComments: true,
-		payload: issuePayload(number),
-		rendered: `issue-${repo}-${number}`,
+		includeComments: kind !== "mr-diff",
+		payload: { number },
+		rendered: `${kind}-${repo}-${number}`,
 		fetchedAt: 1_000,
 	});
 }
 
-function seedPr(number: number, repo = REPO): void {
-	putCached({
-		repo,
-		kind: "pr",
-		number,
-		includeComments: true,
-		payload: prPayload(number),
-		rendered: `pr-${repo}-${number}`,
-		fetchedAt: 1_000,
-	});
-}
+const cached = ([kind, number, repo = REPO]: Row) => getCached(repo, kind, number, kind !== "mr-diff");
 
 let originalEnv: string | undefined;
 
@@ -94,154 +52,112 @@ beforeEach(() => {
 
 afterAll(() => {
 	resetCacheForTests();
-	if (originalEnv === undefined) {
-		delete process.env.OMP_GITHUB_CACHE_DB;
-	} else {
-		process.env.OMP_GITHUB_CACHE_DB = originalEnv;
-	}
+	if (originalEnv === undefined) delete process.env.OMP_GITHUB_CACHE_DB;
+	else process.env.OMP_GITHUB_CACHE_DB = originalEnv;
 });
 
+const GL_PROJECT = "gitlab.example.com/acme/api";
+const mr = (iid: number): Row[] => [
+	["mr", iid, GL_PROJECT],
+	["mr-diff", iid, GL_PROJECT],
+];
+
 describe("invalidateGithubCacheForBashCommand", () => {
-	it("drops cache for `gh pr merge <num>` with extra flags", () => {
-		seedPr(7);
-		invalidateGithubCacheForBashCommand("gh pr merge 7 --squash --delete-branch");
-		expect(getCached(REPO, "pr", 7, true)).toBeNull();
-	});
-
-	it("drops the bare row for a mixed-case github.com URL", () => {
-		seedPr(6, "other/repo");
-		invalidateGithubCacheForBashCommand("gh pr close https://GitHub.com/other/repo/pull/6");
-		expect(getCached("other/repo", "pr", 6, true)).toBeNull();
-	});
-
-	it("drops the host-qualified row for an enterprise PR URL", () => {
-		seedPr(5, "ghe.example.com/other/repo");
-		seedPr(5, "other/repo");
-		invalidateGithubCacheForBashCommand("gh pr close https://ghe.example.com/other/repo/pull/5");
-		expect(getCached("ghe.example.com/other/repo", "pr", 5, true)).toBeNull();
-		// Same slug on github.com is a different repository and keeps its row.
-		expect(getCached("other/repo", "pr", 5, true)?.rendered).toBe("pr-other/repo-5");
-	});
-
-	it("drops cache for combined `--repo=<owner/repo>` form", () => {
-		seedIssue(11, "fourth/repo");
-		invalidateGithubCacheForBashCommand("gh issue close 11 --repo=fourth/repo");
-		expect(getCached("fourth/repo", "issue", 11, true)).toBeNull();
-	});
-
-	it("leaves the cache alone for read-only `gh issue view`", () => {
-		seedIssue(5);
-		invalidateGithubCacheForBashCommand("gh issue view 5");
-		expect(getCached(REPO, "issue", 5, true)?.rendered).toBe(`issue-${REPO}-5`);
-	});
-
-	it("invalidates the relevant issue when the command is chained after another", () => {
-		seedIssue(1);
-		invalidateGithubCacheForBashCommand("git add -A && gh issue close 1");
-		expect(getCached(REPO, "issue", 1, true)).toBeNull();
-	});
-
-	it("handles quoted issue URL", () => {
-		seedIssue(33, "quoted/repo");
-		invalidateGithubCacheForBashCommand("gh issue close 'https://github.com/quoted/repo/issues/33'");
-		expect(getCached("quoted/repo", "issue", 33, true)).toBeNull();
-	});
-
-	it("invalidates across all repos when only a bare number is supplied", () => {
-		seedIssue(50, "a/one");
-		seedIssue(50, "b/two");
-		invalidateGithubCacheForBashCommand("gh issue close 50");
-		expect(getCached("a/one", "issue", 50, true)).toBeNull();
-		expect(getCached("b/two", "issue", 50, true)).toBeNull();
-	});
-
-	it("invalidates only the matching repo when --repo is supplied", () => {
-		seedIssue(60, "a/one");
-		seedIssue(60, "b/two");
-		invalidateGithubCacheForBashCommand("gh issue close 60 --repo a/one");
-		expect(getCached("a/one", "issue", 60, true)).toBeNull();
-		expect(getCached("b/two", "issue", 60, true)?.rendered).toBe("issue-b/two-60");
-	});
-
-	it("skips value-taking flag arguments so the positional number wins", () => {
-		seedPr(14);
-		seedPr(3);
-		invalidateGithubCacheForBashCommand("gh pr edit --milestone 3 14");
-		expect(getCached(REPO, "pr", 14, true)).toBeNull();
-		expect(getCached(REPO, "pr", 3, true)?.rendered).toBe(`pr-${REPO}-3`);
-	});
-
-	it("skips relationship flag values before the positional issue number", () => {
-		seedIssue(23);
-		seedIssue(100);
-		invalidateGithubCacheForBashCommand("gh issue edit --parent 100 23");
-		expect(getCached(REPO, "issue", 23, true)).toBeNull();
-		expect(getCached(REPO, "issue", 100, true)?.rendered).toBe(`issue-${REPO}-100`);
-	});
-
-	it("drops cache for every positional issue number", () => {
-		seedIssue(23);
-		seedIssue(34);
-		invalidateGithubCacheForBashCommand("gh issue edit 23 34 --add-label bug");
-		expect(getCached(REPO, "issue", 23, true)).toBeNull();
-		expect(getCached(REPO, "issue", 34, true)).toBeNull();
-	});
-
-	it("falls back to repo-wide invalidation for current-branch `gh pr merge`", () => {
-		seedPr(7);
-		invalidateGithubCacheForBashCommand("gh pr merge --squash --delete-branch");
-		expect(getCached(REPO, "pr", 7, true)).toBeNull();
-	});
-
-	it("scopes the no-positional fallback to --repo when provided", () => {
-		seedPr(7, "a/one");
-		seedPr(8, "b/two");
-		invalidateGithubCacheForBashCommand("gh pr close --repo a/one");
-		expect(getCached("a/one", "pr", 7, true)).toBeNull();
-		expect(getCached("b/two", "pr", 8, true)?.rendered).toBe("pr-b/two-8");
+	it.each<{ name: string; command: string; drop: Row[]; keep?: Row[] }>([
+		{
+			name: "`gh pr merge <num>` with extra flags",
+			command: "gh pr merge 7 --squash --delete-branch",
+			drop: [["pr", 7]],
+		},
+		{
+			name: "the bare row for a mixed-case github.com URL",
+			command: "gh pr close https://GitHub.com/other/repo/pull/6",
+			drop: [["pr", 6, "other/repo"]],
+		},
+		{
+			// Same slug on github.com is a different repository and keeps its row.
+			name: "the host-qualified row for an enterprise PR URL",
+			command: "gh pr close https://ghe.example.com/other/repo/pull/5",
+			drop: [["pr", 5, "ghe.example.com/other/repo"]],
+			keep: [["pr", 5, "other/repo"]],
+		},
+		{
+			name: "combined `--repo=<owner/repo>` form",
+			command: "gh issue close 11 --repo=fourth/repo",
+			drop: [["issue", 11, "fourth/repo"]],
+		},
+		{ name: "nothing for read-only `gh issue view`", command: "gh issue view 5", drop: [], keep: [["issue", 5]] },
+		{ name: "a command chained after another", command: "git add -A && gh issue close 1", drop: [["issue", 1]] },
+		{
+			name: "a quoted issue URL",
+			command: "gh issue close 'https://github.com/quoted/repo/issues/33'",
+			drop: [["issue", 33, "quoted/repo"]],
+		},
+		{
+			name: "every repo when only a bare number is supplied",
+			command: "gh issue close 50",
+			drop: [
+				["issue", 50, "a/one"],
+				["issue", 50, "b/two"],
+			],
+		},
+		{
+			name: "only the matching repo when --repo is supplied",
+			command: "gh issue close 60 --repo a/one",
+			drop: [["issue", 60, "a/one"]],
+			keep: [["issue", 60, "b/two"]],
+		},
+		{
+			name: "the positional number, skipping value-taking flag arguments",
+			command: "gh pr edit --milestone 3 14",
+			drop: [["pr", 14]],
+			keep: [["pr", 3]],
+		},
+		{
+			name: "the positional issue, skipping relationship flag values",
+			command: "gh issue edit --parent 100 23",
+			drop: [["issue", 23]],
+			keep: [["issue", 100]],
+		},
+		{
+			name: "every positional issue number",
+			command: "gh issue edit 23 34 --add-label bug",
+			drop: [
+				["issue", 23],
+				["issue", 34],
+			],
+		},
+		{
+			name: "the repo for current-branch `gh pr merge`",
+			command: "gh pr merge --squash --delete-branch",
+			drop: [["pr", 7]],
+		},
+		{
+			name: "only the --repo for the no-positional fallback",
+			command: "gh pr close --repo a/one",
+			drop: [["pr", 7, "a/one"]],
+			keep: [["pr", 8, "b/two"]],
+		},
+		{ name: "mr/mr-diff rows for glab mr update", command: "glab mr update 7 --ready", drop: mr(7) },
+		{
+			name: "mr/mr-diff rows for glab mr note by URL",
+			command: "glab mr note -m 'LGTM' https://gitlab.example.com/acme/api/-/merge_requests/8",
+			drop: mr(8),
+		},
+		{
+			name: "mr/mr-diff rows for glab mr merge -R",
+			command: "glab mr merge 9 -R https://gitlab.example.com/acme/api",
+			drop: mr(9),
+		},
+	])("drops $name", ({ command, drop, keep = [] }) => {
+		for (const row of [...drop, ...keep]) seed(row);
+		invalidateGithubCacheForBashCommand(command);
+		for (const row of drop) expect(cached(row)).toBeNull();
+		for (const row of keep) expect(cached(row)?.rendered).toBe(`${row[0]}-${row[2] ?? REPO}-${row[1]}`);
 	});
 });
 
 describe("GitLab bash invalidation", () => {
-	const GL_PROJECT = "gitlab.example.com/acme/api";
-
-	function seedMr(iid: number, project = GL_PROJECT): void {
-		putCached({
-			repo: project,
-			kind: "mr",
-			number: iid,
-			includeComments: true,
-			payload: { state: "opened", mr: { iid } },
-			rendered: `mr-${project}-${iid}`,
-			fetchedAt: 1_000,
-		});
-		putCached({
-			repo: project,
-			kind: "mr-diff",
-			number: iid,
-			includeComments: false,
-			payload: { unified: "", files: [] },
-			rendered: `mr-diff-${project}-${iid}`,
-			fetchedAt: 1_000,
-		});
-	}
-
-	it("drops mr/mr-diff rows for glab mr update, note, and merge commands", () => {
-		seedMr(7);
-		invalidateGithubCacheForBashCommand("glab mr update 7 --ready");
-		expect(getCached(GL_PROJECT, "mr", 7, true)).toBeNull();
-
-		seedMr(8);
-		invalidateGithubCacheForBashCommand(
-			"glab mr note -m 'LGTM' https://gitlab.example.com/acme/api/-/merge_requests/8",
-		);
-		expect(getCached(GL_PROJECT, "mr", 8, true)).toBeNull();
-
-		seedMr(9);
-		invalidateGithubCacheForBashCommand("glab mr merge 9 -R https://gitlab.example.com/acme/api");
-		expect(getCached(GL_PROJECT, "mr", 9, true)).toBeNull();
-	});
-
 	it("drops mr/mr-diff rows after git push to a GitLab remote", async () => {
 		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "gl-push-inv-"));
 		try {
@@ -251,10 +167,9 @@ describe("GitLab bash invalidation", () => {
 				stdout: "pipe",
 				stderr: "pipe",
 			});
-			seedMr(14);
+			for (const row of mr(14)) seed(row);
 			await invalidateGithubCacheForBashResult("git push origin HEAD", dir, { exitCode: 0 });
-			expect(getCached(GL_PROJECT, "mr", 14, true)).toBeNull();
-			expect(getCached(GL_PROJECT, "mr-diff", 14, false)).toBeNull();
+			for (const row of mr(14)) expect(cached(row)).toBeNull();
 		} finally {
 			await removeWithRetries(dir);
 		}

@@ -24,7 +24,8 @@ import {
 	listStamp,
 	topicLabel,
 } from "../../overlays/panels/btw-history-panel-model";
-import { bindingGlyph, findNode, keyGlyph, roleOf, selectNavGlyphs, termOf } from "./common";
+import { bindingGlyph, keyGlyph, roleOf, selectNavGlyphs, termOf } from "./common";
+import { findNode } from "../../node-tree";
 
 const SPLIT_AT = 96;
 const LIST_RATIO = 0.42;

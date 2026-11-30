@@ -3,9 +3,8 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { TERMINAL_STATES } from "../cli/ps-model";
 import { formatDuration } from "@oh-my-pi/pi-utils";
-import { replaceTabs } from "../utils/text-width";
 import { ToolError } from "../tools/tool-errors";
-import { logger, sanitizeText } from "@oh-my-pi/pi-utils";
+import { logger } from "@oh-my-pi/pi-utils";
 import { compileNotifyPattern } from "../async/notify";
 import { canonicalProjectDir, DaemonTimeoutError, daemonClient } from "../daemon/client";
 import { daemonDir, unitLogDir } from "../daemon/paths";
@@ -294,7 +293,7 @@ async function readServiceLogs(
 	return result;
 }
 
-/** Read a bounded text tail for shell pipelines, without replaying PTY control sequences. */
+/** A service's last `lines` output lines in plain text for shell pipelines (`o2ctl services logs`), redraws resolved. */
 export async function serviceLogTail(
 	session: ToolSession,
 	name: string,
@@ -310,10 +309,9 @@ export async function serviceLogsWithRows(
 	signal?: AbortSignal,
 ): Promise<{ text: string; terminalRows?: string[] }> {
 	const result = await readServiceLogs(session, name, 1_000, signal);
-	const rows = result.terminalOutput ? result.terminalOutput.split("\n") : undefined;
 	return {
-		text: replaceTabs(sanitizeText(rows?.join("\n") ?? result.text)),
-		...(rows ? { terminalRows: rows } : {}),
+		text: result.text.replace(/\n$/, ""),
+		...(result.terminalOutput ? { terminalRows: result.terminalOutput.split("\n") } : {}),
 	};
 }
 

@@ -8,12 +8,43 @@
  * element styled `white-space: pre*` (a code editor's copy, Tern's composer) its exact text.
  * HTML that is all preformatted and carries no image (code copied from an editor, a lone
  * code block) is pasted as that text alone, as its plain text would be.
+ *
+ * Rich copies write that same shape ({@link htmlWithImages}): a sent prompt copied with its
+ * images pastes back as its text with the images attached where their markers stood.
  */
 import type { ImageContent } from "@oh-my-pi/pi-ai";
+import { escapeXmlAttribute, escapeXmlText } from "@oh-my-pi/pi-utils";
 import TurndownService, { gfm, parseHtmlFragment, type TurndownNode } from "@oh-my-pi/pi-utils/turndown";
+import { visionMarkerRanges } from "../modes/view-model/prompt/composer-attachments";
 
 /** One piece of a rich paste, in order: Markdown text or an image to attach. */
 export type HtmlPastePart = string | ImageContent;
+
+/** Image types an HTML `data:` URL carries to the apps that paste it. */
+const HTML_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
+
+/**
+ * `text` as HTML a rich paste reads back ({@link htmlToPaste}): its exact text (`pre-wrap`, line
+ * breaks as `<br>`) with each `[Image #N…]` marker naming one of `images` (positional: `#1` is
+ * `images[0]`) replaced by that image as a `data:` URL, the marker its `alt`. Undefined when no
+ * marker names an image HTML can carry: the text alone is the whole copy.
+ */
+export function htmlWithImages(text: string, images: readonly ImageContent[]): string | undefined {
+	const markers = visionMarkerRanges(text, images.length).filter(
+		marker => marker.kind === "image" && HTML_IMAGE_TYPES.has(images[marker.n - 1]!.mimeType),
+	);
+	if (markers.length === 0) return undefined;
+	let out = '<div style="white-space: pre-wrap">';
+	let at = 0;
+	for (const marker of markers) {
+		const image = images[marker.n - 1]!;
+		const before = escapeXmlText(text.slice(at, marker.from)).replaceAll("\n", "<br>");
+		const alt = escapeXmlAttribute(text.slice(marker.from, marker.to));
+		out += `${before}<img src="data:${image.mimeType};base64,${image.data}" alt="${alt}">`;
+		at = marker.to;
+	}
+	return `${out}${escapeXmlText(text.slice(at)).replaceAll("\n", "<br>")}</div>`;
+}
 
 /** Stands in for an image while the Markdown is built; split on afterwards. */
 const IMAGE_SLOT = "\uE000";

@@ -164,15 +164,21 @@ async function streamPreview(
 	return final.promise;
 }
 
+const patch = (...lines: string[]) => ["*** Begin Patch", ...lines, "*** End Patch"].join("\n");
+const header = (output: string) => output.split("\n")[0]!;
+
 describe("edit on a remote handler-written URL", () => {
+	const dirs: TempDir[] = [];
 	afterEach(() => {
 		// A timed-out fake-timer test never reaches its own `finally`.
 		vi.useRealTimers();
 		InternalUrlRouter.instance().unregister("remotetest");
+		for (const dir of dirs.splice(0)) dir.removeSync();
 	});
 
 	function setup(shared?: Remote) {
 		const dir = TempDir.createSync("@omp-edit-remote-");
+		dirs.push(dir);
 		const remote: Remote = shared ?? { files: new Map(), io: [] };
 		if (!shared) registerRemote(remote);
 		const session = {
@@ -187,55 +193,70 @@ describe("edit on a remote handler-written URL", () => {
 		const edit = (mode: EditMode) => new EditTool(session, mode);
 		// Mirrors outlive a test, so every test names its own remote files.
 		const unique = crypto.randomUUID();
-		return { dir, remote, read, edit, unique };
+		const local = path.join(dir.path(), "local.txt");
+		return { dir, remote, read, edit, unique, local };
 	}
 
-	it("previews against the read's mirror and contacts the host only once the edit runs", async () => {
-		const { dir, remote, read, edit, unique } = setup();
-		using _dir = dir;
-		remote.files.set(`/tmp/${unique}.py`, "def f():\n    return 1\n");
-		const header = (await read(`remotetest://host/tmp/${unique}.py`)).split("\n")[0];
-		expect(header).toMatch(new RegExp(`^\\[remotetest://host/tmp/${unique}\\.py#[0-9A-F]{4}\\]$`));
-		remote.io.length = 0;
+	it.each([
+		{
+			label: "the read's own spelling",
+			file: (u: string) => `/tmp/${u}.py`,
+			readPath: "host/tmp",
+			editPath: "host/tmp",
+			headerPath: "host/tmp",
+		},
+		// The read canonicalizes `~`; the canonical header's tag is honored under the `~` spelling too.
+		{
+			label: "a HOME-relative spelling",
+			file: (u: string) => `${HOME}/${u}.py`,
+			readPath: "host/~",
+			editPath: "host/~",
+			headerPath: `host${HOME}`,
+		},
+		{
+			label: "an authority differing only in case",
+			file: (u: string) => `/tmp/${u}.py`,
+			readPath: "HOST/tmp",
+			editPath: "host/tmp",
+			headerPath: "HOST/tmp",
+		},
+	])(
+		"previews against the read's mirror under $label and contacts the host only once the edit runs",
+		async ({ file, readPath, editPath, headerPath }) => {
+			const { remote, read, edit, unique } = setup();
+			remote.files.set(file(unique), "def f():\n    return 1\n");
+			const readHeader = header(await read(`remotetest://${readPath}/${unique}.py`));
+			const tag = /#([0-9A-F]{4})\]$/.exec(readHeader)?.[1];
+			expect(readHeader).toBe(`[remotetest://${headerPath}/${unique}.py#${tag}]`);
+			remote.io.length = 0;
 
-		const tool = edit("hashline");
-		const args = { input: `${header}\nPUT 2.=2:\n+    return 2\n` };
-		const [preview] = await streamPreview(tool, "remote-preview", args);
-		expect(preview?.diff).toContain("return 2");
-		expect(remote.io).toEqual([]);
+			const tool = edit("hashline");
+			const args = { input: `[remotetest://${editPath}/${unique}.py#${tag}]\nPUT 2.=2:\n+    return 2\n` };
+			const [preview] = await streamPreview(tool, "remote-preview", args);
+			expect(preview?.diff).toContain("return 2");
+			expect(remote.io).toEqual([]);
 
-		const result = await tool.execute("remote-preview", args);
-		expect(result.isError).not.toBe(true);
-		expect(remote.files.get(`/tmp/${unique}.py`)).toBe("def f():\n    return 2\n");
-		expect(remote.io).toEqual([
-			`fetch remotetest://host/tmp/${unique}.py`,
-			`update remotetest://host/tmp/${unique}.py`,
-		]);
-	});
+			const result = await tool.execute("remote-preview", args);
+			expect(result.isError).not.toBe(true);
+			expect(remote.files.get(file(unique))).toBe("def f():\n    return 2\n");
+			const canonical = `remotetest://host${file(unique)}`;
+			expect(remote.io).toEqual([`fetch ${canonical}`, `update ${canonical}`]);
+		},
+	);
 
 	it("defers only the preview of a remote file it has no mirror for, then applies the whole batch", async () => {
-		const { dir, remote, read, edit, unique } = setup();
-		using _dir = dir;
-		const local = path.join(dir.path(), "local.txt");
+		const { remote, read, edit, unique, local } = setup();
 		await Bun.write(local, "one\n");
 		remote.files.set(`${HOME}/${unique}.py`, "def f():\n    return 1\n");
 		// Read by its absolute path, the file is edited by its HOME-relative spelling, which
 		// names no mirror until the edit asks the host for HOME.
 		const remoteTag = /#([0-9A-F]{4})\]/.exec(await read(`remotetest://host${HOME}/${unique}.py`))?.[1];
-		const localHeader = (await read(local)).split("\n")[0];
+		const localHeader = header(await read(local));
 		remote.io.length = 0;
 
 		const tool = edit("hashline");
 		const args = {
-			input: [
-				`[remotetest://host/~/${unique}.py#${remoteTag}]`,
-				"PUT 2.=2:",
-				"+    return 2",
-				localHeader,
-				"PUT 1.=1:",
-				"+two",
-				"",
-			].join("\n"),
+			input: `[remotetest://host/~/${unique}.py#${remoteTag}]\nPUT 2.=2:\n+    return 2\n${localHeader}\nPUT 1.=1:\n+two\n`,
 		};
 		const previews = await streamPreview(tool, "mixed", args);
 		expect(remote.io).toEqual([]);
@@ -243,13 +264,11 @@ describe("edit on a remote handler-written URL", () => {
 		// count it as a failed preview; the local file's preview renders.
 		expect(previews).toHaveLength(2);
 		const deferred = previews.find(file => file.path?.includes(`/~/${unique}.py`));
-		expect(deferred?.notice).toBe(DEFERRED);
-		expect(deferred?.error).toBeUndefined();
+		expect([deferred?.notice, deferred?.error]).toEqual([DEFERRED, undefined]);
 		expect(previews.find(file => file.diff !== undefined)?.diff).toContain("two");
 		expect(streamingAborts(previews)).toBe(0);
 
-		const result = await tool.execute("mixed", args);
-		expect(result.isError).not.toBe(true);
+		expect((await tool.execute("mixed", args)).isError).not.toBe(true);
 		expect(remote.files.get(`${HOME}/${unique}.py`)).toBe("def f():\n    return 2\n");
 		expect(await Bun.file(local).text()).toBe("two\n");
 	});
@@ -257,14 +276,11 @@ describe("edit on a remote handler-written URL", () => {
 	it.each(["json", "custom"] as const)(
 		"renders the local sections of an atomic apply_patch batch whose remote file has no mirror (%s wire)",
 		async wire => {
-			const { dir, remote, edit, unique } = setup();
-			using _dir = dir;
-			const local = path.join(dir.path(), "local.txt");
+			const { remote, edit, unique, local } = setup();
 			await Bun.write(local, "one\n");
 			remote.files.set(`/tmp/${unique}.txt`, "alpha\n");
 			const args = {
-				input: [
-					"*** Begin Patch",
+				input: patch(
 					`*** Update File: remotetest://host/tmp/${unique}.txt`,
 					"@@",
 					"-alpha",
@@ -273,8 +289,7 @@ describe("edit on a remote handler-written URL", () => {
 					"@@",
 					"-one",
 					"+two",
-					"*** End Patch",
-				].join("\n"),
+				),
 			};
 			const tool = edit("apply_patch");
 			const previews = await streamPreview(tool, "atomic", args, wire);
@@ -282,20 +297,17 @@ describe("edit on a remote handler-written URL", () => {
 			expect(previews).toHaveLength(2);
 			expect(previews.find(file => file.diff !== undefined)?.diff).toContain("two");
 			const deferred = previews.find(file => file.path === `remotetest://host/tmp/${unique}.txt`);
-			expect(deferred?.notice).toBe(DEFERRED);
-			expect(deferred?.error).toBeUndefined();
+			expect([deferred?.notice, deferred?.error]).toEqual([DEFERRED, undefined]);
 			expect(streamingAborts(previews)).toBe(0);
 
-			const result = await tool.execute("atomic", args);
-			expect(result.isError).not.toBe(true);
+			expect((await tool.execute("atomic", args)).isError).not.toBe(true);
 			expect(remote.files.get(`/tmp/${unique}.txt`)).toBe("beta\n");
 			expect(await Bun.file(local).text()).toBe("two\n");
 		},
 	);
 
 	it("still emits the approval preview when recomputing an atomic patch never reports", async () => {
-		const { dir, remote, read, edit, unique } = setup();
-		using _dir = dir;
+		const { remote, read, edit, unique } = setup();
 		remote.files.set(`/tmp/${unique}-read.txt`, "one\n");
 		remote.files.set(`/tmp/${unique}-unread.txt`, "alpha\n");
 		await read(`remotetest://host/tmp/${unique}-read.txt`);
@@ -313,8 +325,7 @@ describe("edit on a remote handler-written URL", () => {
 			return undefined;
 		};
 		const args = {
-			input: [
-				"*** Begin Patch",
+			input: patch(
 				`*** Update File: remotetest://host/tmp/${unique}-read.txt`,
 				"@@",
 				"-one",
@@ -323,8 +334,7 @@ describe("edit on a remote handler-written URL", () => {
 				"@@",
 				"-alpha",
 				"+beta",
-				"*** End Patch",
-			].join("\n"),
+			),
 		};
 		const tool = edit("apply_patch");
 		vi.useFakeTimers();
@@ -344,161 +354,86 @@ describe("edit on a remote handler-written URL", () => {
 		expect(streamingAborts(previews)).toBe(0);
 
 		remote.holdLocate = undefined;
-		const result = await tool.execute("stuck", args);
-		expect(result.isError).not.toBe(true);
+		expect((await tool.execute("stuck", args)).isError).not.toBe(true);
 		expect(remote.files.get(`/tmp/${unique}-read.txt`)).toBe("two\n");
 		expect(remote.files.get(`/tmp/${unique}-unread.txt`)).toBe("beta\n");
 	});
 
-	it("refuses an explicit remote create in the preview without contacting the host", async () => {
-		const { dir, remote, edit, unique } = setup();
-		using _dir = dir;
-		const local = path.join(dir.path(), "local.txt");
+	it.each([
+		{
+			op: "create",
+			initial: undefined,
+			section: (url: string) => [`*** Add File: ${url}`, "+new"],
+			refusal: (url: string) =>
+				`${url} does not exist, and remotetest:// files can only be updated in place, so edit cannot create it`,
+		},
+		{
+			op: "delete",
+			initial: "alpha\n",
+			section: (url: string) => [`*** Delete File: ${url}`],
+			refusal: (url: string) => `remotetest:// files can only be updated in place, so edit cannot delete ${url}`,
+		},
+	])("refuses a remote $op in the preview, and the batch writes nothing", async ({ initial, section, refusal }) => {
+		const { remote, edit, unique, local } = setup();
 		await Bun.write(local, "one\n");
-		const args = {
-			input: [
-				"*** Begin Patch",
-				`*** Update File: ${local}`,
-				"@@",
-				"-one",
-				"+two",
-				`*** Add File: remotetest://host/tmp/${unique}.txt`,
-				"+new",
-				"*** End Patch",
-			].join("\n"),
-		};
-		const refusal = `remotetest://host/tmp/${unique}.txt does not exist, and remotetest:// files can only be updated in place, so edit cannot create it`;
+		if (initial !== undefined) remote.files.set(`/tmp/${unique}.txt`, initial);
+		const url = `remotetest://host/tmp/${unique}.txt`;
+		const args = { input: patch(`*** Update File: ${local}`, "@@", "-one", "+two", ...section(url)) };
 		const tool = edit("apply_patch");
-		const previews = await streamPreview(tool, "create", args);
-		expect(previews.some(file => file.error?.includes(refusal))).toBe(true);
+		const previews = await streamPreview(tool, "refuse", args);
+		expect(previews.some(file => file.error?.includes(refusal(url)))).toBe(true);
 
-		const result = await tool.execute("create", args);
+		const result = await tool.execute("refuse", args);
 		expect(result.isError).toBe(true);
-		expect(text(result)).toContain(refusal);
+		expect(text(result)).toContain(refusal(url));
 		expect(remote.io).toEqual([]);
-		expect(remote.files.has(`/tmp/${unique}.txt`)).toBe(false);
+		expect(remote.files.get(`/tmp/${unique}.txt`)).toBe(initial);
 		expect(await Bun.file(local).text()).toBe("one\n");
 	});
 
 	it("never previews against a mirror read for a URL that resolved to another destination", async () => {
 		const first = setup();
-		using _first = first.dir;
 		const second = setup(first.remote);
-		using _second = second.dir;
 		const file = `/tmp/${first.unique}.py`;
 		first.remote.files.set(file, "def f():\n    return 1\n");
-		const header = (await first.read(`remotetest://host${file}`)).split("\n")[0];
+		const readHeader = header(await first.read(`remotetest://host${file}`));
 		first.remote.io.length = 0;
 
 		// The second project resolves the same URL elsewhere: its preview waits for the
 		// fetch instead of diffing the first project's copy.
-		const args = { input: `${header}\nPUT 2.=2:\n+    return 2\n` };
+		const args = { input: `${readHeader}\nPUT 2.=2:\n+    return 2\n` };
 		const previews = await streamPreview(second.edit("hashline"), "other-target", args);
 		expect(previews.map(file => [file.notice, file.error])).toEqual([[DEFERRED, undefined]]);
 		expect(first.remote.io).toEqual([]);
 	});
 
 	it("mirrors a remote file whose name is not a valid local filename", async () => {
-		const { dir, remote, read, edit, unique } = setup();
-		using _dir = dir;
+		const { remote, read, edit, unique } = setup();
 		remote.files.set(`/tmp/${unique}-star*.txt`, "one\n");
-		const header = (await read(`remotetest://host/tmp/${unique}-star%2A.txt`)).split("\n")[0];
-		expect(header).toContain(`${unique}-star*.txt#`);
+		const readHeader = header(await read(`remotetest://host/tmp/${unique}-star%2A.txt`));
+		expect(readHeader).toContain(`${unique}-star*.txt#`);
 
-		const result = await edit("hashline").execute("star", { input: `${header}\nPUT 1.=1:\n+two\n` });
+		const result = await edit("hashline").execute("star", { input: `${readHeader}\nPUT 1.=1:\n+two\n` });
 		expect(result.isError).not.toBe(true);
 		expect(remote.files.get(`/tmp/${unique}-star*.txt`)).toBe("two\n");
 	});
 
 	it("writes nothing when the remote file changed after the edit fetched it", async () => {
-		const { dir, remote, read, edit, unique } = setup();
-		using _dir = dir;
+		const { remote, read, edit, unique } = setup();
 		const file = `/tmp/${unique}.py`;
 		remote.files.set(file, "def f():\n    return 1\n");
-		const header = (await read(`remotetest://host${file}`)).split("\n")[0];
+		const readHeader = header(await read(`remotetest://host${file}`));
 		remote.beforeUpdate = () => remote.files.set(file, "def f():\n    return 3\n");
 
-		const result = await edit("hashline").execute("conflict", { input: `${header}\nPUT 2.=2:\n+    return 2\n` });
+		const result = await edit("hashline").execute("conflict", { input: `${readHeader}\nPUT 2.=2:\n+    return 2\n` });
 		expect(result.isError).toBe(true);
 		expect(text(result)).toContain(`remotetest://host${file} changed on the remote host after this edit fetched it`);
 		expect(text(result)).toContain(`Re-read remotetest://host${file} and retry the edit.`);
 		expect(remote.files.get(file)).toBe("def f():\n    return 3\n");
 	});
 
-	it("refuses deleting a remote file in the preview, and the batch writes nothing", async () => {
-		const { dir, remote, edit, unique } = setup();
-		using _dir = dir;
-		const local = path.join(dir.path(), "local.txt");
-		await Bun.write(local, "one\n");
-		remote.files.set(`/tmp/${unique}.txt`, "alpha\n");
-		const args = {
-			input: [
-				"*** Begin Patch",
-				`*** Update File: ${local}`,
-				"@@",
-				"-one",
-				"+two",
-				`*** Delete File: remotetest://host/tmp/${unique}.txt`,
-				"*** End Patch",
-			].join("\n"),
-		};
-		const refusal = `remotetest:// files can only be updated in place, so edit cannot delete remotetest://host/tmp/${unique}.txt`;
-		const tool = edit("apply_patch");
-		const previews = await streamPreview(tool, "delete", args);
-		expect(previews.some(file => file.error?.includes(refusal))).toBe(true);
-		expect(remote.io).toEqual([]);
-
-		const result = await tool.execute("delete", args);
-		expect(result.isError).toBe(true);
-		expect(text(result)).toContain(refusal);
-		expect(await Bun.file(local).text()).toBe("one\n");
-		expect(remote.files.get(`/tmp/${unique}.txt`)).toBe("alpha\n");
-		expect(remote.io).toEqual([]);
-	});
-
-	it("keys the read's tag and the edit's mirror by one canonical URL for HOME-relative spellings", async () => {
-		const { dir, remote, read, edit, unique } = setup();
-		using _dir = dir;
-		remote.files.set(`${HOME}/${unique}.py`, "def f():\n    return 1\n");
-		const header = (await read(`remotetest://host/~/${unique}.py`)).split("\n")[0];
-		const tag = /#([0-9A-F]{4})\]$/.exec(header)?.[1];
-		expect(header).toBe(`[remotetest://host${HOME}/${unique}.py#${tag}]`);
-		remote.io.length = 0;
-
-		// The tag the canonical header carries is honored under the `~` spelling too.
-		const tool = edit("hashline");
-		const args = { input: `[remotetest://host/~/${unique}.py#${tag}]\nPUT 2.=2:\n+    return 2\n` };
-		const [preview] = await streamPreview(tool, "canonical", args);
-		expect(preview?.diff).toContain("return 2");
-		expect(remote.io).toEqual([]);
-		const result = await tool.execute("canonical", args);
-		expect(result.isError).not.toBe(true);
-		expect(remote.files.get(`${HOME}/${unique}.py`)).toBe("def f():\n    return 2\n");
-	});
-
-	it("shares one mirror and tag between authorities that differ only in case", async () => {
-		const { dir, remote, read, edit, unique } = setup();
-		using _dir = dir;
-		remote.files.set(`/tmp/${unique}.py`, "def f():\n    return 1\n");
-		const header = (await read(`remotetest://HOST/tmp/${unique}.py`)).split("\n")[0];
-		const tag = /#([0-9A-F]{4})\]$/.exec(header)?.[1];
-		expect(header).toBe(`[remotetest://HOST/tmp/${unique}.py#${tag}]`);
-		remote.io.length = 0;
-
-		// Edited under the lowercase spelling, the read's mirror still serves the preview.
-		const tool = edit("hashline");
-		const args = { input: `[remotetest://host/tmp/${unique}.py#${tag}]\nPUT 2.=2:\n+    return 2\n` };
-		const [preview] = await streamPreview(tool, "authority-case", args);
-		expect(preview?.diff).toContain("return 2");
-		expect(remote.io).toEqual([]);
-		const result = await tool.execute("authority-case", args);
-		expect(result.isError).not.toBe(true);
-		expect(remote.files.get(`/tmp/${unique}.py`)).toBe("def f():\n    return 2\n");
-	});
-
 	it("reads a remote notebook as its cells and edits it by the read's line numbers", async () => {
-		const { dir, remote, read, edit, unique } = setup();
-		using _dir = dir;
+		const { remote, read, edit, unique } = setup();
 		const notebook = {
 			cells: [{ cell_type: "code", metadata: {}, source: ["x = 1\n", "y = 2"], outputs: [], execution_count: null }],
 			metadata: {},
@@ -511,9 +446,8 @@ describe("edit on a remote handler-written URL", () => {
 		const projected = await read(url);
 		expect(projected).not.toContain("cell_type");
 		expect(projected).toMatch(/2[^\n]*x = 1/);
-		const header = projected.split("\n")[0];
 
-		const result = await edit("hashline").execute("notebook", { input: `${header}\nPUT 2.=2:\n+x = 3\n` });
+		const result = await edit("hashline").execute("notebook", { input: `${header(projected)}\nPUT 2.=2:\n+x = 3\n` });
 		expect(result.isError).not.toBe(true);
 		const written = JSON.parse(remote.files.get(`/tmp/${unique}.ipynb`) ?? "{}") as typeof notebook;
 		expect(written.cells[0]?.source).toEqual(["x = 3\n", "y = 2"]);

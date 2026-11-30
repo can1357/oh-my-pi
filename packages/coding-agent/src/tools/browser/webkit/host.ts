@@ -1,21 +1,15 @@
 /**
- * omp's WebKit host process: the ABKit engine directory's `ABHost`, started
- * with no arguments (every profile ephemeral) and driven over its standard
- * streams. Requests go to its stdin and answers come from its stdout in the
- * framing and JSON protocol of the Tern daemon (`../tern/wire.ts`), so the
- * same client and tab driver work against it; its stderr carries diagnostics
- * only. The host exits when its stdin closes, so it never outlives omp.
+ * omp's WebKit host process: the ABKit engine's `ABHost`, started with no arguments (every profile ephemeral) and
+ * driven over its standard streams in the Tern daemon's framing and JSON protocol (`../tern/wire.ts`), so the same
+ * client and tab driver work against it; stderr carries diagnostics only. It exits when its stdin closes.
  *
- * The host has no window. Where the engine ships its viewer program
- * (`viewer.ts`), a tab is shown by presenting its block to the viewer and
- * hidden by stopping that: the page itself does not change, and sees a
- * visible, focused window either way.
+ * The host has no window. Where the engine ships its viewer (`viewer.ts`), a tab is shown by presenting its block to
+ * the viewer and hidden by stopping that; the page sees a visible, focused window either way.
  */
 import * as path from "node:path";
-import { ToolError } from "../../tool-errors";
+import { ToolAbortError, ToolError } from "../../tool-errors";
 import { logger, readLines } from "@oh-my-pi/pi-utils";
 import type { Subprocess } from "bun";
-import { ToolAbortError } from "../../tool-errors";
 import { gracefulKillTreeOnce } from "../attach";
 import type { TernInputStep } from "../tern/keys";
 import { TernSocketClient, type TernTransport, type TernTransportEvents } from "../tern/wire";
@@ -26,12 +20,9 @@ const EXIT_GRACE_MS = 2_000;
 /** How long the host's last output may trail its exit (or its exit trail the end of its output). */
 const DRAIN_MS = 250;
 /**
- * How long a started host may take to answer the greeting. The first launch of
- * a new engine build on macOS waits while the system scans each of its
- * ad-hoc-signed binaries and libraries, one at a time, which can take longer
- * than a socket peer's limit. A host that fails exits, and its exit is reported
- * at once, so this only limits a host that hangs. The open's deadline still
- * applies, so a host that hangs past it fails the open rather than falling back.
+ * How long a started host may take to answer the greeting: a new engine build's first macOS launch waits while the
+ * system scans each ad-hoc-signed binary, longer than a socket peer's limit. A failing host exits at once, so this only
+ * limits one that hangs; the open's own deadline still applies.
  */
 const GREETING_TIMEOUT_MS = 60_000;
 
@@ -149,9 +140,8 @@ export class WebKitHost {
 	}
 
 	/**
-	 * Start `executable` and greet it. A host that cannot be started, exits, or
-	 * does not answer the greeting is a {@link WebKitUnavailableError}; what was
-	 * started is stopped again, as it is when `signal` aborts before the greeting.
+	 * Start `executable` and greet it. A host that cannot be started, exits, or does not answer the greeting is a
+	 * {@link WebKitUnavailableError}; what was started is stopped again, as it is when `signal` aborts before the greeting.
 	 */
 	static async launch(executable: string, viewerPath?: string, signal?: AbortSignal): Promise<WebKitHost> {
 		const host = new WebKitHost(executable, viewerPath);
@@ -177,9 +167,8 @@ export class WebKitHost {
 	}
 
 	/**
-	 * The `identity` op's noise seed for tabs of session `sessionId`: the same
-	 * for every tab of a session (so a page reading a canvas twice, or in two
-	 * tabs, sees one device) and different between sessions.
+	 * The `identity` op's noise seed for tabs of session `sessionId`: the same for every tab of a session (so a page
+	 * reading a canvas twice, or in two tabs, sees one device) and different between sessions.
 	 */
 	identitySeed(sessionId: string | undefined): string {
 		return Bun.hash
@@ -199,9 +188,8 @@ export class WebKitHost {
 	}
 
 	/**
-	 * Put `block` in a window titled `title`. Showing a shown block renames
-	 * its window. Throws a {@link ToolError} when this engine cannot show
-	 * windows or the viewer does not start.
+	 * Put `block` in a window titled `title`; showing a shown block renames its window. Throws a {@link ToolError} when
+	 * this engine cannot show windows or the viewer does not start.
 	 */
 	async show(block: number, title: string): Promise<void> {
 		const viewerPath = this.#viewerPath;
@@ -252,10 +240,13 @@ export class WebKitHost {
 	}
 
 	#stopViewerWhenUnused(): void {
-		if (this.#shown.size > 0 || !this.#viewer) return;
+		if (this.#shown.size === 0) this.#stopViewer();
+	}
+
+	#stopViewer(): void {
 		const viewer = this.#viewer;
 		this.#viewer = undefined;
-		void viewer.then(
+		void viewer?.then(
 			running => running.close(),
 			() => undefined,
 		);
@@ -307,13 +298,8 @@ export class WebKitHost {
 
 	/** Stop the host: close its stdin, and kill its process tree when it has not exited promptly. */
 	async close(): Promise<void> {
-		const viewer = this.#viewer;
-		this.#viewer = undefined;
+		this.#stopViewer();
 		this.#shown.clear();
-		void viewer?.then(
-			running => running.close(),
-			() => undefined,
-		);
 		this.client.close();
 		const child = this.#transport.child;
 		if (!child) return;

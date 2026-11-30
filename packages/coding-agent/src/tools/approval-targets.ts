@@ -1,12 +1,4 @@
-/**
- * Cache-key derivation for `tools.approvalMode: always-ask-cached` grants.
- *
- * Shared by every path-based tool (`read`, `write`, `edit`) so one approved
- * target maps to one key: a filesystem path resolved against the session cwd
- * (case-folded on case-insensitive platforms via {@link approvalCacheKeyForPath}),
- * a registered internal URL (`help://`, `local://`, …) kept in its normalized
- * form, or a readable web URL kept as written.
- */
+/** `always-ask-cached` grant keys shared by every path-based tool: one approved target, one key. */
 import { isReadableUrlPath } from "./details/read";
 import * as fs from "node:fs";
 import { InternalUrlRouter } from "../internal-urls/router";
@@ -16,11 +8,21 @@ import { resolveToCwd } from "./path-utils";
 /** Key prefix for a recursive search of a tree: opaque, so no folder or file grant matches it. */
 const APPROVAL_TREE_SEARCH_PREFIX = "tree\0";
 
-/**
- * Cache key for a recursive search rooted at `directoryKey`. Such a search reads below subfolders,
- * which a folder grant does not cover, so it carries an opaque key of its own: only a grant the user
- * recorded for that same tree silences it, and a grant on the folder never does by accident.
- */
+/** Private IPv4 ranges as `[first octet, second octet low, high]`; 224+ (multicast, reserved) is private too. */
+const PRIVATE_IPV4: readonly (readonly [number, number, number])[] = [
+	[0, 0, 255],
+	[10, 0, 255],
+	[127, 0, 255],
+	[192, 168, 168],
+	[172, 16, 31],
+	[169, 254, 254],
+	[100, 64, 127],
+];
+
+/** Entries a listing scans before it stops: the counts become lower bounds, and huge folders cannot stall a prompt. */
+const APPROVAL_FOLDER_SCAN_LIMIT = 200;
+
+/** Cache key for a recursive search: it reads below subfolders, so only a grant for that same tree covers it. */
 export function approvalTreeSearchKey(directoryKey: string): string {
 	return `${APPROVAL_TREE_SEARCH_PREFIX}${directoryKey}`;
 }
@@ -34,59 +36,33 @@ export function approvalTreeSearchFolderKey(key: string): string | undefined {
 export function isApprovalPublicUrl(url: string): boolean {
 	let host: string;
 	try {
-		host = new URL(url).hostname.toLowerCase();
-	} catch {
 		// A readable URL may be written without a scheme (`www.example.com/docs`).
-		try {
-			host = new URL(`https://${url}`).hostname.toLowerCase();
-		} catch {
-			return false;
-		}
-	}
-	if (host.startsWith("[") && host.endsWith("]")) host = host.slice(1, -1);
-	// An absolute name (`intranet.`, `localhost.`) resolves to the same host as its relative form.
-	host = host.replace(/\.+$/, "");
-	if (host.length === 0) return false;
-	// Intranet names: a single label, or a reserved local suffix.
-	if (!host.includes(".") || host.endsWith(".local") || host.endsWith(".localhost") || host.endsWith(".internal")) {
+		host = URL.canParse(url) ? new URL(url).hostname : new URL(`https://${url}`).hostname;
+	} catch {
 		return false;
 	}
+	// Brackets wrap IPv6 literals; a trailing dot (`localhost.`) names the same host.
+	host = host
+		.toLowerCase()
+		.replace(/^\[(.*)\]$/, "$1")
+		.replace(/\.+$/, "");
+	// Intranet names: a single label, or a reserved local suffix.
+	if (!host.includes(".") || /\.(local|localhost|internal)$/.test(host)) return false;
 	const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
 	if (v4) {
 		const a = Number(v4[1]);
 		const b = Number(v4[2]);
-		if (a === 0 || a === 10 || a === 127 || a >= 224) return false;
-		if (a === 192 && b === 168) return false;
-		if (a === 172 && b >= 16 && b <= 31) return false;
-		if (a === 169 && b === 254) return false;
-		if (a === 100 && b >= 64 && b <= 127) return false;
-		return true;
+		return a < 224 && !PRIVATE_IPV4.some(([first, low, high]) => a === first && b >= low && b <= high);
 	}
 	// IPv6 literals: loopback, link-local, unique-local and v4-mapped ranges are private.
-	if (host.includes(":")) {
-		return !(
-			host === "::1" ||
-			host.startsWith("fe80:") ||
-			host.startsWith("fc") ||
-			host.startsWith("fd") ||
-			host.startsWith("::ffff:")
-		);
-	}
-	return true;
+	return !host.includes(":") || !(host === "::1" || /^(fe80:|fc|fd|::ffff:)/.test(host));
 }
 
-/**
- * Whether an exact grant target names a file rather than a directory or a
- * non-filesystem target (an internal or web URL) — the file-flavoured answer is
- * only named for a file. A path nothing occupies yet still counts as a file:
- * approving a write is how its file comes to exist.
- */
+/** Whether a grant target names a file (a missing path counts) rather than a directory, tree key, or URL. */
 export function approvalTargetNamesFile(target: string): boolean {
-	// A recursive search's tree key is opaque: nothing on disk names it, and it is never a file.
 	if (target.startsWith(APPROVAL_TREE_SEARCH_PREFIX)) return false;
 	const router = InternalUrlRouter.instance();
-	const normalized = router.normalize(target);
-	if (router.canHandle(normalized) || isReadableUrlPath(target)) return false;
+	if (router.canHandle(router.normalize(target)) || isReadableUrlPath(target)) return false;
 	try {
 		return !fs.statSync(target).isDirectory();
 	} catch {
@@ -94,14 +70,9 @@ export function approvalTargetNamesFile(target: string): boolean {
 	}
 }
 
-/**
- * Normalize one tool argument into an approval-cache key, or `undefined` when
- * the argument is empty. Unresolvable-but-non-empty targets fall back to their
- * trimmed text so a grant still sticks to the exact target that was approved.
- */
+/** One tool argument's approval-cache key (raw text when unresolvable), or `undefined` when blank. */
 export function approvalTargetKey(cwd: string, target: string): string | undefined {
-	// Trimming is only a test for a blank input: leading and trailing spaces are real filename bytes,
-	// so `" secret "` and `"secret"` must not share one grant.
+	// Trimming only tests for blank input: surrounding spaces are real filename bytes.
 	const trimmed = target.trim();
 	if (trimmed.length === 0) return undefined;
 	const router = InternalUrlRouter.instance();
@@ -111,36 +82,23 @@ export function approvalTargetKey(cwd: string, target: string): string | undefin
 	try {
 		return approvalCacheKeyForPath(resolveToCwd(target, cwd));
 	} catch {
-		// resolveToCwd rejects registered internal URLs; those returned above.
 		return target;
 	}
 }
 
-/** Entries a listing scans before it stops: the counts become lower bounds, and huge folders cannot stall a prompt. */
-const APPROVAL_FOLDER_SCAN_LIMIT = 200;
-
 /** What a folder grant on a directory reaches: its own entries, `limit` of them named. */
 export interface ApprovalFolderListing {
-	/** Entry names in sort order, a trailing slash marking a folder, `limit` of them at most. */
+	/** Sorted names, folders with a trailing slash; `rest` more are counted but not named. */
 	readonly entries: readonly string[];
-	/** Entries past `limit`, counted but not named. */
 	readonly rest: number;
 	readonly folders: number;
 	readonly files: number;
 	readonly total: number;
-	/** True when the scan stopped at its bound, so the counts are lower bounds. */
+	/** The scan stopped at its bound, so the counts are lower bounds. */
 	readonly truncated: boolean;
 }
 
-/**
- * The entries directly inside `directory`, as a folder grant covers them — one
- * level deep, since that is as far as a folder grant reaches — for the approval
- * prompt to show what it is about to allow. Directories are marked with a
- * trailing slash (they need their own approval). Reads asynchronously and stops
- * after {@link APPROVAL_FOLDER_SCAN_LIMIT} entries, so a big or slow folder
- * cannot block the event loop while the prompt is prepared. `undefined` when
- * `directory` is not a readable directory.
- */
+/** The entries one level inside `directory` for the approval prompt, or `undefined` when it is unreadable. */
 export async function approvalFolderListing(
 	directory: string,
 	limit: number,
@@ -153,7 +111,6 @@ export async function approvalFolderListing(
 	}
 	const scanned: string[] = [];
 	let folders = 0;
-	let total = 0;
 	let truncated = false;
 	try {
 		for await (const entry of handle) {
@@ -161,17 +118,16 @@ export async function approvalFolderListing(
 				truncated = true;
 				break;
 			}
-			const isFolder = entry.isDirectory();
-			if (isFolder) folders++;
-			total++;
-			scanned.push(isFolder ? `${entry.name}/` : entry.name);
+			if (entry.isDirectory()) folders++;
+			scanned.push(entry.isDirectory() ? `${entry.name}/` : entry.name);
 		}
 	} catch {
-		// A folder that stops reading midway still shows whatever it managed to list.
+		// Show whatever a folder that fails midway managed to list.
 	} finally {
 		await handle.close().catch(() => {});
 	}
 	scanned.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+	const total = scanned.length;
 	const entries = scanned.slice(0, limit);
 	return { entries, rest: total - entries.length, folders, files: total - folders, total, truncated };
 }

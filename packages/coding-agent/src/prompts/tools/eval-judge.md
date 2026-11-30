@@ -28,6 +28,8 @@ await judge(state, questions, { images?: [path | ImageContent, …] }) → `{id:
       `{type: "bool", instructions, criteria?: {true?: {% if py %}str{% else %}string{% endif %}, false?: {% if py %}str{% else %}string{% endif %}}}` → `{bool: P(yes)}`
       `{type: "score", instructions, criteria: [lowest, …, highest]}` → `{score, probabilities: {"0": p, …}, confidence}`
         (≥2 levels; score is the probability-weighted level index)
+      `{type: "box", instructions, image?: 0}` → `{box: {top, bottom, left, right}, confidence}`: where the target `instructions` names is in `images[image]`, edges as 0–1 fractions of its height and width
+        (TypeSafe Jev 1.14+ only; ask a `bool` first when the target may be absent, since a box always comes back)
 {% if py and js %}
     JS: ONE trailing object — `await judge(state, questions, { images })`.
 {% endif %}

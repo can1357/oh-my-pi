@@ -1,12 +1,3 @@
-/**
- * Conformance of the frame writer to the Elastic Speculative Slots protocol
- * (https://stencil.so/blog/harness-playbook/elastic-slots.pdf): the streaming
- * realization of a history append (Lemma 4.8) and write-failure fail-stop
- * (RetireFailure, Remark 4.10).
- *
- * Tests tagged ES-nn encode a finding of the conformance review: the
- * counterexample it found, which the writer must keep handling.
- */
 import { describe, expect, it } from "bun:test";
 import type { FramePlan } from "@oh-my-pi/pi-tui/driver/contract";
 import { FrameWriter } from "@oh-my-pi/pi-tui/driver/output/writer";
@@ -14,19 +5,14 @@ import { KittyTerminal } from "kitty-vt-wasm";
 import { lines, Vt } from "./vt";
 
 describe("history under an empty viewport (Lemma 4.8 with |Q′| = 0)", () => {
-	// The writer anchors the viewport on the last screen row even when the frame has no viewport
-	// row and history already fills the screen: that row holds the batch's last history row, and
-	// the next frame (or the shell prompt after a stop) is written over it.
-	for (const sync of [true, false]) {
-		const mode = sync ? "synchronized" : "unsynchronized";
-		it(`ES-04 keeps the last history row of a batch that fills the screen (${mode})`, () => {
-			const vt = new Vt({ rows: 4, sync });
-			expect(vt.present({ history: { id: 1, rows: lines("h", 1, 6) }, viewport: [], cursor: null })).toBe(1);
-			expect(vt.transcript()).toEqual(lines("h", 1, 6));
-			vt.present({ viewport: ["v1"], cursor: null });
-			expect(vt.transcript()).toEqual([...lines("h", 1, 6), "v1"]);
-		});
-	}
+	it.each([true, false])("ES-04 retains a full history-only batch through redraw (sync=%s)", sync => {
+		const vt = new Vt({ rows: 4, sync });
+		const rows = lines("h", 1, 6);
+		expect(vt.present({ history: { id: 1, rows }, viewport: [], cursor: null })).toBe(1);
+		expect(vt.transcript()).toEqual(rows);
+		vt.present({ viewport: ["v1"], cursor: null });
+		expect(vt.transcript()).toEqual([...rows, "v1"]);
+	});
 
 	it("ES-04 keeps every row of consecutive batches written under an empty viewport", () => {
 		const vt = new Vt({ rows: 4 });
@@ -55,9 +41,6 @@ describe("history under an empty viewport (Lemma 4.8 with |Q′| = 0)", () => {
 });
 
 describe("write failure (RetireFailure, Theorem 4.16(vi))", () => {
-	// A failed write must leave the commit frontier where it was and stop the host: the batch is
-	// never acknowledged and nothing is written after it. The writer records the id as written
-	// before the sink took the bytes, so offering the batch again acknowledges it unwritten.
 	it("ES-08 neither acknowledges nor writes past a history batch whose write failed", () => {
 		const term = KittyTerminal.createSync({ columns: 20, rows: 4, scrollback: 100 });
 		let failing = false;
@@ -105,9 +88,6 @@ describe("write failure (RetireFailure, Theorem 4.16(vi))", () => {
 });
 
 describe("height shrink (Resize-tagged rows)", () => {
-	// A shrink pushes the top viewport rows into scrollback before the program hears of it. When the
-	// cursor report confirms the terminal pushed them, a batch starting with those rows skips them;
-	// a report elsewhere (a terminal that dropped rows instead) writes them: duplicates, never a loss.
 	for (const confirmed of [true, false]) {
 		it(`skips rows the shrink pushed only when the cursor report confirms it (${confirmed ? "confirmed" : "elsewhere"})`, async () => {
 			const vt = new Vt({

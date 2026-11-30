@@ -1,10 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { streamDevin } from "@oh-my-pi/pi-ai/providers/devin";
 import type { Model } from "@oh-my-pi/pi-ai/types";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { GetUserJwtResponseSchema } from "@oh-my-pi/pi-catalog/discovery/devin-proto";
 import { create, toBinary } from "@oh-my-pi/pi-catalog/discovery/protobuf";
 import { logger } from "@oh-my-pi/pi-utils";
+import { testModel, userMessage } from "./helpers/uai7";
 
 afterEach(() => {
 	vi.restoreAllMocks();
@@ -12,15 +12,12 @@ afterEach(() => {
 
 const CONNECT_END_STREAM_FLAG = 0x02;
 
-const devinModel: Model<"devin-agent"> = buildModel({
+const devinModel: Model<"devin-agent"> = testModel({
 	id: "devin-test",
 	name: "Devin Test",
 	api: "devin-agent",
 	provider: "devin",
 	baseUrl: "https://server.codeium.com",
-	reasoning: false,
-	input: ["text"],
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 	contextWindow: 1_000_000,
 	maxTokens: 64_000,
 });
@@ -50,11 +47,7 @@ async function runTrailer(error: Record<string, unknown>) {
 		);
 	}) as typeof fetch;
 
-	return streamDevin(
-		devinModel,
-		{ messages: [{ role: "user", content: "hi", timestamp: 1 }] },
-		{ apiKey: "token", fetch: fetchImpl },
-	).result();
+	return streamDevin(devinModel, { messages: [userMessage("hi", 1)] }, { apiKey: "token", fetch: fetchImpl }).result();
 }
 
 describe("streamDevin trailer evidence", () => {

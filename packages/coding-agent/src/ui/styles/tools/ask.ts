@@ -1,12 +1,4 @@
-/**
- * `ask`: answered questions in a muted frame headed `? Ask` (`⚠ Ask` when
- * the deadline answered), tinted by outcome. Each question in text color,
- * its answer after a check (3 rows collapsed, 10 expanded), option notes in
- * muted italics. Without answers: a plain `⚠ Ask` head over the dim
- * fallback text. Nothing while the call waits (the ask panel owns it).
- *
- * Reads {@link AskTerm}.
- */
+/** `ask`: answered questions in an outcome-tinted frame, or the fallback text; nothing while the call waits. */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, EMPTY_BLOCK, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { wrap } from "@oh-my-pi/pi-tui/text/width";

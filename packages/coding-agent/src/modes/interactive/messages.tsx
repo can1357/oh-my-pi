@@ -53,7 +53,15 @@ import {
 	CompactionSummaryBlock,
 	HandoffSummaryBlock,
 } from "../../ui/transcript/messages/summaries";
-import { UserMessage } from "../../ui/transcript/messages/user-message";
+import { type SentPrompt, UserMessage } from "../../ui/transcript/messages/user-message";
+import { FleetReceipt, FleetSent } from "../../ui/fleet/thread";
+import {
+	FLEET_RECEIPT_MESSAGE_TYPE,
+	FLEET_SENT_MESSAGE_TYPE,
+	type FleetReceiptDetails,
+	type FleetSentDetails,
+	type FleetView,
+} from "../../ui/fleet/types";
 
 export type CustomOrHookMessage = Extract<AgentMessage, { role: "custom" | "hookMessage" }>;
 
@@ -82,7 +90,9 @@ export interface MessageFaceEnv {
 	/** The enabled magic keywords a sent prompt glows. */
 	readonly magicKeywords: Accessor<readonly GlowingKeyword[]>;
 	/** A prompt's transcript action (`copy-message`, `edit-turn`, `rewind-turn`, …). */
-	onUserAction(act: string, text: string, timestamp: number): void;
+	onUserAction(act: string, prompt: SentPrompt): void;
+	/** The session's fleet: a prompt's agent chips show their state and open their thread. */
+	readonly fleet?: FleetView;
 }
 
 /** A message's face and how the transcript mounts it. */
@@ -216,6 +226,14 @@ function customFace(message: CustomOrHookMessage, env: MessageFaceEnv): MessageF
 	if (customType === "handoff") {
 		return { face: () => <HandoffSummaryBlock content={message.content} expanded={env.expanded} /> };
 	}
+	if (customType === FLEET_RECEIPT_MESSAGE_TYPE) {
+		const details = (message as CustomMessage<FleetReceiptDetails>).details;
+		return details?.kind === "agent" ? { face: () => <FleetReceipt details={details} /> } : undefined;
+	}
+	if (customType === FLEET_SENT_MESSAGE_TYPE) {
+		const details = (message as CustomMessage<FleetSentDetails>).details;
+		return details ? { face: () => <FleetSent details={details} />, compact: () => true } : undefined;
+	}
 	const renderer = env.renderer(customType);
 	const output = signal<unknown>(undefined);
 	const frameRenderer = renderer ? extensionFace(message, renderer, env, output) : undefined;
@@ -296,7 +314,8 @@ function promptFace(
 					promptZones: env.promptZones,
 					promptZoneKey: message,
 					magicKeywords: env.magicKeywords,
-					onAction: act => env.onUserAction(act, text, message.timestamp),
+					...(env.fleet ? { fleet: env.fleet } : {}),
+					onAction: act => env.onUserAction(act, { text, images, timestamp: message.timestamp }),
 				}}
 			/>
 		),

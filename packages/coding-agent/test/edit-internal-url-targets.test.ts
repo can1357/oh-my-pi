@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
-import * as os from "node:os";
 import * as path from "node:path";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { type EditMode, EditTool } from "@oh-my-pi/pi-coding-agent/edit";
@@ -8,8 +7,9 @@ import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls/router";
 import type { ProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/types";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { TempDir } from "@oh-my-pi/pi-utils";
 
+let tmp: TempDir;
 let tmpDir: string;
 let artifactsDir: string;
 
@@ -35,14 +35,15 @@ function localFile(url: string): string {
 
 beforeEach(async () => {
 	resetSettingsForTest();
-	tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-edit-urls-"));
+	tmp = TempDir.createSync("@omp-edit-urls-");
+	tmpDir = tmp.path();
 	artifactsDir = path.join(tmpDir, "artifacts");
 	await Settings.init({ inMemory: true, cwd: tmpDir });
 });
 
 afterEach(async () => {
 	resetSettingsForTest();
-	await removeWithRetries(tmpDir);
+	await tmp.remove();
 });
 
 describe("EditTool internal URL targets", () => {
@@ -51,41 +52,26 @@ describe("EditTool internal URL targets", () => {
 		await Bun.write(target, "old\n");
 		const tool = new EditTool(createSession(), "replace");
 		const args = { path: "local:/notes.md", old_string: "old", new_string: "new" };
-
 		expect(tool.approval(args)).toBe("read");
 		const result = await tool.execute("single-slash", args);
-
 		expect(result.isError).not.toBe(true);
 		expect(await Bun.file(target).text()).toBe("new\n");
 		expect(await fs.exists(path.join(tmpDir, "local:"))).toBe(false);
 	});
 
-	it("refuses local:/../ traversal instead of editing the working tree", async () => {
-		const victim = path.join(tmpDir, "victim.txt");
-		await Bun.write(victim, "old\n");
-
-		const result = await new EditTool(createSession(), "replace").execute("traversal", {
-			path: "local:/../victim.txt",
-			old_string: "old",
+	it.each([
+		["local:/../ traversal", () => path.join(tmpDir, "victim.txt"), "local:/../victim.txt"],
+		["a URL target carrying a line selector", () => localFile("local://notes.md"), "local://notes.md:2"],
+	])("refuses %s instead of editing", async (_label, file, target) => {
+		const backing = file();
+		await Bun.write(backing, "one\ntwo\n");
+		const result = await new EditTool(createSession(), "replace").execute("refuse", {
+			path: target,
+			old_string: "two",
 			new_string: "pwned",
 		});
-
 		expect(result.isError).toBe(true);
-		expect(await Bun.file(victim).text()).toBe("old\n");
-	});
-
-	it("refuses a URL target carrying a line selector instead of editing the whole file", async () => {
-		const target = localFile("local://notes.md");
-		await Bun.write(target, "one\ntwo\n");
-
-		const result = await new EditTool(createSession(), "replace").execute("selector", {
-			path: "local://notes.md:2",
-			old_string: "two",
-			new_string: "TWO",
-		});
-
-		expect(result.isError).toBe(true);
-		expect(await Bun.file(target).text()).toBe("one\ntwo\n");
+		expect(await Bun.file(backing).text()).toBe("one\ntwo\n");
 	});
 
 	it("refuses URI-shaped targets write refuses instead of editing a working-tree path", async () => {

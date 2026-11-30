@@ -14,7 +14,7 @@ import type {
 import { isRecord, parseJsonlLenient, sanitizeText } from "@oh-my-pi/pi-utils";
 import { resolveClaudePaths } from "../config/claude-paths";
 import { collectForeignJsonRecords, type ForeignJsonRecord, readForeignJsonRecords } from "./foreign-session-jsonl";
-import type { ForeignSessionInfo, ForeignSessionStore } from "./foreign-session-store";
+import { emptyForeignUsage, type ForeignSessionInfo, type ForeignSessionStore } from "./foreign-session-store";
 import type { ModelChangeEntry, SessionMessageEntry } from "./session-entries";
 import { SessionManager } from "./session-manager";
 
@@ -30,15 +30,6 @@ interface ConvertedMessage {
 	readonly message: UserMessage | AssistantMessage | ToolResultMessage;
 	readonly suffix: string;
 }
-
-const EMPTY_USAGE: Usage = {
-	input: 0,
-	output: 0,
-	cacheRead: 0,
-	cacheWrite: 0,
-	totalTokens: 0,
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-};
 
 function stringField(record: Record<string, unknown>, key: string): string | undefined {
 	const value = record[key];
@@ -194,30 +185,27 @@ function userPart(value: unknown): TextContent | ImageContent | undefined {
 	return imageContent(value);
 }
 
-function userContent(value: unknown): string | (TextContent | ImageContent)[] | undefined {
-	if (typeof value === "string") return value;
-	if (!Array.isArray(value)) return undefined;
+/** The text and image parts of a content block list, other blocks dropped. */
+function userParts(blocks: unknown[]): (TextContent | ImageContent)[] {
 	const content: (TextContent | ImageContent)[] = [];
-	for (const block of value) {
+	for (const block of blocks) {
 		const part = userPart(block);
 		if (part) content.push(part);
 	}
+	return content;
+}
+
+function userContent(value: unknown): string | (TextContent | ImageContent)[] | undefined {
+	if (typeof value === "string") return value;
+	if (!Array.isArray(value)) return undefined;
+	const content = userParts(value);
 	return content.length > 0 ? content : undefined;
 }
 
 function toolResultContent(value: unknown): (TextContent | ImageContent)[] {
 	if (typeof value === "string") return [{ type: "text", text: value }];
 	if (!Array.isArray(value)) return [];
-	const content: (TextContent | ImageContent)[] = [];
-	for (const block of value) {
-		if (!isRecord(block)) continue;
-		if (block.type === "text" && typeof block.text === "string") content.push({ type: "text", text: block.text });
-		else {
-			const image = imageContent(block);
-			if (image) content.push(image);
-		}
-	}
-	return content;
+	return userParts(value);
 }
 
 function assistantContent(
@@ -247,7 +235,7 @@ function assistantContent(
 }
 
 function claudeUsage(value: unknown): Usage {
-	if (!isRecord(value)) return EMPTY_USAGE;
+	if (!isRecord(value)) return emptyForeignUsage();
 	const input = numberField(value, "input_tokens");
 	const output = numberField(value, "output_tokens");
 	const cacheRead = numberField(value, "cache_read_input_tokens");

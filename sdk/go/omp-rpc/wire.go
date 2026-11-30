@@ -2655,8 +2655,10 @@ type BashResult struct {
 	// The command ended in another directory than it started in; the next command starts in its own cwd.
 	MovedCwd *bool `json:"movedCwd,omitempty"`
 	// The command ended with `set -e` on; the next command starts with it off.
-	Errexit *bool          `json:"errexit,omitempty"`
-	Images  []ImageContent `json:"images,omitempty"`
+	Errexit *bool `json:"errexit,omitempty"`
+	// The command ended through `exit` or `set -e`: the termination path, not a claim about what was left; a trailing `exit` sets it too.
+	Exited *bool          `json:"exited,omitempty"`
+	Images []ImageContent `json:"images,omitempty"`
 	// The embedded shell's final `ShellTrace` of the run; only when the caller asked for one.
 	Trace map[string]json.RawMessage `json:"trace,omitempty"`
 	// Set when the command overlapped another one on the session's persistent shell and ran in a fork of it.
@@ -2692,6 +2694,7 @@ func (v *BashResult) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("workingDir", &out.WorkingDir)
 	d.optional("movedCwd", &out.MovedCwd)
 	d.optional("errexit", &out.Errexit)
+	d.optional("exited", &out.Exited)
 	d.optional("images", &out.Images)
 	d.optional("trace", &out.Trace)
 	d.optional("fork", &out.Fork)
@@ -6552,7 +6555,7 @@ func (v AnswersUiResponse) MarshalJSON() ([]byte, error) {
 // Answers a `form` request with the submitted form data.
 type DataUiResponse struct {
 	ID string `json:"id"`
-	// Submitted values by control `name`: a string, a number, or a string array.
+	// Submitted values by control `name`: a string, a number, a string array, or a `<booldeck>` card's boolean (skipped cards omitted).
 	Data map[string]json.RawMessage `json:"data"`
 }
 

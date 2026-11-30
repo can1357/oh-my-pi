@@ -4,7 +4,7 @@ import { AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
 import { clearGitLabDuoDirectAccessCache } from "@oh-my-pi/pi-ai/providers/gitlab-duo";
 import { getGitLabDuoModels } from "@oh-my-pi/pi-catalog/provider-models";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
-import type { Api, Context, Model } from "@oh-my-pi/pi-ai/types";
+import type { Api, Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { withOfficialAnthropicEndpoint } from "./helpers";
@@ -15,11 +15,12 @@ import {
 	completionsChunks,
 	responsesChunks,
 } from "./helpers/factory-droid";
+import { testModel, userMessage } from "./helpers/uai7";
 
 withOfficialAnthropicEndpoint();
 
 const CONTEXT: Context = {
-	messages: [{ role: "user", content: "hi", timestamp: 1 }],
+	messages: [userMessage("hi", 1)],
 };
 
 const STUB = "x";
@@ -59,17 +60,29 @@ async function routeGatewayRequest(
 	}
 }
 
+async function projected(model: Model<Api>, chunks: string[], options: SimpleStreamOptions, duo = false) {
+	const requests: CapturedRequest[] = [];
+	const capture = captureFetch(requests, chunks);
+	await streamSimple(model, CONTEXT, {
+		apiKey: STUB,
+		...options,
+		fetch: async (input, init) =>
+			duo && String(input).includes("/direct_access")
+				? Response.json({ token: STUB, headers: {} })
+				: capture(input, init),
+	}).result();
+	expect(requests).toHaveLength(1);
+	return requests[0]!.body;
+}
+
 describe("simple request stopSequences and frequencyPenalty projection", () => {
 	it("forwards OpenAI stop and frequency_penalty through auth-gateway completeSimple", async () => {
-		const model = buildModel({
+		const model = testModel({
 			id: "gpt-4o-mini",
 			name: "GPT-4o mini",
 			api: "openai-completions",
 			provider: "openai",
 			baseUrl: "https://api.openai.com/v1",
-			reasoning: false,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 			contextWindow: 128_000,
 			maxTokens: 16_384,
 		});
@@ -94,17 +107,13 @@ describe("simple request stopSequences and frequencyPenalty projection", () => {
 	});
 
 	it("forwards Anthropic stop_sequences through auth-gateway streamSimple", async () => {
-		const model = buildModel({
+		const model = testModel({
 			id: "claude-sonnet-4-5",
 			name: "Claude Sonnet 4.5",
 			api: "anthropic-messages",
 			provider: "anthropic",
 			baseUrl: "https://api.anthropic.com",
 			reasoning: true,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 200_000,
-			maxTokens: 8_192,
 		});
 
 		const { status, upstream } = await routeGatewayRequest(
@@ -125,149 +134,93 @@ describe("simple request stopSequences and frequencyPenalty projection", () => {
 		expect(upstream[0].body.stop_sequences).toEqual(["\n\nHuman:"]);
 	});
 
-	it("retains provider capability filtering for models or APIs that reject stop or penalties", async () => {
-		const reasoningCompletions = buildModel({
-			id: "gpt-5",
-			name: "GPT-5",
-			api: "openai-completions",
-			provider: "custom-proxy",
-			baseUrl: "http://127.0.0.1:9/v1",
-			reasoning: true,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 200_000,
-			maxTokens: 32_000,
-		});
-		const reasoningUpstream: CapturedRequest[] = [];
-		await streamSimple(reasoningCompletions, CONTEXT, {
-			apiKey: STUB,
-			stopSequences: ["END"],
-			frequencyPenalty: 0.8,
-			fetch: captureFetch(reasoningUpstream, completionsChunks("ok", "gpt-5")),
-		}).result();
-		expect(reasoningUpstream[0].body.stop).toBe("END");
-		expect(reasoningUpstream[0].body).not.toHaveProperty("frequency_penalty");
-
-		const xaiCompletions = buildModel({
-			id: "grok-3-mini",
-			name: "Grok 3 Mini",
-			api: "openai-completions",
-			provider: "xai",
-			baseUrl: "https://api.x.ai/v1",
-			reasoning: true,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 131_072,
-			maxTokens: 8_192,
-		});
-		const xaiUpstream: CapturedRequest[] = [];
-		await streamSimple(xaiCompletions, CONTEXT, {
-			apiKey: STUB,
-			stopSequences: ["END"],
-			frequencyPenalty: 0.8,
-			fetch: captureFetch(xaiUpstream, completionsChunks("ok", "grok-3-mini")),
-		}).result();
-		expect(xaiUpstream[0].body).not.toHaveProperty("stop");
-		expect(xaiUpstream[0].body).not.toHaveProperty("frequency_penalty");
-
-		const responsesModel = buildModel({
-			id: "gpt-4o-mini",
-			name: "GPT-4o mini",
-			api: "openai-responses",
-			provider: "openai",
-			baseUrl: "https://api.openai.com/v1",
-			reasoning: false,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 128_000,
-			maxTokens: 16_384,
-		});
-		const responsesUpstream: CapturedRequest[] = [];
-		await streamSimple(responsesModel, CONTEXT, {
-			apiKey: STUB,
-			stopSequences: ["END"],
-			frequencyPenalty: 0.8,
-			fetch: captureFetch(responsesUpstream, responsesChunks("ok")),
-		}).result();
-		expect(responsesUpstream[0].body).not.toHaveProperty("stop");
-		expect(responsesUpstream[0].body).not.toHaveProperty("frequency_penalty");
+	it.each([
+		[
+			"OpenAI reasoning",
+			testModel({
+				id: "gpt-5",
+				api: "openai-completions",
+				provider: "custom-proxy",
+				baseUrl: "http://127.0.0.1:9/v1",
+				reasoning: true,
+				maxTokens: 32_000,
+			}),
+			"END",
+		],
+		[
+			"xAI reasoning",
+			testModel({
+				id: "grok-3-mini",
+				api: "openai-completions",
+				provider: "xai",
+				baseUrl: "https://api.x.ai/v1",
+				reasoning: true,
+				contextWindow: 131_072,
+			}),
+			undefined,
+		],
+		[
+			"OpenAI Responses",
+			testModel({
+				id: "gpt-4o-mini",
+				api: "openai-responses",
+				provider: "openai",
+				baseUrl: "https://api.openai.com/v1",
+				contextWindow: 128_000,
+				maxTokens: 16_384,
+			}),
+			undefined,
+		],
+	] as const)("retains stop/penalty capability filtering for %s", async (_name, model, stop) => {
+		const chunks = model.api === "openai-responses" ? responsesChunks("ok") : completionsChunks("ok", model.id);
+		const body = await projected(model, chunks, { stopSequences: ["END"], frequencyPenalty: 0.8 });
+		if (stop) expect(body.stop).toBe(stop);
+		else expect(body).not.toHaveProperty("stop");
+		expect(body).not.toHaveProperty("frequency_penalty");
 	});
 
-	it("forwards stopSequences and frequencyPenalty through the OpenAI/Anthropic shim", async () => {
-		const syntheticModel = buildModel({
-			id: "Qwen/Qwen3-32B",
-			name: "Qwen3 32B",
-			api: "openai-completions",
-			provider: "synthetic",
-			baseUrl: "https://api.synthetic.new/openai/v1",
-			reasoning: false,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 32_768,
-			maxTokens: 8_192,
-		});
+	it.each(["openai", "anthropic"] as const)(
+		"projects stop and frequency penalty through the Synthetic %s shim",
+		async syntheticApiFormat => {
+			const model = testModel({
+				id: "Qwen/Qwen3-32B",
+				api: "openai-completions",
+				provider: "synthetic",
+				baseUrl: "https://api.synthetic.new/openai/v1",
+				contextWindow: 32_768,
+			});
+			const chunks = syntheticApiFormat === "openai" ? completionsChunks("ok", model.id) : anthropicChunks("ok");
+			const body = await projected(model, chunks, {
+				syntheticApiFormat,
+				stopSequences: ["END"],
+				frequencyPenalty: 0.4,
+			});
+			if (syntheticApiFormat === "openai") expect(body).toMatchObject({ stop: "END", frequency_penalty: 0.4 });
+			else {
+				expect(body.stop_sequences).toEqual(["END"]);
+				expect(body).not.toHaveProperty("frequency_penalty");
+			}
+		},
+	);
 
-		const openaiUpstream: CapturedRequest[] = [];
-		await streamSimple(syntheticModel, CONTEXT, {
-			apiKey: STUB,
-			syntheticApiFormat: "openai",
-			stopSequences: ["END"],
-			frequencyPenalty: 0.4,
-			fetch: captureFetch(openaiUpstream, completionsChunks("ok", "Qwen/Qwen3-32B")),
-		}).result();
-		expect(openaiUpstream[0].body.stop).toBe("END");
-		expect(openaiUpstream[0].body.frequency_penalty).toBe(0.4);
-
-		const anthropicUpstream: CapturedRequest[] = [];
-		await streamSimple(syntheticModel, CONTEXT, {
-			apiKey: STUB,
-			syntheticApiFormat: "anthropic",
-			stopSequences: ["END"],
-			frequencyPenalty: 0.4,
-			fetch: captureFetch(anthropicUpstream, anthropicChunks("ok")),
-		}).result();
-		expect(anthropicUpstream[0].body.stop_sequences).toEqual(["END"]);
-		expect(anthropicUpstream[0].body).not.toHaveProperty("frequency_penalty");
-	});
-
-	it("forwards stopSequences and frequencyPenalty through GitLab Duo simple dispatch", async () => {
+	it("projects stop and frequency penalty through the GitLab Duo simple dispatcher", async () => {
 		const duoModels = getGitLabDuoModels();
-		const anthropicDuo = duoModels.find(candidate => candidate.id === "duo-chat-sonnet-4-5");
+		const anthropic = duoModels.find(candidate => candidate.id === "duo-chat-sonnet-4-5");
 		const completionsBase = duoModels.find(candidate => candidate.id === "duo-chat-gpt-5-1");
-		if (!anthropicDuo || !completionsBase) throw new Error("missing GitLab Duo fixture models");
-		const completionsDuo = buildModel({
+		if (!anthropic || !completionsBase) throw new Error("missing GitLab Duo fixture models");
+		const completions = buildModel({
 			...completionsBase,
 			compat: { supportsSamplingParams: true },
 		} as ModelSpec<"openai-completions">);
-
-		const anthropicUpstream: CapturedRequest[] = [];
-		const anthropicInnerFetch = captureFetch(anthropicUpstream, anthropicChunks("ok"));
-		await streamSimple(anthropicDuo, CONTEXT, {
-			apiKey: STUB,
-			stopSequences: ["HALT"],
-			fetch: async (input, init) => {
-				if (String(input).includes("/direct_access")) {
-					return Response.json({ token: STUB, headers: {} });
-				}
-				return anthropicInnerFetch(input, init);
-			},
-		}).result();
-		expect(anthropicUpstream[0].body.stop_sequences).toEqual(["HALT"]);
-
-		const completionsUpstream: CapturedRequest[] = [];
-		const completionsInnerFetch = captureFetch(completionsUpstream, completionsChunks("ok", "gpt-5.1-2025-11-13"));
-		await streamSimple(completionsDuo, CONTEXT, {
-			apiKey: STUB,
-			stopSequences: ["HALT"],
-			frequencyPenalty: 0.5,
-			fetch: async (input, init) => {
-				if (String(input).includes("/direct_access")) {
-					return Response.json({ token: STUB, headers: {} });
-				}
-				return completionsInnerFetch(input, init);
-			},
-		}).result();
-		expect(completionsUpstream[0].body.stop).toBe("HALT");
-		expect(completionsUpstream[0].body.frequency_penalty).toBe(0.5);
+		const stopSequences = ["HALT"];
+		const messages = await projected(anthropic, anthropicChunks("ok"), { stopSequences }, true);
+		expect(messages.stop_sequences).toEqual(["HALT"]);
+		const chat = await projected(
+			completions,
+			completionsChunks("ok", "gpt-5.1-2025-11-13"),
+			{ stopSequences, frequencyPenalty: 0.5 },
+			true,
+		);
+		expect(chat).toMatchObject({ stop: "HALT", frequency_penalty: 0.5 });
 	});
 });

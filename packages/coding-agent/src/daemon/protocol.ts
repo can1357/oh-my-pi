@@ -154,8 +154,12 @@ export type DaemonOp =
 	| { op: "shutdown" };
 
 export interface DaemonLogs {
+	/**
+	 * The output's lines in plain text, as a terminal shows them once replayed: a
+	 * redrawn line appears once, in its last state; `grep` filters these lines.
+	 */
 	text: string;
-	/** PTY output replayed into rendered terminal rows; empty for non-PTY units. */
+	/** PTY output replayed into styled terminal rows; empty for non-PTY units and `grep` reads. */
 	terminalOutput: string;
 	cursor: number;
 	unit: UnitSnapshot;

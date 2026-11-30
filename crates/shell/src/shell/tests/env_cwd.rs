@@ -16,6 +16,7 @@ fn session_with(vars: HashMap<String, String>, cwd: &std::path::Path) -> ShellSe
 		fs: Box::new(slot.clone()),
 		vfs: Some(slot.clone()),
 		runtime,
+		extras: None,
 		output_decoding: None,
 	})
 	.expect("start session");
@@ -106,6 +107,7 @@ async fn session_env_short_temp_matches_pwd_after_cd() {
 		minimizer:     None,
 		filesystem:    Fs::native(),
 		seed:          None,
+		extras:        None,
 	};
 	let mut session = create_session(&config).await.expect("create_session");
 
@@ -312,6 +314,7 @@ async fn session_env_does_not_export_git_repo_location_overrides() {
 		minimizer:     None,
 		filesystem:    Fs::native(),
 		seed:          None,
+		extras:        None,
 	};
 	let mut session = create_session(&config).await.expect("create_session");
 

@@ -1,6 +1,6 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import { signal } from "@oh-my-pi/pi-tui";
+import { type Signal, signal } from "@oh-my-pi/pi-tui";
 import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
 import { createTestTerminal, type TestTerminal, type TestTerminalOptions } from "@oh-my-pi/pi-tui/testing/terminal";
 import { TranscriptWheel } from "../../src/term/transcript-wheel";
@@ -8,7 +8,7 @@ import { TranscriptWheel } from "../../src/term/transcript-wheel";
 let term: TestTerminal;
 let copied: string[];
 
-function mount(lines: readonly string[], options: TestTerminalOptions = {}) {
+function mount(lines: readonly string[] | Signal<readonly string[]>, options: TestTerminalOptions = {}) {
 	copied = [];
 	const layer = signal(false);
 	term = createTestTerminal(
@@ -128,16 +128,9 @@ describe("fullscreen transcript pointer", () => {
 	});
 
 	it("retains a completed selection across focus changes but never copies replacement content or captures inline input", () => {
-		const lines = signal(["old text"]);
+		const lines = signal<readonly string[]>(["old text"]);
 		const screen = signal<"fullscreen" | "inline">("fullscreen");
-		const clipboard: string[] = [];
-		term = createTestTerminal(() => ({ main: <rows lines={lines} /> }), {
-			columns: 20,
-			rows: 4,
-			screen,
-			copyOnSelect: () => false,
-			copySelection: text => clipboard.push(text),
-		});
+		mount(lines, { rows: 4, screen, copyOnSelect: () => false });
 		mouse("press", 0, 0);
 		mouse("release", 0, 2);
 		term.backend.dispatch({ type: "focus", focused: false });
@@ -151,7 +144,7 @@ describe("fullscreen transcript pointer", () => {
 		mouse("press", 0, 0);
 		mouse("release", 0, 2);
 		expect(term.backend.copySelection()).toBe(false);
-		expect(clipboard).toEqual(["old"]);
+		expect(copied).toEqual(["old"]);
 	});
 
 	it("extends a held drag offscreen, including hidden document rows but excluding the dock, then stops", () => {
@@ -201,20 +194,18 @@ describe("fullscreen transcript pointer", () => {
 		expect(term.backend.following).toBe(false);
 	});
 
-	it("accelerates discrete notches, not sub-5ms bursts or the first event after reversing direction", () => {
+	it("accelerates discrete notches (not sub-5ms bursts or the first event after reversing) and ramps OS-accelerated input", () => {
 		const wheel = new TranscriptWheel(true);
 		expect([0, 50, 52, 72, 400].map(t => wheel.lines(-1, t, 0))).toEqual([1, 2, 1, 2, 1]);
 		expect(wheel.lines(1, 420, 0)).toBe(1);
-	});
-
-	it("ramps OS-accelerated wheel input during a sustained gesture and restarts after a pause or reversal", () => {
-		const wheel = new TranscriptWheel(false);
-		const sustained = Array.from({ length: 20 }, (_, i) => wheel.lines(-1, i * 16, 0));
+		// OS-accelerated input ramps during a sustained gesture and restarts after a pause or reversal.
+		const smooth = new TranscriptWheel(false);
+		const sustained = Array.from({ length: 20 }, (_, i) => smooth.lines(-1, i * 16, 0));
 		expect(sustained.slice(0, 4)).toEqual([1, 1, 1, 1]);
 		expect(sustained[6]).toBe(2);
 		expect(sustained.at(-1)).toBe(6);
-		expect(wheel.lines(-1, 400, 0)).toBe(1);
-		expect(wheel.lines(1, 410, 0)).toBe(1);
+		expect(smooth.lines(-1, 400, 0)).toBe(1);
+		expect(smooth.lines(1, 410, 0)).toBe(1);
 	});
 
 	it("copies the visible OSC 66 payload rather than the terminal sequence or its hyperlink target", () => {

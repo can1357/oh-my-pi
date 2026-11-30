@@ -6,7 +6,7 @@ import type { SessionAffinity } from "./affinity";
 import type { CredentialPool } from "./pool";
 import { isSqliteCorruptionError, resolveCredentialIdentityKey, USAGE_REPORT_TTL_MS } from "./sqlite-credential-store";
 import type { AuthCredentialStore } from "./store";
-import { isUsageLimitReached, usageReportMetadataValue, usageReportScopeAccountId } from "./usage-report";
+import { isUsageLimitReached, matchesUsageAccount } from "./usage-report";
 import type { UsageCache, UsageRequestDescriptor } from "./usage-cache";
 import type { AuthCredential, BlocksApi, StoredCredentialBlock } from "./types";
 
@@ -55,6 +55,19 @@ export function modelAccountPolicyBlockScope(modelId: string | undefined): strin
 	return `${MODEL_ACCOUNT_POLICY_BLOCK_SCOPE_PREFIX}${modelId}`;
 }
 
+const MODEL_USAGE_LIMIT_BLOCK_SCOPE_PREFIX = "model-limit:";
+
+/**
+ * Scope key for a usage or rate limit the provider stated for one model only
+ * (Devin "rate limit for this model"), keyed like {@link modelAccountPolicyBlockScope}.
+ * Unlike a policy refusal it carries a reset, so a sibling blocked under it
+ * still offers a retry time.
+ */
+export function modelUsageLimitBlockScope(modelId: string | undefined): string | undefined {
+	if (!modelId || modelId.includes("\0")) return undefined;
+	return `${MODEL_USAGE_LIMIT_BLOCK_SCOPE_PREFIX}${modelId}`;
+}
+
 const SERVICE_TIER_BLOCK_SCOPE_PREFIX = "service-tier:";
 
 /**
@@ -72,16 +85,18 @@ export function serviceTierBlockScope(
 	return `${SERVICE_TIER_BLOCK_SCOPE_PREFIX}${serviceTier}:${modelId}`;
 }
 
-/** Scope keys that a request must check, including model-policy constraints. */
+/** Scope keys that a request must check, including model-policy and model-limit constraints. */
 export function credentialBlockScopesForRequest(
 	strategy: CredentialRankingStrategy | undefined,
 	rankingContext: CredentialRankingContext,
 	blockScope: string | undefined,
 ): readonly string[] {
 	const scopes = strategy?.blockScopes?.(rankingContext) ?? (blockScope ? [blockScope] : []);
-	const modelPolicyScope = modelAccountPolicyBlockScope(rankingContext.modelId);
-	if (!modelPolicyScope || scopes.includes(modelPolicyScope)) return scopes;
-	return [...scopes, modelPolicyScope];
+	const modelScopes = [
+		modelAccountPolicyBlockScope(rankingContext.modelId),
+		modelUsageLimitBlockScope(rankingContext.modelId),
+	].filter((scope): scope is string => scope !== undefined && !scopes.includes(scope));
+	return modelScopes.length === 0 ? scopes : [...scopes, ...modelScopes];
 }
 
 /**
@@ -729,27 +744,11 @@ export class CredentialBlocks implements BlocksApi {
 
 	#findStoredCredentialIdsForUsageReport(report: UsageReport): number[] {
 		if (!this.supportsHealing(report.provider)) return [];
-		const email = usageReportMetadataValue(report, "email")?.toLowerCase();
-		const orgId = usageReportMetadataValue(report, "orgId");
-		const accountId = (
-			usageReportMetadataValue(report, "accountId") ?? usageReportScopeAccountId(report)
-		)?.toLowerCase();
-		if (!email && !accountId) return [];
 		const matches: number[] = [];
 		for (const entry of this.#deps.pool.entries(report.provider)) {
 			const credential = entry.credential;
 			if (credential.type !== "oauth") continue;
-			const credentialEmail = credential.email?.trim().toLowerCase();
-			const credentialAccountId = credential.accountId?.trim().toLowerCase();
-			if (orgId && credential.orgId && orgId !== credential.orgId.trim()) continue;
-			// Every identity dimension present on BOTH sides must agree — the
-			// account id is shared workspace-wide and one email can span
-			// workspaces, so a single-dimension match can cross-link siblings.
-			const emailComparable = Boolean(email && credentialEmail);
-			const accountComparable = Boolean(accountId && credentialAccountId);
-			if (!emailComparable && !accountComparable) continue;
-			if (emailComparable && credentialEmail !== email) continue;
-			if (accountComparable && credentialAccountId !== accountId) continue;
+			if (!matchesUsageAccount(report, credential, { allowMissingOrg: true })) continue;
 			matches.push(entry.id);
 		}
 		return matches;

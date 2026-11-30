@@ -10,12 +10,11 @@
  * The terminal draws it as one fullscreen box (role look `omp.planReview`)
  * and drives it with keys: see {@link PlanReviewModel}.
  */
-import { computed, type JSXNode, type KeyEvent, type UiNode, untrack } from "@oh-my-pi/pi-tui";
+import { computed, type JSXNode, type KeyEvent, type UiNode } from "@oh-my-pi/pi-tui";
 import type { TspMenuItem } from "@oh-my-pi/pi-wire";
 import { sanitizeStatusText } from "../../../modes/view-model/chrome/shared";
-import { findNode } from "../../styles/panels/common";
 import "../../styles/panels/plan-review";
-import { feedField, type KeycapHint, KeycapHints } from "./common";
+import { feedNoteEditor, type KeycapHint, KeycapHints } from "./common";
 import { annotationWhere } from "./plan-review-frame";
 import type { PlanReviewModel } from "./plan-review-model";
 import type { SheetAttributes } from "../sheet";
@@ -41,14 +40,8 @@ export function planReviewSheet(model: PlanReviewModel): SheetAttributes {
 export function PlanReview(props: { readonly model: PlanReviewModel }): JSXNode {
 	const model = props.model;
 	const rev = model.rev;
-	/** The note editor's field, when open (resolving the tree builds it). */
-	const editorNode = (): UiNode | undefined =>
-		untrack(() => model.annotating) ? findNode(root, node => node.kind === "editor") : undefined;
-
 	const onKey = (key: KeyEvent): boolean => {
-		if (model.key(key.id, key.text, key.raw)) return true;
-		const field = editorNode();
-		if (field) feedField(field, { key }, edit => model.editDraft(edit));
+		if (!model.key(key.id, key.text, key.raw)) feedNoteEditor(model, root, { key });
 		return true;
 	};
 
@@ -273,8 +266,7 @@ export function PlanReview(props: { readonly model: PlanReviewModel }): JSXNode 
 			term={() => ({ role: "omp.planReview", review: model, rev: rev() })}
 			onKey={onKey}
 			onPaste={paste => {
-				const field = editorNode();
-				if (field) feedField(field, { paste }, edit => model.editDraft(edit));
+				feedNoteEditor(model, root, { paste });
 				return true;
 			}}
 			onEvent={event => {

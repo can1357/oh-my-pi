@@ -8,7 +8,8 @@
  */
 import { computed, type JSXNode, type UiNode, untrack } from "@oh-my-pi/pi-tui";
 import type { TspSpan, TspText, TspTone } from "@oh-my-pi/pi-wire";
-import { findNode, keyGlyph } from "../../styles/panels/common";
+import { keyGlyph } from "../../styles/panels/common";
+import { findNode } from "../../node-tree";
 import "../../styles/panels/mcp-add-wizard";
 import { ActionButton, feedField } from "./common";
 import { type MCPAddWizardModel, PHASE_AUTH, PHASES, type WizardStatus } from "./mcp-add-wizard-model";

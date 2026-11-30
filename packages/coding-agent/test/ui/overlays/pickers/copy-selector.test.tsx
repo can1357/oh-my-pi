@@ -90,88 +90,82 @@ function ev(
 	};
 }
 
-test("the Copy picker accepts the whole turn or copies the raw text of the clicked preview", async () => {
-	await using ui = await nativeShell();
-	const picked: string[] = [];
-	const text = "more\n```py\nprint(1)\n```";
-	ui.shell.overlays.show(() =>
-		fullscreenMenuView(
-			"copy",
-			<CopySelector
-				entries={[entry("u", null, { role: "user", content: text, timestamp: 1 })]}
-				onPick={content => picked.push(content)}
-				onCancel={noop}
-			/>,
-		),
-	);
-	ui.send({ ev: "action", sf: ui.sf, id: ui.node("picker").id, act: "pick" });
-	const preview = ui.node("section", "b0");
-	// Tern handles the reserved `copy` action locally, bypassing the shared handoff.
-	expect(preview.p.actions).toMatchObject({ click: "pick" });
-	ui.send({ ev: "action", sf: ui.sf, id: preview.id, act: "pick" });
-	expect(picked).toEqual([text, "print(1)"]);
-});
-
-test("the native transcript picker previews the selected code block and hands off its language separately", async () => {
-	await using ui = await nativeShell();
-	const second = "second\nsecond line";
-	const text = `\`\`\`ts\nfirst\n\`\`\`\n\n\`\`\`py\n${second}\n\`\`\``;
+/** A native shell showing a CopySelector over `entries` in the `menu` fullscreen menu. */
+async function showCopy(menu: string, entries: TranscriptEntryLike[]) {
+	const ui = await nativeShell();
 	const picked: { content: string; source: CopyPickSource }[] = [];
 	ui.shell.overlays.show(() =>
 		fullscreenMenuView(
-			"annotate",
+			menu,
 			<CopySelector
-				entries={[
-					entry("turn", null, { role: "user", content: text, timestamp: 1 }),
-					entry("other", "turn", assistant([{ type: "text", text: "other turn" }])),
-				]}
+				entries={entries}
 				onPick={(content, _label, source) => picked.push({ content, source })}
 				onCancel={noop}
 			/>,
 		),
 	);
-	const picker = (): TspPickerProps => ui.node("picker").p as TspPickerProps;
+	const send = (ev: "action" | "activate" | "select", value: string, id = ui.node("picker").id) =>
+		ui.send(ev === "action" ? { ev, sf: ui.sf, id, act: value } : { ev, sf: ui.sf, id, item: value });
+	return {
+		ui,
+		picked,
+		contents: () => picked.map(({ content }) => content),
+		send,
+		picker: () => ui.node("picker").p as TspPickerProps,
+		[Symbol.asyncDispose]: () => ui[Symbol.asyncDispose](),
+	};
+}
+
+test("the Copy picker accepts the whole turn or copies the raw text of the clicked preview", async () => {
+	const text = "more\n```py\nprint(1)\n```";
+	await using copy = await showCopy("copy", [entry("u", null, { role: "user", content: text, timestamp: 1 })]);
+	const { ui, contents, send } = copy;
+	send("action", "pick");
+	const preview = ui.node("section", "b0");
+	// Tern handles the reserved `copy` action locally, bypassing the shared handoff.
+	expect(preview.p.actions).toMatchObject({ click: "pick" });
+	send("action", "pick", preview.id);
+	expect(contents()).toEqual([text, "print(1)"]);
+});
+
+test("the native transcript picker previews the selected code block and hands off its language separately", async () => {
+	const second = "second\nsecond line";
+	const text = `\`\`\`ts\nfirst\n\`\`\`\n\n\`\`\`py\n${second}\n\`\`\``;
+	await using copy = await showCopy("annotate", [
+		entry("turn", null, { role: "user", content: text, timestamp: 1 }),
+		entry("other", "turn", assistant([{ type: "text", text: "other turn" }])),
+	]);
+	const { ui, picked, contents, send, picker } = copy;
 	const turn = picker().items![0]!;
-	ui.send({ ev: "activate", sf: ui.sf, id: ui.node("picker").id, item: turn.id });
-	expect(ui.node("picker").p.selected).toBe(turn.id);
+	send("activate", turn.id);
+	expect(picker().selected).toBe(turn.id);
 	expect(picked).toEqual([]);
 
-	const blocks = picker().actions!.find(action => action.label === "Blocks")!;
-	ui.send({ ev: "action", sf: ui.sf, id: ui.node("picker").id, act: blocks.id });
+	send("action", picker().actions!.find(action => action.label === "Blocks")!.id);
 	const secondRow = picker().items![1]!;
-	ui.send({ ev: "select", sf: ui.sf, id: ui.node("picker").id, item: secondRow.id });
+	send("select", secondRow.id);
 	const preview = ui.node("section");
 	expect(preview.p.role).toBe("omp.picker.block.focused");
 	const code = ui.children(preview).find(child => child.k === "code")!;
-	expect(code.p.text).toBe(second);
-	expect(code.p.lang).toBe("py");
+	expect(code.p).toMatchObject({ text: second, lang: "py" });
 
-	ui.send({ ev: "activate", sf: ui.sf, id: ui.node("picker").id, item: secondRow.id });
-	expect(picked.map(({ content }) => content)).toEqual([second]);
+	send("activate", secondRow.id);
+	expect(contents()).toEqual([second]);
 	expect(picked[0]?.source.block?.language).toBe("py");
 
 	// Tern binds bar actions by keycap: Esc must back out of the blocks, not close the picker.
 	const back = picker().actions!.find(action => action.id === "back")!;
 	expect(back.keys).toContain("esc");
-	ui.send({ ev: "action", sf: ui.sf, id: ui.node("picker").id, act: back.id });
+	send("action", back.id);
 	expect(picker().items!.map(item => item.id)).toEqual(["turn", "other"]);
 });
 
 test("activating a turn without blocks accepts it at once", async () => {
-	await using ui = await nativeShell();
-	const picked: string[] = [];
-	ui.shell.overlays.show(() =>
-		fullscreenMenuView(
-			"annotate",
-			<CopySelector
-				entries={[entry("plain", null, { role: "user", content: "plain prose", timestamp: 1 })]}
-				onPick={content => picked.push(content)}
-				onCancel={noop}
-			/>,
-		),
-	);
-	ui.send({ ev: "activate", sf: ui.sf, id: ui.node("picker").id, item: "plain" });
-	expect(picked).toEqual(["plain prose"]);
+	await using copy = await showCopy("annotate", [
+		entry("plain", null, { role: "user", content: "plain prose", timestamp: 1 }),
+	]);
+	copy.send("activate", "plain");
+	expect(copy.contents()).toEqual(["plain prose"]);
 });
 
 pickerSuite({

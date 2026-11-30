@@ -26,6 +26,7 @@ import {
 	expandEnvVarsDeep,
 	listClaudePluginRoots,
 	loadFilesFromDir,
+	mergeLoadResults,
 	scanSkillsFromDir,
 } from "./helpers";
 
@@ -48,6 +49,15 @@ async function allowedRoots(
 	const { roots, warnings } = await listClaudePluginRoots(ctx.home, ctx.cwd);
 	const flags = await Promise.all(roots.map(root => legacyProviderAllowed(root.path, surface)));
 	return { roots: roots.filter((_, i) => flags[i]), warnings };
+}
+
+/** Run `load` on every plugin root allowed for non-skill/MCP components; results merge in root order after the root-listing warnings. */
+async function loadPerRoot<T>(
+	ctx: LoadContext,
+	load: (root: ClaudePluginRoot) => Promise<LoadResult<T>>,
+): Promise<LoadResult<T>> {
+	const { roots, warnings } = await allowedRoots(ctx, "other");
+	return mergeLoadResults([{ items: [], warnings }, ...(await Promise.all(roots.map(root => load(root))))]);
 }
 
 interface ClaudePluginManifest {
@@ -307,24 +317,14 @@ async function loadSkills(ctx: LoadContext): Promise<LoadResult<Skill>> {
 // =============================================================================
 
 async function loadRules(ctx: LoadContext): Promise<LoadResult<Rule>> {
-	const { roots, warnings: rootWarnings } = await allowedRoots(ctx, "other");
-	const warnings = [...rootWarnings];
-	const results = await Promise.all(
-		roots.map(root =>
-			loadFilesFromDir<Rule>(ctx, path.join(root.path, "rules"), PROVIDER_ID, root.scope, {
-				extensions: ["md", "mdc"],
-				origin: root.origin,
-				transform: (name, content, filePath, source) =>
-					discoverRuleFromMarkdown(name, content, filePath, source, { stripNamePattern: /\.(md|mdc)$/ }),
-			}),
-		),
+	return loadPerRoot(ctx, root =>
+		loadFilesFromDir<Rule>(ctx, path.join(root.path, "rules"), PROVIDER_ID, root.scope, {
+			extensions: ["md", "mdc"],
+			origin: root.origin,
+			transform: (name, content, filePath, source) =>
+				discoverRuleFromMarkdown(name, content, filePath, source, { stripNamePattern: /\.(md|mdc)$/ }),
+		}),
 	);
-	const items: Rule[] = [];
-	for (const result of results) {
-		items.push(...result.items);
-		if (result.warnings) warnings.push(...result.warnings);
-	}
-	return { items, warnings };
 }
 
 // =============================================================================
@@ -332,77 +332,59 @@ async function loadRules(ctx: LoadContext): Promise<LoadResult<Rule>> {
 // =============================================================================
 
 async function loadSlashCommands(ctx: LoadContext): Promise<LoadResult<SlashCommand>> {
-	const items: SlashCommand[] = [];
-	const warnings: string[] = [];
-
-	const { roots, warnings: rootWarnings } = await allowedRoots(ctx, "other");
-	warnings.push(...rootWarnings);
-
-	const results = await Promise.all(
-		roots.map(async root => {
-			const { dirs: commandsDirs, warnings: resolveWarnings } = await resolvePluginDir(root, {
-				manifestKeys: ["commands", "slash-commands"],
-				fallback: "commands",
-				includeFallback: false,
-			});
-			const commandResults = await Promise.all(
-				commandsDirs.map(async dir => {
-					try {
-						const stats = await fs.stat(dir);
-						if (stats.isFile()) {
-							if (path.extname(dir) !== ".md") return { items: [], warnings: [] };
-							const content = await readFile(dir);
-							if (content === null) return { items: [], warnings: [`Failed to read file: ${dir}`] };
-							const cmdName = path.basename(dir).replace(/\.md$/, "");
-							return {
-								items: [
-									{
-										name: root.plugin ? `${root.plugin}:${cmdName}` : cmdName,
-										path: dir,
-										// Claude Code parity: resolve ${CLAUDE_PLUGIN_ROOT} /
-										// ${OMP_PLUGIN_ROOT} in command Markdown bodies (#20165).
-										content: substitutePluginRoot(content, root.path),
-										level: root.scope,
-										_source: createSourceMeta(PROVIDER_ID, dir, root.scope, root.origin),
-									},
-								],
-								warnings: [],
-							};
-						}
-					} catch {
-						// Missing entries behave like missing directories: no items, no warning.
+	return loadPerRoot(ctx, async root => {
+		const { dirs: commandsDirs, warnings: resolveWarnings } = await resolvePluginDir(root, {
+			manifestKeys: ["commands", "slash-commands"],
+			fallback: "commands",
+			includeFallback: false,
+		});
+		const commandResults = await Promise.all(
+			commandsDirs.map(async (dir): Promise<LoadResult<SlashCommand>> => {
+				try {
+					const stats = await fs.stat(dir);
+					if (stats.isFile()) {
+						if (path.extname(dir) !== ".md") return { items: [], warnings: [] };
+						const content = await readFile(dir);
+						if (content === null) return { items: [], warnings: [`Failed to read file: ${dir}`] };
+						const cmdName = path.basename(dir).replace(/\.md$/, "");
+						return {
+							items: [
+								{
+									name: root.plugin ? `${root.plugin}:${cmdName}` : cmdName,
+									path: dir,
+									// Claude Code parity: resolve ${CLAUDE_PLUGIN_ROOT} /
+									// ${OMP_PLUGIN_ROOT} in command Markdown bodies (#20165).
+									content: substitutePluginRoot(content, root.path),
+									level: root.scope,
+									_source: createSourceMeta(PROVIDER_ID, dir, root.scope, root.origin),
+								},
+							],
+							warnings: [],
+						};
 					}
-					return loadFilesFromDir<SlashCommand>(ctx, dir, PROVIDER_ID, root.scope, {
-						extensions: ["md"],
-						origin: root.origin,
-						transform: (name, content, filePath, source) => {
-							const cmdName = name.replace(/\.md$/, "");
-							return {
-								name: root.plugin ? `${root.plugin}:${cmdName}` : cmdName,
-								path: filePath,
-								// Claude Code parity: resolve ${CLAUDE_PLUGIN_ROOT} /
-								// ${OMP_PLUGIN_ROOT} in command Markdown bodies (#20165).
-								content: substitutePluginRoot(content, root.path),
-								level: root.scope,
-								_source: source,
-							};
-						},
-					});
-				}),
-			);
-			return { commandResults, resolveWarnings };
-		}),
-	);
-
-	for (const { commandResults, resolveWarnings } of results) {
-		warnings.push(...resolveWarnings);
-		for (const commandResult of commandResults) {
-			items.push(...commandResult.items);
-			if (commandResult.warnings) warnings.push(...commandResult.warnings);
-		}
-	}
-
-	return { items, warnings };
+				} catch {
+					// Missing entries behave like missing directories: no items, no warning.
+				}
+				return loadFilesFromDir<SlashCommand>(ctx, dir, PROVIDER_ID, root.scope, {
+					extensions: ["md"],
+					origin: root.origin,
+					transform: (name, content, filePath, source) => {
+						const cmdName = name.replace(/\.md$/, "");
+						return {
+							name: root.plugin ? `${root.plugin}:${cmdName}` : cmdName,
+							path: filePath,
+							// Claude Code parity: resolve ${CLAUDE_PLUGIN_ROOT} /
+							// ${OMP_PLUGIN_ROOT} in command Markdown bodies (#20165).
+							content: substitutePluginRoot(content, root.path),
+							level: root.scope,
+							_source: source,
+						};
+					},
+				});
+			}),
+		);
+		return mergeLoadResults([{ items: [], warnings: resolveWarnings }, ...commandResults]);
+	});
 }
 
 // =============================================================================
@@ -410,47 +392,29 @@ async function loadSlashCommands(ctx: LoadContext): Promise<LoadResult<SlashComm
 // =============================================================================
 
 async function loadHooks(ctx: LoadContext): Promise<LoadResult<Hook>> {
-	const items: Hook[] = [];
-	const warnings: string[] = [];
-
-	const { roots, warnings: rootWarnings } = await allowedRoots(ctx, "other");
-	warnings.push(...rootWarnings);
-
 	const hookTypes = ["pre", "post"] as const;
-
-	const loadTasks: { root: ClaudePluginRoot; hookType: "pre" | "post" }[] = [];
-	for (const root of roots) {
-		for (const hookType of hookTypes) {
-			loadTasks.push({ root, hookType });
-		}
-	}
-
-	const results = await Promise.all(
-		loadTasks.map(async ({ root, hookType }) => {
-			const hooksDir = path.join(root.path, "hooks", hookType);
-			return loadFilesFromDir<Hook>(ctx, hooksDir, PROVIDER_ID, root.scope, {
-				origin: root.origin,
-				transform: (name, _content, filePath, source) => {
-					const toolName = name.replace(/\.(sh|bash|zsh|fish)$/, "");
-					return {
-						name,
-						path: filePath,
-						type: hookType,
-						tool: toolName,
-						level: root.scope,
-						_source: source,
-					};
-				},
-			});
-		}),
+	return loadPerRoot(ctx, async root =>
+		mergeLoadResults(
+			await Promise.all(
+				hookTypes.map(hookType =>
+					loadFilesFromDir<Hook>(ctx, path.join(root.path, "hooks", hookType), PROVIDER_ID, root.scope, {
+						origin: root.origin,
+						transform: (name, _content, filePath, source) => {
+							const toolName = name.replace(/\.(sh|bash|zsh|fish)$/, "");
+							return {
+								name,
+								path: filePath,
+								type: hookType,
+								tool: toolName,
+								level: root.scope,
+								_source: source,
+							};
+						},
+					}),
+				),
+			),
+		),
 	);
-
-	for (const result of results) {
-		items.push(...result.items);
-		if (result.warnings) warnings.push(...result.warnings);
-	}
-
-	return { items, warnings };
 }
 
 // =============================================================================
@@ -458,38 +422,22 @@ async function loadHooks(ctx: LoadContext): Promise<LoadResult<Hook>> {
 // =============================================================================
 
 async function loadTools(ctx: LoadContext): Promise<LoadResult<CustomTool>> {
-	const items: CustomTool[] = [];
-	const warnings: string[] = [];
-
-	const { roots, warnings: rootWarnings } = await allowedRoots(ctx, "other");
-	warnings.push(...rootWarnings);
-
-	const results = await Promise.all(
-		roots.map(async root => {
-			const toolsDir = path.join(root.path, "tools");
-			return loadFilesFromDir<CustomTool>(ctx, toolsDir, PROVIDER_ID, root.scope, {
-				extensions: ["ts", "js"],
-				origin: root.origin,
-				transform: (name, _content, filePath, source) => {
-					const toolName = name.replace(/\.(ts|js)$/, "");
-					return {
-						name: toolName,
-						path: filePath,
-						description: `${toolName} custom tool`,
-						level: root.scope,
-						_source: source,
-					};
-				},
-			});
+	return loadPerRoot(ctx, root =>
+		loadFilesFromDir<CustomTool>(ctx, path.join(root.path, "tools"), PROVIDER_ID, root.scope, {
+			extensions: ["ts", "js"],
+			origin: root.origin,
+			transform: (name, _content, filePath, source) => {
+				const toolName = name.replace(/\.(ts|js)$/, "");
+				return {
+					name: toolName,
+					path: filePath,
+					description: `${toolName} custom tool`,
+					level: root.scope,
+					_source: source,
+				};
+			},
 		}),
 	);
-
-	for (const result of results) {
-		items.push(...result.items);
-		if (result.warnings) warnings.push(...result.warnings);
-	}
-
-	return { items, warnings };
 }
 
 // =============================================================================

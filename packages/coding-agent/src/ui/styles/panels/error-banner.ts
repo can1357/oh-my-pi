@@ -1,9 +1,4 @@
-/**
- * The error banner's terminal look: a blank row, an error-colored rule, the
- * message (the first line bold, every line indented under the `✘`, at most
- * four rows then a muted `… +N more lines` hint), the muted dismissal note,
- * and a closing rule.
- */
+/** The error banner: the message between error rules, capped at four rows, then the dismissal note. */
 import { type Block, defineRolePainter } from "@oh-my-pi/pi-tui/term/paint";
 import { wrap } from "@oh-my-pi/pi-tui/text/width";
 import { terminalPaddingX } from "../terminal-padding";

@@ -5,10 +5,7 @@ import { screenSuite, single } from "./harness";
 
 screenSuite("skill-message", corpusCase => {
 	const inputs = corpusCase.inputs as {
-		message: {
-			content: SkillMessageProps["content"];
-			details?: SkillMessageProps["details"];
-		};
+		message: { content: SkillMessageProps["content"]; details?: SkillMessageProps["details"] };
 		imageLinks: string[];
 	};
 	const expanded = signal(false);

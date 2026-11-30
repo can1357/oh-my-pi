@@ -32,6 +32,8 @@ import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { TspText } from "@oh-my-pi/pi-wire";
 import type {
+	TranscriptBlock as PresentedTranscriptBlock,
+	TranscriptEvent,
 	TranscriptPresentation,
 	TranscriptPresenter as PresenterFn,
 } from "../../extensibility/extensions/render-types";
@@ -59,6 +61,7 @@ import type { ToolCommandMounted } from "../../ui/tools/tool-command";
 import type { BlockOptions, Shell, TranscriptBlock, ViewList } from "../../ui/shell";
 import { holdSettle, mountNode } from "../../ui/shell";
 import { type ExecRun, ExecRunBlock } from "../../ui/transcript/exec-run";
+import type { FleetView } from "../../ui/fleet/types";
 import { cardExpansion } from "../../ui/transcript/expansion";
 import { PresentedBlock, presentedMode } from "../../ui/transcript/figures/presented-block";
 import { SpotlightNotice } from "../../ui/transcript/figures/spotlight";
@@ -72,6 +75,7 @@ import {
 import { ThinkingRateMeter } from "../../session/transcript/thinking-speed";
 import { ReadGroup, ReadGroupBlock, type ReadResult } from "../../ui/transcript/read-group";
 import { ToolBlock, ToolCall, type ToolCallResult, type ToolPresentation } from "../../ui/transcript/tool-block";
+import { TodoReminder, TtsrNotice } from "../../ui/transcript/messages/notices";
 import { type MessageFaceEnv, type MessageFaceOptions, messageFace } from "./messages";
 import type {
 	AssistantView,
@@ -128,6 +132,8 @@ export interface PresenterHost {
 	openSpotlight?(spotlight: SpotlightDetails, reduced: string): void;
 	/** A reply's transcript action (`retry`, `copy-answer`, …). */
 	onAssistantAction?(act: string, message: AssistantMessage | undefined, copyText?: string): void;
+	/** The session's fleet: task rows unfold as threads, prose mentions of its items become chips. */
+	readonly fleet?: FleetView;
 	/** What message faces read (prompts, custom messages, summaries). */
 	readonly messages: MessageFaceEnv;
 }
@@ -319,6 +325,7 @@ export class TranscriptPresenter {
 			turnUsage: signals.turnUsage,
 			rewound: signals.rewound,
 			thinkingRate,
+			...(this.#host.fleet ? { fleet: this.#host.fleet } : {}),
 			actions: this.#host.onAssistantAction !== undefined,
 			textRenderers: () => {
 				this.#rendererRevision();
@@ -428,6 +435,41 @@ export class TranscriptPresenter {
 		return block;
 	}
 
+	// ─── Session events ─────────────────────────────────────────────────────
+
+	/**
+	 * Mount a session event's notice (a TTSR hit, a todo reminder), drawn as the presenters ask;
+	 * settled at once. `event` keeps its `type` but may change while the block is on screen (a TTSR
+	 * hit merging more rules): its notice and the presenters' answer follow.
+	 */
+	presentEvent(event: Accessor<TranscriptEvent>): TranscriptBlock {
+		const { display } = this.#host;
+		const id = `${untrack(event).type}:${++nextEventId}`;
+		const presented = computed((): PresentedTranscriptBlock => ({ type: "event", id, event: event() }));
+		const packed = signal(false);
+		const factory = () => {
+			const fold = cardExpansion(display.toolOutputExpanded);
+			const presentation = computed(() => this.presentationOf(presented()));
+			this.#watchPresentation(() => block, presentation);
+			const visible = () => display.toolActivity() !== "hidden";
+			return (
+				<PresentedBlockNode
+					block={presented}
+					presentation={presentation}
+					expanded={fold.expanded}
+					onToggle={fold.toggle}
+					activityVisible={visible}
+					packed={packed}
+				>
+					{eventFace(event, fold, visible)}
+				</PresentedBlockNode>
+			);
+		};
+		const block = this.#mount(factory, { compact: packed });
+		this.#settle(block);
+		return block;
+	}
+
 	// ─── Tool calls ─────────────────────────────────────────────────────────
 
 	presentToolCall(spec: ToolCallSpec, options?: { readonly before?: TranscriptBlock }): PendingTool {
@@ -464,7 +506,8 @@ export class TranscriptPresenter {
 			...(spec.timestamp !== undefined ? { timestamp: spec.timestamp } : {}),
 		});
 		const editMode = toolEditMode(spec.name, spec.tool);
-		if (editMode) call.setRenderContext({ editMode });
+		const fleet = spec.name === "task" && builtIn ? this.#host.fleet : undefined;
+		if (editMode || fleet) call.setRenderContext({ ...(editMode ? { editMode } : {}), ...(fleet ? { fleet } : {}) });
 		const presentedId = signal(spec.id);
 		// A live `todo` result strikes the tasks it completed through on the spinner clock, which the
 		// look plays only while the block is live: the card holds its settle for the strike while it
@@ -788,6 +831,34 @@ function PresentedBlockNode(props: {
 		>
 			{props.children}
 		</PresentedBlock>
+	);
+}
+
+/** Event blocks mounted so far: the counter behind their process-unique ids. */
+let nextEventId = 0;
+
+/** omp's own notice for `event`, folding with `fold`; a TTSR notice lists the rules `event` has now. */
+function eventFace(
+	event: Accessor<TranscriptEvent>,
+	fold: { readonly expanded: Accessor<boolean>; readonly toggle: (collapsed: boolean) => void },
+	visible: Accessor<boolean>,
+): JSXNode {
+	const first = untrack(event);
+	if (first.type === "todo_reminder")
+		return (
+			<TodoReminder todos={first.todos} attempt={first.attempt} maxAttempts={first.maxAttempts} visible={visible} />
+		);
+	const rules = () => {
+		const current = event();
+		return current.type === "ttsr_triggered" ? current.rules : first.rules;
+	};
+	return (
+		<TtsrNotice
+			rules={rules}
+			expanded={fold.expanded}
+			onToggle={expanded => fold.toggle(!expanded)}
+			visible={visible}
+		/>
 	);
 }
 

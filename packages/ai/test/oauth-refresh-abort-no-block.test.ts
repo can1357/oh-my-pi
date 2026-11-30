@@ -58,6 +58,20 @@ describe("abandoned OAuth refresh", () => {
 		return storage;
 	}
 
+	async function seededStorage(expiresIn: number, count = 1): Promise<AuthStorage> {
+		const storage = await openStorage();
+		await storage.credentials.set(
+			"anthropic",
+			Array.from({ length: count }, (_, i) => ({
+				type: "oauth" as const,
+				access: `a${i + 1}`,
+				refresh: `r${i + 1}`,
+				expires: Date.now() + expiresIn,
+			})),
+		);
+		return storage;
+	}
+
 	/** What another omp process sharing the agent dir sees. */
 	async function peerHealth(): Promise<string> {
 		const peer = await openStorage();
@@ -90,36 +104,20 @@ describe("abandoned OAuth refresh", () => {
 		};
 	}
 
-	test("refreshes refused during shutdown leave peers healthy", async () => {
-		const storage = await openStorage();
-		await storage.credentials.set("anthropic", [
-			{ type: "oauth", access: "a1", refresh: "r1", expires: Date.now() - 60_000 },
-			{ type: "oauth", access: "a2", refresh: "r2", expires: Date.now() - 60_000 },
-		]);
+	test.each([
+		{ name: "refreshes refused during shutdown", expires: -60_000, key: undefined },
+		{ name: "a still-valid token served during shutdown", expires: HOUR_MS, key: "a1" },
+	])("$name leave peers healthy", async ({ expires, key }) => {
+		const storage = await seededStorage(expires, 2);
 		const finishShutdown = await beginShutdown(storage);
-		expect(await storage.keys.get("anthropic", "s1", { modelId: MODEL })).toBeUndefined();
-		await finishShutdown();
-
-		expect(await peerHealth()).toBe("healthy");
-	});
-
-	test("a still-valid token is served during shutdown", async () => {
-		const storage = await openStorage();
-		await storage.credentials.set("anthropic", [
-			{ type: "oauth", access: "fresh", refresh: "r1", expires: Date.now() + HOUR_MS },
-		]);
-		const finishShutdown = await beginShutdown(storage);
-		expect(await storage.keys.get("anthropic", "s1", { modelId: MODEL })).toBe("fresh");
+		expect(await storage.keys.get("anthropic", "s1", { modelId: MODEL })).toBe(key);
 		await finishShutdown();
 
 		expect(await peerHealth()).toBe("healthy");
 	});
 
 	test("a refresh the caller cancelled leaves peers healthy", async () => {
-		const storage = await openStorage();
-		await storage.credentials.set("anthropic", [
-			{ type: "oauth", access: "a1", refresh: "r1", expires: Date.now() - 60_000 },
-		]);
+		const storage = await seededStorage(-60_000);
 		tokenExchange = { started: Promise.withResolvers<void>(), release: Promise.withResolvers<void>() };
 		const controller = new AbortController();
 		const key = storage.keys.get("anthropic", "s1", { modelId: MODEL, signal: controller.signal });
@@ -134,10 +132,7 @@ describe("abandoned OAuth refresh", () => {
 	});
 
 	test("cancelling a request that joined another's refresh leaves peers healthy", async () => {
-		const storage = await openStorage();
-		await storage.credentials.set("anthropic", [
-			{ type: "oauth", access: "a1", refresh: "r1", expires: Date.now() + HOUR_MS },
-		]);
+		const storage = await seededStorage(HOUR_MS);
 		tokenExchange = { started: Promise.withResolvers<void>(), release: Promise.withResolvers<void>() };
 		// An auth-retry re-mints the still-valid token; its exchange is held open.
 		const forced = storage.keys.get("anthropic", "s1", { modelId: MODEL, forceRefresh: true });

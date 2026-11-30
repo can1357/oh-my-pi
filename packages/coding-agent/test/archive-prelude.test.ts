@@ -29,62 +29,64 @@ import { sessionDirForCwd } from "@oh-my-pi/pi-coding-agent/session/session-path
 import { syncTranscripts } from "@oh-my-pi/pi-coding-agent/daemon/modules/transcripts";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { getConfigRootDir, removeSyncWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
-import { makeAssistantMessage } from "./session-manager/helpers";
 
 const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
 let root: string;
 let app: string;
 let lib: string;
 
-/**
- * Writes a session file with mtime `at` and an id starting with `label`; returns the id.
- * `reply` answers the prompt with that text, `answered` with a stock reply.
- */
+const at = (minute: number) => `2024-06-01T10:${String(minute).padStart(2, "0")}:00.000Z`;
+let nextEntry = 0;
+const entry = (time: string, message: Record<string, unknown>) => ({
+	type: "message",
+	id: `e${nextEntry++}`,
+	parentId: null,
+	timestamp: time,
+	runtime: { version: "19.1.1" },
+	message: { timestamp: 1, ...message },
+});
+const user = (time: string, text: string) => entry(time, { role: "user", content: text });
+const assistant = (time: string, content: unknown[]) =>
+	entry(time, { role: "assistant", content, model: "model-a", provider: "test", api: "test" });
+const toolCall = (id: string, name: string, args: Record<string, unknown>) => ({
+	type: "toolCall",
+	id,
+	name,
+	arguments: args,
+});
+const toolResult = (time: string, callId: string, tool: string, text: string, isError = false) =>
+	entry(time, { role: "toolResult", toolCallId: callId, toolName: tool, content: [{ type: "text", text }], isError });
+
+/** Writes a transcript at `file`; its header carries `start` and its mtime is `mtime` (default: last entry's time). */
+function writeTranscript(
+	file: string,
+	id: string,
+	cwd: string,
+	entries: { timestamp: string }[],
+	start = entries[0]?.timestamp ?? at(0),
+	mtime = entries.at(-1)?.timestamp ?? start,
+): string {
+	fs.mkdirSync(path.dirname(file), { recursive: true });
+	const header = { type: "session", version: 3, id, timestamp: start, cwd };
+	fs.writeFileSync(file, `${[header, ...entries].map(line => JSON.stringify(line)).join("\n")}\n`);
+	fs.utimesSync(file, new Date(mtime), new Date(mtime));
+	return file;
+}
+
+/** Writes a session of `cwd` started (and last modified) at `at` with an id starting `label`; returns the id. */
 function writeSession(
 	cwd: string,
 	label: string,
-	at: string,
-	options: { prompt?: string; answered?: boolean; reply?: string; toolOutput?: string } = {},
+	time: string,
+	options: { prompt?: string; reply?: string; toolOutput?: string } = {},
 ): string {
-	const time = new Date(at);
-	const later = new Date(time.getTime() + 1000).toISOString();
+	const later = new Date(Date.parse(time) + 1000).toISOString();
 	const id = `${label}-${crypto.randomUUID()}`;
-	const dir = sessionDirForCwd(cwd);
-	fs.mkdirSync(dir, { recursive: true });
-	const entries: unknown[] = [{ type: "session", version: 3, id, timestamp: at, cwd }];
-	if (options.prompt) {
-		entries.push({
-			type: "message",
-			id: "u1",
-			parentId: null,
-			timestamp: at,
-			message: { role: "user", content: options.prompt, timestamp: 1 },
-		});
-	}
-	if (options.answered || options.reply) {
-		const message = makeAssistantMessage();
-		if (options.reply) message.content = [{ type: "text", text: options.reply }];
-		entries.push({ type: "message", id: "a1", parentId: "u1", timestamp: later, message });
-	}
-	if (options.toolOutput) {
-		entries.push({
-			type: "message",
-			id: "t1",
-			parentId: "a1",
-			timestamp: later,
-			message: {
-				role: "toolResult",
-				toolCallId: "c1",
-				toolName: "bash",
-				content: [{ type: "text", text: options.toolOutput }],
-				isError: false,
-				timestamp: 1,
-			},
-		});
-	}
-	const file = path.join(dir, `${time.getTime()}_${id}.jsonl`);
-	fs.writeFileSync(file, `${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`);
-	fs.utimesSync(file, time, time);
+	const entries = [];
+	if (options.prompt) entries.push(user(time, options.prompt));
+	if (options.reply) entries.push(assistant(later, [{ type: "text", text: options.reply }]));
+	if (options.toolOutput) entries.push(toolResult(later, "c1", "bash", options.toolOutput));
+	writeTranscript(path.join(sessionDirForCwd(cwd), `${Date.parse(time)}_${id}.jsonl`), id, cwd, entries, time, time);
 	return id;
 }
 
@@ -121,10 +123,10 @@ describe("archive prelude", () => {
 	let libSession: string;
 
 	beforeEach(() => {
-		oldApp = writeSession(app, "app-old", "2024-01-01T00:00:00.000Z", { prompt: "old work", answered: true });
-		newApp = writeSession(app, "app-new", "2024-03-01T00:00:00.000Z", { prompt: "fix login", answered: true });
+		oldApp = writeSession(app, "app-old", "2024-01-01T00:00:00.000Z", { prompt: "old work", reply: "ok" });
+		newApp = writeSession(app, "app-new", "2024-03-01T00:00:00.000Z", { prompt: "fix login", reply: "ok" });
 		writeSession(app, "app-empty", "2024-04-01T00:00:00.000Z");
-		libSession = writeSession(lib, "lib", "2024-02-01T00:00:00.000Z", { prompt: "lib refactor", answered: true });
+		libSession = writeSession(lib, "lib", "2024-02-01T00:00:00.000Z", { prompt: "lib refactor", reply: "ok" });
 		writeSession(path.join(root, "idle"), "idle", "2024-05-01T00:00:00.000Z");
 		recordSessionRecap(newApp, app, "first recap");
 		recordSessionRecap(newApp, app, "second recap");
@@ -155,6 +157,8 @@ describe("archive prelude", () => {
 		expect(global.map(session => session.id)).toEqual([newApp, libSession]);
 		const other = await call<ArchiveSession[]>({ action: "sessions", project: "../lib" });
 		expect(other.map(session => session.id)).toEqual([libSession]);
+		// A misspelled option is rejected rather than falling back to the default scope.
+		await expect(call({ action: "sessions", projects: "*" })).rejects.toThrow("invalid arguments");
 	});
 
 	it("resolves a session by id prefix with its full recap journal and its own prompts", async () => {
@@ -220,10 +224,6 @@ describe("archive prelude", () => {
 		expect(recaps(await call({ action: "recaps", project: "*", limit: 2 }))).toEqual(["lib recap", "second recap"]);
 	});
 
-	it("rejects misspelled options instead of falling back to the default scope", async () => {
-		await expect(call({ action: "sessions", projects: "*" })).rejects.toThrow("invalid arguments");
-	});
-
 	it("narrows listings to a time window", async () => {
 		const ids = (sessions: ArchiveSession[]) => sessions.map(session => session.id);
 		expect(ids(await call({ action: "sessions", since: "2024-02-15" }))).toEqual([newApp]);
@@ -243,44 +243,6 @@ describe("archive prelude", () => {
 });
 
 describe("archive activity", () => {
-	const at = (minute: number) => `2024-06-01T10:${String(minute).padStart(2, "0")}:00.000Z`;
-	let nextEntry = 0;
-	const entry = (time: string, message: Record<string, unknown>) => ({
-		type: "message",
-		id: `e${nextEntry++}`,
-		parentId: null,
-		timestamp: time,
-		runtime: { version: "19.1.1" },
-		message: { timestamp: 1, ...message },
-	});
-	const user = (time: string, text: string) => entry(time, { role: "user", content: text });
-	const assistant = (time: string, content: unknown[]) =>
-		entry(time, { role: "assistant", content, model: "model-a", provider: "test", api: "test" });
-	const toolCall = (id: string, name: string, args: Record<string, unknown>) => ({
-		type: "toolCall",
-		id,
-		name,
-		arguments: args,
-	});
-	const toolResult = (time: string, callId: string, tool: string, text: string, isError = false) =>
-		entry(time, {
-			role: "toolResult",
-			toolCallId: callId,
-			toolName: tool,
-			content: [{ type: "text", text }],
-			isError,
-		});
-
-	/** Writes a transcript at `file` whose mtime is its last entry's time. */
-	function writeTranscript(file: string, id: string, cwd: string, entries: { timestamp: string }[]): string {
-		const header = { type: "session", version: 3, id, timestamp: entries[0]?.timestamp ?? at(0), cwd };
-		fs.mkdirSync(path.dirname(file), { recursive: true });
-		fs.writeFileSync(file, `${[header, ...entries].map(line => JSON.stringify(line)).join("\n")}\n`);
-		const mtime = new Date(entries.at(-1)?.timestamp ?? at(0));
-		fs.utimesSync(file, mtime, mtime);
-		return file;
-	}
-
 	/** A top-level session file of `cwd`. */
 	function sessionFile(cwd: string, id: string): string {
 		return path.join(sessionDirForCwd(cwd), `2024-06-01T10-00-00-000Z_${id}.jsonl`);
@@ -352,16 +314,21 @@ describe("archive activity", () => {
 	});
 
 	it("filters calls by tool, argument and result regexes, failure, and window", async () => {
-		expect(callIds(await call({ action: "calls", tool: "bash" }))).toEqual(["c3", "c1"]);
-		expect(callIds(await call({ action: "calls", tool: ["read", "grep"] }))).toEqual(["c2"]);
-		expect(callIds(await call({ action: "calls", match: "^/usr/bin/sed\\b" }))).toEqual(["c1"]);
-		expect(callIds(await call({ action: "calls", result: "ILLEGAL OPTION", flags: "i" }))).toEqual(["c1"]);
-		expect(callIds(await call({ action: "calls", error: true }))).toEqual(["c1"]);
-		expect(callIds(await call({ action: "calls", error: false }))).toEqual(["c3", "c2"]);
-		expect(callIds(await call({ action: "calls", since: at(3), until: at(6) }))).toEqual(["c2"]);
-		expect(callIds(await call({ action: "calls", limit: 1 }))).toEqual(["c3"]);
-		// Look-around falls back to PCRE2, as in the grep tool.
-		expect(callIds(await call({ action: "calls", match: "(?<=/usr/bin/)sed\\b" }))).toEqual(["c1"]);
+		const cases: Array<[Record<string, unknown>, string[]]> = [
+			[{ tool: "bash" }, ["c3", "c1"]],
+			[{ tool: ["read", "grep"] }, ["c2"]],
+			[{ match: "^/usr/bin/sed\\b" }, ["c1"]],
+			[{ result: "ILLEGAL OPTION", flags: "i" }, ["c1"]],
+			[{ error: true }, ["c1"]],
+			[{ error: false }, ["c3", "c2"]],
+			[{ since: at(3), until: at(6) }, ["c2"]],
+			[{ limit: 1 }, ["c3"]],
+			// Look-around falls back to PCRE2, as in the grep tool.
+			[{ match: "(?<=/usr/bin/)sed\\b" }, ["c1"]],
+		];
+		for (const [filter, expected] of cases) {
+			expect(callIds(await call({ action: "calls", ...filter })), JSON.stringify(filter)).toEqual(expected);
+		}
 		await expect(call({ action: "calls", match: "x", flags: "g" })).rejects.toThrow("flags may hold only");
 	});
 

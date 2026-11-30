@@ -11,12 +11,18 @@
  * following the highlighted row.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
-import { type Block, defineRolePainter, EMPTY_BLOCK, type Painter } from "@oh-my-pi/pi-tui/term/paint";
+import {
+	type Block,
+	defineRolePainter,
+	EMPTY_BLOCK,
+	type PaintContext,
+	type Painter,
+} from "@oh-my-pi/pi-tui/term/paint";
 import { highlightCode } from "@oh-my-pi/pi-tui/text/highlight";
 import { renderMarkdown } from "@oh-my-pi/pi-tui/text/markdown/index";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { padTo, replaceTabs, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
-import type { AskDialogModel, AskFoldSummary, AskRow } from "../../overlays/panels/ask-dialog";
+import type { AskDialogModel, AskFoldSummary, AskPill, AskRow } from "../../overlays/panels/ask-dialog";
 import { foldPills, inlineCodeSpans, inlineText } from "../../overlays/panels/ask-dialog";
 import { bindingGlyph, boxRows, termOf } from "./common";
 
@@ -72,17 +78,27 @@ function previewRows(theme: Theme, preview: string, width: number): string[] {
 	return out;
 }
 
-function chipsLine(theme: Theme, summary: AskFoldSummary): string {
-	const note = (text: string | undefined) => (text ? theme.fg("dim", `  ✎ ${truncate(text, 60, "…")}`) : "");
-	if (summary.kind === "answer") return `${theme.fg("muted", summary.text.replace(/\s+/g, " "))}${note(summary.note)}`;
-	const { shown, hidden } = foldPills(summary.pills);
+/** ` ✎ note` (dim, cut at 60 cells) after an answer, or "" without one. */
+function noteSuffix(theme: Theme, note: string | undefined): string {
+	return note ? theme.fg("dim", `  ✎ ${truncate(note, 60, "…")}`) : "";
+}
+
+/** A folded choice as chips (chosen ones `✓`, overflow `+N`), then its note once a pill is chosen; shared with the HTML form fold. */
+export function pillChipsLine(theme: Theme, pills: readonly AskPill[], note: string | undefined): string {
+	const { shown, hidden } = foldPills(pills);
 	const chips = shown.map(pill =>
 		pill.chosen
 			? theme.bg("toolSuccessBg", theme.fg("success", ` ✓ ${pill.cut} `))
 			: theme.bg("selectedBg", theme.fg("muted", ` ${pill.cut} `)),
 	);
 	if (hidden > 0) chips.push(theme.bg("selectedBg", theme.fg("dim", ` +${hidden} `)));
-	return `${chips.join(" ")}${shown.some(pill => pill.chosen) ? note(summary.note) : ""}`;
+	return `${chips.join(" ")}${shown.some(pill => pill.chosen) ? noteSuffix(theme, note) : ""}`;
+}
+
+function chipsLine(theme: Theme, summary: AskFoldSummary): string {
+	if (summary.kind === "answer")
+		return `${theme.fg("muted", summary.text.replace(/\s+/g, " "))}${noteSuffix(theme, summary.note)}`;
+	return pillChipsLine(theme, summary.pills, summary.note);
 }
 
 function foldedLines(theme: Theme, model: AskDialogModel, index: number, width: number): string[] {
@@ -240,7 +256,10 @@ export function defineAskCardLook(look: string, painter: Painter): void {
 	looks.set(look, painter);
 }
 
-defineRolePainter("col", "omp.ask.card", (node: UiNode, cx): Block => {
+// An ask takes room from the transcript but may still be fitted into the rows the rest of the dock leaves.
+defineRolePainter("col", "omp.ask.card", (node, cx): Block => ({ ...paintAskCard(node, cx), fittable: true }));
+
+function paintAskCard(node: UiNode, cx: PaintContext): Block {
 	const theme = cx.theme;
 	const term = termOf<{ model: AskDialogModel; look: string }>(node);
 	const look = term.look === undefined ? undefined : looks.get(term.look);
@@ -300,4 +319,4 @@ defineRolePainter("col", "omp.ask.card", (node: UiNode, cx): Block => {
 	if (skip)
 		content.push(theme.fg("warning", truncate(`${theme.symbols.symbol("status.warning")} ${skip}`, inner, "…")));
 	return { rows: boxRows(theme, title(model), content, cx.width) };
-});
+}
