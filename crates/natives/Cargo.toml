@@ -112,12 +112,14 @@ fancy-regex.workspace = true # utok scanner differential oracle
 shlex.workspace = true
 tempfile.workspace = true
 tiktoken-rs.workspace = true # utok openai differential oracle
+two-face.workspace = true # syntaxes/builder.rs, which the highlight tests rebuild
 xkeysym = "=0.2.1"
 
 [build-dependencies]
 napi-build.workspace = true
 shlex.workspace = true
 syntect.workspace = true
+two-face.workspace = true
 
 [package.metadata.cargo-machete]
 # Feature activation only: no code names zune-jpeg.
