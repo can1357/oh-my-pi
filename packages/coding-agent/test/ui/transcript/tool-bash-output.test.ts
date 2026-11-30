@@ -268,6 +268,30 @@ test("a traced diff styles differences on exit 1 without styling failed siblings
 	});
 });
 
+test("folding highlighted Bash output counts wrapped hidden lines and blank rows", () => {
+	createRoot(dispose => {
+		try {
+			const call = new ToolCall({
+				id: "wrapped",
+				name: "bash",
+				args: { command: "cat file.ts" },
+				presenter: bashPresenter,
+			});
+			const tail = Array.from({ length: 10 }, (_, i) => `const row${i} = ${i};`);
+			const text = ["界".repeat(53), "", ...tail].join("\r\n");
+			call.updateResult({ content: [{ type: "text", text }] }, false);
+			const tree = ToolBlock({ call });
+			if (!isUiNode(tree)) throw new Error("expected a bash card");
+			const rows = paintNode(staticEnvironment(loadThemeSync("dark")), tree, 80).rows.map(row => Bun.stripANSI(row));
+			expect(rows.some(row => row.includes("3 earlier lines, showing 10 of 13"))).toBe(true);
+			expect(rows.some(row => row.includes(tail[0]!))).toBe(true);
+			expect(rows.some(row => row.includes("界"))).toBe(false);
+		} finally {
+			dispose();
+		}
+	});
+});
+
 test("opening a single Bash card restores the hidden native spans and closing it folds them again", () => {
 	createRoot(dispose => {
 		try {

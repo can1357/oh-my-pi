@@ -311,20 +311,36 @@ function styleHunk(
 	columnCut: boolean,
 ): void {
 	const cut = (i: number) => columnCut && lines[i]!.endsWith(COLUMN_ELLIPSIS);
-	if (language && body.some(i => i >= firstStyled && lines[i]![0] === " ")) {
-		const blocks: number[][] = [[]];
-		for (const i of body) {
-			if (lines[i]![0] === "-") continue;
-			if (cut(i)) blocks.push([]);
-			else blocks[blocks.length - 1]!.push(i);
-		}
-		for (const block of blocks) {
-			if (!block.length) continue;
-			const colored = highlightSpans(block.map(i => lines[i]!.slice(1)).join("\n"), language);
-			for (let k = 0; k < block.length; k++) {
-				const i = block[k]!;
-				if (i >= firstStyled && lines[i]![0] === " ") rows[i] = [{ t: " " }, ...colored[k]!];
+	if (language) {
+		// Work backwards: skip additions after the last visible context and whole blocks
+		// with none. Before that context, all new-side rows can affect lexical state.
+		for (let last = body.length - 1; last >= 0;) {
+			const tail = body[last]!;
+			if (tail < firstStyled) break;
+			if (lines[tail]![0] !== " " || cut(tail)) {
+				last--;
+				continue;
 			}
+			let start = last;
+			while (start > 0) {
+				const prev = body[start - 1]!;
+				if (lines[prev]![0] !== "-" && cut(prev)) break;
+				start--;
+			}
+			const source: string[] = [];
+			for (let k = start; k <= last; k++) {
+				const line = lines[body[k]!]!;
+				if (line[0] !== "-") source.push(line.slice(1));
+			}
+			const colored = highlightSpans(source.join("\n"), language);
+			let row = 0;
+			for (let k = start; k <= last; k++) {
+				const i = body[k]!;
+				if (lines[i]![0] === "-") continue;
+				if (i >= firstStyled && lines[i]![0] === " ") rows[i] = [{ t: " " }, ...colored[row]!];
+				row++;
+			}
+			last = start - 2; // Also skip the cut row.
 		}
 	}
 	// Each change is its removed rows, then its added rows.

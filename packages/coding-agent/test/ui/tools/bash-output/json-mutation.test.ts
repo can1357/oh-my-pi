@@ -60,6 +60,27 @@ test("JSONL readers and compact jq style exactly the intact container records", 
 	}
 });
 
+test("only generic detection accepts a suffix; only JSONL and generic detection accept indentation", () => {
+	const json = '{"":["",true,-4.2e+3]}';
+	const lines = [`\t${json} `, `${json} suffix`, `${json} ${json}`];
+	const text = lines.join("\n");
+	expect(styledBashOutput(text, JSON_OUTPUT, undefined).rows).toEqual(lines);
+	const jsonl = classify(["cat", "rows.jsonl"], "json-lines");
+	expect(styledBashOutput(text, jsonl, undefined).rows).toEqual([
+		highlightSpans(lines[0]!, "json")[0]!,
+		...lines.slice(1),
+	]);
+	const generic = styledBashOutput(text, { kind: "traced", ranges: [] }, undefined, undefined, false, true);
+	for (const [i, suffix] of [" ", " suffix", ` ${json}`].entries()) {
+		const row = generic.rows[i]!;
+		if (typeof row === "string") throw new Error(`Missing JSON prefix: ${row}`);
+		expect(row.map(s => s.t).join("")).toBe(lines[i]!);
+		expect(row.filter(s => s.s === "syntaxString").map(s => s.t)).toEqual(['""', '""']);
+		expect(row).toContainEqual({ t: "true", s: "syntaxKeyword" });
+		expect(row.at(-1)).toEqual({ t: suffix });
+	}
+});
+
 test("jq folds only whole, validated documents inside the producing range", () => {
 	const format = classify(["jq", "--tab", "."], "json-output");
 	for (const value of values) {

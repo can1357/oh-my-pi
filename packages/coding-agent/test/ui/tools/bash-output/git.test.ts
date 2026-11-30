@@ -264,6 +264,23 @@ test("a one-for-one replacement marks the words that differ, as the edit tool do
 	]);
 });
 
+test("hidden added rows establish lexical state across a removed column cut, but not an added cut", () => {
+	const lines = [
+		"--- a/x.ts",
+		"+++ b/x.ts",
+		"@@ -1,3 +1,4 @@",
+		"+/* hidden",
+		"-gone…",
+		" first",
+		"+cut…",
+		" const x = 1;",
+	];
+	const rows: TspText[] = lines.slice();
+	styleGitRows(lines, rows, 0, lines.length, 5, { kind: "git", view: "patch" }, true);
+	expect(rows[5]).toEqual([{ t: " " }, ...highlightSpans("/* hidden\nfirst", "typescript")[1]!]);
+	expect(rows[7]).toEqual([{ t: " " }, ...highlightSpans("const x = 1;", "typescript")[0]!]);
+});
+
 test("rows a filter kept from a patch keep their change colors, but not a row that may be a file header", () => {
 	const lines = ["diff --git a/a.ts b/a.ts", "--- a/a.ts", "+++ b/a.ts", "@@ -1 +1 @@", "-\told();", "+\tnew();"];
 	for (const command of [
