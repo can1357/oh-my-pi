@@ -2,9 +2,6 @@
 
 ## [Unreleased]
 
-### Fixed
-
-- A symlinked skills or commands directory, a symlinked skill inside a skills directory, a symlinked `.mcp.json`, or a skills, commands or MCP config path declared in the plugin manifest, that points outside the plugin root no longer loads ([#20405](https://github.com/can1357/oh-my-pi/pull/20405) by [@JamieJ5926](https://github.com/JamieJ5926))
 ### Added
 
 - Added `toolInterceptor.enabled` and `toolInterceptor.rules` to intercept matching tool calls before approval using regex patterns and/or batched `judge`-model questions, redirecting the agent with custom guidance ([#19642](https://github.com/can1357/oh-my-pi/pull/19642) by [@asuffield](https://github.com/asuffield))
@@ -19,6 +16,7 @@
 
 - Chrome panel sessions now act in the tab you sent the prompt from instead of opening a background tab, unless you ask for a new one
 - Auto-QA reports no longer carry a configured secret that the model quoted by its placeholder
+- A symlinked skills or commands directory, a symlinked skill inside a skills directory, a symlinked `.mcp.json`, or a skills, commands or MCP config path declared in the plugin manifest, that points outside the plugin root no longer loads ([#20405](https://github.com/can1357/oh-my-pi/pull/20405) by [@JamieJ5926](https://github.com/JamieJ5926))
 
 ## [19.4.0] - 2026-11-30
 
