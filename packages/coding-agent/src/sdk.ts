@@ -195,7 +195,7 @@ import type { MnemopiSessionStateApi } from "./mnemopi/state";
 import autolearnCaptureRefused from "./prompts/system/autolearn-capture-refused.md" with { type: "text" };
 import mcpToolCommandGuidanceTemplate from "./prompts/system/mcp-tool-command-guidance.md" with { type: "text" };
 import lateDiagnosticTemplate from "./prompts/tools/lsp-late-diagnostic.md" with { type: "text" };
-import { AgentLifecycleManager } from "./registry/agent-lifecycle";
+import { AgentIdOwnedError, AgentLifecycleManager, freeAgentIdForSpawn } from "./registry/agent-lifecycle";
 import {
 	type AgentKind,
 	type AgentRef,
@@ -1931,6 +1931,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	if (options.systemPromptTemplate !== undefined && options.customSystemPrompt !== undefined) {
 		throw new Error("systemPromptTemplate cannot be combined with a literal custom system prompt");
 	}
+	const agentRegistry = options.agentRegistry ?? AgentRegistry.global();
+	const resolvedAgentId = options.agentId ?? options.parentTaskPrefix ?? MAIN_AGENT_ID;
+	// A fresh spawn (`expectedAgentRef: null`) refuses an id another agent holds
+	// before it writes anything: the transcript it was handed is then the holder's,
+	// and the header rewrites below would land in it.
+	if (options.expectedAgentRef === null && !(await freeAgentIdForSpawn(agentRegistry, resolvedAgentId))) {
+		throw new AgentIdOwnedError(resolvedAgentId);
+	}
 	const cwd = options.cwd ?? getProjectDir();
 	const agentDir = options.agentDir ?? getAgentDir();
 	const eventBus = options.eventBus ?? new EventBus();
@@ -2657,8 +2665,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	}
 	const scopedAsyncJobManager = asyncJobManager ?? options.asyncJobManager;
 
-	const agentRegistry = options.agentRegistry ?? AgentRegistry.global();
-	const resolvedAgentId = options.agentId ?? options.parentTaskPrefix ?? MAIN_AGENT_ID;
 	/** This agent's identity in the session tree's change journal. */
 	const journalAgent = { agent: resolvedAgentId, parent: options.parentAgentId };
 	/** The session tree's change journal; `null` while the session keeps no artifacts. */
@@ -4860,21 +4866,16 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				? agentRegistry.register(registrationInput)
 				: agentRegistry.registerIfAvailable(registrationInput, options.expectedAgentRef);
 		if (!registeredAgentRef && options.expectedAgentRef === null) {
-			// A fresh spawn collided with an existing id. If that id is held by a
-			// provably-dead parked corpse — no live session, no reviver — reclaim it
-			// so this new generation can take the id instead of failing forever at
-			// construction. Without this, one such corpse (isolated-run park,
-			// interrupted construction) poisons the id for the whole process (#8490).
-			// The reclaim is gated by the lifecycle owner and only touches the
-			// registry it manages; the corpse's transcript stays at history://.
-			const stale = agentRegistry.get(resolvedAgentId);
-			const lifecycle = AgentLifecycleManager.global();
-			if (stale && lifecycle.manages(agentRegistry) && (await lifecycle.reclaimDeadCorpse(resolvedAgentId, stale))) {
+			// A fresh spawn collided with an id registered since the check at the
+			// start. If a provably-dead parked corpse holds it, reclaim it so this new
+			// generation can take the id instead of failing forever at construction
+			// (#8490).
+			if (await freeAgentIdForSpawn(agentRegistry, resolvedAgentId)) {
 				registeredAgentRef = agentRegistry.registerIfAvailable(registrationInput, null);
 			}
 		}
 		if (!registeredAgentRef) {
-			throw new Error(`Agent "${resolvedAgentId}" is already owned by another session generation.`);
+			throw new AgentIdOwnedError(resolvedAgentId);
 		}
 		// A reused parked ref remains parked until the new AgentSession is fully
 		// constructed and attached. Startup failure therefore leaves it revivable.
