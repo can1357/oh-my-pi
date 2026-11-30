@@ -23,30 +23,13 @@ import {
 	type ScriptedStep,
 	subagentTranscriptJsonl,
 } from "./fixture";
-import { startLocalRelay } from "./local-relay";
+import { parsePortFlag, startLocalRelay } from "./local-relay";
 
-const DEFAULT_PORT = 7466;
 const STEP_INTERVAL_MS = 40;
 const TICK_INTERVAL_MS = 2_000;
 const AGENTS_SNAPSHOT_EVERY = 5;
 
-function parsePort(argv: string[]): number {
-	let raw: string | undefined;
-	for (let i = 0; i < argv.length; i++) {
-		const arg = argv[i]!;
-		if (arg === "--port") raw = argv[i + 1];
-		else if (arg.startsWith("--port=")) raw = arg.slice("--port=".length);
-	}
-	if (raw === undefined) return DEFAULT_PORT;
-	const port = Number(raw);
-	if (!Number.isInteger(port) || port < 1 || port > 65_535) {
-		console.error(`mock-host: invalid --port ${raw}`);
-		process.exit(1);
-	}
-	return port;
-}
-
-const port = parsePort(Bun.argv.slice(2));
+const port = parsePortFlag(Bun.argv.slice(2), "mock-host", 1);
 const relay = startLocalRelay(port);
 const roomId = generateRoomId();
 const rawKey = generateRoomKey();
