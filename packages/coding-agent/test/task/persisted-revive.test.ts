@@ -43,6 +43,7 @@ import {
 import type { SessionEntryBase, SessionInitEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { buildWakeRelayBody } from "@oh-my-pi/pi-coding-agent/task/executor";
@@ -940,6 +941,54 @@ describe("persisted subagent revival", () => {
 		expect(chainKey).toBe("subagent:persisted-restricted");
 		const candidates = findRetryFallbackCandidates(context, chainKey!, live, grok);
 		expect(candidates.map(candidate => candidate.raw)).toEqual(["openai/gpt-4o-mini"]);
+	});
+
+	it("keeps a named model held to its own chain after cold revival", async () => {
+		const named = "anthropic/claude-opus-4";
+		const created = stubCreate();
+		await revivePersisted(
+			{
+				restrictToolNames: false,
+				resolvedModel: named,
+				retryFallback: { primary: named, chain: [], exclusive: true },
+			},
+			{ settings: Settings.isolated({ "retry.fallbackChains": { [named]: ["google/gemini-2.5-pro"] } }) },
+		);
+
+		const opus = buildModel({
+			provider: "anthropic",
+			id: "claude-opus-4",
+			name: "claude-opus-4",
+			api: "anthropic-messages",
+			baseUrl: "https://anthropic.example.test",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 200_000,
+			maxTokens: 8192,
+		});
+		const recovery = new TurnRecovery(
+			{
+				model: () => opus,
+				thinkingLevel: () => undefined,
+				sessionManager: {},
+				settings: revivedSettings(created),
+				modelRegistry: {
+					find: (provider: string, id: string) =>
+						provider === opus.provider && id === opus.id ? opus : undefined,
+					hasProvider: () => true,
+				},
+				configWarnings: [],
+			} as unknown as TurnRecoveryHost,
+			{
+				exclusiveRetryFallbackRole: created.options?.exclusiveRetryFallbackRole,
+				deferFallbackChainValidation: true,
+			},
+		);
+		const candidates = recovery
+			.retryFallbackChainKeys(named)
+			.flatMap(role => recovery.findRetryFallbackCandidates(role, named).map(candidate => candidate.raw));
+		expect(candidates).toEqual([]);
 	});
 
 	it("installs an IRC wake monitor that emits cold-revive lifecycle frames on the shared bus", async () => {
