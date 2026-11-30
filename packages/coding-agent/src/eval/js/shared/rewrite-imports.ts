@@ -148,6 +148,8 @@ const FRAME_MAX_LINE_WIDTH = 120;
 
 // Babel's reason when the cell ends inside a template literal, so no closing backtick follows.
 const UNTERMINATED_TEMPLATE = "UnterminatedTemplate";
+// Followers Babel parses as operators after a template: its error lands on the token after them.
+const ACCEPTED_FOLLOWERS = new Set(["in", "instanceof", "as", "satisfies"]);
 // A name Babel may read after the backtick, unicode escapes included.
 const IDENTIFIER_NAME =
 	/(?:[\p{ID_Start}$_]|\\u(?:\{[0-9a-fA-F]+\}|[0-9a-fA-F]{4}))(?:[\p{ID_Continue}$]|\\u(?:\{[0-9a-fA-F]+\}|[0-9a-fA-F]{4}))*/uy;
@@ -183,11 +185,11 @@ async function earlyTemplateClose(code: string): Promise<number | undefined> {
 	const name = IDENTIFIER_NAME.exec(code)?.[0];
 	if (name === undefined) return undefined;
 	// The early close's own error sits in the name it glues to the backtick. A stray backslash ends
-	// the name, and Babel reports the character after that backslash. An error at the name's end is a
-	// keyword Babel accepts (`in`, `as`), failing on the token after it: no early close caused it.
+	// the name, and Babel reports the character after that backslash.
 	const nameEnd = at + 1 + name.length;
 	const errorEnd = code[nameEnd] === "\\" ? nameEnd + 2 : nameEnd;
-	if (first.index >= errorEnd) return undefined;
+	if (first.index > errorEnd) return undefined;
+	if (first.index === nameEnd && ACCEPTED_FOLLOWERS.has(name)) return undefined;
 	const repaired = await firstSyntaxError(`${code.slice(0, at)}\\${code.slice(at)}`);
 	if (repaired === undefined) return at;
 	// The inserted backslash moves every later position by one.
