@@ -143,3 +143,25 @@ test.each([
 	}
 	term.dispose();
 });
+
+test("a dialog above other dock rows keeps its title on the screen", () => {
+	const model = new AskDialogModel(
+		questions(),
+		{ onSubmit() {}, onCancel() {}, onPrompt: async () => undefined },
+		{ terminalRows: () => 24 },
+	);
+	const widgets = Array.from({ length: 10 }, (_, i) => <text key={`w${i}`} spans={[{ t: `widget ${i + 1}` }]} />);
+	// Mounted as the app's ask slot mounts it: the dialog itself is a dock node, beside other dock rows.
+	const term = createTestTerminal(
+		() => ({ dock: [<AskDialog key="ask" model={model} />, <col key="widgets">{widgets}</col>] }),
+		{ columns: 60, rows: 24 },
+	);
+	try {
+		// What a 24-row terminal shows: the frame's last 24 rows (a taller frame scrolls its top away).
+		const visible = term.screen().slice(-24);
+		expect(visible.some(row => row.includes("Ask · 0 of 3 answered"))).toBe(true);
+		expect(visible.some(row => row.includes("widget 10"))).toBe(true);
+	} finally {
+		term.dispose();
+	}
+});

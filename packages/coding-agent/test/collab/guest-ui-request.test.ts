@@ -394,6 +394,7 @@ function askContext(): InteractiveModeContext {
 		hud: ui.hud,
 		keybindings: ui.keybindings,
 		showEditorAreaDialog: ui.showEditorAreaDialog,
+		editorAreaDialogOpen: ui.editorAreaDialogOpen,
 		interceptInput: ui.interceptInput,
 		dialogVim: ui.dialogVim,
 		closeLinkBrowser: () => {},

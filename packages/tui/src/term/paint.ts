@@ -61,6 +61,12 @@ export interface Block {
 	 */
 	readonly covering?: number;
 	/**
+	 * A top-level dock block that takes room from the transcript yet, like a
+	 * covering block, may get a fixed `cx.height` of the rows the rest of the
+	 * dock leaves when the dock would outgrow the screen (a waiting ask).
+	 */
+	readonly fittable?: boolean;
+	/**
 	 * Leading rows that name the block (a title that may wrap): a container
 	 * that shows only part of the block keeps them. Containers add their
 	 * offset.
@@ -75,6 +81,7 @@ function sameBlock(a: Block, b: Block): boolean {
 		a.rows.length !== b.rows.length ||
 		a.stable !== b.stable ||
 		a.covering !== b.covering ||
+		a.fittable !== b.fittable ||
 		a.heading !== b.heading ||
 		a.cursor?.row !== b.cursor?.row ||
 		a.cursor?.col !== b.cursor?.col
