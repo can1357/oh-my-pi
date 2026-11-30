@@ -351,9 +351,12 @@ describe("InputController keybinding setup", () => {
 		editor.setText("now continue");
 		await controller.handleFollowUp();
 		expect(session.prompt).not.toHaveBeenCalled();
-		expect(queueCompactionMessage).toHaveBeenCalledWith("now continue", "followUp", undefined, {
-			preserveDraft: true,
-		});
+		expect(queueCompactionMessage).toHaveBeenCalledWith(
+			"now continue",
+			"followUp",
+			undefined,
+			expect.objectContaining({ preserveDraft: true }),
+		);
 
 		// A steer sent after the compaction lands before the yield.
 		steering.push("steer mid-run");
@@ -411,9 +414,12 @@ describe("InputController keybinding setup", () => {
 			expect(session.followUp).not.toHaveBeenCalled();
 			if (viaEnter) expect(ctx.compactionQueuedMessages.map(entry => entry.text)).toEqual(["after the compaction"]);
 			else
-				expect(queueCompactionMessage).toHaveBeenCalledWith("after the compaction", "followUp", undefined, {
-					preserveDraft: true,
-				});
+				expect(queueCompactionMessage).toHaveBeenCalledWith(
+					"after the compaction",
+					"followUp",
+					undefined,
+					expect.objectContaining({ preserveDraft: true }),
+				);
 		}
 	});
 

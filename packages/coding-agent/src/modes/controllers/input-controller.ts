@@ -100,11 +100,15 @@ const REMOTE_CLIPBOARD_STATUS =
  *   code) — all can contain OAuth code=/state= params.
  * - /join <link> carries a 32-byte room key and optional write token.
  * - /mcp add --token <token> carries a bearer token.
+ * - Extension commands registered with `excludeFromHistory`, found through `extensionRunner`.
  *
  * The command name is extracted the same way as parseSlashCommand() — splitting
  * on the earliest whitespace or colon — so /login:?code=... is correctly matched.
  */
-export function shouldSkipHistory(slashText: string): boolean {
+export function shouldSkipHistory(
+	slashText: string,
+	extensionRunner?: { getCommand(name: string): { excludeFromHistory?: boolean } | undefined },
+): boolean {
 	if (!slashText.startsWith("/")) return false;
 	const body = slashText.slice(1);
 	// Match parseSlashCommand: split on earliest whitespace or colon.
@@ -113,6 +117,7 @@ export function shouldSkipHistory(slashText: string): boolean {
 	const sep = firstWs === -1 ? firstColon : firstColon === -1 ? firstWs : Math.min(firstWs, firstColon);
 	const name = sep === -1 ? body : body.slice(0, sep);
 	const hasArgs = sep !== -1;
+	if (extensionRunner?.getCommand(name)?.excludeFromHistory) return true;
 	// /login <anything> — parseCallbackInput() accepts redirect URLs, query
 	// strings (?code=...), and raw auth codes, all of which carry secrets.
 	if (name === "login" && hasArgs) return true;
@@ -1483,7 +1488,9 @@ export class InputController {
 			// Queue input during compaction
 			if (this.ctx.session.isCompacting) {
 				const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
-				this.ctx.queueCompactionMessage(text, "steer", images);
+				this.ctx.queueCompactionMessage(text, "steer", images, {
+					skipHistory: shouldSkipHistory(text, this.ctx.session.extensionRunner),
+				});
 				// An inline `/loop` body queued here arms the loop only when it is
 				// an actual model prompt. Skill/bash/python bodies never reach this
 				// branch, but an extension-command body would otherwise be retained
@@ -1497,7 +1504,7 @@ export class InputController {
 			// submission path creates an optimistic user message; otherwise a
 			// consumed command remains rendered like a prompt sent to the model.
 			if (this.#isLocalExtensionCommand(text)) {
-				this.#clearDraft(text);
+				this.#clearDraft(shouldSkipHistory(text, this.ctx.session.extensionRunner) ? undefined : text);
 				try {
 					await this.ctx.session.prompt(text, { images: inputImages });
 				} catch (error) {
@@ -2296,7 +2303,10 @@ export class InputController {
 			) {
 				return;
 			}
-			this.ctx.queueCompactionMessage(text, "followUp", images, { preserveDraft: true });
+			this.ctx.queueCompactionMessage(text, "followUp", images, {
+				preserveDraft: true,
+				skipHistory: shouldSkipHistory(text, this.ctx.session.extensionRunner),
+			});
 			return;
 		}
 
@@ -2338,7 +2348,7 @@ export class InputController {
 		};
 
 		if (this.ctx.session.isStreaming) {
-			this.ctx.composer.addToHistory(text);
+			if (!shouldSkipHistory(text, this.ctx.session.extensionRunner)) this.ctx.composer.addToHistory(text);
 			try {
 				await this.ctx.withLocalSubmission(
 					text,
@@ -2357,7 +2367,7 @@ export class InputController {
 		}
 
 		// Not streaming — just submit normally
-		this.ctx.composer.addToHistory(text);
+		if (!shouldSkipHistory(text, this.ctx.session.extensionRunner)) this.ctx.composer.addToHistory(text);
 		try {
 			await this.ctx.withLocalSubmission(
 				text,
