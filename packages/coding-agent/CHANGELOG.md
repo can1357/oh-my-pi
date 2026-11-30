@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed snapcompact dropping the latest user instruction from a text-only reader's context when its frame archive overflows ([#8792](https://github.com/can1357/oh-my-pi/issues/8792), [#21146](https://github.com/can1357/oh-my-pi/pull/21146) by [@JamieJ5926](https://github.com/JamieJ5926))
+
 ## [19.4.0] - 2026-11-30
 
 ### Breaking Changes
