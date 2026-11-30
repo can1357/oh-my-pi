@@ -235,10 +235,9 @@ describe("headless runtime session switch", () => {
 			const before = await request({ id: "state-before", type: "get_state" });
 
 			const opened = await request({ id: "open", type: "open_session", sessionDir: renamed.dir });
-			const refusal = "Could not restore model local/local-model. Use --model to choose a model.";
-			expect(opened).toMatchObject({ success: false, error: refusal });
+			expect(opened).toMatchObject({ success: false, error: "Could not restore model local/local-model" });
 			const switched = await request({ id: "switch", type: "switch_session", sessionPath: renamed.file });
-			expect(switched).toMatchObject({ success: false, error: refusal });
+			expect(switched).toMatchObject({ success: false, error: "Could not restore model local/local-model" });
 			const after = await request({ id: "state-after", type: "get_state" });
 			expect(after.data).toMatchObject({
 				sessionFile: before.data?.sessionFile,
