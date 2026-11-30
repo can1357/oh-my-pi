@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.4.0] - 2026-11-30
+
 ### Added
 
 - Added `MessageCounter`, which counts an agent message's tokens directly from its JavaScript object, counting tool-call arguments as their `JSON.stringify` text.
