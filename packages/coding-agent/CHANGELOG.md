@@ -39,13 +39,6 @@
 - `/resume` shows compact results with size, age and highlighted matches, opens and filters large histories faster, and ranks prompt matches better. Tab keeps your search and groups sessions by folder.
 - `@` completion: Tab picks the row you highlighted, folder completion lists every entry, and the list no longer flashes unrelated files while you type. In Tern, typed text stays in the message and the list reads upward with the best match at the bottom.
 - `timeout` in the bash tool now also kills processes its command leaves running, except `nohup` programs, self-detaching daemons and `timeout --foreground`.
-- The agent no longer declines work beyond the literal ask as speculative or out of scope, and removes old aliases and shims only when replacing or renaming existing code; it still avoids defensive code for states that cannot occur.
-- `/resume` shows compact results with size, age, and highlighted matching passages. Tab keeps your search and groups sessions under their folders from the first results.
-- Before finishing a change, the agent now runs each edge case the request names, and may add tests for them, instead of stopping at a single cheapest check.
-- On a bare `@`, Tab now picks a row you highlighted with the arrow keys instead of moving to the next scope.
-- Subagents no longer spawn their own subagents by default: `task.maxRecursionDepth` now defaults to `1`. Set it to `2` or higher (or `-1` for unlimited) to restore nesting.
-- `timeout` in the bash tool now also kills what its command leaves running once the command ends, such as a server a test started and never stopped. Programs started with `nohup`, daemons that detach themselves, and everything under `timeout --foreground` keep running.
-- In Tern, what you type after `@` stays in your message. The `@` list reads upward from the scope bar, best match at the bottom, ↑ moves up through it, and the bar completes what you typed with the highlighted match.
 - `goal` usage flushes persist only counters instead of copying the full objective. Reopening a session in an older omp loses usage since its last full goal record ([#18578](https://github.com/can1357/oh-my-pi/pull/18578) by [@nick-maderight](https://github.com/nick-maderight)).
 
 ### Fixed

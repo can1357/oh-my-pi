@@ -1,6 +1,5 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { customMessageEntryMessage, isUserRequestEntry } from "./transcript/transcript-entry";
-import { GOAL_USAGE_ENTRY_TYPE, mergeGoalUsage } from "../goals/state";
 import {
 	canReplayRemoteCompaction,
 	getAnthropicCompactionPayload,
@@ -14,6 +13,7 @@ import {
 } from "@oh-my-pi/pi-ai";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import { GOAL_USAGE_ENTRY_TYPE, mergeGoalUsage } from "../goals/state";
 import {
 	createBranchSummaryMessage,
 	createCompactionSummaryMessage,
