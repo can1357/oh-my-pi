@@ -193,13 +193,6 @@
 - On Linux, prompts no longer hang when `systemd-logind` doesn't respond ([#20307](https://github.com/can1357/oh-my-pi/issues/20307)).
 - Extension presenters now receive TTSR notices and todo reminders, and invalid `context` hook output is dropped and reported ([#20994](https://github.com/can1357/oh-my-pi/issues/20994), [#20910](https://github.com/can1357/oh-my-pi/issues/20910)).
 - Codex auto-reset no longer uses another Team member's reset ([#20619](https://github.com/can1357/oh-my-pi/issues/20619)).
-- Explicit session id lookups now find Chrome side panel sessions ([#20865](https://github.com/can1357/oh-my-pi/issues/20865)).
-- Running tool cards keep updating across new turns, and the working row no longer shows finished tools ([#11136](https://github.com/can1357/oh-my-pi/issues/11136), [#20313](https://github.com/can1357/oh-my-pi/issues/20313)).
-- On Linux, prompts no longer hang when `systemd-logind` doesn't answer the sleep-inhibitor call ([#20307](https://github.com/can1357/oh-my-pi/issues/20307)).
-- Extension transcript presenters now receive TTSR notices and todo reminders as `event` blocks ([#20994](https://github.com/can1357/oh-my-pi/issues/20994)).
-- A `context` hook that returns invalid message content no longer breaks the next request. The message is dropped and the error is reported ([#20910](https://github.com/can1357/oh-my-pi/issues/20910)).
-- Codex auto-reset no longer uses another ChatGPT Team member's saved reset ([#20619](https://github.com/can1357/oh-my-pi/issues/20619)).
-- Anthropic `compaction_content_mismatch` errors now end the turn instead of triggering futile retries or fallbacks ([#15377](https://github.com/can1357/oh-my-pi/issues/15377)).
 - Fixed the write tool erasing an existing non-empty file when content was empty; it now refuses with an error that names the file, its size, and the shell-valid command to empty it on purpose, and leaves the file unchanged ([#20129](https://github.com/can1357/oh-my-pi/pull/20129) by [@nick-maderight](https://github.com/nick-maderight))
 
 ## [19.3.0] - 2026-11-28
