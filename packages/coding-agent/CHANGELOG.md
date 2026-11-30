@@ -2,9 +2,6 @@
 
 ## [Unreleased]
 
-### Fixed
-
-- Fixed the edit tool moving the line ending of an untouched line onto a duplicate of that line in a mixed CRLF and LF file, so each untouched line keeps its own ending ([#20390](https://github.com/can1357/oh-my-pi/pull/20390) by [@JamieJ5926](https://github.com/JamieJ5926)).
 ### Changed
 
 - The linux-x64 standalone binary is smaller: it embeds one native addon instead of separate AVX2 and baseline builds.
@@ -14,6 +11,7 @@
 
 - Chrome panel sessions now act in the tab you sent the prompt from instead of opening a background tab, unless you ask for a new one
 - Auto-QA reports no longer carry a configured secret that the model quoted by its placeholder
+- Fixed the edit tool moving the line ending of an untouched line onto a duplicate of that line in a mixed CRLF and LF file, so each untouched line keeps its own ending ([#20390](https://github.com/can1357/oh-my-pi/pull/20390) by [@JamieJ5926](https://github.com/JamieJ5926)).
 
 ## [19.4.0] - 2026-11-30
 
