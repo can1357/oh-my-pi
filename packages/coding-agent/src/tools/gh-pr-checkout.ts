@@ -4,8 +4,17 @@ import * as path from "node:path";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { IsoBackendKind, VcsGitRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { getWorktreeDir, hashPath, isEnoent, logger, pathIsWithin, slugify, untilAborted } from "@oh-my-pi/pi-utils";
-import { runNewWorktreeHook as runPostCheckoutHookDescribed } from "../worktree/post-checkout-hook";
+import {
+	expandTilde,
+	getWorktreeDir,
+	hashPath,
+	isEnoent,
+	logger,
+	pathIsWithin,
+	slugify,
+	untilAborted,
+} from "@oh-my-pi/pi-utils";
+import { runNewWorktreeHook } from "../worktree/post-checkout-hook";
 import { github } from "../utils/github";
 import { formatIsolationBackend, parseIsolationBackend } from "../task/worktree";
 import { resolveAvailableWorktreePath } from "../worktree/paths";
@@ -232,9 +241,9 @@ export function formatPrCheckoutResult(options: {
 	remoteUrl: string;
 	reused: boolean;
 	clonedWith?: IsoBackendKind;
-	warnings?: string[];
+	warnings: string[];
 }): string {
-	const { data, localBranch, worktreePath, remoteName, remoteUrl, reused, clonedWith, warnings = [] } = options;
+	const { data, localBranch, worktreePath, remoteName, remoteUrl, reused, clonedWith, warnings } = options;
 	const lines: string[] = [
 		reused ? `# Pull Request #${data.number ?? "?"} Worktree` : `# Checked Out Pull Request #${data.number ?? "?"}`,
 		"",
@@ -378,19 +387,29 @@ export interface PrCheckoutOutcome {
 /** File in a worktree's git dir that records how its `post-checkout` hook ended, until it exits 0. */
 const HOOK_MARKER = "omp-post-checkout-hook";
 
-/** `running` until the hook settles; an omp exit or an abort mid-hook leaves it. */
+/**
+ * `running` from the moment the worktree exists until the hook settles; an abort before the hook
+ * starts or an omp exit mid-hook leaves it. An abort mid-hook does not: the hook runs on and
+ * settles the marker. Marker data that does not parse as one of these reads as `running`.
+ */
 type HookMarker = { state: "running" } | { state: "failed"; reason: string };
 
-async function hookMarkerPath(worktreePath: string): Promise<string> {
+function hookMarkerPath(worktreePath: string): string {
 	return path.join(vcs.requireGit(worktreePath).info().gitDir, HOOK_MARKER);
 }
 
 /** Records the hook's state, or removes the marker when `marker` is undefined. Never throws. */
 async function setHookMarker(worktreePath: string, marker: HookMarker | undefined): Promise<void> {
 	try {
-		const file = await hookMarkerPath(worktreePath);
-		if (marker) await Bun.write(file, JSON.stringify(marker));
-		else await fs.rm(file, { force: true });
+		const file = hookMarkerPath(worktreePath);
+		if (marker) {
+			// Atomic: a reader never sees a half-written marker.
+			const temp = `${file}.${process.pid}.tmp`;
+			await Bun.write(temp, JSON.stringify(marker));
+			await fs.rename(temp, file);
+		} else {
+			await fs.rm(file, { force: true });
+		}
 	} catch (error) {
 		logger.warn("could not record post-checkout hook state", { worktreePath, error });
 	}
@@ -398,60 +417,99 @@ async function setHookMarker(worktreePath: string, marker: HookMarker | undefine
 
 /** Warns when the hook of a reused worktree failed or never finished when the worktree was created. */
 async function earlierHookWarnings(worktreePath: string): Promise<string[]> {
-	let marker: HookMarker;
+	let text: string;
 	try {
-		marker = await Bun.file(await hookMarkerPath(worktreePath)).json();
+		text = await Bun.file(hookMarkerPath(worktreePath)).text();
 	} catch (error) {
 		if (isEnoent(error)) return [];
 		throw error;
 	}
-	return [
-		marker.state === "failed"
-			? `post-checkout hook failed when this worktree was created: ${marker.reason}`
-			: "post-checkout hook did not finish when this worktree was created (still running or interrupted)",
-	];
+	let marker: unknown;
+	try {
+		marker = JSON.parse(text);
+	} catch {
+		marker = undefined;
+	}
+	if (typeof marker === "object" && marker !== null && "state" in marker && marker.state === "failed") {
+		const reason = "reason" in marker && typeof marker.reason === "string" ? marker.reason : "unknown reason";
+		return [`post-checkout hook failed when this worktree was created: ${reason}`];
+	}
+	return ["post-checkout hook did not finish when this worktree was created (still running or interrupted)"];
 }
 
 /**
- * Why the hook of a new PR worktree must not run, or `undefined` when it may. The hook would run
- * code the PR controls when the hooks directory lies inside the worktree (git resolves a relative
- * `core.hooksPath`, such as husky's `.husky/_`, against the worktree root), or when a hook manager
- * in the repository's own hooks directory reads its config from the PR's files; the latter is
- * assumed for fork PRs, whose authors have no push access.
+ * Decides whether the new worktree's `post-checkout` hook may run, and returns the note to show
+ * when it is skipped and a hook would otherwise have run.
+ *
+ * The hook would run code the PR controls when git finds it inside the worktree: a relative
+ * `core.hooksPath` (husky's `.husky/_`) resolves against the worktree root. The config is read
+ * through the new worktree, as git will see it there (worktree-specific config, `onbranch:`
+ * includes). Values that cannot be resolved here (`~user/…`, `%(prefix)/…`) count as relative.
+ * Fork PRs are skipped too: a hook manager in the repository's own hooks directory (lefthook,
+ * pre-commit) reads its config from the checked-out PR. Git's own environment overrides
+ * (`GIT_CONFIG_GLOBAL` and the like) are not seen by this read.
  */
-async function hookSkipReason(
+async function hookSkip(
 	repository: VcsGitRepo,
 	worktreePath: string,
 	isCrossRepository: boolean,
 	signal: AbortSignal | undefined,
-): Promise<string | undefined> {
-	if (isCrossRepository) return "post-checkout hook skipped: the PR comes from a fork";
-	let hooksPath = await repository.configGet("core.hooksPath", signal);
-	// Unset: hooks live in the common git dir, outside the worktree.
-	if (hooksPath === undefined || hooksPath === null) return undefined;
-	if (hooksPath === "~" || hooksPath.startsWith("~/")) hooksPath = path.join(os.homedir(), hooksPath.slice(1));
-	if (!path.isAbsolute(hooksPath) || pathIsWithin(worktreePath, hooksPath)) {
-		return "post-checkout hook skipped: core.hooksPath points inside the PR worktree";
+): Promise<{ skip: false } | { skip: true; note: string | undefined }> {
+	const configured = await vcs.requireGit(worktreePath).configGet("core.hooksPath", signal);
+	let hooksDir: string | undefined;
+	let insideWorktree = false;
+	if (configured === undefined || configured === null) {
+		// Unset: hooks live in the common git dir, outside the worktree.
+		hooksDir = path.join(repository.info().commonDir, "hooks");
+	} else if (configured.startsWith("~") && configured !== "~" && !configured.startsWith("~/")) {
+		insideWorktree = true;
+	} else {
+		const expanded = expandTilde(configured);
+		insideWorktree = !path.isAbsolute(expanded) || pathIsWithin(worktreePath, expanded);
+		hooksDir = path.isAbsolute(expanded) ? expanded : path.resolve(worktreePath, expanded);
+		if (expanded.startsWith("%")) hooksDir = undefined;
 	}
-	return undefined;
+	if (!isCrossRepository && !insideWorktree) return { skip: false };
+	const wouldRun = hooksDir === undefined || (await Bun.file(path.join(hooksDir, "post-checkout")).exists());
+	const reason = isCrossRepository ? "the PR comes from a fork" : "core.hooksPath is relative or inside the worktree";
+	return { skip: true, note: wouldRun ? `post-checkout hook skipped: ${reason}` : undefined };
 }
 
 /**
- * Runs the new worktree's hook, outside the repo lock like `/wt` and `git worktree add`, and keeps
- * the marker in step. An abort rejects the call at once; the hook process cannot be killed
- * (`vcs.runPostCheckoutHook` takes no signal), so it runs on and its result still updates the marker.
+ * Runs the new worktree's hook, outside the mutation lock like `/wt` and `git worktree add`, but
+ * one at a time per repository: a hook can change the config (husky's `prepare` sets a relative
+ * `core.hooksPath`) that the skip check of the next checkout reads. Because the mutation lock is
+ * free, a hook can still race a concurrent checkout's git config or fetch writes.
+ *
+ * An abort rejects the call at once; the hook process cannot be killed (`vcs.runPostCheckoutHook`
+ * takes no signal), so it runs on and its result still settles the marker.
  */
-async function runHookWithMarker(
+function runHookWithMarker(
+	repository: VcsGitRepo,
+	primaryRepoRoot: string,
+	localBranch: string,
 	worktreePath: string,
-	head: string,
+	isCrossRepository: boolean,
 	signal: AbortSignal | undefined,
 ): Promise<string[]> {
-	const settled = runPostCheckoutHookDescribed(worktreePath, head).then(async failure => {
-		await setHookMarker(worktreePath, failure ? { state: "failed", reason: failure } : undefined);
-		return failure;
-	});
-	const failure = await untilAborted(signal, settled);
-	return failure ? [failure] : [];
+	// The key matches no repository, so `withRepoLock` queues these runs apart from the mutations.
+	return untilAborted(signal, () =>
+		withRepoLock(
+			`post-checkout:${primaryRepoRoot}`,
+			async () => {
+				const decision = await hookSkip(repository, worktreePath, isCrossRepository, signal);
+				const head = decision.skip ? undefined : await repository.resolveRef(toLocalBranchRef(localBranch), signal);
+				if (!head) {
+					await setHookMarker(worktreePath, undefined);
+					return decision.skip && decision.note ? [decision.note] : [];
+				}
+				const failure = await runNewWorktreeHook(worktreePath, head);
+				await setHookMarker(worktreePath, failure ? { state: "failed", reason: failure } : undefined);
+				return failure ? [failure] : [];
+			},
+			signal,
+		),
+	);
 }
 
 export async function checkoutPullRequest(
@@ -490,8 +548,11 @@ export async function checkoutPullRequest(
 	// callers (e.g. parallel `pr_checkout` calls) would otherwise lose lock
 	// races and surface "could not lock config file" / "Another git process
 	// seems to be running" errors. The gh API call above stays outside the
-	// lock so multiple checkouts can fetch PR metadata in parallel.
-	let hookHead: string | undefined;
+	// lock so multiple checkouts can fetch PR metadata in parallel. The new
+	// worktree's `post-checkout` hook runs after the lock is released (see
+	// `runHookWithMarker`), so a hook that writes git config or fetches can race
+	// another checkout's mutations.
+	const hook = { due: false };
 	const outcome = await withRepoLock(
 		repoRoot,
 		async () => {
@@ -564,6 +625,9 @@ export async function checkoutPullRequest(
 					},
 					signal,
 				);
+				// Before anything that observes the abort signal: from here on the hook is owed.
+				await setHookMarker(finalWorktreePath, { state: "running" });
+				hook.due = true;
 				clonedWith = result.clonedWith ?? undefined;
 				if (result.cloneError) {
 					logger.warn("worktree clone fell back to plain checkout", {
@@ -573,24 +637,8 @@ export async function checkoutPullRequest(
 				}
 			}
 			const resolvedWorktreePath = await fs.realpath(finalWorktreePath);
-			// The marker is written under the lock, so a concurrent checkout of the same PR that finds this
-			// worktree sees the hook as unfinished; the hook itself runs after the lock is released.
-			let hookWarnings: string[];
-			if (existingWorktree) {
-				hookWarnings = await earlierHookWarnings(resolvedWorktreePath);
-			} else {
-				const skipReason = await hookSkipReason(
-					repository,
-					resolvedWorktreePath,
-					Boolean(data.isCrossRepository),
-					signal,
-				);
-				hookWarnings = skipReason ? [skipReason] : [];
-				if (!skipReason) {
-					hookHead = (await repository.resolveRef(toLocalBranchRef(localBranch), signal)) ?? undefined;
-					if (hookHead) await setHookMarker(resolvedWorktreePath, { state: "running" });
-				}
-			}
+			// A reused worktree's earlier hook is only reported, never rerun.
+			const hookWarnings = existingWorktree ? await earlierHookWarnings(resolvedWorktreePath) : [];
 
 			return {
 				data,
@@ -606,9 +654,18 @@ export async function checkoutPullRequest(
 		},
 		signal,
 	);
-	if (hookHead) {
+	if (hook.due) {
 		signal?.throwIfAborted();
-		outcome.warnings.push(...(await runHookWithMarker(outcome.worktreePath, hookHead, signal)));
+		outcome.warnings.push(
+			...(await runHookWithMarker(
+				vcs.requireGit(repoRoot),
+				primaryRepoRoot,
+				localBranch,
+				outcome.worktreePath,
+				Boolean(data.isCrossRepository),
+				signal,
+			)),
+		);
 	}
 	return outcome;
 }
