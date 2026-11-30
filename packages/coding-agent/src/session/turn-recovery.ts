@@ -2044,6 +2044,20 @@ export class TurnRecovery {
 		this.#fallbackRoutedFor = undefined;
 	}
 
+	/**
+	 * The primary model an active retry fallback stands in for: the model the
+	 * session normally goes back to (on resume, which starts on the role's own
+	 * model unless it is usage-limited, and under the default `cooldown-expiry`
+	 * revert policy for an unpinned fallback), so it must read whatever the
+	 * fallback writes.
+	 */
+	retryFallbackPrimary(): Model | undefined {
+		const active = this.#activeRetryFallback;
+		if (!active) return undefined;
+		const selector = parseRetryFallbackSelector(active.originalSelector, this.#host.modelRegistry);
+		return selector && this.#host.modelRegistry.find(selector.provider, selector.id);
+	}
+
 	/** Checks whether a fallback selector remains in cooldown. */
 	isRetryFallbackSelectorSuppressed(selector: RetryFallbackSelector): boolean {
 		return this.#host.modelRegistry.isSelectorSuppressed(selector.raw);

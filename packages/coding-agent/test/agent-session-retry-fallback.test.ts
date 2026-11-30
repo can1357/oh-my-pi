@@ -56,6 +56,7 @@ import {
 } from "./helpers/retry-fallback-harness";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
+import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { type MockResponse, createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
@@ -2145,6 +2146,78 @@ describe("AgentSession retry fallback", () => {
 
 			expect(omits).toEqual([...requests]);
 			expect(lastAssistant(run.session).content).toEqual([{ type: "text", text: answer }]);
+		});
+	});
+
+	describe("compaction while a retry fallback stands in for the primary", () => {
+		// An OpenAI remote compaction is an encrypted payload only OpenAI replays; a Claude primary the
+		// session returns to would skip it and re-read everything behind it.
+		const CODEX_PRIMARY = "openai-codex/gpt-6-astra";
+		const fallbackRun = (primary: string, settings: Record<string, unknown>) => {
+			vi.spyOn(h.registry, "getAvailable").mockReturnValue([
+				bundled(SONNET),
+				bundled(CODEX_PRIMARY),
+				bundled(CODEX_SOL),
+			]);
+			const compact = vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
+				summary: "summary",
+				firstKeptEntryId: preparation.firstKeptEntryId,
+				tokensBefore: preparation.tokensBefore,
+			}));
+			const run = h.fallback({
+				model: primary,
+				chains: [CODEX_SOL],
+				settings: { "compaction.keepRecentTokens": 1, ...settings },
+				respond: { [primary]: [OVERLOADED_THROW] },
+			});
+			return { ...run, compact };
+		};
+		const compactionMethods = (run: FallbackRun) =>
+			run.sessionManager.getBranch().flatMap(entry => (entry.type === "compaction" ? [entry.method] : []));
+
+		it.each([
+			{
+				name: "skips OpenAI remote compaction for a Claude primary",
+				primary: SONNET,
+				mode: undefined,
+				method: "soft",
+			},
+			{
+				name: "keeps it for a primary on the same provider",
+				primary: CODEX_PRIMARY,
+				mode: undefined,
+				method: "remote",
+			},
+			{ name: "keeps an explicit /compact remote", primary: SONNET, mode: "remote" as const, method: "remote" },
+		])("$name", async ({ primary, mode, method }) => {
+			const run = fallbackRun(primary, { "compaction.methodOrder": ["remote", "soft"] });
+			await turn(run.session, "First prompt");
+			await turn(run.session, "Second prompt");
+			expect(sel(run.session.model!)).toBe(CODEX_SOL);
+
+			await run.session.compact(undefined, mode ? { mode } : undefined);
+
+			expect(run.compact).toHaveBeenCalledTimes(1);
+			expect(compactionMethods(run)).toEqual([method]);
+		});
+
+		it.each([
+			{ name: "summarizes in place when remote is the only method", order: ["remote"], methods: ["soft"] },
+			{ name: "keeps automatic compaction off when no method is configured", order: [], methods: [] },
+		])("at the threshold, $name", async ({ order, methods }) => {
+			const run = fallbackRun(SONNET, {
+				"compaction.enabled": true,
+				"compaction.methodOrder": order,
+				"compaction.thresholdPercent": -1,
+				"compaction.thresholdTokens": 50,
+				"compaction.asyncEnabled": false,
+				"compaction.autoContinue": false,
+			});
+			await turn(run.session, `First prompt ${BIG_TEXT}`);
+			await turn(run.session, "Second prompt");
+			expect(sel(run.session.model!)).toBe(CODEX_SOL);
+
+			expect([...new Set(compactionMethods(run))]).toEqual([...methods]);
 		});
 	});
 
