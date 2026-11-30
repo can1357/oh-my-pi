@@ -5,7 +5,7 @@
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { signal } from "@oh-my-pi/pi-tui";
+import { signal } from "@oh-my-pi/pi-tui/reactive";
 import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { expandTilde, isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { isMap, isScalar, parseDocument } from "yaml";
