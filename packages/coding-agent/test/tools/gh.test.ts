@@ -1046,9 +1046,8 @@ process.stdout.write(JSON.stringify(await github.run(process.cwd(), ["--version"
 			return ghTool(fixture.repoRoot).execute("pr-checkout", { op: "pr_checkout", pr: String(number) });
 		}
 
-		const reusedOf = (result: Awaited<ReturnType<typeof checkout>>) => result.details?.checkouts?.[0]?.reused;
-		const worktreeOf = (result: Awaited<ReturnType<typeof checkout>>) =>
-			result.details?.checkouts?.[0]?.worktreePath ?? "";
+		const reusedOf = (result: { details?: GhToolDetails }) => result.details?.checkouts?.[0]?.reused;
+		const worktreeOf = (result: { details?: GhToolDetails }) => result.details?.checkouts?.[0]?.worktreePath ?? "";
 
 		/** Hook body that waits until the test creates `release`, so no process outlives the test. */
 		function waitForRelease(): { started: string; release: string; body: string } {
