@@ -42,6 +42,7 @@
 
 ### Fixed
 
+- Rewinding with Esc Esc or `/branch` (and forking at an earlier message) keeps the source session's prompt-cache affinity, so the unchanged conversation prefix can still hit the provider's prompt cache ([#21110](https://github.com/can1357/oh-my-pi/issues/21110)).
 - The model picker's chart places each model at the Int and speed of the row its point selects, so another provider's stale score no longer shows a higher Int than that row.
 - The `browser.freezeOnTurnEnd` description and the browser docs no longer claim idle WebKit tabs draw nothing: they keep animating until closed or reaped by `browser.idleCloseSec` ([#21098](https://github.com/can1357/oh-my-pi/issues/21098)).
 - Moving the selection in `/extensions` no longer lags on the ALL tab when the project has tool files ([#21101](https://github.com/can1357/oh-my-pi/issues/21101))
