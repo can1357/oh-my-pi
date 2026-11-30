@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, describe, expect, it, setSystemTime, vi } from "bun:test";
 import { setImmediate } from "node:timers/promises";
 import { Type } from "@oh-my-pi/omptype/typebox";
 import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
@@ -102,6 +102,7 @@ describe("queued user delivery policy", () => {
 	const tempDirs: TempDir[] = [];
 
 	afterEach(async () => {
+		setSystemTime();
 		await session?.dispose();
 		for (const dir of tempDirs.splice(0)) dir.removeSync();
 		vi.restoreAllMocks();
@@ -216,6 +217,7 @@ describe("queued user delivery policy", () => {
 		backendId: "mnemopi" | "hindsight",
 		recall: (attempt: number) => Promise<string | undefined> | string | undefined,
 		policy = false,
+		overrides: Record<string, unknown> = {},
 	) {
 		const dir = TempDir.createSync("@pi-queued-memory-");
 		tempDirs.push(dir);
@@ -234,6 +236,7 @@ describe("queued user delivery policy", () => {
 			"hindsight.autoRetain": false,
 			"hindsight.autoRecall": true,
 			"hindsight.mentalModelsEnabled": false,
+			...overrides,
 		});
 		const backend = await memoryBackend.resolveMemoryBackend(settings);
 		let recalls = 0;
@@ -306,17 +309,43 @@ describe("queued user delivery policy", () => {
 		},
 	);
 
-	it.each(BACKENDS)("retries failed real %s recall on the next committed turn", async backendId => {
-		const fx = await setupMemory(backendId, attempt => {
-			if (attempt === 1) throw new Error("recall unavailable");
-			return "recovered recall";
-		});
+	it.each([
+		["mnemopi", undefined],
+		["hindsight", { "hindsight.recallCooldownMs": 0 }],
+	] as const)("retries failed real %s recall on the next committed turn", async (backendId, overrides) => {
+		const fx = await setupMemory(
+			backendId,
+			attempt => {
+				if (attempt === 1) throw new Error("recall unavailable");
+				return "recovered recall";
+			},
+			false,
+			overrides,
+		);
 		await session.prompt("lookup unavailable");
 		expect(fx.prompt(0)).not.toContain("recovered recall");
 		await session.prompt("lookup recovered");
 		expect(fx.prompt(1)).toContain("recovered recall");
 		await session.prompt("already recalled");
 		expect(fx.recalls()).toBe(2);
+	});
+
+	it("skips a failed real hindsight recall on the next turns during the pause", async () => {
+		const fx = await setupMemory("hindsight", attempt => {
+			if (attempt === 1) throw new Error("recall unavailable");
+			return "recovered recall";
+		});
+		await session.prompt("lookup unavailable");
+		await session.prompt("lookup skipped");
+		await session.prompt("lookup skipped again");
+		expect(fx.recalls()).toBe(1);
+		expect(fx.requests).toHaveLength(3);
+		for (const request of fx.requests) expect(JSON.stringify(request)).not.toContain("recovered recall");
+
+		setSystemTime(Date.now() + 60_000 + 1_000);
+		await session.prompt("lookup after the wait");
+		expect(fx.recalls()).toBe(2);
+		expect(fx.prompt(-1)).toContain("recovered recall");
 	});
 
 	it.each(BACKENDS)("discards late real %s recall after the queue is replaced", async backendId => {

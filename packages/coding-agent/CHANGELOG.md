@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed each prompt waiting out the Hindsight recall timeout while the server does not respond: automatic recall now pauses for `hindsight.recallCooldownMs` (default 1 minute, doubling up to 30 minutes) ([#19594](https://github.com/can1357/oh-my-pi/pull/19594) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.0] - 2026-11-30
 
 ### Breaking Changes

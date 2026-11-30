@@ -6,6 +6,7 @@ const TOUCHED = [
 	"HINDSIGHT_AUTO_RECALL",
 	"HINDSIGHT_AUTO_RETAIN",
 	"HINDSIGHT_DEBUG",
+	"HINDSIGHT_RECALL_COOLDOWN_MS",
 	"HINDSIGHT_RECALL_MAX_TOKENS",
 	"HINDSIGHT_RETAIN_EVERY_N_TURNS",
 	"HINDSIGHT_REQUEST_TIMEOUT_MS",
@@ -38,6 +39,18 @@ describe("loadHindsightConfig HINDSIGHT_* env parsing", () => {
 			{ HINDSIGHT_REQUEST_TIMEOUT_MS: "", HINDSIGHT_RECALL_MAX_TOKENS: "lots" },
 			{ "hindsight.requestTimeoutMs": 7000, "hindsight.recallMaxTokens": 2048 },
 			{ requestTimeoutMs: 7000, recallMaxTokens: 2048 },
+		],
+		[
+			"reads the recall pause from HINDSIGHT_RECALL_COOLDOWN_MS",
+			{ HINDSIGHT_RECALL_COOLDOWN_MS: "3000" },
+			{},
+			{ recallCooldownMs: 3000 },
+		],
+		[
+			"reads a zero recall pause from HINDSIGHT_RECALL_COOLDOWN_MS",
+			{ HINDSIGHT_RECALL_COOLDOWN_MS: "0" },
+			{},
+			{ recallCooldownMs: 0 },
 		],
 		[
 			"treats any non-empty non-truthy boolean as false",

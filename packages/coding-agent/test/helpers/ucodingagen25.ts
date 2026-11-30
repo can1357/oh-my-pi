@@ -101,6 +101,7 @@ export const hindsightConfig = (overrides: Partial<HindsightConfig> = {}): Hinds
 	recallContextTurns: 1,
 	recallMaxQueryChars: 800,
 	recallPromptPreamble: "preamble",
+	recallCooldownMs: 60_000,
 	debug: false,
 	requestTimeoutMs: 30_000,
 	reflectTimeoutMs: 30_000,

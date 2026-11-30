@@ -118,7 +118,7 @@ function registerState(opts: RegisterStateOptions = {}): HindsightSessionState {
 		config: { ...loadHindsightConfig(Settings.isolated()), scoping: "global", globalScope: false, ...opts.config },
 		session: {
 			sessionId: TEST_SESSION_ID,
-			sessionManager: { getEntries: () => [] } as never,
+			sessionManager: { getEntries: () => [], getBranch: () => [] } as never,
 			emitNotice: opts.emitNotice ?? (() => {}),
 			getHindsightSessionState: () => registeredState,
 		} as never,
@@ -451,6 +451,26 @@ describe("Hindsight memory tools", () => {
 		);
 		reflect.mockResolvedValue({ text: "  " } as never);
 		expect(await reflectText(session, "anything")).toBe(NO_REFLECTION);
+	});
+
+	it("the recall tool neither waits for the pause nor ends it", async () => {
+		const recallSpy = vi.spyOn(HindsightApi.prototype, "recall").mockRejectedValue(new Error("HTTP 503"));
+		const state = registerState();
+		// The automatic recall fails, which starts the pause.
+		expect(await state.beforeAgentStartPrompt("Where is the deploy host?")).toBeUndefined();
+		expect(recallSpy).toHaveBeenCalledTimes(1);
+
+		recallSpy.mockResolvedValueOnce({ results: [{ text: "the deploy host is alpha-7", id: "1" }] } as never);
+		const tool = MemoryRecallTool.createIf(hindsightSession())!;
+		const result = await tool.execute("call-pause", { query: "deploy host" });
+		expect(result.content[0]).toEqual({
+			type: "text",
+			text: expect.stringContaining("- the deploy host is alpha-7"),
+		});
+		expect(recallSpy).toHaveBeenCalledTimes(2);
+
+		expect(await state.beforeAgentStartPrompt("And the staging host?")).toBeUndefined();
+		expect(recallSpy).toHaveBeenCalledTimes(2);
 	});
 });
 

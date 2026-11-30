@@ -1,13 +1,16 @@
 /**
  * Worker-side proxies of the main thread's memory objects. A subagent alias built on a
- * worker reads its parent through these, so retains, recalls, bank confirmations, and
- * Mnemopi writes land in main's live client, bank set, and SQLite banks.
+ * worker reads its parent through these, so retains, recalls, bank confirmations, the
+ * recall pause, and Mnemopi writes land in main's live client, bank set, pause, and
+ * SQLite banks.
  */
+import { logger } from "@oh-my-pi/pi-utils";
 import type { HindsightBankSet } from "../../hindsight/bank";
 import type { HindsightClientApi } from "../../hindsight/client";
+import type { RecallSkip, RecallWait, RecallWaitOutcome } from "../../hindsight/recall-wait";
 import type { HindsightSessionStateApi } from "../../hindsight/state";
 import type { MnemopiSessionStateApi } from "../../mnemopi/state";
-import { type RemoteObject, remoteClass } from "../rpc";
+import { type RemoteObject, RpcClosedError, RpcTimeoutError, remoteClass } from "../rpc";
 import type {
 	HindsightClientProtocol,
 	HindsightSessionStateProtocol,
@@ -58,6 +61,43 @@ export class RemoteHindsightBankSet
 	}
 }
 
+/**
+ * Main's pause after a failed automatic recall of one parent state; each call runs
+ * synchronously on main, on main's clock. When the link is closed or main does not reply
+ * in time, `skip` reports no pause, so the recall runs, and the outcome may go unrecorded;
+ * after a timeout, main may still run the queued `record` call and record it late. Each
+ * logs one warning.
+ */
+export class RemoteRecallWait implements RecallWait {
+	readonly #remote: RemoteObject<HindsightSessionStateProtocol>;
+
+	constructor(remote: RemoteObject<HindsightSessionStateProtocol>) {
+		this.#remote = remote;
+	}
+
+	skip(): RecallSkip | undefined {
+		try {
+			return this.#remote.callSync("recallWait.skip");
+		} catch (error) {
+			if (!(error instanceof RpcClosedError || error instanceof RpcTimeoutError)) throw error;
+			logger.warn("Hindsight: recall pause not read from the main thread; the recall runs", {
+				error: error.message,
+			});
+			return undefined;
+		}
+	}
+
+	record(outcome: RecallWaitOutcome): number | undefined {
+		try {
+			return this.#remote.callSync("recallWait.record", outcome);
+		} catch (error) {
+			if (!(error instanceof RpcClosedError || error instanceof RpcTimeoutError)) throw error;
+			logger.warn("Hindsight: recall outcome not recorded on the main thread", { error: error.message });
+			return undefined;
+		}
+	}
+}
+
 /** A main-thread parent Hindsight state, as seen from a worker; fields read main's current values. */
 export class RemoteHindsightSessionState
 	extends remoteClass<HindsightSessionStateProtocol>()({
@@ -73,10 +113,12 @@ export class RemoteHindsightSessionState
 	implements HindsightSessionStateApi
 {
 	readonly banksSet: RemoteHindsightBankSet;
+	readonly recallWait: RemoteRecallWait;
 
 	constructor(remote: RemoteObject<HindsightSessionStateProtocol>) {
 		super(remote);
 		this.banksSet = new RemoteHindsightBankSet(remote);
+		this.recallWait = new RemoteRecallWait(remote);
 	}
 }
 
