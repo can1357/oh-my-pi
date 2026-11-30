@@ -32,13 +32,15 @@ import {
 	normalizeA11yResult,
 } from "../a11y/audit";
 import { type AriaSnapshotOptions, parseAriaRefSelector } from "../aria/aria-snapshot";
-import type {
-	BrowserCaptureResult,
-	BrowserConsoleEntry,
-	BrowserConsoleLevel,
-	BrowserConsoleOptions,
-	BrowserErrorEntry,
-	BrowserErrorOptions,
+import {
+	type BrowserCaptureResult,
+	type BrowserConsoleEntry,
+	type BrowserConsoleLevel,
+	type BrowserConsoleOptions,
+	type BrowserErrorEntry,
+	type BrowserErrorOptions,
+	consoleCaptureResult,
+	errorCaptureResult,
 } from "../console-capture";
 import { assertDialogPolicy, type DialogPolicy, type DialogState, dialogBlocksPageError } from "../dialogs";
 import type { BrowserDownload } from "../downloads";
@@ -141,7 +143,14 @@ import {
 	storageValue,
 	writeStorageInPage,
 } from "../storage-state";
-import { optionalSelectorArgs, type PendingElement, pendingElement, scrollDeltas, pressArgs } from "../tab-arguments";
+import {
+	optionalSelectorArgs,
+	type PendingElement,
+	pendingElement,
+	pressArgs,
+	scrollArgs,
+	scrollDeltas,
+} from "../tab-arguments";
 import type { Observation, ReadyInfo, SessionSnapshot } from "../tab-protocol";
 import { readFilePayloads } from "../upload-files";
 import {
@@ -2506,10 +2515,7 @@ export class TernTab implements InProcessRunTab {
 	 * (`scrollBy`; on native reads a trusted wheel over the element).
 	 */
 	async scroll(dxArg: unknown, dyArg?: unknown, scrollOpts?: { selector?: string }): Promise<void> {
-		// `scroll({x, y}, opts?)` takes its options second.
-		const objectForm = typeof dxArg === "object" && dxArg !== null;
-		const { deltaX: dx, deltaY: dy } = scrollDeltas("tab.scroll()", dxArg, objectForm ? undefined : dyArg);
-		const opts = objectForm ? (dyArg as { selector?: string } | undefined) : scrollOpts;
+		const { dx, dy, opts } = scrollArgs(dxArg, dyArg, scrollOpts);
 		if (opts?.selector) {
 			const spec = this.#spec(opts.selector);
 			const box = await this.#target(`tab.scroll(${describe(opts.selector)})`, spec, "point", null);
@@ -3674,20 +3680,12 @@ export class TernTab implements InProcessRunTab {
 
 	/** Captured console messages (page world, from document start; the engine's own on a server that lists `console`). */
 	async console(options: BrowserConsoleOptions = {}): Promise<BrowserCaptureResult<BrowserConsoleEntry>> {
-		const result = await this.#capture("console", options);
-		return {
-			...result,
-			entries: result.entries.filter((entry): entry is BrowserConsoleEntry => entry.type === "console"),
-		};
+		return consoleCaptureResult(await this.#capture("console", options));
 	}
 
 	/** Captured uncaught errors and failed requests. */
 	async errors(options: BrowserErrorOptions = {}): Promise<BrowserCaptureResult<BrowserErrorEntry>> {
-		const result = await this.#capture("errors", options);
-		return {
-			...result,
-			entries: result.entries.filter((entry): entry is BrowserErrorEntry => entry.type !== "console"),
-		};
+		return errorCaptureResult(await this.#capture("errors", options));
 	}
 
 	/** Clear the console/error buffer. */

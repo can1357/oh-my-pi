@@ -25,22 +25,14 @@ afterEach(() => {
 	resetSettingsForTest();
 });
 
-function userMessage(text: string): AgentMessage {
-	return {
-		role: "user",
-		content: [{ type: "text", text }],
-		timestamp: Date.now(),
-	} as AgentMessage;
-}
-
-function assistantMessage(text: string, input: number): AssistantMessage {
-	return {
+const userMessage = (text: string): AgentMessage => ({ role: "user", content: [{ type: "text", text }], timestamp: 0 });
+const assistantMessage = (text: string, input: number) =>
+	({
 		role: "assistant",
 		content: [{ type: "text", text }],
 		usage: { input, output: 1, cacheRead: 0, cacheWrite: 0 },
-		timestamp: Date.now(),
-	} as unknown as AssistantMessage;
-}
+		timestamp: 0,
+	}) as unknown as AssistantMessage;
 
 /** Transcript user1, assistant1, user2, assistant2; the session was rewound to before user2. */
 function createHarness() {
@@ -65,7 +57,7 @@ function createHarness() {
 }
 
 describe("UiHelpers.truncateTranscriptFromMessage", () => {
-	it("falls back while the view session is streaming or has in-flight tools", () => {
+	it("falls back while streaming, with in-flight tools, or when the session still holds the cut message", () => {
 		const streaming = createHarness();
 		streaming.session.isStreaming = true;
 		expect(streaming.helpers.truncateTranscriptFromMessage(streaming.messages.user2)).toBe(false);
@@ -74,6 +66,9 @@ describe("UiHelpers.truncateTranscriptFromMessage", () => {
 		pending.ctx.pendingTools.set("call-1", {} as PendingTool);
 		expect(pending.helpers.truncateTranscriptFromMessage(pending.messages.user2)).toBe(false);
 		expect(pending.ctx.shell.transcript.blocks()).toHaveLength(4);
+
+		const kept = createHarness();
+		expect(kept.helpers.truncateTranscriptFromMessage(kept.messages.user1)).toBe(false);
 	});
 
 	it("drops the rewound tail in place and reseeds the usage baseline from the survivors", () => {
@@ -83,10 +78,5 @@ describe("UiHelpers.truncateTranscriptFromMessage", () => {
 		expect(blocks).toHaveLength(2);
 		expect(blocks).toContain(ctx.transcriptBlocks.get(messages.assistant1)!);
 		expect(ctx.lastAssistantUsage?.input).toBe(42);
-	});
-
-	it("falls back when the session still holds the cut message", () => {
-		const { helpers, messages } = createHarness();
-		expect(helpers.truncateTranscriptFromMessage(messages.user1)).toBe(false);
 	});
 });

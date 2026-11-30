@@ -50,10 +50,11 @@ export function parseBinaryView(view: string): BinaryView {
 }
 
 async function isFile(absolutePath: string): Promise<boolean> {
-	const stat = await Bun.file(absolutePath)
-		.stat()
-		.catch(() => null);
-	return stat?.isFile() === true;
+	try {
+		return (await Bun.file(absolutePath).stat()).isFile();
+	} catch {
+		return false;
+	}
 }
 
 /** Split `readPath` into an executable/IDB file and its view suffix; null when no `:`-delimited prefix names one. */

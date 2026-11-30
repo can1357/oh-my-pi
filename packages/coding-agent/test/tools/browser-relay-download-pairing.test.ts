@@ -7,7 +7,7 @@ import {
 
 const URL = "https://example.com/r.csv";
 
-it("pairs each reported download with Chrome's next item of its URL", () => {
+it("pairs each reported download with Chrome's next item of its URL, in order", () => {
 	const pairing = new DownloadPairing(() => 0);
 	pairing.report("a", URL);
 	pairing.created(1, URL);
@@ -17,6 +17,10 @@ it("pairs each reported download with Chrome's next item of its URL", () => {
 	expect([pairing.idFor("a"), pairing.idFor("b")]).toEqual([1, 3]);
 	pairing.forget("a");
 	expect(pairing.idFor("a")).toBeUndefined();
+	// A burst of reports before any of Chrome's items still pairs in order.
+	for (let i = 0; i < 50; i++) pairing.report(`g${i}`, URL);
+	for (let i = 0; i < 50; i++) pairing.created(10 + i, URL);
+	expect([pairing.idFor("g0"), pairing.idFor("g49")]).toEqual([10, 59]);
 });
 
 it("lets a report Chrome never made an item for expire instead of taking a later download's item", () => {
@@ -28,13 +32,6 @@ it("lets a report Chrome never made an item for expire instead of taking a later
 	pairing.created(7, URL);
 	expect(pairing.idFor("retry")).toBe(7);
 	expect(pairing.idFor("refused")).toBeUndefined();
-});
-
-it("pairs a burst of reports that come before any of Chrome's items, in order", () => {
-	const pairing = new DownloadPairing(() => 0);
-	for (let i = 0; i < 50; i++) pairing.report(`g${i}`, URL);
-	for (let i = 0; i < 50; i++) pairing.created(i, URL);
-	expect([pairing.idFor("g0"), pairing.idFor("g49")]).toEqual([0, 49]);
 });
 
 it("keeps every running download's pair however many run, and drops a pair once nobody will look it up", () => {

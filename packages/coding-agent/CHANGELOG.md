@@ -8,18 +8,27 @@
 
 ### Added
 
+- `omp mv <source> <destination>` moves a folder on the same filesystem together with its OMP sessions, saved prompts, and recaps. Close sessions in the folder before moving it.
 - `omp debug profile|report|memory <pid>` runs a debug action on a running omp session from another terminal, without the TUI: `profile` captures the main thread and every subagent worker over the same window (`--seconds`, default 10) into one folder with a `.cpuprofile`, folded stacks, and a `summary.md`; `report` and `memory` write the same bundles as `/debug`. Results land in `~/.omp/reports`. The target answers only once its main event loop runs again.
 - `o2ctl services` now shows service status and recent logs, restarts services with saved launch commands, and unregisters adopted services without stopping their processes.
 - Python `eval` kernels now reclaim memory after five unused turns when usage exceeds 2 GB and prompt the agent to reset the kernel at 4 GB. On macOS, kernels return freed memory to the system by default unless `MallocLargeCache` is already set.
+- In Tern, failed agents and jobs in the tray show why they failed and offer Retry (Re-run for jobs); finished agents offer Result and running jobs Output. Cards are ordered by urgency: failed, running, done, stopped.
+- In Tern, a card's Log, Output or Result button, a wait card's job tile or agent row, or an agent or job named in a reply unfolds it in the conversation: a subagent at its task card's row with its latest steps, output and Steer, Stop turn, Kill… and Fold; a background job at its own card with Cancel or Re-run. Agent and job names in replies and `@agent` chips in your prompts show their state.
+- In Tern, a background agent that finishes, fails or stops leaves a receipt in the conversation (its time, cost and lines changed, its last line) with Goto, which opens the agent's chat, and Retry, instead of a toast.
+- A draft that starts with an `@agent` chip goes to that agent as your message without switching the view, and the conversation records it ("You → UxDialogs: …"). In Tern the composer names the addressed agent and its state; Esc clears the address. Steer on a thread or card fills it in.
+- In Tern, the card menu offers Steer…, Stop turn (ends only the current turn) and Kill… (ends the agent). The Tape shows every agent and job over time, with their calls, waits and results. `/hub` opens it and `/jobs` moves the keys into the tray; the text interface keeps both commands as before.
 - `OMP_JITDUMP=1` starts the dev launcher with a JavaScriptCore jitdump in `~/.omp/jitdump`, so native profilers such as `sample` can name JIT frames. Processes omp spawns do not dump, and dumps of exited processes are deleted at startup.
-- Browser tabs have `tab.act(intent)` and `tab.expect(condition)`, and computer-use windows `win.act(intent)` and `win.expect(condition)`: the judge model picks and clicks, fills, presses or types into the element an intent describes, or checks a condition against a screenshot, so the agent can run tedious multi-step navigation (chains of links, menus, settings panes) in one loop instead of a turn per step. `act` acts only when confident and the intent tells the element apart from look-alikes; otherwise it throws with the candidates. `act.enabled` (`auto` by default) turns them on only while the judge role resolves to a native judge, like `find`.
+- Browser tabs have `tab.act(intent)` and `tab.expect(condition)`, and computer-use windows `win.act(intent)` and `win.expect(condition)`: the judge model picks and clicks, fills, presses or types into the element an intent describes, or checks a condition against a screenshot, so the agent can run tedious multi-step navigation (chains of links, menus, settings panes) in one loop instead of a turn per step. `act` acts only when the intent tells the element apart from look-alikes and the judge is sure of it, or confirms an unsure pick on a screenshot; otherwise it throws with the candidates. `act.enabled` (`auto` by default) turns them on only while the judge role resolves to a native judge, like `find`.
 - Eval `judge()` takes `box` questions: where a target is in an attached image, as edge fractions (TypeSafe Jev 1.14+).
 - `ask` can put rapid-fire yes/no questions as a `<booldeck>` deck of `<card>`s with pictures, SVG or Mermaid diagrams: swipe right for yes, left for no, up to skip, with undo. Tern lets you throw cards with the pointer; the terminal draws them as 3D ASCII cards that tilt, fly off and settle, decided with ←/→/↑. Answers arrive as `true`/`false` per card.
 - `ask` forms draw `<pre class="mermaid">` diagrams, and the terminal now draws `<img>` pictures instead of naming them.
 - `tui.codeFrame` (Appearance → Display → Frame Code Blocks, off by default) draws code blocks between dashed hairlines, the top one carrying the language, instead of ``` rows; terminal only ([#20913](https://github.com/can1357/oh-my-pi/pull/20913) by [@wapenshaw](https://github.com/wapenshaw))
+- In Tern, the `/model` hub's `Set icon` (F7) on a provider Tern has no logo for picks the mark its pickers show: an icon, another provider's logo, or a picture file (PNG, JPEG, GIF, WebP, BMP, ICO) scaled to a square. The choice is saved under `providerIcons` in `models.yml`. With `composer.providerIcon` on, the provider's icon (that pick, else Tern's logo) leads the model name in Tern's composer bar.
+- In Tern, the model switcher (alt+p) shows a Frontier card beside the sheet when the window has room: your reachable models plotted by list price ($/M, log scale) against intelligence, dot size by speed, one dot per model however many providers reach it. A line runs through the models no other beats on both price and intelligence, the smartest, cheapest and fastest are tagged, and clicking a dot highlights that model in the list. The card follows the provider rail and hides for `@` quick roles.
 
 ### Changed
 
+- After a fork or branch, the status line's cost counts from zero, with what the session already spent (its own and its subagents') shown in brackets after it, such as `$0.42 [$3.10]`.
 - The agent no longer declines work beyond the literal ask as speculative or out of scope, and removes old aliases and shims only when replacing or renaming existing code; it still avoids defensive code for states that cannot occur.
 - `/resume` shows compact results with size, age, and highlighted matching passages. Tab keeps your search and groups sessions under their folders from the first results.
 - Before finishing a change, the agent now runs each edge case the request names, and may add tests for them, instead of stopping at a single cheapest check.
@@ -30,6 +39,18 @@
 
 ### Fixed
 
+- Fixed the TUI keeping every finished subagent's yields and task results in memory for the whole session ([#21030](https://github.com/can1357/oh-my-pi/pull/21030) by [@sjawhar](https://github.com/sjawhar)).
+- The status line's `time`/`time_spent` segments tick from startup under a saved built-in preset, and switching to a preset that shows `pr` fills the pull request segment right away instead of leaving it empty until the next git event ([#20911](https://github.com/can1357/oh-my-pi/issues/20911), [#21014](https://github.com/can1357/oh-my-pi/pull/21014) by [@hyeonggyu](https://github.com/hyeonggyu)).
+- The shell's `fd` no longer holds memory for every file it walks past while searching a large tree ([#21050](https://github.com/can1357/oh-my-pi/issues/21050))
+- A long `fd`, `grep` or other in-process shell utility no longer stalls later bash calls and other native tools, and `fd … | head` ends as soon as `head` has its lines ([#21050](https://github.com/can1357/oh-my-pi/issues/21050))
+- Extension `tool_call` and `tool_result` events for a tool run as a command inside `bash` now carry the `bash` call's id as `parentToolCallId` ([#21045](https://github.com/can1357/oh-my-pi/issues/21045))
+- Tool command `--help` now lists the fields of array items (`--items <JSON_OBJECT>...` followed by `.name <STRING>`, …) instead of leaving the model to guess them ([#21045](https://github.com/can1357/oh-my-pi/issues/21045))
+- A CLI prompt starting with `/skill:<name>` (`omp "/skill:implement …"`, also with `-p`) runs the skill instead of sending the literal text; piped stdin and `@file` text go to the skill as context and never select one ([#16506](https://github.com/can1357/oh-my-pi/issues/16506))
+- The session picker previews a session started with `/skill:<name>` by that invocation instead of a later prompt or "(no messages)" ([#16502](https://github.com/can1357/oh-my-pi/issues/16502))
+- MCP tool results keep embedded image resources inline and save other binary resources and audio to session files the agent can open, instead of showing only `[Resource: uri]` or dropping audio ([#14598](https://github.com/can1357/oh-my-pi/issues/14598))
+- `/review` and diff/commit views work in repositories using the reftable ref format, falling back to the git CLI ([#16591](https://github.com/can1357/oh-my-pi/issues/16591))
+- `omp --restore` restarts only subagents that were active in the session's last run, not ones abandoned in earlier runs; sessions from older versions, which lack the run boundary, restore no subagents ([#16868](https://github.com/can1357/oh-my-pi/issues/16868))
+- Auto-discovered Ollama models whose `/api/show` capabilities lack `tools` now use the text tool-call dialect under dialect `auto`, so their tool calls run instead of being printed as plain text ([#21041](https://github.com/can1357/oh-my-pi/issues/21041))
 - Models hub thinking-level chips now use the configured symbol preset (NerdFont, ascii) instead of always drawing unicode glyphs ([#21016](https://github.com/can1357/oh-my-pi/issues/21016))
 - Extensions loaded by the compiled binary can import `@oh-my-pi/pi-coding-agent/autolearn/settings` ([#16454](https://github.com/can1357/oh-my-pi/issues/16454))
 - The todo reminder no longer auto-continues a turn that ends a question round with a recommendation (`➡️ Recommended: …`, `I recommend …`) ([#17253](https://github.com/can1357/oh-my-pi/issues/17253))
@@ -41,6 +62,12 @@
 - `frame.ariaSnapshot({ diff: true })` returns revisioned results per frame instead of ignoring `diff` ([#16622](https://github.com/can1357/oh-my-pi/issues/16622))
 - Python and JS eval start after the session's working directory was deleted (e.g. a removed worktree), running from the project or home directory instead of failing to spawn ([#16376](https://github.com/can1357/oh-my-pi/issues/16376))
 - A `/tan` clone of a vibe-mode session sends the parent's tool schemas (including `vibe_*`, which fail in the clone), so its first request reuses the parent's prompt cache ([#16855](https://github.com/can1357/oh-my-pi/issues/16855))
+- Composer predictions no longer come back empty on reasoning models that cannot lower effort per message, such as Gemini through OpenRouter.
+- The git app's wrapped diff rows now break at word boundaries instead of splitting words mid-token ([#21020](https://github.com/can1357/oh-my-pi/pull/21020) by [@aleister1102](https://github.com/aleister1102))
+- Fixed the subagent cost total (status line, `/session`, RPC and ACP) leaving out the subagents of a `--no-session` run ([#21029](https://github.com/can1357/oh-my-pi/pull/21029) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed a subagent launch that reused the id of a live or still-starting agent deleting that agent's isolated workspace and overwriting its transcript and output file ([#21033](https://github.com/can1357/oh-my-pi/pull/21033) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed subagents of a worker that exited keeping their MCP tool view on the main thread ([#21031](https://github.com/can1357/oh-my-pi/pull/21031) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed a revived subagent or `/tan` clone registering MCP tools that only another session's calls loaded, instead of the tools its own view had; one revived from its transcript still offers its first request only the tools that transcript started with ([#21032](https://github.com/can1357/oh-my-pi/pull/21032) by [@sjawhar](https://github.com/sjawhar)).
 - LiteLLM providers in `models.yml` now offer exactly the reasoning levels their deployments declare in `model_info.reasoning_effort_levels`, and a declared `none` turns thinking off ([#11353](https://github.com/can1357/oh-my-pi/issues/11353))
 - In Tern, Copy message on a sent prompt copies its images too: pasted into another omp composer, they attach again instead of leaving `[Image #1, …]` markers.
 - Service logs (`o2ctl services logs`, `read proc://<name>`, `omp ps logs`), `notify` lines and `ready.log` matches now read a line the service redrew in place (progress bars, spinners) once, in its last state, instead of piling every redraw and escape sequence onto one line.
@@ -58,7 +85,9 @@
 - Servers an agent starts with `cmd &` in print, JSON or ACP mode now keep running after omp exits, as they already did in RPC mode; non-interactive runs no longer remind the agent about leftover background processes.
 - `@` completion for a folder (such as `@src/`) now lists every entry in it, so you can scroll past the first 20.
 - The `@` list no longer flashes unrelated changed files on each keystroke before the real matches arrive; it narrows as you type.
+- LiteLLM providers in `models.yml` now offer exactly the reasoning levels their deployments declare in `model_info.reasoning_effort_levels`, and a declared `none` turns thinking off ([#11353](https://github.com/can1357/oh-my-pi/issues/11353))
 - In cmux browser tabs, `tab.requests({ filter })` now accepts `*` glob patterns, as other browser backends do ([#21007](https://github.com/can1357/oh-my-pi/pull/21007) by [@H4vC](https://github.com/H4vC)).
+- A `bash` call that `exit` or `set -e` ended now says so with a bracketed notice that names how the call ended, so the model can tell the abort from a plain exit status ([#18879](https://github.com/can1357/oh-my-pi/issues/18879), [#21002](https://github.com/can1357/oh-my-pi/pull/21002) by [@Bensonluo](https://github.com/Bensonluo)).
 - llama.cpp discovery now makes decision models available to the `judge` role without a custom provider entry ([#20997](https://github.com/can1357/oh-my-pi/issues/20997)).
 - Sessions with missing images, such as sessions synced from another machine, now show text placeholders and continue instead of failing every turn ([#20903](https://github.com/can1357/oh-my-pi/issues/20903), [#20906](https://github.com/can1357/oh-my-pi/pull/20906) by [@koeria](https://github.com/koeria)).
 - The checkpoint tool now clarifies that it marks a conversation checkpoint for rewind, not a Git checkpoint ([#20230](https://github.com/can1357/oh-my-pi/issues/20230), [#20404](https://github.com/can1357/oh-my-pi/pull/20404) by [@JamieJ5926](https://github.com/JamieJ5926)).
@@ -105,6 +134,9 @@
 - A `context` hook or extension that returns a message without valid `content` no longer makes the next request fail with `undefined is not an object`: the message is dropped and the handler's error is reported ([#20910](https://github.com/can1357/oh-my-pi/issues/20910)).
 - Codex auto-reset no longer spends another ChatGPT Team member's saved reset: usage reports are matched to the member's own credential, not just the shared workspace account ([#20619](https://github.com/can1357/oh-my-pi/issues/20619)).
 - An Anthropic `compaction_content_mismatch` rejection of server-compacted content now ends the turn with its error instead of retrying, rotating credentials, compacting or falling back to another model, none of which can succeed ([#15377](https://github.com/can1357/oh-my-pi/issues/15377)).
+### Fixed
+
+- Resuming a session shows its last composer prediction again, including in sessions that used eval: it is read from the session file, so no model request is sent and an unsent draft is kept ([#20992](https://github.com/can1357/oh-my-pi/pull/20992) by [@shryu1994](https://github.com/shryu1994))
 
 ## [19.3.0] - 2026-11-28
 

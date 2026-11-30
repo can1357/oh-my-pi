@@ -101,6 +101,7 @@ import {
 } from "./openai-codex/live-steering";
 import { CodexApiError } from "./openai-codex/response-handler";
 import { getCodexAttestationHeader } from "./openai-codex-attestation";
+import { applyFinalizeResult, stampStreamTiming } from "./assistant-stream";
 export { createOpenAICodexCompactionRequestContext } from "./openai-codex-compaction";
 import { getOpenAICodexWebSocketEnvValue } from "./openai-codex-transport";
 import {
@@ -163,6 +164,10 @@ import {
 	promoteResponsesToolUseStopReason,
 	settleReasoningSummary,
 	type SequentialCutoffSummaryState,
+	computerCallStreamingBlock,
+	customToolCallStreamingBlock,
+	functionCallStreamingBlock,
+	scaleUsageCost,
 } from "./openai-shared";
 import {
 	isResponsesWebSocketProgressEvent,
@@ -929,8 +934,10 @@ class CodexStreamRuntime {
 		};
 	}
 
-	handleToolCallArgumentsDelta(
+	/** A function-call arguments or custom-tool input delta: fed to the whitespace breaker, then streamed into its open call. */
+	handleToolInputDelta(
 		rawEvent: Record<string, unknown>,
+		itemType: "function_call" | "custom_tool_call",
 		stream: AssistantMessageEventStream,
 		output: AssistantMessage,
 	): CodexWhitespaceToolCallArgumentsDeltaInterruption | undefined {
@@ -945,8 +952,12 @@ class CodexStreamRuntime {
 		// is dropped instead of leaking into a sibling tool call (#2619).
 		const entry = this.openItemForEvent(rawEvent);
 		if (!entry) return undefined;
-		if (entry.item.type !== "function_call" || entry.block?.type !== "toolCall") return undefined;
-		accumulateToolCallArgumentsDelta(entry.block, delta, stream, output, entry.contentIndex);
+		if (entry.item.type !== itemType || entry.block?.type !== "toolCall") return undefined;
+		if (itemType === "function_call") {
+			accumulateToolCallArgumentsDelta(entry.block, delta, stream, output, entry.contentIndex);
+		} else {
+			accumulateCustomToolCallInputDelta(entry.block, delta, stream, output, entry.contentIndex);
+		}
 		return undefined;
 	}
 
@@ -955,22 +966,6 @@ class CodexStreamRuntime {
 		if (entry?.item.type !== "function_call" || entry.block?.type !== "toolCall") return;
 		const args = (rawEvent as { arguments?: string }).arguments;
 		if (typeof args === "string") finalizeToolCallArgumentsDone(entry.block, args);
-	}
-
-	handleCustomToolCallInputDelta(
-		rawEvent: Record<string, unknown>,
-		stream: AssistantMessageEventStream,
-		output: AssistantMessage,
-	): CodexWhitespaceToolCallArgumentsDeltaInterruption | undefined {
-		const delta = (rawEvent as { delta?: string }).delta || "";
-		// Observe BEFORE the item/block guard — see handleToolCallArgumentsDelta.
-		const interruption = this.observeWhitespaceToolCallArgumentsDelta(rawEvent, delta);
-		if (interruption) return interruption;
-		const entry = this.openItemForEvent(rawEvent);
-		if (!entry) return undefined;
-		if (entry.item.type !== "custom_tool_call" || entry.block?.type !== "toolCall") return undefined;
-		accumulateCustomToolCallInputDelta(entry.block, delta, stream, output, entry.contentIndex);
-		return undefined;
 	}
 
 	handleCustomToolCallInputDone(rawEvent: Record<string, unknown>): void {
@@ -1204,11 +1199,7 @@ function applyCodexServiceTierPricing(
 	usage.premiumRequests ??= getPremiumServiceTierRequests(resolvedTier, model, { served: true });
 	const multiplier = getCodexServiceTierCostMultiplier(model, resolvedTier);
 	if (multiplier === 1) return resolvedTier;
-	usage.cost.input *= multiplier;
-	usage.cost.output *= multiplier;
-	usage.cost.cacheRead *= multiplier;
-	usage.cost.cacheWrite *= multiplier;
-	usage.cost.total = usage.cost.input + usage.cost.output + usage.cost.cacheRead + usage.cost.cacheWrite;
+	scaleUsageCost(usage, multiplier);
 	return resolvedTier;
 }
 
@@ -1991,40 +1982,9 @@ function createOutputBlockForItem(item: CodexEventItem): CodexOutputBlock | null
 		const phase = parseAssistantMessagePhase(item.phase);
 		return { type: "text", text: "", textSignature: encodeTextSignatureV1(item.id, phase) };
 	}
-	if (item.type === "function_call") {
-		return {
-			type: "toolCall",
-			id: encodeResponsesToolCallId(item.call_id, item.id),
-			name: item.name,
-			arguments: {},
-			...(item.namespace ? { namespace: item.namespace } : {}),
-			[kStreamingPartialJson]: item.arguments || "",
-		};
-	}
-	if (item.type === "computer_call") {
-		return {
-			type: "toolCall",
-			id: encodeResponsesToolCallId(item.call_id, item.id),
-			name: "computer",
-			arguments: {},
-			providerMetadata: computerCallMetadata(item),
-			[kStreamingPartialJson]: "",
-		};
-	}
-	if (item.type === "custom_tool_call") {
-		// Wire name flows through unchanged; the agent-loop dispatcher also
-		// matches `Tool.customWireName`. Reuse `partialJson` as the
-		// accumulation buffer for the raw input string.
-		return {
-			type: "toolCall",
-			id: encodeResponsesToolCallId(item.call_id, item.id),
-			name: item.name,
-			arguments: { input: item.input ?? "" },
-			customWireName: item.name,
-			...(item.namespace ? { namespace: item.namespace } : {}),
-			[kStreamingPartialJson]: item.input ?? "",
-		};
-	}
+	if (item.type === "function_call") return functionCallStreamingBlock(item, item.name);
+	if (item.type === "computer_call") return computerCallStreamingBlock(item);
+	if (item.type === "custom_tool_call") return customToolCallStreamingBlock(item);
 	return null;
 }
 
@@ -2071,14 +2031,8 @@ async function handleCodexStreamFailure(context: CodexStreamFailureContext, erro
 		signal: context.options?.signal,
 		rawRequestDump: context.requestContext.rawRequestDump,
 	});
-	output.stopReason = result.stopReason;
-	output.errorStatus = result.status;
-	output.errorId = result.id;
-	output.errorMessage = result.message;
-	output.duration = performance.now() - context.startTime;
-	if (context.firstTokenTime) {
-		output.ttft = context.firstTokenTime - context.startTime;
-	}
+	applyFinalizeResult(output, result);
+	stampStreamTiming(output, context.startTime, context.firstTokenTime);
 	return output;
 }
 
@@ -2326,8 +2280,12 @@ class CodexStreamProcessor {
 			return firstTokenTime;
 		}
 
-		if (eventType === "response.function_call_arguments.delta") {
-			const interruption = this.runtime.handleToolCallArgumentsDelta(rawEvent, stream, output);
+		if (
+			eventType === "response.function_call_arguments.delta" ||
+			eventType === "response.custom_tool_call_input.delta"
+		) {
+			const itemType = eventType === "response.function_call_arguments.delta" ? "function_call" : "custom_tool_call";
+			const interruption = this.runtime.handleToolInputDelta(rawEvent, itemType, stream, output);
 			if (interruption) {
 				this.runtime.websocketState?.connection?.close("degenerate-tool-call");
 				throw new CodexWhitespaceToolCallLoopError(interruption.message);
@@ -2338,15 +2296,6 @@ class CodexStreamProcessor {
 		if (eventType === "response.function_call_arguments.done") {
 			this.runtime.whitespaceToolCallArgumentsDelta = undefined;
 			this.runtime.handleToolCallArgumentsDone(rawEvent);
-			return firstTokenTime;
-		}
-
-		if (eventType === "response.custom_tool_call_input.delta") {
-			const interruption = this.runtime.handleCustomToolCallInputDelta(rawEvent, stream, output);
-			if (interruption) {
-				this.runtime.websocketState?.connection?.close("degenerate-tool-call");
-				throw new CodexWhitespaceToolCallLoopError(interruption.message);
-			}
 			return firstTokenTime;
 		}
 
@@ -2538,6 +2487,17 @@ class CodexStreamProcessor {
 			return;
 		}
 
+		/**
+		 * Detach a finished call (a late/duplicate delta can no longer append to it or
+		 * trip the whitespace-loop guard), mark the turn unsafe to replay over SSE,
+		 * and emit its `toolcall_end`.
+		 */
+		const endToolCall = (toolCall: ToolCall, index: number): void => {
+			runtime.closeOpenItem(entry);
+			runtime.canSafelyReplayWebsocketOverSse = false;
+			stream.push({ type: "toolcall_end", contentIndex: index, toolCall, partial: output });
+		};
+
 		if (item.type === "function_call") {
 			const partial = block?.type === "toolCall" ? block[kStreamingPartialJson] : undefined;
 			const toolCall: ToolCall = {
@@ -2560,11 +2520,7 @@ class CodexStreamProcessor {
 				if (item.namespace) block.namespace = item.namespace;
 				clearStreamingPartialJson(block);
 			}
-			// Detach so a late/duplicate arguments.delta cannot append to the
-			// finished block or trip the whitespace-loop guard against it.
-			runtime.closeOpenItem(entry);
-			runtime.canSafelyReplayWebsocketOverSse = false;
-			stream.push({ type: "toolcall_end", contentIndex, toolCall, partial: output });
+			endToolCall(toolCall, contentIndex);
 			return;
 		}
 
@@ -2585,9 +2541,7 @@ class CodexStreamProcessor {
 				output.content.push(toolCall);
 				resolvedContentIndex = output.content.length - 1;
 			}
-			runtime.closeOpenItem(entry);
-			runtime.canSafelyReplayWebsocketOverSse = false;
-			stream.push({ type: "toolcall_end", contentIndex: resolvedContentIndex, toolCall, partial: output });
+			endToolCall(toolCall, resolvedContentIndex);
 			return;
 		}
 
@@ -2607,9 +2561,7 @@ class CodexStreamProcessor {
 				if (item.namespace) block.namespace = item.namespace;
 				clearStreamingPartialJson(block);
 			}
-			runtime.closeOpenItem(entry);
-			runtime.canSafelyReplayWebsocketOverSse = false;
-			stream.push({ type: "toolcall_end", contentIndex, toolCall, partial: output });
+			endToolCall(toolCall, contentIndex);
 			return;
 		}
 	}
@@ -4394,6 +4346,18 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 	const customCallIds = new Set<string>();
 	const knownCallIds = new Set<string>();
 	const computerCallIds = new Set<string>();
+	/** Records the tool-call ids replayed native history items carry, so rebuilt calls and outputs pair with them. */
+	const recordReplayCallIds = (items: ResponseInput): void => {
+		for (const item of items) {
+			if (item.type === "custom_tool_call") {
+				customCallIds.add(item.call_id);
+			}
+			if (item.type === "computer_call") computerCallIds.add(item.call_id);
+			if ((item.type === "function_call" || item.type === "custom_tool_call") && item.call_id) {
+				knownCallIds.add(item.call_id);
+			}
+		}
+	};
 
 	for (const msg of transformedMessages) {
 		if (msg.role === "user" || msg.role === "developer") {
@@ -4412,15 +4376,7 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 					model.supportsComputerUse === true
 						? clampedHistoryItems
 						: unrollCodexComputerItems(clampedHistoryItems, model.compat.supportsImageDetailOriginal);
-				for (const item of replayItems) {
-					if (item.type === "custom_tool_call") {
-						customCallIds.add(item.call_id);
-					}
-					if (item.type === "computer_call") computerCallIds.add(item.call_id);
-					if ((item.type === "function_call" || item.type === "custom_tool_call") && item.call_id) {
-						knownCallIds.add(item.call_id);
-					}
-				}
+				recordReplayCallIds(replayItems);
 				messages.push(...(escapeControlTokens ? escapeReplayedControlTokens(replayItems) : replayItems));
 				msgIndex += 1;
 				continue;
@@ -4470,15 +4426,7 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 						rawReplayItems.push(...rebuilt);
 					}
 					const replayItems = escapeControlTokens ? escapeReplayedControlTokens(rawReplayItems) : rawReplayItems;
-					for (const item of replayItems) {
-						if (item.type === "custom_tool_call") {
-							customCallIds.add(item.call_id);
-						}
-						if (item.type === "computer_call") computerCallIds.add(item.call_id);
-						if ((item.type === "function_call" || item.type === "custom_tool_call") && item.call_id) {
-							knownCallIds.add(item.call_id);
-						}
-					}
+					recordReplayCallIds(replayItems);
 					if (providerPayload?.dt) {
 						messages.push(...replayItems);
 					} else {

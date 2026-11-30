@@ -15,17 +15,20 @@ function processSlots(daemon: LocalModuleDaemon): DaemonProviderSlots {
 	return new DaemonProviderSlots({ connect: async () => daemon, key: () => "config-root" });
 }
 
-/** Ask for a slot and record when it was granted. */
-function take(
-	slots: DaemonProviderSlots,
+/** Ask for an `openai` slot from a new process and record when it was granted, once the request is delivered. */
+async function take(
+	daemon: LocalModuleDaemon,
 	limit: number,
 	signal?: AbortSignal,
-): { granted: boolean; release: Promise<() => void> } {
+): Promise<{ granted: boolean; release: Promise<() => void> }> {
 	const taken = { granted: false, release: Promise.resolve(() => {}) };
-	taken.release = slots.acquire("openai", limit, signal).then(release => {
-		taken.granted = true;
-		return release;
-	});
+	taken.release = processSlots(daemon)
+		.acquire("openai", limit, signal)
+		.then(release => {
+			taken.granted = true;
+			return release;
+		});
+	await delivered();
 	return taken;
 }
 
@@ -34,10 +37,8 @@ describe("daemon provider slots", () => {
 		const daemon = new LocalModuleDaemon(providerSlotsModule);
 		const first = await processSlots(daemon).acquire("openai", 2);
 		const second = await processSlots(daemon).acquire("openai", 2);
-		const third = take(processSlots(daemon), 2);
-		await delivered();
-		const fourth = take(processSlots(daemon), 2);
-		await delivered();
+		const third = await take(daemon, 2);
+		const fourth = await take(daemon, 2);
 		expect([third.granted, fourth.granted]).toEqual([false, false]);
 		// Other providers have slots of their own.
 		(await processSlots(daemon).acquire("anthropic", 1))();
@@ -53,10 +54,8 @@ describe("daemon provider slots", () => {
 	it("lets a request with a higher limit pass one waiting under a lower", async () => {
 		const daemon = new LocalModuleDaemon(providerSlotsModule);
 		const running = await processSlots(daemon).acquire("openai", 2);
-		const strict = take(processSlots(daemon), 1);
-		await delivered();
-		const lenient = take(processSlots(daemon), 2);
-		await delivered();
+		const strict = await take(daemon, 1);
+		const lenient = await take(daemon, 2);
 		expect([strict.granted, lenient.granted]).toEqual([false, true]);
 
 		running();
@@ -68,8 +67,7 @@ describe("daemon provider slots", () => {
 	it("gives back the slots of a process that goes away", async () => {
 		const daemon = new LocalModuleDaemon(providerSlotsModule);
 		await processSlots(daemon).acquire("openai", 1);
-		const waiting = take(processSlots(daemon), 1);
-		await delivered();
+		const waiting = await take(daemon, 1);
 		expect(waiting.granted).toBe(false);
 
 		// The holder's process exited: its tunnel closed without a release.
@@ -82,13 +80,11 @@ describe("daemon provider slots", () => {
 		const daemon = new LocalModuleDaemon(providerSlotsModule);
 		const held = await processSlots(daemon).acquire("openai", 1);
 		const controller = new AbortController();
-		const aborted = processSlots(daemon).acquire("openai", 1, controller.signal);
-		await delivered();
-		const next = take(processSlots(daemon), 1);
-		await delivered();
+		const aborted = await take(daemon, 1, controller.signal);
+		const next = await take(daemon, 1);
 
 		controller.abort(new Error("user cancelled"));
-		await expect(aborted).rejects.toThrow("user cancelled");
+		await expect(aborted.release).rejects.toThrow("user cancelled");
 		held();
 		await delivered();
 		expect(next.granted).toBe(true);
@@ -96,10 +92,8 @@ describe("daemon provider slots", () => {
 
 	it("counts the requests still running on the unit that replaces a stopped one", async () => {
 		const daemon = new LocalModuleDaemon(providerSlotsModule);
-		const survivor = processSlots(daemon);
-		const running = await survivor.acquire("openai", 1);
-		const waiting = take(processSlots(daemon), 1);
-		await delivered();
+		const running = await processSlots(daemon).acquire("openai", 1);
+		const waiting = await take(daemon, 1);
 
 		// The daemon stops the unit (upgrade): the waiter goes ahead, and the survivor
 		// reattaches to the next unit with its running request.
@@ -107,8 +101,7 @@ describe("daemon provider slots", () => {
 		await delivered();
 		expect(waiting.granted).toBe(true);
 		(await waiting.release)();
-		const later = take(processSlots(daemon), 1);
-		await delivered();
+		const later = await take(daemon, 1);
 		expect(later.granted).toBe(false);
 
 		running();

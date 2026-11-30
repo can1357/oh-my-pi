@@ -215,6 +215,33 @@ describe("tool command help and runner", () => {
 		}
 	});
 
+	it("lists the fields of array items, which no flag spells out (#21045)", () => {
+		const item = obj(
+			{
+				name: { type: "string", description: "Item name." },
+				weight: { type: "number" },
+				meta: obj({ tag: { type: "string", enum: ["a", "b"] } }, ["tag"]),
+				parts: { type: "array", items: obj({ id: { type: "integer" } }, ["id"]) },
+			},
+			["name", "meta"],
+		);
+		const help = renderToolHelp({
+			name: "fixture",
+			schema: obj({ items: { type: "array", items: item, description: "Items." } }, ["items"]),
+		});
+		expect(help).toContain(
+			[
+				"  --items <JSON_OBJECT>...  Items.  (required)  (repeatable)",
+				"      .name <STRING>  Item name.  (required)",
+				"      .weight <NUMBER>",
+				"      .meta.tag {a|b}  (required)",
+				"      .parts <JSON_OBJECT>[]",
+				"      .parts[].id <INTEGER>  (required)",
+				"",
+			].join("\n"),
+		);
+	});
+
 	const usage = (message: string) => ({ stdout: "", stderr: `fixture: ${message}\n`, exitCode: 2 });
 	const help = { stdout: renderToolHelp(fixture), stderr: "", exitCode: 0 };
 	it.each<[string[], ToolCliResult, Record<string, unknown>[]]>([

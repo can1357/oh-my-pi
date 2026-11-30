@@ -80,7 +80,10 @@ describe("AgentSession concurrent prompt dispatch", () => {
 					expect((await btwBranch)?.cancelled).toBe(false);
 				} else {
 					expect((await session[transition](abandoned)).cancelled).toBe(false);
-					expect(manager.getLeafId()).toBe(retained);
+					// branch also records an activation marker in the new file, so check the path, not the leaf.
+					const live = manager.getBranch().map(entry => entry.id);
+					expect(live).toContain(retained);
+					expect(live).not.toContain(abandoned);
 				}
 			} finally {
 				releaseFlush.resolve();

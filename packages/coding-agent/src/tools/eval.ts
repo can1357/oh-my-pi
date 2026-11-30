@@ -370,6 +370,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		if (!session) throw new ToolError("Eval tool requires a session when not using proxy executor");
 
 		noteEvalPreludesNamed(params.code, params.language, session);
+		const excludeWebP = webpExclusionForModel(session.getActiveModel?.());
 		const language: EvalLanguage = params.language === "py" ? "python" : params.language;
 		// Bound backend discovery by the cell timeout too: a hung probe would otherwise wedge the turn (#9466).
 		const timeoutSec =
@@ -398,7 +399,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			reset: params.reset ?? false,
 			backend,
 			notice,
-			excludeWebP: webpExclusionForModel(session.getActiveModel?.()),
+			excludeWebP,
 			sessionAbort: sessionAbortController,
 		};
 		const emitToolUpdate: EmitUpdate | undefined = onUpdate

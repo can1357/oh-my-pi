@@ -90,16 +90,6 @@ export function roleOf(node: UiNode): string | undefined {
 	return (node.props() as { role?: string }).role;
 }
 
-/** The first node (depth-first, `node` included) passing `test`. */
-export function findNode(node: UiNode, test: (node: UiNode) => boolean): UiNode | undefined {
-	if (test(node)) return node;
-	for (const child of node.children()) {
-		const hit = findNode(child, test);
-		if (hit) return hit;
-	}
-	return undefined;
-}
-
 /** The text of a key hint strip (`omp.overlay.hints`): `⎋ cancel  ⏎ submit`. */
 export function hintText(hints: UiNode, separator = "  "): string {
 	const parts: string[] = [];

@@ -170,6 +170,19 @@ export const cfgComposerTokenRate = register({
 	},
 });
 
+export const cfgComposerProviderIcon = register({
+	id: "composer.providerIcon",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "appearance",
+		group: "Composer",
+		label: "Provider Icon",
+		description:
+			"In the native composer bar, lead the model name with the provider's icon: the one set in the /model hub (`providerIcons` in models.yml), else Tern's logo for it.",
+	},
+});
+
 // Status line
 export const cfgStatusLinePreset = register({
 	id: "statusLine.preset",

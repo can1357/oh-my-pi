@@ -6,7 +6,6 @@ import {
 	type AgentToolContext,
 	type AgentToolResult,
 	type AgentToolUpdateCallback,
-	isNonBlankContext,
 	type ToolLoadMode,
 } from "@oh-my-pi/pi-agent-core";
 import type { ComputerSafetyCheck, ImageContent, Static, TextContent, TSchema } from "@oh-my-pi/pi-ai";
@@ -28,7 +27,7 @@ import { getApprovalGrants } from "../../tools/approval-cache";
 import { withToolApprovalScope } from "../../tools/approval-scope";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
 import { withFileMutationSession } from "../../tools/file-write-fallback";
-import { normalizeToolEventInput, resolveToolEventInput } from "../tool-event-input";
+import { applyToolCallResult, normalizeToolEventInput, resolveToolEventInput } from "../tool-event-input";
 import { recordToolApprovalRequested, recordToolApprovalResolved } from "../../session/tool-approval-records";
 import { applyToolProxy } from "../tool-proxy";
 import type { ExtensionRunner } from "./runner";
@@ -335,19 +334,17 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 					this.#agent,
 				)) as ToolCallEventResult | undefined;
 
-				if (callResult?.block) {
-					const reason = callResult.reason || "Tool execution was blocked by an extension";
-					throw new Error(reason);
-				}
-				if (isNonBlankContext(callResult?.additionalContext)) {
-					pendingAdditionalContext = callResult.additionalContext;
-				}
+				const applied = applyToolCallResult(
+					callResult,
+					"Tool execution was blocked by an extension",
+					context?.toolCall?.providerMetadata?.type === "computer",
+				);
+				pendingAdditionalContext = applied.additionalContext;
 				// A non-blocking handler may replace the execution input. The returned object is the raw
-				// input passed to `execute` (handler-owned; not re-normalized). Skipped for `computer`
-				// tool calls, whose event input is a synthetic {actions,pendingSafetyChecks} view
-				// (see toolEventArgs) rather than the real execution params.
-				if (callResult?.input !== undefined && context?.toolCall?.providerMetadata?.type !== "computer") {
-					effectiveParams = callResult.input as typeof params;
+				// input passed to `execute` (handler-owned; not re-normalized). `computer` calls carry a
+				// synthetic {actions,pendingSafetyChecks} event input (see toolEventArgs), so none applies.
+				if (applied.input !== undefined) {
+					effectiveParams = applied.input as typeof params;
 				}
 			} catch (err) {
 				if (err instanceof Error) {

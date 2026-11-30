@@ -377,3 +377,14 @@ describe("usage status-line segment", () => {
 		});
 	});
 });
+
+describe("cost segment after a fork", () => {
+	const usage = (cost: number) => ({ ...statusFacts().usage, cost });
+	const forkBaseline = { own: 4, subagents: 1 };
+	it.each([
+		["right after the fork", 4, 1, "$0.00 [$5.00]"],
+		["after more spend", 4.5, 1.5, "$0.50 (+0.50) [$5.00]"],
+	])("counts from zero above what it held %s", (_, cost, subagentTreeCost, text) => {
+		expect(segmentText("cost", statusFacts({ usage: usage(cost), subagentTreeCost, forkBaseline }))).toBe(text);
+	});
+});

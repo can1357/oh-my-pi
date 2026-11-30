@@ -19,6 +19,7 @@ import type {
 	UsageWindow,
 } from "../usage";
 import { isRecord } from "../utils";
+import { fetchOkJson } from "../utils/fetch-json";
 import { parseIsoTimestamp } from "./shared";
 
 type CopilotQuotaDetail = {
@@ -151,15 +152,6 @@ function parseQuotaDetail(value: unknown): CopilotQuotaDetail | null {
 	};
 }
 
-async function fetchJson(ctx: UsageFetchContext, url: string, init: RequestInit): Promise<unknown> {
-	const response = await ctx.fetch(url, init);
-	if (!response.ok) {
-		const text = await response.text();
-		throw new AIError.ProviderHttpError(`${response.status} ${response.statusText}: ${text}`, response.status);
-	}
-	return response.json();
-}
-
 /**
  * Resolves the token owner's login via `/user`; throws `ProviderHttpError` on a
  * non-2xx response or a body without a string `login`.
@@ -170,7 +162,7 @@ async function resolveGitHubUsername(
 	token: string,
 	signal?: AbortSignal,
 ): Promise<string | undefined> {
-	const data = await fetchJson(ctx, `${baseUrl}/user`, {
+	const data = await fetchOkJson(ctx, `${baseUrl}/user`, {
 		headers: {
 			Accept: "application/vnd.github+json",
 			Authorization: `Bearer ${token}`,
@@ -196,7 +188,7 @@ async function fetchInternalUsage(
 		Authorization: `Bearer ${token}`,
 		...COPILOT_GITHUB_HEADERS,
 	};
-	const data = await fetchJson(ctx, `${githubApiBaseUrl}/copilot_internal/user`, { headers, signal });
+	const data = await fetchOkJson(ctx, `${githubApiBaseUrl}/copilot_internal/user`, { headers, signal });
 	if (!isRecord(data)) throw new AIError.ProviderHttpError("Invalid Copilot usage response", 200);
 	return data as CopilotUsageResponse;
 }
@@ -208,7 +200,7 @@ async function fetchBillingUsage(
 	token: string,
 	signal?: AbortSignal,
 ): Promise<BillingUsageResponse> {
-	const data = await fetchJson(
+	const data = await fetchOkJson(
 		ctx,
 		`${baseUrl}/users/${encodeURIComponent(username)}/settings/billing/premium_request/usage`,
 		{

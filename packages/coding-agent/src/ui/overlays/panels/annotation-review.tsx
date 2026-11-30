@@ -9,11 +9,10 @@
  * The terminal draws it as one box (role look `omp.annotationReview`)
  * driven by keys: see {@link AnnotationReviewModel}.
  */
-import { computed, type JSXNode, type KeyEvent, type UiNode, untrack } from "@oh-my-pi/pi-tui";
+import { computed, type JSXNode, type KeyEvent, type UiNode } from "@oh-my-pi/pi-tui";
 import type { TspSpan, TspTone } from "@oh-my-pi/pi-wire";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import type { ReviewDiffFile } from "../../../extensibility/custom-commands/bundled/annotate/annotation-types";
-import { findNode } from "../../styles/panels/common";
 import "../../styles/panels/annotation-review";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import { statusText } from "./annotation-review-frame";
@@ -25,7 +24,7 @@ import {
 	isSourceRow,
 	PASTE_CODE_REVIEW_ACTION,
 } from "./annotation-review-model";
-import { ActionButton, feedField, type KeycapHint, KeycapHints } from "./common";
+import { ActionButton, feedNoteEditor, type KeycapHint, KeycapHints } from "./common";
 import type { SheetAttributes } from "../sheet";
 
 type FileStatus = "added" | "deleted" | "renamed" | "modified";
@@ -471,13 +470,9 @@ export function AnnotationReview(props: { readonly model: AnnotationReviewModel 
 		</col>
 	);
 
-	const editorNode = (): UiNode | undefined =>
-		untrack(() => model.annotating) ? findNode(root, node => node.kind === "editor") : undefined;
 	const onKey = (key: KeyEvent): boolean => {
 		if (key.kind === "release") return true;
-		if (model.key(key.id, key.text, key.raw)) return true;
-		const field = editorNode();
-		if (field) feedField(field, { key }, edit => model.editDraft(edit));
+		if (!model.key(key.id, key.text, key.raw)) feedNoteEditor(model, root, { key });
 		return true;
 	};
 
@@ -486,8 +481,7 @@ export function AnnotationReview(props: { readonly model: AnnotationReviewModel 
 			term={() => ({ role: "omp.annotationReview", review: model, rev: rev() })}
 			onKey={onKey}
 			onPaste={paste => {
-				const field = editorNode();
-				if (field) feedField(field, { paste }, edit => model.editDraft(edit));
+				feedNoteEditor(model, root, { paste });
 				return true;
 			}}
 			onEvent={event => {

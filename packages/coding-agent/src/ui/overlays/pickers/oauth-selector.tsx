@@ -29,7 +29,7 @@ import { providerMark } from "../../../modes/view-model/overlays/model-browser";
 import { fuzzyFilter } from "../../../utils/fuzzy";
 import "../../styles/pickers/oauth";
 import type { OAuthLookTerm, OAuthRowStatus } from "../../styles/pickers/oauth";
-import { editLine, type LineState } from "../settings/line-edit";
+import { editSearchLine, type LineState } from "../settings/line-edit";
 import { closeAction, PICKER_KEY, pickerAction } from "./select-sheet";
 import { cancelKbd } from "../../keys/hints";
 
@@ -240,13 +240,7 @@ export function OAuthSelector(props: OAuthSelectorProps): JSXNode {
 	};
 	const onKey = (key: KeyEvent): boolean => {
 		if (!searchable()) return false;
-		const line = search();
-		if (line.text.length === 0) {
-			// An empty search lets Backspace and a leading space through.
-			if (key.id === "backspace") return false;
-			if (key.text !== undefined && key.text.trim().length === 0) return false;
-		}
-		const next = editLine(line, key);
+		const next = editSearchLine(search(), key);
 		if (!next) return false;
 		setQuery(next);
 		return true;

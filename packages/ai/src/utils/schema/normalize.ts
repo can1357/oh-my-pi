@@ -367,6 +367,41 @@ function applyDescriptionSpill(
 	spillToDescription(result, spill, lift.format ?? "spill");
 }
 
+/**
+ * Copies one schema keyword into `result`, normalizing subschema-valued children. Keywords the
+ * target rejects go to the description spill (returned); stripped `nullable` and Google's
+ * unrepresentable `not`-enum constraints are dropped.
+ */
+function copySchemaKeyword(
+	result: JsonObject,
+	key: string,
+	entry: unknown,
+	spill: Array<[string, unknown]> | undefined,
+	options: NormalizeSchemaWalkOptions,
+): Array<[string, unknown]> | undefined {
+	if (!options.insideSchemaMap && options.unsupportedFields(key)) {
+		return pushStrippedDescriptionEntry(spill, key, entry, options);
+	}
+	if (options.stripNullableKeyword && key === "nullable") return spill;
+	if (
+		options.stringEnumsOnly &&
+		!options.insideSchemaMap &&
+		key === "not" &&
+		hasUnrepresentableGoogleEnumConstraint(entry)
+	) {
+		return spill;
+	}
+	const childKind = classifySchemaChild(key, entry, options.insideSchemaMap);
+	result[key] = childKind
+		? normalizeSchemaNode(entry, {
+				...options,
+				insideSchemaMap: childKind === "map",
+				booleanIsSubschema: childKind === "schema",
+			})
+		: entry;
+	return spill;
+}
+
 function normalizeSchemaNode(value: unknown, options: NormalizeSchemaWalkOptions): unknown {
 	if (Array.isArray(value)) {
 		if (!enter(value)) return [];
@@ -449,28 +484,7 @@ function normalizeSchemaObjectNode(value: JsonObject, options: NormalizeSchemaWa
 
 		for (const key in obj) {
 			if (!Object.hasOwn(obj, key) || key === combiner || outHasOwn(result, key)) continue;
-			const entry = obj[key];
-			if (!options.insideSchemaMap && options.unsupportedFields(key)) {
-				spill = pushStrippedDescriptionEntry(spill, key, entry, options);
-				continue;
-			}
-			if (options.stripNullableKeyword && key === "nullable") continue;
-			if (
-				options.stringEnumsOnly &&
-				!options.insideSchemaMap &&
-				key === "not" &&
-				hasUnrepresentableGoogleEnumConstraint(entry)
-			) {
-				continue;
-			}
-			const childKind = classifySchemaChild(key, entry, options.insideSchemaMap);
-			result[key] = childKind
-				? normalizeSchemaNode(entry, {
-						...options,
-						insideSchemaMap: childKind === "map",
-						booleanIsSubschema: childKind === "schema",
-					})
-				: entry;
+			spill = copySchemaKeyword(result, key, obj[key], spill, options);
 		}
 		applyDescriptionSpill(result, spill, options);
 		return applyNodePostProcessing(result, options);
@@ -479,32 +493,12 @@ function normalizeSchemaObjectNode(value: JsonObject, options: NormalizeSchemaWa
 	let constValue: unknown;
 	for (const key in obj) {
 		if (!Object.hasOwn(obj, key)) continue;
-		const entry = obj[key];
-		if (!options.insideSchemaMap && options.unsupportedFields(key)) {
-			spill = pushStrippedDescriptionEntry(spill, key, entry, options);
-			continue;
-		}
-		if (options.stripNullableKeyword && key === "nullable") continue;
 		if (key === "const") {
-			constValue = entry;
+			if (options.insideSchemaMap || !options.unsupportedFields(key)) constValue = obj[key];
+			else spill = pushStrippedDescriptionEntry(spill, key, obj[key], options);
 			continue;
 		}
-		if (
-			options.stringEnumsOnly &&
-			!options.insideSchemaMap &&
-			key === "not" &&
-			hasUnrepresentableGoogleEnumConstraint(entry)
-		) {
-			continue;
-		}
-		const childKind = classifySchemaChild(key, entry, options.insideSchemaMap);
-		result[key] = childKind
-			? normalizeSchemaNode(entry, {
-					...options,
-					insideSchemaMap: childKind === "map",
-					booleanIsSubschema: childKind === "schema",
-				})
-			: entry;
+		spill = copySchemaKeyword(result, key, obj[key], spill, options);
 	}
 
 	if (options.scalarizeTypeArrays && Array.isArray(result.type)) {
@@ -986,6 +980,31 @@ const OPEN_SUBSCHEMA_WIDENING = Object.freeze({
 	],
 });
 
+/** Maps `items` through `normalize`, returning `items` itself when no element changed (copy-on-write walks). */
+function mapArrayIfChanged(items: unknown[], normalize: (item: unknown) => unknown): unknown[] {
+	let changed = false;
+	const output = items.map(item => {
+		const next = normalize(item);
+		if (next !== item) changed = true;
+		return next;
+	});
+	return changed ? output : items;
+}
+
+/** Maps a subschema map's values through `normalize`, returning `map` itself when no value changed (copy-on-write walks). */
+function mapValuesIfChanged(map: JsonObject, normalize: (value: unknown) => unknown): JsonObject {
+	let changed = false;
+	const output: JsonObject = {};
+	for (const key in map) {
+		if (!Object.hasOwn(map, key)) continue;
+		const value = map[key];
+		const next = normalize(value);
+		if (next !== value) changed = true;
+		output[key] = next;
+	}
+	return changed ? output : map;
+}
+
 /**
  * Rewrites standard JSON Schema forms that Ollama's Go `/api/chat` tool parser
  * cannot unmarshal into its object-shaped `Schema` struct.
@@ -996,13 +1015,7 @@ export function sanitizeSchemaForOllama(schema: JsonObject): JsonObject {
 		if (value === false) return { not: OPEN_SUBSCHEMA_WIDENING };
 		if (!isJsonObject(value)) {
 			if (!Array.isArray(value)) return value;
-			let changed = false;
-			const output = value.map(item => {
-				const next = normalizeNode(item);
-				if (next !== item) changed = true;
-				return next;
-			});
-			return changed ? output : value;
+			return mapArrayIfChanged(value, normalizeNode);
 		}
 
 		let changed = false;
@@ -1030,24 +1043,9 @@ export function sanitizeSchemaForOllama(schema: JsonObject): JsonObject {
 
 			let next = child;
 			if (Object.hasOwn(SUBSCHEMA_MAP_KEYS, key) && isJsonObject(child)) {
-				let mapChanged = false;
-				const mapOutput: JsonObject = {};
-				for (const childKey in child) {
-					if (!Object.hasOwn(child, childKey)) continue;
-					const mapChild = child[childKey];
-					const normalizedChild = normalizeNode(mapChild);
-					if (normalizedChild !== mapChild) mapChanged = true;
-					mapOutput[childKey] = normalizedChild;
-				}
-				next = mapChanged ? mapOutput : child;
+				next = mapValuesIfChanged(child, normalizeNode);
 			} else if (Object.hasOwn(SUBSCHEMA_ARRAY_KEYS, key) && Array.isArray(child)) {
-				let arrayChanged = false;
-				const arrayOutput = child.map(item => {
-					const normalizedItem = normalizeNode(item);
-					if (normalizedItem !== item) arrayChanged = true;
-					return normalizedItem;
-				});
-				next = arrayChanged ? arrayOutput : child;
+				next = mapArrayIfChanged(child, normalizeNode);
 			} else if (OLLAMA_SCHEMA_VALUE_KEYS.has(key)) {
 				next = normalizeNode(child);
 			}
@@ -1106,13 +1104,7 @@ export function sanitizeSchemaForGrammar(schema: JsonObject): JsonObject {
 		if (value === true) return isSubschema ? OPEN_SUBSCHEMA_WIDENING : value;
 		if (value === false) return isSubschema ? { not: OPEN_SUBSCHEMA_WIDENING } : value;
 		if (Array.isArray(value)) {
-			let changed = false;
-			const output = value.map(item => {
-				const next = normalizeNode(item, isSubschema);
-				if (next !== item) changed = true;
-				return next;
-			});
-			return changed ? output : value;
+			return mapArrayIfChanged(value, item => normalizeNode(item, isSubschema));
 		}
 		if (!isJsonObject(value)) return value;
 
@@ -1123,24 +1115,9 @@ export function sanitizeSchemaForGrammar(schema: JsonObject): JsonObject {
 			const child = value[key];
 			let next = child;
 			if (Object.hasOwn(SUBSCHEMA_MAP_KEYS, key) && isJsonObject(child)) {
-				let mapChanged = false;
-				const mapOutput: JsonObject = {};
-				for (const childKey in child) {
-					if (!Object.hasOwn(child, childKey)) continue;
-					const mapChild = child[childKey];
-					const normalizedChild = normalizeNode(mapChild, true);
-					if (normalizedChild !== mapChild) mapChanged = true;
-					mapOutput[childKey] = normalizedChild;
-				}
-				next = mapChanged ? mapOutput : child;
+				next = mapValuesIfChanged(child, entry => normalizeNode(entry, true));
 			} else if (Object.hasOwn(SUBSCHEMA_ARRAY_KEYS, key) && Array.isArray(child)) {
-				let arrayChanged = false;
-				const arrayOutput = child.map(item => {
-					const normalizedItem = normalizeNode(item, true);
-					if (normalizedItem !== item) arrayChanged = true;
-					return normalizedItem;
-				});
-				next = arrayChanged ? arrayOutput : child;
+				next = mapArrayIfChanged(child, item => normalizeNode(item, true));
 			} else if (Object.hasOwn(GRAMMAR_SCHEMA_VALUE_KEYS, key)) {
 				next = normalizeNode(child, true);
 			} else if ((key === "additionalProperties" || key === "unevaluatedProperties") && typeof child !== "boolean") {
@@ -1328,7 +1305,7 @@ function normalizeOpenAIResponsesSchemaNode(
 		} else if (OPENAI_RESPONSES_SCHEMA_MAP_KEYS.has(key) && isJsonObject(child)) {
 			next = normalizeOpenAIResponsesSchemaMap(child, cache, false, repairArrayItems);
 		} else if (OPENAI_RESPONSES_SCHEMA_ARRAY_KEYS.has(key) && Array.isArray(child)) {
-			next = normalizeOpenAIResponsesSchemaArray(child, cache, repairArrayItems);
+			next = mapArrayIfChanged(child, item => normalizeOpenAIResponsesSchemaNode(item, cache, repairArrayItems));
 		} else if (OPENAI_RESPONSES_SCHEMA_VALUE_KEYS.has(key) && isJsonObject(child)) {
 			next = normalizeOpenAIResponsesSchemaNode(child, cache, repairArrayItems);
 		}
@@ -1344,7 +1321,9 @@ function normalizeOpenAIResponsesSchemaNode(
 	}
 
 	if (Array.isArray(value.oneOf)) {
-		const rewrittenOneOf = normalizeOpenAIResponsesSchemaArray(value.oneOf, cache, repairArrayItems);
+		const rewrittenOneOf = mapArrayIfChanged(value.oneOf, item =>
+			normalizeOpenAIResponsesSchemaNode(item, cache, repairArrayItems),
+		);
 		const existingAnyOf = output.anyOf;
 		output.anyOf = Array.isArray(existingAnyOf)
 			? [...existingAnyOf, ...(rewrittenOneOf as unknown[])]
@@ -1407,20 +1386,6 @@ function isBareOpenObject(schema: Record<string, unknown>): boolean {
 		!Object.hasOwn(schema, "$ref") &&
 		!COMBINATOR_KEYS.some(key => Array.isArray(schema[key]))
 	);
-}
-
-function normalizeOpenAIResponsesSchemaArray(
-	value: unknown[],
-	cache: WeakMap<JsonObject, unknown>,
-	repairArrayItems: boolean,
-): unknown[] {
-	let changed = false;
-	const output = value.map(item => {
-		const next = normalizeOpenAIResponsesSchemaNode(item, cache, repairArrayItems);
-		if (next !== item) changed = true;
-		return next;
-	});
-	return changed ? output : value;
 }
 
 function normalizeOpenAIResponsesSchemaMap(
