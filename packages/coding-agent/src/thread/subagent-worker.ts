@@ -31,7 +31,7 @@ function workerThreads(): typeof WorkerThreads {
 	if (!workerThreadsCache) workerThreadsCache = require("node:worker_threads") as typeof WorkerThreads;
 	return workerThreadsCache;
 }
-import { getDotenvProjectDir, getProjectDir, logger, postmortem } from "@oh-my-pi/pi-utils";
+import { getProjectDir, logger, postmortem } from "@oh-my-pi/pi-utils";
 import { workerHostEntry } from "@oh-my-pi/pi-utils/worker-host";
 import { SUBAGENT_WORKER_ARG } from "../cli/worker-selectors";
 import type { ModelRegistry } from "../config/model-registry";
@@ -266,7 +266,6 @@ export class SubagentWorker implements WorkerPeer {
 				threadId: this.threadId,
 				replyPort,
 				counter,
-				dotenvProjectDir: getDotenvProjectDir(),
 			};
 			this.#worker.postMessage(init, [replyPort]);
 			await Promise.race([this.#handshake.promise, deadline.promise]);
