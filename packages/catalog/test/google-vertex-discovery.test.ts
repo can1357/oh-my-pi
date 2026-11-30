@@ -9,6 +9,7 @@ import {
 	googleVertexModelManagerOptions,
 } from "@oh-my-pi/pi-catalog/provider-models/google";
 import { resolveModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-models/cache-provider-id";
+import { PROVIDER_DESCRIPTORS } from "@oh-my-pi/pi-catalog/provider-models/descriptors";
 import { typesafeModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/special";
 import {
 	MODELS_DEV_PROVIDER_DESCRIPTORS,
@@ -103,6 +104,24 @@ describe("google-vertex model catalog", () => {
 		// as its manager writes.
 		expect(resolveModelCacheProviderId("typesafe", { endpointBaseUrl: "https://ts.example/v1" })).toBe("typesafe");
 		expect(typesafeModelManagerOptions({ baseUrl: "https://ts.example/v1" }).cacheProviderId).toBe("typesafe");
+	});
+
+	it("reads at a redirect the namespace each manager that pins an endpoint-free id writes", () => {
+		// A manager pinning an id that ignores the endpoint keeps writing that id when
+		// the provider is redirected, so the redirected startup read must name it too.
+		const gateway = "https://gateway.example/v1";
+		const checked: string[] = [];
+		const split: string[] = [];
+		for (const descriptor of PROVIDER_DESCRIPTORS) {
+			const provider = descriptor.providerId;
+			const pinned = descriptor.createModelManagerOptions({ baseUrl: gateway }).cacheProviderId;
+			if (pinned === undefined || pinned !== resolveModelCacheProviderId(provider, { baseUrl: gateway })) continue;
+			checked.push(provider);
+			const startup = resolveModelCacheProviderId(provider, { baseUrl: gateway, endpointBaseUrl: gateway });
+			if (startup !== pinned) split.push(provider);
+		}
+		expect(checked).toEqual(expect.arrayContaining(["local", "web", "cloudflare-workers-ai", "liquid", "nace"]));
+		expect(split).toEqual([]);
 	});
 
 	it("maps the stencil.so Vertex catalog onto per-publisher endpoints", () => {
