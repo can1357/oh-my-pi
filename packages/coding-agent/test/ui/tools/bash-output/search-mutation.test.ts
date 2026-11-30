@@ -6,6 +6,7 @@ import {
 	bashArgvOutputFormat,
 	bashLineFilter,
 } from "../../../../src/ui/tools/bash-output/classify";
+import { filePathSpans } from "../../../../src/ui/tools/bash-output/list";
 import { checkRows } from "./mutation-helpers";
 
 /** Construct the oracle from known prefix/body boundaries, not by parsing the finished row. */
@@ -48,10 +49,17 @@ for (const cmd of ["grep", "rg"]) {
 			]);
 	});
 
-	test(`${cmd}: filename and count modes list files rather than print them, and never filter stdin`, () => {
-		const summaries = ["-inl", "--files-with-matches", "--files-without-match", "-inc", "--count"];
-		for (const flag of [...summaries, ...(cmd === "grep" ? ["-L"] : ["--count-matches"])]) {
-			expect(bashArgvOutputFormat([cmd, "-H", flag, "x", "report.ts"]), flag).toBeUndefined();
+	test(`${cmd}: filename and count modes override whole-line formatting, never stdin filters`, () => {
+		const path = "C:\\one dir\\report.ts";
+		for (const flag of ["-inl", "--files-with-matches", "--files-without-match", ...(cmd === "grep" ? ["-L"] : [])]) {
+			checkRows([cmd, flag, "x", path], [filePathSpans(path), `${path}:7:const x = 3;`]);
+			expect(bashLineFilter([cmd, flag, "x"]), flag).toBeUndefined();
+		}
+		for (const flag of ["-inc", "--count", ...(cmd === "rg" ? ["--count-matches"] : [])]) {
+			checkRows(
+				[cmd, "-H", flag, "x", path],
+				[[...filePathSpans(path), { t: ":" }, { t: "42", s: "num" }], "42", `${path}:7:const x = 3;`],
+			);
 			expect(bashLineFilter([cmd, flag, "x"]), flag).toBeUndefined();
 		}
 		for (const path of ["old.ts:2:new.py", "old.ts:2", "old.ts\nnew.py"]) {
@@ -91,7 +99,15 @@ for (const cmd of ["grep", "rg"]) {
 	});
 }
 
-test("rg: --files as a pattern, glob or operand is not a switch", () => {
+test("rg: only --files in switch position selects traversal output", () => {
+	for (const options of [["-ng*.ts"], ["-n", "--glob=*.ts"], ["--type", "ts", "--sortr=path", "-.L"]]) {
+		for (const args of [
+			["--files", ...options],
+			[...options, "--files"],
+		]) {
+			checkRows(["rg", ...args, "--", "src"], [filePathSpans("src/a.ts"), "src/a.ts:2:text"]);
+		}
+	}
 	for (const beforePath of [["-Le--files"], ["--regexp=--files", "-L"], ["--glob=--files", "x"], ["--", "--files"]]) {
 		const argv = ["rg", ...beforePath, "a.py"];
 		expect(bashArgvOutputFormat(argv), JSON.stringify(argv)).toEqual({
@@ -99,6 +115,9 @@ test("rg: --files as a pattern, glob or operand is not a switch", () => {
 			language: "python",
 			operand: "a.py",
 		});
+	}
+	for (const switchValue of ["--null", "--type-list", "--count", "-l", "--max-depth=no"]) {
+		expect(bashArgvOutputFormat(["rg", "--files", switchValue, "src"]), switchValue).toBeUndefined();
 	}
 });
 

@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { bashArgvOutputFormat, bashLineFilter } from "../../../../src/ui/tools/bash-output/classify";
 import type { SelectedLinesOutput } from "../../../../src/ui/tools/bash-output/file";
+import { JSON_OUTPUT } from "../../../../src/ui/tools/bash-output/json";
 import { bashOutputFormat } from "../../../../src/ui/tools/bash-output/source";
 
 /** Selected source lines: each row is colored without its neighbors. rg's operand may name a directory. */
@@ -35,6 +36,8 @@ test.each([
 	["cat main.py | grep -v -e '^#' | sed -n '2,$p' | tail -4 | cat", lines("python")],
 	["sed -n '1,20p' app.ts | cut -c1-80 | rg --fixed-strings 'a|b' | head -n 2", lines("typescript")],
 	["cat main.rs | cut --characters=1-25", lines("rust")],
+	// jq validates what it prints, whatever it reads.
+	["cat payload | sort | jq . | head", JSON_OUTPUT],
 	["rg -n --no-line-number foo main.rs", lines("rust", "main.rs")],
 	["cat main.ts 2>/dev/null", "typescript"],
 	["2>/dev/null cat -- 'src/my file.rs'", "rust"],
@@ -174,7 +177,14 @@ test.each([
 	"rg -nA -1 foo main.ts",
 	"rg --line-number foo main.ts --before-context",
 	"grep -n -A1 --group-separator=x foo main.ts",
+	"grep -lc foo main.ts",
+	"grep -lZ foo main.ts",
+	"rg --files-with-matches --null foo",
 	"cat main.ts | grep -l foo",
+	"wc -lw",
+	"du --null -h src",
+	"cat data.json | jq -r .",
+	"grep -n foo main.ts --count",
 	"grep -nh foo main.ts other.ts",
 	"grep -nrh foo src",
 	"rg -n --no-filename foo a.ts b.ts",
@@ -183,6 +193,15 @@ test.each([
 	"rg -n --column foo src",
 	"rg -n -r replacement foo main.ts",
 	"rg -n -o foo main.ts | head",
+	"rg --files --null src",
+	"rg --files --type-list",
+	"ls -C src",
+	"ls -i src",
+	"ls -1 | cut -c1-10",
+	"find . -printf '%f:%s\\n'",
+	"find . -exec echo x.ts ';'",
+	"find . -print0",
+	"find needle input.ts",
 	"rg -n --glob",
 	"rg -n --color=always foo main.ts",
 	"rg -n foo main.ts --no-line-number --with-filename",
