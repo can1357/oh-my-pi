@@ -8,6 +8,7 @@
 
 ### Added
 
+- `/schedule <when> <prompt>` sends a prompt later: after a duration (`2h30m`), at a clock time (`14:05`), or once your provider's usage limit resets (`reset`). `/schedule` lists scheduled prompts, `/schedule cancel <id>|all` cancels them, and the status line counts down to the next one. Scheduled prompts survive quitting and resuming the session.
 - `omp mv <source> <destination>` moves a folder on the same filesystem together with its OMP sessions, saved prompts, and recaps. Close sessions in the folder before moving it.
 - `omp toks` now shows Gemma 3 and Gemma 4 E4B text counts for comparison with supported Gemini models.
 - `omp toks` now reports an offline Gemini 4 text count.
