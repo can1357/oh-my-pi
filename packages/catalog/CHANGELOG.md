@@ -4,8 +4,8 @@
 
 ### Fixed
 
-- Fixed Bedrock Grok 4.6 and 4.7 requests failing with HTTP 400 on `temperature`, which left session titles untitled ([#13730](https://github.com/can1357/oh-my-pi/issues/13730)) ([#19963](https://github.com/can1357/oh-my-pi/pull/19963) by [@JamieJ5926](https://github.com/JamieJ5926))
 - Databricks Claude serving endpoints (`databricks-claude-*`) are now recognized as Claude and get the same model settings as Claude on other hosts ([#21172](https://github.com/can1357/oh-my-pi/issues/21172))
+- Fixed Bedrock Grok 4.6 and 4.7 requests failing with HTTP 400 on `temperature`, which left session titles untitled ([#13730](https://github.com/can1357/oh-my-pi/issues/13730)) ([#19963](https://github.com/can1357/oh-my-pi/pull/19963) by [@JamieJ5926](https://github.com/JamieJ5926))
 
 ## [19.4.0] - 2026-11-30
 
