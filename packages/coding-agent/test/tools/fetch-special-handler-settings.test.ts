@@ -93,7 +93,8 @@ describe("URL site handlers use their session settings", () => {
 			const readUrl = stubReader();
 			const settings = Settings.isolated({ "models.offline": true });
 			const modelRegistry = xaiRegistry(settings);
-			const sessionModel = modelRegistry.find("anthropic", "claude-sonnet-4-5")!;
+			const sessionModel = modelRegistry.find("anthropic", "claude-sonnet-4-5");
+			expect(sessionModel?.provider).toBe("anthropic");
 
 			await fetchReadUrl(createSession(settings, modelRegistry, sessionModel), { path: url });
 
@@ -109,39 +110,37 @@ describe("URL site handlers use their session settings", () => {
 
 			await fetchReadUrl(createSession(settings, modelRegistry), { path: url });
 
-			expect(readUrl.mock.calls[0]?.[1]?.siteCredentials).not.toContainEqual(
-				expect.objectContaining({ site: "x" }),
-			);
+			expect(readUrl.mock.calls[0]?.[1]?.siteCredentials).not.toContainEqual(expect.objectContaining({ site: "x" }));
 		});
 
 		it("still reads X through xAI when the session itself runs on xai", async () => {
 			const readUrl = stubReader();
 			const settings = Settings.isolated({ "models.offline": true });
 			const modelRegistry = xaiRegistry(settings);
-			const sessionModel = modelRegistry.find("xai", "grok-4.7")!;
+			const sessionModel = modelRegistry.find("xai", "grok-4.7");
+			expect(sessionModel?.provider).toBe("xai");
 
 			await fetchReadUrl(createSession(settings, modelRegistry, sessionModel), { path: url });
 
 			expect(readUrl.mock.calls[0]?.[1]?.siteCredentials).toContainEqual({ site: "x", token: "test-xai-key" });
 		});
-	});
 
-	it("reads X through xAI online even when the session runs on another provider", async () => {
-		const readUrl = stubReader();
-		const settings = Settings.isolated();
-		settings.setModelRole("web", "xai/grok-4.7");
-		cfgRetryFallbackChains.set(settings, { web: [] });
-		const authStorage = createInMemoryAuthStorage();
-		authStorages.push(authStorage);
-		authStorage.keys.setRuntime("xai", "test-xai-key");
-		const modelRegistry = new ModelRegistry(authStorage, undefined, { settings });
-		const sessionModel = modelRegistry.find("anthropic", "claude-sonnet-4-5")!;
+		it("skips a higher-ranked xai-oauth model and reads through the session's xai provider", async () => {
+			const readUrl = stubReader();
+			const settings = Settings.isolated({ "models.offline": true });
+			const modelRegistry = xaiRegistry(settings);
+			modelRegistry.authStorage.keys.setRuntime("xai-oauth", "test-oauth-key");
+			settings.setModelRole("web", "xai-oauth/grok-4.7");
+			cfgRetryFallbackChains.set(settings, { web: ["xai/grok-4.7"] });
+			const sessionModel = modelRegistry.find("xai", "grok-4.7");
+			expect(sessionModel?.provider).toBe("xai");
 
-		await fetchReadUrl(createSession(settings, modelRegistry, sessionModel), {
-			path: "https://x.com/jack/status/20",
+			await fetchReadUrl(createSession(settings, modelRegistry, sessionModel), { path: url });
+
+			const options = readUrl.mock.calls[0]?.[1];
+			expect(options?.siteCredentials).toContainEqual({ site: "x", token: "test-xai-key" });
+			expect(options?.siteSettings).toContainEqual({ key: "x.provider", value: "xai" });
 		});
-
-		expect(readUrl.mock.calls[0]?.[1]?.siteCredentials).toContainEqual({ site: "x", token: "test-xai-key" });
 	});
 
 	it("disables site handlers for raw URL reads", async () => {
