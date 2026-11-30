@@ -23,7 +23,8 @@ import { type ComposerChromeContext, caretOverflow, composerRowLines, composerSh
 import "../messages";
 import "../tools";
 import { keyLabel } from "../../keys/hints";
-import { bindingGlyph, findNode, roleOf, termOf } from "./common";
+import { bindingGlyph, roleOf, termOf } from "./common";
+import { findNode } from "../../node-tree";
 
 const STATUS_COLOR: Readonly<Record<ViewerAgentStatus, string>> = {
 	running: "success",

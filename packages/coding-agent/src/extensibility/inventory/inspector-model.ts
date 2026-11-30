@@ -1,4 +1,4 @@
-import { parseFrontmatter } from "@oh-my-pi/pi-utils";
+import { asRecord, parseFrontmatter } from "@oh-my-pi/pi-utils";
 import { sanitizeDisplayField, sanitizeDisplayText } from "./display-text";
 import { type Extension } from "./types";
 
@@ -80,10 +80,6 @@ export function commandPreview(content: string | undefined): CommandPreview {
 		argumentHint: sanitizeDisplayField(display.argumentHint),
 		usesArguments: /\$ARGUMENTS\b/.test(body),
 	};
-}
-
-function asRecord(raw: unknown): Record<string, unknown> | null {
-	return raw && typeof raw === "object" ? (raw as Record<string, unknown>) : null;
 }
 
 function stringField(raw: Record<string, unknown>, key: string): string | undefined {

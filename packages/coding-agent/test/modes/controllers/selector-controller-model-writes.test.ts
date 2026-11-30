@@ -120,6 +120,14 @@ describe("SelectorController model selector writes", () => {
 		return opened;
 	}
 
+	const modelChanges = () => session!.sessionManager.getBranch().filter(entry => entry.type === "model_change");
+
+	/** The global settings instance (the hub's status text reads it) over a project config of `project`. */
+	async function projectSettings(project?: Record<string, unknown>, configFiles?: string[]): Promise<Settings> {
+		if (project) await Bun.write(tempDir.join(".omp", "config.yml"), YAML.stringify(project));
+		return Settings.init({ agentDir: tempDir.join("agent"), cwd: tempDir.path(), configFiles });
+	}
+
 	it("shows and keeps the session's own level on its current model, not its role's", async () => {
 		const sonnet = model("claude-sonnet-4-5");
 		const settings = Settings.isolated({ modelRoles: { default: "anthropic/claude-sonnet-4-5:high" } });
@@ -176,22 +184,31 @@ describe("SelectorController model selector writes", () => {
 		expect(showError).not.toHaveBeenCalled();
 	});
 
-	it("applies a session-only pick once when Enter repeats before the first apply settles", async () => {
-		const opus = model("claude-opus-4-5");
-		const { controller, showError } = start(Settings.isolated(), model("claude-sonnet-4-5"));
-		const { callbacks } = openModelPicker(controller);
+	it.each(["session-only", "quick-role"] as const)(
+		"applies a %s pick once when Enter repeats before the first apply settles",
+		async kind => {
+			const settings = Settings.isolated({
+				modelRoles: { smol: "anthropic/claude-opus-4-5" },
+				cycleOrder: ["smol"],
+			});
+			const { controller, showError } = start(settings, model("claude-sonnet-4-5"));
+			const { callbacks, options } = openModelPicker(controller);
+			const smol = options.quickRoles?.find(entry => entry.role === "smol");
+			if (!smol) throw new Error("the smol quick role was not offered");
+			const pick = () =>
+				kind === "quick-role"
+					? callbacks.onPickRole?.(smol)
+					: callbacks.onPick(model("claude-opus-4-5"), "anthropic/claude-opus-4-5", { overContext: false });
 
-		// Two Enters land while the first apply is still awaiting the model switch; the picker stays on screen.
-		const first = callbacks.onPick(opus, "anthropic/claude-opus-4-5", { overContext: false });
-		const second = callbacks.onPick(opus, "anthropic/claude-opus-4-5", { overContext: false });
-		await Promise.all([first, second]);
+			// Two Enters land while the first apply is still awaiting the model switch; the picker stays on screen.
+			await Promise.all([pick(), pick()]);
 
-		// One pick is one session model change in the transcript, not one per Enter.
-		const switches = session!.sessionManager.getBranch().filter(entry => entry.type === "model_change");
-		expect(switches).toHaveLength(1);
-		expect(session!.model?.id).toBe("claude-opus-4-5");
-		expect(showError).not.toHaveBeenCalled();
-	});
+			// One pick is one session model change in the transcript, not one per Enter.
+			expect(modelChanges()).toHaveLength(1);
+			expect(session!.model?.id).toBe("claude-opus-4-5");
+			expect(showError).not.toHaveBeenCalled();
+		},
+	);
 
 	it("applies a pick of a different model made while the first apply is in flight", async () => {
 		const opus = model("claude-opus-4-5");
@@ -213,93 +230,51 @@ describe("SelectorController model selector writes", () => {
 
 		// The second pick applied despite the first being in flight and slower: the session
 		// ends on it, with one model_change recorded for the final choice.
-		const switches = session!.sessionManager.getBranch().filter(entry => entry.type === "model_change");
-		expect(switches).toHaveLength(1);
+		expect(modelChanges()).toHaveLength(1);
 		expect(session!.model?.id).toBe("claude-sonnet-4-5");
 		expect(showError).not.toHaveBeenCalled();
 	});
 
-	it("applies a quick-role pick once when Enter repeats before the first apply settles", async () => {
-		const settings = Settings.isolated({ modelRoles: { smol: "anthropic/claude-opus-4-5" }, cycleOrder: ["smol"] });
-		const { controller, showError } = start(settings, model("claude-sonnet-4-5"));
-		const { callbacks, options } = openModelPicker(controller);
-		const smol = options.quickRoles?.find(entry => entry.role === "smol");
-		if (!smol) throw new Error("the smol quick role was not offered");
-
-		// Two Enters land on the quick role while its first apply is still awaiting the model switch.
-		const first = callbacks.onPickRole?.(smol);
-		const second = callbacks.onPickRole?.(smol);
-		await Promise.all([first, second]);
-
-		const switches = session!.sessionManager.getBranch().filter(entry => entry.type === "model_change");
-		expect(switches).toHaveLength(1);
-		expect(session!.model?.id).toBe("claude-opus-4-5");
-		expect(showError).not.toHaveBeenCalled();
-	});
-
 	it("saves only the edited fallback chain, never the chains a --config overlay supplies", async () => {
-		const agentDir = tempDir.join("agent");
 		const overlayPath = tempDir.join("overlay.yml");
 		await Bun.write(overlayPath, YAML.stringify({ retry: { fallbackChains: { smol: ["overlay/cheap"] } } }));
-		// The global instance, as in the app: the hub's status text reads the global settings.
-		const settings = await Settings.init({ agentDir, cwd: tempDir.path(), configFiles: [overlayPath] });
+		const settings = await projectSettings(undefined, [overlayPath]);
 		const { controller, showError } = start(settings, model("claude-sonnet-4-5"));
 
 		openModelHub(controller).onFallbackChainChange?.("slow", ["user/slow-fallback"]);
 		await settings.flush();
 
 		expect(showError).not.toHaveBeenCalled();
-		const saved = YAML.parse(await Bun.file(path.join(agentDir, "config.yml")).text()) as RawSettings;
+		const saved = YAML.parse(await Bun.file(tempDir.join("agent", "config.yml")).text()) as RawSettings;
 		expect(saved).toEqual({ retry: { fallbackChains: { slow: ["user/slow-fallback"] } } });
 	});
 
-	it("switches the session to the project default when its already-assigned chip is picked", async () => {
-		const agentDir = tempDir.join("agent");
-		await Bun.write(
-			tempDir.join(".omp", "config.yml"),
-			YAML.stringify({ modelRoles: { default: "anthropic/claude-opus-4-5" } }),
-		);
-		const settings = await Settings.init({ agentDir, cwd: tempDir.path() });
-		// The session moved off the configured default earlier (an in-session pick).
-		const { controller, showError } = start(settings, model("claude-sonnet-4-5"));
-
-		// The hub shows the project default as assigned, so picking it sends unassign.
-		await openModelHub(controller).onUnassign("default");
-
-		expect(showError).not.toHaveBeenCalled();
-		expect(session?.model?.id).toBe("claude-opus-4-5");
-	});
-
-	it("ignores a stale settings-derived scope when falling back to the persisted default", async () => {
-		await Bun.write(
-			tempDir.join(".omp", "config.yml"),
-			YAML.stringify({ modelRoles: { default: "anthropic/claude-opus-4-5" } }),
-		);
-		const settings = await Settings.init({ agentDir: tempDir.join("agent"), cwd: tempDir.path() });
-		const sonnet = model("claude-sonnet-4-5");
-		const { controller, showError } = start(settings, sonnet, {
-			scopedModels: [{ model: sonnet }],
-			scopedModelsFromSettings: true,
-		});
-
-		await openModelHub(controller).onUnassign("default");
-
-		expect(showError).not.toHaveBeenCalled();
-		expect(session?.model?.id).toBe("claude-opus-4-5");
-	});
+	// The session moved off the configured default earlier (an in-session pick); the hub shows the
+	// project default as assigned, so picking it sends unassign. A stale settings-derived scope is ignored.
+	it.each([false, true])(
+		"switches the session to the project default when its already-assigned chip is picked (stale scope: %p)",
+		async staleScope => {
+			const settings = await projectSettings({ modelRoles: { default: "anthropic/claude-opus-4-5" } });
+			const sonnet = model("claude-sonnet-4-5");
+			const { controller, showError } = start(
+				settings,
+				sonnet,
+				staleScope ? { scopedModels: [{ model: sonnet }], scopedModelsFromSettings: true } : undefined,
+			);
+			await openModelHub(controller).onUnassign("default");
+			expect(showError).not.toHaveBeenCalled();
+			expect(session?.model?.id).toBe("claude-opus-4-5");
+		},
+	);
 
 	it.each(["explicit", "settings"] as const)("keeps the live model on a disallowed %s-scope default", async scope => {
 		authStorage.keys.setRuntime("openrouter", "test-key");
 		const base = "openrouter/z-ai/glm-4.7";
 		const allowed = `${base}@cerebras`;
-		await Bun.write(
-			tempDir.join(".omp", "config.yml"),
-			YAML.stringify({
-				modelRoles: { default: `${base}@sambanova` },
-				enabledModels: scope === "settings" ? [allowed] : [],
-			}),
-		);
-		const settings = await Settings.init({ agentDir: tempDir.join("agent"), cwd: tempDir.path() });
+		const settings = await projectSettings({
+			modelRoles: { default: `${base}@sambanova` },
+			enabledModels: scope === "settings" ? [allowed] : [],
+		});
 		const initial = model("claude-sonnet-4-5");
 		const { controller, showError } = start(settings, initial);
 		if (scope === "explicit") {
@@ -318,8 +293,7 @@ describe("SelectorController model selector writes", () => {
 		authStorage.keys.setRuntime("openrouter", "test-key");
 		const base = "openrouter/z-ai/glm-4.7";
 		const fallback = `${base}@sambanova`;
-		await Bun.write(tempDir.join(".omp", "config.yml"), YAML.stringify({ modelRoles: { default: fallback } }));
-		const settings = await Settings.init({ agentDir: tempDir.join("agent"), cwd: tempDir.path() });
+		const settings = await projectSettings({ modelRoles: { default: fallback } });
 		const { model: initial } = parseModelPattern(`${base}@cerebras`, [
 			getBundledModel("openrouter", "z-ai/glm-4.7") as Model,
 		]);
@@ -333,8 +307,7 @@ describe("SelectorController model selector writes", () => {
 	});
 
 	it("refreshes the open hub once a confirmed compaction point has moved the model to its extended window", async () => {
-		const settings = await Settings.init({ agentDir: tempDir.join("agent"), cwd: tempDir.path() });
-		const { controller, showError } = start(settings, model("claude-sonnet-4-5"));
+		const { controller, showError } = start(await projectSettings(), model("claude-sonnet-4-5"));
 		const registry = session!.modelRegistry;
 		const terra = registry.find("openai", "gpt-5.6-terra");
 		if (!terra) throw new Error("Expected bundled gpt-5.6-terra");

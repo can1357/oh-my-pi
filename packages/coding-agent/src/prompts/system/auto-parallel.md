@@ -1,26 +1,26 @@
 <system-reminder>
-A classifier split this request into {{len subtasks}} subtasks that can run concurrently: items within a subtask are coupled; different subtasks touch separate code.
-{{#each subtasks}}
+A classifier split this request into {{ subtasks | length }} subtasks that can run concurrently: items within a subtask are coupled; different subtasks touch separate code.
+{% for subtask in subtasks %}
 
-Subtask {{add @index 1}}:
-{{#each this}}
-- {{this}}
-{{/each}}
-{{/each}}
-{{#if context}}
+Subtask {{ loop.index }}:
+{% for item in subtask %}
+- {{ item }}
+{% endfor %}
+{% endfor %}
+{% if context %}
 
 Context every subtask needs:
-{{#each context}}
-- {{this}}
-{{/each}}
-{{/if}}
-{{#if wrapup}}
+{% for item in context %}
+- {{ item }}
+{% endfor %}
+{% endif %}
+{% if wrapup %}
 
 After every subtask finishes, do yourself:
-{{#each wrapup}}
-- {{this}}
-{{/each}}
-{{/if}}
+{% for item in wrapup %}
+- {{ item }}
+{% endfor %}
+{% endif %}
 
 Settle cross-subtask contracts first, then delegate the subtasks in ONE parallel `{{taskTool}}` call, with the context in each assignment. The split is a guess: merge subtasks you find coupled; NEVER split one further.
 </system-reminder>

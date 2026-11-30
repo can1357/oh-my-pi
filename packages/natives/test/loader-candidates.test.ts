@@ -1,15 +1,5 @@
-/**
- * Native loader candidate resolution, as pure helpers so it can be tested
- * host-agnostically. A Bun standalone binary cannot rely on
- * `process.env.PI_COMPILED` (`--define` substitutes the bare identifier, not
- * property accesses) or on CommonJS `__filename` bunfs markers (they keep the
- * build-host path), so compiled-binary detection is authoritative on the
- * embedded-addon module: the stub exports `null` outside `--compile` and is
- * regenerated to a populated object during the standalone build.
- */
-import { afterEach, describe, expect, it } from "bun:test";
+import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import {
 	detectCompiledBinary,
@@ -17,65 +7,27 @@ import {
 	resolveLoaderCandidates,
 	resolveRuntimeCandidates,
 } from "../native/loader-state.js";
+import { useTempDirs } from "./helpers/tnatives1";
 
 const VERSION = "19.0.1";
 const TAG = `${process.platform}-${process.arch}`;
 const LEAF_PACKAGE = `@oh-my-pi/pi-natives-${TAG}`;
 const ADDON = `pi_natives.${TAG}.node`;
-const LOADER_SOURCES = path.join(import.meta.dir, "..", "native");
-const LOADER_MODULES = ["loader-state.js", "embedded-addon.js", "version-sentinel.js"];
-
-const roots: string[] = [];
-
-afterEach(() => {
-	for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
-});
-
-function tempRoot(): string {
-	const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "natives-leaf-layout-"));
-	roots.push(root);
-	return root;
-}
-
-/** Writes a package directory holding the loader's modules and `manifest`; returns its `native/` directory. */
-function writePackage(dir: string, manifest: Record<string, unknown>): string {
-	const native = path.join(dir, "native");
-	fs.mkdirSync(native, { recursive: true });
-	fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify(manifest));
-	for (const file of LOADER_MODULES) fs.copyFileSync(path.join(LOADER_SOURCES, file), path.join(native, file));
-	return native;
-}
-
-function writeLeaf(dir: string): void {
-	fs.mkdirSync(dir, { recursive: true });
-	// `require.resolve` finds a package only through its package.json, as it does for an installed leaf.
-	fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: LEAF_PACKAGE, version: VERSION }));
-	fs.writeFileSync(path.join(dir, ADDON), "");
-}
-
-/** The addon paths `initLoaderContext()` lists, from the loader copy at `loaderPath`. */
-async function loaderCandidates(loaderPath: string): Promise<string[]> {
-	const { initLoaderContext } = await import(loaderPath);
-	return initLoaderContext().candidates;
-}
+const tempDir = useTempDirs();
 
 describe("native loader candidate resolution", () => {
-	it("detects compiled-binary mode from embedded-addon presence when env and url markers are absent", () => {
-		// What a Bun standalone binary actually sees on linux-x64 / WSL:
-		// - `process.env.PI_COMPILED` is undefined (the build flag does not substitute property accesses).
-		// - `import.meta.url` points at `$bunfs` for bundled modules; the old CJS
-		//   loader used `__filename`, which is NOT rewritten.
-		// The embedded-addon module is the authoritative compiled-mode signal: it is `null` in
-		// development (the stub) and a populated object in the standalone build (after
-		// `embed:native` runs), and is bundled into the binary by `bun build --compile`.
-		expect(
-			detectCompiledBinary({
+	// A standalone binary sees no `PI_COMPILED` (`--define` skips property accesses) and keeps build-host
+	// `__filename`s, so the embedded-addon module (a `null` stub outside `--compile`) is the authoritative signal.
+	it.each([
+		[
+			"a populated embedded addon without env or url markers",
+			{
 				embeddedAddon: {
 					platformTag: "linux-x64",
 					version: "14.5.2",
 					files: [
 						{
-							variant: "modern",
+							variant: "modern" as const,
 							filename: "pi_natives.linux-x64-modern.node",
 							size: 1,
 							hash: "0000000000000001",
@@ -85,187 +37,133 @@ describe("native loader candidate resolution", () => {
 				},
 				env: {},
 				importMetaUrl: "/home/u/build-host/packages/natives/native/index.js",
-			}),
-		).toBe(true);
-
-		// Without an embedded-addon and without env/url markers, we are NOT compiled.
-		expect(
-			detectCompiledBinary({
-				embeddedAddon: null,
-				env: {},
-				importMetaUrl: "/home/u/dev/packages/natives/native/index.js",
-			}),
-		).toBe(false);
-
-		// Env override (e.g. user-set PI_COMPILED=1) still wins.
-		expect(
-			detectCompiledBinary({
-				embeddedAddon: null,
-				env: { PI_COMPILED: "1" },
-				importMetaUrl: "/anywhere",
-			}),
-		).toBe(true);
-
-		// `import.meta.url` bunfs marker still wins when present.
-		expect(
-			detectCompiledBinary({
-				embeddedAddon: null,
-				env: {},
-				importMetaUrl: "file:///$bunfs/root/cli",
-			}),
-		).toBe(true);
+			},
+			true,
+		],
+		[
+			"no markers at all",
+			{ embeddedAddon: null, env: {}, importMetaUrl: "/home/u/dev/packages/natives/native/index.js" },
+			false,
+		],
+		[
+			"a PI_COMPILED=1 override",
+			{ embeddedAddon: null, env: { PI_COMPILED: "1" }, importMetaUrl: "/anywhere" },
+			true,
+		],
+		["a bunfs import.meta.url", { embeddedAddon: null, env: {}, importMetaUrl: "file:///$bunfs/root/cli" }, true],
+	])("detects compiled-binary mode from %s", (_label, input, compiled) => {
+		expect(detectCompiledBinary(input)).toBe(compiled);
 	});
 
 	it("places embedded-extracted candidates ahead of build-host candidates for linux-x64 standalone", () => {
 		const versionedDir = "/home/u/.omp/natives/14.5.2";
 		const userDataDir = "/home/u/.local/bin";
 		const nativeDir = "/build-host/packages/natives/native";
-		const execDir = "/home/u/.local/bin";
 		const candidates = resolveLoaderCandidates({
 			addonFilenames: getAddonFilenames({ tag: "linux-x64", arch: "x64", variant: "modern" }),
 			isCompiledBinary: true,
 			nativeDir,
-			execDir,
+			execDir: userDataDir,
 			versionedDir,
 			userDataDir,
 		});
-
 		const versionedModern = path.join(versionedDir, "pi_natives.linux-x64-modern.node");
-		const versionedBaseline = path.join(versionedDir, "pi_natives.linux-x64-baseline.node");
-		const userDataModern = path.join(userDataDir, "pi_natives.linux-x64-modern.node");
-		const buildHostModern = path.join(nativeDir, "pi_natives.linux-x64-modern.node");
-
-		// Versioned cache and user-data dir candidates must exist for compiled binaries —
-		// these are where the embedded-addon extraction lands (~/.omp/natives/<v>) and where
-		// `omp update` writes the standalone binary on linux (~/.local/bin).
+		// Extraction lands in ~/.omp/natives/<v>; `omp update` writes the binary to ~/.local/bin on linux.
 		expect(candidates).toContain(versionedModern);
-		expect(candidates).toContain(versionedBaseline);
-		expect(candidates).toContain(userDataModern);
-
-		// Order matters: embedded-extracted destinations must be probed before the
-		// (potentially-missing) build-host nativeDir path from the bundled module location.
-		expect(candidates.indexOf(versionedModern)).toBeLessThan(candidates.indexOf(buildHostModern));
+		expect(candidates).toContain(path.join(versionedDir, "pi_natives.linux-x64-baseline.node"));
+		expect(candidates).toContain(path.join(userDataDir, "pi_natives.linux-x64-modern.node"));
+		expect(candidates.indexOf(versionedModern)).toBeLessThan(
+			candidates.indexOf(path.join(nativeDir, "pi_natives.linux-x64-modern.node")),
+		);
 	});
 
-	it("prefers platform leaf package candidates ahead of core nativeDir candidates on npm installs", () => {
+	it("prefers the platform leaf package, if installed, ahead of core nativeDir candidates", () => {
 		const leafPackageDir = "/app/node_modules/@oh-my-pi/pi-natives-linux-x64";
 		const nativeDir = "/app/node_modules/@oh-my-pi/pi-natives/native";
-		const candidates = resolveLoaderCandidates({
-			addonFilenames: getAddonFilenames({ tag: "linux-x64", arch: "x64", variant: "baseline" }),
-			isCompiledBinary: false,
-			leafPackageDir,
-			nativeDir,
-			execDir: "/app/node_modules/.bin",
-			versionedDir: "/home/u/.omp/natives/15.5.15",
-			userDataDir: "/home/u/.local/bin",
-		});
-
-		const leafBaseline = path.join(leafPackageDir, "pi_natives.linux-x64-baseline.node");
-		const coreBaseline = path.join(nativeDir, "pi_natives.linux-x64-baseline.node");
-		expect(candidates).toContain(leafBaseline);
-		expect(candidates.indexOf(leafBaseline)).toBeLessThan(candidates.indexOf(coreBaseline));
-	});
-
-	it("keeps the development candidate list unchanged when no leaf package is installed", () => {
-		const nativeDir = "/repo/packages/natives/native";
-		const execDir = "/usr/bin";
+		const execDir = "/app/node_modules/.bin";
 		const addonFilenames = getAddonFilenames({ tag: "linux-x64", arch: "x64", variant: "baseline" });
-		const candidates = resolveLoaderCandidates({
-			addonFilenames,
-			isCompiledBinary: false,
-			nativeDir,
-			execDir,
-			versionedDir: "/home/u/.omp/natives/15.5.15",
-			userDataDir: "/home/u/.local/bin",
-		});
+		const resolve = (leaf?: string) =>
+			resolveLoaderCandidates({
+				addonFilenames,
+				isCompiledBinary: false,
+				leafPackageDir: leaf,
+				nativeDir,
+				execDir,
+				versionedDir: "/home/u/.omp/natives/15.5.15",
+				userDataDir: "/home/u/.local/bin",
+			});
 
-		expect(candidates).toEqual(
+		const candidates = resolve(leafPackageDir);
+		const leafBaseline = path.join(leafPackageDir, "pi_natives.linux-x64-baseline.node");
+		expect(candidates).toContain(leafBaseline);
+		expect(candidates.indexOf(leafBaseline)).toBeLessThan(
+			candidates.indexOf(path.join(nativeDir, "pi_natives.linux-x64-baseline.node")),
+		);
+		expect(resolve()).toEqual(
 			addonFilenames.flatMap(filename => [path.join(nativeDir, filename), path.join(execDir, filename)]),
 		);
 	});
 
 	it("never probes the shared version-directory paths when the binary embeds its own addon", () => {
-		// A file there may come from any build of this version and passes the
-		// release-version check, so falling back to it after a failed
-		// extraction would load another build's addon.
+		// A file there may come from any build of this version and passes the release-version check.
 		const versionedDir = "/home/u/.omp/natives/18.20.2";
-		const shared = path.join(versionedDir, "pi_natives.linux-x64-modern.node");
 		const userData = "/home/u/.local/bin/pi_natives.linux-x64-modern.node";
-		const own = path.join(versionedDir, "embedded-aaaa", "pi_natives.linux-x64-modern.node");
-		const ownBaseline = path.join(versionedDir, "embedded-bbbb", "pi_natives.linux-x64-baseline.node");
-		const candidates = [shared, userData];
+		const candidates = [path.join(versionedDir, "pi_natives.linux-x64-modern.node"), userData];
+		const own = [
+			path.join(versionedDir, "embedded-aaaa", "pi_natives.linux-x64-modern.node"),
+			path.join(versionedDir, "embedded-bbbb", "pi_natives.linux-x64-baseline.node"),
+		];
+		const resolve = (hasEmbedded: boolean, embedded: string[]) =>
+			resolveRuntimeCandidates({ candidates, versionedDir, hasEmbedded, embedded, staged: null });
 
-		expect(
-			resolveRuntimeCandidates({
-				candidates,
-				versionedDir,
-				hasEmbedded: true,
-				embedded: [own, ownBaseline],
-				staged: null,
-			}),
-		).toEqual([own, ownBaseline, userData]);
+		expect(resolve(true, own)).toEqual([...own, userData]);
 		// Extraction failed: only non-cache locations remain.
-		expect(
-			resolveRuntimeCandidates({ candidates, versionedDir, hasEmbedded: true, embedded: [], staged: null }),
-		).toEqual([userData]);
+		expect(resolve(true, [])).toEqual([userData]);
 		// Without an embedded addon the version directory is still a valid source.
-		expect(
-			resolveRuntimeCandidates({ candidates, versionedDir, hasEmbedded: false, embedded: [], staged: null }),
-		).toEqual(candidates);
+		expect(resolve(false, [])).toEqual(candidates);
 	});
 });
 
 /**
- * A release of `@oh-my-pi/pi-natives` run from bun's install cache has no
- * `node_modules` segment in its path. Its platform leaf sits beside it as a
- * version-pinned sibling:
- *
+ * A release run from bun's install cache has no `node_modules` segment; its leaf is a version-pinned sibling:
  *   <cache>/@oh-my-pi/pi-natives@<ver>@@@1/        core, manifest declares the leaf
  *   <cache>/@oh-my-pi/pi-natives-<tag>@<ver>@@@1/  leaf, holds the addon
- *
- * The loader must treat that copy as an installed release, so the leaf's addon
- * is among the candidates it opens. Each layout is written to its own temporary
- * directory and the loader copy there is imported, so `import.meta.url` is the
- * layout's own path.
+ * Each layout imports its own loader copy, so `import.meta.url` is the layout's path.
  */
 describe("platform leaf beside a bun-cache copy of the core package", () => {
-	it("lists the leaf's addon among the candidates", async () => {
-		const root = tempRoot();
-		const scope = path.join(root, "@oh-my-pi");
-		const native = writePackage(path.join(scope, `pi-natives@${VERSION}@@@1`), {
-			name: "@oh-my-pi/pi-natives",
-			version: VERSION,
-			optionalDependencies: { [LEAF_PACKAGE]: VERSION },
-		});
-		const leaf = path.join(scope, `pi-natives-${TAG}@${VERSION}@@@1`);
-		writeLeaf(leaf);
+	/** Lays out a core package at `coreDir` and a leaf at `leafDir`; returns the addon paths its loader lists. */
+	async function candidatesFor(coreDir: string, leafDir: string, declaresLeaf: boolean): Promise<string[]> {
+		const native = path.join(coreDir, "native");
+		fs.mkdirSync(native, { recursive: true });
+		const manifest = { name: "@oh-my-pi/pi-natives", version: VERSION };
+		const optional = declaresLeaf ? { optionalDependencies: { [LEAF_PACKAGE]: VERSION } } : {};
+		fs.writeFileSync(path.join(coreDir, "package.json"), JSON.stringify({ ...manifest, ...optional }));
+		for (const file of ["loader-state.js", "embedded-addon.js", "version-sentinel.js"]) {
+			fs.copyFileSync(path.join(import.meta.dir, "..", "native", file), path.join(native, file));
+		}
+		fs.mkdirSync(leafDir, { recursive: true });
+		// `require.resolve` finds a package only through its package.json, as for an installed leaf.
+		fs.writeFileSync(path.join(leafDir, "package.json"), JSON.stringify({ name: LEAF_PACKAGE, version: VERSION }));
+		fs.writeFileSync(path.join(leafDir, ADDON), "");
+		// Dynamic: each layout's loader copy is the module under test.
+		const { initLoaderContext } = await import(path.join(native, "loader-state.js"));
+		return initLoaderContext().candidates;
+	}
 
-		expect(await loaderCandidates(path.join(native, "loader-state.js"))).toContain(path.join(leaf, ADDON));
-	});
-
-	it("ignores a foreign-version sibling when no leaf matches the running version", async () => {
-		const root = tempRoot();
-		const scope = path.join(root, "@oh-my-pi");
-		const native = writePackage(path.join(scope, `pi-natives@${VERSION}@@@1`), {
-			name: "@oh-my-pi/pi-natives",
-			version: VERSION,
-			optionalDependencies: { [LEAF_PACKAGE]: VERSION },
-		});
-		const foreign = path.join(scope, `pi-natives-${TAG}@18.9.0@@@1`);
-		writeLeaf(foreign);
-
-		expect(await loaderCandidates(path.join(native, "loader-state.js"))).not.toContain(path.join(foreign, ADDON));
+	it.each([
+		["lists the leaf's addon", `pi-natives-${TAG}@${VERSION}@@@1`, true],
+		["ignores a foreign-version sibling", `pi-natives-${TAG}@18.9.0@@@1`, false],
+	])("%s", async (_label, leafName, listed) => {
+		const scope = path.join(fs.realpathSync(tempDir("natives-leaf-layout-")), "@oh-my-pi");
+		const leaf = path.join(scope, leafName);
+		const candidates = await candidatesFor(path.join(scope, `pi-natives@${VERSION}@@@1`), leaf, true);
+		expect(candidates.includes(path.join(leaf, ADDON))).toBe(listed);
 	});
 
 	it("still skips the leaf for a checkout, whose manifest declares none", async () => {
-		const root = tempRoot();
-		const native = writePackage(path.join(root, "checkout", "packages", "natives"), {
-			name: "@oh-my-pi/pi-natives",
-			version: VERSION,
-		});
+		const root = fs.realpathSync(tempDir("natives-leaf-layout-"));
 		const leaf = path.join(root, "checkout", "node_modules", LEAF_PACKAGE);
-		writeLeaf(leaf);
-
-		expect(await loaderCandidates(path.join(native, "loader-state.js"))).not.toContain(path.join(leaf, ADDON));
+		const candidates = await candidatesFor(path.join(root, "checkout", "packages", "natives"), leaf, false);
+		expect(candidates).not.toContain(path.join(leaf, ADDON));
 	});
 });

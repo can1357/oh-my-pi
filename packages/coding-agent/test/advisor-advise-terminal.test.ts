@@ -1,15 +1,9 @@
-/**
- * Contract: a review turn whose only tool calls are `advise` is finished. The
- * advisor must not be re-invoked over the whole prefix just to say "done"
- * (measured at ~6% of advisor spend with zero notes attached). A turn that
- * advises AND keeps investigating is untouched — the loop continues normally.
- */
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool, type StreamFn } from "@oh-my-pi/pi-agent-core";
 import { type FetchImpl, streamSimple } from "@oh-my-pi/pi-ai";
-import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import { createMockModel, type MockContent, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -94,78 +88,30 @@ describe("advisor advise-only turn terminates the review", () => {
 		return cards;
 	}
 
-	it("stops after a turn whose only tool call is advise, keeping the delivered note", async () => {
-		const { session: live, advisor, advisorMock } = createAdvisor([{ content: [ADVISE_CALL] }]);
-
+	const notes = [ADVISE_CALL.arguments.note, "The retry budget is never decremented."];
+	it.each([
+		["single advice", 1, false],
+		["multiple notes", 2, false],
+		["advice alongside investigation", 1, true],
+	] as const)("finishes a review with %s", async (_name, noteCount, investigate) => {
+		const content: MockContent[] = notes.slice(0, noteCount).map(note => ({
+			...ADVISE_CALL,
+			arguments: { ...ADVISE_CALL.arguments, note },
+		}));
+		if (investigate) content.push({ type: "toolCall", name: "read", arguments: { path: "src/retry.ts" } });
+		const responses: MockResponse[] = [{ content }];
+		if (investigate) responses.push({ content: ["Confirmed after reading."] });
+		const { session: live, advisor, advisorMock, readCalls } = createAdvisor(responses);
 		await live.prompt("review the current update");
 		expect(await live.waitForAdvisorCatchup(2_000)).toBe(true);
-
-		// One request: the ack turn that used to follow every advise is gone.
-		expect(advisorMock.calls).toHaveLength(1);
+		expect(advisorMock.calls).toHaveLength(investigate ? 2 : 1);
+		expect(readCalls()).toBe(investigate ? 1 : 0);
 		expect(advisor.state.error).toBeUndefined();
-		// The stop is graceful: the advise tool result is persisted in the
-		// advisor's own transcript, so the next review resumes from a paired tail.
-		const tail = advisor.state.messages.at(-1);
-		expect(tail?.role).toBe("toolResult");
-		expect(tail && "toolName" in tail ? tail.toolName : undefined).toBe("advise");
-		expect(advisorCards(live).join("\n")).toContain("Check the null path before the retry.");
-	});
-
-	it("keeps investigating when advise shares the turn with another tool call", async () => {
-		const {
-			session: live,
-			advisor,
-			advisorMock,
-			readCalls,
-		} = createAdvisor([
-			{
-				content: [ADVISE_CALL, { type: "toolCall", name: "read", arguments: { path: "src/retry.ts" } }],
-			},
-			{ content: ["Confirmed after reading."], stopReason: "stop" },
-		]);
-
-		await live.prompt("review the current update");
-		expect(await live.waitForAdvisorCatchup(2_000)).toBe(true);
-
-		expect(readCalls()).toBe(1);
-		expect(advisorMock.calls).toHaveLength(2);
-		expect(advisor.state.error).toBeUndefined();
-		expect(advisorCards(live).join("\n")).toContain("Check the null path before the retry.");
-	});
-
-	it("delivers every note when one turn emits several advise calls before stopping", async () => {
-		const {
-			session: live,
-			advisor,
-			advisorMock,
-		} = createAdvisor([
-			{
-				content: [
-					ADVISE_CALL,
-					{
-						type: "toolCall",
-						name: "advise",
-						arguments: { note: "The retry budget is never decremented.", severity: "concern" },
-					},
-				],
-			},
-		]);
-
-		await live.prompt("review the current update");
-		expect(await live.waitForAdvisorCatchup(2_000)).toBe(true);
-
-		expect(advisorMock.calls).toHaveLength(1);
-		expect(advisor.state.error).toBeUndefined();
-		// Neither advise call may be turned into a skipped placeholder by the
-		// stop: both tool results are real and both notes reach the primary.
-		const adviseResults = advisor.state.messages.filter(
-			message => message.role === "toolResult" && message.toolName === "advise",
-		);
-		expect(adviseResults).toHaveLength(2);
-		expect(adviseResults.every(result => result.role === "toolResult" && !result.isError)).toBe(true);
-		const cards = advisorCards(live).join("\n");
-		expect(cards).toContain("Check the null path before the retry.");
-		expect(cards).toContain("The retry budget is never decremented.");
+		const results = advisor.state.messages.filter(m => m.role === "toolResult" && m.toolName === "advise");
+		expect(results).toHaveLength(noteCount);
+		expect(results.every(m => m.role === "toolResult" && !m.isError)).toBe(true);
+		if (!investigate) expect(advisor.state.messages.at(-1)).toMatchObject({ role: "toolResult", toolName: "advise" });
+		for (const note of notes.slice(0, noteCount)) expect(advisorCards(live).join("\n")).toContain(note);
 	});
 });
 

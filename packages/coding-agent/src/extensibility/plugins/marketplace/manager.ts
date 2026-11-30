@@ -640,37 +640,11 @@ export class MarketplaceManager {
 			throw new Error(`Invalid plugin ID format: "${pluginId}". Expected "name@marketplace".`);
 		}
 
-		const { userEntries, projectEntries, userReg, projectReg } = await this.#findInBothRegistries(pluginId);
-		const inUser = userEntries && userEntries.length > 0;
-		const inProject = projectEntries && projectEntries.length > 0;
-
-		if (!inUser && !inProject) {
-			throw new Error(`Plugin "${pluginId}" is not installed`);
-		}
-
-		// Disambiguation: if installed in both scopes and no explicit scope, require one.
-		let targetScope: "user" | "project";
-		if (inUser && inProject) {
-			if (!scope) {
-				throw new Error(
-					`Plugin "${pluginId}" is installed in both user and project scope. Use --scope user or --scope project to specify which to remove.`,
-				);
-			}
-			targetScope = scope;
-		} else if (inProject) {
-			if (scope === "user") {
-				throw new Error(`Plugin "${pluginId}" is not installed in user scope`);
-			}
-			targetScope = "project";
-		} else {
-			if (scope === "project") {
-				throw new Error(`Plugin "${pluginId}" is not installed in project scope`);
-			}
-			targetScope = "user";
-		}
-
-		const targetEntries = targetScope === "project" ? projectEntries! : userEntries!;
-		const targetReg = targetScope === "project" ? projectReg : userReg;
+		const {
+			scope: targetScope,
+			entries: targetEntries,
+			registry: targetReg,
+		} = await this.#resolveInstalledScope(pluginId, scope, "remove");
 		const registryPath = this.#registryPath(targetScope);
 		const packageNames = await this.#resolveInstalledPackageNames(targetEntries, parsed.name);
 
@@ -730,38 +704,11 @@ export class MarketplaceManager {
 	}
 
 	async setPluginEnabled(pluginId: string, enabled: boolean, scope?: "user" | "project"): Promise<void> {
-		const { userEntries, projectEntries, userReg, projectReg } = await this.#findInBothRegistries(pluginId);
-
-		const inUser = userEntries && userEntries.length > 0;
-		const inProject = projectEntries && projectEntries.length > 0;
-
-		if (!inUser && !inProject) {
-			throw new Error(`Plugin "${pluginId}" is not installed`);
-		}
-
-		// Disambiguation: if installed in both scopes and no explicit scope, require one.
-		let targetScope: "user" | "project";
-		if (inUser && inProject) {
-			if (!scope) {
-				throw new Error(
-					`Plugin "${pluginId}" is installed in both user and project scope. Use --scope user or --scope project to specify which to modify.`,
-				);
-			}
-			targetScope = scope;
-		} else if (inProject) {
-			if (scope === "user") {
-				throw new Error(`Plugin "${pluginId}" is not installed in user scope`);
-			}
-			targetScope = "project";
-		} else {
-			if (scope === "project") {
-				throw new Error(`Plugin "${pluginId}" is not installed in project scope`);
-			}
-			targetScope = "user";
-		}
-
-		const reg = targetScope === "project" ? projectReg : userReg;
-		const entries = targetScope === "project" ? projectEntries! : userEntries!;
+		const {
+			scope: targetScope,
+			entries,
+			registry: reg,
+		} = await this.#resolveInstalledScope(pluginId, scope, "modify");
 		const registryPath = this.#registryPath(targetScope);
 
 		const updated = {
@@ -1277,6 +1224,53 @@ export class MarketplaceManager {
 				await fs.rm(candidate, { recursive: true, force: true });
 			}
 		}
+	}
+
+	/**
+	 * The scope an operation on installed `pluginId` targets, with that scope's entries and registry:
+	 * `scope` must be given when the plugin is installed in both, and must hold the plugin when given.
+	 */
+	async #resolveInstalledScope(
+		pluginId: string,
+		scope: "user" | "project" | undefined,
+		action: "remove" | "modify",
+	): Promise<{
+		scope: "user" | "project";
+		entries: InstalledPluginEntry[];
+		registry: InstalledPluginsRegistry;
+	}> {
+		const { userEntries, projectEntries, userReg, projectReg } = await this.#findInBothRegistries(pluginId);
+		const inUser = userEntries && userEntries.length > 0;
+		const inProject = projectEntries && projectEntries.length > 0;
+
+		if (!inUser && !inProject) {
+			throw new Error(`Plugin "${pluginId}" is not installed`);
+		}
+
+		// Disambiguation: if installed in both scopes and no explicit scope, require one.
+		let targetScope: "user" | "project";
+		if (inUser && inProject) {
+			if (!scope) {
+				throw new Error(
+					`Plugin "${pluginId}" is installed in both user and project scope. Use --scope user or --scope project to specify which to ${action}.`,
+				);
+			}
+			targetScope = scope;
+		} else if (inProject) {
+			if (scope === "user") {
+				throw new Error(`Plugin "${pluginId}" is not installed in user scope`);
+			}
+			targetScope = "project";
+		} else {
+			if (scope === "project") {
+				throw new Error(`Plugin "${pluginId}" is not installed in project scope`);
+			}
+			targetScope = "user";
+		}
+
+		return targetScope === "project"
+			? { scope: targetScope, entries: projectEntries!, registry: projectReg }
+			: { scope: targetScope, entries: userEntries!, registry: userReg };
 	}
 
 	async #findInBothRegistries(pluginId: string): Promise<{

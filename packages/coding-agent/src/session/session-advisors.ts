@@ -152,6 +152,19 @@ const ADVISOR_CODEX_SSE_MAX_ATTEMPTS = 1;
  */
 const ADVISOR_SIBLING_UNBLOCK_BUFFER_MS = 1_000;
 
+export interface AdvisorUsageLimitWaitArgs {
+	retryAtMs?: number;
+	blockedUntilMs?: number;
+	retryAfterMs?: number;
+	reportResetAtMs?: number;
+	requestedBlockedUntilMs?: number;
+	priorBlockedUntilMs?: number;
+	priorBlockedUntilTimed?: boolean;
+	retry: { enabled: boolean; baseDelayMs: number; maxDelayMs: number; maxRetries: number };
+	attempt: number;
+	nowMs: number;
+}
+
 /**
  * Decide whether an advisor should wait out a usage-limit block and retry the
  * turn instead of latching {@link AdvisorRuntime}'s permanent quota state.
@@ -167,18 +180,7 @@ const ADVISOR_SIBLING_UNBLOCK_BUFFER_MS = 1_000;
  * @returns the wait in ms (≥0) when the advisor should sleep and retry, or
  *   `undefined` when it should decline (latch).
  */
-export function planAdvisorUsageLimitWait(args: {
-	retryAtMs?: number;
-	blockedUntilMs?: number;
-	retryAfterMs?: number;
-	reportResetAtMs?: number;
-	requestedBlockedUntilMs?: number;
-	priorBlockedUntilMs?: number;
-	priorBlockedUntilTimed?: boolean;
-	retry: { enabled: boolean; baseDelayMs: number; maxDelayMs: number; maxRetries: number };
-	attempt: number;
-	nowMs: number;
-}): number | undefined {
+export function planAdvisorUsageLimitWait(args: AdvisorUsageLimitWaitArgs): number | undefined {
 	const {
 		retryAtMs,
 		blockedUntilMs,
@@ -2263,6 +2265,7 @@ export class SessionAdvisors {
 				{
 					retryAfterMs,
 					providerTimed: retryAfterMs !== undefined,
+					errorMessage: message,
 					baseUrl: currentModel.baseUrl,
 					modelId: currentModel.id,
 					signal,

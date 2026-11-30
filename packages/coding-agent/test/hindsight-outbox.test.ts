@@ -105,7 +105,10 @@ function fixture(overrides: Record<string, unknown> = {}, sessionId = "session-a
 	});
 	session.setHindsightSessionState(state);
 	const toolSession = { settings, getHindsightSessionState: () => state } as ToolSession;
-	return { state, settings, session, notices, tool: new MemoryRetainTool(toolSession) };
+	const tool = new MemoryRetainTool(toolSession);
+	const retain = (id: string, ...contents: string[]) =>
+		tool.execute(id, { items: contents.map(content => ({ content })) });
+	return { state, settings, session, notices, tool, retain, drain: () => state.flushRetainQueue() };
 }
 
 const outboxDir = () => path.join(temp.path(), "hindsight-outbox");
@@ -150,6 +153,20 @@ function eventWithContent(pending: OutboxEvent[], content: string): OutboxEvent 
 	return event;
 }
 
+const quarantined = (event: OutboxEvent) => path.join(quarantineDir(), `${event.id}.json`);
+
+async function refusals(...contents: string[]) {
+	status = 400;
+	const host = fixture();
+	await host.retain("refused", ...contents);
+	const pending = await events();
+	await host.drain();
+	host.notices.length = 0;
+	requests.length = 0;
+	status = 202;
+	return { ...host, files: contents.map(content => quarantined(eventWithContent(pending, content))) };
+}
+
 describe("Hindsight retain outbox", () => {
 	it("persists a sanitized private event before acknowledging, without contacting the API", async () => {
 		const { tool } = fixture({ "hindsight.apiToken": "test-sensitive-bearer" });
@@ -170,10 +187,10 @@ describe("Hindsight retain outbox", () => {
 
 	it("keeps a failed delivery and sends it from the next primary session with its document id and time", async () => {
 		const first = fixture();
-		await first.tool.execute("call-failure", { items: [{ content: "survives process exit" }] });
+		await first.retain("call-failure", "survives process exit");
 		const [original] = await events();
 		status = 503;
-		await first.state.flushRetainQueue();
+		await first.drain();
 		expect(await events()).toHaveLength(1);
 		expect(first.notices.join(" ")).toContain("1 memory kept in the Hindsight outbox");
 		first.state.dispose();
@@ -192,22 +209,21 @@ describe("Hindsight retain outbox", () => {
 		expect(accepted[0].document_id).toBe(original.id);
 		expect(accepted[0].update_mode).toBe("replace");
 		expect(Date.parse(accepted[0].timestamp)).toBe(Date.parse(original.timestamp));
-		expect(await events()).toHaveLength(0);
+		expect(await events()).toEqual([]);
 	});
 
 	it("deduplicates a retried call, but not a distinct call or a reused call id with new content", async () => {
-		const { tool, state } = fixture();
-		const args = { items: [{ content: "same fact" }] };
-		await tool.execute("call-duplicate", args);
-		await tool.execute("call-duplicate", args);
+		const { retain, drain } = fixture();
+		await retain("call-duplicate", "same fact");
+		await retain("call-duplicate", "same fact");
 		expect(await events()).toHaveLength(1);
-		await state.flushRetainQueue();
-		await tool.execute("call-duplicate", args);
-		await tool.execute("call-distinct", args);
+		await drain();
+		await retain("call-duplicate", "same fact");
+		await retain("call-distinct", "same fact");
 		// Provider tool call ids are not guaranteed unique: a reused id with new content
 		// must neither be dropped nor replace the delivered memory.
-		await tool.execute("call-duplicate", { items: [{ content: "different fact" }] });
-		await state.flushRetainQueue();
+		await retain("call-duplicate", "different fact");
+		await drain();
 		expect(accepted).toHaveLength(4);
 		expect(new Set(accepted.map(item => item.document_id)).size).toBe(3);
 	});
@@ -217,8 +233,8 @@ describe("Hindsight retain outbox", () => {
 		await first.tool.execute("mixed", { items: [{ content: "project" }, { content: "global", scope: "global" }] });
 		const second = fixture({}, "other");
 		second.state.retainTags = ["project:beta"];
-		await second.tool.execute("beta", { items: [{ content: "other project" }] });
-		await first.state.flushRetainQueue();
+		await second.retain("beta", "other project");
+		await first.drain();
 		expect(requests).toHaveLength(3);
 		const tags = Object.fromEntries(requests.flat().map(item => [item.content, item.tags]));
 		expect(tags).toEqual({ project: ["project:alpha"], global: undefined, "other project": ["project:beta"] });
@@ -232,24 +248,22 @@ describe("Hindsight retain outbox", () => {
 		async direction => {
 			const first = fixture();
 			const second = fixture({}, "session-b");
-			await first.tool.execute("first-call", {
-				items: [{ content: "one" }, { content: "two" }, { content: "three" }],
-			});
-			await second.tool.execute("second-call", { items: [{ content: "four" }, { content: "five" }] });
-			await first.tool.execute("third-call", { items: [{ content: "six" }] });
+			await first.retain("first-call", "one", "two", "three");
+			await second.retain("second-call", "four", "five");
+			await first.retain("third-call", "six");
 			const tick = new Date();
 			for (const file of await eventFiles()) await fs.utimes(file, tick, tick);
 			listByName(direction);
 
-			await first.state.flushRetainQueue();
+			await first.drain();
 			expect(requests).toHaveLength(1);
 			expect(accepted.map(item => item.content)).toEqual(["one", "two", "three", "four", "five", "six"]);
 		},
 	);
 
 	it("delivers an older release's events, which carry no sequence, before newer ones and by mtime", async () => {
-		const { tool, state } = fixture();
-		await tool.execute("older-release", { items: [{ content: "older first" }, { content: "older second" }] });
+		const { retain, drain } = fixture();
+		await retain("older-release", "older first", "older second");
 		// Rewrite both as an older release published them: no sequence, and a second apart.
 		const now = Date.now();
 		for (const file of await eventFiles()) {
@@ -259,7 +273,7 @@ describe("Hindsight retain outbox", () => {
 			const at = new Date(now - (older.content === "older first" ? 2_000 : 1_000));
 			await fs.utimes(file, at, at);
 		}
-		await tool.execute("this-release", { items: [{ content: "newer" }] });
+		await retain("this-release", "newer");
 		// The sequenced event gets the oldest mtime, so only its sequence can put it after the older release's.
 		for (const file of await eventFiles()) {
 			if (((await Bun.file(file).json()) as OutboxEvent).content !== "newer") continue;
@@ -268,14 +282,14 @@ describe("Hindsight retain outbox", () => {
 		}
 		listByName("descending");
 
-		await state.flushRetainQueue();
+		await drain();
 		expect(accepted.map(item => item.content)).toEqual(["older first", "older second", "newer"]);
 		expect(await events()).toEqual([]);
 	});
 
 	it("queues nothing when a pending event cannot be read to place the call after it", async () => {
-		const { tool, state } = fixture();
-		await tool.execute("earlier", { items: [{ content: "earlier" }] });
+		const { retain, drain } = fixture();
+		await retain("earlier", "earlier");
 		const [earlier] = await eventFiles();
 		const realReadFile = fs.readFile;
 		const failing = vi.spyOn(fs, "readFile").mockImplementation((async (...args: Parameters<typeof fs.readFile>) => {
@@ -283,96 +297,86 @@ describe("Hindsight retain outbox", () => {
 			return realReadFile(...args);
 		}) as typeof fs.readFile);
 
-		await expect(tool.execute("later", { items: [{ content: "later" }] })).rejects.toThrow(/NOT queued/);
+		await expect(retain("later", "later")).rejects.toThrow(/NOT queued/);
 		expect(await eventFiles()).toEqual([earlier]);
 		failing.mockRestore();
-		await tool.execute("later", { items: [{ content: "later" }] });
-		await state.flushRetainQueue();
+		await retain("later", "later");
+		await drain();
 		expect(accepted.map(item => item.content)).toEqual(["earlier", "later"]);
 	});
 
 	it("queues nothing when the call's sequence would pass the largest safe integer", async () => {
-		const { tool, state } = fixture();
-		await tool.execute("near-the-end", { items: [{ content: "last but one" }] });
+		const { retain, drain } = fixture();
+		await retain("near-the-end", "last but one");
 		const [file] = await eventFiles();
 		const event = (await Bun.file(file).json()) as OutboxEvent;
 		await Bun.write(file, JSON.stringify({ ...event, sequence: Number.MAX_SAFE_INTEGER - 1 }));
 
-		await expect(tool.execute("crosses", { items: [{ content: "one" }, { content: "two" }] })).rejects.toThrow(
-			/NOT queued/,
-		);
+		await expect(retain("crosses", "one", "two")).rejects.toThrow(/NOT queued/);
 		expect(await eventFiles()).toEqual([file]);
-		await tool.execute("fits", { items: [{ content: "last" }] });
+		await retain("fits", "last");
 		// The pending event now holds the largest safe integer, so not even one more item fits.
-		await expect(tool.execute("past-the-end", { items: [{ content: "one more" }] })).rejects.toThrow(/NOT queued/);
+		await expect(retain("past-the-end", "one more")).rejects.toThrow(/NOT queued/);
 		expect(await eventFiles()).toHaveLength(2);
-		await state.flushRetainQueue();
+		await drain();
 		expect(accepted.map(item => item.content)).toEqual(["last but one", "last"]);
 		expect(await events()).toEqual([]);
 	});
 
 	it("rejects a call that would overflow the outbox without writing any of it", async () => {
-		const { tool } = fixture();
-		await tool.execute("first", { items: [{ content: "kept" }] });
+		const { retain } = fixture();
+		await retain("first", "kept");
 		const dir = path.dirname((await eventFiles())[0]);
 		await Promise.all(
 			Array.from({ length: 998 }, (_, index) =>
 				Bun.write(path.join(dir, `omp-retain-${index.toString(16).padStart(32, "0")}.json`), "{}"),
 			),
 		);
-		await expect(
-			tool.execute("overflow", { items: [{ content: "extra" }, { content: "too many" }] }),
-		).rejects.toThrow(/outbox full/);
+		await expect(retain("overflow", "extra", "too many")).rejects.toThrow(/outbox full/);
 		expect(await eventFiles()).toHaveLength(999);
-		await tool.execute("last-slot", { items: [{ content: "fits" }] });
+		await retain("last-slot", "fits");
 		expect(await eventFiles()).toHaveLength(1000);
 	});
 
 	it("quarantines only the item a refused batch was refused for, and never resends it", async () => {
 		status = items => (items.some(item => item.content === "invalid server input") ? 422 : 202);
-		const { tool, state, notices } = fixture();
-		await tool.execute("mixed", { items: [{ content: "valid memory" }, { content: "invalid server input" }] });
+		const { retain, drain, notices } = fixture();
+		await retain("mixed", "valid memory", "invalid server input");
 		const refused = (await events()).find(event => event.content === "invalid server input")!;
-		await state.flushRetainQueue();
+		await drain();
 		expect(accepted.map(item => item.content)).toEqual(["valid memory"]);
-		expect(await events()).toHaveLength(0);
+		expect(await events()).toEqual([]);
 		expect(await fs.readdir(quarantineDir())).toEqual([`${refused.id}.json`]);
 		expect(notices.join(" ")).toContain("1 Hindsight memory moved to");
 		const sent = requests.length;
-		await state.flushRetainQueue();
+		await drain();
 		expect(requests).toHaveLength(sent);
 	});
 
 	it("keeps an auth failure for retry and delivers it once the server accepts", async () => {
 		status = 401;
-		const { tool, state } = fixture();
-		await tool.execute("auth-outage", { items: [{ content: "kept through an expired token" }] });
-		await state.flushRetainQueue();
+		const { retain, drain } = fixture();
+		await retain("auth-outage", "kept through an expired token");
+		await drain();
 		expect(await events()).toHaveLength(1);
 		status = 202;
-		await state.flushRetainQueue();
+		await drain();
 		expect(accepted.map(item => item.content)).toEqual(["kept through an expired token"]);
-		expect(await events()).toHaveLength(0);
+		expect(await events()).toEqual([]);
 	});
 
 	it("keeps delivery and quarantine notices when a reviewed file disappears during cleanup", async () => {
-		status = 400;
-		const { tool, state, notices } = fixture();
-		await tool.execute("old-refusals", {
-			items: [{ content: "first expired refusal" }, { content: "second expired refusal" }],
-		});
-		const pending = await events();
-		const expired = ["first expired refusal", "second expired refusal"].map(content =>
-			eventWithContent(pending, content),
-		);
-		await state.flushRetainQueue();
-		const expiredFiles = expired.map(event => path.join(quarantineDir(), `${event.id}.json`));
+		const {
+			retain,
+			drain,
+			notices,
+			files: expiredFiles,
+		} = await refusals("first expired refusal", "second expired refusal");
 		for (const file of expiredFiles) await age(file, 31 * DAY_MS);
 
 		status = items => (items.some(item => item.content === "new refusal") ? 400 : 202);
-		await tool.execute("mixed-delivery", { items: [{ content: "valid memory" }, { content: "new refusal" }] });
+		await retain("mixed-delivery", "valid memory", "new refusal");
 		const newRefusal = eventWithContent(await events(), "new refusal");
-		notices.length = 0;
 
 		const realStat = fs.stat;
 		const realRm = fs.rm;
@@ -385,7 +389,7 @@ describe("Hindsight retain outbox", () => {
 			return realStat(...args);
 		}) as typeof fs.stat);
 
-		await state.flushRetainQueue();
+		await drain();
 		expect(vanished).toBe(true);
 		expect(accepted.map(item => item.content)).toEqual(["valid memory"]);
 		expect(await fs.readdir(quarantineDir())).toEqual([`${newRefusal.id}.json`]);
@@ -394,55 +398,38 @@ describe("Hindsight retain outbox", () => {
 	});
 
 	it("keeps a successful delivery when quarantine cleanup fails", async () => {
-		const { tool, state, notices } = fixture();
-		await tool.execute("valid-delivery", { items: [{ content: "valid memory" }] });
+		const { retain, drain, notices } = fixture();
+		await retain("valid-delivery", "valid memory");
 		const realReaddir = fs.readdir;
 		vi.spyOn(fs, "readdir").mockImplementation((async (...args: Parameters<typeof fs.readdir>) => {
 			if (String(args[0]) === quarantineDir()) throw new Error("simulated quarantine cleanup failure");
 			return realReaddir(...args);
 		}) as typeof fs.readdir);
 
-		await state.flushRetainQueue();
+		await drain();
 		expect(accepted.map(item => item.content)).toEqual(["valid memory"]);
 		expect(await events()).toEqual([]);
 		expect(notices).toEqual([]);
 	});
 
 	it("deletes expired quarantined events on an empty drain", async () => {
-		status = 400;
-		const first = fixture();
-		await first.tool.execute("refused", {
-			items: [{ content: "expired refused" }, { content: "recent refused" }],
-		});
-		const pending = await events();
-		const expired = eventWithContent(pending, "expired refused");
-		const recent = eventWithContent(pending, "recent refused");
-		await first.state.flushRetainQueue();
-		await age(path.join(quarantineDir(), `${expired.id}.json`), 31 * DAY_MS);
-		await age(path.join(quarantineDir(), `${recent.id}.json`), 29 * DAY_MS);
-		first.notices.length = 0;
-		requests = [];
-		status = 202;
+		const first = await refusals("expired refused", "recent refused");
+		const [expired, recent] = first.files;
+		await age(expired, 31 * DAY_MS);
+		await age(recent, 29 * DAY_MS);
 		const second = fixture({}, "session-b");
 
-		await second.state.flushRetainQueue();
-		expect(await fs.readdir(quarantineDir())).toEqual([`${recent.id}.json`]);
+		await second.drain();
+		expect(await fs.readdir(quarantineDir())).toEqual([path.basename(recent)]);
 		expect(requests).toHaveLength(0);
 		expect([...first.notices, ...second.notices]).toEqual([]);
 	});
 
 	it("serializes concurrent quarantine pruning", async () => {
-		status = 400;
-		const first = fixture();
-		const second = fixture({}, "session-b");
-		await first.tool.execute("refused", { items: [{ content: "expired refused" }] });
-		const expired = eventWithContent(await events(), "expired refused");
-		await first.state.flushRetainQueue();
-		const expiredFile = path.join(quarantineDir(), `${expired.id}.json`);
+		const first = await refusals("expired refused");
+		const [expiredFile] = first.files;
 		await age(expiredFile, 31 * DAY_MS);
-		first.notices.length = 0;
-		requests = [];
-		status = 202;
+		const second = fixture({}, "session-b");
 
 		const realStat = fs.stat;
 		const realRm = fs.rm;
@@ -460,7 +447,7 @@ describe("Hindsight retain outbox", () => {
 			}
 		});
 
-		await Promise.all([first.state.flushRetainQueue(), second.state.flushRetainQueue()]);
+		await Promise.all([first.drain(), second.drain()]);
 		expect(await fs.readdir(quarantineDir())).toEqual([]);
 		expect(requests).toHaveLength(0);
 		expect([...first.notices, ...second.notices]).toEqual([]);
@@ -469,7 +456,7 @@ describe("Hindsight retain outbox", () => {
 	it("starts a new quarantine review period before a concurrent prune", async () => {
 		const first = fixture();
 		const second = fixture({}, "session-b");
-		await first.tool.execute("stale-undelivered", { items: [{ content: "stale undelivered" }] });
+		await first.retain("stale-undelivered", "stale undelivered");
 		const stale = eventWithContent(await events(), "stale undelivered");
 		const staleFile = (await eventFiles())[0];
 		if (!staleFile) throw new Error("Expected the stale event file");
@@ -506,14 +493,14 @@ describe("Hindsight retain outbox", () => {
 			trackFs(() => realStat(...args))) as typeof fs.stat);
 		vi.spyOn(fs, "rm").mockImplementation((...args) => trackFs(() => realRm(...args)));
 		vi.spyOn(fs, "utimes").mockImplementation(async (...args) => {
-			if (String(args[0]) === path.join(quarantineDir(), `${stale.id}.json`) && !concurrentDrain) {
-				concurrentDrain = second.state.flushRetainQueue();
+			if (String(args[0]) === quarantined(stale) && !concurrentDrain) {
+				concurrentDrain = second.drain();
 				await waitForIdleFs();
 			}
 			return realUtimes(...args);
 		});
 
-		await first.state.flushRetainQueue();
+		await first.drain();
 		if (!concurrentDrain) throw new Error("Expected the concurrent empty drain");
 		await concurrentDrain;
 		expect(await fs.readdir(quarantineDir())).toEqual([`${stale.id}.json`]);
@@ -527,18 +514,18 @@ describe("Hindsight retain outbox", () => {
 		status = 503;
 		vi.useFakeTimers();
 		try {
-			const { tool, state } = fixture();
-			await tool.execute("automatic-retry", { items: [{ content: "deliver after recovery" }] });
-			await state.flushRetainQueue();
+			const { retain, drain } = fixture();
+			await retain("automatic-retry", "deliver after recovery");
+			await drain();
 			const retried = Promise.withResolvers<void>();
 			onRequest = retried.resolve;
 			status = 202;
 			// First backoff: the 5 s debounce interval with at most +20% jitter.
 			vi.advanceTimersByTime(6_000);
 			await retried.promise;
-			await state.flushRetainQueue();
+			await drain();
 			expect(accepted.map(item => item.content)).toEqual(["deliver after recovery"]);
-			expect(await events()).toHaveLength(0);
+			expect(await events()).toEqual([]);
 		} finally {
 			vi.useRealTimers();
 		}
@@ -551,14 +538,14 @@ describe("Hindsight retain outbox", () => {
 		onRequest = received.resolve;
 		const first = fixture();
 		const second = fixture({}, "other");
-		await first.tool.execute("race", { items: [{ content: "one send" }] });
-		const firstDrain = first.state.flushRetainQueue();
+		await first.retain("race", "one send");
+		const firstDrain = first.drain();
 		await received.promise;
-		await second.state.flushRetainQueue();
+		await second.drain();
 		release.resolve();
 		await firstDrain;
 		expect(requests).toHaveLength(1);
-		expect(await events()).toHaveLength(0);
+		expect(await events()).toEqual([]);
 	});
 
 	it("delivers nothing from a multi-item call that fails midway, even to a drain running alongside it", async () => {
@@ -581,16 +568,14 @@ describe("Hindsight retain outbox", () => {
 		let enqueueError: unknown;
 		const enqueue = (async () => {
 			try {
-				await first.tool.execute("concurrent-drain-race", {
-					items: [{ content: "first of the failed batch" }, { content: "second of the failed batch" }],
-				});
+				await first.retain("concurrent-drain-race", "first of the failed batch", "second of the failed batch");
 			} catch (error) {
 				enqueueError = error;
 			}
 		})();
 		// The first item is on disk and the enqueue holds the destination's queue lock mid-batch.
 		await midBatch.promise;
-		const drain = second.state.flushRetainQueue();
+		const drain = second.drain();
 		drain.then(
 			() => drainerSettled.resolve(),
 			() => drainerSettled.resolve(),
@@ -605,8 +590,8 @@ describe("Hindsight retain outbox", () => {
 	});
 
 	it("quarantines malformed events, and other destinations' events only once they are 7 days old", async () => {
-		const { tool, state } = fixture();
-		await tool.execute("own", { items: [{ content: "moved to another destination" }] });
+		const { retain, drain } = fixture();
+		await retain("own", "moved to another destination");
 		const [ownFile] = await eventFiles();
 		const foreignDir = path.join(outboxDir(), "0123456789abcdef");
 		const foreignFile = path.join(foreignDir, path.basename(ownFile));
@@ -615,20 +600,20 @@ describe("Hindsight retain outbox", () => {
 		const malformed = path.join(path.dirname(ownFile), `omp-retain-${"f".repeat(32)}.json`);
 		await Bun.write(malformed, "{");
 
-		await state.flushRetainQueue();
+		await drain();
 		expect(await fs.readdir(quarantineDir())).toEqual([path.basename(malformed)]);
 		expect(await eventFiles()).toEqual([foreignFile]);
 
 		await age(foreignFile, 8 * DAY_MS);
-		await state.flushRetainQueue();
+		await drain();
 		expect(await eventFiles()).toEqual([]);
 		expect(requests).toHaveLength(0);
 	});
 
 	it("fails the tool call before acknowledging when the outbox is unwritable", async () => {
 		await Bun.write(outboxDir(), "not a directory");
-		const { tool } = fixture();
-		await expect(tool.execute("unwritable", { items: [{ content: "must not vanish" }] })).rejects.toThrow();
+		const { retain } = fixture();
+		await expect(retain("unwritable", "must not vanish")).rejects.toThrow();
 		expect(requests).toHaveLength(0);
 	});
 });
