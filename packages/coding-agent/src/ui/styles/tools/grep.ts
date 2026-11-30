@@ -7,7 +7,7 @@
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
-import { highlightCodeRuns, supportsLanguage } from "@oh-my-pi/pi-tui/text/highlight";
+import { highlightCode, supportsLanguage } from "@oh-my-pi/pi-tui/text/highlight";
 import { languageFromPath } from "@oh-my-pi/pi-tui/text/lang";
 import { replaceTabs, wrap } from "@oh-my-pi/pi-tui/text/width";
 import { type GrepGroup, type GrepTerm, parseGrepOutput } from "../../tools/grep";
@@ -45,16 +45,18 @@ function groupItem(
 	const lang = languageFromPath(group.path ?? headerlessFile ?? "");
 	let code: string[] | undefined;
 	if (lang && supportsLanguage(lang) && shown.length > 0) {
-		// Gaps may hide a closing delimiter: only adjacent source lines share lexer state.
+		// Gaps may hide a closing delimiter: only adjacent source lines share lexer state, and
+		// each run is its own cache entry, so runs a repaint leaves unchanged stay cached.
 		// Hidden context rows still feed the lexer; rows past the last shown one do not.
-		const runs: string[] = [];
+		code = [];
 		const last = shown[shown.length - 1]!;
-		for (let i = 0; i <= last; i++) {
-			const text = lines[i]!.text;
-			if (i > 0 && lines[i]!.line === lines[i - 1]!.line + 1) runs[runs.length - 1] += `\n${text}`;
-			else runs.push(text);
+		for (let first = 0; first <= last;) {
+			let source = lines[first]!.text;
+			let end = first + 1;
+			while (end <= last && lines[end]!.line === lines[end - 1]!.line + 1) source += `\n${lines[end++]!.text}`;
+			code.push(...highlightCode(source, lang, theme));
+			first = end;
 		}
-		code = highlightCodeRuns(runs, lang, theme);
 	}
 	const rows: string[] = group.path ? [groupedLink(cx, links, owner, pathText(theme, group.path))] : [];
 	for (const i of shown) {
