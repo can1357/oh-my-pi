@@ -492,8 +492,8 @@ export interface ToolSession {
 	 * use this so branch rehydration agrees with the in-memory list.
 	 */
 	commitTodoPhases?: (phases: TodoPhase[]) => void;
-	/** Counts a tool call a cell made through the eval bridge in the tool-call loop guard of its turn. */
-	recordCellToolCall?: (call: ToolCall, result: AgentToolResult | undefined) => void;
+	/** Counts a tool call a cell made through the eval bridge in the tool-call loop guard. `modelStarted`: the model started the cell. */
+	recordCellToolCall?: (call: ToolCall, result: AgentToolResult | undefined, modelStarted: boolean) => void;
 	/** Put a `todo` call's change to the selected backend, committing it when the backend accepts or when no backend decides. */
 	applyTodoChange?: (
 		change: TodoBackendChange,

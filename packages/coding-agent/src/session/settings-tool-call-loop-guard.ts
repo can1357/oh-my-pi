@@ -1,8 +1,10 @@
 import type { AgentTurnEndContext } from "@oh-my-pi/pi-agent-core";
+import type { ToolCall } from "@oh-my-pi/pi-ai";
 import {
 	type RepeatedToolCallDetection,
 	ToolCallLoopGuard,
 	type ToolCallLoopGuardOptions,
+	type ToolCallResult,
 } from "@oh-my-pi/pi-ai/utils/tool-call-loop-guard";
 import type { Settings } from "../config/settings";
 import { toolCommandCallName } from "../tools/tool-commands";
@@ -57,6 +59,15 @@ export class SettingsToolCallLoopGuard {
 				unresolvedToolCallIds: context.unresolvedToolCallIds,
 			}) ?? null
 		);
+	}
+
+	/** Records one call a cell made through the eval bridge, under the settings as they stand at this call. */
+	recordCall(
+		settings: Settings,
+		call: ToolCall,
+		result: ToolCallResult | undefined,
+	): RepeatedToolCallDetection | null {
+		return this.#active(settings)?.recordCall(call, result) ?? null;
 	}
 
 	#active(settings: Settings): ToolCallLoopGuard | undefined {

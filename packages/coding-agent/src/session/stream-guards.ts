@@ -8,14 +8,14 @@ import {
 } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, AssistantMessageEvent, Model, ToolCall } from "@oh-my-pi/pi-ai";
 import { GeminiHeaderRunDetector } from "@oh-my-pi/pi-ai/utils/thinking-loop";
-import { type RepeatedToolCallDetection, ToolCallLoopGuard } from "@oh-my-pi/pi-ai/utils/tool-call-loop-guard";
+import type { RepeatedToolCallDetection } from "@oh-my-pi/pi-ai/utils/tool-call-loop-guard";
 import { logger, prompt } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
 import geminiToolReminderTemplate from "../prompts/system/gemini-tool-call-reminder.md" with { type: "text" };
 import streamingEditRecoveryTemplate from "../prompts/system/streaming-edit-recovery.md" with { type: "text" };
 import type { CustomMessage } from "./messages";
 import type { SessionManager } from "./session-manager";
-import { SettingsToolCallLoopGuard, toolCallLoopGuardOptions } from "./settings-tool-call-loop-guard";
+import { SettingsToolCallLoopGuard } from "./settings-tool-call-loop-guard";
 import {
 	renderToolCallLoopRedirect,
 	TOOL_CALL_LOOP_REDIRECT_TYPE,
@@ -204,43 +204,50 @@ export class LoopGuards {
 	 */
 	#headerReminderSequence: number | undefined;
 	readonly #toolCallLoopGuard = new SettingsToolCallLoopGuard();
-	/** Repetition among the calls the current turn's cells made, reset when a turn starts and when it ends. */
-	#cellCallGuard: ToolCallLoopGuard | undefined;
+	/**
+	 * The calls the cells made, across turns: a loop of cell calls spread over several turns is one loop.
+	 * Its settings are read at each call, so a change made mid-turn applies to the next call.
+	 */
+	readonly #cellCallLoopGuard = new SettingsToolCallLoopGuard();
+	/** Whether a model turn is running, between `startTurn` and `recordTurn`. */
+	#turnActive = false;
+	/** A cell-call repetition found while a turn runs; redirected when that turn ends. */
 	#cellCallDetection: RepeatedToolCallDetection | undefined;
 
 	constructor(host: StreamGuardsHost) {
 		this.#host = host;
 	}
 
-	/** Starts a turn with no cell calls counted: a cell that ran between turns (a user `$` command) is not this turn's. */
+	/** Marks a model turn as running. */
 	startTurn(): void {
-		this.#cellCallGuard = undefined;
-		this.#cellCallDetection = undefined;
+		this.#turnActive = true;
 	}
 
 	/** Records a completed turn and injects a redirect when calls repeat. */
 	recordTurn(messages: AgentMessage[], context: AgentTurnEndContext | undefined): void {
+		this.#turnActive = false;
 		const cellDetection = this.#cellCallDetection;
-		this.#cellCallGuard = undefined;
 		this.#cellCallDetection = undefined;
-		if (context?.message.role !== "assistant") return;
 		const detection = this.#toolCallLoopGuard.recordTurn(this.#host.settings, context) ?? cellDetection;
 		if (detection) this.#injectToolCallLoopRedirect(messages, detection);
 	}
 
 	/**
-	 * Counts a tool call a cell made through the eval bridge, as the model's own call of this turn would count.
-	 * A repetition it shows is redirected when the turn ends.
+	 * Counts a tool call a cell made through the eval bridge, as the model's own call would count. A cell with no
+	 * model turn behind it (a user `$` command run while idle) is not counted; a cell the model started is, even when
+	 * it makes calls after its turn ended. A repetition found during a turn is redirected when the turn ends; one
+	 * found after it is redirected at once.
 	 */
-	recordCellCall(call: ToolCall, result: AgentToolResult | undefined): void {
-		const options = toolCallLoopGuardOptions(this.#host.settings);
-		if (!options) return;
-		this.#cellCallGuard ??= new ToolCallLoopGuard(options);
-		const detection = this.#cellCallGuard.recordCall(
+	recordCellCall(call: ToolCall, result: AgentToolResult | undefined, modelStarted: boolean): void {
+		if (!this.#turnActive && !modelStarted) return;
+		const detection = this.#cellCallLoopGuard.recordCall(
+			this.#host.settings,
 			call,
 			result && { toolCallId: call.id, content: result.content, useless: result.useless },
 		);
-		if (detection) this.#cellCallDetection ??= detection;
+		if (!detection) return;
+		if (this.#turnActive) this.#cellCallDetection ??= detection;
+		else this.#host.agent.appendMessage(this.#toolCallLoopRedirectMessage(detection));
 	}
 
 	/** Feeds a streamed assistant event to the Gemini header-runaway detector. */
@@ -260,6 +267,13 @@ export class LoopGuards {
 	}
 
 	#injectToolCallLoopRedirect(messages: AgentMessage[], detection: RepeatedToolCallDetection): void {
+		const redirectMessage = this.#toolCallLoopRedirectMessage(detection);
+		messages.push(redirectMessage);
+		if (this.#host.agent.state.messages !== messages) this.#host.agent.appendMessage(redirectMessage);
+	}
+
+	/** Builds the redirect for a repetition and writes it to the session log. */
+	#toolCallLoopRedirectMessage(detection: RepeatedToolCallDetection): CustomMessage {
 		logger.warn("cross-turn tool-call loop detected", {
 			kind: detection.kind,
 			toolName: detection.toolName,
@@ -276,8 +290,6 @@ export class LoopGuards {
 			attribution: "agent",
 			timestamp: Date.now(),
 		};
-		messages.push(redirectMessage);
-		if (this.#host.agent.state.messages !== messages) this.#host.agent.appendMessage(redirectMessage);
 		this.#host.sessionManager.appendCustomMessageEntry(
 			TOOL_CALL_LOOP_REDIRECT_TYPE,
 			content,
@@ -285,6 +297,7 @@ export class LoopGuards {
 			details,
 			"agent",
 		);
+		return redirectMessage;
 	}
 
 	#geminiHeaderGuardArmed(): boolean {

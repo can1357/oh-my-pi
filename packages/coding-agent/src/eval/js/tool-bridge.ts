@@ -277,14 +277,14 @@ async function dispatchSessionTool(name: string, args: unknown, options: ToolBri
 	if (name === EVAL_MCP_BRIDGE_NAME) {
 		return await runEvalMcpCall(args, options);
 	}
-	const call = await runSessionTool(getTool(options.session, name), args, options);
+	const call = await runSessionTool(resolveSessionTool(options, name, args), args, options);
 	return bridgeValueFromToolResult(call.name, call.args, call.result, options.emitStatus);
 }
 
 /** An MCP eval namespace method (`github.search(…)`): the tool's own call, mapped by `mcpNamespaceValue`. */
 async function runEvalMcpCall(args: unknown, options: ToolBridgeOptions): Promise<MCPNamespaceValue> {
 	const request = parseMCPNamespaceCall(args);
-	const tool = getTool(options.session, request.tool);
+	const tool = resolveSessionTool(options, request.tool, request.args);
 	if (!isEvalNamespaceTool(tool)) throw new ToolError(`${request.label} is not an MCP namespace method`);
 	const { result } = await runSessionTool(tool, request.args, options);
 	try {
@@ -297,7 +297,10 @@ async function runEvalMcpCall(args: unknown, options: ToolBridgeOptions): Promis
 	}
 }
 
-/** Counts a call a cell made through the bridge in the session's tool-call loop guard, as the model's own call would count. */
+/**
+ * Counts a call a cell made through the bridge in the session's tool-call loop guard, as the model's own call would
+ * count. The guard reads the JSON a model sends, so the script's values go in as that JSON.
+ */
 export function recordCellToolCall(
 	options: ToolBridgeOptions,
 	id: string,
@@ -306,9 +309,32 @@ export function recordCellToolCall(
 	result: AgentToolResult | undefined,
 ): void {
 	options.session.recordCellToolCall?.(
-		{ type: "toolCall", id, name, arguments: args as ToolCall["arguments"] },
+		{ type: "toolCall", id, name, arguments: wireArguments(args) },
 		result,
+		options.parentToolCallId !== undefined,
 	);
+}
+
+/** The arguments as the model's JSON would carry them: a BigInt becomes its decimal string. */
+function wireArguments(args: unknown): ToolCall["arguments"] {
+	return JSON.parse(
+		JSON.stringify(args ?? null, (_key, value: unknown) => (typeof value === "bigint" ? value.toString() : value)),
+	);
+}
+
+/** Records a call that never reached its tool: the name resolved to nothing, or the tool refused the bridge. */
+function recordRefusedCall(options: ToolBridgeOptions, name: string, args: unknown): void {
+	recordCellToolCall(options, `js-${name}-${crypto.randomUUID()}`, name, args, undefined);
+}
+
+/** The session tool a cell named; a name that resolves to nothing is still a call the loop guard counts. */
+function resolveSessionTool(options: ToolBridgeOptions, name: string, args: unknown): AgentTool {
+	try {
+		return getTool(options.session, name);
+	} catch (error) {
+		recordRefusedCall(options, name, args);
+		throw error;
+	}
 }
 
 /**
@@ -324,6 +350,7 @@ async function runSessionTool(
 	// Wire aliases share every guard, status and bookkeeping path with the canonical tool.
 	const name = tool.name;
 	if (!isEvalBridgeToolCallable(tool)) {
+		recordRefusedCall(options, name, args);
 		throw new ToolError(`\`${name}\` cannot run through the eval bridge; call the direct \`${name}\` tool.`);
 	}
 	// FREEFORM tools (e.g. `edit`) take their raw text as `{ input }`, as providers deliver it.
@@ -371,12 +398,13 @@ async function runSessionTool(
 					if (progress) options.emitStatus?.({ op: "mcp_progress", id: toolCallId, tool: name, ...progress });
 				}
 			: undefined;
+	let result: AgentToolResult;
 	try {
 		// An omp session tool bounds its own work (bash/task/wait carry timeouts), so it pauses the cell's
 		// runtime-work watchdog instead of letting a slow call kill the VM; an external MCP server may never
 		// answer, so its calls stay charged to the cell. The turn's signal reaches both. Without a status
 		// sink the pause wrapper is a no-op.
-		const result = await withBridgeTimeoutPause(isMcpTool ? undefined : options.emitStatus, async () => {
+		result = await withBridgeTimeoutPause(isMcpTool ? undefined : options.emitStatus, async () => {
 			try {
 				// The script parses the result, so it gets the whole result, not the model's display of it.
 				const context = options.session.getToolContext?.();
@@ -403,8 +431,6 @@ async function runSessionTool(
 			if (!options.onReply) throw new ToolError(NO_REPLY_SINK);
 			for (const text of replies) options.onReply(text);
 		}
-		recordCellToolCall(options, toolCallId, name, validatedArgs, result);
-		return { name, args: validatedArgs, result };
 	} catch (error) {
 		recordCellToolCall(options, toolCallId, name, validatedArgs, undefined);
 		options.emitStatus?.({
@@ -413,4 +439,7 @@ async function runSessionTool(
 		});
 		throw error;
 	}
+	// Recorded once, outside the try: a failure to record must not record the same call again as a failure.
+	recordCellToolCall(options, toolCallId, name, validatedArgs, result);
+	return { name, args: validatedArgs, result };
 }

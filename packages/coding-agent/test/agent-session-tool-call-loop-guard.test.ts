@@ -7,7 +7,6 @@ import { callSessionTool } from "@oh-my-pi/pi-coding-agent/eval/js/tool-bridge";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { type CustomMessage, convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import type { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgModelToolCallLoopGuardThreshold } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { toolCallResponse, useSessionHarness } from "./helpers/agent-session-8";
 
@@ -40,8 +39,8 @@ describe("AgentSession tool-call loop guard", () => {
 	function cellSessionFor(session: () => AgentSession, tools: readonly AgentTool[] = [lookupTool]): ToolSession {
 		return {
 			getToolByName: (name: string) => tools.find(tool => tool.name === name),
-			recordCellToolCall: (call: ToolCall, result: AgentToolResult | undefined) =>
-				session().recordCellToolCall(call, result),
+			recordCellToolCall: (call: ToolCall, result: AgentToolResult | undefined, modelStarted: boolean) =>
+				session().recordCellToolCall(call, result, modelStarted),
 		} as unknown as ToolSession;
 	}
 
@@ -266,7 +265,6 @@ describe("AgentSession tool-call loop guard", () => {
 
 	it("applies a threshold changed mid-turn to the cell's next call", async () => {
 		let current: AgentSession | undefined;
-		let liveSettings: Settings | undefined;
 		const cellSession = cellSessionFor(() => current!);
 		const cellTool: AgentTool = {
 			name: "run_cell",
@@ -277,7 +275,7 @@ describe("AgentSession tool-call loop guard", () => {
 				for (let index = 0; index < 2; index++) {
 					await callSessionTool("lookup", { op: "done", task: "no such task" }, { session: cellSession });
 				}
-				cfgModelToolCallLoopGuardThreshold.set(liveSettings!, 2);
+				cfgModelToolCallLoopGuardThreshold.set(current!.settings, 2);
 				for (let index = 0; index < 2; index++) {
 					await callSessionTool("lookup", { op: "done", task: "no such task" }, { session: cellSession });
 				}
@@ -288,6 +286,7 @@ describe("AgentSession tool-call loop guard", () => {
 			provider: "openai",
 			responses: [toolCallResponse("run_cell", { code: "loop" }, "tc-cell"), { content: ["Stopped repeating."] }],
 		});
+		// Set rather than passed in `settings`: a harness override would shadow the mid-turn change.
 		const { session, settings } = harness.create({
 			mock,
 			model: mock,
@@ -296,12 +295,11 @@ describe("AgentSession tool-call loop guard", () => {
 			settings: {
 				"todo.enabled": false,
 				"model.toolCallLoopGuard.enabled": true,
-				"model.toolCallLoopGuard.threshold": 5,
 				"model.toolCallLoopGuard.exemptTools": ["wait"],
 			},
 		});
 		current = session;
-		liveSettings = settings;
+		cfgModelToolCallLoopGuardThreshold.set(session.settings, 5);
 		settings.setModelRole("default", `${mock.provider}/${mock.id}`);
 
 		await session.prompt("run the cell");
@@ -329,7 +327,11 @@ describe("AgentSession tool-call loop guard", () => {
 				background = (async () => {
 					await gate;
 					for (let index = 0; index < 3; index++) {
-						await callSessionTool("lookup", { op: "done", task: "no such task" }, { session: cellSession });
+						await callSessionTool(
+							"lookup",
+							{ op: "done", task: "no such task" },
+							{ session: cellSession, parentToolCallId: "tc-cell" },
+						);
 					}
 				})();
 				return { content: [{ type: "text" as const, text: "started" }] };
