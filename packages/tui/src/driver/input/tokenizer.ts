@@ -216,6 +216,9 @@ export class InputTokenizer {
 	#discard: "body" | "esc" | null = null;
 	#paste: PasteState | null = null;
 	#cancelPasteWatchdog: (() => void) | null = null;
+	/** Past the paste byte cap: the body is dropped until its end marker. */
+	#pasteDrop = false;
+	#dropTail = "";
 	#burst = "";
 	#cancelBurst: (() => void) | null = null;
 	/** Reads waiting behind an Enter delivered this turn (see {@link #pause}); null while nothing waits. */
@@ -262,6 +265,11 @@ export class InputTokenizer {
 		if (this.#paste) {
 			this.#feedPaste(data);
 			return;
+		}
+		if (this.#pasteDrop) {
+			const rest = this.#feedPasteDrop(data);
+			if (rest === null) return;
+			data = rest;
 		}
 		if (this.#discard) {
 			const rest = this.#feedDiscard(data);
@@ -331,6 +339,8 @@ export class InputTokenizer {
 		this.#dormant = null;
 		this.#discard = null;
 		this.#paste = null;
+		this.#pasteDrop = false;
+		this.#dropTail = "";
 		this.#burst = "";
 		this.#dedup = null;
 		this.#inBandTail = 0;
@@ -757,7 +767,29 @@ export class InputTokenizer {
 		this.#cancelPasteWatchdog = this.#clock.schedule(this.#pasteTimeout, () => {
 			this.#cancelPasteWatchdog = null;
 			this.#endPaste("");
+			// A lost end marker must not swallow the keys typed after it.
+			this.#pasteDrop = false;
+			this.#dropTail = "";
 		});
+	}
+
+	/** Drops a capped paste's body up to its end marker; returns the input after it, or null while it is missing. */
+	#feedPasteDrop(data: string): string | null {
+		const text = this.#dropTail + data;
+		const end = text.indexOf(PASTE_END);
+		if (end >= 0) {
+			this.#pasteDrop = false;
+			this.#dropTail = "";
+			this.#cancelPasteWatchdog?.();
+			this.#cancelPasteWatchdog = null;
+			return text.slice(end + PASTE_END.length);
+		}
+		// Keep the longest tail that could still complete the end marker in the next read.
+		let keep = Math.min(PASTE_END.length - 1, text.length);
+		while (keep > 0 && !PASTE_END.startsWith(text.slice(text.length - keep))) keep--;
+		this.#dropTail = text.slice(text.length - keep);
+		this.#armPasteWatchdog();
+		return null;
 	}
 
 	#feedPaste(data: string): void {
@@ -822,6 +854,8 @@ export class InputTokenizer {
 		}
 		if (paste.bytes > this.#pasteByteLimit) {
 			this.#endPaste("");
+			this.#pasteDrop = true;
+			this.#armPasteWatchdog();
 			return;
 		}
 		if (grew) this.#armPasteWatchdog();
