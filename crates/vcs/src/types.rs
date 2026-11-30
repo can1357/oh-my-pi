@@ -270,7 +270,10 @@ pub struct CommitOptions {
 	/// Skip the `pre-commit` and `commit-msg` hooks (`git commit --no-verify`);
 	/// `prepare-commit-msg` still runs, as under Git.
 	pub no_verify:     bool,
-	/// Session identity exported only to the commit hooks.
+	/// Session identity exported only to the commit hooks. Also makes the
+	/// commit behave as `git commit -m` for hooks: `prepare-commit-msg` runs,
+	/// hooks get `GIT_EDITOR=:` and the agent markers, and the message is
+	/// cleaned up before and after them. Without it none of that happens.
 	pub hook_session:  Option<CommitHookSession>,
 }
 

@@ -285,12 +285,12 @@ describe("selective commit flow", () => {
 		expect(await repo.git("show", "HEAD:sample.txt")).toBe("after\n");
 	});
 
-	posixOnly("runs prepare-commit-msg and gives hooks the agent markers of the shell tool", async () => {
+	posixOnly("runs prepare-commit-msg and gives hooks git's editor-less env and the shell tool's agent markers", async () => {
 		const repo = await emptyRepo();
 		await repo.seed({ "sample.txt": "before\n" });
 		for (const name of ["prepare-commit-msg", "commit-msg"]) {
 			await installHook(repo.root, name, [
-				`printf '%s|%s|%s\\n' "$0" "$OMPCODE" "$CLAUDECODE" >> "$GIT_DIR/hook-log"`,
+				`printf '%s|%s|%s|%s\\n' "$0" "$GIT_EDITOR" "$OMPCODE" "$CLAUDECODE" >> "$GIT_DIR/hook-log"`,
 			]);
 		}
 		await repo.edit({ "sample.txt": "after\n" });
@@ -303,8 +303,8 @@ describe("selective commit flow", () => {
 
 		const lines = (await Bun.file(repo.at(".git/hook-log")).text()).trim().split("\n");
 		expect(lines.map(line => `${path.basename(line.split("|")[0])}|${line.split("|").slice(1).join("|")}`)).toEqual([
-			"prepare-commit-msg|1|1",
-			"commit-msg|1|1",
+			"prepare-commit-msg|:|1|1",
+			"commit-msg|:|1|1",
 		]);
 	});
 
