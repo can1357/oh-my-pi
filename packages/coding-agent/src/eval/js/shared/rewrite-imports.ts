@@ -153,6 +153,8 @@ const ACCEPTED_FOLLOWERS = new Set(["in", "instanceof", "as", "satisfies"]);
 // A name Babel may read after the backtick, unicode escapes included.
 const IDENTIFIER_NAME =
 	/(?:[\p{ID_Start}$_]|\\u(?:\{[0-9a-fA-F]+\}|[0-9a-fA-F]{4}))(?:[\p{ID_Continue}$]|\\u(?:\{[0-9a-fA-F]+\}|[0-9a-fA-F]{4}))*/uy;
+// Whitespace between an accepted follower and the token after it.
+const WHITESPACE = /\s*/y;
 
 /**
  * Babel's first syntax error in `code`, without error recovery: its index and reason code.
@@ -174,7 +176,8 @@ async function firstSyntaxError(code: string): Promise<{ index: number; reasonCo
  * it. Babel decides which backticks delimit templates, so the cell needs no lexer of its own. The
  * backtick before Babel's first error is the early close when escaping it makes the cell parse past
  * that error, with its template closed by a later backtick. A follower Babel accepts, such as `in`,
- * `instanceof`, `as` or `satisfies`, gets no hint.
+ * `instanceof`, `as` or `satisfies`, puts its error on the token after it, past any whitespace. When
+ * escaping the backtick still leaves the cell failing on that token, the follower is the error: no hint.
  */
 async function earlyTemplateClose(code: string): Promise<number | undefined> {
 	const first = await firstSyntaxError(code);
@@ -188,13 +191,16 @@ async function earlyTemplateClose(code: string): Promise<number | undefined> {
 	// the name, and Babel reports the character after that backslash.
 	const nameEnd = at + 1 + name.length;
 	const errorEnd = code[nameEnd] === "\\" ? nameEnd + 2 : nameEnd;
-	if (first.index > errorEnd) return undefined;
+	// An accepted follower's error sits on the token after it, past any whitespace before that token.
+	WHITESPACE.lastIndex = errorEnd;
+	const operandAt = ACCEPTED_FOLLOWERS.has(name) ? errorEnd + (WHITESPACE.exec(code)?.[0].length ?? 0) : errorEnd;
+	if (first.index > operandAt) return undefined;
 	const repaired = await firstSyntaxError(`${code.slice(0, at)}\\${code.slice(at)}`);
 	if (repaired === undefined) return at;
 	// The inserted backslash moves every later position by one.
 	if (repaired.index - 1 <= first.index || repaired.reasonCode === UNTERMINATED_TEMPLATE) return undefined;
-	// An accepted follower whose escaped cell still fails has its error after the name: a later error.
-	return first.index === nameEnd && ACCEPTED_FOLLOWERS.has(name) ? undefined : at;
+	// An accepted follower whose escaped cell still fails on the token after it is a missing operand, not an early close.
+	return first.index === operandAt && ACCEPTED_FOLLOWERS.has(name) ? undefined : at;
 }
 
 /**
