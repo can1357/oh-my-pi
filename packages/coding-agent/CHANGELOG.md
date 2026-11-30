@@ -11,7 +11,7 @@
 
 - Chrome panel sessions now act in the tab you sent the prompt from instead of opening a background tab, unless you ask for a new one
 - Auto-QA reports no longer carry a configured secret that the model quoted by its placeholder
-- Subagents no longer each keep a name-colour entry in memory for the rest of the session in modes that never draw agent colours, such as RPC.
+- Subagents no longer each keep a name-colour entry in memory for the rest of the session in modes that never draw agent colours, such as RPC ([#21154](https://github.com/can1357/oh-my-pi/pull/21154) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.4.0] - 2026-11-30
 
