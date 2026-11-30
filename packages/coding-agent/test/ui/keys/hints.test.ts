@@ -127,6 +127,13 @@ describe("formatKeyHint with keycap glyphs", () => {
 		expect(formatKeyHint("escape")).toBe("⎋");
 	});
 
+	it("draws a key a theme blanked as nothing, not as the key's word", () => {
+		setKeyHintPlatform("linux");
+		const themed = loadThemeJsonSync("dark");
+		setCurrentTheme(createTheme({ ...themed, symbols: { preset: "nerd", overrides: { "key.esc": "" } } }));
+		expect(formatKeyHint("escape")).toBe("");
+	});
+
 	it("spells keys out in the ascii preset", () => {
 		setKeyHintPlatform("darwin");
 		expect(formatKey("ctrl+c", { preset: "ascii", platform: "darwin" })).toBe("Ctrl+C");
