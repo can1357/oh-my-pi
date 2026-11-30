@@ -1,0 +1,108 @@
+%YAML 1.2
+---
+# Stencil's own LLVM IR grammar (`.ll`, `clang -S -emit-llvm`). IR names
+# always carry a sigil, so a bare word is a keyword (instructions, linkage,
+# flags, attributes) unless it is a type or a constant. Calls and definitions
+# read as functions, `#N` attribute groups and `!` metadata as annotations,
+# record types (`%struct.S`) as types, debug-info enumerators
+# (`DW_TAG_member`) as constants and `c"…"` arrays as strings with their
+# `\XX` escapes.
+name: LLVM IR
+file_extensions:
+  - ll
+scope: source.llvm
+
+variables:
+  # What follows a `%`, `@` or `$` sigil: `x.addr`, `llvm.memcpy.p0.i64`,
+  # `0`, `"quoted name"`.
+  name: '(?:[-A-Za-z$._][-A-Za-z$._0-9]*|[0-9]+|"[^"]*")'
+
+contexts:
+  main:
+    - match: ;.*
+      scope: comment.line.semicolon.llvm
+    # A basic block's label starts its line; instructions are indented.
+    - match: '^([-A-Za-z$._0-9]+|"[^"]*")(:)'
+      captures:
+        1: entity.name.label.llvm
+        2: punctuation.separator.label.llvm
+    - match: '^(%{{name}})\s*(=)\s*(type)\b'
+      captures:
+        1: entity.name.type.llvm
+        2: keyword.operator.assignment.llvm
+        3: keyword.other.llvm
+    # clang's record types.
+    - match: '%(?:struct|class|union)\.[-A-Za-z$._0-9]+'
+      scope: entity.name.type.llvm
+    - match: '@{{name}}(?=\()'
+      scope: variable.function.llvm
+    - match: '@{{name}}'
+      scope: variable.other.global.llvm
+    - match: '[%$]{{name}}'
+      scope: variable.other.llvm
+    # Attribute groups (`#0`) and debug records (`#dbg_value(…)`).
+    - match: '#(?:[0-9]+|dbg_[a-z_]+)'
+      scope: storage.modifier.attribute.llvm
+    # Specialized metadata (`!DILocation(…)`) reads as its node type.
+    - match: '!(?:DI[A-Za-z]+|GenericDINode)\b'
+      scope: support.type.metadata.llvm
+    - match: '![-A-Za-z$._0-9]+'
+      scope: variable.annotation.metadata.llvm
+    # A metadata string (`!"wchar_size"`) or tuple (`!{…}`).
+    - match: '!'
+      scope: punctuation.definition.metadata.llvm
+    - include: strings
+    - include: numbers
+    - match: '\b(?:void|half|bfloat|float|double|x86_fp80|fp128|ppc_fp128|x86_amx|x86_mmx|label|metadata|token|ptr|opaque|i[0-9]+)\b'
+      scope: support.type.llvm
+    - match: '\b(?:true|false|null|none|undef|poison|zeroinitializer)\b'
+      scope: constant.language.llvm
+    # The element count of `[4 x i32]` and `<vscale x 4 x float>`.
+    - match: '\bx\b'
+      scope: keyword.operator.llvm
+    # A metadata field (`line: 3`) or memory location (`argmem: read`).
+    - match: '\b([A-Za-z_][A-Za-z0-9_]*)(:)'
+      captures:
+        1: variable.other.member.llvm
+        2: punctuation.separator.llvm
+    - match: '\b[A-Z][A-Za-z0-9_]*\b'
+      scope: constant.other.llvm
+    - match: '\b[a-z_][a-z0-9_]*\b'
+      scope: keyword.other.llvm
+    - match: '='
+      scope: keyword.operator.assignment.llvm
+    - match: '\.\.\.'
+      scope: punctuation.separator.variadic.llvm
+    - match: '[{}]'
+      scope: punctuation.section.braces.llvm
+    - match: '[()]'
+      scope: punctuation.section.parens.llvm
+    - match: '[\[\]]'
+      scope: punctuation.section.brackets.llvm
+    - match: '[<>]'
+      scope: punctuation.section.vector.llvm
+    # A typed pointer (`i8*`, before LLVM 17).
+    - match: '\*'
+      scope: punctuation.definition.pointer.llvm
+    - match: ','
+      scope: punctuation.separator.llvm
+
+  strings:
+    # `c"…"` is a byte array.
+    - match: 'c?"'
+      push: string
+
+  string:
+    - meta_scope: string.quoted.double.llvm
+    - match: '"'
+      pop: true
+    - match: '\\(?:[0-9A-Fa-f]{2}|\\)'
+      scope: constant.character.escape.llvm
+
+  numbers:
+    # Hex floats (`0x3FF0…`, `0xK…` for x86_fp80, `0xH…` for half) and hex
+    # integers (`u0x…`, `s0x…`).
+    - match: '\b(?:[us]0x[0-9A-Fa-f]+|0x[KLMHR]?[0-9A-Fa-f]+)\b'
+      scope: constant.numeric.hex.llvm
+    - match: '-?\b[0-9]+(?:\.[0-9]+(?:[eE][-+]?[0-9]+)?)?\b'
+      scope: constant.numeric.decimal.llvm

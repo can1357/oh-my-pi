@@ -5,6 +5,15 @@
 ### Fixed
 
 - Fixed the footer on spilled bash output naming the bare `local://N.log`: it now names `local://N.log:raw`, the selector that reads the original output ([#18764](https://github.com/can1357/oh-my-pi/issues/18764), [#19964](https://github.com/can1357/oh-my-pi/pull/19964) by [@JamieJ5926](https://github.com/JamieJ5926))
+### Changed
+
+- The linux-x64 standalone binary is smaller: it embeds one native addon instead of separate AVX2 and baseline builds.
+- Auto-QA reports now strip emails, UUIDs, tokens, URL credentials, IP and MAC addresses, long opaque IDs, and `local://` names before they are stored or sent
+
+### Fixed
+
+- Chrome panel sessions now act in the tab you sent the prompt from instead of opening a background tab, unless you ask for a new one
+- Auto-QA reports no longer carry a configured secret that the model quoted by its placeholder
 
 ## [19.4.0] - 2026-11-30
 
@@ -63,6 +72,30 @@
 - Fixed grep output highlighting ([#21090](https://github.com/can1357/oh-my-pi/pull/21090) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
 - Fixed Tern on phones, where All agents didn't open the agent hub, and copying a sent prompt in Tern now includes its images.
 - Fixed prompt-cache reuse after rewinds, branches, forks, clones and resumes ([#21110](https://github.com/can1357/oh-my-pi/issues/21110), [#16855](https://github.com/can1357/oh-my-pi/issues/16855), [#18836](https://github.com/can1357/oh-my-pi/issues/18836), [#20391](https://github.com/can1357/oh-my-pi/pull/20391) by [@JamieJ5926](https://github.com/JamieJ5926)).
+- Bash tool cards for a command whose leading `cd <dir> &&` / `cd <dir>;` was hoisted into the working directory show the `cd` above the visualized command again, instead of dropping where it ran.
+- Bash tool cards for a command whose leading `cd <dir> &&` / `cd <dir>;` was hoisted into the working directory show the `cd` above the visualized command again, including after the command is stopped, instead of dropping where it ran.
+- Large sessions no longer stage a full temporary copy of the transcript for every rewrite that a concurrent writer has already invalidated; the publish-freshness check now runs before staging ([#21102](https://github.com/can1357/oh-my-pi/pull/21102) by [@joshuaswarren](https://github.com/joshuaswarren)).
+- Saving a setting or picking a model no longer strips the comments, quoting, blank lines and indentation from a hand-edited `config.yml`; only the changed keys are rewritten ([#11477](https://github.com/can1357/oh-my-pi/issues/11477), [#21119](https://github.com/can1357/oh-my-pi/pull/21119) by [@XYZ1024-alt](https://github.com/XYZ1024-alt))
+- A resumed session whose Claude request was refused for `reasoning_extraction` keeps leaving other models' reasoning out, instead of resending it once after every restart and paying for the same refusal again ([#21113](https://github.com/can1357/oh-my-pi/pull/21113) by [@Mannan-Goyal](https://github.com/Mannan-Goyal)).
+- Ctrl+R no longer closes a dialog shown in the composer's place (an extension input, editor or select, the ask prompt editor, `/share`, the MCP wizard, pickers); the history search does nothing while one is open, so an extension prompt is no longer left without an answer ([#21072](https://github.com/can1357/oh-my-pi/pull/21072) by [@Dangerboi](https://github.com/Dangerboi))
+- The eval `commit` helper runs hooks as `git commit -m` does: `prepare-commit-msg` runs and hooks see `GIT_EDITOR=:` and the `OMPCODE`/`CLAUDECODE` markers, and a message a hook blanks aborts the commit, so hooks that stamp agent commits (such as an `Agent-Session` trailer) work for helper commits ([#21065](https://github.com/can1357/oh-my-pi/pull/21065) by [@Dangerboi](https://github.com/Dangerboi))
+- Commands run by the bash tool (with or without `pty`) and `!` commands no longer inherit the terminal's `OSC7577_TOKEN` ([#21056](https://github.com/can1357/oh-my-pi/issues/21056))
+- `--offline` keeps reads of X URLs on the active model's provider: Grok on another provider is no longer used, and the URL is read like any other page ([#21058](https://github.com/can1357/oh-my-pi/pull/21058) by [@Dangerboi](https://github.com/Dangerboi))
+- Fixed Streamable HTTP connections to legacy MCP servers that return HTTP 422 during discovery ([#21053](https://github.com/can1357/oh-my-pi/pull/21053) by [@ThaddeusJiang](https://github.com/ThaddeusJiang)).
+- While an ask form is open in a terminal, finished reply rows it pushes off the screen now move into scrollback instead of staying hidden until the form closes ([#20920](https://github.com/can1357/oh-my-pi/pull/20920) by [@loishi](https://github.com/loishi)).
+- In the terminal, `/rewind` opens on the cancelled prompt instead of the empty turn its interrupt left, and stepping never stops on that empty turn ([#20867](https://github.com/can1357/oh-my-pi/issues/20867))
+- LSP requests now report server exits, including TypeScript analysis child exits reported by the wrapper, instead of timing out or returning empty results. `lsp reload` restarts TypeScript analysis ([#19238](https://github.com/can1357/oh-my-pi/issues/19238)) ([#20459](https://github.com/can1357/oh-my-pi/pull/20459) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
+- Chrome relay opens now show the final origin and path without query strings in Eval output and saved status, without changing navigation ([#20447](https://github.com/can1357/oh-my-pi/issues/20447)).
+- `request(id)` in the browser tool shows Authorization, Cookie, Set-Cookie and Proxy-Authorization header values as `[redacted]`, as `requests()` already did ([#19582](https://github.com/can1357/oh-my-pi/issues/19582), [#20427](https://github.com/can1357/oh-my-pi/pull/20427) by [@JamieJ5926](https://github.com/JamieJ5926))
+- Isolated task merge-back no longer fails on a root runtime lock the parent does not have; the task's edits still merge, including an edit to that lock ([#12328](https://github.com/can1357/oh-my-pi/issues/12328), [#20414](https://github.com/can1357/oh-my-pi/pull/20414) by [@JamieJ5926](https://github.com/JamieJ5926))
+- RPC stdin now reports a command over 64 MiB, or one that is not valid UTF-8, as a parse error instead of buffering it without bound or running it with replacement characters ([#20410](https://github.com/can1357/oh-my-pi/pull/20410) by [@JamieJ5926](https://github.com/JamieJ5926))
+- Switching away from an OpenAI model with `/switch` or Alt+P after a remote compaction no longer fails with `prompt is too long` on long sessions; the current model writes a handoff first ([#20099](https://github.com/can1357/oh-my-pi/issues/20099), [#20342](https://github.com/can1357/oh-my-pi/pull/20342) by [@lemonleks](https://github.com/lemonleks))
+- Browser tool now lists and adopts pages from every running relay when the omp extension runs in several Chrome profiles ([#20293](https://github.com/can1357/oh-my-pi/pull/20293) by [@xiaolikt](https://github.com/xiaolikt))
+- Fixed grep output: single-file matches without a file header are syntax-highlighted again, and matches next to hidden context lines no longer pick up comment or string colors from those lines ([#21090](https://github.com/can1357/oh-my-pi/pull/21090) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
+- Fixed All agents not opening the agent hub in Tern on phones.
+- Fixed prompt-cache reuse after rewinds, branches and forks, `/tan` clones of vibe-mode sessions, and resumed sessions that created a context notebook mid-session ([#21110](https://github.com/can1357/oh-my-pi/issues/21110), [#16855](https://github.com/can1357/oh-my-pi/issues/16855), [#18836](https://github.com/can1357/oh-my-pi/issues/18836), [#20391](https://github.com/can1357/oh-my-pi/pull/20391) by [@JamieJ5926](https://github.com/JamieJ5926)).
+- Fixed the model picker chart showing a model's intelligence and speed scores from a different provider than the selected row.
+- Corrected the `browser.freezeOnTurnEnd` documentation about idle WebKit tabs ([#21098](https://github.com/can1357/oh-my-pi/issues/21098)).
 - Fixed slow selection movement on the `/extensions` ALL tab ([#21101](https://github.com/can1357/oh-my-pi/issues/21101)).
 - `web_search` on Parallel now respects `site:` paths and reports engines whose results were all out of scope ([#21082](https://github.com/can1357/oh-my-pi/issues/21082)).
 - Fixed memory retention from finished subagents, debug capture, stale file snapshots and `fd` on large trees. `bash` also limits traces of large scripts ([#21030](https://github.com/can1357/oh-my-pi/pull/21030) by [@sjawhar](https://github.com/sjawhar), [#21050](https://github.com/can1357/oh-my-pi/issues/21050), [#20982](https://github.com/can1357/oh-my-pi/pull/20982) by [@sjawhar](https://github.com/sjawhar), [#20983](https://github.com/can1357/oh-my-pi/pull/20983) by [@sjawhar](https://github.com/sjawhar), [#20981](https://github.com/can1357/oh-my-pi/pull/20981) by [@sjawhar](https://github.com/sjawhar), [#20882](https://github.com/can1357/oh-my-pi/issues/20882)).
