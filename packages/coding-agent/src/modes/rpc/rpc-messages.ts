@@ -125,3 +125,16 @@ export function pageRpcMessages(
 		totalMessages: messages.length,
 	};
 }
+
+/**
+ * Attach the persisted session entry id each transcript message was replayed
+ * from. The exact projection from `buildSessionContext` (transcript mode); no
+ * content or timestamp matching. `entryIds` must be parallel to `messages`.
+ */
+export function attachRpcTranscriptEntryIds(
+	messages: readonly AgentMessage[],
+	entryIds: readonly string[],
+): AgentMessage[] {
+	if (messages.length !== entryIds.length) throw new Error("RPC transcript entry ids do not match messages");
+	return messages.map((message, index) => ({ ...message, entryId: entryIds[index] }));
+}

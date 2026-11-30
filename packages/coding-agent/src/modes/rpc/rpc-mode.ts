@@ -87,7 +87,14 @@ import { isRpcHostToolResult, isRpcHostToolUpdate, RpcHostToolBridge } from "./h
 import { isRpcHostUriResult, RpcHostUriBridge } from "./host-uris";
 import { MAX_RPC_FRAME_BYTES, MAX_RPC_REASSEMBLED_BYTES, RpcFrameEncoder } from "./rpc-frame";
 import { claimRpcInput, readRpcInputFrames } from "./rpc-input";
-import { pageRpcMessages, RPC_MESSAGES_PAGE_BUSY_ERROR, RpcMessagesPageError } from "./rpc-messages";
+import {
+	attachRpcTranscriptEntryIds,
+	pageRpcMessages,
+	RPC_MESSAGES_PAGE_BUSY_ERROR,
+	RpcMessagesPageError,
+} from "./rpc-messages";
+import { buildRpcJobs } from "./rpc-jobs";
+import { loadRpcTranscript } from "./rpc-transcript";
 import { RpcBtwController } from "./rpc-btw";
 import { RpcGoalController } from "./rpc-goal";
 import { DEFAULT_MODEL_PICKER_LIMIT, RpcModelPicker } from "./rpc-model-picker";
@@ -3007,6 +3014,68 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						pageError instanceof RpcMessagesPageError ? pageError.code : undefined,
 					);
 				}
+			}
+
+			// =================================================================
+			// Session replay (read-only)
+			// =================================================================
+
+			case "get_transcript": {
+				try {
+					const snapshot = await loadRpcTranscript(session, {
+						sessionId: command.sessionId,
+						collapseCompactedHistory: command.collapseCompactedHistory,
+					});
+					if (!snapshot)
+						return error(id, "get_transcript", `Unknown session: ${command.sessionId}`, "unknown_session");
+					return success(id, "get_transcript", {
+						messages: attachRpcTranscriptEntryIds(snapshot.messages, snapshot.entryIds),
+					});
+				} catch (err) {
+					return error(id, "get_transcript", err instanceof Error ? err.message : String(err));
+				}
+			}
+
+			case "get_transcript_page": {
+				// Paging a transcript that is still moving is racy only when the
+				// source is the live attached session; a named session's file is
+				// guarded by the page cursor's staleness check instead.
+				const liveSource = command.sessionId === undefined || command.sessionId === session.sessionId;
+				if (liveSource && (session.isStreaming || session.isCompacting))
+					return error(id, "get_transcript_page", RPC_MESSAGES_PAGE_BUSY_ERROR, "session_busy");
+				try {
+					const snapshot = await loadRpcTranscript(session, {
+						sessionId: command.sessionId,
+						collapseCompactedHistory: command.collapseCompactedHistory,
+					});
+					if (!snapshot)
+						return error(id, "get_transcript_page", `Unknown session: ${command.sessionId}`, "unknown_session");
+					const messages = attachRpcTranscriptEntryIds(snapshot.messages, snapshot.entryIds);
+					return success(
+						id,
+						"get_transcript_page",
+						pageRpcMessages(
+							messages,
+							{
+								sessionId: snapshot.sessionId,
+								leafId: snapshot.leafId,
+								messageCount: messages.length,
+							},
+							{ cursor: command.cursor, limit: command.limit },
+						),
+					);
+				} catch (pageError) {
+					return error(
+						id,
+						"get_transcript_page",
+						pageError instanceof Error ? pageError.message : String(pageError),
+						pageError instanceof RpcMessagesPageError ? pageError.code : undefined,
+					);
+				}
+			}
+
+			case "get_jobs": {
+				return success(id, "get_jobs", buildRpcJobs(session));
 			}
 
 			// =================================================================

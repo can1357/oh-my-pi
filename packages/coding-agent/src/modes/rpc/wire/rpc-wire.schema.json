@@ -771,6 +771,39 @@
 				"clientOmit": []
 			},
 			{
+				"name": "get_transcript",
+				"doc": "Full display transcript of a session (default: the attached session); not the LLM context window.",
+				"params": "GetTranscriptParams",
+				"result": "GetTranscriptResult",
+				"nullable": false,
+				"unwrap": "messages",
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
+				"name": "get_transcript_page",
+				"doc": "One stable, byte-bounded page of a session's display transcript.",
+				"params": "GetTranscriptPageParams",
+				"result": "MessagesPage",
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
+				"name": "get_jobs",
+				"doc": "Background jobs of this session and its subagents, nested as the TUI /jobs tree shows them.",
+				"params": null,
+				"result": "JobsResult",
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
 				"name": "get_login_providers",
 				"doc": "List OAuth providers and their authentication status.",
 				"params": null,
@@ -3475,6 +3508,104 @@
 				"messages",
 				"totalMessages"
 			]
+		},
+		"AsyncJobItem": {
+			"type": "object",
+			"properties": {
+				"id": {
+					"type": "string"
+				},
+				"type": {
+					"enum": [
+						"bash",
+						"task",
+						"eval"
+					],
+					"type": "string"
+				},
+				"status": {
+					"enum": [
+						"running",
+						"completed",
+						"failed",
+						"cancelled"
+					],
+					"type": "string"
+				},
+				"label": {
+					"type": "string"
+				},
+				"startTime": {
+					"type": "number"
+				},
+				"intent": {
+					"type": "string",
+					"description": "What the model said the call is for; listings lead with it."
+				},
+				"caption": {
+					"type": "string",
+					"description": "One line on what a long command does and when it ends."
+				},
+				"command": {
+					"type": "string",
+					"description": "Full command line of a job that runs a process."
+				},
+				"endedAt": {
+					"type": "number",
+					"description": "Epoch ms when the job settled (`AsyncJob.endTime`)."
+				},
+				"agentId": {
+					"type": "string"
+				},
+				"ownerId": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"id",
+				"type",
+				"status",
+				"label",
+				"startTime"
+			]
+		},
+		"JobTreeRow": {
+			"type": "object",
+			"properties": {
+				"depth": {
+					"type": "integer"
+				},
+				"job": {
+					"$ref": "#/$defs/AsyncJobItem"
+				},
+				"agentId": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"depth"
+			]
+		},
+		"JobsResult": {
+			"type": "object",
+			"properties": {
+				"jobs": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/AsyncJobItem"
+					}
+				},
+				"tree": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/JobTreeRow"
+					}
+				}
+			},
+			"required": [
+				"jobs"
+			],
+			"description": "Background jobs of a session and its subagents, running first then recent."
 		},
 		"SlashCommandInput": {
 			"type": "object",
@@ -7404,6 +7535,48 @@
 		"GetMessagesPageParams": {
 			"type": "object",
 			"properties": {
+				"cursor": {
+					"type": "string"
+				},
+				"limit": {
+					"type": "integer"
+				}
+			}
+		},
+		"GetTranscriptParams": {
+			"type": "object",
+			"properties": {
+				"sessionId": {
+					"type": "string"
+				},
+				"collapseCompactedHistory": {
+					"type": "boolean"
+				}
+			}
+		},
+		"GetTranscriptResult": {
+			"type": "object",
+			"properties": {
+				"messages": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/AgentMessage"
+					}
+				}
+			},
+			"required": [
+				"messages"
+			]
+		},
+		"GetTranscriptPageParams": {
+			"type": "object",
+			"properties": {
+				"sessionId": {
+					"type": "string"
+				},
+				"collapseCompactedHistory": {
+					"type": "boolean"
+				},
 				"cursor": {
 					"type": "string"
 				},

@@ -347,6 +347,28 @@ export const stateDefs = {
 		totalMessages: "number.integer",
 		"nextCursor?": doc("string", "Opaque cursor for the next page; absent on the last page."),
 	},
+	AsyncJobItem: {
+		id: "string",
+		type: "'bash' | 'task' | 'eval'",
+		status: "'running' | 'completed' | 'failed' | 'cancelled'",
+		label: "string",
+		"intent?": doc("string", "What the model said the call is for; listings lead with it."),
+		"caption?": doc("string", "One line on what a long command does and when it ends."),
+		"command?": doc("string", "Full command line of a job that runs a process."),
+		startTime: "number",
+		"endedAt?": doc("number", "Epoch ms when the job settled (`AsyncJob.endTime`)."),
+		"agentId?": "string",
+		"ownerId?": "string",
+	},
+	JobTreeRow: {
+		depth: "number.integer",
+		"job?": "AsyncJobItem",
+		"agentId?": "string",
+	},
+	JobsResult: doc(
+		{ jobs: "AsyncJobItem[]", "tree?": "JobTreeRow[]" },
+		"Background jobs of a session and its subagents, running first then recent.",
+	),
 	SlashCommandInput: { "hint?": "string" },
 	SlashSubcommand: { name: "string", "description?": "string", "usage?": "string" },
 	AvailableSlashCommand: {

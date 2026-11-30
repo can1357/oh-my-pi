@@ -14,6 +14,7 @@ import {
 	resolveImageDataUrlSync,
 } from "./blob-store";
 import { buildSessionContext } from "./session-context";
+import { resolveSessionLeafId } from "./session-entries";
 import type { FileEntry, RawFileEntry, SessionEntry, SessionHeader } from "./session-entries";
 import { migrateToCurrentVersion } from "./session-migrations";
 import { isExternalizableImagePosition, isPersistenceTruncatedString } from "./session-persistence";
@@ -737,4 +738,53 @@ export async function loadSessionMessagesReadOnly(filePath: string): Promise<Age
 	);
 	await resolveBlobRefs(displayMessages, blobs);
 	return displayMessages;
+}
+
+/** A session's full display transcript read from disk, with each message's persisted entry id. */
+export interface SessionTranscriptReadResult {
+	/** Display transcript along the persisted active leaf's parent chain. */
+	messages: AgentMessage[];
+	/** Persisted entry id of each message, parallel to {@link messages}. */
+	entryIds: string[];
+	/** The active leaf the transcript was built from; null for an empty/cleared session. */
+	leafId: string | null;
+}
+
+/**
+ * Read-only full display transcript of a session file: load entries, migrate to
+ * the current version, repair truncated snapcompact frames, resolve blob refs,
+ * and build the display transcript along the persisted leaf path. Unlike
+ * {@link loadSessionMessagesReadOnly}, compaction history is preserved (not
+ * collapsed) unless `collapseCompactedHistory` is set, and every message carries
+ * its persisted entry id so consumers can locate entries without content
+ * matching. Does NOT create a writer or take the session lock — safe to call
+ * against a file another session is writing.
+ */
+export async function loadSessionTranscriptReadOnly(
+	filePath: string,
+	options: { collapseCompactedHistory?: boolean } = {},
+): Promise<SessionTranscriptReadResult> {
+	const entries = await loadEntriesFromFile(filePath);
+	if (entries.length === 0) return { messages: [], entryIds: [], leafId: null };
+	migrateToCurrentVersion(entries);
+	for (const entry of entries) repairTruncatedSnapcompactFrames(entry);
+	const blobs = new BlobStore(getBlobsDir());
+	const sessionEntries = entries.filter((e): e is SessionEntry => e.type !== "session");
+	const leafId = resolveSessionLeafId(sessionEntries);
+	const { messages, messageEntryIds } = buildSessionContext(sessionEntries, leafId, undefined, {
+		transcript: true,
+		collapseCompactedHistory: options.collapseCompactedHistory,
+		resolveFrameData: data => lazyImageDataSync(blobs, data),
+	});
+	// A collapsed summary carries the remote-compaction replacement history for
+	// provider replay only; this transcript is never replayed, and the renderer
+	// reads just the summary. Dropping it keeps hydration off every image blob
+	// buried in that hidden history.
+	const displayMessages = messages.map(message =>
+		message.role === "compactionSummary" && message.providerPayload !== undefined
+			? { ...message, providerPayload: undefined }
+			: message,
+	);
+	await resolveBlobRefs(displayMessages, blobs);
+	return { messages: displayMessages, entryIds: messageEntryIds ?? [], leafId };
 }

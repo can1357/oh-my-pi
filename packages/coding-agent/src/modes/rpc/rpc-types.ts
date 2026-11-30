@@ -158,6 +158,20 @@ export type RpcCommand =
 	| { id?: string; type: "get_messages" }
 	| { id?: string; type: "get_messages_page"; cursor?: string; limit?: number }
 
+	// Session replay (read-only). `sessionId` is a session id or unique prefix;
+	// absent = the attached session. The transcript is the display projection
+	// (full history unless `collapseCompactedHistory` is set), not the LLM context.
+	| { id?: string; type: "get_transcript"; sessionId?: string; collapseCompactedHistory?: boolean }
+	| {
+			id?: string;
+			type: "get_transcript_page";
+			sessionId?: string;
+			collapseCompactedHistory?: boolean;
+			cursor?: string;
+			limit?: number;
+	  }
+	| { id?: string; type: "get_jobs" }
+
 	// Login
 	| { id?: string; type: "get_login_providers" }
 	| { id?: string; type: "login"; providerId: string }
@@ -442,6 +456,44 @@ export interface RpcSubagentMessagesResult {
 	messages: AgentMessage[];
 }
 
+/** One background job as listed by `get_jobs` (running first, then recent). */
+export interface RpcAsyncJobItem {
+	id: string;
+	type: "bash" | "task" | "eval";
+	status: "running" | "completed" | "failed" | "cancelled";
+	label: string;
+	/** What the model said the call is for; listings lead with it ahead of the command. */
+	intent?: string;
+	/** One line on what a long command does and when it ends, while widgets are on. */
+	caption?: string;
+	/** Full command line of a job that runs a process; `label` is cut to 120 characters. */
+	command?: string;
+	/** Epoch ms when the job started. */
+	startTime: number;
+	/** Epoch ms when the job settled (the GUI contract's name for `AsyncJob.endTime`). */
+	endedAt?: number;
+	/** Subagent a task job runs. */
+	agentId?: string;
+	/** Subagent that owns the job; absent for the viewing agent's own jobs. */
+	ownerId?: string;
+}
+
+/** One `get_jobs` tree row: a job (a task job also heads its subagent), or a header for a subagent with no listed task job. */
+export interface RpcJobTreeRow {
+	/** 0 for the viewing agent's own jobs; one more per subagent level. */
+	depth: number;
+	job?: RpcAsyncJobItem;
+	/** Registry id of the subagent this row heads. */
+	agentId?: string;
+}
+
+/** `get_jobs` result: running jobs first, then recent (TUI `/jobs` ordering). */
+export interface RpcJobsResult {
+	jobs: RpcAsyncJobItem[];
+	/** This agent's and its subagents' jobs nested as the TUI `/jobs` tree shows them. */
+	tree?: RpcJobTreeRow[];
+}
+
 // ============================================================================
 // RPC Responses (stdout)
 // ============================================================================
@@ -668,6 +720,11 @@ export type RpcResponse =
 	// Messages
 	| { id?: string; type: "response"; command: "get_messages"; success: true; data: { messages: AgentMessage[] } }
 	| { id?: string; type: "response"; command: "get_messages_page"; success: true; data: RpcMessagesPage }
+
+	// Session replay
+	| { id?: string; type: "response"; command: "get_transcript"; success: true; data: { messages: AgentMessage[] } }
+	| { id?: string; type: "response"; command: "get_transcript_page"; success: true; data: RpcMessagesPage }
+	| { id?: string; type: "response"; command: "get_jobs"; success: true; data: RpcJobsResult }
 
 	// Login
 	| {

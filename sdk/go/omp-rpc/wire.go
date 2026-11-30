@@ -3290,6 +3290,137 @@ func (v *MessagesPage) decodeFrom(raw map[string]json.RawMessage) error {
 	return nil
 }
 
+type AsyncJobItem struct {
+	ID        string             `json:"id"`
+	Type      AsyncJobItemType   `json:"type"`
+	Status    AsyncJobItemStatus `json:"status"`
+	Label     string             `json:"label"`
+	StartTime float64            `json:"startTime"`
+	// What the model said the call is for; listings lead with it.
+	Intent *string `json:"intent,omitempty"`
+	// One line on what a long command does and when it ends.
+	Caption *string `json:"caption,omitempty"`
+	// Full command line of a job that runs a process.
+	Command *string `json:"command,omitempty"`
+	// Epoch ms when the job settled (`AsyncJob.endTime`).
+	EndedAt *float64 `json:"endedAt,omitempty"`
+	AgentID *string  `json:"agentId,omitempty"`
+	OwnerID *string  `json:"ownerId,omitempty"`
+}
+
+func (v *AsyncJobItem) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "AsyncJobItem", v.decodeFrom)
+}
+
+func (v *AsyncJobItem) decodeFrom(raw map[string]json.RawMessage) error {
+	var out AsyncJobItem
+	d := fieldDecoder{raw: raw, owner: "AsyncJobItem"}
+	d.required("id", &out.ID)
+	d.required("type", &out.Type)
+	d.required("status", &out.Status)
+	d.required("label", &out.Label)
+	d.required("startTime", &out.StartTime)
+	d.optional("intent", &out.Intent)
+	d.optional("caption", &out.Caption)
+	d.optional("command", &out.Command)
+	d.optional("endedAt", &out.EndedAt)
+	d.optional("agentId", &out.AgentID)
+	d.optional("ownerId", &out.OwnerID)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type AsyncJobItemType string
+
+const (
+	AsyncJobItemTypeBash AsyncJobItemType = "bash"
+	AsyncJobItemTypeTask AsyncJobItemType = "task"
+	AsyncJobItemTypeEval AsyncJobItemType = "eval"
+)
+
+func (v *AsyncJobItemType) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "AsyncJobItemType")
+	if err != nil {
+		return err
+	}
+	switch value := AsyncJobItemType(s); value {
+	case AsyncJobItemTypeBash, AsyncJobItemTypeTask, AsyncJobItemTypeEval:
+		*v = value
+		return nil
+	}
+	return unknownValue("AsyncJobItemType", s)
+}
+
+type AsyncJobItemStatus string
+
+const (
+	AsyncJobItemStatusRunning   AsyncJobItemStatus = "running"
+	AsyncJobItemStatusCompleted AsyncJobItemStatus = "completed"
+	AsyncJobItemStatusFailed    AsyncJobItemStatus = "failed"
+	AsyncJobItemStatusCancelled AsyncJobItemStatus = "cancelled"
+)
+
+func (v *AsyncJobItemStatus) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "AsyncJobItemStatus")
+	if err != nil {
+		return err
+	}
+	switch value := AsyncJobItemStatus(s); value {
+	case AsyncJobItemStatusRunning, AsyncJobItemStatusCompleted, AsyncJobItemStatusFailed, AsyncJobItemStatusCancelled:
+		*v = value
+		return nil
+	}
+	return unknownValue("AsyncJobItemStatus", s)
+}
+
+type JobTreeRow struct {
+	Depth   int64         `json:"depth"`
+	Job     *AsyncJobItem `json:"job,omitempty"`
+	AgentID *string       `json:"agentId,omitempty"`
+}
+
+func (v *JobTreeRow) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "JobTreeRow", v.decodeFrom)
+}
+
+func (v *JobTreeRow) decodeFrom(raw map[string]json.RawMessage) error {
+	var out JobTreeRow
+	d := fieldDecoder{raw: raw, owner: "JobTreeRow"}
+	d.required("depth", &out.Depth)
+	d.optional("job", &out.Job)
+	d.optional("agentId", &out.AgentID)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+// Background jobs of a session and its subagents, running first then recent.
+type JobsResult struct {
+	Jobs []AsyncJobItem `json:"jobs"`
+	Tree []JobTreeRow   `json:"tree,omitempty"`
+}
+
+func (v *JobsResult) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "JobsResult", v.decodeFrom)
+}
+
+func (v *JobsResult) decodeFrom(raw map[string]json.RawMessage) error {
+	var out JobsResult
+	d := fieldDecoder{raw: raw, owner: "JobsResult"}
+	d.required("jobs", &out.Jobs)
+	d.optional("tree", &out.Tree)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
 type SlashCommandInput struct {
 	Hint *string `json:"hint,omitempty"`
 }
@@ -7970,6 +8101,25 @@ func (v *GetMessagesResult) decodeFrom(raw map[string]json.RawMessage) error {
 	return nil
 }
 
+type GetTranscriptResult struct {
+	Messages []AgentMessage `json:"messages"`
+}
+
+func (v *GetTranscriptResult) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "GetTranscriptResult", v.decodeFrom)
+}
+
+func (v *GetTranscriptResult) decodeFrom(raw map[string]json.RawMessage) error {
+	var out GetTranscriptResult
+	d := fieldDecoder{raw: raw, owner: "GetTranscriptResult"}
+	d.required("messages", &out.Messages)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
 type GetLoginProvidersResult struct {
 	Providers []LoginProvider `json:"providers"`
 }
@@ -8841,6 +8991,41 @@ type GetMessagesPageCommand struct {
 func (c Commands) GetMessagesPage(ctx context.Context, p GetMessagesPageCommand) (MessagesPage, error) {
 	var out MessagesPage
 	err := c.call(ctx, "get_messages_page", p, 0, &out)
+	return out, err
+}
+
+// GetTranscriptCommand holds the parameters of "get_transcript".
+type GetTranscriptCommand struct {
+	SessionID                *string `json:"sessionId,omitempty"`
+	CollapseCompactedHistory *bool   `json:"collapseCompactedHistory,omitempty"`
+}
+
+// GetTranscript sends "get_transcript": Full display transcript of a session (default: the attached session); not the LLM context window.
+func (c Commands) GetTranscript(ctx context.Context, p GetTranscriptCommand) ([]AgentMessage, error) {
+	var out GetTranscriptResult
+	err := c.call(ctx, "get_transcript", p, 0, &out)
+	return out.Messages, err
+}
+
+// GetTranscriptPageCommand holds the parameters of "get_transcript_page".
+type GetTranscriptPageCommand struct {
+	SessionID                *string `json:"sessionId,omitempty"`
+	CollapseCompactedHistory *bool   `json:"collapseCompactedHistory,omitempty"`
+	Cursor                   *string `json:"cursor,omitempty"`
+	Limit                    *int64  `json:"limit,omitempty"`
+}
+
+// GetTranscriptPage sends "get_transcript_page": One stable, byte-bounded page of a session's display transcript.
+func (c Commands) GetTranscriptPage(ctx context.Context, p GetTranscriptPageCommand) (MessagesPage, error) {
+	var out MessagesPage
+	err := c.call(ctx, "get_transcript_page", p, 0, &out)
+	return out, err
+}
+
+// GetJobs sends "get_jobs": Background jobs of this session and its subagents, nested as the TUI /jobs tree shows them.
+func (c Commands) GetJobs(ctx context.Context) (JobsResult, error) {
+	var out JobsResult
+	err := c.call(ctx, "get_jobs", nil, 0, &out)
 	return out, err
 }
 

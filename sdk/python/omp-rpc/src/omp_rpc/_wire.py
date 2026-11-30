@@ -938,6 +938,39 @@ class MessagesPage:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class AsyncJobItem:
+    id: str
+    type: Literal["bash", "task", "eval"]
+    status: Literal["running", "completed", "failed", "cancelled"]
+    label: str
+    start_time: float
+    intent: str | None = None
+    """What the model said the call is for; listings lead with it."""
+    caption: str | None = None
+    """One line on what a long command does and when it ends."""
+    command: str | None = None
+    """Full command line of a job that runs a process."""
+    ended_at: float | None = None
+    """Epoch ms when the job settled (`AsyncJob.endTime`)."""
+    agent_id: str | None = None
+    owner_id: str | None = None
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class JobTreeRow:
+    depth: int
+    job: AsyncJobItem | None = None
+    agent_id: str | None = None
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class JobsResult:
+    """Background jobs of a session and its subagents, running first then recent."""
+    jobs: tuple[AsyncJobItem, ...]
+    tree: tuple[JobTreeRow, ...] | None = None
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class SlashCommandInput:
     hint: str | None = None
 
@@ -2446,6 +2479,40 @@ def parse_messages_page(value: object, path: str = "MessagesPage") -> MessagesPa
         messages=required(payload, "messages", array(parse_agent_message), path),
         total_messages=required(payload, "totalMessages", decode_int, path),
         next_cursor=optional(payload, "nextCursor", decode_str, path),
+    )
+
+
+def parse_async_job_item(value: object, path: str = "AsyncJobItem") -> AsyncJobItem:
+    payload = expect_object(value, path)
+    return AsyncJobItem(
+        id=required(payload, "id", decode_str, path),
+        type=required(payload, "type", cast('Decoder[Literal["bash", "task", "eval"]]', literal(frozenset({"bash", "task", "eval"}))), path),
+        status=required(payload, "status", cast('Decoder[Literal["running", "completed", "failed", "cancelled"]]', literal(frozenset({"running", "completed", "failed", "cancelled"}))), path),
+        label=required(payload, "label", decode_str, path),
+        start_time=required(payload, "startTime", decode_float, path),
+        intent=optional(payload, "intent", decode_str, path),
+        caption=optional(payload, "caption", decode_str, path),
+        command=optional(payload, "command", decode_str, path),
+        ended_at=optional(payload, "endedAt", decode_float, path),
+        agent_id=optional(payload, "agentId", decode_str, path),
+        owner_id=optional(payload, "ownerId", decode_str, path),
+    )
+
+
+def parse_job_tree_row(value: object, path: str = "JobTreeRow") -> JobTreeRow:
+    payload = expect_object(value, path)
+    return JobTreeRow(
+        depth=required(payload, "depth", decode_int, path),
+        job=optional(payload, "job", parse_async_job_item, path),
+        agent_id=optional(payload, "agentId", decode_str, path),
+    )
+
+
+def parse_jobs_result(value: object, path: str = "JobsResult") -> JobsResult:
+    payload = expect_object(value, path)
+    return JobsResult(
+        jobs=required(payload, "jobs", array(parse_async_job_item), path),
+        tree=optional(payload, "tree", array(parse_job_tree_row), path),
     )
 
 
@@ -3987,6 +4054,33 @@ class WireClient:
             params["limit"] = limit
         return parse_messages_page(self._command("get_messages_page", params), "get_messages_page")
 
+    def get_transcript(self, *, session_id: str | None = None, collapse_compacted_history: bool | None = None) -> tuple[AgentMessage, ...]:
+        """Full display transcript of a session (default: the attached session); not the LLM context window."""
+        params: dict[str, object] = {}
+        if session_id is not None:
+            params["sessionId"] = session_id
+        if collapse_compacted_history is not None:
+            params["collapseCompactedHistory"] = collapse_compacted_history
+        return required(expect_object(self._command("get_transcript", params), "get_transcript"), "messages", array(parse_agent_message), "get_transcript")
+
+    def get_transcript_page(self, *, session_id: str | None = None, collapse_compacted_history: bool | None = None, cursor: str | None = None, limit: int | None = None) -> MessagesPage:
+        """One stable, byte-bounded page of a session's display transcript."""
+        params: dict[str, object] = {}
+        if session_id is not None:
+            params["sessionId"] = session_id
+        if collapse_compacted_history is not None:
+            params["collapseCompactedHistory"] = collapse_compacted_history
+        if cursor is not None:
+            params["cursor"] = cursor
+        if limit is not None:
+            params["limit"] = limit
+        return parse_messages_page(self._command("get_transcript_page", params), "get_transcript_page")
+
+    def get_jobs(self) -> JobsResult:
+        """Background jobs of this session and its subagents, nested as the TUI /jobs tree shows them."""
+        params: dict[str, object] = {}
+        return parse_jobs_result(self._command("get_jobs", params), "get_jobs")
+
     def get_login_providers(self) -> tuple[LoginProvider, ...]:
         """List OAuth providers and their authentication status."""
         params: dict[str, object] = {}
@@ -4298,6 +4392,7 @@ __all__ = [
     "AssistantToolCallDeltaEvent",
     "AssistantToolCallEndEvent",
     "AssistantToolCallStartEvent",
+    "AsyncJobItem",
     "Attribution",
     "AutoCompactionAction",
     "AutoCompactionEndEvent",
@@ -4364,6 +4459,8 @@ __all__ = [
     "InputUiRequest",
     "InterruptMode",
     "IrcMessageEvent",
+    "JobTreeRow",
+    "JobsResult",
     "LineRange",
     "LiveConnectResult",
     "LiveEndEvent",
@@ -4510,6 +4607,7 @@ __all__ = [
     "parse_assistant_tool_call_delta_event",
     "parse_assistant_tool_call_end_event",
     "parse_assistant_tool_call_start_event",
+    "parse_async_job_item",
     "parse_auto_compaction_end_event",
     "parse_auto_compaction_start_event",
     "parse_auto_retry_end_event",
@@ -4562,6 +4660,8 @@ __all__ = [
     "parse_image_content",
     "parse_input_ui_request",
     "parse_irc_message_event",
+    "parse_job_tree_row",
+    "parse_jobs_result",
     "parse_line_range",
     "parse_live_connect_result",
     "parse_live_end_event",
