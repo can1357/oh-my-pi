@@ -20,7 +20,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { isPromise } from "node:util/types";
-import { getLogsDir, localDay } from "./dirs";
+import { consumeDirWarnings, getLogsDir, localDay } from "./dirs";
 import { RotatingFileSink } from "./logger/rotating-file";
 import { isPidAlive } from "./pid";
 import { sanitizeText } from "./sanitize-text";
@@ -526,6 +526,30 @@ function getLocalTransports(): LocalTransports {
 }
 
 /**
+ * Emit directory-resolution warnings recorded since the last drain (e.g. a
+ * deprecated legacy path shadowing its XDG successor) as warn records, so
+ * they surface in the log instead of on stderr — resolving paths stays
+ * safe while the TUI owns the terminal. Re-entrant: the queue is drained
+ * before emitting, so warnings recorded while writing (e.g. resolving the
+ * log dir for the first transport build) terminate after one nesting level.
+ */
+function drainDirWarnings(): void {
+	let pending: string[];
+	try {
+		pending = consumeDirWarnings();
+	} catch {
+		return;
+	}
+	for (const message of pending) {
+		try {
+			// Public warn: honors the log forwarder (worker threads) and the
+			// sink dispatch, exactly as if the warning had been logged.
+			warn(message);
+		} catch {}
+	}
+}
+
+/**
  * Write one record to the local transports. A `foreignTimestamp` marks a record
  * another thread logged ({@link emitForeign}): it keeps that time and gets no
  * {@link withContext} fields of this call stack, while the file still rotates by
@@ -538,6 +562,7 @@ function emitLocally(
 	foreignTimestamp?: Date,
 ): void {
 	const transports = getLocalTransports();
+	drainDirWarnings();
 	const rank = LOG_LEVEL_RANK[level];
 	if (rank > transports.levelRank || (!transports.file && !transports.console)) return;
 	const now = new Date();

@@ -2,12 +2,22 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { ipcEndpoint } from "@oh-my-pi/pi-natives";
-import { getDaemonDir, hasFsCode, isEacces, isEisdir, isEnoent } from "@oh-my-pi/pi-utils";
+import { getDaemonDir, getDaemonStateDir, hasFsCode, isEacces, isEisdir, isEnoent } from "@oh-my-pi/pi-utils";
 import { DAEMON_DIR_ENV, DAEMON_TCP_ENV } from "./protocol";
 
-/** Runtime directory of the daemon: `OMP_DAEMON_DIR`, else the profile-independent `run/daemon`. */
+/** Runtime directory of the daemon: `OMP_DAEMON_DIR`, else the profile-independent `run/daemon`. Holds the socket, lock and streams — never durable state. */
 export function daemonDir(): string {
 	return process.env[DAEMON_DIR_ENV] || getDaemonDir();
+}
+
+/**
+ * Durable state directory of the daemon: `OMP_DAEMON_DIR`, else the
+ * profile-independent state home (sqlite store, token, unit logs, module
+ * state). Split from {@link daemonDir} so a runtime tmpfs wipe cannot take
+ * registered units with it.
+ */
+export function daemonStateDir(): string {
+	return process.env[DAEMON_DIR_ENV] || getDaemonStateDir();
 }
 
 /** Unix socket or Windows named pipe the daemon listens on. */
@@ -17,12 +27,12 @@ export function daemonEndpoint(): string {
 
 /** The daemon's sqlite store. */
 export function daemonDbPath(): string {
-	return path.join(daemonDir(), "daemon.db");
+	return path.join(daemonStateDir(), "daemon.db");
 }
 
 /** Shared secret required in every hello (mode 0600). */
 export function daemonTokenPath(): string {
-	return path.join(daemonDir(), "token");
+	return path.join(daemonStateDir(), "token");
 }
 
 /** Single-instance lock held for the daemon's whole lifetime. */
@@ -36,17 +46,17 @@ export function daemonLockPath(): string {
  * still alive steps aside so the successor image can take the lock back.
  */
 export function daemonHandoverPath(): string {
-	return path.join(daemonDir(), "handover.json");
+	return path.join(daemonStateDir(), "handover.json");
 }
 
 /** Output logs of one unit. */
 export function unitLogDir(id: string): string {
-	return path.join(daemonDir(), "units", id);
+	return path.join(daemonStateDir(), "units", id);
 }
 
 /** Private state directory of one module kind. */
 export function moduleStateDir(kind: string): string {
-	return path.join(daemonDir(), "modules", kind);
+	return path.join(daemonStateDir(), "modules", kind);
 }
 
 /** Loopback TCP address from `OMP_DAEMON_TCP=host:port`; undefined when unset. Throws when malformed. */

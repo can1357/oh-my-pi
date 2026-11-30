@@ -99,7 +99,7 @@ describe("collab test home isolation", () => {
 			// Discovery follows the shared run root (XDG-pinned into the temp home
 			// by the relay helper), never a hard-coded config-root path.
 			expect(runtimeDir).toBe(path.join(getRunDir(), "collab-hosts"));
-			expect(pathIsWithin(realConfigDir(), runtimeDir, { throughMissing: true })).toBe(false);
+			expect(pathIsWithin(realConfigDir, runtimeDir, { throughMissing: true })).toBe(false);
 			const hosts = await listCollabHosts();
 			expect(hosts.map(entry => entry.instanceId)).toContain(host.instanceId);
 		} finally {

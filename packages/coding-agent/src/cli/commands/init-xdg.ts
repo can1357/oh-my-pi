@@ -1,7 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { getLogsDir, getRunDir } from "@oh-my-pi/pi-utils";
+import { getDaemonStateDir, getLogsDir, getRunDir } from "@oh-my-pi/pi-utils";
 
 const APP_NAME = "omp";
 
@@ -17,12 +17,15 @@ export async function initXdg(): Promise<void> {
 
 	// Create exactly what the runtime resolvers select — including the
 	// OMP_*/legacy/XDG-fallback branches — so initialization matches runtime.
+	// (Creating the state dir is resolution-neutral: it only takes effect
+	// once a daemon store is written there.)
 	const dirs = [
 		path.join(dataHome, APP_NAME),
 		path.join(stateHome, APP_NAME),
 		path.join(cacheHome, APP_NAME),
 		getRunDir(),
 		getLogsDir(),
+		getDaemonStateDir(),
 	];
 
 	for (const dir of new Set(dirs)) {
@@ -31,8 +34,9 @@ export async function initXdg(): Promise<void> {
 	}
 
 	console.log("\nXDG directories initialized.");
-	console.log("Logs resolve to $XDG_STATE_HOME/omp/logs; run state (daemon sockets,");
-	console.log("session leases) resolves to $XDG_RUNTIME_DIR/omp when that is set");
+	console.log("Logs resolve to $XDG_STATE_HOME/omp/logs (per-profile for named profiles);");
+	console.log("durable daemon state (store, token, unit logs) to $XDG_STATE_HOME/omp/daemon;");
+	console.log("run state (daemon socket, session leases) resolves to $XDG_RUNTIME_DIR/omp when that is set");
 	console.log("(else $TMPDIR/omp on macOS, else $XDG_STATE_HOME/omp/run).");
 	console.log("OMP_LOGS_DIR and OMP_RUN_DIR override both locations outright.");
 	console.log("Pre-existing <config-root>/logs and <config-root>/run keep working");

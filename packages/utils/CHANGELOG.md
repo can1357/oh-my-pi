@@ -14,6 +14,7 @@
 
 - Added `initializeSqliteSchema(db, apply)` for repeatable SQLite schema initialization. It acquires a write lock only when the schema needs to change ([#17968](https://github.com/can1357/oh-my-pi/pull/17968) by [@sjawhar](https://github.com/sjawhar)).
 - Added `OMP_LOGS_DIR` and `OMP_RUN_DIR` overrides and `getRunDir()`. Logs and run state (daemon sockets, session leases) now resolve to XDG-compliant locations with spec defaults on Linux/macOS instead of requiring pre-created `$XDG_*_HOME/omp` roots. Pre-existing `<config-root>/logs` and `<config-root>/run` keep working (deprecated) with a one-time warning naming both paths, and the uninstaller `--purge` removes the union of all locations. Native crash reports follow the same logs precedence. Relative `XDG_*_HOME` values are ignored per the spec, and collab host discovery follows the shared run root.
+- Durable daemon state (sqlite store, token, unit logs, module state) now lives under `$XDG_STATE_HOME/omp/daemon` (existing stores are picked up in place; pre-split installs keep their layout) instead of alongside the socket on the runtime tmpfs, so logout, reboot, or OS pruning no longer wipes registered units. `--purge` removes only omp-owned contents inside `OMP_LOGS_DIR`/`OMP_RUN_DIR` overrides, never those directories themselves. The run root resolves once per process; named-profile logs keep their profile scope; a custom `PI_CODING_AGENT_DIR` keeps logs under the config root; and legacy-path warnings are logged instead of printed to stderr.
 
 ### Fixed
 
