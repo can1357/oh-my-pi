@@ -41,6 +41,20 @@ describe("cell syntax error position", () => {
 				" ".repeat(10) +
 				"^",
 		],
+		[
+			"a backtick inside a regular expression after return",
+			"function f() { return /`/; }\nconst b = ;",
+			"Unexpected token (line 2, column 11)\n1 | function f() { return /`/; }\n2 | const b = ;\n  | " +
+				" ".repeat(10) +
+				"^",
+		],
+		[
+			"a template literal followed by the as operator",
+			"const a = `x`as const;\nconst b = ;",
+			"Unexpected token (line 2, column 11)\n1 | const a = `x`as const;\n2 | const b = ;\n  | " +
+				" ".repeat(10) +
+				"^",
+		],
 		["an error Babel recovers from", "break;", "Unsyntactic break. (line 1, column 1)\n1 | break;\n  | ^"],
 		// `汉` takes two terminal columns, so the caret pad is "const " (6) + 2 + " = " (3) = 11 spaces.
 		[
