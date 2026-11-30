@@ -5,7 +5,7 @@
  * `behavior.ts`, `resolve.ts`) exposes to consumers.
  */
 import type { Effort } from "../effort";
-import type { Api, KindApiKind, ThinkingControlMode, TokenCost } from "../types";
+import type { Api, KindApiKind, ModelTokenizer, ThinkingControlMode, TokenCost } from "../types";
 import type { RevisionOp } from "./revision";
 
 /** Class-membership matcher kinds, most to least specific. */
@@ -339,6 +339,8 @@ export interface CompiledRetryResetTimezone {
 
 /** Compiled runtime behavior vocabulary (`runtime/behavior.kdl`). */
 export interface CompiledBehavior {
+	/** Upstream raw-text tokenizer assignments by exact, lowercased bare wire ID. */
+	modelTokenizers: Record<string, ModelTokenizer>;
 	openaiResponsesHeuristic?: CompiledResponsesHeuristic;
 	modelOperations: CompiledModelOperations[];
 	cursorEffort?: CompiledCursorEffort;
