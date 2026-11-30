@@ -4459,14 +4459,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		};
 		// One omp process asks the model for a hint; the others wait on the daemon and read its answer.
 		const hintLock = (job: string) => daemonMutex("routing-hints").lock(job);
-		const skillDescriptions = new SkillDescriptionCatalog({
-			store: ownedSkillDescriptionStore,
-			// Held until AgentSession exists: before then the root cost gate does not, so a request
-			// sent from the startup prompt render could go out ungated (see `startCompression` below).
-			deferCompression: true,
-			compress: createSkillDescriptionCompressor(modelRegistry, settings, hintCompressorOptions),
-			lock: hintLock,
-		});
+		const skillDescriptions = new SkillDescriptionCatalog();
 		mcpNamespaces = new MCPEvalNamespaceCatalog({
 			store: ownedSkillDescriptionStore,
 			deferCompression: true,
@@ -5754,7 +5747,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		if (ownedSkillDescriptionStore) {
 			// Let in-flight compressions land before releasing the file.
 			session.addDisposer(
-				() => void skillDescriptions.waitForPending().finally(() => ownedSkillDescriptionStore.close()),
+				() =>
+					void (mcpNamespaces?.waitForPending() ?? Promise.resolve()).finally(() =>
+						ownedSkillDescriptionStore.close(),
+					),
 			);
 		}
 		// A caller-supplied store belongs to the caller (the CLI keeps it in sync itself).
