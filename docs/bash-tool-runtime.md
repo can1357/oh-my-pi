@@ -37,7 +37,7 @@ There are no structured `head` or `tail` parameters. Command text is never rewri
 
 ### Approval policy
 
-The bash tool has the `exec` approval tier. `bash.patterns` rules can explicitly `allow`, `deny`, or `prompt`. By default, allow rules must match the entire command and cannot approve shell-control syntax. The opt-in `bash.allowCompoundCommands: true` additionally recognizes only flat chains of two or more literal commands separated by unquoted `&&`. It resolves the ordered rules independently against each original raw segment, with the first matching rule winning for that segment.
+The bash tool has the `exec` approval tier. `bash.patterns` rules can explicitly `allow`, `deny`, or `prompt`. By default, allow rules must match the entire command and cannot approve shell-control syntax, except a single leading literal `cd <path> &&` (never `;`) into the workspace, a session-created linked git worktree, a session-trusted directory, or an operator `path`-scoped rule. The opt-in `bash.allowCompoundCommands: true` additionally recognizes only flat chains of two or more literal commands separated by unquoted `&&`. It resolves the ordered rules independently against each original raw segment, with the first matching rule winning for that segment.
 
 For `allow` rules, leading `NAME=value` assignments are stripped only when `NAME` exactly matches an entry in `bash.allowedEnvVars` or the rule's `env` list; `deny` and `prompt` rules check tokenized segments both with and without leading assignments.
 

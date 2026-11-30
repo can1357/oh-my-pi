@@ -630,28 +630,32 @@ pub struct ShellRunResult {
 	/// original buffer + telemetry so the session layer can persist it as
 	/// a spill and splice the spill's URL into the minimized text shown to
 	/// the agent. `None` when nothing was rewritten.
-	pub minimized:   Option<MinimizerResult>,
+	pub minimized:         Option<MinimizerResult>,
 	/// Shell working directory after command completion.
-	pub working_dir: Option<String>,
+	pub working_dir:       Option<String>,
 	/// The command ended in another directory than it started in (a `cd` in
 	/// it); a later run that passes `cwd` starts there instead.
-	pub moved_cwd:   bool,
+	pub moved_cwd:         bool,
 	/// The command ended with `errexit` (`set -e`) on; the next run starts
 	/// with it off.
-	pub errexit:     bool,
+	pub errexit:           bool,
+	/// Worktree paths created by `git worktree add` during the command.
+	pub created_worktrees: Option<Vec<String>>,
 }
 
 impl From<CoreShellRunResult> for ShellRunResult {
 	fn from(value: CoreShellRunResult) -> Self {
 		Self {
-			exit_code:   value.exit_code,
-			cancelled:   value.cancelled,
-			timed_out:   value.timed_out,
-			exited:      value.exited,
-			minimized:   value.minimized.map(Into::into),
-			working_dir: value.working_dir,
-			moved_cwd:   value.moved_cwd,
-			errexit:     value.errexit,
+			exit_code:         value.exit_code,
+			cancelled:         value.cancelled,
+			timed_out:         value.timed_out,
+			exited:            value.exited,
+			minimized:         value.minimized.map(Into::into),
+			working_dir:       value.working_dir,
+			moved_cwd:         value.moved_cwd,
+			errexit:           value.errexit,
+			created_worktrees: (!value.created_worktrees.is_empty())
+				.then_some(value.created_worktrees),
 		}
 	}
 }
@@ -1134,14 +1138,15 @@ mod tests {
 			.expect("pump should be connected");
 		drop(tx);
 		let result = Ok(ShellRunResult {
-			exit_code:   Some(0),
-			cancelled:   false,
-			timed_out:   false,
-			exited:      false,
-			minimized:   None,
-			working_dir: None,
-			moved_cwd:   false,
-			errexit:     false,
+			exit_code:         Some(0),
+			cancelled:         false,
+			timed_out:         false,
+			exited:            false,
+			minimized:         None,
+			working_dir:       None,
+			moved_cwd:         false,
+			errexit:           false,
+			created_worktrees: None,
 		});
 
 		time::timeout(
@@ -1173,14 +1178,15 @@ mod tests {
 		));
 		drop(tx);
 		let result = Ok(ShellRunResult {
-			exit_code:   None,
-			cancelled:   false,
-			timed_out:   true,
-			exited:      false,
-			minimized:   None,
-			working_dir: None,
-			moved_cwd:   false,
-			errexit:     false,
+			exit_code:         None,
+			cancelled:         false,
+			timed_out:         true,
+			exited:            false,
+			minimized:         None,
+			working_dir:       None,
+			moved_cwd:         false,
+			errexit:           false,
+			created_worktrees: None,
 		});
 		let started = time::Instant::now();
 		time::timeout(

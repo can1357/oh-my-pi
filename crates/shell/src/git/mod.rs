@@ -130,7 +130,7 @@ impl GitLayers {
 		}
 	}
 
-	/// Whether any layer is on (otherwise `git` is the plain binary).
+	/// Whether any layer is on.
 	pub const fn any(self) -> bool {
 		self.smart_worktree || self.guard
 	}
@@ -539,6 +539,11 @@ pub struct Report {
 }
 
 impl Created {
+	/// Path of the newly created worktree.
+	pub fn path(&self) -> &Path {
+		&self.path
+	}
+
 	/// What `git worktree add` prints (nothing under `-q`). The shell prints
 	/// it, then runs [`Created::hook_args`].
 	pub fn report(&self) -> Report {
@@ -581,6 +586,83 @@ impl Created {
 			"1".to_owned(),
 		])
 	}
+}
+
+/// Target worktree path from a `git [global-opts] worktree add [opts] <path>`
+/// call.
+///
+/// Resolves relative paths against `cwd` (after any leading `-C <dir>`).
+pub fn parse_worktree_add_target(cwd: &Path, args: &[String]) -> Option<PathBuf> {
+	if !args.iter().any(|arg| arg == "worktree") {
+		return None;
+	}
+	let (base, mut rest) = scan_git_global_dirs(cwd, args)?;
+	if rest.first().map(String::as_str) != Some("worktree")
+		|| rest.get(1).map(String::as_str) != Some("add")
+	{
+		return None;
+	}
+	rest = &rest[2..];
+	let mut i = 0;
+	let mut end_of_opts = false;
+	while i < rest.len() {
+		let arg = rest[i].as_str();
+		if end_of_opts || !arg.starts_with('-') || arg == "-" {
+			return Some(base.join(arg));
+		}
+		if arg == "--" || arg == "--end-of-options" {
+			end_of_opts = true;
+			i += 1;
+		} else if let Some(long) = arg.strip_prefix("--") {
+			let (name, inline) = long.split_once('=').unwrap_or((long, ""));
+			let takes_next = !arg.contains('=')
+				&& inline.is_empty()
+				&& long_option(&LONG_OPTIONS, name) == Some(("reason", false));
+			i += if takes_next { 2 } else { 1 };
+		} else if arg == "-b" || arg == "-B" {
+			i += 2;
+		} else if let Some(pos) = arg.as_bytes()[1..]
+			.iter()
+			.position(|&b| b == b'b' || b == b'B')
+		{
+			i += if pos + 2 == arg.len() { 2 } else { 1 };
+		} else {
+			i += 1;
+		}
+	}
+	None
+}
+
+fn scan_git_global_dirs<'a>(cwd: &Path, args: &'a [String]) -> Option<(PathBuf, &'a [String])> {
+	let mut base = cwd.to_path_buf();
+	let mut i = 0;
+	while i < args.len() {
+		let arg = args[i].as_str();
+		if arg == "--" {
+			i += 1;
+			break;
+		}
+		if !arg.starts_with('-') {
+			break;
+		}
+		match arg {
+			"-C" => {
+				base = base.join(args.get(i + 1)?);
+				i += 2;
+			},
+			"-c" | "--git-dir" | "--work-tree" | "--namespace" | "--super-prefix" | "--config-env"
+			| "--attr-source" => {
+				i += 2;
+			},
+			_ => {
+				if let Some(dir) = arg.strip_prefix("-C") {
+					base = base.join(dir);
+				}
+				i += 1;
+			},
+		}
+	}
+	Some((base, &args[i..]))
 }
 
 /// Whether git creates a branch from `start` without upstream tracking,
@@ -972,5 +1054,93 @@ mod tests {
 		let (code, output) = run(&repo, "git worktree add ../again main").await;
 		assert_eq!(code, Some(128));
 		assert!(output.contains("fatal: 'main' is already used by worktree"), "{output}");
+	}
+
+	#[test]
+	fn parses_worktree_add_targets_across_git_option_forms() {
+		let cwd = Path::new("/repo");
+		let target = |line: &str| {
+			let args: Vec<String> = line.split(' ').map(str::to_owned).collect();
+			parse_worktree_add_target(cwd, &args)
+		};
+		assert_eq!(target("status"), None);
+		assert_eq!(target("worktree list"), None);
+		assert_eq!(target("worktree add"), None);
+		assert_eq!(target("worktree add ../wt"), Some(PathBuf::from("/repo/../wt")));
+		assert_eq!(
+			target("-C sub --no-pager --exec-path worktree add -qfbfeat ../wt main"),
+			Some(PathBuf::from("/repo/sub/../wt"))
+		);
+		assert_eq!(
+			target("-Csub --attr-source HEAD worktree add -B feat --reas why ../wt"),
+			Some(PathBuf::from("/repo/sub/../wt"))
+		);
+		assert_eq!(
+			target("worktree add --reason=busy --end-of-options -dash-wt"),
+			Some(PathBuf::from("/repo/-dash-wt"))
+		);
+		assert_eq!(target("worktree add -- -dash-wt"), Some(PathBuf::from("/repo/-dash-wt")));
+	}
+
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn created_worktrees_report_smart_git_and_isolate_background_runs() {
+		use std::os::unix::ffi::OsStrExt as _;
+
+		use bstr::BString;
+
+		use crate::session::{RunOptions, RunStdio, Session, SessionConfig};
+
+		let (_temp, repo) = fixture();
+		let mut env: Vec<(BString, BString)> = std::env::vars_os()
+			.filter(|(name, _)| {
+				!["PI_SMART_GIT", "PI_GIT_GUARD", "PI_GIT_GUARD_OVNFS"]
+					.contains(&name.to_str().unwrap_or(""))
+			})
+			.map(|(k, v)| (BString::from(k.as_bytes()), BString::from(v.as_bytes())))
+			.collect();
+		env.push(("PI_SMART_GIT".into(), "1".into()));
+		let mut session = Session::new(SessionConfig {
+			env,
+			cwd: BString::from(repo.as_os_str().as_bytes()),
+			fs: Box::new(crate::sys::StdFs::default()),
+			vfs: None,
+			runtime: tokio::runtime::Handle::current(),
+			output_decoding: None,
+			extras: None,
+		})
+		.expect("session");
+		let run_cmd = async |session: &mut Session, cmd: &str| {
+			let stdio = RunStdio {
+				stdin:  Some(std::fs::File::open("/dev/null").expect("/dev/null")),
+				stdout: None,
+				stderr: None,
+			};
+			session
+				.run_with(
+					RunOptions::new(format!("unset -v \"${{!GIT_CONFIG@}}\"; {cmd}")),
+					stdio,
+					tokio_util::sync::CancellationToken::new(),
+				)
+				.await
+				.expect("run")
+		};
+		let smart = run_cmd(&mut session, "git worktree add ../smart-wt").await;
+		assert_eq!(smart.status, 0);
+		assert_eq!(smart.created_worktrees, vec![
+			repo
+				.parent()
+				.expect("parent")
+				.join("smart-wt")
+				.to_string_lossy()
+				.into_owned()
+		]);
+
+		// Background worktree creation from a prior run must not leak into the
+		// next foreground command.
+		let _bg = run_cmd(&mut session, "{ /bin/sleep 0.05; git worktree add ../bg-wt; } &").await;
+		let fg = run_cmd(&mut session, "/bin/sleep 0.15; git status >/dev/null").await;
+		assert_eq!(fg.status, 0);
+		assert!(fg.created_worktrees.is_empty(), "{:?}", fg.created_worktrees);
 	}
 }

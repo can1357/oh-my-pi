@@ -21,6 +21,7 @@ import {
 	resolveApproval,
 	resolveApprovalFromContext,
 	sessionApprovalScope,
+	sessionApprovalOverrideFor,
 	truncateForPrompt,
 } from "../../tools/approval";
 import { getApprovalGrants } from "../../tools/approval-cache";
@@ -410,6 +411,10 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		const sessionScope =
 			pendingSafetyChecks.length === 0 && !cacheTargets ? sessionApprovalScope(resolved, this.tool.name) : undefined;
 		const sessionApproved = sessionScope !== undefined && this.runner.hasSessionApproval(sessionScope.key);
+		const sessionOverride =
+			sessionScope !== undefined && !sessionApproved
+				? sessionApprovalOverrideFor(this.tool, resolvedArgs)
+				: undefined;
 		const approvalCheck = {
 			required: pendingSafetyChecks.length > 0 || (resolved.policy === "prompt" && !acpBypass && !sessionApproved),
 			reason: resolved.reason,
@@ -540,13 +545,17 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 					requestApproval(uiContext, this.tool, resolvedArgs, {
 						reason: approvalCheck.reason,
 						appendix: safetyAppendix,
-						sessionSubject: sessionScope?.subject,
+						sessionSubject: sessionOverride ? undefined : sessionScope?.subject,
+						sessionLabel: sessionOverride?.label,
 						grants: cacheTargets,
 						signal,
 					}),
 				);
 				approved = answer !== "deny";
-				if (answer === "session" && sessionScope) this.runner.grantSessionApproval(sessionScope.key);
+				if (answer === "session") {
+					if (sessionOverride) sessionOverride.onApprove();
+					else if (sessionScope) this.runner.grantSessionApproval(sessionScope.key);
+				}
 				if (typeof answer === "object" && approvalGrants) {
 					recordApprovalGrant(this.tool, resolvedArgs, approvalGrants, resolved.tier, answer);
 				}
