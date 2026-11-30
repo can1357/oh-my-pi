@@ -4506,6 +4506,9 @@ export class SessionManager {
 			title: this.#sessionName,
 			titleSource: this.#titleSource,
 			parentSession: this.#persist ? sourceSessionFile : undefined,
+			// Keep the source's cache affinity, as full forks do; a Task sibling candidate is
+			// discarded on partial sessions (see the catalog rules README).
+			providerPromptCacheKey: SessionManager.getInheritedProviderPromptCacheKey(this.#header),
 			additionalDirectories: this.#additionalDirectories.length > 0 ? [...this.#additionalDirectories] : undefined,
 			inheritedThroughEntryId: inheritedMarkerWithin(
 				entriesToKeep,
