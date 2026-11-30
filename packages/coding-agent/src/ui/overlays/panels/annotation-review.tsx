@@ -9,11 +9,10 @@
  * The terminal draws it as one box (role look `omp.annotationReview`)
  * driven by keys: see {@link AnnotationReviewModel}.
  */
-import { computed, type JSXNode, type KeyEvent, type UiNode, untrack } from "@oh-my-pi/pi-tui";
+import { computed, type JSXNode, type KeyEvent, type UiNode } from "@oh-my-pi/pi-tui";
 import type { TspSpan, TspTone } from "@oh-my-pi/pi-wire";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import type { ReviewDiffFile } from "../../../extensibility/custom-commands/bundled/annotate/annotation-types";
-import { findNode } from "../../styles/panels/common";
 import "../../styles/panels/annotation-review";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import { statusText } from "./annotation-review-frame";
@@ -25,21 +24,15 @@ import {
 	isSourceRow,
 	PASTE_CODE_REVIEW_ACTION,
 } from "./annotation-review-model";
-import { ActionButton, feedField, type KeycapHint, KeycapHints } from "./common";
+import { ActionButton, feedNoteEditor, type KeycapHint, KeycapHints } from "./common";
 import type { SheetAttributes } from "../sheet";
 
 type FileStatus = "added" | "deleted" | "renamed" | "modified";
-const STATUS_ICON: Record<FileStatus, string> = {
-	added: "file-plus",
-	deleted: "trash",
-	renamed: "forward",
-	modified: "file",
-};
-const STATUS_TONE: Record<FileStatus, TspTone | undefined> = {
-	added: "success",
-	deleted: "error",
-	renamed: "info",
-	modified: undefined,
+const STATUS: Record<FileStatus, { readonly icon: string; readonly tone?: TspTone }> = {
+	added: { icon: "file-plus", tone: "success" },
+	deleted: { icon: "trash", tone: "error" },
+	renamed: { icon: "forward", tone: "info" },
+	modified: { icon: "file" },
 };
 
 /** How a file changed, from its diff header. */
@@ -64,27 +57,6 @@ function changeSpans(added: number, removed: number): TspSpan[] {
 
 const UP_DOWN = [["up"], ["down"]];
 const keysOf = (id: string): string[] => id.split("+");
-
-/** One footer button: its label (and keycap), marked `pick` or `drop` for the keyboard's choice. */
-function FooterButton(props: {
-	readonly act: string;
-	readonly label: () => string;
-	readonly title: () => string;
-	readonly tone?: TspTone;
-	readonly keys?: readonly string[];
-	readonly mark?: () => "pick" | "drop" | undefined;
-}): JSXNode {
-	return (
-		<ActionButton
-			id={props.act}
-			label={props.label}
-			title={props.title}
-			tone={props.tone}
-			mark={props.mark}
-			keys={props.keys}
-		/>
-	);
-}
 
 /** Tern's sheet: full-pane glass titled `Code review` (or `Annotate text`), then what is under review, quieter. */
 export function annotationReviewSheet(model: AnnotationReviewModel): SheetAttributes {
@@ -145,10 +117,18 @@ export function AnnotationReview(props: { readonly model: AnnotationReviewModel 
 
 	const lineItems = (): JSXNode[] => {
 		const items: JSXNode[] = [];
-		if (model.textSource) {
-			model.textNotes.forEach((entry, index) => {
-				if (entry.annotation.scope === "text") items.push(note(`n${index}`, entry.annotation.note, "Whole text"));
+		/** Notes of the shown source in scope `scope` (and at `sourceIndex` for line notes). */
+		const pushNotes = (scope: string, sourceIndex?: number, label?: string) => {
+			const notes = model.textSource ? model.textNotes : model.notes;
+			notes.forEach((entry, index) => {
+				if ("fileIndex" in entry && entry.fileIndex !== model.fileIndex) return;
+				if (entry.annotation.scope !== scope) return;
+				if (sourceIndex !== undefined && entry.sourceIndex !== sourceIndex) return;
+				items.push(note(`n${index}`, entry.annotation.note, label));
 			});
+		};
+		if (model.textSource) {
+			pushNotes("text", undefined, "Whole text");
 			const mono = model.textSource.kind !== "message" && model.textSource.kind !== "prompt";
 			const width = String(model.textLines.length).length;
 			const syntax = model.sourceSyntax();
@@ -165,19 +145,13 @@ export function AnnotationReview(props: { readonly model: AnnotationReviewModel 
 						value={[{ s: "mono", t: String(sourceIndex + 1).padStart(width) }]}
 					/>,
 				);
-				model.textNotes.forEach((entry, index) => {
-					if (entry.annotation.scope === "line" && entry.sourceIndex === sourceIndex)
-						items.push(note(`n${index}`, entry.annotation.note));
-				});
+				pushNotes("line", sourceIndex);
 			});
 			return items;
 		}
 		const file = model.currentFile();
 		if (!file) return items;
-		model.notes.forEach((entry, index) => {
-			if (entry.fileIndex === model.fileIndex && entry.annotation.scope === "file")
-				items.push(note(`n${index}`, entry.annotation.note, "File note"));
-		});
+		pushNotes("file", undefined, "File note");
 		const notice = (key: string, label: string, icon: string) => (
 			<item key={key} label={[{ s: "muted", t: label }]} icon={icon} disabled tone="muted" />
 		);
@@ -196,26 +170,18 @@ export function AnnotationReview(props: { readonly model: AnnotationReviewModel 
 		let sourceIndex = 0;
 		rows.forEach((row, rowIndex) => {
 			if (!isSourceRow(row)) {
-				if (row.kind === "hunk") {
-					const match = /^(@@[^@]*@@)\s?(.*)$/.exec(sanitizeText(row.raw));
-					const label: TspSpan[] = match
-						? [
-								{ s: "mono", t: match[1]! },
-								{ s: "muted mono", t: match[2] ? `  ${replaceTabs(match[2])}` : "" },
-							]
-						: [{ s: "mono", t: sanitizeText(row.raw) }];
-					items.push(<item key={`r${rowIndex}`} label={label} value={blank} disabled tone="info" />);
-				} else {
-					items.push(
-						<item
-							key={`r${rowIndex}`}
-							label={[{ s: "muted", t: "No newline at end of file" }]}
-							value={blank}
-							disabled
-							tone="muted"
-						/>,
-					);
-				}
+				const match = row.kind === "hunk" ? /^(@@[^@]*@@)\s?(.*)$/.exec(sanitizeText(row.raw)) : null;
+				const label: TspSpan[] =
+					row.kind !== "hunk"
+						? [{ s: "muted", t: "No newline at end of file" }]
+						: match
+							? [
+									{ s: "mono", t: match[1]! },
+									{ s: "muted mono", t: match[2] ? `  ${replaceTabs(match[2])}` : "" },
+								]
+							: [{ s: "mono", t: sanitizeText(row.raw) }];
+				const tone = row.kind === "hunk" ? "info" : "muted";
+				items.push(<item key={`r${rowIndex}`} label={label} value={blank} disabled tone={tone} />);
 				return;
 			}
 			const added = row.kind === "added";
@@ -223,7 +189,6 @@ export function AnnotationReview(props: { readonly model: AnnotationReviewModel 
 			const color = added ? "toolDiffAdded" : removed ? "toolDiffRemoved" : "toolDiffContext";
 			const oldCell = String((added ? undefined : row.oldLine) ?? "").padStart(numberWidth);
 			const newCell = String((removed ? undefined : row.newLine) ?? "").padStart(numberWidth);
-			const current = sourceIndex;
 			const highlighted = syntax?.[sourceIndex];
 			const content =
 				highlighted === undefined
@@ -231,20 +196,13 @@ export function AnnotationReview(props: { readonly model: AnnotationReviewModel 
 					: monoSpans(highlighted);
 			items.push(
 				<item
-					key={`l${current}`}
+					key={`l${sourceIndex}`}
 					label={[{ s: `${color} mono`, t: added ? "+ " : removed ? "- " : "  " }, ...content]}
 					value={[{ s: "mono", t: `${oldCell} ${newCell}` }]}
 					tone={added ? "success" : removed ? "error" : undefined}
 				/>,
 			);
-			model.notes.forEach((entry, index) => {
-				if (
-					entry.fileIndex === model.fileIndex &&
-					entry.sourceIndex === current &&
-					entry.annotation.scope === "line"
-				)
-					items.push(note(`n${index}`, entry.annotation.note));
-			});
+			pushNotes("line", sourceIndex);
 			sourceIndex++;
 		});
 		return items;
@@ -280,7 +238,7 @@ export function AnnotationReview(props: { readonly model: AnnotationReviewModel 
 					what && (
 						<text
 							role="omp.review.status"
-							tone={STATUS_TONE[status]}
+							tone={STATUS[status].tone}
 							truncate="end"
 							min={{ w: 0 }}
 							spans={[{ t: what }]}
@@ -341,8 +299,8 @@ export function AnnotationReview(props: { readonly model: AnnotationReviewModel 
 								label={[{ t: statusText(label.slice(slash + 1)) }]}
 								detail={dir ? [{ t: statusText(dir) }] : undefined}
 								value={value}
-								icon={file.isBinary ? "binary" : STATUS_ICON[status]}
-								tone={STATUS_TONE[status]}
+								icon={file.isBinary ? "binary" : STATUS[status].icon}
+								tone={STATUS[status].tone}
 							/>
 						);
 					});
@@ -440,51 +398,31 @@ export function AnnotationReview(props: { readonly model: AnnotationReviewModel 
 
 	const hints = (): KeycapHint[] => {
 		rev();
-		const out: KeycapHint[] = [];
-		if (model.chooser) {
-			out.push(
-				{ keys: UP_DOWN, label: "choose" },
-				{ keys: [["enter"]], label: "edit" },
-				{ keys: [keysOf(model.cancelKey)], label: "back" },
-			);
-		} else if (model.annotating) {
-			out.push(
-				{ keys: [["enter"]], label: "save" },
-				{ keys: [["shift", "enter"]], label: "new line" },
-				{ keys: [keysOf(model.cancelKey)], label: "close, keep note" },
-			);
-			if (model.callbacks.onAnnotationExternalEditor)
-				out.push({ keys: [keysOf(model.externalEditorKey)], label: "editor" });
-		} else {
-			const undo = model.undoStack.length > 0 ? [{ keys: [["u"]], label: "undo" }] : [];
-			if (model.focus === "files") {
-				out.push(
-					{ keys: UP_DOWN, label: "file" },
-					{ keys: [["enter"]], label: "open" },
-					{ keys: [["a"]], label: "file note" },
-					...undo,
-					{ keys: [["tab"]], label: "pane" },
-				);
-			} else if (model.focus === "diff") {
-				out.push(
-					{ keys: UP_DOWN, label: "line" },
-					{ keys: [["a"]], label: "note" },
-					{ keys: [["shift", "a"]], label: model.textSource ? "note on all" : "file note" },
-				);
-				if (model.noteCandidates().length > 0) out.push({ keys: [["e"]], label: "edit note" });
-				out.push(...undo, { keys: [["tab"]], label: model.textSource ? "actions" : "pane" });
-			} else {
-				out.push(
-					{ keys: UP_DOWN, label: "choose" },
-					{ keys: [["enter"]], label: "run" },
-					{
-						keys: [["tab"]],
-						label: "pane",
-					},
-				);
-			}
+		const hint = (keys: readonly (readonly string[])[], label: string): KeycapHint => ({ keys, label });
+		const enter = [["enter"]];
+		const tab = [["tab"]];
+		if (model.chooser) return [hint(UP_DOWN, "choose"), hint(enter, "edit"), hint([keysOf(model.cancelKey)], "back")];
+		if (model.annotating) {
+			const out = [
+				hint(enter, "save"),
+				hint([["shift", "enter"]], "new line"),
+				hint([keysOf(model.cancelKey)], "close, keep note"),
+			];
+			if (model.callbacks.onAnnotationExternalEditor) out.push(hint([keysOf(model.externalEditorKey)], "editor"));
+			return out;
 		}
-		return out;
+		const undo = model.undoStack.length > 0 ? [hint([["u"]], "undo")] : [];
+		if (model.focus === "files")
+			return [hint(UP_DOWN, "file"), hint(enter, "open"), hint([["a"]], "file note"), ...undo, hint(tab, "pane")];
+		if (model.focus !== "diff") return [hint(UP_DOWN, "choose"), hint(enter, "run"), hint(tab, "pane")];
+		return [
+			hint(UP_DOWN, "line"),
+			hint([["a"]], "note"),
+			hint([["shift", "a"]], model.textSource ? "note on all" : "file note"),
+			...(model.noteCandidates().length > 0 ? [hint([["e"]], "edit note")] : []),
+			...undo,
+			hint(tab, model.textSource ? "actions" : "pane"),
+		];
 	};
 
 	const mark = (index: number) => () => {
@@ -500,28 +438,22 @@ export function AnnotationReview(props: { readonly model: AnnotationReviewModel 
 	const footer = () => (
 		<row key="actions" role="omp.actions" gap="sm" align="center">
 			<KeycapHints nodeKey="hints" hints={hints} />
-			<FooterButton act="close" label={() => "Cancel"} title={() => "Cancel  esc"} keys={["escape"]} />
-			<FooterButton
-				act="discard"
+			<ActionButton id="close" label="Cancel" title="Cancel  esc" keys={["escape"]} />
+			<ActionButton
+				id="discard"
 				label={() => (rev(), model.discardArmed ? "Confirm discard" : "Discard")}
-				title={() => DISCARD_ANNOTATIONS_ACTION}
+				title={DISCARD_ANNOTATIONS_ACTION}
 				mark={mark(model.actions.indexOf(DISCARD_ANNOTATIONS_ACTION))}
 			/>
 			{model.textSource ? (
-				<FooterButton
-					act="paste"
-					label={() => "Paste into prompt"}
-					title={pasteTitle}
-					tone="accent"
-					mark={mark(0)}
-				/>
+				<ActionButton id="paste" label="Paste into prompt" title={pasteTitle} tone="accent" mark={mark(0)} />
 			) : (
 				[
-					<FooterButton act="paste" label={() => "Paste into prompt"} title={pasteTitle} mark={mark(1)} />,
-					<FooterButton
-						act="review"
-						label={() => "Review with LLM"}
-						title={() => CONTINUE_CODE_REVIEW_ACTION}
+					<ActionButton id="paste" label="Paste into prompt" title={pasteTitle} mark={mark(1)} />,
+					<ActionButton
+						id="review"
+						label="Review with LLM"
+						title={CONTINUE_CODE_REVIEW_ACTION}
 						tone="accent"
 						mark={mark(0)}
 					/>,
@@ -538,13 +470,9 @@ export function AnnotationReview(props: { readonly model: AnnotationReviewModel 
 		</col>
 	);
 
-	const editorNode = (): UiNode | undefined =>
-		untrack(() => model.annotating) ? findNode(root, node => node.kind === "editor") : undefined;
 	const onKey = (key: KeyEvent): boolean => {
 		if (key.kind === "release") return true;
-		if (model.key(key.id, key.text, key.raw)) return true;
-		const field = editorNode();
-		if (field) feedField(field, { key }, edit => model.editDraft(edit));
+		if (!model.key(key.id, key.text, key.raw)) feedNoteEditor(model, root, { key });
 		return true;
 	};
 
@@ -553,8 +481,7 @@ export function AnnotationReview(props: { readonly model: AnnotationReviewModel 
 			term={() => ({ role: "omp.annotationReview", review: model, rev: rev() })}
 			onKey={onKey}
 			onPaste={paste => {
-				const field = editorNode();
-				if (field) feedField(field, { paste }, edit => model.editDraft(edit));
+				feedNoteEditor(model, root, { paste });
 				return true;
 			}}
 			onEvent={event => {

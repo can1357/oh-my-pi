@@ -1,9 +1,9 @@
-import { readUInt16LE, readUInt32LE } from "./bytes";
+import { assertByteRange, readUInt16LE, readUInt32LE } from "./bytes";
 import { crc16Arc } from "./checksums";
 import { ArchiveError } from "./error";
-import { assertArchiveMemberSizeField, assertEntryCount, assertIndexSize, assertInMemorySize } from "./limits";
+import { assertArchiveMemberSizeField, assertEntryCount, assertIndexSize } from "./limits";
 import { assertArchivePathBytes, assertArchivePathString, normalizeArchiveEntryPath } from "./paths";
-import { type ByteSource, readAllBytes } from "./source";
+import { type ByteSource, readWholeArchive } from "./source";
 import type { ArchiveIndexEntry, FormatReader, FormatReadOptions, MemberSource } from "./types";
 
 const LEGACY_DECODER = new TextDecoder("windows-1252");
@@ -11,7 +11,8 @@ const LEGACY_DECODER = new TextDecoder("windows-1252");
 const UTF16LE_DECODER = new TextDecoder("utf-16");
 const LHA_METHOD_PATTERN = /^-(?:lh[0-7d]|lz[45s])-$/;
 
-class MsbBitReader {
+/** MSB-first bit reader over a compressed member; `label` names the codec in truncation and padding errors. */
+export class MsbBitReader {
 	readonly #bytes: Uint8Array;
 	readonly #label: string;
 	#position = 0;
@@ -286,18 +287,6 @@ function u64(bytes: Uint8Array, offset: number): number {
 	return value;
 }
 
-function assertRange(bytes: Uint8Array, start: number, end: number, what: string): void {
-	if (
-		!Number.isSafeInteger(start) ||
-		!Number.isSafeInteger(end) ||
-		start < 0 ||
-		end < start ||
-		end > bytes.byteLength
-	) {
-		throw new ArchiveError(`Invalid LZH archive: truncated ${what}`);
-	}
-}
-
 function decodeLegacy(bytes: Uint8Array): string {
 	let end = bytes.indexOf(0);
 	if (end < 0) end = bytes.byteLength;
@@ -453,7 +442,7 @@ interface ParsedLzhHeader {
 }
 
 function parseLzhHeader(bytes: Uint8Array, offset: number, options: FormatReadOptions): ParsedLzhHeader {
-	assertRange(bytes, offset, offset + 22, "header");
+	assertByteRange(bytes, offset, offset + 22, "header", "LZH");
 	const level = bytes[offset + 20]!;
 	if (level > 2) throw new ArchiveError(`Unsupported LZH header level ${level}`);
 	const method = String.fromCharCode(...bytes.subarray(offset + 2, offset + 7));
@@ -472,7 +461,7 @@ function parseLzhHeader(bytes: Uint8Array, offset: number, options: FormatReadOp
 		const minimum = level === 0 ? 22 : 25;
 		if (headerLength < minimum) throw new ArchiveError(`Invalid LZH level-${level} header size`);
 		const baseEnd = offset + headerLength + 2;
-		assertRange(bytes, offset, baseEnd, "header");
+		assertByteRange(bytes, offset, baseEnd, "header", "LZH");
 		let sum = 0;
 		for (let index = offset + 2; index < baseEnd; index++) sum = (sum + bytes[index]!) & 0xff;
 		if (sum !== bytes[offset + 1]) throw new ArchiveError("Invalid LZH header checksum");
@@ -501,7 +490,7 @@ function parseLzhHeader(bytes: Uint8Array, offset: number, options: FormatReadOp
 			let extensionCount = 0;
 			while (extensionSize !== 0) {
 				if (extensionSize < 3) throw new ArchiveError("Invalid LZH extended header size");
-				assertRange(bytes, cursor, cursor + extensionSize, "extended header");
+				assertByteRange(bytes, cursor, cursor + extensionSize, "extended header", "LZH");
 				totalExtensionSize += extensionSize;
 				assertIndexSize(headerLength + 2 + totalExtensionSize, options.limits, "header metadata");
 				if (++extensionCount > 65_535) throw new ArchiveError("Invalid LZH archive: too many extended headers");
@@ -524,7 +513,7 @@ function parseLzhHeader(bytes: Uint8Array, offset: number, options: FormatReadOp
 		const headerLength = readUInt16LE(bytes, offset);
 		if (headerLength < 26) throw new ArchiveError("Invalid LZH level-2 header size");
 		const headerEnd = offset + headerLength;
-		assertRange(bytes, offset, headerEnd, "header");
+		assertByteRange(bytes, offset, headerEnd, "header", "LZH");
 		crc = readUInt16LE(bytes, offset + 21);
 		osId = bytes[offset + 23]!;
 		mtimeMs = readUInt32LE(bytes, offset + 15) * 1000;
@@ -569,7 +558,7 @@ function parseLzhHeader(bytes: Uint8Array, offset: number, options: FormatReadOp
 	const rawPath = `${directory}${directory && !/[\\/]$/.test(directory) ? "/" : ""}${filename}`;
 	assertArchivePathString(rawPath, "member path", options.limits.maxPathBytes);
 	assertArchiveMemberSizeField(size, rawPath || "<unnamed>");
-	assertRange(bytes, dataStart, dataStart + packedSize, "member data");
+	assertByteRange(bytes, dataStart, dataStart + packedSize, "member data", "LZH");
 	return {
 		method,
 		packedSize,
@@ -595,15 +584,7 @@ export const readLzh: FormatReader = async (
 	source: ByteSource,
 	options: FormatReadOptions,
 ): Promise<ArchiveIndexEntry[]> => {
-	assertInMemorySize(source.size, options.limits);
-	let bytes: Uint8Array;
-	try {
-		bytes = await readAllBytes(source);
-	} catch (error) {
-		if (error instanceof ArchiveError) throw error;
-		throw new ArchiveError(`Unable to read LZH archive: ${error instanceof Error ? error.message : String(error)}`);
-	}
-	if (bytes.byteLength !== source.size) throw new ArchiveError("Invalid LZH archive: truncated data");
+	const bytes = await readWholeArchive(source, options.limits, "LZH");
 	if (!sniffLzh(bytes)) throw new ArchiveError("Invalid LZH archive header");
 	const entries: ArchiveIndexEntry[] = [];
 	let offset = 0;

@@ -16,6 +16,7 @@ async fn cmp_is_registered_as_an_in_process_builtin() {
 		minimizer:     None,
 		filesystem:    Fs::native(),
 		seed:          None,
+		extras:        None,
 	};
 	let mut session = create_session(&config).await.expect("create_session");
 	session
@@ -55,6 +56,7 @@ async fn moreutils_builtins_are_registered_in_process() {
 		minimizer:     None,
 		filesystem:    Fs::native(),
 		seed:          None,
+		extras:        None,
 	};
 	let mut session = create_session(&config).await.expect("create_session");
 	session
@@ -134,6 +136,7 @@ async fn uutils_sort_compress_program_uses_shell_path_and_stderr() {
 		minimizer:     None,
 		filesystem:    Fs::native(),
 		seed:          None,
+		extras:        None,
 	};
 	let mut session = create_session(&config).await.expect("create_session");
 	session
@@ -197,6 +200,7 @@ async fn uutils_mkdir_resolves_cwd_and_displays_operand() {
 		minimizer:     None,
 		filesystem:    Fs::native(),
 		seed:          None,
+		extras:        None,
 	};
 	let mut session = create_session(&config).await.expect("create_session");
 	session
@@ -244,6 +248,7 @@ async fn command_v_iterates_all_operands() {
 		minimizer:     None,
 		filesystem:    Fs::native(),
 		seed:          None,
+		extras:        None,
 	};
 	let mut session = create_session(&config).await.expect("create_session");
 	session
@@ -302,6 +307,7 @@ async fn every_utility_builtin_is_registered_under_its_own_name() {
 		minimizer:     None,
 		filesystem:    Fs::native(),
 		seed:          None,
+		extras:        None,
 	};
 	let mut session = create_session(&config).await.expect("create_session");
 	session
@@ -485,6 +491,7 @@ async fn every_process_builtin_is_installed_and_dispatches() {
 		minimizer:     None,
 		filesystem:    Fs::native(),
 		seed:          None,
+		extras:        None,
 	};
 	let mut session = create_session(&config).await.expect("create_session");
 	session
@@ -581,6 +588,7 @@ async fn uutils_mkdir_expands_tilde_for_every_brace_element() {
 		minimizer:     None,
 		filesystem:    Fs::native(),
 		seed:          None,
+		extras:        None,
 	};
 	let mut session = create_session(&config).await.expect("create_session");
 	session
@@ -624,6 +632,7 @@ async fn uutils_mkdir_help_and_bad_flag_do_not_exit_process() {
 		minimizer:     None,
 		filesystem:    Fs::native(),
 		seed:          None,
+		extras:        None,
 	};
 	let mut session = create_session(&config).await.expect("create_session");
 	session
@@ -670,6 +679,7 @@ async fn uutils_head_streams_stdin_and_reads_files() {
 		minimizer:     None,
 		filesystem:    Fs::native(),
 		seed:          None,
+		extras:        None,
 	};
 	let mut session = create_session(&config).await.expect("create_session");
 	session
@@ -738,6 +748,7 @@ async fn awk_exit_leaves_seekable_stdin_offset() {
 		minimizer:     None,
 		filesystem:    Fs::native(),
 		seed:          None,
+		extras:        None,
 	};
 	let mut session = create_session(&config).await.expect("create_session");
 	let params = TestStdio::null();
@@ -798,6 +809,7 @@ async fn sed_unbuffered_quit_leaves_the_pipe_for_the_next_reader() {
 		minimizer:     None,
 		filesystem:    Fs::native(),
 		seed:          None,
+		extras:        None,
 	};
 	let mut session = create_session(&config).await.expect("create_session");
 	let result = session
@@ -828,6 +840,7 @@ async fn sed_quit_leaves_the_seekable_stdin_offset() {
 		minimizer:     None,
 		filesystem:    Fs::native(),
 		seed:          None,
+		extras:        None,
 	};
 	let mut session = create_session(&config).await.expect("create_session");
 	let params = TestStdio::null();
@@ -895,6 +908,7 @@ async fn uutils_head_help_and_bad_flag_do_not_exit_process() {
 		minimizer:     None,
 		filesystem:    Fs::native(),
 		seed:          None,
+		extras:        None,
 	};
 	let mut session = create_session(&config).await.expect("create_session");
 	session
@@ -940,6 +954,7 @@ async fn uutils_filters_listing_find_grep() {
 		minimizer:     None,
 		filesystem:    Fs::native(),
 		seed:          None,
+		extras:        None,
 	};
 	let mut session = create_session(&config).await.expect("create_session");
 	session
@@ -1035,6 +1050,7 @@ async fn rg_builtin_uses_ripgrep_defaults() {
 		minimizer:     None,
 		filesystem:    Fs::native(),
 		seed:          None,
+		extras:        None,
 	};
 	let mut session = create_session(&config).await.expect("create_session");
 	session
@@ -1109,6 +1125,7 @@ async fn fd_builtin_uses_fd_defaults() {
 		minimizer:     None,
 		filesystem:    Fs::native(),
 		seed:          None,
+		extras:        None,
 	};
 	let mut session = create_session(&config).await.expect("create_session");
 	session
@@ -1214,6 +1231,7 @@ async fn rg_builtin_defaults_to_cwd_unless_stdin_is_pipeline() {
 		minimizer:     None,
 		filesystem:    Fs::native(),
 		seed:          None,
+		extras:        None,
 	};
 	let mut session = create_session(&config).await.expect("create_session");
 	session
@@ -1269,6 +1287,7 @@ async fn grep_quiet_and_line_regexp() {
 		minimizer:     None,
 		filesystem:    Fs::native(),
 		seed:          None,
+		extras:        None,
 	};
 	let mut session = create_session(&config).await.expect("create_session");
 	session
@@ -1328,6 +1347,7 @@ async fn uutils_rm_and_mv_operate_on_shell_cwd() {
 		minimizer:     None,
 		filesystem:    Fs::native(),
 		seed:          None,
+		extras:        None,
 	};
 	let mut session = create_session(&config).await.expect("create_session");
 	session
@@ -1372,6 +1392,7 @@ async fn uutils_rm_missing_file_prints_single_diagnostic() {
 		minimizer:     None,
 		filesystem:    Fs::native(),
 		seed:          None,
+		extras:        None,
 	};
 	let mut session = create_session(&config).await.expect("create_session");
 	session
@@ -1411,6 +1432,7 @@ async fn uutils_find_display_and_actions_split_paths() {
 		minimizer:     None,
 		filesystem:    Fs::native(),
 		seed:          None,
+		extras:        None,
 	};
 	let mut session = create_session(&config).await.expect("create_session");
 	session
@@ -1491,6 +1513,7 @@ async fn uutils_xargs_and_env_run_external_programs() {
 		minimizer:     None,
 		filesystem:    Fs::native(),
 		seed:          None,
+		extras:        None,
 	};
 	let mut session = create_session(&config).await.expect("create_session");
 	session
@@ -1513,6 +1536,61 @@ async fn uutils_xargs_and_env_run_external_programs() {
 	assert_eq!(read("env.txt"), "ok\n", "env should run the external sh");
 
 	let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// `env`, `xargs` and `find -exec` refuse a shell builtin whose name `PATH`
+/// holds only as a directory (`.` everywhere), with `execvp`'s exit status,
+/// but run pi's extras though `PATH` has a directory of their name.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn uutils_exec_refuses_a_builtin_only_a_directory_has_on_path() {
+	let tmp = std::env::temp_dir().join(format!("pi-exec-dot-{}", std::process::id()));
+	let _ = std::fs::remove_dir_all(&tmp);
+	std::fs::create_dir_all(tmp.join("bin").join("sort")).expect("temp dir");
+	let tmp_str = tmp.to_str().expect("utf8");
+
+	let config = ShellConfig {
+		session_env:   None,
+		snapshot_path: None,
+		minimizer:     None,
+		filesystem:    Fs::native(),
+		seed:          None,
+		extras:        None,
+	};
+	let mut session = create_session(&config).await.expect("create_session");
+	session
+		.run_test(format!("cd {}", quote_arg(tmp_str)), &TestStdio::null())
+		.await
+		.expect("cwd");
+	session
+		.run_test(format!("export PATH={}", quote_arg(&format!("{tmp_str}/bin"))), &TestStdio::null())
+		.await
+		.expect("path");
+	let params = TestStdio::null();
+
+	let mut wrong = Vec::new();
+	for (script, status, stdout) in [
+		("env .", 126, ""),
+		("printf 'a\\n' | xargs .", 126, ""),
+		("find . -maxdepth 0 -exec . {} +", 1, ""),
+		("printf 'b\\na\\n' | env sort", 0, "a\nb\n"),
+	] {
+		let outcome = session
+			.run_test(format!("{script} > out.txt 2> err.txt"), &params)
+			.await
+			.expect(script);
+		let out = std::fs::read_to_string(tmp.join("out.txt")).unwrap_or_default();
+		let err = std::fs::read_to_string(tmp.join("err.txt")).unwrap_or_default();
+		let refused = err.to_lowercase().contains("permission denied");
+		if exit_code(&outcome) != status || out != stdout || refused != (status != 0) {
+			wrong.push(format!(
+				"{script}: exit {}, stdout {out:?}, stderr {err:?}",
+				exit_code(&outcome)
+			));
+		}
+	}
+	let _ = std::fs::remove_dir_all(&tmp);
+	assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// A program under a path past `MAX_PATH` can only be started by its verbatim
@@ -1551,6 +1629,7 @@ async fn uutils_exec_runs_programs_by_verbatim_path() {
 		minimizer:     None,
 		filesystem:    Fs::native(),
 		seed:          None,
+		extras:        None,
 	};
 	let mut session = create_session(&config).await.expect("create_session");
 	session
@@ -1598,6 +1677,7 @@ async fn uutils_sed_substitutes_streams_and_edits_in_place() {
 		minimizer:     None,
 		filesystem:    Fs::native(),
 		seed:          None,
+		extras:        None,
 	};
 	let mut session = create_session(&config).await.expect("create_session");
 	session
@@ -1691,7 +1771,17 @@ async fn sort_merge_into_the_file_on_stdin_keeps_all_input() {
 async fn umask_is_scoped_to_the_shell() {
 	use std::os::unix::fs::PermissionsExt;
 
-	let host_umask = || omp_builtins::read_process_umask().expect("read host umask");
+	// A fresh child reports the mask it inherited (the process read is cached).
+	let host_umask = || {
+		let out = std::process::Command::new("/bin/sh")
+			.args(["-c", "umask"])
+			.output()
+			.expect("run /bin/sh");
+		String::from_utf8(out.stdout)
+			.expect("utf-8 umask")
+			.trim()
+			.to_owned()
+	};
 	let before = host_umask();
 	let dir = tempfile::tempdir().expect("temp dir");
 	let (result, output) = execute_captured(format!(
@@ -1819,6 +1909,7 @@ async fn uutils_xargs_children_feed_pipeline_and_report_failure() {
 		minimizer:     None,
 		filesystem:    Fs::native(),
 		seed:          None,
+		extras:        None,
 	};
 	let mut session = create_session(&config).await.expect("create_session");
 	session
@@ -1929,6 +2020,7 @@ async fn uutils_jq_filters_json_and_propagates_exit_status() {
 		minimizer:     None,
 		filesystem:    Fs::native(),
 		seed:          None,
+		extras:        None,
 	};
 	let mut session = create_session(&config).await.expect("create_session");
 	session
@@ -1973,6 +2065,7 @@ async fn uutils_head_stdin_read_is_cancellable() {
 		minimizer:     None,
 		filesystem:    Fs::native(),
 		seed:          None,
+		extras:        None,
 	};
 	let mut session = create_session(&config).await.expect("create_session");
 
@@ -2021,6 +2114,7 @@ async fn uutils_builtins_respect_disable_env() {
 			minimizer:     None,
 			filesystem:    Fs::native(),
 			seed:          None,
+			extras:        None,
 		}
 	};
 
@@ -2030,6 +2124,7 @@ async fn uutils_builtins_respect_disable_env() {
 		minimizer:     None,
 		filesystem:    Fs::native(),
 		seed:          None,
+		extras:        None,
 	})
 	.await
 	.expect("create_session");
