@@ -231,13 +231,11 @@ export const grepPresenter: ToolPresenter<GrepArgs, GrepDetails> = {
 			};
 		}
 		const lines = text.split("\n");
-		const fileCount = details?.fileCount ?? details?.files?.length ?? 0;
+		const fileCount = details?.fileCount ?? 0;
 		const headerlessFile =
-			fileCount === 1 && !lines.some(isGroupedHeader)
-				? (details?.files?.[0] ?? details?.scopePath ?? details?.searchPath)
-				: undefined;
+			details?.files?.length === 1 && !lines.some(isGroupedHeader) ? details.files[0] : undefined;
 		const counts = detailed
-			? headerlessFile
+			? scope !== undefined && headerlessFile !== undefined
 				? countText(matchCount, "match")
 				: `${countText(matchCount, "match")} · ${countText(fileCount, "file")}`
 			: undefined;
