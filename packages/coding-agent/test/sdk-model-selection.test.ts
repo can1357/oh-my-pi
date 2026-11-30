@@ -1325,6 +1325,37 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		expect(modelFallbackMessage).toBeUndefined();
 	});
 
+	test.each([
+		{
+			spelling: "pin alone",
+			pinned: "retired-gateway/z-ai/glm-4.7@cerebras",
+			target: "openrouter/z-ai/glm-4.7@cerebras",
+		},
+		{
+			spelling: "effort before the pin",
+			pinned: "retired-gateway/z-ai/glm-4.7:high@cerebras",
+			target: "openrouter/z-ai/glm-4.7:high@cerebras",
+		},
+	])("migrates a retired upstream-pinned selector ($spelling) to the same model", async ({ pinned, target }) => {
+		// The pin picks the model's upstream; the target is still the same model.
+		const sessionManager = SessionManager.inMemory();
+		sessionManager.appendModelChange(pinned);
+		const offline: FetchImpl = async input => {
+			throw new Error(`offline: ${input}`);
+		};
+		const { session, modelFallbackMessage } = await start({
+			...authed(["anthropic", "openrouter"], { fetch: offline }),
+			sessionManager,
+			settings: Settings.isolated({
+				modelRoles: { default: SONNET },
+				"retry.fallbackChains": { [pinned]: [target] },
+			}),
+			hasUI: true,
+		});
+		expect(session.model && formatModelStringWithRouting(session.model)).toBe("openrouter/z-ai/glm-4.7@cerebras");
+		expect(modelFallbackMessage).toBeUndefined();
+	});
+
 	test("migrates a retired preferred role before an older saved default", async () => {
 		const options = retiredResume(SONNET, { [RETIRED]: [MINI] });
 		options.sessionManager.appendModelChange(RETIRED, "task");
