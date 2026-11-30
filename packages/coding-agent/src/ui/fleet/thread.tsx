@@ -138,7 +138,7 @@ export function FleetReceipt(props: { readonly details: FleetReceiptDetails }): 
 				)}
 			</row>
 			{details.summary !== "" && (
-				<text key="line" role="omp.fleet.receipt.line" text={details.summary} wrap="word" lines={2} />
+				<text key="line" role="omp.fleet.receipt.line" text={details.summary} wrap="none" />
 			)}
 			<FleetButtons buttons={buttons} role="omp.fleet.receipt.acts" />
 		</col>
