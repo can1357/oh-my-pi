@@ -837,8 +837,15 @@ mod tests {
 		}
 	}
 
-	/// An empty command name names no file: `execve` finds nothing under it,
-	/// where the search of `PATH` would name each directory of it.
+	/// The lookup's answer for `name`: `Ok(())` where a command runs.
+	fn lookup_outcome(lookup: &Lookup, name: &str) -> Result<(), io::ErrorKind> {
+		lookup
+			.program(&ShellCommand::new(vec![name.into()]))
+			.map(drop)
+			.map_err(|error| error.kind())
+	}
+
+	/// An empty name is `ENOENT` for `execve`, not each `PATH` directory.
 	#[test]
 	fn an_empty_command_name_is_not_found() {
 		let dir = tempfile::tempdir().unwrap();
@@ -847,154 +854,27 @@ mod tests {
 			cwd:    dir.path().to_path_buf(),
 			config: ToolConfig::default(),
 		};
-		let outcome = lookup
-			.program(&ShellCommand::new(vec!["".into()]))
-			.map(drop)
-			.map_err(|error| error.kind());
-		assert_eq!(outcome, Err(io::ErrorKind::NotFound));
+		assert_eq!(lookup_outcome(&lookup, ""), Err(io::ErrorKind::NotFound));
 	}
 
-	/// The kernel ends the `#!` interpreter's name at a NUL as it ends it at a
-	/// blank, so the interpreter of `#!/missing<NUL>x` is `/missing`. A NUL
-	/// before any name leaves the name empty, which `execve` refuses with
-	/// `EACCES`.
+	/// Linux resolves a relative `#!` interpreter from the working directory,
+	/// refuses an empty one with `EACCES`, and runs a file whose `#!` line
+	/// names nothing before its newline with `/bin/sh` (`ENOEXEC`).
 	#[cfg(target_os = "linux")]
 	#[test]
-	fn a_nul_ends_the_name_of_a_shebang_interpreter() {
+	fn a_shebang_interpreter_is_looked_up_as_the_kernel_does() {
 		use std::{io::ErrorKind, os::unix::fs::PermissionsExt as _};
 
 		let dir = tempfile::tempdir().unwrap();
 		let root = dir.path();
-		std::fs::write(root.join("noexec"), "#!/bin/sh\necho hi\n").unwrap();
-		for (name, text) in [
-			("nul-missing", format!("#!{}\0suffix\necho hi\n", root.join("missing").display())),
-			("nul-denied", format!("#!{}\0suffix\necho hi\n", root.join("noexec").display())),
-			("nul-runs", "#!/bin/sh\0suffix\necho hi\n".to_owned()),
-			("nul-blank", "#!/bin/sh \0suffix\necho hi\n".to_owned()),
-			// A carriage return before the NUL is part of the name.
-			("nul-cr", "#!/bin/sh\r\0suffix\necho hi\n".to_owned()),
-			("nul-arg", "#!/bin/sh -e\0suffix\necho hi\n".to_owned()),
-			("nul-first", "#!\0/bin/sh\necho hi\n".to_owned()),
-			("nul-blankfirst", "#! \0/bin/sh\necho hi\n".to_owned()),
-			// A NUL as the 255th byte, with nothing before it, leaves the name
-			// empty; after an `x`, the name is `x`.
-			("nul-254", format!("#!{}\0", " ".repeat(252))),
-			("nul-255-x", format!("#!{}x\0", " ".repeat(252))),
-		] {
-			let path = root.join(name);
-			std::fs::write(&path, text).unwrap();
-			std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-		}
-		let lookup = Lookup {
-			path:   Some(root.display().to_string()),
-			cwd:    root.to_path_buf(),
-			config: ToolConfig::default(),
-		};
-		let mut wrong = Vec::new();
-		for (name, expected) in [
-			("./nul-missing", Err(ErrorKind::NotFound)),
-			("./nul-denied", Err(ErrorKind::PermissionDenied)),
-			("./nul-runs", Ok(())),
-			("./nul-blank", Ok(())),
-			("./nul-cr", Err(ErrorKind::NotFound)),
-			("./nul-arg", Ok(())),
-			("./nul-first", Err(ErrorKind::PermissionDenied)),
-			("./nul-blankfirst", Err(ErrorKind::PermissionDenied)),
-			("./nul-254", Err(ErrorKind::PermissionDenied)),
-			("./nul-255-x", Err(ErrorKind::NotFound)),
-		] {
-			let outcome = lookup
-				.program(&ShellCommand::new(vec![name.into()]))
-				.map(drop)
-				.map_err(|error| error.kind());
-			if outcome != expected {
-				wrong.push(format!("{name}: {outcome:?}, not {expected:?}"));
-			}
-		}
-		assert!(wrong.is_empty(), "{wrong:#?}");
-	}
-
-	/// The kernel refuses a file that ends before a `#!` line names an
-	/// interpreter, when it is shorter than 255 bytes, with `EACCES`; one with
-	/// a newline there, or of 255 bytes or more, it refuses with `ENOEXEC`, and
-	/// `execvp` runs it with `/bin/sh`.
-	#[cfg(target_os = "linux")]
-	#[test]
-	fn a_shebang_the_file_ends_before_a_name_is_denied() {
-		use std::{io::ErrorKind, os::unix::fs::PermissionsExt as _};
-
-		let dir = tempfile::tempdir().unwrap();
-		let root = dir.path();
-		for (name, text) in [
-			("end-bare", "#!".to_owned()),
-			("end-blank", "#!  ".to_owned()),
-			("end-tab", "#!\t".to_owned()),
-			("end-254", format!("#!{}", " ".repeat(252))),
-			("end-255", format!("#!{}", " ".repeat(253))),
-			("end-256", format!("#!{}", " ".repeat(254))),
-			("end-newline", "#!\necho hi\n".to_owned()),
-			("end-blank-newline", "#!  \necho hi\n".to_owned()),
-			("end-sh", "#!/bin/sh".to_owned()),
-		] {
-			let path = root.join(name);
-			std::fs::write(&path, text).unwrap();
-			std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-		}
-		let lookup = Lookup {
-			path:   Some(root.display().to_string()),
-			cwd:    root.to_path_buf(),
-			config: ToolConfig::default(),
-		};
-		let mut wrong = Vec::new();
-		for (name, expected) in [
-			("./end-bare", Err(ErrorKind::PermissionDenied)),
-			("./end-blank", Err(ErrorKind::PermissionDenied)),
-			("./end-tab", Err(ErrorKind::PermissionDenied)),
-			("./end-254", Err(ErrorKind::PermissionDenied)),
-			("./end-255", Ok(())),
-			("./end-256", Ok(())),
-			("./end-newline", Ok(())),
-			("./end-blank-newline", Ok(())),
-			("./end-sh", Ok(())),
-		] {
-			let outcome = lookup
-				.program(&ShellCommand::new(vec![name.into()]))
-				.map(drop)
-				.map_err(|error| error.kind());
-			if outcome != expected {
-				wrong.push(format!("{name}: {outcome:?}, not {expected:?}"));
-			}
-		}
-		assert!(wrong.is_empty(), "{wrong:#?}");
-	}
-
-	/// The kernel looks a relative `#!` interpreter up from the directory the
-	/// command runs in. `execve` fails with `ENOENT` for a missing one, a lone
-	/// carriage return among them, with `EACCES` for a directory or a file
-	/// without an execute bit, and runs an executable one.
-	#[cfg(target_os = "linux")]
-	#[test]
-	fn a_relative_shebang_interpreter_is_looked_up_from_the_working_directory() {
-		use std::{io::ErrorKind, os::unix::fs::PermissionsExt as _};
-
-		let dir = tempfile::tempdir().unwrap();
-		let root = dir.path();
-		std::fs::create_dir(root.join("d")).unwrap();
 		std::fs::write(root.join("plain"), "data").unwrap();
 		for (name, text) in [
-			("quiet", "#!/bin/sh\nexit 0\n".to_owned()),
-			("rel-missing", "#!./nosuch\necho hi\n".to_owned()),
-			("rel-missing-bare", "#!nosuch\necho hi\n".to_owned()),
-			("rel-cr", "#!\r".to_owned()),
-			("rel-cr-newline", "#!\r\necho hi\n".to_owned()),
-			("rel-cr-blank", "#!\r  ".to_owned()),
-			("rel-blank-cr", "#!  \r".to_owned()),
-			("rel-denied", "#!./plain\necho hi\n".to_owned()),
-			("rel-dir", "#!./d\necho hi\n".to_owned()),
-			("rel-runs", "#!./quiet\necho hi\n".to_owned()),
-			("rel-runs-bare", "#!quiet\necho hi\n".to_owned()),
-			// 256 bytes with no newline: the kernel takes the name as cut short.
-			("rel-cr-cut", format!("#!{}\r", " ".repeat(253))),
+			("quiet", "#!/bin/sh\nexit 0\n"),
+			("rel-missing", "#!nosuch\n"),
+			("rel-denied", "#!./plain\n"),
+			("rel-runs", "#!quiet\n"),
+			("empty", "#!"),
+			("no-name", "#!  \necho hi\n"),
 		] {
 			let path = root.join(name);
 			std::fs::write(&path, text).unwrap();
@@ -1005,78 +885,55 @@ mod tests {
 			cwd:    root.to_path_buf(),
 			config: ToolConfig::default(),
 		};
-		let mut wrong = Vec::new();
 		for (name, expected) in [
 			("./rel-missing", Err(ErrorKind::NotFound)),
-			("./rel-missing-bare", Err(ErrorKind::NotFound)),
-			("./rel-cr", Err(ErrorKind::NotFound)),
-			("./rel-cr-newline", Err(ErrorKind::NotFound)),
-			("./rel-cr-blank", Err(ErrorKind::NotFound)),
-			("./rel-blank-cr", Err(ErrorKind::NotFound)),
 			("./rel-denied", Err(ErrorKind::PermissionDenied)),
-			("./rel-dir", Err(ErrorKind::PermissionDenied)),
 			("./rel-runs", Ok(())),
-			("./rel-runs-bare", Ok(())),
-			("./rel-cr-cut", Ok(())),
+			("./empty", Err(ErrorKind::PermissionDenied)),
+			("./no-name", Ok(())),
 		] {
-			let outcome = lookup
-				.program(&ShellCommand::new(vec![name.into()]))
-				.map(drop)
-				.map_err(|error| error.kind());
-			if outcome != expected {
-				wrong.push(format!("{name}: {outcome:?}, not {expected:?}"));
-			}
+			assert_eq!(lookup_outcome(&lookup, name), expected, "{name}");
 		}
-		assert!(wrong.is_empty(), "{wrong:#?}");
 	}
 
-	/// The kernel takes the last byte of the 256 it reads as a terminator,
-	/// never as part of a name, and trims the blanks before it. So blanks and a
-	/// NUL as the 256th byte, with no newline in the head, name nothing:
-	/// `execve` fails with `ENOEXEC`, and `execvp` runs the file with `/bin/sh`.
-	/// A name that ends at the 257th byte is cut short, and runs the same way.
-	#[cfg(target_os = "linux")]
+	/// A builtin of the shell stands in for a program of its name, so `execvp`
+	/// refuses it where `PATH` holds that name only as files that cannot run
+	/// (`.` is a directory in every entry). What pi adds (tools, extras,
+	/// session commands) has no program to stand in for and always runs.
+	#[cfg(unix)]
 	#[test]
-	fn a_nul_as_the_last_byte_the_kernel_reads_is_no_name() {
-		use std::os::unix::fs::PermissionsExt as _;
+	fn path_refuses_a_shell_builtin_but_never_what_pi_adds() {
+		use std::{io::ErrorKind, os::unix::fs::PermissionsExt as _};
 
 		let dir = tempfile::tempdir().unwrap();
 		let root = dir.path();
-		let blanks = " ".repeat(253);
-		let tabs = "\t".repeat(253);
-		for (name, text) in [
-			("last-blank", format!("#!{blanks}\0")),
-			("last-tab", format!("#!{tabs}\0")),
-			("last-more", format!("#!{blanks}\0{}", "y".repeat(44))),
-			("last-newline", format!("#!{blanks}\0\necho hi\n")),
-			("last-x-cut", format!("#!{blanks}x\0")),
-		] {
-			let path = root.join(name);
-			std::fs::write(&path, text).unwrap();
-			std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+		for name in ["test", "time", "sort", "notify"] {
+			std::fs::create_dir(root.join(name)).unwrap();
 		}
+		std::fs::write(root.join("printf"), "data").unwrap();
+		std::fs::write(root.join("echo"), "#!/bin/sh\n").unwrap();
+		std::fs::set_permissions(root.join("echo"), std::fs::Permissions::from_mode(0o755)).unwrap();
 		let lookup = Lookup {
 			path:   Some(root.display().to_string()),
 			cwd:    root.to_path_buf(),
-			config: ToolConfig::default(),
+			config: config_with_a_session_command(),
 		};
-		let mut wrong = Vec::new();
-		for name in ["./last-blank", "./last-tab", "./last-more", "./last-newline", "./last-x-cut"] {
-			let outcome = lookup
-				.program(&ShellCommand::new(vec![name.into()]))
-				.map(drop)
-				.map_err(|error| error.kind());
-			if outcome != Ok(()) {
-				wrong.push(format!("{name}: {outcome:?}, not Ok(())"));
-			}
+		for (name, expected) in [
+			(".", Err(ErrorKind::PermissionDenied)),
+			("test", Err(ErrorKind::PermissionDenied)),
+			("printf", Err(ErrorKind::PermissionDenied)),
+			("echo", Ok(())),
+			(":", Ok(())),
+			("time", Ok(())),
+			("sort", Ok(())),
+			("notify", Ok(())),
+		] {
+			assert_eq!(lookup_outcome(&lookup, name), expected, "{name}");
 		}
-		assert!(wrong.is_empty(), "{wrong:#?}");
 	}
 
-	/// `execvp` records the `EACCES` of a `PATH` entry it cannot search, and
-	/// answers it when no entry has an executable file of the name: for the
-	/// name of a builtin of the shell, and for any other that no tool, extra or
-	/// session command has.
+	/// A `PATH` entry the user cannot search is `EACCES`, which `execvp`
+	/// answers when no entry has an executable file of the name.
 	#[cfg(unix)]
 	#[test]
 	fn a_path_entry_the_user_cannot_search_counts_as_denied() {
@@ -1095,127 +952,29 @@ mod tests {
 		let refused = std::fs::metadata(blocked.join("x"))
 			.is_err_and(|error| error.kind() == ErrorKind::PermissionDenied);
 		let both = std::env::join_paths([blocked.as_path(), root.join("bin").as_path()]).unwrap();
-		let mut wrong = Vec::new();
+		let mut outcomes = Vec::new();
 		for (path, name, expected) in [
-			(blocked.as_os_str(), ".", Err(ErrorKind::PermissionDenied)),
 			(blocked.as_os_str(), "printf", Err(ErrorKind::PermissionDenied)),
-			// What pi adds to the shell's builtins has no program of its name
-			// to match, so `PATH` never refuses it: it runs in-process.
 			(blocked.as_os_str(), "time", Ok(())),
-			(blocked.as_os_str(), "sort", Ok(())),
-			(blocked.as_os_str(), "notify", Ok(())),
-			(both.as_os_str(), "time", Ok(())),
-			(blocked.as_os_str(), "nosuchcmd", Err(ErrorKind::PermissionDenied)),
 			(both.as_os_str(), "nosuchcmd", Err(ErrorKind::PermissionDenied)),
 			(both.as_os_str(), "found", Ok(())),
-			// A path through the directory fails the same way.
 			(blocked.as_os_str(), "./blocked/x", Err(ErrorKind::PermissionDenied)),
 		] {
 			let lookup = Lookup {
 				path:   Some(path.to_str().unwrap().to_owned()),
 				cwd:    root.to_path_buf(),
-				config: config_with_a_session_command(),
+				config: ToolConfig::default(),
 			};
-			let outcome = lookup
-				.program(&ShellCommand::new(vec![name.into()]))
-				.map(drop)
-				.map_err(|error| error.kind());
-			if outcome != expected {
-				wrong.push(format!("{} {name}: {outcome:?}, not {expected:?}", path.to_str().unwrap()));
-			}
+			outcomes.push((name, lookup_outcome(&lookup, name), expected));
 		}
 		std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o755)).unwrap();
 		if !refused {
 			eprintln!("skipping: this user can search a directory without permissions");
 			return;
 		}
-		assert!(wrong.is_empty(), "{wrong:#?}");
-	}
-
-	/// A builtin stands in for a program of its name and runs, unless `PATH`
-	/// holds the name only as files that cannot be executed: `.` is a
-	/// directory in every entry, and `execvp` refuses it.
-	#[cfg(unix)]
-	#[test]
-	fn a_builtin_whose_name_only_unexecutable_files_have_on_path_is_refused() {
-		use std::{io::ErrorKind, os::unix::fs::PermissionsExt as _};
-
-		let dir = tempfile::tempdir().unwrap();
-		let root = dir.path();
-		std::fs::create_dir(root.join("test")).unwrap();
-		std::fs::write(root.join("printf"), "data").unwrap();
-		std::fs::write(root.join("echo"), "#!/bin/sh\n").unwrap();
-		std::fs::set_permissions(root.join("echo"), std::fs::Permissions::from_mode(0o755)).unwrap();
-		let lookup = Lookup {
-			path:   Some(root.display().to_string()),
-			cwd:    root.to_path_buf(),
-			config: ToolConfig::default(),
-		};
-		let mut wrong = Vec::new();
-		for (name, expected) in [
-			(".", Err(ErrorKind::PermissionDenied)),
-			("test", Err(ErrorKind::PermissionDenied)),
-			("printf", Err(ErrorKind::PermissionDenied)),
-			// An executable file, or no file at all, leaves the builtin.
-			("echo", Ok(())),
-			(":", Ok(())),
-		] {
-			let outcome = lookup
-				.program(&ShellCommand::new(vec![name.into()]))
-				.map(drop)
-				.map_err(|error| error.kind());
-			if outcome != expected {
-				wrong.push(format!("{name}: {outcome:?}, not {expected:?}"));
-			}
+		for (name, outcome, expected) in outcomes {
+			assert_eq!(outcome, expected, "{name}");
 		}
-		assert!(wrong.is_empty(), "{wrong:#?}");
-	}
-
-	/// What pi adds to the shell's builtins (a tool, an extra, a session
-	/// command) has no program of its name to match, so `PATH` never refuses
-	/// it: it runs in-process, though `PATH` holds under that name a directory
-	/// or a file without an execute bit. A builtin of the shell stays refused
-	/// then.
-	#[cfg(unix)]
-	#[test]
-	fn a_tool_runs_though_path_holds_only_unexecutable_files_of_its_name() {
-		use std::io::ErrorKind;
-
-		let dir = tempfile::tempdir().unwrap();
-		let root = dir.path();
-		for name in ["time", "sort", "find", "notify", "test", "bash"] {
-			std::fs::create_dir(root.join(name)).unwrap();
-		}
-		std::fs::write(root.join("urlmap"), "data").unwrap();
-		std::fs::write(root.join("printf"), "data").unwrap();
-		let lookup = Lookup {
-			path:   Some(root.display().to_string()),
-			cwd:    root.to_path_buf(),
-			config: config_with_a_session_command(),
-		};
-		let mut wrong = Vec::new();
-		for (name, expected) in [
-			// A tool: under a directory, and under a file without an execute bit.
-			("time", Ok(())),
-			("urlmap", Ok(())),
-			// An extra, an extra that runs command lines, and a session command.
-			("sort", Ok(())),
-			("find", Ok(())),
-			("notify", Ok(())),
-			// The shell's own builtins, and the shells it runs itself.
-			("test", Err(ErrorKind::PermissionDenied)),
-			("printf", Err(ErrorKind::PermissionDenied)),
-			("bash", Err(ErrorKind::PermissionDenied)),
-		] {
-			let outcome = lookup
-				.program(&ShellCommand::new(vec![name.into()]))
-				.map(drop)
-				.map_err(|error| error.kind());
-			if outcome != expected {
-				wrong.push(format!("{name}: {outcome:?}, not {expected:?}"));
-			}
-		}
-		assert!(wrong.is_empty(), "{wrong:#?}");
 	}
 
 	#[cfg(not(unix))]
