@@ -30,6 +30,8 @@ test.each([
 	["http://172.15.0.1/v1", false],
 	["http://172.32.0.1/v1", false],
 	["http://gpu-box.local:11434", true],
+	["http://localhost.:8000/v1", false],
+	["http://mybox.local.:8000/v1", false],
 	["https://token-plan-sgp.xiaomimimo.com/anthropic", true],
 	["not a url", false],
 ])("infers append-only from the endpoint %s", (baseUrl, enabled) => {

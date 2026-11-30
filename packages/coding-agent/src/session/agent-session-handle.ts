@@ -50,7 +50,7 @@ import type { CustomMessage } from "./messages";
 import type { ServingModel } from "./retry-fallback-chains";
 import type { AdvisorStatusOverviewEntry } from "./session-advisors";
 import type { SessionContext, TranscriptSessionContextOptions } from "./session-context";
-import type { ModelUsageRecord, SessionEntry, UsageStatistics } from "./session-entries";
+import type { ModelUsageRecord, SessionEntry, SessionSpend, UsageStatistics } from "./session-entries";
 
 /** Session-manager reads other agents' code performs on a session it does not own. */
 export interface AgentSessionManagerHandle {
@@ -64,6 +64,8 @@ export interface AgentSessionManagerHandle {
 	getArtifactsDir(): string | null;
 	/** Cumulative usage, including off-transcript model calls and nested task results. */
 	getUsageStatistics(): UsageStatistics;
+	/** Spend the session held when it was forked; its counters start from zero above it. */
+	getForkBaseline(): SessionSpend | undefined;
 }
 
 /** Live agent-loop state other agents' code reads on a session it does not own. */
