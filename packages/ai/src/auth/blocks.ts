@@ -55,6 +55,19 @@ export function modelAccountPolicyBlockScope(modelId: string | undefined): strin
 	return `${MODEL_ACCOUNT_POLICY_BLOCK_SCOPE_PREFIX}${modelId}`;
 }
 
+const MODEL_USAGE_LIMIT_BLOCK_SCOPE_PREFIX = "model-limit:";
+
+/**
+ * Scope key for a usage or rate limit the provider stated for one model only
+ * (Devin "rate limit for this model"), keyed like {@link modelAccountPolicyBlockScope}.
+ * Unlike a policy refusal it carries a reset, so a sibling blocked under it
+ * still offers a retry time.
+ */
+export function modelUsageLimitBlockScope(modelId: string | undefined): string | undefined {
+	if (!modelId || modelId.includes("\0")) return undefined;
+	return `${MODEL_USAGE_LIMIT_BLOCK_SCOPE_PREFIX}${modelId}`;
+}
+
 const SERVICE_TIER_BLOCK_SCOPE_PREFIX = "service-tier:";
 
 /**
@@ -72,16 +85,18 @@ export function serviceTierBlockScope(
 	return `${SERVICE_TIER_BLOCK_SCOPE_PREFIX}${serviceTier}:${modelId}`;
 }
 
-/** Scope keys that a request must check, including model-policy constraints. */
+/** Scope keys that a request must check, including model-policy and model-limit constraints. */
 export function credentialBlockScopesForRequest(
 	strategy: CredentialRankingStrategy | undefined,
 	rankingContext: CredentialRankingContext,
 	blockScope: string | undefined,
 ): readonly string[] {
 	const scopes = strategy?.blockScopes?.(rankingContext) ?? (blockScope ? [blockScope] : []);
-	const modelPolicyScope = modelAccountPolicyBlockScope(rankingContext.modelId);
-	if (!modelPolicyScope || scopes.includes(modelPolicyScope)) return scopes;
-	return [...scopes, modelPolicyScope];
+	const modelScopes = [
+		modelAccountPolicyBlockScope(rankingContext.modelId),
+		modelUsageLimitBlockScope(rankingContext.modelId),
+	].filter((scope): scope is string => scope !== undefined && !scopes.includes(scope));
+	return modelScopes.length === 0 ? scopes : [...scopes, ...modelScopes];
 }
 
 /**
