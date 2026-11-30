@@ -20,11 +20,10 @@ import { appInterruptKeys } from "../../../config/keybindings/matchers";
 import { terminalPaddingX } from "../terminal-padding";
 import { expandKeyLabel, keyLabel } from "../../keys/hints";
 import type { ExecRunTerm } from "../../transcript/exec-run";
+import { findChild, styledBashRows } from "../tools/bash";
 import { imageLink } from "../tools/file-common";
+import { PREVIEW_WINDOW_ROWS as PREVIEW_ROWS } from "../tools/frame";
 import { toolProps } from "../tools/look";
-
-/** Output rows a collapsed run shows. */
-const PREVIEW_ROWS = 20;
 
 /** A full-width rule with an optional label after three rule cells. */
 function rule(theme: Theme, color: string, width: number, label?: string): string {
@@ -57,14 +56,18 @@ function paintExecRun(node: UiNode, cx: PaintContext): Block {
 		const code = highlightCode(source, term.lang, theme);
 		rows.push(...padded(code.map((line, i) => (i === 0 ? `${prompt} ${line}` : `${indent}${line}`)).join("\n")));
 	}
-	const lines = term.lines.map(line => (term.styled ? line : theme.fg("muted", line)));
+	const styled = styledBashRows(findChild(node, "output"), theme, expanded ? undefined : PREVIEW_ROWS);
+	let lines = styled ?? term.lines;
+	if (!expanded && lines.length > PREVIEW_ROWS) lines = lines.slice(-PREVIEW_ROWS);
+	if (!styled && !term.styled) lines = lines.map(line => theme.fg("muted", line));
 	if (lines.length > 0) {
 		const wrapped = lines.flatMap(line => {
 			const parts = wrap(line, inner);
 			return parts.length > 0 ? parts : [""];
 		});
 		const shown = expanded ? wrapped : wrapped.slice(-PREVIEW_ROWS);
-		rows.push("", ...shown.map(row => pad + row));
+		rows.push("");
+		for (const row of shown) rows.push(pad + row);
 	}
 	const pictures = cx.images && term.images.length > 0 ? node.children().filter(child => child.kind === "image") : [];
 	term.images.forEach((image, index) => {

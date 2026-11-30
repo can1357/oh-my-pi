@@ -320,6 +320,28 @@ describe("UiHelpers.renderInitialMessages — responsiveness", () => {
 	});
 });
 
+it("restores saved shell output in full rather than treating it as a streaming tail", async () => {
+	const output = ["FIRST_SAVED_LINE", ...Array<string>(110).fill("middle"), "LAST_SAVED_LINE"].join("\n");
+	const harness = makeRenderCtx(
+		transcriptWith([
+			{
+				role: "bashExecution",
+				command: "cat recorded.txt",
+				output,
+				exitCode: 0,
+				cancelled: false,
+				truncated: false,
+				timestamp: 1,
+			},
+		]),
+	);
+	contextDisplay(harness.ctx).toolOutputExpanded.set(true);
+	await harness.helpers.renderInitialMessages();
+	const expanded = harness.text();
+	expect(expanded).toContain("FIRST_SAVED_LINE");
+	expect(expanded).toContain("LAST_SAVED_LINE");
+});
+
 describe("UiHelpers.renderInitialMessages — image replay", () => {
 	const evalDetails = {
 		language: "python",

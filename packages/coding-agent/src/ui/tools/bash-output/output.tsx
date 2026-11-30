@@ -1,0 +1,58 @@
+/** @jsxImportSource @oh-my-pi/pi-tui */
+/**
+ * A Bash run's output pane. A known format draws file content in its grammar, or selected and
+ * numbered source rows one by one; anything else is the run's terminal output ({@link RunOutput}).
+ *
+ * Terminal look: `styledBashRows` (`src/ui/styles/tools/bash.ts`) paints the rows in {@link BashOutputTerm}.
+ */
+import { countNewlines } from "@oh-my-pi/pi-utils";
+import type { JSXNode } from "@oh-my-pi/pi-tui";
+import type { TspText } from "@oh-my-pi/pi-wire";
+import { PREVIEW_WINDOW_ROWS } from "../../styles/tools/frame";
+import { RunOutput } from "../run";
+import type { BashOutputFormat } from "./classify";
+import { earlierLinesLabel, styledBashOutput } from "./style";
+
+/** Theme-independent styled rows behind an output node, so the terminal does not style them again. */
+export interface BashOutputTerm {
+	readonly rows: readonly TspText[];
+}
+
+/** Follows the output's tail, clamped to the last `previewLines` lines unless `expanded`. */
+export function BashRunOutput(props: {
+	readonly output: string;
+	readonly role: string;
+	readonly previewLines: number;
+	readonly format: BashOutputFormat | undefined;
+	readonly expanded: boolean;
+}): JSXNode {
+	const { format } = props;
+	if (!format) return <RunOutput output={props.output} role={props.role} previewLines={props.previewLines} />;
+	if (typeof format === "object") {
+		// Style every row either view can show: the native fold and the terminal's taller tail window.
+		const preview = props.expanded ? undefined : props.previewLines;
+		const { spans, rows } = styledBashOutput(props.output, format, preview, PREVIEW_WINDOW_ROWS);
+		return (
+			<text
+				key="output"
+				role={props.role}
+				text={props.output}
+				spans={spans}
+				wrap="char"
+				term={{ rows } satisfies BashOutputTerm}
+			/>
+		);
+	}
+	// A code preview clamps the head. Fold the earlier lines instead: output follows the tail.
+	const hidden = props.expanded ? 0 : countNewlines(props.output) + 1 - props.previewLines;
+	return (
+		<code
+			key="output"
+			role={props.role}
+			lang={format}
+			text={props.output}
+			wrap
+			folds={hidden > 0 ? [{ from: 1, to: hidden, label: earlierLinesLabel(hidden) }] : undefined}
+		/>
+	);
+}

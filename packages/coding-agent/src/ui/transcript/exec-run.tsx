@@ -2,8 +2,8 @@
 /**
  * A command or cell the user ran from the composer (`!cmd`, `$code`; `!!`/`$$`
  * when excluded from context), shown in the transcript as the agent's own
- * `tool` frame with a `you` badge: one run box (the source, the output as an
- * `ansi` terminal following its tail, the foot) and any images below it.
+ * `tool` frame with a `you` badge: one run box (source, tail-following terminal
+ * output or highlighted file content, foot) and any images below it.
  *
  * {@link ExecRun} holds the run's state as the session reports it (output
  * chunks, PTY bytes, completion, expand state); {@link ExecRunBlock} is its
@@ -17,7 +17,11 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspCardStatus, TspTone } from "@oh-my-pi/pi-wire";
 import type { MinimizedMeta, TruncationMeta } from "../../tools/output-meta-format";
 import { formatArtifactErrorNotice, formatTruncationMetaNotice } from "../../tools/output-meta-format";
-import { formatMinimized, RunBox, RunFoot, RunInput, RunOutput, type RunState } from "../tools/run";
+import type { BashOutputFormat } from "../tools/bash-output/classify";
+import { BashRunOutput } from "../tools/bash-output/output";
+import { bashOutputFormat } from "../tools/bash-output/source";
+import { plainShellOutput } from "../tools/bash-output/style";
+import { formatMinimized, RunBox, RunFoot, RunInput, type RunState } from "../tools/run";
 import { imageBlob, inlineImageTerm } from "./messages/image";
 import { imagePlaceholder, imageSize } from "./tool-block";
 import { ptyKeyBytes } from "../overlays/panels/pty-console";
@@ -43,6 +47,8 @@ export interface ExecCompletion {
 	/** The final output, replacing what streamed. */
 	readonly output?: string;
 	readonly truncation?: TruncationMeta;
+	/** Some lines were cut at the output column cap. */
+	readonly columnTruncated?: boolean;
 	readonly artifactError?: unknown;
 	readonly minimized?: MinimizedMeta;
 	readonly images?: readonly ExecImage[];
@@ -86,15 +92,8 @@ export type ExecRunTerm = {
 const MAX_LINE_CELLS = 4000;
 /** Output lines kept while a run streams (5 × the collapsed preview). */
 const STREAMING_LINE_CAP = 100;
-/** Collapsed output rows of the run box's `ansi` node. */
+/** Collapsed output rows of the run box's output node. */
 const OUTPUT_PREVIEW_LINES = 10;
-
-/** A line clamped to {@link MAX_LINE_CELLS} with a note of what was cut. */
-function clampLine(line: string): string {
-	const width = visibleWidth(line);
-	if (width <= MAX_LINE_CELLS) return line;
-	return `${truncate(line, MAX_LINE_CELLS, "")}… [${width - MAX_LINE_CELLS} visible columns omitted]`;
-}
 
 const RUN_STATE: Record<ExecStatus, RunState> = {
 	running: "running",
@@ -125,12 +124,22 @@ export class ExecRun {
 	readonly #completion = signal<ExecCompletion | undefined>(undefined);
 	readonly #expanded = signal(false);
 	readonly #pty = signal(false);
+	readonly #outputFormat: Signal<BashOutputFormat | undefined>;
+	readonly #cropped = signal(false);
+	readonly #displayFormat: Accessor<BashOutputFormat | undefined>;
+	/** The format a trailing CR suspended until the next chunk proves it was CRLF. */
+	#formatBeforeCR: BashOutputFormat | undefined;
+	/** The retained prefix and omission count of a still-streaming overlong line. */
+	#clippedLine: { head: string; omitted: number } | undefined;
 	readonly #ptyViewport: { readonly cols: number; readonly rows: number };
 	#replay: PtyReplay | undefined;
+	#ptyWrites = 0;
 
 	constructor(options: ExecRunOptions) {
 		this.kind = options.kind;
 		this.source = options.source;
+		this.#outputFormat = signal(this.kind === "bash" ? bashOutputFormat(this.source) : undefined);
+		this.#displayFormat = computed(() => (this.#cropped() ? undefined : this.#outputFormat()));
 		this.excluded = options.excluded ?? false;
 		this.language = options.language ?? "python";
 		this.#now = options.now ?? Date.now;
@@ -163,6 +172,37 @@ export class ExecRun {
 		return this.#pty;
 	}
 
+	/** Controls are checked before the PTY replay or completion sanitizer can erase them. */
+	get outputFormat(): Accessor<BashOutputFormat | undefined> {
+		return this.#displayFormat;
+	}
+
+	#observeOutput(chunk: string): void {
+		if (!chunk) return;
+		const format = this.#formatBeforeCR ?? this.#outputFormat.peek();
+		if (!format) return;
+		// An isolated CR is cursor movement. Suspend styling until the next chunk proves CRLF.
+		const endsCR = chunk.endsWith("\r");
+		const plain =
+			(!this.#formatBeforeCR || chunk.startsWith("\n")) && plainShellOutput(endsCR ? chunk.slice(0, -1) : chunk);
+		this.#formatBeforeCR = plain && endsCR ? format : undefined;
+		this.#outputFormat.set(plain && !endsCR ? format : undefined);
+	}
+
+	#clampLine(line: string, open = false): string {
+		const width = visibleWidth(line);
+		let clipped = this.#clippedLine;
+		if (clipped) clipped.omitted += width;
+		else {
+			if (width <= MAX_LINE_CELLS) return line;
+			const head = truncate(line, MAX_LINE_CELLS, "");
+			clipped = { head, omitted: width - visibleWidth(head) };
+			this.#cropped.set(true); // The omission notice is not file content.
+		}
+		this.#clippedLine = open ? clipped : undefined;
+		return `${clipped.head}… [${clipped.omitted} visible columns omitted]`;
+	}
+
 	/** Ms run so far, or in total once settled (read untracked: the terminal counts on). */
 	elapsedMs(): number {
 		return Math.max(0, Math.round((this.#endedAt() ?? untrack(() => this.#now())) - this.#startedAt));
@@ -170,22 +210,56 @@ export class ExecRun {
 
 	/** A chunk of plain output: continues the last line, adds the rest. */
 	appendOutput(chunk: string): void {
-		if (this.#pty.peek()) return;
-		const incoming = chunk.split("\n").map(clampLine);
-		const lines = [...this.#lines.peek()];
-		if (lines.length > 0 && incoming.length > 0)
-			lines[lines.length - 1] = clampLine(`${lines[lines.length - 1]}${incoming.shift()}`);
-		lines.push(...incoming);
-		this.#lines.set(lines.length > STREAMING_LINE_CAP ? lines.slice(-STREAMING_LINE_CAP) : lines);
+		if (!chunk || this.#pty.peek() || this.#status.peek() !== "running") return;
+		this.#observeOutput(chunk);
+		// Split only the retained suffix: one write can contain hundreds of thousands of lines.
+		let cut = chunk.length;
+		for (let n = 0; n < STREAMING_LINE_CAP && cut >= 0; n++) {
+			cut = cut > 0 ? chunk.lastIndexOf("\n", cut - 1) : -1;
+		}
+		const incoming = chunk.slice(cut + 1).split("\n");
+		const previous = this.#lines.peek();
+		const retained = cut < 0 ? Math.max(0, previous.length - 1) : 0;
+		const dropped = Math.max(0, retained + incoming.length - STREAMING_LINE_CAP);
+		if (cut >= 0 || dropped) this.#cropped.set(true); // The tail no longer has its lexical context.
+		if (cut >= 0) this.#clippedLine = undefined;
+		const lines = previous.slice(dropped, retained);
+		for (let i = 0; i < incoming.length; i++) {
+			const prefix = i === 0 && cut < 0 && !this.#clippedLine ? (previous.at(-1) ?? "") : "";
+			lines.push(this.#clampLine(prefix + incoming[i]!, i === incoming.length - 1));
+		}
+		this.#lines.set(lines);
 	}
 
 	/** Raw terminal bytes of a PTY run; resolves once they are on screen. */
 	async appendPtyChunk(chunk: string): Promise<void> {
 		if (this.#status.peek() !== "running") return;
+		this.#observeOutput(chunk);
 		this.#pty.set(true);
 		this.#replay ??= new PtyReplay(this.#ptyViewport);
-		await this.#replay.write(chunk);
-		this.#lines.set(this.#replay.rows(false));
+		this.#ptyWrites++;
+		try {
+			await this.#replay.write(chunk);
+		} finally {
+			this.#ptyWrites--;
+			this.#refreshReplay();
+		}
+	}
+
+	#refreshReplay(): void {
+		const replay = this.#replay;
+		if (!replay) return;
+		const settled = this.#status.peek() !== "running";
+		// The PTY callback delivers bytes without awaiting their replay. Let the
+		// last accepted write publish the full scrollback before releasing it.
+		if (settled && this.#ptyWrites > 0) return;
+		const { rows, completeLines } = replay.rows(settled);
+		this.#cropped.set(!completeLines);
+		this.#lines.set(rows);
+		if (settled) {
+			replay.dispose();
+			this.#replay = undefined;
+		}
 	}
 
 	/** The bytes `key` sends the run's PTY (cursor keys follow the program's application-cursor mode). */
@@ -195,6 +269,21 @@ export class ExecRun {
 
 	/** The run ended: exit code (none when cancelled), final output and notes. */
 	setComplete(exitCode: number | undefined, cancelled: boolean, completion?: ExecCompletion): void {
+		this.#formatBeforeCR = undefined;
+		this.#clippedLine = undefined;
+		// Only output the run printed whole is the file's content.
+		if (
+			this.#outputFormat.peek() &&
+			(exitCode !== 0 ||
+				cancelled ||
+				completion?.truncation ||
+				completion?.columnTruncated ||
+				completion?.artifactError !== undefined ||
+				completion?.minimized ||
+				completion?.images?.length ||
+				(completion?.output !== undefined && !plainShellOutput(completion.output)))
+		)
+			this.#outputFormat.set(undefined);
 		this.#exitCode.set(exitCode);
 		this.#status.set(cancelled ? "cancelled" : exitCode !== undefined && exitCode !== 0 ? "error" : "complete");
 		if (this.#endedAt.peek() === undefined) this.#endedAt.set(this.#now());
@@ -205,12 +294,11 @@ export class ExecRun {
 				: completion,
 		);
 		if (this.#replay) {
-			this.#lines.set(this.#replay.rows(true));
-			this.#replay.dispose();
-			this.#replay = undefined;
+			this.#refreshReplay();
 		} else if (completion?.output !== undefined) {
 			const clean = sanitizeText(completion.output);
-			this.#lines.set(clean ? clean.split("\n").map(clampLine) : []);
+			this.#cropped.set(false); // The authoritative output replaces the streaming window.
+			this.#lines.set(clean ? clean.split("\n").map(line => this.#clampLine(line)) : []);
 		}
 	}
 
@@ -252,10 +340,12 @@ export function ExecRunBlock(props: { readonly run: ExecRun }): JSXNode {
 		const running = status === "running";
 		return { status, ms, running };
 	});
-	// PTY rows are replayed onto the theme's output color.
+	// Even a plain PTY row carries a replay-generated SGR reset. Strip that only
+	// when the raw bytes proved eligible; otherwise keep the existing replay look.
 	const lines = computed(() => {
 		const rows = run.lines();
 		if (!run.pty()) return rows;
+		if (run.outputFormat()) return rows.map(sanitizeText);
 		const base = currentTheme().fgSgr("muted");
 		return rows.map(row => (row ? styleReplayedRow(row, base) : ""));
 	});
@@ -309,8 +399,10 @@ export function ExecRunBlock(props: { readonly run: ExecRun }): JSXNode {
 							wrap={shell}
 						/>
 						{text.length > 0 && (
-							<RunOutput
+							<BashRunOutput
 								output={text}
+								format={run.outputFormat()}
+								expanded={run.expanded()}
 								role={shell ? "omp.tool.bash.output" : "omp.tool.eval.output"}
 								previewLines={OUTPUT_PREVIEW_LINES}
 							/>
