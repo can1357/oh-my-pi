@@ -18,7 +18,7 @@ import { diffWords } from "@oh-my-pi/pi-natives";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import type { TspDiffHunk } from "@oh-my-pi/pi-wire";
 import type { Theme } from "../theme/contract";
-import { highlightCode } from "./highlight";
+import { highlightCodeRuns } from "./highlight";
 import { languageFromPath } from "./lang";
 import { replaceTabs, spaces, TAB_WIDTH, visibleWidth, wrap } from "./width";
 
@@ -110,18 +110,25 @@ function highlightContext(
 ): Map<number, string> {
 	const out = new Map<number, string>();
 	if (lang === undefined) return out;
+	// Row indices of each run; one cache entry holds the whole diff's runs.
+	const runs: number[][] = [];
 	let run: number[] = [];
-	const flush = (): void => {
-		if (run.length === 0) return;
-		const lines = highlightCode(run.map(index => rows[index]!.content).join("\n"), lang, theme);
-		run.forEach((index, i) => out.set(index, lines[i] ?? rows[index]!.content));
-		run = [];
-	};
 	rows.forEach((row, index) => {
 		if (row !== undefined && row.marker === " " && !isCollapseMarker(row)) run.push(index);
-		else flush();
+		else if (run.length > 0) {
+			runs.push(run);
+			run = [];
+		}
 	});
-	flush();
+	if (run.length > 0) runs.push(run);
+	if (runs.length === 0) return out;
+	const lines = highlightCodeRuns(
+		runs.map(indices => indices.map(index => rows[index]!.content).join("\n")),
+		lang,
+		theme,
+	);
+	let line = 0;
+	for (const indices of runs) for (const index of indices) out.set(index, lines[line++] ?? rows[index]!.content);
 	return out;
 }
 
