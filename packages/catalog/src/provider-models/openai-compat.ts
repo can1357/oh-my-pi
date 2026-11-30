@@ -5521,33 +5521,22 @@ export function scalewayModelManagerOptions(config?: ProviderConfig): ModelManag
 	});
 }
 
-/** Verda: authoritative per-project roster; the KDL seed is each live row's reference. */
-export function verdaModelManagerOptions(config?: SimpleProviderConfig): ModelManagerOptions<"openai-completions"> {
-	const defaultBaseUrl = getDefaultModelDiscoveryBaseUrl("verda")!;
+/**
+ * Gateways whose `/models` roster belongs to the key that asked (Verda,
+ * ParamHub): discovery is authoritative and cached per key, and the KDL seed
+ * is each live row's reference.
+ */
+export function perKeyRosterModelManagerOptions(
+	providerId: "verda" | "paramhub",
+	config?: SimpleProviderConfig,
+): ModelManagerOptions<"openai-completions"> {
+	const defaultBaseUrl = getDefaultModelDiscoveryBaseUrl(providerId)!;
 	return createOpenAICompatibleModelManagerOptions({
 		api: "openai-completions",
-		providerId: "verda",
+		providerId,
 		defaultBaseUrl,
 		config,
-		cacheProviderId: resolveModelCacheProviderId("verda", {
-			apiKey: config?.apiKey,
-			baseUrl: config?.baseUrl ?? defaultBaseUrl,
-		}),
-		dynamicModelsAuthoritative: true,
-		requireApiKey: true,
-		mapModel: mapWithBundledReference,
-	});
-}
-
-/** ParamHub: authoritative per-key roster of bare ids; the KDL seed is each live row's reference. */
-export function paramhubModelManagerOptions(config?: SimpleProviderConfig): ModelManagerOptions<"openai-completions"> {
-	const defaultBaseUrl = getDefaultModelDiscoveryBaseUrl("paramhub")!;
-	return createOpenAICompatibleModelManagerOptions({
-		api: "openai-completions",
-		providerId: "paramhub",
-		defaultBaseUrl,
-		config,
-		cacheProviderId: resolveModelCacheProviderId("paramhub", {
+		cacheProviderId: resolveModelCacheProviderId(providerId, {
 			apiKey: config?.apiKey,
 			baseUrl: config?.baseUrl ?? defaultBaseUrl,
 		}),
