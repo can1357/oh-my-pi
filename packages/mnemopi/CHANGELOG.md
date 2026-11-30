@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.4.0] - 2026-11-30
+
 ### Fixed
 
 - Fixed hosted embedding rebuilds looping forever when the server rejects an input as too long. The input is now clipped again and the rest of the batch still gets embedded. Over-limit errors are no longer retried, and large batches get a longer timeout ([#20450](https://github.com/can1357/oh-my-pi/issues/20450)).

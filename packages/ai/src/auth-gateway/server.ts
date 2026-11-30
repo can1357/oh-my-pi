@@ -74,6 +74,7 @@ import { handleEmbeddings } from "./routes/embeddings";
 import { handleImageEdits, handleImageGenerations } from "./routes/images";
 import { handleRerank } from "./routes/rerank";
 import { handleSpeech } from "./routes/speech";
+import { handleSpotlight } from "./routes/spotlight";
 import { handleSystemOne } from "./routes/systemone";
 import { handleTranscriptions } from "./routes/transcriptions";
 import { handleVideoContent, handleVideoPoll, handleVideoSubmit } from "./routes/video";
@@ -840,6 +841,7 @@ const LOGGABLE_PATHS: Record<string, true> = {
 	"/v1/audio/transcriptions": true,
 	"/v1/embeddings": true,
 	"/v1/rerank": true,
+	"/v1/spotlight": true,
 	"/v1/videos": true,
 	"/v1/models": true,
 	"/v1/pi/models": true,
@@ -962,6 +964,12 @@ export function createAuthGatewayRouter(hostOpts: AuthGatewayRouteOptions): Auth
 			// Rerank, OpenRouter wire.
 			if (req.method === "POST" && pathname === "/v1/rerank") {
 				return await handleRerank(opts, req, peer);
+			}
+
+			// Stencil Spotlight ranking: no catalog model, forwarded to Stencil Cloud
+			// under the gateway's stencil.so credential.
+			if (req.method === "POST" && pathname === "/v1/spotlight") {
+				return await handleSpotlight(opts, req, peer);
 			}
 
 			// Video generation, OpenRouter's asynchronous wire: submit, then poll

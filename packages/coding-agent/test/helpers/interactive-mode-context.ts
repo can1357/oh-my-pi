@@ -210,6 +210,8 @@ export function createMcpManagerStub(overrides?: McpManagerOverrides): MCPManage
 		getConnectionStatus: vi.fn(() => "connected" as const),
 		getConnectedServers: vi.fn(() => []),
 		getAllServerNames: vi.fn(() => []),
+		listServers: vi.fn(() => []),
+		describeServer: vi.fn(() => undefined),
 		getSource: vi.fn(() => undefined),
 		getBuiltinDrops: vi.fn(() => new Map<string, MCPDroppedServer>()),
 		getServerConfig: vi.fn(() => undefined),
