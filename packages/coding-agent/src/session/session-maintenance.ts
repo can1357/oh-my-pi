@@ -26,6 +26,7 @@ import {
 	canReplayRemoteCompactionFrom,
 	collectShakeRegions,
 	COMPACTION_RECOVERY_BAND,
+	COMPACTION_SUMMARY_RETRY_DEFAULTS,
 	compact,
 	compactionContextTokens,
 	countResponsesHistoryTokens,
@@ -6383,6 +6384,7 @@ export class SessionMaintenance {
 
 					let attempt = 0;
 					while (true) {
+						let summaryProviderAttempt = false;
 						try {
 							const convertToLlm = await this.#summaryConvertToLlm(preparation, candidate, autoCompactionSignal);
 							compactResult = await compact(
@@ -6399,13 +6401,12 @@ export class SessionMaintenance {
 									...this.#sessionSummaryOptions(candidate, convertToLlm, telemetry),
 									initiatorOverride: "agent",
 									codexCompaction,
-									// This loop already retries the whole compaction attempt on
-									// transient errors, so the summarization oneshots must not
-									// retry too — the budgets would multiply and each outer
-									// wait would stack on top of an inner backoff.
-									oneshotRetry: false,
+									// Soft split summaries recover independently: a failed prefix does not repeat a
+									// successful history request. The outer loop still owns other methods and candidates.
+									oneshotRetry: summaryRetry,
 									// The default transport, wrapped so every provider attempt is journaled.
 									completeImpl: async (requestModel, requestContext, requestOptions) => {
+										summaryProviderAttempt = true;
 										const message = await completeSimple(requestModel, requestContext, requestOptions);
 										journal?.(message);
 										return message;
@@ -6458,6 +6459,7 @@ export class SessionMaintenance {
 							// transient/usage-limit arms, which a provider blob can trip on
 							// coincidence alone.
 							const shouldRetry =
+								!(summaryRetry && summaryProviderAttempt) &&
 								retrySettings.enabled &&
 								attempt < retrySettings.maxRetries &&
 								!AIError.is(id, AIError.Flag.ContextOverflow) &&
