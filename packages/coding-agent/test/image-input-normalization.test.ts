@@ -36,7 +36,7 @@ describe("normalizeModelContextImages", () => {
 			}),
 		);
 
-		const result = await normalizeModelContextImages(images);
+		const result = await normalizeModelContextImages(images, { autoResize: true });
 		expect(result).toHaveLength(2);
 		for (const image of result!) {
 			expect(image.type).toBe("image");
