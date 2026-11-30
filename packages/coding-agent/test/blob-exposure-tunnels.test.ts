@@ -114,15 +114,43 @@ afterAll(async () => {
 	fs.rmSync(fakeBinDir, { recursive: true, force: true });
 });
 
+/** Trimmed `nokey@localhost.run -- --output json` capture: banner, tunnel registration, free-tier notice. */
+const LOCALHOST_RUN_OUTPUT = [
+	"To set up and manage custom domains go to https://admin.localhost.run/",
+	JSON.stringify({
+		specversion: "1.0",
+		type: "run.localhost.tunnel.registered",
+		subject: "39847a4a58db87.app.lhr.life",
+		data: {
+			address: "39847a4a58db87.app.lhr.life",
+			message:
+				"39847a4a58db87.app.lhr.life tunneled with tls termination, https://39847a4a58db87.app.lhr.life\r\nsee https://admin.localhost.run",
+			port: 80,
+			requested_address: "",
+		},
+	}),
+	JSON.stringify({
+		type: "run.localhost.tunnel.notice",
+		data: { message: "The free tier is busy, see https://admin.localhost.run", stage: "capped" },
+	}),
+];
+
 describe("tunnel URL parsers", () => {
+	it("reads localhost.run's tunnel address, not the banner or notice URLs", () => {
+		expect(LOCALHOST_RUN_OUTPUT.map(parseLocalhostRunUrl)).toEqual([
+			null,
+			"https://39847a4a58db87.app.lhr.life",
+			null,
+		]);
+	});
+
 	it.each([
-		[parseLocalhostRunUrl, '{"type":"registered","domain":"quiet-owl.lhr.life"}', "https://quiet-owl.lhr.life"],
 		[
 			parseLocalhostRunUrl,
-			"Connect to https://quiet-owl.localhost.run for TLS termination",
-			"https://quiet-owl.localhost.run",
+			'{"type":"run.localhost.tunnel.registered","data":{"address":"blobs.example.test"}}',
+			null,
 		],
-		[parseLocalhostRunUrl, '{"type":"registered","domain":17}', null],
+		[parseLocalhostRunUrl, '{"type":"run.localhost.tunnel.registered","data":{"address":17}}', null],
 		[
 			parseDevtunnelUrl,
 			"Hosting port 43127 at https://blue-43127.use2.devtunnels.ms/",
@@ -189,8 +217,8 @@ describe("startExposure tunnel adapters", () => {
 	const adapters: { config: ExposureConfig; banner: string; url: string; args: string[] }[] = [
 		{
 			config: exposure("localhost-run"),
-			banner: '{"type":"registered","domain":"quiet-owl.lhr.life"}',
-			url: "https://quiet-owl.lhr.life",
+			banner: LOCALHOST_RUN_OUTPUT.join("\n"),
+			url: "https://39847a4a58db87.app.lhr.life",
 			args: [...sshOptions, "-R", `80:127.0.0.1:${PORT}`, "nokey@localhost.run", "--", "--output", "json"],
 		},
 		{

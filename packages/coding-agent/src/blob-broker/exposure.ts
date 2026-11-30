@@ -100,23 +100,31 @@ export function parseTailscaleUrl(line: string): string | null {
 	return match ? match[0].replace(/\/+$/, "") : null;
 }
 
-/** Registered localhost.run TLS origin from its JSON or text output. */
+/**
+ * Tunnel origin from the `run.localhost.tunnel.registered` CloudEvent that
+ * `nokey@localhost.run -- --output json` emits. Banner and notice lines also
+ * carry localhost.run URLs (e.g. `https://admin.localhost.run/`), so only the
+ * registered event's `data.address` is trusted.
+ */
 export function parseLocalhostRunUrl(line: string): string | null {
-	if (line.includes('"domain"')) {
-		try {
-			const parsed = JSON.parse(line) as { type?: string; domain?: string };
-			if (
-				parsed.type === "registered" &&
-				typeof parsed.domain === "string" &&
-				/^[a-z0-9-]+\.(?:lhr\.life|lhr\.rocks|localhost\.run)$/i.test(parsed.domain)
-			) {
-				return `https://${parsed.domain.toLowerCase()}`;
-			}
-		} catch {
-			// localhost.run may interleave its JSON events with SSH diagnostics.
-		}
+	if (!line.includes("tunnel.registered")) return null;
+	let event: { type?: unknown; data?: { address?: unknown } } | null;
+	try {
+		event = JSON.parse(line);
+	} catch {
+		// localhost.run interleaves its JSON events with a text banner.
+		return null;
 	}
-	return /https:\/\/[a-z0-9-]+\.(?:lhr\.life|lhr\.rocks|localhost\.run)/i.exec(line)?.[0] ?? null;
+	const address = event?.data?.address;
+	if (
+		typeof event?.type !== "string" ||
+		!event.type.endsWith(".tunnel.registered") ||
+		typeof address !== "string" ||
+		!/^(?:[a-z0-9-]+\.)+(?:lhr\.life|lhr\.rocks|localhost\.run)$/i.test(address)
+	) {
+		return null;
+	}
+	return `https://${address.toLowerCase()}`;
 }
 
 /** Public HTTPS origin printed by Pinggy's SSH endpoint. */

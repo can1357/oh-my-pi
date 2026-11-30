@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The `localhost-run` image backend now publishes the tunnel's own `https://<id>.app.lhr.life` URL instead of `https://admin.localhost.run` ([#21147](https://github.com/can1357/oh-my-pi/issues/21147))
+
 ## [19.4.0] - 2026-11-30
 
 ### Breaking Changes
