@@ -1,12 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
-import { __resetDirsFromEnvForTests } from "@oh-my-pi/pi-utils";
-import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { HistoryStorage } from "@oh-my-pi/pi-coding-agent/session/history-storage";
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
-import { setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { __resetDirsFromEnvForTests, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
 import { disableStartupChrome } from "./helpers/Ucodingagen27";
 import { createModeTerminal, type ModeTerminal } from "./helpers/mode-terminal";
@@ -39,6 +38,7 @@ describe("Ctrl+R over an editor-area dialog", () => {
 	});
 
 	afterEach(async () => {
+		await mode?.shell.stop();
 		mode?.stop();
 		term?.dispose();
 		mode = undefined;
@@ -111,9 +111,25 @@ describe("Ctrl+R over an editor-area dialog", () => {
 	it("does not reopen the search from inside it", async () => {
 		term!.press("ctrl+r");
 		await term!.settle();
-		const before = term!.screen();
+		term!.type("needle");
+		await term!.settle();
+		expect(screenText()).toContain("needle");
 		term!.press("ctrl+r");
 		await term!.settle();
+		expect(screenText()).toContain("needle");
+	});
+
+	it("ignores the composer's own history-search hook (Vim / and ?) while a dialog is open", async () => {
+		const result = mode!.showHookInput("Type something");
+		await term!.settle();
+		const before = term!.screen();
+
+		mode!.composer.onHistorySearch?.();
+		await term!.settle();
 		expect(term!.screen()).toEqual(before);
+
+		term!.type("ok");
+		term!.press("enter");
+		expect(await result).toBe("ok");
 	});
 });
