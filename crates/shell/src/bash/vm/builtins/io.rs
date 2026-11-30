@@ -592,7 +592,7 @@ fn read_line(
 		};
 		let (data, eof, timed_out) = match answer {
 			ProbeResult::Input { data, eof, timed_out } => (data, eof, timed_out),
-			// Input past `probe::INPUT_LIMIT`: nothing more is kept.
+			// Input past `EngineConfig::input_limit`: nothing more is kept.
 			ProbeResult::Bytes(Err(msg)) => {
 				ctx.err(Diag::Usage { msg: msg.to_string().into() });
 				return Ok((st.finish(), Ended::Eof));

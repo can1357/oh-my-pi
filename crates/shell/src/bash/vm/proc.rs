@@ -1418,8 +1418,9 @@ pub enum Probe {
 	Access { path: BString, mode: u8 },
 	/// PATH search for a command name over `$PATH` = `path`.
 	Path { name: BString, path: BString },
-	/// Whole-file read (`source`); past [`super::probe::INPUT_LIMIT`] bytes it
-	/// answers `Bytes(Err(_))`.
+	/// Whole-file read (`source`); past
+	/// [`EngineConfig::input_limit`](crate::bash::EngineConfig::input_limit)
+	/// bytes it answers `Bytes(Err(_))`.
 	Read { path: BString },
 	/// Bounded prefix read (shebang and binary-header inspection): at most
 	/// `max` bytes from the start of `path`. An fd path (`/dev/stdin`,
@@ -1442,7 +1443,8 @@ pub enum Probe {
 	/// back, other fds are read a byte at a time. `fd`
 	/// [`Probe::TERMINAL_FD`] reads the shell's terminal
 	/// ([`super::jobctl::open_key_terminal`]). Input past
-	/// [`super::probe::INPUT_LIMIT`] bytes answers `Bytes(Err(_))`.
+	/// [`EngineConfig::input_limit`](crate::bash::EngineConfig::input_limit)
+	/// bytes answers `Bytes(Err(_))`.
 	Input {
 		fd:          i32,
 		delim:       Option<u8>,
