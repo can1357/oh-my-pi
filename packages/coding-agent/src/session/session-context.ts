@@ -22,7 +22,7 @@ import {
 	createCustomMessage,
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
 	isEmptyErrorTurn,
-	isUserAuthoredMessage,
+	isUserWrittenPrompt,
 	liveVoiceScopeChange,
 	PLAN_MODE_CONTEXT_MESSAGE_TYPE,
 	PREWALK_PLAN_MESSAGE_TYPE,
@@ -291,12 +291,9 @@ function retainedUserTextBlocks(
 
 /** The text of a prompt the user wrote: never agent-sent, synthetic, or excluded from context. */
 function userWrittenText(message: AgentMessage): string | undefined {
-	if (!isUserAuthoredMessage(message)) return undefined;
-	if (message.role === "user") {
-		if (message.attribution === "agent" || message.synthetic === true) return undefined;
-		return textContent(message.content, "\n");
-	}
-	if (message.role !== "custom" || message.excludeFromContext) return undefined;
+	if (!isUserWrittenPrompt(message)) return undefined;
+	if (message.role === "user") return textContent(message.content, "\n");
+	if (message.role !== "custom") return undefined;
 	// A `/skill:` prompt keeps the user's arguments, not the expanded SKILL.md body.
 	return titleTextFromSkillPrompt(message) ?? textContent(message.content, "\n");
 }
