@@ -14,6 +14,7 @@
 
 ### Fixed
 
+- Fixed `:max` on a Bedrock inference-profile ARN being sent to Bedrock as part of the model id (HTTP 400); `:max` and `:auto` on those ARNs now set the thinking level, as they do on other models ([#16568](https://github.com/can1357/oh-my-pi/issues/16568), [#19954](https://github.com/can1357/oh-my-pi/pull/19954) by [@JamieJ5926](https://github.com/JamieJ5926))
 - Chrome panel sessions now act in the tab you sent the prompt from instead of opening a background tab, unless you ask for a new one
 - Auto-QA reports no longer carry a configured secret that the model quoted by its placeholder
 - A long advisor review no longer grows past the advisor model's context window: earlier reviews are summarized mid-review, and the review stops at the window when they cannot be
