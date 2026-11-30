@@ -378,23 +378,16 @@ impl GitRepo {
 				.ok_or_else(|| Error::backend("git commit", "author identity is not configured"))?
 				.map_err(|err| Error::backend("git commit", err))?
 		};
-		// A commit with a hook session runs its hooks as `git commit -m` does:
-		// `prepare-commit-msg` runs, and the message file ends with a newline,
-		// as git always writes it, so a trailer a hook appends lands on its own
-		// line. Without a session the hooks and message are as callers always
-		// saw them.
+		// A commit with a hook session runs its hooks as `git commit -m` does
+		// (`prepare-commit-msg`, `GIT_EDITOR=:`). Without a session the hooks
+		// and message are as callers always saw them.
 		let git_like = options.hook_session.is_some();
-		let message = if git_like && !message.ends_with('\n') {
-			std::borrow::Cow::Owned(format!("{message}\n"))
-		} else {
-			std::borrow::Cow::Borrowed(message)
-		};
 		// Not `.git/COMMIT_EDITMSG`: overlapping calls reread whichever message
 		// landed last, so the hooks edit a private file and only it is read back.
-		let message_file = CommitMessageFile::create(&self.info().git_dir, &message)?;
+		let message_file = CommitMessageFile::create(&self.info().git_dir, message)?;
 		// Hooks that read `.git/COMMIT_EDITMSG` instead of `$1` still see this
 		// message, as under `git commit`.
-		let _ = fs::write(self.info().git_dir.join("COMMIT_EDITMSG"), message.as_bytes());
+		let _ = fs::write(self.info().git_dir.join("COMMIT_EDITMSG"), message);
 		if git_like {
 			// Git runs `prepare-commit-msg` even under `--no-verify`.
 			run_commit_hook(
@@ -407,15 +400,25 @@ impl GitRepo {
 		if !options.no_verify {
 			run_commit_hook(self, "commit-msg", &[message_file.path.as_os_str()], options)?;
 		}
-		let message = fs::read_to_string(&message_file.path)
+		let mut message = fs::read_to_string(&message_file.path)
 			.map_err(|err| Error::backend("git commit read hook-edited message", err))?;
-		// Git refuses a message with nothing but blanks, hooks included.
-		if git_like
-			&& message
+		if git_like {
+			// Differs from git: it also treats a sign-off-only message as empty
+			// and honours `commit.cleanup`; this checks for blanks only.
+			if message
 				.bytes()
 				.all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
-		{
-			return Err(Error::backend("git commit", "Aborting commit due to empty commit message."));
+			{
+				return Err(Error::backend(
+					"git commit",
+					"Aborting commit due to empty commit message.",
+				));
+			}
+			// Git always ends the stored message with a newline, whatever a hook
+			// did.
+			if !message.ends_with('\n') {
+				message.push('\n');
+			}
 		}
 		let id = if sign {
 			sign_commit(self, &message, tree, &parents, author, committer)?
@@ -3004,8 +3007,8 @@ mod tests {
 		assert_eq!(git(temp.path(), &["rev-parse", "HEAD"]), head);
 	}
 
-	/// A trailer stamper keyed on `GIT_EDITOR=:` and `PI_SESSION_ID` lands its
-	/// trailer on its own line even when the caller's message had no newline.
+	/// A trailer stamper keyed on `GIT_EDITOR=:` and `PI_SESSION_ID` gets its
+	/// trailer into the committed message.
 	#[cfg(unix)]
 	#[test]
 	fn session_commit_gets_trailer_from_editor_keyed_hook() {
@@ -3017,13 +3020,37 @@ mod tests {
 			 >> \"$1\"\nexit 0",
 		);
 		repo
-			.commit_create("subject", &CommitOptions {
+			.commit_create("subject\n", &CommitOptions {
 				allow_empty: true,
 				hook_session: session("s"),
 				..Default::default()
 			})
 			.unwrap();
 		assert_eq!(git(temp.path(), &["log", "-1", "--format=%B"]), "subject\n\nAgent-Session: x");
+	}
+
+	/// A hook that leaves the message without its final newline still yields
+	/// a commit object ending in one, as git writes it.
+	#[cfg(unix)]
+	#[test]
+	fn session_commit_ends_hook_edited_message_with_newline() {
+		let (temp, repo) = fixture();
+		install_hook(&temp, "prepare-commit-msg", "printf 'rewritten' > \"$1\"");
+		repo
+			.commit_create("subject\n", &CommitOptions {
+				allow_empty: true,
+				hook_session: session("s"),
+				..Default::default()
+			})
+			.unwrap();
+		let raw = Command::new("git")
+			.arg("-C")
+			.arg(temp.path())
+			.args(["cat-file", "commit", "HEAD"])
+			.output()
+			.unwrap()
+			.stdout;
+		assert!(raw.ends_with(b"rewritten\n"));
 	}
 
 	#[cfg(unix)]
