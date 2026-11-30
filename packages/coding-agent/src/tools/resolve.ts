@@ -110,7 +110,11 @@ export function queueResolveHandler(session: ToolSession, options: StagedAction)
 			} catch (error) {
 				// Keep the preview pending under the SAME id so the model can reject or fix-and-retry
 				// (e.g. overlapping ast_edit replacements); the rethrow skips the removal below.
-				queue.registerPendingInvoker(id, sourceToolName, onInvoked);
+				try {
+					queue.registerPendingInvoker(id, sourceToolName, onInvoked);
+				} catch {
+					// Requeue failure must not mask the original apply failure.
+				}
 				if (error instanceof ToolError) throw error;
 				throw new ToolError(`Apply failed: ${errorMessage(error)}`);
 			}

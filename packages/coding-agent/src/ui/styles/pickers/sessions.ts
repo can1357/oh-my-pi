@@ -15,9 +15,9 @@ import {
 	definePickerLook,
 	PICKER_WINDOW,
 	type PickerTerm,
-	pickerState,
 	sheetHit,
 } from "@oh-my-pi/pi-tui/term/painters/picker";
+import { nodeState } from "@oh-my-pi/pi-tui/term/widgets";
 import { padTo, sliceColumns, truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { replaceTabs } from "../../../utils/text-width";
 import { paintHookPanel } from "./hook";
@@ -146,7 +146,7 @@ function listRows(
 		sessions.findIndex(row => row.path === selectedId),
 	);
 	const key = `${term.title}\0${term.field.text}\0${Boolean(groups)}`;
-	const state = pickerState<{ start: number; firstGroup: number; groups?: typeof groups; key: string } | null>(
+	const state = nodeState<{ start: number; firstGroup: number; groups?: typeof groups; key: string } | null>(
 		node,
 		PICKER_WINDOW,
 		() => null,

@@ -12,6 +12,7 @@ import {
 	resolveApproval,
 	resolveApprovalFromContext,
 } from "../approval";
+import { listenWorkerErrors } from "../../subprocess/worker-client";
 import type { ToolSession } from "../index";
 import { ToolAbortError, ToolError, toWorkerErrorPayload } from "../tool-errors";
 import {
@@ -134,19 +135,11 @@ function wrapWorker(worker: Worker): ComputerWorkerHandle {
 			return () => worker.removeEventListener("message", listener);
 		},
 		onError(handler) {
-			const onError = (event: ErrorEvent): void =>
-				handler(event.error instanceof Error ? event.error : new Error(event.message));
-			const onMessageError = (event: MessageEvent): void =>
-				handler(new Error(`Computer worker message error: ${String(event.data)}`));
-			const onClose = (): void => handler(new Error("Computer worker exited"));
-			worker.addEventListener("error", onError);
-			worker.addEventListener("messageerror", onMessageError);
-			worker.addEventListener("close", onClose);
-			return () => {
-				worker.removeEventListener("error", onError);
-				worker.removeEventListener("messageerror", onMessageError);
-				worker.removeEventListener("close", onClose);
-			};
+			return listenWorkerErrors(worker, handler, {
+				event: event => (event.error instanceof Error ? event.error : new Error(event.message)),
+				messageError: data => new Error(`Computer worker message error: ${String(data)}`),
+				exit: () => new Error("Computer worker exited"),
+			});
 		},
 		async terminate() {
 			worker.terminate();

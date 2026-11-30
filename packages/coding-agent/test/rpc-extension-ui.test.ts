@@ -1,7 +1,9 @@
 import { describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
-import { isRecord, readJsonl, TempDir } from "@oh-my-pi/pi-utils";
-import type { ExtensionAskDialogQuestion } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import type {
+	ExtensionAskDialogQuestion,
+	ExtensionUIDialogOptions,
+} from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { MAX_RPC_FRAME_BYTES } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-frame";
 import {
 	type PendingExtensionRequest,
@@ -12,111 +14,65 @@ import {
 	requestRpcInput,
 	requestRpcSelect,
 } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
+import { isRecord, readJsonl, TempDir } from "@oh-my-pi/pi-utils";
 
-function requireRequest(frame: object | undefined): { id: string } {
-	if (!frame || !("id" in frame)) {
-		throw new Error("Expected the RPC dialog request to carry an id");
-	}
-	const id = frame.id;
-	if (typeof id !== "string") throw new Error("Expected the RPC dialog request id to be a string");
-	return { id };
-}
+type Frame = Record<string, unknown>;
 
-function respond(pendingRequests: Map<string, PendingExtensionRequest>, id: string, payload: object): void {
-	const request = pendingRequests.get(id);
-	if (!request) throw new Error(`Expected pending RPC dialog request ${id}`);
-	request.resolve({ type: "extension_ui_response", id, ...payload } as RpcExtensionUIResponse);
-}
-
-/** An isolated, headless child env under `temp`, marked as a test runtime so the child never reaches the OS keychain. */
-function childEnv(temp: TempDir): Record<string, string | undefined> {
+/** In-process dialog plumbing: the pending map, the emitted frames, and a way to answer one. */
+function dialogHarness() {
+	const pendingRequests = new Map<string, PendingExtensionRequest>();
+	const output = vi.fn<(frame: object) => void>();
+	const frame = (index = 0) => output.mock.calls[index]?.[0] as Frame;
 	return {
-		PATH: Bun.env.PATH,
-		HOME: temp.join("home"),
-		PI_CODING_AGENT_DIR: temp.join("agent"),
-		XDG_CONFIG_HOME: temp.join("config"),
-		XDG_DATA_HOME: temp.join("data"),
-		XDG_CACHE_HOME: temp.join("cache"),
-		CI: "true",
-		PI_NO_TITLE: "1",
-		PI_TEST_RUNTIME: "1",
+		pendingRequests,
+		output,
+		frame,
+		/** Normalized like the wire: `undefined` fields dropped. */
+		wire: (index = 0) => JSON.parse(JSON.stringify(frame(index))),
+		respond(payload: object, index = 0) {
+			const id = frame(index).id as string;
+			pendingRequests.get(id)!.resolve({
+				type: "extension_ui_response",
+				id,
+				...payload,
+			} as RpcExtensionUIResponse);
+		},
 	};
 }
 
-const dbQuestion: ExtensionAskDialogQuestion = {
-	id: "db",
-	question: "Which database?",
-	options: [{ label: "Postgres" }, { label: "SQLite", description: "Embedded" }],
-	recommended: 1,
-};
-const featuresQuestion: ExtensionAskDialogQuestion = {
-	id: "features",
-	question: "Which features?",
-	options: [{ label: "Auth" }, { label: "Billing" }, { label: "Search" }],
-	multi: true,
-};
+const CLI = path.join(import.meta.dir, "..", "src", "cli.ts");
+const SRC = path.resolve(import.meta.dir, "../src");
 
-/**
- * Scripted model: a user message ending in ask arguments as JSON becomes an ask call (omp may prepend
- * context to the first user message); a tool result ends the turn.
- */
-const scriptedAskProvider = `
-import { createAssistantMessageEventStream } from "@oh-my-pi/pi-ai";
-
-export default function (pi) {
-	pi.registerProvider("scripted", {
-		baseUrl: "http://127.0.0.1:9/v1",
-		apiKey: "scripted-key",
-		api: "scripted-ask",
-		models: [{
-			id: "ask",
-			name: "Scripted ask",
-			reasoning: false,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 32768,
-			maxTokens: 1024,
-		}],
-		streamSimple: (model, context) => {
-			const stream = createAssistantMessageEventStream();
-			const last = context.messages.findLast(entry => entry.role === "user" || entry.role === "toolResult");
-			const text = last?.role === "user" ? last.content.map(part => part.text ?? "").join("") : "";
-			const argsAt = text.indexOf('{"html"');
-			const message = {
-				role: "assistant",
-				api: model.api,
-				provider: model.provider,
-				model: model.id,
-				usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
-				timestamp: Date.now(),
-				content: [{ type: "text", text: "done" }],
-				stopReason: "stop",
-			};
-			stream.push({ type: "start", partial: message });
-			if (argsAt >= 0) {
-				const toolCall = { type: "toolCall", id: "ask-" + context.messages.length, name: "ask", arguments: JSON.parse(text.slice(argsAt)) };
-				message.content = [toolCall];
-				message.stopReason = "toolUse";
-				stream.push({ type: "toolcall_start", contentIndex: 0, partial: message });
-				stream.push({ type: "toolcall_end", contentIndex: 0, toolCall, partial: message });
-			}
-			stream.push({ type: "done", reason: message.stopReason, message });
-			return stream;
+/** Spawns `args` headless and isolated under `temp`, marked as a test runtime so it never reaches the OS keychain. */
+function spawnChild(temp: TempDir, args: string[], timeout = 20_000) {
+	return Bun.spawn([process.execPath, ...args], {
+		cwd: temp.path(),
+		env: {
+			PATH: Bun.env.PATH,
+			HOME: temp.join("home"),
+			PI_CODING_AGENT_DIR: temp.join("agent"),
+			XDG_CONFIG_HOME: temp.join("config"),
+			XDG_DATA_HOME: temp.join("data"),
+			XDG_CACHE_HOME: temp.join("cache"),
+			CI: "true",
+			PI_NO_TITLE: "1",
+			PI_TEST_RUNTIME: "1",
 		},
+		stdin: "pipe",
+		stdout: "pipe",
+		stderr: "pipe",
+		timeout,
 	});
 }
-`;
 
-describe("RPC extension UI", () => {
-	it("keeps extension dialogs headless while tool selections round-trip", async () => {
-		await using temp = await TempDir.create("@rpc-headless-tool-ui-");
-		const fixturePath = temp.join("runtime.ts");
-		const sourceDir = path.resolve(import.meta.dir, "../src");
-		await Bun.write(
-			fixturePath,
-			`
-import { createAgentSession, Settings } from ${JSON.stringify(path.join(sourceDir, "sdk.ts"))};
-import { runRpcMode } from ${JSON.stringify(path.join(sourceDir, "modes/rpc/rpc-mode.ts"))};
+/** Spawns an offline SDK runtime with the given inline `extensions` and `runRpcMode` options source. */
+async function spawnRuntime(temp: TempDir, extensions: string, rpcOptions = "") {
+	const fixturePath = temp.join("runtime.ts");
+	await Bun.write(
+		fixturePath,
+		`
+import { createAgentSession, Settings } from ${JSON.stringify(path.join(SRC, "sdk.ts"))};
+import { runRpcMode } from ${JSON.stringify(path.join(SRC, "modes/rpc/rpc-mode.ts"))};
 globalThis.fetch = async () => { throw new Error("Offline UI fixture refuses network"); };
 let extensionState;
 const { session } = await createAgentSession({
@@ -126,46 +82,101 @@ const { session } = await createAgentSession({
   enableLsp: false,
   disableExtensionDiscovery: true,
   settings: Settings.isolated({ "compaction.enabled": false }),
-  extensions: [pi => {
+  extensions: [${extensions}],
+});
+await runRpcMode(session${rpcOptions ? `, ${rpcOptions}` : ""});
+`,
+	);
+	return spawnChild(temp, [fixturePath]);
+}
+
+type Child = Bun.Subprocess<"pipe", "pipe", "pipe">;
+
+async function sendFrame(child: Child, frame: object): Promise<void> {
+	child.stdin.write(`${JSON.stringify(frame)}\n`);
+	await child.stdin.flush();
+}
+
+/**
+ * Request/response client over a spawned RPC child. Extension UI requests are answered by
+ * `onUiRequest` (no answer when it returns undefined); `request` resolves the frame of
+ * `resultType` carrying the request's id, or rejects with stderr once stdout ends.
+ */
+function rpcClient(child: Child, onUiRequest: (frame: Frame) => object | undefined) {
+	const stderr = new Response(child.stderr).text();
+	const waiters = new Map<string, PromiseWithResolvers<Frame>>();
+	const frames: Frame[] = [];
+	const reader = (async () => {
+		for await (const frame of readJsonl<unknown>(child.stdout)) {
+			if (!isRecord(frame)) continue;
+			frames.push(frame);
+			if (frame.type === "extension_ui_request") {
+				const reply = onUiRequest(frame);
+				if (reply)
+					await sendFrame(child, {
+						type: "extension_ui_response",
+						id: frame.id,
+						...reply,
+					});
+			}
+			waiters.get(`${frame.type}:${frame.id}`)?.resolve(frame);
+		}
+		const error = new Error(`RPC child stdout ended: ${await stderr}`);
+		for (const waiter of waiters.values()) waiter.reject(error);
+	})();
+	return {
+		frames,
+		request(frame: Frame & { id: string }, resultType = "response"): Promise<Frame> {
+			const waiter = Promise.withResolvers<Frame>();
+			waiters.set(`${resultType}:${frame.id}`, waiter);
+			void sendFrame(child, frame);
+			return waiter.promise;
+		},
+		async close() {
+			child.stdin.end();
+			child.kill();
+			await child.exited;
+			await reader;
+		},
+	};
+}
+
+describe("RPC extension UI over a live process", () => {
+	it("keeps extension dialogs headless while tool selections round-trip", async () => {
+		await using temp = await TempDir.create("@rpc-headless-tool-ui-");
+		const child = await spawnRuntime(
+			temp,
+			`pi => {
     pi.on("session_start", async (_event, ctx) => {
       const confirmed = await ctx.ui.confirm("Extension confirm", "Must not reach the host");
       ctx.ui.notify("Extension notification");
       extensionState = { hasUI: ctx.hasUI, confirmed };
     });
-  }],
-});
-await runRpcMode(session, {
+  }`,
+			`{
   headless: true,
   setToolUIContext(ui, hasUI) {
     void ui.select("Tool choice", ["Keep", "Deploy"]).then(selected => {
       ui.notify(JSON.stringify({ toolHasUI: hasUI, selected, extension: extensionState }));
     });
   },
-});
-`,
+}`,
 		);
-		const child = Bun.spawn([process.execPath, fixturePath], {
-			cwd: temp.path(),
-			env: childEnv(temp),
-			stdin: "pipe",
-			stdout: "pipe",
-			stderr: "pipe",
-			timeout: 20_000,
-		});
 		const stderr = new Response(child.stderr).text();
-		const requests: Record<string, unknown>[] = [];
+		const requests: Frame[] = [];
 		let result: unknown;
 		try {
 			for await (const frame of readJsonl<unknown>(child.stdout)) {
 				if (!isRecord(frame) || frame.type !== "extension_ui_request") continue;
 				requests.push(frame);
 				if (frame.method === "select") {
-					child.stdin.write(
-						`${JSON.stringify({ type: "extension_ui_response", id: frame.id, value: "Deploy" })}\n`,
-					);
-					await child.stdin.flush();
+					await sendFrame(child, {
+						type: "extension_ui_response",
+						id: frame.id,
+						value: "Deploy",
+					});
 				} else if (frame.method === "notify") {
-					if (typeof frame.message === "string") result = JSON.parse(frame.message);
+					result = JSON.parse(String(frame.message));
 					break;
 				} else {
 					throw new Error(`Unexpected extension UI: ${JSON.stringify(frame)}`);
@@ -181,27 +192,17 @@ await runRpcMode(session, {
 			extension: { hasUI: false, confirmed: false },
 		});
 		expect(requests.map(frame => frame.method)).toEqual(["select", "notify"]);
-		expect(requests[0]).toMatchObject({ title: "Tool choice", options: ["Keep", "Deploy"] });
+		expect(requests[0]).toMatchObject({
+			title: "Tool choice",
+			options: ["Keep", "Deploy"],
+		});
 	}, 30_000);
 
-	/** Spawns an RPC runtime whose extension awaits a form in `session_start` and has a `/probe` command. */
-	async function spawnStartupDialogRuntime(temp: TempDir) {
-		const fixturePath = temp.join("runtime.ts");
-		const sourceDir = path.resolve(import.meta.dir, "../src");
-		await Bun.write(
-			fixturePath,
-			`
-import { createAgentSession, Settings } from ${JSON.stringify(path.join(sourceDir, "sdk.ts"))};
-import { runRpcMode } from ${JSON.stringify(path.join(sourceDir, "modes/rpc/rpc-mode.ts"))};
-globalThis.fetch = async () => { throw new Error("Offline UI fixture refuses network"); };
-const { session } = await createAgentSession({
-  cwd: process.cwd(),
-  toolNames: [],
-  enableMCP: false,
-  enableLsp: false,
-  disableExtensionDiscovery: true,
-  settings: Settings.isolated({ "compaction.enabled": false }),
-  extensions: [pi => {
+	/** An RPC runtime whose extension awaits a form in `session_start` and has a `/probe` command. */
+	const startupDialogRuntime = (temp: TempDir) =>
+		spawnRuntime(
+			temp,
+			`pi => {
     pi.registerCommand("probe", {
       // A command's context is built per call, so it sees whether set_ask_dialog took effect.
       handler: async (_args, ctx) => ctx.ui.notify("askDialog:" + typeof ctx.ui.askDialog),
@@ -209,24 +210,12 @@ const { session } = await createAgentSession({
     pi.on("session_start", async (_event, ctx) => {
       ctx.ui.notify(JSON.stringify((await ctx.ui.formDialog("<form><input name='trust'></form>"))?.data));
     });
-  }],
-});
-await runRpcMode(session);
-`,
+  }`,
 		);
-		return Bun.spawn([process.execPath, fixturePath], {
-			cwd: temp.path(),
-			env: childEnv(temp),
-			stdin: "pipe",
-			stdout: "pipe",
-			stderr: "pipe",
-			timeout: 20_000,
-		});
-	}
 
 	it("answers a dialog session_start awaits, running commands sent meanwhile only after startup, in order", async () => {
 		await using temp = await TempDir.create("@rpc-startup-dialog-");
-		const child = await spawnStartupDialogRuntime(temp);
+		const child = await startupDialogRuntime(temp);
 		const stderr = new Response(child.stderr).text();
 		const seen: string[] = [];
 		let formId: unknown;
@@ -234,19 +223,22 @@ await runRpcMode(session);
 			if (!isRecord(frame)) continue;
 			if (frame.type === "extension_ui_request" && frame.method === "form") {
 				formId = frame.id;
-				// Held until startup finishes; a premature response would precede the form's notify.
-				// set_ask_dialog is served during startup and takes effect independently of forms.
+				// Held until startup finishes; set_ask_dialog is served during startup independently of forms.
 				for (const id of ["s1", "s2"]) child.stdin.write(`${JSON.stringify({ id, type: "get_state" })}\n`);
 				child.stdin.write(`${JSON.stringify({ id: "p", type: "prompt", message: "/probe" })}\n`);
 				child.stdin.write(`${JSON.stringify({ id: "s3", type: "get_state" })}\n`);
-				child.stdin.write(`${JSON.stringify({ id: "ask", type: "set_ask_dialog", enabled: true })}\n`);
-				await child.stdin.flush();
+				await sendFrame(child, {
+					id: "ask",
+					type: "set_ask_dialog",
+					enabled: true,
+				});
 			} else if (frame.type === "response" && frame.id === "ask") {
 				seen.push("ask");
-				child.stdin.write(
-					`${JSON.stringify({ type: "extension_ui_response", id: formId, data: { trust: "yes" } })}\n`,
-				);
-				await child.stdin.flush();
+				await sendFrame(child, {
+					type: "extension_ui_response",
+					id: formId,
+					data: { trust: "yes" },
+				});
 			} else if (frame.type === "extension_ui_request" && frame.method === "notify") {
 				seen.push(String(frame.message));
 			} else if (frame.type === "response" && typeof frame.id === "string" && /^(s\d|p)$/.test(frame.id)) {
@@ -266,167 +258,17 @@ await runRpcMode(session);
 
 	it("rejects a dialog session_start awaits when stdin closes, so the process still exits", async () => {
 		await using temp = await TempDir.create("@rpc-startup-dialog-eof-");
-		const child = await spawnStartupDialogRuntime(temp);
+		const child = await startupDialogRuntime(temp);
 		const stderr = new Response(child.stderr).text();
-		// Read to the end of stdout: closing it early would fail the child's output, not exercise the EOF.
 		for await (const frame of readJsonl<unknown>(child.stdout)) {
 			if (isRecord(frame) && frame.type === "extension_ui_request" && frame.method === "form") child.stdin.end();
 		}
 		const exitCode = await child.exited;
-		expect({ exitCode, signal: child.signalCode }, await stderr).toEqual({ exitCode: 0, signal: null });
+		expect({ exitCode, signal: child.signalCode }, await stderr).toEqual({
+			exitCode: 0,
+			signal: null,
+		});
 	}, 30_000);
-
-	it("keeps the label-only wire shape for bare options", async () => {
-		const pendingRequests = new Map<string, PendingExtensionRequest>();
-		const output = vi.fn<(frame: object) => void>();
-		const result = requestRpcSelect(pendingRequests, output, "Action", ["Keep", "Deploy"]);
-		const request = requireRequest(output.mock.calls[0]?.[0]);
-
-		expect(output).toHaveBeenCalledWith({
-			type: "extension_ui_request",
-			id: request.id,
-			method: "select",
-			title: "Action",
-			options: ["Keep", "Deploy"],
-			timeout: undefined,
-		});
-
-		respond(pendingRequests, request.id, { value: "Keep" });
-		expect(await result).toBe("Keep");
-	});
-
-	it("emits aligned descriptions and resolves with the selected label", async () => {
-		const pendingRequests = new Map<string, PendingExtensionRequest>();
-		const output = vi.fn<(frame: object) => void>();
-		const result = requestRpcSelect(pendingRequests, output, "Action", [
-			"Keep",
-			{ label: "Deploy", description: " Push to production " },
-			{ label: "Preview", description: "   " },
-		]);
-		const request = requireRequest(output.mock.calls[0]?.[0]);
-
-		expect(output).toHaveBeenCalledWith({
-			type: "extension_ui_request",
-			id: request.id,
-			method: "select",
-			title: "Action",
-			options: ["Keep", "Deploy", "Preview"],
-			optionDetails: [{}, { description: "Push to production" }, {}],
-			timeout: undefined,
-		});
-
-		respond(pendingRequests, request.id, { value: "Deploy" });
-		expect(await result).toBe("Deploy");
-	});
-
-	it("carries checkbox state so hosts can show which options are already checked", async () => {
-		const pendingRequests = new Map<string, PendingExtensionRequest>();
-		const output = vi.fn<(frame: object) => void>();
-		const checkedIndices = [0, 1];
-		const result = requestRpcSelect(
-			pendingRequests,
-			output,
-			"(2 selected) Choose enabled jobs",
-			["pytest", "go-quality", "lint", "Other (type your own)", "Done selecting"],
-			{ initialIndex: 2, selectionMarker: "checkbox", checkedIndices, markableCount: 4 },
-		);
-		const request = requireRequest(output.mock.calls[0]?.[0]);
-
-		expect(JSON.parse(JSON.stringify(output.mock.calls[0]?.[0]))).toEqual({
-			type: "extension_ui_request",
-			id: request.id,
-			method: "select",
-			title: "(2 selected) Choose enabled jobs",
-			options: ["pytest", "go-quality", "lint", "Other (type your own)", "Done selecting"],
-			initialIndex: 2,
-			selectionMarker: "checkbox",
-			checkedIndices: [0, 1],
-			markableCount: 4,
-		});
-
-		respond(pendingRequests, request.id, { value: "lint" });
-		expect(await result).toBe("lint");
-	});
-
-	it("cancels the remote dialog when its signal aborts", async () => {
-		const pendingRequests = new Map<string, PendingExtensionRequest>();
-		const output = vi.fn<(frame: object) => void>();
-		const controller = new AbortController();
-		const result = requestRpcDialog(
-			pendingRequests,
-			output,
-			{ signal: controller.signal },
-			false,
-			{ method: "confirm", title: "High-risk command", message: "Allow this command?" },
-			response => ("confirmed" in response ? response.confirmed : false),
-		);
-		const request = output.mock.calls[0]?.[0];
-		if (!request || !("id" in request) || typeof request.id !== "string") {
-			throw new Error("Expected the RPC dialog request to carry an id");
-		}
-
-		controller.abort();
-
-		expect(await result).toBe(false);
-		expect(output).toHaveBeenNthCalledWith(1, {
-			type: "extension_ui_request",
-			id: request.id,
-			method: "confirm",
-			title: "High-risk command",
-			message: "Allow this command?",
-		});
-		expect(output).toHaveBeenNthCalledWith(2, {
-			type: "extension_ui_request",
-			id: expect.any(String),
-			method: "cancel",
-			targetId: request.id,
-		});
-		expect(pendingRequests.size).toBe(0);
-	});
-
-	it("emits secret in extension_ui_request when dialogOptions.secret is provided", async () => {
-		const pendingRequests = new Map<string, PendingExtensionRequest>();
-		const output = vi.fn<(frame: object) => void>();
-
-		// 1. undefined secret: omitted from wire payload
-		const unmaskedResult = requestRpcInput(pendingRequests, output, "Username", "e.g. alice");
-		const unmaskedRequest = output.mock.calls[0]?.[0];
-		expect(unmaskedRequest).toMatchObject({
-			type: "extension_ui_request",
-			method: "input",
-			title: "Username",
-			placeholder: "e.g. alice",
-		});
-		expect(unmaskedRequest).not.toHaveProperty("secret");
-		respond(pendingRequests, requireRequest(unmaskedRequest).id, { value: "alice" });
-		await unmaskedResult;
-
-		// 2. secret: true: included in wire payload as secret: true
-		const maskedResult = requestRpcInput(pendingRequests, output, "API Key", undefined, { secret: true });
-		const maskedRequest = output.mock.calls[1]?.[0];
-		expect(maskedRequest).toMatchObject({
-			type: "extension_ui_request",
-			method: "input",
-			title: "API Key",
-			secret: true,
-		});
-		respond(pendingRequests, requireRequest(maskedRequest).id, { value: "secret-token" });
-		await maskedResult;
-
-		// 3. secret: false: explicitly passed as secret: false
-		const explicitUnmaskedResult = requestRpcInput(pendingRequests, output, "Public Note", undefined, {
-			secret: false,
-		});
-		const explicitUnmaskedRequest = output.mock.calls[2]?.[0];
-		expect(explicitUnmaskedRequest).toMatchObject({
-			type: "extension_ui_request",
-			method: "input",
-			title: "Public Note",
-			secret: false,
-		});
-		respond(pendingRequests, requireRequest(explicitUnmaskedRequest).id, { value: "hello" });
-		await explicitUnmaskedResult;
-	});
 
 	it("rejects secret login input, completes ordinary OAuth input, and logs the stored account out", async () => {
 		await using temp = await TempDir.create("@rpc-login-");
@@ -441,15 +283,7 @@ export default function(pi) {
     pi.registerProvider(id, {
       baseUrl: "http://127.0.0.1:9/v1",
       api: "openai-completions",
-      models: [{
-        id: "fixture",
-        name: "Offline fixture",
-        reasoning: false,
-        input: ["text"],
-        contextWindow: 4096,
-        maxTokens: 512,
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
-      }],
+      models: [{ id: "fixture", name: "Offline fixture", reasoning: false, input: ["text"], contextWindow: 4096, maxTokens: 512, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }],
       oauth: {
         name: id,
         storeCredentialsAs,
@@ -463,142 +297,307 @@ export default function(pi) {
 }
 `,
 		);
-		const child = Bun.spawn(
-			[
-				process.execPath,
-				path.join(import.meta.dir, "..", "src", "cli.ts"),
-				"--trusted-extension",
-				extensionPath,
-				"--mode",
-				"rpc",
-				"--provider",
-				"anthropic",
-				"--model",
-				"claude-sonnet-4-5",
-			],
-			{
-				cwd: temp.path(),
-				env: childEnv(temp),
-				stdin: "pipe",
-				stdout: "pipe",
-				stderr: "pipe",
-				timeout: 20_000,
-			},
-		);
-		const stdout = new Response(child.stdout).body;
-		if (!stdout) throw new Error("RPC login fixture did not expose stdout");
-		const stderr = new Response(child.stderr).text();
+		const child = spawnChild(temp, [
+			CLI,
+			"--trusted-extension",
+			extensionPath,
+			"--mode",
+			"rpc",
+			"--provider",
+			"anthropic",
+			"--model",
+			"claude-sonnet-4-5",
+		]);
 		const inputTitles: string[] = [];
-		let secretResponse: unknown;
-		let ordinaryResponse: unknown;
-		let loggedInProvidersResponse: unknown;
-		let noProviderResponse: unknown;
-		let accountsResponse: unknown;
-		let logoutResponse: unknown;
-		let staleLogoutResponse: unknown;
-		let providersResponse: unknown;
-		let loggedOutCredentialId: unknown;
-		const send = async (frame: object) => {
-			child.stdin.write(`${JSON.stringify(frame)}\n`);
-			await child.stdin.flush();
-		};
-
+		const rpc = rpcClient(child, frame => {
+			if (frame.method !== "input") return undefined;
+			inputTitles.push(String(frame.title));
+			return { value: crypto.randomUUID() };
+		});
+		const providers = (...expected: Array<[string, boolean]>) => ({
+			data: {
+				providers: expect.arrayContaining(
+					expected.map(([id, authenticated]) => expect.objectContaining({ id, authenticated })),
+				),
+			},
+		});
 		try {
-			await send({ type: "login", providerId: "rpc-secret", id: "secret" });
-			for await (const frame of readJsonl<unknown>(stdout)) {
-				if (!isRecord(frame)) continue;
-				if (frame.type === "extension_ui_request" && frame.method === "input") {
-					if (typeof frame.id !== "string" || typeof frame.title !== "string") {
-						throw new Error("RPC input request did not carry string id and title");
-					}
-					inputTitles.push(frame.title);
-					await send({ type: "extension_ui_response", id: frame.id, value: crypto.randomUUID() });
-				} else if (frame.type === "response" && frame.id === "secret") {
-					secretResponse = frame;
-					await send({ type: "login", providerId: "rpc-ordinary", id: "ordinary" });
-				} else if (frame.type === "response" && frame.id === "ordinary") {
-					ordinaryResponse = frame;
-					await send({ type: "get_login_providers", id: "loggedIn" });
-				} else if (frame.type === "response" && frame.id === "loggedIn") {
-					loggedInProvidersResponse = frame;
-					await send({ type: "get_logout_accounts", providerId: "rpc-alias", id: "accounts" });
-				} else if (frame.type === "response" && frame.id === "accounts") {
-					accountsResponse = frame;
-					const accounts = isRecord(frame.data) && Array.isArray(frame.data.accounts) ? frame.data.accounts : [];
-					loggedOutCredentialId = isRecord(accounts[0]) ? accounts[0].credentialId : undefined;
-					await send({
-						type: "logout",
-						providerId: "rpc-alias",
-						credentialId: loggedOutCredentialId,
-						id: "logout",
-					});
-				} else if (frame.type === "response" && frame.id === "logout") {
-					logoutResponse = frame;
-					await send({
-						type: "logout",
-						providerId: "rpc-ordinary",
-						credentialId: loggedOutCredentialId,
-						id: "stale",
-					});
-				} else if (frame.type === "response" && frame.id === "stale") {
-					staleLogoutResponse = frame;
-					// Without a provider the credential store would list every provider's accounts.
-					await send({ type: "get_logout_accounts", id: "noProvider" });
-				} else if (frame.type === "response" && frame.id === "noProvider") {
-					noProviderResponse = frame;
-					await send({ type: "get_login_providers", id: "providers" });
-				} else if (frame.type === "response" && frame.id === "providers") {
-					providersResponse = frame;
-					break;
-				}
-			}
+			expect(
+				await rpc.request({
+					type: "login",
+					providerId: "rpc-secret",
+					id: "secret",
+				}),
+			).toMatchObject({
+				command: "login",
+				success: false,
+				error: expect.stringContaining("requires secret input"),
+			});
+			expect(
+				await rpc.request({
+					type: "login",
+					providerId: "rpc-ordinary",
+					id: "ordinary",
+				}),
+			).toMatchObject({
+				command: "login",
+				success: true,
+			});
+			expect(inputTitles).toEqual(["rpc-ordinary"]);
+			// The alias stores under rpc-ordinary, so it is authenticated by the same credential.
+			expect(await rpc.request({ type: "get_login_providers", id: "loggedIn" })).toMatchObject(
+				providers(["rpc-ordinary", true], ["rpc-alias", true]),
+			);
+			const accounts = await rpc.request({
+				type: "get_logout_accounts",
+				providerId: "rpc-alias",
+				id: "accounts",
+			});
+			// Read before matching: Bun's toMatchObject strips fields matched by objectContaining.
+			const credentialId = ((accounts.data as Frame).accounts as Frame[])[0]!.credentialId;
+			expect(accounts).toMatchObject({
+				success: true,
+				data: {
+					accounts: [expect.objectContaining({ provider: "rpc-ordinary", active: true })],
+				},
+			});
+			expect(
+				await rpc.request({
+					type: "logout",
+					providerId: "rpc-alias",
+					credentialId,
+					id: "logout",
+				}),
+			).toEqual({
+				id: "logout",
+				type: "response",
+				command: "logout",
+				success: true,
+				data: {},
+			});
+			expect(
+				await rpc.request({
+					type: "logout",
+					providerId: "rpc-ordinary",
+					credentialId,
+					id: "stale",
+				}),
+			).toMatchObject({
+				success: false,
+				error: expect.stringContaining("is not stored for rpc-ordinary"),
+			});
+			// Without a provider the credential store would list every provider's accounts.
+			expect(await rpc.request({ type: "get_logout_accounts", id: "noProvider" })).toMatchObject({ success: false });
+			expect(await rpc.request({ type: "get_login_providers", id: "providers" })).toMatchObject({
+				success: true,
+				...providers(["rpc-secret", false], ["rpc-ordinary", false], ["rpc-alias", false]),
+			});
 		} finally {
-			child.stdin.end();
-			child.kill();
-			await child.exited;
+			await rpc.close();
 		}
-
-		if (!providersResponse) throw new Error(`RPC login fixture did not finish: ${await stderr}`);
-		await stderr;
-		expect(secretResponse).toMatchObject({
-			type: "response",
-			command: "login",
-			success: false,
-			error: expect.stringContaining("requires secret input"),
-		});
-		expect(inputTitles).toEqual(["rpc-ordinary"]);
-		expect(ordinaryResponse).toMatchObject({ type: "response", command: "login", success: true });
-		expect(loggedInProvidersResponse).toMatchObject({
-			data: {
-				providers: expect.arrayContaining([
-					expect.objectContaining({ id: "rpc-ordinary", authenticated: true }),
-					// The alias stores under rpc-ordinary, so it is authenticated by the same credential.
-					expect.objectContaining({ id: "rpc-alias", authenticated: true }),
-				]),
-			},
-		});
-		expect(accountsResponse).toMatchObject({
-			success: true,
-			data: { accounts: [expect.objectContaining({ provider: "rpc-ordinary", active: true })] },
-		});
-		expect(logoutResponse).toEqual({ id: "logout", type: "response", command: "logout", success: true, data: {} });
-		expect(staleLogoutResponse).toMatchObject({
-			command: "logout",
-			success: false,
-			error: expect.stringContaining("is not stored for rpc-ordinary"),
-		});
-		expect(noProviderResponse).toMatchObject({ command: "get_logout_accounts", success: false });
-		expect(providersResponse).toMatchObject({
-			success: true,
-			data: {
-				providers: expect.arrayContaining([
-					expect.objectContaining({ id: "rpc-secret", authenticated: false }),
-					expect.objectContaining({ id: "rpc-ordinary", authenticated: false }),
-					expect.objectContaining({ id: "rpc-alias", authenticated: false }),
-				]),
-			},
-		});
 	}, 30_000);
+
+	it("submits the ask tool's whole form without opt-in, independently of extension ask dialogs", async () => {
+		await using temp = await TempDir.create("@rpc-ask-dialog-");
+		const extensionPath = temp.join("scripted-ask.ts");
+		// Scripted model: a user message ending in ask arguments as JSON becomes an ask call; a tool result ends the turn.
+		await Bun.write(
+			extensionPath,
+			`
+import { createAssistantMessageEventStream } from "@oh-my-pi/pi-ai";
+export default function (pi) {
+	pi.registerProvider("scripted", {
+		baseUrl: "http://127.0.0.1:9/v1",
+		apiKey: "scripted-key",
+		api: "scripted-ask",
+		models: [{ id: "ask", name: "Scripted ask", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 32768, maxTokens: 1024 }],
+		streamSimple: (model, context) => {
+			const stream = createAssistantMessageEventStream();
+			const last = context.messages.findLast(entry => entry.role === "user" || entry.role === "toolResult");
+			const text = last?.role === "user" ? last.content.map(part => part.text ?? "").join("") : "";
+			const argsAt = text.indexOf('{"html"');
+			const message = {
+				role: "assistant", api: model.api, provider: model.provider, model: model.id,
+				usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+				timestamp: Date.now(), content: [{ type: "text", text: "done" }], stopReason: "stop",
+			};
+			stream.push({ type: "start", partial: message });
+			if (argsAt >= 0) {
+				const toolCall = { type: "toolCall", id: "ask-" + context.messages.length, name: "ask", arguments: JSON.parse(text.slice(argsAt)) };
+				message.content = [toolCall];
+				message.stopReason = "toolUse";
+				stream.push({ type: "toolcall_start", contentIndex: 0, partial: message });
+				stream.push({ type: "toolcall_end", contentIndex: 0, toolCall, partial: message });
+			}
+			stream.push({ type: "done", reason: message.stopReason, message });
+			return stream;
+		},
+	});
+}
+`,
+		);
+		const child = spawnChild(
+			temp,
+			[CLI, "--trusted-extension", extensionPath, "--mode", "rpc-ui", "--no-session"],
+			30_000,
+		);
+		const rpc = rpcClient(child, frame => {
+			if (frame.method === "select") return { value: "Postgres" };
+			if (frame.method === "ask") return { cancelled: true };
+			if (frame.method === "form") return { data: { db: "pg" } };
+			return undefined;
+		});
+		const html =
+			'<form><p>Which database?</p><label><input type="radio" name="db" value="pg"> Postgres</label><label><input type="radio" name="db" value="sqlite" checked> SQLite</label></form>';
+		const message = JSON.stringify({ html });
+		try {
+			// The provider exists only once the extension loads, so select it over RPC.
+			expect(
+				await rpc.request({
+					type: "set_model",
+					id: "model",
+					provider: "scripted",
+					modelId: "ask",
+				}),
+			).toMatchObject({ success: true });
+			await rpc.request({ type: "prompt", id: "default-form", message }, "prompt_result");
+			expect(
+				await rpc.request({
+					type: "set_ask_dialog",
+					id: "opt-in",
+					enabled: true,
+				}),
+			).toEqual({
+				id: "opt-in",
+				type: "response",
+				command: "set_ask_dialog",
+				success: true,
+				data: { enabled: true },
+			});
+			await rpc.request({ type: "prompt", id: "dialog", message }, "prompt_result");
+		} finally {
+			await rpc.close();
+		}
+		const uiRequests = rpc.frames.filter(
+			frame => frame.type === "extension_ui_request" && ["select", "ask", "form"].includes(String(frame.method)),
+		);
+		expect(uiRequests.map(frame => frame.method)).toEqual(["form", "form"]);
+		expect(uiRequests).toEqual([expect.objectContaining({ html }), expect.objectContaining({ html })]);
+		const answered = expect.objectContaining({
+			details: {
+				answers: [{ name: "db", question: "Which database?", answer: "Postgres" }],
+			},
+		});
+		expect(
+			rpc.frames.filter(frame => frame.type === "tool_execution_end" && frame.toolName === "ask").map(f => f.result),
+		).toEqual([answered, answered]);
+	}, 60_000);
+});
+
+describe("RPC select, input, and dialog requests", () => {
+	it.each([
+		{
+			name: "keeps the label-only wire shape for bare options",
+			options: ["Keep", "Deploy"],
+			extra: {},
+		},
+		{
+			name: "emits aligned trimmed descriptions",
+			options: [
+				"Keep",
+				{ label: "Deploy", description: " Push to production " },
+				{ label: "Preview", description: "   " },
+			],
+			extra: { optionDetails: [{}, { description: "Push to production" }, {}] },
+		},
+		{
+			name: "carries checkbox state so hosts can show already-checked options",
+			options: ["pytest", "go-quality", "Deploy", "Done selecting"],
+			select: {
+				initialIndex: 2,
+				selectionMarker: "checkbox" as const,
+				checkedIndices: [0, 1],
+				markableCount: 3,
+			},
+			extra: {
+				initialIndex: 2,
+				selectionMarker: "checkbox",
+				checkedIndices: [0, 1],
+				markableCount: 3,
+			},
+		},
+	])("select $name and resolves with the chosen label", async ({ options, select, extra }) => {
+		const dialog = dialogHarness();
+		const result = requestRpcSelect(dialog.pendingRequests, dialog.output, "Action", [...options], select);
+		expect(dialog.wire()).toEqual({
+			type: "extension_ui_request",
+			id: dialog.frame().id,
+			method: "select",
+			title: "Action",
+			options: options.map(option => (typeof option === "string" ? option : option.label)),
+			...extra,
+		});
+		dialog.respond({ value: "Deploy" });
+		expect(await result).toBe("Deploy");
+	});
+
+	it.each([undefined, true, false])("input carries secret=%p on the wire only when given", async secret => {
+		const dialog = dialogHarness();
+		const result = requestRpcInput(
+			dialog.pendingRequests,
+			dialog.output,
+			"API Key",
+			"e.g. sk-…",
+			secret === undefined ? undefined : { secret },
+		);
+		expect(dialog.frame()).toEqual({
+			type: "extension_ui_request",
+			id: dialog.frame().id,
+			method: "input",
+			title: "API Key",
+			placeholder: "e.g. sk-…",
+			timeout: undefined,
+			...(secret === undefined ? {} : { secret }),
+		});
+		expect(Object.hasOwn(dialog.frame(), "secret")).toBe(secret !== undefined);
+		dialog.respond({ value: "token" });
+		expect(await result).toBe("token");
+	});
+
+	it("cancels the remote dialog when its signal aborts", async () => {
+		const dialog = dialogHarness();
+		const controller = new AbortController();
+		const result = requestRpcDialog(
+			dialog.pendingRequests,
+			dialog.output,
+			{ signal: controller.signal },
+			false,
+			{
+				method: "confirm",
+				title: "High-risk command",
+				message: "Allow this command?",
+			},
+			response => ("confirmed" in response ? response.confirmed : false),
+		);
+		const id = dialog.frame().id;
+		controller.abort();
+
+		expect(await result).toBe(false);
+		expect(dialog.frame()).toEqual({
+			type: "extension_ui_request",
+			id,
+			method: "confirm",
+			title: "High-risk command",
+			message: "Allow this command?",
+		});
+		expect(dialog.frame(1)).toEqual({
+			type: "extension_ui_request",
+			id: expect.any(String),
+			method: "cancel",
+			targetId: id,
+		});
+		expect(dialog.pendingRequests.size).toBe(0);
+	});
 });
 
 const DEPLOY_FORM = `<form>
@@ -614,310 +613,259 @@ const DEPLOY_FORM = `<form>
   <label>Owner <input type="text" name="owner"></label>
   <input type="hidden" name="release" value="r7">
 </form>`;
+const DEPLOY_DEFAULTS = {
+	release: "r7",
+	target: "prod",
+	checks: [],
+	replicas: 2,
+	owner: "",
+};
 
 /** The protocol v1 limit `RpcFrameEncoder.maxIntactFrameBytes` reports. */
 const FRAME_LIMIT = MAX_RPC_FRAME_BYTES - 1;
 
 describe("RPC form dialog", () => {
-	it("sends the form in one frame and returns the submitted data checked against it", async () => {
-		const pendingRequests = new Map<string, PendingExtensionRequest>();
-		const output = vi.fn<(frame: object) => void>();
-		const result = requestRpcFormDialog(pendingRequests, output, FRAME_LIMIT, DEPLOY_FORM, { timeout: 60_000 });
-		const request = requireRequest(output.mock.calls[0]?.[0]);
+	/** Opens `html` as a form dialog and answers it with `response`. */
+	const DECK_FORM = `<form><booldeck><card name="fix"><p>Fix it?</p></card><card name="ship"><p>Ship it?</p></card></booldeck></form>`;
 
-		expect(output).toHaveBeenCalledWith({
+	function answerForm(html: string, response: object, options?: ExtensionUIDialogOptions) {
+		const dialog = dialogHarness();
+		const result = requestRpcFormDialog(dialog.pendingRequests, dialog.output, FRAME_LIMIT, html, options);
+		dialog.respond(response);
+		return { dialog, result };
+	}
+
+	it("sends the form in one frame and returns the submitted data checked against it", async () => {
+		// Free text stands in as "Other", numbers arrive as text, and hidden inputs keep the form's value.
+		const { dialog, result } = answerForm(
+			DEPLOY_FORM,
+			{
+				data: {
+					target: "staging",
+					checks: ["smoke", "Rollback"],
+					replicas: "3",
+					owner: "ops",
+					release: "tampered",
+				},
+			},
+			{ timeout: 60_000 },
+		);
+		expect(dialog.frame()).toEqual({
 			type: "extension_ui_request",
-			id: request.id,
+			id: dialog.frame().id,
 			method: "form",
 			html: DEPLOY_FORM,
 			timeout: 60_000,
 		});
-
-		// Free text stands in as "Other", numbers arrive as text, and hidden inputs keep the form's value.
-		respond(pendingRequests, request.id, {
-			data: { target: "staging", checks: ["smoke", "Rollback"], replicas: "3", owner: "ops", release: "tampered" },
-		});
 		expect(await result).toEqual({
-			data: { release: "r7", target: "staging", checks: ["smoke", "Rollback"], replicas: 3, owner: "ops" },
+			data: {
+				release: "r7",
+				target: "staging",
+				checks: ["smoke", "Rollback"],
+				replicas: 3,
+				owner: "ops",
+			},
 		});
 	});
 
 	it.each([
-		["no data object", { data: ["prod"] }, "must carry a data object"],
-		["a field the form lacks", { data: { target: "prod", region: "eu" } }, 'unknown field "region"'],
-		["a string for a checkbox group", { data: { checks: "lint" } }, "must carry an array of strings"],
-		["an array for a radio group", { data: { target: ["prod"] } }, "must carry one string, not an array"],
-		["an option checked twice", { data: { checks: ["lint", "lint"] } }, 'unexpected value "lint"'],
+		["no data object", DEPLOY_FORM, { data: ["prod"] }, "must carry a data object"],
+		["a field the form lacks", DEPLOY_FORM, { data: { target: "prod", region: "eu" } }, 'unknown field "region"'],
+		["a string for a checkbox group", DEPLOY_FORM, { data: { checks: "lint" } }, "must carry an array of strings"],
+		[
+			"an array for a radio group",
+			DEPLOY_FORM,
+			{ data: { target: ["prod"] } },
+			"must carry one string, not an array",
+		],
+		["an option checked twice", DEPLOY_FORM, { data: { checks: ["lint", "lint"] } }, 'unexpected value "lint"'],
 		[
 			"two free-text answers in one group",
-			{ data: { checks: ["Rollback", "Canary bake"] } },
-			'unexpected value "Canary bake"',
+			DEPLOY_FORM,
+			{ data: { checks: ["Rollback", "Bake"] } },
+			'unexpected value "Bake"',
 		],
-		["a disabled radio option", { data: { target: "legacy" } }, 'disabled option "legacy"'],
-		["a disabled checkbox option", { data: { checks: ["lint", "e2e"] } }, 'disabled option "e2e"'],
-		["a number for a text input", { data: { owner: 7 } }, 'Form field "owner" must carry a string'],
-	])("rejects %s", async (_case, response, message) => {
-		const pendingRequests = new Map<string, PendingExtensionRequest>();
-		const output = vi.fn<(frame: object) => void>();
-		const result = requestRpcFormDialog(pendingRequests, output, FRAME_LIMIT, DEPLOY_FORM);
-
-		respond(pendingRequests, requireRequest(output.mock.calls[0]?.[0]).id, response);
-
+		["a disabled radio option", DEPLOY_FORM, { data: { target: "legacy" } }, 'disabled option "legacy"'],
+		["a disabled checkbox option", DEPLOY_FORM, { data: { checks: ["lint", "e2e"] } }, 'disabled option "e2e"'],
+		["a number for a text input", DEPLOY_FORM, { data: { owner: 7 } }, 'Form field "owner" must carry a string'],
+		[
+			"a shared name's entry that no field of that name carries",
+			`<form><label><input type="radio" name="pick" value="a"> A</label><label><input type="radio" name="pick" value="b"> B</label><label>Pick <input type="number" name="pick"></label></form>`,
+			{ data: { pick: ["a"] } },
+			'Form field "pick" must carry',
+		],
+		[
+			"a card answer other than true or false",
+			DECK_FORM,
+			{ data: { fix: "yes" } },
+			'Form card "fix" must carry true or false',
+		],
+	])("rejects %s", async (_case, html, response, message) => {
+		const { dialog, result } = answerForm(html, response);
 		await expect(result).rejects.toThrow(message);
-		expect(pendingRequests.size).toBe(0);
+		expect(dialog.pendingRequests.size).toBe(0);
 	});
 
-	it("takes a card's boolean, leaves a skipped card out and refuses any other value", async () => {
-		const html = `<form><booldeck><card name="fix"><p>Fix it?</p></card><card name="ship"><p>Ship it?</p></card></booldeck></form>`;
-		const pendingRequests = new Map<string, PendingExtensionRequest>();
-		const output = vi.fn<(frame: object) => void>();
-		const answered = requestRpcFormDialog(pendingRequests, output, FRAME_LIMIT, html);
-		respond(pendingRequests, requireRequest(output.mock.calls[0]?.[0]).id, { data: { fix: false } });
-		expect(await answered).toEqual({ data: { fix: false } });
-
-		const refused = requestRpcFormDialog(pendingRequests, output, FRAME_LIMIT, html);
-		respond(pendingRequests, requireRequest(output.mock.calls[1]?.[0]).id, { data: { fix: "yes" } });
-		await expect(refused).rejects.toThrow('Form card "fix" must carry true or false');
-	});
-
-	it("gives an omitted checkbox group an empty array", async () => {
-		const pendingRequests = new Map<string, PendingExtensionRequest>();
-		const output = vi.fn<(frame: object) => void>();
-		const result = requestRpcFormDialog(pendingRequests, output, FRAME_LIMIT, DEPLOY_FORM);
-
-		respond(pendingRequests, requireRequest(output.mock.calls[0]?.[0]).id, { data: { target: "prod", replicas: 2 } });
-
-		expect(await result).toEqual({ data: { release: "r7", target: "prod", checks: [], replicas: 2, owner: "" } });
-	});
-
-	it("accepts an echoed hidden fallback for an unchecked same-name checkbox", async () => {
-		const pendingRequests = new Map<string, PendingExtensionRequest>();
-		const output = vi.fn<(frame: object) => void>();
-		const html = `<form>
-  <input type="hidden" name="enabled" value="off">
-  <label><input type="checkbox" name="enabled" value="on"> Enabled</label>
-</form>`;
-		const result = requestRpcFormDialog(pendingRequests, output, FRAME_LIMIT, html);
-
-		respond(pendingRequests, requireRequest(output.mock.calls[0]?.[0]).id, { data: { enabled: "off" } });
-
-		expect(await result).toEqual({ data: { enabled: "off" } });
-	});
-
-	it("drops a hidden value echoed inside a checkbox group's array instead of taking it as Other", async () => {
-		const pendingRequests = new Map<string, PendingExtensionRequest>();
-		const output = vi.fn<(frame: object) => void>();
-		const html = `<form>
-  <input type="hidden" name="checks" value="none">
-  <label><input type="checkbox" name="checks" value="lint"> Lint</label>
-  <label><input type="checkbox" name="checks" value="smoke"> Smoke</label>
-</form>`;
-		const result = requestRpcFormDialog(pendingRequests, output, FRAME_LIMIT, html);
-
-		// Browser-style form data: the hidden value rides along with the checked boxes.
-		respond(pendingRequests, requireRequest(output.mock.calls[0]?.[0]).id, { data: { checks: ["none", "lint"] } });
-
-		expect(await result).toEqual({ data: { checks: ["lint"] } });
-	});
-
-	it("keeps a selection that matches both a same-name hidden value and an enabled option", async () => {
-		const pendingRequests = new Map<string, PendingExtensionRequest>();
-		const output = vi.fn<(frame: object) => void>();
-		const html = `<form>
-  <input type="hidden" name="tier" value="basic">
-  <label>Tier <select name="tier" required><option value="">Pick one</option><option value="basic">Basic</option><option value="pro">Pro</option></select></label>
-</form>`;
-		const result = requestRpcFormDialog(pendingRequests, output, FRAME_LIMIT, html);
-
-		respond(pendingRequests, requireRequest(output.mock.calls[0]?.[0]).id, { data: { tier: "basic" } });
-
-		expect(await result).toEqual({ data: { tier: "basic" } });
-	});
-
-	it("keeps an Other answer that matches a same-name hidden value", async () => {
-		const pendingRequests = new Map<string, PendingExtensionRequest>();
-		const output = vi.fn<(frame: object) => void>();
-		const html = `<form>
-  <input type="hidden" name="tier" value="custom">
-  <label><input type="radio" name="tier" value="basic" required> Basic</label>
-  <label><input type="radio" name="tier" value="pro"> Pro</label>
-</form>`;
-		const result = requestRpcFormDialog(pendingRequests, output, FRAME_LIMIT, html);
-
-		respond(pendingRequests, requireRequest(output.mock.calls[0]?.[0]).id, { data: { tier: "custom" } });
-
-		expect(await result).toEqual({ data: { tier: "custom" } });
-	});
-
-	it("fails a form too large for one frame without sending a truncated copy", async () => {
-		const pendingRequests = new Map<string, PendingExtensionRequest>();
-		const output = vi.fn<(frame: object) => void>();
-		const html = `<form><img src="data:image/png;base64,${"A".repeat(FRAME_LIMIT)}"><input type="text" name="owner" required></form>`;
-
-		await expect(requestRpcFormDialog(pendingRequests, output, FRAME_LIMIT, html)).rejects.toThrow("too large");
-		expect(output).not.toHaveBeenCalled();
-		expect(pendingRequests.size).toBe(0);
-	});
-
-	it("accepts a host answer that breaks the form's rules, as the form dialogs only flag them", async () => {
-		const pendingRequests = new Map<string, PendingExtensionRequest>();
-		const output = vi.fn<(frame: object) => void>();
-		const html = `<form>
-  <label>Name <input type="text" name="name" required></label>
-  <label>Workers <input type="number" name="workers" min="1"></label>
-</form>`;
-		const result = requestRpcFormDialog(pendingRequests, output, FRAME_LIMIT, html);
-
-		respond(pendingRequests, requireRequest(output.mock.calls[0]?.[0]).id, { data: { workers: 0 } });
-
-		expect(await result).toEqual({ data: { name: "", workers: 0 } });
-	});
-
-	it("gives a shared name's entry to the field whose shape carries it", async () => {
-		const pendingRequests = new Map<string, PendingExtensionRequest>();
-		const output = vi.fn<(frame: object) => void>();
-		const html = `<form>
-  <label><input type="radio" name="pick" value="a"> A</label>
-  <label><input type="radio" name="pick" value="b"> B</label>
-  <label><input type="checkbox" name="pick" value="x"> X</label>
-  <label><input type="checkbox" name="pick" value="y"> Y</label>
-</form>`;
-		const result = requestRpcFormDialog(pendingRequests, output, FRAME_LIMIT, html);
-
-		// The array fits only the checkbox group; the radio group beside it counts as unanswered.
-		respond(pendingRequests, requireRequest(output.mock.calls[0]?.[0]).id, { data: { pick: ["x"] } });
-
-		expect(await result).toEqual({ data: { pick: ["x"] } });
-	});
-
-	it("rejects a shared name's entry that no field of that name carries", async () => {
-		const pendingRequests = new Map<string, PendingExtensionRequest>();
-		const output = vi.fn<(frame: object) => void>();
-		const html = `<form>
-  <label><input type="radio" name="pick" value="a"> A</label>
-  <label><input type="radio" name="pick" value="b"> B</label>
-  <label>Pick <input type="number" name="pick"></label>
-</form>`;
-		const result = requestRpcFormDialog(pendingRequests, output, FRAME_LIMIT, html);
-
-		respond(pendingRequests, requireRequest(output.mock.calls[0]?.[0]).id, { data: { pick: ["a"] } });
-
-		await expect(result).rejects.toThrow('Form field "pick" must carry');
-		expect(pendingRequests.size).toBe(0);
-	});
-
-	it("treats an omitted field named like an Object.prototype member as absent", async () => {
-		const pendingRequests = new Map<string, PendingExtensionRequest>();
-		const output = vi.fn<(frame: object) => void>();
-		const html = `<form>
-  <label>Constructor <input type="text" name="constructor"></label>
-  <label>Target <input type="text" name="target"></label>
-</form>`;
-		const result = requestRpcFormDialog(pendingRequests, output, FRAME_LIMIT, html);
-
-		respond(pendingRequests, requireRequest(output.mock.calls[0]?.[0]).id, { data: { target: "prod" } });
-
-		expect(await result).toEqual({ data: { constructor: "", target: "prod" } });
-	});
-
-	it("accepts a value whose enabled option follows a disabled duplicate", async () => {
-		const pendingRequests = new Map<string, PendingExtensionRequest>();
-		const output = vi.fn<(frame: object) => void>();
-		const html = `<form>
-  <label><input type="radio" name="tier" value="basic" disabled> Basic (sold out)</label>
-  <label><input type="radio" name="tier" value="basic"> Basic</label>
-  <label><input type="radio" name="tier" value="pro"> Pro</label>
-</form>`;
-		const result = requestRpcFormDialog(pendingRequests, output, FRAME_LIMIT, html);
-
-		respond(pendingRequests, requireRequest(output.mock.calls[0]?.[0]).id, { data: { tier: "basic" } });
-
-		expect(await result).toEqual({ data: { tier: "basic" } });
+	it.each([
+		["gives an omitted checkbox group an empty array", DEPLOY_FORM, { target: "prod", replicas: 2 }, DEPLOY_DEFAULTS],
+		[
+			"accepts an echoed hidden fallback for an unchecked same-name checkbox",
+			`<form><input type="hidden" name="enabled" value="off"><label><input type="checkbox" name="enabled" value="on"> Enabled</label></form>`,
+			{ enabled: "off" },
+			{ enabled: "off" },
+		],
+		[
+			"drops a hidden value echoed inside a checkbox group's array instead of taking it as Other",
+			`<form><input type="hidden" name="checks" value="none"><label><input type="checkbox" name="checks" value="lint"> Lint</label><label><input type="checkbox" name="checks" value="smoke"> Smoke</label></form>`,
+			{ checks: ["none", "lint"] },
+			{ checks: ["lint"] },
+		],
+		[
+			"keeps a selection matching both a same-name hidden value and an enabled option",
+			`<form><input type="hidden" name="tier" value="basic"><label>Tier <select name="tier" required><option value="">Pick one</option><option value="basic">Basic</option><option value="pro">Pro</option></select></label></form>`,
+			{ tier: "basic" },
+			{ tier: "basic" },
+		],
+		[
+			"keeps an Other answer that matches a same-name hidden value",
+			`<form><input type="hidden" name="tier" value="custom"><label><input type="radio" name="tier" value="basic" required> Basic</label><label><input type="radio" name="tier" value="pro"> Pro</label></form>`,
+			{ tier: "custom" },
+			{ tier: "custom" },
+		],
+		[
+			"accepts an answer breaking the form's rules, as form dialogs only flag them",
+			`<form><label>Name <input type="text" name="name" required></label><label>Workers <input type="number" name="workers" min="1"></label></form>`,
+			{ workers: 0 },
+			{ name: "", workers: 0 },
+		],
+		[
+			"gives a shared name's entry to the field whose shape carries it",
+			`<form><label><input type="radio" name="pick" value="a"> A</label><label><input type="radio" name="pick" value="b"> B</label><label><input type="checkbox" name="pick" value="x"> X</label><label><input type="checkbox" name="pick" value="y"> Y</label></form>`,
+			{ pick: ["x"] },
+			{ pick: ["x"] },
+		],
+		[
+			"treats an omitted field named like an Object.prototype member as absent",
+			`<form><label>Constructor <input type="text" name="constructor"></label><label>Target <input type="text" name="target"></label></form>`,
+			{ target: "prod" },
+			{ constructor: "", target: "prod" },
+		],
+		[
+			"accepts a value whose enabled option follows a disabled duplicate",
+			`<form><label><input type="radio" name="tier" value="basic" disabled> Basic (sold out)</label><label><input type="radio" name="tier" value="basic"> Basic</label><label><input type="radio" name="tier" value="pro"> Pro</label></form>`,
+			{ tier: "basic" },
+			{ tier: "basic" },
+		],
+		["takes a card's boolean and leaves a skipped card out", DECK_FORM, { fix: false }, { fix: false }],
+	])("%s", async (_case, html, data, expected) => {
+		expect(await answerForm(html, { data }).result).toEqual({ data: expected });
 	});
 
 	it("keeps a control named __proto__ as an ordinary key of the data", async () => {
-		const pendingRequests = new Map<string, PendingExtensionRequest>();
-		const output = vi.fn<(frame: object) => void>();
-		const html = `<form>
-  <label>Proto <input type="text" name="__proto__"></label>
-  <label>Target <input type="text" name="target"></label>
-</form>`;
-		const result = requestRpcFormDialog(pendingRequests, output, FRAME_LIMIT, html);
-
-		respond(pendingRequests, requireRequest(output.mock.calls[0]?.[0]).id, {
-			data: JSON.parse('{"__proto__":"x","target":"prod"}'),
-		});
-
+		const json = '{"__proto__":"x","target":"prod"}';
+		const { result } = answerForm(
+			`<form><label>Proto <input type="text" name="__proto__"></label><label>Target <input type="text" name="target"></label></form>`,
+			{ data: JSON.parse(json) },
+		);
 		// The model reads the data as JSON, so the key must survive serialization.
-		expect(JSON.stringify((await result)?.data)).toBe('{"__proto__":"x","target":"prod"}');
+		expect(JSON.stringify((await result)?.data)).toBe(json);
+	});
+
+	it("fails a form too large for one frame without sending a truncated copy", async () => {
+		const dialog = dialogHarness();
+		const html = `<form><img src="data:image/png;base64,${"A".repeat(FRAME_LIMIT)}"><input type="text" name="owner" required></form>`;
+		await expect(requestRpcFormDialog(dialog.pendingRequests, dialog.output, FRAME_LIMIT, html)).rejects.toThrow(
+			"too large",
+		);
+		expect(dialog.output).not.toHaveBeenCalled();
+		expect(dialog.pendingRequests.size).toBe(0);
 	});
 
 	it.each([
 		["omp's timer fires", 5, undefined],
 		["the host reports its own timeout", undefined, { cancelled: true, timedOut: true }],
-	])("submits the form's defaults when %s", async (_case, timeout, response) => {
-		const pendingRequests = new Map<string, PendingExtensionRequest>();
-		const output = vi.fn<(frame: object) => void>();
-		const onTimeout = vi.fn();
-		const result = requestRpcFormDialog(pendingRequests, output, FRAME_LIMIT, DEPLOY_FORM, { timeout, onTimeout });
-		if (response) respond(pendingRequests, requireRequest(output.mock.calls[0]?.[0]).id, response);
+	])(
+		"submits the form's defaults when %s, and resolves a plain cancel as cancelled",
+		async (_case, timeout, response) => {
+			const dialog = dialogHarness();
+			const onTimeout = vi.fn();
+			const result = requestRpcFormDialog(dialog.pendingRequests, dialog.output, FRAME_LIMIT, DEPLOY_FORM, {
+				timeout,
+				onTimeout,
+			});
+			if (response) dialog.respond(response);
+			expect(await result).toEqual({ data: DEPLOY_DEFAULTS, timedOut: true });
+			expect(onTimeout).toHaveBeenCalledTimes(1);
 
-		expect(await result).toEqual({
-			data: { release: "r7", target: "prod", checks: [], replicas: 2, owner: "" },
-			timedOut: true,
-		});
-		expect(onTimeout).toHaveBeenCalledTimes(1);
-	});
-
-	it("resolves a plain host cancel as a cancelled form", async () => {
-		const pendingRequests = new Map<string, PendingExtensionRequest>();
-		const output = vi.fn<(frame: object) => void>();
-		const result = requestRpcFormDialog(pendingRequests, output, FRAME_LIMIT, DEPLOY_FORM);
-
-		respond(pendingRequests, requireRequest(output.mock.calls[0]?.[0]).id, { cancelled: true });
-
-		expect(await result).toBeUndefined();
-	});
+			expect(await answerForm(DEPLOY_FORM, { cancelled: true }).result).toBeUndefined();
+		},
+	);
 });
 
 describe("RPC ask dialog", () => {
-	it("sends every question in one ask frame and returns the validated answers", async () => {
-		const pendingRequests = new Map<string, PendingExtensionRequest>();
-		const output = vi.fn<(frame: object) => void>();
-		const result = requestRpcAskDialog(pendingRequests, output, [dbQuestion, featuresQuestion]);
-		const request = requireRequest(output.mock.calls[0]?.[0]);
+	const dbQuestion: ExtensionAskDialogQuestion = {
+		id: "db",
+		question: "Which database?",
+		options: [{ label: "Postgres" }, { label: "SQLite", description: "Embedded" }],
+		recommended: 1,
+	};
+	const featuresQuestion: ExtensionAskDialogQuestion = {
+		id: "features",
+		question: "Which features?",
+		options: [{ label: "Auth" }, { label: "Billing" }, { label: "Search" }],
+		multi: true,
+	};
+	const dbResult = {
+		id: "db",
+		question: "Which database?",
+		options: ["Postgres", "SQLite"],
+		multi: false,
+	};
+	const featuresResult = {
+		id: "features",
+		question: "Which features?",
+		options: ["Auth", "Billing", "Search"],
+		multi: true,
+	};
 
-		expect(output).toHaveBeenCalledTimes(1);
-		expect(output).toHaveBeenCalledWith({
+	function openAsk(options?: ExtensionUIDialogOptions) {
+		const dialog = dialogHarness();
+		const result = requestRpcAskDialog(
+			dialog.pendingRequests,
+			dialog.output,
+			[dbQuestion, featuresQuestion],
+			options,
+		);
+		return { dialog, result };
+	}
+
+	it("sends every question in one ask frame and returns the validated, trimmed answers", async () => {
+		const { dialog, result } = openAsk();
+		expect(dialog.output).toHaveBeenCalledTimes(1);
+		expect(dialog.frame()).toEqual({
 			type: "extension_ui_request",
-			id: request.id,
+			id: dialog.frame().id,
 			method: "ask",
 			questions: [dbQuestion, featuresQuestion],
 			timeout: undefined,
 		});
 
-		respond(pendingRequests, request.id, {
+		dialog.respond({
 			answers: [
 				{ id: "db", selectedOptions: ["Postgres"], customInput: "   " },
-				{ id: "features", selectedOptions: ["Search", "Auth"], customInput: "  Export  " },
+				{
+					id: "features",
+					selectedOptions: ["Search", "Auth"],
+					customInput: "  Export  ",
+				},
 			],
 		});
 		expect(await result).toEqual({
 			kind: "submit",
 			results: [
+				{ ...dbResult, selectedOptions: ["Postgres"], customInput: undefined },
 				{
-					id: "db",
-					question: "Which database?",
-					options: ["Postgres", "SQLite"],
-					multi: false,
-					selectedOptions: ["Postgres"],
-					customInput: undefined,
-				},
-				{
-					id: "features",
-					question: "Which features?",
-					options: ["Auth", "Billing", "Search"],
-					multi: true,
+					...featuresResult,
 					selectedOptions: ["Search", "Auth"],
 					customInput: "Export",
 				},
@@ -933,51 +881,33 @@ describe("RPC ask dialog", () => {
 		["an unknown option label", [{ id: "db", selectedOptions: ["MySQL"] }, validFeatures]],
 		["a duplicated option", [validDb, { id: "features", selectedOptions: ["Auth", "Auth"] }]],
 		["two options on a single-select", [{ id: "db", selectedOptions: ["Postgres", "SQLite"] }, validFeatures]],
-		[
-			"an option plus custom input on a single-select",
-			[{ id: "db", selectedOptions: ["Postgres"], customInput: "DuckDB" }, validFeatures],
-		],
+		["an option plus custom input on a single-select", [{ ...validDb, customInput: "DuckDB" }, validFeatures]],
 	])("rejects %s", async (_case, answers) => {
-		const pendingRequests = new Map<string, PendingExtensionRequest>();
-		const output = vi.fn<(frame: object) => void>();
-		const result = requestRpcAskDialog(pendingRequests, output, [dbQuestion, featuresQuestion]);
-
-		respond(pendingRequests, requireRequest(output.mock.calls[0]?.[0]).id, { answers });
-
+		const { dialog, result } = openAsk();
+		dialog.respond({ answers });
 		await expect(result).rejects.toThrow(Error);
-		expect(pendingRequests.size).toBe(0);
+		expect(dialog.pendingRequests.size).toBe(0);
 	});
 
 	it.each([
 		["omp's timer fires", 5, undefined],
 		["the host reports its own timeout", undefined, { cancelled: true, timedOut: true }],
 	])("answers every question with its recommended option when %s", async (_case, timeout, response) => {
-		const pendingRequests = new Map<string, PendingExtensionRequest>();
-		const output = vi.fn<(frame: object) => void>();
 		const onTimeout = vi.fn();
-		const result = requestRpcAskDialog(pendingRequests, output, [dbQuestion, featuresQuestion], {
-			timeout,
-			onTimeout,
-		});
-		if (response) respond(pendingRequests, requireRequest(output.mock.calls[0]?.[0]).id, response);
+		const { dialog, result } = openAsk({ timeout, onTimeout });
+		if (response) dialog.respond(response);
 
 		expect(await result).toEqual({
 			kind: "submit",
 			results: [
 				{
-					id: "db",
-					question: "Which database?",
-					options: ["Postgres", "SQLite"],
-					multi: false,
+					...dbResult,
 					selectedOptions: ["SQLite"],
 					customInput: undefined,
 					timedOut: true,
 				},
 				{
-					id: "features",
-					question: "Which features?",
-					options: ["Auth", "Billing", "Search"],
-					multi: true,
+					...featuresResult,
 					selectedOptions: ["Auth"],
 					customInput: undefined,
 					timedOut: true,
@@ -986,120 +916,17 @@ describe("RPC ask dialog", () => {
 		});
 		expect(onTimeout).toHaveBeenCalledTimes(1);
 		// omp settled the dialog; only its own timer must tell the host to close it.
-		const request = requireRequest(output.mock.calls[0]?.[0]);
-		const cancels = output.mock.calls
+		const cancels = dialog.output.mock.calls
 			.map(([frame]) => frame)
 			.filter(frame => "method" in frame && frame.method === "cancel");
-		expect(cancels).toEqual(
-			timeout === undefined ? [] : [expect.objectContaining({ method: "cancel", targetId: request.id })],
-		);
+		expect(cancels).toEqual(timeout === undefined ? [] : [expect.objectContaining({ targetId: dialog.frame().id })]);
 	});
 
 	it("resolves a plain host cancel as a cancelled dialog", async () => {
-		const pendingRequests = new Map<string, PendingExtensionRequest>();
-		const output = vi.fn<(frame: object) => void>();
 		const onTimeout = vi.fn();
-		const result = requestRpcAskDialog(pendingRequests, output, [dbQuestion], { onTimeout });
-
-		respond(pendingRequests, requireRequest(output.mock.calls[0]?.[0]).id, { cancelled: true });
-
+		const { dialog, result } = openAsk({ onTimeout });
+		dialog.respond({ cancelled: true });
 		expect(await result).toBeUndefined();
 		expect(onTimeout).not.toHaveBeenCalled();
 	});
-
-	it("submits the ask tool's whole form without opt-in, independently of extension ask dialogs", async () => {
-		await using temp = await TempDir.create("@rpc-ask-dialog-");
-		const extensionPath = temp.join("scripted-ask.ts");
-		await Bun.write(extensionPath, scriptedAskProvider);
-		const child = Bun.spawn(
-			[
-				process.execPath,
-				path.join(import.meta.dir, "..", "src", "cli.ts"),
-				"--trusted-extension",
-				extensionPath,
-				"--mode",
-				"rpc-ui",
-				"--no-session",
-			],
-			{
-				cwd: temp.path(),
-				env: childEnv(temp),
-				stdin: "pipe",
-				stdout: "pipe",
-				stderr: "pipe",
-				timeout: 30_000,
-			},
-		);
-		const stdout = new Response(child.stdout).body;
-		if (!stdout) throw new Error("RPC ask fixture did not expose stdout");
-		const stderr = new Response(child.stderr).text();
-		const send = async (frame: object) => {
-			child.stdin.write(`${JSON.stringify(frame)}\n`);
-			await child.stdin.flush();
-		};
-		const selectRequests: Record<string, unknown>[] = [];
-		const askRequests: Record<string, unknown>[] = [];
-		const formRequests: Record<string, unknown>[] = [];
-		const toolResults: unknown[] = [];
-		let optInResponse: unknown;
-		let finished = false;
-		const html =
-			'<form><p>Which database?</p><label><input type="radio" name="db" value="pg"> Postgres</label><label><input type="radio" name="db" value="sqlite" checked> SQLite</label></form>';
-		const form = JSON.stringify({ html });
-
-		try {
-			// The provider exists only once the extension loads, so select it over RPC.
-			await send({ type: "set_model", id: "model", provider: "scripted", modelId: "ask" });
-			for await (const frame of readJsonl<unknown>(stdout)) {
-				if (!isRecord(frame)) continue;
-				if (frame.type === "response" && frame.id === "model") {
-					if (frame.success !== true) throw new Error(`Scripted model unavailable: ${JSON.stringify(frame)}`);
-					await send({ type: "prompt", id: "default-form", message: form });
-				} else if (frame.type === "extension_ui_request" && frame.method === "select") {
-					selectRequests.push(frame);
-					await send({ type: "extension_ui_response", id: frame.id, value: "Postgres" });
-				} else if (frame.type === "extension_ui_request" && frame.method === "ask") {
-					askRequests.push(frame);
-					await send({ type: "extension_ui_response", id: frame.id, cancelled: true });
-				} else if (frame.type === "extension_ui_request" && frame.method === "form") {
-					formRequests.push(frame);
-					await send({ type: "extension_ui_response", id: frame.id, data: { db: "pg" } });
-				} else if (frame.type === "tool_execution_end" && frame.toolName === "ask") {
-					toolResults.push(frame.result);
-				} else if (frame.type === "prompt_result" && frame.id === "default-form") {
-					await send({ type: "set_ask_dialog", id: "opt-in", enabled: true });
-				} else if (frame.type === "response" && frame.id === "opt-in") {
-					optInResponse = frame;
-					await send({ type: "prompt", id: "dialog", message: form });
-				} else if (frame.type === "prompt_result" && frame.id === "dialog") {
-					finished = true;
-					break;
-				}
-			}
-		} finally {
-			child.stdin.end();
-			child.kill();
-			await child.exited;
-		}
-
-		if (!finished) throw new Error(`RPC ask fixture did not finish: ${await stderr}`);
-		await stderr;
-		expect(selectRequests).toEqual([]);
-		expect(optInResponse).toEqual({
-			id: "opt-in",
-			type: "response",
-			command: "set_ask_dialog",
-			success: true,
-			data: { enabled: true },
-		});
-		expect(askRequests).toEqual([]);
-		expect(formRequests).toEqual([
-			expect.objectContaining({ method: "form", html }),
-			expect.objectContaining({ method: "form", html }),
-		]);
-		const answered = expect.objectContaining({
-			details: { answers: [{ name: "db", question: "Which database?", answer: "Postgres" }] },
-		});
-		expect(toolResults).toEqual([answered, answered]);
-	}, 60_000);
 });

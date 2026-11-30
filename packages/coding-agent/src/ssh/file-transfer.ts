@@ -80,6 +80,23 @@ export function sshTargetKey(target: SSHConnectionTarget): string {
 	return JSON.stringify([target.host.toLowerCase(), target.username, target.port, target.keyPath]);
 }
 
+/**
+ * Spawn `remoteCommand` on `target` over ssh, piping `stdin` when given, bounded by the caller's signal
+ * and timeout (default {@link DEFAULT_TIMEOUT_MS}).
+ */
+async function spawnSshCommand(
+	target: SSHConnectionTarget,
+	remoteCommand: string,
+	opts: { signal?: AbortSignal; timeoutMs?: number },
+	stdin?: Uint8Array,
+): Promise<ptree.ChildProcess> {
+	const args = await buildRemoteCommand(target, remoteCommand, stdin ? { allowStdin: true } : undefined);
+	return ptree.spawn(["ssh", ...args], {
+		...(stdin ? { stdin } : {}),
+		signal: ptree.combineSignals(opts.signal, opts.timeoutMs ?? DEFAULT_TIMEOUT_MS),
+	});
+}
+
 /** Resolve the remote account's HOME without shell-expanding any caller-supplied path. */
 export async function remoteHomeDirectory(
 	target: SSHConnectionTarget,
@@ -90,10 +107,7 @@ export async function remoteHomeDirectory(
 	const cached = remoteHomes.get(key);
 	if (cached !== undefined) return cached;
 	const shell = await ensurePosixRemote(target);
-	const args = await buildRemoteCommand(target, wrapInPosixShell(shell, `printf '%s' "$HOME"`));
-	using child = ptree.spawn(["ssh", ...args], {
-		signal: ptree.combineSignals(opts.signal, opts.timeoutMs ?? DEFAULT_TIMEOUT_MS),
-	});
+	using child = await spawnSshCommand(target, wrapInPosixShell(shell, `printf '%s' "$HOME"`), opts);
 	const home = new TextDecoder("utf-8", { fatal: true }).decode(await child.bytes());
 	await child.exitedCleanly;
 	if (!home.startsWith("/") || home.includes("\0")) {
@@ -192,10 +206,7 @@ export async function readRemoteFileForEdit(
 ): Promise<RemoteFileReadResult> {
 	const shell = await ensurePosixRemote(target);
 	const command = `p=${quotePosixArgument(remotePath)}; ${EDIT_REGULAR_FILE_GUARD}exec head -c ${opts.maxBytes + 1} "$p"`;
-	const args = await buildRemoteCommand(target, wrapInPosixShell(shell, command));
-	using child = ptree.spawn(["ssh", ...args], {
-		signal: ptree.combineSignals(opts.signal, opts.timeoutMs ?? DEFAULT_TIMEOUT_MS),
-	});
+	using child = await spawnSshCommand(target, wrapInPosixShell(shell, command), opts);
 	const raw = await child.bytes();
 	await awaitEditTransfer(child, raw, remotePath);
 	const truncated = raw.length > opts.maxBytes;
@@ -229,11 +240,7 @@ export async function updateRemoteFileIfUnchanged(
 		`c=$(cksum < "$p" | { read -r crc size && printf '%s %s' "$crc" "$size"; }) || exit 1; ` +
 		`[ "$c" = ${quotePosixArgument(checksum)} ] || exit ${REMOTE_CHANGED_EXIT}; ` +
 		`cat "$t" > "$p"`;
-	const args = await buildRemoteCommand(target, wrapInPosixShell(shell, command), { allowStdin: true });
-	using child = ptree.spawn(["ssh", ...args], {
-		stdin: content,
-		signal: ptree.combineSignals(opts.signal, opts.timeoutMs ?? DEFAULT_TIMEOUT_MS),
-	});
+	using child = await spawnSshCommand(target, wrapInPosixShell(shell, command), opts, content);
 	const out = await child.bytes();
 	await awaitEditTransfer(child, out, remotePath);
 }
@@ -258,10 +265,7 @@ export async function readRemoteFile(
 	const command =
 		`head -c ${opts.maxBytes + 1} ${p} || { s=$?; ` +
 		`if [ ! -e ${p} ] && [ ! -L ${p} ]; then exit ${REMOTE_MISSING_EXIT}; fi; exit $s; }`;
-	const args = await buildRemoteCommand(target, wrapInPosixShell(shell, command));
-	using child = ptree.spawn(["ssh", ...args], {
-		signal: ptree.combineSignals(opts.signal, opts.timeoutMs ?? DEFAULT_TIMEOUT_MS),
-	});
+	using child = await spawnSshCommand(target, wrapInPosixShell(shell, command), opts);
 	// Drain stdout before awaiting exit so a full pipe can't deadlock the child.
 	const raw = await child.bytes();
 	try {
@@ -331,11 +335,7 @@ export async function writeRemoteFile(
 		`elif [ -e ${dest} ] && [ ! -L ${dest} ]; then echo 'ssh://: destination is a special file (not a regular file)' >&2; exit 1; ` +
 		`else mv "$t" ${dest}; fi; ` +
 		`}`;
-	const args = await buildRemoteCommand(target, wrapInPosixShell(shell, command), { allowStdin: true });
-	using child = ptree.spawn(["ssh", ...args], {
-		stdin: content,
-		signal: ptree.combineSignals(opts.signal, opts.timeoutMs ?? DEFAULT_TIMEOUT_MS),
-	});
+	using child = await spawnSshCommand(target, wrapInPosixShell(shell, command), opts, content);
 	await child.exitedCleanly;
 }
 
@@ -354,10 +354,7 @@ export async function statRemotePath(
 	const shell = await ensurePosixRemote(target);
 	const p = quotePosixArgument(remotePath);
 	const command = `if [ -d ${p} ]; then echo directory; elif [ -f ${p} ]; then echo file; elif [ -e ${p} ]; then echo other; else echo missing; fi`;
-	const args = await buildRemoteCommand(target, wrapInPosixShell(shell, command));
-	using child = ptree.spawn(["ssh", ...args], {
-		signal: ptree.combineSignals(opts.signal, opts.timeoutMs ?? DEFAULT_TIMEOUT_MS),
-	});
+	using child = await spawnSshCommand(target, wrapInPosixShell(shell, command), opts);
 	const out = new TextDecoder().decode(await child.bytes()).trim();
 	await child.exitedCleanly;
 	return out === "directory" || out === "file" || out === "other" ? out : "missing";
@@ -388,11 +385,7 @@ export async function listRemoteDir(
 		`LC_ALL=C find . ! -name . -prune -exec ${shell} -c ${quotePosixArgument(classify)} ${shell} {} +\n`;
 	// The script goes over stdin: as a `-c` argument its nested quoting passes through the login shell first, which
 	// fish and csh parse differently from POSIX shells.
-	const args = await buildRemoteCommand(target, `${shell} -s`, { allowStdin: true });
-	using child = ptree.spawn(["ssh", ...args], {
-		stdin: new TextEncoder().encode(script),
-		signal: ptree.combineSignals(opts.signal, opts.timeoutMs ?? DEFAULT_TIMEOUT_MS),
-	});
+	using child = await spawnSshCommand(target, `${shell} -s`, opts, new TextEncoder().encode(script));
 	const buffer = new ConcatSink();
 	let size = 0;
 	for await (const chunk of child.proc.stdout) {

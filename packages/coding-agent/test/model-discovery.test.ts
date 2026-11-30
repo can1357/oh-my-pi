@@ -36,6 +36,7 @@ import { kNoAuth, ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-r
 import { resolveCliModel } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { ProviderDiscoverySchema } from "@oh-my-pi/pi-coding-agent/config/models-config-schema";
 import { resetSettingsForTest } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { resolveDialect } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 
@@ -901,6 +902,31 @@ describe("ModelRegistry runtime discovery", () => {
 			expect(models[0]?.reasoning).toBe(true);
 			expect(models[0]?.thinking).toMatchObject({ unverified: true, efforts: THINKING_EFFORTS });
 		}
+	});
+
+	test("ollama tools capability selects native tool calling or the text dialect under auto", async () => {
+		const shows: Record<string, Json> = {
+			"no-tools": { capabilities: ["completion", "thinking"] },
+			"with-tools": { capabilities: ["completion", "tools"] },
+			"record-no-tools": { capabilities: { completion: true, tools: false } },
+			"no-capabilities": { model_info: { "llama.context_length": 8192 } },
+		};
+		const models = await discoverOllamaModels(
+			{ provider: "ollama", api: "openai-responses", baseUrl: OLLAMA, discovery: { type: "ollama" } },
+			noKeyCtx(routes(ollamaRoutes(Object.keys(shows), OLLAMA, call => shows[String(call.body?.model)]))),
+		);
+		const byId = new Map(models.map(model => [model.id, model]));
+		const dialect = (id: string) => resolveDialect("auto", byId.get(id));
+
+		expect(byId.get("no-tools")?.supportsTools).toBe(false);
+		expect(dialect("no-tools")).toBeDefined();
+		expect(byId.get("record-no-tools")?.supportsTools).toBe(false);
+		expect(dialect("record-no-tools")).toBeDefined();
+		expect(byId.get("with-tools")?.supportsTools).toBe(true);
+		expect(dialect("with-tools")).toBeUndefined();
+		// Older Ollama without `capabilities` keeps native mode.
+		expect(byId.get("no-capabilities")?.supportsTools).toBeUndefined();
+		expect(dialect("no-capabilities")).toBeUndefined();
 	});
 
 	test("loads cached local models before live refresh and preserves them when discovery fails", async () => {

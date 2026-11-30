@@ -22,7 +22,6 @@ import {
 	type HostRequest,
 	type HostResponse,
 	type HostStatus,
-	lineReader,
 	parseHostResponse,
 	parseHostStatus,
 	parseRetainedReference,
@@ -38,6 +37,7 @@ import {
 	locateDatabase,
 } from "./store";
 import type { DatabaseInfo, WorkerRequestOptions } from "./supervisor";
+import { lineReader } from "../utils/line-reader";
 
 /** How long release waits for a unit's save; the unit finishes it regardless. */
 const FLUSH_WAIT_MS = 8_000;

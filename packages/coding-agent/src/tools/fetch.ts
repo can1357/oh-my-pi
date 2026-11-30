@@ -317,7 +317,14 @@ async function renderBinaryPayload(
 		renderer = {
 			method: "notebook",
 			label: "Notebook",
-			render: async () => notebookToEditableText(new TextDecoder().decode(bytes), base.finalUrl),
+			render: async () => {
+				// Match Bun.file().text(): a UTF-16LE BOM overrides the default UTF-8 encoding.
+				const text =
+					bytes[0] === 0xff && bytes[1] === 0xfe
+						? Buffer.from(bytes.buffer, bytes.byteOffset + 2, bytes.byteLength - 2).toString("utf16le")
+						: new TextDecoder().decode(bytes);
+				return notebookToEditableText(text, base.finalUrl);
+			},
 		};
 	} else if (SQLITE_MIMES.has(mime) || SQLITE_EXTENSIONS.has(extHint) || looksLikeSqlite(bytes)) {
 		renderer = { method: "sqlite", label: "SQLite", render: () => renderSqlitePayload(bytes) };
@@ -345,6 +352,7 @@ async function renderBinaryPayload(
 /** Fetch a URL through the native reader and render it to text (or an inline image). */
 async function renderUrl(url: string, ctx: RenderContext): Promise<FetchRenderResult> {
 	const { session, raw, timeout, signal } = ctx;
+	const excludeWebP = webpExclusionForModel(session.getActiveModel?.());
 	const fetchedAt = new Date().toISOString();
 	if (signal?.aborted) throw new ToolAbortError();
 
@@ -376,7 +384,7 @@ async function renderUrl(url: string, ctx: RenderContext): Promise<FetchRenderRe
 	if (output.status === 204) {
 		return result({ ...base, notes: [...base.notes, "HTTP 204 No Content"] }, mime, "no-content", "");
 	}
-	if (output.kind === "blob") return renderBlob(base, output, ctx);
+	if (output.kind === "blob") return renderBlob(base, output, ctx, { excludeWebP });
 	const wall = output.verdict === "wall";
 	if (output.kind === "failed" || (wall && !raw)) {
 		const status = output.status ?? 0;
@@ -392,7 +400,12 @@ async function renderUrl(url: string, ctx: RenderContext): Promise<FetchRenderRe
 	return result(base, mime, output.strategy ?? (raw ? "raw" : "local"), content, output.truncated ?? false);
 }
 
-async function renderBlob(base: ResultBase, output: ReadOutput, ctx: RenderContext): Promise<FetchRenderResult> {
+async function renderBlob(
+	base: ResultBase,
+	output: ReadOutput,
+	ctx: RenderContext,
+	{ excludeWebP }: { excludeWebP?: true },
+): Promise<FetchRenderResult> {
 	const { finalUrl, notes } = base;
 	const mime = normalizeMime(output.mime ?? "");
 	const bytes = output.bytes;
@@ -422,7 +435,7 @@ async function renderBlob(base: ResultBase, output: ReadOutput, ctx: RenderConte
 			},
 			{
 				maxBytes: MAX_INLINE_IMAGE_OUTPUT_BYTES,
-				excludeWebP: webpExclusionForModel(ctx.session.getActiveModel?.()),
+				excludeWebP,
 			},
 		);
 		if (!(resized.originalWidth > 0 && resized.originalHeight > 0 && resized.width > 0 && resized.height > 0)) {

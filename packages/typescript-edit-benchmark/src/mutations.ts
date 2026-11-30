@@ -216,6 +216,83 @@ function isLengthMemberExpression(node: t.Node): node is t.MemberExpression {
 	return t.isMemberExpression(node) && !node.computed && t.isIdentifier(node.property, { name: "length" });
 }
 
+/** Parse `content` and pick one of its candidates at random; null when it does not parse or has none. */
+function pickCandidate<T>(
+	content: string,
+	collect: (parsed: Parsed) => T[],
+	rng: () => number,
+): { parsed: Parsed; chosen: T } | null {
+	const parsed = parseCode(content);
+	if (!parsed) return null;
+	const candidates = collect(parsed);
+	if (candidates.length === 0) return null;
+	return { parsed, chosen: randomChoice(candidates, rng) };
+}
+
+/** Whether `content` parses and has at least one candidate. */
+function hasCandidates(content: string, collect: (parsed: Parsed) => unknown[]): boolean {
+	const parsed = parseCode(content);
+	return parsed !== null && collect(parsed).length > 0;
+}
+
+/**
+ * `content` with the source at `left` and `right` exchanged, the text between them kept; null when the ranges
+ * overlap or the swap changes nothing.
+ */
+function swapRanges(content: string, left: SourceRange, right: SourceRange): string | null {
+	if (left.end > right.start) return null;
+	const between = content.slice(left.end, right.start);
+	const swapped = `${content.slice(right.start, right.end)}${between}${content.slice(left.start, left.end)}`;
+	const mutated = applySourceEdits(content, [{ start: left.start, end: right.end, replacement: swapped }]);
+	return mutated && mutated !== content ? mutated : null;
+}
+
+/** Swap two sibling statements in `content`, reported as the swapped line span. */
+function swapStatements(content: string, left: t.Statement, right: t.Statement): [string, MutationInfo] {
+	const leftRange = nodeRange(left);
+	const rightRange = nodeRange(right);
+	if (!leftRange || !rightRange) return [content, noopInfo()];
+	const mutated = swapRanges(content, leftRange, rightRange);
+	if (!mutated) return [content, noopInfo()];
+	return [
+		mutated,
+		{
+			lineNumber: left.loc?.start.line ?? 0,
+			originalSnippet: `lines ${left.loc?.start.line ?? 0}-${right.loc?.end.line ?? 0}`,
+			mutatedSnippet: "[swapped]",
+		},
+	];
+}
+
+/** Logical expressions whose operator is `a` or `b`. */
+function collectLogicalCandidates(
+	parsed: Parsed,
+	a: t.LogicalExpression["operator"],
+	b: t.LogicalExpression["operator"],
+): Candidate<t.LogicalExpression>[] {
+	const out: Candidate<t.LogicalExpression>[] = [];
+	traverse(parsed.ast, {
+		LogicalExpression: path => {
+			const op = path.node.operator;
+			if (op === a || op === b) out.push({ path });
+		},
+	});
+	return out;
+}
+
+/** Flip a logical expression's operator between `a` and `b`. */
+function applyLogicalSwap(
+	parsed: Parsed,
+	candidate: Candidate<t.LogicalExpression>,
+	a: t.LogicalExpression["operator"],
+	b: t.LogicalExpression["operator"],
+): MutationInfo {
+	const node = candidate.path.node;
+	const before = snippetFromSource(parsed.code, node, snippetFromNode(node));
+	node.operator = node.operator === a ? b : a;
+	return { lineNumber: nodeLine(node), originalSnippet: before, mutatedSnippet: snippetFromNode(node) };
+}
+
 abstract class BaseAstMutation implements Mutation {
 	abstract name: string;
 	abstract category: string;
@@ -234,18 +311,13 @@ abstract class BaseAstMutation implements Mutation {
 	}
 
 	canApply(content: string): boolean {
-		const parsed = parseCode(content);
-		if (!parsed) return false;
-		return this.collectCandidates(parsed).length > 0;
+		return hasCandidates(content, parsed => this.collectCandidates(parsed));
 	}
 
 	mutate(content: string, rng: () => number): [string, MutationInfo] {
-		const parsed = parseCode(content);
-		if (!parsed) return [content, noopInfo()];
-		const candidates = this.collectCandidates(parsed);
-		if (candidates.length === 0) return [content, noopInfo()];
-
-		const chosen = randomChoice(candidates, rng);
+		const picked = pickCandidate(content, parsed => this.collectCandidates(parsed), rng);
+		if (!picked) return [content, noopInfo()];
+		const { parsed, chosen } = picked;
 		const originalRange = nodeRange(chosen.path.node);
 		const info = this.applyCandidate(parsed, chosen, rng);
 		if (info.lineNumber === 0) return [content, noopInfo()];
@@ -316,21 +388,11 @@ class SwapLogicalMutation extends BaseAstMutation {
 	category = "operator";
 
 	collectCandidates(parsed: Parsed): Candidate<t.LogicalExpression>[] {
-		const out: Candidate<t.LogicalExpression>[] = [];
-		traverse(parsed.ast, {
-			LogicalExpression: path => {
-				const op = path.node.operator;
-				if (op === "&&" || op === "||") out.push({ path });
-			},
-		});
-		return out;
+		return collectLogicalCandidates(parsed, "&&", "||");
 	}
 
 	applyCandidate(parsed: Parsed, candidate: Candidate<t.LogicalExpression>): MutationInfo {
-		const node = candidate.path.node;
-		const before = snippetFromSource(parsed.code, node, snippetFromNode(node));
-		node.operator = node.operator === "&&" ? "||" : "&&";
-		return { lineNumber: nodeLine(node), originalSnippet: before, mutatedSnippet: snippetFromNode(node) };
+		return applyLogicalSwap(parsed, candidate, "&&", "||");
 	}
 }
 
@@ -473,13 +535,9 @@ class CallArgumentSwapMutation extends BaseAstMutation {
 	}
 
 	override mutate(content: string, rng: () => number): [string, MutationInfo] {
-		const parsed = parseCode(content);
-		if (!parsed) return [content, noopInfo()];
-		const candidates = this.collectCandidates(parsed);
-		if (candidates.length === 0) return [content, noopInfo()];
-
-		const chosen = randomChoice(candidates, rng);
-		const node = chosen.path.node;
+		const picked = pickCandidate(content, parsed => this.collectCandidates(parsed), rng);
+		if (!picked) return [content, noopInfo()];
+		const node = picked.chosen.path.node;
 		const first = node.arguments[0];
 		const second = node.arguments[1];
 		if (!first || !second || t.isSpreadElement(first) || t.isSpreadElement(second)) return [content, noopInfo()];
@@ -489,14 +547,8 @@ class CallArgumentSwapMutation extends BaseAstMutation {
 		const callRange = nodeRange(node);
 		if (!firstRange || !secondRange || !callRange) return [content, noopInfo()];
 		if (firstRange.start >= firstRange.end || secondRange.start >= secondRange.end) return [content, noopInfo()];
-		if (firstRange.end > secondRange.start) return [content, noopInfo()];
-
-		const betweenArgs = content.slice(firstRange.end, secondRange.start);
-		const swappedArgs = `${content.slice(secondRange.start, secondRange.end)}${betweenArgs}${content.slice(firstRange.start, firstRange.end)}`;
-		const mutated = applySourceEdits(content, [
-			{ start: firstRange.start, end: secondRange.end, replacement: swappedArgs },
-		]);
-		if (!mutated || mutated === content) return [content, noopInfo()];
+		const mutated = swapRanges(content, firstRange, secondRange);
+		if (!mutated) return [content, noopInfo()];
 
 		return [
 			mutated,
@@ -525,21 +577,11 @@ class NullishCoalescingSwapMutation extends BaseAstMutation {
 	category = "operator";
 
 	collectCandidates(parsed: Parsed): Candidate<t.LogicalExpression>[] {
-		const out: Candidate<t.LogicalExpression>[] = [];
-		traverse(parsed.ast, {
-			LogicalExpression: path => {
-				const op = path.node.operator;
-				if (op === "??" || op === "||") out.push({ path });
-			},
-		});
-		return out;
+		return collectLogicalCandidates(parsed, "??", "||");
 	}
 
 	applyCandidate(parsed: Parsed, candidate: Candidate<t.LogicalExpression>): MutationInfo {
-		const node = candidate.path.node;
-		const before = snippetFromSource(parsed.code, node, snippetFromNode(node));
-		node.operator = node.operator === "??" ? "||" : "??";
-		return { lineNumber: nodeLine(node), originalSnippet: before, mutatedSnippet: snippetFromNode(node) };
+		return applyLogicalSwap(parsed, candidate, "??", "||");
 	}
 }
 
@@ -705,13 +747,19 @@ class IdentifierMultiEditMutation extends BaseAstMutation {
 		return out;
 	}
 
-	override mutate(content: string, rng: () => number): [string, MutationInfo] {
-		const parsed = parseCode(content);
-		if (!parsed) return [content, noopInfo()];
-		const candidates = this.collectCandidates(parsed);
-		if (candidates.length === 0) return [content, noopInfo()];
-		const candidate = randomChoice(candidates, rng);
-
+	/**
+	 * Pick a binding referenced on several lines, a misspelling of its name and 2-4 of its reference lines; the
+	 * references to rename are one per chosen line. Null when no binding qualifies.
+	 */
+	#selectEdit(
+		candidate: Candidate<t.Program>,
+		rng: () => number,
+	): {
+		chosen: { name: string; binding: Binding };
+		mutated: string;
+		chosenLines: number[];
+		selectedPaths: NodePath<t.Identifier>[];
+	} | null {
 		const bindings: Array<{ name: string; binding: Binding }> = [];
 		candidate.path.traverse({
 			Scope: path => {
@@ -729,23 +777,23 @@ class IdentifierMultiEditMutation extends BaseAstMutation {
 			return new Set(paths.map(p => p.node.loc?.start.line ?? -1)).size;
 		};
 
-		let bindingCandidates = bindings.filter(item => {
+		let candidates = bindings.filter(item => {
 			const refs = item.binding.referencePaths.filter((p): p is NodePath<t.Identifier> => t.isIdentifier(p.node));
 			return refs.length >= 3 && distinctRefLines(refs) >= 3;
 		});
 
-		if (bindingCandidates.length === 0) {
-			bindingCandidates = bindings.filter(item => {
+		if (candidates.length === 0) {
+			candidates = bindings.filter(item => {
 				const refs = item.binding.referencePaths.filter((p): p is NodePath<t.Identifier> => t.isIdentifier(p.node));
 				return refs.length >= 2 && distinctRefLines(refs) >= 2;
 			});
 		}
 
-		if (bindingCandidates.length === 0) return [content, noopInfo()];
+		if (candidates.length === 0) return null;
 
-		const chosen = randomChoice(bindingCandidates, rng);
+		const chosen = randomChoice(candidates, rng);
 		const mutated = mutateIdentifier(chosen.name);
-		if (!mutated) return [content, noopInfo()];
+		if (!mutated) return null;
 
 		const refPaths = chosen.binding.referencePaths.filter((p): p is NodePath<t.Identifier> => t.isIdentifier(p.node));
 		const lineMap = new Map<number, NodePath<t.Identifier>[]>();
@@ -758,7 +806,7 @@ class IdentifierMultiEditMutation extends BaseAstMutation {
 		}
 
 		const lines = [...lineMap.keys()];
-		if (lines.length < 2) return [content, noopInfo()];
+		if (lines.length < 2) return null;
 
 		const editCount = Math.min(lines.length, randomChoice(lines.length >= 3 ? [2, 3, 3, 4] : [2], rng));
 		const chosenLines = randomSample(lines, editCount, rng);
@@ -769,7 +817,16 @@ class IdentifierMultiEditMutation extends BaseAstMutation {
 			if (options.length === 0) continue;
 			selectedPaths.push(randomChoice(options, rng));
 		}
-		if (selectedPaths.length < 2) return [content, noopInfo()];
+		if (selectedPaths.length < 2) return null;
+		return { chosen, mutated, chosenLines, selectedPaths };
+	}
+
+	override mutate(content: string, rng: () => number): [string, MutationInfo] {
+		const picked = pickCandidate(content, parsed => this.collectCandidates(parsed), rng);
+		if (!picked) return [content, noopInfo()];
+		const selection = this.#selectEdit(picked.chosen, rng);
+		if (!selection) return [content, noopInfo()];
+		const { chosen, mutated, chosenLines, selectedPaths } = selection;
 
 		const edits: SourceEdit[] = [];
 		for (const selectedPath of selectedPaths) {
@@ -809,64 +866,9 @@ class IdentifierMultiEditMutation extends BaseAstMutation {
 	}
 
 	applyCandidate(_parsed: Parsed, candidate: Candidate<t.Program>, rng: () => number): MutationInfo {
-		const bindings: Array<{ name: string; binding: Binding }> = [];
-		candidate.path.traverse({
-			Scope: path => {
-				for (const [name, binding] of Object.entries(path.scope.bindings)) {
-					if (name.length < 2) continue;
-					if (name.startsWith("_")) continue;
-					if (name === "arguments") continue;
-					if (this.#keywords.has(name)) continue;
-					bindings.push({ name, binding });
-				}
-			},
-		});
-
-		const distinctRefLines = (paths: NodePath<t.Identifier>[]): number => {
-			return new Set(paths.map(p => p.node.loc?.start.line ?? -1)).size;
-		};
-
-		let candidates = bindings.filter(item => {
-			const refs = item.binding.referencePaths.filter((p): p is NodePath<t.Identifier> => t.isIdentifier(p.node));
-			return refs.length >= 3 && distinctRefLines(refs) >= 3;
-		});
-
-		if (candidates.length === 0) {
-			candidates = bindings.filter(item => {
-				const refs = item.binding.referencePaths.filter((p): p is NodePath<t.Identifier> => t.isIdentifier(p.node));
-				return refs.length >= 2 && distinctRefLines(refs) >= 2;
-			});
-		}
-
-		if (candidates.length === 0) return noopInfo();
-
-		const chosen = randomChoice(candidates, rng);
-		const mutated = mutateIdentifier(chosen.name);
-		if (!mutated) return noopInfo();
-
-		const refPaths = chosen.binding.referencePaths.filter((p): p is NodePath<t.Identifier> => t.isIdentifier(p.node));
-		const lineMap = new Map<number, NodePath<t.Identifier>[]>();
-		for (const refPath of refPaths) {
-			const line = refPath.node.loc?.start.line;
-			if (!line) continue;
-			const list = lineMap.get(line) ?? [];
-			list.push(refPath);
-			lineMap.set(line, list);
-		}
-
-		const lines = [...lineMap.keys()];
-		if (lines.length < 2) return noopInfo();
-
-		const editCount = Math.min(lines.length, randomChoice(lines.length >= 3 ? [2, 3, 3, 4] : [2], rng));
-		const chosenLines = randomSample(lines, editCount, rng);
-
-		const selectedPaths: NodePath<t.Identifier>[] = [];
-		for (const line of chosenLines) {
-			const options = lineMap.get(line) ?? [];
-			if (options.length === 0) continue;
-			selectedPaths.push(randomChoice(options, rng));
-		}
-		if (selectedPaths.length < 2) return noopInfo();
+		const selection = this.#selectEdit(candidate, rng);
+		if (!selection) return noopInfo();
+		const { chosen, mutated, chosenLines, selectedPaths } = selection;
 
 		for (const selectedPath of selectedPaths) {
 			selectedPath.node.name = mutated;
@@ -1020,12 +1022,9 @@ class SwapAdjacentLinesMutation extends BaseAstMutation {
 	}
 
 	override mutate(content: string, rng: () => number): [string, MutationInfo] {
-		const parsed = parseCode(content);
-		if (!parsed) return [content, noopInfo()];
-		const candidates = this.collectCandidates(parsed);
-		if (candidates.length === 0) return [content, noopInfo()];
-
-		const chosen = randomChoice(candidates, rng);
+		const picked = pickCandidate(content, parsed => this.collectCandidates(parsed), rng);
+		if (!picked) return [content, noopInfo()];
+		const chosen = picked.chosen;
 		const container = chosen.path.node;
 		const index = chosen.meta?.index;
 		if (index === undefined) return [content, noopInfo()];
@@ -1035,27 +1034,7 @@ class SwapAdjacentLinesMutation extends BaseAstMutation {
 		const right = body[index + 1];
 		if (!left || !right) return [content, noopInfo()];
 		if (!t.isStatement(left) || !t.isStatement(right)) return [content, noopInfo()];
-
-		const leftRange = nodeRange(left);
-		const rightRange = nodeRange(right);
-		if (!leftRange || !rightRange) return [content, noopInfo()];
-		if (leftRange.end > rightRange.start) return [content, noopInfo()];
-
-		const between = content.slice(leftRange.end, rightRange.start);
-		const swapped = `${content.slice(rightRange.start, rightRange.end)}${between}${content.slice(leftRange.start, leftRange.end)}`;
-		const mutated = applySourceEdits(content, [
-			{ start: leftRange.start, end: rightRange.end, replacement: swapped },
-		]);
-		if (!mutated || mutated === content) return [content, noopInfo()];
-
-		return [
-			mutated,
-			{
-				lineNumber: left.loc?.start.line ?? 0,
-				originalSnippet: `lines ${left.loc?.start.line ?? 0}-${right.loc?.end.line ?? 0}`,
-				mutatedSnippet: "[swapped]",
-			},
-		];
+		return swapStatements(content, left, right);
 	}
 
 	applyCandidate(
@@ -1224,36 +1203,14 @@ class SwapSiblingBlocksMutation implements Mutation {
 	}
 
 	canApply(content: string): boolean {
-		const parsed = parseCode(content);
-		return parsed !== null && this.#collect(parsed).length > 0;
+		return hasCandidates(content, parsed => this.#collect(parsed));
 	}
 
 	mutate(content: string, rng: () => number): [string, MutationInfo] {
-		const parsed = parseCode(content);
-		if (!parsed) return [content, noopInfo()];
-		const candidates = this.#collect(parsed);
-		if (candidates.length === 0) return [content, noopInfo()];
-
-		const { left, right } = randomChoice(candidates, rng);
-		const leftRange = nodeRange(left);
-		const rightRange = nodeRange(right);
-		if (!leftRange || !rightRange || leftRange.end > rightRange.start) return [content, noopInfo()];
-
-		const between = content.slice(leftRange.end, rightRange.start);
-		const swapped = `${content.slice(rightRange.start, rightRange.end)}${between}${content.slice(leftRange.start, leftRange.end)}`;
-		const mutated = applySourceEdits(content, [
-			{ start: leftRange.start, end: rightRange.end, replacement: swapped },
-		]);
-		if (!mutated || mutated === content) return [content, noopInfo()];
-
-		return [
-			mutated,
-			{
-				lineNumber: left.loc?.start.line ?? 0,
-				originalSnippet: `lines ${left.loc?.start.line ?? 0}-${right.loc?.end.line ?? 0}`,
-				mutatedSnippet: "[swapped]",
-			},
-		];
+		const picked = pickCandidate(content, parsed => this.#collect(parsed), rng);
+		if (!picked) return [content, noopInfo()];
+		const { left, right } = picked.chosen;
+		return swapStatements(content, left, right);
 	}
 }
 
@@ -1299,17 +1256,13 @@ class DuplicateBlockMutation implements Mutation {
 	}
 
 	canApply(content: string): boolean {
-		const parsed = parseCode(content);
-		return parsed !== null && this.#collect(parsed).length > 0;
+		return hasCandidates(content, parsed => this.#collect(parsed));
 	}
 
 	mutate(content: string, rng: () => number): [string, MutationInfo] {
-		const parsed = parseCode(content);
-		if (!parsed) return [content, noopInfo()];
-		const candidates = this.#collect(parsed);
-		if (candidates.length === 0) return [content, noopInfo()];
-
-		const statement = randomChoice(candidates, rng);
+		const picked = pickCandidate(content, parsed => this.#collect(parsed), rng);
+		if (!picked) return [content, noopInfo()];
+		const statement = picked.chosen;
 		const range = nodeRange(statement);
 		if (!range) return [content, noopInfo()];
 
@@ -1368,17 +1321,13 @@ class MoveDistantBlockMutation implements Mutation {
 	}
 
 	canApply(content: string): boolean {
-		const parsed = parseCode(content);
-		return parsed !== null && this.#collect(parsed).length > 0;
+		return hasCandidates(content, parsed => this.#collect(parsed));
 	}
 
 	mutate(content: string, rng: () => number): [string, MutationInfo] {
-		const parsed = parseCode(content);
-		if (!parsed) return [content, noopInfo()];
-		const candidates = this.#collect(parsed);
-		if (candidates.length === 0) return [content, noopInfo()];
-
-		const { moved, next, target } = randomChoice(candidates, rng);
+		const picked = pickCandidate(content, parsed => this.#collect(parsed), rng);
+		if (!picked) return [content, noopInfo()];
+		const { moved, next, target } = picked.chosen;
 		const movedRange = nodeRange(moved);
 		const nextRange = nodeRange(next);
 		const targetRange = nodeRange(target);

@@ -8,6 +8,7 @@ import { isEvalStateContext } from "../eval/state";
 import {
 	collectNativeReplayRegexSecretValues,
 	obfuscateNativeReplay,
+	obfuscateTextBlocks,
 	obfuscateToolArguments,
 } from "../secrets/message-transform";
 import type { SecretObfuscator } from "../secrets/obfuscator";
@@ -1839,15 +1840,7 @@ function obfuscateTextualContent(
 	sharedRegexSecretValues: ReadonlySet<string>,
 ): TextualContent {
 	if (typeof content === "string") return obfuscator.obfuscate(content, sharedRegexSecretValues);
-	let changed = false;
-	const result = content.map((block): TextContent | ImageContent => {
-		if (block.type !== "text") return block;
-		const text = obfuscator.obfuscate(block.text, sharedRegexSecretValues);
-		if (text === block.text) return block;
-		changed = true;
-		return { ...block, text };
-	});
-	return changed ? result : content;
+	return obfuscateTextBlocks(obfuscator, content, sharedRegexSecretValues);
 }
 
 function obfuscateAssistantMessage(

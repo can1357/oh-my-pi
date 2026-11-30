@@ -81,6 +81,8 @@ export class RemoteAgentRegistry
 		register: "callSync",
 		registerIfAvailable: "callSync",
 		reopen: "callSync",
+		reserveLaunch: "callSync",
+		releaseLaunch: "callSync",
 		setHistory: "callSync",
 		setStatus: "callSync",
 		markResultAccepted: "callSync",

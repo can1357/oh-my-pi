@@ -1,6 +1,6 @@
 import { type NarrowContext, type } from "@oh-my-pi/omptype";
 import { AXES } from "@oh-my-pi/pi-catalog/compat/axes";
-import { MODEL_KINDS, RUNNER_API_KINDS, SPEECH_FORMATS } from "@oh-my-pi/pi-catalog/types";
+import { MODEL_KINDS, MODEL_TOKENIZERS, RUNNER_API_KINDS, SPEECH_FORMATS } from "@oh-my-pi/pi-catalog/types";
 import { once } from "@oh-my-pi/pi-utils";
 import {
 	isConfigurableFrameSize,
@@ -209,9 +209,7 @@ export const getModelsConfigSchemaBundle = once(() => {
 			};
 		});
 
-	const ModelTokenizerSchema = type(
-		'"claude-v3" | "claude-v47" | "claude-v5" | "claude-v5-sonnet" | "qwen3" | "deepseek-v3" | "kimi-k2" | "glm5" | "cl100k" | "o200k"',
-	);
+	const ModelTokenizerSchema = type.enumerated(...MODEL_TOKENIZERS);
 
 	const SnapcompactShapeSchema = type({
 		variant: type.enumerated(...SHAPE_VARIANT_NAMES),
@@ -470,6 +468,14 @@ export const getModelsConfigSchemaBundle = once(() => {
 
 	const ModelsConfigSchema = type({
 		"providers?": { "[string]": ProviderConfigSchema },
+		/**
+		 * Provider marks in Tern's pickers, by provider id: an icon name (`cpu`,
+		 * `provider:openai` for another provider's logo) or a path to a picture
+		 * (`.png`, `.jpg`, `.ico`, …). Kept out of `providers` so a build that
+		 * predates it, which rejects a provider entry holding nothing it knows,
+		 * still loads the file.
+		 */
+		"providerIcons?": { "[string]": "string" },
 	});
 
 	return {
