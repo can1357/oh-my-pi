@@ -49,6 +49,7 @@
 - MCP tool results keep embedded image resources inline and save other binary resources and audio to session files the agent can open, instead of showing only `[Resource: uri]` or dropping audio ([#14598](https://github.com/can1357/oh-my-pi/issues/14598))
 - `/review` and diff/commit views work in repositories using the reftable ref format, falling back to the git CLI ([#16591](https://github.com/can1357/oh-my-pi/issues/16591))
 - `omp --restore` restarts only subagents that were active in the session's last run, not ones abandoned in earlier runs; sessions from older versions, which lack the run boundary, restore no subagents ([#16868](https://github.com/can1357/oh-my-pi/issues/16868))
+- Auto-discovered Ollama models whose `/api/show` capabilities lack `tools` now use the text tool-call dialect under dialect `auto`, so their tool calls run instead of being printed as plain text ([#21041](https://github.com/can1357/oh-my-pi/issues/21041))
 - Models hub thinking-level chips now use the configured symbol preset (NerdFont, ascii) instead of always drawing unicode glyphs ([#21016](https://github.com/can1357/oh-my-pi/issues/21016))
 - Extensions loaded by the compiled binary can import `@oh-my-pi/pi-coding-agent/autolearn/settings` ([#16454](https://github.com/can1357/oh-my-pi/issues/16454))
 - The todo reminder no longer auto-continues a turn that ends a question round with a recommendation (`➡️ Recommended: …`, `I recommend …`) ([#17253](https://github.com/can1357/oh-my-pi/issues/17253))
