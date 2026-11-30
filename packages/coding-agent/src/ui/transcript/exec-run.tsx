@@ -279,7 +279,6 @@ export class ExecRun {
 			((exitCode !== 0 && !differences) ||
 				cancelled ||
 				completion?.truncation ||
-				completion?.columnTruncated ||
 				completion?.artifactError !== undefined ||
 				completion?.minimized ||
 				completion?.images?.length ||
@@ -405,6 +404,7 @@ export function ExecRunBlock(props: { readonly run: ExecRun }): JSXNode {
 								output={text}
 								format={run.outputFormat()}
 								expanded={run.expanded()}
+								columnCut={run.completion()?.columnTruncated}
 								role={shell ? "omp.tool.bash.output" : "omp.tool.eval.output"}
 								previewLines={OUTPUT_PREVIEW_LINES}
 							/>

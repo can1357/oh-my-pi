@@ -261,3 +261,29 @@ test("rows a filter kept from a patch keep their change colors, but not a row th
 		]);
 	}
 });
+
+test("a column-cut patch row still counts toward its hunk, keeps only its diff color and ends the context block", () => {
+	const patch = format(["git", "diff"]);
+	if (typeof patch !== "object") throw new Error("expected a patch");
+	const lines = [
+		"--- a/x.ts",
+		"+++ b/x.ts",
+		"@@ -1,4 +1,5 @@",
+		" const a = `x",
+		"+const long = 1; // a comment the cap cu…",
+		" y`;",
+		"-gone…",
+		"+kept",
+		" done",
+	];
+	const { rows } = styledBashOutput(lines.join("\n"), patch, undefined, undefined, true);
+	const [y, , done] = highlightSpans("y`;\nkept\ndone", "typescript");
+	expect(rows.slice(3)).toEqual([
+		[{ t: " " }, ...highlightSpans("const a = `x", "typescript")[0]!],
+		[{ t: lines[4]!, s: "toolDiffAdded" }],
+		[{ t: " " }, ...y!],
+		[{ t: "-gone…", s: "toolDiffRemoved" }],
+		[{ t: "+kept", s: "toolDiffAdded" }],
+		[{ t: " " }, ...done!],
+	]);
+});

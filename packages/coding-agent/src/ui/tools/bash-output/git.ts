@@ -1,6 +1,7 @@
 import { changedWordRuns, type WordRun } from "@oh-my-pi/pi-tui/text/diff";
 import { highlightSpans } from "@oh-my-pi/pi-tui/text/highlight";
 import type { TspSpan, TspText } from "@oh-my-pi/pi-wire";
+import { COLUMN_ELLIPSIS } from "../../../tools/streaming-output";
 import { DIGITS, nameTable } from "./args";
 import type { BashOutputFormat } from "./classify";
 import { fileLanguage, fileOutputFormat, PATH_LINE_DELIMITER, styleMatchBody } from "./file";
@@ -299,7 +300,7 @@ function markedRow(mark: string, runs: readonly WordRun[], color: string): TspSp
  * One hunk's rows (`body`, by index) as the edit tool draws a diff: changed rows in the diff colors,
  * the differing words of a one-for-one replacement marked, context rows in `language`. Context is
  * highlighted together with the added rows, so a string or comment an added row opens carries on
- * as it does in the new file.
+ * as it does in the new file. A column-cut row (`columnCut`) ends that block and keeps only its diff color.
  */
 function styleHunk(
 	lines: readonly string[],
@@ -307,13 +308,23 @@ function styleHunk(
 	body: readonly number[],
 	firstStyled: number,
 	language: string | undefined,
+	columnCut: boolean,
 ): void {
+	const cut = (i: number) => columnCut && lines[i]!.endsWith(COLUMN_ELLIPSIS);
 	if (language && body.some(i => i >= firstStyled && lines[i]![0] === " ")) {
-		const side = body.filter(i => lines[i]![0] !== "-");
-		const colored = highlightSpans(side.map(i => lines[i]!.slice(1)).join("\n"), language);
-		for (let k = 0; k < side.length; k++) {
-			const i = side[k]!;
-			if (i >= firstStyled && lines[i]![0] === " ") rows[i] = [{ t: " " }, ...colored[k]!];
+		const blocks: number[][] = [[]];
+		for (const i of body) {
+			if (lines[i]![0] === "-") continue;
+			if (cut(i)) blocks.push([]);
+			else blocks[blocks.length - 1]!.push(i);
+		}
+		for (const block of blocks) {
+			if (!block.length) continue;
+			const colored = highlightSpans(block.map(i => lines[i]!.slice(1)).join("\n"), language);
+			for (let k = 0; k < block.length; k++) {
+				const i = block[k]!;
+				if (i >= firstStyled && lines[i]![0] === " ") rows[i] = [{ t: " " }, ...colored[k]!];
+			}
 		}
 	}
 	// Each change is its removed rows, then its added rows.
@@ -328,7 +339,7 @@ function styleHunk(
 		}
 		const removed = body[start]!;
 		const added = body[split]!;
-		if (split - start === 1 && k - split === 1 && added >= firstStyled) {
+		if (split - start === 1 && k - split === 1 && added >= firstStyled && !cut(removed) && !cut(added)) {
 			const runs = changedWordRuns(lines[removed]!.slice(1), lines[added]!.slice(1));
 			if (removed >= firstStyled) rows[removed] = markedRow("-", runs.removed, "toolDiffRemoved");
 			rows[added] = markedRow("+", runs.added, "toolDiffAdded");
@@ -341,6 +352,7 @@ function styleHunk(
 	}
 }
 
+/** `columnCut`: the column cap cut rows, which end in the ellipsis. */
 export function styleGitRows(
 	lines: readonly string[],
 	rows: TspText[],
@@ -348,6 +360,7 @@ export function styleGitRows(
 	end: number,
 	firstStyled: number,
 	format: GitOutput,
+	columnCut = false,
 ): void {
 	if (format.view !== "patch") {
 		for (let i = Math.max(first, firstStyled); i < end; i++) rows[i] = gitRow(lines[i]!, format);
@@ -376,7 +389,7 @@ export function styleGitRows(
 			file = false;
 		}
 		if (body.length) {
-			styleHunk(lines, rows, body, firstStyled, language);
+			styleHunk(lines, rows, body, firstStyled, language, columnCut);
 			body.length = 0;
 		}
 		const hunk = file && HUNK_HEADER.exec(line);
@@ -390,5 +403,5 @@ export function styleGitRows(
 			oldHeader = line.startsWith("--- ") && line.length > 4;
 		}
 	}
-	if (body.length) styleHunk(lines, rows, body, firstStyled, language);
+	if (body.length) styleHunk(lines, rows, body, firstStyled, language, columnCut);
 }

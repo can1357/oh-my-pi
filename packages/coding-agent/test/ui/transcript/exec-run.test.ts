@@ -19,8 +19,10 @@ import {
 	firstDiff,
 	stageNative,
 } from "@oh-my-pi/pi-tui/testing/corpus";
+import { highlightSpans } from "@oh-my-pi/pi-tui/text/highlight";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import type { BashOutputTerm } from "../../../src/ui/tools/bash-output/output";
 import "../../../src/ui/styles/transcript/exec-run";
 import { type ExecCompletion, ExecRun, ExecRunBlock } from "../../../src/ui/transcript/exec-run";
 
@@ -289,12 +291,21 @@ if (!Bun.env.PI_UI_SCREEN_RUNNER) {
 			run.setComplete(0, false, { output: "print('hi')" });
 			expect(runView(run).output()?.kind).toBe("ansi");
 		}
-		const clipped = new ExecRun({ kind: "bash", source: "cat test.py" });
-		clipped.setComplete(0, false, { output: "x = 1 # a line the column cap cut", columnTruncated: true });
-		expect(runView(clipped).output()?.kind).toBe("ansi");
 		const long = new ExecRun({ kind: "bash", source: "cat test.py" });
 		long.appendOutput("x".repeat(4500));
 		expect(runView(long).output()?.kind).toBe("ansi");
+	});
+
+	test("a column-cut row stays plain and keeps what it opened from coloring the rows after it", () => {
+		const cut = 's = """a docstring whose closing quotes the cap cu…';
+		const run = new ExecRun({ kind: "bash", source: "cat test.py" });
+		run.setComplete(0, false, { output: ["x = 1", cut, "z = 3"].join("\n"), columnTruncated: true });
+		const output = runView(run).output()?.props() as { term?: BashOutputTerm } | undefined;
+		expect(output?.term?.rows).toEqual([
+			highlightSpans("x = 1", "python")[0],
+			cut,
+			highlightSpans("z = 3", "python")[0],
+		]);
 	});
 
 	for (const screen of ["transcript/bash-exec", "transcript/eval-exec"]) {
