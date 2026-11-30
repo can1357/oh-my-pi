@@ -266,7 +266,9 @@ async function runPostCheckoutHookFile(worktreeRoot, nullOid, head, givenHooksDi
 	if (!file) return { exitCode: 0, stdout: new Uint8Array(), stderr: new Uint8Array() };
 	const execPath = (await $`git --exec-path`.quiet().nothrow().text()).trim();
 	const env = {
-		...envWithoutGitLocation(),
+		// A caller that pinned the directory (`pr_checkout`) gets no repository-location variables; the
+		// directory-less `/wt` fallback keeps the process environment as it always had.
+		...(givenHooksDir ? envWithoutGitLocation() : process.env),
 		GIT_EXEC_PATH: execPath,
 		GIT_PREFIX: "",
 		PATH: execPath ? `${execPath}${path.delimiter}${process.env.PATH}` : process.env.PATH,
