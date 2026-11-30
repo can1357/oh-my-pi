@@ -6,11 +6,13 @@
 
 - Added `toolInterceptor.enabled` and `toolInterceptor.rules` to intercept matching tool calls before approval using regex patterns and/or batched `judge`-model questions, redirecting the agent with custom guidance ([#19642](https://github.com/can1357/oh-my-pi/pull/19642) by [@asuffield](https://github.com/asuffield))
 - **GitHub:** Edit a PR's title, body, base, reviewers, assignees, labels, draft status, or open/closed state with `github` `pr_update`. `file_read` lists directories and reads `:start-end`, `:start-`, or `:-N` line ranges; `search_code` shows the line that matched; `pr_create` suggests `head="<owner>:<branch>"` when a fork branch is not found ([#20968](https://github.com/can1357/oh-my-pi/pull/20968) by [@asuffield](https://github.com/asuffield))
+- `Alt+Z` (`app.tools.collapseOlder`) folds each finished span of tool activity above the latest prompt (cards, reads, notices and `!`/`$` runs between two prompts) into one row that reads in Tern's own fold idiom, `Worked for 4m · Bash ×3 · Read ×1`: the span's wall time, then each kind with its count (unnamed activity as `+N more`). Cards you opened fold too. Prompts, assistant replies, anything still running and the current turn stay as they are. `Ctrl+O` or the row's own fold toggle (in Tern too) opens the span under the row; folding the row stows it again. `display.autoCollapseToolActivity` (off by default) does the same on each new prompt for the turn above it, leaving cards and spans you opened open ([#21071](https://github.com/can1357/oh-my-pi/pull/21071) by [@Xytronix](https://github.com/Xytronix))
 
 ### Changed
 
 - The linux-x64 standalone binary is smaller: it embeds one native addon instead of separate AVX2 and baseline builds.
 - Auto-QA reports now strip emails, UUIDs, tokens, URL credentials, IP and MAC addresses, long opaque IDs, and `local://` names before they are stored or sent
+- Tool cards report elapsed time from when the card first appeared, so thinking or queue time before execution counts ([#21071](https://github.com/can1357/oh-my-pi/pull/21071) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 

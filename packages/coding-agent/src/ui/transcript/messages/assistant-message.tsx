@@ -101,6 +101,11 @@ export interface AssistantMessageModel {
 	readonly hideThinking?: Reactive<boolean>;
 	/** Keep finished thinking expanded. */
 	readonly expandThinking?: Reactive<boolean>;
+	/**
+	 * Collapse-older folded the reply's finished thinking (undefined: never). Each new value folds
+	 * it again; `force` also folds sections the user opened.
+	 */
+	readonly thinkingFold?: Reactive<{ readonly force: boolean } | undefined>;
 	/** Elide fenced code in thinking. */
 	readonly proseOnlyThinking?: boolean;
 	/** Assistant and tool-result images (default true). */
@@ -317,6 +322,10 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 	const toggled = signal<ReadonlyMap<number, boolean>>(new Map());
 	const flag = (value: Reactive<boolean> | undefined, fallback: boolean): boolean =>
 		value === undefined ? fallback : read(value);
+	// Collapse-older forced: the user's own opens and folds give way to the fold.
+	effect(() => {
+		if (read(model.thinkingFold)?.force) untrack(() => toggled.set(new Map()));
+	});
 
 	/** The reply as written (narration shown as answer) and as displayed (reaction lifted). */
 	const reply = computed(() => {
@@ -376,7 +385,8 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 		const finalized = flag(model.finalized, false);
 		const live = !finalized && flag(model.transient, false);
 		const hide = flag(model.hideThinking, false);
-		const expand = flag(model.expandThinking, false);
+		// Finished thinking folded by collapse-older stays folded even with `expandThinkingBlocks` on.
+		const expand = flag(model.expandThinking, false) && read(model.thinkingFold) === undefined;
 		const showImages = flag(model.showImages, true);
 		const renderSvg = flag(model.renderSvg, false) && showFigureImages();
 		const renderEmbeds = flag(model.renderEmbeds, false);

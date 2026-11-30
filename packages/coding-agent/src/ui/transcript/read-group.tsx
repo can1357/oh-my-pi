@@ -29,7 +29,7 @@ import { fileHref } from "../tools/file-common";
 import { ContentCode, firstSelectorLine, readLinkPath, splitTarget } from "../tools/read";
 import { presenterRows } from "./figures/presented-block";
 import type { HubRecentLine } from "../styles/pickers/agent-hub";
-import { type CompactRow, conciseActivityLine, type ToolPresentation } from "./tool-block";
+import { type CompactRow, conciseActivityLine, type ToolPresentation, tuckedPresentation } from "./tool-block";
 
 /** A read's state in the group. */
 export type ReadStatus = "pending" | "success" | "warning" | "error";
@@ -387,6 +387,8 @@ export class ReadGroup {
 	readonly #expanded = signal(false);
 	readonly #activityVisible = signal(true);
 	readonly #sealed = signal(false);
+	/** Tucked into compact rows (see {@link ReadGroup.tuck}). */
+	readonly #tucked = signal(false);
 	readonly #presenter: Signal<ReadPresenter | undefined> = signal<ReadPresenter | undefined>(undefined);
 	/** Bumped to ask presenters again. */
 	readonly #presentationEpoch = signal(0);
@@ -403,6 +405,7 @@ export class ReadGroup {
 		this.#batch();
 		this.#activityVisible();
 		this.#sealed();
+		this.#tucked();
 		this.#presenter();
 		this.#presentationEpoch();
 	};
@@ -587,6 +590,21 @@ export class ReadGroup {
 		this.#sealed.set(true);
 	}
 
+	/**
+	 * Tuck the settled group into compact rows (collapse older activity): reads the user did not
+	 * open draw as one row each; `force` folds the opened ones too. A group with a read still
+	 * running is left alone. Returns whether the group's state changed.
+	 */
+	tuck(force: boolean): boolean {
+		const entries = this.#entries.peek();
+		if (!this.#sealed.peek() && entries.some(entry => entry.status === "pending")) return false;
+		const fold = force && entries.some(entry => entry.expanded);
+		if (fold) this.#entries.set(entries.map(entry => (entry.expanded ? { ...entry, expanded: false } : entry)));
+		const changed = fold || !this.#tucked.peek();
+		this.#tucked.set(true);
+		return changed;
+	}
+
 	/** The extension presenters (undefined: every read in full). */
 	setPresenter(presenter: ReadPresenter | undefined): void {
 		this.#presenter.set(presenter);
@@ -625,12 +643,12 @@ export class ReadGroup {
 		if (key.startsWith("p") || key.startsWith("m")) this.#update(id, entry => ({ ...entry, expanded: !collapsed }));
 	}
 
-	/** How a read draws: in full when the user opened it, else as presenters say. */
+	/** How a read draws: in full when the user opened it, else as presenters say (one row while tucked). */
 	presentation(entry: ReadEntry): ToolPresentation {
 		this.#presentationEpoch();
 		if (entry.expanded) return "full";
 		const presenter = this.#presenter();
-		return (
+		const answer =
 			presenter?.({
 				type: "toolCall",
 				id: entry.id,
@@ -639,8 +657,8 @@ export class ReadGroup {
 				result: entry.result,
 				isError: entry.status === "error",
 				isPartial: entry.status === "pending",
-			}) ?? "full"
-		);
+			}) ?? "full";
+		return this.#tucked() ? tuckedPresentation(answer) : answer;
 	}
 
 	/** Summary rows of `entries` (merged per file and request). */

@@ -716,6 +716,10 @@ export class InputController {
 			void this.openLocalFilePicker();
 			return true;
 		}
+		if (km.matches(key, "app.tools.collapseOlder")) {
+			this.collapseOlderToolActivity();
+			return true;
+		}
 		if (km.matches(key, "app.tools.toggleVisibility")) {
 			this.cycleToolActivity();
 			return true;
@@ -3236,6 +3240,20 @@ export class InputController {
 		}
 		this.setToolsExpanded(!this.ctx.toolOutputExpanded);
 		this.ctx.showStatus(`Tool output expansion: ${this.ctx.toolOutputExpanded ? "enabled" : "disabled"}`);
+	}
+
+	/** Fold the settled tool activity above the latest prompt (`app.tools.collapseOlder`). */
+	collapseOlderToolActivity(): void {
+		if (this.ctx.toolActivity === "hidden") {
+			this.ctx.showStatus("Tool activity is hidden");
+			return;
+		}
+		const changed = this.ctx.collapseOlderToolActivity();
+		this.ctx.showStatus(
+			changed === 0
+				? "No older tool activity to collapse"
+				: `Collapsed ${changed} older block${changed === 1 ? "" : "s"}`,
+		);
 	}
 
 	/** `app.tools.toggleVisibility`: tool activity detailed → concise → hidden → detailed. */

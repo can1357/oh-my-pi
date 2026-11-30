@@ -1152,6 +1152,12 @@ export interface InteractiveModeContext {
 	cycleThinkingLevel(): void;
 	cycleRoleModel(direction?: "forward" | "backward"): Promise<void>;
 	toggleToolOutputExpansion(): void;
+	/**
+	 * Fold every settled tool block above the latest prompt into its compact row and each span of
+	 * them into one fold-group row, the ones the user opened too (`app.tools.collapseOlder`);
+	 * returns how many display units changed.
+	 */
+	collapseOlderToolActivity(): number;
 	setToolsExpanded(expanded: boolean): void;
 	toggleThinkingBlockVisibility(): void;
 	handlePlanModeCommand(

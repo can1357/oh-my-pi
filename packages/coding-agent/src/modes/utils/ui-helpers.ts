@@ -597,6 +597,12 @@ export class UiHelpers {
 				if (assistantHasVisibleContent(message)) sealReadGroup();
 				const errorPresentation = resolveAssistantErrorPresentation(message, ctx.viewSession.retryAttempt);
 				const errorMessage = errorPresentation.kind === "full" ? errorPresentation.text : null;
+				// The error answers the turn's calls as the request ended: the result's wire time.
+				const errorResult = errorMessage && {
+					content: [{ type: "text", text: errorMessage }],
+					isError: true,
+					timestamp: message.completedAt ?? message.timestamp + (message.duration ?? 0),
+				};
 				// The turn's footer goes under the last answer drawn, as live.
 				let lastSegment: AssistantView | undefined;
 				const appendAssistantSegment = (toolCallId: string) => {
@@ -630,14 +636,10 @@ export class UiHelpers {
 					resolveWaitingPoll(renderToolName);
 
 					if (renderToolName === "read" && readArgsCollapseIntoGroup(content.arguments)) {
-						if (errorMessage) {
+						if (errorResult) {
 							const group = ensureReadGroup();
 							group.updateArgs(content.arguments, content.id, message.timestamp);
-							group.updateResult(
-								{ content: [{ type: "text", text: errorMessage }], isError: true },
-								false,
-								content.id,
-							);
+							group.updateResult(errorResult, false, content.id);
 							erroredCalls.set(content.id, group);
 							readToolCallAssistants.set(content.id, assistant);
 						} else if (afterToolSegment) {
@@ -682,12 +684,8 @@ export class UiHelpers {
 					if (content.id === usageCardId) usageCard = pending.call;
 					// Persisted args are final: settle a reply's text now. Cards keep their own args-complete timing.
 					if (!partialJson && pending.reply) pending.setArgsComplete(content.id);
-					if (errorMessage) {
-						pending.updateResult(
-							{ content: [{ type: "text", text: errorMessage }], isError: true },
-							false,
-							content.id,
-						);
+					if (errorResult) {
+						pending.updateResult(errorResult, false, content.id);
 						erroredCalls.set(content.id, pending);
 					} else {
 						ctx.pendingTools.set(content.id, pending);
