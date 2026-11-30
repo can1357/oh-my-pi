@@ -73,7 +73,7 @@ describe("session selector complete listing", () => {
 		}
 	});
 
-	it("swaps the complete all-projects listing in, restoring each session's folder", async () => {
+	it("updates the project heading when the complete listing reveals the folder", async () => {
 		const complete = Promise.withResolvers<SessionSelectorEntry[]>();
 		const cwd = "/work/far-project";
 		const scanned = sessionEntry("far", "Far", "2024-01-03T00:00:00Z", { path: "/sessions/far.jsonl", cwd });
@@ -85,12 +85,13 @@ describe("session selector complete listing", () => {
 		try {
 			picker.press("tab");
 			for (let i = 0; i < 5; i++) await Promise.resolve();
-			expect(picker.screen()).not.toContain(cwd);
+			expect(picker.screen()).toContain("/sessions");
+			expect(picker.screen()).not.toContain("Unknown project");
 
 			complete.resolve([scanned]);
 			await complete.promise;
 
-			expect(picker.screen()).toContain(cwd);
+			expect(picker.screen()).toContain("far-project");
 			picker.press(..."far-project");
 			expect(picker.enter()?.id).toBe("far");
 		} finally {

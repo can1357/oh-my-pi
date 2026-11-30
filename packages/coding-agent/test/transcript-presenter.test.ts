@@ -28,6 +28,7 @@ import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import * as piUtils from "@oh-my-pi/pi-utils";
+import type { Rule } from "../src/capability/rule";
 import type { PendingTool } from "../src/modes/types";
 import { initTheme } from "../src/ui/theme/service";
 import * as clipboard from "../src/utils/clipboard";
@@ -92,13 +93,7 @@ describe("extension transcript presenters", () => {
 	});
 
 	/** Load `factories` as extensions (in this load order) through the real API, and install their runner. */
-	async function installExtensions(...factories: ExtensionFactory[]): Promise<{
-		runner: ExtensionRunner;
-		extensions: Extension[];
-		errors: ExtensionError[];
-	}> {
-		return installExtensionsOn(session, ...factories);
-	}
+	const installExtensions = (...factories: ExtensionFactory[]) => installExtensionsOn(session, ...factories);
 
 	/** {@link installExtensions} for the session `target`. */
 	async function installExtensionsOn(
@@ -133,63 +128,80 @@ describe("extension transcript presenters", () => {
 		};
 	}
 
-	/** One model `bash` call (`id`) in `target`'s session, whose output reads `OUTPUT-<id>`; returns the call. */
-	function appendToolCall(id: string, timestamp: number, target: AgentSession = session): AssistantMessage {
-		const call: AssistantMessage = {
+	/** Compact tool calls as `ROW-<id>`, unless `hide(block)` hides them. */
+	const toolRows = (hide: (block: TranscriptBlock) => boolean = () => false) =>
+		presenter(block =>
+			block.type !== "toolCall" ? undefined : hide(block) ? "hidden" : { compact: { label: `ROW-${block.id}` } },
+		);
+	/** Hides a tool call once its result says `LATE`. */
+	const lateHidden = (block: TranscriptBlock) =>
+		JSON.stringify(block.type === "toolCall" ? (block.result?.content ?? []) : []).includes("LATE");
+	const nextTick = () => {
+		const tick = Promise.withResolvers<void>();
+		setImmediate(tick.resolve);
+		return tick.promise;
+	};
+
+	function assistant(
+		content: AssistantMessage["content"],
+		stopReason: AssistantMessage["stopReason"],
+		timestamp: number,
+	) {
+		return {
 			role: "assistant",
-			content: [{ type: "toolCall", id, name: "bash", arguments: { command: `echo ${id}` } }],
+			content,
 			api: "anthropic-messages",
 			provider: "anthropic",
 			model: "claude-sonnet-4-5",
-			stopReason: "toolUse",
+			stopReason,
 			usage: USAGE,
 			timestamp,
-		};
-		target.sessionManager.appendMessage(call);
+		} satisfies AssistantMessage;
+	}
+
+	/** One model `name` call (`id`) in `target`'s session, whose result reads `<resultPrefix>-<id>`. */
+	function appendCall(
+		name: string,
+		id: string,
+		args: Record<string, unknown>,
+		resultPrefix: string,
+		timestamp: number,
+		target = session,
+	): void {
+		target.sessionManager.appendMessage(
+			assistant([{ type: "toolCall", id, name, arguments: args }], "toolUse", timestamp),
+		);
 		target.sessionManager.appendMessage({
 			role: "toolResult",
 			toolCallId: id,
-			toolName: "bash",
-			content: [{ type: "text", text: `OUTPUT-${id}` }],
-			isError: false,
-			timestamp: timestamp + 1,
-		});
-		return call;
-	}
-
-	/** One model `read` call (`id`) of `file` in the session, with its result. */
-	function appendReadCall(id: string, file: string, timestamp: number): void {
-		session.sessionManager.appendMessage({
-			role: "assistant",
-			content: [{ type: "toolCall", id, name: "read", arguments: { path: file } }],
-			api: "anthropic-messages",
-			provider: "anthropic",
-			model: "claude-sonnet-4-5",
-			stopReason: "toolUse",
-			usage: USAGE,
-			timestamp,
-		});
-		session.sessionManager.appendMessage({
-			role: "toolResult",
-			toolCallId: id,
-			toolName: "read",
-			content: [{ type: "text", text: `CONTENT-${id}` }],
+			toolName: name,
+			content: [{ type: "text", text: `${resultPrefix}-${id}` }],
 			isError: false,
 			timestamp: timestamp + 1,
 		});
 	}
 
-	function appendReply(text: string, timestamp: number): void {
+	/** One model `bash` call (`id`) whose output reads `OUTPUT-<id>`. */
+	const appendToolCall = (id: string, timestamp: number, target = session) =>
+		appendCall("bash", id, { command: `echo ${id}` }, "OUTPUT", timestamp, target);
+	const appendReply = (text: string, timestamp: number) =>
+		session.sessionManager.appendMessage(assistant([{ type: "text", text }], "stop", timestamp));
+	const appendCustom = (customType: string, details: unknown, timestamp: number) =>
 		session.sessionManager.appendMessage({
-			role: "assistant",
-			content: [{ type: "text", text }],
-			api: "anthropic-messages",
-			provider: "anthropic",
-			model: "claude-sonnet-4-5",
-			stopReason: "stop",
-			usage: USAGE,
+			role: "custom",
+			customType,
+			content: "body",
+			display: true,
+			details,
 			timestamp,
 		});
+
+	/** "First reply.", then `body`, then twenty filler replies on a 12-row screen, so `body` scrolls into history. */
+	function pushIntoScrollback(body: () => void): void {
+		appendReply("First reply.", 1);
+		body();
+		for (let index = 0; index < 20; index++) appendReply(`Filler paragraph ${index}.`, 100 + index);
+		term.resize(120, 12);
 	}
 
 	async function start(): Promise<void> {
@@ -198,7 +210,18 @@ describe("extension transcript presenters", () => {
 		await term.settle();
 	}
 
+	/** {@link start}, then replay the session's transcript. */
+	async function startRendered(): Promise<void> {
+		await start();
+		await mode.renderInitialMessages();
+	}
+
 	const chat = () => transcriptText(mode.shell);
+	/** `text` contains every `shown` string and none of `hidden`. */
+	function expectText(text: string, shown: string[], hidden: string[] = []): void {
+		for (const part of shown) expect(text).toContain(part);
+		for (const part of hidden) expect(text).not.toContain(part);
+	}
 	const screen = () => term.screen().join("\n");
 	/** Terminal history then the viewport. */
 	const buffer = () => term.text();
@@ -226,17 +249,7 @@ describe("extension transcript presenters", () => {
 		["503 Backend unavailable\nBackend unavailable: try later", "Backend unavailable: try later"],
 	] as const)("copies the failed card’s visible error for provider error %p", async (errorMessage, expected) => {
 		const copied = vi.spyOn(clipboard, "copyToClipboard").mockResolvedValue(undefined);
-		mode.presentAssistant({
-			role: "assistant",
-			content: [],
-			api: "anthropic-messages",
-			provider: "anthropic",
-			model: "claude-sonnet-4-5",
-			stopReason: "error",
-			...(errorMessage ? { errorMessage } : {}),
-			usage: USAGE,
-			timestamp: 10,
-		});
+		mode.presentAssistant({ ...assistant([], "error", 10), ...(errorMessage ? { errorMessage } : {}) });
 		await using ui = await nativeShell(mode.shell);
 		ui.click("row", "copy-error");
 		expect(copied).toHaveBeenCalledWith(expected);
@@ -244,20 +257,17 @@ describe("extension transcript presenters", () => {
 
 	it("copies a reply’s displayed narration and paragraphs, excluding private thinking", async () => {
 		const copied = vi.spyOn(clipboard, "copyToClipboard").mockResolvedValue(undefined);
-		const view = mode.presentAssistant({
-			role: "assistant",
-			content: [
-				{ type: "thinking", thinking: "Checking the config", narration: true },
-				{ type: "thinking", thinking: "Private deliberation" },
-				{ type: "text", text: "The config is valid." },
-			],
-			api: "anthropic-messages",
-			provider: "anthropic",
-			model: "claude-sonnet-4-5",
-			stopReason: "stop",
-			usage: USAGE,
-			timestamp: 10,
-		});
+		const view = mode.presentAssistant(
+			assistant(
+				[
+					{ type: "thinking", thinking: "Checking the config", narration: true },
+					{ type: "thinking", thinking: "Private deliberation" },
+					{ type: "text", text: "The config is valid." },
+				],
+				"stop",
+				10,
+			),
+		);
 		view.turnUsage.set({ elapsedMs: 50, input: 1, output: 2, cost: 0 });
 		await using ui = await nativeShell(mode.shell);
 		ui.click("icon", "copy");
@@ -314,20 +324,17 @@ describe("extension transcript presenters", () => {
 				if (firstThrows) throw new Error("presenter broke");
 				return undefined;
 			}),
-			presenter(block => (block.type === "toolCall" ? { compact: { label: `ROW-${block.id}` } } : undefined)),
+			toolRows(),
 			presenter(() => "hidden"),
 		);
 		appendToolCall("call1", 10);
-		await start();
-		await mode.renderInitialMessages();
-		expect(chat()).toContain("ROW-call1");
-		expect(chat()).not.toContain("OUTPUT-call1");
+		await startRendered();
+		expectText(chat(), ["ROW-call1"], ["OUTPUT-call1"]);
 
 		// The second extension suspended: the third one's answer applies.
 		runner.setSuspendedExtensions(extension => extension === extensions[1]);
 		await Promise.resolve();
-		expect(chat()).not.toContain("ROW-call1");
-		expect(chat()).not.toContain("OUTPUT-call1");
+		expectText(chat(), [], ["ROW-call1", "OUTPUT-call1"]);
 
 		runner.setSuspendedExtensions(() => false);
 		await Promise.resolve();
@@ -337,8 +344,7 @@ describe("extension transcript presenters", () => {
 		firstThrows = true;
 		runner.getUIContext().refreshTranscript(["call1"]);
 		runner.getUIContext().refreshTranscript(["call1"]);
-		expect(chat()).toContain("OUTPUT-call1");
-		expect(chat()).not.toContain("ROW-call1");
+		expectText(chat(), ["OUTPUT-call1"], ["ROW-call1"]);
 		expect(errors.map(error => [error.event, error.error])).toEqual([["transcript_presenter", "presenter broke"]]);
 	});
 
@@ -362,13 +368,10 @@ describe("extension transcript presenters", () => {
 		appendToolCall("call1", 10);
 		appendToolCall("call2", 20);
 		appendToolCall("call3", 30);
-		await start();
-		await mode.renderInitialMessages();
+		await startRendered();
 		runner.getUIContext().refreshTranscript(["call1", "call2", "call3"]);
 		// Any unhandled rejection surfaces once the event loop turns.
-		const tick = Promise.withResolvers<void>();
-		setImmediate(tick.resolve);
-		await tick.promise;
+		await nextTick();
 		for (const id of ["call1", "call2", "call3"]) expect(chat()).toContain(`OUTPUT-${id}`);
 		const reported = new Map(errors.map(error => [error.extensionPath, error]));
 		expect(errors).toHaveLength(3);
@@ -382,8 +385,7 @@ describe("extension transcript presenters", () => {
 		// Regression guard: Ctrl+O failing to reveal a hidden or compact block's full card.
 		await installExtensions(presenter(() => "hidden"));
 		appendToolCall("call1", 10);
-		await start();
-		await mode.renderInitialMessages();
+		await startRendered();
 		expect(chat()).not.toContain("OUTPUT-call1");
 
 		mode.setToolsExpanded(true);
@@ -409,19 +411,11 @@ describe("extension transcript presenters", () => {
 						: undefined,
 			),
 		);
-		appendReadCall("read1", "/tmp/a.ts", 10);
+		appendCall("read", "read1", { path: "/tmp/a.ts" }, "CONTENT", 10);
 		appendToolCall("call1", 20);
 		appendToolCall("call2", 30);
-		session.sessionManager.appendMessage({
-			role: "custom",
-			customType: "advisor",
-			content: "body",
-			display: true,
-			details: { notes: [] },
-			timestamp: 40,
-		});
-		await start();
-		await mode.renderInitialMessages();
+		appendCustom("advisor", { notes: [] }, 40);
+		await startRendered();
 		const raw = createTestTerminal(() => ({ main: mode.shell.transcript.nodes }), {
 			columns: 120,
 			rows: 200,
@@ -454,28 +448,16 @@ describe("extension transcript presenters", () => {
 		// Regression guard: a refresh re-asking (and possibly replaying) blocks it did not name, or
 		// missing the ones it did, when the presenter's own state changed.
 		const finished = new Set<string>();
-		const { runner } = await installExtensions(
-			presenter(block =>
-				block.type !== "toolCall"
-					? undefined
-					: finished.has(block.id)
-						? "hidden"
-						: { compact: { label: `ROW-${block.id}` } },
-			),
-		);
+		const { runner } = await installExtensions(toolRows(block => finished.has(block.id)));
 		appendToolCall("call1", 10);
 		appendToolCall("call2", 20);
-		await start();
-		await mode.renderInitialMessages();
-		expect(chat()).toContain("ROW-call1");
-		expect(chat()).toContain("ROW-call2");
+		await startRendered();
+		expectText(chat(), ["ROW-call1", "ROW-call2"]);
 
 		finished.add("call1");
 		finished.add("call2");
 		runner.getUIContext().refreshTranscript(["call1"]);
-		expect(chat()).not.toContain("ROW-call1");
-		expect(chat()).not.toContain("OUTPUT-call1");
-		expect(chat()).toContain("ROW-call2");
+		expectText(chat(), ["ROW-call2"], ["ROW-call1", "OUTPUT-call1"]);
 	});
 
 	it("draws a collab guest's transcript with stock cards, and the local presenters again after leaving", async () => {
@@ -490,8 +472,7 @@ describe("extension transcript presenters", () => {
 			}),
 		);
 		appendToolCall("local1", 10);
-		await start();
-		await mode.renderInitialMessages();
+		await startRendered();
 		expect(chat()).toContain("ROW-local1");
 		// The joined replica's file goes under the config root.
 		vi.spyOn(piUtils, "getConfigRootDir").mockReturnValue(tempDir.path());
@@ -555,18 +536,13 @@ describe("extension transcript presenters", () => {
 	it("draws a focused subagent's transcript with stock cards, and the main presenters again on return", async () => {
 		// Regression guard: presenters (the main session's or the subagent's own) drawing a focused
 		// subagent's transcript, whose runs the main session's settle never sees.
-		await installExtensions(
-			presenter(block => (block.type === "toolCall" ? { compact: { label: `ROW-${block.id}` } } : undefined)),
-		);
+		await installExtensions(toolRows());
 		appendToolCall("main1", 10);
-		await start();
-		await mode.renderInitialMessages();
+		await startRendered();
 		expect(chat()).toContain("ROW-main1");
 		const childDir = path.join(tempDir.path(), "child");
 		const child = new AgentSession({
-			agent: new Agent({
-				initialState: { model: session.model!, systemPrompt: ["Test"], tools: [], messages: [] },
-			}),
+			agent: new Agent({ initialState: { model: session.model!, systemPrompt: ["Test"], tools: [], messages: [] } }),
 			sessionManager: SessionManager.create(childDir, childDir),
 			settings: Settings.isolated(),
 			modelRegistry,
@@ -580,8 +556,7 @@ describe("extension transcript presenters", () => {
 			// The view switches to the subagent, as focusing it does, and replays its transcript.
 			Object.defineProperty(mode, "viewSession", { configurable: true, get: () => child });
 			await mode.renderInitialMessages();
-			expect(chat()).toContain("OUTPUT-kid1");
-			expect(chat()).not.toContain("ROW-kid1");
+			expectText(chat(), ["OUTPUT-kid1"], ["ROW-kid1"]);
 
 			// Focus returns to the main session.
 			Reflect.deleteProperty(mode, "viewSession");
@@ -600,8 +575,7 @@ describe("extension transcript presenters", () => {
 		);
 		appendToolCall("call1", 10);
 		appendReply("Answer here.", 20);
-		await start();
-		await mode.renderInitialMessages();
+		await startRendered();
 		await term.waitFor(() => screen().includes("Answer here."));
 		expect(screen()).toContain("echo call1");
 
@@ -609,8 +583,7 @@ describe("extension transcript presenters", () => {
 		hidden = true;
 		runner.getUIContext().refreshTranscript(["call1"]);
 		await term.waitFor(() => !screen().includes("echo call1"));
-		expect(screen()).not.toContain("echo call1");
-		expect(screen()).toContain("Answer here.");
+		expectText(screen(), ["Answer here."], ["echo call1"]);
 		expect(resets).not.toHaveBeenCalled();
 	});
 
@@ -618,19 +591,13 @@ describe("extension transcript presenters", () => {
 		// Regression guard: a block hidden after it scrolled into terminal history staying there
 		// forever, or the replay losing the history above it.
 		let hidden = false;
-		const { runner } = await installExtensions(
-			presenter(block =>
-				block.type !== "toolCall" ? undefined : hidden ? "hidden" : { compact: { label: `ROW-${block.id}` } },
-			),
-		);
-		appendReply("First reply.", 1);
-		appendToolCall("call1", 10);
-		appendToolCall("call2", 12);
-		for (let index = 0; index < 20; index++) appendReply(`Filler paragraph ${index}.`, 100 + index);
+		const { runner } = await installExtensions(toolRows(() => hidden));
 		// A short screen, so the calls scroll into terminal history whatever the welcome banner's height.
-		term.resize(120, 12);
-		await start();
-		await mode.renderInitialMessages();
+		pushIntoScrollback(() => {
+			appendToolCall("call1", 10);
+			appendToolCall("call2", 12);
+		});
+		await startRendered();
 		// Retirement to scrollback is spread over frames; wait until the calls reached it.
 		await term.waitFor(() => screen().includes("Filler paragraph 19.") && buffer().includes("ROW-call1"));
 		expect(screen()).not.toContain("ROW-call1");
@@ -641,28 +608,15 @@ describe("extension transcript presenters", () => {
 		runner.getUIContext().refreshTranscript(["call1", "call2"]);
 		await term.waitFor(() => !buffer().includes("ROW-call1"));
 		expect(resets).toHaveBeenCalledTimes(1);
-		expect(buffer()).not.toContain("ROW-call1");
-		expect(buffer()).not.toContain("ROW-call2");
-		expect(buffer()).toContain("First reply.");
-		expect(buffer()).toContain("Filler paragraph 0.");
+		expectText(buffer(), ["First reply.", "Filler paragraph 0."], ["ROW-call1", "ROW-call2"]);
 	});
 
 	it("replays a retired block whose late result changed its presentation before the refresh", async () => {
 		// Regression guard: a late result marking the presentation stale, and the refresh then
 		// comparing the new answer against itself, leaving the old compact row in scrollback.
-		const { runner } = await installExtensions(
-			presenter(block => {
-				if (block.type !== "toolCall") return undefined;
-				const late = JSON.stringify(block.result?.content ?? []).includes("LATE");
-				return late ? "hidden" : { compact: { label: `ROW-${block.id}` } };
-			}),
-		);
-		appendReply("First reply.", 1);
-		appendToolCall("call1", 10);
-		for (let index = 0; index < 20; index++) appendReply(`Filler paragraph ${index}.`, 100 + index);
-		term.resize(120, 12);
-		await start();
-		await mode.renderInitialMessages();
+		const { runner } = await installExtensions(toolRows(lateHidden));
+		pushIntoScrollback(() => appendToolCall("call1", 10));
+		await startRendered();
 		await term.waitFor(() => screen().includes("Filler paragraph 19.") && buffer().includes("ROW-call1"));
 		const tool = toolCards()[0];
 		if (!tool) throw new Error("Expected the call's card");
@@ -674,8 +628,7 @@ describe("extension transcript presenters", () => {
 		runner.getUIContext().refreshTranscript(["call1"]);
 		await term.waitFor(() => !buffer().includes("ROW-call1"));
 		expect(resets).toHaveBeenCalledTimes(1);
-		expect(buffer()).not.toContain("ROW-call1");
-		expect(buffer()).toContain("First reply.");
+		expectText(buffer(), ["First reply."], ["ROW-call1"]);
 	});
 
 	it("replays once when a block split across scrollback and the screen draws its late result live", async () => {
@@ -683,18 +636,19 @@ describe("extension transcript presenters", () => {
 		// saw nothing changed and its committed head stayed in scrollback.
 		const rows = Array.from({ length: 20 }, (_, index) => `ROWLINE-${index}`);
 		const { runner } = await installExtensions(
-			presenter(block => {
-				if (block.type !== "toolCall") return undefined;
-				const late = JSON.stringify(block.result?.content ?? []).includes("LATE");
-				return late ? "hidden" : { compact: { label: `ROW-${block.id}`, rows } };
-			}),
+			presenter(block =>
+				block.type !== "toolCall"
+					? undefined
+					: lateHidden(block)
+						? "hidden"
+						: { compact: { label: `ROW-${block.id}`, rows } },
+			),
 		);
 		appendReply("First reply.", 1);
 		appendToolCall("call1", 10);
 		appendReply("Last reply.", 30);
 		term.resize(120, 12);
-		await start();
-		await mode.renderInitialMessages();
+		await startRendered();
 		const card = () => toolCards()[0];
 		// Retirement is spread over frames: wait until the card's head is committed (split), its tail live.
 		await term.waitFor(() => {
@@ -717,26 +671,17 @@ describe("extension transcript presenters", () => {
 		runner.getUIContext().refreshTranscript(["call1"]);
 		await term.settle();
 		expect(resets).toHaveBeenCalledTimes(1);
-		expect(buffer()).not.toContain("ROW-call1");
-		expect(buffer()).toContain("First reply.");
+		expectText(buffer(), ["First reply."], ["ROW-call1"]);
 	});
 
 	it("replays once for late results that land on retired blocks in separate ticks before the next frame", async () => {
 		// Regression guard: each background result landing on a block already in scrollback
 		// replaying the whole transcript on its own.
-		await installExtensions(
-			presenter(block => {
-				if (block.type !== "toolCall") return undefined;
-				const late = JSON.stringify(block.result?.content ?? []).includes("LATE");
-				return late ? "hidden" : { compact: { label: `ROW-${block.id}` } };
-			}),
-		);
-		appendReply("First reply.", 1);
-		for (const [index, id] of ["call1", "call2", "call3"].entries()) appendToolCall(id, 10 + index * 2);
-		for (let index = 0; index < 20; index++) appendReply(`Filler paragraph ${index}.`, 100 + index);
-		term.resize(120, 12);
-		await start();
-		await mode.renderInitialMessages();
+		await installExtensions(toolRows(lateHidden));
+		pushIntoScrollback(() => {
+			for (const [index, id] of ["call1", "call2", "call3"].entries()) appendToolCall(id, 10 + index * 2);
+		});
+		await startRendered();
 		await term.waitFor(() => screen().includes("Filler paragraph 19.") && buffer().includes("ROW-call3"));
 		const tools = toolCards();
 		expect(tools).toHaveLength(3);
@@ -749,9 +694,7 @@ describe("extension transcript presenters", () => {
 			for (const [index, tool] of tools.entries()) {
 				tool.updateResult({ content: [{ type: "text", text: "LATE" }], isError: false }, false, `call${index + 1}`);
 				// The next result lands in a later event-loop turn, as background results do.
-				const tick = Promise.withResolvers<void>();
-				setImmediate(tick.resolve);
-				await tick.promise;
+				await nextTick();
 			}
 			await term.waitFor(() => !buffer().includes("ROW-call"));
 		} finally {
@@ -764,15 +707,11 @@ describe("extension transcript presenters", () => {
 	it("asks presenters only while the opt-in setting is on, redrawing the transcript when it flips", async () => {
 		// Regression guard: an installed extension changing the transcript without the user opting in,
 		// or flipping the setting leaving the old drawing on screen.
-		await installExtensions(
-			presenter(block => (block.type === "toolCall" ? { compact: { label: `ROW-${block.id}` } } : undefined)),
-		);
+		await installExtensions(toolRows());
 		cfgExtensionTranscriptPresenters.set(mode.settings, false);
 		appendToolCall("call1", 10);
-		await start();
-		await mode.renderInitialMessages();
-		expect(chat()).toContain("OUTPUT-call1");
-		expect(chat()).not.toContain("ROW-call1");
+		await startRendered();
+		expectText(chat(), ["OUTPUT-call1"], ["ROW-call1"]);
 
 		cfgExtensionTranscriptPresenters.set(mode.settings, true);
 		await Promise.resolve();
@@ -791,13 +730,11 @@ describe("extension transcript presenters", () => {
 			);
 		});
 		appendToolCall("call1", 10);
-		await start();
-		await mode.renderInitialMessages();
+		await startRendered();
 		expect(chat()).toContain("ROW-call1");
 
 		dispose!();
-		expect(chat()).not.toContain("ROW-call1");
-		expect(chat()).toContain("OUTPUT-call1");
+		expectText(chat(), ["OUTPUT-call1"], ["ROW-call1"]);
 	});
 
 	it("installs the presenter of an extension bound after startup", async () => {
@@ -805,20 +742,18 @@ describe("extension transcript presenters", () => {
 		// installed the presenters, and their presenter was never asked.
 		const { runner } = await installExtensions();
 		appendToolCall("call1", 10);
-		await start();
-		await mode.renderInitialMessages();
+		await startRendered();
 		expect(chat()).toContain("OUTPUT-call1");
 
 		const deferred = await loadExtensionFromFactory(
-			presenter(block => (block.type === "toolCall" ? { compact: { label: `ROW-${block.id}` } } : undefined)),
+			toolRows(),
 			tempDir.path(),
 			eventBus,
 			new ExtensionRuntime(),
 			"/ext/deferred.ts",
 		);
 		await runner.addExtensions([deferred]);
-		expect(chat()).toContain("ROW-call1");
-		expect(chat()).not.toContain("OUTPUT-call1");
+		expectText(chat(), ["ROW-call1"], ["OUTPUT-call1"]);
 	});
 
 	it("leaves the transcript alone when another session's runner registers a presenter", async () => {
@@ -833,8 +768,7 @@ describe("extension transcript presenters", () => {
 			}),
 		);
 		appendToolCall("call1", 10);
-		await start();
-		await mode.renderInitialMessages();
+		await startRendered();
 		expect(chat()).toContain("ROW-call1");
 		const before = asked;
 		const resets = replays();
@@ -862,36 +796,62 @@ describe("extension transcript presenters", () => {
 					: undefined,
 			),
 		);
-		const custom = (customType: string, details: unknown, timestamp: number) =>
-			session.sessionManager.appendMessage({
-				role: "custom",
-				customType,
-				content: "body",
-				display: true,
-				details,
-				timestamp,
-			});
-		custom("advisor", { notes: [{ note: "ADVISOR-NOTE" }] }, 10);
-		custom("skill-prompt", { name: "demo-skill", path: "/skills/demo/SKILL.md", lineCount: 1 }, 20);
-		custom("async-result", { jobId: "bg-7", type: "bash", durationMs: 1200 }, 30);
-		await start();
-		await mode.renderInitialMessages();
+		appendCustom("advisor", { notes: [{ note: "ADVISOR-NOTE" }] }, 10);
+		appendCustom("skill-prompt", { name: "demo-skill", path: "/skills/demo/SKILL.md", lineCount: 1 }, 20);
+		appendCustom("async-result", { jobId: "bg-7", type: "bash", durationMs: 1200 }, 30);
+		await startRendered();
 		for (const type of ["advisor", "skill-prompt", "async-result"]) expect(chat()).toContain(`MSG-${type}`);
-		expect(chat()).not.toContain("ADVISOR-NOTE");
-		expect(chat()).not.toContain("Background job completed");
+		expectText(chat(), [], ["ADVISOR-NOTE", "Background job completed"]);
 
 		mode.setToolsExpanded(true);
-		expect(chat()).not.toContain("MSG-");
-		expect(chat()).toContain("ADVISOR-NOTE");
-		expect(chat()).toContain("Background job completed");
+		expectText(chat(), ["ADVISOR-NOTE", "Background job completed"], ["MSG-"]);
+	});
+
+	it("presents TTSR hits and todo reminders as event blocks, asking again when merged rules grow", async () => {
+		// Regression guard: event notices mounted straight into the transcript, never asking presenters.
+		await installExtensions(
+			presenter(block => {
+				if (block.type !== "event") return undefined;
+				const { event } = block;
+				return event.type === "ttsr_triggered"
+					? { compact: { label: `EVT-ttsr-${event.rules.map(rule => rule.name).join("+")}` } }
+					: "hidden";
+			}),
+		);
+		await start();
+		const controller = mode.eventController;
+		const rule = (name: string, description: string): Rule => ({
+			name,
+			description,
+			path: `/rules/${name}.md`,
+			content: description,
+			_source: { provider: "test", providerName: "test", path: `/rules/${name}.md`, level: "project" },
+		});
+		await controller.handleEvent({ type: "ttsr_triggered", rules: [rule("rule-a", "RULE-A-BODY")] });
+		await controller.handleEvent({ type: "ttsr_triggered", rules: [rule("rule-b", "RULE-B-BODY")] });
+		await controller.handleEvent({
+			type: "todo_reminder",
+			todos: [{ content: "OPEN-TODO", status: "pending" }],
+			attempt: 1,
+			maxAttempts: 3,
+		});
+		expect(chat()).toContain("EVT-ttsr-rule-a+rule-b");
+		expect(chat()).not.toContain("RULE-A-BODY");
+		expect(chat()).not.toContain("OPEN-TODO");
+
+		mode.setToolsExpanded(true);
+		expect(chat()).not.toContain("EVT-ttsr");
+		expect(chat()).toContain("RULE-B-BODY");
+		expect(chat()).toContain("OPEN-TODO");
 	});
 
 	/** Answer every `!` run with `LIVE-OUT` instead of running a shell, once `ready` (if any) resolves. */
 	function stubShell(ready?: () => Promise<void>): void {
 		vi.spyOn(bashExecutor, "executeBash").mockImplementation(async () => {
 			await ready?.();
+			const output = "LIVE-OUT";
 			return {
-				output: "LIVE-OUT",
+				output,
 				exitCode: 0,
 				cancelled: false,
 				truncated: false,
@@ -962,8 +922,7 @@ describe("extension transcript presenters", () => {
 		runner.getUIContext().refreshTranscript([runId!]);
 		expect(pending()).toContain("AFTER-ROW");
 		mode.flushPendingExecRuns();
-		expect(chat()).toContain("AFTER-ROW");
-		expect(chat()).not.toContain("BEFORE-ROW");
+		expectText(chat(), ["AFTER-ROW"], ["BEFORE-ROW"]);
 	});
 
 	it("draws a `!` run in full while every block is expanded, live and resumed", async () => {
@@ -978,12 +937,10 @@ describe("extension transcript presenters", () => {
 		await start();
 		mode.setToolsExpanded(true);
 		await mode.handleBashCommand("echo live");
-		expect(chat()).not.toContain("RUN-ROW");
-		expect(chat()).toContain("$ echo live");
+		expectText(chat(), ["$ echo live"], ["RUN-ROW"]);
 
 		await mode.renderInitialMessages();
-		expect(chat()).not.toContain("RUN-ROW");
-		expect(chat()).toContain("$ echo live");
+		expectText(chat(), ["$ echo live"], ["RUN-ROW"]);
 	});
 
 	it("replays a retired message block when the presenter's answer for it changes", async () => {
@@ -999,19 +956,8 @@ describe("extension transcript presenters", () => {
 					: undefined,
 			),
 		);
-		appendReply("First reply.", 1);
-		session.sessionManager.appendMessage({
-			role: "custom",
-			customType: "advisor",
-			content: "body",
-			display: true,
-			details: { notes: [] },
-			timestamp: 10,
-		});
-		for (let index = 0; index < 20; index++) appendReply(`Filler paragraph ${index}.`, 100 + index);
-		term.resize(120, 12);
-		await start();
-		await mode.renderInitialMessages();
+		pushIntoScrollback(() => appendCustom("advisor", { notes: [] }, 10));
+		await startRendered();
 		await term.waitFor(() => screen().includes("Filler paragraph 19.") && buffer().includes("MSG-ROW"));
 
 		const resets = replays();
@@ -1019,8 +965,7 @@ describe("extension transcript presenters", () => {
 		runner.getUIContext().refreshTranscript(["10"]);
 		expect(resets).toHaveBeenCalledTimes(1);
 		await term.waitFor(() => !buffer().includes("MSG-ROW"));
-		expect(buffer()).not.toContain("MSG-ROW");
-		expect(buffer()).toContain("First reply.");
+		expectText(buffer(), ["First reply."], ["MSG-ROW"]);
 	});
 
 	it("draws a compact `!` run's command without its control sequences", async () => {
@@ -1040,8 +985,7 @@ describe("extension transcript presenters", () => {
 			truncated: false,
 			timestamp: 10,
 		});
-		await start();
-		await mode.renderInitialMessages();
+		await startRendered();
 		const raw = createTestTerminal(() => ({ main: mode.shell.transcript.nodes }), { columns: 120, rows: 200 });
 		const rows = raw.rows().join("\n");
 		raw.dispose();

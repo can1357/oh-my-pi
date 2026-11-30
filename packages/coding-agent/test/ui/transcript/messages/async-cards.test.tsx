@@ -85,10 +85,7 @@ screenSuite("async-notify", corpusCase => {
 		message: { details?: AsyncNotifyDetails };
 	};
 	const t = toggles();
-	return {
-		node: single(<AsyncNotify details={inputs.message.details} visible={t.visible} />),
-		apply: t.apply,
-	};
+	return { node: single(<AsyncNotify details={inputs.message.details} visible={t.visible} />), apply: t.apply };
 });
 
 screenSuite("launch-completion", corpusCase => {

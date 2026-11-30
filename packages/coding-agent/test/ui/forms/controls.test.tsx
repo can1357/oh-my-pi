@@ -1,8 +1,4 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
-/**
- * `forms/form-field`, `forms/text-field`, `forms/select-field`, `forms/form`
- * corpus: the reusable form controls driven by keys and host calls.
- */
 import {
 	type FieldFrame,
 	Form,
@@ -23,6 +19,11 @@ const ITEMS = (n: number) =>
 
 /** Clicks address rows of the screen painted at width 40 (the old `routeMouse` coordinates). */
 const click = (row: number) => (driver: Driver) => driver.mouse(row, 2, { button: "left", action: "press" }, 40);
+
+function captureEvents() {
+	const events: string[] = [];
+	return { push: (event: string) => void events.push(event), take: () => events.splice(0) };
+}
 
 corpusSuite({
 	dir: "forms/form-field",
@@ -68,18 +69,18 @@ corpusSuite({
 corpusSuite({
 	dir: "forms/text-field",
 	mount(caseName) {
-		const events: string[] = [];
+		const { push, take } = captureEvents();
 		if (caseName === "validated-token") {
 			const field = new TextFieldModel({
 				empty: "reject",
 				validate: v => (v.startsWith("bad") ? `invalid: ${v}` : undefined),
-				onSubmit: v => void events.push(`submit ${JSON.stringify(v)}`),
-				onCancel: () => void events.push("cancel"),
+				onSubmit: v => push(`submit ${JSON.stringify(v)}`),
+				onCancel: () => push("cancel"),
 				focused: true,
 			});
 			return {
 				view: () => <TextField label="Token" prompt="Key: " promptStyle="dim" hint="type" model={field} />,
-				events: () => events.splice(0),
+				events: take,
 				steps: {
 					"setValue 'bad again'": () => field.setValue("bad again"),
 					"submit()": () => field.submit(),
@@ -92,20 +93,20 @@ corpusSuite({
 			secret: true,
 			initialValue: "s3cr3t",
 			onSubmit: () => {
-				events.push("submit (throws)");
+				push("submit (throws)");
 				throw new Error("submit failed\nbadly");
 			},
-			onCancel: () => void events.push("cancel"),
+			onCancel: () => push("cancel"),
 			focused: true,
 		});
-		return { view: () => <TextField model={field} />, events: () => events.splice(0) };
+		return { view: () => <TextField model={field} />, events: take };
 	},
 });
 
 corpusSuite({
 	dir: "forms/select-field",
 	mount(caseName): Mounted {
-		const events: string[] = [];
+		const { push, take } = captureEvents();
 		if (caseName === "with-preview") {
 			let previewState = 0;
 			const field = new SelectFieldModel({
@@ -114,13 +115,13 @@ corpusSuite({
 				maxVisible: 4,
 				onSelectionChange: v => {
 					previewState++;
-					events.push(`selectionChange ${v}`);
+					push(`selectionChange ${v}`);
 				},
 				onSubmit: v => {
-					events.push(`submit ${v}`);
+					push(`submit ${v}`);
 					if (v === "v4") throw new Error("cannot pick v4");
 				},
-				onCancel: () => void events.push("cancel"),
+				onCancel: () => push("cancel"),
 			});
 			return {
 				view: () => (
@@ -132,7 +133,7 @@ corpusSuite({
 						model={field}
 					/>
 				),
-				events: () => events.splice(0),
+				events: take,
 				steps: {
 					"native select v1": driver => void driver.emit({ type: "select", key: "list", item: "v1" }),
 					"click row 6": click(6),
@@ -141,12 +142,12 @@ corpusSuite({
 		}
 		const field = new SelectFieldModel({
 			items: ITEMS(20),
-			onSubmit: v => void events.push(`submit ${v}`),
-			onCancel: () => void events.push("cancel"),
+			onSubmit: v => push(`submit ${v}`),
+			onCancel: () => push("cancel"),
 		});
 		return {
 			view: () => <SelectField label="Many" model={field} />,
-			events: () => events.splice(0),
+			events: take,
 			steps: { "native select v3": driver => void driver.emit({ type: "select", key: "", item: "v3" }) },
 		};
 	},
@@ -155,27 +156,26 @@ corpusSuite({
 corpusSuite({
 	dir: "forms/form",
 	mount(caseName) {
-		const events: string[] = [];
+		const { push, take } = captureEvents();
 		if (caseName === "empty") {
 			const model = new FormModel({ fields: [], onCancel: () => {} });
 			return { view: () => <Form model={model} fields={[]} /> };
 		}
-		const first = new TextFieldModel({
-			onSubmit: v => void events.push(`submit First ${JSON.stringify(v)}`),
-			onCancel: () => void events.push("cancel First"),
-		});
-		const second = new TextFieldModel({
-			onSubmit: v => void events.push(`submit Second ${JSON.stringify(v)}`),
-			onCancel: () => void events.push("cancel Second"),
-		});
+		const [first, second] = ["First", "Second"].map(
+			label =>
+				new TextFieldModel({
+					onSubmit: value => push(`submit ${label} ${JSON.stringify(value)}`),
+					onCancel: () => push(`cancel ${label}`),
+				}),
+		);
 		const model = new FormModel({
 			fields: [first, second],
-			onCancel: () => void events.push("cancel form"),
+			onCancel: () => push("cancel form"),
 			focused: true,
 		});
 		return {
 			view: () => <Form model={model} fields={[{ label: "First" }, { label: "Second", description: "desc" }]} />,
-			events: () => events.splice(0),
+			events: take,
 			steps: {
 				unfocused: () => model.setFocused(false),
 				focused: () => model.setFocused(true),
