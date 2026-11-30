@@ -10,11 +10,12 @@ import { toolResult } from "./tool-result";
 
 /**
  * Turn a forge file's base64 `content` into a tool result: an image attachment, UTF-8 text, or a notice
- * pointing at `sourceUrl` for binary data. Shared by the GitHub and GitLab file reads.
+ * pointing at `sourceUrl` for binary data. Shared by the GitHub and GitLab file reads. `selectText` reshapes
+ * decoded UTF-8 text (e.g. a line range) and never touches image or binary notices.
  */
 export async function forgeFileContentResult<TDetails extends GhToolDetails | GlToolDetails>(
 	session: ToolSession,
-	file: { filePath: string; base64: string; sourceUrl: string },
+	file: { filePath: string; base64: string; sourceUrl: string; selectText?: (text: string) => string },
 	details: TDetails,
 	textResult: (text: string) => AgentToolResult<TDetails>,
 ): Promise<AgentToolResult<TDetails>> {
@@ -49,9 +50,11 @@ export async function forgeFileContentResult<TDetails extends GhToolDetails | Gl
 	}
 
 	if (!isProbablyBinaryHeader(bytes.subarray(0, BINARY_SNIFF_BYTES))) {
+		let text: string | undefined;
 		try {
-			return textResult(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+			text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
 		} catch {}
+		if (text !== undefined) return textResult(file.selectText ? file.selectText(text) : text);
 	}
 	return textResult(
 		`[Cannot read binary file '${filePath}' (${formatBytes(bytes.byteLength)}); not valid UTF-8 text. Open ${sourceUrl} to view it.]`,
