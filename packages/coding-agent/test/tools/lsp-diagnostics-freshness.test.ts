@@ -51,6 +51,7 @@ function createClient(cwd: string, config: ServerConfig): LspClient {
 	return {
 		name: "test-lsp",
 		cwd,
+		sessionCwd: cwd,
 		config,
 		proc: {} as ptree.ChildProcess<"pipe">,
 		requestId: 0,

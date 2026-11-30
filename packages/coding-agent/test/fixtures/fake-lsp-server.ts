@@ -29,6 +29,7 @@ interface CloseDocumentParams {
 let initializeCount = 0;
 let processId: number | null = null;
 let initializationOptions: FakeLspOptions | null = null;
+let rootUri: string | null = null;
 const didOpen: Record<string, number> = {};
 const didChange: Record<string, number[]> = {};
 const didClose: string[] = [];
@@ -92,9 +93,10 @@ async function handleRequest(message: JsonRpcMessage): Promise<void> {
 		case "initialize": {
 			initializeCount++;
 			const params = message.params as
-				| { processId?: number | null; initializationOptions?: FakeLspOptions }
+				| { processId?: number | null; rootUri?: string | null; initializationOptions?: FakeLspOptions }
 				| undefined;
 			processId = params?.processId ?? null;
+			rootUri = params?.rootUri ?? null;
 			initializationOptions = params?.initializationOptions ?? null;
 			respond(id, {
 				capabilities: initializationOptions?.capabilities ?? {},
@@ -109,6 +111,7 @@ async function handleRequest(message: JsonRpcMessage): Promise<void> {
 				initializeCount,
 				processId,
 				initializationOptions,
+				rootUri,
 				didOpen: { ...didOpen },
 				didChange: didChangeSnapshot,
 				didClose: [...didClose],

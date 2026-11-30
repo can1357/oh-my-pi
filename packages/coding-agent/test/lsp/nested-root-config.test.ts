@@ -34,8 +34,9 @@ describe("nested project roots", () => {
 		expect(config.servers["xyz-ls"]).toBeUndefined();
 
 		const servers = getServersForFile(config, path.join(root, "apps", "web", "src", "main.xyz"));
-		expect(servers.map(([name]) => name)).toEqual(["xyz-ls"]);
-		expect(config.servers["xyz-ls"]?.resolvedCommand).toBe(process.execPath);
+		const key = `xyz-ls@${path.join("apps", "web")}`;
+		expect(servers.map(([name]) => name)).toEqual([key]);
+		expect(config.servers[key]?.rootDir).toBe(path.join(root, "apps", "web"));
 	});
 
 	test("names the missing marker when no ancestor has one", async () => {

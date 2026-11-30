@@ -9,6 +9,7 @@ function makeClient(): LspClient {
 	return {
 		name: "test-lsp",
 		cwd: process.cwd(),
+		sessionCwd: process.cwd(),
 		config: { command: "test-lsp", fileTypes: [".ts"], rootMarkers: [] },
 		proc: {
 			exited: new Promise<number>(() => {}),

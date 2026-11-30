@@ -368,6 +368,8 @@ export interface ServerConfig {
 	watchFiles?: boolean;
 	/** Resolved absolute path to the command binary (set during config loading) */
 	resolvedCommand?: string;
+	/** Project the server runs in when its root marker sits below the session cwd (set during config loading). */
+	rootDir?: string;
 	/**
 	 * Custom linter client factory. If provided, creates a custom client instead of using LSP.
 	 * The client handles format/lint operations. Useful for tools with buggy LSP implementations.
@@ -453,7 +455,10 @@ export interface DocumentBuildStatus {
 
 export interface LspClient {
 	name: string;
+	/** Directory the server runs in and reports as its root. */
 	cwd: string;
+	/** Session cwd whose config started the client; differs from `cwd` for a nested project's server. */
+	sessionCwd: string;
 	config: ServerConfig;
 	proc: LspTransport;
 	requestId: number;

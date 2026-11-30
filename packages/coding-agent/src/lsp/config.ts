@@ -20,11 +20,16 @@ export interface LspConfig {
 	idleTimeoutMs?: number;
 	/**
 	 * Servers whose root markers are not in the session cwd itself, e.g. a monorepo
-	 * root whose `package.json` or `go.mod` sits in a subdirectory. Each joins
-	 * `servers` the first time a file is looked up below a directory holding one of
-	 * its markers.
+	 * package or a checkout inside a folder of checkouts. A file looked up below a
+	 * directory holding one of a server's markers enables that server for that
+	 * project: it joins `servers` as `<name>@<project>` and runs in the project.
 	 */
-	nested?: { cwd: string; servers: Record<string, ServerConfig> };
+	nested?: {
+		cwd: string;
+		servers: Record<string, ServerConfig>;
+		/** Projects enabled so far, each with the names of the nested servers tried there. */
+		roots: Map<string, Set<string>>;
+	};
 	/** Servers a project marker called for whose binary does not resolve, with the command looked up. */
 	unresolved?: Record<string, ServerConfig>;
 }
@@ -506,7 +511,7 @@ export function loadConfig(cwd: string): LspConfig {
 	}
 	selectTypescriptServer(servers, cwd);
 
-	return { servers, idleTimeoutMs, nested: { cwd, servers: nested }, unresolved };
+	return { servers, idleTimeoutMs, nested: { cwd, servers: nested, roots: new Map() }, unresolved };
 }
 
 /**
@@ -524,30 +529,73 @@ function nestedRootMarkerDir(filePath: string, cwd: string, markers: string[]): 
 }
 
 /**
- * Enable the nested servers that claim `filePath` and have a root marker between
- * it and the session cwd, resolving their binary from that project first.
+ * Enable the nested servers that claim `filePath`, each for the nearest project
+ * between the file and the session cwd, and return their `servers` keys.
  */
-function activateNestedServers(config: LspConfig, filePath: string): void {
+function activateNestedServers(config: LspConfig, filePath: string): Set<string> {
+	const keys = new Set<string>();
 	const nested = config.nested;
-	if (!nested) return;
-	const activated: Record<string, ServerConfig> = {};
-	let projectDir: string | undefined;
+	if (!nested) return keys;
+	const namesByDir = new Map<string, string[]>();
 	for (const [name, serverConfig] of Object.entries(nested.servers)) {
 		if (!serverHandlesFile(serverConfig, filePath)) continue;
 		const markerDir = nestedRootMarkerDir(filePath, nested.cwd, serverConfig.rootMarkers);
 		if (!markerDir) continue;
-		delete nested.servers[name];
-		const resolved = resolveCommand(serverConfig.command, nested.cwd, { localRoots: [markerDir, nested.cwd] });
+		namesByDir.set(markerDir, [...(namesByDir.get(markerDir) ?? []), name]);
+		keys.add(nestedServerKey(nested.cwd, markerDir, name));
+	}
+	for (const [dir, names] of namesByDir) activateNestedRoot(config, nested, dir, names);
+	return keys;
+}
+
+function nestedServerKey(cwd: string, dir: string, name: string): string {
+	return `${name}@${path.relative(cwd, dir)}`;
+}
+
+/** Enable nested servers `names` for the project at `dir`, resolving their binary from that project first. */
+function activateNestedRoot(
+	config: LspConfig,
+	nested: NonNullable<LspConfig["nested"]>,
+	dir: string,
+	names: Iterable<string>,
+): void {
+	let tried = nested.roots.get(dir);
+	if (!tried) {
+		tried = new Set();
+		nested.roots.set(dir, tried);
+	}
+	const activated: Record<string, ServerConfig> = {};
+	for (const name of names) {
+		const serverConfig = nested.servers[name];
+		if (!serverConfig || tried.has(name)) continue;
+		tried.add(name);
+		const resolved = resolveCommand(serverConfig.command, nested.cwd, { localRoots: [dir, nested.cwd] });
 		if (!resolved) {
 			(config.unresolved ??= {})[name] = serverConfig;
 			continue;
 		}
-		activated[name] = { ...serverConfig, resolvedCommand: resolved };
-		projectDir ??= markerDir;
+		activated[name] = { ...serverConfig, resolvedCommand: resolved, rootDir: dir };
 	}
-	if (projectDir === undefined) return;
-	selectTypescriptServer(activated, projectDir);
-	Object.assign(config.servers, activated);
+	selectTypescriptServer(activated, dir);
+	for (const [name, serverConfig] of Object.entries(activated)) {
+		config.servers[nestedServerKey(nested.cwd, dir, name)] = serverConfig;
+	}
+}
+
+/**
+ * Enable in `config` the nested servers `previous` had enabled whose project still
+ * holds their root marker, so a reloaded config keeps serving those projects.
+ */
+export function carryNestedRoots(previous: LspConfig, config: LspConfig): void {
+	const nested = config.nested;
+	if (!nested) return;
+	for (const [dir, names] of previous.nested?.roots ?? []) {
+		const present = [...names].filter(name => {
+			const serverConfig = nested.servers[name];
+			return serverConfig !== undefined && hasRootMarkers(dir, serverConfig.rootMarkers);
+		});
+		activateNestedRoot(config, nested, dir, present);
+	}
 }
 
 function serverHandlesFile(serverConfig: ServerConfig, filePath: string): boolean {
@@ -587,10 +635,12 @@ export function getConfig(cwd: string): LspConfig {
  * Returns servers sorted with primary (non-linter) servers first.
  */
 export function getServersForFile(config: LspConfig, filePath: string): Array<[string, ServerConfig]> {
-	activateNestedServers(config, filePath);
+	const nestedKeys = activateNestedServers(config, filePath);
 	const matches: Array<[string, ServerConfig]> = [];
 
 	for (const [name, serverConfig] of Object.entries(config.servers)) {
+		// A nested project's server serves only files whose nearest project is its own.
+		if (serverConfig.rootDir !== undefined && !nestedKeys.has(name)) continue;
 		if (serverHandlesFile(serverConfig, filePath)) {
 			matches.push([name, serverConfig]);
 		}
@@ -617,8 +667,13 @@ export function describeMissingServers(config: LspConfig, filePath: string): str
 			reasons.push(`${name}: \`${serverConfig.command}\` not found on PATH`);
 		}
 	}
-	for (const [name, serverConfig] of Object.entries(config.nested?.servers ?? {})) {
-		if (serverHandlesFile(serverConfig, filePath)) {
+	const nested = config.nested;
+	for (const [name, serverConfig] of Object.entries(nested?.servers ?? {})) {
+		if (
+			nested &&
+			serverHandlesFile(serverConfig, filePath) &&
+			!nestedRootMarkerDir(filePath, nested.cwd, serverConfig.rootMarkers)
+		) {
 			reasons.push(`${name}: no ${serverConfig.rootMarkers.join(", ")} in the file's directory or its parents`);
 		}
 	}
