@@ -2,9 +2,6 @@
 
 ## [Unreleased]
 
-### Fixed
-
-- A turn that keeps stopping without an answer now shows `Retry failed after N attempts` with the reason once the retry cap is hit, instead of ending silently with the session looking frozen ([#10614](https://github.com/can1357/oh-my-pi/issues/10614), [#19955](https://github.com/can1357/oh-my-pi/pull/19955) by [@JamieJ5926](https://github.com/JamieJ5926))
 ### Changed
 
 - The linux-x64 standalone binary is smaller: it embeds one native addon instead of separate AVX2 and baseline builds.
@@ -14,6 +11,7 @@
 
 - Chrome panel sessions now act in the tab you sent the prompt from instead of opening a background tab, unless you ask for a new one
 - Auto-QA reports no longer carry a configured secret that the model quoted by its placeholder
+- A turn that keeps stopping without an answer now shows `Retry failed after N attempts` with the reason once the retry cap is hit, instead of ending silently with the session looking frozen ([#10614](https://github.com/can1357/oh-my-pi/issues/10614), [#19955](https://github.com/can1357/oh-my-pi/pull/19955) by [@JamieJ5926](https://github.com/JamieJ5926))
 
 ## [19.4.0] - 2026-11-30
 
