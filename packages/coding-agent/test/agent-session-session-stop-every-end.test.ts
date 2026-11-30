@@ -26,6 +26,7 @@ import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-ma
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TodoTracker } from "@oh-my-pi/pi-coding-agent/session/todo-tracker";
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
+import { TurnRecovery } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { flush } from "@oh-my-pi/pi-utils/logger";
@@ -33,7 +34,7 @@ import { activateTodoTool, createInMemoryAuthStorage } from "./helpers/agent-ses
 
 type Answer = "observe" | "continue" | "block";
 type Family = "openai-responses" | "anthropic-messages";
-type Settle = { kind: "end"; text: string; willContinue: boolean; awaitingAsyncWork: boolean };
+type Settle = { kind: "end"; text: string; willContinue: boolean | undefined; awaitingAsyncWork: boolean };
 type Observation = Settle | { kind: "stop" | "second handler"; text: string };
 interface Fixture {
 	session: AgentSession;
@@ -88,7 +89,7 @@ function assistantText(message: AgentMessage | undefined): string {
 }
 
 function end(text: string, willContinue = false, awaitingAsyncWork = false): Settle {
-	return { kind: "end", text, willContinue, awaitingAsyncWork };
+	return { kind: "end", text, willContinue: willContinue || undefined, awaitingAsyncWork };
 }
 
 function stop(text: string): Observation {
@@ -165,7 +166,12 @@ async function setup(responses: MockHandler[], answer: Answer, options: Options 
 			}
 			pi.on("agent_end", (event: AgentEndEvent) => {
 				const message = event.messages.findLast(message => message.role === "assistant");
-				events.push(end(assistantText(message), event.willContinue === true, event.awaitingAsyncWork === true));
+				events.push({
+					kind: "end",
+					text: assistantText(message),
+					willContinue: event.willContinue,
+					awaitingAsyncWork: event.awaitingAsyncWork === true,
+				});
 			});
 		},
 		cwd,
@@ -785,6 +791,85 @@ register({
 });
 register(asyncWait);
 register(dropped);
+
+function runEndEvents(f: Fixture) {
+	return f.sessionEvents
+		.filter(event => event.type === "agent_pause" || event.type === "agent_end")
+		.map(event => [event.type, assistantText(event.messages.findLast(message => message.role === "assistant"))]);
+}
+
+function expectRefusedStopContinuation(f: Fixture): void {
+	expect(f.mock.calls).toHaveLength(1);
+	expect(passCount(f)).toBe(1);
+	expect(f.events).toEqual([stop(TARGET), end(TARGET, true), end(TARGET)]);
+	expect(runEndEvents(f)).toEqual([
+		["agent_pause", TARGET],
+		["agent_end", TARGET],
+	]);
+}
+
+function setupWithUsageRefusal(responses: MockHandler[], beforeRefusal?: () => Promise<void>): Promise<Fixture> {
+	const usageHealth = vi.spyOn(auth.health, "model").mockResolvedValue({ state: "healthy", accounts: [] });
+	return setup(responses, "continue", {
+		settings: { "retry.usageAwareFallback": true, "retry.usageReservePolicy": "fail-closed" },
+		onStop: () => {
+			usageHealth.mockImplementationOnce(async () => {
+				await beforeRefusal?.();
+				return { state: "depleted", accounts: [] };
+			});
+		},
+	});
+}
+
+it("publishes one terminal end when usage preflight throws for the stop-hook continuation", async () => {
+	const preflight = vi.spyOn(TurnRecovery.prototype, "maybeApplyUsageAwareFallback");
+	const f = await setupWithUsageRefusal([reply(TARGET), reply(FOLLOW_UP)]);
+	await prompt(f);
+
+	await expect(preflight.mock.results.at(-1)?.value).rejects.toThrow("reserve policy is fail-closed");
+	expectRefusedStopContinuation(f);
+});
+
+it("publishes one terminal end when the cost cap refuses the stop-hook continuation", async () => {
+	const f = await setup([reply(TARGET), reply(FOLLOW_UP)], "continue", {
+		settings: { "session.maxCost": 1 },
+		onStop: () => f.session.costGate.record(1),
+	});
+	await prompt(f);
+
+	expect(f.session.costCapRefusal).toMatchObject({ spent: 1, cap: 1 });
+	expectRefusedStopContinuation(f);
+});
+
+it("publishes only the new prompt's terminal end when it overtakes a refused stop-hook continuation", async () => {
+	const entered = Promise.withResolvers<void>();
+	const release = gate(undefined);
+	const f = await setupWithUsageRefusal([reply(TARGET), reply(NEXT)], () => {
+		entered.resolve();
+		return release.promise;
+	});
+	const newPrompt = "Answer a new user request.";
+	const first = f.session.prompt("Answer the first request.");
+	try {
+		await reached(entered.promise, "the stop-hook continuation's usage preflight");
+		await f.session.prompt(newPrompt, { streamingBehavior: "followUp", throwOnDrop: true });
+		expect(f.mock.calls).toHaveLength(1);
+		expect(runEndEvents(f)).toEqual([["agent_pause", TARGET]]);
+	} finally {
+		release.resolve(undefined);
+		await first;
+	}
+	await idle(f);
+
+	expect(f.mock.calls).toHaveLength(2);
+	expect(requestContains(f, 1, newPrompt)).toBe(true);
+	expect(passCount(f)).toBe(2);
+	expect(f.events).toEqual([stop(TARGET), end(TARGET, true), stop(NEXT), end(NEXT)]);
+	expect(runEndEvents(f)).toEqual([
+		["agent_pause", TARGET],
+		["agent_end", NEXT],
+	]);
+});
 
 it("refuses a stop-hook continuation after yield while a speculative handoff runs", async () => {
 	const jobs = new AsyncJobManager({});
