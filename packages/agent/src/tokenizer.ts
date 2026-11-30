@@ -231,6 +231,36 @@ function createMessageCounter(options: natives.MessageCounterOptions): natives.M
 	}
 }
 
+/**
+ * The options of a {@link Tokenizer}'s message counter. Its hooks read only
+ * `frameBilling` and `model`, never the Tokenizer: the counter holds each hook
+ * as a GC root for as long as it lives, so a hook that reached the Tokenizer
+ * would keep the Tokenizer, and the counter with it, alive for the rest of the
+ * process.
+ */
+function messageCounterOptions(
+	encoding: natives.Encoding | null,
+	frameBilling: snapcompact.FrameBilling,
+	model: ModelIdentity | undefined,
+): natives.MessageCounterOptions {
+	return {
+		encoding: encoding ?? undefined,
+		estimate: testEnv,
+		// {@link Tokenizer.imageTokens} for an image block a request carries.
+		image: image =>
+			isImageBlock(image) ? estimateImageTokens(base64ImageSize(image.data), image.detail, frameBilling.rule) : 0,
+		// One snapcompact frame at the model's price for its pixel size; unreadable frames cost the ceiling.
+		frame: data => {
+			const size = base64ImageSize(data);
+			return size ? snapcompact.frameTokens(frameBilling, size) : snapcompact.FRAME_TOKEN_ESTIMATE;
+		},
+		// The visible text a demoted thinking block is sent as; empty thinking is dropped.
+		demote: thinking => (model && thinking.trim() ? renderDemotedThinking(model.id, thinking) : undefined),
+		keepsThinking: signature => isLiteLLMThinkingSignature(signature) || replaysSignedReasoningText(signature),
+		json: value => stringifyJson(value) ?? "null",
+	};
+}
+
 function countTokensNat(
 	text: string | string[],
 	encoding: natives.Encoding | null | undefined,
@@ -368,15 +398,7 @@ export class Tokenizer {
 		this.reasoningReplayKey = reasoningReplayKey(model);
 		this.thinkingReplayTokens = resolveThinkingReplayTokens(model ?? {});
 		this.nativeHistoryReplay = options?.nativeHistoryReplay ?? true;
-		this.#counter = createMessageCounter({
-			encoding: this.#encoding ?? undefined,
-			estimate: testEnv,
-			image: image => (isImageBlock(image) ? this.#imageBlockTokens(image) : 0),
-			frame: data => this.#frameTokens(data),
-			demote: thinking => this.#demoteThinking(thinking),
-			keepsThinking: signature => isLiteLLMThinkingSignature(signature) || replaysSignedReasoningText(signature),
-			json: value => stringifyJson(value) ?? "null",
-		});
+		this.#counter = createMessageCounter(messageCounterOptions(this.#encoding, this.#frameBilling, this.#model));
 	}
 
 	get encoding(): natives.Encoding | null {
@@ -462,11 +484,6 @@ export class Tokenizer {
 	 */
 	imageTokens(size: ImageSize | null | undefined, detail?: ImageDetail): number {
 		return estimateImageTokens(size, detail, this.#frameBilling.rule);
-	}
-
-	/** {@link imageTokens} for an image block a request carries. */
-	#imageBlockTokens(image: ImageContent): number {
-		return this.imageTokens(base64ImageSize(image.data), image.detail);
 	}
 
 	/**
@@ -606,12 +623,6 @@ export class Tokenizer {
 		return natives.ThinkingReplay.Native;
 	}
 
-	/** The visible text a demoted thinking block is sent as; empty thinking is dropped. */
-	#demoteThinking(thinking: string): string | undefined {
-		const model = this.#model;
-		return model && thinking.trim() ? renderDemotedThinking(model.id, thinking) : undefined;
-	}
-
 	/**
 	 * Input tokens this reader bills for replaying `message`'s native Responses
 	 * reasoning; `undefined` when the reader re-encodes the turn from its
@@ -653,11 +664,5 @@ export class Tokenizer {
 			completionsDropsOwnThinking(model) === this.#dropsCompletionsThinking &&
 			(options?.nativeHistoryReplay ?? true) === this.nativeHistoryReplay
 		);
-	}
-
-	/** One snapcompact frame at the active model's price for its pixel size; unreadable frames cost the ceiling. */
-	#frameTokens(data: string): number {
-		const size = base64ImageSize(data);
-		return size ? snapcompact.frameTokens(this.#frameBilling, size) : snapcompact.FRAME_TOKEN_ESTIMATE;
 	}
 }
