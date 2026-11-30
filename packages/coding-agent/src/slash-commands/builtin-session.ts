@@ -1,4 +1,12 @@
-import { clearSubmittedText } from "./helpers/draft";
+import { clearSubmittedText, refuseImages, restoreDetachedDraft } from "./helpers/draft";
+import { reportTextView } from "../modes/controllers/command-views";
+import {
+	formatScheduledConfirmation,
+	formatScheduledList,
+	parseScheduleCommand,
+	type PromptScheduler,
+	resolveScheduleWhen,
+} from "../session/scheduled-prompts";
 import { getOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
 import { journalJudgmentUsage, resolveJudge, sharedJudgmentCache } from "../judgment";
 import type { AgentSession } from "../session/agent-session";
@@ -35,7 +43,7 @@ import { clearThen, subcommands, thenClear } from "./helpers/spec-handlers";
 import { launchStatsDashboard, parseStatsDashboardArgs, type StatsDashboardArgs } from "./helpers/stats-dashboard";
 import { handleTodoAcp } from "./helpers/todo";
 import { buildUsageReportText } from "./helpers/usage-report";
-import type { SlashCommandRuntime, SlashCommandSpec } from "./types";
+import type { ParsedSlashCommand, SlashCommandRuntime, SlashCommandSpec, TuiSlashCommandRuntime } from "./types";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { StatsNotice } from "../ui/overlays/panels/stats-notice";
 
@@ -43,6 +51,67 @@ const SESSION_INPUT_HINT = "[info|delete|pin [account]]";
 const SESSION_USAGE = `Usage: /session ${SESSION_INPUT_HINT}`;
 const JOBS_USAGE = "Usage: /jobs [full|kill <id>|kill all]";
 const USAGE_USAGE = "Usage: /usage [show|reset [provider/credential-id|provider/active]]";
+const SCHEDULE_INPUT_HINT = "<2h30m|14:05|reset> <prompt>";
+const SCHEDULE_USAGE = `Usage: /schedule ${SCHEDULE_INPUT_HINT}, /schedule [list] or /schedule cancel <id>|all`;
+/** Longest `/schedule reset` waits on a usage refresh before answering from what it already knows. */
+const SCHEDULE_RESET_LOOKUP_MS = 10_000;
+
+/** `/schedule cancel <id>|all`. */
+function scheduleCancelReply(target: string, scheduler: PromptScheduler): string {
+	if (target === "all") {
+		const count = scheduler.cancelAll();
+		return count === 0
+			? "No scheduled prompts to cancel."
+			: `Cancelled ${count} scheduled prompt${count === 1 ? "" : "s"}.`;
+	}
+	const id = Number(target.replace(/^#/, ""));
+	if (!target || !Number.isSafeInteger(id)) return "Usage: /schedule cancel <id>|all";
+	return scheduler.cancel(id)
+		? `Cancelled scheduled prompt #${id}.`
+		: `No scheduled prompt #${id}; /schedule lists them.`;
+}
+
+/**
+ * `/schedule`: list, cancel, or schedule the prompt written after the time. A prompt that
+ * cannot be scheduled stays in the editor so a long draft is never lost to a typo in the time.
+ */
+async function handleScheduleTui(command: ParsedSlashCommand, runtime: TuiSlashCommandRuntime): Promise<void> {
+	const { ctx } = runtime;
+	const scheduler = ctx.session.scheduledPrompts;
+	const parsed = parseScheduleCommand(command.args);
+	if (parsed.kind === "list") {
+		clearSubmittedText(runtime);
+		const text = formatScheduledList(scheduler.prompts, Date.now());
+		if (scheduler.prompts.length === 0) ctx.showStatus(text);
+		else ctx.showCommandReport({ title: "Scheduled prompts", body: () => reportTextView(text) });
+		return;
+	}
+	if (parsed.kind === "cancel") {
+		clearSubmittedText(runtime);
+		ctx.showStatus(scheduleCancelReply(parsed.target, scheduler));
+		return;
+	}
+	if (refuseImages(command, runtime)) return;
+	// Submitting already took the draft out of the editor; newer typing stays after it.
+	const keepDraft = (message: string): void => {
+		restoreDetachedDraft(ctx.composer, command.text);
+		ctx.showWarning(message);
+	};
+	if (!parsed.text) {
+		keepDraft(`Write the prompt after the time, on the same or following lines. ${SCHEDULE_USAGE}`);
+		return;
+	}
+	const when = await resolveScheduleWhen(parsed.when, Date.now(), () =>
+		ctx.session.resolveRateLimitResetAt(AbortSignal.timeout(SCHEDULE_RESET_LOOKUP_MS)),
+	);
+	if ("message" in when) {
+		keepDraft(when.message);
+		return;
+	}
+	clearSubmittedText(runtime);
+	const prompt = scheduler.add(parsed.text, when.dueAt);
+	ctx.showStatus(formatScheduledConfirmation(prompt, Date.now()));
+}
 
 /** `/usage reset [target]`: list saved rate-limit resets, or spend the one `arg` names. */
 async function usageResetReply(arg: string, session: AgentSession): Promise<string> {
@@ -192,6 +261,22 @@ function renderJobsText(session: AgentSession, full: boolean): string {
 }
 
 export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
+	{
+		name: "schedule",
+		icon: "history",
+		description: "Send a prompt later: after a duration, at a time, or when the rate limit resets",
+		subcommands: subcommands({
+			list: "List scheduled prompts",
+			cancel: ["Cancel a scheduled prompt", "<id>|all"],
+		}),
+		subcommandOptional: true,
+		allowArgs: true,
+		getTuiAutocompleteDescription: runtime => {
+			const count = runtime.ctx.session.scheduledPrompts.prompts.length;
+			return count === 0 ? undefined : `Scheduled: ${count}`;
+		},
+		handleTui: handleScheduleTui,
+	},
 	{
 		name: "todo",
 		icon: "todo",

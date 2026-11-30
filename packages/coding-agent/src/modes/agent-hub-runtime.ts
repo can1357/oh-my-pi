@@ -1,6 +1,5 @@
 import * as fs from "node:fs";
 import type { AgentHubRemote } from "./view-model/overlays/agent-hub";
-import type { AgentRecordLike } from "../registry/agent-hub-types";
 import { type AgentCostSnapshot, type AgentTreeSpend, aggregateCost } from "./view-model/overlays/agent-hub-projection";
 import type { AgentTranscriptSource } from "./view-model/overlays/agent-transcript-viewer";
 import type { ObservableSession, SessionObserverRegistry } from "../task/session-observer-registry";
@@ -47,14 +46,17 @@ export function createAgentHubRuntime(
 > & { transcript: AgentTranscriptSource } {
 	const registry = options.registry ?? AgentRegistry.global();
 	const rootSessionFile = options.sessionFile?.endsWith(".jsonl") ? options.sessionFile : undefined;
-	const copied = new Set<AgentRecordLike>();
+	// Keyed by id and source transcript, not ref identity: reviving a killed copy
+	// (`AgentRegistry.reopen`) swaps in a new ref on the same transcript.
+	const copied = new Set<string>();
+	const copyKey = (ref: { id: string; sessionFile: string | null }): string => `${ref.id}\0${ref.sessionFile}`;
 	return {
 		registry,
 		// Local roster only: a collab guest mirrors the host's registry, whose
 		// transcript paths never sit under the guest's replica session.
 		inSession:
 			rootSessionFile && !options.remote
-				? ref => isSessionTreeRef(ref, rootSessionFile) || copied.has(ref)
+				? ref => isSessionTreeRef(ref, rootSessionFile) || copied.has(copyKey(ref))
 				: undefined,
 		lifecycle: () => options.lifecycle ?? AgentLifecycleManager.global(),
 		irc: options.irc ?? IrcBus.global(),
@@ -64,7 +66,7 @@ export function createAgentHubRuntime(
 		loadPersisted: shouldContinue =>
 			registerPersistedSubagents(registry, options.sessionFile, {
 				shouldContinue,
-				onCopiedRef: ref => copied.add(ref),
+				onCopiedRef: ref => copied.add(copyKey(ref)),
 			}),
 		getRoleInfo: options.settings ? role => getRoleInfo(role, options.settings!) : undefined,
 	};
