@@ -17,7 +17,7 @@
  * the terminal colors attachment chips with their composer identity color.
  */
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import type { TspSpan } from "@oh-my-pi/pi-wire";
+import type { TspSpan, TspTrayStatus } from "@oh-my-pi/pi-wire";
 import { type ChipKind, chipColor, chipLabel } from "../../composer/attachments";
 import { type MentionChipHost, mentionUrlChips } from "../../composer/mention-chips";
 
@@ -47,6 +47,14 @@ export interface Chip {
 	readonly path?: string;
 	/** Mark style of a mention chip drawn in a non-model kind's color. */
 	readonly style?: string;
+	/** A local agent's id (an `agent://<id>` mention): the chip is a fleet mark. */
+	readonly agent?: string;
+}
+
+/** The local agent an `agent://<id>` mention names (not a mesh peer's `agent://<pid>[/<id>]`). */
+function mentionedAgent(url: string): string | undefined {
+	const id = url.startsWith("agent://") ? url.slice("agent://".length) : "";
+	return id && !id.includes("/") && !/^\d+$/.test(id) ? id : undefined;
 }
 
 /** A prompt as the transcript shows it. */
@@ -71,8 +79,15 @@ export function chipText(
 	const mentions = mentionUrlChips(text, options.mentionHost);
 	let out = text;
 	for (const mention of [...mentions].reverse()) {
-		if (!chips.has(mention.label))
-			chips.set(mention.label, { label: mention.label, kind: "mention", style: mention.style });
+		if (!chips.has(mention.label)) {
+			const agent = mentionedAgent(mention.url);
+			chips.set(mention.label, {
+				label: mention.label,
+				kind: "mention",
+				style: mention.style,
+				...(agent ? { agent } : {}),
+			});
+		}
 		out = out.slice(0, mention.from) + mention.label + out.slice(mention.to);
 	}
 	out = out.replace(VISION_MARKER, (_match, kind: string, idx: string) => {
@@ -122,9 +137,17 @@ function chipStyle(chip: Chip): string {
 	return "accent strong";
 }
 
-/** The `md` marks of `chips` (attachment chips link to their file). */
-export function chipMarks(chips: readonly Chip[]): TspSpan[] {
+/**
+ * The `md` marks of `chips` (attachment chips link to their file). An agent chip is a fleet mark:
+ * `agent://<id>` with the state `status` knows (Tern draws its glyph; a click opens its thread).
+ */
+export function chipMarks(chips: readonly Chip[], status?: (id: string) => TspTrayStatus | undefined): TspSpan[] {
 	return chips.map(chip => {
+		if (chip.agent) {
+			const state = status?.(chip.agent);
+			const mark: TspSpan = { t: chip.label, s: chipStyle(chip), href: `agent://${chip.agent}` };
+			return state ? { ...mark, status: state } : mark;
+		}
 		const href = chip.kind !== "skill" && chip.kind !== "mention" && chip.path ? fileHref(chip.path) : undefined;
 		return href ? { t: chip.label, s: chipStyle(chip), href } : { t: chip.label, s: chipStyle(chip) };
 	});

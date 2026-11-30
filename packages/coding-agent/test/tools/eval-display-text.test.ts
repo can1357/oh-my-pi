@@ -2,8 +2,8 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as evalIndex from "@oh-my-pi/pi-coding-agent/eval";
 import type { EvalDisplayOutput } from "@oh-my-pi/pi-coding-agent/eval/types";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
-import { splitEvalOutput } from "@oh-my-pi/pi-coding-agent/tools/details/eval";
 import { OutputSink } from "@oh-my-pi/pi-coding-agent/tools/streaming-output";
+import { splitAroundViews } from "@oh-my-pi/pi-utils/view-split";
 import { evalResult, resultText, toolSession } from "../helpers/ucodingagen7";
 
 async function execute(output: string, displayOutputs: EvalDisplayOutput[] = []) {
@@ -67,7 +67,7 @@ describe("EvalTool printed views", () => {
 		const result = await execute(output, views);
 
 		const cell = result.details?.cells?.[0];
-		expect(splitEvalOutput(cell?.output ?? "", cell?.views)).toEqual([
+		expect(splitAroundViews(cell?.output ?? "", cell?.views)).toEqual([
 			{ kind: "text", text: "rows: " },
 			{ kind: "view", view: { kind: "json", value: JSON.parse(wide) } },
 			{ kind: "view", view: { kind: "json", value: JSON.parse(tall) } },
