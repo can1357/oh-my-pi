@@ -91,6 +91,22 @@ describe("web search directive pipeline", () => {
 		expect(result.content[0]?.text).toBe("No results from brave matched `site:nowhere.example`.");
 	});
 
+	it("names an engine whose results all fell outside the scope when a later engine answers", async () => {
+		const offPath = answering("parallel", [{ title: "News", url: "https://openai.com/news/a" }]);
+		const inPath = answering("exa", [{ title: "Codex", url: "https://openai.com/index/codex" }]);
+		const context = await roleChain(offPath, [inPath]);
+		cfgRetryFallbackChains.set(settings, { web: ["web/exa"] });
+
+		const result = await runSearchQuery({ query: "codex site:openai.com/index" }, context);
+		expect(result.details.response.provider).toBe("exa");
+		expect(result.details.failures).toEqual([
+			{ provider: "parallel", label: "parallel", reason: "no results inside `site:openai.com/index`", status: 204 },
+		]);
+		expect(result.content[0]?.text).toStartWith(
+			"Note: answered by exa after parallel failed (no results inside `site:openai.com/index`)",
+		);
+	});
+
 	it("relaxes a non-scope constraint that matches nothing and leads the LLM text with a note", async () => {
 		const result = await runSearchQuery({ query: "guide intitle:nowhere" }, await roleChain(answering("brave")));
 		expect(result.details.response.sources).toHaveLength(SOURCES.length);
