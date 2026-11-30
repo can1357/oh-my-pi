@@ -378,11 +378,20 @@ function shellHead(
 	};
 }
 
+/** Where a bash run ran: the directory the executor hoisted a leading `cd` into, and how that `cd` was joined. */
+export interface ShellRanIn {
+	readonly cwd?: string;
+	readonly cdSeparator?: ";";
+}
+
 /** The shell engine's presentation the transcript threads in (`bash` with shell visualization). */
 interface ShellContext {
 	readonly shellPresentation?: ShellVizPresentation;
-	/** The presentation is of the run's trace: the script after any hoisted leading `cd`, not the raw command. */
-	readonly shellTraced?: boolean;
+	/**
+	 * Set when the presentation is of the run's trace (the script after any hoisted leading `cd`, not the
+	 * raw command): where it ran, held across a later result without details (an abort).
+	 */
+	readonly shellRanIn?: ShellRanIn;
 	readonly shellReplayEpoch?: number;
 	readonly shellStep?: { readonly focus: readonly string[] };
 	/** Takes the `shell` node's events (its view toggle and menu: layers, split, inspect). */
@@ -486,10 +495,10 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 			const shell = state.renderContext as ShellContext | undefined;
 			const presentation = shell?.shellPresentation;
 			// The traced script is the command after the executor hoisted any leading `cd`,
-			// so its directory comes from the result; untraced, the raw command still carries it.
-			const traced = shell?.shellTraced === true;
-			const scriptCwd = traced ? (details?.cwd ?? config.cwd?.(args)) : config.cwd?.(args);
-			const prefix = traced ? line(args, details).prefix : cmd.prefix;
+			// so its directory comes from where the run ran; untraced, the raw command still carries it.
+			const ranIn = shell?.shellRanIn;
+			const scriptCwd = ranIn?.cwd ?? config.cwd?.(args);
+			const prefix = ranIn ? line(args, ranIn).prefix : cmd.prefix;
 			const runStateValue = runState(details, isError, isPartial, state.cancelled === true);
 			const elapsedMs = isPartial
 				? state.elapsedMs
