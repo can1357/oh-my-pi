@@ -86,9 +86,9 @@ export function stripGitRepoLocationEnv(
 		}
 		return;
 	}
-	const folded = new Set<string>(GIT_REPO_LOCATION_ENV_NAMES.map(name => foldEnvName(name, platform)));
+	const folded = new Set<string>(GIT_REPO_LOCATION_ENV_NAMES.map(name => name.toLowerCase()));
 	for (const key of Object.keys(env)) {
-		if (folded.has(foldEnvName(key, platform))) {
+		if (folded.has(key.toLowerCase())) {
 			delete env[key];
 		}
 	}
