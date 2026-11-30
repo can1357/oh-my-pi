@@ -35,7 +35,7 @@
 
 ### Fixed
 
-- Sessions created in the Windows temp directory no longer split between `-tmp` and `-AppData-Local-Temp` when `%TEMP%` still uses an 8.3 short name ([#18305](https://github.com/can1357/oh-my-pi/issues/18305)).
+- Sessions created in the Windows temp directory no longer split between `-tmp` and `-AppData-Local-Temp` when `%TEMP%` still uses an 8.3 short name ([#18305](https://github.com/can1357/oh-my-pi/issues/18305), [#21127](https://github.com/can1357/oh-my-pi/pull/21127) by [@koeria](https://github.com/koeria)).
 - Fixed grep output: single-file matches without a file header are syntax-highlighted again, and matches next to hidden context lines no longer pick up comment or string colors from those lines ([#21090](https://github.com/can1357/oh-my-pi/pull/21090) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
 - Fixed All agents not opening the agent hub in Tern on phones.
 - Fixed prompt-cache reuse after rewinds, branches and forks, `/tan` clones of vibe-mode sessions, and resumed sessions that created a context notebook mid-session ([#21110](https://github.com/can1357/oh-my-pi/issues/21110), [#16855](https://github.com/can1357/oh-my-pi/issues/16855), [#18836](https://github.com/can1357/oh-my-pi/issues/18836), [#20391](https://github.com/can1357/oh-my-pi/pull/20391) by [@JamieJ5926](https://github.com/JamieJ5926)).
