@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `providers.anthropic.serverSideFallbackModels` to choose the Anthropic server-side fallback chain, e.g. Fable 5 falling back to Opus 5 and then Opus 4.8, in place of the catalog's single Opus 5 hop; unset or empty keeps the catalog chain, and the API's limit of three entries applies ([#18346](https://github.com/can1357/oh-my-pi/pull/18346) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.0] - 2026-11-30
 
 ### Breaking Changes
