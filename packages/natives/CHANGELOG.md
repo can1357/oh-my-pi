@@ -11,6 +11,7 @@
 
 ### Fixed
 
+- On git older than 2.36, `vcs.runPostCheckoutHook` runs a hook without a `#!` line through `sh`, as git does, and joins `PATH` with the platform separator ([#21070](https://github.com/can1357/oh-my-pi/pull/21070) by [@Dangerboi](https://github.com/Dangerboi)).
 - SQLite lock protection now installs under PRoot instead of warning that the Bun build lacks it ([#18421](https://github.com/can1357/oh-my-pi/issues/18421)).
 - Fixed `PowerAssertion.start()` and desktop application listing and launching on Linux leaving one idle thread per CPU behind the first time they were used ([#20385](https://github.com/can1357/oh-my-pi/pull/20385) by [@iliaal](https://github.com/iliaal))
 - Leftover-process reaping no longer fails after every turn on Android/Termux, where `/proc/stat` is unreadable: the kernel boot time now comes from the system clock instead ([#20984](https://github.com/can1357/oh-my-pi/issues/20984), [#20991](https://github.com/can1357/oh-my-pi/pull/20991) by [@koeria](https://github.com/koeria)).
