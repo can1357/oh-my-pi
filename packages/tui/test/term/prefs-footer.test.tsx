@@ -40,9 +40,9 @@ test.each([
 	expect(Bun.stripANSI(rows.at(-2)!)).toContain(hint);
 });
 
-test("prefs section-jump footer drops a key the theme blanked", () => {
+const sectionFocusFooter = (overrides: Record<string, string>): string => {
 	setKeyHintPlatform("darwin");
-	const theme = createTheme({ ...loadThemeJsonSync("dark"), symbols: { preset: "unicode", overrides: { "key.up": "" } } });
+	const theme = createTheme({ ...loadThemeJsonSync("dark"), symbols: { preset: "unicode", overrides } });
 	const prefs = (
 		<prefs
 			title="Settings"
@@ -53,7 +53,17 @@ test("prefs section-jump footer drops a key the theme blanked", () => {
 		/>
 	) as UiNode;
 	const { rows } = renderBlock(prefs, 120, { theme, height: 20 });
-	const footer = Bun.stripANSI(rows.at(-2)!);
+	return Bun.stripANSI(rows.at(-2)!);
+};
+
+test("prefs section-jump footer drops a key the theme blanked", () => {
+	const footer = sectionFocusFooter({ "key.up": "" });
 	expect(footer).toContain("↓ to jump sections · ⇥/⏎ to settings");
 	expect(footer).not.toContain("/↓");
+});
+
+test("prefs section-jump footer drops the whole jump phrase when the theme blanks both arrows", () => {
+	const footer = sectionFocusFooter({ "key.up": "", "key.down": "" });
+	expect(footer).not.toContain("to jump sections");
+	expect(footer).toContain("⇥/⏎ to settings · ←/→ to switch tabs");
 });
