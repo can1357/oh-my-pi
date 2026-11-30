@@ -80,10 +80,14 @@ const STATUS_MAP: Record<string, ObservableSession["status"]> = {
 
 /**
  * The progress a row keeps once its run has ended: a copy without the executor's `extractedToolData` (every `yield`
- * payload and nested `task` result of the run) and `currentToolArgs`, which no reader of an ended row shows.
+ * payload and nested `task` result of the run) and `currentToolArgs`, which no reader of an ended row shows. It keeps
+ * one copy of the prompt: a run with an `assignment` drops `task`, that assignment rendered into the subagent prompt
+ * template, so readers take `assignment ?? task`; a wake or follow-up turn's `task` is its only copy and stays.
  */
 function endedProgress(progress: AgentProgress): AgentProgress {
 	const { extractedToolData: _extractedToolData, currentToolArgs: _currentToolArgs, ...kept } = progress;
+	// `task` is required on the wire type, so the dropped copy is emptied, not deleted.
+	if (kept.assignment !== undefined) kept.task = "";
 	return kept;
 }
 
