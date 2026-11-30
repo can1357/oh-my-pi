@@ -2006,6 +2006,7 @@ export class CommandController {
 			run.setComplete(result.exitCode, result.cancelled, {
 				output: result.output,
 				truncation: meta?.truncation,
+				columnTruncated: meta?.limits?.columnTruncated !== undefined,
 				artifactError: meta?.artifactError,
 				minimized: result.minimized,
 				images: result.images,

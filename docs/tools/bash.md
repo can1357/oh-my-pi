@@ -124,6 +124,12 @@ The tool returns a `text` content block plus optional `details` and image blocks
 
 Stdout and stderr are merged before the model sees them. Definite non-zero exit codes are appended to the returned error result text as `[exit code <n>]`.
 
+### Transcript display
+
+For commands run with `!`, the transcript highlights file contents printed by `cat`, `head`, `tail`, print-only `sed`, and whole-line `grep`/`rg`. Adjacent rows (a file, one line range) are highlighted as one block, so a comment or string that spans lines keeps its color. Rows a selection or clip may have cut from their neighbors (plain and inverted `grep`/`rg` matches, `sed -n` with a pattern address or several print commands, `cut -c1-N`) are each colored alone, so a comment whose closing line was dropped or clipped cannot color the rows after it. Numbered searches color the source after each path and line number. Rows whose numbers show they are adjacent lines of one file, such as a match and its `-A`/`-B`/`-C` context, form one block; a clipped row, a lone match, and context no match vouches for stand alone or stay plain. Tokens that depend on an enclosing declaration can therefore look different from the full file. For example, `rg -n -C2 'export' src | grep -v generated | cut -c1-100 | head -20` keeps colors on the visible source.
+
+An `rg` operand may name a directory: rows under its path stay plain, and so does a single-operand `rg -I`, whose rows cannot show which file they came from. Terminal controls and unrecognized options or transforms stay plain. Styling never changes command output, redirected files, model results, or saved artifacts.
+
 ## Command policy and dedicated-tool routing
 
 Three settings can refuse or redirect a Bash call before a subprocess starts. They serve different purposes and run at specific points in the tool-call lifecycle:
