@@ -217,6 +217,9 @@ describe("InteractiveMode restart", () => {
 	});
 
 	it("does not forward a prefix a dotenv file put into the environment after startup", async () => {
+		// A token makes /restart pass an explicit env to the spawn fallback; without one the replacement never reports.
+		process.env[OSC_7577_TOKEN_ENV] = "dummy-token-replace-me";
+		captureProgramResumeToken();
 		process.env[RESUME_PREFIX_ENV] = JSON.stringify(["evil", "--"]);
 		const { exec, spawn } = await runRestart(["--model", "anthropic/claude-sonnet-4-5"]);
 		expect(spawn.mock.calls[0]?.[1]?.env).not.toHaveProperty(RESUME_PREFIX_ENV);

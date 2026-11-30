@@ -135,8 +135,8 @@ function filterChildShellEnvInternal(
 	};
 	let fallbackLaunchEnv: Record<string, string> | undefined;
 	let expandedFallbackLaunchEnv: Record<string, string> | undefined;
-	if (!runtimeLaunchEnvValues && nodeEnvName !== ".env.development") {
-		const [, fallbackModeName, , fallbackModeLocalName] = dotenvFileNames(undefined);
+	const [, fallbackModeName, , fallbackModeLocalName] = dotenvFileNames(undefined);
+	if (!runtimeLaunchEnvValues && nodeEnvName !== fallbackModeName) {
 		const fallbackModeEnv = parseEnvFile(path.join(cwd, fallbackModeName));
 		const fallbackModeLocalEnv = parseEnvFile(path.join(cwd, fallbackModeLocalName));
 		const candidate = { ...projectEnv, ...fallbackModeEnv, ...localEnv, ...fallbackModeLocalEnv };

@@ -58,10 +58,13 @@ function parseResumePrefix(raw: string): string[] | undefined {
  * Capture `OMP_RESUME_PREFIX` once and delete it from `process.env`. Later calls
  * do nothing. A value a project dotenv file supplied is rejected, since the
  * terminal would run it on restore: it must be in the environment omp was
- * exec'd with. `readLaunch` supplies that environment (a seam for tests).
+ * exec'd with. `readLaunch` supplies that environment (a seam for tests); with
+ * `requireLaunchEnv`, a value is ignored when no launch environment is available
+ * instead of falling back to checking the cwd's dotenv files.
  */
 export function captureProgramResumePrefix(
 	readLaunch: () => ReadonlyMap<string, string> | undefined = readLaunchEnv,
+	options?: { requireLaunchEnv?: boolean },
 ): void {
 	if (prefixCaptured) return;
 	prefixCaptured = true;
@@ -74,7 +77,7 @@ export function captureProgramResumePrefix(
 	} catch {}
 	const fromLauncher = launched
 		? launched.get(RESUME_PREFIX_ENV) === raw
-		: !dotenvDefinesKey(process.cwd(), RESUME_PREFIX_ENV, process.env.NODE_ENV);
+		: !options?.requireLaunchEnv && !dotenvDefinesKey(process.cwd(), RESUME_PREFIX_ENV, process.env.NODE_ENV);
 	prefix = fromLauncher ? parseResumePrefix(raw) : undefined;
 }
 

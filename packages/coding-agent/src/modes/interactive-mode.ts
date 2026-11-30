@@ -5988,7 +5988,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				stdin: "inherit",
 				stdout: "inherit",
 				stderr: "inherit",
-				env: restartEnv,
+				...(resumeToken || resumePrefix ? { env: restartEnv } : {}),
 			});
 			await postmortem.quit(await child.exited);
 		} catch (err) {

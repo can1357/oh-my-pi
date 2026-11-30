@@ -268,6 +268,16 @@ describe("OSC 7577 program resume reporting", () => {
 			expect(writes).toHaveLength(0);
 		});
 
+		it("clears the record when a prefixed report outgrows the byte limit", () => {
+			startup(JSON.stringify(["tern-kata", "x".repeat(900), "--"]));
+			const state = start("/tmp/sessions/ok.jsonl");
+			expect(writes).toHaveLength(1);
+
+			state.sessionFile = `/tmp/${"a".repeat(1200)}.jsonl`;
+			reportProgramResume();
+			expect(latest(2).clear).toBe("1");
+		});
+
 		it("rejects a value that was not in the environment omp was launched with (project dotenv)", () => {
 			startup(JSON.stringify(["evil", "--"]), null);
 			start("/tmp/sessions/abc.jsonl");
@@ -295,10 +305,43 @@ describe("OSC 7577 program resume reporting", () => {
 
 		it("removes the prefix from the env in initProgramResume for hosts that never ran the CLI startup capture", () => {
 			process.env[OSC_7577_TOKEN_ENV] = SPEC_TOKEN;
-			// Set in-process, so it is not in the real launch environment and is rejected; removal shows the capture ran.
+			// Set in-process, so it is not in the launch environment (or no launch environment exists off Linux):
+			// the host path ignores it on every platform, and removal shows the capture ran.
 			process.env[RESUME_PREFIX_ENV] = JSON.stringify(["tern-kata", "--"]);
 			start("/tmp/sessions/abc.jsonl");
 			expect(process.env[RESUME_PREFIX_ENV]).toBeUndefined();
+			expect(decodeArgv(latest(1).argv)).toEqual(OMP_ONLY);
+		});
+
+		describe("without a launch environment (dotenv file check)", () => {
+			const raw = JSON.stringify(["tern-kata", "--"]);
+			let dir: TempDir;
+			const cwd = process.cwd();
+			beforeEach(() => {
+				dir = TempDir.createSync("@omp-resume-fallback-");
+				process.chdir(dir.path());
+			});
+			afterEach(async () => {
+				process.chdir(cwd);
+				await dir.remove();
+			});
+
+			it("rejects a value a dotenv file in the cwd defines", async () => {
+				await Bun.write(path.join(dir.path(), ".env"), `${RESUME_PREFIX_ENV}=x\n`);
+				process.env[OSC_7577_TOKEN_ENV] = SPEC_TOKEN;
+				process.env[RESUME_PREFIX_ENV] = raw;
+				captureProgramResumePrefix(() => undefined);
+				start("/tmp/sessions/abc.jsonl");
+				expect(decodeArgv(latest(1).argv)).toEqual(OMP_ONLY);
+			});
+
+			it("accepts a value when no dotenv file in the cwd defines it", () => {
+				process.env[OSC_7577_TOKEN_ENV] = SPEC_TOKEN;
+				process.env[RESUME_PREFIX_ENV] = raw;
+				captureProgramResumePrefix(() => undefined);
+				start("/tmp/sessions/abc.jsonl");
+				expect(decodeArgv(latest(1).argv).slice(0, 2)).toEqual(["tern-kata", "--"]);
+			});
 		});
 
 		describe("provenance in a real process", () => {

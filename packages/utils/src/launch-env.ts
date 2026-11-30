@@ -14,6 +14,8 @@ import { parseEnv } from "node:util";
 export function readLaunchEnv(options?: {
 	/** Read procfs on Linux (default true); tests turn it off to run the snapshot branch. */
 	procfs?: boolean;
+	/** Fall back to a `Bun.env` snapshot under `--no-env-file` (default true). */
+	snapshot?: boolean;
 	execArgv?: readonly string[];
 }): ReadonlyMap<string, string> | undefined {
 	if (process.platform === "linux" && options?.procfs !== false) {
@@ -26,7 +28,8 @@ export function readLaunchEnv(options?: {
 			return values;
 		} catch {}
 	}
-	if (!(options?.execArgv ?? process.execArgv).includes("--no-env-file")) return undefined;
+	if (options?.snapshot === false || !(options?.execArgv ?? process.execArgv).includes("--no-env-file"))
+		return undefined;
 	const values = new Map<string, string>();
 	for (const key in Bun.env) {
 		const value = Bun.env[key];

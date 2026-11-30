@@ -21,6 +21,7 @@ import * as crypto from "node:crypto";
 import * as path from "node:path";
 import { writeTerminalSequence } from "@oh-my-pi/pi-tui/driver/session";
 import { getActiveProfile, isTerminalHeadless } from "@oh-my-pi/pi-utils";
+import { readLaunchEnv } from "@oh-my-pi/pi-utils/launch-env";
 import { restartArgv } from "../cli/flag-tables";
 import { resolveRestartCmd } from "../subprocess/worker-client";
 
@@ -150,7 +151,9 @@ function writeClearNow(): void {
  */
 export function initProgramResume(source: ProgramResumeSource): void {
 	captureProgramResumeToken();
-	captureProgramResumePrefix(); // no-op after the CLI's startup capture; covers hosts that never run cli.ts
+	// No-op after the CLI's startup capture. A host that never ran cli.ts has already had pi-utils/env load dotenv
+	// files into process.env, so only the exec-time procfs snapshot (Linux) can tell the launcher's value apart.
+	captureProgramResumePrefix(() => readLaunchEnv({ snapshot: false }), { requireLaunchEnv: true });
 	runtime.source = source;
 	runtime.disposed = false;
 	runtime.reportedKey = undefined;

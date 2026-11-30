@@ -56,8 +56,8 @@ import type { WorkerInbound as JsWorkerInbound, WorkerOutbound as JsWorkerOutbou
 import { startParentWatchdog } from "./subprocess/parent-watchdog";
 import { captureProgramResumePrefix, captureProgramResumeToken } from "./utils/program-resume-token";
 
-// Capture OSC7577_TOKEN and OMP_RESUME_PREFIX into memory and remove them from
-// process.env before any subprocess, worker, or tool can inherit them.
+// Capture OSC7577_TOKEN and OMP_RESUME_PREFIX into memory and delete them from
+// process.env. Code that spawns without an explicit env may still inherit them.
 captureProgramResumeToken();
 captureProgramResumePrefix();
 
