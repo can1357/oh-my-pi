@@ -21,7 +21,6 @@ export * from "./debug";
 export * from "./essential-tools";
 export * from "./eval";
 export * from "./eval-backends";
-export * from "./tool-interceptor";
 export * from "./file-mutation-queue";
 export * from "./file-write-fallback";
 export * from "./gh";
@@ -44,6 +43,7 @@ export type { FindingPriority, FindingDetails, SubmitReviewDetails } from "../ta
 export * from "./security-scan";
 export * from "./think";
 export * from "./todo";
+export * from "./tool-interceptor";
 export * from "./tool-state";
 export * from "./tts";
 export * from "./vibe";
