@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the ParamHub provider with Kimi K3.1 Pro, GLM-5.3, GLM-5.2 and Candid. Sign in with `/login paramhub` or set `PARAMHUB_API_KEY`.
+
 ## [19.4.0] - 2026-11-30
 
 ### Added

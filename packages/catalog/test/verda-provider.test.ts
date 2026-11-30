@@ -6,7 +6,7 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { getBundledModels } from "@oh-my-pi/pi-catalog/models";
-import { verdaModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
+import { perKeyRosterModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import type { FetchImpl, ModelSpec } from "@oh-my-pi/pi-catalog/types";
 
 const BASE_URL = "https://inference.verda.com/v1";
@@ -74,7 +74,10 @@ describe("Verda provider support", () => {
 		const calls: Array<{ url: string; authorization: string | null }> = [];
 		const { models } = await resolveProviderModels(
 			{
-				...verdaModelManagerOptions({ apiKey: "verda-key", fetch: rosterFetch(["kimi-k3-1-pro"], calls) }),
+				...perKeyRosterModelManagerOptions("verda", {
+					apiKey: "verda-key",
+					fetch: rosterFetch(["kimi-k3-1-pro"], calls),
+				}),
 				cacheDbPath: path.join(tempDir, "models.db"),
 			},
 			"online",
@@ -96,7 +99,10 @@ describe("Verda provider support", () => {
 		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-verda-"));
 		const cacheDbPath = path.join(tempDir, "shared.db");
 		const projectA = await resolveProviderModels(
-			{ ...verdaModelManagerOptions({ apiKey: "key-a", fetch: rosterFetch(["kimi-k3-1-pro"]) }), cacheDbPath },
+			{
+				...perKeyRosterModelManagerOptions("verda", { apiKey: "key-a", fetch: rosterFetch(["kimi-k3-1-pro"]) }),
+				cacheDbPath,
+			},
 			"online",
 		);
 		expect(projectA.models.map(model => model.id)).toEqual(["kimi-k3-1-pro"]);
@@ -104,7 +110,10 @@ describe("Verda provider support", () => {
 		const calls: Array<{ url: string; authorization: string | null }> = [];
 		const projectB = await resolveProviderModels(
 			{
-				...verdaModelManagerOptions({ apiKey: "key-b", fetch: rosterFetch(["deepseek-4-1-flash-1017"], calls) }),
+				...perKeyRosterModelManagerOptions("verda", {
+					apiKey: "key-b",
+					fetch: rosterFetch(["deepseek-4-1-flash-1017"], calls),
+				}),
 				cacheDbPath,
 			},
 			"online-if-uncached",
