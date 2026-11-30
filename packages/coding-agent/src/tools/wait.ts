@@ -626,10 +626,15 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			message: replyWait,
 		});
 		const { promise: timeout, resolve: timedOut } = Promise.withResolvers<void>();
-{
-	"path": "conflict://1",
-	"content": "		let elapsedMs = 0;\n		let timer: NodeJS.Timeout | undefined;\n		const maxMs = cfgWaitMaxMs.get(this.session.settings);\n		if (span && maxMs > 0) {\n			const waitingSince = performance.now();\n			timer = setTimeout(() => {\n				elapsedMs = performance.now() - waitingSince;\n				timedOut();\n			}, Math.min(span.ms, maxMs));\n		}"
-}
+		let elapsedMs = 0;
+		let timer: NodeJS.Timeout | undefined;
+		if (span) {
+			const waitingSince = performance.now();
+			timer = setTimeout(() => {
+				elapsedMs = performance.now() - waitingSince;
+				timedOut();
+			}, span.ms);
+		}
 		const abort = Promise.withResolvers<void>();
 		const onAbort = () => abort.resolve();
 		if (signal) {
@@ -820,15 +825,17 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 	/**
 	 * The window a wait blocks with nothing new before it returns, and the top
 	 * window its elapsed report promises the next wait; `undefined` when only
-	 * news ends it. A job or service wait follows `wait.idleTimeout`; a reply or
-	 * parent wait always takes the ladder, since it also ends once no agent asked
-	 * can still answer.
+	 * news ends it. A job or service wait follows `wait.idleTimeout`, its ladder
+	 * capped by `wait.maxMs` (`0` means no window). A reply or parent wait always
+	 * takes the plain ladder. It also ends once no agent asked can still answer.
 	 */
 	#idleSpan(replyWait: boolean, streak: IdleStreak | undefined, jobs: readonly AsyncJob[]): IdleSpan | undefined {
 		const idleTimeout = replyWait ? "ladder" : waitIdleTimeout.get(this.session.settings);
 		if (idleTimeout === "none") return undefined;
 		if (idleTimeout !== "ladder") return { ms: idleTimeout, topMs: idleTimeout, kind: "fixed" };
 
+		const maxMs = replyWait ? WAIT_TOP_MAX_MS : cfgWaitMaxMs.get(this.session.settings);
+		if (maxMs === 0) return undefined;
 		// Spend every watched credit on admission, even if a streak or endTurn already makes the wait long.
 		let tookCredit = false;
 		for (const job of jobs) {
@@ -837,8 +844,9 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			tookCredit = true;
 		}
 		const long = Boolean(streak) || (this.#endTurn && jobs.length > 0) || tookCredit;
-		const topMs = waitTopMs(this.session.getPromptCacheEntry?.());
-		return { ms: long ? topMs : WAIT_SHORT_MS, topMs, kind: long ? "long" : "short" };
+		const topMs = Math.min(waitTopMs(this.session.getPromptCacheEntry?.()), maxMs);
+		const ms = Math.min(long ? topMs : WAIT_SHORT_MS, maxMs);
+		return { ms, topMs, kind: long ? "long" : "short" };
 	}
 
 	/**
