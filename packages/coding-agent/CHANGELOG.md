@@ -41,6 +41,7 @@
 
 - Fixed the TUI keeping every finished subagent's yields and task results in memory for the whole session ([#21030](https://github.com/can1357/oh-my-pi/pull/21030) by [@sjawhar](https://github.com/sjawhar)).
 - The status line's `time`/`time_spent` segments tick from startup under a saved built-in preset, and switching to a preset that shows `pr` fills the pull request segment right away instead of leaving it empty until the next git event ([#20911](https://github.com/can1357/oh-my-pi/issues/20911), [#21014](https://github.com/can1357/oh-my-pi/pull/21014) by [@hyeonggyu](https://github.com/hyeonggyu)).
+- A JS eval cell whose raw backtick ends an untagged template literal early now names the escaping rule and the backtick's line and column in its syntax error, instead of only the parser's position ([#14275](https://github.com/can1357/oh-my-pi/issues/14275))
 - The shell's `fd` no longer holds memory for every file it walks past while searching a large tree ([#21050](https://github.com/can1357/oh-my-pi/issues/21050))
 - A long `fd`, `grep` or other in-process shell utility no longer stalls later bash calls and other native tools, and `fd … | head` ends as soon as `head` has its lines ([#21050](https://github.com/can1357/oh-my-pi/issues/21050))
 - Extension `tool_call` and `tool_result` events for a tool run as a command inside `bash` now carry the `bash` call's id as `parentToolCallId` ([#21045](https://github.com/can1357/oh-my-pi/issues/21045))

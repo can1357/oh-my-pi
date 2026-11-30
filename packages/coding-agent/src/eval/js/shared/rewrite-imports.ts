@@ -146,16 +146,67 @@ const FRAME_CONTEXT_LINES = 2;
 const FRAME_MAX_LINE_WIDTH = 120;
 
 /**
+ * Index of the last backtick before `before` that closes an untagged template literal and is
+ * followed directly by identifier text. Valid JavaScript never puts identifier text right after a
+ * template, so this is the usual sign of a raw backtick in authored text (a shell command
+ * substitution, say) that ended the template early. Scans code, strings, comments and template
+ * interpolations so that only real template delimiters count.
+ */
+function earlyTemplateCloseBefore(code: string, before: number): number | undefined {
+	const modes: Array<"template" | "interpolation" | "block"> = [];
+	let found: number | undefined;
+	let i = 0;
+	while (i < before) {
+		const top = modes.at(-1);
+		const ch = code[i];
+		if (top === "template") {
+			if (ch === "\\") {
+				i += 2;
+			} else if (ch === "`") {
+				modes.pop();
+				if (/[\p{ID_Continue}$]/u.test(code[i + 1] ?? "")) found = i;
+				i++;
+			} else if (ch === "$" && code[i + 1] === "{") {
+				modes.push("interpolation");
+				i += 2;
+			} else {
+				i++;
+			}
+			continue;
+		}
+		if (ch === "/" && code[i + 1] === "/") {
+			const end = code.indexOf("\n", i);
+			i = end === -1 ? code.length : end;
+		} else if (ch === "/" && code[i + 1] === "*") {
+			const end = code.indexOf("*/", i + 2);
+			i = end === -1 ? code.length : end + 2;
+		} else if (ch === "'" || ch === '"') {
+			i++;
+			while (i < code.length && code[i] !== ch) i += code[i] === "\\" ? 2 : 1;
+			i++;
+		} else {
+			if (ch === "`") modes.push("template");
+			else if (ch === "{") modes.push("block");
+			else if (ch === "}" && (top === "block" || top === "interpolation")) modes.pop();
+			i++;
+		}
+	}
+	return found;
+}
+
+/**
  * Builds a `SyntaxError` for a Babel parse failure on the user's cell source. `line` is
  * 1-based and `column` is shown 1-based (Babel reports it 0-based). The message carries the
- * position plus a short code frame with a caret under the offending column.
+ * position plus a short code frame with a caret under the offending column, and names the
+ * escaping rule when an early template close is the likely cause.
  */
 function buildCellSyntaxError(code: string, error: unknown): SyntaxError | undefined {
 	if (!(error instanceof Error) || !("loc" in error)) return undefined;
 	const { loc } = error;
-	if (typeof loc !== "object" || loc === null || !("line" in loc) || !("column" in loc)) return undefined;
-	const { line, column } = loc;
-	if (typeof line !== "number" || typeof column !== "number") return undefined;
+	if (typeof loc !== "object" || loc === null || !("line" in loc) || !("column" in loc) || !("index" in loc))
+		return undefined;
+	const { line, column, index } = loc;
+	if (typeof line !== "number" || typeof column !== "number" || typeof index !== "number") return undefined;
 	const reason = error.message.replace(/ \(\d+:\d+\)$/, "");
 	const lines = code.split(/\r\n|[\n\r\u2028\u2029]/);
 	if (line < 1 || line > lines.length) return undefined;
@@ -189,7 +240,12 @@ function buildCellSyntaxError(code: string, error: unknown): SyntaxError | undef
 			frame.push(`${" ".repeat(gutterWidth)} | ${pad}^`);
 		}
 	}
-	return new SyntaxError(`${reason} (line ${line}, column ${column + 1})\n${frame.join("\n")}`);
+	const message = `${reason} (line ${line}, column ${column + 1})\n${frame.join("\n")}`;
+	const closeAt = earlyTemplateCloseBefore(code, index);
+	if (closeAt === undefined) return new SyntaxError(message);
+	const before = code.slice(0, closeAt).split(/\r\n|[\n\r\u2028\u2029]/);
+	const hint = `The backtick at line ${before.length}, column ${before[before.length - 1].length + 1} closes the template literal before it; escape a backtick inside the template as \\\`.`;
+	return new SyntaxError(`${message}\n${hint}`);
 }
 
 /**
