@@ -4,16 +4,7 @@ import * as path from "node:path";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { IsoBackendKind, VcsGitRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import {
-	$which,
-	getWorktreeDir,
-	hashPath,
-	isEnoent,
-	logger,
-	pathIsWithin,
-	slugify,
-	untilAborted,
-} from "@oh-my-pi/pi-utils";
+import { getWorktreeDir, hashPath, isEnoent, logger, pathIsWithin, slugify, untilAborted } from "@oh-my-pi/pi-utils";
 import { runNewWorktreeHook } from "../worktree/post-checkout-hook";
 import { github } from "../utils/github";
 import { formatIsolationBackend, parseIsolationBackend } from "../task/worktree";
@@ -445,7 +436,8 @@ async function earlierHookWarnings(worktreePath: string): Promise<string[]> {
  * below and the run cannot disagree. It is skipped when that directory lies inside the worktree (a
  * relative `core.hooksPath` such as husky's `.husky/_` resolves there, and its files are the PR's)
  * and for fork PRs (a hook manager in the repository's own hooks directory, lefthook or pre-commit,
- * reads its config from the checked-out PR). A skip is only mentioned when a hook would have run.
+ * reads its config from the checked-out PR). Those two skips are only mentioned when a hook would have
+ * run; a hooks directory git cannot locate is always mentioned.
  * Config-defined hooks (`hook.<name>.event`, git 2.54+) do not run on POSIX. Hook managers in the
  * repository's own hooks directory still read their config from the checked-out tree for
  * same-repository PRs.
