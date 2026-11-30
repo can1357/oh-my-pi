@@ -1890,6 +1890,21 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		}
 	}
 
+	/**
+	 * Whether `row`'s opened `data` is the credential `expectedData` serializes. An external writer
+	 * can store the same credential with other formatting (Python `json.dumps()` spacing,
+	 * pretty-printing, key order); comparing bytes alone would refuse every CAS against such a row,
+	 * so a byte mismatch falls back to comparing the parsed JSON.
+	 */
+	#rowDataMatches(row: CredentialStateRow, expectedData: string): boolean {
+		if (row.data === expectedData) return true;
+		try {
+			return Bun.deepEquals(JSON.parse(row.data), JSON.parse(expectedData));
+		} catch {
+			return false;
+		}
+	}
+
 	tryUpdateAuthCredentialIfMatches(
 		id: number,
 		expectedData: string,
@@ -1902,7 +1917,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		const matched = this.#db
 			.transaction((): boolean => {
 				const row = this.#credentialState(id);
-				if (!row || row.disabled_cause !== null || row.data !== expectedData) return false;
+				if (!row || row.disabled_cause !== null || !this.#rowDataMatches(row, expectedData)) return false;
 				if (lease && !this.#holdsCredentialRefreshLeaseStmt.get(id, lease.owner, lease.nowMs)) return false;
 				const serialized = serializeCredential(row.provider, credential);
 				if (!serialized) return false;
@@ -1944,7 +1959,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		return this.#db
 			.transaction((): boolean => {
 				const row = this.#credentialState(id);
-				if (!row || row.disabled_cause !== null || row.data !== expectedData) return false;
+				if (!row || row.disabled_cause !== null || !this.#rowDataMatches(row, expectedData)) return false;
 				if (lease && !this.#holdsCredentialRefreshLeaseStmt.get(id, lease.owner, lease.nowMs)) return false;
 				return this.#deleteStmt.run(normalizeDisabledCause(disabledCause), id).changes > 0;
 			})
