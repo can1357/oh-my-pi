@@ -378,3 +378,35 @@ describe("unresolved index commits", () => {
 		await expectNothingCommitted(root, head, "tracked.txt");
 	});
 });
+
+describe.skipIf(process.platform === "win32")("post-checkout hook directory", () => {
+	async function worktree(root: string, name: string): Promise<{ path: string; head: string }> {
+		const wt = `${root}-${name}`;
+		await git(root, "worktree", "add", "-q", "-b", name, wt);
+		return { path: await fs.realpath(wt), head: await git(wt, "rev-parse", "HEAD") };
+	}
+
+	test("resolveHooksDir answers as git does, a relative core.hooksPath against the worktree", async () => {
+		const root = await repository();
+		const wt = await worktree(root, "relative");
+		const absolute = path.join(await fs.realpath(root), "elsewhere");
+		await git(root, "config", "core.hooksPath", absolute);
+		expect(await vcs.resolveHooksDir(wt.path)).toBe(absolute);
+		await git(root, "config", "core.hooksPath", ".husky/_");
+		expect(await vcs.resolveHooksDir(wt.path)).toBe(path.join(wt.path, ".husky", "_"));
+	});
+
+	test("runPostCheckoutHook runs the given directory instead of the configured one", async () => {
+		const root = await repository();
+		const wt = await worktree(root, "given");
+		await hook(root, "post-checkout", 'echo configured > "$PWD/ran"');
+		const given = tempDir("pi-natives-hooks-");
+		await Bun.write(path.join(given, "post-checkout"), '#!/bin/sh\necho given > "$PWD/ran"\n');
+		await fs.chmod(path.join(given, "post-checkout"), 0o755);
+
+		const result = await vcs.runPostCheckoutHook(wt.path, wt.head, given);
+
+		expect(result.exitCode).toBe(0);
+		expect((await Bun.file(path.join(wt.path, "ran")).text()).trim()).toBe("given");
+	});
+});

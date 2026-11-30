@@ -25,7 +25,7 @@ import { resetForTests as resetGithubCache } from "@oh-my-pi/pi-coding-agent/too
 import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { github } from "@oh-my-pi/pi-coding-agent/utils/github";
 import { withRepoLock } from "@oh-my-pi/pi-coding-agent/utils/repo-lock";
-import type { VcsGitRepo } from "@oh-my-pi/pi-natives";
+import { VcsGitRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { hashPath, normalizePathForComparison, removeWithRetries, spillFileName } from "@oh-my-pi/pi-utils";
 import { mockSchedulerWaitWithClock } from "../helpers/mock-scheduler-clock";
@@ -1214,41 +1214,59 @@ process.stdout.write(JSON.stringify(await github.run(process.cwd(), ["--version"
 			expect(textOf(again)).not.toContain("Warning:");
 		}, 30_000);
 
-		it("leaves the unfinished marker when the call is aborted before the hook starts", async () => {
+		it("leaves the unfinished marker when the call is aborted while the worktree is created", async () => {
 			await installGitDirHook(`echo ran >> "${hookLog}"`);
 			mockPr(310);
 			const abort = new AbortController();
-			const tool = ghTool(fixture.repoRoot);
-			const primaryRoot = vcs.requireGit(fixture.repoRoot).primaryRoot() ?? fixture.repoRoot;
-			// Hold the queue the hook runs in, so the call has created its worktree and waits for its turn.
-			const holding = Promise.withResolvers<void>();
-			const holder = withRepoLock(`post-checkout:${primaryRoot}`, () => holding.promise);
-			const pending = tool.execute("pr-checkout", { op: "pr_checkout", pr: "310" }, abort.signal);
-			const settled = pending.then(
-				() => undefined,
-				(error: unknown) => error,
-			);
-			try {
-				await waitUntil(async () => {
-					try {
-						return await Bun.file(hookMarkerOf(await expectedWorktreePath(fixture, 310))).exists();
-					} catch {
-						// The worktree is still being created.
-						return false;
-					}
-				}, "the worktree's marker");
+			const original = VcsGitRepo.prototype.worktreeAdd;
+			vi.spyOn(VcsGitRepo.prototype, "worktreeAdd").mockImplementation(function (this: VcsGitRepo, ...args) {
 				abort.abort();
-				expect(await settled).toMatchObject({ name: "AbortError" });
-			} finally {
-				holding.resolve();
-				await holder;
-			}
+				return original.apply(this, args);
+			});
+			await expect(
+				ghTool(fixture.repoRoot).execute("pr-checkout", { op: "pr_checkout", pr: "310" }, abort.signal),
+			).rejects.toMatchObject({ name: "AbortError" });
+			vi.restoreAllMocks();
 
 			expect(await readHookLines()).toEqual([]);
 			mockPr(310);
-			const again = await tool.execute("pr-checkout", { op: "pr_checkout", pr: "310" });
+			const again = await ghTool(fixture.repoRoot).execute("pr-checkout", { op: "pr_checkout", pr: "310" });
 			expect(again.details?.checkouts?.[0]?.reused).toBe(true);
 			expect(textOf(again)).toContain("Warning: post-checkout hook did not finish");
+		}, 30_000);
+
+		it("reports the worktree with a warning when the hook phase throws", async () => {
+			await installGitDirHook(`echo ran >> "${hookLog}"`);
+			mockPr(317);
+			vi.spyOn(VcsGitRepo.prototype, "resolveRef").mockRejectedValue(new Error("ref store unavailable"));
+			const result = await ghTool(fixture.repoRoot).execute("pr-checkout", { op: "pr_checkout", pr: "317" });
+			vi.restoreAllMocks();
+
+			expect(result.details?.checkouts?.[0]?.worktreePath).toBeDefined();
+			expect(textOf(result)).toContain("Warning: post-checkout hook could not run: ref store unavailable");
+			expect(await readHookLines()).toEqual([]);
+			mockPr(317);
+			const again = await ghTool(fixture.repoRoot).execute("pr-checkout", { op: "pr_checkout", pr: "317" });
+			expect(textOf(again)).toContain("Warning: post-checkout hook failed when this worktree was created");
+		}, 30_000);
+
+		it("skips the hook when GIT_CONFIG_GLOBAL makes core.hooksPath relative", async () => {
+			const branch = "feature/with-hook";
+			const oid = await pushPrBranchWithHook(branch);
+			const globalConfig = path.join(fixture.baseDir, "global.gitconfig");
+			await Bun.write(globalConfig, "[core]\n\thooksPath = .githooks\n");
+			const previous = process.env.GIT_CONFIG_GLOBAL;
+			process.env.GIT_CONFIG_GLOBAL = globalConfig;
+			try {
+				mockPr(318, branch, oid);
+				const result = await ghTool(fixture.repoRoot).execute("pr-checkout", { op: "pr_checkout", pr: "318" });
+				expect(textOf(result)).toContain(
+					"Warning: post-checkout hook skipped: core.hooksPath is relative or inside",
+				);
+			} finally {
+				process.env.GIT_CONFIG_GLOBAL = previous;
+			}
+			expect(await readHookLines()).toEqual([]);
 		}, 30_000);
 
 		it("skips the hook when an includeIf for the PR branch makes core.hooksPath relative in the worktree", async () => {
@@ -1265,19 +1283,18 @@ process.stdout.write(JSON.stringify(await github.run(process.cwd(), ["--version"
 			expect(textOf(result)).toContain("Warning: post-checkout hook skipped: core.hooksPath is relative or inside");
 		}, 30_000);
 
-		it("does not run the second hook of a call whose first hook made core.hooksPath relative", async () => {
-			await installGitDirHook(
-				`echo ran >> "${hookLog}"\nuntil git config core.hooksPath .husky; do sleep 0.05; done`,
-			);
+		it("decides from the configuration a hook left behind: the next checkout skips once a hook set a relative core.hooksPath", async () => {
+			// Concurrent checkouts in one call may resolve before or after the first hook's config write; either
+			// way git runs exactly the directory that was inspected. The sequential order is the deterministic one.
+			await installGitDirHook(`echo ran >> "${hookLog}"\ngit config core.hooksPath .husky`);
+			const tool = ghTool(fixture.repoRoot);
 			mockPr(313);
+			await tool.execute("pr-checkout", { op: "pr_checkout", pr: "313" });
 			mockPr(314);
-			const result = await ghTool(fixture.repoRoot).execute("pr-checkout", {
-				op: "pr_checkout",
-				pr: ["313", "314"],
-			});
+			const second = await tool.execute("pr-checkout", { op: "pr_checkout", pr: "314" });
 
-			expect(result.details?.checkouts).toHaveLength(2);
 			expect(await readHookLines()).toEqual(["ran"]);
+			expect(second.details?.checkouts?.[0]?.reused).toBe(false);
 		}, 30_000);
 
 		it("warns, without throwing, when the marker of a reused worktree does not parse", async () => {
