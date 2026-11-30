@@ -24,6 +24,8 @@
 - Anthropic sessions no longer rebuild the entire prompt cache when a tool-heavy turn follows a pause of more than about 4.5 minutes ([#20606](https://github.com/can1357/oh-my-pi/pull/20606) by [@Phantasma98](https://github.com/Phantasma98)).
 - Z.AI account ranking now handles usage reports with multiple quota meters or missing absolute credit values ([#9979](https://github.com/can1357/oh-my-pi/pull/9979) by [@aleister1102](https://github.com/aleister1102)).
 - Opening the credential store at startup no longer fails with `database is locked` while another process is writing to the agent database ([#17968](https://github.com/can1357/oh-my-pi/pull/17968) by [@sjawhar](https://github.com/sjawhar)).
+- Opening the credential store at startup no longer fails with `database is locked` when another process is writing to the agent database ([#17968](https://github.com/can1357/oh-my-pi/pull/17968) by [@sjawhar](https://github.com/sjawhar)).
+- A Devin rate limit for one model ("You have reached the rate limit for this model … switch to a different model") now blocks only that model on the login until its stated reset, instead of making every Devin model read as usage-depleted while the account still has quota ([#21057](https://github.com/can1357/oh-my-pi/pull/21057) by [@Xytronix](https://github.com/Xytronix)).
 
 ## [19.3.0] - 2026-11-28
 
