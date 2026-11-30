@@ -43,6 +43,7 @@
 
 ### Fixed
 
+- Key hints in the interface draw a theme's `symbols.overrides` for `key.*` keys, so a theme's Esc glyph now reaches the interrupt hint ([#20926](https://github.com/can1357/oh-my-pi/issues/20926)).
 - Restored syntax highlighting for single-file grep matches shown without a file header, and grep matches next to hidden context lines no longer take the colors of a comment or string those lines leave open ([#21090](https://github.com/can1357/oh-my-pi/pull/21090) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
 - In Tern on a phone, which shows no tray, All agents opens the agent hub again.
 - The model picker's chart places each model at the Int and speed of the row its point selects, so another provider's stale score no longer shows a higher Int than that row.
