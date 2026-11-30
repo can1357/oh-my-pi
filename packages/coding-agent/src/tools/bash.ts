@@ -111,6 +111,7 @@ import {
 	cfgBashAllowedEnvVars,
 	cfgBashAllowCompoundCommands,
 	cfgBashAutoBackgroundEnabled,
+	cfgBashAutoBackgroundSteerGraceMs,
 	cfgBashAutoBackgroundThresholdMs,
 	cfgBashDirenv,
 	cfgBashDirenvLoadTimeoutMs,
@@ -2232,6 +2233,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				autoBackgroundWaitMs,
 				signal,
 				ctx?.toolCall?.steeringSignal,
+				cfgBashAutoBackgroundSteerGraceMs.get(this.session.settings),
 			);
 			if (waitResult.kind === "completed") {
 				autoBgManager.releaseForegroundJob(job.jobId);

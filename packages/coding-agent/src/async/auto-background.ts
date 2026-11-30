@@ -28,18 +28,22 @@ export type JobWaitInterrupt = { kind: "running" } | { kind: "steer" } | { kind:
  * caller's abort signal, and the turn's steering signal. Returns the job's own
  * completion when it settles first; otherwise reports why the wait ended:
  * "running" = threshold elapsed (background it), "steer" = a queued message
- * arrived mid-wait, "aborted" = the caller cancelled.
+ * arrived mid-wait, "aborted" = the caller cancelled. With `steerGraceMs`, a
+ * steer ends the wait only if the job has not settled that long after it, so a
+ * command about to finish returns its result in this call instead of a later
+ * turn.
  */
 export async function raceJobSettlement<C>(
 	completion: Promise<C>,
 	thresholdMs: number,
 	signal?: AbortSignal,
 	steeringSignal?: AbortSignal,
+	steerGraceMs = 0,
 ): Promise<C | JobWaitInterrupt> {
 	if (signal?.aborted) {
 		return { kind: "aborted" };
 	}
-	if (steeringSignal?.aborted) {
+	if (steeringSignal?.aborted && steerGraceMs <= 0) {
 		return { kind: "steer" };
 	}
 
@@ -55,19 +59,25 @@ export async function raceJobSettlement<C>(
 	const { promise: abortedPromise, resolve: resolveAborted } = Promise.withResolvers<{ kind: "aborted" }>();
 	const onAbort = () => resolveAborted({ kind: "aborted" });
 	const { promise: steerPromise, resolve: resolveSteer } = Promise.withResolvers<{ kind: "steer" }>();
-	const onSteer = () => resolveSteer({ kind: "steer" });
+	let steerGraceTimer: NodeJS.Timeout | undefined;
+	const onSteer = () => {
+		if (steerGraceMs <= 0) resolveSteer({ kind: "steer" });
+		else steerGraceTimer ??= setTimeout(() => resolveSteer({ kind: "steer" }), steerGraceMs);
+	};
 	if (signal) {
 		signal.addEventListener("abort", onAbort, { once: true });
 		waiters.push(abortedPromise);
 	}
 	if (steeringSignal) {
-		steeringSignal.addEventListener("abort", onSteer, { once: true });
+		if (steeringSignal.aborted) onSteer();
+		else steeringSignal.addEventListener("abort", onSteer, { once: true });
 		waiters.push(steerPromise);
 	}
 	try {
 		return await Promise.race(waiters);
 	} finally {
 		clearTimeout(thresholdTimer);
+		clearTimeout(steerGraceTimer);
 		signal?.removeEventListener("abort", onAbort);
 		steeringSignal?.removeEventListener("abort", onSteer);
 	}

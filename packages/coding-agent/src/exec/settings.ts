@@ -338,3 +338,15 @@ export const cfgBashAutoBackgroundThresholdMs = register({
 	type: "number",
 	default: 60_000,
 });
+
+/**
+ * After a queued message arrives mid-wait, how long a foreground command may
+ * still finish and return in the same call before it is backgrounded. `0`
+ * backgrounds it at once.
+ */
+export const cfgBashAutoBackgroundSteerGraceMs = register({
+	id: "bash.autoBackground.steerGraceMs",
+	protocolDefault: ["rpc"],
+	type: "number",
+	default: 0,
+});

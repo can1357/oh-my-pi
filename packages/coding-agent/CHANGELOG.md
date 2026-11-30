@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the `bash.autoBackground.steerGraceMs` setting. When a message arrives while a foreground bash command runs, the command may finish within that many milliseconds and return its output in the same call; one still running after it is backgrounded as before. The default `0` keeps backgrounding at once.
+
 ## [19.4.0] - 2026-11-30
 
 ### Breaking Changes

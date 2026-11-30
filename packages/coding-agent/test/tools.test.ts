@@ -1260,7 +1260,7 @@ describe("Coding Agent Tools", () => {
 	});
 
 	describe("bash tool", () => {
-		function autoBackgroundBash(thresholdMs: number) {
+		function autoBackgroundBash(thresholdMs: number, settings: Record<string, unknown> = {}) {
 			const deliveries: Array<{ jobId: string; text: string }> = [];
 			const asyncJobManager = new AsyncJobManager({
 				onJobComplete: async (jobId, text) => {
@@ -1270,7 +1270,7 @@ describe("Coding Agent Tools", () => {
 			closers.push(() => asyncJobManager.dispose());
 			const tool = toolWith(
 				BashTool,
-				{ "bash.autoBackground.enabled": true, "bash.autoBackground.thresholdMs": thresholdMs },
+				{ "bash.autoBackground.enabled": true, "bash.autoBackground.thresholdMs": thresholdMs, ...settings },
 				{ getSessionId: () => "test-session", asyncJobManager },
 			);
 			return { tool, asyncJobManager, deliveries };
@@ -1422,6 +1422,51 @@ describe("Coding Agent Tools", () => {
 				},
 			);
 			// The steer backgrounds the command instead of killing it.
+			expect(result.details?.async?.state).toBe("running");
+			expect(getTextOutput(result)).toContain("(incoming message)");
+			const jobId = await settleBackgroundJob(asyncJobManager, result.details?.async?.jobId);
+			expect(asyncJobManager.getJob(jobId)?.status).toBe("completed");
+		});
+
+		function steeredCall(id: string, steeringSignal: AbortSignal) {
+			return {
+				...createTestToolContext([]),
+				toolCall: { batchId: "batch-1", index: 0, total: 1, toolCalls: [{ id, name: "bash" }], steeringSignal },
+			};
+		}
+
+		it("returns a command that finishes within the steer grace in the same call", async () => {
+			const { tool, asyncJobManager } = autoBackgroundBash(60_000, { "bash.autoBackground.steerGraceMs": 5_000 });
+			const steering = new AbortController();
+			// Real time: the command runs in a real shell, so the steer arrives on the real clock while it runs.
+			setTimeout(() => steering.abort(), 20);
+
+			const result = await tool.execute(
+				"steer-grace",
+				{ command: "printf 'start\\n'; sleep 0.3; printf 'done\\n'" },
+				undefined,
+				undefined,
+				steeredCall("steer-grace", steering.signal),
+			);
+			expect(steering.signal.aborted).toBe(true);
+			expect(result.details?.async).toBeUndefined();
+			expect(getTextOutput(result)).toContain("done");
+			expect(getTextOutput(result)).not.toContain("(incoming message)");
+			expect(asyncJobManager.getRunningJobs()).toEqual([]);
+		});
+
+		it("backgrounds a command still running when the steer grace ends", async () => {
+			const { tool, asyncJobManager } = autoBackgroundBash(60_000, { "bash.autoBackground.steerGraceMs": 100 });
+			const steering = new AbortController();
+			steering.abort();
+
+			const result = await tool.execute(
+				"steer-grace-ends",
+				{ command: "printf 'start\\n'; sleep 1; printf 'done\\n'" },
+				undefined,
+				undefined,
+				steeredCall("steer-grace-ends", steering.signal),
+			);
 			expect(result.details?.async?.state).toBe("running");
 			expect(getTextOutput(result)).toContain("(incoming message)");
 			const jobId = await settleBackgroundJob(asyncJobManager, result.details?.async?.jobId);
