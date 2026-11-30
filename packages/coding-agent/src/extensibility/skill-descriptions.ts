@@ -11,7 +11,6 @@ import {
 	isEexist,
 	logger,
 	postmortem,
-	prompt,
 	toError,
 	withFileLockSync,
 } from "@oh-my-pi/pi-utils";
@@ -27,7 +26,6 @@ import type { Settings } from "../config/settings";
 import { trackStep } from "../downloads/activity";
 import { CostCapError, type CostGateApi } from "../session/cost-gate";
 import { journalCompletion, type ModelUsageLedger } from "../session/model-usage-journal";
-import compressDescriptionPrompt from "../prompts/skills/compress-description.md" with { type: "text" };
 import { Semaphore } from "../task/parallel";
 import type { Skill } from "./skills";
 
@@ -175,16 +173,6 @@ export function createSkillDescriptionCompressor(
 				.join("");
 		},
 	};
-}
-
-function keyFor(skill: Pick<Skill, "name" | "description">): string {
-	return new Bun.CryptoHasher("sha256")
-		.update(compressDescriptionPrompt)
-		.update("\0")
-		.update(skill.name)
-		.update("\0")
-		.update(skill.description)
-		.digest("hex");
 }
 
 /** A deterministic, bounded routing hint while model compression is pending. */
@@ -538,58 +526,18 @@ export class RoutingHintCatalog {
 	}
 }
 
-/** Skill routing hints: one prompt/session snapshot over a {@link RoutingHintCatalog}. */
+/**
+ * Skill descriptions as the system prompt lists them: the authored text, whitespace collapsed to one
+ * line. Never cut and never model-condensed, so the trigger words a description carries reach the
+ * model (issue #15598).
+ */
 export class SkillDescriptionCatalog {
-	readonly #hints: RoutingHintCatalog;
-
-	constructor(options: RoutingHintCatalogOptions = {}) {
-		this.#hints = new RoutingHintCatalog(options);
-	}
-
-	/** Read the session's frozen prompt hints without starting new model work. */
 	snapshot(skills: readonly Skill[]): Array<Skill & { description: string }> {
-		return skills.map(skill => ({
-			...skill,
-			description: this.#hints.peek(keyFor(skill), previewSkillDescription(skill.description)),
-		}));
+		return this.render(skills);
 	}
 
 	render(skills: readonly Skill[]): Array<Skill & { description: string }> {
-		if (skills.length === 0) return [];
-		// Authored descriptions already within the preview budget need no model
-		// compression: use them verbatim so exclusions survive. Only truly
-		// short input qualifies — `previewSkillDescription` truncates longer
-		// text to fit, which must still schedule compression. `keyFor` runs
-		// only for long descriptions that may schedule compression.
-		const requests = skills.map((skill): RoutingHintRequest | undefined =>
-			skill.description.replace(/\s+/g, " ").trim().length <= MAX_PREVIEW_CHARS
-				? undefined
-				: {
-						key: keyFor(skill),
-						name: skill.name,
-						description: skill.description,
-						placeholder: previewSkillDescription(skill.description),
-						activity: "Optimizing skills",
-						render: () =>
-							prompt.render(compressDescriptionPrompt, { name: skill.name, description: skill.description }),
-					},
-		);
-		const hints = this.#hints.hints(requests.filter(request => request !== undefined));
-		let next = 0;
-		return skills.map((skill, index) => ({
-			...skill,
-			description: requests[index] ? hints[next++] : previewSkillDescription(skill.description),
-		}));
-	}
-
-	/** Start compression held by `deferCompression`; later renders schedule theirs immediately. */
-	startCompression(): void {
-		this.#hints.startCompression();
-	}
-
-	/** Await background writes already scheduled by this catalog (for shutdown or tests). */
-	waitForPending(): Promise<void> {
-		return this.#hints.waitForPending();
+		return skills.map(skill => ({ ...skill, description: skill.description.replace(/\s+/g, " ").trim() }));
 	}
 }
 
