@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.4.0] - 2026-11-30
+
 ### Added
 
 - Added the TSP `actions.swipe` prop. Dragging a node past the threshold toward a side that has an action throws the node off in that direction and sends that action.
