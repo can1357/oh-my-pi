@@ -853,13 +853,12 @@ export class InputTokenizer {
 			i = k + 1;
 		}
 		if (paste.bytes > this.#pasteByteLimit) {
-			// What the paste held open at the cap (a partial end marker or TSP head) starts the drop, so it can still complete.
+			// What the paste held open at the cap (a partial end marker or TSP head) is searched by the drop.
 			const open = paste.pending;
 			paste.pending = "";
 			this.#endPaste("");
 			this.#pasteDrop = true;
-			this.#dropTail = open;
-			this.#armPasteWatchdog();
+			this.#feedPasteDrop(open);
 			return;
 		}
 		if (grew) this.#armPasteWatchdog();
