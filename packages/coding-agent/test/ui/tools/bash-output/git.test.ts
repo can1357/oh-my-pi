@@ -264,6 +264,12 @@ test("a one-for-one replacement marks the words that differ, as the edit tool do
 	]);
 });
 
+test("word highlighting never rewrites the original patch text", () => {
+	const change = ["-return total;", "+return total + 1;"];
+	const rows = styled(["git", "diff"], ["--- a/x.ts", "+++ b/x.ts", "@@ -1 +1 @@", ...change]);
+	expect(rows.slice(3).map(row => (typeof row === "string" ? row : row.map(span => span.t).join("")))).toEqual(change);
+});
+
 test("hidden added rows establish lexical state across a removed column cut, but not an added cut", () => {
 	const lines = [
 		"--- a/x.ts",

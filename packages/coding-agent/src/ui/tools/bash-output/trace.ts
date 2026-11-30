@@ -109,7 +109,7 @@ export function tracedBashOutput(
 					columnCut &&
 					!atLineStart &&
 					text.startsWith(COLUMN_ELLIPSIS, offset) &&
-					(rowEnd === text.length || text.charCodeAt(rowEnd) === 10)
+					(rowEnd === text.length || text[rowEnd] === "\n" || text.startsWith("\r\n", rowEnd))
 				) {
 					offset = rowEnd;
 					visibleEnd = line + 1;
