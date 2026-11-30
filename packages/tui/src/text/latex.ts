@@ -11,6 +11,8 @@ import { parseMath } from "./latex/parse";
 export interface LatexOptions {
 	/** Colors as 24-bit SGR (default) or the nearest 256-color index. */
 	readonly trueColor?: boolean;
+	/** Emit SGR 3 for italic commands (`\emph`, `\textit`, `\textsl`); default true. */
+	readonly italics?: boolean;
 }
 
 /** LaTeX math (without `$` delimiters) as one styled line. */
