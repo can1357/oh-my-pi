@@ -4776,6 +4776,11 @@ export interface ShellRunResult {
   /** Whether the command timed out before completion. */
   timedOut: boolean
   /**
+   * The command ended through `exit` or `set -e`: the termination path,
+   * not a claim about what was left; a trailing `exit` sets it too.
+   */
+  exited: boolean
+  /**
    * When the minimizer rewrote the captured output, this carries the
    * original buffer + telemetry so the session layer can persist it as
    * a spill and splice the spill's URL into the minimized text shown to

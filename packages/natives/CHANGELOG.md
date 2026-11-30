@@ -7,6 +7,7 @@
 - Added `MessageCounter`, which counts an agent message's tokens directly from its JavaScript object, including tool-call arguments as their `JSON.stringify` text.
 - Added `EditStore.close()` to clear the store and ignore all subsequent writes ([#20981](https://github.com/can1357/oh-my-pi/pull/20981) by [@sjawhar](https://github.com/sjawhar)).
 - Commit creation now accepts `hookSession` to pass the three OMP session variables to Git hooks without allowing arbitrary environment overrides ([#20364](https://github.com/can1357/oh-my-pi/issues/20364), [#20367](https://github.com/can1357/oh-my-pi/pull/20367) by [@Eridanus117](https://github.com/Eridanus117)).
+- `ShellRunResult` now reports whether `exit` or `set -e` ended the command (`exited`), naming the termination path rather than claiming what was left, so the tool layer can mark the result ([#18879](https://github.com/can1357/oh-my-pi/issues/18879), [#21002](https://github.com/can1357/oh-my-pi/pull/21002) by [@Bensonluo](https://github.com/Bensonluo)).
 
 ### Fixed
 
