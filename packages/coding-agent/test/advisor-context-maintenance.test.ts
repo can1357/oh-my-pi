@@ -14,6 +14,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import {
 	cfgCompaction,
+	cfgCompactionEnabled,
 	cfgCompactionKeepRecentTokens,
 	cfgCompactionThresholdTokens,
 } from "@oh-my-pi/pi-coding-agent/session/context-settings";
@@ -846,6 +847,60 @@ describe("AgentSession advisor context maintenance", () => {
 		expect(secondPreparation?.previousPreserveData).toEqual(nativePreserveData);
 		// One stable rewrite point across compactions.
 		expect(summaryAt(0).historyRewriteAt).toBe(firstRewriteMarker);
+	});
+
+	describe("during a running review", () => {
+		// The first call reads and reports `cacheRead` context; the loop then continues.
+		function openReview(cacheRead: number) {
+			const advisorMock = createMockModel({
+				provider: "anthropic",
+				contextWindow: CONTEXT_WINDOW,
+				responses: [
+					{
+						content: [{ type: "toolCall", name: "read", arguments: { path: "missing.ts" } }],
+						usage: { input: 200, output: 150, cacheRead, totalTokens: cacheRead + 350 },
+					},
+					{ content: ["review finished"] },
+				],
+			});
+			const opened = openSession(advisorMock, { modelRoles: { advisor: "anthropic/claude-sonnet-4-5" } });
+			opened.advisor.setModel(advisorMock);
+			vi.spyOn(opened.modelRegistry, "getApiKey").mockResolvedValue("test-key");
+			vi.spyOn(opened.modelRegistry, "getAvailable").mockReturnValue([advisorMock]);
+			const small = usageAnchor(advisorMock, Date.now() - 1_000);
+			opened.advisor.state.messages.push(
+				{ role: "user", content: "earlier-review-delta", timestamp: Date.now() - 3_000 },
+				{ ...small, timestamp: Date.now() - 2_000, usage: { ...small.usage, cacheRead: 0, totalTokens: 350 } },
+				{ ...small, usage: { ...small.usage, cacheRead: 0, totalTokens: 350 } },
+			);
+			return { ...opened, advisorMock };
+		}
+
+		it("summarizes earlier reviews before the next call once the review crosses the threshold", async () => {
+			const { advisorMock, settings } = openReview(371_200);
+			cfgCompactionKeepRecentTokens.set(settings, 1);
+			mockCompactResult("mid-review summary");
+
+			await session.prompt("current update");
+
+			expect(advisorMock.calls).toHaveLength(2);
+			const next = JSON.stringify(advisorMock.calls[1].context.messages);
+			expect(next).toContain("mid-review summary");
+			expect(next).not.toContain("earlier-review-delta");
+			// The running review stays verbatim: its update and its read are still sent.
+			expect(next).toContain("current update");
+			expect(next).toContain("missing.ts");
+		});
+
+		it("stops the review at its window when compaction cannot shrink it", async () => {
+			const { advisorMock, settings } = openReview(CONTEXT_WINDOW);
+			cfgCompactionEnabled.set(settings, false);
+
+			await session.prompt("current update");
+
+			expect(advisorMock.calls).toHaveLength(1);
+			expect(session.getAdvisorStats().advisors[0]?.status).toBe("running");
+		});
 	});
 
 	it("ignores usage reported before the newest prune and anchors again on a later report", () => {
