@@ -3,7 +3,7 @@ import * as path from "node:path";
 import { Process, ProcessStatus } from "@oh-my-pi/pi-natives";
 import type { Subprocess } from "bun";
 import { getAgentDir, MAIN_CONFIG_FILENAMES } from "./dirs";
-import { $env, filterChildShellEnv, getLaunchProjectDir } from "./env";
+import { $env, filterChildShellEnv, getDotenvProjectDir } from "./env";
 import { isExecutable } from "./executable";
 import { $which, $whichAll } from "./which";
 
@@ -36,7 +36,7 @@ let capturedChildShellEnv: Record<string, string> | undefined;
 function buildSpawnEnv(shell: string): Record<string, string> {
 	const noCI = $env.PI_BASH_NO_CI || $env.CLAUDE_BASH_NO_CI;
 	return {
-		...(capturedChildShellEnv ?? filterChildShellEnv(Bun.env, getLaunchProjectDir())),
+		...(capturedChildShellEnv ?? filterChildShellEnv(Bun.env, getDotenvProjectDir())),
 		SHELL: shell,
 		GIT_EDITOR: "true",
 		GPG_TTY: "not a tty",
@@ -221,7 +221,7 @@ export function getShellConfig(customShellPath?: string, options: ShellConfigOpt
  * session-scoped variables; later writes reach child shells only at the next call.
  */
 export function refreshShellConfigCache(): void {
-	capturedChildShellEnv = filterChildShellEnv(Bun.env, getLaunchProjectDir());
+	capturedChildShellEnv = filterChildShellEnv(Bun.env, getDotenvProjectDir());
 	cachedDefaultShellConfig = null;
 	cachedCustomShellConfig = null;
 }

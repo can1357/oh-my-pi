@@ -57,7 +57,7 @@ export class StreamRedactor {
 		for (const entry of collectEnvSecrets()) {
 			if (entry.content.length >= MIN_PLAIN_SECRET_LENGTH) values.add(entry.content);
 		}
-		for (const value of getDotenvEnvValues(cwd)) {
+		for (const value of getDotenvEnvValues()) {
 			if (value.length >= MIN_PLAIN_SECRET_LENGTH) values.add(value);
 		}
 

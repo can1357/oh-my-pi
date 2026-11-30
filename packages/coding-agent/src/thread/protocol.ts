@@ -24,6 +24,8 @@ export interface SubagentWorkerInit {
 	readonly replyPort: MessagePort;
 	/** Backing store of the sync reply counter. */
 	readonly counter: SharedArrayBuffer;
+	/** Project whose dotenv values child shells filter out; the worker re-evaluates its own env module in the moved project. */
+	readonly dotenvProjectDir: string;
 }
 
 /** Raw message a worker posts once its link is listening. */

@@ -21,6 +21,7 @@ import "./worker-log-install";
 import { MessagePort, parentPort } from "node:worker_threads";
 import { installGlobalProxyFetch } from "@oh-my-pi/pi-ai/utils/proxy";
 import { logger } from "@oh-my-pi/pi-utils";
+import { setDotenvProjectDir } from "@oh-my-pi/pi-utils/env";
 import { consumeWorkerInbox } from "@oh-my-pi/pi-utils/worker-host";
 import { captureCpuProfile } from "../debug/profiler";
 import { isThreadId, setCurrentThreadId } from "./identity";
@@ -41,7 +42,8 @@ function isInit(value: unknown): value is SubagentWorkerInit {
 		Reflect.get(value, "type") === "subagent-worker-init" &&
 		isThreadId(Reflect.get(value, "threadId")) &&
 		Reflect.get(value, "replyPort") instanceof MessagePort &&
-		Reflect.get(value, "counter") instanceof SharedArrayBuffer
+		Reflect.get(value, "counter") instanceof SharedArrayBuffer &&
+		typeof Reflect.get(value, "dotenvProjectDir") === "string"
 	);
 }
 
@@ -65,6 +67,7 @@ let started = false;
 
 function start(init: SubagentWorkerInit): void {
 	setCurrentThreadId(init.threadId);
+	setDotenvProjectDir(init.dotenvProjectDir);
 	const link: WorkerThreadLink = new RpcLink(
 		{
 			send: frame => port.postMessage(frame),
