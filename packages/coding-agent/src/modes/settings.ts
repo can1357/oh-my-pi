@@ -353,7 +353,7 @@ export const cfgImagesAutoResize = register({
 		group: "Images",
 		label: "Auto-Resize Images",
 		description:
-			"Resize large images to 1568px max for model compatibility. When off, images sent to the model keep their original size, including attachments, @file mentions, and images from extensions or custom messages.",
+			"Resize large images to 1568px max for model compatibility, except images that extension context hooks add, which are not resized. When off, images sent to the model keep their original size.",
 	},
 });
 
