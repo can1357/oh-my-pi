@@ -211,6 +211,22 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 		expect(session.agent.state.messages.at(-1)).toMatchObject({ content: [{ text: "done after restore" }] });
 	});
 
+	it("names subagents going on as background jobs instead of running their cut-off spawning call again", async () => {
+		const executed: string[] = [];
+		const { session, mock } = open(
+			transcript(user("fan out"), call("call_1", "probe", { value: "spawn" })),
+			[probeTool(v => executed.push(v))],
+			[reply("waiting on Cut")],
+		);
+		await expect(session.restoreInterruptedTurn({ call_1: ["Cut"], call_old: ["Stale"] })).resolves.toBe(true);
+		await session.waitForIdle();
+		expect(executed).toEqual([]);
+		expect(mock.calls.length).toBe(1);
+		const sent = JSON.stringify(mock.calls[0]!.context.messages);
+		expect(sent).toContain("`Cut`");
+		expect(sent).not.toContain("Stale");
+	});
+
 	it("reports an unfinished background bash job, its label bounded, with unknown outcome to wait and proc without preempting tool replay", async () => {
 		const { manager, toolSession, replayedText, session, mock } = openWait(largeHeredoc, [reply("done")]);
 		await restoreAndSettle(session);

@@ -130,19 +130,17 @@ crates/natives/       # Rust source (workspace member)
   Cargo.toml             # Rust dependencies
 native/                  # Core loader files and local/CI native build outputs
   index.js               # Public native export surface
-  loader-state.js        # Platform, ISA variant, and addon resolution
+  loader-state.js        # Platform and addon resolution
   embedded-addon.js      # Null embed stub; binary builds replace it in memory
-  pi_natives.<platform>-<arch>-modern.node   # x64 modern ISA (local/CI artifact)
-  pi_natives.<platform>-<arch>-baseline.node # x64 baseline ISA (local/CI artifact)
-  pi_natives.<platform>-<arch>.node          # non-x64 build artifact
+  pi_natives.<platform>-<arch>.node          # Addon build output (local/CI artifact)
 npm/<platform>-<arch>/   # Generated at publish time, not committed
   package.json           # @oh-my-pi/pi-natives-<platform>-<arch>
-  *.node                 # Only that platform's addon binary or x64 ISA variants
+  *.node                 # Only that platform's addon binary
 ```
 
 The published core package contains only the JS loader, declarations, README,
 and `package.json`. Release publishing generates one leaf package per supported
 `os`/`cpu` pair and injects those leaves into the core manifest as pinned
 `optionalDependencies`, so package managers install only the host platform's
-native addon. x64 leaves include every built ISA variant, and the loader keeps
-choosing between `baseline` and `modern` at runtime.
+native addon. x64 addons are built for the x86-64-v2 floor; hot
+paths pick AVX2 and newer extensions at runtime through CPU-feature detection.

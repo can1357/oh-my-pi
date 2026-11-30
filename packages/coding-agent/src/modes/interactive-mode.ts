@@ -6171,7 +6171,9 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	/**
-	 * Tear down like {@link shutdown}, then relaunch with the original argv, restoring this session when on disk.
+	 * Tear down as a process exit, then relaunch with the original argv, restoring this session when on disk.
+	 * The teardown cuts running turns off (main and subagents) instead of stopping them, so the relaunch goes on
+	 * with them through `--restore` exactly as after a crash.
 	 * POSIX replaces the process image (`execvp`); Windows or a failed exec spawns and forwards the exit code.
 	 */
 	async restart(): Promise<void> {
@@ -6190,7 +6192,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (this.#isShuttingDown) return;
 		this.#beginClose();
 		try {
-			await this.#teardown();
+			await this.#teardown({ reason: postmortem.Reason.EXIT });
 		} catch (error) {
 			this.#handleTeardownError("restart", error);
 			return;
@@ -6249,8 +6251,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#closeAttempt = undefined;
 	}
 
-	/** Shared `shutdown()`/`restart()` teardown: dispose the session and hand the terminal back. */
-	async #teardown(options?: { clearResume?: boolean }): Promise<void> {
+	/**
+	 * Shared `shutdown()`/`restart()` teardown: dispose the session and hand the terminal back.
+	 * `reason` is the dispose reason; absent, running turns are stopped as by a quit.
+	 */
+	async #teardown(options?: { clearResume?: boolean; reason?: postmortem.Reason }): Promise<void> {
 		// A loop condition or auto-submit must not fire into a disposing session.
 		this.#abortLoopCondition();
 		this.#cancelLoopAutoSubmit();
@@ -6270,8 +6275,12 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#focusController.dispose();
 
 			// The memoized teardown shared with signals (registered in `init()`; before that, dispose directly).
-			if (this.#signalTeardown) await this.#signalTeardown();
-			else await this.session.dispose({ mnemopiConsolidateTimeoutMs: SHUTDOWN_CONSOLIDATE_BUDGET_MS });
+			if (this.#signalTeardown) await this.#signalTeardown(options?.reason);
+			else
+				await this.session.dispose({
+					mnemopiConsolidateTimeoutMs: SHUTDOWN_CONSOLIDATE_BUDGET_MS,
+					reason: options?.reason,
+				});
 		} finally {
 			clearTimeout(stillClosingTimer);
 		}
@@ -6430,6 +6439,11 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** The terminal's busy indicator (OSC 9;4; the driver keeps it alive where terminals drop it). */
 	setTerminalProgress(busy: boolean): void {
 		this.shell.host?.driver.setProgress(busy);
+	}
+
+	/** Whether a dialog holds the composer's place ({@link showEditorAreaDialog}). */
+	editorAreaDialogOpen(): boolean {
+		return this.#editorAreaDialog !== undefined;
 	}
 
 	/** Show `factory` in the composer's place, as the shell's home focus while open (#3349). */

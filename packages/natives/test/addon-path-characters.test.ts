@@ -9,20 +9,15 @@ import { existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { detectHostAvx2Support, resolveLocalHostAddon } from "../../../scripts/host-detect";
+import { resolveLocalHostAddon } from "../../../scripts/host-detect";
 import { stampNativeVersion } from "../../../scripts/stamp-native-version";
 import packageJson from "../package.json" with { type: "json" };
 import { spawnText } from "./helpers/tnatives1";
 
 const packageDir = path.join(import.meta.dir, "..");
-const hostAddonFilename = resolveLocalHostAddon({
-	platform: process.platform,
-	arch: process.arch,
-	avx2: detectHostAvx2Support(),
-}).filename;
+const hostAddonFilename = resolveLocalHostAddon({ platform: process.platform, arch: process.arch }).filename;
 const hostAddon = path.join(packageDir, "native", hostAddonFilename);
 const hasHostAddon = existsSync(hostAddon);
-const variant = /-(modern|baseline)\.node$/.exec(hostAddonFilename)?.[1];
 /** Windows file names cannot hold `?`. */
 const QUESTION = process.platform === "win32" ? "" : "?";
 
@@ -62,7 +57,7 @@ try {
 	if (PROBE_REQUIRE) result = describe(createRequire(import.meta.url)(PROBE_REQUIRE));
 	else if (PROBE_OPEN) result = describe(loader.openNativeAddon(PROBE_OPEN));
 	else if (PROBE_EXTRACT) {
-		const [written] = loader.extractEmbeddedAddons(JSON.parse(PROBE_EXTRACT));
+		const written = loader.extractEmbeddedAddon(JSON.parse(PROBE_EXTRACT));
 		result = { ...describe(loader.openNativeAddon(written)), path: written };
 	} else {
 		const bindings = loader.loadNative();
@@ -110,11 +105,9 @@ afterAll(async () => {
 
 async function probe(env: Record<string, string>): Promise<ProbeResult> {
 	const childEnv: Record<string, string | undefined> = { ...process.env, PI_COMPILED: "1", ...env };
-	for (const key of ["PI_NATIVES_DIR", "XDG_DATA_HOME", "__PI_NATIVE_VARIANT_CACHE"]) {
+	for (const key of ["PI_NATIVES_DIR", "XDG_DATA_HOME"]) {
 		if (!(key in env)) delete childEnv[key];
 	}
-	if (variant) childEnv.PI_NATIVE_VARIANT = variant;
-	else delete childEnv.PI_NATIVE_VARIANT;
 	const { stdout, stderr, exitCode } = await spawnText([process.execPath, path.join(loaderDir, "probe.ts")], {
 		cwd: loaderDir,
 		env: childEnv,
@@ -151,17 +144,11 @@ describe.skipIf(!hasHostAddon)("the addon loads from a directory whose path hold
 			await fs.mkdir(versionedDir, { recursive: true });
 			const bytes = await Bun.file(addon).bytes();
 			const hash = Bun.hash.xxHash64(bytes).toString(16);
-			const file = {
-				variant: variant ?? "default",
-				filename: hostAddonFilename,
-				size: bytes.length,
-				hash,
-				zstdPath: frame,
-			};
+			const file = { filename: hostAddonFilename, size: bytes.length, hash, zstdPath: frame };
 			try {
 				const result = await probe({
 					HOME: home,
-					PROBE_EXTRACT: JSON.stringify({ files: [file], targetDir: versionedDir }),
+					PROBE_EXTRACT: JSON.stringify({ file, targetDir: versionedDir }),
 				});
 				expect(result).toMatchObject({
 					ok: true,
