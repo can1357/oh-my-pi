@@ -471,11 +471,11 @@ describe("FileSessionStorage.writeTextSync", () => {
 
 	it("rejects a stale expectedSize before staging on the atomic path", async () => {
 		storage.writeTextSync(sessionPath, "original\n");
-		const write = fsp.writeFile;
+		const write = fs.promises.writeFile;
 		let staged = 0;
-		vi.spyOn(fsp, "writeFile").mockImplementation((file, content, options) => {
+		vi.spyOn(fs.promises, "writeFile").mockImplementation((file, content, options) => {
 			if (typeof file === "string" && path.dirname(file) === tempDir && file.endsWith(".tmp")) staged++;
-			return write.call(fsp, file, content, options);
+			return write.call(fs.promises, file, content, options);
 		});
 		await expect(storage.writeTextAtomic(sessionPath, "replacement\n", { expectedSize: 1 })).rejects.toBeInstanceOf(
 			SessionWriteConflictError,
@@ -488,11 +488,11 @@ describe("FileSessionStorage.writeTextSync", () => {
 
 	it("skips staging when the commit guard is already superseded", async () => {
 		storage.writeTextSync(sessionPath, "original\n");
-		const write = fsp.writeFile;
+		const write = fs.promises.writeFile;
 		let staged = 0;
-		vi.spyOn(fsp, "writeFile").mockImplementation((file, content, options) => {
+		vi.spyOn(fs.promises, "writeFile").mockImplementation((file, content, options) => {
 			if (typeof file === "string" && path.dirname(file) === tempDir && file.endsWith(".tmp")) staged++;
-			return write.call(fsp, file, content, options);
+			return write.call(fs.promises, file, content, options);
 		});
 		await storage.writeTextAtomic(sessionPath, "replacement\n", { commitGuard: () => false });
 		vi.restoreAllMocks();
