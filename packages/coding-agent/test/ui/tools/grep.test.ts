@@ -52,12 +52,14 @@ it("admits a match after long leading context in an oversized expanded file", ()
 		expanded: true,
 		result: { content: [], details: { displayContent, matchCount: 3, fileCount: 2 } },
 	});
+	expect(text).toContain("31│context");
+	expect(text).not.toContain("30│context");
 	expect(text).toContain("first hit");
 	expect(text).not.toContain("second hit");
 	expect(text).toContain("2 more matches");
 });
 
-it("counts omitted context and later file headers when the only match is visible", () => {
+it("counts omitted context lines but not file headers when the only match is visible", () => {
 	const leading = Array.from({ length: 32 }, (_, i) => ` ${i + 1}│context`);
 	const displayContent = ["# file.ts", ...leading, "*33│sole hit", "# b.ts", " 1│more context"].join("\n");
 	const text = toolText({
@@ -67,7 +69,7 @@ it("counts omitted context and later file headers when the only match is visible
 		result: { content: [], details: { displayContent, matchCount: 1, fileCount: 2 } },
 	});
 	expect(text).toContain("sole hit");
-	expect(text).toContain("13 more lines");
+	expect(text).toContain("12 more lines");
 });
 
 describe("parseGrepOutput", () => {
