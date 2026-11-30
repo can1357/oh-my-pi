@@ -147,11 +147,29 @@ function highlightCache(theme: HighlightingTheme): LRUCache<string, readonly str
 /** `code` highlighted for a terminal: one styled string per line (plain lines for unknown languages). */
 export function highlightCode(code: string, lang: string | undefined, theme: Theme): string[] {
 	if (lang === undefined || lang === "" || !nativeSupports(lang)) return code.split("\n");
+	return cachedRows(theme, `${lang}\0${code}`, () => highlightSpans(code, lang).map(line => renderSpans(line, theme)));
+}
+
+/**
+ * Separate snippets of one file (grep's match runs) highlighted for a terminal:
+ * each run lexes on its own, so a string or comment left open never bleeds into
+ * the next, and all of them share one cache entry. The rows of every run, in order.
+ */
+export function highlightCodeRuns(runs: readonly string[], lang: string | undefined, theme: Theme): string[] {
+	if (lang === undefined || lang === "" || !nativeSupports(lang)) return runs.flatMap(run => run.split("\n"));
+	// A leading NUL keeps these apart from `highlightCode`'s `lang\0code` keys; length-prefixed runs keep run lists apart.
+	let key = `\0runs\0${lang}`;
+	for (const run of runs) key += `\0${run.length}:${run}`;
+	return cachedRows(theme, key, () =>
+		runs.flatMap(run => highlightSpans(run, lang).map(line => renderSpans(line, theme))),
+	);
+}
+
+function cachedRows(theme: Theme, key: string, render: () => string[]): string[] {
 	const cache = highlightCache(theme);
-	const key = `${lang}\0${code}`;
 	let rows = cache.get(key);
 	if (!rows) {
-		rows = highlightSpans(code, lang).map(line => renderSpans(line, theme));
+		rows = render();
 		cache.set(key, rows);
 	}
 	// A fresh array: callers append to it.
