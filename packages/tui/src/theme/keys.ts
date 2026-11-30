@@ -105,9 +105,7 @@ export function formatKey(key: string, style: KeyStyle): string {
 		if (!modifiers.includes(modifier)) continue;
 		const modifierLabel = glyph(style, modifierSymbol(modifier, mac)) ?? modifier;
 		if (modifierLabel === "") continue;
-		out += LETTERS.test(modifierLabel)
-			? `${modifierLabel}+`
-			: modifierLabel + (glyph(style, "key.joiner") ?? "");
+		out += LETTERS.test(modifierLabel) ? `${modifierLabel}+` : modifierLabel + (glyph(style, "key.joiner") ?? "");
 	}
 	return out + label;
 }
