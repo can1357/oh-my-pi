@@ -20,12 +20,12 @@ import { formatShortSha, pushLine } from "./gh-format";
 import {
 	isRateLimitedGhError,
 	parseTimestampMs,
+	PollFailureBackoff,
 	resolveTailLimit,
 	RUN_WATCH_FAST_WINDOW_MS,
 	RUN_WATCH_GRACE_DEFAULT,
 	RUN_WATCH_INTERVAL_DEFAULT,
 	RUN_WATCH_INTERVAL_SLOW,
-	RUN_WATCH_MAX_POLL_FAILURES,
 	RUN_WATCH_NO_RUNS_GIVE_UP_MS,
 	tailLogLines,
 } from "./gh-run-watch";
@@ -539,13 +539,7 @@ export async function executePipelineWatch(
 		return scheduler.wait((fast ? RUN_WATCH_INTERVAL_DEFAULT : RUN_WATCH_INTERVAL_SLOW) * 1000, { signal });
 	};
 
-	let consecutivePollFailures = 0;
-	const handlePollError = async (err: unknown): Promise<void> => {
-		if (signal?.aborted) throw err;
-		consecutivePollFailures += 1;
-		if (!isRateLimitedGhError(err) || consecutivePollFailures > RUN_WATCH_MAX_POLL_FAILURES) throw err;
-		await scheduler.wait(RUN_WATCH_INTERVAL_SLOW * 1000, { signal });
-	};
+	const pollFailures = new PollFailureBackoff(signal);
 
 	let pollCount = 0;
 	const emit = (snapshot: PipelineSnapshot | undefined, pipelineId?: number, note?: string): void => {
@@ -562,10 +556,10 @@ export async function executePipelineWatch(
 	const poll = async <T>(step: () => Promise<T>): Promise<{ value: T } | undefined> => {
 		try {
 			const value = await step();
-			consecutivePollFailures = 0;
+			pollFailures.reset();
 			return { value };
 		} catch (err) {
-			await handlePollError(err);
+			await pollFailures.handle(err);
 			return undefined;
 		}
 	};
@@ -626,7 +620,7 @@ export async function executePipelineWatch(
 			} catch (err) {
 				if (signal?.aborted) throw err;
 				if (isRateLimitedGhError(err)) {
-					await handlePollError(err);
+					await pollFailures.handle(err);
 					continue;
 				}
 			}

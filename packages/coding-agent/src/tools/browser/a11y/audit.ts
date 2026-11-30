@@ -212,14 +212,18 @@ export async function runA11yAudit(page: Page, options: BrowserA11yOptions = {})
 		const evaluated = await frame.evaluate(evaluatePartial as never, { ...request, selector, frameContext });
 		const { partial, frameContexts } = evaluated as { partial: AxePartial; frameContexts: unknown[] };
 		partials.push(partial);
+		if (!partial.frames.length) return;
+		// Resolve all sibling selectors against the parent before a child's audit can change the page.
+		const children: Array<{ frame: Frame | null; context: unknown }> = [];
 		for (let index = 0; index < partial.frames.length; index += 1) {
 			const childContext = frameContexts[index];
 			const child =
 				childContext === undefined
 					? null
 					: await resolveChildFrame(frame, partial.frames[index]!.selector).catch(() => null);
-			await visit(child, undefined, childContext);
+			children.push({ frame: child, context: childContext });
 		}
+		for (const child of children) await visit(child.frame, undefined, child.context);
 	};
 	await visit(page.mainFrame(), request.selector);
 	const raw = await page.evaluate(evaluateFinish as never, partials, request);

@@ -58,6 +58,26 @@ describe("renderDiff", () => {
 		const [plain] = renderDiff(" 1|const x = 1;", { theme, path: "a.unknownext" });
 		expect(plain).toBe(theme.fg("toolDiffContext", "   1│const x = 1;"));
 	});
+
+	it("lexes each context run on its own, keeping rows aligned across runs", () => {
+		const rows = renderDiff(" 1|/* open\n 2|const a = 1;\n-3|x\n+3|y\n 4|const b = 2;\n…\n 9|let c;", {
+			theme,
+			path: "a.ts",
+		});
+		expect(strip(rows)).toEqual([
+			"   1│/* open",
+			"   2│const a = 1;",
+			"  -3│x",
+			"   +│y",
+			"   4│const b = 2;",
+			"…",
+			"   9│let c;",
+		]);
+		// Run 1 is all comment; the comment does not reach run 2 or 3.
+		expect(rows[1]).toContain(theme.fg("syntaxComment", "const a = 1;"));
+		expect(rows[4]).toContain(theme.fg("syntaxKeyword", "const"));
+		expect(rows[6]).toContain(theme.fg("syntaxKeyword", "let"));
+	});
 });
 
 describe("wrapDiffRow", () => {

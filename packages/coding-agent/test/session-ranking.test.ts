@@ -82,6 +82,51 @@ describe("slotted session headers", () => {
 	});
 });
 
+// #16502: a session started with `/skill:<name>` previewed its second prompt or "(no messages)".
+describe("skill-started session previews", () => {
+	const skillPrompt = (attribution: string, args: string | undefined, content = "Internal skill instructions") => ({
+		type: "custom_message",
+		customType: "skill-prompt",
+		attribution,
+		content,
+		details: { name: "model-selection", args, path: "/skills/model-selection" },
+	});
+	const header = { type: "session", id: "skill", cwd: "/repo", timestamp: updatedAt };
+
+	it.each([
+		["a user-invoked skill", skillPrompt("user", "compare haiku"), "/skill:model-selection compare haiku"],
+		["not an agent-injected skill", skillPrompt("agent", "not user input"), "second prompt"],
+	])("previews %s, never its expanded body", async (_label, entry, expected) => {
+		const storage = new MemorySessionStorage();
+		storage.writeTextSync(
+			"/sessions/skill/skill.jsonl",
+			jsonl(
+				header,
+				entry,
+				{ type: "message", message: { role: "assistant", content: "Done" } },
+				{ type: "message", message: { role: "user", content: "second prompt" } },
+			),
+		);
+		const [session] = await listSessions("/sessions/skill", storage);
+		expect(session?.firstMessage).toBe(expected);
+		expect(session?.allMessagesText).not.toContain("Internal skill instructions");
+	});
+
+	it("previews a skill whose expanded body runs past the scanned prefix", async () => {
+		const storage = new MemorySessionStorage();
+		storage.writeTextSync(
+			"/sessions/long-skill/skill.jsonl",
+			jsonl(header, skillPrompt("user", undefined, "Expanded skill body ".repeat(400)), {
+				type: "message",
+				message: { role: "assistant", content: "Done" },
+			}),
+		);
+		const sessions = await listSessions("/sessions/long-skill", storage);
+		expect(sessions[0]?.firstMessage).toBe("/skill:model-selection");
+		expect(ids(rankSessionSearchMatches(sessions, "/skill:model-selection"))).toEqual(["skill"]);
+	});
+});
+
 describe("rankSessionSearchMatches", () => {
 	const day = (date: number, hour = 0): Date => new Date(Date.UTC(2024, 0, date, hour));
 

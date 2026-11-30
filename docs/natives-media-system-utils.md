@@ -141,9 +141,11 @@ There is no current `packages/natives` TS wrapper that emits OSC52, handles Term
 
 - `countTokens(input, encoding?)` accepts a single string or an array of strings.
 - Arrays return one aggregate token count. Batches of at least 16 strings use Rayon when the global pool is available; smaller batches count serially.
-- Default encoding is `O200kBase`. Other exports are `Cl100kBase`, `ClaudeV3`, `ClaudeV47`, `ClaudeV5`, `ClaudeV5Sonnet`, `Qwen3`, `DeepSeekV3`, `KimiK2`, `Glm5`, and `Jev`.
+- Default encoding is `O200kBase`. Other exports are `Cl100kBase`, `ClaudeV3`, `ClaudeV47`, `ClaudeV5`, `ClaudeV5Sonnet`, `Qwen3`, `DeepSeekV3`, `KimiK2`, `Glm5`, `Qwen2`, `MiniMax`, `Llama4`, and `Jev`.
 - `tokens.rs` dispatches to the embedded `utok` tokenizer using JS UTF-16 input directly. Vocabularies are decoded on first use and reused.
 - Counts measure content, not wire-protocol framing. BPE encodings use ordinary encoding without special-token handling; Claude counts exclude fixed per-message frames.
+
+To add a counter for a model without a published tokenizer, see [How to implement token counting for foreign models](./token-counting-for-foreign-models.md).
 
 ### DeviceCheck
 
