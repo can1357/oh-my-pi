@@ -30,6 +30,22 @@ const CN_RESET_AT_PATTERN = /将在\s*([0-9]{4}-[0-9]{2}-[0-9]{2}\s+[0-9]{2}:[0-
 const RESET_AT_PATTERNS: readonly RegExp[] = [WILL_RESET_AT_PATTERN, CN_RESET_AT_PATTERN];
 // "retry-after-ms=98497000" / "retry-after-ms: 7200000" / "retry-after-ms = 7200000"
 const RETRY_AFTER_MS_BODY_PATTERN = /\bretry-after-ms\s*[:=]\s*([0-9]+)\b/i;
+// "retry-after: <value>", "retry-after=<value>", or JSON `"retry-after": "<value>"`
+const RETRY_AFTER_BODY_LABEL_PATTERN = /\bretry-after['"]?[ \t]*[:=][ \t]*['"]?/gi;
+// RFC 9110 §5.6.7 HTTP-date formats: IMF-fixdate, obsolete RFC 850, and asctime.
+const IMF_FIXDATE_PATTERN =
+	/^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun),[ \t]+\d{1,2}[ \t]+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[ \t]+\d{4}[ \t]+\d{2}:\d{2}:\d{2}[ \t]+(?:GMT|UTC|[+-]\d{4})\b/i;
+const RFC850_DATE_PATTERN =
+	/^(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday),[ \t]+\d{1,2}-(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-\d{2,4}[ \t]+\d{2}:\d{2}:\d{2}[ \t]+(?:GMT|UTC)\b/i;
+const ASCTIME_DATE_PATTERN =
+	/^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[ \t]+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[ \t]+\d{1,2}[ \t]+\d{2}:\d{2}:\d{2}[ \t]+\d{4}\b/i;
+const ASCTIME_FULL_PATTERN =
+	/^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[ \t]+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[ \t]+\d{1,2}[ \t]+\d{2}:\d{2}:\d{2}[ \t]+\d{4}$/i;
+// ISO-8601 timestamp (date-only, or date + time with `T`/space and optional offset).
+const ISO_RETRY_DATE_PATTERN =
+	/^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?(?=$|[\s,;"')\]}]|\.(?:\s|$))/i;
+// Plain delay-seconds value (integer or decimal, optionally negative for elapsed clamping).
+const RETRY_AFTER_SECONDS_PATTERN = /^-?(?:\d+(?:\.\d+)?|\.\d+)(?=$|[\s,;"')\]}]|\.(?:\s|$))/;
 
 // A timezone-naive `reset at` stamp (no `Z`/offset) is the provider's
 // wall clock in an unknown zone: it cannot be converted to a delay without
@@ -87,7 +103,7 @@ export function extractRetryHint(
 		if (retryAfter) {
 			const seconds = Number(retryAfter);
 			if (Number.isFinite(seconds)) return Math.max(0, seconds * 1000);
-			const parsedDate = Date.parse(retryAfter);
+			const parsedDate = parseHttpDateMs(retryAfter);
 			if (!Number.isNaN(parsedDate)) return Math.max(0, parsedDate - Date.now());
 		}
 		const rateLimitResetMs = headers.get("x-ratelimit-reset-ms");
@@ -226,21 +242,17 @@ export function extractRetryHint(
 	}
 
 	// Legacy text forms (also honored by older local parsers): a plain
-	// `retry-after` delta in seconds or as an HTTP date, and
+	// `retry-after` delta in seconds or as an HTTP/ISO date, and
 	// `x-ratelimit-reset[-ms]` counters. They compete in the same maximum —
 	// a longer legacy hint must not lose to a shorter reset phrase. Their
 	// non-positive readings (explicit zero, elapsed epoch/date) are the
 	// clamped retry-now signals above.
-	const retryAfterMatch = /retry-after\s*[:=]\s*([^\s,;]+)/i.exec(body);
-	if (retryAfterMatch) {
-		const value = retryAfterMatch[1]!;
-		const seconds = Number(value);
-		if (Number.isFinite(seconds)) {
-			considerClamped(seconds * 1000);
-		} else {
-			const dateMs = Date.parse(value);
-			if (!Number.isNaN(dateMs)) considerClamped(dateMs - Date.now());
-		}
+	for (const match of body.matchAll(RETRY_AFTER_BODY_LABEL_PATTERN)) {
+		const rest = body.slice(match.index + match[0].length);
+		const parsed = parseRetryAfterBodyValue(rest, options);
+		if (!parsed) continue;
+		if (parsed.naive) considerNaive(parsed.delayMs);
+		else considerClamped(parsed.delayMs);
 	}
 
 	const resetMsMatch = /x-ratelimit-reset-ms\s*[:=]\s*(\d+)/i.exec(body);
@@ -261,6 +273,48 @@ export function extractRetryHint(
 	// Elapsed naive stamps were ignored before this change and stay ignored:
 	// only an explicit zero/expired relative signal is authoritative retry-now.
 	return longestMs ?? longestNaiveMs ?? (retryNow ? 0 : undefined);
+}
+
+function parseHttpDateMs(value: string): number {
+	const trimmed = value.trim();
+	// RFC 9110 §5.6.7: obsolete asctime dates omit the zone and always mean GMT.
+	return ASCTIME_FULL_PATTERN.test(trimmed) ? Date.parse(`${trimmed} GMT`) : Date.parse(trimmed);
+}
+
+function parseRetryAfterBodyValue(
+	rest: string,
+	options?: RetryHintOptions,
+): { delayMs: number; naive: boolean } | undefined {
+	const httpDate = IMF_FIXDATE_PATTERN.exec(rest) ?? RFC850_DATE_PATTERN.exec(rest);
+	if (httpDate) {
+		const dateMs = Date.parse(httpDate[0]);
+		return Number.isNaN(dateMs) ? undefined : { delayMs: dateMs - Date.now(), naive: false };
+	}
+
+	const asctime = ASCTIME_DATE_PATTERN.exec(rest);
+	if (asctime) {
+		const dateMs = Date.parse(`${asctime[0]} GMT`);
+		return Number.isNaN(dateMs) ? undefined : { delayMs: dateMs - Date.now(), naive: false };
+	}
+
+	const iso = ISO_RETRY_DATE_PATTERN.exec(rest);
+	if (iso) {
+		const normalized = iso[0].replace(" ", "T");
+		const hasTime = normalized.includes("T");
+		const hasOffset = /(?:Z|[+-][0-9]{2}:?[0-9]{2})$/i.test(normalized);
+		const configuredOffset = options?.naiveResetTimezoneOffset;
+		const naive = hasTime && !hasOffset && configuredOffset === undefined;
+		const dateMs = Date.parse(hasTime && !hasOffset ? `${normalized}${configuredOffset ?? "Z"}` : normalized);
+		return Number.isNaN(dateMs) ? undefined : { delayMs: dateMs - Date.now(), naive };
+	}
+
+	const secondsMatch = RETRY_AFTER_SECONDS_PATTERN.exec(rest);
+	if (secondsMatch) {
+		const seconds = Number(secondsMatch[0]);
+		if (Number.isFinite(seconds)) return { delayMs: seconds * 1000, naive: false };
+	}
+
+	return undefined;
 }
 
 function unitToMs(unit: string): number | undefined {
