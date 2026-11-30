@@ -96,7 +96,7 @@ import { claimRpcInput } from "./modes/rpc/rpc-input";
 import type { NoticeEvent } from "./modes/rpc/wire/rpc-wire.generated";
 import { CURRENT_SETUP_VERSION } from "./config/setup-version";
 import type * as SetupWizardModule from "./modes/setup";
-import { invokeSkillCommandFromText, isKnownSkillCommand } from "./modes/skill-command";
+import { invokeSkillCommandFromText, isKnownSkillCommand, submitCliPrompt } from "./modes/skill-command";
 import {
 	applyStartupComposerPreferences,
 	type ComposerLease,
@@ -114,7 +114,7 @@ import {
 	discoverSessionAuthStorage as discoverAuthStorage,
 } from "./session/auth-broker-config";
 import type { AuthStorage } from "./session/auth-storage";
-import { describePendingToolCalls } from "./session/exit-diagnostics";
+import { describePendingToolCalls, recordSessionActivation } from "./session/exit-diagnostics";
 import { SessionModelRestoreError } from "./session/model-restore-error";
 import { resolvePrewalkTarget } from "./session/prewalk-target";
 import type * as ForeignSessionImport from "./session/foreign-session-import";
@@ -679,6 +679,7 @@ async function runInteractiveMode(
 	subagentEventBus?: EventBus,
 	initialMessage?: string,
 	initialImages?: ImageContent[],
+	initialCommandStart?: number,
 	joinLink?: string,
 	startDeferredStartupWork?: (mode: InteractiveMode) => void,
 	startupLease?: ComposerLease,
@@ -856,11 +857,18 @@ async function runInteractiveMode(
 		});
 	}
 	// `steer` queues a CLI message into a turn the user may have already started instead of AgentBusyError.
+	const cliPromptHost = { skillCommands: mode.skillCommands, session };
 	if (initialMessage !== undefined) {
-		await reportErrors(() => session.prompt(initialMessage, { images: initialImages, streamingBehavior: "steer" }));
+		await reportErrors(() =>
+			submitCliPrompt(cliPromptHost, initialMessage, {
+				images: initialImages,
+				streamingBehavior: "steer",
+				commandStart: initialCommandStart,
+			}),
+		);
 	}
 	for (const message of initialMessages) {
-		await reportErrors(() => session.prompt(message, { streamingBehavior: "steer" }));
+		await reportErrors(() => submitCliPrompt(cliPromptHost, message, { streamingBehavior: "steer" }));
 	}
 	mode.settleStartupRun();
 
@@ -1070,10 +1078,11 @@ export async function resolveScopedModels(
 	const modelPatterns = parsed.models ?? cfgEnabledModels.get(activeSettings);
 	if (!modelPatterns || modelPatterns.length === 0) return [];
 	await hydrateModelCaches?.();
-	const scopedModels = await resolveScope(modelPatterns, modelRegistry, activeSettings);
+	const preferences = getModelMatchPreferences(activeSettings);
+	const scopedModels = await resolveModelScope(modelPatterns, modelRegistry, preferences, activeSettings);
 	if (scopedModels.length > 0 || modelRegistry.getDiscoverableProviders().length === 0) return scopedModels;
 	await modelRegistry.refresh("online-if-uncached");
-	return await resolveScope(modelPatterns, modelRegistry, activeSettings);
+	return await resolveModelScope(modelPatterns, modelRegistry, preferences, activeSettings);
 }
 
 function resolveScope(
@@ -1373,6 +1382,16 @@ function applyStartupScopedModels(
 	if (first) options.scopedModels = toSessionScopedModels(scopedModels, activeSettings);
 }
 
+/** Apply resolved CLI/discovered prompt files without bypassing system prompt templates. */
+export function applyResolvedSystemPromptInputs(
+	options: CreateAgentSessionOptions,
+	resolvedSystemPrompt: string | undefined,
+	resolvedAppendPrompt: string | undefined,
+): void {
+	if (resolvedSystemPrompt !== undefined) options.customSystemPrompt = resolvedSystemPrompt;
+	if (resolvedAppendPrompt) options.appendSystemPrompt = resolvedAppendPrompt;
+}
+
 /**
  * Builds startup session options from parsed CLI flags, scoped models, and resolved session lineage.
  * Non-fatal warnings go to `warn`, which an interactive launch points at its UI's startup notices.
@@ -1592,9 +1611,7 @@ export async function buildSessionOptions(
 
 	applyStartupScopedModels(options, parsed, scopedModels, activeSettings, restoringSession);
 
-	// Explicit prompt inputs never bypass system prompt templates.
-	if (resolvedSystemPrompt !== undefined) options.customSystemPrompt = resolvedSystemPrompt;
-	if (resolvedAppendPrompt) options.appendSystemPrompt = resolvedAppendPrompt;
+	applyResolvedSystemPromptInputs(options, resolvedSystemPrompt, resolvedAppendPrompt);
 	if (resolvedSystemPromptTemplate !== undefined) options.systemPromptTemplate = resolvedSystemPromptTemplate;
 	// First-input titling and replan-driven title refresh both read this one field.
 	if (titleSystemPrompt) options.titleSystemPrompt = titleSystemPrompt;
@@ -2025,16 +2042,18 @@ export async function runRootCommand(
 			await adoptResumedProject(manager, chosen.cwd || manager.getRecordedCwd() || manager.getCwd());
 		}
 
-		const startupNotice = (message: string): void => {
+		const startupNotice = (message: string, options?: { plainNewline?: boolean }): void => {
 			if (isInteractive) notifs.push({ kind: "warn", message });
-			else process.stderr.write(`${chalk.yellow(message)}\n`);
+			else process.stderr.write(options?.plainNewline ? `${chalk.yellow(message)}\n` : chalk.yellow(`${message}\n`));
 		};
 		// An interactive launch writes nothing before its UI: the first paint clears the screen.
 		const startupWarning = (warning: string): void => {
 			if (isInteractive) notifs.push({ kind: "warn", message: warning });
 			else writeStartupWarning(warning);
 		};
-		for (const continuation of resumedContinuations) startupNotice(formatSessionContinuationNotice(continuation));
+		for (const continuation of resumedContinuations) {
+			startupNotice(formatSessionContinuationNotice(continuation), { plainNewline: true });
+		}
 		const resuming = Boolean(parsedArgs.continue || parsedArgs.resume || parsedArgs.fork || foreignSource);
 		if (sessionManager && resuming) {
 			const pendingToolWarning = describePendingToolCalls(sessionManager.getBranch());
@@ -2232,7 +2251,11 @@ export async function runRootCommand(
 						});
 					})
 				: undefined;
-		const { initialMessage, initialImages } = buildInitialMessage({
+		const {
+			initialMessage,
+			initialImages,
+			commandStart: initialCommandStart,
+		} = buildInitialMessage({
 			parsed: initialArgs,
 			fileText: processedFiles?.text,
 			fileImages: processedFiles?.images,
@@ -2358,6 +2381,7 @@ export async function runRootCommand(
 			}
 			throw error;
 		}
+		recordSessionActivation(session.sessionManager);
 		scheduleMarketplaceAutoUpdate(marketplaceAutoUpdateOptions);
 
 		// Cold revive: a `parked` subagent restored from disk has no in-memory reviver, so install one bound to
@@ -2547,6 +2571,7 @@ export async function runRootCommand(
 					subagentEventBus,
 					initialMessage,
 					initialImages,
+					initialCommandStart,
 					parsedArgs.join,
 					startDeferredStartupWork,
 					startupLease,
@@ -2572,6 +2597,7 @@ export async function runRootCommand(
 				messages: initialArgs.messages,
 				initialMessage,
 				initialImages,
+				initialCommandStart,
 				printThoughts: initialArgs.printThoughts,
 				planYolo: parsedArgs.planYolo,
 				mcpManager,

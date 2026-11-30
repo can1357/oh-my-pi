@@ -57,7 +57,7 @@ import type {
 import type { IdleMaintenanceOptions } from "../session/idle-maintenance";
 import type { CustomMessage } from "../session/messages";
 import type { ServingModel } from "../session/retry-fallback-chains";
-import type { ModelUsageRecord, SessionEntry, UsageStatistics } from "../session/session-entries";
+import type { ModelUsageRecord, SessionEntry, SessionSpend, UsageStatistics } from "../session/session-entries";
 import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import type { TokenRateSnapshot } from "../utils/token-rate";
@@ -189,6 +189,7 @@ export interface SessionMirrorState {
 	cwd: string;
 	artifactsDir: string | null;
 	usageStatistics: UsageStatistics;
+	forkBaseline: SessionSpend | undefined;
 	sessionStats: SessionStats;
 	advisorOverview: AgentSessionAdvisorOverview;
 	sessionAgents: AgentDefinition[];
@@ -474,6 +475,7 @@ export const SESSION_STATE_READERS: {
 	cwd: session => session.sessionManager.getCwd(),
 	artifactsDir: session => session.sessionManager.getArtifactsDir(),
 	usageStatistics: session => toWireData(session.sessionManager.getUsageStatistics()),
+	forkBaseline: session => toWireData(session.sessionManager.getForkBaseline()),
 	sessionStats: session => toWireData(session.getSessionStats()),
 	advisorOverview: session => toWireData(session.getAdvisorStatusOverview()),
 	sessionAgents: session => toWireData(session.getSessionAgents()),
