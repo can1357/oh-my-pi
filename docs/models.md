@@ -57,6 +57,7 @@ providers:
       authHeader: true
       auth: apiKey
       disableStrictTools: false # set true for Anthropic-compatible endpoints that reject the strict field
+      icon: provider-icons/my-provider.png # Tern picker mark: icon name, provider:<id> logo, or picture path
       discovery:
          type: ollama
          timeoutMs: 10000 # optional per-provider HTTP probe timeout in milliseconds
@@ -370,6 +371,9 @@ Must define at least one of:
 - non-empty `modelOverrides`
 - `discovery`
 - `remoteCompaction`
+- `icon`
+
+`icon` sets the provider's mark in Tern's pickers: an icon name (`cpu`), another provider's logo (`provider:openai`), or a picture file (`.png`, `.jpg`, `.gif`, `.webp`, `.bmp`, `.ico`, …; relative to `models.yml`'s directory, `~` expands), scaled to a 64×64 square. The `/model` hub's `Set icon` (F7) writes it. An entry holding only `icon` changes nothing else: implicit discovery for that provider stays on.
 
 ### Discovery
 
