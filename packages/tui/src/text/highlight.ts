@@ -102,7 +102,7 @@ export function highlightSpans(code: string, lang: string | undefined): Highligh
 		return code.split("\n").map(line => (line === "" ? [] : [{ t: line }]));
 	}
 	// Callers own the result, including individual spans.
-	return sourceRows(code, lang).map(line => line.map(span => ({ ...span })));
+	return mapCachedSource(code, lang, line => line.map(span => ({ ...span }))) ?? uncachedSpans(code, lang);
 }
 
 function uncachedSpans(code: string, lang: string): HighlightedLine[] {
@@ -153,61 +153,79 @@ function highlightCache(theme: HighlightingTheme): LRUCache<string, readonly str
 	return cache;
 }
 
-type SourceRows = readonly (readonly Readonly<TspSpan>[])[];
+type SourceLine = readonly Readonly<TspSpan>[];
 
-const sourceLines = new LRUCache<string, SourceRows>({
+function rowSize(line: SourceLine): number {
+	return 8 + 24 * line.length;
+}
+
+const sourceLines = new LRUCache<string, SourceLine>({
 	max: HIGHLIGHT_CACHE_ENTRIES,
 	maxSize: HIGHLIGHT_CACHE_SIZE,
-	sizeCalculation: (rows, key) => HIGHLIGHT_ENTRY_OVERHEAD + key.length + 24 * rows[0]!.length,
+	sizeCalculation: (line, key) => HIGHLIGHT_ENTRY_OVERHEAD + key.length + rowSize(line),
 });
 
 interface SourceBlock {
 	text: string;
-	/** Everything consumed by the stream, ending at a newline. */
-	prefix: string;
+	/** Offset after the last newline consumed by the stream. */
+	end: number;
 	stream: HighlightStream;
-	rows: SourceRows;
+	complete: SourceLine[];
+	completeSize: number;
+	tail: SourceLine;
 }
 
 const sourceBlocks = new LRUCache<string, SourceBlock>({
 	max: 64,
 	maxSize: HIGHLIGHT_CACHE_SIZE,
-	sizeCalculation: ({ text, rows }, key) => {
-		let size = HIGHLIGHT_ENTRY_OVERHEAD + key.length + text.length;
-		for (const row of rows) size += 8 + 24 * row.length;
-		return size;
-	},
+	sizeCalculation: (block, key) =>
+		HIGHLIGHT_ENTRY_OVERHEAD + key.length + block.text.length + block.completeSize + rowSize(block.tail),
 });
 
-/** Theme-independent spans for a supported grammar. Only the open line is provisional. */
-function sourceRows(code: string, lang: string): SourceRows {
+/** Map shared spans without exposing cache entries. Uncacheable sources use the one-shot path. */
+function mapCachedSource<T>(code: string, lang: string, map: (line: SourceLine) => T): T[] | undefined {
+	if (code.length >= HIGHLIGHT_CACHE_SIZE) return undefined;
 	const firstBreak = code.indexOf("\n");
 	if (firstBreak < 0) {
 		const key = `${lang}\0${code}`;
-		const cached = sourceLines.get(key);
-		if (cached) return cached;
-		const rows = uncachedSpans(code, lang);
-		sourceLines.set(key, rows);
-		return rows;
+		let line = sourceLines.get(key);
+		if (!line) {
+			line = uncachedSpans(code, lang)[0]!;
+			sourceLines.set(key, line);
+		}
+		return [map(line)];
 	}
 
-	// A literal terminal escape in the source can span a newline; decode it in one pass.
-	if (code.includes("\x1b")) return uncachedSpans(code, lang);
 	const key = `${lang}\0${code.slice(0, firstBreak)}`;
-	const cached = sourceBlocks.get(key);
-	if (cached?.text === code) return cached.rows;
-	// The first line locates a candidate. Verify the entire committed prefix before reusing its state.
-	const previous = cached && code.startsWith(cached.prefix) ? cached : undefined;
-	const stream = previous?.stream ?? new HighlightStream(lang, SENTINELS);
-	const start = previous?.prefix.length ?? 0;
-	const end = code.lastIndexOf("\n") + 1;
-	const reader = new SpanReader();
-	if (end > start) reader.read(stream.push(code.slice(start, end)));
-	if (end < code.length) reader.read(stream.preview(code.slice(end)));
-	const delta = reader.takeAll();
-	const rows = previous ? previous.rows.slice(0, -1) : delta;
-	if (previous) for (const row of delta) rows.push(row);
-	sourceBlocks.set(key, { text: code, prefix: code.slice(0, end), stream, rows });
+	let block = sourceBlocks.get(key);
+	if (block?.text !== code) {
+		// The first line only locates a candidate. Reuse state only for an identical committed prefix.
+		if (block && !code.startsWith(block.text.slice(0, block.end))) block = undefined;
+		const start = block?.end ?? 0;
+		// Literal terminal escapes can cross a newline or carry style onto the next row.
+		if (code.includes("\x1b", start)) return undefined;
+		const end = code.lastIndexOf("\n") + 1;
+		const stream = block?.stream ?? new HighlightStream(lang, SENTINELS);
+		const reader = new SpanReader();
+		if (end > start) reader.read(stream.push(code.slice(start, end)));
+		if (end < code.length) reader.read(stream.preview(code.slice(end)));
+		const delta = reader.takeAll();
+		const tail = delta.pop()!;
+		const complete = block?.complete ?? delta;
+		let completeSize = block?.completeSize ?? 0;
+		for (const row of delta) {
+			if (block) complete.push(row);
+			completeSize += rowSize(row);
+		}
+		block = { text: code, end, stream, complete, completeSize, tail };
+		sourceBlocks.set(key, block);
+	}
+	// Completed rows are append-only; the tail belongs to this snapshot, even if a theme re-enters.
+	const count = block.complete.length;
+	const rows: T[] = [];
+	rows.length = count + 1;
+	for (let i = 0; i < count; i++) rows[i] = map(block.complete[i]!);
+	rows[count] = map(block.tail);
 	return rows;
 }
 
@@ -218,7 +236,8 @@ export function highlightCode(code: string, lang: string | undefined, theme: The
 	const key = `${lang}\0${code}`;
 	let rows = cache.get(key);
 	if (!rows) {
-		rows = sourceRows(code, lang).map(line => renderSpans(line, theme));
+		const render = (line: SourceLine) => renderSpans(line, theme);
+		rows = mapCachedSource(code, lang, render) ?? uncachedSpans(code, lang).map(render);
 		cache.set(key, rows);
 	}
 	// A fresh array: callers append to it.

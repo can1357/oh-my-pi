@@ -65,6 +65,20 @@ describe("highlighting", () => {
 		}
 	});
 
+	it("decodes raw terminal escapes across source lines in one pass", () => {
+		const lang = "Plain Text";
+		const prefix = "header\n";
+		highlightSpans(`${prefix}plain`, lang); // Start with a reusable committed line.
+		const link = `${prefix}one\x1b]8;;hidden\nstill hidden\x07two`;
+		expect(highlightSpans(link, lang)).toEqual([[{ t: "header" }], [{ t: "onetwo" }]]);
+		expect(highlightCode(link, lang, theme)).toEqual(["header", "onetwo"]);
+		const styled = `${prefix}\x1b[38;5;1mone\ntwo`;
+		expect(highlightSpans(styled, lang).slice(1)).toEqual([
+			[{ t: "one", s: "syntaxComment" }],
+			[{ t: "two", s: "syntaxComment" }],
+		]);
+	});
+
 	it.each(["return 1;", "return 1;\n/* open\nstill open"])("keeps cached spans private: %s", code => {
 		const rows = highlightSpans(code, "typescript");
 		rows[0]![0]!.t = "changed";
