@@ -245,6 +245,9 @@ function noEarlyRows(): Row[] {
 	}));
 	rows.push(
 		{ label: "template then in at end of cell", cell: "const a = `x`in" },
+		// `in` is a follower Babel accepts; its error sits on the `;` after it, not in the glued name.
+		{ label: "template then in before a semicolon", cell: "const a = `x`in;\nconst c = `y`;" },
+		{ label: "template then instanceof before a semicolon", cell: "const a = `x`instanceof;\nconst c = `y`;" },
 		{ label: "template type extends", cell: "type T = `x` extends string ? 1 : 2;\nconst z = ;" },
 		{ label: "unterminated template", cell: "const a = `x" },
 		{ label: "bad template escape", cell: "const a = `x\\u{zz}`;\nconst z = ;" },
