@@ -44,6 +44,7 @@ import { type CompactionMethod, DEFAULT_COMPACTION_METHOD_ORDER } from "../sessi
 import { writeFileAtomically } from "../utils/atomic-file";
 import { isRegisteredSearchEngine } from "../web/search/provider";
 import { stringifyYamlConfig } from "@oh-my-pi/pi-utils/yaml-config";
+import { reconcileYamlConfig } from "./yaml-reconcile";
 import {
 	type AnySetting,
 	all as allSettings,
@@ -752,6 +753,31 @@ function physicalTargetSegments(target: string, pathApi: typeof path = path): st
 	const spelled = windows ? pathApi.normalize(target) : target;
 	const body = pathApi.isAbsolute(spelled) ? spelled.slice(pathApi.parse(spelled).root.length) : spelled;
 	return body.split(separator);
+}
+
+/** An ENOTDIR error carrying `code` the way the kernel's does, for symlink-target walks the filesystem would refuse. */
+function symlinkWalkNotDir(message: string): Error & { code: string } {
+	return Object.assign(new Error(`ENOTDIR: ${message}`), { code: "ENOTDIR" });
+}
+
+/**
+ * Throws ENOTDIR unless `acc` is still an existing directory. A trailing `/`, `/.`, or `..` in a symlink target
+ * demands its preceding component be a traversable directory; `acc` was resolved by realpath() moments ago, but a
+ * concurrent process can replace it with a regular file or remove it before this stat. A removed component provably
+ * cannot satisfy the requirement either, so its ENOENT surfaces as ENOTDIR instead of reaching the outer catch, which
+ * would swallow it and return the chain head — clobbering config.yml itself.
+ */
+async function assertSymlinkWalkDirectory(acc: string, filePath: string): Promise<void> {
+	let accStat: fs.Stats;
+	try {
+		accStat = await fs.promises.stat(acc);
+	} catch (error) {
+		if (!isEnoent(error)) throw error;
+		throw symlinkWalkNotDir(`symlink target requires a directory but ${acc} is gone for ${filePath}`);
+	}
+	if (!accStat.isDirectory()) {
+		throw symlinkWalkNotDir(`symlink target requires a directory but ${acc} is not one for ${filePath}`);
+	}
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -2627,11 +2653,9 @@ export class Settings {
 								// dropping the segment and writing a regular file there
 								// mislocates and falsely reports success while the logical
 								// config path stays unusable with ENOTDIR. Surface it.
-								const notDir = new Error(
-									`ENOTDIR: symlink target requires an unresolved component to be a directory for ${filePath}`,
-								) as Error & { code?: string };
-								notDir.code = "ENOTDIR";
-								throw notDir;
+								throw symlinkWalkNotDir(
+									`symlink target requires an unresolved component to be a directory for ${filePath}`,
+								);
 							}
 							// The walk is not frozen, so `acc` was resolved by realpath()
 							// and exists on disk — but existence is not enough. A trailing
@@ -2644,33 +2668,7 @@ export class Settings {
 							// and dropping the segment would land the atomic rename on top
 							// of it while the logical config path is really ENOTDIR. Verify
 							// the requirement holds instead of assuming it.
-							let accStat: fs.Stats;
-							try {
-								accStat = await fs.promises.stat(acc);
-							} catch (error) {
-								// `acc` was resolved by realpath() moments ago, but a
-								// concurrent process can remove the component between that
-								// realpath and this stat (`config.yml -> dir/../final.yml`
-								// while `dir` is deleted). The trailing `/` or `/.` still
-								// requires `acc` to be a traversable directory, and that
-								// requirement provably cannot hold once the component is
-								// gone. Surface ENOTDIR here instead of letting the ENOENT
-								// reach the outer catch, which would swallow it and return
-								// the chain head — clobbering config.yml itself.
-								if (!isEnoent(error)) throw error;
-								const notDir = new Error(
-									`ENOTDIR: symlink target requires a directory but ${acc} is gone for ${filePath}`,
-								) as Error & { code?: string };
-								notDir.code = "ENOTDIR";
-								throw notDir;
-							}
-							if (!accStat.isDirectory()) {
-								const notDir = new Error(
-									`ENOTDIR: symlink target requires a directory but ${acc} is not one for ${filePath}`,
-								) as Error & { code?: string };
-								notDir.code = "ENOTDIR";
-								throw notDir;
-							}
+							await assertSymlinkWalkDirectory(acc, filePath);
 							continue;
 						}
 						if (segment === "..") {
@@ -2686,11 +2684,9 @@ export class Settings {
 								// mislocated path and land a regular file there while
 								// reporting success. Surface the ENOTDIR the filesystem
 								// raises instead.
-								const notDir = new Error(
-									`ENOTDIR: cannot resolve '..' past an unresolved component in symlink target for ${filePath}`,
-								) as Error & { code?: string };
-								notDir.code = "ENOTDIR";
-								throw notDir;
+								throw symlinkWalkNotDir(
+									`cannot resolve '..' past an unresolved component in symlink target for ${filePath}`,
+								);
 							}
 							// `acc` was resolved by realpath() and exists on disk, but a
 							// `..` demands it be a traversable directory to pop its parent.
@@ -2703,32 +2699,7 @@ export class Settings {
 							// the atomic rename land on a mislocated sibling
 							// (`config.yml -> racetarget/../victim.yml`) while the logical
 							// config path is really ENOTDIR. Verify before popping.
-							let accStat: fs.Stats;
-							try {
-								accStat = await fs.promises.stat(acc);
-							} catch (error) {
-								// `acc` was resolved by realpath() moments ago, but a
-								// concurrent process can remove the component between that
-								// realpath and this stat. The `..` still requires `acc` to
-								// be a traversable directory to pop its parent, and that
-								// requirement provably cannot hold once the component is
-								// gone. Surface ENOTDIR here instead of letting the ENOENT
-								// reach the outer catch, which would swallow it and return
-								// the chain head — clobbering config.yml itself.
-								if (!isEnoent(error)) throw error;
-								const notDir = new Error(
-									`ENOTDIR: symlink target requires a directory but ${acc} is gone for ${filePath}`,
-								) as Error & { code?: string };
-								notDir.code = "ENOTDIR";
-								throw notDir;
-							}
-							if (!accStat.isDirectory()) {
-								const notDir = new Error(
-									`ENOTDIR: symlink target requires a directory but ${acc} is not one for ${filePath}`,
-								) as Error & { code?: string };
-								notDir.code = "ENOTDIR";
-								throw notDir;
-							}
+							await assertSymlinkWalkDirectory(acc, filePath);
 							acc = path.dirname(acc);
 							continue;
 						}
@@ -4259,8 +4230,10 @@ export class Settings {
 				if (shouldWrite) {
 					// Merging pending changes can reproduce the file exactly (a change reverted before the
 					// debounce fired, an external edit that already holds the value): leave it untouched.
-					const content = stringifyYamlConfig(current);
-					if (loaded.generation.kind !== "content" || loaded.generation.source !== content) {
+					// Otherwise edit the text read under the lock, so the rest of the file keeps its comments.
+					const source = loaded.generation.kind === "content" ? loaded.generation.source : "";
+					const content = reconcileYamlConfig(writePath, source, current);
+					if (content !== source) {
 						await this.#writeYamlAtomically(writePath, content);
 					}
 				}
@@ -4423,7 +4396,8 @@ export class Settings {
 					setByPath(projectSettings, ["modelRoles", role], value);
 				}
 
-				await this.#writeYamlAtomically(writePath, stringifyYamlConfig(projectSettings));
+				const source = loaded.generation.kind === "content" ? loaded.generation.source : "";
+				await this.#writeYamlAtomically(writePath, reconcileYamlConfig(writePath, source, projectSettings));
 				this.#projectFileSettings = structuredClone(projectSettings);
 				this.#quarantinedYamlTargets.delete(projectConfigPath);
 			});
