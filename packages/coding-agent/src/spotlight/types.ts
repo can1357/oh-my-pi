@@ -16,8 +16,6 @@ import type { SpotlightClient } from "./client";
  * against it.
  */
 
-/** Stencil Cloud's Spotlight route. */
-export const DEFAULT_SPOTLIGHT_URL = "https://cloud.stencil.so/v1/spotlight";
 /** The Spotlight model id requested by default. */
 export const DEFAULT_SPOTLIGHT_MODEL = "whiskers-latest";
 
