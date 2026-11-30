@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Process } from "@oh-my-pi/pi-natives";
+import { isParentWatchdogRequest } from "../src/subprocess/parent-watchdog";
 
 const FIXTURE = path.join(import.meta.dir, "fixtures", "parent-watchdog-orphan.ts");
 
@@ -102,5 +103,18 @@ describe("startParentWatchdog", () => {
 				cleanup();
 			}
 		}, 20_000);
+	});
+});
+
+describe("isParentWatchdogRequest", () => {
+	it("takes the request startParentWatchdog sends and nothing else", () => {
+		expect(isParentWatchdogRequest({ parentPid: 42, terminal: undefined })).toBe(true);
+		expect(isParentWatchdogRequest({ parentPid: 42, terminal: { fds: [0, 1], hangupGraceMs: 150_000 } })).toBe(true);
+		expect(isParentWatchdogRequest(42)).toBe(false);
+		expect(isParentWatchdogRequest(null)).toBe(false);
+		expect(isParentWatchdogRequest({ parentPid: "42" })).toBe(false);
+		expect(isParentWatchdogRequest({ parentPid: 42, terminal: null })).toBe(false);
+		expect(isParentWatchdogRequest({ parentPid: 42, terminal: { fds: ["0"], hangupGraceMs: 1 } })).toBe(false);
+		expect(isParentWatchdogRequest({ parentPid: 42, terminal: { fds: [0] } })).toBe(false);
 	});
 });

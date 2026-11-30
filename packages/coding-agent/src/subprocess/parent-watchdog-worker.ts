@@ -11,7 +11,7 @@ import * as tty from "node:tty";
 import { parentPort } from "node:worker_threads";
 import type * as Natives from "@oh-my-pi/pi-natives";
 import { consumeWorkerInbox } from "@oh-my-pi/pi-utils/worker-host";
-import type { ParentWatchdogRequest } from "./parent-watchdog";
+import { isParentWatchdogRequest, type ParentWatchdogRequest } from "./parent-watchdog";
 
 const POLL_INTERVAL_MS = 250;
 
@@ -95,9 +95,7 @@ async function watch({ parentPid, terminal }: ParentWatchdogRequest): Promise<vo
 }
 
 const handle = (message: unknown): void => {
-	if (typeof message === "object" && message !== null && "parentPid" in message) {
-		void watch(message as ParentWatchdogRequest);
-	}
+	if (isParentWatchdogRequest(message)) void watch(message);
 };
 
 const inbox = consumeWorkerInbox();

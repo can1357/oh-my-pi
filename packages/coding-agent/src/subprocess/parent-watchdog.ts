@@ -21,6 +21,23 @@ export interface ParentWatchdogRequest extends ParentWatchdogOptions {
 	parentPid: number;
 }
 
+/** Whether `message` is a {@link ParentWatchdogRequest}; the watchdog thread ignores anything else. */
+export function isParentWatchdogRequest(message: unknown): message is ParentWatchdogRequest {
+	if (typeof message !== "object" || message === null) return false;
+	if (!("parentPid" in message) || typeof message.parentPid !== "number") return false;
+	if (!("terminal" in message) || message.terminal === undefined) return true;
+	const { terminal } = message;
+	return (
+		typeof terminal === "object" &&
+		terminal !== null &&
+		"fds" in terminal &&
+		Array.isArray(terminal.fds) &&
+		terminal.fds.every((fd: unknown) => typeof fd === "number") &&
+		"hangupGraceMs" in terminal &&
+		typeof terminal.hangupGraceMs === "number"
+	);
+}
+
 /**
  * End this process once `parentPid` exits or this process is reparented:
  * SIGKILL, or with `terminal`, once its terminal is gone as well, SIGHUP and
