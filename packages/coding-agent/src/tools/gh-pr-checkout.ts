@@ -446,8 +446,9 @@ async function earlierHookWarnings(worktreePath: string): Promise<string[]> {
  * relative `core.hooksPath` such as husky's `.husky/_` resolves there, and its files are the PR's)
  * and for fork PRs (a hook manager in the repository's own hooks directory, lefthook or pre-commit,
  * reads its config from the checked-out PR). A skip is only mentioned when a hook would have run.
- * Config-defined hooks (`hook.<name>.event`, git 2.54+) are not covered; neither are hook managers
- * in the repository's own hooks directory for same-repository PRs.
+ * Config-defined hooks (`hook.<name>.event`, git 2.54+) do not run on POSIX. Hook managers in the
+ * repository's own hooks directory still read their config from the checked-out tree for
+ * same-repository PRs.
  *
  * An abort rejects the call at once; the hook process cannot be killed (`vcs.runPostCheckoutHook`
  * takes no signal), so it runs on and its result still settles the marker. A failure of this phase

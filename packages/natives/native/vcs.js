@@ -218,8 +218,7 @@ export async function findPostCheckoutHook(hooksDir) {
  */
 export async function runPostCheckoutHook(worktreeRoot, head, options = {}) {
 	const nullOid = "0".repeat(head.length);
-	const predates = await gitPredatesHookRun();
-	if (predates || (options.hooksDir && process.platform !== "win32")) {
+	if ((options.hooksDir && process.platform !== "win32") || (await gitPredatesHookRun())) {
 		return runPostCheckoutHookFile(worktreeRoot, nullOid, head, options.hooksDir);
 	}
 	const result = options.hooksDir
