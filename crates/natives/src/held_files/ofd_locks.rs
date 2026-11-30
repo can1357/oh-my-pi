@@ -11,7 +11,9 @@
 //! the table `xSetSystemCall` overrides. Bun links SQLite statically and
 //! exports no `sqlite3_*` symbol, so [`install`] finds the table in Bun's
 //! writable segments by its fixed name sequence and points its `fcntl` and
-//! `close` entries here:
+//! `close` entries here. The segments come from the dynamic linker's program
+//! headers for the main program, not from `/proc/self/maps` paths, which a
+//! `PRoot` guest sees spelled differently from `/proc/self/exe`.
 //!
 //! - Every lock request on a descriptor is applied, as the matching `F_OFD_*`
 //!   command, to one private descriptor of the same inode (`/proc/self/fd`
@@ -76,45 +78,77 @@ struct Locks {
 static INODES: LazyLock<Mutex<HashMap<Inode, Locks>>> =
 	LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// A readable mapping of this process, from `/proc/self/maps`.
-struct Mapping {
+/// A readable loaded segment of the executable.
+struct Segment {
 	start:    usize,
 	end:      usize,
+	/// Writable after relocation: a `PF_W` segment minus its RELRO range.
 	writable: bool,
-	path:     String,
 }
 
-fn mappings() -> Vec<Mapping> {
-	let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
-		return Vec::new();
-	};
-	maps
-		.lines()
-		.filter_map(|line| {
-			let mut fields = line.split_whitespace();
-			let (range, perms) = (fields.next()?, fields.next()?);
-			let path = fields.nth(3).unwrap_or("").to_owned();
-			let (start, end) = range.split_once('-')?;
-			let perms = perms.as_bytes();
-			if perms.first() != Some(&b'r') {
-				return None;
+/// The main program's readable `PT_LOAD` segments, as the dynamic linker
+/// mapped them. `dl_iterate_phdr` reports the main program first.
+fn executable_segments() -> Vec<Segment> {
+	unsafe extern "C" fn main_program(
+		info: *mut libc::dl_phdr_info,
+		_size: libc::size_t,
+		data: *mut c_void,
+	) -> c_int {
+		// SAFETY: `data` is the `Vec` passed below; `info` is valid for the call.
+		let (segments, info) = unsafe { (&mut *data.cast::<Vec<Segment>>(), &*info) };
+		// SAFETY: the loader's program headers for this object.
+		let headers =
+			unsafe { std::slice::from_raw_parts(info.dlpi_phdr, usize::from(info.dlpi_phnum)) };
+		let bias = info.dlpi_addr as usize;
+		#[cfg(target_pointer_width = "64")]
+		type Phdr = libc::Elf64_Phdr;
+		#[cfg(target_pointer_width = "32")]
+		type Phdr = libc::Elf32_Phdr;
+		let range = |h: &Phdr| {
+			let start = bias + h.p_vaddr as usize;
+			(start, start + h.p_memsz as usize)
+		};
+		let relro = headers
+			.iter()
+			.find(|h| h.p_type == libc::PT_GNU_RELRO)
+			.map(range);
+		for header in headers {
+			if header.p_type != libc::PT_LOAD || header.p_flags & libc::PF_R == 0 {
+				continue;
 			}
-			Some(Mapping {
-				start: usize::from_str_radix(start, 16).ok()?,
-				end: usize::from_str_radix(end, 16).ok()?,
-				writable: perms.get(1) == Some(&b'w'),
-				path,
-			})
-		})
-		.collect()
+			let (start, end) = range(header);
+			match relro.filter(|_| header.p_flags & libc::PF_W != 0) {
+				// RELRO is remapped read-only after relocation.
+				Some((relro_start, relro_end)) if start <= relro_start && relro_start < end => {
+					if start < relro_start {
+						segments.push(Segment { start, end: relro_start, writable: true });
+					}
+					segments.push(Segment {
+						start:    relro_start,
+						end:      relro_end.min(end),
+						writable: false,
+					});
+					if relro_end < end {
+						segments.push(Segment { start: relro_end, end, writable: true });
+					}
+				},
+				_ => segments.push(Segment { start, end, writable: header.p_flags & libc::PF_W != 0 }),
+			}
+		}
+		1
+	}
+	let mut segments = Vec::new();
+	// SAFETY: the callback only touches `segments` and the loader's headers.
+	unsafe { libc::dl_iterate_phdr(Some(main_program), (&raw mut segments).cast()) };
+	segments
 }
 
 /// The NUL-terminated string at `address`, when it lies inside a readable
-/// mapping of the executable.
-fn name_at(address: usize, exe: &[Mapping]) -> Option<&'static [u8]> {
-	let mapping = exe.iter().find(|m| m.start <= address && address < m.end)?;
-	let available = mapping.end - address;
-	// SAFETY: `address..mapping.end` is mapped readable for the process
+/// segment of the executable.
+fn name_at(address: usize, exe: &[Segment]) -> Option<&'static [u8]> {
+	let segment = exe.iter().find(|s| s.start <= address && address < s.end)?;
+	let available = segment.end - address;
+	// SAFETY: `address..segment.end` is mapped readable for the process
 	// lifetime.
 	let bytes = unsafe { std::slice::from_raw_parts(address as *const u8, available.min(32)) };
 	Some(CStr::from_bytes_until_nul(bytes).ok()?.to_bytes())
@@ -122,21 +156,16 @@ fn name_at(address: usize, exe: &[Mapping]) -> Option<&'static [u8]> {
 
 /// SQLite's `aSyscall` table inside the executable (Bun), found by its names.
 fn find_table() -> Option<&'static [SyscallEntry]> {
-	let maps = mappings();
-	let exe_path = std::fs::read_link("/proc/self/exe")
-		.ok()?
-		.to_string_lossy()
-		.into_owned();
-	let exe: Vec<Mapping> = maps.into_iter().filter(|m| m.path == exe_path).collect();
+	let exe = executable_segments();
 	const STRIDE: usize = size_of::<SyscallEntry>();
-	for mapping in exe.iter().filter(|m| m.writable) {
-		let mut at = mapping.start;
-		while at + STRIDE * TABLE_NAMES.len() <= mapping.end {
-			// SAFETY: `at` is 8-aligned inside a readable mapping.
+	for segment in exe.iter().filter(|s| s.writable) {
+		let mut at = segment.start.next_multiple_of(align_of::<usize>());
+		while at + STRIDE * TABLE_NAMES.len() <= segment.end {
+			// SAFETY: `at` is pointer-aligned inside a readable segment.
 			let first = unsafe { *(at as *const usize) };
 			if name_at(first, &exe) == Some(TABLE_NAMES[0])
 				&& TABLE_NAMES.iter().enumerate().all(|(index, name)| {
-					// SAFETY: every entry checked lies inside the mapping (loop
+					// SAFETY: every entry checked lies inside the segment (loop
 					// bound).
 					let pointer = unsafe { *((at + index * STRIDE) as *const usize) };
 					name_at(pointer, &exe) == Some(name)
@@ -309,4 +338,42 @@ pub fn install() -> bool {
 		true
 	});
 	*INSTALLED
+}
+
+#[cfg(test)]
+mod tests {
+	use super::{AtomicPtr, CStr, SyscallEntry, TABLE_NAMES, find_table};
+
+	/// Shaped like SQLite's `aSyscall`; the test binary links no SQLite, so
+	/// this is the only table [`find_table`] can find. Unlike Bun (non-PIE, no
+	/// RELRO), the test binary is a PIE with a RELRO prefix: a wrong load bias
+	/// or RELRO split makes the shim silently not install.
+	struct Table([SyscallEntry; TABLE_NAMES.len()]);
+	// SAFETY: the name pointers are `'static` literals; the rest is atomic.
+	unsafe impl Sync for Table {}
+
+	const fn entry(name: &'static CStr) -> SyscallEntry {
+		SyscallEntry {
+			name:    name.as_ptr(),
+			current: AtomicPtr::new(std::ptr::null_mut()),
+			default: AtomicPtr::new(std::ptr::null_mut()),
+		}
+	}
+
+	static TABLE: Table = Table([
+		entry(c"open"),
+		entry(c"close"),
+		entry(c"access"),
+		entry(c"getcwd"),
+		entry(c"stat"),
+		entry(c"fstat"),
+		entry(c"ftruncate"),
+		entry(c"fcntl"),
+	]);
+
+	#[test]
+	fn finds_syscall_table_in_main_executable_segments() {
+		let found = find_table().expect("table in a writable segment of the executable");
+		assert_eq!(found.as_ptr(), TABLE.0.as_ptr());
+	}
 }

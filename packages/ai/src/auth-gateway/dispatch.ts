@@ -331,18 +331,3 @@ export function recordGatewayUsage(
 		client,
 	});
 }
-
-/**
- * An `AbortController` that follows the inbound request's abort signal. Routes
- * abort it themselves when the response body is cancelled mid-stream, which
- * `req.signal` alone does not observe.
- */
-export function mirrorRequestAbort(req: Request): AbortController {
-	const controller = new AbortController();
-	if (req.signal.aborted) {
-		controller.abort(req.signal.reason);
-	} else {
-		req.signal.addEventListener("abort", () => controller.abort(req.signal.reason), { once: true });
-	}
-	return controller;
-}

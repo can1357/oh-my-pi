@@ -156,6 +156,7 @@ fn from_c(ss: &libc::sockaddr_storage, len: libc::socklen_t) -> io::Result<SockA
 			let un = unsafe { &*std::ptr::from_ref(ss).cast::<libc::sockaddr_un>() };
 			let offset = std::mem::offset_of!(libc::sockaddr_un, sun_path);
 			let n = (len as usize).saturating_sub(offset).min(un.sun_path.len());
+			#[allow(clippy::unnecessary_cast, reason = "c_char is unsigned on some platforms")]
 			let path: Vec<u8> = un.sun_path[..n]
 				.iter()
 				.map(|&c| c as u8)
@@ -394,6 +395,7 @@ fn reverse(addr: IpAddr) -> Option<BString> {
 	if rc != 0 {
 		return None;
 	}
+	#[allow(clippy::unnecessary_cast, reason = "c_char is unsigned on some platforms")]
 	let name: Vec<u8> = host
 		.iter()
 		.map(|&c| c as u8)
