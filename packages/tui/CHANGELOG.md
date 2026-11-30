@@ -6,11 +6,10 @@
 
 - `MarkdownOptions.codeFrame` / `MarkdownLook.codeFrame` (off by default) draw code blocks as dashed hairlines, the top one carrying the language, instead of ``` rows; the code rows are unchanged and the native view ignores it ([#20913](https://github.com/can1357/oh-my-pi/pull/20913) by [@wapenshaw](https://github.com/wapenshaw))
 - The native renderer uploads blobs referenced by picker item and scope marks (`mark.blob`).
-- `highlightCodeRuns` highlights separate snippets of one file, each lexed on its own, under a single highlight cache entry ([#21090](https://github.com/can1357/oh-my-pi/pull/21090) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
 
 ### Fixed
 
-- Resizing or scrolling a long session with many edit diffs no longer re-highlights them in bursts: each diff now takes one highlight cache entry instead of one per context run.
+- Resizing or scrolling a long session with many edit diffs or grep results no longer re-highlights them in bursts: the syntax highlight cache is now bounded by size instead of a 256-entry cap.
 - Figures and images no longer render at half resolution on Retina iTerm2 until the first window resize ([#20979](https://github.com/can1357/oh-my-pi/issues/20979)).
 - A UI computation that throws now keeps reporting its error instead of silently yielding an empty value on later reads, and one failing UI update no longer stops the other pending updates ([#20625](https://github.com/can1357/oh-my-pi/issues/20625)).
 - On Ghostty, images in a resumed session's scrollback are drawn instead of left as blank rows ([#20523](https://github.com/can1357/oh-my-pi/issues/20523)).
