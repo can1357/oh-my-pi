@@ -1396,7 +1396,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 	test("names the migration key only when the saved provider was removed", async () => {
 		await expect(start(resumeOptions())).rejects.toThrow(`${RESTORE_FAILED}. Use --model to choose a model.`);
 		await expect(start(retiredResume(RETIRED, {}))).rejects.toThrow(
-			`Could not restore model ${RETIRED}. Use --model to choose a model, or add a retry.fallbackChains key that maps the old selector to the new one.`,
+			`Could not restore model ${RETIRED}: provider ${RETIRED.split("/")[0]} is not available. Use --model to choose a model, or add a retry.fallbackChains key that maps the old selector to the new one.`,
 		);
 	});
 
@@ -1416,7 +1416,10 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		const sessionManager = SessionManager.inMemory();
 		sessionManager.appendModelChange("disabled-extension/some-model");
 		// The registry reads the same settings as the session, as one install's do.
-		const settings = Settings.isolated({ modelRoles: { default: SONNET }, disabledProviders: ["disabled-extension"] });
+		const settings = Settings.isolated({
+			modelRoles: { default: SONNET },
+			disabledProviders: ["disabled-extension"],
+		});
 		const { session, modelFallbackMessage } = await start({
 			...authed(["anthropic"], { settings }),
 			sessionManager,
