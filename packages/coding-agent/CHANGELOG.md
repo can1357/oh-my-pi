@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the edit tool moving the line ending of an untouched line onto a duplicate of that line in a mixed CRLF and LF file, so each untouched line keeps its own ending ([#20390](https://github.com/can1357/oh-my-pi/pull/20390) by [@JamieJ5926](https://github.com/JamieJ5926)).
+
 ## [19.4.0] - 2026-11-30
 
 ### Breaking Changes
@@ -39,7 +43,6 @@
 
 ### Fixed
 
-- Fixed the edit tool moving the line ending of an untouched line onto a duplicate of that line in a mixed CRLF and LF file, so each untouched line keeps its own ending ([#20390](https://github.com/can1357/oh-my-pi/pull/20390) by [@JamieJ5926](https://github.com/JamieJ5926)).
 - An HTTP MCP server that answers `resources/templates/list` (or another resource/prompt listing) with 401/403 no longer puts omp into an endless OAuth refresh and re-attach loop; after one refresh the listing is logged and skipped, and the server stays connected ([#21130](https://github.com/can1357/oh-my-pi/issues/21130)).
 - `/copy` no longer lists empty assistant turns, such as a cancelled reply, that had nothing to copy ([#20869](https://github.com/can1357/oh-my-pi/issues/20869))
 - Fixed mouse input in `/settings` and other fullscreen screens when `tui.mouse` is off.
