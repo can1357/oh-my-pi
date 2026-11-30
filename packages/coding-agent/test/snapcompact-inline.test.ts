@@ -180,7 +180,8 @@ const thinkingKept = (messages: Message[]) =>
 
 describe("SnapcompactInlineTransformer", () => {
 	it("keeps the system prompt and tool output as text when no face covers them", async () => {
-		const text = `${LARGE} \u{10FFFF}`;
+		// U+0378 is unassigned: no face covers it, and half the text past the ? fallback's share keeps it all as text.
+		const text = `${LARGE}${"\u{378}".repeat(LARGE.length)}`;
 		const context = { systemPrompt: [text], messages: [userMessage("go"), toolResult("call_1", text)] };
 		const model = makeModel();
 		const render = spyOn(snapcompact, "renderMany");
