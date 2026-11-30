@@ -5,9 +5,12 @@ import {
 	getAnthropicCompactionPayload,
 	isTurnStartEntry,
 } from "@oh-my-pi/pi-agent-core/compaction";
+import { V2_RETAINED_MESSAGE_TOKEN_BUDGET } from "@oh-my-pi/pi-agent-core/compaction/compaction-v2-streaming";
 import {
+	type ImageContent,
 	coerceServiceTierByFamily,
 	type Model,
+	type TextContent,
 	type OpenAIResponsesHistoryPayload,
 	type ServiceTierByFamily,
 } from "@oh-my-pi/pi-ai";
@@ -233,6 +236,48 @@ function snapcompactHistoryBlocksForContext(
 	if (!archive) return undefined;
 	if (options?.transcript && options.collapseCompactedHistory) return undefined;
 	return snapcompact.historyBlocks(archive, snapcompactHistoryBlockOptions(archive, options));
+}
+
+/**
+ * Genuine user text from the summarized span `[start, end)`, kept as plain text
+ * beside a snapcompact archive. The archive's frames and text edges can drop
+ * chronological middle content, so the user's own messages are read back from
+ * the session path, newest first, under the retained-message token budget that
+ * native V2 compaction already uses (`compaction.v2RetainedMessageBudget`).
+ */
+function retainedUserTextBlocks(
+	path: readonly SessionEntry[],
+	start: number,
+	end: number,
+	maxTokens: number = V2_RETAINED_MESSAGE_TOKEN_BUDGET,
+): TextContent[] {
+	const kept: string[] = [];
+	let remaining = maxTokens;
+	for (let i = end - 1; i >= start && remaining > 0; i--) {
+		const entry = path[i];
+		if (entry.type !== "message" || entry.message.role !== "user") continue;
+		const text = userMessageText(entry.message.content).trim();
+		if (!text) continue;
+		// Same ~4 characters per token estimate the V2 replay builder uses.
+		const tokens = Math.ceil(text.length / 4);
+		if (tokens <= remaining) {
+			kept.push(text);
+			remaining -= tokens;
+		} else {
+			kept.push(text.slice(0, remaining * 4));
+			remaining = 0;
+		}
+	}
+	if (kept.length === 0) return [];
+	return [{ type: "text", text: kept.reverse().join("\n\n") }];
+}
+
+function userMessageText(content: string | (TextContent | ImageContent)[]): string {
+	if (typeof content === "string") return content;
+	return content
+		.filter((part): part is TextContent => part.type === "text")
+		.map(part => part.text)
+		.join("\n");
 }
 
 /** Reads validated OpenAI Responses replacement history from a compaction entry. */
@@ -625,6 +670,10 @@ export function buildSessionContext(
 		// Re-attach any archived snapcompact frames so the model can keep
 		// reading the archived history after every context rebuild.
 		const snapcompactArchive = snapcompact.getPreservedArchive(compaction.preserveData);
+		const snapcompactBlocks = snapcompactHistoryBlocksForContext(snapcompactArchive, options);
+		const userBlocks = snapcompactArchive
+			? retainedUserTextBlocks(path, resetBoundaryIdx + 1, firstKeptIdx >= 0 ? firstKeptIdx : compactionIdx)
+			: [];
 		const compactionSummaryMsg = createCompactionSummaryMessage(
 			compaction.summary,
 			compaction.tokensBefore,
@@ -632,7 +681,7 @@ export function buildSessionContext(
 			{
 				shortSummary: compaction.shortSummary,
 				providerPayload,
-				blocks: snapcompactHistoryBlocksForContext(snapcompactArchive, options),
+				blocks: userBlocks.length > 0 ? [...(snapcompactBlocks ?? []), ...userBlocks] : snapcompactBlocks,
 				warning: compaction.warning,
 				method: compaction.method,
 				tokensAfter: compaction.tokensAfter,
