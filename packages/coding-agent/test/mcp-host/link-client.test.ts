@@ -278,15 +278,16 @@ describe("modern MCP client operations", () => {
 	});
 
 	it("refuses a form that form mode does not allow before anything reaches the user", async () => {
-		const field = (properties: Record<string, unknown>, name: string) => ({
+		// One malformed field, refused by its name.
+		const field = (properties: Record<string, unknown>) => ({
 			schema: { type: "object", properties },
-			refusal: `with an unsupported field "${name}"`,
+			refusal: `with an unsupported field "${Object.keys(properties)[0]}"`,
 		});
-		const malformed: { schema: Record<string, unknown>; refusal: string }[] = [
-			field({ broken: null }, "broken"),
-			field({ picks: { type: "array" } }, "picks"),
-			field({ tags: { type: "array", items: { enum: ["a"], anyOf: [{ title: "no const" }] } } }, "tags"),
-			field({ count: { type: "integer", minimum: '1" onfocus="x' } }, "count"),
+		const malformed = [
+			field({ broken: null }),
+			field({ picks: { type: "array" } }),
+			field({ tags: { type: "array", items: { enum: ["a"], anyOf: [{ title: "no const" }] } } }),
+			field({ count: { type: "integer", minimum: '1" onfocus="x' } }),
 			// Not an object schema: there are no fields to show.
 			{ schema: { type: "array", properties: { name: { type: "string" } } }, refusal: "without an object schema" },
 			// A required field the form never shows could never be answered.
