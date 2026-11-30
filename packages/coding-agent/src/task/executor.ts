@@ -1199,6 +1199,8 @@ export interface MCPToolFollower {
 	 * {@link MCPToolView.onClose}.
 	 */
 	bind(session: MCPToolFollowerSession): void;
+	/** Refresh the bound session from the view's current tools now, not on the next tick; no-op before {@link bind}. */
+	sync(): Promise<void>;
 	/** Drop the subscription and close the view when the session was never created; no grants are handed over. */
 	dispose(): void;
 }
@@ -1272,13 +1274,17 @@ export function followMCPTools(
 	let session: MCPToolFollowerSession | undefined;
 	let pending = false;
 	let scheduled = false;
+	const refresh = (target: MCPToolFollowerSession): Promise<void> => {
+		pending = false;
+		const proxies = createMCPProxyTools(mcpManager, scope);
+		return target.refreshMCPTools(
+			reservedNames?.size ? proxies.filter(tool => !reservedNames.has(tool.name)) : proxies,
+		);
+	};
 	const flush = (): void => {
 		scheduled = false;
 		if (!session || !pending) return;
-		pending = false;
-		const proxies = createMCPProxyTools(mcpManager, scope);
-		const tools = reservedNames?.size ? proxies.filter(tool => !reservedNames.has(tool.name)) : proxies;
-		session.refreshMCPTools(tools).catch(error => {
+		refresh(session).catch(error => {
 			logger.warn("Subagent MCP tool refresh failed", {
 				error: error instanceof Error ? error.message : String(error),
 			});
@@ -1308,6 +1314,9 @@ export function followMCPTools(
 				onClose?.(closed);
 			});
 			if (pending) schedule();
+		},
+		async sync() {
+			if (session) await refresh(session);
 		},
 		dispose() {
 			unsubscribe();
@@ -4591,6 +4600,7 @@ function buildSubagentSessionOptions(
 		...spec.options,
 		mcpTools: mcpTools.length > 0 ? mcpTools : undefined,
 		mcpToolScope: mcpFollower?.scope,
+		syncMCPTools: mcpFollower ? () => mcpFollower.sync() : undefined,
 		customTools: customTools.length > 0 ? customTools : undefined,
 		settings,
 		sessionManager,
