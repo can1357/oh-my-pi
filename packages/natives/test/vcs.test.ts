@@ -420,6 +420,7 @@ describe.skipIf(process.platform === "win32")("post-checkout hook directory", ()
 		const root = await repository();
 		const wt = await worktree(root, "env");
 		const given = await hooksDirWith(
+			// oxlint-disable-next-line no-template-curly-in-string -- shell parameter expansion, not a JS template
 			'#!/bin/sh\nprintf "%s|%s" "${GIT_CONFIG_PARAMETERS-unset}" "${GIT_DIR-unset}" > "$PWD/env"\n',
 		);
 		const previous = process.env.GIT_DIR;
