@@ -42,7 +42,17 @@ providers:
 
 `provider-id` is the canonical provider key used across selection and auth lookup.
 
-`providers` is the only root key the registry consumes. Unknown root keys are not rejected by the current schema, but do not configure model behavior.
+`providers` is the only root key that configures model behavior. `providerIcons` sets picker marks (below). Unknown root keys are not rejected by the current schema.
+
+### Provider icons (`providerIcons`)
+
+```yaml
+providerIcons:
+   my-provider: provider-icons/my-provider-1a2b3c4d.png
+   other-gateway: provider:openai
+```
+
+Each entry sets a provider's mark in Tern's pickers (and, with `composer.providerIcon`, its composer model chip): an icon name (`cpu`), another provider's logo (`provider:openai`), or a picture file (`.png`, `.jpg`, `.gif`, `.webp`, `.bmp`, `.ico`, …; relative to `models.yml`'s directory, `~` expands), scaled to a 64×64 square. The `/model` hub's `Set icon` (F7) writes it. The map lives outside `providers` so builds that predate it, which reject a provider entry holding nothing they know, still load the file.
 
 ## Provider-level fields
 

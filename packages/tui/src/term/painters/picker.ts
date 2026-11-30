@@ -29,12 +29,11 @@ import type {
 } from "@oh-my-pi/pi-wire";
 import { flattenLine } from "../../text/sanitize";
 import type { UiNode } from "../../node";
-import { type Signal, signal } from "../../reactive";
 import type { Theme } from "../../theme/contract";
 import { formatKeyCaps, keyHintPlatform } from "../../theme/keys";
 import { padTo, spaces, truncate, visibleWidth, wrap } from "../../text/width";
 import { type Block, definePainter, EMPTY_BLOCK, type Hit, type PaintContext, type Painter } from "../paint";
-import { widgetState } from "../widgets";
+import { nodeState } from "../widgets";
 import { stack, styledText } from "./layout";
 
 // ─── Term facts ─────────────────────────────────────────────────────────────
@@ -132,21 +131,6 @@ export function pickerPage(node: UiNode): number {
 	return Math.max(1, pickerTerm(node).maxRows ?? PICKER_MAX_ROWS);
 }
 
-/**
- * A per-node terminal state signal shared by the `picker` widget and looks
- * (the hovered row): created on first use, so a painter reading it repaints
- * when the widget sets it.
- */
-export function pickerState<T>(node: UiNode, name: string, init: () => T): Signal<T> {
-	const map = widgetState(node);
-	let value = map.get(name) as Signal<T> | undefined;
-	if (!value) {
-		value = signal(init());
-		map.set(name, value as Signal<unknown>);
-	}
-	return value;
-}
-
 /** The item id under the pointer (set by the widget on pointer motion). */
 export const PICKER_HOVER = "hover";
 
@@ -196,7 +180,7 @@ export function pickerWindow(
 	visible: number,
 	key: string | undefined = (node.props() as TspPickerProps).query ?? undefined,
 ): { start: number; end: number } {
-	const state = pickerState<{ start: number; key: string | undefined } | null>(node, PICKER_WINDOW, () => null);
+	const state = nodeState<{ start: number; key: string | undefined } | null>(node, PICKER_WINDOW, () => null);
 	const last = state.peek();
 	const window = scrollWindow(total, index, visible, last !== null && last.key === key ? last.start : undefined);
 	if (last === null || last.start !== window.start || last.key !== key) state.set({ start: window.start, key });
@@ -470,6 +454,19 @@ export function sheetHit(node: UiNode, width: number, height: number): Hit {
 	return { row: 0, col: 0, width, height, node };
 }
 
+/** `body` framed in a box under `title`, with the {@link sheetHit} before `hits`: the sheet block of the default sheet and of looks that draw their own body. */
+export function boxedSheet(
+	node: UiNode,
+	theme: Theme,
+	width: number,
+	title: string | null | undefined,
+	body: readonly string[],
+	hits: readonly Hit[],
+): Block {
+	const rows = [boxTop(theme, width, title), ...body.map(row => boxRow(theme, width, row)), boxBottom(theme, width)];
+	return { rows, hits: [sheetHit(node, width, rows.length), ...hits] };
+}
+
 /** The default sheet: frame, head rows, search, list, preview, hint and notes. */
 export function paintPickerSheet(node: UiNode, cx: PaintContext): Block {
 	const width = cx.width;
@@ -497,8 +494,7 @@ export function paintPickerSheet(node: UiNode, cx: PaintContext): Block {
 	}
 	body.push(...paintPickerFooter(node, theme, inner));
 	const title = term.title === undefined ? props.title : term.title;
-	const rows = [boxTop(theme, width, title), ...body.map(row => boxRow(theme, width, row)), boxBottom(theme, width)];
-	return { rows, hits: [sheetHit(node, width, rows.length), ...hits] };
+	return boxedSheet(node, theme, width, title, body, hits);
 }
 
 const looks = new Map<string, Painter>();

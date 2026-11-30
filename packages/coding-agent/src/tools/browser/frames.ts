@@ -185,16 +185,21 @@ const frameAriaBaselines = new WeakMap<Frame, Map<string, AriaSnapshotBaseline>>
 /** Build the scoped operations for one already-resolved Puppeteer frame. */
 export function createFrameApi(frame: Frame, hooks: FrameApiHooks): BrowserFrameApi {
 	const call = (method: string, ...args: unknown[]): string =>
-		`frame.${method}(${args.map(arg => JSON.stringify(arg)).join(", ")})`;
+		`frame.${method}(${args.map(arg => JSON.stringify(arg) ?? "undefined").join(", ")})`;
 	const matchOptions = (selector: string) => ({ selector, zeroMatchAfterMs: hooks.zeroMatchAfterMs });
 	const first = (selector: string, signal: AbortSignal) =>
 		untilAborted(signal, () => frame.$(hooks.normalizeSelector(selector)));
-	/** A quick read of the first match of `selector`, evaluated in the page with `arg`. */
-	const evalFirst = <T>(label: string, selector: string, read: (element: Element, arg: string) => T, arg = "") =>
+	/** A quick read of the first match of `selector`, evaluated in the page with the supplied arguments. */
+	const evalFirst = <T>(
+		label: string,
+		selector: string,
+		read: (element: Element, ...args: string[]) => T,
+		...args: string[]
+	) =>
 		hooks.op(
 			label,
 			hooks.quickOpMs,
-			signal => untilAborted(signal, () => frame.$eval(hooks.normalizeSelector(selector), read, arg)),
+			signal => untilAborted(signal, () => frame.$eval(hooks.normalizeSelector(selector), read, ...args)),
 			matchOptions(selector),
 		);
 	/** An input action on the handle `resolve` finds for `selector`, disposed afterwards. */

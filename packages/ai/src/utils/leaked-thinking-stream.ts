@@ -48,10 +48,9 @@ import type {
 } from "../types";
 import {
 	clearStreamingPartialJson,
-	copyCursorExecResolved,
-	getStreamingPartialJson,
 	type StreamingPartialJsonCarrier,
 	setStreamingPartialJson,
+	syncToolCallSymbols,
 } from "./block-symbols";
 import { AssistantMessageEventStream } from "./event-stream";
 import {
@@ -75,18 +74,13 @@ type StreamingToolCall = ToolCall & StreamingPartialJsonCarrier;
 
 function cloneToolCall(source: StreamingToolCall): StreamingToolCall {
 	const block: StreamingToolCall = { ...source, arguments: source.arguments };
-	const partialJson = getStreamingPartialJson(source);
-	if (partialJson !== undefined) setStreamingPartialJson(block, partialJson);
-	copyCursorExecResolved(block, source);
+	syncToolCallSymbols(block, source);
 	return block;
 }
 
 function syncToolCall(target: StreamingToolCall, source: StreamingToolCall): void {
 	Object.assign(target, source);
-	const partialJson = getStreamingPartialJson(source);
-	if (partialJson === undefined) clearStreamingPartialJson(target);
-	else setStreamingPartialJson(target, partialJson);
-	copyCursorExecResolved(target, source);
+	syncToolCallSymbols(target, source);
 }
 
 /** Copy the replay-relevant state a source thinking block has gained so far. */
