@@ -611,12 +611,18 @@ function elicitRequestOf(connection: MCPServerConnection, method: string, params
 	if (params.mode !== undefined && params.mode !== "form") return fail(`in undeclared mode "${String(params.mode)}"`);
 	if (typeof params.message !== "string") return fail("without a message");
 	const schema = params.requestedSchema;
-	if (!isRecord(schema) || !isRecord(schema.properties)) return fail("without an object schema");
+	if (!isRecord(schema) || schema.type !== "object" || !isRecord(schema.properties)) {
+		return fail("without an object schema");
+	}
 	if (schema.required !== undefined && !isStringArray(schema.required)) return fail("with a malformed required list");
+	// A required field the form never shows could never be answered.
+	const fields = schema.properties;
+	const missing = schema.required?.find(name => !Object.hasOwn(fields, name));
+	if (missing !== undefined) return fail(`requiring a field it does not define "${missing}"`);
 	// No prototype: a field may be named `__proto__`.
 	const properties: Record<string, MCPElicitFieldSchema> = Object.create(null);
-	for (const name of Object.keys(schema.properties)) {
-		properties[name] = elicitFieldOf(schema.properties[name]) ?? fail(`with an unsupported field "${name}"`);
+	for (const name of Object.keys(fields)) {
+		properties[name] = elicitFieldOf(fields[name]) ?? fail(`with an unsupported field "${name}"`);
 	}
 	return {
 		message: params.message,

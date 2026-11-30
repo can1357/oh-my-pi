@@ -37,7 +37,7 @@ type ElicitContext = Pick<AgentToolContext, "ui" | "hasUI" | "toolCall">;
 
 /**
  * The elicitation handler of a request made for `ctx`, or undefined when it
- * cannot show the user a form (print, JSON and plain RPC modes, ACP clients
+ * cannot show the user a form (print and JSON modes, tool calls in plain RPC, ACP clients
  * without forms): the request then declares no elicitation, and a server must
  * not ask.
  *

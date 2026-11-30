@@ -48,36 +48,52 @@ const textarea = `<form><label>Notes <textarea name="notes"></textarea></label><
 const twoFields = `<form><label>A <input name="a"></label><label>B <input name="b"></label></form>`;
 
 describe("html form model", () => {
-	it("picks Submit, an action or Cancel with ←/→ on the Submit row, and presses it without submitting", () => {
-		const onAction = vi.fn();
-		const onCancel = vi.fn();
-		const onSubmit = vi.fn<(data: HtmlFormData, notes: OptionNote[]) => void>();
-		const model = new HtmlFormModel(
-			parseHtmlForm(`<form><label>Name <input name="name" required></label></form>`),
-			{ onSubmit, onCancel, onAction },
-			{ actions: [{ id: "decline", label: "Decline" }] },
-		);
-		model.key(keyEvent("tab")); // the Submit row
-		model.key(keyEvent("right")); // Decline
-		model.key(keyEvent("enter"));
-		expect(onAction).toHaveBeenCalledWith("decline");
-		model.key(keyEvent("left")); // Submit
-		model.key(keyEvent("left")); // wraps to Cancel, the form's own
-		model.key(keyEvent("enter"));
-		expect(onCancel).toHaveBeenCalledTimes(1);
-		// A click on the action's button in Tern.
-		model.action("action:decline", "actions/action:decline");
-		expect(onAction).toHaveBeenCalledTimes(2);
-		expect(onSubmit).not.toHaveBeenCalled();
+	describe("actions beside Cancel and Submit", () => {
+		/** A form with a required name and a Decline action, its keys on the Submit row. */
+		function onSubmitRow() {
+			const onAction = vi.fn();
+			const onCancel = vi.fn();
+			const onSubmit = vi.fn<(data: HtmlFormData, notes: OptionNote[]) => void>();
+			const model = new HtmlFormModel(
+				parseHtmlForm(`<form><label>Name <input name="name" required></label></form>`),
+				{ onSubmit, onCancel, onAction },
+				{ actions: [{ id: "decline", label: "Decline" }] },
+			);
+			const press = (...keys: string[]): void => {
+				for (const key of keys) model.key(keyEvent(key));
+			};
+			press("tab");
+			return { model, press, onAction, onCancel, onSubmit };
+		}
 
-		// Leaving the row forgets the pick: back on it, Enter submits.
-		model.key(keyEvent("left")); // Decline
-		model.key(keyEvent("shift+tab")); // the name field
-		for (const ch of "ada") model.key(keyEvent(ch));
-		model.key(keyEvent("tab")); // the Submit row again
-		model.key(keyEvent("enter"));
-		expect(onSubmit).toHaveBeenCalledWith({ name: "ada" }, []);
-		expect(onAction).toHaveBeenCalledTimes(2);
+		it("presses Decline once, without valid answers and without submitting, however often Enter repeats", () => {
+			const { press, onAction, onCancel, onSubmit } = onSubmitRow();
+			press("right", "enter", "enter");
+			expect(onAction).toHaveBeenCalledTimes(1);
+			expect(onAction).toHaveBeenCalledWith("decline");
+			press("right", "enter"); // Cancel, after the form already ended
+			expect(onCancel).not.toHaveBeenCalled();
+			expect(onSubmit).not.toHaveBeenCalled();
+		});
+
+		it("reaches the form's own Cancel with ← past Submit, and a click presses an action", () => {
+			const keys = onSubmitRow();
+			keys.press("left", "enter", "enter"); // wraps to Cancel
+			expect(keys.onCancel).toHaveBeenCalledTimes(1);
+
+			const click = onSubmitRow();
+			click.model.action("action:decline", "actions/action:decline");
+			expect(click.onAction).toHaveBeenCalledWith("decline");
+		});
+
+		it("forgets the pick when focus leaves the Submit row, so Enter there submits again", () => {
+			const { press, onAction, onSubmit } = onSubmitRow();
+			press("right", "shift+tab"); // Decline, then back to the name field
+			for (const ch of "ada") press(ch);
+			press("tab", "enter");
+			expect(onSubmit).toHaveBeenCalledWith({ name: "ada" }, []);
+			expect(onAction).not.toHaveBeenCalled();
+		});
 	});
 
 	it("flags rule breaks without blocking Submit, an empty required field once passed over", () => {

@@ -277,14 +277,25 @@ describe("modern MCP client operations", () => {
 		expect(tunnel.sent.filter(message => message.method === "tools/call")).toHaveLength(1);
 	});
 
-	it("refuses a form whose fields form mode does not allow before anything reaches the user", async () => {
-		const malformed: Record<string, unknown>[] = [
-			{ broken: null },
-			{ picks: { type: "array" } },
-			{ tags: { type: "array", items: { enum: ["a"], anyOf: [{ title: "no const" }] } } },
-			{ count: { type: "integer", minimum: '1" onfocus="x' } },
+	it("refuses a form that form mode does not allow before anything reaches the user", async () => {
+		const field = (properties: Record<string, unknown>, name: string) => ({
+			schema: { type: "object", properties },
+			refusal: `with an unsupported field "${name}"`,
+		});
+		const malformed: { schema: Record<string, unknown>; refusal: string }[] = [
+			field({ broken: null }, "broken"),
+			field({ picks: { type: "array" } }, "picks"),
+			field({ tags: { type: "array", items: { enum: ["a"], anyOf: [{ title: "no const" }] } } }, "tags"),
+			field({ count: { type: "integer", minimum: '1" onfocus="x' } }, "count"),
+			// Not an object schema: there are no fields to show.
+			{ schema: { type: "array", properties: { name: { type: "string" } } }, refusal: "without an object schema" },
+			// A required field the form never shows could never be answered.
+			{
+				schema: { type: "object", properties: { name: { type: "string" } }, required: ["name", "token"] },
+				refusal: 'requiring a field it does not define "token"',
+			},
 		];
-		for (const properties of malformed) {
+		for (const { schema, refusal } of malformed) {
 			const connection = await connect();
 			const tunnel = host.tunnel;
 			let asked = false;
@@ -295,21 +306,17 @@ describe("modern MCP client operations", () => {
 
 			const calling = rejectionOf(callTool(connection, "configure", {}, { elicit }));
 			const first = await tunnel.next("tools/call");
-			const [name] = Object.keys(properties);
 			tunnel.push({
 				id: first.id,
 				result: {
 					resultType: "input_required",
 					inputRequests: {
-						q: {
-							method: "elicitation/create",
-							params: { message: "Settings", requestedSchema: { type: "object", properties } },
-						},
+						q: { method: "elicitation/create", params: { message: "Settings", requestedSchema: schema } },
 					},
 				},
 			});
 
-			expect(String(await calling)).toContain(`with an unsupported field "${name}"`);
+			expect(String(await calling)).toContain(refusal);
 			expect(asked).toBe(false);
 		}
 	});
@@ -335,7 +342,7 @@ describe("modern MCP client operations", () => {
 		// The advice is the tool failure's, not the error's: the shared error also travels through the MCP host.
 		expect(elicitation.message).not.toContain("rpc-ui");
 		expect(elicitation.failure).toContain(
-			"next: The server asks questions, which omp can answer only where it can show a form",
+			"next: The server asks questions, which a tool call can answer only where omp can show it a form",
 		);
 		expect((await refusal({ sampling: {} })).failure).toContain("next: omp does not offer this capability");
 	});

@@ -320,7 +320,7 @@ function nextStep(error: MCPTransportError): string {
 		case "json_rpc":
 			if (error.rpc?.code === MCPErrorCode.MissingRequiredClientCapability) {
 				return requiredCapabilities(error.rpc).includes("elicitation")
-					? "The server asks questions, which omp can answer only where it can show a form: the TUI, --mode rpc-ui, or an ACP client with forms. Retrying here fails the same way."
+					? "The server asks questions, which a tool call can answer only where omp can show it a form: the TUI, --mode rpc-ui, or an ACP client with forms. Retrying here fails the same way."
 					: "omp does not offer this capability, so retrying fails the same way.";
 			}
 			return "Address the server-reported MCP error before retrying.";
