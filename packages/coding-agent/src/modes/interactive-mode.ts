@@ -572,6 +572,9 @@ function restartChildEnv(resumeToken: string | undefined, resumePrefix: readonly
 		const value = process.env[key];
 		if (value !== undefined) env[key] = value;
 	}
+	// A dotenv file can put these back into process.env after startup; only captured values may reach the replacement.
+	delete env[OSC_7577_TOKEN_ENV];
+	delete env[RESUME_PREFIX_ENV];
 	if (resumeToken) env[OSC_7577_TOKEN_ENV] = resumeToken;
 	if (resumePrefix) env[RESUME_PREFIX_ENV] = JSON.stringify(resumePrefix);
 	return env;
@@ -5986,7 +5989,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				stdin: "inherit",
 				stdout: "inherit",
 				stderr: "inherit",
-				...(resumeToken || resumePrefix ? { env: restartEnv } : {}),
+				env: restartEnv,
 			});
 			await postmortem.quit(await child.exited);
 		} catch (err) {

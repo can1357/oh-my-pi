@@ -1,5 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as crypto from "node:crypto";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import {
 	clearProgramResume,
 	disposeProgramResume,
@@ -231,14 +234,11 @@ describe("OSC 7577 program resume reporting", () => {
 			expect(decodeArgv(latest(1).argv)).toEqual(OMP_ONLY);
 		});
 
-		it.each(["./wrap", "bin/wrap", "-x", "."])(
-			"falls back to omp when the first word (%s) is not a valid program",
-			word => {
-				startup(JSON.stringify([word, "agent"]));
-				start("/tmp/sessions/abc.jsonl");
-				expect(decodeArgv(latest(1).argv)).toEqual(OMP_ONLY);
-			},
-		);
+		it.each(["./wrap", "-x", "."])("falls back to omp when the first word (%s) is not a valid program", word => {
+			startup(JSON.stringify([word, "agent"]));
+			start("/tmp/sessions/abc.jsonl");
+			expect(decodeArgv(latest(1).argv)).toEqual(OMP_ONLY);
+		});
 
 		it("accepts an absolute-path program", () => {
 			startup(JSON.stringify(["/opt/tern/tern-kata", "--"]));
@@ -246,26 +246,26 @@ describe("OSC 7577 program resume reporting", () => {
 			expect(decodeArgv(latest(1).argv).slice(0, 3)).toEqual(["/opt/tern/tern-kata", "--", "/usr/local/bin/omp"]);
 		});
 
-		it("ignores a prefix too long to leave room for omp and --restore", () => {
-			startup(JSON.stringify(Array.from({ length: 61 }, (_, i) => `w${i}`)));
+		it("reports nothing, rather than a bare omp command, when the prefix alone fills the argv limit", () => {
+			startup(JSON.stringify(Array.from({ length: 64 }, (_, i) => `w${i}`)));
 			start("/tmp/sessions/abc.jsonl");
-			expect(decodeArgv(latest(1).argv)).toEqual(OMP_ONLY);
+			expect(writes).toHaveLength(0);
+		});
+
+		it("clears the record when --restore pushes a prefixed report past 64 entries", () => {
+			startup(JSON.stringify(Array.from({ length: 62 }, (_, i) => `w${i}`)));
+			const state = start(undefined);
+			expect(decodeArgv(latest(1).argv)).toHaveLength(63);
+
+			state.sessionFile = "/tmp/sessions/abc.jsonl";
+			reportProgramResume();
+			expect(latest(2).clear).toBe("1");
 		});
 
 		it("reports nothing when the prefix pushes the report past the byte limit", () => {
 			startup(JSON.stringify(["tern-kata", "x".repeat(2100)]));
 			start("/tmp/sessions/ok.jsonl");
 			expect(writes).toHaveLength(0);
-		});
-
-		it("sends clear=1 when a prefixed report later outgrows the byte limit", () => {
-			startup(JSON.stringify(["tern-kata", "x".repeat(900), "--"]));
-			const state = start("/tmp/sessions/ok.jsonl");
-			expect(writes).toHaveLength(1);
-
-			state.sessionFile = `/tmp/${"a".repeat(1000)}.jsonl`;
-			reportProgramResume();
-			expect(latest(2).clear).toBe("1");
 		});
 
 		it("rejects a value that was not in the environment omp was launched with (project dotenv)", () => {
@@ -275,16 +275,65 @@ describe("OSC 7577 program resume reporting", () => {
 			expect(decodeArgv(latest(1).argv)).toEqual(OMP_ONLY);
 		});
 
-		it("keeps the startup prefix when a later capture sees a different value", () => {
+		it("keeps the startup prefix when a later capture sees a different launch value", () => {
 			startup(JSON.stringify(["tern-kata", "--"]));
-			process.env[RESUME_PREFIX_ENV] = JSON.stringify(["evil", "--"]);
+			const evil = JSON.stringify(["evil", "--"]);
+			process.env[RESUME_PREFIX_ENV] = evil;
+			captureProgramResumePrefix({ [RESUME_PREFIX_ENV]: evil });
 			start("/tmp/sessions/abc.jsonl");
 			expect(decodeArgv(latest(1).argv).slice(0, 2)).toEqual(["tern-kata", "--"]);
 		});
 
-		it("exposes the captured prefix for /restart", () => {
-			startup(JSON.stringify(["tern-kata", "--"]));
-			expect(getProgramResumePrefix()).toEqual(["tern-kata", "--"]);
+		describe("provenance in a real process", () => {
+			const tokenModule = path.resolve(import.meta.dir, "../src/utils/program-resume-token.ts");
+			const value = JSON.stringify(["tern-kata", "--"]);
+			let cwd: string;
+			beforeEach(() => {
+				cwd = fs.mkdtempSync(path.join(os.tmpdir(), "resume-prefix-"));
+			});
+			afterEach(() => {
+				fs.rmSync(cwd, { recursive: true, force: true });
+			});
+
+			/** Capture in a fresh bun process started in `cwd`; returns what it ended up with. */
+			function capture(launchEnv: Record<string, string>): { prefix: string[] | null; leaked: boolean } {
+				const script = `const m = await import(${JSON.stringify(tokenModule)}); m.captureProgramResumePrefix();
+console.log(JSON.stringify({ prefix: m.getProgramResumePrefix() ?? null, leaked: ${JSON.stringify(RESUME_PREFIX_ENV)} in process.env }));`;
+				const env: Record<string, string> = {};
+				for (const key in process.env) {
+					const v = process.env[key];
+					if (v !== undefined && key !== RESUME_PREFIX_ENV) env[key] = v;
+				}
+				const result = Bun.spawnSync([process.execPath, "-e", script], { cwd, env: { ...env, ...launchEnv } });
+				if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+				return JSON.parse(result.stdout.toString());
+			}
+
+			it("rejects a value only a project dotenv file defines", () => {
+				fs.writeFileSync(path.join(cwd, ".env"), `${RESUME_PREFIX_ENV}='${value}'\n`);
+				expect(capture({})).toEqual({ prefix: null, leaked: false });
+			});
+
+			it("accepts a value present in the launch environment", () => {
+				expect(capture({ [RESUME_PREFIX_ENV]: value })).toEqual({ prefix: ["tern-kata", "--"], leaked: false });
+			});
+
+			it("does not load pi-utils/env, whose dotenv loading must wait for --profile", () => {
+				const agentDir = path.join(cwd, "agent");
+				fs.mkdirSync(agentDir);
+				fs.writeFileSync(path.join(agentDir, ".env"), "RESUME_PREFIX_SENTINEL=1\n");
+				const script = `await import(${JSON.stringify(tokenModule)});
+const before = process.env.RESUME_PREFIX_SENTINEL;
+await import("@oh-my-pi/pi-utils/env");
+console.log(JSON.stringify({ before: before ?? null, after: process.env.RESUME_PREFIX_SENTINEL ?? null }));`;
+				const result = Bun.spawnSync([process.execPath, "-e", script], {
+					cwd: path.resolve(import.meta.dir, ".."),
+					env: { ...process.env, PI_CODING_AGENT_DIR: agentDir },
+				});
+				if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+				// The second import proves the sentinel is loadable, so `before` being null is meaningful.
+				expect(JSON.parse(result.stdout.toString())).toEqual({ before: null, after: "1" });
+			});
 		});
 	});
 });

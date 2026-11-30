@@ -1,0 +1,55 @@
+// Side-effect-free on import: `coding-agent/src/utils/program-resume-token.ts` loads before
+// the profile bootstrap, so it may import this module but never the `env` module.
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { parseEnv } from "node:util";
+
+/**
+ * Bun autoloads the project's dotenv files into `process.env` before user code
+ * runs — including inside `bun build --compile` binaries — so a snapshot of
+ * `Bun.env` is only pre-dotenv when autoloading was explicitly disabled. Linux
+ * keeps the original exec environment in procfs, which is authoritative.
+ * Returns `undefined` when no pre-dotenv snapshot is available.
+ */
+export function readLaunchEnv(): ReadonlyMap<string, string> | undefined {
+	if (process.platform === "linux") {
+		try {
+			const values = new Map<string, string>();
+			for (const entry of fs.readFileSync("/proc/self/environ", "utf8").split("\0")) {
+				const separator = entry.indexOf("=");
+				if (separator > 0) values.set(entry.slice(0, separator), entry.slice(separator + 1));
+			}
+			return values;
+		} catch {}
+	}
+	if (!process.execArgv.includes("--no-env-file")) return undefined;
+	const values = new Map<string, string>();
+	for (const key in Bun.env) {
+		const value = Bun.env[key];
+		if (value !== undefined) values.set(key, value);
+	}
+	return values;
+}
+
+/** Dotenv file names Bun autoloads from the launch directory, in precedence-ascending order, for `nodeEnv` (default `development`). */
+export function dotenvFileNames(
+	nodeEnv: string | undefined,
+): [project: string, mode: string, local: string, modeLocal: string] {
+	const mode = `.env.${nodeEnv || "development"}`;
+	return [".env", mode, ".env.local", `${mode}.local`];
+}
+
+/**
+ * Whether a dotenv file Bun may have autoloaded from `cwd` defines `key`. Without a
+ * launch snapshot `NODE_ENV` may itself come from dotenv, so the default
+ * `development` mode files are checked as well.
+ */
+export function dotenvDefinesKey(cwd: string, key: string, nodeEnv: string | undefined): boolean {
+	const names = new Set([...dotenvFileNames(nodeEnv), ...dotenvFileNames(undefined)]);
+	for (const name of names) {
+		try {
+			if (key in parseEnv(fs.readFileSync(path.join(cwd, name), "utf8"))) return true;
+		} catch {}
+	}
+	return false;
+}

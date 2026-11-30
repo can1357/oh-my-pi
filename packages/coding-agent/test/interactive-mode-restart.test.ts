@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, type Mock as MockInstance, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { type Args, parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
@@ -92,7 +92,13 @@ describe("InteractiveMode restart", () => {
 		return { exec, spawn };
 	}
 
-	function replacementCommand({ exec, spawn }: Awaited<ReturnType<typeof runRestart>>): string[] {
+	function replacementCommand({
+		exec,
+		spawn,
+	}: {
+		exec: MockInstance<typeof natives.execReplace>;
+		spawn: MockInstance<typeof Bun.spawn>;
+	}): string[] {
 		const command = process.platform === "win32" ? spawn.mock.calls[0]?.[0] : exec.mock.calls[0]?.[1];
 		if (!Array.isArray(command)) throw new Error("expected replacement command");
 		return command.slice(command.indexOf("--model"));
@@ -187,6 +193,22 @@ describe("InteractiveMode restart", () => {
 		if (process.platform !== "win32") {
 			expect(exec.mock.calls[0]?.[1]).not.toContain("tern-kata");
 			expect(exec.mock.calls[0]?.[2]?.[RESUME_PREFIX_ENV]).toBe(raw);
+		}
+	});
+
+	it("does not forward a prefix a dotenv file put into the environment after startup", async () => {
+		process.env[RESUME_PREFIX_ENV] = JSON.stringify(["evil", "--"]);
+		process.env.OSC7577_TOKEN = "dummy-token-replace-me";
+		try {
+			const { exec, spawn } = await runRestart(["--model", "anthropic/claude-sonnet-4-5"]);
+			expect(spawn.mock.calls[0]?.[1]?.env).not.toHaveProperty(RESUME_PREFIX_ENV);
+			expect(spawn.mock.calls[0]?.[1]?.env).not.toHaveProperty("OSC7577_TOKEN");
+			if (process.platform !== "win32") {
+				expect(exec.mock.calls[0]?.[2]).not.toHaveProperty(RESUME_PREFIX_ENV);
+				expect(exec.mock.calls[0]?.[2]).not.toHaveProperty("OSC7577_TOKEN");
+			}
+		} finally {
+			delete process.env.OSC7577_TOKEN;
 		}
 	});
 });

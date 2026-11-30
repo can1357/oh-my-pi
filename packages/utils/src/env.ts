@@ -3,6 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { parseEnv } from "node:util";
 import { getAgentDir, getConfigRootDir, getProjectDir, refreshDirsFromEnv } from "./dirs";
+import { dotenvFileNames, readLaunchEnv } from "./launch-env";
 import { isBunTestRuntime } from "./test-runtime";
 
 export * from "./test-runtime";
@@ -109,30 +110,6 @@ export function stripGitRepoLocationEnv(
 	}
 }
 
-// Bun autoloads the project's dotenv files into `process.env` before user code
-// runs — including inside `bun build --compile` binaries — so a snapshot of
-// `Bun.env` is only pre-dotenv when autoloading was explicitly disabled. Linux
-// keeps the original exec environment in procfs, which is authoritative.
-function readLaunchEnv(): ReadonlyMap<string, string> | undefined {
-	if (process.platform === "linux") {
-		try {
-			const values = new Map<string, string>();
-			for (const entry of fs.readFileSync("/proc/self/environ", "utf8").split("\0")) {
-				const separator = entry.indexOf("=");
-				if (separator > 0) values.set(entry.slice(0, separator), entry.slice(separator + 1));
-			}
-			return values;
-		} catch {}
-	}
-	if (!process.execArgv.includes("--no-env-file")) return undefined;
-	const values = new Map<string, string>();
-	for (const key in Bun.env) {
-		const value = Bun.env[key];
-		if (value !== undefined) values.set(key, value);
-	}
-	return values;
-}
-
 const launchEnvValues = readLaunchEnv();
 const projectEnvNamesLoadedByOmp = new Set<string>();
 
@@ -159,12 +136,12 @@ function filterChildShellEnvInternal(
 ): Record<string, string> {
 	const runtimeLaunchEnvValues = env === Bun.env || env === process.env ? launchEnvValues : undefined;
 	const result = filterProcessEnv(env);
-	const projectEnv = parseEnvFile(path.join(cwd, ".env"));
 	const launchNodeEnv = runtimeLaunchEnvValues ? runtimeLaunchEnvValues.get("NODE_ENV") : env.NODE_ENV;
-	const nodeEnvName = `.env.${launchNodeEnv || "development"}`;
+	const [projectName, nodeEnvName, localName, modeLocalName] = dotenvFileNames(launchNodeEnv);
+	const projectEnv = parseEnvFile(path.join(cwd, projectName));
 	const modeEnv = parseEnvFile(path.join(cwd, nodeEnvName));
-	const localEnv = parseEnvFile(path.join(cwd, ".env.local"));
-	const modeLocalEnv = parseEnvFile(path.join(cwd, `${nodeEnvName}.local`));
+	const localEnv = parseEnvFile(path.join(cwd, localName));
+	const modeLocalEnv = parseEnvFile(path.join(cwd, modeLocalName));
 	const launchEnv = { ...projectEnv, ...modeEnv, ...localEnv, ...modeLocalEnv };
 	const expandedLaunchEnv = {
 		...expandDotenvValues(projectEnv, result),

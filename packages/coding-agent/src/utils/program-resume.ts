@@ -3,16 +3,16 @@
  * (https://www.superlogical.com/rex/docs/build/program-resume).
  *
  * When the host terminal supplies `OSC7577_TOKEN`, omp captures it in memory
- * and removes it from `process.env` so child processes (tools, subagents,
- * shells, MCP/LSP servers) never inherit it. As the session starts, persists
+ * and removes it from `process.env`, so code that reads `process.env` or spawns
+ * with an explicit env does not see it. As the session starts, persists
  * to disk, switches, forks, or changes working directory, omp reports its
  * exact `--restore` command and working directory authenticated with SHA-256.
  *
  * Per protocol:
  * - User-initiated quit (`shutdown()`) sends `clear=1` so the exited session
  *   is not brought back on the next terminal restart.
- * - `/restart` does NOT send `clear=1` and forwards the captured token only to
- *   the replacement omp process on the same PTY.
+ * - `/restart` does NOT send `clear=1` and forwards the captured token and launcher
+ *   prefix only to the replacement omp process on the same PTY.
  * - SIGHUP, SIGTERM, terminal loss, and crashes do NOT send `clear=1`.
  * - Resuming from a stop (`SIGCONT`) re-emits a fresh report with the current
  *   timestamp.
