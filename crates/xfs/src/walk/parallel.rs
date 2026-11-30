@@ -810,6 +810,10 @@ impl<K: Sink> Ctx<K> {
 	/// halted. Unreadable directories are reported.
 	async fn chain(&self, st: &mut Scratch<K::State>, mut job: Job) {
 		loop {
+			// Native listings never suspend, and the queue hands over jobs
+			// without waiting: spend the task's coop budget so the walk's
+			// consumer, an abort and other tasks still get the worker.
+			tokio::task::consume_budget().await;
 			if self.shared.halted() {
 				break;
 			}
