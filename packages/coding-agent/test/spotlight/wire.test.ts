@@ -19,7 +19,7 @@ import {
 	type SpotlightExperimentOptions,
 	startSpotlightExperiment,
 } from "@oh-my-pi/pi-coding-agent/spotlight/session";
-import { countTokens } from "@oh-my-pi/pi-coding-agent/spotlight/shape/shape";
+import { countTokens, SHAPE_INTENT_PROBE, SHAPE_PROBE } from "@oh-my-pi/pi-coding-agent/spotlight/shape/shape";
 import { SPOTLIGHT_ENTRY } from "@oh-my-pi/pi-coding-agent/spotlight/types";
 import { StencilCredential } from "@oh-my-pi/pi-coding-agent/stencil/credential";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
@@ -91,6 +91,20 @@ function spotlightClient(spotlightFetch: typeof fetch, timeoutMs = 2_000): Spotl
 		credential,
 		fetch: spotlightFetch,
 	});
+}
+
+/** Spotlight scoring items that contain `match` 1 and every other item `low`. */
+function matchClient(match: string, low: number): SpotlightClient {
+	return spotlightClient(fakeSpotlight({ score: item => (item.includes(match) ? 1 : low) }));
+}
+
+/** Scores one item through a fresh scorer, as one shaped call would. */
+async function scoreOnce(client: SpotlightClient) {
+	const scorer = new RecordingScorer(client, "low");
+	return {
+		scores: await scorer.score(["a"], buildCallContext([], "x", "./ingest.sh", undefined)),
+		usage: scorer.usage,
+	};
 }
 
 /** A tool session with the experiment on, shaping the tools `shares.tools` names (default all). */
@@ -208,7 +222,7 @@ describe("spotlight shaping hooks", () => {
 	});
 
 	it("cuts a long bash output to the lines Spotlight ranks highest and journals its size", async () => {
-		const client = spotlightClient(fakeSpotlight({ score: item => (item.includes("ERROR") ? 1 : 0) }));
+		const client = matchClient("ERROR", 0);
 		const { session, manager } = await experimentSession(client);
 		vi.spyOn(bashExecutor, "executeBash").mockResolvedValue(bashOutput(LONG_LOG));
 
@@ -226,7 +240,7 @@ describe("spotlight shaping hooks", () => {
 	});
 
 	it("keeps a trace on the result: tokens saved, the original as an artifact, its heat and kept lines", async () => {
-		const client = spotlightClient(fakeSpotlight({ score: item => (item.includes("ERROR") ? 1 : 0.1) }));
+		const client = matchClient("ERROR", 0.1);
 		const { session, manager } = await experimentSession(client);
 		vi.spyOn(bashExecutor, "executeBash").mockResolvedValue(bashOutput(LONG_LOG));
 
@@ -268,6 +282,31 @@ describe("spotlight shaping hooks", () => {
 		expect(kept2.details?.spotlight?.original).toBeUndefined();
 	});
 
+	it("sends the intent-grounded probe when the call has an intent and falls back to SHAPE_PROBE when empty", async () => {
+		const probes: string[] = [];
+		const client = spotlightClient((async (_url: string | URL | Request, init?: RequestInit) => {
+			const body = JSON.parse(String(init?.body)) as {
+				items: string[];
+				questions: Record<string, { probe: string }>;
+			};
+			probes.push(body.questions.line.probe);
+			return Response.json({
+				answers: { line: { scores: body.items.map(() => 0.5) } },
+				usage: { input_tokens: 42 },
+			});
+		}) as typeof fetch);
+
+		const withIntent = new RecordingScorer(client, "med");
+		await withIntent.score(["a", "b"], buildCallContext([], "x", "rg foo", "find foo callers"));
+		expect(withIntent.params?.probe).toBe(SHAPE_INTENT_PROBE);
+
+		const withoutIntent = new RecordingScorer(client, "med");
+		await withoutIntent.score(["a", "b"], buildCallContext([], "x", "rg foo", "   "));
+		expect(withoutIntent.params?.probe).toBe(SHAPE_PROBE);
+
+		expect(probes).toEqual([SHAPE_INTENT_PROBE, SHAPE_PROBE]);
+	});
+
 	it("falls back to unranked shaping when Spotlight times out, and the call still returns its output", async () => {
 		const client = spotlightClient(fakeSpotlight({ hang: true }), 30);
 		const scorer = new RecordingScorer(client, "low");
@@ -298,11 +337,7 @@ describe("spotlight shaping hooks", () => {
 		});
 		let missing = 0;
 		client.onCredentialMissing = () => missing++;
-		const ctx = buildCallContext([], "x", "./ingest.sh", undefined);
-		const score = async () => {
-			const scorer = new RecordingScorer(client, "low");
-			return { scores: await scorer.score(["a"], ctx), usage: scorer.usage };
-		};
+		const score = () => scoreOnce(client);
 
 		// The warm-up finds no credential too, but leaves it to the first ranking: one report below, not two.
 		client.warm();
@@ -343,11 +378,7 @@ describe("spotlight access denial", () => {
 		});
 		const denied: string[] = [];
 		client.onAccessDenied = reason => denied.push(reason);
-		const ctx = buildCallContext([], "x", "./ingest.sh", undefined);
-		const score = async () => {
-			const scorer = new RecordingScorer(client, "low");
-			return { scores: await scorer.score(["a"], ctx), usage: scorer.usage };
-		};
+		const score = () => scoreOnce(client);
 
 		for (let call = 0; call < 3; call++) {
 			const result = await score();
@@ -376,7 +407,7 @@ const BIG_SOURCE = Array.from(
 
 describe("spotlight holdout", () => {
 	it("gives a held-out bash cut plain's output, and traces the cut it would have made", async () => {
-		const client = spotlightClient(fakeSpotlight({ score: item => (item.includes("ERROR") ? 1 : 0.1) }));
+		const client = matchClient("ERROR", 0.1);
 		const held = await experimentSession(client, {}, { holdout: 1 });
 		const plain = await plainSession();
 		vi.spyOn(bashExecutor, "executeBash").mockResolvedValue(bashOutput(LONG_LOG));
@@ -635,7 +666,7 @@ describe("spotlight plain baseline", () => {
 	}
 
 	it("counts a spilled bash output's saving against the capped text plain shows, not the whole artifact", async () => {
-		const client = spotlightClient(fakeSpotlight({ score: item => (item.includes("ERROR") ? 1 : 0.1) }));
+		const client = matchClient("ERROR", 0.1);
 		const shaping = await experimentSession(client);
 		await spill(shaping.manager);
 
@@ -655,7 +686,7 @@ describe("spotlight plain baseline", () => {
 	});
 
 	it("cuts a rerun of a spilled output like the first run, rather than showing it whole as a re-ask", async () => {
-		const client = spotlightClient(fakeSpotlight({ score: item => (item.includes("ERROR") ? 1 : 0.1) }));
+		const client = matchClient("ERROR", 0.1);
 		const { session, manager } = await experimentSession(client);
 		await spill(manager);
 		const bash = new BashTool(session);
@@ -685,24 +716,25 @@ describe("spotlight column-capped output", () => {
 	}));
 	const FULL = JSON.stringify({ items: ITEMS });
 
-	it("gives a short cut of the whole artifact over the column cap's preview, counting what it costs", async () => {
-		const client = spotlightClient(fakeSpotlight({ score: item => (item.includes("on_hold") ? 1 : 0.05) }));
-		const { session, manager } = await experimentSession(client);
+	/** Runs `./orders.sh` whose bash result is the column cap's `preview` of the saved whole output. */
+	async function cappedRun(preview: string, extra: Partial<bashExecutor.BashResult> = {}, timeout?: number) {
+		const { session, manager } = await experimentSession(matchClient("on_hold", 0.05));
 		const artifactId = await manager.saveArtifact(FULL);
 		if (artifactId === undefined) throw new Error("the in-memory session keeps artifacts");
-		const preview = `${FULL.slice(0, 768)}…`;
-		const capped: bashExecutor.BashResult = {
+		vi.spyOn(bashExecutor, "executeBash").mockResolvedValue({
 			...bashOutput(preview),
 			artifactId,
 			totalBytes: FULL.length,
 			columnMax: 768,
 			columnTruncatedLines: 1,
 			columnTruncatedRange: { first: 1, last: 1 },
-		};
-		vi.spyOn(bashExecutor, "executeBash").mockResolvedValue(capped);
+			...extra,
+		});
+		return new BashTool(session).execute("b1", { command: "./orders.sh", timeout });
+	}
 
-		const result = await new BashTool(session).execute("b1", { command: "./orders.sh" });
-
+	it("gives a short cut of the whole artifact over the column cap's preview, counting what it costs", async () => {
+		const result = await cappedRun(`${FULL.slice(0, 768)}…`);
 		const trace = result.details?.spotlight;
 		expect(trace?.inChars).toBe(FULL.length);
 		expect(resultText(result)).toContain("317|item317|on_hold");
@@ -712,26 +744,12 @@ describe("spotlight column-capped output", () => {
 	});
 
 	it("still says a timed-out command timed out when its cut comes from the artifact", async () => {
-		const client = spotlightClient(fakeSpotlight({ score: item => (item.includes("on_hold") ? 1 : 0.05) }));
-		const { session, manager } = await experimentSession(client);
-		const artifactId = await manager.saveArtifact(FULL);
-		if (artifactId === undefined) throw new Error("the in-memory session keeps artifacts");
 		// The sink puts its timeout notice above the preview; the artifact holds only what the command printed.
-		const preview = `[timed out after 1s]\n${FULL.slice(0, 768)}…`;
-		const timedOut: bashExecutor.BashResult = {
-			...bashOutput(preview),
-			exitCode: undefined,
-			timedOut: true,
-			artifactId,
-			totalBytes: FULL.length,
-			columnMax: 768,
-			columnTruncatedLines: 1,
-			columnTruncatedRange: { first: 1, last: 1 },
-		};
-		vi.spyOn(bashExecutor, "executeBash").mockResolvedValue(timedOut);
-
-		const result = await new BashTool(session).execute("b1", { command: "./orders.sh", timeout: 1 });
-
+		const result = await cappedRun(
+			`[timed out after 1s]\n${FULL.slice(0, 768)}…`,
+			{ exitCode: undefined, timedOut: true },
+			1,
+		);
 		expect(result.details?.spotlight?.inChars).toBe(FULL.length);
 		expect(result.isError).toBe(true);
 		expect(resultText(result).match(/\[timed out after 1s\]/g)).toHaveLength(1);

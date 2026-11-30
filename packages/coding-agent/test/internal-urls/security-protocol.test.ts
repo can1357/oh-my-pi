@@ -13,6 +13,14 @@ let temporaryRoot = "";
 let repositoryRoot = "";
 let store: SecurityStore;
 
+const resolve = (url: string) => InternalUrlRouter.instance().resolve(`security://${url}`, { cwd: repositoryRoot });
+
+async function bundleOf(scanId: string) {
+	const bundle = await store.getBundle(scanId);
+	if (!bundle) throw new Error(`Missing fixture bundle ${scanId}`);
+	return bundle;
+}
+
 beforeEach(async () => {
 	temporaryRoot = await fs.mkdtemp(path.join(os.tmpdir(), "omp-security-protocol-"));
 	repositoryRoot = path.join(temporaryRoot, "repo");
@@ -73,23 +81,19 @@ describe("security://", () => {
 	});
 
 	test("finding detail renders and strips terminal control sequences", async () => {
-		const bundle = await store.getBundle("secscan_sariffixture");
-		const finding = bundle?.findings[0];
-		expect(finding).toBeDefined();
-		if (!finding) return;
+		const bundle = await bundleOf("secscan_sariffixture");
+		const finding = bundle.findings[0];
+		if (!finding) throw new Error("Expected a fixture finding");
 		finding.title = "unsafe\u001b[31m title";
 		await store.putBundle(bundle);
-		const resource = await InternalUrlRouter.instance().resolve(
-			`security://scans/secscan_sariffixture/findings/${finding.id}`,
-			{ cwd: repositoryRoot },
-		);
+		const resource = await resolve(`scans/secscan_sariffixture/findings/${finding.id}`);
 		expect(resource.content).not.toContain("\u001b");
 	});
 
 	test("validated findings show their status in the list and status, time, and summary in the detail page", async () => {
 		const scanId = "secscan_sariffixture";
-		const bundle = await store.getBundle(scanId);
-		const finding = bundle?.findings[0];
+		const bundle = await bundleOf(scanId);
+		const finding = bundle.findings[0];
 		if (!finding) throw new Error("expected a SARIF finding");
 		const router = InternalUrlRouter.instance();
 		const listUrl = `security://scans/${scanId}/findings`;
@@ -159,8 +163,7 @@ describe("security://", () => {
 	});
 
 	test("public resources recursively redact private account and token metadata", async () => {
-		const bundle = await store.getBundle("secscan_codexfixture");
-		if (!bundle) throw new Error("expected fixture bundle");
+		const bundle = await bundleOf("secscan_codexfixture");
 		bundle.scan.provenance.metadata = {
 			operationId: "secop_public",
 			nested: {
@@ -170,9 +173,7 @@ describe("security://", () => {
 			},
 		};
 		await store.putBundle(bundle);
-		const resource = await InternalUrlRouter.instance().resolve("security://scans/secscan_codexfixture/provenance", {
-			cwd: repositoryRoot,
-		});
+		const resource = await resolve("scans/secscan_codexfixture/provenance");
 		expect(resource.content).toContain("secop_public");
 		expect(resource.content).toContain("visible");
 		expect(resource.content).not.toContain("workspace-secret");
@@ -186,10 +187,9 @@ describe("security://", () => {
 				cwd: repositoryRoot,
 			}),
 		).rejects.toThrow("Unknown security resource");
-		const bundle = await store.getBundle("secscan_sariffixture");
-		const findingId = bundle?.findings[0]?.id;
-		expect(findingId).toBeDefined();
-		if (!findingId) return;
+		const bundle = await bundleOf("secscan_sariffixture");
+		const findingId = bundle.findings[0]?.id;
+		if (!findingId) throw new Error("Expected a fixture finding");
 		await expect(
 			InternalUrlRouter.instance().resolve(`security://scans/secscan_sariffixture/findings/${findingId}/extra`, {
 				cwd: repositoryRoot,
@@ -205,14 +205,10 @@ describe("security://", () => {
 	});
 
 	test("large untrusted reports are bounded", async () => {
-		const bundle = await store.getBundle("secscan_codexfixture");
-		expect(bundle).not.toBeNull();
-		if (!bundle) return;
+		const bundle = await bundleOf("secscan_codexfixture");
 		bundle.report = `${"line\n".repeat(10_000)}\u001b[31mTAIL`;
 		await store.putBundle(bundle);
-		const resource = await InternalUrlRouter.instance().resolve("security://scans/secscan_codexfixture/report", {
-			cwd: repositoryRoot,
-		});
+		const resource = await resolve("scans/secscan_codexfixture/report");
 		expect(Buffer.byteLength(resource.content)).toBeLessThanOrEqual(50 * 1024);
 		expect(resource.content).not.toContain("\u001b");
 		expect(resource.notes?.join(" ")).toContain("truncated");

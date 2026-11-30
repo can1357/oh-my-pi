@@ -10,8 +10,10 @@
 import { streamSimple } from "@oh-my-pi/pi-ai";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import {
+	type BenchOutputDeps,
 	type BenchRuntime,
 	createDefaultBenchRuntime,
+	resolveBenchOutput,
 	resolveBenchTargets,
 	type StreamSimpleFn,
 } from "../cli/bench-runtime";
@@ -38,15 +40,12 @@ export interface IfBenchCommandArgs {
 	};
 }
 
-export interface IfBenchDependencies {
+export interface IfBenchDependencies extends BenchOutputDeps {
 	createRuntime?: () => Promise<BenchRuntime>;
 	streamSimple?: StreamSimpleFn;
 	now?: () => number;
 	randomSessionId?: () => string;
 	sleep?: (ms: number) => Promise<void>;
-	writeStdout?: (text: string) => void;
-	writeStderr?: (text: string) => void;
-	setExitCode?: (code: number) => void;
 	stdoutIsTTY?: boolean;
 }
 
@@ -75,13 +74,7 @@ export async function runIfBenchCommand(
 	// Fail on an unusable array length before opening the auth vault.
 	initialArray(arrayLength);
 
-	const writeStdout = deps.writeStdout ?? ((text: string) => process.stdout.write(text));
-	const writeStderr = deps.writeStderr ?? ((text: string) => process.stderr.write(text));
-	const setExitCode =
-		deps.setExitCode ??
-		((code: number) => {
-			process.exitCode = code;
-		});
+	const { writeStdout, writeStderr, setExitCode } = resolveBenchOutput(deps);
 	const interactive = deps.stdoutIsTTY ?? process.stdout.isTTY === true;
 	const stdout: LiveBoardOutput = {
 		isTTY: interactive && !json,

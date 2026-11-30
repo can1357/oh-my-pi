@@ -3,214 +3,98 @@ import { extractTemporal, parseNlDate } from "@oh-my-pi/pi-mnemopi/core/temporal
 
 const REF = new Date("2026-05-20T15:30:00Z"); // Wednesday
 
-function iso(value: Date): string {
-	return value.toISOString().slice(0, 10);
-}
-
 describe("temporal parser", () => {
-	it("extracts ISO absolute dates", () => {
-		const result = extractTemporal("Meeting was on 2026-05-15", REF);
-		expect(result.event_date).toBe("2026-05-15");
-		expect(result.event_date_precision).toBe("day");
-		expect(result.temporal_tags).toEqual(["2026-05-15", "week-20-2026", "friday"]);
-		expect(result.primary_signal).toBe("2026-05-15");
+	it.each([
+		["Meeting was on 2026-05-15", "2026-05-15", "day", ["2026-05-15", "week-20-2026", "friday"]],
+		["Bad leap day 2026-02-29", null, "unknown", []],
+		["today", "2026-05-20", "day", ["2026-05-20", "wednesday"]],
+		["yesterday", "2026-05-19", "day", ["2026-05-19", "tuesday", "yesterday"]],
+		["tomorrow", "2026-05-21", "day", ["2026-05-21", "thursday", "tomorrow"]],
+		["last Monday", "2026-05-11", "day", ["2026-05-11", "week-20-2026", "monday", "last"]],
+		["this Monday", "2026-05-18", "day", ["2026-05-18", "week-21-2026", "monday", "this"]],
+		["next Monday", "2026-05-25", "day", ["2026-05-25", "week-22-2026", "monday", "next"]],
+		["on Monday we discussed the API", "2026-05-18", "day", ["2026-05-18", "week-21-2026", "monday"]],
+		["on Wednesday we discussed the API", "2026-05-20", "day", ["2026-05-20", "week-21-2026", "wednesday"]],
+		["this week", "2026-05-20", "week", ["week-21-2026", "this-week"]],
+		["last week", "2026-05-13", "week", ["week-20-2026", "last-week"]],
+		["next week", "2026-05-27", "week", ["week-22-2026", "next-week"]],
+		["last month", "2026-04-01", "month", ["2026-04", "last-month"]],
+		["next month", "2026-06-01", "month", ["2026-06", "next-month"]],
+		["last year", "2025-01-01", "year", ["2025", "last-year"]],
+		["next year", "2027-01-01", "year", ["2027", "next-year"]],
+		["2 days ago", "2026-05-18", "day", ["2026-05-18", "2-days-ago"]],
+		["3 hours ago", "2026-05-20", "day", ["2026-05-20", "3-hours-ago"]],
+		["2 weeks back", "2026-05-06", "week", ["2026-05-06", "2-weeks-ago"]],
+		["in 3 weeks", "2026-06-10", "week", ["2026-06-10", "in-3-weeks"]],
+		["in 2 months", "2026-07-19", "week", ["2026-07-19", "in-2-months"]],
+		["recently updated the server", "2026-05-20", "relative", ["recently"]],
+		["a while ago we changed the server", "2026-05-20", "relative", ["vague"]],
+	] as const)("extracts dates and tags for %s", (text, event_date, event_date_precision, temporal_tags) => {
+		expect(extractTemporal(text, REF)).toMatchObject({ event_date, event_date_precision, temporal_tags });
 	});
 
-	it("rejects invalid ISO dates and falls through", () => {
-		const result = extractTemporal("Bad leap day 2026-02-29", REF);
-		expect(result.event_date).toBeNull();
-		expect(result.event_date_precision).toBe("unknown");
-		expect(result.temporal_tags).toEqual([]);
+	it.each([
+		["US 05/20/2026", "2026-05-20"],
+		["EU 20/05/2026", "2026-05-20"],
+		["Short year 5/20/26", "2026-05-20"],
+		["Impossible 31/02/2026", null],
+		["Shipped May 20, 2026", "2026-05-20"],
+		["Shipped May 20th", "2026-05-20"],
+		["Shipped Sep 7", "2026-09-07"],
+		["Invalid Feb 30", null],
+	] as const)("parses calendar date %s", (text, date) => {
+		expect(extractTemporal(text, REF).event_date).toBe(date);
 	});
 
-	it("parses slash dates with Python's US/EU heuristic", () => {
-		expect(extractTemporal("US date 05/20/2026", REF).event_date).toBe("2026-05-20");
-		expect(extractTemporal("EU date 20/05/2026", REF).event_date).toBe("2026-05-20");
-		expect(extractTemporal("Short year 5/20/26", REF).event_date).toBe("2026-05-20");
-		expect(extractTemporal("Impossible 31/02/2026", REF).event_date).toBeNull();
+	it.each([
+		["last month", "2026-01-15T00:00:00Z", "2025-12-01"],
+		["next month", "2026-12-15T00:00:00Z", "2027-01-01"],
+		["yesterday", "2026-05-20", "2026-05-19"],
+		["yesterday", "2026-05-20T02:00:00", "2026-05-19"],
+		["yesterday", "2026-05-20T02:00:00Z", "2026-05-19"],
+	] as const)("handles %s with reference %s", (text, reference, date) => {
+		expect(extractTemporal(text, reference).event_date).toBe(date);
 	});
 
-	it("parses named month dates using the reference year when omitted", () => {
-		expect(extractTemporal("Shipped May 20, 2026", REF).event_date).toBe("2026-05-20");
-		expect(extractTemporal("Shipped May 20th", REF).event_date).toBe("2026-05-20");
-		expect(extractTemporal("Shipped Sep 7", REF).event_date).toBe("2026-09-07");
-		expect(extractTemporal("Invalid Feb 30", REF).event_date).toBeNull();
-	});
-
-	it("extracts relative dates deterministically", () => {
-		let result = extractTemporal("I had a meeting today", REF);
-		expect(result.event_date).toBe("2026-05-20");
-		expect(result.event_date_precision).toBe("day");
-		expect(result.temporal_tags).toEqual(["2026-05-20", "wednesday"]);
-
-		result = extractTemporal("I had a meeting yesterday", REF);
-		expect(result.event_date).toBe("2026-05-19");
-		expect(result.event_date_precision).toBe("day");
-		expect(result.temporal_tags).toEqual(["2026-05-19", "tuesday", "yesterday"]);
-
-		result = extractTemporal("I have a meeting tomorrow", REF);
-		expect(result.event_date).toBe("2026-05-21");
-		expect(result.temporal_tags).toEqual(["2026-05-21", "thursday", "tomorrow"]);
-	});
-
-	it("preserves Python's match order for day before yesterday", () => {
-		const result = extractTemporal("day before yesterday", REF);
-		expect(result.event_date).toBe("2026-05-19");
-		expect(result.temporal_tags).toContain("yesterday");
-	});
-
-	it("extracts qualified day references", () => {
-		let result = extractTemporal("Discussed this last Monday", REF);
-		expect(result.event_date).toBe("2026-05-11");
-		expect(result.event_date_precision).toBe("day");
-		expect(result.temporal_tags).toEqual(["2026-05-11", "week-20-2026", "monday", "last"]);
-
-		result = extractTemporal("Discussed this Monday", REF);
-		expect(result.event_date).toBe("2026-05-18");
-		expect(result.temporal_tags).toEqual(["2026-05-18", "week-21-2026", "monday", "this"]);
-
-		result = extractTemporal("Discussed next Monday", REF);
-		expect(result.event_date).toBe("2026-05-25");
-		expect(result.temporal_tags).toEqual(["2026-05-25", "week-22-2026", "monday", "next"]);
-	});
-
-	it("extracts bare day references as this-most-recent day", () => {
-		let result = extractTemporal("on Monday we discussed the API", REF);
-		expect(result.event_date).toBe("2026-05-18");
-		expect(result.temporal_tags).toEqual(["2026-05-18", "week-21-2026", "monday"]);
-
-		result = extractTemporal("on Wednesday we discussed the API", REF);
-		expect(result.event_date).toBe("2026-05-20");
-		expect(result.temporal_tags).toEqual(["2026-05-20", "week-21-2026", "wednesday"]);
-	});
-
-	it("extracts week, month, and year references", () => {
-		expect(extractTemporal("this week", REF)).toMatchObject({
-			event_date: "2026-05-20",
-			event_date_precision: "week",
-			temporal_tags: ["week-21-2026", "this-week"],
+	it("preserves Python's match order and the first absolute date", () => {
+		expect(extractTemporal("day before yesterday", REF)).toMatchObject({
+			event_date: "2026-05-19",
+			temporal_tags: expect.arrayContaining(["yesterday"]),
 		});
-		expect(extractTemporal("last week", REF)).toMatchObject({
-			event_date: "2026-05-13",
-			event_date_precision: "week",
-			temporal_tags: ["week-20-2026", "last-week"],
-		});
-		expect(extractTemporal("next week", REF)).toMatchObject({
-			event_date: "2026-05-27",
-			event_date_precision: "week",
-			temporal_tags: ["week-22-2026", "next-week"],
-		});
-		expect(extractTemporal("last month", REF)).toMatchObject({
-			event_date: "2026-04-01",
-			event_date_precision: "month",
-			temporal_tags: ["2026-04", "last-month"],
-		});
-		expect(extractTemporal("next month", REF)).toMatchObject({
-			event_date: "2026-06-01",
-			event_date_precision: "month",
-			temporal_tags: ["2026-06", "next-month"],
-		});
-		expect(extractTemporal("last year", REF)).toMatchObject({
-			event_date: "2025-01-01",
-			event_date_precision: "year",
-			temporal_tags: ["2025", "last-year"],
-		});
-		expect(extractTemporal("next year", REF)).toMatchObject({
-			event_date: "2027-01-01",
-			event_date_precision: "year",
-			temporal_tags: ["2027", "next-year"],
+		expect(extractTemporal("Deployed v2 on 2026-01-15 and v3 yesterday", REF)).toMatchObject({
+			event_date: "2026-01-15",
+			primary_signal: "2026-01-15",
 		});
 	});
 
-	it("handles month and year boundaries", () => {
-		expect(extractTemporal("last month", new Date("2026-01-15T00:00:00Z")).event_date).toBe("2025-12-01");
-		expect(extractTemporal("next month", new Date("2026-12-15T00:00:00Z")).event_date).toBe("2027-01-01");
+	it("extracts named times without requiring a date", () => {
+		expect(extractTemporal("Had coffee this morning", REF)).toMatchObject({
+			event_date: null,
+			event_date_precision: "unknown",
+			temporal_tags: ["morning"],
+			primary_signal: "morning",
+		});
+		expect(extractTemporal("Yesterday evening we met", REF)).toMatchObject({
+			event_date: "2026-05-19",
+			temporal_tags: ["2026-05-19", "tuesday", "yesterday", "evening"],
+		});
 	});
 
-	it("extracts past intervals", () => {
-		let result = extractTemporal("We deployed 2 days ago", REF);
-		expect(result.event_date).toBe("2026-05-18");
-		expect(result.event_date_precision).toBe("day");
-		expect(result.temporal_tags).toEqual(["2026-05-18", "2-days-ago"]);
-
-		result = extractTemporal("We deployed 3 hours ago", REF);
-		expect(result.event_date).toBe("2026-05-20");
-		expect(result.event_date_precision).toBe("day");
-		expect(result.temporal_tags).toEqual(["2026-05-20", "3-hours-ago"]);
-
-		result = extractTemporal("We deployed 2 weeks back", REF);
-		expect(result.event_date).toBe("2026-05-06");
-		expect(result.event_date_precision).toBe("week");
-		expect(result.temporal_tags).toEqual(["2026-05-06", "2-weeks-ago"]);
-	});
-
-	it("extracts future intervals", () => {
-		let result = extractTemporal("in 3 weeks", REF);
-		expect(result.event_date).toBe("2026-06-10");
-		expect(result.event_date_precision).toBe("week");
-		expect(result.temporal_tags).toEqual(["2026-06-10", "in-3-weeks"]);
-
-		result = extractTemporal("in 2 months", REF);
-		expect(result.event_date).toBe("2026-07-19");
-		expect(result.event_date_precision).toBe("week");
-		expect(result.temporal_tags).toEqual(["2026-07-19", "in-2-months"]);
-	});
-
-	it("extracts named times with and without dates", () => {
-		let result = extractTemporal("Had coffee this morning", REF);
-		expect(result.event_date).toBeNull();
-		expect(result.event_date_precision).toBe("unknown");
-		expect(result.temporal_tags).toEqual(["morning"]);
-		expect(result.primary_signal).toBe("morning");
-
-		result = extractTemporal("Yesterday evening we met", REF);
-		expect(result.event_date).toBe("2026-05-19");
-		expect(result.temporal_tags).toEqual(["2026-05-19", "tuesday", "yesterday", "evening"]);
-	});
-
-	it("extracts vague references", () => {
-		let result = extractTemporal("recently updated the server", REF);
-		expect(result.event_date).toBe("2026-05-20");
-		expect(result.event_date_precision).toBe("relative");
-		expect(result.temporal_tags).toEqual(["recently"]);
-
-		result = extractTemporal("a while ago we changed the server", REF);
-		expect(result.event_date).toBe("2026-05-20");
-		expect(result.event_date_precision).toBe("relative");
-		expect(result.temporal_tags).toEqual(["vague"]);
-	});
-
-	it("returns unknown when no temporal reference exists", () => {
-		const result = extractTemporal("The database password is hunter2", REF);
-		expect(result.event_date).toBeNull();
-		expect(result.event_date_precision).toBe("unknown");
-		expect(result.temporal_tags).toEqual([]);
-		expect(result.primary_signal).toBeNull();
+	it("returns unknown without a temporal signal", () => {
+		expect(extractTemporal("The database password is hunter2", REF)).toMatchObject({
+			event_date: null,
+			event_date_precision: "unknown",
+			temporal_tags: [],
+			primary_signal: null,
+		});
 	});
 
 	it("parses natural-language dates directly", () => {
-		let result = parseNlDate("2026-05-15", REF);
-		expect(result).not.toBeNull();
-		expect(result?.[0].getUTCFullYear()).toBe(2026);
-		expect(result?.[1]).toBe("day");
-		expect(result?.[2]).toContain("2026-05-15");
-
-		result = parseNlDate("yesterday", REF);
-		expect(result).not.toBeNull();
-		expect(result === null ? null : iso(result[0])).toBe("2026-05-19");
-
+		const absolute = parseNlDate("2026-05-15", REF);
+		expect(absolute?.[0].getUTCFullYear()).toBe(2026);
+		expect(absolute?.[1]).toBe("day");
+		expect(absolute?.[2]).toContain("2026-05-15");
+		expect(parseNlDate("yesterday", REF)?.[0].toISOString().slice(0, 10)).toBe("2026-05-19");
 		expect(parseNlDate("not a date at all", REF)).toBeNull();
-	});
-
-	it("uses the first date expression when multiple are present", () => {
-		const result = extractTemporal("Deployed v2 on 2026-01-15 and v3 yesterday", REF);
-		expect(result.event_date).toBe("2026-01-15");
-		expect(result.primary_signal).toBe("2026-01-15");
-	});
-
-	it("treats date-only and timezone-less string references as UTC", () => {
-		expect(extractTemporal("yesterday", "2026-05-20").event_date).toBe("2026-05-19");
-		expect(extractTemporal("yesterday", "2026-05-20T02:00:00").event_date).toBe("2026-05-19");
-		expect(extractTemporal("yesterday", "2026-05-20T02:00:00Z").event_date).toBe("2026-05-19");
 	});
 });

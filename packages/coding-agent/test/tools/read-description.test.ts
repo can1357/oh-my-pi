@@ -8,13 +8,7 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { cfgReadLineNumbers } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
-
-function textOutput(result: { content: Array<{ type: string; text?: string }> }): string {
-	return result.content
-		.filter((c): c is { type: "text"; text: string } => c.type === "text" && typeof c.text === "string")
-		.map(c => c.text)
-		.join("\n");
-}
+import { resultText as textOutput, toolSession } from "../helpers/ucodingagen7";
 
 function rawSuffixHelp(description: string): string {
 	const line = description.split("\n").find(entry => entry.trimStart().startsWith("- :raw "));
@@ -25,7 +19,7 @@ function rawSuffixHelp(description: string): string {
 function makeSession(
 	cwd: string,
 	options: {
-		editMode?: "hashline" | "replace" | "patch";
+		editMode?: "hashline" | "replace";
 		readLineNumbers?: boolean;
 		hasEditTool?: boolean;
 	} = {},
@@ -35,14 +29,11 @@ function makeSession(
 		readLineNumbers: options.readLineNumbers ?? false,
 		"read.summarize.enabled": false,
 	});
-	return {
-		cwd,
-		hasUI: false,
+	return toolSession(cwd, {
 		hasEditTool: options.hasEditTool,
-		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
 		settings,
-	};
+	});
 }
 
 describe("ReadTool.description matches active line-prefix mode", () => {
@@ -59,45 +50,20 @@ describe("ReadTool.description matches active line-prefix mode", () => {
 		await removeWithRetries(testDir);
 	});
 
-	it("describes anchors and prefixes only in hashline mode", async () => {
-		const tool = new ReadTool(makeSession(testDir, { editMode: "hashline", hasEditTool: true }));
-		const rawHelp = rawSuffixHelp(tool.description);
-		expect(rawHelp).toContain("anchors");
-		expect(rawHelp).toContain("prefixes");
-
-		const body = textOutput(await tool.execute("read-hl", { path: filePath }));
-		expect(body).toMatch(/^\[\S+#[0-9A-Z]+\]\n1:alpha = 1\n2:beta = 2$/);
-	});
-
 	it.each([
-		{ label: "read-only session", hasEditTool: false, editMode: "hashline" as const },
-		{ label: "replace edit mode", hasEditTool: true, editMode: "replace" as const },
-	])(
-		"describes line prefixes without anchors when only readLineNumbers is enabled ($label)",
-		async ({ hasEditTool, editMode }) => {
-			const tool = new ReadTool(makeSession(testDir, { editMode, hasEditTool, readLineNumbers: true }));
-			const rawHelp = rawSuffixHelp(tool.description);
-			expect(rawHelp).toContain("prefixes");
-			expect(rawHelp).not.toContain("anchors");
-
-			const body = textOutput(await tool.execute("read-ln", { path: filePath }));
-			expect(body).toBe("1|alpha = 1\n2|beta = 2");
-		},
-	);
-
-	it.each([
-		{ label: "read-only session", hasEditTool: false, editMode: "hashline" as const },
-		{ label: "replace edit mode", hasEditTool: true, editMode: "replace" as const },
-	])(
-		"omits anchors and prefixes wording when neither hashlines nor line numbers are active ($label)",
-		async ({ hasEditTool, editMode }) => {
-			const tool = new ReadTool(makeSession(testDir, { editMode, hasEditTool, readLineNumbers: false }));
-			const rawHelp = rawSuffixHelp(tool.description);
-			expect(rawHelp).not.toContain("anchors");
-			expect(rawHelp).not.toContain("prefixes");
-
-			const body = textOutput(await tool.execute("read-plain", { path: filePath }));
-			expect(body).toBe("alpha = 1\nbeta = 2");
+		["hashline", true, false, true, /^\[\S+#[0-9A-Z]+\]\n1:alpha = 1\n2:beta = 2$/],
+		["hashline", false, true, false, /^1\|alpha = 1\n2\|beta = 2$/],
+		["replace", true, true, false, /^1\|alpha = 1\n2\|beta = 2$/],
+		["hashline", false, false, false, /^alpha = 1\nbeta = 2$/],
+		["replace", true, false, false, /^alpha = 1\nbeta = 2$/],
+	] as const)(
+		"describes the actual prefixes in %s mode (edit: %s, line numbers: %s)",
+		async (editMode, hasEditTool, readLineNumbers, anchors, output) => {
+			const tool = new ReadTool(makeSession(testDir, { editMode, hasEditTool, readLineNumbers }));
+			const help = rawSuffixHelp(tool.description);
+			expect(help.includes("anchors")).toBe(anchors);
+			expect(help.includes("prefixes")).toBe(anchors || readLineNumbers);
+			expect(textOutput(await tool.execute("read-preview", { path: filePath }))).toMatch(output);
 		},
 	);
 

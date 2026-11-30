@@ -2,7 +2,7 @@
 import * as path from "node:path";
 import { renderHtml } from "@oh-my-pi/pi-natives";
 import mammoth from "@oh-my-pi/pi-utils/docx";
-import type { ConversionResult, Converter, StreamInfo } from "../types";
+import { type ConversionResult, type Converter, type StreamInfo, streamMatches } from "../types";
 
 const EXTENSIONS = [".docx"];
 const MIMETYPES = ["application/vnd.openxmlformats-officedocument.wordprocessingml.document"];
@@ -11,13 +11,7 @@ export class DocxConverter implements Converter {
 	name = "docx";
 
 	accepts(streamInfo: StreamInfo): boolean {
-		if (streamInfo.extension && EXTENSIONS.includes(streamInfo.extension)) {
-			return true;
-		}
-		if (streamInfo.mimetype && MIMETYPES.some(m => streamInfo.mimetype?.startsWith(m))) {
-			return true;
-		}
-		return false;
+		return streamMatches(streamInfo, EXTENSIONS, MIMETYPES);
 	}
 
 	async convert(input: Buffer, streamInfo: StreamInfo): Promise<ConversionResult> {

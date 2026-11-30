@@ -17,7 +17,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { type Cell, cellGrid } from "@oh-my-pi/pi-tui/testing/cells";
+import { type Cell, cellGrid, isBlankCell, sameCell } from "@oh-my-pi/pi-tui/testing/cells";
 import { CORPUS_DIR, type CorpusCase, type CorpusStage, stageNative } from "@oh-my-pi/pi-tui/testing/corpus";
 import { paletteHex } from "@oh-my-pi/pi-tui/theme/color";
 import {
@@ -121,31 +121,6 @@ function corpusCase(screen: string, file: string): RecordedCase {
 
 // ── cells ──────────────────────────────────────────────────────────────────
 
-/** Whether a cell shows no ink (only its background and link are visible), as the parity check reads it. */
-function inkless(cell: Cell): boolean {
-	return cell.ch === " " && cell.underline === 0 && !cell.strike && !cell.overline && !cell.inverse;
-}
-
-function sameCell(a: Cell | undefined, b: Cell | undefined): boolean {
-	if (!a || !b) return a === b;
-	if (inkless(a) && inkless(b)) return a.bg === b.bg && a.link === b.link;
-	return (
-		a.ch === b.ch &&
-		a.fg === b.fg &&
-		a.bg === b.bg &&
-		a.bold === b.bold &&
-		a.faint === b.faint &&
-		a.italic === b.italic &&
-		a.underline === b.underline &&
-		a.blink === b.blink &&
-		a.inverse === b.inverse &&
-		a.hidden === b.hidden &&
-		a.strike === b.strike &&
-		a.overline === b.overline &&
-		a.link === b.link
-	);
-}
-
 interface GridDiff {
 	readonly old: Cell[][];
 	readonly new: Cell[][];
@@ -180,7 +155,7 @@ function gridDiff(oldRows: readonly string[], newRows: readonly string[], onlyRo
 
 /** A missing cell matches a blank one (rows are compared with trailing blanks trimmed). */
 function isBlank(cell: Cell | undefined): boolean {
-	return !cell || (inkless(cell) && cell.bg === "" && cell.link === "");
+	return !cell || isBlankCell(cell);
 }
 
 function colorOf(value: string): string | undefined {

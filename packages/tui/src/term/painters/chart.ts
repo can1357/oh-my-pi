@@ -7,6 +7,7 @@
  *   filled in eighths; `marks` draw a dashed line where a bar leaves room.
  * - `heatmap`: one shaded cell per intensity (`░▒▓█`), row labels on the left
  *   and column labels above.
+ * - `scatter`: not drawn in cells; only its `summary` shows.
  *
  * Values run from `min` (default 0) to `max` (default the largest value or
  * mark); a value's `tone` colors its cell, else the chart's `token`. A
@@ -230,7 +231,9 @@ definePainter("chart", (node, cx): Block => {
 			? paintSpark(props, cx.theme, width)
 			: props.kind === "bars"
 				? paintBars(props, cx.theme, width)
-				: paintHeatmap(props, cx.theme, width);
+				: props.kind === "scatter"
+					? []
+					: paintHeatmap(props, cx.theme, width);
 	if (props.summary !== undefined)
 		rows.push(truncate(cx.theme.fg("muted", styledText(cx.theme, props.summary)), width));
 	return rows.length === 0 ? EMPTY_BLOCK : { rows };

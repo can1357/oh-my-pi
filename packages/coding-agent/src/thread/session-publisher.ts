@@ -13,7 +13,9 @@
  * - state patches, coalesced per microtask and diffed field by field against
  *   the last published state, whenever an event, run-state transition, or
  *   command may have changed something (a forwarded event first flushes any
- *   pending patch so main never sees an event ahead of the state it implies);
+ *   pending patch so main never sees an event ahead of the state it implies).
+ *   Capturing it never reads main: what does (subagent tree credits, a
+ *   main-owned extension-root provider) main derives itself;
  * - message-list deltas (`append` for messages added after the last
  *   published one, `replace` when the list was rebuilt: compaction, branch
  *   switch, `replaceMessages`);
@@ -66,11 +68,11 @@ import type { SessionEntry } from "../session/session-entries";
 import type { TokenRateSnapshot } from "../utils/token-rate";
 import { isRpcProxy, type RpcServe } from "./rpc";
 import {
+	type PublishedSessionState,
 	SESSION_STATE_READERS as read,
 	type SessionBridgeClient,
 	type SessionEntriesDelta,
 	type SessionHostProtocol,
-	type SessionMirrorState,
 	type SessionQueuedEntry,
 	type SessionRunState,
 	type SessionSettingsSource,
@@ -82,8 +84,9 @@ import {
 	type WireStreamUpdate,
 } from "./session-mirror";
 
-/** Full state of a local session, as published to main. */
-export function captureSessionState(session: AgentSession): SessionMirrorState {
+/** Full state of a local session, as published to main (see {@link PublishedSessionState}). */
+export function captureSessionState(session: AgentSession): PublishedSessionState {
+	const extensionRoots = session.extensionRootsProvider;
 	return {
 		isStreaming: read.isStreaming(session),
 		runStartedAt: read.runStartedAt(session),
@@ -101,11 +104,12 @@ export function captureSessionState(session: AgentSession): SessionMirrorState {
 		cwd: read.cwd(session),
 		artifactsDir: read.artifactsDir(session),
 		usageStatistics: read.usageStatistics(session),
-		sessionStats: read.sessionStats(session),
+		forkBaseline: read.forkBaseline(session),
+		ownSessionStats: toWireData(session.getSessionStatsWithoutAiu()),
 		advisorOverview: read.advisorOverview(session),
 		sessionAgents: read.sessionAgents(session),
 		hindsightActive: read.hindsightActive(session),
-		effectiveExtensionRoots: read.effectiveExtensionRoots(session),
+		extensionRoots: isRpcProxy(extensionRoots) ? extensionRoots : toWireData(extensionRoots()),
 	};
 }
 
@@ -205,7 +209,7 @@ export class SessionPublisher {
 	readonly session: AgentSession;
 	readonly #bridge: SessionBridgeClient;
 	readonly #key: string;
-	#state: SessionMirrorState;
+	#state: PublishedSessionState;
 	/** Messages main holds, by identity, in order. */
 	#published: AgentMessage[];
 	/**
@@ -275,7 +279,7 @@ export class SessionPublisher {
 			this.#publishMessages();
 			if (this.#watched && this.#view) this.#publishEntries();
 			const next = captureSessionState(this.session);
-			const patch: Partial<SessionMirrorState> = {};
+			const patch: Partial<PublishedSessionState> = {};
 			let changed = false;
 			for (const field in next) {
 				if (!isStateField(field, next)) continue;
@@ -579,13 +583,13 @@ export class SessionPublisher {
 	}
 }
 
-function isStateField(field: string, state: SessionMirrorState): field is keyof SessionMirrorState {
+function isStateField(field: string, state: PublishedSessionState): field is keyof PublishedSessionState {
 	return Object.hasOwn(state, field);
 }
 
-function copyField<K extends keyof SessionMirrorState>(
-	patch: Partial<SessionMirrorState>,
-	state: SessionMirrorState,
+function copyField<K extends keyof PublishedSessionState>(
+	patch: Partial<PublishedSessionState>,
+	state: PublishedSessionState,
 	field: K,
 ): void {
 	patch[field] = state[field];
