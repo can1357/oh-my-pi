@@ -763,6 +763,29 @@ describe("spotlight shaping", () => {
 		expect((await run(bash(agentRun, report(200)))).text).not.toBe(report(200));
 	});
 
+	it("shows an eval cell that read the session archive whole up to 12k characters, and cuts it past it", async () => {
+		const transcript = (n: number) =>
+			Array.from(
+				{ length: n },
+				(_, i) => `[${i + 1}] assistant: the retry at line ${i * 7} drops Retry-After; the follow-up kept it.`,
+			).join("\n");
+		const cell = (text: string, archive: boolean): ShapeInput => ({
+			tool: "eval",
+			command: 'print(await archive.transcript("01a2", budget=30000))',
+			text,
+			cwd: "/nonexistent",
+			archive,
+		});
+		const run = (input: ShapeInput) => shape(input, { rank: 0.2 });
+
+		// Past the size an eval cell's output is cut at (~7.8k), under the ~12k a report stays whole up to.
+		expect(transcript(110).length).toBeGreaterThan(7_800);
+		expect(transcript(110).length).toBeLessThan(12_000);
+		expect((await run(cell(transcript(110), true))).text).toBe(transcript(110));
+		expect((await run(cell(transcript(110), false))).steps).toContain("window");
+		expect((await run(cell(transcript(200), true))).steps).toContain("window");
+	});
+
 	it("shows a pull request or issue thread whole up to 12k characters, but cuts a listing and a longer thread", async () => {
 		const thread = (n: number) =>
 			Array.from(
