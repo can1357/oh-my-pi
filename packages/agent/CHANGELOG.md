@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed context estimates counting another model's thinking that a Claude request leaves out, including through Factory Droid's and GitLab Duo's inner Claude routes ([#20745](https://github.com/can1357/oh-my-pi/pull/20745) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.0] - 2026-11-30
 
 ### Changed

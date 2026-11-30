@@ -3,7 +3,7 @@ import { describe, expect, it } from "bun:test";
 import { gunzipSync } from "node:zlib";
 import { mockFetch } from "./helpers/fetch-mock";
 import { type DevinOptions, streamDevin } from "@oh-my-pi/pi-ai/providers/devin";
-import type { Context, Model } from "@oh-my-pi/pi-ai/types";
+import type { AssistantMessage, Context, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import {
 	type AssignModelRequest,
@@ -224,6 +224,33 @@ describe("streamDevin router assignment", () => {
 		expect(result.stopReason).toBe("error");
 		expect(recorded.chat).toBeUndefined();
 		expect(recorded.paths).not.toContain("/exa.api_server_pb.ApiServerService/GetChatMessage");
+	});
+
+	it("replays a router turn's thinking only when the request is assigned the model that served it", async () => {
+		const geminiUid = "MODEL_GOOGLE_GEMINI_3_0_FLASH_LOW";
+		const served: AssistantMessage = {
+			...(context.messages[1] as AssistantMessage),
+			content: [
+				{ type: "thinking", thinking: "GEMINI_THINKING", thinkingSignature: "gemini-signature" },
+				{ type: "text", text: "GEMINI_ANSWER" },
+			],
+			upstreamModel: geminiUid,
+		};
+		const replayed = async (assigned: string) => {
+			const history: Context = { messages: [context.messages[0]!, served, context.messages[2]!] };
+			const { recorded } = await run(router, { assignment: { ...assignment, modelUid: assigned } }, {}, history);
+			return recorded.chat?.chatMessagePrompts.find(prompt => prompt.source === ChatMessageSource.SYSTEM);
+		};
+
+		// The router served the earlier turn with Gemini and now assigns Claude.
+		const toClaude = await replayed(concreteModel);
+		expect(toClaude?.prompt).toBe("GEMINI_ANSWER");
+		expect(toClaude?.thinking).toBe("");
+		expect(toClaude?.signature).toBe("");
+		// The model that served it gets its thinking back.
+		const toGemini = await replayed(geminiUid);
+		expect(toGemini?.thinking).toBe("GEMINI_THINKING");
+		expect(toGemini?.signature).toBe("gemini-signature");
 	});
 
 	it("skips assignment for non-router models", async () => {

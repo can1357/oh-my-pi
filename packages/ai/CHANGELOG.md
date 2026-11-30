@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Claude requests no longer include another model's thinking, including another Claude model's signed thinking and the other model's part of a server-side fallback turn; that model's answers, tool calls and tool results still reach Claude. This also covers a Devin model router, which keeps only the thinking of the model it assigns, and Antigravity CLI, which starts a new filtered conversation only when its retained one holds such thinking ([#20745](https://github.com/can1357/oh-my-pi/pull/20745) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.0] - 2026-11-30
 
 ### Added

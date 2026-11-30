@@ -63,38 +63,48 @@ describe("anthropic-messages foreign-signed thinking escalation", () => {
 		vi.restoreAllMocks();
 	});
 
-	// The sibling case: a fallback hop to another Claude on the same deployment keeps the
-	// latest turn's signature on the wire, which a proxy that won't verify it 400s.
-	it.each([
-		["a foreign upstream", model, foreignSignedContext, "sig_minted_by_upstream_a"],
-		[
-			"a sibling model",
+	it("drops replayed thinking signed by a foreign upstream after the demotion retry fails", async () => {
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		const payloads = rejectWhileThinking();
+
+		const result = await streamAnthropic(model, foreignSignedContext, {
+			apiKey: "sk-test",
+			providerSessionState,
+		}).result();
+
+		expect(payloads).toHaveLength(3);
+		expect(result.stopReason).toBe("stop");
+		expect(result.errorMessage).toBeUndefined();
+		// The demotion retry has nothing to demote: both attempts replay the signed block.
+		for (const payload of payloads.slice(0, 2)) {
+			expect(ofType(firstAssistantBlocks(payload), "thinking")?.signature).toBe("sig_minted_by_upstream_a");
+		}
+		expectThinkingDropped(firstAssistantBlocks(payloads[2]));
+		expect(providerSessionState.get(`anthropic-messages:${model.baseUrl}\u0000${model.id}`)).toMatchObject({
+			thinkingReplayDisabled: true,
+		});
+		expect(result.disabledFeatures).toContain("thinking-replay");
+	});
+
+	it("sends a same-deployment model switch without the sibling model's signed thinking", async () => {
+		// A model fallback hop (e.g. the classifier-refusal walk) can move a
+		// conversation to another Claude on the same custom deployment. Claude
+		// receives no other model's thinking, so the sibling's signed block
+		// stays off the wire from the first attempt and no escalation is needed.
+		const payloads = rejectWhileThinking();
+
+		const result = await streamAnthropic(
 			siblingModel,
 			signedContext("work2/claude-sonnet-4-6", "sig_minted_for_sonnet"),
-			"sig_minted_for_sonnet",
-		],
-	] as const)(
-		"drops replayed thinking signed by %s after the demotion retry fails",
-		async (_, target, context, sig) => {
-			const providerSessionState = new Map<string, ProviderSessionState>();
-			const payloads = rejectWhileThinking();
+			{ apiKey: "sk-test", providerSessionState: new Map() },
+		).result();
 
-			const result = await streamAnthropic(target, context, { apiKey: "sk-test", providerSessionState }).result();
-
-			expect(payloads).toHaveLength(3);
-			expect(result.stopReason).toBe("stop");
-			expect(result.errorMessage).toBeUndefined();
-			// The demotion retry has nothing to demote: both attempts replay the signed block.
-			for (const payload of payloads.slice(0, 2)) {
-				expect(ofType(firstAssistantBlocks(payload), "thinking")?.signature).toBe(sig);
-			}
-			expectThinkingDropped(firstAssistantBlocks(payloads[2]));
-			expect(providerSessionState.get(`anthropic-messages:${target.baseUrl}\u0000${target.id}`)).toMatchObject({
-				thinkingReplayDisabled: true,
-			});
-			expect(result.disabledFeatures).toContain("thinking-replay");
-		},
-	);
+		expect(payloads).toHaveLength(1);
+		expectThinkingDropped(firstAssistantBlocks(payloads[0]));
+		expect(JSON.stringify(payloads[0])).not.toContain("sig_minted_for_sonnet");
+		expect(result.stopReason).toBe("stop");
+		expect(result.errorMessage).toBeUndefined();
+	});
 
 	it("surfaces the failure after the escalation instead of retrying forever", async () => {
 		const payloads = stubAnthropicCreate(() => signatureRejection());

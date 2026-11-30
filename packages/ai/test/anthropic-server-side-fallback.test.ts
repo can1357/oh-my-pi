@@ -192,10 +192,10 @@ describe("anthropic server-side fallback opt-in", () => {
 });
 
 describe("anthropic fallback content-block replay policy", () => {
-	const prior = (content: AssistantMessage["content"] = [FABLE_TO_OPUS, text("continued")]) => [
-		assistant(content, { model: "claude-opus-4-8" }),
-		user("next"),
-	];
+	const prior = (
+		content: AssistantMessage["content"] = [FABLE_TO_OPUS, text("continued")],
+		model = "claude-opus-4-8",
+	) => [assistant(content, { model }), user("next")];
 
 	it.each([
 		[
@@ -212,28 +212,52 @@ describe("anthropic fallback content-block replay policy", () => {
 		]);
 	});
 
-	it("keeps one model's reasoning when the marker cannot go on the wire", () => {
-		// Each model signed its reasoning against the turn's original prefix; back to back
-		// without the marker, Anthropic rejects the latest turn's thinking as modified.
-		const history = prior([
-			thinking("primary plan", "sig-primary"),
-			FABLE_TO_OPUS,
-			thinking("fallback plan", "sig-fallback"),
-			text("continued"),
-		]);
-		expect(
-			convertAnthropicMessages(history, fableModel, false, { serverSideFallbackEnabled: true })[0]?.content,
-		).toEqual([
-			wireThinking("primary plan", "sig-primary"),
-			FABLE_TO_OPUS,
-			wireThinking("fallback plan", "sig-fallback"),
-			text("continued"),
-		]);
-		expect(convertAnthropicMessages(history, fableModel, false)[0]?.content).toEqual([
-			wireThinking("fallback plan", "sig-fallback"),
-			text("continued"),
-		]);
-	});
+	// A response names one model for the whole turn: the served fallback model
+	// when the request opts in, the requested model when it does not (a gateway
+	// can opt in for it). Fable declined and Opus 4.8 wrote the rest of this
+	// turn, so each segment's reasoning belongs to the model that wrote it, and
+	// Claude receives no other model's reasoning.
+	const opusModel = buildModel({ ...baseSpec, id: "claude-opus-4-8", name: "Claude Opus 4.8" });
+	const fallbackTurn = (named: string) =>
+		prior(
+			[
+				thinking("primary plan", "sig-primary"),
+				FABLE_TO_OPUS,
+				thinking("fallback plan", "sig-fallback"),
+				text("continued"),
+			],
+			named,
+		);
+	const fableReasoning = wireThinking("primary plan", "sig-primary");
+	const opusReasoning = wireThinking("fallback plan", "sig-fallback");
+
+	it.each(["claude-opus-4-8", "claude-fable-5"])(
+		"sends the fallback model only its own reasoning from a turn named %s",
+		named => {
+			const history = fallbackTurn(named);
+			expect(
+				convertAnthropicMessages(history, opusModel, false, { serverSideFallbackEnabled: true })[0]?.content,
+			).toEqual([FABLE_TO_OPUS, opusReasoning, text("continued")]);
+			expect(convertAnthropicMessages(history, opusModel, false)[0]?.content).toEqual([
+				opusReasoning,
+				text("continued"),
+			]);
+		},
+	);
+
+	it.each(["claude-opus-4-8", "claude-fable-5"])(
+		"sends the declining model only its own reasoning from a turn named %s",
+		named => {
+			const history = fallbackTurn(named);
+			expect(
+				convertAnthropicMessages(history, fableModel, false, { serverSideFallbackEnabled: true })[0]?.content,
+			).toEqual([fableReasoning, FABLE_TO_OPUS, text("continued")]);
+			expect(convertAnthropicMessages(history, fableModel, false)[0]?.content).toEqual([
+				fableReasoning,
+				text("continued"),
+			]);
+		},
+	);
 });
 
 describe("anthropic assistant replay block ordering (tool_use partition)", () => {
@@ -393,13 +417,14 @@ describe("mid-turn fallback a gateway opted into", () => {
 			.filter(message => message.role === "assistant")
 			.map(message => (Array.isArray(message.content) ? message.content : []));
 
-	it("replays only the fallback model's reasoning on the next request", async () => {
+	it("replays none of the fallback model's reasoning to the model that declined", async () => {
 		const requests = mockCreate((_params, n) => mockRequest(n === 1 ? fallbackTurnEvents : nextTurnEvents));
 		const turn = await streamAnthropic(gatewayModel, { messages: [user("Read a.txt")] }, options).result();
 		await streamAnthropic(gatewayModel, { messages: [user("Read a.txt"), turn, readResult] }, options).result();
 		const [replayed] = assistantTypes(requests[1]);
-		expect(replayed?.map(block => block.type)).toEqual(["thinking", "text", "tool_use"]);
-		expect(replayed?.[0]).toMatchObject({ thinking: "fallback plan", signature: "sig-fallback" });
+		// The stored turn names the requested Opus 5.5, but Opus 4.8 wrote its reasoning.
+		expect(replayed?.map(block => block.type)).toEqual(["text", "tool_use"]);
+		expect(JSON.stringify(replayed)).not.toContain("sig-fallback");
 	});
 
 	// A turn recorded before boundaries were kept: both models' reasoning and no
