@@ -52,6 +52,11 @@ Tests that call `setAgentDir()` must snapshot and restore `PI_CODING_AGENT_DIR`,
 must clear and restore `PI_CODING_AGENT_DIR` so inherited overrides cannot bypass
 the fixture. Reuse `restoreEnvValue()` from `test/helpers/settings-test-state.ts`
 to preserve unset values.
+A test can instead save the whole resolver state with `__saveDirsForTests()`
+from `@oh-my-pi/pi-utils` and call the function it returns afterwards; that also
+keeps an `OMP_PROFILE` that is only in the environment inactive and keeps a saved
+pre-profile agent dir, which restoring the three variables and calling
+`__resetDirsFromEnvForTests()` does not.
 
 ## Boot flow
 
