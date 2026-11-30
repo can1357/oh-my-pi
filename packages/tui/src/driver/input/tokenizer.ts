@@ -801,6 +801,11 @@ export class InputTokenizer {
 					return;
 				}
 				if (stringEnd < 0) {
+					// Bounded like the normal path: a head past maxString is torn protocol data, so it is dropped, not held.
+					if (text.length - k > this.#maxString) {
+						body = true;
+						break;
+					}
 					this.#dropTail = text.slice(k);
 					break;
 				}
