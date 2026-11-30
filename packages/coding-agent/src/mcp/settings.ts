@@ -2,7 +2,9 @@
  * Settings declared by this domain (see `config/registry.ts`). Declaration order is the
  * settings-panel order; `config/all-settings.ts` registers every domain.
  */
-import { register } from "../config/registry";
+import { logger, MAX_TIMER_DELAY_MS } from "@oh-my-pi/pi-utils";
+import { combine, effect, register } from "../config/registry";
+import { isValidTimeoutMs, MCP_TIMEOUT_PHASES, type MCPTimeoutPhases, setMCPGlobalTimeouts } from "./timeout";
 
 // MCP
 export const cfgMcpEnableProjectConfig = register({
@@ -28,6 +30,62 @@ export const cfgMcpStartupTimeoutMs = register({
 		description: "Wait this many milliseconds for initial MCP tool discovery; 0 waits until connections settle",
 	},
 });
+
+export const cfgMcpTimeoutConnectMs = register({
+	id: "mcp.timeout.connectMs",
+	type: "number",
+	default: undefined,
+	ui: {
+		tab: "tools",
+		group: "Discovery & MCP",
+		label: "MCP Connect Timeout",
+		description:
+			"Milliseconds allowed for an MCP server to connect and finish its handshake (default 30000); 0 disables. A server's mcp.json timeout (number or { connect }) overrides it",
+	},
+});
+
+export const cfgMcpTimeoutCatalogMs = register({
+	id: "mcp.timeout.catalogMs",
+	type: "number",
+	default: undefined,
+	ui: {
+		tab: "tools",
+		group: "Discovery & MCP",
+		label: "MCP Catalog Timeout",
+		description:
+			"Milliseconds allowed for listing an MCP server's tools, prompts and resources (default 30000); 0 disables. A server's mcp.json timeout (number or { catalog }) overrides it",
+	},
+});
+
+export const cfgMcpTimeoutExecutionMs = register({
+	id: "mcp.timeout.executionMs",
+	type: "number",
+	default: undefined,
+	ui: {
+		tab: "tools",
+		group: "Discovery & MCP",
+		label: "MCP Call Timeout",
+		description:
+			"Milliseconds allowed for MCP prompt retrieval, resource reads and tool calls; 0 disables. Unset keeps 30000 and, for tool calls, 600000 extended by progress. A server's mcp.json timeout (number or { execution }) overrides it",
+	},
+});
+effect(
+	combine({ connect: cfgMcpTimeoutConnectMs, catalog: cfgMcpTimeoutCatalogMs, execution: cfgMcpTimeoutExecutionMs }),
+	timeouts => {
+		const valid: MCPTimeoutPhases = {};
+		for (const phase of MCP_TIMEOUT_PHASES) {
+			const value = timeouts[phase];
+			if (value === undefined) continue;
+			if (isValidTimeoutMs(value)) valid[phase] = value;
+			else
+				logger.warn(
+					`Ignoring invalid mcp.timeout.${phase}Ms setting; expected a non-negative integer of at most ${MAX_TIMER_DELAY_MS} ms`,
+					{ value },
+				);
+		}
+		setMCPGlobalTimeouts(valid);
+	},
+);
 
 export const cfgMcpShared = register({
 	id: "mcp.shared",

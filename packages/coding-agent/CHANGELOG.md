@@ -8,6 +8,7 @@
 
 ### Added
 
+- MCP servers take separate `connect`, `catalog` and `execution` timeouts (`"timeout": { "catalog": 10000, "execution": 600000 }` in `mcp.json`), with `mcp.timeout.connectMs`, `catalogMs` and `executionMs` as global defaults; a plain number still sets every phase, timeout errors name the phase that expired, a Codex `startup_timeout_sec` sets the connect timeout and `tool_timeout_sec` the execution timeout, and print mode waits for the slowest server's connect plus catalog deadlines ([#15426](https://github.com/can1357/oh-my-pi/pull/15426) by [@lockwo](https://github.com/lockwo))
 - `omp mv <source> <destination>` moves a folder on the same filesystem together with its OMP sessions, saved prompts, and recaps. Close sessions in the folder before moving it.
 - `omp debug profile|report|memory <pid>` runs a debug action on a running omp session from another terminal, without the TUI: `profile` captures the main thread and every subagent worker over the same window (`--seconds`, default 10) into one folder with a `.cpuprofile`, folded stacks, and a `summary.md`; `report` and `memory` write the same bundles as `/debug`. Results land in `~/.omp/reports`. The target answers only once its main event loop runs again.
 - `o2ctl services` now shows service status and recent logs, restarts services with saved launch commands, and unregisters adopted services without stopping their processes.

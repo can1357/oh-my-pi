@@ -72,7 +72,7 @@ export function projectRoots(cwd: string): MCPRoot[] {
  * @throws on a server type omp does not know.
  */
 export function buildServerSpec(config: MCPServerConfig, cwd?: string): McpServerSpec {
-	const timeoutMs = resolveMCPTimeoutMs(config.timeout);
+	const timeoutMs = resolveMCPTimeoutMs(config.timeout, "connect");
 	const { requestIdFormat } = config;
 	switch (config.type) {
 		case undefined:
@@ -356,7 +356,9 @@ export class MCPConnectionTimeoutError extends Error {
 	readonly timeoutMs: number;
 
 	constructor(serverName: string, timeoutMs: number) {
-		super(`Connection to MCP server "${serverName}" timed out after ${describeMCPTimeout(timeoutMs)}`);
+		super(
+			`Connection to MCP server "${serverName}" timed out after ${describeMCPTimeout(timeoutMs)} (connect timeout)`,
+		);
 		this.name = "MCPConnectionTimeoutError";
 		this.serverName = serverName;
 		this.timeoutMs = timeoutMs;
@@ -439,8 +441,9 @@ export async function discoverServer(
 
 /**
  * Connect to an MCP server through the MCP host.
- * Bounded by the server's timeout (30 seconds by default) so a server that
- * cannot be probed does not block startup; set OMP_MCP_TIMEOUT_MS=0 to disable.
+ * Bounded by the server's `connect` timeout (30 seconds by default), covering the attach and
+ * the discover handshake, so a server that cannot be probed does not block startup; set
+ * OMP_MCP_TIMEOUT_MS=0 to disable.
  *
  * @throws MCPConnectionTimeoutError past the bound; otherwise the host's or server's failure.
  */
@@ -451,7 +454,7 @@ export async function connectToServer(
 ): Promise<HostedMCPConnection> {
 	// `withTimeout` rejects a pre-aborted signal without observing `connect()`; never start one.
 	options?.signal?.throwIfAborted();
-	const timeoutMs = resolveMCPTimeoutMs(config.timeout);
+	const timeoutMs = resolveMCPTimeoutMs(config.timeout, "connect");
 	const controller = new AbortController();
 	const signal = options?.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
 	const cwd = options?.cwd;

@@ -12,7 +12,7 @@ import { $flag, logger, postmortem, sanitizeText } from "@oh-my-pi/pi-utils";
 import { getSkillSlashCommandName } from "../extensibility/skills";
 import { HINDSIGHT_NOTICE_SOURCE } from "../hindsight/state";
 import type { MCPManager } from "../mcp/manager";
-import { resolveMCPTimeoutMs } from "../mcp/timeout";
+import { resolveMCPReadinessTimeoutMs } from "../mcp/timeout";
 import { MNEMOPI_NOTICE_SOURCE } from "../mnemopi/embedding-notice";
 import { type AgentSession, type AgentSessionEvent, SHUTDOWN_CONSOLIDATE_BUDGET_MS } from "../session/agent-session";
 import { toWireEvent } from "../session/loop-end-wire";
@@ -409,7 +409,6 @@ async function runPrintModeCore(
 		}
 	});
 
-	const timeoutMs = resolveMCPTimeoutMs();
 	const strict = $flag("OMP_MCP_REQUIRE_READY");
 	let strictMCPFailure = false;
 	// Warn once per unavailable server across evaluations: readiness is
@@ -418,12 +417,17 @@ async function runPrintModeCore(
 	const warnedUnavailable = new Set<string>();
 	/** Await manager startup and bind its current tool set; report unavailable server names. */
 	const evaluateReadiness = async (): Promise<string[]> => {
-		if (!options.mcpManager) return [];
-		const readiness = await options.mcpManager.waitForStartup(timeoutMs);
+		const mcpManager = options.mcpManager;
+		if (!mcpManager) return [];
+		// The slowest server's connect plus catalog deadlines, from each server's own `timeout`.
+		const timeoutMs = resolveMCPReadinessTimeoutMs(
+			mcpManager.getAllServerNames().map(name => mcpManager.getServerConfig(name)?.timeout),
+		);
+		const readiness = await mcpManager.waitForStartup(timeoutMs);
 		// The manager's initial callback may have fired before SDK wiring, or a
 		// reconnect may have fired it without awaiting the session mutation.
 		// Refresh is serialized by AgentSession, so turn one sees the final snapshot.
-		await session.refreshMCPTools(options.mcpManager.getTools());
+		await session.refreshMCPTools(mcpManager.getTools());
 		const unavailable: string[] = [];
 		for (const name of readiness.pending) {
 			const server = singleLine(name);

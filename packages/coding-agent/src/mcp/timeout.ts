@@ -1,4 +1,4 @@
-import { logger } from "@oh-my-pi/pi-utils";
+import { logger, MAX_TIMER_DELAY_MS } from "@oh-my-pi/pi-utils";
 
 const DEFAULT_MCP_TIMEOUT_MS = 30_000;
 const DEFAULT_MCP_TOOL_CALL_TIMEOUT_MS = 600_000;
@@ -10,19 +10,138 @@ const MCP_STARTUP_TIMEOUT_ENV = "OMP_MCP_STARTUP_TIMEOUT_MS";
 
 let neverAbortController: AbortController | undefined;
 
+/** Which part of the MCP lifecycle a deadline guards. */
+export type MCPTimeoutPhase = "connect" | "catalog" | "execution";
+
+/** Per-phase deadlines in milliseconds; `0` disables that phase's deadline. */
+export interface MCPTimeoutPhases {
+	/** Attaching to the server and its `server/discover` or `initialize` handshake. */
+	connect?: number;
+	/** Listing tools, prompts, resources and resource templates. */
+	catalog?: number;
+	/** Tool calls, prompt retrieval, resource reads and every other request. */
+	execution?: number;
+}
+
+/** A bare number applies to every phase; an object sets phases individually. */
+export type MCPTimeoutConfig = number | MCPTimeoutPhases;
+
+export const MCP_TIMEOUT_PHASES: readonly MCPTimeoutPhase[] = ["connect", "catalog", "execution"];
+
+/** Process-wide defaults from the `mcp.timeout.*` settings; a server's own `timeout` wins. */
+let globalTimeouts: MCPTimeoutPhases = {};
+
+export function setMCPGlobalTimeouts(timeouts: MCPTimeoutPhases): void {
+	globalTimeouts = timeouts;
+}
+
+const CATALOG_METHODS: Record<string, true> = {
+	"tools/list": true,
+	"prompts/list": true,
+	"resources/list": true,
+	"resources/templates/list": true,
+};
+
+const CONNECT_METHODS: Record<string, true> = {
+	initialize: true,
+	"notifications/initialized": true,
+	"server/discover": true,
+};
+
+/** Phase whose deadline guards a JSON-RPC request or notification. */
+export function mcpTimeoutPhaseForMethod(method: string): MCPTimeoutPhase {
+	if (Object.hasOwn(CONNECT_METHODS, method)) return "connect";
+	if (Object.hasOwn(CATALOG_METHODS, method)) return "catalog";
+	return "execution";
+}
+
+/** A non-negative integer of milliseconds that a timer can represent: larger delays overflow to ~1 ms in Bun. */
+export function isValidTimeoutMs(value: unknown): value is number {
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= MAX_TIMER_DELAY_MS;
+}
+
+/**
+ * Parse an MCP `timeout` config value: a non-negative integer (ms, `0` disables) or an object with
+ * `connect`/`catalog`/`execution` integers. Invalid values and unknown keys are dropped with a
+ * warning that names the key; numeric strings are accepted because env expansion yields strings.
+ * `label` prefixes warnings (for example `MCP server "foo"`).
+ */
+export function parseMCPTimeoutConfig(value: unknown, label: string): MCPTimeoutConfig | undefined {
+	if (value === undefined || value === null) return undefined;
+	const coerce = (raw: unknown): number | undefined => {
+		const candidate = typeof raw === "string" && /^\d+$/.test(raw.trim()) ? Number(raw.trim()) : raw;
+		return isValidTimeoutMs(candidate) ? candidate : undefined;
+	};
+	const expected = `expected a non-negative integer number of milliseconds, at most ${MAX_TIMER_DELAY_MS} (0 disables)`;
+	if (typeof value !== "object" || Array.isArray(value)) {
+		const parsed = coerce(value);
+		if (parsed === undefined)
+			logger.warn(`${label}: invalid timeout ${JSON.stringify(value)}, ${expected}; ignoring`);
+		return parsed;
+	}
+	const phases: MCPTimeoutPhases = {};
+	for (const [key, raw] of Object.entries(value)) {
+		if (!MCP_TIMEOUT_PHASES.includes(key as MCPTimeoutPhase)) {
+			logger.warn(`${label}: unknown timeout key "${key}", ignoring (valid keys: ${MCP_TIMEOUT_PHASES.join(", ")})`);
+			continue;
+		}
+		const parsed = coerce(raw);
+		if (parsed === undefined) {
+			logger.warn(`${label}: invalid timeout.${key} ${JSON.stringify(raw)}, ${expected}; ignoring`);
+			continue;
+		}
+		phases[key as MCPTimeoutPhase] = parsed;
+	}
+	return Object.keys(phases).length > 0 ? phases : undefined;
+}
+
 function envTimeoutMs(): number | undefined {
 	const raw = Bun.env[MCP_TIMEOUT_ENV]?.trim();
 	if (!raw) return undefined;
 	const value = Number(raw);
-	if (Number.isFinite(value) && value >= 0) return value;
-	logger.warn("Ignoring invalid OMP_MCP_TIMEOUT_MS env value; expected a non-negative number", {
+	if (Number.isFinite(value) && value >= 0 && value <= MAX_TIMER_DELAY_MS) return value;
+	logger.warn("Ignoring invalid OMP_MCP_TIMEOUT_MS env value; expected a non-negative number within the timer range", {
 		value: raw,
 	});
 	return undefined;
 }
 
-export function resolveMCPTimeoutMs(configTimeout?: number): number {
-	return envTimeoutMs() ?? configTimeout ?? DEFAULT_MCP_TIMEOUT_MS;
+/**
+ * The deadline of one phase that the operator configured, or `undefined` when none applies.
+ * Precedence: `OMP_MCP_TIMEOUT_MS` (every phase), the server's `timeout` (bare number or its
+ * phase key), then the `mcp.timeout.*` global for that phase.
+ */
+export function configuredMCPTimeoutMs(
+	configTimeout: MCPTimeoutConfig | undefined,
+	phase: MCPTimeoutPhase,
+): number | undefined {
+	const env = envTimeoutMs();
+	if (env !== undefined) return env;
+	const candidate = typeof configTimeout === "number" ? configTimeout : configTimeout?.[phase];
+	// SDK callers can pass a typed config that never went through parseMCPTimeoutConfig.
+	return (isValidTimeoutMs(candidate) ? candidate : undefined) ?? globalTimeouts[phase];
+}
+
+/** One phase's deadline: the configured value, else 30 seconds. */
+export function resolveMCPTimeoutMs(configTimeout: MCPTimeoutConfig | undefined, phase: MCPTimeoutPhase): number {
+	return configuredMCPTimeoutMs(configTimeout, phase) ?? DEFAULT_MCP_TIMEOUT_MS;
+}
+
+/**
+ * Print-mode readiness barrier. A server connects and then lists its catalog one after the other,
+ * so its worst case is `connect + catalog`; the barrier waits for the slowest server, using each
+ * server's own `timeout` when it has one. It is unbounded (`0`) when any server disables either
+ * phase. With no servers it falls back to the global deadlines.
+ */
+export function resolveMCPReadinessTimeoutMs(serverTimeouts: readonly (MCPTimeoutConfig | undefined)[]): number {
+	let budget = 0;
+	for (const config of serverTimeouts.length > 0 ? serverTimeouts : [undefined]) {
+		const connect = resolveMCPTimeoutMs(config, "connect");
+		const catalog = resolveMCPTimeoutMs(config, "catalog");
+		if (connect === 0 || catalog === 0) return 0;
+		budget = Math.max(budget, connect + catalog);
+	}
+	return budget;
 }
 
 /** Headroom over a tool's own requested wait, so its result can still arrive. */
@@ -51,31 +170,35 @@ export function requestedToolTimeoutMs(args: unknown): number | undefined {
 export interface MCPRequestDeadline {
 	timeoutMs: number;
 	maxTotalMs: number;
+	/** The phase whose deadline this is, for error text. */
+	phase: MCPTimeoutPhase;
 }
 
 /**
- * Deadline for one request. A configured timeout (`OMP_MCP_TIMEOUT_MS` or the server's `timeout`) is a
+ * Deadline for one request, from the phase its method belongs to. A configured timeout
+ * (`OMP_MCP_TIMEOUT_MS`, the server's `timeout` or the `mcp.timeout.*Ms` setting) is a
  * hard cap, as are handshakes and listings. A `tools/call` without one gets
  * {@link DEFAULT_MCP_TOOL_CALL_TIMEOUT_MS}, restarted by progress up to
  * {@link DEFAULT_MCP_TOOL_CALL_MAX_TOTAL_MS}. Neither is ever shorter than the wait the call's own
  * arguments request.
  */
 export function resolveMCPRequestDeadline(
-	configTimeout: number | undefined,
+	configTimeout: MCPTimeoutConfig | undefined,
 	method: string,
 	params?: Record<string, unknown>,
 ): MCPRequestDeadline {
-	const configured = envTimeoutMs() ?? configTimeout;
+	const phase = mcpTimeoutPhaseForMethod(method);
+	const configured = configuredMCPTimeoutMs(configTimeout, phase);
 	if (method !== "tools/call") {
 		const timeoutMs = configured ?? DEFAULT_MCP_TIMEOUT_MS;
-		return { timeoutMs, maxTotalMs: timeoutMs };
+		return { timeoutMs, maxTotalMs: timeoutMs, phase };
 	}
 	const base = configured ?? DEFAULT_MCP_TOOL_CALL_TIMEOUT_MS;
-	if (!isMCPTimeoutEnabled(base)) return { timeoutMs: base, maxTotalMs: base };
+	if (!isMCPTimeoutEnabled(base)) return { timeoutMs: base, maxTotalMs: base, phase };
 	const requested = requestedToolTimeoutMs(params?.arguments);
 	const timeoutMs = requested === undefined ? base : Math.max(base, requested + TOOL_TIMEOUT_ARG_MARGIN_MS);
 	const maxTotalMs = configured === undefined ? Math.max(timeoutMs, DEFAULT_MCP_TOOL_CALL_MAX_TOTAL_MS) : timeoutMs;
-	return { timeoutMs, maxTotalMs };
+	return { timeoutMs, maxTotalMs, phase };
 }
 
 /** Resolve the non-blocking discovery window; zero waits for initial connections to settle. */
