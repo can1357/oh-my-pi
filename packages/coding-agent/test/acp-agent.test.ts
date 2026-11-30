@@ -863,7 +863,7 @@ describe("ACP agent", () => {
 
 		// The refusal is the agent's only instruction on this client; it must not send the agent
 		// to ask for a mode switch, which the plan-mode prompt forbids (approval only through propose).
-		expect(text).not.toMatch(/Default mode/);
+		expect(text).not.toMatch(/Default/);
 	});
 
 	it("plan-proposal refusal keeps plan mode off after a Default switch during the plan read", async () => {
@@ -872,9 +872,10 @@ describe("ACP agent", () => {
 		const pending = session.planProposalHandler!("words-counter");
 		// The handler awaits the plan read before it refuses; the switch lands in that window.
 		await harness.agent.setSessionMode({ sessionId, modeId: "default" });
-		await pending;
+		const text = ((await pending) as PlanResult).content[0]?.text ?? "";
 
 		expect(session.planModeState?.enabled).toBeFalsy();
+		expect(text).not.toMatch(/Plan mode stays on/);
 	});
 
 	it("plan-proposal handler autosaves the approved plan without leaking the path", async () => {
