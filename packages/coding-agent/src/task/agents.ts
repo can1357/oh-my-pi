@@ -4,7 +4,7 @@
  * Agents are embedded at build time via Bun's import with { type: "text" }.
  */
 import { Effort } from "@oh-my-pi/pi-ai";
-import { parseFrontmatter, prompt } from "@oh-my-pi/pi-utils";
+import { parseFrontmatter, prompt, SourceParseError } from "@oh-my-pi/pi-utils";
 import { parseAgentFields } from "../discovery/helpers";
 // Embed agent markdown files at build time
 import agentFrontmatterTemplate from "../prompts/agents/frontmatter.md" with { type: "text" };
@@ -74,26 +74,10 @@ const EMBEDDED_AGENT_DEFS: EmbeddedAgentDef[] = [
 
 // Computed lazily on first loadBundledAgents() call to avoid eager prompt.render at module load.
 
-export class AgentParsingError extends Error {
-	constructor(
-		error: Error,
-		readonly source?: unknown,
-	) {
-		super(`Failed to parse agent: ${error.message}`, { cause: error });
+export class AgentParsingError extends SourceParseError {
+	constructor(error: Error, source?: unknown) {
+		super(`Failed to parse agent: ${error.message}`, error, source);
 		this.name = "AgentParsingError";
-	}
-
-	override toString(): string {
-		const details: string[] = [this.message];
-		if (this.source !== undefined) {
-			details.push(`Source: ${JSON.stringify(this.source)}`);
-		}
-		if (this.cause && typeof this.cause === "object" && "stack" in this.cause && this.cause.stack) {
-			details.push(`Stack:\n${this.cause.stack}`);
-		} else if (this.stack) {
-			details.push(`Stack:\n${this.stack}`);
-		}
-		return details.join("\n\n");
 	}
 }
 
