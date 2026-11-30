@@ -181,8 +181,8 @@ pub struct HighlightColors {
 const LANG_ALIASES: &[(&[&str], &str)] = &[
 	(&["ts", "mts", "cts", "typescript"], "TypeScript"),
 	(&["tsx"], "TypeScriptReact"),
-	// bat's set keeps syntect's old `JavaScript` beside `JavaScript (Babel)`; the old one never
-	// returns on deeply nested code (#21133).
+	// bat's set keeps syntect's old `JavaScript` beside `JavaScript (Babel)`;
+	// the old one never returns on deeply nested code (#21133).
 	(&["js", "jsx", "javascript", "mjs", "cjs"], "JavaScript (Babel)"),
 	(&["py", "python"], "Python"),
 	(&["rb", "ruby"], "Ruby"),
@@ -202,10 +202,13 @@ const LANG_ALIASES: &[(&[&str], &str)] = &[
 	(&["sh", "bash", "zsh", "shell"], "Bash"),
 	(&["ps1", "powershell", "pwsh"], "PowerShell"),
 	(&["html", "htm"], "HTML"),
+	(&["vue"], "Vue Component"),
+	(&["svelte"], "Svelte"),
 	(&["astro"], "Astro"),
 	(&["css"], "CSS"),
 	(&["scss"], "SCSS"),
 	(&["sass"], "Sass"),
+	(&["less"], "Less"),
 	(&["json"], "JSON"),
 	(&["yaml", "yml"], "YAML"),
 	(&["toml"], "TOML"),
@@ -231,6 +234,7 @@ const LANG_ALIASES: &[(&[&str], &str)] = &[
 	(&["ini", "cfg", "conf", "config"], "INI"),
 	(&["diff", "patch"], "Diff"),
 	(&["gitignore", "gitmodules"], "Git Ignore"),
+	(&["gitattributes"], "Git Attributes"),
 ];
 
 /// Find syntax name from alias table using case-insensitive comparison.
@@ -353,10 +357,13 @@ fn scope_to_color_index(scope: &ScopeStack) -> usize {
 /// Find the appropriate syntax for a language name.
 fn find_syntax<'a>(ss: &'a SyntaxSet, lang: &str) -> Option<&'a SyntaxReference> {
 	if let Some(alias) = find_alias(lang) {
-		return ss.find_syntax_by_name(alias).or_else(|| ss.find_syntax_by_token(alias));
+		return ss
+			.find_syntax_by_name(alias)
+			.or_else(|| ss.find_syntax_by_token(alias));
 	}
 	// Name or extension (syntect's token lookup is case-insensitive).
-	ss.find_syntax_by_token(lang).or_else(|| ss.find_syntax_by_extension(lang))
+	ss.find_syntax_by_token(lang)
+		.or_else(|| ss.find_syntax_by_extension(lang))
 }
 
 /// Highlight code and return ANSI-colored lines.
