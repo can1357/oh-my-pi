@@ -97,6 +97,18 @@ function mountNoticesIn(messages: readonly Message[] = []): string[] {
 		.filter(text => text.includes("Tool command inventory changed."));
 }
 
+/** Messages provider call `index` carries beyond the previous call's context. */
+function addedIn(contexts: readonly Message[][], index: number): Message[] {
+	return contexts[index]!.slice(contexts[index - 1]!.length);
+}
+
+/** Rendered MCP instructions notices within one provider call's messages. */
+function instructionNoticesIn(messages: readonly Message[] = []): string[] {
+	return messages
+		.map(message => textOf(message.content))
+		.filter(text => text.includes("MCP server instructions changed."));
+}
+
 /** Mount-notice custom messages spliced into the session transcript. */
 function noticeMessages(session: AgentSession): CustomMessage[] {
 	return session.agent.state.messages.filter(
@@ -622,7 +634,7 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 		expect(await launch(["nucleus", "reminders", "extension"])).toEqual(extensionFirst);
 	});
 
-	it("suppresses routed mount notices; unmounts still wait for the next user prompt", async () => {
+	it("suppresses routed mount notices; mid-conversation mounts and unmounts ride notices", async () => {
 		const firstCallStarted = Promise.withResolvers<void>();
 		const releaseFirstCall = Promise.withResolvers<void>();
 		const { session, contexts, rebuilds } = newSession({
@@ -641,24 +653,90 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 		// Mounting mid-request must not trigger a second, unsolicited provider call.
 		const firstPrompt = session.prompt("hello");
 		await firstCallStarted.promise;
+		// SEARCH leaves the top-level roster (a rebuild); FETCH only adds a route, held out of the prompt.
 		await session.refreshMCPTools([SEARCH]);
 		await session.refreshMCPTools([SEARCH, FETCH]);
 		releaseFirstCall.resolve();
 		await firstPrompt;
-		expect(rebuilds()).toBe(2);
+		expect(rebuilds()).toBe(1);
 		expect(contexts).toHaveLength(1);
 		expect(mountNoticesIn(contexts[0])).toHaveLength(0);
 
-		// Routed tools are already listed by the same request's route guidance, so the
-		// consumed delta emits nothing, yet a later unmount stays announceable.
+		// SEARCH is already listed by the rebuilt prompt's route guidance; FETCH is not.
 		await session.prompt("again");
-		expect(mountNoticesIn(contexts[1])).toHaveLength(0);
+		expectOneNotice(contexts[1], [FETCH.name], [`- \`${SEARCH.name}\``]);
 
 		await session.refreshMCPTools([SEARCH]);
-		expect(rebuilds()).toBe(3);
+		expect(rebuilds()).toBe(1);
 		expect(contexts).toHaveLength(2);
 		await session.prompt("third");
-		expectOneNotice(contexts[2], ["Unavailable; invocations fail:", FETCH.name], ["Available tools."]);
+		expectOneNotice(addedIn(contexts, 2), ["Unavailable; invocations fail:", FETCH.name], ["Available tools."]);
+	});
+
+	it("holds mid-conversation instruction changes out of the prompt until a rebuild absorbs them", async () => {
+		const instructions = new Map([["nucleus", "nucleus v1"]]);
+		const { session, contexts, rebuilds } = newSession({
+			getMcpServerInstructions: () => instructions,
+			responses: 3,
+		});
+		await session.refreshMCPTools([SEARCH]);
+		await session.prompt("one");
+
+		// A rebuild for another reason renders the live set, so no notice repeats it.
+		instructions.set("glean", "glean v1");
+		await session.refreshBaseSystemPrompt();
+		await session.prompt("two");
+		expect(instructionNoticesIn(addedIn(contexts, 1))).toEqual([]);
+
+		const built = rebuilds();
+		instructions.set("nucleus", "nucleus v2");
+		instructions.delete("glean");
+		await session.refreshMCPTools([SEARCH]);
+		expect(rebuilds()).toBe(built);
+		await session.prompt("three");
+		const [notice, ...rest] = instructionNoticesIn(addedIn(contexts, 2));
+		expect(rest).toEqual([]);
+		expect(notice).toContain("nucleus v2");
+		expect(notice).toContain("Withdrawn; those servers' earlier instructions no longer apply:\n- `glean`");
+	});
+
+	it("announces a server mounted by a tool call before the run's next model call", async () => {
+		const instructions = new Map<string, string>();
+		let mount = async (): Promise<void> => {};
+		const probe: AgentTool = {
+			...basicTool("mount_probe", "Mount Probe"),
+			async execute() {
+				await mount();
+				return { content: [{ type: "text", text: "mounted" }] };
+			},
+		};
+		const { session, contexts, systemPrompts, rebuilds } = newSession({
+			toolCommands: true,
+			extraTools: [probe],
+			getMcpServerInstructions: () => instructions,
+			responses: [
+				{ content: [{ type: "toolCall", name: probe.name, arguments: { value: "fetch" } }] },
+				{ content: ["done"] },
+				{ content: ["again"] },
+			],
+		});
+		await session.refreshMCPTools([SEARCH]);
+		const built = rebuilds();
+		mount = async () => {
+			instructions.set("nucleus", "Fetch URLs with fetch.");
+			await session.refreshMCPTools([SEARCH, FETCH]);
+		};
+
+		await session.prompt("mount fetch");
+		expect(rebuilds()).toBe(built);
+		expect(systemPrompts[1]).toEqual(systemPrompts[0]);
+		expectOneNotice(contexts[1], [FETCH.name], [`- \`${SEARCH.name}\``]);
+		expect(instructionNoticesIn(contexts[1])).toEqual([expect.stringContaining("Fetch URLs with fetch.")]);
+
+		// Delivered once: the next user prompt repeats neither.
+		await session.prompt("next");
+		expect(mountNoticesIn(addedIn(contexts, 2))).toEqual([]);
+		expect(instructionNoticesIn(addedIn(contexts, 2))).toEqual([]);
 	});
 
 	it("delivers one coalesced notice with inline docs, matching its pre-prompt estimate", async () => {
@@ -716,11 +794,13 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 		await session.refreshMCPTools([FETCH]);
 		await session.refreshMCPTools([]);
 		await session.prompt("hi");
-		// The post-refresh rebuild renders the mounted catalog, so a notice would duplicate it verbatim.
+		// A rebuild (here an explicit one) renders the mounted catalog, so a notice would duplicate it verbatim.
 		await session.refreshMCPTools([SEARCH]);
+		await session.refreshBaseSystemPrompt();
 		await session.prompt("again");
 		expect(session.systemPrompt.join("\n")).toContain(SEARCH.name);
 		await session.refreshMCPTools([SEARCH, FETCH]);
+		await session.refreshBaseSystemPrompt();
 		await session.prompt("third");
 		expect(session.systemPrompt.join("\n")).toContain(FETCH.name);
 		expect(contexts.flatMap(messages => mountNoticesIn(messages))).toEqual([]);
