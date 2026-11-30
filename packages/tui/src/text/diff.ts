@@ -63,34 +63,84 @@ function showIndent(text: string): string {
 	return `${shown}${replaceTabs(text.slice(indent.length))}`;
 }
 
-/** Changed words of a one-for-one replacement in inverse (leading whitespace of a change stays plain). */
-function markChangedWords(removed: string, added: string, theme: Theme): { removed: string; added: string } {
-	let before = "";
-	let after = "";
+/** A run of one side of a one-for-one replacement; `changed` runs hold the words that differ. */
+export interface WordRun {
+	readonly text: string;
+	readonly changed: boolean;
+}
+
+const WORD_EDIT_BUDGET = 128;
+
+/** Bound the native Myers search by an upper estimate of edits outside the identical ends.
+ * Counting ASCII words as one and other non-space characters separately is conservative. */
+function withinWordBudget(a: string, b: string): boolean {
+	if (a.length + b.length <= WORD_EDIT_BUDGET) return true;
+	const end = Math.min(a.length, b.length);
+	let start = 0;
+	while (start < end && a.charCodeAt(start) === b.charCodeAt(start)) start++;
+	let suffix = 0;
+	while (suffix < end - start && a.charCodeAt(a.length - 1 - suffix) === b.charCodeAt(b.length - 1 - suffix)) {
+		suffix++;
+	}
+	if (a.length + b.length - 2 * (start + suffix) <= WORD_EDIT_BUDGET) return true;
+	let left = WORD_EDIT_BUDGET;
+	for (const text of [a, b]) {
+		const tokens = /\w+|\S/gu;
+		const middle = text.slice(start, text.length - suffix);
+		while (tokens.test(middle)) {
+			if (--left < 0) return false;
+		}
+	}
+	return true;
+}
+
+function plainRun(text: string): WordRun[] {
+	return [{ text, changed: false }];
+}
+
+/** Native diffWords ignores whitespace for equality. Keep a side's marks only if its runs are lossless. */
+function exactRuns(text: string, runs: WordRun[]): WordRun[] {
+	let offset = 0;
+	for (const run of runs) {
+		if (!text.startsWith(run.text, offset)) return plainRun(text);
+		offset += run.text.length;
+	}
+	return offset === text.length ? runs : plainRun(text);
+}
+
+/** Both sides of a one-for-one replacement as runs. Each side's first change leaves its leading whitespace unchanged. */
+export function changedWordRuns(removed: string, added: string): { removed: WordRun[]; added: WordRun[] } {
+	if (!withinWordBudget(removed, added)) return { removed: plainRun(removed), added: plainRun(added) };
+	const before: WordRun[] = [];
+	const after: WordRun[] = [];
 	let firstRemoved = true;
 	let firstAdded = true;
 	for (const part of diffWords(removed, added)) {
 		if (!part.added && !part.removed) {
-			before += part.value;
-			after += part.value;
+			before.push({ text: part.value, changed: false });
+			after.push({ text: part.value, changed: false });
 			continue;
 		}
+		const side = part.removed ? before : after;
 		let value = part.value;
-		let lead = "";
 		if (part.removed ? firstRemoved : firstAdded) {
-			lead = /^\s*/.exec(value)![0];
+			const lead = /^\s*/.exec(value)![0];
+			if (lead) side.push({ text: lead, changed: false });
 			value = value.slice(lead.length);
 		}
-		const marked = value === "" ? lead : `${lead}${theme.style("inverse", value)}`;
-		if (part.removed) {
-			before += marked;
-			firstRemoved = false;
-		} else {
-			after += marked;
-			firstAdded = false;
-		}
+		if (value) side.push({ text: value, changed: true });
+		if (part.removed) firstRemoved = false;
+		else firstAdded = false;
 	}
-	return { removed: before, added: after };
+	return { removed: exactRuns(removed, before), added: exactRuns(added, after) };
+}
+
+/** Changed words of a one-for-one replacement in inverse (leading whitespace of a change stays plain). */
+function markChangedWords(removed: string, added: string, theme: Theme): { removed: string; added: string } {
+	const runs = changedWordRuns(removed, added);
+	const mark = (side: readonly WordRun[]): string =>
+		side.map(run => (run.changed ? theme.style("inverse", run.text) : run.text)).join("");
+	return { removed: mark(runs.removed), added: mark(runs.added) };
 }
 
 /** Options for drawing a diff. */

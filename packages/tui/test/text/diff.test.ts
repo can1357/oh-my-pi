@@ -47,6 +47,26 @@ describe("renderDiff", () => {
 		expect(Bun.stripANSI(added!)).toBe("   +│··return a >= MAX;");
 	});
 
+	it("keeps the exact spacing of each side when marking a replacement", () => {
+		expect(strip(renderDiff("-1|f(x)\n+1|f(x && y)", { theme }))).toEqual(["  -1│f(x)", "   +│f(x && y)"]);
+		expect(strip(renderDiff("-1|a +  b\n+1|a  + b", { theme }))).toEqual(["  -1│a +  b", "   +│a  + b"]);
+	});
+
+	it("marks localized edits on long rows and leaves divergent word sequences plain", () => {
+		const prefix = "same ".repeat(512);
+		const suffix = " tail".repeat(512);
+		const local = renderDiff(`-1|${prefix}old${suffix}\n+1|${prefix}new${suffix}`, { theme });
+		expect(local[0]).toContain(theme.style("inverse", "old"));
+		expect(local[1]).toContain(theme.style("inverse", "new"));
+
+		const before = "a ".repeat(512);
+		const after = "b ".repeat(512);
+		expect(renderDiff(`-1|${before}\n+1|${after}`, { theme })).toEqual([
+			theme.fg("toolDiffRemoved", `  -1│${before}`),
+			theme.fg("toolDiffAdded", `   +│${after}`),
+		]);
+	});
+
 	it("shows changed-row indentation as dim dots and tab arrows", () => {
 		const [row] = renderDiff("+1|\t x\ty", { theme });
 		expect(row).toBe(theme.fg("toolDiffAdded", "  +1│\x1b[2m → \x1b[22m\x1b[2m·\x1b[22mx   y"));
