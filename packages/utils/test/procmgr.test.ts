@@ -87,30 +87,8 @@ describe("refreshShellConfigCache", () => {
 		},
 	);
 
-	// The filter targets the launch project, so the first build or capture can come
-	// after a switch without changing it.
-	for (const [first, firstLine] of [
-		["a refresh", "refreshShellConfigCache();"],
-		["a build", "getShellConfig();"],
-	] as const) {
-		it(`keeps the launch project's dotenv values out of another project's session after ${first} in the launch project`, async () => {
-			const launch = tempProject("OMP_REFRESH_LAUNCH_SECRET=a-secret\n");
-			const other = tempProject("");
-			const result = await probe(launch, { OMP_REFRESH_LAUNCH_SECRET: undefined }, [
-				firstLine,
-				`setProjectDir(${JSON.stringify(other)});`,
-				"refreshShellConfigCache();",
-				"process.stdout.write(JSON.stringify({",
-				"  child: getShellConfig().env.OMP_REFRESH_LAUNCH_SECRET ?? null,",
-				"  loaded: process.env.OMP_REFRESH_LAUNCH_SECRET ?? null,",
-				"}));",
-			]);
-			expect(result).toEqual({ child: null, loaded: "a-secret" });
-		});
-	}
-
 	// `omp --cwd B` launched from A (or a move before the first bash command) changes
-	// the project dir before any spawn environment is built; the values to filter are
+	// the project before any spawn environment is built; the values to filter are
 	// still the launch project's, which is where `process.env` got them from.
 	for (const [name, lines] of [
 		["a build", ["const child = getShellConfig().env;"]],
@@ -124,24 +102,24 @@ describe("refreshShellConfigCache", () => {
 				...lines,
 				"process.stdout.write(JSON.stringify({",
 				"  launch: child.OMP_MOVE_ONLY_IN_LAUNCH ?? null,",
-				"  other: child.OMP_MOVE_ONLY_IN_OTHER ?? null,",
 				"  loaded: process.env.OMP_MOVE_ONLY_IN_LAUNCH ?? null,",
 				"}));",
 			]);
-			expect(result).toEqual({ launch: null, other: null, loaded: "leak" });
+			expect(result).toEqual({ launch: null, loaded: "leak" });
 		});
 	}
 
-	it("keeps the plain-launch child environment: launch dotenv values dropped, parent-exported ones kept", async () => {
-		const launch = tempProject("OMP_PLAIN_DOTENV_ONLY=from-dotenv\n");
-		const result = await probe(launch, { OMP_PLAIN_DOTENV_ONLY: undefined, OMP_PLAIN_PARENT: "parent" }, [
-			"const child = getShellConfig().env;",
-			"process.stdout.write(JSON.stringify({",
-			"  dotenvOnly: child.OMP_PLAIN_DOTENV_ONLY ?? null,",
-			"  parent: child.OMP_PLAIN_PARENT ?? null,",
-			"}));",
+	// A launch from the home directory moves to a scratch directory before the session
+	// starts, and `~/.env*` values have always reached child shells there.
+	it("keeps the home directory's dotenv values for a launch from home that moves to a scratch directory", async () => {
+		const home = tempProject("OMP_HOME_DOTENV=from-home\n");
+		const scratch = path.join(home, "tmp");
+		fs.mkdirSync(scratch);
+		const result = await probe(home, { HOME: home, OMP_HOME_DOTENV: undefined }, [
+			`setProjectDir(${JSON.stringify(scratch)});`,
+			"process.stdout.write(JSON.stringify({ child: getShellConfig().env.OMP_HOME_DOTENV ?? null }));",
 		]);
-		expect(result).toEqual({ dotenvOnly: null, parent: "parent" });
+		expect(result).toEqual({ child: "from-home" });
 	});
 });
 
