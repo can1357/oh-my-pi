@@ -637,7 +637,13 @@ function footerHint(
 	if (term?.sectionFocus) {
 		const jump = [caps(theme, "select.up"), caps(theme, "select.down")].filter(part => part !== "").join("/");
 		const settings = [tab, confirm].filter(part => part !== "").join("/");
-		return `${jump} to jump sections · ${settings} to settings · ${switchTabs} · ${close}`;
+		const phrases = [
+			jump === "" ? "" : `${jump} to jump sections`,
+			settings === "" ? "" : `${settings} to settings`,
+			switchTabs,
+			close,
+		];
+		return phrases.filter(part => part !== "").join(" · ");
 	}
 	const nav = runs.length >= 2 ? `${tab} to jump sections · ${switchTabs}` : `${tab} to switch tabs`;
 	const changeKeys = [confirm, keyCapsFor(theme, ["space"])].filter(part => part !== "").join("/");
