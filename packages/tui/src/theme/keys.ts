@@ -101,6 +101,7 @@ export function formatKey(key: string, style: KeyStyle): string {
 	for (const modifier of MODIFIERS) {
 		if (!modifiers.includes(modifier)) continue;
 		const label = glyph(style, modifierSymbol(modifier, mac)) ?? modifier;
+		if (label === "") continue;
 		out += LETTERS.test(label) ? `${label}+` : label + (glyph(style, "key.joiner") ?? "");
 	}
 	const lower = base.toLowerCase();
@@ -114,13 +115,18 @@ export function formatKey(key: string, style: KeyStyle): string {
 
 /** Alternative keys slash-separated (`["f5", "alt+r"]` → `F5/⌥R`). */
 export function formatKeys(keys: string | readonly string[], style: KeyStyle): string {
-	return typeof keys === "string" ? formatKey(keys, style) : keys.map(key => formatKey(key, style)).join("/");
+	return typeof keys === "string"
+		? formatKey(keys, style)
+		: keys
+				.map(key => formatKey(key, style))
+				.filter(label => label !== "")
+				.join("/");
 }
 
 /** Picker action keycaps: attach bare modifiers to the next key and separate alternatives with `/`. */
 export function formatKeyCaps(keys: readonly string[], style: KeyStyle): string {
+	const labels: string[] = [];
 	let chord = "";
-	let label = "";
 	for (let i = 0; i < keys.length; i++) {
 		const key = keys[i]!;
 		chord += key;
@@ -128,16 +134,17 @@ export function formatKeyCaps(keys: readonly string[], style: KeyStyle): string 
 			chord += "+";
 			continue;
 		}
-		if (label) label += "/";
-		label += formatKey(chord, style);
+		const label = formatKey(chord, style);
+		if (label !== "") labels.push(label);
 		chord = "";
 	}
-	return label;
+	return labels.join("/");
 }
 
 /** A double tap of `key`: `←←` with glyphs, `Left Left` with words. */
 export function formatKeyTwice(key: string, style: KeyStyle): string {
 	const label = formatKey(key, style);
+	if (label === "") return "";
 	return `${label}${LETTERS.test(label) ? " " : (glyph(style, "key.joiner") ?? "")}${label}`;
 }
 
