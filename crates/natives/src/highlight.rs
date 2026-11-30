@@ -1040,4 +1040,28 @@ mod tests {
 			lines[5]
 		);
 	}
+
+	/// Regression (#21133): unclosed `test('…', async () => {` lines nest the
+	/// JavaScript grammar to syntect's 100-level stack cap, where it fell back
+	/// to multi-context `set`s that grew the stack without consuming input, so
+	/// `highlightCode` never returned and froze the JS thread. Past the cap the
+	/// text must still come back whole.
+	#[test]
+	fn deeply_nested_javascript_returns() {
+		let code = ["test('example', async () => {"; 20].join("\n");
+		let input = code.clone();
+		let (tx, rx) = std::sync::mpsc::channel();
+		std::thread::spawn(move || {
+			let _ = tx.send(highlight_code_impl(&input, Some("javascript"), &test_colors()));
+		});
+		let out = rx
+			.recv_timeout(std::time::Duration::from_secs(10))
+			.expect("highlighting nested JavaScript did not return");
+		let first = out.lines().next().unwrap();
+		assert!(first.contains("<s>"), "shallow lines lost highlighting: {first}");
+		let plain = ["<c>", "<k>", "<f>", "<v>", "<s>", "<n>", "<t>", "<o>", "<p>", "\x1b[39m"]
+			.iter()
+			.fold(out, |text, marker| text.replace(marker, ""));
+		assert_eq!(plain, code);
+	}
 }

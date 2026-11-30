@@ -22,6 +22,7 @@ members = [
    "crates/vendor/jaq-json",
    "crates/vendor/jaq-std",
    "crates/vendor/napi",
+   "crates/vendor/syntect",
    "crates/vendor/tree-sitter-go",
 ]
 resolver = "3"
@@ -50,6 +51,10 @@ jaq-std = { path = "crates/vendor/jaq-std" }
 # per-thread records of never-torn-down envs; the vendored copy releases them
 # (see its README.md).
 napi = { path = "crates/vendor/napi" }
+# syntect 5.3.0 (latest release) caps stack depth for `push` but not for a
+# multi-context `set`, so deeply nested JavaScript grew the stack forever
+# without consuming input; the vendored copy caps both (see its README.md).
+syntect = { path = "crates/vendor/syntect" }
 # tree-sitter-go 0.25.0 (latest release) rejects Go 1.26 `new(expr)`; the
 # vendored copy carries the upstream grammar fix (see its README.md).
 tree-sitter-go = { path = "crates/vendor/tree-sitter-go" }

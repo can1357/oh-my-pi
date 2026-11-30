@@ -1,0 +1,42 @@
+load("@crates//:defs.bzl", "aliases", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+# Vendored syntect with the `set` loop guard (see README.md), promoted to a
+# workspace member so Bazel treats it as first-party (crate_universe's path-dep
+# rendering is machine-local and breaks lockfile portability). Feature list
+# mirrors cargo's resolved set for omp-natives.
+rust_library(
+    name = "syntect",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = aliases(),
+    compile_data = glob(["assets/*"]),
+    crate_features = [
+        "bincode",
+        "default-syntaxes",
+        "default-themes",
+        "dump-create",
+        "dump-load",
+        "flate2",
+        "fnv",
+        "onig",
+        "parsing",
+        "regex-onig",
+        "regex-syntax",
+        "yaml-load",
+        "yaml-rust",
+    ],
+    crate_name = "syntect",
+    edition = "2021",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    rustc_flags = ["--cap-lints=allow"],
+    tags = [
+        "noclippy",
+        "norustfmt",
+    ],
+    version = "5.3.0",
+    deps = all_crate_deps(normal = True),
+)
