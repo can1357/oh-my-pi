@@ -14,12 +14,11 @@ import {
 	keyHintSpans,
 } from "@oh-my-pi/pi-coding-agent/ui/keys/hints";
 import type { SymbolPreset } from "@oh-my-pi/pi-tui/theme/schema";
-import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
+import { loadThemeJsonSync, loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import { loadThemeJsonSync } from "@oh-my-pi/pi-tui/theme/loader";
-import { createTheme } from "@oh-my-pi/pi-tui/theme/theme";
 import { formatKeyCaps, formatKeys, formatKeyTwice, keyStyleOf } from "@oh-my-pi/pi-tui/theme/keys";
 import { ThemeSymbols } from "@oh-my-pi/pi-tui/theme/symbols";
+import { createTheme } from "@oh-my-pi/pi-tui/theme/theme";
 
 const original = currentTheme();
 const usePreset = (preset: SymbolPreset): void => setCurrentTheme(loadThemeSync("dark", { symbolPreset: preset }));

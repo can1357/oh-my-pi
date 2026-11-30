@@ -9,7 +9,6 @@
 
 ### Fixed
 
-- Resizing or scrolling a long session with many edit diffs no longer re-highlights them in bursts: each diff now takes one highlight cache entry instead of one per context run.
 - Key hints draw a theme's `symbols.overrides` for `key.*` keys, so a theme's Esc glyph now reaches the interrupt hint ([#20926](https://github.com/can1357/oh-my-pi/issues/20926), [#21128](https://github.com/can1357/oh-my-pi/pull/21128) by [@JamieJ5926](https://github.com/JamieJ5926)).
 - Resizing or scrolling a long session with many edit diffs or grep results no longer re-highlights them in bursts: the syntax highlight cache is now bounded by size instead of a 256-entry cap.
 - Figures and images no longer render at half resolution on Retina iTerm2 until the first window resize ([#20979](https://github.com/can1357/oh-my-pi/issues/20979)).
