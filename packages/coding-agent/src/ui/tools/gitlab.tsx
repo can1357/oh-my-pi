@@ -17,7 +17,7 @@ import { sanitizeDisplayLines, sanitizeDisplayWarning, shortenEmbeddedPaths } fr
 import type { ToolPresenter, ToolView } from "./contract";
 import { resultText } from "./default";
 import type { GithubState, GithubTerm, GithubTermFailedLog, GithubTermJob, GithubTermRun } from "./github";
-import { label, seconds } from "./github";
+import { forgeOpTitle, label, outputLines, seconds } from "./github";
 import { registerToolPresenter } from "./registry";
 
 export interface GitlabArgs {
@@ -72,16 +72,9 @@ const STATE_TONE: Readonly<Record<GithubState, TspTone>> = {
 	pending: "muted",
 };
 
+/** `GitLab`, `GitLab MR Discussions`. */
 export function gitlabTitle(op: string | undefined): string {
-	const name = op?.trim();
-	if (!name) return "GitLab";
-	const title =
-		OP_TITLES[name] ??
-		name
-			.split("_")
-			.map(word => WORD_TITLES[word] ?? `${word[0]?.toUpperCase() ?? ""}${word.slice(1)}`)
-			.join(" ");
-	return title ? `GitLab ${title}` : "GitLab";
+	return forgeOpTitle("GitLab", op, OP_TITLES, WORD_TITLES);
 }
 
 function formatWatchTarget(value: string, prefix: "#" | "!", urlPattern: RegExp): string {
@@ -107,13 +100,6 @@ function callSubject(args: GitlabArgs | undefined): string[] {
 	if (args?.repo) parts.push(args.repo);
 	else if (args?.group) parts.push(args.group);
 	return parts;
-}
-
-function outputLines(text: string): string[] {
-	const lines = replaceTabs(text).split("\n");
-	while (lines.length > 0 && lines[0]!.trim() === "") lines.shift();
-	while (lines.length > 0 && lines[lines.length - 1]!.trim() === "") lines.pop();
-	return lines;
 }
 
 function jobStateOf(job: GlPipelineWatchJobDetails): GithubState {
@@ -152,7 +138,7 @@ function watchView(watch: GlPipelineWatchViewDetails, title: string, failed: boo
 				result: true,
 				title,
 				subject,
-				lines: outputLines(summary),
+				lines: outputLines(replaceTabs(summary)),
 				...(failed ? { error: summary } : {}),
 			} satisfies GithubTerm,
 		};
@@ -305,7 +291,7 @@ export const gitlabPresenter: ToolPresenter<GitlabArgs, GlToolDetails> = {
 				result: true,
 				title,
 				subject,
-				lines: outputLines(text),
+				lines: outputLines(replaceTabs(text)),
 			} satisfies GithubTerm,
 		};
 	},

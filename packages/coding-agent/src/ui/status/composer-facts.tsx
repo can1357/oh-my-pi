@@ -22,6 +22,7 @@ import type { PromptCacheStatus } from "../../modes/view-model/status-line/host"
 import { promptCacheBrief } from "../../modes/view-model/status-line/prompt-cache";
 import type { StatusLineSettings } from "../../modes/view-model/status-line/types";
 import type { StatusFacts } from "./facts";
+import { keyedItems } from "./keyed-items";
 import {
 	effectiveStatusSettings,
 	type SegMotion,
@@ -176,10 +177,7 @@ export function composerFacts(props: {
 		}
 		return out;
 	});
-	const byKey = computed(() => new Map(facts().map(fact => [fact.key, fact])));
-	const keys = computed(() => facts().map(fact => fact.key), {
-		equals: (a, b) => a.length === b.length && a.every((key, i) => key === b[i]),
-	});
+	const { byKey, keys } = keyedItems(facts);
 
 	const meter = computed(() => {
 		const state = props.facts();
