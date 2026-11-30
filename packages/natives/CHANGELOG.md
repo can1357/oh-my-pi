@@ -2,13 +2,6 @@
 
 ## [Unreleased]
 
-### Fixed
-
-- Fixed open PTY sessions and `reapChild()` waits each holding a native blocking-pool thread, which stalled new PTY starts and other native blocking work once 8 terminals were open on Windows (512 elsewhere) ([#20283](https://github.com/can1357/oh-my-pi/pull/20283) by [@iliaal](https://github.com/iliaal))
-- Fixed the shell's `open` command on Linux starting a private D-Bus thread pool, one thread per CPU, the first time it reached the session bus ([#20278](https://github.com/can1357/oh-my-pi/pull/20278) by [@iliaal](https://github.com/iliaal))
-- Fixed Windows captures and accessibility trees of a fully covered Chromium or Electron window passing as current when the cover is a popup, tool or click-through window, under which a paused page can stay paused; they now report `covered` there too ([#19849](https://github.com/can1357/oh-my-pi/pull/19849) by [@will-bogusz](https://github.com/will-bogusz))
-- Fixed standalone binaries failing to start when the natives directory is read-only (or owned by another user) even though it already holds this build's extracted addon ([#20266](https://github.com/can1357/oh-my-pi/issues/20266))
-- Fixed standalone binaries failing to load `pi_natives` when another build of the same version (for example a rebuild while older sessions are running) starts at the same time and deletes its extracted addon ([#20438](https://github.com/can1357/oh-my-pi/issues/20438))
 ### Added
 
 - Added `MessageCounter`, which counts an agent message's tokens directly from its JavaScript object. Tool-call arguments are counted as their `JSON.stringify` text.
@@ -23,6 +16,8 @@
 
 ### Fixed
 
+- Mermaid flowchart and state diagram edges repeated between two nodes no longer move their stems onto a box corner, and a long edge label entering a box from the left no longer covers the box border or the arrowhead ([#21092](https://github.com/can1357/oh-my-pi/pull/21092) by [@loishi](https://github.com/loishi)).
+- Fixed standalone binaries failing to load `pi_natives` when another build of the same version (for example a rebuild while older sessions are running) starts at the same time and deletes its extracted addon ([#20438](https://github.com/can1357/oh-my-pi/issues/20438))
 - SQLite lock protection now installs under PRoot instead of warning that it is unavailable ([#18421](https://github.com/can1357/oh-my-pi/issues/18421)).
 - Word diffs in one-line edit previews now highlight whole words in Cyrillic, Greek, Arabic, Devanagari and other space-separated scripts, instead of individual letters ([#21036](https://github.com/can1357/oh-my-pi/issues/21036)).
 - On Linux, `PowerAssertion.start()` and desktop application listing and launching no longer leave one idle thread per CPU behind the first time they are used ([#20385](https://github.com/can1357/oh-my-pi/pull/20385) by [@iliaal](https://github.com/iliaal)).
@@ -33,13 +28,6 @@
 - The built-in `rg --null-data` now uses NUL terminators consistently and finds matches anchored at the end of a record. `--replace` and `--vimgrep` no longer report a spurious empty match after each line ([#20574](https://github.com/can1357/oh-my-pi/pull/20574) by [@sjawhar](https://github.com/sjawhar)).
 - The built-in `sed` now matches GNU sed when several `w` commands write to the same file. It still writes to every `w` destination if a close fails or processing stops on an error ([#20957](https://github.com/can1357/oh-my-pi/pull/20957) by [@sjawhar](https://github.com/sjawhar)).
 - The built-in `env`, `xargs` and `find -exec` now resolve commands the way Linux does. They report directories as non-executable rather than missing, and an empty command name as not found. They refuse scripts whose `#!` interpreter is missing or not executable, and refuse a shell builtin name that `PATH` has only as a directory or non-executable file. A `PATH` entry they cannot search counts as permission denied. A relative `#!` interpreter is looked up from the working directory ([#20930](https://github.com/can1357/oh-my-pi/pull/20930) by [@sjawhar](https://github.com/sjawhar), [#21025](https://github.com/can1357/oh-my-pi/pull/21025) by [@sjawhar](https://github.com/sjawhar)).
-- The built-in `grep` now matches GNU grep’s context output: it separates match groups across inputs, even with zero lines of context, and uses NUL terminators for counts, filenames, and context separators with `-z` ([#20986](https://github.com/can1357/oh-my-pi/pull/20986) by [@sjawhar](https://github.com/sjawhar), [#20574](https://github.com/can1357/oh-my-pi/pull/20574) by [@sjawhar](https://github.com/sjawhar)).
-- The built-in `grep` now matches only ASCII digits with `\d` in `-P` mode, regardless of locale. In UTF-8 locales, POSIX classes such as `[[:alpha:]]` now recognize Unicode letters, with an ASCII fallback for patterns that would be too large to compile ([#20927](https://github.com/can1357/oh-my-pi/pull/20927) by [@sjawhar](https://github.com/sjawhar), [#20900](https://github.com/can1357/oh-my-pi/pull/20900) by [@sjawhar](https://github.com/sjawhar)).
-- The built-in `sed` now matches GNU sed when multiple `w` commands refer to the same file and still writes to all `w` destinations if a close fails or processing stops on an error ([#20957](https://github.com/can1357/oh-my-pi/pull/20957) by [@sjawhar](https://github.com/sjawhar)).
-- Mermaid flowchart and state diagram labels now move to the nearest clear spot along their edge when their default position would cover another label or diagram element ([#20924](https://github.com/can1357/oh-my-pi/pull/20924) by [@loishi](https://github.com/loishi)).
-- Mermaid flowchart and state diagram edges repeated between two nodes no longer move their stems onto a box corner, and a long edge label entering a box from the left no longer covers the box border or the arrowhead ([#21092](https://github.com/can1357/oh-my-pi/pull/21092) by [@loishi](https://github.com/loishi)).
-- The built-in `rg --null-data` now uses NUL terminators consistently and finds matches anchored at the end of a record. The `--replace` and `--vimgrep` modes no longer report a spurious empty match after each line ([#20574](https://github.com/can1357/oh-my-pi/pull/20574) by [@sjawhar](https://github.com/sjawhar)).
-- The built-in `xargs`, `find -exec`, and `env` now report directories as non-executable rather than missing, and refuse to run scripts whose shebang interpreter is missing or not executable ([#20930](https://github.com/can1357/oh-my-pi/pull/20930) by [@sjawhar](https://github.com/sjawhar)).
 - Shell `read -t` now honors its timeout even when input never blocks, and cancelling the command stops the read ([#20795](https://github.com/can1357/oh-my-pi/pull/20795) by [@itskaism](https://github.com/itskaism)).
 - Mermaid flowchart and state diagram labels now move to the nearest clear spot along their edge when their default position would overlap other content ([#20924](https://github.com/can1357/oh-my-pi/pull/20924) by [@loishi](https://github.com/loishi)).
 - On macOS, completions, spelling suggestions and autocorrection now respect the language of multilingual input. Autocorrection no longer changes words the spell checker accepts ([#12475](https://github.com/can1357/oh-my-pi/pull/12475) by [@aleister1102](https://github.com/aleister1102)).
