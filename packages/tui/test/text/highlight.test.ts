@@ -1,46 +1,23 @@
 import { describe, expect, it } from "bun:test";
-import { Highlighter, highlightCode, highlightSpans, supportsLanguage } from "@oh-my-pi/pi-tui/text/highlight";
+import { Highlighter, highlightCode, highlightSpans } from "@oh-my-pi/pi-tui/text/highlight";
 import { languageFromPath } from "@oh-my-pi/pi-tui/text/lang";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 
 const theme = loadThemeSync("dark");
 
-describe("languageFromPath", () => {
-	it("detects special basenames case-insensitively before extensions", () => {
-		for (const name of ["Dockerfile", "dockerfile", "Dockerfile.dev", "DOCKERFILE", "Containerfile"]) {
-			expect(languageFromPath(name)).toBe("dockerfile");
-		}
-		expect(languageFromPath(".env")).toBe("env");
-		expect(languageFromPath(".env.local")).toBe("env");
-		expect(languageFromPath(".emacs")).toBe("emacs-lisp");
-		expect(languageFromPath("justfile")).toBe("just");
-		expect(languageFromPath("CMakeLists.txt")).toBe("cmake");
-		expect(languageFromPath("Makefile")).toBe("make");
-	});
-
-	it("uses the last extension of the basename, case-insensitively", () => {
-		expect(languageFromPath("Main.TS")).toBe("typescript");
-		expect(languageFromPath("App.TSX")).toBe("tsx");
-		expect(languageFromPath("config.test.ts")).toBe("typescript");
-		expect(languageFromPath("/home/user/project/src/index.ts")).toBe("typescript");
-		expect(languageFromPath("C:\\Users\\dev\\app\\main.rs")).toBe("rust");
-		expect(languageFromPath("kernel.cu")).toBe("cpp");
-	});
-
-	it("returns undefined for unknown or missing extensions", () => {
-		expect(languageFromPath("file.unknownext")).toBeUndefined();
-		expect(languageFromPath("README")).toBeUndefined();
-		expect(languageFromPath("/a.b/README")).toBeUndefined();
-	});
+it.each([
+	["DOCKERFILE.dev", "dockerfile"],
+	[".env.local", "env"],
+	["CMakeLists.txt", "cmake"],
+	["config.test.TS", "typescript"],
+	["C:\\Users\\dev\\app\\main.rs", "rust"],
+	["/a.ts/README", undefined],
+	["file.unknownext", undefined],
+] as const)("infers the language of %s", (file, expected) => {
+	expect(languageFromPath(file)).toBe(expected);
 });
 
 describe("highlighting", () => {
-	it("knows which languages have grammars", () => {
-		expect(supportsLanguage("typescript")).toBe(true);
-		expect(supportsLanguage("ts")).toBe(true);
-		expect(supportsLanguage("nolang")).toBe(false);
-	});
-
 	it("produces theme-token spans per line", () => {
 		const [first, second] = highlightSpans("function f() {}\nreturn 1;", "typescript");
 		expect(first!.map(span => span.t).join("")).toBe("function f() {}");

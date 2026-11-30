@@ -1,92 +1,44 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { LoadExtensionsResult } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import {
 	cfgLspDiagnosticsOnEdit,
 	cfgLspDiagnosticsOnWrite,
 	cfgLspFormatOnWrite,
 } from "@oh-my-pi/pi-coding-agent/lsp/settings";
 import type { PlanModeState } from "@oh-my-pi/pi-coding-agent/plan-mode/state";
-import type { CreateAgentSessionOptions, CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
-import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
-import type { AgentSession, AgentSessionEvent, PromptOptions } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { AgentSession, PromptOptions } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
-import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
-import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import type { TaskParams } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import type { IsolationHandle, WorktreeBaseline } from "@oh-my-pi/pi-coding-agent/task/worktree";
 import * as worktreeModule from "@oh-my-pi/pi-coding-agent/task/worktree";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import "@oh-my-pi/pi-coding-agent/tools/yield";
-import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
-import { createSessionDefaults } from "../helpers/session-defaults";
+import {
+	assistantStop,
+	childSessionDefaults,
+	mockCreateAgentSession,
+	mockDiscovery,
+	sessionEvents,
+	testAgent,
+	yieldEnd,
+} from "../helpers/Ucodingagen10";
 
 const TEST_TASK: TaskParams = { agent: "task", name: "CheckLsp", task: "Inspect LSP tools." };
 
-function createAssistantStopMessage(text: string): AssistantMessage {
-	return {
-		role: "assistant",
-		content: text ? [{ type: "text", text }] : [],
-		api: "openai-responses",
-		provider: "openai",
-		model: "mock",
-		usage: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
-		stopReason: "stop",
-		timestamp: Date.now(),
-	};
-}
-
 function createYieldingSession(): AgentSession {
-	const listeners: Array<(event: AgentSessionEvent) => void> = [];
+	const { emit, subscribe } = sessionEvents();
 	const state = { messages: [] as AssistantMessage[] };
 
-	const emit = (event: AgentSessionEvent) => {
-		for (const listener of listeners) listener(event);
-	};
-
 	return {
-		...createSessionDefaults(),
+		...childSessionDefaults(["yield"]),
 		state,
-		agent: { state: { systemPrompt: ["test"] } },
-		model: undefined,
-		extensionRunner: undefined,
-		sessionManager: {
-			appendSessionInit: () => {},
-		},
-		getActiveToolNames: () => ["yield"],
-		getEnabledToolNames: () => ["yield"],
-		subscribe: (listener: (event: AgentSessionEvent) => void) => {
-			listeners.push(listener);
-			return () => {
-				const index = listeners.indexOf(listener);
-				if (index >= 0) listeners.splice(index, 1);
-			};
-		},
+		subscribe,
 		prompt: async (_text: string, _options?: PromptOptions) => {
-			state.messages.push(createAssistantStopMessage("done"));
-			emit({
-				type: "tool_execution_end",
-				toolCallId: "yield-call",
-				toolName: "yield",
-				result: {
-					content: [{ type: "text", text: "Result submitted." }],
-					details: { status: "success", data: { ok: true } },
-				},
-				isError: false,
-			});
+			state.messages.push(assistantStop("done"));
+			emit(yieldEnd({ ok: true }, "yield-call"));
 			return true;
 		},
 		getLastAssistantMessage: () => state.messages[state.messages.length - 1],
@@ -126,27 +78,6 @@ function createSession(
 	} as unknown as ToolSession;
 }
 
-function mockAgents(agent: AgentDefinition): void {
-	vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({
-		agents: [agent],
-		projectAgentsDir: null,
-	});
-}
-
-function mockCreateAgentSession(): { getOptions: () => CreateAgentSessionOptions | undefined } {
-	let capturedOptions: CreateAgentSessionOptions | undefined;
-	vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async (options = {}) => {
-		capturedOptions = options;
-		return {
-			session: createYieldingSession(),
-			extensionsResult: {} as unknown as LoadExtensionsResult,
-			setToolUIContext: () => {},
-			eventBus: new EventBus(),
-		} satisfies CreateAgentSessionResult;
-	});
-	return { getOptions: () => capturedOptions };
-}
-
 function mockIsolation(): void {
 	const baseline: WorktreeBaseline = {
 		root: {
@@ -174,131 +105,59 @@ function mockIsolation(): void {
 }
 
 describe("subagent LSP availability", () => {
-	afterEach(() => {
-		vi.restoreAllMocks();
-	});
+	afterEach(() => vi.restoreAllMocks());
 
-	it("gives subagents the lsp tool but no LSP checks on their edits by default", async () => {
-		mockAgents({
-			name: "task",
-			description: "Task agent",
-			systemPrompt: "Use LSP when useful.",
-			source: "bundled",
-			tools: ["lsp", "edit", "write"],
-		});
-		const { getOptions } = mockCreateAgentSession();
+	async function dispatch(session: ToolSession, tools: string[], isolated = false) {
+		mockDiscovery([{ ...testAgent(), tools }]);
+		const opened = mockCreateAgentSession(createYieldingSession());
+		const tool = await TaskTool.create(session);
+		await tool.execute("tool-call", isolated ? { ...TEST_TASK, isolated } : TEST_TASK);
+		const options = opened.mock.calls[0]?.[0];
+		if (!options) throw new Error("Expected a child session");
+		return options;
+	}
 
-		const tool = await TaskTool.create(createSession());
-		await tool.execute("tool-call", TEST_TASK);
-
-		const options = getOptions();
-		expect(options?.enableLsp).toBe(true);
-		expect(options?.toolNames).toContain("lsp");
-		const settings = options!.settings!;
-		expect(cfgLspDiagnosticsOnWrite.get(settings)).toBe(false);
-		expect(cfgLspFormatOnWrite.get(settings)).toBe(false);
-		expect(cfgLspDiagnosticsOnEdit.get(settings)).toBe(false);
-	});
-
-	it("runs LSP checks on subagent edits when task.enableLsp is set", async () => {
-		mockAgents({
-			name: "task",
-			description: "Task agent",
-			systemPrompt: "Use normal tools.",
-			source: "bundled",
-			tools: ["lsp", "write"],
-		});
-		const { getOptions } = mockCreateAgentSession();
-
-		const tool = await TaskTool.create(createSession({ taskEnableLsp: true }));
-		await tool.execute("tool-call", TEST_TASK);
-
-		const options = getOptions();
-		expect(options?.enableLsp).toBe(true);
-		expect(cfgLspDiagnosticsOnWrite.get(options!.settings!)).toBe(true);
-	});
-
-	it("keeps subagent LSP disabled when the parent session disables LSP", async () => {
-		mockAgents({
-			name: "task",
-			description: "Task agent",
-			systemPrompt: "Use normal tools.",
-			source: "bundled",
-			tools: ["lsp"],
-		});
-		const { getOptions } = mockCreateAgentSession();
-
-		const tool = await TaskTool.create(createSession({ parentEnableLsp: false, taskEnableLsp: true }));
-		await tool.execute("tool-call", TEST_TASK);
-
-		expect(getOptions()?.enableLsp).toBe(false);
-	});
-
-	it("gives isolated subagents the lsp tool by default", async () => {
-		mockAgents({
-			name: "task",
-			description: "Task agent",
-			systemPrompt: "Use LSP when useful.",
-			source: "bundled",
-			tools: ["lsp"],
-		});
-		mockIsolation();
-		const { getOptions } = mockCreateAgentSession();
-
-		const tool = await TaskTool.create(createSession({ isolationEnabled: true }));
-		await tool.execute("tool-call", { ...TEST_TASK, isolated: true });
-
-		expect(getOptions()?.cwd).toBe("/tmp/isolated-subagent");
-		expect(getOptions()?.enableLsp).toBe(true);
-	});
-
-	it("opens isolated persisted subagent sessions with the worktree cwd", async () => {
-		mockAgents({
-			name: "task",
-			description: "Task agent",
-			systemPrompt: "Use normal tools.",
-			source: "bundled",
-			tools: ["write"],
-		});
-		mockIsolation();
-		const { getOptions } = mockCreateAgentSession();
-		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-isolated-session-cwd-"));
-		try {
-			const parentSessionFile = path.join(tempDir, "parent.jsonl");
-			const tool = await TaskTool.create(createSession({ isolationEnabled: true, sessionFile: parentSessionFile }));
-			await tool.execute("tool-call", { ...TEST_TASK, isolated: true });
-
-			const sessionManager = getOptions()?.sessionManager as { getCwd?: () => string } | undefined;
-			expect(getOptions()?.cwd).toBe("/tmp/isolated-subagent");
-			expect(sessionManager?.getCwd?.()).toBe("/tmp/isolated-subagent");
-		} finally {
-			await removeWithRetries(tempDir);
+	it.each([
+		{ label: "default", lsp: true, checks: false },
+		{ label: "task opt-in", taskEnableLsp: true, lsp: true, checks: true },
+		{ label: "parent opt-out", parentEnableLsp: false, taskEnableLsp: true, lsp: false },
+	])("applies LSP policy for $label", async ({ lsp, checks, ...config }) => {
+		const options = await dispatch(createSession(config), ["lsp", "edit", "write"]);
+		expect(options.enableLsp).toBe(lsp);
+		if (lsp) expect(options.toolNames).toContain("lsp");
+		if (checks === undefined) return;
+		const { settings } = options;
+		if (!settings) throw new Error("Expected child LSP settings");
+		expect(cfgLspDiagnosticsOnWrite.get(settings)).toBe(checks);
+		if (checks === false) {
+			expect(cfgLspFormatOnWrite.get(settings)).toBe(false);
+			expect(cfgLspDiagnosticsOnEdit.get(settings)).toBe(false);
 		}
 	});
 
+	it("keeps LSP available and persists the worktree cwd for an isolated child", async () => {
+		mockIsolation();
+		await using dir = await TempDir.create("@omp-isolated-session-cwd-");
+		const session = createSession({ isolationEnabled: true, sessionFile: dir.join("parent.jsonl") });
+		const options = await dispatch(session, ["lsp", "write"], true);
+		expect(options).toMatchObject({ cwd: "/tmp/isolated-subagent", enableLsp: true });
+		expect(options.sessionManager?.getCwd()).toBe("/tmp/isolated-subagent");
+	});
+
 	it("clamps plan-mode mixed-capability tools despite ordinary settings", async () => {
-		mockAgents({
-			name: "task",
-			description: "Reviewer-like task agent",
-			systemPrompt: "Review with read-only specialty tools.",
-			source: "bundled",
-			tools: ["bash", "ast_grep", "memory_edit", "retain", "todo"],
-		});
-		const { getOptions } = mockCreateAgentSession();
 		const planMode = { enabled: true, planFilePath: "local://PLAN.md" };
-
-		const tool = await TaskTool.create(createSession({ planMode, taskEnableLsp: true }));
-		await tool.execute("tool-call", TEST_TASK);
-
-		const options = getOptions();
-		expect(options?.enableLsp).toBe(false);
-		expect(options?.enableIrc).toBe(false);
-		expect(options?.restrictToolNames).toBe(true);
-		expect(options?.toolNames).toEqual(["read", "grep", "glob", "web_search", "ast_grep"]);
-		expect(options?.toolNames).not.toContain("lsp");
-		expect(options?.toolNames).not.toContain("bash");
-		expect(options?.toolNames).not.toContain("memory_edit");
-		expect(options?.toolNames).not.toContain("retain");
-		expect(options?.toolNames).not.toContain("todo");
+		const options = await dispatch(createSession({ planMode, taskEnableLsp: true }), [
+			"bash",
+			"ast_grep",
+			"memory_edit",
+			"retain",
+			"todo",
+		]);
+		expect(options).toMatchObject({
+			enableLsp: false,
+			enableIrc: false,
+			restrictToolNames: true,
+			toolNames: ["read", "grep", "glob", "web_search", "ast_grep"],
+		});
 	});
 });

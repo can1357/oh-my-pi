@@ -6,14 +6,11 @@ const agentStart: AgentSessionEvent = { type: "agent_start" };
 const yieldedPause: AgentSessionEvent = { type: "agent_pause", messages: [], yielded: true, awaiting: true };
 const agentEnd: AgentSessionEvent = { type: "agent_end", messages: [] };
 
-/** Session whose run and live-loop state the test drives. */
-function createSession() {
-	return {
-		isRunActive: false,
-		isStreaming: false,
-		hasAdmittedSubmission: false,
-		queuedMessageCount: 0,
-	};
+function harness() {
+	const session = { isRunActive: false, isStreaming: false, hasAdmittedSubmission: false, queuedMessageCount: 0 };
+	const frames: object[] = [];
+	const watcher = new RpcSessionSettleWatcher(session, frame => frames.push(frame));
+	return { session, frames, watcher };
 }
 
 async function settleLoop(): Promise<void> {
@@ -26,9 +23,7 @@ async function settleLoop(): Promise<void> {
 
 describe("RpcSessionSettleWatcher", () => {
 	test("a paused run settles only at its agent_end", async () => {
-		const session = createSession();
-		const frames: object[] = [];
-		const watcher = new RpcSessionSettleWatcher(session, frame => frames.push(frame));
+		const { session, frames, watcher } = harness();
 
 		// A transition check without agent activity owes no frame.
 		await watcher.check();
@@ -52,9 +47,7 @@ describe("RpcSessionSettleWatcher", () => {
 	});
 
 	test("does not settle while another run is live, then settles on that run's end once", async () => {
-		const session = createSession();
-		const frames: object[] = [];
-		const watcher = new RpcSessionSettleWatcher(session, frame => frames.push(frame));
+		const { session, frames, watcher } = harness();
 
 		watcher.observe(agentStart);
 		session.isRunActive = true;

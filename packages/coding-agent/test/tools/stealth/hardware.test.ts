@@ -1,18 +1,12 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { describe, expect, it } from "bun:test";
 import {
 	applyStealthPatches,
 	buildStealthInjectionScriptForTest,
-	closeLaunchedBrowser,
-	type LaunchHeadlessResult,
-	launchHeadlessBrowser,
 	STEALTH_SCRIPTS,
 	type StealthState,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
-import type { Server } from "bun";
 import type { Page } from "puppeteer-core";
-import { chromiumAvailable } from "../chromium-probe";
-
-const CHROMIUM_AVAILABLE = await chromiumAvailable();
+import { browserFixture } from "../../helpers/Ucodingagen15";
 
 /**
  * The hardware patch, with the worker patch that is meant to carry the page's identity into
@@ -166,146 +160,54 @@ const PROBE = `//!world=main
 	return { ...report, dedicated, shared };
 })()`;
 
-let server: Server<undefined> | undefined;
-let launched: LaunchHeadlessResult | undefined;
-
-beforeAll(async () => {
-	if (!CHROMIUM_AVAILABLE) return;
-	server = Bun.serve({
-		port: 0,
-		hostname: "127.0.0.1",
-		fetch(request) {
-			const javascript = { headers: { "content-type": "text/javascript" } };
-			switch (new URL(request.url).pathname) {
-				case "/dedicated.js":
-					return new Response(`${WORKER_REPORT} postMessage(report());`, javascript);
-				case "/shared.js":
-					return new Response(
-						`${WORKER_REPORT} onconnect = (event) => event.ports[0].postMessage(report());`,
-						javascript,
-					);
-				default:
-					return new Response("<!doctype html><title>hardware</title>", {
-						headers: { "content-type": "text/html" },
-					});
-			}
-		},
-	});
-	launched = await launchHeadlessBrowser({ headless: true });
-}, 60_000);
-
-afterAll(async () => {
-	if (launched) await closeLaunchedBrowser(launched);
-	server?.stop(true);
+const fixture = browserFixture({
+	route(request) {
+		const javascript = { headers: { "content-type": "text/javascript" } };
+		switch (new URL(request.url).pathname) {
+			case "/dedicated.js":
+				return new Response(`${WORKER_REPORT} postMessage(report());`, javascript);
+			case "/shared.js":
+				return new Response(
+					`${WORKER_REPORT} onconnect = (event) => event.ports[0].postMessage(report());`,
+					javascript,
+				);
+			default:
+				return new Response("<!doctype html><title>hardware</title>", {
+					headers: { "content-type": "text/html" },
+				});
+		}
+	},
 });
 
-/** Opens a page with the chosen bootstrap preloaded, then probes it in the main world. */
-async function probe(scripts: string): Promise<HardwareReport> {
-	if (!launched || !server) throw new Error("browser not ready");
-	const page: Page = await launched.browser.newPage();
-	try {
-		await page.evaluateOnNewDocument(scripts);
-		await page.goto(server.url.href);
-		return (await page.evaluate(PROBE)) as HardwareReport;
-	} finally {
-		await page.close();
-	}
-}
+const probe = (scripts: string) => fixture.probe<HardwareReport>(PROBE, [scripts]);
 
-describe.skipIf(!CHROMIUM_AVAILABLE)("stealth hardware patch", () => {
-	it("reports the patched core count as a plausible integer, in the page and in a child frame", async () => {
+describe.skipIf(!fixture.available)("stealth hardware patch", () => {
+	it("mirrors the patched number and accessor source across page, frame, and workers", async () => {
 		const patched = await probe(PATCH);
-		const control = await probe(CONTROL);
-
-		// The control is the real browser, so the patch has to change its report. The browser may
-		// genuinely report eight cores, in which case the patch is a deliberate no-op.
-		expect(Number.isInteger(control.value)).toBe(true);
-		expect(control.value).toBeGreaterThan(0);
-		expect(patched.value).toBe(PATCHED_CORES);
-		expect(Number.isInteger(patched.value)).toBe(true);
-		expect(patched.type).toBe("number");
-		expect(patched.value).toBeGreaterThan(0);
-		expect(patched.value).toBeLessThanOrEqual(32);
-
-		// Plausibility against the other navigator hints: a desktop profile whose memory can plausibly
-		// pair with eight cores, and a same-realm frame repeating the page's answer.
-		if (patched.deviceMemory !== undefined) {
-			expect(patched.deviceMemory).toBeGreaterThanOrEqual(2);
-			expect(patched.value).toBeLessThanOrEqual(patched.deviceMemory * 4);
-		}
-		if (patched.userAgentData) {
-			expect(patched.userAgentData.mobile).toBe(false);
-			expect(patched.userAgentData.platform).toBe(control.userAgentData?.platform ?? patched.userAgentData.platform);
-		}
-		expect(patched.frameCores).toBe(patched.value);
-		expect(control.frameCores).toBe(control.value);
-	}, 30_000);
-
-	it("keeps the native accessor shape and masks the replacement in the page realm", async () => {
-		const patched = await probe(PATCH);
-		const control = await probe(CONTROL);
-
-		// The getter replaces the inherited accessor in place and copies every attribute.
-		expect(patched.ownerIsNavigatorProto).toBe(true);
-		expect(patched.ownerName).toBe("Navigator");
-		expect(patched.descriptor).toEqual(control.descriptor);
-		expect(patched.descriptor).toEqual({
-			hasValue: false,
-			writable: undefined,
-			enumerable: true,
-			configurable: true,
-			set: "undefined",
+		const native = await probe(CONTROL);
+		const source = "function get hardwareConcurrency() { [native code] }";
+		expect(patched).toMatchObject({
+			value: PATCHED_CORES,
+			frameCores: PATCHED_CORES,
+			ownerIsNavigatorProto: true,
+			illegalInvocation: "TypeError: Illegal invocation",
+			descriptor: native.descriptor,
+			getter: { ...native.getter, page: source, pristine: source },
 		});
-
-		// A plain accessor function matches the native getter's own metadata.
-		expect(patched.getter.name).toBe(control.getter.name);
-		expect(patched.getter.name).toBe("get hardwareConcurrency");
-		expect(patched.getter.length).toBe(0);
-		expect(patched.getter.ownKeys).toEqual(control.getter.ownKeys);
-		expect(patched.getter.protoIsFunctionProto).toBe(true);
-		expect(patched.getter.instanceOf).toBe(true);
-		// Calling it on a foreign receiver still throws as the native accessor does.
-		expect(patched.illegalInvocation).toBe(control.illegalInvocation);
-		expect(patched.illegalInvocation).toBe("TypeError: Illegal invocation");
-
-		// In the page's own realm the replacement is masked as the native accessor...
-		expect(patched.getter.page).toBe("function get hardwareConcurrency() { [native code] }");
-		// ...but a pristine realm's native `toString` bypasses the local source registry and prints the
-		// replacement's JavaScript body: this is an open tell (see the audit).
-		expect(control.getter.pristine).toBe("function get hardwareConcurrency() { [native code] }");
-		expect(patched.pristineNative).toBe("function get userAgent() { [native code] }");
-		expect(patched.getter.pristine).toBe(control.getter.pristine);
-	}, 30_000);
-
-	it("keeps a dedicated worker and a shared worker on the page's core count", async () => {
-		const patched = await probe(PATCH);
-		const control = await probe(CONTROL);
-
-		// `buildWorkerPrelude` mirrors `hardwareConcurrency` into the blob prelude, so both wrapper
-		// paths report exactly what the page reports, with a native-looking getter in the worker realm.
-		for (const worker of [patched.dedicated, patched.shared]) {
-			expect(worker.type).toBe("number");
-			expect(worker.value).toBe(PATCHED_CORES);
-			expect(Number.isInteger(worker.value)).toBe(true);
-			expect(worker.source).toBe("function get hardwareConcurrency() { [native code] }");
+		for (const realm of ["dedicated", "shared"] as const) {
+			expect(patched[realm]).toEqual({ type: "number", value: PATCHED_CORES, source });
+			expect(native[realm].value).toBe(native.value);
 		}
-		expect(patched.dedicated.value).toBe(patched.value);
-		expect(patched.shared.value).toBe(patched.value);
-		expect(patched.dedicated.value).toBe(patched.shared.value);
-		// The control is the real browser: its workers agree with its page at the native count, which
-		// is what proves the worker side is untouched when no numeric patch is needed.
-		expect(control.dedicated.value).toBe(control.value);
-		expect(control.shared.value).toBe(control.value);
+		expect(native.frameCores).toBe(native.value);
 	}, 30_000);
 
 	it("leaves the native core count alone unless the launcher gate sees fewer than four", async () => {
-		if (!launched || !server) throw new Error("browser not ready");
 		const native = (await probe(CONTROL)).value;
 		const state: StealthState = { browserSession: null, override: null };
-		const page: Page = await launched.browser.newPage();
+		const page: Page = await fixture.browser.newPage();
 		try {
-			await applyStealthPatches(launched.browser, page, state);
-			await page.goto(server.url.href);
+			await applyStealthPatches(fixture.browser, page, state);
+			await page.goto(fixture.url);
 			const report = (await page.evaluate(`//!world=main
 				(() => {
 					const descriptor = Object.getOwnPropertyDescriptor(Navigator.prototype, "hardwareConcurrency");

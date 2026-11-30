@@ -3,6 +3,7 @@
  * the working row, compaction progress and jump-to-latest. Laid out for a narrow column at every width.
  */
 import { Markdown, StreamingMarkdown } from "@oh-my-pi/collab-web/src/components/transcript/Markdown";
+import { ThinkingBlock } from "@oh-my-pi/collab-web/src/components/transcript/ThinkingBlock";
 import type { Notice } from "@oh-my-pi/collab-web/src/lib/client";
 import { messageText } from "@oh-my-pi/collab-web/src/lib/format";
 import { ToolView } from "@oh-my-pi/collab-web/src/tool-render";
@@ -52,12 +53,12 @@ import {
 	buildTimeline,
 	imageSrc,
 	isStep,
-	liveVerb,
 	resultError,
 	resultImages,
 	type Step,
 	type Thought,
 	type TimelineItem,
+	workingLabel,
 } from "./timeline";
 import { Favicon } from "./ui";
 
@@ -312,19 +313,6 @@ const Reply = memo(function Reply(props: {
 	);
 });
 
-function ThinkingBlock({ text, redacted }: { text: string; redacted: boolean }): ReactNode {
-	const [open, setOpen] = useState(false);
-	return (
-		<div className="tr-think pn-think">
-			<button type="button" className="tr-think-head" aria-expanded={open} onClick={() => setOpen(v => !v)}>
-				<ChevronRight size={11} className={`tr-chev${open ? " tr-chev--open" : ""}`} />
-				thinking{redacted ? " · redacted" : ""}
-			</button>
-			{open && <div className="tr-think-body">{redacted ? "(redacted by provider)" : text}</div>}
-		</div>
-	);
-}
-
 function stepImage(step: Step): LightboxImage | null {
 	const images = resultImages(step.result);
 	const last = images[images.length - 1];
@@ -460,11 +448,12 @@ function SwapLabel({ text }: { text: string }): ReactNode {
 	);
 }
 
-function WorkingRow({ verb }: { verb: string }): ReactNode {
+/** The live mark under the transcript; `verb` is null while a running step row already says what is happening. */
+function WorkingRow({ verb }: { verb: string | null }): ReactNode {
 	return (
 		<div className="pn-working" role="status" aria-live="polite">
 			<span className="pn-sweep-mark" aria-hidden="true" />
-			<SwapLabel text={verb} />
+			{verb !== null && <SwapLabel text={verb} />}
 		</div>
 	);
 }
@@ -676,7 +665,9 @@ export function Transcript(props: TranscriptProps): ReactNode {
 									/>
 								);
 							case "thinking":
-								return <ThinkingBlock key={item.key} text={item.text} redacted={item.redacted} />;
+								return (
+									<ThinkingBlock key={item.key} text={item.text} redacted={item.redacted} className="pn-think" />
+								);
 							case "steps":
 								return (
 									<StepGroup
@@ -726,7 +717,7 @@ export function Transcript(props: TranscriptProps): ReactNode {
 							<span className="pn-compaction-pct">{compaction}%</span>
 						</div>
 					)}
-					{working && compaction === null && <WorkingRow verb={liveVerb(snapshot)} />}
+					{working && compaction === null && <WorkingRow verb={workingLabel(items, snapshot)} />}
 					<div ref={sentinelRef} className="pn-sentinel" />
 				</div>
 			</div>

@@ -1,12 +1,10 @@
-/**
- * The bordered loader's terminal look: ruled top and bottom, the spinner
- * frame and the muted message wrapped beneath it, then the muted key hints.
- */
+/** The bordered loader: ruled top and bottom around the spinner, the muted message and key hints. */
 import { type Block, defineRolePainter } from "@oh-my-pi/pi-tui/term/paint";
 import { wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { TspTextProps } from "@oh-my-pi/pi-wire";
 import { terminalPaddingX } from "../terminal-padding";
-import { activityFrame, findNode, hintText, plainText, propsOf, roleOf, rule } from "./common";
+import { activityFrame, hintText, plainText, propsOf, roleOf, rule } from "./common";
+import { findNode } from "../../node-tree";
 
 defineRolePainter("card", "omp.hook.loader", (node, cx): Block => {
 	const theme = cx.theme;
