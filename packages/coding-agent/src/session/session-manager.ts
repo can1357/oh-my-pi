@@ -3536,11 +3536,15 @@ export class SessionManager {
 		return this.#header.forkBaseline;
 	}
 
-	/** What the indexed entries and `subagentTree` spent: a fork's starting point. */
-	#forkBaseline(subagentTree: SubagentTreeSpend): SessionSpend {
+	/**
+	 * What the indexed entries and `subagentTree` spent: a fork's starting point. Undefined when they spent nothing,
+	 * so a fork of a free session keeps the cost segment hidden.
+	 */
+	#forkBaseline(subagentTree: SubagentTreeSpend): SessionSpend | undefined {
 		const usage = this.#index.usageSnapshot();
 		const aiu = sessionAiu({ nano: usage.aiuNano, unknownCalls: usage.aiuUnknownCalls }, subagentTree.aiu);
-		return sessionSpend(usage.cost, usage.subagentCost, subagentTree.cost, aiu);
+		const spend = sessionSpend(usage.cost, usage.subagentCost, subagentTree.cost, aiu);
+		return spend.own || spend.subagents || spend.aiu?.nano || spend.aiu?.unknownCalls ? spend : undefined;
 	}
 
 	/**

@@ -105,4 +105,10 @@ it("counts a restored subagent in the subagent tree cost of the session whose tr
 	expect(total(undefined, "root-session")).toBeCloseTo(0.5, 10);
 	// Another main session's total leaves it out even with this tree's file: the id its record names wins over it.
 	expect(total(rootFile, "other-session")).toBe(0);
+
+	// A fork that copied this tree carried the live ref onto its id; scanning this tree again (switching back to it)
+	// counts the subagent here again.
+	registry.setHistory("Worker", { rootSessionId: "fork-session" });
+	await registerPersistedSubagents(registry, rootFile);
+	expect(total(undefined, "root-session")).toBeCloseTo(0.5, 10);
 }, 15_000);

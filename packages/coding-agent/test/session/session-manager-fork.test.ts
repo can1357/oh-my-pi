@@ -322,10 +322,14 @@ describe("SessionManager.forkFrom", () => {
 		const branch = await fork(source, "branch");
 		branch.manager.createBranchedSession("a1", { subagentTree: { cost: 0 } });
 		expect(branch.manager.getForkBaseline()).toEqual({ own: 1, subagents: 0 });
+		// A fork of what spent nothing records none, so a free session's cost segment stays hidden.
+		const free = await fork(source, "free");
+		free.manager.createBranchedSession("u1", { subagentTree: { cost: 0 } });
+		expect(free.manager.getForkBaseline()).toBeUndefined();
 		// Forks the user did not make (a plain copy) record none.
 		const plain = await fork(source, "plain");
 		expect(plain.manager.getForkBaseline()).toBeUndefined();
-		await Promise.all([whole.manager.close(), branch.manager.close(), plain.manager.close()]);
+		await Promise.all([whole.manager.close(), branch.manager.close(), free.manager.close(), plain.manager.close()]);
 	});
 
 	it("turns a pre-marker /tan clone's fork boundary into the header marker of sessions derived from it", async () => {
