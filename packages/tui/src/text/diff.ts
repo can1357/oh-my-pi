@@ -99,14 +99,43 @@ function plainRun(text: string): WordRun[] {
 	return [{ text, changed: false }];
 }
 
-/** Native diffWords ignores whitespace for equality. Keep a side's marks only if its runs are lossless. */
+/** Recover changed ranges in the original line when diffWords normalized the spacing between tokens. */
+function projectWordRuns(text: string, runs: readonly WordRun[]): WordRun[] {
+	const projected: WordRun[] = [];
+	let offset = 0;
+	let plainStart = 0;
+	for (const run of runs) {
+		const value = run.text.trim();
+		if (!value) continue;
+		while (/\s/.test(text.charAt(offset))) offset++;
+		const start = offset;
+		if (text.startsWith(value, offset)) {
+			offset += value.length;
+		} else {
+			for (let i = 0; i < value.length; i++) {
+				if (/\s/.test(value[i]!)) continue;
+				while (/\s/.test(text.charAt(offset))) offset++;
+				if (text[offset++] !== value[i]) return plainRun(text);
+			}
+		}
+		if (run.changed) {
+			if (plainStart < start) projected.push({ text: text.slice(plainStart, start), changed: false });
+			projected.push({ text: text.slice(start, offset), changed: true });
+			plainStart = offset;
+		}
+	}
+	if (/\S/.test(text.slice(offset))) return plainRun(text);
+	if (plainStart < text.length) projected.push({ text: text.slice(plainStart), changed: false });
+	return projected;
+}
+
 function exactRuns(text: string, runs: WordRun[]): WordRun[] {
 	let offset = 0;
 	for (const run of runs) {
-		if (!text.startsWith(run.text, offset)) return plainRun(text);
+		if (!text.startsWith(run.text, offset)) return projectWordRuns(text, runs);
 		offset += run.text.length;
 	}
-	return offset === text.length ? runs : plainRun(text);
+	return offset === text.length ? runs : projectWordRuns(text, runs);
 }
 
 /** Both sides of a one-for-one replacement as runs. Each side's first change leaves its leading whitespace unchanged. */
