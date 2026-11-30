@@ -44,6 +44,7 @@ import { type CompactionMethod, DEFAULT_COMPACTION_METHOD_ORDER } from "../sessi
 import { writeFileAtomically } from "../utils/atomic-file";
 import { isRegisteredSearchEngine } from "../web/search/provider";
 import { stringifyYamlConfig } from "@oh-my-pi/pi-utils/yaml-config";
+import { reconcileYamlConfig } from "./yaml-reconcile";
 import {
 	type AnySetting,
 	all as allSettings,
@@ -4229,7 +4230,8 @@ export class Settings {
 				if (shouldWrite) {
 					// Merging pending changes can reproduce the file exactly (a change reverted before the
 					// debounce fired, an external edit that already holds the value): leave it untouched.
-					const content = stringifyYamlConfig(current);
+					const source = loaded.generation.kind === "content" ? loaded.generation.source : "";
+					const content = reconcileYamlConfig(source, current);
 					if (loaded.generation.kind !== "content" || loaded.generation.source !== content) {
 						await this.#writeYamlAtomically(writePath, content);
 					}
@@ -4393,7 +4395,8 @@ export class Settings {
 					setByPath(projectSettings, ["modelRoles", role], value);
 				}
 
-				await this.#writeYamlAtomically(writePath, stringifyYamlConfig(projectSettings));
+				const source = loaded.generation.kind === "content" ? loaded.generation.source : "";
+				await this.#writeYamlAtomically(writePath, reconcileYamlConfig(source, projectSettings));
 				this.#projectFileSettings = structuredClone(projectSettings);
 				this.#quarantinedYamlTargets.delete(projectConfigPath);
 			});
