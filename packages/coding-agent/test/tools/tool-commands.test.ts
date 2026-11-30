@@ -341,14 +341,14 @@ describe("dispatchToolCommand", () => {
 		expect(dispatch.inner).toEqual({ step: 2 });
 	});
 
-	it.each(["pr_create", "pr_view"])("redacts the body only in records of a Github %s", async op => {
-		const schema = type({ op: "string", repo: "string", body: "string" });
+	it.each(["pr_create", "pr_update", "pr_view"])("redacts the body only in records of a Github %s", async op => {
+		const schema = type({ op: "string", repo: "string", title: "string", body: "string" });
 		const execute = vi.fn<AgentTool<typeof schema>["execute"]>(async () => ({ content: [] }));
 		const { run } = fixture({ ...queryTool("github"), parameters: schema, execute });
-		const args = { op, repo: "o/r", body: "long body" };
+		const args = { op, repo: "o/r", title: "Fix", body: "long body" };
 		const { dispatch } = await run(args);
 		expect(execute.mock.calls[0]?.[1]).toEqual(args);
-		expect(dispatch.args).toEqual(op === "pr_create" ? { op, repo: "o/r" } : args);
+		expect(dispatch.args).toEqual(op === "pr_view" ? args : { op, repo: "o/r", title: "Fix" });
 	});
 
 	it.each([false, true])(
