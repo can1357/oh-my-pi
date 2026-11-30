@@ -329,7 +329,8 @@ function wireArguments(args: unknown): ToolCall["arguments"] {
 			JSON.stringify(args ?? null, (_key, value: unknown) => (typeof value === "bigint" ? value.toString() : value)),
 		);
 	} catch {
-		return { value: String(args) };
+		// `Object.prototype.toString` runs no user code and works on an object with no prototype, where `String` throws.
+		return { value: Object.prototype.toString.call(args) };
 	}
 }
 
