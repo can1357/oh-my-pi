@@ -13256,7 +13256,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// No file means fork() is a no-op. Otherwise invalidate admitted
 				// prompt setup before the asynchronous identity rewrite begins.
 				if (previousSessionFile) this.#promptGeneration++;
-				forkResult = await this.sessionManager.fork();
+				forkResult = await this.sessionManager.fork(this.getSubagentTreeSpend());
 			} catch (error) {
 				this.#bash.finishSessionTransition(bashTransition, false);
 				throw error;
@@ -13270,6 +13270,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// The fork clones the transcript and keeps this recovery state running
 			// under a fresh id, so the work already produced is still this session's.
 			this.#recovery.reanchorServedAttribution(previousSessionId);
+			this.#carrySubagentTree(previousSessionId);
 
 			await copySessionArtifacts(forkResult.oldSessionFile, forkResult.newSessionFile);
 
@@ -15418,7 +15419,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					await this.sessionManager.newSession({ parentSession: previousSessionFile });
 					if (title) await this.sessionManager.setSessionName(title, titleSource);
 				} else {
-					this.sessionManager.createBranchedSession(leafId, { copyArtifacts: options?.copyArtifacts });
+					const previousSessionId = this.sessionManager.getSessionId();
+					// Copied artifacts carry the subagent tree into the new session; without them it starts empty.
+					const subagentTree = options?.copyArtifacts ? this.getSubagentTreeSpend() : { cost: 0 };
+					this.sessionManager.createBranchedSession(leafId, { copyArtifacts: options?.copyArtifacts, subagentTree });
+					if (options?.copyArtifacts) this.#carrySubagentTree(previousSessionId);
 				}
 				this.#recordActivation();
 				this.#bash.markSessionTransition(bashTransition);
@@ -15544,7 +15549,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// A prompt may have been admitted during the flush/drain awaits
 				// after the idle check. It still belongs to the pre-branch context.
 				this.#promptGeneration++;
-				this.sessionManager.createBranchedSession(leafId);
+				// No artifacts are copied, so no subagent spend is carried into the branch.
+				this.sessionManager.createBranchedSession(leafId, { subagentTree: { cost: 0 } });
 				this.#bash.markSessionTransition(bashTransition);
 				this.#advisors.clearCost();
 				sessionTransitioned = true;
@@ -16135,6 +16141,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			rootSessionId: isMain ? this.sessionManager.getSessionId() : undefined,
 			sessionCosts: this.#subagentSpend,
 		});
+	}
+
+	/**
+	 * Move the subagents recorded under `previousSessionId` onto this session's id after a fork or branch that
+	 * copied their transcripts: they count in its tree now as they will when its file is restored. The fork's
+	 * baseline holds their spend so far, so its counters still start at zero.
+	 */
+	#carrySubagentTree(previousSessionId: string): void {
+		const registry = AgentRegistry.global();
+		const rootSessionId = this.sessionManager.getSessionId();
+		for (const ref of registry.list()) {
+			if (ref.history?.rootSessionId === previousSessionId) registry.setHistory(ref.id, { rootSessionId });
+		}
 	}
 
 	/** Count the file-less subagents `observers` tracks live (a `--no-session` root's) in the tree spend. */

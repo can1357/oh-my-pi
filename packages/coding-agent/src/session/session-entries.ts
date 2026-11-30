@@ -11,6 +11,7 @@ import type {
 	TextContent,
 	Usage,
 } from "@oh-my-pi/pi-ai";
+import type { AiuTotals } from "./aiu-billing";
 import type { StructuredSubagentSchemaMode } from "../task/task-details";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { CompactionMethod } from "./compaction-methods";
@@ -109,6 +110,15 @@ export interface SessionHeader {
 	 * readers that see both transcripts leave them to the parent. Kept by sessions derived from the fork.
 	 */
 	inheritedThroughEntryId?: string;
+	/** Spend this session already held when it was forked: its counters start from zero above it. */
+	forkBaseline?: SessionSpend;
+}
+
+/** A session's spend as the status line bills it: its own calls, its subagent tree's, and their AI credits. */
+export interface SessionSpend {
+	own: number;
+	subagents: number;
+	aiu?: AiuTotals;
 }
 
 export interface NewSessionOptions {

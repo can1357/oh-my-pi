@@ -305,6 +305,29 @@ describe("SessionManager.forkFrom", () => {
 		await Promise.all([plain.manager.close(), reset.manager.close(), copy.manager.close()]);
 	});
 
+	it("records what a user fork already spent as its baseline: the whole copy, or a branch's kept entries", async () => {
+		using tempDir = TempDir.createSync("@omp-session-fork-baseline-");
+		const paid = (total: number) => ({ ...smallUsage, cost: { ...zeroCost, total } });
+		const source = await writeSource(tempDir.path(), "baseline-source", [
+			message("u1", null, user("one")),
+			message("a1", "u1", assistant([{ type: "text", text: "a" }], "stop", paid(1))),
+			message("u2", "a1", user("two")),
+			message("a2", "u2", assistant([{ type: "text", text: "b" }], "stop", paid(2))),
+		]);
+		const whole = await fork(source, "whole");
+		await whole.manager.fork({ cost: 0.5 });
+		expect(whole.manager.getForkBaseline()).toEqual({ own: 3, subagents: 0.5 });
+		expect((await headerOf(whole.manager.getSessionFile()))?.forkBaseline).toEqual({ own: 3, subagents: 0.5 });
+
+		const branch = await fork(source, "branch");
+		branch.manager.createBranchedSession("a1", { subagentTree: { cost: 0 } });
+		expect(branch.manager.getForkBaseline()).toEqual({ own: 1, subagents: 0 });
+		// Forks the user did not make (a plain copy) record none.
+		const plain = await fork(source, "plain");
+		expect(plain.manager.getForkBaseline()).toBeUndefined();
+		await Promise.all([whole.manager.close(), branch.manager.close(), plain.manager.close()]);
+	});
+
 	it("turns a pre-marker /tan clone's fork boundary into the header marker of sessions derived from it", async () => {
 		using tempDir = TempDir.createSync("@omp-session-fork-legacy-tan-");
 		// Written before `inheritedThroughEntryId`: the copied `u1`/`a1`, the boundary, then the clone's own turn.
