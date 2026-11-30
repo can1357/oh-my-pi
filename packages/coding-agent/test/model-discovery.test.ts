@@ -21,7 +21,7 @@ import {
 	resolveModelCacheProviderId,
 	resolveOllamaModelCacheProviderId,
 } from "@oh-my-pi/pi-catalog/provider-models";
-import type { ModelKind, ModelSpec, OpenAICompat } from "@oh-my-pi/pi-catalog/types";
+import { type ModelKind, modelKind, type ModelSpec, type OpenAICompat } from "@oh-my-pi/pi-catalog/types";
 import { CODEX_CLIENT_VERSION } from "@oh-my-pi/pi-catalog/wire/codex";
 import { encodeKiroCredential } from "@oh-my-pi/pi-catalog/wire/kiro";
 import {
@@ -988,6 +988,127 @@ describe("ModelRegistry runtime discovery", () => {
 
 		await registry.refreshProvider("lm-studio", "online");
 		expect(registry.find("lm-studio", "my-finetune")).toBeDefined();
+	});
+
+	test("a redirected provider offers only the models its endpoint lists", async () => {
+		// The gateway serves one Claude id. The bundled slice names many more, and
+		// this endpoint answers each of them with a refusal, so the entry must not
+		// offer them: not in `omp models`, and not to a compaction fallback
+		// looking for the largest context window it holds a key for.
+		const served = "claude-opus-5-5";
+		const unserved = "claude-sonnet-4-5";
+		expect(getBundledModel("anthropic", unserved)).toBeDefined();
+		const credentials = { ["api" + "Key"]: "gateway-key" };
+		const servesOneId: FetchImpl = async input => {
+			const url = new URL(String(input));
+			if (url.host === "catalog.stencil.so") return Response.json({});
+			return Response.json({ data: [{ id: served }] });
+		};
+
+		writeRawModelsJson({ anthropic: { baseUrl: "https://gateway.example/v1", ...credentials } });
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: servesOneId });
+		await registry.refreshProvider("anthropic", "online");
+		expect(registry.find("anthropic", served)).toBeDefined();
+		expect(registry.find("anthropic", unserved)).toBeUndefined();
+		const widest = registry
+			.getAvailable()
+			.filter(model => model.provider === "anthropic")
+			.sort((left, right) => (right.contextWindow ?? 0) - (left.contextWindow ?? 0))[0];
+		expect(widest?.id).toBe(served);
+
+		// Control: the same roster at the vendor's own endpoint. There the bundled
+		// catalog still describes what answers, so the id the list omits stays.
+		rewriteModelsJson({ anthropic: { baseUrl: "https://api.anthropic.com/v1", ...credentials } });
+		const atOwnEndpoint = new ModelRegistry(authStorage, modelsJsonPath, { fetch: servesOneId });
+		await atOwnEndpoint.refreshProvider("anthropic", "online");
+		expect(atOwnEndpoint.find("anthropic", unserved)).toBeDefined();
+	});
+
+	test("a redirect whose endpoint cannot be asked keeps the bundled roster", async () => {
+		// Discovery failed and the operator declared nothing, so nothing says what
+		// this endpoint serves. Dropping the bundled rows here would leave the
+		// provider with none at all.
+		const credentials = { ["api" + "Key"]: "gateway-key" };
+		writeRawModelsJson({ anthropic: { baseUrl: "https://gateway.example/v1", ...credentials } });
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+			fetch: async input => {
+				const url = new URL(String(input));
+				if (url.host === "catalog.stencil.so") return Response.json({});
+				return new Response("upstream is down", { status: 500 });
+			},
+		});
+
+		await registry.refreshProvider("anthropic", "online");
+		expect(registry.find("anthropic", "claude-sonnet-4-5")).toBeDefined();
+	});
+
+	test("an operator's declaration is the roster when nothing can ask the endpoint", async () => {
+		// google-vertex has no discovery of its own. Pointed at an endpoint of the
+		// operator's, nothing here can ask what it serves, and every bundled row
+		// the redirect moves there describes Vertex's own catalog instead. The
+		// operator wrote down what this endpoint serves, so that is the roster.
+		const bundled = getBundledModels("google-vertex");
+		const moved = bundled.find(model => model.api === "openai-completions" && modelKind(model) === "chat");
+		const unmoved = bundled.find(model => model.api === "anthropic-messages" && modelKind(model) === "chat");
+		expect(moved).toBeDefined();
+		expect(unmoved).toBeDefined();
+		const credentials = { ["api" + "Key"]: "vertex-token" };
+		const entry = (models?: Json[]) => ({
+			"google-vertex": {
+				baseUrl: "https://aiplatform.example/v1/projects/theorem/locations/global/endpoints/openapi",
+				api: "openai-completions",
+				...credentials,
+				...(models ? { models } : {}),
+			},
+		});
+		const declared = { id: "google/gemini-3.1-pro-preview", name: "gemini-3.1-pro-preview" };
+		const offline: FetchImpl = async () => Response.json({});
+		// The unmoved row addresses Vertex through a template that the project and
+		// location variables fill; with them set, only the redirect decides the roster.
+		using _project = withEnv("GOOGLE_CLOUD_PROJECT", "a-project");
+		using _location = withEnv("GOOGLE_CLOUD_LOCATION", "global");
+
+		writeRawModelsJson(entry([declared]));
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: offline });
+		await registry.refreshProvider("google-vertex", "online");
+		expect(registry.find("google-vertex", declared.id)).toBeDefined();
+		expect(registry.find("google-vertex", moved!.id)).toBeUndefined();
+		// The entry's `api` scopes its baseUrl: a row the redirect never moved
+		// still addresses Vertex itself, where the bundled catalog describes it.
+		expect(registry.find("google-vertex", unmoved!.id)).toBeDefined();
+
+		// Control: the same entry without a declaration says nothing about what
+		// the endpoint serves, so every bundled row stays.
+		rewriteModelsJson(entry());
+		const withoutDeclaration = new ModelRegistry(authStorage, modelsJsonPath, { fetch: offline });
+		await withoutDeclaration.refreshProvider("google-vertex", "online");
+		expect(withoutDeclaration.find("google-vertex", moved!.id)).toBeDefined();
+	});
+
+	test("a declared model of a redirected provider keeps its bundled metadata", async () => {
+		// The declaration names an id the bundled catalog knows and authors no
+		// fields, so the bundled row is the metadata it inherits. Replacing the
+		// roster must not take that row away under it.
+		const bundled = getBundledModel("anthropic", "claude-sonnet-4-5");
+		expect(bundled?.contextWindow).toBeGreaterThan(0);
+		const credentials = { ["api" + "Key"]: "gateway-key" };
+		writeRawModelsJson({
+			anthropic: {
+				baseUrl: "https://gateway.example/v1",
+				...credentials,
+				models: [{ id: "claude-sonnet-4-5" }],
+			},
+		});
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+			fetch: async input => {
+				const url = new URL(String(input));
+				if (url.host === "catalog.stencil.so") return Response.json({});
+				return Response.json({ data: [{ id: "claude-opus-5-5" }] });
+			},
+		});
+
+		await registry.refreshProvider("anthropic", "online");
+		expect(registry.find("anthropic", "claude-sonnet-4-5")?.contextWindow).toBe(bundled!.contextWindow);
 	});
 
 	test("scoped discovery coalesces with an in-flight background refresh", async () => {
