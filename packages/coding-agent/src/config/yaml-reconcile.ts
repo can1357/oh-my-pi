@@ -43,6 +43,10 @@ function detectBlockStyle(doc: Document.Parsed, source: string): BlockStyle {
  * Edit the document so it holds `target`, replacing only the leaves whose value differs from `base`
  * (the same file as plain data). Untouched nodes are never rebuilt, so they keep their comments,
  * quoting and blank lines. A node that is an alias, or holds a list, is replaced as a whole.
+ *
+ * Throws when a key to change is spelled in the file as something other than a string (`1:`,
+ * `true:`): Bun reads it as the string `"1"`, the document keeps the number 1, and a string path
+ * would add a second entry beside it instead of editing it.
  */
 function reconcileMap(
 	doc: Document,
@@ -50,16 +54,19 @@ function reconcileMap(
 	base: Record<string, unknown>,
 	target: Record<string, unknown>,
 ): void {
-	for (const key of Object.keys(base)) {
-		if (target[key] === undefined) doc.deleteIn([...path, key]);
-	}
-	for (const [key, value] of Object.entries(target)) {
-		if (value === undefined) continue;
-		const childPath = [...path, key];
+	for (const key of new Set([...Object.keys(base), ...Object.keys(target)])) {
 		const before = base[key];
-		if (isRecord(value) && isRecord(before) && isMap(doc.getIn(childPath, true))) {
+		const value = target[key];
+		if (Bun.deepEquals(before, value)) continue;
+		const childPath = [...path, key];
+		if (Object.hasOwn(base, key) && !doc.hasIn(childPath)) {
+			throw new Error(`key "${childPath.join(".")}" is not a string key in the document`);
+		}
+		if (value === undefined) {
+			doc.deleteIn(childPath);
+		} else if (isRecord(value) && isRecord(before) && isMap(doc.getIn(childPath, true))) {
 			reconcileMap(doc, childPath, before, value);
-		} else if (!Bun.deepEquals(before, value)) {
+		} else {
 			doc.setIn(childPath, value);
 		}
 	}
