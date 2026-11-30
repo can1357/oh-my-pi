@@ -49,6 +49,7 @@ import {
 import { assertActEnabled, describeActDecision, describeExpectVerdict } from "../act/decide";
 import { actInTab, expectInTab, type TabActOptions } from "./act";
 import { parseTabCall, tabCallBudgetSeconds } from "./tab-call";
+import { redactUrlForLog } from "../../utils/redact-url";
 import { resolveToCwd } from "../path-utils";
 import { renderFunctionRun, renderStatusCallChain } from "../run-code";
 import { ToolAbortError, throwIfAborted } from "../tool-errors";
@@ -657,12 +658,14 @@ async function openOnKind(
 		const tab = result.tab;
 		const url = tab.info.url;
 		const title = tab.info.title ?? "";
-		details.url = url;
+		// Both the open line and the persisted Eval status use this display URL: a relay page is the user's own
+		// browser, whose redirects can carry auth state in the query.
+		details.url = kind.kind === "relay" ? redactUrlForLog(url, "omit") : url;
 		details.viewport = tab.info.viewport;
 		const verb = result.created ? "Opened" : "Reused";
 		// One line: the tab and its browser, where it landed unless that is the URL the call asked for, and its title.
 		let opened = `${verb} tab ${JSON.stringify(name)} on ${describeBrowser(tab)}`;
-		if (!params.url || !sameAddress(params.url, url)) opened += `, at ${url}`;
+		if (!params.url || !sameAddress(params.url, url)) opened += `, at ${details.url}`;
 		if (title) opened += `, titled ${JSON.stringify(title)}`;
 		const lines = [
 			opened,
