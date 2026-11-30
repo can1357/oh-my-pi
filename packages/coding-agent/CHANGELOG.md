@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Chrome panel sessions now act in the tab you sent the prompt from instead of opening a background tab, unless you ask for a new one
+
 ## [19.4.0] - 2026-11-30
 
 ### Breaking Changes

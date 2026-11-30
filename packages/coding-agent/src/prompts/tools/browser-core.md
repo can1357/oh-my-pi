@@ -2,7 +2,7 @@ Drive real Chromium tabs from JavaScript or Python Eval with the global `browser
 
 <instruction>
 - Static content? Use `read`. Use `browser` for JavaScript execution, authenticated sessions, and interactive actions.
-- `await browser.open({name?, url?, app?, timeout?, persist?})` returns a `BrowserTab`;
+- `await browser.open({name?, url?, app?, target?, timeout?, persist?})` returns a `BrowserTab`;
   `browser.tab(name)` returns an open one; `await browser.tabs()` lists them;
   `await browser.targets({app?})` lists pages `target` can adopt;
   `await browser.close({name?, all?})` releases tabs. Python takes the same names as keyword arguments.
