@@ -387,6 +387,75 @@ it("rejects intercepted bash command before invoking ACP requestPermission", asy
 	expect(bridge.requests).toHaveLength(0);
 });
 
+it("rejects whenPolicy: 'prompt' toolInterceptor rule before invoking ACP requestPermission", async () => {
+	const bridge = makeBridge();
+	const bashTool = makeFakeTool("bash");
+	await gate([bashTool], bridge, {
+		"toolInterceptor.enabled": true,
+		"toolInterceptor.rules": [
+			{
+				tools: ["bash"],
+				whenPolicy: "prompt",
+				pattern: "\\becho\\b",
+				message: "Intercepted before ACP permission prompt.",
+			},
+		],
+	});
+
+	await expect(
+		run("bash", { command: "echo hi" }, { ctx: { toolNames: ["bash"] } as AgentToolContext }),
+	).rejects.toThrow("Intercepted before ACP permission prompt.");
+	expect(bridge.requests).toHaveLength(0);
+	expect(bashTool.executeCalls).toBe(0);
+});
+
+it("preserves acpBypass for real EditTool delete patches when whenPolicy: 'allow' interceptor rule is active", async () => {
+	const targetFile = tempDir.join("acp-edit-target.txt");
+	await Bun.write(targetFile, "hello\n");
+	const settingsOverrides = {
+		"edit.mode": "apply_patch",
+		"toolInterceptor.enabled": true,
+		"toolInterceptor.rules": [
+			{
+				tools: ["edit", "apply_patch"],
+				whenPolicy: "allow",
+				pattern: "acp-edit-target\\.txt",
+				message: "Allow-only rule should not fire on freshly ACP-approved edit.",
+			},
+		],
+	};
+	const bridge = makeBridge();
+	const editTool = new EditTool({ ...makeToolSession(bridge), settings: Settings.isolated(settingsOverrides) });
+	await gate([editTool as AgentTool], bridge, settingsOverrides);
+
+	await run(
+		"edit",
+		{ input: "*** Begin Patch\n*** Delete File: acp-edit-target.txt\n*** End Patch" },
+		{ ctx: { toolNames: ["edit"] } as AgentToolContext },
+	);
+
+	expect(bridge.requests).toHaveLength(1);
+	expect(await Bun.file(targetFile).exists()).toBe(false);
+});
+
+it("short-circuits non-bash tools.approval deny before toolInterceptor or ACP requestPermission", async () => {
+	const bridge = makeBridge();
+	const editTool = makeFakeTool("edit");
+	await gate([editTool], bridge, {
+		"tools.approval.edit": "deny",
+		"toolInterceptor.enabled": true,
+		"toolInterceptor.rules": [
+			{ tools: ["edit"], pattern: "blocked", message: "Tool interceptor should not run after user deny." },
+		],
+	});
+
+	await expect(
+		run("edit", { command: "blocked" }, { ctx: { toolNames: ["edit"] } as AgentToolContext }),
+	).rejects.toThrow('Tool "edit" is blocked by user policy.');
+	expect(bridge.requests).toHaveLength(0);
+	expect(editTool.executeCalls).toBe(0);
+});
+
 it("always-ask ACP bash: grants satisfy the inner prompt, patterns decide, persistent grants skip critical commands", async () => {
 	// In a real ACP session every registry tool is wrapped by ExtensionToolWrapper,
 	// then again by the ACP permission gate. Once the client has answered the
