@@ -11,6 +11,7 @@ export const BUILTIN_TOOL_NAMES = [
 	"eval",
 	"github",
 	"gitlab",
+	"session",
 	"glob",
 	"grep",
 	"find",
@@ -65,6 +66,10 @@ export const BUILTIN_TOOL_HELP: Record<BuiltinToolName, BuiltinToolHelp> = {
 	ast_grep: { summary: "Search code with AST patterns", defaultState: "off" },
 	github: { summary: "Query and act on GitHub repositories, issues, and PRs", defaultState: "off" },
 	gitlab: { summary: "Query and act on GitLab projects, issues, MRs, and CI pipelines", defaultState: "off" },
+	session: {
+		summary: "Rename the session, move it to another directory, and manage git worktrees",
+		defaultState: "off",
+	},
 	checkpoint: { summary: "Mark a conversation checkpoint before exploratory work", defaultState: "off" },
 	rewind: { summary: "Rewind to a saved checkpoint", defaultState: "off" },
 	context_notes: { summary: "Read or replace the session's persistent context notes", defaultState: "off" },

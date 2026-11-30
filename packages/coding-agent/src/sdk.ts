@@ -2884,6 +2884,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getCheckpointState: () => session.getCheckpointState(),
 			setCheckpointState: state => session.setCheckpointState(state ?? undefined),
 			getLastCompletedRewind: () => session.getLastCompletedRewind(),
+			sessionControl: isSubagentSession
+				? undefined
+				: {
+						rename: title => sessionManager.setSessionName(title, "user", "session-tool"),
+						canMove: () => session.canMoveWorkspace,
+						requestMove: directory => session.requestWorkspaceMove(directory),
+						pendingMove: () => session.pendingWorkspaceMove,
+					},
 			getToolChoiceQueue: () => session.toolChoiceQueue,
 			buildToolChoice: name => {
 				const m = session.model;
@@ -5418,6 +5426,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			state: new ToolConversationState(),
 			// An advisor is a conversation of its own with no hidden-message channel: its preludes stay read-first.
 			noteEvalPreludeCall: undefined,
+			sessionControl: undefined,
 			get cwd() {
 				return sessionManager.getCwd();
 			},
