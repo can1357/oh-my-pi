@@ -2872,7 +2872,7 @@ export class ModelRegistry {
 				found: true,
 			};
 		} else if (status === "not-found") {
-			setConfiguredProviderIcons({}, path.dirname(this.#modelsConfigFile.path()));
+			setConfiguredProviderIcons(this.#modelsConfigFile.path(), {});
 			return {
 				models: [],
 				overrides: new Map(),
@@ -2896,7 +2896,7 @@ export class ModelRegistry {
 		const allModelOverrides = new Map<string, Map<string, ModelOverride>>();
 		const keylessProviders = new Set<string>();
 		const discoverableProviders: DiscoveryProviderConfig[] = [];
-		setConfiguredProviderIcons(value.providers ?? {}, path.dirname(this.#modelsConfigFile.path()));
+		setConfiguredProviderIcons(this.#modelsConfigFile.path(), value.providers ?? {});
 		// An entry holding only a picker icon configures nothing: implicit discovery of that provider stays on.
 		const providerEntries = Object.entries(value.providers ?? {}).filter(([, providerConfig]) =>
 			Object.keys(providerConfig).some(key => key !== "icon"),

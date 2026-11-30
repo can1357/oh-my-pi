@@ -117,10 +117,10 @@ export const TERN_LOGOS: readonly string[] = [
 	"parallel",
 ];
 
-/** Tern's logo icon for `provider`, when it ships one (`llama.cpp` → `provider-llama-cpp`). */
+/** Tern's logo icon for `provider` (`provider:<id>`), when it ships one (`llama.cpp` → `provider:llama-cpp`). */
 export function ternLogo(provider: string): string | undefined {
 	const id = provider.replace(/[^a-z0-9-]+/gi, "-").toLowerCase();
-	return TERN_LOGOS.includes(id) ? `provider-${id}` : undefined;
+	return TERN_LOGOS.includes(id) ? `provider:${id}` : undefined;
 }
 
 /** The parts of a picker mark a configured icon supplies. */
@@ -132,8 +132,18 @@ export interface ProviderIconMark {
 /** What the user picks for a provider. */
 export type ProviderIconChoice = { kind: "default" } | { kind: "icon"; name: string } | { kind: "image"; path: string };
 
-/** Configured values by provider id; picture paths absolute. */
-let configured: ReadonlyMap<string, string> = new Map();
+const NONE: ReadonlyMap<string, string> = new Map();
+/** Configured values by models.yml (absolute path), then provider id; picture paths absolute. */
+const configuredByFile = new Map<string, ReadonlyMap<string, string>>();
+/**
+ * The models.yml whose icons the marks show: the interactive session's. Other
+ * registries in the process (an SDK caller's, a test's) publish under their own
+ * file and leave the shown icons alone.
+ */
+let shownFile: string | undefined;
+/** The icons the marks show now. */
+const configured = (): ReadonlyMap<string, string> =>
+	(shownFile === undefined ? undefined : configuredByFile.get(shownFile)) ?? NONE;
 /** Pictures by absolute path: a blob id, `null` while loading or once unreadable. */
 const pictures = new Map<string, string | null>();
 /** Pictures that could not be read, by absolute path. */
@@ -160,32 +170,42 @@ export function resolveUserPath(value: string, base: string): string {
 	return path.resolve(base, expandTilde(value));
 }
 
-/** Publish models.yml's icons; relative picture paths resolve against `baseDir` (the file's directory). */
+/** Show the icons of the models.yml at `configPath` (the interactive session's registry file). */
+export function showProviderIconsFrom(configPath: string): void {
+	const file = path.resolve(configPath);
+	if (shownFile === file) return;
+	shownFile = file;
+	bump();
+}
+
+/** Publish the icons of the models.yml at `configPath`; relative picture paths resolve against its directory. */
 export function setConfiguredProviderIcons(
+	configPath: string,
 	providers: Readonly<Record<string, { icon?: string }>>,
-	baseDir: string,
 ): void {
+	const file = path.resolve(configPath);
 	const next = new Map<string, string>();
 	for (const [provider, config] of Object.entries(providers)) {
 		const value = config.icon?.trim();
-		if (value) next.set(provider, isImagePath(value) ? resolveUserPath(value, baseDir) : value);
+		if (value) next.set(provider, isImagePath(value) ? resolveUserPath(value, path.dirname(file)) : value);
 	}
-	const current = configured;
+	const current = configuredByFile.get(file) ?? NONE;
 	if (current.size === next.size && [...next].every(([provider, value]) => current.get(provider) === value)) return;
-	configured = next;
-	bump();
+	if (next.size === 0) configuredByFile.delete(file);
+	else configuredByFile.set(file, next);
+	if (file === shownFile) bump();
 }
 
 /** The configured value of `provider` (reactive): an icon name or an absolute picture path. */
 export function configuredProviderIconValue(provider: string): string | undefined {
 	revision();
-	return configured.get(provider);
+	return configured().get(provider);
 }
 
 /** Whether `provider`'s configured picture could not be read (the default mark shows instead); reactive. */
 export function providerIconPictureFailed(provider: string): boolean {
 	revision();
-	const value = configured.get(provider);
+	const value = configured().get(provider);
 	return value !== undefined && failed.has(value);
 }
 
@@ -196,7 +216,7 @@ export function providerIconPictureFailed(provider: string): boolean {
  */
 export function configuredProviderIcon(provider: string): ProviderIconMark | undefined {
 	revision();
-	const value = configured.get(provider);
+	const value = configured().get(provider);
 	if (value === undefined) return undefined;
 	if (!isImagePath(value)) return { icon: value };
 	const blob = pictures.get(value);
@@ -224,9 +244,11 @@ export async function providerIconPng(bytes: Uint8Array): Promise<Uint8Array> {
 /**
  * Persist `choice` as `providers.<provider>.icon` in the models.yml at
  * `configPath`, keeping its comments and layout, and show it at once. A
- * picture is normalized and saved under `provider-icons/` beside the file,
- * which the value then names. `default` removes the key, and the provider's
- * entry when nothing else is left in it.
+ * picture is normalized and saved under `provider-icons/` beside the file as
+ * `<provider>-<content hash>.png`, which the value then names: a new picture
+ * is a new value, so other running sessions pick it up on their next reload.
+ * `default` removes the key, and the provider's entry when nothing else is
+ * left in it.
  *
  * @throws when the picture cannot be read or decoded, or the file is not valid YAML.
  */
@@ -235,28 +257,30 @@ export async function saveProviderIcon(
 	provider: string,
 	choice: ProviderIconChoice,
 ): Promise<void> {
-	const baseDir = path.dirname(configPath);
+	const file = path.resolve(configPath);
 	let value: string | undefined;
 	let picture: { file: string; png: Uint8Array } | undefined;
 	if (choice.kind === "icon") {
 		value = choice.name;
 	} else if (choice.kind === "image") {
 		const png = await providerIconPng(await fs.readFile(choice.path));
-		value = `${IMPORTED_ICONS_DIR}/${provider.replace(/[^\w.-]+/g, "_")}.png`;
-		picture = { file: resolveUserPath(value, baseDir), png };
+		// The hash keeps two ids that sanitize alike (`a/b`, `a_b`) from sharing a file unless the pictures match.
+		const hash = new Bun.CryptoHasher("sha256").update(png).digest("hex").slice(0, 8);
+		value = `${IMPORTED_ICONS_DIR}/${provider.replace(/[^\w.-]+/g, "_")}-${hash}.png`;
+		picture = { file: resolveUserPath(value, path.dirname(file)), png };
 	}
 	// The picture first: models.yml never names a file that failed to write.
 	if (picture) await Bun.write(picture.file, picture.png);
-	await writeProviderIconValue(configPath, provider, value);
+	await writeProviderIconValue(file, provider, value);
 	if (picture) {
 		pictures.set(picture.file, registerBlob(picture.png, "image/png"));
 		failed.delete(picture.file);
 	}
-	const next = new Map(configured);
+	const next = new Map(configuredByFile.get(file) ?? NONE);
 	if (value === undefined) next.delete(provider);
 	else next.set(provider, picture?.file ?? value);
-	configured = next;
-	bump();
+	configuredByFile.set(file, next);
+	if (file === shownFile) bump();
 }
 
 /** Set (or with `undefined` remove) `providers.<provider>.icon` in the YAML file at `configPath`. */
