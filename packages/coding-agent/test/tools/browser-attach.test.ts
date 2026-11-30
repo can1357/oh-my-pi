@@ -537,7 +537,7 @@ describe("pickElectronTarget", () => {
 	test("refuses to reuse a live CDP endpoint that lacks a requested app.args flag", async () => {
 		const cdp = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("{}") });
 		const profile = path.join(os.tmpdir(), `omp-cdp-flags-${crypto.randomUUID()}`);
-		const existing = await spawnDisposableExecutable([
+		await using existing = await spawnDisposableExecutable([
 			`--user-data-dir=${profile}`,
 			`--remote-debugging-port=${cdp.port}`,
 			"--disable-gpu",
@@ -559,14 +559,13 @@ describe("pickElectronTarget", () => {
 				}),
 			).toEqual({ cdpUrl: `http://127.0.0.1:${cdp.port}`, pid: existing.pid });
 		} finally {
-			await existing.close();
 			cdp.stop(true);
 		}
 	});
 
 	test("reuses a running app that carries the requested app.args when omp adds its own flags", async () => {
 		const cdp = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("{}") });
-		const existing = await spawnDisposableExecutable([`--remote-debugging-port=${cdp.port}`, "--disable-gpu"]);
+		await using existing = await spawnDisposableExecutable([`--remote-debugging-port=${cdp.port}`, "--disable-gpu"]);
 		try {
 			const kind = await resolveBrowserKind(
 				{ action: "open", app: existing.path, argv: ["--disable-gpu"] },
@@ -579,7 +578,6 @@ describe("pickElectronTarget", () => {
 				pid: existing.pid,
 			});
 		} finally {
-			await existing.close();
 			cdp.stop(true);
 		}
 	});
