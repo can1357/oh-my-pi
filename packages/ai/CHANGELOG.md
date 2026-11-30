@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- Compaction and other one-shot requests now retry relayed socket failures such as `ETIMEDOUT` instead of stopping after a transient network interruption.
+
 - When the auth broker URL answers an error (e.g. a proxy's 403 during a DNS blip), omp drops that connection and reconnects, so sessions recover once the broker is reachable instead of failing until restart ([#19236](https://github.com/can1357/oh-my-pi/issues/19236))
 - Text that quotes `<think>` or `</think>` in inline code or a code block no longer splits at the quote: a reply no longer turns into a thinking block after an earlier unmatched backtick, and leaked reasoning no longer ends early and spills into the reply.
 - Anthropic inference now honors `HTTPS_PROXY`, `https_proxy`, and `ALL_PROXY` without requiring `PI_PROXY` ([#21006](https://github.com/can1357/oh-my-pi/issues/21006)).
