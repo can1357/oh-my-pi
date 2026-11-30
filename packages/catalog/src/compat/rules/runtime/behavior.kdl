@@ -1,6 +1,45 @@
 // Provider and model behavior needed before or outside exact bundled-model lookup.
 
 behavior {
+	// Exact SDK assignments, not version ranges: a suffix may name another model
+	// (e.g. image generation), and Google has not mapped the Gemini 4 line.
+	// https://github.com/googleapis/python-genai/blob/main/google/genai/_local_tokenizer_loader.py
+	model-tokenizer "gemma3" "gemini-2.5-pro" "gemini-2.5-flash" "gemini-2.5-flash-lite" \
+		"gemini-2.0-flash" "gemini-2.0-flash-lite" "gemini-2.0-flash-001" "gemini-2.0-flash-lite-001" \
+		"gemini-2.5-pro-preview-06-05" "gemini-2.5-pro-preview-05-06" "gemini-2.5-pro-exp-03-25" \
+		"gemini-live-2.5-flash" "gemini-2.5-flash-preview-05-20" "gemini-2.5-flash-preview-04-17" \
+		"gemini-2.5-flash-lite-preview-06-17" "gemini-3-pro-preview" "gemini-3-flash-preview"
+	model-tokenizer "gemma4" "gemini-3.5-flash" "gemini-3.1-flash-lite" "gemini-3.1-pro-preview"
+
+	// Reconstructed from billed counts; the four models billed identically on 40 discriminating
+	// probes; effort variants and `:batch` share weights. `-fast`/`-contributor` may be other models.
+	model-tokenizer "gemini4" "gemini-4-argon" "gemini-4-hydrogen" "gemini-4-carbon" "gemini-4-neon" \
+		"gemini-4-argon:batch" "gemini-4-hydrogen:batch" "gemini-4-carbon:batch" "gemini-4-neon:batch" \
+		"gemini-4-argon-low" "gemini-4-argon-medium" "gemini-4-argon-high" \
+		"gemini-4-hydrogen-low" "gemini-4-hydrogen-medium" "gemini-4-hydrogen-high" "gemini-4-hydrogen-xhigh" \
+		"gemini-4-carbon-low" "gemini-4-carbon-medium" "gemini-4-carbon-high" \
+		"gemini-4-neon-low" "gemini-4-neon-medium" "gemini-4-neon-high" "gemini-4-neon-xhigh"
+
+	// Google's reference implementation uses gemma3_cleaned_262144_v2.spiece.model at all four sizes.
+	// https://github.com/google/gemma_pytorch/blob/main/gemma/config.py
+	model-tokenizer "gemma3" "gemma-3-1b-pt" "gemma-3-1b-it" "gemma-3-4b-pt" "gemma-3-4b-it" \
+		"gemma-3-12b-pt" "gemma-3-12b-it" "gemma-3-27b-pt" "gemma-3-27b-it"
+	// 270M's tokenizer.model has the same Git LFS pointer to the SDK's SHA256 (1299c11d…).
+	// https://huggingface.co/google/gemma-3-270m-it/tree/main
+	model-tokenizer "gemma3" "gemma-3-270m" "gemma-3-270m-it"
+	// E4B and E4B-it share the same BPE vocabulary, merges and added tokens;
+	// other Gemma 4 sizes publish different merges. Do not infer from the revision.
+	// https://huggingface.co/google/gemma-4-E4B-it/blob/main/tokenizer.json
+	model-tokenizer "gemma4" "gemma-4-E4B" "gemma-4-E4B-it"
+
+	// Llama 4 and Muse share one vocabulary, packed from Glimmer's own release;
+	// Glimmer classifies outside the Muse families and Llama ids carry no revision.
+	// https://huggingface.co/meta-models/Muse-Glimmer-30B/blob/main/tokenizer.json
+	model-tokenizer "llama4" "muse-glimmer-30b" "muse-glimmer-30b:batch" \
+		"llama-4-scout" "llama-4-scout-17b-16e-instruct" "llama-4-scout-17b-16e-instruct-maas" \
+		"llama-4-maverick" "llama-4-maverick-17b-128e-instruct" "llama-4-maverick-17b-128e-instruct-maas" \
+		"llama-4-maverick-17b-128e-instruct-fp8"
+
 	// LiteLLM may discover ids absent from the bundled catalog. This conservative
 	// heuristic routes likely OpenAI text/reasoning ids to Responses while
 	// excluding other OpenAI product surfaces.

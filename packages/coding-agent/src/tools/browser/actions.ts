@@ -3,7 +3,7 @@ import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { isRecord, logger, untilAborted } from "@oh-my-pi/pi-utils";
 import type { EvalPreludeContext } from "../../eval/preludes";
 import type { ToolSession } from "../../sdk";
-import { enforceInlineByteCap } from "../streaming-output";
+import { enforceInlineByteCap, saveOutputArtifact } from "../streaming-output";
 import { CmuxUnavailableError } from "./cmux/rpc";
 import { type CdpTarget, describeCdpTargets, listCdpTargets } from "./attach";
 import {
@@ -813,25 +813,13 @@ async function runBrowser(
 	// text inline; the full text stays recoverable via the artifact footer
 	// when allocation succeeds.
 	const cappedText = await enforceInlineByteCap(textOnly, {
-		saveArtifact: full => saveBrowserOutputArtifact(session, full),
+		saveArtifact: full => saveOutputArtifact(session, full),
 	});
 	const nonText = content.filter(part => part.type !== "text");
 	if (cappedText.length === 0) return toolResult(details).content(nonText).done();
 	return toolResult(details)
 		.content([...nonText, { type: "text", text: cappedText }])
 		.done();
-}
-
-/** Persist over-cap browser run output as a session artifact; mirrors the bash minimizer's save path. */
-async function saveBrowserOutputArtifact(session: ToolSession, fullText: string): Promise<string | undefined> {
-	try {
-		const alloc = await session.allocateOutputArtifact?.();
-		if (!alloc?.path || !alloc.id) return undefined;
-		await Bun.write(alloc.path, fullText);
-		return alloc.id;
-	} catch {
-		return undefined;
-	}
 }
 
 function describeBrowser(tab: TabSession): string {

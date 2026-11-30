@@ -477,10 +477,10 @@ pub struct BpeEncoding {
 	/// Apply Unicode NFC to input before splitting (Qwen3).
 	pub nfc:           bool,
 	/// HF `ignore_merges`: whole-piece vocab hit bypasses the merge loop
-	/// (GLM-5). The engine already short-circuits whole-piece hits, which
-	/// is proven equivalent for GLM-5 (see GLM tests); flag kept for
+	/// (GLM-5, Llama 4). The engine already short-circuits whole-piece hits,
+	/// which is proven equivalent for GLM-5 (see GLM tests); flag kept for
 	/// documentation and any future divergence.
-	#[allow(dead_code, reason = "retained to document the GLM-5 tokenizer behavior")]
+	#[allow(dead_code, reason = "retained to document the GLM-5 and Llama 4 tokenizer behavior")]
 	pub ignore_merges: bool,
 }
 
