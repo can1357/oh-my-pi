@@ -59,6 +59,7 @@ import { presenterRows } from "./figures/presented-block";
 import { RESULT_IMAGE_ROLE } from "./image-links";
 import { ShellVizState } from "./shell-viz-state";
 import type { ToolCommandResolver } from "../tools/tool-command";
+import type { ShellRanIn } from "../tools/bash";
 import { type FleetButton, FleetButtons } from "../fleet/thread";
 
 /** A background job's card unfolded as its thread (`tray.thread`): its actions and reveal counter. */
@@ -157,6 +158,18 @@ function resultTrace(result: ToolCallResult, held: ShellTrace | undefined): Shel
 	return isShellTrace(details.trace) ? details.trace : undefined;
 }
 
+/**
+ * Where the run behind a held trace ran: the result's own directory, else the one `held` from an
+ * earlier frame (an aborted run's error result carries no details).
+ */
+function resultRanIn(result: ToolCallResult, held: ShellRanIn | undefined): ShellRanIn | undefined {
+	const details = result.details;
+	if (typeof details !== "object" || details === null || !("cwd" in details)) return held;
+	if (typeof details.cwd !== "string") return held;
+	const separator = "cdSeparator" in details && details.cdSeparator === ";" ? ";" : undefined;
+	return separator ? { cwd: details.cwd, cdSeparator: separator } : { cwd: details.cwd };
+}
+
 /** A tool call's live state and its presenter's view of it. */
 export class ToolCall {
 	readonly id: string;
@@ -193,6 +206,8 @@ export class ToolCall {
 	readonly #shellTouched = signal(0);
 	/** The last trace a result carried: a later result without one (an abort) keeps presenting it. */
 	#shellTrace: ShellTrace | undefined;
+	/** The last directory a result said the run ran in, held as the trace is. */
+	#shellRanIn: ShellRanIn | undefined;
 
 	/** What presenters see. */
 	readonly state: Accessor<ToolViewState>;
@@ -284,6 +299,7 @@ export class ToolCall {
 		const old = this.#shellTrace;
 		const trace = this.#shell && resultTrace(result, old);
 		this.#shellTrace = trace || undefined;
+		if (this.#shell) this.#shellRanIn = resultRanIn(result, this.#shellRanIn);
 		this.#result.set(result);
 		if (trace && trace !== old) this.#shell?.adopt(old, trace);
 		this.#partial.set(partial);
@@ -413,6 +429,8 @@ export class ToolCall {
 			const presentation = this.#shellPresentation();
 			if (presentation && this.#shell) {
 				context.shellPresentation = presentation;
+				// Mirrors #presentShell: a traced presentation shows the script after any hoisted `cd`.
+				if (result && this.#shellTrace) context.shellRanIn = this.#shellRanIn ?? {};
 				context.shellReplayEpoch = this.#shell.replayEpoch();
 				context.shellStep = { focus: [] };
 				context.shellEvent = this.#shellEvent;
