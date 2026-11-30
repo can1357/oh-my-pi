@@ -117,11 +117,15 @@ export function renderSpans(spans: readonly TspSpan[], theme: Theme): string {
  * Highlighted rows by theme, keyed by `lang\0code`: the native highlighter is
  * the most expensive step of drawing a document, and the same code is drawn
  * again and again (every repaint of a streaming answer, every width). Bounded
- * by entry count and by total size (UTF-16 units of key and rows).
+ * by total size (UTF-16 units of key and rows, plus a per-entry overhead so
+ * many one-line snippets still count); the entry cap is only a backstop. Diffs
+ * and grep cache each run of adjacent lines on its own, so one tool block takes
+ * several entries: a busy session's working set measured ~430 entries, ~140K units.
  */
 const kHighlighted = Symbol("pi-tui.text.highlighted");
-const HIGHLIGHT_CACHE_ENTRIES = 256;
+const HIGHLIGHT_CACHE_ENTRIES = 4096;
 const HIGHLIGHT_CACHE_SIZE = 8 * 1024 * 1024;
+const HIGHLIGHT_ENTRY_OVERHEAD = 64;
 
 interface HighlightingTheme extends Theme {
 	[kHighlighted]?: LRUCache<string, readonly string[]>;
@@ -134,7 +138,7 @@ function highlightCache(theme: HighlightingTheme): LRUCache<string, readonly str
 			max: HIGHLIGHT_CACHE_ENTRIES,
 			maxSize: HIGHLIGHT_CACHE_SIZE,
 			sizeCalculation: (rows, key) => {
-				let size = key.length + 1;
+				let size = HIGHLIGHT_ENTRY_OVERHEAD + key.length;
 				for (const row of rows) size += row.length;
 				return size;
 			},

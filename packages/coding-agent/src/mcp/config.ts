@@ -48,6 +48,14 @@ export interface McpServerOverrideLists {
 	enabledServers: ReadonlySet<string>;
 }
 
+/** Read the enable/disable override sets from a user MCP config file, treating a non-array list as empty. */
+export function mcpServerOverrideLists(userConfig: MCPConfigFile): McpServerOverrideLists {
+	return {
+		disabledServers: new Set(Array.isArray(userConfig.disabledServers) ? userConfig.disabledServers : []),
+		enabledServers: new Set(Array.isArray(userConfig.enabledServers) ? userConfig.enabledServers : []),
+	};
+}
+
 /**
  * Determine whether an MCP server entry is enabled after applying user-level
  * denylist and force-enable overrides. The denylist always wins; the allowlist
@@ -152,10 +160,7 @@ export async function loadAllMCPConfigs(cwd: string, options?: LoadMCPConfigsOpt
 		logger.warn("Ignoring unreadable user MCP config for server lists", { path: userPath, error: String(error) });
 		userConfig = { mcpServers: {} };
 	}
-	const overrideLists: McpServerOverrideLists = {
-		disabledServers: new Set(Array.isArray(userConfig.disabledServers) ? userConfig.disabledServers : []),
-		enabledServers: new Set(Array.isArray(userConfig.enabledServers) ? userConfig.enabledServers : []),
-	};
+	const overrideLists = mcpServerOverrideLists(userConfig);
 
 	// Scope exclusions drop entries entirely BEFORE deduplication: with project
 	// config disabled, a project entry must not shadow anything.

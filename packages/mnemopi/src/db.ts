@@ -112,9 +112,27 @@ export function loadExtensions(db: Database, extensions: string | readonly strin
 	}
 }
 
+/** Opens a deferred transaction this helper owns and marks `db` as inside it. */
+function beginOwnedTransaction(db: TxDatabase): TxState {
+	db.exec("BEGIN DEFERRED");
+	const state = { depth: 1 };
+	db[TX_STATE] = state;
+	return state;
+}
+
+/** Rolls back an owned transaction, keeping the caller's error when SQLite already ended it. */
+function rollbackOwnedTransaction(db: Database, state: TxState): void {
+	state.depth = 0;
+	try {
+		db.exec("ROLLBACK");
+	} catch {
+		// Preserve the original error; rollback can fail if SQLite already closed the transaction.
+	}
+}
+
 export function transaction<T>(db: Database, fn: () => T): T {
 	const txDb = db as TxDatabase;
-	let state = txDb[TX_STATE];
+	const state = txDb[TX_STATE];
 	if (state !== undefined && state.depth > 0) {
 		state.depth++;
 		try {
@@ -126,21 +144,14 @@ export function transaction<T>(db: Database, fn: () => T): T {
 	// Caller-owned Bun/SQLite transactions already batch these writes; do not
 	// commit or roll them back from this helper.
 	if (db.inTransaction) return fn();
-	db.exec("BEGIN DEFERRED");
-	state = { depth: 1 };
-	txDb[TX_STATE] = state;
+	const owned = beginOwnedTransaction(txDb);
 	try {
 		const result = fn();
-		state.depth = 0;
+		owned.depth = 0;
 		db.exec("COMMIT");
 		return result;
 	} catch (error) {
-		state.depth = 0;
-		try {
-			db.exec("ROLLBACK");
-		} catch {
-			// Preserve the original error; rollback can fail if SQLite already closed the transaction.
-		}
+		rollbackOwnedTransaction(db, owned);
 		throw error;
 	} finally {
 		delete txDb[TX_STATE];
@@ -151,7 +162,7 @@ export const deferredTransaction = transaction;
 
 export async function transactionAsync<T>(db: Database, fn: () => Promise<T>): Promise<T> {
 	const txDb = db as TxDatabase;
-	let state = txDb[TX_STATE];
+	const state = txDb[TX_STATE];
 	if (state !== undefined && state.depth > 0) {
 		state.depth++;
 		try {
@@ -161,21 +172,14 @@ export async function transactionAsync<T>(db: Database, fn: () => Promise<T>): P
 		}
 	}
 	if (db.inTransaction) return await fn();
-	db.exec("BEGIN DEFERRED");
-	state = { depth: 1 };
-	txDb[TX_STATE] = state;
+	const owned = beginOwnedTransaction(txDb);
 	try {
 		const result = await fn();
-		state.depth = 0;
+		owned.depth = 0;
 		db.exec("COMMIT");
 		return result;
 	} catch (error) {
-		state.depth = 0;
-		try {
-			db.exec("ROLLBACK");
-		} catch {
-			// Preserve the original error; rollback can fail if SQLite already closed the transaction.
-		}
+		rollbackOwnedTransaction(db, owned);
 		throw error;
 	} finally {
 		delete txDb[TX_STATE];

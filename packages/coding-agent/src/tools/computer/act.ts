@@ -8,7 +8,14 @@
 import type { ToolSession } from "../index";
 import { loadImageInput } from "../../utils/image-loading";
 import { type ActCandidate, type ActNode, actCandidates, type ActRoles, nestIndentedLines } from "../act/candidates";
-import { type ActDecision, type ExpectVerdict, judgeCondition, pickTarget } from "../act/decide";
+import {
+	type ActDecision,
+	type ExpectVerdict,
+	judgeCondition,
+	type PickScreen,
+	pickTarget,
+	seesScreens,
+} from "../act/decide";
 import { ToolError } from "../tool-errors";
 import type { ComputerCallStep } from "./call";
 
@@ -118,12 +125,77 @@ export interface WindowActOptions {
 	dryRun?: boolean;
 }
 
-/** `{app, title}` of window `id`, what the judge reads as the screen. */
-async function windowPage(call: ComputerCaller, id: string | number): Promise<Record<string, string>> {
+/** A rectangle in global desktop coordinates, as windows and AX elements report theirs. */
+interface DesktopRect {
+	x: number;
+	y: number;
+	width: number;
+	height: number;
+}
+
+function desktopRect(value: unknown): DesktopRect | undefined {
+	if (
+		!value ||
+		typeof value !== "object" ||
+		!("x" in value && "y" in value && "width" in value && "height" in value)
+	) {
+		return undefined;
+	}
+	const { x, y, width, height } = value;
+	if (typeof x !== "number" || typeof y !== "number" || typeof width !== "number" || typeof height !== "number") {
+		return undefined;
+	}
+	return width > 0 && height > 0 ? { x, y, width, height } : undefined;
+}
+
+/** Window `id` as the judge reads it (`{app, title}`), and where it is on the desktop. */
+async function windowInfo(
+	call: ComputerCaller,
+	id: string | number,
+): Promise<{ page: Record<string, string>; bounds?: DesktopRect }> {
 	const snapshot = await call([{ method: "window", args: [id] }]);
-	const app = snapshot && typeof snapshot === "object" && "app" in snapshot ? String(snapshot.app ?? "") : "";
-	const title = snapshot && typeof snapshot === "object" && "title" in snapshot ? String(snapshot.title ?? "") : "";
-	return { app, title };
+	if (!snapshot || typeof snapshot !== "object") return { page: { app: "", title: "" } };
+	const app = "app" in snapshot ? String(snapshot.app ?? "") : "";
+	const title = "title" in snapshot ? String(snapshot.title ?? "") : "";
+	const bounds = "bounds" in snapshot ? desktopRect(snapshot.bounds) : undefined;
+	return { page: { app, title }, ...(bounds ? { bounds } : {}) };
+}
+
+/** A screenshot of window `id`, and the pick's AX bounds as fractions of the window's. */
+async function windowScreen(
+	session: ToolSession,
+	call: ComputerCaller,
+	id: string | number,
+	window: DesktopRect,
+): Promise<PickScreen | undefined> {
+	const shot = await call([
+		{ method: "window", args: [id] },
+		{ method: "screenshot", args: [{ silent: true }] },
+	]);
+	if (shot && typeof shot === "object" && "covered" in shot && shot.covered === true) return undefined;
+	const path = shot && typeof shot === "object" && "path" in shot ? shot.path : undefined;
+	if (typeof path !== "string") return undefined;
+	const loaded = await loadImageInput({ path, cwd: session.cwd, autoResize: false });
+	if (!loaded) return undefined;
+	return {
+		image: { type: "image", data: loaded.data, mimeType: loaded.mimeType },
+		rectOf: async ({ ref }) => {
+			const rect = desktopRect(
+				await call([
+					{ method: "ref", args: [ref] },
+					{ method: "bounds", args: [] },
+				]),
+			);
+			return (
+				rect && {
+					left: (rect.x - window.x) / window.width,
+					top: (rect.y - window.y) / window.height,
+					right: (rect.x + rect.width - window.x) / window.width,
+					bottom: (rect.y + rect.height - window.y) / window.height,
+				}
+			);
+		},
+	};
 }
 
 /**
@@ -144,22 +216,25 @@ export async function actInWindow(
 			{ method: "ax", args: [] },
 		]);
 		if (typeof tree !== "string") throw new ToolError("win.act() needs the window's AX tree");
-		const decision = await pickTarget(
-			session,
-			{
-				intent,
-				page: await windowPage(call, id),
-				candidates: axCandidates(tree),
-				handle: "win",
-				verb: "press",
-				...(options.threshold === undefined ? {} : { threshold: options.threshold }),
-				...(options.dryRun ? { dryRun: true } : {}),
-			},
-			signal,
-		);
-		if (options.dryRun) return decision;
-		const element: ComputerCallStep = { method: "ref", args: [decision.ref] };
+		const { page, bounds } = await windowInfo(call, id);
+		const screen = bounds && seesScreens(session) ? () => windowScreen(session, call, id, bounds) : undefined;
 		try {
+			const decision = await pickTarget(
+				session,
+				{
+					intent,
+					page,
+					candidates: axCandidates(tree),
+					handle: "win",
+					verb: "press",
+					...(options.threshold === undefined ? {} : { threshold: options.threshold }),
+					...(options.dryRun ? { dryRun: true } : {}),
+					...(screen ? { screen } : {}),
+				},
+				signal,
+			);
+			if (options.dryRun) return decision;
+			const element: ComputerCallStep = { method: "ref", args: [decision.ref] };
 			if (options.type !== undefined) {
 				await call([element, { method: "type", args: [options.type] }]);
 				return { ...decision, acted: "type" };
@@ -202,7 +277,7 @@ export async function expectInWindow(
 		session,
 		{
 			condition,
-			page: await windowPage(call, id),
+			page: (await windowInfo(call, id)).page,
 			image: { type: "image", data: loaded.data, mimeType: loaded.mimeType },
 			...(options.threshold === undefined ? {} : { threshold: options.threshold }),
 		},
