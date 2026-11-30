@@ -1,7 +1,39 @@
-// UTOK1 blob writer shared by the vocabulary pack scripts (pack-openai, pack-jev, pack-deepseek, pack-glm, pack-kimi, pack-qwen).
+// Helpers shared by the vocabulary pack scripts (pack-openai, pack-jev, pack-deepseek, pack-glm, pack-kimi, pack-qwen,
+// pack-hf): the UTOK1 blob writer and the Hugging Face byte-level alphabet decoder.
 //
 // Layout: magic "UTOK1\n", u32le entry count, then per rank varint(len) + raw bytes;
 // a zero-length entry is an unused slot the engine's parser skips.
+
+/** GPT-2 `bytes_to_unicode`, inverted: byte-level alphabet codepoint → raw byte. */
+const BYTE_OF_CODEPOINT: ReadonlyMap<number, number> = (() => {
+	const bytes: number[] = [];
+	for (let b = 0x21; b <= 0x7e; b++) bytes.push(b);
+	for (let b = 0xa1; b <= 0xac; b++) bytes.push(b);
+	for (let b = 0xae; b <= 0xff; b++) bytes.push(b);
+	const codepoints = bytes.slice();
+	let shifted = 0;
+	for (let b = 0; b < 256; b++) {
+		if (!bytes.includes(b)) {
+			bytes.push(b);
+			codepoints.push(256 + shifted++);
+		}
+	}
+	return new Map(codepoints.map((cp, i) => [cp, bytes[i]!]));
+})();
+
+/**
+ * Raw bytes of a Hugging Face byte-level BPE vocabulary key, or `undefined` when a char lies outside the
+ * GPT-2 byte alphabet (a sentinel special stored in `model.vocab`).
+ */
+export function byteLevelBytes(key: string): Uint8Array | undefined {
+	const out: number[] = [];
+	for (const ch of key) {
+		const byte = BYTE_OF_CODEPOINT.get(ch.codePointAt(0)!);
+		if (byte === undefined) return undefined;
+		out.push(byte);
+	}
+	return Uint8Array.from(out);
+}
 
 function varint(n: number): number[] {
 	const out: number[] = [];
