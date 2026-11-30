@@ -54,6 +54,16 @@ describe("renderDiff", () => {
 		expect(strip(renderDiff("-1|a +  b\n+1|a  + b", { theme }))).toEqual(["  -1│a +  b", "   +│a  + b"]);
 	});
 
+	it.each([
+		["\tfoo(a)", "    foo(b)", " → foo(a)", "····foo(b)", "a", "b"],
+		["let x = 1;", "let  x = 2;", "let x = 1;", "let  x = 2;", "1", "2"],
+	])("marks both sides when unchanged tokens shift in %j → %j", (before, after, minus, plus, oldWord, newWord) => {
+		const rows = renderDiff(`-1|${before}\n+1|${after}`, { theme });
+		expect(strip(rows)).toEqual([`  -1│${minus}`, `   +│${plus}`]);
+		expect(rows[0]).toContain(theme.style("inverse", oldWord));
+		expect(rows[1]).toContain(theme.style("inverse", newWord));
+	});
+
 	it("marks localized edits on long rows and leaves divergent word sequences plain", () => {
 		const prefix = "same ".repeat(512);
 		const suffix = " tail".repeat(512);
