@@ -87,6 +87,7 @@ import {
 	failedTurnFallbackCause,
 	type RetryFallbackCause,
 } from "./retry-fallback-reason";
+import { demotedReasoningRefusals } from "./provider-refusal";
 import { getLatestCompactionEntry } from "./session-context";
 import { type CustomMessageEntry, EPHEMERAL_MODEL_CHANGE_ROLE, type SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
@@ -494,6 +495,19 @@ export class TurnRecovery {
 	 */
 	#demotedReasoningOmittedFor: string | undefined;
 	/**
+	 * `provider/id` of models that refused other models' reasoning in that
+	 * session. Models the catalog marks as running the classifier are covered by
+	 * policy; this covers the rest, such as Claude behind a gateway id the
+	 * taxonomy does not recognize.
+	 */
+	#demotedReasoningRefusedModels = new Set<string>();
+	/**
+	 * Session whose branch was last checked for such a refusal, so a resumed
+	 * session restores {@link #demotedReasoningOmittedFor} once instead of
+	 * resending the reasoning and paying for the same refusal again.
+	 */
+	#demotedReasoningRestoredFor: string | undefined;
+	/**
 	 * Whether the current retry saga already resampled a `reasoning_extraction`
 	 * refusal that arrived mid-stream. Cleared in `resolveRetry()`.
 	 */
@@ -640,13 +654,29 @@ export class TurnRecovery {
 
 	/**
 	 * Whether a request to `model` leaves other models' reasoning out of its
-	 * input: this session turned it off after a refusal, and `model`'s
-	 * classifier refuses reasoning replayed as text.
+	 * input: this session turned it off after a refusal (in this process, or
+	 * recorded on the branch it resumed), and `model`'s classifier refuses
+	 * reasoning replayed as text, per the catalog or because it refused it.
 	 */
 	omitsDemotedReasoning(model: Model): boolean {
+		const sessionManager = this.#host.sessionManager;
+		const sessionId = sessionManager.getSessionId();
+		if (this.#demotedReasoningRestoredFor !== sessionId) {
+			this.#demotedReasoningRestoredFor = sessionId;
+			const refusedModels = demotedReasoningRefusals(sessionManager.getBranchView());
+			if (refusedModels.size > 0) {
+				this.#demotedReasoningOmittedFor = sessionId;
+				this.#demotedReasoningRefusedModels = refusedModels;
+			}
+		}
+		return this.#omitsDemotedReasoningFor(model, sessionId);
+	}
+
+	#omitsDemotedReasoningFor(model: Model, sessionId: string): boolean {
 		return (
-			this.#demotedReasoningOmittedFor === this.#host.sessionManager.getSessionId() &&
-			resolveCatalogPolicy(model).classifierCotExtraction === true
+			this.#demotedReasoningOmittedFor === sessionId &&
+			(resolveCatalogPolicy(model).classifierCotExtraction === true ||
+				this.#demotedReasoningRefusedModels.has(`${model.provider}/${model.id}`))
 		);
 	}
 
@@ -947,6 +977,7 @@ export class TurnRecovery {
 							// Provider-stated timing only when the error text parsed;
 							// the 30-minute fallback is a guess.
 							providerTimed: parsedRetryAfterMs !== undefined,
+							errorMessage,
 							baseUrl: activeModel.baseUrl,
 							modelId: activeModel.id,
 							signal: bookkeepingTimeout,
@@ -2041,6 +2072,20 @@ export class TurnRecovery {
 	clearActiveRetryFallback(): void {
 		this.#activeRetryFallback = undefined;
 		this.#fallbackRoutedFor = undefined;
+	}
+
+	/**
+	 * The primary model an active retry fallback stands in for: the model the
+	 * session normally goes back to (on resume, which starts on the role's own
+	 * model unless it is usage-limited, and under the default `cooldown-expiry`
+	 * revert policy for an unpinned fallback), so it must read whatever the
+	 * fallback writes.
+	 */
+	retryFallbackPrimary(): Model | undefined {
+		const active = this.#activeRetryFallback;
+		if (!active) return undefined;
+		const selector = parseRetryFallbackSelector(active.originalSelector, this.#host.modelRegistry);
+		return selector && this.#host.modelRegistry.find(selector.provider, selector.id);
 	}
 
 	/** Checks whether a fallback selector remains in cooldown. */
@@ -3200,6 +3245,7 @@ export class TurnRecovery {
 		// reasoning as text: resend it once on this model without that reasoning,
 		// and leave it out for the rest of the session, before walking the chain.
 		// A refusal of a request that carried none would only be refused again.
+		// The category itself proves the classifier, whatever the model id says.
 		const sessionId = this.#host.sessionManager.getSessionId();
 		const stripDemotedReasoning =
 			classifierRefusal &&
@@ -3207,10 +3253,11 @@ export class TurnRecovery {
 			message.stopDetails?.category === "reasoning_extraction" &&
 			(message.demotedReasoningBlocks ?? 0) > 0 &&
 			currentModel !== undefined &&
-			resolveCatalogPolicy(currentModel).classifierCotExtraction === true &&
-			this.#demotedReasoningOmittedFor !== sessionId;
+			!this.#omitsDemotedReasoningFor(currentModel, sessionId);
 		if (stripDemotedReasoning) {
+			if (this.#demotedReasoningOmittedFor !== sessionId) this.#demotedReasoningRefusedModels = new Set();
 			this.#demotedReasoningOmittedFor = sessionId;
+			this.#demotedReasoningRefusedModels.add(`${currentModel.provider}/${currentModel.id}`);
 			delayMs = 0;
 			logger.info("Classifier refused other models' reasoning replayed as text; retrying without it", {
 				model: `${currentModel.provider}/${currentModel.id}`,
@@ -3740,15 +3787,18 @@ export class TurnRecovery {
 	 * the same tool calls directly rather than paying a model call to re-issue
 	 * them.
 	 *
+	 * `replayTools: false` never replays: the model answers from the failed results.
+	 *
 	 * @returns true if retry was initiated, false if no failed turn to retry or agent is busy
 	 */
-	async retry(prunedTerminalFailure?: AssistantMessage): Promise<boolean> {
+	async retry(prunedTerminalFailure?: AssistantMessage, options?: { replayTools?: boolean }): Promise<boolean> {
 		if (this.#host.isStreaming() || this.#host.isCompacting() || this.isRetrying) return false;
 
+		const replayTools = options?.replayTools !== false;
 		const messages = this.#host.agent.state.messages;
 		const activeTurnEnd = prunedTerminalFailure ? undefined : retryableAssistantTurnEnd(messages);
 		if (activeTurnEnd !== undefined) {
-			const replayStart = toolReplayStart(messages);
+			const replayStart = replayTools ? toolReplayStart(messages) : undefined;
 			if (replayStart !== undefined) {
 				await this.#stripForToolReplay(messages, replayStart);
 			} else {
@@ -3768,7 +3818,7 @@ export class TurnRecovery {
 			if (retryableAssistantTurnEnd(transcriptMessages) === undefined) return false;
 			// The boundary is already gone from active context; when the intact
 			// failed batch is still the tail, replay the tools directly.
-			const replayStart = toolReplayStart(messages);
+			const replayStart = replayTools ? toolReplayStart(messages) : undefined;
 			if (replayStart !== undefined) await this.#stripForToolReplay(messages, replayStart);
 		}
 
