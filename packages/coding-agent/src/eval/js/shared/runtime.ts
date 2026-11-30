@@ -250,6 +250,12 @@ export class JsRuntime {
 			cwd: () => this.#activeCwd(),
 			env: this.#env,
 			localRoots: () => this.#als.getStore()?.localRoots ?? this.#localRoots,
+			writeText: async (filePath, text) => {
+				const hooks = this.#activeHooks("write");
+				// Outside a run there is no host call to journal it under; write in place.
+				if (hooks) await hooks.callTool("__write__", { path: filePath, content: text });
+				else await Bun.write(filePath, text);
+			},
 			emitStatus: event => this.#activeHooks("emitStatus")?.onDisplay({ type: "status", event }),
 		});
 		this.#install(opts.extraGlobals);

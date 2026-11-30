@@ -69,30 +69,36 @@ test.each([
 	// The prefix leads on its own row above the traced script, not the raw command line.
 	[";", /\$ cd \S*hoisted-target;(?! *echo)/],
 	[undefined, /\$ cd \S*hoisted-target &&(?! *echo)/],
-] as const)("a traced script keeps the leading cd (%s) the executor hoisted into its cwd", async (separator, prefix) => {
-	const env = staticEnvironment(loadThemeSync("dark"));
-	// The executor ran only `echo built` after hoisting the cd; the raw args still carry it.
-	const run = await executeBash("echo built", { cwd: os.tmpdir(), timeout: 5000, onTrace: () => {} });
-	const ranIn = path.join(os.tmpdir(), "hoisted-target");
-	const call = new ToolCall({
-		id: "bash-1",
-		name: "bash",
-		presenter: bashPresenter,
-		args: { command: `cd ${ranIn}${separator ?? " &&"} echo built` },
-	});
-	call.setExecutionStarted();
-	const hoisted = { cwd: ranIn, ...(separator ? { cdSeparator: separator } : {}) };
-	// Before the first trace the card presents the raw command, which still carries the cd: no second one.
-	call.updateResult({ content: [{ type: "text", text: "" }], details: hoisted }, true);
-	expect(plainToolRows(call, env).join("\n")).not.toMatch(/\$ cd /);
-	expect(shellNodeCwd(call)).toBeUndefined();
-	call.updateResult({ content: [{ type: "text", text: "built" }], details: { ...hoisted, trace: run.trace } }, true);
-	expect(plainToolRows(call, env).join("\n")).toMatch(prefix);
-	expect(shellNodeCwd(call)).toContain("hoisted-target");
-	// An aborted run's error result carries no details; the card keeps the trace and where it ran.
-	call.updateResult({ content: [{ type: "text", text: "Command aborted" }], isError: true }, false);
-	expect(plainToolRows(call, env).join("\n")).toMatch(prefix);
-	expect(shellNodeCwd(call)).toContain("hoisted-target");
-});
+] as const)(
+	"a traced script keeps the leading cd (%s) the executor hoisted into its cwd",
+	async (separator, prefix) => {
+		const env = staticEnvironment(loadThemeSync("dark"));
+		// The executor ran only `echo built` after hoisting the cd; the raw args still carry it.
+		const run = await executeBash("echo built", { cwd: os.tmpdir(), timeout: 5000, onTrace: () => {} });
+		const ranIn = path.join(os.tmpdir(), "hoisted-target");
+		const call = new ToolCall({
+			id: "bash-1",
+			name: "bash",
+			presenter: bashPresenter,
+			args: { command: `cd ${ranIn}${separator ?? " &&"} echo built` },
+		});
+		call.setExecutionStarted();
+		const hoisted = { cwd: ranIn, ...(separator ? { cdSeparator: separator } : {}) };
+		// Before the first trace the card presents the raw command, which still carries the cd: no second one.
+		call.updateResult({ content: [{ type: "text", text: "" }], details: hoisted }, true);
+		expect(plainToolRows(call, env).join("\n")).not.toMatch(/\$ cd /);
+		expect(shellNodeCwd(call)).toBeUndefined();
+		call.updateResult(
+			{ content: [{ type: "text", text: "built" }], details: { ...hoisted, trace: run.trace } },
+			true,
+		);
+		expect(plainToolRows(call, env).join("\n")).toMatch(prefix);
+		expect(shellNodeCwd(call)).toContain("hoisted-target");
+		// An aborted run's error result carries no details; the card keeps the trace and where it ran.
+		call.updateResult({ content: [{ type: "text", text: "Command aborted" }], isError: true }, false);
+		expect(plainToolRows(call, env).join("\n")).toMatch(prefix);
+		expect(shellNodeCwd(call)).toContain("hoisted-target");
+	},
+);
 
 export type { BashArgs };

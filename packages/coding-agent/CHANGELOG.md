@@ -16,6 +16,7 @@
 
 - Chrome panel sessions now act in the tab you sent the prompt from instead of opening a background tab, unless you ask for a new one
 - Auto-QA reports no longer carry a configured secret that the model quoted by its placeholder
+- Files written with the eval `write()` helper are now attributed to the agent by `commit.draft()` instead of being listed under Unrecorded ([#21165](https://github.com/can1357/oh-my-pi/issues/21165))
 
 ## [19.4.0] - 2026-11-30
 
