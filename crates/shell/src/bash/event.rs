@@ -246,9 +246,19 @@ pub trait EventSink: Send + Sync {
 	fn output_end(&self, _t_ns: u64, _fd: i32) {}
 	/// Successfully forwarded bytes of a run's visible stdout/stderr.
 	/// `tag` is absent for shell-level output without an executing command;
-	/// `fd` names the final capture stream (merged stderr therefore uses 1).
+	/// `fd` names the final capture stream (merged stderr therefore uses 1);
+	/// `origin_fd` is the writer's own stream, present only when it differs
+	/// from `fd` (merged stderr: `fd` 1, `origin_fd` `Some(2)`).
 	/// The clock is the same monotonic clock used by engine events.
-	fn output(&self, _tag: Option<crate::bash::ids::CmdTag>, _t_ns: u64, _fd: i32, _bytes: &[u8]) {}
+	fn output(
+		&self,
+		_tag: Option<crate::bash::ids::CmdTag>,
+		_t_ns: u64,
+		_fd: i32,
+		_origin_fd: Option<i32>,
+		_bytes: &[u8],
+	) {
+	}
 }
 
 /// The payload of `UnitCompiled`: the unit and the script line of its
