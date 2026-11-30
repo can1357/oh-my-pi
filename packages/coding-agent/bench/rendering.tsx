@@ -158,25 +158,30 @@ for (const n of REVEAL_CHECKPOINTS) {
 // still re-lexes the growing text each step here (no { transient: true }), so
 // total ms is dominated by the render, not the slice. Total ms to fully reveal
 // an N-grapheme message in nextStep increments.
+/** Reveal `full` in nextStep increments through a fresh counter and painter; total ms and step count. */
+function revealFully(full: AssistantMessage): { ms: number; steps: number } {
+	const counter = new BlockUnitCounter();
+	const countOf = (index: number, text: string): number => counter.count(index, text);
+	const sliceOf = (index: number, text: string, units: number): string => counter.slice(index, text, units);
+	const total = visibleUnits(full, false);
+	const painter = assistantPainter();
+	const start = Bun.nanoseconds();
+	let revealed = 0;
+	let steps = 0;
+	while (revealed < total) {
+		revealed = Math.min(total, revealed + nextStep(total - revealed));
+		painter.step(buildDisplayMessage(full, revealed, false, true, countOf, sliceOf));
+		steps++;
+	}
+	const ms = (Bun.nanoseconds() - start) / 1e6;
+	painter.dispose();
+	return { ms, steps };
+}
 console.log("\nstreamingRevealFull (controller-path counter + Markdown render, growing text):");
 try {
 	for (const n of REVEAL_CHECKPOINTS) {
 		const full = makeTextMessage(REVEAL_CORPUS.slice(0, n));
-		const counter = new BlockUnitCounter();
-		const countOf = (index: number, text: string): number => counter.count(index, text);
-		const sliceOf = (index: number, text: string, units: number): string => counter.slice(index, text, units);
-		const total = visibleUnits(full, false);
-		const painter = assistantPainter();
-		const start = Bun.nanoseconds();
-		let revealed = 0;
-		let steps = 0;
-		while (revealed < total) {
-			revealed = Math.min(total, revealed + nextStep(total - revealed));
-			painter.step(buildDisplayMessage(full, revealed, false, true, countOf, sliceOf));
-			steps++;
-		}
-		const ms = (Bun.nanoseconds() - start) / 1e6;
-		painter.dispose();
+		const { ms, steps } = revealFully(full);
 		console.log(`  len=${n}: ${ms.toFixed(2)}ms total over ${steps} steps (${(ms / steps).toFixed(4)}ms/step)`);
 	}
 } catch (err) {
@@ -200,21 +205,7 @@ try {
 	const thinking = makeMarkdownCorpus(2500);
 	for (const n of [2000, 4000, 6000]) {
 		const full = makeThinkingPlusText(thinking, REVEAL_CORPUS.slice(0, n));
-		const counter = new BlockUnitCounter();
-		const countOf = (index: number, text: string): number => counter.count(index, text);
-		const sliceOf = (index: number, text: string, units: number): string => counter.slice(index, text, units);
-		const total = visibleUnits(full, false);
-		const painter = assistantPainter();
-		const start = Bun.nanoseconds();
-		let revealed = 0;
-		let steps = 0;
-		while (revealed < total) {
-			revealed = Math.min(total, revealed + nextStep(total - revealed));
-			painter.step(buildDisplayMessage(full, revealed, false, true, countOf, sliceOf));
-			steps++;
-		}
-		const ms = (Bun.nanoseconds() - start) / 1e6;
-		painter.dispose();
+		const { ms, steps } = revealFully(full);
 		console.log(
 			`  text=${n} (+2500 thinking): ${ms.toFixed(2)}ms total over ${steps} steps (${(ms / steps).toFixed(4)}ms/step)`,
 		);

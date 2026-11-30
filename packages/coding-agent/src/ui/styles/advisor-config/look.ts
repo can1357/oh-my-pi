@@ -15,8 +15,7 @@
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, type Hit, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { inputLine, selectList } from "@oh-my-pi/pi-tui/term/painters/prefs";
-import { nodeState } from "@oh-my-pi/pi-tui/term/painters/state";
-import { defineRoleWidget } from "@oh-my-pi/pi-tui/term/widgets";
+import { defineRoleWidget, nodeState } from "@oh-my-pi/pi-tui/term/widgets";
 import { padTo, sliceColumns, truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";

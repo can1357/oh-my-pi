@@ -3,6 +3,7 @@ import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import type { Api, Model, ModelSpec, Provider, Usage } from "@oh-my-pi/pi-catalog/types";
 import {
+	applyCatalogScores,
 	applyGeneratedModelPolicies,
 	applyOllamaCloudOutputCap,
 	applyPricingPeerFallback,
@@ -570,5 +571,20 @@ describe("applyPricingPeerFallback", () => {
 			minimax("MiniMax-M3.1-Flash", "minimax-code-cn"),
 		]);
 		expect(result.slice(3).map(model => model.cost)).toEqual([flashCost, m27Cost, card(0, 0, 0), flashCost]);
+	});
+});
+
+describe("applyCatalogScores", () => {
+	const scored = (provider: Provider, id: string, overrides: Partial<ModelSpec<Api>> = {}) =>
+		buildModel(spec(id, "openai-completions", provider, overrides));
+
+	it("replaces carried scores with the catalog's and drops the ones it no longer has", () => {
+		const catalog = [scored("anthropic", "claude-fable-5-1", { int: 49.3, tps: 89.5 })];
+		// Carried from the previous bundle: the catalog has since rescored Fable 5.1 and dropped Opus 4.8.
+		const fable = scored("openrouter", "anthropic/claude-fable-5.1", { int: 65.7, tps: 66.4 });
+		const opus = scored("openrouter", "anthropic/claude-opus-4.8", { int: 61, tps: 50 });
+		applyCatalogScores([fable, opus], catalog);
+		expect([fable.int, fable.tps]).toEqual([49.3, 89.5]);
+		expect([opus.int, opus.tps]).toEqual([undefined, undefined]);
 	});
 });
