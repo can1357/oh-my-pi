@@ -11,6 +11,8 @@
 
 ### Fixed
 
+- Bundled intelligence scores and speeds now match the current catalog: rows that kept scores from an earlier intelligence index (such as OpenRouter's and Vercel AI Gateway's Claude Fable 5.1) take the current ones, and output speeds are filled again.
+
 - Fixed LiteLLM discovery inventing a generic effort ladder: models now offer exactly the levels a deployment declares in `model_info.reasoning_effort_levels`, and a declared `none` turns thinking off ([#11353](https://github.com/can1357/oh-my-pi/issues/11353))
 - Fixed Bedrock Grok 4.6 and 4.7 requests failing with HTTP 400 on `temperature`, which left session titles untitled ([#13730](https://github.com/can1357/oh-my-pi/issues/13730)) ([#19963](https://github.com/can1357/oh-my-pi/pull/19963) by [@JamieJ5926](https://github.com/JamieJ5926))
 
