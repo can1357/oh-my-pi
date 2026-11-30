@@ -58,7 +58,7 @@ selectors: CSS, or Puppeteer aria/… text/… xpath/… pierce/… label/… pl
   - Use it for tedious navigation through several known steps: a chain of links, menus, filters or wizard pages. Loop over the steps in one cell instead of an observe and a turn per step:
     `for (const page of ["Italy", "Roman Empire"]) await tab.act("the link to " + page);`.
   - Name the element and what sets it apart (its card, section or dialog); it reads the text around each element, but does not reason about positions ("the third card") or about which step to take next.
-  - Below `threshold` (default 0.85), or when look-alikes (same label) remain that `intent` does not tell apart, it does nothing and throws with the candidates and their refs: act on one with `tab.ref(ref).click()`. `dryRun` only picks.
+  - Below `threshold` (default 0.85), or when look-alikes (same label) remain that `intent` does not tell apart, it does nothing and throws with the candidates and their refs: act on one with `tab.ref(ref).click()`. An unsure pick gets a second look with a screenshot of the viewport: when the judge boxes the same element there, it acts from 0.6 (`confirmed: true`), and tells look-alike pictures ("the photo of …") apart. `dryRun` only picks.
   - A selector you can write without looking (`#checkout`) is faster still; holding a ref already, call `tab.ref(ref).click()`.
 - `expect(condition)`: the judge checks the page's URL, title and viewport screenshot; `true` when P(holds) ≥ `threshold` (default 0.5).
 {% endif %}

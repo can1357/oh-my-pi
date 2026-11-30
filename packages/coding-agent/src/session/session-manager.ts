@@ -28,8 +28,7 @@ import {
 	toError,
 	withLoopPhase,
 } from "@oh-my-pi/pi-utils";
-import { isTaskToolDetails, type StructuredSubagentSchemaMode } from "../task/task-details";
-import type { ConfiguredThinkingLevel } from "../utils/render-utils";
+import { isTaskToolDetails } from "../task/task-details";
 import { isUserRequestEntry } from "./transcript/transcript-entry";
 import { type AiuCall, callAiu } from "./aiu-billing";
 import type { SessionTreePosition } from "../modes/view-model/status-line/host";
@@ -50,9 +49,11 @@ import {
 	sanitizeRehydratedOpenAIResponsesAssistantMessage,
 	stripInternalDetailsFields,
 } from "./messages";
-import type { WorkPoolYieldItem } from "../task/workpool-yield";
-import { createInterruptedToolResults, sessionExitFollowsLastMessage } from "./exit-diagnostics";
-import type { RetryFallbackRole } from "./retry-fallback-chains";
+import {
+	createInterruptedToolResults,
+	SESSION_ACTIVATION_CUSTOM_TYPE,
+	sessionExitFollowsLastMessage,
+} from "./exit-diagnostics";
 import {
 	type BuildSessionContextOptions,
 	buildSessionContext,
@@ -84,6 +85,7 @@ import {
 	sessionEntryLeafId,
 	type SessionEntry,
 	type SessionHeader,
+	type PersistedSessionInit,
 	type SessionInitEntry,
 	type SessionMessageEntry,
 	type SessionOrigin,
@@ -578,6 +580,9 @@ function isDraftOnlyMetadataEntry(entry: SessionEntry): boolean {
 		case "mode_change":
 		case "credential_pin":
 			return true;
+		case "custom":
+			// A process start or session switch (`--restore` boundary), not conversation state.
+			return entry.customType === SESSION_ACTIVATION_CUSTOM_TYPE;
 		default:
 			return false;
 	}
@@ -1062,31 +1067,6 @@ export class ForkSourceNotFoundError extends Error {
 	}
 }
 
-/** Fields {@link SessionManager.appendSessionInit} records on a `session_init` entry. */
-export type SessionInitInput = {
-	systemPrompt: string[];
-	task: string;
-	tools: string[];
-	mountedTools?: string[];
-	agent?: string;
-	modelRole?: string;
-	resolvedModel?: string;
-	perCallModel?: boolean;
-	perCallModelIdentity?: string;
-	perCallThinkingLevel?: ConfiguredThinkingLevel | null;
-	retryFallback?: RetryFallbackRole;
-	readOnly?: boolean;
-	outputSchema?: unknown;
-	outputSchemaMode?: StructuredSubagentSchemaMode;
-	restrictToolNames?: boolean;
-	spawns?: string;
-	readSummarize?: boolean;
-	advisor?: string;
-	compactionThreshold?: { thresholdPercent: number; thresholdTokens: number };
-	isolated?: boolean;
-	workPoolYieldItems?: WorkPoolYieldItem[];
-};
-
 /**
  * Stores and navigates an append-only conversation journal.
  *
@@ -1355,7 +1335,7 @@ export class SessionManager {
 	 * does. A failed claim is retried on the next write, so a writer takes over
 	 * once the owner closed the session or exited.
 	 */
-	#claimSession(): void {
+	#claimSession(options?: { draftCwd?: string; draftDirectories?: readonly string[] }): void {
 		const sessionId = this.#sessionId;
 		const sessionFile = this.#sessionFile;
 		if (!this.#persist || !sessionFile || !this.#storage.claimSession) return;
@@ -1365,7 +1345,10 @@ export class SessionManager {
 		// The storage also checks that the path still holds this session: if
 		// another session was moved onto it, the claim fails and the next write
 		// moves this session to a sibling instead of appending into that journal.
-		this.#sessionClaim = { sessionId, release: this.#storage.claimSession(sessionId, sessionFile) ?? undefined };
+		this.#sessionClaim = {
+			sessionId,
+			release: this.#storage.claimSession(sessionId, sessionFile, options) ?? undefined,
+		};
 	}
 
 	/**
@@ -2419,6 +2402,7 @@ export class SessionManager {
 			this.#sessionFile =
 				forcedSessionFile ??
 				path.join(this.#sessionDir, `${fileSafeTimestamp(timestamp)}_${this.#sessionId}.jsonl`);
+			this.#claimSession({ draftCwd: this.#cwd, draftDirectories: this.#additionalDirectories });
 			this.#rememberBreadcrumb(this.#cwd, this.#sessionFile, true);
 		} else {
 			this.#sessionFile = undefined;
@@ -4008,7 +3992,7 @@ export class SessionManager {
 		return entry.id;
 	}
 
-	appendSessionInit(init: SessionInitInput): string {
+	appendSessionInit(init: PersistedSessionInit): string {
 		const entry: SessionInitEntry = { type: "session_init", ...this.#freshEntryFields(), ...init };
 		this.#recordEntry(entry);
 		return entry.id;
@@ -5099,34 +5083,6 @@ export class SessionManager {
 /** True when already-loaded entries carry at least one real user/assistant message. */
 export function hasConversationalHistory(entries: readonly FileEntry[]): boolean {
 	return entries.some(e => e.type === "message" && (e.message.role === "user" || e.message.role === "assistant"));
-}
-
-/**
- * The persisted `session_init` contract a cold revive rebuilds a subagent from:
- * the {@link SessionInitEntry} payload without its tree bookkeeping fields.
- */
-export interface PersistedSessionInit {
-	systemPrompt: string[];
-	task: string;
-	tools: string[];
-	mountedTools?: string[];
-	agent?: string;
-	modelRole?: string;
-	resolvedModel?: string;
-	perCallModel?: boolean;
-	perCallModelIdentity?: string;
-	perCallThinkingLevel?: ConfiguredThinkingLevel | null;
-	retryFallback?: RetryFallbackRole;
-	readOnly?: boolean;
-	outputSchema?: unknown;
-	outputSchemaMode?: StructuredSubagentSchemaMode;
-	restrictToolNames?: boolean;
-	spawns?: string;
-	readSummarize?: boolean;
-	advisor?: string;
-	compactionThreshold?: { thresholdPercent: number; thresholdTokens: number };
-	isolated?: boolean;
-	workPoolYieldItems?: WorkPoolYieldItem[];
 }
 
 /**

@@ -194,10 +194,9 @@ mod platform {
 	use log::debug;
 	use napi::{Error, Result};
 	use parking_lot::Mutex;
-	use zbus::{
-		blocking::{Connection, connection::Builder},
-		zvariant::OwnedFd,
-	};
+	use zbus::{Connection, connection::Builder, zvariant::OwnedFd};
+
+	use crate::dbus_rt::run;
 
 	/// Message prefix marking "no platform backend present". Mirrored by
 	/// `POWER_BACKEND_UNAVAILABLE_CODE` in `packages/coding-agent`.
@@ -273,13 +272,13 @@ mod platform {
 						.map_err(|error| failure("Unable to connect to the system bus", &error))?,
 				),
 			};
-			let reply = match connection.call_method(
+			let reply = match run(connection.call_method(
 				Some(LOGIN1_DESTINATION),
 				LOGIN1_PATH,
 				Some(LOGIN1_MANAGER),
 				"Inhibit",
 				&(what, INHIBIT_WHO, reason, INHIBIT_MODE),
-			) {
+			)) {
 				Ok(reply) => reply,
 				Err(error) => {
 					*system_bus = None;
@@ -300,13 +299,13 @@ mod platform {
 						.map_err(|error| failure("Unable to connect to the session bus", &error))?,
 				),
 			};
-			let reply = match connection.call_method(
+			let reply = match run(connection.call_method(
 				Some(SCREENSAVER_DESTINATION),
 				SCREENSAVER_PATH,
 				Some(SCREENSAVER_INTERFACE),
 				"Inhibit",
 				&(INHIBIT_WHO, reason),
-			) {
+			)) {
 				Ok(reply) => reply,
 				Err(error) => {
 					// A method error does not invalidate the shared transport,
@@ -334,13 +333,13 @@ mod platform {
 			};
 			// Best-effort release: ignore errors so a failed UnInhibit never
 			// drops the shared transport out from under other sessions' cookies.
-			let _ = connection.call_method(
+			let _ = run(connection.call_method(
 				Some(SCREENSAVER_DESTINATION),
 				SCREENSAVER_PATH,
 				Some(SCREENSAVER_INTERFACE),
 				"UnInhibit",
 				&(cookie,),
-			);
+			));
 		}
 	}
 
@@ -353,7 +352,7 @@ mod platform {
 	/// Open a bus connection whose method calls fail after
 	/// [`DBUS_CALL_TIMEOUT`].
 	fn connect(builder: zbus::Result<Builder<'_>>) -> zbus::Result<Connection> {
-		builder?.method_timeout(DBUS_CALL_TIMEOUT).build()
+		run(builder?.method_timeout(DBUS_CALL_TIMEOUT).build())
 	}
 
 	/// Map a zbus failure to a napi error, prefixed with a stable code where
@@ -386,7 +385,7 @@ mod platform {
 		};
 
 		use futures::StreamExt;
-		use zbus::{Guid, MessageStream, connection::Builder as AsyncBuilder};
+		use zbus::{Guid, MessageStream};
 
 		use super::*;
 
@@ -406,7 +405,7 @@ mod platform {
 					.unwrap();
 				rt.block_on(async move {
 					let stream = tokio::net::UnixStream::from_std(stream).unwrap();
-					let server = AsyncBuilder::unix_stream(stream)
+					let server = Builder::unix_stream(stream)
 						.server(Guid::generate())
 						.unwrap()
 						.p2p()

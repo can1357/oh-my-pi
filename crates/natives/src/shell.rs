@@ -361,6 +361,7 @@ impl From<ShellOptions> for CoreShellOptions {
 			snapshot_path: value.snapshot_path,
 			minimizer:     value.minimizer.map(Into::into),
 			filesystem:    value.filesystem.map_or_default(ShellFilesystem::into_fs),
+			extras:        Some(task::filesystem_runtime()),
 		}
 	}
 }
@@ -666,7 +667,11 @@ impl Shell {
 	pub fn new(options: Option<ShellOptions>) -> Self {
 		let inner = match options {
 			Some(options) if options.process == Some(true) => CoreShell::for_process(options.into()),
-			options => CoreShell::new(options.map(Into::into)),
+			Some(options) => CoreShell::new(Some(options.into())),
+			None => CoreShell::new(Some(CoreShellOptions {
+				extras: Some(task::filesystem_runtime()),
+				..CoreShellOptions::default()
+			})),
 		};
 		Self { inner: Arc::new(inner) }
 	}
@@ -832,6 +837,7 @@ pub fn execute_shell<'env>(
 		snapshot_path: options.snapshot_path,
 		minimizer:     options.minimizer.map(Into::into),
 		filesystem:    options.filesystem.map_or_default(ShellFilesystem::into_fs),
+		extras:        Some(task::filesystem_runtime()),
 	};
 	task::future(env, "shell.execute", async move {
 		let (chunk_tx, drain_handle) = bridge_chunks(on_chunk);
