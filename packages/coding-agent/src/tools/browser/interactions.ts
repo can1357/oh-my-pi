@@ -731,6 +731,85 @@ export async function hoverElement(handle: ElementHandle, signal?: AbortSignal):
 	}
 }
 
+const TEXT_ENTRY_INPUT_TYPES = ["text", "search", "email", "url", "tel", "password", "number"];
+const HTML_NAMESPACE = "http://www.w3.org/1999/xhtml";
+
+interface TextFieldSelection {
+	kind: string;
+	value: string;
+	start: number | null;
+	end: number | null;
+	badInput: boolean;
+}
+
+function isNumberText(text: string): boolean {
+	return /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(text.trim());
+}
+
+// A passive CDP read: Puppeteer's evaluate requests user activation, which a page may have spent in its input handler.
+const FIELD_VALUE_CHECK = function (this: unknown, kind: string, expected: string, numeric: boolean) {
+	const field = this as {
+		isConnected: boolean;
+		localName: string;
+		namespaceURI: string;
+		type: string;
+		value: string;
+		multiple: boolean;
+		ownerDocument: {
+			createElementNS(namespace: string, tag: "input"): { type: string; value: string; multiple: boolean };
+		};
+	};
+	if (
+		!field.isConnected ||
+		(kind === "textarea" ? field.localName !== kind : field.localName !== "input" || field.type !== kind)
+	) {
+		return "replaced";
+	}
+	if (kind === "email") {
+		// Email's value getter applies the browser's whitespace and comma-list rules.
+		const probe = field.ownerDocument.createElementNS(field.namespaceURI, "input");
+		probe.type = kind;
+		probe.multiple = field.multiple;
+		probe.value = expected;
+		expected = probe.value;
+	}
+	const actual = field.value;
+	return actual === expected || (numeric && actual !== "" && Number(actual) === Number(expected))
+		? "matched"
+		: "mismatch";
+}.toString();
+
+/** Verify the live control after its event handlers have run. Do not include field contents in errors. */
+async function confirmFieldValue(
+	handle: ElementHandle,
+	kind: string,
+	expected: string,
+	label: string,
+	signal?: AbortSignal,
+): Promise<void> {
+	const numeric = kind === "number" && isNumberText(expected);
+	const { result, exceptionDetails } = await untilAborted(signal, () =>
+		handle.frame.client.send("Runtime.callFunctionOn", {
+			objectId: handle.remoteObject().objectId,
+			functionDeclaration: FIELD_VALUE_CHECK,
+			arguments: [{ value: kind }, { value: expected }, { value: numeric }],
+			returnByValue: true,
+		}),
+	);
+	if (result.value === "matched" && !exceptionDetails) return;
+	if (result.value === "mismatch") throw new ToolError(`${label}: the field did not retain the requested value`);
+	throw new ToolError(
+		`${label}: could not verify the value${result.value === "replaced" ? "; the input changed or was removed" : ""}`,
+	);
+}
+
+/** Chromium treats line breaks in a single CDP insertion like a paste, not Enter key presses. */
+function filledText(kind: string, text: string): string {
+	if (kind === "number") return text;
+	const lines = text.replace(/\r\n?/g, "\n");
+	return kind === "textarea" ? lines : lines.replace(/\n+$/, "").replaceAll("\n", " ");
+}
+
 /**
  * Focus a text-entry target, refusing one that cannot take keystrokes. A
  * disabled control ignores `focus()`, so they would land in whichever element
@@ -744,10 +823,18 @@ async function focusTextEntryTarget(
 	action: "fill" | "type into",
 	label: string,
 	signal?: AbortSignal,
-): Promise<void> {
-	const refusal = await untilAborted(signal, () =>
-		handle.evaluate((el, replacing) => {
+): Promise<TextFieldSelection | undefined> {
+	const state = await untilAborted(signal, () =>
+		handle.evaluate((el, replacing, textTypes, namespace) => {
 			const node = el as unknown as {
+				isConnected?: boolean;
+				namespaceURI?: string;
+				localName?: string;
+				type?: string;
+				value: string;
+				selectionStart: number | null;
+				selectionEnd: number | null;
+				validity: { badInput: boolean };
 				readOnly?: boolean;
 				isContentEditable?: boolean;
 				focus?: () => void;
@@ -772,20 +859,45 @@ async function focusTextEntryTarget(
 				selection?.addRange(range);
 			}
 			node.focus?.();
-			if (node.matches(":disabled")) return "disabled";
-			if (node.readOnly) return "read-only";
-			// Keys go where focus is: the element, an element inside it, or the editing host around it.
+			if (node.isConnected === false) return { refusal: "detached" as const };
+			if (node.matches(":disabled")) return { refusal: "disabled" as const };
+			if (node.readOnly) return { refusal: "read-only" as const };
+			const kind =
+				node.namespaceURI !== namespace
+					? undefined
+					: node.localName === "textarea"
+						? "textarea"
+						: node.localName === "input" && node.type && textTypes.includes(node.type)
+							? node.type
+							: undefined;
+			// A native text field itself must take focus. Inside a rich editor, the editing host can take it instead.
 			const active = node.getRootNode().activeElement;
 			const focused =
-				!!active &&
-				(active === node || node.contains(active) || (active.isContentEditable === true && active.contains(node)));
-			if (!focused) return "unfocused";
-			return null;
-		}, action === "fill"),
+				active === node ||
+				(!kind && !!active && (node.contains(active) || (active.isContentEditable === true && active.contains(node))));
+			if (!focused) return { refusal: kind ? ("field-unfocused" as const) : ("unfocused" as const) };
+			if (kind && !replacing) {
+				const selection: TextFieldSelection = {
+					kind,
+					value: node.value,
+					start: node.selectionStart,
+					end: node.selectionEnd,
+					badInput: node.validity.badInput,
+				};
+				return { selection };
+			}
+			return {};
+		}, action === "fill", TEXT_ENTRY_INPUT_TYPES, HTML_NAMESPACE),
 	);
-	// Another miss (a node inside an editor, a focus handler that moved focus to a picker) keeps the handling it had.
-	if (refusal === "unfocused") await refuseCoveredTarget(handle, label, signal, { modalOnly: true, scroll: true });
-	else if (refusal) throw new ToolError(`Cannot ${action} a ${refusal} element`);
+	if (state.refusal === "unfocused" || state.refusal === "field-unfocused") {
+		await refuseCoveredTarget(handle, label, signal, { modalOnly: true, scroll: true });
+		if (state.refusal === "field-unfocused") throw new ToolError(`${label}: the field did not take focus`);
+	} else if (state.refusal === "detached") {
+		throw new ElementDetachedError(label);
+	} else if (state.refusal) {
+		throw new ToolError(`Cannot ${action} a ${state.refusal} element`);
+	}
+	return state.selection;
 }
 
 /**
@@ -828,8 +940,30 @@ export async function typeIntoElement(
 	signal?: AbortSignal,
 	options?: Readonly<KeyboardTypeOptions>,
 ): Promise<void> {
-	await focusTextEntryTarget(handle, "type into", label, signal);
+	const selection = await focusTextEntryTarget(handle, "type into", label, signal);
 	await typeKeys(handle.frame.page(), text, signal, options);
+	// Enter can submit a form. Other control characters are not necessarily text edits, either.
+	if (!text || !selection || /\p{Cc}/u.test(text)) return;
+	const { kind, value, start, end, badInput } = selection;
+	// Email, URL and number controls do not expose a selection. Only an initially empty
+	// field gives a known insertion point; typing an unfinished number can leave its value empty.
+	const expected =
+		start !== null && end !== null
+			? value.slice(0, start) + text + value.slice(end)
+			: !value && !badInput && (kind !== "number" || isNumberText(text))
+				? text
+				: undefined;
+	if (expected === undefined) return;
+	try {
+		await confirmFieldValue(handle, kind, expected, label, signal);
+	} catch (error) {
+		if (signal?.aborted) {
+			throw new TypingInterruptedError("the text was already sent and may have reached the field", {
+				cause: signal.reason,
+			});
+		}
+		throw error;
+	}
 }
 
 /**
@@ -854,7 +988,7 @@ const PICKER_INPUT_TYPES = Object.keys(PICKER_VALUE_EXAMPLES);
  * no text, held modifier or default action.
  */
 const FIELD_KEY_EVENTS = `function (key) {
-	const textEntry = ["text", "search", "email", "url", "tel", "password", "number"];
+	const textEntry = ${JSON.stringify(TEXT_ENTRY_INPUT_TYPES)};
 	for (const type of ["keydown", "keyup"]) {
 		const field =
 			this.namespaceURI === "http://www.w3.org/1999/xhtml" &&
@@ -885,7 +1019,7 @@ export async function fillViaHandle(
 	await focusTextEntryTarget(handle, "fill", label, signal);
 	const prepared = await untilAborted(signal, () =>
 		handle.evaluate(
-			(el, wanted, pickerTypes) => {
+			(el, wanted, pickerTypes, textTypes, namespace) => {
 				const node = el as unknown as {
 					localName?: string;
 					type?: string;
@@ -911,7 +1045,7 @@ export async function fillViaHandle(
 					};
 					dispatchEvent(event: unknown): boolean;
 				};
-				node.focus?.();
+				if (node.isContentEditable) node.focus?.();
 				// The native setter bypasses value trackers that frameworks (React) install on the element, so
 				// they see the new value as a change instead of their own write. It is looked up past the
 				// prototypes of a customized built-in (`<input is=…>`), which do not own `value`. A page class
@@ -932,7 +1066,7 @@ export async function fillViaHandle(
 				};
 				const kind = node.type?.toLowerCase() ?? "";
 				// localName, not tagName: an XHTML page keeps the tag's lower case.
-				if (node.localName === "input" && pickerTypes.includes(kind)) {
+				if (node.namespaceURI === namespace && node.localName === "input" && pickerTypes.includes(kind)) {
 					const before = node.value ?? "";
 					// Tried on a plain input with the same type, min, max and step: a value written to the live
 					// control and then put back would still cut it off from its value attribute, and a copy of a
@@ -993,7 +1127,7 @@ export async function fillViaHandle(
 						write(wanted);
 						report();
 					}
-					return { target: "picker" as const, kind, refused };
+					return { target: "picker" as const, kind, refused, expected: actual };
 				}
 				if (node.isContentEditable) {
 					// An element inside an editing host is usually not focusable, so its host is focused. Input goes to
@@ -1021,15 +1155,26 @@ export async function fillViaHandle(
 						: !range.collapsed;
 					return { target: "editable" as const, deletable };
 				}
+				const fieldKind =
+					node.namespaceURI !== namespace
+						? undefined
+						: node.localName === "textarea"
+							? "textarea"
+							: node.localName === "input" && textTypes.includes(kind)
+								? kind
+								: undefined;
+				if (fieldKind && node.getRootNode().activeElement !== node) return { target: "unfocused" as const };
 				const before = node.value;
 				if ("value" in node) write("");
 				// Inserting a value fires its own input event; an empty value inserts nothing,
 				// so report the clear itself when there was something to clear.
 				if (wanted === "" && before) report();
-				return { target: "field" as const };
+				return { target: "field" as const, kind: fieldKind };
 			},
 			value,
 			PICKER_INPUT_TYPES,
+			TEXT_ENTRY_INPUT_TYPES,
+			HTML_NAMESPACE,
 		),
 	);
 	const page = handle.frame.page();
@@ -1040,6 +1185,7 @@ export async function fillViaHandle(
 					`<input type=${prepared.kind}> does not accept ${JSON.stringify(value)}; give its value format, e.g. ${PICKER_VALUE_EXAMPLES[prepared.kind]}`,
 				);
 			}
+			await confirmFieldValue(handle, prepared.kind, prepared.expected, label, signal);
 			return;
 		case "unfocused":
 			throw new ToolError("Cannot fill an element that does not keep focus");
@@ -1051,7 +1197,10 @@ export async function fillViaHandle(
 			// then gets {@link FIELD_KEY_EVENTS} for the value's last code point that is not a control character. They
 			// go out without the user gesture puppeteer's `evaluate` requests, which would renew the page's user
 			// activation.
-			if (!value) return;
+			if (!value) {
+				if (prepared.kind) await confirmFieldValue(handle, prepared.kind, "", label, signal);
+				return;
+			}
 			throwIfAborted(signal);
 			try {
 				await untilAborted(signal, () => page.keyboard.sendCharacter(value));
@@ -1071,6 +1220,9 @@ export async function fillViaHandle(
 							})
 							.catch(() => undefined),
 					);
+				}
+				if (prepared.kind) {
+					await confirmFieldValue(handle, prepared.kind, filledText(prepared.kind, value), label, signal);
 				}
 			} catch (error) {
 				if (signal?.aborted) {
@@ -1335,6 +1487,26 @@ export async function clickQueryHandlerText(
 	}
 }
 
+async function readCheckedState(handle: ElementHandle, signal?: AbortSignal) {
+	return await untilAborted(signal, () =>
+		handle.evaluate(el => {
+			const element = el as unknown as PageElement;
+			if (!element.isConnected) return null;
+			const type = element.tagName.toLowerCase() === "input" ? element.type.toLowerCase() : "";
+			if (type === "checkbox" || type === "radio") {
+				const checked = element.checked;
+				return element.isConnected ? { kind: type, checked } : null;
+			}
+			const role = element.getAttribute("role")?.toLowerCase() ?? "";
+			if (role === "switch" || role === "checkbox" || role === "radio") {
+				const checked = element.getAttribute("aria-checked");
+				return { kind: `aria-${role}`, checked: checked === "true" ? true : checked === "false" ? false : null };
+			}
+			return { kind: "", checked: null };
+		}),
+	);
+}
+
 /** Set a native checkable control or ARIA switch to the requested state idempotently. */
 export async function setElementChecked(
 	handle: ElementHandle,
@@ -1342,24 +1514,7 @@ export async function setElementChecked(
 	label: string,
 	signal?: AbortSignal,
 ): Promise<void> {
-	const state = (await untilAborted(signal, () =>
-		handle.evaluate(el => {
-			const element = el as unknown as PageElement;
-			if (!element.isConnected) return null;
-			const tag = element.tagName.toLowerCase();
-			const type = tag === "input" ? element.type.toLowerCase() : "";
-			const role = element.getAttribute("role")?.toLowerCase() ?? "";
-			if (tag === "input" && (type === "checkbox" || type === "radio")) {
-				const checked = element.checked;
-				return element.isConnected ? { kind: type, checked } : null;
-			}
-			if (role === "switch" || role === "checkbox" || role === "radio") {
-				const checked = element.getAttribute("aria-checked") === "true";
-				return element.isConnected ? { kind: `aria-${role}`, checked } : null;
-			}
-			return { kind: "", checked: false };
-		}),
-	)) as { kind: string; checked: boolean } | null;
+	const state = await readCheckedState(handle, signal);
 	if (state === null) throw new ElementDetachedError(label);
 	if (!state.kind) throw new ToolError(`${label} requires a checkbox, radio, or ARIA switch`);
 	if (state.checked === checked) return;
@@ -1368,30 +1523,27 @@ export async function setElementChecked(
 			handle.evaluate(el => {
 				const input = el as unknown as PageElement;
 				if (!input.isConnected) return false;
-				const page = globalThis as unknown as PageGlobals;
-				input.checked = false;
-				input.dispatchEvent(new page.Event("input", { bubbles: true }));
+				const page = globalThis as unknown as PageGlobals & { HTMLInputElement: { prototype: object } };
+				const setter = Object.getOwnPropertyDescriptor(page.HTMLInputElement.prototype, "checked")?.set;
+				setter?.call(input, false);
+				input.dispatchEvent(new page.Event("input", { bubbles: true, composed: true }));
 				input.dispatchEvent(new page.Event("change", { bubbles: true }));
 				return true;
 			}),
 		);
 		if (!applied) throw new ElementDetachedError(label);
-		return;
+	} else {
+		await clickElement(handle, label, signal);
 	}
-	await clickElement(handle, label, signal);
-	await untilAborted(signal, () =>
-		handle.evaluate((el, desired) => {
-			const element = el as unknown as PageElement;
-			const page = globalThis as unknown as PageGlobals;
-			const role = element.getAttribute("role")?.toLowerCase();
-			const current = role ? element.getAttribute("aria-checked") === "true" : element.checked;
-			if (current === desired) return;
-			if (role) element.setAttribute("aria-checked", String(desired));
-			else element.checked = desired;
-			element.dispatchEvent(new page.Event("input", { bubbles: true }));
-			element.dispatchEvent(new page.Event("change", { bubbles: true }));
-		}, checked),
-	);
+	// No fallback write: it would mask a cancelled click or a controlled widget restoring its state.
+	// Detachment after dispatch is not retryable: a second click could undo the page's own update.
+	const actual = await readCheckedState(handle, signal);
+	if (!actual || actual.kind !== state.kind) {
+		throw new ToolError(`${label}: could not verify the checked state; the control changed or was removed`);
+	}
+	if (actual.checked !== checked) {
+		throw new ToolError(`${label}: the control did not become ${checked ? "checked" : "unchecked"}`);
+	}
 }
 
 /** Draw a temporary inert outline around an element and remove it after the requested duration. */
