@@ -147,6 +147,7 @@ export function italicsDefault(env: Env): boolean {
 	const term = (env.TERM ?? "").toLowerCase();
 	if (/^screen([-.]|$)/.test(term)) return false;
 	const byobuTerm = (env.BYOBU_TERM ?? "").toLowerCase();
+	// tmux/GNU screen still choose smso vs sitm from default-terminal / BYOBU_TERM even if shellrc overrides TERM.
 	if (byobuTerm && /^screen([-.]|$)/.test(byobuTerm) && (env.TMUX || env.STY)) return false;
 	return true;
 }
