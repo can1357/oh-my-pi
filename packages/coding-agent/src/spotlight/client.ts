@@ -1,8 +1,9 @@
 import { decodeJwtPayload } from "@oh-my-pi/pi-ai/registry/engine/common";
 import { getRetryAfterMsFromHeaders } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { logger, USER_AGENT } from "@oh-my-pi/pi-utils";
+import { DEFAULT_SPOTLIGHT_URL } from "@oh-my-pi/pi-wire";
 import { StencilCredential } from "../stencil/credential";
-import { DEFAULT_SPOTLIGHT_MODEL, DEFAULT_SPOTLIGHT_URL, type SpotlightThinking } from "./types";
+import { DEFAULT_SPOTLIGHT_MODEL, type SpotlightThinking } from "./types";
 
 /** How long a warm-up request may take. */
 const WARM_TIMEOUT_MS = 120_000;

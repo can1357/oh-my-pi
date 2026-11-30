@@ -69,6 +69,16 @@ The manager refreshes tools, resources or prompts on the corresponding list-chan
 
 `/mcp reload` runs `disconnectAll()`, clears prompt commands, rediscovers and rebinds tools. A working-directory change calls `setCwd()`, which re-points project config discovery, re-sends roots on every link and reconnects, since a stdio server's identity includes its working directory.
 
+### Mounting servers at runtime
+
+Agents mount servers from the embedded shell with `o2ctl mcp` ([bash-tool-runtime](bash-tool-runtime.md#o2ctl-mcp)), which calls `mountServer(name, config)` on the session's manager. Mounts are ephemeral: they live in memory on the shared `MCPManager`, are never written to config, and are visible to every session using that manager, subagents included.
+
+- The connect is awaited directly, outside the `mcp.startupTimeoutMs` window and with no background retry. A connect or `tools/list` failure, or an abort, leaves nothing mounted and no host lease.
+- A remote server that refuses for want of OAuth (with no `Authorization` header of its own) is authorized in an interactive session: the login page opens in a Tern browser block beside omp's pane, else in the system browser (URL also copied to the clipboard), the call waits for the login, and the mount is retried. The credential lands in the profile's url-keyed row (`reauthorizeMcpServer` with a session-owned definition), so no config file is written; `/mcp reauth <name>` works on mounts the same way. Elsewhere, or after a refused `--token`, the failure names `--token`/`--header` and `/mcp add`.
+- A mount may not take the name of a configured server; `--replace` replaces only another mount. `mountServer(name, undefined)` instead activates a configured but inactive server for this process; it never loads project servers while `mcp.enableProjectConfig` is off.
+- `/mcp reload` and plugin reloads reconnect mounts after rediscovery. When config now defines the same name, the config entry wins and the mount is dropped with a warning. Project-config reconciliation, browser filtering, built-in transforms, and `disabledServers` never disconnect a mount.
+- A mount lasts until it is unmounted or the manager is disposed: `/new`, `/resume`, forks, and branches keep it (a fresh conversation's prompt advertises it). `/mcp list` shows mounts in their own section.
+
 ## Host side
 
 ### Units and eras
