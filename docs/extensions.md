@@ -147,6 +147,10 @@ labeling action. `getAllTools()` returns tool schemas and source metadata, while
 
 `getServiceTiers()` returns a detached snapshot of the session's live per-family tier map. `setServiceTier(family, tier)` changes one family for subsequent requests; pass `undefined` to clear that session override. OpenAI accepts `auto`, `default`, `flex`, `scale`, `priority`, or `ultrafast`; Anthropic accepts `priority`; Google accepts `flex` or `priority`. Changes made while a response is streaming do not alter that in-flight request.
 
+### Commands
+
+`registerCommand(name, options)` adds `/name`, which runs `options.handler(args, ctx)` locally instead of prompting the model. Set `excludeFromHistory: true` when the arguments can carry a secret: invocations then stay out of prompt history (Up-arrow recall and `history.db`), as `/login <code>` does.
+
 ### Keyboard shortcuts
 
 Register shortcuts in the extension factory; omp binds them before `session_start`, so a later registration applies on the next start.

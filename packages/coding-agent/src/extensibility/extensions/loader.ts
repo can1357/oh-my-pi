@@ -271,6 +271,7 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 		options: {
 			description?: string;
 			getArgumentCompletions?: RegisteredCommand["getArgumentCompletions"];
+			excludeFromHistory?: RegisteredCommand["excludeFromHistory"];
 			handler: RegisteredCommand["handler"];
 		},
 	): void {

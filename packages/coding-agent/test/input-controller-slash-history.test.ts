@@ -3,6 +3,7 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import { cfgBareExitOnEmptySession, cfgBareSlashCommands } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import {
 	isQueuedMessageList,
 	queueShorthandMarks,
@@ -16,10 +17,14 @@ const ID_RUNNER = { getCommand: (name: string) => (name === "id" ? { name } : un
 // Drives the real editor submit handler through the builtin slash dispatch path.
 function makeCtx(isStreaming = false, messages: AgentMessage[] = [], session: object = {}) {
 	const onInput = vi.fn();
-	const sessionManager = { sessionId: "session-a", getSessionId: () => sessionManager.sessionId };
+	const sessionManager = {
+		sessionId: "session-a",
+		getSessionId: () => sessionManager.sessionId,
+		getLeafId: () => null,
+	};
 	const t = createInputContext({
 		ctx: { sessionManager, onInputCallback: onInput, handleMCPCommand: vi.fn(async () => {}) },
-		session: { isStreaming, messages, prompt: vi.fn(async () => false), ...session },
+		session: { isStreaming, messages, prompt: vi.fn(async (_text: string, _options?: unknown) => false), ...session },
 	});
 	// A pending submission is recorded as local until its canonical user `message_start` lands.
 	t.fn.startPendingSubmission.mockImplementation(input => {
@@ -31,7 +36,7 @@ function makeCtx(isStreaming = false, messages: AgentMessage[] = [], session: ob
 	t.ctx.handleQueueCommand = message => controller.handleQueueCommand(message);
 	const submit = (text: string) => t.editor.onSubmit?.(text);
 	const texts = () => onInput.mock.calls.map(call => call[0].text);
-	return { ...t, onInput, sessionManager, submit, texts };
+	return { ...t, controller, onInput, sessionManager, submit, texts };
 }
 
 describe("input controller — slash command history (#3148)", () => {
@@ -57,6 +62,37 @@ describe("input controller — slash command history (#3148)", () => {
 		expect(t.onInput).not.toHaveBeenCalled();
 		expect(t.editor.pendingImages).toEqual([]);
 		expect(t.editor.pendingImageLinks).toEqual([]);
+	});
+
+	it.each([
+		["Enter while idle", "enter", {}],
+		["Enter while streaming", "enter", { isStreaming: true }],
+		["Enter during compaction", "enter", { isCompacting: true }],
+		["Ctrl+Enter while idle", "followUp", {}],
+		["Ctrl+Enter while streaming", "followUp", { isStreaming: true }],
+		["Ctrl+Enter during compaction", "followUp", { isCompacting: true }],
+	] as const)("keeps an excludeFromHistory extension command out of history (%s)", async (_case, key, state) => {
+		const runner = {
+			getCommand: (name: string) => (name === "vault" ? { name, excludeFromHistory: true } : undefined),
+			hasHandlers: () => false,
+		};
+		const t = makeCtx(false, [], { ...state, extensionRunner: runner });
+		const helpers = new UiHelpers(t.ctx);
+		t.ctx.queueCompactionMessage = (text, mode, images, options) =>
+			helpers.queueCompactionMessage(text, mode, images, options);
+		const command = "/vault api-key s3cret-value";
+		if (key === "enter") await t.submit(command);
+		else {
+			t.editor.setText(command);
+			await t.controller.handleFollowUp();
+		}
+
+		const dispatched = [
+			...t.session.prompt.mock.calls.map(call => call[0]),
+			...t.ctx.compactionQueuedMessages.map(message => message.text),
+		];
+		expect(dispatched).toEqual([command]);
+		expect(t.addToHistory).not.toHaveBeenCalled();
 	});
 
 	// #13925: queue shorthand must not write to a guest's local session/history.

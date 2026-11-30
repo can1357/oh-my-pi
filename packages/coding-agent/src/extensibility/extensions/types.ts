@@ -1838,6 +1838,11 @@ export interface RegisteredCommand {
 	extensionPath: string;
 	description?: string;
 	getArgumentCompletions?: (argumentPrefix: string) => AutocompleteItem[] | null;
+	/**
+	 * Keep every invocation out of prompt history (Up-arrow recall and `history.db`), as omp does for
+	 * `/login <code>`. Set it when the arguments can carry a secret.
+	 */
+	excludeFromHistory?: boolean;
 	handler: (args: string, ctx: ExtensionCommandContext) => Promise<void>;
 }
 
@@ -2106,6 +2111,7 @@ export interface ExtensionAPI {
 		options: {
 			description?: string;
 			getArgumentCompletions?: RegisteredCommand["getArgumentCompletions"];
+			excludeFromHistory?: RegisteredCommand["excludeFromHistory"];
 			handler: RegisteredCommand["handler"];
 		},
 	): void;
