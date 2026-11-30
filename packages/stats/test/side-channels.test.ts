@@ -2,60 +2,35 @@ import { describe, expect, it } from "bun:test";
 import { getOverviewStats } from "@oh-my-pi/omp-stats/aggregator";
 import { initDb, insertMessageStats } from "@oh-my-pi/omp-stats/db";
 import { refreshRollups } from "@oh-my-pi/omp-stats/rollup";
-import type { AgentType, DashboardStats, MessageStats, UsageAttributionTotals } from "@oh-my-pi/omp-stats/types";
+import type { AgentType, MessageStats, UsageAttributionTotals } from "@oh-my-pi/omp-stats/types";
+import { message, USAGE } from "./helpers/ustats2";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
 installStatsTestIsolation("@pi-stats-side-channels-");
 
 /** One stored model call: an assistant turn without `purpose`, a `model_usage` row with one. */
-function call(
-	entryId: string,
-	agentType: AgentType,
-	tokens: number,
-	purpose?: string,
-	api = "anthropic-messages",
-): MessageStats {
-	return {
+const call = (entryId: string, agentType: AgentType, tokens: number, purpose?: string, native = false): MessageStats =>
+	message(entryId, {
 		sessionFile: `/tmp/${agentType}.jsonl`,
-		entryId,
-		folder: "/tmp/project",
-		model: api === "typesafe" ? "jev-latest" : "claude-sonnet-4.5",
-		provider: api === "typesafe" ? "typesafe" : "anthropic",
-		api,
+		...(native ? { model: "jev-latest", provider: "typesafe", api: "typesafe" } : {}),
 		timestamp: Date.now(),
-		duration: 1000,
-		ttft: 100,
-		stopReason: "stop",
-		errorMessage: null,
-		usage: {
-			input: tokens,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: tokens,
-			cost: { input: 0.01, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.01 },
-		},
+		usage: { ...USAGE, input: tokens, output: 0, cacheRead: 0, totalTokens: tokens },
 		agentType,
 		purpose,
-	};
-}
+	});
 
-function requestsAndTokens(stat: UsageAttributionTotals): [requests: number, tokens: number] {
-	return [
-		stat.totalRequests,
-		stat.totalInputTokens + stat.totalOutputTokens + stat.totalCacheReadTokens + stat.totalCacheWriteTokens,
-	];
-}
+const totals = (s: UsageAttributionTotals) => [
+	s.totalRequests,
+	s.totalInputTokens + s.totalOutputTokens + s.totalCacheReadTokens + s.totalCacheWriteTokens,
+];
 
 /** `[requests, tokens]` per agent type and per `category/served-by` group, order-independent. */
-function attribution({ byAgentType, bySideChannel }: Pick<DashboardStats, "byAgentType" | "bySideChannel">) {
+async function attribution() {
+	const { byAgentType, bySideChannel } = await getOverviewStats("all");
 	return {
-		agents: Object.fromEntries(byAgentType.map(stat => [stat.agentType, requestsAndTokens(stat)])),
+		agents: Object.fromEntries(byAgentType.map(s => [s.agentType, totals(s)])),
 		sideChannels: Object.fromEntries(
-			bySideChannel.map(stat => [
-				`${stat.category}/${stat.decision ? "decision" : "model"}`,
-				requestsAndTokens(stat),
-			]),
+			bySideChannel.map(s => [`${s.category}/${s.decision ? "decision" : "model"}`, totals(s)]),
 		),
 	};
 }
@@ -72,7 +47,7 @@ describe("usage attribution of side channels", () => {
 			call("title", "main", 10, "title"),
 			call("title-drift", "subagent", 5, "title-drift"),
 			// The same category on a native judgment api and on a language model.
-			call("judge-decision", "main", 7, "judge", "typesafe"),
+			call("judge-decision", "main", 7, "judge", true),
 			call("judge-model", "main", 3, "judge"),
 			call("unlisted", "main", 2, "my-extension"),
 			call("suffixed", "main", 9, "cache-warm:extension-override"),
@@ -89,8 +64,8 @@ describe("usage attribution of side channels", () => {
 		};
 
 		// Fresh rows are read raw from their dirty hour, then from the rollup once it is refreshed.
-		expect(attribution(await getOverviewStats("all"))).toEqual(expected);
+		expect(await attribution()).toEqual(expected);
 		await refreshRollups();
-		expect(attribution(await getOverviewStats("all"))).toEqual(expected);
+		expect(await attribution()).toEqual(expected);
 	});
 });

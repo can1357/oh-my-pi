@@ -1,20 +1,12 @@
 /**
- * Startup changelog contracts:
- *
- * - First-run/untrusted marker states persist the current version without
- *   replaying historical markdown.
- * - Returning users only see a bounded startup slice (latest unseen releases,
- *   capped by source bytes), while explicit full changelog rendering remains
- *   unbounded.
- * - The last-seen marker is a plain file in the agent dir.
+ * Startup changelog: first-run/untrusted markers persist the current version without replaying
+ * history; returning users see a bounded slice (latest unseen releases, byte-capped); explicit
+ * full rendering stays unbounded; the last-seen marker is a plain file in the agent dir.
  */
-
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { Buffer } from "node:buffer";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
-import { removeWithRetries, VERSION } from "@oh-my-pi/pi-utils";
+import { cfgStartupChangelogMode } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { TempDir, VERSION } from "@oh-my-pi/pi-utils";
 import { lookup } from "../../src/config/registry";
 import { Settings } from "../../src/config/settings";
 import {
@@ -29,186 +21,129 @@ import {
 	readLastChangelogVersion,
 	renderChangelogEntries,
 	resolveStartupChangelogForDisplay,
-	selectChangelogEntries,
 	STARTUP_CHANGELOG_FULL_HINT,
 	STARTUP_CHANGELOG_MAX_BYTES,
+	selectChangelogEntries,
 	selectStartupChangelog,
 	writeLastChangelogVersion,
 } from "../../src/utils/changelog";
 
-import { cfgStartupChangelogMode } from "@oh-my-pi/pi-coding-agent/modes/settings";
-
 const CURRENT_VERSION = "2.0.0";
-function release(major: number, minor: number, patch: number, body: string): ChangelogEntry {
-	const heading = `## [${major}.${minor}.${patch}] - 2026-07-11`;
-	const content = `${heading}\n\n${body.trimEnd()}`;
-	return { major, minor, patch, content };
+
+function release(version: string, body: string): ChangelogEntry {
+	const [major, minor, patch] = version.split(".").map(Number);
+	return { major: major!, minor: minor!, patch: patch!, content: `## [${version}] - 2026-07-11\n\n${body.trimEnd()}` };
+}
+const added = (version: string, text: string) => release(version, `### Added\n\n- ${text}`);
+const firstHeading = (markdown: string | undefined) => markdown?.match(/## \[(\d+\.\d+\.\d+)\]/)?.[1];
+
+const dirs: TempDir[] = [];
+afterEach(async () => {
+	for (const dir of dirs.splice(0)) await dir.remove();
+});
+function agentDir(): string {
+	const dir = TempDir.createSync("@omp-changelog-marker-");
+	dirs.push(dir);
+	return dir.path();
 }
 
 describe("startup changelog mode settings", () => {
-	test("keeps the legacy key out of the public schema while migrating raw config", async () => {
+	test.each([
+		["collapseChangelog: true\n", "summary"],
+		["collapseChangelog: false\n", "expanded"],
+		// An explicit new mode wins over the legacy key.
+		["collapseChangelog: false\nstartup:\n  changelogMode: hidden\n", "hidden"],
+	] as const)("migrates the legacy raw key out of the public schema: %p → %p", async (config, mode) => {
 		expect(lookup("collapseChangelog")).toBeUndefined();
-
-		await withTempAgentDir(async agentDir => {
-			const configPath = path.join(agentDir, "config.yml");
-			for (const [legacyValue, expectedMode] of [
-				[true, "summary"],
-				[false, "expanded"],
-			] as const) {
-				await Bun.write(configPath, `collapseChangelog: ${legacyValue}\n`);
-				const settings = await Settings.loadReadOnly({ cwd: agentDir, agentDir });
-				expect(cfgStartupChangelogMode.get(settings)).toBe(expectedMode);
-			}
-		});
-	});
-
-	test("lets an explicit new mode win over the legacy raw config key", async () => {
-		await withTempAgentDir(async agentDir => {
-			await Bun.write(
-				path.join(agentDir, "config.yml"),
-				"collapseChangelog: false\nstartup:\n  changelogMode: hidden\n",
-			);
-			const settings = await Settings.loadReadOnly({ cwd: agentDir, agentDir });
-			expect(cfgStartupChangelogMode.get(settings)).toBe("hidden");
-		});
+		const dir = agentDir();
+		await Bun.write(`${dir}/config.yml`, config);
+		const settings = await Settings.loadReadOnly({ cwd: dir, agentDir: dir });
+		expect(cfgStartupChangelogMode.get(settings)).toBe(mode);
 	});
 });
+
 describe("parseChangelogView", () => {
-	const entries = [release(1, 0, 3, "c"), release(1, 0, 2, "b"), release(1, 0, 1, "a")];
-
-	test("maps bare, full, and last counts", () => {
-		expect(parseChangelogView("")).toEqual({ kind: "recent", count: RECENT_CHANGELOG_ENTRY_LIMIT });
-		expect(parseChangelogView("full")).toEqual({ kind: "full" });
-		expect(parseChangelogView("last")).toEqual({ kind: "last", count: DEFAULT_LAST_CHANGELOG_COUNT });
-		expect(parseChangelogView("LAST 2")).toEqual({ kind: "last", count: 2 });
-	});
-
-	test("rejects unknown args and a zero count with one usage string", () => {
-		expect(parseChangelogView("yesterday")).toEqual({ error: CHANGELOG_COMMAND_USAGE });
-		expect(parseChangelogView("last 0")).toEqual({
-			error: `${CHANGELOG_COMMAND_USAGE} (N must be a positive integer)`,
-		});
+	test.each([
+		["", { kind: "recent", count: RECENT_CHANGELOG_ENTRY_LIMIT }],
+		["full", { kind: "full" }],
+		["last", { kind: "last", count: DEFAULT_LAST_CHANGELOG_COUNT }],
+		["LAST 2", { kind: "last", count: 2 }],
+		["yesterday", { error: CHANGELOG_COMMAND_USAGE }],
+		["last 0", { error: `${CHANGELOG_COMMAND_USAGE} (N must be a positive integer)` }],
+	] as const)("maps %p", (args, view) => {
+		expect(parseChangelogView(args)).toEqual(view);
 	});
 
 	test("slices last N and leaves an oversized count to the caller title", () => {
-		const last = parseChangelogView("last 2");
-		if ("error" in last) throw new Error(last.error);
-		expect(selectChangelogEntries(entries, last).map(entry => entry.patch)).toEqual([3, 2]);
-		const oversized = parseChangelogView("last 999999");
-		if ("error" in oversized) throw new Error(oversized.error);
-		expect(selectChangelogEntries(entries, oversized)).toHaveLength(entries.length);
+		const entries = [release("1.0.3", "c"), release("1.0.2", "b"), release("1.0.1", "a")];
+		const select = (args: string) => {
+			const view = parseChangelogView(args);
+			if ("error" in view) throw new Error(view.error);
+			return selectChangelogEntries(entries, view).map(entry => entry.patch);
+		};
+		expect(select("last 2")).toEqual([3, 2]);
+		expect(select("last 999999")).toEqual([3, 2, 1]);
 	});
 });
 
-async function withTempAgentDir<T>(callback: (agentDir: string) => Promise<T>): Promise<T> {
-	const agentDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-changelog-marker-"));
-	try {
-		const result = await callback(agentDir);
-		return result;
-	} finally {
-		await removeWithRetries(agentDir);
-	}
-}
-
 describe("selectStartupChangelog", () => {
-	const currentVersion = CURRENT_VERSION;
-	const history = [
-		release(2, 0, 0, "### Added\n\n- Current release."),
-		release(1, 9, 0, "### Added\n\n- Previous release."),
-		release(1, 8, 0, "### Added\n\n- Older release."),
-	];
+	const history = [added("2.0.0", "Current."), added("1.9.0", "Previous."), added("1.8.0", "Older.")];
 
-	test("treats missing, empty, malformed, and unreadable-equivalent markers as first run", () => {
-		const invalidMarkers: Array<{ name: string; value: string | undefined }> = [
-			{ name: "missing or unreadable marker", value: undefined },
-			{ name: "empty marker", value: "" },
-			{ name: "malformed marker", value: "not-a-semver" },
-			{ name: "incomplete marker", value: "1.9" },
-			{ name: "whitespace-padded marker", value: " 1.9.0 " },
-		];
-
-		for (const marker of invalidMarkers) {
-			const selection = selectStartupChangelog(history, marker.value, currentVersion);
-			expect(selection.markdown).toBeUndefined();
-			expect(selection.persistCurrentVersion).toBe(true);
-			expect(selection.truncated).toBe(false);
-			expect(selection.selectedEntries).toBe(0);
-		}
-	});
-
-	test("does not render or rewrite when the marker already matches the current version", () => {
-		const selection = selectStartupChangelog(history, currentVersion, currentVersion);
-
-		expect(selection.markdown).toBeUndefined();
-		expect(selection.persistCurrentVersion).toBe(false);
-		expect(selection.truncated).toBe(false);
-		expect(selection.selectedEntries).toBe(0);
+	test.each([
+		// Missing, empty, malformed or unreadable-equivalent markers are a first run.
+		[undefined, true],
+		["", true],
+		["not-a-semver", true],
+		["1.9", true],
+		[" 1.9.0 ", true],
+		// Already at the current version: nothing to render or rewrite.
+		[CURRENT_VERSION, false],
+	])("renders nothing for marker %p (persists the version: %p)", (marker, persist) => {
+		const selection = selectStartupChangelog(history, marker, CURRENT_VERSION);
+		expect(selection).toMatchObject({
+			markdown: undefined,
+			persistCurrentVersion: persist,
+			truncated: false,
+			selectedEntries: 0,
+		});
 	});
 
 	test("selects at most the three newest unseen releases for an older marker", () => {
-		const selection = selectStartupChangelog(
-			[
-				release(1, 0, 5, "### Added\n\n- Unseen five."),
-				release(1, 0, 4, "### Added\n\n- Unseen four."),
-				release(1, 0, 3, "### Added\n\n- Unseen three."),
-				release(1, 0, 2, "### Added\n\n- Unseen two."),
-				release(1, 0, 1, "### Added\n\n- Unseen one."),
-				release(1, 0, 0, "### Added\n\n- Already seen."),
-			],
-			"1.0.0",
-			"1.0.5",
-		);
-
-		expect(selection.persistCurrentVersion).toBe(true);
-		expect(selection.truncated).toBe(false);
-		expect(selection.selectedEntries).toBe(RECENT_CHANGELOG_ENTRY_LIMIT);
-		expect(selection.totalUnseenEntries).toBe(5);
-		expect(selection.latestVersion).toBe("1.0.5");
-		expect(selection.changeCount).toBe(3);
-		expect(selection.categoryCounts).toEqual({ Added: 3 });
-		expect(selection.markdown?.match(/## \[(\d+\.\d+\.\d+)\]/)?.[1]).toBe("1.0.5");
-		expect(selection.markdown).toContain("## [1.0.5]");
-		expect(selection.markdown).toContain("## [1.0.4]");
-		expect(selection.markdown).toContain("## [1.0.3]");
-		expect(selection.markdown).not.toContain("## [1.0.2]");
-		expect(selection.markdown).not.toContain("## [1.0.1]");
-		expect(selection.markdown).not.toContain("## [1.0.0]");
+		const unseen = [5, 4, 3, 2, 1].map(patch => added(`1.0.${patch}`, `Unseen ${patch}.`));
+		const selection = selectStartupChangelog([...unseen, added("1.0.0", "Already seen.")], "1.0.0", "1.0.5");
+		expect(selection).toMatchObject({
+			persistCurrentVersion: true,
+			truncated: false,
+			selectedEntries: RECENT_CHANGELOG_ENTRY_LIMIT,
+			totalUnseenEntries: 5,
+			latestVersion: "1.0.5",
+			changeCount: 3,
+			categoryCounts: { Added: 3 },
+		});
+		expect(firstHeading(selection.markdown)).toBe("1.0.5");
+		for (const shown of ["1.0.4", "1.0.3"]) expect(selection.markdown).toContain(`## [${shown}]`);
+		for (const hidden of ["1.0.2", "1.0.1", "1.0.0"]) expect(selection.markdown).not.toContain(`## [${hidden}]`);
 	});
 
-	test("caps one oversized startup release and appends the full-changelog hint", () => {
-		const selection = selectStartupChangelog(
-			[release(2, 0, 0, `### Added\n\n- ${"x".repeat(STARTUP_CHANGELOG_MAX_BYTES * 2)}\nTAIL-ONE-RELEASE`)],
-			"1.0.0",
-			"2.0.0",
-		);
-
-		expect(selection.persistCurrentVersion).toBe(true);
-		expect(selection.selectedEntries).toBe(1);
-		expect(selection.truncated).toBe(true);
-		expect(selection.markdown).toContain(STARTUP_CHANGELOG_FULL_HINT);
-		expect(selection.markdown).not.toContain("TAIL-ONE-RELEASE");
-		expect(Buffer.byteLength(selection.markdown ?? "")).toBeLessThanOrEqual(STARTUP_CHANGELOG_MAX_BYTES);
-	});
-
-	test("caps aggregate startup releases that exceed the byte budget and appends the full-changelog hint", () => {
-		const halfBudgetBody = "x".repeat(Math.ceil(STARTUP_CHANGELOG_MAX_BYTES / 2));
-		const selection = selectStartupChangelog(
+	const half = "x".repeat(Math.ceil(STARTUP_CHANGELOG_MAX_BYTES / 2));
+	test.each([
+		["one oversized release", [added("1.0.4", `${"x".repeat(STARTUP_CHANGELOG_MAX_BYTES * 2)}\nTAIL`)], 1],
+		[
+			"aggregate releases past the byte budget",
 			[
-				release(1, 0, 4, `### Added\n\n- Four ${halfBudgetBody}\nTAIL-FOUR`),
-				release(1, 0, 3, `### Added\n\n- Three ${halfBudgetBody}\nTAIL-THREE`),
-				release(1, 0, 2, `### Added\n\n- Two ${halfBudgetBody}\nTAIL-TWO`),
-				release(1, 0, 1, "### Added\n\n- Already seen."),
+				added("1.0.4", `Four ${half}`),
+				added("1.0.3", `Three ${half}\nTAIL`),
+				added("1.0.2", `Two ${half}`),
+				added("1.0.1", "Seen."),
 			],
-			"1.0.1",
-			"1.0.4",
-		);
-
-		expect(selection.persistCurrentVersion).toBe(true);
-		expect(selection.selectedEntries).toBe(RECENT_CHANGELOG_ENTRY_LIMIT);
-		expect(selection.truncated).toBe(true);
-		expect(selection.markdown?.match(/## \[(\d+\.\d+\.\d+)\]/)?.[1]).toBe("1.0.4");
+			RECENT_CHANGELOG_ENTRY_LIMIT,
+		],
+	])("caps %s and appends the full-changelog hint", (_name, entries, selected) => {
+		const selection = selectStartupChangelog(entries, "1.0.1", "1.0.4");
+		expect(selection).toMatchObject({ persistCurrentVersion: true, selectedEntries: selected, truncated: true });
+		expect(firstHeading(selection.markdown)).toBe("1.0.4");
 		expect(selection.markdown).toContain(STARTUP_CHANGELOG_FULL_HINT);
-		expect(selection.markdown).not.toContain("TAIL-THREE");
+		expect(selection.markdown).not.toContain("TAIL");
 		expect(Buffer.byteLength(selection.markdown ?? "")).toBeLessThanOrEqual(STARTUP_CHANGELOG_MAX_BYTES);
 	});
 });
@@ -217,71 +152,53 @@ describe("formatStartupChangelogSummary", () => {
 	test("summarizes selected releases and points to omitted history", () => {
 		const selection = selectStartupChangelog(
 			[
-				release(2, 0, 0, "### Added\n\n- First addition.\n- Second addition.\n\n### Fixed\n\n- A fix."),
-				release(1, 9, 0, "### Changed\n\n- A behavior change."),
-				release(1, 8, 0, "### Security\n\n- A security improvement."),
-				release(1, 7, 0, "### Fixed\n\n- An earlier fix."),
-				release(1, 6, 0, "### Added\n\n- Already seen."),
+				release("2.0.0", "### Added\n\n- First addition.\n- Second addition.\n\n### Fixed\n\n- A fix."),
+				release("1.9.0", "### Changed\n\n- A behavior change."),
+				release("1.8.0", "### Security\n\n- A security improvement."),
+				release("1.7.0", "### Fixed\n\n- An earlier fix."),
+				added("1.6.0", "Already seen."),
 			],
 			"1.6.0",
 			"2.0.0",
 		);
-
 		expect(formatStartupChangelogSummary(selection)).toBe(
-			[
-				"Updated to v2.0.0 · 5 changes across 3 releases",
-				"2 added · 1 changed · 1 fixed · 1 security · +1 earlier release · Use /changelog full for history.",
-			].join("\n"),
+			"Updated to v2.0.0 · 5 changes across 3 releases\n2 added · 1 changed · 1 fixed · 1 security · +1 earlier release · Use /changelog full for history.",
 		);
 	});
 
 	test("uses the recent-details hint when every unseen release is represented", () => {
 		const selection = selectStartupChangelog(
-			[release(2, 0, 0, "### Breaking Changes\n\n- Removed the old wire format.")],
+			[release("2.0.0", "### Breaking Changes\n\n- Removed the old wire format.")],
 			"1.0.0",
 			"2.0.0",
 		);
-
 		expect(formatStartupChangelogSummary(selection)).toBe(
-			["Updated to v2.0.0 · 1 change in 1 release", "1 breaking change · Use /changelog for details."].join("\n"),
+			"Updated to v2.0.0 · 1 change in 1 release\n1 breaking change · Use /changelog for details.",
 		);
 	});
 });
 
 describe("parseChangelog", () => {
 	test("reads current source release data and filters versions newer than the previous release", async () => {
-		const entries = await parseChangelog(undefined);
-		const latest = entries[0];
-		const previous = entries[1];
-
-		// A release with no user-facing coding-agent changes gets no changelog
-		// section (scripts/release.ts skips empty [Unreleased]), so the newest
-		// section may lag VERSION — but it must never be ahead of it.
-		expect(latest).toBeDefined();
-		const latestVersion = `${latest?.major}.${latest?.minor}.${latest?.patch}`;
-		expect(latest?.content).toContain(`## [${latestVersion}]`);
+		const [latest, previous] = await parseChangelog(undefined);
+		// A release without user-facing changes gets no section, so the newest may lag VERSION but never lead it.
+		const version = (entry: ChangelogEntry) => `${entry.major}.${entry.minor}.${entry.patch}`;
+		expect(latest!.content).toContain(`## [${version(latest!)}]`);
+		const entries = [latest!, previous!];
 		expect(getNewEntries(entries, VERSION)).toEqual([]);
-		expect(previous).toBeDefined();
-
-		const previousVersion = `${previous?.major}.${previous?.minor}.${previous?.patch}`;
-		expect(getNewEntries(entries, previousVersion)).toEqual([latest]);
+		expect(getNewEntries(entries, version(previous!))).toEqual([latest!]);
 	});
 });
 
 describe("renderChangelogEntries", () => {
 	test("renders complete history when no maxBytes cap is passed", () => {
-		const largeBody = "y".repeat(STARTUP_CHANGELOG_MAX_BYTES);
-		const rendered = renderChangelogEntries([
-			release(3, 0, 0, `### Added\n\n- Third ${largeBody}\nEND-THIRD`),
-			release(2, 0, 0, `### Added\n\n- Second ${largeBody}\nEND-SECOND`),
-			release(1, 0, 0, `### Added\n\n- First ${largeBody}\nEND-FIRST`),
-		]);
-
-		expect(rendered.markdown.match(/## \[(\d+\.\d+\.\d+)\]/)?.[1]).toBe("3.0.0");
+		const large = "y".repeat(STARTUP_CHANGELOG_MAX_BYTES);
+		const rendered = renderChangelogEntries(
+			["3.0.0", "2.0.0", "1.0.0"].map(version => added(version, `${large}\nEND-${version}`)),
+		);
+		expect(firstHeading(rendered.markdown)).toBe("3.0.0");
 		expect(rendered.truncated).toBe(false);
-		expect(rendered.markdown).toContain("END-FIRST");
-		expect(rendered.markdown).toContain("END-SECOND");
-		expect(rendered.markdown).toContain("END-THIRD");
+		for (const version of ["3.0.0", "2.0.0", "1.0.0"]) expect(rendered.markdown).toContain(`END-${version}`);
 		expect(rendered.markdown).not.toContain(STARTUP_CHANGELOG_FULL_HINT);
 		expect(Buffer.byteLength(rendered.markdown)).toBeGreaterThan(STARTUP_CHANGELOG_MAX_BYTES);
 	});
@@ -289,60 +206,44 @@ describe("renderChangelogEntries", () => {
 
 describe("last changelog marker", () => {
 	test("reads a missing marker as undefined and writes the current version in the supplied agent dir", async () => {
-		await withTempAgentDir(async agentDir => {
-			expect(await readLastChangelogVersion(agentDir)).toBeUndefined();
-
-			await writeLastChangelogVersion(CURRENT_VERSION, agentDir);
-
-			expect(await readLastChangelogVersion(agentDir)).toBe(CURRENT_VERSION);
-			expect(await Bun.file(path.join(agentDir, "last-changelog-version")).text()).toBe(CURRENT_VERSION);
-		});
+		const dir = agentDir();
+		expect(await readLastChangelogVersion(dir)).toBeUndefined();
+		await writeLastChangelogVersion(CURRENT_VERSION, dir);
+		expect(await readLastChangelogVersion(dir)).toBe(CURRENT_VERSION);
+		expect(await Bun.file(`${dir}/last-changelog-version`).text()).toBe(CURRENT_VERSION);
 	});
 
-	test("hidden mode suppresses display and advances the marker only for upgrades", async () => {
-		await withTempAgentDir(async agentDir => {
-			await writeLastChangelogVersion("1.0.0", agentDir);
-
-			const upgradeDisplay = await resolveStartupChangelogForDisplay({
-				mode: "hidden",
-				currentVersion: CURRENT_VERSION,
-				lastVersion: "1.0.0",
-				agentDir,
-			});
-
-			expect(upgradeDisplay).toBeUndefined();
-			expect(await readLastChangelogVersion(agentDir)).toBe(CURRENT_VERSION);
-
-			await writeLastChangelogVersion("3.0.0", agentDir);
-			const downgradeDisplay = await resolveStartupChangelogForDisplay({
-				mode: "hidden",
-				currentVersion: CURRENT_VERSION,
-				lastVersion: "3.0.0",
-				agentDir,
-			});
-
-			expect(downgradeDisplay).toBeUndefined();
-			expect(await readLastChangelogVersion(agentDir)).toBe("3.0.0");
+	test.each([
+		["1.0.0", CURRENT_VERSION],
+		["3.0.0", "3.0.0"],
+	])("hidden mode suppresses display and advances marker %p only for upgrades", async (lastVersion, after) => {
+		const dir = agentDir();
+		await writeLastChangelogVersion(lastVersion, dir);
+		const display = await resolveStartupChangelogForDisplay({
+			mode: "hidden",
+			currentVersion: CURRENT_VERSION,
+			lastVersion,
+			agentDir: dir,
 		});
+		expect(display).toBeUndefined();
+		expect(await readLastChangelogVersion(dir)).toBe(after);
 	});
 
 	test("summary mode keeps the last unseen release of a changelog that ends in a newline", async () => {
-		await withTempAgentDir(async agentDir => {
-			const changelogPath = path.join(agentDir, "CHANGELOG.md");
-			const history = [release(2, 0, 0, "### Added\n\n- Newest."), release(1, 5, 0, "### Fixed\n\n- Last section.")];
-			await Bun.write(changelogPath, `# Changelog\n\n${history.map(entry => entry.content).join("\n\n")}\n`);
+		const dir = agentDir();
+		const changelogPath = `${dir}/CHANGELOG.md`;
+		const history = [added("2.0.0", "Newest."), release("1.5.0", "### Fixed\n\n- Last section.")];
+		await Bun.write(changelogPath, `# Changelog\n\n${history.map(entry => entry.content).join("\n\n")}\n`);
 
-			const selection = await resolveStartupChangelogForDisplay({
-				mode: "summary",
-				currentVersion: CURRENT_VERSION,
-				lastVersion: "1.0.0",
-				changelogPath,
-				agentDir,
-			});
-
-			expect(selection?.totalUnseenEntries).toBe(2);
-			expect(selection?.markdown).toContain("## [1.5.0]");
-			expect(selection?.markdown).toContain("- Last section.");
+		const selection = await resolveStartupChangelogForDisplay({
+			mode: "summary",
+			currentVersion: CURRENT_VERSION,
+			lastVersion: "1.0.0",
+			changelogPath,
+			agentDir: dir,
 		});
+		expect(selection?.totalUnseenEntries).toBe(2);
+		expect(selection?.markdown).toContain("## [1.5.0]");
+		expect(selection?.markdown).toContain("- Last section.");
 	});
 });

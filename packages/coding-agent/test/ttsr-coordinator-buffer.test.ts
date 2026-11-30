@@ -1,4 +1,4 @@
-import { describe, expect, it, type Mock, vi } from "bun:test";
+import { afterEach, describe, expect, it, type Mock, setSystemTime, vi } from "bun:test";
 import type { AfterToolCallContext, Agent, AgentEvent, AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, AssistantMessageEvent, ToolCall } from "@oh-my-pi/pi-ai";
 import type { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -7,6 +7,7 @@ import { TtsrManager } from "@oh-my-pi/pi-coding-agent/export/ttsr";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
 import { TtsrCoordinator, type TtsrCoordinatorHost } from "@oh-my-pi/pi-coding-agent/session/ttsr-coordinator";
 import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import type { TtsrTool } from "@oh-my-pi/pi-coding-agent/session/ttsr-outputs";
 
 const CONDITION = "FORBIDDEN";
 
@@ -39,12 +40,12 @@ interface CoordinatorHostBundle {
 	schedulePostPromptTask: Mock<(task: (signal: AbortSignal) => Promise<void>, options?: { delayMs?: number }) => void>;
 }
 
-function makeHost(): CoordinatorHostBundle {
+function makeHost(tools: readonly TtsrTool[] = []): CoordinatorHostBundle {
 	const emitSessionEvent = vi.fn(async (_event: AgentSessionEvent) => undefined);
 	const followUp = vi.fn((_message: AgentMessage) => undefined);
 	const hasQueuedMessages = vi.fn(() => true);
 	const appendMessage = vi.fn((_message: AgentMessage) => undefined);
-	const state = { messages: [] as AgentMessage[], tools: [] };
+	const state = { messages: [] as AgentMessage[], tools };
 	const replaceMessages = vi.fn((messages: AgentMessage[]) => {
 		state.messages = messages.slice();
 	});
@@ -133,8 +134,8 @@ function toolDelta(message: AgentMessage, delta: string): AgentEvent {
 	});
 }
 
-function coordinatorFor(scope: string) {
-	const { host, emitSessionEvent } = makeHost();
+function coordinatorFor(scope: string, tools: readonly TtsrTool[] = []) {
+	const { host, emitSessionEvent } = makeHost(tools);
 	const manager = new TtsrManager({
 		enabled: true,
 		contextMode: "discard",
@@ -409,6 +410,51 @@ describe("TTSR stream buffers", () => {
 
 		const result = coordinator.afterToolCall({ toolCall } as AfterToolCallContext);
 		expect(result?.additionalContext).toContain("Test reminder");
+	});
+});
+
+/**
+ * Every partial check of a tool call re-derives its whole arguments, so checking
+ * each streamed delta of a large edit wedged the event loop for minutes.
+ */
+describe("TTSR tool stream pacing", () => {
+	afterEach(() => setSystemTime());
+
+	it("re-inspects a streaming edit only after a completed line and the check interval", async () => {
+		const matcherPaths = vi.fn((_args: unknown) => ["src/a.ts"]);
+		const { coordinator } = coordinatorFor("tool:edit", [{ name: "edit", matcherPaths }]);
+		const block: ToolCall = { type: "toolCall", id: "call-1", name: "edit", arguments: {} };
+		const message = assistantMessage([block]);
+		let input = "";
+		const stream = async (delta: string) => {
+			input += delta;
+			block.arguments = { input };
+			await coordinator.checkMessageUpdate(toolDelta(message, delta));
+		};
+
+		setSystemTime(1_000);
+		coordinator.onAssistantMessageStart();
+		for (let line = 0; line < 200; line++) await stream(`const v${line} = ${line};\\n`);
+		expect(matcherPaths).toHaveBeenCalledTimes(1);
+
+		setSystemTime(1_250);
+		await stream("next");
+		expect(matcherPaths).toHaveBeenCalledTimes(2);
+	});
+
+	it("matches a condition split across deltas a paced check skipped", async () => {
+		const { coordinator, emitSessionEvent } = coordinatorFor("tool:bash");
+		const message = assistantMessage([{ type: "toolCall", id: "call-1", name: "bash", arguments: {} }]);
+
+		setSystemTime(1_000);
+		coordinator.onAssistantMessageStart();
+		await coordinator.checkMessageUpdate(toolDelta(message, '{"command":"echo FOR'));
+		await coordinator.checkMessageUpdate(toolDelta(message, "BIDDEN\\n"));
+		expect(emitSessionEvent).not.toHaveBeenCalled();
+
+		setSystemTime(1_250);
+		await coordinator.checkMessageUpdate(toolDelta(message, "ls"));
+		expect(emitSessionEvent).toHaveBeenCalledTimes(1);
 	});
 });
 

@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it, vi } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, it, mock, spyOn } from "bun:test";
 import type { AgentMessage, SyntheticToolResultDetails } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
@@ -19,6 +19,21 @@ import { createProviderErrorMessage } from "../../ai/src/providers/error-message
 import { streamFactoryDroidGemini } from "../../ai/src/providers/factory-droid/gemini";
 import { captureFetch, gemini as factoryGemini } from "../../ai/test/helpers/factory-droid";
 
+type Block = AssistantMessage["content"][number];
+
+function bundled(provider: string, id: string): Model {
+	const found = getBundledModel(provider, id);
+	if (!found) throw new Error(`Expected bundled model ${provider}/${id}`);
+	return found;
+}
+
+const model = bundled("anthropic", "claude-sonnet-4-5");
+const mini = bundled("openai", "gpt-4o-mini");
+const codex = bundled("openai-codex", "gpt-6.1-sol");
+const SONNET = `${model.provider}/${model.id}`;
+const MINI = `${mini.provider}/${mini.id}`;
+const CHAIN = { [SONNET]: [MINI] };
+
 const USAGE: Usage = {
 	input: 0,
 	output: 0,
@@ -28,54 +43,104 @@ const USAGE: Usage = {
 	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 };
 
-function makeMessage(content: AssistantMessage["content"], model: Model): AssistantMessage {
+const TEXT: Block = { type: "text", text: "Visible partial answer" };
+const THINK: Block = { type: "thinking", thinking: "Unshown reasoning" };
+const BLANK: Block = { type: "text", text: "   \n\n  " };
+const IMAGE: Block = { type: "image", data: "aW1hZ2U=", mimeType: "image/png" };
+const SERVER_TOOL: Block = {
+	type: "anthropicServerTool",
+	block: { type: "server_tool_use", id: "srv-1", name: "web_search", input: { query: "status" } },
+};
+const MCP = "mcp__databricks_production_execute_sql";
+const MALFORMED = { errorId: AIError.create(AIError.Flag.MalformedFunctionCall) };
+const REFUSAL: Partial<AssistantMessage> = { stopDetails: { type: "refusal" } };
+const QUOTA = "429 usage_limit_reached: You've reached your ChatGPT plan limit. Try again in ~9701 min.";
+
+function call(id = "call-1", name = "bash", resolved = false): Block {
+	const block: Block = { type: "toolCall", id, name, arguments: { command: "pwd" } };
+	if (resolved) (block as { [kCursorExecResolved]?: true })[kCursorExecResolved] = true;
+	return block;
+}
+
+function synthetic(toolCallId = "call-1"): ToolResultMessage<SyntheticToolResultDetails> {
 	return {
-		role: "assistant",
-		content,
-		api: model.api,
-		provider: model.provider,
-		model: model.id,
-		usage: { ...USAGE },
-		stopReason: "error",
-		errorMessage: "timeout",
+		role: "toolResult",
+		toolCallId,
+		toolName: "bash",
+		content: [{ type: "text", text: "Tool call was not executed." }],
+		isError: true,
+		details: { __synthetic: true, source: "assistant_stop_error", executed: false },
 		timestamp: Date.now(),
 	};
 }
 
-function stampIssuedProvider(message: AssistantMessage, provider: string): void {
-	(message as AssistantMessage & { [kUsageLimitRequestProvider]?: string })[kUsageLimitRequestProvider] = provider;
+function real(toolCallId = "call-1", toolName = "bash"): ToolResultMessage {
+	return {
+		role: "toolResult",
+		toolCallId,
+		toolName,
+		content: [{ type: "text", text: "/workspace" }],
+		isError: false,
+		timestamp: Date.now(),
+	};
 }
 
-function createHost(
-	model: Model,
-	modelRegistry: ModelRegistry,
-	options: {
-		fallbackChains?: Record<string, string[]>;
-		textOutputCommitted?: boolean;
-		messages?: readonly AgentMessage[];
-		lastModelChangeRole?: string;
-		modelRoles?: Record<string, string>;
-		shakeSucceeds?: boolean;
-		contextFits?: boolean;
-	} = {},
-): TurnRecoveryHost {
+function msg(content: Block[], extra: Partial<AssistantMessage> = {}, from: Model = model): AssistantMessage {
+	return {
+		role: "assistant",
+		content,
+		api: from.api,
+		provider: from.provider,
+		model: from.id,
+		usage: { ...USAGE },
+		stopReason: "error",
+		errorMessage: "timeout",
+		timestamp: Date.now(),
+		...extra,
+	};
+}
+
+function codexQuota(content: Block[] = []): AssistantMessage {
+	const failed = msg(content, { errorMessage: QUOTA }, codex);
+	(failed as AssistantMessage & { [kUsageLimitRequestProvider]?: string })[kUsageLimitRequestProvider] =
+		codex.provider;
+	return failed;
+}
+
+function reminderText(message: AgentMessage | undefined): string {
+	if (message?.role !== "developer") throw new Error("expected developer reminder");
+	return typeof message.content === "string"
+		? message.content
+		: message.content.map(part => (part.type === "text" ? part.text : "")).join("");
+}
+
+let tempDir: TempDir;
+let authStorage: AuthStorage;
+let modelRegistry: ModelRegistry;
+
+interface HostOptions {
+	fallbackChains?: Record<string, string[]>;
+	textOutputCommitted?: boolean;
+	messages?: AgentMessage[];
+	lastModelChangeRole?: string;
+	modelRoles?: Record<string, string>;
+	shakeSucceeds?: boolean;
+	contextFits?: boolean;
+}
+
+function createHost(current: Model = model, options: HostOptions = {}): TurnRecoveryHost {
 	const settings = Settings.isolated({
 		"retry.baseDelayMs": 1,
 		...(options.fallbackChains ? { "retry.fallbackChains": options.fallbackChains } : {}),
 		...(options.modelRoles ? { modelRoles: options.modelRoles } : {}),
 	});
-	if (options.modelRoles) {
-		for (const [role, selector] of Object.entries(options.modelRoles)) {
-			settings.setModelRole(role, selector);
-		}
-	}
-	const agentState = { messages: options.messages ?? [] };
+	for (const [role, selector] of Object.entries(options.modelRoles ?? {})) settings.setModelRole(role, selector);
+	const state = { messages: options.messages ?? [] };
 	return {
 		agent: {
-			state: agentState,
-			replaceMessages(messages: AgentMessage[]) {
-				agentState.messages = messages;
-			},
+			state,
+			appendMessage: (appended: AgentMessage) => state.messages.push(appended),
+			replaceMessages: (next: AgentMessage[]) => void (state.messages = next),
 		} as never,
 		sessionManager: {
 			getLastModelChangeRole: () => options.lastModelChangeRole,
@@ -87,7 +152,7 @@ function createHost(
 		settings,
 		modelRegistry,
 		configWarnings: [],
-		model: () => model,
+		model: () => current,
 		contextFitsModel: () => options.contextFits !== false,
 		textOutputCommitted: () => options.textOutputCommitted !== false,
 		thinkingLevel: () => undefined,
@@ -118,22 +183,25 @@ function createHost(
 	};
 }
 
+const rec = (options: HostOptions = {}, current: Model = model) => new TurnRecovery(createHost(current, options));
+const withTail = (message: AssistantMessage, tail: AgentMessage[] = []) => rec({ messages: [message, ...tail] });
+
+/** Host whose continuations are recorded; the message is the only transcript entry. */
+function continuationHost(message: AssistantMessage, options: HostOptions = {}, current: Model = model) {
+	const messages: AgentMessage[] = [message];
+	const continues: string[] = [];
+	const host = createHost(current, { ...options, messages });
+	host.scheduleAgentContinue = opts => continues.push(opts.source);
+	return { recovery: new TurnRecovery(host), messages, continues };
+}
+
 describe("TurnRecovery replay-unsafe output classification", () => {
-	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-	if (!model) throw new Error("Expected bundled model claude-sonnet-4-5");
-
-	let tempDir: TempDir;
-	let authStorage: AuthStorage;
-	let modelRegistry: ModelRegistry;
-
 	beforeAll(async () => {
 		tempDir = TempDir.createSync("@pi-turn-recovery-replay-");
 		authStorage = await AuthStorage.create(tempDir.join("testauth.db"));
-		// Live-role resolution (#liveRetryRoleHint) filters by provider auth;
-		// pin a runtime key so the test does not depend on host env credentials.
+		// Live-role resolution filters by provider auth; pin a runtime key so host env credentials don't matter.
 		authStorage.keys.setRuntime("anthropic", "test-key");
-		const modelRegistrySettings = Settings.isolated();
-		modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"), { settings: modelRegistrySettings });
+		modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"), { settings: Settings.isolated() });
 	});
 
 	afterAll(() => {
@@ -141,373 +209,267 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		tempDir.removeSync();
 	});
 
-	it("rolls back a usage fallback cancelled during model reconciliation", async () => {
-		const fallback = getBundledModel("openai", "gpt-4o-mini");
-		if (!fallback) throw new Error("Expected bundled fallback model");
-		let activeModel = model;
-		const fallbackApplied = Promise.withResolvers<void>();
-		const releaseReconciliation = Promise.withResolvers<void>();
-		const modelChanges: string[] = [];
-		const emittedEvents: string[] = [];
-		const host = createHost(model, modelRegistry);
-		host.model = () => activeModel;
-		host.sessionManager = {
-			appendModelChange: (selector: string) => modelChanges.push(selector),
-			getSessionId: () => "replay-unsafe-session",
-		} as never;
-		host.setModelWithProviderSessionReset = async nextModel => {
-			activeModel = nextModel;
-			if (nextModel.provider === fallback.provider && nextModel.id === fallback.id) {
-				fallbackApplied.resolve();
-				await releaseReconciliation.promise;
-			}
-		};
-		host.emitSessionEvent = async event => {
-			emittedEvents.push(event.type);
-		};
-		const recovery = new TurnRecovery(host);
-		const controller = new AbortController();
-		const applying = recovery.applyRetryFallbackCandidate(
-			"default",
-			{
-				raw: `${fallback.provider}/${fallback.id}`,
-				provider: fallback.provider,
-				id: fallback.id,
-				thinkingLevel: undefined,
-			},
-			`${model.provider}/${model.id}`,
-			{ pinFallback: true, apiKey: "test-key", signal: controller.signal, cause: { trigger: "request-error" } },
-		);
+	afterEach(() => mock.restore());
 
-		await fallbackApplied.promise;
-		controller.abort();
-		releaseReconciliation.resolve();
-		const committed = await applying;
-
-		expect(committed).toBe(false);
-		expect(activeModel).toBe(model);
-		expect(modelChanges).toEqual([]);
-		expect(emittedEvents).toEqual([]);
-	});
-
-	it("does not commit a fallback superseded during model reconciliation", async () => {
-		const fallback = getBundledModel("openai", "gpt-4o-mini");
-		if (!fallback) throw new Error("Expected bundled fallback race model");
-		const selectedModel = { ...fallback, baseUrl: "https://user-selected-route.example" };
-		let activeModel = model;
-		const fallbackApplied = Promise.withResolvers<void>();
-		const releaseReconciliation = Promise.withResolvers<void>();
-		const modelChanges: string[] = [];
-		const emittedEvents: string[] = [];
-		const thinkingChanges: unknown[] = [];
-		const host = createHost(model, modelRegistry);
-		host.model = () => activeModel;
-		host.sessionManager = {
-			appendModelChange: (selector: string) => modelChanges.push(selector),
-			getSessionId: () => "replay-unsafe-session",
-		} as never;
-		host.setThinkingLevel = level => thinkingChanges.push(level);
-		host.setModelWithProviderSessionReset = async nextModel => {
-			activeModel = nextModel;
-			if (nextModel.provider === fallback.provider && nextModel.id === fallback.id) {
-				fallbackApplied.resolve();
-				await releaseReconciliation.promise;
-			}
-		};
-		host.emitSessionEvent = async event => {
-			emittedEvents.push(event.type);
-		};
-		const recovery = new TurnRecovery(host);
-		const applying = recovery.applyRetryFallbackCandidate(
-			"default",
-			{
-				raw: `${fallback.provider}/${fallback.id}`,
-				provider: fallback.provider,
-				id: fallback.id,
-				thinkingLevel: undefined,
-			},
-			`${model.provider}/${model.id}`,
-			{ pinFallback: true, apiKey: "test-key", cause: { trigger: "request-error" } },
-		);
-
-		await fallbackApplied.promise;
-		activeModel = selectedModel;
-		releaseReconciliation.resolve();
-		const committed = await applying;
-
-		expect(committed).toBe(false);
-		expect(activeModel).toBe(selectedModel);
-		expect(modelChanges).toEqual([]);
-		expect(thinkingChanges).toEqual([]);
-		expect(emittedEvents).toEqual([]);
-	});
-	it("keeps a committed fallback when cancellation arrives during applied-event delivery", async () => {
-		const fallback = getBundledModel("openai", "gpt-4o-mini");
-		if (!fallback) throw new Error("Expected bundled fallback model");
-		let activeModel = model;
-		const eventStarted = Promise.withResolvers<void>();
-		const releaseEvent = Promise.withResolvers<void>();
-		const modelChanges: string[] = [];
-		const host = createHost(model, modelRegistry);
-		host.model = () => activeModel;
-		host.sessionManager = {
-			appendModelChange: (selector: string) => modelChanges.push(selector),
-			getSessionId: () => "replay-unsafe-session",
-		} as never;
-		host.setModelWithProviderSessionReset = async nextModel => {
-			activeModel = nextModel;
-		};
-		host.emitSessionEvent = async event => {
-			if (event.type !== "retry_fallback_applied") return;
-			eventStarted.resolve();
-			await releaseEvent.promise;
-		};
-		const recovery = new TurnRecovery(host);
-		const controller = new AbortController();
-		const applying = recovery.applyRetryFallbackCandidate(
-			"default",
-			{
-				raw: `${fallback.provider}/${fallback.id}`,
-				provider: fallback.provider,
-				id: fallback.id,
-				thinkingLevel: undefined,
-			},
-			`${model.provider}/${model.id}`,
-			{ pinFallback: true, apiKey: "test-key", signal: controller.signal, cause: { trigger: "request-error" } },
-		);
-
-		await eventStarted.promise;
-		controller.abort();
-		releaseEvent.resolve();
-		const committed = await applying;
-
-		expect(committed).toBe(true);
-		expect(activeModel.provider).toBe(fallback.provider);
-		expect(activeModel.id).toBe(fallback.id);
-		expect(modelChanges).toEqual([`${fallback.provider}/${fallback.id}`]);
-	});
-
-	it("treats a failed turn with partial non-whitespace text as NOT retriable", () => {
-		const recovery = new TurnRecovery(createHost(model, modelRegistry));
-		const message = makeMessage([{ type: "text", text: "Here is the first part of my answer" }], model);
-		expect(recovery.isRetryableError(message)).toBe(false);
-	});
-
-	it("keeps visible partial output when the full-replay timeout recovery is vetoed", async () => {
-		const message = {
-			...makeMessage([{ type: "text", text: "Visible partial answer" }], model),
-			api: "openai-responses" as const,
-			errorStatus: 408,
-			errorMessage: "Timed out reading request body.",
-			requestBodyReadTimeoutFullReplay: true,
-		};
-		const host = createHost(model, modelRegistry, { messages: [message] });
-		const recovery = new TurnRecovery(host);
-		expect(await recovery.handleResponsesRequestBodyReadTimeout(message)).toBe("handled-terminal");
-		expect(host.agent.state.messages).toContain(message);
-	});
-
-	it("keeps tool-call output when the full-replay timeout recovery is vetoed", async () => {
-		const message = {
-			...makeMessage([{ type: "toolCall", id: "call-1", name: "bash", arguments: { command: "pwd" } }], model),
-			api: "openai-responses" as const,
-			errorStatus: 408,
-			errorMessage: "Timed out reading request body.",
-			requestBodyReadTimeoutFullReplay: true,
-		};
-		const host = createHost(model, modelRegistry, { messages: [message] });
-		const recovery = new TurnRecovery(host);
-		expect(await recovery.handleResponsesRequestBodyReadTimeout(message)).toBe("handled-terminal");
-		expect(host.agent.state.messages).toContain(message);
-	});
-
-	it("ignores a stale full-replay marker on an aborted turn", async () => {
-		const message = {
-			...makeMessage([], model),
-			api: "openai-responses" as const,
-			stopReason: "aborted" as const,
-			errorStatus: 408,
-			errorMessage: "Timed out reading request body.",
-			requestBodyReadTimeoutFullReplay: true,
-		};
-		const recovery = new TurnRecovery(createHost(model, modelRegistry, { messages: [message] }));
-		expect(await recovery.handleResponsesRequestBodyReadTimeout(message)).toBe("not-applicable");
-	});
-
-	describe("full-replay timeout one-shot lifecycle", () => {
-		const timeoutTurn = (): AssistantMessage => ({
-			...makeMessage([], model),
-			api: "openai-responses" as const,
-			errorStatus: 408,
-			errorMessage: "Timed out reading request body.",
-			requestBodyReadTimeoutFullReplay: true,
-		});
-		const settledTurn = (content: AssistantMessage["content"]): AssistantMessage => ({
-			...makeMessage(content, model),
-			stopReason: "stop" as const,
-			errorMessage: undefined,
-		});
-
-		it("re-arms the recovery after an intervening turn that produced output", async () => {
-			const recovery = new TurnRecovery(createHost(model, modelRegistry, { shakeSucceeds: true }));
-			expect(await recovery.handleResponsesRequestBodyReadTimeout(timeoutTurn())).toBe("handled-retry");
-			await recovery.onAssistantSettledSuccessfully(
-				settledTurn([{ type: "toolCall", id: "call-progress", name: "bash", arguments: { command: "pwd" } }]),
+	describe("fallback application races", () => {
+		function fallbackSetup(blockOn: "reconcile" | "event") {
+			const state = {
+				active: model,
+				modelChanges: [] as string[],
+				events: [] as string[],
+				thinking: [] as unknown[],
+			};
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const block = async () => {
+				entered.resolve();
+				await release.promise;
+			};
+			const host = createHost();
+			host.model = () => state.active;
+			host.sessionManager = {
+				appendModelChange: (selector: string) => state.modelChanges.push(selector),
+				getSessionId: () => "replay-unsafe-session",
+			} as never;
+			host.setThinkingLevel = level => state.thinking.push(level);
+			host.setModelWithProviderSessionReset = async next => {
+				state.active = next;
+				if (blockOn === "reconcile" && next.id === mini.id) await block();
+			};
+			host.emitSessionEvent = async event => {
+				state.events.push(event.type);
+				if (blockOn === "event" && event.type === "retry_fallback_applied") await block();
+			};
+			const controller = new AbortController();
+			const applying = new TurnRecovery(host).applyRetryFallbackCandidate(
+				"default",
+				{ raw: MINI, provider: mini.provider, id: mini.id, thinkingLevel: undefined },
+				SONNET,
+				{ pinFallback: true, apiKey: "test-key", signal: controller.signal, cause: { trigger: "request-error" } },
 			);
-			expect(await recovery.handleResponsesRequestBodyReadTimeout(timeoutTurn())).toBe("handled-retry");
+			return { state, entered: entered.promise, release: release.resolve, controller, applying };
+		}
+
+		it("rolls back a usage fallback cancelled during model reconciliation", async () => {
+			const { state, entered, release, controller, applying } = fallbackSetup("reconcile");
+			await entered;
+			controller.abort();
+			release();
+			expect(await applying).toBe(false);
+			expect(state).toMatchObject({ active: model, modelChanges: [], events: [] });
 		});
 
-		it("stays bound to one changed retry while the same prompt makes no progress", async () => {
-			const recovery = new TurnRecovery(createHost(model, modelRegistry, { shakeSucceeds: true }));
-			expect(await recovery.handleResponsesRequestBodyReadTimeout(timeoutTurn())).toBe("handled-retry");
-			expect(await recovery.handleResponsesRequestBodyReadTimeout(timeoutTurn())).toBe("handled-terminal");
+		it("does not commit a fallback superseded during model reconciliation", async () => {
+			const { state, entered, release, applying } = fallbackSetup("reconcile");
+			const selected = { ...mini, baseUrl: "https://user-selected-route.example" };
+			await entered;
+			state.active = selected;
+			release();
+			expect(await applying).toBe(false);
+			expect(state).toEqual({ active: selected, modelChanges: [], events: [], thinking: [] });
 		});
 
-		it("does not re-arm on a settled turn that produced no output", async () => {
-			const recovery = new TurnRecovery(createHost(model, modelRegistry, { shakeSucceeds: true }));
-			expect(await recovery.handleResponsesRequestBodyReadTimeout(timeoutTurn())).toBe("handled-retry");
-			await recovery.onAssistantSettledSuccessfully(settledTurn([]));
-			expect(await recovery.handleResponsesRequestBodyReadTimeout(timeoutTurn())).toBe("handled-terminal");
+		it("keeps a committed fallback when cancellation arrives during applied-event delivery", async () => {
+			const { state, entered, release, controller, applying } = fallbackSetup("event");
+			await entered;
+			controller.abort();
+			release();
+			expect(await applying).toBe(true);
+			expect(state.active).toMatchObject({ provider: mini.provider, id: mini.id });
+			expect(state.modelChanges).toEqual([MINI]);
 		});
+	});
+
+	it.each<[string, Block[], Partial<AssistantMessage>, boolean]>([
+		["partial visible text", [TEXT], {}, false],
+		["thinking only", [THINK], {}, true],
+		["whitespace-only text", [BLANK], {}, true],
+		["empty content", [], {}, true],
+		["thinking then text", [THINK, TEXT], {}, false],
+		["thinking plus whitespace text", [THINK, BLANK], {}, true],
+		["generated image", [IMAGE], {}, false],
+		["Anthropic server tool", [SERVER_TOOL], {}, false],
+		["malformed call after text", [TEXT], MALFORMED, false],
+		["malformed call after thinking", [THINK], MALFORMED, true],
+		["refusal after thinking", [THINK], REFUSAL, true],
+		["refusal with whitespace text", [BLANK], REFUSAL, true],
+		["empty refusal", [], REFUSAL, true],
+		["refusal after text", [TEXT], REFUSAL, false],
+	])("isRetryableError: %s → %p", (_label, content, extra, expected) => {
+		expect(rec().isRetryableError(msg(content, extra))).toBe(expected);
+	});
+
+	it.each<[string, Block[], boolean, boolean]>([
+		["committed text", [TEXT], true, false],
+		["thinking only", [THINK], true, true],
+		["tool call", [call()], true, false],
+		["uncommitted buffered text", [TEXT], false, true],
+		["uncommitted text beside a tool call", [TEXT, call()], false, false],
+	])("retry and hard fallback with a chain: %s → %p", (_label, content, committed, expected) => {
+		const recovery = rec({ fallbackChains: CHAIN, textOutputCommitted: committed });
+		const message = msg(content);
+		expect(recovery.isRetryableError(message)).toBe(expected);
+		expect(recovery.isHardErrorFallbackEligible(message)).toBe(expected);
+	});
+
+	it("keeps pre-stream provider diagnostics replay-safe", () => {
+		expect(rec().isRetryableError(createProviderErrorMessage(model, new Error("fetch failed")))).toBe(true);
+	});
+
+	it("keeps only output-free Fireworks Fast failures eligible for Fast→base fallback", () => {
+		const fast = bundled("fireworks", "kimi-k3-fast");
+		const recovery = rec({}, fast);
+		expect(recovery.isFireworksFastFallbackEligible(msg([TEXT], {}, fast))).toBe(false);
+		expect(recovery.isFireworksFastFallbackEligible(msg([], {}, fast))).toBe(true);
+		expect(recovery.isFireworksFastFallbackEligible(msg([{ type: "text", text: "   \n" }], {}, fast))).toBe(true);
+	});
+
+	const OMLX =
+		"oMLX prefill memory guard rejected this prompt: Prefill context too large for available memory (pre-chunk guard at 0 tokens, kv_len=10620): predicted peak would exceed prefill safety cap 105.1GB. Free system memory, or reduce context length.";
+	it.each<[string, string, Partial<AssistantMessage>, HostOptions, Model, boolean]>([
+		[
+			"usage-backed payload overflow",
+			"request_too_large: image count exceeds the limit of 20",
+			{ usage: { ...USAGE, input: (model.contextWindow ?? 0) + 1_000 } },
+			{},
+			model,
+			false,
+		],
+		[
+			"text-ambiguous media-budget 413",
+			"request_too_large: image count exceeds the limit of 20",
+			{},
+			{},
+			model,
+			true,
+		],
+		[
+			"token overflow the live context exhibits",
+			"prompt is too long: 250000 tokens > 200000 maximum",
+			{},
+			{ contextFits: false },
+			model,
+			false,
+		],
+		["overflow wording contradicting a fitting context", OMLX, {}, {}, model, true],
+		["overflow wording with an unknown window", OMLX, {}, {}, { ...model, contextWindow: 0 }, false],
+		[
+			"provider-flagged overflow without overflow wording",
+			"invalid_argument: request rejected",
+			{ errorId: AIError.create(AIError.Flag.ContextOverflow) },
+			{},
+			model,
+			false,
+		],
+	])("hard fallback for %s → %p", (_label, errorMessage, extra, options, current, expected) => {
+		const message = msg([], { errorMessage, ...extra }, current);
+		message.errorId ??= AIError.classifyMessage(message);
+		expect(rec({ fallbackChains: CHAIN, ...options }, current).isHardErrorFallbackEligible(message)).toBe(expected);
 	});
 
 	it("does not replay a long OpenCode Go usage limit after committed text", () => {
-		const openCodeModel = getBundledModel("opencode-go", "deepseek-v4-flash");
-		if (!openCodeModel) throw new Error("Expected bundled OpenCode Go model");
-		const recovery = new TurnRecovery(
-			createHost(openCodeModel, modelRegistry, {
-				fallbackChains: {
-					[`${openCodeModel.provider}/${openCodeModel.id}`]: ["openai/gpt-4o-mini"],
-				},
-			}),
+		const go = bundled("opencode-go", "deepseek-v4-flash");
+		const message = msg(
+			[TEXT],
+			{ errorMessage: "429 Weekly usage limit reached. type=GoUsageLimitError retry-after-ms=3242000" },
+			go,
 		);
-		const message = {
-			...makeMessage([{ type: "text", text: "Already shown to the user" }], openCodeModel),
-			errorMessage: "429 Weekly usage limit reached. type=GoUsageLimitError retry-after-ms=3242000",
-		} as AssistantMessage;
-		expect(recovery.isRetryableError(message)).toBe(false);
+		expect(rec({ fallbackChains: { [`${go.provider}/${go.id}`]: [MINI] } }, go).isRetryableError(message)).toBe(
+			false,
+		);
 	});
 
-	it("does not block or cool down the healthy provider for a delayed old-provider quota error", async () => {
-		const codex = getBundledModel("openai-codex", "gpt-6.1-sol");
-		if (!codex) throw new Error("Expected bundled openai-codex model");
-		const host = createHost(model, modelRegistry, {
-			fallbackChains: { [`${model.provider}/${model.id}`]: ["openai/gpt-4o-mini"] },
+	describe("Responses request-body read timeout", () => {
+		const timeoutTurn = (content: Block[] = [], extra: Partial<AssistantMessage> = {}) =>
+			msg(content, {
+				api: "openai-responses",
+				errorStatus: 408,
+				errorMessage: "Timed out reading request body.",
+				requestBodyReadTimeoutFullReplay: true,
+				...extra,
+			});
+		const settled = (content: Block[]) => msg(content, { stopReason: "stop", errorMessage: undefined });
+
+		it.each([
+			["visible partial output", [TEXT]],
+			["tool-call output", [call()]],
+		])("keeps %s when the full-replay recovery is vetoed", async (_label, content) => {
+			const message = timeoutTurn(content);
+			const host = createHost(model, { messages: [message] });
+			expect(await new TurnRecovery(host).handleResponsesRequestBodyReadTimeout(message)).toBe("handled-terminal");
+			expect(host.agent.state.messages).toContain(message);
 		});
-		const events: { type: string; delayMs?: number }[] = [];
-		host.emitSessionEvent = async event => {
-			events.push(
-				event.type === "auto_retry_start" ? { type: event.type, delayMs: event.delayMs } : { type: event.type },
-			);
-		};
-		const recovery = new TurnRecovery(host);
-		const mark = vi.spyOn(authStorage.limits, "markReached").mockResolvedValue({ switched: false });
-		const redeem = vi.spyOn(host, "maybeAutoRedeemReset").mockResolvedValue({ restored: false });
-		const cooldown = vi.spyOn(recovery, "noteRetryFallbackCooldown").mockImplementation(() => {});
-		try {
-			const failed: AssistantMessage = {
-				...makeMessage([], codex),
-				errorMessage: "429 usage_limit_reached: You've reached your ChatGPT plan limit. Try again in ~9701 min.",
-			};
-			stampIssuedProvider(failed, codex.provider);
-			await recovery.recordUsageLimitOutcome(failed);
-			expect(mark).not.toHaveBeenCalled();
-			const retried = await recovery.handleRetryableError(failed);
-			expect(retried).toBe(true);
-			expect(redeem).not.toHaveBeenCalled();
-			expect(cooldown).not.toHaveBeenCalled();
-			const retryStart = events.find(event => event.type === "auto_retry_start");
-			expect(retryStart).toBeDefined();
-			expect(retryStart?.delayMs ?? Infinity).toBeLessThan(60_000);
-		} finally {
-			mark.mockRestore();
-			redeem.mockRestore();
-			cooldown.mockRestore();
-		}
-	});
 
-	it("does not spend a stale quota hint on the fallback even when no block was recorded", async () => {
-		const codex = getBundledModel("openai-codex", "gpt-6.1-sol");
-		if (!codex) throw new Error("Expected bundled openai-codex model");
-		const host = createHost(model, modelRegistry, {
-			fallbackChains: { [`${model.provider}/${model.id}`]: ["openai/gpt-4o-mini"] },
+		it("ignores a stale full-replay marker on an aborted turn", async () => {
+			const message = timeoutTurn([], { stopReason: "aborted" });
+			expect(await withTail(message).handleResponsesRequestBodyReadTimeout(message)).toBe("not-applicable");
 		});
-		const events: { type: string; delayMs?: number }[] = [];
-		host.emitSessionEvent = async event => {
-			events.push(
-				event.type === "auto_retry_start" ? { type: event.type, delayMs: event.delayMs } : { type: event.type },
-			);
-		};
-		const recovery = new TurnRecovery(host);
-		const redeem = vi.spyOn(host, "maybeAutoRedeemReset").mockResolvedValue({ restored: false });
-		const cooldown = vi.spyOn(recovery, "noteRetryFallbackCooldown").mockImplementation(() => {});
-		try {
-			const failed: AssistantMessage = {
-				...makeMessage([], codex),
-				errorMessage: "429 usage_limit_reached: You've reached your ChatGPT plan limit. Try again in ~9701 min.",
-			};
-			stampIssuedProvider(failed, codex.provider);
-			const retried = await recovery.handleRetryableError(failed);
-			expect(retried).toBe(true);
-			expect(redeem).not.toHaveBeenCalled();
-			expect(cooldown).not.toHaveBeenCalled();
-			expect(events.find(event => event.type === "auto_retry_start")?.delayMs ?? Infinity).toBeLessThan(60_000);
-		} finally {
-			redeem.mockRestore();
-			cooldown.mockRestore();
-		}
+
+		it.each<[string, Block[] | undefined, "handled-retry" | "handled-terminal"]>([
+			["re-arms after an intervening turn that produced output", [call("call-progress")], "handled-retry"],
+			["stays one-shot while the same prompt makes no progress", undefined, "handled-terminal"],
+			["does not re-arm on a settled turn without output", [], "handled-terminal"],
+		])("%s", async (_label, between, second) => {
+			const recovery = rec({ shakeSucceeds: true });
+			expect(await recovery.handleResponsesRequestBodyReadTimeout(timeoutTurn())).toBe("handled-retry");
+			if (between) await recovery.onAssistantSettledSuccessfully(settled(between));
+			expect(await recovery.handleResponsesRequestBodyReadTimeout(timeoutTurn())).toBe(second);
+		});
 	});
 
-	it("still attributes a same-provider quota error to the current provider", async () => {
-		const recovery = new TurnRecovery(createHost(model, modelRegistry));
-		const mark = vi.spyOn(authStorage.limits, "markReached").mockResolvedValue({ switched: true });
-		try {
-			const failed: AssistantMessage = {
-				...makeMessage([], model),
-				errorMessage: "429 usage_limit_reached: Weekly limit reached, retry-after-ms=1000",
+	describe("usage-limit attribution to the issuing provider", () => {
+		function quotaHost(current: Model) {
+			const host = createHost(current, { fallbackChains: CHAIN });
+			const delays: (number | undefined)[] = [];
+			host.emitSessionEvent = async event => {
+				if (event.type === "auto_retry_start") delays.push(event.delayMs);
 			};
-			expect(await recovery.recordUsageLimitOutcome(failed)).toBe(true);
+			const recovery = new TurnRecovery(host);
+			const redeem = spyOn(host, "maybeAutoRedeemReset").mockResolvedValue({ restored: false });
+			const cooldown = spyOn(recovery, "noteRetryFallbackCooldown").mockImplementation(() => {});
+			return { host, recovery, delays, redeem, cooldown };
+		}
+
+		it.each([true, false])(
+			"retries a delayed old-provider quota error promptly without blocking the healthy provider (recorded: %p)",
+			async record => {
+				const { recovery, delays, redeem, cooldown } = quotaHost(model);
+				const mark = spyOn(authStorage.limits, "markReached").mockResolvedValue({ switched: false });
+				const failed = codexQuota();
+				if (record) await recovery.recordUsageLimitOutcome(failed);
+				expect(mark).not.toHaveBeenCalled();
+				expect(await recovery.handleRetryableError(failed)).toBe(true);
+				expect(redeem).not.toHaveBeenCalled();
+				expect(cooldown).not.toHaveBeenCalled();
+				expect(delays[0] ?? Infinity).toBeLessThan(60_000);
+			},
+		);
+
+		it("still attributes a same-provider quota error to the current provider", async () => {
+			const mark = spyOn(authStorage.limits, "markReached").mockResolvedValue({ switched: true });
+			const failed = msg([], { errorMessage: "429 usage_limit_reached: Weekly limit reached, retry-after-ms=1000" });
+			expect(await rec().recordUsageLimitOutcome(failed)).toBe(true);
 			expect(mark).toHaveBeenCalledWith("anthropic", "test-session", {
 				retryAfterMs: expect.any(Number),
 				providerTimed: true,
+				errorMessage: "429 usage_limit_reached: Weekly limit reached, retry-after-ms=1000",
 				baseUrl: model.baseUrl,
 				modelId: model.id,
 				signal: expect.any(AbortSignal),
 			});
-		} finally {
-			mark.mockRestore();
-		}
-	});
+		});
 
-	it("ignores old-provider quota policy when the model changes during marking", async () => {
-		const codex = getBundledModel("openai-codex", "gpt-6.1-sol");
-		if (!codex) throw new Error("Expected bundled openai-codex model");
-		const host = createHost(codex, modelRegistry, {
-			fallbackChains: { [`${model.provider}/${model.id}`]: ["openai/gpt-4o-mini"] },
-		});
-		let active = codex;
-		const current = vi.spyOn(host, "model").mockImplementation(() => active);
-		const entered = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<{ switched: boolean }>();
-		const mark = vi.spyOn(authStorage.limits, "markReached").mockImplementation(async () => {
-			entered.resolve();
-			return release.promise;
-		});
-		const redeem = vi.spyOn(host, "maybeAutoRedeemReset").mockResolvedValue({ restored: false });
-		const recovery = new TurnRecovery(host);
-		const cooldown = vi.spyOn(recovery, "noteRetryFallbackCooldown").mockImplementation(() => {});
-		const events: { type: string; delayMs?: number }[] = [];
-		host.emitSessionEvent = async event => {
-			events.push(
-				event.type === "auto_retry_start" ? { type: event.type, delayMs: event.delayMs } : { type: event.type },
-			);
-		};
-		try {
-			const failed: AssistantMessage = {
-				...makeMessage([], codex),
-				errorMessage: "429 usage_limit_reached: You've reached your ChatGPT plan limit. Try again in ~9701 min.",
-			};
-			stampIssuedProvider(failed, codex.provider);
+		it("ignores old-provider quota policy when the model changes during marking", async () => {
+			const { host, recovery, delays, redeem, cooldown } = quotaHost(codex);
+			let active = codex;
+			host.model = () => active;
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<{ switched: boolean }>();
+			const mark = spyOn(authStorage.limits, "markReached").mockImplementation(async () => {
+				entered.resolve();
+				return release.promise;
+			});
+			const failed = codexQuota();
 			const recording = recovery.recordUsageLimitOutcome(failed);
 			await entered.promise;
 			active = model;
@@ -517,44 +479,21 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			expect(await recovery.handleRetryableError(failed)).toBe(true);
 			expect(redeem).not.toHaveBeenCalled();
 			expect(cooldown).not.toHaveBeenCalled();
-			expect(events.find(event => event.type === "auto_retry_start")?.delayMs ?? Infinity).toBeLessThan(60_000);
-		} finally {
-			current.mockRestore();
-			mark.mockRestore();
-			redeem.mockRestore();
-			cooldown.mockRestore();
-		}
-	});
+			expect(delays[0] ?? Infinity).toBeLessThan(60_000);
+		});
 
-	it("does not treat an old reset as current credential recovery after an awaited switch", async () => {
-		const codex = getBundledModel("openai-codex", "gpt-6.1-sol");
-		if (!codex) throw new Error("Expected bundled openai-codex model");
-		const host = createHost(codex, modelRegistry, {
-			fallbackChains: { [`${model.provider}/${model.id}`]: ["openai/gpt-4o-mini"] },
-		});
-		let active = codex;
-		const current = vi.spyOn(host, "model").mockImplementation(() => active);
-		const mark = vi.spyOn(authStorage.limits, "markReached").mockResolvedValue({ switched: false });
-		const entered = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<{ restored: boolean }>();
-		const redeem = vi.spyOn(host, "maybeAutoRedeemReset").mockImplementation(async () => {
-			entered.resolve();
-			return release.promise;
-		});
-		const recovery = new TurnRecovery(host);
-		const cooldown = vi.spyOn(recovery, "noteRetryFallbackCooldown").mockImplementation(() => {});
-		const events: { type: string; delayMs?: number }[] = [];
-		host.emitSessionEvent = async event => {
-			events.push(
-				event.type === "auto_retry_start" ? { type: event.type, delayMs: event.delayMs } : { type: event.type },
-			);
-		};
-		try {
-			const failed: AssistantMessage = {
-				...makeMessage([], codex),
-				errorMessage: "429 usage_limit_reached: You've reached your ChatGPT plan limit. Try again in ~9701 min.",
-			};
-			stampIssuedProvider(failed, codex.provider);
+		it("does not treat an old reset as current credential recovery after an awaited switch", async () => {
+			const { host, recovery, delays, redeem, cooldown } = quotaHost(codex);
+			let active = codex;
+			host.model = () => active;
+			spyOn(authStorage.limits, "markReached").mockResolvedValue({ switched: false });
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<{ restored: boolean }>();
+			redeem.mockImplementation(async () => {
+				entered.resolve();
+				return release.promise;
+			});
+			const failed = codexQuota();
 			await recovery.recordUsageLimitOutcome(failed);
 			const retrying = recovery.handleRetryableError(failed);
 			await entered.promise;
@@ -562,1077 +501,375 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			release.resolve({ restored: true });
 			expect(await retrying).toBe(true);
 			expect(cooldown).not.toHaveBeenCalled();
-			const delay = events.find(event => event.type === "auto_retry_start")?.delayMs;
-			expect(delay).toBeGreaterThan(0);
-			expect(delay ?? Infinity).toBeLessThan(60_000);
-		} finally {
-			current.mockRestore();
-			mark.mockRestore();
-			redeem.mockRestore();
-			cooldown.mockRestore();
-		}
-	});
+			expect(delays[0]).toBeGreaterThan(0);
+			expect(delays[0] ?? Infinity).toBeLessThan(60_000);
+		});
 
-	it("does not replay visible output or block the healthy provider for an old quota error", async () => {
-		const codex = getBundledModel("openai-codex", "gpt-6.1-sol");
-		if (!codex) throw new Error("Expected bundled openai-codex model");
-		const recovery = new TurnRecovery(createHost(model, modelRegistry));
-		const mark = vi.spyOn(authStorage.limits, "markReached").mockResolvedValue({ switched: false });
-		try {
-			const failed: AssistantMessage = {
-				...makeMessage([{ type: "text", text: "Already shown to the user" }], codex),
-				errorMessage: "429 usage_limit_reached: You've reached your ChatGPT plan limit. Try again in ~9701 min.",
-			};
-			stampIssuedProvider(failed, codex.provider);
+		it("does not replay visible output or block the healthy provider for an old quota error", async () => {
+			const recovery = rec();
+			const mark = spyOn(authStorage.limits, "markReached").mockResolvedValue({ switched: false });
+			const failed = codexQuota([TEXT]);
 			expect(recovery.isRetryableError(failed)).toBe(false);
 			await recovery.recordUsageLimitOutcome(failed);
 			expect(mark).not.toHaveBeenCalled();
-		} finally {
-			mark.mockRestore();
-		}
-	});
-
-	it("allows replay-safe hard fallback and excludes committed text with a configured chain", () => {
-		const fallbackChains = {
-			[`${model.provider}/${model.id}`]: ["openai/gpt-4o-mini"],
-		};
-		const recovery = new TurnRecovery(createHost(model, modelRegistry, { fallbackChains }));
-		// Thinking-only output is replay-safe: nothing visible reached the user.
-		const message = makeMessage([{ type: "thinking", thinking: "safe reasoning before failing" }], model);
-		const visible = makeMessage([{ type: "text", text: "Already shown" }], model);
-		expect(recovery.isHardErrorFallbackEligible(visible)).toBe(false);
-		expect(recovery.isHardErrorFallbackEligible(message)).toBe(true);
-	});
-
-	it("retries partial text while its buffered output remains uncommitted", () => {
-		const fallbackChains = {
-			[`${model.provider}/${model.id}`]: ["openai/gpt-4o-mini"],
-		};
-		const recovery = new TurnRecovery(
-			createHost(model, modelRegistry, { fallbackChains, textOutputCommitted: false }),
-		);
-		const message = makeMessage([{ type: "text", text: "Buffered partial answer" }], model);
-		expect(recovery.isRetryableError(message)).toBe(true);
-		expect(recovery.isHardErrorFallbackEligible(message)).toBe(true);
-	});
-
-	it("excludes a Fireworks Fast failed turn with partial visible text from Fast→base fallback", () => {
-		const fastModel = getBundledModel("fireworks", "kimi-k3-fast");
-		if (!fastModel) throw new Error("Expected bundled model kimi-k3-fast");
-		const recovery = new TurnRecovery(createHost(fastModel, modelRegistry));
-		const message = makeMessage([{ type: "text", text: "partial visible output" }], fastModel);
-		expect(recovery.isFireworksFastFallbackEligible(message)).toBe(false);
-	});
-
-	it("keeps a Fireworks Fast empty/whitespace failed turn eligible for Fast→base fallback", () => {
-		const fastModel = getBundledModel("fireworks", "kimi-k3-fast");
-		if (!fastModel) throw new Error("Expected bundled model kimi-k3-fast");
-		const recovery = new TurnRecovery(createHost(fastModel, modelRegistry));
-		expect(recovery.isFireworksFastFallbackEligible(makeMessage([], fastModel))).toBe(true);
-		expect(recovery.isFireworksFastFallbackEligible(makeMessage([{ type: "text", text: "   \n" }], fastModel))).toBe(
-			true,
-		);
-	});
-
-	it("bars usage-backed payload-shaped overflows from the hard-error fallback chain", () => {
-		const fallbackChains = { [`${model.provider}/${model.id}`]: ["openai/gpt-4o-mini"] };
-		const recovery = new TurnRecovery(createHost(model, modelRegistry, { fallbackChains }));
-		const message = {
-			...makeMessage([], model),
-			errorMessage: "request_too_large: image count exceeds the limit of 20",
-			usage: { ...USAGE, input: (model.contextWindow ?? 0) + 1_000 },
-		} as AssistantMessage;
-		message.errorId = AIError.classifyMessage(message);
-		expect(AIError.isPayloadRejection(message)).toBe(true);
-		expect(AIError.isUsageBackedContextOverflow(message, model.contextWindow ?? 0)).toBe(true);
-		expect(recovery.isHardErrorFallbackEligible(message)).toBe(false);
-	});
-
-	it("keeps text-ambiguous media-budget 413s eligible for the configured chain", () => {
-		const fallbackChains = { [`${model.provider}/${model.id}`]: ["openai/gpt-4o-mini"] };
-		const recovery = new TurnRecovery(createHost(model, modelRegistry, { fallbackChains }));
-		const message = {
-			...makeMessage([], model),
-			errorMessage: "request_too_large: image count exceeds the limit of 20",
-		} as AssistantMessage;
-		message.errorId = AIError.classifyMessage(message);
-		expect(AIError.isContextOverflow(message, model.contextWindow ?? 0)).toBe(true);
-		expect(recovery.isHardErrorFallbackEligible(message)).toBe(true);
-	});
-
-	it("keeps token-context overflows the live context exhibits barred from the configured chain", () => {
-		const fallbackChains = { [`${model.provider}/${model.id}`]: ["openai/gpt-4o-mini"] };
-		const recovery = new TurnRecovery(createHost(model, modelRegistry, { fallbackChains, contextFits: false }));
-		const message = {
-			...makeMessage([], model),
-			errorMessage: "prompt is too long: 250000 tokens > 200000 maximum",
-		} as AssistantMessage;
-		message.errorId = AIError.classifyMessage(message);
-		expect(AIError.isContextOverflow(message, model.contextWindow ?? 0)).toBe(true);
-		expect(AIError.isPayloadRejection(message)).toBe(false);
-		expect(recovery.isHardErrorFallbackEligible(message)).toBe(false);
-	});
-
-	it("walks the configured chain when overflow wording contradicts a context that fits", () => {
-		const fallbackChains = { [`${model.provider}/${model.id}`]: ["openai/gpt-4o-mini"] };
-		const recovery = new TurnRecovery(createHost(model, modelRegistry, { fallbackChains }));
-		// oMLX memory-guard rejection of a ~10k-token prompt: the wording matches overflow text.
-		const message = {
-			...makeMessage([], model),
-			errorMessage:
-				"oMLX prefill memory guard rejected this prompt: Prefill context too large for available memory (pre-chunk guard at 0 tokens, kv_len=10620): predicted peak would exceed prefill safety cap 105.1GB. Free system memory, or reduce context length.",
-		} as AssistantMessage;
-		message.errorId = AIError.classifyMessage(message);
-		expect(AIError.isContextOverflow(message, model.contextWindow ?? 0)).toBe(true);
-		expect(recovery.isHardErrorFallbackEligible(message)).toBe(true);
-		const unknownWindow = { ...model, contextWindow: 0 };
-		const unknownWindowRecovery = new TurnRecovery(createHost(unknownWindow, modelRegistry, { fallbackChains }));
-		expect(unknownWindowRecovery.isHardErrorFallbackEligible({ ...message, model: unknownWindow.id })).toBe(false);
-	});
-
-	it("keeps a provider-flagged overflow without overflow wording on compaction", () => {
-		const fallbackChains = { [`${model.provider}/${model.id}`]: ["openai/gpt-4o-mini"] };
-		const recovery = new TurnRecovery(createHost(model, modelRegistry, { fallbackChains }));
-		// The provider attached the flag itself (Devin's large-history invalid_argument), so fit does not waive it.
-		const message = {
-			...makeMessage([], model),
-			errorMessage: "invalid_argument: request rejected",
-			errorId: AIError.create(AIError.Flag.ContextOverflow),
-		} as AssistantMessage;
-		expect(AIError.isContextOverflow(message, model.contextWindow ?? 0)).toBe(true);
-		expect(recovery.isHardErrorFallbackEligible(message)).toBe(false);
-	});
-
-	it("treats a thinking-only partial turn as still retriable", () => {
-		const recovery = new TurnRecovery(createHost(model, modelRegistry));
-		const message = makeMessage([{ type: "thinking", thinking: "Let me reason about this step by step." }], model);
-		expect(recovery.isRetryableError(message)).toBe(true);
-	});
-
-	it("treats a whitespace-only text partial as still retriable", () => {
-		const recovery = new TurnRecovery(createHost(model, modelRegistry));
-		const message = makeMessage([{ type: "text", text: "   \n\n  " }], model);
-		expect(recovery.isRetryableError(message)).toBe(true);
-	});
-
-	it("keeps the tool-call case replay-unsafe (no regression)", () => {
-		const recovery = new TurnRecovery(createHost(model, modelRegistry));
-		const message = makeMessage(
-			[{ type: "toolCall", id: "call-1", name: "bash", arguments: { command: "ls" } }],
-			model,
-		);
-		expect(recovery.isRetryableError(message)).toBe(false);
-		expect(recovery.isHardErrorFallbackEligible(message)).toBe(false);
-	});
-
-	it("keeps side-effecting output replay-unsafe while text is uncommitted", () => {
-		const recovery = new TurnRecovery(createHost(model, modelRegistry, { textOutputCommitted: false }));
-		const message = makeMessage(
-			[
-				{ type: "text", text: "Buffered partial answer" },
-				{ type: "toolCall", id: "call-1", name: "bash", arguments: { command: "ls" } },
-			],
-			model,
-		);
-		expect(recovery.isRetryableError(message)).toBe(false);
-		expect(recovery.isHardErrorFallbackEligible(message)).toBe(false);
-	});
-
-	it("keeps an empty-content error retriable (baseline)", () => {
-		const recovery = new TurnRecovery(createHost(model, modelRegistry));
-		const message = makeMessage([], model);
-		expect(recovery.isRetryableError(message)).toBe(true);
-	});
-
-	it("treats a mix of thinking and text as replay-unsafe (text wins)", () => {
-		const recovery = new TurnRecovery(createHost(model, modelRegistry));
-		const message = makeMessage(
-			[
-				{ type: "thinking", thinking: "Reasoning before the visible answer." },
-				{ type: "text", text: "The answer is 42." },
-			],
-			model,
-		);
-		expect(recovery.isRetryableError(message)).toBe(false);
-	});
-
-	it("treats thinking plus whitespace-only text as replay-safe", () => {
-		const recovery = new TurnRecovery(createHost(model, modelRegistry));
-		const message = makeMessage(
-			[
-				{ type: "thinking", thinking: "Long reasoning." },
-				{ type: "text", text: "  " },
-			],
-			model,
-		);
-		expect(recovery.isRetryableError(message)).toBe(true);
-	});
-
-	it("does not retry malformed calls after visible text", () => {
-		const recovery = new TurnRecovery(createHost(model, modelRegistry));
-		const message = makeMessage([{ type: "text", text: "Already shown" }], model);
-		message.errorId = AIError.create(AIError.Flag.MalformedFunctionCall);
-		expect(recovery.isRetryableError(message)).toBe(false);
-	});
-
-	it("retries malformed calls with replay-safe output", () => {
-		const recovery = new TurnRecovery(createHost(model, modelRegistry));
-		const message = makeMessage([{ type: "thinking", thinking: "Unshown reasoning" }], model);
-		message.errorId = AIError.create(AIError.Flag.MalformedFunctionCall);
-		expect(recovery.isRetryableError(message)).toBe(true);
-	});
-
-	it("treats generated images as replay-unsafe", () => {
-		const recovery = new TurnRecovery(createHost(model, modelRegistry));
-		const message = makeMessage([{ type: "image", data: "aW1hZ2U=", mimeType: "image/png" }], model);
-		expect(recovery.isRetryableError(message)).toBe(false);
-	});
-
-	it("treats Anthropic server tools as replay-unsafe", () => {
-		const recovery = new TurnRecovery(createHost(model, modelRegistry));
-		const message = makeMessage(
-			[
-				{
-					type: "anthropicServerTool",
-					block: { type: "server_tool_use", id: "srv-1", name: "web_search", input: { query: "status" } },
-				},
-			],
-			model,
-		);
-		expect(recovery.isRetryableError(message)).toBe(false);
-	});
-
-	it("keeps replay-safe classifier refusals retriable", () => {
-		const recovery = new TurnRecovery(createHost(model, modelRegistry));
-		const thinking = makeMessage([{ type: "thinking", thinking: "reasoning before refusal" }], model);
-		thinking.stopDetails = { type: "refusal" };
-		expect(recovery.isRetryableError(thinking)).toBe(true);
-
-		const whitespace = makeMessage([{ type: "text", text: "   \n\n  " }], model);
-		whitespace.stopDetails = { type: "refusal" };
-		expect(recovery.isRetryableError(whitespace)).toBe(true);
-
-		const empty = makeMessage([], model);
-		empty.stopDetails = { type: "refusal" };
-		expect(recovery.isRetryableError(empty)).toBe(true);
-	});
-
-	it("does not retry a classifier refusal after visible text", () => {
-		const recovery = new TurnRecovery(createHost(model, modelRegistry));
-		const message = makeMessage([{ type: "text", text: "Visible refusal output" }], model);
-		message.stopDetails = { type: "refusal" };
-		expect(recovery.isRetryableError(message)).toBe(false);
-	});
-
-	it("keeps pre-stream provider diagnostics replay-safe", () => {
-		const recovery = new TurnRecovery(createHost(model, modelRegistry));
-		const message = createProviderErrorMessage(model, new Error("fetch failed"));
-		expect(recovery.isRetryableError(message)).toBe(true);
-	});
-
-	// Anthropic's request classifier can refuse AFTER the model streamed a tool
-	// call. Production shape (omp.2026-08-07 log): `stopDetails.type === "refusal"`,
-	// `errorId: 0` (no AIError flag, so `AIError.retriable` cannot rescue it), and
-	// the agent loop appends a synthetic `executed: false` result AFTER the refused
-	// assistant message, so state ends with `lastRole: "toolResult"`.
-	describe("classifier refusal with emitted tool calls", () => {
-		function makeRefusal(content: AssistantMessage["content"]): AssistantMessage {
-			const message = makeMessage(content, model);
-			message.errorMessage =
-				"Refusal (cyber): This request triggered restrictions on violative cyber content and was blocked under Anthropic's Usage Policy.";
-			message.stopDetails = { type: "refusal" };
-			message.errorId = 0;
-			return message;
-		}
-
-		function toolCall(id: string): AssistantMessage["content"][number] {
-			return { type: "toolCall", id, name: "read", arguments: { path: "https://developer.android.com/reference" } };
-		}
-
-		function syntheticResult(toolCallId: string): ToolResultMessage<SyntheticToolResultDetails> {
-			return {
-				role: "toolResult",
-				toolCallId,
-				toolName: "read",
-				content: [{ type: "text", text: "Tool call was not executed." }],
-				isError: true,
-				details: { __synthetic: true, source: "assistant_stop_error", executed: false },
-				timestamp: Date.now(),
-			};
-		}
-
-		function realResult(toolCallId: string): ToolResultMessage {
-			return {
-				role: "toolResult",
-				toolCallId,
-				toolName: "read",
-				content: [{ type: "text", text: "# Android reference" }],
-				isError: false,
-				timestamp: Date.now(),
-			};
-		}
-
-		function recoveryFor(message: AssistantMessage, tail: readonly AgentMessage[]): TurnRecovery {
-			return new TurnRecovery(createHost(model, modelRegistry, { messages: [message as AgentMessage, ...tail] }));
-		}
-
-		it("retries a refusal whose only tool call provably never executed", () => {
-			const message = makeRefusal([toolCall("call-1")]);
-			expect(message.errorId).toBe(0);
-			expect(recoveryFor(message, [syntheticResult("call-1")]).isRetryableError(message)).toBe(true);
-		});
-
-		it("does not retry a refusal whose tool call produced a real result", () => {
-			const message = makeRefusal([toolCall("call-1")]);
-			expect(recoveryFor(message, [realResult("call-1")]).isRetryableError(message)).toBe(false);
-		});
-
-		it("does not retry a refusal when only some tool calls went unexecuted", () => {
-			const message = makeRefusal([toolCall("call-1"), toolCall("call-2")]);
-			const recovery = recoveryFor(message, [realResult("call-1"), syntheticResult("call-2")]);
-			expect(recovery.isRetryableError(message)).toBe(false);
-		});
-
-		it("does not retry a refusal that also committed visible text", () => {
-			const message = makeRefusal([{ type: "text", text: "Let me fetch that page." }, toolCall("call-1")]);
-			expect(recoveryFor(message, [syntheticResult("call-1")]).isRetryableError(message)).toBe(false);
-		});
-
-		it("does not retry a refusal whose tool call has no result at all", () => {
-			const message = makeRefusal([toolCall("call-1")]);
-			expect(recoveryFor(message, []).isRetryableError(message)).toBe(false);
-		});
-
-		it("does not retry a refusal when one call is synthetic-paired and another has no result", () => {
-			// Reachable in practice: the agent loop skips Cursor server-resolved calls
-			// when pairing synthetic results, so a turn can carry one accounted-for
-			// call beside one it never paired. Accounting for only some of them is
-			// not proof that none ran.
-			const message = makeRefusal([toolCall("call-1"), toolCall("call-2")]);
-			const recovery = recoveryFor(message, [syntheticResult("call-1")]);
-			expect(recovery.isRetryableError(message)).toBe(false);
-		});
-
-		it("keeps a refusal with no tool calls retriable (baseline)", () => {
-			const message = makeRefusal([{ type: "thinking", thinking: "reasoning before refusal" }]);
-			expect(recoveryFor(message, []).isRetryableError(message)).toBe(true);
-		});
-
-		it("retries a malformed function call whose tool call provably never executed", () => {
-			const message = makeMessage([toolCall("call-1")], model);
-			message.errorMessage = "Generation failed with finish reason: MALFORMED_FUNCTION_CALL";
-			expect(recoveryFor(message, [syntheticResult("call-1")]).isRetryableError(message)).toBe(true);
-		});
-
-		it("does not retry a malformed function call whose tool call produced a real result", () => {
-			const message = makeMessage([toolCall("call-1")], model);
-			message.errorMessage = "Generation failed with finish reason: MALFORMED_FUNCTION_CALL";
-			expect(recoveryFor(message, [realResult("call-1")]).isRetryableError(message)).toBe(false);
-		});
-
-		it("does not retry a malformed function call that also committed visible text", () => {
-			const message = makeMessage([{ type: "text", text: "Let me fetch that page." }, toolCall("call-1")], model);
-			message.errorMessage = "Generation failed with finish reason: MALFORMED_FUNCTION_CALL";
-			expect(recoveryFor(message, [syntheticResult("call-1")]).isRetryableError(message)).toBe(false);
-		});
-
-		it("retries a transport error with a provably unexecuted tool call", () => {
-			const message = makeMessage([toolCall("call-1")], model);
-			expect(recoveryFor(message, [syntheticResult("call-1")]).isRetryableError(message)).toBe(true);
 		});
 	});
 
-	// A provider transport error (e.g. `The socket connection was closed
-	// unexpectedly` after the model emitted a complete tool call) ends the turn
-	// with `stopReason: "error"`; the agent loop pairs every emitted-but-unrun
-	// call with a synthetic `executed: false` result. With positive proof that
-	// none of them ran, the turn is replay-safe the same way a post-call
-	// classifier refusal is, so the configured retry/fallback policy gets its
-	// chance instead of surfacing the socket error as terminal.
-	describe.each([
-		[
-			"socket close",
+	// A post-call classifier refusal (errorId 0, so AIError.retriable can't rescue it), a Gemini malformed call, or a
+	// transport error after a complete tool call: the agent loop pairs each unrun call with a synthetic
+	// `executed: false` result. Only positive proof that no call ran makes the turn replay-safe.
+	const TRANSPORT = {
+		"socket close":
 			"The socket connection was closed unexpectedly. For more information, pass `verbose: true` in the second argument to fetch()",
+		"Codex body-read error":
+			"Anthropic stream error (api_error): Transport error reading Codex response body: error decoding response body",
+	};
+	describe.each<[string, Partial<AssistantMessage>]>([
+		[
+			"classifier refusal",
+			{
+				...REFUSAL,
+				errorId: 0,
+				errorMessage:
+					"Refusal (cyber): This request triggered restrictions on violative cyber content and was blocked under Anthropic's Usage Policy.",
+			},
+		],
+		["malformed function call", { errorMessage: "Generation failed with finish reason: MALFORMED_FUNCTION_CALL" }],
+		["timeout", {}],
+		...Object.entries(TRANSPORT).map(([label, errorMessage]): [string, Partial<AssistantMessage>] => [
+			label,
+			{ errorMessage },
+		]),
+	])("%s with emitted tool calls", (_kind, extra) => {
+		it.each<[string, Block[], AgentMessage[], boolean]>([
+			["the only call provably never executed", [call()], [synthetic()], true],
+			["the call produced a real result", [call()], [real()], false],
+			["a synthetic result is followed by a real one", [call()], [synthetic(), real()], false],
+			["only some calls went unexecuted", [call("c1"), call("c2")], [real("c1"), synthetic("c2")], false],
+			["the turn also committed visible text", [TEXT, call()], [synthetic()], false],
+			["the call has no result", [call()], [], false],
+			["one call is synthetic-paired and another unpaired", [call("c1"), call("c2")], [synthetic("c1")], false],
+			["a generated image sits beside the call", [IMAGE, call()], [synthetic()], false],
+			["a server tool sits beside the call", [SERVER_TOOL, call()], [synthetic()], false],
+		])("when %s → retry %p", (_label, content, tail, expected) => {
+			const message = msg(content, extra);
+			expect(withTail(message, tail).isRetryableError(message)).toBe(expected);
+		});
+	});
+
+	it.each(Object.values(TRANSPORT))("does not resume an executed tool after %s", errorMessage => {
+		for (const tail of [[real()], [synthetic(), real()]]) {
+			const message = msg([call()], { errorMessage });
+			expect(withTail(message, tail).classifyResolvedInterruptedToolTurn(message)).toBeUndefined();
+		}
+	});
+
+	describe("resolved interrupted tool turns", () => {
+		const cursor = (errorMessage: string): Partial<AssistantMessage> => ({ provider: "cursor", errorMessage });
+		// Production persists the Transient flag that ProviderResponseError(kind: "incomplete-stream") attaches.
+		const gateway = (errorMessage: string): Partial<AssistantMessage> => ({
+			provider: "opencode-go",
+			errorMessage,
+			errorId: AIError.create(AIError.Flag.Transient),
+		});
+		const PYTHON = [
+			"Codex error event: <StreamReset stream_id:1283, error_code:2, remote_reset:True> (code=api_error)",
+			"Codex error event: peer closed connection without sending complete message body (incomplete chunked read) (code=api_error)",
+		];
+		const python = (errorMessage: string): Partial<AssistantMessage> => ({
+			api: "openai-codex-responses",
+			provider: "openai-codex",
+			errorId: 0,
+			errorMessage,
+		});
+		const INTERNAL = "Stream closed with error code NGHTTP2_INTERNAL_ERROR";
+		type Row = [
+			string,
+			Partial<AssistantMessage>,
+			Block[],
+			AgentMessage[],
+			"reasonless-abort" | "stream-stall" | undefined,
+		];
+
+		it.each<Row>([
+			...PYTHON.flatMap((e): Row[] => [
+				[`committed text: ${e}`, python(e), [TEXT], [], undefined],
+				[`completed tool: ${e}`, python(e), [call()], [real()], "stream-stall"],
+				[`unresolved tool: ${e}`, python(e), [call()], [], undefined],
+			]),
+			[
+				"Cursor NGHTTP2_INTERNAL_ERROR after a marked exec",
+				cursor(INTERNAL),
+				[call("call-1", "bash", true)],
+				[real()],
+				"stream-stall",
+			],
+			[
+				"Cursor NGHTTP2_REFUSED_STREAM after a marked exec",
+				cursor("Stream closed with error code NGHTTP2_REFUSED_STREAM"),
+				[call("call-1", "bash", true)],
+				[real()],
+				"stream-stall",
+			],
+			...[
+				"Request was aborted",
+				"Request was aborted.",
+				"The operation was aborted",
+				"The operation was aborted.",
+			].map((e): Row => [`generic abort: ${e}`, cursor(e), [call()], [real()], "reasonless-abort"]),
+			[
+				"Cursor HTTP/2 reset after an unmarked MCP result",
+				cursor(INTERNAL),
+				[call("m", MCP)],
+				[real("m", MCP)],
+				"stream-stall",
+			],
+			[
+				"Cursor idle stall after an unmarked MCP call",
+				cursor("Provider stream stalled while waiting for the next event"),
+				[call("m", MCP)],
+				[real("m", MCP)],
+				"stream-stall",
+			],
+			[
+				"Connect-wrapped NGHTTP2 close",
+				cursor(`Connect error failed_precondition: Error: ${INTERNAL}`),
+				[call("m", MCP)],
+				[real("m", MCP)],
+				"stream-stall",
+			],
+			["HTTP/2 reset without a result", cursor(INTERNAL), [call("call-1", "bash", true)], [], undefined],
+			[
+				"HTTP/2 CANCEL reset",
+				cursor("Stream closed with error code NGHTTP2_CANCEL"),
+				[call("call-1", "bash", true)],
+				[real()],
+				undefined,
+			],
+			...[
+				"OpenAI completions stream closed before a finish_reason was received",
+				"OpenAI responses stream closed before a terminal response event was received",
+				"Codex stream ended before terminal completion event",
+				"Cursor stream ended before turnEnded",
+			].map((e): Row => [`premature close: ${e}`, gateway(e), [call()], [synthetic()], "stream-stall"]),
+			[
+				"premature close without a result",
+				gateway("OpenAI completions stream closed before a finish_reason was received"),
+				[call()],
+				[],
+				undefined,
+			],
+			["unrelated provider error", gateway("Provider returned 500 boom"), [call()], [real()], undefined],
+		])("%s → %p", (_label, extra, content, tail, expected) => {
+			const message = msg(content, extra);
+			expect(withTail(message, tail).classifyResolvedInterruptedToolTurn(message)).toBe(expected);
+		});
+
+		it.each([...PYTHON, INTERNAL])("never replays %s", errorMessage => {
+			const extra = errorMessage === INTERNAL ? cursor(INTERNAL) : python(errorMessage);
+			for (const [content, tail] of [
+				[[TEXT], []],
+				[[call("call-1", "bash", true)], [real()]],
+				[[call()], []],
+			] as [Block[], AgentMessage[]][]) {
+				const message = msg(content, extra);
+				expect(withTail(message, tail).isRetryableError(message)).toBe(false);
+			}
+		});
+	});
+
+	it.each<[string, Model, string, Record<string, string>, Record<string, string[]>, string]>([
+		[
+			"maps an ephemeral fallback hop to default instead of a shared later-listed role",
+			model,
+			"fallback",
+			{ default: SONNET, vision: SONNET },
+			{ vision: [MINI], default: [MINI] },
+			"default",
 		],
 		[
-			"Codex body-read error",
-			"Anthropic stream error (api_error): Transport error reading Codex response body: error decoding response body",
+			"uses the live vision role when it shares a model with default",
+			model,
+			"vision",
+			{ default: SONNET, vision: SONNET },
+			{ vision: [MINI], default: [MINI] },
+			"vision",
 		],
-	])("%s with emitted tool calls", (_label, errorMessage) => {
-		function transportError(content: AssistantMessage["content"]): AssistantMessage {
-			const message = makeMessage(content, model);
-			message.errorMessage = errorMessage;
-			return message;
-		}
-
-		function toolCall(id: string): AssistantMessage["content"][number] {
-			return { type: "toolCall", id, name: "bash", arguments: { command: "ssh host" } };
-		}
-
-		function syntheticResult(toolCallId: string): ToolResultMessage<SyntheticToolResultDetails> {
-			return {
-				role: "toolResult",
-				toolCallId,
-				toolName: "bash",
-				content: [{ type: "text", text: "Tool call was not executed." }],
-				isError: true,
-				details: { __synthetic: true, source: "assistant_stop_error", executed: false },
-				timestamp: Date.now(),
-			};
-		}
-
-		function realResult(toolCallId: string): ToolResultMessage {
-			return {
-				role: "toolResult",
-				toolCallId,
-				toolName: "bash",
-				content: [{ type: "text", text: "ok" }],
-				isError: false,
-				timestamp: Date.now(),
-			};
-		}
-
-		function recoveryForTransport(message: AssistantMessage, tail: readonly AgentMessage[]): TurnRecovery {
-			return new TurnRecovery(createHost(model, modelRegistry, { messages: [message as AgentMessage, ...tail] }));
-		}
-
-		it("retries when the only tool call provably never executed", () => {
-			const message = transportError([toolCall("call-1")]);
-			expect(recoveryForTransport(message, [syntheticResult("call-1")]).isRetryableError(message)).toBe(true);
-		});
-
-		it("does not retry when the tool call produced a real result", () => {
-			const message = transportError([toolCall("call-1")]);
-			const recovery = recoveryForTransport(message, [realResult("call-1")]);
-			expect(recovery.isRetryableError(message)).toBe(false);
-			expect(recovery.classifyResolvedInterruptedToolTurn(message)).toBeUndefined();
-		});
-
-		it("does not retry when a synthetic result is followed by a real result for the same call", () => {
-			const message = transportError([toolCall("call-1")]);
-			const recovery = recoveryForTransport(message, [syntheticResult("call-1"), realResult("call-1")]);
-			expect(recovery.isRetryableError(message)).toBe(false);
-			expect(recovery.classifyResolvedInterruptedToolTurn(message)).toBeUndefined();
-		});
-
-		it("does not retry when only some tool calls went unexecuted", () => {
-			const message = transportError([toolCall("call-1"), toolCall("call-2")]);
-			const recovery = recoveryForTransport(message, [realResult("call-1"), syntheticResult("call-2")]);
-			expect(recovery.isRetryableError(message)).toBe(false);
-		});
-
-		it("does not retry when the turn also committed visible text", () => {
-			const message = transportError([{ type: "text", text: "Connecting..." }, toolCall("call-1")]);
-			expect(recoveryForTransport(message, [syntheticResult("call-1")]).isRetryableError(message)).toBe(false);
-		});
-
-		it("does not retry when the tool call has no result at all", () => {
-			const message = transportError([toolCall("call-1")]);
-			expect(recoveryForTransport(message, []).isRetryableError(message)).toBe(false);
-		});
-
-		it("does not retry when one call is synthetic-paired and another has no result", () => {
-			const message = transportError([toolCall("call-1"), toolCall("call-2")]);
-			expect(recoveryForTransport(message, [syntheticResult("call-1")]).isRetryableError(message)).toBe(false);
-		});
-
-		it("does not retry generated images beside a provably unexecuted call", () => {
-			const message = transportError([
-				{ type: "image", data: "aW1hZ2U=", mimeType: "image/png" },
-				toolCall("call-1"),
-			]);
-			expect(recoveryForTransport(message, [syntheticResult("call-1")]).isRetryableError(message)).toBe(false);
-		});
-
-		it("does not retry Anthropic server tools beside a provably unexecuted call", () => {
-			const message = transportError([
-				{
-					type: "anthropicServerTool",
-					block: { type: "server_tool_use", id: "srv-1", name: "web_search", input: { query: "status" } },
-				},
-				toolCall("call-1"),
-			]);
-			expect(recoveryForTransport(message, [syntheticResult("call-1")]).isRetryableError(message)).toBe(false);
-		});
-	});
-
-	describe("HTTP/2 stream reset after resolved tool calls", () => {
-		const nghttp2Internal = "Stream closed with error code NGHTTP2_INTERNAL_ERROR";
-		const nghttp2Refused = "Stream closed with error code NGHTTP2_REFUSED_STREAM";
-		const stallMessage = "Provider stream stalled while waiting for the next event";
-
-		function cursorMessage(content: AssistantMessage["content"], errorMessage: string): AssistantMessage {
-			const message = makeMessage(content, model);
-			message.provider = "cursor";
-			message.errorMessage = errorMessage;
-			return message;
-		}
-
-		function execToolCall(id: string, marked = false): AssistantMessage["content"][number] {
-			const block: AssistantMessage["content"][number] = {
-				type: "toolCall",
-				id,
-				name: "bash",
-				arguments: { command: "pwd" },
-			};
-			if (marked) (block as { [kCursorExecResolved]?: true })[kCursorExecResolved] = true;
-			return block;
-		}
-
-		function mcpToolCall(id: string): AssistantMessage["content"][number] {
-			return {
-				type: "toolCall",
-				id,
-				name: "mcp__databricks_production_execute_sql",
-				arguments: { query: "SELECT 1" },
-			};
-		}
-
-		function realResult(toolCallId: string, toolName = "bash"): ToolResultMessage {
-			return {
-				role: "toolResult",
-				toolCallId,
-				toolName,
-				content: [{ type: "text", text: "/workspace" }],
-				isError: false,
-				timestamp: Date.now(),
-			};
-		}
-
-		function recoveryForReset(message: AssistantMessage, tail: readonly AgentMessage[]): TurnRecovery {
-			return new TurnRecovery(createHost(model, modelRegistry, { messages: [message as AgentMessage, ...tail] }));
-		}
-
-		function pythonResetMessage(content: AssistantMessage["content"], errorMessage: string): AssistantMessage {
-			return {
-				...makeMessage(content, model),
-				api: "openai-codex-responses",
-				provider: "openai-codex",
-				errorId: 0,
-				errorMessage,
-			};
-		}
-
-		describe.each([
-			[
-				"Python HTTP/2 reset",
-				"Codex error event: <StreamReset stream_id:1283, error_code:2, remote_reset:True> (code=api_error)",
-			],
-			[
-				"Python HTTP/1.1 chunked body",
-				"Codex error event: peer closed connection without sending complete message body (incomplete chunked read) (code=api_error)",
-			],
-		])("%s recovery", (_label, errorMessage) => {
-			it("preserves the replay veto with committed text", () => {
-				const message = pythonResetMessage([{ type: "text", text: "Partial answer." }], errorMessage);
-				const recovery = recoveryForReset(message, []);
-				expect(recovery.isRetryableError(message)).toBe(false);
-				expect(recovery.classifyResolvedInterruptedToolTurn(message)).toBeUndefined();
-			});
-
-			it("continues completed tools through preserved-turn recovery", () => {
-				const message = pythonResetMessage([execToolCall("call-1")], errorMessage);
-				const recovery = recoveryForReset(message, [realResult("call-1")]);
-				expect(recovery.isRetryableError(message)).toBe(false);
-				expect(recovery.classifyResolvedInterruptedToolTurn(message)).toBe("stream-stall");
-			});
-
-			it("keeps an unresolved tool outside recovery", () => {
-				const message = pythonResetMessage([execToolCall("call-1")], errorMessage);
-				const recovery = recoveryForReset(message, []);
-				expect(recovery.isRetryableError(message)).toBe(false);
-				expect(recovery.classifyResolvedInterruptedToolTurn(message)).toBeUndefined();
-			});
-		});
-
-		it("continues a Cursor NGHTTP2_INTERNAL_ERROR after a marked exec result", () => {
-			const message = cursorMessage([execToolCall("call-1", true)], nghttp2Internal);
-			const recovery = recoveryForReset(message, [realResult("call-1")]);
-			expect(recovery.isRetryableError(message)).toBe(false);
-			expect(recovery.classifyResolvedInterruptedToolTurn(message)).toBe("stream-stall");
-		});
-
-		it("continues a Cursor NGHTTP2_REFUSED_STREAM after a marked exec result", () => {
-			const message = cursorMessage([execToolCall("call-1", true)], nghttp2Refused);
-			expect(recoveryForReset(message, [realResult("call-1")]).classifyResolvedInterruptedToolTurn(message)).toBe(
-				"stream-stall",
-			);
-		});
-
-		it.each([
-			"Request was aborted",
-			"Request was aborted.",
-			"The operation was aborted",
-			"The operation was aborted.",
-		])("resumes a generic %s abort after resolved tool calls", errorMessage => {
-			const message = cursorMessage([execToolCall("call-1")], errorMessage);
-			expect(recoveryForReset(message, [realResult("call-1")]).classifyResolvedInterruptedToolTurn(message)).toBe(
-				"reasonless-abort",
-			);
-		});
-
-		it("continues a Cursor HTTP/2 reset after an unmarked MCP result", () => {
-			const message = cursorMessage([mcpToolCall("mcp-1")], nghttp2Internal);
-			const recovery = recoveryForReset(message, [realResult("mcp-1", "mcp__databricks_production_execute_sql")]);
-			expect(recovery.classifyResolvedInterruptedToolTurn(message)).toBe("stream-stall");
-		});
-
-		it("continues a Cursor idle stall after an unmarked MCP call", () => {
-			const message = cursorMessage([mcpToolCall("mcp-1")], stallMessage);
-			const recovery = recoveryForReset(message, [realResult("mcp-1", "mcp__databricks_production_execute_sql")]);
-			expect(recovery.classifyResolvedInterruptedToolTurn(message)).toBe("stream-stall");
-		});
-
-		it("does not continue an HTTP/2 reset whose tool call has no result", () => {
-			const message = cursorMessage([execToolCall("call-1", true)], nghttp2Internal);
-			expect(recoveryForReset(message, []).classifyResolvedInterruptedToolTurn(message)).toBeUndefined();
-		});
-
-		it("does not continue an HTTP/2 CANCEL reset", () => {
-			const message = cursorMessage([execToolCall("call-1", true)], "Stream closed with error code NGHTTP2_CANCEL");
-			expect(
-				recoveryForReset(message, [realResult("call-1")]).classifyResolvedInterruptedToolTurn(message),
-			).toBeUndefined();
-		});
-
-		it("matches a Connect-wrapped NGHTTP2 close", () => {
-			const message = cursorMessage(
-				[mcpToolCall("mcp-1")],
-				"Connect error failed_precondition: Error: Stream closed with error code NGHTTP2_INTERNAL_ERROR",
-			);
-			expect(
-				recoveryForReset(message, [
-					realResult("mcp-1", "mcp__databricks_production_execute_sql"),
-				]).classifyResolvedInterruptedToolTurn(message),
-			).toBe("stream-stall");
-		});
-	});
-
-	describe("premature stream close after resolved tool calls", () => {
-		const completionsClose = "OpenAI completions stream closed before a finish_reason was received";
-		const responsesClose = "OpenAI responses stream closed before a terminal response event was received";
-		const codexClose = "Codex stream ended before terminal completion event";
-		const cursorClose = "Cursor stream ended before turnEnded";
-
-		function gatewayMessage(content: AssistantMessage["content"], errorMessage: string): AssistantMessage {
-			const message = makeMessage(content, model);
-			message.provider = "opencode-go";
-			message.errorMessage = errorMessage;
-			// Production persists the Transient flag that ProviderResponseError(kind:
-			// "incomplete-stream") attaches; the bare message text classifies as 0.
-			message.errorId = AIError.create(AIError.Flag.Transient);
-			return message;
-		}
-
-		function recoveryForClose(message: AssistantMessage, tail: readonly AgentMessage[]): TurnRecovery {
-			return new TurnRecovery(createHost(model, modelRegistry, { messages: [message as AgentMessage, ...tail] }));
-		}
-
-		it.each([
-			["completions", completionsClose],
-			["responses", responsesClose],
-			["Codex responses", codexClose],
-			["Cursor", cursorClose],
-		])("continues a premature %s close after a resolved tool call", (_provider, errorMessage) => {
-			const message = gatewayMessage(
-				[{ type: "toolCall", id: "call-1", name: "bash", arguments: { command: "pwd" } }],
-				errorMessage,
-			);
-			const recovery = recoveryForClose(message, [
-				{
-					role: "toolResult",
-					toolCallId: "call-1",
-					toolName: "bash",
-					content: [{ type: "text", text: "Tool call was not executed." }],
-					isError: true,
-					details: { __synthetic: true, source: "assistant_stop_error", executed: false },
-					timestamp: Date.now(),
-				},
-			]);
-			expect(recovery.classifyResolvedInterruptedToolTurn(message)).toBe("stream-stall");
-		});
-
-		it("does not continue a premature close whose tool call has no result", () => {
-			const message = gatewayMessage(
-				[{ type: "toolCall", id: "call-1", name: "bash", arguments: { command: "pwd" } }],
-				completionsClose,
-			);
-			expect(recoveryForClose(message, []).classifyResolvedInterruptedToolTurn(message)).toBeUndefined();
-		});
-
-		it("does not continue an unrelated provider error", () => {
-			const message = gatewayMessage(
-				[{ type: "toolCall", id: "call-1", name: "bash", arguments: { command: "pwd" } }],
-				"Provider returned 500 boom",
-			);
-			const recovery = recoveryForClose(message, [
-				{
-					role: "toolResult",
-					toolCallId: "call-1",
-					toolName: "bash",
-					content: [{ type: "text", text: "/workspace" }],
-					isError: false,
-					timestamp: Date.now(),
-				},
-			]);
-			expect(recovery.classifyResolvedInterruptedToolTurn(message)).toBeUndefined();
-		});
-	});
-
-	it("maps an ephemeral fallback hop to the default chain instead of a shared later-listed role", () => {
-		const vision = getBundledModel("openai", "gpt-4o-mini");
-		if (!vision) throw new Error("Expected bundled model gpt-4o-mini");
-		const selector = `${model.provider}/${model.id}`;
-		const recovery = new TurnRecovery(
-			createHost(model, modelRegistry, {
-				lastModelChangeRole: "fallback",
-				modelRoles: {
-					default: selector,
-					vision: selector,
-				},
-				fallbackChains: {
-					vision: [`${vision.provider}/${vision.id}`],
-					default: [`${vision.provider}/${vision.id}`],
-				},
-			}),
-		);
-		expect(recovery.resolveRetryFallbackRole(selector, model)).toBe("default");
-	});
-
-	it("uses the live vision role when that role shares a model with default", () => {
-		const visionFallback = getBundledModel("openai", "gpt-4o-mini");
-		if (!visionFallback) throw new Error("Expected bundled model gpt-4o-mini");
-		const selector = `${model.provider}/${model.id}`;
-		const recovery = new TurnRecovery(
-			createHost(model, modelRegistry, {
-				lastModelChangeRole: "vision",
-				modelRoles: {
-					default: selector,
-					vision: selector,
-				},
-				fallbackChains: {
-					vision: [`${visionFallback.provider}/${visionFallback.id}`],
-					default: [`${visionFallback.provider}/${visionFallback.id}`],
-				},
-			}),
-		);
-		expect(recovery.resolveRetryFallbackRole(selector, model)).toBe("vision");
-	});
-
-	it("ignores a recorded role whose assignment no longer matches the active model", () => {
-		const vision = getBundledModel("openai", "gpt-4o-mini");
-		if (!vision) throw new Error("Expected bundled model gpt-4o-mini");
-		const selector = `${model.provider}/${model.id}`;
-		const recovery = new TurnRecovery(
-			createHost(model, modelRegistry, {
-				lastModelChangeRole: "vision",
-				modelRoles: {
-					default: selector,
-					vision: `${vision.provider}/${vision.id}`,
-				},
-				fallbackChains: {
-					vision: [`${vision.provider}/${vision.id}`],
-					default: [`${vision.provider}/${vision.id}`],
-				},
-			}),
-		);
-		expect(recovery.resolveRetryFallbackRole(selector, model)).toBe("default");
-	});
-
-	it("attaches the default chain to an ephemeral-hopped model that is not default's primary (#12421)", () => {
-		const other = getBundledModel("openai", "gpt-4o-mini");
-		if (!other) throw new Error("Expected bundled model gpt-4o-mini");
-		const recovery = new TurnRecovery(
-			createHost(other, modelRegistry, {
-				lastModelChangeRole: "fallback",
-				modelRoles: {
-					default: `${model.provider}/${model.id}`,
-				},
-				fallbackChains: {
-					default: [`${model.provider}/${model.id}`],
-				},
-			}),
-		);
-		// Resolving no chain let a wait past retry.maxDelayMs fail-fast with no
-		// walk (#12421), for `/model`-chosen models and ephemeral hops alike. A
-		// walk that produced the hop stays reachable first through
-		// retryFallbackChainKeys' pinned `#activeRetryFallback.role`, so
-		// attaching `default` here cannot displace the owning chain.
-		expect(recovery.resolveRetryFallbackRole(`${other.provider}/${other.id}`, other)).toBe("default");
-	});
-
-	// Gemini reports MALFORMED_FUNCTION_CALL when the model transcribes the call
-	// as text (`call:default_api:read{…}`). The text is committed, so the replay
-	// retry refuses the turn; the session must still recover by keeping the turn
-	// and continuing with a corrective reminder instead of pinning the error.
-	describe("malformed function call without a structured tool call", () => {
-		function malformedTextTurn(): AssistantMessage {
-			const message = makeMessage(
-				[
-					{
-						type: "text",
-						text: "```call:default_api:read{i:Read call_frame.rs,path:src/call_frame.rs:215-320}```",
-					},
-				],
-				model,
-			);
-			message.errorMessage = "Generation failed with finish reason: MALFORMED_FUNCTION_CALL";
-			return message;
-		}
-
-		function continuationHost(message: AssistantMessage) {
-			const messages: AgentMessage[] = [message];
-			const continues: string[] = [];
-			const host = createHost(model, modelRegistry, { messages });
-			host.agent = {
-				state: { messages },
-				appendMessage: (appended: AgentMessage) => messages.push(appended),
-			} as never;
-			host.scheduleAgentContinue = options => continues.push(options.source);
-			return { host, messages, continues };
-		}
-
-		it("continues with a corrective developer message when replay is refused", () => {
-			const message = malformedTextTurn();
-			const { host, messages, continues } = continuationHost(message);
-			const recovery = new TurnRecovery(host);
-
-			expect(recovery.isRetryableError(message)).toBe(false);
-			expect(recovery.handleMalformedFunctionCallStop(message)).toBe(true);
-
-			expect(messages[0]).toBe(message);
-			const reminder = messages[1];
-			expect(reminder?.role).toBe("developer");
-			if (reminder?.role !== "developer") throw new Error("expected developer reminder");
-			const text =
-				typeof reminder.content === "string"
-					? reminder.content
-					: reminder.content.map(part => (part.type === "text" ? part.text : "")).join("");
-			expect(text).toContain("malformed");
-			expect(text).toContain("Attempt #1/3");
-			expect(continues).toEqual(["malformed-function-call-retry"]);
-		});
-
-		it("stops continuing past the per-prompt cap and resets on a new prompt", () => {
-			const message = malformedTextTurn();
-			const { host, continues } = continuationHost(message);
-			const recovery = new TurnRecovery(host);
-
-			expect(recovery.handleMalformedFunctionCallStop(message)).toBe(true);
-			expect(recovery.handleMalformedFunctionCallStop(message)).toBe(true);
-			expect(recovery.handleMalformedFunctionCallStop(message)).toBe(true);
-			expect(recovery.handleMalformedFunctionCallStop(message)).toBe(false);
-			expect(continues).toHaveLength(3);
-
-			recovery.resetForNewPrompt();
-			expect(recovery.handleMalformedFunctionCallStop(message)).toBe(true);
-		});
-
-		it("ignores errors that are not malformed function calls", () => {
-			const message = makeMessage([{ type: "text", text: "partial answer" }], model);
-			message.errorMessage = "500 Internal Server Error";
-			const { host, messages, continues } = continuationHost(message);
-			const recovery = new TurnRecovery(host);
-
-			expect(recovery.handleMalformedFunctionCallStop(message)).toBe(false);
-			expect(messages).toHaveLength(1);
-			expect(continues).toEqual([]);
-		});
-	});
-
-	// A stream that dies after text rendered cannot be replayed (duplicated
-	// output) and has no tool calls for the preserved-turn continuation, so the
-	// session used to stop on "Anthropic stream stalled while waiting for the
-	// next event". It must keep the partial turn and continue after it.
-	describe("mid-stream transport failure after committed text", () => {
-		function stalledTextTurn(
-			content: AssistantMessage["content"] = [{ type: "text", text: "Here is the first half of the answ" }],
-			errorMessage = "Anthropic stream stalled while waiting for the next event",
-		): AssistantMessage {
-			const message = makeMessage(content, model);
-			message.errorMessage = errorMessage;
-			message.errorId = AIError.create(AIError.Flag.Transient);
-			return message;
-		}
-
-		function continuationHost(message: AssistantMessage, textOutputCommitted = true) {
-			const messages: AgentMessage[] = [message];
-			const continues: string[] = [];
-			const host = createHost(model, modelRegistry, { messages, textOutputCommitted });
-			host.agent = {
-				state: { messages },
-				appendMessage: (appended: AgentMessage) => messages.push(appended),
-			} as never;
-			host.scheduleAgentContinue = options => continues.push(options.source);
-			return { host, messages, continues };
-		}
-
-		it("keeps the partial turn and continues with a resume reminder", () => {
-			const message = stalledTextTurn();
-			const { host, messages, continues } = continuationHost(message);
-			const recovery = new TurnRecovery(host);
-
-			expect(recovery.isRetryableError(message)).toBe(false);
-			expect(recovery.classifyResolvedInterruptedToolTurn(message)).toBeUndefined();
-			expect(recovery.handleCommittedTextStreamStall(message)).toBe(true);
-
-			expect(messages[0]).toBe(message);
-			const reminder = messages[1];
-			if (reminder?.role !== "developer") throw new Error("expected developer reminder");
-			const text =
-				typeof reminder.content === "string"
-					? reminder.content
-					: reminder.content.map(part => (part.type === "text" ? part.text : "")).join("");
-			expect(text).toContain("Continue exactly where it stopped");
-			expect(text).toContain("Attempt #1/3");
-			expect(continues).toEqual(["stream-stall-continue"]);
-		});
-
-		it("also resumes HTTP/2 resets, premature closes, and sockets closed mid-body", () => {
-			for (const errorMessage of [
-				"Stream closed with error code NGHTTP2_INTERNAL_ERROR",
-				"OpenAI responses stream closed before a terminal response event was received",
-				"The socket connection was closed unexpectedly before the response completed",
-				// A gateway/proxy that cuts the upstream stream substitutes an in-band
-				// `error` frame for the missing terminal event; the provider reports it
-				// as the same envelope truncation a dropped connection produces.
-				"Anthropic stream envelope error: error frame received before message_stop (type=server_error code=upstream_stream_truncated): [upstream stream truncated (no completion event; 0 text chars)]",
-			]) {
-				const message = stalledTextTurn(undefined, errorMessage);
-				const { host, continues } = continuationHost(message);
-				expect(new TurnRecovery(host).handleCommittedTextStreamStall(message)).toBe(true);
-				expect(continues).toEqual(["stream-stall-continue"]);
-			}
-		});
-
-		it("resumes a Factory Droid Gemini text stream that ends without a finish reason", async () => {
-			const truncated = JSON.stringify({
-				candidates: [{ content: { role: "model", parts: [{ text: "Here is the first half" }] } }],
-			});
-			const message = await streamFactoryDroidGemini(
-				factoryGemini(),
-				{ messages: [{ role: "user", content: "hi", timestamp: 1 }] },
-				{
-					baseUrl: "https://api.factory.ai/api/llm/g/v1",
-					headers: { "x-api-provider": "google" },
-					fetch: captureFetch([], [truncated]),
-				},
-			).result();
-			const { host, continues } = continuationHost(message);
-			expect(new TurnRecovery(host).handleCommittedTextStreamStall(message)).toBe(true);
-			expect(continues).toEqual(["stream-stall-continue"]);
-		});
-
-		it("stops continuing past the per-prompt cap and resets on a new prompt", () => {
-			const message = stalledTextTurn();
-			const { host, continues } = continuationHost(message);
-			const recovery = new TurnRecovery(host);
-
-			expect(recovery.handleCommittedTextStreamStall(message)).toBe(true);
-			expect(recovery.handleCommittedTextStreamStall(message)).toBe(true);
-			expect(recovery.handleCommittedTextStreamStall(message)).toBe(true);
-			expect(recovery.handleCommittedTextStreamStall(message)).toBe(false);
-			expect(continues).toHaveLength(3);
-
-			recovery.resetForNewPrompt();
-			expect(recovery.handleCommittedTextStreamStall(message)).toBe(true);
-		});
-
-		it("continues a Codex turn the native lane dropped over omp's steer after committed text", () => {
-			// The steer rejection drops the response mid-stream like a transport
-			// failure; committed text vetoes the replay retry, so without a
-			// continuation the session stopped on a pinned "Request failed".
-			const codex = getBundledModel("openai-codex", "gpt-6-astra");
-			if (!codex) throw new Error("Expected bundled Codex model");
-			const message = makeMessage(
-				[{ type: "text", text: "RoboOMP's attribution is already in. I'll squash" }],
-				codex,
-			);
-			message.errorMessage =
-				"Codex error event: The experimental native turn lane cannot accept stateful WebSocket messages while a native turn is running. Start a new independent response.create turn instead. (code=unsupported_native_inflight_message)";
-			const messages: AgentMessage[] = [message];
-			const continues: string[] = [];
-			const host = createHost(codex, modelRegistry, { messages, textOutputCommitted: true });
-			host.agent = {
-				state: { messages },
-				appendMessage: (appended: AgentMessage) => messages.push(appended),
-			} as never;
-			host.scheduleAgentContinue = options => continues.push(options.source);
-			const recovery = new TurnRecovery(host);
-
-			expect(recovery.isRetryableError(message)).toBe(false);
-			expect(recovery.handleCommittedTextStreamStall(message)).toBe(true);
-			expect(messages[0]).toBe(message);
-			expect(continues).toEqual(["stream-stall-continue"]);
-		});
-
-		it("leaves uncommitted text, tool turns, other errors, and disabled retry to the error path", () => {
-			const cases: Array<[AssistantMessage, boolean]> = [
-				[stalledTextTurn(), false],
-				[
-					stalledTextTurn([
-						{ type: "text", text: "Reading it now" },
-						{ type: "toolCall", id: "call_1", name: "read", arguments: { path: "a.ts" } },
-					]),
-					true,
-				],
-				[stalledTextTurn([{ type: "thinking", thinking: "Unshown reasoning" }]), true],
-				[stalledTextTurn(undefined, "500 Internal Server Error"), true],
-			];
-			for (const [message, committed] of cases) {
-				const { host, messages, continues } = continuationHost(message, committed);
-				expect(new TurnRecovery(host).handleCommittedTextStreamStall(message)).toBe(false);
-				expect(messages).toHaveLength(1);
-				expect(continues).toEqual([]);
-			}
-
-			const message = stalledTextTurn();
-			const { host, continues } = continuationHost(message);
-			const recovery = new TurnRecovery(host);
-			recovery.setAutoRetryEnabled(false);
-			expect(recovery.handleCommittedTextStreamStall(message)).toBe(false);
-			expect(continues).toEqual([]);
-		});
-	});
-
-	describe("reasonless abort carrying only a fallback boundary", () => {
-		// A mid-turn server-side fallback persists a `fallback` boundary block
-		// before the fallback model emits anything. An abort right there leaves
-		// `[fallback]`: bookkeeping, no output, so the turn is as replay-safe to
-		// retry as an empty one.
-		function abortedTurn(content: AssistantMessage["content"]): AssistantMessage {
-			const message = makeMessage(content, model);
-			message.stopReason = "aborted";
-			message.errorMessage = "Request was aborted";
-			return message;
-		}
-
-		it("retries a boundary-only abort and still settles one carrying output", () => {
-			const boundary = abortedTurn([
-				{ type: "fallback", from: { model: "claude-opus-5-5" }, to: { model: "claude-opus-4-8" } },
-			]);
-			expect(new TurnRecovery(createHost(model, modelRegistry)).isRetryableReasonlessAbort(boundary)).toBe(true);
-
-			const withOutput = abortedTurn([
-				{ type: "fallback", from: { model: "claude-opus-5-5" }, to: { model: "claude-opus-4-8" } },
-				{ type: "text", text: "Partial answer" },
-			]);
-			expect(new TurnRecovery(createHost(model, modelRegistry)).isRetryableReasonlessAbort(withOutput)).toBe(false);
-		});
+		[
+			"ignores a recorded role whose assignment no longer matches",
+			model,
+			"vision",
+			{ default: SONNET, vision: MINI },
+			{ vision: [MINI], default: [MINI] },
+			"default",
+		],
+		// #12421: resolving no chain let a wait past retry.maxDelayMs fail fast; the walk that produced the hop stays
+		// reachable first through the pinned active fallback role, so attaching `default` cannot displace it.
+		[
+			"attaches the default chain to an ephemeral hop that is not default's primary (#12421)",
+			mini,
+			"fallback",
+			{ default: SONNET },
+			{ default: [SONNET] },
+			"default",
+		],
+	])("%s", (_label, current, lastModelChangeRole, modelRoles, fallbackChains, expected) => {
+		const recovery = rec({ lastModelChangeRole, modelRoles, fallbackChains }, current);
+		expect(recovery.resolveRetryFallbackRole(`${current.provider}/${current.id}`, current)).toBe(expected);
 	});
 
 	it("does not inherit the main session's active fallback role for an explicitly unpinned owner (#15101)", () => {
-		const selector = `${model.provider}/${model.id}`;
 		const recovery = new TurnRecovery(
-			createHost(model, modelRegistry, {
-				fallbackChains: { default: ["openai/gpt-4o"], advisor: ["openai/gpt-4o-mini"] },
-				modelRoles: { advisor: selector },
+			createHost(model, {
+				fallbackChains: { default: ["openai/gpt-4o"], advisor: [MINI] },
+				modelRoles: { advisor: SONNET },
 			}),
-			{ initialRetryFallback: { role: "default", originalSelector: selector, originalThinkingLevel: undefined } },
+			{ initialRetryFallback: { role: "default", originalSelector: SONNET, originalThinkingLevel: undefined } },
 		);
-		expect(recovery.retryFallbackChainKeys(selector, model, { pinnedRole: undefined, roleHint: "advisor" })).toEqual([
+		expect(recovery.retryFallbackChainKeys(SONNET, model, { pinnedRole: undefined, roleHint: "advisor" })).toEqual([
 			"advisor",
 		]);
-		expect(recovery.retryFallbackChainKeys(selector, model, { roleHint: "advisor" })).toEqual(["default", "advisor"]);
+		expect(recovery.retryFallbackChainKeys(SONNET, model, { roleHint: "advisor" })).toEqual(["default", "advisor"]);
+	});
+
+	// Gemini reports MALFORMED_FUNCTION_CALL when the model transcribes the call as text; a stream dying after text
+	// rendered cannot be replayed either. Both keep the committed turn and continue with a corrective reminder.
+	const malformedTextTurn = () =>
+		msg(
+			[{ type: "text", text: "```call:default_api:read{i:Read call_frame.rs,path:src/call_frame.rs:215-320}```" }],
+			{
+				errorMessage: "Generation failed with finish reason: MALFORMED_FUNCTION_CALL",
+			},
+		);
+	const stalledTextTurn = (
+		content: Block[] = [{ type: "text", text: "Here is the first half of the answ" }],
+		errorMessage = "Anthropic stream stalled while waiting for the next event",
+	) => msg(content, { errorMessage, errorId: AIError.create(AIError.Flag.Transient) });
+
+	it.each<[string, () => AssistantMessage, (r: TurnRecovery, m: AssistantMessage) => boolean, string, string]>([
+		[
+			"malformed function call",
+			malformedTextTurn,
+			(r, m) => r.handleMalformedFunctionCallStop(m),
+			"malformed",
+			"malformed-function-call-retry",
+		],
+		[
+			"committed-text stream stall",
+			stalledTextTurn,
+			(r, m) => r.handleCommittedTextStreamStall(m),
+			"Continue exactly where it stopped",
+			"stream-stall-continue",
+		],
+	])("continues a %s once replay is refused, capped per prompt", (_label, turn, handle, phrase, source) => {
+		const message = turn();
+		const { recovery, messages, continues } = continuationHost(message);
+		expect(recovery.isRetryableError(message)).toBe(false);
+		expect(recovery.classifyResolvedInterruptedToolTurn(message)).toBeUndefined();
+		expect(handle(recovery, message)).toBe(true);
+		expect(messages[0]).toBe(message);
+		const text = reminderText(messages[1]);
+		expect(text).toContain(phrase);
+		expect(text).toContain("Attempt #1/3");
+		expect(continues).toEqual([source]);
+
+		expect(handle(recovery, message)).toBe(true);
+		expect(handle(recovery, message)).toBe(true);
+		expect(handle(recovery, message)).toBe(false);
+		expect(continues).toHaveLength(3);
+		recovery.resetForNewPrompt();
+		expect(handle(recovery, message)).toBe(true);
+	});
+
+	it("ignores errors that are not malformed function calls", () => {
+		const message = msg([TEXT], { errorMessage: "500 Internal Server Error" });
+		const { recovery, messages, continues } = continuationHost(message);
+		expect(recovery.handleMalformedFunctionCallStop(message)).toBe(false);
+		expect(messages).toHaveLength(1);
+		expect(continues).toEqual([]);
+	});
+
+	it.each([
+		"Stream closed with error code NGHTTP2_INTERNAL_ERROR",
+		"OpenAI responses stream closed before a terminal response event was received",
+		"The socket connection was closed unexpectedly before the response completed",
+		// A proxy that cuts the upstream stream substitutes an in-band error frame for the missing terminal event.
+		"Anthropic stream envelope error: error frame received before message_stop (type=server_error code=upstream_stream_truncated): [upstream stream truncated (no completion event; 0 text chars)]",
+	])("resumes committed text after %s", errorMessage => {
+		const message = stalledTextTurn(undefined, errorMessage);
+		const { recovery, continues } = continuationHost(message);
+		expect(recovery.handleCommittedTextStreamStall(message)).toBe(true);
+		expect(continues).toEqual(["stream-stall-continue"]);
+	});
+
+	it("resumes a Factory Droid Gemini text stream that ends without a finish reason", async () => {
+		const truncated = JSON.stringify({
+			candidates: [{ content: { role: "model", parts: [{ text: "Here is the first half" }] } }],
+		});
+		const message = await streamFactoryDroidGemini(
+			factoryGemini(),
+			{ messages: [{ role: "user", content: "hi", timestamp: 1 }] },
+			{
+				baseUrl: "https://api.factory.ai/api/llm/g/v1",
+				headers: { "x-api-provider": "google" },
+				fetch: captureFetch([], [truncated]),
+			},
+		).result();
+		const { recovery, continues } = continuationHost(message);
+		expect(recovery.handleCommittedTextStreamStall(message)).toBe(true);
+		expect(continues).toEqual(["stream-stall-continue"]);
+	});
+
+	it("continues a Codex turn the native lane dropped over omp's steer after committed text", () => {
+		const astra = bundled("openai-codex", "gpt-6-astra");
+		const message = msg(
+			[{ type: "text", text: "RoboOMP's attribution is already in. I'll squash" }],
+			{
+				errorMessage:
+					"Codex error event: The experimental native turn lane cannot accept stateful WebSocket messages while a native turn is running. Start a new independent response.create turn instead. (code=unsupported_native_inflight_message)",
+			},
+			astra,
+		);
+		const { recovery, messages, continues } = continuationHost(message, {}, astra);
+		expect(recovery.isRetryableError(message)).toBe(false);
+		expect(recovery.handleCommittedTextStreamStall(message)).toBe(true);
+		expect(messages[0]).toBe(message);
+		expect(continues).toEqual(["stream-stall-continue"]);
+	});
+
+	it("leaves uncommitted text, tool turns, other errors, and disabled retry to the error path", () => {
+		const cases: Array<[AssistantMessage, boolean]> = [
+			[stalledTextTurn(), false],
+			[stalledTextTurn([{ type: "text", text: "Reading it now" }, call()]), true],
+			[stalledTextTurn([THINK]), true],
+			[stalledTextTurn(undefined, "500 Internal Server Error"), true],
+		];
+		for (const [message, textOutputCommitted] of cases) {
+			const { recovery, messages, continues } = continuationHost(message, { textOutputCommitted });
+			expect(recovery.handleCommittedTextStreamStall(message)).toBe(false);
+			expect(messages).toHaveLength(1);
+			expect(continues).toEqual([]);
+		}
+		const message = stalledTextTurn();
+		const { recovery, continues } = continuationHost(message);
+		recovery.setAutoRetryEnabled(false);
+		expect(recovery.handleCommittedTextStreamStall(message)).toBe(false);
+		expect(continues).toEqual([]);
+	});
+
+	// A mid-turn server-side fallback persists a `fallback` boundary before the fallback model emits anything; an
+	// abort right there is as replay-safe as an empty turn.
+	it("retries a boundary-only reasonless abort and still settles one carrying output", () => {
+		const boundary: Block = {
+			type: "fallback",
+			from: { model: "claude-opus-5-5" },
+			to: { model: "claude-opus-4-8" },
+		};
+		const aborted = (content: Block[]) =>
+			msg(content, { stopReason: "aborted", errorMessage: "Request was aborted" });
+		expect(rec().isRetryableReasonlessAbort(aborted([boundary]))).toBe(true);
+		expect(rec().isRetryableReasonlessAbort(aborted([boundary, { type: "text", text: "Partial answer" }]))).toBe(
+			false,
+		);
 	});
 });

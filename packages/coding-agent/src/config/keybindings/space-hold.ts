@@ -132,9 +132,9 @@ export class SpaceHoldGesture {
 			try {
 				handler.onStart();
 			} finally {
-				// Arm only after onStart returns: a synchronous start (opening the microphone) can block the loop
-				// past the release window, and that block is not an idle gap between repeats.
-				if (this.#activeKey !== undefined) this.#armRelease();
+				// Arm only once onStart returns: a synchronous start (opening the microphone) can block the
+				// loop past the release window, and that block is not an idle gap between repeats (#16121).
+				if (this.#activeKey === candidate) this.#armRelease();
 			}
 		}
 		return "swallow";

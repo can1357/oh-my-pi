@@ -3,7 +3,7 @@
  * summary, the AI staging prompt) and the multi-line commit description,
  * each a `{ text, cursor }` value (UTF-16 caret) the sidebar owns.
  */
-import type { KeyEvent, TextEdit } from "@oh-my-pi/pi-tui";
+import type { KeyEvent } from "@oh-my-pi/pi-tui";
 import { editLine, type LineState } from "../../overlays/settings/line-edit";
 
 /** An empty field. */
@@ -12,12 +12,6 @@ export const EMPTY_LINE: LineState = { text: "", cursor: 0 };
 /** A field holding `text` with the caret at its end. */
 export function lineAt(text: string): LineState {
 	return { text, cursor: text.length };
-}
-
-/** A terminal's `edit` event applied to a field; undefined when it is stale (its `len` is not the field's). */
-export function applyTextEdit(line: LineState, edit: TextEdit): LineState | undefined {
-	if (edit.len !== line.text.length) return undefined;
-	return { text: `${line.text.slice(0, edit.from)}${edit.text}${line.text.slice(edit.to)}`, cursor: edit.cursor };
 }
 
 /** The logical line holding `cursor`, and the caret's offset in it. */

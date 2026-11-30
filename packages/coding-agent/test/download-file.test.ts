@@ -1,12 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { downloadFile } from "@oh-my-pi/pi-coding-agent/downloads/file";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { asGlobalFetch } from "./helpers/fetch-mock";
 
 function mockDownloadResponse(response: Response): void {
-	const fetchMock: typeof globalThis.fetch = Object.assign(async () => response, {
-		preconnect: globalThis.fetch.preconnect,
-	});
-	vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock);
+	vi.spyOn(globalThis, "fetch").mockImplementation(asGlobalFetch(() => response));
 }
 
 describe("tool asset downloads", () => {

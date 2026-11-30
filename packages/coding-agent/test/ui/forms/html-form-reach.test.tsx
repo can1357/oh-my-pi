@@ -3,20 +3,15 @@ import { expect, test } from "bun:test";
 import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { parseHtmlForm } from "../../../src/tools/html-form/parse";
 import { HtmlFormDialog, HtmlFormModel } from "../../../src/ui/forms/html-form";
-import "../../../src/ui/styles/dock/covering";
 import "../../../src/ui/styles/panels/ask-dialog";
 
-function long(id: string): string {
-	const paragraph = "Keep this context readable while moving between the questions. ".repeat(20);
-	return `${id}-START ${paragraph}\n\n${paragraph}${id}-END`;
-}
-
-function paragraphs(id: string): string {
-	return long(id)
+const paragraph = "Keep this context readable while moving between questions. ".repeat(20);
+const long = (id: string) => `${id}-START ${paragraph}\n\n${paragraph}${id}-END`;
+const paragraphs = (id: string) =>
+	long(id)
 		.split("\n\n")
 		.map(text => `<p>${text}</p>`)
 		.join("");
-}
 
 function question(
 	n: number,
@@ -68,15 +63,12 @@ const LAYOUTS: Record<string, string> = {
 	"textarea-first": between("textarea"),
 };
 
-const SIZES = [
-	{ columns: 40, rows: 16 },
-	{ columns: 60, rows: 24 },
-	{ columns: 100, rows: 40 },
-	{ columns: 160, rows: 60 },
-];
-const DOCKS = ["bare", "widgets"] as const;
+// Narrow and wide terminals bound the wrapping/scrolling behavior; all layouts meet both dock modes.
 const CASES = Object.entries(LAYOUTS).flatMap(([layout, html]) =>
-	SIZES.flatMap(size => DOCKS.map(dock => ({ layout, html, ...size, dock }))),
+	(["bare", "widgets"] as const).flatMap(dock => [
+		{ layout, html, dock, columns: 40, rows: 16 },
+		{ layout, html, dock, columns: 160, rows: 60 },
+	]),
 );
 
 function markers(text: string): string[] {
@@ -91,23 +83,20 @@ test.each(CASES)(
 		const dataStates = new Set([initialData]);
 		const expected = [...new Set(markers(html))];
 		const seen = new Set<string>();
+		const dialog = (key: string) => <HtmlFormDialog key={key} model={model} terminalRows={() => rows} />;
 		const term = createTestTerminal(
 			() => ({
 				dock:
-					dock === "bare" ? (
-						<HtmlFormDialog model={model} terminalRows={() => rows} />
-					) : (
-						[
-							<col key="ask" role="omp.dock.covering">
-								<HtmlFormDialog model={model} terminalRows={() => rows} />
-							</col>,
-							<col key="widgets">
-								{Array.from({ length: 10 }, (_, i) => (
-									<text key={`w${i}`} spans={[{ t: `widget ${i + 1}` }]} />
-								))}
-							</col>,
-						]
-					),
+					dock === "bare"
+						? dialog("form")
+						: [
+								dialog("ask"),
+								<col key="widgets">
+									{Array.from({ length: 10 }, (_, i) => (
+										<text key={`w${i}`} spans={[{ t: `widget ${i + 1}` }]} />
+									))}
+								</col>,
+							],
 			}),
 			{ columns, rows },
 		);
@@ -119,8 +108,7 @@ test.each(CASES)(
 			return JSON.stringify([visible, model.active(), model.row(), model.dropdown()]);
 		};
 		try {
-			const root = term.surface.dock()[0]!;
-			term.focus(dock === "widgets" ? root.children()[0]! : root);
+			term.focus(term.surface.dock()[0]!);
 			capture();
 			for (let presses = 0; presses < 400 && model.active() !== "submit"; presses++) {
 				term.press("down");

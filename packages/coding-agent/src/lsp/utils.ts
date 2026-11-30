@@ -64,6 +64,20 @@ export function sortDiagnostics(diagnostics: Diagnostic[]): Diagnostic[] {
 	});
 }
 
+/** `diagnostics` with repeats of one range and message dropped (servers often agree), sorted for display. */
+export function uniqueSortedDiagnostics(diagnostics: readonly Diagnostic[]): Diagnostic[] {
+	const seen = new Set<string>();
+	const unique: Diagnostic[] = [];
+	for (const d of diagnostics) {
+		const key = `${d.range.start.line}:${d.range.start.character}:${d.range.end.line}:${d.range.end.character}:${d.message}`;
+		if (!seen.has(key)) {
+			seen.add(key);
+			unique.push(d);
+		}
+	}
+	return sortDiagnostics(unique);
+}
+
 function diagnosticFingerprint(d: Diagnostic): string {
 	return `${d.range.start.line}:${d.range.start.character}:${d.range.end.line}:${d.range.end.character}:${d.source ?? ""}:${d.message}`;
 }

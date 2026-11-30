@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -10,6 +10,7 @@ import { logger, removeWithRetries } from "@oh-my-pi/pi-utils";
 const tempRoots: string[] = [];
 
 afterEach(async () => {
+	mock.restore();
 	clearClaudePluginRootsCache();
 	for (const root of tempRoots.splice(0)) {
 		await removeWithRetries(root);
@@ -69,88 +70,35 @@ describe("getEnabledPlugins cache", () => {
 	});
 });
 
-// A malformed or unreadable project plugin-overrides.json must not silently act
-// as {} (re-enabling project-disabled plugins and dropping project settings):
-// a non-ENOENT failure emits a structured warning carrying the offending path,
-// while the {} fallback and ENOENT silence are preserved.
-describe("project plugin-overrides.json", () => {
-	async function writeOverrides(cwd: string, contents: string): Promise<string> {
-		const overridesPath = path.join(cwd, ".omp", "plugin-overrides.json");
-		await fs.mkdir(path.join(cwd, ".omp"), { recursive: true });
-		await Bun.write(overridesPath, contents);
-		return overridesPath;
-	}
-
-	/** First warn() call about plugin overrides, with its message and path detail. */
-	function overridesWarning(warn: {
-		mock: { calls: Array<[message: string, details?: Record<string, unknown>]> };
-	}): { message: unknown; path: unknown } | undefined {
-		for (const [message, details] of warn.mock.calls) {
-			if (details === undefined) continue;
-			const { path } = details;
-			if (String(message).includes("plugin overrides")) return { message, path };
-		}
-		return undefined;
-	}
-
-	test("a malformed file is diagnosed instead of silently vanishing", async () => {
-		const { home, cwd } = await plantRoot("omp-plugin-overrides-malformed-");
-		const overridesPath = await writeOverrides(cwd, "{ not valid json");
-
+describe("project plugin overrides", () => {
+	test.each([
+		["missing", undefined, ["declared-plugin"]],
+		["malformed", "{ not valid json", ["declared-plugin"]],
+		["disabled", JSON.stringify({ disabled: ["declared-plugin"] }), []],
+	] as const)("handles %s overrides during discovery", async (scenario, contents, names) => {
+		const { home, cwd } = await plantRoot("omp-plugin-overrides-");
+		const overrides = path.join(cwd, ".omp", "plugin-overrides.json");
+		if (contents !== undefined) await Bun.write(overrides, contents);
 		const warn = spyOn(logger, "warn").mockImplementation(() => {});
-		try {
-			const plugins = await getEnabledPlugins(cwd, { home });
-			// Fallback semantics preserved: overrides degrade to {} instead of
-			// failing plugin collection.
-			expect(plugins.map(plugin => plugin.name)).toEqual(["declared-plugin"]);
-			// Contract: the dropped overrides MUST be reported with the path.
-			const warning = overridesWarning(warn);
-			expect(warning).toBeDefined();
-			expect(String(warning?.message)).toContain("plugin overrides");
-			expect(warning?.path).toBe(overridesPath);
-		} finally {
-			warn.mockRestore();
-		}
+		expect((await getEnabledPlugins(cwd, { home })).map(plugin => plugin.name)).toEqual([...names]);
+		if (scenario === "malformed") {
+			expect(warn).toHaveBeenCalledWith(
+				expect.stringContaining("plugin overrides"),
+				expect.objectContaining({ path: overrides }),
+			);
+		} else expect(warn).not.toHaveBeenCalled();
 	});
 
-	test("getPluginSettings surfaces the same diagnostic for a malformed file", async () => {
+	test("diagnoses a malformed override when reading settings directly", async () => {
 		const { cwd, pluginsDir } = await plantRoot("omp-plugin-overrides-settings-");
-		const overridesPath = await writeOverrides(cwd, "{ not valid json");
-
-		const getPluginsLockfile = spyOn(piUtils, "getPluginsLockfile").mockReturnValue(
-			path.join(pluginsDir, "omp-plugins.lock.json"),
+		const overrides = path.join(cwd, ".omp", "plugin-overrides.json");
+		await Bun.write(overrides, "{ not valid json");
+		spyOn(piUtils, "getPluginsLockfile").mockReturnValue(path.join(pluginsDir, "omp-plugins.lock.json"));
+		const warn = spyOn(logger, "warn").mockImplementation(() => {});
+		expect(await getPluginSettings("declared-plugin", cwd)).toEqual({});
+		expect(warn).toHaveBeenCalledWith(
+			expect.stringContaining("plugin overrides"),
+			expect.objectContaining({ path: overrides }),
 		);
-		const warn = spyOn(logger, "warn").mockImplementation(() => {});
-		try {
-			const settings = await getPluginSettings("declared-plugin", cwd);
-			expect(settings).toEqual({});
-			const warning = overridesWarning(warn);
-			expect(warning).toBeDefined();
-			expect(warning?.path).toBe(overridesPath);
-		} finally {
-			warn.mockRestore();
-			getPluginsLockfile.mockRestore();
-		}
-	});
-
-	test("a missing file stays silent", async () => {
-		const { home, cwd } = await plantRoot("omp-plugin-overrides-missing-");
-
-		const warn = spyOn(logger, "warn").mockImplementation(() => {});
-		try {
-			const plugins = await getEnabledPlugins(cwd, { home });
-			expect(plugins.map(plugin => plugin.name)).toEqual(["declared-plugin"]);
-			expect(warn).not.toHaveBeenCalled();
-		} finally {
-			warn.mockRestore();
-		}
-	});
-
-	test("a valid file still disables its plugin", async () => {
-		const { home, cwd } = await plantRoot("omp-plugin-overrides-valid-");
-		await writeOverrides(cwd, JSON.stringify({ disabled: ["declared-plugin"] }));
-
-		const plugins = await getEnabledPlugins(cwd, { home });
-		expect(plugins.map(plugin => plugin.name)).toEqual([]);
 	});
 });
