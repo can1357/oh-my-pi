@@ -36,6 +36,7 @@
 - Wide tables in `ask` forms wrap each cell within its column instead of cutting rows off with `…` ([#21176](https://github.com/can1357/oh-my-pi/issues/21176))
 - Removed the documented `PI_TUI_TSP_RECORD` variable, which no longer records anything ([#21095](https://github.com/can1357/oh-my-pi/issues/21095))
 - `pgrep`, `pkill`, and `pidwait` in the bash tool read patterns as the system tools do (POSIX extended regular expressions), so a pattern macOS rejects, such as `a||b`, is an error instead of matching every process. `pkill` also refuses to signal more than 32 processes, or every process it may signal, and refuses `-v`; `-0` probes still run
+- `omp --restore` and `/restart` no longer run a cut-off tool call again once it had started; the model answers from the call's recorded or unknown outcome instead
 - Chrome panel sessions now act in the tab you sent the prompt from instead of opening a background tab, unless you ask for a new one
 - Auto-QA reports no longer carry a configured secret that the model quoted by its placeholder
 - A Claude `Refusal (reasoning_extraction)` caused by other models' reasoning is now retried once without it even when Claude is served under an id omp does not recognize (such as Databricks' `databricks-claude-*`), instead of ending the turn ([#21172](https://github.com/can1357/oh-my-pi/issues/21172))
