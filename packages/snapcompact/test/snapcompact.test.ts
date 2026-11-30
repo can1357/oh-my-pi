@@ -328,6 +328,26 @@ describe("shape resolution", () => {
 		expect(shapeFor("gpt-6.1-sol")).toMatchObject({ cellWidth: 8, cellHeight: 22, frameSize: 1568 });
 	});
 
+	it("draws an unmeasured reader at the edge its own processor keeps", () => {
+		// DeepSeek V4.1 Flash bills a 42px merged cell up to 1,024 tokens and
+		// shrinks anything larger to 31×31 cells (1,302px) on arrival. Drawing at
+		// its old 1568px tier delivered ~6.6px glyphs from an 8px cell; 1,302px
+		// keeps the same 994-token bill and hands the model the drawn cell.
+		const deepseek = { api: "openai-completions", id: "deepseek-flash", provider: "deepseek" } as const;
+		expect(snapcompact.resolveShape(deepseek)).toMatchObject({ cellWidth: 8, cellHeight: 22, frameSize: 1302 });
+		expect(snapcompact.resolveShape(deepseek).frameTokenEstimate).toBe(994);
+		// A configured frame size still wins: the reader cap is a default, not a clamp.
+		expect(
+			snapcompact.resolveShape({ ...deepseek, snapcompactShape: { variant: "8on22-bw", frameSize: 1568 } })
+				.frameSize,
+		).toBe(1568);
+		// Measured shapes were eval-picked at their drawn size, so they keep
+		// rendering through the reader's downscale (Claude standard tier: 1,568px
+		// drawn, 1,092px delivered).
+		expect(snapcompact.resolveShape({ api: "anthropic-messages", id: "claude-opus-4-6" }).frameSize).toBe(1568);
+		expect(snapcompact.resolveShape({ api: "anthropic-messages", id: "claude-opus-4-7" }).frameSize).toBe(1932);
+	});
+
 	it("detects the ideal shape from the model id across gateways", () => {
 		// A high-res Claude served through an OpenAI-compatible gateway keeps
 		// its own geometry (tracked 8x13), its 1932px frame, and Anthropic's

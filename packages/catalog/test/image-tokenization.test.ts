@@ -6,6 +6,7 @@ import {
 	imageTokens,
 	resolveImageMaxEdge,
 	resolveImageTokenization,
+	unresizedImageEdge,
 } from "@oh-my-pi/pi-catalog/compat/image-tokenization";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
@@ -409,6 +410,38 @@ describe("deliveredImageSize", () => {
 			if (!delivered) throw new Error(`no delivered size for ${rule.regime} ${width}x${height}`);
 			expect(deliveredImageSize(rule, delivered, detail)).toEqual(delivered);
 			expect(imageTokens(rule, delivered, detail)).toBe(imageTokens(rule, { width, height }, detail));
+		}
+	});
+});
+
+describe("unresizedImageEdge", () => {
+	it("names the largest square the reader's processor hands over unchanged", () => {
+		// 39 and 69 whole 28px patches fit the standard and high-res visual-token budgets.
+		expect(unresizedImageEdge(STANDARD)).toBe(39 * 28);
+		expect(unresizedImageEdge(HIRES)).toBe(69 * 28);
+		// OpenAI `original` holds a 100×100 patch budget, `high` 50×50, `low` only its edge.
+		expect(unresizedImageEdge(GPT_PATCH, "original")).toBe(100 * 32);
+		expect(unresizedImageEdge(GPT_PATCH, "high")).toBe(50 * 32);
+		expect(unresizedImageEdge(GPT_PATCH, "low")).toBe(512);
+		// 31 merged 42px cells: 31 × 32 + 2 = 994 tokens, under the 1,024 cap.
+		expect(unresizedImageEdge(DEEPSEEK_PATCH)).toBe(1302);
+		expect(unresizedImageEdge({ regime: "fixed", tokens: 1120 })).toBeUndefined();
+	});
+
+	it("is the delivered size, and one patch larger actually resizes", () => {
+		for (const [rule, detail] of [
+			[STANDARD, undefined],
+			[HIRES, undefined],
+			[DEEPSEEK_PATCH, undefined],
+			[GPT_PATCH, "high"],
+			[GPT_PATCH, "original"],
+		] as [ImageTokenization, "high" | "original" | undefined][]) {
+			const edge = unresizedImageEdge(rule, detail);
+			if (edge === undefined) throw new Error(`no unresized edge for ${rule.regime}`);
+			expect(deliveredImageSize(rule, { width: edge, height: edge }, detail)).toEqual({ width: edge, height: edge });
+			if (rule.regime === "openai-patch" && rule[detail ?? rule.auto].patchBudget === undefined) continue;
+			const next = deliveredImageSize(rule, { width: edge + 1, height: edge + 1 }, detail);
+			expect(next?.width).toBeLessThan(edge + 1);
 		}
 	});
 });

@@ -300,3 +300,31 @@ export function deliveredImageSize(
 			return deepseekResize(size, rule);
 	}
 }
+
+/**
+ * Largest square edge `rule`'s processor hands the model unchanged: the size at which
+ * {@link deliveredImageSize} is the identity, i.e. the glyphs a caller drew arrive at the size they were drawn.
+ * Undefined when the rule names no pixel grid (`fixed`) or resizes only for the pixel-edge fit, so a caller can
+ * keep its own size instead of pre-shrinking.
+ *
+ * Only `openai-patch` reads `detail`; pass the level the request sends.
+ */
+export function unresizedImageEdge(rule: ImageTokenization, detail?: ImageDetail): number | undefined {
+	switch (rule.regime) {
+		case "fixed":
+			return undefined;
+		case "anthropic-patch":
+			// ceil(edge / 28)² ≤ maxTokens and edge ≤ maxEdge, as one bisected long edge.
+			return Math.min(rule.maxEdge, Math.floor(Math.sqrt(rule.maxTokens)) * ANTHROPIC_PATCH_PX) || undefined;
+		case "openai-patch": {
+			const sizing = rule[openAiLevel(rule, detail)];
+			if (sizing.patchBudget === undefined) return sizing.maxEdge;
+			return Math.min(sizing.maxEdge, Math.floor(Math.sqrt(sizing.patchBudget)) * OPENAI_PATCH_PX) || undefined;
+		}
+		case "deepseek-patch": {
+			// n×n merged 3x3 grid with the newline per row and two delimiters: n * (n + 1) + 2 ≤ maxTokens.
+			const cells = Math.floor((Math.sqrt(4 * rule.maxTokens - 7) - 1) / 2);
+			return cells * rule.patchSize * rule.downsample || undefined;
+		}
+	}
+}

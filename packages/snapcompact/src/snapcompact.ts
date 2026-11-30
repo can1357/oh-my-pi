@@ -65,6 +65,7 @@ import {
 	resolveImageMaxEdge,
 	resolveImageTokenization,
 	resolveSnapcompactVariant,
+	unresizedImageEdge,
 } from "@oh-my-pi/pi-catalog/compat/image-tokenization";
 import { resolveImageCountBudget, resolveInlineImageByteBudget } from "@oh-my-pi/pi-catalog/compat/request-size";
 import { classifyModel, compareRevision, parseRevision } from "@oh-my-pi/pi-catalog/identity";
@@ -432,7 +433,12 @@ export function resolveShape(model?: ShapeTarget, variant?: ShapeVariantName | "
 	if (variant && variant !== "auto") return priceShape(fitHostImageEdge(SHAPE_VARIANTS[variant], model), model);
 	const ideal = configuredShape(model) ?? (model?.id ? idealShapeVariant(model.id, model) : undefined);
 	const base = SHAPE_VARIANTS[ideal?.variant ?? FAMILY_VARIANT[apiFamily(model?.api)]];
-	return priceShape(fitHostImageEdge(ideal?.frameSize ? { ...base, frameSize: ideal.frameSize } : base, model), model);
+	const sized = fitHostImageEdge(ideal?.frameSize ? { ...base, frameSize: ideal.frameSize } : base, model);
+	// A measured shape was eval-picked at its drawn size, so it keeps rendering
+	// through the reader's own downscale. An unmeasured one has no such evidence:
+	// draw it no larger than the reader's processor keeps, so the glyphs arrive at
+	// the size they were drawn instead of being silently shrunk.
+	return priceShape(ideal === undefined ? fitReaderResizeEdge(sized, model) : sized, model);
 }
 
 /** The model's configured shape. An unknown variant name is ignored, and a
@@ -451,6 +457,20 @@ function configuredShape(target: ShapeTarget | undefined): IdealShape | undefine
 function fitHostImageEdge(base: ShapeGeometry, target: ShapeTarget | undefined): ShapeGeometry {
 	const maxEdge = target ? resolveImageMaxEdge(target) : undefined;
 	return maxEdge !== undefined && base.frameSize > maxEdge ? { ...base, frameSize: maxEdge } : base;
+}
+
+/**
+ * Shrink `base` to the longest edge `target`'s own image processor keeps, so it
+ * does not resample the frame before the model reads it. This is the processor's
+ * resize, distinct from the host transport's `image-max-edge` ({@link fitHostImageEdge}):
+ * DeepSeek, for one, shrinks any frame past its 1,024-token grid on arrival.
+ */
+function fitReaderResizeEdge(base: ShapeGeometry, target: ShapeTarget | undefined): ShapeGeometry {
+	if (!target) return base;
+	const rule = resolveImageTokenization(target);
+	const resizeEdge = rule ? unresizedImageEdge(rule, frameBilling(target).imageDetail) : undefined;
+	if (resizeEdge === undefined || resizeEdge < MIN_CONFIGURED_FRAME_SIZE || base.frameSize <= resizeEdge) return base;
+	return { ...base, frameSize: resizeEdge };
 }
 
 const CJK_HEAVY_MIN_WIDE_CHARS = 8;

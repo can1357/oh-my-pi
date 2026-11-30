@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `unresizedImageEdge()` to report the largest square edge an `image-tokenization` rule hands the model unchanged, for callers that draw images at the size the reader will actually see.
+
 ## [19.3.0] - 2026-11-28
 
 ### Breaking Changes
@@ -443,6 +447,13 @@
 
 ### Added
 
+- Added the `lithosai` provider for LithosAI's hosted inference engine (`https://api.lithosai.cloud/v1`). The organization-scoped `/v1/models` roster is discovered at runtime and keyed on both the credential and the endpoint, so no rows are frozen into the catalog ([#14206](https://github.com/can1357/oh-my-pi/pull/14206) by [@iacore](https://github.com/iacore))
+- Added LithosAI per-tier pricing and context windows for all 13 roster models. Discovery publishes no tariffs, so rows previously reported a zeroed cost; the rates now come from the vendor's console ([#14206](https://github.com/can1357/oh-my-pi/pull/14206) by [@iacore](https://github.com/iacore))
+
+### Fixed
+
+- LithosAI roster rows no longer report as non-reasoning: every tier id now advertises DeepSeek's `low`/`high`/`max` effort ladder with `none` as the documented off state, and the endpoint's image input and output ceiling are declared instead of left at the discovery defaults ([#14206](https://github.com/can1357/oh-my-pi/pull/14206) by [@iacore](https://github.com/iacore))
+## [18.10.2] - 2026-10-12
 - Added `nextBuildPriceChange(cost, now)` to identify when a model's dated pricing card may change, allowing callers to safely reuse earlier builds until that time.
 - Added the `selector-revision-suffix` catalog axis for Google Vertex, so `google-vertex/claude-opus-4-8` resolves exactly to `claude-opus-4-8@default`.
 
@@ -1089,6 +1100,9 @@
 
 ### Added
 
+- `stream-revision` compat axis (`compat.streamRevision`): whether a wire can rewrite text it has already streamed. Kimi (class rule) and Amazon Bedrock declare `possible`; every other wire is append-only, which is what lets the transcript retire finished streamed rows into terminal scrollback mid-turn ([#11276](https://github.com/can1357/oh-my-pi/issues/11276)).
+- Added `buildDiscoveredModel` helper for custom providers
+- Added support for glob-based patterns in identity overrides
 - Expanded OpenRouter provider support with embedding, reranking, video generation, text-to-speech, and speech-to-text capabilities, including five new speech-to-text models.
 - Added speech-to-text support to the OpenAI provider.
 
