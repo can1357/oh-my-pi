@@ -3,7 +3,9 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgThemeDark } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { getProjectAgentDir } from "@oh-my-pi/pi-utils";
+import { isMap, parseDocument } from "yaml";
 import { readYaml, useSettingsSandbox } from "../helpers/tcodingagen35-settings";
 
 // A hand-maintained config like the one in #11477: comments, a quoted scalar, blank lines, a list
@@ -99,5 +101,18 @@ theme:
 			shared: { default: "a/b" },
 			modelRoles: { default: "a/b", smol: "c/d" },
 		});
+	});
+
+	it("keeps one entry when the changed key is a number in the file", async () => {
+		// The document holds `1:` as the number 1; editing it by the string path "1" would add `"1":` beside it.
+		await Bun.write(box.configPath, "# chains\nretry:\n  fallbackChains:\n    1: [a/b]\n");
+		const settings = await load();
+
+		cfgRetryFallbackChains.setEntry(settings, "1", ["c/d"]);
+		await settings.flush();
+
+		const chains = parseDocument(readText()).getIn(["retry", "fallbackChains"]);
+		expect(isMap(chains) ? chains.items.length : 0).toBe(1);
+		expect(await readYaml(box.configPath)).toEqual({ retry: { fallbackChains: { 1: ["c/d"] } } });
 	});
 });
