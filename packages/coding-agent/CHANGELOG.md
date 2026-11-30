@@ -17,6 +17,7 @@
 - `ask` can put rapid-fire yes/no questions as a `<booldeck>` deck of `<card>`s with pictures, SVG or Mermaid diagrams: swipe right for yes, left for no, up to skip, with undo. Tern lets you throw cards with the pointer; the terminal draws them as 3D ASCII cards that tilt, fly off and settle, decided with ←/→/↑. Answers arrive as `true`/`false` per card.
 - `ask` forms draw `<pre class="mermaid">` diagrams, and the terminal now draws `<img>` pictures instead of naming them.
 - `tui.codeFrame` (Appearance → Display → Frame Code Blocks, off by default) draws code blocks between dashed hairlines, the top one carrying the language, instead of ``` rows; terminal only ([#20913](https://github.com/can1357/oh-my-pi/pull/20913) by [@wapenshaw](https://github.com/wapenshaw))
+- In Tern, the `/model` hub's `Set icon` (F7) on a provider Tern has no logo for picks the mark its pickers show: an icon, another provider's logo, or a picture file (PNG, JPEG, GIF, WebP, BMP, ICO) scaled to a square. The choice is saved under `providerIcons` in `models.yml`. With `composer.providerIcon` on, the provider's icon (that pick, else Tern's logo) leads the model name in Tern's composer bar.
 
 ### Changed
 
@@ -48,7 +49,6 @@
 - `frame.ariaSnapshot({ diff: true })` returns revisioned results per frame instead of ignoring `diff` ([#16622](https://github.com/can1357/oh-my-pi/issues/16622))
 - Python and JS eval start after the session's working directory was deleted (e.g. a removed worktree), running from the project or home directory instead of failing to spawn ([#16376](https://github.com/can1357/oh-my-pi/issues/16376))
 - A `/tan` clone of a vibe-mode session sends the parent's tool schemas (including `vibe_*`, which fail in the clone), so its first request reuses the parent's prompt cache ([#16855](https://github.com/can1357/oh-my-pi/issues/16855))
-- LiteLLM providers in `models.yml` now offer exactly the reasoning levels their deployments declare in `model_info.reasoning_effort_levels`, and a declared `none` turns thinking off ([#11353](https://github.com/can1357/oh-my-pi/issues/11353))
 - In Tern, Copy message on a sent prompt copies its images too: pasted into another omp composer, they attach again instead of leaving `[Image #1, …]` markers.
 - Service logs (`o2ctl services logs`, `read proc://<name>`, `omp ps logs`), `notify` lines and `ready.log` matches now read a line the service redrew in place (progress bars, spinners) once, in its last state, instead of piling every redraw and escape sequence onto one line.
 - CPU profiles in `/debug` performance reports and `omp debug profile` now cover the whole capture and show idle time as `(idle)`. Before, they kept only the last fraction of a second, charged idle gaps to whichever function ran next, and stopped the event-loop watchdog's sampler for the rest of the session.
@@ -65,6 +65,7 @@
 - Servers an agent starts with `cmd &` in print, JSON or ACP mode now keep running after omp exits, as they already did in RPC mode; non-interactive runs no longer remind the agent about leftover background processes.
 - `@` completion for a folder (such as `@src/`) now lists every entry in it, so you can scroll past the first 20.
 - The `@` list no longer flashes unrelated changed files on each keystroke before the real matches arrive; it narrows as you type.
+- LiteLLM providers in `models.yml` now offer exactly the reasoning levels their deployments declare in `model_info.reasoning_effort_levels`, and a declared `none` turns thinking off ([#11353](https://github.com/can1357/oh-my-pi/issues/11353))
 - In cmux browser tabs, `tab.requests({ filter })` now accepts `*` glob patterns, as other browser backends do ([#21007](https://github.com/can1357/oh-my-pi/pull/21007) by [@H4vC](https://github.com/H4vC)).
 - llama.cpp discovery now makes decision models available to the `judge` role without a custom provider entry ([#20997](https://github.com/can1357/oh-my-pi/issues/20997)).
 - Sessions with missing images, such as sessions synced from another machine, now show text placeholders and continue instead of failing every turn ([#20903](https://github.com/can1357/oh-my-pi/issues/20903), [#20906](https://github.com/can1357/oh-my-pi/pull/20906) by [@koeria](https://github.com/koeria)).
