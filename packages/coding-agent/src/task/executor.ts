@@ -77,6 +77,7 @@ import {
 	AgentLifecycleManager,
 	type AgentReviver,
 	freeAgentIdForSpawn,
+	releaseLaunchAfter,
 } from "../registry/agent-lifecycle";
 import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { ensurePersistedRoster, isCurrentSessionRosterRef } from "../registry/persisted-agents";
@@ -6027,11 +6028,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		if (releaseIrcWakes && options.deferIrcWakeRelease) options.deferIrcWakeRelease(releaseIrcWakes);
 		else releaseIrcWakes?.();
 		// The run's last step under the id, once its late cleanups settle: a second launch of it may start from there.
-		const held = heldReservation;
-		if (held) {
-			const release = () => held.registry.releaseLaunch(id, held.token);
-			if (lateCleanupsSettled) void lateCleanupsSettled.then(release);
-			else release();
+		if (heldReservation) {
+			releaseLaunchAfter(heldReservation.registry, id, heldReservation.token, lateCleanupsSettled);
 		}
 	}
 }

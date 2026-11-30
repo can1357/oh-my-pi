@@ -902,6 +902,36 @@ export class AgentIdOwnedError extends Error {
 	}
 }
 
+/** How long a launch keeps its id reserved past its end for deferred cleanup; a cleanup still running is hung. */
+export const LAUNCH_CLEANUP_DEADLINE_MS = 60_000;
+
+/**
+ * Release the launch reservation `token` of `id` once `pending` (the launch's deferred cleanup) settles, or after
+ * {@link LAUNCH_CLEANUP_DEADLINE_MS}, whichever is first, so a hung cleanup cannot lock the id for the process.
+ * With nothing pending it releases at once.
+ */
+export function releaseLaunchAfter(
+	registry: AgentRegistryApi,
+	id: string,
+	token: string,
+	pending: Promise<unknown> | undefined,
+): void {
+	if (!pending) {
+		registry.releaseLaunch(id, token);
+		return;
+	}
+	const timer = setTimeout(() => {
+		logger.warn("Released an agent id whose launch cleanup has not settled", { id });
+		registry.releaseLaunch(id, token);
+	}, LAUNCH_CLEANUP_DEADLINE_MS);
+	timer.unref?.();
+	const release = () => {
+		clearTimeout(timer);
+		registry.releaseLaunch(id, token);
+	};
+	pending.then(release, release);
+}
+
 /**
  * Whether a fresh spawn may register `id` in `registry`: no agent holds it, or the one that does is a provably-dead
  * parked corpse — no live session, no reviver — which this reclaims (#8490). Reclaiming leaves the corpse's transcript
