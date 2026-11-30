@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "bun:test";
 import { settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { type AssistantMessage, Effort } from "@oh-my-pi/pi-ai";
+import type { TranscriptEvent } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { submitInteractiveInput } from "@oh-my-pi/pi-coding-agent/main";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import { cfgHideThinkingBlock } from "@oh-my-pi/pi-coding-agent/session/settings";
@@ -8,7 +9,7 @@ import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
-import { todoReminderBlock } from "../../src/modes/controllers/event-blocks";
+
 import { nativeShell } from "../helpers/native-shell";
 import { useModeHarness } from "../helpers/tcodingagen19";
 import { createModeTerminal } from "../helpers/mode-terminal";
@@ -40,6 +41,13 @@ const message: AssistantMessage = {
 	stopReason: "stop",
 	usage: USAGE,
 	timestamp: 10,
+};
+
+const reminder: TranscriptEvent = {
+	type: "todo_reminder",
+	todos: [{ content: "Add tests", status: "in_progress" }],
+	attempt: 1,
+	maxAttempts: 3,
 };
 
 describe("turn states", () => {
@@ -110,14 +118,7 @@ describe("turn states", () => {
 
 	it("sends the todo reminder as a checklist of its own in main, hidden with tool activity", async () => {
 		const { mode } = harness;
-		mode.present(() =>
-			todoReminderBlock(
-				[{ content: "Add tests", status: "in_progress" }],
-				1,
-				3,
-				() => mode.toolActivity !== "hidden",
-			),
-		);
+		mode.presentEvent(() => reminder);
 		await using ui = await nativeShell(mode.shell);
 		const checklist = ui.node("checklist");
 		expect(parentOf(checklist).endsWith("main")).toBe(true);
@@ -128,9 +129,7 @@ describe("turn states", () => {
 
 	it("keeps the todo reminder box’s filled padding rows in terminal rows", () => {
 		const { mode } = harness;
-		const block = mode.present(() =>
-			todoReminderBlock([{ content: "Add tests", status: "in_progress" }], 1, 3, () => true),
-		);
+		const block = mode.presentEvent(() => reminder);
 		const rows = paintNode(staticEnvironment(loadThemeSync("dark"), { now: 0 }), block.node, 60).rows;
 		// A filled row above the header and one below the list; the blank row above the box is the separator's.
 		expect(rows.map(row => stripEscapes(row).trim())).toEqual([

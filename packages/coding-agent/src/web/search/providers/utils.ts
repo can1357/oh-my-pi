@@ -120,6 +120,39 @@ export function toSearchSources(
 	}));
 }
 
+/** Parsed scraper results as sources: first occurrence of each URL, at most `numResults`. */
+export function uniqueResultSources(
+	results: Iterable<{ title: string; url: string; snippet?: string }>,
+	numResults: number,
+): SearchSource[] {
+	const sources: SearchSource[] = [];
+	const seen = new Set<string>();
+	for (const result of results) {
+		if (seen.has(result.url)) continue;
+		seen.add(result.url);
+		sources.push({ title: result.title, url: result.url, snippet: result.snippet });
+		if (sources.length >= numResults) break;
+	}
+	return sources;
+}
+
+/**
+ * The error to throw when a scraper page load fails: provider errors and caller aborts pass through,
+ * the hard timeout becomes a 504, anything else a 503 naming `label` (e.g. "Mojeek search").
+ */
+export function scraperFetchError(
+	provider: SearchProviderId,
+	label: string,
+	error: unknown,
+	signal: AbortSignal,
+	callerSignal: AbortSignal | undefined,
+): unknown {
+	if (error instanceof SearchProviderError || callerSignal?.aborted) return error;
+	if (signal.aborted) return new SearchProviderError(provider, `${label} timed out.`, 504);
+	const message = error instanceof Error ? error.message : String(error);
+	return new SearchProviderError(provider, `${label} failed: ${message}`, 503);
+}
+
 /**
  * Quota/auth signals across providers. Telemetry on 15.1.7/15.1.8 showed users
  * hitting credit-exhaustion and 401/402/403 responses that were surfaced as

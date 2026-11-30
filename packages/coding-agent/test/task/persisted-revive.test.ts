@@ -75,7 +75,7 @@ function fakeMcpManager(getTools: () => Array<{ name: string; label: string }>):
 	return {
 		getTools,
 		addToolsChangedListener: () => () => {},
-		openToolScope: () => {},
+		openToolScope: () => true,
 		closeToolScope: () => [],
 		grantToolScope: () => {},
 	} as unknown as MCPManager;
@@ -221,7 +221,7 @@ interface ReviveOwnerOptions {
 
 function createFactory(cwd: string, owner: ReviveOwnerOptions = {}) {
 	const parentSession = {
-		sessionManager: { getCwd: () => cwd, getArtifactManager: () => undefined },
+		sessionManager: { getCwd: () => cwd, getArtifactManager: () => undefined, getSessionId: () => "root-session" },
 		sessionFile: path.join(cwd, "parent.jsonl"),
 		get effectiveExtensionRoots() {
 			return owner.extensionRoots?.() ?? MERGE_ROOTS;

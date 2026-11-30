@@ -8,7 +8,7 @@
  *   deferrals, but keeps consent, live credit eligibility, terminal dedupe, and account cooldown.
  */
 import { describe, expect, it } from "bun:test";
-import type { UsageReport } from "@oh-my-pi/pi-ai";
+import type { ResetCreditAccountStatus, UsageReport } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
 	ATTEMPT_COOLDOWN_MS,
@@ -16,6 +16,7 @@ import {
 	type CodexResetPlanInput,
 	IMMINENT_RESET_EXPIRY_MS,
 	isTerminalRedeemOutcome,
+	overlayLiveResetCredits,
 	planCodexResetRedemptions,
 	resetWindowMode,
 	SALVAGE_MIN_USED_FRACTION,
@@ -49,6 +50,7 @@ const CREDENTIAL_ID_BY_ACCOUNT: Record<string, number> = {
 interface AccountOpts {
 	accountId?: string;
 	email?: string;
+	orgId?: string;
 	weeklyUsed?: number;
 	weeklyResetInMs?: number;
 	primaryUsed?: number;
@@ -107,6 +109,7 @@ function report(opts: AccountOpts = {}): UsageReport {
 		metadata: {
 			accountId: o.accountId,
 			email: o.email,
+			orgId: o.orgId,
 			resetCreditCredentialId: o.credentialId ?? CREDENTIAL_ID_BY_ACCOUNT[o.accountId ?? ""] ?? 100,
 			limitReached: o.limitReached ?? true,
 		},
@@ -520,6 +523,78 @@ describe("planCodexResetRedemptions", () => {
 			});
 		expectSkip(at(ATTEMPT_COOLDOWN_MS - 1), "expiring-credit", "cooldown");
 		expect(at(ATTEMPT_COOLDOWN_MS).actions).toMatchObject([{ reason: "expiring-credit", attemptKey: IMMINENT_KEY }]);
+	});
+});
+
+describe("overlayLiveResetCredits", () => {
+	const TEAM = "acct-team";
+	const ORG = "org-team";
+	const status = (credentialId: number, email: string, active: boolean): ResetCreditAccountStatus => ({
+		provider: "openai-codex",
+		credentialId,
+		accountId: TEAM,
+		email,
+		active,
+		availableCount: 1,
+		credits: [{ id: `credit-${credentialId}`, status: "available" }],
+	});
+	const teamStatuses = [status(1, "a@team.com", false), status(2, "b@team.com", true)].map(row => ({
+		...row,
+		orgId: ORG,
+	}));
+
+	it("pins each Team member's report to its own credential, so a weekly block spends only that member's reset (#20619)", () => {
+		// Same workspace accountId, different members: A is 5h-only blocked, B is weekly blocked.
+		const reports = [
+			report({ accountId: TEAM, orgId: ORG, email: "a@team.com", primaryUsed: 1, weeklyUsed: 0.3 }),
+			report({ accountId: TEAM, orgId: ORG, email: "B@team.com", weeklyUsed: 1 }),
+		];
+		const merged = overlayLiveResetCredits(reports, teamStatuses, { synthesizeActive: true, nowMs: NOW })!;
+		expect(merged.map(r => r.metadata?.resetCreditCredentialId)).toEqual([1, 2]);
+		const planned = plan(merged, {
+			identity: { accountId: TEAM, orgId: ORG, email: "b@team.com" },
+			settings: cfg({ modes: { "5h": "no", weekly: "yes" }, expirySalvage: false }),
+		});
+		expect(planned.actions).toMatchObject([
+			{ reason: "blocked-account", window: "weekly", target: { credentialId: 2 } },
+		]);
+	});
+
+	it("keeps one login's workspaces apart when they share the email", () => {
+		const statuses = [
+			{ ...status(1, EMAIL, false), accountId: "acct-a" },
+			{ ...status(2, EMAIL, true), accountId: "acct-b" },
+		];
+		const reports = ["acct-b", "acct-a"].map(accountId => {
+			const usage = report({ accountId });
+			return { ...usage, metadata: { ...usage.metadata, accountId: undefined } };
+		});
+		const merged = overlayLiveResetCredits(reports, statuses)!;
+		expect(merged.map(r => r.metadata?.resetCreditCredentialId)).toEqual([2, 1]);
+	});
+
+	it("does not spend a reset based on a whole report with conflicting workspace scopes", () => {
+		const usage = report({ accountId: "acct-a" });
+		const mixed = {
+			...usage,
+			metadata: { ...usage.metadata, accountId: undefined },
+			limits: usage.limits.map(limit =>
+				limit.id === "openai-codex:secondary"
+					? { ...limit, scope: { ...limit.scope, accountId: "acct-b" } }
+					: limit,
+			),
+		};
+		const merged = overlayLiveResetCredits([mixed], [{ ...status(1, EMAIL, false), accountId: "acct-a" }]);
+		expect(plan(merged).actions).toEqual([]);
+	});
+
+	it("strips credits from a report several credentials could own", () => {
+		const merged = overlayLiveResetCredits(
+			[report({ accountId: TEAM, orgId: ORG, email: undefined, credentialId: 9 })],
+			teamStatuses,
+		)!;
+		expect(merged[0]?.resetCredits).toBeUndefined();
+		expect(plan(merged).actions).toEqual([]);
 	});
 });
 

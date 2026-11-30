@@ -642,6 +642,27 @@ describe.skipIf(!SHOULD_RUN)("python runner subprocess", () => {
 		expect((await k.run("print('still here')")).output).toContain("still here");
 	});
 
+	// #18644: the Windows runner reads tool requests only between cells, so one behind a cell that waits on it
+	// (`await tool.task({... tools ...})`) deadlocked; it now fails at once and works again when the cell settles.
+	it("fails a Windows tool request behind a running cell instead of deadlocking", async () => {
+		await using k = await startKernel();
+		expect((await k.run(lines("@tool", "def echo(text: str) -> str:", "    return text"))).exitCode).toBe(0);
+		const platform = Object.getOwnPropertyDescriptor(process, "platform");
+		if (!platform) throw new Error("process.platform descriptor is unavailable");
+		Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+		try {
+			const cell = k.kernel.execute("import asyncio\nawait asyncio.sleep(0.5)");
+			const busy = await k.kernel.invokeTool({ op: "describe", names: ["echo"] }, { timeoutMs: 200 });
+			expect(busy).toMatchObject({ status: "error", timedOut: false, error: { name: "PythonKernelBusyError" } });
+			expect((await cell).status).toBe("ok");
+			expect(await k.kernel.invokeTool({ op: "call", name: "echo", args: { text: "pong" } })).toMatchObject({
+				reply: { ok: true, value: "pong" },
+			});
+		} finally {
+			Object.defineProperty(process, "platform", platform);
+		}
+	});
+
 	it("measures memory and, above the release threshold, clears only caches of cell-defined functions", async () => {
 		await using k = await startKernel();
 		const defined = await k.run(

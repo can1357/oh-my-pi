@@ -87,6 +87,17 @@ describe("parseToolArgs", () => {
 			{ foo_bar: "1", "foo-bar": "2", "a.b": "3", a: { b: "4" } },
 		],
 		[["--mode", "fast", "--settings.label", "x"], schema, { mode: "fast", settings }],
+		// An array flag takes every word up to the next flag, as its `<STRING>...` usage says (#20271).
+		[
+			["safe", "--tags", "one", "two", "one", "--settings.label=x"],
+			schema,
+			{ mode: "safe", tags: ["one", "two", "one"], settings },
+		],
+		[
+			["safe", "--tags", "one", "--count", "2", "--settings.label=x"],
+			schema,
+			{ mode: "safe", tags: ["one"], count: 2, settings },
+		],
 		[["--", "--not-a-flag"], text, { text: "--not-a-flag" }],
 		// Raw JSON deep-merges; flags win regardless of order.
 		[
@@ -202,6 +213,33 @@ describe("tool command help and runner", () => {
 		]) {
 			expect(help).toContain(line);
 		}
+	});
+
+	it("lists the fields of array items, which no flag spells out (#21045)", () => {
+		const item = obj(
+			{
+				name: { type: "string", description: "Item name." },
+				weight: { type: "number" },
+				meta: obj({ tag: { type: "string", enum: ["a", "b"] } }, ["tag"]),
+				parts: { type: "array", items: obj({ id: { type: "integer" } }, ["id"]) },
+			},
+			["name", "meta"],
+		);
+		const help = renderToolHelp({
+			name: "fixture",
+			schema: obj({ items: { type: "array", items: item, description: "Items." } }, ["items"]),
+		});
+		expect(help).toContain(
+			[
+				"  --items <JSON_OBJECT>...  Items.  (required)  (repeatable)",
+				"      .name <STRING>  Item name.  (required)",
+				"      .weight <NUMBER>",
+				"      .meta.tag {a|b}  (required)",
+				"      .parts <JSON_OBJECT>[]",
+				"      .parts[].id <INTEGER>  (required)",
+				"",
+			].join("\n"),
+		);
 	});
 
 	const usage = (message: string) => ({ stdout: "", stderr: `fixture: ${message}\n`, exitCode: 2 });

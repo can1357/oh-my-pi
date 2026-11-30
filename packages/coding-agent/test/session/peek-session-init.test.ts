@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";
-import { type SessionInitInput, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import type { PersistedSessionInit } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	FileSessionStorage,
 	MemorySessionStorage,
@@ -31,7 +32,7 @@ class LargeFileSessionStorage extends FileSessionStorage {
 }
 
 /** A persisted session holding `inits`, flushed to storage by a trailing assistant message. */
-function persistedSession(inits: SessionInitInput[], storage?: SessionStorage) {
+function persistedSession(inits: PersistedSessionInit[], storage?: SessionStorage) {
 	const cwd = tempDir();
 	const manager = SessionManager.create(cwd, path.join(cwd, "sessions"), storage);
 	for (const init of inits) manager.appendSessionInit(init);
