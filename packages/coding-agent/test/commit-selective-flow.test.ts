@@ -308,24 +308,6 @@ describe("selective commit flow", () => {
 		);
 	});
 
-	posixOnly("runs prepare-commit-msg with `message` even under noVerify", async () => {
-		const repo = await emptyRepo();
-		await repo.seed({ "sample.txt": "before\n" });
-		await installHook(repo.root, "pre-commit", ["exit 1"]);
-		await installHook(repo.root, "commit-msg", ["exit 1"]);
-		await installHook(repo.root, "prepare-commit-msg", [`printf '%s\\n' "$2" >> "$GIT_DIR/hook-log"`]);
-		await repo.edit({ "sample.txt": "after\n" });
-		const session = preludeSession(repo);
-		const commit = createCommitPrelude(session);
-		const call = (parameters: object) => commit.invoke(parameters, { session, toolCallId: "no-verify" });
-		const { id } = type({ id: "string" }).assert((await call({ action: "draft" })).details);
-
-		await call({ action: "commit", draft: id, subject: "test: unverified", noVerify: true });
-
-		expect(await Bun.file(repo.at(".git/hook-log")).text()).toBe("message\n");
-		expect(await repo.git("log", "-1", "--format=%s")).toBe("test: unverified\n");
-	});
-
 	describe("gitlinks", () => {
 		it("explicitly selects a gitlink SHA with ordinary edits without committing child dirt or other staged work", async () => {
 			const repo = await gitlinkWorkspace();

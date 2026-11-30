@@ -387,7 +387,8 @@ impl GitRepo {
 		let message_file = CommitMessageFile::create(&self.info().git_dir, message)?;
 		// Hooks that read `.git/COMMIT_EDITMSG` instead of `$1` still see this
 		// message, as under `git commit`.
-		let _ = fs::write(self.info().git_dir.join("COMMIT_EDITMSG"), message);
+		let commit_editmsg = self.info().git_dir.join("COMMIT_EDITMSG");
+		let _ = fs::write(&commit_editmsg, message);
 		if git_like {
 			// Git runs `prepare-commit-msg` even under `--no-verify`.
 			run_commit_hook(
@@ -396,6 +397,9 @@ impl GitRepo {
 				&[message_file.path.as_os_str(), OsStr::new("message")],
 				options,
 			)?;
+			// Under git `$1` is `COMMIT_EDITMSG`, so a later hook reading that
+			// file sees this hook's edit.
+			let _ = fs::copy(&message_file.path, &commit_editmsg);
 		}
 		if !options.no_verify {
 			run_commit_hook(self, "commit-msg", &[message_file.path.as_os_str()], options)?;
@@ -419,6 +423,7 @@ impl GitRepo {
 			if !message.ends_with('\n') {
 				message.push('\n');
 			}
+			let _ = fs::write(&commit_editmsg, &message);
 		}
 		let id = if sign {
 			sign_commit(self, &message, tree, &parents, author, committer)?
@@ -1282,8 +1287,9 @@ impl Drop for CommitMessageFile {
 
 /// Environment every hook gets when the commit has a hook session: what
 /// `git commit -m` exports (`GIT_EDITOR=:`, since no editor runs; hooks such as
-/// trailer stampers test it) plus the agent markers the shell tool sets in
-/// `buildSpawnEnv` (`packages/utils/src/procmgr.ts`), which this list mirrors.
+/// trailer stampers test it) plus the `OMPCODE`/`CLAUDECODE` markers the shell
+/// tool sets in `buildSpawnEnv` (`packages/utils/src/procmgr.ts`). Those two
+/// keys must stay in sync with it; its other keys are not mirrored.
 const SESSION_HOOK_ENV: [(&str, &str); 3] =
 	[("GIT_EDITOR", ":"), ("OMPCODE", "1"), ("CLAUDECODE", "1")];
 
@@ -2943,17 +2949,25 @@ mod tests {
 	}
 
 	/// With a hook session, `prepare-commit-msg` runs after `pre-commit` and
-	/// before `commit-msg` with `<file> message`, its edit reaches the commit,
-	/// and `--no-verify` skips the other two but not this one, as under
-	/// `git commit -m`.
+	/// before `commit-msg` with `<file> message`, its edit reaches the commit
+	/// and `.git/COMMIT_EDITMSG`, and `--no-verify` skips the other two but not
+	/// this one, as under `git commit -m`.
 	#[cfg(unix)]
 	#[test]
 	fn session_commit_runs_prepare_commit_msg_like_git_commit() {
 		let (temp, repo) = fixture();
 		let log = temp.path().join(".git").join("order");
-		for name in ["pre-commit", "commit-msg"] {
-			install_hook(&temp, name, &format!("echo {name} >> '{}'", log.display()));
-		}
+		let editmsg = temp.path().join(".git").join("COMMIT_EDITMSG");
+		install_hook(&temp, "pre-commit", &format!("echo pre-commit >> '{}'", log.display()));
+		install_hook(
+			&temp,
+			"commit-msg",
+			&format!(
+				"echo \"commit-msg $(grep -c Trailer '{}')\" >> '{}'\nprintf 'X: y' >> \"$1\"",
+				editmsg.display(),
+				log.display()
+			),
+		);
 		install_hook(
 			&temp,
 			"prepare-commit-msg",
@@ -2967,9 +2981,10 @@ mod tests {
 		repo.commit_create("subject\n\n", &options).unwrap();
 		assert_eq!(
 			fs::read_to_string(&log).unwrap(),
-			"pre-commit\nprepare-commit-msg message\ncommit-msg\n"
+			"pre-commit\nprepare-commit-msg message\ncommit-msg 1\n"
 		);
-		assert_eq!(git(temp.path(), &["log", "-1", "--format=%B"]), "subject\n\nTrailer: yes");
+		assert_eq!(git(temp.path(), &["log", "-1", "--format=%B"]), "subject\n\nTrailer: yes\nX: y");
+		assert_eq!(fs::read_to_string(&editmsg).unwrap(), "subject\n\nTrailer: yes\nX: y\n");
 
 		fs::remove_file(&log).unwrap();
 		repo

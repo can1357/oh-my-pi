@@ -268,7 +268,7 @@ pub struct CommitOptions {
 	/// revision.
 	pub expected_head: Option<String>,
 	/// Skip the `pre-commit` and `commit-msg` hooks (`git commit --no-verify`);
-	/// `prepare-commit-msg` still runs, as under Git.
+	/// with `hook_session`, `prepare-commit-msg` still runs, as under Git.
 	pub no_verify:     bool,
 	/// Session identity exported only to the commit hooks. Also makes the
 	/// commit behave as `git commit -m` for hooks: `prepare-commit-msg` runs,
