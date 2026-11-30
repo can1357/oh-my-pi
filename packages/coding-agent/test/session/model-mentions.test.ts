@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import type { Model } from "@oh-my-pi/pi-ai";
-import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -23,6 +23,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/model-mentions";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { getBundledAgent } from "@oh-my-pi/pi-coding-agent/task/agents";
+import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 const BASE = {
@@ -68,12 +69,15 @@ afterEach(async () => {
 });
 
 const mentionRegistry = (sessionManager: SessionManager, scopedModels = (): Model[] => []) =>
-	new ModelMentionRegistry({ sessionManager, modelRegistry: registry, scopedModels });
+	new ModelMentionRegistry({ sessionManager, availableModels: () => registry.getAvailable(), scopedModels });
+
+/** Delegation tool whose presence lets the session advertise and announce session agents. */
+const taskStub = { name: "task", label: "task", description: "", parameters: {} } as unknown as AgentTool;
 
 function createSession(replies: string[] = [], config: Partial<AgentSessionConfig> = {}) {
 	const agent = new Agent({
 		getApiKey: () => "test-key",
-		initialState: { model: models[0], systemPrompt: ["Test"], tools: [], messages: [] },
+		initialState: { model: models[0], systemPrompt: ["Test"], tools: [taskStub], messages: [] },
 		streamFn: createMockModel({ responses: replies.map(text => ({ content: [text] })) }).stream,
 	});
 	const agentSession = new AgentSession({
@@ -81,6 +85,7 @@ function createSession(replies: string[] = [], config: Partial<AgentSessionConfi
 		sessionManager: session,
 		modelRegistry: registry,
 		settings: Settings.isolated({ "compaction.enabled": false }),
+		toolRegistry: new Map([["task", taskStub]]),
 		...config,
 	});
 	cleanups.push(() => agentSession.dispose());
@@ -98,21 +103,23 @@ async function createTaggedSkill() {
 const tag = (agent: string, name: string) => `<model agent="${agent}" name="${name}"/>`;
 const isCustom = (type: string) => (message: AgentMessage) => message.role === "custom" && message.customType === type;
 const isNotice = isCustom("session-agent-notice");
+/** The `m<N>` pseudonyms among the session agents, without automatic provider/model agents. */
+const tagged = (agents: readonly AgentDefinition[]) => agents.filter(agent => !agent.modelAgent);
 
 describe("model mentions", () => {
 	// Inherited parent agents stay available and reserve their pseudonyms (m1), so the new mention is m2.
-	test("only user prompts authorize model agents, announced once via a hidden notice", async () => {
+	test("only user prompts register model pseudonyms, announced once via a hidden notice", async () => {
 		const { agent, agentSession } = createSession(["Synthetic done", "User done", "Continued"], {
-			inheritedSessionAgents: [{ ...getBundledAgent("task")!, name: "m1", model: ["a/x"] }],
+			inheritedSessionAgents: () => [{ ...getBundledAgent("task")!, name: "m1", model: ["a/x"] }],
 		});
 		await agentSession.prompt("ask ^b/y", { synthetic: true });
 		expect(agentSession.modelMentions).toEqual([]);
 		await agentSession.prompt("ask ^b/y");
 		expect(agentSession.modelMentions).toEqual([{ agent: "m2", selector: "b/y", name: "Y" }]);
-		expect(agentSession.getSessionAgents().map(candidate => candidate.model)).toEqual([["a/x"], ["b/y"]]);
+		expect(tagged(agentSession.getSessionAgents()).map(candidate => candidate.model)).toEqual([["a/x"], ["b/y"]]);
 		// The description surface only absorbs tags at a base-prompt rebuild, so
 		// the new pseudonym must arrive as a notice carrying its selector.
-		expect(agentSession.getAdvertisedSessionAgents().map(candidate => candidate.name)).toEqual(["m1"]);
+		expect(tagged(agentSession.getAdvertisedSessionAgents()).map(candidate => candidate.name)).toEqual(["m1"]);
 		const notice = agent.state.messages.find(isNotice);
 		if (notice?.role !== "custom") throw new Error("Missing notice");
 		expect(notice.display).toBe(false);
@@ -191,7 +198,12 @@ describe("model mentions", () => {
 		);
 		const [persisted] = readModelMentions(session.getBranch());
 		expect(persisted).toMatchObject({ selector: "d/r:high", thinkingLevel: Effort.High });
-		expect(mentions.sessionAgents().map(agent => agent.thinkingLevel)).toEqual([Effort.High, "auto", "auto", "auto"]);
+		expect(tagged(mentions.sessionAgents()).map(agent => agent.thinkingLevel)).toEqual([
+			Effort.High,
+			"auto",
+			"auto",
+			"auto",
+		]);
 	});
 
 	// Invalid entries: bad shapes, taken numbers/selectors, non-canonical levels, levels not matching the selector.

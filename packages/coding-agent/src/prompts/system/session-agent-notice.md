@@ -1,13 +1,17 @@
 <system-notice id="session-agents">
-User-tagged model agents changed. These `m<N>` pseudonyms are the `agent` names accepted by `task` and eval `agent()`/`workpool()`, each pinned to the model the user tagged; spawn one only when the user names it. This lists only what changed; any pseudonym not named here is unaffected.
+Session agents changed. These are `agent` values for `task` and eval `agent()`/`workpool()`. Named agent definitions and spawn restrictions still take precedence. This lists only what changed; any agent not named here is unaffected.
 {% if added %}
-Now available:
+Now available (`m<N>` names are user-tagged models, use only when the user names them):
 {% for item in added %}
 - `{{ item.name }}`: {{ item.description }}
 {% endfor %}
 {% endif %}
+{% if addedModels %}
+Now available model agents (general-purpose, pinned to the exact `provider/model`): {% for name in addedModels %}`{{ name }}`{% if not loop.last %}, {% endif %}{% endfor %}
+
+{% endif %}
 {% if removed %}
-No longer available; calls fail:
+Session agents removed (a separately configured agent with the same name is unaffected):
 {% for item in removed %}
 - `{{ item }}`
 {% endfor %}

@@ -464,7 +464,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		const { session } = await deferred(RUNTIME, {
 			settings: Settings.isolated({ "async.enabled": false }),
 			toolNames: ["task"],
-			inheritedSessionAgents: [modelAgent],
+			inheritedSessionAgents: () => [modelAgent],
 		});
 		const taskTool = session.getToolByName("task");
 		if (!taskTool) throw new Error("Expected child task tool");

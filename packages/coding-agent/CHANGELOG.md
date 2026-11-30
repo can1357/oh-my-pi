@@ -5,9 +5,11 @@
 ### Breaking Changes
 
 - System prompt overrides and command templates now use Jinja-style syntax. Plain `{{ variable }}` placeholders and `$1` arguments still work; migrate Handlebars blocks and helpers using the system prompt customization guide.
+- SDK callers must pass `inheritedSessionAgents` as a live getter rather than an array so nested delegation tracks parent model availability ([#14054](https://github.com/can1357/oh-my-pi/pull/14054) by [@lockwo](https://github.com/lockwo)).
 
 ### Added
 
+- Available tool-using chat models are now callable as subagents by their exact `provider/model` selector, without agent files or explicit model tags. Newly discovered models appear during existing sessions ([#14054](https://github.com/can1357/oh-my-pi/pull/14054) by [@lockwo](https://github.com/lockwo)).
 - `omp mv <source> <destination>` moves a folder on the same filesystem together with its OMP sessions, saved prompts, and recaps. Close sessions in the folder before moving it.
 - `omp debug profile|report|memory <pid>` runs a debug action on a running omp session from another terminal, without the TUI: `profile` captures the main thread and every subagent worker over the same window (`--seconds`, default 10) into one folder with a `.cpuprofile`, folded stacks, and a `summary.md`; `report` and `memory` write the same bundles as `/debug`. Results land in `~/.omp/reports`. The target answers only once its main event loop runs again.
 - `o2ctl services` now shows service status and recent logs, restarts services with saved launch commands, and unregisters adopted services without stopping their processes.

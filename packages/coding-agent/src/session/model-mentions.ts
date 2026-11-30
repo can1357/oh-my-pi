@@ -1,7 +1,7 @@
 import type { Model } from "@oh-my-pi/pi-ai";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
+import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import { isRecord, prompt } from "@oh-my-pi/pi-utils";
-import type { ModelRegistry } from "../config/model-registry";
 import { formatModelString } from "../config/model-resolver";
 import modelMentionDescription from "../prompts/agents/model-mention.md" with { type: "text" };
 import { getBundledAgent } from "../task/agents";
@@ -60,23 +60,27 @@ export type ResolvedModelMention = Omit<ModelMention, "agent">;
 /** Session capabilities needed to authorize and persist model mentions. */
 export interface ModelMentionHost {
 	sessionManager: SessionManager;
-	modelRegistry: ModelRegistry;
+	/** Authenticated models after the session's enabledModels allow-list. */
+	availableModels(): readonly Model[];
 	scopedModels(): ReadonlyArray<Model>;
-	/** User-authorized model agents inherited from the parent session. */
-	inheritedAgents?: readonly AgentDefinition[];
+	/** Live parent agents, preserving picker scope and availability in nested delegation. */
+	inheritedAgents?: () => readonly AgentDefinition[];
 }
 
-/** Owns branch-local pseudonyms for models explicitly tagged by the user. */
+/** Owns branch-local model pseudonyms and automatic model agents. */
 export class ModelMentionRegistry {
 	readonly #host: ModelMentionHost;
-	readonly #inheritedAgents: readonly AgentDefinition[];
 	#mentions: ModelMention[] = [];
 	readonly #bySelector = new Map<string, ModelMention>();
 	readonly #agents = new Set<string>();
+	readonly #modelAgents = new WeakMap<Model, AgentDefinition>();
+	readonly #inheritedMentions: readonly AgentDefinition[];
 
 	constructor(host: ModelMentionHost) {
 		this.#host = host;
-		this.#inheritedAgents = host.inheritedAgents ?? [];
+		// Branch-local aliases must not be rebound by later tags or rewinds in the parent.
+		this.#inheritedMentions = host.inheritedAgents?.().filter(agent => !agent.modelAgent) ?? [];
+		for (const agent of this.#inheritedMentions) this.#agents.add(agent.name);
 	}
 
 	/** Rebuild pseudonyms after resume, rewind, or a session switch. */
@@ -84,9 +88,7 @@ export class ModelMentionRegistry {
 		this.#mentions = readModelMentions(this.#host.sessionManager.getBranch());
 		this.#bySelector.clear();
 		this.#agents.clear();
-		for (const agent of this.#inheritedAgents) {
-			this.#agents.add(agent.name);
-		}
+		for (const agent of this.#inheritedMentions) this.#agents.add(agent.name);
 		for (const mention of this.#mentions) {
 			this.#bySelector.set(mention.selector, mention);
 			this.#agents.add(mention.agent);
@@ -106,7 +108,8 @@ export class ModelMentionRegistry {
 	 */
 	resolve(selector: string): ResolvedModelMention | undefined {
 		const scoped = this.#host.scopedModels();
-		const models = scoped.length > 0 ? scoped : this.#host.modelRegistry.getAvailable();
+		const available = this.#host.availableModels();
+		const models = scoped.length > 0 ? scoped : available;
 		const exact = models.find(model => formatModelString(model) === selector);
 		if (exact) return { selector, name: modelMentionDisplayName(exact) };
 		const colon = selector.lastIndexOf(":");
@@ -120,7 +123,7 @@ export class ModelMentionRegistry {
 		if (effort === undefined || !getSupportedEfforts(model).includes(effort)) return undefined;
 		const canonical = `${base}:${effort}`;
 		const isModelId = (candidate: Model) => formatModelString(candidate) === canonical;
-		if (models.some(isModelId) || (scoped.length > 0 && this.#host.modelRegistry.getAvailable().some(isModelId))) {
+		if (models.some(isModelId) || (scoped.length > 0 && available.some(isModelId))) {
 			return undefined;
 		}
 		return {
@@ -153,27 +156,63 @@ export class ModelMentionRegistry {
 		});
 	}
 
-	/** Expose inherited and session-tagged models as general-purpose task agents. */
+	/** Expose inherited tags, live parent model agents, local tags, then root model agents. */
 	sessionAgents(): AgentDefinition[] {
 		const task = getBundledAgent("task");
 		if (!task) throw new Error("Bundled task agent is unavailable");
-		const inheritedNames = new Set(this.#inheritedAgents.map(agent => agent.name));
-		return [
-			...this.#inheritedAgents,
-			...this.#mentions
-				.filter(mention => !inheritedNames.has(mention.agent))
-				.map(mention => ({
+		const inherited = this.#host.inheritedAgents?.();
+		const agents: AgentDefinition[] = [...this.#inheritedMentions];
+		if (inherited) {
+			for (const agent of inherited) {
+				if (agent.modelAgent) agents.push(agent);
+			}
+		}
+		const names = new Set(agents.map(agent => agent.name));
+		for (const mention of this.#mentions) {
+			if (names.has(mention.agent)) continue;
+			names.add(mention.agent);
+			agents.push({
+				...task,
+				name: mention.agent,
+				description: prompt.render(modelMentionDescription, {
+					name: mention.name,
+					selector: mention.selector,
+					effort: mention.thinkingLevel,
+					tagged: true,
+				}),
+				model: [mention.selector],
+				thinkingLevel: mention.thinkingLevel ?? task.thinkingLevel,
+				filePath: undefined,
+			});
+		}
+		// Children inherit the live parent pool instead of widening to their unscoped registry.
+		if (inherited) return agents;
+		const scoped = this.#host.scopedModels();
+		const scopedSelectors = scoped.length > 0 ? new Set(scoped.map(formatModelString)) : undefined;
+		for (const model of this.#host.availableModels()) {
+			if (modelKind(model) !== "chat" || model.supportsTools === false) continue;
+			const selector = formatModelString(model);
+			if (scopedSelectors && !scopedSelectors.has(selector)) continue;
+			let agent = this.#modelAgents.get(model);
+			if (!agent) {
+				agent = {
 					...task,
-					name: mention.agent,
+					name: selector,
 					description: prompt.render(modelMentionDescription, {
-						name: mention.name,
-						selector: mention.selector,
-						effort: mention.thinkingLevel,
+						name: modelMentionDisplayName(model),
+						selector,
+						tagged: false,
 					}),
-					model: [mention.selector],
-					thinkingLevel: mention.thinkingLevel ?? task.thinkingLevel,
+					model: [selector],
 					filePath: undefined,
-				})),
-		];
+					modelAgent: true,
+				};
+				this.#modelAgents.set(model, agent);
+			}
+			if (names.has(agent.name)) continue;
+			names.add(agent.name);
+			agents.push(agent);
+		}
+		return agents;
 	}
 }

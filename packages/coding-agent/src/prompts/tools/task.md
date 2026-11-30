@@ -95,4 +95,5 @@ Tasks NEVER run full builds or whole test suites mid-flight; you run those once 
 {% if spawningDisabled %}Agent spawning is currently disabled.
 {% else %}{% if hasModelMentions %}`m<N>` = user-tagged model (`<model agent="m<N>" name="…"/>`), not specialist; spawn only when user names it.
 {% endif %}{% for agent in agents %}- `{{ agent.name }}`{% if agent.readOnly %} (read-only, no edits){% endif %}{% if agent.tools %} (tools: {{ agent.tools | join(", ") }}){% endif %}{% if agent.blocking %} (BLOCKING; inline result){% endif %}{% if agent.structured %} (STRUCTURED; schema result){% endif %}: {{ agent.description }}
-{% endfor %}{% endif %}
+{% endfor %}{% if modelAgents %}Model agents (general-purpose, pinned to that exact model, `agent` = `provider/model`): {% for name in modelAgents %}`{{ name }}`{% if not loop.last %}, {% endif %}{% endfor %}
+{% endif %}{% endif %}

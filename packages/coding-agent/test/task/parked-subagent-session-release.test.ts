@@ -15,6 +15,7 @@ import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import { cfgContextPromotionEnabled } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
+import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { COLLECT_DEADLINE_MS, collected } from "../helpers/gc";
 import { localSession } from "../helpers/local-session";
@@ -125,5 +126,73 @@ it("parks without retaining the run's settings overlay and revives with the sett
 		expect(cfgContextPromotionEnabled.get(revived)).toBe(true);
 	} finally {
 		run.close();
+	}
+}, 30_000);
+
+it("keeps child model aliases stable across warm revival while refreshing automatic models", async () => {
+	const authStorage = createInMemoryAuthStorage();
+	authStorage.keys.setRuntime("mock", "test-key");
+	const modelRegistry = new ModelRegistry(authStorage);
+	const mock = createMockModel({
+		handler: context =>
+			(context.tools ?? []).some(tool => tool.name === "yield")
+				? { content: [{ type: "toolCall", name: "yield", arguments: { type: "result", data: "done" } }] }
+				: { content: ["label"] },
+	});
+	const catalogAvailable = modelRegistry.getAvailable.bind(modelRegistry);
+	vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => [
+		mock,
+		{ ...mock, id: "alternate" },
+		...catalogAvailable(kind),
+	]);
+	const automatic: AgentDefinition = {
+		name: "mock/mock-model",
+		description: "model",
+		systemPrompt: "test",
+		source: "bundled",
+		model: ["mock/mock-model"],
+		modelAgent: true,
+	};
+	let parentAgents: AgentDefinition[] = [automatic];
+	try {
+		const result = await runSubprocess({
+			cwd: workspace.join("home", "work"),
+			artifactsDir: workspace.join("artifacts"),
+			agent: { name: "task", description: "test", systemPrompt: "test", tools: ["read"], source: "bundled" },
+			task: "report done",
+			index: 0,
+			id: AGENT_ID,
+			modelOverride: "mock/mock-model",
+			authStorage,
+			modelRegistry,
+			inheritedSessionAgents: () => parentAgents,
+			settings: quietWorkerSettings({
+				"async.enabled": false,
+				"todo.enabled": false,
+				modelRoles: { default: "mock/mock-model" },
+			}),
+			enableLsp: false,
+			enableMCP: false,
+			enableIrc: false,
+		});
+		expect(result.exitCode).toBe(0);
+		const child = localSession(AgentRegistry.global().get(AGENT_ID)?.session);
+		await child.prompt("ask ^mock/alternate");
+		expect(child.getSessionAgents().find(agent => agent.name === "m1")?.model).toEqual(["mock/alternate"]);
+		await AgentLifecycleManager.global().park(AGENT_ID);
+		parentAgents = [
+			{ ...automatic, name: "mock/alternate", model: ["mock/alternate"] },
+			{ ...automatic, name: "m1", modelAgent: undefined },
+		];
+		const revived = localSession(await AgentLifecycleManager.global().ensureLive(AGENT_ID));
+		expect(revived.getSessionAgents().find(agent => agent.name === "m1")?.model).toEqual(["mock/alternate"]);
+		expect(
+			revived
+				.getSessionAgents()
+				.filter(agent => agent.modelAgent)
+				.map(agent => agent.name),
+		).toEqual(["mock/alternate"]);
+	} finally {
+		authStorage.close();
 	}
 }, 30_000);
