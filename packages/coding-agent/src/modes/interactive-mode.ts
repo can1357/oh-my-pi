@@ -6432,6 +6432,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.shell.host?.driver.setProgress(busy);
 	}
 
+	/** Whether a dialog holds the composer's place ({@link showEditorAreaDialog}). */
+	editorAreaDialogOpen(): boolean {
+		return this.#editorAreaDialog !== undefined;
+	}
+
 	/** Show `factory` in the composer's place, as the shell's home focus while open (#3349). */
 	showEditorAreaDialog(factory: () => JSXNode, options?: OverlayOptions): OverlayHandle {
 		this.#editorAreaDialog?.close();

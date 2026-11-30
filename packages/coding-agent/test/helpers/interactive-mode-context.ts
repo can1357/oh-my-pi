@@ -66,6 +66,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { ServedModelTracker } from "@oh-my-pi/pi-coding-agent/session/transcript/served-model-marker";
 import { getAssistantMessageLinkTargets } from "../../src/session/transcript/link-targets";
 import type { BlockOptions, InputInterceptor, OverlayOptions } from "../../src/ui/shell";
+import type { OverlayHandle } from "../../src/ui/shell/overlays";
 import { ViewList } from "../../src/ui/shell/views";
 import type { StatusFacts, StatusLineSettings } from "@oh-my-pi/pi-coding-agent/ui/status/facts";
 import { TokenRateMeter } from "@oh-my-pi/pi-coding-agent/utils/token-rate";
@@ -289,6 +290,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		if (!options?.live) shell.transcript.settle(block);
 		return block;
 	};
+	let editorAreaDialog: OverlayHandle | undefined;
 	const ctx = {
 		shell,
 		composer: frame.composer,
@@ -299,9 +301,11 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		suspend: <R>(run: () => Promise<R>) => run(),
 		dialogVim: vi.fn(() => undefined),
 		setTerminalProgress: vi.fn(),
-		showEditorAreaDialog: vi.fn((factory: () => JSXNode, options?: OverlayOptions) =>
-			shell.overlays.show(factory, options),
-		),
+		showEditorAreaDialog: vi.fn((factory: () => JSXNode, options?: OverlayOptions) => {
+			editorAreaDialog = shell.overlays.show(factory, options);
+			return editorAreaDialog;
+		}),
+		editorAreaDialogOpen: vi.fn(() => editorAreaDialog !== undefined && !editorAreaDialog.closed),
 		closeLinkBrowser: vi.fn(),
 		syncComposerShape: vi.fn(),
 		syncExtensionLinks: vi.fn(),
