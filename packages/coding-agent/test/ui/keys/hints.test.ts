@@ -18,6 +18,8 @@ import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { loadThemeJsonSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { createTheme } from "@oh-my-pi/pi-tui/theme/theme";
+import { formatKeyCaps, formatKeys, formatKeyTwice, keyStyleOf } from "@oh-my-pi/pi-tui/theme/keys";
+import { ThemeSymbols } from "@oh-my-pi/pi-tui/theme/symbols";
 
 const original = currentTheme();
 const usePreset = (preset: SymbolPreset): void => setCurrentTheme(loadThemeSync("dark", { symbolPreset: preset }));
@@ -125,6 +127,15 @@ describe("formatKeyHint with keycap glyphs", () => {
 		const themed = loadThemeJsonSync("dark");
 		setCurrentTheme(createTheme({ ...themed, symbols: { preset: "nerd", overrides: { "key.esc": "⎋" } } }));
 		expect(formatKeyHint("escape")).toBe("⎋");
+	});
+
+	it("leaves no stray joiner, slash or space where a theme blanked a key", () => {
+		const blanked = (preset: SymbolPreset, overrides: Record<string, string>) =>
+			keyStyleOf(new ThemeSymbols({ preset, overrides }), "linux");
+		expect(formatKey("ctrl+c", blanked("nerd", { "key.ctrl": "" }))).toBe("C");
+		expect(formatKeys(["up", "down"], blanked("unicode", { "key.up": "" }))).toBe("↓");
+		expect(formatKeyCaps(["left", "right"], blanked("unicode", { "key.right": "" }))).toBe("←");
+		expect(formatKeyTwice("escape", blanked("nerd", { "key.esc": "" }))).toBe("");
 	});
 
 	it("draws a key a theme blanked as nothing, not as the key's word", () => {
