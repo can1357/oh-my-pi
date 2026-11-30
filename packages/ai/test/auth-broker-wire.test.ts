@@ -8,10 +8,10 @@ import {
 	AUTH_BROKER_CAPABILITIES_HEADER,
 	AUTH_BROKER_CAPABILITY_CODEX_METER_BLOCK_SCOPES,
 	AuthBrokerClient,
-	AuthBrokerError,
 	type SnapshotResponse,
 	type SnapshotStreamEvent,
 } from "@oh-my-pi/pi-ai/auth-broker";
+import { AuthBrokerError } from "@oh-my-pi/pi-ai/error";
 import * as oauthUtils from "@oh-my-pi/pi-ai/registry/oauth";
 import { logger } from "@oh-my-pi/pi-utils";
 import { removeWithRetries } from "../../utils/src/temp";
@@ -565,6 +565,30 @@ describe("auth-broker wire surface", () => {
 		} finally {
 			server.stop(true);
 		}
+	});
+
+	// #19236: a pooled connection that got a proxy's 403 after a DNS blip kept being reused, so every
+	// retry failed until the process restarted. It is dropped; its replacement is pooled again.
+	test("drops the connection that answered a proxy error and pools its replacement", async () => {
+		const ports: number[] = [];
+		let reject = true;
+		using server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch(request, srv) {
+				ports.push(srv.requestIP(request)!.port);
+				if (reject) return new Response("Forbidden", { status: 403 });
+				return Response.json({ ok: true, version: "test", generation: 0 });
+			},
+		});
+		const client = new AuthBrokerClient({ url: `http://127.0.0.1:${server.port}`, token: BROKER_TOKEN });
+		await expect(client.healthz()).rejects.toMatchObject({ status: 403 });
+		reject = false;
+		await client.healthz(); // still rides the stale connection, which closes after it
+		await client.healthz();
+		await client.healthz();
+		expect(ports[2]).not.toBe(ports[0]);
+		expect(ports[3]).toBe(ports[2]);
 	});
 });
 

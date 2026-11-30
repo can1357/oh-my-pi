@@ -435,10 +435,13 @@ html5ever = "0.40.1"
 # ──────────────────────────────────────────────────────────────────────────────
 # Tokenization
 # ──────────────────────────────────────────────────────────────────────────────
+aho-corasick = "1.1"
+prost = "0.14"
 xutf = "2.4"
 zstd = "0.14"
 fancy-regex = "0.19"
 tiktoken-rs = "0.12"
+tokenizers = { version = "=0.23.2", default-features = false, features = ["fancy-regex"] }
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Version Control (in-process git + jujutsu)

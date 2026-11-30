@@ -23,7 +23,9 @@ import {
 	type MentionQuery,
 	type MentionPart,
 	type MentionSourceResult,
+	rankedSourceResult,
 } from "../types";
+import { formatShortAge } from "./short-age";
 
 const MAX_SESSION_ITEMS = 25;
 const CACHE_TTL_MS = 30_000;
@@ -46,14 +48,6 @@ interface SessionSnapshot {
 	readonly entries: readonly SessionSummary[];
 	/** Only a full refresh is fresh; a title-only warm never suppresses it. */
 	readonly loadedAt?: number;
-}
-
-function formatAgeShort(ms: number): string {
-	const sec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
-	if (sec < 60) return `${sec}s`;
-	if (sec < 3600) return `${Math.floor(sec / 60)}m`;
-	if (sec < 86400) return `${Math.floor(sec / 3600)}h`;
-	return `${Math.floor(sec / 86400)}d`;
 }
 
 function toSummaries(infos: readonly SessionInfo[]): SessionSummary[] {
@@ -89,7 +83,7 @@ export function sessionMentionHead(title: string): { glyph: string; label: strin
 
 function buildSessionItem(entry: SessionSummary, tier: MatchTier): MentionItem {
 	const url = `session://${entry.id}`;
-	const age = formatAgeShort(entry.modifiedMs);
+	const age = formatShortAge(entry.modifiedMs);
 	const shortId = entry.id.slice(0, 8);
 	const detail = entry.firstMessage && entry.firstMessage !== entry.title ? entry.firstMessage : shortId;
 	const head = sessionMentionHead(entry.title);
@@ -223,16 +217,10 @@ export class HistoryMentions implements MentionPart {
 		}
 
 		scored.sort((a, b) => a.item.tier - b.item.tier || a.score - b.score || b.modifiedMs - a.modifiedMs);
-		const items = scored.slice(0, MAX_SESSION_ITEMS).map(row => row.item);
-		const bestTier = items.reduce<MatchTier>((best, item) => (item.tier < best ? item.tier : best), MATCH_TIER.None);
-		return {
-			category: "chat",
-			items,
-			bestTier,
-			total: scored.length,
+		return rankedSourceResult("chat", scored, MAX_SESSION_ITEMS, {
 			loading,
 			available: entries.length > 0 || explicit,
-		};
+		});
 	}
 
 	querySync(q: MentionQuery): MentionSourceResult {

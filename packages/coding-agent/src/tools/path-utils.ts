@@ -4,7 +4,7 @@ import { type LineRange } from "./line-ranges";
 import { splitPathAndSel, isReadableUrlPath } from "./details/read";
 import {
 	type DelimitedPathSplitMode,
-	isDelimitedPathSeparator,
+	nextPathSeparator,
 	splitTopLevelDelimitedPath,
 	toPathList,
 } from "../utils/render-utils";
@@ -630,29 +630,6 @@ export function hasGlobPathChars(filePath: string): boolean {
 
 type PathEntrySplitter = (item: string) => { basePath: string };
 
-function hasTopLevelPathDelimiter(entry: string): boolean {
-	let braceDepth = 0;
-	for (let i = 0; i < entry.length; i++) {
-		const ch = entry[i];
-		if (ch === "\\" && i + 1 < entry.length) {
-			i++;
-			continue;
-		}
-		if (ch === "{") {
-			braceDepth++;
-			continue;
-		}
-		if (ch === "}") {
-			if (braceDepth > 0) braceDepth--;
-			continue;
-		}
-		if (braceDepth === 0 && isDelimitedPathSeparator(ch, "mixed")) {
-			return true;
-		}
-	}
-	return false;
-}
-
 async function delimitedPathPartResolves(entry: string, cwd: string, splitter: PathEntrySplitter): Promise<boolean> {
 	if (isInternalUrlPath(entry)) return true;
 	const peeled = splitPathAndSel(entry).path;
@@ -741,7 +718,7 @@ async function internalUrlEntryResolves(entry: string, filesystem: InternalUrlFi
 		}
 		if (parsedUrl?.glob !== undefined) {
 			const rawGlobTail = peeledUrl.slice(parsedUrl.basePath.length);
-			if (splitTopLevelDelimitedPath(rawGlobTail, "semicolon").length === 1) {
+			if (nextPathSeparator(rawGlobTail, "semicolon") < 0) {
 				return probeInternalUrlTarget(parsedUrl.basePath, filesystem, true);
 			}
 		}
@@ -767,7 +744,7 @@ export async function splitDelimitedPathEntry(
 	} = {},
 ): Promise<string[] | null> {
 	const normalizedEntry = normalizePathLikeInput(entry);
-	if (!hasTopLevelPathDelimiter(normalizedEntry)) return null;
+	if (nextPathSeparator(normalizedEntry, "mixed") < 0) return null;
 	const splitter = options.splitter ?? parseSearchPath;
 	if (options.routedUrlPredicate?.(normalizedEntry)) {
 		const parts = await tryDelimitedPathSplit(normalizedEntry, cwd, splitter, "semicolon", "none");

@@ -1,18 +1,9 @@
-import { logger } from "@oh-my-pi/pi-utils";
 import type { ApiKey } from "../../auth-retry";
-import { classifyGatewayError } from "../../error/gateway";
 import { ValidationError } from "../../error/validation";
 import type { Api, FetchImpl, Model, Usage } from "../../types";
-import { deterministicUuid } from "../../utils/deterministic-id";
-import {
-	type AuthGatewayRouteOptions,
-	buildGatewayApiKeyResolver,
-	gatewayRequestLogFields,
-	mirrorRequestAbort,
-	recordGatewayUsage,
-	resolveGatewayApiKey,
-} from "../dispatch";
-import { codedErrorResponse, gatewayResponseHeaders, json, resolveClientIdentity } from "../http";
+import { type AuthGatewayRouteOptions, buildGatewayApiKeyResolver, recordGatewayUsage } from "../dispatch";
+import { codedErrorResponse, gatewayResponseHeaders, json, mirrorRequestAbort, resolveClientIdentity } from "../http";
+import { abortedResponse, gatewayFailureResponse, logGatewayRequest, resolveRouteCredential } from "./gateway-request";
 
 /** What one request/response gateway route supplies to {@link handleUnaryGatewayRoute}. */
 export interface UnaryGatewayRoute<Parsed extends { modelId: string }, Result extends { usage: Usage }> {
@@ -47,18 +38,17 @@ export async function handleUnaryGatewayRoute<Parsed extends { modelId: string }
 	const startedAt = performance.now();
 	const requestId = crypto.randomUUID();
 	const controller = mirrorRequestAbort(req);
-	const aborted = (): Response => codedErrorResponse(499, "request_aborted", "client closed request");
-	if (controller.signal.aborted) return aborted();
+	if (controller.signal.aborted) return abortedResponse();
 
 	let parsed: Parsed;
 	try {
 		parsed = await route.parse(req);
 	} catch (error) {
-		if (controller.signal.aborted) return aborted();
+		if (controller.signal.aborted) return abortedResponse();
 		const message = error instanceof Error ? error.message : String(error);
 		return codedErrorResponse(route.parseErrorStatus(error), "invalid_request_error", message);
 	}
-	if (controller.signal.aborted) return aborted();
+	if (controller.signal.aborted) return abortedResponse();
 
 	const model = bootOpts.resolveModel(parsed.modelId);
 	if (!model) return codedErrorResponse(404, "invalid_request_error", `Unknown model: ${parsed.modelId}`);
@@ -66,20 +56,17 @@ export async function handleUnaryGatewayRoute<Parsed extends { modelId: string }
 	if (unsupported !== undefined) return codedErrorResponse(400, "invalid_request_error", unsupported);
 
 	const client = resolveClientIdentity(req.headers);
-	const sessionId = deterministicUuid(`${route.format}\u0000${model.provider}/${model.id}`);
-	const apiKey = await resolveGatewayApiKey(bootOpts, model, sessionId, controller.signal, peer);
-	if (controller.signal.aborted) return aborted();
-	if ("status" in apiKey) return codedErrorResponse(apiKey.status, apiKey.type, apiKey.message);
-
-	logger.info("auth-gateway request", {
+	const credential = await resolveRouteCredential(bootOpts, model, route.format, controller.signal, peer);
+	if (credential instanceof Response) return credential;
+	const { sessionId, apiKey } = credential;
+	logGatewayRequest(bootOpts, {
 		requestId,
 		format: route.format,
-		model: parsed.modelId,
-		resolvedProvider: model.provider,
-		resolvedModel: model.id,
+		modelId: parsed.modelId,
+		model,
 		stream: false,
 		peer,
-		...gatewayRequestLogFields(bootOpts, apiKey),
+		apiKey,
 	});
 
 	try {
@@ -95,18 +82,11 @@ export async function handleUnaryGatewayRoute<Parsed extends { modelId: string }
 			gatewayResponseHeaders(model, { requestId, costUsd: result.usage.cost.total, startedAt }),
 		);
 	} catch (error) {
-		if (controller.signal.aborted) return aborted();
 		// Adapter validation is a client error: the wire schema admits values the
 		// adapter cannot serve, and the classifier would bill them as a 502.
-		if (error instanceof ValidationError) {
+		if (!controller.signal.aborted && error instanceof ValidationError) {
 			return codedErrorResponse(400, "invalid_request_error", error.message);
 		}
-		const classified = classifyGatewayError(error);
-		logger.warn(`auth-gateway ${route.failure} failed`, {
-			format: route.format,
-			error: classified.message,
-			peer,
-		});
-		return codedErrorResponse(classified.status, classified.type, classified.message);
+		return gatewayFailureResponse(error, controller.signal, route.failure, route.format, peer);
 	}
 }

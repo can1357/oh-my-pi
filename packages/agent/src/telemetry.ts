@@ -940,7 +940,7 @@ function serializeFullOutputMessagesForTelemetry(message: AssistantMessage): str
 function messageToOtelInputMessage(message: Message): OtelInputMessage {
 	switch (message.role) {
 		case "assistant":
-			return { role: "assistant", parts: assistantContentToOtelParts(message.content) };
+			return { role: "assistant", parts: messageContentToOtelParts(message.content) };
 		case "toolResult":
 			return {
 				role: "tool",
@@ -950,7 +950,7 @@ function messageToOtelInputMessage(message: Message): OtelInputMessage {
 						type: "tool_call_response",
 						id: message.toolCallId,
 						response: {
-							content: textOrImageContentToOtelParts(message.content),
+							content: messageContentToOtelParts(message.content),
 							details: message.details,
 							is_error: message.isError,
 						},
@@ -958,19 +958,19 @@ function messageToOtelInputMessage(message: Message): OtelInputMessage {
 				],
 			};
 		default:
-			return { role: message.role, parts: textOrImageContentToOtelParts(message.content) };
+			return { role: message.role, parts: messageContentToOtelParts(message.content) };
 	}
 }
 
 function assistantMessageToOtelOutputMessage(message: AssistantMessage): OtelOutputMessage {
 	return {
 		role: "assistant",
-		parts: assistantContentToOtelParts(message.content),
+		parts: messageContentToOtelParts(message.content),
 		finish_reason: mapStopReason(message.stopReason) ?? message.stopReason ?? "stop",
 	};
 }
 
-function textOrImageContentToOtelParts(content: Message["content"]): OtelMessagePart[] {
+function messageContentToOtelParts(content: Message["content"]): OtelMessagePart[] {
 	if (typeof content === "string") return [{ type: "text", content }];
 	const parts: OtelMessagePart[] = [];
 	for (const part of content) {
@@ -991,30 +991,6 @@ function textOrImageContentToOtelParts(content: Message["content"]): OtelMessage
 				parts.push({ type: "tool_call", id: part.id, name: part.name, arguments: part.arguments });
 				break;
 			default:
-				break;
-		}
-	}
-	return parts;
-}
-
-function assistantContentToOtelParts(content: AssistantMessage["content"]): OtelMessagePart[] {
-	const parts: OtelMessagePart[] = [];
-	for (const part of content) {
-		switch (part.type) {
-			case "text":
-				parts.push({ type: "text", content: part.text });
-				break;
-			case "image":
-				parts.push({ type: "blob", modality: "image", mime_type: part.mimeType, content: part.data });
-				break;
-			case "thinking":
-				parts.push({ type: "reasoning", content: part.thinking });
-				break;
-			case "redactedThinking":
-				parts.push({ type: "reasoning", content: part.data });
-				break;
-			case "toolCall":
-				parts.push({ type: "tool_call", id: part.id, name: part.name, arguments: part.arguments });
 				break;
 		}
 	}

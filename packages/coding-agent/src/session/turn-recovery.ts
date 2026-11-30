@@ -457,6 +457,8 @@ export class TurnRecovery {
 	#usageReserveApproval: { model: string; sessionId: string } | undefined;
 	#pendingRetryErrors: PendingRetryError[] = [];
 	#usageLimitOutcomes = new WeakMap<AssistantMessage, Promise<UsageLimitOutcome>>();
+	/** Latest known unblock time (epoch ms) of a usage-limit failure, by provider; never a heuristic guess. */
+	#usageLimitResetAt = new Map<string, number>();
 	#emptyStopRetryCount = 0;
 	#unexpectedStopRetryCount = 0;
 	#malformedFunctionCallRetryCount = 0;
@@ -882,6 +884,24 @@ export class TurnRecovery {
 		return this.#maybeRestoreRetryFallbackPrimary();
 	}
 
+	/**
+	 * When the provider said its usage limit lifts, from the newest usage-limit failure on
+	 * `provider`: the error's retry-after hint (merged with the stored credential block) or the
+	 * usage report's window reset. Undefined once that moment passed or when only a guess exists.
+	 */
+	usageLimitResetAt(provider: string, nowMs = Date.now()): number | undefined {
+		const at = this.#usageLimitResetAt.get(provider);
+		return at !== undefined && at > nowMs ? at : undefined;
+	}
+
+	#noteUsageLimitResetAt(provider: string, parsedRetryAfterMs: number | undefined, outcome: UsageLimitOutcome): void {
+		const at =
+			parsedRetryAfterMs !== undefined
+				? (outcome.blockedUntilMs ?? Date.now() + parsedRetryAfterMs)
+				: outcome.reportResetAtMs;
+		if (at !== undefined) this.#usageLimitResetAt.set(provider, at);
+	}
+
 	/** Applies model fallback policy from live usage health before a turn starts. */
 	maybeApplyUsageAwareFallback(signal: AbortSignal, confirmer?: UsageFallbackConfirmer): Promise<boolean> {
 		return this.#maybeApplyUsageAwareFallback(signal, confirmer);
@@ -932,7 +952,7 @@ export class TurnRecovery {
 							signal: bookkeepingTimeout,
 						},
 					);
-					return {
+					const recordedOutcome: UsageLimitOutcome = {
 						switchedCredential: outcome.switched,
 						retryAfterMs,
 						retryAtMs: outcome.retryAtMs,
@@ -941,9 +961,11 @@ export class TurnRecovery {
 						priorBlockedUntilTimed: outcome.priorBlockedUntilTimed,
 						reportResetAtMs: outcome.reportResetAtMs,
 					};
+					this.#noteUsageLimitResetAt(activeModel.provider, parsedRetryAfterMs, recordedOutcome);
+					return recordedOutcome;
 				} catch (error) {
 					if (!bookkeepingTimeout.aborted) throw error;
-					return {
+					const recordedOutcome: UsageLimitOutcome = {
 						switchedCredential: false,
 						retryAfterMs,
 						retryAtMs: undefined,
@@ -952,6 +974,8 @@ export class TurnRecovery {
 						priorBlockedUntilTimed: undefined,
 						reportResetAtMs: undefined,
 					};
+					this.#noteUsageLimitResetAt(activeModel.provider, parsedRetryAfterMs, recordedOutcome);
+					return recordedOutcome;
 				}
 			})();
 			this.#usageLimitOutcomes.set(message, recorded);
@@ -1554,8 +1578,18 @@ export class TurnRecovery {
 		this.removeAssistantMessageFromActiveContext(assistantMessage);
 
 		const branch = this.#host.sessionManager.getBranchView();
-		const persistedEntryId = this.#host.persistedAssistantEntryId(assistantMessage);
-		const branchEntry =
+		const branchEntry = this.#assistantBranchEntry(branch, assistantMessage);
+		if (!branchEntry) {
+			return undefined;
+		}
+		this.#cutBranchBefore(branch, branch.indexOf(branchEntry));
+		return branchEntry.id;
+	}
+
+	/** The branch entry persisting `message`: its recorded entry id, else the last assistant entry with the same content. */
+	#assistantBranchEntry(branch: readonly SessionEntry[], message: AssistantMessage): SessionEntry | undefined {
+		const persistedEntryId = this.#host.persistedAssistantEntryId(message);
+		return (
 			(persistedEntryId === undefined
 				? undefined
 				: branch.find(
@@ -1566,13 +1600,18 @@ export class TurnRecovery {
 				entry =>
 					entry.type === "message" &&
 					entry.message.role === "assistant" &&
-					this.#isSameAssistantMessage(entry.message as AssistantMessage, assistantMessage),
-			);
-		if (!branchEntry) {
-			return undefined;
+					this.#isSameAssistantMessage(entry.message as AssistantMessage, message),
+			)
+		);
+	}
+
+	/** Index of the last assistant message in `messages` that is `message`, or -1. */
+	#assistantIndex(messages: readonly AgentMessage[], message: AssistantMessage): number {
+		for (let i = messages.length - 1; i >= 0; i--) {
+			const candidate = messages[i];
+			if (candidate.role === "assistant" && this.#isSameAssistantMessage(candidate, message)) return i;
 		}
-		this.#cutBranchBefore(branch, branch.indexOf(branchEntry));
-		return branchEntry.id;
+		return -1;
 	}
 
 	#isSameAssistantMessage(left: AssistantMessage, right: AssistantMessage): boolean {
@@ -1761,14 +1800,7 @@ export class TurnRecovery {
 		// appends the synthetic results after it before the turn ends, so locate it
 		// by walking backwards exactly as `classifyResolvedInterruptedToolTurn` does.
 		const messages = this.#host.agent.state.messages;
-		let assistantIndex = -1;
-		for (let i = messages.length - 1; i >= 0; i--) {
-			const candidate = messages[i];
-			if (candidate.role === "assistant" && this.#isSameAssistantMessage(candidate, message)) {
-				assistantIndex = i;
-				break;
-			}
-		}
+		const assistantIndex = this.#assistantIndex(messages, message);
 		if (assistantIndex < 0) return false;
 
 		const unexecutedToolCallIds = new Set<string>();
@@ -1817,14 +1849,7 @@ export class TurnRecovery {
 		if (resolvedToolCallIds.length === 0) return undefined;
 
 		const messages = this.#host.agent.state.messages;
-		let assistantIndex = -1;
-		for (let i = messages.length - 1; i >= 0; i--) {
-			const candidate = messages[i];
-			if (candidate.role === "assistant" && this.#isSameAssistantMessage(candidate, message)) {
-				assistantIndex = i;
-				break;
-			}
-		}
+		const assistantIndex = this.#assistantIndex(messages, message);
 		if (assistantIndex < 0) return undefined;
 
 		const unresolvedToolCallIds = new Set(resolvedToolCallIds);
@@ -3796,20 +3821,7 @@ export class TurnRecovery {
 		}
 		const anchor = messages[replayStart - 1] as AssistantMessage;
 		const branch = this.#host.sessionManager.getBranchView();
-		const persistedEntryId = this.#host.persistedAssistantEntryId(anchor);
-		const anchorEntry =
-			(persistedEntryId === undefined
-				? undefined
-				: branch.find(
-						entry =>
-							entry.id === persistedEntryId && entry.type === "message" && entry.message.role === "assistant",
-					)) ??
-			branch.findLast(
-				entry =>
-					entry.type === "message" &&
-					entry.message.role === "assistant" &&
-					this.#isSameAssistantMessage(entry.message as AssistantMessage, anchor),
-			);
+		const anchorEntry = this.#assistantBranchEntry(branch, anchor);
 		if (anchorEntry) {
 			this.#host.withBashBranchTransition(() => {
 				this.#host.sessionManager.branch(anchorEntry.id);

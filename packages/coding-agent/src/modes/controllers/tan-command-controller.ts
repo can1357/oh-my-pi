@@ -12,12 +12,13 @@ import { BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE, buildTitleDriftTurns } from "../.
 import { isHiddenUserCompanion } from "../../session/queued-messages";
 import { TAN_FORK_BOUNDARY_CUSTOM_TYPE } from "../../session/session-entries";
 import { SessionManager } from "../../session/session-manager";
-import { createSubagentSettings, followMCPTools } from "../../task/executor";
+import { createSubagentSettings, followMCPTools, recordMCPToolGrants } from "../../task/executor";
 import { generateTaskName } from "../../task/name-generator";
 import { AgentOutputManager } from "../../task/output-manager";
 import { cleanTinyMessage, formatTitleConversationContext, MAX_TINY_MESSAGE_CHARS } from "../../tiny/message-preproc";
 import { USER_TODO_EDIT_CUSTOM_TYPE } from "../../tools/todo";
 import type { TodoPhase } from "../../tools/details/todo";
+import { VIBE_TOOL_NAMES } from "../../tools/vibe";
 import type { InteractiveModeContext } from "../types";
 
 import { cfgTaskEnableLsp } from "../../task/settings";
@@ -146,6 +147,7 @@ export class TanCommandController {
 		const toolNames = session.getEnabledToolNames();
 		const activeToolNames = session.getActiveToolNames();
 		const mountedToolNames = session.getMountedToolCommandNames();
+		const hasEditTool = session.hasEditTool;
 		// The clone renders its tools headless; it sends the owner's wording to keep the owner's cached prefix.
 		const ownerTools = session.agent.normalizedTools();
 		const modelRegistry = session.modelRegistry;
@@ -226,9 +228,13 @@ export class TanCommandController {
 					let clone: AgentSession | undefined;
 					// Mint proxies at clone time (not dispatch time) and subscribe first,
 					// so the clone follows MCP reloads for its whole run. A fork of the owner
-					// starts from the owner's view, so it renders the owner's exact tools.
+					// starts from the owner's view, so it renders the owner's exact tools; its
+					// close keeps the view's grants on the tan's record, where its revive reads them.
 					const mcpFollower = mcpManager
-						? followMCPTools(mcpManager, { scope: cloneManager.getSessionId() })
+						? followMCPTools(mcpManager, {
+								scope: cloneManager.getSessionId(),
+								onClose: recordMCPToolGrants(cloneId),
+							})
 						: undefined;
 					try {
 						try {
@@ -242,6 +248,8 @@ export class TanCommandController {
 								toolNames,
 								mountedToolNames,
 								advertiseHeadlessAsk: activeToolNames.includes("ask"),
+								advertiseVibeTools: VIBE_TOOL_NAMES.some(name => toolNames.includes(name)),
+								hasEditTool,
 								providerSessionId: `${parentSessionId}:tan:${Snowflake.next()}`,
 								providerPromptCacheKey: parentPromptCacheKey,
 								taskPromptCacheKey,
@@ -259,6 +267,8 @@ export class TanCommandController {
 								tanFork: true,
 								asyncJobManager: manager,
 								parentAgentId: ownerId,
+								// The clone's own spawns join the owner's subagent tree, as their transcripts nest in it.
+								rootSessionId: parentLocalSessionId,
 								agentRegistry,
 								disableExtensionDiscovery: true,
 								// `[]` is truthy and would make the child pick bindPreparedExtensions([])

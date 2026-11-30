@@ -59,6 +59,15 @@ import { presenterRows } from "./figures/presented-block";
 import { RESULT_IMAGE_ROLE } from "./image-links";
 import { ShellVizState } from "./shell-viz-state";
 import type { ToolCommandResolver } from "../tools/tool-command";
+import { type FleetButton, FleetButtons } from "../fleet/thread";
+
+/** A background job's card unfolded as its thread (`tray.thread`): its actions and reveal counter. */
+export interface ToolThread {
+	/** Bumped each time the thread is asked for: the host scrolls the card into view. */
+	readonly reveal: number;
+	/** Cancel or Re-run, then Fold (`omp.job.acts`). */
+	readonly buttons: readonly FleetButton[];
+}
 
 /** An extension presenter's own compact row: its label and the rows below it (theme-token spans kept). */
 export interface CompactRow {
@@ -172,6 +181,8 @@ export class ToolCall {
 	readonly #presentation = signal<ToolPresentation>("full");
 	readonly #renderContext = signal<Readonly<Record<string, unknown>> | undefined>(undefined);
 	readonly #streamPreview = signal<unknown>(undefined);
+	/** Unfolded as a job's thread. */
+	readonly #thread = signal<ToolThread | undefined>(undefined);
 	readonly #resolveToolCommand: ToolCallOptions["resolveToolCommand"];
 	/** A bash call's shell-viz state (undefined: another tool, or visualization off). */
 	readonly #shell: ShellVizState | undefined;
@@ -422,6 +433,17 @@ export class ToolCall {
 	/** Tool-specific context threaded to the presenter. */
 	setRenderContext(context: Readonly<Record<string, unknown>> | undefined): void {
 		this.#renderContext.set(context);
+	}
+
+	/** The job thread the card is unfolded as (reactive). */
+	readonly thread = (): ToolThread | undefined => this.#thread();
+
+	/** Unfold the card as a job's thread (and show it), or fold it back (`undefined`). */
+	setThread(thread: ToolThread | undefined): void {
+		const was = this.#thread.peek();
+		this.#thread.set(thread);
+		if (thread && thread.reveal !== was?.reveal) this.toggle(false);
+		else if (!thread && was) this.toggle(true);
 	}
 
 	/**
@@ -862,9 +884,17 @@ export function ToolBlock(props: { readonly call: ToolCall }): JSXNode {
 			tools={prop("tools")}
 			intent={prop("intent")}
 			term={prop("term")}
+			reveal={() => {
+				const reveal = call.thread()?.reveal ?? 0;
+				return reveal > 0 ? { at: "nearest", n: reveal } : undefined;
+			}}
 			onToggle={collapsed => call.toggle(collapsed)}
 		>
 			{() => body()}
+			{() => {
+				const thread = call.thread();
+				return thread && <FleetButtons buttons={thread.buttons} role="omp.job.acts" />;
+			}}
 		</tool>
 	);
 }

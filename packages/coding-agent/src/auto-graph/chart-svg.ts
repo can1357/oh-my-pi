@@ -913,10 +913,7 @@ function drawDots(spec: ChartSpec): Layer {
 	// Below 28 units a row has no room for figures over its dots: the axis reads them.
 	const labelled = rowHeight >= 28;
 	const top = references.length ? 16 : 0;
-	const tops = rowTops(spec, top, rowHeight);
-	const bottom = tops.at(-1)!;
-	const parts: string[] = [];
-	for (const at of highlighted(spec)) parts.push(band(PAD - 4, tops[at]!, WIDTH - 2 * PAD + 8, rowHeight));
+	const { tops, bottom, parts } = rowFrame(spec, top, rowHeight);
 	parts.push(drawValueAxis(scale, series[0]!, top, bottom));
 	parts.push(categoryLabels(spec, tops, rowHeight, strongCategories(spec)));
 	parts.push(referenceLines(references, scale, left, right, top, bottom));
@@ -1304,10 +1301,7 @@ function drawLadder(spec: ChartSpec): Layer {
 	const roomy = spacing.findIndex(gap => gap >= room);
 	const named = roomy >= 0 ? roomy : spacing.indexOf(Math.max(...spacing));
 	const top = 14;
-	const tops = rowTops(spec, top, rowHeight);
-	const bottom = tops.at(-1)!;
-	const parts: string[] = [];
-	for (const at of highlighted(spec)) parts.push(band(PAD - 4, tops[at]!, WIDTH - 2 * PAD + 8, rowHeight));
+	const { tops, bottom, parts } = rowFrame(spec, top, rowHeight);
 	parts.push(drawValueAxis(scale, series[0]!, top, bottom));
 	parts.push(categoryLabels(spec, tops, rowHeight, strongCategories(spec)));
 	const strong = strongCategories(spec);
@@ -1828,11 +1822,8 @@ function drawBullet(spec: ChartSpec): Layer {
 	const { bar } = metrics;
 	const estimates = estimatedPoints(entry);
 	const top = 16;
-	const tops = rowTops(spec, top, rowHeight);
-	const bottom = tops.at(-1)!;
+	const { tops, bottom, parts } = rowFrame(spec, top, rowHeight);
 	const strong = strongCategories(spec);
-	const parts: string[] = [];
-	for (const at of highlighted(spec)) parts.push(band(PAD - 4, tops[at]!, WIDTH - 2 * PAD + 8, rowHeight));
 	parts.push(drawValueAxis(scale, shared ? entry : { ...entry, dim: "percent", unit: "" }, top, bottom));
 	parts.push(categoryLabels(spec, tops, rowHeight, strong));
 	const rule = shared ? `${first.text} ${word}` : word;
@@ -1982,28 +1973,13 @@ function drawWaterfall(spec: ChartSpec): Layer {
 	const { row, bar: barHeight } = barMetrics(count, 1);
 	const rowHeight = labelRow(view, row);
 	const top = references.length ? 16 : 0;
-	const tops = rowTops(view, top, rowHeight);
-	const bottom = tops.at(-1)!;
+	const { tops, bottom, parts } = rowFrame(spec, top, rowHeight, view);
 	const barTop = (at: number) => tops[at]! + (rowHeight - barHeight) / 2;
 	const strong = strongCategories(spec);
 	strong.add(categories.length);
-	const parts: string[] = [];
-	for (const at of highlighted(spec)) parts.push(band(PAD - 4, tops[at]!, WIDTH - 2 * PAD + 8, rowHeight));
 	parts.push(drawValueAxis(scale, entry, top, bottom));
 	parts.push(categoryLabels(view, tops, rowHeight, strong));
-	for (const mark of references) {
-		const x = scale.at(mark.value);
-		parts.push(referenceRule(x, top - 2, x, bottom));
-		const label = clip(mark.label, MAX_CALLOUT_CHARS);
-		const half = measure(label, 10) / 2;
-		parts.push(
-			text(Math.min(Math.max(x, left + half), WIDTH - PAD - half), top - 9, label, {
-				size: 10,
-				fill: "fg",
-				anchor: "middle",
-			}),
-		);
-	}
+	parts.push(referenceLines(references, scale, left, WIDTH - PAD, top, bottom));
 	const emphasized = entry.points.some(point => point?.emphasis);
 	const fall = moveTone(entry.polarity, 0.5) ?? SERIES[1];
 	categories.forEach((_, at) => {
@@ -3053,12 +3029,9 @@ function drawButterfly(spec: ChartSpec): Layer {
 	const { row, bar: barHeight } = barMetrics(categories.length, 1);
 	const rowHeight = labelRow(spec, row);
 	const top = 18;
-	const tops = rowTops(spec, top, rowHeight);
-	const bottom = tops.at(-1)!;
+	const { tops, bottom, parts } = rowFrame(spec, top, rowHeight);
 	const estimates = sides.map(estimatedPoints);
 
-	const parts: string[] = [];
-	for (const at of highlighted(spec)) parts.push(band(PAD - 4, tops[at]!, WIDTH - 2 * PAD + 8, rowHeight));
 	parts.push(categoryLabels(spec, tops, rowHeight, strongCategories(spec)));
 	parts.push(text(spine - 8, 6, clip(loss.name, 24), { size: TICK_SIZE, fill: "muted", anchor: "end" }));
 	parts.push(text(spine + 8, 6, clip(gain.name, 24), { size: TICK_SIZE, fill: "muted" }));
@@ -4204,6 +4177,22 @@ function groupChars(groups: readonly ChartGroup[]): number {
 		...groups.flatMap(group => group.members.map(member => Math.min(member.length, MAX_LABEL_CHARS))),
 	);
 	return Math.max(MAX_GROUP_CHARS, MAX_LABEL_CHARS + MAX_GROUP_CHARS - widest);
+}
+
+/**
+ * A row chart's frame from `top`: each row's top laid out over `layout`, the bottom edge, and a parts
+ * list seeded with a band behind every highlighted row of `spec`.
+ */
+function rowFrame(
+	spec: ChartSpec,
+	top: number,
+	rowHeight: number,
+	layout: ChartSpec = spec,
+): { tops: number[]; bottom: number; parts: string[] } {
+	const tops = rowTops(layout, top, rowHeight);
+	const parts: string[] = [];
+	for (const at of highlighted(spec)) parts.push(band(PAD - 4, tops[at]!, WIDTH - 2 * PAD + 8, rowHeight));
+	return { tops, bottom: tops.at(-1)!, parts };
 }
 
 /** Top of each category's row from `top`, a {@link GROUP_GAP} parting consecutive groups, then the bottom of the last row. */

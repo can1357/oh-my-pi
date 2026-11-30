@@ -16,6 +16,8 @@ import { nativeShell } from "./helpers/native-shell";
 import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { initTheme, setSymbolPreset } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 import { createModelBrowserSource } from "../src/modes/model-browser-source";
 import {
 	buildBrowserItems,
@@ -644,6 +646,19 @@ describe("ModelHub", () => {
 			press(hub, ENTER, ENTER, ENTER);
 			expect(assignment(onAssign)).toMatchObject({ model, thinking: ThinkingLevel.Inherit });
 			expectText(footer(hub), shown, hidden);
+		});
+
+		// #21016: the strip resolved level glyphs from the unicode table, ignoring the theme's preset.
+		test("thinking strip chips draw the theme's symbol preset", async () => {
+			const previous = currentTheme().symbols.preset;
+			initTheme({ symbolPreset: "ascii" });
+			try {
+				const { hub } = createHub([GPT_56], { scoped: true });
+				press(hub, ENTER, ENTER, ENTER);
+				expectText(footer(hub), ["[med] medium", "[high] high"], ["◑"]);
+			} finally {
+				await setSymbolPreset(previous);
+			}
 		});
 
 		test("t and its hint stay inert on a role row whose model cannot reason", () => {

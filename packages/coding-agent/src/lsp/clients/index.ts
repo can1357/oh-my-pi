@@ -16,7 +16,7 @@ export function getLinterClient(serverName: string, config: ServerConfig, cwd: s
 	const key = `${serverName}:${cwd}`;
 	let client = clientCache.get(key);
 	if (!client) {
-		client = (config.createClient ?? LspLinterClient.create)(config, cwd);
+		client = config.createClient ? config.createClient(config, cwd) : LspLinterClient.create(config, cwd);
 		clientCache.set(key, client);
 	}
 	return client;

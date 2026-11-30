@@ -166,6 +166,8 @@ export class SessionStatusLine implements StatusLineModel {
 	/** Pays an owed read once {@link VCS_READ_INTERVAL_MS} has passed. */
 	#vcsTimer: NodeJS.Timeout | undefined;
 	#vcsInFlight = false;
+	/** Whether the last git/jj read asked for the branch's pull request. */
+	#vcsReadWantsPr = false;
 	#vcsGeneration = 0;
 	/** The terminal reads and shows this session's checkout itself (Tern): no git/jj read and no `gh` here. */
 	#checkoutHomed = false;
@@ -276,6 +278,7 @@ export class SessionStatusLine implements StatusLineModel {
 		this.#live = signal(!options?.deferStartupReads);
 		this.#saved = signal(statusLineHost.getSettings());
 		this.#attach(session);
+		this.#syncClock();
 	}
 
 	/** Start reading context, checkout and account usage once startup can spare the event loop. */
@@ -620,6 +623,7 @@ export class SessionStatusLine implements StatusLineModel {
 		const goal = modes.goal ? session.getGoalModeState()?.goal : undefined;
 		const thinkingLevel = session.state.thinkingLevel;
 		const sessionManager = session.sessionManager;
+		const forkBaseline = sessionManager.getForkBaseline();
 		const subagents = this.#subagents();
 		const turnStartedAt = this.#meter().since;
 		const activeMs = this.activeMs(now);
@@ -684,6 +688,7 @@ export class SessionStatusLine implements StatusLineModel {
 			...(this.#focusedAgentId === undefined && modes.subagentTreeCost
 				? { subagentTreeCost: modes.subagentTreeCost }
 				: {}),
+			...(this.#focusedAgentId === undefined && forkBaseline ? { forkBaseline } : {}),
 			...(advisorCost
 				? { advisorCost: { cost: advisorCost, usingSubscription: session.isAdvisorUsingSubscription() } }
 				: {}),
@@ -746,8 +751,14 @@ export class SessionStatusLine implements StatusLineModel {
 		if (!statusLineHost.gitEnabled() || (!wantsGit && !wantsPath)) return {};
 		const snapshot = this.#vcs();
 		const cwd = getProjectDir();
+		const wantsPr = segments.includes("pr");
+		// A preset switch can newly show `pr`: the cached snapshot was read without it.
+		// Read again now — the rate-limited stale path would leave the segment empty for seconds.
+		if (snapshot && snapshot.cwd === cwd && wantsPr && !this.#vcsReadWantsPr && !this.#vcsInFlight) {
+			void this.#readVcs(cwd, true);
+		}
 		if (!this.#vcsInFlight && (this.#vcsStale || snapshot?.cwd !== cwd)) {
-			void this.#readVcs(cwd, segments.includes("pr"));
+			void this.#readVcs(cwd, wantsPr);
 		}
 		if (!snapshot || snapshot.cwd !== cwd) return {};
 		return {
@@ -783,6 +794,7 @@ export class SessionStatusLine implements StatusLineModel {
 		this.#vcsStale = false;
 		this.#vcsReadAt = Date.now();
 		this.#vcsOwed = false;
+		this.#vcsReadWantsPr = wantsPr;
 		clearTimeout(this.#vcsTimer);
 		this.#vcsTimer = undefined;
 		const generation = this.#vcsGeneration;

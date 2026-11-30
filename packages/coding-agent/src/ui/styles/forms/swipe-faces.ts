@@ -315,11 +315,11 @@ export function stampedFace(face: Face, verdict: Verdict, label: string, rgb: RG
 	return { ...face, cells };
 }
 
-/** The face once every card is decided: the tally by verdict and the keys left. */
+/** The face once every card is decided: the tally by verdict and the keys left, a line each. */
 export function doneFace(
 	model: SwipeDeckModel,
 	size: { readonly width: number; readonly height: number },
-	keys: string,
+	keys: readonly string[],
 	palette: FacePalette,
 ): Face {
 	const cw = contentWidth(size.width);
@@ -335,7 +335,7 @@ export function doneFace(
 	const blocks: FaceBlock[] = [
 		{ lines: prose("That's every card", cw, { rgb: palette.text, bold: true }), lineCentred: true },
 		{ lines: [[pad, ...counts, pad]], lineCentred: true },
-		{ lines: prose(keys, cw, { rgb: palette.muted }), lineCentred: true },
+		{ lines: keys.flatMap(key => prose(key, cw, { rgb: palette.muted })), lineCentred: true },
 	];
 	return layFace(blocks, size.width, size.height, palette);
 }
