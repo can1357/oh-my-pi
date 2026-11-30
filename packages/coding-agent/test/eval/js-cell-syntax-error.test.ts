@@ -22,7 +22,12 @@ describe("cell syntax error position", () => {
 		[
 			"a raw backtick inside a template literal",
 			'const script = `#!/usr/bin/env bash\nnow=`date +%s`\necho "stamp: $now"\n`;\nawait write("/tmp/t1.sh", script);\n"written"',
-			"Unexpected token (line 2, column 12)\n1 | const script = `#!/usr/bin/env bash\n2 | now=`date +%s`\n  |            ^",
+			"Unexpected token (line 2, column 12)\n1 | const script = `#!/usr/bin/env bash\n2 | now=`date +%s`\n  |            ^\nThe backtick at line 2, column 5 closes the template literal before it; escape a backtick inside the template as \\`.",
+		],
+		[
+			"a template literal that closes before an unrelated error",
+			"const a = `x`;\nconst b = ;",
+			"Unexpected token (line 2, column 11)\n1 | const a = `x`;\n2 | const b = ;\n  | " + " ".repeat(10) + "^",
 		],
 		["an error Babel recovers from", "break;", "Unsyntactic break. (line 1, column 1)\n1 | break;\n  | ^"],
 		// `汉` takes two terminal columns, so the caret pad is "const " (6) + 2 + " = " (3) = 11 spaces.
