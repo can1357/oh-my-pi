@@ -198,6 +198,8 @@ fn unsigned(arg: &[u8]) -> Option<u64> {
 /// probe (part `run + 1`; part 0 holds the skipped lines), the lines up to
 /// its callback's or the count, and nothing past them: a run after a
 /// callback first stores that callback's line, the previous run's last.
+/// The parts share one bound on input ([`Probe::Input`] `span_parts`), as
+/// the runs keep them all.
 fn read_run(ctx: &Ctx<'_, '_>, spec: &Spec<'_>, run: u64) -> Result<Batch, super::Need> {
 	let mut batch = Batch { lines: Vec::new(), callback: None, too_large: None };
 	if spec.count == 0 && spec.callback.is_none() {
@@ -236,7 +238,7 @@ fn read_run(ctx: &Ctx<'_, '_>, spec: &Spec<'_>, run: u64) -> Result<Batch, super
 			part,
 			timeout_ns: None,
 			squeeze_nul: false,
-			span_parts: false,
+			span_parts: true,
 		};
 		Ok(match ctx.probe(probe)? {
 			ProbeResult::Input { data, eof, .. } => (data, eof),

@@ -46,3 +46,34 @@ fn a_read_keeps_at_most_the_input_limit() {
 		assert!(stderr.contains("input exceeds 1 MiB, the most a read keeps"), "{src}: {stderr}");
 	}
 }
+
+/// The parts of one `read` share the bound. Without `-r` each `\`-newline
+/// starts a new part, and the bound held for each part alone, so
+/// `yes 'a\' | read x` grew until the run was cancelled. Here eight lines of
+/// 512 bytes fill the bound and the ninth passes it.
+#[test]
+fn continuation_lines_of_one_read_share_the_input_limit() {
+	let fs = MemFs::new();
+	let line = format!("{}\\\n", "a".repeat(510));
+	fs.add_file("/tmp/lines", format!("{}end\n", line.repeat(16)).as_bytes(), 0o644);
+	let src = "read x < /tmp/lines; echo \"st=$? len=${#x}\"";
+	let (stdout, stderr, status) = bash_with_limit(fs, 4096, src);
+	assert_eq!((stdout.as_str(), status), ("st=1 len=0\n", 0), "{stderr}");
+	assert!(stderr.contains("input exceeds 4096 bytes, the most a read keeps"), "{stderr}");
+}
+
+/// The parts of one `mapfile` share the bound too. With a callback it reads
+/// a quantum of lines per part and runs the callback between parts, so
+/// `yes | mapfile -C : a` grew without end. Here each part is one line of
+/// 512 bytes: lines 1 to 7 are stored, line 8 is read for its callback, and
+/// line 9 passes the bound.
+#[test]
+fn the_parts_of_one_mapfile_share_the_input_limit() {
+	let fs = MemFs::new();
+	let line = format!("{}\n", "b".repeat(511));
+	fs.add_file("/tmp/lines", line.repeat(16).as_bytes(), 0o644);
+	let src = "mapfile -t -C : -c 1 a < /tmp/lines; echo \"st=$? n=${#a[@]}\"";
+	let (stdout, stderr, status) = bash_with_limit(fs, 4096, src);
+	assert_eq!((stdout.as_str(), status), ("st=1 n=7\n", 0), "{stderr}");
+	assert!(stderr.contains("input exceeds 4096 bytes, the most a read keeps"), "{stderr}");
+}
