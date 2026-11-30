@@ -987,10 +987,14 @@ jobs:
            with:
               node-version: "24"
               registry-url: "https://registry.npmjs.org"
-         # npm runs under Bun when invoked by the release script; npm 12
-         # requires a newer emulated Node version than Bun 1.3 provides.
-         - name: Ensure npm supports trusted publishing
-           run: npm install -g npm@11.17.0
+         # Trusted publishing needs npm >= 11.5.1; the pin keeps releases off
+         # whatever npm setup-node bundles. OMP_NPM_NODE is resolved here,
+         # before `bun run` puts its node → Bun shim first on PATH: npm under
+         # Bun ran out of memory publishing the 141 MB linux-x64 leaf (v19.4.0).
+         - name: Install npm and pin its Node runtime
+           run: |
+              npm install -g npm@11.17.0
+              echo "OMP_NPM_NODE=$(command -v node)" >> "$GITHUB_ENV"
          - name: Restore bun store
            id: bun-cache
            uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -1020,51 +1024,49 @@ jobs:
               # NODE_AUTH_TOKEN; npm uses it only when OIDC has no trusted
               # publisher for the package (or on a first publish).
               NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+              NPM_CONFIG_LOGS_DIR: ${{ runner.temp }}/npm-logs
            # The six leaves are independent: each process generates its own
            # packages/natives/npm/<tag> dir and packs into a private temp dir,
            # and the legal payload is tracked in packages/natives, so nothing
            # shared is written. Serially they cost ~140 s on the release
-           # critical path, so the smaller five run in parallel. linux-x64
-           # (two x64 addons, ~140 MB packed) publishes alone afterwards: npm
-           # holds the tarball several times over, and alongside the others it
-           # ran the runner out of memory (v19.4.0). Every leaf runs to
-           # completion so one failure does not strand the others
-           # half-published; reruns skip published ones.
+           # critical path. Every leaf runs to completion so one failure does
+           # not strand the others half-published; reruns skip published ones.
            run: |
               set -uo pipefail
               logs="$RUNNER_TEMP/native-leaf-logs"
               mkdir -p "$logs"
-              failed=()
-              report() {
-                echo "::group::$1: $2"
-                cat "$logs/$1.log"
-                echo "::endgroup::"
-              }
-              tags=(linux-arm64 darwin-x64 darwin-arm64 win32-x64 win32-arm64)
+              tags=(linux-x64 linux-arm64 darwin-x64 darwin-arm64 win32-x64 win32-arm64)
               pids=()
               for tag in "${tags[@]}"; do
                 bun run ci:release:publish-native-leaf "$tag" >"$logs/$tag.log" 2>&1 &
                 pids+=("$!")
               done
+              failed=()
               for i in "${!tags[@]}"; do
                 tag="${tags[$i]}"
                 if wait "${pids[$i]}"; then
-                  report "$tag" ok
+                  status=ok
                 else
-                  report "$tag" "failed (exit $?)"
+                  status="failed (exit $?)"
                   failed+=("$tag")
                 fi
+                echo "::group::$tag: $status"
+                cat "$logs/$tag.log"
+                echo "::endgroup::"
               done
-              if bun run ci:release:publish-native-leaf linux-x64 >"$logs/linux-x64.log" 2>&1; then
-                report linux-x64 ok
-              else
-                report linux-x64 "failed (exit $?)"
-                failed+=(linux-x64)
-              fi
               if [ "${#failed[@]}" -gt 0 ]; then
                 echo "::error title=Native leaf publish::failed: ${failed[*]}"
                 exit 1
               fi
+         # npm prints only the error message; its debug log holds the stack.
+         - name: Upload npm debug logs
+           if: failure()
+           uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+           with:
+              name: npm-logs-native-leaves
+              path: ${{ runner.temp }}/npm-logs
+              if-no-files-found: ignore
+              retention-days: 7
 
    release_github:
       name: Publish GitHub release
@@ -1192,10 +1194,11 @@ jobs:
            with:
               node-version: "24"
               registry-url: "https://registry.npmjs.org"
-         # npm runs under Bun when invoked by the release script; npm 12
-         # requires a newer emulated Node version than Bun 1.3 provides.
-         - name: Ensure npm supports trusted publishing
-           run: npm install -g npm@11.17.0
+         # See release_native_leaves for the pin and OMP_NPM_NODE.
+         - name: Install npm and pin its Node runtime
+           run: |
+              npm install -g npm@11.17.0
+              echo "OMP_NPM_NODE=$(command -v node)" >> "$GITHUB_ENV"
          - name: Restore bun store
            id: bun-cache
            uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -1225,7 +1228,17 @@ jobs:
               # NODE_AUTH_TOKEN; npm uses it only when OIDC has no trusted
               # publisher for the package (or on a first publish).
               NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+              NPM_CONFIG_LOGS_DIR: ${{ runner.temp }}/npm-logs
            run: bun run ci:release:publish
+         # npm prints only the error message; its debug log holds the stack.
+         - name: Upload npm debug logs
+           if: failure()
+           uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+           with:
+              name: npm-logs
+              path: ${{ runner.temp }}/npm-logs
+              if-no-files-found: ignore
+              retention-days: 7
 
    # Regenerate the Homebrew tap formula (can1357/homebrew-tap) from the build
    # release_build just published to build.stencil.so and push it; the formula
