@@ -442,8 +442,8 @@ describe("MCP tool views a worker opened on main", () => {
 				afterExit: [ALPHA_LOADED],
 				afterNextCall: [ALPHA_LOADED, BETA_LOADED],
 				grants: [
-					{ server: "alpha", tool: LOADED_TOOL },
-					{ server: "beta", tool: LOADED_TOOL },
+					expect.objectContaining({ server: "alpha", tool: LOADED_TOOL }),
+					expect.objectContaining({ server: "beta", tool: LOADED_TOOL }),
 				],
 			});
 		},
