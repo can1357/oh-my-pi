@@ -1020,31 +1020,43 @@ jobs:
            # packages/natives/npm/<tag> dir and packs into a private temp dir,
            # and the legal payload is tracked in packages/natives, so nothing
            # shared is written. Serially they cost ~140 s on the release
-           # critical path. Every leaf runs to completion so one failure does
-           # not strand the others half-published; reruns skip published ones.
+           # critical path, so the smaller five run in parallel. linux-x64
+           # (two x64 addons, ~140 MB packed) publishes alone afterwards: npm
+           # holds the tarball several times over, and alongside the others it
+           # ran the runner out of memory (v19.4.0). Every leaf runs to
+           # completion so one failure does not strand the others
+           # half-published; reruns skip published ones.
            run: |
               set -uo pipefail
               logs="$RUNNER_TEMP/native-leaf-logs"
               mkdir -p "$logs"
-              tags=(linux-x64 linux-arm64 darwin-x64 darwin-arm64 win32-x64 win32-arm64)
+              failed=()
+              report() {
+                echo "::group::$1: $2"
+                cat "$logs/$1.log"
+                echo "::endgroup::"
+              }
+              tags=(linux-arm64 darwin-x64 darwin-arm64 win32-x64 win32-arm64)
               pids=()
               for tag in "${tags[@]}"; do
                 bun run ci:release:publish-native-leaf "$tag" >"$logs/$tag.log" 2>&1 &
                 pids+=("$!")
               done
-              failed=()
               for i in "${!tags[@]}"; do
                 tag="${tags[$i]}"
                 if wait "${pids[$i]}"; then
-                  status=ok
+                  report "$tag" ok
                 else
-                  status="failed (exit $?)"
+                  report "$tag" "failed (exit $?)"
                   failed+=("$tag")
                 fi
-                echo "::group::$tag: $status"
-                cat "$logs/$tag.log"
-                echo "::endgroup::"
               done
+              if bun run ci:release:publish-native-leaf linux-x64 >"$logs/linux-x64.log" 2>&1; then
+                report linux-x64 ok
+              else
+                report linux-x64 "failed (exit $?)"
+                failed+=(linux-x64)
+              fi
               if [ "${#failed[@]}" -gt 0 ]; then
                 echo "::error title=Native leaf publish::failed: ${failed[*]}"
                 exit 1
