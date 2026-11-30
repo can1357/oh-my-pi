@@ -4230,9 +4230,10 @@ export class Settings {
 				if (shouldWrite) {
 					// Merging pending changes can reproduce the file exactly (a change reverted before the
 					// debounce fired, an external edit that already holds the value): leave it untouched.
+					// Otherwise edit the text read under the lock, so the rest of the file keeps its comments.
 					const source = loaded.generation.kind === "content" ? loaded.generation.source : "";
-					const content = reconcileYamlConfig(source, current);
-					if (loaded.generation.kind !== "content" || loaded.generation.source !== content) {
+					const content = reconcileYamlConfig(writePath, source, current);
+					if (content !== source) {
 						await this.#writeYamlAtomically(writePath, content);
 					}
 				}
@@ -4396,7 +4397,7 @@ export class Settings {
 				}
 
 				const source = loaded.generation.kind === "content" ? loaded.generation.source : "";
-				await this.#writeYamlAtomically(writePath, reconcileYamlConfig(source, projectSettings));
+				await this.#writeYamlAtomically(writePath, reconcileYamlConfig(writePath, source, projectSettings));
 				this.#projectFileSettings = structuredClone(projectSettings);
 				this.#quarantinedYamlTargets.delete(projectConfigPath);
 			});
@@ -4464,7 +4465,11 @@ export class Settings {
 	 * definition: `validate` throws, unknown `items` warn. Defaults to the live layers.
 	 */
 	#validateAll(merged: RawSettings = this.#mergedView(), cwd: string = this.#cwd): void {
-		for (const setting of allSettings()) setting.checkConfigured(this, configuredValue(merged, setting, cwd));
+		for (const setting of allSettings()) {
+			const raw = getByPath(merged, setting.segments);
+			if (raw !== undefined && raw !== null) setting.checkRaw(raw);
+			setting.checkConfigured(this, configuredValue(merged, setting, cwd));
+		}
 	}
 
 	/**
