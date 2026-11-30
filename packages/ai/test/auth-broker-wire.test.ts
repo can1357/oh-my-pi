@@ -8,10 +8,10 @@ import {
 	AUTH_BROKER_CAPABILITIES_HEADER,
 	AUTH_BROKER_CAPABILITY_CODEX_METER_BLOCK_SCOPES,
 	AuthBrokerClient,
-	AuthBrokerError,
 	type SnapshotResponse,
 	type SnapshotStreamEvent,
 } from "@oh-my-pi/pi-ai/auth-broker";
+import { AuthBrokerError } from "@oh-my-pi/pi-ai/error";
 import * as oauthUtils from "@oh-my-pi/pi-ai/registry/oauth";
 import { logger } from "@oh-my-pi/pi-utils";
 import { removeWithRetries } from "../../utils/src/temp";

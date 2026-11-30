@@ -21,7 +21,6 @@ import { WIRE_OPTION_KEYS } from "../auth-gateway/caller-options";
 import * as AIError from "../error";
 import type {
 	Api,
-	AssistantMessage,
 	AssistantMessageEvent,
 	AssistantMessageEventStream as AssistantMessageEventStreamType,
 	Context,
@@ -37,6 +36,7 @@ import {
 	iterateWithIdleTimeout,
 } from "../utils/idle-iterator";
 import { notifyProviderResponse } from "../utils/provider-response";
+import { createInitialAssistantMessage } from "./assistant-stream";
 
 const PI_NATIVE_STREAM_IDLE_TIMEOUT_ERROR = "pi-native stream stalled while waiting for the next event";
 const PI_NATIVE_STREAM_FIRST_EVENT_TIMEOUT_ERROR = "pi-native stream timed out while waiting for the first event";
@@ -256,7 +256,7 @@ export function streamPiNative<TApi extends Api>(
 
 			if (!sawTerminal) {
 				const aborted = abortTracker.wasCallerAbort();
-				const partial = makeSyntheticAssistant(model as Model<Api>);
+				const partial = createInitialAssistantMessage(model.api, model.provider, model.id);
 				if (aborted) {
 					partial.stopReason = "aborted";
 					partial.errorMessage = "stream closed without terminal event";
@@ -306,28 +306,8 @@ function isGatewayFailureFrame(frame: PiNativeWireEvent): frame is GatewayFailur
 
 /** Canonical `error` event for a {@link GatewayFailureFrame}, attributed to the requested model. */
 function gatewayFailureEvent(model: Model<Api>, frame: GatewayFailureFrame): AssistantMessageEvent {
-	const error = makeSyntheticAssistant(model);
+	const error = createInitialAssistantMessage(model.api, model.provider, model.id);
 	error.stopReason = "error";
 	error.errorMessage = frame.errorMessage || "auth-gateway stream failed";
 	return { type: "error", reason: "error", error };
-}
-
-function makeSyntheticAssistant(model: Model<Api>): AssistantMessage {
-	return {
-		role: "assistant",
-		content: [],
-		api: model.api,
-		provider: model.provider,
-		model: model.id,
-		usage: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
-		stopReason: "stop",
-		timestamp: Date.now(),
-	};
 }
