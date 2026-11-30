@@ -30,6 +30,7 @@
 
 ### Fixed
 
+- Ctrl+R no longer closes a dialog shown in the composer's place (an extension input, editor or select, the ask prompt editor, `/share`, the MCP wizard, pickers); the history search does nothing while one is open, so an extension prompt is no longer left without an answer ([#21072](https://github.com/can1357/oh-my-pi/pull/21072) by [@Dangerboi](https://github.com/Dangerboi))
 - A CLI prompt starting with `/skill:<name>` (`omp "/skill:implement …"`, also with `-p`) runs the skill instead of sending the literal text; piped stdin and `@file` text go to the skill as context and never select one ([#16506](https://github.com/can1357/oh-my-pi/issues/16506))
 - The session picker previews a session started with `/skill:<name>` by that invocation instead of a later prompt or "(no messages)" ([#16502](https://github.com/can1357/oh-my-pi/issues/16502))
 - MCP tool results keep embedded image resources inline and save other binary resources and audio to session files the agent can open, instead of showing only `[Resource: uri]` or dropping audio ([#14598](https://github.com/can1357/oh-my-pi/issues/14598))
