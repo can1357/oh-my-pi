@@ -14,12 +14,7 @@ function renderCard(renderer: FrameRenderer): string {
 		content: "<system-notice>Background job bg_1 has completed.</system-notice>",
 		display: true,
 		timestamp: 0,
-		details: {
-			jobId: "bg_1",
-			type: "bash",
-			label: "npm test",
-			durationMs: 1234,
-		},
+		details: { jobId: "bg_1", type: "bash", label: "npm test", durationMs: 1234 },
 	} as Parameters<typeof AsyncResult>[0]["message"];
 	return Bun.stripANSI(
 		printRows(() => AsyncResult({ message, expanded: false, visible: true, renderer }), 120).join("\n"),

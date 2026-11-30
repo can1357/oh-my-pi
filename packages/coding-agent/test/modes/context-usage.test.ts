@@ -29,7 +29,12 @@ describe("extension tool context accounting", () => {
 		expect(estimateToolSchemaTokens([proxied as never], tokenizer)).toBe(
 			estimateToolSchemaTokens([unwrapped as never], tokenizer),
 		);
-		expect(estimateToolSchemaTokens([proxied as never], tokenizer)).toBeGreaterThan(0);
+		const breakdown = computeNonMessageBreakdown(
+			{ systemPrompt: ["base"], agent: { state: { tools: [proxied] } } } as never,
+			tokenizer,
+		);
+		expect(breakdown.toolsTokens).toBe(estimateToolSchemaTokens([unwrapped as never], tokenizer));
+		expect(breakdown.toolsTokens).toBeGreaterThan(0);
 	});
 
 	it("reuses identical wire bytes across rosters and revisions but re-reads live metadata", () => {
@@ -68,14 +73,5 @@ describe("extension tool context accounting", () => {
 			tokenizer.countTokens(toolSchemaFragments(tool, { pruneDescriptions: true }).fragments),
 		);
 		expect(count).toHaveBeenCalledTimes(5);
-	});
-
-	it("runs the full non-message breakdown on a proxied extension tool", () => {
-		const schema = bindCapableSchema();
-		const wrapper: Record<string, unknown> = {};
-		applyToolProxy({ name: "ext", description: "ext tool", parameters: schema }, wrapper);
-		const session = { systemPrompt: ["base"], agent: { state: { tools: [wrapper] } } };
-		const breakdown = computeNonMessageBreakdown(session as never, tokenizer);
-		expect(breakdown.toolsTokens).toBeGreaterThan(0);
 	});
 });

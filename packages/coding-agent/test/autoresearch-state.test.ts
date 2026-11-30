@@ -6,7 +6,11 @@ import {
 	findBestKeptMetric,
 	reconstructControlState,
 } from "@oh-my-pi/pi-coding-agent/autoresearch/state";
-import { AutoresearchStorage, closeAllAutoresearchStorages } from "@oh-my-pi/pi-coding-agent/autoresearch/storage";
+import {
+	AutoresearchStorage,
+	closeAllAutoresearchStorages,
+	type OpenSessionParams,
+} from "@oh-my-pi/pi-coding-agent/autoresearch/storage";
 import type { ExperimentResult } from "@oh-my-pi/pi-coding-agent/autoresearch/tool-details";
 import { findBaselineMetric, findBaselineRunNumber } from "@oh-my-pi/pi-coding-agent/autoresearch/results-data";
 import type {
@@ -26,84 +30,53 @@ function makeTempDir(): TempDir {
 	return TempDir.createSync("@pi-autoresearch-test-");
 }
 
-function makeResult(partial: Partial<ExperimentResult>): ExperimentResult {
-	return {
-		runNumber: partial.runNumber ?? null,
-		commit: partial.commit ?? "",
-		metric: partial.metric ?? 0,
-		metrics: partial.metrics ?? {},
-		status: partial.status ?? "keep",
-		description: partial.description ?? "",
-		timestamp: partial.timestamp ?? 0,
-		segment: partial.segment ?? 0,
-		confidence: partial.confidence ?? null,
-		asi: partial.asi,
-		modifiedPaths: partial.modifiedPaths ?? [],
-		scopeDeviations: partial.scopeDeviations ?? [],
-		justification: partial.justification ?? null,
-		flagged: partial.flagged ?? false,
-		flaggedReason: partial.flaggedReason ?? null,
-	};
+function runs(metrics: number[], overrides: Record<number, Partial<ExperimentResult>> = {}): ExperimentResult[] {
+	return metrics.map((metric, i) => ({
+		runNumber: i + 1,
+		commit: "",
+		metric,
+		metrics: {},
+		status: "keep",
+		description: "",
+		timestamp: 0,
+		segment: 0,
+		confidence: null,
+		modifiedPaths: [],
+		scopeDeviations: [],
+		justification: null,
+		flagged: false,
+		flaggedReason: null,
+		...overrides[i],
+	}));
 }
 
 describe("autoresearch state math", () => {
-	it("findBaselineMetric returns the first kept run in the segment", () => {
-		const results: ExperimentResult[] = [
-			makeResult({ runNumber: 1, segment: 0, metric: 100, status: "keep" }),
-			makeResult({ runNumber: 2, segment: 0, metric: 80, status: "keep" }),
-			makeResult({ runNumber: 3, segment: 1, metric: 50, status: "keep" }),
-		];
+	it("uses the first unflagged kept run per segment as its baseline", () => {
+		const results = runs([70, 100, 80, 50], { 0: { flagged: true }, 3: { segment: 1 } });
 		expect(findBaselineMetric(results, 0)).toBe(100);
+		expect(findBaselineRunNumber(results, 0)).toBe(2);
 		expect(findBaselineMetric(results, 1)).toBe(50);
-		expect(findBaselineRunNumber(results, 0)).toBe(1);
 	});
 
-	it("findBaselineMetric ignores flagged results", () => {
-		const results: ExperimentResult[] = [
-			makeResult({ runNumber: 1, segment: 0, metric: 100, status: "keep", flagged: true }),
-			makeResult({ runNumber: 2, segment: 0, metric: 90, status: "keep" }),
-		];
-		expect(findBaselineMetric(results, 0)).toBe(90);
-	});
-
-	it("findBestKeptMetric picks the optimum given direction and excludes flagged", () => {
-		const results: ExperimentResult[] = [
-			makeResult({ runNumber: 1, segment: 0, metric: 100, status: "keep" }),
-			makeResult({ runNumber: 2, segment: 0, metric: 60, status: "keep", flagged: true }),
-			makeResult({ runNumber: 3, segment: 0, metric: 80, status: "keep" }),
-		];
+	it("selects the best unflagged result in either direction", () => {
+		const results = runs([100, 60, 80], { 1: { flagged: true } });
 		expect(findBestKeptMetric(results, 0, "lower")).toBe(80);
 		expect(findBestKeptMetric(results, 0, "higher")).toBe(100);
 	});
 
-	it("computeConfidence returns null with fewer than three valid runs", () => {
-		const results: ExperimentResult[] = [
-			makeResult({ runNumber: 1, segment: 0, metric: 10, status: "keep" }),
-			makeResult({ runNumber: 2, segment: 0, metric: 12, status: "keep" }),
-		];
-		expect(computeConfidence(results, 0, "lower")).toBeNull();
-	});
+	it.each([
+		[[10, 12], "too few runs"],
+		[[10, 10, 10], "no variation"],
+	] as const)("has no confidence for %j (%s)", metrics =>
+		expect(computeConfidence(runs([...metrics]), 0, "lower")).toBeNull(),
+	);
 
-	it("computeConfidence is null when noise floor is zero", () => {
-		const results: ExperimentResult[] = [
-			makeResult({ runNumber: 1, segment: 0, metric: 10, status: "keep" }),
-			makeResult({ runNumber: 2, segment: 0, metric: 10, status: "keep" }),
-			makeResult({ runNumber: 3, segment: 0, metric: 10, status: "keep" }),
-		];
-		expect(computeConfidence(results, 0, "lower")).toBeNull();
-	});
-
-	it("computeConfidence excludes flagged runs from noise floor", () => {
-		const noiseyAndKept: ExperimentResult[] = [
-			makeResult({ runNumber: 1, segment: 0, metric: 100, status: "keep" }),
-			makeResult({ runNumber: 2, segment: 0, metric: 99, status: "keep" }),
-			makeResult({ runNumber: 3, segment: 0, metric: 98, status: "keep" }),
-			makeResult({ runNumber: 4, segment: 0, metric: 90, status: "keep" }),
-		];
-		const baseConfidence = computeConfidence(noiseyAndKept, 0, "lower");
-		const flagged = noiseyAndKept.map((r, i) => (i === 1 ? { ...r, flagged: true } : r));
-		// dropping a normal run shouldn't make confidence null; values still vary
-		expect(computeConfidence(flagged, 0, "lower")).not.toBe(baseConfidence);
+	it("excludes flagged runs from the noise floor", () => {
+		const metrics = [100, 99, 98, 90];
+		expect(computeConfidence(runs(metrics, { 1: { flagged: true } }), 0, "lower")).toBe(
+			computeConfidence(runs([100, 98, 90]), 0, "lower"),
+		);
+		expect(computeConfidence(runs(metrics), 0, "lower")).not.toBe(computeConfidence(runs([100, 98, 90]), 0, "lower"));
 	});
 });
 
@@ -123,15 +96,41 @@ describe("AutoresearchStorage round-trip", () => {
 		return new AutoresearchStorage(dbDir.join("test.db"), dbDir.path());
 	}
 
-	it("persists sessions and exposes the active session", () => {
-		const storage = openStorage();
-		expect(storage.getActiveSession()).toBeNull();
-		const session = storage.openSession({
+	function openSession(storage: AutoresearchStorage, overrides: Partial<OpenSessionParams> = {}) {
+		return storage.openSession({
 			name: "speed",
-			goal: "make it fast",
+			goal: null,
 			primaryMetric: "runtime_ms",
 			metricUnit: "ms",
 			direction: "lower",
+			preferredCommand: null,
+			branch: null,
+			baselineCommit: null,
+			maxIterations: null,
+			scopePaths: [],
+			offLimits: [],
+			constraints: [],
+			secondaryMetrics: [],
+			...overrides,
+		});
+	}
+
+	function insertRun(storage: AutoresearchStorage, sessionId: number, startedAt = 1) {
+		return storage.insertRun({
+			sessionId,
+			segment: 0,
+			command: "bun bench",
+			logPath: `/tmp/run-${startedAt}.log`,
+			preRunDirtyPaths: [],
+			startedAt,
+		});
+	}
+
+	it("persists sessions and exposes the active session", () => {
+		const storage = openStorage();
+		expect(storage.getActiveSession()).toBeNull();
+		const session = openSession(storage, {
+			goal: "make it fast",
 			preferredCommand: "bun run bench",
 			branch: "autoresearch/speed-20260501",
 			baselineCommit: "abc1234",
@@ -152,29 +151,8 @@ describe("AutoresearchStorage round-trip", () => {
 
 	it("inserts a run, marks it completed, then logs and flags it", () => {
 		const storage = openStorage();
-		const session = storage.openSession({
-			name: "speed",
-			goal: null,
-			primaryMetric: "runtime_ms",
-			metricUnit: "ms",
-			direction: "lower",
-			preferredCommand: null,
-			branch: null,
-			baselineCommit: null,
-			maxIterations: null,
-			scopePaths: [],
-			offLimits: [],
-			constraints: [],
-			secondaryMetrics: [],
-		});
-		const inserted = storage.insertRun({
-			sessionId: session.id,
-			segment: 0,
-			command: "bun run bench",
-			logPath: "/tmp/run.log",
-			preRunDirtyPaths: [],
-			startedAt: 1000,
-		});
+		const session = openSession(storage);
+		const inserted = insertRun(storage, session.id, 1000);
 		expect(inserted.status).toBeNull();
 		expect(storage.getPendingRun(session.id)?.id).toBe(inserted.id);
 
@@ -219,21 +197,7 @@ describe("AutoresearchStorage round-trip", () => {
 
 	it("bumps segment on the active session", () => {
 		const storage = openStorage();
-		const session = storage.openSession({
-			name: "x",
-			goal: null,
-			primaryMetric: "m",
-			metricUnit: "",
-			direction: "lower",
-			preferredCommand: null,
-			branch: null,
-			baselineCommit: null,
-			maxIterations: null,
-			scopePaths: [],
-			offLimits: [],
-			constraints: [],
-			secondaryMetrics: [],
-		});
+		const session = openSession(storage);
 		expect(session.currentSegment).toBe(0);
 		expect(storage.bumpSegment(session.id).currentSegment).toBe(1);
 		expect(storage.bumpSegment(session.id).currentSegment).toBe(2);
@@ -242,37 +206,9 @@ describe("AutoresearchStorage round-trip", () => {
 
 	it("abandonPendingRuns marks pending rows abandoned and returns the count", () => {
 		const storage = openStorage();
-		const session = storage.openSession({
-			name: "x",
-			goal: null,
-			primaryMetric: "m",
-			metricUnit: "",
-			direction: "lower",
-			preferredCommand: null,
-			branch: null,
-			baselineCommit: null,
-			maxIterations: null,
-			scopePaths: [],
-			offLimits: [],
-			constraints: [],
-			secondaryMetrics: [],
-		});
-		const a = storage.insertRun({
-			sessionId: session.id,
-			segment: 0,
-			command: "a",
-			logPath: "/a",
-			preRunDirtyPaths: [],
-			startedAt: 1,
-		});
-		const b = storage.insertRun({
-			sessionId: session.id,
-			segment: 0,
-			command: "b",
-			logPath: "/b",
-			preRunDirtyPaths: [],
-			startedAt: 2,
-		});
+		const session = openSession(storage);
+		const a = insertRun(storage, session.id);
+		const b = insertRun(storage, session.id, 2);
 		expect(storage.abandonPendingRuns(session.id)).toBe(2);
 		expect(storage.getPendingRun(session.id)).toBeNull();
 		expect(storage.getRunById(a.id)?.abandonedAt).not.toBeNull();
@@ -284,29 +220,15 @@ describe("AutoresearchStorage round-trip", () => {
 
 	it("buildExperimentState rebuilds the dashboard view from DB rows", () => {
 		const storage = openStorage();
-		const session = storage.openSession({
-			name: "speed",
+		const session = openSession(storage, {
 			goal: "fast",
-			primaryMetric: "runtime_ms",
-			metricUnit: "ms",
-			direction: "lower",
 			preferredCommand: "bun bench",
 			branch: "autoresearch/foo",
 			baselineCommit: "deadbeef",
-			maxIterations: null,
 			scopePaths: ["src"],
-			offLimits: [],
-			constraints: [],
 			secondaryMetrics: ["memory_mb"],
 		});
-		const run = storage.insertRun({
-			sessionId: session.id,
-			segment: 0,
-			command: "bun bench",
-			logPath: "/tmp/0001/benchmark.log",
-			preRunDirtyPaths: [],
-			startedAt: 1,
-		});
+		const run = insertRun(storage, session.id);
 		storage.markRunCompleted({
 			runId: run.id,
 			completedAt: 100,
@@ -347,21 +269,7 @@ describe("AutoresearchStorage round-trip", () => {
 
 	it("storage round-trip preserves notes updates", () => {
 		const storage = openStorage();
-		const session = storage.openSession({
-			name: "x",
-			goal: null,
-			primaryMetric: "m",
-			metricUnit: "",
-			direction: "lower",
-			preferredCommand: null,
-			branch: null,
-			baselineCommit: null,
-			maxIterations: null,
-			scopePaths: [],
-			offLimits: [],
-			constraints: [],
-			secondaryMetrics: [],
-		});
+		const session = openSession(storage);
 		storage.updateSession(session.id, { notes: "## Plan\n- step 1\n" });
 		expect(storage.getSessionById(session.id)?.notes).toBe("## Plan\n- step 1\n");
 		storage.close();
@@ -388,32 +296,15 @@ describe("autoresearch control state", () => {
 	});
 });
 
-interface ShortcutRegistration {
-	handler: (ctx: ExtensionCommandContext) => Promise<void> | void;
-}
-
-interface AutoresearchCommandHarness {
-	command: RegisteredCommand;
-	ctx: ExtensionCommandContext;
-	readonly branch: string;
-	sentMessages: string[];
-	notifications: Array<{ message: string; type: "info" | "warning" | "error" | undefined }>;
-	shortcuts: Map<string, ShortcutRegistration>;
-	/** Key of every `setWidget` call, in order. */
-	widgetUpdates: string[];
-}
-
-function createCommandHarness(
-	cwd: string,
-	opts: { dirty?: boolean; hasUI?: boolean } = {},
-): AutoresearchCommandHarness {
+function commandHarness(cwd: string, dirty = false) {
 	let branch = "main";
-	const refs = new Set([`refs/heads/${branch}`]);
 	const sentMessages: string[] = [];
-	const notifications: Array<{ message: string; type: "info" | "warning" | "error" | undefined }> = [];
-	const shortcuts: AutoresearchCommandHarness["shortcuts"] = new Map();
+	const notifications: Array<{ message: string; type?: string }> = [];
 	const widgetUpdates: string[] = [];
-	let command: RegisteredCommand | undefined;
+	const handlers = new Set<string>();
+	const commands = new Map<string, RegisteredCommand["handler"]>();
+	const shortcuts = new Map<string, (ctx: ExtensionCommandContext) => Promise<void> | void>();
+	const noop = () => {};
 
 	const repoInfo: VcsGitRepoInfo = {
 		commonDir: `${cwd}/.git`,
@@ -425,208 +316,102 @@ function createCommandHarness(
 	};
 	const repository = {
 		checkoutNewBranch: async (name: string) => {
-			const ref = `refs/heads/${name}`;
-			if (refs.has(ref)) throw new Error(`Branch already exists: ${name}`);
-			refs.add(ref);
 			branch = name;
 		},
 		currentBranch: async () => branch,
 		info: () => repoInfo,
 		prefixOf: () => "",
-		refExists: async (ref: string) => refs.has(ref),
-		statusPorcelain: async () => (opts.dirty ? " M src/foo.ts\0" : ""),
+		refExists: async (ref: string) => ref === `refs/heads/${branch}`,
+		statusPorcelain: async () => (dirty ? " M src/foo.ts\0" : ""),
 	} as unknown as VcsGitRepo;
 	vi.spyOn(vcs, "git").mockReturnValue(repository);
 	vi.spyOn(vcs, "requireGit").mockReturnValue(repository);
 	vi.spyOn(vcs, "gitInfo").mockReturnValue(repoInfo);
 	vi.spyOn(vcs, "isPureJj").mockReturnValue(false);
 
-	const api = {
-		appendEntry(): void {},
-		on(): void {},
-		registerCommand(name: string, options: Omit<RegisteredCommand, "name" | "extensionPath">): void {
-			command = { name, ...options, extensionPath: "autoresearch" };
-		},
-		registerShortcut(shortcut: string, options: ShortcutRegistration): void {
-			shortcuts.set(shortcut, options);
-		},
-		registerTool(): void {},
-		getActiveTools(): string[] {
-			return [];
-		},
-		setActiveTools: async (): Promise<void> => {},
-		sendUserMessage(content: string | unknown[]): void {
-			if (typeof content !== "string") {
-				throw new Error("Expected autoresearch command to send plain text");
-			}
-			sentMessages.push(content);
-		},
-	} as unknown as ExtensionAPI;
-	createAutoresearchExtension(api);
-	if (!command) throw new Error("Expected autoresearch command to register");
-
+	createAutoresearchExtension({
+		appendEntry: noop,
+		on: (event: string) => handlers.add(event),
+		registerCommand: (name: string, command: RegisteredCommand) => commands.set(name, command.handler),
+		registerShortcut: (
+			key: string,
+			{ handler }: { handler: (ctx: ExtensionCommandContext) => Promise<void> | void },
+		) => shortcuts.set(key, handler),
+		registerTool: noop,
+		getActiveTools: () => [],
+		setActiveTools: async () => {},
+		sendUserMessage: (content: string) => sentMessages.push(content),
+	} as unknown as ExtensionAPI);
 	const ctx = {
-		abort(): void {},
-		branch: async () => ({ cancelled: false }),
-		compact: async () => {},
 		cwd,
-		getContextUsage: () => undefined,
-		hasUI: opts.hasUI ?? false,
-		isIdle: () => true,
-		model: undefined,
-		modelRegistry: {},
-		newSession: async () => ({ cancelled: false }),
-		reload: async () => {},
-		sessionManager: {
-			getBranch: () => [],
-			getEntries: () => [],
-			getSessionId: () => "session-1",
-		},
-		switchSession: async () => ({ cancelled: false }),
-		navigateTree: async () => ({ cancelled: false }),
+		hasUI: true,
+		sessionManager: { getSessionId: () => "session-1" },
 		ui: {
-			confirm: async () => false,
-			custom: async () => undefined,
-			input: async () => undefined,
-			notify(message: string, type?: "info" | "warning" | "error"): void {
-				notifications.push({ message, type });
-			},
-			onTerminalInput: () => () => {},
-			select: async () => undefined,
-			setFooter(): void {},
-			setHeader(): void {},
-			setStatus(): void {},
-			setTitle(): void {},
-			setWidget(key: string): void {
-				widgetUpdates.push(key);
-			},
-			setWorkingMessage(): void {},
+			notify: (message: string, type?: string) => notifications.push({ message, type }),
+			setWidget: (key: string) => widgetUpdates.push(key),
 		},
-		waitForIdle: async () => {},
 	} as unknown as ExtensionCommandContext;
-
 	return {
-		command,
-		ctx,
-		get branch() {
-			return branch;
-		},
+		invoke: (args = "") => commands.get("autoresearch")!(args, ctx),
+		toggle: () => shortcuts.get("ctrl+x")!(ctx),
+		branch: () => branch,
 		sentMessages,
 		notifications,
-		shortcuts,
 		widgetUpdates,
+		handlers,
 	};
 }
 
 describe("autoresearch slash command", () => {
-	const cleanups: TempDir[] = [];
-	let dbOverride: TempDir | undefined;
-
+	let dbDir: TempDir;
 	beforeEach(() => {
-		dbOverride = TempDir.createSync("@pi-autoresearch-cmd-");
-		process.env.OMP_AUTORESEARCH_DB_DIR = dbOverride.path();
-		cleanups.push(dbOverride);
+		dbDir = TempDir.createSync("@pi-autoresearch-cmd-");
+		process.env.OMP_AUTORESEARCH_DB_DIR = dbDir.path();
 	});
-
 	afterEach(() => {
 		delete process.env.OMP_AUTORESEARCH_DB_DIR;
 		closeAllAutoresearchStorages();
-		for (const dir of cleanups.splice(0)) {
-			dir.removeSync();
-		}
+		dbDir.removeSync();
 	});
 
-	it("enables autoresearch with a notify when invoked bare in a clean repo", async () => {
+	it("activates a bare command without prompting and lets Ctrl+X redraw before the first result", async () => {
 		using dir = makeTempDir();
-		const harness = createCommandHarness(dir.path());
-		await harness.command.handler("", harness.ctx);
-		expect(harness.sentMessages).toEqual([]);
-		expect(harness.notifications.some(n => n.message.includes("Autoresearch enabled"))).toBe(true);
-	});
-
-	it("forwards a slash argument as the user message and creates a slug branch", async () => {
-		using dir = makeTempDir();
-		const harness = createCommandHarness(dir.path());
-		await harness.command.handler("reduce edit benchmark runtime variance", harness.ctx);
-		expect(harness.sentMessages).toEqual(["reduce edit benchmark runtime variance"]);
-		expect(harness.branch).toMatch(/^autoresearch\/reduce-edit-benchmark-runtime-variance-\d{8}$/);
-	});
-
-	it("aborts with an error when the worktree is dirty", async () => {
-		using dir = makeTempDir();
-		const harness = createCommandHarness(dir.path(), { dirty: true });
-		await harness.command.handler("", harness.ctx);
-		expect(harness.notifications.some(n => n.type === "error" && n.message.includes("dirty"))).toBe(true);
-		// Should abort: no enabled notification, no checkout, no message sent
-		expect(harness.notifications.some(n => n.message.includes("Autoresearch enabled"))).toBe(false);
-		expect(harness.branch).toBe("main");
-		expect(harness.sentMessages).toEqual([]);
-	});
-
-	describe("ctrl+x dashboard toggle", () => {
-		function toggle(harness: AutoresearchCommandHarness): (ctx: ExtensionCommandContext) => Promise<void> | void {
-			const shortcut = harness.shortcuts.get("ctrl+x");
-			if (!shortcut) throw new Error("Expected the ctrl+x shortcut to register");
-			return shortcut.handler;
-		}
-
-		it("does nothing in a session that never enabled autoresearch", async () => {
-			using dir = makeTempDir();
-			const harness = createCommandHarness(dir.path(), { hasUI: true });
-			await toggle(harness)(harness.ctx);
-			expect(harness.notifications).toEqual([]);
-			expect(harness.widgetUpdates).toEqual([]);
+		const host = commandHarness(dir.path());
+		await host.toggle();
+		expect(host.notifications).toEqual([]);
+		expect(host.widgetUpdates).toEqual([]);
+		await host.invoke();
+		expect(host.sentMessages).toEqual([]);
+		expect(host.notifications).toContainEqual({
+			type: "info",
+			message: expect.stringContaining("Autoresearch enabled"),
 		});
-
-		it("redraws the dashboard before the first result instead of refusing", async () => {
-			using dir = makeTempDir();
-			const harness = createCommandHarness(dir.path(), { hasUI: true });
-			await harness.command.handler("", harness.ctx);
-			harness.notifications.length = 0;
-			harness.widgetUpdates.length = 0;
-			await toggle(harness)(harness.ctx);
-			expect(harness.notifications).toEqual([]);
-			expect(harness.widgetUpdates).toEqual(["autoresearch"]);
-		});
-	});
-});
-
-describe("autoresearch tool-call hook", () => {
-	const cleanups: TempDir[] = [];
-	let dbOverride: TempDir;
-
-	beforeEach(() => {
-		dbOverride = TempDir.createSync("@pi-autoresearch-hook-");
-		process.env.OMP_AUTORESEARCH_DB_DIR = dbOverride.path();
-		cleanups.push(dbOverride);
+		host.notifications.length = 0;
+		host.widgetUpdates.length = 0;
+		await host.toggle();
+		expect(host.notifications).toEqual([]);
+		expect(host.widgetUpdates).toEqual(["autoresearch"]);
 	});
 
-	afterEach(() => {
-		delete process.env.OMP_AUTORESEARCH_DB_DIR;
-		closeAllAutoresearchStorages();
-		for (const dir of cleanups.splice(0)) {
-			dir.removeSync();
-		}
+	it("sends the argument as the user message and creates a slug branch", async () => {
+		using dir = makeTempDir();
+		const host = commandHarness(dir.path());
+		await host.invoke("reduce benchmark variance");
+		expect(host.sentMessages).toEqual(["reduce benchmark variance"]);
+		expect(host.branch()).toMatch(/^autoresearch\/reduce-benchmark-variance-\d{8}$/);
 	});
 
-	it("does not register a tool_call hook (post-hoc accountability replaces edit guards)", () => {
-		const handlers = new Map<string, unknown>();
-		const api = {
-			appendEntry(): void {},
-			on(event: string, handler: unknown): void {
-				handlers.set(event, handler);
-			},
-			registerCommand(): void {},
-			registerShortcut(): void {},
-			registerTool(): void {},
-			getActiveTools(): string[] {
-				return [];
-			},
-			async setActiveTools(): Promise<void> {},
-			sendMessage(): void {},
-			sendUserMessage(): void {},
-		} as unknown as ExtensionAPI;
-		createAutoresearchExtension(api);
-		expect(handlers.has("tool_call")).toBe(false);
+	it("reports a dirty worktree without checking out a branch or starting a turn", async () => {
+		using dir = makeTempDir();
+		const host = commandHarness(dir.path(), true);
+		await host.invoke();
+		expect(host.notifications).toEqual([{ type: "error", message: expect.stringContaining("dirty") }]);
+		expect(host.branch()).toBe("main");
+		expect(host.sentMessages).toEqual([]);
+	});
+
+	it("does not install autoresearch edit guards", () => {
+		using dir = makeTempDir();
+		expect(commandHarness(dir.path()).handlers.has("tool_call")).toBe(false);
 	});
 });

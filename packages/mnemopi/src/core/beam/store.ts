@@ -9,6 +9,7 @@ import { countExtractedFactCategories, extractFactCategoriesSafe } from "../extr
 import { getMnemopiRuntimeOptions, withMnemopiRuntimeOptions } from "../runtime-options";
 import { storeExtractedFactCategories } from "./consolidate";
 import {
+	authorFilter,
 	type EmbedItem,
 	insertLiveEmbeddings,
 	type StagedEmbedding,
@@ -842,21 +843,7 @@ export function getWorkingStats(
 	authorType: string | null = null,
 	channelId: string | null = null,
 ): BeamStats {
-	const clauses: string[] = [];
-	const params: SQLQueryBindings[] = [];
-	if (authorId) {
-		clauses.push("author_id = ?");
-		params.push(authorId);
-	}
-	if (authorType) {
-		clauses.push("author_type = ?");
-		params.push(authorType);
-	}
-	if (channelId) {
-		clauses.push("channel_id = ?");
-		params.push(channelId);
-	}
-	const where = clauses.length === 0 ? "" : ` WHERE ${clauses.join(" AND ")}`;
+	const { where, params } = authorFilter(authorId, authorType, channelId);
 	using totalStatement = beam.db.prepare(`SELECT COUNT(*) AS total FROM working_memory${where}`);
 	const total = totalStatement.get(...params) as {
 		total: number;

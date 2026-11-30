@@ -92,6 +92,25 @@ interface RegexMatchSpan {
 	end: number;
 }
 
+/** A regex-entry match found by `#collectRegexMatches`, with how it relates to placeholders in the text. */
+interface CollectedRegexMatch {
+	start: number;
+	end: number;
+	value: string;
+	canonicalValue: string;
+	scanMatchLength: number;
+	recursive: boolean;
+	preserveGeneratedPlaceholders: boolean;
+	preserveInputPlaceholders: boolean;
+	inputPlaceholderOutside: string;
+	inputPlaceholderOutsideIndependentlyMatches: boolean;
+	inputPlaceholderOutsideStart: number;
+	inputPlaceholderOutsideChunkCount: number;
+	inputPlaceholderInnerIndependentlyMatches: boolean;
+	defaultReplacement: string | undefined;
+	scanContext: RegexMatchContext;
+}
+
 export type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue | undefined };
 export type JsonRecord = { [key: string]: JsonValue | undefined };
 
@@ -791,7 +810,6 @@ export class SecretObfuscator {
 	}
 
 	#obfuscateDirtyText(text: string): string {
-		let result = text;
 		// `origin` runs parallel to `result` (one tag char per result char): "I" for
 		// bytes carried from the INPUT (placeholders from a PRIOR obfuscate() call)
 		// and "F" for bytes this call freshly inserted. The SDK obfuscates messages
@@ -801,17 +819,11 @@ export class SecretObfuscator {
 		// corrupt a prior replacement marker, e.g. REDACTED -> REDACTEDDACTED).
 		// Tracking by RANGE (not token value) keeps a fresh placeholder that happens
 		// to equal a prior one (same secret seen raw again) eligible for cross-match.
-		let origin = "I".repeat(text.length);
 		// 1. Process replace-mode plain secrets
-		for (const [secret, replacement] of this.#replaceEntries) {
-			({ text: result, origin } = this.#replaceOutsidePlaceholdersTracked(result, origin, secret, replacement, "I"));
-		}
-		for (const secretValue of this.#collectRegexSecretValues(result)) {
-			this.#currentRegexSecretValues.add(secretValue);
-		}
-		for (const secretValue of this.#collectRegexSecretValuesAfterRegexReplacements(result, origin)) {
-			this.#currentRegexSecretValues.add(secretValue);
-		}
+		let { text: result, origin } = this.#applyReplaceLiteralsCollectingRegexValues(
+			text,
+			this.#currentRegexSecretValues,
+		);
 		({ text: result, origin } = this.#stripUnsafeFriendlyPrefixes(result, origin));
 
 		// 2. Process obfuscate-mode plain secrets
@@ -835,38 +847,7 @@ export class SecretObfuscator {
 			for (const match of matches) {
 				if (entry.mode === "replace") {
 					if (match.preserveGeneratedPlaceholders) {
-						if (
-							match.preserveInputPlaceholders &&
-							entry.replacement === undefined &&
-							match.inputPlaceholderOutsideChunkCount === 1 &&
-							match.inputPlaceholderOutsideStart >= 0 &&
-							origin
-								.slice(
-									match.inputPlaceholderOutsideStart,
-									match.inputPlaceholderOutsideStart + match.inputPlaceholderOutside.length,
-								)
-								.includes("F") &&
-							this.#generatedReplaceChunks.has(match.inputPlaceholderOutside)
-						) {
-							continue;
-						}
-						// Same greedy-spillover fixed point as the obfuscate branch below: when
-						// the match only reached across a prior-call placeholder because the
-						// placeholder's own value satisfies the regex, and the surrounding raw
-						// bytes do not independently match, re-redacting those bytes drifts the
-						// deterministic scramble across passes (e.g. `…#…#ZZJ5sotJ` →
-						// `…#…#ZZpvsotJ`), invalidating prompt-cache prefixes despite no new
-						// input. Leave the placeholder and its spillover verbatim — a fixed
-						// point. Structurally-required bytes (placeholder value alone cannot
-						// match) and independently-matching outside chunks still fall through to
-						// the redaction below. Only prior-call (`origin "I"`) placeholders set
-						// these flags, so first-pass redaction of genuinely new bytes is intact.
-						if (
-							match.inputPlaceholderInnerIndependentlyMatches &&
-							!match.inputPlaceholderOutsideIndependentlyMatches
-						) {
-							continue;
-						}
+						if (this.#keepsPreservedPlaceholderMatch(match, origin, entry)) continue;
 						let replaceEnd = match.end;
 						let span = result.slice(match.start, replaceEnd);
 						if (entry.replacement !== undefined) {
@@ -892,16 +873,12 @@ export class SecretObfuscator {
 						// whole redacted span "I" would relabel a same-call-fresh ("F")
 						// placeholder as prior-call, wrongly triggering the spillover-skip
 						// above for a LATER regex entry over content this call just redacted.
-						const spanOrigin = origin.slice(match.start, replaceEnd);
-						const redacted =
-							entry.replacement !== undefined
-								? redactWithFixedReplacementOutsidePlaceholders(
-										span,
-										spanOrigin,
-										entry.replacement,
-										placeholder => this.#isGeneratedPlaceholder(placeholder),
-									)
-								: this.#redactRegexMatchOutsidePlaceholders(span, spanOrigin, entry.regex, match.scanContext);
+						const redacted = this.#redactAroundPreservedPlaceholders(
+							span,
+							origin.slice(match.start, replaceEnd),
+							entry,
+							match,
+						);
 						result = replaceRange(result, match.start, replaceEnd, redacted.text);
 						origin = replaceRange(origin, match.start, replaceEnd, redacted.origin);
 					} else {
@@ -1192,38 +1169,63 @@ export class SecretObfuscator {
 			entry.regex.lastIndex = 0;
 			for (const match of matches) {
 				if (!match.preserveGeneratedPlaceholders) continue;
-				if (
-					match.preserveInputPlaceholders &&
-					entry.replacement === undefined &&
-					match.inputPlaceholderOutsideChunkCount === 1 &&
-					match.inputPlaceholderOutsideStart >= 0 &&
-					currentOrigin
-						.slice(
-							match.inputPlaceholderOutsideStart,
-							match.inputPlaceholderOutsideStart + match.inputPlaceholderOutside.length,
-						)
-						.includes("F") &&
-					this.#generatedReplaceChunks.has(match.inputPlaceholderOutside)
-				) {
-					continue;
-				}
-				if (match.inputPlaceholderInnerIndependentlyMatches && !match.inputPlaceholderOutsideIndependentlyMatches) {
-					continue;
-				}
+				if (this.#keepsPreservedPlaceholderMatch(match, currentOrigin, entry)) continue;
 				const span = result.slice(match.start, match.end);
-				const spanOrigin = currentOrigin.slice(match.start, match.end);
-				const redacted =
-					entry.replacement !== undefined
-						? redactWithFixedReplacementOutsidePlaceholders(span, spanOrigin, entry.replacement, placeholder =>
-								this.#isGeneratedPlaceholder(placeholder),
-							)
-						: this.#redactRegexMatchOutsidePlaceholders(span, spanOrigin, entry.regex, match.scanContext);
+				const redacted = this.#redactAroundPreservedPlaceholders(
+					span,
+					currentOrigin.slice(match.start, match.end),
+					entry,
+					match,
+				);
 				if (redacted.text === span) continue;
 				result = replaceRange(result, match.start, match.end, redacted.text);
 				currentOrigin = replaceRange(currentOrigin, match.start, match.end, redacted.origin);
 			}
 		}
 		return { text: result, origin: currentOrigin };
+	}
+
+	/**
+	 * Whether a replace-mode match that spans preserved placeholders must stay verbatim. Either its single outside chunk
+	 * is a replace chunk freshly generated this call, or it is a greedy spillover: the match only reached across a
+	 * prior-call placeholder because the placeholder's own value satisfies the regex, and the surrounding raw bytes do
+	 * not independently match. Re-redacting those bytes drifts the deterministic scramble across passes (e.g.
+	 * `…#…#ZZJ5sotJ` → `…#…#ZZpvsotJ`), invalidating prompt-cache prefixes despite no new input; leaving them is a
+	 * fixed point. Structurally-required bytes (placeholder value alone cannot match) and independently-matching outside
+	 * chunks still get redacted. Only prior-call (`origin "I"`) placeholders set these flags, so first-pass redaction of
+	 * genuinely new bytes is intact.
+	 */
+	#keepsPreservedPlaceholderMatch(match: CollectedRegexMatch, origin: string, entry: CompiledRegexEntry): boolean {
+		if (
+			match.preserveInputPlaceholders &&
+			entry.replacement === undefined &&
+			match.inputPlaceholderOutsideChunkCount === 1 &&
+			match.inputPlaceholderOutsideStart >= 0 &&
+			origin
+				.slice(
+					match.inputPlaceholderOutsideStart,
+					match.inputPlaceholderOutsideStart + match.inputPlaceholderOutside.length,
+				)
+				.includes("F") &&
+			this.#generatedReplaceChunks.has(match.inputPlaceholderOutside)
+		) {
+			return true;
+		}
+		return match.inputPlaceholderInnerIndependentlyMatches && !match.inputPlaceholderOutsideIndependentlyMatches;
+	}
+
+	/** Redacts a replace-mode `span` around the generated placeholders it preserves: the entry's fixed replacement, else a regex-shaped marker per chunk. */
+	#redactAroundPreservedPlaceholders(
+		span: string,
+		spanOrigin: string,
+		entry: CompiledRegexEntry,
+		match: CollectedRegexMatch,
+	): { text: string; origin: string } {
+		return entry.replacement !== undefined
+			? redactWithFixedReplacementOutsidePlaceholders(span, spanOrigin, entry.replacement, placeholder =>
+					this.#isGeneratedPlaceholder(placeholder),
+				)
+			: this.#redactRegexMatchOutsidePlaceholders(span, spanOrigin, entry.regex, match.scanContext);
 	}
 
 	/**
@@ -1438,16 +1440,20 @@ export class SecretObfuscator {
 			return { values: new Set(scan.collectedValues), literalFree: scan.literalFree };
 		}
 		const revision = this.#revision.value;
-		const collected = this.#collectAfterReplaceSimulation(text, values);
+		// Add regex values that only appear once replace-mode literals and regexes are applied.
+		this.#applyReplaceLiteralsCollectingRegexValues(text, values);
 		if (reusable && this.#revision.value === revision) {
-			scan.collectedValues = [...collected];
+			scan.collectedValues = [...values];
 			scan.collectedRevision = revision;
 		}
-		return { values: collected, literalFree: scan.literalFree };
+		return { values, literalFree: scan.literalFree };
 	}
 
-	/** Add regex values that only appear once replace-mode literals and regexes are applied. */
-	#collectAfterReplaceSimulation(text: string, values: Set<string>): Set<string> {
+	/**
+	 * Applies replace-mode literals to `text` (every byte tagged as input, "I") and adds to `values` each regex secret
+	 * value visible in the result, including ones only replace-mode regexes reveal.
+	 */
+	#applyReplaceLiteralsCollectingRegexValues(text: string, values: Set<string>): { text: string; origin: string } {
 		let result = text;
 		let origin = "I".repeat(text.length);
 		for (const [secret, replacement] of this.#replaceEntries) {
@@ -1459,7 +1465,7 @@ export class SecretObfuscator {
 		for (const secretValue of this.#collectRegexSecretValuesAfterRegexReplacements(result, origin)) {
 			values.add(secretValue);
 		}
-		return values;
+		return { text: result, origin };
 	}
 
 	#collectRegexSecretValuesAfterRegexReplacements(text: string, origin: string): Set<string> {
@@ -1637,26 +1643,50 @@ export class SecretObfuscator {
 	): { text: string; origin: string } {
 		// No occurrence: the rebuild below would reproduce both strings verbatim.
 		if (search.length === 0 || !text.includes(search)) return { text, origin };
+		return this.#rewriteOutsidePlaceholdersTracked(
+			text,
+			origin,
+			placeholder => placeholder !== search,
+			(from, to) => {
+				let chunkText = "";
+				let chunkOrigin = "";
+				let last = from;
+				let idx = text.indexOf(search, from);
+				while (idx !== -1 && idx + search.length <= to) {
+					chunkText += text.slice(last, idx) + replacement;
+					chunkOrigin += origin.slice(last, idx) + tag.repeat(replacement.length);
+					last = idx + search.length;
+					idx = text.indexOf(search, last);
+				}
+				return { text: chunkText + text.slice(last, to), origin: chunkOrigin + origin.slice(last, to) };
+			},
+		);
+	}
+
+	/**
+	 * Rebuilds `text` and its parallel `origin` tags: generated placeholders that `keep` accepts carry over verbatim with
+	 * their tags, and each non-empty stretch between them becomes `chunk(from, to)`.
+	 */
+	#rewriteOutsidePlaceholdersTracked(
+		text: string,
+		origin: string,
+		keep: (placeholder: string) => boolean,
+		chunk: (from: number, to: number) => { text: string; origin: string },
+	): { text: string; origin: string } {
 		PLACEHOLDER_RE.lastIndex = 0;
 		let outText = "";
 		let outOrigin = "";
 		let pending = 0;
 		const emitChunk = (from: number, to: number): void => {
-			let last = from;
-			let idx = text.indexOf(search, from);
-			while (idx !== -1 && idx + search.length <= to) {
-				outText += text.slice(last, idx) + replacement;
-				outOrigin += origin.slice(last, idx) + tag.repeat(replacement.length);
-				last = idx + search.length;
-				idx = text.indexOf(search, last);
-			}
-			outText += text.slice(last, to);
-			outOrigin += origin.slice(last, to);
+			if (from >= to) return;
+			const out = chunk(from, to);
+			outText += out.text;
+			outOrigin += out.origin;
 		};
 		for (;;) {
 			const match = PLACEHOLDER_RE.exec(text);
 			if (match === null) break;
-			if (!(this.#isGeneratedPlaceholder(match[0]) && match[0] !== search)) {
+			if (!(this.#isGeneratedPlaceholder(match[0]) && keep(match[0]))) {
 				resumePlaceholderScanAfterRejectedCandidate(match);
 				continue;
 			}
@@ -1684,30 +1714,15 @@ export class SecretObfuscator {
 		origin: string,
 		friendlyName: string | undefined,
 	): { text: string; origin: string } {
-		PLACEHOLDER_RE.lastIndex = 0;
-		let outText = "";
-		let outOrigin = "";
-		let pending = 0;
-		const emitChunk = (from: number, to: number): void => {
-			if (from >= to) return;
-			const placeholder = this.#placeholderForRegexChunk(text.slice(from, to), friendlyName);
-			outText += placeholder;
-			outOrigin += "F".repeat(placeholder.length);
-		};
-		for (;;) {
-			const match = PLACEHOLDER_RE.exec(text);
-			if (match === null) break;
-			if (!this.#isGeneratedPlaceholder(match[0])) {
-				resumePlaceholderScanAfterRejectedCandidate(match);
-				continue;
-			}
-			emitChunk(pending, match.index);
-			outText += match[0];
-			outOrigin += origin.slice(match.index, match.index + match[0].length);
-			pending = match.index + match[0].length;
-		}
-		emitChunk(pending, text.length);
-		return { text: outText, origin: outOrigin };
+		return this.#rewriteOutsidePlaceholdersTracked(
+			text,
+			origin,
+			() => true,
+			(from, to) => {
+				const placeholder = this.#placeholderForRegexChunk(text.slice(from, to), friendlyName);
+				return { text: placeholder, origin: "F".repeat(placeholder.length) };
+			},
+		);
 	}
 
 	#knownPlaceholderRanges(text: string): Array<{ start: number; end: number }> {
@@ -1731,43 +1746,11 @@ export class SecretObfuscator {
 		mode: "obfuscate" | "replace",
 		origin: string,
 		replacement: string | undefined,
-	): Array<{
-		start: number;
-		end: number;
-		value: string;
-		canonicalValue: string;
-		scanMatchLength: number;
-		recursive: boolean;
-		preserveGeneratedPlaceholders: boolean;
-		preserveInputPlaceholders: boolean;
-		inputPlaceholderOutside: string;
-		inputPlaceholderOutsideIndependentlyMatches: boolean;
-		inputPlaceholderOutsideStart: number;
-		inputPlaceholderOutsideChunkCount: number;
-		inputPlaceholderInnerIndependentlyMatches: boolean;
-		defaultReplacement: string | undefined;
-		scanContext: RegexMatchContext;
-	}> {
+	): CollectedRegexMatch[] {
 		const { ranges: knownPlaceholderRanges, scan: regexScan } = this.#regexScanFor(text);
 		const scanText = regexScan.text;
 		regex.lastIndex = 0;
-		const matches: Array<{
-			start: number;
-			end: number;
-			value: string;
-			canonicalValue: string;
-			scanMatchLength: number;
-			recursive: boolean;
-			preserveGeneratedPlaceholders: boolean;
-			preserveInputPlaceholders: boolean;
-			inputPlaceholderOutside: string;
-			inputPlaceholderOutsideIndependentlyMatches: boolean;
-			inputPlaceholderOutsideStart: number;
-			inputPlaceholderOutsideChunkCount: number;
-			inputPlaceholderInnerIndependentlyMatches: boolean;
-			defaultReplacement: string | undefined;
-			scanContext: RegexMatchContext;
-		}> = [];
+		const matches: CollectedRegexMatch[] = [];
 		for (;;) {
 			const match = regex.exec(scanText);
 			if (match === null) break;

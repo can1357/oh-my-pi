@@ -1,42 +1,34 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { describe, expect, it } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import { Agent, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import type { EffectiveExtensionRoots } from "../../src/capability/types";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
 import { IrcBus } from "../../src/irc/bus";
 import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry } from "../../src/registry/agent-registry";
 import { AgentSession } from "../../src/session/agent-session";
-import type { AgentSessionHandle } from "../../src/session/agent-session-handle";
+import type { AiuTotals } from "../../src/session/aiu-billing";
 import { AuthStorage } from "../../src/session/auth-storage";
 import { convertToLlm } from "../../src/session/messages";
 import { SessionManager } from "../../src/session/session-manager";
 import { collectIrcPeerRoster } from "../../src/task/executor";
 import { cfgTaskAgentModelOverrides } from "../../src/task/settings";
 import type { AgentDefinition } from "../../src/task/types";
-import { RemoteAgentSession } from "../../src/thread/remote-agent-session";
+import { rpcSync } from "../../src/thread/rpc";
 import type { ThreadService } from "../../src/thread/services";
 import { agentsThreadService } from "../../src/thread/services/agents";
 import { identityThreadService } from "../../src/thread/services/identity";
 import { SubagentWorker } from "../../src/thread/subagent-worker";
 import { WriteTool } from "../../src/tools/write";
 import type { AgentsProbe, AgentsProbeGlobals } from "../fixtures/agents-bridge-worker";
+import { mirrorOf, useAgentGlobals, waitFor } from "../helpers/t-coding-agen-34";
 
-const cleanups: Array<() => unknown> = [];
-
-beforeEach(() => {
-	AgentRegistry.resetGlobalForTests();
-	AgentLifecycleManager.resetGlobalForTests();
-	IrcBus.resetGlobalForTests();
-});
-
-afterEach(async () => {
-	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
-	AgentLifecycleManager.resetGlobalForTests();
-	AgentRegistry.resetGlobalForTests();
-	IrcBus.resetGlobalForTests();
-});
+const cleanups = useAgentGlobals();
 
 async function startWorker(): Promise<{ worker: SubagentWorker; probe: AgentsProbe }> {
 	const probe = Promise.withResolvers<AgentsProbe>();
@@ -54,28 +46,10 @@ async function startWorker(): Promise<{ worker: SubagentWorker; probe: AgentsPro
 	return { worker, probe: await probe.promise };
 }
 
-/**
- * Poll a condition fed by another thread (mirror patches, worker-side state).
- * There is no in-process clock to fake across a real worker; this waits on the
- * condition itself, never a guessed duration.
- */
-async function waitFor(check: () => boolean | Promise<boolean>, timeoutMs = 10_000): Promise<void> {
-	const deadline = Date.now() + timeoutMs;
-	while (!(await check())) {
-		if (Date.now() > deadline) throw new Error("condition not met in time");
-		await Bun.sleep(10);
-	}
-}
-
 function liveRef(id: string): AgentRef {
 	const ref = AgentRegistry.global().get(id);
 	if (!ref) throw new Error(`no ref ${id}`);
 	return ref;
-}
-
-function mirrorOf(session: AgentSessionHandle | null | undefined): RemoteAgentSession {
-	if (!(session instanceof RemoteAgentSession)) throw new Error("expected a worker session mirror");
-	return session;
 }
 
 async function mainSession(id: string, sessionAgents?: AgentDefinition[]): Promise<AgentSession> {
@@ -135,6 +109,55 @@ describe("agent bridging across subagent workers", () => {
 		expect(remote.getSessionStats().assistantMessages).toBeGreaterThan(0);
 		expect(runStates).toEqual(["running", "idle"]);
 		expect(events).toContain("agent_end");
+	});
+
+	it("reports a worker session's tree credits and inherited extension roots on main as the session itself does, live", async () => {
+		const { probe } = await startWorker();
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-bridge-spend-"));
+		cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+		let roots: EffectiveExtensionRoots = {
+			explicit: ["/ext/a.ts"],
+			mode: "merge",
+			configured: [],
+			configuredLevel: "user",
+		};
+		await probe.open("W1", { sessionDir: dir, extensionRoots: rpcSync(() => roots) });
+		const remote = mirrorOf(liveRef("W1").session);
+		const sessionFile = remote.sessionFile;
+		if (!sessionFile) throw new Error("expected a persisted worker session");
+		const artifacts = sessionFile.slice(0, -".jsonl".length);
+		const registry = AgentRegistry.global();
+		const child = (id: string, nano: number, unknownCalls: number, file = path.join(artifacts, `${id}.jsonl`)) =>
+			registry.register({
+				id,
+				displayName: id,
+				kind: "sub",
+				parentId: "W1",
+				session: null,
+				sessionFile: file,
+				status: "parked",
+				history: { directCost: 1, directAiu: { nano, unknownCalls } },
+			});
+		child("C1", 1000, 0);
+		child("C2", 2000, 1);
+		// Another root's agent: never part of W1's tree.
+		child("X1", 9999, 9, path.join(dir, "elsewhere", "X1.jsonl"));
+
+		// Main reads right after each change, with no worker flush in between.
+		const agree = async (aiu: AiuTotals): Promise<void> => {
+			expect(remote.getSessionStats().aiu).toEqual(aiu);
+			const local = await probe.localSpend("W1");
+			expect(local.aiu).toEqual(aiu);
+			expect(remote.effectiveExtensionRoots).toEqual(local.extensionRoots);
+		};
+		await agree({ nano: 3000, unknownCalls: 1 });
+
+		registry.unregister("C1");
+		registry.setHistory("C2", { directCost: 2, directAiu: { nano: 5000, unknownCalls: 2 } });
+		child("C3", 700, 0);
+		roots = { explicit: [], mode: "explicit-only", configured: ["/cfg"], configuredLevel: "project" };
+		await agree({ nano: 5700, unknownCalls: 2 });
+		expect(remote.effectiveExtensionRoots).toEqual(roots);
 	});
 
 	it("republishes the message mirror after a history rewrite that keeps both endpoints", async () => {

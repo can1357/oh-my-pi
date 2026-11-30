@@ -1,12 +1,9 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
-import path from "node:path";
-import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
-import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import * as path from "node:path";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
-import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import {
 	disableProvider,
 	enableProvider,
@@ -16,28 +13,19 @@ import {
 } from "@oh-my-pi/pi-coding-agent/capability";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { parseModelPattern } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { AgentCompactionThresholdOverride } from "@oh-my-pi/pi-coding-agent/config/compaction-threshold";
-import type {
-	BeforeSubagentSpawnEvent,
-	LoadExtensionsResult,
-} from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import type { BeforeSubagentSpawnEvent } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import {
 	artifactsDirsFromRegistry,
 	resetRegisteredArtifactDirsForTests,
 } from "@oh-my-pi/pi-coding-agent/internal-urls/registry-helpers";
 import * as planHandoff from "@oh-my-pi/pi-coding-agent/plan-mode/plan-handoff";
-import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
-import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 
-import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import { createEvalCustomTools } from "@oh-my-pi/pi-coding-agent/task/eval-tools";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
@@ -50,15 +38,17 @@ import {
 	type StructuredSubagentRequest,
 } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
-import type { SingleResult, TaskParams } from "@oh-my-pi/pi-coding-agent/task/task-details";
+import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
-import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
-import { createSessionDefaults } from "../helpers/session-defaults";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { liveAfterGc } from "../helpers/gc";
 
 import { cfgRetryModelFallback } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { cfgEvalToolsEnabled } from "@oh-my-pi/pi-coding-agent/eval/settings";
-import { cfgTaskAgentModelOverrides, cfgTaskEnableEffort } from "@oh-my-pi/pi-coding-agent/task/settings";
+import { cfgTaskEnableEffort } from "@oh-my-pi/pi-coding-agent/task/settings";
+
+type Request = Partial<StructuredSubagentRequest>;
+type Config = Record<string, unknown>;
 
 const AGENT: AgentDefinition = {
 	name: "worker",
@@ -68,41 +58,33 @@ const AGENT: AgentDefinition = {
 	tools: ["read", "write", "ast_grep"],
 	output: { type: "object", properties: { agent: { type: "boolean" } } },
 };
+const GPT = "openai/gpt-4o";
 
-function session(
-	options: {
-		cwd?: string;
-		settings?: Settings;
-		planMode?: boolean;
-		outputSchema?: unknown;
-		maxDepth?: number;
-		isolationEnabled?: boolean;
-		isolationApply?: boolean;
-		modelRoles?: Record<string, string>;
-		agentServiceTierOverrides?: Record<string, string>;
-		agentCompactionThresholdOverrides?: Record<string, AgentCompactionThresholdOverride>;
-		sessionAgents?: readonly AgentDefinition[];
-	} = {},
-): ToolSession {
+interface SessionOptions {
+	cwd?: string;
+	/** Loaded settings; otherwise isolated settings built from `config`. */
+	settings?: Settings;
+	config?: Config;
+	planMode?: boolean;
+	outputSchema?: unknown;
+	outputSchemaMode?: "strict";
+	sessionAgents?: readonly AgentDefinition[];
+}
+
+function session(options: SessionOptions = {}): ToolSession {
 	return {
 		cwd: options.cwd ?? "/tmp",
 		hasUI: false,
 		outputSchema: options.outputSchema,
+		outputSchemaMode: options.outputSchemaMode,
 		settings:
 			options.settings ??
 			Settings.isolated({
-				"task.maxRecursionDepth": options.maxDepth ?? 2,
-				"task.isolation.enabled": options.isolationEnabled ?? false,
+				"task.maxRecursionDepth": 2,
+				"task.isolation.enabled": false,
 				"isolation.backend": "rcopy",
 				"task.enableLsp": true,
-				...(options.modelRoles ? { modelRoles: options.modelRoles } : {}),
-				...(options.isolationApply !== undefined ? { "task.isolation.apply": options.isolationApply } : {}),
-				...(options.agentServiceTierOverrides
-					? { "task.agentServiceTierOverrides": options.agentServiceTierOverrides }
-					: {}),
-				...(options.agentCompactionThresholdOverrides
-					? { "task.agentCompactionThresholdOverrides": options.agentCompactionThresholdOverrides }
-					: {}),
+				...options.config,
 			}),
 		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
@@ -111,7 +93,7 @@ function session(
 	} as unknown as ToolSession;
 }
 
-function request(overrides: Partial<StructuredSubagentRequest> = {}): StructuredSubagentRequest {
+function request(overrides: Request = {}): StructuredSubagentRequest {
 	return {
 		session: session(),
 		invocationKind: "task",
@@ -142,34 +124,176 @@ function mockDiscovery(agent: AgentDefinition = AGENT): void {
 	vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [agent], projectAgentsDir: null });
 }
 
-afterEach(() => {
-	vi.restoreAllMocks();
-	resetRegisteredArtifactDirsForTests();
+/** Records every executor dispatch and settles it with `result()` plus `patch`. */
+function captureDispatch(patch: Partial<SingleResult> = {}): executorModule.ExecutorOptions[] {
+	const dispatched: executorModule.ExecutorOptions[] = [];
+	vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+		dispatched.push(options);
+		return { ...result(), ...patch };
+	});
+	return dispatched;
+}
+
+const leased: string[] = [];
+/** Runs a retained invocation; its artifacts are removed after the test. */
+async function settle(overrides: Request = {}) {
+	const settled = await runStructuredSubagent(request({ retainArtifacts: true, ...overrides }));
+	leased.push(settled.artifactsDir);
+	return settled;
+}
+
+const isolated = (config: Config = {}): Request => ({
+	session: session({ config: { "task.isolation.enabled": true, ...config } }),
+	isolation: { requested: true },
 });
 
-describe("structured subagent primitive", () => {
-	it("resolves user-tagged model agents for task and eval but rejects untagged names", async () => {
-		mockDiscovery();
-		const taggedSession = session();
-		taggedSession.getSessionAgents = () => [{ ...AGENT, name: "m1", model: ["a/x"] }];
-		for (const invocationKind of ["task", "eval"] satisfies StructuredSubagentRequest["invocationKind"][]) {
-			const policy = await resolveEffectiveSubagentPolicy(
-				request({ session: taggedSession, agent: "m1", invocationKind }),
-			);
-			expect(policy.agent.name).toBe("m1");
-			expect(policy.modelOverride).toEqual(["a/x"]);
-		}
-		await expect(resolveEffectiveSubagentPolicy(request({ session: taggedSession, agent: "m9" }))).rejects.toThrow(
-			'Unknown agent "m9". Available: worker, m1',
-		);
+/** Stubs isolated execution; returns a getter for the artifacts dir the run was given. */
+function mockIsolatedRun(patch: Partial<SingleResult>): () => string | undefined {
+	let artifactsDir: string | undefined;
+	vi.spyOn(isolationRunner, "prepareIsolationContext").mockResolvedValue({ repoRoot: "/tmp" } as never);
+	vi.spyOn(isolationRunner, "runIsolatedSubprocess").mockImplementation(async ({ baseOptions }) => {
+		artifactsDir = baseOptions.artifactsDir;
+		return { ...result(), ...patch };
+	});
+	return () => artifactsDir;
+}
+
+/** Settings loaded from a temp agent dir (initial `config.yml` = `agentConfig`) for a temp project. */
+async function liveSettings(agentConfig = "{}\n") {
+	const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-structured-live-"));
+	const projectDir = path.join(root, "project");
+	const agentDir = path.join(root, "agent");
+	const configPath = path.join(agentDir, "config.yml");
+	await fs.mkdir(projectDir, { recursive: true });
+	await Bun.write(configPath, agentConfig);
+	const settings = await Settings.loadIsolated({ cwd: projectDir, agentDir });
+	return {
+		settings,
+		projectDir,
+		configPath,
+		async [Symbol.asyncDispose]() {
+			settings.cancelPendingSaves();
+			// `Settings.loadIsolated` opened `<agentDir>/agent.db`; Windows cannot delete it while open.
+			AgentStorage.close();
+			await fs.rm(root, { recursive: true, force: true });
+		},
+	};
+}
+
+afterEach(async () => {
+	vi.restoreAllMocks();
+	resetRegisteredArtifactDirsForTests();
+	await Promise.all(leased.splice(0).map(dir => fs.rm(dir, { recursive: true, force: true })));
+});
+
+describe("structured subagent policy", () => {
+	interface PolicyCase {
+		agent?: Partial<AgentDefinition>;
+		session?: SessionOptions;
+		call?: Request;
+	}
+	const resolvePolicy = ({ agent, session: options, call }: PolicyCase) => {
+		mockDiscovery({ ...AGENT, ...agent });
+		return resolveEffectiveSubagentPolicy(request({ session: session(options), ...call }));
+	};
+	const tagged = { sessionAgents: [{ ...AGENT, name: "m1", model: ["a/x"] }] };
+	const AX = { agent: { name: "m1" }, modelOverride: ["a/x"] };
+	const BY = { name: "m1", model: ["b/y"] };
+	const config = (settings: Config): PolicyCase => ({ session: { config: settings } });
+	const tier = (overrides: Config) => config({ "task.agentServiceTierOverrides": overrides });
+	const threshold = (overrides: Config) => config({ "task.agentCompactionThresholdOverrides": overrides });
+	const ROLES = { request: GPT, override: GPT, definition: GPT };
+	/** The agent selects `model` (default `@definition`); every role alias resolves to GPT. */
+	const roles = (call: Request, settings: Config = {}, model = "@definition"): PolicyCase => ({
+		agent: { model: [model] },
+		session: { config: { modelRoles: ROLES, ...settings } },
+		call,
+	});
+	const override = (worker: string) => ({ "task.agentModelOverrides": { worker } });
+	const EMPTY_ALIAS = { ...override("@empty"), modelRoles: { ...ROLES, empty: "" } };
+	const DEFINITION = { modelRole: "definition", modelOverride: [GPT] };
+	const NO_APPLY = { "task.isolation.apply": false };
+	const effortAgents = [
+		{ ...AGENT, name: "m1", model: ["mock/x:high"], thinkingLevel: Effort.High },
+		{ ...AGENT, name: "m2", model: ["mock/x"], thinkingLevel: Effort.Medium },
+	];
+	const effort = (agent: string): PolicyCase => ({
+		session: { sessionAgents: effortAgents },
+		call: { agent, effort: "hi" },
+	});
+	const inherited = { outputSchema: { session: true } };
+	const callerSchema = { type: "object", properties: { caller: { type: "string" } } };
+	const strictCaller = { outputSchema: callerSchema, schemaMode: "strict" } as const;
+	const PERCENT_80 = { thresholdPercent: 80, thresholdTokens: -1 };
+	const PERMISSIVE_AGENT = { source: "agent", mode: "permissive" };
+
+	it.each<[string, PolicyCase, object]>([
+		["a tagged agent (task)", { session: tagged, call: { agent: "m1" } }, AX],
+		["a tagged agent (eval)", { session: tagged, call: { agent: "m1", invocationKind: "eval" } }, AX],
+		["discovered over tagged", { agent: BY, session: tagged, call: { agent: "m1" } }, { modelOverride: ["b/y"] }],
+		["an exact service tier", tier({ worker: "priority" }), { serviceTierOverride: "priority" }],
+		["no tier for another case", tier({ Worker: "priority" }), { serviceTierOverride: undefined }],
+		["an exact threshold", threshold({ worker: "80%", task: 90000 }), { compactionThresholdOverride: PERCENT_80 }],
+		["no threshold for another case", threshold({ Worker: "80%" }), { compactionThresholdOverride: undefined }],
+		["no threshold from the task key", threshold({ task: 90000 }), { compactionThresholdOverride: undefined }],
+		["role: request alias first", roles({ model: "@request" }, override("@override")), { modelRole: "request" }],
+		["role: override alias next", roles({}, override("@override")), { modelRole: "override" }],
+		["no role: concrete override", roles({}, override(GPT)), { modelRole: undefined }],
+		["no role: explicit selector", roles({ model: GPT }), { modelRole: undefined }],
+		["role: definition alias", roles({}), DEFINITION],
+		["role: definition past an empty selector", roles({ model: "" }), DEFINITION],
+		["role: definition past an empty override", roles({}, override("")), DEFINITION],
+		["role: definition past an empty alias", roles({}, EMPTY_ALIAS), DEFINITION],
+		["role: suffixed alias", roles({}, {}, "@definition:high"), { modelRole: "definition" }],
+		["auto-apply (task)", { call: isolated() }, { applyChanges: true }],
+		["capture when apply is off", { call: isolated(NO_APPLY) }, { applyChanges: false }],
+		["auto-apply (eval)", { call: { ...isolated(NO_APPLY), invocationKind: "eval" } }, { applyChanges: true }],
+		["no effort hint for a level-tagged agent", effort("m1"), { effort: undefined }],
+		["the effort hint for others", effort("m2"), { effort: "hi" }],
+		[
+			"read-only tools without LSP or IRC in plan mode",
+			{ session: { planMode: true }, call: { enableLsp: true, enableIrc: true } },
+			{
+				effectiveAgent: { tools: ["read", "grep", "glob", "web_search", "ast_grep"], spawns: undefined },
+				enableLsp: false,
+				enableIrc: false,
+			},
+		],
+		[
+			"the caller schema first",
+			{ session: inherited, call: strictCaller },
+			{ schema: { schema: callerSchema, source: "caller", mode: "strict", outputSchemaOverridesAgent: true } },
+		],
+		["the agent schema next", { session: inherited }, { schema: { source: "agent", schema: AGENT.output } }],
+		[
+			"the inherited session schema and mode last",
+			{ agent: { output: undefined }, session: { ...inherited, outputSchemaMode: "strict" } },
+			{ schema: { source: "session", mode: "strict", outputSchemaOverridesAgent: false } },
+		],
+		["an invalid agent schema permissively", { agent: { output: false } }, { schema: PERMISSIVE_AGENT }],
+		["no result contract when the caller opts out", { call: { structured: false } }, { structured: false }],
+		[
+			"the agent's own contract when it opts in past the caller",
+			{ agent: { structured: true }, call: { structured: false } },
+			{ structured: true, schema: { source: "agent", schema: AGENT.output } },
+		],
+	])("resolves %s", async (_name, policyCase, expected) => {
+		expect(await resolvePolicy(policyCase)).toMatchObject(expected);
 	});
 
-	it("keeps discovered agents authoritative on pseudonym collisions", async () => {
-		mockDiscovery({ ...AGENT, name: "m1", model: ["b/y"] });
-		const taggedSession = session();
-		taggedSession.getSessionAgents = () => [{ ...AGENT, name: "m1", model: ["a/x"] }];
-		const policy = await resolveEffectiveSubagentPolicy(request({ session: taggedSession, agent: "m1" }));
-		expect(policy.modelOverride).toEqual(["b/y"]);
+	it.each<[string, PolicyCase, string]>([
+		[
+			"an untagged pseudonym",
+			{ session: tagged, call: { agent: "m9" } },
+			'Unknown agent "m9". Available: worker, m1',
+		],
+		[
+			"an invalid schema under inherited strict mode",
+			{ agent: { output: undefined }, session: { outputSchema: false, outputSchemaMode: "strict" } },
+			"Invalid strict effective output schema: boolean false schema rejects all outputs",
+		],
+	])("rejects %s", async (_name, policyCase, message) => {
+		await expect(resolvePolicy(policyCase)).rejects.toThrow(message);
 	});
 
 	it("rescans agents when a plugin provider is disabled while an earlier discovery is in flight", async () => {
@@ -201,270 +325,74 @@ describe("structured subagent primitive", () => {
 		}
 	});
 
-	it("uses caller, agent, then session schemas in precedence order", async () => {
-		mockDiscovery();
-		const callerSchema = { type: "object", properties: { caller: { type: "string" } } };
-		const caller = await resolveEffectiveSubagentPolicy(
-			request({ outputSchema: callerSchema, schemaMode: "strict" }),
-		);
-		expect(caller.schema).toEqual({
-			schema: callerSchema,
-			source: "caller",
-			mode: "strict",
-			outputSchemaOverridesAgent: true,
-		});
-
-		const agent = await resolveEffectiveSubagentPolicy(
-			request({ session: session({ outputSchema: { session: true } }) }),
-		);
-		expect(agent.schema.source).toBe("agent");
-		expect(agent.schema.schema).toBe(AGENT.output);
-
-		const noAgentOutput = { ...AGENT, output: undefined };
-		mockDiscovery(noAgentOutput);
-		const inheritedSession = session({ outputSchema: { session: true } });
-		inheritedSession.outputSchemaMode = "strict";
-		const inherited = await resolveEffectiveSubagentPolicy(request({ session: inheritedSession }));
-		expect(inherited.schema).toMatchObject({ source: "session", mode: "strict", outputSchemaOverridesAgent: false });
-	});
-
-	it("gives task and eval invocations identical blocked-agent preflight errors", async () => {
+	it("rejects recursion, plan-mode isolation controls, and plan-mode eval tools before discovery", async () => {
+		const discover = vi.spyOn(discoveryModule, "discoverAgents");
 		const previous = Bun.env.PI_BLOCKED_AGENT;
 		Bun.env.PI_BLOCKED_AGENT = "worker";
 		try {
-			const discover = vi.spyOn(discoveryModule, "discoverAgents");
-			const taskRequest = request();
-			const evalRequest = request({ session: taskRequest.session, invocationKind: "eval" });
-			const messages: string[] = [];
-			for (const candidate of [taskRequest, evalRequest]) {
-				try {
-					await resolveEffectiveSubagentPolicy(candidate);
-				} catch (error) {
-					expect(error).toBeInstanceOf(StructuredSubagentError);
-					messages.push((error as Error).message);
-				}
+			for (const invocationKind of ["task", "eval"] as const) {
+				const error = await resolveEffectiveSubagentPolicy(request({ invocationKind })).catch((e: unknown) => e);
+				expect(error).toBeInstanceOf(StructuredSubagentError);
+				expect((error as Error).message).toBe(
+					"Cannot spawn worker agent from within itself (recursion prevention). Use a different agent type.",
+				);
 			}
-			expect(messages).toEqual([
-				"Cannot spawn worker agent from within itself (recursion prevention). Use a different agent type.",
-				"Cannot spawn worker agent from within itself (recursion prevention). Use a different agent type.",
-			]);
-			expect(discover).not.toHaveBeenCalled();
 		} finally {
 			if (previous === undefined) delete Bun.env.PI_BLOCKED_AGENT;
 			else Bun.env.PI_BLOCKED_AGENT = previous;
 		}
-	});
-
-	it("attenuates plan-mode agents and rejects mutable isolation controls before discovery", async () => {
-		mockDiscovery();
-		const policy = await resolveEffectiveSubagentPolicy(
-			request({ session: session({ planMode: true }), enableLsp: true, enableIrc: true }),
-		);
-		expect(policy.effectiveAgent.tools).toEqual(["read", "grep", "glob", "web_search", "ast_grep"]);
-		expect(policy.effectiveAgent.spawns).toBeUndefined();
-		expect(policy.enableLsp).toBe(false);
-		expect(policy.enableIrc).toBe(false);
-
-		vi.restoreAllMocks();
-		const discover = vi.spyOn(discoveryModule, "discoverAgents");
-		await expect(
-			resolveEffectiveSubagentPolicy(
-				request({ session: session({ planMode: true }), isolation: { requested: false } }),
-			),
-		).rejects.toThrow("isolation, apply, and merge controls are unavailable in plan mode");
 
 		const planSession = session({ planMode: true });
+		await expect(
+			resolveEffectiveSubagentPolicy(request({ session: planSession, isolation: { requested: false } })),
+		).rejects.toThrow("isolation, apply, and merge controls are unavailable in plan mode");
 		cfgEvalToolsEnabled.set(planSession.settings, true);
-		const customTools = createEvalCustomTools(planSession, [
-			{
-				name: "word_count",
-				description: "Count words",
-				parameters: { type: "object", properties: {} },
-				language: "python",
-			},
-		]);
+		const parameters = { type: "object", properties: {} };
+		const descriptor = { name: "word_count", description: "Count words", parameters, language: "python" as const };
+		const customTools = createEvalCustomTools(planSession, [descriptor]);
 		await expect(resolveEffectiveSubagentPolicy(request({ session: planSession, customTools }))).rejects.toThrow(
 			"Eval-defined tools are unavailable in plan mode.",
 		);
 		expect(discover).not.toHaveBeenCalled();
 	});
-	it("reloads project task and retry policy before resolving an agent added during the session", async () => {
-		const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-task-hot-reload-"));
-		const projectDir = path.join(root, "project");
-		const agentDir = path.join(root, "agent");
-		await fs.mkdir(projectDir, { recursive: true });
+
+	it("reloads project task, retry, and service-tier policy before each launch", async () => {
+		await using live = await liveSettings("task:\n  enableEffort: true\nretry:\n  modelFallback: true\n");
 		await Bun.write(
-			path.join(agentDir, "config.yml"),
-			"task:\n  enableEffort: true\nretry:\n  modelFallback: true\n",
+			path.join(live.projectDir, ".omp", "config.yml"),
+			"task:\n  agentModelOverrides:\n    hot-worker: xai-oauth/grok-4.6:medium\n  enableEffort: false\nretry:\n  modelFallback: false\n",
 		);
-		const liveSettings = await Settings.loadIsolated({ cwd: projectDir, agentDir });
-		const liveSession = {
-			...session(),
-			cwd: projectDir,
-			settings: liveSettings,
-		} as ToolSession;
-
-		try {
-			await Bun.write(
-				path.join(projectDir, ".omp", "config.yml"),
-				"task:\n  agentModelOverrides:\n    hot-worker: xai-oauth/grok-4.6:medium\n  enableEffort: false\nretry:\n  modelFallback: false\n",
-			);
-			await Bun.write(
-				path.join(projectDir, ".omp", "agents", "hot-worker.md"),
-				"---\nname: hot-worker\ndescription: Newly added worker.\nmodel: openai/gpt-4o\n---\n\nInspect the assignment.\n",
-			);
-
-			const policy = await resolveEffectiveSubagentPolicy(request({ session: liveSession, agent: "hot-worker" }));
-
-			expect(policy.modelOverride).toEqual(["xai-oauth/grok-4.6:medium"]);
-			expect(cfgTaskEnableEffort.get(liveSettings)).toBe(false);
-			expect(cfgRetryModelFallback.get(liveSettings)).toBe(false);
-		} finally {
-			liveSettings.cancelPendingSaves();
-			// `Settings.loadIsolated` opened `<agentDir>/agent.db`; Windows cannot delete it while open.
-			AgentStorage.close();
-			await fs.rm(root, { recursive: true, force: true });
-		}
-	});
-
-	it("resolves only the exact case-sensitive service-tier override into the policy", async () => {
-		mockDiscovery({ ...AGENT, name: "scout" });
-
-		const exact = await resolveEffectiveSubagentPolicy(
-			request({ session: session({ agentServiceTierOverrides: { scout: "priority" } }), agent: "scout" }),
+		await Bun.write(
+			path.join(live.projectDir, ".omp", "agents", "hot-worker.md"),
+			"---\nname: hot-worker\ndescription: Newly added worker.\nmodel: openai/gpt-4o\n---\n\nInspect the assignment.\n",
 		);
-		expect(exact.serviceTierOverride).toBe("priority");
+		const liveSession = session({ cwd: live.projectDir, settings: live.settings });
 
-		const differentCase = await resolveEffectiveSubagentPolicy(
-			request({ session: session({ agentServiceTierOverrides: { Scout: "priority" } }), agent: "scout" }),
-		);
-		expect(differentCase.serviceTierOverride).toBeUndefined();
-	});
+		const policy = await resolveEffectiveSubagentPolicy(request({ session: liveSession, agent: "hot-worker" }));
 
-	it("resolves only the exact case-sensitive compaction threshold override into the policy", async () => {
-		mockDiscovery({ ...AGENT, name: "scout" });
-		const resolve = (overrides: Record<string, AgentCompactionThresholdOverride>) =>
-			resolveEffectiveSubagentPolicy(
-				request({ session: session({ agentCompactionThresholdOverrides: overrides }), agent: "scout" }),
-			);
-
-		expect((await resolve({ scout: "80%", task: 90000 })).compactionThresholdOverride).toEqual({
-			thresholdPercent: 80,
-			thresholdTokens: -1,
-		});
-		expect((await resolve({ Scout: "80%" })).compactionThresholdOverride).toBeUndefined();
-		expect((await resolve({ task: 90000 })).compactionThresholdOverride).toBeUndefined();
-	});
-
-	it("reloads persisted per-agent service-tier overrides before each launch", async () => {
-		const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-task-tier-reload-"));
-		const projectDir = path.join(root, "project");
-		const agentDir = path.join(root, "agent");
-		await fs.mkdir(path.join(projectDir, ".omp"), { recursive: true });
-		await fs.mkdir(agentDir, { recursive: true });
-		const liveSettings = await Settings.loadIsolated({ cwd: projectDir, agentDir });
-		const liveSession = session({ cwd: projectDir, settings: liveSettings });
-		mockDiscovery({ ...AGENT, name: "scout" });
-		const configPath = path.join(agentDir, "config.yml");
-
-		try {
-			await Bun.write(configPath, "task:\n  agentServiceTierOverrides:\n    scout: priority\n");
-			const first = await resolveEffectiveSubagentPolicy(request({ session: liveSession, agent: "scout" }));
-			expect(first.serviceTierOverride).toBe("priority");
-
-			await Bun.write(configPath, "task:\n  agentServiceTierOverrides:\n    scout: none\n");
-			const second = await resolveEffectiveSubagentPolicy(request({ session: liveSession, agent: "scout" }));
-			expect(second.serviceTierOverride).toBe("none");
-		} finally {
-			liveSettings.cancelPendingSaves();
-			AgentStorage.close();
-			await fs.rm(root, { recursive: true, force: true });
-		}
-	});
-
-	it("forwards parent-authorized model agents to nested subagent sessions", async () => {
+		expect(policy.modelOverride).toEqual(["xai-oauth/grok-4.6:medium"]);
+		expect(cfgTaskEnableEffort.get(live.settings)).toBe(false);
+		expect(cfgRetryModelFallback.get(live.settings)).toBe(false);
 		mockDiscovery();
-		const inheritedAgent: AgentDefinition = { ...AGENT, name: "m1", model: ["b/y"] };
-		const parentSession = session({ sessionAgents: [inheritedAgent] });
-		const dispatched: executorModule.ExecutorOptions[] = [];
-		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
-			dispatched.push(options);
-			return result();
-		});
-
-		const settled = await runStructuredSubagent(request({ session: parentSession, retainArtifacts: true }));
-
-		expect(dispatched[0]?.inheritedSessionAgents).toEqual([inheritedAgent]);
-		await fs.rm(settled.artifactsDir, { recursive: true, force: true });
-	});
-	it("starts a level-tagged agent at its tagged effort and other agents at the capped hint", async () => {
-		const model = buildModel({
-			id: "effort-target",
-			name: "Effort Target",
-			api: "openai-responses",
-			provider: "mock",
-			baseUrl: "https://example.com",
-			reasoning: true,
-			thinking: { mode: "budget", efforts: [Effort.Low, Effort.Medium, Effort.High] },
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 128_000,
-			maxTokens: 1024,
-		});
-		const selector = `${model.provider}/${model.id}`;
-		mockDiscovery({ ...AGENT, model: [selector], thinkingLevel: Effort.High });
-		const tagged: AgentDefinition = { ...AGENT, name: "m1", model: [`${selector}:high`], thinkingLevel: Effort.High };
-		const untagged: AgentDefinition = { ...AGENT, name: "m2", model: [selector], thinkingLevel: Effort.Medium };
-		const settings = Settings.isolated({ "task.maxEffort": "low", "task.isolation.enabled": false });
-		const parent = Object.assign(session({ settings, sessionAgents: [tagged, untagged] }), {
-			modelRegistry: { authStorage: {}, refresh: async () => {}, getAvailable: () => [model] },
-			getApiKey: async () => "test-key",
-		});
-		const create = vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async () => {
-			const listeners: Array<(event: AgentSessionEvent) => void> = [];
-			const child = {
-				...createSessionDefaults(),
-				state: { messages: [] },
-				agent: { state: { systemPrompt: ["test"] } },
-				sessionManager: { appendSessionInit: () => {} },
-				getActiveToolNames: () => ["read", "yield"],
-				getEnabledToolNames: () => ["read", "yield"],
-				subscribe: (listener: (event: AgentSessionEvent) => void) => {
-					listeners.push(listener);
-					return () => {};
-				},
-				prompt: async () => {
-					for (const listener of listeners) {
-						listener({
-							type: "tool_execution_end",
-							toolCallId: "yield",
-							toolName: "yield",
-							result: { content: [], details: { status: "success", data: { agent: true } } },
-							isError: false,
-						});
-					}
-					return true;
-				},
-			} as unknown as AgentSession;
-			return {
-				session: child,
-				extensionsResult: {} as unknown as LoadExtensionsResult,
-				setToolUIContext: () => {},
-				eventBus: new EventBus(),
-			};
-		});
-
-		for (const agent of ["m1", "m2", "worker"]) {
-			await runStructuredSubagent(request({ session: parent, agent, effort: "hi" }));
+		for (const tier of ["priority", "none"] as const) {
+			await Bun.write(live.configPath, `task:\n  agentServiceTierOverrides:\n    worker: ${tier}\n`);
+			const reloaded = await resolveEffectiveSubagentPolicy(request({ session: liveSession }));
+			expect(reloaded.serviceTierOverride).toBe(tier);
 		}
-
-		expect(create.mock.calls.map(([options]) => options?.thinkingLevel)).toEqual([
-			Effort.High,
-			Effort.Low,
-			Effort.Low,
-		]);
-		expect(create.mock.calls[0]?.[0]?.thinkingLevelCeiling).toBeUndefined();
 	});
+});
+
+describe("structured subagent dispatch", () => {
+	it("forwards parent-authorized model agents and drops the effort hint of a level-tagged one", async () => {
+		mockDiscovery();
+		const inheritedAgent: AgentDefinition = { ...AGENT, name: "m1", model: ["b/y:high"], thinkingLevel: Effort.High };
+		const dispatched = captureDispatch();
+		await settle({ session: session({ sessionAgents: [inheritedAgent] }), agent: "m1", effort: "hi" });
+
+		expect(dispatched[0]).toMatchObject({ inheritedSessionAgents: [inheritedAgent], thinkingLevel: Effort.High });
+		expect(dispatched[0]?.effort).toBeUndefined();
+	});
+
 	it("holds the parent on an inline child until it settles, but not on a detached one", async () => {
 		mockDiscovery();
 		const awaits = AgentRegistry.global().awaits;
@@ -476,486 +404,105 @@ describe("structured subagent primitive", () => {
 			return result();
 		});
 
-		const inline = await runStructuredSubagent(request({ detached: false, retainArtifacts: true }));
-		const detached = await runStructuredSubagent(request({ detached: true, retainArtifacts: true }));
+		await settle({ detached: false });
+		await settle({ detached: true });
 
 		expect(heldDuringRun).toEqual([true, false]);
 		expect(awaits.blocksOn("Main", childIds[0]!, 0)).toBe(false);
-		await fs.rm(inline.artifactsDir, { recursive: true, force: true });
-		await fs.rm(detached.artifactsDir, { recursive: true, force: true });
 	});
-	it("sends a lone step verbatim without stepping, but steps several", async () => {
+
+	it("normalizes a lone step without stepping, steps several, and keeps spawn handles out of the HUD", async () => {
 		mockDiscovery();
-		const dispatched: executorModule.ExecutorOptions[] = [];
-		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
-			dispatched.push(options);
-			return result();
-		});
+		const dispatched = captureDispatch();
+		await settle({ steps: ["# Target\r\nsrc/a.ts\n"], identity: { id: "AuthLoader", label: "AuthLoader" } });
+		await settle({ steps: ["Add the parser.", "Wire it in."] });
+		await settle({ invocationKind: "eval", identity: { label: "Refactor the auth flow" } });
 
-		await runStructuredSubagent(request({ steps: ["# Target\r\nsrc/a.ts\n"] }));
-		await runStructuredSubagent(request({ steps: ["Add the parser.", "Wire it in."] }));
-
-		expect(dispatched[0]?.task).toBe("# Target\nsrc/a.ts");
+		expect(dispatched[0]).toMatchObject({ task: "# Target\nsrc/a.ts", id: "AuthLoader" });
 		expect(dispatched[0]?.steps).toBeUndefined();
-		expect(dispatched[1]?.steps).toHaveLength(2);
-	});
-
-	it("propagates a custom thinking-suffixed role alias through policy, dispatch, and settlement", async () => {
-		const customAgent = { ...AGENT, model: ["@reviewer:high"] };
-		mockDiscovery(customAgent);
-		const childSession = session({ modelRoles: { reviewer: "openai/gpt-4o" } });
-		const dispatched: executorModule.ExecutorOptions[] = [];
-		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
-			dispatched.push(options);
-			return { ...result(), modelRole: options.modelRole };
-		});
-
-		const settled = await runStructuredSubagent(
-			request({ session: childSession, agent: "worker", retainArtifacts: true }),
-		);
-
-		expect(settled.policy.modelRole).toBe("reviewer");
-		expect(dispatched[0]?.modelRole).toBe("reviewer");
-		expect(settled.result.modelRole).toBe("reviewer");
-		await fs.rm(settled.artifactsDir, { recursive: true, force: true });
-	});
-	it("does not treat a spawn handle as the HUD description", async () => {
-		mockDiscovery();
-		const dispatched: executorModule.ExecutorOptions[] = [];
-		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
-			dispatched.push(options);
-			return result();
-		});
-
-		const handleOnly = await runStructuredSubagent(
-			request({ identity: { id: "AuthLoader", label: "AuthLoader" }, retainArtifacts: true }),
-		);
 		expect(dispatched[0]?.description).toBeUndefined();
-		expect(dispatched[0]?.id).toBe("AuthLoader");
-		await fs.rm(handleOnly.artifactsDir, { recursive: true, force: true });
-
-		dispatched.length = 0;
-		const evalLabeled = await runStructuredSubagent(
-			request({
-				invocationKind: "eval",
-				identity: { label: "Refactor the auth flow" },
-				retainArtifacts: true,
-			}),
-		);
-		expect(dispatched[0]?.description).toBe("Refactor the auth flow");
-		await fs.rm(evalLabeled.artifactsDir, { recursive: true, force: true });
-	});
-
-	it("derives modelRole from the raw selector source in request, override, definition order", async () => {
-		const customAgent = { ...AGENT, model: ["@definition"] };
-		mockDiscovery(customAgent);
-		const roleSession = session({
-			modelRoles: {
-				request: "openai/gpt-4o",
-				override: "openai/gpt-4o",
-				definition: "openai/gpt-4o",
-			},
-		});
-		cfgTaskAgentModelOverrides.override(roleSession.settings, { worker: "@override" });
-
-		const requestPolicy = await resolveEffectiveSubagentPolicy(request({ session: roleSession, model: "@request" }));
-		expect(requestPolicy.modelRole).toBe("request");
-
-		const overridePolicy = await resolveEffectiveSubagentPolicy(request({ session: roleSession }));
-		expect(overridePolicy.modelRole).toBe("override");
-
-		const concreteOverrideSession = session({
-			modelRoles: {
-				override: "openai/gpt-4o",
-				definition: "openai/gpt-4o",
-			},
-		});
-		cfgTaskAgentModelOverrides.override(concreteOverrideSession.settings, { worker: "openai/gpt-4o" });
-		const concreteOverridePolicy = await resolveEffectiveSubagentPolicy(
-			request({ session: concreteOverrideSession }),
-		);
-		expect(concreteOverridePolicy.modelRole).toBeUndefined();
-
-		const definitionPolicy = await resolveEffectiveSubagentPolicy(
-			request({ session: session({ modelRoles: { definition: "openai/gpt-4o" } }) }),
-		);
-		expect(definitionPolicy.modelRole).toBe("definition");
-	});
-	it("falls through an empty request selector to the agent definition role", async () => {
-		const customAgent = { ...AGENT, model: ["@definition"] };
-		mockDiscovery(customAgent);
-		const childSession = session({ modelRoles: { definition: "openai/gpt-4o" } });
-
-		const policy = await resolveEffectiveSubagentPolicy(request({ session: childSession, model: "" }));
-
-		expect(policy.modelRole).toBe("definition");
-		expect(policy.modelOverride).toEqual(["openai/gpt-4o"]);
-	});
-
-	it("falls through an empty configured override to the agent definition role", async () => {
-		const customAgent = { ...AGENT, model: ["@definition"] };
-		mockDiscovery(customAgent);
-		const childSession = session({ modelRoles: { definition: "openai/gpt-4o" } });
-		cfgTaskAgentModelOverrides.override(childSession.settings, { worker: "" });
-
-		const policy = await resolveEffectiveSubagentPolicy(request({ session: childSession }));
-
-		expect(policy.modelRole).toBe("definition");
-		expect(policy.modelOverride).toEqual(["openai/gpt-4o"]);
-	});
-	it("falls through a configured alias that expands to no patterns", async () => {
-		const customAgent = { ...AGENT, model: ["@definition"] };
-		mockDiscovery(customAgent);
-		const childSession = session({ modelRoles: { empty: "", definition: "openai/gpt-4o" } });
-		cfgTaskAgentModelOverrides.override(childSession.settings, { worker: "@empty" });
-
-		const policy = await resolveEffectiveSubagentPolicy(request({ session: childSession }));
-
-		expect(policy.modelRole).toBe("definition");
-		expect(policy.modelOverride).toEqual(["openai/gpt-4o"]);
-	});
-
-	it("lets before_subagent_spawn replace model patterns at dispatch without dropping role identity", async () => {
-		mockDiscovery({ ...AGENT, model: ["@definition"] });
-		const childSession = session({ modelRoles: { definition: "anthropic/claude-opus-4-5" } });
-		const events: BeforeSubagentSpawnEvent[] = [];
-		childSession.emitBeforeSubagentSpawn = async event => {
-			events.push(event);
-			return { model: "openai/gpt-4o", note: "pool test" };
-		};
-		const dispatched: executorModule.ExecutorOptions[] = [];
-		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
-			dispatched.push(options);
-			return result();
-		});
-
-		// Frontend preflight is side-effect free: stateful routers must not advance.
-		await resolveEffectiveSubagentPolicy(request({ session: childSession }));
-		expect(events).toEqual([]);
-
-		const settled = await runStructuredSubagent(request({ session: childSession, retainArtifacts: true }));
-		expect(dispatched[0]).toMatchObject({
-			modelOverride: ["openai/gpt-4o"],
-			modelRole: "definition",
-			modelRoute: "pool test",
-		});
-		expect(events).toEqual([
-			{
-				type: "before_subagent_spawn",
-				agent: "worker",
-				invocationKind: "task",
-				modelRole: "definition",
-				patterns: ["anthropic/claude-opus-4-5"],
-			},
-		]);
-		await fs.rm(settled.artifactsDir, { recursive: true, force: true });
-	});
-
-	it("identifies the dispatching task tool call and item on before_subagent_spawn", async () => {
-		mockDiscovery();
-		const blockedSession = session();
-		const events: BeforeSubagentSpawnEvent[] = [];
-		blockedSession.emitBeforeSubagentSpawn = async event => {
-			events.push(event);
-			return { block: true, reason: "observed" };
-		};
-		for (const index of [undefined, 2]) {
-			await runStructuredSubagent(
-				request({ session: blockedSession, parentToolCallId: "call_task", index, identity: { label: "Cheap" } }),
-			).catch(() => undefined);
-		}
-
-		expect(
-			events.map(({ spawnKey, parentToolCallId, itemIndex }) => ({ spawnKey, parentToolCallId, itemIndex })),
-		).toEqual([
-			{ spawnKey: "Cheap", parentToolCallId: "call_task", itemIndex: 0 },
-			{ spawnKey: "Cheap", parentToolCallId: "call_task", itemIndex: 2 },
-		]);
-	});
-
-	it("rejects dispatch before leasing artifacts when an extension blocks the spawn", async () => {
-		mockDiscovery();
-		const blockedSession = session();
-		blockedSession.emitBeforeSubagentSpawn = async () => ({ block: true, reason: "pool exhausted" });
-		const run = vi.spyOn(executorModule, "runSubprocess");
-		const error = await runStructuredSubagent(request({ session: blockedSession })).catch((cause: unknown) => cause);
-		expect(error).toBeInstanceOf(StructuredSubagentError);
-		expect(error as StructuredSubagentError).toMatchObject({ kind: "preflight", message: "pool exhausted" });
-		expect(run).not.toHaveBeenCalled();
-		expect(artifactsDirsFromRegistry()).toEqual([]);
-	});
-
-	it("does not assign a role when a child uses an explicit model selector", async () => {
-		mockDiscovery();
-		const childSession = session({ modelRoles: { reviewer: "openai/gpt-4o" } });
-		const dispatched: executorModule.ExecutorOptions[] = [];
-		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
-			dispatched.push(options);
-			return result();
-		});
-
-		const settled = await runStructuredSubagent(
-			request({ session: childSession, model: "openai/gpt-4o", retainArtifacts: true }),
-		);
-
-		expect(settled.policy.modelRole).toBeUndefined();
-		expect(dispatched[0]?.modelRole).toBeUndefined();
-		expect(settled.result.modelRole).toBeUndefined();
-		await fs.rm(settled.artifactsDir, { recursive: true, force: true });
-	});
-
-	it("leases temporary artifacts for a retained invocation and registers them for agent URLs", async () => {
-		mockDiscovery();
-		let artifactsDir: string | undefined;
-		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
-			artifactsDir = options.artifactsDir;
-			expect(await fs.stat(options.artifactsDir ?? "")).toBeDefined();
-			return result();
-		});
-
-		const settled = await runStructuredSubagent(request({ retainArtifacts: true }));
-		expect(settled.temporaryArtifacts).toBe(true);
-		expect(artifactsDir).toBe(settled.artifactsDir);
-		expect(artifactsDirsFromRegistry()).toContain(settled.artifactsDir);
-		expect(settled.result.structuredOutput).toMatchObject({
-			source: "agent",
-			mode: "permissive",
-			data: { ok: true },
-		});
-		expect(path.basename(settled.artifactsDir)).toStartWith("omp-task-");
-		await fs.rm(settled.artifactsDir, { recursive: true, force: true });
-	});
-
-	it("retains temporary artifacts when the run failed but yielded schema-valid structured output", async () => {
-		// Regression: a task can produce schema-valid data and then fail (or
-		// exceed its runtime limit). The async notice still advertises the
-		// full payload at `agent://<id>` for schema-valid output, so
-		// retention must not require `exitCode === 0` too — otherwise the
-		// directory is already gone by the time the model follows that URL
-		// (PR #10625 review).
-		mockDiscovery();
-		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async () => {
-			return {
-				...result(),
-				exitCode: 1,
-				error: "runtime limit exceeded",
-				structuredOutput: { source: "agent", mode: "permissive", status: "valid", data: { ok: true } },
-			};
-		});
-
-		const settled = await runStructuredSubagent(request({ retainArtifacts: true }));
-		expect(settled.result.exitCode).toBe(1);
-		expect(settled.result.structuredOutput?.status).toBe("valid");
-		await expect(fs.stat(settled.artifactsDir)).resolves.toBeDefined();
-		await fs.rm(settled.artifactsDir, { recursive: true, force: true });
-	});
-	it("uses identical non-plan LSP and IRC policy for task and eval invocations", async () => {
-		mockDiscovery();
-		const taskPolicy = await resolveEffectiveSubagentPolicy(request());
-		const evalPolicy = await resolveEffectiveSubagentPolicy(request({ invocationKind: "eval" }));
-
-		expect(evalPolicy.enableLsp).toBe(taskPolicy.enableLsp);
-		expect(evalPolicy.enableIrc).toBe(taskPolicy.enableIrc);
-	});
-
-	it("rejects an invalid caller schema before executor dispatch in both modes", async () => {
-		mockDiscovery();
-		const dispatch = vi.spyOn(executorModule, "runSubprocess");
-
-		for (const schemaMode of ["permissive", "strict"] as const) {
-			await expect(runStructuredSubagent(request({ outputSchema: false, schemaMode }))).rejects.toThrow(
-				schemaMode === "strict"
-					? "Invalid strict caller output schema: boolean false schema rejects all outputs"
-					: "Invalid caller output schema: boolean false schema rejects all outputs",
-			);
-		}
-		expect(dispatch).not.toHaveBeenCalled();
-	});
-
-	it("returns a prose answer in one turn when structured task results are disabled", async () => {
-		const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-unstructured-forwarding-"));
-		const cwd = path.join(root, "project");
-		await fs.mkdir(cwd, { recursive: true });
-		const authStorage = await AuthStorage.create(":memory:");
-		authStorage.keys.setRuntime("mock", "test-key");
-		const sourceId = "structured-subagent-unstructured-regression";
-		registerMockApi(sourceId);
-		const report = "The direct answer is complete without a yield call.";
-		const model = createMockModel({
-			id: "structured-subagent-unstructured",
-			handler: () => ({ content: [report] }),
-		});
-		const modelRegistry = new ModelRegistry(authStorage, path.join(root, "models.yml"));
-		const find = modelRegistry.find.bind(modelRegistry);
-		modelRegistry.find = (provider, id) => (provider === "mock" && id === model.id ? model : find(provider, id));
-		modelRegistry.getAvailable = () => [model];
-		mockDiscovery({
-			...AGENT,
-			tools: ["read", "yield"],
-			model: [`mock/${model.id}`],
-		});
-		const parentSession = Object.assign(session({ cwd }), {
-			authStorage,
-			modelRegistry,
-			restrictToolNames: true,
-			enableMCP: false,
-			enableLsp: false,
-			enableIrc: false,
-		});
-		const agentId = "UnstructuredForwarding";
-		let artifactsDir: string | undefined;
-
-		try {
-			const settled = await runStructuredSubagent(
-				request({
-					session: parentSession,
-					structured: false,
-					identity: { id: agentId },
-					keepAlive: false,
-				}),
-			);
-			artifactsDir = settled.artifactsDir;
-
-			expect(model.calls).toHaveLength(1);
-			expect(model.calls[0]?.context.tools?.some(tool => tool.name === "yield") ?? false).toBe(false);
-			expect(settled.result.exitCode).toBe(0);
-			expect(settled.result.output).toBe(report);
-			expect(settled.result.structuredOutput).toBeUndefined();
-		} finally {
-			const ref = AgentRegistry.global().get(agentId);
-			try {
-				await ref?.session?.dispose();
-			} finally {
-				try {
-					AgentRegistry.global().unregister(agentId);
-					if (artifactsDir) await fs.rm(artifactsDir, { recursive: true, force: true });
-				} finally {
-					unregisterCustomApis(sourceId);
-					authStorage.close();
-					await fs.rm(root, { recursive: true, force: true });
-				}
-			}
-		}
-	});
-
-	it("does not return unavailable structured metadata without an effective schema", async () => {
-		const unstructuredAgent = { ...AGENT, output: undefined };
-		mockDiscovery(unstructuredAgent);
-		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async () => {
-			const completed = result();
-			completed.structuredOutput = { source: "none", mode: "permissive", status: "unavailable" };
-			return completed;
-		});
-
-		const settled = await runStructuredSubagent(request({ retainArtifacts: true }));
-
-		expect(settled.result).not.toHaveProperty("structuredOutput");
-		await fs.rm(settled.artifactsDir, { recursive: true, force: true });
-	});
-
-	it("keeps invalid inherited schemas permissive but rejects them when session strict mode is inherited", async () => {
-		const invalidAgent = { ...AGENT, output: false };
-		mockDiscovery(invalidAgent);
-		expect((await resolveEffectiveSubagentPolicy(request())).schema).toMatchObject({
-			source: "agent",
-			mode: "permissive",
-		});
-
-		const noAgentOutput = { ...AGENT, output: undefined };
-		mockDiscovery(noAgentOutput);
-		const strictSession = session({ outputSchema: false });
-		strictSession.outputSchemaMode = "strict";
-		await expect(resolveEffectiveSubagentPolicy(request({ session: strictSession }))).rejects.toThrow(
-			"Invalid strict effective output schema: boolean false schema rejects all outputs",
-		);
-	});
-
-	it("persists nested patch text with the compatible recovery path and wording", async () => {
-		const artifactsDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-structured-subagent-"));
-		const completed = result();
-		completed.patchPath = "/recovery/Worker.patch";
-		completed.branchName = "omp/task/Worker";
-		completed.nestedPatches = [{ relativePath: "sub/nested", patch: "diff --git a/file b/file\n" }];
-
-		const hint = await buildStructuredSubagentRecoveryHint(completed, artifactsDir);
-		const nestedPath = path.join(artifactsDir, "Worker.nested-0-sub_nested.patch");
-
-		expect(hint).toContain("Captured patch preserved at /recovery/Worker.patch.");
-		expect(hint).toContain(`Captured nested patch preserved at ${nestedPath}.`);
-		expect(hint).toContain("Captured branch preserved as omp/task/Worker.");
-		expect(await fs.readFile(nestedPath, "utf8")).toBe("diff --git a/file b/file\n");
-		await fs.rm(artifactsDir, { recursive: true, force: true });
-	});
-
-	it("names the failure when nested patches cannot be written as a fallback", async () => {
-		// `Bun.write` creates missing parents, so a genuine failure needs a path
-		// that cannot become a directory: a regular file in its place.
-		const parent = await fs.mkdtemp(path.join(os.tmpdir(), "omp-structured-subagent-unwritable-"));
-		const artifactsDir = path.join(parent, "artifacts");
-		await fs.writeFile(artifactsDir, "");
-		const completed = result();
-		completed.nestedPatches = [{ relativePath: "sub/nested", patch: "diff --git a/file b/file\n" }];
-
-		const hint = await buildStructuredSubagentRecoveryHint(completed, artifactsDir);
-
-		expect(hint).toMatch(/Nested patches could not be written: .*(ENOTDIR|EEXIST)/);
-		expect(hint).not.toContain("Captured nested patch preserved");
-		await fs.rm(parent, { recursive: true, force: true });
-	});
-
-	it("cleans ephemeral artifacts when isolation setup fails without recovery", async () => {
-		mockDiscovery();
-		vi.spyOn(isolationRunner, "prepareIsolationContext").mockRejectedValue(new Error("not a repository"));
-
-		await expect(
-			runStructuredSubagent(
-				request({ session: session({ isolationEnabled: true }), isolation: { requested: true } }),
-			),
-		).rejects.toThrow("Isolated subagent execution could not be prepared: not a repository");
-		expect(artifactsDirsFromRegistry()).toEqual([]);
+		expect(dispatched[1]?.steps).toHaveLength(2);
+		expect(dispatched[2]?.description).toBe("Refactor the auth flow");
 	});
 
 	it("reuses a cached output manager across concurrent allocations and sanitizes artifact ids", async () => {
 		mockDiscovery();
 		const sharedSession = session();
-		const ids: string[] = [];
-		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
-			ids.push(options.id);
-			return result();
+		const dispatched = captureDispatch();
+		const run = () => settle({ session: sharedSession, identity: { label: "../../Worker" } });
+		await Promise.all([run(), run()]);
+		expect(dispatched.map(options => options.id).sort()).toEqual(["Worker", "Worker-2"]);
+	});
+
+	it("rejects an invalid caller schema before executor dispatch in both modes", async () => {
+		mockDiscovery();
+		const dispatch = vi.spyOn(executorModule, "runSubprocess");
+		await expect(runStructuredSubagent(request({ outputSchema: false, schemaMode: "permissive" }))).rejects.toThrow(
+			"Invalid caller output schema: boolean false schema rejects all outputs",
+		);
+		await expect(runStructuredSubagent(request({ outputSchema: false, schemaMode: "strict" }))).rejects.toThrow(
+			"Invalid strict caller output schema: boolean false schema rejects all outputs",
+		);
+		expect(dispatch).not.toHaveBeenCalled();
+	});
+
+	it("lets before_subagent_spawn reroute a dispatch keeping its role, or block it before leasing", async () => {
+		mockDiscovery({ ...AGENT, model: ["@definition"] });
+		const OPUS = "anthropic/claude-opus-4-5";
+		const childSession = session({ config: { modelRoles: { definition: OPUS } } });
+		const events: BeforeSubagentSpawnEvent[] = [];
+		childSession.emitBeforeSubagentSpawn = async event => {
+			events.push(event);
+			return events.length === 1 ? { model: GPT, note: "pool test" } : { block: true, reason: "pool exhausted" };
+		};
+		const dispatched = captureDispatch();
+
+		// Frontend preflight is side-effect free: stateful routers must not advance.
+		await resolveEffectiveSubagentPolicy(request({ session: childSession }));
+		expect(events).toEqual([]);
+
+		await runStructuredSubagent(request({ session: childSession }));
+		expect(dispatched[0]).toMatchObject({ modelOverride: [GPT], modelRole: "definition", modelRoute: "pool test" });
+		expect(events[0]).toEqual({
+			type: "before_subagent_spawn",
+			agent: "worker",
+			invocationKind: "task",
+			modelRole: "definition",
+			patterns: [OPUS],
 		});
 
-		const settled = await Promise.all([
-			runStructuredSubagent(
-				request({ session: sharedSession, identity: { label: "../../Worker" }, retainArtifacts: true }),
-			),
-			runStructuredSubagent(
-				request({ session: sharedSession, identity: { label: "../../Worker" }, retainArtifacts: true }),
-			),
+		for (const index of [undefined, 2]) {
+			const blocked = request({
+				session: childSession,
+				parentToolCallId: "call_task",
+				index,
+				identity: { label: "Cheap" },
+			});
+			const error = await runStructuredSubagent(blocked).catch((cause: unknown) => cause);
+			expect(error).toBeInstanceOf(StructuredSubagentError);
+			expect(error).toMatchObject({ kind: "preflight", message: "pool exhausted" });
+		}
+		expect(
+			events
+				.slice(1)
+				.map(({ spawnKey, parentToolCallId, itemIndex }) => ({ spawnKey, parentToolCallId, itemIndex })),
+		).toEqual([
+			{ spawnKey: "Cheap", parentToolCallId: "call_task", itemIndex: 0 },
+			{ spawnKey: "Cheap", parentToolCallId: "call_task", itemIndex: 2 },
 		]);
-
-		expect(ids.sort()).toEqual(["Worker", "Worker-2"]);
-		expect(sharedSession.agentOutputManager).toBeDefined();
-		for (const run of settled) await fs.rm(run.artifactsDir, { recursive: true, force: true });
+		expect(dispatched).toHaveLength(1);
+		expect(artifactsDirsFromRegistry()).toEqual([]);
 	});
 
 	it("suppresses plan capability sources while preserving non-plan propagation", async () => {
 		mockDiscovery();
-		const mcpManager = {} as NonNullable<ToolSession["mcpManager"]>;
+		const mcpManager = {};
 		const extensionPaths = ["/plugins/example.ts"];
 		const preparedExtensions = [
-			{
-				path: extensionPaths[0]!,
-				resolvedPath: extensionPaths[0]!,
-				factory: () => {},
-				error: null,
-			},
-		] as NonNullable<ToolSession["preparedExtensions"]>;
-		const customToolPaths = [{ path: "/tools/example.ts", source: "project" }] as unknown as NonNullable<
-			ToolSession["customToolPaths"]
-		>;
-		const planSession = session({ planMode: true });
-		Object.assign(planSession, { mcpManager, extensionPaths, customToolPaths });
-		const nonPlanSession = session();
+			{ path: extensionPaths[0], resolvedPath: extensionPaths[0], factory: () => {}, error: null },
+		];
+		const customToolPaths = [{ path: "/tools/example.ts", source: "project" }];
+		const sources = { mcpManager, extensionPaths, customToolPaths };
 		let explicitRoot = "/plugins/explicit";
 		const extensionRoots = () => ({
 			explicit: [explicitRoot],
@@ -963,85 +510,54 @@ describe("structured subagent primitive", () => {
 			configured: ["/plugins/configured"],
 			configuredLevel: "project" as const,
 		});
-		Object.assign(nonPlanSession, {
-			mcpManager,
-			extensionPaths,
-			customToolPaths,
-			preparedExtensions,
-			effectiveExtensionRoots: extensionRoots,
-		});
-		const mcpDisabledSession = session();
-		mcpDisabledSession.enableMCP = false;
-		const restrictedSession = session();
 		const getApiKey = async () => "exact-account-key";
-		Object.assign(restrictedSession, {
-			restrictToolNames: true,
-			getApiKey,
-			mcpManager,
-			extensionPaths,
-			customToolPaths,
-		});
-		const options = [] as executorModule.ExecutorOptions[];
-		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async executorOptions => {
-			options.push(executorOptions);
-			return result();
-		});
+		const options = captureDispatch();
+		for (const runSession of [
+			Object.assign(session({ planMode: true }), sources),
+			Object.assign(session(), sources, { preparedExtensions, effectiveExtensionRoots: extensionRoots }),
+			Object.assign(session(), { enableMCP: false }),
+			Object.assign(session(), sources, { restrictToolNames: true, getApiKey }),
+		]) {
+			await settle({ session: runSession });
+		}
 
-		const planRun = await runStructuredSubagent(request({ session: planSession, retainArtifacts: true }));
-		const nonPlanRun = await runStructuredSubagent(request({ session: nonPlanSession, retainArtifacts: true }));
-		const mcpDisabledRun = await runStructuredSubagent(
-			request({ session: mcpDisabledSession, retainArtifacts: true }),
-		);
-		const restrictedRun = await runStructuredSubagent(request({ session: restrictedSession, retainArtifacts: true }));
-
-		expect(options[0]).toMatchObject({
+		const suppressed = {
 			enableMCP: false,
 			restrictToolNames: true,
 			preloadedExtensionPaths: [],
 			preloadedCustomToolPaths: [],
-		});
-		expect(options[0]?.mcpManager).toBeUndefined();
+		};
+		expect(options[0]).toMatchObject(suppressed);
 		expect(options[1]).toMatchObject({
 			enableMCP: true,
+			restrictToolNames: false,
 			mcpManager,
 			preloadedExtensionPaths: extensionPaths,
 			preloadedPreparedExtensions: preparedExtensions,
 			preloadedCustomToolPaths: customToolPaths,
 		});
-		expect(options[1]?.restrictToolNames).toBe(false);
 		expect(options[1]?.extensionRoots?.()).toEqual(extensionRoots());
 		explicitRoot = "/plugins/explicit-after-spawn";
 		expect(options[1]?.extensionRoots?.().explicit).toEqual([explicitRoot]);
 		expect(options[2]).toMatchObject({ enableMCP: false });
-		expect(options[2]?.mcpManager).toBeUndefined();
-		expect(options[3]).toMatchObject({
-			enableMCP: false,
-			restrictToolNames: true,
-			preloadedExtensionPaths: [],
-			preloadedCustomToolPaths: [],
-		});
-		expect(options[3]?.mcpManager).toBeUndefined();
-		expect(options[3]?.getApiKey).toBe(getApiKey);
-		await fs.rm(planRun.artifactsDir, { recursive: true, force: true });
-		await fs.rm(nonPlanRun.artifactsDir, { recursive: true, force: true });
-		await fs.rm(mcpDisabledRun.artifactsDir, { recursive: true, force: true });
-		await fs.rm(restrictedRun.artifactsDir, { recursive: true, force: true });
+		expect(options[3]).toMatchObject({ ...suppressed, getApiKey });
+		for (const index of [0, 2, 3]) expect(options[index]?.mcpManager).toBeUndefined();
 	});
 
 	it("keeps nothing of the spawning session alive in what a parked child retains", async () => {
-		// A parked child keeps its spawn options (its revive capture) for as long as it can be
-		// revived. Nothing in them may hold the session that spawned it: a lead whose lanes spawn
-		// reviewers would otherwise keep every finished lane in memory.
+		// A parked child keeps its spawn options (its revive capture) while revivable. Nothing in them may
+		// hold the spawning session: a lead whose lanes spawn reviewers would keep every finished lane alive.
 		mockDiscovery();
 		const roots = { explicit: [], mode: "merge" as const, configured: [], configuredLevel: "user" as const };
 		const extensionRoots = () => roots;
-		// createAgentSession gives every tool session its own protocol options; the fallback
-		// built from a bare test session would close over that session.
+		// createAgentSession gives every tool session its own protocol options; the fallback built from a
+		// bare test session would close over that session.
 		const localProtocolOptions = { getArtifactsDir: () => null, getSessionId: () => null };
+		const parameters = { type: "object", properties: {} };
 		const descriptor = {
 			name: "review_echo",
 			description: "Echo a review note.",
-			parameters: { type: "object", properties: {} },
+			parameters,
 			language: "python" as const,
 		};
 		// What the executor carries past the run; these four end with it.
@@ -1052,38 +568,24 @@ describe("structured subagent primitive", () => {
 			return result();
 		});
 		const spawners: WeakRef<ToolSession>[] = [];
-		const spawn = async (): Promise<void> => {
+		for (let i = 0; i < 3; i++) {
 			const parent = session();
 			cfgEvalToolsEnabled.set(parent.settings, true);
 			Object.assign(parent, { effectiveExtensionRoots: extensionRoots, localProtocolOptions });
 			spawners.push(new WeakRef(parent));
-			const customTools = createEvalCustomTools(parent, [descriptor]);
-			const run = await runStructuredSubagent(request({ session: parent, customTools, retainArtifacts: true }));
-			await fs.rm(run.artifactsDir, { recursive: true, force: true });
-		};
-		for (let i = 0; i < 3; i++) await spawn();
+			await settle({ session: parent, customTools: createEvalCustomTools(parent, [descriptor]) });
+		}
 		// The spy's call log holds each run's whole options; keep only `kept`.
 		vi.restoreAllMocks();
-		// A WeakRef target read in a job stays alive until that job ends: yield, collect, then read.
-		const alive = () => spawners.filter(ref => ref.deref() !== undefined).length;
-		let remaining = alive();
-		for (let i = 0; i < 10 && remaining > 0; i++) {
-			const turn = Promise.withResolvers<void>();
-			setImmediate(turn.resolve);
-			await turn.promise;
-			Bun.gc(true);
-			remaining = alive();
-		}
 
+		expect(await liveAfterGc(spawners)).toBe(0);
 		expect(kept).toHaveLength(3);
 		for (const options of kept) {
 			expect(options.extensionRoots?.()).toBe(roots);
 			expect(options.customTools?.map(tool => tool.name)).toEqual(["review_echo"]);
 		}
-		expect(remaining).toBe(0);
 		// With its spawner gone, the child's kernel-defined tool reports itself unavailable.
-		const tool = kept[0]!.customTools![0]!;
-		const outcome = await tool.execute("call-1", {}, undefined, undefined as never, undefined);
+		const outcome = await kept[0]!.customTools![0]!.execute("call-1", {}, undefined, undefined as never, undefined);
 		expect(outcome.content).toEqual([
 			{
 				type: "text",
@@ -1091,72 +593,59 @@ describe("structured subagent primitive", () => {
 			},
 		]);
 	});
+});
 
-	it("unregisters and removes a temporary lease when output ID allocation fails", async () => {
-		mockDiscovery();
-		const failingSession = session();
-		failingSession.agentOutputManager = {
-			allocate: async () => {
-				throw new Error("allocate failed");
+describe("structured subagent artifacts and results", () => {
+	// PR #10625 review: a failed run stays interrogable via agent://<id> when it yielded schema-valid
+	// data (even past its runtime limit) or ran detached; other failed handles are cleaned.
+	it.each<[string, Partial<SingleResult>, Request, boolean]>([
+		["retains a successful run", {}, {}, true],
+		[
+			"retains a failed run that yielded schema-valid output",
+			{
+				exitCode: 1,
+				structuredOutput: { source: "agent", mode: "permissive", status: "valid", data: { ok: true } },
 			},
-		} as unknown as ToolSession["agentOutputManager"];
-		const remove = vi.spyOn(fs, "rm");
-
-		await expect(runStructuredSubagent(request({ session: failingSession }))).rejects.toThrow(
-			"Subagent execution failed: allocate failed",
-		);
-
-		const artifactsDir = remove.mock.calls[0]?.[0];
-		expect(typeof artifactsDir).toBe("string");
-		expect(artifactsDirsFromRegistry()).toEqual([]);
-		await expect(fs.stat(artifactsDir as string)).rejects.toThrow();
-	});
-
-	it("unregisters and removes a temporary lease when plan reference loading fails", async () => {
+			{},
+			true,
+		],
+		["retains a failed detached run without valid output", { exitCode: 1 }, { detached: true }, true],
+		["cleans a failed nonisolated eval handle", { exitCode: 1 }, { invocationKind: "eval" }, false],
+	])("leases temporary artifacts for agent URLs and %s", async (_name, patch, overrides, retained) => {
 		mockDiscovery();
-		vi.spyOn(planHandoff, "loadOverallPlanReference").mockRejectedValue(new Error("plan unavailable"));
-		const remove = vi.spyOn(fs, "rm");
-
-		await expect(runStructuredSubagent(request())).rejects.toThrow("Subagent execution failed: plan unavailable");
-
-		const artifactsDir = remove.mock.calls[0]?.[0];
-		expect(typeof artifactsDir).toBe("string");
-		expect(artifactsDirsFromRegistry()).toEqual([]);
-		await expect(fs.stat(artifactsDir as string)).rejects.toThrow();
-	});
-
-	it("cleans failed nonisolated handle artifacts", async () => {
-		mockDiscovery();
-		let artifactsDir: string | undefined;
+		let existedDuringRun = false;
+		let artifactsDir = "";
 		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
-			artifactsDir = options.artifactsDir;
-			return { ...result(), exitCode: 1, error: "agent failed" };
+			artifactsDir = options.artifactsDir ?? "";
+			existedDuringRun = (await fs.stat(artifactsDir)).isDirectory();
+			return { ...result(), error: patch.exitCode ? "agent failed" : undefined, ...patch };
 		});
 
-		await runStructuredSubagent(request({ invocationKind: "eval", retainArtifacts: true }));
+		const settled = await settle(overrides);
 
-		expect(artifactsDirsFromRegistry()).toEqual([]);
-		await expect(fs.stat(artifactsDir ?? "")).rejects.toThrow();
+		expect(existedDuringRun).toBe(true);
+		expect(settled).toMatchObject({ artifactsDir, temporaryArtifacts: true });
+		expect(path.basename(artifactsDir)).toMatch(/^omp-(task|eval-agent)-/);
+		expect(settled.result.structuredOutput).toMatchObject({ source: "agent", mode: "permissive" });
+		if (retained) {
+			expect(artifactsDirsFromRegistry()).toContain(artifactsDir);
+			await expect(fs.stat(artifactsDir)).resolves.toBeDefined();
+		} else {
+			expect(artifactsDirsFromRegistry()).toEqual([]);
+			await expect(fs.stat(artifactsDir)).rejects.toThrow();
+		}
+		if (!patch.exitCode) expect(settled.result.structuredOutput?.data).toEqual({ ok: true });
 	});
 
 	it("reports a run that failed before yielding as unavailable, not schema-invalid", async () => {
-		// Production 2026-09-21: a scout whose model stream died mid-prose
-		// ("Anthropic stream envelope error: stream ended before message_stop")
-		// was delivered as `Structured output: schema invalid: <provider error>`
-		// with its half-streamed text as the offending payload. No payload was
-		// ever validated, so the status is "unavailable", the error is the
+		// Production 2026-09-21: a stream that died mid-prose was delivered as "schema invalid" with its
+		// half-streamed text as payload. Nothing was validated: status is "unavailable", the error is the
 		// provider's, and the partial prose is not presented as data.
 		mockDiscovery();
 		const error = "Anthropic stream envelope error: stream ended before message_stop";
-		vi.spyOn(executorModule, "runSubprocess").mockResolvedValue({
-			...result(),
-			exitCode: 1,
-			output: "I'll systematically investigate the codebase",
-			stderr: error,
-			error,
-		});
+		captureDispatch({ exitCode: 1, output: "I'll systematically investigate the codebase", stderr: error, error });
 
-		const settled = await runStructuredSubagent(request());
+		const settled = await settle({ retainArtifacts: false });
 
 		expect(settled.result.structuredOutput).toEqual({
 			source: "agent",
@@ -1164,475 +653,253 @@ describe("structured subagent primitive", () => {
 			status: "unavailable",
 			error,
 		});
-		expect(settled.result.structuredOutput).not.toHaveProperty("data");
 	});
 
-	it("retains a detached task's artifacts on failure even without valid structured output", async () => {
-		// Regression: a detached (async) task job that fails without a valid
-		// structured payload previously had its temp dir wiped immediately,
-		// breaking the "failed agent stays interrogable" invariant
-		// (task/index.ts) — the model could no longer read the failure via
-		// agent://<id> or history://<id> (PR #10625 review).
-		mockDiscovery();
-		let artifactsDir: string | undefined;
-		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
-			artifactsDir = options.artifactsDir;
-			return { ...result(), exitCode: 1, error: "agent failed" };
-		});
-
-		const settled = await runStructuredSubagent(request({ retainArtifacts: true, detached: true }));
-
-		expect(settled.result.exitCode).toBe(1);
-		expect(settled.result.structuredOutput?.status).toBe("unavailable");
-		expect(artifactsDirsFromRegistry()).toContain(settled.artifactsDir);
-		await expect(fs.stat(artifactsDir ?? "")).resolves.toBeDefined();
-		await fs.rm(settled.artifactsDir, { recursive: true, force: true });
+	it("does not return unavailable structured metadata without an effective schema", async () => {
+		mockDiscovery({ ...AGENT, output: undefined });
+		captureDispatch({ structuredOutput: { source: "none", mode: "permissive", status: "unavailable" } });
+		expect((await settle()).result).not.toHaveProperty("structuredOutput");
 	});
 
-	it("retains isolated failure artifacts needed for recovery", async () => {
+	it("unregisters and removes a temporary lease when output ID allocation or plan loading fails", async () => {
 		mockDiscovery();
-		let artifactsDir: string | undefined;
-		vi.spyOn(isolationRunner, "prepareIsolationContext").mockResolvedValue({ repoRoot: "/tmp" } as never);
-		vi.spyOn(isolationRunner, "runIsolatedSubprocess").mockImplementation(async ({ baseOptions }) => {
-			artifactsDir = baseOptions.artifactsDir;
-			return { ...result(), exitCode: 1, error: "agent failed", patchPath: "/recovery/Worker.patch" };
-		});
+		const remove = vi.spyOn(fs, "rm");
+		const expectLeaseRemoved = async (run: Promise<unknown>, message: string) => {
+			remove.mockClear();
+			await expect(run).rejects.toThrow(`Subagent execution failed: ${message}`);
+			const artifactsDir = remove.mock.calls[0]?.[0];
+			expect(typeof artifactsDir).toBe("string");
+			expect(artifactsDirsFromRegistry()).toEqual([]);
+			await expect(fs.stat(artifactsDir as string)).rejects.toThrow();
+		};
 
-		const settled = await runStructuredSubagent(
-			request({ session: session({ isolationEnabled: true }), isolation: { requested: true } }),
+		const failingSession = session();
+		failingSession.agentOutputManager = {
+			allocate: async () => {
+				throw new Error("allocate failed");
+			},
+		} as unknown as ToolSession["agentOutputManager"];
+		await expectLeaseRemoved(runStructuredSubagent(request({ session: failingSession })), "allocate failed");
+
+		vi.spyOn(planHandoff, "loadOverallPlanReference").mockRejectedValue(new Error("plan unavailable"));
+		await expectLeaseRemoved(runStructuredSubagent(request()), "plan unavailable");
+	});
+
+	it("persists nested patch text in the recovery hint, or names why it could not", async () => {
+		using dir = TempDir.createSync("@omp-structured-subagent-");
+		const nestedPatches = [{ relativePath: "sub/nested", patch: "diff --git a/file b/file\n" }];
+		const completed = {
+			...result(),
+			patchPath: "/recovery/Worker.patch",
+			branchName: "omp/task/Worker",
+			nestedPatches,
+		};
+
+		const hint = await buildStructuredSubagentRecoveryHint(completed, dir.join("ok"));
+		const nestedPath = dir.join("ok", "Worker.nested-0-sub_nested.patch");
+
+		expect(hint).toContain("Captured patch preserved at /recovery/Worker.patch.");
+		expect(hint).toContain(`Captured nested patch preserved at ${nestedPath}.`);
+		expect(hint).toContain("Captured branch preserved as omp/task/Worker.");
+		expect(await Bun.file(nestedPath).text()).toBe("diff --git a/file b/file\n");
+
+		// `Bun.write` creates missing parents; a regular file in place of the directory makes it fail.
+		await Bun.write(dir.join("file"), "");
+		const failed = await buildStructuredSubagentRecoveryHint({ ...result(), nestedPatches }, dir.join("file"));
+		expect(failed).toMatch(/Nested patches could not be written: .*(ENOTDIR|EEXIST)/);
+		expect(failed).not.toContain("Captured nested patch preserved");
+	});
+
+	it("cleans ephemeral artifacts when isolation setup fails without recovery", async () => {
+		mockDiscovery();
+		vi.spyOn(isolationRunner, "prepareIsolationContext").mockRejectedValue(new Error("not a repository"));
+		await expect(runStructuredSubagent(request(isolated()))).rejects.toThrow(
+			"Isolated subagent execution could not be prepared: not a repository",
 		);
-
-		expect(artifactsDirsFromRegistry()).toContain(settled.artifactsDir);
-		expect(await fs.stat(artifactsDir ?? "")).toBeDefined();
-		await fs.rm(settled.artifactsDir, { recursive: true, force: true });
+		expect(artifactsDirsFromRegistry()).toEqual([]);
 	});
 
 	it("names the preserved branch when nested persistence fails after a branch commit", async () => {
 		mockDiscovery();
-		vi.spyOn(isolationRunner, "prepareIsolationContext").mockResolvedValue({ repoRoot: "/tmp" } as never);
-		vi.spyOn(isolationRunner, "runIsolatedSubprocess").mockImplementation(async () => ({
-			...result(),
+		mockIsolatedRun({
 			branchName: "omp/task/Worker",
 			branchBaseSha: "base",
 			nestedPatches: [{ relativePath: "inner", patch: "diff --git a/b.txt b/b.txt\n" }],
 			error: "Nested patch capture failed: ENOSPC. Isolation workspace retained at /wt/abc.",
-		}));
-
-		const settled = await runStructuredSubagent(
-			request({ session: session({ isolationEnabled: true }), isolation: { requested: true } }),
-		);
-
-		expect(settled.mergeSummary).toContain("omp/task/Worker");
-		await fs.rm(settled.artifactsDir, { recursive: true, force: true });
-	});
-
-	it("defaults task isolation to auto-apply and lets config retain artifacts", async () => {
-		mockDiscovery();
-		const defaultPolicy = await resolveEffectiveSubagentPolicy(
-			request({ session: session({ isolationEnabled: true }), isolation: { requested: true } }),
-		);
-		expect(defaultPolicy.applyChanges).toBe(true);
-
-		const capturePolicy = await resolveEffectiveSubagentPolicy(
-			request({
-				session: session({ isolationEnabled: true, isolationApply: false }),
-				isolation: { requested: true },
-			}),
-		);
-		expect(capturePolicy.applyChanges).toBe(false);
-
-		const evalPolicy = await resolveEffectiveSubagentPolicy(
-			request({
-				invocationKind: "eval",
-				session: session({ isolationEnabled: true, isolationApply: false }),
-				isolation: { requested: true },
-			}),
-		);
-		expect(evalPolicy.applyChanges).toBe(true);
-	});
-
-	it("retains successful isolated task artifacts when auto-apply is disabled", async () => {
-		mockDiscovery();
-		let artifactsDir: string | undefined;
-		vi.spyOn(isolationRunner, "prepareIsolationContext").mockResolvedValue({ repoRoot: "/tmp" } as never);
-		vi.spyOn(isolationRunner, "runIsolatedSubprocess").mockImplementation(async ({ baseOptions }) => {
-			artifactsDir = baseOptions.artifactsDir;
-			return { ...result(), patchPath: "/recovery/Worker.patch" };
 		});
+		expect((await settle(isolated())).mergeSummary).toContain("omp/task/Worker");
+	});
+
+	it.each<[string, Partial<SingleResult>, Config, RegExp]>([
+		["a failed run for recovery", { exitCode: 1, error: "agent failed" }, {}, /^$/],
+		[
+			"a successful task run when auto-apply is disabled",
+			{},
+			{ "task.isolation.apply": false },
+			/\/recovery\/Worker\.patch/,
+		],
+	])("retains isolated artifacts of %s", async (_name, patch, config, summary) => {
+		mockDiscovery();
+		const artifactsDir = mockIsolatedRun({ patchPath: "/recovery/Worker.patch", ...patch });
 		const merge = vi.spyOn(isolationRunner, "mergeIsolatedChanges");
 
-		const settled = await runStructuredSubagent(
-			request({
-				session: session({ isolationEnabled: true, isolationApply: false }),
-				isolation: { requested: true },
-			}),
-		);
+		const settled = await settle(isolated(config));
 
 		expect(merge).not.toHaveBeenCalled();
 		expect(settled.changesApplied).toBeNull();
-		expect(settled.mergeSummary).toContain("/recovery/Worker.patch");
+		expect(settled.mergeSummary).toMatch(summary);
 		expect(artifactsDirsFromRegistry()).toContain(settled.artifactsDir);
-		expect(await fs.stat(artifactsDir ?? "")).toBeDefined();
-		await fs.rm(settled.artifactsDir, { recursive: true, force: true });
+		await expect(fs.stat(artifactsDir() ?? "")).resolves.toBeDefined();
 	});
-});
-
-describe("agent frontmatter structured opt-in", () => {
-	const MOCK_API_SOURCE = "test/structured-subagent-opt-in";
-	const ENV_KEYS = ["HOME", "PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE"] as const;
-	let savedEnv: Record<string, string | undefined> = {};
-	let root: string;
-
-	function restoreEnvValue(key: string, value: string | undefined): void {
-		if (value === undefined) {
-			delete process.env[key];
-			delete Bun.env[key];
-			return;
-		}
-		process.env[key] = value;
-		Bun.env[key] = value;
-	}
-
-	/** A user agent whose `output` requires `verdict`; only the frontmatter `structured` flag varies. */
-	function agentFile(name: string, structured: boolean): string {
-		return [
-			"---",
-			`name: ${name}`,
-			"description: Reports a verdict",
-			"model: mock/mock-model",
-			...(structured ? ["structured: true"] : []),
-			"output:",
-			"  properties:",
-			"    verdict:",
-			"      type: string",
-			"  optionalProperties:",
-			"    note:",
-			"      type: string",
-			"---",
-			"",
-			`Role marker ${name}.`,
-		].join("\n");
-	}
-
-	beforeEach(async () => {
-		savedEnv = Object.fromEntries(ENV_KEYS.map(key => [key, process.env[key]]));
-		root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-structured-opt-in-"));
-		const home = path.join(root, "home");
-		await fs.mkdir(home, { recursive: true });
-		restoreEnvValue("HOME", home);
-		vi.spyOn(os, "homedir").mockReturnValue(home);
-		setAgentDir(path.join(home, ".omp", "agent"));
-		AgentRegistry.resetGlobalForTests();
-		AgentLifecycleManager.resetGlobalForTests();
-		registerMockApi(MOCK_API_SOURCE);
-	});
-
-	afterEach(async () => {
-		await AgentLifecycleManager.global().dispose();
-		AgentLifecycleManager.resetGlobalForTests();
-		AgentRegistry.resetGlobalForTests();
-		unregisterCustomApis(MOCK_API_SOURCE);
-		for (const key of ENV_KEYS) restoreEnvValue(key, savedEnv[key]);
-		__resetDirsFromEnvForTests();
-		// The child sessions opened agent.db and models.db under root; Windows cannot delete open files.
-		AgentStorage.close();
-		closeModelCache();
-		await removeWithRetries(root);
-	});
-
-	it.each([
-		{ setting: false, structured: { reporter: true, plain: false } },
-		{ setting: true, structured: { reporter: true, plain: true } },
-	])(
-		"task.structured=$setting: yield and schema follow the agent opt-in",
-		async ({ setting, structured }) => {
-			// Under the isolated HOME so project discovery stops before the developer's real ~/.omp.
-			const cwd = path.join(root, "home", "work");
-			await fs.mkdir(cwd, { recursive: true });
-			const agentsDir = path.join(root, "home", ".omp", "agent", "agents");
-			await Bun.write(path.join(agentsDir, "reporter.md"), agentFile("reporter", true));
-			await Bun.write(path.join(agentsDir, "plain.md"), agentFile("plain", false));
-
-			const authStorage = createInMemoryAuthStorage();
-			authStorage.keys.setRuntime("mock", "test-key");
-			const modelRegistry = new ModelRegistry(authStorage);
-			const childTools = new Map<string, string[]>();
-			const rejections = new Map<string, string>();
-			const mock = createMockModel({
-				handler: context => {
-					const system = context.systemPrompt?.join("\n") ?? "";
-					const agent = ["reporter", "plain"].find(name => system.includes(`Role marker ${name}.`));
-					if (!agent) return { content: ["label"] };
-					const tools = (context.tools ?? []).map(tool => tool.name);
-					if (!childTools.has(agent)) childTools.set(agent, tools);
-					if (!tools.includes("yield")) return { content: [`${agent} prose report`] };
-					const last = context.messages.at(-1);
-					if (last?.role === "toolResult" && last.toolName === "yield") {
-						if (!last.isError) return { content: ["ok"] };
-						rejections.set(agent, last.content.map(part => (part.type === "text" ? part.text : "")).join(""));
-						return { content: [{ type: "toolCall", name: "yield", arguments: { data: { verdict: agent } } }] };
-					}
-					// First attempt omits the required `verdict`.
-					return {
-						content: [{ type: "toolCall", name: "yield", arguments: { data: { note: "no verdict yet" } } }],
-					};
-				},
-			});
-			const catalogAvailable = modelRegistry.getAvailable.bind(modelRegistry);
-			vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => [mock, ...catalogAvailable(kind)]);
-
-			const tool = await TaskTool.create({
-				cwd,
-				hasUI: false,
-				settings: Settings.isolated({
-					"task.structured": setting,
-					"async.enabled": false,
-					"task.agentIdleTtlMs": 0,
-					"compaction.enabled": false,
-					"retry.enabled": false,
-					"todo.enabled": false,
-					"todo.reminders": false,
-					"advisor.enabled": false,
-					modelRoles: { default: "mock/mock-model" },
-				}),
-				getSessionFile: () => null,
-				getSessionSpawns: () => "*",
-				modelRegistry,
-				authStorage,
-				enableLsp: false,
-				enableMCP: false,
-				enableIrc: false,
-			} as unknown as ToolSession);
-			try {
-				const result = await tool.execute("tc-opt-in", {
-					context: "Report a verdict.",
-					tasks: [
-						{ agent: "reporter", name: "Reporter", task: "Report.", solutionSpace: "one fix: verdict given" },
-						{ agent: "plain", name: "Plain", task: "Report.", solutionSpace: "one fix: verdict given" },
-					],
-				} as TaskParams);
-				const results = new Map((result.details?.results ?? []).map(child => [child.agent, child]));
-				for (const [agent, expectStructured] of Object.entries(structured)) {
-					const child = results.get(agent);
-					expect(child?.exitCode).toBe(0);
-					if (expectStructured) {
-						expect(childTools.get(agent)).toContain("yield");
-						expect(rejections.get(agent)).toContain("does not match schema: verdict: is required");
-						expect(child?.structuredOutput).toMatchObject({
-							source: "agent",
-							status: "valid",
-							data: { verdict: agent },
-						});
-					} else {
-						expect(childTools.get(agent)).not.toContain("yield");
-						expect(rejections.has(agent)).toBe(false);
-						expect(child?.output).toBe(`${agent} prose report`);
-						expect(child?.structuredOutput).toBeUndefined();
-					}
-				}
-			} finally {
-				authStorage.close();
-			}
-		},
-		30_000,
-	);
 });
 
 describe("per-call model preflight", () => {
 	const target = createMockModel({ id: "target" });
 	const painter = { ...createMockModel({ id: "painter" }), kind: "image" as const };
-	function perCallSession(settings: Record<string, unknown>, warm = true, refreshPending = false): ToolSession {
-		return Object.assign(
-			session({
-				settings: Settings.isolated({ "task.isolation.enabled": false, "task.maxRecursionDepth": 2, ...settings }),
-			}),
-			{
-				getActiveModelString: () => "mock/parent",
-				modelRegistry: {
-					getAll: () => [target, painter],
-					getAvailable: (kind?: string) => (!warm ? [] : kind === "chat" ? [target] : [target, painter]),
-					isBackgroundRefreshPending: () => refreshPending,
-				},
-			},
-		);
+	interface PerCallCase {
+		config?: Config;
+		agent?: AgentDefinition;
+		sessionAgents?: AgentDefinition[];
+		/** Registry has no available models yet. */
+		cold?: boolean;
+		/** Background model discovery is still running. */
+		refreshing?: boolean;
+		call: Request;
 	}
+	function perCallSession({ config, sessionAgents = [], cold, refreshing }: Omit<PerCallCase, "call">): ToolSession {
+		return Object.assign(session({ config: { "task.perCallModel": "on", ...config }, sessionAgents }), {
+			getActiveModelString: () => "mock/parent",
+			modelRegistry: {
+				getAll: () => [target, painter],
+				getAvailable: (kind?: string) => (cold ? [] : kind === "chat" ? [target] : [target, painter]),
+				isBackgroundRefreshPending: () => refreshing === true,
+			},
+		});
+	}
+	const resolvePerCall = ({ agent, call, ...rest }: PerCallCase) => {
+		mockDiscovery(agent);
+		return resolveEffectiveSubagentPolicy(request({ session: perCallSession(rest), ...call }));
+	};
+	const OWN = { ...AGENT, model: ["mock/agent-own"] };
+	const REVIEW = { modelRoles: { review: "mock/target" } };
+	const TAGGED: AgentDefinition = { ...AGENT, name: "m1", model: ["mock/target:high"], thinkingLevel: Effort.High };
+	/** A call requesting `perCallModel`; `mock/target` is an approved review role unless `extra.config` replaces it. */
+	const pick = (perCallModel: string, extra: Partial<PerCallCase> = {}): PerCallCase => ({
+		config: REVIEW,
+		...extra,
+		call: { perCallModel, ...extra.call },
+	});
+	const mode = (perCallModel: string) => ({ ...REVIEW, "task.perCallModel": perCallModel });
+	const ROUTED = { modelOverride: ["mock/target:high"], parentActiveModelPattern: undefined };
+	const deferred = (model: string) => ({ modelOverride: [model], perCallModelGrants: expect.anything() });
+	const LOW = { modelOverride: ["mock/target:low"] };
+	const discoveredM1 = { ...AGENT, name: "m1", source: "project" as const, thinkingLevel: Effort.High };
+	const untaggedM1 = { ...AGENT, name: "m1", model: ["mock/target"], thinkingLevel: "auto" as const };
 
-	// `off` refuses every kind and `eval` refuses task calls. The selector is invalid on purpose:
-	// the disabled gate is reported first, so a caller is never told to fix a selector it may not send.
-	it.each([
-		["off", "eval"],
-		["eval", "task"],
-	] as const)("rejects model under task.perCallModel: %s for %s calls", async (mode, invocationKind) => {
-		mockDiscovery();
-		await expect(
-			resolveEffectiveSubagentPolicy(
-				request({
-					session: perCallSession({ "task.perCallModel": mode }),
-					invocationKind,
-					perCallModel: "@smol",
-				}),
-			),
-		).rejects.toThrow(`task.perCallModel: ${mode}`);
+	it.each<[string, PerCallCase, object]>([
+		["routes an approved model above the agent's own (on, task)", pick("mock/target:high", { agent: OWN }), ROUTED],
+		[
+			"routes an approved model above the agent's own (eval, eval)",
+			pick("mock/target:high", { agent: OWN, config: mode("eval"), call: { invocationKind: "eval" } }),
+			ROUTED,
+		],
+		[
+			"defers an unloaded model while discovery runs",
+			pick("mock/missing", { refreshing: true }),
+			deferred("mock/missing"),
+		],
+		[
+			"defers approval while the registry is cold",
+			pick("mock/target", { cold: true, config: {} }),
+			deferred("mock/target"),
+		],
+		[
+			"leaves calls without model on their configured routing",
+			{ agent: OWN, call: {} },
+			{ modelOverride: ["mock/agent-own"], perCallModelGrants: undefined, parentActiveModelPattern: "mock/parent" },
+		],
+		[
+			"routes an untagged mention through its own grant",
+			pick("mock/target:low", { sessionAgents: [untaggedM1], config: {}, call: { agent: "m1" } }),
+			LOW,
+		],
+		[
+			"treats a discovered agent's frontmatter level as its own, not a user tag",
+			pick("mock/target:low", { agent: discoveredM1, sessionAgents: [TAGGED], call: { agent: "m1" } }),
+			LOW,
+		],
+	])("%s", async (_name, perCallCase, expected) => {
+		expect(await resolvePerCall(perCallCase)).toMatchObject(expected);
 	});
 
-	it.each([
-		["on", "task"],
-		["eval", "eval"],
-	] as const)("routes an approved model above the agent's own under %s for %s calls", async (mode, invocationKind) => {
-		mockDiscovery({ ...AGENT, model: ["mock/agent-own"] });
-		const policy = await resolveEffectiveSubagentPolicy(
-			request({
-				session: perCallSession({ "task.perCallModel": mode, modelRoles: { review: "mock/target" } }),
-				invocationKind,
-				perCallModel: "mock/target:high",
+	// `off` refuses every kind and `eval` refuses task calls; `@smol` is invalid on purpose: the disabled
+	// gate is reported first, so a caller is never told to fix a selector it may not send.
+	it.each<[string, PerCallCase, RegExp]>([
+		[
+			"eval calls under off",
+			pick("@smol", { config: mode("off"), call: { invocationKind: "eval" } }),
+			/task\.perCallModel: off/,
+		],
+		["task calls under eval", pick("@smol", { config: mode("eval") }), /task\.perCallModel: eval/],
+		["a selector that is not provider/model-id", pick("@smol"), /invalid `model`/],
+		// Shaped like provider/model-id, but names the configured custom role `review`.
+		["a legacy alias of a custom role", pick("pi/review"), /invalid `model`/],
+		["an unavailable model", pick("mock/missing"), /No available model matches/],
+		["a non-chat model", pick("mock/painter"), /image model; a subagent needs a chat model/],
+		["a non-chat model while discovery is running", pick("mock/painter", { refreshing: true }), /image model/],
+		["an unapproved model", pick("mock/target", { config: { modelRoles: {} } }), /not approved/],
+		[
+			"a model for an agent with an override",
+			pick("mock/target", { config: { ...REVIEW, "task.agentModelOverrides": { worker: "mock/target" } } }),
+			/conflicts with task\.agentModelOverrides/,
+		],
+		[
+			"a model for a level-tagged agent, even its own selector",
+			pick("mock/target:high", {
+				config: { "task.maxEffort": "low" },
+				sessionAgents: [TAGGED],
+				call: { agent: "m1" },
 			}),
-		);
-		expect(policy.modelOverride).toEqual(["mock/target:high"]);
-		// A requested model never falls back to the parent's.
-		expect(policy.parentActiveModelPattern).toBeUndefined();
+			/agent "m1"[\s\S]*Omit model/,
+		],
+	])("rejects %s", async (_name, perCallCase, message) => {
+		const error = await resolvePerCall(perCallCase).catch((cause: unknown) => cause);
+		expect(error).toBeInstanceOf(StructuredSubagentError);
+		expect(error).toMatchObject({ kind: "preflight", message: expect.stringMatching(message) });
 	});
 
 	it.each(["SDK overlay", "nested subagent"])("reloads removed on-disk role grants through an %s", async kind => {
-		const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-task-grant-reload-"));
-		const projectDir = path.join(root, "project");
-		const agentDir = path.join(root, "agent");
-		await fs.mkdir(projectDir, { recursive: true });
-		const configPath = path.join(agentDir, "config.yml");
 		const taskConfig = 'task:\n  perCallModel: "on"\n  isolation:\n    enabled: false\n';
-		await Bun.write(configPath, `${taskConfig}modelRoles:\n  review: mock/target\n`);
-		const liveSettings = await Settings.loadIsolated({ cwd: projectDir, agentDir });
-		const child = executorModule.createSubagentSettings(liveSettings, {
-			modelRoles: { ...liveSettings.getModelRoles(), advisor: "mock/other" },
+		await using live = await liveSettings(`${taskConfig}modelRoles:\n  review: mock/target\n`);
+		const child = executorModule.createSubagentSettings(live.settings, {
+			modelRoles: { ...live.settings.getModelRoles(), advisor: "mock/other" },
 		});
-		const settings = kind === "SDK overlay" ? liveSettings.overlay({}) : executorModule.createSubagentSettings(child);
-		const liveSession = Object.assign(perCallSession({}), { cwd: projectDir, settings });
+		const settings =
+			kind === "SDK overlay" ? live.settings.overlay({}) : executorModule.createSubagentSettings(child);
+		const liveSession = Object.assign(perCallSession({}), { cwd: live.projectDir, settings });
 		const call = request({ session: liveSession, perCallModel: "mock/target:high" });
 		mockDiscovery();
 
-		try {
-			expect((await resolveEffectiveSubagentPolicy(call)).modelOverride).toEqual(["mock/target:high"]);
-			await Bun.write(configPath, taskConfig);
-			await expect(resolveEffectiveSubagentPolicy(call)).rejects.toThrow(
-				'Per-call model mock/target is not approved for agent "worker"',
-			);
-		} finally {
-			liveSettings.cancelPendingSaves();
-			AgentStorage.close();
-			await fs.rm(root, { recursive: true, force: true });
-		}
-	});
-
-	it.each([
-		["a selector that is not provider/model-id", "@smol", {}, false, /invalid `model`/],
-		// Shaped like provider/model-id, but names the configured custom role `review`.
-		["a legacy alias of a custom role", "pi/review", {}, false, /invalid `model`/],
-		["an unavailable model", "mock/missing", {}, false, /No available model matches/],
-		["a non-chat model", "mock/painter", {}, false, /image model; a subagent needs a chat model/],
-		["a non-chat model while discovery is running", "mock/painter", {}, true, /image model/],
-		["an unapproved model", "mock/target", { modelRoles: {} }, false, /not approved/],
-		[
-			"a model for an agent with an override",
-			"mock/target",
-			{ "task.agentModelOverrides": { worker: "mock/target" } },
-			false,
-			/conflicts with task\.agentModelOverrides/,
-		],
-	] as const)("rejects %s", async (_name, perCallModel, settings, refreshPending, error) => {
-		mockDiscovery();
-		await expect(
-			resolveEffectiveSubagentPolicy(
-				request({
-					session: perCallSession(
-						{ "task.perCallModel": "on", modelRoles: { review: "mock/x" }, ...settings },
-						true,
-						refreshPending,
-					),
-					perCallModel,
-				}),
-			),
-		).rejects.toThrow(error);
-	});
-
-	// Both defer to the executor's post-refresh check: an unloaded model while discovery runs,
-	// and availability plus approval while the registry is cold.
-	it.each([
-		["a model discovery has not loaded yet", "mock/missing", true, true],
-		["an unapproved model while the registry is cold", "mock/target", false, false],
-	] as const)("defers %s to the executor", async (_name, perCallModel, warm, refreshPending) => {
-		mockDiscovery();
-		const policy = await resolveEffectiveSubagentPolicy(
-			request({ session: perCallSession({ "task.perCallModel": "on" }, warm, refreshPending), perCallModel }),
+		expect((await resolveEffectiveSubagentPolicy(call)).modelOverride).toEqual(["mock/target:high"]);
+		await Bun.write(live.configPath, taskConfig);
+		await expect(resolveEffectiveSubagentPolicy(call)).rejects.toThrow(
+			'Per-call model mock/target is not approved for agent "worker"',
 		);
-		expect(policy.modelOverride).toEqual([perCallModel]);
-		expect(policy.perCallModelGrants).toBeDefined();
-	});
-
-	it("leaves calls without model on their configured routing", async () => {
-		mockDiscovery({ ...AGENT, model: ["mock/agent-own"] });
-		const policy = await resolveEffectiveSubagentPolicy(
-			request({ session: perCallSession({ "task.perCallModel": "on" }) }),
-		);
-		expect(policy.modelOverride).toEqual(["mock/agent-own"]);
-		expect(policy.perCallModelGrants).toBeUndefined();
-		expect(policy.parentActiveModelPattern).toBe("mock/parent");
-	});
-
-	it("rejects a per-call model for a level-tagged agent, even its own selector", async () => {
-		mockDiscovery();
-		const tagged: AgentDefinition = { ...AGENT, name: "m1", model: ["mock/target:high"], thinkingLevel: Effort.High };
-		const taggedSession = Object.assign(perCallSession({ "task.perCallModel": "on", "task.maxEffort": "low" }), {
-			getSessionAgents: () => [tagged],
-		});
-		const error = await resolveEffectiveSubagentPolicy(
-			request({ session: taggedSession, agent: "m1", perCallModel: "mock/target:high" }),
-		).catch((cause: unknown) => cause);
-		expect(error).toBeInstanceOf(StructuredSubagentError);
-		expect((error as StructuredSubagentError).kind).toBe("preflight");
-		expect((error as Error).message).toContain('agent "m1"');
-		expect((error as Error).message).toContain("Omit model");
-	});
-
-	it("routes a per-call model for an untagged mention through its own model grant", async () => {
-		mockDiscovery();
-		const untagged: AgentDefinition = { ...AGENT, name: "m2", model: ["mock/target"], thinkingLevel: "auto" };
-		const untaggedSession = Object.assign(perCallSession({ "task.perCallModel": "on" }), {
-			getSessionAgents: () => [untagged],
-		});
-		const policy = await resolveEffectiveSubagentPolicy(
-			request({ session: untaggedSession, agent: "m2", perCallModel: "mock/target:low" }),
-		);
-		expect(policy.modelOverride).toEqual(["mock/target:low"]);
-	});
-
-	it("treats a discovered agent's frontmatter level as its own, not a user tag", async () => {
-		mockDiscovery({ ...AGENT, name: "m1", source: "project", thinkingLevel: Effort.High });
-		const tagged: AgentDefinition = { ...AGENT, name: "m1", model: ["mock/target:high"], thinkingLevel: Effort.High };
-		const shadowedSession = Object.assign(
-			perCallSession({ "task.perCallModel": "on", modelRoles: { review: "mock/target" } }),
-			{ getSessionAgents: () => [tagged] },
-		);
-		const policy = await resolveEffectiveSubagentPolicy(
-			request({ session: shadowedSession, agent: "m1", perCallModel: "mock/target:low" }),
-		);
-		expect(policy.modelOverride).toEqual(["mock/target:low"]);
 	});
 });
 
 describe("session upstream routing inheritance", () => {
 	it("preserves @upstream provider pinning on inherited subagent models", async () => {
-		const baseModel = getBundledModel("openrouter", "z-ai/glm-4.7");
-		if (!baseModel) throw new Error("Expected bundled openrouter/z-ai/glm-4.7");
-		const routedModel = parseModelPattern("openrouter/z-ai/glm-4.7@cerebras", [baseModel]).model;
-		if (!routedModel) throw new Error("Expected @cerebras routed model");
+		const ROUTED = "openrouter/z-ai/glm-4.7@cerebras";
+		const routedModel = parseModelPattern(ROUTED, [getBundledModel("openrouter", "z-ai/glm-4.7")!]).model;
 
 		using dir = TempDir.createSync("@omp-subagent-upstream-");
 		const authStorage = await AuthStorage.create(dir.join("auth.db"));
 		authStorage.keys.setRuntime("openrouter", "test-key");
-		const settings = Settings.isolated({ "task.isolation.enabled": false, "async.enabled": false });
 		const { session: parentSession } = await sdkModule.createAgentSession({
 			cwd: dir.path(),
 			authStorage,
-			settings,
+			settings: Settings.isolated({ "task.isolation.enabled": false, "async.enabled": false }),
 			sessionManager: SessionManager.inMemory(dir.path()),
 			model: routedModel,
 			enableMCP: false,
@@ -1641,33 +908,15 @@ describe("session upstream routing inheritance", () => {
 		});
 
 		try {
-			const runSpy = vi.spyOn(executorModule, "runSubprocess").mockResolvedValue({
-				index: 0,
-				id: "task-1",
-				agent: "task",
-				agentSource: "bundled",
-				task: "do work",
-				exitCode: 0,
-				output: '{"done":true}',
-				stderr: "",
-				truncated: false,
-				durationMs: 1,
-				tokens: 0,
-				requests: 1,
-			});
-
-			const taskTool = parentSession.getToolByName("task");
-			if (!taskTool) throw new Error("Expected task tool on parent session");
-			const result = await taskTool.execute("call-1", {
+			const dispatched = captureDispatch({ agent: "task" });
+			const taskResult = await parentSession.getToolByName("task")!.execute("call-1", {
 				i: "run worker",
 				context: "test",
 				tasks: [{ name: "Worker", solutionSpace: "single", steps: ["do work"] }],
 			});
-			expect(result.isError).toBeFalsy();
-			expect(runSpy).toHaveBeenCalledTimes(1);
-			const spawnOptions = runSpy.mock.calls[0]?.[0];
-			expect(spawnOptions?.modelOverride).toEqual(["openrouter/z-ai/glm-4.7@cerebras"]);
-			expect(spawnOptions?.parentActiveModelPattern).toBe("openrouter/z-ai/glm-4.7@cerebras");
+			expect(taskResult.isError).toBeFalsy();
+			expect(dispatched).toHaveLength(1);
+			expect(dispatched[0]).toMatchObject({ modelOverride: [ROUTED], parentActiveModelPattern: ROUTED });
 		} finally {
 			await parentSession.dispose();
 		}

@@ -5,6 +5,7 @@
  * (registry, lifecycle, IRC, jobs, auth, …) crosses as a remote object
  * registered through `./services`.
  */
+import type { CpuProfile } from "../debug/profiler";
 import type { SingleResult } from "../task/task-details";
 import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
@@ -62,6 +63,8 @@ export type SubagentWorkerApi = {
 	runFollowUpTurn: RpcMethod<[options: FollowUpTurnOptions], SingleResult>;
 	/** Cold-revive a parked subagent here from its transcript; main receives the session's mirror. */
 	revivePersisted: RpcMethod<[spec: PersistedReviveSpec, expected: AgentRef], AgentSessionHandle>;
+	/** CPU-profile this worker's VM for `seconds` (`omp debug profile`). */
+	debugProfile: RpcMethod<[seconds: number], CpuProfile>;
 };
 
 /** Link held by the main thread for one worker. */

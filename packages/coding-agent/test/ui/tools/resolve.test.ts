@@ -4,21 +4,10 @@ import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import "../../../src/ui/styles/tools/resolve";
 import { rejectToolPresenter, resolveToolPresenter } from "../../../src/ui/tools/resolve";
 import { ToolCall } from "../../../src/ui/transcript/tool-block";
-import { plainToolRows, type ToolScreen, toolScreenSuite } from "./screens";
+import { plainToolRows, toolScreenSuite } from "./screens";
 
-export const resolveScreen: ToolScreen = {
-	dir: "tools/resolve",
-	name: "resolve",
-	presenter: resolveToolPresenter,
-};
-export const rejectScreen: ToolScreen = {
-	dir: "tools/reject",
-	name: "reject",
-	presenter: rejectToolPresenter,
-};
-
-toolScreenSuite(resolveScreen);
-toolScreenSuite(rejectScreen);
+toolScreenSuite({ dir: "tools/resolve", name: "resolve", presenter: resolveToolPresenter });
+toolScreenSuite({ dir: "tools/reject", name: "reject", presenter: rejectToolPresenter });
 
 test("a resolution banner uses the preset's outcome glyph and source badge", () => {
 	const env = staticEnvironment(loadThemeSync("dark", { symbolPreset: "ascii" }));
