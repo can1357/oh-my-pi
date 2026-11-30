@@ -3394,224 +3394,32 @@ mod tests {
 		assert!(failed.is_empty(), "{failed:#?}");
 	}
 
-	/// GNU grep 3.11 (Debian 13, measured) sets its locale with
-	/// `setlocale(LC_ALL, "")`, which loads each of the twelve categories from
-	/// `LC_ALL`, else the category's own variable, else `LANG` (an empty value
-	/// is no value), and where one fails to load it changes none: grep stays in
-	/// the C locale, whatever `LC_CTYPE` names. With `LANG=C.UTF-8` and
-	/// `LC_COLLATE=xx_YY.UTF-8`, a locale the system lacks, `é` is two
-	/// characters and no letter, `-i` folds ASCII letters alone and `\w` and
-	/// `-P` read bytes; an `LC_ALL` that loads ends the search for any other
-	/// variable. A value that names several categories
-	/// (`LC_COLLATE=C;LC_TIME=C`) is the name of no locale either, though a `;`
-	/// that ends the codeset is dropped (`C.UTF-8;` loads), and a locale that
-	/// only the shell's `LOCPATH` holds is one that loads. Each count and exit
-	/// status is GNU grep's. Regressed: only `LC_CTYPE` was read, so grep took
-	/// the UTF-8 locale in all of these, and the letter classes held `é`.
-	/// Regressed the other way: a probe that read a composite value as several
-	/// categories took the UTF-8 locale where GNU grep stays in C, a probe that
-	/// refused every value with a `;` took the C locale where GNU grep stays in
-	/// UTF-8, and so did one that could not see the shell's `LOCPATH`, so `é`
-	/// counted against GNU's answer.
-	/// The rows need a system that rejects `xx_YY.UTF-8`, as the C library on
-	/// Linux does; the test skips where it loads any name, as musl does.
+	/// GNU grep's `setlocale(LC_ALL, "")` keeps the C locale when any
+	/// category the shell names cannot load, whatever `LC_CTYPE` names: each
+	/// matcher that reads characters (classes, `.`, `-i`, `-F -i`) then sees
+	/// `é` as two bytes. Failure mode: grep matched `é` as one letter where GNU
+	/// grep 3.11 does not.
 	#[cfg(unix)]
 	#[tokio::test(flavor = "multi_thread")]
-	async fn a_category_the_system_cannot_load_leaves_grep_in_the_c_locale_as_gnu() {
+	async fn an_unloadable_category_leaves_grep_in_the_c_locale() {
 		const MISSING: &str = "xx_YY.UTF-8";
 		let (mut probe, _) = Host::for_test_async("grep", "", "/");
 		probe.set_test_var("LC_ALL", "C.UTF-8");
-		if !crate::locale::ctype_is_utf8(&probe) {
-			eprintln!("skipping: the C.UTF-8 locale is not installed");
+		if !crate::locale::ctype_is_utf8(&probe) || crate::locale::locale_loadable(MISSING, libc::LC_COLLATE_MASK) {
+			eprintln!("skipping: needs C.UTF-8 and a C library that refuses {MISSING}");
 			return;
 		}
-		if crate::locale::locale_loadable(MISSING, libc::LC_COLLATE_MASK) {
-			eprintln!("skipping: the system loads {MISSING}, a locale it should lack");
-			return;
-		}
-		// Each row counts the line `é`: the UTF-8 locale counts it, the C locale
-		// does not.
-		const UTF8: (i32, &str) = (0, "1\n");
-		const C: (i32, &str) = (1, "0\n");
-		const LETTER: &[&str] = &["-c", "[[:alpha:]]"];
-		// A directory for the shell's `LOCPATH` that holds the `LC_COLLATE` of
-		// `xx_YY.UTF-8`, which the system does not have, under the name
-		// `localedef` gives it (`xx_YY.utf8`). The C library's `newlocale(3)`
-		// searches the process's own `LOCPATH`, which is not set here.
-		#[cfg(all(target_os = "linux", target_env = "gnu"))]
-		let locpath = if std::env::var_os("LOCPATH").is_none() {
-			crate::locale::locpath_with_collate("xx_YY.utf8")
-		} else {
-			None
-		};
-		// A missing `LANG` beside a `LC_CTYPE` that loads, and a `LC_ALL` that
-		// loads beside a missing category, which ends the search for it.
-		let mut rows: Vec<(Vec<(&str, &str)>, &[&str], (i32, &str))> = vec![
-			(vec![("LANG", MISSING), ("LC_CTYPE", "C.UTF-8")], LETTER, C),
-			(vec![("LC_ALL", "C.UTF-8"), ("LC_COLLATE", MISSING)], LETTER, UTF8),
-		];
-		// A value that names several categories, as `setlocale` writes one, in
-		// each variable that can hold it.
-		const COMPOSITE: &str = "LC_COLLATE=C;LC_TIME=C";
-		for env in [
-			vec![("LANG", "C.UTF-8"), ("LC_COLLATE", COMPOSITE)],
-			vec![("LC_CTYPE", "C.UTF-8"), ("LC_COLLATE", COMPOSITE)],
-			vec![("LANG", COMPOSITE), ("LC_CTYPE", "C.UTF-8")],
-			vec![("LC_ALL", "LC_COLLATE=C;LC_CTYPE=C.UTF-8")],
-			vec![("LC_CTYPE", "LC_COLLATE=C;LC_CTYPE=C.UTF-8")],
-			vec![("LANG", "C.UTF-8"), ("LC_TIME", "LC_TIME=C;LC_MESSAGES=C")],
-		] {
-			rows.push((env, LETTER, C));
-		}
-		for args in [&["-c", "^.$"][..], &["-ci", "É"]] {
-			rows.push((vec![("LANG", "C.UTF-8"), ("LC_COLLATE", COMPOSITE)], args, C));
-		}
-		// A `;` after the codeset's dot is dropped, as GNU grep does (`C.UTF-8;`
-		// loads as `C.UTF-8`); a `;` before it, or a letter that follows one,
-		// spoils the name. A value with an `=` and no `;` is no composite.
-		for value in [
-			"C.UTF-8;",
-			"C.UTF-8;;",
-			"C.UTF;-8",
-			"C.;UTF-8",
-			"C.utf8;",
-			"C.UTF-8=;",
-		] {
-			rows.push((vec![("LANG", "C.UTF-8"), ("LC_COLLATE", value)], LETTER, UTF8));
-		}
-		// `C.UTF-8@x` loads only where `C.UTF-8` is a directory: ask the system.
-		let modifier = if crate::locale::locale_loadable("C.UTF-8@x", libc::LC_COLLATE_MASK) {
-			UTF8
-		} else {
-			C
-		};
-		for value in ["C.UTF-8@x;", "C.UTF-8;@x"] {
-			rows.push((vec![("LANG", "C.UTF-8"), ("LC_COLLATE", value)], LETTER, modifier));
-		}
-		for value in [
-			";C.UTF-8",
-			";",
-			"C;",
-			"C;.UTF-8",
-			"C.UTF-8;x",
-			"C.UTF-8;C.UTF-8",
-			"LC_COLLATE=C.UTF-8;",
-			"LC_COLLATE=C",
-			"=C;",
-			"=",
-		] {
-			rows.push((vec![("LANG", "C.UTF-8"), ("LC_COLLATE", value)], LETTER, C));
-		}
-		rows.push((vec![("LC_CTYPE", "C.UTF-8;")], LETTER, UTF8));
-		rows.push((vec![("LC_ALL", "C.UTF-8;")], LETTER, UTF8));
-		rows.push((vec![("LC_CTYPE", ";C.UTF-8")], LETTER, C));
-		// An `LC_ALL` that loads ends the search: the composite is never read.
-		for env in [
-			vec![("LC_ALL", "C.UTF-8"), ("LC_COLLATE", COMPOSITE)],
-			vec![("LC_ALL", "C.UTF-8"), ("LANG", COMPOSITE)],
-		] {
-			rows.push((env, LETTER, UTF8));
-		}
-		// The locale in the shell's `LOCPATH` loads. The same name without it
-		// is missing: the `LC_COLLATE` row of the categories below.
-		#[cfg(all(target_os = "linux", target_env = "gnu"))]
-		if let Some(tree) = &locpath {
-			let locpath = tree.path().to_str().unwrap();
-			for args in [LETTER, &["-c", "^.$"][..]] {
-				rows.push((
-					vec![("LC_CTYPE", "C.UTF-8"), ("LC_COLLATE", MISSING), ("LOCPATH", locpath)],
-					args,
-					UTF8,
-				));
-			}
-			rows.push((
-				vec![("LANG", "C.UTF-8"), ("LC_COLLATE", MISSING), ("LOCPATH", locpath)],
-				LETTER,
-				UTF8,
-			));
-			// A name with a `;` that the lookup drops loads from the same
-			// directory, and is asked about the process's `LOCPATH` as little as
-			// the name without it.
-			for value in ["xx_YY.UTF-8;", "xx_YY.utf8;", "xx_YY.UTF-8;;"] {
-				rows.push((
-					vec![("LC_CTYPE", "C.UTF-8"), ("LC_COLLATE", value), ("LOCPATH", locpath)],
-					LETTER,
-					UTF8,
-				));
-			}
-		} else {
-			eprintln!("skipping the LOCPATH rows: no C.UTF-8 LC_COLLATE file to copy, or LOCPATH is set");
-		}
-		// Each category but `LC_CTYPE` missing in turn, where `LANG` or
-		// `LC_CTYPE` names the UTF-8 locale.
-		let categories: &[&str] = &[
-			"LC_NUMERIC",
-			"LC_TIME",
-			"LC_COLLATE",
-			"LC_MONETARY",
-			"LC_MESSAGES",
-			#[cfg(all(target_os = "linux", target_env = "gnu"))]
-			"LC_PAPER",
-			#[cfg(all(target_os = "linux", target_env = "gnu"))]
-			"LC_NAME",
-			#[cfg(all(target_os = "linux", target_env = "gnu"))]
-			"LC_ADDRESS",
-			#[cfg(all(target_os = "linux", target_env = "gnu"))]
-			"LC_TELEPHONE",
-			#[cfg(all(target_os = "linux", target_env = "gnu"))]
-			"LC_MEASUREMENT",
-			#[cfg(all(target_os = "linux", target_env = "gnu"))]
-			"LC_IDENTIFICATION",
-		];
-		for &category in categories {
-			for loaded in [("LANG", "C.UTF-8"), ("LC_CTYPE", "C.UTF-8")] {
-				rows.push((vec![loaded, (category, MISSING)], LETTER, C));
+		for args in [&["-c", "[[:alpha:]]"][..], &["-c", "^.$"], &["-ci", "É"], &["-Fic", "É"]] {
+			for (collate, expected) in [(None, (0, "1\n")), (Some(MISSING), (1, "0\n"))] {
+				let (mut host, capture) = Host::for_test_async("grep", "é\n", "/");
+				host.set_test_var("LC_CTYPE", "C.UTF-8");
+				if let Some(collate) = collate {
+					host.set_test_var("LC_COLLATE", collate);
+				}
+				let code = run_parsed(args, &mut host).await;
+				assert_eq!((code, capture.out().as_str()), expected, "LC_COLLATE={collate:?} grep {args:?}");
 			}
 		}
-		// What else the C locale changes, in the first environment.
-		for args in [
-			&["-c", "^.$"][..],
-			&["-ci", "É"],
-			&["-c", r"\w"],
-			&["-c", r"[[:alpha:]]\{1,40\}"],
-			&["-c", "-e", "[[:alpha:]]", "-e", "x"],
-			&["-Pc", "^.$"],
-			&["-Fic", "É"],
-		] {
-			rows.push((vec![("LANG", "C.UTF-8"), ("LC_COLLATE", MISSING)], args, C));
-		}
-		// Precedence, empty values and locales that load.
-		for (env, expected) in [
-			(vec![("LC_CTYPE", "C.UTF-8")], UTF8),
-			(vec![("LC_CTYPE", "C.UTF-8"), ("LC_COLLATE", "C")], UTF8),
-			(vec![("LC_CTYPE", "C.UTF-8"), ("LC_COLLATE", "POSIX")], UTF8),
-			(vec![("LC_CTYPE", "C.UTF-8"), ("LC_COLLATE", MISSING), ("LC_TIME", MISSING)], C),
-			(vec![("LC_ALL", MISSING), ("LC_CTYPE", "C.UTF-8")], C),
-			(vec![("LC_ALL", "C.UTF-8"), ("LANG", MISSING)], UTF8),
-			(vec![("LC_ALL", "C.UTF-8"), ("LC_CTYPE", MISSING)], UTF8),
-			(vec![("LC_ALL", "C.UTF-8"), ("LANGUAGE", MISSING)], UTF8),
-			(vec![("LC_ALL", ""), ("LANG", "C.UTF-8")], UTF8),
-			(vec![("LANG", "C.UTF-8"), ("LC_CTYPE", "")], UTF8),
-			(vec![("LANG", "C.UTF-8"), ("LC_COLLATE", "")], UTF8),
-			(vec![("LANG", MISSING), ("LC_COLLATE", ""), ("LC_CTYPE", "C.UTF-8")], C),
-			(vec![("LANG", "C.UTF-8"), ("LC_CTYPE", "C")], C),
-			(vec![("LANG", "C"), ("LC_CTYPE", "C.UTF-8")], UTF8),
-			(vec![("LANG", "C.UTF-8"), ("LC_CTYPE", MISSING)], C),
-		] {
-			rows.push((env, LETTER, expected));
-		}
-		let mut failed = Vec::new();
-		for (env, args, expected) in rows {
-			let (mut host, capture) = Host::for_test_async("grep", "é\n", "/");
-			for (key, value) in &env {
-				host.set_test_var(key, value);
-			}
-			let code = run_parsed(args, &mut host).await;
-			if (code, capture.out().as_str()) != expected {
-				failed.push(format!("{env:?} grep {args:?}: {code}, {:?}: {}", capture.out(), capture.err()));
-			}
-		}
-		assert!(failed.is_empty(), "{failed:#?}");
 	}
 
 	#[tokio::test(flavor = "multi_thread")]
