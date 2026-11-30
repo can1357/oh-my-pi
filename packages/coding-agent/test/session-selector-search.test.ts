@@ -111,26 +111,24 @@ describe("session picker search", () => {
 		expect(harness.filtered()).toEqual(["b"]);
 	});
 
-	it("keeps the folder on the row when a long model truncates at a narrow width", () => {
+	it("truncates a long model on its own, keeping the row's size at a narrow width", () => {
 		const sessions = [
-			makeSession("a", {
-				path: "/work/project-a/a.jsonl",
-				model: "anthropic/claude-sonnet-4-5-20261015-very-long-name",
-				cwd: "/work/project-a",
-			}),
-			makeSession("b", { path: "/work/project-b/b.jsonl", model: "openai/gpt-5.2", cwd: "/work/project-b" }),
+			makeSession("a", { model: "anthropic/claude-sonnet-4-5-20261015-extended-1955-very-long-name" }),
+			makeSession("b", { model: "openai/gpt-5.2" }),
 		];
 		const harness = makeHarness(sessions);
 
-		// A truncation from the right of the combined facts lets a long model
-		// push the folder off the row, hiding what tells same-title sessions apart.
-		const text = harness.selector.text(80);
-		// The short model leaves the folder whole; the long one truncates on its
-		// own and the folder keeps its place, truncated only by the row's own end.
-		expect(text).toContain("/work/project-b");
-		expect(text).toContain("/work/projec");
-		expect(text).toContain("…");
-		expect(text).not.toContain("claude-sonnet-4-5-20261015-very-long-name");
+		// The model joins the trailing metadata but truncates on its own, so a
+		// long one never costs the age or size their place on the row.
+		const wide = harness.selector.text(120);
+		expect(wide).toContain("openai/gpt-5.2");
+		expect(wide).toContain("anthropic/claude-sonnet-4-5-20261015-extended-1955-very-long-name");
+
+		const narrow = harness.selector.text(80);
+		expect(narrow).toContain("openai/gpt-5.2");
+		expect(narrow).toContain("100B");
+		expect(narrow).toContain("…");
+		expect(narrow).not.toContain("claude-sonnet-4-5-20261015-extended-1955-very-long-name");
 	});
 
 	it("follows the latest query when it changes mid-typing", () => {
