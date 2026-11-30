@@ -77,8 +77,8 @@ export function resolveBuildHost(platform: NodeJS.Platform, arch: string, musl: 
 	const linux = musl ? "linux-musl" : "linux";
 	const hostOs = platform === "linux" ? [linux, linux] : HOST_OS[platform];
 	if (!hostOs) throw new Error(`Unsupported platform: ${platform}`);
+	if (!Object.hasOwn(TARGET_ARCH, arch)) throw new Error(`Unsupported architecture: ${arch}`);
 	const targetArch = TARGET_ARCH[arch];
-	if (!targetArch) throw new Error(`Unsupported architecture: ${arch}`);
 	return { target: `${hostOs[0]}-${targetArch}`, asset: `${hostOs[1]}-${arch}`, windows: platform === "win32" };
 }
 

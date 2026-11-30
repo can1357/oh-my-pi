@@ -9,6 +9,7 @@ import { formatNumber, normalizePremiumRequests } from "@oh-my-pi/pi-utils";
 import type { TspTone } from "@oh-my-pi/pi-wire";
 import { shortenPath } from "../../utils/render-utils";
 import { type AiuTotals, formatAiuCredits } from "../../session/aiu-billing";
+import type { SessionSpend } from "../../session/session-entries";
 
 /** How full the context window reads. */
 export type ContextLevel = "normal" | "warning" | "purple" | "error";
@@ -68,6 +69,8 @@ export interface Billing {
 	readonly advisor?: { readonly cost: number; readonly usingSubscription: boolean };
 	/** Server-reported AI credits of the session and its tree, a separate meter from `cost`; `+` marks a lower bound. */
 	readonly aiu?: AiuTotals;
+	/** What the session held when it was forked, shown `[…]` after the spend since. */
+	readonly forkBaseline?: SessionSpend;
 }
 
 /**
@@ -86,7 +89,8 @@ export function billingSummary(billing: Billing, symbols: SymbolSet): string | u
 		!billing.usingSubscription &&
 		!premium &&
 		!billing.aiu &&
-		!billing.pricingPeriod
+		!billing.pricingPeriod &&
+		!billing.forkBaseline
 	) {
 		return undefined;
 	}
@@ -94,8 +98,8 @@ export function billingSummary(billing: Billing, symbols: SymbolSet): string | u
 	const subscription = symbols.icon("subscription");
 	const subscriptionUnit = symbols.preset === "nerd" && subscription ? `${subscription} ` : "S";
 	let shown: boolean | undefined;
-	if (billing.cost || billing.pricingPeriod || subagentCost) {
-		const unit = billing.usingSubscription ? subscriptionUnit : "$";
+	const unit = billing.usingSubscription ? subscriptionUnit : "$";
+	if (billing.cost || billing.pricingPeriod || subagentCost || billing.forkBaseline) {
 		parts.push(`${unit}${billing.cost.toFixed(billing.digits)}`);
 		shown = billing.usingSubscription;
 	} else if (billing.usingSubscription) {
@@ -106,6 +110,15 @@ export function billingSummary(billing: Billing, symbols: SymbolSet): string | u
 	if (billing.pricingPeriod) parts.push(billing.pricingPeriod === "peak" ? "↑" : "↓");
 	if (premium) parts.push(`★ ${formatNumber(premium)}`);
 	if (billing.aiu) parts.push(`${formatAiuCredits(billing.aiu, billing.digits)} cr`);
+	const before = billing.forkBaseline;
+	if (before) {
+		const held = before.own + before.subagents;
+		const inner = [
+			held ? `${unit}${held.toFixed(billing.digits)}` : "",
+			before.aiu ? `${formatAiuCredits(before.aiu, billing.digits)} cr` : "",
+		].filter(Boolean);
+		if (inner.length > 0) parts.push(`[${inner.join(" ")}]`);
+	}
 	if (advisorCost && billing.advisor) {
 		const usingSubscription = billing.advisor.usingSubscription;
 		const unit = shown === usingSubscription ? "" : usingSubscription ? subscriptionUnit : "$";

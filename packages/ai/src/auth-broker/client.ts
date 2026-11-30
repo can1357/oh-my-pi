@@ -9,6 +9,7 @@
 import { type } from "@oh-my-pi/omptype";
 import { isRecord, readSseEvents } from "@oh-my-pi/pi-utils";
 import type { AuthCredential, DisabledCredentialSummary, OAuthRefreshReason } from "../auth-storage";
+import { AuthBrokerError, AuthBrokerStreamUnsupportedError } from "../error";
 import type {
 	ClientUsageReportRequest,
 	ClientUsageReportResponse,
@@ -80,17 +81,6 @@ export interface AuthBrokerClientOptions {
 	fetchImpl?: typeof fetch;
 }
 
-export class AuthBrokerError extends Error {
-	readonly status: number | undefined;
-	readonly body: string | undefined;
-	constructor(message: string, opts: { status?: number; body?: string; cause?: unknown } = {}) {
-		super(message, { cause: opts.cause });
-		this.name = "AuthBrokerError";
-		this.status = opts.status;
-		this.body = opts.body;
-	}
-}
-
 /**
  * Whether a 404 body is the broker's own unknown-route answer
  * (`{"error":"No route: …"}`), which every broker version returns for an
@@ -105,18 +95,6 @@ export function isBrokerNoRouteBody(body: string | undefined): boolean {
 		return isRecord(parsed) && typeof parsed.error === "string" && parsed.error.startsWith("No route: ");
 	} catch {
 		return false;
-	}
-}
-
-/**
- * Thrown when a broker responds 404 to `GET /v1/snapshot/stream` — old
- * brokers that predate the SSE endpoint. Callers (`RemoteAuthCredentialStore`)
- * detect this sentinel to fall back to long-polling permanently.
- */
-export class AuthBrokerStreamUnsupportedError extends AuthBrokerError {
-	constructor(message = "Auth broker does not support /v1/snapshot/stream") {
-		super(message, { status: 404 });
-		this.name = "AuthBrokerStreamUnsupportedError";
 	}
 }
 
