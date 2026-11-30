@@ -2641,14 +2641,14 @@ export class AcpAgent implements Agent {
 			}
 			const normalizedTitle = normalizePlanTitle(resolvedTitle).title;
 			// Without elicitation.form the confirmation cannot be shown, so a retry of
-			// propose would hit the same refusal. The plan-mode prompt allows approval only
-			// through propose, so the refusal must not send the agent to ask for a mode switch.
-			// A Default switch during the plan read clears the state, so only claim
-			// that plan mode stays on when it is still on.
+			// propose would hit the same refusal. The client still presents its mode selector,
+			// and a Default switch is the path that ends plan mode here (#applyModeChange), so the
+			// refusal names it. A Default switch during the plan read clears the state, so only
+			// claim that plan mode stays on when it is still on.
 			const stillPlanning = current?.enabled ? " Plan mode stays on." : "";
 			const text =
 				this.#clientCapabilities?.elicitation?.form == null
-					? `Plan approval needs a client that can show a confirmation form, and this client cannot.${stillPlanning} Do not call propose again, and do not ask the user to approve the plan or to leave plan mode.`
+					? `Plan approval needs a client that can show a confirmation form, and this client cannot.${stillPlanning} Do not call propose again. Show the plan to the user in your reply, and ask them to switch the session to Default mode in the client to start implementation.`
 					: `Plan refinement requested. Update the plan file, then submit ${normalizedTitle} with \`propose\` again when ready.`;
 			return {
 				content: [
