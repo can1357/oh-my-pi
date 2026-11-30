@@ -16,6 +16,7 @@
 
 - Chrome panel sessions now act in the tab you sent the prompt from instead of opening a background tab, unless you ask for a new one
 - Auto-QA reports no longer carry a configured secret that the model quoted by its placeholder
+- Mnemopi first-turn auto-recall no longer holds the first prompt while the embedder is busy (for example during an embedding rebuild); after 10 seconds it recalls by keyword instead ([#21173](https://github.com/can1357/oh-my-pi/issues/21173))
 
 ## [19.4.0] - 2026-11-30
 
