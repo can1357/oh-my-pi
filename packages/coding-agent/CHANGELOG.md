@@ -2,9 +2,6 @@
 
 ## [Unreleased]
 
-### Fixed
-
-- Fixed a `wait` card freezing at its last frame when a new turn started while the wait was still running; it keeps repainting until its result lands ([#11136](https://github.com/can1357/oh-my-pi/issues/11136), [#19959](https://github.com/can1357/oh-my-pi/pull/19959) by [@JamieJ5926](https://github.com/JamieJ5926))
 ### Changed
 
 - The linux-x64 standalone binary is smaller: it embeds one native addon instead of separate AVX2 and baseline builds.
@@ -14,6 +11,7 @@
 
 - Chrome panel sessions now act in the tab you sent the prompt from instead of opening a background tab, unless you ask for a new one
 - Auto-QA reports no longer carry a configured secret that the model quoted by its placeholder
+- Fixed a `wait` card freezing at its last frame when a new turn started while the wait was still running; it keeps repainting until its result lands ([#11136](https://github.com/can1357/oh-my-pi/issues/11136), [#19959](https://github.com/can1357/oh-my-pi/pull/19959) by [@JamieJ5926](https://github.com/JamieJ5926))
 
 ## [19.4.0] - 2026-11-30
 
