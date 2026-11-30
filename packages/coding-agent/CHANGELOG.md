@@ -11,6 +11,7 @@
 
 - Chrome panel sessions now act in the tab you sent the prompt from instead of opening a background tab, unless you ask for a new one
 - Auto-QA reports no longer carry a configured secret that the model quoted by its placeholder
+- Fixed each finished or parked subagent leaving a settings-change forwarder behind in its parent's settings for the rest of the session.
 
 ## [19.4.0] - 2026-11-30
 

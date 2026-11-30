@@ -4840,9 +4840,10 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 		const sessionLocalModel = capture.perCallModel ? undefined : reopened.getSessionLocalModelChange()?.model;
 		try {
 			try {
+				const settings = restoreSubagentSettings(capture.settings);
 				const options = buildSubagentSessionOptions(
 					capture.spec,
-					restoreSubagentSettings(capture.settings),
+					settings,
 					reopened,
 					expectedAgentRef,
 					mcpFollower,
@@ -4869,6 +4870,7 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 						? agentAccountPools[capture.agentName]
 						: undefined,
 				}));
+				revived.addDisposer(() => settings.releaseOverlay());
 			} catch (error) {
 				mcpFollower?.dispose();
 				throw error;
@@ -5620,6 +5622,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					}),
 				);
 				({ session, modelFallbackMessage } = await awaitAbortable(sessionPromise));
+				// A parked or finished subagent's overlay leaves the parent's settings change fan-out.
+				session.addDisposer(() => subagentSettings.releaseOverlay());
 				// Stash the sibling family candidate once the child session exists,
 				// independent of its initial model, so a later model change (retry
 				// fallback, model switch) still finds it. Consumption is gated per
@@ -5636,8 +5640,12 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				mcpFollower?.dispose();
 				// Abort raced session startup. The session may still resolve later
 				// holding live LSP/MCP child processes — dispose it when it does so
-				// a cancelled subagent cannot leak them.
-				void sessionPromise?.then(created => created.session.dispose()).catch(() => {});
+				// a cancelled subagent cannot leak them. Then, or once creation failed,
+				// the run's settings overlay leaves the parent's change fan-out.
+				void sessionPromise
+					?.then(created => created.session.dispose())
+					.catch(() => {})
+					.finally(() => subagentSettings.releaseOverlay());
 				throw err;
 			}
 			mcpFollower?.bind(session);
