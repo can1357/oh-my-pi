@@ -1,10 +1,5 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import {
-	customMessageEntryMessage,
-	isUserRequestEntry,
-	textContent,
-	transcriptEntryMessage,
-} from "./transcript/transcript-entry";
+import { customMessageEntryMessage, isUserRequestEntry, textContent } from "./transcript/transcript-entry";
 import {
 	canReplayRemoteCompaction,
 	getAnthropicCompactionPayload,
@@ -263,7 +258,13 @@ function retainedUserTextBlocks(
 	const kept: string[] = [];
 	let remaining = maxTokens;
 	for (let i = end - 1; i >= start && remaining > 0; i--) {
-		const message = transcriptEntryMessage(path[i]);
+		const entry = path[i];
+		const message =
+			entry.type === "message"
+				? entry.message
+				: entry.type === "custom_message"
+					? customMessageEntryMessage(entry)
+					: undefined;
 		const text = message ? userWrittenText(message)?.trim() : undefined;
 		if (!text) continue;
 		const normalized = snapcompact.normalize(text);
@@ -289,9 +290,9 @@ function userWrittenText(message: AgentMessage): string | undefined {
 	if (!isUserAuthoredMessage(message)) return undefined;
 	if (message.role === "user") {
 		if (message.attribution === "agent" || message.synthetic === true) return undefined;
-	} else if (message.role === "custom" && message.excludeFromContext) {
-		return undefined;
+		return textContent(message.content, "\n");
 	}
+	if (message.role !== "custom" || message.excludeFromContext) return undefined;
 	return textContent(message.content, "\n");
 }
 
