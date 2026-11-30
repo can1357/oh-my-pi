@@ -235,6 +235,18 @@ class PeerWire {
 		void this.upstream.notify(method, params).catch(() => {});
 	}
 
+	/** Waits for `promise`, rejecting with {@link aborted} once `signal` aborts; the listener is dropped when either settles. */
+	async untilAborted<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+		const left = Promise.withResolvers<never>();
+		const onAbort = (): void => left.reject(this.aborted(signal));
+		signal?.addEventListener("abort", onAbort, { once: true });
+		try {
+			return await Promise.race([promise, left.promise]);
+		} finally {
+			signal?.removeEventListener("abort", onAbort);
+		}
+	}
+
 	/** The rejection for a caller whose `signal` aborted. */
 	aborted(signal: AbortSignal | undefined): MCPTransportError {
 		return normalizeMCPTransportError(signal?.reason ?? new Error("Aborted"), {
@@ -503,13 +515,9 @@ class ModernPeer implements McpPeer {
 			load = started;
 		}
 		load.waiters++;
-		const left = Promise.withResolvers<never>();
-		const onAbort = (): void => left.reject(this.#wire.aborted(signal));
-		signal?.addEventListener("abort", onAbort, { once: true });
 		try {
-			await Promise.race([load.done, left.promise]);
+			await this.#wire.untilAborted(load.done, signal);
 		} finally {
-			signal?.removeEventListener("abort", onAbort);
 			if (--load.waiters === 0) {
 				if (this.#toolsLoad === load) this.#toolsLoad = undefined;
 				load.controller.abort();
@@ -765,16 +773,11 @@ class LegacyPeer implements McpPeer {
 		// Acknowledged only once the server accepted every URI; until then `signal` can still call it off.
 		const holds: [string, UriHold][] = [];
 		for (const uri of uris) holds.push([uri, this.#hold(uri)]);
-		const left = Promise.withResolvers<never>();
-		const onAbort = (): void => left.reject(this.#wire.aborted(signal));
-		signal?.addEventListener("abort", onAbort, { once: true });
 		try {
-			await Promise.race([Promise.all(holds.map(([, hold]) => hold.ready)), left.promise]);
+			await this.#wire.untilAborted(Promise.all(holds.map(([, hold]) => hold.ready)), signal);
 		} catch (error) {
 			for (const [uri, hold] of holds) this.#release(uri, hold);
 			throw error;
-		} finally {
-			signal?.removeEventListener("abort", onAbort);
 		}
 
 		const ended = Promise.withResolvers<void>();

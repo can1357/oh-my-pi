@@ -2,6 +2,7 @@
 /// <reference path="./legacy-pi-virtual-modules.d.ts" />
 
 import { Database } from "bun:sqlite";
+import type { OnLoadCallback } from "bun";
 import * as fs from "node:fs";
 import { createRequire, isBuiltin } from "node:module";
 import * as path from "node:path";
@@ -1917,31 +1918,39 @@ async function resolveNodePackageFallback(
 	return resolvePackageSourceTarget(packageRoot, path.join(packageRoot, "index"));
 }
 
-async function resolveNodePackageDependency(specifier: string, importerPath: string): Promise<string | null> {
+/** The installed package a bare specifier names, as seen from `importerPath`: its root, manifest and subpath. */
+async function findNodePackage(
+	specifier: string,
+	importerPath: string,
+): Promise<{ packageRoot: string; manifest: Record<string, unknown>; subpath: string | null } | null> {
 	const parsed = splitBarePackageSpecifier(specifier);
 	if (!parsed) return null;
 	const packageRoot = await findNodePackageRoot(parsed.name, importerPath);
 	if (!packageRoot) return null;
 	const manifest = await readPackageManifest(packageRoot);
 	if (!manifest) return null;
+	return { packageRoot, manifest, subpath: parsed.subpath };
+}
+
+async function resolveNodePackageDependency(specifier: string, importerPath: string): Promise<string | null> {
+	const found = await findNodePackage(specifier, importerPath);
+	if (!found) return null;
+	const { packageRoot, manifest, subpath } = found;
 	return Object.hasOwn(manifest, "exports")
-		? resolveNodePackageExport(packageRoot, parsed.subpath, manifest)
-		: resolveNodePackageFallback(packageRoot, parsed.subpath, manifest);
+		? resolveNodePackageExport(packageRoot, subpath, manifest)
+		: resolveNodePackageFallback(packageRoot, subpath, manifest);
 }
 
 async function resolveNodePackageRequire(specifier: string, importerPath: string): Promise<string | null> {
-	const parsed = splitBarePackageSpecifier(specifier);
-	if (!parsed) return null;
-	const packageRoot = await findNodePackageRoot(parsed.name, importerPath);
-	if (!packageRoot) return null;
-	const manifest = await readPackageManifest(packageRoot);
-	if (!manifest) return null;
+	const found = await findNodePackage(specifier, importerPath);
+	if (!found) return null;
+	const { packageRoot, manifest, subpath } = found;
 
 	if (Object.hasOwn(manifest, "exports")) {
-		return resolveNodePackageExport(packageRoot, parsed.subpath, manifest, SUPPORTED_PACKAGE_REQUIRE_CONDITIONS);
+		return resolveNodePackageExport(packageRoot, subpath, manifest, SUPPORTED_PACKAGE_REQUIRE_CONDITIONS);
 	}
-	if (parsed.subpath) {
-		return resolvePackageSourceTarget(packageRoot, path.join(packageRoot, parsed.subpath));
+	if (subpath) {
+		return resolvePackageSourceTarget(packageRoot, path.join(packageRoot, subpath));
 	}
 	const main = manifest.main;
 	return typeof main === "string"
@@ -2499,65 +2508,15 @@ async function collectExtensionModules(
 				let requiresSynchronousSourceHook = false;
 				let synchronousSourceUpgraded = false;
 				const isRequired = reference.kind === "require";
+				// A relative or `#` package-import target in the extension's own sources.
+				let localCandidate: string | null = null;
 				if (specifier.startsWith(".")) {
 					const candidate = isRequired
 						? await sources.resolveRelativeRequire(specifier, file)
 						: sources.resolveRelativeImport(specifier, dir);
-					if (candidate && hasSourceModuleExtension(candidate)) {
-						const inheritedTargetKind = isRequired
-							? sourceIsCommonJs
-								? "commonjs"
-								: undefined
-							: sourceIsCommonJs
-								? "commonjs"
-								: esmBranch
-									? "esm"
-									: undefined;
-						const targetIsCommonJs = await isCommonJsModulePath(
-							sources,
-							candidate,
-							undefined,
-							inheritedTargetKind,
-						);
-						const isCommonJsDescendant = isRequired && sourceIsCommonJs && targetIsCommonJs;
-						requiresNativeAddonRewrite =
-							isRequired && !isCommonJsDescendant && (await moduleRequiresNativeAddon(sources, candidate));
-						if (!isRequired || isCommonJsDescendant || requiresNativeAddonRewrite || !targetIsCommonJs) {
-							// The manual require resolver already returns the realpath.
-							resolved = isRequired ? candidate : await realpathOrSelf(candidate);
-							resolvedModuleKind = targetIsCommonJs ? "commonjs" : "esm";
-							resolvedEsmBranch = !targetIsCommonJs && esmBranch;
-							requiresSynchronousSourceHook = isRequired && !targetIsCommonJs;
-						}
-					}
+					if (candidate && hasSourceModuleExtension(candidate)) localCandidate = candidate;
 				} else if (specifier.startsWith("#")) {
-					const candidate = packageImportPath(specifier, await resolvePackageImportSpecifier(specifier, file));
-					if (candidate) {
-						const inheritedTargetKind = isRequired
-							? sourceIsCommonJs
-								? "commonjs"
-								: undefined
-							: sourceIsCommonJs
-								? "commonjs"
-								: esmBranch
-									? "esm"
-									: undefined;
-						const targetIsCommonJs = await isCommonJsModulePath(
-							sources,
-							candidate,
-							undefined,
-							inheritedTargetKind,
-						);
-						const isCommonJsDescendant = isRequired && sourceIsCommonJs && targetIsCommonJs;
-						requiresNativeAddonRewrite =
-							isRequired && !isCommonJsDescendant && (await moduleRequiresNativeAddon(sources, candidate));
-						if (!isRequired || isCommonJsDescendant || requiresNativeAddonRewrite || !targetIsCommonJs) {
-							resolved = candidate;
-							resolvedModuleKind = targetIsCommonJs ? "commonjs" : "esm";
-							resolvedEsmBranch = !targetIsCommonJs && esmBranch;
-							requiresSynchronousSourceHook = isRequired && !targetIsCommonJs;
-						}
-					}
+					localCandidate = packageImportPath(specifier, await resolvePackageImportSpecifier(specifier, file));
 				} else if (
 					isBareExtensionDependencySpecifier(specifier) &&
 					!remapLegacyPiSpecifier(specifier) &&
@@ -2599,6 +2558,34 @@ async function collectExtensionModules(
 						resolvedEsmBranch = selectedEsmBranch && !isCommonJsEntry;
 					}
 					nextCacheBustResolvedImports = false;
+				}
+				if (localCandidate) {
+					const inheritedTargetKind = isRequired
+						? sourceIsCommonJs
+							? "commonjs"
+							: undefined
+						: sourceIsCommonJs
+							? "commonjs"
+							: esmBranch
+								? "esm"
+								: undefined;
+					const targetIsCommonJs = await isCommonJsModulePath(
+						sources,
+						localCandidate,
+						undefined,
+						inheritedTargetKind,
+					);
+					const isCommonJsDescendant = isRequired && sourceIsCommonJs && targetIsCommonJs;
+					requiresNativeAddonRewrite =
+						isRequired && !isCommonJsDescendant && (await moduleRequiresNativeAddon(sources, localCandidate));
+					if (!isRequired || isCommonJsDescendant || requiresNativeAddonRewrite || !targetIsCommonJs) {
+						// The manual require resolver already returns the realpath; package-import targets are final.
+						resolved =
+							isRequired || !specifier.startsWith(".") ? localCandidate : await realpathOrSelf(localCandidate);
+						resolvedModuleKind = targetIsCommonJs ? "commonjs" : "esm";
+						resolvedEsmBranch = !targetIsCommonJs && esmBranch;
+						requiresSynchronousSourceHook = isRequired && !targetIsCommonJs;
+					}
 				}
 				if (
 					resolved &&
@@ -2717,6 +2704,27 @@ async function prepareGraphCommonJsModule(modulePath: string, source: string): P
 }
 
 /**
+ * Registers a process-global `onLoad` hook for exactly `paths` (with or without
+ * a `?mtime=` cache-bust query), named uniquely per entry, hook kind and path set.
+ */
+function registerGraphLoadHook(
+	entryRealPath: string,
+	kind: string,
+	paths: readonly string[],
+	onLoad: OnLoadCallback,
+): void {
+	const alternation = paths.map(value => RegExp.escape(value)).join("|");
+	const filter = new RegExp(`^(?:${alternation})(?:\\?mtime=\\d+)?$`);
+	const hookId = Bun.hash(`${entryRealPath}\0${kind}\0${paths.join("\0")}`).toString(36);
+	Bun.plugin({
+		name: `omp:legacy-pi-ext:${hookId}`,
+		setup(build) {
+			build.onLoad({ filter, namespace: "file" }, onLoad);
+		},
+	});
+}
+
+/**
  * Install exact-path load hooks for the current extension graph. ESM/TS source
  * retains the async rewrite path. Graph-owned CommonJS modules use Bun's
  * synchronous object loader backed by the shared evaluator; native-addon
@@ -2740,99 +2748,66 @@ function installExtensionGraphHook(
 	}
 
 	if (asyncModules.size > 0) {
-		const alternation = [...asyncModules.keys()].map(value => RegExp.escape(value)).join("|");
-		const filter = new RegExp(`^(?:${alternation})(?:\\?mtime=\\d+)?$`);
-		const hookId = Bun.hash(`${entryRealPath}\0async\0${[...asyncModules.keys()].join("\0")}`).toString(36);
-		Bun.plugin({
-			name: `omp:legacy-pi-ext:${hookId}`,
-			setup(build) {
-				build.onLoad({ filter, namespace: "file" }, args => {
-					const queryIndex = args.path.indexOf("?mtime=");
-					const sourcePath = queryIndex >= 0 ? args.path.slice(0, queryIndex) : args.path;
-					const mtimeTag = queryIndex >= 0 ? args.path.slice(queryIndex + "?mtime=".length) : null;
-					// A later reload can upgrade this module to synchronous loading (a
-					// new `require()` edge reaches it) without re-registering hooks:
-					// this filter keeps matching and `require()` rejects async onLoad
-					// results, so serve the pre-rewritten synchronous source inline.
-					// `ensureExtensionGraphHook` refreshes it on every (re)load.
-					const synchronousSource = synchronousModuleSources.get(sourcePath);
-					if (synchronousSource !== undefined) {
-						return { contents: synchronousSource, loader: getLoader(sourcePath) };
-					}
-					const cached = asyncModules.get(sourcePath);
-					const sources = cached === undefined ? undefined : initialSources;
-					const resolvedImportMtimeTag = cacheBustResolvedImportModules.has(sourcePath) ? mtimeTag : null;
-					return (async () => {
-						let raw: string;
-						if (cached !== undefined) {
-							// consume-once: preserves ?mtime edit-pickup for re-imports
-							asyncModules.delete(sourcePath);
-							raw = cached;
-						} else {
-							raw = await Bun.file(sourcePath).text();
-						}
-						return {
-							contents: await rewriteLegacyExtensionSource(
-								raw,
-								sourcePath,
-								mtimeTag,
-								resolvedImportMtimeTag,
-								sources,
-							),
-							loader: getLoader(sourcePath),
-						};
-					})();
-				});
-			},
+		registerGraphLoadHook(entryRealPath, "async", [...asyncModules.keys()], args => {
+			const queryIndex = args.path.indexOf("?mtime=");
+			const sourcePath = queryIndex >= 0 ? args.path.slice(0, queryIndex) : args.path;
+			const mtimeTag = queryIndex >= 0 ? args.path.slice(queryIndex + "?mtime=".length) : null;
+			// A later reload can upgrade this module to synchronous loading (a
+			// new `require()` edge reaches it) without re-registering hooks:
+			// this filter keeps matching and `require()` rejects async onLoad
+			// results, so serve the pre-rewritten synchronous source inline.
+			// `ensureExtensionGraphHook` refreshes it on every (re)load.
+			const synchronousSource = synchronousModuleSources.get(sourcePath);
+			if (synchronousSource !== undefined) {
+				return { contents: synchronousSource, loader: getLoader(sourcePath) };
+			}
+			const cached = asyncModules.get(sourcePath);
+			const sources = cached === undefined ? undefined : initialSources;
+			const resolvedImportMtimeTag = cacheBustResolvedImportModules.has(sourcePath) ? mtimeTag : null;
+			return (async () => {
+				let raw: string;
+				if (cached !== undefined) {
+					// consume-once: preserves ?mtime edit-pickup for re-imports
+					asyncModules.delete(sourcePath);
+					raw = cached;
+				} else {
+					raw = await Bun.file(sourcePath).text();
+				}
+				return {
+					contents: await rewriteLegacyExtensionSource(raw, sourcePath, mtimeTag, resolvedImportMtimeTag, sources),
+					loader: getLoader(sourcePath),
+				};
+			})();
 		});
 	}
 
 	if (commonJsPaths.size > 0) {
-		const alternation = [...commonJsPaths].map(value => RegExp.escape(value)).join("|");
-		const filter = new RegExp(`^(?:${alternation})(?:\\?mtime=\\d+)?$`);
-		const hookId = Bun.hash(`${entryRealPath}\0commonjs\0${[...commonJsPaths].join("\0")}`).toString(36);
-		Bun.plugin({
-			name: `omp:legacy-pi-ext:${hookId}`,
-			setup(build) {
-				build.onLoad({ filter, namespace: "file" }, args => {
-					const queryIndex = args.path.indexOf("?mtime=");
-					const sourcePath = queryIndex >= 0 ? args.path.slice(0, queryIndex) : args.path;
-					const moduleExports = evaluateGraphCommonJs(sourcePath);
-					const moduleNamespace: Record<string, unknown> = Object.create(null);
-					moduleNamespace.default = moduleExports;
-					if (
-						(typeof moduleExports === "object" && moduleExports !== null) ||
-						typeof moduleExports === "function"
-					) {
-						for (const key of Object.getOwnPropertyNames(moduleExports)) {
-							if (key !== "default") {
-								moduleNamespace[key] = Reflect.get(moduleExports, key);
-							}
-						}
+		registerGraphLoadHook(entryRealPath, "commonjs", [...commonJsPaths], args => {
+			const queryIndex = args.path.indexOf("?mtime=");
+			const sourcePath = queryIndex >= 0 ? args.path.slice(0, queryIndex) : args.path;
+			const moduleExports = evaluateGraphCommonJs(sourcePath);
+			const moduleNamespace: Record<string, unknown> = Object.create(null);
+			moduleNamespace.default = moduleExports;
+			if ((typeof moduleExports === "object" && moduleExports !== null) || typeof moduleExports === "function") {
+				for (const key of Object.getOwnPropertyNames(moduleExports)) {
+					if (key !== "default") {
+						moduleNamespace[key] = Reflect.get(moduleExports, key);
 					}
-					return { exports: moduleNamespace, loader: "object" };
-				});
-			},
+				}
+			}
+			return { exports: moduleNamespace, loader: "object" };
 		});
 	}
 
 	if (synchronousSourcePaths.size > 0) {
-		const alternation = [...synchronousSourcePaths].map(value => RegExp.escape(value)).join("|");
-		const filter = new RegExp(`^(?:${alternation})(?:\\?mtime=\\d+)?$`);
-		const hookId = Bun.hash(`${entryRealPath}\0sync-source\0${[...synchronousSourcePaths].join("\0")}`).toString(36);
-		Bun.plugin({
-			name: `omp:legacy-pi-ext:${hookId}`,
-			setup(build) {
-				build.onLoad({ filter, namespace: "file" }, args => {
-					const queryIndex = args.path.indexOf("?mtime=");
-					const sourcePath = queryIndex >= 0 ? args.path.slice(0, queryIndex) : args.path;
-					const source = synchronousModuleSources.get(sourcePath);
-					if (source === undefined) {
-						throw new Error(`Missing pre-rewritten synchronous extension source: ${sourcePath}`);
-					}
-					return { contents: source, loader: getLoader(sourcePath) };
-				});
-			},
+		registerGraphLoadHook(entryRealPath, "sync-source", [...synchronousSourcePaths], args => {
+			const queryIndex = args.path.indexOf("?mtime=");
+			const sourcePath = queryIndex >= 0 ? args.path.slice(0, queryIndex) : args.path;
+			const source = synchronousModuleSources.get(sourcePath);
+			if (source === undefined) {
+				throw new Error(`Missing pre-rewritten synchronous extension source: ${sourcePath}`);
+			}
+			return { contents: source, loader: getLoader(sourcePath) };
 		});
 	}
 	return () => {

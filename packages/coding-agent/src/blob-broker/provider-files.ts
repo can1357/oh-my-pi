@@ -1,4 +1,4 @@
-import type { Context, ImageContent, Model } from "@oh-my-pi/pi-ai";
+import { type Context, type ImageContent, type Model, messageImageBlocks } from "@oh-my-pi/pi-ai/types";
 import { logger } from "@oh-my-pi/pi-utils";
 import { contextHasImages, decorateContextProviderFiles } from "./context-images";
 import {
@@ -24,22 +24,6 @@ const DEFAULT_CLIENT_FACTORIES: readonly ProviderFileClientFactory[] = [
 	createAnthropicFileClient,
 	createOpenAIFileClient,
 ];
-
-function imageBlocks(context: Context): ImageContent[] {
-	const blocks: ImageContent[] = [];
-	for (const message of context.messages) {
-		if (
-			(message.role !== "user" && message.role !== "developer" && message.role !== "toolResult") ||
-			!Array.isArray(message.content)
-		) {
-			continue;
-		}
-		for (const block of message.content) {
-			if (block.type === "image") blocks.push(block);
-		}
-	}
-	return blocks;
-}
 
 function decodeImage(block: ImageContent): Uint8Array | undefined {
 	if (block.data.length === 0) return undefined;
@@ -98,7 +82,7 @@ export class ProviderFileManager {
 
 	async decorateContext(context: Context, model: Model): Promise<Context> {
 		if (!model.input.includes("image") || !contextHasImages(context)) return context;
-		const images = imageBlocks(context);
+		const images = Array.from(messageImageBlocks(context.messages));
 		if (!images.some(block => !block.url && block.data.length > 0)) return context;
 
 		let credential: string | undefined;
@@ -170,7 +154,9 @@ export class ProviderFileManager {
 
 	/** Remove cached handles carried by a provider-rejected request. */
 	async invalidateContext(context: Context, model: Model): Promise<void> {
-		const blocks = imageBlocks(context).filter(block => block.providerFile !== undefined && block.data.length > 0);
+		const blocks = Array.from(messageImageBlocks(context.messages)).filter(
+			block => block.providerFile !== undefined && block.data.length > 0,
+		);
 		if (blocks.length === 0) return;
 		let credential: string | undefined;
 		try {
