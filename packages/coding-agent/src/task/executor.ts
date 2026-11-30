@@ -674,6 +674,13 @@ export interface ExecutorOptions {
 	parentAgentId?: string;
 	/** Runtime identity of the spawning session; names alone can collide across roots. */
 	parentSessionKey?: string;
+	/**
+	 * Id of the main session whose subagent tree this spawn joins: the spawning session's own when it is the main
+	 * one, else the root it was spawned under. Recorded on the agent's registry record (`history.rootSessionId`), where
+	 * the subagent tree's cost finds it, and handed to its session for its own spawns. Absent: nothing is recorded,
+	 * and the agent's transcript places it.
+	 */
+	rootSessionId?: string;
 	/** Same-type siblings share a cache route without sharing conversation state. */
 	parentPromptCacheKey?: string;
 	/**
@@ -5462,6 +5469,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					asyncJobManager: options.asyncJobManager,
 					parentAgentId: options.parentAgentId,
 					parentSessionKey: options.parentSessionKey,
+					// The child's own spawns join the same main session's tree; a warm revive builds from this spec too.
+					rootSessionId: options.rootSessionId,
 					agentId: id,
 					agentDisplayName: agent.name,
 					agentName: agent.name,
@@ -5589,6 +5598,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			// so adopted keep-alive lifecycle cannot get stuck during prompt unwind.
 			const registry = AgentRegistry.global();
 			registry.syncSessionStatus(id, session);
+			if (options.rootSessionId !== undefined) registry.setHistory(id, { rootSessionId: options.rootSessionId });
 			// Messages parked while this agent waited for a spawn slot or was starting.
 			const bus = IrcBus.existing();
 			for (let parked = bus?.take(id); parked; parked = bus?.take(id)) await session.deliverIrcMessage(parked);

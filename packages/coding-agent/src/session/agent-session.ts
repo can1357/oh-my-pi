@@ -16121,14 +16121,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Spend (dollars and AI credits) of this session's subagent tree, descendants included and its own
 	 * advisors excluded: the one sum the status line, `/session`, ACP and RPC report. Reads the registry
 	 * only; a host that needs subagents persisted by an earlier process awaits
-	 * {@link hydratePersistedSubagents} first. File-less subagents count while the observers attached by
-	 * {@link attachSubagentObservers} track them.
+	 * {@link hydratePersistedSubagents} first. A main session finds its subagents by the session id their
+	 * records name, file or none; a subagent session, its own by their transcripts. Unnamed file-less
+	 * subagents count while the observers attached by {@link attachSubagentObservers} track them.
 	 */
 	getSubagentTreeSpend(): AgentTreeSpend {
+		const tools = this.#evalToolSession;
+		const isMain = (tools?.taskDepth ?? 0) === 0 && tools?.getRootSessionId?.() === undefined;
 		return sumSubagentTreeCost({
 			refs: AgentRegistry.global().list(),
 			observers: this.#subagentObservers,
 			rootSessionFile: this.sessionFile,
+			rootSessionId: isMain ? this.sessionManager.getSessionId() : undefined,
 			sessionCosts: this.#subagentSpend,
 		});
 	}
