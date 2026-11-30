@@ -4,6 +4,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { FrontmatterError, isRecord, logger } from "@oh-my-pi/pi-utils";
 import packageJson from "../../package.json" with { type: "json" };
+import { parsePositiveInteger } from "../discovery/helpers";
 import { parseConfiguredThinkingLevel } from "../thinking/levels";
 import { replaceFileAtomically } from "../utils/atomic-file";
 import { parseAgent } from "./agents";
@@ -73,6 +74,7 @@ function isCachedAgent(entry: unknown, filePath: string): entry is CachedAgent {
 		(agent.blocking === undefined || typeof agent.blocking === "boolean") &&
 		(agent.structured === undefined || typeof agent.structured === "boolean") &&
 		(agent.readSummarize === undefined || typeof agent.readSummarize === "boolean") &&
+		parsePositiveInteger(agent.steps) === agent.steps &&
 		(agent.prewalk === undefined || typeof agent.prewalk === "boolean" || typeof agent.prewalk === "string") &&
 		(agent.advisor === undefined || typeof agent.advisor === "boolean" || typeof agent.advisor === "string")
 	);

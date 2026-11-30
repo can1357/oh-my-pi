@@ -4,14 +4,9 @@ import * as path from "node:path";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { GlToolDetails } from "./details/gitlab";
 import { ToolError } from "./tool-errors";
-import { logger } from "@oh-my-pi/pi-utils";
+import { logger, parsePositiveDecimalInt } from "@oh-my-pi/pi-utils";
 import { gitlab } from "../utils/gitlab";
-import {
-	appendArtifactReference,
-	normalizeOptionalString,
-	parsePositiveDecimalInt,
-	requireCurrentGitBranch,
-} from "./gh-common";
+import { appendArtifactReference, normalizeOptionalString, requireCurrentGitBranch } from "./gh-common";
 import {
 	assertGitlabHostTrustedForEnvToken,
 	GITLAB_HOST_PATTERN,

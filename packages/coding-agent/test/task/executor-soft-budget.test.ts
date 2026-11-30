@@ -245,6 +245,31 @@ describe("runSubprocess soft request budget", () => {
 		expectAdoptedIdle(id, fake);
 	});
 
+	it("an agent's steps sets its own budget below the global one", async () => {
+		const id = "StepsScout";
+		const fake = scoutSession((handle, index) => {
+			if (index === 1) {
+				for (let i = 1; i <= 3; i++) handle.say(assistantText(`exploring ${i}`, i === 3 ? "aborted" : "stop"));
+				return;
+			}
+			handle.say(yieldCall("tool-forced-yield", { data: { report: "partial findings" } }));
+			handle.emit(yieldEnd({ report: "partial findings" }, { id: "tool-forced-yield" }));
+		});
+
+		const result = await runScout(id, fake, {
+			agent: { ...scoutAgent, steps: 2 },
+			settings: Settings.isolated({ "task.softRequestBudget": 200 }),
+			outputSchema: {},
+		});
+
+		expect(fake.sentUserMessages).toContainEqual({
+			content: buildBudgetNotice(2, 2),
+			options: { deliverAs: "steer", attribution: "agent" },
+		});
+		expect(fake.prompts[1]?.options).toMatchObject({ synthetic: true, toolChoice: { type: "tool", name: "yield" } });
+		expect(JSON.parse(result.output)).toEqual({ report: "partial findings" });
+	});
+
 	it("a budget hard-abort keeps the kept-alive agent adopted and messageable via irc", async () => {
 		const id = "StubbornScout";
 		const eventBus = new EventBus();
@@ -516,6 +541,22 @@ describe("resolveSoftRequestBudget", () => {
 		"%s with budget %p and entries %j resolves to %p",
 		(agent, configured, agentBudgets, expected) => {
 			expect(resolveSoftRequestBudget(agent, configured, agentBudgets)).toBe(expected);
+		},
+	);
+});
+
+describe("resolveSoftRequestBudget with agent steps", () => {
+	it.each([
+		// [agent, configured budget, per-agent entries, steps, resolved]
+		["task", 200, undefined, 8, 8], // steps tightens the configured budget
+		["scout", 200, undefined, 150, 100], // steps never raises a bundled ceiling
+		["scout", 0, undefined, 8, 0], // a disabled global guard stays disabled
+		["scout", 200, { scout: 150 }, 8, 150], // an agent entry replaces steps
+		["task", 200, undefined, Number.NaN, 200], // an unusable steps value counts as unset
+	] as Array<[string, number, Record<string, number> | undefined, number, number]>)(
+		"%s with budget %p, entries %j and steps %p resolves to %p",
+		(agent, configured, agentBudgets, steps, expected) => {
+			expect(resolveSoftRequestBudget(agent, configured, agentBudgets, steps)).toBe(expected);
 		},
 	);
 });

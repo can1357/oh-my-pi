@@ -22,6 +22,7 @@
  * - `pr://owner/repo/123/diff/2?at=<fetchedAt>` — that cached diff generation,
  *   not whatever the live row is after a background refresh.
  */
+import { parsePositiveDecimalInt } from "@oh-my-pi/pi-utils";
 import issueDoc from "../prompts/internal-urls/issue.md" with { type: "text" };
 import issueReferenceDoc from "../prompts/internal-urls/issue-reference.md" with { type: "text" };
 import {
@@ -31,7 +32,6 @@ import {
 	getOrFetchPrDiff,
 	getPinnedPrDiff,
 	githubIssueJsonWithStateReasonFallback,
-	parsePositiveDecimalInt,
 	resolveDefaultRepoMemoized,
 } from "../tools/gh";
 import { type CacheStatus, formatFreshnessNote } from "../tools/github-cache";

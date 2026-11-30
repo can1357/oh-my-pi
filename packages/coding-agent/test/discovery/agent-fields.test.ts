@@ -50,6 +50,11 @@ describe("parseAgentFields", () => {
 		["advisor", { advisor: "@smol:high" }, "@smol:high"],
 		["advisor", { advisor: "  " }, undefined],
 		["advisor", {}, undefined],
+		["steps", { steps: 8 }, 8],
+		["steps", { steps: " 12 " }, 12], // YAML scalars may arrive as strings
+		["steps", { steps: 0 }, undefined], // not positive
+		["steps", { steps: "many" }, undefined], // not digits
+		["steps", { steps: true }, undefined], // not a number
 	])("%s from %j → %j", (key, fields, expected) => {
 		const parsed = parse(fields);
 		if (!parsed) throw new Error("agent fields did not parse");

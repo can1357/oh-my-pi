@@ -1,6 +1,6 @@
 import { scheduler } from "node:timers/promises";
 import type { AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
-import { logger } from "@oh-my-pi/pi-utils";
+import { logger, parsePositiveDecimalInt } from "@oh-my-pi/pi-utils";
 import { mapWithConcurrencyLimit } from "../task/parallel";
 import { gitlab } from "../utils/gitlab";
 import type {
@@ -9,13 +9,7 @@ import type {
 	GlPipelineWatchViewDetails,
 	GlToolDetails,
 } from "./details/gitlab";
-import {
-	normalizeOptionalString,
-	parsePositiveDecimalInt,
-	requireCurrentGitBranch,
-	requireNonEmpty,
-	saveArtifactText,
-} from "./gh-common";
+import { normalizeOptionalString, requireCurrentGitBranch, requireNonEmpty, saveArtifactText } from "./gh-common";
 import { formatShortSha, pushLine } from "./gh-format";
 import {
 	isRateLimitedGhError,

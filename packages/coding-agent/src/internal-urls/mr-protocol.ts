@@ -7,9 +7,9 @@
  * - `mr://<iid>` / `mr://<host>/<group…>/<project>/<iid>` — cached MR overview (`?comments=0&unresolved=1`).
  * - `mr://<iid>/diff[/all|/<i>]` / `mr://<host>/<group…>/<project>/<iid>/diff[/all|/<i>]` — changed files & diffs.
  */
+import { parsePositiveDecimalInt } from "@oh-my-pi/pi-utils";
 import mrReferenceDoc from "../prompts/internal-urls/mr-reference.md" with { type: "text" };
 import mrDoc from "../prompts/internal-urls/mr.md" with { type: "text" };
-import { parsePositiveDecimalInt } from "../tools/gh";
 import {
 	encodeProjectPath,
 	formatGlLabels,

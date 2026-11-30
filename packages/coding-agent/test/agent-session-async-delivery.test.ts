@@ -416,7 +416,7 @@ describe("AgentSession owner-routed async delivery", () => {
 				outputPath: "/tmp/Reviewer.md",
 				outputMeta: { lineCount: 1, charCount: output.length },
 			},
-			{ totalDurationMs: 1000 },
+			{ totalDurationMs: 1000, canResume: false },
 		);
 		manager.register("task", "review", async () => envelope, { id: "Reviewer", ownerId: "Lead" });
 		await settleOwnedJobs(manager);

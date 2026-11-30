@@ -153,9 +153,13 @@ async function restoreSubagents(session: AgentSession, options: RestoreOptions):
 					subagentEventBus: options.subagentEventBus,
 					artifactsDir: path.dirname(sessionFileOfRef),
 					maxRuntimeMs: cfgTaskMaxRuntimeMs.get(session.settings),
-					...softRequestBudgetFor(agentName, session.settings),
+					...softRequestBudgetFor(agentName, session.settings, init.steps),
 				});
-				const text = formatTaskResultSummary(result, { totalDurationMs: result.durationMs });
+				const text = formatTaskResultSummary(result, {
+					totalDurationMs: result.durationMs,
+					// A restored job has no live owner tool session to ask, so it offers no resume hint.
+					canResume: false,
+				});
 				const structuredOutput = result.structuredOutput;
 				if (result.aborted || result.exitCode !== 0 || result.error !== undefined) {
 					throw new AsyncJobError(text, structuredOutput);

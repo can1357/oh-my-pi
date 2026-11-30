@@ -120,13 +120,6 @@ export function parseIssueUrl(value: string | undefined): { repo?: string; issue
 	return parsed ? { repo: parsed.repo, issueNumber: parsed.number } : {};
 }
 
-/** Digit-only positive integer, else undefined: `1e2`, `0x10`, `12.0`, `+1` would key the cache to the wrong row. */
-export function parsePositiveDecimalInt(value: string | undefined): number | undefined {
-	if (!value || !/^\d+$/.test(value)) return undefined;
-	const num = Number(value);
-	return Number.isSafeInteger(num) && num > 0 ? num : undefined;
-}
-
 /** The host `gh` falls back to for any ref that names none. */
 export function defaultGhHost(): string {
 	return (process.env.GH_HOST || "github.com").toLowerCase();
