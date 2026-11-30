@@ -121,14 +121,17 @@ describe("EventController read-group accretion", () => {
 		expect(usage[0]).not.toBe(readGroups()[0]!.block);
 	});
 
-	it("starts a fresh group after standalone usage for a mixed-tool turn ending in read", async () => {
+	it("keeps a mixed-tool turn's usage in the read group it ends on, which later reads join", async () => {
 		const fixture = await usageTurn([toolCall("bash", "bash-mixed", { command: "true" }), read("first.ts:1-50")]);
 		await fixture.stream([read("second.ts:1-50")]);
-		const [first, second] = fixture.readGroups();
-		const blocks = fixture.ctx.shell.transcript.blocks();
-		expect(fixture.readGroups()).toHaveLength(2);
-		const order = [first!.block, fixture.usageBlocks()[0]!, second!.block].map(block => blocks.indexOf(block));
-		expect(order).toEqual([...order].sort((a, b) => a - b));
+		// The group closes the turn: it holds the usage, with no row of its own after it.
+		const groups = fixture.readGroups();
+		expect(groups).toHaveLength(1);
+		expect(fixture.usageBlocks()).toEqual([groups[0]!.block]);
+		const lines = blockText(groups[0]!.block).split("\n");
+		const usage = lines.findIndex(line => line.includes("1.2K"));
+		expect(lines.findIndex(line => line.includes("first.ts"))).toBeLessThan(usage);
+		expect(usage).toBeLessThan(lines.findIndex(line => line.includes("second.ts")));
 	});
 
 	it("keeps the active group repaintable until it is finalized", async () => {

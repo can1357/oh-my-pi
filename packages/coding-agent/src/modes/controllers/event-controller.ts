@@ -27,6 +27,7 @@ import {
 	groupedReadUsageCallIds,
 	readArgsCollapseIntoGroup,
 	readArgsHaveTarget,
+	usageCardToolCallId,
 } from "../../session/transcript/read-tool-group";
 import { isReplyWrite, replyDisplayMessage, toolResultReplies } from "../../session/transcript/reply-write";
 import { canonicalizeMessage } from "../../session/transcript/thinking-display";
@@ -343,6 +344,11 @@ export class EventController {
 	/** Reply blocks drawn per call from its frames' `details.replies`, in order; the count dedupes repeated frames. */
 	#toolReplyBlocks = new Map<string, AssistantView[]>();
 	#lastAssistantComponent: AssistantView | undefined = undefined;
+	/**
+	 * The latest reply's head and its first call: that call's card draws the head's thinking natively,
+	 * whether it is made while the reply streams or when the call starts.
+	 */
+	#replyHead: { readonly toolCallId: string; readonly view: AssistantView } | undefined = undefined;
 	// Assistant component whose turn-ending error is currently mirrored in the
 	// pinned banner. Its inline `Error: …` line is suppressed while pinned and
 	// restored when the banner clears at the next `agent_start` (see
@@ -1080,6 +1086,9 @@ export class EventController {
 		this.#applyPendingStreamPreview(toolCallId, card);
 		this.ctx.pendingTools.set(toolCallId, card);
 		this.#toolTimelineComponents.set(toolCallId, card);
+		// The reply's first card draws its head's thinking natively, so no column splits the run of cards.
+		const head = this.#replyHead;
+		if (head?.toolCallId === toolCallId) card.call?.hostThinking(head.view.thinking);
 		return card;
 	}
 
@@ -1118,6 +1127,12 @@ export class EventController {
 			this.#backgroundCallIds.has(toolCallId) ||
 			(this.#toolTimelineComponents.has(toolCallId) && !this.ctx.pendingTools.has(toolCallId))
 		);
+	}
+
+	/** Note `view` as the head of `message`: the card its first call opens draws the head's thinking natively. */
+	#noteReplyHead(message: AssistantMessage, view: AssistantView): void {
+		const first = message.content.find(content => content.type === "toolCall");
+		this.#replyHead = first?.type === "toolCall" ? { toolCallId: first.id, view } : undefined;
 	}
 
 	subscribeToAgent(): void {
@@ -1305,6 +1320,7 @@ export class EventController {
 		this.#readToolCallArgs.clear();
 		this.#readToolCallAssistantComponents.clear();
 		this.#lastAssistantComponent = undefined;
+		this.#replyHead = undefined;
 		this.#turnStartedAt = undefined;
 		this.#turnUsage.reset();
 		this.#lastAgentEndAt = undefined;
@@ -1463,6 +1479,7 @@ export class EventController {
 		this.#seedHeldCompletionsFromPendingResults();
 		this.#resolveDisplaceableTodo();
 		this.#lastAssistantComponent = undefined;
+		this.#replyHead = undefined;
 		// Restore terminal errors in transcript history when their banner clears.
 		// Recoverable empty-output attempts are discarded by session recovery and
 		// must stay hidden rather than resurfacing as a stale inline error.
@@ -1875,6 +1892,7 @@ export class EventController {
 			this.ctx.streamingMessage = message;
 			const timeline = splitAssistantMessageToolTimeline(this.ctx.streamingMessage);
 			this.#streamingReveal.setTarget(timeline.beforeTools, timeline.hasToolCalls);
+			this.#noteReplyHead(message, streaming);
 
 			const visibleBlockCount = this.ctx.streamingMessage.content.filter(
 				content =>
@@ -2186,10 +2204,11 @@ export class EventController {
 			}
 			const lastAssistant = lastPostToolAssistantComponent ?? streaming;
 			this.#lastAssistantComponent = lastAssistant;
+			this.#noteReplyHead(event.message, streaming);
 			const turnUsage = this.#turnUsage.add(event.message, this.#turnStartedAt);
 			if (turnUsage) lastAssistant.turnUsage.set(turnUsage);
 			if (cfgDisplayShowTokenUsage.get(settings) && assistantUsageIsBilled(event.message.usage)) {
-				const readCallIds = groupedReadUsageCallIds(event.message);
+				const readCallIds = groupedReadUsageCallIds(event.message, this.ctx.assistantImagesVisible);
 				const turnElapsed = cfgDisplayShowTurnTime.get(settings)
 					? turnElapsedMs(this.#turnStartedAt, event.message)
 					: undefined;
@@ -2209,15 +2228,12 @@ export class EventController {
 					// A usage row below a waiting poll closes its displacement window: the poll stays as history.
 					this.#resolveDisplaceablePoll();
 					const { usage, duration, ttft, timestamp } = event.message;
-					this.ctx.present(() =>
-						usageRowBlock({
-							usage,
-							durationMs: duration,
-							ttftMs: ttft,
-							timestamp,
-							turnElapsedMs: turnElapsed,
-						}),
-					);
+					const row = { usage, durationMs: duration, ttftMs: ttft, timestamp, turnElapsedMs: turnElapsed };
+					// Natively the request's last card draws it instead, while it shows in full.
+					const cardId = usageCardToolCallId(event.message, this.ctx.assistantImagesVisible);
+					const card = cardId === undefined ? undefined : this.#toolTimelineComponents.get(cardId)?.call;
+					const drawn = card?.attachUsage(row);
+					this.ctx.present(() => usageRowBlock(row), drawn ? { terminalOnly: drawn } : undefined);
 				}
 			}
 			if (displayMessage === event.message) this.ctx.transcriptBlocks.set(event.message, streaming.block);
@@ -2730,6 +2746,7 @@ export class EventController {
 		this.#resolveDisplaceableTodo();
 		this.ctx.flushPendingCommandOutput();
 		this.#lastAssistantComponent = undefined;
+		this.#replyHead = undefined;
 		// When the interrupted/failed turn died on a tool call, this replaces the
 		// torn-down "Working…" row with the "F5 to Retry" affordance.
 		this.ctx.syncRetryHintRow();

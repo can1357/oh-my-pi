@@ -16,6 +16,8 @@
 
 - Chrome panel sessions now act in the tab you sent the prompt from instead of opening a background tab, unless you ask for a new one
 - Auto-QA reports no longer carry a configured secret that the model quoted by its placeholder
+- In Tern, a turn's consecutive tool cards fold as one run: thinking opens the first card, the usage line closes the last, and no empty block sits between them ([#20975](https://github.com/can1357/oh-my-pi/pull/20975) by [@Xytronix](https://github.com/Xytronix))
+- A turn that ends in grouped reads keeps its usage line inside that read group, which later reads continue ([#20975](https://github.com/can1357/oh-my-pi/pull/20975) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.4.0] - 2026-11-30
 
