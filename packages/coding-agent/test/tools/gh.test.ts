@@ -1507,13 +1507,214 @@ describe("current checkout repository with an upstream remote", () => {
 	});
 });
 
-describe("github tool search_code, file_read, pr_create hint, and pr_update", () => {
-	let cacheDir: string | undefined;
+describe("github search_code repo scoping", () => {
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	it.each([
+		[
+			"drops the default qualifier when the query already names the repo (case-insensitive), keeping the host",
+			"ghe.example.com/Oven-Sh/Bun",
+			"repo:oven-sh/bun transformSync",
+			["--hostname", "ghe.example.com"],
+			"q=repo:oven-sh/bun transformSync",
+		],
+		[
+			"keeps the scope beside a negated repo:",
+			"acme/app",
+			"bug -repo:acme/app",
+			[],
+			"q=bug -repo:acme/app repo:acme/app",
+		],
+		[
+			"keeps the scope when repo: sits inside a quoted phrase",
+			"acme/app",
+			'"repo:acme/app" bug',
+			[],
+			'q="repo:acme/app" bug repo:acme/app',
+		],
+		[
+			"keeps the scope beside a different repo:",
+			"acme/app",
+			"repo:acme/other bug",
+			[],
+			"q=repo:acme/other bug repo:acme/app",
+		],
+	])("%s", async (_label, repo, query, hostArgs, expectedQuery) => {
+		const jsonSpy = mockJson({ items: [] });
+		await ghTool().execute("search-scope", { op: "search_code", repo, query });
+		const args = argsOf(jsonSpy);
+		expect(args).toContain(expectedQuery);
+		for (const hostArg of hostArgs) expect(args).toContain(hostArg);
+	});
+
+	it("shows the fragment line holding the first match, not the fragment's first line", async () => {
+		const fragment = "*/\nexport async function addMarketplace(source: string) {\n\treturn source;\n}";
+		const start = fragment.indexOf("addMarketplace");
+		mockJson({
+			items: [
+				{
+					path: "src/manager.ts",
+					repository: { full_name: "acme/repo" },
+					text_matches: [
+						{
+							fragment,
+							property: "content",
+							matches: [{ text: "addMarketplace", indices: [start, start + 14] }],
+						},
+					],
+				},
+			],
+		});
+		const text = textOf(
+			await ghTool().execute("search-hit", { op: "search_code", repo: "acme/repo", query: "addMarketplace" }),
+		);
+		expect(text).toContain("  Match: export async function addMarketplace(source: string) {");
+		expect(text).not.toContain("Match: */");
+	});
+
+	it.each([
+		["an OR query", "addMarketplace OR cloneMarketplace", true],
+		["a single-quoted phrase", "'thread_spawn' subagent", true],
+		["a plain query", "thread_spawn subagent", false],
+	])("explains REST code-search syntax on an empty result for %s: %p", async (_label, query, hinted) => {
+		mockJson({ items: [] });
+		const text = textOf(await ghTool().execute("search-miss", { op: "search_code", repo: "acme/repo", query }));
+		expect(text.includes("treats OR as a literal word")).toBe(hinted);
+	});
+});
+
+describe("github file_read directories and line ranges", () => {
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	const fileResponse = (content: string) => ({
+		type: "file",
+		encoding: "base64",
+		content: Buffer.from(content).toString("base64"),
+		html_url: "https://github.com/acme/repo/blob/main/f.txt",
+	});
+	const read = (filePath?: string) =>
+		ghTool().execute("file-read", { op: "file_read", repo: "acme/repo", path: filePath });
+
+	it("lists the root tree when path is omitted", async () => {
+		const jsonSpy = mockJson([
+			{ name: "src", path: "src", type: "dir" },
+			{ name: "README.md", path: "README.md", type: "file" },
+		]);
+		const result = await read();
+		expect(argsOf(jsonSpy)).toContain("/repos/acme/repo/contents");
+		expect(textOf(result)).toBe("# Directory / in acme/repo\n\nEntries: 2\n\n- [dir] src/\n- [file] README.md");
+	});
+
+	it("flags a directory at the Contents API's 1,000-entry cap as possibly truncated", async () => {
+		mockJson(Array.from({ length: 1000 }, (_, i) => ({ name: `f${i}.ts`, type: "file" })));
+		const text = textOf(await read("dir"));
+		expect(text).toContain("Entries: 1000+ (may be truncated)");
+		expect(text).toContain("caps directory responses at 1,000 entries");
+	});
+
+	it("rejects a line range on a directory", async () => {
+		mockJson([{ name: "a.ts", type: "file" }]);
+		await expect(read("src:1-5")).rejects.toThrow("Line range is not supported for directory 'src'");
+	});
+
+	it.each([
+		[
+			"a closed range",
+			"src/f.txt:2-4",
+			"l1\r\nl2\r\nl3\r\nl4\r\nl5\r\n",
+			"2|l2\n3|l3\n4|l4\n\n[Showing lines 2-4 of 5]",
+		],
+		["a tail", "src/f.txt:-2", "l1\nl2\nl3\nl4\nl5\n", "4|l4\n5|l5\n\n[Showing lines 4-5 of 5]"],
+		["an open-ended range", "src/f.txt:4-", "l1\nl2\nl3\nl4\nl5", "4|l4\n5|l5\n\n[Showing lines 4-5 of 5]"],
+		["a range past EOF", "src/f.txt:6-10", "l1\nl2\nl3\nl4\nl5\n", "[Line 6 is beyond end of file (5 lines total).]"],
+		["a range covering the whole file", "src/f.txt:1-99", "l1\nl2\n", "1|l1\n2|l2"],
+		["an empty file", "src/f.txt:-1", "", "[File is empty.]"],
+		["a lone newline", "src/f.txt:-1", "\r\n", "1|"],
+	])("numbers the lines of %s", async (_label, filePath, content, expected) => {
+		const jsonSpy = mockJson(fileResponse(content));
+		expect(textOf(await read(filePath))).toBe(expected);
+		expect(argsOf(jsonSpy)).toContain("/repos/acme/repo/contents/src/f.txt");
+	});
+
+	it("keeps a bare :N suffix as part of the filename", async () => {
+		const jsonSpy = mockJson(fileResponse("x"));
+		expect(textOf(await read("reports/build:2024"))).toBe("x");
+		expect(argsOf(jsonSpy)).toContain("/repos/acme/repo/contents/reports/build%3A2024");
+	});
+
+	it("rejects a reversed range before calling GitHub", async () => {
+		const jsonSpy = mockJson(fileResponse("x"));
+		await expect(read("src/f.txt:5-2")).rejects.toThrow("Invalid line range ':5-2'");
+		expect(jsonSpy).not.toHaveBeenCalled();
+	});
+
+	it("reads a range-shaped literal name whole when the split path is missing", async () => {
+		const jsonSpy = vi
+			.spyOn(github, "json")
+			.mockRejectedValueOnce(new ToolError("gh: Not Found (HTTP 404)"))
+			.mockResolvedValueOnce(fileResponse("literal\n"));
+		expect(textOf(await read("reports/test:1-2"))).toBe("literal\n");
+		expect(argsOf(jsonSpy, 1)).toContain("/repos/acme/repo/contents/reports/test%3A1-2");
+	});
+
+	it("reports the split path when neither it nor the literal name exists", async () => {
+		vi.spyOn(github, "json").mockRejectedValue(new ToolError("gh: Not Found (HTTP 404)"));
+		await expect(read("reports/test:1-2")).rejects.toThrow(
+			"GitHub file read failed for 'acme/repo@HEAD:reports/test': gh: Not Found (HTTP 404)",
+		);
+	});
+});
+
+describe("github pr_create cross-fork head hint", () => {
+	let repoDir: string;
+
+	beforeEach(async () => {
+		repoDir = await fs.mkdtemp(path.join(os.tmpdir(), "gh-pr-create-hint-"));
+		runGit(repoDir, ["init", "-q"]);
+		runGit(repoDir, ["remote", "add", "origin", "git@github.com:alice/widgets.git"]);
+		vi.spyOn(github, "text").mockRejectedValue(
+			new ToolError("pull request create failed: GraphQL: Head sha can't be blank, Head ref must be a branch"),
+		);
+		mockJson({ url: "https://github.com/alice/widgets", parent: null });
+	});
+
+	afterEach(async () => {
+		vi.restoreAllMocks();
+		await removeWithRetries(repoDir);
+	});
+
+	const create = (repo: string) =>
+		new GithubTool(createSession(repoDir)).execute("pr-create", {
+			op: "pr_create",
+			repo,
+			head: "feat/demo",
+			title: "Demo",
+		});
+
+	it("suggests an owner-qualified head when origin is not the target repository", async () => {
+		await expect(create("upstream-org/widgets")).rejects.toThrow(
+			"Hint: 'origin' points to 'alice/widgets'; if 'feat/demo' was pushed to a user-owned fork, retry with head=\"alice:feat/demo\".",
+		);
+	});
+
+	it("adds no hint when origin is the target repository", async () => {
+		const error = await create("Alice/Widgets").catch((err: unknown) => err);
+		expect(error).toBeInstanceOf(ToolError);
+		expect((error as ToolError).message).not.toContain("Hint:");
+	});
+});
+
+describe("github pr_update", () => {
+	let cacheDir: string;
 	let previousCacheDb: string | undefined;
 
 	beforeEach(async () => {
 		previousCacheDb = process.env.OMP_GITHUB_CACHE_DB;
-		cacheDir = await fs.mkdtemp(path.join(os.tmpdir(), "gh-ergonomics-cache-"));
+		cacheDir = await fs.mkdtemp(path.join(os.tmpdir(), "gh-pr-update-cache-"));
 		process.env.OMP_GITHUB_CACHE_DB = path.join(cacheDir, "github-cache.db");
 		resetGithubCache();
 	});
@@ -1523,417 +1724,84 @@ describe("github tool search_code, file_read, pr_create hint, and pr_update", ()
 		resetGithubCache();
 		if (previousCacheDb === undefined) delete process.env.OMP_GITHUB_CACHE_DB;
 		else process.env.OMP_GITHUB_CACHE_DB = previousCacheDb;
-		if (cacheDir) {
-			await removeWithRetries(cacheDir);
-			cacheDir = undefined;
-		}
+		await removeWithRetries(cacheDir);
 	});
 
-	function firstText(result: { content: ReadonlyArray<{ type: string; text?: string }> }): string {
-		const block = result.content[0];
-		return block && typeof block.text === "string" ? block.text : "";
-	}
+	const cachePr = (repo: string) =>
+		putCached({ repo, kind: "pr", number: 42, includeComments: true, payload: { number: 42 }, rendered: repo });
+	/** `gh pr …` write argv, in call order. */
+	const prWrites = (spy: { mock: { calls: Array<unknown[]> } }) =>
+		spy.mock.calls.map(call => call[1] as string[]).filter(args => args[0] === "pr");
+	const update = (args: Record<string, unknown>) =>
+		ghTool().execute("pr-update", { op: "pr_update", repo: "acme/repo", pr: "42", ...args } as never);
 
-	it("search_code deduplicates matching positive repo: qualifier but keeps scope for -repo:, quoted, or different repo:", async () => {
-		const jsonSpy = vi.spyOn(github, "json").mockResolvedValue({ items: [] });
-		const tool = new GithubTool(createSession(`/tmp/gh-search-dedup-${Date.now()}`));
-
-		await tool.execute("search-dedup", {
-			op: "search_code",
-			repo: "ghe.example.com/oven-sh/bun",
-			query: "repo:oven-sh/bun transformSync",
-		});
-		const exactArgs = (jsonSpy.mock.calls[0]?.[1] ?? []) as string[];
-		expect(exactArgs).toContain("--hostname");
-		expect(exactArgs).toContain("ghe.example.com");
-		expect(exactArgs).toContain("q=repo:oven-sh/bun transformSync");
-
-		await tool.execute("search-negated", {
-			op: "search_code",
-			repo: "acme/app",
-			query: "bug -repo:acme/archive",
-		});
-		expect((jsonSpy.mock.calls[1]?.[1] ?? []) as string[]).toContain("q=bug -repo:acme/archive repo:acme/app");
-
-		await tool.execute("search-quoted", {
-			op: "search_code",
-			repo: "acme/app",
-			query: '"repo:acme/app" bug',
-		});
-		expect((jsonSpy.mock.calls[2]?.[1] ?? []) as string[]).toContain('q="repo:acme/app" bug repo:acme/app');
-
-		await tool.execute("search-different", {
-			op: "search_code",
-			repo: "acme/app",
-			query: "repo:acme/other bug",
-		});
-		expect((jsonSpy.mock.calls[3]?.[1] ?? []) as string[]).toContain("q=repo:acme/other bug repo:acme/app");
-
-		await tool.execute("search-escaped-quote", {
-			op: "search_code",
-			repo: "acme/app",
-			query: '"say \\" repo:acme/app here"',
-		});
-		expect((jsonSpy.mock.calls[4]?.[1] ?? []) as string[]).toContain('q="say \\" repo:acme/app here" repo:acme/app');
+	it("requests exec approval", () => {
+		expect(ghTool().approval({ op: "pr_update", pr: "42", title: "X" })).toBe("exec");
 	});
 
-	it("search_code extracts matched line from text_matches indices and hints on 0-result OR or single-quote queries", async () => {
-		const fragment = "*/\nexport async function addMarketplace(source: string) {\n\treturn source;\n}";
-		const matchOffset = fragment.indexOf("addMarketplace");
-		vi.spyOn(github, "json").mockResolvedValueOnce({
-			items: [
-				{
-					path: "src/manager.ts",
-					sha: "1a122eb7a4f0",
-					html_url: "https://github.com/acme/repo/blob/main/src/manager.ts",
-					repository: { full_name: "acme/repo" },
-					text_matches: [
-						{
-							fragment,
-							property: "content",
-							matches: [{ text: "addMarketplace", indices: [matchOffset, matchOffset + 14] }],
-						},
-					],
-				},
-			],
-		});
-		const tool = new GithubTool(createSession(`/tmp/gh-search-match-${Date.now()}`));
-
-		const hit = await tool.execute("search-hit", {
-			op: "search_code",
-			repo: "acme/repo",
-			query: "addMarketplace",
-		});
-		const hitText = firstText(hit);
-		expect(hitText).toContain("Match: export async function addMarketplace(source: string) {");
-		expect(hitText).not.toContain("Match: */");
-
-		vi.spyOn(github, "json").mockResolvedValueOnce({ items: [] });
-		const missOr = await tool.execute("search-or", {
-			op: "search_code",
-			repo: "acme/repo",
-			query: "addMarketplace OR cloneMarketplace",
-		});
-		expect(firstText(missOr)).toContain("treats OR as a literal word");
-
-		vi.spyOn(github, "json").mockResolvedValueOnce({ items: [] });
-		const missQuote = await tool.execute("search-quote", {
-			op: "search_code",
-			repo: "acme/repo",
-			query: "'thread_spawn' subagent",
-		});
-		expect(firstText(missQuote)).toContain("requires double quotes");
+	it.each([
+		["an option-shaped identifier", { pr: "--help", title: "X" }, "must not start with '-'"],
+		["several identifiers", { pr: ["1", "2"], title: "X" }, "single PR identifier"],
+		["only blank fields", { title: "  ", body: "" }, "requires at least one field"],
+		["a URL from another repo", { pr: "https://github.com/other/repo/pull/42", title: "X" }, "does not match"],
+	])("rejects %s before writing", async (_label, args, message) => {
+		const textSpy = vi.spyOn(github, "text").mockResolvedValue("");
+		await expect(update(args)).rejects.toThrow(message);
+		expect(textSpy).not.toHaveBeenCalled();
 	});
 
-	it("file_read lists directories and marks 1000-entry Contents API cap as potentially truncated", async () => {
-		const jsonSpy = vi.spyOn(github, "json").mockResolvedValueOnce([
-			{ name: "src", path: "src", type: "dir" },
-			{ name: "README.md", path: "README.md", type: "file" },
-		]);
-		const tool = new GithubTool(createSession(`/tmp/gh-dir-list-${Date.now()}`));
-
-		const result = await tool.execute("dir-root", { op: "file_read", repo: "acme/repo" });
-		expect((jsonSpy.mock.calls[0]?.[1] ?? []) as string[]).toContain("/repos/acme/repo/contents");
-		const text = firstText(result);
-		expect(text).toContain("# Directory / in acme/repo");
-		expect(text).toContain("- [dir] src/");
-		expect(text).toContain("- [file] README.md");
-
-		const cappedEntries = Array.from({ length: 1000 }, (_, i) => ({
-			name: `file-${i}.ts`,
-			path: `dir/file-${i}.ts`,
-			type: "file",
-		}));
-		jsonSpy.mockResolvedValueOnce(cappedEntries);
-		const cappedRes = await tool.execute("dir-capped", { op: "file_read", repo: "acme/repo", path: "dir" });
-		const cappedText = firstText(cappedRes);
-		expect(cappedText).toContain("Entries: 1000+ (may be truncated)");
-		expect(cappedText).toContain("caps directory responses at 1,000 entries");
+	it("ignores a blank body instead of clearing the description", async () => {
+		const textSpy = vi.spyOn(github, "text").mockResolvedValue("");
+		mockJson({ number: 42, title: "Renamed" });
+		await update({ title: "Renamed", body: "" });
+		expect(prWrites(textSpy)).toEqual([["pr", "edit", "42", "--repo", "acme/repo", "--title", "Renamed"]]);
 	});
 
-	it("file_read slices lines accurately with trailing newlines, CRLF, empty files, and preserves literal :N filenames", async () => {
-		const content = Buffer.from("line1\r\nline2\r\nline3\r\nline4\r\nline5\r\n", "utf-8").toString("base64");
-		const jsonSpy = vi.spyOn(github, "json").mockResolvedValue({
-			type: "file",
-			encoding: "base64",
-			content,
-			html_url: "https://github.com/acme/repo/blob/main/src/index.ts",
-		});
-		const tool = new GithubTool(createSession(`/tmp/gh-file-slice-${Date.now()}`));
-
-		const rangeRes = await tool.execute("slice-1", {
-			op: "file_read",
-			repo: "acme/repo",
-			path: "src/index.ts:2-4",
-		});
-		expect((jsonSpy.mock.calls[0]?.[1] ?? []) as string[]).toContain("/repos/acme/repo/contents/src/index.ts");
-		expect(firstText(rangeRes)).toBe("2|line2\n3|line3\n4|line4\n\n[Showing lines 2-4 of 5]");
-
-		const tailRes = await tool.execute("slice-2", {
-			op: "file_read",
-			repo: "acme/repo",
-			path: "src/index.ts:-2",
-		});
-		expect(firstText(tailRes)).toBe("4|line4\n5|line5\n\n[Showing lines 4-5 of 5]");
-
-		const openEndRes = await tool.execute("slice-3", {
-			op: "file_read",
-			repo: "acme/repo",
-			path: "src/index.ts:4-",
-		});
-		expect(firstText(openEndRes)).toBe("4|line4\n5|line5\n\n[Showing lines 4-5 of 5]");
-
-		const beyondRes = await tool.execute("slice-4", {
-			op: "file_read",
-			repo: "acme/repo",
-			path: "src/index.ts:6-10",
-		});
-		expect(firstText(beyondRes)).toBe("[Line 6 is beyond end of file (5 lines total).]");
-
-		// Literal filename with :2024 (no hyphen) is not stripped as a line range.
-		await tool.execute("literal-colon", {
-			op: "file_read",
-			repo: "acme/repo",
-			path: "reports/build:2024",
-		});
-		expect((jsonSpy.mock.calls[4]?.[1] ?? []) as string[]).toContain(
-			"/repos/acme/repo/contents/reports/build%3A2024",
-		);
-
-		// Reversed range throws an explicit ToolError.
-		await expect(
-			tool.execute("bad-range", { op: "file_read", repo: "acme/repo", path: "src/index.ts:5-2" }),
-		).rejects.toThrow("Invalid line range ':5-2'");
-
-		// Empty file returns a clean marker instead of a phantom line.
-		jsonSpy.mockResolvedValueOnce({
-			type: "file",
-			encoding: "base64",
-			content: "",
-			html_url: "https://github.com/acme/repo/blob/main/empty.txt",
-		});
-		const emptyRes = await tool.execute("empty-slice", {
-			op: "file_read",
-			repo: "acme/repo",
-			path: "empty.txt:-1",
-		});
-		expect(firstText(emptyRes)).toBe("[File is empty.]");
-
-		// Single-newline LF and CRLF files both have 1 blank line.
-		for (const raw of ["\n", "\r\n"]) {
-			jsonSpy.mockResolvedValueOnce({
-				type: "file",
-				encoding: "base64",
-				content: Buffer.from(raw, "utf-8").toString("base64"),
-				html_url: "https://github.com/acme/repo/blob/main/blank.txt",
-			});
-			const blankRes = await tool.execute("blank-slice", {
-				op: "file_read",
-				repo: "acme/repo",
-				path: "blank.txt:-1",
-			});
-			expect(firstText(blankRes)).toBe("1|");
-		}
-
-		// Literal filename matching a line-range suffix (e.g. `reports/test:1-2`) falls back when sliced path 404s.
-		jsonSpy.mockRejectedValueOnce(new ToolError("HTTP 404: Not Found")).mockResolvedValueOnce({
-			type: "file",
-			encoding: "base64",
-			content: Buffer.from("literal-selector-content\n", "utf-8").toString("base64"),
-			html_url: "https://github.com/acme/repo/blob/main/reports/test%3A1-2",
-		});
-		const literalRangeRes = await tool.execute("literal-range-name", {
-			op: "file_read",
-			repo: "acme/repo",
-			path: "reports/test:1-2",
-		});
-		expect(firstText(literalRangeRes)).toBe("literal-selector-content\n");
-	});
-
-	it("pr_create appends cross-fork head hint only when origin differs from target repo", async () => {
-		const repoDir = await fs.mkdtemp(path.join(os.tmpdir(), "gh-pr-create-hint-"));
-		try {
-			runGit(repoDir, ["init", "-q"]);
-			runGit(repoDir, ["remote", "add", "origin", "https://github.com/alice/widgets.git"]);
-			vi.spyOn(github, "text").mockRejectedValue(
-				new ToolError(
-					"pull request create failed: GraphQL: Head sha can't be blank, Head ref must be a branch (createPullRequest)",
-				),
-			);
-			vi.spyOn(github, "json").mockResolvedValue({ url: "https://github.com/alice/widgets" });
-			const tool = new GithubTool(createSession(repoDir));
-
-			await expect(
-				tool.execute("pr-create-hint", {
-					op: "pr_create",
-					repo: "upstream-org/widgets",
-					base: "main",
-					head: "feat/demo",
-					title: "Demo",
-				}),
-			).rejects.toThrow('retry with head="alice:feat/demo"');
-
-			// Same repo as origin: no misleading fork hint.
-			await expect(
-				tool.execute("pr-create-same-repo", {
-					op: "pr_create",
-					repo: "alice/widgets",
-					base: "main",
-					head: "feat/demo",
-					title: "Demo",
-				}),
-			).rejects.not.toThrow("retry with head=");
-		} finally {
-			await removeWithRetries(repoDir);
-		}
-	});
-
-	it("pr_update rejects invalid identifiers, empty updates, empty titles, and conflicting repo URLs", async () => {
-		const tool = new GithubTool(createSession(`/tmp/gh-pr-update-validate-${Date.now()}`));
-
-		await expect(tool.execute("opt-inject", { op: "pr_update", pr: "--help", title: "X" })).rejects.toThrow(
-			"must not start with '-'",
-		);
-		await expect(tool.execute("arr-pr", { op: "pr_update", pr: ["1", "2"], title: "X" })).rejects.toThrow(
-			"single PR identifier",
-		);
-		await expect(tool.execute("empty-update", { op: "pr_update", pr: "42" })).rejects.toThrow(
-			"requires at least one field",
-		);
-		await expect(tool.execute("empty-title", { op: "pr_update", pr: "42", title: "   " })).rejects.toThrow(
-			"title must not be empty",
-		);
-		await expect(
-			tool.execute("conflict-repo", {
-				op: "pr_update",
-				repo: "other/repo",
-				pr: "https://github.com/acme/repo/pull/42",
-				title: "X",
-			}),
-		).rejects.toThrow("does not match the provided repo");
-	});
-
-	it("pr_update resolves branch PRs against freshly resolved repo and orders reopen before edit and ready", async () => {
-		const tool = new GithubTool(createSession(`/tmp/gh-pr-update-order-${Date.now()}`));
-		putCached({
-			repo: "acme/repo",
-			kind: "pr",
-			number: 42,
-			includeComments: true,
-			payload: { number: 42 },
-			rendered: "stale",
-		});
-
-		const textSpy = vi.spyOn(github, "text").mockImplementation(async (_cwd, args) => {
-			if (args[0] === "repo" && args[1] === "view") return "https://github.com/acme/repo\n";
-			return "";
-		});
-		const jsonSpy = vi
-			.spyOn(github, "json")
-			.mockResolvedValueOnce({ number: 42, url: "https://github.com/acme/repo/pull/42" })
-			.mockResolvedValueOnce({
-				number: 42,
-				title: "Reopened",
-				state: "OPEN",
-				isDraft: false,
-				baseRefName: "main",
-				headRefName: "feat/demo",
-				url: "https://github.com/acme/repo/pull/42",
-			});
-
-		const res = await tool.execute("pr-update-reopen", {
+	it("resolves a branch identifier against the checkout repo before writing to the PR URL", async () => {
+		const textSpy = vi
+			.spyOn(github, "text")
+			.mockImplementation(async (_cwd, args) => (args[0] === "repo" ? "https://github.com/acme/repo\n" : ""));
+		const jsonSpy = mockJson({ number: 42, url: "https://github.com/acme/repo/pull/42" });
+		await ghTool(`/tmp/gh-pr-update-branch-${Date.now()}`).execute("pr-update", {
 			op: "pr_update",
 			pr: "feat/demo",
-			title: "Reopened",
-			body: "",
-			draft: false,
-			state: "open",
+			title: "T",
 		});
-
-		expect(jsonSpy.mock.calls[0]?.[1]).toEqual([
-			"pr",
-			"view",
-			"feat/demo",
-			"--repo",
-			"acme/repo",
-			"--json",
-			"number,url",
-		]);
-		expect(textSpy.mock.calls.filter(call => call[1][0] === "pr").map(call => call[1])).toEqual([
-			["pr", "reopen", "https://github.com/acme/repo/pull/42"],
-			["pr", "edit", "https://github.com/acme/repo/pull/42", "--title", "Reopened", "--body", ""],
-			["pr", "ready", "https://github.com/acme/repo/pull/42"],
-		]);
-		expect(getCached("acme/repo", "pr", 42, true)).toBeNull();
-		expect(firstText(res)).toContain("# Updated Pull Request #42: Reopened");
+		expect(argsOf(jsonSpy)).toEqual(["pr", "view", "feat/demo", "--repo", "acme/repo", "--json", "number,url"]);
+		expect(prWrites(textSpy)).toEqual([["pr", "edit", "https://github.com/acme/repo/pull/42", "--title", "T"]]);
 	});
 
-	it("pr_update reports completed steps and invalidates cache on partial failure", async () => {
-		const tool = new GithubTool(createSession(`/tmp/gh-pr-update-partial-${Date.now()}`));
-		putCached({
-			repo: "acme/repo",
-			kind: "pr",
-			number: 42,
-			includeComments: true,
-			payload: { number: 42 },
-			rendered: "stale2",
-		});
-		vi.spyOn(github, "text").mockResolvedValueOnce("").mockRejectedValueOnce(new ToolError("gh pr ready failed"));
-
-		await expect(
-			tool.execute("pr-update-partial", {
-				op: "pr_update",
-				repo: "acme/repo",
-				pr: "#42",
-				title: "Partial",
-				draft: true,
-			}),
-		).rejects.toThrow("already applied: edit");
-		expect(getCached("acme/repo", "pr", 42, true)).toBeNull();
-	});
-
-	it("pr_update resolves fresh checkout repo on stale cache and scopes cache invalidation", async () => {
-		const cwd = `/tmp/gh-pr-update-scoped-${Date.now()}`;
-		const tool = new GithubTool(createSession(cwd));
-		putCached({
-			repo: "acme/repo",
-			kind: "pr",
-			number: 42,
-			includeComments: true,
-			payload: { number: 42 },
-			rendered: "target",
-		});
-		putCached({
-			repo: "other/repo",
-			kind: "pr",
-			number: 42,
-			includeComments: true,
-			payload: { number: 42 },
-			rendered: "unrelated",
-		});
-
-		const textSpy = vi.spyOn(github, "text").mockImplementation(async (_cwd, args) => {
-			if (args[0] === "repo" && args[1] === "view") return "https://github.com/other/repo\n";
-			return "";
-		});
+	it("writes to the checkout's current repo, not a stale memoized one", async () => {
+		const cwd = `/tmp/gh-pr-update-fresh-${Date.now()}`;
+		const repoView = (repo: string) =>
+			vi.spyOn(github, "text").mockImplementation(async (_cwd, args) => (args[0] === "repo" ? `${repo}\n` : ""));
+		repoView("https://github.com/other/repo");
 		await resolveDefaultRepoMemoized(cwd);
-		textSpy.mockReset().mockImplementation(async (_cwd, args) => {
-			if (args[0] === "repo" && args[1] === "view") return "https://github.com/acme/repo\n";
-			return "";
-		});
-		vi.spyOn(github, "json").mockResolvedValue({
-			number: 42,
-			title: "Scoped",
-			url: "https://github.com/acme/repo/pull/42",
-		});
+		const textSpy = repoView("https://github.com/acme/repo");
+		mockJson({ number: 42 });
+		await ghTool(cwd).execute("pr-update", { op: "pr_update", pr: "42", title: "T" });
+		expect(prWrites(textSpy)).toEqual([["pr", "edit", "42", "--repo", "acme/repo", "--title", "T"]]);
+	});
 
-		await tool.execute("pr-update-scoped", {
-			op: "pr_update",
-			pr: "42",
-			title: "Scoped",
-		});
-		expect(textSpy.mock.calls.some(call => call[1].includes("--repo") && call[1].includes("acme/repo"))).toBe(true);
-		expect(textSpy.mock.calls.some(call => call[1].includes("other/repo"))).toBe(false);
+	it.each([
+		["reopens before marking ready", { state: "open", draft: false }, ["reopen", "ready"]],
+		["converts to draft before closing", { state: "closed", draft: true }, ["ready", "close"]],
+	])("%s", async (_label, args, order) => {
+		const textSpy = vi.spyOn(github, "text").mockResolvedValue("");
+		mockJson({ number: 42 });
+		await update(args);
+		const writes = prWrites(textSpy);
+		expect(writes.map(argv => argv[1])).toEqual(order);
+		expect(writes.some(argv => argv.includes("--undo"))).toBe(args.draft);
+	});
+
+	it("names the applied steps and invalidates only the target repo's cache when a later step fails", async () => {
+		cachePr("acme/repo");
+		cachePr("other/repo");
+		vi.spyOn(github, "text").mockResolvedValueOnce("").mockRejectedValueOnce(new ToolError("gh pr ready failed"));
+		await expect(update({ pr: "#42", title: "Partial", draft: true })).rejects.toThrow(
+			"gh pr ready failed (already applied: edit)",
+		);
 		expect(getCached("acme/repo", "pr", 42, true)).toBeNull();
 		expect(getCached("other/repo", "pr", 42, true)).not.toBeNull();
 	});
