@@ -56,11 +56,26 @@ function words(rows: string[]): string[] {
 
 describe("wrapDiffLine", () => {
 	test.each([
-		["moves a token that fits a row whole", "const x = 1; return buildDiffDocumentFromSourceText(a)", 42, ["const x = 1; return", "buildDiffDocumentFromSourceText(a)"]],
+		[
+			"moves a token that fits a row whole",
+			"const x = 1; return buildDiffDocumentFromSourceText(a)",
+			42,
+			["const x = 1; return", "buildDiffDocumentFromSourceText(a)"],
+		],
 		["keeps a word ending at the exact margin", "abcd efghi jklm nopqr", 10, ["abcd efghi", "jklm nopqr"]],
 		["moves an indented word whole when it fits an empty row", "    abcdefg", 10, ["    ", "abcdefg"]],
-		["keeps leading indentation on the first row only", "      first second third", 14, ["      first", "second third"]],
-		["hard-breaks only a token wider than a row", `x ${"a".repeat(25)}`, 10, ["x", "a".repeat(10), "a".repeat(10), "a".repeat(5)]],
+		[
+			"keeps leading indentation on the first row only",
+			"      first second third",
+			14,
+			["      first", "second third"],
+		],
+		[
+			"hard-breaks only a token wider than a row",
+			`x ${"a".repeat(25)}`,
+			10,
+			["x", "a".repeat(10), "a".repeat(10), "a".repeat(5)],
+		],
 	])("%s", (_, text, width, expected) => {
 		expect(wrapped(text, width)).toEqual(expected);
 	});

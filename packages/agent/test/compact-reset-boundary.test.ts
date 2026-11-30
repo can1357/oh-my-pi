@@ -78,18 +78,18 @@ describe("prepareCompaction reset boundary", () => {
 	// The context sends a compaction's retained tail from where that tail starts, before an older reset
 	// too, so the next compaction must cover the tail and the turns between the reset and the compaction.
 	test("a compaction whose kept tail starts before the reset still covers that tail", () => {
-		const keptBeforeReset = assistantEntry("PRE kept answer");
+		const keptBeforeReset = assistant("PRE kept answer");
 		const entries: SessionEntry[] = [
-			userEntry("PRE request"),
+			user("PRE request"),
 			keptBeforeReset,
 			resetBoundary(),
-			userEntry("LIVE request"),
-			assistantEntry("LIVE answer"),
+			user("LIVE request"),
+			assistant("LIVE answer"),
 			compaction("KEEP SUMMARY", keptBeforeReset.id),
-			userEntry("TAIL one"),
-			assistantEntry("TAIL one answer"),
-			userEntry("TAIL two"),
-			assistantEntry("TAIL two answer"),
+			user("TAIL one"),
+			assistant("TAIL one answer"),
+			user("TAIL two"),
+			assistant("TAIL two answer"),
 		];
 		const prep = prepareCompaction(entries, { ...DEFAULT_COMPACTION_SETTINGS, keepRecentTokens: 1 });
 		expect(prep?.previousSummary).toBe("KEEP SUMMARY");

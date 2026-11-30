@@ -15422,7 +15422,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					const previousSessionId = this.sessionManager.getSessionId();
 					// Copied artifacts carry the subagent tree into the new session; without them it starts empty.
 					const subagentTree = options?.copyArtifacts ? this.getSubagentTreeSpend() : { cost: 0 };
-					this.sessionManager.createBranchedSession(leafId, { copyArtifacts: options?.copyArtifacts, subagentTree });
+					this.sessionManager.createBranchedSession(leafId, {
+						copyArtifacts: options?.copyArtifacts,
+						subagentTree,
+					});
 					if (options?.copyArtifacts) this.#carrySubagentTree(previousSessionId);
 				}
 				this.#recordActivation();
