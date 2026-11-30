@@ -272,8 +272,9 @@ pub struct CommitOptions {
 	pub no_verify:     bool,
 	/// Session identity exported only to the commit hooks. Also makes the
 	/// commit behave as `git commit -m` for hooks: `prepare-commit-msg` runs,
-	/// hooks get `GIT_EDITOR=:` and the agent markers, and the message is
-	/// cleaned up before and after them. Without it none of that happens.
+	/// hooks get `GIT_EDITOR=:` and the agent markers, the message file ends
+	/// with a newline, and a message left blank by the hooks is refused.
+	/// Without it none of that happens.
 	pub hook_session:  Option<CommitHookSession>,
 }
 
