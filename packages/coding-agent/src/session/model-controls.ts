@@ -44,6 +44,7 @@ import {
 	resolveProvisionalAutoLevel,
 	resolveThinkingLevelForModel,
 	shouldDisableReasoning,
+	takesPerMessageEffort,
 	toReasoningEffort,
 } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
@@ -57,21 +58,6 @@ import type { SessionManager } from "./session-manager";
 
 import { cfgDefaultThinkingLevel, cfgProvidersFireworksTier, cfgTiers } from "./settings";
 import { cfgDisabledProviders, cfgEnabledModels } from "../config/model-settings";
-
-/**
- * Whether `model` takes effort per message, so changing it mid-conversation keeps the cached prefix:
- * Anthropic per-message `output_config`, or OpenAI `configuration_update` items (standard reasoning mode only).
- */
-function takesPerMessageEffort(model: Model): boolean {
-	const { compat } = model;
-	if (compat === undefined) return false;
-	if ("supportsPerMessageEffort" in compat && compat.supportsPerMessageEffort === true) return true;
-	return (
-		"supportsConfigurationUpdate" in compat &&
-		compat.supportsConfigurationUpdate === true &&
-		model.reasoningMode !== "pro"
-	);
-}
 
 /**
  * Role-model cycle in `roleOrder` for a session running `currentModel` whose

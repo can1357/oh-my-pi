@@ -3,10 +3,12 @@ import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { signal } from "@oh-my-pi/pi-tui";
 import type { MeterProvider } from "@opentelemetry/api";
 import { logger, prompt, sanitizeText } from "@oh-my-pi/pi-utils";
+import { EVAL_STATE_CONTEXT_TYPE, isEvalStateContext } from "../../eval/state";
 import composerPredictionPrompt from "../../prompts/system/composer-prediction-user.md" with { type: "text" };
 import type { AgentViewSession } from "../../session/agent-session-handle";
-import { completionRecord } from "../../session/model-usage-journal";
+import { COMPLETION_TEXT_MAX_CHARS, completionRecord } from "../../session/model-usage-journal";
 import { isAdvisorCard } from "../../session/queued-messages";
+import { shouldDisableReasoning, takesPerMessageEffort } from "../../thinking/levels";
 import { cfgComposerPredictionAlternatives, cfgComposerPredictions } from "../settings";
 import type { InteractiveModeContext } from "../types";
 import {
@@ -25,10 +27,10 @@ export const MAX_PREDICTION_CHOICES = 4;
 /**
  * Output cap for the side turn. Providers key prompt caches on reasoning parameters, so the
  * prediction runs at the lowest effort only where that change rides a per-message control (see
- * `minimizeEffort`), keeps the session's reasoning elsewhere, and sends this cap only where it
- * leaves reasoning unchanged. Leaves room for a short reasoning pass on effort models.
+ * `minimizeEffort`) and keeps the session's reasoning elsewhere; the cap goes out only where it
+ * cannot starve the reply ({@link capFits}). Leaves room for a short reasoning pass.
  */
-const PREDICTION_MAX_TOKENS = 1024;
+const PREDICTION_MAX_TOKENS = 4096;
 /** A prediction that has not arrived by then is no longer worth paying for or showing. */
 const PREDICTION_DEADLINE_MS = 15_000;
 /** Usage-ledger purpose, so session totals and `/stats` include prediction requests. */
@@ -43,13 +45,14 @@ const NON_WORD = /[^\p{L}\p{N}]+/gu;
 /**
  * The message a prediction is keyed on: the last one that reaches the model and is not an advisor
  * card. Silent advisor notes and rows kept out of context (an extension's stats line sent with
- * `excludeFromContext`) land after the turn without changing what the user would reply to.
+ * `excludeFromContext`) land after the turn without changing what the user would reply to. So does
+ * the eval runtime snapshot, which a resumed session appends after its transcript at startup.
  */
 function predictionAnchor(session: AgentViewSession): AgentMessage | undefined {
 	const messages = session.messages;
 	for (let i = messages.length - 1; i >= 0; i--) {
 		const message = messages[i];
-		if (isAdvisorCard(message) || isExcludedFromContext(message)) continue;
+		if (isAdvisorCard(message) || isExcludedFromContext(message) || isEvalStateContext(message)) continue;
 		return message;
 	}
 	return undefined;
@@ -122,6 +125,18 @@ export function parseComposerPredictions(reply: string, max: number): string[] |
 	return choices.length > 0 ? choices : undefined;
 }
 
+/**
+ * Whether the side turn takes {@link PREDICTION_MAX_TOKENS}: the cap reaches the provider without changing
+ * the request, and reasoning runs at the lowest effort or not at all. At the session's own effort (a model
+ * without per-message effort, e.g. Gemini through OpenRouter) thinking alone can spend the cap and end
+ * the turn with no reply.
+ */
+function capFits(session: AgentViewSession): boolean {
+	const model = session.model;
+	if (!model || !session.ephemeralMaxTokensPreservesRequest()) return false;
+	return !model.reasoning || shouldDisableReasoning(session.thinkingLevel) || takesPerMessageEffort(model);
+}
+
 /** The reply's alternatives, or its single prediction as the only one when alternatives are off. */
 function parseReply(reply: string, alternatives: boolean): string[] | undefined {
 	if (alternatives) return parseComposerPredictions(reply, MAX_PREDICTION_CHOICES);
@@ -144,6 +159,7 @@ export class ComposerPredictionController {
 	#abort: AbortController | undefined;
 	/** Reactive: the composer's ghost reads {@link choices}, so offering or retiring repaints it. */
 	readonly #prediction = signal<Prediction | undefined>(undefined);
+	#restoredBranch: { entryId: string; leafId: string | null; current: boolean } | undefined;
 
 	constructor(ctx: PredictionContext, options: { deadlineMs?: number; meterProvider?: MeterProvider } = {}) {
 		this.#ctx = ctx;
@@ -156,6 +172,74 @@ export class ComposerPredictionController {
 		const prediction = this.#prediction();
 		if (!prediction || !this.#isCurrent(prediction.source)) return undefined;
 		return prediction.choices;
+	}
+
+	/** Restore only an already-journaled reply on the active branch; never start a side turn. */
+	restore(): void {
+		this.cancel();
+		if (!cfgComposerPredictions.get(this.#ctx.settings) || this.#ctx.focusedAgentId !== undefined) return;
+		const session = this.#ctx.viewSession;
+		if (session.isStreaming || session.isCompacting || this.#ctx.composer.text()) return;
+		const branch = session.sessionManager.getBranch();
+		for (let index = branch.length - 1; index >= 0; index--) {
+			const entry = branch[index]!;
+			// The same rows `predictionAnchor` looks past, in either persisted form.
+			if (entry.type === "message") {
+				if (
+					!isAdvisorCard(entry.message) &&
+					!isExcludedFromContext(entry.message) &&
+					!isEvalStateContext(entry.message)
+				) {
+					return;
+				}
+			} else if (entry.type === "custom_message") {
+				if (
+					entry.customType !== "advisor" &&
+					entry.customType !== EVAL_STATE_CONTEXT_TYPE &&
+					!entry.excludeFromContext
+				) {
+					return;
+				}
+			} else if (entry.type === "compaction" || entry.type === "branch_summary" || entry.type === "reset_boundary") {
+				return;
+			} else if (entry.type === "model_usage" && entry.purpose === USAGE_PURPOSE) {
+				// A missing, failed, declined or never-offered latest reply must not revive an older prediction.
+				// Records written before `offered` existed are taken at their reply.
+				if (
+					entry.stopReason !== "stop" ||
+					entry.activeLeafId !== undefined ||
+					entry.completion?.offered === false ||
+					!entry.completion?.reply
+				) {
+					return;
+				}
+				const alternatives = cfgComposerPredictionAlternatives.get(this.#ctx.settings);
+				// Legacy records do not say whether newlines separated alternatives or wrapped one reply.
+				if (!alternatives && /[\r\n]/.test(entry.completion.reply.trim())) return;
+				const choices = parseReply(entry.completion.reply, alternatives);
+				if (!choices) return;
+				// Set before the signal: the composer re-reads `choices`, which checks this branch.
+				this.#restoredBranch = {
+					entryId: entry.id,
+					leafId: session.sessionManager.getLeafId(),
+					current: true,
+				};
+				this.#prediction.set({
+					choices,
+					source: {
+						session,
+						lastMessage: predictionAnchor(session),
+						sessionId: session.sessionManager.getSessionId(),
+						leafId: entry.parentId,
+						model: `${entry.provider}/${entry.model}`,
+					},
+					shownAt: undefined,
+					acceptDelayMs: undefined,
+					rank: undefined,
+				});
+				return;
+			}
+		}
 	}
 
 	/** Predict the next message for the turn that just completed, superseding any earlier prediction. */
@@ -208,6 +292,7 @@ export class ComposerPredictionController {
 		this.#abort?.abort();
 		this.#abort = undefined;
 		const prediction = this.#prediction.peek();
+		this.#restoredBranch = undefined;
 		if (!prediction) return;
 		// Resolved on retirement, so an accepted prediction counts the alternative the user kept.
 		const { source, choices, shownAt, rank, acceptDelayMs } = prediction;
@@ -237,27 +322,46 @@ export class ComposerPredictionController {
 	async #run(source: PredictionSource, abort: AbortController, alternatives: boolean): Promise<void> {
 		const startedAt = performance.now();
 		const deadline = AbortSignal.timeout(this.#deadlineMs);
-		let outcome: PredictionOutcome;
+		let outcome: PredictionOutcome = "error";
 		let offered: number | undefined;
+		let offeredReply: string | undefined;
+		// A finished reply's usage is journaled once the request settles, so its record can say whether the reply was
+		// offered. Attempts that did not finish are journaled as they arrive.
+		let pendingUsage: AssistantMessage | undefined;
 		try {
-			const { replyText } = await source.session.runEphemeralTurn({
+			const { replyText, assistantMessage } = await source.session.runEphemeralTurn({
 				promptText: prompt.render(composerPredictionPrompt, {
 					skip: SKIP_REPLY,
 					choices: alternatives ? MAX_PREDICTION_CHOICES : undefined,
 				}),
-				maxTokens: source.session.ephemeralMaxTokensPreservesRequest() ? PREDICTION_MAX_TOKENS : undefined,
+				maxTokens: capFits(source.session) ? PREDICTION_MAX_TOKENS : undefined,
 				minimizeEffort: true,
 				signal: AbortSignal.any([abort.signal, deadline]),
-				onUsage: message => this.#recordUsage(source, message),
+				onUsage: message => {
+					if (pendingUsage) this.#recordUsage(source, pendingUsage);
+					pendingUsage = undefined;
+					if (message.stopReason === "stop") pendingUsage = message;
+					else this.#recordUsage(source, message);
+				},
 			});
 			const choices = parseReply(replyText, alternatives);
+			if (!choices && assistantMessage.stopReason === "length") {
+				logger.debug("Composer prediction ran out of output tokens before a usable reply", {
+					model: source.model,
+					outputTokens: assistantMessage.usage.output,
+				});
+			}
 			outcome = this.#offer(source, abort, choices);
-			if (outcome === "offered") offered = choices?.length;
+			if (outcome === "offered") {
+				offered = choices?.length;
+				offeredReply = replyText;
+			}
 		} catch (error) {
 			outcome = abort.signal.aborted ? "cancelled" : deadline.aborted ? "timeout" : "error";
 			if (outcome === "error") logger.debug("Composer prediction failed", { error: String(error) });
 		} finally {
 			if (this.#abort === abort) this.#abort = undefined;
+			if (pendingUsage) this.#recordUsage(source, pendingUsage, offeredReply);
 		}
 		recordPredictionRequest(outcome, source.model, performance.now() - startedAt, offered, this.#meterProvider);
 	}
@@ -272,8 +376,20 @@ export class ComposerPredictionController {
 		return "offered";
 	}
 
-	#recordUsage(source: PredictionSource, message: AssistantMessage): void {
+	/**
+	 * Journal one billed attempt. A finished reply records whether it was `offered`, the only kind `restore()` revives;
+	 * an offered one keeps the text that was offered, which a provider's final message can lack.
+	 */
+	#recordUsage(source: PredictionSource, message: AssistantMessage, offeredReply?: string): void {
 		try {
+			// The prompt is a static template, so only the reply is kept.
+			const completion = completionRecord(undefined, message);
+			if (message.stopReason === "stop") {
+				completion.offered = offeredReply !== undefined;
+				if (offeredReply !== undefined && offeredReply.length <= COMPLETION_TEXT_MAX_CHARS) {
+					completion.reply = offeredReply;
+				}
+			}
 			source.session.sessionManager.appendModelUsage(
 				{
 					purpose: USAGE_PURPOSE,
@@ -285,8 +401,7 @@ export class ComposerPredictionController {
 					errorMessage: message.errorMessage,
 					duration: message.duration,
 					ttft: message.ttft,
-					// The prompt is a static template, so only the reply is kept.
-					completion: completionRecord(undefined, message),
+					completion,
 				},
 				{ sessionId: source.sessionId, parentId: source.leafId },
 			);
@@ -296,6 +411,21 @@ export class ComposerPredictionController {
 	}
 
 	#isCurrent(source: PredictionSource): boolean {
-		return this.#ctx.viewSession === source.session && predictionAnchor(source.session) === source.lastMessage;
+		const session = source.session;
+		if (
+			this.#ctx.viewSession !== session ||
+			session.sessionManager.getSessionId() !== source.sessionId ||
+			predictionAnchor(session) !== source.lastMessage
+		) {
+			return false;
+		}
+		const branch = this.#restoredBranch;
+		if (!branch) return true;
+		const leafId = session.sessionManager.getLeafId();
+		if (branch.leafId !== leafId) {
+			branch.leafId = leafId;
+			branch.current = session.sessionManager.getBranch().some(entry => entry.id === branch.entryId);
+		}
+		return branch.current;
 	}
 }
