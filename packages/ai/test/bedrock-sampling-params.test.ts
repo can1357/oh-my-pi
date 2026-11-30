@@ -14,7 +14,11 @@ const rejectsSampling = [
 // The shipped Grok rows come from the compiled catalog, not from buildModel (#13730).
 test("streamBedrock drops temperature and topP for the bundled Grok 4.6 row", async () => {
 	const model = getBundledModel<"bedrock-converse-stream">("amazon-bedrock", "us.xai.grok-4.6");
-	const body = await bedrockRequest<Payload>(model, BEDROCK_TEST_CONTEXT, { temperature: 0.5, topP: 0.9, maxTokens: 32 });
+	const body = await bedrockRequest<Payload>(model, BEDROCK_TEST_CONTEXT, {
+		temperature: 0.5,
+		topP: 0.9,
+		maxTokens: 32,
+	});
 	expect(body.inferenceConfig).toBeDefined();
 	expect("temperature" in body.inferenceConfig!).toBe(false);
 	expect("topP" in body.inferenceConfig!).toBe(false);
