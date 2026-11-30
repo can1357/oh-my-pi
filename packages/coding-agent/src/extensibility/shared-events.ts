@@ -373,7 +373,7 @@ export interface TodoReminderEvent {
 /** Identifies a tool invocation; shared by tool_call and tool_result payloads. */
 export interface ToolEventIdentity {
 	toolCallId: string;
-	/** ID of the eval or kernel-defined tool invocation that dispatched this call. Absent for direct calls. */
+	/** ID of the eval, kernel-defined tool, or `bash` invocation that dispatched this call. Absent for direct calls. */
 	parentToolCallId?: string;
 }
 

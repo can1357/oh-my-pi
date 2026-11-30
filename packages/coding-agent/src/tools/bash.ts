@@ -1142,8 +1142,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 	/**
 	 * Session tool commands for one embedded shell run, plus `o2ctl` while services can launch;
 	 * undefined when there are none. The handler lives as long as the run: `signal` is the run's
-	 * own, and every tool dispatch lands in `recorder`, after which `onChange` re-emits the run's
-	 * frame.
+	 * own, every tool dispatch runs as a child of `toolCallId` (its `parentToolCallId`), and every
+	 * dispatch lands in `recorder`, after which `onChange` re-emits the run's frame.
 	 */
 	#shellCommands(
 		names: readonly string[],
@@ -1163,7 +1163,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			session: this.session,
 			toolCallId: options.toolCallId,
 			signal: options.signal,
-			context: options.context,
+			context: options.context && { ...options.context, parentToolCallId: options.toolCallId },
 			onDispatch: (dispatch, index) => {
 				recorder.finish(dispatch, index);
 				onChange?.();
