@@ -1,0 +1,43 @@
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import * as path from "node:path";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { dotenvDefinesKey, dotenvFileNames } from "@oh-my-pi/pi-utils/launch-env";
+
+describe("dotenvFileNames", () => {
+	it("lists the project, mode, local and mode-local files, defaulting the mode to development", () => {
+		expect(dotenvFileNames("staging")).toEqual([".env", ".env.staging", ".env.local", ".env.staging.local"]);
+		expect(dotenvFileNames(undefined)).toEqual([".env", ".env.development", ".env.local", ".env.development.local"]);
+	});
+});
+
+describe("dotenvDefinesKey", () => {
+	let dir: TempDir;
+	beforeEach(() => {
+		dir = TempDir.createSync("@omp-launch-env-");
+	});
+	afterEach(async () => {
+		await dir.remove();
+	});
+
+	it("finds a key in the project dotenv file", async () => {
+		await Bun.write(path.join(dir.path(), ".env"), "OTHER=1\nWANTED=2\n");
+		expect(dotenvDefinesKey(dir.path(), "WANTED", undefined)).toBe(true);
+		expect(dotenvDefinesKey(dir.path(), "MISSING", undefined)).toBe(false);
+	});
+
+	it("finds a key written with colon syntax", async () => {
+		await Bun.write(path.join(dir.path(), ".env"), "WANTED: 2\n");
+		expect(dotenvDefinesKey(dir.path(), "WANTED", undefined)).toBe(true);
+	});
+
+	it("checks the default development files when NODE_ENV names another mode", async () => {
+		await Bun.write(path.join(dir.path(), ".env.development"), "WANTED=2\n");
+		expect(dotenvDefinesKey(dir.path(), "WANTED", "staging")).toBe(true);
+	});
+
+	it("finds a key in the file of the named mode", async () => {
+		await Bun.write(path.join(dir.path(), ".env.staging.local"), "WANTED=2\n");
+		expect(dotenvDefinesKey(dir.path(), "WANTED", "staging")).toBe(true);
+		expect(dotenvDefinesKey(dir.path(), "WANTED", "production")).toBe(false);
+	});
+});

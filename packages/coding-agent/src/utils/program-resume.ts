@@ -25,6 +25,7 @@ import { restartArgv } from "../cli/flag-tables";
 import { resolveRestartCmd } from "../subprocess/worker-client";
 
 import {
+	captureProgramResumePrefix,
 	captureProgramResumeToken,
 	getProgramResumePrefix,
 	getProgramResumeToken,
@@ -149,6 +150,7 @@ function writeClearNow(): void {
  */
 export function initProgramResume(source: ProgramResumeSource): void {
 	captureProgramResumeToken();
+	captureProgramResumePrefix(); // no-op after the CLI's startup capture; covers hosts that never run cli.ts
 	runtime.source = source;
 	runtime.disposed = false;
 	runtime.reportedKey = undefined;

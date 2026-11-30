@@ -54,29 +54,28 @@ function parseResumePrefix(raw: string): string[] | undefined {
 	return isValidProgram(words[0]) ? words : undefined;
 }
 
-/** Whether `raw` was in the environment omp was exec'd with, rather than injected by a dotenv file Bun autoloaded. */
-function isLaunchValue(raw: string, launchEnv?: Readonly<Record<string, string | undefined>>): boolean {
-	if (launchEnv) return launchEnv[RESUME_PREFIX_ENV] === raw;
-	const launched = readLaunchEnv();
-	if (launched) return launched.get(RESUME_PREFIX_ENV) === raw;
-	return !dotenvDefinesKey(process.cwd(), RESUME_PREFIX_ENV, process.env.NODE_ENV);
-}
-
 /**
- * Capture `OMP_RESUME_PREFIX` once at process start and delete it from
- * `process.env`. Later calls do nothing, and a
- * value a project dotenv file supplied is rejected: the terminal would run it
- * on restore. `launchEnv` overrides the exec-time environment, for tests.
+ * Capture `OMP_RESUME_PREFIX` once and delete it from `process.env`. Later calls
+ * do nothing. A value a project dotenv file supplied is rejected, since the
+ * terminal would run it on restore: it must be in the environment omp was
+ * exec'd with. `readLaunch` supplies that environment (a seam for tests).
  */
-export function captureProgramResumePrefix(launchEnv?: Readonly<Record<string, string | undefined>>): void {
+export function captureProgramResumePrefix(
+	readLaunch: () => ReadonlyMap<string, string> | undefined = readLaunchEnv,
+): void {
 	if (prefixCaptured) return;
 	prefixCaptured = true;
 	const raw = process.env[RESUME_PREFIX_ENV];
 	if (raw === undefined) return;
+	// Read the launch environment before deleting: without procfs it is a snapshot of this very env.
+	const launched = readLaunch();
 	try {
 		delete process.env[RESUME_PREFIX_ENV];
 	} catch {}
-	prefix = isLaunchValue(raw, launchEnv) ? parseResumePrefix(raw) : undefined;
+	const fromLauncher = launched
+		? launched.get(RESUME_PREFIX_ENV) === raw
+		: !dotenvDefinesKey(process.cwd(), RESUME_PREFIX_ENV, process.env.NODE_ENV);
+	prefix = fromLauncher ? parseResumePrefix(raw) : undefined;
 }
 
 /**

@@ -1,24 +1,12 @@
-import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { parseEnv } from "node:util";
 import { getAgentDir, getConfigRootDir, getProjectDir, refreshDirsFromEnv } from "./dirs";
-import { dotenvFileNames, readLaunchEnv } from "./launch-env";
+import { dotenvFileNames, isSafeEnvValue, parseEnvFile, readLaunchEnv } from "./launch-env";
 import { isBunTestRuntime } from "./test-runtime";
 
+export { isSafeEnvValue, isValidEnvName, parseEnvFile } from "./launch-env";
 export * from "./test-runtime";
 export * from "./worker-host";
-
-const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
-
-/**
- * Strict shell-identifier shape. Used for dotenv keys we accept into
- * `Bun.env` — those should be referenceable as `$NAME` from POSIX shells,
- * so we reject anything outside `[A-Za-z_][A-Za-z0-9_]*`.
- */
-export function isValidEnvName(name: string): boolean {
-	return ENV_NAME_RE.test(name);
-}
 
 /**
  * The only names that are genuinely unsafe to forward to a native `execve`
@@ -30,10 +18,6 @@ export function isValidEnvName(name: string): boolean {
  */
 export function isSafeEnvName(name: string): boolean {
 	return name.length > 0 && !name.includes("=") && !name.includes("\0");
-}
-
-export function isSafeEnvValue(value: string): boolean {
-	return !value.includes("\0");
 }
 
 export function isMacosMallocStackLoggingEnvName(name: string): boolean {
@@ -152,8 +136,9 @@ function filterChildShellEnvInternal(
 	let fallbackLaunchEnv: Record<string, string> | undefined;
 	let expandedFallbackLaunchEnv: Record<string, string> | undefined;
 	if (!runtimeLaunchEnvValues && nodeEnvName !== ".env.development") {
-		const fallbackModeEnv = parseEnvFile(path.join(cwd, ".env.development"));
-		const fallbackModeLocalEnv = parseEnvFile(path.join(cwd, ".env.development.local"));
+		const [, fallbackModeName, , fallbackModeLocalName] = dotenvFileNames(undefined);
+		const fallbackModeEnv = parseEnvFile(path.join(cwd, fallbackModeName));
+		const fallbackModeLocalEnv = parseEnvFile(path.join(cwd, fallbackModeLocalName));
 		const candidate = { ...projectEnv, ...fallbackModeEnv, ...localEnv, ...fallbackModeLocalEnv };
 		const expandedCandidate = {
 			...expandDotenvValues(projectEnv, result),
@@ -234,33 +219,6 @@ export function getDotenvEnvValues(
 	const values = new Set<string>();
 	filterChildShellEnvInternal(env, cwd, value => values.add(value));
 	return [...values];
-}
-
-/**
- * Parses a complete .env file with the runtime's dotenv grammar, then retains
- * only shell-identifier names and spawn-safe values before mirroring valid
- * `OMP_` variables to their `PI_` aliases.
- */
-export function parseEnvFile(filePath: string): Record<string, string> {
-	const result: Record<string, string> = {};
-	try {
-		const parsed = parseEnv(fs.readFileSync(filePath, "utf-8"));
-		for (const key in parsed) {
-			const value = parsed[key];
-			if (value !== undefined && isValidEnvName(key) && isSafeEnvValue(value)) result[key] = value;
-		}
-	} catch {
-		// File doesn't exist or can't be read - return empty result
-	}
-
-	// OMP_ overrides PI_
-	for (const k in result) {
-		if (k.startsWith("OMP_")) {
-			result[`PI_${k.slice(4)}`] = result[k];
-		}
-	}
-
-	return result;
 }
 
 // Eagerly parse the user's $HOME/.env and the current project's .env (from cwd)

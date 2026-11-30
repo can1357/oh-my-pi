@@ -11,8 +11,12 @@ import { parseEnv } from "node:util";
  * keeps the original exec environment in procfs, which is authoritative.
  * Returns `undefined` when no pre-dotenv snapshot is available.
  */
-export function readLaunchEnv(): ReadonlyMap<string, string> | undefined {
-	if (process.platform === "linux") {
+export function readLaunchEnv(options?: {
+	/** Read procfs on Linux (default true); tests turn it off to run the snapshot branch. */
+	procfs?: boolean;
+	execArgv?: readonly string[];
+}): ReadonlyMap<string, string> | undefined {
+	if (process.platform === "linux" && options?.procfs !== false) {
 		try {
 			const values = new Map<string, string>();
 			for (const entry of fs.readFileSync("/proc/self/environ", "utf8").split("\0")) {
@@ -22,13 +26,55 @@ export function readLaunchEnv(): ReadonlyMap<string, string> | undefined {
 			return values;
 		} catch {}
 	}
-	if (!process.execArgv.includes("--no-env-file")) return undefined;
+	if (!(options?.execArgv ?? process.execArgv).includes("--no-env-file")) return undefined;
 	const values = new Map<string, string>();
 	for (const key in Bun.env) {
 		const value = Bun.env[key];
 		if (value !== undefined) values.set(key, value);
 	}
 	return values;
+}
+
+const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/**
+ * Strict shell-identifier shape. Used for dotenv keys we accept into
+ * `Bun.env` — those should be referenceable as `$NAME` from POSIX shells,
+ * so we reject anything outside `[A-Za-z_][A-Za-z0-9_]*`.
+ */
+export function isValidEnvName(name: string): boolean {
+	return ENV_NAME_RE.test(name);
+}
+
+export function isSafeEnvValue(value: string): boolean {
+	return !value.includes("\0");
+}
+
+/**
+ * Parses a complete .env file with the runtime's dotenv grammar, then retains
+ * only shell-identifier names and spawn-safe values before mirroring valid
+ * `OMP_` variables to their `PI_` aliases.
+ */
+export function parseEnvFile(filePath: string): Record<string, string> {
+	const result: Record<string, string> = {};
+	try {
+		const parsed = parseEnv(fs.readFileSync(filePath, "utf-8"));
+		for (const key in parsed) {
+			const value = parsed[key];
+			if (value !== undefined && isValidEnvName(key) && isSafeEnvValue(value)) result[key] = value;
+		}
+	} catch {
+		// File doesn't exist or can't be read - return empty result
+	}
+
+	// OMP_ overrides PI_
+	for (const k in result) {
+		if (k.startsWith("OMP_")) {
+			result[`PI_${k.slice(4)}`] = result[k];
+		}
+	}
+
+	return result;
 }
 
 /** Dotenv file names Bun autoloads from the launch directory, in precedence-ascending order, for `nodeEnv` (default `development`). */
@@ -47,9 +93,7 @@ export function dotenvFileNames(
 export function dotenvDefinesKey(cwd: string, key: string, nodeEnv: string | undefined): boolean {
 	const names = new Set([...dotenvFileNames(nodeEnv), ...dotenvFileNames(undefined)]);
 	for (const name of names) {
-		try {
-			if (key in parseEnv(fs.readFileSync(path.join(cwd, name), "utf8"))) return true;
-		} catch {}
+		if (key in parseEnvFile(path.join(cwd, name))) return true;
 	}
 	return false;
 }

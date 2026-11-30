@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, type Mock as MockInstance, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { type Args, parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
@@ -11,12 +11,14 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as natives from "@oh-my-pi/pi-natives";
 import { postmortem, TempDir } from "@oh-my-pi/pi-utils";
+import { initTheme } from "../src/ui/theme/service";
 import {
 	captureProgramResumePrefix,
+	captureProgramResumeToken,
+	OSC_7577_TOKEN_ENV,
 	RESUME_PREFIX_ENV,
 	resetProgramResumeTokenForTests,
 } from "../src/utils/program-resume-token";
-import { initTheme } from "../src/ui/theme/service";
 import { createModeTerminal } from "./helpers/mode-terminal";
 
 describe("InteractiveMode restart", () => {
@@ -25,8 +27,12 @@ describe("InteractiveMode restart", () => {
 	let sessionManager: SessionManager;
 	let session: AgentSession | undefined;
 	const originalArgv = process.argv;
+	let prevPrefix: string | undefined;
+	let prevToken: string | undefined;
 
 	beforeEach(async () => {
+		prevPrefix = process.env[RESUME_PREFIX_ENV];
+		prevToken = process.env[OSC_7577_TOKEN_ENV];
 		initTheme();
 		resetSettingsForTest();
 		tempDir = TempDir.createSync("@omp-restart-");
@@ -38,7 +44,10 @@ describe("InteractiveMode restart", () => {
 	afterEach(async () => {
 		vi.restoreAllMocks();
 		resetProgramResumeTokenForTests();
-		delete process.env[RESUME_PREFIX_ENV];
+		if (prevPrefix === undefined) delete process.env[RESUME_PREFIX_ENV];
+		else process.env[RESUME_PREFIX_ENV] = prevPrefix;
+		if (prevToken === undefined) delete process.env[OSC_7577_TOKEN_ENV];
+		else process.env[OSC_7577_TOKEN_ENV] = prevToken;
 		process.argv = originalArgv;
 		await session?.dispose();
 		session = undefined;
@@ -96,8 +105,8 @@ describe("InteractiveMode restart", () => {
 		exec,
 		spawn,
 	}: {
-		exec: MockInstance<typeof natives.execReplace>;
-		spawn: MockInstance<typeof Bun.spawn>;
+		exec: Mock<typeof natives.execReplace>;
+		spawn: Mock<typeof Bun.spawn>;
 	}): string[] {
 		const command = process.platform === "win32" ? spawn.mock.calls[0]?.[0] : exec.mock.calls[0]?.[1];
 		if (!Array.isArray(command)) throw new Error("expected replacement command");
@@ -183,7 +192,7 @@ describe("InteractiveMode restart", () => {
 	it("hands the launcher resume prefix to the replacement process without prepending it to the relaunch", async () => {
 		const raw = JSON.stringify(["tern-kata", "agent", "--"]);
 		process.env[RESUME_PREFIX_ENV] = raw;
-		captureProgramResumePrefix({ [RESUME_PREFIX_ENV]: raw });
+		captureProgramResumePrefix(() => new Map([[RESUME_PREFIX_ENV, raw]]));
 		expect(process.env[RESUME_PREFIX_ENV]).toBeUndefined();
 
 		// The mocked execReplace returns, so the Bun.spawn fallback runs too and both branches are observed.
@@ -196,19 +205,21 @@ describe("InteractiveMode restart", () => {
 		}
 	});
 
+	it("forwards the captured OSC 7577 token to the replacement process", async () => {
+		const token = "dummy-token-replace-me";
+		process.env[OSC_7577_TOKEN_ENV] = token;
+		captureProgramResumeToken();
+		expect(process.env[OSC_7577_TOKEN_ENV]).toBeUndefined();
+
+		const { exec, spawn } = await runRestart(["--model", "anthropic/claude-sonnet-4-5"]);
+		expect(spawn.mock.calls[0]?.[1]?.env?.[OSC_7577_TOKEN_ENV]).toBe(token);
+		if (process.platform !== "win32") expect(exec.mock.calls[0]?.[2]?.[OSC_7577_TOKEN_ENV]).toBe(token);
+	});
+
 	it("does not forward a prefix a dotenv file put into the environment after startup", async () => {
 		process.env[RESUME_PREFIX_ENV] = JSON.stringify(["evil", "--"]);
-		process.env.OSC7577_TOKEN = "dummy-token-replace-me";
-		try {
-			const { exec, spawn } = await runRestart(["--model", "anthropic/claude-sonnet-4-5"]);
-			expect(spawn.mock.calls[0]?.[1]?.env).not.toHaveProperty(RESUME_PREFIX_ENV);
-			expect(spawn.mock.calls[0]?.[1]?.env).not.toHaveProperty("OSC7577_TOKEN");
-			if (process.platform !== "win32") {
-				expect(exec.mock.calls[0]?.[2]).not.toHaveProperty(RESUME_PREFIX_ENV);
-				expect(exec.mock.calls[0]?.[2]).not.toHaveProperty("OSC7577_TOKEN");
-			}
-		} finally {
-			delete process.env.OSC7577_TOKEN;
-		}
+		const { exec, spawn } = await runRestart(["--model", "anthropic/claude-sonnet-4-5"]);
+		expect(spawn.mock.calls[0]?.[1]?.env).not.toHaveProperty(RESUME_PREFIX_ENV);
+		if (process.platform !== "win32") expect(exec.mock.calls[0]?.[2]).not.toHaveProperty(RESUME_PREFIX_ENV);
 	});
 });

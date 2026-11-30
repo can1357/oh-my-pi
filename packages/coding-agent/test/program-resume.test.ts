@@ -1,7 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as crypto from "node:crypto";
-import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import {
 	clearProgramResume,
@@ -20,6 +18,8 @@ import {
 	OSC_7577_TOKEN_ENV,
 	RESUME_PREFIX_ENV,
 } from "@oh-my-pi/pi-coding-agent/utils/program-resume-token";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { readLaunchEnv } from "@oh-my-pi/pi-utils/launch-env";
 import { captureTerminalWrites } from "./helpers/Ucodingagen27";
 
 const SPEC_TOKEN = "dummy-token-replace-me";
@@ -195,7 +195,7 @@ describe("OSC 7577 program resume reporting", () => {
 		function startup(raw: string, launched: string | null = raw) {
 			process.env[OSC_7577_TOKEN_ENV] = SPEC_TOKEN;
 			process.env[RESUME_PREFIX_ENV] = raw;
-			captureProgramResumePrefix({ [RESUME_PREFIX_ENV]: launched ?? undefined });
+			captureProgramResumePrefix(() => new Map(launched === null ? [] : [[RESUME_PREFIX_ENV, launched]]));
 		}
 		const OMP_ONLY = ["/usr/local/bin/omp", "--restore", "/tmp/sessions/abc.jsonl"];
 
@@ -279,60 +279,87 @@ describe("OSC 7577 program resume reporting", () => {
 			startup(JSON.stringify(["tern-kata", "--"]));
 			const evil = JSON.stringify(["evil", "--"]);
 			process.env[RESUME_PREFIX_ENV] = evil;
-			captureProgramResumePrefix({ [RESUME_PREFIX_ENV]: evil });
+			captureProgramResumePrefix(() => new Map([[RESUME_PREFIX_ENV, evil]]));
 			start("/tmp/sessions/abc.jsonl");
 			expect(decodeArgv(latest(1).argv).slice(0, 2)).toEqual(["tern-kata", "--"]);
 		});
 
+		it("accepts a launcher value when the launch environment is a snapshot of the live env (no procfs)", () => {
+			const raw = JSON.stringify(["tern-kata", "--"]);
+			process.env[OSC_7577_TOKEN_ENV] = SPEC_TOKEN;
+			process.env[RESUME_PREFIX_ENV] = raw;
+			captureProgramResumePrefix(() => readLaunchEnv({ procfs: false, execArgv: ["--no-env-file"] }));
+			start("/tmp/sessions/abc.jsonl");
+			expect(decodeArgv(latest(1).argv).slice(0, 2)).toEqual(["tern-kata", "--"]);
+		});
+
+		it("removes the prefix from the env in initProgramResume for hosts that never ran the CLI startup capture", () => {
+			process.env[OSC_7577_TOKEN_ENV] = SPEC_TOKEN;
+			// Set in-process, so it is not in the real launch environment and is rejected; removal shows the capture ran.
+			process.env[RESUME_PREFIX_ENV] = JSON.stringify(["tern-kata", "--"]);
+			start("/tmp/sessions/abc.jsonl");
+			expect(process.env[RESUME_PREFIX_ENV]).toBeUndefined();
+		});
+
 		describe("provenance in a real process", () => {
 			const tokenModule = path.resolve(import.meta.dir, "../src/utils/program-resume-token.ts");
+			const envModule = path.resolve(import.meta.dir, "../../utils/src/env.ts");
 			const value = JSON.stringify(["tern-kata", "--"]);
-			let cwd: string;
+			let dir: TempDir;
 			beforeEach(() => {
-				cwd = fs.mkdtempSync(path.join(os.tmpdir(), "resume-prefix-"));
+				dir = TempDir.createSync("@omp-resume-prefix-");
 			});
-			afterEach(() => {
-				fs.rmSync(cwd, { recursive: true, force: true });
+			afterEach(async () => {
+				await dir.remove();
 			});
 
-			/** Capture in a fresh bun process started in `cwd`; returns what it ended up with. */
-			function capture(launchEnv: Record<string, string>): { prefix: string[] | null; leaked: boolean } {
-				const script = `const m = await import(${JSON.stringify(tokenModule)}); m.captureProgramResumePrefix();
-console.log(JSON.stringify({ prefix: m.getProgramResumePrefix() ?? null, leaked: ${JSON.stringify(RESUME_PREFIX_ENV)} in process.env }));`;
+			/** Run `source` as a script in `dir` under a fresh bun process whose launch env is the test env plus `launchEnv`. */
+			async function run(source: string, launchEnv: Record<string, string>, agentDir?: string): Promise<unknown> {
+				const script = path.join(dir.path(), "script.ts");
+				await Bun.write(script, source);
 				const env: Record<string, string> = {};
 				for (const key in process.env) {
 					const v = process.env[key];
 					if (v !== undefined && key !== RESUME_PREFIX_ENV) env[key] = v;
 				}
-				const result = Bun.spawnSync([process.execPath, "-e", script], { cwd, env: { ...env, ...launchEnv } });
+				if (agentDir) env.PI_CODING_AGENT_DIR = agentDir;
+				const result = Bun.spawnSync([process.execPath, script], {
+					cwd: dir.path(),
+					env: { ...env, ...launchEnv },
+				});
 				if (result.exitCode !== 0) throw new Error(result.stderr.toString());
 				return JSON.parse(result.stdout.toString());
 			}
 
-			it("rejects a value only a project dotenv file defines", () => {
-				fs.writeFileSync(path.join(cwd, ".env"), `${RESUME_PREFIX_ENV}='${value}'\n`);
-				expect(capture({})).toEqual({ prefix: null, leaked: false });
+			const captureScript = `import { captureProgramResumePrefix, getProgramResumePrefix, RESUME_PREFIX_ENV } from ${JSON.stringify(tokenModule)};
+const loaded = process.env[RESUME_PREFIX_ENV] ?? null;
+captureProgramResumePrefix();
+console.log(JSON.stringify({ loaded, prefix: getProgramResumePrefix() ?? null, leaked: RESUME_PREFIX_ENV in process.env }));
+`;
+
+			it("rejects a value only a project dotenv file defines", async () => {
+				await Bun.write(path.join(dir.path(), ".env"), `${RESUME_PREFIX_ENV}='${value}'\n`);
+				// `loaded` is the positive control: Bun did put the dotenv value into the env before capture.
+				expect(await run(captureScript, {})).toEqual({ loaded: value, prefix: null, leaked: false });
 			});
 
-			it("accepts a value present in the launch environment", () => {
-				expect(capture({ [RESUME_PREFIX_ENV]: value })).toEqual({ prefix: ["tern-kata", "--"], leaked: false });
-			});
-
-			it("does not load pi-utils/env, whose dotenv loading must wait for --profile", () => {
-				const agentDir = path.join(cwd, "agent");
-				fs.mkdirSync(agentDir);
-				fs.writeFileSync(path.join(agentDir, ".env"), "RESUME_PREFIX_SENTINEL=1\n");
-				const script = `await import(${JSON.stringify(tokenModule)});
-const before = process.env.RESUME_PREFIX_SENTINEL;
-await import("@oh-my-pi/pi-utils/env");
-console.log(JSON.stringify({ before: before ?? null, after: process.env.RESUME_PREFIX_SENTINEL ?? null }));`;
-				const result = Bun.spawnSync([process.execPath, "-e", script], {
-					cwd: path.resolve(import.meta.dir, ".."),
-					env: { ...process.env, PI_CODING_AGENT_DIR: agentDir },
+			it("accepts a value present in the launch environment", async () => {
+				expect(await run(captureScript, { [RESUME_PREFIX_ENV]: value })).toEqual({
+					loaded: value,
+					prefix: ["tern-kata", "--"],
+					leaked: false,
 				});
-				if (result.exitCode !== 0) throw new Error(result.stderr.toString());
-				// The second import proves the sentinel is loadable, so `before` being null is meaningful.
-				expect(JSON.parse(result.stdout.toString())).toEqual({ before: null, after: "1" });
+			});
+
+			it("does not load pi-utils/env, whose dotenv loading must wait for --profile", async () => {
+				const agentDir = path.join(dir.path(), "agent");
+				await Bun.write(path.join(agentDir, ".env"), "RESUME_PREFIX_SENTINEL=1\n");
+				const probe = `console.log(JSON.stringify(process.env.RESUME_PREFIX_SENTINEL ?? null));\n`;
+				const tokenOnly = `import ${JSON.stringify(tokenModule)};\n${probe}`;
+				const withEnv = `import ${JSON.stringify(tokenModule)};\nimport ${JSON.stringify(envModule)};\n${probe}`;
+				expect(await run(tokenOnly, {}, agentDir)).toBeNull();
+				// Control: the sentinel is loadable, so the null above means the token module did not load pi-utils/env.
+				expect(await run(withEnv, {}, agentDir)).toBe("1");
 			});
 		});
 	});
