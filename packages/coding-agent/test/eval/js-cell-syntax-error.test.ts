@@ -173,9 +173,10 @@ const STATEMENT_FOLLOWERS = [
 	"inx",
 	"\\u0062",
 	"\\u{62}",
+	"b\\u0020",
 ];
 
-// A template followed by a continuation the grammar accepts, or by a name after a space. No early close.
+// A template followed by a continuation the grammar accepts, by a name after a space, or by a name on the next line. No early close.
 const NO_EARLY_CLOSE_TAILS = [
 	" in {}",
 	" instanceof Object",
