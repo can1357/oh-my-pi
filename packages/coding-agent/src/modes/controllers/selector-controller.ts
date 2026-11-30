@@ -7,7 +7,14 @@ import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { type JSXNode, type KeyEvent, signal, type UiNode, untrack } from "@oh-my-pi/pi-tui";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { actionKey, formatKeyHint } from "../../ui/keys/hints";
-import { getAgentDir, getProjectDir, logger, normalizePathForComparison, sanitizeText } from "@oh-my-pi/pi-utils";
+import {
+	errorMessage,
+	getAgentDir,
+	getProjectDir,
+	logger,
+	normalizePathForComparison,
+	sanitizeText,
+} from "@oh-my-pi/pi-utils";
 import { ADVISOR_DEFAULT_TOOL_NAMES } from "../../advisor/advise-tool";
 import { loadWatchdogConfigFile, resolveAdvisorConfigEditPath, saveWatchdogConfigFile } from "../../advisor/config";
 import { reset as resetCapabilities } from "../../capability";
@@ -27,6 +34,7 @@ import { resolveAdvisorRoleSelection, resolveModelRoleValue } from "../../config
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { formatModelSelectorValue } from "../../config/model-selector";
 import { getRoleInfo } from "../../config/model-roles";
+import { configuredProviderIconValue, saveProviderIcon } from "../../config/provider-icons";
 import { settings } from "../../config/settings";
 import { createSettingsHost } from "../../config/settings-ui";
 import { createPluginSettingsHost } from "../../extensibility/plugins/settings-host";
@@ -128,6 +136,12 @@ import { ModelHub, type ModelHubProps } from "../../ui/overlays/pickers/model-hu
 import type { ModelHubState } from "../../ui/overlays/pickers/model-hub-state";
 import { ModelPicker, type ModelPickerProps, prewarmModelPicker } from "../../ui/overlays/pickers/model-picker";
 import { type OAuthAuthState, OAuthSelector } from "../../ui/overlays/pickers/oauth-selector";
+import {
+	PICTURE_EXTENSIONS,
+	PictureBrowser,
+	ProviderIconSheet,
+} from "../../ui/overlays/pickers/provider-icon-selector";
+import { chooseFile } from "../../utils/file-dialog";
 import { ResetUsageSelector } from "../../ui/overlays/pickers/reset-usage-selector";
 import { hasRewindPoint, RewindSelector } from "../../ui/overlays/pickers/rewind-selector";
 import { SessionAccountSelector } from "../../ui/overlays/pickers/session-account-selector";
@@ -1233,6 +1247,7 @@ export class SelectorController {
 				void this.#loginThenReopenModelHub(providerId);
 			},
 			onManageAccess: url => openPath(url),
+			onPickProviderIcon: providerId => this.#showProviderIconSelector(providerId),
 			onCatalogRefreshed: async () => {
 				await this.ctx.session.refreshScopedModels();
 				return this.ctx.session.scopedModels;
@@ -1333,6 +1348,52 @@ export class SelectorController {
 				}),
 			{ onClose: () => (closed = true) },
 		);
+	}
+
+	/**
+	 * The icon sheet over the model hub (Tern): saves the pick to models.yml as
+	 * `providerIcons.<id>`; every picker shows the new mark at once.
+	 */
+	#showProviderIconSelector(providerId: string): void {
+		const registry = this.ctx.session.modelRegistry;
+		const configPath = registry.modelsConfigPath();
+		const handle = this.ctx.shell.overlays.show(() =>
+			ProviderIconSheet({
+				providerId,
+				current: configuredProviderIconValue(providerId),
+				choosePicture: () => this.#choosePicture(),
+				onSave: choice => {
+					handle.close();
+					const name = connectedProviderName(providerId);
+					saveProviderIcon(configPath, providerId, choice).then(
+						() => this.ctx.showStatus(choice.kind === "default" ? `${name} icon reset` : `${name} icon saved`),
+						error => this.ctx.showError(`Could not set the ${name} icon: ${errorMessage(error)}`),
+					);
+				},
+				onCancel: () => handle.close(),
+			}),
+		);
+	}
+
+	/** A picture file from the desktop's dialog, else (over SSH, no display) from the in-terminal browser. */
+	async #choosePicture(): Promise<string | undefined> {
+		const dialog = await chooseFile({ title: "Choose a picture", label: "Pictures", extensions: PICTURE_EXTENSIONS });
+		if (dialog.kind === "picked") return dialog.path;
+		if (dialog.kind === "cancelled") return undefined;
+		const { promise, resolve } = Promise.withResolvers<string | undefined>();
+		const handle = this.ctx.shell.overlays.show(
+			() =>
+				PictureBrowser({
+					cwd: this.ctx.sessionManager.getCwd(),
+					onPick: file => {
+						resolve(file);
+						handle.close();
+					},
+					onCancel: () => handle.close(),
+				}),
+			{ focus: pickerFocus, onClose: () => resolve(undefined) },
+		);
+		return promise;
 	}
 
 	/** /login round-trip for a locked provider; reopen the hub on that provider only after a successful login. */
