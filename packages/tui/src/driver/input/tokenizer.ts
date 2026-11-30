@@ -766,11 +766,9 @@ export class InputTokenizer {
 		this.#cancelPasteWatchdog = this.#clock.schedule(this.#pasteTimeout, () => {
 			this.#cancelPasteWatchdog = null;
 			this.#endPaste("");
-			// A lost end marker must not swallow the keys typed after it; an open terminal message stays on the report path.
-			const held = TSP_OPENERS.some(prefix => this.#dropTail.startsWith(prefix)) ? this.#dropTail : "";
+			// A lost end marker must not swallow the keys typed after it.
 			this.#pasteDrop = false;
 			this.#dropTail = "";
-			if (held) this.#append(held);
 		});
 	}
 
@@ -901,14 +899,10 @@ export class InputTokenizer {
 			const open = paste.pending;
 			paste.pending = "";
 			this.#pasteDrop = true;
-			try {
-				// The paste sink may call clear(), which ends the drop; then nothing more of this read is delivered.
-				this.#endPaste("");
-			} finally {
-				// endPaste cancels the watchdog before the sink runs, so a throwing sink must not leave the drop without one.
-				if (this.#pasteDrop) this.#armPasteWatchdog();
-			}
+			// The paste sink may call clear(), which ends the drop; then nothing more of this read is delivered.
+			this.#endPaste("");
 			if (!this.#pasteDrop) return;
+			this.#armPasteWatchdog();
 			this.#feedPasteDrop(open);
 			return;
 		}
