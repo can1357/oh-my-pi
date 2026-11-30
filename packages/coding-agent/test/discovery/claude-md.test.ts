@@ -1,209 +1,63 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import { type ContextFile, contextFileCapability } from "@oh-my-pi/pi-coding-agent/capability/context-file";
-import type { LoadContext } from "@oh-my-pi/pi-coding-agent/capability/types";
 import { loadCapability } from "@oh-my-pi/pi-coding-agent/discovery";
 import { loadClaudeMd } from "@oh-my-pi/pi-coding-agent/discovery/claude-md";
-import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
-
-function writeClaude(filePath: string, content: string): void {
-	fs.mkdirSync(path.dirname(filePath), { recursive: true });
-	fs.writeFileSync(filePath, content);
-}
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { writeFiles } from "../helpers/tcodingagen30-discovery-context";
 
 describe("standalone CLAUDE.md discovery", () => {
-	let tempDir!: string;
+	// [home, repoRoot, cwd, dirs holding CLAUDE.md, expected dirs in load order]
+	test.each<[string, string | null, string, string[], string[]]>([
+		// Finds workspace context above a nested repository without loading home context.
+		["home", "home/ws/repo", "home/ws/repo/src", ["home/ws/repo", "home/ws", "home"], ["home/ws/repo", "home/ws"]],
+		// Without a repository root under home, loads cwd, intermediate, and home context.
+		["home", null, "home/ws/p/svc", ["home/ws/p/svc", "home/ws/p", "home"], ["home/ws/p/svc", "home/ws/p", "home"]],
+		// Includes home context when the repository root is above home.
+		["ws/user", "ws", "ws/user/project", ["ws", "ws/user"], ["ws/user", "ws"]],
+		// Keeps the repository root boundary when the repository is outside home.
+		["home", "ws/svc", "ws/svc/src", ["ws/svc", "ws"], ["ws/svc"]],
+		// Skips CLAUDE.md inside a hidden owner directory.
+		["home", "home/repo", "home/repo/.hidden/svc", ["home/repo/.hidden", "home/repo"], ["home/repo"]],
+		// Loads the repository-root CLAUDE.md when the repository root is home.
+		["home", "home", "home/project", ["home"], ["home"]],
+	])("home=%p repoRoot=%p cwd=%p", async (home, repoRoot, cwd, dirs, expected) => {
+		using tmp = TempDir.createSync("@pi-claude-md-");
+		fs.mkdirSync(tmp.join(cwd), { recursive: true });
+		await writeFiles(tmp.path(), Object.fromEntries(dirs.map(dir => [path.join(dir, "CLAUDE.md"), "context"])));
 
-	beforeEach(() => {
-		tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-claude-md-"));
-	});
+		const result = await loadClaudeMd({
+			cwd: tmp.join(cwd),
+			home: tmp.join(home),
+			repoRoot: repoRoot === null ? null : tmp.join(repoRoot),
+		});
 
-	afterEach(() => {
-		removeSyncWithRetries(tempDir);
-	});
-
-	test("finds workspace CLAUDE.md above a nested repository without loading home context", async () => {
-		const home = path.join(tempDir, "home");
-		const workspaceRoot = path.join(home, "repos", "writer");
-		const repoRoot = path.join(workspaceRoot, "internal", "service");
-		const cwd = path.join(repoRoot, "src");
-		fs.mkdirSync(cwd, { recursive: true });
-
-		const repoClaude = path.join(repoRoot, "CLAUDE.md");
-		const workspaceClaude = path.join(workspaceRoot, "CLAUDE.md");
-		const homeClaude = path.join(home, "CLAUDE.md");
-		writeClaude(repoClaude, "repo context");
-		writeClaude(workspaceClaude, "workspace context");
-		writeClaude(homeClaude, "home context");
-
-		const context: LoadContext = { cwd, home, repoRoot };
-		const result = await loadClaudeMd(context);
-
-		expect(result.items.map(file => file.path)).toEqual([repoClaude, workspaceClaude]);
-	});
-
-	test("loads cwd and intermediate context with no repository root under home", async () => {
-		const home = path.join(tempDir, "home");
-		const workspaceRoot = path.join(home, "workspace");
-		const intermediate = path.join(workspaceRoot, "packages");
-		const cwd = path.join(intermediate, "service");
-		fs.mkdirSync(cwd, { recursive: true });
-
-		const cwdClaude = path.join(cwd, "CLAUDE.md");
-		const intermediateClaude = path.join(intermediate, "CLAUDE.md");
-		const homeClaude = path.join(home, "CLAUDE.md");
-		writeClaude(cwdClaude, "cwd context");
-		writeClaude(intermediateClaude, "intermediate context");
-		writeClaude(homeClaude, "home context");
-
-		const context: LoadContext = { cwd, home, repoRoot: null };
-		const result = await loadClaudeMd(context);
-
-		expect(result.items.map(file => file.path)).toEqual([cwdClaude, intermediateClaude, homeClaude]);
-	});
-
-	test("includes home context when the repository root is above home", async () => {
-		const workspaceRoot = path.join(tempDir, "workspace");
-		const home = path.join(workspaceRoot, "user");
-		const repoRoot = workspaceRoot;
-		const cwd = path.join(home, "project");
-		fs.mkdirSync(cwd, { recursive: true });
-
-		const repoClaude = path.join(repoRoot, "CLAUDE.md");
-		const homeClaude = path.join(home, "CLAUDE.md");
-		writeClaude(repoClaude, "repo context");
-		writeClaude(homeClaude, "home context");
-
-		const context: LoadContext = { cwd, home, repoRoot };
-		const result = await loadClaudeMd(context);
-
-		expect(result.items.map(file => file.path)).toEqual([homeClaude, repoClaude]);
-	});
-
-	test("keeps the repository root boundary when the repository is outside home", async () => {
-		const home = path.join(tempDir, "home");
-		const workspaceRoot = path.join(tempDir, "workspace");
-		const repoRoot = path.join(workspaceRoot, "service");
-		const cwd = path.join(repoRoot, "src");
-		fs.mkdirSync(cwd, { recursive: true });
-
-		const repoClaude = path.join(repoRoot, "CLAUDE.md");
-		const workspaceClaude = path.join(workspaceRoot, "CLAUDE.md");
-		writeClaude(repoClaude, "repo context");
-		writeClaude(workspaceClaude, "workspace context");
-
-		const context: LoadContext = { cwd, home, repoRoot };
-		const result = await loadClaudeMd(context);
-
-		expect(result.items.map(file => file.path)).toEqual([repoClaude]);
-	});
-
-	test("skips CLAUDE.md inside a hidden owner directory", async () => {
-		const home = path.join(tempDir, "home");
-		const repoRoot = path.join(home, "repo");
-		const hiddenRoot = path.join(repoRoot, ".hidden");
-		const cwd = path.join(hiddenRoot, "service");
-		fs.mkdirSync(cwd, { recursive: true });
-
-		const hiddenClaude = path.join(hiddenRoot, "CLAUDE.md");
-		const repoClaude = path.join(repoRoot, "CLAUDE.md");
-		writeClaude(hiddenClaude, "hidden context");
-		writeClaude(repoClaude, "repo context");
-
-		const context: LoadContext = { cwd, home, repoRoot };
-		const result = await loadClaudeMd(context);
-
-		expect(result.items.map(file => file.path)).toEqual([repoClaude]);
-	});
-
-	test("loads the repository-root CLAUDE.md when the repository root is home", async () => {
-		const home = path.join(tempDir, "home");
-		const repoRoot = home;
-		const cwd = path.join(home, "project");
-		fs.mkdirSync(cwd, { recursive: true });
-
-		const homeClaude = path.join(home, "CLAUDE.md");
-		writeClaude(homeClaude, "repo root context");
-
-		const context: LoadContext = { cwd, home, repoRoot };
-		const result = await loadClaudeMd(context);
-
-		expect(result.items.map(file => file.path)).toEqual([homeClaude]);
+		expect(result.items.map(file => file.path)).toEqual(expected.map(dir => tmp.join(dir, "CLAUDE.md")));
 	});
 });
 
 describe("claude-md final registration and precedence", () => {
-	let tempDir!: string;
+	const atProjectDepth = (depth: number) => (file: ContextFile) => file.level === "project" && file.depth === depth;
+	const fromClaudeMd = (file: ContextFile) => file._source.providerName === "CLAUDE.md";
 
-	beforeEach(() => {
-		tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-claude-md-reg-"));
-	});
+	test.each([
+		// Standalone CLAUDE.md files register through the context-file capability.
+		[{ "CLAUDE.md": "root context", "src/CLAUDE.md": "cwd context" }, fromClaudeMd, ["src/CLAUDE.md", "CLAUDE.md"]],
+		// .claude/CLAUDE.md shadows standalone CLAUDE.md at the same depth.
+		[{ "src/.claude/CLAUDE.md": "a", "src/CLAUDE.md": "b" }, atProjectDepth(0), ["src/.claude/CLAUDE.md"]],
+		// Standalone AGENTS.md wins the depth tie against standalone CLAUDE.md.
+		[{ "CLAUDE.md": "claude context", "AGENTS.md": "agents context" }, atProjectDepth(1), ["AGENTS.md"]],
+		// Empty standalone files do not claim a depth scope.
+		[{ "AGENTS.md": "", "CLAUDE.md": "claude context" }, atProjectDepth(1), ["CLAUDE.md"]],
+	])("files %p", async (files, select, expected) => {
+		using tmp = TempDir.createSync("@pi-claude-md-reg-");
+		fs.mkdirSync(tmp.join(".git"));
+		fs.mkdirSync(tmp.join("src"));
+		await writeFiles(tmp.path(), files);
 
-	afterEach(() => {
-		removeSyncWithRetries(tempDir);
-	});
+		const result = await loadCapability<ContextFile>(contextFileCapability.id, { cwd: tmp.join("src") });
 
-	test("registers and loads standalone root CLAUDE.md through the capability", async () => {
-		const repoRoot = path.join(tempDir, "repo");
-		const cwd = path.join(repoRoot, "src");
-		fs.mkdirSync(path.join(repoRoot, ".git"), { recursive: true });
-		fs.mkdirSync(cwd, { recursive: true });
-		writeClaude(path.join(repoRoot, "CLAUDE.md"), "root context");
-		writeClaude(path.join(cwd, "CLAUDE.md"), "cwd context");
-
-		const result = await loadCapability<ContextFile>(contextFileCapability.id, { cwd });
-
-		const claudeFiles = result.items.filter(file => file._source.providerName === "CLAUDE.md");
-		expect(claudeFiles.map(file => file.path)).toEqual([
-			path.join(cwd, "CLAUDE.md"),
-			path.join(repoRoot, "CLAUDE.md"),
-		]);
-	});
-
-	test(".claude/CLAUDE.md shadows standalone CLAUDE.md at the same depth", async () => {
-		const repoRoot = path.join(tempDir, "repo");
-		const cwd = path.join(repoRoot, "src");
-		fs.mkdirSync(path.join(repoRoot, ".git"), { recursive: true });
-		fs.mkdirSync(path.join(cwd, ".claude"), { recursive: true });
-		writeClaude(path.join(cwd, ".claude", "CLAUDE.md"), "config-dir context");
-		writeClaude(path.join(cwd, "CLAUDE.md"), "standalone context");
-
-		const result = await loadCapability<ContextFile>(contextFileCapability.id, { cwd });
-
-		expect(result.items.filter(file => file.level === "project" && file.depth === 0).map(file => file.path)).toEqual([
-			path.join(cwd, ".claude", "CLAUDE.md"),
-		]);
-	});
-
-	test("standalone AGENTS.md wins the depth tie against standalone CLAUDE.md", async () => {
-		const repoRoot = path.join(tempDir, "repo");
-		const cwd = path.join(repoRoot, "src");
-		fs.mkdirSync(path.join(repoRoot, ".git"), { recursive: true });
-		fs.mkdirSync(cwd, { recursive: true });
-		writeClaude(path.join(repoRoot, "CLAUDE.md"), "claude context");
-		writeClaude(path.join(repoRoot, "AGENTS.md"), "agents context");
-
-		const result = await loadCapability<ContextFile>(contextFileCapability.id, { cwd });
-
-		expect(result.items.filter(file => file.level === "project" && file.depth === 1).map(file => file.path)).toEqual([
-			path.join(repoRoot, "AGENTS.md"),
-		]);
-	});
-
-	test("empty standalone files do not claim a depth scope", async () => {
-		const repoRoot = path.join(tempDir, "repo");
-		const cwd = path.join(repoRoot, "src");
-		fs.mkdirSync(path.join(repoRoot, ".git"), { recursive: true });
-		fs.mkdirSync(cwd, { recursive: true });
-		writeClaude(path.join(repoRoot, "AGENTS.md"), "");
-		writeClaude(path.join(repoRoot, "CLAUDE.md"), "claude context");
-
-		const result = await loadCapability<ContextFile>(contextFileCapability.id, { cwd });
-
-		expect(result.items.filter(file => file.level === "project" && file.depth === 1).map(file => file.path)).toEqual([
-			path.join(repoRoot, "CLAUDE.md"),
-		]);
+		expect(result.items.filter(select).map(file => file.path)).toEqual(expected.map(rel => tmp.join(rel)));
 	});
 });

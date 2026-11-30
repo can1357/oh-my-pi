@@ -1,7 +1,8 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
 import * as path from "node:path";
 import { type AgentMessage, Tokenizer } from "@oh-my-pi/pi-agent-core";
 import {
+	type CompactionPreparation,
 	type CompactionSettings,
 	calculateContextTokens,
 	compact,
@@ -13,6 +14,7 @@ import {
 	prepareCompaction,
 	resolveThresholdTokens,
 	shouldCompact,
+	type SummaryOptions,
 } from "@oh-my-pi/pi-agent-core/compaction/compaction";
 import * as ai from "@oh-my-pi/pi-ai";
 import { encodeTextSignatureV1 } from "@oh-my-pi/pi-ai/providers/openai-shared";
@@ -20,7 +22,10 @@ import type { AssistantMessage, Model, ProviderPayload, Usage } from "@oh-my-pi/
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { buildSessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import type {
+	BranchSummaryEntry,
 	CompactionEntry,
+	CustomEntry,
+	CustomMessageEntry,
 	ModelChangeEntry,
 	SessionEntry,
 	SessionMessageEntry,
@@ -32,20 +37,31 @@ import { mockFetch } from "./helpers/fetch-mock";
 import { e2eApiKey } from "./utilities";
 
 const tokenizer = new Tokenizer();
-
-// ============================================================================
-// Test fixtures
-// ============================================================================
+const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+const gpt51 = getBundledModel("openai", "gpt-5.1")!;
+const codex: Model = {
+	...gpt51,
+	api: "openai-codex-responses",
+	provider: "openai-codex",
+	baseUrl: "https://chatgpt.com/backend-api",
+	remoteCompaction: {
+		...gpt51.remoteCompaction,
+		enabled: true,
+		endpoint: "https://chatgpt.com/backend-api/codex/responses/compact",
+	},
+};
+const frame = { data: "ZmFrZQ==", mimeType: "image/png", cols: 64, rows: 40, chars: 4 };
+const frameImage = { type: "image", data: "ZmFrZQ==", mimeType: "image/png" };
+const newCompaction = { type: "compaction", encrypted_content: "new_encrypted" };
 
 async function loadLargeSessionEntries(): Promise<SessionEntry[]> {
-	const sessionPath = path.join(import.meta.dirname, "fixtures/large-session.jsonl");
-	const content = await Bun.file(sessionPath).text();
+	const content = await Bun.file(path.join(import.meta.dirname, "fixtures/large-session.jsonl")).text();
 	const entries = parseSessionEntries(content);
 	migrateSessionEntries(entries); // Add id/parentId for v1 fixtures
 	return entries.filter((e): e is SessionEntry => e.type !== "session");
 }
 
-function createMockUsage(input: number, output: number, cacheRead = 0, cacheWrite = 0): Usage {
+function usage(input: number, output: number, cacheRead = 0, cacheWrite = 0): Usage {
 	return {
 		input,
 		output,
@@ -56,47 +72,14 @@ function createMockUsage(input: number, output: number, cacheRead = 0, cacheWrit
 	};
 }
 
-function createUserMessage(text: string): AgentMessage {
-	return { role: "user", content: text, timestamp: Date.now() };
-}
+const user = (text: string): AgentMessage => ({ role: "user", content: text, timestamp: Date.now() });
 
-function createAssistantMessage(text: string, usage?: Usage): AssistantMessage {
+function assistant(text: string, u = usage(100, 50), model: Model = sonnet): AssistantMessage {
 	return {
 		role: "assistant",
 		content: [{ type: "text", text }],
-		usage: usage || createMockUsage(100, 50),
+		usage: u,
 		stopReason: "stop",
-		timestamp: Date.now(),
-		api: "anthropic-messages",
-		provider: "anthropic",
-		model: "claude-sonnet-4-5",
-	};
-}
-
-function createOpenAiAssistantMessage(
-	text: string,
-	model: Model,
-	usage?: Usage,
-	encryptedReasoning: string = "encrypted-reasoning",
-	providerPayload?: ProviderPayload,
-): AssistantMessage {
-	return {
-		role: "assistant",
-		content: [
-			{
-				type: "thinking",
-				thinking: "Reasoning summary",
-				thinkingSignature: JSON.stringify({
-					type: "reasoning",
-					encrypted_content: encryptedReasoning,
-					summary: [{ type: "summary_text", text: "Reasoning summary" }],
-				}),
-			},
-			{ type: "text", text },
-		],
-		usage: usage || createMockUsage(100, 50),
-		stopReason: "stop",
-		providerPayload,
 		timestamp: Date.now(),
 		api: model.api,
 		provider: model.provider,
@@ -104,880 +87,407 @@ function createOpenAiAssistantMessage(
 	};
 }
 
+function openaiAssistant(
+	text: string,
+	model: Model,
+	u?: Usage,
+	encryptedReasoning = "encrypted-reasoning",
+	providerPayload?: ProviderPayload,
+): AssistantMessage {
+	const signature = JSON.stringify({
+		type: "reasoning",
+		encrypted_content: encryptedReasoning,
+		summary: [{ type: "summary_text", text: "Reasoning summary" }],
+	});
+	return {
+		...assistant(text, u, model),
+		content: [
+			{ type: "thinking", thinking: "Reasoning summary", thinkingSignature: signature },
+			{ type: "text", text },
+		],
+		providerPayload,
+	};
+}
+
+function toolCall(id: string, args: Record<string, unknown> = {}): AssistantMessage {
+	return {
+		...assistant("", usage(0, 0)),
+		content: [{ type: "toolCall", id, name: "read", arguments: args }],
+		stopReason: "toolUse",
+	};
+}
+
+const toolResult = (toolCallId: string, text: string, toolName = "read"): AgentMessage => ({
+	role: "toolResult",
+	toolCallId,
+	toolName,
+	content: [{ type: "text", text }],
+	isError: false,
+	timestamp: 0,
+});
+
 let entryCounter = 0;
 let lastId: string | null = null;
 
-function resetEntryCounter() {
+beforeEach(() => {
 	entryCounter = 0;
 	lastId = null;
-}
-
-// Reset counter before each test to get predictable IDs
-beforeEach(() => {
-	resetEntryCounter();
 });
 
 afterEach(() => {
 	vi.restoreAllMocks();
 });
 
-function createMessageEntry(message: AgentMessage): SessionMessageEntry {
+/** Appends an entry to the implicit parent chain with a predictable `test-id-N` id. */
+function chain<T extends SessionEntry>(body: Omit<T, "id" | "parentId" | "timestamp">): T {
 	const id = `test-id-${entryCounter++}`;
-	const entry: SessionMessageEntry = {
-		type: "message",
-		id,
-		parentId: lastId,
-		timestamp: new Date().toISOString(),
-		message,
-	};
+	const entry = { ...body, id, parentId: lastId, timestamp: new Date().toISOString() } as T;
 	lastId = id;
 	return entry;
 }
 
-function createCompactionEntry(summary: string, firstKeptEntryId: string): CompactionEntry {
-	const id = `test-id-${entryCounter++}`;
-	const entry: CompactionEntry = {
+const msg = (message: AgentMessage) => chain<SessionMessageEntry>({ type: "message", message });
+
+function compaction(summary: string, firstKeptEntryId: string, preserveData?: Record<string, unknown>) {
+	return chain<CompactionEntry>({
 		type: "compaction",
-		id,
-		parentId: lastId,
-		timestamp: new Date().toISOString(),
 		summary,
 		firstKeptEntryId,
 		tokensBefore: 10000,
-	};
-	lastId = id;
-	return entry;
-}
-
-function createModelChangeEntry(provider: string, modelId: string): ModelChangeEntry {
-	const id = `test-id-${entryCounter++}`;
-	const entry: ModelChangeEntry = {
-		type: "model_change",
-		id,
-		parentId: lastId,
-		timestamp: new Date().toISOString(),
-		model: `${provider}/${modelId}`,
-	};
-	lastId = id;
-	return entry;
-}
-
-function createThinkingLevelEntry(thinkingLevel: string): ThinkingLevelChangeEntry {
-	const id = `test-id-${entryCounter++}`;
-	const entry: ThinkingLevelChangeEntry = {
-		type: "thinking_level_change",
-		id,
-		parentId: lastId,
-		timestamp: new Date().toISOString(),
-		thinkingLevel,
-	};
-	lastId = id;
-	return entry;
-}
-
-// ============================================================================
-// Unit tests
-// ============================================================================
-
-describe("Token calculation", () => {
-	it("should calculate total context tokens from usage", () => {
-		const usage = createMockUsage(1000, 500, 200, 100);
-		expect(calculateContextTokens(usage)).toBe(1800);
+		...(preserveData ? { preserveData } : {}),
 	});
+}
 
-	it("prefers positive provider context occupancy without accepting an explicit zero", () => {
-		const usage = { ...createMockUsage(0, 0, 0, 0), contextTokens: 120_000 };
-		expect(calculateContextTokens(usage)).toBe(120_000);
-		expect(hasContextTokenUsage(usage)).toBe(true);
-		expect(hasContextTokenUsage({ ...usage, contextTokens: 0 })).toBe(false);
-	});
+/** Alternating user/assistant message entries, starting with the user. */
+const convo = (...texts: string[]) => texts.map((text, i) => msg(i % 2 ? assistant(text) : user(text)));
 
-	it("preserves total-only provider context without accepting response-only totals", () => {
-		const responseOnly = createMockUsage(0, 29, 0, 0);
+/** `Turn N` / `Answer N` pairs whose assistant usage reads the given cache sizes. */
+function turns(
+	cacheReads: number[],
+	reply: (text: string, u: Usage, turn: number) => AssistantMessage = (text, u) => assistant(text, u),
+) {
+	return cacheReads.flatMap((cacheRead, i) => [
+		msg(user(`Turn ${i + 1}`)),
+		msg(reply(`Answer ${i + 1}`, usage(0, 100, cacheRead), i + 1)),
+	]);
+}
+
+/** An archived turn followed by the compaction that summarized it. */
+function archive(summary: string, preserveData: Record<string, unknown>): SessionEntry[] {
+	const old = convo("Archived turn", "Archived answer");
+	return [...old, compaction(summary, old[1].id, preserveData)];
+}
+
+function prepare(entries: SessionEntry[], overrides: Partial<CompactionSettings>, model?: Model) {
+	const preparation = prepareCompaction(entries, { ...DEFAULT_COMPACTION_SETTINGS, ...overrides }, model);
+	if (!preparation) throw new Error("Expected compaction preparation");
+	return preparation;
+}
+
+/** Stubs local summarization: each text answers one call in order, the last answers the rest. */
+function summarize(...texts: string[]) {
+	const spy = vi.spyOn(ai, "completeSimple").mockResolvedValue(assistant(texts.at(-1) ?? "summary"));
+	for (const text of texts) spy.mockResolvedValueOnce(assistant(text));
+	return spy;
+}
+
+function promptText(spy: Mock<typeof ai.completeSimple>): string {
+	let text = "";
+	for (const call of spy.mock.calls) {
+		for (const message of call[1].messages) {
+			if (typeof message.content === "string") text += message.content;
+			else for (const block of message.content) if (block.type === "text") text += block.text;
+		}
+	}
+	return text;
+}
+
+function remoteFetch(payload: object) {
+	const handler = vi.fn(async (_input: string | URL | Request, _init?: RequestInit) => Response.json(payload));
+	const body = () => JSON.parse(String(handler.mock.calls[0]?.[1]?.body));
+	return { handler, fetch: mockFetch(handler), body };
+}
+
+const preserved = (replacementHistory: unknown[], extra: Record<string, unknown> = {}) => ({
+	...extra,
+	openaiRemoteCompaction: { provider: "openai", replacementHistory, compactionItem: newCompaction },
+});
+
+const userItem = (text: string) => ({ type: "message", role: "user", content: [{ type: "input_text", text }] });
+
+const compactWith = (preparation: CompactionPreparation, model: Model, options: SummaryOptions) =>
+	compact(preparation, model, "key", undefined, undefined, options);
+
+describe("token accounting", () => {
+	it("computes context tokens from usage and provider occupancy", () => {
+		expect(calculateContextTokens(usage(1000, 500, 200, 100))).toBe(1800);
+		// Positive provider occupancy wins; an explicit zero is not usage.
+		const occupied = { ...usage(0, 0), contextTokens: 120_000 };
+		expect(calculateContextTokens(occupied)).toBe(120_000);
+		expect(hasContextTokenUsage(occupied)).toBe(true);
+		expect(hasContextTokenUsage({ ...occupied, contextTokens: 0 })).toBe(false);
+		// Total-only provider context counts; a response-only total does not.
+		const responseOnly = usage(0, 29);
 		expect(hasContextTokenUsage(responseOnly)).toBe(false);
 		expect(hasContextTokenUsage({ ...responseOnly, totalTokens: 120_000 })).toBe(true);
 	});
-});
 
-describe("getLastAssistantUsage", () => {
-	it("should find the last non-aborted assistant message usage", () => {
-		const entries: SessionEntry[] = [
-			createMessageEntry(createUserMessage("Hello")),
-			createMessageEntry(createAssistantMessage("Hi", createMockUsage(100, 50))),
-			createMessageEntry(createUserMessage("How are you?")),
-			createMessageEntry(createAssistantMessage("Good", createMockUsage(200, 100))),
-		];
-
-		const usage = getLastAssistantUsage(entries);
-		expect(usage!.input).toBe(200);
+	it("finds the last non-aborted assistant usage", () => {
+		const aborted: AssistantMessage = { ...assistant("Aborted", usage(300, 150)), stopReason: "aborted" };
+		const entries = [msg(user("Hello")), msg(assistant("Hi", usage(100, 50)))];
+		expect(getLastAssistantUsage([...entries, msg(assistant("Good", usage(200, 100)))])!.input).toBe(200);
+		expect(getLastAssistantUsage([...entries, msg(aborted)])!.input).toBe(100);
+		expect(getLastAssistantUsage([msg(user("Hello"))])).toBeUndefined();
 	});
 
-	it("should skip aborted messages", () => {
-		const abortedMsg: AssistantMessage = {
-			...createAssistantMessage("Aborted", createMockUsage(300, 150)),
-			stopReason: "aborted",
+	it.each([
+		[20_000, 90_000, 90_000], // compression extensions deflate provider usage; the stored estimate floors it
+		[85_000, 80_000, 85_000], // provider count is ground truth when larger
+		[-5, -10, 0],
+		[-5, 100, 100],
+	])("compactionContextTokens(%p, %p) = %p", (provider, estimate, expected) => {
+		expect(compactionContextTokens(provider, estimate)).toBe(expected);
+	});
+
+	it("floors without encrypted reasoning but still counts tool-result text", () => {
+		const msgWithBlob: AssistantMessage = {
+			...assistant("done", usage(0, 0), gpt51),
+			content: [
+				{ type: "thinking", thinking: "short", thinkingSignature: "blob ".repeat(8_000) },
+				{ type: "text", text: "done" },
+			],
 		};
-
-		const entries: SessionEntry[] = [
-			createMessageEntry(createUserMessage("Hello")),
-			createMessageEntry(createAssistantMessage("Hi", createMockUsage(100, 50))),
-			createMessageEntry(createUserMessage("How are you?")),
-			createMessageEntry(abortedMsg),
-		];
-
-		const usage = getLastAssistantUsage(entries);
-		expect(usage!.input).toBe(100);
-	});
-
-	it("should return undefined if no assistant messages", () => {
-		const entries: SessionEntry[] = [createMessageEntry(createUserMessage("Hello"))];
-		expect(getLastAssistantUsage(entries)).toBeUndefined();
+		const floored = tokenizer.countMessage(msgWithBlob, { excludeEncryptedReasoning: true });
+		expect(tokenizer.countMessage(msgWithBlob)).toBeGreaterThan(floored + 1_000);
+		expect(floored).toBeLessThan(50);
+		const big = toolResult("t1", "alpha beta gamma ".repeat(2_000));
+		expect(tokenizer.countMessage(big, { excludeEncryptedReasoning: true })).toBeGreaterThan(1_000);
 	});
 });
 
 describe("shouldCompact", () => {
-	it("should return true when context exceeds threshold", () => {
-		const settings: CompactionSettings = {
-			enabled: true,
-			reserveTokens: 10000,
-			keepRecentTokens: 20000,
-		};
-
-		// default mode uses legacy reserve behavior:
-		// effective reserve = max(floor(100000 * 0.15), 10000) = 15000, threshold = 85000
-		expect(shouldCompact(95000, 100000, settings)).toBe(true);
-		expect(shouldCompact(86000, 100000, settings)).toBe(true);
-		expect(shouldCompact(84000, 100000, settings)).toBe(false);
+	const legacy = { reserveTokens: 10000 };
+	// 16,385-token windows keep the 15% reserve instead of collapsing the threshold to one token.
+	const smallDefault = { thresholdPercent: -1 };
+	const smallExplicit = { thresholdPercent: -1, reserveTokens: 16_384 };
+	const largeReserve = { thresholdPercent: -1, reserveTokens: 90_000 };
+	const percent = { thresholdPercent: 90, reserveTokens: 10000 };
+	it.each<[string, Partial<CompactionSettings>, number, number, boolean]>([
+		["legacy reserve: max(15% of window, reserveTokens)", legacy, 100_000, 95_000, true],
+		["legacy reserve: max(15% of window, reserveTokens)", legacy, 100_000, 86_000, true],
+		["legacy reserve: max(15% of window, reserveTokens)", legacy, 100_000, 84_000, false],
+		["proportional reserve when defaulted on a small window", smallDefault, 16_385, 10_000, false],
+		["proportional reserve when defaulted on a small window", smallDefault, 16_385, 13_929, true],
+		["explicit reserve equal to the old default is honored", smallExplicit, 16_385, 2, true],
+		["large configured reserve", largeReserve, 100_000, 10_000, false],
+		["large configured reserve", largeReserve, 100_000, 10_001, true],
+		["configured threshold percent", percent, 100_000, 89_000, false],
+		["configured threshold percent", percent, 100_000, 90_001, true],
+		["strategy off", { strategy: "off", thresholdPercent: 1, reserveTokens: 10000 }, 100_000, 99_000, false],
+		["disabled", { enabled: false, reserveTokens: 10000 }, 100_000, 95_000, false],
+	])("%s (window %p, %p tokens) -> %p", (_name, overrides, window, tokens, expected) => {
+		expect(shouldCompact(tokens, window, { enabled: true, keepRecentTokens: 20_000, ...overrides })).toBe(expected);
 	});
 
-	it("uses proportional reserve when the DEFAULTED reserve nearly consumes a small window", () => {
-		const settings: CompactionSettings = {
-			enabled: true,
-			thresholdPercent: -1,
-			// reserveTokens deliberately unset: provenance, not value equality,
-			// is what allows the proportional fallback.
-			keepRecentTokens: 20_000,
-		};
-
-		// 16,385-token GPT-3.5 windows should keep the same 15% reserve behavior
-		// used by smaller windows instead of collapsing the threshold to one token.
-		expect(shouldCompact(10_000, 16_385, settings)).toBe(false);
-		expect(shouldCompact(13_929, 16_385, settings)).toBe(true);
-	});
-
-	it("honors an EXPLICIT reserve equal to the old default on a small window", () => {
-		const settings: CompactionSettings = {
-			enabled: true,
-			thresholdPercent: -1,
-			reserveTokens: 16_384,
-			keepRecentTokens: 20_000,
-		};
-
-		// The user chose 16,384 on purpose; it must not be mistaken for the
-		// defaulted reserve and silently replaced with the proportional one.
-		expect(resolveThresholdTokens(16_385, settings)).toBe(1);
-		expect(shouldCompact(2, 16_385, settings)).toBe(true);
-	});
-
-	it("respects a large valid configured reserve", () => {
-		const settings: CompactionSettings = {
-			enabled: true,
-			thresholdPercent: -1,
-			reserveTokens: 90_000,
-			keepRecentTokens: 20_000,
-		};
-
-		expect(resolveThresholdTokens(100_000, settings)).toBe(10_000);
-		expect(shouldCompact(10_000, 100_000, settings)).toBe(false);
-		expect(shouldCompact(10_001, 100_000, settings)).toBe(true);
-	});
-
-	it("should use configured threshold percent", () => {
-		const settings: CompactionSettings = {
-			enabled: true,
-			thresholdPercent: 90,
-			reserveTokens: 10000,
-			keepRecentTokens: 20000,
-		};
-
-		expect(shouldCompact(89_000, 100_000, settings)).toBe(false);
-		expect(shouldCompact(90_001, 100_000, settings)).toBe(true);
-	});
-
-	it("should use legacy reserve behavior when threshold is set to default sentinel", () => {
-		const settings: CompactionSettings = {
-			enabled: true,
-			thresholdPercent: -1,
-			reserveTokens: 30_000,
-			keepRecentTokens: 20_000,
-		};
-
-		// effective reserve = max(15000, 30000) = 30000, threshold = 70000
-		expect(shouldCompact(70_000, 100_000, settings)).toBe(false);
-		expect(shouldCompact(70_001, 100_000, settings)).toBe(true);
-	});
-
-	it("should return false when strategy is off", () => {
-		const settings: CompactionSettings = {
-			enabled: true,
-			strategy: "off",
-			thresholdPercent: 1,
-			reserveTokens: 10000,
-			keepRecentTokens: 20000,
-		};
-
-		expect(shouldCompact(99_000, 100_000, settings)).toBe(false);
-	});
-
-	it("should return false when disabled", () => {
-		const settings: CompactionSettings = {
-			enabled: false,
-			reserveTokens: 10000,
-			keepRecentTokens: 20000,
-		};
-
-		expect(shouldCompact(95000, 100000, settings)).toBe(false);
+	it.each<[Partial<CompactionSettings>, number, number]>([
+		[smallExplicit, 16_385, 1],
+		[largeReserve, 100_000, 10_000],
+	])("resolveThresholdTokens(%o, %p) = %p", (overrides, window, threshold) => {
+		expect(resolveThresholdTokens(window, { enabled: true, keepRecentTokens: 20_000, ...overrides })).toBe(threshold);
 	});
 });
 
-describe("compactionContextTokens", () => {
-	it("floors deflated provider usage by the stored-conversation estimate", () => {
-		// A before_provider_request compression extension (e.g. Headroom) shrinks the
-		// request, so the provider reports far fewer prompt tokens than the real
-		// stored conversation. The compaction decision must use the larger value.
-		expect(compactionContextTokens(20_000, 90_000)).toBe(90_000);
-	});
-
-	it("keeps provider usage when it already exceeds the local estimate", () => {
-		// Without compression the provider count is ground truth and typically >= the
-		// cl100k local estimate; the floor must never lower it.
-		expect(compactionContextTokens(85_000, 80_000)).toBe(85_000);
-	});
-
-	it("clamps negative inputs to zero", () => {
-		expect(compactionContextTokens(-5, -10)).toBe(0);
-		expect(compactionContextTokens(-5, 100)).toBe(100);
-	});
-});
-
-describe("Tokenizer.countMessage excludeEncryptedReasoning (compaction floor)", () => {
-	it("drops encrypted reasoning from the floor estimate but counts it by default", () => {
-		const blob = "blob ".repeat(8_000); // large opaque encrypted-reasoning payload
-		const msg: AssistantMessage = {
-			role: "assistant",
-			content: [
-				{ type: "thinking", thinking: "short", thinkingSignature: blob },
-				{ type: "text", text: "done" },
-			],
-			usage: createMockUsage(0, 0),
-			stopReason: "stop",
-			timestamp: Date.now(),
-			api: "openai-responses",
-			provider: "openai",
-			model: "gpt-5.5",
+describe("compact", () => {
+	it("preserves exact bigint tool arguments in the summary prompt", async () => {
+		const call: AssistantMessage = {
+			...toolCall("call_bigint", { rowId: 9_007_199_254_740_993n }),
+			usage: usage(1_000, 100),
 		};
-		const withBlob = tokenizer.countMessage(msg);
-		const flooredEstimate = tokenizer.countMessage(msg, { excludeEncryptedReasoning: true });
-		// Default counts the blob (providers bill it on replay); the floor excludes it,
-		// so a thinking-heavy turn can't falsely trip compaction on local byte size.
-		expect(withBlob).toBeGreaterThan(flooredEstimate + 1_000);
-		expect(flooredEstimate).toBeLessThan(50); // just "short" + "done"
-	});
-
-	it("still counts tool-result text (the content on-wire compression shrinks)", () => {
-		const big = "alpha beta gamma ".repeat(2_000);
-		const toolMsg = {
-			role: "toolResult",
-			toolCallId: "t1",
-			toolName: "read",
-			content: [{ type: "text", text: big }],
-			timestamp: Date.now(),
-		} as unknown as AgentMessage;
-		// Even with the floor option, tool-result content is fully counted — that is
-		// exactly what a before_provider_request compressor (e.g. Headroom) shrinks,
-		// so the floor must still see its real size.
-		expect(tokenizer.countMessage(toolMsg, { excludeEncryptedReasoning: true })).toBeGreaterThan(1_000);
-	});
-});
-
-describe("bigint tool arguments", () => {
-	it("preserves exact values through local compaction estimation and summary rendering", async () => {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected anthropic/claude-sonnet-4-5 model to exist");
-
-		const toolCallMessage: AssistantMessage = {
-			...createAssistantMessage("", createMockUsage(1_000, 100)),
-			content: [
-				{
-					type: "toolCall",
-					id: "call_bigint",
-					name: "lookup",
-					arguments: { rowId: 9_007_199_254_740_993n },
-				},
-			],
-			stopReason: "toolUse",
-		};
-		const entries: SessionEntry[] = [
-			createMessageEntry(createUserMessage("Look up the row")),
-			createMessageEntry(toolCallMessage),
-			createMessageEntry({
-				role: "toolResult",
-				toolCallId: "call_bigint",
-				toolName: "lookup",
-				content: [{ type: "text", text: "found" }],
-				isError: false,
-				timestamp: Date.now(),
-			}),
-			createMessageEntry(createUserMessage("Continue")),
-			createMessageEntry(createAssistantMessage("Done", createMockUsage(2_000, 100))),
+		const entries = [
+			msg(user("Look up the row")),
+			msg(call),
+			msg(toolResult("call_bigint", "found")),
+			...convo("Continue"),
+			msg(assistant("Done", usage(2_000, 100))),
 		];
-		const preparation = prepareCompaction(entries, {
-			...DEFAULT_COMPACTION_SETTINGS,
-			keepRecentTokens: 1,
-			remoteEnabled: false,
-		});
-		if (!preparation) throw new Error("Expected compaction preparation");
-
-		const completeSpy = vi.spyOn(ai, "completeSimple").mockResolvedValue(createAssistantMessage("summary"));
-		const result = await compact(preparation, model, "test-api-key");
-
-		let renderedPrompts = "";
-		for (const call of completeSpy.mock.calls) {
-			for (const message of call[1].messages) {
-				if (typeof message.content === "string") {
-					renderedPrompts += message.content;
-					continue;
-				}
-				for (const block of message.content) {
-					if (block.type === "text") renderedPrompts += block.text;
-				}
-			}
-		}
-		expect(renderedPrompts).toContain('"9007199254740993"');
+		const spy = summarize("summary");
+		const result = await compact(prepare(entries, { keepRecentTokens: 1, remoteEnabled: false }), sonnet, "key");
+		expect(promptText(spy)).toContain('"9007199254740993"');
 		expect(result.summary).toContain("summary");
 	});
-});
 
-describe("remote compaction setting", () => {
 	it("forwards an explicit initiator override to local summarization requests", async () => {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected anthropic/claude-sonnet-4-5 model to exist");
-
-		const entries: SessionEntry[] = [
-			createMessageEntry(createUserMessage("Turn 1")),
-			createMessageEntry(createAssistantMessage("Answer 1", createMockUsage(0, 100, 2000, 0))),
-			createMessageEntry(createUserMessage("Turn 2")),
-			createMessageEntry(createAssistantMessage("Answer 2", createMockUsage(0, 100, 5000, 0))),
-			createMessageEntry(createUserMessage("Turn 3")),
-			createMessageEntry(createAssistantMessage("Answer 3", createMockUsage(0, 100, 9000, 0))),
-		];
-		const preparation = prepareCompaction(entries, {
-			...DEFAULT_COMPACTION_SETTINGS,
-			keepRecentTokens: 1000,
-			remoteEnabled: false,
-		});
-		if (!preparation) throw new Error("Expected compaction preparation");
-
-		const completeSimpleSpy = vi.spyOn(ai, "completeSimple");
-		completeSimpleSpy
-			.mockResolvedValueOnce(createAssistantMessage("History summary"))
-			.mockResolvedValueOnce(createAssistantMessage("Turn prefix summary"))
-			.mockResolvedValueOnce(createAssistantMessage("Short summary"));
-
-		await compact(preparation, model, "test-api-key", undefined, undefined, {
-			initiatorOverride: "agent",
-		});
-
-		expect(completeSimpleSpy).toHaveBeenCalledTimes(3);
-		for (const call of completeSimpleSpy.mock.calls) {
-			const options = call[2] as { initiatorOverride?: string } | undefined;
-			expect(options?.initiatorOverride).toBe("agent");
-		}
+		const preparation = prepare(turns([2000, 5000, 9000]), { keepRecentTokens: 1000, remoteEnabled: false });
+		const spy = summarize("History summary", "Turn prefix summary", "Short summary");
+		await compact(preparation, sonnet, "key", undefined, undefined, { initiatorOverride: "agent" });
+		expect(spy).toHaveBeenCalledTimes(3);
+		for (const call of spy.mock.calls) expect(call[2]?.initiatorOverride).toBe("agent");
 	});
 
 	it("uses local summarization when remote compaction is disabled", async () => {
-		const model = getBundledModel("openai", "gpt-4o");
-		if (!model) {
-			throw new Error("Expected openai/gpt-4o model to exist");
-		}
-
-		const entries: SessionEntry[] = [
-			createMessageEntry(createUserMessage("Turn 1")),
-			createMessageEntry(createAssistantMessage("Answer 1", createMockUsage(0, 100, 2000, 0))),
-			createMessageEntry(createUserMessage("Turn 2")),
-			createMessageEntry(createAssistantMessage("Answer 2", createMockUsage(0, 100, 5000, 0))),
-			createMessageEntry(createUserMessage("Turn 3")),
-			createMessageEntry(createAssistantMessage("Answer 3", createMockUsage(0, 100, 9000, 0))),
-		];
-		const preparation = prepareCompaction(entries, {
-			...DEFAULT_COMPACTION_SETTINGS,
+		const preparation = prepare(turns([2000, 5000, 9000]), {
 			keepRecentTokens: 1000,
 			remoteEnabled: false,
 			remoteEndpoint: "https://compaction.example.test/summarize",
 		});
-		if (!preparation) {
-			throw new Error("Expected compaction preparation");
-		}
-
-		const fetchHandler = vi.fn(
-			async (_input, _init) =>
-				new Response(JSON.stringify({ summary: "remote summary" }), {
-					status: 200,
-					headers: { "Content-Type": "application/json" },
-				}),
-		);
-		const fetchSpy = mockFetch(fetchHandler);
-		const completeSpy = vi
-			.spyOn(ai, "completeSimple")
-			.mockResolvedValueOnce(createAssistantMessage("Local history summary"))
-			.mockResolvedValueOnce(createAssistantMessage("Local turn summary"))
-			.mockResolvedValueOnce(createAssistantMessage("Local short summary"));
-
-		const result = await compact(preparation, model, "test-api-key", undefined, undefined, {
-			fetch: fetchSpy,
+		const remote = remoteFetch({ summary: "remote summary" });
+		const spy = summarize("Local history summary", "Local turn summary", "Local short summary");
+		const result = await compact(preparation, getBundledModel("openai", "gpt-4o")!, "key", undefined, undefined, {
+			fetch: remote.fetch,
 		});
-
-		expect(fetchHandler).not.toHaveBeenCalled();
-		expect(completeSpy).toHaveBeenCalledTimes(3);
+		expect(remote.handler).not.toHaveBeenCalled();
+		expect(spy).toHaveBeenCalledTimes(3);
 		expect(result.summary).toContain("Local history summary");
 		expect(result.shortSummary).toBe("Local short summary");
 	});
 
-	it("preserves prior compaction items and encrypted reasoning for OpenAI remote compaction", async () => {
-		const model = getBundledModel("openai", "gpt-5.1");
-		if (!model) {
-			throw new Error("Expected openai/gpt-5.1 model to exist");
-		}
-
-		const oldUser = createMessageEntry(createUserMessage("Older turn"));
-		const oldAssistant = createMessageEntry(createAssistantMessage("Older answer"));
-		const previousCompaction = createCompactionEntry("Previous summary", oldAssistant.id);
-		previousCompaction.preserveData = {
-			openaiRemoteCompaction: {
-				provider: "openai",
-				replacementHistory: [
-					{ type: "message", role: "user", content: [{ type: "input_text", text: "Previous preserved user" }] },
-					{ type: "compaction", encrypted_content: "prior_encrypted" },
-				],
-				compactionItem: { type: "compaction", encrypted_content: "prior_encrypted" },
-			},
-		};
-
-		const entries: SessionEntry[] = [
-			oldUser,
-			oldAssistant,
-			previousCompaction,
-			createMessageEntry(createUserMessage("Turn 1")),
-			createMessageEntry(
-				createOpenAiAssistantMessage(
-					"Answer 1",
-					model,
-					createMockUsage(0, 100, 4000, 0),
-					"encrypted_reasoning_turn_1",
-				),
-			),
-			createMessageEntry(createUserMessage("Turn 2")),
-			createMessageEntry(
-				createOpenAiAssistantMessage(
-					"Answer 2",
-					model,
-					createMockUsage(0, 100, 9000, 0),
-					"encrypted_reasoning_turn_2",
-				),
-			),
+	it("replays prior compaction items and encrypted reasoning to OpenAI remote compaction", async () => {
+		const prior = { type: "compaction", encrypted_content: "prior_encrypted" };
+		const entries = [
+			...archive("Previous summary", {
+				openaiRemoteCompaction: {
+					provider: "openai",
+					replacementHistory: [userItem("Previous preserved user"), prior],
+					compactionItem: prior,
+				},
+			}),
+			...turns([4000, 9000], (text, u, turn) => openaiAssistant(text, gpt51, u, `encrypted_reasoning_${turn}`)),
 		];
+		const remoteOutput = [userItem("Compacted retained user"), newCompaction];
+		const remote = remoteFetch({ output: remoteOutput });
+		const spy = vi.spyOn(ai, "completeSimple");
 
-		const preparation = prepareCompaction(entries, {
-			...DEFAULT_COMPACTION_SETTINGS,
-			keepRecentTokens: 1000,
-			remoteEnabled: true,
+		const result = await compactWith(prepare(entries, { keepRecentTokens: 1000, remoteEnabled: true }), gpt51, {
+			fetch: remote.fetch,
 		});
-		if (!preparation) {
-			throw new Error("Expected compaction preparation");
-		}
+		const input: Array<Record<string, unknown>> = remote.body().input;
 
-		const remoteOutput = [
-			{ type: "message", role: "user", content: [{ type: "input_text", text: "Compacted retained user" }] },
-			{ type: "compaction", encrypted_content: "new_encrypted" },
-		];
-		const fetchHandler = vi.fn(
-			async (_input, _init) =>
-				new Response(JSON.stringify({ output: remoteOutput }), {
-					status: 200,
-					headers: { "Content-Type": "application/json" },
-				}),
+		expect(remote.handler).toHaveBeenCalledTimes(1);
+		expect(input.slice(0, 2)).toEqual([userItem("Previous preserved user"), prior]);
+		expect(input.some(item => item.type === "reasoning" && item.encrypted_content === "encrypted_reasoning_1")).toBe(
+			true,
 		);
-		const fetchSpy = mockFetch(fetchHandler);
-		const completeSimpleSpy = vi.spyOn(ai, "completeSimple");
-
-		const result = await compact(preparation, model, "test-api-key", undefined, undefined, {
-			fetch: fetchSpy,
-		});
-		const requestBody = JSON.parse(String(fetchHandler.mock.calls[0]?.[1]?.body)) as {
-			input: Array<Record<string, unknown>>;
-		};
-
-		expect(fetchHandler).toHaveBeenCalledTimes(1);
-		expect(requestBody.input[0]).toEqual({
-			type: "message",
-			role: "user",
-			content: [{ type: "input_text", text: "Previous preserved user" }],
-		});
-		expect(requestBody.input[1]).toEqual({ type: "compaction", encrypted_content: "prior_encrypted" });
-		expect(
-			requestBody.input.some(
-				item => item.type === "reasoning" && item.encrypted_content === "encrypted_reasoning_turn_1",
-			),
-		).toBe(true);
-		// V1 now matches V2: the provider-native replay is preserved and local
-		// summarization is skipped (no redundant LLM round), leaving the placeholder.
+		// The provider-native replay is preserved and local summarization is skipped.
 		expect(result.summary).toContain("Remote compaction preserved provider-native history");
-		expect(completeSimpleSpy).not.toHaveBeenCalled();
-		expect(result.preserveData).toEqual({
-			openaiRemoteCompaction: {
-				provider: "openai",
-				replacementHistory: remoteOutput,
-				compactionItem: { type: "compaction", encrypted_content: "new_encrypted" },
-			},
-		});
+		expect(spy).not.toHaveBeenCalled();
+		expect(result.preserveData).toEqual(preserved(remoteOutput));
 	});
-	it("prefers persisted assistant native history snapshots for OpenAI remote compaction", async () => {
-		const model = getBundledModel("openai", "gpt-5.1");
-		if (!model) throw new Error("Expected openai/gpt-5.1 model to exist");
 
+	it("prefers persisted assistant native history snapshots for OpenAI remote compaction", async () => {
 		const assistantHistory = [
-			{ type: "message", role: "user", content: [{ type: "input_text", text: "Canonical user" }] },
+			userItem("Canonical user"),
 			{ type: "message", role: "assistant", content: [{ type: "output_text", text: "Canonical assistant" }] },
 		];
-		const entries: SessionEntry[] = [
-			createMessageEntry(createUserMessage("generic user that should be replaced")),
-			createMessageEntry(
-				createOpenAiAssistantMessage(
-					"generic assistant that should be replaced",
-					model,
-					createMockUsage(0, 100, 9000, 0),
-					"encrypted_reasoning_turn_1",
-					{ type: "openaiResponsesHistory", provider: "openai", items: assistantHistory },
-				),
+		const entries = [
+			msg(user("generic user that should be replaced")),
+			msg(
+				openaiAssistant("generic assistant", gpt51, usage(0, 100, 9000), "enc", {
+					type: "openaiResponsesHistory",
+					provider: "openai",
+					items: assistantHistory,
+				}),
 			),
-			createMessageEntry(createUserMessage("follow-up user")),
+			msg(user("follow-up user")),
 		];
-		const preparation = prepareCompaction(entries, {
-			...DEFAULT_COMPACTION_SETTINGS,
-			keepRecentTokens: 1,
-			remoteEnabled: true,
-		});
-		if (!preparation) throw new Error("Expected compaction preparation");
-
-		const fetchHandler = vi.fn(
-			async (_input, _init) =>
-				new Response(JSON.stringify({ output: [{ type: "compaction", encrypted_content: "new_encrypted" }] }), {
-					status: 200,
-					headers: { "Content-Type": "application/json" },
-				}),
-		);
-		const fetchSpy = mockFetch(fetchHandler);
-		vi.spyOn(ai, "completeSimple").mockResolvedValue(createAssistantMessage("Short summary"));
-
-		await compact(preparation, model, "test-api-key", undefined, undefined, { fetch: fetchSpy });
-		const requestBody = JSON.parse(String(fetchHandler.mock.calls[0]?.[1]?.body)) as {
-			input: Array<Record<string, unknown>>;
-		};
-
-		expect(requestBody.input).toEqual([
-			...assistantHistory,
-			{ type: "message", role: "user", content: [{ type: "input_text", text: "follow-up user" }] },
-		]);
+		const remote = remoteFetch({ output: [newCompaction] });
+		summarize("Short summary");
+		await compactWith(prepare(entries, { keepRecentTokens: 1, remoteEnabled: true }), gpt51, { fetch: remote.fetch });
+		expect(remote.body().input).toEqual([...assistantHistory, userItem("follow-up user")]);
 	});
 
-	it("uses the explicitly configured Codex compact endpoint for openai-codex models", async () => {
-		const baseModel = getBundledModel("openai", "gpt-5.1");
-		if (!baseModel) throw new Error("Expected openai/gpt-5.1 model to exist");
-
-		const model: Model = {
-			...baseModel,
-			api: "openai-codex-responses",
-			provider: "openai-codex",
-			baseUrl: "https://chatgpt.com/backend-api",
-			remoteCompaction: {
-				...baseModel.remoteCompaction,
-				enabled: true,
-				endpoint: "https://chatgpt.com/backend-api/codex/responses/compact",
-			},
-		};
-
-		const entries: SessionEntry[] = [
-			createMessageEntry(createUserMessage("Turn 1")),
-			createMessageEntry(createOpenAiAssistantMessage("Answer 1", model, createMockUsage(0, 100, 9000, 0))),
-		];
-		const preparation = prepareCompaction(entries, {
-			...DEFAULT_COMPACTION_SETTINGS,
-			keepRecentTokens: 1,
-			remoteEnabled: true,
-		});
-		if (!preparation) throw new Error("Expected compaction preparation");
-
-		const fetchHandler = vi.fn(
-			async (_input, _init) =>
-				new Response(JSON.stringify({ output: [{ type: "compaction", encrypted_content: "new_encrypted" }] }), {
-					status: 200,
-					headers: { "Content-Type": "application/json" },
-				}),
-		);
-		const fetchSpy = mockFetch(fetchHandler);
-		vi.spyOn(ai, "completeSimple").mockResolvedValue(createAssistantMessage("Short summary"));
-
-		await compact(preparation, model, "test-api-key", undefined, undefined, { fetch: fetchSpy });
-
-		expect(fetchHandler).toHaveBeenCalledTimes(1);
-		expect(fetchHandler.mock.calls[0]?.[0]).toBe("https://chatgpt.com/backend-api/codex/responses/compact");
-	});
-
-	it("preserves codex assistant text signature metadata in remote compaction history", async () => {
-		const baseModel = getBundledModel("openai", "gpt-5.1");
-		if (!baseModel) throw new Error("Expected openai/gpt-5.1 model to exist");
-
-		const model: Model = {
-			...baseModel,
-			api: "openai-codex-responses",
-			provider: "openai-codex",
-			baseUrl: "https://chatgpt.com/backend-api",
-			remoteCompaction: {
-				...baseModel.remoteCompaction,
-				enabled: true,
-				endpoint: "https://chatgpt.com/backend-api/codex/responses/compact",
-			},
-		};
-		const assistant: AssistantMessage = {
-			role: "assistant",
+	it("posts codex models to the configured compact endpoint with text signature metadata", async () => {
+		const answer: AssistantMessage = {
+			...assistant("Answer 1", usage(0, 100, 9000), codex),
 			content: [
-				{
-					type: "text",
-					text: "Answer 1",
-					textSignature: encodeTextSignatureV1("msg_original", "commentary"),
-				},
+				{ type: "text", text: "Answer 1", textSignature: encodeTextSignatureV1("msg_original", "commentary") },
 			],
-			usage: createMockUsage(0, 100, 9000, 0),
-			stopReason: "stop",
-			timestamp: Date.now(),
-			api: model.api,
-			provider: model.provider,
-			model: model.id,
 		};
-
-		const entries: SessionEntry[] = [createMessageEntry(createUserMessage("Turn 1")), createMessageEntry(assistant)];
-		const preparation = prepareCompaction(entries, {
-			...DEFAULT_COMPACTION_SETTINGS,
-			keepRecentTokens: 1,
-			remoteEnabled: true,
-		});
-		if (!preparation) throw new Error("Expected compaction preparation");
-
-		const fetchHandler = vi.fn(
-			async (_input, _init) =>
-				new Response(JSON.stringify({ output: [{ type: "compaction", encrypted_content: "new_encrypted" }] }), {
-					status: 200,
-					headers: { "Content-Type": "application/json" },
-				}),
+		const remote = remoteFetch({ output: [newCompaction] });
+		summarize("Short summary");
+		await compactWith(
+			prepare([msg(user("Turn 1")), msg(answer)], { keepRecentTokens: 1, remoteEnabled: true }),
+			codex,
+			{ fetch: remote.fetch },
 		);
-		const fetchSpy = mockFetch(fetchHandler);
-		vi.spyOn(ai, "completeSimple").mockResolvedValue(createAssistantMessage("Short summary"));
-
-		await compact(preparation, model, "test-api-key", undefined, undefined, { fetch: fetchSpy });
-		const requestBody = JSON.parse(String(fetchHandler.mock.calls[0]?.[1]?.body)) as {
-			input: Array<Record<string, unknown>>;
-		};
-		const assistantItem = requestBody.input.find(item => item.type === "message" && item.role === "assistant");
-
-		expect(assistantItem).toMatchObject({
-			type: "message",
-			role: "assistant",
+		expect(remote.handler).toHaveBeenCalledTimes(1);
+		expect(remote.handler.mock.calls[0]?.[0]).toBe("https://chatgpt.com/backend-api/codex/responses/compact");
+		const items: Array<Record<string, unknown>> = remote.body().input;
+		expect(items.find(item => item.type === "message" && item.role === "assistant")).toMatchObject({
 			id: "msg_original",
 			phase: "commentary",
 		});
 	});
 
 	it("filters remote compact output and uses explicit remote instructions", async () => {
-		const model = getBundledModel("openai", "gpt-5.1");
-		if (!model) throw new Error("Expected openai/gpt-5.1 model to exist");
-
-		const entries: SessionEntry[] = [
-			createMessageEntry(createUserMessage("Turn 1")),
-			createMessageEntry(createOpenAiAssistantMessage("Answer 1", model, createMockUsage(0, 100, 9000, 0))),
-		];
-		const preparation = prepareCompaction(entries, {
-			...DEFAULT_COMPACTION_SETTINGS,
-			keepRecentTokens: 1,
-			remoteEnabled: true,
-		});
-		if (!preparation) throw new Error("Expected compaction preparation");
-
-		const remoteOutput = [
-			{ type: "message", role: "developer", content: [{ type: "input_text", text: "stale developer" }] },
-			{ type: "message", role: "user", content: [{ type: "input_text", text: "Real preserved user" }] },
-			{ type: "reasoning", encrypted_content: "secret" },
-			{ type: "function_call_output", call_id: "call_1", output: "ignored" },
+		const kept = [
+			userItem("Real preserved user"),
 			{ type: "message", role: "assistant", content: [{ type: "output_text", text: "Kept assistant" }] },
-			{ type: "compaction", encrypted_content: "new_encrypted" },
 		];
-		const fetchHandler = vi.fn(
-			async (_input, _init) =>
-				new Response(JSON.stringify({ output: remoteOutput }), {
-					status: 200,
-					headers: { "Content-Type": "application/json" },
-				}),
-		);
-		const fetchSpy = mockFetch(fetchHandler);
-		vi.spyOn(ai, "completeSimple").mockResolvedValue(createAssistantMessage("Short summary"));
-
-		const result = await compact(preparation, model, "test-api-key", undefined, undefined, {
+		const remote = remoteFetch({
+			output: [
+				{ type: "message", role: "developer", content: [{ type: "input_text", text: "stale developer" }] },
+				kept[0],
+				{ type: "reasoning", encrypted_content: "secret" },
+				{ type: "function_call_output", call_id: "call_1", output: "ignored" },
+				kept[1],
+				newCompaction,
+			],
+		});
+		summarize("Short summary");
+		const entries = turns([9000], (text, u) => openaiAssistant(text, gpt51, u));
+		const result = await compactWith(prepare(entries, { keepRecentTokens: 1, remoteEnabled: true }), gpt51, {
 			remoteSystemPrompt: ["BASE INSTRUCTIONS"],
-			fetch: fetchSpy,
+			fetch: remote.fetch,
 		});
-		const requestBody = JSON.parse(String(fetchHandler.mock.calls[0]?.[1]?.body)) as {
-			instructions: string;
-		};
-
-		expect(requestBody.instructions).toBe("BASE INSTRUCTIONS");
-		expect(result.preserveData).toEqual({
-			openaiRemoteCompaction: {
-				provider: "openai",
-				replacementHistory: [
-					{ type: "message", role: "user", content: [{ type: "input_text", text: "Real preserved user" }] },
-					{ type: "message", role: "assistant", content: [{ type: "output_text", text: "Kept assistant" }] },
-					{ type: "compaction", encrypted_content: "new_encrypted" },
-				],
-				compactionItem: { type: "compaction", encrypted_content: "new_encrypted" },
-			},
-		});
+		expect(remote.body().instructions).toBe("BASE INSTRUCTIONS");
+		expect(result.preserveData).toEqual(preserved([...kept, newCompaction]));
 	});
 
-	it("clears stale OpenAI remote preserve data when local compaction runs", async () => {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected anthropic/claude-sonnet-4-5 model to exist");
-
-		const oldUser = createMessageEntry(createUserMessage("Older turn"));
-		const oldAssistant = createMessageEntry(createAssistantMessage("Older answer"));
-		const previousCompaction = createCompactionEntry("Previous summary", oldAssistant.id);
-		previousCompaction.preserveData = {
-			otherState: "keep-me",
-			openaiRemoteCompaction: {
-				replacementHistory: [{ type: "compaction", encrypted_content: "stale_encrypted" }],
-				compactionItem: { type: "compaction", encrypted_content: "stale_encrypted" },
+	// The third column is archive text the summary prompt must include ("" when there is none).
+	it.each<[string, Record<string, unknown>, string]>([
+		[
+			"stale OpenAI remote replay",
+			{
+				openaiRemoteCompaction: {
+					replacementHistory: [{ type: "compaction", encrypted_content: "stale" }],
+					compactionItem: { type: "compaction", encrypted_content: "stale" },
+				},
 			},
-		};
-
-		const entries: SessionEntry[] = [
-			oldUser,
-			oldAssistant,
-			previousCompaction,
-			createMessageEntry(createUserMessage("Turn 1")),
-			createMessageEntry(createAssistantMessage("Answer 1", createMockUsage(0, 100, 4000, 0))),
-			createMessageEntry(createUserMessage("Turn 2")),
-			createMessageEntry(createAssistantMessage("Answer 2", createMockUsage(0, 100, 9000, 0))),
-		];
-
-		const preparation = prepareCompaction(entries, {
-			...DEFAULT_COMPACTION_SETTINGS,
-			keepRecentTokens: 1000,
-			remoteEnabled: true,
-		});
-		if (!preparation) throw new Error("Expected compaction preparation");
-
-		const completeSimpleSpy = vi.spyOn(ai, "completeSimple");
-		completeSimpleSpy
-			.mockResolvedValueOnce(createAssistantMessage("History summary"))
-			.mockResolvedValueOnce(createAssistantMessage("Turn prefix summary"))
-			.mockResolvedValueOnce(createAssistantMessage("Short summary"));
-
-		const result = await compact(preparation, model, "test-api-key");
-
+			"",
+		],
+		[
+			"snapcompact frames, summarizing the archive text",
+			{ snapcompact: { frames: [frame], totalChars: 31, truncatedChars: 0, text: "Archived snapcompact source" } },
+			"Archived snapcompact source",
+		],
+		[
+			"legacy frame-only snapcompact archive",
+			{ snapcompact: { frames: [frame], totalChars: 4, truncatedChars: 0 } },
+			"",
+		],
+	])("local compaction drops %s from preserveData", async (_name, carried, expectedPrompt) => {
+		const entries = [...archive("Previous summary", { otherState: "keep-me", ...carried }), ...turns([4000, 9000])];
+		const spy = summarize("History summary", "Turn prefix summary", "Short summary");
+		const result = await compact(prepare(entries, { keepRecentTokens: 1000, remoteEnabled: true }), sonnet, "key");
+		expect(promptText(spy)).toContain(expectedPrompt);
 		expect(result.preserveData).toEqual({ otherState: "keep-me" });
 	});
 
-	it("summarizes snapcompact archive text locally and stops carrying frames", async () => {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected anthropic/claude-sonnet-4-5 model to exist");
-
-		const oldUser = createMessageEntry(createUserMessage("Archived turn"));
-		const oldAssistant = createMessageEntry(createAssistantMessage("Archived answer"));
-		const previousCompaction = createCompactionEntry("Snapcompact frame summary", oldAssistant.id);
-		previousCompaction.preserveData = {
+	it("keeps snapcompact archive text when only a split-turn prefix is summarized", async () => {
+		const [oldUser, oldAssistant, retainedUser] = convo("Archived turn", "Archived answer", "Turn spanning archive");
+		const previous = compaction("Split snapcompact frame summary", retainedUser.id, {
 			otherState: "keep-me",
-			snapcompact: {
-				frames: [{ data: "ZmFrZQ==", mimeType: "image/png", cols: 64, rows: 40, chars: 4 }],
-				totalChars: 31,
-				truncatedChars: 0,
-				text: "Archived snapcompact source",
-			},
-		};
-
-		const entries: SessionEntry[] = [
-			oldUser,
-			oldAssistant,
-			previousCompaction,
-			createMessageEntry(createUserMessage("Turn 1")),
-			createMessageEntry(createAssistantMessage("Answer 1", createMockUsage(0, 100, 4000, 0))),
-			createMessageEntry(createUserMessage("Turn 2")),
-			createMessageEntry(createAssistantMessage("Answer 2", createMockUsage(0, 100, 9000, 0))),
-		];
-
-		const preparation = prepareCompaction(entries, {
-			...DEFAULT_COMPACTION_SETTINGS,
-			keepRecentTokens: 1000,
-			remoteEnabled: true,
+			snapcompact: { frames: [frame], totalChars: 34, truncatedChars: 0, text: "Archived split snapcompact source" },
 		});
-		if (!preparation) throw new Error("Expected compaction preparation");
-
-		const completeSimpleSpy = vi
-			.spyOn(ai, "completeSimple")
-			.mockResolvedValue(createAssistantMessage("History summary"));
-
-		const result = await compact(preparation, model, "test-api-key");
-		const promptText = completeSimpleSpy.mock.calls
-			.map(call => {
-				const context = call[1] as { messages?: Array<{ content?: Array<{ text?: string }> }> };
-				return context.messages?.[0]?.content?.[0]?.text ?? "";
-			})
-			.join("\n");
-
-		expect(promptText).toContain("Archived snapcompact source");
-		expect(result.preserveData).toEqual({ otherState: "keep-me" });
-	});
-
-	it("keeps snapcompact archive text when only split-turn prefix is summarized", async () => {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected anthropic/claude-sonnet-4-5 model to exist");
-
-		const oldUser = createMessageEntry(createUserMessage("Archived turn"));
-		const oldAssistant = createMessageEntry(createAssistantMessage("Archived answer"));
-		const retainedUser = createMessageEntry(createUserMessage("Turn spanning archive"));
-		const previousCompaction = createCompactionEntry("Split snapcompact frame summary", retainedUser.id);
-		previousCompaction.preserveData = {
-			otherState: "keep-me",
-			snapcompact: {
-				frames: [{ data: "ZmFrZQ==", mimeType: "image/png", cols: 64, rows: 40, chars: 4 }],
-				totalChars: 34,
-				truncatedChars: 0,
-				text: "Archived split snapcompact source",
-			},
-		};
-
-		const entries: SessionEntry[] = [
+		const entries = [
 			oldUser,
 			oldAssistant,
 			retainedUser,
-			previousCompaction,
-			createMessageEntry(createAssistantMessage("Prefix answer")),
-			createMessageEntry(createAssistantMessage("Kept answer")),
+			previous,
+			msg(assistant("Prefix answer")),
+			msg(assistant("Kept answer")),
 		];
-
-		const preparation = prepareCompaction(entries, {
-			...DEFAULT_COMPACTION_SETTINGS,
-			keepRecentTokens: 1,
-			remoteEnabled: true,
-		});
-		if (!preparation) throw new Error("Expected compaction preparation");
+		const preparation = prepare(entries, { keepRecentTokens: 1, remoteEnabled: true });
 		expect(preparation.isSplitTurn).toBe(true);
 		expect(preparation.messagesToSummarize).toHaveLength(0);
 		expect(preparation.turnPrefixMessages).toMatchObject([
@@ -985,21 +495,9 @@ describe("remote compaction setting", () => {
 			{ role: "assistant", content: [{ type: "text", text: "Prefix answer" }] },
 		]);
 
-		const completeSimpleSpy = vi
-			.spyOn(ai, "completeSimple")
-			.mockResolvedValueOnce(createAssistantMessage("Archived history summary"))
-			.mockResolvedValueOnce(createAssistantMessage("Turn prefix summary"))
-			.mockResolvedValueOnce(createAssistantMessage("Short summary"));
-
-		const result = await compact(preparation, model, "test-api-key");
-		const promptText = completeSimpleSpy.mock.calls
-			.map(call => {
-				const context = call[1] as { messages?: Array<{ content?: Array<{ text?: string }> }> };
-				return context.messages?.[0]?.content?.[0]?.text ?? "";
-			})
-			.join("\n");
-
-		expect(promptText).toContain("Archived split snapcompact source");
+		const spy = summarize("Archived history summary", "Turn prefix summary", "Short summary");
+		const result = await compact(preparation, sonnet, "key");
+		expect(promptText(spy)).toContain("Archived split snapcompact source");
 		expect(result.summary).toContain("Archived history summary");
 		expect(result.summary).toContain("Turn prefix summary");
 		expect(result.summary).not.toContain("Archived split snapcompact source");
@@ -1007,286 +505,145 @@ describe("remote compaction setting", () => {
 		expect(result.preserveData).toEqual({ otherState: "keep-me" });
 	});
 
-	it("strips legacy frame-only snapcompact archives during local compaction", async () => {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected anthropic/claude-sonnet-4-5 model to exist");
-
-		const oldUser = createMessageEntry(createUserMessage("Archived turn"));
-		const oldAssistant = createMessageEntry(createAssistantMessage("Archived answer"));
-		const previousCompaction = createCompactionEntry("Legacy snapcompact frame summary", oldAssistant.id);
-		previousCompaction.preserveData = {
-			otherState: "keep-me",
-			snapcompact: {
-				frames: [{ data: "ZmFrZQ==", mimeType: "image/png", cols: 64, rows: 40, chars: 4 }],
-				totalChars: 4,
-				truncatedChars: 0,
-			},
-		};
-
-		const entries: SessionEntry[] = [
-			oldUser,
-			oldAssistant,
-			previousCompaction,
-			createMessageEntry(createUserMessage("Turn 1")),
-			createMessageEntry(createAssistantMessage("Answer 1", createMockUsage(0, 100, 4000, 0))),
-			createMessageEntry(createUserMessage("Turn 2")),
-			createMessageEntry(createAssistantMessage("Answer 2", createMockUsage(0, 100, 9000, 0))),
-		];
-
-		const preparation = prepareCompaction(entries, {
-			...DEFAULT_COMPACTION_SETTINGS,
-			keepRecentTokens: 1000,
-			remoteEnabled: true,
-		});
-		if (!preparation) throw new Error("Expected compaction preparation");
-
-		vi.spyOn(ai, "completeSimple").mockResolvedValue(createAssistantMessage("History summary"));
-
-		const result = await compact(preparation, model, "test-api-key");
-
-		expect(result.preserveData).toEqual({ otherState: "keep-me" });
-	});
-
 	it("sends snapcompact archive text to OpenAI remote compaction and strips frames", async () => {
-		const model = getBundledModel("openai", "gpt-5.1");
-		if (!model) throw new Error("Expected openai/gpt-5.1 model to exist");
-
-		const oldUser = createMessageEntry(createUserMessage("Archived turn"));
-		const oldAssistant = createMessageEntry(createAssistantMessage("Archived answer"));
-		const previousCompaction = createCompactionEntry("Snapcompact frame summary", oldAssistant.id);
-		previousCompaction.preserveData = {
-			otherState: "keep-me",
-			snapcompact: {
-				frames: [{ data: "ZmFrZQ==", mimeType: "image/png", cols: 64, rows: 40, chars: 4 }],
-				totalChars: 38,
-				truncatedChars: 0,
-				text: "Archived remote snapcompact source",
-			},
-		};
-
-		const entries: SessionEntry[] = [
-			oldUser,
-			oldAssistant,
-			previousCompaction,
-			createMessageEntry(createUserMessage("Turn 1")),
-			createMessageEntry(createOpenAiAssistantMessage("Answer 1", model, createMockUsage(0, 100, 4000, 0))),
-			createMessageEntry(createUserMessage("Turn 2")),
-			createMessageEntry(createOpenAiAssistantMessage("Answer 2", model, createMockUsage(0, 100, 9000, 0))),
+		const entries = [
+			...archive("Snapcompact frame summary", {
+				otherState: "keep-me",
+				snapcompact: {
+					frames: [frame],
+					totalChars: 38,
+					truncatedChars: 0,
+					text: "Archived remote snapcompact source",
+				},
+			}),
+			...turns([4000, 9000], (text, u) => openaiAssistant(text, gpt51, u)),
 		];
-
-		const preparation = prepareCompaction(entries, {
-			...DEFAULT_COMPACTION_SETTINGS,
-			keepRecentTokens: 1000,
-			remoteEnabled: true,
+		const remoteOutput = [userItem("Compacted retained user"), newCompaction];
+		const remote = remoteFetch({ output: remoteOutput });
+		summarize("History summary");
+		const result = await compactWith(prepare(entries, { keepRecentTokens: 1000, remoteEnabled: true }), gpt51, {
+			fetch: remote.fetch,
 		});
-		if (!preparation) throw new Error("Expected compaction preparation");
-
-		const remoteOutput = [
-			{ type: "message", role: "user", content: [{ type: "input_text", text: "Compacted retained user" }] },
-			{ type: "compaction", encrypted_content: "new_encrypted" },
-		];
-		const fetchHandler = vi.fn(
-			async (_input, _init) =>
-				new Response(JSON.stringify({ output: remoteOutput }), {
-					status: 200,
-					headers: { "Content-Type": "application/json" },
-				}),
-		);
-		const fetchSpy = mockFetch(fetchHandler);
-		vi.spyOn(ai, "completeSimple").mockResolvedValue(createAssistantMessage("History summary"));
-
-		const result = await compact(preparation, model, "test-api-key", undefined, undefined, { fetch: fetchSpy });
-		const requestBody = JSON.parse(String(fetchHandler.mock.calls[0]?.[1]?.body)) as {
-			input: Array<{ type?: string; role?: string; content?: Array<{ type?: string; text?: string }> }>;
-		};
-		const archiveMessage = requestBody.input.find(
+		const input: Array<{ type?: string; role?: string; content?: Array<{ type?: string; text?: string }> }> =
+			remote.body().input;
+		const hasArchive = input.some(
 			item =>
 				item.type === "message" &&
 				item.role === "user" &&
 				item.content?.some(
-					block =>
-						block.type === "input_text" &&
-						typeof block.text === "string" &&
-						block.text.includes("Archived remote snapcompact source"),
+					block => block.type === "input_text" && block.text?.includes("Archived remote snapcompact source"),
 				),
 		);
-
-		expect(archiveMessage).toBeDefined();
-		expect(result.preserveData).toEqual({
-			otherState: "keep-me",
-			openaiRemoteCompaction: {
-				provider: "openai",
-				replacementHistory: remoteOutput,
-				compactionItem: { type: "compaction", encrypted_content: "new_encrypted" },
-			},
-		});
+		expect(hasArchive).toBe(true);
+		expect(result.preserveData).toEqual(preserved(remoteOutput, { otherState: "keep-me" }));
 	});
 });
 
 describe("prepareCompaction retained history", () => {
-	const settings = { ...DEFAULT_COMPACTION_SETTINGS, remoteEnabled: false };
+	const settings = { remoteEnabled: false };
 
 	it("partitions retained history across successive compactions without rewriting the journal", () => {
-		const a = createMessageEntry(createUserMessage("Already summarized A"));
-		const b1 = createMessageEntry(createUserMessage("Retained B1"));
-		const modelChange = createModelChangeEntry("anthropic", "claude-sonnet-4-5");
-		const b2 = createMessageEntry(createUserMessage("Retained B2"));
+		const a = msg(user("Already summarized A"));
+		const b1 = msg(user("Retained B1"));
+		const modelChange = chain<ModelChangeEntry>({ type: "model_change", model: "anthropic/claude-sonnet-4-5" });
+		const b2 = msg(user("Retained B2"));
 		const entries: SessionEntry[] = [a, b1, modelChange, b2];
-		const first = prepareCompaction(entries, {
+		const first = prepare(entries, {
 			...settings,
 			keepRecentTokens: tokenizer.countMessages([b1.message, b2.message]),
 		});
-		if (!first) throw new Error("Expected first compaction");
 		expect(first.messagesToSummarize).toEqual([a.message]);
 		expect(first.recentMessages).toEqual([b1.message, b2.message]);
-		entries.push(createCompactionEntry("Summary A", first.firstKeptEntryId));
-		entries.push(createThinkingLevelEntry("high"));
-		const c = createMessageEntry(createUserMessage("New C"));
+		entries.push(compaction("Summary A", first.firstKeptEntryId));
+		entries.push(chain<ThinkingLevelChangeEntry>({ type: "thinking_level_change", thinkingLevel: "high" }));
+		const c = msg(user("New C"));
 		entries.push(c);
 
 		// C alone fits the budget; B1 must still be summarized rather than returning a no-op.
-		const second = prepareCompaction(entries, {
+		const second = prepare(entries, {
 			...settings,
 			keepRecentTokens: tokenizer.countMessages([b2.message, c.message]),
 		});
-		if (!second) throw new Error("Expected retained history to remain compactable");
-		expect(second.previousSummary).toBe("Summary A");
-		expect(second.messagesToSummarize).toEqual([b1.message]);
-		expect(second.turnPrefixMessages).toEqual([]);
-		expect(second.recentMessages).toEqual([b2.message, c.message]);
-		expect(second.firstKeptEntryId).toBe(b2.id);
-		entries.push(createCompactionEntry("Summary A+B1", second.firstKeptEntryId));
+		expect(second).toMatchObject({
+			previousSummary: "Summary A",
+			messagesToSummarize: [b1.message],
+			turnPrefixMessages: [],
+			recentMessages: [b2.message, c.message],
+			firstKeptEntryId: b2.id,
+		});
+		entries.push(compaction("Summary A+B1", second.firstKeptEntryId));
 		expect(buildSessionContext(entries).messages.slice(1)).toEqual([b2.message, c.message]);
 
-		const d = createMessageEntry(createUserMessage("New D"));
+		const d = msg(user("New D"));
 		entries.push(d);
 		const originalJournal = structuredClone(entries);
 		// The keep boundary still precedes both old compaction records.
-		const third = prepareCompaction(entries, {
-			...settings,
-			keepRecentTokens: tokenizer.countMessage(d.message),
+		const third = prepare(entries, { ...settings, keepRecentTokens: tokenizer.countMessage(d.message) });
+		expect(third).toMatchObject({
+			previousSummary: "Summary A+B1",
+			messagesToSummarize: [b2.message, c.message],
+			turnPrefixMessages: [],
+			recentMessages: [d.message],
+			firstKeptEntryId: d.id,
 		});
-		if (!third) throw new Error("Expected third compaction");
-		expect(third.previousSummary).toBe("Summary A+B1");
-		expect(third.messagesToSummarize).toEqual([b2.message, c.message]);
-		expect(third.turnPrefixMessages).toEqual([]);
-		expect(third.recentMessages).toEqual([d.message]);
-		expect(third.firstKeptEntryId).toBe(d.id);
 		expect(entries).toEqual(originalJournal);
-		entries.push(createCompactionEntry("Summary A+B1+B2+C", third.firstKeptEntryId));
+		entries.push(compaction("Summary A+B1+B2+C", third.firstKeptEntryId));
 		expect(buildSessionContext(entries).messages.slice(1)).toEqual([d.message]);
 	});
 
 	it("summarizes a retained tool turn prefix across the previous compaction record", () => {
-		const a = createMessageEntry(createUserMessage("Summarized request"));
-		const b = createMessageEntry(createUserMessage("Inspect retained.ts"));
-		const call = createMessageEntry({
-			...createAssistantMessage("", createMockUsage(0, 0)),
-			content: [{ type: "toolCall", id: "read-retained", name: "read", arguments: { path: "retained.ts" } }],
-			stopReason: "toolUse",
+		const [a, b] = [msg(user("Summarized request")), msg(user("Inspect retained.ts"))];
+		const call = msg(toolCall("read-retained", { path: "retained.ts" }));
+		const result = msg(toolResult("read-retained", "Retained file contents"));
+		const previous = compaction("Summary A", b.id);
+		const answer = msg(assistant("Inspection complete", usage(0, 0)));
+		const preparation = prepare([a, b, call, result, previous, answer], { ...settings, keepRecentTokens: 1 });
+		expect(preparation).toMatchObject({
+			previousSummary: "Summary A",
+			isSplitTurn: true,
+			messagesToSummarize: [],
+			turnPrefixMessages: [b.message, call.message, result.message],
+			recentMessages: [answer.message],
+			firstKeptEntryId: answer.id,
 		});
-		const result = createMessageEntry({
-			role: "toolResult",
-			toolCallId: "read-retained",
-			toolName: "read",
-			content: [{ type: "text", text: "Retained file contents" }],
-			isError: false,
-			timestamp: 1,
-		});
-		const previous = createCompactionEntry("Summary A", b.id);
-		const answer = createMessageEntry(createAssistantMessage("Inspection complete", createMockUsage(0, 0)));
-		const preparation = prepareCompaction([a, b, call, result, previous, answer], {
-			...settings,
-			keepRecentTokens: 1,
-		});
-		if (!preparation) throw new Error("Expected split-turn compaction");
-		expect(preparation.previousSummary).toBe("Summary A");
-		expect(preparation.isSplitTurn).toBe(true);
-		expect(preparation.messagesToSummarize).toEqual([]);
-		expect(preparation.turnPrefixMessages).toEqual([b.message, call.message, result.message]);
-		expect(preparation.recentMessages).toEqual([answer.message]);
-		expect(preparation.firstKeptEntryId).toBe(answer.id);
 	});
 
 	it("includes the retained region when calibrating the keep budget against provider usage", () => {
-		const a = createMessageEntry(createUserMessage("Summarized A"));
-		const b = createMessageEntry(createUserMessage("Uncompressed reasoning in B. ".repeat(256)));
-		const previous = createCompactionEntry("Summary A", b.id);
-		const c = createMessageEntry(createUserMessage("Recent request C"));
-		const answer = createAssistantMessage("Recent answer C", createMockUsage(0, 0));
-		answer.usage = createMockUsage(tokenizer.countMessages([b.message, c.message, answer]), 0);
-		const last = createMessageEntry(answer);
-		const preparation = prepareCompaction([a, b, previous, c, last], {
+		const a = msg(user("Summarized A"));
+		const b = msg(user("Uncompressed reasoning in B. ".repeat(256)));
+		const previous = compaction("Summary A", b.id);
+		const c = msg(user("Recent request C"));
+		const answer = assistant("Recent answer C", usage(0, 0));
+		answer.usage = usage(tokenizer.countMessages([b.message, c.message, answer]), 0);
+		const preparation = prepare([a, b, previous, c, msg(answer)], {
 			...settings,
 			keepRecentTokens: tokenizer.countMessages([c.message, answer]),
 		});
-		if (!preparation) throw new Error("Expected compaction of B");
-		expect(preparation.messagesToSummarize).toEqual([b.message]);
-		expect(preparation.turnPrefixMessages).toEqual([]);
-		expect(preparation.recentMessages).toEqual([c.message, answer]);
-		expect(preparation.firstKeptEntryId).toBe(c.id);
+		expect(preparation).toMatchObject({
+			messagesToSummarize: [b.message],
+			turnPrefixMessages: [],
+			recentMessages: [c.message, answer],
+			firstKeptEntryId: c.id,
+		});
 	});
 
 	it("keeps message-bearing custom entries and branch summaries out of journal metadata", () => {
-		const entries: SessionEntry[] = [
-			{
-				type: "message",
-				id: "a",
-				parentId: null,
-				timestamp: "2026-09-10T00:00:00Z",
-				message: createUserMessage("A"),
-			},
-			{
-				type: "custom_message",
-				id: "custom",
-				parentId: "a",
-				timestamp: "2026-09-10T00:00:01Z",
-				customType: "note",
-				content: "Retained note",
-				display: true,
-			},
-			{
-				type: "branch_summary",
-				id: "branch",
-				parentId: "custom",
-				timestamp: "2026-09-10T00:00:02Z",
-				fromId: "a",
-				summary: "Retained branch context",
-			},
-			{
-				type: "compaction",
-				id: "compact",
-				parentId: "branch",
-				timestamp: "2026-09-10T00:00:03Z",
-				summary: "Summary A",
-				firstKeptEntryId: "custom",
-				tokensBefore: 0,
-			},
-			{
-				type: "custom",
-				id: "metadata",
-				parentId: "compact",
-				timestamp: "2026-09-10T00:00:04Z",
-				customType: "state",
-				data: { secret: "not a message" },
-			},
-			{
-				type: "message",
-				id: "c1",
-				parentId: "metadata",
-				timestamp: "2026-09-10T00:00:05Z",
-				message: createUserMessage("New C1"),
-			},
-			{
-				type: "message",
-				id: "c2",
-				parentId: "c1",
-				timestamp: "2026-09-10T00:00:06Z",
-				message: createUserMessage("New C2"),
-			},
-		];
-		const preparation = prepareCompaction(entries, { ...settings, keepRecentTokens: 1 });
-		if (!preparation) throw new Error("Expected custom history compaction");
+		const a = msg(user("A"));
+		const note = chain<CustomMessageEntry>({
+			type: "custom_message",
+			customType: "note",
+			content: "Retained note",
+			display: true,
+		});
+		const branch = chain<BranchSummaryEntry>({
+			type: "branch_summary",
+			fromId: a.id,
+			summary: "Retained branch context",
+		});
+		const previous = compaction("Summary A", note.id);
+		const metadata = chain<CustomEntry>({ type: "custom", customType: "state", data: { secret: "not a message" } });
+		const [c1, c2] = [msg(user("New C1")), msg(user("New C2"))];
+		const preparation = prepare([a, note, branch, previous, metadata, c1, c2], { ...settings, keepRecentTokens: 1 });
 		expect(preparation.messagesToSummarize).toMatchObject([
 			{ role: "custom", customType: "note", content: "Retained note" },
 			{ role: "branchSummary", summary: "Retained branch context" },
@@ -1297,42 +654,29 @@ describe("prepareCompaction retained history", () => {
 	});
 
 	it("preserves all post-summary messages in reindexed advisor snapshots", () => {
-		const previous = createCompactionEntry("Summary A", "pending");
-		const b = createMessageEntry(createUserMessage("Retained B"));
-		const c = createMessageEntry(createUserMessage("New C"));
-		const d = createMessageEntry(createUserMessage("New D"));
+		const previous = compaction("Summary A", "pending");
+		const [b, c, d] = [msg(user("Retained B")), msg(user("New C")), msg(user("New D"))];
 		// Advisor snapshots rebuild IDs; an old keep ID can name a later message now.
 		previous.firstKeptEntryId = d.id;
-		const preparation = prepareCompaction([previous, b, c, d], { ...settings, keepRecentTokens: 1 });
-		if (!preparation) throw new Error("Expected advisor compaction");
+		const preparation = prepare([previous, b, c, d], { ...settings, keepRecentTokens: 1 });
 		expect(preparation.messagesToSummarize).toEqual([b.message, c.message]);
 		expect(preparation.recentMessages).toEqual([d.message]);
 	});
 
 	it("recovers a local kept region behind an unreadable remote compaction without duplicating reusable replay", () => {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected anthropic test model");
-		const a = createMessageEntry(createUserMessage("Summarized A"));
-		const b = createMessageEntry(createUserMessage("Retained B"));
-		const local = createCompactionEntry("Summary A", b.id);
-		const c = createMessageEntry(createUserMessage("Original remote C"));
-		const remote = createCompactionEntry("Opaque remote summary", c.id);
-		remote.preserveData = {
-			openaiRemoteCompaction: {
-				provider: "openai",
-				replacementHistory: [{ type: "compaction", encrypted_content: "replay" }],
-				compactionItem: { type: "compaction", encrypted_content: "replay" },
-			},
-		};
-		const d = createMessageEntry(createUserMessage("New D"));
-		const e = createMessageEntry(createUserMessage("New E"));
-		const entries: SessionEntry[] = [a, b, local, c, remote, d, e];
-		const reused = prepareCompaction(entries, { ...settings, remoteEnabled: true, keepRecentTokens: 1 });
-		if (!reused) throw new Error("Expected native replay reuse");
+		const [a, b] = [msg(user("Summarized A")), msg(user("Retained B"))];
+		const local = compaction("Summary A", b.id);
+		const c = msg(user("Original remote C"));
+		const replay = { type: "compaction", encrypted_content: "replay" };
+		const remote = compaction("Opaque remote summary", c.id, {
+			openaiRemoteCompaction: { provider: "openai", replacementHistory: [replay], compactionItem: replay },
+		});
+		const [d, e] = [msg(user("New D")), msg(user("New E"))];
+		const entries = [a, b, local, c, remote, d, e];
+		const reused = prepare(entries, { ...settings, remoteEnabled: true, keepRecentTokens: 1 });
 		expect(reused.messagesToSummarize).toEqual([d.message]);
 		expect(reused.recentMessages).toEqual([e.message]);
-		const expanded = prepareCompaction(entries, { ...settings, keepRecentTokens: 1 }, model);
-		if (!expanded) throw new Error("Expected local history re-expansion");
+		const expanded = prepare(entries, { ...settings, keepRecentTokens: 1 }, sonnet);
 		expect(expanded.previousSummary).toBe("Summary A");
 		expect(expanded.messagesToSummarize).toEqual([b.message, c.message, d.message]);
 		expect(expanded.recentMessages).toEqual([e.message]);
@@ -1340,143 +684,90 @@ describe("prepareCompaction retained history", () => {
 });
 
 describe("findCutPoint", () => {
-	it("summarizes the older reasoning step when retaining it would exceed the recent-history budget", () => {
-		// #11365: one user turn contains a 22k-token reasoning step followed by
-		// an 18k-token step. Keeping both defeats the 20k retention budget.
-		const older = createAssistantMessage("");
-		older.content = [
-			{ type: "thinking", thinking: "r".repeat(87_382) },
-			{ type: "toolCall", id: "older-call", name: "read", arguments: {} },
-		];
-		const latest = createAssistantMessage("", createMockUsage(44_806, 18_840));
-		latest.content = [
+	it("summarizes the older reasoning step when retaining it would exceed the recent-history budget (#11365)", () => {
+		// One user turn holds a 22k-token reasoning step followed by an 18k-token step.
+		const older = toolCall("older-call");
+		older.content.unshift({ type: "thinking", thinking: "r".repeat(87_382) });
+		const latest = { ...toolCall("latest-call"), usage: usage(44_806, 18_840) };
+		latest.content.unshift(
 			{ type: "thinking", thinking: "r".repeat(67_448) },
 			{ type: "text", text: "t".repeat(1_412) },
-			{ type: "toolCall", id: "latest-call", name: "read", arguments: {} },
-		];
-		const result = (id: string): AgentMessage => ({
-			role: "toolResult",
-			toolCallId: id,
-			toolName: "read",
-			content: [{ type: "text", text: "small result" }],
-			isError: false,
-			timestamp: 0,
-		});
+		);
 		const entries = [
-			createMessageEntry(createUserMessage("Continue the review")),
-			createMessageEntry(older),
-			createMessageEntry(result("older-call")),
-			createMessageEntry(latest),
-			createMessageEntry(result("latest-call")),
+			msg(user("Continue the review")),
+			msg(older),
+			msg(toolResult("older-call", "small result")),
+			msg(latest),
+			msg(toolResult("latest-call", "small result")),
 		];
-		const preparation = prepareCompaction(entries, { ...DEFAULT_COMPACTION_SETTINGS, keepRecentTokens: 20_000 });
-		expect(preparation?.firstKeptEntryId).toBe(entries[3].id);
-		expect(preparation?.turnPrefixMessages).toContain(older);
-		expect(preparation?.recentMessages).toEqual([latest, entries[4].message]);
-		expect(tokenizer.countMessages(preparation!.recentMessages)).toBeLessThanOrEqual(20_000);
+		const preparation = prepare(entries, { keepRecentTokens: 20_000 });
+		expect(preparation.firstKeptEntryId).toBe(entries[3].id);
+		expect(preparation.turnPrefixMessages).toContain(older);
+		expect(preparation.recentMessages).toEqual([latest, entries[4].message]);
+		expect(tokenizer.countMessages(preparation.recentMessages)).toBeLessThanOrEqual(20_000);
 	});
 
-	it("retains the newest oversized tool group without dragging all earlier history into the tail", () => {
-		const latest = createAssistantMessage("");
-		latest.content = [{ type: "toolCall", id: "large-call", name: "read", arguments: {} }];
+	it("retains the newest oversized tool group without dragging earlier history into the tail", () => {
 		const entries = [
-			createMessageEntry(createUserMessage("Old request")),
-			createMessageEntry(createAssistantMessage("Old answer")),
-			createMessageEntry(latest),
-			createMessageEntry({
-				role: "toolResult",
-				toolCallId: "large-call",
-				toolName: "read",
-				content: [{ type: "text", text: "x".repeat(100_000) }],
-				isError: false,
-				timestamp: 0,
-			}),
+			...convo("Old request", "Old answer"),
+			msg(toolCall("large-call")),
+			msg(toolResult("large-call", "x".repeat(100_000))),
 		];
-		const cut = findCutPoint(entries, tokenizer, 0, entries.length, 20_000);
-		expect(cut.firstKeptEntryIndex).toBe(2);
+		expect(findCutPoint(entries, tokenizer, 0, entries.length, 20_000).firstKeptEntryIndex).toBe(2);
 	});
 
-	it("should keep everything if all messages fit within budget", () => {
-		const entries: SessionEntry[] = [
-			createMessageEntry(createUserMessage("1")),
-			createMessageEntry(createAssistantMessage("a", createMockUsage(0, 50, 500, 0))),
-			createMessageEntry(createUserMessage("2")),
-			createMessageEntry(createAssistantMessage("b", createMockUsage(0, 50, 1000, 0))),
-		];
+	it("keeps everything when all messages fit within budget", () => {
+		const entries = convo("1", "a", "2", "b");
+		expect(findCutPoint(entries, tokenizer, 0, entries.length, 50000).firstKeptEntryIndex).toBe(0);
+	});
 
-		const result = findCutPoint(entries, tokenizer, 0, entries.length, 50000);
-		expect(result.firstKeptEntryIndex).toBe(0);
+	it("cuts the large session fixture at a user or assistant message", async () => {
+		const entries = await loadLargeSessionEntries();
+		const cut = findCutPoint(entries, tokenizer, 0, entries.length, DEFAULT_COMPACTION_SETTINGS.keepRecentTokens);
+		const entry = entries[cut.firstKeptEntryIndex] as SessionMessageEntry;
+		expect(entry.type).toBe("message");
+		expect(["user", "assistant"]).toContain(entry.message.role);
 	});
 });
 
 describe("buildSessionContext", () => {
-	it("should load all messages when no compaction", () => {
-		const entries: SessionEntry[] = [
-			createMessageEntry(createUserMessage("1")),
-			createMessageEntry(createAssistantMessage("a")),
-			createMessageEntry(createUserMessage("2")),
-			createMessageEntry(createAssistantMessage("b")),
-		];
-
-		const loaded = buildSessionContext(entries);
+	it("loads all messages and infers the model when there is no compaction", () => {
+		const loaded = buildSessionContext(convo("1", "a", "2", "b"));
 		expect(loaded.messages.length).toBe(4);
 		expect(loaded.thinkingLevel).toBe("off");
 		expect(loaded.models.default).toBe("anthropic/claude-sonnet-4-5");
 	});
 
-	it("should handle single compaction", () => {
-		// IDs: u1=test-id-0, a1=test-id-1, u2=test-id-2, a2=test-id-3, compaction=test-id-4, u3=test-id-5, a3=test-id-6
-		const u1 = createMessageEntry(createUserMessage("1"));
-		const a1 = createMessageEntry(createAssistantMessage("a"));
-		const u2 = createMessageEntry(createUserMessage("2"));
-		const a2 = createMessageEntry(createAssistantMessage("b"));
-		const compaction = createCompactionEntry("Summary of 1,a,2,b", u2.id); // keep from u2 onwards
-		const u3 = createMessageEntry(createUserMessage("3"));
-		const a3 = createMessageEntry(createAssistantMessage("c"));
+	it("replaces history before the latest compaction's kept entry with its summary", () => {
+		const [u1, a1] = convo("1", "a");
+		const keepFirst = compaction("First summary", u1.id);
+		const [u2, b, u3, c] = convo("2", "b", "3", "c");
+		// Keeping from the first entry drops nothing but adds the summary.
+		expect(buildSessionContext([u1, a1, keepFirst, u2, b]).messages.length).toBe(5);
 
-		const entries: SessionEntry[] = [u1, a1, u2, a2, compaction, u3, a3];
-
-		const loaded = buildSessionContext(entries);
-		// summary + kept (u2, a2) + after (u3, a3) = 5
-		expect(loaded.messages.length).toBe(5);
-		expect(loaded.messages[0].role).toBe("compactionSummary");
-		expect((loaded.messages[0] as any).summary).toContain("Summary of 1,a,2,b");
-	});
-
-	it("re-attaches snapcompact frames from preserveData as compaction summary images", () => {
-		const u1 = createMessageEntry(createUserMessage("1"));
-		const a1 = createMessageEntry(createAssistantMessage("a"));
-		const u2 = createMessageEntry(createUserMessage("2"));
-		const frame = { data: "ZmFrZQ==", mimeType: "image/png", cols: 64, rows: 40, chars: 4 };
-		const compaction: CompactionEntry = {
-			...createCompactionEntry("Filmed summary", u2.id),
-			preserveData: { snapcompact: { frames: [frame], totalChars: 4, truncatedChars: 0 } },
-		};
-		const u3 = createMessageEntry(createUserMessage("3"));
-
-		const loaded = buildSessionContext([u1, a1, u2, compaction, u3]);
-		const summaryMessage = loaded.messages[0] as { role: string; images?: unknown };
-		expect(summaryMessage.role).toBe("compactionSummary");
-		expect(summaryMessage.images).toEqual([{ type: "image", data: "ZmFrZQ==", mimeType: "image/png" }]);
+		const latest = compaction("Second summary", u3.id, {
+			snapcompact: { frames: [frame], totalChars: 4, truncatedChars: 0 },
+		});
+		const loaded = buildSessionContext([u1, a1, keepFirst, u2, b, u3, c, latest, ...convo("4", "d")]);
+		expect(loaded.messages.map(m => m.role)).toEqual(["compactionSummary", "user", "assistant", "user", "assistant"]);
+		// Snapcompact frames re-attach as summary images.
+		expect(loaded.messages[0]).toMatchObject({
+			summary: expect.stringContaining("Second summary"),
+			images: [frameImage],
+		});
 	});
 
 	it("transcript option keeps full history with every compaction inline at its position", () => {
-		const u1 = createMessageEntry(createUserMessage("1"));
-		const a1 = createMessageEntry(createAssistantMessage("a"));
-		const compact1 = createCompactionEntry("First summary", u1.id);
-		const u2 = createMessageEntry(createUserMessage("2"));
-		const frame = { data: "ZmFrZQ==", mimeType: "image/png", cols: 64, rows: 40, chars: 4 };
-		const compact2: CompactionEntry = {
-			...createCompactionEntry("Second summary", u2.id),
-			preserveData: { snapcompact: { frames: [frame], totalChars: 4, truncatedChars: 0 } },
-		};
-		const u3 = createMessageEntry(createUserMessage("3"));
-		const entries: SessionEntry[] = [u1, a1, compact1, u2, compact2, u3];
+		const [u1, a1] = convo("1", "a");
+		const compact1 = compaction("First summary", u1.id);
+		const u2 = msg(user("2"));
+		const compact2 = compaction("Second summary", u2.id, {
+			snapcompact: { frames: [frame], totalChars: 4, truncatedChars: 0 },
+		});
+		const entries = [u1, a1, compact1, u2, compact2, msg(user("3"))];
 
+		// Superseded summaries are elided; only the active compaction keeps its text.
 		const transcript = buildSessionContext(entries, undefined, undefined, { transcript: true });
-		// Nothing dropped positionally: every message survives, compactions sit
-		// where they fired. Superseded compaction summaries are elided in the
-		// forward transcript; only the active (latest) compaction keeps its text.
 		expect(transcript.messages.map(m => m.role)).toEqual([
 			"user",
 			"assistant",
@@ -1486,196 +777,98 @@ describe("buildSessionContext", () => {
 			"user",
 		]);
 		const first = transcript.messages[2] as { summary: string };
-		const second = transcript.messages[4] as { summary: string; images?: unknown };
 		expect(first.summary).toContain("Superseded compaction summary elided");
 		expect(first.summary).not.toContain("First summary");
-		expect(second.summary).toContain("Second summary");
-		// Snapcompact frames ride along in the transcript too.
-		expect(second.images).toEqual([{ type: "image", data: "ZmFrZQ==", mimeType: "image/png" }]);
+		expect(transcript.messages[4]).toMatchObject({
+			summary: expect.stringContaining("Second summary"),
+			images: [frameImage],
+		});
 
-		// LLM context is untouched by the option: latest compaction replaces history.
-		const llm = buildSessionContext(entries);
-		expect(llm.messages.map(m => m.role)).toEqual(["compactionSummary", "user", "user"]);
+		// LLM context is untouched by the option.
+		expect(buildSessionContext(entries).messages.map(m => m.role)).toEqual(["compactionSummary", "user", "user"]);
 	});
 
 	it("renders a snapcompact frame rescue as one replacement divider", () => {
-		const u1 = createMessageEntry(createUserMessage("1"));
-		const a1 = createMessageEntry(createAssistantMessage("a"));
-		const stale = createCompactionEntry("Oversized archive", u1.id);
-		stale.method = "snapcompact";
-		stale.tokensBefore = 188_789;
-		stale.tokensAfter = 168_131;
-		const rebuilt = createCompactionEntry("Rebuilt archive", u1.id);
-		rebuilt.method = "snapcompact";
-		rebuilt.tokensBefore = stale.tokensBefore;
-		rebuilt.tokensAfter = 163_107;
+		const [u1, a1] = convo("1", "a");
+		const stale = compaction("Oversized archive", u1.id);
+		Object.assign(stale, { method: "snapcompact", tokensBefore: 188_789, tokensAfter: 168_131 });
+		const rebuilt = compaction("Rebuilt archive", u1.id);
+		Object.assign(rebuilt, { method: "snapcompact", tokensBefore: 188_789, tokensAfter: 163_107 });
 
 		const transcript = buildSessionContext([u1, a1, stale, rebuilt], undefined, undefined, { transcript: true });
 		const dividers = transcript.messages.filter(message => message.role === "compactionSummary");
-
 		expect(dividers).toHaveLength(1);
-		expect(dividers[0]).toMatchObject({
-			summary: "Rebuilt archive",
-			tokensBefore: 188_789,
-			tokensAfter: 163_107,
-		});
+		expect(dividers[0]).toMatchObject({ summary: "Rebuilt archive", tokensBefore: 188_789, tokensAfter: 163_107 });
 	});
 
 	it("transcript collapse option elides compacted display history", () => {
-		const u1 = createMessageEntry(createUserMessage("1"));
-		const a1 = createMessageEntry(createAssistantMessage("a"));
-		const compact1 = createCompactionEntry("First summary", u1.id);
-		const u2 = createMessageEntry(createUserMessage("2"));
-		const compact2 = createCompactionEntry("Second summary", u2.id);
-		const u3 = createMessageEntry(createUserMessage("3"));
-		const entries: SessionEntry[] = [u1, a1, compact1, u2, compact2, u3];
+		const [u1, a1] = convo("1", "a");
+		const compact1 = compaction("First summary", u1.id);
+		const u2 = msg(user("2"));
+		const entries = [u1, a1, compact1, u2, compaction("Second summary", u2.id), msg(user("3"))];
 
 		const transcript = buildSessionContext(entries, undefined, undefined, {
 			transcript: true,
 			collapseCompactedHistory: true,
 		});
-
 		expect(transcript.messages.map(m => m.role)).toEqual(["user", "compactionSummary", "user"]);
-		const summaryMsg = transcript.messages[1];
-		if (summaryMsg?.role !== "compactionSummary") throw new Error("Expected compaction summary at index 1");
-		expect(summaryMsg.summary).toContain("Second summary");
+		expect(transcript.messages[1]).toMatchObject({ summary: expect.stringContaining("Second summary") });
 		expect(transcript.cacheMissExplainedAt).toEqual([false, false, false]);
 	});
 
 	it("keeps kept turns visible when collapsing a remote (OpenAI) compaction", () => {
-		const uOld = createMessageEntry(createUserMessage("old-before-keep"));
-		const uKept = createMessageEntry(createUserMessage("kept-user"));
-		const aKept = createMessageEntry(createAssistantMessage("kept-assistant"));
-		const compaction = createCompactionEntry("Remote summary", uKept.id);
-		compaction.preserveData = {
+		const [uOld, uKept, aKept] = [msg(user("old-before-keep")), ...convo("kept-user", "kept-assistant")];
+		const enc = { type: "compaction", encrypted_content: "enc" };
+		const remote = compaction("Remote summary", uKept.id, {
 			openaiRemoteCompaction: {
 				provider: "openai",
-				replacementHistory: [
-					{ type: "message", role: "user", content: [{ type: "input_text", text: "preserved" }] },
-					{ type: "compaction", encrypted_content: "enc" },
-				],
-				compactionItem: { type: "compaction", encrypted_content: "enc" },
+				replacementHistory: [userItem("preserved"), enc],
+				compactionItem: enc,
 			},
-		};
-		const uAfter = createMessageEntry(createUserMessage("after-compact"));
-		const entries: SessionEntry[] = [uOld, uKept, aKept, compaction, uAfter];
+		});
+		const entries = [uOld, uKept, aKept, remote, msg(user("after-compact"))];
 
+		// The provider payload is for LLM replay only; the collapsed display still shows kept rows.
 		const transcript = buildSessionContext(entries, undefined, undefined, {
 			transcript: true,
 			collapseCompactedHistory: true,
 		});
-
-		// The provider payload is attached to the summary for LLM replay only; the
-		// collapsed display must still emit the kept SessionEntry rows so a
-		// remotely-compacted session keeps its recent turns visible.
 		expect(transcript.messages.map(m => m.role)).toEqual(["user", "assistant", "compactionSummary", "user"]);
 		const dump = JSON.stringify(transcript.messages);
-		expect(dump).toContain("kept-user");
-		expect(dump).toContain("kept-assistant");
-		expect(dump).toContain("after-compact");
+		for (const text of ["kept-user", "kept-assistant", "after-compact"]) expect(dump).toContain(text);
 	});
 
-	it("should handle multiple compactions (only latest matters)", () => {
-		// First batch
-		const u1 = createMessageEntry(createUserMessage("1"));
-		const a1 = createMessageEntry(createAssistantMessage("a"));
-		const compact1 = createCompactionEntry("First summary", u1.id);
-		// Second batch
-		const u2 = createMessageEntry(createUserMessage("2"));
-		const b = createMessageEntry(createAssistantMessage("b"));
-		const u3 = createMessageEntry(createUserMessage("3"));
-		const c = createMessageEntry(createAssistantMessage("c"));
-		const compact2 = createCompactionEntry("Second summary", u3.id); // keep from u3 onwards
-		// After second compaction
-		const u4 = createMessageEntry(createUserMessage("4"));
-		const d = createMessageEntry(createAssistantMessage("d"));
-
-		const entries: SessionEntry[] = [u1, a1, compact1, u2, b, u3, c, compact2, u4, d];
-
-		const loaded = buildSessionContext(entries);
-		// summary + kept from u3 (u3, c) + after (u4, d) = 5
-		expect(loaded.messages.length).toBe(5);
-		expect((loaded.messages[0] as any).summary).toContain("Second summary");
-	});
-
-	it("should keep all messages when firstKeptEntryId is first entry", () => {
-		const u1 = createMessageEntry(createUserMessage("1"));
-		const a1 = createMessageEntry(createAssistantMessage("a"));
-		const compact1 = createCompactionEntry("First summary", u1.id); // keep from first entry
-		const u2 = createMessageEntry(createUserMessage("2"));
-		const b = createMessageEntry(createAssistantMessage("b"));
-
-		const entries: SessionEntry[] = [u1, a1, compact1, u2, b];
-
-		const loaded = buildSessionContext(entries);
-		// summary + all messages (u1, a1, u2, b) = 5
-		expect(loaded.messages.length).toBe(5);
-	});
-
-	it("should track model and thinking level changes", () => {
-		const entries: SessionEntry[] = [
-			createMessageEntry(createUserMessage("1")),
-			createModelChangeEntry("openai", "gpt-4"),
-			createMessageEntry(createAssistantMessage("a")),
-			createThinkingLevelEntry("high"),
-		];
-
-		const loaded = buildSessionContext(entries);
-		// Issue #849: explicit model_change wins over assistant-message inference.
+	it("tracks model and thinking level changes (#849: explicit model_change beats assistant inference)", () => {
+		const loaded = buildSessionContext([
+			msg(user("1")),
+			chain<ModelChangeEntry>({ type: "model_change", model: "openai/gpt-4" }),
+			msg(assistant("a")),
+			chain<ThinkingLevelChangeEntry>({ type: "thinking_level_change", thinkingLevel: "high" }),
+		]);
 		expect(loaded.models.default).toBe("openai/gpt-4");
 		expect(loaded.thinkingLevel).toBe("high");
 	});
 });
 
-// ============================================================================
-// Integration tests with real session data
-// ============================================================================
-
-describe("Large session fixture", () => {
-	it("should find cut point in large session", async () => {
-		const entries = await loadLargeSessionEntries();
-		const result = findCutPoint(entries, tokenizer, 0, entries.length, DEFAULT_COMPACTION_SETTINGS.keepRecentTokens);
-
-		// Cut point should be at a message entry (user or assistant)
-		expect(entries[result.firstKeptEntryIndex].type).toBe("message");
-		const role = (entries[result.firstKeptEntryIndex] as SessionMessageEntry).message.role;
-		expect(role === "user" || role === "assistant").toBe(true);
-	});
-});
-
-// ============================================================================
-// LLM integration tests (skipped without API key)
-// ============================================================================
-
 describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("LLM summarization", () => {
 	it("should produce valid session after compaction", async () => {
 		const entries = await loadLargeSessionEntries();
 		const loaded = buildSessionContext(entries);
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
-
-		const preparation = prepareCompaction(entries, DEFAULT_COMPACTION_SETTINGS);
-
-		const compactionResult = await compact(preparation!, model, e2eApiKey("ANTHROPIC_API_KEY")!);
-
-		// Simulate appending compaction to entries by creating a proper entry
-		const lastEntry = entries[entries.length - 1];
-		const parentId = lastEntry.id;
-		const compactionEntry: CompactionEntry = {
-			type: "compaction",
-			id: "compaction-test-id",
-			parentId,
-			timestamp: new Date().toISOString(),
-			...compactionResult,
-		};
-		const newEntries = [...entries, compactionEntry];
-		const reloaded = buildSessionContext(newEntries);
-
-		// Should have summary + kept messages
+		const result = await compact(prepare(entries, {}), sonnet, e2eApiKey("ANTHROPIC_API_KEY")!);
+		const reloaded = buildSessionContext([
+			...entries,
+			{
+				type: "compaction",
+				id: "compaction-test-id",
+				parentId: entries.at(-1)!.id,
+				timestamp: new Date().toISOString(),
+				...result,
+			},
+		]);
 		expect(reloaded.messages.length).toBeLessThan(loaded.messages.length);
-		expect(reloaded.messages[0].role).toBe("compactionSummary");
-		expect((reloaded.messages[0] as any).summary).toContain(compactionResult.summary);
-
-		console.log("Original messages:", loaded.messages.length);
-		console.log("After compaction:", reloaded.messages.length);
+		expect(reloaded.messages[0]).toMatchObject({
+			role: "compactionSummary",
+			summary: expect.stringContaining(result.summary),
+		});
 	}, 60000);
 });

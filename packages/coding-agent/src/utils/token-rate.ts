@@ -132,6 +132,56 @@ class DecayedSums {
 /** Streamed delta kinds the meter tokenizes; only `thinking_delta` can hide billed tokens. */
 export type TokenRateDelta = "text_delta" | "thinking_delta" | "toolcall_delta";
 
+/** A live tok/s readout: a {@link TokenRateMeter}, or a {@link TokenRateMirror} of one on another thread. */
+export interface TokenRateReading {
+	/** Tokens per second over the decayed window, or null until enough tokens have accumulated. */
+	rate(nowMs?: number): number | null;
+}
+
+/**
+ * Readout state of a {@link TokenRateMeter}, everything {@link TokenRateMeter.rate}
+ * reads, as a worker-homed session's publisher sends it to main's {@link TokenRateMirror}.
+ */
+export interface TokenRateSnapshot {
+	/** Per-scale decayed token sums, history plus the in-flight message. */
+	tokens: number[];
+	/** Per-scale decayed stream-time sums (ms), history plus the in-flight message. */
+	time: number[];
+	/** Wall time the sums were aged to; null between messages, when stream time stands still. */
+	advancedTo: number | null;
+	/** Hidden-token rate (tokens/ms) accruing past `advancedTo`; 0 outside the hidden phase. */
+	hiddenRate: number;
+	/** Streamed text of the open bucket, not yet tokenized into the sums. */
+	pending: string;
+}
+
+/**
+ * Kernel-weighted tok/s of per-scale sums aged `dtMs` past their last advance,
+ * plus the untokenized bucket's `pendingTokens`; null below the evidence gate.
+ */
+function decayedRate(
+	tokens: readonly number[],
+	time: readonly number[],
+	dtMs: number,
+	hiddenRate: number,
+	pendingTokens: number,
+): number | null {
+	let sumTokens = 0;
+	let sumTime = 0;
+	let evidenceTokens = 0;
+	let evidenceTime = 0;
+	for (let k = 0; k < METER_HALF_LIVES_MS.length; k++) {
+		const f = 2 ** (-dtMs / METER_HALF_LIVES_MS[k]);
+		const integral = (METER_HALF_LIVES_MS[k] / LN2) * (1 - f);
+		evidenceTokens = tokens[k] * f + hiddenRate * integral + pendingTokens;
+		evidenceTime = time[k] * f + integral;
+		sumTokens += evidenceTokens;
+		sumTime += evidenceTime;
+	}
+	if (evidenceTokens < METER_MIN_TOKENS || evidenceTime < METER_MIN_TIME_MS) return null;
+	return (sumTokens * 1000) / sumTime;
+}
+
 /**
  * Live generation throughput for the working row: a kernel-weighted rate over
  * recent stream time, `Σ_scales tokens / Σ_scales time` with the sums decayed
@@ -163,10 +213,15 @@ export type TokenRateDelta = "text_delta" | "thinking_delta" | "toolcall_delta";
  *
  * Whole-message averages come from {@link calculateTokensPerSecond} instead.
  */
-export class TokenRateMeter {
+export class TokenRateMeter implements TokenRateReading {
 	readonly #count: (text: string) => number;
 	readonly #history = METER_HALF_LIVES_MS.map(ms => new DecayedSums(ms));
 	readonly #inflight = METER_HALF_LIVES_MS.map(ms => new DecayedSums(ms));
+	/** Scratch per-scale sums {@link rate} reads, reused across calls. */
+	readonly #readTokens = METER_HALF_LIVES_MS.map(() => 0);
+	readonly #readTime = METER_HALF_LIVES_MS.map(() => 0);
+	/** Bumped on every change other than appending to {@link pending}; see {@link revision}. */
+	#revision = 0;
 	/** Wall time the in-flight message started, or null between messages. */
 	#startedAt: number | null = null;
 	/** Wall time the sums were last advanced to. */
@@ -191,6 +246,31 @@ export class TokenRateMeter {
 		this.#count = count;
 	}
 
+	/**
+	 * Changes whenever the readout state moves other than by `push` appending to
+	 * {@link pending}, so a replica given one {@link snapshot} stays exact by
+	 * appending the same text until the revision moves.
+	 */
+	get revision(): number {
+		return this.#revision;
+	}
+
+	/** Streamed text of the open bucket, not yet tokenized into the sums. */
+	get pending(): string {
+		return this.#pending;
+	}
+
+	/** The readout state, for a {@link TokenRateMirror} on another thread. */
+	snapshot(): TokenRateSnapshot {
+		return {
+			tokens: this.#history.map((sums, k) => sums.tokens + this.#inflight[k].tokens),
+			time: this.#history.map((sums, k) => sums.time + this.#inflight[k].time),
+			advancedTo: this.#startedAt === null ? null : this.#advancedTo,
+			hiddenRate: this.#hiding ? this.#inflightHiddenRate : 0,
+			pending: this.#pending,
+		};
+	}
+
 	/** Open a message at wall time `nowMs`; a message still open is dropped unbilled. */
 	begin(nowMs: number = Date.now()): void {
 		this.#clearInflight();
@@ -211,6 +291,7 @@ export class TokenRateMeter {
 		if (hiding !== this.#hiding) {
 			this.#advance(nowMs);
 			this.#hiding = hiding;
+			this.#revision++;
 		}
 		const index = Math.floor((nowMs - (this.#startedAt ?? nowMs)) / METER_BUCKET_MS);
 		if (index !== this.#pendingIndex) {
@@ -277,22 +358,11 @@ export class TokenRateMeter {
 	rate(nowMs: number = Date.now()): number | null {
 		const dtMs = this.#startedAt === null ? 0 : nowMs - this.#advancedTo;
 		const hiddenRate = this.#hiding ? this.#inflightHiddenRate : 0;
-		const pendingTokens = this.#countPending();
-		let tokens = 0;
-		let time = 0;
-		let evidenceTokens = 0;
-		let evidenceTime = 0;
 		for (let k = 0; k < this.#history.length; k++) {
-			const f = 2 ** (-dtMs / METER_HALF_LIVES_MS[k]);
-			const integral = (METER_HALF_LIVES_MS[k] / LN2) * (1 - f);
-			evidenceTokens =
-				(this.#history[k].tokens + this.#inflight[k].tokens) * f + hiddenRate * integral + pendingTokens;
-			evidenceTime = (this.#history[k].time + this.#inflight[k].time) * f + integral;
-			tokens += evidenceTokens;
-			time += evidenceTime;
+			this.#readTokens[k] = this.#history[k].tokens + this.#inflight[k].tokens;
+			this.#readTime[k] = this.#history[k].time + this.#inflight[k].time;
 		}
-		if (evidenceTokens < METER_MIN_TOKENS || evidenceTime < METER_MIN_TIME_MS) return null;
-		return (tokens * 1000) / time;
+		return decayedRate(this.#readTokens, this.#readTime, dtMs, hiddenRate, this.#countPending());
 	}
 
 	/** Age every sum to wall time `nowMs` (stream time only advances inside a message). */
@@ -300,6 +370,7 @@ export class TokenRateMeter {
 		const dtMs = nowMs - this.#advancedTo;
 		if (dtMs <= 0) return;
 		this.#advancedTo = nowMs;
+		this.#revision++;
 		const hiddenRate = this.#hiding ? this.#inflightHiddenRate : 0;
 		if (this.#hiding) this.#inflightHiddenMs += dtMs;
 		for (let k = 0; k < this.#history.length; k++) {
@@ -309,6 +380,7 @@ export class TokenRateMeter {
 	}
 
 	#clearInflight(): void {
+		this.#revision++;
 		for (const sums of this.#inflight) sums.reset();
 		this.#startedAt = null;
 		this.#inflightLocal = 0;
@@ -329,6 +401,7 @@ export class TokenRateMeter {
 	/** Tokenize the pending bucket into the in-flight sums, optionally holding back the trailing partial word. */
 	#flushPending(carry: boolean, nowMs: number): void {
 		if (this.#pendingIndex < 0 || this.#pending.length === 0) return;
+		this.#revision++;
 		let text = this.#pending;
 		let tail = "";
 		if (carry) {
@@ -345,5 +418,57 @@ export class TokenRateMeter {
 		const tokens = this.#count(text);
 		for (const sums of this.#inflight) sums.tokens += tokens;
 		this.#inflightLocal += tokens;
+	}
+}
+
+/**
+ * Main-thread replica of a worker-homed session's {@link TokenRateMeter}. The
+ * worker meter tokenizes the stream; this one adopts its {@link TokenRateSnapshot}s,
+ * follows the text appended to the open bucket in between, and tokenizes only
+ * that bucket, only when read.
+ */
+export class TokenRateMirror implements TokenRateReading {
+	readonly #count: (text: string) => number;
+	#state: TokenRateSnapshot;
+	#pending = "";
+	/** Token count of {@link #pending}, or -1 when it changed since last counted. */
+	#pendingTokens = -1;
+
+	constructor(count: (text: string) => number) {
+		this.#count = count;
+		this.#state = new TokenRateMeter(count).snapshot();
+	}
+
+	/** Adopt the worker meter's readout state. */
+	apply(snapshot: TokenRateSnapshot): void {
+		this.#state = snapshot;
+		this.#pending = snapshot.pending;
+		this.#pendingTokens = -1;
+	}
+
+	/** Follow text the worker meter appended to its open bucket since the last {@link apply}. */
+	append(text: string): void {
+		if (text.length === 0) return;
+		this.#pending += text;
+		this.#pendingTokens = -1;
+	}
+
+	/** {@link TokenRateMeter.seed} for a mirror no worker snapshot reached yet. */
+	seed(outputTokens: number, durationMs: number): void {
+		const meter = new TokenRateMeter(this.#count);
+		meter.seed(outputTokens, durationMs);
+		this.apply(meter.snapshot());
+	}
+
+	/** {@link TokenRateMeter.reset}: blank until a snapshot brings tokens. */
+	reset(): void {
+		this.apply(new TokenRateMeter(this.#count).snapshot());
+	}
+
+	rate(nowMs: number = Date.now()): number | null {
+		const state = this.#state;
+		if (this.#pendingTokens < 0) this.#pendingTokens = this.#pending.length === 0 ? 0 : this.#count(this.#pending);
+		const dtMs = state.advancedTo === null ? 0 : nowMs - state.advancedTo;
+		return decayedRate(state.tokens, state.time, dtMs, state.hiddenRate, this.#pendingTokens);
 	}
 }

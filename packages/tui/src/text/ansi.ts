@@ -68,6 +68,19 @@ function stringLength(text: string, at: number, bel: boolean): number {
 	return 0;
 }
 
+/** Call `visit` with the start and length of each complete escape sequence in `text`, in order. */
+export function forEachEscape(text: string, visit: (at: number, length: number) => void): void {
+	for (let i = text.indexOf("\x1b"); i !== -1; i = text.indexOf("\x1b", i)) {
+		const length = escapeLength(text, i);
+		if (length === 0) {
+			i++;
+			continue;
+		}
+		visit(i, length);
+		i += length;
+	}
+}
+
 /** One escape sequence or one run of text between escapes. */
 export interface Token {
 	readonly text: string;
@@ -78,17 +91,11 @@ export interface Token {
 export function tokens(text: string): Token[] {
 	const out: Token[] = [];
 	let start = 0;
-	for (let i = text.indexOf("\x1b"); i !== -1; i = text.indexOf("\x1b", i)) {
-		const length = escapeLength(text, i);
-		if (length === 0) {
-			i++;
-			continue;
-		}
-		if (i > start) out.push({ text: text.slice(start, i), escape: false });
-		out.push({ text: text.slice(i, i + length), escape: true });
-		i += length;
-		start = i;
-	}
+	forEachEscape(text, (at, length) => {
+		if (at > start) out.push({ text: text.slice(start, at), escape: false });
+		out.push({ text: text.slice(at, at + length), escape: true });
+		start = at + length;
+	});
 	if (start < text.length) out.push({ text: text.slice(start), escape: false });
 	return out;
 }
@@ -97,16 +104,10 @@ export function tokens(text: string): Token[] {
 export function stripEscapes(text: string): string {
 	let out = "";
 	let start = 0;
-	for (let i = text.indexOf("\x1b"); i !== -1; i = text.indexOf("\x1b", i)) {
-		const length = escapeLength(text, i);
-		if (length === 0) {
-			i++;
-			continue;
-		}
-		if (i > start) out += text.slice(start, i);
-		i += length;
-		start = i;
-	}
+	forEachEscape(text, (at, length) => {
+		if (at > start) out += text.slice(start, at);
+		start = at + length;
+	});
 	return start === 0 ? text : out + text.slice(start);
 }
 
@@ -115,6 +116,15 @@ export function sgrParams(sequence: string): string | undefined {
 	return sequence.length >= 3 && sequence.startsWith("\x1b[") && sequence.endsWith("m")
 		? sequence.slice(2, -1)
 		: undefined;
+}
+
+const MARK = "\u0000";
+
+/** The opening and closing escapes `style` wraps around its text: lets painters reopen a style after resets inside other styled text. */
+export function sgrPair(style: (text: string) => string): [string, string] {
+	const styled = style(MARK);
+	const at = styled.indexOf(MARK);
+	return at === -1 ? ["", ""] : [styled.slice(0, at), styled.slice(at + 1)];
 }
 
 /** Attribute SGR codes (bold, faint, italic, underline, blink, inverse, hidden, strike, overline). */

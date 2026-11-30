@@ -142,6 +142,17 @@
 				"clientOmit": []
 			},
 			{
+				"name": "clear_context",
+				"doc": "Clear the conversation in place, as the TUI's `/clear` does: the session id, title, model, settings and transcript file survive. Fails with `session_busy` while a response streams or a foreground bash/eval runs.",
+				"params": null,
+				"result": "ClearContextResult",
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
 				"name": "open_session",
 				"doc": "Continue the newest non-empty session in a directory, or start a fresh one there. Give provider and modelId together to override the saved model; otherwise an unavailable saved model fails the request.",
 				"params": "OpenSessionParams",
@@ -1191,6 +1202,15 @@
 					"type": "object",
 					"properties": {},
 					"additionalProperties": {}
+				},
+				"aiu": {
+					"type": "object",
+					"properties": {},
+					"additionalProperties": {}
+				},
+				"aiuMissing": {
+					"type": "boolean",
+					"description": "The model reports AI credits and this call's billing frame never arrived."
 				}
 			},
 			"required": [
@@ -2899,6 +2919,10 @@
 					"type": "boolean",
 					"description": "The command ended with `set -e` on; the next command starts with it off."
 				},
+				"exited": {
+					"type": "boolean",
+					"description": "The command ended through `exit` or `set -e`: the termination path, not a claim about what was left; a trailing `exit` sets it too."
+				},
 				"images": {
 					"type": "array",
 					"items": {
@@ -3342,6 +3366,23 @@
 				"acuCost"
 			]
 		},
+		"SessionAiu": {
+			"type": "object",
+			"properties": {
+				"nano": {
+					"type": "number",
+					"description": "Reported charge in nano-AIU (1e9 = 1 AI credit)."
+				},
+				"unknownCalls": {
+					"type": "integer",
+					"description": "Calls whose billing frame never arrived; positive makes `nano` a lower bound."
+				}
+			},
+			"required": [
+				"nano",
+				"unknownCalls"
+			]
+		},
 		"SessionStats": {
 			"type": "object",
 			"properties": {
@@ -3377,6 +3418,10 @@
 				},
 				"credits": {
 					"$ref": "#/$defs/SessionCredits"
+				},
+				"aiu": {
+					"$ref": "#/$defs/SessionAiu",
+					"description": "Server-reported AI credits of the session and its subagent tree."
 				},
 				"routedModels": {
 					"type": "object",
@@ -3794,6 +3839,10 @@
 				},
 				"active": {
 					"type": "boolean"
+				},
+				"connection": {
+					"$ref": "#/$defs/LogoutAccountConnection",
+					"description": "Present when signing out can also disconnect the account at the provider."
 				}
 			},
 			"required": [
@@ -3805,6 +3854,37 @@
 				"active"
 			],
 			"description": "A stored credential `logout` can remove; `active` marks credentials the session may be using."
+		},
+		"LogoutAccountConnection": {
+			"type": "object",
+			"properties": {
+				"disconnectLabel": {
+					"type": "string",
+					"description": "Label for the action that disconnects the account at the provider."
+				},
+				"manage": {
+					"$ref": "#/$defs/LogoutAccountLink",
+					"description": "Provider page where the connection can be managed."
+				}
+			},
+			"required": [
+				"disconnectLabel"
+			]
+		},
+		"LogoutAccountLink": {
+			"type": "object",
+			"properties": {
+				"label": {
+					"type": "string"
+				},
+				"url": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"label",
+				"url"
+			]
 		},
 		"HandoffResult": {
 			"type": "object",
@@ -5919,7 +5999,7 @@
 					"type": "object",
 					"properties": {},
 					"additionalProperties": {},
-					"description": "Submitted values by control `name`: a string, a number, or a string array."
+					"description": "Submitted values by control `name`: a string, a number, a string array, or a `<booldeck>` card's boolean (skipped cards omitted)."
 				}
 			},
 			"required": [
@@ -6521,6 +6601,17 @@
 					"type": "string"
 				}
 			}
+		},
+		"ClearContextResult": {
+			"type": "object",
+			"properties": {
+				"droppedCount": {
+					"type": "number"
+				}
+			},
+			"required": [
+				"droppedCount"
+			]
 		},
 		"OpenSessionParams": {
 			"type": "object",

@@ -1,11 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
-import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { openRpcSession, type RpcOpenSessionSession } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { getConfigRootDir, setAgentDir } from "@oh-my-pi/pi-utils";
+import { setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
 import { makeAssistantMessage } from "./session-manager/helpers";
 
 /** AgentSession stand-in whose session transitions run against a real SessionManager. */
@@ -15,9 +15,7 @@ function sessionOver(manager: SessionManager): { session: RpcOpenSessionSession;
 		get sessionFile() {
 			return manager.getSessionFile();
 		},
-		get sessionId() {
-			return manager.getSessionId();
-		},
+		sessionManager: manager,
 		get messages(): AgentMessage[] {
 			return manager.getEntries().flatMap(entry => (entry.type === "message" ? [entry.message] : []));
 		},
@@ -41,26 +39,23 @@ function sessionOver(manager: SessionManager): { session: RpcOpenSessionSession;
 }
 
 describe("openRpcSession", () => {
-	let root: string;
+	let dir: TempDir;
 	let cwd: string;
 	let threadDir: string;
-	const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
+	let settingsState: SettingsTestState;
 
 	beforeEach(async () => {
-		root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-rpc-open-session-"));
-		setAgentDir(path.join(root, "agent"));
-		cwd = path.join(root, "project");
-		threadDir = path.join(root, "threads", "thread-a");
-		await fs.mkdir(cwd, { recursive: true });
+		settingsState = beginSettingsTest();
+		dir = TempDir.createSync("@omp-rpc-open-session-");
+		setAgentDir(dir.join("agent"));
+		cwd = dir.join("project");
+		threadDir = dir.join("threads", "thread-a");
+		await fs.mkdir(cwd);
 	});
 
 	afterEach(async () => {
-		if (originalAgentDir) setAgentDir(originalAgentDir);
-		else {
-			setAgentDir(path.join(getConfigRootDir(), "agent"));
-			delete process.env.PI_CODING_AGENT_DIR;
-		}
-		await fs.rm(root, { recursive: true, force: true });
+		restoreSettingsTestState(settingsState);
+		await dir.remove();
 	});
 
 	it("starts a fresh session in an unused directory and treats reopening it as a no-op", async () => {

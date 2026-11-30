@@ -28,103 +28,27 @@ describe("Codex reset fireworks", () => {
 		await Settings.init({ inMemory: true });
 	});
 
-	it("detects an unscheduled weekly reset and prioritizes newly banked resets", () => {
-		const previous = {
-			observedAt: 1_000,
-			sevenDay: { percent: 42, resetsAt: 10_000 },
-			savedResets: 0,
-		};
+	const week = (percent: number, resetsAt?: number) => ({ percent, ...(resetsAt === undefined ? {} : { resetsAt }) });
+	it.each([
+		["an unscheduled weekly reset", [42, 10_000, 0], [2, 20_000, 0], { kind: "unscheduled-weekly-reset" }],
+		// Newly banked resets take priority.
+		["a newly banked reset", [42, 10_000, 0], [0, 20_000, 2], { kind: "saved-reset-banked", added: 2, available: 2 }],
+		["no early drop when a saved reset was redeemed", [42, 10_000, 1], [0, 10_000, 0], undefined],
+		["no decrease when the quota deadline did not advance", [42, 10_000, 0], [41, 10_000, 0], undefined],
+		["no transition observed at its scheduled reset deadline", [42, 2_000], [0, 10_000], undefined],
+		// Without the prior deadline, nothing establishes that a reset was unscheduled.
+		["no reset without the prior weekly deadline", [42], [0], undefined],
+		// Without the provider fetch timestamp, nothing establishes that a reset was early.
+		["no reset without the fetch timestamp", [42, 10_000], [0, 10_000, undefined, "unobserved"], undefined],
+	] as const)("detects %s", (_, [p0, r0, s0], [p1, r1, s1, unobserved], expected) => {
+		const snapshot = (observedAt: number, percent: number, resetsAt?: number, savedResets?: number) => ({
+			...(observedAt ? { observedAt } : {}),
+			sevenDay: week(percent, resetsAt),
+			...(savedResets === undefined ? {} : { savedResets }),
+		});
 		expect(
-			detectCodexResetFireworks(previous, {
-				observedAt: 2_000,
-				sevenDay: { percent: 2, resetsAt: 20_000 },
-				savedResets: 0,
-			}),
-		).toEqual({ kind: "unscheduled-weekly-reset" });
-		expect(
-			detectCodexResetFireworks(previous, {
-				observedAt: 2_000,
-				sevenDay: { percent: 0, resetsAt: 20_000 },
-				savedResets: 2,
-			}),
-		).toEqual({ kind: "saved-reset-banked", added: 2, available: 2 });
-	});
-	it("suppresses an early weekly drop when a saved reset was redeemed", () => {
-		expect(
-			detectCodexResetFireworks(
-				{
-					observedAt: 1_000,
-					sevenDay: { percent: 42, resetsAt: 10_000 },
-					savedResets: 1,
-				},
-				{
-					observedAt: 2_000,
-					sevenDay: { percent: 0, resetsAt: 10_000 },
-					savedResets: 0,
-				},
-			),
-		).toBeUndefined();
-	});
-
-	it("suppresses a weekly decrease when the quota deadline did not advance", () => {
-		expect(
-			detectCodexResetFireworks(
-				{
-					observedAt: 1_000,
-					sevenDay: { percent: 42, resetsAt: 10_000 },
-					savedResets: 0,
-				},
-				{
-					observedAt: 2_000,
-					sevenDay: { percent: 41, resetsAt: 10_000 },
-					savedResets: 0,
-				},
-			),
-		).toBeUndefined();
-	});
-
-	it("suppresses a weekly transition observed at its scheduled reset deadline", () => {
-		expect(
-			detectCodexResetFireworks(
-				{
-					observedAt: 1_000,
-					sevenDay: { percent: 42, resetsAt: 2_000 },
-				},
-				{
-					observedAt: 2_000,
-					sevenDay: { percent: 0, resetsAt: 10_000 },
-				},
-			),
-		).toBeUndefined();
-	});
-
-	it("requires the prior weekly reset deadline to establish that a reset was unscheduled", () => {
-		expect(
-			detectCodexResetFireworks(
-				{
-					observedAt: 1_000,
-					sevenDay: { percent: 42 },
-				},
-				{
-					observedAt: 2_000,
-					sevenDay: { percent: 0 },
-				},
-			),
-		).toBeUndefined();
-	});
-
-	it("requires the provider fetch timestamp to establish that a reset was early", () => {
-		expect(
-			detectCodexResetFireworks(
-				{
-					observedAt: 1_000,
-					sevenDay: { percent: 42, resetsAt: 10_000 },
-				},
-				{
-					sevenDay: { percent: 0, resetsAt: 10_000 },
-				},
-			),
-		).toBeUndefined();
+			detectCodexResetFireworks(snapshot(1_000, p0, r0, s0), snapshot(unobserved ? 0 : 2_000, p1, r1, s1)),
+		).toEqual(expected);
 	});
 
 	it("renders distinct copy for usage-window and saved-reset celebrations", () => {

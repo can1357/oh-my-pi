@@ -62,6 +62,7 @@ export function getExtraHelpText(): string {
   SCW_SECRET_KEY             - Scaleway Generative APIs models
   OTARI_API_KEY              - Otari AI gateway (workspace models)
   OTARI_BASE_URL             - Otari API root (EU or self-hosted, e.g. https://host/api/v1)
+  VERDA_INFERENCE_API_KEY    - Verda Inference models
   TRUSTEDROUTER_API_KEY      - TrustedRouter attested AI gateway (live model discovery)
   TRUSTEDROUTER_BASE_URL     - TrustedRouter API root override (default https://api.trustedrouter.com/v1)
 

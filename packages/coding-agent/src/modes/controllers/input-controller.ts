@@ -34,7 +34,9 @@ import { vocalizer } from "../../tts/vocalizer";
 import { collapsesPaste } from "../../ui/composer/attachments";
 import { enabledMagicKeywords, magicKeywordDecorator } from "../../ui/composer/magic-keywords";
 import { attachQueueShorthand } from "../../ui/composer/queue-shorthand";
+import { draftAddress } from "../../ui/composer/address";
 import { combineAtomizers, FOCUS_ACTION } from "../../ui/composer/composer";
+import { mentionChipAtomizer } from "../../ui/composer/mention-chips";
 import { modelMentionAtomizer } from "../../ui/composer/model-mention-chips";
 import { skillAtomizer } from "../../ui/composer/skill-chips";
 import { getSkillSlashCommandName } from "../../extensibility/skills";
@@ -162,6 +164,7 @@ const FOCUSED_VIEW_COMMANDS: Record<string, (args: string) => boolean> = {
 		return !verb || (verb === "full" && !rest);
 	},
 	model: () => true,
+	retry: () => true,
 	switch: () => true,
 	usage: args => {
 		const { verb, rest } = parseSubcommand(args);
@@ -369,6 +372,58 @@ export class InputController {
 		composer.relinkImages();
 	}
 
+	/**
+	 * Hands a failed submission back to the editor (images first, then the collapsed text so
+	 * chip tokens survive) and reports the error, so the user can retry the draft.
+	 */
+	#restoreFailedSubmission(
+		text: string,
+		images: readonly ImageContent[] | undefined,
+		imageLinks: readonly (string | undefined)[] | undefined,
+		error: unknown,
+	): void {
+		if (images && images.length > 0) {
+			this.#setPendingImages([...images], imageLinks ? [...imageLinks] : images.map(() => undefined));
+		}
+		this.ctx.composer.setCollapsedText(text);
+		this.ctx.showError(error instanceof Error ? error.message : String(error));
+	}
+
+	/**
+	 * Dispatches `text` as a steering prompt (queued behind a running turn, sent directly when idle).
+	 * The forwarding callback shares the draft recovery path with dispatch.
+	 */
+	async #promptSteer(
+		text: string,
+		images: ImageContent[] | undefined,
+		imageLinks: readonly (string | undefined)[] | undefined,
+		onForwarded: (forwarded: boolean) => void,
+		onError?: () => void,
+	): Promise<void> {
+		try {
+			const forwarded = await this.ctx.withLocalSubmission(
+				text,
+				() => this.ctx.session.prompt(text, { streamingBehavior: "steer", images }),
+				{ imageCount: images?.length ?? 0 },
+			);
+			onForwarded(forwarded);
+		} catch (error) {
+			this.#restoreFailedSubmission(text, images, imageLinks, error);
+			onError?.();
+		}
+	}
+
+	/**
+	 * Records a handled builtin slash command in history. Returns the prompt text to continue
+	 * with (the input itself when unhandled, the remainder a command returned), or `undefined`
+	 * when the command consumed the input.
+	 */
+	#settleSlashCommand(text: string, result: string | boolean): string | undefined {
+		if (result === false) return text;
+		if (!shouldSkipHistory(text)) this.ctx.composer.addToHistory(text);
+		return result === true ? undefined : result;
+	}
+
 	/** Whether the composer's field holds keyboard focus. */
 	#composerFocused(): boolean {
 		return this.ctx.shell.focused() === this.ctx.composer.field;
@@ -438,8 +493,9 @@ export class InputController {
 				modelMentionAtomizer({
 					resolve: selector => this.ctx.session.resolveModelMention(selector),
 					selectorOf: agent => this.ctx.session.modelMentions.find(mention => mention.agent === agent)?.selector,
-					icon: () => currentTheme().symbols.symbol("icon.model"),
+					icon: () => currentTheme().symbols.symbol("mention.model"),
 				}),
+				mentionChipAtomizer(),
 			),
 		);
 		this.#keyHooks.push(() => composer.setAtomizer(undefined));
@@ -517,14 +573,15 @@ export class InputController {
 			void this.cycleRoleModel("forward");
 			return true;
 		}
-		if (km.matches(key, "app.thinking.cycle")) {
+		if (km.matches(key, "app.thinking.cycle") && !this.ctx.composer.completing()) {
 			this.cycleThinkingFromComposer();
 			return true;
 		}
 		// An open completion popup takes Esc first (#1655), and Vim takes it to leave Insert or
 		// Visual mode; only then is Esc the interrupt.
 		if (km.matches(key, "app.interrupt") && !this.ctx.composer.completing() && !this.#vimHoldsEscape()) {
-			this.handleInterrupt();
+			// A draft addressed to an agent drops its address first; the next Esc interrupts.
+			if (!this.ctx.composer.clearAddress()) this.handleInterrupt();
 			return true;
 		}
 		if (km.matches(key, "app.clear")) {
@@ -1161,6 +1218,28 @@ export class InputController {
 				return;
 			}
 
+			// A draft that starts with an agent's mention goes to that agent as the user's message,
+			// without moving the view (a parked agent revives).
+			const address = draftAddress(text);
+			if (address && !this.ctx.approvalOwnsComposer && this.ctx.isAddressable(address.id)) {
+				const body = text.slice(address.bodyFrom).trim();
+				// A bare address sends nothing: keep it for the message to come.
+				if (!body && !hasPendingImages) {
+					this.ctx.composer.addressTo(address.id);
+					return;
+				}
+				const images = hasPendingImages ? [...this.ctx.composer.pendingImages] : undefined;
+				this.#clearDraft(text);
+				try {
+					await this.ctx.sendToAgent(address.id, body, images);
+				} catch (error) {
+					if (images) this.#setPendingImages(images);
+					this.ctx.composer.setCollapsedText(text);
+					this.ctx.showError(error instanceof Error ? error.message : String(error));
+				}
+				return;
+			}
+
 			// Focused subagent session: the editor is a plain chat box for it.
 			// Everything below (slash/bash/python, loop,
 			// compaction queueing) is main-session-only. A tool-approval dialog
@@ -1288,17 +1367,11 @@ export class InputController {
 					this.ctx.showError(error instanceof Error ? error.message : String(error));
 					return;
 				}
-				if (slashResult === true) {
-					if (!shouldSkipHistory(text)) this.ctx.composer.addToHistory(text);
-					return;
-				}
-				if (typeof slashResult === "string") {
-					// Command handled but returned remaining text to use as prompt.
-					// Record the original slash command text so Up Arrow recalls
-					// "/loop 10 fix bug" rather than just "fix bug".
-					if (!shouldSkipHistory(text)) this.ctx.composer.addToHistory(text);
-					text = slashResult;
-				}
+				// A returned string is the remaining prompt; history keeps the original
+				// slash command so Up Arrow recalls "/loop 10 fix bug", not "fix bug".
+				const remaining = this.#settleSlashCommand(text, slashResult);
+				if (remaining === undefined) return;
+				text = remaining;
 			}
 
 			// Collab guest: prompts execute on the host; local slash/skill/bash/
@@ -1454,30 +1527,9 @@ export class InputController {
 				// (a user-role `message_start` event) leaves any draft the user has
 				// typed since queuing intact. Same protection as #783, applied to
 				// the streaming/queue path.
-				try {
-					const forwarded = await this.ctx.withLocalSubmission(
-						text,
-						() => this.ctx.session.prompt(text, { streamingBehavior: "steer", images }),
-						{ imageCount: images?.length ?? 0 },
-					);
-					// An inline `/loop` body arms the loop only after dispatch
-					// confirms it was forwarded: arming before the await would
-					// retain a body whose dispatch rejects, resubmitting a failed
-					// prompt after every yield. A rejection leaves prior loop
-					// state untouched, so the previous body (if any) survives.
+				await this.#promptSteer(text, images, inputImageLinks, forwarded => {
 					if (submittedMode === "loop" && forwarded) this.ctx.setLoopPrompt(text);
-				} catch (error) {
-					// Don't lose the queued steer draft: restore images then the collapsed
-					// text so chip tokens survive the retry.
-					if (images && images.length > 0) {
-						this.#setPendingImages(
-							[...images],
-							inputImageLinks ? [...inputImageLinks] : images.map(() => undefined),
-						);
-					}
-					this.ctx.composer.setCollapsedText(text);
-					this.ctx.showError(error instanceof Error ? error.message : String(error));
-				}
+				});
 				this.ctx.updatePendingMessagesDisplay();
 				return;
 			}
@@ -1520,32 +1572,18 @@ export class InputController {
 				// semantics instead of throwing AgentBusyError.
 				const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
 				this.#setPendingImages([]);
-				try {
-					const forwarded = await this.ctx.withLocalSubmission(
-						text,
-						() => this.ctx.session.prompt(text, { streamingBehavior: "steer", images }),
-						{ imageCount: images?.length ?? 0 },
-					);
-					// The idle block above already armed this body synchronously.
-					// A locally-consumed dispatch starts no turn: park the armed
-					// loop instead of resubmitting a local action on next idle.
-					if (!forwarded && this.ctx.loopPrompt === text) this.ctx.pauseLoop();
-				} catch (error) {
-					// Don't lose the message: hand images then collapsed text back to the
-					// editor so the user can retry (e.g. prompt dispatch rejecting an
-					// extension command).
-					if (images && images.length > 0) {
-						this.#setPendingImages(
-							[...images],
-							inputImageLinks ? [...inputImageLinks] : images.map(() => undefined),
-						);
-					}
-					this.ctx.composer.setCollapsedText(text);
-					this.ctx.showError(error instanceof Error ? error.message : String(error));
-					// Dispatch rejected after the body was armed: park it so the
-					// failed prompt is not resubmitted on next idle.
+				const parkLoop = () => {
 					if (this.ctx.loopPrompt === text) this.ctx.pauseLoop();
-				}
+				};
+				await this.#promptSteer(
+					text,
+					images,
+					inputImageLinks,
+					forwarded => {
+						if (!forwarded) parkLoop();
+					},
+					parkLoop,
+				);
 				this.ctx.updatePendingMessagesDisplay();
 			}
 			this.ctx.composer.addToHistory(text);
@@ -1721,7 +1759,8 @@ export class InputController {
 				// Viewer-scoped commands: /btw asks about the focused transcript, /copy picks
 				// from it, /export writes it (with its own subagents), /jobs lists the focused
 				// agent's jobs without a way to cancel them, /usage reports account-wide limits,
-				// and /model, /switch, /effort change the focused agent's model and thinking.
+				// /model, /switch, /effort change the focused agent's model and thinking, and
+				// /retry retries the focused agent's last failed turn.
 				this.#recordSlashCommandUsage(text);
 				const input = images ? { images, imageLinks } : undefined;
 				if ((await executeBuiltinSlashCommand(text, { ctx: this.ctx, input })) === true) {
@@ -1761,13 +1800,7 @@ export class InputController {
 				});
 			}
 		} catch (error) {
-			// Hand the message back, mirroring the main submit error path: restore
-			// pasted images so the user can retry an image-only or text+image draft.
-			if (images && images.length > 0) {
-				this.#setPendingImages([...images], imageLinks ? [...imageLinks] : images.map(() => undefined));
-			}
-			this.ctx.composer.setCollapsedText(text);
-			this.ctx.showError(error instanceof Error ? error.message : String(error));
+			this.#restoreFailedSubmission(text, images, imageLinks, error);
 		}
 		this.ctx.updatePendingMessagesDisplay();
 	}
@@ -2277,16 +2310,9 @@ export class InputController {
 					draftDetached: true,
 					followUp: origin,
 				});
-				if (slashResult === true) {
-					if (!shouldSkipHistory(text)) this.ctx.composer.addToHistory(text);
-					return;
-				}
-				if (typeof slashResult === "string") {
-					// Command handled but returned remaining text to use as prompt.
-					// Record the original slash command text so Up Arrow recalls it.
-					if (!shouldSkipHistory(text)) this.ctx.composer.addToHistory(text);
-					text = slashResult;
-				}
+				const remaining = this.#settleSlashCommand(text, slashResult);
+				if (remaining === undefined) return;
+				text = remaining;
 			} catch (error) {
 				restoreDetachedDraft(this.ctx.composer, text, images, imageLinks);
 				this.ctx.showError(error instanceof Error ? error.message : String(error));
@@ -2649,7 +2675,7 @@ export class InputController {
 	 */
 	async #insertPendingVideoPreview(pastedPath: string): Promise<void> {
 		try {
-			const absolutePath = resolveReadPath(pastedPath, this.ctx.sessionManager.getCwd());
+			const absolutePath = await resolveReadPath(pastedPath, this.ctx.sessionManager.getCwd());
 			const meta = await probeVideo(absolutePath);
 			const sheet = await buildVideoContactSheetPng(absolutePath, meta);
 			const preview = await this.#normalizePastedImage(
@@ -2995,13 +3021,16 @@ export class InputController {
 	/**
 	 * Present the large-paste menu and apply the chosen action: wrap in `<attachment>` tags (a text
 	 * chip that expands to the wrapped block on submit), save the text to a file and reference its
-	 * path so the agent can `read` it on demand, or paste inline (a text chip). Cancelling (Esc)
-	 * falls back to the inline chip, so the pasted content is never lost.
+	 * path so the agent can `read` it on demand, paste inline (a text chip), or insert the raw text
+	 * into the editor as ordinary editable text (useful when the clipboard lives on a remote client
+	 * and the host-clipboard raw-paste shortcut cannot reach it). Cancelling (Esc) falls back to the
+	 * inline chip, so the pasted content is never lost.
 	 */
 	async presentLargePasteMenu(text: string, lineCount: number): Promise<void> {
 		const WRAPPED_BLOCK = "Attach as a wrapped block";
 		const LOCAL_FILE = "Attach as local file";
 		const INLINE = "Paste inline";
+		const EDITABLE_TEXT = "Insert as editable text";
 
 		let choice: string | undefined;
 		try {
@@ -3014,6 +3043,7 @@ export class InputController {
 						description: "Save the text to a local://paste file",
 					},
 					{ label: INLINE, description: "Collapse the text to an inline chip" },
+					{ label: EDITABLE_TEXT, description: "Insert the raw text into the editor, uncollapsed" },
 				],
 				{
 					helpText: `${actionKey("tui.select.cancel", this.ctx.keybindings)} to paste inline`,
@@ -3033,6 +3063,9 @@ export class InputController {
 				break;
 			case INLINE:
 				this.ctx.composer.insertTextAttachment(text);
+				break;
+			case EDITABLE_TEXT:
+				this.ctx.composer.insertText(text);
 				break;
 			default:
 				// Esc / cancel: keep the original behavior — stage as a text-attachment chip.
@@ -3095,16 +3128,18 @@ export class InputController {
 
 	createAutocompleteProvider(commands: SlashCommand[], basePath: string): AutocompleteProvider {
 		void commandUsage.load();
+		const modelHost = {
+			source: createModelBrowserSource(this.ctx.settings, model => this.ctx.session.effectiveServiceTier(model)),
+			registry: this.ctx.session.modelRegistry,
+			scopedModels: () => this.ctx.session.scopedModels.map(s => s.model),
+		};
 		return createPromptActionAutocompleteProvider({
 			commands,
 			basePath,
 			commandUsage: name => commandUsage.get(name),
 			emojiAutocomplete: () => cfgEmojiAutocomplete.get(this.ctx.settings),
-			modelMentions: createModelMentionSource({
-				source: createModelBrowserSource(this.ctx.settings, model => this.ctx.session.effectiveServiceTier(model)),
-				registry: this.ctx.session.modelRegistry,
-				scopedModels: () => this.ctx.session.scopedModels.map(s => s.model),
-			}),
+			modelMentions: createModelMentionSource(modelHost),
+			mentionModels: modelHost,
 			// The interactive host uses the default registry; the receiving session can change with focus.
 			internalUrlCaller: () => {
 				const manager = this.ctx.viewSession.sessionManager;
@@ -3133,24 +3168,16 @@ export class InputController {
 
 	/** Copy the current editor line to the system clipboard. */
 	handleCopyCurrentLine(): void {
-		const { text } = this.#caretLine();
-		if (!text) {
-			this.ctx.showStatus("Nothing to copy");
-			return;
-		}
-		try {
-			copyToClipboard(text);
-			const sanitized = sanitizeText(text);
-			const preview = sanitized.length > 30 ? `${sanitized.slice(0, 30)}...` : sanitized;
-			this.ctx.showStatus(`Copied line: ${preview}`);
-		} catch {
-			this.ctx.showWarning("Failed to copy to clipboard");
-		}
+		this.#copyWithPreview(this.#caretLine().text, "Copied line");
 	}
 
 	/** Copy current prompt text to system clipboard. */
 	handleCopyPrompt(): void {
-		const text = this.ctx.composer.text();
+		this.#copyWithPreview(this.ctx.composer.text(), "Copied");
+	}
+
+	/** Copies `text` to the system clipboard and reports it as `<label>: <30-char preview>`. */
+	#copyWithPreview(text: string, label: string): void {
 		if (!text) {
 			this.ctx.showStatus("Nothing to copy");
 			return;
@@ -3159,7 +3186,7 @@ export class InputController {
 			copyToClipboard(text);
 			const sanitized = sanitizeText(text);
 			const preview = sanitized.length > 30 ? `${sanitized.slice(0, 30)}...` : sanitized;
-			this.ctx.showStatus(`Copied: ${preview}`);
+			this.ctx.showStatus(`${label}: ${preview}`);
 		} catch {
 			this.ctx.showWarning("Failed to copy to clipboard");
 		}
