@@ -6,6 +6,10 @@
 
 - Sessions now recover automatically when the auth broker URL returns an error (e.g. a proxy's 403 during a DNS blip) instead of failing until restart ([#19236](https://github.com/can1357/oh-my-pi/issues/19236)).
 - Text that quotes `<think>` or `</think>` in inline code or code blocks no longer gets misparsed as the start or end of a thinking block.
+- Compaction and other one-shot requests now retry relayed socket failures such as `ETIMEDOUT` instead of stopping after a transient network interruption ([#21111](https://github.com/can1357/oh-my-pi/pull/21111) by [@Maziar123](https://github.com/Maziar123)).
+
+- When the auth broker URL answers an error (e.g. a proxy's 403 during a DNS blip), omp drops that connection and reconnects, so sessions recover once the broker is reachable instead of failing until restart ([#19236](https://github.com/can1357/oh-my-pi/issues/19236))
+- Text that quotes `<think>` or `</think>` in inline code or a code block no longer splits at the quote: a reply no longer turns into a thinking block after an earlier unmatched backtick, and leaked reasoning no longer ends early and spills into the reply.
 - Anthropic inference now honors `HTTPS_PROXY`, `https_proxy`, and `ALL_PROXY` without requiring `PI_PROXY` ([#21006](https://github.com/can1357/oh-my-pi/issues/21006)).
 - Requests now switch to another account or a fallback model when a provider rejects them for insufficient credit ([#20403](https://github.com/can1357/oh-my-pi/pull/20403) by [@JamieJ5926](https://github.com/JamieJ5926)).
 - Context-window overflow errors now trigger compaction and a retry whenever the provider's error code identifies the overflow, even with unfamiliar message wording ([#20401](https://github.com/can1357/oh-my-pi/pull/20401) by [@JamieJ5926](https://github.com/JamieJ5926)).
