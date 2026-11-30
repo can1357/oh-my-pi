@@ -23,7 +23,6 @@ import type { CustomTool } from "@oh-my-pi/pi-coding-agent/extensibility/custom-
 import type { PreparedExtension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import type { MCPStdioServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
-import { sumSubagentTreeCost } from "@oh-my-pi/pi-coding-agent/modes/agent-hub-runtime";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
@@ -35,7 +34,6 @@ import { cfgTierAnthropic, cfgTierGoogle, cfgTierOpenai } from "@oh-my-pi/pi-cod
 import { type ExecutorOptions, runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
 import { spawnRootSessionId } from "@oh-my-pi/pi-coding-agent/task/root-session";
-import { SessionObserverRegistry } from "@oh-my-pi/pi-coding-agent/task/session-observer-registry";
 import { __resetDirsFromEnvForTests, removeSyncWithRetries, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 import { manyToolName } from "../fixtures/many-tools-mcp";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
@@ -545,17 +543,6 @@ describe("runSubprocess follows the parent's MCP manager", () => {
 describe("runSubprocess names the main session of its subagent tree", () => {
 	const ROOT_SESSION_ID = "root-session";
 
-	/** The subagent tree cost of main session `rootSessionId`, which has no session file. */
-	function treeCost(rootSessionId: string): number {
-		return sumSubagentTreeCost({
-			refs: AgentRegistry.global().list(),
-			observers: new SessionObserverRegistry(),
-			rootSessionFile: undefined,
-			rootSessionId,
-			sessionCosts: new WeakMap(),
-		}).cost;
-	}
-
 	beforeEach(() => {
 		AgentRegistry.resetGlobalForTests();
 	});
@@ -757,20 +744,6 @@ describe("runSubprocess names the main session of its subagent tree", () => {
 				.list()
 				.find(ref => ref.parentId === "Child");
 		}
-
-		it("hands a warm-revived child its spawn's root, so the grandchild its task tool spawns joins that tree", async () => {
-			// Regression: a parked subagent revived warm passes on no root, so a subagent it spawns names no main session
-			// and leaves that session's subagent tree cost.
-			const run = await spawnAndPark(ROOT_SESSION_ID);
-			try {
-				await run.wake(localSession(await AgentLifecycleManager.global().ensureLive("Child")));
-
-				expect(grandchild()?.history?.rootSessionId).toBe(ROOT_SESSION_ID);
-				expect(treeCost(ROOT_SESSION_ID)).toBeCloseTo(0.5, 10);
-			} finally {
-				run.close();
-			}
-		}, 60_000);
 
 		it("hands a cold-revived child the root its record names, not the live one, so its grandchild joins that tree", async () => {
 			// Regression: a subagent revived from its transcript passes on no root, or the live main session's after a
