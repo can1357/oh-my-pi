@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `Process.terminate` cancelled by its abort signal before or during its grace period still sends its hard wave, at once, so a process that ignores SIGTERM no longer outlives the cancelled call; the call then rejects with the abort without waiting for the exits. A cancelled call therefore ends the grace period at the abort: a child still handling the SIGTERM then dies of the SIGKILL instead of exiting on its own ([#20762](https://github.com/can1357/oh-my-pi/pull/20762) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.0] - 2026-11-30
 
 ### Added
