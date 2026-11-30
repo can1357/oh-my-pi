@@ -16,8 +16,8 @@
 
 - Chrome panel sessions now act in the tab you sent the prompt from instead of opening a background tab, unless you ask for a new one
 - Auto-QA reports no longer carry a configured secret that the model quoted by its placeholder
-- Fixed eval `agent()` spawning subagents after the Goal Mode token budget was used up, though `budget()` already reported that budget as a hard limit ([#14946](https://github.com/can1357/oh-my-pi/issues/14946), [#19941](https://github.com/can1357/oh-my-pi/pull/19941) by [@JamieJ5926](https://github.com/JamieJ5926))
 - A long advisor review no longer grows past the advisor model's context window: earlier reviews are summarized mid-review, and the review stops at the window when they cannot be
+- Fixed eval `agent()` spawning subagents after the Goal Mode token budget was used up, though `budget()` already reported that budget as a hard limit ([#14946](https://github.com/can1357/oh-my-pi/issues/14946), [#19941](https://github.com/can1357/oh-my-pi/pull/19941) by [@JamieJ5926](https://github.com/JamieJ5926))
 
 ## [19.4.0] - 2026-11-30
 
