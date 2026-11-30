@@ -398,6 +398,7 @@ function scenario(main: (model: TrayModel) => JSXNode = () => undefined, dock?: 
 		input: () => inputAt(now),
 		main: () => "waiting",
 		focusAgent: () => {},
+		showAgentHub: () => {},
 		showJobsSheet: () => {},
 		steer: () => {},
 		stopTurn: () => {},
