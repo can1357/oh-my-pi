@@ -20,8 +20,10 @@
  *
  * Events: `tray.peek=<ref>` opens (or, empty, closes) the closer look —
  * handled here; `tray.open`, `tray.thread`, `tray.stop`, `tray.kill`,
- * `agent.steer`, `tray.retry`, `tray.dismiss`, `fleet.tape` and `jobs.open` go
- * to {@link TrayModel.onAction}. A text terminal draws nothing.
+ * `agent.steer`, `tray.retry`, `tray.dismiss`, `fleet.tape`, `jobs.open` and
+ * `agents.open` (the agent hub, which the tray says it opens with `hub`, for a
+ * host that shows no tray) go to {@link TrayModel.onAction}. A text terminal
+ * draws nothing.
  */
 import { For, type JSXNode, signal, untrack } from "@oh-my-pi/pi-tui";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
@@ -669,6 +671,7 @@ export function Tray(props: { readonly model: TrayModel; readonly now?: () => nu
 	return (
 		<col
 			role="omp.tray"
+			hub
 			hidden={() => (model.items().length === 0 && peeked() === undefined) || undefined}
 			quiet={() => (model.items().length > 0 && model.quiet()) || undefined}
 			main={() => (model.items().length > 0 ? model.main() : undefined)}
