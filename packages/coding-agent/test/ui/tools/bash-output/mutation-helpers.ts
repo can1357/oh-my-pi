@@ -19,13 +19,17 @@ function paint(row: TspText) {
 }
 
 /** Derive input bytes from independently labeled fields, then check terminal rows and native spans. */
-export function checkRows(argv: readonly string[], expected: TspText[], hidden = 0) {
+export function checkRows(argv: readonly string[], expected: TspText[], hidden = 0, first = 0, end = expected.length) {
 	const format = bashArgvOutputFormat(argv);
-	if (typeof format !== "object") throw new Error(`Not styled row by row: ${JSON.stringify(argv)}`);
+	if (!format) throw new Error(`Unclassified: ${JSON.stringify(argv)}`);
 	const lines = expected.map(raw);
 	const text = lines.join("\n");
-	const { rows, spans } = styledBashOutput(text, format, lines.length - hidden);
-	const label = JSON.stringify({ argv, hidden, text });
+	const { rows, spans } = styledBashOutput(
+		text,
+		{ kind: "traced", ranges: [{ first, end, format }] },
+		lines.length - hidden,
+	);
+	const label = JSON.stringify({ argv, hidden, first, end, text });
 	expect(rows.map(raw), label).toEqual(lines);
 	expect(rows.map(paint), label).toEqual(expected.map((row, i) => (i < hidden ? [] : paint(row))));
 	const native: TspSpan[] = hidden ? [{ t: `… ${hidden} earlier ${hidden === 1 ? "line" : "lines"}`, s: "dim" }] : [];

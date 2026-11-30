@@ -1,5 +1,6 @@
 import {
 	type BashToolDetails,
+	EMPTY_SUCCESS_OUTPUT,
 	formatBackgroundNotice,
 	formatWallTimeNotice,
 	formatExitCodeNotice,
@@ -1326,7 +1327,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 	#formatResultOutput(result: BashResult | BashInteractiveResult): string {
 		const outputText = normalizeResultOutput(result);
 		// A failed exit gets its own notice; a clean one says so, or an empty diff reads like a broken command.
-		if (!outputText) return result.exitCode === 0 ? "(no output, exit code 0)" : "(no output)";
+		if (!outputText) return result.exitCode === 0 ? EMPTY_SUCCESS_OUTPUT : "(no output)";
 		return outputText;
 	}
 

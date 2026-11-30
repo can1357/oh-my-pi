@@ -59,22 +59,31 @@ test("JSONL readers and compact jq style exactly the intact container records", 
 	}
 });
 
-test("jq folds only whole, validated documents", () => {
+test("jq folds only whole, validated documents inside the producing range", () => {
 	const format = classify(["jq", "--tab", "."], "json-output");
 	for (const value of values) {
 		const pretty = JSON.stringify(value, null, "\t");
 		const document = pretty.split("\n");
 		const compact = JSON.stringify(value);
-		// Compact + pretty stream, then a hidden syntax error.
+		// Compact + pretty stream, a hidden syntax error, and an unattributed compact record.
 		const bad = [...document];
 		bad[1] += ",,";
-		const lines = [compact, ...document, ...bad];
-		const expected = [...highlightSpans(compact, "json"), ...highlightSpans(pretty, "json"), ...bad];
+		const lines = [compact, ...document, ...bad, compact];
+		const expected = [...highlightSpans(compact, "json"), ...highlightSpans(pretty, "json"), ...bad, compact];
+		const traced = { kind: "traced", ranges: [{ first: 0, end: lines.length - 1, format }] } as const;
 		for (let hidden = 0; hidden < lines.length; hidden++) {
-			const { rows, spans } = styledBashOutput(lines.join("\n"), format, lines.length - hidden);
+			const { rows, spans } = styledBashOutput(lines.join("\n"), traced, lines.length - hidden);
 			expect(rows, `hidden=${hidden}: ${pretty}`).toEqual([...lines.slice(0, hidden), ...expected.slice(hidden)]);
 			const prefix = hidden ? `… ${hidden} earlier ${hidden === 1 ? "line" : "lines"}\n` : "";
 			expect(spans.map(s => s.t).join("")).toBe(prefix + lines.slice(hidden).join("\n"));
+		}
+		// A missing opener/closer cannot be borrowed from the neighboring writer.
+		for (const [first, end] of [
+			[1, document.length],
+			[0, document.length - 1],
+		] as const) {
+			const partial = { kind: "traced", ranges: [{ first, end, format }] } as const;
+			expect(styledBashOutput(pretty, partial, undefined).rows).toEqual(document);
 		}
 	}
 });

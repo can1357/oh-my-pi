@@ -6,6 +6,7 @@ import { gitBlobFormat, styleGitRows } from "./git";
 import { styleJsonRows } from "./json";
 import { bashListRow } from "./list";
 import { searchedDirectory, styleSearchRows } from "./search";
+import type { BashDisplayFormat } from "./trace";
 
 const TERMINAL_CONTROL = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]|\r(?!\n)/;
 const LINE_BREAK = /\r?\n/;
@@ -28,7 +29,7 @@ export function earlierLinesLabel(hidden: number): string {
  */
 function styleBashRows(
 	lines: readonly string[],
-	format: BashOutputFormat,
+	format: BashDisplayFormat,
 	firstStyled: number,
 	columnCut: boolean,
 ): TspText[] {
@@ -72,7 +73,11 @@ function styleBashRows(
 		}
 		style(start, end, source);
 	};
-	styleRange(0, lines.length, format);
+	if (typeof format === "object" && format.kind === "traced") {
+		for (const range of format.ranges) styleRange(range.first, range.end, range.format);
+	} else {
+		styleRange(0, lines.length, format);
+	}
 	return rows;
 }
 
@@ -83,7 +88,7 @@ function styleBashRows(
  */
 export function styledBashOutput(
 	text: string,
-	format: BashOutputFormat,
+	format: BashDisplayFormat,
 	previewLines: number | undefined,
 	styledLines = previewLines,
 	columnCut = false,

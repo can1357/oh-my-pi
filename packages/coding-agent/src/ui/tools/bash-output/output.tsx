@@ -10,9 +10,9 @@ import type { JSXNode } from "@oh-my-pi/pi-tui";
 import type { TspText } from "@oh-my-pi/pi-wire";
 import { PREVIEW_WINDOW_ROWS } from "../../styles/tools/frame";
 import { RunOutput } from "../run";
-import type { BashOutputFormat } from "./classify";
 import { gitBlobFormat } from "./git";
 import { earlierLinesLabel, styledBashOutput } from "./style";
+import type { BashDisplayFormat } from "./trace";
 
 /** Theme-independent styled rows behind an output node, so the terminal does not style them again. */
 export interface BashOutputTerm {
@@ -24,7 +24,7 @@ export function BashRunOutput(props: {
 	readonly output: string;
 	readonly role: string;
 	readonly previewLines: number;
-	readonly format: BashOutputFormat | undefined;
+	readonly format: BashDisplayFormat | undefined;
 	readonly expanded: boolean;
 	/** The column cap cut rows: they end in the ellipsis and stay plain. */
 	readonly columnCut?: boolean;
