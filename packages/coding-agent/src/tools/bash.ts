@@ -78,19 +78,21 @@ import type {
 	ClientBridgeTerminalOutput,
 } from "../session/client-bridge";
 import { DEFAULT_MAX_BYTES, enforceInlineByteCap, saveOutputArtifact } from "./streaming-output";
-import { resolveCliEntryCmd } from "../subprocess/worker-client";
 import { TerminalGraphicsDecoder } from "../utils/terminal-graphics";
 import { appendImageLinks } from "../utils/image-temp";
 import { quotePosixArgument } from "../utils/shell-quote";
 import type { ToolSession } from ".";
 import { owningSessionId } from "./session-id";
-import { canToolAllowAvoidPrompt, truncateForPrompt } from "./approval";
+import { approvalRestrictions, canToolAllowAvoidPrompt, restrictedFolderReason, truncateForPrompt } from "./approval";
+import type { Settings } from "../config/settings";
+import { sanitizeText } from "@oh-my-pi/pi-utils";
+import { shortenPath } from "../utils/render-utils";
+import { type BashCdTargetTrust, isOverlyBroadTrustRootSync, SessionBashCdTrust } from "./bash-cd-trust";
 import { type BashInteractiveResult, runInteractiveBashPty } from "./bash-interactive";
 import type { ShellTrace } from "@oh-my-pi/pi-wire";
 import { applyPatchShellInput } from "./bash-apply-patch";
 import { hostCommandUrls, urlBacking } from "./bash-host-urls";
 import { bashInterception } from "./bash-interceptor";
-import { rewriteGitWorktreeAdd } from "./bash-worktree-rewrite";
 import { canUseInteractiveBashPty } from "./bash-pty-selection";
 import { invalidateGithubCacheForBashCommand, invalidateGithubCacheForBashResult } from "./gh-cache-invalidation";
 import { serviceLogs, startService, type ServiceReady } from "../launch/services";
@@ -100,6 +102,8 @@ import { formatArtifactErrorNotice } from "./output-meta-format";
 import { formatOutputNotice } from "./output-meta-format";
 import { outputMeta, resolveInlineByteCapBudget } from "./output-meta";
 import { resolveShellDirectory } from "./path-utils";
+import { resolveCliEntryCmd } from "../subprocess/worker-client";
+import { rewriteGitWorktreeAdd } from "./bash-worktree-rewrite";
 import {
 	bashApprovalDialect,
 	clauseMutatesShellState,
@@ -122,6 +126,16 @@ import { clampTimeout, TOOL_TIMEOUTS } from "./tool-timeouts";
 import type { ToolCommandDispatch } from "./tool-commands";
 
 import { cfgToolsMaxTimeout } from "./settings";
+
+const BOUND_CD_TARGET = Symbol("bash.boundCdTarget");
+interface BoundCdTarget {
+	existed: boolean;
+	realTarget?: string;
+	dev?: number;
+	ino?: number;
+	trust: BashCdTargetTrust;
+	approvedPolicy: string;
+}
 import {
 	type BashApprovalPatternRule,
 	type BashPatternApproval,
@@ -418,6 +432,24 @@ function findNonCompoundBashRestrictionRule(
 		);
 		if (segmentRule?.approval === "deny") return segmentRule;
 		if (segmentRule?.approval === "prompt") promptRule ??= segmentRule;
+	}
+	return promptRule;
+}
+function findWholeLineRestrictionRule(
+	command: string,
+	rules: readonly BashApprovalPatternRule[],
+	segments: readonly string[],
+): BashApprovalPatternRule | undefined {
+	let promptRule: BashApprovalPatternRule | undefined;
+	for (const rule of rules) {
+		if (
+			rule.approval !== "allow" &&
+			commandMatchesBashApprovalPattern(command, rule.match) &&
+			!segments.some(segment => commandMatchesBashApprovalPattern(segment, rule.match))
+		) {
+			if (rule.approval === "deny") return rule;
+			promptRule ??= rule;
+		}
 	}
 	return promptRule;
 }
@@ -911,38 +943,45 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		return isToolCommandLine(command, new Set(toolCommandNames(this.session)));
 	}
 
-	readonly approval = (args: unknown, ctx?: AgentToolContext, query?: ToolApprovalQuery): ToolApprovalDecision => {
-		const input = (args ?? {}) as Partial<BashToolInput>;
-		const rawCommand = input.command;
-		const command = typeof rawCommand === "string" ? rawCommand : "";
-		// An intercepted call is refused outright; asking first would only approve a doomed call.
-		const cwdCommand = extractLeadingCdTarget(command)?.rest ?? command;
-		const name = typeof input.name === "string" ? blankToUndefined(input.name) : undefined;
-		const toolCommands = new Set(toolCommandNames(this.session));
-		const interception = bashInterception(
-			this.session.settings,
-			command,
-			cwdCommand,
-			name,
-			ctx?.toolNames ?? [],
-			toolCommands,
-		);
-		if (interception) {
-			return { tier: "exec", override: true, policy: "deny", reason: interception.replace(/^Blocked:\s*/u, "") };
+	#fallbackCdTrust?: SessionBashCdTrust;
+
+	#cdTrust(): SessionBashCdTrust {
+		if (this.session.bashCdTrust) return this.session.bashCdTrust;
+		this.#fallbackCdTrust ??= new SessionBashCdTrust();
+		return this.#fallbackCdTrust;
+	}
+
+	#resolveLeadingCdForApproval(command: string): {
+		rest: string;
+		targetCwd: string;
+		realTarget?: string;
+		trust: BashCdTargetTrust;
+		separator: "&&" | ";";
+	} | null {
+		const cd = extractLeadingCdTarget(command);
+		if (!cd || cd.rest.trim().length === 0) return null;
+		if (InternalUrlRouter.instance().canHandle(cd.path)) return null;
+		let targetCwd: string;
+		try {
+			targetCwd = resolveShellDirectory(cd.path, this.session.cwd);
+		} catch {
+			return null;
 		}
-		// A line made only of tool commands runs no program: its text is tool arguments, so
-		// `bash.patterns` and critical patterns would only match data. Each tool command passes
-		// its own approval when it runs; the line itself only reads.
-		if (isToolCommandLine(command, toolCommands)) return "read";
-		const { session: policy, authority } = this.#patternPolicies();
-		// Without `bash.patterns` rules the native analysis only feeds critical-command prompts,
-		// which a caller that cannot prompt (yolo, tier-only reads) never shows.
-		if (query?.prompts === false && policy.rules.length === 0 && authority.rules.length === 0) {
-			return "exec";
-		}
-		const allowCompound = cfgBashAllowCompoundCommands.get(this.session.settings);
-		const shell = this.session.settings.getShellConfig().shell;
-		const dialect = bashApprovalDialect(shell);
+		const { trust, realTarget } = this.#cdTrust().classifyTarget(targetCwd, this.session.cwd);
+		return { rest: cd.rest, targetCwd, realTarget, trust, separator: cd.separator };
+	}
+
+	/**
+	 * Evaluate pattern policies (`deny` -> `prompt` -> critical -> `allow`) on `command`.
+	 * Shared by full-command evaluation and leading-`cd` remainder evaluation so both stay aligned.
+	 */
+	#evaluatePatternDecision(
+		command: string,
+		dialect: "bash" | "zsh" | null,
+		allowCompound: boolean,
+		policy: BashPatternPolicy,
+		authority: BashPatternPolicy,
+	): ToolApprovalDecision | null {
 		const analysis = dialect ? analyzeBashApproval(command, dialect) : null;
 		const repaired = dialect ? repairHeredocContinuations(command) : null;
 		const extraRestrictionSegments = repaired ? analyzeBashApproval(repaired, dialect!).restrictionSegments : [];
@@ -999,18 +1038,342 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			CRITICAL_BASH_PATTERNS.some(
 				pattern => pattern.test(command) || (singleArgvLine !== undefined && pattern.test(singleArgvLine)),
 			);
-		if (!compoundSegments && criticalCommand) {
+		if (criticalCommand) {
 			return { tier: "exec", override: true, reason: "Critical pattern detected" };
 		}
 		if (compoundSegments) {
 			for (const segment of compoundSegments) {
 				const literalCommand = segment.argv.join(" ");
-				if (criticalCommand || CRITICAL_BASH_PATTERNS.some(pattern => pattern.test(literalCommand))) {
+				if (CRITICAL_BASH_PATTERNS.some(pattern => pattern.test(literalCommand))) {
 					return { tier: "exec", override: true, reason: "Critical pattern detected" };
 				}
 			}
 		}
 		if (decision.kind === "allow") return { tier: "write", policy: "allow" };
+		return null;
+	}
+
+	/** Only query canonical `realTarget` so symlinks inside a path-scoped dir cannot escape it. */
+	#targetScopedRules(settings: Settings, realTarget: string | undefined): BashApprovalPatternRule[] {
+		if (!realTarget) return [];
+		return getBashApprovalPatternRules(settings.rawPathScopedValueForCwd(cfgBashPatterns, realTarget));
+	}
+
+	/**
+	 * Resolve effective session & operator policies for a leading-`cd` target:
+	 * - Trusted targets (`workspace`, `session-trusted`) resolve `cfgBashPatterns`
+	 *   at `realTarget` (canonicalized) so rules scoped only to `session.cwd` do not follow elsewhere.
+	 * - Untrusted targets only admit operator `path`-scoped allow rules while enforcing merged
+	 *   target-scoped `deny`/`prompt` restrictions.
+	 */
+	#leadingCdPolicies(
+		leadingCd: { realTarget?: string; trust: BashCdTargetTrust },
+		sessionPolicy: BashPatternPolicy,
+		authorityPolicy: BashPatternPolicy,
+	): { policy: BashPatternPolicy; authority: BashPatternPolicy; hasTargetRules: boolean } | null {
+		const realTarget = leadingCd.realTarget;
+		if (!realTarget) return null;
+		const authoritySettings = this.session.settings.grantAuthority?.() ?? this.session.settings;
+		if (leadingCd.trust !== "untrusted") {
+			const targetRules = getBashApprovalPatternRules(
+				this.session.settings.rawValueForCwd(cfgBashPatterns, realTarget, true),
+			);
+			const targetAuthorityRules =
+				authoritySettings === this.session.settings
+					? targetRules
+					: getBashApprovalPatternRules(authoritySettings.rawValueForCwd(cfgBashPatterns, realTarget, true));
+			return {
+				policy: { rules: targetRules, allowedEnvVars: sessionPolicy.allowedEnvVars },
+				authority: { rules: targetAuthorityRules, allowedEnvVars: authorityPolicy.allowedEnvVars },
+				hasTargetRules: targetRules.length > 0 || targetAuthorityRules.length > 0,
+			};
+		}
+		const targetAuthorityScoped = this.#targetScopedRules(authoritySettings, realTarget);
+		if (authoritySettings === this.session.settings) {
+			if (targetAuthorityScoped.length === 0) return null;
+			return {
+				policy: {
+					rules: targetAuthorityScoped,
+					allowedEnvVars: authorityPolicy.allowedEnvVars,
+				},
+				authority: {
+					rules: [...targetAuthorityScoped, ...authorityPolicy.rules],
+					allowedEnvVars: authorityPolicy.allowedEnvVars,
+				},
+				hasTargetRules: true,
+			};
+		}
+		const targetSessionScoped = this.#targetScopedRules(this.session.settings, realTarget);
+		if (targetAuthorityScoped.length === 0 && targetSessionScoped.length === 0) {
+			return null;
+		}
+		const nonAuthorityCount = targetSessionScoped.length - targetAuthorityScoped.length;
+		const isSuffix =
+			nonAuthorityCount >= 0 &&
+			targetAuthorityScoped.every(
+				(rule, idx) =>
+					targetSessionScoped[nonAuthorityCount + idx]?.match === rule.match &&
+					targetSessionScoped[nonAuthorityCount + idx]?.approval === rule.approval,
+			);
+		const authorityRuleKeys = isSuffix
+			? undefined
+			: new Set(targetAuthorityScoped.map(rule => `${rule.approval}\0${rule.match}`));
+		const nonAuthorityRestrictions = (
+			isSuffix
+				? targetSessionScoped.slice(0, nonAuthorityCount)
+				: targetSessionScoped.filter(rule => !authorityRuleKeys!.has(`${rule.approval}\0${rule.match}`))
+		).filter(rule => rule.approval !== "allow");
+		return {
+			policy: {
+				rules: [...nonAuthorityRestrictions, ...targetAuthorityScoped],
+				allowedEnvVars: authorityPolicy.allowedEnvVars,
+			},
+			authority: {
+				rules: [...targetAuthorityScoped, ...authorityPolicy.rules],
+				allowedEnvVars: authorityPolicy.allowedEnvVars,
+			},
+			hasTargetRules: true,
+		};
+	}
+
+	/**
+	 * Expose a leading `cd <path>` target to `tools.restrictedFolders` checks so restricted folders
+	 * still prompt even when `cd <restricted> && <allowed-cmd>` would otherwise hoist for allow.
+	 */
+	readonly approvalRestrictionPaths = (args: unknown): string[] => {
+		const input = (args ?? {}) as Partial<BashToolInput>;
+		const command = typeof input.command === "string" ? input.command : "";
+		const cd = extractLeadingCdTarget(command);
+		if (!cd || InternalUrlRouter.instance().canHandle(cd.path)) return [];
+		try {
+			const targetCwd = resolveShellDirectory(cd.path, this.session.cwd);
+			if (cd.separator === ";") {
+				try {
+					if (!fs.statSync(targetCwd).isDirectory()) return [];
+				} catch {
+					return [];
+				}
+			}
+			return [targetCwd];
+		} catch {
+			return [];
+		}
+	};
+
+	/**
+	 * When a `cd <dir> && <rest>` call is only prompting because `<dir>` is outside the workspace
+	 * and not yet trusted (while `<rest>` would be auto-allowed by `bash.patterns`), offer to
+	 * trust `<dir>` for the session instead of blanket-approving all of `bash`.
+	 */
+	readonly bindApprovalTargets = (args: unknown): void => {
+		if (typeof args !== "object" || args === null) return;
+		const command =
+			typeof (args as Partial<BashToolInput>).command === "string" ? (args as Partial<BashToolInput>).command! : "";
+		const leadingCd = this.#resolveLeadingCdForApproval(command);
+		if (!leadingCd) {
+			delete (args as Record<symbol, unknown>)[BOUND_CD_TARGET];
+			return;
+		}
+		let existed = false;
+		let dev: number | undefined;
+		let ino: number | undefined;
+		if (leadingCd.realTarget) {
+			try {
+				const stat = fs.lstatSync(leadingCd.realTarget);
+				if (stat.isDirectory()) {
+					existed = true;
+					dev = stat.dev;
+					ino = stat.ino;
+				}
+			} catch {}
+		}
+		const approval = this.approval(args, undefined, { prompts: false });
+		const approvedPolicy = typeof approval === "string" ? approval : (approval.policy ?? approval.tier);
+		(args as Record<symbol, BoundCdTarget>)[BOUND_CD_TARGET] = {
+			existed,
+			realTarget: existed ? leadingCd.realTarget : undefined,
+			dev,
+			ino,
+			trust: leadingCd.trust,
+			approvedPolicy,
+		};
+	};
+	readonly sessionApprovalOverride = (args: unknown): { label: string; onApprove: () => void } | undefined => {
+		const input = (args ?? {}) as Partial<BashToolInput>;
+		const command = typeof input.command === "string" ? input.command : "";
+		const leadingCd = this.#resolveLeadingCdForApproval(command);
+		if (
+			!leadingCd ||
+			leadingCd.separator !== "&&" ||
+			leadingCd.trust !== "untrusted" ||
+			!leadingCd.realTarget ||
+			isOverlyBroadTrustRootSync(leadingCd.realTarget, this.session.cwd)
+		) {
+			return undefined;
+		}
+		const targetDir = leadingCd.realTarget;
+		let lstat: fs.Stats;
+		try {
+			lstat = fs.lstatSync(targetDir);
+			if (!lstat.isDirectory() || fs.realpathSync(targetDir) !== targetDir) return undefined;
+		} catch {
+			return undefined;
+		}
+		const identity = { dev: lstat.dev, ino: lstat.ino };
+		const { session: policy, authority } = this.#patternPolicies();
+		// Evaluate using rules resolved at `targetDir` as if `targetDir` is trusted.
+		const cdPolicies = this.#leadingCdPolicies(
+			{ realTarget: targetDir, trust: "session-trusted" },
+			policy,
+			authority,
+		);
+		if (!cdPolicies) return undefined;
+		const allowCompound = cfgBashAllowCompoundCommands.get(this.session.settings);
+		const dialect = bashApprovalDialect(this.session.settings.getShellConfig().shell);
+		const remainderDecision = this.#evaluatePatternDecision(
+			leadingCd.rest,
+			dialect,
+			allowCompound,
+			cdPolicies.policy,
+			cdPolicies.authority,
+		);
+		if (!remainderDecision || typeof remainderDecision === "string" || remainderDecision.policy !== "allow") {
+			return undefined;
+		}
+		const displayDir = sanitizeText(shortenPath(targetDir)).replace(/[\t\r\n]+/gu, " ");
+		return {
+			label: `Trust ${displayDir} for this session`,
+			onApprove: () => this.#cdTrust().trustDirectory(targetDir, identity),
+		};
+	};
+
+	readonly approval = (args: unknown, ctx?: AgentToolContext, query?: ToolApprovalQuery): ToolApprovalDecision => {
+		const input = (args ?? {}) as Partial<BashToolInput>;
+		const rawCommand = input.command;
+		const command = typeof rawCommand === "string" ? rawCommand : "";
+		// An intercepted call is refused outright; asking first would only approve a doomed call.
+		const cwdCommand = extractLeadingCdTarget(command)?.rest ?? command;
+		const name = typeof input.name === "string" ? blankToUndefined(input.name) : undefined;
+		const toolCommands = new Set(toolCommandNames(this.session));
+		const interception = bashInterception(
+			this.session.settings,
+			command,
+			cwdCommand,
+			name,
+			ctx?.toolNames ?? [],
+			toolCommands,
+		);
+		if (interception) {
+			return { tier: "exec", override: true, policy: "deny", reason: interception.replace(/^Blocked:\s*/u, "") };
+		}
+		// A line made only of tool commands runs no program: its text is tool arguments, so
+		// `bash.patterns` and critical patterns would only match data. Each tool command passes
+		// its own approval when it runs; the line itself only reads.
+		if (isToolCommandLine(command, toolCommands)) return "read";
+		const { session: policy, authority } = this.#patternPolicies();
+		const leadingCd = this.#resolveLeadingCdForApproval(command);
+		const cdPolicies = leadingCd ? this.#leadingCdPolicies(leadingCd, policy, authority) : null;
+		// Without `bash.patterns` rules (including target-scoped rules) the native analysis only feeds
+		// critical-command prompts, which a caller that cannot prompt (yolo, tier-only reads) never shows.
+		if (
+			query?.prompts === false &&
+			policy.rules.length === 0 &&
+			authority.rules.length === 0 &&
+			(!cdPolicies || !cdPolicies.hasTargetRules)
+		) {
+			return "exec";
+		}
+		const allowCompound = cfgBashAllowCompoundCommands.get(this.session.settings);
+		const shell = this.session.settings.getShellConfig().shell;
+		const dialect = bashApprovalDialect(shell);
+		const fullDecision = this.#evaluatePatternDecision(command, dialect, allowCompound, policy, authority);
+		const fullPolicy = fullDecision && typeof fullDecision !== "string" ? fullDecision.policy : undefined;
+		let fullTargetRestriction: Exclude<ToolApprovalDecision, string> | null = null;
+		if (fullPolicy !== "deny" && leadingCd && cdPolicies) {
+			const leadingCdSegment = command
+				.slice(0, command.length - leadingCd.rest.length)
+				.replace(/\s*(?:&&|;)\s*$/u, "")
+				.trim();
+			const authRule = findWholeLineRestrictionRule(command, cdPolicies.authority.rules, [
+				leadingCdSegment,
+				leadingCd.rest,
+			]);
+			const policyRule =
+				cdPolicies.authority === cdPolicies.policy
+					? authRule
+					: findWholeLineRestrictionRule(command, cdPolicies.policy.rules, [leadingCdSegment, leadingCd.rest]);
+			const leadingCdDecision = this.#evaluatePatternDecision(
+				leadingCdSegment,
+				dialect,
+				false,
+				cdPolicies.policy,
+				cdPolicies.authority,
+			);
+			const leadingCdPolicy =
+				leadingCdDecision && typeof leadingCdDecision !== "string" ? leadingCdDecision.policy : undefined;
+			const denied =
+				authRule?.approval === "deny" ? authRule : policyRule?.approval === "deny" ? policyRule : undefined;
+			const prompted =
+				authRule?.approval === "prompt" ? authRule : policyRule?.approval === "prompt" ? policyRule : undefined;
+			if (denied) {
+				fullTargetRestriction = {
+					tier: "exec",
+					override: true,
+					policy: "deny",
+					reason: `Blocked by bash pattern: ${denied.match}`,
+				};
+			} else if (leadingCdDecision && typeof leadingCdDecision !== "string" && leadingCdPolicy === "deny") {
+				fullTargetRestriction = leadingCdDecision;
+			} else if (prompted) {
+				fullTargetRestriction = {
+					tier: "exec",
+					override: true,
+					policy: "prompt",
+					reason: `Prompt required by bash pattern: ${prompted.match}`,
+				};
+			} else if (leadingCdDecision && typeof leadingCdDecision !== "string" && leadingCdPolicy === "prompt") {
+				fullTargetRestriction = leadingCdDecision;
+			}
+		}
+		const rawRemainderDecision =
+			fullPolicy !== "deny" && leadingCd && cdPolicies
+				? this.#evaluatePatternDecision(
+						leadingCd.rest,
+						dialect,
+						allowCompound,
+						cdPolicies.policy,
+						cdPolicies.authority,
+					)
+				: null;
+		const remainderDecision =
+			leadingCd?.separator === ";" &&
+			rawRemainderDecision &&
+			typeof rawRemainderDecision !== "string" &&
+			rawRemainderDecision.policy === "allow"
+				? null
+				: rawRemainderDecision;
+		const fullTargetPolicy = fullTargetRestriction?.policy;
+		const remPolicy =
+			remainderDecision && typeof remainderDecision !== "string" ? remainderDecision.policy : undefined;
+		if (fullTargetPolicy === "deny") return fullTargetRestriction!;
+		if (remPolicy === "deny") return remainderDecision!;
+		if (fullDecision) {
+			if (fullTargetPolicy === "prompt" && (fullPolicy === "allow" || fullPolicy === undefined)) {
+				return fullTargetRestriction!;
+			}
+			if (
+				(remPolicy === "prompt" && (fullPolicy === "allow" || fullPolicy === undefined)) ||
+				(fullPolicy === "allow" &&
+					remainderDecision &&
+					typeof remainderDecision !== "string" &&
+					remainderDecision.override)
+			) {
+				return remainderDecision!;
+			}
+			return fullDecision;
+		}
+		if (fullTargetRestriction) return fullTargetRestriction;
+		if (remainderDecision) return remainderDecision;
 		return "exec";
 	};
 	/**
@@ -1080,34 +1443,47 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			!segmentCritical.some(Boolean);
 		if (wholeChainOnlyCritical) return null;
 
+		const leadingCd = this.#resolveLeadingCdForApproval(command);
+		const leadingCdTrusted = leadingCd !== null && leadingCd.separator === "&&" && leadingCd.trust !== "untrusted";
+		const cdPolicies =
+			leadingCd && leadingCd.separator === "&&" ? this.#leadingCdPolicies(leadingCd, policy, authority) : null;
+		const clausePolicy = cdPolicies?.policy ?? policy;
+		const clauseAuthority = cdPolicies?.authority ?? authority;
 		let chainUntainted = true;
 		const rows: string[] = [];
 		for (let i = 0; i < clauses.length; i++) {
 			const clause = clauses[i]!;
 			const isCritical = segmentCritical[i]!;
 			const literalEligible = clauseEligibility[i]!;
-			const mutatesShellState = clauseMutatesShellState(clause, literalEligible);
-			const segmentRule = resolveClauseRule(clause, literalEligible, clauseRestrictions[i]!, policy);
+			const mutatesShellState =
+				i === 0 && (leadingCdTrusted || cdPolicies !== null)
+					? false
+					: clauseMutatesShellState(clause, literalEligible);
+			const activePolicy = i > 0 && cdPolicies ? clausePolicy : policy;
+			const activeAuthority = i > 0 && cdPolicies ? clauseAuthority : authority;
+			const segmentRule = resolveClauseRule(clause, literalEligible, clauseRestrictions[i]!, activePolicy);
 			const authorityRule =
-				authority === policy
+				activeAuthority === activePolicy
 					? segmentRule
-					: resolveClauseRule(clause, literalEligible, clauseRestrictions[i]!, authority);
+					: resolveClauseRule(clause, literalEligible, clauseRestrictions[i]!, activeAuthority);
 			const promptRule =
 				authorityRule?.approval === "prompt"
 					? authorityRule
 					: segmentRule?.approval === "prompt"
 						? segmentRule
 						: undefined;
+			const cdHoisted =
+				i === 0 && leadingCdTrusted && !isCritical && !promptRule && authorityRule?.approval !== "deny";
 			const covered =
 				chainUntainted &&
-				literalEligible &&
 				!isCritical &&
 				!promptRule &&
 				authorityRule?.approval !== "deny" &&
-				segmentRule?.approval === "allow";
+				(cdHoisted || (literalEligible && segmentRule?.approval === "allow"));
 			if (mutatesShellState) chainUntainted = false;
-			if (covered && segmentRule) {
-				rows.push(`  ✓ ${truncateForPrompt(clause.text)} (allowed: ${segmentRule.match})`);
+			if (covered && (segmentRule || cdHoisted)) {
+				const tag = segmentRule ? `allowed: ${segmentRule.match}` : `trusted: ${leadingCd!.trust}`;
+				rows.push(`  ✓ ${truncateForPrompt(clause.text)} (${tag})`);
 			} else {
 				const reason = promptRule
 					? `prompt: ${promptRule.match}`
@@ -1678,6 +2054,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		maxTimeout: number;
 		command: string;
 		commandCwd: string;
+		expectedCwdIdentity?: { realPath: string; dev: number; ino: number };
 		timeoutMs: number | undefined;
 		timeoutSec: number | undefined;
 		requestedTimeoutSec?: number;
@@ -1824,9 +2201,11 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				if (notifier) runSignal.addEventListener("abort", () => notifier.stop(), { once: true });
 				const commandSignal = toolCommandSignal(runSignal);
 				const wallTimeStart = performance.now();
+				let result: BashResult | undefined;
 				try {
-					const result = await executeBash(options.command, {
+					result = await executeBash(options.command, {
 						cwd: options.commandCwd,
+						expectedCwdIdentity: options.expectedCwdIdentity,
 						env: options.sessionEnv,
 						minimize: !nativeShapingOff(this.session),
 						sessionKey: options.sessionId,
@@ -2017,6 +2396,10 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			ran.cwd === undefined
 				? details
 				: { ...details, cwd: ran.cwd, ...(ran.cdSeparator ? { cdSeparator: ran.cdSeparator } : {}) };
+		const boundCdTarget =
+			typeof input === "object" && input !== null
+				? (input as unknown as Record<symbol, BoundCdTarget | undefined>)[BOUND_CD_TARGET]
+				: undefined;
 		const result = await this.#execute(
 			toolCallId,
 			input,
@@ -2024,6 +2407,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			signal,
 			onUpdate && (update => onUpdate({ ...update, details: stamp(update.details) })),
 			ctx,
+			boundCdTarget,
 		);
 		return { ...result, details: stamp(result.details) };
 	}
@@ -2042,12 +2426,14 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<BashToolDetails>,
 		ctx?: AgentToolContext,
+		boundCdTarget?: BoundCdTarget,
 	): Promise<AgentToolResult<BashToolDetails>> {
 		let command = rawCommand;
 		// The session this call belongs to, captured before any await: a session
 		// change while the call waits must not move it into the new session's
 		// shell, nor hand it the new session's identity.
 		const sessionId = this.session.getSessionId?.() ?? undefined;
+		const cdTrust = this.#cdTrust();
 		const sessionEnv = this.#sessionEnv(toolCallId);
 		// Commands run beside the batch's other commands and reads (the executor isolates overlapping runs on one
 		// shell session) but after its earlier writes (edits, writes, a `wait`). A pty takes over the terminal UI,
@@ -2170,13 +2556,20 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// filesystem can enter it, so a service's or pty command's shell process
 		// starts on the host and enters it, and the client terminal never runs there.
 		const approval = this.approval({ command: rawCommand }, undefined, { prompts: false });
+		const approvalPolicy = typeof approval === "string" ? undefined : approval.policy;
 		const approvalTier = typeof approval === "string" ? approval : approval.tier;
+		if (approvalPolicy === "deny") {
+			throw new ToolError(
+				typeof approval !== "string" && approval.reason ? approval.reason : "Command denied by bash policy.",
+			);
+		}
 		const router = InternalUrlRouter.instance();
 		const virtualCwd = cwd && router.canHandle(cwd) ? router.normalize(cwd) : undefined;
 		const commandCwd = virtualCwd ?? (cwd ? resolveShellDirectory(cwd, this.session.cwd) : this.session.cwd);
 		if (cwd) ran.cwd = commandCwd;
 		// Where a process for this command starts: a URL directory has none of its own.
 		const hostCwd = virtualCwd === undefined ? commandCwd : this.session.cwd;
+		let expectedCwdIdentity: { realPath: string; dev: number; ino: number } | undefined;
 		if (virtualCwd !== undefined) {
 			const cwdStat = await this.#urlFilesystem(signal, { tier: approvalTier })
 				.stat(virtualCwd)
@@ -2203,6 +2596,41 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			}
 			if (!cwdStat.isDirectory()) {
 				throw new ToolError(`Working directory is not a directory: ${commandCwd}`);
+			}
+			if (cwd !== undefined) {
+				const resolvedReal = await fs.promises.realpath(commandCwd);
+				const resolvedLstat = await fs.promises.lstat(resolvedReal);
+				if (boundCdTarget) {
+					if (
+						!boundCdTarget.existed ||
+						(boundCdTarget.realTarget !== undefined &&
+							(resolvedReal !== boundCdTarget.realTarget ||
+								resolvedLstat.dev !== boundCdTarget.dev ||
+								resolvedLstat.ino !== boundCdTarget.ino))
+					) {
+						throw new ToolError(`Working directory changed since approval: ${commandCwd}`);
+					}
+					const currentTrust = cdTrust.classifyTarget(commandCwd, this.session.cwd).trust;
+					const trustDowngraded = boundCdTarget.trust !== "untrusted" && currentTrust === "untrusted";
+					const allowDowngraded = boundCdTarget.approvedPolicy === "allow" && approvalPolicy !== "allow";
+					if (trustDowngraded || allowDowngraded) {
+						throw new ToolError(`Working directory trust or approval changed since approval: ${commandCwd}`);
+					}
+				} else if (ran.cdSeparator === ";") {
+					const restriction = restrictedFolderReason(
+						this,
+						{ command: rawCommand },
+						approvalRestrictions(this.session.settings, this.session.cwd),
+					);
+					if (restriction) {
+						throw new ToolError(restriction);
+					}
+				}
+				expectedCwdIdentity = {
+					realPath: resolvedReal,
+					dev: resolvedLstat.dev,
+					ino: resolvedLstat.ino,
+				};
 			}
 		}
 
@@ -2304,6 +2732,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				maxTimeout,
 				command,
 				commandCwd,
+				expectedCwdIdentity,
 				timeoutMs,
 				timeoutSec,
 				requestedTimeoutSec,
@@ -2758,6 +3187,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				// command here so the unset prefix is not applied twice.
 				await executeBash(command, {
 					cwd: commandCwd,
+					expectedCwdIdentity,
 					env: sessionEnv,
 					sessionKey: sessionId,
 					minimize: !nativeShapingOff(this.session),

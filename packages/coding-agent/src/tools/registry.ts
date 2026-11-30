@@ -1,5 +1,6 @@
 import type { AgentOptions, AgentTelemetryConfig, AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import type { ToolConversationState } from "./tool-state";
+import type { SessionBashCdTrust } from "./bash-cd-trust";
 import type { FetchImpl, ImageContent, Message, Model, ServiceTierByFamily, ToolChoice } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { NamedSecretEntry } from "../secrets/obfuscator";
@@ -180,6 +181,8 @@ export interface ToolSession {
 	costGate?: CostGateApi;
 	/** Additional workspace directories beyond cwd (multi-root), forwarded to subagents. */
 	additionalDirectories?: string[];
+	/** Per-session trusted `cd` directories and linked git worktrees for bash approval. */
+	bashCdTrust?: SessionBashCdTrust;
 	/** Whether UI is available */
 	hasUI: boolean;
 	/** Whether `ask` can reach a human. Defaults to `hasUI`. */
