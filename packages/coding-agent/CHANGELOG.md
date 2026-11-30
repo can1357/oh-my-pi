@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- In RPC mode, `negotiate_protocol`, `set_event_filter` and `get_*` commands sent after `ready` are answered while extension startup still runs, instead of waiting for a slow `session_start` handler to finish ([#19126](https://github.com/can1357/oh-my-pi/pull/19126) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.0] - 2026-11-30
 
 ### Breaking Changes
