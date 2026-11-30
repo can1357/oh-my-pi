@@ -70,9 +70,11 @@ function modifierSymbol(modifier: string, mac: boolean): string {
 	return modifier === "shift" ? "key.shift" : `key.${modifier}${mac ? "Mac" : ""}`;
 }
 
-/** The glyph of symbol `key` in `style`; "" when the table has none. */
-function glyph(style: KeyStyle, key: string): string {
-	return style.symbols ? style.symbols.symbol(key) : (presetSymbols(style.preset)[key] ?? "");
+/** The glyph of symbol `key` in `style`; undefined when `key` is not a symbol key, "" when a theme blanked it. */
+function glyph(style: KeyStyle, key: string): string | undefined {
+	const preset = presetSymbols(style.preset);
+	if (!(key in preset)) return undefined;
+	return style.symbols ? style.symbols.symbol(key) : preset[key];
 }
 
 /** A chord's parts: modifiers then the key; a trailing `+` is the plus key itself (`+`, `ctrl++`). */
@@ -98,12 +100,12 @@ export function formatKey(key: string, style: KeyStyle): string {
 	let out = "";
 	for (const modifier of MODIFIERS) {
 		if (!modifiers.includes(modifier)) continue;
-		const label = glyph(style, modifierSymbol(modifier, mac)) || modifier;
-		out += LETTERS.test(label) ? `${label}+` : label + glyph(style, "key.joiner");
+		const label = glyph(style, modifierSymbol(modifier, mac)) ?? modifier;
+		out += LETTERS.test(label) ? `${label}+` : label + (glyph(style, "key.joiner") ?? "");
 	}
 	const lower = base.toLowerCase();
-	if (isModifier(lower)) out += glyph(style, modifierSymbol(lower, mac)) || lower;
-	else if (NAMED_KEYS[lower]) out += glyph(style, NAMED_KEYS[lower]) || lower;
+	if (isModifier(lower)) out += glyph(style, modifierSymbol(lower, mac)) ?? lower;
+	else if (NAMED_KEYS[lower]) out += glyph(style, NAMED_KEYS[lower]) ?? lower;
 	else if (WORD_KEYS[lower]) out += WORD_KEYS[lower];
 	else if (base.length === 1) out += parts.length === 0 ? base : base.toUpperCase();
 	else out += base[0]!.toUpperCase() + base.slice(1);
@@ -136,7 +138,7 @@ export function formatKeyCaps(keys: readonly string[], style: KeyStyle): string 
 /** A double tap of `key`: `←←` with glyphs, `Left Left` with words. */
 export function formatKeyTwice(key: string, style: KeyStyle): string {
 	const label = formatKey(key, style);
-	return `${label}${LETTERS.test(label) ? " " : glyph(style, "key.joiner")}${label}`;
+	return `${label}${LETTERS.test(label) ? " " : (glyph(style, "key.joiner") ?? "")}${label}`;
 }
 
 /** The keycaps of a `kbd` node (`alt+up` → `["alt", "up"]`, `ctrl++` → `["ctrl", "+"]`). */
