@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { parseEnv } from "node:util";
-import { getAgentDir, getConfigRootDir, getProjectDir, refreshDirsFromEnv } from "./dirs";
+import { getAgentDir, getConfigRootDir, getProjectDir, normalizePathForComparison, refreshDirsFromEnv } from "./dirs";
 import { isBunTestRuntime } from "./test-runtime";
 
 export * from "./test-runtime";
@@ -241,52 +241,39 @@ function filterChildShellEnvInternal(
 	return result;
 }
 
+/** Project current when this module loads: where `process.env` got its dotenv values (Bun's autoload and the read below). */
+const launchProjectDir = getProjectDir();
+let dotenvProjectDir: string | undefined =
+	normalizePathForComparison(launchProjectDir) === normalizePathForComparison(os.homedir())
+		? undefined
+		: launchProjectDir;
+
 /**
- * The project whose dotenv files child shells must not inherit: the directory
- * current when this module first loaded, which is where `process.env` got its
- * dotenv values (Bun's autoload and the read below), whatever `--cwd`, `/move`
- * or a resume switches the project to later.
+ * The project whose dotenv files child shells must not inherit: the launch
+ * project, whatever `--cwd`, `/move` or a resume switches to later.
  *
  * A launch from the home directory is the exception and keeps the project
  * current at the first lookup: omp then moves to a scratch directory before
  * the session starts, and `~/.env*` values stay visible to child shells.
+ *
+ * @internal Read by `procmgr`; not part of the public API.
  */
-const launchProjectDir = getProjectDir();
-let dotenvProjectDir: string | undefined = isHomeDir(launchProjectDir) ? undefined : launchProjectDir;
-
-function isHomeDir(dir: string): boolean {
-	const real = (p: string): string => {
-		try {
-			return fs.realpathSync(p);
-		} catch {
-			return path.resolve(p);
-		}
-	};
-	return real(dir) === real(os.homedir());
-}
-
-/** The project whose dotenv values child shells filter out; see {@link launchProjectDir}. */
 export function getDotenvProjectDir(): string {
 	dotenvProjectDir ??= getProjectDir();
 	return dotenvProjectDir;
 }
 
-/** Adopt the dotenv project another thread of this process resolved, e.g. a subagent worker re-evaluating this module in a moved project. */
-export function setDotenvProjectDir(dir: string): void {
-	dotenvProjectDir = dir;
-}
-
 /** Filters process env for child shells without launch-cwd dotenv values. */
 export function filterChildShellEnv(
 	env: Record<string, string | undefined>,
-	cwd: string = getDotenvProjectDir(),
+	cwd: string = getProjectDir(),
 ): Record<string, string> {
 	return filterChildShellEnvInternal(env, cwd);
 }
 
 /** Return every value defined by `cwd`'s dotenv files, plus environment values that came from them. */
 export function getDotenvEnvValues(
-	cwd: string = getDotenvProjectDir(),
+	cwd: string = getProjectDir(),
 	env: Record<string, string | undefined> = process.env,
 ): string[] {
 	const values = new Set<string>();

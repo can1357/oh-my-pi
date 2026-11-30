@@ -115,8 +115,18 @@ describe("refreshShellConfigCache", () => {
 		const home = tempProject("OMP_HOME_DOTENV=from-home\n");
 		const scratch = path.join(home, "tmp");
 		fs.mkdirSync(scratch);
-		const result = await probe(home, { HOME: home, OMP_HOME_DOTENV: undefined }, [
+		const result = await probe(home, { HOME: home, USERPROFILE: home, OMP_HOME_DOTENV: undefined }, [
 			`setProjectDir(${JSON.stringify(scratch)});`,
+			"process.stdout.write(JSON.stringify({ child: getShellConfig().env.OMP_HOME_DOTENV ?? null }));",
+		]);
+		expect(result).toEqual({ child: "from-home" });
+	});
+
+	it("keeps the home directory's dotenv values for a --cwd launch from home", async () => {
+		const home = tempProject("OMP_HOME_DOTENV=from-home\n");
+		const other = tempProject("");
+		const result = await probe(home, { HOME: home, USERPROFILE: home, OMP_HOME_DOTENV: undefined }, [
+			`setProjectDir(${JSON.stringify(other)});`,
 			"process.stdout.write(JSON.stringify({ child: getShellConfig().env.OMP_HOME_DOTENV ?? null }));",
 		]);
 		expect(result).toEqual({ child: "from-home" });
