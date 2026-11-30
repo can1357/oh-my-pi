@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Syntax highlighting reuses completed lines when streamed source changes at the end, and reuses individual lines shown repeatedly in search results.
+
 ## [19.4.0] - 2026-11-30
 
 ### Added
