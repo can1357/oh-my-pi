@@ -10,7 +10,7 @@
 
 ### Fixed
 
-- A bracketed paste that passes its byte cap no longer delivers the rest of its body as keystrokes; the body is dropped up to the end marker.
+- A bracketed paste that passes its byte cap no longer delivers the rest of its body as keystrokes; the body is dropped up to the end marker ([#21124](https://github.com/can1357/oh-my-pi/pull/21124) by [@JamieJ5926](https://github.com/JamieJ5926)).
 - Resizing or scrolling a long session with many edit diffs no longer re-highlights them in bursts: each diff now takes one highlight cache entry instead of one per context run.
 - Figures and images no longer render at half resolution on Retina iTerm2 until the first window resize ([#20979](https://github.com/can1357/oh-my-pi/issues/20979)).
 - A UI computation that throws now keeps reporting its error instead of silently yielding an empty value on later reads, and one failing UI update no longer stops the other pending updates ([#20625](https://github.com/can1357/oh-my-pi/issues/20625)).
