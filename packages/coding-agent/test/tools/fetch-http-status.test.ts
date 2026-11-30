@@ -5,20 +5,18 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { mockFetch } from "../helpers/fetch-mock";
+import { toolSession } from "../helpers/ucodingagen7";
 
 function makeSession(fetch?: FetchImpl): ToolSession {
 	const cwd = process.cwd();
 	const artifactsDir = path.join(cwd, ".fetch-http-status-artifacts");
-	return {
-		cwd,
-		hasUI: false,
+	return toolSession(cwd, {
 		getSessionFile: () => path.join(cwd, "session.jsonl"),
 		getArtifactsDir: () => artifactsDir,
-		getSessionSpawns: () => null,
 		allocateOutputArtifact: async () => ({ id: "test", path: path.join(artifactsDir, `test.log`) }),
 		settings: Settings.isolated({ "fetch.enabled": true, "providers.webKeyless": true }),
 		fetch,
-	};
+	});
 }
 
 describe("read URL HTTP status without a body", () => {

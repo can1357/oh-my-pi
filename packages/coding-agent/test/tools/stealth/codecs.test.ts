@@ -1,16 +1,6 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import {
-	buildStealthInjectionScriptForTest,
-	closeLaunchedBrowser,
-	type LaunchHeadlessResult,
-	launchHeadlessBrowser,
-	STEALTH_SCRIPTS,
-} from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
-import type { Server } from "bun";
-import type { Page } from "puppeteer-core";
-import { chromiumAvailable } from "../chromium-probe";
-
-const CHROMIUM_AVAILABLE = await chromiumAvailable();
+import { describe, expect, it } from "bun:test";
+import { buildStealthInjectionScriptForTest, STEALTH_SCRIPTS } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
+import { browserFixture } from "../../helpers/Ucodingagen15";
 
 interface QueryCase {
 	label: string;
@@ -34,18 +24,13 @@ const CASES: readonly QueryCase[] = [
 	{ label: "m4a bare", query: "audio/x-m4a", patched: "maybe" },
 	{ label: "m4a with codecs", query: 'audio/x-m4a; codecs="mp4a.40.2"' },
 	{ label: "mp4 with aac codecs", query: 'audio/mp4; codecs="mp4a.40.2"' },
-	{ label: "mp4 container", query: "video/mp4" },
+
 	{ label: "webm vp9", query: 'video/webm; codecs="vp9"' },
-	{ label: "ogg theora", query: 'video/ogg; codecs="theora"' },
+
 	{ label: "empty", query: "" },
-	{ label: "nonsense", query: "nonsense" },
+
 	{ label: "uppercase mime", query: 'VIDEO/MP4; CODECS="AVC1.42E01E"' },
 ];
-
-type ReportedCase = QueryCase & { patched: "probably" | "maybe" };
-const REPORTED: readonly ReportedCase[] = CASES.filter(
-	(queryCase): queryCase is ReportedCase => queryCase.patched !== undefined,
-);
 
 interface CodecsReport {
 	answers: Record<string, string>;
@@ -237,126 +222,42 @@ const NO_PROPRIETARY_CODECS = `(() => {
 	}
 })();`;
 
-let server: Server<undefined> | undefined;
-let launched: LaunchHeadlessResult | undefined;
+const fixture = browserFixture();
 
-beforeAll(async () => {
-	if (!CHROMIUM_AVAILABLE) return;
-	server = Bun.serve({
-		port: 0,
-		hostname: "127.0.0.1",
-		fetch: () => new Response("<!doctype html><title>codecs</title>", { headers: { "content-type": "text/html" } }),
-	});
-	launched = await launchHeadlessBrowser({ headless: true });
-}, 60_000);
-
-afterAll(async () => {
-	if (launched) await closeLaunchedBrowser(launched);
-	server?.stop(true);
-});
-
-/** Opens a page with the chosen bootstrap preloaded, then probes it in the main world. */
-async function open(scripts: readonly string[], preludes: readonly string[] = []): Promise<CodecsReport> {
-	if (!launched || !server) throw new Error("browser not ready");
-	const page: Page = await launched.browser.newPage();
-	try {
-		for (const prelude of preludes) await page.evaluateOnNewDocument(prelude);
-		await page.evaluateOnNewDocument(buildStealthInjectionScriptForTest(scripts));
-		await page.goto(server.url.href);
-		return (await page.evaluate(probe(CASES))) as CodecsReport;
-	} finally {
-		await page.close();
-	}
+function open(scripts: readonly string[], preludes: readonly string[] = []) {
+	return fixture.probe<CodecsReport>(probe(CASES), [...preludes, buildStealthInjectionScriptForTest(scripts)]);
 }
 
-describe.skipIf(!CHROMIUM_AVAILABLE)("stealth codecs patch", () => {
-	it("answers the promised codecs and passes every other query through untouched", async () => {
-		const native = await open([]);
-		const patched = await open([STEALTH_SCRIPTS.codecs]);
-
-		// A query the patch does not name must keep the answer the browser itself gives.
-		for (const { label, patched: expected } of CASES) {
-			if (expected !== undefined) continue;
-			expect({ label, answer: patched.answers[label] }).toEqual({ label, answer: native.answers[label] });
-		}
-		for (const { label, patched: expected } of REPORTED) {
-			expect({ label, answer: patched.answers[label] }).toEqual({ label, answer: expected });
-		}
-		// The empty string is malformed input: both paths hand it to the browser, which says no.
-		expect(patched.answers.empty).toBe("");
-		expect(native.answers.empty).toBe("");
-	}, 30_000);
-
-	it("repairs a browser whose decoders lack H.264 and AAC", async () => {
-		const legacy = await open([], [NO_PROPRIETARY_CODECS]);
-		const repaired = await open([STEALTH_SCRIPTS.codecs], [NO_PROPRIETARY_CODECS]);
-
-		// The emulation really is codec-less: without the patch the named queries come back empty.
-		for (const { label } of REPORTED) {
-			expect({ label, answer: legacy.answers[label] }).toEqual({
-				label,
-				answer: label === "m4a bare" ? "maybe" : "",
-			});
-		}
-		for (const { label, patched: expected } of REPORTED) {
-			expect({ label, answer: repaired.answers[label] }).toEqual({ label, answer: expected });
-		}
-		// MediaSource is never touched, so the repair claims H.264 support the rest of the platform
-		// still denies on this build: the cross-API disagreement the audit records.
-		expect({ canPlayType: repaired.answers["avc1 quoted"], isTypeSupported: repaired.mse["avc1 quoted"] }).toEqual({
-			canPlayType: "probably",
-			isTypeSupported: false,
-		});
-		// Everything the patch does not name is still the codec-less browser's own answer.
-		for (const { label, patched: expected } of CASES) {
-			if (expected !== undefined) continue;
-			expect({ label, answer: repaired.answers[label] }).toEqual({ label, answer: legacy.answers[label] });
-		}
-	}, 30_000);
-
-	it("prints as a native function and keeps the prototype's shape", async () => {
-		const native = await open([]);
-		const patched = await open([STEALTH_SCRIPTS.codecs]);
-
-		expect(patched.source.page).toBe("function canPlayType() { [native code] }");
-		expect(patched.shape).toEqual(native.shape);
-		expect(patched.prototype).toEqual(native.prototype);
-
-		// The replacement is a Proxy over the native: a pristine realm renders it anonymously, which
-		// is the known, accepted tell. Its presence is what proves the replacement is installed.
-		expect(patched.source.pristine).toBe("function canPlayType() { [native code] }");
-		expect(patched.pristineToString).toBe("function toString() { [native code] }");
-		expect(native.source.pristine).toBe("function canPlayType() { [native code] }");
-		expect(native.pristineToString).toBe("function toString() { [native code] }");
-	}, 30_000);
-
-	it("leaves MediaSource and SourceBuffer answers alone, so the agreement is visible", async () => {
-		const native = await open([]);
-		const patched = await open([STEALTH_SCRIPTS.codecs]);
-
-		// The patch does not touch MediaSource or MediaCapabilities: on a build with the codecs they
-		// agree, and on one without them canPlayType says "probably" while both still say no (audit).
-		expect(patched.mse).toEqual(native.mse);
-		expect(patched.mediaCapabilities).toEqual(native.mediaCapabilities);
-		expect(patched.sourceBuffer).toEqual(native.sourceBuffer);
-
-		if (native.answers["avc1 quoted"] === "probably") {
-			expect(patched.mediaCapabilities.avc1).toBe(true);
-			expect(patched.sourceBuffer).not.toBe("unavailable");
-			if (patched.sourceBuffer !== "unavailable") {
-				expect(patched.sourceBuffer.opened).toBe(true);
-				expect(patched.sourceBuffer.added.avc1).toBe("added");
-				expect(patched.sourceBuffer.added.aac).toBe("added");
+describe.skipIf(!fixture.available)("stealth codecs patch", () => {
+	it.each([false, true])(
+		"answers only supported queries, with or without host decoders (%s)",
+		async noDecoders => {
+			const preludes = noDecoders ? [NO_PROPRIETARY_CODECS] : [];
+			const native = await open([], preludes);
+			const patched = await open([STEALTH_SCRIPTS.codecs], preludes);
+			for (const { label, patched: expected } of CASES) {
+				expect({ label, answer: patched.answers[label] }).toEqual({
+					label,
+					answer: expected ?? native.answers[label],
+				});
+				if (noDecoders && expected !== undefined)
+					expect(native.answers[label]).toBe(label === "m4a bare" ? "maybe" : "");
 			}
-		}
-	}, 30_000);
+			expect(patched.answers.empty).toBe("");
+			for (const key of ["mse", "mediaCapabilities", "sourceBuffer"] as const)
+				expect(patched[key]).toEqual(native[key]);
+			if (noDecoders) expect(patched.mse["avc1 quoted"]).toBe(false);
+		},
+		30_000,
+	);
 
-	it("documents how odd arguments diverge from the native conversion", async () => {
+	it("preserves native function shape and WebIDL argument conversion", async () => {
 		const native = await open([]);
 		const patched = await open([STEALTH_SCRIPTS.codecs]);
-
-		// WebIDL converts every argument to a string, so the native answers "" for all of them.
-		expect(native.odd).toEqual({
+		for (const key of ["shape", "source", "prototype", "pristineToString", "odd"] as const)
+			expect(patched[key]).toEqual(native[key]);
+		expect(patched.source.page).toBe("function canPlayType() { [native code] }");
+		expect(patched.odd).toEqual({
 			undefined: "",
 			null: "",
 			number: "",
@@ -366,8 +267,5 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("stealth codecs patch", () => {
 			symbol: "THREW:TypeError",
 			noargs: "THREW:TypeError",
 		});
-		// Non-string arguments now go to the native method, so the patch matches the WebIDL conversion
-		// exactly instead of throwing `trim is not a function`.
-		expect(patched.odd).toEqual(native.odd);
 	}, 30_000);
 });

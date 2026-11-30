@@ -35,13 +35,13 @@ use std::{
 	sync::LazyLock,
 };
 
-use xutf::ToUnicodeNormalized;
+use xutf::{ToUnicodeNormalized, Unit};
 
 use crate::utok::{
 	bpe::{self, PieceMemo, RankTable},
+	decode,
 	pretoken::Splitter,
 	scan,
-	utf::Unit,
 };
 
 /// Longest byte span one merge run covers: longer pieces are merged in
@@ -571,10 +571,10 @@ fn for_each_nfc_segment(units: &[u16], mut f: impl FnMut(Range<usize>, &[u16]) -
 	let mut buf = Vec::new();
 	let mut pos = 0;
 	while pos < units.len() {
-		let (first, step) = u16::decode(units, pos);
+		let (first, step) = decode(units, pos);
 		let mut end = pos + step;
 		while end < units.len() {
-			let (c, n) = u16::decode(units, end);
+			let (c, n) = decode(units, end);
 			if starts_segment(c) {
 				break;
 			}
@@ -724,12 +724,14 @@ fn stream_long_piece(
 			chunk_bounds.push((u16_pos, carry_len));
 		}
 		while chunk_buf.len() < WINDOW && u16_pos < end {
-			if let Some(b) = units[u16_pos].ascii() {
+			if let Ok(b) = u8::try_from(units[u16_pos])
+				&& b.is_ascii()
+			{
 				chunk_buf.push(b);
 				u16_pos += 1;
 				chunk_bounds.push((u16_pos, chunk_buf.len()));
 			} else {
-				let (ch, step) = u16::decode(units, u16_pos);
+				let (ch, step) = decode(units, u16_pos);
 				let encoded = ch.encode_utf8(&mut utf8_tmp).as_bytes();
 				chunk_buf.extend_from_slice(encoded);
 				u16_pos += step;

@@ -2,9 +2,17 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the Verda Inference provider with Kimi K3.1 Pro and DeepSeek V4.1 Flash 1017. Sign in with `/login verda` or set `VERDA_INFERENCE_API_KEY` ([#19496](https://github.com/can1357/oh-my-pi/pull/19496) by [@EzgiTastan](https://github.com/EzgiTastan)).
+- Local token counts now use each model's published tokenizer instead of the OpenAI fallback. This covers Gemini 2.0–3.5, Gemma 3 (270M/1B/4B/12B/27B), Gemma 4 E4B, Xiaomi MiMo V2.x, MiniMax M1–M3.x, Meta Muse Spark, Wonder, Ember, Glimmer and Llama 4.
+- Gemini 4 Argon, Hydrogen, Carbon and Neon, including their effort variants, now count tokens with a local `gemini4` tokenizer rebuilt from billed usage. The `-fast` variants still use the existing fallback.
+
 ### Fixed
 
-- Fixed model catalog refreshes that temporarily hid available models and caused “Unknown model” errors: Codex models now stay available when ChatGPT’s model list is slow or fails, and Cursor variants, including long-context models, stay available when Cursor returns only its basic model list ([#20720](https://github.com/can1357/oh-my-pi/pull/20720) by [@lij113](https://github.com/lij113), [#16554](https://github.com/can1357/oh-my-pi/pull/16554) by [@gchai](https://github.com/gchai)).
+- Fixed outdated intelligence scores and missing output speeds in the bundled catalog. Some entries, such as Claude Fable 5.1 on OpenRouter and Vercel AI Gateway, still had scores from an earlier intelligence index.
+- Fixed LiteLLM discovery offering a generic set of reasoning effort levels. Models now offer only the levels declared in `model_info.reasoning_effort_levels`, and declaring `none` turns thinking off ([#11353](https://github.com/can1357/oh-my-pi/issues/11353)).
+- Fixed catalog refreshes that briefly hid available models and caused "Unknown model" errors. Codex models now stay available when ChatGPT's model list is slow or fails. Cursor variants, including long-context models, stay available when Cursor returns only its basic model list ([#20720](https://github.com/can1357/oh-my-pi/pull/20720) by [@lij113](https://github.com/lij113), [#16554](https://github.com/can1357/oh-my-pi/pull/16554) by [@gchai](https://github.com/gchai)).
 
 ## [19.3.0] - 2026-11-28
 

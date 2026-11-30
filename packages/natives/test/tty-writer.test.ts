@@ -1,7 +1,9 @@
 import { expect, it } from "bun:test";
 import * as path from "node:path";
 import { PtySession } from "@oh-my-pi/pi-natives";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { useTempDirs } from "./helpers/tnatives1";
+
+const tempDir = useTempDirs();
 
 it.skipIf(process.platform === "win32")(
 	"delivers Unicode writes in order and wakes the renderer when a real PTY drains",
@@ -14,9 +16,11 @@ it.skipIf(process.platform === "win32")(
 			"",
 			"tail\ud800",
 		];
-		const binding = path.join(import.meta.dir, "../native/index.js");
-		const source = `
-import { TtyWriter } from ${JSON.stringify(binding)};
+		const script = path.join(tempDir("tty-writer-"), "writer.ts");
+		await Bun.write(
+			script,
+			`
+import { TtyWriter } from ${JSON.stringify(path.join(import.meta.dir, "../native/index.js"))};
 const drained = Promise.withResolvers();
 const writer = new TtyWriter(1, 256 * 1024, () => drained.resolve());
 process.stdin.resume();
@@ -29,30 +33,17 @@ try {
 	writer.stop(0);
 	process.stdin.pause();
 }
-`;
-		await using temp = await TempDir.create("@tty-writer-");
-		const script = temp.join("writer.ts");
-		await Bun.write(script, source);
-		const session = new PtySession();
+`,
+		);
 		let output = "";
-		let callbackError: Error | null = null;
-		const result = await session.startArgv(
-			{
-				application: process.execPath,
-				args: [script],
-				cwd: import.meta.dir,
-				timeoutMs: 10_000,
-				cols: 80,
-				rows: 24,
-			},
+		const result = await new PtySession().startArgv(
+			{ application: process.execPath, args: [script], cwd: import.meta.dir, timeoutMs: 10_000, cols: 80, rows: 24 },
 			(error, chunk) => {
-				callbackError = error;
+				if (error) throw error;
 				output += chunk;
 			},
 		);
-		expect(callbackError).toBeNull();
-		expect(result.timedOut).toBeFalse();
-		expect(result.exitCode).toBe(0);
+		expect(result).toMatchObject({ timedOut: false, exitCode: 0 });
 		// Each write is a separate JS string: lone surrogates cannot pair across writes.
 		const expected = fragments.map(fragment => Buffer.from(fragment).toString()).join("");
 		expect(output.slice(0, expected.length)).toBe(expected);

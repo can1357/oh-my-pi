@@ -97,6 +97,7 @@ import {
 	inSubmittedSlashContext,
 } from "./autocomplete";
 import type { VimMode } from "./vim";
+import { type Addressee, addressTo, type DraftAddress, draftAddress } from "./address";
 import { UndoHistory, type UndoStacks, VimEditor } from "./vim-editor";
 import { holdText, SpaceHoldGesture, type SpaceHoldHandler } from "../../config/keybindings/space-hold";
 import { MAIN_AGENT_ID } from "../../registry/agent-hub-types";
@@ -784,6 +785,39 @@ export class Composer {
 		};
 	}
 
+	/** Who a leading agent mention addresses (the app's fleet); unset: drafts address nobody. */
+	readonly #addressee = signal<((id: string) => Addressee | undefined) | undefined>(undefined);
+
+	/**
+	 * The agent the draft is addressed to (it starts with that agent's mention) and what the
+	 * composer shows of it (`omp.composer.to`); undefined when it addresses nobody.
+	 */
+	readonly address: Accessor<(DraftAddress & Addressee) | undefined> = computed(() => {
+		// The mention is a chip in the field: read the draft as it is sent.
+		const address = draftAddress(this.expandedText());
+		const who = address && this.#addressee()?.(address.id);
+		return address && who ? { ...address, ...who } : undefined;
+	});
+
+	/** Address the draft to agent `id` (a Steer), keeping its message; its mention becomes a chip. */
+	addressTo(id: string): void {
+		const draft = untrack(() => this.expandedText());
+		this.setCollapsedText(addressTo(draft, id));
+	}
+
+	/** How the app resolves a draft's addressee (reactive: the address part follows its state). */
+	setAddressee(resolve: ((id: string) => Addressee | undefined) | undefined): void {
+		this.#addressee.set(resolve);
+	}
+
+	/** Drop the draft's address (Esc, the part's clear button), keeping the message; false when it had none. */
+	clearAddress(): boolean {
+		const address = untrack(this.address);
+		if (!address) return false;
+		this.setCollapsedText(untrack(() => this.expandedText()).slice(address.bodyFrom));
+		return true;
+	}
+
 	readonly #passthrough = signal(false);
 	readonly #maxLines = signal<number | undefined>(undefined);
 	readonly #autocompleteMaxVisible = signal(10);
@@ -1342,8 +1376,15 @@ export class Composer {
 			// opened, late async updates never yank the highlight away from the current item.
 			const lockFocus =
 				sameQuery && (Boolean(open.chosen) || (open.openedAt !== undefined && Date.now() - open.openedAt > 120));
-			const nextSelected =
-				kept >= 0 && (lockFocus || kept === 0) ? kept : Math.max(0, kept >= 0 && sameQuery ? kept : 0);
+			// Natively the bar completes the query with the highlighted row: a refresh leaves the highlight on the
+			// first row until the user moves it, so the bar never shows a row the refresh pushed down.
+			const nextSelected = nativeRendering()
+				? kept >= 0 && open?.chosen
+					? kept
+					: 0
+				: kept >= 0 && (lockFocus || kept === 0)
+					? kept
+					: Math.max(0, kept >= 0 && sameQuery ? kept : 0);
 			const preservedEffort = sameQuery && kept === nextSelected ? open.effortOverride : undefined;
 			// Skip redundant reactive updates when the visible palette snapshot is unchanged.
 			if (
@@ -1398,35 +1439,18 @@ export class Composer {
 			if (regular && provider.trySyncMentionCompletion) {
 				const syncResult = provider.trySyncMentionCompletion(lines, line, col, lock);
 				if (syncResult) {
-					const alreadyOpen = this.#completion.peek()?.mention !== undefined;
-					if (!syncResult.hasAsyncPending || !provider.getMentionSuggestions) {
-						showMention(syncResult, true);
-						return;
-					}
-					// When already open and refining `@…`, hold briefly (45ms) for fast native
-					// fuzzyFind to settle so keystrokes paint once instead of flashing sync→async.
-					const shouldDeferInterim = alreadyOpen && syncResult.query.query.length > 0;
-					if (!shouldDeferInterim) {
-						showMention(syncResult, false);
-					}
-					let gotAsync = false;
-					const asyncTask = provider.getMentionSuggestions(
+					// The sync frame carries the last hits that still match (the engine's continuity), so
+					// it is shown at once: the rows narrow as you type until the async pass refines them.
+					showMention(syncResult, !syncResult.hasAsyncPending || !provider.getMentionSuggestions);
+					if (!syncResult.hasAsyncPending || !provider.getMentionSuggestions) return;
+					const final = await provider.getMentionSuggestions(
 						lines,
 						line,
 						col,
 						signal,
-						partial => {
-							gotAsync = true;
-							showMention(partial, false);
-						},
+						partial => showMention(partial, false),
 						lock,
 					);
-					if (shouldDeferInterim) {
-						const settled = await Promise.race([asyncTask.then(() => true), Bun.sleep(45).then(() => false)]);
-						if (!current()) return;
-						if (!settled && !gotAsync) showMention(syncResult, false);
-					}
-					const final = await asyncTask;
 					if (!current()) return;
 					showMention(final, true);
 					return;
@@ -1570,12 +1594,12 @@ export class Composer {
 	}
 
 	/**
-	 * What is typed for the open mention and where it sits in the draft (right after the trigger
-	 * character up to the caret), read from the draft as it is now (reactive) so the picker's search
-	 * follows a keystroke without waiting for its completion. The snapshot's while the draft from
-	 * the mention's start to the caret is no longer one token: the popup is closing then.
+	 * What is typed for the open mention (right after the trigger character up to the caret), read
+	 * from the draft as it is now (reactive) so the picker's search follows a keystroke without
+	 * waiting for its completion. The snapshot's while the draft from the mention's start to the
+	 * caret is no longer one token: the popup is closing then.
 	 */
-	#mentionQuery(open: Completion, palette: MentionPaletteView): { typed: string; range: [number, number] } {
+	#mentionQuery(open: Completion, palette: MentionPaletteView): string {
 		const cursor = this.#cursor();
 		const start = open.mentionStart ?? cursor - open.prefix.length;
 		const shown = mentionTypedPart(palette.trigger, palette.prefix);
@@ -1584,9 +1608,22 @@ export class Composer {
 		const body = draft.slice(live.from);
 		// A quoted path (`@"my file`) is one token with its blanks.
 		const oneToken = body.startsWith('"') || !/\s/.test(body);
-		if (oneToken && draft.slice(0, live.from) === palette.prefix.slice(0, shown.from))
-			return { typed: live.typed, range: [start + live.from, cursor] };
-		return { typed: shown.typed, range: [start + shown.from, start + palette.prefix.length] };
+		return oneToken && draft.slice(0, live.from) === palette.prefix.slice(0, shown.from) ? live.typed : shown.typed;
+	}
+
+	/**
+	 * What accepting `item` adds after the mention as typed now (`@crat` with `@crates/` → `es/`); undefined
+	 * when it does not extend it (a fuzzy match, a model for `@opus`).
+	 */
+	#mentionCompletion(open: Completion, item: MentionItem | undefined): string | undefined {
+		if (!item) return undefined;
+		const cursor = this.#cursor();
+		const start = open.mentionStart ?? cursor - open.prefix.length;
+		const typed = this.#text().slice(start, Math.max(start, cursor)).toLowerCase();
+		const insert = item.insertText;
+		return insert.length > typed.length && insert.slice(0, typed.length).toLowerCase() === typed
+			? insert.slice(typed.length)
+			: undefined;
 	}
 
 	/**
@@ -1600,7 +1637,7 @@ export class Composer {
 		const from = cursor - open.prefix.length;
 		if (!palette || open.revision !== this.#revision || this.#text().slice(Math.max(0, from), cursor) !== open.prefix)
 			return false;
-		const { typed } = this.#mentionQuery(open, palette);
+		const typed = this.#mentionQuery(open, palette);
 		if (typed === "") return false;
 		const pinned = this.#filesAt === from;
 		this.#change(cursor - typed.length, cursor, "", cursor - typed.length, "edit");
@@ -1799,8 +1836,10 @@ export class Composer {
 				this.#closeCompletion();
 				return true;
 			}
-			// Nothing typed after a mention's `@` or scope token: Tab and Shift+Tab walk its scopes.
-			if ((tab || key.id === "shift+tab") && this.#cycleMentionScope(open, tab ? 1 : -1)) return true;
+			// Nothing typed after a mention's `@` or scope token: Tab and Shift+Tab walk its scopes, until
+			// a row is highlighted by hand, which Tab then picks.
+			if (((tab && !open.chosen) || key.id === "shift+tab") && this.#cycleMentionScope(open, tab ? 1 : -1))
+				return true;
 		}
 		// A scope that lists nothing has no row to move to or accept: its other keys are the draft's.
 		if (open && open.items.length > 0) {
@@ -1819,12 +1858,16 @@ export class Composer {
 				}
 			}
 			const count = open.items.length;
+			// Drawn natively, a mention's list reads up from its bar (`flow: "up"`): up walks away from it.
+			const up = open.mention !== undefined && nativeRendering();
 			let selected: number;
-			if (bindings.matches(key, "tui.select.up")) selected = (open.selected + count - 1) % count;
-			else if (bindings.matches(key, "tui.select.down")) selected = (open.selected + 1) % count;
-			else if (bindings.matches(key, "tui.select.pageUp"))
+			if (bindings.matches(key, up ? "tui.select.down" : "tui.select.up"))
+				selected = (open.selected + count - 1) % count;
+			else if (bindings.matches(key, up ? "tui.select.up" : "tui.select.down"))
+				selected = (open.selected + 1) % count;
+			else if (bindings.matches(key, up ? "tui.select.pageDown" : "tui.select.pageUp"))
 				selected = Math.max(0, open.selected - this.#autocompleteMaxVisible());
-			else if (bindings.matches(key, "tui.select.pageDown"))
+			else if (bindings.matches(key, up ? "tui.select.pageUp" : "tui.select.pageDown"))
 				selected = Math.min(count - 1, open.selected + this.#autocompleteMaxVisible());
 			else {
 				if (submit || key.raw === "\n") {
@@ -2220,6 +2263,38 @@ export class Composer {
 				</row>
 			);
 		};
+		// The addressee of a draft that starts with an agent's mention: sending goes to it, the
+		// viewed session stays (`omp.composer.to`; Esc or its clear button drops the address).
+		const addressPart = (): JSXNode => {
+			const to = this.address();
+			if (!to) return null;
+			const back = formatTooltipKey(getKeybindings().keysFor("app.interrupt")[0] ?? "escape");
+			return (
+				<row
+					key="to"
+					role="omp.composer.to"
+					propRef={to.id}
+					status={to.status}
+					align="center"
+					gap="xs"
+					title={`Sending to ${to.id} without leaving this view  ·  ${back} clears it`}
+				>
+					<text key="name" role="omp.composer.to.name" text={to.id} wrap="none" />
+					{to.doing !== "" && (
+						<text key="doing" role="omp.composer.to.doing" text={to.doing} wrap="none" truncate="end" />
+					)}
+					<button
+						key="clear"
+						text="Main"
+						size="sm"
+						variant="quiet"
+						keys={actionKbd("app.interrupt", "escape")}
+						title={`Back to the main session: clear the address  ${back}`}
+						actions={{ click: "composer.to.clear" }}
+					/>
+				</row>
+			);
+		};
 		const submitControl = (): JSXNode =>
 			this.#state().skipsAsk ? (
 				<text
@@ -2321,12 +2396,14 @@ export class Composer {
 						density="snug"
 						layout="rows"
 						search="bar"
-						query={typed.typed}
+						flow={nativeRendering() ? "up" : undefined}
+						query={typed}
+						completion={this.#mentionCompletion(open, selectedItem)}
 						placeholder={scopeLabel ?? "Search"}
 						scopes={palette.scopes}
 						scope={palette.scope}
 						preview="none"
-						anchor={{ caret: "line/input", query: typed.range }}
+						anchor={{ caret: "line/input" }}
 						columns={palette.columns}
 						items={renderedPickerItems}
 						order={palette.order}
@@ -2485,6 +2562,8 @@ export class Composer {
 				onAction={(act, event) => {
 					if (act === "submit") {
 						if (!this.#options.dictating?.()) this.submit();
+					} else if (act === "composer.to.clear") {
+						this.clearAddress();
 					} else if (!this.#actionHandlers.some(handler => handler(act, event.value))) {
 						logger.debug("Unhandled composer action", { action: act, key: event.key });
 					}
@@ -2492,6 +2571,7 @@ export class Composer {
 			>
 				{() => this.#slots().context}
 				{viewingHeader}
+				{addressPart}
 				{() => this.#slots().chips}
 				<row key="line" role="omp.composer.line" align="start" gap="sm">
 					{modeChip}

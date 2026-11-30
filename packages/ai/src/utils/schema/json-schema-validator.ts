@@ -126,6 +126,11 @@ function typeOfJsonValue(value: unknown): string {
 
 /** Push a validation issue with a copied path so later mutations to `path` do not corrupt earlier issues. */
 
+/** Whether `value` satisfies any of a JSON-Schema `type` list; `integer` is a refinement of `number`. Shared by validation and LLM-argument coercion. */
+export function matchesJsonSchemaTypes(value: unknown, types: readonly string[]): boolean {
+	return types.some(type => matchesJsonSchemaType(value, type));
+}
+
 function matchesJsonSchemaType(value: unknown, type: string): boolean {
 	switch (type) {
 		case "string":
@@ -146,8 +151,6 @@ function matchesJsonSchemaType(value: unknown, type: string): boolean {
 			return false;
 	}
 }
-
-/** Decide whether `value` satisfies a single JSON-Schema `type` keyword string. `integer` is a refinement of `number`. */
 
 function schemaTypes(schema: Record<string, unknown>): string[] {
 	const raw = schema.type;
@@ -390,7 +393,7 @@ function validateSchemaNode(
 
 	let valid = true;
 	const types = schemaTypes(schema);
-	if (types.length > 0 && !types.some(type => matchesJsonSchemaType(value, type))) {
+	if (types.length > 0 && !matchesJsonSchemaTypes(value, types)) {
 		pushIssue(issues, path, `expected ${types.join(" or ")}, received ${typeOfJsonValue(value)}`, {
 			keyword: "type",
 			expectedTypes: types,
