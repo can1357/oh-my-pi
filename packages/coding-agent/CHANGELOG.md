@@ -8,6 +8,7 @@
 
 ### Added
 
+- `OMP_RESUME_PREFIX`: a launcher that wraps omp (for example `tern-kata agent … -- omp`) can set it to a JSON array of argv words, and the OSC 7577 resume report and the in-place `/restart` keep the wrapper in front of omp, so a terminal that restores the session brings it back inside its wrapper. A value only a dotenv file supplies is ignored ([#21064](https://github.com/can1357/oh-my-pi/pull/21064) by [@Dangerboi](https://github.com/Dangerboi))
 - `omp debug profile|report|memory <pid>` runs a debug action on a running omp session from another terminal, without the TUI: `profile` captures the main thread and every subagent worker over the same window (`--seconds`, default 10) into one folder with a `.cpuprofile`, folded stacks, and a `summary.md`; `report` and `memory` write the same bundles as `/debug`. Results land in `~/.omp/reports`. The target answers only once its main event loop runs again.
 - `o2ctl services` now shows service status and recent logs, restarts services with saved launch commands, and unregisters adopted services without stopping their processes.
 - Python `eval` kernels now reclaim memory after five unused turns when usage exceeds 2 GB and prompt the agent to reset the kernel at 4 GB. On macOS, kernels return freed memory to the system by default unless `MallocLargeCache` is already set.
