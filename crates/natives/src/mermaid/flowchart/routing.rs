@@ -374,10 +374,10 @@ pub fn determine_label_line(graph: &mut AsciiGraph, edge: EdgeId) {
 	}
 }
 
-/// When [`label_column`] shifts a label off a node border onto one of the
-/// segment's endpoint columns (`min_x` or `max_x`), only half of that column
-/// lies inside `[center(min_x), center(max_x)]`; size the endpoint column so
-/// its interior half still covers `target_span`.
+/// When the label's column is one of the segment's endpoint columns (`min_x`
+/// or `max_x`), only half of that column lies inside
+/// `[center(min_x), center(max_x)]`; size the endpoint column so its interior
+/// half still covers `target_span`.
 fn required_column_width(
 	graph: &AsciiGraph,
 	min_x: i32,
@@ -385,8 +385,7 @@ fn required_column_width(
 	column: i32,
 	target_span: i32,
 ) -> i32 {
-	let middle = min_x + (max_x - min_x).div_euclid(2);
-	if min_x < max_x && column != middle && (column == min_x || column == max_x) {
+	if min_x < max_x && (column == min_x || column == max_x) {
 		let other_end = if column == min_x { max_x } else { min_x };
 		let other_end_half = graph
 			.column_width
