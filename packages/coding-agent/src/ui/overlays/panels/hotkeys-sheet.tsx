@@ -1,10 +1,5 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
-/**
- * `/hotkeys` under a native terminal: one `section` per shortcut group, each a
- * two-column table whose key cells carry `key` spans holding the key id
- * (`ctrl+r`; Tern draws them as keycaps), then Close. Esc or Close dismisses
- * it. A terminal drawing rows gets the markdown report instead.
- */
+/** `/hotkeys` under a native terminal: per shortcut group a key/action table (keys as `key` spans), then Close. */
 import type { JSXNode } from "@oh-my-pi/pi-tui";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import type { KeybindingsManager } from "../../../config/keybindings/keybindings";
@@ -14,39 +9,37 @@ import { ActionButton } from "./common";
 
 /** A shortcut cell as spans: each key alternative a `key` span, typed tokens as code, prose dim. */
 function keySpans(parts: readonly HotkeyPart[]): TspSpan[] {
-	const spans: TspSpan[] = [];
-	for (const part of parts) {
-		if ("text" in part) spans.push({ t: part.text, s: "dim" });
-		else if ("token" in part) spans.push({ t: part.token, s: "code" });
-		else if (part.keys.length === 0) spans.push({ t: "Disabled", s: "dim" });
-		else {
-			for (const [index, id] of part.keys.entries()) {
-				if (index > 0) spans.push({ t: " ", s: "dim" });
-				spans.push({ t: id, s: "key" });
-			}
-		}
-	}
-	return spans;
+	return parts.flatMap((part): TspSpan[] => {
+		if ("text" in part) return [{ t: part.text, s: "dim" }];
+		if ("token" in part) return [{ t: part.token, s: "code" }];
+		if (part.keys.length === 0) return [{ t: "Disabled", s: "dim" }];
+		return part.keys.flatMap((id, index): TspSpan[] =>
+			index > 0
+				? [
+						{ t: " ", s: "dim" },
+						{ t: id, s: "key" },
+					]
+				: [{ t: id, s: "key" }],
+		);
+	});
 }
 
 /** An action description as spans: backtick runs are code, the rest plain. */
 function actionSpans(action: string): TspSpan[] {
-	const spans: TspSpan[] = [];
-	for (const piece of action.split(/(`[^`]+`)/)) {
-		if (piece === "") continue;
-		spans.push(piece.startsWith("`") && piece.endsWith("`") ? { t: piece.slice(1, -1), s: "code" } : { t: piece });
-	}
-	return spans;
+	return action
+		.split(/(`[^`]+`)/)
+		.filter(piece => piece !== "")
+		.map((piece): TspSpan =>
+			piece.startsWith("`") && piece.endsWith("`") ? { t: piece.slice(1, -1), s: "code" } : { t: piece },
+		);
 }
 
-/** Props of {@link HotkeysSheet}. */
 export interface HotkeysSheetProps {
 	/** The effective bindings the reference lists. */
 	readonly keybindings: KeybindingsManager;
 	onClose(): void;
 }
 
-/** The body of the "Keyboard shortcuts" sheet (see the module docs). */
 export function HotkeysSheet(props: HotkeysSheetProps): JSXNode {
 	return (
 		<col

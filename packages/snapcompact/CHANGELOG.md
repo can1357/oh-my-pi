@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Nerd Font icons in terminal output and session titles no longer force snapcompact to fall back to text compaction ([#20999](https://github.com/can1357/oh-my-pi/issues/20999)).
+- Fixed snapcompact refusing a whole transcript when no single installed font covers every character, which made mixed CJK transcripts with a few Arabic, Hebrew, icon or symbol glyphs fall back to another compaction method. Characters the chosen font lacks now print as `?` (rarest first) while at most 5% of the graphic characters need it ([#21004](https://github.com/can1357/oh-my-pi/pull/21004) by [@Shizuku-Yume](https://github.com/Shizuku-Yume))
+
 ## [19.3.0] - 2026-11-28
 
 ### Breaking Changes

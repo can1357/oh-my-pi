@@ -1,32 +1,31 @@
 /**
- * Unified mention source for local subagents ({@link AgentRegistry}) and
- * foreign peer instances/subagents ({@link agentMesh}).
+ * Peers mention source: the live omp instances of the mesh, one row each
+ * ({@link agentMesh}), never their subagents or this session's own — a peer
+ * session is what a teammate can be addressed at.
  *
- * 100% synchronous Tier 0. Deduplicates strictly by target URL, leads foreign
- * subagent rows with their own `sub.id` (never truncating clones of a long
- * peer session title), and hides parked/aborted agents in unlocked `@` queries.
- * Unlocked `@` lists peers of this project only; `@p2p:` adds every
- * other project's, tagged with their folder name.
+ * 100% synchronous Tier 0. Unlocked `@` lists peers of this project only;
+ * `@chat:` adds every other project's, tagged with their folder name.
  */
 import * as path from "node:path";
 import type { TspTone } from "@oh-my-pi/pi-wire";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { agentMesh } from "../../../irc/mesh";
-import type { MeshPeer, MeshSubagent } from "../../../irc/mesh-protocol";
-import { AgentRegistry, type AgentRef, type AgentStatus, MAIN_AGENT_ID } from "../../../registry/agent-registry";
+import type { MeshPeer } from "../../../irc/mesh-protocol";
+import type { AgentStatus } from "../../../registry/agent-registry";
 import { FuzzyQuery, FuzzyText } from "../../../utils/fuzzy";
 import {
 	MATCH_TIER,
 	type MatchTier,
 	type MentionItem,
 	type MentionQuery,
-	type MentionSource,
+	type MentionPart,
 	type MentionSourceResult,
+	rankedSourceResult,
 } from "../types";
 
-const MAX_AGENT_ITEMS = 25;
+const MAX_PEER_ITEMS = 25;
 
-/** The part of the mesh link (`AgentMesh`) the agents source reads. */
+/** The part of the mesh link (`AgentMesh`) the peers source reads. */
 export interface MentionMesh {
 	/** Canonical project directory of this instance. */
 	readonly project: string | undefined;
@@ -34,9 +33,7 @@ export interface MentionMesh {
 	peers(options?: { allProjects?: boolean }): readonly MeshPeer[];
 }
 
-export interface AgentsMentionHost {
-	/** Local agent registry; defaults to `AgentRegistry.global()`. */
-	readonly registry?: () => { list(): AgentRef[] };
+export interface PeersMentionHost {
 	/** Foreign mesh peers; defaults to `agentMesh()`. */
 	readonly mesh?: () => MentionMesh | undefined;
 }
@@ -71,24 +68,16 @@ function isLiveStatus(status: AgentStatus | "unknown"): boolean {
 	return status === "running" || status === "idle";
 }
 
-function shortModelLabel(resolvedModel: string | undefined): string {
-	if (!resolvedModel) return "";
-	const slash = resolvedModel.lastIndexOf("/");
-	return slash >= 0 ? resolvedModel.slice(slash + 1) : resolvedModel;
-}
-
 function compactTitle(raw: string | undefined, fallback: string): string {
 	const cleaned = (raw ?? "").replace(/\s+/g, " ").trim();
 	return cleaned || fallback;
 }
 
 interface CandidateRow {
-	readonly url: string;
 	readonly item: MentionItem;
-	/** 0 local agent, 1 peer in this project, 2 peer in another project. */
+	/** 0 peer in this project, 1 peer in another project. */
 	readonly distance: number;
 	readonly statusRank: number;
-	readonly recency: number;
 	readonly score: number;
 }
 
@@ -122,48 +111,19 @@ function scoreMatch(
 	return null;
 }
 
-function buildLocalAgentItem(ref: AgentRef, tier: MatchTier): MentionItem {
-	const url = `agent://${ref.id}`;
-	const title = compactTitle(ref.displayName, ref.id);
-	const tone = statusTone(ref.status);
-	const detail = ref.activity || (ref.id !== title ? ref.id : "");
-	const right = shortModelLabel(ref.history?.resolvedModel) || ref.history?.agent || "";
-	return {
-		category: "agents",
-		tier,
-		value: url,
-		insertText: url,
-		appendSpace: true,
-		label: title,
-		description: detail || ref.status,
-		nativeDetail: detail || ref.status,
-		state: ref.status,
-		icon: currentTheme().symbols.symbol("mention.agent"),
-		iconName: "agent",
-		pickerItem: {
-			id: `agent:${url}`,
-			label: title,
-			...(detail ? { detail } : {}),
-			dot: tone,
-			badges: [{ text: ref.status, tone }],
-			...(right ? { facts: { right } } : {}),
-		},
-	};
-}
-
 /** `pid <n>`, led by the peer's folder name when `folder` is set (another project). */
 function peerPlace(peer: MeshPeer, folder: string | undefined): string {
 	return folder ? `${folder} · pid ${peer.pid}` : `pid ${peer.pid}`;
 }
 
-function buildForeignMainItem(peer: MeshPeer, folder: string | undefined, tier: MatchTier): MentionItem {
+function buildPeerItem(peer: MeshPeer, folder: string | undefined, tier: MatchTier): MentionItem {
 	const url = `agent://${peer.pid}`;
 	const title = compactTitle(peer.title, `pid ${peer.pid}`);
 	const tone = statusTone(peer.status);
 	const pidFact = peerPlace(peer, folder);
 	const detail = peer.status === "unknown" ? pidFact : `${peer.status} · ${pidFact}`;
 	return {
-		category: "agents",
+		category: "chat",
 		tier,
 		value: url,
 		insertText: url,
@@ -185,177 +145,47 @@ function buildForeignMainItem(peer: MeshPeer, folder: string | undefined, tier: 
 	};
 }
 
-function buildForeignSubagentItem(
-	peer: MeshPeer,
-	sub: MeshSubagent,
-	folder: string | undefined,
-	tier: MatchTier,
-): MentionItem {
-	const url = `agent://${peer.pid}/${sub.id}`;
-	const peerName = compactTitle(peer.title, `pid ${peer.pid}`);
-	const tone = statusTone(sub.status);
-	const pidFact = peerPlace(peer, folder);
-	// Lead with `sub.id` so sibling subagents under one peer never truncate to identical clones.
-	return {
-		category: "agents",
-		tier,
-		value: url,
-		insertText: url,
-		appendSpace: true,
-		label: sub.id,
-		description: `${peerName} · ${sub.status}`,
-		nativeDetail: peerName,
-		state: pidFact,
-		icon: currentTheme().symbols.symbol("mention.peer"),
-		iconName: "users",
-		pickerItem: {
-			id: `agent:${url}`,
-			label: sub.id,
-			detail: peerName,
-			dot: tone,
-			badges: [{ text: "peer", tone: "accent" }],
-			facts: { right: pidFact },
-		},
-	};
-}
+/** Live peer matches for Chat, excluding subagents. */
+export class PeerMentions implements MentionPart {
+	readonly #host: PeersMentionHost;
 
-/** Local and foreign mesh subagents mention source. */
-export class AgentsMentionSource implements MentionSource {
-	readonly id = "agents" as const;
-	readonly label = "Agents";
-
-	readonly #host: AgentsMentionHost;
-
-	constructor(host: AgentsMentionHost = {}) {
+	constructor(host: PeersMentionHost = {}) {
 		this.#host = host;
 	}
 
 	querySync(q: MentionQuery): MentionSourceResult {
-		const explicit = q.syntaxLock === "agents";
-		const localRefs = (this.#host.registry?.() ?? AgentRegistry.global())
-			.list()
-			.filter(ref => ref.kind !== "advisor" && ref.id !== MAIN_AGENT_ID && (explicit || isLiveStatus(ref.status)));
+		const explicit = q.syntaxLock === "chat";
 		const mesh = this.#host.mesh ? this.#host.mesh() : agentMesh();
 		const peers = mesh?.peers({ allProjects: explicit }) ?? [];
-		const livePeers = explicit
-			? peers
-			: peers.filter(peer => isLiveStatus(peer.status) || peer.agents.some(sub => isLiveStatus(sub.status)));
+		const livePeers = explicit ? peers : peers.filter(peer => isLiveStatus(peer.status));
 
-		const hasAny = localRefs.length > 0 || livePeers.length > 0;
-		if (!hasAny) {
-			return { category: "agents", items: [], bestTier: MATCH_TIER.None, total: 0, available: false };
+		if (livePeers.length === 0) {
+			return { category: "chat", items: [], bestTier: MATCH_TIER.None, total: 0, available: false };
 		}
 
 		const trimmed = q.query.trim();
 		const fuzzyQuery = trimmed ? new FuzzyQuery(trimmed) : undefined;
 		const rows: CandidateRow[] = [];
-		const seenUrls = new Set<string>();
-
-		const pushUnique = (row: CandidateRow) => {
-			if (seenUrls.has(row.url)) return;
-			seenUrls.add(row.url);
-			rows.push(row);
-		};
-
-		for (const ref of localRefs) {
-			const primary = ref.displayName && ref.displayName !== ref.id ? `${ref.id} ${ref.displayName}` : ref.id;
-			const secondary = [ref.activity ?? "", ref.history?.agent ?? "", ref.status].filter(Boolean).join(" ");
-			const matched = scoreMatch(trimmed, fuzzyQuery, primary, secondary, explicit);
-			if (!matched) continue;
-			pushUnique({
-				url: `agent://${ref.id}`,
-				item: buildLocalAgentItem(ref, matched.tier),
-				distance: 0,
-				statusRank: statusOrder(ref.status),
-				recency: ref.lastActivity,
-				score: matched.score,
-			});
-		}
 
 		for (const peer of livePeers) {
-			const peerTitle = compactTitle(peer.title, `pid ${peer.pid}`);
+			const title = compactTitle(peer.title, `pid ${peer.pid}`);
 			const folder = peer.project === mesh?.project ? undefined : path.basename(peer.project);
-			const distance = folder ? 2 : 1;
 			const where = `peer ${peer.pid}${folder ? ` ${folder}` : ""}`;
-			if (explicit || isLiveStatus(peer.status)) {
-				const mainHit = scoreMatch(trimmed, fuzzyQuery, peerTitle, `${where} ${peer.status}`, explicit);
-				if (mainHit) {
-					pushUnique({
-						url: `agent://${peer.pid}`,
-						item: buildForeignMainItem(peer, folder, mainHit.tier),
-						distance,
-						statusRank: statusOrder(peer.status),
-						recency: 0,
-						score: mainHit.score,
-					});
-				}
-			}
-
-			for (const sub of peer.agents) {
-				if (sub.id === MAIN_AGENT_ID) continue;
-				if (!explicit && !isLiveStatus(sub.status)) continue;
-				const subHit = scoreMatch(trimmed, fuzzyQuery, sub.id, `${peerTitle} ${where} ${sub.status}`, explicit);
-				if (!subHit) continue;
-				pushUnique({
-					url: `agent://${peer.pid}/${sub.id}`,
-					item: buildForeignSubagentItem(peer, sub, folder, subHit.tier),
-					distance,
-					statusRank: statusOrder(sub.status),
-					recency: 0,
-					score: subHit.score,
-				});
-			}
-		}
-
-		// Broadcast `agent://all` only when explicitly scoped to Agents or when typing `all`.
-		if (explicit || trimmed.toLowerCase() === "all") {
-			const allHit = scoreMatch(trimmed, fuzzyQuery, "all", "broadcast every agent", explicit);
-			if (allHit) {
-				const icon = currentTheme().symbols.symbol("mention.agent");
-				pushUnique({
-					url: "agent://all",
-					item: {
-						category: "agents",
-						tier: trimmed ? allHit.tier : MATCH_TIER.Weak,
-						value: "agent://all",
-						insertText: "agent://all",
-						appendSpace: true,
-						label: "all",
-						description: "Broadcast to all local agents",
-						icon,
-						iconName: "users",
-						pickerItem: {
-							id: "agent:agent://all",
-							label: "all",
-							detail: "Broadcast to all local agents",
-							icon: "users",
-						},
-					},
-					distance: 0,
-					statusRank: 5,
-					recency: 0,
-					score: allHit.score + 50,
-				});
-			}
+			const hit = scoreMatch(trimmed, fuzzyQuery, title, `${where} ${peer.status}`, explicit);
+			if (!hit) continue;
+			rows.push({
+				item: buildPeerItem(peer, folder, hit.tier),
+				distance: folder ? 1 : 0,
+				statusRank: statusOrder(peer.status),
+				score: hit.score,
+			});
 		}
 
 		rows.sort(
 			(a, b) =>
-				a.item.tier - b.item.tier ||
-				a.distance - b.distance ||
-				a.statusRank - b.statusRank ||
-				a.score - b.score ||
-				b.recency - a.recency,
+				a.item.tier - b.item.tier || a.distance - b.distance || a.statusRank - b.statusRank || a.score - b.score,
 		);
 
-		const items = rows.slice(0, MAX_AGENT_ITEMS).map(row => row.item);
-		const bestTier = items.reduce<MatchTier>((best, item) => (item.tier < best ? item.tier : best), MATCH_TIER.None);
-		return {
-			category: "agents",
-			items,
-			bestTier,
-			total: rows.length,
-			available: true,
-		};
+		return rankedSourceResult("chat", rows, MAX_PEER_ITEMS, { available: true });
 	}
 }

@@ -35,6 +35,7 @@ export {
 	type AssistantTextRenderContext,
 	type AssistantTextRenderer,
 	type TranscriptBlock,
+	type TranscriptEvent,
 	type TranscriptPresentation,
 	type TranscriptPresenter,
 } from "./render-types";
@@ -93,7 +94,6 @@ export type {
 	ComposerShape,
 } from "../../ui/styles/composer/shapes";
 import type { ModelRegistry, ProviderConfigInput } from "../../config/model-registry";
-import type { EditToolDetails } from "../../tools/details/edit";
 import type { PythonResult } from "../../eval/py/executor";
 import type { BashResult } from "../../exec/bash-executor";
 import type { LiveTranscript } from "../../live/controller";
@@ -108,12 +108,8 @@ import type { CompactMode } from "../../session/compact-modes";
 import type { CustomMessagePayload } from "../../session/messages";
 import type { ReadonlySessionManager, SessionManager } from "../../session/session-manager";
 import type { BashToolInput, GlobToolInput, GrepToolInput, ReadToolInput, WriteToolInput } from "../../tools";
-import type { GlobToolDetails } from "../../tools/details/glob";
-import type { GrepToolDetails } from "../../tools/details/grep";
-import type { ReadToolDetails } from "../../tools/details/read";
 import type { TodoOperation, TodoPhase } from "../../tools/details/todo";
 import type { ApprovalMode } from "../../tools/approval";
-import type { BashToolDetails } from "../../tools/details/bash";
 import type { FileDeleteFallbackHandler, FileWriteFallbackHandler } from "../../tools/file-write-fallback";
 import type { EventBus } from "../../utils/event-bus";
 import type {
@@ -153,11 +149,14 @@ import type {
 	SessionTreeEvent,
 	TodoReminderEvent,
 	ToolCallEventResult,
+	ToolEventIdentity,
+	ToolResultEvent,
 	ToolResultEventResult,
 	TtsrTriggeredEvent,
 	TurnEndEvent,
 	TurnStartEvent,
 } from "../shared-events";
+import type { SessionControlContext } from "../session-handler-types";
 import type { SlashCommandInfo } from "../slash-commands";
 import type { TerminalLaunchRequest, TerminalLaunchResult } from "../../subprocess/terminal-launch";
 
@@ -805,7 +804,7 @@ export interface ExtensionLiveStartOptions {
 	/** Realtime voice; defaults to the `live.voice` setting. */
 	voice?: string;
 	/**
-	 * Handlebars template replacing the bundled live instructions, rendered with
+	 * Template replacing the bundled live instructions, rendered with
 	 * `{ username, firstName }` like the bundled prompt.
 	 */
 	instructions?: string;
@@ -1002,28 +1001,12 @@ export interface ExtensionContext {
  * Extended context for command handlers.
  * Includes session control methods only safe in user-initiated commands.
  */
-// fallow-ignore-next-line code-duplication
-// Parallel to HookCommandContext: same method names, different invariants —
-// extension commands additionally permit `switchSession` and `reload`,
-// which hooks must not call to avoid deadlocking the agent loop.
-export interface ExtensionCommandContext extends ExtensionContext {
+// Beyond HookCommandContext, extension commands additionally permit
+// `switchSession` and `reload`, which hooks must not call to avoid
+// deadlocking the agent loop.
+export interface ExtensionCommandContext extends ExtensionContext, SessionControlContext {
 	/** Get current context usage for the active model. */
 	getContextUsage(): ContextUsage | undefined;
-
-	/** Wait for the agent to finish streaming */
-	waitForIdle(): Promise<void>;
-
-	/** Start a new session, optionally with initialization. */
-	newSession(options?: {
-		parentSession?: string;
-		setup?: (sessionManager: SessionManager) => Promise<void>;
-	}): Promise<{ cancelled: boolean }>;
-
-	/** Branch from a specific entry, creating a new session file. */
-	branch(entryId: string): Promise<{ cancelled: boolean }>;
-
-	/** Navigate to a different point in the session tree. */
-	navigateTree(targetId: string, options?: { summarize?: boolean }): Promise<{ cancelled: boolean }>;
 
 	/** Switch to a different session file. */
 	switchSession(sessionPath: string): Promise<{ cancelled: boolean }>;
@@ -1621,12 +1604,6 @@ export interface AgentViewChangedEvent {
 	sessionId: string;
 }
 
-interface ToolEventIdentity {
-	toolCallId: string;
-	/** ID of the eval or kernel-defined tool invocation that dispatched this call. Absent for direct calls. */
-	parentToolCallId?: string;
-}
-
 interface ToolCallEventBase extends ToolEventIdentity {
 	type: "tool_call";
 }
@@ -1676,57 +1653,16 @@ export type ToolCallEvent =
 	| GlobToolCallEvent
 	| CustomToolCallEvent;
 
-interface ToolResultEventBase extends ToolEventIdentity {
-	type: "tool_result";
-	input: Record<string, unknown>;
-	content: (TextContent | ImageContent)[];
-	isError: boolean;
-}
-
-export interface BashToolResultEvent extends ToolResultEventBase {
-	toolName: "bash";
-	details: BashToolDetails | undefined;
-}
-
-export interface ReadToolResultEvent extends ToolResultEventBase {
-	toolName: "read";
-	details: ReadToolDetails | undefined;
-}
-
-export interface EditToolResultEvent extends ToolResultEventBase {
-	toolName: "edit";
-	details: EditToolDetails | undefined;
-}
-
-export interface WriteToolResultEvent extends ToolResultEventBase {
-	toolName: "write";
-	details: undefined;
-}
-
-export interface GrepToolResultEvent extends ToolResultEventBase {
-	toolName: "grep";
-	details: GrepToolDetails | undefined;
-}
-
-export interface GlobToolResultEvent extends ToolResultEventBase {
-	toolName: "glob";
-	details: GlobToolDetails | undefined;
-}
-
-export interface CustomToolResultEvent extends ToolResultEventBase {
-	toolName: string;
-	details: unknown;
-}
-
-/** Fired after a tool executes. Can modify result. */
-export type ToolResultEvent =
-	| BashToolResultEvent
-	| ReadToolResultEvent
-	| EditToolResultEvent
-	| WriteToolResultEvent
-	| GrepToolResultEvent
-	| GlobToolResultEvent
-	| CustomToolResultEvent;
+export type {
+	BashToolResultEvent,
+	CustomToolResultEvent,
+	EditToolResultEvent,
+	GlobToolResultEvent,
+	GrepToolResultEvent,
+	ReadToolResultEvent,
+	ToolResultEvent,
+	WriteToolResultEvent,
+} from "../shared-events";
 
 /**
  * Type guard for narrowing ToolCallEvent by tool name.

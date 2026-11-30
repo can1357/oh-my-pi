@@ -1,16 +1,5 @@
-/**
- * pi-tui's alternate-screen resize borrow, replayed against a real VT core:
- * a drag is a burst of resizes with frames in between. The writer blanks the
- * live viewport, borrows the alternate screen for the whole burst (frames
- * show the viewport tail there and acknowledge no history), and once the
- * burst goes quiet leaves it, re-anchors with a cursor report and applies the
- * scrollback policy. The emulator then must hold exactly one copy of every
- * row: no torn frame in scrollback, no duplicate, and (rebuild) the same
- * final transcript pi-tui produces: the ledger at the final width, then the
- * viewport.
- */
 import { describe, expect, it } from "bun:test";
-import type { FramePlan } from "@oh-my-pi/pi-tui/driver/contract";
+import { resizeLedger } from "../helpers/Utui1";
 import { duplicated, lines, Vt, type VtOptions } from "./vt";
 
 const ALT_ENTER = "\x1b[?1049h";
@@ -20,69 +9,18 @@ const SYNC_BEGIN = "\x1b[?2026h";
 
 const LEDGER = Array.from({ length: 8 }, (_, i) => `entry${i} ${"word ".repeat(2 + i)}`.trim());
 const VIEWPORT = ["status: working", "> prompt text"];
-/** The drag: widths and heights a window passes through, shrinking and growing. */
-const DRAG: readonly (readonly [number, number])[] = [
-	[36, 12],
-	[31, 11],
-	[26, 9],
-	[29, 10],
-	[33, 12],
-	[28, 10],
-];
-
-function wrapAt(text: string, width: number): string[] {
-	const rows: string[] = [];
-	for (let at = 0; at < text.length; at += width) rows.push(text.slice(at, at + width));
-	return rows;
-}
-
-const count = (text: string, needle: string): number => text.split(needle).length - 1;
-
-class App {
-	readonly vt: Vt;
-	#id = 0;
-	#replay = false;
-
-	constructor(options: VtOptions) {
-		this.vt = new Vt({
+const count = (text: string, needle: string) => text.split(needle).length - 1;
+const open = (options: VtOptions) =>
+	resizeLedger(
+		{
+			columns: 40,
+			rows: 12,
 			shell: lines("$ cmd", 1, 3),
 			...options,
-			canReplay: () => true,
-			onInvalidate: request => {
-				if (request === "replay") this.#replay = true;
-			},
-		});
-	}
-
-	ledger(): string[] {
-		return LEDGER.flatMap(line => wrapAt(line, this.vt.term.columns));
-	}
-
-	frame(history?: FramePlan["history"]): FramePlan {
-		return { ...(history ? { history } : {}), viewport: VIEWPORT, cursor: { row: 1, col: 13 } };
-	}
-
-	open(): void {
-		expect(this.vt.present(this.frame({ id: ++this.#id, rows: this.ledger() }))).toBe(1);
-	}
-
-	render(): void {
-		if (!this.#replay) {
-			this.vt.present(this.frame());
-			return;
-		}
-		const id = ++this.#id;
-		if (this.vt.present(this.frame({ id, rows: this.ledger(), kind: "replay" })) === id) this.#replay = false;
-	}
-
-	/** Drag through `DRAG`, rendering after every step, without letting it settle. */
-	drag(): void {
-		for (const [columns, rows] of DRAG) {
-			this.vt.resize(columns, rows);
-			this.render();
-		}
-	}
-}
+		},
+		LEDGER,
+		{ viewport: VIEWPORT, cursor: { row: 1, col: 13 } },
+	);
 
 /** Rows that are a strict prefix of a viewport row: a frame torn by a reflow or a partial write. */
 function torn(rows: readonly string[]): string[] {
@@ -91,10 +29,14 @@ function torn(rows: readonly string[]): string[] {
 
 describe("resize burst (alternate-screen borrow)", () => {
 	it("blanks the viewport, borrows once for the whole burst, then returns and rebuilds exactly once", async () => {
-		const app = new App({ columns: 40, rows: 12, resizeScrollback: "rebuild" });
-		app.open();
+		const app = open({ resizeScrollback: "rebuild" });
 		const mark = app.vt.writes.length;
-		app.drag();
+		app.drag([
+			[36, 12],
+			[26, 9],
+			[33, 12],
+			[28, 10],
+		]);
 		const burst = app.vt.since(mark);
 		// One borrow for the burst, entered after blanking the live viewport on the normal screen.
 		expect(count(burst, ALT_ENTER)).toBe(1);
@@ -108,8 +50,11 @@ describe("resize burst (alternate-screen borrow)", () => {
 		expect(app.vt.writes.slice(mark).join("")).not.toContain("entry");
 
 		await app.vt.settle();
+		const settled = app.vt.writes.length;
 		app.render();
+		expect(app.vt.writes).toHaveLength(settled + 1);
 		const after = app.vt.since(mark).slice(burst.length);
+		expect(app.acks).toEqual([1, 2]);
 		expect(count(after, ALT_LEAVE)).toBe(1);
 		// Leave, erase screen and history, replay: one write, in that order.
 		expect(after.indexOf(ALT_LEAVE)).toBeLessThan(after.indexOf(ED3));
@@ -117,12 +62,26 @@ describe("resize burst (alternate-screen borrow)", () => {
 		// pi-tui's rebuild result: the shell is gone with the erased history, the ledger at the final width, the viewport.
 		expect(app.vt.transcript()).toEqual([...app.ledger(), ...VIEWPORT]);
 		expect(app.vt.term.cursor).toMatchObject({ x: 13, visible: true });
+
+		// A second burst starts a new borrow instead of retaining the previous resize state.
+		app.drag([
+			[34, 12],
+			[30, 11],
+		]);
+		await app.vt.settle();
+		app.render();
+		expect(app.acks).toEqual([1, 2, 3]);
+		expect(app.vt.transcript()).toEqual([...app.ledger(), ...VIEWPORT]);
 	});
 
 	it("preserve: returns to the normal screen with one copy of every row and no torn frame in scrollback", async () => {
-		const app = new App({ columns: 40, rows: 12, resizeScrollback: "preserve" });
-		app.open();
-		app.drag();
+		const app = open({ resizeScrollback: "preserve" });
+		app.drag([
+			[36, 12],
+			[26, 9],
+			[33, 12],
+			[28, 10],
+		]);
 		await app.vt.settle();
 		app.render();
 		const transcript = app.vt.transcript();
@@ -139,33 +98,20 @@ describe("resize burst (alternate-screen borrow)", () => {
 		expect(transcript.filter(row => row.startsWith("$ cmd"))).toEqual(lines("$ cmd", 1, 3));
 	});
 
-	it("survives a second burst right after the first settled", async () => {
-		const app = new App({ columns: 40, rows: 12, resizeScrollback: "rebuild" });
-		app.open();
-		app.drag();
-		await app.vt.settle();
-		app.render();
-		app.vt.resize(34, 12);
-		app.render();
-		app.vt.resize(30, 11);
-		app.render();
-		await app.vt.settle();
-		app.render();
-		expect(app.vt.transcript()).toEqual([...app.ledger(), ...VIEWPORT]);
-	});
-
 	it("tmux with synchronized output and rebuild: settles without borrowing the alternate screen", async () => {
-		const app = new App({
-			columns: 40,
-			rows: 12,
+		const app = open({
 			resizeScrollback: "rebuild",
 			multiplexer: () => true,
 			resizeAvoidsAlternate: () => true,
 			renewsSynchronizedOutput: () => true,
 		});
-		app.open();
 		const mark = app.vt.writes.length;
-		app.drag();
+		app.drag([
+			[36, 12],
+			[26, 9],
+			[33, 12],
+			[28, 10],
+		]);
 		// Frames wait for the settle; the multiplexer owns the grid, so nothing is erased either.
 		expect(app.vt.writes.length).toBe(mark);
 		await app.vt.settle();

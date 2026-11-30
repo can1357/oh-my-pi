@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import {
 	type ApiKeyCredential,
-	type AuthCredential,
 	type AuthCredentialStore,
 	AuthStorage,
 	type AuthStorageOptions,
@@ -12,46 +11,13 @@ import type { CredentialRankingStrategy, UsageLimit, UsageProvider, UsageReport 
 import { claudeRankingStrategy } from "@oh-my-pi/pi-ai/usage/claude";
 import { logger } from "@oh-my-pi/pi-utils";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
+import { oauthCredential, seededAuthStore } from "./helpers/uai1";
 
-interface CacheEntry {
-	value: string;
-	expiresAtSec: number;
+function makeStore(rows: StoredAuthCredential[], blocked?: Map<number, number>) {
+	return seededAuthStore(rows, { getCredentialBlock: id => blocked?.get(id) });
 }
-
-function makeStore(rows: StoredAuthCredential[], blocked = new Map<number, number>()): AuthCredentialStore {
-	const cache = new Map<string, CacheEntry>();
-	return {
-		close() {},
-		listAuthCredentials: provider => rows.filter(row => provider === undefined || row.provider === provider),
-		updateAuthCredential() {},
-		async deleteAuthCredential() {
-			return false;
-		},
-		tryDisableAuthCredentialIfMatches: () => false,
-		replaceAuthCredentials: async () => rows,
-		upsertAuthCredential: async () => rows,
-		async deleteAuthCredentials() {},
-		getCredentialBlock: credentialId => blocked.get(credentialId),
-		getCache(key) {
-			const entry = cache.get(key);
-			return entry && entry.expiresAtSec * 1000 > Date.now() ? entry.value : null;
-		},
-		setCache(key, value, expiresAtSec) {
-			cache.set(key, { value, expiresAtSec });
-		},
-		cleanExpiredCache() {},
-	};
-}
-
-function oauthRow(id: number): StoredAuthCredential {
-	const credential: AuthCredential = {
-		type: "oauth",
-		access: `access-${id}`,
-		refresh: `refresh-${id}`,
-		expires: Date.now() + 60 * 60_000,
-		accountId: `account-${id}`,
-	};
-	return { id, provider: "anthropic", credential, disabledCause: null };
+function oauthRow(id: number, provider = "anthropic"): StoredAuthCredential {
+	return { id, provider, credential: oauthCredential(id, { accountId: `account-${id}` }), disabledCause: null };
 }
 
 function apiKeyRow(id: number, source?: ApiKeyCredential["source"]): StoredAuthCredential {
@@ -83,6 +49,8 @@ function report(accountId: string, limits: UsageLimit[]): UsageReport {
 	};
 }
 
+const model = { modelId: "claude", reserveFraction: 0.1 };
+
 const strategy: CredentialRankingStrategy = {
 	findWindowLimits: usage => ({ primary: usage.limits[0], secondary: usage.limits[1] }),
 	scopeLimits: (usage, context) =>
@@ -109,19 +77,27 @@ describe("AuthStorage model usage health", () => {
 		storages.length = 0;
 	});
 
-	async function createStorage(
+	async function openStorage(
+		store: AuthCredentialStore,
+		usage?: UsageProvider,
+		rankingStrategyResolver: AuthStorageOptions["rankingStrategyResolver"] = () => strategy,
+	): Promise<AuthStorage> {
+		const storage = new AuthStorage(store, {
+			usageProviderResolver: provider => (provider === "anthropic" ? usage : undefined),
+			rankingStrategyResolver,
+			configValueResolver: async value => value,
+		});
+		storages.push(storage);
+		await storage.credentials.reload();
+		return storage;
+	}
+
+	function createStorage(
 		rows: StoredAuthCredential[],
 		reports: Record<string, UsageReport | null>,
 		blocked?: Map<number, number>,
 	): Promise<AuthStorage> {
-		const storage = new AuthStorage(makeStore(rows, blocked), {
-			usageProviderResolver: provider => (provider === "anthropic" ? makeUsageProvider(reports) : undefined),
-			rankingStrategyResolver: provider => (provider === "anthropic" ? strategy : undefined),
-			configValueResolver: async value => value,
-		});
-		await storage.credentials.reload();
-		storages.push(storage);
-		return storage;
+		return openStorage(makeStore(rows, blocked), makeUsageProvider(reports));
 	}
 
 	it("prefetches selection usage without pinning, and an aborted warmup does not cancel foreground resolution", async () => {
@@ -137,12 +113,7 @@ describe("AuthStorage model usage health", () => {
 				return report(params.credential.accountId!, [limit("short", 0.2)]);
 			},
 		};
-		const storage = new AuthStorage(makeStore([oauthRow(1), oauthRow(2)]), {
-			usageProviderResolver: provider => (provider === "anthropic" ? usageProvider : undefined),
-			rankingStrategyResolver: provider => (provider === "anthropic" ? strategy : undefined),
-		});
-		await storage.credentials.reload();
-		storages.push(storage);
+		const storage = await openStorage(makeStore([oauthRow(1), oauthRow(2)]), usageProvider);
 		const controller = new AbortController();
 		const warm = storage.keys.prefetchUsage("anthropic", "prefetch-session", { signal: controller.signal });
 		await started.promise;
@@ -161,12 +132,10 @@ describe("AuthStorage model usage health", () => {
 		"does not prefetch usage for a %s selection",
 		async mode => {
 			const fetchUsage = vi.fn(async () => null);
-			const storage = new AuthStorage(makeStore(mode === "single" ? [oauthRow(1)] : [oauthRow(1), oauthRow(2)]), {
-				usageProviderResolver: provider => (provider === "anthropic" ? { id: "anthropic", fetchUsage } : undefined),
-				rankingStrategyResolver: () => (mode === "unranked" ? undefined : strategy),
-			});
-			await storage.credentials.reload();
-			storages.push(storage);
+			const rows = mode === "single" ? [oauthRow(1)] : [oauthRow(1), oauthRow(2)];
+			const storage = await openStorage(makeStore(rows), { id: "anthropic", fetchUsage }, () =>
+				mode === "unranked" ? undefined : strategy,
+			);
 			if (mode === "runtime") storage.keys.setRuntime("anthropic", "override");
 			if (mode === "config") storage.keys.setConfig("anthropic", "override");
 			if (mode === "pinned") storage.sessions.pin("anthropic", "session", 1);
@@ -179,12 +148,8 @@ describe("AuthStorage model usage health", () => {
 
 	it("prefetches a model-gated single account when selection needs plan evidence", async () => {
 		const fetchUsage = vi.fn(async () => report("account-1", [limit("short", 0.2)]));
-		const storage = new AuthStorage(makeStore([oauthRow(1)]), {
-			usageProviderResolver: provider => (provider === "anthropic" ? { id: "anthropic", fetchUsage } : undefined),
-			rankingStrategyResolver: () => ({ ...strategy, planGate: () => () => true }),
-		});
-		await storage.credentials.reload();
-		storages.push(storage);
+		const gated = { ...strategy, planGate: () => () => true };
+		const storage = await openStorage(makeStore([oauthRow(1)]), { id: "anthropic", fetchUsage }, () => gated);
 		await storage.keys.prefetchUsage("anthropic", "session", { modelId: "plan-gated" });
 		expect(fetchUsage).toHaveBeenCalledTimes(1);
 		expect(storage.oauth.accounts("anthropic", "session").some(account => account.active)).toBe(false);
@@ -210,9 +175,10 @@ describe("AuthStorage model usage health", () => {
 		const auth = new AuthStorage(store, options);
 		const model = { modelId: "claude", reserveFraction: 0.1 };
 		try {
-			const { credential } = oauthRow(1);
-			if (credential.type !== "oauth") throw new Error("expected OAuth credential");
-			await auth.credentials.set("anthropic", [{ ...credential, expires: Date.now() - 60_000 }]);
+			await auth.credentials.set(
+				"anthropic",
+				oauthCredential(1, { accountId: "account-1", expires: Date.now() - 60_000 }),
+			);
 			expect(await auth.keys.get("anthropic", "offline", model)).toBeUndefined();
 			expect((await auth.health.model("anthropic", model)).state).toBe("depleted");
 
@@ -243,65 +209,31 @@ describe("AuthStorage model usage health", () => {
 	});
 
 	it("honours every request scope when checking persisted health blocks", async () => {
-		const rows = [oauthRow(1)];
-		const store = makeStore(rows);
-		store.getCredentialBlock = (credentialId, _providerKey, blockScope) =>
-			credentialId === 1 && blockScope === "shared" ? Date.now() + 60_000 : undefined;
-		const storage = new AuthStorage(store, {
-			usageProviderResolver: provider =>
-				provider === "anthropic"
-					? makeUsageProvider({ "account-1": report("account-1", [limit("short", 0.2)]) })
-					: undefined,
-			rankingStrategyResolver: provider => (provider === "anthropic" ? strategy : undefined),
-			configValueResolver: async value => value,
+		const store = seededAuthStore([oauthRow(1)], {
+			getCredentialBlock: (id, _key, scope) => (id === 1 && scope === "shared" ? Date.now() + 60_000 : undefined),
 		});
-		await storage.credentials.reload();
-		storages.push(storage);
+		const storage = await openStorage(
+			store,
+			makeUsageProvider({ "account-1": report("account-1", [limit("short", 0.2)]) }),
+		);
 
-		const health = await storage.health.model("anthropic", {
-			modelId: "claude",
-			reserveFraction: 0.1,
-		});
+		const health = await storage.health.model("anthropic", model);
 		expect(health.state).toBe("depleted");
 		expect(health.accounts[0]?.state).toBe("depleted");
 	});
 
-	it("keeps the model healthy while any OAuth sibling has headroom", async () => {
+	it.each([
+		{ first: 1, second: 0.4, pool: "healthy", accounts: ["depleted", "healthy"] },
+		{ first: 1, second: null, pool: "unknown", accounts: ["depleted", "unknown"] },
+		{ first: 0.95, second: 1, pool: "reserve", accounts: ["reserve", "depleted"] },
+	])("reports $pool for a pool whose account states are $accounts", async ({ first, second, pool, accounts }) => {
 		const storage = await createStorage([oauthRow(1), oauthRow(2)], {
-			"account-1": report("account-1", [limit("short", 1)]),
-			"account-2": report("account-2", [limit("short", 0.4)]),
+			"account-1": report("account-1", [limit("short", first)]),
+			"account-2": second === null ? null : report("account-2", [limit("short", second)]),
 		});
-		const health = await storage.health.model("anthropic", {
-			modelId: "claude",
-			reserveFraction: 0.1,
-		});
-		expect(health.state).toBe("healthy");
-		expect(health.accounts.map(account => account.state)).toEqual(["depleted", "healthy"]);
-	});
-
-	it("does not declare depletion while any pooled sibling is unknown", async () => {
-		const storage = await createStorage([oauthRow(1), oauthRow(2)], {
-			"account-1": report("account-1", [limit("short", 1)]),
-			"account-2": null,
-		});
-		const health = await storage.health.model("anthropic", {
-			modelId: "claude",
-			reserveFraction: 0.1,
-		});
-		expect(health.state).toBe("unknown");
-		expect(health.accounts.map(account => account.state)).toEqual(["depleted", "unknown"]);
-	});
-
-	it("reports reserve only after every sibling is reserve or depleted", async () => {
-		const storage = await createStorage([oauthRow(1), oauthRow(2)], {
-			"account-1": report("account-1", [limit("short", 0.95)]),
-			"account-2": report("account-2", [limit("short", 1)]),
-		});
-		const health = await storage.health.model("anthropic", {
-			modelId: "claude",
-			reserveFraction: 0.1,
-		});
-		expect(health.state).toBe("reserve");
+		const health = await storage.health.model("anthropic", { modelId: "claude", reserveFraction: 0.1 });
+		expect(health.state).toBe(pool);
+		expect(health.accounts.map(account => account.state)).toEqual([...accounts]);
 	});
 
 	it.each([
@@ -312,10 +244,7 @@ describe("AuthStorage model usage health", () => {
 			"account-1": report("account-1", [limit("5-hour", short), limit("7-day", long)]),
 		});
 
-		const health = await storage.health.model("anthropic", {
-			modelId: "claude",
-			reserveFraction: 0.1,
-		});
+		const health = await storage.health.model("anthropic", model);
 
 		expect(health.state).toBe("reserve");
 		expect(health.accounts[0]?.remainingFraction).toBeCloseTo(0.05);
@@ -337,10 +266,7 @@ describe("AuthStorage model usage health", () => {
 		};
 		const storage = await createStorage([oauthRow(1)], { "account-1": usageReport });
 
-		const health = await storage.health.model("anthropic", {
-			modelId: "claude",
-			reserveFraction: 0.1,
-		});
+		const health = await storage.health.model("anthropic", model);
 
 		expect(health.state).toBe("reserve");
 		expect(health.accounts[0]?.remainingFraction).toBeCloseTo(0.05);
@@ -353,10 +279,7 @@ describe("AuthStorage model usage health", () => {
 		staleReport.limits[0].window = { id: "short", label: "short", resetsAt: now - 60_000 };
 		const storage = await createStorage([oauthRow(1)], { "account-1": staleReport });
 
-		const health = await storage.health.model("anthropic", {
-			modelId: "claude",
-			reserveFraction: 0.1,
-		});
+		const health = await storage.health.model("anthropic", model);
 
 		expect(health.state).toBe("unknown");
 		expect(health.accounts[0]?.state).toBe("unknown");
@@ -409,10 +332,7 @@ describe("AuthStorage model usage health", () => {
 			{ "account-1": report("account-1", [limit("short", 0.1)]), "account-2": null },
 			new Map([[1, resetAt]]),
 		);
-		const health = await storage.health.model("anthropic", {
-			modelId: "claude",
-			reserveFraction: 0.1,
-		});
+		const health = await storage.health.model("anthropic", model);
 		expect(health.accounts[0]).toMatchObject({ state: "depleted", resetsAt: resetAt });
 		expect(health.state).toBe("unknown");
 	});
@@ -422,10 +342,7 @@ describe("AuthStorage model usage health", () => {
 			"key-1": report("key-1", [limit("short", 1)]),
 			"key-2": report("key-2", [limit("short", 0.1)]),
 		});
-		const health = await storage.health.model("anthropic", {
-			modelId: "claude",
-			reserveFraction: 0.1,
-		});
+		const health = await storage.health.model("anthropic", model);
 		expect(health.state).toBe("depleted");
 		expect(health.accounts.map(account => account.credentialId)).toEqual([1]);
 	});
@@ -434,10 +351,7 @@ describe("AuthStorage model usage health", () => {
 		const storage = await createStorage([apiKeyRow(1)], {
 			"key-1": report("key-1", [limit("short", 1)]),
 		});
-		const health = await storage.health.model("anthropic", {
-			modelId: "claude",
-			reserveFraction: 0.1,
-		});
+		const health = await storage.health.model("anthropic", model);
 		expect(health).toEqual({ state: "unknown", accounts: [] });
 	});
 
@@ -448,19 +362,13 @@ describe("AuthStorage model usage health", () => {
 			JSON.stringify({ type: "api_key", index: 0, credentialId: 1, lastUsedAtMs: Date.now() }),
 			Math.floor(Date.now() / 1000) + 3600,
 		);
-		const storage = new AuthStorage(store, {
-			usageProviderResolver: provider =>
-				provider === "anthropic"
-					? makeUsageProvider({
-							"key-1": report("key-1", [limit("short", 0.95)]),
-							"key-2": report("key-2", [limit("short", 0.2)]),
-						})
-					: undefined,
-			rankingStrategyResolver: provider => (provider === "anthropic" ? strategy : undefined),
-			configValueResolver: async value => value,
-		});
-		await storage.credentials.reload();
-		storages.push(storage);
+		const storage = await openStorage(
+			store,
+			makeUsageProvider({
+				"key-1": report("key-1", [limit("short", 0.95)]),
+				"key-2": report("key-2", [limit("short", 0.2)]),
+			}),
+		);
 		const health = await storage.health.model("anthropic", {
 			modelId: "claude",
 			sessionId: "session-1",
@@ -480,10 +388,7 @@ describe("AuthStorage model usage health", () => {
 			"key-1": report("key-1", [limit("short", 0.2)]),
 			"key-2": report("key-2", [limit("short", 0.2)]),
 		});
-		await storage.health.model("anthropic", {
-			modelId: "claude",
-			reserveFraction: 0.1,
-		});
+		await storage.health.model("anthropic", model);
 		expect(await storage.keys.get("anthropic", undefined, { modelId: "claude" })).toBe("key-1");
 	});
 
@@ -492,23 +397,16 @@ describe("AuthStorage model usage health", () => {
 			"account-1": report("account-1", [limit("short", 1)]),
 		});
 		storage.keys.setRuntime("anthropic", "override-key");
-		const health = await storage.health.model("anthropic", {
-			modelId: "claude",
-			reserveFraction: 0.1,
-		});
+		const health = await storage.health.model("anthropic", model);
 		expect(health).toEqual({ state: "unknown", accounts: [] });
 	});
 
 	it("cancels the caller without cancelling the shared local usage fetch", async () => {
 		const pending = Promise.withResolvers<UsageReport | null>();
-		const storage = new AuthStorage(makeStore([apiKeyRow(1, "login")]), {
-			usageProviderResolver: provider =>
-				provider === "anthropic" ? { id: "anthropic", fetchUsage: () => pending.promise } : undefined,
-			rankingStrategyResolver: provider => (provider === "anthropic" ? strategy : undefined),
-			configValueResolver: async value => value,
+		const storage = await openStorage(makeStore([apiKeyRow(1, "login")]), {
+			id: "anthropic",
+			fetchUsage: () => pending.promise,
 		});
-		await storage.credentials.reload();
-		storages.push(storage);
 		const controller = new AbortController();
 		const health = storage.health.model("anthropic", {
 			modelId: "claude",
@@ -594,14 +492,7 @@ describe("AuthStorage corrupt persisted block store", () => {
 	});
 
 	it("skips reconcile-after reads after a corrupt Codex block write latches the store", async () => {
-		const credential: AuthCredential = {
-			type: "oauth",
-			access: "access-1",
-			refresh: "refresh-1",
-			expires: Date.now() + 60 * 60_000,
-			accountId: "account-1",
-		};
-		const rows: StoredAuthCredential[] = [{ id: 1, provider: "openai-codex", credential, disabledCause: null }];
+		const rows = [oauthRow(1, "openai-codex")];
 		const healthyReport: UsageReport = {
 			provider: "openai-codex",
 			fetchedAt: Date.now(),
@@ -636,101 +527,44 @@ describe("AuthStorage corrupt persisted block store", () => {
 			credentialId: 1,
 			modelId: "claude",
 		});
-		const health = await storage.health.model("openai-codex", {
-			modelId: "claude",
-			reserveFraction: 0.1,
-		});
+		const health = await storage.health.model("openai-codex", model);
 
 		expect(upsertCalls).toBe(1);
 		expect(reconcileAfterCalls).toBe(0);
 		expect(errorSpy).toHaveBeenCalledTimes(1);
 		expect(health.state).toBe("depleted");
 	});
-	it("latches every broker-facing block operation independently", async () => {
-		const block = {
-			credentialId: 1,
-			providerKey: "anthropic:api_key",
-			blockScope: "",
-			blockedUntilMs: Date.now() + 60_000,
-		};
-		const scenarios: Array<{
-			name: string;
-			install: (store: AuthCredentialStore, recordCall: () => void) => void;
-			invoke: (storage: AuthStorage) => unknown;
-			fallback: unknown;
-			failsWhenLatched: boolean;
-		}> = [
-			{
-				name: "listCredentialBlocks",
-				install: (store, recordCall) => {
-					store.listCredentialBlocks = () => {
-						recordCall();
-						throw sqliteCorruptError();
-					};
-				},
-				invoke: storage => storage.blocks.list([1]),
-				fallback: [],
-				failsWhenLatched: false,
-			},
-			{
-				name: "upsertCredentialBlock",
-				install: (store, recordCall) => {
-					store.upsertCredentialBlock = () => {
-						recordCall();
-						throw sqliteCorruptError();
-					};
-				},
-				invoke: storage => storage.blocks.upsert(block),
-				fallback: undefined,
-				failsWhenLatched: true,
-			},
-			{
-				name: "deleteCredentialBlock",
-				install: (store, recordCall) => {
-					store.deleteCredentialBlock = () => {
-						recordCall();
-						throw sqliteCorruptError();
-					};
-				},
-				invoke: storage => storage.blocks.delete(1, block.providerKey, block.blockScope),
-				fallback: undefined,
-				failsWhenLatched: true,
-			},
-			{
-				name: "deleteCredentialBlocks",
-				install: (store, recordCall) => {
-					store.deleteCredentialBlocks = () => {
-						recordCall();
-						throw sqliteCorruptError();
-					};
-				},
-				invoke: storage => storage.blocks.deleteAll(1),
-				fallback: undefined,
-				failsWhenLatched: true,
-			},
-		];
+	const block = {
+		credentialId: 1,
+		providerKey: "anthropic:api_key",
+		blockScope: "",
+		blockedUntilMs: Date.now() + 60_000,
+	};
+	const brokerOps = [
+		{ method: "listCredentialBlocks", run: (auth: AuthStorage) => auth.blocks.list([1]), throws: false },
+		{ method: "upsertCredentialBlock", run: (auth: AuthStorage) => auth.blocks.upsert(block), throws: true },
+		{
+			method: "deleteCredentialBlock",
+			run: (auth: AuthStorage) => auth.blocks.delete(1, block.providerKey, block.blockScope),
+			throws: true,
+		},
+		{ method: "deleteCredentialBlocks", run: (auth: AuthStorage) => auth.blocks.deleteAll(1), throws: true },
+	] as const;
+
+	it.each(brokerOps)("latches a corrupt $method independently", async ({ method, run, throws }) => {
+		const broken = vi.fn(() => {
+			throw sqliteCorruptError();
+		});
 		const errorSpy = vi.spyOn(logger, "error").mockImplementation(() => {});
-
-		for (const scenario of scenarios) {
-			const store = makeStore([]);
-			let calls = 0;
-			scenario.install(store, () => {
-				calls += 1;
-			});
-			const storage = new AuthStorage(store);
-			await storage.credentials.reload();
-			storages.push(storage);
-
-			if (scenario.failsWhenLatched) {
-				expect(() => scenario.invoke(storage), scenario.name).toThrow("unavailable after SQLite corruption");
-				expect(() => scenario.invoke(storage), scenario.name).toThrow("unavailable after SQLite corruption");
-			} else {
-				expect(scenario.invoke(storage), scenario.name).toEqual(scenario.fallback);
-				expect(scenario.invoke(storage), scenario.name).toEqual(scenario.fallback);
-			}
-			expect(calls, scenario.name).toBe(1);
+		const storage = new AuthStorage(seededAuthStore([], { [method]: broken }));
+		storages.push(storage);
+		await storage.credentials.reload();
+		for (let i = 0; i < 2; i++) {
+			if (throws) expect(() => run(storage)).toThrow("unavailable after SQLite corruption");
+			else expect(run(storage)).toEqual([]);
 		}
-		expect(errorSpy).toHaveBeenCalledTimes(scenarios.length);
+		expect(broken).toHaveBeenCalledTimes(1);
+		expect(errorSpy).toHaveBeenCalledTimes(1);
 	});
 });
 
@@ -798,43 +632,16 @@ describe("AuthStorage Claude tier reserve health", () => {
 		]);
 	}
 
-	it("reports reserve when the mapped Fable tier row is inside the reserve margin", async () => {
-		const storage = await createClaudeStorage({ "account-1": tieredReport(0.96) });
-		const health = await storage.health.model("anthropic", {
-			modelId: "claude-fable-5",
-			reserveFraction: 0.1,
-		});
-		expect(health.state).toBe("reserve");
-		expect(health.accounts[0]?.remainingFraction).toBeCloseTo(0.04);
-	});
-
-	it("keeps a Fable model healthy while its tier row stays outside the reserve margin", async () => {
-		const storage = await createClaudeStorage({ "account-1": tieredReport(0.85) });
-		const health = await storage.health.model("anthropic", {
-			modelId: "claude-fable-5",
-			reserveFraction: 0.1,
-		});
-		expect(health.state).toBe("healthy");
-		expect(health.accounts[0]?.remainingFraction).toBeCloseTo(0.15);
-	});
-
-	it("does not let a Fable-only tier row pull unrelated Opus traffic into reserve", async () => {
-		const storage = await createClaudeStorage({ "account-1": tieredReport(0.96) });
-		const health = await storage.health.model("anthropic", {
-			modelId: "claude-opus-4-8",
-			reserveFraction: 0.1,
-		});
-		expect(health.state).toBe("healthy");
-		expect(health.accounts[0]?.remainingFraction).toBeCloseTo(0.28);
-	});
-
-	it("still depletes a Fable model on a confirmed 100% tier row", async () => {
-		const storage = await createClaudeStorage({ "account-1": tieredReport(1, true) });
-		const health = await storage.health.model("anthropic", {
-			modelId: "claude-fable-5",
-			reserveFraction: 0.1,
-		});
-		expect(health.state).toBe("depleted");
-		expect(health.accounts[0]?.resetsAt).toBeGreaterThan(Date.now());
+	it.each([
+		{ modelId: "claude-fable-5", used: 0.96, state: "reserve", remaining: 0.04 },
+		{ modelId: "claude-fable-5", used: 0.85, state: "healthy", remaining: 0.15 },
+		{ modelId: "claude-opus-4-8", used: 0.96, state: "healthy", remaining: 0.28 },
+		{ modelId: "claude-fable-5", used: 1, state: "depleted", remaining: 0 },
+	])("reports $state for $modelId with Fable headroom used at $used", async ({ modelId, used, state, remaining }) => {
+		const storage = await createClaudeStorage({ "account-1": tieredReport(used, used === 1) });
+		const health = await storage.health.model("anthropic", { modelId, reserveFraction: 0.1 });
+		expect(health.state).toBe(state);
+		if (state === "depleted") expect(health.accounts[0]?.resetsAt).toBeGreaterThan(Date.now());
+		else expect(health.accounts[0]?.remainingFraction).toBeCloseTo(remaining);
 	});
 });

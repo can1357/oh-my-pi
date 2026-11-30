@@ -1,7 +1,4 @@
-/**
- * An extension's todo backend mirrors the main session's todo list: omp commits a change as it
- * always did, then hands the selected backend the whole list.
- */
+/** An extension's todo backend mirrors the main session's todo list: omp commits a change, then hands the backend the whole list. */
 import type { AgentToolContext, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -366,24 +363,17 @@ describe("todo backend", () => {
 		expect(tasksOf(backend)).toEqual([["saved"], ["before", "after"]]);
 	});
 
-	it("a backend the user picks in Settings gets the current list at once", async () => {
-		const backend = tracker();
-		// The settings panel writes to the process's settings, so the session runs on them here.
-		const settings = await Settings.init({ inMemory: true });
-		const { session } = await open([backend.extension], undefined, { settings });
-		session.commitTodoPhases(list("before"));
-		const pick = await openSettings(session, settings);
-		pick(cfgTodoBackend.id, "tracker");
-		await settled(session);
-
-		expect(backend.calls).toEqual([{ phases: list("before"), sessionId: session.sessionManager.getSessionId() }]);
-	});
-
-	it("a backend picked in Settings while a runtime layer keeps another one selected gets nothing", async () => {
+	it.each([
+		["gets the current list at once", undefined],
+		["gets nothing while a runtime layer keeps another one selected", "kept"],
+	])("a backend the user picks in Settings %s", async (_label, runtime) => {
 		const picked = tracker();
 		const kept = tracker("kept");
-		// The panel writes the global layer; the runtime layer above it keeps "kept" in effect.
-		const settings = await Settings.init({ inMemory: true, overrides: { "todo.backend": "kept" } });
+		// The panel writes the process's global layer; a runtime layer above it wins.
+		const settings = await Settings.init({
+			inMemory: true,
+			overrides: runtime ? { "todo.backend": runtime } : undefined,
+		});
 		const { session } = await open([picked.extension, kept.extension], undefined, { settings });
 		session.commitTodoPhases(list("before"));
 		await settled(session);
@@ -391,32 +381,12 @@ describe("todo backend", () => {
 		pick(cfgTodoBackend.id, "tracker");
 		await settled(session);
 
-		expect(picked.calls).toEqual([]);
-		expect(tasksOf(kept)).toEqual([["before"]]);
+		expect([tasksOf(picked), tasksOf(kept)]).toEqual(runtime ? [[], [["before"]]] : [[["before"]], []]);
 	});
 
-	it("a whole-session fork sends the list again under the fork's id", async () => {
+	it.each(["forked", "moved to another file"])("a session %s sends the list again under its new id", async how => {
 		const backend = tracker();
-		const { session } = await open([backend.extension], "tracker", {
-			sessionManager: SessionManager.create(dir.path(), path.join(dir.path(), "sessions")),
-		});
-		session.commitTodoPhases(list("a"));
-		await settled(session);
-		const original = session.sessionManager.getSessionId();
-
-		expect(await session.fork()).toBe(true);
-		await settled(session);
-
-		expect(backend.calls).toEqual([
-			{ phases: list("a"), sessionId: original },
-			{ phases: list("a"), sessionId: session.sessionManager.getSessionId() },
-		]);
-		expect(session.sessionManager.getSessionId()).not.toBe(original);
-	});
-
-	it("a session moved to another file sends the list again under its new id", async () => {
-		const backend = tracker();
-		const manager = SessionManager.create(dir.path(), dir.path());
+		const manager = SessionManager.create(dir.path(), path.join(dir.path(), "sessions"));
 		const { session } = await open([backend.extension], "tracker", { sessionManager: manager });
 		session.commitTodoPhases(list("a"));
 		manager.appendMessage(createAssistantMessage("ok"));
@@ -424,16 +394,19 @@ describe("todo backend", () => {
 		await settled(session);
 		const original = manager.getSessionId();
 
-		// The file no longer reads as this session: the next rewrite leaves it and moves to a sibling under a new id.
-		const file = manager.getSessionFile();
-		if (!file) throw new Error("the session has no file");
-		fs.writeFileSync(file, "not a session\n");
-		await manager.rewriteEntries();
+		if (how === "forked") expect(await session.fork()).toBe(true);
+		else {
+			// The file no longer reads as this session: the next rewrite moves to a sibling under a new id.
+			fs.writeFileSync(manager.getSessionFile()!, "not a session\n");
+			await manager.rewriteEntries();
+		}
 		await settled(session);
 
-		expect(manager.getSessionId()).not.toBe(original);
-		expect(backend.calls.at(-1)).toEqual({ phases: list("a"), sessionId: manager.getSessionId() });
-		expect(backend.calls).toHaveLength(2);
+		expect(session.sessionManager.getSessionId()).not.toBe(original);
+		expect(backend.calls).toEqual([
+			{ phases: list("a"), sessionId: original },
+			{ phases: list("a"), sessionId: session.sessionManager.getSessionId() },
+		]);
 	});
 
 	/** Lets a held backend call finish once dispose has begun closing the backend, which nothing else signals to a test. */
@@ -448,55 +421,34 @@ describe("todo backend", () => {
 		});
 	}
 
-	it("dispose waits for the calls already queued; a list committed during shutdown is not sent", async () => {
-		const backend = tracker();
-		const order: string[] = [];
-		const during: { shutdown?: () => void } = {};
-		const { session } = await open(
-			[
-				backend.extension,
-				pi =>
-					pi.on("session_shutdown", () => {
-						order.push("shutdown");
-						during.shutdown?.();
-					}),
-			],
-			"tracker",
-		);
-		during.shutdown = () => session.commitTodoPhases(list("a", "late"));
-		const gate = Promise.withResolvers<void>();
-		backend.hold = gate.promise.then(() => void order.push("replace"));
-		releaseOnClose(session, gate.resolve);
+	it.each([false, true])(
+		"dispose waits for the calls already queued (switched back to native first: %p); a list committed during shutdown is not sent",
+		async toNative => {
+			const backend = tracker();
+			const order: string[] = [];
+			const during: { shutdown?: () => void } = {};
+			const shutdown: ExtensionFactory = pi =>
+				pi.on("session_shutdown", () => {
+					order.push("shutdown");
+					during.shutdown?.();
+				});
+			const { session } = await open([backend.extension, shutdown], "tracker");
+			during.shutdown = () => session.commitTodoPhases(list("a", "late"));
+			const gate = Promise.withResolvers<void>();
+			backend.hold = gate.promise.then(() => void order.push("replace"));
+			releaseOnClose(session, gate.resolve);
 
-		const inFlight = backend.entered();
-		session.commitTodoPhases(list("a"));
-		await inFlight;
-		await session.dispose();
-		await settled(session);
+			const inFlight = backend.entered();
+			session.commitTodoPhases(list("a"));
+			await inFlight;
+			if (toNative) cfgTodoBackend.override(session.settings, "native");
+			await session.dispose();
+			await settled(session);
 
-		expect(order).toEqual(["replace", "shutdown"]);
-		expect(tasksOf(backend)).toEqual([["a"]]);
-	});
-
-	it("dispose still waits for a call made before the user switched back to native", async () => {
-		const backend = tracker();
-		const order: string[] = [];
-		const { session } = await open(
-			[backend.extension, pi => pi.on("session_shutdown", () => void order.push("shutdown"))],
-			"tracker",
-		);
-		const gate = Promise.withResolvers<void>();
-		backend.hold = gate.promise.then(() => void order.push("replace"));
-		releaseOnClose(session, gate.resolve);
-
-		const inFlight = backend.entered();
-		session.commitTodoPhases(list("a"));
-		await inFlight;
-		cfgTodoBackend.override(session.settings, "native");
-		await session.dispose();
-
-		expect(order).toEqual(["replace", "shutdown"]);
-	});
+			expect(order).toEqual(["replace", "shutdown"]);
+			expect(tasksOf(backend)).toEqual([["a"]]);
+		},
+	);
 
 	it("a backend that never answers holds dispose no longer than the session_shutdown budget, after which omp stops waiting for its call", async () => {
 		const backend = tracker();
@@ -525,8 +477,9 @@ describe("todo backend", () => {
 		expect(left).toBe("no call");
 	});
 
-	it("a label or description that is not text, or is blank once its control sequences are removed, is refused at registration", async () => {
+	it("refuses invalid registrations, and a second registration replaces the extension's first", async () => {
 		const refused: string[] = [];
+		const called: string[] = [];
 		const attempt = (name: string, register: () => void) => {
 			try {
 				register();
@@ -534,17 +487,40 @@ describe("todo backend", () => {
 				refused.push(name);
 			}
 		};
-		const { session } = await open([
-			pi => {
-				attempt("blank label", () => pi.registerTodoBackend({ id: "a", label: "\x1b[0m ", replace() {} }));
-				attempt("blank description", () => pi.registerTodoBackend({ id: "b", description: " ", replace() {} }));
-				// @ts-expect-error a JavaScript extension can pass anything
-				attempt("label not text", () => pi.registerTodoBackend({ id: "c", label: 42, replace() {} }));
-			},
-		]);
+		const { session } = await open(
+			[
+				pi => {
+					attempt("blank label", () => pi.registerTodoBackend({ id: "a", label: "\x1b[0m ", replace() {} }));
+					attempt("blank description", () => pi.registerTodoBackend({ id: "b", description: " ", replace() {} }));
+					// @ts-expect-error a JavaScript extension can pass anything
+					attempt("label not text", () => pi.registerTodoBackend({ id: "c", label: 42, replace() {} }));
+					attempt("native", () => pi.registerTodoBackend({ id: "native", replace() {} }));
+					attempt("two words", () => pi.registerTodoBackend({ id: "two words", replace() {} }));
+					// @ts-expect-error a JavaScript extension can pass anything
+					attempt("no replace", () => pi.registerTodoBackend({ id: "no-replace" }));
+					// @ts-expect-error a JavaScript extension can pass anything
+					attempt("apply", () => pi.registerTodoBackend({ id: "bad-apply", replace() {}, apply: "yes" }));
+					pi.registerTodoBackend({ id: "twice", replace: () => void called.push("first") });
+					pi.registerTodoBackend({ id: "twice", replace: () => void called.push("second") });
+				},
+			],
+			"twice",
+		);
 
-		expect(refused).toEqual(["blank label", "blank description", "label not text"]);
-		expect(session.extensionRunner?.getTodoBackends().size).toBe(0);
+		session.commitTodoPhases(list("a"));
+		await settled(session);
+
+		expect(refused).toEqual([
+			"blank label",
+			"blank description",
+			"label not text",
+			"native",
+			"two words",
+			"no replace",
+			"apply",
+		]);
+		expect([...(session.extensionRunner?.getTodoBackends().keys() ?? [])]).toEqual(["twice"]);
+		expect(called).toEqual(["second"]);
 	});
 
 	it("an id two extensions registered goes to the first; with that one disabled the next takes it over and gets the list, and with neither it is reported as unregistered", async () => {
@@ -632,39 +608,6 @@ describe("todo backend", () => {
 		await settled(session);
 
 		expect(called).toEqual(["first", "second"]);
-	});
-
-	it("native, a malformed id, a missing replace and a non-function apply are refused; a second registration replaces the extension's first", async () => {
-		const refused: string[] = [];
-		const called: string[] = [];
-		const attempt = (name: string, register: () => void) => {
-			try {
-				register();
-			} catch {
-				refused.push(name);
-			}
-		};
-		const { session } = await open(
-			[
-				pi => {
-					attempt("native", () => pi.registerTodoBackend({ id: "native", replace() {} }));
-					attempt("two words", () => pi.registerTodoBackend({ id: "two words", replace() {} }));
-					// @ts-expect-error a JavaScript extension can pass anything
-					attempt("no replace", () => pi.registerTodoBackend({ id: "no-replace" }));
-					// @ts-expect-error a JavaScript extension can pass anything
-					attempt("apply", () => pi.registerTodoBackend({ id: "bad-apply", replace() {}, apply: "yes" }));
-					pi.registerTodoBackend({ id: "twice", replace: () => void called.push("first") });
-					pi.registerTodoBackend({ id: "twice", replace: () => void called.push("second") });
-				},
-			],
-			"twice",
-		);
-
-		session.commitTodoPhases(list("a"));
-		await settled(session);
-
-		expect(refused).toEqual(["native", "two words", "no replace", "apply"]);
-		expect(called).toEqual(["second"]);
 	});
 
 	describe("apply", () => {
@@ -939,29 +882,42 @@ describe("todo backend", () => {
 			expect(backend.calls.at(-1)?.phases).toEqual(session.getTodoPhases());
 		});
 
-		it("a backend switched while apply decides fails the call, saves nothing, and the new backend is neither asked nor sent an empty list", async () => {
-			const first = tracker("first", true);
-			const second = tracker("second", true);
-			second.refusal = "never";
-			const { session } = await open([first.extension, second.extension], "first");
-			const gate = Promise.withResolvers<void>();
-			first.applyHold = gate.promise;
+		it.each([
+			["is switched", "second"],
+			["changes owner", "tracker"],
+		])(
+			"a backend that %s while apply decides fails the call, saves nothing, and the new one is neither asked nor sent an empty list",
+			async (_label, secondId) => {
+				const first = tracker(secondId === "second" ? "first" : "tracker", true);
+				const second = tracker(secondId, true);
+				second.refusal = "never";
+				const { session } = await open(
+					[first.extension, second.extension],
+					secondId === "second" ? "first" : "tracker",
+				);
+				const gate = Promise.withResolvers<void>();
+				first.applyHold = gate.promise;
 
-			const asked = first.entered();
-			const pending = call(session, { op: "init", items: ["a"] });
-			await asked;
-			cfgTodoBackend.override(session.settings, "second");
-			gate.resolve();
-			const result = await pending;
-			// The resend runs once the answer has settled, on microtasks only.
-			await Bun.sleep(0);
-			await settled(session);
+				const asked = first.entered();
+				const pending = call(session, { op: "init", items: ["a"] });
+				await asked;
+				if (secondId === "second") cfgTodoBackend.override(session.settings, "second");
+				else {
+					const holder = session.extensionRunner?.getTodoBackends().get("tracker")?.extension;
+					session.extensionRunner?.setSuspendedExtensions(extension => extension === holder);
+				}
+				gate.resolve();
+				const result = await pending;
+				// The resend runs once the answer has settled, on microtasks only.
+				await Bun.sleep(0);
+				await settled(session);
 
-			expect(result.isError).toBe(true);
-			expect(textOf(result)).toContain("The todo backend changed");
-			expect(contents(session)).toEqual([]);
-			expect([second.asked, second.calls]).toEqual([[], []]);
-		});
+				expect(result.isError).toBe(true);
+				expect(textOf(result)).toContain("The todo backend changed");
+				expect(contents(session)).toEqual([]);
+				expect([second.asked, second.calls]).toEqual([[], []]);
+			},
+		);
 
 		it("a failed call's resend that finds native selected reaches the backend asked once it is selected again, list unchanged or not", async () => {
 			const backend = tracker("tracker", true);
@@ -1000,28 +956,6 @@ describe("todo backend", () => {
 			expect([backend.asked, backend.calls]).toEqual([[], []]);
 		});
 
-		it("an id whose owner changes while apply decides fails the call, saves nothing and asks the new owner nothing", async () => {
-			const first = tracker("tracker", true);
-			const second = tracker("tracker", true);
-			second.refusal = "never";
-			const { session } = await open([first.extension, second.extension], "tracker");
-			const gate = Promise.withResolvers<void>();
-			first.applyHold = gate.promise;
-
-			const asked = first.entered();
-			const pending = call(session, { op: "init", items: ["a"] });
-			await asked;
-			const holder = session.extensionRunner?.getTodoBackends().get("tracker")?.extension;
-			session.extensionRunner?.setSuspendedExtensions(extension => extension === holder);
-			gate.resolve();
-			const result = await pending;
-
-			expect(result.isError).toBe(true);
-			expect(textOf(result)).toContain("The todo backend changed");
-			expect(contents(session)).toEqual([]);
-			expect(second.asked).toEqual([]);
-		});
-
 		it("a session that begins closing while apply decides fails the call and saves nothing", async () => {
 			const backend = tracker("tracker", true);
 			const { session } = await open([backend.extension], "tracker");
@@ -1041,37 +975,42 @@ describe("todo backend", () => {
 			await session.dispose();
 		});
 
+		const todoCall = (id: string, args: { op: string; items?: string[]; task?: string; phase?: string }) =>
+			({ type: "toolCall", id, name: "todo", arguments: args }) as const;
+
+		/** A session on the "veto" backend driven by a mock model answering `responses` in turn. */
+		async function vetoSession(
+			apply: TodoBackendDefinition["apply"],
+			responses: MockResponse[],
+			options: Partial<CreateAgentSessionOptions> = {},
+		) {
+			const opened = await open([pi => pi.registerTodoBackend({ id: "veto", replace() {}, apply })], "veto", {
+				model: getBundledModel("anthropic", "claude-sonnet-4-5"),
+				...options,
+			});
+			opened.session.modelRegistry.authStorage.keys.setRuntime("anthropic", "test-key");
+			opened.session.agent.streamFn = createMockModel({ responses }).stream;
+			const results = () => opened.session.messages.filter(m => m.role === "toolResult");
+			const reminders = () =>
+				opened.session.messages.filter(m => m.role === "custom" && m.customType === "todo-error-reminder");
+			return { ...opened, results, reminders };
+		}
+
 		it("todo calls after bash in one message: apply sees the committed list; a refusal and a throw leave no retry reminder, and only the throw is an extension error", async () => {
 			// The bash executor reads the global settings: keep them in memory, off the user's agent.db.
 			await Settings.init({ inMemory: true, cwd: dir.path() });
 			// Written by the bash call itself as it ends: a real signal that it has finished.
 			const marker = path.join(dir.path(), "bash-done");
 			const asked: Array<{ op: string; bashDone: boolean; previous: TodoPhase[] }> = [];
-			const { session, errors } = await open(
+			const { session, errors, results, reminders } = await vetoSession(
+				async change => {
+					const bashDone = await Bun.file(marker).exists();
+					asked.push({ op: change.op, bashDone, previous: change.previous });
+					if (change.op === "append") throw new TypeError("boom");
+					if (change.op === "drop") return { block: true, reason: "not now" };
+					if (change.op === "done" && !bashDone) return { block: true, reason: "bash still running" };
+				},
 				[
-					pi =>
-						pi.registerTodoBackend({
-							id: "veto",
-							replace() {},
-							async apply(change) {
-								const bashDone = await Bun.file(marker).exists();
-								asked.push({ op: change.op, bashDone, previous: change.previous });
-								if (change.op === "append") throw new TypeError("boom");
-								if (change.op === "drop") return { block: true, reason: "not now" };
-								if (change.op === "done" && !bashDone) return { block: true, reason: "bash still running" };
-							},
-						}),
-				],
-				"veto",
-				{ model: getBundledModel("anthropic", "claude-sonnet-4-5"), toolNames: ["read", "todo", "bash"] },
-			);
-			session.modelRegistry.authStorage.keys.setRuntime("anthropic", "test-key");
-			const todoCall = (
-				id: string,
-				args: { op: string; items?: string[]; task?: string; phase?: string },
-			): NonNullable<MockResponse["content"]>[number] => ({ type: "toolCall", id, name: "todo", arguments: args });
-			session.agent.streamFn = createMockModel({
-				responses: [
 					{ content: [todoCall("i", { op: "init", items: ["x", "y"] })] },
 					{ content: ["ok"] },
 					{
@@ -1090,52 +1029,34 @@ describe("todo backend", () => {
 					},
 					{ content: ["ok"] },
 				],
-			}).stream;
+				{ toolNames: ["read", "todo", "bash"] },
+			);
 
 			await session.prompt("go");
 			await session.prompt("next");
 
-			const dropAsked = asked.find(entry => entry.op === "drop");
 			expect(asked.find(entry => entry.op === "done")?.bashDone).toBe(true);
 			const statuses = Object.fromEntries(session.getTodoPhases()[0].tasks.map(task => [task.content, task.status]));
 			expect(statuses.x).toBe("completed");
 			expect(statuses.y).not.toBe("abandoned");
+			const dropAsked = asked.find(entry => entry.op === "drop");
 			expect(dropAsked?.previous[0].tasks.find(task => task.content === "x")?.status).toBe("completed");
-			const results = session.messages.filter(m => m.role === "toolResult");
-			expect(results.find(m => m.toolCallId === "r")).toMatchObject({
+			expect(results().find(m => m.toolCallId === "r")).toMatchObject({
 				isError: true,
 				details: { uncommitted: "refused" },
 			});
-			expect(results.find(m => m.toolCallId === "t")).toMatchObject({
+			expect(results().find(m => m.toolCallId === "t")).toMatchObject({
 				isError: true,
 				details: { uncommitted: "stale" },
 			});
 			expect(errors).toEqual(["boom"]);
-			expect(session.messages.filter(m => m.role === "custom" && m.customType === "todo-error-reminder")).toEqual(
-				[],
-			);
+			expect(reminders()).toEqual([]);
 		});
 
 		it("a corrected retry the backend refuses clears the payload reminder of the failed call it retries", async () => {
-			const { session } = await open(
+			const { session, results, reminders } = await vetoSession(
+				change => (change.op === "done" ? { block: true, reason: "not now" } : undefined),
 				[
-					pi =>
-						pi.registerTodoBackend({
-							id: "veto",
-							replace() {},
-							apply(change) {
-								if (change.op === "done") return { block: true, reason: "not now" };
-							},
-						}),
-				],
-				"veto",
-				{ model: getBundledModel("anthropic", "claude-sonnet-4-5") },
-			);
-			session.modelRegistry.authStorage.keys.setRuntime("anthropic", "test-key");
-			const todoCall = (id: string, args: { op: string; items?: string[]; task?: string }) =>
-				({ type: "toolCall", id, name: "todo", arguments: args }) as const;
-			session.agent.streamFn = createMockModel({
-				responses: [
 					{ content: [todoCall("i", { op: "init", items: ["x"] })] },
 					{ content: ["ok"] },
 					// A payload error, then its corrected retry, which the backend refuses.
@@ -1148,18 +1069,15 @@ describe("todo backend", () => {
 					{ content: ["ok"] },
 					{ content: ["ok"] },
 				],
-			}).stream;
+			);
 
 			await session.prompt("go");
 			await session.prompt("next");
 			await session.prompt("again");
 
-			const results = session.messages.filter(m => m.role === "toolResult");
-			expect(results.find(m => m.toolCallId === "bad")).toMatchObject({ isError: true });
-			expect(results.find(m => m.toolCallId === "fixed")).toMatchObject({ details: { uncommitted: "refused" } });
-			expect(session.messages.filter(m => m.role === "custom" && m.customType === "todo-error-reminder")).toEqual(
-				[],
-			);
+			expect(results().find(m => m.toolCallId === "bad")).toMatchObject({ isError: true });
+			expect(results().find(m => m.toolCallId === "fixed")).toMatchObject({ details: { uncommitted: "refused" } });
+			expect(reminders()).toEqual([]);
 		});
 
 		it("time spent in a dialog the backend opens does not count against the apply timeout", async () => {

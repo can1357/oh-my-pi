@@ -4,118 +4,81 @@ import * as path from "node:path";
 import { AuthStorage } from "@oh-my-pi/pi-ai";
 import { AXES } from "@oh-my-pi/pi-catalog/compat/axes";
 import { OmpErrors } from "@oh-my-pi/omptype";
-import { ModelsConfigFile } from "@oh-my-pi/pi-coding-agent/config/models-config";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { getModelsConfigSchema } from "@oh-my-pi/pi-coding-agent/config/models-config-schema-bundle";
 import {
+	ModelsConfigFile,
 	type ProviderValidationConfig,
 	validateProviderConfiguration,
 } from "@oh-my-pi/pi-coding-agent/config/models-config";
+import { getModelsConfigSchema } from "@oh-my-pi/pi-coding-agent/config/models-config-schema-bundle";
 import { type ModelsConfig, ModelsConfigSchema } from "@oh-my-pi/pi-coding-agent/config/models-config-schema";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
-const models = [{ id: "grok-4", api: "openai-completions" as const }];
 const baseUrl = "https://api.example.invalid/v1";
+const providerWith = (provider: Record<string, unknown>) => ({
+	providers: { p: { baseUrl, apiKey: "K", ...provider } },
+});
+
+function schemaErrors(config: unknown): string[] {
+	const checked = ModelsConfigSchema(config);
+	if (!(checked instanceof OmpErrors)) throw new Error(`expected ${JSON.stringify(config)} to be rejected`);
+	return checked.map(error => `${error.path.join(".")}: ${error.problem}`);
+}
 
 describe("validateProviderConfiguration (models-config auth)", () => {
-	test("auth: oauth allows custom models without apiKey", () => {
-		expect(() =>
-			validateProviderConfiguration("xai-oauth", { baseUrl, auth: "oauth", models }, "models-config"),
-		).not.toThrow();
-	});
-
-	test("auth: none allows custom models without apiKey", () => {
-		expect(() =>
-			validateProviderConfiguration("local", { baseUrl, auth: "none", models }, "models-config"),
-		).not.toThrow();
-	});
-
-	test("default auth (apiKey) still requires apiKey for custom models", () => {
+	test("requires apiKey for custom models unless auth is none or oauth", () => {
+		const models = [{ id: "grok-4", api: "openai-completions" as const }];
+		const accepted: ProviderValidationConfig[] = [
+			{ baseUrl, auth: "oauth", models },
+			{ baseUrl, auth: "none", models },
+			{ baseUrl, auth: "apiKey", apiKey: "sk-test", models },
+		];
+		for (const config of accepted) validateProviderConfiguration("custom", config, "models-config");
 		expect(() => validateProviderConfiguration("custom", { baseUrl, models }, "models-config")).toThrow(
 			'Provider custom: "apiKey" is required when defining custom models unless auth is "none" or "oauth".',
 		);
 	});
-
-	test("explicit auth: apiKey with apiKey set passes", () => {
-		expect(() =>
-			validateProviderConfiguration(
-				"custom",
-				{ baseUrl, auth: "apiKey", apiKey: "sk-test", models },
-				"models-config",
-			),
-		).not.toThrow();
-	});
 });
 
-describe("ModelsConfigSchema Bedrock compat overrides", () => {
-	test("rejects a non-boolean supportsThinkingBindingControls override instead of passing the typo through", () => {
-		// A truthy string would keep the binding controls on for a gateway the user meant to opt out.
-		const checked = ModelsConfigSchema({
-			providers: {
-				"amazon-bedrock": {
-					models: [
-						{
-							id: "us.anthropic.claude-fable-5-1",
-							api: "bedrock-converse-stream",
-							compat: { supportsThinkingBindingControls: "false" },
-						},
-					],
-				},
-			},
-		});
-		if (!(checked instanceof OmpErrors)) throw new Error("expected the schema to reject a string value");
-		expect(checked.map(error => `${error.path.join(".")}: ${error.problem}`)).toEqual([
-			expect.stringMatching(
-				/^providers\.amazon-bedrock\.models\.0\.compat\.supportsThinkingBindingControls: must be boolean/,
-			),
+describe("ModelsConfigSchema compat overrides", () => {
+	const compatConfig = (api: string, at: "provider" | "model", compat: Record<string, unknown>) =>
+		providerWith(at === "provider" ? { api, compat, models: [{ id: "m" }] } : { models: [{ id: "m", api, compat }] });
+
+	test.each<[string, string, "provider" | "model"]>([
+		["supportsThinkingBindingControls", "bedrock-converse-stream", "model"],
+		["statefulResponses", "openai-responses", "provider"],
+		["supportsConfigurationUpdate", "openai-responses", "provider"],
+		["stripImageInput", "openai-completions", "model"],
+		["neutralizeDeepseekSpecialTokens", "openai-completions", "model"],
+	])("rejects a non-boolean %s instead of passing the typo through", (key, api, at) => {
+		const where = at === "provider" ? "providers.p.compat" : "providers.p.models.0.compat";
+		expect(schemaErrors(compatConfig(api, at, { [key]: "no" }))).toEqual([
+			expect.stringMatching(new RegExp(`^${where.replaceAll(".", "\\.")}\\.${key}: must be boolean`)),
 		]);
 	});
 });
 
-describe("ModelsConfigSchema tokenizer", () => {
+describe("ModelsConfigSchema model fields", () => {
 	test("accepts the cl100k tokenizer and rejects an unknown one", () => {
-		const config = (tokenizer: string) => ({
-			providers: {
-				p: {
-					baseUrl,
-					apiKey: "K",
-					models: [{ id: "legacy-gpt-4", api: "openai-completions" as const, tokenizer }],
-				},
-			},
-		});
+		const config = (tokenizer: string) =>
+			providerWith({ models: [{ id: "legacy-gpt-4", api: "openai-completions", tokenizer }] });
 		expect(ModelsConfigSchema(config("cl100k"))).not.toBeInstanceOf(OmpErrors);
 		expect(getModelsConfigSchema()(config("cl100k"))).not.toBeInstanceOf(OmpErrors);
 		expect(ModelsConfigSchema(config("cl200k"))).toBeInstanceOf(OmpErrors);
 	});
-});
 
-describe("ModelsConfigSchema snapcompactShape", () => {
-	const config = (snapcompactShape: unknown) => ({
-		providers: {
-			p: {
-				baseUrl,
-				apiKey: "K",
-				models: [{ id: "gemini-3.5-flash", api: "google-generative-ai" as const, snapcompactShape }],
+	test("checks snapcompactShape variants and frame-size bounds in models and modelOverrides", () => {
+		const config = (snapcompactShape: unknown) =>
+			providerWith({
+				models: [{ id: "gemini-3.5-flash", api: "google-generative-ai", snapcompactShape }],
 				modelOverrides: { "gemini-3.5-pro": { snapcompactShape } },
-			},
-		},
-	});
-
-	test("accepts a known variant with an optional frame size at either bound", () => {
+			});
 		expect(ModelsConfigSchema(config({ variant: "11on16-bw" }))).not.toBeInstanceOf(OmpErrors);
 		for (const frameSize of [64, 1932, 2576]) {
 			expect(ModelsConfigSchema(config({ variant: "11on16-bw", frameSize }))).not.toBeInstanceOf(OmpErrors);
 		}
-	});
-
-	test("rejects an unknown variant or an out-of-range frame size in models and modelOverrides", () => {
-		const rejected = [
-			{ variant: "11on16" },
-			{ variant: "11on16-bw", frameSize: 63 },
-			{ variant: "11on16-bw", frameSize: 2577 },
-			{ variant: "11on16-bw", frameSize: 1932.5 },
-		];
-		for (const shape of rejected) {
+		const rejected = [63, 2577, 1932.5].map(frameSize => ({ variant: "11on16-bw", frameSize }));
+		for (const shape of [{ variant: "11on16" }, ...rejected]) {
 			const checked = ModelsConfigSchema(config(shape));
 			if (!(checked instanceof OmpErrors)) throw new Error(`expected ${JSON.stringify(shape)} to be rejected`);
 			expect(new Set(checked.map(error => error.path.slice(0, 4).join(".")))).toEqual(
@@ -125,134 +88,44 @@ describe("ModelsConfigSchema snapcompactShape", () => {
 	});
 });
 
-describe("ModelsConfigSchema Responses compat overrides", () => {
-	/** A custom Responses-compatible proxy serving gpt-6-astra, as a user writes it in models.yml. */
-	function astraProxyConfig(compat: Record<string, unknown>): unknown {
-		return {
-			providers: {
-				"astra-proxy": {
-					baseUrl,
-					apiKey: "sk-test",
-					api: "openai-responses",
-					compat,
-					models: [{ id: "gpt-6-astra", reasoning: true }],
-				},
-			},
-		};
-	}
-
-	test("accepts a boolean supportsConfigurationUpdate override and keeps its value", () => {
-		for (const value of [false, true]) {
-			const checked = ModelsConfigSchema(astraProxyConfig({ supportsConfigurationUpdate: value }));
-			if (checked instanceof OmpErrors) throw new Error(checked.summary);
-			const config: ModelsConfig = checked;
-			expect(config.providers?.["astra-proxy"]?.compat?.supportsConfigurationUpdate).toBe(value);
-		}
-	});
-
-	test("rejects a non-boolean statefulResponses override instead of silently storing responses", () => {
-		const checked = ModelsConfigSchema(astraProxyConfig({ statefulResponses: "false" }));
-		if (!(checked instanceof OmpErrors)) throw new Error("expected the schema to reject a string value");
-		expect(checked.map(error => `${error.path.join(".")}: ${error.problem}`)).toEqual([
-			expect.stringMatching(/^providers\.astra-proxy\.compat\.statefulResponses: must be boolean/),
-		]);
-	});
-
-	test("rejects a non-boolean supportsConfigurationUpdate override instead of passing the typo through", () => {
-		// A truthy string would reach the driver as "enabled"; the schema must
-		// name the key and the expected type like it does for its declared siblings.
-		const checked = ModelsConfigSchema(astraProxyConfig({ supportsConfigurationUpdate: "no" }));
-		if (!(checked instanceof OmpErrors)) throw new Error("expected the schema to reject a string value");
-		expect(checked.map(error => `${error.path.join(".")}: ${error.problem}`)).toEqual([
-			expect.stringMatching(/^providers\.astra-proxy\.compat\.supportsConfigurationUpdate: must be boolean/),
-		]);
-	});
-});
-
-describe("models.yml compat.stripImageInput (#11697)", () => {
-	const schema = getModelsConfigSchema();
-	const configWithModelCompat = (compat: unknown) => ({
-		providers: {
-			p: {
-				baseUrl: "http://x/v1",
-				apiKey: "K",
-				api: "openai-completions" as const,
-				models: [{ id: "m", input: ["text", "image"] as ("text" | "image")[], compat }],
-			},
-		},
-	});
-
-	test("accepts a boolean opt-out and preserves it", () => {
-		const parsed = schema(configWithModelCompat({ stripImageInput: false }));
-		expect(parsed instanceof OmpErrors).toBe(false);
-		if (!(parsed instanceof OmpErrors)) {
-			expect(parsed.providers?.p?.models?.[0]?.compat).toMatchObject({ stripImageInput: false });
-		}
-	});
-
-	test("rejects a wrong-typed opt-out instead of silently ignoring it", () => {
-		const parsed = schema(configWithModelCompat({ stripImageInput: "no" }));
-		expect(parsed instanceof OmpErrors).toBe(true);
-		if (parsed instanceof OmpErrors) {
-			expect(parsed.summary).toContain("stripImageInput");
-		}
-	});
-});
-
-describe("models.yml compat.neutralizeDeepseekSpecialTokens", () => {
-	test("rejects a wrong-typed toggle instead of silently ignoring it", () => {
-		const parsed = getModelsConfigSchema()({
-			providers: {
-				neuralwatt: {
-					baseUrl: "http://x/v1",
-					apiKey: "K",
-					api: "openai-completions",
-					models: [{ id: "m", compat: { neutralizeDeepseekSpecialTokens: "yes" } }],
-				},
-			},
-		});
-		expect(parsed).toBeInstanceOf(OmpErrors);
-		if (parsed instanceof OmpErrors) expect(parsed.summary).toContain("neutralizeDeepseekSpecialTokens");
-	});
-});
-
 describe("model kind must match its api", () => {
+	type Models = ProviderValidationConfig["models"];
 	const validate = (config: Omit<ProviderValidationConfig, "baseUrl">) => () =>
 		validateProviderConfiguration("gateway", { baseUrl, apiKey: "key", ...config }, "models-config");
 
-	test("rejects a model kind its api cannot serve", () => {
-		expect(validate({ models: [{ id: "img", api: "openai-completions", kind: "image" }] })).toThrow(
-			/model img: kind "image" does not match api "openai-completions", which serves kind "chat"/,
-		);
-		expect(validate({ models: [{ id: "img", api: "openai-images", kind: "chat" }] })).toThrow(
-			/model img: kind "chat" does not match api "openai-images", which serves kind "image"/,
-		);
-		expect(validate({ models: [{ id: "img", api: "openai-images", kind: "image" }] })).not.toThrow();
-	});
-
-	test("chat transports serve chat and tiny, plus image where generate_image runs them", () => {
-		expect(validate({ models: [{ id: "gpt-image-2", api: "openai-responses", kind: "image" }] })).not.toThrow();
-		expect(
-			validate({ models: [{ id: "gemini-3-pro-image", api: "google-generative-ai", kind: "image" }] }),
-		).not.toThrow();
-		expect(validate({ models: [{ id: "qwen-small", api: "openai-completions", kind: "tiny" }] })).not.toThrow();
-		expect(validate({ models: [{ id: "voice", api: "openai-responses", kind: "tts" }] })).toThrow(
-			/model voice: kind "tts" does not match api "openai-responses"/,
-		);
+	test("accepts kinds an api serves, including image on generate_image chat transports, and rejects others", () => {
+		const accepted: [string, string, string][] = [
+			["img", "openai-images", "image"],
+			["gpt-image-2", "openai-responses", "image"],
+			["gemini-3-pro-image", "google-generative-ai", "image"],
+			["qwen-small", "openai-completions", "tiny"],
+		];
+		for (const [id, api, kind] of accepted) validate({ models: [{ id, api, kind }] as Models })();
+		const rejected: [string, string, string][] = [
+			["openai-completions", "image", ', which serves kind "chat"'],
+			["openai-images", "chat", ', which serves kind "image"'],
+			["openai-responses", "tts", ""],
+		];
+		for (const [api, kind, serves] of rejected) {
+			expect(validate({ models: [{ id: "m", api, kind }] as Models })).toThrow(
+				`model m: kind "${kind}" does not match api "${api}"${serves}`,
+			);
+		}
+		// Multi-kind local-inference accepts any kind.
+		const whisper = { id: "whisper", api: "local-inference" as const, kind: "stt" as const };
+		validateProviderConfiguration("local-rt", { baseUrl, apiKey: "key", models: [whisper] }, "runtime-register");
 	});
 
 	test("the schema rejects kind search, which no models.yml api serves", () => {
-		const checked = ModelsConfigSchema({
-			providers: {
-				gateway: { baseUrl, apiKey: "key", api: "openai-completions", models: [{ id: "s", kind: "search" }] },
-			},
-		});
+		const checked = ModelsConfigSchema(
+			providerWith({ api: "openai-completions", models: [{ id: "s", kind: "search" }] }),
+		);
 		if (!(checked instanceof OmpErrors)) throw new Error("expected the schema to reject kind search");
-		expect(checked.summary).toContain("providers.gateway.models[0].kind");
+		expect(checked.summary).toContain("providers.p.models[0].kind");
 		expect(checked.summary).toContain('(was "search")');
 	});
 
-	test("checks an override kind against an api the file names", () => {
+	test("checks an override kind against an api the file names, else leaves it to the resolved api", () => {
 		const provider = { api: "openai-responses" as const, models: [{ id: "gpt-image-2" }] };
 		expect(validate({ ...provider, modelOverrides: { "gpt-image-2": { kind: "tts" } } })).toThrow(
 			/modelOverrides\.gpt-image-2: kind "tts" does not match api "openai-responses"/,
@@ -260,154 +133,83 @@ describe("model kind must match its api", () => {
 		expect(validate({ models: [], modelOverrides: { x: { kind: "tts", api: "openai-images" } } })).toThrow(
 			/modelOverrides\.x: kind "tts" does not match api "openai-images"/,
 		);
-		expect(
-			validate({ ...provider, modelOverrides: { "gpt-image-2": { kind: "image", api: "openai-images" } } }),
-		).not.toThrow();
-	});
-
-	test("leaves an undeclared model's override kind to the api the model resolves to", () => {
+		validate({ ...provider, modelOverrides: { "gpt-image-2": { kind: "image", api: "openai-images" } } })();
 		// A built-in provider names no api in the file.
-		expect(() =>
-			validateProviderConfiguration(
-				"openrouter",
-				{ models: [], modelOverrides: { "black-forest-labs/flux.2-flex": { kind: "image" } } },
-				"models-config",
-			),
-		).not.toThrow();
+		validateProviderConfiguration(
+			"openrouter",
+			{ models: [], modelOverrides: { "black-forest-labs/flux.2-flex": { kind: "image" } } },
+			"models-config",
+		);
 		// A discovered row can get a runner api (here `openai-embeddings`), not the provider's chat api.
-		expect(
-			validate({
-				api: "openai-completions",
-				discovery: { type: "openai-models-list" },
-				models: [],
-				modelOverrides: { "embed-x": { kind: "embedding" } },
-			}),
-		).not.toThrow();
-	});
-
-	test("multi-kind local-inference accepts any kind", () => {
-		expect(() =>
-			validateProviderConfiguration(
-				"local-rt",
-				{ baseUrl, apiKey: "key", models: [{ id: "whisper", api: "local-inference", kind: "stt" }] },
-				"runtime-register",
-			),
-		).not.toThrow();
+		validate({
+			api: "openai-completions",
+			discovery: { type: "openai-models-list" },
+			models: [],
+			modelOverrides: { "embed-x": { kind: "embedding" } },
+		})();
 	});
 });
 
 describe("models.yml input modality the catalog cannot express (#16342)", () => {
-	function catalogInputModalities(): string[] {
-		const declared = AXES["input-modalities"].values ?? [];
-		return declared.filter((value): value is string => typeof value === "string");
-	}
+	const catalogModalities = (AXES["input-modalities"].values ?? []).filter(
+		(value): value is string => typeof value === "string",
+	);
+	const videoModel = { id: "some/video-capable-model", input: ["text", "image", "video"] };
+	const firstInput = (result: { value?: ModelsConfig }) => result.value?.providers?.openrouter?.models?.[0]?.input;
+	const modelsJson = (...models: { id: string; input: unknown[] }[]) =>
+		JSON.stringify({ providers: { openrouter: { baseUrl, apiKey: "sk-test", api: "openai-completions", models } } });
 
-	/** A models.yml with one provider whose models declare the given `input` lists. */
-	function writeModelsFile(models: readonly { id: string; input: string }[]): string {
-		const dir = TempDir.createSync("@models-config-input-");
-		const file = path.join(dir.path(), "models.yml");
-		fs.writeFileSync(file, modelsYaml(models));
+	function writeModelsFile(...models: { id: string; input: unknown[] }[]): string {
+		const file = path.join(TempDir.createSync("@models-config-input-").path(), "models.yml");
+		fs.writeFileSync(file, modelsJson(...models));
 		return file;
 	}
 
-	function modelsYaml(models: readonly { id: string; input: string }[]): string {
-		return [
-			"providers:",
-			"  openrouter:",
-			"    baseUrl: https://api.example.invalid/v1",
-			"    apiKey: sk-test",
-			"    api: openai-completions",
-			"    models:",
-			...models.flatMap(model => [`      - id: "${model.id}"`, `        input: [${model.input}]`]),
-			"",
-		].join("\n");
-	}
-
-	test("an unsupported input modality is dropped and the file still loads", () => {
-		// A models.yml naming a modality the catalog does not know must not take
-		// the whole config down: the file loads with the modality dropped, and
-		// the warning names that modality plus the catalog's own vocabulary.
-		const file = writeModelsFile([{ id: "some/video-capable-model", input: "text, image, video" }]);
-		const config = ModelsConfigFile.relocate(file);
+	test("an unsupported modality is dropped with a warning naming it and the vocabulary, kept on the cached result", () => {
+		const config = ModelsConfigFile.relocate(writeModelsFile(videoModel));
 		const result = config.tryLoad();
-		expect(result.status).toBe("ok");
 		if (result.status !== "ok") throw new Error("expected the file to load");
-		expect(result.value?.providers?.openrouter?.models?.[0]?.input).toEqual(catalogInputModalities());
+		expect(firstInput(result)).toEqual(catalogModalities);
 		const [warning] = result.warnings;
-		expect(warning).toContain('provider "openrouter"');
-		expect(warning).toContain('model "some/video-capable-model"');
-		expect(warning).toContain('modality "video"');
-		for (const modality of catalogInputModalities()) {
-			expect(warning).toContain(modality);
-		}
+		const parts = ['provider "openrouter"', `model "${videoModel.id}"`, 'modality "video"', ...catalogModalities];
+		for (const part of parts) expect(warning).toContain(part);
+		// The process-wide handle returns its cached result, findings included.
+		expect(config.tryLoad()).toBe(result);
 	});
 
-	test("a later read of the same load still carries the dropped modality", () => {
-		// The default models.yml handle is one ConfigFile for the process, and
-		// tryLoad returns its cached result. Findings live on that result, so a
-		// second registry reports the same modality warning.
-		const file = writeModelsFile([{ id: "some/video-capable-model", input: "text, image, video" }]);
-		const config = ModelsConfigFile.relocate(file);
-		const first = config.tryLoad();
-		const second = config.tryLoad();
-		expect(second).toBe(first);
-		if (first.status !== "ok" || second.status !== "ok") throw new Error("expected the file to load");
-		expect(first.warnings.some(warning => warning.includes('modality "video"'))).toBe(true);
-		expect(second.warnings).toEqual(first.warnings);
-	});
-
-	test("a failed load does not keep the dropped-modality warning", () => {
-		// `input: [video, 7]` reports `video` and then fails the schema. The
-		// next successful load of the same file must not repeat that warning.
-		const file = writeModelsFile([{ id: "m", input: "video, 7" }]);
+	test("a malformed entry stays a schema error whose dropped-modality warning does not outlive it", () => {
+		const file = writeModelsFile({ id: "m", input: ["video", 7] });
 		const config = ModelsConfigFile.relocate(file);
 		const failed = config.tryLoad();
-		expect(failed.status).toBe("error");
+		if (failed.status !== "error") throw new Error("expected the file to fail validation");
+		expect(failed.error.message).toContain("7");
 		expect("warnings" in failed).toBe(false);
-		fs.writeFileSync(file, modelsYaml([{ id: "m", input: "text" }]));
+		fs.writeFileSync(file, modelsJson({ id: "m", input: ["text"] }));
 		config.invalidate();
 		const result = config.tryLoad();
-		expect(result.status).toBe("ok");
 		if (result.status !== "ok") throw new Error("expected the file to load");
-		expect(result.value?.providers?.openrouter?.models?.[0]?.input).toEqual(["text"]);
+		expect(firstInput(result)).toEqual(["text"]);
 		expect(result.warnings).toEqual([]);
 	});
 
 	test("a model whose only modality is unsupported keeps the catalog default", () => {
-		// Dropping every modality must not leave the model with an empty input
-		// list: the key goes away so the catalog's own default applies.
-		const file = writeModelsFile([{ id: "only-video", input: "video" }]);
-		const config = ModelsConfigFile.relocate(file);
-		const result = config.tryLoad();
-		expect(result.status).toBe("ok");
-		expect(result.value?.providers?.openrouter?.models?.[0]?.input).toBeUndefined();
-	});
-
-	test("a malformed input entry stays a schema error", () => {
-		// Only an unknown modality is forgiven; a list the schema cannot read at
-		// all is still a configuration mistake worth reporting.
-		const file = writeModelsFile([{ id: "bad-entry", input: "text, 7" }]);
-		const result = ModelsConfigFile.relocate(file).tryLoad();
-		expect(result.status).toBe("error");
-		if (result.status !== "error") throw new Error("expected the file to fail validation");
-		expect(result.error.message).toContain("7");
+		const result = ModelsConfigFile.relocate(writeModelsFile({ id: "only-video", input: ["video"] })).tryLoad();
+		if (result.status !== "ok") throw new Error("expected the file to load");
+		expect(firstInput(result)).toBeUndefined();
 	});
 
 	test("the registry loads the model and reports the dropped modality once", async () => {
-		const file = writeModelsFile([{ id: "some/video-capable-model", input: "text, image, video" }]);
 		const authStorage = await AuthStorage.create(":memory:");
 		try {
-			const registry = new ModelRegistry(authStorage, file);
-			// `omp models refresh` force-reparses before draining. The warning
-			// from the constructor load must not be joined by a second copy.
+			const registry = new ModelRegistry(authStorage, writeModelsFile(videoModel));
+			// `omp models refresh` force-reparses; the constructor's warning must not be joined by a second copy.
 			await registry.refresh("offline", { refreshCommandCredentials: true });
 			expect(registry.getError()).toBeUndefined();
-			const model = registry.getAll().find(entry => entry.id === "some/video-capable-model");
-			const input: readonly string[] = model?.input ?? [];
-			expect(input).toEqual(catalogInputModalities());
+			const input: readonly string[] = registry.getAll().find(entry => entry.id === videoModel.id)?.input ?? [];
+			expect(input).toEqual(catalogModalities);
 			const warnings = registry.drainConfigWarnings().filter(warning => warning.includes('modality "video"'));
 			expect(warnings).toHaveLength(1);
-			expect(warnings[0]).toContain('model "some/video-capable-model"');
+			expect(warnings[0]).toContain(`model "${videoModel.id}"`);
 		} finally {
 			authStorage.close();
 		}

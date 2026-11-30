@@ -22,7 +22,7 @@ import {
 	spansCoverEveryLine,
 	warmBlockContext,
 } from "../utils/block-context";
-import { resolveFileDisplayMode } from "../utils/file-display-mode";
+import { type FileDisplayMode, resolveFileDisplayMode } from "../utils/file-display-mode";
 import { formatPathRelativeToCwd } from "./path-utils";
 import { type LineRange } from "./line-ranges";
 import type { ReadToolDetails, ReadTruncationStats } from "./details/read";
@@ -234,6 +234,39 @@ function recordInMemorySeenLines(
 	}
 }
 
+/** `entries` renumbered by `offset` lines, mapping an excerpt's lines onto its backing file. */
+function offsetLineEntries(entries: readonly LineEntry[], offset: number): readonly LineEntry[] {
+	if (offset === 0) return entries;
+	return entries.map(entry => (entry.kind === "line" ? { ...entry, lineNumber: entry.lineNumber + offset } : entry));
+}
+
+/**
+ * How an in-memory read prefixes its rows (hashlines win over line numbers), stamped on `details`, and the hashline
+ * context it records for `options.sourcePath`.
+ */
+function inMemoryRowFormat(
+	session: ToolSession,
+	text: string,
+	options: Pick<InMemoryTextOptions, "sourcePath" | "hashlinePath" | "sourceStartLine">,
+	displayMode: FileDisplayMode,
+	details: ReadToolDetails,
+): { hashLines: boolean; lineNumbers: boolean; hashContext: HashlineHeaderContext | undefined } {
+	const hashLines = displayMode.hashLines;
+	const lineNumbers = hashLines ? false : displayMode.lineNumbers;
+	details.rowPrefixes = hashLines || lineNumbers;
+	const hashContext =
+		hashLines && options.sourcePath
+			? recordFullHashlineContext(
+					session,
+					options.sourcePath,
+					options.hashlinePath ?? formatPathRelativeToCwd(options.sourcePath, session.cwd),
+					text,
+					options.sourceStartLine,
+				)
+			: undefined;
+	return { hashLines, lineNumbers, hashContext };
+}
+
 function lineNumbersFromEntries(entries: readonly LineEntry[]): number[] {
 	const lines: number[] = [];
 	for (const entry of entries) {
@@ -441,19 +474,11 @@ export async function buildInMemoryTextResult(
 		await warmBlockContext({ path: options.sourcePath, text });
 	}
 
-	const shouldAddHashLines = displayMode.hashLines;
-	const shouldAddLineNumbers = shouldAddHashLines ? false : displayMode.lineNumbers;
-	details.rowPrefixes = shouldAddHashLines || shouldAddLineNumbers;
-	const hashContext =
-		shouldAddHashLines && options.sourcePath
-			? recordFullHashlineContext(
-					session,
-					options.sourcePath,
-					options.hashlinePath ?? formatPathRelativeToCwd(options.sourcePath, session.cwd),
-					text,
-					options.sourceStartLine,
-				)
-			: undefined;
+	const {
+		hashLines: shouldAddHashLines,
+		lineNumbers: shouldAddLineNumbers,
+		hashContext,
+	} = inMemoryRowFormat(session, text, options, displayMode, details);
 	let emittedHashlineHeader = false;
 	let seenLines: number[] | undefined;
 	let rawSeenLines: number[] | undefined;
@@ -473,11 +498,7 @@ export async function buildInMemoryTextResult(
 	};
 	const formatLineEntries = (entries: readonly LineEntry[], startNum: number): string => {
 		const sourceOffset = (options.sourceStartLine ?? 1) - 1;
-		if (sourceOffset !== 0) {
-			entries = entries.map(entry =>
-				entry.kind === "line" ? { ...entry, lineNumber: entry.lineNumber + sourceOffset } : entry,
-			);
-		}
+		entries = offsetLineEntries(entries, sourceOffset);
 		startNum += sourceOffset;
 		const firstLine = entries.find(entry => entry.kind === "line");
 		details.displayContent = {
@@ -606,19 +627,11 @@ export async function buildInMemoryMultiRangeResult(
 	const allLines = options.raw === true ? undefined : splitAddressableFileLines(text);
 	const totalLines = allLines ? allLines.length : countRawLines(text);
 	details.totalLines = totalLines;
-	const shouldAddHashLines = displayMode.hashLines;
-	const shouldAddLineNumbers = shouldAddHashLines ? false : displayMode.lineNumbers;
-	details.rowPrefixes = shouldAddHashLines || shouldAddLineNumbers;
-	const hashContext =
-		shouldAddHashLines && options.sourcePath
-			? recordFullHashlineContext(
-					session,
-					options.sourcePath,
-					options.hashlinePath ?? formatPathRelativeToCwd(options.sourcePath, session.cwd),
-					text,
-					options.sourceStartLine,
-				)
-			: undefined;
+	const {
+		hashLines: shouldAddHashLines,
+		lineNumbers: shouldAddLineNumbers,
+		hashContext,
+	} = inMemoryRowFormat(session, text, options, displayMode, details);
 	let emittedHashlineHeader = false;
 
 	let seenLines: number[] | undefined;
@@ -659,16 +672,13 @@ export async function buildInMemoryMultiRangeResult(
 		) {
 			await warmBlockContext({ path: options.sourcePath, text });
 		}
-		let entries = buildLineEntriesWithBlockContext(allLines, visibleSpans, {
-			path: options.sourceStartLine === undefined ? options.sourcePath : undefined,
-			text,
-		});
-		const sourceOffset = (options.sourceStartLine ?? 1) - 1;
-		if (sourceOffset !== 0) {
-			entries = entries.map(entry =>
-				entry.kind === "line" ? { ...entry, lineNumber: entry.lineNumber + sourceOffset } : entry,
-			);
-		}
+		const entries = offsetLineEntries(
+			buildLineEntriesWithBlockContext(allLines, visibleSpans, {
+				path: options.sourceStartLine === undefined ? options.sourcePath : undefined,
+				text,
+			}),
+			(options.sourceStartLine ?? 1) - 1,
+		);
 		if (shouldAddHashLines) seenLines = lineNumbersFromEntries(entries);
 		const firstLine = entries.find(entry => entry.kind === "line");
 		if (firstLine?.kind === "line") {

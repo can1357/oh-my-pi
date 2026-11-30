@@ -1,86 +1,39 @@
 /**
- * `/tree`'s interactive selector must let the active leaf's `ask` toolResult
- * fall through to the re-answer flow instead of treating it as a plain
- * "already at this point" no-op (Codex review on #5895, posted as a
- * body-only review comment that predates this fix: the `agent-session.ts`
- * `allowAskReopen` gate is unreachable unless the interactive `/tree`
- * handler itself stops short-circuiting on `entryId === realLeafId` for
- * ask toolResults).
+ * `/tree` must let the active leaf's `ask` toolResult fall through to the re-answer flow
+ * (#5895) instead of the "already at this point" no-op, and resume a committed re-answer
+ * only after the transcript rebuild (#6483).
  */
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
-import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { describe, expect, it, vi } from "bun:test";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
-import type { SessionEntry, SessionTreeNode } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { createRoot } from "@oh-my-pi/pi-tui";
 import * as treeSelectorModule from "../../../src/ui/overlays/pickers/tree-selector";
-import { initTheme } from "../../../src/ui/theme/service";
+import { useControllerEnv } from "../../helpers/ucodingagen14";
 
-beforeAll(async () => {
-	initTheme();
-});
+useControllerEnv();
 
-beforeEach(async () => {
-	resetSettingsForTest();
-	await Settings.init({ inMemory: true });
-});
+const ASK_RESULT = {
+	role: "toolResult",
+	toolCallId: "call-1",
+	toolName: "ask",
+	content: [{ type: "text", text: 'User answers:\n{\n  "deploy_target": "staging"\n}' }],
+	details: { answers: [{ name: "deploy_target", question: "Which deploy target?", answer: "staging" }] },
+	isError: false,
+	timestamp: 0,
+};
+const USER_MESSAGE = { role: "user", content: [{ type: "text", text: "hi" }], timestamp: 0 };
 
-afterEach(() => {
-	vi.restoreAllMocks();
-	resetSettingsForTest();
-});
-
-function askResultEntry(id: string): SessionEntry {
-	return {
-		type: "message",
-		id,
-		parentId: null,
-		timestamp: new Date().toISOString(),
-		message: {
-			role: "toolResult",
-			toolCallId: "call-1",
-			toolName: "ask",
-			content: [{ type: "text", text: 'User answers:\n{\n  "deploy_target": "staging"\n}' }],
-			details: { answers: [{ name: "deploy_target", question: "Which deploy target?", answer: "staging" }] },
-			isError: false,
-			timestamp: Date.now(),
-		},
-	} as unknown as SessionEntry;
-}
-
-function plainUserEntry(id: string): SessionEntry {
-	return {
-		type: "message",
-		id,
-		parentId: null,
-		timestamp: new Date().toISOString(),
-		message: { role: "user", content: [{ type: "text", text: "hi" }], timestamp: Date.now() },
-	} as unknown as SessionEntry;
-}
-
-function createCtx(leafEntry: SessionEntry, navigateTreeResult: unknown = { cancelled: false }) {
-	const tree: SessionTreeNode[] = [{ entry: leafEntry, children: [] }];
+/** Opens `/tree` on a one-entry session whose leaf carries `message`, then picks `entryId`. */
+async function pick(message: object, entryId: string, navigateTreeResult: object) {
+	const leaf = { type: "message", id: "leaf", parentId: null, timestamp: "", message } as unknown as SessionEntry;
 	const navigateTree = vi.fn(async () => navigateTreeResult as never);
-	const showStatus = vi.fn();
-	const showError = vi.fn();
 	let picker: treeSelectorModule.TreeSelectorProps | undefined;
 	vi.spyOn(treeSelectorModule, "TreeSelector").mockImplementation(props => {
 		picker = props;
 		return [];
 	});
-	// Records the order of UI-rebuild vs agent-resume so a test can prove the
-	// re-answer continuation is deferred until after the transcript rebuild
-	// (issue #6483).
 	const order: string[] = [];
-	const renderInitialMessages = vi.fn(() => {
-		order.push("render");
-	});
-	const reloadTodos = vi.fn(async () => {
-		order.push("reloadTodos");
-	});
-	const resumeAfterAskReanswer = vi.fn(() => {
-		order.push("resume");
-	});
 	const ctx = {
 		composer: { text: () => "", setText: vi.fn() },
 		showEditorAreaDialog: vi.fn((factory: () => unknown) => {
@@ -88,99 +41,48 @@ function createCtx(leafEntry: SessionEntry, navigateTreeResult: unknown = { canc
 			return { node: {}, closed: false, close: vi.fn() };
 		}),
 		sessionManager: {
-			getTree: () => tree,
-			getLeafId: () => leafEntry.id,
-			getEntry: (id: string) => (id === leafEntry.id ? leafEntry : undefined),
+			getTree: () => [{ entry: leaf, children: [] }],
+			getLeafId: () => leaf.id,
+			getEntry: (id: string) => (id === leaf.id ? leaf : undefined),
 			getSessionName: () => undefined,
 		},
-		session: { navigateTree, resumeAfterAskReanswer },
+		session: { navigateTree, resumeAfterAskReanswer: vi.fn(() => order.push("resume")) },
 		shell: { size: () => ({ columns: 80, rows: 24 }) },
-		renderInitialMessages,
-		reloadTodos,
-		showStatus,
-		showError,
-		// No UI context available in this unit test — forces `#reanswerAsk` to
-		// bail out immediately via its own "Ask tool UI is not ready" path
-		// instead of requiring a full AskTool/dialog harness. The point of
-		// this test is proving `navigateTree` gets reached with
-		// `allowAskReopen: true` at all, not exercising the re-answer dialog
-		// itself (already covered at the session level).
+		renderInitialMessages: () => order.push("render"),
+		reloadTodos: async () => order.push("reloadTodos"),
+		showStatus: vi.fn(),
+		showError: vi.fn(),
+		// No tool UI: `#reanswerAsk` bails with "Ask tool UI is not ready"; reaching it is the point.
 		getToolUIContext: () => undefined,
 	} as unknown as InteractiveModeContext;
-	return { ctx, getPicker: () => picker, navigateTree, showStatus, showError, resumeAfterAskReanswer, order };
-}
-
-/** Fires the tree picker's onSelect as if the user pressed Enter on `entryId`, and waits for the navigation. */
-async function pickEntry(picker: treeSelectorModule.TreeSelectorProps | undefined, entryId: string): Promise<void> {
-	if (!picker) throw new Error("Expected the tree picker");
-	await (picker.onSelect(entryId, { summarize: false }) as unknown as Promise<void>);
+	await new SelectorController(ctx).showTreeSelector();
+	await (picker!.onSelect(entryId, { summarize: false }) as unknown as Promise<void>);
+	return { ctx, navigateTree, order };
 }
 
 describe("SelectorController.showTreeSelector re-answering the active ask leaf", () => {
 	it("keeps the plain no-op for a non-ask current leaf", async () => {
-		const entry = plainUserEntry("leaf-user");
-		const { ctx, getPicker, navigateTree, showStatus } = createCtx(entry);
-		const controller = new SelectorController(ctx);
-
-		await controller.showTreeSelector();
-		await pickEntry(getPicker(), "leaf-user");
-
-		expect(showStatus).toHaveBeenCalledWith("Already at this point");
+		const { ctx, navigateTree } = await pick(USER_MESSAGE, "leaf", { cancelled: false });
+		expect(ctx.showStatus).toHaveBeenCalledWith("Already at this point");
 		expect(navigateTree).not.toHaveBeenCalled();
 	});
 
 	it("falls through to navigateTree with allowAskReopen when the active leaf is an ask toolResult", async () => {
-		const entry = askResultEntry("leaf-ask");
-		const reopenHtml =
+		const html =
 			'<form><label><input type="radio" name="deploy_target" value="staging" checked> staging</label></form>';
-		const { ctx, getPicker, navigateTree, showStatus, showError } = createCtx(entry, {
-			reopenAsk: { toolCallId: "call-1", html: reopenHtml },
-		});
-		const controller = new SelectorController(ctx);
-
-		await controller.showTreeSelector();
-		await pickEntry(getPicker(), "leaf-ask");
-
-		// The no-op short-circuit must not fire for the current-leaf ask result:
-		// navigateTree gets called with `allowAskReopen: true`, and the result's
-		// `reopenAsk` is genuinely handled (routed into `#reanswerAsk`, which
-		// reports "Ask tool UI is not ready" via `showError` in this harness,
-		// then "Re-answer cancelled" — never the old plain no-op message).
-		expect(showStatus).not.toHaveBeenCalledWith("Already at this point");
-		expect(navigateTree).toHaveBeenCalledWith("leaf-ask", expect.objectContaining({ allowAskReopen: true }));
-		expect(showError).toHaveBeenCalledWith("Ask tool UI is not ready");
-		expect(showStatus).toHaveBeenCalledWith("Re-answer cancelled");
+		const { ctx, navigateTree } = await pick(ASK_RESULT, "leaf", { reopenAsk: { toolCallId: "call-1", html } });
+		expect(ctx.showStatus).not.toHaveBeenCalledWith("Already at this point");
+		expect(navigateTree).toHaveBeenCalledWith("leaf", expect.objectContaining({ allowAskReopen: true }));
+		expect(ctx.showError).toHaveBeenCalledWith("Ask tool UI is not ready");
+		expect(ctx.showStatus).toHaveBeenCalledWith("Re-answer cancelled");
 	});
 
-	it("resumes the agent only after rebuilding the transcript when navigateTree reports a committed re-answer", async () => {
-		const entry = plainUserEntry("leaf-user");
-		const { ctx, getPicker, showStatus, resumeAfterAskReanswer, order } = createCtx(entry, {
-			cancelled: false,
-			askReanswerCommitted: true,
-		});
-		const controller = new SelectorController(ctx);
+	it("resumes the agent after rebuilding the transcript only for a committed re-answer", async () => {
+		const committed = await pick(USER_MESSAGE, "other", { cancelled: false, askReanswerCommitted: true });
+		expect(committed.ctx.showStatus).toHaveBeenCalledWith("Navigated to selected point");
+		expect(committed.order.filter(step => step !== "reloadTodos")).toEqual(["render", "resume"]);
 
-		await controller.showTreeSelector();
-		// A non-current target skips the no-op short-circuit and lands straight on
-		// the success path (navigateTree here returns a committed re-answer).
-		await pickEntry(getPicker(), "some-other-entry");
-
-		expect(showStatus).toHaveBeenCalledWith("Navigated to selected point");
-		expect(resumeAfterAskReanswer).toHaveBeenCalledTimes(1);
-		// The resume must be deferred until after the transcript rebuild so the
-		// resumed turn never renders against the stale pre-rebuild UI (issue #6483).
-		expect(order.indexOf("render")).toBeGreaterThanOrEqual(0);
-		expect(order.indexOf("resume")).toBeGreaterThan(order.indexOf("render"));
-	});
-
-	it("does not resume the agent for a plain navigation without a committed re-answer", async () => {
-		const entry = plainUserEntry("leaf-user");
-		const { ctx, getPicker, resumeAfterAskReanswer } = createCtx(entry, { cancelled: false });
-		const controller = new SelectorController(ctx);
-
-		await controller.showTreeSelector();
-		await pickEntry(getPicker(), "some-other-entry");
-
-		expect(resumeAfterAskReanswer).not.toHaveBeenCalled();
+		const plain = await pick(USER_MESSAGE, "other", { cancelled: false });
+		expect(plain.order).not.toContain("resume");
 	});
 });

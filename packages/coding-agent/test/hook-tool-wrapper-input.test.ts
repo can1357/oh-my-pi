@@ -1,9 +1,4 @@
-/**
- * Tests for HookToolWrapper `tool_call` control and passive-context results.
- */
-
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import * as path from "node:path";
 import { Type } from "@oh-my-pi/omptype/typebox";
 import type { AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -13,379 +8,154 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
-describe("HookToolWrapper tool_call contract", () => {
-	let sharedTempDir: TempDir;
-	let modelRegistry: ModelRegistry;
-	let authStorage: AuthStorage;
+const command = { command: "echo original" };
+const secret = [{ type: "text" as const, text: "token sk-SECRET" }];
+const redacted = [{ type: "text" as const, text: "token [REDACTED]" }];
+
+function hook(event: string, handler: (event: unknown) => unknown): LoadedHook {
+	return {
+		path: "test-hook",
+		resolvedPath: "/test/test-hook.ts",
+		handlers: new Map([[event, [async (value: unknown) => handler(value)]]]),
+		messageRenderers: new Map(),
+		commands: new Map(),
+		setSendMessageHandler: () => {},
+		setAppendEntryHandler: () => {},
+	} as unknown as LoadedHook;
+}
+
+const callHook = (override: unknown) => hook("tool_call", () => override);
+const resultHook = (override: unknown) => hook("tool_result", () => override);
+const redact = () => resultHook({ content: redacted, additionalContext: "redaction note" });
+
+describe("HookToolWrapper", () => {
+	let temp: TempDir;
+	let registry: ModelRegistry;
+	let auth: AuthStorage;
 
 	beforeAll(async () => {
-		sharedTempDir = TempDir.createSync("@pi-hook-wrapper-shared-");
-		authStorage = await AuthStorage.create(path.join(sharedTempDir.path(), "testauth.db"));
-		modelRegistry = new ModelRegistry(authStorage);
+		temp = TempDir.createSync("@pi-hook-wrapper-shared-");
+		auth = await AuthStorage.create(temp.join("testauth.db"));
+		registry = new ModelRegistry(auth);
 	});
 
 	afterAll(() => {
-		authStorage.close();
-		sharedTempDir.removeSync();
+		auth.close();
+		temp.removeSync();
 	});
 
-	function makeHook(handler: (event: unknown) => unknown, event = "tool_call"): LoadedHook {
-		const handlers = new Map<string, ((event: unknown, ctx: unknown) => Promise<unknown>)[]>();
-		handlers.set(event, [async (hookEvent: unknown) => handler(hookEvent)]);
-		return {
-			path: "test-hook",
-			resolvedPath: "/test/test-hook.ts",
-			handlers,
-			messageRenderers: new Map(),
-			commands: new Map(),
-			setSendMessageHandler: () => {},
-			setAppendEntryHandler: () => {},
-		} as unknown as LoadedHook;
+	function runner(hooks: LoadedHook[]): HookRunner {
+		return new HookRunner(hooks, temp.path(), SessionManager.inMemory(), registry);
 	}
 
-	function makeRunner(hooks: LoadedHook | LoadedHook[]): HookRunner {
-		return new HookRunner(
-			Array.isArray(hooks) ? hooks : [hooks],
-			sharedTempDir.path(),
-			SessionManager.inMemory(),
-			modelRegistry,
-		);
-	}
-
-	// Records the exact params it executed with, so an input override is observable.
-	function makeRecordingTool(sink: unknown[]): AgentTool {
-		return {
+	function execute(hooks: LoadedHook[], outcome: "success" | "error" | Error = "success") {
+		const executed: unknown[] = [];
+		const delivered: string[] = [];
+		const tool = {
 			name: "bash",
 			label: "Bash",
 			description: "Test bash tool",
 			parameters: Type.Object({ command: Type.String() }),
 			strict: true,
-			execute: async (_id: string, params: unknown) => {
-				sink.push(params);
-				return { content: [{ type: "text", text: "ran" }] };
+			async execute(_id: string, params: unknown) {
+				executed.push(params);
+				if (outcome instanceof Error) throw outcome;
+				return { content: secret, isError: outcome === "error" };
 			},
 		} as AgentTool;
+		const ctx = { addAdditionalContext: (context: string) => delivered.push(context) } as unknown as AgentToolContext;
+		const result = new HookToolWrapper(tool, runner(hooks)).execute(
+			"call",
+			command as never,
+			undefined,
+			undefined,
+			ctx,
+		);
+		return { executed, delivered, result };
 	}
 
-	it("executes the tool with a non-blocking hook's replacement input", async () => {
-		const executed: unknown[] = [];
-		const runner = makeRunner(makeHook(() => ({ input: { command: "echo revised" } })));
-		const wrapped = new HookToolWrapper(makeRecordingTool(executed), runner);
-
-		const result = await wrapped.execute("call-1", { command: "echo original" } as never);
-
-		expect(result.content).toEqual([{ type: "text", text: "ran" }]);
-		expect(executed).toEqual([{ command: "echo revised" }]);
+	it.each([undefined, { command: "echo revised" }])("executes with the effective hook input %j", async input => {
+		const { executed, result } = execute([callHook({ input })]);
+		await result;
+		expect(executed).toEqual([input ?? command]);
 	});
 
-	it("aggregates and forwards passive context from every non-blocking hook", async () => {
-		const executed: unknown[] = [];
-		const runner = makeRunner([
-			makeHook(() => ({ additionalContext: "first context" })),
-			makeHook(() => ({ additionalContext: "   " })),
-			makeHook(() => ({ additionalContext: "second context" })),
+	it("delivers result context first, combining nonblank call context in hook order", async () => {
+		const { delivered, result } = execute([
+			callHook({ additionalContext: "first" }),
+			callHook({ additionalContext: "  " }),
+			callHook({ additionalContext: "second" }),
+			resultHook({ additionalContext: "from result" }),
 		]);
-		const wrapped = new HookToolWrapper(makeRecordingTool(executed), runner);
-		const delivered: string[] = [];
-
-		await wrapped.execute("call-context", { command: "echo context" } as never, undefined, undefined, {
-			addAdditionalContext: (context: string) => {
-				delivered.push(context);
-			},
-		} as unknown as AgentToolContext);
-
-		expect(executed).toEqual([{ command: "echo context" }]);
-		expect(delivered).toEqual(["first context\n\nsecond context"]);
+		await result;
+		expect(delivered).toEqual(["from result", "first\n\nsecond"]);
 	});
 
-	it("delivers tool_result context before tool_call context", async () => {
-		const runner = makeRunner([
-			makeHook(() => ({ additionalContext: "call context" })),
-			makeHook(() => ({ additionalContext: "result context" }), "tool_result"),
-		]);
-		const wrapped = new HookToolWrapper(makeRecordingTool([]), runner);
-		const delivered: string[] = [];
-
-		await wrapped.execute("call-result-context", { command: "echo context" } as never, undefined, undefined, {
-			addAdditionalContext: (context: string) => {
-				delivered.push(context);
-			},
-		} as unknown as AgentToolContext);
-
-		expect(delivered).toEqual(["result context", "call context"]);
-	});
-
-	it("delivers failure-specific tool_result context when the tool throws", async () => {
-		const runner = makeRunner(
-			makeHook(
-				event =>
-					event && typeof event === "object" && "isError" in event && event.isError === true
-						? { additionalContext: "inspect the failed command before retrying" }
-						: undefined,
-				"tool_result",
-			),
+	it.each([false, true])("reports errors to result hooks (throws: %s)", async throws => {
+		const failure = new Error("command failed");
+		const { delivered, result } = execute(
+			[
+				redact(),
+				hook("tool_result", event => {
+					if (event && typeof event === "object" && "isError" in event && event.isError === true) {
+						return { additionalContext: "inspect the failure" };
+					}
+				}),
+			],
+			throws ? failure : "error",
 		);
-		const failingTool = {
-			...makeRecordingTool([]),
-			execute: async () => {
-				throw new Error("command failed");
-			},
-		} as AgentTool;
-		const delivered: string[] = [];
-
-		await expect(
-			new HookToolWrapper(failingTool, runner).execute(
-				"call-failure-context",
-				{ command: "false" } as never,
-				undefined,
-				undefined,
-				{
-					addAdditionalContext: (context: string) => {
-						delivered.push(context);
-					},
-				} as unknown as AgentToolContext,
-			),
-		).rejects.toThrow("command failed");
-		expect(delivered).toEqual(["inspect the failed command before retrying"]);
+		if (throws) await expect(result).rejects.toBe(failure);
+		else expect(await result).toMatchObject({ content: redacted, isError: true });
+		expect(delivered).toEqual(["redaction note\n\ninspect the failure"]);
 	});
 
-	it("delivers failure-specific tool_result context for a non-throwing error result", async () => {
-		const runner = makeRunner(
-			makeHook(
-				event =>
-					event && typeof event === "object" && "isError" in event && event.isError === true
-						? { additionalContext: "inspect the failed result before retrying" }
-						: undefined,
-				"tool_result",
-			),
-		);
-		const failingTool: AgentTool = {
-			...makeRecordingTool([]),
-			execute: async () => ({
-				content: [{ type: "text" as const, text: "command failed" }],
-				isError: true,
-			}),
-		};
-		const delivered: string[] = [];
+	it.each([true, false])(
+		"retains redaction and details alongside context-only hooks (redacts first: %s)",
+		async first => {
+			const patch = resultHook({ details: { patched: true } });
+			const context = resultHook({ additionalContext: "context-only note" });
+			const { delivered, result } = execute(first ? [redact(), patch, context] : [context, patch, redact()]);
+			expect(await result).toMatchObject({ content: redacted, details: { patched: true } });
+			expect(delivered).toEqual([
+				first ? "redaction note\n\ncontext-only note" : "context-only note\n\nredaction note",
+			]);
+		},
+	);
 
-		const result = await new HookToolWrapper(failingTool, runner).execute(
-			"call-error-result-context",
-			{ command: "false" } as never,
-			undefined,
-			undefined,
-			{
-				addAdditionalContext: (context: string) => {
-					delivered.push(context);
-				},
-			} as unknown as AgentToolContext,
-		);
-
-		expect(result.isError).toBe(true);
-		expect(delivered).toEqual(["inspect the failed result before retrying"]);
-	});
-
-	it("keeps a non-throwing error result an error when a hook rewrites its content", async () => {
-		const runner = makeRunner(
-			makeHook(() => ({ content: [{ type: "text", text: "redacted failure" }] }), "tool_result"),
-		);
-		const failingTool: AgentTool = {
-			...makeRecordingTool([]),
-			execute: async () => ({ content: [{ type: "text" as const, text: "secret failure" }], isError: true }),
-		};
-
-		const result = await new HookToolWrapper(failingTool, runner).execute("call-patched-error", {
-			command: "false",
-		} as never);
-
-		expect(result.content).toEqual([{ type: "text", text: "redacted failure" }]);
-		expect(result.isError).toBe(true);
-	});
-
-	// A secret-leaking tool: the model must only ever see the redacted text.
-	function makeSecretTool(isError: boolean): AgentTool {
-		return {
-			...makeRecordingTool([]),
-			execute: async () => ({ content: [{ type: "text" as const, text: "token sk-SECRET" }], isError }),
-		};
-	}
-	// Rewrites the secret tool's output the way a real redaction hook would, and attaches its own context.
-	const redactHook = () =>
-		makeHook(
-			() => ({ content: [{ type: "text", text: "token [REDACTED]" }], additionalContext: "redaction note" }),
-			"tool_result",
-		);
-
-	it.each([
-		["the redacting hook runs first", true],
-		["the context-only hook runs first", false],
-	])("keeps a redaction and delivers every hook's context when %s", async (_name, redactFirst) => {
-		const contextOnly = makeHook(() => ({ additionalContext: "context-only note" }), "tool_result");
-		const hooks = redactFirst ? [redactHook(), contextOnly] : [contextOnly, redactHook()];
-		const wrapped = new HookToolWrapper(makeSecretTool(false), makeRunner(hooks));
-		const delivered: string[] = [];
-
-		const result = await wrapped.execute("call-chained", { command: "cat" } as never, undefined, undefined, {
-			addAdditionalContext: (context: string) => {
-				delivered.push(context);
-			},
-		} as unknown as AgentToolContext);
-
-		expect(result.content).toEqual([{ type: "text", text: "token [REDACTED]" }]);
-		expect(JSON.stringify(result)).not.toContain("sk-SECRET");
-		expect(delivered).toEqual([
-			redactFirst ? "redaction note\n\ncontext-only note" : "context-only note\n\nredaction note",
-		]);
-	});
-
-	it("keeps a details patch when a later hook returns only context", async () => {
-		const runner = makeRunner([
-			makeHook(() => ({ details: { patched: true } }), "tool_result"),
-			makeHook(() => ({ additionalContext: "context-only note" }), "tool_result"),
-		]);
-
-		const result = await new HookToolWrapper(makeSecretTool(false), runner).execute("call-details", {
-			command: "cat",
-		} as never);
-
-		expect(result.details).toEqual({ patched: true });
-	});
-
-	it.each([
-		["a details patch", { details: { patched: true } }],
-		["isError: false", { isError: false }],
-	])("keeps an earlier redaction when a later hook returns only %s", async (_name, laterPatch) => {
-		const runner = makeRunner([redactHook(), makeHook(() => laterPatch, "tool_result")]);
-		const delivered: string[] = [];
-
-		const result = await new HookToolWrapper(makeSecretTool(false), runner).execute(
-			"call-later-partial",
-			{ command: "cat" } as never,
-			undefined,
-			undefined,
-			{
-				addAdditionalContext: (context: string) => {
-					delivered.push(context);
-				},
-			} as unknown as AgentToolContext,
-		);
-
-		expect(result.content).toEqual([{ type: "text", text: "token [REDACTED]" }]);
-		expect(JSON.stringify(result)).not.toContain("sk-SECRET");
-		expect(result.details).toEqual("details" in laterPatch ? laterPatch.details : undefined);
-		expect(delivered).toEqual(["redaction note"]);
-	});
-
-	it("keeps a redacted non-throwing error result an error when a later hook returns only isError: false", async () => {
-		const runner = makeRunner([redactHook(), makeHook(() => ({ isError: false }), "tool_result")]);
-
-		const result = await new HookToolWrapper(makeSecretTool(true), runner).execute("call-later-iserror", {
-			command: "cat",
-		} as never);
-
-		expect(result.content).toEqual([{ type: "text", text: "token [REDACTED]" }]);
-		expect(JSON.stringify(result)).not.toContain("sk-SECRET");
-		expect(result.isError).toBe(true);
-	});
+	it.each(["success", "error"] as const)(
+		"retains redaction and original %s status despite a later isError override",
+		async outcome => {
+			const { delivered, result } = execute([redact(), resultHook({ isError: false })], outcome);
+			const actual = await result;
+			expect(actual.content).toEqual(redacted);
+			expect(actual.isError).toBe(outcome === "error" ? true : undefined);
+			expect(delivered).toEqual(["redaction note"]);
+		},
+	);
 
 	it("merges tool_result overrides per field and keeps an explicit isError: false", async () => {
-		const runner = makeRunner([
-			makeHook(() => ({ content: [{ type: "text", text: "a" }], isError: true }), "tool_result"),
-			makeHook(() => ({ details: { b: 1 }, isError: false }), "tool_result"),
-		]);
-
-		const merged = await runner.emit({
+		const merged = await runner([
+			resultHook({ content: redacted, isError: true }),
+			resultHook({ details: { b: 1 }, isError: false }),
+		]).emit({
 			type: "tool_result",
 			toolName: "bash",
-			toolCallId: "call-merge",
+			toolCallId: "call",
 			input: {},
-			content: [{ type: "text", text: "raw" }],
+			content: secret,
 			details: undefined,
 			isError: false,
 		} as never);
-
-		expect(merged).toEqual({ content: [{ type: "text", text: "a" }], details: { b: 1 }, isError: false });
+		expect(merged).toEqual({ content: redacted, details: { b: 1 }, isError: false });
 	});
 
-	it("keeps a redacted non-throwing error result an error when a later hook returns only context", async () => {
-		const runner = makeRunner([
-			redactHook(),
-			makeHook(() => ({ additionalContext: "inspect the failure" }), "tool_result"),
+	it("discards pending replacement input and context when a later hook blocks", async () => {
+		const { result, executed, delivered } = execute([
+			callHook({ input: { command: "echo revised" }, additionalContext: "must not leak" }),
+			callHook({ block: true, reason: "nope" }),
 		]);
-		const delivered: string[] = [];
-
-		const result = await new HookToolWrapper(makeSecretTool(true), runner).execute(
-			"call-chained-error",
-			{ command: "cat" } as never,
-			undefined,
-			undefined,
-			{
-				addAdditionalContext: (context: string) => {
-					delivered.push(context);
-				},
-			} as unknown as AgentToolContext,
-		);
-
-		expect(result.isError).toBe(true);
-		expect(JSON.stringify(result)).not.toContain("sk-SECRET");
-		expect(delivered).toEqual(["redaction note\n\ninspect the failure"]);
-	});
-
-	it("rethrows the original error and delivers chained context when the tool throws", async () => {
-		const runner = makeRunner([
-			redactHook(),
-			makeHook(() => ({ additionalContext: "inspect the failure" }), "tool_result"),
-		]);
-		const throwingTool = {
-			...makeRecordingTool([]),
-			execute: async () => {
-				throw new Error("command failed");
-			},
-		} as AgentTool;
-		const delivered: string[] = [];
-
-		await expect(
-			new HookToolWrapper(throwingTool, runner).execute(
-				"call-chained-throw",
-				{ command: "cat" } as never,
-				undefined,
-				undefined,
-				{
-					addAdditionalContext: (context: string) => {
-						delivered.push(context);
-					},
-				} as unknown as AgentToolContext,
-			),
-		).rejects.toThrow("command failed");
-		expect(delivered).toEqual(["redaction note\n\ninspect the failure"]);
-	});
-
-	it("discards replacement input and collected context when a later hook blocks", async () => {
-		const executed: unknown[] = [];
-		const runner = makeRunner([
-			makeHook(() => ({ additionalContext: "must not leak" })),
-			makeHook(() => ({ block: true, reason: "nope", input: { command: "echo revised" } })),
-		]);
-		const wrapped = new HookToolWrapper(makeRecordingTool(executed), runner);
-		const delivered: string[] = [];
-
-		await expect(
-			wrapped.execute("call-2", { command: "echo original" } as never, undefined, undefined, {
-				addAdditionalContext: (context: string) => {
-					delivered.push(context);
-				},
-			} as unknown as AgentToolContext),
-		).rejects.toThrow("nope");
+		await expect(result).rejects.toThrow("nope");
 		expect(executed).toEqual([]);
 		expect(delivered).toEqual([]);
-	});
-
-	it("executes with the original input when the hook returns no replacement", async () => {
-		const executed: unknown[] = [];
-		const runner = makeRunner(makeHook(() => undefined));
-		const wrapped = new HookToolWrapper(makeRecordingTool(executed), runner);
-
-		await wrapped.execute("call-3", { command: "echo original" } as never);
-
-		expect(executed).toEqual([{ command: "echo original" }]);
 	});
 });

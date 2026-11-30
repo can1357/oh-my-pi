@@ -25,10 +25,10 @@
 
 use std::ops::{ControlFlow, Range};
 
-use xutf::GeneralCategoryGroup as GCG;
+use xutf::{GeneralCategoryGroup as GCG, Unit};
 
 use super::{cls, decode_at, digits_end, ws_end};
-use crate::utok::utf::Unit;
+use crate::utok::decode;
 
 /// Split `units` into pieces of the full three-stage chain, in order,
 /// covering the input exactly.
@@ -46,7 +46,7 @@ pub fn try_for_each_piece_range<U: Unit>(
 	units: &[U],
 	f: &mut impl FnMut(Range<usize>) -> ControlFlow<()>,
 ) -> ControlFlow<()> {
-	isolated_until(units, 0, digits_end, &mut |r1| {
+	isolated_until(units, 0, |units, pos| digits_end(units, pos, 3), &mut |r1| {
 		isolated_until(&units[r1.clone()], r1.start, cjk_end, &mut |r2| {
 			isolated_until(&units[r2.clone()], r2.start, main_end, f)
 		})
@@ -78,7 +78,7 @@ fn isolated_until<U: Unit>(
 				pos = end;
 				gap = end;
 			},
-			None => pos += U::decode(piece, pos).1,
+			None => pos += decode(piece, pos).1,
 		}
 	}
 	if gap < piece.len() {
@@ -210,7 +210,7 @@ mod tests {
 			let mut s = String::new();
 			let mut i = 0;
 			while i < p.len() {
-				let (c, l) = U::decode(p, i);
+				let (c, l) = decode(p, i);
 				s.push(c);
 				i += l;
 			}

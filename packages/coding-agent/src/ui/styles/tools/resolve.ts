@@ -1,9 +1,4 @@
-/**
- * `resolve`: the call as `⏳ Resolve: apply ⟦proposed -> resolved⟧ reason`
- * wrapped to the width (the reason cut to {@link REASON_CHARS}); the result
- * as a reverse-video banner in its tone: blank, `✓ Accept: summary ⟦tool⟧`,
- * blank, the reason in italics, blank.
- */
+/** `resolve`: the call as one wrapped status row; the result as a reverse-video banner in its tone. */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { replaceTabs, wrap } from "@oh-my-pi/pi-tui/text/width";

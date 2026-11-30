@@ -1,10 +1,4 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
-/**
- * `tui.screen: fullscreen` on a real terminal core: the session draws on the alternate screen with
- * the composer pinned to the bottom, PageUp/the wheel scroll the transcript while the composer
- * stays editable, Enter follows the tail again, and stopping leaves the transcript on the normal
- * screen without erasing the shell's scrollback.
- */
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { initTheme } from "../src/ui/theme/service";
@@ -40,8 +34,6 @@ describe("fullscreen screen mode", () => {
 		const bottom = term.screen().at(-1);
 		term.press("pageup");
 		await term.waitFor(rows => !rows.some(row => row.includes("line 39")));
-		expect(term.screen().some(row => row.includes("line 39"))).toBe(false);
-		// The dock did not move, and typing lands in the composer without leaving the scrolled view.
 		expect(term.screen().at(-1)).toBe(bottom);
 		term.type("draft");
 		await term.waitFor(() => term.frame.composer.text() === "draft");
@@ -71,12 +63,14 @@ describe("fullscreen screen mode", () => {
 			));
 		}
 		await term.waitFor(rows => rows.some(row => row.includes("reply 2:19")));
-		term.press("alt+pageup");
-		await term.waitFor(rows => rows.slice(0, 2).some(row => row.includes("prompt 2")));
-		term.press("alt+pageup");
-		await term.waitFor(rows => rows.slice(0, 2).some(row => row.includes("prompt 1")));
-		term.press("alt+pagedown");
-		await term.waitFor(rows => rows.slice(0, 2).some(row => row.includes("prompt 2")));
+		for (const [key, prompt] of [
+			["alt+pageup", "prompt 2"],
+			["alt+pageup", "prompt 1"],
+			["alt+pagedown", "prompt 2"],
+		]) {
+			term.press(key);
+			await term.waitFor(rows => rows.slice(0, 2).some(row => row.includes(prompt)));
+		}
 	});
 
 	it("reports the wheel and scrolls with it", async () => {

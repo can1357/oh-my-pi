@@ -2,17 +2,13 @@ import { describe, expect, it } from "bun:test";
 import { streamGoogle } from "@oh-my-pi/pi-ai/providers/google";
 import { CONTINUATION_MAX_ATTEMPTS } from "@oh-my-pi/pi-ai/providers/google-shared";
 import type { AssistantMessage, Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { bodyFetch, sseResponse } from "./helpers/tai12";
+import { userMessage, testModel } from "./helpers/uai7";
 
 // Gemini 4 Hydrogen ends each 65,536-token segment of a longer generation with
 // `finishReason: CONTINUATION` and a `continuationToken`; resending the request with the
 // token streams the next segment. Each segment reports only its own usage, and its prompt
 // is the original prompt plus all output so far (as measured live).
-
-function sse(...chunks: unknown[]): Response {
-	const body = chunks.map(chunk => `data: ${JSON.stringify(chunk)}\n\n`).join("");
-	return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
-}
 
 const firstSegment = [
 	{
@@ -49,31 +45,17 @@ const tokenlessContinuation = {
 	usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 3, totalTokenCount: 13 },
 };
 
-const context: Context = { messages: [{ role: "user", content: "How many?", timestamp: 1 }] };
+const context: Context = { messages: [userMessage("How many?", 1)] };
 
-const genaiModel: Model<"google-generative-ai"> = buildModel({
+const genaiModel: Model<"google-generative-ai"> = testModel({
 	id: "gemini-4-hydrogen",
 	name: "Gemini 4 Hydrogen",
 	api: "google-generative-ai",
 	provider: "google",
-	baseUrl: "",
 	reasoning: true,
-	input: ["text"],
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 	contextWindow: 1_048_576,
 	maxTokens: 65_536,
 });
-
-function recordingFetch(responses: Response[]): { fetch: FetchImpl; bodies: Record<string, unknown>[] } {
-	const bodies: Record<string, unknown>[] = [];
-	const fetch: FetchImpl = async (_input, init) => {
-		bodies.push(JSON.parse(String(init?.body)));
-		const response = responses.shift();
-		if (!response) throw new Error("unexpected request");
-		return response;
-	};
-	return { fetch, bodies };
-}
 
 const overloaded = () => new Response("overloaded", { status: 503 });
 
@@ -116,18 +98,24 @@ function expectOneGeneration(result: AssistantMessage): void {
 }
 
 describe("Google output continuation (Gemini API path)", () => {
-	it("resends the request with the continuation token and streams both segments as one message", async () => {
-		const { fetch, bodies } = recordingFetch([sse(...firstSegment), sse(...secondSegment)]);
-		const result = await streamGoogle(genaiModel, context, { apiKey: "k", fetch }).result();
-
-		expectOneGeneration(result);
-		expect(bodies).toHaveLength(2);
-		expect(bodies[0].continuationToken).toBeUndefined();
-		expect(bodies[1]).toEqual({ ...bodies[0], continuationToken: "tok-1" });
-	});
+	it.each([false, true])(
+		"resumes with the same request and combines accounting; transient failure: %s",
+		async retry => {
+			const { fetch, bodies } = bodyFetch((_body, attempt) => {
+				if (attempt === 1) return sseResponse(firstSegment);
+				if (retry && attempt === 2) return overloaded();
+				return sseResponse(secondSegment);
+			});
+			const result = await streamGoogle(genaiModel, context, { apiKey: "k", fetch, maxRetryDelayMs: 0 }).result();
+			expectOneGeneration(result);
+			expect(bodies).toHaveLength(retry ? 3 : 2);
+			expect(bodies[0].continuationToken).toBeUndefined();
+			for (const body of bodies.slice(1)) expect(body).toEqual({ ...bodies[0], continuationToken: "tok-1" });
+		},
+	);
 
 	it("ends a CONTINUATION without a token as cut short, not as a failure", async () => {
-		const { fetch, bodies } = recordingFetch([sse(tokenlessContinuation)]);
+		const { fetch, bodies } = bodyFetch(() => sseResponse([tokenlessContinuation]));
 		const result = await streamGoogle(genaiModel, context, { apiKey: "k", fetch }).result();
 
 		expect(bodies).toHaveLength(1);
@@ -135,17 +123,8 @@ describe("Google output continuation (Gemini API path)", () => {
 		expect(result.content.filter(block => block.type === "text").map(block => block.text)).toEqual(["Partial"]);
 	});
 
-	it("retries a resume that fails transiently instead of discarding the streamed segment", async () => {
-		const { fetch, bodies } = recordingFetch([sse(...firstSegment), overloaded(), sse(...secondSegment)]);
-		const result = await streamGoogle(genaiModel, context, { apiKey: "k", fetch, maxRetryDelayMs: 0 }).result();
-
-		expectOneGeneration(result);
-		expect(bodies).toHaveLength(3);
-		expect(bodies[2]).toEqual(bodies[1]);
-	});
-
 	it("ends with a timeout error when a resume request never returns headers", async () => {
-		const { fetch, resumeInits } = stalledResumeFetch(sse(...firstSegment));
+		const { fetch, resumeInits } = stalledResumeFetch(sseResponse(firstSegment));
 		const result = await streamGoogle(genaiModel, context, {
 			apiKey: "k",
 			fetch,

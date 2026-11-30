@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as crypto from "node:crypto";
 import {
 	clearProgramResume,
@@ -11,7 +11,7 @@ import {
 	resetProgramResumeForTests,
 } from "@oh-my-pi/pi-coding-agent/utils/program-resume";
 import { getProgramResumeToken, OSC_7577_TOKEN_ENV } from "@oh-my-pi/pi-coding-agent/utils/program-resume-token";
-import { setTerminalHeadless } from "@oh-my-pi/pi-utils";
+import { captureTerminalWrites } from "./helpers/Ucodingagen27";
 
 const SPEC_TOKEN = "dummy-token-replace-me";
 const SPEC_TIME = 1_795_543_200;
@@ -41,31 +41,21 @@ function decodeArgv(raw: string): string[] {
 }
 
 describe("OSC 7577 program resume reporting", () => {
-	let writes: string[] = [];
-	let prevHeadless = false;
-	let ttyDescriptor: PropertyDescriptor | undefined;
+	let writes: string[];
+	let restoreTerminal: () => void;
 	let prevToken: string | undefined;
 
 	beforeEach(() => {
 		resetProgramResumeForTests();
 		prevToken = process.env[OSC_7577_TOKEN_ENV];
-		prevHeadless = setTerminalHeadless(false);
-		ttyDescriptor = Object.getOwnPropertyDescriptor(process.stdout, "isTTY");
-		Object.defineProperty(process.stdout, "isTTY", { value: true, configurable: true });
-		writes = [];
-		spyOn(process.stdout, "write").mockImplementation((chunk: unknown) => {
-			writes.push(typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk as Uint8Array));
-			return true;
-		});
+		({ writes, restore: restoreTerminal } = captureTerminalWrites());
 	});
 
 	afterEach(() => {
 		resetProgramResumeForTests();
 		if (prevToken === undefined) delete process.env[OSC_7577_TOKEN_ENV];
 		else process.env[OSC_7577_TOKEN_ENV] = prevToken;
-		if (ttyDescriptor) Object.defineProperty(process.stdout, "isTTY", ttyDescriptor);
-		else Reflect.deleteProperty(process.stdout, "isTTY");
-		setTerminalHeadless(prevHeadless);
+		restoreTerminal();
 	});
 
 	it("matches the OSC 7577 specification test vectors byte for byte", () => {
@@ -88,27 +78,31 @@ describe("OSC 7577 program resume reporting", () => {
 		);
 	});
 
-	it("captures and removes OSC7577_TOKEN from process.env and reports --restore as session materializes", () => {
-		process.env[OSC_7577_TOKEN_ENV] = SPEC_TOKEN;
-		const state: { sessionFile: string | undefined; cwd: string; now: number } = {
-			sessionFile: undefined,
-			cwd: "/tmp/work-a",
-			now: SPEC_TIME,
-		};
-
+	function start(sessionFile?: string, cwd = "/tmp/work-a", launchArgs: string[] = []) {
+		const state = { sessionFile, cwd, now: SPEC_TIME };
 		initProgramResume({
 			sessionFile: () => state.sessionFile,
 			cwd: () => state.cwd,
 			baseCmd: () => ["/usr/local/bin/omp"],
-			launchArgs: () => ["--model", "opus", "initial prompt"],
+			launchArgs: () => launchArgs,
 			nowSeconds: () => state.now,
 		});
+		return state;
+	}
+
+	function latest(count: number) {
+		expect(writes).toHaveLength(count);
+		return parseOsc7577(writes[count - 1], SPEC_TOKEN);
+	}
+
+	it("captures and removes OSC7577_TOKEN and reports --restore when the session materializes", () => {
+		process.env[OSC_7577_TOKEN_ENV] = SPEC_TOKEN;
+		const state = start(undefined, "/tmp/work-a", ["--model", "opus", "initial prompt"]);
 
 		// Token must be removed from process.env so child processes never inherit it.
 		expect(process.env[OSC_7577_TOKEN_ENV]).toBeUndefined();
 		expect(getProgramResumeToken()).toBe(SPEC_TOKEN);
-		expect(writes).toHaveLength(1);
-		const first = parseOsc7577(writes[0], SPEC_TOKEN);
+		const first = latest(1);
 		expect(decodeArgv(first.argv)).toEqual(["/usr/local/bin/omp", "--model", "opus"]);
 		expect(Buffer.from(first.cwd, "base64").toString("utf8")).toBe("/tmp/work-a");
 
@@ -120,8 +114,7 @@ describe("OSC 7577 program resume reporting", () => {
 		state.sessionFile = "/tmp/sessions/abc.jsonl";
 		state.now += 5;
 		reportProgramResume();
-		expect(writes).toHaveLength(2);
-		const second = parseOsc7577(writes[1], SPEC_TOKEN);
+		const second = latest(2);
 		expect(decodeArgv(second.argv)).toEqual([
 			"/usr/local/bin/omp",
 			"--model",
@@ -134,22 +127,19 @@ describe("OSC 7577 program resume reporting", () => {
 		state.cwd = "/tmp/work-b";
 		state.now += 5;
 		reportProgramResume();
-		expect(writes).toHaveLength(3);
-		const third = parseOsc7577(writes[2], SPEC_TOKEN);
+		const third = latest(3);
 		expect(Buffer.from(third.cwd, "base64").toString("utf8")).toBe("/tmp/work-b");
 
 		// Resending after SIGCONT emits a fresh timestamp even when command and cwd are unchanged.
 		state.now += 10;
 		resendProgramResume();
-		expect(writes).toHaveLength(4);
-		const fourth = parseOsc7577(writes[3], SPEC_TOKEN);
+		const fourth = latest(4);
 		expect(fourth.time).toBe(String(SPEC_TIME + 20));
 
 		// User quit clears the record; subsequent reports are latched off.
 		state.now += 1;
 		clearProgramResume();
-		expect(writes).toHaveLength(5);
-		const cleared = parseOsc7577(writes[4], SPEC_TOKEN);
+		const cleared = latest(5);
 		expect(cleared.clear).toBe("1");
 
 		state.cwd = "/tmp/work-c";
@@ -159,44 +149,29 @@ describe("OSC 7577 program resume reporting", () => {
 
 	it("does not clear on disposeProgramResume (/restart or non-user teardown) and clears when a command cannot be reported", () => {
 		process.env[OSC_7577_TOKEN_ENV] = SPEC_TOKEN;
-		let sessionFile: string | undefined = "/tmp/sessions/ok.jsonl";
-		let cwd = "/tmp/work";
-
-		initProgramResume({
-			sessionFile: () => sessionFile,
-			cwd: () => cwd,
-			baseCmd: () => ["/usr/local/bin/omp"],
-			launchArgs: () => [],
-			nowSeconds: () => SPEC_TIME,
-		});
+		const state = start("/tmp/sessions/ok.jsonl");
 		expect(writes).toHaveLength(1);
 
 		// Unreportable command (oversized path > 2048 bytes) clears the earlier record.
-		sessionFile = `/tmp/${"a".repeat(2000)}.jsonl`;
+		state.sessionFile = `/tmp/${"a".repeat(2000)}.jsonl`;
 		reportProgramResume();
-		expect(writes).toHaveLength(2);
-		expect(parseOsc7577(writes[1], SPEC_TOKEN).clear).toBe("1");
+		expect(latest(2).clear).toBe("1");
 
 		// Valid command reports again; disposeProgramResume latches without clearing.
-		sessionFile = "/tmp/sessions/ok2.jsonl";
+		state.sessionFile = "/tmp/sessions/ok2.jsonl";
 		reportProgramResume();
 		expect(writes).toHaveLength(3);
 		disposeProgramResume();
 		expect(writes).toHaveLength(3);
-		cwd = "/tmp/other";
+		state.cwd = "/tmp/other";
 		reportProgramResume();
 		expect(writes).toHaveLength(3);
 	});
 
-	it("writes nothing when OSC7577_TOKEN is absent or malformed", () => {
-		process.env[OSC_7577_TOKEN_ENV] = "too-short";
-		initProgramResume({
-			sessionFile: () => "/tmp/s.jsonl",
-			cwd: () => "/tmp",
-			baseCmd: () => ["/usr/local/bin/omp"],
-			launchArgs: () => [],
-			nowSeconds: () => SPEC_TIME,
-		});
+	it.each([undefined, "too-short"])("writes nothing for an invalid resume token (%s)", token => {
+		if (token === undefined) delete process.env[OSC_7577_TOKEN_ENV];
+		else process.env[OSC_7577_TOKEN_ENV] = token;
+		start("/tmp/s.jsonl", "/tmp");
 		expect(process.env[OSC_7577_TOKEN_ENV]).toBeUndefined();
 		expect(writes).toHaveLength(0);
 	});

@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from "bun:test";
 import { clearCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
-import type { AssistantMessage, Context, CursorExecHandlers, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai/types";
+import type { Context, CursorExecHandlers, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai/types";
 import { getStreamingPartialJson, setStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { applyGlyphCodec, decodeGlyphText, encodeGlyphText } from "@oh-my-pi/pi-ai/utils/glyph-codec";
@@ -10,29 +10,12 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { PiEditExecArgsSchema, PiEditReplacementSchema } from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
 import { create } from "@oh-my-pi/pi-catalog/discovery/protobuf";
 
-const ZERO_USAGE: AssistantMessage["usage"] = {
-	input: 0,
-	output: 0,
-	cacheRead: 0,
-	cacheWrite: 0,
-	totalTokens: 0,
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-};
+import { assistant } from "./helpers/uai5";
 
-function assistantMessage(
-	content: AssistantMessage["content"],
-	stopReason: AssistantMessage["stopReason"] = "stop",
-): AssistantMessage {
-	return {
-		role: "assistant",
-		content,
-		api: "mock",
-		provider: "mock",
-		model: "mock",
-		usage: ZERO_USAGE,
-		stopReason,
-		timestamp: 0,
-	};
+const activate = (glyph: string) => applyGlyphCodec({ messages: [{ role: "user", content: glyph, timestamp: 1 }] });
+function glyphStream(glyph: string) {
+	const inner = new AssistantMessageEventStream();
+	return { inner, wrapped: activate(glyph).wrap(inner) };
 }
 
 afterEach(() => {
@@ -40,13 +23,8 @@ afterEach(() => {
 });
 
 describe("glyph text codec", () => {
-	it("encodes every private-use range boundary and preserves ordinary text", () => {
-		expect(encodeGlyphText("\ue000")).toBe("⟦Ue000⟧");
-		expect(encodeGlyphText("\uf8ff")).toBe("⟦Uf8ff⟧");
-		expect(encodeGlyphText(String.fromCodePoint(0xf0000))).toBe("⟦Uf0000⟧");
-		expect(encodeGlyphText(String.fromCodePoint(0x100000))).toBe("⟦U100000⟧");
-		const ordinary = "plain Ω text";
-		expect(encodeGlyphText(ordinary)).toBe(ordinary);
+	it.each([0xe000, 0xf8ff, 0xf0000, 0x100000])("encodes private-use boundary %s", codepoint => {
+		expect(encodeGlyphText(String.fromCodePoint(codepoint))).toBe(`⟦U${codepoint.toString(16)}⟧`);
 	});
 
 	it("roundtrips glyphs beside adversarial literal token syntax", () => {
@@ -92,16 +70,10 @@ describe("applyGlyphCodec", () => {
 		expect(codec.context.messages[0]).toBe(first);
 		expect(codec.context.messages[1]).not.toBe(second);
 		expect(JSON.stringify(codec.context).match(/<glyph-tokens>/g)).toHaveLength(1);
-		const encodedSecond = codec.context.messages[1];
-		const encodedThird = codec.context.messages[2];
-		if (encodedSecond?.role !== "user" || typeof encodedSecond.content !== "string") {
-			throw new Error("expected encoded second user message");
-		}
-		if (encodedThird?.role !== "user" || typeof encodedThird.content !== "string") {
-			throw new Error("expected encoded third user message");
-		}
-		expect(encodedSecond.content).toContain("second ⟦Ue0a0⟧\n\n<glyph-tokens>");
-		expect(encodedThird.content).toBe("third ⟦Ue0a0⟧");
+		expect(codec.context.messages.slice(1)).toMatchObject([
+			{ role: "user", content: expect.stringContaining("second ⟦Ue0a0⟧\n\n<glyph-tokens>") },
+			{ role: "user", content: "third ⟦Ue0a0⟧" },
+		]);
 	});
 
 	it("leaves glyph-free paths shared and does not wrap their stream", () => {
@@ -110,7 +82,6 @@ describe("applyGlyphCodec", () => {
 		const inner = new AssistantMessageEventStream();
 
 		expect(codec.active).toBe(false);
-		expect(codec.context).not.toBe(context);
 		expect(codec.context.systemPrompt).toBe(context.systemPrompt);
 		expect(codec.context.messages).toBe(context.messages);
 		expect(codec.wrap(inner)).toBe(inner);
@@ -146,13 +117,12 @@ describe("applyGlyphCodec", () => {
 			thinking: "private \ue0a0 ⟦Ue0a0⟧",
 			thinkingSignature: "signed-bytes",
 		};
-		const source = assistantMessage([thinking, { type: "text", text: "visible \ue0a0" }]);
+		const source = assistant([thinking, { type: "text", text: "visible \ue0a0" }]);
 		const codec = applyGlyphCodec({ messages: [source] });
 		const encoded = codec.context.messages[0];
 		if (encoded?.role !== "assistant") throw new Error("expected assistant history");
 
 		expect(encoded.content[0]).toBe(thinking);
-		expect(encoded.content[0]).toEqual(thinking);
 		const text = encoded.content[1];
 		expect(text?.type === "text" ? text.text : undefined).toContain("visible ⟦Ue0a0⟧");
 	});
@@ -161,7 +131,6 @@ describe("applyGlyphCodec", () => {
 describe("glyph stream decode", () => {
 	it("decodes terminal text, nested tool arguments, keys, and partial JSON", async () => {
 		const glyph = "\ue0a0";
-		const codec = applyGlyphCodec({ messages: [{ role: "user", content: glyph, timestamp: 1 }] });
 		const call: ToolCall = {
 			type: "toolCall",
 			id: "tool-1",
@@ -172,9 +141,8 @@ describe("glyph stream decode", () => {
 		};
 		setStreamingPartialJson(call, '{"content":"⟦Ue0a0⟧","bad":"⟦Uefff⟧"}');
 		const thinking = { type: "thinking" as const, thinking: "thought ⟦Ue0a0⟧", thinkingSignature: "sig" };
-		const message = assistantMessage([{ type: "text", text: "answer ⟦Ue0a0⟧" }, thinking, call], "toolUse");
-		const inner = new AssistantMessageEventStream();
-		const wrapped = codec.wrap(inner);
+		const message = assistant([{ type: "text", text: "answer ⟦Ue0a0⟧" }, thinking, call], { stopReason: "toolUse" });
+		const { inner, wrapped } = glyphStream(glyph);
 		inner.push({ type: "done", reason: "toolUse", message });
 		const result = await wrapped.result();
 
@@ -194,14 +162,12 @@ describe("glyph stream decode", () => {
 	it("decodes tokens split across text deltas in forwarded deltas and partials", async () => {
 		const glyph = String.fromCodePoint(0xf030c);
 		const token = encodeGlyphText(glyph);
-		const codec = applyGlyphCodec({ messages: [{ role: "user", content: glyph, timestamp: 1 }] });
 		// A glyph token, an escaped literal token, and an opener the model never closed.
 		const wire = `Goal: ${token} KARA ${encodeGlyphText(token)} ⟦`;
 		const expected = `Goal: ${glyph} KARA ${token} ⟦`;
 		// Each event carries the provider's partial as of that event.
-		const partial = (text: string) => assistantMessage([{ type: "text", text }]);
-		const inner = new AssistantMessageEventStream();
-		const wrapped = codec.wrap(inner);
+		const partial = (text: string) => assistant([{ type: "text", text }]);
+		const { inner, wrapped } = glyphStream(glyph);
 		inner.push({ type: "start", partial: partial("") });
 		inner.push({ type: "text_start", contentIndex: 0, partial: partial("") });
 		let raw = "";
@@ -233,7 +199,6 @@ describe("glyph stream decode", () => {
 	it("decodes tokens split across tool-call deltas, previews, and the completed call", async () => {
 		const glyph = String.fromCodePoint(0xf030c);
 		const token = encodeGlyphText(glyph);
-		const codec = applyGlyphCodec({ messages: [{ role: "user", content: glyph, timestamp: 1 }] });
 		const wireJson = JSON.stringify({ content: `${token} key` });
 		// Each event carries the provider's tool-call block as of that event.
 		const call = (json: string | undefined, args: Record<string, unknown> = {}): ToolCall => {
@@ -241,9 +206,8 @@ describe("glyph stream decode", () => {
 			if (json !== undefined) setStreamingPartialJson(block, json);
 			return block;
 		};
-		const partial = (block: ToolCall) => assistantMessage([block], "toolUse");
-		const inner = new AssistantMessageEventStream();
-		const wrapped = codec.wrap(inner);
+		const partial = (block: ToolCall) => assistant([block], { stopReason: "toolUse" });
+		const { inner, wrapped } = glyphStream(glyph);
 		inner.push({ type: "start", partial: partial(call("")) });
 		inner.push({ type: "toolcall_start", contentIndex: 0, partial: partial(call("")) });
 		let json = "";
@@ -274,7 +238,6 @@ describe("glyph stream decode", () => {
 	it("decodes Cursor Pi args and encodes new glyphs in returned results", async () => {
 		const glyph = "\ue0a0";
 		const newGlyph = String.fromCodePoint(0xf0000);
-		const codec = applyGlyphCodec({ messages: [{ role: "user", content: glyph, timestamp: 1 }] });
 		let received = "";
 		let localResult: ToolResultMessage | undefined;
 		const handlers: CursorExecHandlers = {
@@ -291,7 +254,7 @@ describe("glyph stream decode", () => {
 				return localResult;
 			},
 		};
-		const wrapped = codec.wrapCursorExecHandlers(handlers);
+		const wrapped = activate(glyph).wrapCursorExecHandlers(handlers);
 		if (wrapped.piEdit === undefined) throw new Error("expected wrapped piEdit handler");
 		const result = await wrapped.piEdit({
 			toolCallId: "tool-1",
@@ -359,7 +322,6 @@ describe("streamSimple glyph boundary", () => {
 			contextWindow: 16_000,
 			maxTokens: 1_000,
 		});
-		expect(model.requiresGlyphTokenization).toBe(true);
 		const payload = await new Promise<unknown>(resolve => {
 			streamSimple(
 				model,

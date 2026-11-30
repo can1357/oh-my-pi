@@ -1,9 +1,7 @@
 import { afterAll, describe, expect, it } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { Terminal as VirtualTerminal } from "@oh-my-pi/pi-utils/vterm";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { TempDir } from "@oh-my-pi/pi-utils";
 
 const restoreTheme = currentTheme();
 afterAll(() => setCurrentTheme(restoreTheme));
@@ -18,7 +16,8 @@ function terminalLines(terminal: VirtualTerminal): (string | undefined)[] {
 
 describe.skipIf(process.platform === "win32")("fatal stderr terminal handoff", () => {
 	it("closes the native surface and consumes its outstanding ack before reporting a fatal rejection", async () => {
-		const home = await mkdtemp(join(tmpdir(), "omp-fatal-tern-"));
+		using homeDir = TempDir.createSync("@omp-fatal-tern-");
+		const home = homeDir.path();
 		const closed = Promise.withResolvers<void>();
 		let output = "";
 		let answered = 0;
@@ -85,10 +84,8 @@ exit "$code"`;
 			const modes = output.indexOf("\x1b[?2004l", close);
 			const fence = output.indexOf("\x1b[c", modes);
 			const report = output.indexOf("[Unhandled Rejection] Error: unhandled native PTY fixture");
-			expect(close).toBeGreaterThan(-1);
-			expect(modes).toBeGreaterThan(close);
-			expect(fence).toBeGreaterThan(modes);
-			expect(report).toBeGreaterThan(fence);
+			// Order: close surface, restore modes, fence, then the report.
+			expect([close > -1, modes > close, fence > modes, report > fence]).toEqual([true, true, true, true]);
 			expect(output).not.toContain('"ev":"ack"');
 			expect(output.slice(report)).not.toContain("fatal-tui.ts:");
 			const log = /Details: ([^\r\n]+)/.exec(output.slice(report))?.[1];
@@ -100,7 +97,6 @@ exit "$code"`;
 		} finally {
 			terminal.close();
 			await closed.promise;
-			await rm(home, { recursive: true, force: true });
 		}
 	}, 30_000);
 
@@ -125,24 +121,19 @@ exit "$code"`;
 						written.resolve();
 					});
 				},
-				exit() {
-					closed.resolve();
-				},
+				exit: () => closed.resolve(),
 			});
 			try {
 				const proc = Bun.spawn([process.execPath, `${import.meta.dir}/fixtures/fatal-tui.ts`, `--${mode}`], {
 					cwd: process.cwd(),
-					// This is a real-terminal contract test: shed the test-runtime markers so
-					// the fixture's ProcessTerminal paints instead of going headless
-					// (ci-test-ts children inherit PI_TEST_RUNTIME=1).
+					// Real-terminal contract: shed test-runtime markers so the fixture's ProcessTerminal paints.
 					env: {
 						...process.env,
 						OMP_TUI_DEBUG: undefined,
 						PI_TEST_RUNTIME: undefined,
 						BUN_ENV: undefined,
 						NODE_ENV: undefined,
-						// Bun's PTY and the VT parser do not implement native TSP surfaces.
-						// A parent running in Tern must not turn the fixture's rows into APC JSON.
+						// Bun's PTY and the VT parser lack native TSP surfaces; a Tern parent must not turn rows into APC.
 						TERM: "xterm-256color",
 						TERM_PROGRAM: undefined,
 						OMP_TUI_NATIVE: "0",
@@ -152,8 +143,7 @@ exit "$code"`;
 				});
 
 				try {
-					// Wait for a painted composer row, not merely matching bytes inside an
-					// escape payload; a fixed delay also races the first paint on slow CI.
+					// Wait for a painted composer row, not bytes inside an escape payload.
 					await Promise.race([
 						composerSeen.promise,
 						proc.exited.then(code => {

@@ -58,7 +58,8 @@
 			"ts-morph": "^28.0.0",
 			"typescript": "^7.0.2",
 			"vite": "^8.3.8",
-			"vite-plugin-solid": "^2.11.17"
+			"vite-plugin-solid": "^2.11.17",
+			"yaml": "^2.9.1"
 		}
 	},
 	"type": "module",
@@ -80,7 +81,7 @@
 		"test:tern": "OMP_REQUIRE_TERN=1 bun test packages/coding-agent/test/tern-interactions.test.ts",
 		"test:rs": "bun scripts/run-rs-task.ts test:rs",
 		"check": "bun run --parallel check:ts check:rs",
-		"check:ts": "bun run check:tools && bun run --filter './packages/*' --sequential --if-present check:types",
+		"check:ts": "bun run check:tools && bun run gen:prompts && bun run --filter './packages/*' --sequential --if-present check:types",
 		"check:tools": "oxlint . && oxfmt --check 'packages/*/src/**/*.{ts,tsx}' 'packages/*/{test,bench,examples,scripts}/**/*.ts' 'packages/*/*.ts' 'scripts/**/*.ts'",
 		"check:rs": "bun scripts/run-rs-task.ts check:rs",
 		"lint": "bun run --parallel lint:ts lint:rs",
@@ -144,6 +145,7 @@
 		"publish": "bun run prepublishOnly && npm publish -ws --access public",
 		"publish:dry": "bun run prepublishOnly && npm publish -ws --access public --dry-run",
 		"release": "bun scripts/release.ts",
+		"gen:prompts": "bun scripts/gen-prompts.ts",
 		"gen:compat": "bun --cwd=packages/catalog run gen:compat",
 		"gen:models": "bun --cwd=packages/catalog run gen:models",
 		"gen:clippy": "bun scripts/gen-clippy-bazelrc.ts",

@@ -6,10 +6,7 @@ import type {
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 
 function createRunner(asyncJobs?: ExtensionAsyncJobAccess): ExtensionRunner {
-	const runtime = {
-		flagValues: new Map(),
-		pendingProviderRegistrations: [],
-	} as unknown as ExtensionRuntime;
+	const runtime = { flagValues: new Map(), pendingProviderRegistrations: [] } as unknown as ExtensionRuntime;
 	return new ExtensionRunner(
 		[],
 		runtime,

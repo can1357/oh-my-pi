@@ -1,10 +1,4 @@
-/**
- * `omp.app.git.help`: the git app's shortcuts sheet in the terminal. A bold
- * title, then per group a blank row, the muted group title and one
- * `  keys  description` row per shortcut (keys in `accent`, all in one
- * column), then a blank row and the dim close hint. Every row is indented one
- * cell and cut with an ellipsis at the width.
- */
+/** `omp.app.git.help`: the git app's shortcuts sheet, grouped key/description rows cut to the width. */
 import { defineRolePainter } from "@oh-my-pi/pi-tui/term/paint";
 import { padTo, truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import type { GitShortcutGroup } from "../../../apps/git/help";

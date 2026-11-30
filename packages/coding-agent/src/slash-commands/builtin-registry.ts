@@ -86,32 +86,30 @@ function materializeTuiBuiltinSlashCommand(
 	runtime?: TuiSlashCommandRuntime,
 ): TuiBuiltinSlashCommand {
 	const materialized: TuiBuiltinSlashCommand = { ...cmd };
-	if (cmd.subcommands) {
-		const subcommands = cmd.subcommands;
-		// `/mcp` and `/effort` narrow their declarative lists to live session
-		// state so the dropdown never offers a value the handler would reject.
-		if (runtime && cmd.name === "mcp") {
-			materialized.getArgumentCompletions = buildMcpArgumentCompletions(subcommands, runtime);
-			materialized.getInlineHint = buildSubcommandInlineHint(subcommands);
-		} else if (runtime && cmd.name === "effort") {
-			materialized.getArgumentCompletions = buildEffortArgumentCompletions(runtime);
-			materialized.getInlineHint = buildEffortInlineHint(runtime);
-		} else {
-			const options = { optional: cmd.subcommandOptional };
-			materialized.getArgumentCompletions = buildArgumentCompletions(subcommands, options);
-			materialized.getInlineHint = buildSubcommandInlineHint(subcommands, options);
-		}
-	} else if (cmd.name === "move") {
-		materialized.getArgumentCompletions = buildDirectoryArgumentCompletions();
-		if (cmd.inlineHint) materialized.getInlineHint = buildStaticInlineHint(cmd.inlineHint);
-	} else if (cmd.name === "local" && runtime) {
-		materialized.getArgumentCompletions = buildLocalFileArgumentCompletions(runtime);
-		if (cmd.inlineHint) materialized.getInlineHint = buildStaticInlineHint(cmd.inlineHint);
-	} else if (cmd.name === "switch" && runtime) {
-		materialized.getArgumentCompletions = buildModelSelectorCompletions(runtime);
-		if (cmd.inlineHint) materialized.getInlineHint = buildStaticInlineHint(cmd.inlineHint);
-	} else if (cmd.inlineHint) {
-		materialized.getInlineHint = buildStaticInlineHint(cmd.inlineHint);
+	const { subcommands, inlineHint } = cmd;
+	// `/mcp` and `/effort` narrow their declarative lists to live session
+	// state so the dropdown never offers a value the handler would reject.
+	if (subcommands && runtime && cmd.name === "mcp") {
+		materialized.getArgumentCompletions = buildMcpArgumentCompletions(subcommands, runtime);
+		materialized.getInlineHint = buildSubcommandInlineHint(subcommands);
+	} else if (subcommands && runtime && cmd.name === "effort") {
+		materialized.getArgumentCompletions = buildEffortArgumentCompletions(runtime);
+		materialized.getInlineHint = buildEffortInlineHint(runtime);
+	} else if (subcommands) {
+		const options = { optional: cmd.subcommandOptional };
+		materialized.getArgumentCompletions = buildArgumentCompletions(subcommands, options);
+		materialized.getInlineHint = buildSubcommandInlineHint(subcommands, options);
+	} else {
+		const complete =
+			cmd.name === "move"
+				? buildDirectoryArgumentCompletions()
+				: runtime && cmd.name === "local"
+					? buildLocalFileArgumentCompletions(runtime)
+					: runtime && cmd.name === "switch"
+						? buildModelSelectorCompletions(runtime)
+						: undefined;
+		if (complete) materialized.getArgumentCompletions = complete;
+		if (inlineHint) materialized.getInlineHint = buildStaticInlineHint(inlineHint);
 	}
 	if (runtime && cmd.getTuiAutocompleteDescription) {
 		materialized.getAutocompleteDescription = () => cmd.getTuiAutocompleteDescription?.(runtime);
@@ -119,10 +117,7 @@ function materializeTuiBuiltinSlashCommand(
 	return materialized;
 }
 
-/**
- * Materialized builtin slash commands with completion functions derived from
- * declarative subcommand/hint definitions.
- */
+/** Builtin slash commands with completion functions derived from their declarative definitions. */
 export const BUILTIN_SLASH_COMMANDS: ReadonlyArray<TuiBuiltinSlashCommand> = BUILTIN_SLASH_COMMAND_DEFS.map(cmd =>
 	materializeTuiBuiltinSlashCommand(cmd),
 );
@@ -154,9 +149,7 @@ export async function executeBuiltinSlashCommand(
 
 	const command = BUILTIN_SLASH_COMMAND_LOOKUP.get(parsed.name);
 	if (!command) return false;
-	if (parsed.args.length > 0 && !command.allowArgs) {
-		return false;
-	}
+	if (parsed.args.length > 0 && !command.allowArgs) return false;
 	// Collab guests run a read-mostly replica: session-mutating builtins are
 	// host-only; the allowlist covers purely local/read-only commands.
 	if (runtime.ctx.collabGuest && !COLLAB_GUEST_ALLOWED_COMMANDS[command.name]) {
@@ -169,18 +162,10 @@ export async function executeBuiltinSlashCommand(
 		}
 		return true;
 	}
-	if (command.handleTui) {
-		const result = await command.handleTui(parsed, runtime);
-		if (result && typeof result === "object" && "prompt" in result) return result.prompt;
-		return true;
-	}
+	if (command.handleTui) return promptOrConsumed(await command.handleTui(parsed, runtime));
 	if (command.handle) {
-		// No TUI-specific override → adapt the ACP/text-mode `handle` to the
-		// TUI by routing `runtime.output` through `ctx.showStatus`, clearing
-		// the editor after the call, and reusing the active session's plugin
-		// reload pipeline. Spec authors get a single body usable from either
-		// dispatcher without forcing every TUI test to construct the full
-		// `SlashCommandRuntime` shape.
+		// No TUI-specific override: adapt the text-mode `handle`, routing output
+		// through `ctx.showStatus` and clearing the editor after the call.
 		const ctx = runtime.ctx;
 		const adapted: SlashCommandRuntime = {
 			session: ctx.session,
@@ -199,10 +184,13 @@ export async function executeBuiltinSlashCommand(
 		};
 		const result = await command.handle(parsed, adapted);
 		clearSubmittedText(runtime);
-		if (result && typeof result === "object" && "prompt" in result) return result.prompt;
-		return true;
+		return promptOrConsumed(result);
 	}
 	return false;
+}
+
+function promptOrConsumed(result: SlashCommandResult | void): string | true {
+	return result && "prompt" in result ? result.prompt : true;
 }
 
 /** Look up a unified spec by name or alias. Used by the ACP dispatcher. */

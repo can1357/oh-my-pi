@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from "bun:test";
 import { __resetVertexTokenCache } from "@oh-my-pi/pi-ai/providers/google-auth";
 import { streamGoogleVertex } from "@oh-my-pi/pi-ai/providers/google-vertex";
 import type { Model } from "@oh-my-pi/pi-ai/types";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { modelFixture } from "./helpers/uai9";
 
 const OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token";
 const METADATA_TOKEN_URL = "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token";
@@ -11,15 +11,12 @@ const context = {
 	messages: [{ role: "user" as const, content: "hello", timestamp: 0 }],
 };
 
-const model: Model<"google-vertex"> = buildModel({
+const model: Model<"google-vertex"> = modelFixture({
 	id: "gemini-3.1-pro-preview",
 	name: "Gemini 3.1 Pro Preview",
 	api: "google-vertex",
 	provider: "google-vertex",
 	baseUrl: "https://{location}-aiplatform.googleapis.com",
-	reasoning: false,
-	input: ["text"],
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 	contextWindow: 1_000_000,
 	maxTokens: 65_536,
 });

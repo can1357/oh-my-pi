@@ -23,20 +23,16 @@ import type { JobWidgetView } from "../../tools/details/job-widget";
 import type {
 	AsyncJob,
 	AsyncJobDeliverySink,
-	AsyncJobDeliveryState,
 	AsyncJobDetails,
 	AsyncJobFilter,
 	AsyncJobManagerApi,
 	AsyncJobProcess,
-	AsyncJobReapResult,
 	AsyncJobRegisterOptions,
 	AsyncJobRun,
-	AsyncJobRunResult,
 	AsyncJobType,
-	EvictedJob,
 } from "../../async/job-manager";
 import type { JobTextSource, JobWidgetInputs, JobWidgetRegistry } from "../../job-widgets/types";
-import type { RemoteObject } from "../rpc";
+import { type RemoteObject, remoteClass } from "../rpc";
 import {
 	type AsyncJobManagerProtocol,
 	type AsyncJobWire,
@@ -56,8 +52,6 @@ import { ignoreSettle, localUnsubscribe } from "./support";
  * row retention, so the row is gone first.
  */
 const LOCAL_INPUTS_RETENTION_MS = 10 * 60 * 1000;
-
-type Remote = RemoteObject<AsyncJobManagerProtocol>;
 
 /** Live inputs of a job registered from this worker. */
 interface LocalInputs {
@@ -178,10 +172,14 @@ export class RemoteAsyncJob implements AsyncJob {
 }
 
 /** Worker-side {@link JobWidgetRegistry} over the root's main-thread widgets. */
-class RemoteJobWidgets implements JobWidgetRegistry {
-	readonly #remote: Remote;
+class RemoteJobWidgets
+	extends remoteClass<AsyncJobManagerProtocol>()({ forget: ["notify", "widgetForget"] })
+	implements JobWidgetRegistry
+{
+	readonly #remote: RemoteObject<AsyncJobManagerProtocol>;
 
-	constructor(remote: Remote) {
+	constructor(remote: RemoteObject<AsyncJobManagerProtocol>) {
+		super(remote);
 		this.#remote = remote;
 	}
 
@@ -201,23 +199,50 @@ class RemoteJobWidgets implements JobWidgetRegistry {
 		return localUnsubscribe(this.#remote.callSync("widgetSubscribe", listener));
 	}
 
-	forget(jobId: string): void {
-		this.#remote.notify("widgetForget", jobId);
-	}
-
 	/** The root session owns the widgets; a worker never disposes them. */
 	dispose(): void {}
 }
 
 /** Worker-side root job manager; see the module doc. */
-export class RemoteAsyncJobManager implements AsyncJobManagerApi {
-	readonly #remote: Remote;
+export class RemoteAsyncJobManager
+	extends remoteClass<AsyncJobManagerProtocol>()({
+		atCapacity: "get",
+		publishCompleted: "callSync",
+		publishFailed: "callSync",
+		cancel: "callSync",
+		backgroundJob: "callSync",
+		/** A notification: nothing to wait for, and every later call reaches main after it. */
+		releaseForegroundJob: "notify",
+		getDeliveryState: "callSync",
+		hasPendingDeliveries: "callSync",
+		watchJobs: "callSync",
+		unwatchJobs: "callSync",
+		acknowledgeDeliveries: "callSync",
+		consumeJobResults: "callSync",
+		isJobResultConsumed: "callSync",
+		evictCompletedJobs: "callSync",
+		getEvictedJob: "callSync",
+		getEvictedJobs: "callSync",
+		waitForAll: "call",
+		waitForOwnerJobs: "call",
+		cancelAndReapOwnerJobs: "call",
+		drainDeliveries: "call",
+		isDeliverySuppressed: "callSync",
+		isDeliveryPending: "callSync",
+		isDeliverySuperseded: "callSync",
+		/** Forward a row's `retainedArtifactsCleanup` assignment to main. */
+		setRetainedArtifactsCleanup: "notify",
+	})
+	implements AsyncJobManagerApi
+{
+	readonly #remote: RemoteObject<AsyncJobManagerProtocol>;
 	readonly #local = new Map<string, LocalInputs>();
 	readonly #settled = new Map<string, Promise<void>>();
 	readonly #controllers = new Map<string, AbortController>();
 	#widgets: RemoteJobWidgets | null | undefined;
 
-	constructor(remote: Remote) {
+	constructor(remote: RemoteObject<AsyncJobManagerProtocol>) {
+		super(remote);
 		this.#remote = remote;
 	}
 
@@ -226,10 +251,6 @@ export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 			this.#widgets = this.#remote.callSync("hasWidgets") ? new RemoteJobWidgets(this.#remote) : null;
 		}
 		return this.#widgets ?? undefined;
-	}
-
-	get atCapacity(): boolean {
-		return this.#remote.callSync("atCapacity");
 	}
 
 	onJobSettled(listener: () => void): () => void {
@@ -275,28 +296,6 @@ export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 		return id;
 	}
 
-	publishCompleted(
-		type: AsyncJobType,
-		label: string,
-		result: AsyncJobRunResult,
-		options: { id?: string; ownerId?: string; agentId?: string },
-	): string {
-		return this.#remote.callSync("publishCompleted", type, label, result, options);
-	}
-
-	publishFailed(
-		type: AsyncJobType,
-		label: string,
-		errorText: string,
-		options: { id?: string; ownerId?: string; agentId?: string },
-	): string {
-		return this.#remote.callSync("publishFailed", type, label, errorText, options);
-	}
-
-	cancel(id: string, filter?: AsyncJobFilter): boolean {
-		return this.#remote.callSync("cancel", id, filter);
-	}
-
 	getJob(id: string): AsyncJob | undefined {
 		const wire = this.#remote.callSync("getJob", id);
 		if (!wire) {
@@ -318,61 +317,8 @@ export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 		return this.#rows(this.#remote.callSync("getAllJobs", filter));
 	}
 
-	backgroundJob(jobId: string): boolean {
-		return this.#remote.callSync("backgroundJob", jobId);
-	}
-
-	/** A notification: nothing to wait for, and every later call reaches main after it. */
-	releaseForegroundJob(jobId: string): void {
-		this.#remote.notify("releaseForegroundJob", jobId);
-	}
-
-	getDeliveryState(filter?: AsyncJobFilter): AsyncJobDeliveryState {
-		return this.#remote.callSync("getDeliveryState", filter);
-	}
-
-	hasPendingDeliveries(filter?: AsyncJobFilter): boolean {
-		return this.#remote.callSync("hasPendingDeliveries", filter);
-	}
-
-	watchJobs(jobIds: string[]): number {
-		return this.#remote.callSync("watchJobs", jobIds);
-	}
-
-	unwatchJobs(jobIds: string[]): number {
-		return this.#remote.callSync("unwatchJobs", jobIds);
-	}
-
-	acknowledgeDeliveries(jobIds: string[]): number {
-		return this.#remote.callSync("acknowledgeDeliveries", jobIds);
-	}
-
-	consumeJobResults(jobIds: string[]): number {
-		return this.#remote.callSync("consumeJobResults", jobIds);
-	}
-
-	isJobResultConsumed(jobId: string): boolean {
-		return this.#remote.callSync("isJobResultConsumed", jobId);
-	}
-
 	cancelAll(filter?: AsyncJobFilter, reason?: unknown): void {
 		this.#remote.callSync("cancelAll", filter, toWireReason(reason));
-	}
-
-	evictCompletedJobs(filter?: AsyncJobFilter): number {
-		return this.#remote.callSync("evictCompletedJobs", filter);
-	}
-
-	getEvictedJob(id: string, filter?: AsyncJobFilter): EvictedJob | undefined {
-		return this.#remote.callSync("getEvictedJob", id, filter);
-	}
-
-	getEvictedJobs(filter?: AsyncJobFilter): EvictedJob[] {
-		return this.#remote.callSync("getEvictedJobs", filter);
-	}
-
-	waitForAll(): Promise<void> {
-		return this.#remote.call("waitForAll");
 	}
 
 	registerDeliverySink(ownerId: string, sink: AsyncJobDeliverySink): () => void {
@@ -381,30 +327,6 @@ export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 				sink(jobId, text, job ? this.#row(job) : undefined),
 			),
 		);
-	}
-
-	waitForOwnerJobs(ownerId: string, options?: { timeoutMs?: number; excludeSuppressed?: boolean }): Promise<boolean> {
-		return this.#remote.call("waitForOwnerJobs", ownerId, options);
-	}
-
-	cancelAndReapOwnerJobs(ownerId: string, deadlineAt: number): Promise<AsyncJobReapResult> {
-		return this.#remote.call("cancelAndReapOwnerJobs", ownerId, deadlineAt);
-	}
-
-	drainDeliveries(options?: { timeoutMs?: number; filter?: AsyncJobFilter }): Promise<boolean> {
-		return this.#remote.call("drainDeliveries", options);
-	}
-
-	isDeliverySuppressed(jobId: string): boolean {
-		return this.#remote.callSync("isDeliverySuppressed", jobId);
-	}
-
-	isDeliveryPending(jobId: string): boolean {
-		return this.#remote.callSync("isDeliveryPending", jobId);
-	}
-
-	isDeliverySuperseded(jobId: string): boolean {
-		return this.#remote.callSync("isDeliverySuperseded", jobId);
 	}
 
 	/** One main `whenSettled` call per job id while it is pending; resolves (never rejects) on settle or link loss. */
@@ -442,11 +364,6 @@ export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 			if (this.#controllers.get(jobId) === controller) this.#controllers.delete(jobId);
 		});
 		return controller;
-	}
-
-	/** Forward a row's `retainedArtifactsCleanup` assignment to main. */
-	setRetainedArtifactsCleanup(jobId: string, cleanup: (() => Promise<void>) | undefined): void {
-		this.#remote.notify("setRetainedArtifactsCleanup", jobId, cleanup);
 	}
 
 	#row(wire: AsyncJobWire): RemoteAsyncJob {

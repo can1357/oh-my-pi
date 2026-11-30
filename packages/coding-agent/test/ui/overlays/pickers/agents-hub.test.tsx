@@ -8,7 +8,12 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { UiEvent } from "@oh-my-pi/pi-tui";
 import { bubbleEvent } from "@oh-my-pi/pi-tui/dispatch";
 import type { ModelBrowserSource } from "../../../../src/modes/view-model/overlays/model-browser";
-import { AgentsHub, type AgentsHubDeps, type HubAgent } from "../../../../src/ui/overlays/pickers/agents-hub";
+import {
+	AgentsHub,
+	type AgentsHubDeps,
+	type AgentsHubHandle,
+	type HubAgent,
+} from "../../../../src/ui/overlays/pickers/agents-hub";
 import { type Driver, pickerSuite } from "./harness";
 
 const sonnet = buildModel({
@@ -109,26 +114,26 @@ const native = (event: Record<string, unknown>) => (d: Driver) =>
 	void bubbleEvent([d.root], { key: "", mods: [], ...event } as unknown as UiEvent);
 const key = (raw: string) => (d: Driver) => d.press(raw);
 
-test("native /agents selection targets the clicked agent in its fullscreen menu", async () => {
-	await using ui = await nativeShell();
-	const changed: string[] = [];
-	const host = deps("normal");
-	host.setAgentDisabled = (name, { disabled }) => changed.push(`${name}:${disabled}`);
-	let loaded!: Promise<void>;
+/** A native shell showing the hub over `host` in its fullscreen menu, loaded once. */
+async function showHub(host: AgentsHubDeps) {
+	const ui = await nativeShell();
+	let hub!: AgentsHubHandle;
 	ui.shell.overlays.show(() =>
 		fullscreenMenuView(
 			"agents-dashboard",
-			<AgentsHub
-				deps={host}
-				rows={() => 30}
-				onCancel={() => {}}
-				ref={hub => {
-					loaded = hub.reload();
-				}}
-			/>,
+			<AgentsHub deps={host} rows={() => 30} onCancel={() => {}} ref={h => void (hub = h)} />,
 		),
 	);
-	await loaded;
+	await hub.reload();
+	return { ui, reload: () => hub.reload(), [Symbol.asyncDispose]: () => ui[Symbol.asyncDispose]() };
+}
+
+test("native /agents selection targets the clicked agent in its fullscreen menu", async () => {
+	const changed: string[] = [];
+	const host = deps("normal");
+	host.setAgentDisabled = (name, { disabled }) => changed.push(`${name}:${disabled}`);
+	await using shown = await showHub(host);
+	const { ui } = shown;
 	const picker = ui.node("picker");
 	const props = (): TspPickerProps => ui.node("picker").p;
 	const target = props().items!.find(item => item.id === "agent:bundled:scout")!;
@@ -143,7 +148,6 @@ test("native /agents selection targets the clicked agent in its fullscreen menu"
 });
 
 test("model preview reuses only the current selection and settings revision, including unresolved models", async () => {
-	await using ui = await nativeShell();
 	const host = deps("normal");
 	let revision = 0;
 	host.browserSource = {
@@ -158,21 +162,8 @@ test("model preview reuses only the current selection and settings revision, inc
 		resolved.push(...patterns);
 		return undefined;
 	};
-	let reload!: () => Promise<void>;
-	ui.shell.overlays.show(() =>
-		fullscreenMenuView(
-			"agents-dashboard",
-			<AgentsHub
-				deps={host}
-				rows={() => 30}
-				onCancel={() => {}}
-				ref={hub => {
-					reload = hub.reload;
-				}}
-			/>,
-		),
-	);
-	await reload();
+	await using shown = await showHub(host);
+	const { ui, reload } = shown;
 	const { id } = ui.node("picker");
 	const select = (item: string) => ui.send({ ev: "select", sf: ui.sf, id, item });
 	select("agent:bundled:scout");

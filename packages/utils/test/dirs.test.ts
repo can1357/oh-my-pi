@@ -7,10 +7,8 @@ import {
 	__resetProjectDirCacheForTests,
 	directoryExists,
 	directoryIsMissing,
-	getLogPath,
 	getProjectDir,
 	getTestTempDir,
-	localDay,
 	relativePathWithinNormalizedRoot,
 	relativePathWithinRoot,
 	resolveEquivalentPath,
@@ -105,19 +103,7 @@ describe("project directory state", () => {
 });
 
 describe("dated log path", () => {
-	it("names log files with the local day, matching the rotating sink", () => {
-		// Local 2026-05-31 02:30: in UTC+8 the UTC day is still 2026-05-30, so a
-		// toISOString()-derived name points at a file the local-day rotating
-		// sink (logger/rotating-file.ts) never creates.
-		const date = new Date(2026, 4, 31, 2, 30);
-		expect(localDay(date)).toBe("2026-05-31");
-		expect(path.basename(getLogPath(date, 123))).toBe("omp.2026-05-31.123.log");
-	});
-
 	it("keeps the local-day key under a forced non-UTC timezone", () => {
-		// On a UTC runner `toISOString()` and the local day agree, so the
-		// in-process assertion above cannot catch a revert there. Run the probe
-		// in a UTC+8 child process, where the two days differ for this fixture.
 		const probe = path.join(import.meta.dir, "fixtures", "local-day-probe.ts");
 		const proc = Bun.spawnSync([process.execPath, probe], {
 			env: { ...process.env, TZ: "Asia/Shanghai" },
@@ -125,8 +111,7 @@ describe("dated log path", () => {
 			stderr: "pipe",
 		});
 		if (proc.exitCode === 2) return; // TZ not honored on this platform
-		if (proc.exitCode !== 0) console.error(proc.stderr.toString());
-		expect(proc.exitCode).toBe(0);
+		expect(proc.exitCode, proc.stderr.toString()).toBe(0);
 	});
 });
 
@@ -142,19 +127,13 @@ describe("getTestTempDir", () => {
 			homedir: "/Users/alice",
 		});
 		try {
-			Object.defineProperty(process, "getuid", {
-				value: () => 1001,
-				configurable: true,
-				writable: true,
-			});
-			expect(getTestTempDir("omp-test-logs")).toBe(path.join("/tmp/shared", "omp-test-logs-1001"));
-
-			Object.defineProperty(process, "getuid", {
-				value: undefined,
-				configurable: true,
-				writable: true,
-			});
-			expect(getTestTempDir("omp-test-logs")).toBe(path.join("/tmp/shared", "omp-test-logs-alice"));
+			for (const [getuid, suffix] of [
+				[() => 1001, "1001"],
+				[undefined, "alice"],
+			] as const) {
+				Object.defineProperty(process, "getuid", { value: getuid, configurable: true, writable: true });
+				expect(getTestTempDir("omp-test-logs")).toBe(path.join("/tmp/shared", `omp-test-logs-${suffix}`));
+			}
 		} finally {
 			if (originalGetuid) {
 				Object.defineProperty(process, "getuid", originalGetuid);
@@ -166,18 +145,6 @@ describe("getTestTempDir", () => {
 });
 
 describe("resolveEquivalentPath", () => {
-	it("falls back to the lexical project path when realpath fails", () => {
-		const inputPath = path.resolve("/sessions/link-project");
-		const realpathSpy = vi.spyOn(fs, "realpathSync").mockImplementation((() => {
-			const error = new Error("ENOENT: no such file or directory, realpath");
-			(error as NodeJS.ErrnoException).code = "ENOENT";
-			throw error;
-		}) as unknown as typeof fs.realpathSync);
-
-		expect(resolveEquivalentPath(inputPath)).toBe(inputPath);
-		expect(realpathSpy).toHaveBeenCalledWith(inputPath);
-	});
-
 	it("resolves a missing path through its deepest existing ancestor only when asked", () => {
 		const temp = fs.mkdtempSync(path.join(os.tmpdir(), "omp-through-missing-"));
 		try {

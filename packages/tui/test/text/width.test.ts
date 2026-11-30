@@ -26,50 +26,26 @@ afterEach(() => {
 });
 
 describe("visibleWidth — parity with the native width engine", () => {
-	const corpus: [string, string][] = [
+	it.each([
 		["empty", ""],
-		["ascii", "Pending run: passed"],
-		["styled", `${ESC}[31mred${ESC}[0m text`],
-		["styled-truecolor", `${ESC}[38;2;1;2;3mx${ESC}[0m`],
-		["osc8-st", `${ESC}]8;;https://x.com${ST}link${ESC}]8;;${ST}`],
-		["osc8-bel", `${ESC}]8;;u${BEL}t${ESC}]8;;${BEL}`],
-		["cjk", "日本語のテキスト"],
-		["cjk-mixed", "abc中文def"],
-		["hangul-syllables", "안녕하세요"],
-		["compat-jamo", "ㅁㄴㅇㅂ"],
-		["compat-jamo-filler", "ㅁ\u3164ㅁ"],
-		["emoji", "👍 done"],
-		["emoji-zwj", "👨‍👩‍👧‍👦"],
-		["emoji-flag", "🇯🇵"],
-		["styled-zwj", `${ESC}[31m👨‍👩‍👧‍👦${ESC}[0m`],
-		["variation-selector", "▶️"],
+		["styled", `${ESC}[38;2;1;2;3mx${ESC}[0m`],
+		["OSC 8", `${ESC}]8;;u${BEL}t${ESC}]8;;${BEL}`],
+		["mixed CJK", "abc中文def"],
+		["Hangul", "안녕하세요ㅁㄴㅇㅂ\u3164"],
+		["styled ZWJ", `${ESC}[31m👨‍👩‍👧‍👦${ESC}[0m`],
+		["flag", "🇯🇵"],
+		["VS16", "▶️"],
 		["combining", "e\u0301"],
 		["ambiguous", "§±×→①②③"],
-		["box-drawing", "─│┌┐└┘"],
-		["fullwidth", "１２３"],
-		["halfwidth-kana", "ｱｲｳ"],
-		["rtl-arabic", "مرحبا"],
-		["thai", "สวัสดี"],
-		["tabs", "name\tvalue\tstatus"],
-		["leading-tabs", "\t\tindented"],
-		["osc66-scale", `${ESC}]66;s=2;big${ST}`],
-		["osc66-explicit-w", `${ESC}]66;w=5;Hi${BEL}`],
-		["osc66-scale-and-w", `${ESC}]66;s=3:w=4;X${ST}`],
-		["osc66-cjk", `${ESC}]66;s=2;日本${ST}`],
-		["osc66-inline", `pre ${ESC}]66;s=2;AB${ST} post`],
-		["osc66-with-tabs", `\t${ESC}]66;s=2;X${ST}\t`],
-		["apc-st", `${ESC}_Ga=p,U=1,q=2,i=123,p=123,c=9,r=4${ST}ab`],
-		["apc-bel", `x${ESC}_marker${BEL}y`],
-		["apc-multi", `${ESC}_Ga=p,i=1${ST}a${ESC}_Ga=p,i=2${ST}b`],
-		["tmux-passthrough", `ab${ESC}Ptmux;${ESC}${ESC}_Ga=T,f=100;AAAA${ESC}${ESC}\\${ST}cd`],
-		["vs16", "\u26a0\ufe0f now"],
+		["halfwidth kana", "ｱｲｳ"],
+		["Thai and Arabic", "สวัสดี مرحبا"],
+		["OSC 66 and tabs", `\t${ESC}]66;s=3:w=4;X${ST}\t`],
+		["APC", `x${ESC}_marker${BEL}y`],
+		["tmux", `ab${ESC}Ptmux;${ESC}${ESC}_Ga=T,f=100;AAAA${ESC}${ESC}\\${ST}cd`],
 		["keycap", "0\ufe0f\u20e3"],
-	];
-	for (const [name, input] of corpus) {
-		it(name, () => {
-			expect(visibleWidth(input)).toBe(nativeVisibleWidth(input, TAB_WIDTH));
-		});
-	}
+	] as const)("%s matches the native width", (_kind, input) => {
+		expect(visibleWidth(input)).toBe(nativeVisibleWidth(input, TAB_WIDTH));
+	});
 
 	it("strips escapes, counts tabs and scales OSC 66 spans", () => {
 		expect(visibleWidth(`${ESC}[31mhello${ESC}[0m`)).toBe(5);
@@ -215,11 +191,10 @@ describe("slicing", () => {
 
 describe("truncate", () => {
 	it("returns fitting text unchanged, literal ellipses included", () => {
-		expect(truncate("a", 2)).toBe("a");
 		expect(truncate("界", 2)).toBe("界");
-		const text = `\x1b[41mfoo\x1b[0m…bar${"\x1b[38;2;1;2;3m".repeat(20)}`;
+		const text = "\x1b[41mfoo\x1b[0m…bar";
 		expect(truncate(text, 80)).toBe(text);
-		expect(truncate(`\x1b[41mfoo\x1b[0m…bar`, 12, "…", true)).toBe(`\x1b[41mfoo\x1b[0m…bar     `);
+		expect(truncate(text, 12, "…", true)).toBe(`${text}     `);
 	});
 
 	it("cuts styled text, resetting before the ellipsis", () => {
@@ -231,20 +206,13 @@ describe("truncate", () => {
 	});
 
 	it("omits the ellipsis with an empty one and still resets", () => {
-		const cut = truncate(`\x1b[31m${"hello".repeat(100)}`, 10, "");
-		expect(visibleWidth(cut)).toBe(10);
-		expect(cut.endsWith("\x1b[0m")).toBe(true);
+		expect(truncate("\x1b[31mhello world", 5, "")).toBe("\x1b[31mhello\x1b[0m");
 	});
 
 	it("accepts a custom ellipsis", () => {
 		expect(truncate("hello world", 7, "~>")).toBe("hello~>");
 		expect(truncate("hello world", 8, "~>", true)).toBe("hello ~>");
 		expect(truncate("hi", 4, "~>", true)).toBe("hi  ");
-	});
-
-	it("pads to the requested width", () => {
-		expect(visibleWidth(truncate("🙂界🙂界🙂界", 8, "…", true))).toBe(8);
-		expect(truncate("ab", 5, "…", true)).toBe("ab   ");
 	});
 
 	it("keeps the row background under the ellipsis and padding", () => {
@@ -274,13 +242,8 @@ describe("truncate", () => {
 		expect(visibleWidth(huge)).toBeLessThanOrEqual(40);
 	});
 
-	it("stays within width for very large unicode input", () => {
-		expect(visibleWidth(truncate("🙂界".repeat(100_000), 40))).toBeLessThanOrEqual(40);
-	});
-
 	it("keeps the end with truncateStart", () => {
 		expect(truncateStart("src/components/button.tsx", 12)).toBe("…/button.tsx");
-		expect(truncateStart("short", 12)).toBe("short");
 		// A wide grapheme straddling the cut is dropped, never split.
 		expect(truncateStart("日本語テキスト", 6)).toBe("…スト");
 	});

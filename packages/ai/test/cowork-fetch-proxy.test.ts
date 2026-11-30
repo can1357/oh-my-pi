@@ -41,13 +41,11 @@ describe("coworkFetch proxy handling", () => {
 		expect(calls[0].proxy).toBe("http://127.0.0.1:24560");
 	});
 
-	it("delegates Request-object input to the global fetch", async () => {
-		await coworkFetch(new Request("https://api.anthropic.com/v1/messages"));
-		expect(calls).toHaveLength(1);
-	});
-
-	it("delegates non-https targets to the global fetch", async () => {
-		await coworkFetch("http://api.anthropic.com/v1/messages", { headers: { accept: "*/*" } });
+	it.each([
+		["Request-object input", () => coworkFetch(new Request("https://api.anthropic.com/v1/messages"))],
+		["non-https targets", () => coworkFetch("http://api.anthropic.com/v1/messages", { headers: { accept: "*/*" } })],
+	])("delegates %s to the global fetch", async (_label, send) => {
+		await send();
 		expect(calls).toHaveLength(1);
 	});
 

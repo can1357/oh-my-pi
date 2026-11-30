@@ -3,7 +3,7 @@ import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { isRecord, logger, untilAborted } from "@oh-my-pi/pi-utils";
 import type { EvalPreludeContext } from "../../eval/preludes";
 import type { ToolSession } from "../../sdk";
-import { enforceInlineByteCap } from "../streaming-output";
+import { enforceInlineByteCap, saveOutputArtifact } from "../streaming-output";
 import { CmuxUnavailableError } from "./cmux/rpc";
 import { type CdpTarget, describeCdpTargets, listCdpTargets } from "./attach";
 import {
@@ -45,6 +45,8 @@ import {
 	type TernTabSession,
 	ternBlocksTaken,
 } from "./tab-supervisor";
+import { assertActEnabled, describeActDecision, describeExpectVerdict } from "../act/decide";
+import { actInTab, expectInTab, type TabActOptions } from "./act";
 import { parseTabCall, tabCallBudgetSeconds } from "./tab-call";
 import { resolveToCwd } from "../path-utils";
 import { renderFunctionRun, renderStatusCallChain } from "../run-code";
@@ -67,7 +69,7 @@ const tabCallStepSchema = type({
 });
 
 const browserSchema = type({
-	action: type("'open' | 'close' | 'run' | 'call' | 'tabs' | 'targets'").describe("operation"),
+	action: type("'open' | 'close' | 'run' | 'call' | 'act' | 'expect' | 'tabs' | 'targets'").describe("operation"),
 	"name?": type("string").describe("tab id (default 'main')"),
 	"url?": type("string").describe("url to open"),
 	"app?": type("string").describe(
@@ -92,6 +94,12 @@ const browserSchema = type({
 	"fn?": type("string").describe("serialized JavaScript function to run in tab"),
 	"args?": type("unknown[]").describe("arguments passed to a serialized function"),
 	"chain?": tabCallStepSchema.array(),
+	"intent?": type("string > 0").describe("act: the element to act on, in words"),
+	"condition?": type("string > 0").describe("expect: what the page should show, in words"),
+	"fill?": type("string").describe("act: fill the element with this text instead of clicking it"),
+	"select?": type("string").describe("act: choose this option of the element instead of clicking it"),
+	"threshold?": type("0 < number <= 1").describe("act/expect: confidence needed"),
+	"dry_run?": type("boolean").describe("act: pick without acting"),
 	"timeout?": type("number").describe("timeout in seconds"),
 	"all?": type("boolean").describe("release every managed tab this agent opened"),
 	"kill?": type("boolean").describe("also kill spawned-app browsers"),
@@ -131,6 +139,13 @@ export function describeBrowserCall(parameters: unknown, result: AgentToolResult
 			const chain = parsed.chain ?? [];
 			return `${name}.${renderStatusCallChain(chain, (step, index) => browserTextStart(step.method, chain[index - 1]?.method))}`;
 		}
+		case "act": {
+			const value = isRecord(result.details) ? result.details.value : undefined;
+			const ref = isRecord(value) && typeof value.ref === "string" ? ` → ${value.ref}` : "";
+			return `${name}.act(${JSON.stringify(parsed.intent ?? "")})${ref}`;
+		}
+		case "expect":
+			return `${name}.expect(${JSON.stringify(parsed.condition ?? "")})`;
 		case "tabs":
 			return "tabs";
 		case "targets":
@@ -221,6 +236,31 @@ export async function invokeBrowser(
 			case "run":
 			case "call":
 				return await runBrowser(session, name, parsed, details, timeoutMs, context.signal);
+			case "act": {
+				if (parsed.intent === undefined) throw new ToolError("tab.act() needs an intent");
+				assertActEnabled(session, "tab.act");
+				const options: TabActOptions = { dryRun: parsed.dry_run === true };
+				if (parsed.fill !== undefined) options.fill = parsed.fill;
+				if (parsed.select !== undefined) options.select = parsed.select;
+				if (parsed.threshold !== undefined) options.threshold = parsed.threshold;
+				const decision = await actInTab(session, name, parsed.intent, options, timeoutMs, context.signal);
+				details.value = decision;
+				return toolResult(details).text(describeActDecision(parsed.intent, decision)).done();
+			}
+			case "expect": {
+				if (parsed.condition === undefined) throw new ToolError("tab.expect() needs a condition");
+				assertActEnabled(session, "tab.expect");
+				const verdict = await expectInTab(
+					session,
+					name,
+					parsed.condition,
+					parsed.threshold === undefined ? {} : { threshold: parsed.threshold },
+					timeoutMs,
+					context.signal,
+				);
+				details.value = verdict.pass;
+				return toolResult(details).text(describeExpectVerdict(parsed.condition, verdict)).done();
+			}
 		}
 	} catch (error) {
 		if (error instanceof ToolAbortError) throw error;
@@ -773,25 +813,13 @@ async function runBrowser(
 	// text inline; the full text stays recoverable via the artifact footer
 	// when allocation succeeds.
 	const cappedText = await enforceInlineByteCap(textOnly, {
-		saveArtifact: full => saveBrowserOutputArtifact(session, full),
+		saveArtifact: full => saveOutputArtifact(session, full),
 	});
 	const nonText = content.filter(part => part.type !== "text");
 	if (cappedText.length === 0) return toolResult(details).content(nonText).done();
 	return toolResult(details)
 		.content([...nonText, { type: "text", text: cappedText }])
 		.done();
-}
-
-/** Persist over-cap browser run output as a session artifact; mirrors the bash minimizer's save path. */
-async function saveBrowserOutputArtifact(session: ToolSession, fullText: string): Promise<string | undefined> {
-	try {
-		const alloc = await session.allocateOutputArtifact?.();
-		if (!alloc?.path || !alloc.id) return undefined;
-		await Bun.write(alloc.path, fullText);
-		return alloc.id;
-	} catch {
-		return undefined;
-	}
 }
 
 function describeBrowser(tab: TabSession): string {

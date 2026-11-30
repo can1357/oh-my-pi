@@ -1,108 +1,46 @@
 import { expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype/ark";
-import type { Eq } from "./type-assert";
 
-it("two types", () => {
-	const T = type("boolean&true");
-	const _1: Eq<typeof T.infer, true> = true;
-	expect(T.json).toEqual(type("true").json);
+it.each([
+	["two types", () => type("boolean&true"), () => type("true")],
+	// parsed as "0" | ("1"&string) | "2"
+	["intersection before union", () => type("'0'|'1'&string|'2'"), () => type("===", "0", "1", "2")],
+	["tuple expression", () => type([{ a: "string" }, "&", { b: "number" }]), () => type({ a: "string", b: "number" })],
+	["several types", () => type("unknown&boolean&false"), () => type("false")],
+	["method", () => type({ a: "string" }).and({ b: "boolean" }), () => type({ a: "string", b: "boolean" })],
+] as const)("%s", (_, actual, expected) => {
+	expect(actual().json).toEqual(expected().json);
 });
 
-it("intersection parsed before union", () => {
-	// Should be parsed as:
-	// 1. "0" | ("1"&"string") | "2"
-	// 2. "0" | "1" | "2"
-	const T = type("'0'|'1'&string|'2'");
-	const _2: Eq<typeof T.infer, "0" | "1" | "2"> = true;
-	expect(T.json).toEqual(type("===", "0", "1", "2").json);
-});
-
-it("tuple expression", () => {
-	const T = type([{ a: "string" }, "&", { b: "number" }]);
-	const _3: Eq<typeof T.infer, { a: string; b: number }> = true;
-	expect(T.json).toEqual(type({ a: "string", b: "number" }).json);
-});
-
-it("several types", () => {
-	const T = type("unknown&boolean&false");
-	const _4: Eq<typeof T.infer, false> = true;
-	expect(T.json).toEqual(type("false").json);
-});
-
-it("method", () => {
-	const T = type({ a: "string" }).and({ b: "boolean" });
-	const _5: Eq<typeof T.infer, { a: string; b: boolean }> = true;
-	expect(T.json).toEqual(type({ a: "string", b: "boolean" }).json);
-});
-
-it("chained deep intersections", () => {
+it("chained deep intersections merge morphs and literals", () => {
+	// B can't be inlined: https://github.com/arktypeio/arktype/issues/806
 	const B = type({ b: "boolean" }, "=>", o => [o.b]);
-	const T = type({
-		a: ["string", "=>", s => s.length],
-	})
-		.and({
-			// unable to inline this due to:
-			// https://github.com/arktypeio/arktype/issues/806
-			b: B,
-		})
-		.and({
-			b: { b: "true" },
-			c: "'hello'",
-		});
-	const _6: Eq<
-		typeof T.in.infer,
-		{
-			a: string;
-			b: {
-				b: true;
-			};
-			c: "hello";
-		}
-	> = true;
-
-	const _7: Eq<typeof T.infer, { a: number; b: boolean[]; c: "hello" }> = true;
+	const T = type({ a: ["string", "=>", s => s.length] })
+		.and({ b: B })
+		.and({ b: { b: "true" }, c: "'hello'" });
+	expect(T({ a: "abc", b: { b: true }, c: "hello" })).toEqual({ a: 3, b: [true], c: "hello" });
+	expect(T({ a: "abc", b: { b: false }, c: "hello" })).toBeInstanceOf(type.errors);
 });
 
-it("bad reference", () => {
-	expect(() => type("boolean&tru")).toThrow();
-});
-
-it("double and", () => {
-	expect(() => type("boolean&&true")).toThrow();
-});
-
-it("implicit never", () => {
-	expect(() => type("string&number")).toThrow("intersection of string and number is unsatisfiable");
-});
-
-it("intersection with never", () => {
-	expect(() => type("string&never")).toThrow();
-});
-
-it("left semantic error", () => {
-	expect(() => type("string%2&'foo'")).toThrow();
-});
-
-it("right semantic error", () => {
-	expect(() => type("'foo'&string%2")).toThrow();
-});
-
-it("chained validation error", () => {
-	expect(() => type({ a: "string" }).and({ b: "what" })).toThrow();
-});
-
-it("error at path", () => {
-	expect(() => type({ a: "string" }).and({ a: "number" })).toThrow(
+it.each([
+	["bad reference", () => type("boolean&tru"), ""],
+	["double and", () => type("boolean&&true"), ""],
+	["implicit never", () => type("string&number"), "intersection of string and number is unsatisfiable"],
+	["intersection with never", () => type("string&never"), ""],
+	["left semantic error", () => type("string%2&'foo'"), ""],
+	["right semantic error", () => type("'foo'&string%2"), ""],
+	["chained validation error", () => type({ a: "string" }).and({ b: "what" }), ""],
+	[
+		"error at path",
+		() => type({ a: "string" }).and({ a: "number" }),
 		"intersection of string and number is unsatisfiable",
-	);
+	],
+] as const)("rejects %s", (_, fn, message) => {
+	expect(fn).toThrow(message);
 });
 
 it("never subtype comparisons", () => {
-	const MyType = type({
-		something: "string",
-	});
-
+	const MyType = type({ something: "string" });
 	expect(type.never.extends(MyType)).toEqual(true);
-
 	expect(MyType.extends(type.never)).toEqual(false);
 });

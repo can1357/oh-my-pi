@@ -1,15 +1,8 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
- * The composer-shape picker's preview: a read-only prompt in the highlighted
- * shape's chrome, with the live status line where that shape puts it (top
- * border, band, chip on the top rule, bottom bar).
- *
- * A native terminal draws the composer itself: natively the preview names
- * the shape over a read-only prompt. Terminal look:
- * `src/ui/styles/overlays/composer-shape-preview.ts`.
- *
- * The status comes from the session's status line (`createStatusLine(…).chrome`);
- * an unnamed session previews its title as {@link PREVIEW_TITLE}.
+ * The composer-shape picker's preview: a read-only prompt in the highlighted shape's chrome, with the session's
+ * status line (`createStatusLine(…).chrome`) where that shape puts it; natively it names the shape over the prompt.
+ * Terminal look: `src/ui/styles/overlays/composer-shape-preview.ts`.
  */
 import { type Accessor, type JSXNode } from "@oh-my-pi/pi-tui";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
@@ -39,9 +32,9 @@ export function ComposerShapePreview(props: ComposerShapePreviewProps): JSXNode 
 	const caption = (): TspSpan[] => {
 		const id = props.shape();
 		const shape = composerShape(id);
-		const known = shape.id === id;
-		const spans: TspSpan[] = [{ t: (known && shape.label) || id, s: "strong" }];
-		if (known && shape.description) spans.push({ t: ` · ${shape.description}`, s: "muted" });
+		if (shape.id !== id) return [{ t: id, s: "strong" }];
+		const spans: TspSpan[] = [{ t: shape.label || id, s: "strong" }];
+		if (shape.description) spans.push({ t: ` · ${shape.description}`, s: "muted" });
 		return spans;
 	};
 	return (

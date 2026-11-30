@@ -1,21 +1,30 @@
-/**
- * `o2ctl`: omp's control command in the embedded shell. Only the `services` namespace exists,
- * the bash tool's named services for processes a command already started: `add` adopts a
- * running process without restarting it; `ls` and `stop` are the service list and stop. Every
- * other namespace is reserved.
- */
+/** `o2ctl`: project service management from the embedded shell. */
 import * as fs from "node:fs/promises";
 import type { ShellCommandRequest, ShellCommandResult } from "@oh-my-pi/pi-natives";
 import { isEnoent } from "@oh-my-pi/pi-utils";
 import type { ToolSession } from "../tools";
-import { adoptService, listServices, serviceStatus, serviceUnitLogPath, stopService } from "./services";
+import {
+	adoptService,
+	describeService,
+	detachService,
+	listServices,
+	restartService,
+	serviceLogTail,
+	serviceStatus,
+	serviceUnitLogPath,
+	stopService,
+} from "./services";
 
 /** Name of the embedded shell's control command. */
 export const O2CTL_COMMAND = "o2ctl";
 
-const USAGE = `usage: o2ctl services add <name> <pid|%job>   keep a running process as service <name>, without restarting it
-       o2ctl services ls                      list the services of this project
-       o2ctl services stop <name>             stop service <name> and its process tree
+const USAGE = `usage: o2ctl services add <name> <pid|%job>     adopt a running process without restarting it
+       o2ctl services list (or ls)              list this project's services
+       o2ctl services status <name>             show a service's state
+       o2ctl services logs <name> [--lines N]   show recent output (default 100, max 1000 lines)
+       o2ctl services restart <name>            restart a service with a saved launch command
+       o2ctl services stop <name>               stop a service and its process tree
+       o2ctl services detach <name>             unregister an adopted service without stopping it
 `;
 
 function usage(message: string): ShellCommandResult {
@@ -68,7 +77,7 @@ export async function runO2ctlCommand(
 	}
 }
 
-/** `o2ctl services <action> …`: adopt, list, or stop the project's services. */
+/** Dispatch a project-scoped service command. */
 async function services(
 	session: ToolSession,
 	argv: readonly string[],
@@ -78,8 +87,8 @@ async function services(
 	const [action, ...rest] = argv;
 	switch (action) {
 		case "add": {
-			if (rest.length !== 2) return usage("services add takes a service name and a pid or %job");
-			const [name, target] = rest as [string, string];
+			const [name, target] = rest;
+			if (!name || !target || rest.length !== 2) return usage("services add takes a service name and a pid or %job");
 			const unit = await adoptService(session, name, targetPid(target, request), signal);
 			const output = await adoptedOutput(serviceUnitLogPath(unit));
 			const source =
@@ -88,15 +97,37 @@ async function services(
 					: `output: ${output} (read proc://${name})`;
 			return { stdout: `${serviceStatus(unit)}\n${source}\n`, stderr: "", exitCode: 0 };
 		}
+		case "list":
 		case "ls": {
-			if (rest.length !== 0) return usage("services ls takes no arguments");
+			if (rest.length !== 0) return usage(`services ${action} takes no arguments`);
 			const units = await listServices(session, signal);
 			const text = units.length === 0 ? "No services\n" : `${units.map(serviceStatus).join("\n")}\n`;
 			return { stdout: text, stderr: "", exitCode: 0 };
 		}
-		case "stop": {
-			if (rest.length !== 1) return usage("services stop takes a service name");
-			const unit = await stopService(session, rest[0]!, signal);
+		case "logs": {
+			const [name, flag, count] = rest;
+			if (
+				!name ||
+				(rest.length !== 1 && (rest.length !== 3 || flag !== "--lines" || !count || !/^\d+$/.test(count)))
+			) {
+				return usage("services logs takes a service name and optionally --lines N");
+			}
+			const lines = count === undefined ? 100 : Number(count);
+			if (lines < 1 || lines > 1_000) return usage("--lines must be between 1 and 1000");
+			return { stdout: await serviceLogTail(session, name, lines, signal), stderr: "", exitCode: 0 };
+		}
+		case "status":
+		case "restart":
+		case "stop":
+		case "detach": {
+			const [name] = rest;
+			if (!name || rest.length !== 1) return usage(`services ${action} takes a service name`);
+			if (action === "detach") {
+				await detachService(session, name, signal);
+				return { stdout: `Detached ${name} without stopping its process.\n`, stderr: "", exitCode: 0 };
+			}
+			const operation = action === "status" ? describeService : action === "restart" ? restartService : stopService;
+			const unit = await operation(session, name, signal);
 			return { stdout: `${serviceStatus(unit)}\n`, stderr: "", exitCode: 0 };
 		}
 		case "-h":
