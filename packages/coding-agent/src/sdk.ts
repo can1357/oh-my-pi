@@ -2736,6 +2736,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// sessions inherit stored affinity into the child's own provider session.
 			getApiKey: options.getApiKey,
 			getCredentialSourceSessionId: options.getApiKey ? undefined : () => agent.sessionId,
+			obfuscate: text => obfuscator?.obfuscate(text) ?? text,
 			get additionalDirectories() {
 				return sessionManager.getAdditionalDirectories();
 			},
