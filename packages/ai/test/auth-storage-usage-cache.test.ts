@@ -1,18 +1,6 @@
-/**
- * Tests for the new usage-cache contracts introduced after the broker
- * migration surfaced Anthropic per-IP rate limits:
- *
- *   1. Per-credential cache stores the last successful report; failures
- *      DON'T overwrite a stale-but-good entry with null.
- *   2. With a stale-but-good entry, a failure serves the previous value
- *      (cached for a short cool-down) instead of dropping the credential
- *      from the report.
- *   3. Without a previous value (a cold failure), a failure caches `null` for
- *      the failure backoff window — a repeat poll within the window is served
- *      from cache (no refetch); the entry expires and the next poll retries.
- */
+// Usage cache: keeps the last successful report per credential, serves it through failures, backs off cold failures.
 import { Database } from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import {
 	type AuthCredential,
 	type AuthCredentialStore,
@@ -20,87 +8,40 @@ import {
 	SqliteAuthCredentialStore,
 	type StoredAuthCredential,
 } from "@oh-my-pi/pi-ai/auth-storage";
+import type { AuthStorageOptions } from "@oh-my-pi/pi-ai/auth/types";
 import { usageCacheIdentity } from "@oh-my-pi/pi-ai/auth/usage-cache";
+import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import type { UsageLimit, UsageProvider, UsageReport } from "@oh-my-pi/pi-ai/usage";
 import { alibabaTokenPlanUsageProvider } from "@oh-my-pi/pi-ai/usage/alibaba-token-plan";
 import * as claudeUsage from "@oh-my-pi/pi-ai/usage/claude";
 import { serializeAlibabaTokenPlanCredential } from "@oh-my-pi/pi-catalog/wire/alibaba-token-plan";
 
-function anthropicReports(reports: UsageReport[] | null): UsageReport[] {
-	return (reports ?? []).filter(r => r.provider === "anthropic");
-}
+const claude = claudeUsage.claudeUsageProvider;
 
-function requireAnthropicReport(reports: UsageReport[] | null): UsageReport {
-	const report = anthropicReports(reports)[0];
-	if (!report) throw new Error("expected anthropic usage report");
-	return report;
-}
+type CacheEntry = { value: string; expiresAtSec: number };
+type ObservableStore = AuthCredentialStore & { cache: Map<string, CacheEntry> };
 
-function requireLimit(report: UsageReport, id: string): UsageLimit {
-	const limit = report.limits.find(candidate => candidate.id === id);
-	if (!limit) throw new Error(`expected ${id} limit`);
-	return limit;
-}
-
-/**
- * Force every cache entry to look stale to AuthStorage WITHOUT dropping the
- * value. The cache layer is two-tier: the store-level `expiresAtSec` controls
- * whether `getCache` returns anything at all, and the JSON payload's own
- * `expiresAt` is what AuthStorage compares against `Date.now()` to decide if
- * the entry is fresh. Mutating only the inner expiresAt simulates time
- * passing while keeping the last-good value reachable for the failure path.
- */
-function expireCachePayloads(store: ObservableStore): void {
-	for (const [key, entry] of store.cache) {
-		try {
-			const parsed = JSON.parse(entry.value);
-			parsed.expiresAt = 1; // positive but already in the past (epoch ms)
-			store.cache.set(key, { value: JSON.stringify(parsed), expiresAtSec: entry.expiresAtSec });
-		} catch {
-			// Non-JSON entries — leave alone.
-		}
-	}
-}
-
-interface CacheEntry {
-	value: string;
-	expiresAtSec: number;
-}
-
-interface ObservableStore extends AuthCredentialStore {
-	cache: Map<string, CacheEntry>;
-}
-
-/**
- * Minimal in-memory `AuthCredentialStore` exposing the cache so we can
- * assert what AuthStorage writes to it during usage fetches.
- */
+/** In-memory store exposing the cache so tests can assert what AuthStorage writes. */
 function makeStore(rows: StoredAuthCredential[]): ObservableStore {
 	const cache = new Map<string, CacheEntry>();
 	return {
 		cache,
 		close() {},
-		listAuthCredentials() {
-			return rows;
-		},
+		listAuthCredentials: () => rows.filter(row => !row.disabledCause),
 		updateAuthCredential() {},
-		async deleteAuthCredential() {
-			return false;
+		deleteAuthCredential: async () => false,
+		tryDisableAuthCredentialIfMatches(id, _expectedData, disabledCause) {
+			const row = rows.find(candidate => candidate.id === id && !candidate.disabledCause);
+			if (row) row.disabledCause = disabledCause;
+			return row !== undefined;
 		},
-		tryDisableAuthCredentialIfMatches() {
-			return false;
-		},
-		async replaceAuthCredentials() {
-			return rows;
-		},
-		async upsertAuthCredential() {
-			return rows;
-		},
+		replaceAuthCredentials: async () => rows,
+		upsertAuthCredential: async () => rows,
 		async deleteAuthCredentials() {},
-		getCache(key) {
+		getCache(key, options) {
 			const entry = cache.get(key);
 			if (!entry) return null;
-			if (entry.expiresAtSec * 1000 <= Date.now()) return null;
+			if (!options?.includeExpired && entry.expiresAtSec * 1000 <= Date.now()) return null;
 			return entry.value;
 		},
 		setCache(key, value, expiresAtSec) {
@@ -110,71 +51,113 @@ function makeStore(rows: StoredAuthCredential[]): ObservableStore {
 	};
 }
 
-function oauthRow(id: number, email: string): StoredAuthCredential {
+/** Make every payload stale (JSON `expiresAt`) while the store TTL keeps it reachable as last-good. */
+function expireCachePayloads(store: ObservableStore): void {
+	for (const [key, entry] of store.cache) {
+		const parsed = JSON.parse(entry.value);
+		parsed.expiresAt = 1;
+		store.cache.set(key, { value: JSON.stringify(parsed), expiresAtSec: entry.expiresAtSec });
+	}
+}
+
+function seedCache(store: ObservableStore, key: string, value: UsageReport, expiresAt: number): void {
+	const expiresAtSec = Math.floor(Date.now() / 1000) + 24 * 60 * 60;
+	store.cache.set(`usage_cache:report:${key}`, { value: JSON.stringify({ value, expiresAt }), expiresAtSec });
+}
+
+type OpenOptions = AuthStorageOptions & { provider?: UsageProvider };
+const live = new Set<AuthStorage>();
+
+/** Opens storage whose usage resolver serves only `provider`, so env API keys never trigger real fetches. */
+async function open(store: AuthCredentialStore, { provider = claude, ...options }: OpenOptions = {}) {
+	const storage = new AuthStorage(store, {
+		usageProviderResolver: candidate => (candidate === provider.id ? provider : undefined),
+		...options,
+	});
+	live.add(storage);
+	await storage.credentials.reload();
+	return storage;
+}
+
+async function setup(options: OpenOptions = {}, rows = [oauthRow(1, "a@example.com")]) {
+	const store = makeStore(rows);
+	return { store, storage: await open(store, options) };
+}
+
+function close(storage: AuthStorage): void {
+	live.delete(storage);
+	storage.close();
+}
+
+afterEach(() => {
+	for (const storage of live) storage.close();
+	live.clear();
+	vi.restoreAllMocks();
+});
+
+function fakeProvider(id: string, fetchUsage: UsageProvider["fetchUsage"]): UsageProvider {
+	return { id, supports: params => params.provider === id, fetchUsage };
+}
+
+function oauthRow(id: number, email: string, expires = Date.now() + 3_600_000): StoredAuthCredential {
 	const credential: AuthCredential = {
 		type: "oauth",
 		access: `oat-${id}`,
 		refresh: `refresh-${id}`,
-		expires: Date.now() + 3_600_000,
+		expires,
 		accountId: `account-${id}`,
 		email,
 	};
 	return { id, provider: "anthropic", credential, disabledCause: null };
 }
 
-function makeReport(account: string): UsageReport {
+function apiKeyRow(id: number, provider: string, key: string): StoredAuthCredential {
+	return { id, provider, credential: { type: "api_key", key }, disabledCause: null };
+}
+
+const TIER_LABELS = { opus: "Opus", fable: "Fable" };
+
+function claudeLimit(windowId: "5h" | "7d", used: number, tier?: keyof typeof TIER_LABELS): UsageLimit {
+	const windowLabel = windowId === "5h" ? "5 Hour" : "7 Day";
 	return {
-		provider: "anthropic",
-		fetchedAt: Date.now(),
-		limits: [
-			{
-				id: "anthropic:5h",
-				label: "5 Hour",
-				scope: { provider: "anthropic", windowId: "5h" },
-				window: { id: "5h", label: "5 Hour" },
-				amount: { used: 42, limit: 100, unit: "percent" },
-				status: "ok",
-			},
-		],
-		metadata: { email: account, accountId: `account-${account}` },
+		id: tier ? `anthropic:${windowId}:${tier}` : `anthropic:${windowId}`,
+		label: tier ? `Claude ${windowLabel} (${TIER_LABELS[tier]})` : `Claude ${windowLabel}`,
+		scope: tier ? { provider: "anthropic", windowId, tier } : { provider: "anthropic", windowId, shared: true },
+		window: { id: windowId, label: windowLabel },
+		amount: { used, limit: 100, usedFraction: used / 100, unit: "percent" },
+		status: "ok",
 	};
 }
 
-function makeTieredReport(account: string): UsageReport {
+function makeReport(account: string, metadata: Record<string, unknown> = {}): UsageReport {
 	return {
 		provider: "anthropic",
+		fetchedAt: Date.now(),
+		limits: [claudeLimit("5h", 42)],
+		metadata: { email: account, accountId: `account-${account}`, ...metadata },
+	};
+}
+
+/** Real-endpoint shaped report: umbrella windows, model tiers and extra-usage spend. */
+function makeTieredReport(extraUsed = 12.34): UsageReport {
+	const extra: UsageLimit = {
+		id: "anthropic:extra",
+		label: "Claude Extra Usage",
+		scope: { provider: "anthropic", windowId: "extra" },
+		amount: { used: extraUsed, limit: 100, usedFraction: extraUsed / 100, unit: "usd" },
+		status: "ok",
+	};
+	return {
+		...makeReport("a@example.com"),
 		fetchedAt: Date.now() - 10_000,
 		limits: [
-			{
-				id: "anthropic:5h",
-				label: "Claude 5 Hour",
-				scope: { provider: "anthropic", windowId: "5h", shared: true },
-				window: { id: "5h", label: "5 Hour" },
-				amount: { used: 42, limit: 100, usedFraction: 0.42, unit: "percent" },
-				status: "ok",
-			},
-			{
-				id: "anthropic:7d",
-				label: "Claude 7 Day",
-				scope: { provider: "anthropic", windowId: "7d", shared: true },
-				window: { id: "7d", label: "7 Day" },
-				amount: { used: 84, limit: 100, usedFraction: 0.84, unit: "percent" },
-				status: "ok",
-			},
-			{
-				id: "anthropic:7d:opus",
-				label: "Claude 7 Day (Opus)",
-				scope: { provider: "anthropic", windowId: "7d", tier: "opus" },
-				window: { id: "7d", label: "7 Day" },
-				amount: { used: 12, limit: 100, usedFraction: 0.12, unit: "percent" },
-				status: "ok",
-			},
+			claudeLimit("5h", 42),
+			claudeLimit("7d", 84),
+			claudeLimit("7d", 11, "fable"),
+			claudeLimit("7d", 12, "opus"),
+			extra,
 		],
-		metadata: {
-			email: account,
-			accountId: `account-${account}`,
-			endpoint: "https://api.anthropic.com/api/oauth/usage",
-		},
+		raw: { extra_usage: { used: extraUsed * 100, limit: 10_000 } },
 	};
 }
 
@@ -183,298 +166,168 @@ function withCredentialId(report: UsageReport, credentialId = 1): UsageReport {
 	return { ...report, metadata: { ...report.metadata, credentialId } };
 }
 
-function usageHeaders(fiveHour: string, sevenDay: string, sevenDayModelScoped?: string): Record<string, string> {
-	return {
-		"anthropic-ratelimit-unified-5h-utilization": fiveHour,
-		"anthropic-ratelimit-unified-5h-reset": "1780405800",
-		"anthropic-ratelimit-unified-5h-status": "allowed",
-		"anthropic-ratelimit-unified-7d-utilization": sevenDay,
-		"anthropic-ratelimit-unified-7d-reset": "1780531200",
-		"anthropic-ratelimit-unified-7d-status": "allowed",
-		...(sevenDayModelScoped === undefined
-			? {}
-			: {
-					"anthropic-ratelimit-unified-7d_oi-utilization": sevenDayModelScoped,
-					"anthropic-ratelimit-unified-7d_oi-reset": "1780617600",
-					"anthropic-ratelimit-unified-7d_oi-status": "allowed",
-				}),
-	};
+async function firstReport(storage: AuthStorage): Promise<UsageReport> {
+	const [report] = (await storage.usage.reports()) ?? [];
+	if (!report) throw new Error("expected a usage report");
+	return report;
 }
 
+function requireLimit(report: UsageReport, id: string): UsageLimit {
+	const limit = report.limits.find(candidate => candidate.id === id);
+	if (!limit) throw new Error(`expected ${id} limit`);
+	return limit;
+}
+
+const used = (report: UsageReport, id: string) => requireLimit(report, id).amount.used;
+
+/** Stub the built-in Claude provider with a sequence of results; the last one repeats. */
+function stubClaude(...results: (UsageReport | null)[]) {
+	let call = 0;
+	return vi.spyOn(claude, "fetchUsage").mockImplementation(async () => results[Math.min(call++, results.length - 1)]);
+}
+
+const HEADER_RESETS: Record<string, string> = { "5h": "1780405800", "7d": "1780531200", "7d_oi": "1780617600" };
+
+function usageHeaders(fiveHour: string, sevenDay: string, sevenDayModelScoped?: string): Record<string, string> {
+	const headers: Record<string, string> = {};
+	const utilizations: Record<string, string | undefined> = {
+		"5h": fiveHour,
+		"7d": sevenDay,
+		"7d_oi": sevenDayModelScoped,
+	};
+	for (const window in utilizations) {
+		const utilization = utilizations[window];
+		if (utilization === undefined) continue;
+		headers[`anthropic-ratelimit-unified-${window}-utilization`] = utilization;
+		headers[`anthropic-ratelimit-unified-${window}-reset`] = HEADER_RESETS[window];
+		headers[`anthropic-ratelimit-unified-${window}-status`] = "allowed";
+	}
+	return headers;
+}
+
+/** `usageFetch` stub answering every request through `route`. */
+function routedFetch(route: (url: URL) => Response): typeof fetch {
+	const handler = async (input: string | URL | Request) =>
+		route(new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url));
+	return handler as unknown as typeof fetch;
+}
+
+/** Claude-shaped provider with its own cache version; its reports carry `metadata.source`. */
+function sourcedProvider(source: string, cacheVersion: number | undefined) {
+	const state = { calls: 0 };
+	const provider: UsageProvider = {
+		...claude,
+		cacheVersion,
+		async fetchUsage() {
+			state.calls += 1;
+			return makeReport("a@example.com", { source });
+		},
+	};
+	return { provider, state };
+}
+
+const claudeUsageBody = { five_hour: { utilization: 25, resets_at: "2099-09-23T00:00:00Z" } };
+
 describe("AuthStorage usage cache: last-good failure fallback", () => {
-	let store: ObservableStore;
-	let storage: AuthStorage;
+	it("backs off after a cold failure, replays cached success, serves last-good through a failure, then retries", async () => {
+		const { store, storage } = await setup();
+		const fetchSpy = stubClaude(null, makeReport("a@example.com"), null, makeReport("a@example.com"));
 
-	beforeEach(async () => {
-		store = makeStore([oauthRow(1, "a@example.com")]);
-		// Restrict the resolver to anthropic. Without this, AuthStorage enumerates
-		// every default provider and — for any provider whose `supports()` accepts
-		// the matching `*_API_KEY` env var present on the test host — fans out a
-		// real network fetch per poll. 3 polls × N real fetches blows past the 5s
-		// test budget intermittently.
-		storage = new AuthStorage(store, {
-			usageProviderResolver: provider => (provider === "anthropic" ? claudeUsage.claudeUsageProvider : undefined),
-		});
-		await storage.credentials.reload();
-	});
-
-	afterEach(() => {
-		storage.close();
-		vi.restoreAllMocks();
-	});
-
-	it("caches a successful report and replays it on a second poll", async () => {
-		let calls = 0;
-		const goldReport = makeReport("a@example.com");
-		vi.spyOn(claudeUsage.claudeUsageProvider, "fetchUsage").mockImplementation(async () => {
-			calls += 1;
-			return goldReport;
-		});
-
-		const first = anthropicReports(await storage.usage.reports());
-		expect(first).toHaveLength(1);
-		expect(calls).toBe(1);
-
-		const second = anthropicReports(await storage.usage.reports());
-		expect(second).toHaveLength(1);
-		// Cache hit — provider was NOT called a second time.
-		expect(calls).toBe(1);
-	});
-
-	it("cold-fetches instead of replaying a report stored under the previous Anthropic cache version", async () => {
-		const previousVersionKey = "usage_cache:report:2:anthropic:default:oauth|account:account-1|email:a@example.com";
-		store.cache.set(previousVersionKey, {
-			value: JSON.stringify({ value: makeReport("a@example.com"), expiresAt: Date.now() + 60_000 }),
-			expiresAtSec: Math.floor((Date.now() + 24 * 60 * 60_000) / 1000),
-		});
-		const base = makeReport("a@example.com");
-		const freshReport = { ...base, metadata: { ...base.metadata, source: "fresh-v3-fetch" } };
-		const fetchSpy = vi.spyOn(claudeUsage.claudeUsageProvider, "fetchUsage").mockResolvedValue(freshReport);
-
-		const reports = anthropicReports(await storage.usage.reports());
-
+		// Cold failure caches null for the backoff window.
+		expect(await storage.usage.reports()).toEqual([]);
+		expect(await storage.usage.reports()).toEqual([]);
 		expect(fetchSpy).toHaveBeenCalledTimes(1);
-		expect(reports[0]?.metadata?.source).toBe("fresh-v3-fetch");
+
+		expireCachePayloads(store);
+		expect(await storage.usage.reports()).toHaveLength(1);
+		expect(await storage.usage.reports()).toHaveLength(1);
+		expect(fetchSpy).toHaveBeenCalledTimes(2);
+
+		expireCachePayloads(store);
+		expect(used(await firstReport(storage), "anthropic:5h")).toBe(42);
+		expect(fetchSpy).toHaveBeenCalledTimes(3);
+
+		expireCachePayloads(store);
+		expect(await storage.usage.reports()).toHaveLength(1);
+		expect(fetchSpy).toHaveBeenCalledTimes(4);
 	});
 
-	it("uses the configured usage provider's cache version instead of the built-in version", async () => {
-		const oldKey = "usage_cache:report:3:anthropic:default:oauth|account:account-1|email:a@example.com";
-		store.cache.set(oldKey, {
-			value: JSON.stringify({ value: makeReport("a@example.com"), expiresAt: Date.now() + 60_000 }),
-			expiresAtSec: Math.floor((Date.now() + 24 * 60 * 60_000) / 1000),
-		});
-		const base = makeReport("a@example.com");
-		let calls = 0;
-		const customProvider: UsageProvider = {
-			...claudeUsage.claudeUsageProvider,
-			cacheVersion: 4,
-			async fetchUsage() {
-				calls += 1;
-				return { ...base, metadata: { ...base.metadata, source: "custom-provider" } };
-			},
-		};
-		storage.close();
-		storage = new AuthStorage(store, {
-			usageProviderResolver: provider => (provider === "anthropic" ? customProvider : undefined),
-		});
-		await storage.credentials.reload();
+	it.each([
+		{ name: "the previous built-in", seededVersion: 2, cacheVersion: claude.cacheVersion },
+		{ name: "the built-in when the configured provider declares its own", seededVersion: 3, cacheVersion: 4 },
+	])("ignores reports cached under $name cache version", async ({ seededVersion, cacheVersion }) => {
+		const { provider, state } = sourcedProvider("fresh", cacheVersion);
+		const { store, storage } = await setup({ provider });
+		const key = `${seededVersion}:anthropic:default:oauth|account:account-1|email:a@example.com`;
+		seedCache(store, key, makeReport("a@example.com"), Date.now() + 60_000);
 
-		const reports = anthropicReports(await storage.usage.reports());
-
-		expect(calls).toBe(1);
-		expect(reports[0]?.metadata?.source).toBe("custom-provider");
+		expect((await firstReport(storage)).metadata?.source).toBe("fresh");
+		expect(state.calls).toBe(1);
 	});
 
 	it("keys reports by a runtime usage provider's cache version, not the configured resolver's", async () => {
-		const base = makeReport("a@example.com");
-		vi.spyOn(claudeUsage.claudeUsageProvider, "fetchUsage").mockResolvedValue({
-			...base,
-			metadata: { ...base.metadata, source: "built-in" },
-		});
+		const { store, storage } = await setup();
+		stubClaude(makeReport("a@example.com", { source: "built-in" }));
 		// A second process on the same agent.db, without the extension provider.
-		const extensionless = new AuthStorage(store, {
-			usageProviderResolver: provider => (provider === "anthropic" ? claudeUsage.claudeUsageProvider : undefined),
-		});
-		await extensionless.credentials.reload();
-		let overrideCalls = 0;
-		storage.usage.setProvider("anthropic", {
-			...claudeUsage.claudeUsageProvider,
-			cacheVersion: 2564,
-			async fetchUsage() {
-				overrideCalls += 1;
-				return { ...base, metadata: { ...base.metadata, source: "override" } };
-			},
-		});
+		const extensionless = await open(store);
+		const override = sourcedProvider("override", 2564);
+		storage.usage.setProvider("anthropic", override.provider);
 
-		try {
-			const shared = anthropicReports(await extensionless.usage.reports());
-			const overridden = anthropicReports(await storage.usage.reports());
+		expect((await firstReport(extensionless)).metadata?.source).toBe("built-in");
+		expect((await firstReport(storage)).metadata?.source).toBe("override");
+		expect(override.state.calls).toBe(1);
 
-			expect(shared[0]?.metadata?.source).toBe("built-in");
-			expect(overrideCalls).toBe(1);
-			expect(overridden[0]?.metadata?.source).toBe("override");
-
-			// Removing the override restores the configured provider's cached rows.
-			storage.usage.removeProvider("anthropic");
-			await extensionless.usage.reports();
-			expect(anthropicReports(await storage.usage.reports())[0]?.metadata?.source).toBe("built-in");
-		} finally {
-			extensionless.close();
-		}
+		// Removing the override restores the configured provider's cached rows.
+		storage.usage.removeProvider("anthropic");
+		await extensionless.usage.reports();
+		expect((await firstReport(storage)).metadata?.source).toBe("built-in");
 	});
 
-	it("caches null on a cold failure for the backoff window, then retries after it expires", async () => {
+	it("drops cached API-key reports on invalidation and does not replay them as last-good", async () => {
 		let calls = 0;
-		vi.spyOn(claudeUsage.claudeUsageProvider, "fetchUsage").mockImplementation(async () => {
-			calls += 1;
-			return null;
-		});
+		const provider = fakeProvider("zai", async () =>
+			++calls === 1 ? { provider: "zai", fetchedAt: Date.now(), limits: [] } : null,
+		);
+		const { storage } = await setup({ provider }, [apiKeyRow(1, "zai", "zai-key")]);
 
-		// First poll: cold fetch fails → caches null for the backoff window.
-		const first = anthropicReports(await storage.usage.reports());
-		expect(first).toHaveLength(0);
-		expect(calls).toBe(1);
-
-		// Second poll within the window: served from the cold-null cache — no refetch.
-		const second = anthropicReports(await storage.usage.reports());
-		expect(calls).toBe(1);
-		expect(second).toHaveLength(0);
-
-		// Expire the backoff entry → the next poll refetches (and fails again).
-		expireCachePayloads(store);
-		const third = anthropicReports(await storage.usage.reports());
-		expect(calls).toBe(2);
-		expect(third).toHaveLength(0);
-	});
-
-	it("serves last-good value through a failure cycle", async () => {
-		let calls = 0;
-		const goldReport = makeReport("a@example.com");
-		vi.spyOn(claudeUsage.claudeUsageProvider, "fetchUsage").mockImplementation(async () => {
-			calls += 1;
-			if (calls === 1) return goldReport;
-			return null;
-		});
-
-		// First poll: real fetch → cached.
-		const first = anthropicReports(await storage.usage.reports());
-		expect(first).toHaveLength(1);
-		expect(calls).toBe(1);
-
-		// Force every cached entry to expire so the next poll refetches.
-		// Bun's `bun:test` doesn't ship setSystemTime, so we manipulate the
-		// observable store cache directly — equivalent to advancing time past
-		// the success TTL.
-		expireCachePayloads(store);
-
-		// Second poll: cache expired → refetch → provider returns null →
-		// AuthStorage falls back to last-good and the report stays populated.
-		const second = anthropicReports(await storage.usage.reports());
-		expect(calls).toBe(2);
-		expect(second).toHaveLength(1);
-		// The fallback value must be the SAME report (not a synthetic empty one).
-		expect(second?.[0]?.limits[0]?.amount.used).toBe(42);
-	});
-
-	it("re-attempts the failing credential after the cool-down expires", async () => {
-		let calls = 0;
-		const goldReport = makeReport("a@example.com");
-		vi.spyOn(claudeUsage.claudeUsageProvider, "fetchUsage").mockImplementation(async () => {
-			calls += 1;
-			// Succeed on attempt 1, fail on 2, succeed on 3.
-			if (calls === 2) return null;
-			return goldReport;
-		});
-
-		const first = anthropicReports(await storage.usage.reports());
-		expect(first).toHaveLength(1);
-		expect(calls).toBe(1);
-
-		// Expire success cache → poll 2 fetches and 429s → cool-down written.
-		expireCachePayloads(store);
-		const second = anthropicReports(await storage.usage.reports());
-		expect(second).toHaveLength(1); // last-good fallback
-		expect(calls).toBe(2);
-
-		// Expire the cool-down → poll 3 refetches → success.
-		expireCachePayloads(store);
-		const third = anthropicReports(await storage.usage.reports());
-		expect(third).toHaveLength(1);
-		expect(calls).toBe(3);
-	});
-
-	it("does not replay last-good quota after an explicit invalidation", async () => {
-		let calls = 0;
-		vi.spyOn(claudeUsage.claudeUsageProvider, "fetchUsage").mockImplementation(async () => {
-			calls += 1;
-			return calls === 1 ? makeReport("a@example.com") : null;
-		});
-
-		expect(anthropicReports(await storage.usage.reports())).toHaveLength(1);
+		expect(await storage.usage.reports()).toHaveLength(1);
 		await storage.usage.invalidate();
-
-		expect(anthropicReports(await storage.usage.reports())).toHaveLength(0);
+		expect(await storage.usage.reports()).toEqual([]);
 		expect(calls).toBe(2);
 	});
 });
 
-describe("AuthStorage usage cache: Claude saved resets", () => {
+describe("AuthStorage usage cache: Claude endpoint", () => {
 	it("keeps the last known saved resets when a later reset probe fails", async () => {
 		let probeStatus = 200;
-		const usageFetch = (async (input: string | URL | Request) => {
-			const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
-			const body = {
-				five_hour: { utilization: 25, resets_at: "2099-09-23T00:00:00Z" },
-				cedar_ember: null,
-				juniper_tide: null,
-			};
+		const grant = {
+			id: "grant_1",
+			label: "Anytime reset",
+			resets_left: 1,
+			usable_now: true,
+			clears: ["five_hour"],
+			blocking: [],
+		};
+		const usageFetch = routedFetch(url => {
 			if (url.pathname.endsWith("/profile")) return Response.json({ organization: { uuid: "org_1" } });
-			if (!url.searchParams.has("cedar_ember")) return Response.json(body);
+			if (!url.searchParams.has("cedar_ember")) return Response.json(claudeUsageBody);
 			if (probeStatus !== 200) return Response.json({ error: "rate_limited" }, { status: probeStatus });
 			return Response.json({
-				...body,
-				cedar_ember: {
-					eligible: true,
-					grants: [
-						{
-							id: "grant_1",
-							label: "Anytime reset",
-							resets_left: 1,
-							usable_now: true,
-							clears: ["five_hour"],
-							blocking: [],
-						},
-					],
-					next_grant_id: "grant_1",
-				},
+				...claudeUsageBody,
+				cedar_ember: { eligible: true, grants: [grant], next_grant_id: "grant_1" },
 			});
-		}) as unknown as typeof fetch;
-		const store = makeStore([oauthRow(1, "a@example.com")]);
-		const storage = new AuthStorage(store, {
-			usageFetch,
-			usageProviderResolver: provider => (provider === "anthropic" ? claudeUsage.claudeUsageProvider : undefined),
 		});
-		try {
-			await storage.credentials.reload();
-			const first = requireAnthropicReport(await storage.usage.reports());
-			expect(first.resetCredits).toMatchObject({ availableCount: 1, nextCreditId: "grant_1" });
+		const { store, storage } = await setup({ usageFetch });
 
-			// Anthropic rate-limits `/usage` per source IP; the plain usage read
-			// succeeds while the separate Cedar probe is refused.
-			probeStatus = 429;
-			expireCachePayloads(store);
-			const second = requireAnthropicReport(await storage.usage.reports());
-			expect(second.fetchedAt).toBeGreaterThanOrEqual(first.fetchedAt);
-			expect(second.resetCredits).toMatchObject({ availableCount: 1, nextCreditId: "grant_1" });
-		} finally {
-			storage.close();
-		}
-	});
-});
+		const first = await firstReport(storage);
+		expect(first.resetCredits).toMatchObject({ availableCount: 1, nextCreditId: "grant_1" });
 
-describe("AuthStorage usage cache: Claude rate limits", () => {
-	afterEach(() => {
-		vi.restoreAllMocks();
+		// Anthropic rate-limits `/usage` per source IP; the plain read succeeds while the Cedar probe is refused.
+		probeStatus = 429;
+		expireCachePayloads(store);
+		const second = await firstReport(storage);
+		expect(second.fetchedAt).toBeGreaterThanOrEqual(first.fetchedAt);
+		expect(second.resetCredits).toMatchObject({ availableCount: 1, nextCreditId: "grant_1" });
 	});
 
 	it("waits a minute before re-polling Claude usage after a 429", async () => {
@@ -482,563 +335,279 @@ describe("AuthStorage usage cache: Claude rate limits", () => {
 		vi.spyOn(Date, "now").mockImplementation(() => now);
 		vi.spyOn(Math, "random").mockReturnValue(0.5);
 		let usageRequests = 0;
-		const usageFetch = (async (input: string | URL | Request) => {
-			const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+		const usageFetch = routedFetch(url => {
 			if (url.pathname.endsWith("/usage") && url.search === "") usageRequests += 1;
-			if (usageRequests === 1) {
-				return Response.json(
-					{ error: { type: "rate_limit_error", message: "Rate limited. Please try again later." } },
-					{ status: 429, headers: { "retry-after": "0" } },
-				);
-			}
-			return Response.json({
-				five_hour: { utilization: 25, resets_at: "2099-09-23T00:00:00Z" },
-				cedar_ember: null,
-				juniper_tide: null,
-			});
-		}) as unknown as typeof fetch;
-		const storage = new AuthStorage(makeStore([oauthRow(1, "a@example.com")]), {
-			usageFetch,
-			usageProviderResolver: provider => (provider === "anthropic" ? claudeUsage.claudeUsageProvider : undefined),
+			if (usageRequests !== 1) return Response.json(claudeUsageBody);
+			return Response.json(
+				{ error: { type: "rate_limit_error", message: "Rate limited. Please try again later." } },
+				{ status: 429, headers: { "retry-after": "0" } },
+			);
 		});
-		try {
-			await storage.credentials.reload();
-			expect(anthropicReports(await storage.usage.reports())).toEqual([]);
+		const { storage } = await setup({ usageFetch });
 
-			now += 30_000;
-			expect(anthropicReports(await storage.usage.reports())).toEqual([]);
-			expect(usageRequests).toBe(1);
+		expect(await storage.usage.reports()).toEqual([]);
+		now += 30_000;
+		expect(await storage.usage.reports()).toEqual([]);
+		expect(usageRequests).toBe(1);
 
-			now += 31_000;
-			const recovered = requireAnthropicReport(await storage.usage.reports());
-			expect(requireLimit(recovered, "anthropic:5h").amount.used).toBe(25);
-			expect(usageRequests).toBe(2);
-		} finally {
-			storage.close();
-		}
+		now += 31_000;
+		expect(used(await firstReport(storage), "anthropic:5h")).toBe(25);
+		expect(usageRequests).toBe(2);
 	});
 });
+
+/** Anthropic provider whose first `fetchUsage` blocks on `release`; later calls return `later`. */
+function gatedProvider(later?: UsageReport) {
+	const started = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<UsageReport | null>();
+	const state = { calls: 0, active: 0, peak: 0 };
+	const provider = fakeProvider("anthropic", async () => {
+		state.calls += 1;
+		state.active += 1;
+		state.peak = Math.max(state.peak, state.active);
+		try {
+			if (state.calls !== 1 && later) return later;
+			started.resolve();
+			return await release.promise;
+		} finally {
+			state.active -= 1;
+		}
+	});
+	return { provider, started, release, state };
+}
 
 describe("AuthStorage usage cache: explicit invalidation", () => {
 	it("preserves failed-probe cooldown across repeated invalidation and storage recreation", async () => {
-		const row = oauthRow(1, "a@example.com");
-		const store = makeStore([row]);
 		let calls = 0;
 		const recovered = makeReport("a@example.com");
-		const usageProvider: UsageProvider = {
-			id: "anthropic",
-			supports: params => params.provider === "anthropic",
-			async fetchUsage() {
-				calls += 1;
-				return calls === 1 ? null : recovered;
-			},
-		};
-		const options = {
-			usageProviderResolver: (provider: string) => (provider === "anthropic" ? usageProvider : undefined),
-		};
-		let storage = new AuthStorage(store, options);
-		await storage.credentials.reload();
-		try {
-			expect(await storage.usage.reports()).toEqual([]);
-			await storage.usage.invalidate("anthropic");
-			expect(await storage.usage.reports()).toEqual([]);
-			storage.close();
-			storage = new AuthStorage(store, options);
-			await storage.credentials.reload();
-			await storage.usage.invalidate("anthropic");
-			expect(await storage.usage.reports()).toEqual([]);
-			expect(calls).toBe(1);
+		const provider = fakeProvider("anthropic", async () => (++calls === 1 ? null : recovered));
+		const { store, storage: first } = await setup({ provider });
 
-			expireCachePayloads(store);
-			expect(await storage.usage.reports()).toEqual([withCredentialId(recovered)]);
-			expect(calls).toBe(2);
-		} finally {
-			storage.close();
-		}
+		expect(await first.usage.reports()).toEqual([]);
+		await first.usage.invalidate("anthropic");
+		expect(await first.usage.reports()).toEqual([]);
+		close(first);
+		const storage = await open(store, { provider });
+		await storage.usage.invalidate("anthropic");
+		expect(await storage.usage.reports()).toEqual([]);
+		expect(calls).toBe(1);
+
+		expireCachePayloads(store);
+		expect(await storage.usage.reports()).toEqual([withCredentialId(recovered)]);
+		expect(calls).toBe(2);
+	});
+
+	it("retains a referenced row's auth rejection across storage recreation until the failed probe recovers", async () => {
+		let rejecting = true;
+		let calls = 0;
+		const provider = fakeProvider("opencode-go", async params => {
+			calls++;
+			if (rejecting && params.credential.apiKey === "resolved-4") throw new ProviderHttpError("revoked", 403);
+			return { provider: params.provider, fetchedAt: Date.now(), limits: [] };
+		});
+		const options = {
+			provider,
+			configValueResolver: async (ref: string) => (ref === "!read-key" ? "resolved-4" : "resolved-5"),
+		};
+		const rows = [apiKeyRow(4, "opencode-go", "!read-key"), apiKeyRow(5, "opencode-go", "OTHER_KEY")];
+		const { store, storage: first } = await setup(options, rows);
+		let storage = first;
+		const poll = () => storage.usage.reports({ provider: "opencode-go" });
+
+		expect(await poll()).toHaveLength(1);
+		expect(storage.usage.authRejection("opencode-go", 4)).toBe(403);
+		expect(storage.usage.authRejection("opencode-go", 5)).toBeUndefined();
+		close(storage);
+
+		storage = await open(store, options);
+		rejecting = false;
+		expect(await poll()).toHaveLength(1);
+		expect(calls).toBe(2);
+		expect(storage.usage.authRejection("opencode-go", 4)).toBe(403);
+		expireCachePayloads(store);
+		await poll();
+		expect(calls).toBe(4);
+		expect(storage.usage.authRejection("opencode-go", 4)).toBeUndefined();
 	});
 
 	it("shares an in-flight failure across invalidation and concurrent usage consumers", async () => {
-		const store = makeStore([oauthRow(1, "a@example.com")]);
-		const started = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<UsageReport | null>();
-		let calls = 0;
-		const usageProvider: UsageProvider = {
-			id: "anthropic",
-			supports: params => params.provider === "anthropic",
-			async fetchUsage() {
-				calls += 1;
-				started.resolve();
-				return release.promise;
-			},
-		};
-		const storage = new AuthStorage(store, {
-			usageProviderResolver: provider => (provider === "anthropic" ? usageProvider : undefined),
-		});
-		await storage.credentials.reload();
-		try {
-			const initial = storage.usage.reports();
-			await started.promise;
-			await storage.usage.invalidate("anthropic");
-			const refreshed = storage.usage.reports();
-			await storage.usage.invalidate("anthropic");
-			const peer = storage.usage.reports();
-			release.resolve(null);
+		const { provider, started, release, state } = gatedProvider();
+		const { storage } = await setup({ provider });
 
-			expect(await Promise.all([initial, refreshed, peer])).toEqual([[], [], []]);
-			expect(calls).toBe(1);
-			await storage.usage.invalidate("anthropic");
-			expect(await storage.usage.reports()).toEqual([]);
-			expect(calls).toBe(1);
-		} finally {
-			release.resolve(null);
-			storage.close();
-		}
+		const initial = storage.usage.reports();
+		await started.promise;
+		await storage.usage.invalidate("anthropic");
+		const refreshed = storage.usage.reports();
+		await storage.usage.invalidate("anthropic");
+		const peer = storage.usage.reports();
+		release.resolve(null);
+
+		expect(await Promise.all([initial, refreshed, peer])).toEqual([[], [], []]);
+		await storage.usage.invalidate("anthropic");
+		expect(await storage.usage.reports()).toEqual([]);
+		expect(state.calls).toBe(1);
 	});
 
 	it("replaces an invalidated in-flight success with one shared fresh probe", async () => {
-		const store = makeStore([oauthRow(1, "a@example.com")]);
-		const started = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<UsageReport | null>();
 		const stale = makeReport("a@example.com");
-		const fresh: UsageReport = {
-			...stale,
-			fetchedAt: stale.fetchedAt + 1,
-			limits: stale.limits.map(limit => ({ ...limit, amount: { ...limit.amount, used: 0 } })),
-		};
-		let calls = 0;
-		let active = 0;
-		let peak = 0;
-		const usageProvider: UsageProvider = {
-			id: "anthropic",
-			supports: params => params.provider === "anthropic",
-			async fetchUsage() {
-				calls += 1;
-				active += 1;
-				peak = Math.max(peak, active);
-				try {
-					if (calls !== 1) return fresh;
-					started.resolve();
-					return await release.promise;
-				} finally {
-					active -= 1;
-				}
-			},
-		};
-		const storage = new AuthStorage(store, {
-			usageProviderResolver: provider => (provider === "anthropic" ? usageProvider : undefined),
-		});
-		await storage.credentials.reload();
-		try {
-			const initial = storage.usage.reports();
-			await started.promise;
-			await storage.usage.invalidate("anthropic");
-			const refreshed = storage.usage.reports();
-			const peer = storage.usage.reports();
-			release.resolve(stale);
+		const fresh: UsageReport = { ...stale, fetchedAt: stale.fetchedAt + 1, limits: [claudeLimit("5h", 0)] };
+		const { provider, started, release, state } = gatedProvider(fresh);
+		const { storage } = await setup({ provider });
 
-			const taggedFresh = withCredentialId(fresh);
-			expect(await Promise.all([initial, refreshed, peer])).toEqual([[taggedFresh], [taggedFresh], [taggedFresh]]);
-			expect(calls).toBe(2);
-			expect(peak).toBe(1);
-			expect(await storage.usage.reports()).toEqual([withCredentialId(fresh)]);
-			expect(calls).toBe(2);
-		} finally {
-			release.resolve(null);
-			storage.close();
-		}
+		const initial = storage.usage.reports();
+		await started.promise;
+		await storage.usage.invalidate("anthropic");
+		const refreshed = storage.usage.reports();
+		const peer = storage.usage.reports();
+		release.resolve(stale);
+
+		const tagged = withCredentialId(fresh);
+		expect(await Promise.all([initial, refreshed, peer])).toEqual([[tagged], [tagged], [tagged]]);
+		expect(await storage.usage.reports()).toEqual([tagged]);
+		expect(state.calls).toBe(2);
+		expect(state.peak).toBe(1);
 	});
 
 	it("answers an in-flight probe that races a block write without probing again", async () => {
-		const store = makeStore([oauthRow(1, "a@example.com")]);
+		const { provider, started, release, state } = gatedProvider();
+		const { store, storage } = await setup({ provider });
 		store.upsertCredentialBlock = () => {};
-		const started = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<UsageReport | null>();
 		const report = makeReport("a@example.com");
-		let calls = 0;
-		const usageProvider: UsageProvider = {
-			id: "anthropic",
-			supports: params => params.provider === "anthropic",
-			async fetchUsage() {
-				calls += 1;
-				started.resolve();
-				return release.promise;
-			},
-		};
-		const storage = new AuthStorage(store, {
-			usageProviderResolver: provider => (provider === "anthropic" ? usageProvider : undefined),
+
+		const pending = storage.usage.reports();
+		await started.promise;
+		// 429s write blocks while sessions poll; that must not multiply requests to a per-IP rate-limited endpoint.
+		storage.blocks.upsert({
+			credentialId: 1,
+			providerKey: "anthropic:oauth",
+			blockScope: "tier:fable",
+			blockedUntilMs: Date.now() + 60_000,
 		});
-		await storage.credentials.reload();
-		try {
-			const pending = storage.usage.reports();
-			await started.promise;
-			// Every 429 writes a block while other sessions poll usage; that must
-			// not multiply requests against a per-IP rate-limited endpoint.
-			storage.blocks.upsert({
-				credentialId: 1,
-				providerKey: "anthropic:oauth",
-				blockScope: "tier:fable",
-				blockedUntilMs: Date.now() + 60_000,
-			});
-			await storage.usage.invalidate("openai-codex");
-			release.resolve(report);
+		await storage.usage.invalidate("openai-codex");
+		release.resolve(report);
 
-			expect(await pending).toEqual([withCredentialId(report)]);
-			expect(calls).toBe(1);
-		} finally {
-			release.resolve(null);
-			storage.close();
-		}
-	});
-
-	it("clears cached API-key reports before the next usage read", async () => {
-		const store = makeStore([
-			{
-				id: 1,
-				provider: "zai",
-				credential: { type: "api_key", key: "zai-key" },
-				disabledCause: null,
-			},
-		]);
-		let calls = 0;
-		const usageProvider: UsageProvider = {
-			id: "zai",
-			supports: params => params.provider === "zai" && params.credential.type === "api_key",
-			async fetchUsage() {
-				calls += 1;
-				return {
-					provider: "zai",
-					fetchedAt: Date.now(),
-					limits: [
-						{
-							id: "zai:requests:5h",
-							label: "Z.AI Request Quota",
-							scope: { provider: "zai", windowId: "5h" },
-							amount: { used: calls === 1 ? 80 : 20, limit: 100, unit: "requests" },
-							status: "ok",
-						},
-					],
-				};
-			},
-		};
-		const storage = new AuthStorage(store, {
-			usageProviderResolver: provider => (provider === "zai" ? usageProvider : undefined),
-		});
-		await storage.credentials.reload();
-		try {
-			const initial = await storage.usage.reports();
-			expect(initial?.[0]?.limits[0]?.amount.used).toBe(80);
-
-			await storage.usage.invalidate();
-
-			const refreshed = await storage.usage.reports();
-			expect(refreshed?.[0]?.limits[0]?.amount.used).toBe(20);
-			expect(calls).toBe(2);
-		} finally {
-			storage.close();
-		}
+		expect(await pending).toEqual([withCredentialId(report)]);
+		expect(state.calls).toBe(1);
 	});
 
 	it("serializes a persisted Codex refresh and returns an upgraded plan", async () => {
-		const store = makeStore([
-			{
-				id: 1,
-				provider: "openai-codex",
-				credential: {
-					type: "oauth",
-					access: "access-free",
-					refresh: "refresh-free",
-					expires: Date.now() + 3_600_000,
-					accountId: "account-free",
-					email: "free@example.com",
-				},
-				disabledCause: null,
-			},
-			{
-				id: 2,
-				provider: "openai-codex",
-				credential: {
-					type: "oauth",
-					access: "access-upgraded",
-					refresh: "refresh-upgraded",
-					expires: Date.now() + 3_600_000,
-					accountId: "account-upgraded",
-					email: "upgraded@example.com",
-				},
-				disabledCause: null,
-			},
-			{
-				id: 3,
-				provider: "openai-codex",
-				credential: {
-					type: "oauth",
-					access: "access-other",
-					refresh: "refresh-other",
-					expires: Date.now() + 3_600_000,
-					accountId: "account-other",
-					email: "other@example.com",
-				},
-				disabledCause: null,
-			},
-		]);
+		const accounts = ["account-1", "account-2"];
+		const rows = [1, 2].map(id => ({ ...oauthRow(id, `${id}@example.com`), provider: "openai-codex" }));
 		let upgraded = false;
-		const refreshStarted = new Map<string, PromiseWithResolvers<void>>();
-		const refreshReleases = new Map<string, PromiseWithResolvers<void>>();
-		for (const accountId of ["account-free", "account-upgraded", "account-other"]) {
-			refreshStarted.set(accountId, Promise.withResolvers<void>());
-			refreshReleases.set(accountId, Promise.withResolvers<void>());
-		}
+		const gates = accounts.map(() => ({ started: Promise.withResolvers(), release: Promise.withResolvers() }));
 		const startedAccounts: string[] = [];
-		const usageProvider: UsageProvider = {
-			id: "openai-codex",
-			supports: params => params.provider === "openai-codex" && params.credential.type === "oauth",
-			async fetchUsage(params) {
-				const accountId = params.credential.accountId;
-				if (!accountId) return null;
-				if (upgraded) {
-					const started = refreshStarted.get(accountId);
-					const release = refreshReleases.get(accountId);
-					if (!started || !release) throw new Error(`unexpected account ${accountId}`);
-					startedAccounts.push(accountId);
-					started.resolve();
-					await release.promise;
-				}
-				return {
-					provider: "openai-codex",
-					fetchedAt: Date.now(),
-					limits: [
-						{
-							id: "openai-codex:7d",
-							label: "7 days",
-							scope: { provider: "openai-codex", windowId: "7d" },
-							amount: { used: 0, limit: 100, unit: "percent" },
-							status: "ok",
-						},
-					],
-					metadata: {
-						accountId,
-						email: params.credential.email,
-						planType: upgraded && accountId === "account-upgraded" ? "pro" : "free",
-					},
-				};
-			},
-		};
-		const initialStorage = new AuthStorage(store, {
-			usageProviderResolver: provider => (provider === "openai-codex" ? usageProvider : undefined),
+		const provider = fakeProvider("openai-codex", async params => {
+			const accountId = params.credential.accountId ?? "";
+			if (upgraded) {
+				startedAccounts.push(accountId);
+				const gate = gates[accounts.indexOf(accountId)];
+				gate.started.resolve();
+				await gate.release.promise;
+			}
+			const planType = upgraded && accountId === "account-2" ? "pro" : "free";
+			return { provider: "openai-codex", fetchedAt: Date.now(), limits: [], metadata: { accountId, planType } };
 		});
-		await initialStorage.credentials.reload();
-		try {
-			expect(await initialStorage.usage.reports()).toHaveLength(3);
-			await initialStorage.usage.invalidate();
-		} finally {
-			initialStorage.close();
-		}
+		const { store, storage: initial } = await setup({ provider }, rows);
+		expect(await initial.usage.reports()).toHaveLength(2);
+		await initial.usage.invalidate();
+		close(initial);
 
 		upgraded = true;
-		const refreshedStorage = new AuthStorage(store, {
-			usageProviderResolver: provider => (provider === "openai-codex" ? usageProvider : undefined),
-		});
-		await refreshedStorage.credentials.reload();
-		try {
-			const refresh = refreshedStorage.usage.reports();
-			const freeStarted = refreshStarted.get("account-free");
-			const freeRelease = refreshReleases.get("account-free");
-			if (!freeStarted || !freeRelease) throw new Error("missing free-account refresh gates");
-			await freeStarted.promise;
-			expect(startedAccounts).toEqual(["account-free"]);
-			freeRelease.resolve();
-
-			const upgradedStarted = refreshStarted.get("account-upgraded");
-			const upgradedRelease = refreshReleases.get("account-upgraded");
-			if (!upgradedStarted || !upgradedRelease) throw new Error("missing upgraded-account refresh gates");
-			await upgradedStarted.promise;
-			expect(startedAccounts).toEqual(["account-free", "account-upgraded"]);
-			upgradedRelease.resolve();
-
-			const otherStarted = refreshStarted.get("account-other");
-			const otherRelease = refreshReleases.get("account-other");
-			if (!otherStarted || !otherRelease) throw new Error("missing other-account refresh gates");
-			await otherStarted.promise;
-			expect(startedAccounts).toEqual(["account-free", "account-upgraded", "account-other"]);
-			otherRelease.resolve();
-
-			const reports = await refresh;
-			expect(reports?.find(report => report.metadata?.accountId === "account-upgraded")?.metadata?.planType).toBe(
-				"pro",
-			);
-		} finally {
-			refreshedStorage.close();
+		const storage = await open(store, { provider });
+		const refresh = storage.usage.reports();
+		for (const [index, gate] of gates.entries()) {
+			await gate.started.promise;
+			expect(startedAccounts).toEqual(accounts.slice(0, index + 1));
+			gate.release.resolve();
 		}
+
+		const reports = (await refresh) ?? [];
+		expect(reports.find(report => report.metadata?.accountId === "account-2")?.metadata?.planType).toBe("pro");
 	});
 });
+
 describe("AuthStorage usage cache: provider failure policy", () => {
 	it("drops stale QwenCloud quota after the optional console session expires", async () => {
-		const store = makeStore([
-			{
-				id: 1,
-				provider: "alibaba-token-plan",
-				credential: {
-					type: "api_key",
-					key: serializeAlibabaTokenPlanCredential("sk-sp-test", "session_id=test"),
-				},
-				disabledCause: null,
-			},
-		]);
+		const key = serializeAlibabaTokenPlanCredential("sk-sp-test", "session_id=test");
 		let usageCalls = 0;
-		const usageFetch = Object.assign(
-			(input: string | URL | Request) => {
-				if (String(input).endsWith("/tool/user/info.json")) {
-					return Promise.resolve(Response.json({ code: "200", data: { secToken: "sec-token" } }));
-				}
-				usageCalls++;
-				return Promise.resolve(
-					usageCalls === 1
-						? Response.json({
-								data: {
-									DataV2: {
-										data: {
-											data: {
-												per5HourPercentage: 0.25,
-												per5HourResetTime: 1_800_000_000_000,
-												per1WeekPercentage: 0.5,
-												per1WeekResetTime: 1_800_100_000_000,
-											},
-										},
-									},
-								},
-							})
-						: Response.json({
-								code: "ConsoleNeedLogin",
-								message: "You need to log in.",
-								successResponse: false,
-							}),
-				);
-			},
-			{ preconnect: fetch.preconnect },
-		);
-		const storage = new AuthStorage(store, {
-			usageFetch,
-			usageProviderResolver: provider =>
-				provider === "alibaba-token-plan" ? alibabaTokenPlanUsageProvider : undefined,
+		const quota = {
+			per5HourPercentage: 0.25,
+			per5HourResetTime: 1_800_000_000_000,
+			per1WeekPercentage: 0.5,
+			per1WeekResetTime: 1_800_100_000_000,
+		};
+		const usageFetch = routedFetch(url => {
+			if (url.pathname.endsWith("/tool/user/info.json"))
+				return Response.json({ code: "200", data: { secToken: "sec-token" } });
+			usageCalls++;
+			return usageCalls === 1
+				? Response.json({ data: { DataV2: { data: { data: quota } } } })
+				: Response.json({ code: "ConsoleNeedLogin", message: "You need to log in.", successResponse: false });
 		});
-		await storage.credentials.reload();
-		try {
-			const first = (await storage.usage.reports()) ?? [];
-			expect(first.filter(report => report.provider === "alibaba-token-plan")).toHaveLength(1);
-			expect(usageCalls).toBe(1);
+		const rows = [apiKeyRow(1, "alibaba-token-plan", key)];
+		const { store, storage } = await setup({ usageFetch, provider: alibabaTokenPlanUsageProvider }, rows);
 
-			expireCachePayloads(store);
-			const second = (await storage.usage.reports()) ?? [];
-			expect(second.filter(report => report.provider === "alibaba-token-plan")).toHaveLength(0);
-			expect(usageCalls).toBe(2);
-		} finally {
-			storage.close();
-		}
+		expect(await storage.usage.reports()).toHaveLength(1);
+		expireCachePayloads(store);
+		expect(await storage.usage.reports()).toEqual([]);
+		expect(usageCalls).toBe(2);
 	});
-});
 
-describe("AuthStorage usage cache: jitter", () => {
 	it("writes per-credential cache TTLs with ±25% jitter so refreshes decorrelate", async () => {
-		const store = makeStore([oauthRow(1, "a@example.com"), oauthRow(2, "b@example.com")]);
-		const storage = new AuthStorage(store, {
-			usageProviderResolver: provider => (provider === "anthropic" ? claudeUsage.claudeUsageProvider : undefined),
-		});
-		await storage.credentials.reload();
-		try {
-			const goldA = makeReport("a@example.com");
-			const goldB = makeReport("b@example.com");
-			vi.spyOn(claudeUsage.claudeUsageProvider, "fetchUsage").mockImplementation(async params => {
-				return params.credential.email === "a@example.com" ? goldA : goldB;
-			});
+		const { store, storage } = await setup({}, [oauthRow(1, "a@example.com"), oauthRow(2, "b@example.com")]);
+		vi.spyOn(claude, "fetchUsage").mockImplementation(async params => makeReport(params.credential.email ?? ""));
 
-			await storage.usage.reports();
+		await storage.usage.reports();
 
-			// The store-level TTL is bumped to the 24h durable-retention floor so
-			// `getStale` can recover last-good values; the freshness TTL we actually
-			// jitter lives in the JSON payload. Read that, not the store TTL.
-			const freshExpiries: number[] = [];
-			for (const entry of store.cache.values()) {
-				if (entry.value.length === 0) continue;
-				const parsed = JSON.parse(entry.value);
-				if (typeof parsed?.expiresAt === "number") freshExpiries.push(parsed.expiresAt);
-			}
-			expect(freshExpiries.length).toBeGreaterThanOrEqual(2);
-			const now = Date.now();
-			for (const expiry of freshExpiries) {
-				const delta = expiry - now;
-				expect(delta).toBeGreaterThan(3.5 * 60_000);
-				expect(delta).toBeLessThan(6.5 * 60_000);
-			}
-		} finally {
-			storage.close();
-			vi.restoreAllMocks();
+		// The store TTL is the 24h durable-retention floor; the jittered freshness TTL lives in the payload.
+		const freshExpiries = [...store.cache.values()].map(entry => JSON.parse(entry.value).expiresAt);
+		expect(freshExpiries.length).toBeGreaterThanOrEqual(2);
+		const now = Date.now();
+		for (const expiry of freshExpiries) {
+			expect(expiry - now).toBeGreaterThan(3.5 * 60_000);
+			expect(expiry - now).toBeLessThan(6.5 * 60_000);
 		}
 	});
 });
 
 describe("AuthStorage usage cache: header ingestion", () => {
-	let store: ObservableStore;
-	let storage: AuthStorage;
-
-	beforeEach(async () => {
-		store = makeStore([oauthRow(1, "a@example.com")]);
-		storage = new AuthStorage(store, {
-			usageProviderResolver: provider => (provider === "anthropic" ? claudeUsage.claudeUsageProvider : undefined),
-		});
-		await storage.credentials.reload();
-	});
-
-	afterEach(() => {
-		storage.close();
-		vi.restoreAllMocks();
-	});
-
-	it("does not let repeated cold header ingestion suppress the first full fetch", async () => {
+	/** Storage bound to session "s" with a controllable clock (`at(offsetMs)`). */
+	async function setupHeaders() {
 		const start = Date.now();
 		const now = vi.spyOn(Date, "now").mockReturnValue(start);
-		const baseReport = makeTieredReport("a@example.com");
-		const fullReport: UsageReport = {
-			...baseReport,
-			limits: [
-				...baseReport.limits,
-				{
-					id: "anthropic:extra",
-					label: "Claude Extra Usage",
-					scope: { provider: "anthropic", windowId: "extra" },
-					amount: { used: 12.34, limit: 100, usedFraction: 0.1234, unit: "usd" },
-					status: "ok",
-				},
-			],
-			raw: { extra_usage: { used: 1_234, limit: 10_000 } },
-		};
-		let calls = 0;
-		vi.spyOn(claudeUsage.claudeUsageProvider, "fetchUsage").mockImplementation(async () => {
-			calls += 1;
-			return fullReport;
-		});
-
+		const { store, storage } = await setup();
+		const ingest = (fiveHour: string, sevenDay: string, sevenDayModelScoped?: string) =>
+			storage.usage.ingestHeaders("anthropic", usageHeaders(fiveHour, sevenDay, sevenDayModelScoped), {
+				sessionId: "s",
+			});
+		const at = (offsetMs: number) => now.mockReturnValue(start + offsetMs);
 		await storage.keys.get("anthropic", "s");
-		expect(storage.usage.ingestHeaders("anthropic", usageHeaders("0.02", "0.3"), { sessionId: "s" })).toBe(true);
-		now.mockReturnValue(start + 60_001);
-		expect(storage.usage.ingestHeaders("anthropic", usageHeaders("0.05", "0.6"), { sessionId: "s" })).toBe(true);
+		return { store, storage, ingest, at };
+	}
 
-		const report = requireAnthropicReport(await storage.usage.reports());
-		expect(calls).toBe(1);
+	it("throttles repeated cold header ingestion without suppressing the first full fetch", async () => {
+		const { storage, ingest, at } = await setupHeaders();
+		const fetchSpy = stubClaude(makeTieredReport());
+
+		expect(ingest("0.02", "0.3")).toBe(true);
+		expect(ingest("0.05", "0.6")).toBe(false);
+		at(60_001);
+		expect(ingest("0.05", "0.6")).toBe(true);
+
+		const report = await firstReport(storage);
+		expect(fetchSpy).toHaveBeenCalledTimes(1);
+		expect(report.metadata).toMatchObject({ email: "a@example.com", accountId: "account-a@example.com" });
 		expect(report.metadata?.source).toBeUndefined();
-		expect(report.metadata?.email).toBe("a@example.com");
-		expect(report.metadata?.accountId).toBe("account-a@example.com");
-		expect(requireLimit(report, "anthropic:7d:opus").amount.used).toBe(12);
-		expect(requireLimit(report, "anthropic:extra").amount.used).toBe(12.34);
+		expect(used(report, "anthropic:7d:opus")).toBe(12);
+		expect(used(report, "anthropic:extra")).toBe(12.34);
 	});
 
-	it("merges active credential metadata into existing header cache entries", async () => {
-		const start = Date.now();
-		const now = vi.spyOn(Date, "now").mockReturnValue(start);
-		const fetchSpy = vi.spyOn(claudeUsage.claudeUsageProvider, "fetchUsage").mockResolvedValue(null);
-		await storage.keys.get("anthropic", "legacy-session");
-		expect(
-			storage.usage.ingestHeaders("anthropic", usageHeaders("0.02", "0.3"), { sessionId: "legacy-session" }),
-		).toBe(true);
+	it("merges credential metadata into legacy header entries and keeps a failed-fetch cooldown across exhausted headers", async () => {
+		const { store, storage, ingest, at } = await setupHeaders();
+		const fetchSpy = stubClaude(null);
+		expect(ingest("0.02", "0.3")).toBe(true);
 
+		// Simulate a legacy header entry written without credential metadata.
 		for (const [key, entry] of store.cache) {
 			const payload = JSON.parse(entry.value) as { value?: UsageReport | null };
 			if (payload.value?.metadata?.source !== "ratelimit-headers") continue;
@@ -1046,445 +615,146 @@ describe("AuthStorage usage cache: header ingestion", () => {
 			store.cache.set(key, { value: JSON.stringify(payload), expiresAtSec: entry.expiresAtSec });
 		}
 
-		now.mockReturnValue(start + 60_001);
-		expect(
-			storage.usage.ingestHeaders("anthropic", usageHeaders("0.05", "0.6"), { sessionId: "legacy-session" }),
-		).toBe(true);
-
-		const report = requireAnthropicReport(await storage.usage.reports());
-		const cachedReport = requireAnthropicReport(await storage.usage.reports());
+		at(60_001);
+		expect(ingest("0.05", "0.6")).toBe(true);
+		const report = await firstReport(storage);
 		expect(fetchSpy).toHaveBeenCalledTimes(1);
-		expect(requireLimit(cachedReport, "anthropic:5h").amount.used).toBe(5);
-		expect(report.metadata?.source).toBe("ratelimit-headers");
-		expect(report.metadata?.email).toBe("a@example.com");
-		expect(report.metadata?.accountId).toBe("account-1");
-		expect(requireLimit(report, "anthropic:5h").amount.used).toBe(5);
-	});
-
-	it("throttles repeated header ingestion for the same credential cache key", async () => {
-		await storage.keys.get("anthropic", "s");
-		expect(storage.usage.ingestHeaders("anthropic", usageHeaders("0.02", "0.3"), { sessionId: "s" })).toBe(true);
-		expect(storage.usage.ingestHeaders("anthropic", usageHeaders("0.05", "0.6"), { sessionId: "s" })).toBe(false);
-	});
-
-	it("preserves a failed fetch cooldown across exhausted header ingestion, then retries after expiry", async () => {
-		const start = Date.now();
-		const now = vi.spyOn(Date, "now").mockReturnValue(start);
-		let calls = 0;
-		vi.spyOn(claudeUsage.claudeUsageProvider, "fetchUsage").mockImplementation(async () => {
-			calls += 1;
-			return null;
+		expect(report.metadata).toMatchObject({
+			source: "ratelimit-headers",
+			email: "a@example.com",
+			accountId: "account-1",
 		});
+		expect(used(report, "anthropic:5h")).toBe(5);
 
-		await storage.keys.get("anthropic", "cooldown-session");
-		expect(
-			storage.usage.ingestHeaders("anthropic", usageHeaders("0.02", "0.3"), {
-				sessionId: "cooldown-session",
-			}),
-		).toBe(true);
-		expect(await storage.usage.reports()).toHaveLength(1);
-		expect(calls).toBe(1);
-
-		now.mockReturnValue(start + 1_000);
-		expect(
-			storage.usage.ingestHeaders("anthropic", usageHeaders("1", "0.3"), {
-				sessionId: "cooldown-session",
-			}),
-		).toBe(true);
-		expect(await storage.usage.reports()).toHaveLength(1);
-		expect(calls).toBe(1);
-
-		now.mockReturnValue(start + 75_001);
-		expect(await storage.usage.reports()).toHaveLength(1);
-		expect(calls).toBe(2);
-	});
-
-	it("does not let header ingestion slide the full-report refresh deadline", async () => {
-		const start = Date.now();
-		const now = vi.spyOn(Date, "now").mockReturnValue(start);
-		vi.spyOn(Math, "random").mockReturnValue(0.5);
-		const makeFullReport = (extraUsed: number): UsageReport => {
-			const baseReport = makeTieredReport("a@example.com");
-			return {
-				...baseReport,
-				limits: [
-					...baseReport.limits,
-					{
-						id: "anthropic:extra",
-						label: "Claude Extra Usage",
-						scope: { provider: "anthropic", windowId: "extra" },
-						amount: {
-							used: extraUsed,
-							limit: 100,
-							usedFraction: extraUsed / 100,
-							unit: "usd",
-						},
-						status: "ok",
-					},
-				],
-				raw: { extra_usage: { used: extraUsed * 100, limit: 10_000 } },
-			};
-		};
-		const firstFullReport = makeFullReport(12.34);
-		const secondFullReport = makeFullReport(56.78);
-		const fetchSpy = vi
-			.spyOn(claudeUsage.claudeUsageProvider, "fetchUsage")
-			.mockResolvedValueOnce(firstFullReport)
-			.mockResolvedValue(secondFullReport);
-
-		const initialReport = requireAnthropicReport(await storage.usage.reports());
+		// Exhausted headers bypass the ingestion throttle but must not clear the failed-fetch cooldown.
+		at(61_001);
+		expect(ingest("1", "0.3")).toBe(true);
+		expect(used(await firstReport(storage), "anthropic:5h")).toBe(100);
 		expect(fetchSpy).toHaveBeenCalledTimes(1);
-		expect(requireLimit(initialReport, "anthropic:extra").amount.used).toBe(12.34);
-		await storage.keys.get("anthropic", "sliding-session");
 
-		now.mockReturnValue(start + 60_000);
-		expect(
-			storage.usage.ingestHeaders("anthropic", usageHeaders("0.05", "0.6"), {
-				sessionId: "sliding-session",
-			}),
-		).toBe(true);
-		now.mockReturnValue(start + 120_000);
-		expect(
-			storage.usage.ingestHeaders("anthropic", usageHeaders("0.06", "0.61"), {
-				sessionId: "sliding-session",
-			}),
-		).toBe(true);
-		now.mockReturnValue(start + 240_000);
-		expect(
-			storage.usage.ingestHeaders("anthropic", usageHeaders("0.07", "0.62"), {
-				sessionId: "sliding-session",
-			}),
-		).toBe(true);
-
-		now.mockReturnValue(start + 299_999);
-		const beforeDeadline = requireAnthropicReport(await storage.usage.reports());
-		expect(fetchSpy).toHaveBeenCalledTimes(1);
-		expect(requireLimit(beforeDeadline, "anthropic:extra").amount.used).toBe(12.34);
-
-		now.mockReturnValue(start + 376_000);
-		const refreshed = requireAnthropicReport(await storage.usage.reports());
+		at(135_002);
+		expect(await storage.usage.reports()).toHaveLength(1);
 		expect(fetchSpy).toHaveBeenCalledTimes(2);
-		expect(requireLimit(refreshed, "anthropic:extra").amount.used).toBe(56.78);
 	});
 
-	it("merges header umbrella windows onto the last real report and preserves tier limits", async () => {
-		const realReport = makeTieredReport("a@example.com");
-		let calls = 0;
-		vi.spyOn(claudeUsage.claudeUsageProvider, "fetchUsage").mockImplementation(async () => {
-			calls += 1;
-			return realReport;
-		});
+	it("merges header windows onto the last real report without sliding its refresh deadline", async () => {
+		const { storage, ingest, at } = await setupHeaders();
+		vi.spyOn(Math, "random").mockReturnValue(0.5);
+		const realReport = makeTieredReport(12.34);
+		const fetchSpy = stubClaude(realReport, makeTieredReport(56.78));
 
-		const initialReport = requireAnthropicReport(await storage.usage.reports());
-		expect(requireLimit(initialReport, "anthropic:7d:opus").amount.used).toBe(12);
-		expect(calls).toBe(1);
+		expect(used(await firstReport(storage), "anthropic:7d:fable")).toBe(11);
+		at(60_000);
+		const ingestedAt = Date.now();
+		expect(ingest("0.05", "0.9", "0.61")).toBe(true);
 
-		await storage.keys.get("anthropic", "merge-session");
-		const beforeIngest = Date.now();
-		expect(
-			storage.usage.ingestHeaders("anthropic", usageHeaders("0.05", "0.9"), { sessionId: "merge-session" }),
-		).toBe(true);
+		const merged = await firstReport(storage);
+		expect(fetchSpy).toHaveBeenCalledTimes(1);
+		expect(merged.fetchedAt).toBeGreaterThan(realReport.fetchedAt);
+		expect(merged.metadata).toMatchObject({ email: "a@example.com", accountId: "account-a@example.com" });
+		expect(merged.metadata?.headersUpdatedAt).toBeGreaterThanOrEqual(ingestedAt);
+		expect(merged.metadata?.source).toBeUndefined();
+		expect(used(merged, "anthropic:5h")).toBe(5);
+		expect(used(merged, "anthropic:7d")).toBe(90);
+		expect(used(merged, "anthropic:7d:opus")).toBe(12);
 
-		const mergedReport = requireAnthropicReport(await storage.usage.reports());
-		expect(calls).toBe(1);
-		expect(mergedReport.fetchedAt).toBeGreaterThan(realReport.fetchedAt);
-		expect(mergedReport.metadata?.email).toBe("a@example.com");
-		expect(mergedReport.metadata?.accountId).toBe("account-a@example.com");
-		expect(mergedReport.metadata?.headersUpdatedAt).toBeGreaterThanOrEqual(beforeIngest);
-		expect(mergedReport.metadata?.source).toBeUndefined();
-		expect(requireLimit(mergedReport, "anthropic:5h").amount.used).toBe(5);
-		expect(requireLimit(mergedReport, "anthropic:7d").amount.used).toBe(90);
-		expect(requireLimit(mergedReport, "anthropic:7d:opus").amount.used).toBe(12);
-	});
-	it("replaces the cached Fable weekly row by id when broker headers carry the weekly overage bucket", async () => {
-		const realReport: UsageReport = {
-			provider: "anthropic",
-			fetchedAt: Date.now() - 10_000,
-			limits: [
-				{
-					id: "anthropic:5h",
-					label: "Claude 5 Hour",
-					scope: { provider: "anthropic", windowId: "5h", shared: true },
-					window: { id: "5h", label: "5 Hour" },
-					amount: { used: 42, limit: 100, usedFraction: 0.42, unit: "percent" },
-					status: "ok",
-				},
-				{
-					id: "anthropic:7d",
-					label: "Claude 7 Day",
-					scope: { provider: "anthropic", windowId: "7d", shared: true },
-					window: { id: "7d", label: "7 Day" },
-					amount: { used: 84, limit: 100, usedFraction: 0.84, unit: "percent" },
-					status: "ok",
-				},
-				{
-					id: "anthropic:7d:fable",
-					label: "Claude 7 Day (Fable)",
-					scope: { provider: "anthropic", windowId: "7d", tier: "fable" },
-					window: { id: "7d", label: "7 Day" },
-					amount: { used: 11, limit: 100, usedFraction: 0.11, unit: "percent" },
-					status: "ok",
-				},
-				{
-					id: "anthropic:7d:opus",
-					label: "Claude 7 Day (Opus)",
-					scope: { provider: "anthropic", windowId: "7d", tier: "opus" },
-					window: { id: "7d", label: "7 Day" },
-					amount: { used: 12, limit: 100, usedFraction: 0.12, unit: "percent" },
-					status: "ok",
-				},
-			],
-			metadata: {
-				email: "a@example.com",
-				accountId: "account-a@example.com",
-				endpoint: "https://api.anthropic.com/api/oauth/usage",
+		expect(merged.limits.filter(limit => limit.id === "anthropic:7d:fable")).toHaveLength(1);
+		const fable = requireLimit(merged, "anthropic:7d:fable");
+		expect(fable).toMatchObject({
+			label: "Claude 7 Day (Fable)",
+			scope: { provider: "anthropic", windowId: "7d", tier: "fable" },
+			window: { resetsAt: 1780617600 * 1000 },
+			amount: {
+				used: expect.closeTo(61),
+				usedFraction: expect.closeTo(0.61),
+				remainingFraction: expect.closeTo(0.39),
 			},
-		};
-		let calls = 0;
-		vi.spyOn(claudeUsage.claudeUsageProvider, "fetchUsage").mockImplementation(async () => {
-			calls += 1;
-			return realReport;
 		});
-
-		const initialReport = requireAnthropicReport(await storage.usage.reports());
-		expect(requireLimit(initialReport, "anthropic:7d:fable").amount.used).toBe(11);
-		expect(calls).toBe(1);
-
-		await storage.keys.get("anthropic", "fable-session");
-		expect(
-			storage.usage.ingestHeaders("anthropic", usageHeaders("0.05", "0.9", "0.61"), {
-				sessionId: "fable-session",
-			}),
-		).toBe(true);
-
-		const mergedReport = requireAnthropicReport(await storage.usage.reports());
-		expect(calls).toBe(1);
-		expect(mergedReport.limits.filter(limit => limit.id === "anthropic:7d:fable")).toHaveLength(1);
-		expect(requireLimit(mergedReport, "anthropic:5h").amount.used).toBe(5);
-		expect(requireLimit(mergedReport, "anthropic:7d").amount.used).toBe(90);
-		expect(requireLimit(mergedReport, "anthropic:7d:opus").amount.used).toBe(12);
-
-		const fable = requireLimit(mergedReport, "anthropic:7d:fable");
-		expect(fable.label).toBe("Claude 7 Day (Fable)");
-		expect(fable.scope.provider).toBe("anthropic");
-		expect(fable.scope.windowId).toBe("7d");
-		expect(fable.scope.tier).toBe("fable");
 		expect(fable.scope.shared).toBeUndefined();
-		expect(fable.window?.resetsAt).toBe(1780617600 * 1000);
-		expect(fable.amount.used).toBeCloseTo(61);
-		expect(fable.amount.usedFraction).toBeCloseTo(0.61);
-		expect(fable.amount.remainingFraction).toBeCloseTo(0.39);
+
+		for (const [offset, fiveHour, sevenDay] of [
+			[120_000, "0.06", "0.61"],
+			[240_000, "0.07", "0.62"],
+		] as const) {
+			at(offset);
+			expect(ingest(fiveHour, sevenDay)).toBe(true);
+		}
+
+		at(299_999);
+		expect(used(await firstReport(storage), "anthropic:extra")).toBe(12.34);
+		expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+		at(376_000);
+		expect(used(await firstReport(storage), "anthropic:extra")).toBe(56.78);
+		expect(fetchSpy).toHaveBeenCalledTimes(2);
 	});
 });
 
 describe("AuthStorage usage cache: terminal refresh failure", () => {
-	// Usage polling is non-critical: refresh failure must not disable a
-	// credential whose current access token can still satisfy the probe.
-	it("keeps credential and probes with current access after a definitive refresh failure", async () => {
-		const row = oauthRow(1, "a@example.com");
-		if (row.credential.type !== "oauth") throw new Error("expected OAuth test credential");
-		row.credential.expires = Date.now() + 30_000;
-		const rows = [row];
-		const cache = new Map<string, CacheEntry>();
-		let disableCalls = 0;
-		const store: ObservableStore = {
-			cache,
-			close() {},
-			listAuthCredentials: () => rows.filter(candidate => !candidate.disabledCause),
-			updateAuthCredential() {},
-			async deleteAuthCredential() {
-				return false;
-			},
-			tryDisableAuthCredentialIfMatches() {
-				disableCalls += 1;
-				return true;
-			},
-			replaceAuthCredentials: async () => rows,
-			upsertAuthCredential: async () => rows,
-			async deleteAuthCredentials() {},
-			getCache(key: string, options?: { includeExpired?: boolean }) {
-				const entry = cache.get(key);
-				if (!entry) return null;
-				if (!options?.includeExpired && entry.expiresAtSec * 1000 <= Date.now()) return null;
-				return entry.value;
-			},
-			setCache(key: string, value: string, expiresAtSec: number) {
-				cache.set(key, { value, expiresAtSec });
-			},
-			cleanExpiredCache() {},
-		};
+	const definitive = "OAuth refresh failed: 400 invalid_grant: refresh token revoked";
+	const failRefresh = (message: string) => async () => {
+		throw new Error(message);
+	};
 
-		const storage = new AuthStorage(store, {
-			usageProviderResolver: provider => (provider === "anthropic" ? claudeUsage.claudeUsageProvider : undefined),
-			refreshOAuthCredential: async () => {
-				throw new Error("OAuth refresh failed: 400 invalid_grant: refresh token revoked");
+	// Usage polling is advisory: refresh failure must not disable a credential whose access token still works,
+	// including on SQLite, which serializes refreshes through durable leases.
+	const freshRow = () => oauthRow(1, "a@example.com", Date.now() + 30_000);
+	it.each([
+		{ kind: "in-memory", createStore: async () => makeStore([freshRow()]) },
+		{
+			kind: "leased SQLite",
+			createStore: async () => {
+				const store = new SqliteAuthCredentialStore(new Database(":memory:"));
+				const { credential } = freshRow();
+				if (credential.type === "oauth") await store.saveOAuth("anthropic", credential);
+				return store;
 			},
-		});
-		await storage.credentials.reload();
-
-		const fetchSpy = vi
-			.spyOn(claudeUsage.claudeUsageProvider, "fetchUsage")
-			.mockResolvedValue(makeReport("a@example.com"));
-		try {
-			const reports = anthropicReports(await storage.usage.reports());
-
-			expect(reports).toHaveLength(1);
-			expect(reports[0]?.metadata?.email).toBe("a@example.com");
-			expect(disableCalls).toBe(0);
-			expect(rows[0]?.disabledCause).toBeNull();
-			expect(fetchSpy).toHaveBeenCalledTimes(1);
-			expect(fetchSpy.mock.calls[0]?.[0].credential.accessToken).toBe("oat-1");
-		} finally {
-			storage.close();
-			vi.restoreAllMocks();
-		}
-	});
-
-	it("keeps a leased SQLite credential when the usage probe's refresh gets invalid_grant", async () => {
-		// The SQLite store serializes refreshes through durable leases; that path
-		// must apply the same advisory policy as lease-less stores.
-		const store = new SqliteAuthCredentialStore(new Database(":memory:"));
-		await store.saveOAuth("anthropic", {
-			access: "oat-leased",
-			refresh: "refresh-leased",
-			expires: Date.now() + 30_000,
-			accountId: "account-leased",
-			email: "leased@example.com",
-		});
+		},
+	])("keeps a $kind credential and probes with its current access on invalid_grant", async ({ createStore }) => {
+		const store = await createStore();
 		let refreshCalls = 0;
-		const storage = new AuthStorage(store, {
-			usageProviderResolver: provider => (provider === "anthropic" ? claudeUsage.claudeUsageProvider : undefined),
+		const storage = await open(store, {
 			refreshOAuthCredential: async () => {
 				refreshCalls += 1;
-				throw new Error(
-					'anthropic token refresh failed: 400 {"error":"invalid_grant","error_description":"Refresh token not found or invalid"}',
-				);
+				throw new Error(definitive);
 			},
 		});
-		await storage.credentials.reload();
-		const disabled: string[] = [];
-		storage.credentials.onDisabled(event => {
-			disabled.push(event.disabledCause);
-		});
-		const fetchSpy = vi
-			.spyOn(claudeUsage.claudeUsageProvider, "fetchUsage")
-			.mockResolvedValue(makeReport("leased@example.com"));
-		try {
-			expect(anthropicReports(await storage.usage.reports())).toHaveLength(1);
-			expect(refreshCalls).toBe(1);
-			expect(fetchSpy.mock.calls[0]?.[0].credential.accessToken).toBe("oat-leased");
-			expect(disabled).toEqual([]);
-			expect(store.listAuthCredentials("anthropic").map(row => row.credential)).toMatchObject([
-				{ type: "oauth", refresh: "refresh-leased" },
-			]);
-		} finally {
-			storage.close();
-			vi.restoreAllMocks();
-		}
+		const onDisabled = vi.fn();
+		storage.credentials.onDisabled(onDisabled);
+		const fetchSpy = stubClaude(makeReport("a@example.com"));
+
+		expect(await storage.usage.reports()).toHaveLength(1);
+		expect(refreshCalls).toBe(1);
+		expect(fetchSpy).toHaveBeenCalledTimes(1);
+		expect(fetchSpy.mock.calls[0]?.[0].credential.accessToken).toBe("oat-1");
+		expect(onDisabled).not.toHaveBeenCalled();
+		const rows = store.listAuthCredentials("anthropic");
+		expect(rows.map(row => row.credential)).toMatchObject([{ type: "oauth", refresh: "refresh-1" }]);
 	});
 
-	it("suppresses last-good fallback when an expired OAuth access token has a definitive refresh failure", async () => {
-		const row = oauthRow(3, "expired@example.com");
-		if (row.credential.type !== "oauth") throw new Error("expected OAuth test credential");
-		row.credential.expires = Date.now() - 1000;
-		const store = makeStore([row]);
-		const cacheKey = "usage_cache:report:3:anthropic:default:oauth|account:account-3|email:expired@example.com";
-		store.cache.set(cacheKey, {
-			value: JSON.stringify({ value: makeReport("expired@example.com"), expiresAt: 1 }),
-			expiresAtSec: Math.floor((Date.now() + 24 * 60 * 60_000) / 1000),
-		});
-		const storage = new AuthStorage(store, {
-			usageProviderResolver: provider => (provider === "anthropic" ? claudeUsage.claudeUsageProvider : undefined),
-			refreshOAuthCredential: async () => {
-				throw new Error("OAuth refresh failed: 400 invalid_grant: refresh token revoked");
-			},
-		});
-		await storage.credentials.reload();
-		const fetchSpy = vi.spyOn(claudeUsage.claudeUsageProvider, "fetchUsage").mockResolvedValue(null);
-		try {
-			expect(anthropicReports(await storage.usage.reports())).toHaveLength(0);
-			expect(fetchSpy).toHaveBeenCalledTimes(1);
-			expect(row.disabledCause).toBeNull();
-			const cached = JSON.parse(store.cache.get(cacheKey)!.value);
-			expect(cached.value).toBeNull();
-		} finally {
-			storage.close();
-			vi.restoreAllMocks();
-		}
-	});
+	it.each([
+		{ kind: "a definitive", error: definitive, keepsLastGood: false },
+		{ kind: "a transient", error: "fetch failed: connect ECONNREFUSED 1.2.3.4:443", keepsLastGood: true },
+	])("expired token + $kind refresh failure: keepsLastGood=$keepsLastGood", async ({ error, keepsLastGood }) => {
+		const row = oauthRow(3, "expired@example.com", Date.now() - 1000);
+		const { store, storage } = await setup({ refreshOAuthCredential: failRefresh(error) }, [row]);
+		const key = "3:anthropic:default:oauth|account:account-3|email:expired@example.com";
+		seedCache(store, key, makeReport("expired@example.com"), 1);
+		const fetchSpy = stubClaude(null);
 
-	it("preserves last-good fallback for transient (non-definitive) refresh failures", async () => {
-		// Mirror image: a 502 from the token endpoint is transient — we keep the
-		// row, fall back to the prior good report, and try again next poll.
-		const row = oauthRow(2, "b@example.com");
-		(row.credential as { expires: number }).expires = Date.now() - 1000;
-		const rows = [row];
-
-		const cache = new Map<string, CacheEntry>();
-		const store: ObservableStore = {
-			cache,
-			close() {},
-			listAuthCredentials: () => rows.filter(r => !r.disabledCause),
-			updateAuthCredential() {},
-			async deleteAuthCredential() {
-				return false;
-			},
-			tryDisableAuthCredentialIfMatches() {
-				return true;
-			},
-			replaceAuthCredentials: async () => rows,
-			upsertAuthCredential: async () => rows,
-			async deleteAuthCredentials() {},
-			getCache(key: string, options?: { includeExpired?: boolean }) {
-				const entry = cache.get(key);
-				if (!entry) return null;
-				if (!options?.includeExpired && entry.expiresAtSec * 1000 <= Date.now()) return null;
-				return entry.value;
-			},
-			setCache(key: string, value: string, expiresAtSec: number) {
-				cache.set(key, { value, expiresAtSec });
-			},
-			cleanExpiredCache() {},
-		};
-
-		const lastGood = makeReport("b@example.com");
-		const cacheKey = "usage_cache:report:3:anthropic:default:oauth|account:account-2|email:b@example.com";
-		cache.set(cacheKey, {
-			value: JSON.stringify({ value: lastGood, expiresAt: 1 }),
-			expiresAtSec: Math.floor((Date.now() + 24 * 60 * 60_000) / 1000),
-		});
-
-		const storage = new AuthStorage(store, {
-			usageProviderResolver: provider => (provider === "anthropic" ? claudeUsage.claudeUsageProvider : undefined),
-			refreshOAuthCredential: async () => {
-				throw new Error("fetch failed: connect ECONNREFUSED 1.2.3.4:443");
-			},
-		});
-		await storage.credentials.reload();
-
-		// The provider probe runs with the stale credential and fails — we don't
-		// need a real upstream response, just a deterministic null so the lastGood
-		// path is the one being tested.
-		vi.spyOn(claudeUsage.claudeUsageProvider, "fetchUsage").mockResolvedValue(null);
-
-		try {
-			const reports = anthropicReports(await storage.usage.reports());
-			expect(reports).toHaveLength(1);
-			expect(reports[0]?.metadata?.email).toBe("b@example.com");
-			expect(rows[0].disabledCause).toBeNull();
-		} finally {
-			storage.close();
-			vi.restoreAllMocks();
-		}
+		const reports = (await storage.usage.reports()) ?? [];
+		expect(reports.map(report => report.metadata?.email)).toEqual(keepsLastGood ? ["expired@example.com"] : []);
+		expect(fetchSpy).toHaveBeenCalledTimes(1);
+		expect(row.disabledCause).toBeNull();
+		if (!keepsLastGood)
+			expect(JSON.parse(store.cache.get(`usage_cache:report:${key}`)?.value ?? "{}").value).toBeNull();
 	});
 });
 
-describe("AuthStorage usage cache: org-only identity stability", () => {
+describe("AuthStorage usage cache: cache identity", () => {
 	it("keeps the cache entry across a token rotation for an org-only credential", async () => {
-		// Identity recovery failed at login: the credential carries neither
-		// accountId nor email — only the org. The usage-cache identity must key
-		// off the org instead of a token hash, or every OAuth refresh would
-		// churn the cache key and fragment the usage history.
+		// Without accountId/email the identity must key off the org, not a token
+		// hash, or every OAuth refresh would churn the cache key.
 		const credential: AuthCredential = {
 			type: "oauth",
 			access: "oat-initial",
@@ -1493,46 +763,24 @@ describe("AuthStorage usage cache: org-only identity stability", () => {
 			orgId: "org-team-1111",
 		};
 		const row: StoredAuthCredential = { id: 1, provider: "anthropic", credential, disabledCause: null };
-		const store = makeStore([row]);
-		const storage = new AuthStorage(store, {
-			usageProviderResolver: provider => (provider === "anthropic" ? claudeUsage.claudeUsageProvider : undefined),
-		});
+		const { store, storage } = await setup({}, [row]);
+		const fetchSpy = stubClaude(makeReport("org-only"));
+		const reportKeys = () => [...store.cache.keys()].filter(key => key.startsWith("usage_cache:report:"));
+
+		expect(await storage.usage.reports()).toHaveLength(1);
+		const keysBefore = reportKeys();
+		expect(keysBefore).toHaveLength(1);
+		expect(keysBefore[0]).toContain("org:org-team-1111");
+		expect(keysBefore[0]).not.toContain("secret:");
+
+		row.credential = { ...credential, access: "oat-rotated", refresh: "refresh-rotated" };
 		await storage.credentials.reload();
-		try {
-			let calls = 0;
-			vi.spyOn(claudeUsage.claudeUsageProvider, "fetchUsage").mockImplementation(async () => {
-				calls += 1;
-				return makeReport("org-only");
-			});
 
-			const first = anthropicReports(await storage.usage.reports());
-			expect(first).toHaveLength(1);
-			expect(calls).toBe(1);
-			const reportKeysBefore = [...store.cache.keys()].filter(key => key.startsWith("usage_cache:report:")).sort();
-			expect(reportKeysBefore).toHaveLength(1);
-
-			// An OAuth refresh rotates both tokens. The rotated credential must
-			// resolve to the SAME cache entry — served from cache, no refetch.
-			row.credential = { ...credential, access: "oat-rotated", refresh: "refresh-rotated" };
-			await storage.credentials.reload();
-
-			const second = anthropicReports(await storage.usage.reports());
-			expect(second).toHaveLength(1);
-			expect(calls).toBe(1);
-			const reportKeysAfter = [...store.cache.keys()].filter(key => key.startsWith("usage_cache:report:")).sort();
-			expect(reportKeysAfter).toEqual(reportKeysBefore);
-			for (const key of reportKeysAfter) {
-				expect(key).toContain("org:org-team-1111");
-				expect(key).not.toContain("secret:");
-			}
-		} finally {
-			storage.close();
-			vi.restoreAllMocks();
-		}
+		expect(await storage.usage.reports()).toHaveLength(1);
+		expect(fetchSpy).toHaveBeenCalledTimes(1);
+		expect(reportKeys()).toEqual(keysBefore);
 	});
-});
 
-describe("AuthStorage usage cache: organization scope identity", () => {
 	it("isolates usage caches across organizations, WorkOS selections and residency", () => {
 		const credential = {
 			type: "oauth" as const,
@@ -1554,78 +802,49 @@ describe("AuthStorage usage cache: organization scope identity", () => {
 
 describe("AuthStorage usage cache: runtime usage provider registration", () => {
 	const noResolver = { usageProviderResolver: () => undefined };
+	const extensionRows = () => [{ ...oauthRow(1, "a@example.com"), provider: "anthropic-2" }];
 
-	function extensionRow(): StoredAuthCredential {
-		return { ...oauthRow(1, "a@example.com"), provider: "anthropic-2" };
+	function extensionProvider(counter: { calls: number }): UsageProvider {
+		return fakeProvider("anthropic-2", async () => {
+			counter.calls += 1;
+			return { ...makeReport("a@example.com"), provider: "anthropic-2" };
+		});
 	}
 
-	function extensionProvider(onFetch: () => void): UsageProvider {
-		return {
-			id: "anthropic-2",
-			supports: params => params.provider === "anthropic-2",
-			async fetchUsage() {
-				onFetch();
-				return { ...makeReport("a@example.com"), provider: "anthropic-2" };
-			},
-		};
-	}
+	it("keeps a gateway config key out of a fixed public adapter but supplies the registered gateway adapter", async () => {
+		const route = vi.fn(() => new Response("{}"));
+		const { storage } = await setup({ usageFetch: routedFetch(route), usageProviderResolver: undefined }, []);
+		const options = { provider: "synthetic", baseUrlResolver: () => "https://gateway.example/v1" };
+		storage.keys.setConfig("synthetic", "private-gateway-key");
+		expect(await storage.usage.reports(options)).toEqual([]);
+		expect(route).not.toHaveBeenCalled();
 
-	async function extensionReports(storage: AuthStorage): Promise<UsageReport[]> {
-		return ((await storage.usage.reports()) ?? []).filter(report => report.provider === "anthropic-2");
-	}
-
-	it("keeps another process's reports when an extension registers a provider with no other adapter", async () => {
-		const store = makeStore([extensionRow()]);
-		let calls = 0;
-		const first = new AuthStorage(store, noResolver);
-		await first.credentials.reload();
-		first.usage.setProvider(
-			"anthropic-2",
-			extensionProvider(() => calls++),
-		);
-		expect(await extensionReports(first)).toHaveLength(1);
-		first.close();
-
-		const second = new AuthStorage(store, noResolver);
-		await second.credentials.reload();
-		second.usage.setProvider(
-			"anthropic-2",
-			extensionProvider(() => calls++),
-		);
-		try {
-			expect(await extensionReports(second)).toHaveLength(1);
-			expect(calls).toBe(1);
-
-			await second.usage.invalidate("anthropic-2");
-			expect(await extensionReports(second)).toHaveLength(1);
-			expect(calls).toBe(2);
-		} finally {
-			second.close();
-		}
+		const adapter = fakeProvider("synthetic", async params => {
+			expect(params.baseUrl).toBe(options.baseUrlResolver());
+			expect(params.credential.apiKey).toBe("private-gateway-key");
+			return { provider: params.provider, fetchedAt: Date.now(), limits: [] };
+		});
+		storage.usage.replaceConfiguredProviders(new Map([["synthetic", adapter]]));
+		expect(await storage.usage.reports(options)).toHaveLength(1);
 	});
 
-	it("invalidates cached reports when an extension replaces the provider's adapter", async () => {
-		const store = makeStore([extensionRow()]);
-		let firstCalls = 0;
-		let secondCalls = 0;
-		const storage = new AuthStorage(store, noResolver);
-		await storage.credentials.reload();
-		try {
-			storage.usage.setProvider(
-				"anthropic-2",
-				extensionProvider(() => firstCalls++),
-			);
-			expect(await extensionReports(storage)).toHaveLength(1);
+	it("refetches when an extension replaces its adapter but shares cached reports with another process", async () => {
+		const counters = [{ calls: 0 }, { calls: 0 }, { calls: 0 }];
+		const { store, storage: first } = await setup(noResolver, extensionRows());
+		first.usage.setProvider("anthropic-2", extensionProvider(counters[0]));
+		expect(await first.usage.reports()).toHaveLength(1);
+		first.usage.setProvider("anthropic-2", extensionProvider(counters[1]));
+		expect(await first.usage.reports()).toHaveLength(1);
+		close(first);
 
-			storage.usage.setProvider(
-				"anthropic-2",
-				extensionProvider(() => secondCalls++),
-			);
-			expect(await extensionReports(storage)).toHaveLength(1);
-			expect(firstCalls).toBe(1);
-			expect(secondCalls).toBe(1);
-		} finally {
-			storage.close();
-		}
+		// Another process registering the provider (with no other adapter) reuses the cached report.
+		const second = await open(store, noResolver);
+		second.usage.setProvider("anthropic-2", extensionProvider(counters[2]));
+		expect(await second.usage.reports()).toHaveLength(1);
+		expect(counters.map(counter => counter.calls)).toEqual([1, 1, 0]);
+
+		await second.usage.invalidate("anthropic-2");
+		expect(await second.usage.reports()).toHaveLength(1);
+		expect(counters[2].calls).toBe(1);
 	});
 });

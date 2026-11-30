@@ -7,6 +7,7 @@ import { createGunzip, createGzip } from "node:zlib";
 import { withStatsSyncLock } from "@oh-my-pi/omp-stats/aggregator";
 import { isCompressScratchPath } from "@oh-my-pi/omp-stats/parser";
 import {
+	errorMessage,
 	formatBytes,
 	getAgentDir,
 	getBlobsDir,
@@ -21,6 +22,7 @@ import {
 	hashPath,
 	isPidAlive,
 	normalizePathForComparison,
+	pathExists,
 	readLines,
 	type FileLockHandle,
 } from "@oh-my-pi/pi-utils";
@@ -30,7 +32,13 @@ import type { Setting } from "../config/registry";
 import { BLOB_HASH_RE, BLOB_STAGING_RE, blobStagingPath } from "../session/blob-store";
 import { listSessionsReadOnly, type SessionInfo, type SessionStatus } from "../session/session-listing";
 import { parseTerminalBreadcrumb } from "../session/session-paths";
-import { deleteHistoryRowsForSessions } from "../session/session-db-purge";
+import {
+	deleteHistoryRowsForSessions,
+	sessionArtifactsPath,
+	sqliteNumber,
+	tableExists,
+	tableHasColumn,
+} from "../session/session-db-purge";
 import { readSessionHeaderId } from "../session/session-loader";
 import { FileSessionStorage, SESSION_STAGING_RE, tryAcquireSessionLease } from "../session/session-storage";
 import {
@@ -393,24 +401,10 @@ function getArchivedSessionsDir(agentDir: string): string {
 	return path.join(path.dirname(getSessionsDir(agentDir)), "archive", "sessions");
 }
 
-function errorMessage(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
-}
-
 function codeOf(error: unknown): string | undefined {
 	return typeof error === "object" && error !== null && "code" in error
 		? String((error as { code?: unknown }).code)
 		: undefined;
-}
-
-async function pathExists(target: string): Promise<boolean> {
-	try {
-		await fs.stat(target);
-		return true;
-	} catch (error) {
-		if (codeOf(error) === "ENOENT") return false;
-		throw error;
-	}
 }
 
 async function statIfPresent(target: string) {
@@ -459,31 +453,10 @@ async function scanSessionLinesIfPresent(file: string, onLine: (line: Uint8Array
 	}
 }
 
-async function collectJsonlFiles(root: string): Promise<string[]> {
+/** Sorted absolute paths of the files under `root` that `glob` matches; none when `root` is missing. */
+async function collectGlobFiles(glob: Bun.Glob, root: string): Promise<string[]> {
 	try {
-		const files = await Array.fromAsync(JSONL_GLOB.scan(root), name => path.join(root, name));
-		files.sort();
-		return files;
-	} catch (error) {
-		if (codeOf(error) === "ENOENT") return [];
-		throw error;
-	}
-}
-
-async function collectCompressedJsonlFiles(root: string): Promise<string[]> {
-	try {
-		const files = await Array.fromAsync(JSONL_GZ_GLOB.scan(root), name => path.join(root, name));
-		files.sort();
-		return files;
-	} catch (error) {
-		if (codeOf(error) === "ENOENT") return [];
-		throw error;
-	}
-}
-
-async function collectBackupJsonlFiles(root: string): Promise<string[]> {
-	try {
-		const files = await Array.fromAsync(JSONL_BACKUP_GLOB.scan(root), name => path.join(root, name));
+		const files = await Array.fromAsync(glob.scan(root), name => path.join(root, name));
 		files.sort();
 		return files;
 	} catch (error) {
@@ -501,9 +474,9 @@ async function collectReferencedBlobHashes(
 	const decoder = new TextDecoder();
 	for (const root of sessionRoots) {
 		for (const file of [
-			...(await collectJsonlFiles(root)),
-			...(await collectCompressedJsonlFiles(root)),
-			...(await collectBackupJsonlFiles(root)),
+			...(await collectGlobFiles(JSONL_GLOB, root)),
+			...(await collectGlobFiles(JSONL_GZ_GLOB, root)),
+			...(await collectGlobFiles(JSONL_BACKUP_GLOB, root)),
 		]) {
 			files.set(normalizePathForComparison(file), file);
 		}
@@ -934,7 +907,7 @@ async function isIdleTranscript(transcript: string, idleBeforeMs: number): Promi
 }
 
 async function listNestedSessionsReadOnly(artifactsRoot: string): Promise<SessionInfo[]> {
-	const files = await collectJsonlFiles(artifactsRoot);
+	const files = await collectGlobFiles(JSONL_GLOB, artifactsRoot);
 	const dirs = [...new Set(files.map(file => path.dirname(file)))].sort();
 	const storage = new FileSessionStorage();
 	const sessions: SessionInfo[] = [];
@@ -989,13 +962,6 @@ async function movePath(source: string, destination: string): Promise<void> {
 	}
 	await fs.copyFile(source, destination);
 	await fs.unlink(source);
-}
-
-function sessionArtifactsPath(sessionPath: string): string {
-	if (sessionPath.endsWith(COMPRESSED_SESSION_SUFFIX)) {
-		return sessionPath.slice(0, -COMPRESSED_SESSION_SUFFIX.length);
-	}
-	return sessionPath.slice(0, -SESSION_SUFFIX.length);
 }
 
 interface SessionLineageHeader {
@@ -1137,24 +1103,12 @@ async function moveSessionWithArtifacts(candidate: ArchiveCandidate): Promise<vo
 	}
 }
 
-function sqliteNumber(value: number | bigint | null | undefined): number {
-	if (typeof value === "bigint") return Number(value);
-	if (typeof value === "number") return value;
-	return 0;
-}
-
-// Every statement below is scoped with `using`: an unfinalized statement keeps the SQLite
-// connection (and its db/-wal/-shm files) open after close() until GC, and Windows refuses
-// to delete or replace a file that is still open.
-function tableExists(db: Database, table: string): boolean {
-	using stmt = db.prepare("SELECT 1 AS present FROM sqlite_master WHERE type IN ('table','view') AND name = ?");
-	const row = stmt.get(table) as { present?: number } | null;
-	return row?.present === 1;
-}
-
 async function collectArchivedSessionIds(archiveRoot: string, track: ProgressTracker): Promise<string[]> {
 	const ids = new Set<string>();
-	for (const file of track.each("Scanning archive for history ids", await collectCompressedJsonlFiles(archiveRoot))) {
+	for (const file of track.each(
+		"Scanning archive for history ids",
+		await collectGlobFiles(JSONL_GZ_GLOB, archiveRoot),
+	)) {
 		const id = (await scanArchivedSession(file))?.id;
 		if (id) ids.add(id);
 	}
@@ -1186,14 +1140,15 @@ async function cleanupHistoryRowsForArchivedSessions(
 	}
 }
 
-const STATS_SESSION_TABLES = ["messages", "user_messages", "tool_calls", "file_offsets"] as const;
-const STATS_ENTRY_TABLES = ["messages", "user_messages", "tool_calls"] as const;
+const STATS_SESSION_TABLES = ["messages", "user_messages", "tool_calls", "tool_approvals", "file_offsets"] as const;
+const STATS_ENTRY_TABLES = ["messages", "user_messages", "tool_calls", "tool_approvals"] as const;
 type StatsEntryTable = (typeof STATS_ENTRY_TABLES)[number];
 
 const STATS_IDENTITY_COLUMNS: Record<StatsEntryTable, readonly string[]> = {
 	messages: ["entry_id", "timestamp"],
 	user_messages: ["entry_id", "timestamp"],
 	tool_calls: ["entry_id", "timestamp", "tool_call_id"],
+	tool_approvals: ["tool_call_id"],
 };
 
 interface StatsSession {
@@ -1238,6 +1193,7 @@ function createStatsIdentities(): Record<StatsEntryTable, StatsEntryIdentity[]> 
 		messages: [],
 		user_messages: [],
 		tool_calls: [],
+		tool_approvals: [],
 	};
 }
 
@@ -1251,12 +1207,6 @@ function statsIdentityKeys(identities: Record<StatsEntryTable, StatsEntryIdentit
 		for (const identity of identities[table]) keys.add(statsIdentityKey(table, identity));
 	}
 	return keys;
-}
-
-function tableHasColumn(db: Database, table: string, column: string): boolean {
-	using stmt = db.prepare(`PRAGMA table_info(${table})`);
-	const rows = stmt.all() as Array<{ name?: string | null }>;
-	return rows.some(row => row.name === column);
 }
 
 function collectStoredStatsSessionPaths(db: Database): string[] {
@@ -1478,10 +1428,26 @@ function addSessionStatsIdentity(line: string, identities: Record<StatsEntryTabl
 	if (line.length === 0) return;
 	try {
 		const record: unknown = JSON.parse(line);
+		if (!record || typeof record !== "object" || !("type" in record)) return;
+		if (record.type === "custom") {
+			if (
+				!("customType" in record) ||
+				(record.customType !== "tool_approval_requested" && record.customType !== "tool_approval_resolved") ||
+				!("data" in record) ||
+				!record.data ||
+				typeof record.data !== "object" ||
+				!("toolCallId" in record.data) ||
+				typeof record.data.toolCallId !== "string"
+			) {
+				return;
+			}
+			const toolCallId = record.data.toolCallId.trim();
+			if (toolCallId.length > 0) {
+				identities.tool_approvals.push({ entryId: "", timestamp: 0, toolCallId });
+			}
+			return;
+		}
 		if (
-			!record ||
-			typeof record !== "object" ||
-			!("type" in record) ||
 			record.type !== "message" ||
 			!("id" in record) ||
 			typeof record.id !== "string" ||
@@ -1612,13 +1578,17 @@ function reconcileStatsRowsForSessions(dbPath: string, plans: StatsCleanupPlan[]
 		`),
 		);
 		const transferStatements = entryTables.map(table => {
-			const toolCallMatch =
-				table === "tool_calls" ? `retained.tool_call_id = ${table}.tool_call_id` : "retained.tool_call_id = ''";
-			const identityMatch = `
+			const identityMatch =
+				table === "tool_approvals"
+					? `
+				retained.table_name = 'tool_approvals'
+				AND retained.tool_call_id = tool_approvals.tool_call_id
+			`
+					: `
 				retained.table_name = '${table}'
 				AND retained.entry_id = ${table}.entry_id
 				AND retained.timestamp = ${table}.timestamp
-				AND ${toolCallMatch}
+				AND ${table === "tool_calls" ? `retained.tool_call_id = ${table}.tool_call_id` : "retained.tool_call_id = ''"}
 			`;
 			return statements.use(
 				db.prepare(`
@@ -1692,7 +1662,7 @@ async function collectArchivedStatsSessions(
 	onError: (file: string, error: unknown) => void,
 ): Promise<StatsSession[]> {
 	const sessions: StatsSession[] = [];
-	for (const file of track.each("Scanning archive for stats", await collectCompressedJsonlFiles(archiveRoot))) {
+	for (const file of track.each("Scanning archive for stats", await collectGlobFiles(JSONL_GZ_GLOB, archiveRoot))) {
 		const relative = path.relative(archiveRoot, file);
 		if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) continue;
 		const sourcePath = path.join(sessionsRoot, relative.slice(0, -".gz".length));
@@ -2187,8 +2157,8 @@ async function runStripGc(options: ResolvedGcOptions, archiveRoot: string): Prom
 	});
 
 	const archived = [
-		...(await collectCompressedJsonlFiles(archiveRoot)),
-		...(await collectJsonlFiles(archiveRoot)),
+		...(await collectGlobFiles(JSONL_GZ_GLOB, archiveRoot)),
+		...(await collectGlobFiles(JSONL_GLOB, archiveRoot)),
 	].filter(file => !isCompressScratchPath(path.relative(archiveRoot, file)));
 	await options.track.pool(`${verb} archive`, archived, pool, async file => {
 		const [plan] = await planStrips(

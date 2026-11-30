@@ -1,911 +1,637 @@
 /**
- * Contract: renderInitialMessages renders the collapsed live DISPLAY TRANSCRIPT,
- * not the LLM context. The transcript comes from
- * `session.buildTranscriptSessionContext({ collapseCompactedHistory: true })`;
- * `sessionManager.buildSessionContext()` — the LLM-context builder — must not be
- * consulted for display.
- *
- * Also guards the cold-launch terminal cleanup: `omp` / `omp -c` leave the
- * previous run's transcript in native scrollback because the TUI's initial
- * paint preserves it, so the cold-launch render must request a
+ * Contract: renderInitialMessages renders the collapsed live DISPLAY TRANSCRIPT
+ * (`session.buildTranscriptSessionContext({ collapseCompactedHistory: true })`),
+ * never the LLM context, and a cold-launch render commits with a
  * scrollback-clearing repaint (`clearTerminalHistory`).
  */
-
-import { afterEach, beforeAll, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, type Mock, spyOn, vi } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, ImageContent, Usage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ImageContent, Message } from "@oh-my-pi/pi-ai";
 import { kStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { AssistantMessageComponent } from "@oh-my-pi/pi-tui/chat/assistant-message";
-import { TranscriptContainer } from "@oh-my-pi/pi-tui/chrome/transcript-container";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
-import type { InteractiveModeContext, RenderSessionContextOptions } from "@oh-my-pi/pi-coding-agent/modes/types";
+import type { ExtensionActions, ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import { ExtensionUiController } from "@oh-my-pi/pi-coding-agent/modes/controllers/extension-ui-controller";
+import type { ToolActivityMode } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import type { SessionContext, StrippedToolCallsMarker } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { type Component, Container, Image, ImageProtocol, setTerminalImageProtocol, TERMINAL } from "@oh-my-pi/pi-tui";
+import { normalizeCustomMessagePayload } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
+import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { ZERO_USAGE } from "../../helpers/agent-session-9";
+import { contextDisplay, createInteractiveModeContext, renderTranscript } from "../../helpers/interactive-mode-context";
 
-beforeAll(() => {
-	initTheme();
-});
+const restoreTheme = currentTheme();
 
 beforeEach(async () => {
-	// afterEach resets Settings, but renderInitialMessages reads the global
-	// Settings (display.collapseCompacted) — re-init before every test.
+	// renderInitialMessages reads the global Settings (display.collapseCompacted).
 	resetSettingsForTest();
 	await Settings.init({ inMemory: true });
 });
 
-const originalImageProtocol = TERMINAL.imageProtocol;
-
 afterEach(() => {
 	resetSettingsForTest();
-	setTerminalImageProtocol(originalImageProtocol);
 	vi.restoreAllMocks();
+	setCurrentTheme(restoreTheme);
 });
 
-function makeEmptyContext(): SessionContext {
-	return {
-		messages: [],
-		thinkingLevel: "off",
-		serviceTier: undefined,
-		models: {},
-		injectedTtsrRules: [],
-		mode: "none",
-	};
-}
+const pngImage: ImageContent = { type: "image", data: "iVBORw0KGgo=", mimeType: "image/png" };
+/** The test terminal has no image protocol: a shown image paints its fallback label. */
+const IMAGE_LABEL = "[Image: ";
 
-interface RenderInitialMessagesTestContext {
-	ctx: InteractiveModeContext;
-	transcriptSpy: Mock<(options?: { collapseCompactedHistory?: boolean }) => SessionContext>;
-	llmContextSpy: Mock<() => SessionContext>;
-	renderSessionContextSpy: Mock<(...args: unknown[]) => Promise<void>>;
-}
-
-/** Build a minimal InteractiveModeContext mock, returning spies for assertions. */
-function makeCtx(): RenderInitialMessagesTestContext {
-	const transcriptSpy = vi.fn(() => makeEmptyContext());
-	const llmContextSpy = vi.fn(() => makeEmptyContext());
-	const renderSessionContextSpy = vi.fn(async () => {});
-	const chatContainer = new TranscriptContainer();
-
-	const ctx = {
-		chatContainer,
-		pendingShellContainer: { clear: vi.fn(), disposeChildren: vi.fn() },
-		pendingMessagesContainer: { clear: vi.fn(), disposeChildren: vi.fn() },
-		updatePendingMessagesDisplay: vi.fn(),
-		pendingBashComponents: [],
-		pendingPythonComponents: [],
-		transcriptMessageComponents: new WeakMap<AgentMessage, Component>(),
-		pendingTools: new Map(),
-		hideToolActivity: false,
-		initialChatRendered: true,
-		session: { buildTranscriptSessionContext: transcriptSpy },
-		viewSession: {
-			buildTranscriptSessionContext: transcriptSpy,
-			hasBuiltInTool: () => true,
-			sessionManager: {
-				buildSessionContext: llmContextSpy,
-				getEntries: vi.fn(() => []),
-				getCwd: vi.fn(() => "/tmp"),
-				getConversationTip: () => undefined,
-			},
-		},
-		sessionManager: {
-			buildSessionContext: llmContextSpy,
-			getEntries: vi.fn(() => []),
-			getCwd: vi.fn(() => "/tmp"),
-		},
-		renderSessionContextIncrementally: renderSessionContextSpy,
-		showStatus: vi.fn(),
-		ui: { requestRender: vi.fn() },
-		resetTranscript: () => ctx.chatContainer.disposeChildren(),
-	} as unknown as InteractiveModeContext;
-
-	return { ctx, transcriptSpy, llmContextSpy, renderSessionContextSpy };
-}
-
-const emptyUsage: Usage = {
-	input: 0,
-	output: 0,
-	cacheRead: 0,
-	cacheWrite: 0,
-	totalTokens: 0,
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-};
-
-const pngImage: ImageContent = {
-	type: "image",
-	data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==",
-	mimeType: "image/png",
-};
-
-function assistantToolCall(id: string, name: string, args: Record<string, unknown>): AssistantMessage {
+function assistant(content: AssistantMessage["content"], overrides: Partial<AssistantMessage> = {}): AssistantMessage {
 	return {
 		role: "assistant",
-		content: [{ type: "toolCall", id, name, arguments: args }],
+		content,
 		api: "anthropic-messages",
 		provider: "anthropic",
 		model: "claude-sonnet",
-		usage: emptyUsage,
-		stopReason: "toolUse",
+		usage: ZERO_USAGE,
+		stopReason: content.some(block => block.type === "toolCall") ? "toolUse" : "stop",
 		timestamp: 1,
+		...overrides,
 	};
 }
 
-function transcriptWith(messages: AgentMessage[]): SessionContext {
-	return { ...makeEmptyContext(), messages };
+const toolCall = (id: string, name: string, args: Record<string, unknown>) =>
+	assistant([{ type: "toolCall", id, name, arguments: args }]);
+
+function toolResult(
+	toolCallId: string,
+	toolName: string,
+	content: string | Array<{ type: "text"; text: string } | ImageContent>,
+	extra: Record<string, unknown> = {},
+): AgentMessage {
+	return {
+		role: "toolResult",
+		toolCallId,
+		toolName,
+		content: typeof content === "string" ? [{ type: "text", text: content }] : content,
+		isError: false,
+		timestamp: 2,
+		...extra,
+	} as AgentMessage;
 }
 
-function countImageComponents(component: Component): number {
-	const own = component instanceof Image ? 1 : 0;
-	if (!("children" in component) || !Array.isArray(component.children)) return own;
-	return own + component.children.reduce((count, child) => count + countImageComponents(child), 0);
+const users = (prefix: string, length: number): AgentMessage[] =>
+	Array.from({ length }, (_, index) => ({ role: "user", content: `${prefix}${index}`, timestamp: index }));
+
+function transcriptWith(messages: AgentMessage[] = []): SessionContext {
+	return { messages, thinkingLevel: "off", serviceTier: undefined, models: {}, injectedTtsrRules: [], mode: "none" };
 }
 
-function hasImageComponent(component: Component): boolean {
-	return countImageComponents(component) > 0;
+const count = (haystack: string, needle: string) => haystack.split(needle).length - 1;
+
+interface RenderOptions {
+	showImages?: boolean;
+	toolActivity?: ToolActivityMode;
 }
 
+/** A context over `transcript` whose replay methods run through one real {@link UiHelpers}. */
 function makeRenderCtx(
 	transcript: SessionContext,
-	showImages = true,
-	hideToolActivity = false,
-): { ctx: InteractiveModeContext; chatContainer: TranscriptContainer } {
-	const chatContainer = new TranscriptContainer();
-	chatContainer.setToolActivityVisible(!hideToolActivity);
-	const ctx = {
-		chatContainer,
-		pendingShellContainer: new Container(),
-		pendingMessagesContainer: new Container(),
-		updatePendingMessagesDisplay: () => helpers.updatePendingMessagesDisplay(),
-		compactionQueuedMessages: [],
-		keybindings: { getKeys: () => [] },
-		pendingBashComponents: [],
-		pendingPythonComponents: [],
-		transcriptMessageComponents: new WeakMap<AgentMessage, Component>(),
-		pendingTools: new Map(),
-		statusLine: { invalidate: vi.fn() },
-		updateEditorBorderColor: vi.fn(),
-		updateEditorTopBorder: vi.fn(),
-		ui: { requestRender: vi.fn(), requestComponentRender: vi.fn(), imageBudget: undefined },
-		resetTranscript: () => {
-			ctx.transcriptMessageComponents = new WeakMap<AgentMessage, Component>();
-			ctx.chatContainer.disposeChildren();
+	{ showImages = true, toolActivity = "detailed" }: RenderOptions = {},
+) {
+	const transcriptSpy = vi.fn((_options?: { collapseCompactedHistory?: boolean }) => transcript);
+	const ctx = createInteractiveModeContext({
+		settings: Settings.isolated({ "terminal.showImages": showImages, "composer.recallClearedDrafts": false }),
+		session: {
+			buildTranscriptSessionContext: transcriptSpy,
+			getQueuedMessages: () => ({ steering: [], followUp: [], liveSteered: 0 }),
 		},
-		present: (content: Component | readonly Component[]) => {
-			const components = Array.isArray(content) ? content : [content];
-			for (const component of components) ctx.chatContainer.addChild(component);
-		},
-		// Rebuild paths honor terminal.showImages since the native-image work;
-		// keep it on so the image-replay contracts below stay meaningful.
-		settings: Settings.isolated({
-			"terminal.showImages": showImages,
-			"display.hideToolActivity": hideToolActivity,
-			"composer.recallClearedDrafts": false,
-		}),
-		toolOutputExpanded: false,
-		hideToolActivity,
-		hideThinkingBlock: false,
-		assistantImagesVisible: showImages,
-		tableChartsVisible: true,
-		focusedAgentId: undefined,
-		editor: { addToHistory: vi.fn() },
-		viewSession: {
-			getQueuedMessages: () => ({ steering: [], followUp: [] }),
-			buildTranscriptSessionContext: () => transcript,
-			getToolByName: () => undefined,
-			hasBuiltInTool: () => true,
-			extensionRunner: undefined,
-			sessionManager: {
-				getEntries: vi.fn(() => []),
-				getCwd: vi.fn(() => "/tmp"),
-				getConversationTip: () => undefined,
-				putBlobSync: vi.fn(() => ({
-					hash: "hash",
-					path: "/tmp/hash",
-					displayPath: "/tmp/hash.png",
-					ref: "blob:sha256:hash",
-				})),
-			},
-		},
-		sessionManager: {
-			getEntries: vi.fn(() => []),
-			getCwd: vi.fn(() => "/tmp"),
-			putBlobSync: vi.fn(() => ({
-				hash: "hash",
-				path: "/tmp/hash",
-				displayPath: "/tmp/hash.png",
-				ref: "blob:sha256:hash",
-			})),
-		},
-		addMessageToChat: (message: AgentMessage, options?: { imageLinks?: readonly (string | undefined)[] }) =>
-			helpers.addMessageToChat(message, options),
-		renderSessionContext: (context: SessionContext, options?: RenderSessionContextOptions) =>
-			helpers.renderSessionContext(context, options),
-		renderSessionContextIncrementally: (
-			context: SessionContext,
-			options: RenderSessionContextOptions,
-			renderChunk?: () => void,
-		) => helpers.renderSessionContextIncrementally(context, options, renderChunk),
-		showStatus: vi.fn(),
-	} as unknown as InteractiveModeContext;
+	});
+	contextDisplay(ctx).toolActivity.set(toolActivity);
 	const helpers = new UiHelpers(ctx);
-	return { ctx, chatContainer };
+	Object.assign(ctx, {
+		addMessageToChat: helpers.addMessageToChat.bind(helpers),
+		renderSessionContext: helpers.renderSessionContext.bind(helpers),
+		renderSessionContextIncrementally: helpers.renderSessionContextIncrementally.bind(helpers),
+		renderInitialMessages: helpers.renderInitialMessages.bind(helpers),
+		updatePendingMessagesDisplay: helpers.updatePendingMessagesDisplay.bind(helpers),
+	});
+	const commitSpy = spyOn(ctx.shell.transcript, "commit") as unknown as Mock<
+		(options?: { preserve?: boolean; history?: boolean }) => void
+	>;
+	return {
+		ctx,
+		helpers,
+		transcriptSpy,
+		commitSpy,
+		/** `history` flag of every transcript commit. */
+		commits: () => commitSpy.mock.calls.map(([options]) => options?.history),
+		showTools: () => contextDisplay(ctx).toolActivity.set("detailed"),
+		text: () => renderTranscript(ctx).join("\n"),
+	};
 }
 
-describe("UiHelpers.renderInitialMessages — transcript source", () => {
+/** Renders `messages` through renderInitialMessages and returns the harness. */
+async function rendered(messages: AgentMessage[], options?: RenderOptions) {
+	const harness = makeRenderCtx(transcriptWith(messages), options);
+	await harness.helpers.renderInitialMessages();
+	return harness;
+}
+
+describe("UiHelpers.renderInitialMessages", () => {
+	it("renders the collapsed live display transcript, never the LLM context, without clearing scrollback", async () => {
+		const transcript = transcriptWith();
+		const harness = makeRenderCtx(transcript);
+		const llmContextSpy = spyOn(harness.ctx.viewSession.sessionManager as SessionManager, "buildSessionContext");
+		const renderSpy = spyOn(harness.ctx, "renderSessionContextIncrementally");
+
+		await harness.helpers.renderInitialMessages();
+
+		expect(harness.transcriptSpy).toHaveBeenCalledWith(expect.objectContaining({ collapseCompactedHistory: true }));
+		expect(llmContextSpy).not.toHaveBeenCalled();
+		expect(renderSpy).toHaveBeenCalledWith(transcript, { updateFooter: true });
+		expect(harness.commits()).toEqual([false]);
+	});
+
 	it("shows only the brief intent on a settled shell card restored from raw arguments", async () => {
 		const args = { command: "ls -la", i: "Listing files: Which files have changed?" };
-		const transcript = transcriptWith([
-			assistantToolCall("ls", "bash", args),
-			{
-				role: "toolResult",
-				toolCallId: "ls",
-				toolName: "bash",
-				content: [{ type: "text", text: "index.ts" }],
-				isError: false,
-				timestamp: 2,
-			},
-		]);
-		const { ctx, chatContainer } = makeRenderCtx(transcript);
-		await new UiHelpers(ctx).renderInitialMessages();
-		const rendered = Bun.stripANSI(chatContainer.render(100).join("\n"));
-		expect(rendered).toContain("Listing files");
-		expect(rendered).not.toContain("Which files have changed?");
+		const text = (await rendered([toolCall("ls", "bash", args), toolResult("ls", "bash", "index.ts")])).text();
+		expect(text).toContain("Listing files");
+		expect(text).not.toContain("Which files have changed?");
 		expect(args.i).toBe("Listing files: Which files have changed?");
 	});
 
-	it("renders the collapsed live display transcript, never the LLM context", async () => {
-		await Settings.init({ inMemory: true });
-		const { ctx, transcriptSpy, llmContextSpy, renderSessionContextSpy } = makeCtx();
-		const transcript = makeEmptyContext();
-		transcriptSpy.mockReturnValue(transcript);
-
-		await new UiHelpers(ctx).renderInitialMessages();
-
-		expect(transcriptSpy).toHaveBeenCalledWith({ collapseCompactedHistory: true });
-		expect(llmContextSpy).not.toHaveBeenCalled();
-		expect(renderSessionContextSpy).toHaveBeenCalledWith(transcript, {
-			updateFooter: true,
-		});
+	it("renders Cursor exec-channel tool results inside their tool cards", async () => {
+		// Synthesized toolCall blocks own their results instead of orphan `⎿` lines.
+		const text = (
+			await rendered([
+				assistant(
+					[
+						{ type: "text", text: "Reading and listing:" },
+						{ type: "toolCall", id: "tc-read", name: "read", arguments: { path: "src/foo.ts" } },
+						{ type: "toolCall", id: "tc-bash", name: "bash", arguments: { command: "ls -1" } },
+					],
+					{ api: "cursor-agent", provider: "cursor", model: "cursor-composer-2.5" },
+				),
+				toolResult("tc-read", "read", "READ_RESULT_MARKER content of foo.ts"),
+				toolResult("tc-bash", "bash", "BASH_RESULT_MARKER file1\nfile2"),
+			])
+		).text();
+		expect(text).toContain("Reading and listing:");
+		expect(text).toContain("ls -1");
+		expect(text).toContain("BASH_RESULT_MARKER");
+		// The read preview is gated off here; the path only shows once the result attaches.
+		expect(text).toContain("Read src/foo.ts");
 	});
-});
 
-describe("UiHelpers.renderInitialMessages — clearTerminalHistory", () => {
-	it("never clears scrollback when clearTerminalHistory is unset", async () => {
-		await Settings.init({ inMemory: true });
-		const { ctx } = makeCtx();
-		await new UiHelpers(ctx).renderInitialMessages();
-		const clearedCall = (ctx.ui.requestRender as Mock<(...a: unknown[]) => void>).mock.calls.find(
-			([force, opts]) => force === true && (opts as { clearScrollback?: boolean } | undefined)?.clearScrollback,
-		);
-		expect(clearedCall).toBeUndefined();
-	});
-});
-
-describe("UiHelpers.renderInitialMessages — queued messages", () => {
 	it("keeps the queued-message bar after a mid-turn rebuild such as rewind (#13680)", async () => {
-		const { ctx } = makeRenderCtx(makeEmptyContext());
-		vi.spyOn(ctx.viewSession, "getQueuedMessages").mockReturnValue({
+		const harness = makeRenderCtx(transcriptWith());
+		spyOn(harness.ctx.viewSession, "getQueuedMessages").mockReturnValue({
 			steering: ["steer now"],
 			followUp: ["queued one", "queued two"],
 			liveSteered: 0,
 		});
+		await harness.helpers.renderInitialMessages({ clearTerminalHistory: true });
 
-		await new UiHelpers(ctx).renderInitialMessages({ clearTerminalHistory: true });
+		expect(harness.ctx.hud.queue.groups()).toEqual([
+			{ label: "Steering", messages: ["steer now"] },
+			{ label: "After yield", messages: ["queued one", "queued two"] },
+		]);
+	});
 
-		const pending = Bun.stripANSI(ctx.pendingMessagesContainer.render(100).join("\n"));
-		expect(pending).toContain("steer now");
-		expect(pending).toContain("queued one");
-		expect(pending).toContain("queued two");
+	it("never adds past user messages to the prompt history", async () => {
+		const harness = makeRenderCtx(
+			transcriptWith([
+				{ role: "user", content: "first user prompt", timestamp: 1 },
+				assistant([{ type: "text", text: "reply" }]),
+			]),
+		);
+		const addToHistory = spyOn(harness.ctx.composer, "addToHistory");
+		await harness.helpers.renderInitialMessages();
+		expect(addToHistory).not.toHaveBeenCalled();
+	});
+
+	it("decodes streamed write content from partialJson, not the provider's stale parsed arguments", async () => {
+		// The provider re-parses `arguments` only every few bytes, so the parsed snapshot lags the raw buffer.
+		const staleContent = "line one of the streamed write";
+		const harness = await rendered([
+			assistant([
+				{
+					type: "toolCall",
+					id: "write-mid",
+					name: "write",
+					arguments: { path: "/tmp/mid.ts", content: staleContent },
+					[kStreamingPartialJson]: `{"path":"/tmp/mid.ts","content":"${staleContent}\\nGROWN_TAIL_SENTINEL`,
+				},
+			]),
+		]);
+		expect(harness.text()).toContain("GROWN_TAIL_SENTINEL");
 	});
 });
 
 describe("UiHelpers.renderInitialMessages — responsiveness", () => {
-	// Count the chunk boundaries an idle rebuild produces: each boundary calls
-	// `renderChunk` and then awaits a macrotask, so a positive count proves the
-	// rebuild handed control back to the event loop mid-replay instead of
-	// running as one uninterruptible turn. Drives `renderSessionContextIncrementally`
-	// directly (the layer that owns the chunk counter) so the assertion is
-	// deterministic and never races a timer.
+	/** Chunk boundaries an idle rebuild yields to the event loop at. */
 	async function countRebuildChunks(messages: AgentMessage[]): Promise<number> {
 		const transcript = transcriptWith(messages);
-		const { ctx } = makeRenderCtx(transcript);
 		let chunks = 0;
-		await new UiHelpers(ctx).renderSessionContextIncrementally(transcript, { updateFooter: true }, () => {
-			chunks++;
-		});
+		await makeRenderCtx(transcript).helpers.renderSessionContextIncrementally(
+			transcript,
+			{ updateFooter: true },
+			() => {
+				chunks++;
+			},
+		);
 		return chunks;
 	}
 
-	it("splits a large plain transcript rebuild across event-loop turns", async () => {
-		await Settings.init({ inMemory: true });
-		const messages: AgentMessage[] = Array.from({ length: 256 }, (_, index) => ({
-			role: "user",
-			content: `message ${index}`,
-			timestamp: index,
-		}));
-		expect(await countRebuildChunks(messages)).toBeGreaterThan(0);
+	it("splits a large plain transcript, or a large parallel read-result batch, across event-loop turns", async () => {
+		expect(await countRebuildChunks(users("message ", 256))).toBeGreaterThan(0);
+		// Grouped `read` results replay through an early `continue` that must still yield.
+		const reads = Array.from({ length: 128 }, (_, index) => `read-${index}`);
+		const batch: AgentMessage[] = [
+			assistant(
+				reads.map(id => ({ type: "toolCall" as const, id, name: "read", arguments: { path: `src/${id}.ts` } })),
+			),
+			...reads.map(id => toolResult(id, "read", `contents ${id}`)),
+		];
+		expect(await countRebuildChunks(batch)).toBeGreaterThan(0);
 	});
 
 	it("keeps the complete transcript visible until an incremental replacement is ready", async () => {
-		await Settings.init({ inMemory: true });
-		const messages: AgentMessage[] = Array.from({ length: 256 }, (_, index) => ({
-			role: "user",
-			content: `replacement ${index}`,
-			timestamp: index,
-		}));
-		const { ctx, chatContainer } = makeRenderCtx(transcriptWith(messages));
-		const helpers = new UiHelpers(ctx);
-		helpers.addMessageToChat({
-			role: "user",
-			content: "VISIBLE_OLD_TRANSCRIPT",
-			timestamp: -1,
-		});
-		const requestRender = ctx.ui.requestRender as Mock<(...args: unknown[]) => void>;
+		const harness = makeRenderCtx(transcriptWith(users("replacement ", 256)));
+		harness.helpers.addMessageToChat({ role: "user", content: "VISIBLE_OLD_TRANSCRIPT", timestamp: -1 });
 
-		const replay = helpers.renderInitialMessages({ clearTerminalHistory: true });
-
-		const duringReplay = Bun.stripANSI(chatContainer.render(100).join("\n"));
-		expect(duringReplay).toContain("VISIBLE_OLD_TRANSCRIPT");
-		expect(duringReplay).not.toContain("replacement 0");
-		expect(requestRender.mock.calls.some(([force]) => force === true)).toBeFalse();
+		const replay = harness.helpers.renderInitialMessages({ clearTerminalHistory: true });
+		expect(harness.text()).toContain("VISIBLE_OLD_TRANSCRIPT");
+		expect(harness.text()).not.toContain("replacement 0");
+		expect(harness.commitSpy).not.toHaveBeenCalled();
 
 		await replay;
-
-		const afterReplay = Bun.stripANSI(chatContainer.render(100).join("\n"));
-		expect(afterReplay).not.toContain("VISIBLE_OLD_TRANSCRIPT");
-		expect(afterReplay).toContain("replacement 255");
-		expect(requestRender.mock.calls.filter(([force]) => force === true)).toEqual([[true, { clearScrollback: true }]]);
+		expect(harness.text()).not.toContain("VISIBLE_OLD_TRANSCRIPT");
+		expect(harness.text()).toContain("replacement 255");
+		expect(harness.commits()).toEqual([true]);
 	});
 
 	it("commits only the latest replay when a second one starts mid-replay", async () => {
-		// Leaving a focused subagent while its transcript is still replaying starts
-		// the main session's replay on top of it. Overlapping replays captured each
-		// other's staged container as the visible one, so the screen kept rows of
-		// both sessions, lost the head of the older one, and cleared scrollback twice.
-		await Settings.init({ inMemory: true });
-		let current = transcriptWith(
-			Array.from({ length: 320 }, (_, index) => ({ role: "user", content: `SUBAGENT-${index}`, timestamp: index })),
-		);
-		const { ctx, chatContainer } = makeRenderCtx(current);
-		vi.spyOn(ctx.viewSession, "buildTranscriptSessionContext").mockImplementation(() => current);
-		const helpers = new UiHelpers(ctx);
+		// Leaving a focused subagent mid-replay starts the main session's replay on top of it.
+		let current = transcriptWith(users("SUBAGENT-", 320));
+		const harness = makeRenderCtx(current);
+		harness.transcriptSpy.mockImplementation(() => current);
 		const firstChunk = Promise.withResolvers<void>();
-		const renderIncrementally = ctx.renderSessionContextIncrementally;
-		ctx.renderSessionContextIncrementally = (context, options) =>
+		const renderIncrementally = harness.ctx.renderSessionContextIncrementally;
+		harness.ctx.renderSessionContextIncrementally = (context, options) =>
 			renderIncrementally(context, options, () => firstChunk.resolve());
-		const requestRender = ctx.ui.requestRender as Mock<(...args: unknown[]) => void>;
 
-		const subagentReplay = helpers.renderInitialMessages({ clearTerminalHistory: true });
+		const subagentReplay = harness.helpers.renderInitialMessages({ clearTerminalHistory: true });
 		await firstChunk.promise;
-		current = transcriptWith(
-			Array.from({ length: 3 }, (_, index) => ({ role: "user", content: `MAIN-${index}`, timestamp: index })),
-		);
-		const mainReplay = helpers.renderInitialMessages({ clearTerminalHistory: true });
-		await Promise.all([subagentReplay, mainReplay]);
+		current = transcriptWith(users("MAIN-", 3));
+		await Promise.all([subagentReplay, harness.helpers.renderInitialMessages({ clearTerminalHistory: true })]);
 
-		const rendered = Bun.stripANSI(chatContainer.render(100).join("\n"));
-		expect(ctx.chatContainer).toBe(chatContainer);
-		expect(rendered).not.toContain("SUBAGENT-");
-		expect(rendered.match(/MAIN-\d+/g)).toEqual(["MAIN-0", "MAIN-1", "MAIN-2"]);
-		expect(requestRender.mock.calls.filter(([force]) => force === true)).toEqual([[true, { clearScrollback: true }]]);
-		expect(ctx.initialChatRendered).toBeTrue();
+		expect(harness.text()).not.toContain("SUBAGENT-");
+		expect(harness.text().match(/MAIN-\d+/g)).toEqual(["MAIN-0", "MAIN-1", "MAIN-2"]);
+		expect(harness.commits()).toEqual([true]);
+		expect(harness.ctx.initialChatRendered).toBeTrue();
 	});
 
 	it("reopens live display when a replay fails before it starts rebuilding", async () => {
-		// The display gate closes when a replay is requested; a replay that throws
-		// while reading the transcript must not leave live messages hidden.
-		await Settings.init({ inMemory: true });
-		const { ctx } = makeRenderCtx(transcriptWith([{ role: "user", content: "hello", timestamp: 0 }]));
-		vi.spyOn(ctx.viewSession, "buildTranscriptSessionContext").mockImplementation(() => {
+		const harness = makeRenderCtx(transcriptWith());
+		harness.transcriptSpy.mockImplementation(() => {
 			throw new Error("transcript unavailable");
 		});
-		ctx.initialChatRendered = true;
-		const helpers = new UiHelpers(ctx);
+		harness.ctx.initialChatRendered = true;
 
-		await expect(helpers.renderInitialMessages()).rejects.toThrow("transcript unavailable");
-		expect(ctx.initialChatRendered).toBeTrue();
+		await expect(harness.helpers.renderInitialMessages()).rejects.toThrow("transcript unavailable");
+		expect(harness.ctx.initialChatRendered).toBeTrue();
 	});
 
-	it("yields across a large parallel read-result batch", async () => {
-		// Regression: a single assistant turn whose results are all grouped `read`
-		// toolResults replays entirely through the `isReadGroupResult` early
-		// `continue`. A trailing per-message yield is skipped by every one of
-		// those results, so the whole batch would rebuild in one uninterruptible
-		// event-loop turn and the chunk counter would never trip (zero chunks).
-		// The top-of-loop yield must still hand control back between results.
-		await Settings.init({ inMemory: true });
-		const readCalls = Array.from({ length: 128 }, (_, index) => ({
-			type: "toolCall" as const,
-			id: `read-${index}`,
-			name: "read",
-			arguments: { path: `src/file-${index}.ts` },
-		}));
-		const assistant: AssistantMessage = {
-			role: "assistant",
-			content: readCalls,
-			api: "anthropic-messages",
-			provider: "anthropic",
-			model: "claude-sonnet",
-			usage: emptyUsage,
-			stopReason: "toolUse",
-			timestamp: 1,
-		};
-		const messages: AgentMessage[] = [assistant];
-		for (let index = 0; index < 128; index++) {
-			messages.push({
-				role: "toolResult",
-				toolCallId: `read-${index}`,
-				toolName: "read",
-				content: [{ type: "text", text: `contents ${index}` }],
-				isError: false,
-				timestamp: index + 2,
-			});
-		}
-		expect(await countRebuildChunks(messages)).toBeGreaterThan(0);
+	it.each([
+		{
+			name: "terminates when entries are persisted during every pass (#7811)",
+			lengthAt: (call: number) => call + 1,
+			passes: 5,
+		},
+		{
+			name: "replays once more when a single entry lands mid-replay",
+			lengthAt: (call: number) => (call === 0 ? 0 : 1),
+			passes: 2,
+		},
+	])("replay convergence $name", async ({ lengthAt, passes }) => {
+		const harness = makeRenderCtx(transcriptWith());
+		let call = 0;
+		spyOn(harness.ctx.viewSession.sessionManager, "getEntries").mockImplementation(
+			() => Array.from({ length: lengthAt(call++) }, () => ({ type: "message" })) as never,
+		);
+		await harness.helpers.renderInitialMessages();
+		expect(harness.transcriptSpy).toHaveBeenCalledTimes(passes);
+		expect(harness.ctx.initialChatRendered).toBeTrue();
 	});
 });
 
 describe("UiHelpers.renderInitialMessages — image replay", () => {
-	it("restores eval image blocks onto rebuilt tool output", async () => {
-		await Settings.init({ inMemory: true, overrides: { "terminal.showImages": true } });
-		setTerminalImageProtocol(ImageProtocol.Sixel);
-		const transcript = transcriptWith([
-			assistantToolCall("eval-image", "eval", { language: "py", code: "print(image)" }),
-			{
-				role: "toolResult",
-				toolCallId: "eval-image",
-				toolName: "eval",
-				content: [{ type: "text", text: "(1 image; no text output)" }, pngImage],
-				details: {
-					language: "python",
-					cells: [{ index: 0, code: "print(image)", output: "image 1: 1x1", status: "complete" }],
+	const evalDetails = {
+		language: "python",
+		cells: [{ index: 0, code: "print(image)", output: "image 1: 1x1", status: "complete" }],
+	};
+	const readImage = (id: string, file: string) => [
+		toolCall(id, "read", { path: file }),
+		toolResult(id, "read", [{ type: "text", text: `Read image: ${file}` }, pngImage]),
+	];
+
+	it("restores eval and manual Bash image blocks onto rebuilt output", async () => {
+		const text = (
+			await rendered([
+				toolCall("eval-image", "eval", { language: "py", code: "print(image)" }),
+				toolResult("eval-image", "eval", [{ type: "text", text: "(1 image; no text output)" }, pngImage], {
+					details: evalDetails,
+				}),
+				{
+					role: "bashExecution",
+					command: "emit-image",
+					output: "generated",
+					exitCode: 0,
+					cancelled: false,
+					truncated: false,
+					images: [pngImage],
+					timestamp: 3,
 				},
-				isError: false,
-				timestamp: 2,
-			},
-		]);
-
-		const { ctx, chatContainer } = makeRenderCtx(transcript);
-
-		await new UiHelpers(ctx).renderInitialMessages();
-
-		expect(hasImageComponent(chatContainer)).toBe(true);
-		expect(Bun.stripANSI(chatContainer.render(100).join("\n"))).toContain("image 1: 1x1");
+			])
+		).text();
+		expect(count(text, IMAGE_LABEL)).toBe(2);
+		expect(text).toContain("image 1: 1x1");
+		expect(text).toContain("$ emit-image");
 	});
 
-	it("restores manual Bash image blocks from persisted message content", async () => {
-		await Settings.init({ inMemory: true, overrides: { "terminal.showImages": true } });
-		setTerminalImageProtocol(ImageProtocol.Sixel);
-		const transcript = transcriptWith([
-			{
-				role: "bashExecution",
-				command: "emit-image",
-				output: "generated",
-				exitCode: 0,
-				cancelled: false,
-				truncated: false,
-				images: [pngImage],
-				timestamp: 1,
-			},
-		]);
-		const { ctx, chatContainer } = makeRenderCtx(transcript);
-
-		await new UiHelpers(ctx).renderInitialMessages();
-
-		expect(countImageComponents(chatContainer)).toBe(1);
-		expect(Bun.stripANSI(chatContainer.render(100).join("\n"))).toContain("$ emit-image");
-	});
-
-	it("preserves hidden read images so enabling them later can replay the image", async () => {
-		await Settings.init({ inMemory: true, overrides: { "terminal.showImages": false } });
-		setTerminalImageProtocol(ImageProtocol.Sixel);
-		const transcript = transcriptWith([
-			assistantToolCall("read-hidden", "read", { path: "hidden.png" }),
-			{
-				role: "toolResult",
-				toolCallId: "read-hidden",
-				toolName: "read",
-				content: [{ type: "text", text: "Read image: hidden.png" }, pngImage],
-				isError: false,
-				timestamp: 2,
-			},
-		]);
-		const { ctx, chatContainer } = makeRenderCtx(transcript, false);
-
-		await new UiHelpers(ctx).renderInitialMessages();
-
-		expect(hasImageComponent(chatContainer)).toBe(false);
-		const assistant = chatContainer.children.find(
-			(child): child is AssistantMessageComponent => child instanceof AssistantMessageComponent,
+	it("does not show read images while terminal images are off", async () => {
+		expect((await rendered(readImage("read-hidden", "hidden.png"), { showImages: false })).text()).not.toContain(
+			IMAGE_LABEL,
 		);
-		expect(assistant).toBeDefined();
-		assistant?.setImagesVisible(true);
-		expect(hasImageComponent(chatContainer)).toBe(true);
 	});
 
 	it("preserves tool-result images while tool activity is hidden so revealing it can replay the image", async () => {
-		await Settings.init({ inMemory: true, overrides: { "terminal.showImages": true } });
-		setTerminalImageProtocol(ImageProtocol.Sixel);
-		const transcript = transcriptWith([
-			assistantToolCall("read-tool-hidden", "read", { path: "tool-hidden.png" }),
-			{
-				role: "toolResult",
-				toolCallId: "read-tool-hidden",
-				toolName: "read",
-				content: [{ type: "text", text: "Read image: tool-hidden.png" }, pngImage],
-				isError: false,
-				timestamp: 2,
-			},
-		]);
-		const { ctx, chatContainer } = makeRenderCtx(transcript, true, true);
-
-		await new UiHelpers(ctx).renderInitialMessages();
-
-		expect(hasImageComponent(chatContainer)).toBe(false);
-		const assistant = chatContainer.children.find(
-			(child): child is AssistantMessageComponent => child instanceof AssistantMessageComponent,
-		);
-		expect(assistant).toBeDefined();
-		assistant?.setToolResultImagesVisible(true);
-		expect(hasImageComponent(chatContainer)).toBe(true);
+		const harness = await rendered(readImage("read-tool-hidden", "tool-hidden.png"), { toolActivity: "hidden" });
+		expect(harness.text()).not.toContain(IMAGE_LABEL);
+		harness.showTools();
+		expect(harness.text()).toContain(IMAGE_LABEL);
 	});
 
 	it("replays reopened session image blocks through the cold-start rebuild path", async () => {
-		await Settings.init({ inMemory: true, overrides: { "terminal.showImages": true } });
-		setTerminalImageProtocol(ImageProtocol.Sixel);
 		using tempDir = TempDir.createSync("@pi-render-initial-image-replay-");
 		const session = SessionManager.create(tempDir.path(), tempDir.path());
-		session.appendMessage(assistantToolCall("read-reopened", "read", { path: "reopened.png" }));
-		session.appendMessage({
-			role: "toolResult",
-			toolCallId: "read-reopened",
-			toolName: "read",
-			content: [{ type: "text", text: "Read image: reopened.png" }, pngImage],
-			isError: false,
-			timestamp: 2,
-		});
-		session.appendMessage(assistantToolCall("eval-reopened", "eval", { language: "py", code: "print(image)" }));
-		session.appendMessage({
-			role: "toolResult",
-			toolCallId: "eval-reopened",
-			toolName: "eval",
-			content: [{ type: "text", text: "(displayed 1 image; no text output)" }, pngImage],
-			details: {
-				language: "python",
-				cells: [{ index: 0, code: "print(image)", output: "image 1: 1x1", status: "complete" }],
-			},
-			isError: false,
-			timestamp: 4,
-		});
+		for (const message of [
+			...readImage("read-reopened", "reopened.png"),
+			toolCall("eval-reopened", "eval", { language: "py", code: "print(image)" }),
+			toolResult(
+				"eval-reopened",
+				"eval",
+				[{ type: "text", text: "(displayed 1 image; no text output)" }, pngImage],
+				{
+					details: evalDetails,
+				},
+			),
+		]) {
+			session.appendMessage(message as Message);
+		}
 		await session.flush();
-		const sessionFile = session.getSessionFile();
-		if (!sessionFile) throw new Error("Expected persisted session file");
-		const reloaded = await SessionManager.open(sessionFile);
-		const transcript = reloaded.buildSessionContext({ transcript: true });
-		const { ctx, chatContainer } = makeRenderCtx(transcript);
+		const reloaded = await SessionManager.open(session.getSessionFile()!);
+		const harness = makeRenderCtx(reloaded.buildSessionContext({ transcript: true }));
 
-		await new UiHelpers(ctx).renderInitialMessages({ clearTerminalHistory: true });
+		await harness.helpers.renderInitialMessages({ clearTerminalHistory: true });
 
-		expect(countImageComponents(chatContainer)).toBe(2);
-		expect(Bun.stripANSI(chatContainer.render(100).join("\n"))).toContain("Read reopened.png");
-		expect(ctx.ui.requestRender).toHaveBeenCalledWith(true, { clearScrollback: true });
+		expect(count(harness.text(), IMAGE_LABEL)).toBe(2);
+		expect(harness.text()).toContain("reopened.png");
+		expect(harness.commits()).toEqual([true]);
 	});
 });
 
 describe("UiHelpers.renderInitialMessages — hidden tool activity", () => {
 	it("hides replayed tool cards without discarding them from the persisted transcript", async () => {
-		const toolCallId = "replayed-hidden-tool";
-		const toolArgumentMarker = "REPLAYED TOOL ARGUMENT MARKER";
-		const toolResultMarker = "REPLAYED TOOL RESULT MARKER";
-		const narrationMarker = "ASSISTANT NARRATION STAYS VISIBLE";
-		const finalMarker = "FINAL ASSISTANT RESPONSE STAYS VISIBLE";
-		const transcript = transcriptWith([
-			{
-				...assistantToolCall(toolCallId, "contract_probe", { value: toolArgumentMarker }),
-				content: [
-					{ type: "text", text: narrationMarker },
-					{ type: "toolCall", id: toolCallId, name: "contract_probe", arguments: { value: toolArgumentMarker } },
-				],
-			},
-			{
-				role: "toolResult",
-				toolCallId,
-				toolName: "contract_probe",
-				content: [{ type: "text", text: toolResultMarker }],
-				isError: false,
-				timestamp: 2,
-			},
-			{
-				role: "assistant",
-				content: [{ type: "text", text: finalMarker }],
-				api: "anthropic-messages",
-				provider: "anthropic",
-				model: "claude-sonnet",
-				usage: emptyUsage,
-				stopReason: "stop",
-				timestamp: 3,
-			},
-		]);
+		const messages = [
+			assistant([
+				{ type: "text", text: "NARRATION_MARKER" },
+				{ type: "toolCall", id: "probe", name: "contract_probe", arguments: { value: "TOOL_ARG_MARKER" } },
+			]),
+			toolResult("probe", "contract_probe", "TOOL_RESULT_MARKER"),
+			assistant([{ type: "text", text: "FINAL_MARKER" }], { timestamp: 3 }),
+		];
+		const hidden = (await rendered(messages, { toolActivity: "hidden" })).text();
+		expect(hidden).toContain("NARRATION_MARKER");
+		expect(hidden).toContain("FINAL_MARKER");
+		expect(hidden).not.toContain("TOOL_ARG_MARKER");
+		expect(hidden).not.toContain("TOOL_RESULT_MARKER");
 
-		const hidden = makeRenderCtx(transcript, true, true);
-		await new UiHelpers(hidden.ctx).renderInitialMessages();
-		const hiddenRender = Bun.stripANSI(hidden.chatContainer.render(120).join("\n"));
-		expect(hiddenRender).toContain(narrationMarker);
-		expect(hiddenRender).toContain(finalMarker);
-		expect(hiddenRender).not.toContain(toolArgumentMarker);
-		expect(hiddenRender).not.toContain(toolResultMarker);
-
-		const visible = makeRenderCtx(transcript, true, false);
-		await new UiHelpers(visible.ctx).renderInitialMessages();
-		const visibleRender = Bun.stripANSI(visible.chatContainer.render(120).join("\n"));
-		expect(visibleRender).toContain(toolArgumentMarker);
-		expect(visibleRender).toContain(toolResultMarker);
+		const visible = (await rendered(messages)).text();
+		expect(visible).toContain("TOOL_ARG_MARKER");
+		expect(visible).toContain("TOOL_RESULT_MARKER");
 	});
 
-	it("hides and restores persisted internal activity blocks", async () => {
-		const transcript = transcriptWith([
-			{
-				role: "custom",
-				customType: "async-result",
-				content: "",
-				display: true,
-				details: { jobId: "ASYNC_JOB_MARKER", type: "bash", label: "async marker" },
-				timestamp: 1,
-			},
-			{
-				role: "custom",
-				customType: "lsp-late-diagnostic",
-				content: "",
-				display: true,
-				details: {
-					files: [
-						{
-							path: "/tmp/internal.ts",
-							summary: "1 error(s)",
-							errored: true,
-							messages: ["internal.ts:1:1 [error] [typescript] LATE_DIAGNOSTIC_MARKER (2322)"],
-						},
-					],
-				},
-				timestamp: 2,
-			},
-			{
-				role: "custom",
-				customType: "launch-completion",
-				content: "LAUNCH_COMPLETION_MARKER",
-				display: true,
-				timestamp: 3,
-			},
-		]);
+	it("hides and restores persisted internal activity blocks and the stripped-tool-calls placeholder", async () => {
+		const custom = (customType: string, timestamp: number, extra: Record<string, unknown>): AgentMessage =>
+			({ role: "custom", customType, content: "", display: true, timestamp, ...extra }) as AgentMessage;
+		const stripped: AgentMessage & StrippedToolCallsMarker = {
+			...assistant([{ type: "text", text: "narration" }], { timestamp: 4 }),
+			strippedToolCalls: 2,
+		};
+		const harness = await rendered(
+			[
+				custom("async-result", 1, { details: { jobId: "ASYNC_JOB_MARKER", type: "bash", label: "async marker" } }),
+				custom("lsp-late-diagnostic", 2, {
+					details: {
+						files: [
+							{
+								path: "/tmp/internal.ts",
+								summary: "1 error(s)",
+								errored: true,
+								messages: ["internal.ts:1:1 [error] [typescript] LATE_DIAGNOSTIC_MARKER (2322)"],
+							},
+						],
+					},
+				}),
+				custom("launch-completion", 3, { content: "LAUNCH_COMPLETION_MARKER" }),
+				stripped,
+			],
+			{ toolActivity: "hidden" },
+		);
+		const markers = [
+			"ASYNC_JOB_MARKER",
+			"LATE_DIAGNOSTIC_MARKER",
+			"LAUNCH_COMPLETION_MARKER",
+			"2 tool calls elided — no result on this branch",
+		];
+		for (const marker of markers) expect(harness.text()).not.toContain(marker);
 
-		const hidden = makeRenderCtx(transcript, true, true);
-		await new UiHelpers(hidden.ctx).renderInitialMessages();
-		const hiddenRender = Bun.stripANSI(hidden.chatContainer.render(120).join("\n"));
-		expect(hiddenRender).not.toContain("ASYNC_JOB_MARKER");
-		expect(hiddenRender).not.toContain("LATE_DIAGNOSTIC_MARKER");
-		expect(hiddenRender).not.toContain("LAUNCH_COMPLETION_MARKER");
-
-		const visible = makeRenderCtx(transcript, true, false);
-		await new UiHelpers(visible.ctx).renderInitialMessages();
-		const visibleRender = Bun.stripANSI(visible.chatContainer.render(120).join("\n"));
-		expect(visibleRender).toContain("ASYNC_JOB_MARKER");
-		expect(visibleRender).toContain("LATE_DIAGNOSTIC_MARKER");
-		expect(visibleRender).toContain("LAUNCH_COMPLETION_MARKER");
+		// A live reveal restores them without a transcript rebuild.
+		harness.showTools();
+		for (const marker of markers) expect(harness.text()).toContain(marker);
 	});
 
 	it("keeps normal warnings visible and hides warnings tied to tool activity", () => {
-		const hidden = makeRenderCtx(makeEmptyContext(), true, true);
-		const hiddenHelpers = new UiHelpers(hidden.ctx);
-		hiddenHelpers.showWarning("NORMAL_WARNING_MARKER");
-		hiddenHelpers.showWarning("TODO_WARNING_MARKER", { hideWithToolActivity: true });
-		const hiddenRender = Bun.stripANSI(hidden.chatContainer.render(120).join("\n"));
-		expect(hiddenRender).toContain("NORMAL_WARNING_MARKER");
-		expect(hiddenRender).not.toContain("TODO_WARNING_MARKER");
+		const hidden = makeRenderCtx(transcriptWith(), { toolActivity: "hidden" });
+		hidden.helpers.showWarning("NORMAL_WARNING_MARKER");
+		hidden.helpers.showWarning("TODO_WARNING_MARKER", { hideWithToolActivity: true });
+		expect(hidden.text()).toContain("NORMAL_WARNING_MARKER");
+		expect(hidden.text()).not.toContain("TODO_WARNING_MARKER");
 
-		const visible = makeRenderCtx(makeEmptyContext(), true, false);
-		new UiHelpers(visible.ctx).showWarning("TODO_WARNING_MARKER", { hideWithToolActivity: true });
-		expect(Bun.stripANSI(visible.chatContainer.render(120).join("\n"))).toContain("TODO_WARNING_MARKER");
-	});
-
-	it("hides the stripped-tool-calls placeholder with tool activity and restores it on reveal", async () => {
-		const strippedAssistant: AgentMessage & StrippedToolCallsMarker = {
-			role: "assistant",
-			content: [{ type: "text", text: "narration" }],
-			api: "anthropic-messages",
-			provider: "anthropic",
-			model: "claude-sonnet",
-			usage: emptyUsage,
-			stopReason: "stop",
-			timestamp: 1,
-			strippedToolCalls: 2,
-		};
-		const transcript = transcriptWith([strippedAssistant]);
-
-		const hidden = makeRenderCtx(transcript, true, true);
-		await new UiHelpers(hidden.ctx).renderInitialMessages();
-		expect(Bun.stripANSI(hidden.chatContainer.render(120).join("\n"))).not.toContain(
-			"elided — no result on this branch",
-		);
-
-		// A live reveal must restore the placeholder without a transcript rebuild.
-		hidden.chatContainer.setToolActivityVisible(true);
-		expect(Bun.stripANSI(hidden.chatContainer.render(120).join("\n"))).toContain(
-			"2 tool calls elided — no result on this branch",
-		);
+		hidden.showTools();
+		expect(hidden.text()).toContain("TODO_WARNING_MARKER");
 	});
 });
 
 describe("UiHelpers.renderSessionContext — error-stop tool calls", () => {
 	it("keeps the synthetic assistant error result instead of replaying a later tool result", async () => {
-		await Settings.init({ inMemory: true });
-		const transcript = transcriptWith([
-			{
-				role: "assistant",
-				content: [
+		const text = (
+			await rendered([
+				assistant(
+					[{ type: "toolCall", id: "error-tool", name: "eval", arguments: { language: "py", code: "boom()" } }],
 					{
-						type: "toolCall",
-						id: "error-tool",
-						name: "eval",
-						arguments: { language: "py", code: "raise RuntimeError('boom')" },
+						stopReason: "error",
+						errorMessage: "synthetic assistant stop error",
 					},
-				],
-				api: "anthropic-messages",
-				provider: "anthropic",
-				model: "claude-sonnet",
-				usage: emptyUsage,
-				stopReason: "error",
-				errorMessage: "synthetic assistant stop error",
-				timestamp: 1,
-			},
-			{
-				role: "toolResult",
-				toolCallId: "error-tool",
-				toolName: "eval",
-				content: [{ type: "text", text: "late tool result must not replace the assistant stop error" }],
-				isError: false,
-				timestamp: 2,
-			},
-		]);
-		const { ctx, chatContainer } = makeRenderCtx(transcript);
+				),
+				toolResult("error-tool", "eval", "LATE_TOOL_RESULT", {
+					details: { __synthetic: true, source: "assistant_stop_error", executed: false },
+					isError: true,
+				}),
+			])
+		).text();
+		expect(text).toContain("synthetic assistant stop error");
+		expect(text).not.toContain("LATE_TOOL_RESULT");
+	});
 
-		await new UiHelpers(ctx).renderInitialMessages();
-
-		const rendered = Bun.stripANSI(chatContainer.render(120).join("\n"));
-		expect(rendered).toContain("synthetic assistant stop error");
-		expect(rendered).not.toContain("late tool result must not replace the assistant stop error");
+	it("shows the real results of an aborted Cursor turn and keeps the error on a call that never ran", async () => {
+		const text = (
+			await rendered([
+				assistant(
+					[
+						{ type: "toolCall", id: "read", name: "read", arguments: { path: "/tmp/file.txt" } },
+						{ type: "toolCall", id: "grep", name: "grep", arguments: { pattern: "foo" } },
+						{ type: "toolCall", id: "cut", name: "grep", arguments: { pattern: "bar" } },
+					],
+					{
+						api: "cursor-agent",
+						provider: "cursor",
+						model: "composer-2.5",
+						stopReason: "aborted",
+						errorMessage: "Deadline exceeded",
+					},
+				),
+				toolResult("read", "read", "read output saved before the abort"),
+				toolResult("grep", "grep", "grep output saved before the abort"),
+				toolResult("cut", "grep", "placeholder for the call that never ran", {
+					details: { __synthetic: true, source: "assistant_stop_aborted", executed: false },
+					isError: true,
+				}),
+			])
+		).text();
+		expect(text).toContain(`${currentTheme().symbols.symbol("status.success")} Read /tmp/file.txt`);
+		expect(text).toContain("grep output saved before the abort");
+		expect(text).not.toContain("placeholder for the call that never ran");
+		expect(count(text, "Deadline exceeded")).toBe(1);
 	});
 });
 
-describe("UiHelpers.renderSessionContext — mid-stream tool call rebuild", () => {
-	it("decodes streamed write content from partialJson, not the provider's stale parsed arguments", async () => {
-		// A transcript rebuild (theme change, settings edit, focus replay) can land
-		// while a write's args still stream. The provider re-parses `arguments`
-		// only every STREAMING_JSON_PARSE_MIN_GROWTH bytes, so the parsed snapshot
-		// lags the raw buffer. The rebuilt preview must decode from the buffer —
-		// exactly like the live reveal path — or the write body freezes at the
-		// last throttled parse until more bytes arrive.
-		await Settings.init({ inMemory: true });
-		const staleContent = "line one of the streamed write";
-		const grownBuffer = `{"path":"/tmp/mid.ts","content":"${staleContent}\\nGROWN_TAIL_SENTINEL`;
-		const transcript = transcriptWith([
-			{
-				role: "assistant",
-				content: [
-					{
-						type: "toolCall",
-						id: "write-mid",
-						name: "write",
-						// Provider-parsed snapshot from BEFORE the buffer grew.
-						arguments: { path: "/tmp/mid.ts", content: staleContent },
-						[kStreamingPartialJson]: grownBuffer,
-					},
-				],
-				api: "anthropic-messages",
-				provider: "anthropic",
-				model: "claude-sonnet",
-				usage: emptyUsage,
-				stopReason: "toolUse",
-				timestamp: 1,
+describe("UiHelpers.renderInitialMessages — extension sendMessage(display:true)", () => {
+	/** A context whose session persists `sendCustomMessage` like AgentSession's non-streaming `nextTurn` path. */
+	async function createExtensionDisplayHarness(seedCount = 0) {
+		let actions: ExtensionActions | undefined;
+		const fakeRunner = {
+			initialize: (a: ExtensionActions) => {
+				actions = a;
 			},
-		]);
-		const { ctx, chatContainer } = makeRenderCtx(transcript);
-
-		await new UiHelpers(ctx).renderInitialMessages();
-
-		const rendered = Bun.stripANSI(chatContainer.render(120).join("\n"));
-		expect(rendered).toContain("GROWN_TAIL_SENTINEL");
-	});
-});
-
-describe("UiHelpers.renderInitialMessages — replay convergence (issue #7811)", () => {
-	/** getEntries mock whose returned array grows on every call, simulating a
-	 * source that persists a new session entry during every replay pass. */
-	function growingEntriesCtx(): RenderInitialMessagesTestContext {
-		const made = makeCtx();
-		let calls = 0;
-		const getEntries = vi.fn(() => {
-			calls++;
-			return Array.from({ length: calls }, () => ({ type: "message" }));
+			onError: () => {},
+			emit: async () => undefined,
+			getMessageRenderer: () => undefined,
+			getAssistantThinkingRenderers: () => undefined,
+			getAssistantTextRenderers: () => [],
+			getComposerShapes: () => [],
+		};
+		const sessionManager = SessionManager.inMemory();
+		for (let index = 0; index < seedCount; index++) {
+			sessionManager.appendCustomMessageEntry(
+				"display-probe",
+				[{ type: "text", text: `SEED_${index}_END` }],
+				true,
+				undefined,
+				"agent",
+			);
+		}
+		const messages: AgentMessage[] = [];
+		const ctx = createInteractiveModeContext({
+			sessionManager,
+			initialChatRendered: false,
+			setToolUIContext: vi.fn(),
+			session: {
+				messages,
+				extensionRunner: fakeRunner as unknown as ExtensionRunner,
+				buildTranscriptSessionContext: () => sessionManager.buildSessionContext(),
+				sendCustomMessage: async payload => {
+					const msg = normalizeCustomMessagePayload(payload);
+					sessionManager.appendCustomMessageEntry(msg.customType, msg.content, msg.display, undefined, "agent");
+					messages.push({ role: "custom", ...msg, attribution: "agent", timestamp: Date.now() });
+					return true;
+				},
+			},
 		});
-		(made.ctx.viewSession.sessionManager as unknown as { getEntries: unknown }).getEntries = getEntries;
-		(made.ctx.sessionManager as unknown as { getEntries: unknown }).getEntries = getEntries;
-		return made;
+		const helpers = new UiHelpers(ctx);
+		ctx.renderSessionContext = (context, options) => helpers.renderSessionContext(context, options);
+		ctx.renderSessionContextIncrementally = (context, options, renderChunk) =>
+			helpers.renderSessionContextIncrementally(context, options, renderChunk);
+		ctx.addMessageToChat = message => helpers.addMessageToChat(message);
+		ctx.rebuildChatFromMessages = () => {
+			ctx.shell.transcript.clear();
+			helpers.renderSessionContext(sessionManager.buildSessionContext());
+		};
+		await new ExtensionUiController(ctx).initHooksAndCustomTools();
+		return {
+			ctx,
+			helpers,
+			send: (marker: string) =>
+				actions!.sendMessage(
+					{
+						customType: "display-probe",
+						content: [{ type: "text", text: marker }],
+						display: true,
+						attribution: "agent",
+					},
+					{ deliverAs: "nextTurn" },
+				),
+			text: () => renderTranscript(ctx).join("\n"),
+		};
 	}
 
-	it("terminates when entries are persisted during every replay pass", async () => {
-		// Regression: the replay restart loop was unbounded. A source persisting
-		// one entry per pass made the entry-count check permanently false, so a
-		// large resumed session replayed from scratch forever at 100% CPU
-		// (issue #7811). The loop must give up after a bounded number of
-		// restarts and accept the transcript it just replayed.
-		await Settings.init({ inMemory: true });
-		const { ctx, transcriptSpy } = growingEntriesCtx();
+	/** Lets the `.then(applyCustomMessageDisplay)` chain queued by `actions.sendMessage` run. */
+	async function drainMicrotasks(): Promise<void> {
+		for (let i = 0; i < 10; i++) await Promise.resolve();
+	}
 
-		await new UiHelpers(ctx).renderInitialMessages();
-
-		// The initial pass plus four retries reaches the five-attempt cap.
-		expect(transcriptSpy).toHaveBeenCalledTimes(5);
-		expect(ctx.initialChatRendered).toBeTrue();
+	it.each([
+		{ name: "before", sendFirst: true },
+		{ name: "after", sendFirst: false },
+	])("renders a message sent $name the initial transcript render exactly once", async ({ sendFirst }) => {
+		const harness = await createExtensionDisplayHarness();
+		// Mirror main.ts: after `mode.init()` the host renders the initial transcript, preserving prior chat.
+		if (sendFirst) {
+			harness.send("DISPLAY_MARKER");
+			await drainMicrotasks();
+		}
+		await harness.helpers.renderInitialMessages({ preserveExistingChat: true });
+		if (!sendFirst) {
+			harness.send("DISPLAY_MARKER");
+			await drainMicrotasks();
+		}
+		expect(count(harness.text(), "DISPLAY_MARKER")).toBe(1);
 	});
 
-	it("still replays once more when a single entry lands mid-replay", async () => {
-		// The intended reconciliation must survive the cap: one entry persisted
-		// during the first pass triggers exactly one restart against the fresh
-		// context, then the stable entry count exits the loop.
-		await Settings.init({ inMemory: true });
-		const { ctx, transcriptSpy } = makeCtx();
-		const lengths = [0, 1, 1, 1, 1, 1, 1, 1];
-		let call = 0;
-		const getEntries = vi.fn(() => {
-			const length = lengths[Math.min(call, lengths.length - 1)]!;
-			call++;
-			return Array.from({ length }, () => ({ type: "message" }));
+	it.each([
+		{ name: "the initial", initial: true },
+		{ name: "a later", initial: false },
+	])("defers display rebuilds that arrive during $name incremental replay", async ({ initial }) => {
+		const harness = await createExtensionDisplayHarness(128);
+		if (!initial) await harness.helpers.renderInitialMessages({ clearTerminalHistory: true });
+
+		const replay = harness.helpers.renderInitialMessages({
+			preserveExistingChat: initial,
+			clearTerminalHistory: true,
 		});
-		(ctx.viewSession.sessionManager as unknown as { getEntries: unknown }).getEntries = getEntries;
-		(ctx.sessionManager as unknown as { getEntries: unknown }).getEntries = getEntries;
+		expect(harness.ctx.initialChatRendered).toBe(false);
+		harness.send("LATE_MESSAGE_END");
+		await replay;
 
-		await new UiHelpers(ctx).renderInitialMessages();
-
-		// Initial context build + exactly one reconciliation restart.
-		expect(transcriptSpy).toHaveBeenCalledTimes(2);
-		expect(ctx.initialChatRendered).toBeTrue();
-	});
-});
-describe("UiHelpers.renderInitialMessages — prompt history isolation", () => {
-	it("never calls editor.addToHistory when rendering past user messages", async () => {
-		await Settings.init({ inMemory: true });
-		const transcript = transcriptWith([
-			{ role: "user", content: "first user prompt", timestamp: 1 },
-			{
-				role: "assistant",
-				content: [{ type: "text", text: "reply 1" }],
-				api: "anthropic-messages",
-				provider: "anthropic",
-				model: "claude-sonnet",
-				usage: emptyUsage,
-				stopReason: "stop",
-				timestamp: 2,
-			},
-			{ role: "user", content: "second user prompt", timestamp: 3 },
-			{
-				role: "assistant",
-				content: [{ type: "text", text: "reply 2" }],
-				api: "anthropic-messages",
-				provider: "anthropic",
-				model: "claude-sonnet",
-				usage: emptyUsage,
-				stopReason: "stop",
-				timestamp: 4,
-			},
-		]);
-		const { ctx } = makeRenderCtx(transcript);
-
-		await new UiHelpers(ctx).renderInitialMessages();
-
-		expect(ctx.editor.addToHistory).not.toHaveBeenCalled();
+		const text = harness.text();
+		expect(count(text, "SEED_127_END")).toBe(1);
+		expect(count(text, "LATE_MESSAGE_END")).toBe(1);
+		expect(text.indexOf("SEED_127_END")).toBeLessThan(text.indexOf("LATE_MESSAGE_END"));
 	});
 });

@@ -1,4 +1,3 @@
-import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { AgentBusyError, type AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
@@ -61,14 +60,10 @@ import { MCPManager } from "../../mcp/manager";
 import { reconnectMcpManagerServer } from "../../mcp/oauth-reauth";
 import type { MCPServerConfig } from "../../mcp/types";
 import { loadAllExtensions } from "../../modes/components/extensions/state-manager";
-import { AgentRegistry } from "../../registry/agent-registry";
-import { registerPersistedSubagents } from "../../registry/persisted-agents";
-import type { AgentCostSnapshot } from "@oh-my-pi/pi-tui/overlays/agent-hub-projection";
-import { SessionObserverRegistry } from "@oh-my-pi/pi-tui/overlays/session-observer-registry";
-import { theme } from "@oh-my-pi/pi-tui/theme";
 import { normalizePlanTitle, type PlanApprovalDetails, resolveApprovedPlan } from "../../plan-mode/approved-plan";
 import { autosaveApprovedPlan } from "../../plan-mode/plan-autosave";
-import type { AgentSession, AgentSessionEvent } from "../../session/agent-session";
+import { type AgentSession, type AgentSessionEvent, cutsTurnOff } from "../../session/agent-session";
+import { INTERRUPTED_TURN_ERROR } from "../../session/exit-diagnostics";
 import { BlobStore, resolveImageDataSync } from "../../session/blob-store";
 import { isSilentAbort, SKILL_PROMPT_MESSAGE_TYPE, USER_INTERRUPT_LABEL } from "../../session/messages";
 import type { UsageStatistics } from "../../session/session-entries";
@@ -78,9 +73,10 @@ import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins
 import { buildAvailableSlashCommands, toAcpAvailableCommands } from "../../slash-commands/available-commands";
 import { DEFAULT_STT_MODEL_KEY, STT_MODELS } from "../../stt/models";
 import { refreshAgentDiscovery } from "../../task";
-import { sumSubagentTreeCost } from "../agent-hub-runtime";
-import { AUTO_THINKING, parseConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
+import { AUTO_THINKING, parseConfiguredThinkingLevel } from "../../thinking/levels";
 import {
+	cardContext,
+	cardQuestion,
 	choiceValue,
 	defaultFormData,
 	fieldQuestions,
@@ -90,10 +86,10 @@ import {
 	isArrayChoice,
 	OTHER_LABEL,
 	textValue,
-} from "@oh-my-pi/pi-tui/html-form/data";
-import { type ChoiceField, type HtmlForm, parseHtmlForm, spansText } from "@oh-my-pi/pi-tui/html-form/parse";
-import { resolvePlanFilePath } from "../../plan-mode/plan-files";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+} from "../../tools/html-form/data";
+import { type ChoiceField, type HtmlForm, parseHtmlForm, spansText } from "../../tools/html-form/parse";
+import { listPlanFiles, readPlanFile } from "../../plan-mode/plan-files";
+import { ToolError } from "../../tools/tool-errors";
 import {
 	DEFAULT_TTS_SPEED,
 	DEFAULT_TTS_VOICE,
@@ -103,7 +99,7 @@ import {
 	TTS_SPEED_MIN,
 	TTS_SPEED_OPTIONS,
 } from "../../tts/models";
-import { canonicalizeMessage } from "@oh-my-pi/pi-tui/chat/thinking-display";
+import { canonicalizeMessage } from "../../session/transcript/thinking-display";
 import { createAcpClientBridge } from "./acp-client-bridge";
 import {
 	extractAssistantMessageText,
@@ -111,10 +107,11 @@ import {
 	normalizeReplayToolArguments,
 } from "./acp-event-mapper";
 import { ACP_TERMINAL_AUTH_FLAG } from "./terminal-auth";
-
 import { cfgDisabledExtensions, cfgExtensions } from "../../extensibility/settings";
 import { cfgMcpStartupTimeoutMs } from "../../mcp/settings";
 import { cfgPlanEnabled } from "../../plan-mode/settings";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { extensionTheme } from "../../ui/extensions/render-output";
 
 const ACP_DEFAULT_MODE_ID = "default";
 const ACP_PLAN_MODE_ID = "plan";
@@ -683,7 +680,8 @@ function otherProperties(form: HtmlForm): Map<ChoiceField, string> {
  * multi-selects as an array, number inputs as numbers, other text as strings.
  * Radio and checkbox groups get an extra optional string for their free-text
  * "Other" answer ({@link otherProperties}). Preselected options and prefilled
- * text are the properties' defaults.
+ * text are the properties' defaults. Each `<booldeck>` card is an optional
+ * boolean without a default (left unanswered, a card is skipped).
  */
 function formElicitationSchema(form: HtmlForm): {
 	properties: Record<string, ElicitationPropertySchema>;
@@ -755,6 +753,15 @@ function formElicitationSchema(form: HtmlForm): {
 			...(field.value ? { default: field.value } : {}),
 		};
 	}
+	for (const card of form.cards) {
+		if (!card.name) continue;
+		const context = cardContext(card);
+		properties[card.name] = {
+			type: "boolean",
+			title: cardQuestion(card),
+			...(context ? { description: context } : {}),
+		};
+	}
 	return { properties, required };
 }
 
@@ -785,6 +792,10 @@ function formDataFromElicitation(form: HtmlForm, content: Record<string, Elicita
 			formValue = textValue(field, value === undefined || Array.isArray(value) ? "" : String(value));
 		}
 		if (formValue !== undefined) data[field.name] = formValue;
+	}
+	for (const card of form.cards) {
+		const value = card.name ? content[card.name] : undefined;
+		if (typeof value === "boolean") data[card.name] = value;
 	}
 	return data;
 }
@@ -994,10 +1005,8 @@ export function createAcpExtensionUiContext(
 			return typeof value === "string" ? value : undefined;
 		},
 		addAutocompleteProvider: () => {},
-		setEditorComponent: () => {},
-		getEditorComponent: () => undefined,
 		get theme() {
-			return theme;
+			return extensionTheme(currentTheme());
 		},
 		getAllThemes: async () => [],
 		getTheme: async () => undefined,
@@ -1019,10 +1028,6 @@ export class AcpAgent implements Agent {
 	#clientCapabilities: ClientCapabilities | undefined;
 	#cancelCleanupTimeoutMs = ACP_CANCEL_CLEANUP_TIMEOUT_MS;
 	#blobs = new BlobStore(getBlobsDir());
-	/** ACP has no Agent Hub, so tree costs read each subagent's live session directly. */
-	#subagentObservers = new SessionObserverRegistry();
-	#subagentSessionCosts = new WeakMap<object, AgentCostSnapshot>();
-	#subagentCostHydrations = new Map<string, Promise<void>>();
 
 	constructor(connection: AgentSideConnection, createSession: CreateAcpSession, initialSession?: AgentSession) {
 		this.#connection = connection;
@@ -1102,6 +1107,7 @@ export class AcpAgent implements Agent {
 	async newSession(params: NewSessionRequest): Promise<NewSessionResponse> {
 		this.#assertAbsoluteCwd(params.cwd);
 		const record = await this.#createNewSessionRecord(params.cwd, params.mcpServers);
+		await record.session.modelRegistry.awaitBackgroundRefresh();
 		const response: NewSessionResponse = {
 			sessionId: record.protocolSessionId,
 			configOptions: this.#buildConfigOptions(record.session),
@@ -1115,6 +1121,7 @@ export class AcpAgent implements Agent {
 		this.#assertAbsoluteCwd(params.cwd);
 		const record = await this.#loadManagedSession(params.sessionId, params.cwd, params.mcpServers);
 		await this.#replaySessionHistory(record);
+		await record.session.modelRegistry.awaitBackgroundRefresh();
 		const response: LoadSessionResponse = {
 			configOptions: this.#buildConfigOptions(record.session),
 			modes: this.#buildModeState(record.session),
@@ -1143,6 +1150,7 @@ export class AcpAgent implements Agent {
 	async resumeSession(params: ResumeSessionRequest): Promise<ResumeSessionResponse> {
 		this.#assertAbsoluteCwd(params.cwd);
 		const record = await this.#resumeManagedSession(params.sessionId, params.cwd, params.mcpServers ?? []);
+		await record.session.modelRegistry.awaitBackgroundRefresh();
 		const response: ResumeSessionResponse = {
 			configOptions: this.#buildConfigOptions(record.session),
 			modes: this.#buildModeState(record.session),
@@ -1154,6 +1162,7 @@ export class AcpAgent implements Agent {
 	async unstable_forkSession(params: ForkSessionRequest): Promise<ForkSessionResponse> {
 		this.#assertAbsoluteCwd(params.cwd);
 		const record = await this.#forkManagedSession(params);
+		await record.session.modelRegistry.awaitBackgroundRefresh();
 		const response: ForkSessionResponse = {
 			sessionId: record.protocolSessionId,
 			configOptions: this.#buildConfigOptions(record.session),
@@ -1408,7 +1417,7 @@ export class AcpAgent implements Agent {
 
 	async #runPromptOrCommand(record: ManagedSessionRecord, text: string, images: AgentImageContent[]): Promise<void> {
 		const promptTurn = record.promptTurn;
-		const skillResult = await this.#tryRunSkillCommand(record, text);
+		const skillResult = await this.#tryRunSkillCommand(record, text, images);
 		if (skillResult || promptTurn?.cancelRequested) {
 			return;
 		}
@@ -1513,7 +1522,11 @@ export class AcpAgent implements Agent {
 		}
 	}
 
-	async #tryRunSkillCommand(record: ManagedSessionRecord, text: string): Promise<boolean> {
+	async #tryRunSkillCommand(
+		record: ManagedSessionRecord,
+		text: string,
+		images: AgentImageContent[],
+	): Promise<boolean> {
 		if (!record.session.skillsSettings?.enableSkillCommands) {
 			return false;
 		}
@@ -1529,7 +1542,7 @@ export class AcpAgent implements Agent {
 		await record.session.promptCustomMessage(
 			{
 				customType: SKILL_PROMPT_MESSAGE_TYPE,
-				content: built.message,
+				content: images.length > 0 ? [{ type: "text", text: built.message }, ...images] : built.message,
 				display: true,
 				details: built.details,
 				attribution: "user",
@@ -1594,20 +1607,21 @@ export class AcpAgent implements Agent {
 	}
 
 	/**
-	 * Transition a still-running turn into cancellation: mark intent, drop the live-event
-	 * subscription, start the bounded `abort()` race, and resolve the ACP prompt response
-	 * with `stopReason: "cancelled"` so the client sees acceptance immediately. The
-	 * returned promise is the cleanup barrier — it resolves when `abort()` completes and
-	 * rejects when the timeout fires. Idempotent: a second call returns the same barrier.
+	 * Mark the turn canceled, stop event delivery and begin bounded abort cleanup.
+	 * The reason labels the aborted turn. Client cancels keep the user-interrupt label.
 	 */
-	#beginCancelCleanup(record: ManagedSessionRecord, promptTurn: PromptTurnState): Promise<void> {
+	#beginCancelCleanup(
+		record: ManagedSessionRecord,
+		promptTurn: PromptTurnState,
+		reason: string = USER_INTERRUPT_LABEL,
+	): Promise<void> {
 		if (promptTurn.cleanup) {
 			return promptTurn.cleanup;
 		}
 		promptTurn.cancelRequested = true;
 		promptTurn.abortController.abort();
 		promptTurn.unsubscribe?.();
-		const cleanup = this.#runCancelCleanup(record, promptTurn);
+		const cleanup = this.#runCancelCleanup(record, promptTurn, reason);
 		promptTurn.cleanup = cleanup;
 		this.#finishPrompt(record, {
 			stopReason: "cancelled",
@@ -1616,7 +1630,7 @@ export class AcpAgent implements Agent {
 		return cleanup;
 	}
 
-	async #runCancelCleanup(record: ManagedSessionRecord, promptTurn: PromptTurnState): Promise<void> {
+	async #runCancelCleanup(record: ManagedSessionRecord, promptTurn: PromptTurnState, reason: string): Promise<void> {
 		let timer: NodeJS.Timeout | undefined;
 		const timeout = new Promise<never>((_, reject) => {
 			timer = setTimeout(
@@ -1625,7 +1639,7 @@ export class AcpAgent implements Agent {
 			);
 		});
 		try {
-			await Promise.race([record.session.abort({ reason: USER_INTERRUPT_LABEL }), timeout]);
+			await Promise.race([record.session.abort({ reason }), timeout]);
 		} finally {
 			if (timer) clearTimeout(timer);
 			// Order matters: clear `cleanup` before evicting the slot so the slot-eviction
@@ -2512,6 +2526,7 @@ export class AcpAgent implements Agent {
 	}
 
 	async #setModelById(session: AgentSession, modelId: string): Promise<void> {
+		await session.modelRegistry.awaitBackgroundRefresh();
 		const model = session.getAvailableModels().find(candidate => this.#toModelId(candidate) === modelId);
 		if (!model) {
 			throw new Error(`Unknown ACP model: ${modelId}`);
@@ -2533,14 +2548,14 @@ export class AcpAgent implements Agent {
 
 	#getAvailableModes(session: AgentSession): Array<{ id: string; name: string; description: string }> {
 		const modes = [{ id: ACP_DEFAULT_MODE_ID, name: "Default", description: "Standard ACP headless mode" }];
-		if (cfgPlanEnabled.get(session.settings)) {
+		// Plan mode ends by `propose`, which a --no-tools session does not register.
+		if (cfgPlanEnabled.get(session.settings) && !session.restrictToolNames) {
 			modes.push({
 				id: ACP_PLAN_MODE_ID,
 				name: "Plan",
 				description: "Read-only planning mode that drafts a plan to a markdown file before any code changes",
 			});
 		}
-		void session;
 		return modes;
 	}
 
@@ -2592,6 +2607,13 @@ export class AcpAgent implements Agent {
 		if (!state?.enabled) {
 			throw new ToolError("Plan mode is not active.");
 		}
+		const planFileOptions = {
+			localProtocolOptions: {
+				getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
+				getSessionId: () => session.sessionManager.getSessionId(),
+			},
+			cwd: session.sessionManager.getCwd(),
+		};
 		const {
 			planFilePath,
 			planContent,
@@ -2599,8 +2621,8 @@ export class AcpAgent implements Agent {
 		} = await resolveApprovedPlan({
 			suppliedTitle: title,
 			statePlanFilePath: state.planFilePath,
-			readPlan: url => this.#readAcpPlanFile(session, url),
-			listPlanFiles: () => this.#listAcpLocalPlanFiles(session),
+			readPlan: url => readPlanFile(url, planFileOptions),
+			listPlanFiles: () => listPlanFiles(planFileOptions),
 		});
 		const approved = await this.#requestAcpPlanApprovalChoice(record.protocolSessionId, resolvedTitle, planContent);
 		const details: PlanApprovalDetails = {
@@ -2670,48 +2692,6 @@ export class AcpAgent implements Agent {
 			],
 			details,
 		};
-	}
-
-	#resolveAcpPlanFilePath(session: AgentSession, planFilePath: string): string {
-		return resolvePlanFilePath(planFilePath, {
-			localProtocolOptions: {
-				getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
-				getSessionId: () => session.sessionManager.getSessionId(),
-			},
-			cwd: session.sessionManager.getCwd(),
-		});
-	}
-
-	async #readAcpPlanFile(session: AgentSession, planFilePath: string): Promise<string | null> {
-		const resolvedPath = this.#resolveAcpPlanFilePath(session, planFilePath);
-		try {
-			return await Bun.file(resolvedPath).text();
-		} catch (error) {
-			if (isEnoent(error)) {
-				return null;
-			}
-			throw error;
-		}
-	}
-
-	/** `local://` URLs of plan files in the session-local root, newest first —
-	 *  the `resolveApprovedPlan` fallback for a dropped `extra.title`. */
-	async #listAcpLocalPlanFiles(session: AgentSession): Promise<string[]> {
-		const localRoot = this.#resolveAcpPlanFilePath(session, "local://");
-		try {
-			const entries = await fs.readdir(localRoot, { withFileTypes: true });
-			const plans = await Promise.all(
-				entries
-					.filter(entry => entry.isFile() && /plan\.md$/i.test(entry.name))
-					.map(async entry => {
-						const stat = await fs.stat(path.join(localRoot, entry.name)).catch(() => null);
-						return { url: `local://${entry.name}`, mtime: stat?.mtimeMs ?? 0 };
-					}),
-			);
-			return plans.sort((a, b) => b.mtime - a.mtime).map(plan => plan.url);
-		} catch {
-			return [];
-		}
 	}
 
 	/**
@@ -2912,34 +2892,11 @@ export class AcpAgent implements Agent {
 	 * cost adds background children; the task-result sum stays its floor.
 	 */
 	async #sessionTreeCost(record: ManagedSessionRecord): Promise<number> {
-		const sessionManager = record.session.sessionManager;
-		const rootSessionFile = sessionManager.getSessionFile() ?? undefined;
-		await this.#hydratePersistedSubagentCosts(rootSessionFile, sessionManager.isSessionOnDisk());
-		const usage = sessionManager.getUsageStatistics();
-		const treeCost = sumSubagentTreeCost({
-			refs: AgentRegistry.global().list(),
-			observers: this.#subagentObservers,
-			rootSessionFile,
-			sessionCosts: this.#subagentSessionCosts,
-		});
+		// Persisted subagents first, so background spend from before a restart counts after `session/load`.
+		await record.session.hydratePersistedSubagents();
+		const usage = record.session.sessionManager.getUsageStatistics();
+		const treeCost = record.session.getSubagentTreeSpend().cost;
 		return Math.max(0, usage.cost - usage.subagentCost) + Math.max(treeCost, usage.subagentCost);
-	}
-
-	/**
-	 * Register a loaded session's persisted subagent transcripts (with usage
-	 * history) once per root, as the TUI does, so background spend from before a
-	 * restart still counts after `session/load`.
-	 */
-	#hydratePersistedSubagentCosts(rootSessionFile: string | undefined, onDisk: boolean): Promise<void> {
-		if (!rootSessionFile || !onDisk) return Promise.resolve();
-		let hydration = this.#subagentCostHydrations.get(rootSessionFile);
-		if (!hydration) {
-			hydration = registerPersistedSubagents(AgentRegistry.global(), rootSessionFile).catch(error => {
-				logger.warn("Persisted subagent cost hydration failed", { rootSessionFile, error: String(error) });
-			});
-			this.#subagentCostHydrations.set(rootSessionFile, hydration);
-		}
-		return hydration;
 	}
 
 	#cloneUsageStatistics(usage: UsageStatistics): UsageStatistics {
@@ -2955,6 +2912,8 @@ export class AcpAgent implements Agent {
 			premiumRequests: usage.premiumRequests,
 			cost: usage.cost,
 			subagentCost: usage.subagentCost,
+			aiuNano: usage.aiuNano,
+			aiuUnknownCalls: usage.aiuUnknownCalls,
 		};
 	}
 
@@ -3527,12 +3486,12 @@ export class AcpAgent implements Agent {
 		await this.#disposeSessionRecord(record);
 	}
 
-	async #cancelPromptForClose(record: ManagedSessionRecord): Promise<void> {
+	async #cancelPromptForClose(record: ManagedSessionRecord, reason: string = USER_INTERRUPT_LABEL): Promise<void> {
 		const promptTurn = record.promptTurn;
 		if (!isPromptTurnInFlight(promptTurn)) {
 			return;
 		}
-		const cleanup = promptTurn.cleanup ?? this.#beginCancelCleanup(record, promptTurn);
+		const cleanup = promptTurn.cleanup ?? this.#beginCancelCleanup(record, promptTurn, reason);
 		try {
 			await cleanup;
 		} catch (error) {
@@ -3577,11 +3536,12 @@ export class AcpAgent implements Agent {
 		this.#disposePromise = (async () => {
 			const records = Array.from(this.#sessions.entries());
 			this.#sessions.clear();
+			const abortReason = cutsTurnOff(reason) ? INTERRUPTED_TURN_ERROR : USER_INTERRUPT_LABEL;
 			await Promise.all(
 				records.map(async ([sessionId, record]) => {
 					try {
 						record.closedError ??= RequestError.resourceNotFound(sessionId);
-						await this.#cancelPromptForClose(record);
+						await this.#cancelPromptForClose(record, abortReason);
 						await this.#disposeSessionRecord(record, reason);
 					} catch (error) {
 						logger.warn("Failed to clean up ACP session", { acpSessionId: sessionId, error });

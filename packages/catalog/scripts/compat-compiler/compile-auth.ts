@@ -45,6 +45,7 @@ const CREDENTIAL_FIELDS = {
 	"project-id": "projectId",
 	"api-endpoint": "apiEndpoint",
 	"enterprise-url": "enterpriseUrl",
+	scope: "scope",
 } as const;
 const DEFAULT_SKEW_MS = 5 * 60 * 1000;
 
@@ -54,9 +55,27 @@ function children(node: KdlNodeView, properties: readonly string[]): KdlNodeView
 	return node.children;
 }
 
+/** A block's children, rejecting a repeated child name when it is reached. */
+function* uniqueChildren(node: KdlNodeView): Generator<KdlNodeView> {
+	const seen = new Set<string>();
+	for (const child of children(node, [])) {
+		if (seen.has(child.name)) malformed(child);
+		seen.add(child.name);
+		yield child;
+	}
+}
+
 function leaf(node: KdlNodeView, properties: readonly string[]): void {
 	validateProps(node, properties);
 	if (node.children) malformed(node);
+}
+
+/** A leaf's positional strings: at least one, none empty. */
+function stringList(node: KdlNodeView, properties: readonly string[] = []): string[] {
+	leaf(node, properties);
+	const values = positionalStrings(node);
+	if (values.length === 0 || values.some(v => !v)) malformed(node);
+	return values;
 }
 
 function singleString(node: KdlNodeView): string {
@@ -112,10 +131,7 @@ function authValue(node: KdlNodeView, extraProps: readonly string[] = []): Compi
 	}
 	for (const child of node.children ?? []) {
 		if (child.name !== "env") unexpected(child, node.name);
-		leaf(child, []);
-		const vars = positionalStrings(child);
-		if (vars.length === 0 || vars.some(v => !v)) malformed(child);
-		env.push(...vars);
+		env.push(...stringList(child));
 	}
 	if (env.length > 0) result.env = env;
 	return result;
@@ -129,6 +145,19 @@ function stringMap(node: KdlNodeView): Record<string, string> {
 		const values = positionalStrings(child);
 		if (values.length !== 1) malformed(child);
 		map[child.name] = values[0];
+	}
+	return map;
+}
+
+/** `params { key "value"; n 42 }`: strings are templated at request time, numbers sent as numbers. */
+function paramMap(node: KdlNodeView): Record<string, string | number> {
+	const map: Record<string, string | number> = {};
+	for (const child of children(node, [])) {
+		leaf(child, []);
+		if (child.name in map || child.args.length !== 1) malformed(child);
+		const value = child.args[0];
+		if (typeof value !== "string" && typeof value !== "number") malformed(child);
+		map[child.name] = value;
 	}
 	return map;
 }
@@ -167,7 +196,7 @@ function request(node: KdlNodeView, defaults?: Partial<CompiledOAuthRequest>): C
 	for (const child of node.children ?? []) {
 		switch (child.name) {
 			case "params":
-				result.params = stringMap(child);
+				result.params = paramMap(child);
 				break;
 			case "headers":
 				result.headers = stringMap(child);
@@ -240,10 +269,7 @@ function credentialMap(node: KdlNodeView | undefined, base?: CompiledCredentialM
 				expires: { mode: "seconds", path: "expires_in", skewMs: DEFAULT_SKEW_MS },
 			};
 	if (!node) return map;
-	const seen = new Set<string>();
-	for (const child of children(node, [])) {
-		if (seen.has(child.name)) malformed(child);
-		seen.add(child.name);
+	for (const child of uniqueChildren(node)) {
 		switch (child.name) {
 			case "access":
 				map.access = credentialField(child);
@@ -253,6 +279,10 @@ function credentialMap(node: KdlNodeView | undefined, base?: CompiledCredentialM
 				break;
 			case "expires":
 				map.expires = expiry(child);
+				break;
+			case "refresh-expires-in":
+				leaf(child, []);
+				map.refreshExpiresIn = singleString(child);
 				break;
 			default: {
 				const key = CREDENTIAL_FIELDS[child.name as keyof typeof CREDENTIAL_FIELDS];
@@ -362,10 +392,7 @@ function validation(node: KdlNodeView): CompiledAuthValidation {
 
 function apiKeyLogin(node: KdlNodeView): CompiledApiKeyLogin {
 	const login: Partial<CompiledApiKeyLogin> = { kind: "api-key" };
-	const seen = new Set<string>();
-	for (const child of children(node, [])) {
-		if (seen.has(child.name)) malformed(child);
-		seen.add(child.name);
+	for (const child of uniqueChildren(node)) {
 		switch (child.name) {
 			case "auth-url":
 				leaf(child, []);
@@ -407,6 +434,7 @@ function apiKeyLogin(node: KdlNodeView): CompiledApiKeyLogin {
 function callback(node: KdlNodeView): CompiledCallback {
 	validateProps(node, [
 		"port",
+		"port-env",
 		"path",
 		"hostname",
 		"redirect-uri",
@@ -426,6 +454,11 @@ function callback(node: KdlNodeView): CompiledCallback {
 		manualOnly: propBool(node, "manual-only") ?? false,
 		nativeScheme: propBool(node, "native-scheme") ?? false,
 	};
+	const portEnv = propString(node, "port-env");
+	if (portEnv !== undefined) {
+		if (!portEnv) malformed(node);
+		result.portEnv = portEnv;
+	}
 	const redirectUri = propString(node, "redirect-uri");
 	const redirectUriEnv = propString(node, "redirect-uri-env");
 	if (redirectUri !== undefined || redirectUriEnv !== undefined) {
@@ -442,6 +475,46 @@ function callback(node: KdlNodeView): CompiledCallback {
 	return result;
 }
 
+/** Fields both grant logins (oauth-code, device-code) read from the same children. */
+type GrantLoginFields = Pick<
+	CompiledOAuthCodeLogin,
+	"clientId" | "baseUrl" | "scopes" | "scopeSeparator" | "instructions" | "token" | "userinfo" | "afterExchange"
+>;
+
+/** Applies a child both grant logins accept to `login`; false when `child` is specific to one flow. */
+function grantLoginChild(login: Partial<GrantLoginFields>, child: KdlNodeView): boolean {
+	switch (child.name) {
+		case "client-id":
+			login.clientId = authValue(child);
+			return true;
+		case "base-url":
+			login.baseUrl = authValue(child);
+			return true;
+		case "scopes": {
+			const parsed = scopes(child);
+			login.scopes = parsed.scopes;
+			login.scopeSeparator = parsed.separator;
+			return true;
+		}
+		case "instructions":
+			leaf(child, []);
+			login.instructions = singleString(child);
+			return true;
+		case "token":
+			login.token = request(child);
+			return true;
+		case "userinfo":
+			login.userinfo = userinfo(child);
+			return true;
+		case "after-exchange":
+			leaf(child, ["hook"]);
+			login.afterExchange = hookName(child, "hook");
+			return true;
+		default:
+			return false;
+	}
+}
+
 function oauthCodeLogin(node: KdlNodeView): CompiledOAuthCodeLogin {
 	const login: Partial<CompiledOAuthCodeLogin> = {
 		kind: "oauth-code",
@@ -452,20 +525,12 @@ function oauthCodeLogin(node: KdlNodeView): CompiledOAuthCodeLogin {
 		standardAuthorizeParams: true,
 		authorizeParams: {},
 	};
-	const seen = new Set<string>();
 	let credentialNode: KdlNodeView | undefined;
-	for (const child of children(node, [])) {
-		if (seen.has(child.name)) malformed(child);
-		seen.add(child.name);
+	for (const child of uniqueChildren(node)) {
+		if (grantLoginChild(login, child)) continue;
 		switch (child.name) {
-			case "client-id":
-				login.clientId = authValue(child);
-				break;
 			case "client-secret":
 				login.clientSecret = authValue(child);
-				break;
-			case "base-url":
-				login.baseUrl = authValue(child);
 				break;
 			case "auth-url":
 				login.authUrl = authValue(child);
@@ -473,12 +538,6 @@ function oauthCodeLogin(node: KdlNodeView): CompiledOAuthCodeLogin {
 			case "authorize-url":
 				login.authorizeUrl = authValue(child);
 				break;
-			case "scopes": {
-				const parsed = scopes(child);
-				login.scopes = parsed.scopes;
-				login.scopeSeparator = parsed.separator;
-				break;
-			}
 			case "pkce":
 				login.pkce = singleBool(child);
 				break;
@@ -494,25 +553,11 @@ function oauthCodeLogin(node: KdlNodeView): CompiledOAuthCodeLogin {
 				login.standardAuthorizeParams = propBool(child, "standard") ?? true;
 				login.authorizeParams = stringMap({ ...child, props: [] });
 				break;
-			case "instructions":
-				leaf(child, []);
-				login.instructions = singleString(child);
-				break;
 			case "callback":
 				login.callback = callback(child);
 				break;
-			case "token":
-				login.token = request(child);
-				break;
 			case "credential":
 				credentialNode = child;
-				break;
-			case "userinfo":
-				login.userinfo = userinfo(child);
-				break;
-			case "after-exchange":
-				leaf(child, ["hook"]);
-				login.afterExchange = hookName(child, "hook");
 				break;
 			case "paste-key":
 				leaf(child, ["prefix", "validate-url"]);
@@ -535,24 +580,10 @@ function oauthCodeLogin(node: KdlNodeView): CompiledOAuthCodeLogin {
 
 function deviceCodeLogin(node: KdlNodeView): CompiledDeviceCodeLogin {
 	const login: Partial<CompiledDeviceCodeLogin> = { kind: "device-code", scopes: [], scopeSeparator: " " };
-	const seen = new Set<string>();
 	let credentialNode: KdlNodeView | undefined;
-	for (const child of children(node, [])) {
-		if (seen.has(child.name)) malformed(child);
-		seen.add(child.name);
+	for (const child of uniqueChildren(node)) {
+		if (grantLoginChild(login, child)) continue;
 		switch (child.name) {
-			case "client-id":
-				login.clientId = authValue(child);
-				break;
-			case "base-url":
-				login.baseUrl = authValue(child);
-				break;
-			case "scopes": {
-				const parsed = scopes(child);
-				login.scopes = parsed.scopes;
-				login.scopeSeparator = parsed.separator;
-				break;
-			}
 			case "headers-hook":
 				leaf(child, []);
 				login.headersHook = singleString(child);
@@ -560,9 +591,6 @@ function deviceCodeLogin(node: KdlNodeView): CompiledDeviceCodeLogin {
 				break;
 			case "device":
 				login.device = request(child);
-				break;
-			case "token":
-				login.token = request(child);
 				break;
 			case "response": {
 				leaf(child, [
@@ -588,19 +616,8 @@ function deviceCodeLogin(node: KdlNodeView): CompiledDeviceCodeLogin {
 				login.response = response;
 				break;
 			}
-			case "instructions":
-				leaf(child, []);
-				login.instructions = singleString(child);
-				break;
 			case "credential":
 				credentialNode = child;
-				break;
-			case "userinfo":
-				login.userinfo = userinfo(child);
-				break;
-			case "after-exchange":
-				leaf(child, ["hook"]);
-				login.afterExchange = hookName(child, "hook");
 				break;
 			default:
 				unexpected(child, "login device-code");
@@ -649,25 +666,41 @@ function refreshNode(node: KdlNodeView, login: CompiledLogin | undefined): Compi
 	}
 	if (node.args.length > 0) malformed(node);
 	if (propString(node, "hook") !== undefined) {
-		leaf(node, ["hook"]);
-		return { kind: "hook", hook: hookName(node, "hook") };
+		const refresh: Extract<CompiledRefresh, { kind: "hook" }> = { kind: "hook", hook: hookName(node, "hook") };
+		if (!node.children) {
+			leaf(node, ["hook"]);
+			return refresh;
+		}
+		for (const child of children(node, ["hook"])) {
+			if (child.name !== "window-ms" || refresh.windowMs !== undefined) unexpected(child, "refresh");
+			refresh.windowMs = singleInt(child);
+		}
+		return refresh;
 	}
 	const grant = login && (login.kind === "oauth-code" || login.kind === "device-code") ? login : undefined;
 	const refresh: Partial<Extract<CompiledRefresh, { kind: "request" }>> = { kind: "request", require: [] };
-	const seen = new Set<string>();
 	let credentialNode: KdlNodeView | undefined;
-	for (const child of children(node, [])) {
-		if (seen.has(child.name)) malformed(child);
-		seen.add(child.name);
+	for (const child of uniqueChildren(node)) {
 		switch (child.name) {
 			case "token":
 				refresh.token = request(child, grant?.token);
 				break;
 			case "require":
-				leaf(child, []);
-				refresh.require = positionalStrings(child);
-				if (refresh.require.length === 0 || refresh.require.some(v => !v)) malformed(child);
+				refresh.require = stringList(child);
 				break;
+			case "scopes":
+				refresh.scopes = stringList(child);
+				break;
+			case "window-ms":
+				refresh.windowMs = singleInt(child);
+				break;
+			case "dead-grant": {
+				const codes = stringList(child, ["except-description"]);
+				const exceptDescription = propString(child, "except-description");
+				if (exceptDescription === "") malformed(child);
+				refresh.deadGrant = exceptDescription === undefined ? { codes } : { codes, exceptDescription };
+				break;
+			}
 			case "credential":
 				credentialNode = child;
 				break;
@@ -704,11 +737,8 @@ function provider(node: KdlNodeView): CompiledAuthProvider {
 	validateProps(node, []);
 	const id = singleString(node);
 	const result: Partial<CompiledAuthProvider> = { id, apiKeyFormat: "bearer" };
-	const seen = new Set<string>();
 	let refreshChild: KdlNodeView | undefined;
-	for (const child of children(node, [])) {
-		if (seen.has(child.name)) malformed(child);
-		seen.add(child.name);
+	for (const child of uniqueChildren(node)) {
 		switch (child.name) {
 			case "name":
 				leaf(child, []);
@@ -720,10 +750,7 @@ function provider(node: KdlNodeView): CompiledAuthProvider {
 					if (child.args.length > 0) malformed(child);
 					result.env = { hook: hookName(child, "hook") };
 				} else {
-					leaf(child, []);
-					const vars = positionalStrings(child);
-					if (vars.length === 0 || vars.some(v => !v)) malformed(child);
-					result.env = { vars };
+					result.env = { vars: stringList(child) };
 				}
 				break;
 			case "allows-missing-api-key":
@@ -735,20 +762,12 @@ function provider(node: KdlNodeView): CompiledAuthProvider {
 			case "login-subscription":
 				result.loginSubscription = singleBool(child);
 				break;
-			case "oauth-token-env": {
-				leaf(child, []);
-				const vars = positionalStrings(child);
-				if (vars.length === 0 || vars.some(v => !v)) malformed(child);
-				result.oauthTokenEnv = vars;
+			case "oauth-token-env":
+				result.oauthTokenEnv = stringList(child);
 				break;
-			}
-			case "native-auth-api": {
-				leaf(child, []);
-				const apis = positionalStrings(child);
-				if (apis.length === 0 || apis.some(api => !api)) malformed(child);
-				result.nativeAuthApis = apis;
+			case "native-auth-api":
+				result.nativeAuthApis = stringList(child);
 				break;
-			}
 			case "available":
 				result.available = singleBool(child);
 				break;
@@ -765,6 +784,45 @@ function provider(node: KdlNodeView): CompiledAuthProvider {
 				result.loginWarning = singleString(child);
 				if (!result.loginWarning.trim()) malformed(child);
 				break;
+			case "login-group": {
+				leaf(child, ["order"]);
+				const [title, label, ...extra] = positionalStrings(child);
+				const order = propInt(child, "order");
+				if (!title?.trim() || !label?.trim() || extra.length || order === undefined || order < 1) malformed(child);
+				result.loginGroup = { title, label, order };
+				break;
+			}
+			case "connected-name":
+				leaf(child, []);
+				result.connectedName = singleString(child);
+				if (!result.connectedName.trim()) malformed(child);
+				break;
+			case "active-notice":
+				leaf(child, []);
+				result.activeNotice = singleString(child);
+				if (!result.activeNotice.trim()) malformed(child);
+				break;
+			case "login-notice":
+				leaf(child, []);
+				result.loginNotice = singleString(child);
+				if (!result.loginNotice.trim()) malformed(child);
+				break;
+			case "manage-url": {
+				leaf(child, ["label"]);
+				result.manageUrl = singleString(child);
+				if (!URL.canParse(result.manageUrl)) malformed(child);
+				const label = propString(child, "label");
+				if (label !== undefined) {
+					if (!label.trim()) malformed(child);
+					result.manageLabel = label;
+				}
+				break;
+			}
+			case "required-scope":
+				leaf(child, []);
+				result.requiredScope = singleString(child);
+				if (!result.requiredScope.trim() || /\s/.test(result.requiredScope)) malformed(child);
+				break;
 			case "store-as":
 				leaf(child, []);
 				result.storeAs = singleString(child);
@@ -775,6 +833,16 @@ function provider(node: KdlNodeView): CompiledAuthProvider {
 			case "paste-code":
 				result.pasteCode = singleBool(child);
 				break;
+			case "device-bound":
+				result.deviceBound = singleBool(child);
+				break;
+			case "sign-out": {
+				leaf(child, ["hook", "label"]);
+				const label = propString(child, "label");
+				if (label !== undefined && !label.trim()) malformed(child);
+				result.signOut = { hook: hookName(child, "hook"), ...(label === undefined ? {} : { label }) };
+				break;
+			}
 			case "api-key-format": {
 				leaf(child, []);
 				const format = singleString(child);

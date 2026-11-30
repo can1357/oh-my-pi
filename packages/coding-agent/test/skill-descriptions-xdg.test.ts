@@ -6,6 +6,7 @@ import * as path from "node:path";
 import * as agentCore from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { __resetProfileSnapshotForTests, getAgentDir, Snowflake, setAgentDir } from "@oh-my-pi/pi-utils";
+import { cfgOffline } from "../src/config/auxiliary-model-policy";
 import { ModelRegistry } from "../src/config/model-registry";
 import { resolveRoleChain, resolveRoleSelection } from "../src/config/model-resolver";
 import { cfgDisabledProviders } from "../src/config/model-settings";
@@ -63,47 +64,23 @@ describe.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
 			await fs.promises.rm(tempRoot, { recursive: true, force: true });
 		});
 
-		it("adopts a legacy database, including uncheckpointed WAL rows, when XDG relocates it", () => {
-			// An older omp still holds the legacy db open: its latest row lives only in the WAL.
-			using legacy = SkillDescriptionStore.open(path.join(agentDir, "skill-descriptions.db"));
-			legacy.put("k", "compressed description");
-
-			process.env.XDG_DATA_HOME = xdgData;
-			setAgentDir(agentDir);
-			using store = SkillDescriptionStore.open();
-
-			expect(store.path).toBe(path.join(xdgData, "omp", "skill-descriptions.db"));
-			expect(store.get("k")).toBe("compressed description");
-		});
-
-		it("still adopts the legacy database on filesystems without hard links", () => {
-			using legacy = SkillDescriptionStore.open(path.join(agentDir, "skill-descriptions.db"));
-			legacy.put("k", "compressed description");
-			const link = spyOn(fs, "linkSync").mockImplementation(() => {
-				throw Object.assign(new Error("operation not permitted"), { code: "EPERM" });
-			});
-
-			process.env.XDG_DATA_HOME = xdgData;
-			setAgentDir(agentDir);
-			using store = SkillDescriptionStore.open();
-
-			expect(link).toHaveBeenCalled();
-			expect(store.get("k")).toBe("compressed description");
-		});
-
-		it("keeps an existing XDG database instead of overwriting it with the legacy one", () => {
+		it.each(["wal", "no hard links", "existing XDG cache"])("selects the XDG cache (%s)", mode => {
 			using legacy = SkillDescriptionStore.open(path.join(agentDir, "skill-descriptions.db"));
 			legacy.put("k", "legacy");
-			const xdgDb = new Database(path.join(xdgData, "omp", "skill-descriptions.db"), { create: true });
-			xdgDb.run("CREATE TABLE skill_descriptions (key TEXT PRIMARY KEY, description TEXT NOT NULL)");
-			xdgDb.run("INSERT INTO skill_descriptions VALUES ('k', 'current')");
-			xdgDb.close();
-
+			const dbPath = path.join(xdgData, "omp", "skill-descriptions.db");
+			if (mode === "no hard links") {
+				spyOn(fs, "linkSync").mockImplementation(() => {
+					throw Object.assign(new Error("operation not permitted"), { code: "EPERM" });
+				});
+			} else if (mode === "existing XDG cache") {
+				using current = SkillDescriptionStore.open(dbPath);
+				current.put("k", "current");
+			}
 			process.env.XDG_DATA_HOME = xdgData;
 			setAgentDir(agentDir);
 			using store = SkillDescriptionStore.open();
-
-			expect(store.get("k")).toBe("current");
+			expect(store.path).toBe(dbPath);
+			expect(store.get("k")).toBe(mode === "existing XDG cache" ? "current" : "legacy");
 		});
 	},
 );
@@ -165,135 +142,84 @@ describe("skill description failure caching and shutdown", () => {
 		return compressor;
 	}
 
-	it.each([
-		["more than 160 characters", "x".repeat(161)],
-		["multiple lines", "Use for migrations.\nCheck rollout safety."],
-	])("does not ask the same model again after an answer with %s", async (_reason, answer) => {
-		using store = SkillDescriptionStore.open(path.join(tempDir, "cache.db"));
-		const entry = skill();
-		const preview = previewSkillDescription(entry.description);
-		const first = new SkillDescriptionCatalog({ store, compress: fast(async () => answer) });
-		first.render([entry]);
-		await first.waitForPending();
+	const openStore = () => SkillDescriptionStore.open(path.join(tempDir, "cache.db"));
 
+	async function renderSettled(catalog: SkillDescriptionCatalog, entries: Skill[]) {
+		const rendered = catalog.render(entries);
+		await catalog.waitForPending();
+		return rendered;
+	}
+
+	it.each([
+		["too long", () => fast(async () => "x".repeat(161)), undefined],
+		["multiple lines", () => fast(async () => "Bad\nanswer"), undefined],
+		["length stop", () => modelCompressor("length"), undefined],
+		["new model", () => fast(async () => "Bad\nanswer"), "model"],
+		["edited skill", () => fast(async () => "Bad\nanswer"), "skill"],
+	] as const)("caches unusable answers by skill and model (%s)", async (_label, invalid, changed) => {
+		using store = openStore();
+		const entry = skill();
+		const compressor = invalid();
+		await renderSettled(new SkillDescriptionCatalog({ store, compress: compressor }), [entry]);
 		const retry = vi.fn(async () => compressed);
-		const second = new SkillDescriptionCatalog({ store, compress: fast(retry) });
-		expect(second.render([entry])[0].description).toBe(preview);
-		await second.waitForPending();
-		expect(retry).toHaveBeenCalledTimes(0);
+		const next =
+			changed === "skill" ? { ...entry, description: `${entry.description} Also inspect indexes.` } : entry;
+		const nextCompressor = {
+			modelKey: changed === "model" ? () => "test/new" : compressor.modelKey,
+			compress: retry,
+		};
+		const catalog = new SkillDescriptionCatalog({ store, compress: nextCompressor });
+		expect((await renderSettled(catalog, [next]))[0].description).toBe(previewSkillDescription(next.description));
+		expect(retry).toHaveBeenCalledTimes(changed ? 1 : 0);
+		expect(new SkillDescriptionCatalog({ store }).render([next])[0].description).toBe(
+			changed ? compressed : previewSkillDescription(next.description),
+		);
 	});
 
-	it("stores an answer past the prompt's 12-word target when it fits the character budget", async () => {
-		using store = SkillDescriptionStore.open(path.join(tempDir, "cache.db"));
+	it("stores answers over the word target that fit the character budget", async () => {
+		using store = openStore();
 		const entry = skill();
 		const answer =
 			"Use for planning, reviewing, or rolling back multi-service data migrations; not for schema-only changes.";
-		const catalog = new SkillDescriptionCatalog({ store, compress: fast(async () => answer) });
-		catalog.render([entry]);
-		await catalog.waitForPending();
+		await renderSettled(new SkillDescriptionCatalog({ store, compress: fast(async () => answer) }), [entry]);
 		expect(new SkillDescriptionCatalog({ store }).render([entry])[0].description).toBe(answer);
 	});
 
-	it("uses descriptions that already fit the preview budget verbatim without scheduling compression", async () => {
-		using store = SkillDescriptionStore.open(path.join(tempDir, "cache.db"));
-		const entry = {
-			...skill(),
-			description: "Review pull-request diffs for style and correctness; not running existing tests.",
-		};
-		const compress = vi.fn(async () => "Model-compressed rewrite.");
-		const catalog = new SkillDescriptionCatalog({ store, compress: fast(compress) });
-		expect(catalog.render([entry])[0].description).toBe(entry.description);
-		await catalog.waitForPending();
+	it("does not schedule compression for a description already within budget", async () => {
+		using store = openStore();
+		const entry = { ...skill(), description: "Use for reviewing pull-request diffs." };
+		const compress = vi.fn(async () => compressed);
+		const [rendered] = await renderSettled(new SkillDescriptionCatalog({ store, compress: fast(compress) }), [entry]);
+		expect(rendered.description).toBe(entry.description);
 		expect(compress).not.toHaveBeenCalled();
 		expect(storedDescriptions(store.path)).toEqual([]);
 	});
 
-	it("asks a newly selected model after the previous model's answer was unusable", async () => {
-		using store = SkillDescriptionStore.open(path.join(tempDir, "cache.db"));
-		const entry = skill();
-		const first = new SkillDescriptionCatalog({ store, compress: fast(async () => "Bad\nanswer", "test/old") });
-		first.render([entry]);
-		await first.waitForPending();
-
-		const retry = vi.fn(async () => compressed);
-		const second = new SkillDescriptionCatalog({ store, compress: fast(retry, "test/new") });
-		second.render([entry]);
-		await second.waitForPending();
-		expect(retry).toHaveBeenCalledTimes(1);
-		expect(new SkillDescriptionCatalog({ store }).render([entry])[0].description).toBe(compressed);
-	});
-
-	it("does not ask the same model again after a length stop, even when the partial text would pass validation", async () => {
-		using store = SkillDescriptionStore.open(path.join(tempDir, "cache.db"));
-		const entry = skill();
-		const preview = previewSkillDescription(entry.description);
-		const compressor = modelCompressor("length");
-		const first = new SkillDescriptionCatalog({ store, compress: compressor });
-		first.render([entry]);
-		await first.waitForPending();
-
-		expect(compressor.compress).toHaveBeenCalledTimes(1);
-		const second = new SkillDescriptionCatalog({ store, compress: compressor });
-		expect(second.render([entry])[0].description).toBe(preview);
-		await second.waitForPending();
-		expect(compressor.compress).toHaveBeenCalledTimes(1);
-	});
-
-	it("retries a thrown transport failure next session instead of storing a fallback", async () => {
-		using store = SkillDescriptionStore.open(path.join(tempDir, "cache.db"));
-		const entry = skill();
-		const first = new SkillDescriptionCatalog({
-			store,
-			compress: fast(async () => {
-				throw new Error("connection reset");
-			}),
-		});
-		first.render([entry]);
-		await first.waitForPending();
-		expect(storedDescriptions(store.path)).toEqual([]);
-
-		const retry = vi.fn(async () => compressed);
-		const second = new SkillDescriptionCatalog({ store, compress: fast(retry) });
-		second.render([entry]);
-		await second.waitForPending();
-		expect(retry).toHaveBeenCalledTimes(1);
-		expect(storedDescriptions(store.path)).toEqual([compressed]);
-	});
-
-	it.each(["error", "aborted"] as const)("leaves a model %s stop uncached and retries next session", async reason => {
-		using store = SkillDescriptionStore.open(path.join(tempDir, "cache.db"));
-		const entry = skill();
-		const compressor = modelCompressor(reason);
-		const first = new SkillDescriptionCatalog({ store, compress: compressor });
-		first.render([entry]);
-		await first.waitForPending();
-		expect(storedDescriptions(store.path)).toEqual([]);
-
-		const second = new SkillDescriptionCatalog({ store, compress: compressor });
-		second.render([entry]);
-		await second.waitForPending();
-		expect(compressor.compress).toHaveBeenCalledTimes(2);
-		expect(storedDescriptions(store.path)).toEqual([]);
-	});
-
-	it("retries an edited skill after the same model's answer for it was unusable", async () => {
-		using store = SkillDescriptionStore.open(path.join(tempDir, "cache.db"));
-		const entry = skill();
-		const first = new SkillDescriptionCatalog({ store, compress: fast(async () => "Bad\nanswer") });
-		first.render([entry]);
-		await first.waitForPending();
-
-		const retry = vi.fn(async () => compressed);
-		const edited = { ...entry, description: `${entry.description} Also inspect indexes.` };
-		const second = new SkillDescriptionCatalog({ store, compress: fast(retry) });
-		second.render([edited]);
-		await second.waitForPending();
-		expect(retry).toHaveBeenCalledTimes(1);
-		expect(new SkillDescriptionCatalog({ store }).render([edited])[0].description).toBe(compressed);
-	});
+	it.each(["transport", "error", "aborted"] as const)(
+		"leaves a %s failure uncached for the next session",
+		async reason => {
+			using store = openStore();
+			const entry = skill();
+			const compressor =
+				reason === "transport"
+					? fast(async () => {
+							throw new Error("connection reset");
+						})
+					: modelCompressor(reason);
+			await renderSettled(new SkillDescriptionCatalog({ store, compress: compressor }), [entry]);
+			expect(storedDescriptions(store.path)).toEqual([]);
+			const retry = vi.fn(async () => compressed);
+			await renderSettled(
+				new SkillDescriptionCatalog({ store, compress: { modelKey: compressor.modelKey, compress: retry } }),
+				[entry],
+			);
+			expect(retry).toHaveBeenCalledTimes(1);
+			expect(storedDescriptions(store.path)).toEqual([compressed]);
+		},
+	);
 
 	it("resolves the compression model once for every skill a render leaves uncached", async () => {
-		using store = SkillDescriptionStore.open(path.join(tempDir, "cache.db"));
+		using store = openStore();
 		const entries = Array.from({ length: 5 }, (_, index) => skill(`migrations-${index}`));
 		const first = new SkillDescriptionCatalog({ store, compress: fast(async () => "Bad\nanswer") });
 		first.render(entries);
@@ -309,7 +235,7 @@ describe("skill description failure caching and shutdown", () => {
 	});
 
 	it("holds deferred compression until started, then compresses later renders immediately", async () => {
-		using store = SkillDescriptionStore.open(path.join(tempDir, "cache.db"));
+		using store = openStore();
 		const held = skill("held");
 		const later = skill("later");
 		const modelKey = vi.fn(() => "test/fast");
@@ -328,83 +254,50 @@ describe("skill description failure caching and shutdown", () => {
 		expect(storedDescriptions(store.path)).toEqual([compressed, compressed]);
 	});
 
-	it("waits for an in-flight compression before closing so its row survives reopening", async () => {
-		const store = SkillDescriptionStore.open(path.join(tempDir, "cache.db"));
-		const started = Promise.withResolvers<void>();
-		const reply = Promise.withResolvers<string>();
-		const catalog = new SkillDescriptionCatalog({
-			store,
-			compress: fast(async () => {
-				started.resolve();
-				return reply.promise;
-			}),
-		});
-		catalog.render([skill()]);
-		await started.promise;
-		let closed = false;
-		const closing = Promise.resolve(store.close()).then(() => {
-			closed = true;
-		});
-		await Promise.resolve();
-		const closedBeforeReply = closed;
-		reply.resolve(compressed);
-		await closing;
-		await catalog.waitForPending();
-
-		using reopened = SkillDescriptionStore.open(store.path);
-		expect(closedBeforeReply).toBe(false);
-		expect(storedDescriptions(reopened.path)).toEqual([compressed]);
-	});
-
-	it("does not send a queued compression request once closing has begun", async () => {
-		const store = SkillDescriptionStore.open(path.join(tempDir, "cache.db"));
-		const started = Promise.withResolvers<void>();
-		const reply = Promise.withResolvers<string>();
-		const called: string[] = [];
-		const catalog = new SkillDescriptionCatalog({
-			store,
-			compress: fast(async name => {
-				called.push(name);
-				if (called.length === 4) started.resolve();
-				return reply.promise;
-			}),
-		});
-		catalog.render(Array.from({ length: 5 }, (_, index) => skill(`migrations-${index}`)));
-		await started.promise;
-		const closing = store.close();
-		reply.resolve(compressed);
-		await closing;
-		await catalog.waitForPending();
-
-		expect(called).toEqual(["migrations-0", "migrations-1", "migrations-2", "migrations-3"]);
-		expect(storedDescriptions(store.path)).toHaveLength(4);
-	});
-
-	it("closes within the shutdown grace period even if a compression never finishes", async () => {
-		const store = SkillDescriptionStore.open(path.join(tempDir, "cache.db"));
-		const started = Promise.withResolvers<void>();
-		const reply = Promise.withResolvers<string>();
-		const catalog = new SkillDescriptionCatalog({
-			store,
-			compress: fast(async () => {
-				started.resolve();
-				return reply.promise;
-			}),
-		});
-		catalog.render([skill()]);
-		await started.promise;
-		const beforeClose = performance.now();
-		await store.close();
-		const elapsed = performance.now() - beforeClose;
-		reply.resolve(compressed);
-		await catalog.waitForPending();
-
-		expect(elapsed).toBeLessThan(5_000);
-		expect(storedDescriptions(store.path)).toEqual([]);
-	}, 6_000);
+	it.each([
+		[1, false],
+		[5, false],
+		[1, true],
+	] as const)(
+		"closes with %i scheduled skills (in-flight reply hangs: %s)",
+		async (count, hangs) => {
+			const store = openStore();
+			const started = Promise.withResolvers<void>();
+			const reply = Promise.withResolvers<string>();
+			const called: string[] = [];
+			const active = Math.min(4, count);
+			const catalog = new SkillDescriptionCatalog({
+				store,
+				compress: fast(async name => {
+					called.push(name);
+					if (called.length === active) started.resolve();
+					return reply.promise;
+				}),
+			});
+			const entries = Array.from({ length: count }, (_, index) => skill(`migrations-${index}`));
+			catalog.render(entries);
+			await started.promise;
+			let closed = false;
+			const beforeClose = performance.now();
+			const closing = Promise.resolve(store.close()).then(() => {
+				closed = true;
+			});
+			await Promise.resolve();
+			expect(closed).toBe(false);
+			if (!hangs) reply.resolve(compressed);
+			await closing;
+			if (hangs) expect(performance.now() - beforeClose).toBeLessThan(5_000);
+			reply.resolve(compressed);
+			await catalog.waitForPending();
+			using reopened = SkillDescriptionStore.open(store.path);
+			expect(called).toEqual(entries.slice(0, active).map(entry => entry.name));
+			expect(storedDescriptions(reopened.path)).toEqual(hangs ? [] : Array(active).fill(compressed));
+		},
+		6_000,
+	);
 
 	it("counts only the skills it sends to the model in the Optimizing skills activity", async () => {
-		using store = SkillDescriptionStore.open(path.join(tempDir, "cache.db"));
+		using store = openStore();
 		const cached = skill("cached");
 		const warm = new SkillDescriptionCatalog({ store, compress: fast(async () => compressed) });
 		warm.render([cached]);
@@ -455,7 +348,7 @@ describe("skill description failure caching and shutdown", () => {
 	});
 
 	it("does not ask the model for a hint another process stored while it waited for the lock", async () => {
-		using store = SkillDescriptionStore.open(path.join(tempDir, "cache.db"));
+		using store = openStore();
 		const entry = skill();
 		const elsewhere = "Use for migrations, as another process condensed it.";
 		let released = 0;
@@ -479,31 +372,15 @@ describe("skill description failure caching and shutdown", () => {
 		expect(new SkillDescriptionCatalog({ store }).render([entry])[0].description).toBe(elsewhere);
 	});
 
-	it("gives the lock back after a request that failed", async () => {
-		using store = SkillDescriptionStore.open(path.join(tempDir, "cache.db"));
-		let released = 0;
-		const catalog = new SkillDescriptionCatalog({
-			store,
-			compress: fast(async () => {
-				throw new Error("connection reset");
-			}),
-			lock: async () => () => {
-				released++;
-			},
-		});
-		catalog.render([skill()]);
-		await catalog.waitForPending();
-
-		expect(released).toBe(1);
-	});
-
-	it("ends the Optimizing skills activity as failed with the reason a request gave", async () => {
-		using store = SkillDescriptionStore.open(path.join(tempDir, "cache.db"));
+	it("releases the lock and reports why the Optimizing skills activity failed", async () => {
+		using store = openStore();
 		const seen: DownloadActivity[] = [];
 		const stop = onDownloadActivity(activity => seen.push(activity));
+		const release = vi.fn();
 		try {
 			const catalog = new SkillDescriptionCatalog({
 				store,
+				lock: async () => release,
 				compress: fast(async () => {
 					throw new Error("connection reset");
 				}),
@@ -511,6 +388,7 @@ describe("skill description failure caching and shutdown", () => {
 			catalog.render([skill()]);
 			await catalog.waitForPending();
 
+			expect(release).toHaveBeenCalledTimes(1);
 			expect(seen.at(-1)).toMatchObject({
 				label: "Optimizing skills",
 				state: "failed",
@@ -534,6 +412,36 @@ describe("previewSkillDescription", () => {
 	});
 });
 
+function registerModel(registry: ModelRegistry, provider: string, id: string) {
+	registry.registerProvider(provider, {
+		baseUrl: "https://example.invalid/v1",
+		api: "openai-completions",
+		apiKey: "test-key",
+		models: [
+			{
+				id,
+				name: id,
+				reasoning: false,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 8192,
+				maxTokens: 1024,
+			},
+		],
+	});
+}
+
+function modelFixture(authStorages: AuthStorage[], modelRoles: Record<string, string>) {
+	const authStorage = createInMemoryAuthStorage();
+	authStorages.push(authStorage);
+	authStorage.keys.setRuntime("anthropic", "test-key");
+	const settings = Settings.isolated({ modelRoles });
+	const registry = new ModelRegistry(authStorage, path.join(os.tmpdir(), `omp-skill-models-${Snowflake.next()}.yml`), {
+		settings,
+	});
+	return { registry, settings };
+}
+
 describe("skill description compressor model selection", () => {
 	const authStorages: AuthStorage[] = [];
 
@@ -543,18 +451,8 @@ describe("skill description compressor model selection", () => {
 	});
 
 	function fixture(modelRoles: Record<string, string>) {
-		const authStorage = createInMemoryAuthStorage();
-		authStorages.push(authStorage);
-		authStorage.keys.setRuntime("anthropic", "test-key");
-		const settings = Settings.isolated({ modelRoles });
-		const registry = new ModelRegistry(
-			authStorage,
-			path.join(os.tmpdir(), `omp-skill-models-${Snowflake.next()}.yml`),
-			{
-				settings,
-			},
-		);
-		return { registry, settings, authStorage, compressor: createSkillDescriptionCompressor(registry, settings) };
+		const { registry, settings } = modelFixture(authStorages, modelRoles);
+		return { registry, settings, compressor: createSkillDescriptionCompressor(registry, settings) };
 	}
 
 	it("does not materialize unrelated catalogs for the first exact role selection", () => {
@@ -571,22 +469,7 @@ describe("skill description compressor model selection", () => {
 
 	it("keeps complete selector and fallback precedence when a scoped exact match misses", () => {
 		const { registry, settings, compressor } = fixture({});
-		registry.registerProvider("skill-custom", {
-			baseUrl: "https://example.invalid/v1",
-			api: "openai-completions",
-			apiKey: "test-key",
-			models: [
-				{
-					id: "anthropic/claude-opus-4-5:high",
-					name: "Literal suffix",
-					reasoning: false,
-					input: ["text"],
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-					contextWindow: 8192,
-					maxTokens: 1024,
-				},
-			],
-		});
+		registerModel(registry, "skill-custom", "anthropic/claude-opus-4-5:high");
 		for (const selector of [
 			"anthropic/claude-opus-4-5:high",
 			"missing-provider/missing,anthropic/claude-haiku-4-5",
@@ -620,38 +503,41 @@ describe("skill description compressor model selection", () => {
 		expect(compressor.modelKey()).toBe("anthropic/claude-opus-4-5");
 
 		settings.setModelRole("smol", "skill-runtime/first");
-		const register = (id: string) =>
-			registry.registerProvider("skill-runtime", {
-				baseUrl: "https://example.invalid/v1",
-				api: "openai-completions",
-				apiKey: "test-key",
-				models: [
-					{
-						id,
-						name: id,
-						reasoning: false,
-						input: ["text"],
-						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-						contextWindow: 8192,
-						maxTokens: 1024,
-					},
-				],
-			});
-		register("first");
+		registerModel(registry, "skill-runtime", "first");
 		expect(compressor.modelKey()).toBe("skill-runtime/first");
-		register("second");
+		registerModel(registry, "skill-runtime", "second");
 		settings.setModelRole("smol", "skill-runtime/second");
 		expect(compressor.modelKey()).toBe("skill-runtime/second");
-	});
-
-	it("uses the configured default for an unset smol role instead of the built-in smol chain", () => {
-		expect(fixture({ default: "anthropic/claude-opus-4-5" }).compressor.modelKey()).toBe("anthropic/claude-opus-4-5");
 	});
 
 	it("prefers a configured smol role over the configured default", () => {
 		expect(
 			fixture({ default: "anthropic/claude-opus-4-5", smol: "anthropic/claude-haiku-4-5" }).compressor.modelKey(),
 		).toBe("anthropic/claude-haiku-4-5");
+	});
+
+	it("keeps offline requests on the session model's provider, and sends none without one", () => {
+		const { registry, settings } = fixture({ smol: "skill-offline/probe" });
+		registerModel(registry, "skill-offline", "probe");
+		let sessionProvider: string | undefined = "anthropic";
+		const compressor = createSkillDescriptionCompressor(registry, settings, {
+			getSessionProvider: () => sessionProvider,
+		});
+		expect(compressor.modelKey()).toBe("skill-offline/probe");
+
+		cfgOffline.set(settings, true);
+		// Offline reads only the session provider's catalog, never all of them.
+		const all = spyOn(registry, "getAvailable").mockImplementation(() => {
+			throw new Error("Offline selection must not read every catalog");
+		});
+		const scoped = spyOn(registry, "getAvailableForProviders");
+		expect(compressor.modelKey()).toStartWith("anthropic/");
+		expect(scoped.mock.calls.map(([providers]) => [...providers])).toEqual([["anthropic"]]);
+		expect(all).not.toHaveBeenCalled();
+		sessionProvider = "skill-offline";
+		expect(compressor.modelKey()).toBe("skill-offline/probe");
+		sessionProvider = undefined;
+		expect(compressor.modelKey()).toBeUndefined();
 	});
 });
 
@@ -664,30 +550,8 @@ describe("skill description compressor cost gate", () => {
 	});
 
 	it("ends at the first provider attempt refused after admission, without transport retries", async () => {
-		const authStorage = createInMemoryAuthStorage();
-		authStorages.push(authStorage);
-		const settings = Settings.isolated({ modelRoles: { smol: "skill-gate/probe" } });
-		const registry = new ModelRegistry(
-			authStorage,
-			path.join(os.tmpdir(), `omp-skill-models-${Snowflake.next()}.yml`),
-			{ settings },
-		);
-		registry.registerProvider("skill-gate", {
-			baseUrl: "https://provider.invalid/v1",
-			api: "openai-completions",
-			apiKey: "test-key",
-			models: [
-				{
-					id: "probe",
-					name: "Probe",
-					reasoning: false,
-					input: ["text"],
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-					contextWindow: 8192,
-					maxTokens: 1024,
-				},
-			],
-		});
+		const { registry, settings } = modelFixture(authStorages, { smol: "skill-gate/probe" });
+		registerModel(registry, "skill-gate", "probe");
 		const sent = spyOn(globalThis, "fetch").mockRejectedValue(new Error("network refused by test"));
 		let checks = 0;
 		// Another request reaches the cap between this request's admission and its HTTP attempt.

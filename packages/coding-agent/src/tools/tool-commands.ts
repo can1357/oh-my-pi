@@ -29,8 +29,8 @@ import {
 } from "@oh-my-pi/pi-agent-core";
 import { toolWireSchema } from "@oh-my-pi/pi-ai";
 import { shellReservedCommandNames } from "@oh-my-pi/pi-natives";
-import { truncateHeadBytes } from "@oh-my-pi/pi-tui/tools/streaming-output";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { truncateHeadBytes } from "./streaming-output";
+import { ToolError } from "./tool-errors";
 import { isRecord, prompt } from "@oh-my-pi/pi-utils";
 import { isEvalBridgeToolCall, isEvalBridgeToolCallable } from "../eval/tool-bridge-policy";
 import { renderToolHelp } from "../exec/tool-cli";
@@ -448,10 +448,10 @@ export async function dispatchToolCommand(
 		} catch {
 			tier = undefined;
 		}
-		// PR creation renders only its operation and repository. Keep the body
-		// in the validated execution input, not a second copy in result details.
-		const renderArgs =
-			name === "github" && validated.op === "pr_create" ? { op: validated.op, repo: validated.repo } : validated;
+		// PR creation/update records every argument but the body, so multi-KB markdown
+		// stays only in the validated execution input, not a second copy in result details.
+		const isGithubPrWrite = name === "github" && (validated.op === "pr_create" || validated.op === "pr_update");
+		const renderArgs = isGithubPrWrite ? { ...validated, body: undefined } : validated;
 		dispatch = { ...dispatch, args: renderArgs, tier };
 		if ("mcpReadOnlyHint" in canonical && canonical.mcpReadOnlyHint === true) dispatch.readOnlyHint = true;
 		const innerOnUpdate: AgentToolUpdateCallback | undefined = onUpdate

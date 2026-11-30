@@ -1,5 +1,4 @@
 export interface EmbeddedAddonFile {
-	variant: "modern" | "baseline" | "default";
 	/** Basename of the extracted `.node` file. */
 	filename: string;
 	/** Decompressed addon size in bytes. */
@@ -13,7 +12,8 @@ export interface EmbeddedAddonFile {
 export interface EmbeddedAddon {
 	platformTag: string;
 	version: string;
-	files: EmbeddedAddonFile[];
+	/** The one addon this binary embeds. */
+	file: EmbeddedAddonFile;
 }
 
 export interface DetectCompiledBinaryInput {
@@ -25,14 +25,6 @@ export interface DetectCompiledBinaryInput {
 export function detectCompiledBinary(input: DetectCompiledBinaryInput): boolean;
 
 
-export interface GetAddonFilenamesInput {
-	tag: string;
-	arch: string;
-	variant: "modern" | "baseline" | null | undefined;
-}
-
-export function getAddonFilenames(input: GetAddonFilenamesInput): string[];
-
 export interface ShouldStageNodeModulesAddonInput {
 	platform: NodeJS.Platform | string;
 	isCompiledBinary: boolean;
@@ -42,7 +34,8 @@ export interface ShouldStageNodeModulesAddonInput {
 export function shouldStageNodeModulesAddon(input: ShouldStageNodeModulesAddonInput): boolean;
 
 export interface ResolveLoaderCandidatesInput {
-	addonFilenames: string[];
+	/** `pi_natives.<platform>-<arch>.node`. */
+	addonFilename: string;
 	isCompiledBinary: boolean;
 	stageFromNodeModules?: boolean;
 	nativeDir: string;
@@ -69,9 +62,7 @@ export interface NativeLoaderContext {
 	versionedDir: string;
 	isCompiledBinary: boolean;
 	stageFromNodeModules: boolean;
-	selectedVariant: "modern" | "baseline" | null;
-	addonFilenames: string[];
-	addonLabel: string;
+	addonFilename: string;
 	candidates: string[];
 	isWorkspaceLoad: boolean;
 	nativesDir: string;
@@ -88,24 +79,27 @@ export function cleanupStaleNativeVersions(input: CleanupStaleNativeVersionsInpu
 
 export function prepareNativeVersionDir(versionedDir: string): void;
 
-export interface ExtractEmbeddedAddonsInput {
-	files: EmbeddedAddonFile[];
+export interface ExtractEmbeddedAddonInput {
+	file: EmbeddedAddonFile;
 	targetDir: string;
 }
 
-/** Decompress each manifest addon to its `embedded-<hash>/<filename>` path unless that build is already there; returns the paths written. */
-export function extractEmbeddedAddons(input: ExtractEmbeddedAddonsInput): string[];
+/**
+ * Decompress the manifest addon to its `embedded-<hash>/<filename>` path unless that build is already there; returns the path written, or null when nothing was written.
+ * Creates and touches `targetDir` and the `embedded-<hash>` directory first; failing that (read-only or foreign-owned directory) throws only if the addon is missing.
+ */
+export function extractEmbeddedAddon(input: ExtractEmbeddedAddonInput): string | null;
 
-/** Where `extractEmbeddedAddons` puts `file`: `<targetDir>/embedded-<hash>/<filename>`. */
+/** Where `extractEmbeddedAddon` puts `file`: `<targetDir>/embedded-<hash>/<filename>`. */
 export function embeddedAddonPath(targetDir: string, file: EmbeddedAddonFile): string;
 
 export interface PruneStaleEmbeddedAddonsInput {
 	targetDir: string;
-	/** Hashes of the running binary's addons, whose directories are kept. */
-	keepHashes: string[];
+	/** Hash of the running binary's addon, whose directory is kept. */
+	keepHash: string;
 }
 
-/** Best-effort removal of other builds' `embedded-<hash>` directories; returns the directories removed. */
+/** Best-effort removal of other builds' `embedded-<hash>` directories untouched for the cleanup grace period; returns the directories removed. */
 export function pruneStaleEmbeddedAddons(input: PruneStaleEmbeddedAddonsInput): string[];
 
 export interface ResolveRuntimeCandidatesInput {
@@ -113,29 +107,13 @@ export interface ResolveRuntimeCandidatesInput {
 	versionedDir: string;
 	/** True when the binary embeds an addon for this platform and version. */
 	hasEmbedded: boolean;
-	/** This build's hash-path candidates, probed first. */
-	embedded: string[];
+	/** This build's extracted hash-path candidate, probed first. */
+	embedded: string | null;
 	staged: string | null;
 }
 
 /** `loadNative`'s probe order; drops the shared `versionedDir/<filename>` paths when `hasEmbedded`. */
 export function resolveRuntimeCandidates(input: ResolveRuntimeCandidatesInput): string[];
-
-export interface SelectCpuVariantInput {
-	arch: string;
-	override: "modern" | "baseline" | null | undefined;
-	env: Record<string, string | undefined>;
-	detectAvx2: () => boolean;
-}
-
-export interface SelectCpuVariantResult {
-	variant: "modern" | "baseline" | null;
-	source: "non-x64" | "override" | "cache" | "detect";
-	cacheEnvKey?: string;
-	cacheEnvValue?: string;
-}
-
-export function selectCpuVariant(input: SelectCpuVariantInput): SelectCpuVariantResult;
 
 export interface ValidateLoadedBindingsContext {
 	isWorkspaceLoad: boolean;

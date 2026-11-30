@@ -1,17 +1,12 @@
 import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
+import { isKimiCodeEndpoint } from "@oh-my-pi/pi-catalog/compat/kimi-code";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { resolveWireModelId } from "@oh-my-pi/pi-catalog/model-thinking";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import type { ResolvedOpenAICompat } from "@oh-my-pi/pi-catalog/types";
 import { clinePassClientHeaders } from "@oh-my-pi/pi-catalog/wire/cline-pass";
-import {
-	$env,
-	isRecord,
-	logger,
-	parseStreamingJson,
-	parseStreamingJsonThrottled,
-	type ServerSentEvent,
-} from "@oh-my-pi/pi-utils";
+import { $env, isRecord, logger, parseStreamingJson, parseStreamingJsonThrottled } from "@oh-my-pi/pi-utils";
+import { isUnresolvedBlobRef, UNRESOLVED_BLOB_IMAGE_PLACEHOLDER } from "../utils/blob-ref";
 import { renderDemotedThinking } from "../dialect/demotion";
 import * as AIError from "../error";
 import { parseToolCallArguments } from "../utils/tool-call-arguments";
@@ -48,7 +43,11 @@ import type {
 import { normalizeSystemPrompts, normalizeToolCallId, resolveCacheRetention } from "../utils";
 import { createAbortSourceTracker } from "../utils/abort";
 import { isDemotedThinking, kStreamingLastParseLen } from "../utils/block-symbols";
-import { hasVisibleAssistantContent, withReplaySafeStreamRetry } from "../utils/empty-completion-retry";
+import {
+	hasVisibleAssistantContent,
+	transportExhaustedMessages,
+	withReplaySafeStreamRetry,
+} from "../utils/empty-completion-retry";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import type { RawHttpRequestDump } from "../utils/http-inspector";
 import {
@@ -65,6 +64,7 @@ import {
 	findStrictToolSchemaViolation,
 	flattenExclusiveRequiredRootUnion,
 	NO_STRICT,
+	normalizeSchemaForGoogle,
 	normalizeSchemaForMoonshot,
 	sanitizeSchemaForGrammar,
 	toolWireSchema,
@@ -111,15 +111,16 @@ import {
 	applyWireModelIdTransform,
 	calculateOpenAIUsageAccounting,
 	clearOpenAIStrictToolsState,
-	createInitialResponsesAssistantMessage,
 	createOpenAIStrictToolsState,
 	disableStrictToolsForScope,
 	getOpenAIPromptCacheKey,
 	getOpenAIStrictToolsScope,
 	isCompiledGrammarTooLargeStrictError,
 	isStrictToolsDisabledForScope,
+	markOpenAIPromptCacheBoundaries,
 	type OpenAICompatPolicy,
 	type OpenAICompletionsParams,
+	type OpenAIPromptCacheBoundary,
 	type OpenAIPromptCacheOptions,
 	type OpenAIRequestSetup,
 	type OpenAIStrictToolsState,
@@ -131,13 +132,17 @@ import {
 	resolveOpenAIRequestSetup,
 	shouldDropAutoToolChoiceForReasoning,
 	shouldRetryWithoutStrictTools,
+	withOpenAIPromptCacheBreakpoint,
+	openAIRawSseObserver,
+	withStainlessTimeout,
 } from "./openai-shared";
-import { completionsSendsOwnThinking, transformMessages } from "./transform-messages";
+import { collectDeclaredToolNames, completionsSendsOwnThinking, transformMessages } from "./transform-messages";
 import {
 	isOpenAICompletionsVisionSupported,
 	joinTextWithImagePlaceholder,
 	NON_VISION_IMAGE_PLACEHOLDER,
 } from "./vision-guard";
+import { createInitialAssistantMessage, failStream, finishStream } from "./assistant-stream";
 
 export { applyOpenRouterRoutingVariant } from "./openai-shared";
 
@@ -788,7 +793,7 @@ export interface OpenAICompletionsOptions extends StreamOptions {
 	 * with the variant baked in).
 	 */
 	openrouterVariant?: string;
-	/** Opt-in GPT-5.6+ prompt-cache policy. Unsupported explicit mode fails locally. */
+	/** Prompt-cache policy. Explicit caching is opt-in. */
 	promptCache?: OpenAIPromptCacheOptions;
 	/**
 	 * Send no `X-Stainless-Timeout` for the first-event budget. For adapter
@@ -861,6 +866,57 @@ function stripDeepseekSpecialTokens(text: string): string {
 	if (DEEPSEEK_SPECIAL_TOKEN_AT_START_REGEX.test(text)) normalized = normalized.replace(/^\s+/u, "");
 	if (DEEPSEEK_SPECIAL_TOKEN_AT_END_REGEX.test(text)) normalized = normalized.replace(/\s+$/u, "");
 	return normalized;
+}
+
+// Outbound counterpart: the DeepSeek encoder parses `<｜…｜>` in message text as special
+// tokens, and V4.1's rejects its image placeholder outright, so a tool result quoting the
+// chat template fails every later request. A zero-width space breaks each token without
+// changing the visible text. Covers the fullwidth-pipe `<｜…｜>` tokens and the bare
+// `｜DSML｜` tool-call token; ASCII spellings (`<|EOT|>`, `<think>`) are common in ordinary
+// text and stay untouched.
+const DEEPSEEK_RESERVED_TOKEN_START_REGEX = /<(?=｜[A-Za-z0-9_.｜▁]{1,64}｜>)/g;
+const DEEPSEEK_DSML_TOKEN = "｜DSML｜";
+const DEEPSEEK_DSML_TOKEN_NEUTRALIZED = "｜\u200bDSML｜";
+// Reasoning can replay under the configured field or a signature-derived one.
+const DEEPSEEK_REASONING_FIELDS: readonly OpenAICompletionsReasoningField[] = [
+	"reasoning_content",
+	"reasoning",
+	"reasoning_text",
+];
+
+function neutralizeDeepseekSpecialTokens(text: string): string {
+	if (!text.includes("｜")) return text;
+	return text
+		.replace(DEEPSEEK_RESERVED_TOKEN_START_REGEX, "<\u200b")
+		.replaceAll(DEEPSEEK_DSML_TOKEN, DEEPSEEK_DSML_TOKEN_NEUTRALIZED);
+}
+
+/** Neutralize DeepSeek special tokens in every text field of the wire messages, in place. */
+function neutralizeDeepseekSpecialTokensInParams(params: ChatCompletionMessageParam[]): void {
+	for (const param of params) {
+		if (typeof param.content === "string") {
+			param.content = neutralizeDeepseekSpecialTokens(param.content);
+		} else if (Array.isArray(param.content)) {
+			for (const part of param.content) {
+				if (part.type === "text") {
+					part.text = neutralizeDeepseekSpecialTokens(part.text);
+				} else if (part.type === "thinking") {
+					for (const inner of part.thinking) inner.text = neutralizeDeepseekSpecialTokens(inner.text);
+				}
+			}
+		}
+		if (param.role !== "assistant") continue;
+		const assistant: OpenAICompletionsAssistantMessageParam = param;
+		for (const field of DEEPSEEK_REASONING_FIELDS) {
+			const reasoning = assistant[field];
+			if (reasoning !== undefined) assistant[field] = neutralizeDeepseekSpecialTokens(reasoning);
+		}
+		for (const toolCall of assistant.tool_calls ?? []) {
+			if (toolCall.type === "function") {
+				toolCall.function.arguments = neutralizeDeepseekSpecialTokens(toolCall.function.arguments);
+			}
+		}
+	}
 }
 
 // Find a trailing partial `<｜...` (or `<|...`) that has not yet been closed by a
@@ -943,7 +999,7 @@ const streamOpenAICompletionsOnce = (
 		const startTime = performance.now();
 		let firstTokenTime: number | undefined;
 
-		const output: AssistantMessage = createInitialResponsesAssistantMessage(model.api, model.provider, model.id);
+		const output: AssistantMessage = createInitialAssistantMessage(model.api, model.provider, model.id);
 		let rawRequestDump: RawHttpRequestDump | undefined;
 		const abortTracker = createAbortSourceTracker(options?.signal);
 		const firstEventTimeoutAbortError = new AIError.StreamTimeoutError(
@@ -957,26 +1013,7 @@ const streamOpenAICompletionsOnce = (
 		// It arrives through `onDoneSentinel`, so the diagnostic observer below
 		// stays unset (and raw wire-line capture off) when nobody listens.
 		let sawDoneSentinel = false;
-		const rawSseObserver = onSseEvent
-			? (event: ServerSentEvent) => {
-					if (!event.event && event.data && event.data !== "[DONE]") {
-						try {
-							const parsed = JSON.parse(event.data);
-							const resolvedEvent =
-								typeof parsed.type === "string"
-									? parsed.type
-									: typeof parsed.object === "string"
-										? parsed.object
-										: null;
-							if (resolvedEvent) {
-								event.event = resolvedEvent;
-								event.raw = [`event: ${resolvedEvent}`, ...event.raw];
-							}
-						} catch {}
-					}
-					onSseEvent({ event: event.event, data: event.data, raw: [...event.raw] }, model);
-				}
-			: undefined;
+		const rawSseObserver = openAIRawSseObserver(onSseEvent, model);
 		// Assigned once the block helpers exist (they are scoped to the `try`);
 		// the catch handler uses it to close open blocks before emitting the
 		// terminal error so both exit paths obey the same block lifecycle.
@@ -1012,6 +1049,7 @@ const streamOpenAICompletionsOnce = (
 				// The family affinity key rides only an explicit prompt-cache
 				// identity; the sessionId-derived cache-id fallback never does.
 				options?.promptCacheKey ? promptCacheSessionId : undefined,
+				options?.parentSessionId,
 			);
 			const premiumRequestsTotal = copilotPremiumRequests;
 			let appliedStrictTools = false;
@@ -1070,10 +1108,10 @@ const streamOpenAICompletionsOnce = (
 					);
 				}
 				try {
-					const headersWithTimeout = { ...headers };
-					if (requestTimeoutMs !== undefined && !options?.omitStainlessTimeoutHeader) {
-						headersWithTimeout["X-Stainless-Timeout"] = Math.floor(requestTimeoutMs / 1000).toString();
-					}
+					const headersWithTimeout = withStainlessTimeout(
+						headers,
+						options?.omitStainlessTimeoutHeader ? undefined : requestTimeoutMs,
+					);
 					const { events, response, requestId } = await postOpenAIStream<ChatCompletionChunk>({
 						url: completionsUrl,
 						headers: headersWithTimeout,
@@ -2018,10 +2056,7 @@ const streamOpenAICompletionsOnce = (
 			}
 
 			output.errorMessage = undefined;
-			output.duration = performance.now() - startTime;
-			if (firstTokenTime) output.ttft = firstTokenTime - startTime;
-			stream.push({ type: "done", reason: output.stopReason, message: output });
-			stream.end();
+			finishStream(stream, output, output.stopReason, startTime, firstTokenTime);
 		} catch (error) {
 			// Close open blocks first so consumers tracking text_/thinking_/toolcall_
 			// lifecycles never see orphaned starts on the error path. Best-effort: a
@@ -2037,17 +2072,13 @@ const streamOpenAICompletionsOnce = (
 				rawRequestDump,
 				capturedErrorResponse,
 			});
-			output.stopReason = result.stopReason;
-			output.errorStatus = result.status;
-			output.errorId = result.id;
-			output.errorMessage = result.message;
+			if (error instanceof OpenAIHttpError && AIError.isTransientStatus(result.status)) {
+				transportExhaustedMessages.add(output);
+			}
 			// Some providers via OpenRouter include extra details here.
 			const rawMetadata = readOpenRouterRawMetadata(capturedErrorResponse);
-			if (rawMetadata) output.errorMessage += `\n${rawMetadata}`;
-			output.duration = performance.now() - startTime;
-			if (firstTokenTime) output.ttft = firstTokenTime - startTime;
-			stream.push({ type: "error", reason: output.stopReason, error: output });
-			stream.end();
+			const failure = rawMetadata ? { ...result, message: `${result.message}\n${rawMetadata}` } : result;
+			failStream(stream, output, failure, startTime, firstTokenTime);
 		}
 	})();
 
@@ -2091,6 +2122,7 @@ function createRequestSetup(
 	promptCacheSessionId?: string,
 	sessionId?: string,
 	promptCacheAffinityKey?: string,
+	parentSessionId?: string,
 ): OpenAIRequestSetup & { baseUrl: string } {
 	const apiVersion = $env.AZURE_OPENAI_API_VERSION || "2024-10-21";
 	const deploymentName = parseAzureDeploymentNameMap($env.AZURE_OPENAI_DEPLOYMENT_NAME_MAP).get(model.id) ?? model.id;
@@ -2101,18 +2133,19 @@ function createRequestSetup(
 		promptCacheSessionId,
 		sessionId,
 		promptCacheAffinityKey,
+		parentSessionId,
 		messages: context.messages,
 		defaultBaseUrl: "https://api.openai.com/v1",
-		// Provider auth/header overlay: Kimi-code hosts require shared client
-		// attribution headers prepended before caller headers. Kept here (not in
-		// the shared helper) because it is provider-specific request setup.
+		// Provider auth/header overlay: Kimi Code managed endpoints (`kimi-code-endpoint`
+		// axis) require shared client attribution headers prepended before caller
+		// headers. Kept here (not in the shared helper) because it is
+		// provider-specific request setup.
 		// ClinePass sends the mirrored Cline CLI identity; documented in wire/cline-pass.ts.
-		prependHeaders:
-			model.provider === "kimi-code"
-				? getKimiCommonHeaders
-				: model.provider === "cline-pass"
-					? () => clinePassClientHeaders(promptCacheSessionId)
-					: undefined,
+		prependHeaders: isKimiCodeEndpoint(model)
+			? getKimiCommonHeaders
+			: model.provider === "cline-pass"
+				? () => clinePassClientHeaders(promptCacheSessionId)
+				: undefined,
 		alibabaCodingPlanAuth: true,
 		azureChatCompletions: { apiVersion, deploymentName },
 	});
@@ -2165,35 +2198,42 @@ function isChatCompletionsPromptCacheableContentBlock(
 	return block.type === "text" || block.type === "image_url" || block.type === "input_audio" || block.type === "file";
 }
 
-function markLatestStableChatCompletionsCacheBreakpoint(messages: ChatCompletionMessageParam[]): boolean {
-	let latestInputMessage = -1;
-	for (let i = messages.length - 1; i >= 0; i--) {
-		const message = messages[i];
-		if (message.role === "user" || message.role === "developer") {
-			latestInputMessage = i;
-			break;
-		}
-	}
-	if (latestInputMessage <= 0) return false;
+function chatCompletionsPromptCacheBoundary(
+	message: ChatCompletionMessageParam,
+): OpenAIPromptCacheBoundary | undefined {
+	if (message.role === "system" || message.role === "developer") return "instructions";
+	if (message.role === "user") return "user";
+	return message.role === "tool" ? "output" : undefined;
+}
 
-	for (let i = latestInputMessage - 1; i >= 0; i--) {
-		const message = messages[i];
-		if (message.role !== "user" && message.role !== "developer" && message.role !== "system") continue;
-		if (typeof message.content === "string") {
-			messages[i] = {
-				...message,
-				content: [{ type: "text", text: message.content, prompt_cache_breakpoint: { mode: "explicit" } }],
-			};
-			return true;
+function markedChatCompletionsText(text: string): ChatCompletionContentPartText[] | undefined {
+	return text ? [{ type: "text", text, prompt_cache_breakpoint: { mode: "explicit" } }] : undefined;
+}
+
+/** A copy of `message` with its last cacheable block marked; undefined when nothing in it can carry a breakpoint. */
+function withChatCompletionsMessageBreakpoint(
+	message: ChatCompletionMessageParam,
+): ChatCompletionMessageParam | undefined {
+	switch (message.role) {
+		case "user": {
+			const content =
+				typeof message.content === "string"
+					? markedChatCompletionsText(message.content)
+					: withOpenAIPromptCacheBreakpoint(message.content, isChatCompletionsPromptCacheableContentBlock);
+			return content && { ...message, content };
 		}
-		for (let j = message.content.length - 1; j >= 0; j--) {
-			const block = message.content[j];
-			if (!isChatCompletionsPromptCacheableContentBlock(block)) continue;
-			Object.assign(block, { prompt_cache_breakpoint: { mode: "explicit" } });
-			return true;
+		case "system":
+		case "developer":
+		case "tool": {
+			const content =
+				typeof message.content === "string"
+					? markedChatCompletionsText(message.content)
+					: withOpenAIPromptCacheBreakpoint(message.content, isChatCompletionsPromptCacheableContentBlock);
+			return content && { ...message, content };
 		}
+		default:
+			return undefined;
 	}
-	return false;
 }
 
 function applyOpenAIChatCompletionsPromptCachePolicy(
@@ -2229,7 +2269,11 @@ function applyOpenAIChatCompletionsPromptCachePolicy(
 		ttl: promptCache.ttl ?? model.compat.promptCacheBreakpointTtl,
 	};
 	if (promptCache.mode === "explicit" && promptCache.breakpoint !== "none")
-		markLatestStableChatCompletionsCacheBreakpoint(params.messages);
+		markOpenAIPromptCacheBoundaries(
+			params.messages,
+			chatCompletionsPromptCacheBoundary,
+			withChatCompletionsMessageBreakpoint,
+		);
 }
 
 function buildParams(
@@ -2400,7 +2444,12 @@ function buildParams(
 		hasTools: Array.isArray(params.tools) && params.tools.length > 0,
 	});
 	const compat = finalPolicy.compat as ResolvedOpenAICompat;
-	const messages = convertMessages(model, context, compat);
+	const emittedTools = Array.isArray(params.tools)
+		? params.tools
+				.filter((tool): tool is Extract<ChatCompletionTool, { type: "function" }> => tool.type === "function")
+				.map(tool => tool.function)
+		: [];
+	const messages = convertMessages(model, context, compat, emittedTools);
 	maybeAddAnthropicCacheControl(compat, messages);
 	params.messages = messages;
 	const outputToken = resolveOpenAIOutputTokenParam({
@@ -2579,6 +2628,7 @@ export function convertMessages(
 	model: Model<"openai-completions">,
 	context: Context,
 	compat: ResolvedOpenAICompat,
+	declaredTools: readonly Pick<Tool, "name">[] | undefined = context.tools,
 ): ChatCompletionMessageParam[] {
 	const params: ChatCompletionMessageParam[] = [];
 
@@ -2608,13 +2658,17 @@ export function convertMessages(
 			return id.length > OPENAI_TOOL_CALL_ID_MAX_LENGTH ? id.slice(0, OPENAI_TOOL_CALL_ID_MAX_LENGTH) : id;
 		return id;
 	};
+	const declaredToolNames = collectDeclaredToolNames(declaredTools);
 	const transformedMessages = transformMessages(
 		context.messages,
 		model,
 		(id, _target, source) => normalizeCompletionsToolCallId(id, source),
-		maxNormalizedToolCallIdLength,
-		duplicateToolCallIdSuffixPrefix,
-		compat,
+		{
+			maxNormalizedToolCallIdLength,
+			duplicateToolCallIdSuffixPrefix,
+			targetCompat: compat,
+			declaredToolNames,
+		},
 	);
 
 	const remappedToolCallIds = new Map<string, string[]>();
@@ -2708,14 +2762,18 @@ export function convertMessages(
 							text,
 						} satisfies ChatCompletionContentPartText);
 					} else if (supportsImages) {
-						content.push({
-							type: "image_url",
-							image_url: {
-								url: item.url ?? `data:${item.mimeType};base64,${item.data}`,
-								// Chat Completions has no "original"; omit it (provider default).
-								...(item.detail && item.detail !== "original" ? { detail: item.detail } : {}),
-							},
-						} satisfies ChatCompletionContentPartImage);
+						if (isUnresolvedBlobRef(item.data) && !item.url) {
+							content.push({ type: "text", text: UNRESOLVED_BLOB_IMAGE_PLACEHOLDER });
+						} else {
+							content.push({
+								type: "image_url",
+								image_url: {
+									url: item.url ?? `data:${item.mimeType};base64,${item.data}`,
+									// Chat Completions has no "original"; omit it (provider default).
+									...(item.detail && item.detail !== "original" ? { detail: item.detail } : {}),
+								},
+							} satisfies ChatCompletionContentPartImage);
+						}
 					} else {
 						omittedImages = true;
 					}
@@ -3007,7 +3065,7 @@ export function convertMessages(
 			params.push(assistantMsg);
 		} else if (msg.role === "toolResult") {
 			// Batch consecutive tool results and collect all images
-			const imageBlocks: Array<{ type: "image_url"; image_url: { url: string } }> = [];
+			const imageBlocks: Array<ChatCompletionContentPartImage | ChatCompletionContentPartText> = [];
 			let j = i;
 
 			for (; j < transformedMessages.length && transformedMessages[j].role === "toolResult"; j++) {
@@ -3047,12 +3105,16 @@ export function convertMessages(
 				if (hasImages && supportsImages) {
 					for (const block of toolMsg.content) {
 						if (block.type === "image") {
-							imageBlocks.push({
-								type: "image_url",
-								image_url: {
-									url: block.url ?? `data:${block.mimeType};base64,${block.data}`,
-								},
-							});
+							if (isUnresolvedBlobRef(block.data) && !block.url) {
+								imageBlocks.push({ type: "text", text: UNRESOLVED_BLOB_IMAGE_PLACEHOLDER });
+							} else {
+								imageBlocks.push({
+									type: "image_url",
+									image_url: {
+										url: block.url ?? `data:${block.mimeType};base64,${block.data}`,
+									},
+								});
+							}
 						}
 					}
 				}
@@ -3094,7 +3156,44 @@ export function convertMessages(
 				: msg.role;
 	}
 
+	if (compat.neutralizeDeepseekSpecialTokens) {
+		neutralizeDeepseekSpecialTokensInParams(params);
+	}
+
 	return params;
+}
+
+/**
+ * Rewrites tool parameters into the schema dialect `flavor` names; see
+ * {@link ResolvedOpenAICompat.toolSchemaFlavor}. Called once per tool by
+ * {@link convertTools} after strict adaptation.
+ */
+function applyToolSchemaFlavor(
+	flavor: ResolvedOpenAICompat["toolSchemaFlavor"],
+	parameters: Record<string, unknown>,
+): Record<string, unknown> {
+	switch (flavor) {
+		// Moonshot/Kimi native hosts validate against the stricter MFJS subset
+		// (const→enum, typed enums, no validators) and 400 otherwise.
+		case "moonshot-mfjs": {
+			const normalized = normalizeSchemaForMoonshot(parameters);
+			return isRecord(normalized) ? normalized : parameters;
+		}
+		// Gemini behind an OpenAI-compatible host (GitHub Copilot) takes Google's
+		// dialect: a JSON Schema `type` array 400s the whole request.
+		case "google": {
+			const normalized = normalizeSchemaForGoogle(parameters);
+			return isRecord(normalized) ? normalized : parameters;
+		}
+		// Grammar-constrained local backends (llama.cpp, LM Studio, vLLM)
+		// build a GBNF grammar from the schema and 400 with
+		// `Unrecognized schema: true` on the bare boolean subschema
+		// `toolWireSchema` emits for open fields (issue #5914).
+		case "grammar":
+			return sanitizeSchemaForGrammar(parameters);
+		default:
+			return parameters;
+	}
 }
 
 function convertTools(
@@ -3140,18 +3239,7 @@ function convertTools(
 		const includeExplicitFalse =
 			!includeStrict && tool.strict === false && toolStrictMode === "mixed" && compat.supportsStrictMode !== false;
 		const wireParameters = includeStrict ? parameters : baseParameters;
-		// Moonshot/Kimi native hosts validate against the stricter MFJS subset
-		// (const→enum, typed enums, no validators) and 400 otherwise.
-		// Grammar-constrained local backends (llama.cpp, LM Studio, vLLM)
-		// build a GBNF grammar from the schema and 400 with
-		// `Unrecognized schema: true` on the bare boolean subschema
-		// `toolWireSchema` emits for open fields (issue #5914).
-		const emittedParameters =
-			compat.toolSchemaFlavor === "moonshot-mfjs"
-				? (normalizeSchemaForMoonshot(wireParameters) as Record<string, unknown>)
-				: compat.toolSchemaFlavor === "grammar"
-					? sanitizeSchemaForGrammar(wireParameters)
-					: wireParameters;
+		const emittedParameters = applyToolSchemaFlavor(compat.toolSchemaFlavor, wireParameters);
 		const violation = findStrictToolSchemaViolation(emittedParameters, "#", { rejectRootObjectUnion });
 		if (violation) {
 			logger.warn(

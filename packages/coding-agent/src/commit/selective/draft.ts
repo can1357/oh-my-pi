@@ -54,8 +54,8 @@ const RECENT_COMMIT_LIMIT = 256;
 const COMMIT_DATE_SLACK_MS = 1000;
 /** Display cap for one change line. */
 const LINE_DISPLAY_CHARS = 160;
-/** Unrecorded paths the summary names; the rest are counted. */
-const UNRECORDED_LIST_LIMIT = 12;
+/** Paths the summary names per unselected category; the rest are counted. */
+const UNSELECTED_LIST_LIMIT = 12;
 
 /** Scope selector: `undefined` → caller + subagents; `"self"`; `"*"`; agent id(s), each with its subagents. */
 export type ScopeSpec = string | readonly string[] | undefined;
@@ -263,14 +263,28 @@ interface PendingFile {
 }
 
 /**
+ * Refuse a Git checkout colocated with Jujutsu: advancing Git HEAD directly leaves jj's snapshotted
+ * working-copy change behind as a duplicate head.
+ */
+export async function assertNotColocatedJj(gitRoot: string): Promise<void> {
+	const jjRoot = vcs.jj(gitRoot)?.root();
+	if (jjRoot && (await fs.realpath(jjRoot)) === (await fs.realpath(gitRoot))) {
+		throw new Error(
+			"Selective commits would leave a duplicate of Jujutsu's working-copy change in this colocated workspace; commit with `jj` instead (`jj commit`, `jj split`).",
+		);
+	}
+}
+
+/**
  * Build a draft of the repository's current changes for the agents in scope.
- * @throws when `cwd` is not inside a git checkout or the scope names an unknown agent.
+ * @throws when `cwd` is not inside a git checkout, is a Jujutsu workspace, or the scope names an unknown agent.
  */
 export async function createDraft(source: DraftSource): Promise<Draft> {
 	if (vcs.isPureJj(source.cwd)) throw new Error("Selective commits need git; this is a Jujutsu workspace.");
 	const repo = vcs.git(source.cwd);
 	if (!repo) throw new Error(`Not inside a git repository: ${source.cwd}`);
 	const root = repo.info().repoRoot;
+	await assertNotColocatedJj(root);
 	const [headSha, branch] = await Promise.all([repo.headSha(source.signal), repo.currentBranch(source.signal)]);
 	const head = headSha ?? null;
 
@@ -329,9 +343,8 @@ export async function createDraft(source: DraftSource): Promise<Draft> {
 			source.journal,
 			source.signal,
 		);
-	for (let start = 0; start < dirty.length; start += READ_CONCURRENCY) {
+	for (const chunk of await readChunks(root, dirty)) {
 		source.signal?.throwIfAborted();
-		const chunk = dirty.slice(start, start + READ_CONCURRENCY);
 		const results = await Promise.all(chunk.map(load));
 		// One conversion per chunk: each call loads the index and attributes afresh.
 		const pending = results.filter(
@@ -380,6 +393,37 @@ export async function createDraft(source: DraftSource): Promise<Draft> {
 		skipped,
 		journaled: source.journal !== null,
 	});
+}
+
+/**
+ * Splits `entries` into the chunks a draft reads and converts together: at most READ_CONCURRENCY files
+ * and at most MAX_TEXT_BYTES of content, so one conversion never holds several large files at once. A
+ * file larger than that is a chunk of its own. Sizes are lstat sizes, taken before any file is read.
+ */
+async function readChunks<T extends { path: string }>(root: string, entries: readonly T[]): Promise<T[][]> {
+	const sizes = await Promise.all(
+		entries.map(entry =>
+			fs.lstat(path.join(root, entry.path)).then(
+				stat => stat.size,
+				() => 0,
+			),
+		),
+	);
+	const chunks: T[][] = [];
+	let chunk: T[] = [];
+	let bytes = 0;
+	entries.forEach((entry, index) => {
+		const size = sizes[index];
+		if (chunk.length > 0 && (chunk.length === READ_CONCURRENCY || bytes + size > MAX_TEXT_BYTES)) {
+			chunks.push(chunk);
+			chunk = [];
+			bytes = 0;
+		}
+		chunk.push(entry);
+		bytes += size;
+	});
+	if (chunk.length > 0) chunks.push(chunk);
+	return chunks;
 }
 
 /** A first-parent commit on HEAD and its parent (`undefined` for a root commit). */
@@ -521,8 +565,9 @@ async function loadFile(
 				: (await repo.worktreeToGit([{ path: file, data: workBytes }], signal))[0];
 		return whole("symlink", stored);
 	}
+	// Capped: decodeText rejects anything longer than MAX_TEXT_BYTES, so a larger HEAD blob is never needed whole.
 	const headBytes =
-		head.sha && head.mode ? (await repo.showBlob(`${head.sha}:${file}`, undefined, signal)).data : null;
+		head.sha && head.mode ? (await repo.showBlob(`${head.sha}:${file}`, MAX_TEXT_BYTES + 1, signal)).data : null;
 	const [snapshots, headMoved] = await Promise.all([
 		journal && records.length > 0 ? journal.snapshots(records) : undefined,
 		head.sha && head.mode && records.length > 0
@@ -746,6 +791,24 @@ export class Draft {
 		const pattern = target.grep === undefined ? undefined : new RegExp(target.grep);
 		// Plan every file before changing any: a unit missing from one file rejects the whole request.
 		const plans = files.map(file => ({ file, ops: this.#targetOps(file, target.units, pattern) }));
+		// A bare path selects every unit of the file, so refuse when that adds lines of no agent in scope.
+		if (
+			take &&
+			target.path !== undefined &&
+			!target.units?.length &&
+			pattern === undefined &&
+			!this.#isGlob(target.path)
+		) {
+			for (const { file, ops } of plans) {
+				if (ops === "whole") continue;
+				const foreign = this.#foreignUnits(file);
+				if (foreign.length > 0) {
+					throw new Error(
+						`${file.path}: take() without units would add lines that are not yours: ${foreign.join(", ")}. Check them with show("${file.path}"), then name the units you mean to take.`,
+					);
+				}
+			}
+		}
 		let touched = 0;
 		for (const { file, ops } of plans) {
 			if (ops === "whole") {
@@ -764,6 +827,21 @@ export class Draft {
 			throw new Error(`No change line matches /${target.grep}/.`);
 		}
 		return `${take ? "Selected" : "Deselected"} ${touched} change line(s).`;
+	}
+
+	/** Units of `file` that hold lines of no agent in scope (pre-existing or another agent's) and are not yet selected. */
+	#foreignUnits(file: FileChange): string[] {
+		const { hunks } = lineAttribution(file);
+		const names: string[] = [];
+		hunks.forEach((hunk, hunkIndex) => {
+			[...hunkUnits(hunk).values()].forEach((unitOps, unitIndex) => {
+				const actor = unitOps[0].by;
+				const foreign = actor === PRE || (!isPseudoActor(actor) && !this.scope.has(actor));
+				if (!foreign || unitOps.every(op => file.selected.has(op.id))) return;
+				names.push(`${hunkIndex + 1}${unitLetter(unitIndex)} (${actorName(actor)})`);
+			});
+		});
+		return names;
 	}
 
 	/** Ops a target covers in `file`; `"whole"` for files without line attribution. */
@@ -813,11 +891,16 @@ export class Draft {
 		return matched;
 	}
 
+	/** A path argument is a glob unless it names one changed file exactly. */
+	#isGlob(target: string): boolean {
+		return /[*?[{]/.test(target) && !this.#files.some(file => file.path === target);
+	}
+
 	/** Resolve an exact path, glob, or unique path suffix. Only ambiguous suffixes throw. */
 	#resolve(target: string): FileChange[] {
 		const exact = this.#files.find(file => file.path === target);
 		if (exact) return [exact];
-		if (/[*?[{]/.test(target)) {
+		if (this.#isGlob(target)) {
 			const glob = new Bun.Glob(target);
 			return this.#files.filter(file => glob.match(file.path));
 		}
@@ -843,20 +926,41 @@ export class Draft {
 		}
 		const selected: string[] = [];
 		const review: string[] = [];
+		let firstReviewPath: string | undefined;
 		const otherAgents = new Map<string, number>();
-		/** Changed by nobody on record: nothing selected, nothing to review, no agent outside the scope. */
-		const unrecorded: FileChange[] = [];
+		type PathList = { count: number; rows: string[] };
+		const leftOut: PathList = { count: 0, rows: [] };
+		let mixedLeftOut = 0;
+		const unrecorded: PathList = { count: 0, rows: [] };
+		const addPath = (list: PathList, file: FileChange, details?: string) => {
+			list.count++;
+			if (list.rows.length >= UNSELECTED_LIST_LIMIT) return;
+			const size =
+				details ?? (file.whole ? `whole ${wholeLabel(file)}` : `${formatCounts(file.counts)}${modeChange(file)}`);
+			list.rows.push(`  · ${file.path}  ${size}`);
+		};
 		for (const file of this.#files) {
 			const counted = this.#describeFile(file);
 			if (counted.selected) selected.push(counted.selected);
 			review.push(...counted.review);
+			if (counted.review.length > 0) firstReviewPath ??= file.path;
 			for (const agent of counted.outOfScopeAgents) otherAgents.set(agent, (otherAgents.get(agent) ?? 0) + 1);
-			if (!counted.selected && counted.review.length === 0 && counted.outOfScopeAgents.size === 0) {
-				unrecorded.push(file);
+			if (counted.leftOut) {
+				addPath(leftOut, file, counted.leftOut.details);
+				if (counted.leftOut.mixed) mixedLeftOut++;
+			} else if (!counted.selected && counted.review.length === 0 && counted.outOfScopeAgents.size === 0) {
+				addPath(unrecorded, file);
 			}
 		}
 		lines.push(selected.length > 0 ? "Selected:" : "Selected: nothing", ...selected);
-		if (review.length > 0) lines.push("Review:", ...review);
+		if (firstReviewPath !== undefined) {
+			const target = JSON.stringify(firstReviewPath);
+			lines.push(
+				"Review:",
+				...review,
+				`  → show(${target}) lists unit ids; take(${target}, units) only the units your edits or commands (formatter, generator) produced.`,
+			);
+		}
 		if (otherAgents.size > 0) {
 			const parts = [...otherAgents].map(([agent, count]) => {
 				const running = this.agents.find(candidate => candidate.id === agent)?.running ? ", running" : "";
@@ -864,18 +968,22 @@ export class Draft {
 			});
 			lines.push(`Other agents of this session, not in scope: ${parts.join(", ")}`);
 		}
-		if (unrecorded.length > 0) {
-			lines.push(
-				`Unrecorded: ${unrecorded.length} path(s) changed by other programs or by hand; take() the ones your commands produced.`,
-			);
-			for (const file of unrecorded.slice(0, UNRECORDED_LIST_LIMIT)) {
-				const size = file.whole ? `whole ${wholeLabel(file)}` : `${formatCounts(file.counts)}${modeChange(file)}`;
-				lines.push(`  · ${file.path}  ${size}`);
-			}
-			if (unrecorded.length > UNRECORDED_LIST_LIMIT) {
-				lines.push(`  … ${unrecorded.length - UNRECORDED_LIST_LIMIT} more`);
-			}
+		const appendPaths = (list: PathList, header: string) => {
+			if (list.count === 0) return;
+			lines.push(header, ...list.rows);
+			if (list.count > list.rows.length) lines.push(`  … ${list.count - list.rows.length} more`);
+		};
+		let leftOutHint = "take(path) to select";
+		if (mixedLeftOut > 0) {
+			const mixedHint = "for mixed paths, show(path) then take(path, units)";
+			leftOutHint =
+				mixedLeftOut === leftOut.count ? mixedHint : `take(path) for paths without other edits; ${mixedHint}`;
 		}
+		appendPaths(leftOut, `Left out: ${leftOut.count} path(s) with deselected agent edits; ${leftOutHint}.`);
+		appendPaths(
+			unrecorded,
+			`Unrecorded: ${unrecorded.count} path(s) changed by other programs or by hand; take(path) the ones your commands produced, or show(path) then take(path, units) for part of a file.`,
+		);
 		const tail: string[] = [];
 		if (this.staged.length > 0) tail.push(`Staged by others: ${this.staged.length} path(s), left staged.`);
 		if (this.skipped.length > 0) tail.push(`Skipped: ${this.skipped.join(", ")} (submodule or nested repository).`);
@@ -883,7 +991,12 @@ export class Draft {
 		return lines.join("\n");
 	}
 
-	#describeFile(file: FileChange): { selected?: string; review: string[]; outOfScopeAgents: Set<string> } {
+	#describeFile(file: FileChange): {
+		selected?: string;
+		review: string[];
+		outOfScopeAgents: Set<string>;
+		leftOut?: { details: string; mixed: boolean };
+	} {
 		const outOfScopeAgents = new Set(file.editors.filter(agent => !this.scope.has(agent)));
 		if (file.whole) {
 			const label = wholeLabel(file);
@@ -892,13 +1005,11 @@ export class Draft {
 			return { review: reason ? [`  ? ${file.path}  whole ${label}; ${reason}`] : [], outOfScopeAgents };
 		}
 		// Unkept attribution has no review or out-of-scope lines (see createDraft): rebuild it only for a selection.
-		const attribution = file.attribution ?? (file.selected.size > 0 ? lineAttribution(file) : undefined);
-		const ops = attribution?.ops ?? [];
-		const hunks = attribution?.hunks ?? [];
+		const selected = file.selected.size > 0;
+		const attribution = file.attribution ?? (selected ? lineAttribution(file) : undefined);
 		const status = file.classification?.status ?? [];
-		const chosen = ops.filter(op => file.selected.has(op.id));
 		const review: string[] = [];
-		hunks.forEach((hunk, index) => {
+		attribution?.hunks.forEach((hunk, index) => {
 			const reviewOps = hunk.ops.filter(op => status[op.id] === "review" && !file.selected.has(op.id));
 			if (reviewOps.length === 0) return;
 			const reasons = new Set(
@@ -910,24 +1021,38 @@ export class Draft {
 			review.push(`  ? ${file.path}  hunk ${index + 1}: ${[...reasons].join("; ") || "needs review"}`);
 		});
 		// Edits the journal cannot replay leave every line unrecorded: the agent picks its own.
-		if (!file.attribution && chosen.length === 0 && file.editors.some(agent => this.scope.has(agent))) {
+		if (!file.attribution && !selected && file.editors.some(agent => this.scope.has(agent))) {
 			review.push(
 				`  ? ${file.path}  ${formatCounts(file.counts)}${modeChange(file)}; edited by ${file.editors.join(", ")}, but the edit record cannot be replayed`,
 			);
 		}
+		if (!attribution) return { review, outOfScopeAgents };
+		const { ops } = attribution;
+		// Use surviving owned edits: editors can include writes already committed or canceled out.
+		const inRow = (op: ChangeOp) =>
+			selected ? file.selected.has(op.id) : status[op.id] === "own" && !isPseudoActor(op.by);
+		let rowOps: ChangeOp[] | undefined;
 		for (const op of ops) {
 			if (status[op.id] === "other" && !isPseudoActor(op.by) && !this.scope.has(op.by)) outOfScopeAgents.add(op.by);
+			if (inRow(op)) (rowOps ??= []).push(op);
 		}
-		if (!attribution || chosen.length === 0) return { review, outOfScopeAgents };
-		const leftOut = ops.filter(op => !file.selected.has(op.id));
-		const owners = [...new Set(chosen.map(op => op.by))];
-		const mark = leftOut.length === 0 ? "✓" : "◐";
-		let line = `  ${mark} ${file.path}  ${formatCounts(countOps(file, attribution, chosen))}${modeChange(file)}`;
-		if (leftOut.length > 0) {
-			const others = [...new Set(leftOut.map(op => actorName(op.by)))];
-			line += ` of ${formatCounts(file.counts)}; left out: ${others.join(", ")}`;
+		if (!rowOps) return { review, outOfScopeAgents };
+		let details = `${formatCounts(countOps(file, attribution, rowOps))}${modeChange(file)}`;
+		const mixed = rowOps.length < ops.length;
+		if (mixed) {
+			const others = new Set<string>();
+			for (const op of ops) {
+				if (inRow(op)) continue;
+				const actor = actorName(op.by);
+				others.add(!selected && status[op.id] === "review" ? `${actor} (review)` : actor);
+			}
+			details += ` of ${formatCounts(file.counts)}; ${selected ? "left out" : "also"}: ${[...others].join(", ")}`;
 		}
-		return { selected: `${line}  [${owners.map(actorName).join(", ")}]`, review, outOfScopeAgents };
+		const owners = new Set<string>();
+		for (const op of rowOps) owners.add(op.by);
+		details += `  [${[...owners].map(actorName).join(", ")}]`;
+		if (!selected) return { review, outOfScopeAgents, leftOut: { details, mixed } };
+		return { selected: `  ${mixed ? "◐" : "✓"} ${file.path}  ${details}`, review, outOfScopeAgents };
 	}
 
 	/**

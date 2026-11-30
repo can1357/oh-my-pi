@@ -46,6 +46,14 @@ const ARG_BYTES: usize = 256;
 const ARG_ITEMS: usize = 64;
 /// Diagnostics kept (the newest).
 const DIAGS: usize = 8;
+/// Syntax nodes (about 250 lines) and source bytes of runtime-read scripts
+/// (`.`/`source`, `eval`, a nested shell's file) whose units a trace keeps
+/// whole. A unit read past either is elided: no source, syntax or nodes, and
+/// its events are not journaled, so a trace does not grow with the size of a
+/// sourced library or of one huge literal in it.
+const SCRIPT_NODES: usize = 1024;
+/// See [`SCRIPT_NODES`].
+const SCRIPT_BYTES: usize = 64 * 1024;
 
 /// A statement's state, derived at snapshot time.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -211,8 +219,23 @@ pub struct Unit {
 	/// Compiler-known wrapper bytes removed at the presentation boundary.
 	pub projection: u32,
 	/// The script a callout (`timeout`, `git`, `xargs`, …) submitted to run
-	/// its operands: host-generated, so the calling command stands for it.
+	/// its operands, or a script file the engine ran in place of the program
+	/// the command named (`ENOEXEC`): not command text, so the calling
+	/// command stands for it.
 	pub callout:    bool,
+	/// The command that ran the script this unit was read from (`eval`,
+	/// `.`, a nested shell) when the script is not literal in its command.
+	pub runner:     Option<Runner>,
+}
+
+/// A command of the trace, by unit index and node id: the one that ran a
+/// unit's script ([`Unit::runner`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Runner {
+	/// Index of its unit.
+	pub unit: u32,
+	/// Its node id in that unit.
+	pub node: u32,
 }
 
 impl Serialize for Unit {
@@ -235,6 +258,9 @@ impl Serialize for Unit {
 		}
 		if self.callout {
 			st.serialize_field("callout", &true)?;
+		}
+		if let Some(runner) = &self.runner {
+			st.serialize_field("runner", runner)?;
 		}
 		st.end()
 	}
@@ -299,6 +325,8 @@ struct UnitState {
 	placeholder: bool,
 	/// See [`Unit::callout`].
 	callout:     bool,
+	/// See [`Unit::runner`].
+	runner:      Option<Runner>,
 }
 
 #[derive(Debug)]
@@ -312,9 +340,9 @@ struct Inner {
 	run:          Option<RunId>,
 	root_vpid:    Option<Vpid>,
 	/// Exact membership learned from engine fork events, each marked when
-	/// it runs a callout's script ([`Unit::callout`]): the callout's
-	/// subshell, or a fork of it. Engine forks emit `run: None`;
-	/// API-created subshells have their own `RunId`.
+	/// it runs a callout's script or an executed script file
+	/// ([`Unit::callout`]): that shell, or a fork of it. Engine forks emit
+	/// `run: None`; API-created subshells have their own `RunId`.
 	vpids:        HashMap<Vpid, bool>,
 	vpid_order:   VecDeque<Vpid>,
 	runs:         HashSet<RunId>,
@@ -323,6 +351,16 @@ struct Inner {
 	by_id:        HashMap<Vpid, HashMap<(Option<u32>, UnitId), u32>>,
 	diags:        Vec<Diag>,
 	journal:      history::Journal,
+	/// [`SCRIPT_NODES`] and [`SCRIPT_BYTES`] left for runtime-read units.
+	script_room:  (usize, usize),
+	/// The one source-less unit every elided unit resolves to: a runtime-read
+	/// unit past [`SCRIPT_NODES`] or [`SCRIPT_BYTES`], or one defined in such a
+	/// unit. Its events are not journaled. Once set, every later runtime-read
+	/// unit is elided.
+	elided:       Option<u32>,
+	/// Keys of units mapped to [`Self::elided`], so a fork re-announcing one
+	/// (a subshell, command substitution or pipeline stage) maps it there too.
+	elided_keys:  HashSet<(Option<u32>, UnitId)>,
 	segment:      Option<SegmentState>,
 	next_segment: u32,
 	viz_cache:    viz::printer::Cache,
@@ -410,6 +448,9 @@ impl RunTrace {
 				by_id:        HashMap::new(),
 				diags:        Vec::new(),
 				journal:      history::Journal::default(),
+				script_room:  (SCRIPT_NODES, SCRIPT_BYTES),
+				elided:       None,
+				elided_keys:  HashSet::new(),
 				segment:      None,
 				next_segment: 0,
 				viz_cache:    viz::printer::Cache::default(),
@@ -590,13 +631,15 @@ impl EventSink for RunTrace {
 
 impl Inner {
 	/// Learn only explicit engine lineage; never infer ownership from output.
-	/// A fork inherits its parent's callout mark.
+	/// A fork inherits its parent's callout mark; an executed script file's
+	/// shell starts one.
 	fn descendants(&mut self, ev: &Event<'_>) {
 		let callout = self.vpids.get(&ev.vpid) == Some(&true);
 		match ev.data {
-			EventData::Subshell { child } | EventData::Background { pid: child, .. } => {
-				self.descendant(child, callout);
+			EventData::Subshell { child, script_file } => {
+				self.descendant(child, callout || script_file);
 			},
+			EventData::Background { pid: child, .. } => self.descendant(child, callout),
 			EventData::Pipeline { stages } => {
 				for &child in stages {
 					self.descendant(child, callout);
@@ -672,6 +715,14 @@ impl Inner {
 					parent
 						.map_or_else(|| Arc::clone(syntax), |parent| Arc::new(syntax.with_parent(parent)))
 				});
+				// A literal script is drawn at its word; only another one by
+				// the command that ran it.
+				let runner = cu.runner.filter(|_| parent.is_none()).and_then(|origin| {
+					Some(Runner {
+						unit: self.unit_index(origin.vpid, origin.span.unit)?,
+						node: origin.node,
+					})
+				});
 				// A fork of a callout's subshell re-announces the callout's
 				// units; a function body they reach keeps its definition's unit.
 				let callout = cu.parent.is_none()
@@ -688,6 +739,7 @@ impl Inner {
 					syntax,
 					root && Some(ev.vpid) == self.root_vpid,
 					callout,
+					runner,
 				);
 			},
 			EventData::Diag { code, message } => {
@@ -698,7 +750,12 @@ impl Inner {
 			},
 			_ => self.fold_node(ev, t),
 		}
-		if let Some(data) = history::HistoryData::of(ev) {
+		let elided = self.elided.is_some()
+			&& ev
+				.node()
+				.and_then(|node| self.unit_index(ev.vpid, node.unit))
+				== self.elided;
+		if !elided && let Some(data) = history::HistoryData::of(ev) {
 			let mut node = ev
 				.node()
 				.and_then(|node| {
@@ -847,6 +904,7 @@ impl Inner {
 				kids:        Vec::new(),
 				placeholder: true,
 				callout:     false,
+				runner:      None,
 			});
 			self.by_id.entry(ev.vpid).or_default().insert(key, u as u32);
 			u
@@ -883,6 +941,7 @@ impl Inner {
 		syntax: Option<Arc<syntax::UnitSyntax>>,
 		root: bool,
 		callout: bool,
+		runner: Option<Runner>,
 	) {
 		let mut mapped_nodes = Vec::new();
 		let mut exact_at = None;
@@ -929,6 +988,7 @@ impl Inner {
 			.map(|u| u as usize)
 			.filter(|&u| {
 				self.units[u].placeholder
+					|| Some(u as u32) == self.elided
 					|| self.units[u]
 						.syntax
 						.as_ref()
@@ -947,6 +1007,10 @@ impl Inner {
 				})
 			});
 		if let Some(u) = existing {
+			if Some(u as u32) == self.elided {
+				self.by_id.entry(vpid).or_default().insert(key, u as u32);
+				return;
+			}
 			let unit = &mut self.units[u];
 			if let Some(syntax) = syntax
 				&& unit.syntax.as_ref().is_none_or(|existing| {
@@ -968,6 +1032,7 @@ impl Inner {
 				unit.line = line;
 				unit.placeholder = false;
 				unit.callout = callout;
+				unit.runner = runner;
 			}
 			for (i, info) in nodes.iter().enumerate() {
 				match unit.nodes.get_mut(i) {
@@ -1012,8 +1077,48 @@ impl Inner {
 			self.by_id.entry(vpid).or_default().insert(key, u as u32);
 			return;
 		}
+		// A script read at runtime is kept whole only within its budget; a
+		// function it defines goes with it.
+		let runtime = runner.is_some() && !callout;
+		let elided = self.elided.is_some()
+			&& (runtime
+				|| self.elided_keys.contains(&key)
+				|| syntax
+					.as_ref()
+					.and_then(|syntax| syntax.parent)
+					.map(|parent| parent.unit)
+					== self.elided)
+			|| runtime && (nodes.len() > self.script_room.0 || source.len() > self.script_room.1);
+		if elided {
+			let u = *self.elided.get_or_insert_with(|| {
+				self.units.push(UnitState {
+					segment,
+					family: None,
+					id: None,
+					at: None,
+					line,
+					source: BString::default(),
+					syntax: None,
+					projection: 0,
+					nodes: Vec::new(),
+					kids: Vec::new(),
+					placeholder: false,
+					callout: false,
+					runner: None,
+				});
+				self.units.len() as u32 - 1
+			});
+			self.by_id.entry(vpid).or_default().insert(key, u);
+			self.elided_keys.insert(key);
+			return;
+		}
+		if runtime {
+			self.script_room.0 -= nodes.len();
+			self.script_room.1 -= source.len();
+		}
+		// A script a command ran is not the command text, whatever it holds.
 		let at = exact_at.or_else(|| {
-			if self.segment.is_none() && root {
+			if self.segment.is_none() && root && runner.is_none() {
 				self.locate(line, source)
 			} else {
 				None
@@ -1036,6 +1141,7 @@ impl Inner {
 			kids: nodes::statement_children(nodes, &parents),
 			placeholder: false,
 			callout,
+			runner,
 		});
 		self
 			.by_id
@@ -1105,6 +1211,7 @@ impl Inner {
 					syntax:     unit.syntax.clone(),
 					projection: unit.projection,
 					callout:    unit.callout,
+					runner:     unit.runner,
 				})
 				.collect(),
 			diags:             self.diags.clone(),
@@ -1176,6 +1283,9 @@ impl Serialize for UnitJson<'_> {
 		}
 		if unit.callout {
 			out.serialize_field("callout", &true)?;
+		}
+		if let Some(runner) = &unit.runner {
+			out.serialize_field("runner", runner)?;
 		}
 		out.end()
 	}

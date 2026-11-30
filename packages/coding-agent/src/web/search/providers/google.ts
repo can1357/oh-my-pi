@@ -1,6 +1,6 @@
 import type { AuthStorage } from "@oh-my-pi/pi-ai";
 import { type Element, parseHTML } from "@oh-my-pi/pi-utils/dom";
-import type { SearchResponse, SearchSource } from "../types";
+import type { SearchResponse } from "../types";
 import { SearchProviderError } from "../../../web/search/types";
 import { formatScraperQuery } from "../query";
 import { clampNumResults } from "../utils";
@@ -8,7 +8,7 @@ import type { SearchParams } from "./base";
 import { SearchProvider } from "./base";
 import type { LoadedHtmlPage } from "./browser-page";
 import { browserFetch } from "./browser-page";
-import { normalizeSearchText, withHardTimeout } from "./utils";
+import { normalizeSearchText, scraperFetchError, uniqueResultSources, withHardTimeout } from "./utils";
 
 const GOOGLE_HOME_URL = "https://www.google.com/";
 const GOOGLE_SEARCH_URL = "https://www.google.com/search";
@@ -133,12 +133,7 @@ async function callGoogleHtml(params: SearchParams, numResults: number): Promise
 			},
 		});
 	} catch (error) {
-		if (error instanceof SearchProviderError || params.signal?.aborted) throw error;
-		if (signal.aborted) {
-			throw new SearchProviderError("google", "Google browser search timed out.", 504);
-		}
-		const message = error instanceof Error ? error.message : String(error);
-		throw new SearchProviderError("google", `Google browser search failed: ${message}`, 503);
+		throw scraperFetchError("google", "Google browser search", error, signal, params.signal);
 	}
 
 	const blocked = blockReason(page);
@@ -166,16 +161,7 @@ async function callGoogleHtml(params: SearchParams, numResults: number): Promise
 export async function searchGoogle(params: SearchParams): Promise<SearchResponse> {
 	const numResults = clampNumResults(params.numSearchResults ?? params.limit, DEFAULT_NUM_RESULTS, MAX_NUM_RESULTS);
 	const html = await callGoogleHtml(params, numResults);
-	const parsed = parseHtmlResults(html);
-
-	const sources: SearchSource[] = [];
-	const seen = new Set<string>();
-	for (const result of parsed) {
-		if (seen.has(result.url)) continue;
-		seen.add(result.url);
-		sources.push({ title: result.title, url: result.url, snippet: result.snippet });
-		if (sources.length >= numResults) break;
-	}
+	const sources = uniqueResultSources(parseHtmlResults(html), numResults);
 
 	return { provider: "google", sources };
 }

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { MCPTransportError } from "@oh-my-pi/pi-coding-agent/mcp/errors";
 import { encodeHostError } from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
 import { HostLink } from "@oh-my-pi/pi-coding-agent/mcp/link";
-import type { MCPProgress } from "@oh-my-pi/pi-tui/tools/mcp";
+import type { MCPProgress } from "@oh-my-pi/pi-coding-agent/tools/mcp-progress";
 import { rejectionOf, trackUnhandled } from "../helpers/rejection";
 import { FakeHost, type Message, metaOf, paramsOf, REMOTE_SPEC, settled, unauthorized } from "./link-fake-host";
 
@@ -156,40 +156,35 @@ describe("HostLink request deadlines and cancellation", () => {
 		}
 	});
 
-	it("ends a subscription the host never acknowledges at the deadline, and cancels it there", async () => {
+	it("ends a subscription the host never acknowledges at the deadline, and keeps an acknowledged one open", async () => {
 		vi.useFakeTimers();
 		const link = await connected(150);
-		const outcome = rejectionOf(link.request("subscriptions/listen", { notifications: { toolsListChanged: true } }));
-		const listen = sent("subscriptions/listen");
-
-		vi.advanceTimersByTime(150);
-
-		expect(await outcome).toMatchObject({ failure: "timeout", message: "Request timeout after 150ms" });
-		expect(cancellations()).toEqual([{ requestId: listen.id, reason: "Request timed out after 150ms" }]);
-	});
-
-	it("keeps an acknowledged subscription open however long it lasts", async () => {
-		vi.useFakeTimers();
-		const link = await connected(150);
+		const listen = (signal?: AbortSignal) =>
+			rejectionOf(link.request("subscriptions/listen", { notifications: { toolsListChanged: true } }, { signal }));
+		const unacknowledged = listen();
+		const dropped = sent("subscriptions/listen");
 		const caller = new AbortController();
 		let over = false;
-		const stream = rejectionOf(
-			link.request("subscriptions/listen", { notifications: { toolsListChanged: true } }, { signal: caller.signal }),
-		).finally(() => {
+		const stream = listen(caller.signal).finally(() => {
 			over = true;
 		});
-		const listen = sent("subscriptions/listen");
+		const kept = sent("subscriptions/listen");
 
 		vi.advanceTimersByTime(100);
-		host.tunnel.acknowledge(listen);
+		host.tunnel.acknowledge(kept);
+		vi.advanceTimersByTime(50);
+		expect(await unacknowledged).toMatchObject({ failure: "timeout", message: "Request timeout after 150ms" });
+		expect(cancellations()).toEqual([{ requestId: dropped.id, reason: "Request timed out after 150ms" }]);
+
 		vi.advanceTimersByTime(3_600_000);
 		await Promise.resolve();
 		expect(over).toBe(false);
-		expect(cancellations()).toEqual([]);
-
 		caller.abort(new Error("done listening"));
 		expect(await stream).toEqual(new Error("done listening"));
-		expect(cancellations()).toEqual([{ requestId: listen.id, reason: "Request cancelled by the client" }]);
+		expect(cancellations()).toEqual([
+			{ requestId: dropped.id, reason: "Request timed out after 150ms" },
+			{ requestId: kept.id, reason: "Request cancelled by the client" },
+		]);
 	});
 
 	it("counts the wait for a re-attach against the request's deadline and ends it with the caller's signal", async () => {
@@ -348,16 +343,11 @@ describe("HostLink request deadlines and cancellation", () => {
 		const link = await connected();
 		let calls = 0;
 		const sibling: MCPProgress[] = [];
-		const throwing = link.request(
-			"tools/call",
-			{ name: "a" },
-			{
-				onProgress: () => {
-					calls++;
-					throw new Error("consumer failed");
-				},
-			},
-		);
+		const onProgress = () => {
+			calls++;
+			throw new Error("consumer failed");
+		};
+		const throwing = link.request("tools/call", { name: "a" }, { onProgress });
 		const first = sent("tools/call");
 		const quiet = link.request("tools/call", { name: "b" }, { onProgress: update => sibling.push(update) });
 		const second = sent("tools/call");
@@ -400,19 +390,7 @@ describe("HostLink request deadlines and cancellation", () => {
 		const pending = link.request("tools/call", { name: "slow" }, { onProgress: update => updates.push(update) });
 		const first = host.tunnel;
 		const original = await first.next("tools/call");
-		first.push({
-			id: original.id,
-			error: encodeHostError(
-				new MCPTransportError({
-					transport: "http",
-					stage: "receive",
-					failure: "http_status",
-					message: "HTTP 401: expired",
-					retryable: false,
-					code: 401,
-				}),
-			),
-		});
+		first.push({ id: original.id, error: encodeHostError(unauthorized()) });
 		const second = await host.attached(2);
 		const retry = await second.next("tools/call");
 		// Progress for the request the server refused must not be taken for the retry's.

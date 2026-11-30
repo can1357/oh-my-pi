@@ -6,6 +6,7 @@ import type { ToolCall } from "@oh-my-pi/pi-ai";
 import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import type { GhToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/github";
 import {
 	buildSearchDateQualifier,
 	GithubTool,
@@ -20,10 +21,9 @@ import {
 	tryResolveCurrentRepoFresh,
 } from "@oh-my-pi/pi-coding-agent/tools/gh-common";
 import { sanitizeRemoteName } from "@oh-my-pi/pi-coding-agent/tools/gh-pr-checkout";
-import { resetForTests as resetGithubCache } from "@oh-my-pi/pi-coding-agent/tools/github-cache";
+import { getCached, putCached, resetForTests as resetGithubCache } from "@oh-my-pi/pi-coding-agent/tools/github-cache";
+import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { github } from "@oh-my-pi/pi-coding-agent/utils/github";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
-import type { GhToolDetails } from "@oh-my-pi/pi-tui/tools/github";
 import { withRepoLock } from "@oh-my-pi/pi-coding-agent/utils/repo-lock";
 import type { VcsGitRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
@@ -33,31 +33,19 @@ import { mockSchedulerWaitWithClock } from "../helpers/mock-scheduler-clock";
 const TINY_PNG_BASE64 =
 	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
 
-// Isolate every `git` invocation in this file from the developer's host
-// configuration. The fixture spawns dozens of git subprocesses against tiny
-// throwaway repos; any leak from `~/.gitconfig` or system config (LFS filters,
-// commit signing, hook paths, credential helpers, custom default branches)
-// turns "git add" / "git commit" / "git push" into prompts or hard failures
-// that are unrelated to what we're testing.
-//
-// Set these on `process.env` so they apply to both the local `runGit` helper
-// AND the impl's `git.ts::runCommand`, which spreads `process.env` into every
-// spawn. `/dev/null` is the documented way to tell git "use no config from
-// this scope". `GIT_TERMINAL_PROMPT=0` + `GIT_ASKPASS=true` guarantee git
-// never blocks on stdin waiting for credentials or a GPG passphrase.
+// Isolate every `git` this file spawns (the local `runGit` and the impl's, which spreads `process.env`) from the
+// host's configuration: LFS filters, signing, hooks, credential helpers or a custom default branch turn add/commit/
+// push into prompts or failures. `XDG_CONFIG_HOME` would re-discover a global config, so it is cleared too.
 process.env.GIT_CONFIG_GLOBAL = "/dev/null";
 process.env.GIT_CONFIG_SYSTEM = "/dev/null";
 process.env.GIT_CONFIG_NOSYSTEM = "1";
 process.env.GIT_TERMINAL_PROMPT = "0";
 process.env.GIT_ASKPASS = "true";
-// `XDG_CONFIG_HOME`, if set, lets git re-discover a global config under
-// `$XDG_CONFIG_HOME/git/config` even after we pin `GIT_CONFIG_GLOBAL`. Clear
-// it so the override is absolute.
 delete process.env.XDG_CONFIG_HOME;
 
 function createSession(
-	cwd: string = "/tmp/test",
-	settings: Settings = Settings.isolated({ "github.enabled": true }),
+	cwd = "/tmp/test",
+	settings = Settings.isolated({ "github.enabled": true }),
 	artifactsDir?: string,
 ): ToolSession {
 	let nextArtifactId = 0;
@@ -68,15 +56,60 @@ function createSession(
 		getArtifactsDir: () => artifactsDir ?? null,
 		allocateOutputArtifact: artifactsDir
 			? async () => {
-					const artifactId = String(nextArtifactId++);
-					return {
-						id: artifactId,
-						path: path.join(artifactsDir, spillFileName(artifactId)),
-					};
+					const id = String(nextArtifactId++);
+					return { id, path: path.join(artifactsDir, spillFileName(id)) };
 				}
 			: undefined,
 		getSessionSpawns: () => null,
 		settings,
+	};
+}
+
+const ghTool = (cwd?: string) => new GithubTool(createSession(cwd));
+
+function textOf(result: { content: Array<{ type: string; text?: string }> }): string {
+	const first = result.content[0];
+	return first?.type === "text" ? (first.text ?? "") : "";
+}
+
+/** Runs `params` through the tool's schema validation first, as a model tool call would. */
+async function executeValidated(tool: GithubTool, id: string, args: Record<string, unknown>) {
+	const request: ToolCall = { type: "toolCall", id, name: tool.name, arguments: args };
+	return tool.execute(id, tool.parameters.assert(validateToolArguments(tool, request)));
+}
+
+const mockJson = (value: unknown) => vi.spyOn(github, "json").mockResolvedValue(value as never);
+
+/** `gh api` argv of the spy's `index`th call. */
+const argsOf = (spy: { mock: { calls: Array<unknown[]> } }, index = 0) =>
+	(spy.mock.calls[index]?.[1] ?? []) as string[];
+
+/** A `json` mock whose first call aborts `abort` so a run_watch stops after its first poll. */
+function abortAfterFirstPoll(abort: AbortController, response: unknown) {
+	return vi.spyOn(github, "json").mockImplementation((async () => {
+		abort.abort();
+		return response;
+	}) as unknown as typeof github.json);
+}
+
+const mockCwdGit = () =>
+	vi.spyOn(vcs, "git").mockReturnValue({
+		currentBranch: async () => "main",
+		headSha: async () => "c215f3a91217c215f3a91217c215f3a91217c215",
+	} as unknown as VcsGitRepo);
+
+function runSnapshot(repo: string, id: number, overrides: Record<string, unknown> = {}) {
+	return {
+		id,
+		name: "CI",
+		display_title: "run",
+		status: "completed",
+		conclusion: "success",
+		head_branch: "main",
+		created_at: "2026-06-05T10:00:00Z",
+		updated_at: "2026-06-05T10:05:00Z",
+		html_url: `https://github.com/${repo}/actions/runs/${id}`,
+		...overrides,
 	};
 }
 
@@ -94,13 +127,11 @@ function runGit(cwd: string, args: string[]): string {
 		},
 	});
 	if (result.exitCode !== 0) {
-		const stderr = new TextDecoder().decode(result.stderr).trim();
-		const stdout = new TextDecoder().decode(result.stdout).trim();
-		const detail = stderr || stdout || `exit code ${result.exitCode}`;
+		const detail =
+			result.stderr.toString().trim() || result.stdout.toString().trim() || `exit code ${result.exitCode}`;
 		throw new Error(`git ${args.join(" ")} failed: ${detail}`);
 	}
-
-	return new TextDecoder().decode(result.stdout).trim();
+	return result.stdout.toString().trim();
 }
 
 interface PrFixture {
@@ -114,11 +145,8 @@ interface PrFixture {
 	otherRefOid: string;
 }
 
-// Building the fixture is the dominant setup cost in this file. Build one
-// immutable template in `beforeAll`, using bare clones instead of repeatedly
-// pushing each branch, then materialize independent per-test copies via `fs.cp`.
-// Each copy is an independent repo tree, so mutating tests cannot contaminate
-// one another.
+// Building the fixture dominates setup: build one immutable template in `beforeAll` (bare clones instead of a push
+// per branch), then copy an independent tree per test group with `fs.cp`.
 let prFixtureTemplate: PrFixture | null = null;
 
 async function buildPrFixtureTemplate(): Promise<PrFixture> {
@@ -127,33 +155,27 @@ async function buildPrFixtureTemplate(): Promise<PrFixture> {
 	const originBare = path.join(baseDir, "origin.git");
 	const forkBare = path.join(baseDir, "fork.git");
 	const headRefName = "feature/contributor-fix";
+	const otherRefName = "feature/another";
+	const commitOn = async (branch: string, from: string[], file: string, content: string, message: string) => {
+		runGit(repoRoot, ["checkout", "-b", branch, ...from]);
+		await fs.writeFile(path.join(repoRoot, file), content);
+		runGit(repoRoot, ["add", file]);
+		runGit(repoRoot, ["commit", "-m", message]);
+		return runGit(repoRoot, ["rev-parse", "HEAD"]);
+	};
 
 	await fs.mkdir(repoRoot, { recursive: true });
 	runGit(baseDir, ["init", "-b", "main", repoRoot]);
-	// createPrFixture copies this tree with fs.cp; a background
-	// `git maintenance run --auto` lock would race the copy.
+	// A background `git maintenance run --auto` lock would race the fs.cp copies.
 	runGit(repoRoot, ["config", "maintenance.auto", "false"]);
 	runGit(repoRoot, ["config", "gc.auto", "0"]);
 	await fs.writeFile(path.join(repoRoot, "README.md"), "base\n");
 	runGit(repoRoot, ["add", "README.md"]);
 	runGit(repoRoot, ["commit", "-m", "base commit"]);
-
-	runGit(repoRoot, ["checkout", "-b", headRefName]);
-	await fs.writeFile(path.join(repoRoot, "README.md"), "base\nfeature\n");
-	runGit(repoRoot, ["commit", "-am", "feature commit"]);
-	const headRefOid = (await fs.readFile(path.join(repoRoot, ".git", "refs", "heads", headRefName), "utf8")).trim();
-
-	const otherRefName = "feature/another";
-	runGit(repoRoot, ["checkout", "-b", otherRefName, "main"]);
-	await fs.writeFile(path.join(repoRoot, "OTHER.md"), "other\n");
-	runGit(repoRoot, ["add", "OTHER.md"]);
-	runGit(repoRoot, ["commit", "-m", "another commit"]);
-	const otherRefOid = (await fs.readFile(path.join(repoRoot, ".git", "refs", "heads", otherRefName), "utf8")).trim();
+	const headRefOid = await commitOn(headRefName, [], "README.md", "base\nfeature\n", "feature commit");
+	const otherRefOid = await commitOn(otherRefName, ["main"], "OTHER.md", "other\n", "another commit");
 	runGit(repoRoot, ["checkout", "main"]);
 
-	// Local bare clones copy every prepared branch in one process each. The old
-	// setup initialized both remotes and then paid a separate push for main and
-	// every feature branch.
 	runGit(baseDir, ["clone", "--bare", repoRoot, originBare]);
 	runGit(baseDir, ["clone", "--bare", repoRoot, forkBare]);
 	runGit(repoRoot, ["remote", "add", "origin", originBare]);
@@ -176,11 +198,8 @@ async function createPrFixture(): Promise<PrCheckoutFixture> {
 	const repoRoot = path.join(baseDir, "repo");
 	const originBare = path.join(baseDir, "origin.git");
 	const forkBare = path.join(baseDir, "fork.git");
-
 	await fs.cp(template.baseDir, baseDir, { recursive: true });
-	// Remote URLs in the copied repo still point at the template's absolute
-	// `origin.git`/`fork.git`. Repoint them at this copy so pushes/fetches stay
-	// isolated and `remote get-url` assertions match the returned paths.
+	// The copied remotes still point at the template's bare repos.
 	runGit(repoRoot, ["remote", "set-url", "origin", originBare]);
 	runGit(repoRoot, ["remote", "set-url", "forksrc", forkBare]);
 
@@ -192,18 +211,14 @@ async function createPrFixture(): Promise<PrCheckoutFixture> {
 	resetGithubCache();
 
 	return {
+		...template,
 		baseDir,
 		repoRoot,
 		originBare,
 		forkBare,
-		headRefName: template.headRefName,
-		headRefOid: template.headRefOid,
-		otherRefName: template.otherRefName,
-		otherRefOid: template.otherRefOid,
 		worktreesDir,
 		cleanup: async () => {
-			// A real pr_push opens the cache singleton to invalidate PR rows.
-			// Close its SQLite handle before removing the fixture on Windows.
+			// A real pr_push opens the cache singleton; close its SQLite handle before removal on Windows.
 			resetGithubCache();
 			if (previousWorktreesDir === undefined) delete process.env.OMP_WORKTREE_DIR;
 			else process.env.OMP_WORKTREE_DIR = previousWorktreesDir;
@@ -214,16 +229,10 @@ async function createPrFixture(): Promise<PrCheckoutFixture> {
 	};
 }
 
-/**
- * Compute the auto-derived worktree path for a given primary repo root and
- * local branch name, mirroring the encoding used by `pr_checkout`. Resolves
- * symlinks (matches the production `fs.realpath` step) so assertions match
- * the value rendered into the tool result.
- */
-async function expectedWorktreePath(worktreesDir: string, primaryRoot: string, localBranch: string): Promise<string> {
-	const prNumber = localBranch.replace(/^pr-/, "");
-	const segment = `${prNumber}-${hashPath(primaryRoot)}`;
-	return fs.realpath(path.join(worktreesDir, segment));
+/** The worktree path pr_checkout derives for `prNumber`, symlinks resolved as the tool result renders it. */
+function expectedWorktreePath(fixture: PrCheckoutFixture, prNumber: number): Promise<string> {
+	const primaryRoot = vcs.requireGit(fixture.repoRoot).primaryRoot() ?? fixture.repoRoot;
+	return fs.realpath(path.join(fixture.worktreesDir, `${prNumber}-${hashPath(primaryRoot)}`));
 }
 
 describe("sanitizeRemoteName", () => {
@@ -234,48 +243,24 @@ describe("sanitizeRemoteName", () => {
 });
 
 describe("parsePrUnifiedDiff", () => {
-	it("parses quoted diff headers instead of falling back to unknown paths", () => {
-		const diff = [
-			'diff --git "a/src/file with spaces.ts" "b/src/file with spaces.ts"',
-			"index 0000000..1111111 100644",
-			'--- "a/src/file with spaces.ts"',
-			'+++ "b/src/file with spaces.ts"',
-			"@@ -1 +1 @@",
-			"-old",
-			"+new",
-		].join("\n");
-
-		const parsed = parsePrUnifiedDiff(diff);
-
+	it.each([
+		[
+			"quoted diff headers",
+			['diff --git "a/src/f s.ts" "b/src/f s.ts"', "index 0..1 100644", '--- "a/src/f s.ts"', '+++ "b/src/f s.ts"'],
+			["-old", "+new"],
+			"src/f s.ts",
+		],
+		[
+			"hunk lines whose content starts with file-header markers",
+			["diff --git a/h.md b/h.md", "index 0..1 100644", "--- a/h.md", "+++ b/h.md"],
+			["---- removed heading marker", "++++ added heading marker"],
+			"h.md",
+		],
+	])("parses %s", (_label, header, hunk, expectedPath) => {
+		const parsed = parsePrUnifiedDiff([...header, "@@ -1 +1 @@", ...hunk].join("\n"));
 		expect(parsed.files).toHaveLength(1);
-		expect(parsed.files[0]).toMatchObject({
-			path: "src/file with spaces.ts",
-			additions: 1,
-			deletions: 1,
-			changeType: "modified",
-		});
+		expect(parsed.files[0]).toMatchObject({ path: expectedPath, additions: 1, deletions: 1, changeType: "modified" });
 		expect(parsed.files[0]?.oldPath).toBeUndefined();
-	});
-
-	it("counts hunk lines whose content starts with file-header markers", () => {
-		const diff = [
-			"diff --git a/src/headings.md b/src/headings.md",
-			"index 0000000..1111111 100644",
-			"--- a/src/headings.md",
-			"+++ b/src/headings.md",
-			"@@ -1 +1 @@",
-			"---- removed heading marker",
-			"++++ added heading marker",
-		].join("\n");
-
-		const parsed = parsePrUnifiedDiff(diff);
-
-		expect(parsed.files[0]).toMatchObject({
-			path: "src/headings.md",
-			additions: 1,
-			deletions: 1,
-			changeType: "modified",
-		});
 	});
 });
 
@@ -284,113 +269,73 @@ describe("getOrFetchPrDiff diff-too-large fallback", () => {
 		vi.restoreAllMocks();
 	});
 
-	function http406(): Error {
-		return new Error(
-			"could not find pull request diff: HTTP 406: Sorry, the diff exceeded the maximum number of lines (20000)",
-		);
-	}
+	const fetchDiff = (number: number) =>
+		getOrFetchPrDiff({ cwd: "/tmp/test", repo: "owner/repo", number, cacheAuthKey: null });
+	const mockHttp406 = () =>
+		vi
+			.spyOn(github, "text")
+			.mockRejectedValue(
+				new Error(
+					"could not find pull request diff: HTTP 406: Sorry, the diff exceeded the maximum number of lines (20000)",
+				),
+			);
 
 	it("reassembles a unified diff from the per-file API when gh pr diff returns HTTP 406", async () => {
-		vi.spyOn(github, "text").mockRejectedValue(http406());
+		mockHttp406();
+		const files = [
+			{
+				filename: "src/big.ts",
+				status: "modified",
+				additions: 2,
+				deletions: 1,
+				patch: "@@ -1,2 +1,3 @@\n-old\n+one\n+two",
+			},
+			{ filename: "src/added.ts", status: "added", additions: 1, deletions: 0, patch: "@@ -0,0 +1 @@\n+brand new" },
+			// A patch GitHub omitted keeps the file visible; a path with a header delimiter is quoted.
+			{ filename: "assets/logo.png", status: "modified", additions: 0, deletions: 0 },
+			{
+				filename: "dir b/file.ts",
+				status: "modified",
+				additions: 1,
+				deletions: 1,
+				patch: "@@ -1 +1 @@\n-old\n+new",
+			},
+		];
 		const jsonSpy = vi
 			.spyOn(github, "json")
-			.mockResolvedValueOnce({ changed_files: 2 } as never)
-			.mockResolvedValueOnce([
-				{
-					filename: "src/big.ts",
-					status: "modified",
-					additions: 2,
-					deletions: 1,
-					patch: "@@ -1,2 +1,3 @@\n-old\n+new one\n+new two",
-				},
-				{
-					filename: "src/added.ts",
-					status: "added",
-					additions: 1,
-					deletions: 0,
-					patch: "@@ -0,0 +1 @@\n+brand new",
-				},
-			] as unknown as never);
+			.mockResolvedValueOnce({ changed_files: files.length } as never)
+			.mockResolvedValueOnce(files as never);
 
-		const result = await getOrFetchPrDiff({
-			cwd: "/tmp/test",
-			repo: "owner/repo",
-			number: 79,
-			cacheAuthKey: null,
-		});
+		const { payload } = await fetchDiff(79);
 
-		expect(result.payload.files.map(f => f.path)).toEqual(["src/big.ts", "src/added.ts"]);
-		expect(result.payload.files[0]).toMatchObject({ additions: 2, deletions: 1, changeType: "modified" });
-		expect(result.payload.files[1]).toMatchObject({ additions: 1, deletions: 0, changeType: "added" });
-		// The reassembled diff parses through parsePrUnifiedDiff identically.
-		expect(result.payload.unified).toContain("diff --git a/src/big.ts b/src/big.ts");
-		expect(result.payload.unified).toContain("new file mode");
+		expect(payload.files).toMatchObject([
+			{ path: "src/big.ts", additions: 2, deletions: 1, changeType: "modified" },
+			{ path: "src/added.ts", additions: 1, deletions: 0, changeType: "added" },
+			{ path: "assets/logo.png" },
+			{ path: "dir b/file.ts", additions: 1, deletions: 1 },
+		]);
+		expect(payload.unified).toContain("diff --git a/src/big.ts b/src/big.ts");
+		expect(payload.unified).toContain("new file mode");
+		expect(payload.unified).toContain("patch unavailable");
+		expect(payload.unified).toContain('diff --git "a/dir b/file.ts" "b/dir b/file.ts"');
 		// The metadata lookup precedes the files endpoint.
-		expect(jsonSpy.mock.calls[1]?.[1]).toContain("/repos/owner/repo/pulls/79/files");
-	});
-
-	it("keeps files with omitted patches visible instead of dropping them", async () => {
-		vi.spyOn(github, "text").mockRejectedValue(http406());
-		vi.spyOn(github, "json")
-			.mockResolvedValueOnce({ changed_files: 1 } as never)
-			.mockResolvedValueOnce([
-				{ filename: "assets/logo.png", status: "modified", additions: 0, deletions: 0 },
-			] as unknown as never);
-
-		const result = await getOrFetchPrDiff({
-			cwd: "/tmp/test",
-			repo: "owner/repo",
-			number: 80,
-			cacheAuthKey: null,
-		});
-
-		expect(result.payload.files.map(f => f.path)).toEqual(["assets/logo.png"]);
-		expect(result.payload.unified).toContain("patch unavailable");
-	});
-
-	it("preserves paths containing a diff-header delimiter", async () => {
-		vi.spyOn(github, "text").mockRejectedValue(http406());
-		vi.spyOn(github, "json")
-			.mockResolvedValueOnce({ changed_files: 1 } as never)
-			.mockResolvedValueOnce([
-				{
-					filename: "dir b/file.ts",
-					status: "modified",
-					additions: 1,
-					deletions: 1,
-					patch: "@@ -1 +1 @@\n-old\n+new",
-				},
-			] as unknown as never);
-
-		const result = await getOrFetchPrDiff({
-			cwd: "/tmp/test",
-			repo: "owner/repo",
-			number: 83,
-			cacheAuthKey: null,
-		});
-
-		expect(result.payload.files[0]).toMatchObject({ path: "dir b/file.ts", additions: 1, deletions: 1 });
-		expect(result.payload.unified).toContain('diff --git "a/dir b/file.ts" "b/dir b/file.ts"');
+		expect(argsOf(jsonSpy, 1)).toContain("/repos/owner/repo/pulls/79/files");
 	});
 
 	it("rejects instead of silently reviewing a PR beyond the files API cap", async () => {
-		vi.spyOn(github, "text").mockRejectedValue(http406());
-		const jsonSpy = vi.spyOn(github, "json").mockResolvedValueOnce({ changed_files: 3001 } as never);
+		mockHttp406();
+		const jsonSpy = mockJson({ changed_files: 3001 });
 
-		await expect(
-			getOrFetchPrDiff({ cwd: "/tmp/test", repo: "owner/repo", number: 82, cacheAuthKey: null }),
-		).rejects.toThrow("exceeding GitHub's 3000-file limit");
+		await expect(fetchDiff(82)).rejects.toThrow("exceeding GitHub's 3000-file limit");
 		expect(jsonSpy.mock.calls).toHaveLength(1);
-		expect(jsonSpy.mock.calls[0]?.[1]).toContain("/repos/owner/repo/pulls/82");
+		expect(argsOf(jsonSpy)).toContain("/repos/owner/repo/pulls/82");
 	});
 
 	it("propagates non-406 errors without hitting the files endpoint", async () => {
 		vi.spyOn(github, "text").mockRejectedValue(new Error("authentication required"));
 		const jsonSpy = vi.spyOn(github, "json");
 
-		await expect(
-			getOrFetchPrDiff({ cwd: "/tmp/test", repo: "owner/repo", number: 81, cacheAuthKey: null }),
-		).rejects.toThrow("authentication required");
+		await expect(fetchDiff(81)).rejects.toThrow("authentication required");
 		expect(jsonSpy).not.toHaveBeenCalled();
 	});
 });
@@ -400,76 +345,52 @@ describe("GitHub command runner", () => {
 		vi.restoreAllMocks();
 	});
 
-	it("preserves structured API validation details hidden by generic stderr", async () => {
-		vi.spyOn(github, "run").mockResolvedValue({
-			exitCode: 1,
-			stdout: JSON.stringify({
-				message: "Validation Failed",
-				errors: [
-					{
-						message:
-							"The search contains only logical operators without search terms. " +
-							"Logical operators only apply to text, not to qualifiers.",
-					},
-				],
-			}),
-			stderr: "gh: Validation Failed (HTTP 422)",
-		});
-
-		await expect(github.json("/tmp", ["api", "-X", "GET", "/search/issues"])).rejects.toThrow(
-			"gh: Validation Failed (HTTP 422)\n" +
-				"GitHub details:\n" +
-				"- The search contains only logical operators without search terms. " +
-				"Logical operators only apply to text, not to qualifiers.",
-		);
-	});
-
-	it("formats structured API field errors that carry no message", async () => {
-		vi.spyOn(github, "run").mockResolvedValue({
-			exitCode: 1,
-			stdout: JSON.stringify({
-				message: "Validation Failed",
-				errors: [{ resource: "Search", field: "q", code: "missing" }],
-			}),
-			stderr: "gh: Validation Failed (HTTP 422)",
-		});
-
-		await expect(github.json("/tmp", ["api", "-X", "GET", "/search/issues"])).rejects.toThrow(
+	const searchOperatorsOnly =
+		"The search contains only logical operators without search terms. Logical operators only apply to text, not to qualifiers.";
+	const missingField = "Field 'fieldThatDoesNotExist' doesn't exist on type 'Repository'";
+	it.each([
+		[
+			"preserves structured API validation details hidden by generic stderr",
+			{ message: "Validation Failed", errors: [{ message: searchOperatorsOnly }] },
+			"gh: Validation Failed (HTTP 422)",
+			`gh: Validation Failed (HTTP 422)\nGitHub details:\n- ${searchOperatorsOnly}`,
+		],
+		[
+			"formats structured API field errors that carry no message",
+			{ message: "Validation Failed", errors: [{ resource: "Search", field: "q", code: "missing" }] },
+			"gh: Validation Failed (HTTP 422)",
 			"gh: Validation Failed (HTTP 422)\nGitHub details:\n- Search.q: missing",
+		],
+		[
+			"does not duplicate structured details already rendered by gh",
+			{ errors: [{ message: missingField }] },
+			`gh: ${missingField}`,
+			`gh: ${missingField}`,
+		],
+		[
+			"retains the existing error when stdout is not structured JSON",
+			"upstream proxy returned HTML",
+			"gh: request failed (HTTP 502)",
+			"gh: request failed (HTTP 502)",
+		],
+		[
+			"preserves translated authentication failures without extra API details",
+			{ message: "Bad credentials" },
+			"gh: To authenticate, run gh auth login",
+			"GitHub CLI is not authenticated. Run `gh auth login`.",
+		],
+	])("%s", async (_label, stdout, stderr, expected) => {
+		vi.spyOn(github, "run").mockResolvedValue({
+			exitCode: 1,
+			stdout: typeof stdout === "string" ? stdout : JSON.stringify(stdout),
+			stderr,
+		});
+		const error = await github.json("/tmp", ["api", "/user"]).then(
+			() => undefined,
+			(caught: unknown) => caught,
 		);
-	});
-
-	it("does not duplicate structured details already rendered by gh", async () => {
-		const detail = "Field 'fieldThatDoesNotExist' doesn't exist on type 'Repository'";
-		vi.spyOn(github, "run").mockResolvedValue({
-			exitCode: 1,
-			stdout: JSON.stringify({ errors: [{ message: detail }] }),
-			stderr: `gh: ${detail}`,
-		});
-
-		await expect(github.json("/tmp", ["api", "graphql"])).rejects.toThrow(new RegExp(`^gh: ${detail}$`));
-	});
-
-	it("retains the existing error when stdout is not structured JSON", async () => {
-		vi.spyOn(github, "run").mockResolvedValue({
-			exitCode: 1,
-			stdout: "upstream proxy returned HTML",
-			stderr: "gh: request failed (HTTP 502)",
-		});
-
-		await expect(github.json("/tmp", ["api", "-X", "GET", "/user"])).rejects.toThrow("gh: request failed (HTTP 502)");
-	});
-
-	it("preserves translated authentication failures without extra API details", async () => {
-		vi.spyOn(github, "run").mockResolvedValue({
-			exitCode: 1,
-			stdout: JSON.stringify({ message: "Bad credentials" }),
-			stderr: "gh: To authenticate, run gh auth login",
-		});
-
-		await expect(github.json("/tmp", ["api", "/user"])).rejects.toThrow(
-			/^GitHub CLI is not authenticated\. Run `gh auth login`\.$/,
-		);
+		expect(error).toBeInstanceOf(Error);
+		expect((error as Error).message).toBe(expected);
 	});
 });
 
@@ -479,10 +400,8 @@ describe("github tool", () => {
 	});
 
 	afterAll(async () => {
-		if (prFixtureTemplate) {
-			await removeWithRetries(prFixtureTemplate.baseDir);
-			prFixtureTemplate = null;
-		}
+		if (prFixtureTemplate) await removeWithRetries(prFixtureTemplate.baseDir);
+		prFixtureTemplate = null;
 	});
 
 	afterEach(() => {
@@ -491,315 +410,324 @@ describe("github tool", () => {
 	});
 
 	it("formats repository metadata into readable text", async () => {
-		vi.spyOn(github, "json").mockResolvedValue({
+		mockJson({
 			nameWithOwner: "cli/cli",
 			description: "GitHub CLI",
 			url: "https://github.com/cli/cli",
 			defaultBranchRef: { name: "trunk" },
-			homepageUrl: "https://cli.github.com",
-			forkCount: 1234,
-			isArchived: false,
-			isFork: false,
-			primaryLanguage: { name: "Go" },
 			repositoryTopics: [{ name: "cli" }, { name: "github" }],
 			stargazerCount: 4567,
-			updatedAt: "2026-04-01T10:00:00Z",
-			viewerPermission: "WRITE",
-			visibility: "PUBLIC",
 		});
 
-		const tool = new GithubTool(createSession());
-		const result = await tool.execute("repo-view", { op: "repo_view", repo: "cli/cli" });
-		const text = result.content[0]?.type === "text" ? result.content[0].text : "";
+		const text = textOf(await ghTool().execute("repo-view", { op: "repo_view", repo: "cli/cli" }));
 
-		expect(text).toContain("# cli/cli");
-		expect(text).toContain("GitHub CLI");
-		expect(text).toContain("Default branch: trunk");
-		expect(text).toContain("Stars: 4567");
-		expect(text).toContain("Topics: cli, github");
+		for (const part of ["# cli/cli", "GitHub CLI", "Default branch: trunk", "Stars: 4567", "Topics: cli, github"]) {
+			expect(text).toContain(part);
+		}
 	});
 
-	it("reads repository text through GitHub's JSON contents API", async () => {
-		const jsonSpy = vi.spyOn(github, "json").mockResolvedValue({
-			type: "file",
-			encoding: "base64",
-			size: 20,
-			content: Buffer.from('{"version":"16.3.11"}\n').toString("base64"),
-			html_url: "https://github.com/can1357/oh-my-pi/blob/main/packages/coding-agent/package.json",
-		});
-		const tool = new GithubTool(createSession());
-		const result = await tool.execute("file-read", {
-			op: "file_read",
-			repo: "can1357/oh-my-pi",
-			branch: "main",
-			path: "packages/coding-agent/package.json",
-		});
-		const text = result.content[0]?.type === "text" ? result.content[0].text : "";
+	describe("file_read", () => {
+		const read = (tool: GithubTool, repo: string, filePath: string) =>
+			tool.execute("file-read", { op: "file_read", repo, branch: "main", path: filePath });
 
-		expect(text).toBe('{"version":"16.3.11"}\n');
-		expect(jsonSpy).toHaveBeenCalledWith(
-			"/tmp/test",
-			[
-				"api",
-				"/repos/can1357/oh-my-pi/contents/packages/coding-agent/package.json",
-				"--method",
-				"GET",
-				"-H",
-				"Accept: application/vnd.github+json",
-				"-H",
-				"Accept-Encoding: identity",
-				"-f",
-				"ref=main",
-			],
-			undefined,
-			{ repoProvided: true, trimOutput: false },
-		);
-	});
+		it("reads repository text through GitHub's JSON contents API", async () => {
+			const jsonSpy = mockJson({
+				type: "file",
+				encoding: "base64",
+				content: Buffer.from('{"version":"16.3.11"}\n').toString("base64"),
+			});
 
-	it("adds repository, revision, and path context to file-read failures", async () => {
-		vi.spyOn(github, "json").mockRejectedValue(new ToolError("gh: Not Found (HTTP 404)"));
-		const tool = new GithubTool(createSession());
-
-		await expect(
-			tool.execute("file-read", {
-				op: "file_read",
-				repo: "openai/codex",
-				branch: "main",
-				path: "Cargo.toml",
-			}),
-		).rejects.toThrow("GitHub file read failed for 'openai/codex@main:Cargo.toml': gh: Not Found (HTTP 404)");
-	});
-
-	it("returns GitHub images as model image content", async () => {
-		vi.spyOn(github, "json").mockResolvedValue({
-			type: "file",
-			encoding: "base64",
-			size: Buffer.byteLength(TINY_PNG_BASE64, "base64"),
-			content: TINY_PNG_BASE64,
-			html_url: "https://github.com/anomalyco/opencode/blob/main/packages/web/src/assets/lander/screenshot.png",
+			expect(textOf(await read(ghTool(), "can1357/oh-my-pi", "packages/coding-agent/package.json"))).toBe(
+				'{"version":"16.3.11"}\n',
+			);
+			expect(jsonSpy).toHaveBeenCalledWith(
+				"/tmp/test",
+				[
+					"api",
+					"/repos/can1357/oh-my-pi/contents/packages/coding-agent/package.json",
+					"--method",
+					"GET",
+					"-H",
+					"Accept: application/vnd.github+json",
+					"-H",
+					"Accept-Encoding: identity",
+					"-f",
+					"ref=main",
+				],
+				undefined,
+				{ repoProvided: true, trimOutput: false },
+			);
 		});
-		const tool = new GithubTool(
-			createSession("/tmp/test", Settings.isolated({ "github.enabled": true, "images.autoResize": false })),
-		);
-		const result = await tool.execute("file-read", {
-			op: "file_read",
-			repo: "anomalyco/opencode",
-			branch: "main",
-			path: "packages/web/src/assets/lander/screenshot.png",
-		});
-		const text = result.content[0]?.type === "text" ? result.content[0].text : "";
 
-		expect(text).toContain("Image file: packages/web/src/assets/lander/screenshot.png");
-		expect(result.content).toContainEqual({
-			type: "image",
-			data: TINY_PNG_BASE64,
-			mimeType: "image/png",
+		it("adds repository, revision, and path context to failures", async () => {
+			vi.spyOn(github, "json").mockRejectedValue(new ToolError("gh: Not Found (HTTP 404)"));
+			await expect(read(ghTool(), "openai/codex", "Cargo.toml")).rejects.toThrow(
+				"GitHub file read failed for 'openai/codex@main:Cargo.toml': gh: Not Found (HTTP 404)",
+			);
 		});
-	});
 
-	it("identifies files GitHub returns without inline bytes", async () => {
-		const sourceUrl = "https://github.com/anomalyco/opencode/blob/main/packages/web/src/assets/lander/screenshot.png";
-		vi.spyOn(github, "json").mockResolvedValue({
-			type: "file",
-			encoding: "none",
-			size: 2 * 1024 * 1024,
-			html_url: sourceUrl,
-		});
-		const tool = new GithubTool(createSession());
-		const result = await tool.execute("file-read", {
-			op: "file_read",
-			repo: "anomalyco/opencode",
-			branch: "main",
-			path: "packages/web/src/assets/lander/screenshot.png",
-		});
-		const text = result.content[0]?.type === "text" ? result.content[0].text : "";
+		it("returns GitHub images as model image content", async () => {
+			mockJson({ type: "file", encoding: "base64", content: TINY_PNG_BASE64 });
+			const tool = new GithubTool(
+				createSession("/tmp/test", Settings.isolated({ "github.enabled": true, "images.autoResize": false })),
+			);
 
-		expect(text).toContain("GitHub did not return file bytes");
-		expect(text).toContain("packages/web/src/assets/lander/screenshot.png");
-		expect(text).toContain(sourceUrl);
+			const result = await read(tool, "anomalyco/opencode", "assets/screenshot.png");
+
+			expect(textOf(result)).toContain("Image file: assets/screenshot.png");
+			expect(result.content).toContainEqual({ type: "image", data: TINY_PNG_BASE64, mimeType: "image/png" });
+		});
+
+		it("identifies files GitHub returns without inline bytes", async () => {
+			const sourceUrl = "https://github.com/anomalyco/opencode/blob/main/assets/screenshot.png";
+			mockJson({ type: "file", encoding: "none", size: 2 * 1024 * 1024, html_url: sourceUrl });
+
+			const text = textOf(await read(ghTool(), "anomalyco/opencode", "assets/screenshot.png"));
+
+			expect(text).toContain("GitHub did not return file bytes");
+			expect(text).toContain("assets/screenshot.png");
+			expect(text).toContain(sourceUrl);
+		});
 	});
 
 	it("creates a pull request via gh and renders the resulting summary", async () => {
-		const textCalls: string[][] = [];
-		const textSpy = vi.spyOn(github, "text").mockImplementation(async (_cwd, args) => {
-			textCalls.push([...args]);
-			return "https://github.com/owner/repo/pull/77\n";
-		});
-		const jsonCalls: string[][] = [];
-		const jsonSpy = vi.spyOn(github, "json").mockImplementation(async (_cwd, args) => {
-			jsonCalls.push([...args]);
-			return {
-				number: 77,
-				title: "Add gizmo",
-				state: "OPEN",
-				isDraft: true,
-				baseRefName: "main",
-				headRefName: "feature/gizmo",
-				author: { login: "octocat" },
-				createdAt: "2026-05-01T09:00:00Z",
-				labels: [{ name: "enhancement" }],
-				body: "Adds a gizmo.",
-				url: "https://github.com/owner/repo/pull/77",
-			} as never;
-		});
-
-		const tool = new GithubTool(createSession());
-		const result = await tool.execute("pr-create", {
-			op: "pr_create",
-			repo: "owner/repo",
+		const textSpy = vi.spyOn(github, "text").mockResolvedValue("https://github.com/owner/repo/pull/77\n");
+		const jsonSpy = mockJson({
+			number: 77,
 			title: "Add gizmo",
+			state: "OPEN",
+			isDraft: true,
+			baseRefName: "main",
+			headRefName: "feature/gizmo",
+			labels: [{ name: "enhancement" }],
 			body: "Adds a gizmo.",
-			base: "main",
-			head: "feature/gizmo",
-			draft: true,
-			reviewer: ["reviewer1"],
-			label: ["enhancement"],
+			url: "https://github.com/owner/repo/pull/77",
 		});
-		const text = result.content[0]?.type === "text" ? result.content[0].text : "";
 
-		// gh pr create invocation: must pass --repo, --title, --base, --head,
-		// --draft, --reviewer, --label, and route the body through --body-file
-		// (not --body, to keep multi-KB bodies clear of argv-length limits).
+		const text = textOf(
+			await ghTool().execute("pr-create", {
+				op: "pr_create",
+				repo: "owner/repo",
+				title: "Add gizmo",
+				body: "Adds a gizmo.",
+				base: "main",
+				head: "feature/gizmo",
+				draft: true,
+				reviewer: ["reviewer1"],
+				label: ["enhancement"],
+			}),
+		);
+
+		// The body goes through --body-file, not --body, keeping multi-KB bodies clear of argv-length limits.
 		expect(textSpy).toHaveBeenCalledTimes(1);
-		const createArgs = textCalls[0];
+		const createArgs = argsOf(textSpy);
 		expect(createArgs.slice(0, 2)).toEqual(["pr", "create"]);
-		expect(createArgs).toEqual(expect.arrayContaining(["--repo", "owner/repo"]));
-		expect(createArgs).toEqual(expect.arrayContaining(["--title", "Add gizmo"]));
-		expect(createArgs).toEqual(expect.arrayContaining(["--base", "main"]));
-		expect(createArgs).toEqual(expect.arrayContaining(["--head", "feature/gizmo"]));
+		for (const [flag, value] of [
+			["--repo", "owner/repo"],
+			["--title", "Add gizmo"],
+			["--base", "main"],
+			["--head", "feature/gizmo"],
+			["--reviewer", "reviewer1"],
+			["--label", "enhancement"],
+		]) {
+			expect(createArgs[createArgs.indexOf(flag) + 1]).toBe(value);
+		}
 		expect(createArgs).toContain("--draft");
-		expect(createArgs).toEqual(expect.arrayContaining(["--reviewer", "reviewer1"]));
-		expect(createArgs).toEqual(expect.arrayContaining(["--label", "enhancement"]));
-		const bodyFlagIndex = createArgs.indexOf("--body-file");
-		expect(bodyFlagIndex).toBeGreaterThanOrEqual(0);
-		const bodyFilePath = createArgs[bodyFlagIndex + 1];
-		expect(bodyFilePath).toMatch(/gh-pr-body-/);
+		expect(createArgs[createArgs.indexOf("--body-file") + 1]).toMatch(/gh-pr-body-/);
 		expect(createArgs).not.toContain("--body");
 
-		// Follow-up summary fetch must target the parsed PR number/repo.
+		// The summary fetch targets the parsed PR number/repo.
 		expect(jsonSpy).toHaveBeenCalledTimes(1);
-		const viewArgs = jsonCalls[0];
+		const viewArgs = argsOf(jsonSpy);
 		expect(viewArgs.slice(0, 3)).toEqual(["pr", "view", "77"]);
-		expect(viewArgs).toEqual(expect.arrayContaining(["--repo", "owner/repo"]));
+		expect(viewArgs[viewArgs.indexOf("--repo") + 1]).toBe("owner/repo");
 
-		// Output: PR number + summary rendered, URL surfaces, body is not echoed.
-		expect(text).toContain("# Created Pull Request #77: Add gizmo");
-		expect(text).toContain("URL: https://github.com/owner/repo/pull/77");
-		expect(text).toContain("Draft: true");
-		expect(text).toContain("Base: main");
-		expect(text).toContain("Head: feature/gizmo");
-		expect(text).toContain("Labels: enhancement");
+		for (const part of [
+			"# Created Pull Request #77: Add gizmo",
+			"URL: https://github.com/owner/repo/pull/77",
+			"Draft: true",
+			"Base: main",
+			"Head: feature/gizmo",
+			"Labels: enhancement",
+		]) {
+			expect(text).toContain(part);
+		}
 		expect(text).not.toContain("Adds a gizmo.");
 	});
 
 	it("rejects pr_create when neither title nor fill is supplied", async () => {
 		const textSpy = vi.spyOn(github, "text");
 		const jsonSpy = vi.spyOn(github, "json");
-		const tool = new GithubTool(createSession());
 
-		await expect(tool.execute("pr-create", { op: "pr_create", repo: "owner/repo" })).rejects.toThrow(
+		await expect(ghTool().execute("pr-create", { op: "pr_create", repo: "owner/repo" })).rejects.toThrow(
 			"title is required unless fill is true",
 		);
 		expect(textSpy).not.toHaveBeenCalled();
 		expect(jsonSpy).not.toHaveBeenCalled();
 	});
 
-	it("formats pull request search results", async () => {
-		vi.spyOn(github, "json").mockResolvedValue({
-			items: [
-				{
-					number: 101,
-					title: "Add feature",
-					state: "open",
-					user: { login: "dev1" },
-					repository_url: "https://api.github.com/repos/owner/repo",
-					labels: [{ name: "feature" }],
-					created_at: "2026-04-01T08:00:00Z",
-					updated_at: "2026-04-01T09:00:00Z",
-					html_url: "https://github.com/owner/repo/pull/101",
-					pull_request: { merged_at: null },
-				},
-				{
-					number: 102,
-					title: "Fix regression",
-					state: "closed",
-					user: { login: "dev2" },
-					repository_url: "https://api.github.com/repos/owner/repo",
-					labels: [],
-					created_at: "2026-03-31T08:00:00Z",
-					updated_at: "2026-03-31T09:00:00Z",
-					html_url: "https://github.com/owner/repo/pull/102",
-					pull_request: { merged_at: "2026-03-31T10:00:00Z" },
-				},
-			],
+	describe("search result formatting", () => {
+		it("formats pull request results, surfacing a merged PR as merged", async () => {
+			const pr = (number: number, title: string, state: string, merged_at: string | null, labels: string[]) => ({
+				number,
+				title,
+				state,
+				user: { login: "dev" },
+				repository_url: "https://api.github.com/repos/owner/repo",
+				labels: labels.map(name => ({ name })),
+				html_url: `https://github.com/owner/repo/pull/${number}`,
+				pull_request: { merged_at },
+			});
+			mockJson({
+				items: [
+					pr(101, "Add feature", "open", null, ["feature"]),
+					pr(102, "Fix regression", "closed", "2026-03-31T10:00:00Z", []),
+				],
+			});
+
+			const text = textOf(
+				await ghTool().execute("search-prs", { op: "search_prs", query: "feature", repo: "owner/repo", limit: 2 }),
+			);
+
+			for (const part of [
+				"# GitHub pull requests search",
+				"Query: feature",
+				"Repository: owner/repo",
+				"- #101 Add feature",
+				"  State: open",
+				"  Labels: feature",
+				"- #102 Fix regression",
+				"  State: merged",
+			]) {
+				expect(text).toContain(part);
+			}
 		});
 
-		const tool = new GithubTool(createSession());
-		const result = await tool.execute("search-prs", {
-			op: "search_prs",
-			query: "feature",
-			repo: "owner/repo",
-			limit: 2,
-		});
-		const text = result.content[0]?.type === "text" ? result.content[0].text : "";
+		it("formats code results with paths, repo, sha, and match fragment, requesting text matches", async () => {
+			const spy = mockJson({
+				items: [
+					{
+						path: "src/lib.ts",
+						repository: { full_name: "owner/repo" },
+						sha: "abcdef1234567890",
+						text_matches: [{ fragment: "function findThing(): void {\n  ...\n}", property: "content" }],
+					},
+				],
+			});
 
-		expect(text).toContain("# GitHub pull requests search");
-		expect(text).toContain("Query: feature");
-		expect(text).toContain("Repository: owner/repo");
-		expect(text).toContain("- #101 Add feature");
-		expect(text).toContain("  State: open");
-		expect(text).toContain("  Labels: feature");
-		expect(text).toContain("- #102 Fix regression");
-		// merged_at present → state surfaces as "merged" even though the API says "closed".
-		expect(text).toContain("  State: merged");
+			const tool = ghTool();
+			const text = textOf(
+				await executeValidated(tool, "search-code", {
+					op: "search_code",
+					query: "findThing",
+					repo: "owner/repo",
+					limit: 1,
+				}),
+			);
+
+			for (const part of [
+				"# GitHub code search",
+				"Query: findThing",
+				"Repository: owner/repo",
+				"- src/lib.ts",
+				"  Repo: owner/repo",
+				"  Commit: abcdef123456",
+				"  Match: function findThing(): void {",
+			]) {
+				expect(text).toContain(part);
+			}
+			const args = argsOf(spy);
+			expect(args[args.indexOf("Accept: application/vnd.github.text-match+json") - 1]).toBe("-H");
+			expect(args).toContain("q=findThing repo:owner/repo");
+		});
+
+		it("formats commit results with short sha and message subject", async () => {
+			mockJson({
+				items: [
+					{
+						sha: "0123456789abcdef",
+						author: { login: "octocat" },
+						commit: {
+							message: "Fix flaky test\n\nMore detail in the body.",
+							author: { date: "2026-04-01T12:00:00Z" },
+						},
+						repository: { full_name: "owner/repo" },
+					},
+				],
+			});
+
+			const text = textOf(
+				await ghTool().execute("search-commits", {
+					op: "search_commits",
+					query: "fix",
+					repo: "owner/repo",
+					limit: 1,
+				}),
+			);
+
+			for (const part of [
+				"# GitHub commits search",
+				"- 0123456789ab Fix flaky test",
+				"  Author: @octocat",
+				"  Date: 2026-04-01T12:00:00Z",
+			]) {
+				expect(text).toContain(part);
+			}
+			expect(text).not.toContain("More detail in the body.");
+		});
+
+		it("formats repository results and never injects the repo qualifier", async () => {
+			const spy = mockJson({
+				items: [
+					{
+						full_name: "octocat/hello-world",
+						description: "First line.\nSecond line should not surface.",
+						language: "TypeScript",
+						stargazers_count: 42,
+					},
+				],
+			});
+
+			const text = textOf(
+				await ghTool().execute("search-repos", {
+					op: "search_repos",
+					query: "language:typescript stars:>100",
+					repo: "ignored/value",
+					limit: 1,
+				}),
+			);
+
+			for (const part of [
+				"# GitHub repositories search",
+				"- octocat/hello-world",
+				"  Description: First line.",
+				"  Language: TypeScript",
+				"  Stars: 42",
+			]) {
+				expect(text).toContain(part);
+			}
+			expect(text).not.toContain("Second line should not surface.");
+			const args = argsOf(spy);
+			expect(args.slice(0, 4)).toEqual(["api", "-X", "GET", "/search/repositories"]);
+			expect(args).toContain("q=language:typescript stars:>100");
+			expect(args.some(arg => arg.includes("repo:ignored/value"))).toBe(false);
+		});
 	});
 
-	it("calls /search/issues via gh api with the full query verbatim (including leading-dash terms)", async () => {
-		const runGhJsonSpy = vi.spyOn(github, "json").mockResolvedValue({ items: [] });
-
-		const tool = new GithubTool(createSession());
-		await tool.execute("search-issues", {
-			op: "search_issues",
-			query: "-label:bug",
-			repo: "owner/repo",
-			limit: 1,
-		});
-		await tool.execute("search-prs", {
-			op: "search_prs",
-			query: "-label:bug",
-			repo: "owner/repo",
-			limit: 1,
-		});
-
-		const issueArgs = runGhJsonSpy.mock.calls[0]?.[1];
-		const prArgs = runGhJsonSpy.mock.calls[1]?.[1];
-
-		// `gh api` carries each form field separately, so leading dashes inside `q=` are not
-		// parsed as flags — replaces the historical `--` positional workaround.
-		expect(issueArgs?.slice(0, 4)).toEqual(["api", "-X", "GET", "/search/issues"]);
-		expect(issueArgs).toContain("q=-label:bug repo:owner/repo is:issue");
-		expect(issueArgs).toContain("per_page=1");
-		expect(prArgs?.slice(0, 4)).toEqual(["api", "-X", "GET", "/search/issues"]);
-		expect(prArgs).toContain("q=-label:bug repo:owner/repo is:pr");
-		expect(prArgs).toContain("per_page=1");
-	});
-
-	it("parseSearchDateBound: relative duration walks back from `now` and returns YYYY-MM-DD", () => {
+	it("parseSearchDateBound: walks relative durations back from `now`, normalizes ISO input, rejects junk", () => {
 		const now = new Date("2026-05-12T15:00:00Z");
-		expect(parseSearchDateBound("3d", now)).toBe("2026-05-09");
-		expect(parseSearchDateBound("2w", now)).toBe("2026-04-28");
-		expect(parseSearchDateBound("12h", now)).toBe("2026-05-12");
-		expect(parseSearchDateBound("1mo", now)).toBe("2026-04-12");
-		expect(parseSearchDateBound("1y", now)).toBe("2025-05-12");
-	});
-
-	it("parseSearchDateBound: passes ISO dates through and normalizes ISO datetimes", () => {
-		expect(parseSearchDateBound("2026-05-01")).toBe("2026-05-01");
-		expect(parseSearchDateBound("2026-05-01T08:30:00Z")).toBe("2026-05-01T08:30:00Z");
-		expect(parseSearchDateBound("2026-05-01T08:30:00.250Z")).toBe("2026-05-01T08:30:00Z");
-	});
-
-	it("parseSearchDateBound: rejects unparseable input", () => {
+		for (const [input, expected] of [
+			["3d", "2026-05-09"],
+			["2w", "2026-04-28"],
+			["12h", "2026-05-12"],
+			["1mo", "2026-04-12"],
+			["1y", "2025-05-12"],
+			["2026-05-01", "2026-05-01"],
+			["2026-05-01T08:30:00Z", "2026-05-01T08:30:00Z"],
+			["2026-05-01T08:30:00.250Z", "2026-05-01T08:30:00Z"],
+		]) {
+			expect(parseSearchDateBound(input, now)).toBe(expected);
+		}
 		expect(() => parseSearchDateBound("yesterday")).toThrow(/invalid date bound/);
 		expect(() => parseSearchDateBound(" ")).toThrow(/must not be empty/);
 	});
@@ -812,86 +740,61 @@ describe("github tool", () => {
 		expect(buildSearchDateQualifier("created", undefined, undefined)).toBeUndefined();
 	});
 
-	it("search_issues: appends a created:>= qualifier built from `since` and tags `is:issue`", async () => {
-		const spy = vi.spyOn(github, "json").mockResolvedValue({ items: [] });
-		const tool = new GithubTool(createSession());
-		await tool.execute("search-issues", {
-			op: "search_issues",
-			query: "is:open",
-			repo: "owner/repo",
-			since: "2026-05-01",
-			limit: 5,
-		});
-
-		const args = spy.mock.calls[0]?.[1];
-		expect(args).toContain("q=is:open created:>=2026-05-01 repo:owner/repo is:issue");
-	});
-
-	it("search_prs: builds a qualifier-only query when `query` is omitted and tags `is:pr`", async () => {
-		const spy = vi.spyOn(github, "json").mockResolvedValue({ items: [] });
-		const tool = new GithubTool(createSession());
-		await tool.execute("search-prs", {
-			op: "search_prs",
-			repo: "owner/repo",
-			since: "2026-05-01",
-			until: "2026-05-09",
-			dateField: "updated",
-			limit: 5,
-		});
-
-		const args = spy.mock.calls[0]?.[1];
-		expect(args).toContain("q=updated:2026-05-01..2026-05-09 repo:owner/repo is:pr");
-	});
-
-	it("search_prs: errors when neither `query` nor a date bound is provided", async () => {
-		vi.spyOn(github, "json").mockResolvedValue({ items: [] });
-		const tool = new GithubTool(createSession());
-		await expect(tool.execute("search-prs", { op: "search_prs", repo: "owner/repo" })).rejects.toThrow(
-			/query is required/,
-		);
-	});
-
-	it("search_commits: forces `committer-date` regardless of `dateField`", async () => {
-		const spy = vi.spyOn(github, "json").mockResolvedValue({ items: [] });
-		const tool = new GithubTool(createSession());
-		await tool.execute("search-commits", {
-			op: "search_commits",
-			query: "refactor",
-			repo: "owner/repo",
-			since: "2026-05-01",
-			dateField: "updated",
-			limit: 5,
-		});
-
-		const args = spy.mock.calls[0]?.[1];
-		expect(args?.slice(0, 4)).toEqual(["api", "-X", "GET", "/search/commits"]);
-		expect(args).toContain("q=refactor committer-date:>=2026-05-01 repo:owner/repo");
-	});
-
-	it("search_repos: maps dateField=updated to the `pushed:` qualifier", async () => {
-		const spy = vi.spyOn(github, "json").mockResolvedValue({ items: [] });
-		const tool = new GithubTool(createSession());
-		await tool.execute("search-repos", {
-			op: "search_repos",
-			query: "language:rust",
-			since: "2026-05-01",
-			dateField: "updated",
-			limit: 1,
-		});
-
-		const args = spy.mock.calls[0]?.[1];
-		expect(args?.slice(0, 4)).toEqual(["api", "-X", "GET", "/search/repositories"]);
-		expect(args).toContain("q=language:rust pushed:>=2026-05-01");
-	});
-
-	it("search_code: treats validated empty date placeholders as omitted", async () => {
-		const spy = vi.spyOn(github, "json").mockResolvedValue({ items: [] });
-		const tool = new GithubTool(createSession());
-		const request: ToolCall = {
-			type: "toolCall",
-			id: "search-code-empty-dates",
-			name: tool.name,
-			arguments: {
+	// `gh api` carries each form field separately, so leading dashes inside `q=` are not parsed as flags.
+	it.each([
+		[
+			"issues, verbatim leading-dash terms",
+			{ op: "search_issues", query: "-label:bug", repo: "owner/repo", limit: 1 },
+			"issues",
+			"q=-label:bug repo:owner/repo is:issue",
+		],
+		[
+			"prs, verbatim leading-dash terms",
+			{ op: "search_prs", query: "-label:bug", repo: "owner/repo", limit: 1 },
+			"issues",
+			"q=-label:bug repo:owner/repo is:pr",
+		],
+		[
+			"issues, `since` as created:>=",
+			{ op: "search_issues", query: "is:open", repo: "owner/repo", since: "2026-05-01", limit: 5 },
+			"issues",
+			"q=is:open created:>=2026-05-01 repo:owner/repo is:issue",
+		],
+		[
+			"prs, qualifier-only without `query`",
+			{
+				op: "search_prs",
+				repo: "owner/repo",
+				since: "2026-05-01",
+				until: "2026-05-09",
+				dateField: "updated",
+				limit: 5,
+			},
+			"issues",
+			"q=updated:2026-05-01..2026-05-09 repo:owner/repo is:pr",
+		],
+		[
+			"commits, committer-date regardless of `dateField`",
+			{
+				op: "search_commits",
+				query: "refactor",
+				repo: "owner/repo",
+				since: "2026-05-01",
+				dateField: "updated",
+				limit: 5,
+			},
+			"commits",
+			"q=refactor committer-date:>=2026-05-01 repo:owner/repo",
+		],
+		[
+			"repos, dateField=updated as `pushed:`",
+			{ op: "search_repos", query: "language:rust", since: "2026-05-01", dateField: "updated", limit: 1 },
+			"repositories",
+			"q=language:rust pushed:>=2026-05-01",
+		],
+		[
+			"code, empty date placeholders as omitted",
+			{
 				op: "search_code",
 				query: "transformer_infer.py",
 				repo: "ModelTC/LightX2V",
@@ -899,232 +802,72 @@ describe("github tool", () => {
 				until: "",
 				dateField: "created",
 			},
-		};
-
-		const result = await tool.execute(request.id, tool.parameters.assert(validateToolArguments(tool, request)));
-		const text = result.content[0]?.type === "text" ? result.content[0].text : "";
-
-		expect(text).toContain("No code matches found.");
+			"code",
+			"q=transformer_infer.py repo:ModelTC/LightX2V",
+		],
+	])("search query: %s", async (_label, args, endpoint, query) => {
+		const spy = mockJson({ items: [] });
+		await executeValidated(ghTool(), "search", args);
 		expect(spy).toHaveBeenCalledTimes(1);
-		expect(spy.mock.calls[0]?.[1]).toContain("q=transformer_infer.py repo:ModelTC/LightX2V");
+		expect(argsOf(spy).slice(0, 4)).toEqual(["api", "-X", "GET", `/search/${endpoint}`]);
+		expect(argsOf(spy)).toContain(query);
 	});
 
-	it("search_code: rejects validated non-empty since and until values", async () => {
-		const spy = vi.spyOn(github, "json").mockResolvedValue({ items: [] });
-		const tool = new GithubTool(createSession());
-		const requests: ToolCall[] = [
-			{
-				type: "toolCall",
-				id: "search-code-since",
-				name: tool.name,
-				arguments: { op: "search_code", query: "foo", since: "3d" },
-			},
-			{
-				type: "toolCall",
-				id: "search-code-until",
-				name: tool.name,
-				arguments: { op: "search_code", query: "foo", until: "2026-05-01" },
-			},
-		];
-
-		for (const request of requests) {
-			await expect(
-				tool.execute(request.id, tool.parameters.assert(validateToolArguments(tool, request))),
-			).rejects.toThrow(/search_code does not support since\/until/);
-		}
+	it.each([
+		[{ op: "search_prs", repo: "owner/repo" }, /query is required/],
+		[{ op: "search_code", query: "foo", since: "3d" }, /search_code does not support since\/until/],
+		[{ op: "search_code", query: "foo", until: "2026-05-01" }, /search_code does not support since\/until/],
+	])("search rejects %o", async (args, message) => {
+		const spy = mockJson({ items: [] });
+		await expect(executeValidated(ghTool(), "search", args)).rejects.toThrow(message);
 		expect(spy).not.toHaveBeenCalled();
 	});
 
-	it("formats code search results with paths, repo, sha, and match fragment", async () => {
-		const spy = vi.spyOn(github, "json").mockResolvedValue({
-			items: [
-				{
-					path: "src/lib.ts",
-					repository: { full_name: "owner/repo" },
-					sha: "abcdef1234567890",
-					html_url: "https://github.com/owner/repo/blob/abcdef1234567890/src/lib.ts",
-					text_matches: [{ fragment: "function findThing(): void {\n  ...\n}", property: "content" }],
-				},
-			],
-		});
-		const tool = new GithubTool(createSession());
-
-		const request: ToolCall = {
-			type: "toolCall",
-			id: "search-code-results",
-			name: tool.name,
-			arguments: {
-				op: "search_code",
-				query: "findThing",
-				repo: "owner/repo",
-				limit: 1,
-			},
-		};
-		const result = await tool.execute(request.id, tool.parameters.assert(validateToolArguments(tool, request)));
-		const text = result.content[0]?.type === "text" ? result.content[0].text : "";
-
-		expect(text).toContain("# GitHub code search");
-		expect(text).toContain("Query: findThing");
-		expect(text).toContain("Repository: owner/repo");
-		expect(text).toContain("- src/lib.ts");
-		expect(text).toContain("  Repo: owner/repo");
-		expect(text).toContain("  Commit: abcdef123456");
-		expect(text).toContain("  Match: function findThing(): void {");
-
-		// Code search needs the text-match accept header to populate `text_matches`.
-		const args = spy.mock.calls[0]?.[1] ?? [];
-		const acceptIndex = args.indexOf("Accept: application/vnd.github.text-match+json");
-		expect(acceptIndex).toBeGreaterThan(-1);
-		expect(args[acceptIndex - 1]).toBe("-H");
-		expect(args).toContain("q=findThing repo:owner/repo");
-	});
-
-	it("formats commit search results with short sha and message subject", async () => {
-		vi.spyOn(github, "json").mockResolvedValue({
-			items: [
-				{
-					sha: "0123456789abcdef",
-					author: { login: "octocat" },
-					commit: {
-						message: "Fix flaky test\n\nMore detail in the body.",
-						author: { name: "Mona Lisa", email: "mona@example.com", date: "2026-04-01T12:00:00Z" },
-					},
-					repository: { full_name: "owner/repo" },
-					html_url: "https://github.com/owner/repo/commit/0123456789abcdef",
-				},
-			],
-		});
-
-		const tool = new GithubTool(createSession());
-		const result = await tool.execute("search-commits", {
-			op: "search_commits",
-			query: "fix flaky",
-			repo: "owner/repo",
-			limit: 1,
-		});
-		const text = result.content[0]?.type === "text" ? result.content[0].text : "";
-
-		expect(text).toContain("# GitHub commits search");
-		expect(text).toContain("- 0123456789ab Fix flaky test");
-		expect(text).not.toContain("More detail in the body.");
-		expect(text).toContain("  Author: @octocat");
-		expect(text).toContain("  Date: 2026-04-01T12:00:00Z");
-	});
-
-	it("formats repository search results and never injects the repo qualifier", async () => {
-		const runGhJsonSpy = vi.spyOn(github, "json").mockResolvedValue({
-			items: [
-				{
-					full_name: "octocat/hello-world",
-					description: "First line.\nSecond line should not surface.",
-					language: "TypeScript",
-					stargazers_count: 42,
-					forks_count: 7,
-					open_issues_count: 3,
-					visibility: "public",
-					archived: false,
-					fork: false,
-					updated_at: "2026-04-01T09:00:00Z",
-					html_url: "https://github.com/octocat/hello-world",
-				},
-			],
-		});
-
-		const tool = new GithubTool(createSession());
-		const result = await tool.execute("search-repos", {
-			op: "search_repos",
-			query: "language:typescript stars:>100",
-			repo: "ignored/value",
-			limit: 1,
-		});
-		const text = result.content[0]?.type === "text" ? result.content[0].text : "";
-
-		expect(text).toContain("# GitHub repositories search");
-		expect(text).toContain("- octocat/hello-world");
-		expect(text).toContain("  Description: First line.");
-		expect(text).not.toContain("Second line should not surface.");
-		expect(text).toContain("  Language: TypeScript");
-		expect(text).toContain("  Stars: 42");
-
-		const reposArgs = runGhJsonSpy.mock.calls[0]?.[1] ?? [];
-		expect(reposArgs.slice(0, 4)).toEqual(["api", "-X", "GET", "/search/repositories"]);
-		// `repo:` is ignored for repository searches even when supplied — query is forwarded as-is.
-		expect(reposArgs).toContain("q=language:typescript stars:>100");
-		expect(reposArgs.some(arg => typeof arg === "string" && arg.includes("repo:ignored/value"))).toBe(false);
-	});
-
-	it("search_prs: defaults `repo:` to the current checkout when `repo` is omitted", async () => {
-		const textSpy = vi.spyOn(github, "text").mockResolvedValue("https://github.com/acme/widgets\n");
-		const jsonSpy = vi.spyOn(github, "json").mockResolvedValue({ items: [] });
-		const tool = new GithubTool(createSession("/tmp/gh-default-prs"));
-		await tool.execute("search-prs", {
-			op: "search_prs",
-			query: "is:open",
-			limit: 1,
-		});
-
-		// `gh repo view --json url` runs against the session cwd to fetch the default
-		// scope; the resolved owner/repo gets layered onto the API query.
-		expect(textSpy).toHaveBeenCalled();
-		const repoViewArgs = textSpy.mock.calls[0]?.[1] ?? [];
-		expect(repoViewArgs.slice(0, 2)).toEqual(["repo", "view"]);
-		expect(repoViewArgs).toContain("url");
-
-		const apiArgs = jsonSpy.mock.calls[0]?.[1] ?? [];
-		expect(apiArgs).toContain("q=is:open repo:acme/widgets is:pr");
-	});
-
-	it("search_issues: skips the current-repo default when the query already carries a scope qualifier", async () => {
-		const textSpy = vi.spyOn(github, "text").mockResolvedValue("https://github.com/acme/widgets\n");
-		const jsonSpy = vi.spyOn(github, "json").mockResolvedValue({ items: [] });
-		const tool = new GithubTool(createSession("/tmp/gh-default-skip-qualifier"));
-		await tool.execute("search-issues", {
-			op: "search_issues",
-			query: "is:open org:torvalds",
-			limit: 1,
-		});
-
-		// Explicit `org:` qualifier suppresses the auto-resolved `repo:` injection.
-		expect(textSpy).not.toHaveBeenCalled();
-		const apiArgs = jsonSpy.mock.calls[0]?.[1] ?? [];
-		expect(apiArgs).toContain("q=is:open org:torvalds is:issue");
-		expect(apiArgs.some(a => typeof a === "string" && a.startsWith("q=") && a.includes("repo:acme/widgets"))).toBe(
+	// `gh repo view --json url` in the session cwd supplies the default scope.
+	it.each([
+		[
+			"defaults `repo:` to the current checkout",
+			{ op: "search_prs", query: "is:open" },
+			true,
+			true,
+			"q=is:open repo:acme/widgets is:pr",
+		],
+		[
+			"skips the default when the query carries a scope qualifier",
+			{ op: "search_issues", query: "is:open org:torvalds" },
+			true,
 			false,
-		);
-	});
+			"q=is:open org:torvalds is:issue",
+		],
+		[
+			"falls back to global search when the checkout cannot be resolved",
+			{ op: "search_code", query: "findThing" },
+			false,
+			true,
+			"q=findThing",
+		],
+		[
+			"honors an explicit `repo` over the default",
+			{ op: "search_commits", query: "fix", repo: "other/project" },
+			true,
+			false,
+			"q=fix repo:other/project",
+		],
+	])("search %s", async (label, args, resolves, consulted, query) => {
+		const textSpy = vi.spyOn(github, "text");
+		if (resolves) textSpy.mockResolvedValue("https://github.com/acme/widgets\n");
+		else textSpy.mockRejectedValue(new Error("not a git repository"));
+		const jsonSpy = mockJson({ items: [] });
 
-	it("search_code: falls back to global search when `gh repo view` cannot resolve the current checkout", async () => {
-		const textSpy = vi.spyOn(github, "text").mockRejectedValue(new Error("not a git repository"));
-		const jsonSpy = vi.spyOn(github, "json").mockResolvedValue({ items: [] });
-		const tool = new GithubTool(createSession("/tmp/gh-default-no-remote"));
-		await tool.execute("search-code", {
-			op: "search_code",
-			query: "findThing",
+		await executeValidated(ghTool(`/tmp/gh-default-${label.replaceAll(/\W+/g, "-")}`), "search", {
+			...args,
 			limit: 1,
 		});
 
-		expect(textSpy).toHaveBeenCalled();
-		const apiArgs = jsonSpy.mock.calls[0]?.[1] ?? [];
-		// No `repo:` should be injected — resolution failed, so the search proceeds globally.
-		expect(apiArgs).toContain("q=findThing");
-		expect(apiArgs.some(a => typeof a === "string" && a.startsWith("q=") && a.includes("repo:"))).toBe(false);
-	});
-
-	it("search_commits: honors an explicit `repo` override over the current-checkout default", async () => {
-		const textSpy = vi.spyOn(github, "text").mockResolvedValue("https://github.com/acme/widgets\n");
-		const jsonSpy = vi.spyOn(github, "json").mockResolvedValue({ items: [] });
-		const tool = new GithubTool(createSession("/tmp/gh-default-explicit-override"));
-		await tool.execute("search-commits", {
-			op: "search_commits",
-			query: "fix",
-			repo: "other/project",
-			limit: 1,
-		});
-
-		// Explicit `repo` short-circuits resolution — no `gh repo view` invocation.
-		expect(textSpy).not.toHaveBeenCalled();
-		const apiArgs = jsonSpy.mock.calls[0]?.[1] ?? [];
-		expect(apiArgs).toContain("q=fix repo:other/project");
+		if (consulted) expect(argsOf(textSpy).slice(0, 2)).toEqual(["repo", "view"]);
+		else expect(textSpy).not.toHaveBeenCalled();
+		const qualifiers = argsOf(jsonSpy).filter(arg => arg.startsWith("q="));
+		expect(qualifiers).toEqual([query]);
 	});
 
 	describe("pr_checkout (single, cross-repository) and git remote handling", () => {
@@ -1151,21 +894,14 @@ describe("github tool", () => {
 					isCrossRepository: true,
 					maintainerCanModify: true,
 				})
-				.mockResolvedValueOnce({
-					nameWithOwner: "contrib/repo",
-					sshUrl: fixture.forkBare,
-					url: fixture.forkBare,
-				});
+				.mockResolvedValueOnce({ nameWithOwner: "contrib/repo", sshUrl: fixture.forkBare, url: fixture.forkBare });
 
-			const tool = new GithubTool(createSession(fixture.repoRoot));
-			const result = await tool.execute("pr-checkout", { op: "pr_checkout", pr: "123" });
-			expect(githubSpy.mock.calls[1]?.[1]).toContain("ghe.example.com/contrib/repo");
-			const text = result.content[0]?.type === "text" ? result.content[0].text : "";
-			const primaryRoot = vcs.requireGit(fixture.repoRoot).primaryRoot() ?? fixture.repoRoot;
-			const worktreePath = await expectedWorktreePath(fixture.worktreesDir, primaryRoot, "pr-123");
+			const text = textOf(await ghTool(fixture.repoRoot).execute("pr-checkout", { op: "pr_checkout", pr: "123" }));
+
+			expect(argsOf(githubSpy, 1)).toContain("ghe.example.com/contrib/repo");
+			const worktreePath = await expectedWorktreePath(fixture, 123);
 			expect(text).toContain("Checked Out Pull Request #123");
 			expect(text).toContain(`Worktree: ${worktreePath}`);
-			// Contributor push metadata persisted to git config (single read).
 			// `--get-regexp` echoes variable names in git's canonical lowercase.
 			const cfg = runGit(fixture.repoRoot, ["config", "--get-regexp", "^branch\\.pr-123\\."]);
 			expect(cfg).toContain("branch.pr-123.pushremote forksrc");
@@ -1178,43 +914,23 @@ describe("github tool", () => {
 			expect(runGit(worktreePath, ["branch", "--show-current"])).toBe("pr-123");
 		});
 
-		// These assertions are non-mutating (a no-op add and rejected adds), so
-		// reuse the checkout fixture instead of cloning another repository.
-		describe("git.remote.add idempotency", () => {
-			it("treats git.remote.add as a no-op when the remote already exists with the same URL", async () => {
-				await vcs.requireGit(fixture.repoRoot).remoteAdd("forksrc", fixture.forkBare);
-				expect(runGit(fixture.repoRoot, ["remote", "get-url", "forksrc"])).toBe(fixture.forkBare);
-			});
-
-			it("rejects git.remote.add when the remote already exists with a different URL", async () => {
-				await expect(vcs.requireGit(fixture.repoRoot).remoteAdd("forksrc", fixture.originBare)).rejects.toThrow(
-					/already exists with URL/,
-				);
-				// Existing URL is preserved — we never overwrote it.
-				expect(runGit(fixture.repoRoot, ["remote", "get-url", "forksrc"])).toBe(fixture.forkBare);
-			});
+		it("treats git.remote.add as a no-op for the same URL and rejects a different one, keeping the URL", async () => {
+			const git = vcs.requireGit(fixture.repoRoot);
+			await git.remoteAdd("forksrc", fixture.forkBare);
+			await expect(git.remoteAdd("forksrc", fixture.originBare)).rejects.toThrow(/already exists with URL/);
+			expect(runGit(fixture.repoRoot, ["remote", "get-url", "forksrc"])).toBe(fixture.forkBare);
 		});
 	});
 
-	it("pins gh messages while preserving UTF-8 character locale", async () => {
-		if (process.platform === "win32") return;
+	it.skipIf(process.platform === "win32")("pins gh messages while preserving UTF-8 character locale", async () => {
 		const fakeBin = await fs.mkdtemp(path.join(os.tmpdir(), "omp-fake-gh-locale-"));
 		const fakeGh = path.join(fakeBin, "gh");
 		await fs.writeFile(
 			fakeGh,
 			`#!/bin/sh
-if [ "\${LC_MESSAGES-}" != "C" ]; then
-	echo "LC_MESSAGES was \${LC_MESSAGES-<unset>}" >&2
-	exit 41
-fi
-if [ "\${LC_CTYPE-}" != "\${EXPECTED_LC_CTYPE-}" ]; then
-	echo "LC_CTYPE was \${LC_CTYPE-<unset>}, expected \${EXPECTED_LC_CTYPE-<unset>}" >&2
-	exit 42
-fi
-if [ "\${LC_ALL+x}" = "x" ]; then
-	echo "LC_ALL leaked: \${LC_ALL}" >&2
-	exit 43
-fi
+if [ "\${LC_MESSAGES-}" != "C" ]; then echo "LC_MESSAGES was \${LC_MESSAGES-<unset>}" >&2; exit 41; fi
+if [ "\${LC_CTYPE-}" != "\${EXPECTED_LC_CTYPE-}" ]; then echo "LC_CTYPE was \${LC_CTYPE-<unset>}" >&2; exit 42; fi
+if [ "\${LC_ALL+x}" = "x" ]; then echo "LC_ALL leaked: \${LC_ALL}" >&2; exit 43; fi
 echo ok
 `,
 		);
@@ -1230,11 +946,9 @@ echo ok
 			};
 			delete env.LANG;
 			delete env.LC_MESSAGES;
-			const gitModulePath = path.join(import.meta.dir, "..", "..", "src", "utils", "github.ts");
-			const script =
-				`import { github } from ${JSON.stringify(gitModulePath)};` +
-				'const result = await github.run(process.cwd(), ["--version"]);' +
-				"process.stdout.write(JSON.stringify(result));";
+			const githubModule = path.join(import.meta.dir, "..", "..", "src", "utils", "github.ts");
+			const script = `import { github } from ${JSON.stringify(githubModule)};
+process.stdout.write(JSON.stringify(await github.run(process.cwd(), ["--version"])));`;
 			const child = Bun.spawn([process.execPath, "--eval", script], {
 				cwd: path.join(import.meta.dir, ".."),
 				env,
@@ -1254,28 +968,21 @@ echo ok
 	});
 
 	it("serializes concurrent git mutations through withRepoLock so callers don't race git's internal locks", async () => {
-		// withRepoLock only needs a real `.git/config` to serialize against, so a
-		// bare `git init` repo is enough — no fixture clone, remotes, or commits.
+		// Concurrent `git config` writes to one `.git/config` fail with "could not lock config file" (an O_EXCL lock
+		// with no waiter); four writers reliably contend for it.
 		const repoRoot = await fs.mkdtemp(path.join(os.tmpdir(), "gh-repo-lock-"));
 		runGit(repoRoot, ["init", "-b", "main"]);
 		try {
-			// Without serialization, concurrent `git config` invocations against the
-			// same `.git/config` produce "could not lock config file" failures (the
-			// lock is O_EXCL with no waiter). Wrapping each write in `withRepoLock`
-			// makes the queue per-repo so all writes succeed. Four concurrent writers
-			// reliably contend for the O_EXCL lock — enough to prove serialization.
-			const writeCount = 4;
-			const writes = Array.from({ length: writeCount }, (_, idx) =>
-				withRepoLock(repoRoot, () =>
-					vcs.requireGit(repoRoot).configSet(`branch.race-test.key${idx}`, `value-${idx}`),
+			const keys = [0, 1, 2, 3];
+			await Promise.all(
+				keys.map(idx =>
+					withRepoLock(repoRoot, () =>
+						vcs.requireGit(repoRoot).configSet(`branch.race-test.key${idx}`, `value-${idx}`),
+					),
 				),
 			);
-			await Promise.all(writes);
-			// One read returns every key; without the lock some writes would be lost.
 			const dump = runGit(repoRoot, ["config", "--get-regexp", "^branch\\.race-test\\.key"]);
-			for (let idx = 0; idx < writeCount; idx += 1) {
-				expect(dump).toContain(`branch.race-test.key${idx} value-${idx}`);
-			}
+			for (const idx of keys) expect(dump).toContain(`branch.race-test.key${idx} value-${idx}`);
 		} finally {
 			await removeWithRetries(repoRoot);
 		}
@@ -1292,85 +999,62 @@ echo ok
 		});
 
 		it("checks out multiple pull requests in a single call when pr is an array", async () => {
+			const samePr = (number: number, headRefName: string, headRefOid: string) => ({
+				number,
+				title: `Same-repo PR ${number}`,
+				url: `https://github.com/owner/repo/pull/${number}`,
+				baseRefName: "main",
+				headRefName,
+				headRefOid,
+				isCrossRepository: false,
+				maintainerCanModify: true,
+			});
 			vi.spyOn(github, "json")
-				.mockResolvedValueOnce({
-					number: 100,
-					title: "Same-repo PR 100",
-					url: "https://github.com/owner/repo/pull/100",
-					baseRefName: "main",
-					headRefName: fixture.headRefName,
-					headRefOid: fixture.headRefOid,
-					isCrossRepository: false,
-					maintainerCanModify: true,
-				})
-				.mockResolvedValueOnce({
-					number: 200,
-					title: "Same-repo PR 200",
-					url: "https://github.com/owner/repo/pull/200",
-					baseRefName: "main",
-					headRefName: fixture.otherRefName,
-					headRefOid: fixture.otherRefOid,
-					isCrossRepository: false,
-					maintainerCanModify: true,
-				});
+				.mockResolvedValueOnce(samePr(100, fixture.headRefName, fixture.headRefOid))
+				.mockResolvedValueOnce(samePr(200, fixture.otherRefName, fixture.otherRefOid));
 
-			const tool = new GithubTool(createSession(fixture.repoRoot));
-			const result = await tool.execute("pr-checkout", { op: "pr_checkout", pr: ["100", "200"] });
-			const text = result.content[0]?.type === "text" ? result.content[0].text : "";
-			const primaryRoot = vcs.requireGit(fixture.repoRoot).primaryRoot() ?? fixture.repoRoot;
-			const wt100 = await expectedWorktreePath(fixture.worktreesDir, primaryRoot, "pr-100");
-			const wt200 = await expectedWorktreePath(fixture.worktreesDir, primaryRoot, "pr-200");
+			const result = await ghTool(fixture.repoRoot).execute("pr-checkout", {
+				op: "pr_checkout",
+				pr: ["100", "200"],
+			});
 
+			const text = textOf(result);
 			expect(text).toContain("# 2 Pull Request Worktrees");
-			expect(text).toContain("Checked Out Pull Request #100");
-			expect(text).toContain("Checked Out Pull Request #200");
-			expect(text).toContain(`Worktree: ${wt100}`);
-			expect(text).toContain(`Worktree: ${wt200}`);
-			expect(runGit(wt100, ["branch", "--show-current"])).toBe("pr-100");
-			expect(runGit(wt200, ["branch", "--show-current"])).toBe("pr-200");
-			// Both PR URLs persisted to git config (single read instead of two).
-			// `--get-regexp` echoes variable names in git's canonical lowercase.
 			const prUrls = runGit(fixture.repoRoot, ["config", "--get-regexp", "^branch\\.pr-.*\\.ompprurl$"]);
-			expect(prUrls).toContain("branch.pr-100.ompprurl https://github.com/owner/repo/pull/100");
-			expect(prUrls).toContain("branch.pr-200.ompprurl https://github.com/owner/repo/pull/200");
-
-			const summaries = result.details?.checkouts;
-			expect(summaries?.length).toBe(2);
-			expect(summaries?.map(s => s.prNumber)).toEqual([100, 200]);
-			expect(summaries?.every(s => s.reused === false)).toBe(true);
+			for (const number of [100, 200]) {
+				const worktree = await expectedWorktreePath(fixture, number);
+				expect(text).toContain(`Checked Out Pull Request #${number}`);
+				expect(text).toContain(`Worktree: ${worktree}`);
+				expect(runGit(worktree, ["branch", "--show-current"])).toBe(`pr-${number}`);
+				expect(prUrls).toContain(`branch.pr-${number}.ompprurl https://github.com/owner/repo/pull/${number}`);
+			}
+			expect(result.details?.checkouts?.map(s => [s.prNumber, s.reused])).toEqual([
+				[100, false],
+				[200, false],
+			]);
 		}, 30_000);
 
 		describe("pr_push without checkout metadata", () => {
-			// Arrange a branch carrying an unpushed commit (so a stray push WOULD
-			// move origin) but no pr_checkout metadata.
+			// A branch with an unpushed commit (so a stray push WOULD move origin) but no pr_checkout metadata.
+			const originMain = () =>
+				runGit(fixture.baseDir, ["--git-dir", fixture.originBare, "rev-parse", "refs/heads/main"]);
 			let originMainBefore: string;
 			beforeAll(async () => {
-				originMainBefore = runGit(fixture.baseDir, [
-					"--git-dir",
-					fixture.originBare,
-					"rev-parse",
-					"refs/heads/main",
-				]);
+				originMainBefore = originMain();
 				runGit(fixture.repoRoot, ["checkout", "-b", "manual-branch", "origin/main"]);
 				await Bun.write(path.join(fixture.repoRoot, "README.md"), "base\nmanual\n");
-				runGit(fixture.repoRoot, ["add", "README.md"]);
-				runGit(fixture.repoRoot, ["commit", "-m", "manual branch commit"]);
+				runGit(fixture.repoRoot, ["commit", "-am", "manual branch commit"]);
 			});
 
 			it("rejects PR pushes from branches without checkout metadata", async () => {
-				const tool = new GithubTool(createSession(fixture.repoRoot));
-				await expect(tool.execute("pr-push", { op: "pr_push" })).rejects.toThrow(
+				await expect(ghTool(fixture.repoRoot).execute("pr-push", { op: "pr_push" })).rejects.toThrow(
 					"branch manual-branch has no PR push metadata; check it out via op: pr_checkout first",
 				);
-				// The rejection happened before any push: origin's main is untouched.
-				expect(runGit(fixture.baseDir, ["--git-dir", fixture.originBare, "rev-parse", "refs/heads/main"])).toBe(
-					originMainBefore,
-				);
+				expect(originMain()).toBe(originMainBefore);
 			});
 
 			it("pushes the branch pr_checkout made for the named PR, not the current branch", async () => {
-				const tool = new GithubTool(createSession(fixture.repoRoot));
-				const result = await tool.execute("pr-push-named", { op: "pr_push", pr: "100" });
+				const result = await ghTool(fixture.repoRoot).execute("pr-push-named", { op: "pr_push", pr: "100" });
 				expect(result.details).toMatchObject({ branch: "pr-100", remoteBranch: fixture.headRefName });
 			});
 		});
@@ -1378,41 +1062,10 @@ echo ok
 
 	it("tails failed job logs inline and saves the full failed-job logs as an artifact", async () => {
 		const artifactsDir = await fs.mkdtemp(path.join(os.tmpdir(), "gh-run-watch-artifacts-"));
+		const job = (id: number, name: string, conclusion: string) => ({ id, name, status: "completed", conclusion });
 		vi.spyOn(github, "json")
-			.mockResolvedValueOnce({
-				id: 77,
-				name: "CI",
-				display_title: "PR checks",
-				status: "completed",
-				conclusion: "failure",
-				head_branch: "feature/bugfix",
-				created_at: "2026-04-01T08:00:00Z",
-				updated_at: "2026-04-01T08:06:00Z",
-				html_url: "https://github.com/owner/repo/actions/runs/77",
-			})
-			.mockResolvedValueOnce({
-				total_count: 2,
-				jobs: [
-					{
-						id: 201,
-						name: "build",
-						status: "completed",
-						conclusion: "success",
-						started_at: "2026-04-01T08:00:00Z",
-						completed_at: "2026-04-01T08:02:00Z",
-						html_url: "https://github.com/owner/repo/actions/runs/77/job/201",
-					},
-					{
-						id: 202,
-						name: "test",
-						status: "completed",
-						conclusion: "failure",
-						started_at: "2026-04-01T08:00:00Z",
-						completed_at: "2026-04-01T08:06:00Z",
-						html_url: "https://github.com/owner/repo/actions/runs/77/job/202",
-					},
-				],
-			});
+			.mockResolvedValueOnce(runSnapshot("owner/repo", 77, { conclusion: "failure" }))
+			.mockResolvedValueOnce({ total_count: 2, jobs: [job(201, "build", "success"), job(202, "test", "failure")] });
 		vi.spyOn(github, "run").mockResolvedValue({
 			exitCode: 0,
 			stdout: "alpha\nbeta\ngamma\ndelta\nepsilon\nzeta",
@@ -1420,133 +1073,82 @@ echo ok
 		});
 
 		try {
-			const tool = new GithubTool(
-				createSession("/tmp/test", Settings.isolated({ "github.enabled": true }), artifactsDir),
-			);
+			const tool = new GithubTool(createSession("/tmp/test", undefined, artifactsDir));
 			const result = await tool.execute("run-watch", {
 				op: "run_watch",
 				run: "https://github.com/owner/repo/actions/runs/77",
 				tail: 3,
 			});
-			const text = result.content[0]?.type === "text" ? result.content[0].text : "";
+			const text = textOf(result);
 
-			expect(text).toContain("# GitHub Actions Run #77");
-			// The run URL named a host, so the repo keeps it.
-			expect(text).toContain("Repository: github.com/owner/repo");
-			expect(text).toContain("### test [failure]");
-			expect(text).toContain("delta");
-			expect(text).toContain("epsilon");
-			expect(text).toContain("zeta");
+			for (const part of [
+				"# GitHub Actions Run #77",
+				// The run URL named a host, so the repo keeps it.
+				"Repository: github.com/owner/repo",
+				"### test [failure]",
+				"delta\nepsilon\nzeta",
+				"Run failed.",
+				"Full failed-job logs: local://0.log",
+			]) {
+				expect(text).toContain(part);
+			}
 			expect(text).not.toContain("alpha");
-			expect(text).toContain("Run failed.");
-			expect(text).toContain("Full failed-job logs: local://0.log");
-			expect(result.details?.artifactId).toBe("0");
-			expect(result.details?.watch?.mode).toBe("run");
-			expect(result.details?.watch?.state).toBe("completed");
-			expect(result.details?.watch?.failedLogs?.[0]?.jobName).toBe("test");
+			expect(result.details).toMatchObject({
+				artifactId: "0",
+				watch: { mode: "run", state: "completed", failedLogs: [{ jobName: "test" }] },
+			});
 			expect(result.details?.watch?.failedLogs?.[0]?.tail).toContain("zeta");
 
 			const artifactText = await Bun.file(path.join(artifactsDir, spillFileName(0))).text();
-			expect(artifactText).toContain("# GitHub Actions Run #77");
-			expect(artifactText).toContain("Full log:");
-			expect(artifactText).toContain("alpha");
-			expect(artifactText).toContain("beta");
-			expect(artifactText).toContain("gamma");
-			expect(artifactText).toContain("delta");
-			expect(artifactText).toContain("epsilon");
-			expect(artifactText).toContain("zeta");
+			for (const part of ["# GitHub Actions Run #77", "Full log:", "alpha\nbeta\ngamma\ndelta\nepsilon\nzeta"]) {
+				expect(artifactText).toContain(part);
+			}
 		} finally {
 			await removeWithRetries(artifactsDir);
 		}
 	});
 
-	for (const mode of ["run", "commit"] as const) {
-		it(`streams normalized GitHub Actions step progress in ${mode} watch details`, async () => {
+	it.each(["run", "commit"] as const)(
+		"streams normalized GitHub Actions step progress in %s watch details",
+		async mode => {
 			mockSchedulerWaitWithClock();
-			const observedAt = Date.parse("2026-11-11T12:00:30Z");
-			vi.spyOn(Date, "now").mockReturnValue(observedAt);
+			vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-11-11T12:00:30Z"));
 
-			const sentinelTimestamp = "0001-01-01T00:00:00Z";
-			const liveSteps = [
-				{
-					number: 1,
-					name: "Checkout",
-					status: "completed",
-					conclusion: "success",
-					started_at: "2026-11-11T12:00:20Z",
-					completed_at: "2026-11-11T12:00:22Z",
-				},
-				{
-					number: 2,
-					name: "Run tests",
-					status: "in_progress",
-					started_at: "2026-11-11T12:00:25Z",
-					completed_at: sentinelTimestamp,
-				},
-				{
-					number: 3,
-					name: "Wait for deployment",
-					status: "queued",
-					started_at: sentinelTimestamp,
-					completed_at: sentinelTimestamp,
-				},
-				{ number: 4, status: "queued", started_at: sentinelTimestamp },
+			const unset = "0001-01-01T00:00:00Z";
+			const checkout = {
+				number: 1,
+				name: "Checkout",
+				status: "completed",
+				conclusion: "success",
+				started_at: "2026-11-11T12:00:20Z",
+				completed_at: "2026-11-11T12:00:22Z",
+			};
+			const pendingSteps = [
+				{ number: 3, name: "Wait for deployment", status: "queued", started_at: unset, completed_at: unset },
+				{ number: 4, status: "queued", started_at: unset },
+				// Steps without a positive integer number are dropped.
 				{ name: "No GitHub step number", status: "completed" },
 				{ number: 0, name: "Invalid zero step number", status: "completed" },
 				{ number: "5", name: "Invalid string step number", status: "completed" },
 			];
-			const completedSteps = [
-				liveSteps[0],
-				{
-					number: 2,
-					name: "Run tests",
-					status: "completed",
-					conclusion: "success",
-					started_at: "2026-11-11T12:00:25Z",
-					completed_at: "2026-11-11T12:00:34Z",
-				},
-				{
-					number: 3,
-					name: "Wait for deployment",
-					status: "queued",
-					started_at: sentinelTimestamp,
-					completed_at: sentinelTimestamp,
-				},
-				{ number: 4, status: "queued", started_at: sentinelTimestamp },
-				...liveSteps.slice(4),
+			const tests = { number: 2, name: "Run tests", started_at: "2026-11-11T12:00:25Z" };
+			const liveSteps = [checkout, { ...tests, status: "in_progress", completed_at: unset }, ...pendingSteps];
+			const doneSteps = [
+				checkout,
+				{ ...tests, status: "completed", conclusion: "success", completed_at: "2026-11-11T12:00:34Z" },
+				...pendingSteps,
 			];
-			const runSnapshots = [
-				{
-					id: 77,
-					name: "CI",
-					display_title: "Step progress",
-					status: "in_progress",
-					head_branch: "main",
-					head_sha: "0123456789abcdef",
-					html_url: "https://github.com/owner/repo/actions/runs/77",
-				},
-				{
-					id: 77,
-					name: "CI",
-					display_title: "Step progress",
-					status: "completed",
-					conclusion: "success",
-					head_branch: "main",
-					head_sha: "0123456789abcdef",
-					html_url: "https://github.com/owner/repo/actions/runs/77",
-				},
+			const snapshot = (status: string, conclusion?: string) =>
+				runSnapshot("owner/repo", 77, { status, conclusion, head_sha: "0123456789abcdef" });
+			const runSnapshots = [snapshot("in_progress"), snapshot("completed", "success")];
+			const otherJobs = [
+				{ id: 202, name: "legacy-job", status: "completed", conclusion: "success" },
+				{ id: 203, name: "empty-job", status: "completed", conclusion: "success", steps: [] },
 			];
 			const jobSnapshots = [
 				[
-					{
-						id: 201,
-						name: "build",
-						status: "in_progress",
-						started_at: "2026-11-11T12:00:20Z",
-						steps: liveSteps,
-					},
-					{ id: 202, name: "legacy-job", status: "completed", conclusion: "success" },
-					{ id: 203, name: "empty-job", status: "completed", conclusion: "success", steps: [] },
+					{ id: 201, name: "build", status: "in_progress", started_at: "2026-11-11T12:00:20Z", steps: liveSteps },
+					...otherJobs,
 				],
 				[
 					{
@@ -1556,316 +1158,203 @@ echo ok
 						conclusion: "success",
 						started_at: "2026-11-11T12:00:20Z",
 						completed_at: "2026-11-11T12:00:35Z",
-						steps: completedSteps,
+						steps: doneSteps,
 					},
-					{ id: 202, name: "legacy-job", status: "completed", conclusion: "success" },
-					{ id: 203, name: "empty-job", status: "completed", conclusion: "success", steps: [] },
+					...otherJobs,
 				],
 			];
 			let runPoll = 0;
 			let jobsPoll = 0;
+			const nextRun = () => runSnapshots[Math.min(runPoll++, runSnapshots.length - 1)];
 			const runSpy = vi.spyOn(github, "run").mockImplementation(async (_cwd, args) => {
 				const endpoint = args.find(arg => arg.startsWith("/repos/"));
-				if (!endpoint) throw new Error(`Unexpected gh command: ${args.join(" ")}`);
-
 				let response: unknown;
-				if (endpoint === "/repos/owner/repo/branches/main") {
-					response = { commit: { sha: "0123456789abcdef" } };
-				} else if (endpoint === "/repos/owner/repo/actions/runs/77") {
-					response = runSnapshots[Math.min(runPoll++, runSnapshots.length - 1)];
-				} else if (endpoint === "/repos/owner/repo/actions/runs") {
-					response = { workflow_runs: [runSnapshots[Math.min(runPoll++, runSnapshots.length - 1)]] };
-				} else if (endpoint === "/repos/owner/repo/actions/runs/77/jobs") {
-					response = {
-						total_count: jobSnapshots[Math.min(jobsPoll, jobSnapshots.length - 1)].length,
-						jobs: jobSnapshots[Math.min(jobsPoll++, jobSnapshots.length - 1)],
-					};
-				} else {
-					throw new Error(`Unexpected gh command: ${args.join(" ")}`);
-				}
-
+				if (endpoint === "/repos/owner/repo/branches/main") response = { commit: { sha: "0123456789abcdef" } };
+				else if (endpoint === "/repos/owner/repo/actions/runs/77") response = nextRun();
+				else if (endpoint === "/repos/owner/repo/actions/runs") response = { workflow_runs: [nextRun()] };
+				else if (endpoint === "/repos/owner/repo/actions/runs/77/jobs") {
+					const jobs = jobSnapshots[Math.min(jobsPoll++, jobSnapshots.length - 1)];
+					response = { total_count: jobs.length, jobs };
+				} else throw new Error(`Unexpected gh command: ${args.join(" ")}`);
 				return { exitCode: 0, stdout: JSON.stringify(response), stderr: "" };
 			});
 
 			const updates: GhToolDetails[] = [];
-			const tool = new GithubTool(createSession("/tmp/gh-run-watch-steps"));
-			const result = await tool.execute(
+			const result = await ghTool("/tmp/gh-run-watch-steps").execute(
 				"watch-steps",
-				{
-					op: "run_watch",
-					repo: "owner/repo",
-					...(mode === "run" ? { run: "77" } : { branch: "main" }),
-				},
+				{ op: "run_watch", repo: "owner/repo", ...(mode === "run" ? { run: "77" } : { branch: "main" }) },
 				undefined,
 				update => {
 					if (update.details) updates.push(update.details);
 				},
 			);
-			const getRun = (details: GhToolDetails | undefined) => {
+			const jobsOf = (details: GhToolDetails | undefined) => {
 				const watch = details?.watch;
-				return watch?.mode === "run" ? watch.run : watch?.runs?.[0];
+				return (watch?.mode === "run" ? watch.run : watch?.runs?.[0])?.jobs;
 			};
-			const liveDetails = updates.find(update => update.watch?.pollCount === 1);
-			expect(liveDetails?.watch?.state).toBe("watching");
-			const liveJob = getRun(liveDetails)?.jobs[0];
-			expect(liveJob?.steps?.map(step => step.number)).toEqual([1, 2, 3, 4]);
-			expect(liveJob?.steps).toMatchObject([
-				{ number: 1, name: "Checkout", status: "completed", conclusion: "success", durationSeconds: 2 },
-				{ number: 2, name: "Run tests", status: "in_progress", durationSeconds: 5 },
-				{ number: 3, name: "Wait for deployment", status: "queued" },
-				{ number: 4, name: "step-4", status: "queued" },
-			]);
-			expect(liveJob?.steps?.[2]?.durationSeconds).toBeUndefined();
-			expect(liveJob?.steps?.[3]?.durationSeconds).toBeUndefined();
-			expect(getRun(liveDetails)?.jobs[1]?.steps).toBeUndefined();
-			expect(getRun(liveDetails)?.jobs[2]?.steps).toEqual([]);
-			const finalPollDetails = updates.find(
-				update => update.watch?.pollCount === 2 && update.watch.note === undefined,
-			);
-			expect(finalPollDetails?.watch?.state).toBe("watching");
-			expect(getRun(finalPollDetails)?.jobs[0]?.steps?.slice(0, 2)).toMatchObject([
-				{ number: 1, name: "Checkout", durationSeconds: 2 },
-				{ number: 2, name: "Run tests", status: "completed", conclusion: "success", durationSeconds: 9 },
-			]);
+			const expectSteps = (details: GhToolDetails | undefined, testsStep: object) => {
+				const jobs = jobsOf(details);
+				expect(jobs?.[0]?.steps).toMatchObject([
+					{ number: 1, name: "Checkout", status: "completed", conclusion: "success", durationSeconds: 2 },
+					{ number: 2, name: "Run tests", ...testsStep },
+					{ number: 3, name: "Wait for deployment", status: "queued" },
+					{ number: 4, name: "step-4", status: "queued" },
+				]);
+				expect(jobs?.[0]?.steps?.slice(2).map(step => step.durationSeconds)).toEqual([undefined, undefined]);
+				expect(jobs?.[1]?.steps).toBeUndefined();
+				expect(jobs?.[2]?.steps).toEqual([]);
+			};
 
-			expect(result.details?.watch?.mode).toBe(mode);
-			expect(result.details?.watch?.state).toBe("completed");
-			const finalJob = getRun(result.details)?.jobs[0];
-			expect(finalJob?.steps?.map(step => step.number)).toEqual([1, 2, 3, 4]);
-			expect(finalJob?.steps).toMatchObject([
-				{ number: 1, name: "Checkout", durationSeconds: 2 },
-				{ number: 2, name: "Run tests", status: "completed", conclusion: "success", durationSeconds: 9 },
-				{ number: 3, name: "Wait for deployment", status: "queued" },
-				{ number: 4, name: "step-4", status: "queued" },
-			]);
-			expect(finalJob?.steps?.[2]?.durationSeconds).toBeUndefined();
-			expect(finalJob?.steps?.[3]?.durationSeconds).toBeUndefined();
-			expect(getRun(result.details)?.jobs[1]?.steps).toBeUndefined();
-			expect(getRun(result.details)?.jobs[2]?.steps).toEqual([]);
+			const live = updates.find(update => update.watch?.pollCount === 1);
+			expect(live?.watch?.state).toBe("watching");
+			expectSteps(live, { status: "in_progress", durationSeconds: 5 });
+			const finalPoll = updates.find(update => update.watch?.pollCount === 2 && update.watch.note === undefined);
+			expect(finalPoll?.watch?.state).toBe("watching");
+			expectSteps(finalPoll, { status: "completed", conclusion: "success", durationSeconds: 9 });
+			expect(result.details?.watch).toMatchObject({ mode, state: "completed" });
+			expectSteps(result.details, { status: "completed", conclusion: "success", durationSeconds: 9 });
 			// Steps are display data: a passing run's text result lists jobs only.
 			const text = result.content.map(block => (block.type === "text" ? block.text : "")).join("\n");
 			expect(text).toContain("- [success] build");
 			expect(text).not.toContain("Checkout");
 			expect(text).not.toContain("0001-01-01");
+			expect(
+				runSpy.mock.calls.filter(([, args]) => args.includes("/repos/owner/repo/actions/runs/77/jobs")),
+			).toHaveLength(2);
+		},
+	);
 
-			const jobsCalls = runSpy.mock.calls.filter(([, args]) =>
-				args.includes("/repos/owner/repo/actions/runs/77/jobs"),
-			);
-			expect(jobsCalls).toHaveLength(2);
-		});
-	}
-
-	it("honors the explicit `repo` argument and does not fall back to the cwd repo (issue #1949)", async () => {
-		// Reporter's scenario: cwd lives in repo A (`cagedbird043/cagedbird-ecosystem`),
-		// caller passes `repo: cagedbird043/cxf`. Before the fix, executeRunWatch
-		// passed `undefined` for the explicit repo and `resolveGitHubRepo` fell back
-		// to `gh repo view` in cwd, silently watching repo A. The fix routes
-		// `params.repo` through, so all `/repos/...` API calls must target cxf.
+	describe("run_watch with an explicit `repo`", () => {
 		const targetRepo = "cagedbird043/cxf";
-		const runId = 42;
+		const forbidRepoView = () =>
+			vi
+				.spyOn(github, "text")
+				.mockRejectedValue(new Error("gh repo view must not be consulted when `repo` is explicit"));
+		const expectAllCallsTarget = (spy: { mock: { calls: Array<unknown[]> } }) => {
+			expect(spy.mock.calls.length).toBeGreaterThan(0);
+			for (let i = 0; i < spy.mock.calls.length; i++) {
+				expect(argsOf(spy, i).find(arg => arg.startsWith("/repos/"))).toContain(`/repos/${targetRepo}/`);
+			}
+		};
 
-		const jsonSpy = vi
-			.spyOn(github, "json")
-			.mockResolvedValueOnce({
-				// `fetchRunSnapshot` → run details
-				id: runId,
-				name: "CI",
-				display_title: "explicit-repo run",
-				status: "completed",
-				conclusion: "failure",
-				head_branch: "main",
-				created_at: "2026-06-05T10:00:00Z",
-				updated_at: "2026-06-05T10:05:00Z",
-				html_url: `https://github.com/${targetRepo}/actions/runs/${runId}`,
-			})
-			.mockResolvedValueOnce({
-				// `fetchRunJobs` page 1
-				total_count: 1,
-				jobs: [
-					{
-						id: 7,
-						name: "test",
-						status: "completed",
-						conclusion: "failure",
-						started_at: "2026-06-05T10:00:00Z",
-						completed_at: "2026-06-05T10:05:00Z",
-						html_url: `https://github.com/${targetRepo}/actions/runs/${runId}/job/7`,
-					},
-				],
+		it("does not fall back to the cwd repo (issue #1949)", async () => {
+			// cwd lives in repo A; every `/repos/...` API call must still target the explicit repo.
+			const jsonSpy = vi
+				.spyOn(github, "json")
+				.mockResolvedValueOnce(runSnapshot(targetRepo, 42, { conclusion: "failure" }))
+				.mockResolvedValueOnce({
+					total_count: 1,
+					jobs: [{ id: 7, name: "test", status: "completed", conclusion: "failure" }],
+				});
+			const runSpy = vi.spyOn(github, "run").mockResolvedValue({ exitCode: 0, stdout: "log line\n", stderr: "" });
+			const textSpy = forbidRepoView();
+
+			const result = await ghTool("/tmp/run-watch-explicit-repo-cwd").execute("run-watch", {
+				op: "run_watch",
+				repo: targetRepo,
+				run: "42",
+				tail: 1,
 			});
-		const runSpy = vi.spyOn(github, "run").mockResolvedValue({ exitCode: 0, stdout: "log line\n", stderr: "" });
-		const textSpy = vi
-			.spyOn(github, "text")
-			.mockRejectedValue(new Error("gh repo view must not be consulted when `repo` is explicit"));
 
-		const tool = new GithubTool(createSession("/tmp/run-watch-explicit-repo-cwd"));
-		const result = await tool.execute("run-watch", {
-			op: "run_watch",
-			repo: targetRepo,
-			run: String(runId),
-			tail: 1,
+			expect(textSpy).not.toHaveBeenCalled();
+			expectAllCallsTarget(jsonSpy);
+			const logsCall = runSpy.mock.calls.find(call => call[1].some(arg => arg.includes("/actions/jobs/")));
+			expect(logsCall?.[1]).toContain(`/repos/${targetRepo}/actions/jobs/7/logs`);
+			expect(textOf(result)).toContain(`Repository: ${targetRepo}`);
+			expect(result.details?.repo).toBe(targetRepo);
 		});
-		const text = result.content[0]?.type === "text" ? result.content[0].text : "";
 
-		// Repo precedence — every API surface stayed scoped to `cagedbird043/cxf`.
-		expect(textSpy).not.toHaveBeenCalled();
-		for (const call of jsonSpy.mock.calls) {
-			const argv = call[1] as string[];
-			const apiPath = argv.find(arg => arg.startsWith("/repos/"));
-			expect(apiPath, `every json call must target ${targetRepo}, got ${argv.join(" ")}`).toContain(
-				`/repos/${targetRepo}/`,
+		it("accepts case-only differences from a run URL repo (PR #1951)", async () => {
+			const runUrlRepo = "CagedBird043/CXF";
+			const jsonSpy = vi
+				.spyOn(github, "json")
+				.mockResolvedValueOnce(runSnapshot(runUrlRepo, 123))
+				.mockResolvedValueOnce({ total_count: 0, jobs: [] });
+			const textSpy = forbidRepoView();
+
+			const result = await ghTool("/tmp/run-watch-run-url-casing").execute("run-watch", {
+				op: "run_watch",
+				repo: targetRepo,
+				run: `https://github.com/${runUrlRepo}/actions/runs/123`,
+			});
+
+			expect(textSpy).not.toHaveBeenCalled();
+			expectAllCallsTarget(jsonSpy);
+			expect(textOf(result)).toContain(`Repository: ${targetRepo}`);
+			expect(result.details?.repo).toBe(targetRepo);
+		});
+
+		// Without a `branch`/`run` selector the cwd's HEAD says nothing about another repo's runs (issue #1949).
+		it.each([
+			[
+				"differs from the cwd repo",
+				"https://github.com/cagedbird043/cagedbird-ecosystem",
+				"is cagedbird043/cagedbird-ecosystem",
+			],
+			[
+				"is given and cwd has no GitHub repository context",
+				new Error("not a git repository"),
+				"is not a GitHub repository",
+			],
+		])("fails fast when the repo %s and no selector is given", async (_label, repoView, checkout) => {
+			// `resolveDefaultRepoMemoized` caches per absolute cwd for the process lifetime, so each cwd is unique.
+			const textSpy = vi.spyOn(github, "text");
+			if (repoView instanceof Error) textSpy.mockRejectedValue(repoView);
+			else textSpy.mockResolvedValue(repoView);
+			const jsonSpy = vi.spyOn(github, "json");
+
+			await expect(
+				ghTool(`/tmp/run-watch-mismatch-${crypto.randomUUID()}`).execute("run-watch", {
+					op: "run_watch",
+					repo: targetRepo,
+				}),
+			).rejects.toThrow(
+				`Cannot infer the watched commit for ${targetRepo}: current checkout ${checkout}. Pass \`branch\` or \`run\` to scope the watch.`,
 			);
-		}
-		const logsCall = runSpy.mock.calls.find(call =>
-			(call[1] as string[]).some(arg => typeof arg === "string" && arg.includes("/actions/jobs/")),
-		);
-		expect(logsCall?.[1] as string[]).toContain(`/repos/${targetRepo}/actions/jobs/7/logs`);
-
-		expect(text).toContain(`Repository: ${targetRepo}`);
-		expect(text).not.toContain("cagedbird043/cagedbird-ecosystem");
-		expect(result.details?.repo).toBe(targetRepo);
-	});
-
-	it("accepts case-only differences between explicit `repo` and a run URL repo (PR #1951)", async () => {
-		const targetRepo = "cagedbird043/cxf";
-		const runUrlRepo = "CagedBird043/CXF";
-		const runId = 123;
-		const jsonSpy = vi
-			.spyOn(github, "json")
-			.mockResolvedValueOnce({
-				id: runId,
-				name: "CI",
-				display_title: "case-only run URL repo match",
-				status: "completed",
-				conclusion: "success",
-				head_branch: "main",
-				created_at: "2026-06-05T10:00:00Z",
-				updated_at: "2026-06-05T10:05:00Z",
-				html_url: `https://github.com/${runUrlRepo}/actions/runs/${runId}`,
-			})
-			.mockResolvedValueOnce({ total_count: 0, jobs: [] });
-		const textSpy = vi
-			.spyOn(github, "text")
-			.mockRejectedValue(new Error("gh repo view must not be consulted when `repo` is explicit"));
-
-		const tool = new GithubTool(createSession("/tmp/run-watch-run-url-casing"));
-		const result = await tool.execute("run-watch", {
-			op: "run_watch",
-			repo: targetRepo,
-			run: `https://github.com/${runUrlRepo}/actions/runs/${runId}`,
+			expect(textSpy).toHaveBeenCalled();
+			expect(jsonSpy).not.toHaveBeenCalled();
 		});
-		const text = result.content[0]?.type === "text" ? result.content[0].text : "";
 
-		expect(textSpy).not.toHaveBeenCalled();
-		for (const call of jsonSpy.mock.calls) {
-			const argv = call[1];
-			const apiPath = argv.find(arg => arg.startsWith("/repos/"));
-			expect(apiPath).toContain(`/repos/${targetRepo}/`);
-		}
-		expect(text).toContain(`Repository: ${targetRepo}`);
-		expect(result.details?.repo).toBe(targetRepo);
-	});
+		it("revalidates the cwd repo past the process-lifetime default repo cache before trusting HEAD (PR #1951)", async () => {
+			const replaced = "cagedbird043/cagedbird-ecosystem";
+			const cwd = `/tmp/run-watch-stale-cwd-repo-cache-${crypto.randomUUID()}`;
+			const textSpy = vi
+				.spyOn(github, "text")
+				.mockResolvedValueOnce(`https://github.com/${targetRepo}`)
+				.mockResolvedValueOnce(`https://github.com/${replaced}`);
+			const jsonSpy = vi.spyOn(github, "json");
+			// A long-lived process resolved this cwd before its remote was replaced.
+			expect(await resolveDefaultRepoMemoized(cwd)).toBe(targetRepo);
 
-	it("fails fast when explicit `repo` differs from the cwd repo and no `branch`/`run` selector is given (issue #1949)", async () => {
-		// Without a selector, the legacy code grabbed the cwd's HEAD SHA and
-		// queried it against the explicit repo — yielding an unrelated commit
-		// that surfaced as `Waiting for workflow runs for this commit`. The fix
-		// refuses to silently rebind: callers must scope explicitly.
-		const targetRepo = "cagedbird043/cxf";
-		const cwdRepo = "cagedbird043/cagedbird-ecosystem";
-		// Unique cwd per test — `resolveDefaultRepoMemoized` caches by absolute
-		// path for the lifetime of the process.
-		const cwd = `/tmp/run-watch-explicit-repo-mismatch-${Date.now()}`;
-		const textSpy = vi.spyOn(github, "text").mockResolvedValue(`https://github.com/${cwdRepo}`);
-		const jsonSpy = vi.spyOn(github, "json");
+			await expect(ghTool(cwd).execute("run-watch", { op: "run_watch", repo: targetRepo })).rejects.toThrow(
+				`current checkout is ${replaced}`,
+			);
+			expect(textSpy).toHaveBeenCalledTimes(2);
+			expect(jsonSpy).not.toHaveBeenCalled();
+		});
 
-		const tool = new GithubTool(createSession(cwd));
-		await expect(tool.execute("run-watch", { op: "run_watch", repo: targetRepo })).rejects.toThrow(
-			`Cannot infer the watched commit for ${targetRepo}: current checkout is ${cwdRepo}. Pass \`branch\` or \`run\` to scope the watch.`,
-		);
-		expect(textSpy).toHaveBeenCalled();
-		// No API requests fired — we bailed before issuing any /repos/... call.
-		expect(jsonSpy).not.toHaveBeenCalled();
-	});
+		it("treats the cwd repo as matching when only casing differs (PR #1951)", async () => {
+			// GitHub repository paths are case-insensitive, so no redundant selector is demanded.
+			vi.spyOn(github, "text").mockResolvedValue("https://github.com/CagedBird043/CXF");
+			mockCwdGit();
+			const abort = new AbortController();
+			const jsonSpy = abortAfterFirstPoll(abort, { workflow_runs: [] });
 
-	it("revalidates cwd repo without using the process-lifetime default repo cache before trusting HEAD (PR #1951)", async () => {
-		const targetRepo = "cagedbird043/cxf";
-		const replacedCwdRepo = "cagedbird043/cagedbird-ecosystem";
-		const cwd = `/tmp/run-watch-stale-cwd-repo-cache-${Date.now()}`;
-		const textSpy = vi
-			.spyOn(github, "text")
-			.mockResolvedValueOnce(`https://github.com/${targetRepo}`)
-			.mockResolvedValueOnce(`https://github.com/${replacedCwdRepo}`);
-		const jsonSpy = vi.spyOn(github, "json");
+			await ghTool(`/tmp/run-watch-explicit-repo-casing-${crypto.randomUUID()}`)
+				.execute("run-watch", { op: "run_watch", repo: targetRepo }, abort.signal)
+				.catch(() => {});
 
-		// Populate `resolveDefaultRepoMemoized` for this exact cwd, simulating a
-		// long-lived process that resolved the path before its checkout/remote
-		// was replaced.
-		await expect(resolveDefaultRepoMemoized(cwd)).resolves.toBe(targetRepo);
-
-		const tool = new GithubTool(createSession(cwd));
-		await expect(tool.execute("run-watch", { op: "run_watch", repo: targetRepo })).rejects.toThrow(
-			`Cannot infer the watched commit for ${targetRepo}: current checkout is ${replacedCwdRepo}. Pass \`branch\` or \`run\` to scope the watch.`,
-		);
-		expect(textSpy).toHaveBeenCalledTimes(2);
-		expect(jsonSpy).not.toHaveBeenCalled();
-	});
-
-	it("fails fast when explicit `repo` is given and cwd has no GitHub repository context (issue #1949)", async () => {
-		const targetRepo = "cagedbird043/cxf";
-		const cwd = `/tmp/run-watch-explicit-repo-no-git-${Date.now()}`;
-		vi.spyOn(github, "text").mockRejectedValue(new Error("not a git repository"));
-		const jsonSpy = vi.spyOn(github, "json");
-
-		const tool = new GithubTool(createSession(cwd));
-		await expect(tool.execute("run-watch", { op: "run_watch", repo: targetRepo })).rejects.toThrow(
-			`Cannot infer the watched commit for ${targetRepo}: current checkout is not a GitHub repository. Pass \`branch\` or \`run\` to scope the watch.`,
-		);
-		expect(jsonSpy).not.toHaveBeenCalled();
-	});
-
-	it("treats explicit `repo` and the cwd repo as matching when only casing differs (PR #1951)", async () => {
-		// `gh repo view --json url` returns the canonical GitHub casing.
-		// A caller who types `cagedbird043/cxf` while the canonical form is
-		// `CagedBird043/cxf` MUST be treated as the same repo — GitHub repository
-		// paths are case-insensitive — and run_watch must NOT force them to pass
-		// a redundant `branch`/`run` selector.
-		const canonicalRepo = "CagedBird043/CXF";
-		const userRepo = "cagedbird043/cxf";
-		const cwd = `/tmp/run-watch-explicit-repo-casing-${Date.now()}`;
-		vi.spyOn(github, "text").mockResolvedValue(`https://github.com/${canonicalRepo}`);
-		// Past the case-insensitive guard, run_watch keeps using the caller's
-		// `repo` (downstream `/repos/...` paths are case-insensitive on GitHub).
-		// Stub the cwd's git HEAD/branch lookups so the watch proceeds to its
-		// first poll, then trip an abort to terminate the loop deterministically.
-		vi.spyOn(vcs, "git").mockReturnValue({
-			currentBranch: async () => "main",
-			headSha: async () => "c215f3a91217c215f3a91217c215f3a91217c215",
-		} as unknown as VcsGitRepo);
-		const abort = new AbortController();
-		const jsonSpy = vi.spyOn(github, "json").mockImplementation((async () => {
-			abort.abort();
-			return { workflow_runs: [] };
-		}) as unknown as typeof github.json);
-
-		const tool = new GithubTool(createSession(cwd));
-		// We don't care about the outcome — just that the casing guard let us
-		// reach the polling loop instead of throwing the mismatch ToolError.
-		await tool.execute("run-watch", { op: "run_watch", repo: userRepo }, abort.signal).catch(() => {});
-
-		expect(jsonSpy).toHaveBeenCalled();
-		const firstCall = jsonSpy.mock.calls[0]?.[1] as string[];
-		expect(firstCall.some(arg => arg === `/repos/${userRepo}/actions/runs`)).toBe(true);
+			expect(argsOf(jsonSpy)).toContain(`/repos/${targetRepo}/actions/runs`);
+		});
 	});
 });
 
 describe("github tool on a GitHub Enterprise host", () => {
 	const ENTERPRISE_URL = "https://ghe.example.com/acme/widgets";
 	const ENTERPRISE_REPO = "ghe.example.com/acme/widgets";
+	const expectHostname = (args: string[]) => expect(args[args.indexOf("--hostname") + 1]).toBe("ghe.example.com");
 
-	// A host-less repo belongs to whatever `GH_HOST` names, so these tests pin
-	// it themselves instead of inheriting the developer's value. Restored per
-	// test to keep later files unaffected.
+	// A host-less repo belongs to whatever `GH_HOST` names, so these tests pin it themselves.
 	let savedGhHost: string | undefined;
 	beforeEach(() => {
 		savedGhHost = process.env.GH_HOST;
@@ -1873,173 +1362,112 @@ describe("github tool on a GitHub Enterprise host", () => {
 	});
 
 	afterEach(() => {
-		if (savedGhHost === undefined) {
-			delete process.env.GH_HOST;
-		} else {
-			process.env.GH_HOST = savedGhHost;
-		}
+		if (savedGhHost === undefined) delete process.env.GH_HOST;
+		else process.env.GH_HOST = savedGhHost;
 		vi.restoreAllMocks();
 	});
 
-	it("resolves the current checkout to a host-qualified repo", async () => {
-		// `gh` resolves a host-less `--repo` against GH_HOST (github.com by
-		// default), so dropping the host here sends every lookup for an
-		// enterprise checkout to github.com.
-		vi.spyOn(github, "text").mockResolvedValue(`${ENTERPRISE_URL}\n`);
-		await expect(resolveDefaultRepoMemoized(`/tmp/gh-enterprise-resolve-${Date.now()}`)).resolves.toBe(
-			ENTERPRISE_REPO,
-		);
-	});
-
-	it("keeps github.com on the checkout's identity when GH_HOST names another host", async () => {
-		process.env.GH_HOST = "ghe.example.com";
-		// Stripping the host here would hand `gh` a bare ref and send a
-		// github.com checkout's lookups to the enterprise instance.
-		vi.spyOn(github, "text").mockResolvedValue("https://github.com/acme/widgets\n");
-		await expect(resolveDefaultRepoMemoized(`/tmp/gh-default-host-retained-${Date.now()}`)).resolves.toBe(
+	it.each([
+		// `gh` resolves a host-less `--repo` against GH_HOST, so dropping the host sends enterprise lookups to github.com.
+		["resolves an enterprise checkout to a host-qualified repo", undefined, ENTERPRISE_URL, ENTERPRISE_REPO],
+		[
+			"keeps github.com on the checkout's identity when GH_HOST names another host",
+			"ghe.example.com",
+			"https://github.com/acme/widgets",
 			"github.com/acme/widgets",
-		);
+		],
+		["leaves a github.com checkout bare by default", undefined, "https://github.com/acme/widgets", "acme/widgets"],
+	])("%s", async (_label, ghHost, remote, expected) => {
+		if (ghHost) process.env.GH_HOST = ghHost;
+		vi.spyOn(github, "text").mockResolvedValue(`${remote}\n`);
+		expect(await resolveDefaultRepoMemoized(`/tmp/gh-resolve-${crypto.randomUUID()}`)).toBe(expected);
 	});
 
-	it("file_read links a bare repo to the host its request went to", async () => {
-		process.env.GH_HOST = "ghe.example.com";
-		vi.spyOn(github, "json").mockResolvedValue({
-			type: "file",
-			encoding: "none",
-			size: 2 * 1024 * 1024,
-		} as never);
-		const tool = new GithubTool(createSession("/tmp/gh-default-host-file-read"));
+	it.each([
+		["links a bare repo to the GH_HOST its request went to", "ghe.example.com", "acme/widgets"],
+		["passes an enterprise host as a flag and keeps it out of the API path", undefined, ENTERPRISE_REPO],
+	])("file_read %s", async (_label, ghHost, repo) => {
+		if (ghHost) process.env.GH_HOST = ghHost;
+		const jsonSpy = mockJson({ type: "file", encoding: "none", size: 2 * 1024 * 1024 });
 
-		const result = await tool.execute("file-read", {
+		const result = await ghTool("/tmp/gh-enterprise-file-read").execute("file-read", {
 			op: "file_read",
-			repo: "acme/widgets",
+			repo,
 			path: "docs/readme.md",
 		});
 
-		// The request carried no --hostname, so it hit GH_HOST; the fallback link
-		// must name the same instance rather than github.com.
-		const text = result.content[0]?.type === "text" ? result.content[0].text : "";
-		expect(text).toContain("https://ghe.example.com/acme/widgets/blob/HEAD/docs/readme.md");
-	});
-
-	it("file_read passes the host as a flag and keeps it out of the API path", async () => {
-		const jsonSpy = vi.spyOn(github, "json").mockResolvedValue({
-			type: "file",
-			encoding: "none",
-			size: 2 * 1024 * 1024,
-		} as never);
-		const tool = new GithubTool(createSession("/tmp/gh-enterprise-file-read"));
-
-		const result = await tool.execute("file-read", {
-			op: "file_read",
-			repo: ENTERPRISE_REPO,
-			path: "docs/readme.md",
-		});
-
-		const args = (jsonSpy.mock.calls[0]?.[1] ?? []) as string[];
-		// `gh api` endpoints are host-relative: an embedded host would 404.
+		// `gh api` endpoints are host-relative; without an html_url the fallback link still names the right instance.
+		const args = argsOf(jsonSpy);
 		expect(args).toContain("/repos/acme/widgets/contents/docs/readme.md");
-		expect(args[args.indexOf("--hostname") + 1]).toBe("ghe.example.com");
-		// Without an html_url from the API the fallback link must still point at
-		// the enterprise instance, not github.com.
-		const text = result.content[0]?.type === "text" ? result.content[0].text : "";
-		expect(text).toContain("https://ghe.example.com/acme/widgets/blob/HEAD/docs/readme.md");
+		if (ghHost) expect(args).not.toContain("--hostname");
+		else expectHostname(args);
+		expect(textOf(result)).toContain("https://ghe.example.com/acme/widgets/blob/HEAD/docs/readme.md");
 	});
 
 	it("search scopes the query to a bare slug and the request to the host", async () => {
 		vi.spyOn(github, "text").mockResolvedValue(`${ENTERPRISE_URL}\n`);
-		const jsonSpy = vi.spyOn(github, "json").mockResolvedValue({ items: [] });
-		const tool = new GithubTool(createSession("/tmp/gh-enterprise-search"));
+		const jsonSpy = mockJson({ items: [] });
 
-		await tool.execute("search-prs", { op: "search_prs", query: "is:open", limit: 1 });
+		await ghTool("/tmp/gh-enterprise-search").execute("search-prs", { op: "search_prs", query: "is:open", limit: 1 });
 
-		const args = (jsonSpy.mock.calls[0]?.[1] ?? []) as string[];
 		// GitHub rejects `repo:host/owner/name`; the host belongs in --hostname.
-		expect(args).toContain("q=is:open repo:acme/widgets is:pr");
-		expect(args[args.indexOf("--hostname") + 1]).toBe("ghe.example.com");
+		expect(argsOf(jsonSpy)).toContain("q=is:open repo:acme/widgets is:pr");
+		expectHostname(argsOf(jsonSpy));
 	});
 
 	it("run_watch keeps the host out of the run URL's repo path", async () => {
 		const abort = new AbortController();
-		const jsonSpy = vi.spyOn(github, "json").mockImplementation((async () => {
-			abort.abort();
-			return { id: 12, status: "queued" };
-		}) as unknown as typeof github.json);
-		const tool = new GithubTool(createSession("/tmp/gh-enterprise-run-watch"));
+		const jsonSpy = abortAfterFirstPoll(abort, { id: 12, status: "queued" });
 
-		await tool
-			.execute(
-				"run-watch",
-				{ op: "run_watch", run: "https://ghe.example.com/acme/widgets/actions/runs/12" },
-				abort.signal,
-			)
+		await ghTool("/tmp/gh-enterprise-run-watch")
+			.execute("run-watch", { op: "run_watch", run: `${ENTERPRISE_URL}/actions/runs/12` }, abort.signal)
 			.catch(() => {});
 
-		const args = (jsonSpy.mock.calls[0]?.[1] ?? []) as string[];
-		expect(args).toContain("/repos/acme/widgets/actions/runs/12");
-		expect(args[args.indexOf("--hostname") + 1]).toBe("ghe.example.com");
+		expect(argsOf(jsonSpy)).toContain("/repos/acme/widgets/actions/runs/12");
+		expectHostname(argsOf(jsonSpy));
 	});
 
 	it("run_watch refuses to infer a commit for a bare repo that resolves elsewhere", async () => {
-		// The bare `repo` goes to github.com (no GH_HOST), so the enterprise
-		// checkout's HEAD says nothing about the runs being watched.
+		// The bare `repo` goes to github.com (no GH_HOST), so the enterprise checkout's HEAD says nothing about it.
 		vi.spyOn(github, "text").mockResolvedValue(`${ENTERPRISE_URL}\n`);
 		const jsonSpy = vi.spyOn(github, "json");
-		const tool = new GithubTool(createSession(`/tmp/gh-enterprise-mismatch-${Date.now()}`));
 
-		await expect(tool.execute("run-watch", { op: "run_watch", repo: "acme/widgets" })).rejects.toThrow(
-			"current checkout is ghe.example.com/acme/widgets",
-		);
+		await expect(
+			ghTool(`/tmp/gh-enterprise-mismatch-${crypto.randomUUID()}`).execute("run-watch", {
+				op: "run_watch",
+				repo: "acme/widgets",
+			}),
+		).rejects.toThrow("current checkout is ghe.example.com/acme/widgets");
 		expect(jsonSpy).not.toHaveBeenCalled();
 	});
 
-	it("run_watch accepts a bare repo when GH_HOST names the checkout's host", async () => {
+	it("run_watch accepts a bare repo when GH_HOST names the checkout's host, leaving it host-less", async () => {
 		process.env.GH_HOST = "ghe.example.com";
 		vi.spyOn(github, "text").mockResolvedValue(`${ENTERPRISE_URL}\n`);
-		vi.spyOn(vcs, "git").mockReturnValue({
-			currentBranch: async () => "main",
-			headSha: async () => "c215f3a91217c215f3a91217c215f3a91217c215",
-		} as unknown as VcsGitRepo);
+		mockCwdGit();
 		const abort = new AbortController();
-		const jsonSpy = vi.spyOn(github, "json").mockImplementation((async () => {
-			abort.abort();
-			return { workflow_runs: [] };
-		}) as unknown as typeof github.json);
-		const tool = new GithubTool(createSession(`/tmp/gh-enterprise-ghhost-${Date.now()}`));
+		const jsonSpy = abortAfterFirstPoll(abort, { workflow_runs: [] });
 
-		await tool.execute("run-watch", { op: "run_watch", repo: "acme/widgets" }, abort.signal).catch(() => {});
+		await ghTool(`/tmp/gh-enterprise-ghhost-${crypto.randomUUID()}`)
+			.execute("run-watch", { op: "run_watch", repo: "acme/widgets" }, abort.signal)
+			.catch(() => {});
 
-		// Guard passed: the watch reached its first poll, and the caller's bare
-		// repo is left host-less so `gh` applies the same GH_HOST.
-		const args = (jsonSpy.mock.calls[0]?.[1] ?? []) as string[];
-		expect(args).toContain("/repos/acme/widgets/actions/runs");
-		expect(args).not.toContain("--hostname");
+		expect(argsOf(jsonSpy)).toContain("/repos/acme/widgets/actions/runs");
+		expect(argsOf(jsonSpy)).not.toContain("--hostname");
 	});
 });
 
 describe("GitHub URL parsing", () => {
-	afterEach(() => {
-		vi.restoreAllMocks();
-	});
-
 	it("keeps the host a full URL names so the request cannot drift to another instance", () => {
 		expect(parsePullRequestUrl("https://ghe.example.com/acme/widgets/pull/7")).toEqual({
 			repo: "ghe.example.com/acme/widgets",
 			prNumber: 7,
 		});
-		// A host-less repo is resolved by `gh` against GH_HOST, so an explicit
-		// github.com must survive parsing too.
+		// A host-less repo is resolved by `gh` against GH_HOST, so an explicit github.com must survive parsing too.
 		expect(parseIssueUrl("https://github.com/acme/widgets/issues/7")).toEqual({
 			repo: "github.com/acme/widgets",
 			issueNumber: 7,
 		});
-	});
-
-	it("leaves the session checkout's github.com identity bare", () => {
-		vi.spyOn(github, "text").mockResolvedValue("https://github.com/acme/widgets\n");
-		return expect(resolveDefaultRepoMemoized(`/tmp/gh-canonical-identity-${Date.now()}`)).resolves.toBe(
-			"acme/widgets",
-		);
 	});
 });
 
@@ -2060,18 +1488,15 @@ describe("current checkout repository with an upstream remote", () => {
 		await removeWithRetries(repoDir);
 	});
 
-	function mockOriginView(parent: { name: string; owner: { login: string } } | null) {
-		return vi.spyOn(github, "json").mockResolvedValue({ url: "https://github.com/acme/product", parent });
-	}
+	const mockOriginView = (parent: { name: string; owner: { login: string } } | null) =>
+		mockJson({ url: "https://github.com/acme/product", parent });
 
-	it("resolves to origin when origin is not a fork of the upstream gh picked", async () => {
-		mockOriginView(null);
-		expect(await tryResolveCurrentRepoFresh(repoDir, undefined)).toBe("acme/product");
-	});
-
-	it("keeps the upstream when origin is its fork", async () => {
-		mockOriginView({ name: "engine", owner: { login: "vendor" } });
-		expect(await tryResolveCurrentRepoFresh(repoDir, undefined)).toBe("vendor/engine");
+	it.each([
+		["resolves to origin when origin is not a fork of the upstream gh picked", null, "acme/product"],
+		["keeps the upstream when origin is its fork", { name: "engine", owner: { login: "vendor" } }, "vendor/engine"],
+	])("%s", async (_label, parent, expected) => {
+		mockOriginView(parent);
+		expect(await tryResolveCurrentRepoFresh(repoDir, undefined)).toBe(expected);
 	});
 
 	it("keeps gh's pick when `gh repo set-default` chose a remote", async () => {
@@ -2079,5 +1504,305 @@ describe("current checkout repository with an upstream remote", () => {
 		const jsonSpy = mockOriginView(null);
 		expect(await tryResolveCurrentRepoFresh(repoDir, undefined)).toBe("vendor/engine");
 		expect(jsonSpy).not.toHaveBeenCalled();
+	});
+});
+
+describe("github search_code repo scoping", () => {
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	it.each([
+		[
+			"drops the default qualifier when the query already names the repo (case-insensitive), keeping the host",
+			"ghe.example.com/Oven-Sh/Bun",
+			"repo:oven-sh/bun transformSync",
+			["--hostname", "ghe.example.com"],
+			"q=repo:oven-sh/bun transformSync",
+		],
+		[
+			"keeps the scope beside a negated repo:",
+			"acme/app",
+			"bug -repo:acme/app",
+			[],
+			"q=bug -repo:acme/app repo:acme/app",
+		],
+		[
+			"keeps the scope when repo: sits inside a quoted phrase",
+			"acme/app",
+			'"repo:acme/app" bug',
+			[],
+			'q="repo:acme/app" bug repo:acme/app',
+		],
+		[
+			"keeps the scope beside a different repo:",
+			"acme/app",
+			"repo:acme/other bug",
+			[],
+			"q=repo:acme/other bug repo:acme/app",
+		],
+	])("%s", async (_label, repo, query, hostArgs, expectedQuery) => {
+		const jsonSpy = mockJson({ items: [] });
+		await ghTool().execute("search-scope", { op: "search_code", repo, query });
+		const args = argsOf(jsonSpy);
+		expect(args).toContain(expectedQuery);
+		for (const hostArg of hostArgs) expect(args).toContain(hostArg);
+	});
+
+	it("shows the fragment line holding the first match, not the fragment's first line", async () => {
+		const fragment = "*/\nexport async function addMarketplace(source: string) {\n\treturn source;\n}";
+		const start = fragment.indexOf("addMarketplace");
+		mockJson({
+			items: [
+				{
+					path: "src/manager.ts",
+					repository: { full_name: "acme/repo" },
+					text_matches: [
+						{
+							fragment,
+							property: "content",
+							matches: [{ text: "addMarketplace", indices: [start, start + 14] }],
+						},
+					],
+				},
+			],
+		});
+		const text = textOf(
+			await ghTool().execute("search-hit", { op: "search_code", repo: "acme/repo", query: "addMarketplace" }),
+		);
+		expect(text).toContain("  Match: export async function addMarketplace(source: string) {");
+		expect(text).not.toContain("Match: */");
+	});
+
+	it.each([
+		["an OR query", "addMarketplace OR cloneMarketplace", true],
+		["a single-quoted phrase", "'thread_spawn' subagent", true],
+		["a plain query", "thread_spawn subagent", false],
+	])("explains REST code-search syntax on an empty result for %s: %p", async (_label, query, hinted) => {
+		mockJson({ items: [] });
+		const text = textOf(await ghTool().execute("search-miss", { op: "search_code", repo: "acme/repo", query }));
+		expect(text.includes("treats OR as a literal word")).toBe(hinted);
+	});
+});
+
+describe("github file_read directories and line ranges", () => {
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	const fileResponse = (content: string) => ({
+		type: "file",
+		encoding: "base64",
+		content: Buffer.from(content).toString("base64"),
+		html_url: "https://github.com/acme/repo/blob/main/f.txt",
+	});
+	const read = (filePath?: string) =>
+		ghTool().execute("file-read", { op: "file_read", repo: "acme/repo", path: filePath });
+
+	it("lists the root tree when path is omitted", async () => {
+		const jsonSpy = mockJson([
+			{ name: "src", path: "src", type: "dir" },
+			{ name: "README.md", path: "README.md", type: "file" },
+		]);
+		const result = await read();
+		expect(argsOf(jsonSpy)).toContain("/repos/acme/repo/contents");
+		expect(textOf(result)).toBe("# Directory / in acme/repo\n\nEntries: 2\n\n- [dir] src/\n- [file] README.md");
+	});
+
+	it("flags a directory at the Contents API's 1,000-entry cap as possibly truncated", async () => {
+		mockJson(Array.from({ length: 1000 }, (_, i) => ({ name: `f${i}.ts`, type: "file" })));
+		const text = textOf(await read("dir"));
+		expect(text).toContain("Entries: 1000+ (may be truncated)");
+		expect(text).toContain("caps directory responses at 1,000 entries");
+	});
+
+	it("rejects a line range on a directory", async () => {
+		mockJson([{ name: "a.ts", type: "file" }]);
+		await expect(read("src:1-5")).rejects.toThrow("Line range is not supported for directory 'src'");
+	});
+
+	it.each([
+		[
+			"a closed range",
+			"src/f.txt:2-4",
+			"l1\r\nl2\r\nl3\r\nl4\r\nl5\r\n",
+			"2|l2\n3|l3\n4|l4\n\n[Showing lines 2-4 of 5]",
+		],
+		["a tail", "src/f.txt:-2", "l1\nl2\nl3\nl4\nl5\n", "4|l4\n5|l5\n\n[Showing lines 4-5 of 5]"],
+		["an open-ended range", "src/f.txt:4-", "l1\nl2\nl3\nl4\nl5", "4|l4\n5|l5\n\n[Showing lines 4-5 of 5]"],
+		["a range past EOF", "src/f.txt:6-10", "l1\nl2\nl3\nl4\nl5\n", "[Line 6 is beyond end of file (5 lines total).]"],
+		["a range covering the whole file", "src/f.txt:1-99", "l1\nl2\n", "1|l1\n2|l2"],
+		["an empty file", "src/f.txt:-1", "", "[File is empty.]"],
+		["a lone newline", "src/f.txt:-1", "\r\n", "1|"],
+	])("numbers the lines of %s", async (_label, filePath, content, expected) => {
+		const jsonSpy = mockJson(fileResponse(content));
+		expect(textOf(await read(filePath))).toBe(expected);
+		expect(argsOf(jsonSpy)).toContain("/repos/acme/repo/contents/src/f.txt");
+	});
+
+	it("keeps a bare :N suffix as part of the filename", async () => {
+		const jsonSpy = mockJson(fileResponse("x"));
+		expect(textOf(await read("reports/build:2024"))).toBe("x");
+		expect(argsOf(jsonSpy)).toContain("/repos/acme/repo/contents/reports/build%3A2024");
+	});
+
+	it("rejects a reversed range before calling GitHub", async () => {
+		const jsonSpy = mockJson(fileResponse("x"));
+		await expect(read("src/f.txt:5-2")).rejects.toThrow("Invalid line range ':5-2'");
+		expect(jsonSpy).not.toHaveBeenCalled();
+	});
+
+	it("reads a range-shaped literal name whole when the split path is missing", async () => {
+		const jsonSpy = vi
+			.spyOn(github, "json")
+			.mockRejectedValueOnce(new ToolError("gh: Not Found (HTTP 404)"))
+			.mockResolvedValueOnce(fileResponse("literal\n"));
+		expect(textOf(await read("reports/test:1-2"))).toBe("literal\n");
+		expect(argsOf(jsonSpy, 1)).toContain("/repos/acme/repo/contents/reports/test%3A1-2");
+	});
+
+	it("reports the split path when neither it nor the literal name exists", async () => {
+		vi.spyOn(github, "json").mockRejectedValue(new ToolError("gh: Not Found (HTTP 404)"));
+		await expect(read("reports/test:1-2")).rejects.toThrow(
+			"GitHub file read failed for 'acme/repo@HEAD:reports/test': gh: Not Found (HTTP 404)",
+		);
+	});
+});
+
+describe("github pr_create cross-fork head hint", () => {
+	let repoDir: string;
+
+	beforeEach(async () => {
+		repoDir = await fs.mkdtemp(path.join(os.tmpdir(), "gh-pr-create-hint-"));
+		runGit(repoDir, ["init", "-q"]);
+		runGit(repoDir, ["remote", "add", "origin", "git@github.com:alice/widgets.git"]);
+		vi.spyOn(github, "text").mockRejectedValue(
+			new ToolError("pull request create failed: GraphQL: Head sha can't be blank, Head ref must be a branch"),
+		);
+		mockJson({ url: "https://github.com/alice/widgets", parent: null });
+	});
+
+	afterEach(async () => {
+		vi.restoreAllMocks();
+		await removeWithRetries(repoDir);
+	});
+
+	const create = (repo: string) =>
+		new GithubTool(createSession(repoDir)).execute("pr-create", {
+			op: "pr_create",
+			repo,
+			head: "feat/demo",
+			title: "Demo",
+		});
+
+	it("suggests an owner-qualified head when origin is not the target repository", async () => {
+		await expect(create("upstream-org/widgets")).rejects.toThrow(
+			"Hint: 'origin' points to 'alice/widgets'; if 'feat/demo' was pushed to a user-owned fork, retry with head=\"alice:feat/demo\".",
+		);
+	});
+
+	it("adds no hint when origin is the target repository", async () => {
+		const error = await create("Alice/Widgets").catch((err: unknown) => err);
+		expect(error).toBeInstanceOf(ToolError);
+		expect((error as ToolError).message).not.toContain("Hint:");
+	});
+});
+
+describe("github pr_update", () => {
+	let cacheDir: string;
+	let previousCacheDb: string | undefined;
+
+	beforeEach(async () => {
+		previousCacheDb = process.env.OMP_GITHUB_CACHE_DB;
+		cacheDir = await fs.mkdtemp(path.join(os.tmpdir(), "gh-pr-update-cache-"));
+		process.env.OMP_GITHUB_CACHE_DB = path.join(cacheDir, "github-cache.db");
+		resetGithubCache();
+	});
+
+	afterEach(async () => {
+		vi.restoreAllMocks();
+		resetGithubCache();
+		if (previousCacheDb === undefined) delete process.env.OMP_GITHUB_CACHE_DB;
+		else process.env.OMP_GITHUB_CACHE_DB = previousCacheDb;
+		await removeWithRetries(cacheDir);
+	});
+
+	const cachePr = (repo: string) =>
+		putCached({ repo, kind: "pr", number: 42, includeComments: true, payload: { number: 42 }, rendered: repo });
+	/** `gh pr …` write argv, in call order. */
+	const prWrites = (spy: { mock: { calls: Array<unknown[]> } }) =>
+		spy.mock.calls.map(call => call[1] as string[]).filter(args => args[0] === "pr");
+	const update = (args: Record<string, unknown>) =>
+		ghTool().execute("pr-update", { op: "pr_update", repo: "acme/repo", pr: "42", ...args } as never);
+
+	it("requests exec approval", () => {
+		expect(ghTool().approval({ op: "pr_update", pr: "42", title: "X" })).toBe("exec");
+	});
+
+	it.each([
+		["an option-shaped identifier", { pr: "--help", title: "X" }, "must not start with '-'"],
+		["several identifiers", { pr: ["1", "2"], title: "X" }, "single PR identifier"],
+		["only blank fields", { title: "  ", body: "" }, "requires at least one field"],
+		["a URL from another repo", { pr: "https://github.com/other/repo/pull/42", title: "X" }, "does not match"],
+	])("rejects %s before writing", async (_label, args, message) => {
+		const textSpy = vi.spyOn(github, "text").mockResolvedValue("");
+		await expect(update(args)).rejects.toThrow(message);
+		expect(textSpy).not.toHaveBeenCalled();
+	});
+
+	it("ignores a blank body instead of clearing the description", async () => {
+		const textSpy = vi.spyOn(github, "text").mockResolvedValue("");
+		mockJson({ number: 42, title: "Renamed" });
+		await update({ title: "Renamed", body: "" });
+		expect(prWrites(textSpy)).toEqual([["pr", "edit", "42", "--repo", "acme/repo", "--title", "Renamed"]]);
+	});
+
+	it("resolves a branch identifier against the checkout repo before writing to the PR URL", async () => {
+		const textSpy = vi
+			.spyOn(github, "text")
+			.mockImplementation(async (_cwd, args) => (args[0] === "repo" ? "https://github.com/acme/repo\n" : ""));
+		const jsonSpy = mockJson({ number: 42, url: "https://github.com/acme/repo/pull/42" });
+		await ghTool(`/tmp/gh-pr-update-branch-${Date.now()}`).execute("pr-update", {
+			op: "pr_update",
+			pr: "feat/demo",
+			title: "T",
+		});
+		expect(argsOf(jsonSpy)).toEqual(["pr", "view", "feat/demo", "--repo", "acme/repo", "--json", "number,url"]);
+		expect(prWrites(textSpy)).toEqual([["pr", "edit", "https://github.com/acme/repo/pull/42", "--title", "T"]]);
+	});
+
+	it("writes to the checkout's current repo, not a stale memoized one", async () => {
+		const cwd = `/tmp/gh-pr-update-fresh-${Date.now()}`;
+		const repoView = (repo: string) =>
+			vi.spyOn(github, "text").mockImplementation(async (_cwd, args) => (args[0] === "repo" ? `${repo}\n` : ""));
+		repoView("https://github.com/other/repo");
+		await resolveDefaultRepoMemoized(cwd);
+		const textSpy = repoView("https://github.com/acme/repo");
+		mockJson({ number: 42 });
+		await ghTool(cwd).execute("pr-update", { op: "pr_update", pr: "42", title: "T" });
+		expect(prWrites(textSpy)).toEqual([["pr", "edit", "42", "--repo", "acme/repo", "--title", "T"]]);
+	});
+
+	it.each([
+		["reopens before marking ready", { state: "open", draft: false }, ["reopen", "ready"]],
+		["converts to draft before closing", { state: "closed", draft: true }, ["ready", "close"]],
+	])("%s", async (_label, args, order) => {
+		const textSpy = vi.spyOn(github, "text").mockResolvedValue("");
+		mockJson({ number: 42 });
+		await update(args);
+		const writes = prWrites(textSpy);
+		expect(writes.map(argv => argv[1])).toEqual(order);
+		expect(writes.some(argv => argv.includes("--undo"))).toBe(args.draft);
+	});
+
+	it("names the applied steps and invalidates only the target repo's cache when a later step fails", async () => {
+		cachePr("acme/repo");
+		cachePr("other/repo");
+		vi.spyOn(github, "text").mockResolvedValueOnce("").mockRejectedValueOnce(new ToolError("gh pr ready failed"));
+		await expect(update({ pr: "#42", title: "Partial", draft: true })).rejects.toThrow(
+			"gh pr ready failed (already applied: edit)",
+		);
+		expect(getCached("acme/repo", "pr", 42, true)).toBeNull();
+		expect(getCached("other/repo", "pr", 42, true)).not.toBeNull();
 	});
 });

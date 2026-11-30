@@ -1,253 +1,122 @@
-import { afterEach, beforeAll, describe, expect, it, type Mock, vi } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, Usage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import { clearCache, readDirEntries } from "@oh-my-pi/pi-coding-agent/capability/fs";
 import type { Rule } from "@oh-my-pi/pi-coding-agent/capability/rule";
 import { OmfgController } from "@oh-my-pi/pi-coding-agent/modes/controllers/omfg-controller";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
-import { Container, type TUI } from "@oh-my-pi/pi-tui";
-import { removeWithRetries } from "@oh-my-pi/pi-utils";
-import { clearCache, readDirEntries } from "@oh-my-pi/pi-coding-agent/capability/fs";
+import { Shell } from "@oh-my-pi/pi-coding-agent/ui/shell/index";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { assistantMessage } from "../../helpers/ucodingagen14";
 
-const PROJECT_OPTION = "This project (.omp/rules)";
-
-const usage: Usage = {
-	input: 0,
-	output: 0,
-	cacheRead: 0,
-	cacheWrite: 0,
-	totalTokens: 0,
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-};
-
-interface RunEphemeralTurnArgs {
+type RunEphemeralTurn = (args: {
 	promptText: string;
-	dedupeReply?: boolean;
-	onTextDelta?: (delta: string) => void;
 	signal?: AbortSignal;
-}
+}) => Promise<{ replyText: string; assistantMessage: AssistantMessage }>;
 
-interface RunEphemeralTurnResult {
-	replyText: string;
-	assistantMessage: AssistantMessage;
-}
-
-type RunEphemeralTurn = (args: RunEphemeralTurnArgs) => Promise<RunEphemeralTurnResult>;
-type AddRule = (rule: Rule) => boolean;
-type ShowHookSelector = (title: string, options: string[]) => Promise<string | undefined>;
-type ShowHookConfirm = (title: string, message: string) => Promise<boolean>;
-type ShowHookInput = (title: string, placeholder?: string) => Promise<string | undefined>;
-
-interface HarnessOptions {
-	runEphemeralTurn: RunEphemeralTurn;
-	messages?: AgentMessage[];
-	hasModel?: boolean;
-	selectorChoice?: string | undefined;
-	selectorChoices?: Array<string | undefined>;
-	inputChoice?: string | undefined;
-	confirmResult?: boolean;
-}
-
-interface Harness {
-	ctx: InteractiveModeContext;
-	container: Container;
-	projectDir: string;
-	agentDir: string;
-	ttsrAddRule: Mock<AddRule>;
-	showHookSelector: Mock<ShowHookSelector>;
-	showHookConfirm: Mock<ShowHookConfirm>;
-	showHookInput: Mock<ShowHookInput>;
-}
-
-const tempRoots: string[] = [];
-
-function createAssistantMessage(content: AssistantMessage["content"]): AssistantMessage {
-	return {
-		role: "assistant",
-		content,
-		api: "anthropic-messages",
-		provider: "anthropic",
-		model: "claude-sonnet-4-5",
-		usage,
-		stopReason: "stop",
-		timestamp: Date.now(),
-	};
-}
-
-function createMatchingMessages(): AgentMessage[] {
-	return [
-		createAssistantMessage([
-			{
-				type: "toolCall",
-				id: "call-1",
-				name: "edit",
-				arguments: { path: "src/example.ts", content: "const value: any = input;" },
-			},
-		]),
-	];
-}
-
-async function createHarness(options: HarnessOptions): Promise<Harness> {
-	const root = await fs.mkdtemp(path.join(os.tmpdir(), "omfg-controller-"));
-	tempRoots.push(root);
-	const projectDir = path.join(root, "project");
-	const agentDir = path.join(root, "agent");
-	await fs.mkdir(projectDir, { recursive: true });
-	await fs.mkdir(agentDir, { recursive: true });
-
-	const ttsrAddRule = vi.fn<AddRule>(() => true);
-	const selectorChoices = [...(options.selectorChoices ?? [options.selectorChoice ?? PROJECT_OPTION])];
-	const showHookSelector = vi.fn<ShowHookSelector>(async () => selectorChoices.shift());
-	const showHookConfirm = vi.fn<ShowHookConfirm>(async () => options.confirmResult ?? true);
-	const showHookInput = vi.fn<ShowHookInput>(async () => options.inputChoice);
-	const session = {
-		model: options.hasModel === false ? undefined : { provider: "anthropic", id: "claude-sonnet-4-5" },
-		runEphemeralTurn: options.runEphemeralTurn,
-		messages: options.messages ?? [],
-		agent: { state: { tools: [] } },
-		ruleJudge: () => undefined,
-		ttsrManager: { addRule: ttsrAddRule },
-	} as unknown as InteractiveModeContext["session"];
-	const container = new Container();
-	const ctx = {
-		ui: { requestRender: vi.fn() } as unknown as TUI,
-		omfgContainer: container,
-		session,
-		sessionManager: { getCwd: () => projectDir } as unknown as InteractiveModeContext["sessionManager"],
-		settings: { getAgentDir: () => agentDir } as unknown as InteractiveModeContext["settings"],
-		showStatus: vi.fn(),
-		showError: vi.fn(),
-		showHookInput,
-		showHookSelector,
-		showHookConfirm,
-	} as unknown as InteractiveModeContext;
-	return { ctx, container, projectDir, agentDir, ttsrAddRule, showHookSelector, showHookConfirm, showHookInput };
-}
-
-beforeAll(async () => {
-	await initTheme();
-});
-
+const dirs: TempDir[] = [];
 afterEach(async () => {
 	vi.restoreAllMocks();
 	clearCache();
-	while (tempRoots.length > 0) {
-		const root = tempRoots.pop();
-		if (root) {
-			await removeWithRetries(root);
-		}
-	}
+	for (const dir of dirs.splice(0)) await dir.remove();
 });
+
+/** Replies with a valid generated `ts-no-any` rule. */
+const replyRule: RunEphemeralTurn = async () => ({
+	replyText: JSON.stringify({
+		name: "ts-no-any",
+		description: "No any in TS edits",
+		condition: ": any",
+		scope: ["tool:edit(*.ts)", "tool:write(*.ts)"],
+		body: "Use `unknown` instead.",
+	}),
+	assistantMessage: assistantMessage([{ type: "text", text: "done" }]),
+});
+
+function createHarness(runEphemeralTurn: RunEphemeralTurn, hasModel = true) {
+	const dir = TempDir.createSync("@omfg-controller-");
+	dirs.push(dir);
+	const projectDir = dir.join("project");
+	const registered = Promise.withResolvers<void>();
+	const ttsrAddRule = vi.fn((_rule: Rule) => {
+		registered.resolve();
+		return true;
+	});
+	const shell = new Shell();
+	const ctx = {
+		shell,
+		session: {
+			model: hasModel ? { provider: "anthropic", id: "claude-sonnet-4-5" } : undefined,
+			runEphemeralTurn,
+			messages: [
+				assistantMessage([
+					{
+						type: "toolCall",
+						id: "call-1",
+						name: "edit",
+						arguments: { path: "src/example.ts", content: "const value: any = input;" },
+					},
+				]),
+			],
+			agent: { state: { tools: [] } },
+			ruleJudge: () => undefined,
+			ttsrManager: { addRule: ttsrAddRule },
+		},
+		sessionManager: { getCwd: () => projectDir },
+		settings: { getAgentDir: () => dir.join("agent") },
+		showStatus: vi.fn(),
+		showError: vi.fn(),
+		showHookInput: vi.fn(async () => undefined),
+		showHookSelector: vi.fn(async () => "This project (.omp/rules)"),
+		showHookConfirm: vi.fn(async () => true),
+	} as unknown as InteractiveModeContext;
+	return { ctx, shell, rulesDir: path.join(projectDir, ".omp", "rules"), ttsrAddRule, registered: registered.promise };
+}
 
 describe("OmfgController", () => {
 	it("guards empty complaints and missing models before model calls", async () => {
-		const runEphemeralTurn = vi.fn<RunEphemeralTurn>(async () => ({
-			replyText: "n/a",
-			assistantMessage: createAssistantMessage([{ type: "text", text: "n/a" }]),
-		}));
-		const emptyHarness = await createHarness({ runEphemeralTurn });
-		await new OmfgController(emptyHarness.ctx).start("   ");
-		expect(runEphemeralTurn).not.toHaveBeenCalled();
-		expect(emptyHarness.ctx.showStatus).toHaveBeenCalledWith("Usage: /omfg <complaint>");
+		const run = vi.fn<RunEphemeralTurn>();
+		const empty = createHarness(run);
+		await new OmfgController(empty.ctx).start("   ");
+		expect(empty.ctx.showStatus).toHaveBeenCalledWith("Usage: /omfg <complaint>");
 
-		const missingModelHarness = await createHarness({ runEphemeralTurn, hasModel: false });
-		await new OmfgController(missingModelHarness.ctx).start("anything");
-		expect(runEphemeralTurn).not.toHaveBeenCalled();
-		expect(missingModelHarness.ctx.showError).toHaveBeenCalledWith("No active model available for /omfg.");
+		const noModel = createHarness(run, false);
+		await new OmfgController(noModel.ctx).start("anything");
+		expect(noModel.ctx.showError).toHaveBeenCalledWith("No active model available for /omfg.");
+		expect(run).not.toHaveBeenCalled();
 	});
 
 	it("clears the panel and aborts the inner request on Escape", async () => {
 		let signal: AbortSignal | undefined;
-		const runEphemeralTurn = vi.fn<RunEphemeralTurn>(async args => {
+		const harness = createHarness(async args => {
 			signal = args.signal;
-			return Promise.withResolvers<RunEphemeralTurnResult>().promise;
+			return Promise.withResolvers<never>().promise;
 		});
-		const harness = await createHarness({ runEphemeralTurn, messages: createMatchingMessages() });
 		const controller = new OmfgController(harness.ctx);
-
 		await controller.start("stop this");
 
-		expect(harness.container.children).toHaveLength(1);
+		expect(harness.shell.dock.slot("omfg").occupied()).toBe(true);
 		expect(controller.handleEscape()).toBe(true);
-		expect(harness.container.children).toHaveLength(0);
+		expect(harness.shell.dock.slot("omfg").occupied()).toBe(false);
 		expect(signal?.aborted).toBe(true);
 		expect(controller.hasActiveRequest()).toBe(false);
-		expect(await Bun.file(path.join(harness.projectDir, ".omp", "rules", "ts-no-any.md")).exists()).toBe(false);
+		expect(await Bun.file(path.join(harness.rulesDir, "ts-no-any.md")).exists()).toBe(false);
 	});
 
-	it("dismisses the panel and reports the saved path once the rule is registered", async () => {
-		const runEphemeralTurn = vi.fn<RunEphemeralTurn>(async () => ({
-			replyText: JSON.stringify({
-				name: "ts-no-any",
-				description: "No any in TS edits",
-				condition: ": any",
-				scope: ["tool:edit(*.ts)", "tool:write(*.ts)"],
-				body: "Use `unknown` instead.",
-			}),
-			assistantMessage: createAssistantMessage([{ type: "text", text: "done" }]),
-		}));
-		const harness = await createHarness({
-			runEphemeralTurn,
-			messages: createMatchingMessages(),
-			selectorChoice: PROJECT_OPTION,
-		});
-		const registered = Promise.withResolvers<void>();
-		harness.ttsrAddRule.mockImplementation(() => {
-			registered.resolve();
-			return true;
-		});
+	it("saves and registers the rule, dismisses the panel, and invalidates the discovery cache", async () => {
+		const harness = createHarness(replyRule);
+		// Warm the discovery cache with the pre-save (absent) snapshot rule rediscovery would read.
+		expect(await readDirEntries(harness.rulesDir)).toHaveLength(0);
 		const controller = new OmfgController(harness.ctx);
 
 		await controller.start("stop using any");
-		await registered.promise;
+		await harness.registered;
 
-		expect(harness.container.children).toHaveLength(0);
+		expect(harness.shell.dock.slot("omfg").occupied()).toBe(false);
 		expect(controller.hasActiveRequest()).toBe(false);
 		expect(harness.ctx.showStatus).toHaveBeenCalledWith(expect.stringContaining("ts-no-any.md"));
-	});
-
-	it("invalidates the discovery cache after saving so rediscovery observes the new rule", async () => {
-		clearCache();
-		const runEphemeralTurn = vi.fn<RunEphemeralTurn>(async () => ({
-			replyText: JSON.stringify({
-				name: "ts-no-any",
-				description: "No any in TS edits",
-				condition: ": any",
-				scope: ["tool:edit(*.ts)", "tool:write(*.ts)"],
-				body: "Use `unknown` instead.",
-			}),
-			assistantMessage: createAssistantMessage([{ type: "text", text: "done" }]),
-		}));
-		const harness = await createHarness({
-			runEphemeralTurn,
-			messages: createMatchingMessages(),
-			selectorChoice: PROJECT_OPTION,
-		});
-		const rulesDir = path.join(harness.projectDir, ".omp", "rules");
-
-		// Warm the discovery cache with the pre-save (absent) directory snapshot, the
-		// state the mid-session rule rediscovery would read on the next prompt rebuild.
-		expect(await readDirEntries(rulesDir)).toHaveLength(0);
-
-		// #registerLive() calls ttsrManager.addRule right after the write + cache
-		// invalidation, so resolving on it awaits the real save signal (no timers).
-		const registered = Promise.withResolvers<void>();
-		harness.ttsrAddRule.mockImplementation(() => {
-			registered.resolve();
-			return true;
-		});
-
-		await new OmfgController(harness.ctx).start("stop using any");
-		await registered.promise;
-
-		const savedRuleFile = path.join(rulesDir, "ts-no-any.md");
-		expect(await Bun.file(savedRuleFile).exists()).toBe(true);
-		expect(harness.ttsrAddRule).toHaveBeenCalled();
-		// Without the post-write invalidation the cache would still serve the empty
-		// snapshot, and `replaceTtsrRules` would evict the freshly registered rule.
-		expect((await readDirEntries(rulesDir)).map(entry => entry.name)).toContain("ts-no-any.md");
+		expect(await Bun.file(path.join(harness.rulesDir, "ts-no-any.md")).exists()).toBe(true);
+		// A stale empty snapshot would make `replaceTtsrRules` evict the freshly registered rule.
+		expect((await readDirEntries(harness.rulesDir)).map(entry => entry.name)).toContain("ts-no-any.md");
 	});
 });

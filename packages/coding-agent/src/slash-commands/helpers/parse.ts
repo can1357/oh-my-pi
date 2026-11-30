@@ -81,17 +81,12 @@ export function parseSubcommand(input: string): ParsedSubcommand {
 	return { verb: trimmed.slice(0, spaceIdx).toLowerCase(), rest: trimmed.slice(spaceIdx + 1).trim() };
 }
 
-export function errorMessage(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
-}
-
 /**
- * Parse `<name?> [--scope project|user]`-style argument strings used by
- * remove/rm-style subcommands. `name` is optional so callers can surface
- * "name required" diagnostics with their own messaging.
+ * Parse the `<name?> [--scope project|user]` tokens of remove/rm-style
+ * subcommands; callers tokenize the way their command line does. `name` is
+ * optional so callers can surface "name required" diagnostics with their own messaging.
  */
-export function parseNamedScopeArgs(rest: string, invalidScopeMessage: string): NamedScopeArgs {
-	const tokens = rest.split(/\s+/).filter(Boolean);
+export function parseNamedScopeArgs(tokens: string[]): NamedScopeArgs {
 	let name: string | undefined;
 	let scope: ConfigScope = "project";
 	let i = 0;
@@ -103,7 +98,9 @@ export function parseNamedScopeArgs(rest: string, invalidScopeMessage: string): 
 		const token = tokens[i]!;
 		if (token !== "--scope") return { scope, error: `Unknown option: ${token}` };
 		const value = tokens[i + 1];
-		if (!value || (value !== "project" && value !== "user")) return { scope, error: invalidScopeMessage };
+		if (!value || (value !== "project" && value !== "user")) {
+			return { scope, error: "Invalid --scope value. Use project or user." };
+		}
 		scope = value;
 		i += 2;
 	}

@@ -1,218 +1,144 @@
-import { describe, expect, test, vi } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { streamOllama } from "@oh-my-pi/pi-ai/providers/ollama";
-import type { Context, Tool } from "@oh-my-pi/pi-ai/types";
+import type { Tool } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
 import { ollamaModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
-import type { FetchImpl, ModelSpec } from "@oh-my-pi/pi-catalog/types";
+import type { Api, ModelSpec } from "@oh-my-pi/pi-catalog/types";
+import { modelSpec, ollamaChat, ollamaHost, type ShowReply } from "./helpers/tcatalog2";
 
-interface OllamaRequestBody {
-	tools?: Array<{ function: { name: string } }>;
-	tool_choice?: string;
+const LOCAL_V1 = "http://127.0.0.1:11434/v1";
+const localSpec = <TApi extends Api>(id: string, api: TApi, overrides: Partial<ModelSpec<TApi>> = {}) =>
+	modelSpec(id, api, "ollama", { baseUrl: LOCAL_V1, ...overrides });
+
+async function discover(ids: string[], show: (model: string) => ShowReply) {
+	const host = ollamaHost(ids, show);
+	const models = (await ollamaModelManagerOptions({ fetch: host.fetch }).fetchDynamicModels?.()) ?? [];
+	return { host, byId: new Map(models.map(model => [model.id, model])) };
 }
 
 describe("ollama local provider discovery", () => {
 	test("applies /api/show context and thinking capabilities to OpenAI-compatible local models", async () => {
-		const fetchMock: FetchImpl = vi.fn(async (input, init) => {
-			const url = String(input);
-			if (url === "http://127.0.0.1:11434/v1/models") {
-				return new Response(
-					JSON.stringify({
-						object: "list",
-						data: [{ id: "deepseek-v4:latest", object: "model" }],
-					}),
-					{ status: 200, headers: { "Content-Type": "application/json" } },
-				);
-			}
-			if (url === "http://127.0.0.1:11434/api/show") {
-				const body = JSON.parse(String(init?.body ?? "{}")) as { model?: string };
-				expect(body.model).toBe("deepseek-v4:latest");
-				return new Response(
-					JSON.stringify({
-						capabilities: ["completion", "tools", "thinking", "vision"],
-						model_info: { "deepseek4.context_length": 1048576 },
-					}),
-					{ status: 200, headers: { "Content-Type": "application/json" } },
-				);
-			}
-			throw new Error(`Unexpected URL: ${url}`);
+		const { host, byId } = await discover(["deepseek-v4:latest"], () => ({
+			capabilities: ["completion", "tools", "thinking", "vision"],
+			model_info: { "deepseek4.context_length": 1_048_576 },
+		}));
+		const model = byId.get("deepseek-v4:latest")!;
+		expect(host.showCalls).toEqual(["deepseek-v4:latest"]);
+		expect(model).toMatchObject({
+			api: "openai-responses",
+			contextWindow: 1_048_576,
+			reasoning: true,
+			input: ["text", "image"],
 		});
-
-		const options = ollamaModelManagerOptions({ fetch: fetchMock });
-		const models = await options.fetchDynamicModels?.();
-		const model = models?.find(candidate => candidate.id === "deepseek-v4:latest");
-
-		expect(model?.api).toBe("openai-responses");
-		expect(model?.contextWindow).toBe(1048576);
-		expect(model?.reasoning).toBe(true);
-		// The ladder is rule-owned and derived at build time: DeepSeek V4's
-		// wire-exact low/high/max lineage ladder (`classes/deepseek.kdl`)
-		// outranks the generic local-Ollama fallback (`providers/ollama.kdl`).
-		expect(model?.thinking).toBeUndefined();
-		expect(model && buildModel(model).thinking).toEqual({
-			mode: "effort",
-			efforts: [Effort.Low, Effort.High, Effort.Max],
-		});
-		expect(model?.input).toEqual(["text", "image"]);
+		// The ladder is rule-owned and derived at build time: DeepSeek V4's wire-exact low/high/max lineage
+		// ladder (`classes/deepseek.kdl`) outranks the generic local-Ollama fallback (`providers/ollama.kdl`).
+		expect(model.thinking).toBeUndefined();
+		expect(buildModel(model).thinking).toEqual({ mode: "effort", efforts: [Effort.Low, Effort.High, Effort.Max] });
 	});
 
 	test("derives the rules ladder for thinking models and skips non-reasoning models", async () => {
-		const fetchMock: FetchImpl = vi.fn(async (input, init) => {
-			const url = String(input);
-			if (url === "http://127.0.0.1:11434/v1/models") {
-				return new Response(
-					JSON.stringify({
-						object: "list",
-						data: [
-							{ id: "gemma4:e4b", object: "model" },
-							{ id: "llama-plain:latest", object: "model" },
-						],
-					}),
-					{ status: 200, headers: { "Content-Type": "application/json" } },
-				);
-			}
-			if (url === "http://127.0.0.1:11434/api/show") {
-				const body = JSON.parse(String(init?.body ?? "{}")) as { model?: string };
-				const thinking = body.model === "gemma4:e4b";
-				return new Response(
-					JSON.stringify({
-						capabilities: thinking ? ["completion", "tools", "thinking"] : ["completion", "tools"],
-						model_info: {},
-					}),
-					{ status: 200, headers: { "Content-Type": "application/json" } },
-				);
-			}
-			throw new Error(`Unexpected URL: ${url}`);
-		});
-
-		const models = await ollamaModelManagerOptions({ fetch: fetchMock }).fetchDynamicModels?.();
-		const reasoningModel = models?.find(candidate => candidate.id === "gemma4:e4b");
-		const plainModel = models?.find(candidate => candidate.id === "llama-plain:latest");
-		const builtReasoningModel = reasoningModel ? buildModel(reasoningModel) : undefined;
-		const builtPlainModel = plainModel ? buildModel(plainModel) : undefined;
-
-		// Models without a class lineage ladder derive the generic local-Ollama
-		// fallback (`providers/ollama.kdl`) from the `thinking` capability.
-		expect(reasoningModel?.reasoning).toBe(true);
-		expect(builtReasoningModel?.thinking).toEqual({
+		const { byId } = await discover(["gemma4:e4b", "llama-plain:latest"], model => ({
+			capabilities: model === "gemma4:e4b" ? ["completion", "tools", "thinking"] : ["completion", "tools"],
+			model_info: {},
+		}));
+		// Without a class lineage ladder the generic local-Ollama fallback derives from the `thinking` capability.
+		const reasoning = byId.get("gemma4:e4b")!;
+		expect(reasoning.reasoning).toBe(true);
+		expect(buildModel(reasoning).thinking).toEqual({
 			mode: "effort",
 			efforts: [Effort.Low, Effort.Medium, Effort.High, Effort.Max],
 		});
 		// Non-reasoning models never send an effort, so they carry no thinking metadata.
-		expect(plainModel?.reasoning).toBe(false);
-		expect(builtPlainModel?.thinking).toBeUndefined();
+		const plain = byId.get("llama-plain:latest")!;
+		expect(plain.reasoning).toBe(false);
+		expect(buildModel(plain).thinking).toBeUndefined();
 	});
+
 	test("keeps GPT-OSS on the Harmony low/medium/high ladder over the generic fallback", () => {
-		// Regression: the generic `providers/ollama.kdl` fallback carries
-		// priority=-1 so the unscoped `classes/gpt-oss.kdl` Harmony ladder wins
+		// The generic fallback carries priority=-1 so the unscoped `classes/gpt-oss.kdl` Harmony ladder wins
 		// the equal-rank tie instead of throwing AmbiguousOverlapError.
-		const built = buildModel({
-			id: "gpt-oss:20b",
-			name: "GPT-OSS 20B",
-			api: "openai-responses",
-			provider: "ollama",
-			baseUrl: "http://127.0.0.1:11434/v1",
-			reasoning: true,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 128_000,
-			maxTokens: 8192,
-		});
-		expect(built.thinking).toEqual({
+		expect(buildModel(localSpec("gpt-oss:20b", "openai-responses")).thinking).toEqual({
 			mode: "effort",
 			efforts: [Effort.Low, Effort.Medium, Effort.High],
 		});
 	});
-});
 
-describe("ollama tool forcing", () => {
-	test("limits named forced tool requests to the selected tool", async () => {
-		let requestBody: OllamaRequestBody | undefined;
-		const fetchMock: FetchImpl = vi.fn(async (_input, init) => {
-			requestBody = JSON.parse(String(init?.body ?? "{}")) as OllamaRequestBody;
-			return new Response(`${JSON.stringify({ done: true })}\n`, {
-				status: 200,
-				headers: { "Content-Type": "application/x-ndjson" },
-			});
+	test("disables thinking with effort none on the responses route", () => {
+		// A caller disabling reasoning (titles, tiny roles) sent the lowest effort "low", which Gemma 4 still
+		// thinks at (12-19 s per title); Ollama honors effort "none".
+		expect(buildModel(localSpec("gemma4:e4b", "openai-responses")).compat.reasoningDisableMode).toBe("none-effort");
+	});
+
+	test("uses /api/show context_length for unbundled models and caches it across fetches", async () => {
+		const host = ollamaHost(["deepseek-v4-flash:cloud", "llama3.2:3b"], model => ({
+			model_info:
+				model === "llama3.2:3b" ? { "llama.context_length": 131_072 } : { "deepseek4.context_length": 1_048_576 },
+		}));
+		const options = ollamaModelManagerOptions({ fetch: host.fetch });
+		const models = await options.fetchDynamicModels?.();
+		await options.fetchDynamicModels?.();
+		expect(Object.fromEntries((models ?? []).map(model => [model.id, model.contextWindow]))).toEqual({
+			"deepseek-v4-flash:cloud": 1_048_576,
+			"llama3.2:3b": 131_072,
 		});
+		expect(host.showCalls.sort()).toEqual(["deepseek-v4-flash:cloud", "llama3.2:3b"]);
+	});
 
-		const model = buildModel({
-			id: "ggml-org/gemma-3-1b-it/GGUF",
-			name: "Gemma 3 1B",
-			api: "ollama-chat",
-			provider: "ollama",
-			baseUrl: "http://127.0.0.1:11434",
-			reasoning: false,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 32_768,
-			maxTokens: 8_192,
-		} satisfies ModelSpec<"ollama-chat">);
-		const readTool = {
-			name: "read",
-			description: "Read a file",
-			parameters: { type: "object", properties: {}, additionalProperties: false },
-		} satisfies Tool;
-		const writeTool = {
-			name: "write",
-			description: "Write a file",
-			parameters: { type: "object", properties: {}, additionalProperties: false },
-		} satisfies Tool;
-		const context = {
-			messages: [{ role: "user", content: "Create README.md", timestamp: Date.now() }],
-			tools: [readTool, writeTool],
-		} satisfies Context;
-
-		const eventTypes: string[] = [];
-		for await (const event of streamOllama(model, context, {
-			apiKey: "test-key",
-			toolChoice: { type: "function", name: "write" },
-			fetch: fetchMock,
-		})) {
-			eventTypes.push(event.type);
-		}
-
-		expect(eventTypes).toContain("done");
-		expect(requestBody?.tool_choice).toBe("required");
-		expect(requestBody?.tools?.map(tool => tool.function.name)).toEqual(["write"]);
+	test("falls back to 128k when /api/show is unavailable", async () => {
+		const { byId } = await discover(["mystery:1b"], () => new Response(null, { status: 500 }));
+		expect(byId.get("mystery:1b")?.contextWindow).toBe(128_000);
 	});
 });
 
-describe("ollama reasoning effort normalization (buildModel)", () => {
-	const staleOllamaSpec = <TApi extends "openai-responses" | "openai-completions">(
-		api: TApi,
-		compat?: ModelSpec<TApi>["compat"],
-	): ModelSpec<TApi> =>
+test("ollama tool forcing limits named forced tool requests to the selected tool", async () => {
+	const chat = ollamaChat([{ done: true }]);
+	const model = buildModel(
+		localSpec("ggml-org/gemma-3-1b-it/GGUF", "ollama-chat", { baseUrl: "http://127.0.0.1:11434", reasoning: false }),
+	);
+	const tool = (name: string) =>
 		({
-			id: "gemma4:e4b",
-			name: "gemma4:e4b",
-			api,
-			provider: "ollama",
-			baseUrl: "http://127.0.0.1:11434/v1",
-			reasoning: true,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 128_000,
-			maxTokens: 8_192,
-			thinking: { mode: "effort", efforts: [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High] },
-			compat,
-		}) as ModelSpec<TApi>;
+			name,
+			description: name,
+			parameters: { type: "object", properties: {}, additionalProperties: false },
+		}) satisfies Tool;
+	const eventTypes: string[] = [];
+	for await (const event of streamOllama(
+		model,
+		{
+			messages: [{ role: "user", content: "Create README.md", timestamp: Date.now() }],
+			tools: [tool("read"), tool("write")],
+		},
+		{ apiKey: "test-key", toolChoice: { type: "function", name: "write" }, fetch: chat.fetch },
+	)) {
+		eventTypes.push(event.type);
+	}
+	expect(eventTypes).toContain("done");
+	expect(chat.body()?.tool_choice).toBe("required");
+	const tools = chat.body()?.tools as { function: { name: string } }[] | undefined;
+	expect(tools?.map(entry => entry.function.name)).toEqual(["write"]);
+});
 
-	test("preserves an authored ollama responses ladder", () => {
-		// A cache row or hand-written config from the remap era: reasoning-capable
-		// with `minimal` offered. The builder must honor that authored surface.
+describe("ollama reasoning effort normalization (buildModel)", () => {
+	const authoredEfforts = [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High];
+	// A cache row or hand-written config from the remap era: reasoning-capable with `minimal` offered.
+	const staleOllamaSpec = (
+		api: "openai-responses" | "openai-completions",
+		compat?: ModelSpec<"openai-responses">["compat"],
+	) =>
+		localSpec("gemma4:e4b", api, { thinking: { mode: "effort", efforts: authoredEfforts }, compat } as Partial<
+			ModelSpec<typeof api>
+		>);
+
+	test("preserves an authored ollama ladder on both OpenAI routes", () => {
 		const model = buildModel(staleOllamaSpec("openai-responses"));
-		expect(model.thinking?.efforts).toEqual([Effort.Minimal, Effort.Low, Effort.Medium, Effort.High]);
+		expect(model.thinking?.efforts).toEqual(authoredEfforts);
 		expect(model.thinking?.effortMap).toBeUndefined();
 		// Selections clamp within the authored range.
 		expect(clampThinkingLevelForModel(model, Effort.Minimal)).toBe(Effort.Minimal);
 		expect(clampThinkingLevelForModel(model, Effort.XHigh)).toBe(Effort.High);
-	});
-
-	test("preserves authored openai-completions ollama specs", () => {
-		const model = buildModel(staleOllamaSpec("openai-completions"));
-		expect(model.thinking?.efforts).toEqual([Effort.Minimal, Effort.Low, Effort.Medium, Effort.High]);
+		expect(buildModel(staleOllamaSpec("openai-completions")).thinking?.efforts).toEqual(authoredEfforts);
 	});
 
 	test("explicit compat overrides survive for live tiers", () => {

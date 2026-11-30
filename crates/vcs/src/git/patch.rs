@@ -150,6 +150,144 @@ impl GitRepo {
 		}
 	}
 
+	/// Prepare the shared index before publishing a selective commit. The
+	/// caller holds the returned lock across the HEAD compare-and-swap.
+	pub(super) fn prepare_commit_index(
+		repo: &gix::Repository,
+		selection: &str,
+		hook_patch: &str,
+		parent_commit: Option<gix::hash::ObjectId>,
+	) -> Result<(gix::lock::File, Vec<String>)> {
+		let selection = parse_patch(selection).map_err(ApplyFailure::into_error)?;
+		let hook_patches = if hook_patch.is_empty() {
+			Vec::new()
+		} else {
+			parse_patch(hook_patch).map_err(ApplyFailure::into_error)?
+		};
+		let lock = lock_index(repo, None).map_err(|err| {
+			Error::backend("git commit: could not lock the shared index; commit not published", err)
+		})?;
+		let index = load_index_or_head(repo, "git commit read shared index")?;
+		super::mutate::reject_unmerged_index(&index, "git commit")?;
+		let mut state = index_state_map(&index);
+		// The locked index as read, untouched by this loop: rename evidence must
+		// come from it, not from entries this selection already applied. Built
+		// only for a patch that fails both apply tests.
+		let mut original_index = None;
+		let mut kept = BTreeSet::new();
+		// Read only for a moved path: the parent commit holds the blob a
+		// staged `git mv` left under the new path.
+		let mut parent_tree = None;
+		for patch in selection.iter().chain(&hook_patches) {
+			let paths = [patch.old_path.as_deref(), patch.new_path.as_deref()];
+			if paths.iter().flatten().any(|path| kept.contains(path)) {
+				continue;
+			}
+			let options = ApplyOptions { cached: true, ..Default::default() };
+			let patches = std::slice::from_ref(patch);
+			match apply_patches_to_map(repo, &mut state, patches, &options) {
+				Ok(()) => continue,
+				Err(Error::PatchFailed { .. } | Error::Conflict { .. }) => {},
+				Err(err) => return Err(err),
+			}
+			// The selected change may already be staged. Test its reverse on
+			// just the affected entries without changing the real update.
+			let mut affected = paths
+				.into_iter()
+				.flatten()
+				.filter_map(|path| {
+					state
+						.get_key_value(path)
+						.map(|(path, entry)| (path.clone(), entry.clone()))
+				})
+				.collect();
+			let reverse = ApplyOptions { reverse: true, ..options };
+			match apply_patches_to_map(repo, &mut affected, patches, &reverse) {
+				Ok(()) => continue,
+				Err(Error::PatchFailed { .. } | Error::Conflict { .. }) => {},
+				Err(err) => return Err(err),
+			}
+			// A staged `git mv` of a selected path fails both tests: the
+			// forward patch sees the entry already at the new path, the
+			// reverse does not find the edited content there. When the
+			// original locked index holds only the staged rename — the new
+			// path carrying the parent commit's blob of a path this
+			// selection deletes, with that deleted path absent from the
+			// index — the commit includes that rename, so adopting the
+			// committed blob loses no one else's staged work. Any other
+			// shape, including a same-path conflict or an independently
+			// staged addition whose evidence does not line up, keeps the
+			// entry as it is (issue #20298).
+			let original = &*original_index.get_or_insert_with(|| index_state_map(&index));
+			let is_same_path_conflict = patch.old_path.is_some() && patch.old_path == patch.new_path;
+			if !is_same_path_conflict
+				&& let Some(new_path) = patch.new_path.as_deref()
+				&& let Some(parent) = parent_commit
+				&& let Some(staged) = original.get(new_path)
+				&& state.get(new_path) == Some(staged)
+			{
+				if parent_tree.is_none() {
+					let tree = super::mutate::commit_tree(repo, &parent)?;
+					parent_tree = Some(tree_map(repo, tree)?);
+				}
+				let old_tree = parent_tree.as_ref().expect("parent tree loaded");
+				let own_old = patch.old_path.as_deref();
+				let is_staged_rename = |path: &str| {
+					!original.contains_key(path)
+						&& old_tree
+							.get(path)
+							.is_some_and(|base| base.id == staged.id && base.mode == staged.mode)
+				};
+				// The moved path comes from the patch's own rename side or
+				// from a separate deletion patch the per-path selection emits.
+				let renamed = own_old.is_some_and(is_staged_rename)
+					|| (own_old.is_none()
+						&& selection
+							.iter()
+							.filter_map(|other| other.old_path.as_deref())
+							.any(is_staged_rename));
+				if renamed {
+					// Text patches carry no `index` line, so the committed blob
+					// is reconstructed by applying the patch to its parent
+					// preimage; this yields the same blob the commit tree holds.
+					let committed = (|| {
+						let mut probe = BTreeMap::new();
+						if let Some(old_path) = patch.old_path.as_deref()
+							&& let Some(base) = old_tree.get(old_path)
+						{
+							probe.insert(old_path.to_owned(), base.clone());
+						}
+						let forward = ApplyOptions { cached: true, ..Default::default() };
+						apply_patches_to_map(repo, &mut probe, std::slice::from_ref(patch), &forward)?;
+						Ok::<_, Error>(
+							patch
+								.new_path
+								.as_deref()
+								.and_then(|path| probe.get(path).cloned()),
+						)
+					})()
+					.ok()
+					.flatten();
+					if let Some(entry) = committed {
+						state.insert(new_path.to_owned(), entry);
+						continue;
+					}
+				}
+			}
+			kept.extend(paths.into_iter().flatten());
+		}
+		let notes = kept
+			.into_iter()
+			.map(|path| {
+				format!(
+					"{path}: its shared-index entry holds someone else's staged changes and was left \
+					 as is; inspect `git diff --cached` before committing it."
+				)
+			})
+			.collect();
+		Ok((prepare_index_map(repo, &state, None, Some(&index), lock)?, notes))
+	}
+
 	/// Stage selected hunks from a supplied or freshly generated worktree diff.
 	pub fn stage_hunks(&self, selections: &[HunkSelection], raw_diff: Option<&str>) -> Result<()> {
 		if selections.is_empty() {
@@ -1055,11 +1193,6 @@ fn apply_patches_to_map(
 					message: format!("gitlink does not match for {}", source_path.unwrap_or_default()),
 				});
 			}
-			if let Some(path) = source_path
-				&& target_path != Some(path)
-			{
-				state.remove(path);
-			}
 			if let Some(path) = target_path {
 				validate_repo_path(path).map_err(ApplyFailure::into_error)?;
 				let id = match &source {
@@ -1067,6 +1200,11 @@ fn apply_patches_to_map(
 					_ => gitlink_id(patch, postimage)?,
 				};
 				state.insert(path.to_owned(), FileEntry::new(id, Mode::COMMIT));
+			}
+			if let Some(path) = source_path
+				&& target_path != Some(path)
+			{
+				state.remove(path);
 			}
 			continue;
 		}
@@ -1096,11 +1234,6 @@ fn apply_patches_to_map(
 			},
 			Err(err) => return Err(err.into_error()),
 		};
-		if let Some(path) = source_path
-			&& target_path != Some(path)
-		{
-			state.remove(path);
-		}
 		if let Some(path) = target_path {
 			validate_repo_path(path).map_err(ApplyFailure::into_error)?;
 			let id = repo
@@ -1112,6 +1245,11 @@ fn apply_patches_to_map(
 				.or(source_mode)
 				.unwrap_or(Mode::FILE);
 			state.insert(path.to_owned(), FileEntry::new(id, mode));
+		}
+		if let Some(path) = source_path
+			&& target_path != Some(path)
+		{
+			state.remove(path);
 		}
 	}
 	Ok(())
@@ -1351,11 +1489,11 @@ fn decode_binary_block(
 	}
 	let inflate_size = block.size;
 	let mut inflated = vec![0; inflate_size];
-	let mut decoder = gix::features::zlib::Inflate::default();
+	let mut decoder = gix::zlib::Inflate::default();
 	let (status, consumed, written) = decoder
 		.once(&compressed, &mut inflated)
 		.map_err(|err| ApplyFailure::Invalid(format!("invalid zlib stream: {err}")))?;
-	if status != gix::features::zlib::Status::StreamEnd || consumed != compressed.len() {
+	if status != gix::zlib::Status::StreamEnd || consumed != compressed.len() {
 		return Err(ApplyFailure::Invalid("incomplete zlib stream".into()));
 	}
 	inflated.truncate(written);
@@ -1871,6 +2009,7 @@ fn lock_index(repo: &gix::Repository, index_path: Option<&Path>) -> Result<gix::
 		index_path.map_or_else(|| repo.index_path(), Path::to_owned),
 		gix::lock::acquire::Fail::AfterDurationWithBackoff(INDEX_LOCK_WAIT),
 		None,
+		0,
 	)
 	.map_err(|err| Error::backend("git lock index", err))
 }
@@ -1887,11 +2026,24 @@ fn write_index_map_at(
 	// zeroed stats make every later status re-hash each tracked file, and
 	// sparse checkouts would lose their skip-worktree bits.
 	let previous = load_index_at(repo, index_path)?;
+	prepare_index_map(repo, map, index_path, previous.as_ref(), lock)?
+		.commit()
+		.map_err(|err| Error::backend("git write index", err.error))?;
+	Ok(())
+}
+
+fn prepare_index_map(
+	repo: &gix::Repository,
+	map: &BTreeMap<String, FileEntry>,
+	index_path: Option<&Path>,
+	previous: Option<&gix::index::File>,
+	lock: gix::lock::File,
+) -> Result<gix::lock::File> {
 	let mut state = gix::index::State::new(repo.object_hash());
 	for (path, entry) in map {
 		validate_repo_path(path).map_err(ApplyFailure::into_error)?;
 		let rela_path = BStr::new(path.as_bytes());
-		let unchanged = previous.as_ref().and_then(|index| {
+		let unchanged = previous.and_then(|index| {
 			let old = index
 				.entry_by_path_and_stage(rela_path, Stage::Unconflicted)
 				.filter(|old| {
@@ -1930,10 +2082,7 @@ fn write_index_map_at(
 		.write_to(&mut out, gix::index::write::Options::default())
 		.map_err(|err| Error::backend("git write index", err))?;
 	out.into_inner()
-		.map_err(|err| Error::backend("git write index", err.into_error()))?
-		.commit()
-		.map_err(|err| Error::backend("git write index", err.error))?;
-	Ok(())
+		.map_err(|err| Error::backend("git write index", err.into_error()))
 }
 
 fn write_tree_map(
@@ -2850,11 +2999,14 @@ mod tests {
 
 	#[test]
 	fn patch_three_way_check_merges_drift_and_rejects_conflict() {
-		let temp = init(&[("file.txt", b"one\ntwo\nthree\n")]);
-		fs::write(temp.path().join("file.txt"), b"one\nTWO\nthree\n").expect("patch edit");
+		// Drift and patch stay one unchanged line apart: like `git merge-file`,
+		// gix conflicts on adjacent edits.
+		let temp = init(&[("file.txt", b"one\ntwo\nthree\nfour\nfive\n")]);
+		fs::write(temp.path().join("file.txt"), b"one\ntwo\nthree\nFOUR\nfive\n")
+			.expect("patch edit");
 		let patch = git(temp.path(), &["diff", "--no-ext-diff", "--full-index"]);
 		reset(temp.path());
-		fs::write(temp.path().join("file.txt"), b"ONE\ntwo\nthree\n").expect("drift");
+		fs::write(temp.path().join("file.txt"), b"ONE\ntwo\nthree\nfour\nfive\n").expect("drift");
 		let repository = repo(temp.path());
 		assert!(
 			!repository
@@ -2873,11 +3025,11 @@ mod tests {
 			.expect("three-way apply");
 		assert_eq!(
 			fs::read(temp.path().join("file.txt")).expect("merged file"),
-			b"ONE\nTWO\nthree\n"
+			b"ONE\ntwo\nthree\nFOUR\nfive\n"
 		);
 
 		reset(temp.path());
-		fs::write(temp.path().join("file.txt"), b"one\nOTHER\nthree\n").expect("conflict");
+		fs::write(temp.path().join("file.txt"), b"one\ntwo\nthree\nOTHER\nfive\n").expect("conflict");
 		assert!(
 			!repository
 				.can_apply_patch(&patch, &three_way)

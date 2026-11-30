@@ -1,75 +1,21 @@
-import { afterEach, describe, expect, it } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { expect, it } from "bun:test";
 import { BeamMemory } from "@oh-my-pi/pi-mnemopi/core/beam";
+import { closing } from "./helpers/Umnemopi2";
 
-const roots: string[] = [];
-
-function tempDb(): string {
-	const root = mkdtempSync(join(tmpdir(), "mnemopi-telemetry-env-"));
-	roots.push(root);
-	return join(root, "mnemopi.db");
-}
-
-afterEach(() => {
-	for (;;) {
-		const root = roots.pop();
-		if (root === undefined) break;
-		rmSync(root, { recursive: true, force: true });
-	}
-});
-
-describe("telemetry and env follow-up parity", () => {
-	it("fallback episodic rows expose explicit zero dense_score and linear voice_scores", async () => {
-		const beam = new BeamMemory({ sessionId: "s1", dbPath: tempDb() });
-		try {
-			beam.db.run(
-				"INSERT INTO episodic_memory (id, content, source, timestamp, session_id, importance) VALUES (?, ?, ?, ?, ?, ?)",
-				[
-					"ep-no-emb",
-					"unique zorblax token for fallback test",
-					"consolidation",
-					new Date().toISOString(),
-					"s1",
-					0.5,
-				],
-			);
-
-			const hit = (await beam.recall("zorblax", 10)).find(row => row.id === "ep-no-emb");
-			expect(hit).toBeDefined();
-			expect(hit?.tier).toBe("episodic");
-			expect(hit?.dense_score).toBe(0);
-			expect(typeof hit?.dense_score).toBe("number");
-			const scores = hit?.voice_scores;
-			expect(scores?.vec).toBe(0);
-			expect(typeof scores?.fts).toBe("number");
-			expect(typeof scores?.keyword).toBe("number");
-			expect(typeof scores?.importance).toBe("number");
-			expect(typeof scores?.recency_decay).toBe("number");
-		} finally {
-			beam.close();
-		}
-	});
-
-	it("main recall path preserves numeric dense_score and voice_scores on working memory", async () => {
-		const beam = new BeamMemory({ sessionId: "s1", dbPath: tempDb() });
-		try {
-			const id = beam.remember("The user wants dark mode for the editor", {
-				source: "conversation",
-				importance: 0.8,
-			});
-			const hit = (await beam.recall("dark mode", 10)).find(row => row.id === id);
-			expect(hit).toBeDefined();
-			expect(typeof hit?.dense_score).toBe("number");
-			const scores = hit?.voice_scores;
-			expect(typeof scores?.vec).toBe("number");
-			expect(typeof scores?.fts).toBe("number");
-			expect(typeof scores?.keyword).toBe("number");
-			expect(typeof scores?.importance).toBe("number");
-			expect(typeof scores?.recency_decay).toBe("number");
-		} finally {
-			beam.close();
-		}
+it("serializes numeric linear recall contributions on working and fallback episodic hits", async () => {
+	using beam = closing(new BeamMemory({ sessionId: "s1", dbPath: ":memory:" }));
+	const working = beam.remember("The user wants zorblax for the editor", { source: "conversation" });
+	beam.db.run(
+		"INSERT INTO episodic_memory (id, content, source, timestamp, session_id, importance) VALUES ('episode', 'zorblax fallback', 'consolidation', datetime('now'), ?, 0.5)",
+		[beam.sessionId],
+	);
+	const hits = await beam.recall("zorblax", 10);
+	const numeric = expect.any(Number);
+	const voiceScores = { vec: numeric, fts: numeric, keyword: numeric, importance: numeric, recency_decay: numeric };
+	expect(hits.find(hit => hit.id === working)).toMatchObject({ dense_score: numeric, voice_scores: voiceScores });
+	expect(hits.find(hit => hit.id === "episode")).toMatchObject({
+		tier: "episodic",
+		dense_score: 0,
+		voice_scores: { ...voiceScores, vec: 0 },
 	});
 });

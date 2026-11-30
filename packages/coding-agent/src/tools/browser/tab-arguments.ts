@@ -1,4 +1,4 @@
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "../tool-errors";
 
 /** `tab.press(key, {selector})`; a `press(selector, key)` call (a string second argument) means the same. */
 export function pressArgs<S>(
@@ -54,7 +54,8 @@ export function optionalSelectorArgs<O extends object>(
 	opts: O | undefined,
 ): { selector: unknown; opts: O | undefined } {
 	if (opts === undefined && isPlainOptions(selector)) return { selector: undefined, opts: selector as O };
-	return { selector, opts };
+	// A null selector (Python `ariaSnapshot(None, interactive=True)`) is an omitted one.
+	return { selector: selector ?? undefined, opts };
 }
 
 /** The delta keys `scroll({…})`/`wheel({…})` reads; an object with none of them names no scroll. */
@@ -105,4 +106,16 @@ export function scrollDeltas(label: string, deltaX: unknown, deltaY: unknown): {
 		);
 	}
 	return { deltaX: x, deltaY: y };
+}
+
+/** `tab.scroll(dx, dy, opts?)` and `tab.scroll({x, y}, opts?)` as deltas and options; the object form takes its options second. */
+export function scrollArgs(
+	dxArg: unknown,
+	dyArg: unknown,
+	scrollOpts: { selector?: string } | undefined,
+): { dx: number; dy: number; opts: { selector?: string } | undefined } {
+	const objectForm = typeof dxArg === "object" && dxArg !== null;
+	const { deltaX: dx, deltaY: dy } = scrollDeltas("tab.scroll()", dxArg, objectForm ? undefined : dyArg);
+	const opts = objectForm ? (dyArg as { selector?: string } | undefined) : scrollOpts;
+	return { dx, dy, opts };
 }

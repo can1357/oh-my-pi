@@ -1,276 +1,245 @@
 import { describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
+import { Agent } from "@oh-my-pi/pi-agent-core";
 import { agentLoop } from "@oh-my-pi/pi-agent-core/agent-loop";
-import type {
-	AgentContext,
-	AgentLoopConfig,
-	AgentMessage,
-	AgentTool,
-	SoftToolRequirement,
-} from "@oh-my-pi/pi-agent-core/types";
-import type { Message, ToolChoice } from "@oh-my-pi/pi-ai";
-import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import type { AgentLoopConfig, AgentMessage, AgentTool, SoftToolRequirement } from "@oh-my-pi/pi-agent-core/types";
+import type { Message, Model, ToolChoice } from "@oh-my-pi/pi-ai";
+import { createMockModel, type MockModelOptions, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { createHarmonyMitigationModel, createUserMessage } from "./helpers";
 
-function identityConverter(messages: AgentMessage[]): Message[] {
-	return messages.filter(m => m.role === "user" || m.role === "assistant" || m.role === "toolResult") as Message[];
+const convertToLlm = (messages: AgentMessage[]): Message[] =>
+	messages.filter(m => m.role === "user" || m.role === "assistant" || m.role === "toolResult") as Message[];
+
+const call = (id: string, name: string, args: Record<string, unknown> = {}): MockResponse => ({
+	content: [{ type: "toolCall", id, name, arguments: args }],
+});
+
+function tool(
+	name: string,
+	parameters: AgentTool["parameters"],
+	run: (args: Record<string, string>) => void,
+): AgentTool {
+	return {
+		name,
+		label: name,
+		description: `${name} tool`,
+		parameters,
+		async execute(_id, args) {
+			run(args as Record<string, string>);
+			return { content: [{ type: "text", text: "ok" }], details: {} };
+		},
+	} as AgentTool;
 }
 
-const emptySchema = type({});
-
 /**
- * Build a host that gates `resolve` as a soft requirement while a preview is
- * pending. The `resolve` tool clears it, mirroring coding-agent's pending
- * invoker. `getToolChoice` returns the soft requirement (a peek — never
- * consuming) until the preview resolves.
+ * A host that gates `resolve` as a soft requirement while a preview is pending, mirroring
+ * coding-agent's pending invoker: `getToolChoice` peeks (never consumes) until `resolve` runs.
  */
-function makeSoftResolveHarness() {
-	let pendingPreview = true;
-	let resolveRuns = 0;
-	let peekRuns = 0;
+function softResolveHarness() {
+	const runs = { resolve: 0, peek: 0 };
+	let pending = true;
 	const reminder = createUserMessage("<system-reminder>Resolve the pending preview.</system-reminder>");
-
-	const resolveTool: AgentTool<typeof emptySchema, Record<string, never>> = {
-		name: "resolve",
-		label: "Resolve",
-		description: "Resolve the pending action",
-		parameters: emptySchema,
-		async execute() {
-			resolveRuns++;
-			pendingPreview = false;
-			return { content: [{ type: "text", text: "resolved" }], details: {} };
-		},
-	};
-	const peekTool: AgentTool<typeof emptySchema, Record<string, never>> = {
-		name: "peek",
-		label: "Peek",
-		description: "A non-resolve detour tool",
-		parameters: emptySchema,
-		async execute() {
-			peekRuns++;
-			return { content: [{ type: "text", text: "peeked" }], details: {} };
-		},
-	};
-
+	const tools = [
+		tool("resolve", type({}), () => {
+			runs.resolve++;
+			pending = false;
+		}),
+		tool("peek", type({}), () => {
+			runs.peek++;
+		}),
+	];
 	const getToolChoice = (): SoftToolRequirement | undefined =>
-		pendingPreview ? { soft: true, id: "preview-1", toolName: "resolve", reminder: [reminder] } : undefined;
+		pending ? { soft: true, id: "preview-1", toolName: "resolve", reminder: [reminder] } : undefined;
+	return { tools, getToolChoice, reminder, runs };
+}
 
-	return {
-		tools: [resolveTool, peekTool],
-		getToolChoice,
-		reminder,
-		get resolveRuns() {
-			return resolveRuns;
-		},
-		get peekRuns() {
-			return peekRuns;
-		},
+/** A `bash` tool whose `resolve …` commands satisfy a soft requirement that `satisfies` checks. */
+function bashResolveHarness(extra: Partial<SoftToolRequirement> = {}) {
+	const commands: string[] = [];
+	let pending = true;
+	const bash = tool("bash", type({ command: "string" }), ({ command }) => {
+		commands.push(command);
+		if (command.startsWith("resolve")) pending = false;
+	});
+	const getToolChoice = (): SoftToolRequirement | undefined =>
+		pending
+			? {
+					soft: true,
+					id: "preview-1",
+					toolName: "bash",
+					satisfies: toolCall => {
+						const command = toolCall.arguments?.command;
+						return toolCall.name === "bash" && typeof command === "string" && command.startsWith("resolve");
+					},
+					reminder: [
+						createUserMessage("<system-reminder>Run `resolve` to finalize the preview.</system-reminder>"),
+					],
+					...extra,
+				}
+			: undefined;
+	return { bash, getToolChoice, commands };
+}
+
+async function runLoop(
+	responses: MockResponse[],
+	tools: AgentTool[],
+	getToolChoice: AgentLoopConfig["getToolChoice"],
+	options: { mock?: MockModelOptions; model?: Model } = {},
+) {
+	const mock = createMockModel({ ...options.mock, responses });
+	const stream = agentLoop(
+		[createUserMessage("go")],
+		{ systemPrompt: ["sys"], messages: [], tools },
+		{ model: options.model ?? mock.model, convertToLlm, getToolChoice },
+		undefined,
+		mock.stream,
+	);
+	for await (const _ of stream);
+	const messages = await stream.result();
+	const resultText = (toolCallId: string) => {
+		const result = messages.find(m => m.role === "toolResult" && m.toolCallId === toolCallId);
+		if (result?.role !== "toolResult") throw new Error(`missing tool result for ${toolCallId}`);
+		return result.content.map(block => (block.type === "text" ? block.text : "")).join("");
 	};
+	return { messages, resultText, toolChoices: mock.calls.map(c => c.options?.toolChoice) };
 }
 
 describe("agentLoop soft tool requirement", () => {
 	it("never forces tool_choice when the model complies with the reminder", async () => {
-		const h = makeSoftResolveHarness();
-		const context: AgentContext = { systemPrompt: ["sys"], messages: [], tools: h.tools };
-		const mock = createMockModel({
-			responses: [
-				{ content: [{ type: "toolCall", id: "c1", name: "resolve", arguments: {} }] },
-				{ content: ["done"] },
-			],
-		});
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			getToolChoice: h.getToolChoice,
-		};
-
-		const stream = agentLoop([createUserMessage("go")], context, config, undefined, mock.stream);
-		for await (const _ of stream) {
-			// drain
-		}
-		const messages = await stream.result();
-
-		// Compliant: resolve ran, and NO turn ever carried a forced tool_choice.
-		expect(h.resolveRuns).toBe(1);
-		expect(mock.calls).toHaveLength(2);
-		expect(mock.calls[0]?.options?.toolChoice).toBeUndefined();
-		expect(mock.calls[1]?.options?.toolChoice).toBeUndefined();
+		const h = softResolveHarness();
+		const { messages, toolChoices } = await runLoop(
+			[call("c1", "resolve"), { content: ["done"] }],
+			h.tools,
+			h.getToolChoice,
+		);
+		expect(h.runs.resolve).toBe(1);
+		expect(toolChoices).toEqual([undefined, undefined]);
 		// The reminder was injected exactly once (on the new requirement id).
 		expect(messages.filter(m => m === h.reminder)).toHaveLength(1);
 	});
 
-	it("skips a detour batch and force-escalates resolve on the next turn", async () => {
-		const h = makeSoftResolveHarness();
-		const context: AgentContext = { systemPrompt: ["sys"], messages: [], tools: h.tools };
-		const mock = createMockModel({
-			responses: [
-				// Turn 1: model ignores the reminder and calls a detour tool.
-				{ content: [{ type: "toolCall", id: "p1", name: "peek", arguments: {} }] },
-				// Turn 2: forced to resolve.
-				{ content: [{ type: "toolCall", id: "r1", name: "resolve", arguments: {} }] },
-				{ content: ["done"] },
-			],
-		});
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			getToolChoice: h.getToolChoice,
-		};
-
-		const stream = agentLoop([createUserMessage("go")], context, config, undefined, mock.stream);
-		for await (const _ of stream) {
-			// drain
-		}
-		const messages = await stream.result();
-
-		// The detour tool was NOT executed (its batch was skipped), resolve ran once.
-		expect(h.peekRuns).toBe(0);
-		expect(h.resolveRuns).toBe(1);
-		// Turn 1 ran with auto (no bust); turn 2 was force-escalated to resolve.
-		expect(mock.calls[0]?.options?.toolChoice).toBeUndefined();
-		expect(mock.calls[1]?.options?.toolChoice).toEqual({ type: "tool", name: "resolve" });
-		// The skipped peek call still produced a paired tool result (API pairing).
-		const peekResult = messages.find(m => m.role === "toolResult" && m.toolCallId === "p1");
-		expect(peekResult).toBeDefined();
+	it.each<[string, MockResponse, string | undefined]>([
+		["a detour tool batch, skipping it", call("p1", "peek"), "p1"],
+		["a bare-text turn instead of yielding", { content: ["I'll get to it later."] }, undefined],
+	])("force-escalates resolve on the next turn after %s", async (_name, first, skippedCall) => {
+		const h = softResolveHarness();
+		const { resultText, toolChoices } = await runLoop(
+			[first, call("r1", "resolve"), { content: ["done"] }],
+			h.tools,
+			h.getToolChoice,
+		);
+		expect(h.runs).toEqual({ peek: 0, resolve: 1 });
+		expect(toolChoices.slice(0, 2)).toEqual([undefined, { type: "tool", name: "resolve" }]);
+		// A skipped call still gets a paired tool result (API pairing).
+		if (skippedCall) expect(resultText(skippedCall)).toBeTruthy();
 	});
 
 	it("uses the satisfies predicate over bare name matching for compliance", async () => {
-		let pendingPreview = true;
-		const bashRuns: string[] = [];
-		const reminder = createUserMessage(
-			"<system-reminder>Run `resolve` to finalize the staged preview.</system-reminder>",
-		);
-		const bashSchema = type({ command: "string" });
-		const bashTool: AgentTool<typeof bashSchema, Record<string, never>> = {
-			name: "bash",
-			label: "Bash",
-			description: "Run a shell command",
-			parameters: bashSchema,
-			async execute(_id, args) {
-				bashRuns.push(args.command);
-				if (args.command.startsWith("resolve")) pendingPreview = false;
-				return { content: [{ type: "text", text: "ok" }], details: {} };
-			},
-		};
-		const getToolChoice = (): SoftToolRequirement | undefined =>
-			pendingPreview
-				? {
-						soft: true,
-						id: "preview-1",
-						toolName: "bash",
-						satisfies: toolCall => {
-							const command = toolCall.arguments?.command;
-							return toolCall.name === "bash" && typeof command === "string" && command.startsWith("resolve");
-						},
-						reminder: [reminder],
-					}
-				: undefined;
-		const context: AgentContext = { systemPrompt: ["sys"], messages: [], tools: [bashTool] };
-		const mock = createMockModel({
-			responses: [
-				// Turn 1: the requirement's tool name, but a command that resolves nothing.
-				{ content: [{ type: "toolCall", id: "b1", name: "bash", arguments: { command: "echo hi" } }] },
-				// Turn 2: forced to bash; this command satisfies the predicate.
-				{
-					content: [{ type: "toolCall", id: "b2", name: "bash", arguments: { command: "resolve 'preview ok'" } }],
-				},
+		const h = bashResolveHarness();
+		const { resultText, toolChoices } = await runLoop(
+			[
+				// The requirement's tool name, but a command that resolves nothing.
+				call("b1", "bash", { command: "echo hi" }),
+				call("b2", "bash", { command: "resolve 'preview ok'" }),
 				{ content: ["done"] },
 			],
-		});
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			getToolChoice,
-		};
-
-		const stream = agentLoop([createUserMessage("go")], context, config, undefined, mock.stream);
-		for await (const _ of stream) {
-			// drain
-		}
-		const messages = await stream.result();
-
-		// The non-satisfying bash run was skipped, not executed; only the resolving run ran.
-		expect(bashRuns).toEqual(["resolve 'preview ok'"]);
+			[h.bash],
+			h.getToolChoice,
+		);
+		// The non-satisfying run was skipped, not executed.
+		expect(h.commands).toEqual(["resolve 'preview ok'"]);
 		// Escalation still forces the requirement's tool name.
-		expect(mock.calls[0]?.options?.toolChoice).toBeUndefined();
-		expect(mock.calls[1]?.options?.toolChoice).toEqual({ type: "tool", name: "bash" });
-		// The skipped bash call still produced a paired tool result (API pairing).
-		const skipped = messages.find(m => m.role === "toolResult" && m.toolCallId === "b1");
-		expect(skipped).toBeDefined();
+		expect(toolChoices.slice(0, 2)).toEqual([undefined, { type: "tool", name: "bash" }]);
+		expect(resultText("b1")).toBeTruthy();
 	});
 
-	it("does not yield while the requirement is unmet — escalates after a bare-text turn", async () => {
-		const h = makeSoftResolveHarness();
-		const context: AgentContext = { systemPrompt: ["sys"], messages: [], tools: h.tools };
+	it("gives a required-tool call that fails satisfies the host's notice, not a request to call that tool again", async () => {
+		const h = bashResolveHarness({
+			unsatisfiedNotice: toolCall => `\`${String(toolCall.arguments?.command)}\` does not finalize the preview`,
+		});
+		const { resultText, toolChoices } = await runLoop(
+			[
+				// The required tool running a command that is not `resolve`, batched with a detour.
+				{
+					content: [
+						{ type: "toolCall", id: "b1", name: "bash", arguments: { command: 'ast_edit resolve "ok"' } },
+						{ type: "toolCall", id: "p1", name: "peek", arguments: {} },
+					],
+				},
+				call("b2", "bash", { command: 'resolve "ok"' }),
+				{ content: ["done"] },
+			],
+			[h.bash, softResolveHarness().tools[1]!],
+			h.getToolChoice,
+		);
+		expect(resultText("b1")).toContain('`ast_edit resolve "ok"` does not finalize the preview');
+		// The detour never called the required tool, so the host's notice is not about it.
+		expect(resultText("p1")).not.toContain("does not finalize the preview");
+		expect(toolChoices[1]).toEqual({ type: "tool", name: "bash" });
+	});
+
+	it("answers the calls of a turn it aborts, so continuing the run never executes them", async () => {
+		const h = softResolveHarness();
 		const mock = createMockModel({
 			responses: [
-				// Turn 1: model yields with text, no tool call.
-				{ content: ["I'll get to it later."] },
-				// Turn 2: forced to resolve.
-				{ content: [{ type: "toolCall", id: "r1", name: "resolve", arguments: {} }] },
+				// The reminded turn and all three forced turns call `peek` instead.
+				...["p1", "p2", "p3", "p4"].map(id => call(id, "peek")),
+				// The continued run resolves.
+				call("r1", "resolve"),
 				{ content: ["done"] },
 			],
 		});
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
+		const agent = new Agent({ streamFn: mock.stream, getToolChoice: h.getToolChoice });
+		agent.setTools(h.tools);
+
+		await agent.prompt("go");
+		expect(agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "error" });
+
+		// What an automatic retry does: drop the failed turn, then continue the agent.
+		agent.replaceMessages(agent.state.messages.slice(0, -1));
+		await agent.continue();
+		expect(h.runs).toEqual({ peek: 0, resolve: 1 });
+	});
+
+	it("ends a turn that never meets the requirement with an error the agent loop raised, not a failed request", async () => {
+		const h = softResolveHarness();
+		let detours = 0;
+		const mock = createMockModel({ handler: () => call(`p${++detours}`, "peek") });
+		const agent = new Agent({
+			initialState: { model: mock.model, systemPrompt: ["sys"], tools: h.tools, messages: [] },
+			streamFn: mock.stream,
 			getToolChoice: h.getToolChoice,
-		};
+		});
 
-		const stream = agentLoop([createUserMessage("go")], context, config, undefined, mock.stream);
-		for await (const _ of stream) {
-			// drain
-		}
+		await agent.prompt("go");
 
-		// The loop did not stop after the bare-text turn; it forced resolve.
-		expect(h.resolveRuns).toBe(1);
-		expect(mock.calls.length).toBeGreaterThanOrEqual(2);
-		expect(mock.calls[1]?.options?.toolChoice).toEqual({ type: "tool", name: "resolve" });
+		expect(agent.state.messages.at(-1)).toMatchObject({
+			role: "assistant",
+			stopReason: "error",
+			errorFromAgentLoop: true,
+		});
+		expect(h.runs.peek).toBe(0);
 	});
 
 	it("leaves tool_choice untouched when no requirement is pending", async () => {
-		const context: AgentContext = { systemPrompt: ["sys"], messages: [], tools: [] };
-		const mock = createMockModel({ responses: [{ content: ["hi"] }] });
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			getToolChoice: () => undefined,
-		};
-
-		const stream = agentLoop([createUserMessage("go")], context, config, undefined, mock.stream);
-		for await (const _ of stream) {
-			// drain
-		}
-		expect(mock.calls).toHaveLength(1);
-		expect(mock.calls[0]?.options?.toolChoice).toBeUndefined();
+		const { toolChoices } = await runLoop([{ content: ["hi"] }], [], () => undefined);
+		expect(toolChoices).toEqual([undefined]);
 	});
 
 	it("reuses the fetched hard tool choice across a Harmony retry instead of re-consuming getToolChoice", async () => {
-		const context: AgentContext = { systemPrompt: ["sys"], messages: [], tools: [] };
-		// Consuming source: yields the forced choice once, then nothing — mirrors
-		// coding-agent's ToolChoiceQueue.nextToolChoice advancing its generator.
+		// Consuming source, like coding-agent's ToolChoiceQueue advancing its generator.
 		const queue: ToolChoice[] = [{ type: "tool", name: "resolve" }];
-		const leak = "Some prose. analysis to=functions.edit code 大发官网";
-		const mock = createMockModel({
-			provider: "openai-codex",
-			responses: [{ content: [leak] }, { content: ["clean retry"] }],
-		});
-		const config: AgentLoopConfig = {
-			model: createHarmonyMitigationModel(),
-			convertToLlm: identityConverter,
-			getToolChoice: () => queue.shift(),
-		};
-
-		const stream = agentLoop([createUserMessage("go")], context, config, undefined, mock.stream);
-		for await (const _ of stream) {
-			// drain
-		}
-
-		// The leaked attempt was retried; both calls carried the SAME forced choice
-		// and the consuming source advanced exactly once (no double-consume).
-		expect(mock.calls).toHaveLength(2);
-		expect(mock.calls[0]?.options?.toolChoice).toEqual({ type: "tool", name: "resolve" });
-		expect(mock.calls[1]?.options?.toolChoice).toEqual({ type: "tool", name: "resolve" });
+		const { toolChoices } = await runLoop(
+			[{ content: ["Some prose. analysis to=functions.edit code 大发官网"] }, { content: ["clean retry"] }],
+			[],
+			() => queue.shift(),
+			{ mock: { provider: "openai-codex" }, model: createHarmonyMitigationModel() },
+		);
+		// The leaked attempt was retried with the SAME forced choice; the source advanced once.
+		expect(toolChoices).toEqual([
+			{ type: "tool", name: "resolve" },
+			{ type: "tool", name: "resolve" },
+		]);
 		expect(queue).toHaveLength(0);
 	});
 });

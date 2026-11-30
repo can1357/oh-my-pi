@@ -22,7 +22,7 @@ import {
 import { type MCPInitializeResult, MCPNotificationMethods, type MCPRequestOptions } from "../types";
 import type { McpEra, McpServerSpec, McpUpstreamExit } from "./contract";
 import { encodeMcpHeaderValue, HttpUpstream } from "./http-upstream";
-import { MCP_LEGACY_INITIALIZE_PARAMS, openLegacySession, parseInitializeResult } from "./legacy-session";
+import { openLegacySession, parseInitializeResult } from "./legacy-session";
 import type {
 	McpPeer,
 	McpPeerDeps,
@@ -41,9 +41,10 @@ type Upstream = StdioUpstream | HttpUpstream | SseUpstream;
 /** Bound of the era probe when the spec disables its own. */
 const PROBE_TIMEOUT_MS = 30_000;
 /**
- * How long a server that answered `initialize` first may still answer the
- * `server/discover` written before it. A server of both eras answers both; the
- * modern answer wins.
+ * How long a server that answered `initialize` may still answer the
+ * `server/discover` written after it. A server of both eras answers both; the
+ * modern answer wins. A handshake-era server that refuses the method or
+ * ignores it is classified from the `initialize` session instead.
  */
 const PROBE_DISCOVER_GRACE_MS = 250;
 
@@ -126,11 +127,12 @@ function legacyDiscover(session: MCPInitializeResult): MCPDiscoverResult {
 
 function discoverResultOf(value: unknown): MCPDiscoverResult | undefined {
 	if (!isRecord(value) || !Array.isArray(value.supportedVersions) || !isRecord(value.capabilities)) return undefined;
-	return {
-		...value,
-		supportedVersions: value.supportedVersions.filter((version): version is string => typeof version === "string"),
-		capabilities: value.capabilities,
-	};
+	const supportedVersions = value.supportedVersions.filter(
+		(version): version is string => typeof version === "string",
+	);
+	// A server that does not speak this revision is handshake-era, whatever else its discover answer says.
+	if (!supportedVersions.includes(MCP_PROTOCOL_VERSION)) return undefined;
+	return { ...value, supportedVersions, capabilities: value.capabilities };
 }
 
 /** The server requests a handshake-era upstream may send: liveness and the session's roots. */
@@ -177,7 +179,7 @@ class PeerWire {
 			this.kind = "http";
 			const gone = Promise.withResolvers<McpUpstreamExit>();
 			this.closed = gone.promise;
-			// A handshake-era stream that ends on its own took the session with it.
+			// The upstream closed: the server no longer knows the session (404), or teardown.
 			upstream.onClose = () => {
 				gone.resolve({ stderr: "" });
 				void upstream.close().catch(() => {});
@@ -231,6 +233,18 @@ class PeerWire {
 	/** Best-effort notification: an upstream that is gone has no use for it. */
 	notify(method: string, params: Record<string, unknown>): void {
 		void this.upstream.notify(method, params).catch(() => {});
+	}
+
+	/** Waits for `promise`, rejecting with {@link aborted} once `signal` aborts; the listener is dropped when either settles. */
+	async untilAborted<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+		const left = Promise.withResolvers<never>();
+		const onAbort = (): void => left.reject(this.aborted(signal));
+		signal?.addEventListener("abort", onAbort, { once: true });
+		try {
+			return await Promise.race([promise, left.promise]);
+		} finally {
+			signal?.removeEventListener("abort", onAbort);
+		}
 	}
 
 	/** The rejection for a caller whose `signal` aborted. */
@@ -501,13 +515,9 @@ class ModernPeer implements McpPeer {
 			load = started;
 		}
 		load.waiters++;
-		const left = Promise.withResolvers<never>();
-		const onAbort = (): void => left.reject(this.#wire.aborted(signal));
-		signal?.addEventListener("abort", onAbort, { once: true });
 		try {
-			await Promise.race([load.done, left.promise]);
+			await this.#wire.untilAborted(load.done, signal);
 		} finally {
-			signal?.removeEventListener("abort", onAbort);
 			if (--load.waiters === 0) {
 				if (this.#toolsLoad === load) this.#toolsLoad = undefined;
 				load.controller.abort();
@@ -763,16 +773,11 @@ class LegacyPeer implements McpPeer {
 		// Acknowledged only once the server accepted every URI; until then `signal` can still call it off.
 		const holds: [string, UriHold][] = [];
 		for (const uri of uris) holds.push([uri, this.#hold(uri)]);
-		const left = Promise.withResolvers<never>();
-		const onAbort = (): void => left.reject(this.#wire.aborted(signal));
-		signal?.addEventListener("abort", onAbort, { once: true });
 		try {
-			await Promise.race([Promise.all(holds.map(([, hold]) => hold.ready)), left.promise]);
+			await this.#wire.untilAborted(Promise.all(holds.map(([, hold]) => hold.ready)), signal);
 		} catch (error) {
 			for (const [uri, hold] of holds) this.#release(uri, hold);
 			throw error;
-		} finally {
-			signal?.removeEventListener("abort", onAbort);
 		}
 
 		const ended = Promise.withResolvers<void>();
@@ -858,9 +863,9 @@ class LegacyPeer implements McpPeer {
 
 // ── probe ──────────────────────────────────────────────────────────────────
 
-type Outcome = { value: unknown } | { error: unknown };
+type Outcome<T = unknown> = { value: T } | { error: unknown };
 
-function outcomeOf(request: Promise<unknown>): Promise<Outcome> {
+function outcomeOf<T>(request: Promise<T>): Promise<Outcome<T>> {
 	return request.then(
 		value => ({ value }),
 		error => ({ error }),
@@ -890,35 +895,36 @@ function eraOfDiscoverError(error: unknown): McpEra | undefined {
 }
 
 /**
- * Probe a subprocess: `server/discover`, and right behind it `initialize`, so
- * a handshake-era server that ignores the unknown method still shows itself
- * without waiting out the bound.
+ * Probe a subprocess with `initialize` first: the handshake era requires it as
+ * the very first request — strict servers such as rmcp exit on anything else —
+ * and `server/discover`, asked only once the handshake is done, names the
+ * modern ones.
  */
 async function probeStdio(upstream: StdioUpstream, deps: McpPeerDeps, signal: AbortSignal): Promise<McpProbeResult> {
 	upstream.onRequest = legacyRequestHandler(deps);
 	await upstream.connect(deps.spawn, signal);
-	const discover = outcomeOf(upstream.request("server/discover", { _meta: requestMeta() }, { signal }));
-	const initialize = outcomeOf(upstream.request("initialize", { ...MCP_LEGACY_INITIALIZE_PARAMS }, { signal }));
-
-	const discovered = await Promise.race([
-		discover,
-		initialize.then(outcome =>
-			"value" in outcome
-				? Promise.race([discover, Bun.sleep(PROBE_DISCOVER_GRACE_MS).then(() => undefined)])
-				: discover,
-		),
-	]);
-	if (discovered) {
+	const initialized = await outcomeOf(openLegacySession(upstream, signal));
+	if ("error" in initialized) {
+		// The server refused the legacy handshake: it may be of the 2026-07-28
+		// era alone, so ask its own question before giving up.
+		const discovered = await outcomeOf(upstream.request("server/discover", { _meta: requestMeta() }, { signal }));
 		if ("error" in discovered) {
 			if (eraOfDiscoverError(discovered.error) === "modern") return { era: "modern" };
 		} else {
 			const result = discoverResultOf(discovered.value);
 			if (result) return { era: "modern", discover: result };
 		}
+		throw initialized.error;
 	}
-	const initialized = await initialize;
-	if ("error" in initialized) throw initialized.error;
-	return { era: "legacy", discover: legacyDiscover(parseInitializeResult(initialized.value)) };
+	const discovered = await Promise.race([
+		outcomeOf(upstream.request("server/discover", { _meta: requestMeta() }, { signal })),
+		Bun.sleep(PROBE_DISCOVER_GRACE_MS).then(() => undefined),
+	]);
+	if (discovered && !("error" in discovered)) {
+		const result = discoverResultOf(discovered.value);
+		if (result) return { era: "modern", discover: result };
+	}
+	return { era: "legacy", discover: legacyDiscover(initialized.value) };
 }
 
 /** The HTTP status behind a failed modern POST, whether or not its body was a JSON-RPC error. */
@@ -929,7 +935,13 @@ function httpStatusOf(error: MCPTransportError): number | undefined {
 		: undefined;
 }
 
-const LEGACY_HTTP_STATUS: Record<number, true> = { 400: true, 404: true, 405: true };
+/**
+ * Statuses a handshake-era endpoint gives a POST it cannot read as one of its
+ * own requests. rmcp 0.2 returns 415 when it cannot deserialize the method.
+ * Newer handshake-era rmcp servers return 422 when the request is not initialize.
+ * Auth challenges (401/403) are never among them.
+ */
+const LEGACY_HTTP_STATUS: Record<number, true> = { 400: true, 404: true, 405: true, 415: true, 422: true };
 
 async function probeHttp(spec: McpServerSpec, deps: McpPeerDeps, signal: AbortSignal): Promise<McpProbeResult> {
 	const modern = upstreamFor(spec, "modern");
