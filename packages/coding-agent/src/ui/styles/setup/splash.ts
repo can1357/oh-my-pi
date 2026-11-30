@@ -78,7 +78,8 @@ export function splashRows(theme: Theme, width: number, height: number, t: numbe
 	const art = gradientArt(logo, "truecolor");
 	const logoWidth = Math.max(...logo.map(row => row.length));
 	const top = Math.max(0, Math.floor(height * 0.15));
-	const hint = theme.fg("muted", `press ${formatKey("enter", keyStyleOf(theme.symbols, process.platform))} to skip`);
+	const enter = formatKey("enter", keyStyleOf(theme.symbols, process.platform));
+	const hint = theme.fg("muted", enter === "" ? "to skip" : `press ${enter} to skip`);
 	const rows: string[] = [];
 	for (let y = 0; y < height; y++) {
 		if (y === height - 1 || (height < 3 && y === 0)) {

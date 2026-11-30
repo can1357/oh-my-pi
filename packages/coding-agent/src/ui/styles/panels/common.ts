@@ -72,7 +72,9 @@ export function bindingGlyph(action: Keybinding, fallback: string, theme?: Theme
 
 /** The selector up/down keys (`tui.select.up`/`down`) as glyphs, slash-joined (`↑/↓`). */
 export function selectNavGlyphs(theme?: Theme): string {
-	return `${bindingGlyph("tui.select.up", "up", theme)}/${bindingGlyph("tui.select.down", "down", theme)}`;
+	return [bindingGlyph("tui.select.up", "up", theme), bindingGlyph("tui.select.down", "down", theme)]
+		.filter(glyph => glyph !== "")
+		.join("/");
 }
 
 /** Preset keycaps for fixed alternative keys, slash-separated. */
