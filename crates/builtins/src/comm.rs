@@ -467,6 +467,61 @@ mod tests {
 		assert_eq!(capture.out(), "B\nPASS3-r14-moe\n");
 	}
 
+	/// GNU comm 9.7 (Debian 13, measured) looks the value of `LC_COLLATE` up
+	/// as one locale name, in `LC_COLLATE` and in `LANG`. `en_US.UTF-8;` and
+	/// `en_US.UTF-8;;` load as `en_US.UTF-8`, so the files `a B` and `B z` are
+	/// in order and `comm -12` prints `B`; `;en_US.UTF-8`, `en_US;.UTF-8`,
+	/// `en_US.UTF-8;x` and the values that name several categories load
+	/// nothing, the C locale puts `B` before `a`, and `comm` stops with "file
+	/// 1 is not in sorted order". Failure mode: the value reached `newlocale`
+	/// as it stood, which refused the `;` that the lookup drops, so
+	/// `en_US.UTF-8;` merged by bytes and dropped `B`.
+	#[cfg(unix)]
+	#[test]
+	fn a_lc_collate_value_with_a_semicolon_merges_as_gnu_comm_does() {
+		use super::app;
+		use crate::host::{Host, Utility};
+
+		if !crate::locale::locale_loadable("en_US.UTF-8", libc::LC_ALL_MASK) {
+			eprintln!("skipping: en_US.UTF-8 not installed");
+			return;
+		}
+		if crate::locale::loads_a_locale_it_lacks() {
+			eprintln!("skipping: the system loads xx_YY.UTF-8, a locale it should lack");
+			return;
+		}
+		let dir = tempfile::tempdir().unwrap();
+		fs::write(dir.path().join("a"), "a\nB\n").unwrap();
+		fs::write(dir.path().join("b"), "B\nz\n").unwrap();
+		let mut failed = Vec::new();
+		for (value, in_order) in [
+			("en_US.UTF-8", true),
+			("en_US.UTF-8;", true),
+			("en_US.UTF-8;;", true),
+			(";en_US.UTF-8", false),
+			("en_US;.UTF-8", false),
+			("en_US.UTF-8;x", false),
+			("LC_COLLATE=en_US.UTF-8;LC_TIME=C", false),
+			("LC_COLLATE=C;LC_TIME=C", false),
+		] {
+			for var in ["LC_COLLATE", "LC_ALL", "LANG"] {
+				let matches = app().try_get_matches_from(["comm", "-12", "a", "b"]).unwrap();
+				let (mut host, capture) = Host::for_test("comm", "", dir.path());
+				host.set_test_var(var, value);
+				let code = Comm { matches }.run(&mut host);
+				let ok = if in_order {
+					code == 0 && capture.out() == "B\n" && capture.err().is_empty()
+				} else {
+					code == 1 && capture.err().contains("file 1 is not in sorted order")
+				};
+				if !ok {
+					failed.push(format!("{var}={value:?}: {code}, {:?}: {}", capture.out(), capture.err()));
+				}
+			}
+		}
+		assert!(failed.is_empty(), "{failed:#?}");
+	}
+
 	#[test]
 	fn nocheck_order_accepts_unsorted_input() {
 		let dir = tempfile::tempdir().unwrap();
