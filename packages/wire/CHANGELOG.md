@@ -2,10 +2,23 @@
 
 ## [Unreleased]
 
+## [19.4.0] - 2026-11-30
+
 ### Added
 
-- Added a live voice and audio level meter style with animated bars that respond to the current value.
-- Added a pill-style picker search bar with selectable scope buttons, plus support for anchoring the picker query to a text range in the editor.
+- Added the TSP `actions.swipe` prop. Dragging a node past the threshold toward a side that has an action throws the node off in that direction and sends that action.
+- Added `TspPickerMark.blob`, a square picture that a picker mark shows in place of its icon and initials.
+- Added the TSP picker option `flow: "up"` for `bar` searches, which lists entries upward from the bar with the first item in the bottom row. Also added the `completion` option: the text appended to the query when the selected item is accepted, shown dimmed after the query in the bar.
+- Added `open` and `reveal` on agent rows to unfold a row inline as a thread, and `status` on `md` marks for fleet mention chips.
+- Added the Tape timeline. An `omp.tape` column (`start`, `now`, `follow`) holds `omp.tape.lane` columns (`ref`, `name`, `kind`, `status`, `meta`), and each lane holds `omp.tape.span` rows (`t0`, `t1`, `state` of `run`/`ok`/`err`, `label`, `target`).
+- Added `hub` on `omp.tray`. For hosts that don't show a tray, an `agents.open` action on the tray opens the agent hub.
+
+## [19.3.0] - 2026-11-28
+
+### Added
+
+- Added the TSP `meter` style `wave`, which uses animated bars to show live voice or audio levels.
+- Added the TSP picker’s `bar` search mode, which shows a search field beside the list and renders `scopes` as buttons that emit a `scope` action with the selected value. The picker’s caret `anchor` now accepts a `query` range (`[from, to]`) so users can see and edit the anchored query in the search bar instead of the editor.
 
 ## [19.2.1] - 2026-11-25
 

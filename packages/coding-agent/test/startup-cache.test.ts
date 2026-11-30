@@ -1,12 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
-import { Agent } from "@oh-my-pi/pi-agent-core";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
-import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { getProjectDir, TempDir } from "@oh-my-pi/pi-utils";
 import * as startupCache from "../src/modes/interactive/startup-cache";
 import { beginStartupComposer } from "../src/modes/startup-composer";
@@ -16,6 +9,7 @@ import { StartupCache } from "../src/modes/interactive/startup-cache";
 import { predictedStatusLine, type StatusPrediction } from "../src/modes/interactive/status-prediction";
 import { effectiveStatusSettings, segmentView } from "../src/ui/status/segments";
 import { createModeTerminal } from "./helpers/mode-terminal";
+import { useModeHarness } from "./helpers/ucodingagen28";
 
 const prediction: StatusPrediction = {
 	settings: { preset: "custom", leftSegments: ["pi", "model"], rightSegments: ["context_pct"] },
@@ -46,7 +40,7 @@ describe("startup cache status prediction", () => {
 
 	it("predicts the bar for the project it was written in and for projects that never ran", () => {
 		open().writeStatus("/work/alpha", prediction);
-		cache!.close();
+		cache?.close();
 		const reopened = open();
 		expect(reopened.read("/work/alpha").status).toEqual(prediction);
 		expect(reopened.read("/work/never-ran").status).toEqual(prediction);
@@ -63,20 +57,18 @@ describe("startup cache status prediction", () => {
 
 	it("remembers the screen mode for the next first frame; older entries start inline", () => {
 		const store = open();
-		const preferences: startupCache.StartupPreferences = {
+		const older = {
 			quiet: false,
 			composerShape: "box",
 			resizeScrollback: "rebuild",
 			autocompleteMaxVisible: 5,
 			vim: false,
 			imeSafeCursor: false,
-			screen: "fullscreen",
-		};
-		store.write("/work/alpha", preferences, {});
+		} as const;
+		store.write("/work/alpha", { ...older, screen: "fullscreen" }, {});
 		expect(store.read("/work/alpha").preferences?.screen).toBe("fullscreen");
 		// An entry written before the setting existed carries no screen field.
-		const { screen: _screen, ...older } = preferences;
-		store.write("/work/gamma", JSON.parse(JSON.stringify(older)), {});
+		store.write("/work/gamma", older as startupCache.StartupPreferences, {});
 		expect(store.read("/work/gamma").preferences?.screen).toBe("inline");
 	});
 
@@ -91,51 +83,32 @@ describe("startup cache status prediction", () => {
 });
 
 describe("interactive mode status prediction", () => {
-	let dir: TempDir | undefined;
-	let cache: StartupCache | undefined;
-	let authStorage: AuthStorage | undefined;
-	let session: AgentSession | undefined;
-	let mode: InteractiveMode | undefined;
-
-	afterEach(async () => {
-		mode?.stop();
-		vi.restoreAllMocks();
-		await session?.dispose();
-		authStorage?.close();
-		cache?.close();
-		dir?.removeSync();
-		resetSettingsForTest();
+	const h = useModeHarness("@pi-status-prediction-", 24, {
+		"statusLine.segmentOptions": { model: { showProvider: true } },
 	});
+	afterEach(() => vi.restoreAllMocks());
 
 	it("caches what a fresh session's bar shows for the next launch", async () => {
-		resetSettingsForTest();
-		dir = TempDir.createSync("@pi-status-prediction-");
-		cache = StartupCache.open(path.join(dir.path(), "composer.db"));
+		const cache = StartupCache.open(h.dir.join("composer.db"));
 		vi.spyOn(startupCache, "sharedStartupCache").mockReturnValue(cache);
-		await Settings.init({
-			inMemory: true,
-			cwd: dir.path(),
-			overrides: { "statusLine.segmentOptions": { model: { showProvider: true } } },
+		// The prediction is written by init()'s deferred startup pass, which ends with the model-connection prewarm.
+		const startupRan = Promise.withResolvers<void>();
+		vi.spyOn(h.session, "prewarmModelConnection").mockImplementation(() => startupRan.resolve());
+		let predicted: StatusPrediction;
+		try {
+			await h.mode.init();
+			await startupRan.promise;
+			predicted = cache.read(getProjectDir()).status!;
+		} finally {
+			h.mode.stop();
+			cache.close();
+		}
+		expect(predicted.facts.model).toMatchObject({
+			id: "claude-sonnet-4-5",
+			contextWindow: h.session.model?.contextWindow,
 		});
-		authStorage = await AuthStorage.create(path.join(dir.path(), "auth.db"));
-		const modelRegistry = new ModelRegistry(authStorage);
-		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected claude-sonnet-4-5 to exist in registry");
-		session = new AgentSession({
-			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
-			sessionManager: SessionManager.create(dir.path(), dir.path()),
-			settings: Settings.isolated(),
-			modelRegistry,
-		});
-		const term = createModeTerminal();
-		mode = new InteractiveMode(session, "test", undefined, undefined, undefined, undefined, term.frame);
-		await mode.init();
-
-		const predicted = cache.read(getProjectDir()).status;
-		expect(predicted?.facts.model?.id).toBe("claude-sonnet-4-5");
-		expect(predicted?.facts.model?.contextWindow).toBe(model.contextWindow ?? undefined);
 		// The cached bar carries the session's provider, not just the fixture-supplied one.
-		const bar = predictedStatusLine(predicted!, dir.path());
+		const bar = predictedStatusLine(predicted, h.dir.path());
 		const label = segmentView("model", bar.facts(), effectiveStatusSettings(bar.settings()))
 			?.spans.map(part => part.t)
 			.join("");

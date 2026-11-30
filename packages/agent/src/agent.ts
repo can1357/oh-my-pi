@@ -63,6 +63,7 @@ import type {
 	AgentMessage,
 	AgentState,
 	AgentTool,
+	AgentToolCallingOptions,
 	AgentToolContext,
 	AgentTurnEndContext,
 	AsideBoundary,
@@ -118,7 +119,7 @@ export class AgentBusyError extends Error {
 		this.name = "AgentBusyError";
 	}
 }
-export interface AgentOptions {
+export interface AgentOptions extends AgentToolCallingOptions {
 	initialState?: Partial<AgentState>;
 
 	/**
@@ -264,40 +265,6 @@ export interface AgentOptions {
 	 */
 	getToolContext?: (toolCall?: ToolCallContext) => AgentToolContext | undefined;
 
-	/**
-	 * Optional transform applied to tool call arguments before execution.
-	 * Use for deobfuscating secrets or rewriting arguments.
-	 */
-	transformToolCallArguments?: (args: Record<string, unknown>, toolName: string) => Record<string, unknown>;
-	/** Host authorization and telemetry for opt-in speculative tool execution. */
-	speculativeToolExecution?: SpeculativeToolExecutionConfig;
-
-	/**
-	 * Resolve a tool call whose name matched no advertised tool. Lets hosts
-	 * route calls to tools reached through a side transport (e.g. mounted
-	 * tool commands run through `bash`) instead of failing with "Tool not found".
-	 */
-	resolveFallbackTool?: (name: string, advertised: readonly AgentTool<any>[]) => AgentTool<any> | undefined;
-
-	/**
-	 * Names routable by {@link resolveFallbackTool} that the advertised set
-	 * omits (e.g. mounted tool commands run through `bash`), used only to
-	 * suggest a target when a call misses.
-	 */
-	suggestFallbackToolNames?: () => Iterable<string>;
-
-	/** Enable intent tracing schema injection/stripping in the harness. */
-	intentTracing?: boolean;
-	/** Schema description of the injected intent field; `PI_INTENT_DESC` overrides it. Default `concise intent`. */
-	intentDescription?: string;
-	/**
-	 * Strip tool descriptions from provider-bound tool specs (top-level + nested
-	 * schema annotations). Use when the full catalog is rendered into the system
-	 * prompt so descriptions are not duplicated on the wire. Native tool calling only.
-	 */
-	pruneToolDescriptions?: boolean;
-	/** Owned tool-calling dialect. Undefined keeps provider-native tool calling. */
-	dialect?: Dialect;
 	/**
 	 * Per-request owned-dialect resolver, consulted with the model being requested.
 	 * Authoritative when set (like {@link serviceTierResolver}): replaces {@link dialect}.
@@ -2276,8 +2243,8 @@ export class Agent {
 						break;
 
 					case "turn_end":
-						if (event.message.role === "assistant" && (event.message as any).errorMessage) {
-							this.#state.error = (event.message as any).errorMessage;
+						if (event.message.role === "assistant" && event.message.errorMessage) {
+							this.#state.error = event.message.errorMessage;
 						}
 						break;
 
@@ -2381,14 +2348,7 @@ export class Agent {
 					this.#emit({ type: "turn_start" });
 					turnOpen = true;
 				}
-				if (!hadAssistantStart) {
-					this.#state.streamMessage = errorMsg;
-					this.#emit({ type: "message_start", message: errorMsg });
-				}
-				this.#state.streamMessage = null;
-				this.appendMessage(errorMsg);
-				this.#state.error = errorMessage;
-				this.#emit({ type: "message_end", message: errorMsg });
+				this.#publishRunErrorMessage(errorMsg, errorMessage, hadAssistantStart);
 				const toolResults: ToolResultMessage[] = [];
 				this.#cursorToolResultBuffer = [];
 				const bufferedCursorToolCallIds = new Set(bufferedCursorResults.map(({ toolCallId }) => toolCallId));
@@ -2433,14 +2393,7 @@ export class Agent {
 				// Publish the boundary just like a streaming abort so subscribers can
 				// persist it and recover the interrupted turn after a reload.
 				if (!turnOpen) this.#emit({ type: "turn_start" });
-				if (!hadAssistantStart) {
-					this.#state.streamMessage = errorMsg;
-					this.#emit({ type: "message_start", message: errorMsg });
-				}
-				this.#state.streamMessage = null;
-				this.appendMessage(errorMsg);
-				this.#state.error = errorMessage;
-				this.#emit({ type: "message_end", message: errorMsg });
+				this.#publishRunErrorMessage(errorMsg, errorMessage, hadAssistantStart);
 				this.#emit({ type: "turn_end", message: errorMsg, toolResults: [] });
 				this.#emit({ type: "agent_end", messages: [errorMsg] });
 			}
@@ -2458,6 +2411,18 @@ export class Agent {
 				this.#resolveRunningPrompt = undefined;
 			}
 		}
+	}
+
+	/** Publish a run's terminal error message: open it unless streaming already did, then append and close it. */
+	#publishRunErrorMessage(errorMsg: AssistantMessage, errorMessage: string, hadAssistantStart: boolean): void {
+		if (!hadAssistantStart) {
+			this.#state.streamMessage = errorMsg;
+			this.#emit({ type: "message_start", message: errorMsg });
+		}
+		this.#state.streamMessage = null;
+		this.appendMessage(errorMsg);
+		this.#state.error = errorMessage;
+		this.#emit({ type: "message_end", message: errorMsg });
 	}
 
 	#emit(e: AgentEvent) {
