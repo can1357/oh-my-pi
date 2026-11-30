@@ -8,6 +8,9 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import {
 	configuredProviderIconValue,
 	providerIconPng,
+	saveProviderIcon,
+	setConfiguredProviderIcons,
+	showProviderIconsFrom,
 	writeProviderIconValue,
 } from "@oh-my-pi/pi-coding-agent/config/provider-icons";
 import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
@@ -121,11 +124,49 @@ describe("writeProviderIconValue", () => {
 		const authStorage = await AuthStorage.create(":memory:");
 		try {
 			const registry = new ModelRegistry(authStorage, file);
+			showProviderIconsFrom(file);
 			expect(registry.getError()).toBeUndefined();
 			expect(registry.getDiscoverableProviders()).toContain("ollama");
 			expect(configuredProviderIconValue("ollama")).toBe("cpu");
 		} finally {
+			setConfiguredProviderIcons(file, {});
 			authStorage.close();
+		}
+	});
+
+	test("another registry's models.yml leaves the shown icons alone", () => {
+		dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-provider-icons-"));
+		const shown = path.join(dir, "models.yml");
+		const other = path.join(dir, "other", "models.yml");
+		try {
+			setConfiguredProviderIcons(shown, { local: { icon: "cpu" } });
+			showProviderIconsFrom(shown);
+			setConfiguredProviderIcons(other, { local: { icon: "bug" } });
+			setConfiguredProviderIcons(path.join(dir, "missing", "models.yml"), {});
+			expect(configuredProviderIconValue("local")).toBe("cpu");
+		} finally {
+			setConfiguredProviderIcons(shown, {});
+			setConfiguredProviderIcons(other, {});
+		}
+	});
+
+	test("a new picture gets a new file, so the saved value changes", async () => {
+		dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-provider-icons-"));
+		const file = path.join(dir, "models.yml");
+		const picture = path.join(dir, "pic.png");
+		const iconOf = (): string => /icon: (\S+)/.exec(fs.readFileSync(file, "utf8"))?.[1] ?? "";
+		try {
+			fs.writeFileSync(picture, encodeRawPng(new Uint8Array([255, 0, 0]), 1, 1, 3));
+			await saveProviderIcon(file, "local", { kind: "image", path: picture });
+			const first = iconOf();
+			fs.writeFileSync(picture, encodeRawPng(new Uint8Array([0, 0, 255]), 1, 1, 3));
+			await saveProviderIcon(file, "local", { kind: "image", path: picture });
+			const second = iconOf();
+			expect(second).not.toBe(first);
+			expect(fs.existsSync(path.join(dir, first))).toBe(true);
+			expect(fs.existsSync(path.join(dir, second))).toBe(true);
+		} finally {
+			setConfiguredProviderIcons(file, {});
 		}
 	});
 });

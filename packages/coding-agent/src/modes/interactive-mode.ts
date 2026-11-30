@@ -380,6 +380,7 @@ import {
 	cfgTierAdvisor,
 } from "../session/settings";
 import { cfgCycleOrder, cfgModelRoles } from "../config/model-settings";
+import { showProviderIconsFrom } from "../config/provider-icons";
 import {
 	cfgExtensionAssistantTextRenderers,
 	cfgExtensionHandlersModeControl,
@@ -1885,6 +1886,8 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	async init(options: InteractiveModeInitOptions = {}): Promise<void> {
 		if (this.isInitialized) return;
+		// Picker and composer marks show this session's models.yml icons, not another registry's.
+		showProviderIconsFrom(this.session.modelRegistry.modelsConfigPath());
 		if (options.suppressWelcomeIntro) this.#frame.welcome.skipIntro();
 		this.#idleMaintenanceActivity.scheduledTurn = target =>
 			target === this.session &&

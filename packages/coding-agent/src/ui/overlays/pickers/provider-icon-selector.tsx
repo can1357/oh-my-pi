@@ -66,7 +66,7 @@ export const PICTURE_EXTENSIONS = ["png", "jpg", "jpeg", "gif", "webp", "bmp", "
 interface Tile {
 	readonly id: string;
 	readonly title: string;
-	/** Icon name the tile draws (`provider-<id>` draws that logo); none draws `initials`. */
+	/** Icon name the tile draws (`provider:<id>` draws that logo); none draws `initials`. */
 	readonly icon?: string;
 	readonly initials?: string;
 	readonly choice: ProviderIconChoice;
@@ -104,8 +104,8 @@ export function ProviderIconSheet(props: ProviderIconSheetProps): JSXNode {
 	const logoTiles: Tile[] = TERN_LOGOS.map(id => ({
 		id: `logo:${id}`,
 		title: connectedProviderName(id),
-		icon: `provider-${id}`,
-		choice: { kind: "icon", name: `provider-${id}` },
+		icon: `provider:${id}`,
+		choice: { kind: "icon", name: `provider:${id}` },
 	}));
 	const tiles: Tile[] = [defaultTile, ...iconTiles, ...logoTiles];
 	const current = props.current;
