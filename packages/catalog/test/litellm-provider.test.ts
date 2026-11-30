@@ -818,9 +818,18 @@ describe("LiteLLM provider discovery", () => {
 		const grouped = await discover({
 			[MODELS]: ids("unmapped", "provider-tools", "no-tool-params"),
 			[GROUP]: rows(
-				{ model_group: "unmapped", providers: ["deepseek"], supports_function_calling: false, supported_openai_params: [] },
+				{
+					model_group: "unmapped",
+					providers: ["deepseek"],
+					supports_function_calling: false,
+					supported_openai_params: [],
+				},
 				{ model_group: "provider-tools", supports_function_calling: false, supported_openai_params: ["tools"] },
-				{ model_group: "no-tool-params", supports_function_calling: false, supported_openai_params: ["temperature"] },
+				{
+					model_group: "no-tool-params",
+					supports_function_calling: false,
+					supported_openai_params: ["temperature"],
+				},
 			),
 		});
 		expect(grouped.byId("unmapped")?.supportsTools).toBeUndefined();

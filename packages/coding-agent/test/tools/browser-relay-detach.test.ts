@@ -439,50 +439,46 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tabs Chrome detaches omp from", () =
 		}
 	}
 
-	it(
-		"omits auth redirect queries from relay open output and status without changing navigation",
-		async () => {
-			const canary = "CANARY_DO_NOT_LOG";
-			const login = Bun.serve({
-				hostname: "127.0.0.1",
-				port: 0,
-				routes: {
-					"/start": () => Response.redirect(`/login?state=${canary}&return_to=%2Fdashboard`),
-					"/login": () => new Response("<title>Sign in</title>", { headers: { "content-type": "text/html" } }),
-				},
+	it("omits auth redirect queries from relay open output and status without changing navigation", async () => {
+		const canary = "CANARY_DO_NOT_LOG";
+		const login = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			routes: {
+				"/start": () => Response.redirect(`/login?state=${canary}&return_to=%2Fdashboard`),
+				"/login": () => new Response("<title>Sign in</title>", { headers: { "content-type": "text/html" } }),
+			},
+		});
+		try {
+			await connectRelay();
+			const session: ToolSession = {
+				...tool,
+				getEvalKernelOwnerId: () => name,
+				getEvalSessionId: () => name,
+				getEvalPreludes: () => [prelude],
+			};
+			const prelude = createBrowserPrelude(session);
+			const result = await new EvalTool(session).execute("relay-auth-redirect", {
+				language: "js",
+				timeout: 30,
+				code: `const tab = await browser.open({ app: "relay", name: ${JSON.stringify(name)}, url: ${JSON.stringify(new URL("/start", login.url).href)}, timeout: 20 });`,
 			});
-			try {
-				await connectRelay();
-				const session: ToolSession = {
-					...tool,
-					getEvalKernelOwnerId: () => name,
-					getEvalSessionId: () => name,
-					getEvalPreludes: () => [prelude],
-				};
-				const prelude = createBrowserPrelude(session);
-				const result = await new EvalTool(session).execute("relay-auth-redirect", {
-					language: "js",
-					timeout: 30,
-					code: `const tab = await browser.open({ app: "relay", name: ${JSON.stringify(name)}, url: ${JSON.stringify(new URL("/start", login.url).href)}, timeout: 20 });`,
-				});
-				const landing = new URL("/login", login.url).href;
-				expect((await chromium?.pages())?.map(page => page.url())).toContain(
-					`${landing}?state=${canary}&return_to=%2Fdashboard`,
-				);
-				expect(JSON.stringify(result)).not.toContain(canary);
-				const text = result.content.flatMap(part => (part.type === "text" ? [part.text] : [])).join("\n");
-				expect(text).toStartWith(`Opened tab "${name}"`);
-				expect(text).toContain(`, at ${landing}, titled "Sign in"`);
-				expect(result.details?.cells?.[0]?.statusEvents).toContainEqual(
-					expect.objectContaining({ op: "browser", detail: `open ${name} ${landing}` }),
-				);
-			} finally {
-				await disposeVmContextsByOwner(name);
-				login.stop(true);
-			}
-		},
-		60_000,
-	);
+			const landing = new URL("/login", login.url).href;
+			expect((await chromium?.pages())?.map(page => page.url())).toContain(
+				`${landing}?state=${canary}&return_to=%2Fdashboard`,
+			);
+			expect(JSON.stringify(result)).not.toContain(canary);
+			const text = result.content.flatMap(part => (part.type === "text" ? [part.text] : [])).join("\n");
+			expect(text).toStartWith(`Opened tab "${name}"`);
+			expect(text).toContain(`, at ${landing}, titled "Sign in"`);
+			expect(result.details?.cells?.[0]?.statusEvents).toContainEqual(
+				expect.objectContaining({ op: "browser", detail: `open ${name} ${landing}` }),
+			);
+		} finally {
+			await disposeVmContextsByOwner(name);
+			login.stop(true);
+		}
+	}, 60_000);
 
 	it.each(["fresh", "reuse", "refused", "cancelled"] as const)(
 		"keeps an open's page unless the open was cancelled (%s)",

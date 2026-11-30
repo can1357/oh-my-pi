@@ -157,7 +157,9 @@ describe("switch after an OpenAI remote compaction", () => {
 	});
 
 	it("still switches when that handoff fails, leaving the history to the target", async () => {
-		const { session, sessionManager, compactSpy } = startSession(160, { "compaction.methodOrder": ["remote", "soft"] });
+		const { session, sessionManager, compactSpy } = startSession(160, {
+			"compaction.methodOrder": ["remote", "soft"],
+		});
 		const limit = new Error("usage limit reached");
 		vi.spyOn(compactionModule, "generateHandoffFromContext").mockRejectedValue(limit);
 		compactSpy.mockRejectedValue(limit);

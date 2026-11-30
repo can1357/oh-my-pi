@@ -797,7 +797,9 @@ async function listRelayPages(
 	for (const { relay, targets: listed, answering } of pages) {
 		for (const page of listed) targets.push({ ...page, relay });
 		const source = `relay ${relay}${relay === preferred ? " (new tabs open here)" : ""}`;
-		lines.push(`- ${answering ? describeCdpTargets(listed, source).replace(/\n/g, "\n  ") : `${source}: not answering.`}`);
+		lines.push(
+			`- ${answering ? describeCdpTargets(listed, source).replace(/\n/g, "\n  ") : `${source}: not answering.`}`,
+		);
 	}
 	return { targets, text: lines.join("\n") };
 }
