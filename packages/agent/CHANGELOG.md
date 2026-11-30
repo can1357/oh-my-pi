@@ -11,6 +11,10 @@
 - Fixed OpenAI remote compaction failing when reused conversation history contained images (V1 and V2 streaming) or results from an earlier compaction (V2 on OpenAI and Azure) ([#20903](https://github.com/can1357/oh-my-pi/issues/20903), [#20906](https://github.com/can1357/oh-my-pi/pull/20906) by [@koeria](https://github.com/koeria), [#20617](https://github.com/can1357/oh-my-pi/pull/20617) by [@sjawhar](https://github.com/sjawhar)).
 - Fixed Cursor counting tool results twice when sizing the next request, which could cut the model's output budget to its minimum ([#20510](https://github.com/can1357/oh-my-pi/issues/20510)).
 - Fixed compaction dropping turns the model could still see when an earlier compaction had kept turns from before `/clear` ([#20993](https://github.com/can1357/oh-my-pi/pull/20993) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed each session's and subagent's token counters staying in memory for the rest of the process after the session ended ([#21089](https://github.com/can1357/oh-my-pi/pull/21089) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed OpenAI remote compaction failures when reusing conversation history containing images (V1 and V2 streaming) or results from an earlier compaction (V2 on OpenAI and Azure) ([#20903](https://github.com/can1357/oh-my-pi/issues/20903), [#20906](https://github.com/can1357/oh-my-pi/pull/20906) by [@koeria](https://github.com/koeria), [#20617](https://github.com/can1357/oh-my-pi/pull/20617) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed Cursor counting tool results twice when sizing the next request, which could reduce the model’s output budget to its minimum ([#20510](https://github.com/can1357/oh-my-pi/issues/20510)).
+- Fixed the next compaction dropping turns the model still saw when an earlier compaction kept turns from before `/clear` ([#20993](https://github.com/can1357/oh-my-pi/pull/20993) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.3.0] - 2026-11-28
 
