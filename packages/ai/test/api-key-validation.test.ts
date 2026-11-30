@@ -15,38 +15,15 @@ if (!loginQianfan) throw new Error("Qianfan login is not registered");
 
 type Validator = (fetch: FetchImpl) => Promise<void>;
 
+const common = { provider: "test-provider", apiKey: "test-key" };
+const compatible = { ...common, baseUrl: "https://example.test/v1", model: "test-model" };
+const validateOpenAI: Validator = fetch => validateOpenAICompatibleApiKey({ ...compatible, fetch });
 const validators: ReadonlyArray<readonly [string, Validator]> = [
-	[
-		"OpenAI-compatible chat completions",
-		fetch =>
-			validateOpenAICompatibleApiKey({
-				provider: "test-provider",
-				apiKey: "test-key",
-				baseUrl: "https://example.test/v1",
-				model: "test-model",
-				fetch,
-			}),
-	],
-	[
-		"Anthropic-compatible messages",
-		fetch =>
-			validateAnthropicCompatibleApiKey({
-				provider: "test-provider",
-				apiKey: "test-key",
-				baseUrl: "https://example.test/v1",
-				model: "test-model",
-				fetch,
-			}),
-	],
+	["OpenAI-compatible chat completions", validateOpenAI],
+	["Anthropic-compatible messages", fetch => validateAnthropicCompatibleApiKey({ ...compatible, fetch })],
 	[
 		"models endpoint",
-		fetch =>
-			validateApiKeyAgainstModelsEndpoint({
-				provider: "test-provider",
-				apiKey: "test-key",
-				modelsUrl: "https://example.test/v1/models",
-				fetch,
-			}),
+		fetch => validateApiKeyAgainstModelsEndpoint({ ...common, modelsUrl: "https://example.test/v1/models", fetch }),
 	],
 ];
 
@@ -86,7 +63,7 @@ describe("API key validation HTTP errors", () => {
 		{ status: 503, authFailed: false, transient: true },
 	])("classifies HTTP $status without reporting a missing key", async expectation => {
 		const fetchMock: FetchImpl = async () => new Response("validation failure", { status: expectation.status });
-		const error = await captureError(() => validators[0]![1](fetchMock));
+		const error = await captureError(() => validateOpenAI(fetchMock));
 
 		expect(error).toBeInstanceOf(ProviderHttpError);
 		expect((error as ProviderHttpError).status).toBe(expectation.status);
@@ -102,7 +79,7 @@ describe("API key validation HTTP errors", () => {
 			throw networkError;
 		};
 
-		const error = await captureError(() => validators[0]![1](fetchMock));
+		const error = await captureError(() => validateOpenAI(fetchMock));
 
 		expect(error).toBe(networkError);
 		expect(error).not.toBeInstanceOf(ProviderHttpError);
@@ -111,13 +88,12 @@ describe("API key validation HTTP errors", () => {
 });
 
 describe("model-denied 401 triage", () => {
-	const modelDeniedBody = JSON.stringify({
-		error: {
-			code: "invalid_model",
-			message: "The model does not exist or you do not have access to it.",
-			type: "invalid_request_error",
-		},
-	});
+	const denied = "The model does not exist or you do not have access to it.";
+	const rejection =
+		(code: string, message: string): FetchImpl =>
+		async () =>
+			Response.json({ error: { code, message, type: "invalid_request_error" } }, { status: 401 });
+	const modelDenied = rejection("invalid_model", denied);
 
 	function qianfanValidator(fetch: FetchImpl, tolerateModelDenied?: boolean) {
 		return validateOpenAICompatibleApiKey({
@@ -130,76 +106,23 @@ describe("model-denied 401 triage", () => {
 		});
 	}
 
-	it("accepts a valid key that lacks access to the validation model when tolerated", async () => {
-		const fetchMock: FetchImpl = async () =>
-			new Response(modelDeniedBody, {
-				status: 401,
-				headers: { "Content-Type": "application/json" },
-			});
-
-		await expect(qianfanValidator(fetchMock, true)).resolves.toBeUndefined();
+	it("tolerates model denial for a valid scoped key, including on Qianfan login", async () => {
+		await expect(qianfanValidator(modelDenied, true)).resolves.toBeUndefined();
+		const key = "bce-v3/ALTAK-valid-model-scoped-key";
+		await expect(loginQianfan({ onPrompt: async () => key, fetch: modelDenied })).resolves.toBe(key);
 	});
 
-	it("allows Qianfan login with a valid key that lacks access to its validation model", async () => {
-		const fetchMock: FetchImpl = async () =>
-			new Response(modelDeniedBody, {
-				status: 401,
-				headers: { "Content-Type": "application/json" },
-			});
-
-		await expect(
-			loginQianfan({
-				onPrompt: async () => "bce-v3/ALTAK-valid-model-scoped-key",
-				fetch: fetchMock,
-			}),
-		).resolves.toBe("bce-v3/ALTAK-valid-model-scoped-key");
-	});
-
-	it("still rejects the same 401 when model denial is not tolerated", async () => {
-		const fetchMock: FetchImpl = async () =>
-			new Response(modelDeniedBody, {
-				status: 401,
-				headers: { "Content-Type": "application/json" },
-			});
-
-		const error = await captureError(() => qianfanValidator(fetchMock, false));
-
-		expect(error).toBeInstanceOf(ProviderHttpError);
-		expect((error as ProviderHttpError).status).toBe(401);
-		expect(error.message).toContain("qianfan API key validation failed (401)");
-	});
-
-	it("still rejects a genuinely invalid key even when model denial is tolerated", async () => {
-		const fetchMock: FetchImpl = async () =>
-			new Response(
-				JSON.stringify({
-					error: { code: "invalid_iam_token", message: "invalid IAM token", type: "invalid_request_error" },
-				}),
-				{
-					status: 401,
-					headers: { "Content-Type": "application/json" },
-				},
-			);
-
-		const error = await captureError(() => qianfanValidator(fetchMock, true));
-
-		expect(error).toBeInstanceOf(ProviderHttpError);
-		expect((error as ProviderHttpError).status).toBe(401);
-		expect((error as ProviderHttpError).code).toBe("invalid_iam_token");
-		expect(error.message).toContain("qianfan API key validation failed (401)");
-		expect(error.message).toContain("invalid IAM token");
-	});
-
-	it("exposes the provider error code on the thrown error for diagnostics", async () => {
-		const fetchMock: FetchImpl = async () =>
-			new Response(modelDeniedBody, {
-				status: 401,
-				headers: { "Content-Type": "application/json" },
-			});
-
-		const error = await captureError(() => qianfanValidator(fetchMock, false));
-
-		expect(error).toBeInstanceOf(ProviderHttpError);
-		expect((error as ProviderHttpError).code).toBe("invalid_model");
-	});
+	it.each([
+		["invalid_model", denied, false],
+		["invalid_iam_token", "invalid IAM token", true],
+	] as const)(
+		"surfaces %s when model denial is not tolerated or the key is invalid",
+		async (code, message, tolerate) => {
+			const error = await captureError(() => qianfanValidator(rejection(code, message), tolerate));
+			expect(error).toBeInstanceOf(ProviderHttpError);
+			expect(error).toMatchObject({ status: 401, code });
+			expect(error.message).toContain("qianfan API key validation failed (401)");
+			expect(error.message).toContain(message);
+		},
+	);
 });

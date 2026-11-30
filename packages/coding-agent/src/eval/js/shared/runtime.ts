@@ -14,6 +14,7 @@ import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 
 import type { EvalTableColumn } from "../../../tools/details/eval";
 import { type EvalDisplayOutput, evalImageMetadata } from "../../types";
+import { indexPreludeSnippets, samePreludeSnippet } from "../../prelude-sync";
 import type { EvalPreludeSource } from "../worker-protocol";
 import { createHelpers, type HelperBundle } from "./helpers";
 import { awaitMaybePromise, indirectEval } from "./indirect-eval";
@@ -306,31 +307,11 @@ export class JsRuntime {
 	syncPreludes(preludes: readonly EvalPreludeSource[]): void {
 		if (preludes.length === 0 && this.#installedPreludes.size === 0) return;
 		this.#activateGlobals("sync eval preludes");
-		const desired = new Map<string, EvalPreludeSource>();
-		const exportOwners = new Map<string, string>();
-		for (const prelude of preludes) {
-			if (desired.has(prelude.name)) throw new Error(`Duplicate eval prelude name: ${prelude.name}`);
-			for (const name of prelude.exports) {
-				if (this.#reservedGlobalKeys.has(name)) {
-					throw new Error(`Eval prelude ${prelude.name} cannot replace reserved global ${name}`);
-				}
-				const owner = exportOwners.get(name);
-				if (owner) throw new Error(`Eval preludes ${owner} and ${prelude.name} both export ${name}`);
-				exportOwners.set(name, prelude.name);
-			}
-			desired.set(prelude.name, prelude);
-		}
+		const desired = indexPreludeSnippets(preludes, name => this.#reservedGlobalKeys.has(name));
 
 		for (const [name, installed] of this.#installedPreludes) {
 			const next = desired.get(name);
-			if (
-				next &&
-				next.source === installed.source &&
-				next.exports.length === installed.exports.length &&
-				next.exports.every((value, index) => value === installed.exports[index])
-			) {
-				continue;
-			}
+			if (next && samePreludeSnippet(next, installed)) continue;
 			for (const exported of installed.exports) this.#releaseGlobal(exported);
 			this.#installedPreludes.delete(name);
 		}

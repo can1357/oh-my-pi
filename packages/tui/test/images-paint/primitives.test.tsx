@@ -1,14 +1,4 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
-/**
- * Corpus parity of `primitives/image` (an `image` node in a terminal without
- * an image protocol) and `primitives/sparkline` (the sparkline helpers the
- * `chart` painter draws with).
- *
- * Deviations:
- * - image `fallback-text` and `fallback-no-filename` @20: the label (34 and
- *   24 cells) is cut to the 20 cells the block got; today's row overflows
- *   the width.
- */
 import { describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -54,8 +44,8 @@ describe.skipIf(imageCases.length === 0)("primitives/image", () => {
 			};
 			const env = corpusEnvironment(corpusCase.theme);
 			const blob = registerBlob(Buffer.from(inputs.base64, "base64"), inputs.mimeType);
-			const name = inputs.options.filename ? `${inputs.options.filename} ` : "";
-			const alt = `[Image: ${name}[${inputs.mimeType}] 1x1]`;
+			const name = inputs.options.filename;
+			const alt = `[Image: ${name ? `${name} ` : ""}[${inputs.mimeType}] 1x1]`;
 			const maxW = signal(inputs.options.maxWidthCells);
 			const maxH = signal(inputs.options.maxHeightCells);
 			const failures: string[] = [];
@@ -69,11 +59,12 @@ describe.skipIf(imageCases.length === 0)("primitives/image", () => {
 						max={() => {
 							const w = maxW();
 							const h = maxH();
-							if (w === undefined && h === undefined) return undefined;
-							return {
-								...(w === undefined ? {} : { w: `${w}ch` as const }),
-								...(h === undefined ? {} : { h: `${h}lines` as const }),
-							};
+							return w === undefined && h === undefined
+								? undefined
+								: {
+										w: w === undefined ? undefined : `${w}ch`,
+										h: h === undefined ? undefined : `${h}lines`,
+									};
 						}}
 					/>
 				) as UiNode;
@@ -132,18 +123,18 @@ describe.skipIf(sparkCases.length === 0)("primitives/sparkline", () => {
 			}
 		});
 	}
+});
 
-	test("the chart painter draws a spark series the same way, toned per value", () => {
-		createRoot(dispose => {
-			const env = corpusEnvironment("dark");
-			const node = (
-				<chart kind="spark" series={[{ value: 0 }, { value: 5, tone: "error" }, { value: 10 }]} token="accent" />
-			) as UiNode;
-			if (!isUiNode(node)) throw new Error("expected a node");
-			expect(paintNode(env, node, 20).rows).toEqual([
-				theme.fg("accent", "▁") + theme.fg("error", "▅") + theme.fg("accent", "█"),
-			]);
-			dispose();
-		});
+test("the chart painter draws a spark series the same way, toned per value", () => {
+	createRoot(dispose => {
+		const env = corpusEnvironment("dark");
+		const node = (
+			<chart kind="spark" series={[{ value: 0 }, { value: 5, tone: "error" }, { value: 10 }]} token="accent" />
+		) as UiNode;
+		if (!isUiNode(node)) throw new Error("expected a node");
+		expect(paintNode(env, node, 20).rows).toEqual([
+			theme.fg("accent", "▁") + theme.fg("error", "▅") + theme.fg("accent", "█"),
+		]);
+		dispose();
 	});
 });
