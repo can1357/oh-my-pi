@@ -149,37 +149,67 @@ export async function copyGitObjects(isolationRoot, sourceRoot) {
 	}
 }
 
+/** Variables that point a git process at a repository other than the one its cwd is in. */
+const GIT_LOCATION_ENV = [
+	"GIT_DIR",
+	"GIT_COMMON_DIR",
+	"GIT_WORK_TREE",
+	"GIT_INDEX_FILE",
+	"GIT_OBJECT_DIRECTORY",
+	"GIT_ALTERNATE_OBJECT_DIRECTORIES",
+];
+
 /**
- * The directory Git runs hooks from in `worktreeRoot`, absolute, or undefined when Git cannot say.
- * Git itself resolves `core.hooksPath` (`~`, `%(prefix)`, includes, `GIT_CONFIG_*`, worktree config)
- * and answers a relative path against the working directory, which is the worktree root here.
+ * The directory Git runs hooks from in `worktreeRoot`, absolute, or null when Git cannot say (no
+ * `git`, a missing directory, not a repository). Git itself resolves `core.hooksPath` (`~`,
+ * `%(prefix)`, includes, `GIT_CONFIG_*`, worktree config) and answers a relative path against the
+ * working directory, which is the worktree root here. Repository-location variables an enclosing
+ * git hook exported are dropped, so they cannot point the answer at another repository.
  */
 export async function resolveHooksDir(worktreeRoot) {
-	const result = await $`git rev-parse --git-path hooks`.cwd(worktreeRoot).quiet().nothrow();
-	if (result.exitCode !== 0) return undefined;
-	const dir = result.text().trim();
-	return dir ? path.resolve(worktreeRoot, dir) : undefined;
+	const env = { ...process.env };
+	for (const name of GIT_LOCATION_ENV) delete env[name];
+	try {
+		const result = await $`git rev-parse --git-path hooks`.cwd(worktreeRoot).env(env).quiet().nothrow();
+		if (result.exitCode !== 0) return null;
+		const dir = result.text().trim();
+		return dir ? path.resolve(worktreeRoot, dir) : null;
+	} catch {
+		return null;
+	}
+}
+
+/** The executable `post-checkout` hook in `hooksDir` (on Windows also `post-checkout.exe`), or null. */
+export async function findPostCheckoutHook(hooksDir) {
+	for (const name of process.platform === "win32" ? ["post-checkout", "post-checkout.exe"] : ["post-checkout"]) {
+		const file = path.join(hooksDir, name);
+		const executable = await fs.promises.access(file, fs.constants.X_OK).then(
+			() => true,
+			() => false,
+		);
+		if (executable) return file;
+	}
+	return null;
 }
 
 /**
  * Run Git's checkout hook in a newly created linked worktree, using the same
- * null old HEAD and branch-switch flag as `git worktree add`. With `hooksDir`
- * (an absolute directory, normally from {@link resolveHooksDir}) Git runs the
- * hook from exactly that directory, so a caller that inspected it runs what it
- * inspected even if `core.hooksPath` changes in between.
+ * null old HEAD and branch-switch flag as `git worktree add`. With
+ * `options.hooksDir` (an absolute directory, normally from {@link resolveHooksDir})
+ * the `post-checkout` file in exactly that directory runs, so a caller that
+ * inspected it runs what it inspected even if `core.hooksPath` changes in
+ * between, and the hook's own git commands do not inherit a pinned
+ * `core.hooksPath`.
  */
-export async function runPostCheckoutHook(worktreeRoot, head, hooksDir) {
+export async function runPostCheckoutHook(worktreeRoot, head, options = {}) {
 	const nullOid = "0".repeat(head.length);
-	if (await gitPredatesHookRun()) return runPostCheckoutHookFile(worktreeRoot, nullOid, head, hooksDir);
-	const result = hooksDir
-		? await $`git -c ${`core.hooksPath=${hooksDir}`} hook run --ignore-missing post-checkout -- ${nullOid} ${head} 1`
-				.cwd(worktreeRoot)
-				.quiet()
-				.nothrow()
-		: await $`git hook run --ignore-missing post-checkout -- ${nullOid} ${head} 1`
-				.cwd(worktreeRoot)
-				.quiet()
-				.nothrow();
+	if (options.hooksDir || (await gitPredatesHookRun())) {
+		return runPostCheckoutHookFile(worktreeRoot, nullOid, head, options.hooksDir);
+	}
+	const result = await $`git hook run --ignore-missing post-checkout -- ${nullOid} ${head} 1`
+		.cwd(worktreeRoot)
+		.quiet()
+		.nothrow();
 	return { exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr };
 }
 
@@ -192,15 +222,16 @@ async function gitPredatesHookRun() {
 }
 
 /**
- * Git before 2.36 has no `git hook run`, so a worktree add whose clone path
- * owes a post-checkout run would fail with "git: 'hook' is not a git command"
- * even though the worktree was created. Execute the hook file directly the way
- * Git would: resolve `core.hooksPath` with `--path` (expanding `~`/`~user` the
- * way git_config_pathname does), falling back to the common dir's `hooks/`,
- * treat an absent or non-executable hook as success like `--ignore-missing`
- * does, run it with Git's hook environment (GIT_EXEC_PATH, the exec path on
- * PATH, an empty GIT_PREFIX) and no stdin, and keep the hook's exit status
- * and output.
+ * Execute the `post-checkout` hook file directly the way Git would, for a caller
+ * that gives the hooks directory and for Git before 2.36, which has no
+ * `git hook run` (a worktree add whose clone path owes a post-checkout run
+ * would fail with "git: 'hook' is not a git command" even though the worktree
+ * was created). Without `givenHooksDir`, resolve `core.hooksPath` with `--path`
+ * (expanding `~`/`~user` the way git_config_pathname does), falling back to the
+ * common dir's `hooks/`. An absent or non-executable hook is success, like
+ * `--ignore-missing`. The hook runs with Git's hook environment (GIT_EXEC_PATH,
+ * the exec path on PATH, an empty GIT_PREFIX) and no stdin; its exit status
+ * and output are kept.
  */
 async function runPostCheckoutHookFile(worktreeRoot, nullOid, head, givenHooksDir) {
 	let hooksDir = givenHooksDir;
@@ -209,12 +240,8 @@ async function runPostCheckoutHookFile(worktreeRoot, nullOid, head, givenHooksDi
 		const commonDir = (await $`git rev-parse --git-common-dir`.cwd(worktreeRoot).quiet().nothrow().text()).trim();
 		hooksDir = configured || path.join(commonDir || ".git", "hooks");
 	}
-	const file = path.resolve(worktreeRoot, hooksDir, "post-checkout");
-	const executable = await fs.promises.access(file, fs.constants.X_OK).then(
-		() => true,
-		() => false,
-	);
-	if (!executable) return { exitCode: 0, stdout: new Uint8Array(), stderr: new Uint8Array() };
+	const file = await findPostCheckoutHook(path.resolve(worktreeRoot, hooksDir));
+	if (!file) return { exitCode: 0, stdout: new Uint8Array(), stderr: new Uint8Array() };
 	const execPath = (await $`git --exec-path`.quiet().nothrow().text()).trim();
 	const result = await $`${file} ${nullOid} ${head} 1 < /dev/null`
 		.cwd(worktreeRoot)

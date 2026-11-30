@@ -27,7 +27,7 @@ import { github } from "@oh-my-pi/pi-coding-agent/utils/github";
 import { withRepoLock } from "@oh-my-pi/pi-coding-agent/utils/repo-lock";
 import { VcsGitRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { hashPath, normalizePathForComparison, removeWithRetries, spillFileName } from "@oh-my-pi/pi-utils";
+import { hashPath, isEnoent, normalizePathForComparison, removeWithRetries, spillFileName } from "@oh-my-pi/pi-utils";
 import { mockSchedulerWaitWithClock } from "../helpers/mock-scheduler-clock";
 
 const TINY_PNG_BASE64 =
@@ -1051,10 +1051,12 @@ process.stdout.write(JSON.stringify(await github.run(process.cwd(), ["--version"
 			path.join(runGit(worktree, ["rev-parse", "--absolute-git-dir"]), "omp-post-checkout-hook");
 
 		async function readHookLines(): Promise<string[]> {
-			const text = await Bun.file(hookLog)
-				.text()
-				.catch(() => "");
-			return text.split("\n").filter(Boolean);
+			try {
+				return (await Bun.file(hookLog).text()).split("\n").filter(Boolean);
+			} catch (error) {
+				if (isEnoent(error)) return [];
+				throw error;
+			}
 		}
 
 		/** A PR branch that carries its own `.githooks/post-checkout`, pushed to origin. */
@@ -1264,7 +1266,8 @@ process.stdout.write(JSON.stringify(await github.run(process.cwd(), ["--version"
 					"Warning: post-checkout hook skipped: core.hooksPath is relative or inside",
 				);
 			} finally {
-				process.env.GIT_CONFIG_GLOBAL = previous;
+				if (previous === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+				else process.env.GIT_CONFIG_GLOBAL = previous;
 			}
 			expect(await readHookLines()).toEqual([]);
 		}, 30_000);

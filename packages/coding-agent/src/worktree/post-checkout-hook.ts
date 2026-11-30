@@ -18,7 +18,7 @@ export async function runNewWorktreeHook(
 ): Promise<string | undefined> {
 	if (!$which("git")) return undefined;
 	try {
-		const hook = await vcs.runPostCheckoutHook(worktreePath, head, hooksDir);
+		const hook = await vcs.runPostCheckoutHook(worktreePath, head, hooksDir ? { hooksDir } : undefined);
 		if (hook.exitCode === 0) return undefined;
 		// `git hook run` sends the hook's stdout to stderr; the fallback for git older than 2.36 keeps
 		// them apart, and stderr's last line wins.

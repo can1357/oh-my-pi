@@ -18,6 +18,7 @@ import { runNewWorktreeHook } from "../worktree/post-checkout-hook";
 import { github } from "../utils/github";
 import { formatIsolationBackend, parseIsolationBackend } from "../task/worktree";
 import { resolveAvailableWorktreePath } from "../worktree/paths";
+import { writeFileAtomically } from "../utils/atomic-file";
 import { withRepoLock } from "../utils/repo-lock";
 import type { ToolSession } from ".";
 import type { GhPrCheckoutSummary, GhToolDetails } from "./details/github";
@@ -403,13 +404,7 @@ async function setHookMarker(worktreePath: string, marker: HookMarker | undefine
 	try {
 		const file = hookMarkerPath(worktreePath);
 		if (marker) {
-			// Atomic: a reader never sees a half-written marker.
-			const temp = `${file}.${process.pid}.tmp`;
-			await Bun.write(temp, JSON.stringify(marker));
-			await fs.rename(temp, file).catch(async error => {
-				await fs.rm(temp, { force: true });
-				throw error;
-			});
+			await writeFileAtomically(file, JSON.stringify(marker));
 		} else {
 			await fs.rm(file, { force: true });
 		}
@@ -440,19 +435,6 @@ async function earlierHookWarnings(worktreePath: string): Promise<string[]> {
 	return ["post-checkout hook did not finish when this worktree was created (still running or interrupted)"];
 }
 
-/** True when `dir` holds an executable `post-checkout` (on Windows, also `.exe`), which git would run. */
-async function hasPostCheckoutHook(dir: string): Promise<boolean> {
-	const names = process.platform === "win32" ? ["post-checkout", "post-checkout.exe"] : ["post-checkout"];
-	for (const name of names) {
-		const ok = await fs.access(path.join(dir, name), fs.constants.X_OK).then(
-			() => true,
-			() => false,
-		);
-		if (ok) return true;
-	}
-	return false;
-}
-
 /**
  * Runs the new worktree's `post-checkout` hook, outside the mutation lock like `/wt` and
  * `git worktree add`, and keeps the marker in step. A hook that writes git config can therefore race
@@ -479,19 +461,14 @@ async function runHookWithMarker(
 	signal: AbortSignal | undefined,
 ): Promise<string[]> {
 	try {
-		// Without a `git` executable no hook can run, as with `/wt`.
-		if (!$which("git")) {
-			await setHookMarker(worktreePath, undefined);
-			return [];
-		}
 		const hooksDir = await vcs.resolveHooksDir(worktreePath);
 		if (!hooksDir || isCrossRepository || pathIsWithin(worktreePath, hooksDir)) {
 			await setHookMarker(worktreePath, undefined);
-			if (hooksDir && !(await hasPostCheckoutHook(hooksDir))) return [];
-			const reason = !hooksDir
-				? "git could not locate the hooks directory"
-				: isCrossRepository
-					? "the PR comes from a fork"
+			if (hooksDir && !(await vcs.findPostCheckoutHook(hooksDir))) return [];
+			const reason = isCrossRepository
+				? "the PR comes from a fork"
+				: !hooksDir
+					? "git could not locate the hooks directory"
 					: "core.hooksPath is relative or inside the worktree";
 			return [`post-checkout hook skipped: ${reason}`];
 		}
@@ -501,7 +478,7 @@ async function runHookWithMarker(
 			return [];
 		}
 		// Aborted before the hook starts: the marker stays `running`.
-		if (signal?.aborted) return [];
+		signal?.throwIfAborted();
 		const settled = runNewWorktreeHook(worktreePath, head, hooksDir).then(async failure => {
 			await setHookMarker(worktreePath, failure ? { state: "failed", reason: failure } : undefined);
 			return failure;

@@ -404,9 +404,38 @@ describe.skipIf(process.platform === "win32")("post-checkout hook directory", ()
 		await Bun.write(path.join(given, "post-checkout"), '#!/bin/sh\necho given > "$PWD/ran"\n');
 		await fs.chmod(path.join(given, "post-checkout"), 0o755);
 
-		const result = await vcs.runPostCheckoutHook(wt.path, wt.head, given);
+		const result = await vcs.runPostCheckoutHook(wt.path, wt.head, { hooksDir: given });
 
 		expect(result.exitCode).toBe(0);
 		expect((await Bun.file(path.join(wt.path, "ran")).text()).trim()).toBe("given");
+	});
+
+	test("a hook run with hooksDir does not inherit a pinned core.hooksPath", async () => {
+		const root = await repository();
+		const wt = await worktree(root, "env");
+		const given = tempDir("pi-natives-hooks-");
+		await Bun.write(
+			path.join(given, "post-checkout"),
+			'#!/bin/sh\nprintf "%s" "${GIT_CONFIG_PARAMETERS-unset}" > "$PWD/params"\n',
+		);
+		await fs.chmod(path.join(given, "post-checkout"), 0o755);
+
+		await vcs.runPostCheckoutHook(wt.path, wt.head, { hooksDir: given });
+
+		expect(await Bun.file(path.join(wt.path, "params")).text()).toBe("unset");
+	});
+
+	test("resolveHooksDir is null for a path that does not exist", async () => {
+		const root = await repository();
+		expect(await vcs.resolveHooksDir(path.join(root, "removed"))).toBeNull();
+	});
+
+	test("findPostCheckoutHook ignores a hook file that is not executable", async () => {
+		const dir = tempDir("pi-natives-hooks-");
+		await Bun.write(path.join(dir, "post-checkout"), "#!/bin/sh\n");
+		await fs.chmod(path.join(dir, "post-checkout"), 0o644);
+		expect(await vcs.findPostCheckoutHook(dir)).toBeNull();
+		await fs.chmod(path.join(dir, "post-checkout"), 0o755);
+		expect(await vcs.findPostCheckoutHook(dir)).toBe(path.join(dir, "post-checkout"));
 	});
 });

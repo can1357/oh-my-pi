@@ -85,17 +85,21 @@ export declare function detachGitDir(
 /** Preserve isolation-local Git objects in the source without changing its refs or index. */
 export declare function copyGitObjects(isolationRoot: string, sourceRoot: string): Promise<void>;
 
-/** The absolute directory Git runs hooks from in `worktreeRoot`, as Git resolves it, or undefined when Git cannot say. */
-export declare function resolveHooksDir(worktreeRoot: string): Promise<string | undefined>;
+/** The absolute directory Git runs hooks from in `worktreeRoot`, as Git resolves it, or null when Git cannot say. */
+export declare function resolveHooksDir(worktreeRoot: string): Promise<string | null>;
+
+/** The executable `post-checkout` hook in `hooksDir` (on Windows also `post-checkout.exe`), or null. */
+export declare function findPostCheckoutHook(hooksDir: string): Promise<string | null>;
 
 /**
  * Run Git's checkout hook in a new linked worktree and return its output and exit status.
- * With `hooksDir` (absolute) the hook runs from exactly that directory instead of the configured one.
+ * With `options.hooksDir` (absolute) the `post-checkout` file in exactly that directory runs
+ * instead of the configured one.
  */
 export declare function runPostCheckoutHook(
 	worktreeRoot: string,
 	head: string,
-	hooksDir?: string,
+	options?: { hooksDir?: string },
 ): Promise<{ exitCode: number; stdout: Uint8Array; stderr: Uint8Array }>;
 
 /** Join patch fragments, preserving each part's trailing newline. */
