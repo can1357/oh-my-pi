@@ -1232,7 +1232,11 @@ async fn ordered_walk_streams_while_listing_on_one_thread() {
 		// Files only (`fd -t f`): the first match needs a worker to list `a`.
 		let filter = move |_: &mut Worker<'_>, entry: &mut Entry<'_>| {
 			counter.fetch_add(1, Ordering::Relaxed);
-			if entry.file_type == FileType::Dir { Action::Skip } else { Action::Continue }
+			if entry.file_type == FileType::Dir {
+				Action::Skip
+			} else {
+				Action::Continue
+			}
 		};
 		let mut walk = ordered(&Fs::native(), &root, &opts, filter)
 			.await

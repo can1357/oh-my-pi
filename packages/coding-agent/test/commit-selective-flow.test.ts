@@ -285,6 +285,29 @@ describe("selective commit flow", () => {
 		expect(await repo.git("show", "HEAD:sample.txt")).toBe("after\n");
 	});
 
+	posixOnly("gives every hook git's editor-less env and the shell tool's agent markers", async () => {
+		const repo = await emptyRepo();
+		await repo.seed({ "sample.txt": "before\n" });
+		const names = ["pre-commit", "prepare-commit-msg", "commit-msg", "post-commit"];
+		for (const name of names) {
+			await installHook(repo.root, name, [
+				`printf '%s|%s|%s|%s|%s\\n' "$0" "$GIT_EDITOR" "$OMPCODE" "$CLAUDECODE" "$PI_SESSION_ID" >> "$GIT_DIR/hook-log"`,
+			]);
+		}
+		await repo.edit({ "sample.txt": "after\n" });
+		const session = preludeSession(repo, { getSessionId: () => "session-env" });
+		const commit = createCommitPrelude(session);
+		const call = (parameters: object) => commit.invoke(parameters, { session, toolCallId: "markers" });
+		const { id } = type({ id: "string" }).assert((await call({ action: "draft" })).details);
+
+		await call({ action: "commit", draft: id, subject: "test: hook markers" });
+
+		const lines = (await Bun.file(repo.at(".git/hook-log")).text()).trim().split("\n");
+		expect(lines.map(line => `${path.basename(line.split("|")[0])}|${line.split("|").slice(1).join("|")}`)).toEqual(
+			names.map(name => `${name}|:|1|1|session-env`),
+		);
+	});
+
 	describe("gitlinks", () => {
 		it("explicitly selects a gitlink SHA with ordinary edits without committing child dirt or other staged work", async () => {
 			const repo = await gitlinkWorkspace();
