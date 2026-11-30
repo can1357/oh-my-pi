@@ -75,6 +75,20 @@ const lateExt =
 		});
 	};
 
+/** Registers `tool` the first time `event` reaches the extension's handler, as an extension that registers lazily does. */
+const registersOnFirst =
+	(event: "before_agent_start" | "context", tool: ToolDefinition): ExtensionFactory =>
+	pi => {
+		let registered = false;
+		const register = () => {
+			if (registered) return;
+			registered = true;
+			pi.registerTool(tool);
+		};
+		if (event === "before_agent_start") pi.on("before_agent_start", register);
+		else pi.on("context", register);
+	};
+
 const toolActivationExtension = staticExt(
 	def("default_inactive_tool", { defaultInactive: true }),
 	def("default_active_tool"),
@@ -220,6 +234,29 @@ describe("createAgentSession defaultInactive tool activation", () => {
 				await original(...args);
 				afterApply?.(args[0]);
 			});
+	};
+
+	/** Holds the presentation apply that activates `name` until released; `entered` gives the signal it runs under. */
+	const gateActivation = (session: AgentSession, name: string) => {
+		const entered = Promise.withResolvers<AbortSignal | undefined>();
+		const release = Promise.withResolvers<void>();
+		const original = session.setActiveToolPresentation.bind(session);
+		vi.spyOn(session, "setActiveToolPresentation").mockImplementation(async (...args) => {
+			if (args[0].includes(name)) {
+				entered.resolve(args[3]);
+				await release.promise;
+			}
+			return original(...args);
+		});
+		cleanups.push(() => release.resolve());
+		return { entered: entered.promise, release: () => release.resolve() };
+	};
+
+	/** Answers every model request with one text reply. */
+	const answerDone = (session: AgentSession): void => {
+		vi.spyOn(session.agent, "streamFn").mockImplementation(
+			createMockModel({ handler: { content: [{ type: "text", text: "done" }] } }).stream,
+		);
 	};
 
 	/** Drives one turn whose single tool call is `name(args)`, returning that call's result message. */
@@ -914,6 +951,66 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		const bashResult = await runToolCall(session, "bash", { command: "printf rollback-ok" });
 		expect(bashResult?.isError).toBe(false);
 		expect(JSON.stringify(bashResult?.content)).toContain("rollback-ok");
+	});
+
+	it.each(["before_agent_start", "context"] as const)(
+		"keeps a tool a %s handler registers when an abort lands during its activation",
+		async event => {
+			const toolName = "turn_start_tool";
+			grantAuth("openai");
+			const session = await open({ extensions: [registersOnFirst(event, def(toolName))] });
+			answerDone(session);
+			const activation = gateActivation(session, toolName);
+			const errors = collectErrors(session);
+
+			const prompted = session.prompt("hi");
+			await activation.entered;
+			// The abort cancels the turn the handler ran for, not the tool it registered for the session.
+			await session.abort();
+			activation.release();
+			await prompted;
+			// Queued behind the activation, so it settles once that activation has.
+			await session.runToolRegistryMutation(async () => {});
+
+			expect(errors).toEqual([]);
+			expect(session.getToolByName(toolName)).toBeDefined();
+			expect(session.getEnabledToolNames()).toContain(toolName);
+		},
+	);
+
+	it("still cancels a handler's tool activation when the handler's budget runs out after an abort", async () => {
+		const budgetMs = 400;
+		const toolName = "turn_start_tool";
+		grantAuth("openai");
+		const session = await open({ extensions: [registersOnFirst("before_agent_start", def(toolName))] });
+		answerDone(session);
+		const activation = gateActivation(session, toolName);
+		const errors = collectErrors(session);
+		testSetExtensionHandlerTimeoutMs(budgetMs);
+		// A fake clock arms the budget's timer, so the abort lands first however long it takes, and the budget runs
+		// out only when the clock is advanced.
+		vi.useFakeTimers();
+		cleanups.push(() => vi.useRealTimers());
+
+		const prompted = session.prompt("hi");
+		const signal = await activation.entered;
+		if (!signal) throw new Error("Expected the activation to run under a signal");
+		await session.abort();
+		await prompted;
+		const cancelledByAbort = signal.aborted;
+		vi.advanceTimersByTime(budgetMs);
+		const budgetRanOut = signal.aborted;
+		vi.useRealTimers();
+		activation.release();
+		await session.runToolRegistryMutation(async () => {});
+
+		// No timeout is reported: the abort won the race, and the budget ran out only after it.
+		expect({ cancelledByAbort, budgetRanOut, errors }).toEqual({
+			cancelledByAbort: false,
+			budgetRanOut: true,
+			errors: [],
+		});
+		expect(session.getToolByName(toolName)).toBeUndefined();
 	});
 
 	it("keeps hashline edit advertised and forwards tool commands to Cursor provider contexts", async () => {

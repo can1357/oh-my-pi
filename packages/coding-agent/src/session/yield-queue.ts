@@ -18,8 +18,10 @@ export interface YieldDispatcher<P> {
 export interface YieldQueueOptions {
 	isStreaming: () => boolean;
 	injectStreaming?(msg: AgentMessage): void;
-	injectIdle(messages: AgentMessage[]): Promise<void>;
-	scheduleIdleFlush(run: () => Promise<void>): void;
+	/** `signal` is the idle flush's: it cancels work the injection awaits before its turn starts. */
+	injectIdle(messages: AgentMessage[], signal?: AbortSignal): Promise<void>;
+	/** `run` takes the signal of the task the host runs it in. */
+	scheduleIdleFlush(run: (signal?: AbortSignal) => Promise<void>): void;
 }
 
 type YieldFlushMode = "streaming" | "idle";
@@ -146,13 +148,13 @@ export class YieldQueue {
 		}
 	}
 
-	async flush(mode: YieldFlushMode): Promise<void> {
+	async flush(mode: YieldFlushMode, signal?: AbortSignal): Promise<void> {
 		if (mode === "idle") {
 			this.#idleFlushPending = false;
 			const delivery = this.takeIdle();
 			if (delivery.messages.length === 0) return;
 			try {
-				await this.#options.injectIdle(delivery.messages);
+				await this.#options.injectIdle(delivery.messages, signal);
 				delivery.commit();
 			} catch (error) {
 				delivery.discard(toError(error));
@@ -251,10 +253,10 @@ export class YieldQueue {
 		if (this.#idleFlushPending) return;
 		this.#idleFlushPending = true;
 		try {
-			this.#options.scheduleIdleFlush(async () => {
+			this.#options.scheduleIdleFlush(async signal => {
 				this.#idleFlushPending = false;
 				if (this.#options.isStreaming()) return;
-				await this.flush("idle");
+				await this.flush("idle", signal);
 			});
 		} catch (error) {
 			this.#idleFlushPending = false;
