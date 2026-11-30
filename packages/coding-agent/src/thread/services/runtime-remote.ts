@@ -8,7 +8,7 @@ import type { AssistantMessageEventStream, ServiceTier, StoredAuthCredential } f
 import { logger } from "@oh-my-pi/pi-utils";
 import { type ArtifactManagerApi, writeArtifact } from "../../session/artifacts";
 import type { AgentStorageApi, ModelPerfSample, ModelPerfStats } from "../../session/agent-storage";
-import { type CostCapRefusal, CostCapError, type CostGateApi } from "../../session/cost-gate";
+import { admitThroughGate, type CostCapRefusal, type CostGateApi, meterThroughGate } from "../../session/cost-gate";
 import { EventBus } from "../../utils/event-bus";
 import { type RemoteObject, remoteClass, type RpcMethod } from "../rpc";
 import { localUnsubscribe, type WireCallback, type WireUnsubscribe } from "./support";
@@ -122,8 +122,7 @@ export class RemoteCostGate extends remoteClass<CostGateProtocol>()({ spent: "ge
 	}
 
 	admit(): void {
-		const refusal = this.check();
-		if (refusal) throw new CostCapError(refusal);
+		admitThroughGate(this);
 	}
 
 	/** Ordered ahead of any later {@link check} on the same link, so the next request sees the cost. */
@@ -133,11 +132,7 @@ export class RemoteCostGate extends remoteClass<CostGateProtocol>()({ spent: "ge
 	}
 
 	meter(stream: AssistantMessageEventStream): AssistantMessageEventStream {
-		stream.result().then(
-			message => this.record(message.usage.cost.total),
-			() => {},
-		);
-		return stream;
+		return meterThroughGate(this, stream);
 	}
 }
 

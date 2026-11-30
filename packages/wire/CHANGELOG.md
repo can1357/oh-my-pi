@@ -4,8 +4,12 @@
 
 ### Added
 
-- Added the TSP `actions.swipe` prop: the pointer drags the node and, released past the threshold toward a side with an action, throws it off that way and sends that action.
-- Added the TSP picker’s `flow: "up"` for a `bar` search, which lists the entries upward from the bar with the first item as the bottom row, and `completion`, the text accepting the selected item adds after the query, which the bar shows dimmed after it.
+- Added the TSP `actions.swipe` prop: dragging a node past the threshold toward a side that has an action throws the node off in that direction and sends the action.
+- Added `TspPickerMark.blob`, a square picture that a picker mark shows instead of its icon and initials.
+- Added the TSP picker option `flow: "up"` for `bar` searches. It lists entries upward from the bar, with the first item in the bottom row. Also added `completion`: the text that accepting the selected item appends to the query, which the bar shows dimmed after the query.
+- Added `open` and `reveal` on agent rows, which unfold a row inline as a thread, and `status` on `md` marks for fleet mention chips.
+- Added the Tape timeline. An `omp.tape` column (`start`, `now`, `follow`) holds `omp.tape.lane` columns (`ref`, `name`, `kind`, `status`, `meta`), and each lane holds `omp.tape.span` rows (`t0`, `t1`, `state` of `run|ok|err`, `label`, `target`).
+- Added `hub` on `omp.tray`. An `agents.open` action on the tray opens the agent hub, for hosts that don't show a tray.
 
 ## [19.3.0] - 2026-11-28
 

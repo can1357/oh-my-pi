@@ -427,16 +427,18 @@ export function parseSqliteSelector(subPath: string, queryString: string): Sqlit
 	return { kind: "query", table, ...parsePage(params), order, where };
 }
 
-/** Per-table row estimates from `sqlite_stat1`: max of each index's leading row count (unparseable casts to 0). */
+/** Per-table row estimates from `sqlite_stat1`: max of each index's parseable leading row counts. */
 function loadRowEstimates(db: Database): Map<string, number> {
 	const hasStat1 = db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_stat1'").get();
-	if (!hasStat1) return new Map();
-	const stats = db
-		.query<{ tbl: string; rows: number }, []>(
-			"SELECT tbl, MAX(CAST(stat AS INTEGER)) AS rows FROM sqlite_stat1 WHERE stat IS NOT NULL GROUP BY tbl",
-		)
-		.all();
-	return new Map(stats.map(({ tbl, rows }) => [tbl, rows]));
+	const estimates = new Map<string, number>();
+	if (!hasStat1) return estimates;
+	const stats = db.query<{ tbl: string; stat: string | null }, []>("SELECT tbl, stat FROM sqlite_stat1");
+	for (const { tbl, stat } of stats.iterate()) {
+		if (!stat) continue;
+		const rows = Number.parseInt(stat, 10);
+		if (Number.isFinite(rows) && rows > (estimates.get(tbl) ?? -Infinity)) estimates.set(tbl, rows);
+	}
+	return estimates;
 }
 
 /**
@@ -512,6 +514,11 @@ export function queryRows(
 			"SQLite where clause changed the expected pagination parameters; use q=SELECT ... for raw SQL",
 		);
 	}
+	const cap = opts.probeCap ?? ROW_COUNT_PROBE_CAP;
+	if (!Number.isSafeInteger(opts.limit) || opts.limit < 1 || !Number.isSafeInteger(opts.offset) || opts.offset < 0) {
+		const totalCount = probeRowCount(db, table, cap, whereClause);
+		return { columns, rows: statement.all(opts.limit, opts.offset), totalCount };
+	}
 	// Fetch one row past the page: a page that ends the result set knows its exact total; any
 	// other page probes the remaining total with the bounded read, never a full `COUNT(*)`.
 	const fetched = statement.all(opts.limit + 1, opts.offset);
@@ -521,7 +528,7 @@ export function queryRows(
 	let totalCount: TableRowCount =
 		!hasMore && (rows.length > 0 || opts.offset === 0)
 			? { kind: "exact", rows: shown }
-			: probeRowCount(db, table, opts.probeCap ?? ROW_COUNT_PROBE_CAP, whereClause);
+			: probeRowCount(db, table, cap, whereClause);
 	// The lookahead row proves one more row exists; a probe bound the page already reached could
 	// not justify a continuation footer, so raise it to that fact.
 	if (hasMore && totalCount.kind === "atLeast" && totalCount.rows <= shown) {

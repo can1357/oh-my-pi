@@ -565,6 +565,32 @@ async fn collect_filter_rewrites_kept_entries() {
 	assert_eq!(got.len(), 2);
 }
 
+/// A collect holds memory for the entries it keeps, not for every entry it
+/// walks past (#21050).
+#[tokio::test(flavor = "multi_thread")]
+async fn collect_holds_no_path_the_filter_rejects() {
+	// Rejected paths that would fill two arena chunks if held.
+	let filler = "x".repeat(200);
+	let names: Vec<String> = (0..2 * arena::CHUNK / filler.len())
+		.map(|n| format!("d/{n}{filler}"))
+		.collect();
+	let mut specs: Vec<&str> = names.iter().map(String::as_str).collect();
+	specs.push("d/needle");
+	let tmp = make_tree("rejected-paths", &specs);
+	let got = collect(&Fs::native(), tmp.path(), &Options::default(), true, |_, entry| {
+		if entry.path.ends_with(b"needle") {
+			Action::Continue
+		} else {
+			Action::Skip
+		}
+	})
+	.await
+	.expect("collect");
+	assert_eq!(got.iter().map(|entry| lossy(&entry)).collect::<Vec<_>>(), ["d/needle"]);
+	let most = got._arenas.iter().map(arena::seam::chunks).max();
+	assert!(most <= Some(1), "an arena holds {most:?} chunks: rejected paths were kept");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn full_detail_reports_sizes_and_mtimes() {
 	let tmp = make_tree("full", &["dir/five=12345", "empty="]);
@@ -1181,6 +1207,45 @@ async fn ordered_walk_streams_the_sorted_collection() {
 		.expect("ordered");
 	assert_eq!(walk.next().await.map(|entry| lossy(&entry)), want.first().cloned());
 	drop(walk);
+}
+
+/// An ordered walk's consumer gets entries while the walk still has
+/// directories to list, even when they share one worker thread: native
+/// listings never suspend, so a walker that never yields would hold the
+/// thread until the walk ended and `fd | head` waited for the whole tree
+/// (#21050).
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn ordered_walk_streams_while_listing_on_one_thread() {
+	// `a` is queued with `b`, ahead of `b`'s 1000 subdirectories, whatever
+	// order the filesystem lists them in.
+	let specs: Vec<String> = std::iter::once("a/f".to_owned())
+		.chain((0..1000).map(|i| format!("b/{i:04}/f")))
+		.collect();
+	let specs: Vec<&str> = specs.iter().map(String::as_str).collect();
+	let tmp = make_tree("ordered-one-thread", &specs);
+	let visited = Arc::new(AtomicUsize::new(0));
+	let counter = Arc::clone(&visited);
+	let opts = Options { workers: Some(1), ..Options::default() };
+	let root = tmp.path().to_path_buf();
+	// Spawned, so the consumer runs on the runtime's one worker thread.
+	let at_first = tokio::spawn(async move {
+		// Files only (`fd -t f`): the first match needs a worker to list `a`.
+		let filter = move |_: &mut Worker<'_>, entry: &mut Entry<'_>| {
+			counter.fetch_add(1, Ordering::Relaxed);
+			if entry.file_type == FileType::Dir { Action::Skip } else { Action::Continue }
+		};
+		let mut walk = ordered(&Fs::native(), &root, &opts, filter)
+			.await
+			.expect("ordered");
+		let first = walk.next().await.map(|entry| lossy(&entry));
+		assert_eq!(first.as_deref(), Some("a/f"));
+		visited.load(Ordering::Relaxed)
+	})
+	.await
+	.expect("consumer");
+	// Every entry: `a`, `b`, `a/f`, and `b`'s directories and their files.
+	let all = 3 + 2 * 1000;
+	assert!(at_first < all, "the first match came after all {at_first} visits");
 }
 
 /// Reading ahead changes how listings are obtained, never what the walk
