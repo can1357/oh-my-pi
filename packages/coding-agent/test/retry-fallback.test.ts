@@ -427,6 +427,23 @@ describe("retry fallback kind-role validation", () => {
 		expect(warnings).toEqual([]);
 	});
 
+	it("accepts a retired selector key whose provider-wildcard entry names its model", () => {
+		// Resume expands `openai/*` for this key to `openai/gpt-4o-mini`, so the key migrates.
+		const warnings: string[] = [];
+
+		validateRetryFallbackChains(
+			Settings.isolated({
+				"retry.fallbackChains": {
+					"retired-provider/openai/gpt-4o-mini": ["openai/*"],
+				},
+			}),
+			registry,
+			warning => warnings.push(warning),
+		);
+
+		expect(warnings).toEqual([]);
+	});
+
 	it("warns about a present-provider key with valid targets because it is not a migration", () => {
 		const warnings: string[] = [];
 
