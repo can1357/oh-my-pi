@@ -185,7 +185,7 @@ describe("unfolded agents", () => {
 			expect(byRole(row, "omp.agent.out").length).toBe(1);
 			const acts = byRole(row, "omp.agent.acts")[0]!;
 			expect(clicks(acts)).toEqual([
-				"agent.steer=UxPhone",
+				"tray.open=UxPhone",
 				"tray.stop=UxPhone",
 				"tray.kill=UxPhone",
 				"agent.fold=UxPhone",

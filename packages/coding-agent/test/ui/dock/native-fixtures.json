@@ -1014,7 +1014,7 @@
 					{
 						"danger": true,
 						"id": "tray.kill=Anna",
-						"label": "Kill…"
+						"label": "Kill"
 					}
 				]
 			},
