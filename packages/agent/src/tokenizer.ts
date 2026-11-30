@@ -35,6 +35,12 @@ const NATIVE_ENCODING: Record<ModelTokenizer, natives.Encoding> = {
 	"deepseek-v3": natives.Encoding.DeepSeekV3,
 	"kimi-k2": natives.Encoding.KimiK2,
 	glm5: natives.Encoding.Glm5,
+	qwen2: natives.Encoding.Qwen2,
+	minimax: natives.Encoding.MiniMax,
+	llama4: natives.Encoding.Llama4,
+	gemma3: natives.Encoding.Gemma3,
+	gemma4: natives.Encoding.Gemma4,
+	gemini4: natives.Encoding.Gemini4,
 	cl100k: natives.Encoding.Cl100kBase,
 	o200k: natives.Encoding.O200kBase,
 };
@@ -139,6 +145,7 @@ export interface TokenizerOptions {
  * when known, o200k_base otherwise. They differ only in the fallback when the
  * loaded addon does not recognize that encoding: `strict` and `upperbound`
  * the raw byte length (never undercounts), `approximate` a bytes/4 guess.
+ * Argon's native counter is an estimate, so `upperbound` uses bytes there too.
  * Tests (`NODE_ENV=test`) skip the native count outside `strict` and use that
  * fallback.
  */
@@ -242,7 +249,7 @@ function countTokensNat(
 		} else {
 			tokens = natives.countTokens(text, encoding);
 		}
-		return { tokens, exact: true };
+		return { tokens, exact: encoding !== natives.Encoding.Gemini4 };
 	} catch (error) {
 		if (!isUnknownEncodingError(error)) throw error;
 		const tokens = sumFragments(text, mode === "approximate" ? byteEstimate : byteLength);
@@ -282,9 +289,8 @@ interface MessageEstimate {
  * encodings. An `Agent` owns one for its active model (swapping the instance
  * when the model's encoding, image or thinking-replay pricing, replay
  * identity or native-history replay state changes); one-shot flows construct
- * their own for the model that will be billed. Known tokenizer families use
- * exact native counts; other models are counted in o200k_base, which bills
- * unknown readers closer than a bytes/4 guess.
+ * their own for the model that will be billed. Gemini 4 Argon uses a
+ * calibrated text estimate; models without a counter use o200k_base.
  */
 export class Tokenizer {
 	readonly #encoding: natives.Encoding | null;
@@ -316,7 +322,7 @@ export class Tokenizer {
 	 */
 	readonly #counter: natives.MessageCounter;
 
-	/** Exact counts only; byte fallbacks remain mode-dependent and uncached. */
+	/** Native results only; byte fallbacks remain mode-dependent and uncached. */
 	readonly #nativeCounts = new LRUCache<string, number>({
 		max: 256,
 		maxSize: 512 * 1024,
@@ -378,6 +384,7 @@ export class Tokenizer {
 	}
 
 	countTokens(text: string | string[], mode: TokenCountMode = "approximate"): number {
+		if (mode === "upperbound" && this.#encoding === natives.Encoding.Gemini4) return sumFragments(text, byteLength);
 		if (testEnv && mode !== "strict") return sumFragments(text, mode === "upperbound" ? byteLength : byteEstimate);
 		return countTokensNat(text, this.#encoding, mode, this.#nativeCounts).tokens;
 	}
@@ -395,7 +402,10 @@ export class Tokenizer {
 	 */
 	checkTokenBudget(text: string | string[], budget: number): TokenBudgetCheck {
 		const bound = sumFragments(text, byteLength);
-		if (bound <= budget) return { fits: true, tokens: bound, exact: false };
+		// A reconstructed Gemini 4 count can inform context estimates but cannot prove a hard budget fits.
+		if (bound <= budget || this.#encoding === natives.Encoding.Gemini4) {
+			return { fits: bound <= budget, tokens: bound, exact: false };
+		}
 		const result = countTokensNat(text, this.#encoding, "strict", this.#nativeCounts);
 		return { fits: result.tokens <= budget, tokens: result.tokens, exact: result.exact };
 	}
