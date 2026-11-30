@@ -163,6 +163,8 @@ export interface PaintImages {
 	rows(source: ImageSource, request: ImageRequest): ImageRows;
 	/** The terminal's cell size in pixels (what an image's natural size in cells is measured by). */
 	cell(): CellSize;
+	/** Whether an image's pixels are still being prepared (reactive): settled blocks stay out of history meanwhile. */
+	pending?(): boolean;
 }
 
 /** Paints one kind (or one role of a kind). */
