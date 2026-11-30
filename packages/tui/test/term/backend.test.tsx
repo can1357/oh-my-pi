@@ -436,15 +436,26 @@ describe("TermBackend main surface", () => {
 	});
 
 	/**
-	 * A transcript (`a` settled, `b` live) over a dock of an optional cover (a docked report, a
-	 * waiting ask: every row of it draws over the transcript) and a one-row composer.
+	 * A transcript (`a` settled, `b` live) over a dock of an optional cover (a docked report: every
+	 * row of it draws over the transcript; a `fittable` or `plain` block takes room from it instead)
+	 * and a one-row composer.
 	 */
-	function covered(options: { main?: () => unknown; fit?: boolean } = {}) {
+	function covered(
+		options: {
+			main?: () => unknown;
+			fit?: boolean;
+			block?: "fittable" | "plain" | (() => "fittable" | "plain");
+		} = {},
+	) {
+		const paints = { count: 0 };
 		defineRolePainter("rows", "test.cover", (node, cx) => {
+			paints.count++;
 			const all = (node.props() as { lines: readonly string[] }).lines;
 			// A fitting cover keeps its top rows when the dock gives it a height.
 			const rows = options.fit && cx.height !== undefined ? all.slice(0, cx.height) : all;
-			return { rows, covering: rows.length };
+			const kind = typeof options.block === "function" ? options.block() : options.block;
+			if (kind === "plain") return { rows };
+			return kind === "fittable" ? { rows, fittable: true } : { rows, covering: rows.length };
 		});
 		const cover = signal<string[] | undefined>(undefined);
 		const mounted = mount(() => ({
@@ -467,7 +478,7 @@ describe("TermBackend main surface", () => {
 			backend.renderNow();
 			return screen();
 		};
-		return { ...mounted, show, screen };
+		return { ...mounted, show, screen, paints };
 	}
 
 	it("keeps the transcript live under a covering dock block: clipped off the top, whole again once it closes", () => {
@@ -486,6 +497,33 @@ describe("TermBackend main surface", () => {
 		const { show } = covered({ fit: true });
 		// Six rows less the composer's one: the cover's top five rows, none of them pushed off the screen.
 		expect(show(lines("c", 8))).toEqual([...lines("c", 5), ">"]);
+	});
+
+	it("paints a fittable dock block in the rows the rest of the dock leaves it", () => {
+		const { driver, show } = covered({ fit: true, block: "fittable" });
+		expect(show(lines("c", 8))).toEqual([...lines("c", 5), ">"]);
+		// It takes room from the transcript: the settled rows it pushes off go into history.
+		expect(driver.history).toEqual(lines("a", 3));
+	});
+
+	it("leaves any other dock block at its natural height when the dock overflows, painted once", () => {
+		const { show, paints } = covered({ fit: true, block: "plain" });
+		const before = paints.count;
+		expect(show(lines("c", 8))).toEqual([...lines("c", 8).slice(3), ">"]);
+		expect(paints.count - before).toBe(1);
+	});
+
+	it("gives a block that is no longer fittable its natural height back", () => {
+		const kind = signal<"fittable" | "plain">("fittable");
+		const { backend, show, screen, paints } = covered({ fit: true, block: kind });
+		expect(show(lines("c", 8))).toEqual([...lines("c", 5), ">"]);
+		kind.set("plain");
+		backend.renderNow();
+		expect(screen()).toEqual([...lines("c", 8).slice(3), ">"]);
+		// Later frames keep it at its natural height, painted once each.
+		const before = paints.count;
+		expect(show(lines("c", 9))).toEqual([...lines("c", 9).slice(4), ">"]);
+		expect(paints.count - before).toBe(1);
 	});
 
 	it("retires under a cover only what the screen without it cannot fit", () => {
