@@ -24,6 +24,7 @@ import {
 	MnemopiSessionState,
 	setMnemopiSessionState,
 } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
+import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -31,6 +32,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { SessionProviderBoundary } from "@oh-my-pi/pi-coding-agent/session/session-provider-boundary";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
+import { until } from "./helpers/tcodingagen21";
 
 const BASE = ["base identity", "base tools"];
 const BACKENDS = ["mnemopi", "hindsight"] as const;
@@ -96,6 +98,30 @@ const userOrCustom = (messages: AgentMessage[]) =>
 	messages.filter(message => message.role === "user" || message.role === "custom");
 const customOf = (messages: AgentMessage[], type: string) =>
 	messages.filter(message => message.role === "custom" && message.customType === type);
+
+/**
+ * Whether `promise` settles within `turns` macrotask turns. Every session here is in memory, so work that waits on
+ * nothing the test holds settles within them; work that waits on a held handler does not settle at all.
+ */
+async function settlesWithin(promise: Promise<unknown>, turns = 200): Promise<boolean> {
+	let settled = false;
+	void promise.then(
+		() => {
+			settled = true;
+		},
+		() => {
+			settled = true;
+		},
+	);
+	for (let turn = 0; turn < turns && !settled; turn++) await setImmediate();
+	return settled;
+}
+
+/** Whether `predicate` holds within `turns` macrotask turns, by the rule of {@link settlesWithin}. */
+async function holdsWithin(predicate: () => boolean, turns = 200): Promise<boolean> {
+	for (let turn = 0; turn < turns && !predicate(); turn++) await setImmediate();
+	return predicate();
+}
 
 describe("queued user delivery policy", () => {
 	let session: AgentSession;
@@ -930,5 +956,110 @@ describe("queued user delivery policy", () => {
 		expect(delivered.filter(message => message.role === "user")).toMatchObject(
 			["first task", "dequeued input"].map(queued),
 		);
+	});
+
+	it.each([
+		{
+			label: "an IRC wake's",
+			reason: "wake",
+			start: () =>
+				session.deliverIrcMessage({ id: "irc-1", from: "Peer", to: MAIN_AGENT_ID, body: "ping", ts: Date.now() }),
+		},
+		{
+			label: "a turn-triggering custom message's",
+			reason: "wake",
+			// An extension's `sendMessage` does not await the send.
+			start: () =>
+				session.sendCustomMessage(
+					{ customType: "card", content: "card text", display: true, attribution: "agent" },
+					{ triggerTurn: true },
+				),
+		},
+		{ label: "a typed prompt's", reason: "prompt", start: () => session.prompt("task") },
+	])(
+		"cancels both a hidden next-turn prompt's setup and $label setup when they run at once",
+		async ({ reason, start }) => {
+			const { events, pausePreparation } = setup();
+			const firstEntered = Promise.withResolvers<void>();
+			const bothEntered = Promise.withResolvers<void>();
+			const held = Promise.withResolvers<void>();
+			// The first two preparations are held; anything after the abort runs through.
+			pausePreparation(() => {
+				if (events.length === 1) firstEntered.resolve();
+				if (events.length === 2) bothEntered.resolve();
+				return events.length > 2 ? Promise.resolve() : held.promise;
+			});
+			const started = start();
+			// A build that prepares no turn for the message sends it at once. An IRC wake starts its turn once the idle
+			// delivery window closes, which waitForIdle() waits out, as it waits out such a build's turn.
+			await Promise.race([firstEntered.promise, started.then(() => session.waitForIdle())]);
+			// While that turn is prepared, a hidden next-turn message starts a prompt of its own, whose setup runs as well.
+			await session.sendCustomMessage(
+				{ customType: "nudge", content: "carry on", display: false, attribution: "agent" },
+				{ deliverAs: "nextTurn", triggerTurn: true },
+			);
+			const bothPreparing = await settlesWithin(bothEntered.promise);
+
+			const abortSettled = await settlesWithin(session.abort());
+			// A prompt still in setup is not a run waitForIdle() waits for, so the call that started it is asked too.
+			const startSettled = await settlesWithin(started);
+			// An IRC message the abort hands back wakes a turn of its own once the idle delivery window closes, on a timer
+			// no count of macrotask turns covers: wait for that window first.
+			if (await holdsWithin(() => session.ircWakesPending)) {
+				await until(() => !session.ircWakesPending, "the handed-back message's delivery window to close");
+			}
+			const idleSettled = await settlesWithin(session.waitForIdle());
+			held.resolve();
+			await started;
+			await session.waitForIdle();
+
+			expect(events.slice(0, 2).map(event => event.reason)).toEqual([reason, "prompt"]);
+			expect({ bothPreparing, abortSettled, startSettled, idleSettled }).toEqual({
+				bothPreparing: true,
+				abortSettled: true,
+				startSettled: true,
+				idleSettled: true,
+			});
+		},
+		15_000,
+	);
+
+	it("ends an IRC wake's setup at an abort during its work-pool wait without waiting out MCP discovery, and keeps the message", async () => {
+		const { events, delivered } = setup();
+		const yieldSettled = Promise.withResolvers<void>();
+		// A pooled-turn yield transition is in flight when the message lands.
+		const yieldWait = vi.spyOn(session, "whenWorkPoolYieldSettled").mockImplementation(() => yieldSettled.promise);
+		// MCP discovery is still running for the wake's turn, and done for any turn after it.
+		const discovery = Promise.withResolvers<void>();
+		vi.spyOn(session, "startPendingMCPDiscovery").mockReturnValueOnce(discovery.promise).mockReturnValue(undefined);
+		try {
+			await session.deliverIrcMessage({
+				id: "irc-1",
+				from: "Peer",
+				to: MAIN_AGENT_ID,
+				body: "ping",
+				ts: Date.now(),
+			});
+			await until(
+				() => yieldWait.mock.calls.length > 0,
+				"the wake to reach its work-pool wait after the delivery window",
+			);
+
+			const aborted = session.abort();
+			yieldSettled.resolve();
+			const abortSettled = await settlesWithin(aborted);
+			// A setup the abort missed waits for discovery, up to its turn wait, before it finds itself superseded and
+			// hands the message back; one the abort ended hands it back at once, for a wake of its own once the idle
+			// delivery window closes.
+			const handedBack = await holdsWithin(() => session.ircWakesPending);
+			expect({ abortSettled, handedBack }).toEqual({ abortSettled: true, handedBack: true });
+		} finally {
+			discovery.resolve();
+		}
+		await session.waitForIdle();
+
+		// The cancelled wake never reached the handlers; the message woke a turn of its own after the abort.
+		expect(events.map(event => event.reason)).toEqual(["wake"]);
+		expect(customOf(delivered, "irc:incoming")).toHaveLength(1);
 	});
 });
