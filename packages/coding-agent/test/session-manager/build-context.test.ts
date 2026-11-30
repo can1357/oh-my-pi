@@ -564,6 +564,9 @@ describe("buildSessionContext", () => {
 			]);
 			expect(roles(transcript)).toEqual(["user", "assistant", "compactionSummary", "user", "assistant"]);
 			expect(transcript.cacheMissExplainedAt).toEqual([false, false, false, false, true]);
+			// Entries before the compaction's kept tail are elided in the collapsed view; the kept rows and the
+			// summary carry their source entry ids, the summary row being the compaction entry itself.
+			expect(transcript.messageEntryIds).toEqual(["3", "4", "5", "6", "7"]);
 			expect(transcript.nextCacheMissExplained).toBe(false);
 		});
 

@@ -136,6 +136,13 @@ export interface SessionContext {
 	 */
 	cacheMissExplainedAt?: boolean[];
 	/**
+	 * Persisted session entry id of each message, parallel to {@link messages}.
+	 * Only populated in transcript mode; empty string where a message has no
+	 * single source entry. Lets transcript consumers locate the entry a message
+	 * was replayed from (e.g. for branching) without content matching.
+	 */
+	messageEntryIds?: string[];
+	/**
 	 * A model/compaction/plan-mode reset follows the last assistant turn, so the
 	 * next live turn's prompt-cache miss is explained. Only set in transcript mode.
 	 */
@@ -424,6 +431,7 @@ export function buildSessionContext(
 	// 3. Emit messages after compaction
 	const messages: AgentMessage[] = [];
 	const cacheMissExplainedAt: boolean[] = [];
+	const messageEntryIds: string[] = [];
 	let pendingReset = false;
 	let currentMode = "none";
 	let lastAssistantModel: string | undefined;
@@ -452,9 +460,10 @@ export function buildSessionContext(
 		return cacheMissExplained;
 	};
 
-	const pushMessage = (msg: AgentMessage) => {
+	const pushMessage = (msg: AgentMessage, entryId?: string) => {
 		messages.push(msg);
 		if (!options?.transcript) return;
+		messageEntryIds.push(entryId ?? "");
 		cacheMissExplainedAt.push(trackMessageCacheState(msg));
 	};
 
@@ -494,7 +503,7 @@ export function buildSessionContext(
 			) {
 				return;
 			}
-			pushMessage(entry.message);
+			pushMessage(entry.message, entry.id);
 		} else if (entry.type === "custom_message") {
 			if (
 				!options?.transcript &&
@@ -505,9 +514,9 @@ export function buildSessionContext(
 				return;
 			}
 			const message = customMessageEntryMessage(entry);
-			if (message) pushMessage(message);
+			if (message) pushMessage(message, entry.id);
 		} else if (entry.type === "branch_summary" && entry.summary && !rewindSummaryIds.has(entry.id)) {
-			pushMessage(createBranchSummaryMessage(entry.summary, entry.fromId, entry.timestamp));
+			pushMessage(createBranchSummaryMessage(entry.summary, entry.fromId, entry.timestamp), entry.id);
 		}
 	};
 
@@ -547,6 +556,7 @@ export function buildSessionContext(
 							tokensAfter: entry.tokensAfter,
 						},
 					),
+					entry.id,
 				);
 			} else {
 				appendMessage(entry);
@@ -734,7 +744,7 @@ export function buildSessionContext(
 		// pre-compaction one — is marked as a cache miss.
 		if (options?.transcript) handleEntryResetTracking(compaction);
 		if (options?.transcript) {
-			pushMessage(compactionSummaryMsg);
+			pushMessage(compactionSummaryMsg, compaction.id);
 		}
 
 		// Emit messages after compaction
@@ -877,6 +887,7 @@ export function buildSessionContext(
 	return {
 		messages,
 		cacheMissExplainedAt: options?.transcript ? cacheMissExplainedAt : undefined,
+		messageEntryIds: options?.transcript ? messageEntryIds : undefined,
 		nextCacheMissExplained: options?.transcript ? pendingReset : undefined,
 		thinkingLevel,
 		configuredThinkingLevel,

@@ -3498,6 +3498,49 @@ pub struct MessagesPage {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AsyncJobItem {
+	pub id: String,
+	pub r#type: AsyncJobItemType,
+	pub status: AsyncJobItemStatus,
+	pub label: String,
+	#[serde(rename = "startTime")]
+	pub start_time: f64,
+	/// What the model said the call is for; listings lead with it.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub intent: Option<String>,
+	/// One line on what a long command does and when it ends.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub caption: Option<String>,
+	/// Full command line of a job that runs a process.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub command: Option<String>,
+	/// Epoch ms when the job settled (`AsyncJob.endTime`).
+	#[serde(rename = "endedAt", default, skip_serializing_if = "Option::is_none")]
+	pub ended_at: Option<f64>,
+	#[serde(rename = "agentId", default, skip_serializing_if = "Option::is_none")]
+	pub agent_id: Option<String>,
+	#[serde(rename = "ownerId", default, skip_serializing_if = "Option::is_none")]
+	pub owner_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JobTreeRow {
+	pub depth: i64,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub job: Option<AsyncJobItem>,
+	#[serde(rename = "agentId", default, skip_serializing_if = "Option::is_none")]
+	pub agent_id: Option<String>,
+}
+
+/// Background jobs of a session and its subagents, running first then recent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JobsResult {
+	pub jobs: Vec<AsyncJobItem>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub tree: Option<Vec<JobTreeRow>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SlashCommandInput {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub hint: Option<String>,
@@ -5849,6 +5892,31 @@ pub struct GetMessagesPageParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GetTranscriptParams {
+	#[serde(rename = "sessionId", default, skip_serializing_if = "Option::is_none")]
+	pub session_id: Option<String>,
+	#[serde(rename = "collapseCompactedHistory", default, skip_serializing_if = "Option::is_none")]
+	pub collapse_compacted_history: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GetTranscriptResult {
+	pub messages: Vec<AgentMessage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GetTranscriptPageParams {
+	#[serde(rename = "sessionId", default, skip_serializing_if = "Option::is_none")]
+	pub session_id: Option<String>,
+	#[serde(rename = "collapseCompactedHistory", default, skip_serializing_if = "Option::is_none")]
+	pub collapse_compacted_history: Option<bool>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub cursor: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub limit: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GetLoginProvidersResult {
 	pub providers: Vec<LoginProvider>,
 }
@@ -6161,6 +6229,51 @@ impl<'de> Deserialize<'de> for LitCompleted {
 			Ok(Self)
 		} else {
 			Err(D::Error::custom(format!("expected \"completed\", got {value}")))
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AsyncJobItemType {
+	#[serde(rename = "bash")]
+	Bash,
+	#[serde(rename = "task")]
+	Task,
+	#[serde(rename = "eval")]
+	Eval,
+}
+
+impl AsyncJobItemType {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Bash => "bash",
+			Self::Task => "task",
+			Self::Eval => "eval",
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AsyncJobItemStatus {
+	#[serde(rename = "running")]
+	Running,
+	#[serde(rename = "completed")]
+	Completed,
+	#[serde(rename = "failed")]
+	Failed,
+	#[serde(rename = "cancelled")]
+	Cancelled,
+}
+
+impl AsyncJobItemStatus {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Running => "running",
+			Self::Completed => "completed",
+			Self::Failed => "failed",
+			Self::Cancelled => "cancelled",
 		}
 	}
 }
@@ -7562,6 +7675,62 @@ impl Command for GetMessagesPageCommand {
 
 	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
 		serde_json::from_value::<MessagesPage>(data.unwrap_or_else(|| Value::Object(Map::new())))
+	}
+}
+
+/// Full display transcript of a session (default: the attached session); not the LLM context window.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct GetTranscriptCommand {
+	#[serde(rename = "sessionId", default, skip_serializing_if = "Option::is_none")]
+	pub session_id: Option<String>,
+	#[serde(rename = "collapseCompactedHistory", default, skip_serializing_if = "Option::is_none")]
+	pub collapse_compacted_history: Option<bool>,
+}
+
+impl Command for GetTranscriptCommand {
+	const NAME: &'static str = "get_transcript";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = Vec<AgentMessage>;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<GetTranscriptResult>(data.unwrap_or_else(|| Value::Object(Map::new()))).map(|result| result.messages)
+	}
+}
+
+/// One stable, byte-bounded page of a session's display transcript.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct GetTranscriptPageCommand {
+	#[serde(rename = "sessionId", default, skip_serializing_if = "Option::is_none")]
+	pub session_id: Option<String>,
+	#[serde(rename = "collapseCompactedHistory", default, skip_serializing_if = "Option::is_none")]
+	pub collapse_compacted_history: Option<bool>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub cursor: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub limit: Option<i64>,
+}
+
+impl Command for GetTranscriptPageCommand {
+	const NAME: &'static str = "get_transcript_page";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = MessagesPage;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<MessagesPage>(data.unwrap_or_else(|| Value::Object(Map::new())))
+	}
+}
+
+/// Background jobs of this session and its subagents, nested as the TUI /jobs tree shows them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct GetJobsCommand {}
+
+impl Command for GetJobsCommand {
+	const NAME: &'static str = "get_jobs";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = JobsResult;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<JobsResult>(data.unwrap_or_else(|| Value::Object(Map::new())))
 	}
 }
 

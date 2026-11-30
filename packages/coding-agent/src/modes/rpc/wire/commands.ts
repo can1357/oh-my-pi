@@ -394,6 +394,30 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	},
 
 	{
+		name: "get_transcript",
+		doc: "Full display transcript of a session (default: the attached session); not the LLM context window.",
+		params: { "sessionId?": "string", "collapseCompactedHistory?": "boolean" },
+		result: { messages: "AgentMessage[]" },
+		unwrap: "messages",
+	},
+	{
+		name: "get_transcript_page",
+		doc: "One stable, byte-bounded page of a session's display transcript.",
+		params: {
+			"sessionId?": "string",
+			"collapseCompactedHistory?": "boolean",
+			"cursor?": "string",
+			"limit?": "number.integer",
+		},
+		result: "MessagesPage",
+	},
+	{
+		name: "get_jobs",
+		doc: "Background jobs of this session and its subagents, nested as the TUI /jobs tree shows them.",
+		result: "JobsResult",
+	},
+
+	{
 		name: "get_login_providers",
 		doc: "List OAuth providers and their authentication status.",
 		result: { providers: "LoginProvider[]" },

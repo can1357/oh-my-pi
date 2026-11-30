@@ -755,6 +755,36 @@ export interface MessagesPage {
 	nextCursor?: string;
 }
 
+export interface AsyncJobItem {
+	id: string;
+	type: "bash" | "task" | "eval";
+	status: "running" | "completed" | "failed" | "cancelled";
+	label: string;
+	startTime: number;
+	/** What the model said the call is for; listings lead with it. */
+	intent?: string;
+	/** One line on what a long command does and when it ends. */
+	caption?: string;
+	/** Full command line of a job that runs a process. */
+	command?: string;
+	/** Epoch ms when the job settled (`AsyncJob.endTime`). */
+	endedAt?: number;
+	agentId?: string;
+	ownerId?: string;
+}
+
+export interface JobTreeRow {
+	depth: number;
+	job?: AsyncJobItem;
+	agentId?: string;
+}
+
+/** Background jobs of a session and its subagents, running first then recent. */
+export interface JobsResult {
+	jobs: AsyncJobItem[];
+	tree?: JobTreeRow[];
+}
+
 export interface SlashCommandInput {
 	hint?: string;
 }
@@ -1983,6 +2013,22 @@ export interface GetMessagesPageParams {
 	limit?: number;
 }
 
+export interface GetTranscriptParams {
+	sessionId?: string;
+	collapseCompactedHistory?: boolean;
+}
+
+export interface GetTranscriptResult {
+	messages: AgentMessage[];
+}
+
+export interface GetTranscriptPageParams {
+	sessionId?: string;
+	collapseCompactedHistory?: boolean;
+	cursor?: string;
+	limit?: number;
+}
+
 export interface GetLoginProvidersResult {
 	providers: LoginProvider[];
 }
@@ -2121,6 +2167,9 @@ export interface RpcWireCommands {
 	handoff: { params: HandoffParams; result: HandoffResult | null };
 	get_messages: { params: undefined; result: GetMessagesResult };
 	get_messages_page: { params: GetMessagesPageParams; result: MessagesPage };
+	get_transcript: { params: GetTranscriptParams; result: GetTranscriptResult };
+	get_transcript_page: { params: GetTranscriptPageParams; result: MessagesPage };
+	get_jobs: { params: undefined; result: JobsResult };
 	get_login_providers: { params: undefined; result: GetLoginProvidersResult };
 	login: { params: LoginParams; result: LoginResult };
 	get_logout_accounts: { params: GetLogoutAccountsParams; result: GetLogoutAccountsResult };

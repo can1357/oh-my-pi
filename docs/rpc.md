@@ -277,6 +277,22 @@ correlate it via `id`. Ordering across concurrent commands is not guaranteed
 
 The bundled TypeScript `RpcClient.getMessages()` and Python `RpcClient.get_messages()` drain this paged endpoint automatically after negotiating v2. They retain the legacy monolithic command when connected to a v1 server, and on either `session_busy` or `stale_cursor` they discard partial pages and fall back to the legacy best-effort snapshot. Direct `getMessagesPage()` and `get_messages_page()` calls remain strict so incremental hosts never mix snapshots silently.
 
+### Session replay
+
+- `{ id?, type: "get_transcript", sessionId?: string, collapseCompactedHistory?: boolean }` → `data: { messages }`
+- `{ id?, type: "get_transcript_page", sessionId?: string, collapseCompactedHistory?: boolean, cursor?: string, limit?: number }`
+- `{ id?, type: "get_jobs" }` → `data: { jobs, tree? }`
+
+`get_transcript` returns the full **display** transcript of a session — the conversation as the TUI renders it, not the LLM context window that `get_messages` returns. `sessionId` is a session id or unique prefix; when omitted, the attached session is served from the live session manager (freshest leaf, in-flight turn included). A named session is read from disk read-only — no writer, no session lock — following the continuation chain to the newest copy of that conversation, and each message carries its persisted entry `id` in `entryId` so hosts can locate and branch from any entry without content matching.
+
+Compaction history is preserved by default (every path entry is replayed, tool results and all); set `collapseCompactedHistory: true` for the collapsed live-surface view. An unknown `sessionId` fails with `code: "unknown_session"`.
+
+`get_transcript_page` pages the same transcript with the same byte-bounded, cursor-bound paging contract as `get_messages_page` (default 100 messages, `limit` 1–256). While the attached session is streaming or compacting it is refused with `session_busy`; a named session's pages are instead guarded by the cursor staleness check. Large transcripts should use this paging (or protocol v2's 64 MiB reassembled frames) rather than the monolithic `get_transcript`.
+
+`get_jobs` lists the session's background jobs — running first, then recent (TUI `/jobs` ordering) — with an optional nested `tree` of `{ depth, job?, agentId? }` rows for subagent nesting.
+
+The transcript messages returned by `get_transcript` / `get_transcript_page` carry `entryId` as an extra key on each message object. Wire message definitions are open records (`x-open`), so decoders pass unknown keys through, but the generated SDK models do not declare `entryId` — hosts reading it should treat it as an opaque string.
+
 ### Login
 
 - `{ id?, type: "get_login_providers" }`

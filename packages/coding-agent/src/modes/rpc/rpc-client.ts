@@ -58,6 +58,7 @@ import type {
 	RpcSubagentMessagesResult,
 	RpcSubagentProgressFrame,
 	RpcSubagentSnapshot,
+	RpcJobsResult,
 	RpcSubagentSubscriptionLevel,
 } from "./rpc-types";
 
@@ -1344,6 +1345,34 @@ export class RpcClient {
 	async getMessagesPage(options: RpcMessagesPageOptions = {}): Promise<RpcMessagesPage> {
 		const response = await this.#send({ type: "get_messages_page", ...options });
 		return this.#getData<RpcMessagesPage>(response);
+	}
+
+	/**
+	 * Full display transcript of the attached session (or `sessionId`), each
+	 * message carrying its persisted entry id. Not the LLM context window.
+	 */
+	async getTranscript(
+		options: { sessionId?: string; collapseCompactedHistory?: boolean } = {},
+	): Promise<AgentMessage[]> {
+		const response = await this.#send({ type: "get_transcript", ...options });
+		return this.#getData<{ messages: AgentMessage[] }>(response).messages;
+	}
+
+	/**
+	 * One stable, byte-bounded page of a session's display transcript; see
+	 * {@link getTranscript}.
+	 */
+	async getTranscriptPage(
+		options: RpcMessagesPageOptions & { sessionId?: string; collapseCompactedHistory?: boolean } = {},
+	): Promise<RpcMessagesPage> {
+		const response = await this.#send({ type: "get_transcript_page", ...options });
+		return this.#getData<RpcMessagesPage>(response);
+	}
+
+	/** Background jobs of this session and its subagents (TUI `/jobs` parity). */
+	async getJobs(): Promise<RpcJobsResult> {
+		const response = await this.#send({ type: "get_jobs" });
+		return this.#getData<RpcJobsResult>(response);
 	}
 
 	/** Get all messages, draining stable pages when protocol v2 is available. */
