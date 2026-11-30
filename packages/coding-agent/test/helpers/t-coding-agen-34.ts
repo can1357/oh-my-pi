@@ -7,6 +7,7 @@ import type { AgentSessionHandle } from "../../src/session/agent-session-handle"
 import type { SubagentMainApi, SubagentWorkerApi } from "../../src/thread/protocol";
 import { RemoteAgentSession } from "../../src/thread/remote-agent-session";
 import { type RpcApi, type RpcFrame, RpcLink } from "../../src/thread/rpc";
+import { runEach } from "./cleanup";
 
 /**
  * Poll a condition fed by another thread (mirror patches, worker-side state). No in-process
@@ -25,23 +26,27 @@ export function mirrorOf(session: AgentSessionHandle | null | undefined): Remote
 	return session;
 }
 
+/** Each reset of the agent globals, in the order they run. */
+const AGENT_GLOBAL_RESETS: ReadonlyArray<() => void> = [
+	() => AgentLifecycleManager.resetGlobalForTests(),
+	() => AgentRegistry.resetGlobalForTests(),
+	() => IrcBus.resetGlobalForTests(),
+];
+
 function resetAgentGlobals(): void {
-	AgentLifecycleManager.resetGlobalForTests();
-	AgentRegistry.resetGlobalForTests();
-	IrcBus.resetGlobalForTests();
+	for (const reset of AGENT_GLOBAL_RESETS) reset();
 }
 
 /**
  * Reset the agent registry, lifecycle, and IRC bus around every test of the calling file;
- * the returned list's cleanups run last-first after each test, before the reset.
+ * the returned list's cleanups run last-first after each test, before the resets, each step on
+ * its own: one that throws skips none of the others. `teardownTimeoutMs`, when given, is the
+ * timeout of that teardown.
  */
-export function useAgentGlobals(): Array<() => unknown> {
+export function useAgentGlobals(teardownTimeoutMs?: number): Array<() => unknown> {
 	const cleanups: Array<() => unknown> = [];
 	beforeEach(resetAgentGlobals);
-	afterEach(async () => {
-		for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
-		resetAgentGlobals();
-	});
+	afterEach(() => runEach([...cleanups.splice(0).reverse(), ...AGENT_GLOBAL_RESETS]), teardownTimeoutMs);
 	return cleanups;
 }
 
