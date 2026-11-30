@@ -236,6 +236,23 @@ describe("judge-backed question rules with optional pattern prefilter", () => {
 		expect(fallbackWins.message).toBe("Later pattern-only fallback matched.");
 	});
 
+	it("does not block on a hybrid rule's pattern hit when no judge is available", async () => {
+		const rules: ToolInterceptorRule[] = [
+			{
+				tools: ["eval"],
+				pattern: "\\bdangerousCall\\s*\\(",
+				question: "Is this dangerousCall targeting production?",
+				message: "Judged rule matched.",
+			},
+		];
+		const result = await checkToolInterception(
+			"eval",
+			{ language: "js", code: "dangerousCall('prod')" },
+			{ rules, judge: () => undefined },
+		);
+		expect(result.block).toBe(false);
+	});
+
 	it("does not block when the suggested replacement tool is unavailable in the session", async () => {
 		const { judge, spy } = makeMockJudge(() => 1.0);
 		const result = await checkToolInterception(

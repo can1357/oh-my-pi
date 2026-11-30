@@ -28,24 +28,45 @@ export interface CheckToolInterceptionOptions {
 	warnScope?: object;
 }
 
-function normalizeTargetPatterns(rule: ToolInterceptorRule): readonly string[] {
-	const raw = rule.tools;
-	if (typeof raw === "string") {
-		const trimmed = raw.trim();
-		return trimmed.length > 0 ? [trimmed] : ["*"];
-	}
-	if (Array.isArray(raw)) {
-		const items = raw
-			.filter((item): item is string => typeof item === "string")
-			.map(item => item.trim())
-			.filter(Boolean);
-		return items.length > 0 ? items : ["*"];
-	}
-	return ["*"];
+/** A rule's targets, regex, and trimmed fields, derived once per rule object. */
+interface CompiledRule {
+	targets: readonly string[];
+	/** `undefined` when the rule has no `pattern`; `null` when `pattern` does not compile. */
+	regex: RegExp | null | undefined;
+	question: string | undefined;
+	suggestedTool: string | undefined;
 }
 
 const compiledGlobs = new Map<string, Bun.Glob>();
-const compiledRegexes = new WeakMap<ToolInterceptorRule, { pattern: string; flags: string; regex: RegExp | null }>();
+// Settings values keep their identity across reads, so each rule compiles once.
+const compiledRules = new WeakMap<ToolInterceptorRule, CompiledRule>();
+
+function normalizeTargetPatterns(raw: ToolInterceptorRule["tools"]): readonly string[] {
+	const items = typeof raw === "string" ? [raw] : (raw ?? []);
+	const targets = items.map(item => item.trim()).filter(Boolean);
+	return targets.length > 0 ? targets : ["*"];
+}
+
+function compileRule(rule: ToolInterceptorRule): CompiledRule {
+	let compiled = compiledRules.get(rule);
+	if (compiled) return compiled;
+	let regex: RegExp | null | undefined;
+	if (typeof rule.pattern === "string" && rule.pattern.length > 0) {
+		try {
+			regex = new RegExp(rule.pattern, rule.flags ?? "");
+		} catch {
+			regex = null;
+		}
+	}
+	compiled = {
+		targets: normalizeTargetPatterns(rule.tools),
+		regex,
+		question: rule.question?.trim() || undefined,
+		suggestedTool: rule.suggestedTool?.trim() || undefined,
+	};
+	compiledRules.set(rule, compiled);
+	return compiled;
+}
 
 function matchesToolPattern(name: string, pattern: string): boolean {
 	if (pattern === "*") return true;
@@ -58,14 +79,23 @@ function matchesToolPattern(name: string, pattern: string): boolean {
 	return glob.match(name);
 }
 
-function ruleAppliesToTool(rule: ToolInterceptorRule, names: readonly string[]): boolean {
-	const patterns = normalizeTargetPatterns(rule);
-	return patterns.some(pattern => names.some(name => matchesToolPattern(name, pattern)));
-}
-
-function ruleAppliesToPolicy(rule: ToolInterceptorRule, policy: ApprovalPolicy | undefined): boolean {
-	if (rule.whenPolicy !== "prompt" && rule.whenPolicy !== "allow") return true;
-	return policy === rule.whenPolicy;
+/**
+ * The compiled `rule` when it can fire for a call to `names` under `policy`: it targets one of
+ * `names`, its `whenPolicy` (if any) matches, its `suggestedTool` (if any) is available, and it has
+ * a `pattern` or `question` to evaluate.
+ */
+function applicableRule(
+	rule: ToolInterceptorRule,
+	names: readonly string[],
+	policy: ApprovalPolicy | undefined,
+	availableTools: readonly string[] | undefined,
+): CompiledRule | undefined {
+	if ((rule.whenPolicy === "prompt" || rule.whenPolicy === "allow") && policy !== rule.whenPolicy) return undefined;
+	const compiled = compileRule(rule);
+	if (compiled.regex === undefined && compiled.question === undefined) return undefined;
+	if (compiled.suggestedTool && !availableTools?.includes(compiled.suggestedTool)) return undefined;
+	if (!compiled.targets.some(pattern => names.some(name => matchesToolPattern(name, pattern)))) return undefined;
+	return compiled;
 }
 
 /**
@@ -82,40 +112,25 @@ export function hasApplicableToolInterceptorRules(
 	} = {},
 ): boolean {
 	const rules = options.rules ?? DEFAULT_TOOL_INTERCEPTOR_RULES;
-	const names = (typeof toolNames === "string" ? [toolNames] : [...toolNames]).filter(Boolean);
+	const names = (typeof toolNames === "string" ? [toolNames] : toolNames).filter(Boolean);
 	if (names.length === 0) return false;
-	const availableTools = options.availableTools;
-	for (const rule of rules) {
-		if (!ruleAppliesToPolicy(rule, options.policy)) continue;
-		if (!ruleAppliesToTool(rule, names)) continue;
-		const suggestedTool = rule.suggestedTool?.trim() || undefined;
-		if (suggestedTool && !availableTools?.includes(suggestedTool)) continue;
-		const hasPattern = typeof rule.pattern === "string" && rule.pattern.length > 0;
-		const hasQuestion = typeof rule.question === "string" && rule.question.trim().length > 0;
-		if (hasPattern || hasQuestion) return true;
-	}
-	return false;
+	return rules.some(rule => applicableRule(rule, names, options.policy, options.availableTools) !== undefined);
 }
 
 const DEFAULT_JUDGMENT_TIMEOUT_MS = 3_000;
+// A missing judge role is a standing configuration state, reported once per scope; each judge
+// failure is a distinct event and is always reported.
 const warnedMissingJudgeScopes = new WeakSet<object>();
-const warnedJudgeFailureScopes = new WeakSet<object>();
-let warnedMissingJudgeFallback = false;
-let warnedJudgeFailureFallback = false;
+let warnedMissingJudgeUnscoped = false;
 
-function shouldWarnOnce(scopes: WeakSet<object>, scope: object | undefined, kind: "missing" | "failure"): boolean {
-	if (scope) {
-		if (scopes.has(scope)) return false;
-		scopes.add(scope);
+function shouldWarnMissingJudge(scope: object | undefined): boolean {
+	if (!scope) {
+		if (warnedMissingJudgeUnscoped) return false;
+		warnedMissingJudgeUnscoped = true;
 		return true;
 	}
-	if (kind === "missing") {
-		if (warnedMissingJudgeFallback) return false;
-		warnedMissingJudgeFallback = true;
-		return true;
-	}
-	if (warnedJudgeFailureFallback) return false;
-	warnedJudgeFailureFallback = true;
+	if (warnedMissingJudgeScopes.has(scope)) return false;
+	warnedMissingJudgeScopes.add(scope);
 	return true;
 }
 
@@ -171,26 +186,7 @@ function extractCandidateStrings(toolName: string, args: unknown): string[] {
 	return candidates;
 }
 
-function getCompiledRuleRegex(rule: ToolInterceptorRule): RegExp | null {
-	if (!rule.pattern) return null;
-	const flags = rule.flags ?? "";
-	const cached = compiledRegexes.get(rule);
-	if (cached && cached.pattern === rule.pattern && cached.flags === flags) {
-		return cached.regex;
-	}
-	let regex: RegExp | null;
-	try {
-		regex = new RegExp(rule.pattern, flags);
-	} catch {
-		regex = null;
-	}
-	compiledRegexes.set(rule, { pattern: rule.pattern, flags, regex });
-	return regex;
-}
-
-function matchesRulePattern(rule: ToolInterceptorRule, candidates: readonly string[]): boolean {
-	const regex = getCompiledRuleRegex(rule);
-	if (!regex) return false;
+function matchesRulePattern(regex: RegExp, candidates: readonly string[]): boolean {
 	for (const candidate of candidates) {
 		regex.lastIndex = 0;
 		if (regex.test(candidate)) return true;
@@ -231,6 +227,13 @@ function buildToolJudgmentState(toolName: string, args: unknown): JudgmentState 
  * - Rules with `question` only are batched into a single `judge.judge()` call.
  * - Rules with both `pattern` and `question` use `pattern` as a fast prefilter and
  *   only query the judge when `pattern` matches.
+ *
+ * The earliest blocking rule in `rules` order wins: a pattern-only match ends the scan, and the
+ * judge batch then holds only the question rules ahead of it.
+ *
+ * Question rules fail open: without a judge, or when the judge throws or times out, they never
+ * block (a hybrid rule's `pattern` hit alone does not block either), and the failure is logged.
+ * A caller abort is rethrown.
  */
 export async function checkToolInterception(
 	toolName: string,
@@ -239,50 +242,33 @@ export async function checkToolInterception(
 ): Promise<InterceptionResult> {
 	const rules = options.rules ?? DEFAULT_TOOL_INTERCEPTOR_RULES;
 	const names = [toolName, ...(options.toolAliases ?? [])].filter(Boolean);
-	const availableTools = options.availableTools;
 	let candidates: string[] | undefined;
-	const judgedCandidates: Array<{ rule: ToolInterceptorRule; question: string; suggestedTool?: string }> = [];
-	let fallbackPatternBlock: InterceptionResult | undefined;
+	const judged: Array<{ rule: ToolInterceptorRule; question: string; suggestedTool: string | undefined }> = [];
+	let patternBlock: InterceptionResult | undefined;
 
 	for (const rule of rules) {
-		if (!ruleAppliesToPolicy(rule, options.policy)) continue;
-		if (!ruleAppliesToTool(rule, names)) continue;
-		const suggestedTool = rule.suggestedTool?.trim() || undefined;
-		if (suggestedTool && !availableTools?.includes(suggestedTool)) continue;
-
-		const hasPattern = typeof rule.pattern === "string" && rule.pattern.length > 0;
-		const question = typeof rule.question === "string" ? rule.question.trim() : "";
-		const hasQuestion = question.length > 0;
-
-		if (!hasPattern && !hasQuestion) continue;
-
-		if (hasPattern) {
+		const compiled = applicableRule(rule, names, options.policy, options.availableTools);
+		if (!compiled) continue;
+		if (compiled.regex !== undefined) {
+			// An uncompilable pattern never matches (settings validation rejects it up front).
+			if (!compiled.regex) continue;
 			candidates ??= extractCandidateStrings(toolName, args);
-			if (!matchesRulePattern(rule, candidates)) continue;
-			if (!hasQuestion) {
-				const patternBlock: InterceptionResult = {
-					block: true,
-					message: rule.message,
-					suggestedTool,
-				};
-				if (judgedCandidates.length === 0) return patternBlock;
-				// Earlier `question` rules exist: run the batch for them first so rule order is preserved,
-				// falling back to this pattern-only match if none of the earlier questions block.
-				fallbackPatternBlock = patternBlock;
-				break;
-			}
+			if (!matchesRulePattern(compiled.regex, candidates)) continue;
 		}
-
-		if (hasQuestion) {
-			judgedCandidates.push({ rule, question, suggestedTool });
+		// Only a matched pattern-only rule reaches here without a question.
+		if (compiled.question === undefined) {
+			patternBlock = { block: true, message: rule.message, suggestedTool: compiled.suggestedTool };
+			break;
 		}
+		judged.push({ rule, question: compiled.question, suggestedTool: compiled.suggestedTool });
 	}
 
-	if (judgedCandidates.length === 0) return fallbackPatternBlock ?? { block: false };
+	const unblocked = patternBlock ?? { block: false };
+	if (judged.length === 0) return unblocked;
 
 	const questions: Record<string, NoulQuestion> = {};
-	for (const [index, candidate] of judgedCandidates.entries()) {
-		questions[`q${index}`] = { type: "noul", instructions: candidate.question };
+	for (const [index, { question }] of judged.entries()) {
+		questions[`q${index}`] = { type: "noul", instructions: question };
 	}
 
 	const timeoutMs =
@@ -295,39 +281,31 @@ export async function checkToolInterception(
 	try {
 		const judge = typeof options.judge === "function" ? options.judge() : options.judge;
 		if (!judge) {
-			if (shouldWarnOnce(warnedMissingJudgeScopes, options.warnScope, "missing")) {
+			if (shouldWarnMissingJudge(options.warnScope)) {
 				logger.warn("toolInterceptor: judge role unavailable; question-backed rules are failing open", {
 					tool: toolName,
 				});
 			}
-			return fallbackPatternBlock ?? { block: false };
+			return unblocked;
 		}
 		const state = buildToolJudgmentState(toolName, args);
 		const { answers } = await untilAborted(judgeSignal, () =>
 			judge.judge({ state, questions }, { signal: judgeSignal }),
 		);
-		for (const [index, candidate] of judgedCandidates.entries()) {
-			const threshold = candidate.rule.threshold ?? JUDGED_RULE_THRESHOLD;
+		for (const [index, { rule, suggestedTool }] of judged.entries()) {
+			const threshold = rule.threshold ?? JUDGED_RULE_THRESHOLD;
 			const probability = answers[`q${index}`]?.noul ?? 0;
 			if (probability >= threshold) {
-				return {
-					block: true,
-					message: candidate.rule.message,
-					suggestedTool: candidate.suggestedTool,
-				};
+				return { block: true, message: rule.message, suggestedTool };
 			}
 		}
 	} catch (error) {
 		if (options.signal?.aborted) throw error;
-		if (shouldWarnOnce(warnedJudgeFailureScopes, options.warnScope, "failure")) {
-			logger.warn("toolInterceptor: judge evaluation failed; question-backed rules are failing open", {
-				tool: toolName,
-				error: String(error),
-			});
-		} else {
-			logger.debug("toolInterceptor judge failed", { tool: toolName, error: String(error) });
-		}
+		logger.warn("toolInterceptor: judge evaluation failed; question-backed rules are failing open", {
+			tool: toolName,
+			error: String(error),
+		});
 	}
 
-	return fallbackPatternBlock ?? { block: false };
+	return unblocked;
 }
