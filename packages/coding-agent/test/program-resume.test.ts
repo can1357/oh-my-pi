@@ -13,7 +13,6 @@ import {
 } from "@oh-my-pi/pi-coding-agent/utils/program-resume";
 import {
 	captureProgramResumePrefix,
-	getProgramResumePrefix,
 	getProgramResumeToken,
 	OSC_7577_TOKEN_ENV,
 	RESUME_PREFIX_ENV,
