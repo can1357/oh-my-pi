@@ -229,6 +229,18 @@ async function createPrFixture(): Promise<PrCheckoutFixture> {
 	};
 }
 
+/** `gh pr view` metadata of a pull request from the same repository. */
+const samePr = (number: number, headRefName: string, headRefOid: string, isCrossRepository = false) => ({
+	number,
+	title: `Same-repo PR ${number}`,
+	url: `https://github.com/owner/repo/pull/${number}`,
+	baseRefName: "main",
+	headRefName,
+	headRefOid,
+	isCrossRepository,
+	maintainerCanModify: true,
+});
+
 /** The worktree path pr_checkout derives for `prNumber`, symlinks resolved as the tool result renders it. */
 function expectedWorktreePath(fixture: PrCheckoutFixture, prNumber: number): Promise<string> {
 	const primaryRoot = vcs.requireGit(fixture.repoRoot).primaryRoot() ?? fixture.repoRoot;
@@ -1007,20 +1019,36 @@ process.stdout.write(JSON.stringify(await github.run(process.cwd(), ["--version"
 		}
 
 		/** The hook the repository's own `.git/hooks` holds, which `git worktree add` would run. */
-		const installGitDirHook = (body: string) => writeHook(path.join(fixture.repoRoot, ".git", "hooks", "post-checkout"), body);
+		const installGitDirHook = (body: string) =>
+			writeHook(path.join(fixture.repoRoot, ".git", "hooks", "post-checkout"), body);
 
 		function mockPr(number: number, headRefName = fixture.headRefName, headRefOid = fixture.headRefOid): void {
-			vi.spyOn(github, "json").mockResolvedValueOnce({
-				number,
-				title: `PR ${number}`,
-				url: `https://github.com/owner/repo/pull/${number}`,
-				baseRefName: "main",
-				headRefName,
-				headRefOid,
-				isCrossRepository: false,
-				maintainerCanModify: true,
-			});
+			vi.spyOn(github, "json").mockResolvedValueOnce(samePr(number, headRefName, headRefOid));
 		}
+
+		/** Hook body that waits until the test creates `release`, so no process outlives the test. */
+		function waitForRelease(): { started: string; release: string; body: string } {
+			const started = path.join(fixture.baseDir, "hook-started");
+			const release = path.join(fixture.baseDir, "hook-release");
+			return {
+				started,
+				release,
+				body: `touch "${started}"\nwhile [ ! -f "${release}" ]; do sleep 0.02; done`,
+			};
+		}
+
+		async function waitUntil(condition: () => Promise<boolean>, what: string): Promise<void> {
+			const deadline = Date.now() + 15_000;
+			while (!(await condition())) {
+				if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
+				// A real child process reports only through the filesystem; there is no event to await.
+				await Bun.sleep(25);
+			}
+		}
+
+		/** The file `pr_checkout` keeps in the worktree's git dir while its hook has not exited 0. */
+		const hookMarkerOf = (worktree: string) =>
+			path.join(runGit(worktree, ["rev-parse", "--absolute-git-dir"]), "omp-post-checkout-hook");
 
 		async function readHookLines(): Promise<string[]> {
 			const text = await Bun.file(hookLog)
@@ -1032,7 +1060,10 @@ process.stdout.write(JSON.stringify(await github.run(process.cwd(), ["--version"
 		/** A PR branch that carries its own `.githooks/post-checkout`, pushed to origin. */
 		async function pushPrBranchWithHook(branch: string): Promise<string> {
 			runGit(fixture.repoRoot, ["checkout", "-b", branch, fixture.headRefName]);
-			await writeHook(path.join(fixture.repoRoot, ".githooks", "post-checkout"), `echo "pr-controlled" >> "${hookLog}"`);
+			await writeHook(
+				path.join(fixture.repoRoot, ".githooks", "post-checkout"),
+				`echo "pr-controlled" >> "${hookLog}"`,
+			);
 			runGit(fixture.repoRoot, ["add", ".githooks"]);
 			runGit(fixture.repoRoot, ["commit", "-m", "pr hook"]);
 			runGit(fixture.repoRoot, ["push", "origin", branch]);
@@ -1089,6 +1120,37 @@ process.stdout.write(JSON.stringify(await github.run(process.cwd(), ["--version"
 			expect(textOf(result)).toContain("Warning: post-checkout hook skipped");
 		}, 30_000);
 
+		it("skips the hook when an absolute core.hooksPath lies inside the worktree", async () => {
+			const branch = "feature/with-hook";
+			const oid = await pushPrBranchWithHook(branch);
+			// The worktree does not exist yet, and its directory must stay free for git to create it.
+			await fs.mkdir(fixture.worktreesDir, { recursive: true });
+			const primaryRoot = vcs.requireGit(fixture.repoRoot).primaryRoot() ?? fixture.repoRoot;
+			const worktree = path.join(await fs.realpath(fixture.worktreesDir), `308-${hashPath(primaryRoot)}`);
+			runGit(fixture.repoRoot, ["config", "core.hooksPath", path.join(worktree, ".githooks")]);
+			mockPr(308, branch, oid);
+			const result = await ghTool(fixture.repoRoot).execute("pr-checkout", { op: "pr_checkout", pr: "308" });
+			expect(result.details?.checkouts?.[0]?.worktreePath).toBe(worktree);
+
+			expect(await readHookLines()).toEqual([]);
+			expect(textOf(result)).toContain("Warning: post-checkout hook skipped: core.hooksPath points inside");
+		}, 30_000);
+
+		it("skips the hook for a pull request from a fork", async () => {
+			await installGitDirHook(`echo fork >> "${hookLog}"`);
+			vi.spyOn(github, "json")
+				.mockResolvedValueOnce({
+					...samePr(309, fixture.headRefName, fixture.headRefOid, true),
+					headRepository: { nameWithOwner: "contrib/repo" },
+					headRepositoryOwner: { login: "contrib" },
+				})
+				.mockResolvedValueOnce({ nameWithOwner: "contrib/repo", sshUrl: fixture.forkBare, url: fixture.forkBare });
+			const result = await ghTool(fixture.repoRoot).execute("pr-checkout", { op: "pr_checkout", pr: "309" });
+
+			expect(await readHookLines()).toEqual([]);
+			expect(textOf(result)).toContain("Warning: post-checkout hook skipped: the PR comes from a fork");
+		}, 30_000);
+
 		it("reports a failing hook as a warning and warns again when the worktree is reused", async () => {
 			await installGitDirHook(`echo "first line" >&2\necho "boom: nope" >&2\nexit 7`);
 			const tool = ghTool(fixture.repoRoot);
@@ -1100,49 +1162,90 @@ process.stdout.write(JSON.stringify(await github.run(process.cwd(), ["--version"
 			mockPr(305);
 			const second = await tool.execute("pr-checkout", { op: "pr_checkout", pr: "305" });
 			expect(second.details?.checkouts?.[0]?.reused).toBe(true);
-			expect(textOf(second)).toContain("Warning: post-checkout hook failed when this worktree was created");
-			expect(textOf(second)).toContain("boom: nope");
+			expect(textOf(second)).toContain(
+				"Warning: post-checkout hook failed when this worktree was created: post-checkout hook exited",
+			);
 		}, 30_000);
 
-		it("makes a concurrent checkout of the same PR see the running hook's failure", async () => {
-			await installGitDirHook(`sleep 0.5\necho run >> "${hookLog}"\necho "boom: nope" >&2\nexit 7`);
+		it("hands a concurrent checkout of the same PR the unfinished marker, and the first call the failure", async () => {
+			const gate = waitForRelease();
+			await installGitDirHook(`${gate.body}\necho run >> "${hookLog}"\necho "boom: nope" >&2\nexit 7`);
 			mockPr(306);
 			mockPr(306);
 			const tool = ghTool(fixture.repoRoot);
-			const [a, b] = await Promise.all([
-				tool.execute("pr-checkout-a", { op: "pr_checkout", pr: "306" }),
-				tool.execute("pr-checkout-b", { op: "pr_checkout", pr: "306" }),
-			]);
-
+			const first = tool.execute("pr-checkout-a", { op: "pr_checkout", pr: "306" });
+			try {
+				await waitUntil(() => Bun.file(gate.started).exists(), "the hook to start");
+				const second = await tool.execute("pr-checkout-b", { op: "pr_checkout", pr: "306" });
+				expect(second.details?.checkouts?.[0]?.reused).toBe(true);
+				expect(textOf(second)).toContain("Warning: post-checkout hook did not finish");
+			} finally {
+				await Bun.write(gate.release, "");
+			}
+			expect(textOf(await first)).toContain("Warning: post-checkout hook exited with 7: boom: nope");
 			expect(await readHookLines()).toEqual(["run"]);
-			expect([a, b].map(r => r.details?.checkouts?.[0]?.reused).sort()).toEqual([false, true]);
-			for (const result of [a, b]) expect(textOf(result)).toContain("boom: nope");
 		}, 30_000);
 
-		it("stops waiting for a hook when the tool call is aborted and warns on the next reuse", async () => {
-			const started = path.join(fixture.baseDir, "hook-started");
-			await installGitDirHook(`touch "${started}"\nsleep 30`);
+		it("rejects with an abort error mid-hook, then clears the marker when the hook still succeeds", async () => {
+			const gate = waitForRelease();
+			await installGitDirHook(gate.body);
 			mockPr(307);
 			const abort = new AbortController();
 			const tool = ghTool(fixture.repoRoot);
-			const pending = tool.execute("pr-checkout", { op: "pr_checkout", pr: "307" }, abort.signal);
-			const settled = pending.then(
+			const settled = tool.execute("pr-checkout", { op: "pr_checkout", pr: "307" }, abort.signal).then(
 				() => undefined,
 				(error: unknown) => error,
 			);
-			const deadline = Date.now() + 15_000;
-			while (!(await Bun.file(started).exists())) {
-				if (Date.now() > deadline) throw new Error("hook never started");
-				// A real child process signals readiness only through the filesystem; there is no event to await.
-				await Bun.sleep(25);
+			try {
+				await waitUntil(() => Bun.file(gate.started).exists(), "the hook to start");
+				abort.abort();
+				expect(await settled).toMatchObject({ name: "AbortError" });
+				const worktree = await expectedWorktreePath(fixture, 307);
+				expect(await Bun.file(hookMarkerOf(worktree)).exists()).toBe(true);
+			} finally {
+				await Bun.write(gate.release, "");
 			}
-			abort.abort();
-			expect(await settled).toBeDefined();
+			const worktree = await expectedWorktreePath(fixture, 307);
+			await waitUntil(async () => !(await Bun.file(hookMarkerOf(worktree)).exists()), "the marker to clear");
 
 			mockPr(307);
 			const again = await tool.execute("pr-checkout", { op: "pr_checkout", pr: "307" });
 			expect(again.details?.checkouts?.[0]?.reused).toBe(true);
-			expect(textOf(again)).toContain("Warning: post-checkout hook failed when this worktree was created");
+			expect(textOf(again)).not.toContain("Warning:");
+		}, 30_000);
+
+		it("leaves the unfinished marker when the call is aborted before the hook starts", async () => {
+			await installGitDirHook(`echo ran >> "${hookLog}"`);
+			mockPr(310);
+			const abort = new AbortController();
+			const realRequireGit = vcs.requireGit;
+			vi.spyOn(vcs, "requireGit").mockImplementation(root => {
+				const repo = realRequireGit(root);
+				return new Proxy(repo, {
+					get(target, prop) {
+						const value = Reflect.get(target, prop, target);
+						if (typeof value !== "function") return value;
+						if (prop !== "resolveRef") return value.bind(target);
+						// Abort once the PR head is known, right before the hook would start.
+						return async (...args: unknown[]) => {
+							const oid = await value.apply(target, args);
+							abort.abort();
+							return oid;
+						};
+					},
+				});
+			});
+			const tool = ghTool(fixture.repoRoot);
+			await expect(
+				tool.execute("pr-checkout", { op: "pr_checkout", pr: "310" }, abort.signal),
+			).rejects.toMatchObject({ name: "AbortError" });
+			vi.restoreAllMocks();
+
+			expect(await readHookLines()).toEqual([]);
+			mockPr(310);
+			const again = await tool.execute("pr-checkout", { op: "pr_checkout", pr: "310" });
+			expect(again.details?.checkouts?.[0]?.reused).toBe(true);
+			expect(textOf(again)).toContain("Warning: post-checkout hook did not finish");
 		}, 30_000);
 	});
 
@@ -1157,16 +1260,6 @@ process.stdout.write(JSON.stringify(await github.run(process.cwd(), ["--version"
 		});
 
 		it("checks out multiple pull requests in a single call when pr is an array", async () => {
-			const samePr = (number: number, headRefName: string, headRefOid: string) => ({
-				number,
-				title: `Same-repo PR ${number}`,
-				url: `https://github.com/owner/repo/pull/${number}`,
-				baseRefName: "main",
-				headRefName,
-				headRefOid,
-				isCrossRepository: false,
-				maintainerCanModify: true,
-			});
 			vi.spyOn(github, "json")
 				.mockResolvedValueOnce(samePr(100, fixture.headRefName, fixture.headRefOid))
 				.mockResolvedValueOnce(samePr(200, fixture.otherRefName, fixture.otherRefOid));
