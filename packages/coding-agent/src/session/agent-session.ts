@@ -85,6 +85,7 @@ import type {
 } from "@oh-my-pi/pi-ai";
 import { type Effort, SERVICE_TIER_UNAVAILABLE_FEATURE, serviceTierFamily, streamSimple } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { getOAuthCredentialProvider } from "@oh-my-pi/pi-ai/oauth";
 import { clearAnthropicFastModeFallback } from "@oh-my-pi/pi-ai/providers/anthropic-state";
 import { prewarmModelConnection } from "@oh-my-pi/pi-ai/providers/connection-prewarm";
 import { resetOpenAICodexHistoryAfterCompaction } from "@oh-my-pi/pi-ai/providers/openai-codex-state";
@@ -8853,6 +8854,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		} catch (error) {
 			logger.warn("Scoped model refresh failed", { error: String(error) });
 		}
+	}
+
+	/**
+	 * Finish a sign-in: re-run the just-authenticated provider's discovery online,
+	 * rebuild the cycle scope, and adopt a default model when the session still has
+	 * none, so the status line stops reading "no-model" without a manual `/model`.
+	 *
+	 * Provider-scoped `online` (not the default all-provider `online-if-uncached`):
+	 * a fresh authoritative cache row fetched before login would otherwise satisfy
+	 * the refresh and leave the new credential's models undiscovered (#5780).
+	 */
+	async refreshAfterLogin(providerId: string): Promise<void> {
+		const provider = getOAuthCredentialProvider(providerId);
+		await this.modelRegistry.refreshProvider(provider, "online");
+		await this.refreshScopedModels();
+		await this.#models.adoptDefaultModel(provider);
 	}
 
 	/** Prompt templates */
