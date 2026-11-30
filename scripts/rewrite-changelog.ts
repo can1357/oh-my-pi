@@ -44,7 +44,7 @@ import {
 	type ToolCall,
 } from "@oh-my-pi/pi-ai";
 import { discoverAuthStorage } from "@oh-my-pi/pi-ai/auth-broker";
-import { type GeneratedProvider, getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { resolveBundledModelSpec } from "@oh-my-pi/pi-catalog/models";
 import {
 	type ChangelogDocument,
 	changelogPaths,
@@ -118,12 +118,7 @@ interface RewriteModel {
  * also reports revoked tokens back to the auth broker.
  */
 async function openModel(modelSpec: string, storage: AuthStorage): Promise<RewriteModel> {
-	const slash = modelSpec.indexOf("/");
-	if (slash <= 0) throw new Error(`--model must be <provider>/<model-id>, got "${modelSpec}"`);
-	const provider = modelSpec.slice(0, slash);
-	const modelId = modelSpec.slice(slash + 1);
-	const model = getBundledModel(provider as GeneratedProvider, modelId);
-	if (!model) throw new Error(`unknown model "${modelSpec}" (not in bundled catalog)`);
+	const { provider, model } = resolveBundledModelSpec(modelSpec, "--model");
 	if (!(await storage.keys.get(provider))) {
 		throw new Error(
 			`no credentials for provider "${provider}" via ${SOURCE_LABEL} (check broker or run \`omp login\`)`,

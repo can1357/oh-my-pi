@@ -1,20 +1,5 @@
 {
-	const validateOptions = (label, options) => {
-		if (options === undefined) return {};
-		if (options === null || typeof options !== "object" || Array.isArray(options)) {
-			throw new TypeError(`${label}() expects an options object`);
-		}
-		return options;
-	};
-	const serializeFunction = (label, fn) => {
-		const source = String(fn);
-		if (source.includes("[native code]")) {
-			throw new TypeError(
-				`${label} cannot serialize a native or bound function; pass an arrow or function expression`,
-			);
-		}
-		return source;
-	};
+	/* PRELUDE_ARGUMENTS */
 	// Functions and RegExps nested in plain objects and arrays (`requests({filter: /x/})`) are encoded too.
 	const encodeArg = (label, value) => {
 		if (typeof value === "function") return { __omp_fn: serializeFunction(label, value) };

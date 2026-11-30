@@ -127,7 +127,7 @@ pub fn next_piece<U: Unit>(units: &[U], pos: usize) -> usize {
 	}
 
 	// 4: \p{N}{1,3}
-	if let Some(e) = digits_end(units, pos) {
+	if let Some(e) = digits_end(units, pos, 3) {
 		return e;
 	}
 	// 5: ` ?[^\s\p{L}\p{N}]+[\r\n]*` (no o200k `/` tail)

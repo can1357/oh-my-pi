@@ -35,6 +35,7 @@ import {
 } from "../utils/stream-markup-healing";
 import { transformMessages } from "./transform-messages";
 import { joinTextWithImagePlaceholder, partitionVisionContent } from "./vision-guard";
+import { failStream } from "./assistant-stream";
 
 export interface OllamaChatOptions extends StreamOptions {
 	reasoning?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
@@ -639,25 +640,7 @@ const streamOllamaOnce = (
 				}
 				if (chunk.message?.thinking) {
 					suppressHealedThinking = true;
-					endActiveTextBlock();
-					if (activeThinkingIndex === undefined) {
-						output.content.push({ type: "thinking", thinking: "" });
-						activeThinkingIndex = output.content.length - 1;
-						stream.push({ type: "thinking_start", contentIndex: activeThinkingIndex, partial: output });
-					}
-					const block = output.content[activeThinkingIndex];
-					if (block?.type === "thinking") {
-						block.thinking += chunk.message.thinking;
-						stream.push({
-							type: "thinking_delta",
-							contentIndex: activeThinkingIndex,
-							delta: chunk.message.thinking,
-							partial: output,
-						});
-					}
-					if (!firstTokenTime) {
-						firstTokenTime = performance.now();
-					}
+					appendVisibleThinking(chunk.message.thinking);
 				}
 				const chunkContent = chunk.message?.content;
 				const structuredCalls = chunk.message?.tool_calls?.length ? chunk.message.tool_calls : undefined;
@@ -785,16 +768,7 @@ const streamOllamaOnce = (
 				rawRequestDump,
 				capturedErrorResponse,
 			});
-			output.stopReason = result.stopReason;
-			output.errorStatus = result.status;
-			output.errorId = result.id;
-			output.errorMessage = result.message;
-			output.duration = performance.now() - startTime;
-			if (firstTokenTime) {
-				output.ttft = firstTokenTime - startTime;
-			}
-			stream.push({ type: "error", reason: output.stopReason, error: output });
-			stream.end();
+			failStream(stream, output, result, startTime, firstTokenTime);
 		}
 	})();
 	return stream;

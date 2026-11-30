@@ -7,6 +7,7 @@
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import { sgrPair } from "@oh-my-pi/pi-tui/text/ansi";
 import { spaces, truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { PREVIEW_PROMPT, type ComposerShapePreviewLook } from "../../overlays/composer-shape-preview";
@@ -29,16 +30,10 @@ export interface PreviewStatus {
 /** Narrowest preview. */
 const MIN_WIDTH = 24;
 
-/** The SGR pair `styled` wraps around a marker. */
-function sgrPair(styled: string): [string, string] {
-	const at = styled.indexOf("\u0000");
-	return [styled.slice(0, at), styled.slice(at + 1)];
-}
-
 /** The composer surface (its background and text color) over `text`, kept across the text's resets. */
 function surface(theme: Theme, text: string): string {
-	const [bg] = sgrPair(theme.bg("userMessageBg", "\u0000"));
-	const [fg] = sgrPair(theme.fgResolved("userMessageText", "\u0000"));
+	const [bg] = sgrPair(inner => theme.bg("userMessageBg", inner));
+	const [fg] = sgrPair(inner => theme.fgResolved("userMessageText", inner));
 	const body = text.replace(/\x1b\[(0|39|49)?m/g, reset =>
 		reset === "\x1b[39m" ? `${reset}${fg}` : reset === "\x1b[49m" ? `${reset}${bg}` : `${reset}${bg}${fg}`,
 	);
