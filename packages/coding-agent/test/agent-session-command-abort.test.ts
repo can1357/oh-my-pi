@@ -11,14 +11,23 @@ import { useSessionHarness } from "./helpers/agent-session-9";
 
 const h = useSessionHarness();
 
-/** A session whose only custom command is `/wait`, which runs `execute` with its context's signal. */
-async function sessionWithCommand(execute: (signal: AbortSignal) => Promise<string | undefined>) {
+/** Waits until `signal` aborts, rejecting with its reason as an MCP request does. */
+const abortOf = (signal: AbortSignal): Promise<never> =>
+	untilAborted(signal, () => Promise.withResolvers<never>().promise);
+
+/**
+ * Run `/wait`, a custom command whose body is `body`, abort the session while it runs, and wait for the
+ * command to end. Resolves with the errors the session reported for it.
+ */
+async function abortWhileRunning(body: (signal: AbortSignal) => Promise<string | undefined>): Promise<string[]> {
+	const started = Promise.withResolvers<void>();
 	const command: CustomCommand = {
 		name: "wait",
-		description: "Waits for the session to be aborted",
+		description: "Runs until the session is aborted",
 		execute: (_args, ctx) => {
 			if (!ctx.signal) throw new Error("the command got no signal");
-			return execute(ctx.signal);
+			started.resolve();
+			return body(ctx.signal);
 		},
 	};
 	const loaded: LoadedCustomCommand = { path: "wait", resolvedPath: "wait", command, source: "bundled" };
@@ -27,38 +36,22 @@ async function sessionWithCommand(execute: (signal: AbortSignal) => Promise<stri
 	const errors: ExtensionError[] = [];
 	extensionRunner.onError(error => errors.push(error));
 	const { session } = h.create({ mock: { responses: [] }, sessionManager, extensionRunner, customCommands: [loaded] });
-	return { session, errors };
+
+	const prompting = session.prompt("/wait");
+	await withTimeout(started.promise, 2_000, "the command never started");
+	await session.abort();
+	await withTimeout(prompting, 2_000, "the command did not end on abort");
+	return errors.map(error => error.error);
 }
 
 it("ends a running command through its signal when the session is aborted, without reporting an error", async () => {
-	const started = Promise.withResolvers<void>();
-	const { session, errors } = await sessionWithCommand(async signal => {
-		started.resolve();
-		// Waits until aborted, rejecting with the abort reason as an MCP request does.
-		await untilAborted(signal, () => Promise.withResolvers<never>().promise);
-		return "never sent";
-	});
-
-	const prompting = session.prompt("/wait");
-	await withTimeout(started.promise, 2_000, "the command never started");
-	await session.abort();
-
-	await withTimeout(prompting, 2_000, "the command did not end on abort");
-	expect(errors).toEqual([]);
+	expect(await abortWhileRunning(abortOf)).toEqual([]);
 });
 
 it("still reports an error a command throws after the abort that is not the abort itself", async () => {
-	const started = Promise.withResolvers<void>();
-	const { session, errors } = await sessionWithCommand(async signal => {
-		started.resolve();
-		await untilAborted(signal, () => Promise.withResolvers<never>().promise).catch(() => {});
+	const errors = await abortWhileRunning(async signal => {
+		await abortOf(signal).catch(() => {});
 		throw new Error("cleanup failed");
 	});
-
-	const prompting = session.prompt("/wait");
-	await withTimeout(started.promise, 2_000, "the command never started");
-	await session.abort();
-
-	await withTimeout(prompting, 2_000, "the command did not end on abort");
-	expect(errors.map(error => error.error)).toEqual(["cleanup failed"]);
+	expect(errors).toEqual(["cleanup failed"]);
 });

@@ -86,11 +86,18 @@ describe("html form model", () => {
 			expect(click.onAction).toHaveBeenCalledWith("decline");
 		});
 
+		it("ends once however it ends: a click on Cancel after Submit reports nothing more", () => {
+			const { model, press, onCancel, onSubmit } = onSubmitRow();
+			press("enter"); // Submit, the required name flagged but not blocking
+			model.action("cancel", "actions/cancel");
+			expect(onSubmit).toHaveBeenCalledTimes(1);
+			expect(onCancel).not.toHaveBeenCalled();
+		});
+
 		it("forgets the pick when focus leaves the Submit row, so Enter there submits again", () => {
 			const { press, onAction, onSubmit } = onSubmitRow();
 			press("right", "shift+tab"); // Decline, then back to the name field
-			for (const ch of "ada") press(ch);
-			press("tab", "enter");
+			press(..."ada", "tab", "enter");
 			expect(onSubmit).toHaveBeenCalledWith({ name: "ada" }, []);
 			expect(onAction).not.toHaveBeenCalled();
 		});

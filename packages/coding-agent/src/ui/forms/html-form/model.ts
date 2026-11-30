@@ -616,29 +616,31 @@ export class HtmlFormModel {
 			this.#submitAfterPastes = true;
 			return;
 		}
-		this.#callbacks.onSubmit(this.data(), this.notes());
+		if (this.#end()) this.#callbacks.onSubmit(this.data(), this.notes());
 	}
 
-	/** End the form unanswered; once ended, the form ignores further ends (a double Enter reports once). */
+	/** End the form unanswered. */
 	cancel(): void {
-		if (this.#done) return;
-		this.#done = true;
-		this.#submitAfterPastes = false;
-		this.#callbacks.onCancel();
+		if (this.#end()) this.#callbacks.onCancel();
 	}
 
-	/** End the form with one of its {@link actions}, whatever the fields hold; like {@link cancel}, only once. */
+	/** End the form with one of its {@link actions}, whatever the fields hold. */
 	act(id: string): void {
-		if (this.#done) return;
-		this.#done = true;
-		this.#submitAfterPastes = false;
-		this.#callbacks.onAction?.(id);
+		if (this.#end()) this.#callbacks.onAction?.(id);
 	}
 
 	timeout(): void {
-		if (this.#done) return;
+		if (this.#end()) this.#callbacks.onTimeout?.(this.data(), this.notes());
+	}
+
+	/**
+	 * Mark the form ended: true only the first time, so however it ends (Submit, Cancel, an action, the
+	 * countdown) it reports once and ignores what follows, such as a double Enter or an Esc right after.
+	 */
+	#end(): boolean {
+		if (this.#done) return false;
 		this.#done = true;
-		this.#callbacks.onTimeout?.(this.data(), this.notes());
+		return true;
 	}
 
 	// ─── Notes ──────────────────────────────────────────────────────────────
