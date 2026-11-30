@@ -1,6 +1,6 @@
 import { scheduler } from "node:timers/promises";
 import * as AIError from "../error";
-import { isUsageLimitOutcome } from "../error/rate-limit";
+import { isModelScopedLimitText, isUsageLimitOutcome } from "../error/rate-limit";
 import type { ServiceTier } from "../types";
 import { extractProviderRetryHint } from "../utils/retry-after";
 import type { CredentialRankingContext, CredentialRankingStrategy } from "../usage";
@@ -12,6 +12,7 @@ import {
 	DEFAULT_BLOCK_MS,
 	credentialBlockScopesForRequest,
 	modelAccountPolicyBlockScope,
+	modelUsageLimitBlockScope,
 	OAUTH_ORG_POLICY_BLOCK_SCOPE,
 	providerTypeKey,
 	serviceTierBlockScope,
@@ -355,7 +356,13 @@ export class RateLimits implements LimitsApi {
 		const credentialType = sessionCredential.type;
 		const targetCredentialId = target.id;
 
-		const routing = this.#credentialBlockRouting(provider, credentialType, options?.modelId);
+		// A limit stated for the requested model alone blocks only that model; the
+		// account keeps serving its other models and must not read as depleted.
+		const modelLimitScope =
+			options?.errorMessage !== undefined && isModelScopedLimitText(options.errorMessage)
+				? modelUsageLimitBlockScope(options.modelId)
+				: undefined;
+		const routing = this.#credentialBlockRouting(provider, credentialType, options?.modelId, modelLimitScope);
 		const now = Date.now();
 		const requestedBlockedUntilMs = now + (options?.retryAfterMs ?? DEFAULT_BLOCK_MS);
 		let blockedUntil = requestedBlockedUntilMs;
@@ -370,7 +377,9 @@ export class RateLimits implements LimitsApi {
 		// independently of whether the report extends the hint so a shorter
 		// authoritative window still counts as provider timing.
 		let reportResetAtMs: number | undefined;
-		if (target && routing.strategy) {
+		// The account's usage report cannot extend a model-only limit: its windows
+		// measure the whole account, which this refusal says still has quota.
+		if (target && routing.strategy && modelLimitScope === undefined) {
 			const report = await raceSignal(
 				this.#deps.usage.report(provider, target.credential, options),
 				options?.signal,
@@ -557,6 +566,7 @@ export class RateLimits implements LimitsApi {
 			const mark = await this.markReached(provider, sessionId, {
 				retryAfterMs,
 				providerTimed: retryAfterMs !== undefined,
+				errorMessage: message,
 				baseUrl: options?.baseUrl,
 				modelId: options?.modelId,
 				apiKey: options?.apiKey,

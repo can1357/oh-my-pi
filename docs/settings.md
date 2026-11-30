@@ -1213,7 +1213,7 @@ spotlight:
 | `spotlight.experiment.holdout`   | number  | `0.05`                                    | Share (0–1) of would-be cuts held out at random (see below). `PI_SPOTLIGHT_HOLDOUT` overrides it. |
 | `spotlight.experiment.scoreFree` | number  | `0.15`                                    | Share (0–1) of the results not held out that are shaped without Spotlight (see below). `PI_SPOTLIGHT_SCORE_FREE` overrides it. |
 | `spotlight.experiment.tools`     | array   | `["*"]`                                   | Tools whose results the experiment shapes and journals, by name; `*` is every tool. A tool left out returns its plain result and writes no journal entry. `PI_SPOTLIGHT_TOOLS` (comma-separated names) overrides it. |
-| `spotlight.url`                  | string  | `https://cloud.stencil.so/v1/spotlight`   | Ranking endpoint. `STENCIL_SPOTLIGHT_URL` overrides it.                                                 |
+| `spotlight.url`                  | string  | `https://cloud.stencil.so/v1/spotlight`   | Ranking endpoint. `STENCIL_SPOTLIGHT_URL` overrides it. An auth gateway's `/v1/spotlight` works too, with the gateway token as `STENCIL_API_KEY`. |
 | `spotlight.model`                | string  | `whiskers-latest`                         | Spotlight model.                                                                                        |
 | `spotlight.thinking`             | enum    | `med`                                     | `low`, `med`, `high`, or `max`: higher levels cost more.                                                |
 | `spotlight.timeoutMs`            | number  | `5000`                                    | Budget of one ranking inside a tool call; past it shaping falls back to rules that need no ranking.     |

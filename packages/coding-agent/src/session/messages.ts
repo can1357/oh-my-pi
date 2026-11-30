@@ -462,6 +462,9 @@ function normalizeSessionMessageForProviderReplay(message: AgentMessage): unknow
 /** Custom message type for hidden interrupted-thinking continuity context. */
 export const INTERRUPTED_THINKING_MESSAGE_TYPE = "interrupted-thinking";
 
+/** Custom message type naming the subagents a restored turn must not spawn again (`omp --restore`). */
+export const RESTORED_SUBAGENTS_MESSAGE_TYPE = "restored-subagents";
+
 /** Custom message type for the transient checkpoint-active reminder. */
 export const CHECKPOINT_ACTIVE_REMINDER_TYPE = "checkpoint-active-reminder";
 

@@ -70,6 +70,11 @@ describe("InputTokenizer reassembly", () => {
 			],
 		],
 		["keeps an X10 mouse report's trailing text separate", ["\x1b[M abc", ["\x1b[M ab", "c"]]],
+		["ends an rxvt Shift key at `$`, leaving the next key apart", ["\x1b[2$a", ["\x1b[2$", "a"]]],
+		[
+			"delivers an rxvt Shift key without waiting for a DECRPM final",
+			["\x1b[3$", ["\x1b[3$"], "y", ["\x1b[3$", "y"]],
+		],
 	]);
 
 	it("decodes UTF-8 split inside a code point across byte reads", () => {
