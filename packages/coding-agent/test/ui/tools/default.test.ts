@@ -5,7 +5,7 @@ import { getKeybindings, KeybindingsManager, setKeybindings } from "../../../src
 import { defaultPresenter } from "../../../src/ui/tools/default";
 import type { ToolResult } from "../../../src/ui/tools/contract";
 import { ToolCall } from "../../../src/ui/transcript/tool-block";
-import { plainToolRows, type ToolCaseInputs, type ToolScreen, toolScreenSuite } from "./screens";
+import { plainToolRows, type ToolCaseInputs, toolScreenSuite } from "./screens";
 
 /** The corpus drove the generic card with `{ label, args }` and a `{ skipped }` result flag. */
 interface DefaultInput {
@@ -13,7 +13,7 @@ interface DefaultInput {
 	readonly args: unknown;
 }
 
-export const defaultScreen: ToolScreen = {
+toolScreenSuite({
 	dir: "tools/default",
 	name: "mystery_tool",
 	presenter: defaultPresenter,
@@ -24,9 +24,7 @@ export const defaultScreen: ToolScreen = {
 			label: (inputs.args as DefaultInput).label,
 		}),
 	},
-};
-
-toolScreenSuite(defaultScreen);
+});
 
 const originalBindings = getKeybindings();
 afterEach(() => setKeybindings(originalBindings));

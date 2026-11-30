@@ -10,19 +10,16 @@ import type { TspPickerProps } from "@oh-my-pi/pi-wire";
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import type { Block, Hit, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import {
-	boxBottom,
-	boxRow,
-	boxTop,
+	boxedSheet,
 	definePickerLook,
 	PICKER_HOVER,
 	type PickerTerm,
 	pickerEntries,
-	pickerState,
 	pointer,
 	scrollbar,
 	scrollWindow,
-	sheetHit,
 } from "@oh-my-pi/pi-tui/term/painters/picker";
+import { nodeState } from "@oh-my-pi/pi-tui/term/widgets";
 import { spinnerFrame } from "@oh-my-pi/pi-tui/term/painters/spinner";
 import { padTo, truncate } from "@oh-my-pi/pi-tui/text/width";
 
@@ -63,7 +60,7 @@ function paintOAuth(node: UiNode, cx: PaintContext): Block {
 	const hits: Hit[] = [];
 	const entries = pickerEntries(props).filter(entry => entry.kind === "item");
 	const unavailable = new Set(term.unavailable);
-	const hover = pickerState<string | null>(node, PICKER_HOVER, () => null)();
+	const hover = nodeState<string | null>(node, PICKER_HOVER, () => null)();
 	const selectedIndex = entries.findIndex(entry => entry.kind === "item" && entry.item.id === props.selected);
 	const { start, end } = scrollWindow(entries.length, selectedIndex, term.maxRows);
 	const overflow = entries.length > end - start;
@@ -109,12 +106,7 @@ function paintOAuth(node: UiNode, cx: PaintContext): Block {
 	}
 	if (term.empty) body.push(truncate(theme.style("muted", term.empty), inner, theme.symbols.ellipsis));
 	if (term.status) body.push("", truncate(theme.style("warning", term.status), inner, theme.symbols.ellipsis));
-	const rows = [
-		boxTop(theme, width, term.title),
-		...body.map(row => boxRow(theme, width, row)),
-		boxBottom(theme, width),
-	];
-	return { rows, hits: [sheetHit(node, width, rows.length), ...hits] };
+	return boxedSheet(node, theme, width, term.title, body, hits);
 }
 
 definePickerLook("omp.oauth", paintOAuth);

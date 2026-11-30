@@ -1,166 +1,92 @@
-/**
- * Wipe-and-rebuild reconcile: each `memory_embeddings` row is stamped with the
- * model that produced it. When the configured embedding model changes the vector
- * dimension changes too, so on store open `reconcileEmbeddingModel` (wired into
- * the `Mnemopi` constructor) probes the new model, then embeds the whole corpus with it.
- * Only when every batch returns does it swap the stale vectors for the new ones in one
- * transaction. A provider that fails any request leaves the stale vectors in place.
- * A matching model is a no-op.
- */
-
 import { Database } from "bun:sqlite";
 import { describe, expect, it, spyOn } from "bun:test";
-
 import { initBeam } from "@oh-my-pi/pi-mnemopi/core/beam";
 import { Mnemopi } from "@oh-my-pi/pi-mnemopi/core/memory";
 import { logger } from "@oh-my-pi/pi-utils";
+import { environment, owned } from "./helpers/Umnemopi1";
 
 const OLD_MODEL = "BAAI/bge-small-en-v1.5";
 const NEW_MODEL = "intfloat/multilingual-e5-large";
+const BINARY_VECTOR = new Uint8Array([1, 2, 3, 4]);
+const MEMORIES = ["ep-1", "wm-1"];
+const vectors = (model: string) => MEMORIES.map(memory_id => ({ memory_id, model }));
 
-// Deterministic fastembed-shaped provider so the background rebuild actually
-// writes rows (and stamps them with the active model) under the test runtime.
-function fakeEmbed() {
-	return async function* embed(texts: readonly string[]) {
-		yield texts.map(() => [0.1, 0.2, 0.3, 0.4]);
-	};
+function seedWorking(db: Database, id: string, content: string): void {
+	db.run(
+		"INSERT INTO working_memory (id, content, source, timestamp, session_id) VALUES (?, ?, 'test', ?, 'default')",
+		[id, content, new Date().toISOString()],
+	);
 }
 
-function seedDb(model: string): { db: Database; ids: string[] } {
+function seedVector(db: Database, id: string | null, model: string): void {
+	db.run("INSERT INTO memory_embeddings (memory_id, embedding_json, model) VALUES (?, '[1,0,0,0]', ?)", [id, model]);
+}
+
+function seedDb(model?: string): Database {
 	const db = new Database(":memory:");
 	initBeam(db);
-	const ts = new Date().toISOString();
-	db.prepare(
-		"INSERT INTO working_memory (id, content, source, timestamp, session_id) VALUES (?, ?, 'test', ?, 'default')",
-	).run("wm-1", "alpha working memory", ts);
-	db.prepare(
-		"INSERT INTO episodic_memory (id, content, source, timestamp, session_id, binary_vector) VALUES (?, ?, 'test', ?, 'default', ?)",
-	).run("ep-1", "beta episodic memory", ts, new Uint8Array([1, 2, 3, 4]));
-	for (const id of ["wm-1", "ep-1"]) {
-		db.prepare("INSERT INTO memory_embeddings (memory_id, embedding_json, model) VALUES (?, ?, ?)").run(
-			id,
-			JSON.stringify([1, 0, 0, 0]),
-			model,
-		);
-	}
-	return { db, ids: ["wm-1", "ep-1"] };
-}
-
-function countEmbeddings(memory: Mnemopi): number {
-	return (memory.conn.query("SELECT COUNT(*) AS n FROM memory_embeddings").get() as { n: number }).n;
-}
-
-// A working_memory row as SQLite's `.recover` rebuilt one from a damaged file: a page of an
-// fts5 index's data table read back as a working_memory record. It keeps that page's rowid
-// ((10 << 37) + 1, segment 10 page 1), its NULL `id` (the data table's INTEGER PRIMARY KEY is
-// stored as NULL) and the page itself as BLOB `content`; every other column is at its default.
-const UNREADABLE_ROWID = 10 * 2 ** 37 + 1;
-const UNREADABLE_PAGE = new Uint8Array([0x00, 0x00, 0x03, 0x51, 0x02, 0x30, 0x31, 0x06, 0x02, 0x42]);
-
-function insertUnreadableRow(db: Database): void {
-	db.prepare("INSERT INTO working_memory (rowid, content) VALUES (?, ?)").run(UNREADABLE_ROWID, UNREADABLE_PAGE);
-}
-
-/** Inserts a working_memory row with a text id and the page as BLOB content, and returns its rowid as decimal text. */
-function insertBlobContentRow(db: Database, id: string): string {
-	const insert = db.prepare("INSERT INTO working_memory (id, content) VALUES (?, ?)");
-	return String(insert.run(id, UNREADABLE_PAGE).lastInsertRowid);
-}
-
-// A skipped-row warning names the row by its rowid as decimal text: a rowid is a signed 64-bit
-// integer, and a JS number rounds one past 2^53.
-const SKIPPED_ROW_FIELDS = {
-	table: "working_memory",
-	rowid: String(UNREADABLE_ROWID),
-	id: null,
-	idType: "null",
-	contentType: "blob",
-};
-const REBUILT = [
-	{ memory_id: "ep-1", model: NEW_MODEL },
-	{ memory_id: "wm-1", model: NEW_MODEL },
-];
-
-/** Two live memories with no embedding at all, as an interrupted rebuild leaves them. */
-function seedUnembeddedDb(): Database {
-	const db = new Database(":memory:");
-	initBeam(db);
-	const ts = new Date().toISOString();
-	db.prepare(
-		"INSERT INTO working_memory (id, content, source, timestamp, session_id) VALUES (?, ?, 'test', ?, 'default')",
-	).run("wm-1", "alpha working memory", ts);
-	db.prepare(
-		"INSERT INTO episodic_memory (id, content, source, timestamp, session_id) VALUES (?, ?, 'test', ?, 'default')",
-	).run("ep-1", "beta episodic memory", ts);
+	seedWorking(db, "wm-1", "alpha working memory");
+	db.run(
+		"INSERT INTO episodic_memory (id, content, source, timestamp, session_id, binary_vector) VALUES ('ep-1', 'beta episodic memory', 'test', ?, 'default', ?)",
+		[new Date().toISOString(), model ? BINARY_VECTOR : null],
+	);
+	if (model) for (const id of MEMORIES) seedVector(db, id, model);
 	return db;
 }
 
-/**
- * Opens a store on `db` with the new model and waits for its rebuild. Returns the fields of each
- * warning that names a skipped row (it has a `rowid`) and of each warning that counts them (it has
- * `skipped`), matched by those fields rather than the wording; a throw from `new Mnemopi()`
- * propagates.
- */
-async function openAndRebuild(db: Database): Promise<{ rows: unknown[]; summaries: unknown[] }> {
-	const warn = spyOn(logger, "warn").mockImplementation(() => {});
-	let memory: Mnemopi | undefined;
-	try {
-		memory = new Mnemopi({ db, embeddings: { model: NEW_MODEL, provider: fakeEmbed() } });
-		await memory.flushExtractions();
-		const warned = warn.mock.calls.map(([, fields]) => fields ?? {});
-		return {
-			rows: warned.filter(fields => Object.hasOwn(fields, "rowid")),
-			summaries: warned.filter(fields => Object.hasOwn(fields, "skipped")),
-		};
-	} finally {
-		warn.mockRestore();
-		memory?.close();
-	}
+async function* embed(texts: readonly string[]): AsyncGenerator<number[][]> {
+	yield texts.map(() => [0.1, 0.2, 0.3, 0.4]);
 }
 
-function storedEmbeddings(db: Database): unknown[] {
+function open(db: Database, model = NEW_MODEL, provider = embed, reconcile = true) {
+	return owned(new Mnemopi({ db, embeddings: { model, provider }, reconcile }));
+}
+
+function storedEmbeddings(db: Database) {
 	return db.query("SELECT memory_id, model FROM memory_embeddings ORDER BY memory_id").all();
 }
 
-describe("reconcileEmbeddingModel on store open", () => {
-	it("wipes stale embeddings + binary vectors and re-embeds when the model changed", async () => {
-		const { db, ids } = seedDb(OLD_MODEL);
-		const memory = new Mnemopi({ db, embeddings: { model: NEW_MODEL, provider: fakeEmbed() } });
-		try {
-			// The constructor enqueues the migration: it probes the new provider, embeds the corpus,
-			// then swaps the stale vectors and clears the episodic binary vector.
-			expect(memory.beam.pendingExtractions.size).toBeGreaterThanOrEqual(1);
-			await memory.flushExtractions();
-			const ep = memory.conn.query("SELECT binary_vector AS v FROM episodic_memory WHERE id = 'ep-1'").get() as {
-				v: Uint8Array | null;
-			};
-			expect(ep.v).toBeNull();
+function binaryVector(db: Database): Uint8Array | null | undefined {
+	return db
+		.query<{ binary_vector: Uint8Array | null }, []>("SELECT binary_vector FROM episodic_memory WHERE id = 'ep-1'")
+		.get()?.binary_vector;
+}
 
-			// Every live memory is re-stamped with the new model.
-			await memory.flushExtractions();
-			const rows = memory.conn.query("SELECT memory_id, model FROM memory_embeddings ORDER BY memory_id").all() as {
-				memory_id: string;
-				model: string;
-			}[];
-			expect(rows.map(row => row.memory_id).sort()).toEqual([...ids].sort());
-			expect(rows.every(row => row.model === NEW_MODEL)).toBe(true);
-		} finally {
-			memory.close();
-			db.close();
-		}
+// `.recover` can reconstitute an FTS index page as NULL id and BLOB content.
+const PAGE_ROWID = 10n * 2n ** 37n + 1n;
+const PAGE = new Uint8Array([0x00, 0x00, 0x03, 0x51, 0x02, 0x30, 0x31, 0x06, 0x02, 0x42]);
+
+async function rebuildWithWarnings(db: Database) {
+	const warn = spyOn(logger, "warn").mockImplementation(() => {});
+	try {
+		using memory = open(db);
+		await memory.flushExtractions();
+		const warnings = warn.mock.calls.map(([, fields]) => fields ?? {});
+		return {
+			rows: warnings.filter(fields => Object.hasOwn(fields, "rowid")),
+			summaries: warnings.filter(fields => Object.hasOwn(fields, "skipped")),
+		};
+	} finally {
+		warn.mockRestore();
+	}
+}
+
+describe("reconcileEmbeddingModel on store open", () => {
+	it.each([
+		["model change", OLD_MODEL],
+		["interrupted rebuild", undefined],
+	] as const)("rebuilds vectors after %s", async (_label, model) => {
+		using db = seedDb(model);
+		using memory = open(db);
+		await memory.flushExtractions();
+		expect(storedEmbeddings(db)).toEqual(vectors(NEW_MODEL));
+		expect(binaryVector(db)).toBeNull();
 	});
 
 	it("preserves updated embeddings and skips deleted memories when a rebuild commits", async () => {
-		const { db } = seedDb(OLD_MODEL);
-		const ts = new Date().toISOString();
-		db.prepare(
-			"INSERT INTO working_memory (id, content, source, timestamp, session_id) VALUES (?, ?, 'test', ?, 'default')",
-		).run("wm-deleted", "delete during rebuild", ts);
-		db.prepare("INSERT INTO memory_embeddings (memory_id, embedding_json, model) VALUES (?, ?, ?)").run(
-			"wm-deleted",
-			JSON.stringify([1, 0, 0, 0]),
-			OLD_MODEL,
-		);
+		using db = seedDb(OLD_MODEL);
+		seedWorking(db, "wm-deleted", "delete during rebuild");
+		seedVector(db, "wm-deleted", OLD_MODEL);
 
 		const oldContent = "alpha working memory";
 		const updatedContent = "updated working memory";
@@ -178,7 +104,7 @@ describe("reconcileEmbeddingModel on store open", () => {
 				return [0, 0, 1, 0];
 			});
 		};
-		const memory = new Mnemopi({ db, embeddings: { model: NEW_MODEL, provider } });
+		using memory = open(db, NEW_MODEL, provider);
 		try {
 			await rebuildStarted.promise;
 			const pendingBeforeUpdate = new Set(memory.beam.pendingExtractions);
@@ -204,290 +130,84 @@ describe("reconcileEmbeddingModel on store open", () => {
 		} finally {
 			releaseRebuild.resolve();
 			await memory.flushExtractions();
-			memory.close();
-			db.close();
 		}
 	});
 
-	it("keeps stale embeddings when the new provider does not answer", async () => {
-		const { db } = seedDb(OLD_MODEL);
-		const down = async function* (_texts: readonly string[]): AsyncGenerator<number[][]> {
+	it("keeps stale embeddings and the binary vector when the new provider fails", async () => {
+		using db = seedDb(OLD_MODEL);
+		const down = async function* (): AsyncGenerator<number[][]> {
 			yield* [];
 			throw new Error("provider down");
 		};
-		const memory = new Mnemopi({ db, embeddings: { model: NEW_MODEL, provider: down } });
-		try {
-			await memory.flushExtractions();
-			const rows = memory.conn.query("SELECT model FROM memory_embeddings").all() as { model: string }[];
-			expect(rows).toHaveLength(2);
-			expect(rows.every(row => row.model === OLD_MODEL)).toBe(true);
-			const ep = memory.conn.query("SELECT binary_vector AS v FROM episodic_memory WHERE id = 'ep-1'").get() as {
-				v: Uint8Array | null;
-			};
-			expect(ep.v).not.toBeNull();
-		} finally {
-			memory.close();
-			db.close();
-		}
+		using memory = open(db, NEW_MODEL, down);
+		await memory.flushExtractions();
+		expect(storedEmbeddings(db)).toEqual(vectors(OLD_MODEL));
+		expect(binaryVector(db)).toEqual(BINARY_VECTOR);
 	});
 
-	it("leaves embeddings untouched when the stored model already matches", () => {
-		const { db } = seedDb(NEW_MODEL);
-		const memory = new Mnemopi({ db, embeddings: { model: NEW_MODEL, provider: fakeEmbed() } });
-		try {
-			// No mismatch -> no wipe, no rebuild enqueued.
-			expect(countEmbeddings(memory)).toBe(2);
-			expect(memory.beam.pendingExtractions.size).toBe(0);
-			// The no-op path must preserve the episodic binary vector too (regression
-			// guard against an unconditional clear that would silently drop vectors).
-			const ep = memory.conn.query("SELECT binary_vector AS v FROM episodic_memory WHERE id = 'ep-1'").get() as {
-				v: Uint8Array | null;
-			};
-			expect(ep.v).not.toBeNull();
-			expect(Array.from(ep.v as Uint8Array)).toEqual([1, 2, 3, 4]);
-		} finally {
-			memory.close();
-			db.close();
-		}
+	it.each([
+		["matching model", NEW_MODEL, NEW_MODEL, true, undefined],
+		["disabled provider", OLD_MODEL, NEW_MODEL, true, "1"],
+		["empty model", OLD_MODEL, "", true, undefined],
+		["non-reconciling open", OLD_MODEL, NEW_MODEL, false, undefined],
+	] as const)("preserves embeddings on a %s", async (_label, stored, active, reconcile, disabled) => {
+		using _settings = environment({ MNEMOPI_NO_EMBEDDINGS: disabled });
+		using db = seedDb(stored);
+		using memory = open(db, active, embed, reconcile);
+		await memory.flushExtractions();
+		expect(storedEmbeddings(db)).toEqual(vectors(stored));
+		expect(binaryVector(db)).toEqual(BINARY_VECTOR);
+		expect(db.query("SELECT DISTINCT embedding_json FROM memory_embeddings").all()).toEqual([
+			{ embedding_json: "[1,0,0,0]" },
+		]);
 	});
 
-	it("does not wipe when embeddings are disabled via the MNEMOPI_NO_EMBEDDINGS env", () => {
-		const { db } = seedDb(OLD_MODEL);
-		const previous = process.env.MNEMOPI_NO_EMBEDDINGS;
-		process.env.MNEMOPI_NO_EMBEDDINGS = "1";
-		let memory: Mnemopi | undefined;
-		try {
-			// The model differs, but with embeddings disabled the rebuild would
-			// produce nothing — so the stale-but-present vectors must survive.
-			memory = new Mnemopi({ db, embeddings: { model: NEW_MODEL, provider: fakeEmbed() } });
-			expect(countEmbeddings(memory)).toBe(2);
-			expect(memory.beam.pendingExtractions.size).toBe(0);
-			const ep = memory.conn.query("SELECT binary_vector AS v FROM episodic_memory WHERE id = 'ep-1'").get() as {
-				v: Uint8Array | null;
-			};
-			expect(ep.v).not.toBeNull();
-		} finally {
-			if (previous === undefined) {
-				delete process.env.MNEMOPI_NO_EMBEDDINGS;
-			} else {
-				process.env.MNEMOPI_NO_EMBEDDINGS = previous;
-			}
-			memory?.close();
-			db.close();
-		}
+	it.each([
+		["interrupted rebuild past a recovered FTS page", undefined, PAGE_ROWID, null, PAGE],
+		["model change past a recovered FTS page", OLD_MODEL, PAGE_ROWID, null, PAGE],
+		["interrupted rebuild with an exact large rowid", undefined, 9007199254740993n, null, PAGE],
+		["model change with an exact large rowid", OLD_MODEL, 9007199254740993n, null, PAGE],
+		["active vector alongside a NULL id", NEW_MODEL, PAGE_ROWID, null, PAGE],
+		["text id without text content", undefined, PAGE_ROWID, "wm-blob", PAGE],
+		["text content without text id", undefined, PAGE_ROWID, null, "gamma working memory"],
+	] as const)("continues %s", async (_label, model, rowid, id, content) => {
+		using db = seedDb(model);
+		// Leave another memory without a vector in the active-model case.
+		if (model === NEW_MODEL) db.run("DELETE FROM memory_embeddings WHERE memory_id = 'ep-1'");
+		db.run("INSERT INTO working_memory (rowid, id, content) VALUES (?, ?, ?)", [rowid, id, content]);
+		const logged = await rebuildWithWarnings(db);
+		expect(storedEmbeddings(db)).toEqual(vectors(NEW_MODEL));
+		expect(logged).toEqual({
+			rows: [
+				{
+					table: "working_memory",
+					rowid: String(rowid),
+					id,
+					idType: id === null ? "null" : "text",
+					contentType: typeof content === "string" ? "text" : "blob",
+				},
+			],
+			summaries: [],
+		});
 	});
 
-	it("does not wipe when the active embedding model is empty", () => {
-		const { db } = seedDb(OLD_MODEL);
-		let memory: Mnemopi | undefined;
-		try {
-			// An explicit empty model resolves to no embedder; wiping would be
-			// unrecoverable, so the reconcile must skip.
-			memory = new Mnemopi({ db, embeddings: { model: "", provider: fakeEmbed() } });
-			expect(countEmbeddings(memory)).toBe(2);
-			expect(memory.beam.pendingExtractions.size).toBe(0);
-		} finally {
-			memory?.close();
-			db.close();
-		}
+	it("rebuilds missing vectors despite an active vector with NULL memory_id", async () => {
+		using db = seedDb();
+		seedVector(db, null, NEW_MODEL);
+		await rebuildWithWarnings(db);
+		expect(storedEmbeddings(db)).toEqual([{ memory_id: null, model: NEW_MODEL }, ...vectors(NEW_MODEL)]);
 	});
 
-	it("does not reconcile a read-only open (reconcile: false), even on a model change", () => {
-		const { db } = seedDb(OLD_MODEL);
-		let memory: Mnemopi | undefined;
-		try {
-			// A stats/read-only open is short-lived and would exit before its async
-			// rebuild completed, so it must not perform the destructive wipe.
-			memory = new Mnemopi({ db, embeddings: { model: NEW_MODEL, provider: fakeEmbed() }, reconcile: false });
-			expect(countEmbeddings(memory)).toBe(2);
-			expect(memory.beam.pendingExtractions.size).toBe(0);
-			const ep = memory.conn.query("SELECT binary_vector AS v FROM episodic_memory WHERE id = 'ep-1'").get() as {
-				v: Uint8Array | null;
-			};
-			expect(ep.v).not.toBeNull();
-		} finally {
-			memory?.close();
-			db.close();
-		}
-	});
-
-	it("recovers an interrupted rebuild: re-enqueues live memories missing an active-model embedding", async () => {
-		// Simulate a wipe that completed but whose async rebuild never finished (a process exit
-		// or transient embed failure): live memories remain but `memory_embeddings` is empty. A
-		// prior bug treated the empty table as "reconciled" and stranded them FTS-only forever.
-		const db = new Database(":memory:");
-		initBeam(db);
-		const ts = new Date().toISOString();
-		db.prepare(
-			"INSERT INTO working_memory (id, content, source, timestamp, session_id) VALUES (?, ?, 'test', ?, 'default')",
-		).run("wm-1", "alpha working memory", ts);
-		db.prepare(
-			"INSERT INTO episodic_memory (id, content, source, timestamp, session_id) VALUES (?, ?, 'test', ?, 'default')",
-		).run("ep-1", "beta episodic memory", ts);
-
-		const memory = new Mnemopi({ db, embeddings: { model: NEW_MODEL, provider: fakeEmbed() } });
-		try {
-			// No stale rows to wipe, but the missing-embedding recovery enqueues the live rows.
-			expect(countEmbeddings(memory)).toBe(0);
-			expect(memory.beam.pendingExtractions.size).toBeGreaterThanOrEqual(1);
-
-			await memory.flushExtractions();
-			const rows = memory.conn.query("SELECT memory_id, model FROM memory_embeddings ORDER BY memory_id").all() as {
-				memory_id: string;
-				model: string;
-			}[];
-			expect(rows.map(row => row.memory_id).sort()).toEqual(["ep-1", "wm-1"]);
-			expect(rows.every(row => row.model === NEW_MODEL)).toBe(true);
-		} finally {
-			memory.close();
-			db.close();
-		}
-	});
-
-	it("opens the store and resumes the rebuild past a row with no text id or no text", async () => {
-		// The interrupted-rebuild branch runs inside the constructor. A BLOB row there used to
-		// throw out of `new Mnemopi()`, so the coding agent left the memory backend off.
-		const db = seedUnembeddedDb();
-		try {
-			insertUnreadableRow(db);
-			const logged = await openAndRebuild(db);
-			expect(storedEmbeddings(db)).toEqual(REBUILT);
-			expect(logged.rows).toEqual([SKIPPED_ROW_FIELDS]);
-			expect(logged.summaries).toEqual([]);
-		} finally {
-			db.close();
-		}
-	});
-
-	it("finishes a model-change rebuild past a row with no text id or no text", async () => {
-		// The model-change branch rebuilds in the background. A BLOB row there aborted the whole
-		// rebuild, so every open kept the stale vectors and tried again.
-		const { db } = seedDb(OLD_MODEL);
-		try {
-			insertUnreadableRow(db);
-			const logged = await openAndRebuild(db);
-			expect(storedEmbeddings(db)).toEqual(REBUILT);
-			expect(logged.rows).toEqual([SKIPPED_ROW_FIELDS]);
-			expect(logged.summaries).toEqual([]);
-		} finally {
-			db.close();
-		}
-	});
-
-	it("resumes past a row with a NULL id after other memories have active-model vectors", async () => {
-		// `NULL NOT IN (subquery)` is NULL, not true, once the subquery returns a row: a NOT IN
-		// anti-join dropped the NULL-id row unreported as soon as any memory had an active-model vector.
-		const db = seedUnembeddedDb();
-		try {
-			db.prepare("INSERT INTO memory_embeddings (memory_id, embedding_json, model) VALUES (?, ?, ?)").run(
-				"wm-1",
-				JSON.stringify([1, 0, 0, 0]),
-				NEW_MODEL,
-			);
-			insertUnreadableRow(db);
-			const logged = await openAndRebuild(db);
-			expect(storedEmbeddings(db)).toEqual(REBUILT);
-			expect(logged.rows).toEqual([SKIPPED_ROW_FIELDS]);
-		} finally {
-			db.close();
-		}
-	});
-
-	it("resumes every memory missing a vector when an active-model vector has a NULL memory_id", async () => {
-		// `memory_embeddings.memory_id` admits NULL too, and `x NOT IN (..., NULL)` is never true:
-		// one such vector made a NOT IN anti-join resume no memory at all.
-		const db = seedUnembeddedDb();
-		try {
-			db.prepare("INSERT INTO memory_embeddings (memory_id, embedding_json, model) VALUES (NULL, ?, ?)").run(
-				JSON.stringify([1, 0, 0, 0]),
-				NEW_MODEL,
-			);
-			await openAndRebuild(db);
-			expect(storedEmbeddings(db)).toEqual([{ memory_id: null, model: NEW_MODEL }, ...REBUILT]);
-		} finally {
-			db.close();
-		}
-	});
-
-	it("names a skipped row by its exact rowid past 2^53, in both rebuild branches", async () => {
-		// For a row with a NULL id the rowid is the only locator, and a JS number reads 2^53 + 1 as 2^53.
-		const rowid = "9007199254740993";
-		for (const seed of [seedUnembeddedDb, () => seedDb(OLD_MODEL).db]) {
-			const db = seed();
-			try {
-				db.run(`INSERT INTO working_memory (rowid, content) VALUES (${rowid}, ?)`, [UNREADABLE_PAGE]);
-				const logged = await openAndRebuild(db);
-				expect(storedEmbeddings(db)).toEqual(REBUILT);
-				expect(logged.rows).toEqual([{ ...SKIPPED_ROW_FIELDS, rowid }]);
-			} finally {
-				db.close();
-			}
-		}
-	});
-
-	it("skips a row with a text id and BLOB content: a text id alone does not make a row embeddable", async () => {
-		// The content half of the guard stops the crash: BLOB content reached `item.content.trim()`
-		// and threw out of `new Mnemopi()`, whatever the row's id.
-		const db = seedUnembeddedDb();
-		try {
-			const rowid = insertBlobContentRow(db, "wm-blob");
-			const logged = await openAndRebuild(db);
-			expect(storedEmbeddings(db)).toEqual(REBUILT);
-			expect(logged.rows).toEqual([
-				{ table: "working_memory", rowid, id: "wm-blob", idType: "text", contentType: "blob" },
-			]);
-			expect(logged.summaries).toEqual([]);
-		} finally {
-			db.close();
-		}
-	});
-
-	it("skips a row with a NULL id and text content: text alone does not make a row embeddable", async () => {
-		// No string id can address this row, so the rebuild does not embed it either.
-		const db = seedUnembeddedDb();
-		try {
-			db.prepare("INSERT INTO working_memory (rowid, content) VALUES (?, ?)").run(
-				UNREADABLE_ROWID,
-				"gamma working memory",
-			);
-			const logged = await openAndRebuild(db);
-			expect(storedEmbeddings(db)).toEqual(REBUILT);
-			expect(logged.rows).toEqual([
-				{ table: "working_memory", rowid: String(UNREADABLE_ROWID), id: null, idType: "null", contentType: "text" },
-			]);
-			expect(logged.summaries).toEqual([]);
-		} finally {
-			db.close();
-		}
-	});
-
-	it("names at most 10 skipped rows at each open and counts the rest in one line", async () => {
-		// A skipped row gets no vector, so each open skips it again. A badly damaged file must not
-		// write one warning per row at every open.
-		const db = seedUnembeddedDb();
-		try {
-			for (let i = 0; i < 10; i += 1) insertBlobContentRow(db, `wm-blob-${i}`);
-			const atCap = await openAndRebuild(db);
-			expect(storedEmbeddings(db)).toEqual(REBUILT);
-			expect(atCap.rows).toHaveLength(10);
-			expect(atCap.summaries).toEqual([]);
-
-			insertBlobContentRow(db, "wm-blob-10");
-			const oneOver = await openAndRebuild(db);
-			expect(storedEmbeddings(db)).toEqual(REBUILT);
-			expect(oneOver.rows).toHaveLength(10);
-			expect(oneOver.summaries).toEqual([{ skipped: 11, logged: 10 }]);
-
-			for (let i = 11; i < 25; i += 1) insertBlobContentRow(db, `wm-blob-${i}`);
-			const pastCap = await openAndRebuild(db);
-			expect(storedEmbeddings(db)).toEqual(REBUILT);
-			expect(pastCap.rows).toHaveLength(10);
-			for (const fields of pastCap.rows) {
-				expect(fields).toMatchObject({ table: "working_memory", idType: "text", contentType: "blob" });
-			}
-			expect(pastCap.summaries).toEqual([{ skipped: 25, logged: 10 }]);
-		} finally {
-			db.close();
+	it("names at most ten skipped rows on each open and summarizes any excess", async () => {
+		using db = seedDb();
+		using insert = db.prepare("INSERT INTO working_memory (id, content) VALUES (?, ?)");
+		let inserted = 0;
+		for (const count of [10, 11, 25]) {
+			while (inserted < count) insert.run(`wm-blob-${inserted++}`, PAGE);
+			const { rows, summaries } = await rebuildWithWarnings(db);
+			expect(storedEmbeddings(db)).toEqual(vectors(NEW_MODEL));
+			expect(rows).toHaveLength(10);
+			expect(summaries).toEqual(count === 10 ? [] : [{ skipped: count, logged: 10 }]);
 		}
 	});
 });

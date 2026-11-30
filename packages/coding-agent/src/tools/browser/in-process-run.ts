@@ -1,13 +1,10 @@
 /**
- * Runs `tab.run` code in-process for backends without a tab worker (cmux,
- * Tern): their tabs are thin RPC facades, so user code executes in a
- * `JsRuntime` of this process with the backend's `tab`/`page`/`browser`
- * facades in scope. Guest promise rejections are attributed to the run whose
- * guest file appears in their stack.
+ * Runs `tab.run` code in-process for backends without a tab worker (cmux, Tern): their tabs are thin RPC facades, so
+ * user code executes in a `JsRuntime` of this process with the backend's `tab`/`page`/`browser` facades in scope.
+ * Guest promise rejections are attributed to the run whose guest file appears in their stack.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
-import { logger, postmortem } from "@oh-my-pi/pi-utils";
-import { ToolError } from "../tool-errors";
+import { errorMessage, logger, postmortem } from "@oh-my-pi/pi-utils";
 import { JsRuntime, type RuntimeHooks } from "../../eval/js/shared/runtime";
 import { callSessionTool } from "../../eval/js/tool-bridge";
 import type { ToolSession } from "../index";
@@ -21,14 +18,13 @@ import {
 	waitForRun,
 	withBrowserPromiseCombinatorTracking,
 } from "../run-scope";
-import { ToolAbortError, throwIfAborted } from "../tool-errors";
+import { ToolAbortError, ToolError, throwIfAborted } from "../tool-errors";
 import { cloneSafe, RunOutput } from "./run-output";
 import { materializeTabCallArgs, type ParsedTabCall, parseTabCall, type TabCallStep } from "./tab-call";
 import type { RunResultOk, ScreenshotResult, SessionSnapshot } from "./tab-protocol";
 
 /** What a tab facade may use while one run is active. */
 export interface InProcessRunContext {
-	/** The session the run belongs to. */
 	session: SessionSnapshot;
 	/** Displays the run produces. */
 	output: RunOutput;
@@ -46,9 +42,8 @@ export interface InProcessRunContext {
 export interface InProcessRunTab {
 	/** Guest file-name prefix naming the backend in stacks (`cmux-run`, `tern-run`). */
 	readonly runLabel: string;
-	/** The `page` facade in scope. */
+	/** The `page` and `browser` facades in scope. */
 	readonly page: object;
-	/** The `browser` facade in scope. */
 	readonly browser: object;
 	/** Fatal renderer failure requiring close/reopen, when the backend tracks one. */
 	readonly rendererFailure?: Error;
@@ -62,13 +57,10 @@ export interface InProcessRunTab {
 	discardRuntime(): void;
 }
 
-/** Inputs of {@link callInProcessTab}. */
+/** Inputs of {@link callInProcessTab}: an allowlisted tab helper or handle call chain (`action: "call"`). */
 export interface CallInProcessOptions {
-	/** Allowlisted tab helper or handle call chain (`action: "call"`). */
 	chain: readonly TabCallStep[];
-	/** The call's budget. */
 	timeoutMs: number;
-	/** Cancels the call. */
 	signal?: AbortSignal;
 	/** Session facts for the facades. */
 	snapshot: SessionSnapshot;
@@ -78,9 +70,7 @@ export interface CallInProcessOptions {
 export interface RunInProcessOptions {
 	/** The run's JavaScript body. */
 	code: string;
-	/** The run's budget. */
 	timeoutMs: number;
-	/** Cancels the run. */
 	signal?: AbortSignal;
 	/** The calling tool session (host tool calls). */
 	session: ToolSession;
@@ -99,39 +89,32 @@ const RECENT_RUN_FILES_MAX = 256;
 const activeRuns = new Map<string, ActiveRun>();
 const recentRunFiles = new Set<string>();
 
+/** The name appearing last in `stack` (the innermost guest frame), if any. */
+function lastInStack(stack: string, names: Iterable<string>): string | undefined {
+	let found: string | undefined;
+	let foundIndex = -1;
+	for (const name of names) {
+		const index = stack.lastIndexOf(name);
+		if (index > foundIndex) {
+			foundIndex = index;
+			found = name;
+		}
+	}
+	return found;
+}
+
 function consumeRunRejection(reason: unknown): boolean {
-	// In-process runs execute guest JS in the shared main-process realm
-	// (TTS/STT/MCP and other subsystems live here too), so — like the eval
-	// inline fallback — only a guest-file stack frame can safely attribute a
-	// rejection. A stackless or non-run-stack reason is indistinguishable from a
-	// subsystem failure and keeps the default fatal path; worker isolation is
-	// the long-term fix.
+	// In-process runs execute guest JS in the shared main-process realm (TTS/STT/MCP and other subsystems live here
+	// too), so only a guest-file stack frame can safely attribute a rejection. A stackless or non-run-stack reason is
+	// indistinguishable from a subsystem failure and keeps the default fatal path.
 	const stack = reason instanceof Error && typeof reason.stack === "string" ? reason.stack : undefined;
 	if (!stack) return false;
-
-	let owner: ActiveRun | undefined;
-	let ownerIndex = -1;
-	for (const run of activeRuns.values()) {
-		const index = stack.lastIndexOf(run.filename);
-		if (index > ownerIndex) {
-			ownerIndex = index;
-			owner = run;
-		}
-	}
+	const owner = lastInStack(stack, activeRuns.keys());
 	if (owner) {
-		owner.floatingRejections.push(reason);
+		activeRuns.get(owner)!.floatingRejections.push(reason);
 		return true;
 	}
-
-	let recent: string | undefined;
-	let recentIndex = -1;
-	for (const filename of recentRunFiles) {
-		const index = stack.lastIndexOf(filename);
-		if (index > recentIndex) {
-			recentIndex = index;
-			recent = filename;
-		}
-	}
+	const recent = lastInStack(stack, recentRunFiles);
 	if (!recent) return false;
 	logger.warn("Unhandled rejection from a finished in-process browser run (missing await?)", {
 		filename: recent,
@@ -143,9 +126,7 @@ function consumeRunRejection(reason: unknown): boolean {
 function rememberRunFile(filename: string): void {
 	recentRunFiles.delete(filename);
 	recentRunFiles.add(filename);
-	if (recentRunFiles.size <= RECENT_RUN_FILES_MAX) return;
-	const oldest = recentRunFiles.values().next().value;
-	if (oldest !== undefined) recentRunFiles.delete(oldest);
+	if (recentRunFiles.size > RECENT_RUN_FILES_MAX) recentRunFiles.delete(recentRunFiles.values().next().value!);
 }
 
 postmortem.interceptUnhandledRejections(consumeRunRejection);
@@ -177,21 +158,15 @@ function queueRunTurn(): { ready: Promise<void>; release: () => void } {
 	return { ready: previous, release: () => turn.resolve() };
 }
 
-function formatQueueTimeoutMessage(
-	tabName: string | undefined,
-	timeoutMs: number,
-	holder: ActiveRunHolder | undefined,
-): string {
-	const base = `Browser code execution timed out after ${timeoutMs}ms`;
-	if (!holder) {
-		return `${base} before starting while waiting for another in-process tab.run() to finish`;
-	}
+function formatQueueTimeoutMessage(tabName: string | undefined, timeoutMs: number, holder?: ActiveRunHolder): string {
+	const base = `Browser code execution timed out after ${timeoutMs}ms before starting`;
+	if (!holder) return `${base} while waiting for another in-process tab.run() to finish`;
 	const target = tabName ? ` on tab ${JSON.stringify(tabName)}` : "";
 	const blockerTab = holder.tabName ? `tab ${JSON.stringify(holder.tabName)}` : "another tab";
 	const blockerAgent = holder.agentId ? `, agent ${JSON.stringify(holder.agentId)}` : "";
 	const elapsedSeconds = Math.max(0, Math.round((Date.now() - holder.startedAt) / 1000));
 	return (
-		`${base} before starting${target}: waited for an in-process tab.run() on ${blockerTab}` +
+		`${base}${target}: waited for an in-process tab.run() on ${blockerTab}` +
 		` (running ${elapsedSeconds}s${blockerAgent}) to finish. ` +
 		`Direct tab helper calls (tab.goto, tab.click, tab.evaluate, ...) do not wait on this queue.`
 	);
@@ -216,9 +191,8 @@ function createInProcessBudget(
 	// promise that never settles (see `raceWithTimeout` in the tab supervisor), which would hold the tab busy.
 	const timeoutAc = new AbortController();
 	const timeoutTimer = setTimeout(() => timeoutAc.abort(), timeoutMs);
-	const timeoutSignal = timeoutAc.signal;
 	const signal = AbortSignal.any(
-		outerSignal ? [timeoutSignal, outerSignal, runAc.signal] : [timeoutSignal, runAc.signal],
+		outerSignal ? [timeoutAc.signal, outerSignal, runAc.signal] : [timeoutAc.signal, runAc.signal],
 	);
 	const runEndedError = postmortem.markExpectedCleanupError(new ToolAbortError("Browser run ended"));
 	const { promise: cancelRejection, reject } = Promise.withResolvers<never>();
@@ -226,21 +200,13 @@ function createInProcessBudget(
 	// keep its armed rejection from surfacing as an unhandled rejection — the postmortem-fatal path this guards.
 	cancelRejection.catch(() => {});
 	const onAbort = (): void => {
-		if (timeoutSignal.aborted) {
-			reject(timeoutError());
-		} else {
-			reject(
-				signal.reason instanceof ToolAbortError
-					? signal.reason
-					: new ToolAbortError(undefined, { cause: signal.reason }),
-			);
-		}
+		if (timeoutAc.signal.aborted) reject(timeoutError());
+		else if (signal.reason instanceof ToolAbortError) reject(signal.reason);
+		else reject(new ToolAbortError(undefined, { cause: signal.reason }));
 	};
 	if (signal.aborted) onAbort();
 	else signal.addEventListener("abort", onAbort, { once: true });
-	const endRun = (): void => {
-		runAc.abort(runEndedError);
-	};
+	const endRun = (): void => runAc.abort(runEndedError);
 	return {
 		deadline,
 		signal,
@@ -254,34 +220,25 @@ function createInProcessBudget(
 	};
 }
 
-async function invokeMethod(target: object, method: string, args: unknown[], targetLabel: string): Promise<unknown> {
-	const fn = Reflect.get(target, method, target);
-	if (typeof fn !== "function") {
-		throw new TypeError(`${targetLabel}.${method} is not a function`);
-	}
+async function invokeMethod(
+	target: object,
+	step: TabCallStep,
+	targetLabel: string,
+	args = materializeTabCallArgs(step),
+): Promise<unknown> {
+	const fn = Reflect.get(target, step.method, target);
+	if (typeof fn !== "function") throw new TypeError(`${targetLabel}.${step.method} is not a function`);
 	return await Reflect.apply(fn, target, args);
 }
 
 async function executeTabCall(runTab: InProcessRunTab, parsed: ParsedTabCall, signal: AbortSignal): Promise<unknown> {
-	switch (parsed.kind) {
-		case "value":
-			return await invokeMethod(runTab, parsed.step.method, materializeTabCallArgs(parsed.step), "tab");
-		case "presence":
-			return (await invokeMethod(runTab, parsed.step.method, materializeTabCallArgs(parsed.step), "tab")) !== null;
-		case "handle": {
-			const handle = await invokeMethod(runTab, parsed.handle.method, materializeTabCallArgs(parsed.handle), "tab");
-			if (!handle || typeof handle !== "object") {
-				throw new TypeError(`tab.${parsed.handle.method}() did not return a handle`);
-			}
-			const boundHandle = bindRunFacade(handle, signal);
-			return await invokeMethod(
-				boundHandle,
-				parsed.step.method,
-				materializeTabCallArgs(parsed.step, !parsed.isFrame),
-				`tab.${parsed.handle.method}()`,
-			);
-		}
-	}
+	if (parsed.kind === "value") return await invokeMethod(runTab, parsed.step, "tab");
+	if (parsed.kind === "presence") return (await invokeMethod(runTab, parsed.step, "tab")) !== null;
+	const handle = await invokeMethod(runTab, parsed.handle, "tab");
+	const handleLabel = `tab.${parsed.handle.method}()`;
+	if (!handle || typeof handle !== "object") throw new TypeError(`${handleLabel} did not return a handle`);
+	const args = materializeTabCallArgs(parsed.step, !parsed.isFrame);
+	return await invokeMethod(bindRunFacade(handle, signal), parsed.step, handleLabel, args);
 }
 
 /**
@@ -302,24 +259,23 @@ export async function callInProcessTab(tab: InProcessRunTab, opts: CallInProcess
 		opts.signal,
 		() => new ToolError(`Browser code execution timed out after ${opts.timeoutMs}ms (stalled on ${stalled})`),
 	);
-	const output = new RunOutput();
-	const screenshots: ScreenshotResult[] = [];
+	const { signal, deadline } = budget;
 	const runContext: InProcessRunContext = {
 		session: opts.snapshot,
-		output,
-		screenshots,
-		signal: budget.signal,
+		output: new RunOutput(),
+		screenshots: [],
+		signal,
 		timeoutMs: opts.timeoutMs,
-		deadline: budget.deadline,
+		deadline,
 	};
 	tab.setRunContext(runContext);
 	try {
-		throwIfAborted(budget.signal);
-		const runTab = bindRunFacade(tab, budget.signal);
-		const executing = executeTabCall(runTab, parsed, budget.signal);
+		throwIfAborted(signal);
+		const executing = executeTabCall(bindRunFacade(tab, signal), parsed, signal);
 		// If `cancelRejection` wins (timeout or tab close), a later backend rejection must not escape unhandled.
 		executing.catch(() => undefined);
 		const returnValue = await Promise.race([executing, budget.cancelRejection]);
+		const { output, screenshots } = runContext;
 		return { displays: output.finish(), returnValue: cloneSafe(returnValue), screenshots };
 	} finally {
 		budget.dispose();
@@ -356,7 +312,7 @@ export async function runInProcessTab(tab: InProcessRunTab, opts: RunInProcessOp
 	let hasFloatingFailure = false;
 	const recordFloatingFailure = (reason: unknown): void => {
 		if (hasFloatingFailure || postmortem.isExpectedCleanupError(reason)) return;
-		const message = reason instanceof Error ? reason.message : String(reason);
+		const message = errorMessage(reason);
 		if (!runActive) {
 			logger.warn("Unhandled rejection after browser run ended", { runId, error: message });
 			return;
@@ -371,6 +327,8 @@ export async function runInProcessTab(tab: InProcessRunTab, opts: RunInProcessOp
 		recordFloatingFailure(reason);
 		return true;
 	});
+	const bind = <T extends object>(facade: T): T =>
+		bindRunFacade(facade, signal, rejectionOwner, recordFloatingFailure);
 
 	const turn = queueRunTurn();
 	let holder: ActiveRunHolder | undefined;
@@ -379,11 +337,7 @@ export async function runInProcessTab(tab: InProcessRunTab, opts: RunInProcessOp
 		// The wait for this run's turn counts against its budget; a cancel or timeout ends it.
 		await Promise.race([turn.ready, cancelRejection]);
 		started = true;
-		holder = {
-			tabName: opts.tabName,
-			agentId: opts.session.getAgentId?.() ?? undefined,
-			startedAt: Date.now(),
-		};
+		holder = { tabName: opts.tabName, agentId: opts.session.getAgentId?.() ?? undefined, startedAt: Date.now() };
 		prevHolder = activeRunHolder;
 		activeRunHolder = holder;
 		const remainingMs = Math.max(1, budget.deadline - Date.now());
@@ -398,15 +352,13 @@ export async function runInProcessTab(tab: InProcessRunTab, opts: RunInProcessOp
 		tab.setRunContext(runContext);
 
 		const runtime = tab.ensureRuntime(opts.snapshot);
-		// setCwd is non-exclusive; setRunScope/run still assert same-realm ownership.
-		// Keep both inside try so a concurrent in-process eval/browser run surfaces as
-		// a rejected promise the supervisor can report, never an unhandled rejection.
+		// setCwd is non-exclusive; setRunScope/run still assert same-realm ownership. Keep both inside try so a
+		// concurrent in-process eval/browser run surfaces as a rejected promise, never an unhandled rejection.
 		runtime.setCwd(opts.snapshot.cwd);
-		const runTab = bindRunFacade(tab, signal, rejectionOwner, recordFloatingFailure);
 		runtime.setRunScope({
-			page: bindRunFacade(tab.page, signal, rejectionOwner, recordFloatingFailure),
-			browser: bindRunFacade(tab.browser, signal, rejectionOwner, recordFloatingFailure),
-			tab: runTab,
+			page: bind(tab.page),
+			browser: bind(tab.browser),
+			tab: bind(tab),
 			assert: (cond: unknown, text?: string): void => {
 				if (!cond) throw new ToolError(text ?? "Assertion failed");
 			},
@@ -444,26 +396,20 @@ export async function runInProcessTab(tab: InProcessRunTab, opts: RunInProcessOp
 				return callSessionTool(name, args, { session: opts.session, signal });
 			},
 		};
-		// Like the inline worker fallback, in-process runs execute user JS here: awaited
-		// backend/tool calls observe this abort signal, but a synchronous infinite loop
-		// cannot be interrupted.
+		// Awaited backend/tool calls observe the abort signal, but a synchronous infinite loop cannot be interrupted.
 		let returnValue: unknown;
 		let runError: unknown;
 		let runFailed = false;
 		let runSettled = false;
+		const settled = (): void => {
+			runSettled = true;
+		};
 		try {
 			returnValue = await withBrowserPromiseCombinatorTracking(rejectionOwner, recordFloatingFailure, async () => {
 				const running = insideRun.run(true, () =>
 					runtime.run(opts.code, filename, hooks, { runId, cwd: opts.snapshot.cwd }),
 				);
-				running.then(
-					() => {
-						runSettled = true;
-					},
-					() => {
-						runSettled = true;
-					},
-				);
+				running.then(settled, settled);
 				return await Promise.race([running, cancelRejection, floatingFailure]);
 			});
 		} catch (error) {
@@ -483,9 +429,7 @@ export async function runInProcessTab(tab: InProcessRunTab, opts: RunInProcessOp
 			throw runError;
 		}
 		if (activeRun.floatingRejections.length > 0) {
-			const messages = activeRun.floatingRejections.map(reason =>
-				reason instanceof Error ? reason.message : String(reason),
-			);
+			const messages = activeRun.floatingRejections.map(errorMessage);
 			throw new ToolError(`Unhandled rejection (missing await?): ${messages.join("\n[unhandled rejection] ")}`, {
 				rejections: activeRun.floatingRejections,
 			});
