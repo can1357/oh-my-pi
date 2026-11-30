@@ -150,8 +150,9 @@ export async function copyGitObjects(isolationRoot, sourceRoot) {
 }
 
 /**
- * Variables that point a git process at a repository other than the one its cwd is in. Mirrors
- * `crates/vcs/src/git/cli.rs:197-203`.
+ * Variables that point a git process at a repository other than the one its cwd is in: the location
+ * subset of the list `apply_env` in `crates/vcs/src/git/cli.rs` strips. Its `GIT_*_PATHSPECS` entries
+ * are left out on purpose; they do not move a hook to another repository.
  */
 const GIT_LOCATION_ENV = [
 	"GIT_DIR",

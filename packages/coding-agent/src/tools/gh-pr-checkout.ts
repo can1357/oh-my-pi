@@ -335,8 +335,6 @@ export async function syncCheckoutBranch(
 /**
  * Reuse the checkout's existing worktree, or add one for `localBranch` at a free path near
  * `worktreePath` (cloned when settings allow). Returns its real path and the clone backend used.
- * `onCreated` runs right after a new worktree is added; when it is given the add ignores `signal`,
- * so an abort cannot leave a new worktree whose `onCreated` never ran.
  */
 export async function ensureCheckoutWorktree(
 	session: ToolSession,
@@ -346,14 +344,12 @@ export async function ensureCheckoutWorktree(
 	existingWorktrees: VcsWorktreeEntry[],
 	existingWorktree: VcsWorktreeEntry | undefined,
 	signal: AbortSignal | undefined,
-	onCreated?: (worktreePath: string) => Promise<void>,
 ): Promise<{ resolvedWorktreePath: string; clonedWith: IsoBackendKind | undefined }> {
 	if (existingWorktree) {
 		return { resolvedWorktreePath: await fs.realpath(existingWorktree.path), clonedWith: undefined };
 	}
 	const finalWorktreePath = await resolveAvailableWorktreePath(worktreePath, existingWorktrees);
 	await fs.mkdir(path.dirname(finalWorktreePath), { recursive: true });
-	signal?.throwIfAborted();
 	const result = await repository.worktreeAdd(
 		finalWorktreePath,
 		localBranch,
@@ -362,9 +358,8 @@ export async function ensureCheckoutWorktree(
 			clone: cfgWorktreeClone.get(session.settings),
 			backend: parseIsolationBackend(cfgIsolationBackend.get(session.settings)),
 		},
-		onCreated ? undefined : signal,
+		signal,
 	);
-	await onCreated?.(finalWorktreePath);
 	if (result.cloneError) {
 		logger.warn("worktree clone fell back to plain checkout", {
 			path: finalWorktreePath,
@@ -499,7 +494,7 @@ export interface PrCheckoutOutcome {
 const HOOK_MARKER = "omp-post-checkout-hook";
 
 /**
- * `running` from the moment the worktree exists until the hook settles; an abort before the hook
+ * `running` from just after the worktree is added until the hook settles; an abort before the hook
  * starts or an omp exit mid-hook leaves it. An abort mid-hook does not: the hook runs on and
  * settles the marker. Marker data that does not parse as one of these reads as `running`.
  */
@@ -523,6 +518,16 @@ async function setHookMarker(worktreePath: string, marker: HookMarker | undefine
 	}
 }
 
+/** After a failed or aborted add, marks the hook owed on a worktree git registered anyway. Never throws. */
+async function markHookOwedAfterFailedAdd(repository: VcsGitRepo, localBranch: string): Promise<void> {
+	const entries = await repository.worktrees().catch((error: unknown) => {
+		logger.warn("could not check for a worktree left by a failed add", { localBranch, error });
+		return [];
+	});
+	const entry = entries.find(item => item.branch === toLocalBranchRef(localBranch));
+	if (entry) await setHookMarker(entry.path, { state: "running" });
+}
+
 /** Warns when the hook of a reused worktree failed or never finished when the worktree was created. */
 async function earlierHookWarnings(worktreePath: string): Promise<string[]> {
 	let text: string;
@@ -532,6 +537,7 @@ async function earlierHookWarnings(worktreePath: string): Promise<string[]> {
 		if (isEnoent(error)) return [];
 		return [`post-checkout hook state could not be read: ${error instanceof Error ? error.message : String(error)}`];
 	}
+	const clear = `; delete ${hookMarkerPath(worktreePath)} once the hook has been run to stop this warning`;
 	let marker: unknown;
 	try {
 		marker = JSON.parse(text);
@@ -540,9 +546,9 @@ async function earlierHookWarnings(worktreePath: string): Promise<string[]> {
 	}
 	if (typeof marker === "object" && marker !== null && "state" in marker && marker.state === "failed") {
 		const reason = "reason" in marker && typeof marker.reason === "string" ? marker.reason : "unknown reason";
-		return [`post-checkout hook failed when this worktree was created: ${reason}`];
+		return [`post-checkout hook failed when this worktree was created: ${reason}${clear}`];
 	}
-	return ["post-checkout hook did not finish when this worktree was created (still running or interrupted)"];
+	return [`post-checkout hook did not finish when this worktree was created (still running or interrupted)${clear}`];
 }
 
 /**
@@ -645,7 +651,6 @@ export async function checkoutPullRequest(
 	// worktree's `post-checkout` hook runs after the lock is released (see
 	// `runHookWithMarker`), so a hook that writes git config can race omp's own
 	// config writes for another checkout.
-	const hook = { due: false };
 	const outcome = await withRepoLock(
 		repoRoot,
 		async () => {
@@ -698,13 +703,13 @@ export async function checkoutPullRequest(
 				existingWorktrees,
 				existingWorktree,
 				signal,
-				async createdPath => {
-					// From here on the hook is owed.
-					await setHookMarker(createdPath, { state: "running" });
-					hook.due = true;
-				},
-			);
-			// A reused worktree's earlier hook is only reported, never rerun.
+			).catch(async (error: unknown) => {
+				// An abort or failure can land after git registered the new worktree.
+				if (!existingWorktree) await markHookOwedAfterFailedAdd(repository, localBranch);
+				throw error;
+			});
+			// A new worktree owes its hook from here; a reused one's earlier hook is only reported.
+			if (!existingWorktree) await setHookMarker(resolvedWorktreePath, { state: "running" });
 			const hookWarnings = existingWorktree ? await earlierHookWarnings(resolvedWorktreePath) : [];
 
 			return {
@@ -721,7 +726,7 @@ export async function checkoutPullRequest(
 		},
 		signal,
 	);
-	if (hook.due) {
+	if (!outcome.reused) {
 		signal?.throwIfAborted();
 		outcome.warnings.push(
 			...(await runHookWithMarker(

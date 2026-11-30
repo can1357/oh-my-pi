@@ -1236,13 +1236,15 @@ process.stdout.write(JSON.stringify(await github.run(process.cwd(), ["--version"
 			expect(textOf(again)).not.toContain("Warning:");
 		}, 30_000);
 
-		it("leaves the unfinished marker when the call is aborted while the worktree is created", async () => {
+		it("leaves the unfinished marker when the call is aborted after git registered the worktree", async () => {
 			await installGitDirHook(`echo ran >> "${hookLog}"`);
 			const abort = new AbortController();
 			const original = VcsGitRepo.prototype.worktreeAdd;
-			vi.spyOn(VcsGitRepo.prototype, "worktreeAdd").mockImplementation(function (this: VcsGitRepo, ...args) {
+			vi.spyOn(VcsGitRepo.prototype, "worktreeAdd").mockImplementation(async function (this: VcsGitRepo, ...args) {
+				const added = await original.apply(this, args);
 				abort.abort();
-				return original.apply(this, args);
+				abort.signal.throwIfAborted();
+				return added;
 			});
 			await expect(checkout(310, undefined, abort.signal)).rejects.toMatchObject({ name: "AbortError" });
 			vi.restoreAllMocks();
