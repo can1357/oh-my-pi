@@ -1,15 +1,11 @@
-/**
- * `omp.viewer.frame`: a debug viewer's frame in the terminal. A rounded box
- * titled with the viewer's name: header rows, a rule, the body window (a
- * scrollbar in its last column while the body overflows), a rule, footer
- * rows. Header and footer rows are cut with an ellipsis at the inner width;
- * body rows one cell shorter when the scrollbar shows.
- */
-import type { UiNode } from "@oh-my-pi/pi-tui";
-import { defineRolePainter } from "@oh-my-pi/pi-tui/term/paint";
+/** `omp.viewer.frame`: a debug viewer's rounded box of header rows, a scrollable body window and footer rows. */
+import type { UiKind, UiNode } from "@oh-my-pi/pi-tui";
+import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
+import { type Block, defineRolePainter } from "@oh-my-pi/pi-tui/term/paint";
 import { boxBottom, boxRow, boxRule, boxTop, scrollbar } from "@oh-my-pi/pi-tui/term/painters/picker";
 import { padTo, truncate } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
+import { defineRoleWidget } from "@oh-my-pi/pi-tui/term/widgets";
 
 /** The terminal role of a viewer frame's `canvas`. */
 export const FRAME_ROLE = "omp.viewer.frame";
@@ -51,3 +47,21 @@ defineRolePainter("canvas", FRAME_ROLE, (node: UiNode, cx) => {
 	const frame = (node.props() as { term?: { frame?: { layout(width: number): ViewerFrameLayout } } }).term?.frame;
 	return { rows: frame ? paintViewerFrame(cx.theme, frame.layout(cx.width), cx.width) : [] };
 });
+
+/** A debug viewer model carried as `term.viewer`: its frame and pointer handling. */
+interface ViewerModel {
+	readonly frame: { layout(width: number): ViewerFrameLayout };
+	mouse(row: number, mouse: MouseEvent): boolean;
+}
+
+/** Draws `term.viewer`'s frame for `kind` nodes of `role`; pointer events anywhere on it go to the viewer. */
+export function defineViewerRole(kind: UiKind, role: string): void {
+	const viewerOf = (node: UiNode) => (node.props() as { term?: { viewer?: ViewerModel } }).term?.viewer;
+	defineRolePainter(kind, role, (node, cx): Block => {
+		const viewer = viewerOf(node);
+		if (!viewer) return { rows: [] };
+		const rows = paintViewerFrame(cx.theme, viewer.frame.layout(cx.width), cx.width);
+		return { rows, hits: [{ row: 0, col: 0, width: cx.width, height: rows.length, node }] };
+	});
+	defineRoleWidget(kind, role, { mouse: (node, mouse, at) => viewerOf(node)?.mouse(at.row, mouse) ?? false });
+}

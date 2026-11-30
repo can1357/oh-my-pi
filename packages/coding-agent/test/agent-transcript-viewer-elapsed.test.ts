@@ -1,9 +1,4 @@
-/**
- * The transcript viewer's stats row reads elapsed time from the agent's last
- * progress snapshot. The executor stops sending snapshots that would only
- * advance the clock, so a running agent's time must advance from the
- * snapshot's arrival, while a finished agent shows its final time.
- */
+// Executors stop sending clock-only snapshots, so a running agent's time advances from the last snapshot's arrival.
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { resetSettingsForTest, Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { agentTranscriptSource } from "@oh-my-pi/pi-coding-agent/modes/agent-hub-runtime";

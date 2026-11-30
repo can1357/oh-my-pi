@@ -3,10 +3,8 @@ import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { gzipSync } from "node:zlib";
 import { runGcCommand } from "@oh-my-pi/pi-coding-agent/cli/gc-cli";
-import {
-	mergeSessionRanking,
-	rankSessionSearchMatches,
-} from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/session-selector";
+import { mergeSessionRanking } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/session-selector";
+import { rankSessionSearchMatches } from "./helpers/session-selector";
 import { listSessions, type SessionInfo } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { getHistoryDbPath, getSessionsDir, TempDir } from "@oh-my-pi/pi-utils";
@@ -27,179 +25,175 @@ function makeSession(id: string, overrides: Partial<SessionInfo> = {}): SessionI
 }
 
 const ids = (sessions: SessionInfo[]): string[] => sessions.map(s => s.id);
+const updatedAt = "2026-06-27T00:00:00.000Z";
+const jsonl = (...entries: object[]): string => [...entries.map(entry => JSON.stringify(entry)), ""].join("\n");
 
 describe("slotted session headers", () => {
 	it("lists and ranks sessions whose mutable title slot is the first JSONL entry", async () => {
 		const storage = new MemorySessionStorage();
-		const sessionDir = "/sessions/project";
-		const file = `${sessionDir}/slotted.jsonl`;
 		storage.writeTextSync(
-			file,
-			[
-				JSON.stringify({ type: "title", v: 1, title: "Slot Title", updatedAt: "2026-06-27T00:00:00.000Z" }),
-				JSON.stringify({
-					type: "session",
-					id: "header-id",
-					cwd: "/repo",
-					title: "Stale Header Title",
-					timestamp: "2026-06-27T00:00:00.000Z",
-				}),
-				JSON.stringify({ type: "message", message: { role: "user", content: "first prompt" } }),
-				"",
-			].join("\n"),
+			"/sessions/project/slotted.jsonl",
+			jsonl(
+				{ type: "title", v: 1, title: "Slot Title", updatedAt },
+				{ type: "session", id: "header-id", cwd: "/repo", title: "Stale Header Title", timestamp: updatedAt },
+				{ type: "message", message: { role: "user", content: "first prompt" } },
+			),
 		);
-
-		const sessions = await listSessions(sessionDir, storage);
-
-		expect(sessions.map(session => ({ id: session.id, cwd: session.cwd, title: session.title }))).toEqual([
+		const sessions = await listSessions("/sessions/project", storage);
+		expect(sessions.map(({ id, cwd, title }) => ({ id, cwd, title }))).toEqual([
 			{ id: "header-id", cwd: "/repo", title: "Slot Title" },
 		]);
 		expect(ids(rankSessionSearchMatches(sessions, "slot"))).toEqual(["header-id"]);
 	});
 
 	it("cleans history rows for archived slotted sessions by reading the header after the title slot", async () => {
-		const tempDir = TempDir.createSync("@test-slotted-archive-");
-		try {
-			const root = tempDir.path();
-			const archiveDir = path.join(root, "archive", "sessions", "project");
-			const archived = path.join(archiveDir, "legacy-name.jsonl.gz");
-			await Bun.write(
-				archived,
-				gzipSync(
-					[
-						JSON.stringify({
-							type: "title",
-							v: 1,
-							title: "Archived Slot Title",
-							updatedAt: "2026-06-27T00:00:00.000Z",
-						}),
-						JSON.stringify({
-							type: "session",
-							version: 3,
-							id: "archive-header-id",
-							timestamp: "2026-06-27T00:00:00.000Z",
-							cwd: "/repo",
-						}),
-						"",
-					].join("\n"),
+		using tempDir = TempDir.createSync("@test-slotted-archive-");
+		const root = tempDir.path();
+		await Bun.write(
+			path.join(root, "archive", "sessions", "project", "legacy-name.jsonl.gz"),
+			gzipSync(
+				jsonl(
+					{ type: "title", v: 1, title: "Archived Slot Title", updatedAt },
+					{ type: "session", version: 3, id: "archive-header-id", timestamp: updatedAt, cwd: "/repo" },
 				),
-			);
-			const dbPath = getHistoryDbPath(root);
-			const db = new Database(dbPath);
-			db.run("CREATE TABLE history (id INTEGER PRIMARY KEY AUTOINCREMENT, prompt TEXT NOT NULL, session_id TEXT)");
-			db.run("INSERT INTO history (prompt, session_id) VALUES ('old prompt', 'archive-header-id')");
-			db.close();
+			),
+		);
+		const db = new Database(getHistoryDbPath(root));
+		db.run("CREATE TABLE history (id INTEGER PRIMARY KEY AUTOINCREMENT, prompt TEXT NOT NULL, session_id TEXT)");
+		db.run("INSERT INTO history (prompt, session_id) VALUES ('old prompt', 'archive-header-id')");
+		db.close();
 
-			const result = await runGcCommand({
-				flags: {
-					agentDir: root,
-					archive: true,
-					coldArchiveAfterDays: 30,
-					retainNewestGlobal: 0,
-					retainNewestPerCwd: 0,
-					apply: true,
-				},
-			});
+		const result = await runGcCommand({
+			flags: {
+				agentDir: root,
+				archive: true,
+				coldArchiveAfterDays: 30,
+				retainNewestGlobal: 0,
+				retainNewestPerCwd: 0,
+				apply: true,
+			},
+		});
 
-			const check = new Database(dbPath);
-			const rows = check.prepare("SELECT session_id FROM history").all() as Array<{ session_id: string }>;
-			check.close();
-			expect(result.archive?.historyRowsDeleted).toBe(1);
-			expect(rows).toEqual([]);
-			expect(await Bun.file(path.join(getSessionsDir(root), "project", "legacy-name.jsonl")).exists()).toBe(false);
-		} finally {
-			await tempDir.remove().catch(() => {});
-		}
+		expect(result.archive?.historyRowsDeleted).toBe(1);
+		const check = new Database(getHistoryDbPath(root));
+		expect(check.prepare("SELECT session_id FROM history").all()).toEqual([]);
+		check.close();
+		expect(await Bun.file(path.join(getSessionsDir(root), "project", "legacy-name.jsonl")).exists()).toBe(false);
+	});
+});
+
+// #16502: a session started with `/skill:<name>` previewed its second prompt or "(no messages)".
+describe("skill-started session previews", () => {
+	const skillPrompt = (attribution: string, args: string | undefined, content = "Internal skill instructions") => ({
+		type: "custom_message",
+		customType: "skill-prompt",
+		attribution,
+		content,
+		details: { name: "model-selection", args, path: "/skills/model-selection" },
+	});
+	const header = { type: "session", id: "skill", cwd: "/repo", timestamp: updatedAt };
+
+	it.each([
+		["a user-invoked skill", skillPrompt("user", "compare haiku"), "/skill:model-selection compare haiku"],
+		["not an agent-injected skill", skillPrompt("agent", "not user input"), "second prompt"],
+	])("previews %s, never its expanded body", async (_label, entry, expected) => {
+		const storage = new MemorySessionStorage();
+		storage.writeTextSync(
+			"/sessions/skill/skill.jsonl",
+			jsonl(
+				header,
+				entry,
+				{ type: "message", message: { role: "assistant", content: "Done" } },
+				{ type: "message", message: { role: "user", content: "second prompt" } },
+			),
+		);
+		const [session] = await listSessions("/sessions/skill", storage);
+		expect(session?.firstMessage).toBe(expected);
+		expect(session?.allMessagesText).not.toContain("Internal skill instructions");
+	});
+
+	it("previews a skill whose expanded body runs past the scanned prefix", async () => {
+		const storage = new MemorySessionStorage();
+		storage.writeTextSync(
+			"/sessions/long-skill/skill.jsonl",
+			jsonl(header, skillPrompt("user", undefined, "Expanded skill body ".repeat(400)), {
+				type: "message",
+				message: { role: "assistant", content: "Done" },
+			}),
+		);
+		const sessions = await listSessions("/sessions/long-skill", storage);
+		expect(sessions[0]?.firstMessage).toBe("/skill:model-selection");
+		expect(ids(rankSessionSearchMatches(sessions, "/skill:model-selection"))).toEqual(["skill"]);
 	});
 });
 
 describe("rankSessionSearchMatches", () => {
-	it("keeps literal query matches recency-first instead of overvaluing earlier word position", () => {
-		const oldPrefix = makeSession("old-prefix", {
-			title: "Resize Buffer Issue",
-			firstMessage: "why doesnt resize properly clean the scrollback buffer",
-			modified: new Date("2024-01-01T00:00:00Z"),
-		});
-		const oldControls = makeSession("old-controls", {
-			title: "Resize Controls",
-			firstMessage: "can you make width height resize always clean reset",
-			modified: new Date("2024-01-01T01:00:00Z"),
-		});
-		const recentWindow = makeSession("recent-window", {
-			title: "Window Resize Issues",
-			firstMessage: "when i resize the window rapidly i end up with this",
-			modified: new Date("2024-01-03T00:00:00Z"),
-		});
+	const day = (date: number, hour = 0): Date => new Date(Date.UTC(2024, 0, date, hour));
 
-		expect(ids(rankSessionSearchMatches([oldPrefix, oldControls, recentWindow], "resize"))).toEqual([
-			"recent-window",
-			"old-controls",
-			"old-prefix",
-		]);
-	});
-
-	it("keeps literal substring matches ahead of pure fuzzy matches", () => {
-		const fuzzyRecent = makeSession("fuzzy-recent", {
-			title: "Render Buffer",
-			modified: new Date("2024-01-03T00:00:00Z"),
-		});
-		const literalOld = makeSession("literal-old", {
-			title: "RB Notes",
-			modified: new Date("2024-01-01T00:00:00Z"),
-		});
-
-		expect(ids(rankSessionSearchMatches([fuzzyRecent, literalOld], "rb"))).toEqual(["literal-old", "fuzzy-recent"]);
-	});
-
-	it("filters low-quality pure fuzzy matches while keeping exact matches", () => {
-		const exact = makeSession("exact", {
-			title: "MN Discussion",
-		});
-		const lowQuality = makeSession("low-quality", {
-			title: "Random Notes",
-		});
-
-		expect(ids(rankSessionSearchMatches([exact, lowQuality], "mn"))).toEqual(["exact"]);
+	it.each<{ name: string; query: string; sessions: SessionInfo[]; expected: string[] }>([
+		{
+			name: "keeps literal matches recency-first instead of overvaluing earlier word position",
+			query: "resize",
+			sessions: [
+				makeSession("old-prefix", {
+					title: "Resize Buffer Issue",
+					firstMessage: "why doesnt resize properly clean the scrollback buffer",
+					modified: day(1),
+				}),
+				makeSession("old-controls", {
+					title: "Resize Controls",
+					firstMessage: "can you make width height resize always clean reset",
+					modified: day(1, 1),
+				}),
+				makeSession("recent-window", {
+					title: "Window Resize Issues",
+					firstMessage: "when i resize the window rapidly i end up with this",
+					modified: day(3),
+				}),
+			],
+			expected: ["recent-window", "old-controls", "old-prefix"],
+		},
+		{
+			name: "keeps literal substring matches ahead of pure fuzzy matches",
+			query: "rb",
+			sessions: [
+				makeSession("fuzzy-recent", { title: "Render Buffer", modified: day(3) }),
+				makeSession("literal-old", { title: "RB Notes", modified: day(1) }),
+			],
+			expected: ["literal-old", "fuzzy-recent"],
+		},
+		{
+			name: "filters low-quality pure fuzzy matches while keeping exact matches",
+			query: "mn",
+			sessions: [makeSession("exact", { title: "MN Discussion" }), makeSession("low", { title: "Random Notes" })],
+			expected: ["exact"],
+		},
+	])("$name", ({ sessions, query, expected }) => {
+		expect(ids(rankSessionSearchMatches(sessions, query))).toEqual(expected);
 	});
 
 	it("returns all sessions unchanged for an empty query", () => {
 		const sessions = [makeSession("a"), makeSession("b")];
-
 		expect(rankSessionSearchMatches(sessions, "   ")).toBe(sessions);
 	});
 });
 
 describe("mergeSessionRanking", () => {
-	it("orders prompt-history matches first by history rank, then metadata-only matches", () => {
-		const all = ["a", "b", "c", "d", "e"].map(id => makeSession(id));
-		const byId = new Map(all.map(s => [s.id, s]));
-		const fuzzy = ["a", "b", "c"].map(id => byId.get(id)!); // metadata matches, already ranked
-		const historyIds = ["c", "a", "e"]; // prompt matches, best→worst
-
-		// c,a,e matched prompt history → lead in history order; b is metadata-only.
-		expect(ids(mergeSessionRanking(all, fuzzy, historyIds))).toEqual(["c", "a", "e", "b"]);
-	});
-
-	it("surfaces purely history-matched sessions ordered by prompt-history rank", () => {
-		const all = ["a", "b", "c"].map(id => makeSession(id));
-
-		// No fuzzy match at all; c is the best prompt-history match, then a. b is excluded.
-		expect(ids(mergeSessionRanking(all, [], ["c", "a"]))).toEqual(["c", "a"]);
-	});
-
-	it("ignores history matches for sessions absent from the list", () => {
-		const all = [makeSession("a")];
-		const byId = new Map(all.map(s => [s.id, s]));
-
-		// "z" is matched in history but not resumable from this list → dropped.
-		expect(ids(mergeSessionRanking(all, [byId.get("a")!], ["a", "z"]))).toEqual(["a"]);
-	});
-
-	it("returns the fuzzy result unchanged when there are no history matches", () => {
-		const all = ["a", "b"].map(id => makeSession(id));
-		const byId = new Map(all.map(s => [s.id, s]));
-		const fuzzy = ["b", "a"].map(id => byId.get(id)!);
-
-		expect(ids(mergeSessionRanking(all, fuzzy, []))).toEqual(["b", "a"]);
+	// [name, resumable list, ranked metadata matches, prompt-history matches best→worst, expected]
+	it.each<[string, string[], string[], string[], string[]]>([
+		[
+			"leads with history matches by history rank, then metadata-only",
+			["a", "b", "c", "d", "e"],
+			["a", "b", "c"],
+			["c", "a", "e"],
+			["c", "a", "e", "b"],
+		],
+		["surfaces purely history-matched sessions", ["a", "b", "c"], [], ["c", "a"], ["c", "a"]],
+		["ignores history matches absent from the list", ["a"], ["a"], ["a", "z"], ["a"]],
+		["returns the fuzzy result unchanged without history", ["a", "b"], ["b", "a"], [], ["b", "a"]],
+	])("%s", (_name, all, fuzzy, history, expected) => {
+		const sessions = all.map(id => makeSession(id));
+		const fuzzySessions = fuzzy.map(id => sessions.find(s => s.id === id)!);
+		expect(ids(mergeSessionRanking(sessions, fuzzySessions, history))).toEqual(expected);
 	});
 });

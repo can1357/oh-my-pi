@@ -1,12 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
-import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { LoadExtensionsResult } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import type { CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
-import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
 import {
 	type AgentSession,
 	type AgentSessionEvent,
@@ -14,11 +10,17 @@ import {
 	type PromptOptions,
 } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
-import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
-import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { drive } from "../helpers/fake-clock";
-import { createSessionDefaults } from "../helpers/session-defaults";
+import {
+	assistantStop,
+	childSessionDefaults,
+	executorOptions,
+	sessionEvents,
+	testAgent,
+	yieldEnd,
+} from "../helpers/Ucodingagen10";
+import { mockCreateAgentSession } from "../helpers/ucodingagen9";
 
 /**
  * Contracts under test — a subagent that answers with nothing but incremental
@@ -45,41 +47,26 @@ interface MockSessionHandle {
 	asyncPending: { value: boolean };
 }
 
-function createMockSession(
-	onPrompt: (params: {
-		promptIndex: number;
-		emit: (event: AgentSessionEvent) => void;
-		pushMessage: (message: unknown) => void;
-	}) => "dropped" | void | Promise<"dropped" | void>,
-): MockSessionHandle {
-	const listeners: Array<(event: AgentSessionEvent) => void> = [];
+interface PromptTurn {
+	promptIndex: number;
+	emit: (event: AgentSessionEvent) => void;
+	pushMessage: (message: unknown) => void;
+}
+type OnPrompt = (turn: PromptTurn) => "dropped" | void | Promise<"dropped" | void>;
+
+function createMockSession(onPrompt: OnPrompt): MockSessionHandle {
+	const { emit, subscribe } = sessionEvents();
 	const messages: unknown[] = [];
 	const prompts: Array<{ text: string; options?: PromptOptions }> = [];
 	let abortCount = 0;
 	let promptIndex = 0;
 	const asyncPending = { value: false };
 
-	const emit = (event: AgentSessionEvent) => {
-		// oxlint-disable-next-line unicorn/no-useless-spread -- listeners may change during dispatch
-		for (const listener of [...listeners]) listener(event);
-	};
-
-	const session: Partial<AgentSession> = {
-		...createSessionDefaults(),
+	const session = {
+		...childSessionDefaults(),
 		state: { messages: [] } as never,
-		agent: { state: { systemPrompt: ["test"] } } as never,
 		model: { api: "anthropic-messages" } as never,
-		extensionRunner: undefined as never,
-		sessionManager: { appendSessionInit: () => {} } as never,
-		getActiveToolNames: () => ["read", "yield"],
-		getEnabledToolNames: () => ["read", "yield"],
-		subscribe: (listener: (event: AgentSessionEvent) => void) => {
-			listeners.push(listener);
-			return () => {
-				const index = listeners.indexOf(listener);
-				if (index >= 0) listeners.splice(index, 1);
-			};
-		},
+		subscribe,
 		prompt: async (text: string, options?: PromptOptions) => {
 			promptIndex += 1;
 			prompts.push({ text, options });
@@ -112,28 +99,12 @@ function createMockSession(
 	};
 
 	return {
-		session: session as AgentSession,
+		session: session as unknown as AgentSession,
 		prompts,
 		abortCalls: () => abortCount,
 		asyncPending,
 	};
 }
-
-function mockCreateAgentSession(session: AgentSession) {
-	return vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue({
-		session,
-		extensionsResult: {} as unknown as LoadExtensionsResult,
-		setToolUIContext: () => {},
-		eventBus: new EventBus(),
-	} satisfies CreateAgentSessionResult);
-}
-
-const baseAgent: AgentDefinition = {
-	name: "scout",
-	description: "test",
-	systemPrompt: "test",
-	source: "bundled",
-};
 
 describe("runSubprocess incremental yield loops", () => {
 	let tempDir: TempDir;
@@ -156,226 +127,111 @@ describe("runSubprocess incremental yield loops", () => {
 	});
 
 	function baseOptions(id: string, softRequestBudget: number) {
-		return {
-			cwd: "/tmp",
-			agent: baseAgent,
+		return executorOptions(id, {
+			agent: testAgent("scout"),
 			outputSchema: {},
 			task: "inventory the api surface",
-			index: 0,
-			id,
 			settings: Settings.isolated({ "task.softRequestBudget": softRequestBudget }),
-			modelRegistry: { refresh: async () => {} } as unknown as ModelRegistry,
-			enableLsp: false,
 			artifactsDir: tempDir.path(),
-		};
-	}
-
-	function registerRunning(id: string, session: AgentSession) {
-		AgentRegistry.global().register({
-			id,
-			displayName: id,
-			kind: "sub",
-			session,
-			sessionFile: null,
-			status: "running",
 		});
 	}
 
-	/** One assistant turn whose only content is a terminal `yield`. */
-	function emitTerminalYieldTurn(
-		label: string,
-		emit: (event: AgentSessionEvent) => void,
-		pushMessage: (message: unknown) => void,
-	) {
-		const toolCallId = `tool-final-${label}`;
-		const message = {
-			role: "assistant" as const,
-			content: [
-				{ type: "toolCall" as const, id: toolCallId, name: "yield", arguments: { data: { report: label } } },
-			],
-			stopReason: "toolUse" as const,
-		};
-		pushMessage(message);
-		emit({ type: "message_end", message } as unknown as AgentSessionEvent);
-		emit({
-			type: "tool_execution_end",
-			toolCallId,
-			toolName: "yield",
-			result: {
-				content: [{ type: "text", text: "Result submitted." }],
-				details: { status: "success", data: { report: label } },
-			},
-			isError: false,
-		} as AgentSessionEvent);
-	}
-
-	/** One assistant turn whose only content is an incremental `yield` section. */
-	function emitIncrementalYieldTurn(
-		index: number,
-		emit: (event: AgentSessionEvent) => void,
-		pushMessage: (message: unknown) => void,
-	) {
-		const toolCallId = `tool-yield-${index}`;
-		const message = {
-			role: "assistant" as const,
-			content: [
-				{
-					type: "toolCall" as const,
-					id: toolCallId,
-					name: "yield",
-					arguments: { type: ["progress"], result: { data: { section: `cleanup-${index}` } } },
-				},
-			],
-			stopReason: "toolUse" as const,
-		};
-		pushMessage(message);
-		emit({ type: "message_end", message } as unknown as AgentSessionEvent);
-		emit({
-			type: "tool_execution_start",
-			toolCallId,
-			toolName: "yield",
-			args: { type: ["progress"] },
-		} as unknown as AgentSessionEvent);
-		emit({
-			type: "tool_execution_end",
-			toolCallId,
-			toolName: "yield",
-			result: {
-				content: [{ type: "text", text: "Section submitted." }],
-				details: { status: "success", data: { section: `cleanup-${index}` }, type: ["progress"] },
-			},
-			isError: false,
-		} as AgentSessionEvent);
-	}
-
-	it("retries a dropped assignment before sending any yield reminder", async () => {
-		const id = "DroppedScout";
-		const handle = createMockSession(({ promptIndex, emit, pushMessage }) => {
-			if (promptIndex === 1) return "dropped";
-			emitTerminalYieldTurn("DELIVERED", emit, pushMessage);
-		});
-		mockCreateAgentSession(handle.session);
-		registerRunning(id, handle.session);
-
-		const result = await drive(runSubprocess(baseOptions(id, 0)));
-
-		expect(handle.prompts.map(({ text }) => text)).toEqual([
-			"inventory the api surface",
-			"inventory the api surface",
-		]);
-		expect(result.exitCode).toBe(0);
-		expect(result.output).toContain("DELIVERED");
-	});
-
-	it("fails after four dropped assignments without sending a yield reminder", async () => {
-		const id = "LostScout";
-		const handle = createMockSession(() => "dropped");
-		mockCreateAgentSession(handle.session);
-		registerRunning(id, handle.session);
-
-		const result = await drive(runSubprocess(baseOptions(id, 0)));
-
-		expect(handle.prompts.map(({ text }) => text)).toEqual(Array(4).fill("inventory the api surface"));
-		expect(result.exitCode).toBe(1);
-		expect(result.error).toContain("initial prompt dropped before provider dispatch after 4 attempts");
-	});
-
-	it("delivers an assignment on the fourth attempt", async () => {
-		const id = "RecoveredScout";
-		const handle = createMockSession(({ promptIndex, emit, pushMessage }) => {
-			if (promptIndex < 4) return "dropped";
-			emitTerminalYieldTurn("RECOVERED", emit, pushMessage);
-		});
-		mockCreateAgentSession(handle.session);
-		registerRunning(id, handle.session);
-
-		const result = await drive(runSubprocess(baseOptions(id, 0)));
-
-		expect(handle.prompts.map(({ text }) => text)).toEqual(Array(4).fill("inventory the api surface"));
-		expect(result.exitCode).toBe(0);
-		expect(result.output).toContain("RECOVERED");
-	});
-
-	it("retries a dropped yield reminder without consuming another reminder", async () => {
-		const id = "ReminderScout";
-		const handle = createMockSession(({ promptIndex, emit, pushMessage }) => {
-			if (promptIndex === 2) return "dropped";
-			if (promptIndex === 1) {
-				const message = {
-					role: "assistant" as const,
-					content: [{ type: "text" as const, text: "Working" }],
-					stopReason: "stop" as const,
-				};
-				pushMessage(message);
-				emit({ type: "message_end", message } as AgentSessionEvent);
-				return;
+	/**
+	 * A mock session for a spawn of `id`, whose session creation registers `id` as running (a revive passes the parked
+	 * ref it reuses).
+	 */
+	function runningSession(id: string, onPrompt: OnPrompt) {
+		const handle = createMockSession(onPrompt);
+		mockCreateAgentSession(options => {
+			if (options.expectedAgentRef === null) {
+				AgentRegistry.global().register({
+					id,
+					displayName: id,
+					kind: "sub",
+					session: handle.session,
+					sessionFile: null,
+					status: "running",
+				});
 			}
-			emitTerminalYieldTurn("REMINDER", emit, pushMessage);
+			return handle.session;
 		});
-		mockCreateAgentSession(handle.session);
-		registerRunning(id, handle.session);
+		return handle;
+	}
 
+	function emitMessage(turn: PromptTurn, message: unknown) {
+		turn.pushMessage(message);
+		turn.emit({ type: "message_end", message } as AgentSessionEvent);
+	}
+
+	function say(turn: PromptTurn, text = "Working") {
+		emitMessage(turn, assistantStop(text));
+	}
+
+	function emitYield(turn: PromptTurn, label: string, section?: number) {
+		const id = `yield-${label}`;
+		const type = section === undefined ? undefined : ["progress"];
+		const data = type ? { section: `cleanup-${section}` } : { report: label };
+		const args = type ? { type, result: { data } } : { data };
+		emitMessage(turn, {
+			role: "assistant",
+			content: [{ type: "toolCall", id, name: "yield", arguments: args }],
+			stopReason: "toolUse",
+		});
+		if (type) turn.emit({ type: "tool_execution_start", toolCallId: id, toolName: "yield", args: { type } });
+		turn.emit(yieldEnd(data, id, type));
+	}
+
+	it.each([true, false])("stops retrying a dropped assignment after four attempts (delivered=%s)", async delivered => {
+		const id = "RetryAssignment";
+		const handle = runningSession(id, turn => {
+			if (!delivered || turn.promptIndex < 4) return "dropped";
+			emitYield(turn, "RECOVERED");
+		});
 		const result = await drive(runSubprocess(baseOptions(id, 0)));
 
-		expect(handle.prompts[1]?.text).toBe(handle.prompts[2]?.text);
-		expect(result.exitCode).toBe(0);
-		expect(result.output).toContain("REMINDER");
+		expect(handle.prompts.map(({ text }) => text)).toEqual(Array(4).fill("inventory the api surface"));
+		expect(result.exitCode).toBe(delivered ? 0 : 1);
+		if (delivered) expect(result.output).toContain("RECOVERED");
+		else expect(result.error).toContain("initial prompt dropped before provider dispatch after 4 attempts");
 	});
 
-	it("fails when every attempt to send a yield reminder is dropped", async () => {
-		const id = "LostReminderScout";
-		const handle = createMockSession(({ promptIndex, emit, pushMessage }) => {
-			if (promptIndex > 1) return "dropped";
-			const message = {
-				role: "assistant" as const,
-				content: [{ type: "text" as const, text: "Working" }],
-				stopReason: "stop" as const,
-			};
-			pushMessage(message);
-			emit({ type: "message_end", message } as AgentSessionEvent);
+	it.each([true, false])("retries the same dropped yield reminder (delivered=%s)", async delivered => {
+		const id = "RetryReminder";
+		const handle = runningSession(id, turn => {
+			if (turn.promptIndex === 1) say(turn);
+			else if (!delivered || turn.promptIndex === 2) return "dropped";
+			else emitYield(turn, "REMINDER");
 		});
-		mockCreateAgentSession(handle.session);
-		registerRunning(id, handle.session);
-
 		const result = await drive(runSubprocess(baseOptions(id, 0)));
-
-		expect(handle.prompts).toHaveLength(5);
-		expect(handle.prompts.slice(1).map(({ text }) => text)).toEqual(Array(4).fill(handle.prompts[1]?.text));
-		expect(result.exitCode).toBe(1);
-		expect(result.error).toContain("yield reminder dropped before provider dispatch after 4 attempts");
+		const reminders = handle.prompts.slice(1).map(({ text }) => text);
+		expect(reminders).toEqual(Array(delivered ? 2 : 4).fill(reminders[0]));
+		expect(result.exitCode).toBe(delivered ? 0 : 1);
+		if (delivered) expect(result.output).toContain("REMINDER");
+		else expect(result.error).toContain("yield reminder dropped before provider dispatch after 4 attempts");
 	});
 
 	it("keeps a section from another turn incremental while a dropped final reminder retries", async () => {
 		const id = "ForcedDropScout";
-		let droppedFinal:
-			| { emit: (event: AgentSessionEvent) => void; pushMessage: (message: unknown) => void }
-			| undefined;
-		const handle = createMockSession(({ promptIndex, emit, pushMessage }) => {
+		let droppedFinal: PromptTurn | undefined;
+		const handle = runningSession(id, turn => {
+			const { promptIndex } = turn;
 			if (promptIndex <= 3) {
-				const message = {
-					role: "assistant" as const,
-					content: [{ type: "text" as const, text: `working ${promptIndex}` }],
-					stopReason: "stop" as const,
-				};
-				pushMessage(message);
-				emit({ type: "message_end", message } as AgentSessionEvent);
+				say(turn, `still working (${promptIndex})`);
 				return;
 			}
 			if (promptIndex === 4) {
-				droppedFinal = { emit, pushMessage };
+				droppedFinal = turn;
 				return "dropped";
 			}
-			emitTerminalYieldTurn("FINAL", emit, pushMessage);
+			emitYield(turn, "FINAL");
 		});
 		handle.session.waitForIdle = async () => {
 			if (!droppedFinal) return;
 			// A concurrent wake turn submits a section while the dropped final
 			// reminder waits to retry; the forced-final pin was never delivered.
-			emitIncrementalYieldTurn(1, droppedFinal.emit, droppedFinal.pushMessage);
+			emitYield(droppedFinal, "late-section", 1);
 			droppedFinal = undefined;
 		};
-		mockCreateAgentSession(handle.session);
-		registerRunning(id, handle.session);
 
 		const result = await drive(runSubprocess(baseOptions(id, 0)));
 
@@ -388,18 +244,17 @@ describe("runSubprocess incremental yield loops", () => {
 	it("keeps a run of incremental-yield-only turns inside the soft budget", async () => {
 		const id = "YieldLoopScout";
 		// Budget 2 → stop at 3 requests, hard abort at 3 + BUDGET_STOP_GRACE_REQUESTS.
-		const handle = createMockSession(({ promptIndex, emit, pushMessage }) => {
+		const handle = runningSession(id, turn => {
+			const { promptIndex } = turn;
 			if (promptIndex !== 1) return;
 			for (let i = 1; i <= YIELD_TURN_CAP; i++) {
 				// A real agent loop keeps taking turns until the monitor aborts
 				// the session; the second abort is the budget hard-abort (the
 				// first is the soft stop, which does not end the run).
 				if (handle.abortCalls() >= 2) break;
-				emitIncrementalYieldTurn(i, emit, pushMessage);
+				emitYield(turn, `section-${i}`, i);
 			}
 		});
-		mockCreateAgentSession(handle.session);
-		registerRunning(id, handle.session);
 
 		const result = await drive(runSubprocess(baseOptions(id, 2)));
 
@@ -411,26 +266,19 @@ describe("runSubprocess incremental yield loops", () => {
 	it("ends the run when the forced final yield comes back incremental", async () => {
 		const id = "PinnedScout";
 		// Budget disabled: only the forced-yield ladder can bound this run.
-		const handle = createMockSession(({ promptIndex, emit, pushMessage }) => {
+		const handle = runningSession(id, turn => {
+			const { promptIndex } = turn;
 			if (promptIndex <= 3) {
 				// Text-only turns walk the reminder ladder to its final retry,
 				// which pins `toolChoice` to `yield`.
-				const message = {
-					role: "assistant" as const,
-					content: [{ type: "text" as const, text: `awaiting bg_${promptIndex}` }],
-					stopReason: "stop" as const,
-				};
-				pushMessage(message);
-				emit({ type: "message_end", message } as unknown as AgentSessionEvent);
+				say(turn, `still working (${promptIndex})`);
 				return;
 			}
 			for (let i = 1; i <= YIELD_TURN_CAP; i++) {
 				if (handle.abortCalls() >= 1) break;
-				emitIncrementalYieldTurn(i, emit, pushMessage);
+				emitYield(turn, `section-${i}`, i);
 			}
 		});
-		mockCreateAgentSession(handle.session);
-		registerRunning(id, handle.session);
 
 		const result = await drive(runSubprocess(baseOptions(id, 0)));
 
@@ -446,22 +294,17 @@ describe("runSubprocess incremental yield loops", () => {
 
 	it("does not finalize a section submitted after the forced yield parked", async () => {
 		const id = "ParkedScout";
-		const handle = createMockSession(({ promptIndex, emit, pushMessage }) => {
+		const handle = runningSession(id, turn => {
+			const { promptIndex } = turn;
 			if (promptIndex <= 3) {
-				const message = {
-					role: "assistant" as const,
-					content: [{ type: "text" as const, text: `awaiting bg_1 (${promptIndex})` }],
-					stopReason: "stop" as const,
-				};
-				pushMessage(message);
-				emit({ type: "message_end", message } as unknown as AgentSessionEvent);
+				say(turn, `still working (${promptIndex})`);
 				return;
 			}
 			if (promptIndex === 4) {
 				// Owner work starts on the forced final reminder. Its terminal
 				// yield parks behind the quiescence barrier.
 				handle.asyncPending.value = true;
-				emitTerminalYieldTurn("PARKED", emit, pushMessage);
+				emitYield(turn, "PARKED");
 				return;
 			}
 			if (promptIndex === 5) return "dropped";
@@ -469,13 +312,11 @@ describe("runSubprocess incremental yield loops", () => {
 				// The retried notice can make progress without satisfying the
 				// terminal yield parked behind the quiescence barrier.
 				handle.asyncPending.value = false;
-				emitIncrementalYieldTurn(1, emit, pushMessage);
+				emitYield(turn, "section-1", 1);
 				return;
 			}
-			emitTerminalYieldTurn("FRESH", emit, pushMessage);
+			emitYield(turn, "FRESH");
 		});
-		mockCreateAgentSession(handle.session);
-		registerRunning(id, handle.session);
 
 		const result = await drive(runSubprocess(baseOptions(id, 0)));
 
@@ -488,13 +329,12 @@ describe("runSubprocess incremental yield loops", () => {
 
 	it("fails when every async-pending notice dispatch is dropped", async () => {
 		const id = "LostNoticeScout";
-		const handle = createMockSession(({ promptIndex, emit, pushMessage }) => {
+		const handle = runningSession(id, turn => {
+			const { promptIndex } = turn;
 			if (promptIndex > 1) return "dropped";
-			emitTerminalYieldTurn("PARKED", emit, pushMessage);
+			emitYield(turn, "PARKED");
 		});
 		handle.asyncPending.value = true;
-		mockCreateAgentSession(handle.session);
-		registerRunning(id, handle.session);
 
 		const result = await drive(runSubprocess(baseOptions(id, 0)));
 

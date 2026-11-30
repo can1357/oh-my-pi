@@ -458,12 +458,16 @@ export async function scanPersistedSubagents(
 	let vibeOwnedIds: Promise<Set<string>> | undefined;
 	const vibeOwned = () => (vibeOwnedIds ??= readPersistedVibeChildIds(sessionFile, shouldContinue));
 	const root = sessionFile.slice(0, -6);
+	// The main session a restored agent's record names (`history.rootSessionId`): the one whose tree this restores.
+	let rootSessionId: Promise<string | undefined> | undefined;
+	const readRootSessionId = () => (rootSessionId ??= readSessionHeaderId(sessionFile));
 	const transcripts: PersistedTranscript[] = [];
 	await registerPersistedSubagentsFromDir(
 		registry,
 		root,
 		undefined,
 		vibeOwned,
+		readRootSessionId,
 		transcripts,
 		shouldContinue,
 		sessionFile,
@@ -497,6 +501,7 @@ async function registerPersistedSubagentsFromDir(
 	dir: string,
 	parentId: string | undefined,
 	vibeOwned: () => Promise<ReadonlySet<string>>,
+	rootSessionId: () => Promise<string | undefined>,
 	transcripts: PersistedTranscript[],
 	shouldContinue: () => boolean,
 	rootSessionFile: string,
@@ -543,7 +548,7 @@ async function registerPersistedSubagentsFromDir(
 			// user task literally named `<owner>/advisor`): leave it, skip the advisor.
 			if (existing && existing.kind !== "advisor") continue;
 			if (existing?.sessionFile !== sessionFile) {
-				const metadata = await readPersistedAgentMetadata(sessionFile);
+				const [metadata, rootId] = await Promise.all([readPersistedAgentMetadata(sessionFile), rootSessionId()]);
 				if (!shouldContinue()) return;
 				// The id is reused across `/new`; refresh it to the current session's file.
 				if (existing) registry.unregister(advisorId);
@@ -557,7 +562,7 @@ async function registerPersistedSubagentsFromDir(
 					activity: metadata.activity,
 					createdAt: metadata.createdAt,
 					lastActivity: metadata.lastActivity,
-					history: { ...metadata.history, readOnly: true },
+					history: { ...metadata.history, readOnly: true, rootSessionId: rootId },
 					status: "parked",
 				});
 				owned?.set(advisorId, sessionFile);
@@ -600,15 +605,16 @@ async function registerPersistedSubagentsFromDir(
 			typeof existing.sessionFile === "string" &&
 			!sessionFileBelongsToRoot(existing.sessionFile, rootSessionFile);
 		if (existing && !replaceable) {
-			// A fork can copy a live idle or killed transcript without detaching its
-			// source ref. The copy keeps the source transcript's header id; a
+			// A fork or rewind can copy a running, idle or killed transcript without
+			// detaching its source ref (a killed one revived after the copy runs again
+			// from its source). The copy keeps the source transcript's header id; a
 			// separately created same-id agent does not. Report only proven copies,
 			// and never replace the live owner.
 			if (
 				existing.kind === "sub" &&
 				existing.sessionFile !== null &&
 				existing.sessionFile !== sessionFile &&
-				(existing.status === "idle" || existing.status === "aborted")
+				existing.status !== "parked"
 			) {
 				const [sourceHeaderId, copiedHeaderId] = await Promise.all([
 					readSessionHeaderId(existing.sessionFile),
@@ -620,6 +626,12 @@ async function registerPersistedSubagentsFromDir(
 				}
 			}
 			if (existing.sessionFile === sessionFile) {
+				// A fork that copied this tree moved the live ref onto its own id; its transcript still names this root.
+				const rootId = await rootSessionId();
+				if (!shouldContinue()) return;
+				if (rootId !== undefined && existing.history?.rootSessionId !== rootId) {
+					registry.setHistory(id, { rootSessionId: rootId }, sessionFile);
+				}
 				owned?.set(id, sessionFile);
 				transcripts.push({
 					id,
@@ -630,7 +642,10 @@ async function registerPersistedSubagentsFromDir(
 			}
 		} else {
 			const expected = existing ?? null;
-			const metadata = await readPersistedAgentMetadata(sessionFile, nestedPatchFilesFor(dir, entry.name, entries));
+			const [metadata, rootId] = await Promise.all([
+				readPersistedAgentMetadata(sessionFile, nestedPatchFilesFor(dir, entry.name, entries)),
+				rootSessionId(),
+			]);
 			if (!shouldContinue()) return;
 			// Metadata reads yield. A spawn may claim the id while this scan is
 			// inspecting the file; never replace that live generation with a
@@ -653,7 +668,7 @@ async function registerPersistedSubagentsFromDir(
 					activity: metadata.activity,
 					createdAt: metadata.createdAt,
 					lastActivity: metadata.lastActivity,
-					history: metadata.history,
+					history: { ...metadata.history, rootSessionId: rootId },
 					status: tombstoned ? ("aborted" as const) : ("parked" as const),
 				};
 				const vacated = stillUnclaimed || (expected !== null && registry.unregister(id, expected));
@@ -677,6 +692,7 @@ async function registerPersistedSubagentsFromDir(
 				path.join(dir, id),
 				id,
 				vibeOwned,
+				rootSessionId,
 				transcripts,
 				shouldContinue,
 				rootSessionFile,

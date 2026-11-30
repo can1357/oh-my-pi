@@ -1,11 +1,4 @@
-/**
- * Terminal look of the deferred command preview (`col` `omp.hud.deferred`):
- * a blank row, the queued panels as they will look in the transcript, then
- * `1 command output — repeated in the transcript when the agent pauses · ⎋ to
- * hide` (dim; the interrupt key). Past the row cap the panels are cut one row
- * short of it and the note reads `… 12 more rows — 1 command output shown in
- * full when the agent pauses · ⎋ to hide`.
- */
+/** Deferred command preview (`col` `omp.hud.deferred`): the queued panels capped to a row budget, then a dim note. */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, EMPTY_BLOCK, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { truncate } from "@oh-my-pi/pi-tui/text/width";

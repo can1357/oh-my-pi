@@ -74,6 +74,20 @@ describe("AgentSession.fork(entryId)", () => {
 		void target.trackEvalExecution(run.promise, controller);
 	}
 
+	function branchHook(emit: (event: { type: string }) => Promise<unknown>): ExtensionRunner {
+		return {
+			hasHandlers: (eventType: string) => eventType === "session_before_branch",
+			emit,
+		} as unknown as ExtensionRunner;
+	}
+
+	/** The fork left `sourceFile` as the session's only transcript. */
+	async function expectNoNewSessionFile(target: AgentSession, sourceFile: string): Promise<void> {
+		expect(target.sessionFile).toBe(sourceFile);
+		const transcripts = (await fs.readdir(path.dirname(sourceFile))).filter(name => name.endsWith(".jsonl"));
+		expect(transcripts).toEqual([path.basename(sourceFile)]);
+	}
+
 	it("keeps cited artifacts resolvable and allocates fresh ids after the cut", async () => {
 		const { session, artifactId, forkAt } = await createSeededSession();
 		const sourceFile = session.sessionFile;
@@ -82,10 +96,8 @@ describe("AgentSession.fork(entryId)", () => {
 
 		expect(session.sessionFile).not.toBe(sourceFile);
 		const keptPath = await session.sessionManager.getArtifactPath(artifactId);
-		expect(keptPath).not.toBeNull();
 		expect(await Bun.file(keptPath!).text()).toBe("kept tool output");
-		const newId = await session.sessionManager.saveArtifact("fork output");
-		expect(newId).not.toBe(artifactId);
+		expect(await session.sessionManager.saveArtifact("fork output")).not.toBe(artifactId);
 		expect(await Bun.file(keptPath!).text()).toBe("kept tool output");
 	});
 
@@ -93,11 +105,7 @@ describe("AgentSession.fork(entryId)", () => {
 		const emit = vi.fn(async (event: { type: string }) =>
 			event.type === "session_before_branch" ? { cancel: true } : undefined,
 		);
-		const extensionRunner = {
-			hasHandlers: (eventType: string) => eventType === "session_before_branch",
-			emit,
-		} as unknown as ExtensionRunner;
-		const { session, forkAt } = await createSeededSession(extensionRunner);
+		const { session, forkAt } = await createSeededSession(branchHook(emit));
 		const sourceFile = session.sessionFile!;
 		const sourceRaw = await Bun.file(sourceFile).text();
 		const sourceMessages = structuredClone(session.messages);
@@ -105,12 +113,9 @@ describe("AgentSession.fork(entryId)", () => {
 		expect(await session.fork(forkAt)).toBe(false);
 
 		expect(emit).toHaveBeenCalledWith({ type: "session_before_branch", reason: "fork", entryId: forkAt });
-		expect(session.sessionFile).toBe(sourceFile);
 		expect(session.messages).toEqual(sourceMessages);
 		expect(await Bun.file(sourceFile).text()).toBe(sourceRaw);
-		expect((await fs.readdir(path.dirname(sourceFile))).filter(name => name.endsWith(".jsonl"))).toEqual([
-			path.basename(sourceFile),
-		]);
+		await expectNoNewSessionFile(session, sourceFile);
 	});
 
 	it("refuses while a turn is streaming and keeps the session in place", async () => {
@@ -129,85 +134,58 @@ describe("AgentSession.fork(entryId)", () => {
 	it("refuses when user work starts while session_before_branch awaits", async () => {
 		// The hook admits user eval work, which keeps running after the hook returns.
 		const userEval = new AbortController();
-		const extensionRunner = {
-			hasHandlers: (eventType: string) => eventType === "session_before_branch",
-			emit: async () => {
-				startUserEval(session!, userEval);
-				return undefined;
-			},
-		} as unknown as ExtensionRunner;
-		const { session: seeded, forkAt } = await createSeededSession(extensionRunner);
+		const { session: seeded, forkAt } = await createSeededSession(
+			branchHook(async () => startUserEval(session!, userEval)),
+		);
 		const sourceFile = seeded.sessionFile!;
 		expect(seeded.isBusyForSnapshot).toBe(false);
 
 		await expect(seeded.fork(forkAt)).rejects.toBeInstanceOf(SessionBusyError);
 
-		expect(seeded.sessionFile).toBe(sourceFile);
-		expect((await fs.readdir(path.dirname(sourceFile))).filter(name => name.endsWith(".jsonl"))).toEqual([
-			path.basename(sourceFile),
-		]);
+		await expectNoNewSessionFile(seeded, sourceFile);
 		userEval.abort();
 	});
 
-	it("refuses when user work starts while the pre-cut flush awaits, keeping the old session's state", async () => {
-		const { session: seeded, forkAt } = await createSeededSession();
-		const sourceFile = seeded.sessionFile!;
-		// A running auto-learn capture is old-session state the transition would abort.
-		const capture = Promise.withResolvers<void>();
-		let captureSignal: AbortSignal | undefined;
-		const captureRun = seeded.runAutolearnCapture(async signal => {
-			captureSignal = signal;
-			await capture.promise;
-		});
-		const userEval = new AbortController();
-		const flush = seeded.sessionManager.flush.bind(seeded.sessionManager);
-		vi.spyOn(seeded.sessionManager, "flush").mockImplementation(async () => {
-			startUserEval(seeded, userEval);
-			await flush();
-		});
-		expect(seeded.isBusyForSnapshot).toBe(false);
+	it.each([
+		["an entry fork", false],
+		["a whole-session fork that requires idle", true],
+	])(
+		"refuses %s when user work starts while the pre-cut flush awaits, keeping the old session's state",
+		async (_label, wholeSession) => {
+			const { session: seeded, forkAt } = await createSeededSession();
+			const sourceFile = seeded.sessionFile!;
+			// A running auto-learn capture is old-session state the transition would abort.
+			const capture = Promise.withResolvers<void>();
+			let captureSignal: AbortSignal | undefined;
+			const captureRun = seeded.runAutolearnCapture(async signal => {
+				captureSignal = signal;
+				await capture.promise;
+			});
+			const userEval = new AbortController();
+			const flush = seeded.sessionManager.flush.bind(seeded.sessionManager);
+			vi.spyOn(seeded.sessionManager, "flush").mockImplementation(async () => {
+				startUserEval(seeded, userEval);
+				await flush();
+			});
+			expect(seeded.isBusyForSnapshot).toBe(false);
 
-		await expect(seeded.fork(forkAt)).rejects.toBeInstanceOf(SessionBusyError);
+			const fork = wholeSession ? seeded.fork(undefined, { requireIdle: true }) : seeded.fork(forkAt);
+			await expect(fork).rejects.toBeInstanceOf(SessionBusyError);
 
-		expect(seeded.sessionFile).toBe(sourceFile);
-		expect(captureSignal?.aborted).toBe(false);
-		expect((await fs.readdir(path.dirname(sourceFile))).filter(name => name.endsWith(".jsonl"))).toEqual([
-			path.basename(sourceFile),
-		]);
-		userEval.abort();
-		capture.resolve();
-		await captureRun;
-	});
-
-	it("refuses a whole-session fork that requires idle when user work starts while the flush awaits", async () => {
-		const { session: seeded } = await createSeededSession();
-		const sourceFile = seeded.sessionFile!;
-		const userEval = new AbortController();
-		const flush = seeded.sessionManager.flush.bind(seeded.sessionManager);
-		vi.spyOn(seeded.sessionManager, "flush").mockImplementation(async () => {
-			startUserEval(seeded, userEval);
-			await flush();
-		});
-
-		await expect(seeded.fork(undefined, { requireIdle: true })).rejects.toBeInstanceOf(SessionBusyError);
-
-		expect(seeded.sessionFile).toBe(sourceFile);
-		expect((await fs.readdir(path.dirname(sourceFile))).filter(name => name.endsWith(".jsonl"))).toEqual([
-			path.basename(sourceFile),
-		]);
-		userEval.abort();
-	});
+			expect(captureSignal?.aborted).toBe(false);
+			await expectNoNewSessionFile(seeded, sourceFile);
+			userEval.abort();
+			capture.resolve();
+			await captureRun;
+		},
+	);
 
 	it.each([
 		["the assistant tool-call message", "batch"],
 		["a mid-batch tool result", "firstResult"],
 	] as const)("extends a cut at %s through the batch's recorded results", async (_label, cutAt) => {
 		const emit = vi.fn(async (_event: { type: string }) => undefined);
-		const extensionRunner = {
-			hasHandlers: (eventType: string) => eventType === "session_before_branch",
-			emit,
-		} as unknown as ExtensionRunner;
-		const { session } = await createSeededSession(extensionRunner);
+		const { session } = await createSeededSession(branchHook(emit));
 		const manager = session.sessionManager;
 		const toolResult = (toolCallId: string) => ({
 			role: "toolResult" as const,
