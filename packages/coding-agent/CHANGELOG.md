@@ -36,6 +36,7 @@
 - Subagents no longer spawn their own subagents by default: `task.maxRecursionDepth` now defaults to `1`. Set it to `2` or higher (or `-1` for unlimited) to restore nesting.
 - `timeout` in the bash tool now also kills what its command leaves running once the command ends, such as a server a test started and never stopped. Programs started with `nohup`, daemons that detach themselves, and everything under `timeout --foreground` keep running.
 - In Tern, what you type after `@` stays in your message. The `@` list reads upward from the scope bar, best match at the bottom, ↑ moves up through it, and the bar completes what you typed with the highlighted match.
+- Composer predictions now first check whether you want something done to what the assistant just produced (reformat it, extend it, retry it, or change one detail) before guessing a new question, and match your usual message length instead of a fixed 20-word cap; suggestions over 240 characters are dropped instead of 500 ([#16689](https://github.com/can1357/oh-my-pi/pull/16689) by [@trukhinyuri](https://github.com/trukhinyuri))
 
 ### Fixed
 
