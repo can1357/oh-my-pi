@@ -16,6 +16,8 @@ import {
 import type { SymbolPreset } from "@oh-my-pi/pi-tui/theme/schema";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { loadThemeJsonSync } from "@oh-my-pi/pi-tui/theme/loader";
+import { createTheme } from "@oh-my-pi/pi-tui/theme/theme";
 
 const original = currentTheme();
 const usePreset = (preset: SymbolPreset): void => setCurrentTheme(loadThemeSync("dark", { symbolPreset: preset }));
@@ -116,6 +118,13 @@ describe("formatKeyHint with keycap glyphs", () => {
 		usePreset("nerd");
 		expect(formatKeyHint("shift+tab")).toBe("\u{f0636} \u{f0312}");
 		expect(formatKeyHint("ctrl+shift+c")).toBe("\u{f0634} \u{f0636} C");
+	});
+
+	it("draws a theme's symbol override for a key in its key hints", () => {
+		setKeyHintPlatform("linux");
+		const themed = loadThemeJsonSync("dark");
+		setCurrentTheme(createTheme({ ...themed, symbols: { preset: "nerd", overrides: { "key.esc": "⎋" } } }));
+		expect(formatKeyHint("escape")).toBe("⎋");
 	});
 
 	it("spells keys out in the ascii preset", () => {
