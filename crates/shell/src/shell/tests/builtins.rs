@@ -1555,6 +1555,7 @@ async fn uutils_exec_refuses_a_builtin_only_a_directory_has_on_path() {
 		minimizer:     None,
 		filesystem:    Fs::native(),
 		seed:          None,
+		extras:        None,
 	};
 	let mut session = create_session(&config).await.expect("create_session");
 	session
