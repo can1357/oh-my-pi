@@ -14,7 +14,7 @@ import {
 	nativeAddonStatus,
 } from "../native/loader-state.js";
 
-const addonPath = "/w/packages/natives/native/pi_natives.linux-x64-modern.node";
+const addonPath = "/w/packages/natives/native/pi_natives.linux-x64.node";
 const stale: NativeAddonStatus = { path: addonPath, version: "18.1.18", packageVersion: "18.2.6", stale: true };
 const current: NativeAddonStatus = { ...stale, version: "18.2.6", stale: false };
 const diagnostic = [addonPath, "18.1.18", "18.2.6", "bun run build:native"];
