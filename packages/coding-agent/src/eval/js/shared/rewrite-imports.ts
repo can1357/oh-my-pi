@@ -189,11 +189,12 @@ async function earlyTemplateClose(code: string): Promise<number | undefined> {
 	const nameEnd = at + 1 + name.length;
 	const errorEnd = code[nameEnd] === "\\" ? nameEnd + 2 : nameEnd;
 	if (first.index > errorEnd) return undefined;
-	if (first.index === nameEnd && ACCEPTED_FOLLOWERS.has(name)) return undefined;
 	const repaired = await firstSyntaxError(`${code.slice(0, at)}\\${code.slice(at)}`);
 	if (repaired === undefined) return at;
 	// The inserted backslash moves every later position by one.
-	return repaired.index - 1 > first.index && repaired.reasonCode !== UNTERMINATED_TEMPLATE ? at : undefined;
+	if (repaired.index - 1 <= first.index || repaired.reasonCode === UNTERMINATED_TEMPLATE) return undefined;
+	// An accepted follower whose escaped cell still fails has its error after the name: a later error.
+	return first.index === nameEnd && ACCEPTED_FOLLOWERS.has(name) ? undefined : at;
 }
 
 /**
