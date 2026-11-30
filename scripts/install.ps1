@@ -490,20 +490,67 @@ function Uninstall-NpmPackage {
     return $true
 }
 
-# Delete omp's state directory with -Purge, or when an interactive user
-# confirms; otherwise keep it and say how to delete it.
+# Delete omp's state directories with -Purge, or when an interactive user
+# confirms; otherwise keep them and say how to delete them. The union of the
+# config root and every $XDG_*_HOME/omp root is purged: no precedence is
+# evaluated here, so nothing active is left behind. An explicit OMP_LOGS_DIR /
+# OMP_RUN_DIR location is removed outright only when its basename is 'omp'
+# or 'oh-my-pi'; anything else is printed and refused.
 function Remove-OmpState {
     $dirName = if ($env:PI_CONFIG_DIR) { $env:PI_CONFIG_DIR } else { ".omp" }
     $stateRoot = [System.IO.Path]::GetFullPath((Join-Path $env:USERPROFILE $dirName))
-    if (-not (Test-Path -LiteralPath $stateRoot -PathType Container)) {
-        return
+    $targets = @()
+    if (Test-Path -LiteralPath $stateRoot -PathType Container) {
+        $targets += $stateRoot
+    }
+    foreach ($xdgHome in @($env:XDG_DATA_HOME, $env:XDG_STATE_HOME, $env:XDG_CACHE_HOME)) {
+        if ([string]::IsNullOrWhiteSpace($xdgHome)) { continue }
+        $candidate = $xdgHome.Trim()
+        if (-not [System.IO.Path]::IsPathRooted($candidate)) { continue }
+        # Normalize (`..`, mixed separators) before the containment check so a
+        # value like `<profile>\..` cannot smuggle the profile dir past it.
+        $root = [System.IO.Path]::GetFullPath((Join-Path $candidate "omp"))
+        if (-not (Test-Path -LiteralPath $root -PathType Container)) { continue }
+        if ($targets -notcontains $root) { $targets += $root }
     }
     # A PI_CONFIG_DIR of "." or ".." would otherwise name the profile directory
     # or one of its ancestors.
     $sep = [System.IO.Path]::DirectorySeparatorChar
     $homeFull = [System.IO.Path]::GetFullPath($env:USERPROFILE).TrimEnd($sep) + $sep
-    if ($homeFull.StartsWith($stateRoot.TrimEnd($sep) + $sep, [System.StringComparison]::OrdinalIgnoreCase)) {
-        throw "Refusing to delete omp's state at ${stateRoot}: it contains your profile directory (check PI_CONFIG_DIR)"
+    foreach ($target in $targets) {
+        if ($homeFull.StartsWith($target.TrimEnd($sep) + $sep, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "Refusing to delete omp's state at ${target}: it contains your profile directory (check PI_CONFIG_DIR)"
+        }
+    }
+    # Explicit overrides are removed outright only when omp-owned by name
+    # (basename 'omp' or 'oh-my-pi'): anything else is printed and refused,
+    # and a directory covered by a root above needs no separate pass.
+    $refuseTargets = @()
+    foreach ($override in @($env:OMP_LOGS_DIR, $env:OMP_RUN_DIR)) {
+        if ([string]::IsNullOrWhiteSpace($override)) { continue }
+        $candidate = $override.Trim()
+        if ($candidate -eq "~") { $candidate = $env:USERPROFILE }
+        elseif ($candidate -match '^[~][\\/]') { $candidate = Join-Path $env:USERPROFILE $candidate.Substring(2) }
+        if (-not [System.IO.Path]::IsPathRooted($candidate)) { continue }
+        $full = [System.IO.Path]::GetFullPath($candidate)
+        if (-not (Test-Path -LiteralPath $full -PathType Container)) { continue }
+        $covered = $false
+        foreach ($listed in $targets) {
+            if ($full -eq $listed -or $full.StartsWith($listed.TrimEnd($sep) + $sep, [System.StringComparison]::OrdinalIgnoreCase)) { $covered = $true; break }
+        }
+        if ($covered) { continue }
+        $base = [System.IO.Path]::GetFileName($full.TrimEnd($sep))
+        if ($base -eq 'omp' -or $base -eq 'oh-my-pi') {
+            if ($homeFull.StartsWith($full.TrimEnd($sep) + $sep, [System.StringComparison]::OrdinalIgnoreCase)) {
+                throw "Refusing to delete omp's state at ${full}: it contains your profile directory (check PI_CONFIG_DIR)"
+            }
+            if ($targets -notcontains $full) { $targets += $full }
+        } elseif ($refuseTargets -notcontains $full) {
+            $refuseTargets += $full
+        }
+    }
+    if ($targets.Count -eq 0 -and $refuseTargets.Count -eq 0) {
+        return
     }
 
     if (-not $Purge) {
@@ -511,7 +558,9 @@ function Remove-OmpState {
         $nonInteractive = [Environment]::GetCommandLineArgs() | Where-Object { $_ -match '^-noni' }
         if ([Environment]::UserInteractive -and -not [Console]::IsInputRedirected -and -not $nonInteractive) {
             Write-Host ""
-            Write-Host "omp's state is stored in $stateRoot"
+            Write-Host "omp's state is stored in:"
+            $targets | ForEach-Object { Write-Host "  $_" }
+            $refuseTargets | ForEach-Object { Write-Host "  $_ (not removed: OMP_* dir is not named 'omp' or 'oh-my-pi')" }
             Write-Host "It holds your sessions, settings, credentials, caches and the git"
             Write-Host "worktrees omp created, which may contain uncommitted work."
             $answer = Read-Host "Delete it too? [y/N]"
@@ -519,14 +568,29 @@ function Remove-OmpState {
         }
         if (-not $confirmed) {
             Write-Host ""
-            Write-Host "Kept omp's state (sessions, settings, credentials, caches, worktrees) in $stateRoot"
+            Write-Host "Kept omp's state (sessions, settings, credentials, caches, worktrees) in:"
+            $targets | ForEach-Object { Write-Host "  $_" }
+            $refuseTargets | ForEach-Object { Write-Host "  $_ (not removed: OMP_* dir is not named 'omp' or 'oh-my-pi')" }
             Write-Host "To delete it as well, re-run with -Purge."
             return
         }
     }
 
-    Remove-OmpPath $stateRoot
-    Write-Host "[OK] Deleted omp's state" -ForegroundColor Green
+    foreach ($target in $targets) {
+        # A parent target removed earlier may already have taken this child
+        # (e.g. OMP_LOGS_DIR under the config root); skip it so one missing
+        # path cannot stop the remaining cleanup.
+        if (-not (Test-Path -LiteralPath $target)) { continue }
+        Remove-OmpPath $target
+    }
+    if ($Purge) {
+        foreach ($refused in $refuseTargets) {
+            Write-Host "Refusing to remove ${refused}: OMP_* dir is not named 'omp' or 'oh-my-pi'"
+        }
+    }
+    if ($targets.Count -gt 0) {
+        Write-Host "[OK] Deleted omp's state" -ForegroundColor Green
+    }
 }
 
 function Uninstall-Omp {

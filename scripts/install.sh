@@ -491,6 +491,21 @@ remove_path() {
     rm -rf -- "$1"
 }
 
+# Resolve an explicit OMP_LOGS_DIR / OMP_RUN_DIR value the way omp does:
+# absolute passes through, `~`/`~/` expands against $HOME, anything else
+# (empty, relative) is rejected. Prints the directory, or nothing.
+resolve_override_dir() {
+    case "${1:-}" in
+        "") return 1 ;;
+        /*) printf '%s' "$1" ;;
+        "~") printf '%s' "$HOME" ;;
+        # The backslash keeps `~` literal: an unquoted `~/` pattern would
+        # tilde-expand to $HOME before the strip and miss the real dir.
+        "~/"*) printf '%s' "$HOME/${1#\~/}" ;;
+        *) return 1 ;; # relative values are ignored by omp
+    esac
+}
+
 # Remove what an update can leave beside launcher $1: omp's self-update
 # temporaries and backups (<name>.<timestamp>.<pid>[.<seq>].bak|.new|.patch,
 # legacy <name>.bak and <name>.new) and this script's .omp.download.<pid>.
@@ -591,8 +606,13 @@ assert_safe_state_root() {
 
 # Delete omp's state directories with --purge, or when an interactive user
 # confirms; otherwise keep them and say how to delete them. They are the config
-# root ($HOME/$PI_CONFIG_DIR, default ~/.omp) and any $XDG_*_HOME/omp that
-# `omp config init-xdg` moved state to.
+# root ($HOME/$PI_CONFIG_DIR, default ~/.omp), every $XDG_*_HOME/omp root (the
+# XDG state default ~/.local/state/omp applies even when XDG_STATE_HOME is
+# unset), and the runtime root ($XDG_RUNTIME_DIR/omp, else $TMPDIR/omp on
+# macOS). The union is purged: no precedence is evaluated here, so nothing
+# active is left behind. The explicit OMP_LOGS_DIR / OMP_RUN_DIR locations are
+# removed outright only when omp-owned by name (basename `omp` or `oh-my-pi`);
+# anything else is printed and refused.
 remove_state() {
     set --
     state_root="$HOME/${PI_CONFIG_DIR:-.omp}"
@@ -600,14 +620,56 @@ remove_state() {
         assert_safe_state_root "$state_root"
         set -- "$state_root"
     fi
-    for xdg_home in "${XDG_DATA_HOME:-}" "${XDG_STATE_HOME:-}" "${XDG_CACHE_HOME:-}"; do
-        [ -n "$xdg_home" ] && [ -d "$xdg_home/omp" ] || continue
+    # Sockets and locks live outside the data/state/cache roots, so collect the
+    # runtime candidate (absolute only, per the XDG spec) alongside the
+    # explicit overrides.
+    runtime_dir=""
+    case "${XDG_RUNTIME_DIR:-}" in
+        /*) runtime_dir="${XDG_RUNTIME_DIR%/}/omp" ;;
+    esac
+    if [ -z "$runtime_dir" ] && [ "$(uname -s)" = "Darwin" ]; then
+        case "${TMPDIR:-}" in
+            /*) runtime_dir="${TMPDIR%/}/omp" ;;
+        esac
+    fi
+    if [ -n "$runtime_dir" ] && [ -d "$runtime_dir" ]; then
+        assert_safe_state_root "$runtime_dir"
+        set -- "$@" "$runtime_dir"
+    fi
+    for xdg_home in "${XDG_DATA_HOME:-$HOME/.local/share}" "${XDG_STATE_HOME:-$HOME/.local/state}" "${XDG_CACHE_HOME:-$HOME/.cache}"; do
+        [ -d "$xdg_home/omp" ] || continue
         for listed in "$@"; do
             [ "$listed" = "$xdg_home/omp" ] && continue 2
         done
+        assert_safe_state_root "$xdg_home/omp"
         set -- "$@" "$xdg_home/omp"
     done
-    [ $# -gt 0 ] || return 0
+    # Explicit overrides are removed outright only when omp-owned by name
+    # (basename `omp` or `oh-my-pi`): anything else is printed and refused.
+    # A directory already covered by a root above needs no separate pass.
+    # Newline-separated entries.
+    refuse_list=""
+    for extra in "${OMP_LOGS_DIR:-}" "${OMP_RUN_DIR:-}"; do
+        extra_dir="$(resolve_override_dir "$extra")" || continue
+        [ -d "$extra_dir" ] || continue
+        for listed in "$@"; do
+            [ "$extra_dir" = "$listed" ] && continue 2
+            case "$extra_dir/" in
+                "$listed/"*) continue 2 ;;
+            esac
+        done
+        base="${extra_dir%/}"
+        base="${base##*/}"
+        case "$base" in
+            omp|oh-my-pi)
+                assert_safe_state_root "$extra_dir"
+                set -- "$@" "$extra_dir" ;;
+            *)
+                refuse_list="${refuse_list}${extra_dir}
+" ;;
+        esac
+    done
+    [ $# -gt 0 ] || [ -n "$refuse_list" ] || return 0
 
     if [ -z "$PURGE" ]; then
         confirmed=""
@@ -616,7 +678,11 @@ remove_state() {
         if [ -t 0 ]; then
             echo ""
             echo "omp's state is stored in:"
-            printf '  %s\n' "$@"
+            if [ $# -gt 0 ]; then printf '  %s\n' "$@"; fi
+            printf '%s' "$refuse_list" | while IFS= read -r item; do
+                [ -n "$item" ] || continue
+                echo "  $item (not removed: OMP_* dir is not named 'omp' or 'oh-my-pi')"
+            done
             echo "It holds your sessions, settings, credentials, caches and the git"
             echo "worktrees omp created, which may contain uncommitted work."
             printf 'Delete it too? [y/N] '
@@ -628,7 +694,11 @@ remove_state() {
         if [ -z "$confirmed" ]; then
             echo ""
             echo "Kept omp's state (sessions, settings, credentials, caches, worktrees):"
-            printf '  %s\n' "$@"
+            if [ $# -gt 0 ]; then printf '  %s\n' "$@"; fi
+            printf '%s' "$refuse_list" | while IFS= read -r item; do
+                [ -n "$item" ] || continue
+                echo "  $item (not removed: OMP_* dir is not named 'omp' or 'oh-my-pi')"
+            done
             echo "To delete it as well, re-run with --purge."
             return 0
         fi
@@ -637,7 +707,15 @@ remove_state() {
     for state_dir in "$@"; do
         remove_path "$state_dir"
     done
-    echo "✓ Deleted omp's state"
+    if [ -n "$PURGE" ]; then
+        printf '%s' "$refuse_list" | while IFS= read -r item; do
+            [ -n "$item" ] || continue
+            echo "Refusing to remove $item: OMP_* dir is not named 'omp' or 'oh-my-pi'"
+        done
+    fi
+    if [ $# -gt 0 ]; then
+        echo "✓ Deleted omp's state"
+    fi
 }
 
 # Remove what this script installs (the binary in INSTALL_DIR or the bun global

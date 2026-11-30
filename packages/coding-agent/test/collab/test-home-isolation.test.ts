@@ -19,6 +19,7 @@ import {
 	getAgentDir,
 	getConfigDirName,
 	getConfigRootDir,
+	getRunDir,
 	pathIsWithin,
 	refreshDirsFromEnv,
 	removeWithRetries,
@@ -95,8 +96,12 @@ describe("collab test home isolation", () => {
 			expect(pathIsWithin(realConfigDir, replicaPath, { throughMissing: true })).toBe(false);
 			expect(await Bun.file(replicaPath).exists()).toBe(true);
 			const runtimeDir = collabHostsRuntimeDir();
-			expect(runtimeDir).toBe(path.join(isolatedHome, getConfigDirName(), "run", "collab-hosts"));
-			expect((await listCollabHosts()).map(entry => entry.instanceId)).toContain(host.instanceId);
+			// Discovery follows the shared run root (XDG-pinned into the temp home
+			// by the relay helper), never a hard-coded config-root path.
+			expect(runtimeDir).toBe(path.join(getRunDir(), "collab-hosts"));
+			expect(pathIsWithin(realConfigDir, runtimeDir, { throughMissing: true })).toBe(false);
+			const hosts = await listCollabHosts();
+			expect(hosts.map(entry => entry.instanceId)).toContain(host.instanceId);
 		} finally {
 			await guest.leave("test done").catch(() => {});
 			await host.stop("test done");

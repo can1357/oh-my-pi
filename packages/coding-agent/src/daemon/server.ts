@@ -17,6 +17,7 @@ import {
 	daemonEndpoint,
 	daemonHandoverPath,
 	daemonLockPath,
+	daemonStateDir,
 	daemonTcpAddress,
 	daemonTokenPath,
 } from "./paths";
@@ -545,6 +546,7 @@ export async function startDaemonFromEnvironment(): Promise<void> {
 	const resumed = process.env[DAEMON_RESUME_ENV] !== undefined;
 	delete process.env[DAEMON_RESUME_ENV];
 	await fs.mkdir(daemonDir(), { recursive: true, mode: 0o700 });
+	await fs.mkdir(daemonStateDir(), { recursive: true, mode: 0o700 });
 	// Native lock: the OS releases it however this process ends. A re-exec'd image waits out a daemon stepping aside.
 	const lock = await acquireDaemonLock(resumed ? LOCK_HANDOVER_TIMEOUT_MS : 0);
 	if (!lock) {

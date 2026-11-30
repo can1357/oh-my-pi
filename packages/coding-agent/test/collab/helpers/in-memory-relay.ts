@@ -14,6 +14,7 @@
  */
 import { type Mock, spyOn } from "bun:test";
 import * as os from "node:os";
+import * as path from "node:path";
 import { rewriteEnvelopePeer, unpackEnvelope } from "@oh-my-pi/pi-coding-agent/collab/protocol";
 import { refreshDirsFromEnv, TempDir } from "@oh-my-pi/pi-utils";
 
@@ -26,6 +27,24 @@ const RealHomedir = os.homedir();
 
 let relayHomeDir: TempDir | null = null;
 let relayHomedirSpy: Mock<typeof os.homedir> | null = null;
+/** Ambient dir env saved while the relay home redirects XDG resolution. */
+let relaySavedDirEnv: Map<string, string | undefined> | null = null;
+
+/**
+ * Dir env keys pinned into the relay home so run-state/logs resolution
+ * (`getRunDir()`, `getLogsDir()`) stays inside the temp home instead of the
+ * ambient environment (e.g. `XDG_RUNTIME_DIR=/run/user/$UID` on Linux, which
+ * would otherwise share collab discovery across suites and leak outside the
+ * isolated home).
+ */
+const RELAY_DIR_ENV_KEYS = [
+	"XDG_CONFIG_HOME",
+	"XDG_STATE_HOME",
+	"XDG_CACHE_HOME",
+	"XDG_RUNTIME_DIR",
+	"OMP_LOGS_DIR",
+	"OMP_RUN_DIR",
+] as const;
 
 export class FakeWebSocket {
 	static readonly CONNECTING = 0;
@@ -171,6 +190,16 @@ export function installTestCollabHome(): void {
 	if (os.homedir() === RealHomedir) {
 		relayHomeDir ??= TempDir.createSync("@omp-relay-home-");
 		relayHomedirSpy ??= spyOn(os, "homedir").mockReturnValue(relayHomeDir.path());
+		if (!relaySavedDirEnv) {
+			relaySavedDirEnv = new Map(RELAY_DIR_ENV_KEYS.map(key => [key, process.env[key]]));
+			const home = relayHomeDir.path();
+			process.env.XDG_CONFIG_HOME = path.join(home, ".config");
+			process.env.XDG_STATE_HOME = path.join(home, ".local/state");
+			process.env.XDG_CACHE_HOME = path.join(home, ".cache");
+			process.env.XDG_RUNTIME_DIR = path.join(home, "run");
+			delete process.env.OMP_LOGS_DIR;
+			delete process.env.OMP_RUN_DIR;
+		}
 		refreshDirsFromEnv();
 	}
 }
@@ -182,10 +211,20 @@ export function installTestCollabHome(): void {
 export function uninstallTestCollabHome(): void {
 	const homeDir = relayHomeDir;
 	const homedirSpy = relayHomedirSpy;
+	const savedDirEnv = relaySavedDirEnv;
 	relayHomeDir = null;
 	relayHomedirSpy = null;
+	relaySavedDirEnv = null;
 	if (homedirSpy) {
 		homedirSpy.mockRestore();
+	}
+	if (savedDirEnv) {
+		for (const [key, value] of savedDirEnv) {
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		}
+	}
+	if (homedirSpy || savedDirEnv) {
 		refreshDirsFromEnv();
 	}
 	homeDir?.removeSync();
