@@ -17,18 +17,13 @@ export interface ObservationEntry {
 	states: string[];
 }
 
+type PageViewport = { width: number; height: number; deviceScaleFactor?: number };
+
 export interface Observation {
 	url: string;
 	title?: string;
-	viewport: { width: number; height: number; deviceScaleFactor?: number };
-	scroll: {
-		x: number;
-		y: number;
-		width: number;
-		height: number;
-		scrollWidth: number;
-		scrollHeight: number;
-	};
+	viewport: PageViewport;
+	scroll: { x: number; y: number; width: number; height: number; scrollWidth: number; scrollHeight: number };
 	elements: ObservationEntry[];
 }
 
@@ -98,54 +93,43 @@ export function isMissingPageGlobal(error: unknown): boolean {
 	return Array.isArray(rejections) && rejections.some(isMissingPageGlobal);
 }
 
+/** Init fields every worker mode takes. */
+interface WorkerInitCommon {
+	browserWSEndpoint: string;
+	safeDir: string;
+	/** The tab's upload staging folder, which outlives a recycled worker; see `UploadStaging`. */
+	uploadDir: string;
+	viewport?: Viewport;
+	dialogs?: "accept" | "dismiss";
+	/** Hostname patterns allowed for every page request. */
+	allowedDomains?: string[];
+	/** Document-start JavaScript sources registered before navigation. */
+	initScripts?: string[];
+	/** Absolute directory enabled for completed downloads. */
+	downloadsPath?: string;
+	/** Explicit tab user agent applied during worker initialization. */
+	userAgent?: string;
+	/** Ignore invalid HTTPS certificates for this page. */
+	insecure?: boolean;
+	/**
+	 * The browser draws its windows on the user's screen, so a call can raise native ones, and this tab list says
+	 * whether the call's tab is the one in front of its window. Unset for a headless browser (whose recycled tabs
+	 * attach too) and for a browser whose tab list cannot say.
+	 */
+	frontTab?: FrontTabSource;
+	/** Known local browser process, used to reject another app at the same screen frame. */
+	browserPid?: number;
+}
+
 export type WorkerInitPayload =
-	| {
+	| (WorkerInitCommon & {
 			mode: "headless";
-			browserWSEndpoint: string;
-			safeDir: string;
-			/** The tab's upload staging folder, which outlives a recycled worker; see `UploadStaging`. */
-			uploadDir: string;
 			/** Keep the page tied to an OMP-owned worker without pinning a visible window's layout viewport. */
 			emulateViewport?: boolean;
-			viewport?: Viewport;
-			dialogs?: "accept" | "dismiss";
-			/** Hostname patterns allowed for every page request. */
-			allowedDomains?: string[];
-			/** Document-start JavaScript sources registered before navigation. */
-			initScripts?: string[];
-			/** Absolute directory enabled for completed downloads. */
-			downloadsPath?: string;
-			/** Explicit tab user agent applied during worker initialization. */
-			userAgent?: string;
-			/** Ignore invalid HTTPS certificates for this page. */
-			insecure?: boolean;
-			/**
-			 * The browser draws its windows on the user's screen (a visible launch), so a call can raise native ones, and
-			 * this tab list says whether the call's tab is the one in front of its window.
-			 */
-			frontTab?: FrontTabSource;
-			/** Known local browser process, used to reject another app at the same screen frame. */
-			browserPid?: number;
-	  }
-	| {
+	  })
+	| (WorkerInitCommon & {
 			mode: "attach";
-			browserWSEndpoint: string;
-			safeDir: string;
-			/** The tab's upload staging folder, which outlives a recycled worker; see `UploadStaging`. */
-			uploadDir: string;
 			page: AttachPage;
-			viewport?: Viewport;
-			dialogs?: "accept" | "dismiss";
-			/** Hostname patterns allowed for every page request. */
-			allowedDomains?: string[];
-			/** Document-start JavaScript sources registered before navigation. */
-			initScripts?: string[];
-			/** Absolute directory enabled for completed downloads. */
-			downloadsPath?: string;
-			/** Explicit tab user agent applied during worker initialization. */
-			userAgent?: string;
-			/** Ignore invalid HTTPS certificates for this page. */
-			insecure?: boolean;
 			/**
 			 * Post-timeout recycle: before adopting the page, dismiss any open JS dialog and
 			 * stop a pending navigation so a blocked target cannot stall worker init (which
@@ -163,19 +147,11 @@ export type WorkerInitPayload =
 			/** The browser is the omp relay: downloads arrive as page events, and the relay names where Chrome saved them. */
 			relay?: boolean;
 			/**
-			 * The browser draws its windows on the user's screen, so a call can raise native ones, and this tab list says
-			 * whether the call's tab is the one in front of its window. Unset for a headless browser, whose recycled tabs
-			 * attach too, and for a browser whose tab list cannot say.
-			 */
-			frontTab?: FrontTabSource;
-			/**
 			 * The adopted tab was opened in front of its window, so it has been shown: a recycled managed browser tab,
 			 * which a headless-mode worker opened that way.
 			 */
 			openedInFront?: boolean;
-			/** Known local browser process, used to reject another app at the same screen frame. */
-			browserPid?: number;
-	  };
+	  });
 
 /** Result of one host tool requested by browser-run JavaScript. */
 export type ToolReply = { ok: true; value: unknown } | { ok: false; error: RunErrorPayload };
@@ -191,7 +167,7 @@ export type WorkerInbound =
 export interface ReadyInfo {
 	url: string;
 	title?: string;
-	viewport: { width: number; height: number; deviceScaleFactor?: number };
+	viewport: PageViewport;
 	targetId: string;
 	/** Other extensions' frames the omp relay hid in the tab before this worker adopted it. */
 	hiddenFrames?: HiddenFrame[];
@@ -242,29 +218,22 @@ export interface RunErrorPayload {
 }
 
 export type WorkerOutbound =
-	| {
-			/**
-			 * Puppeteer loaded, browser connected. Sent before page acquisition so the supervisor's cold-start budget
-			 * bounds only the realm setup (cold import + connect); page creation runs under the ready wait.
-			 */
-			type: "setup";
-	  }
-	| {
-			/**
-			 * The headless page was created (before the potentially slow post-creation CDP work such as stealth and
-			 * viewport). Lets the supervisor close exactly this target if it kills the worker during init — a killed
-			 * worker can't clean up after itself.
-			 */
-			type: "page-created";
-			targetId: string;
-	  }
-	| {
-			/**
-			 * The page closed while omp was not closing it. Not sent once the worker stops; a supervisor that cannot
-			 * see the page in the browser's target list (a connection-scoped page) releases the tab on it.
-			 */
-			type: "page-closed";
-	  }
+	/**
+	 * Puppeteer loaded, browser connected. Sent before page acquisition so the supervisor's cold-start budget
+	 * bounds only the realm setup (cold import + connect); page creation runs under the ready wait.
+	 */
+	| { type: "setup" }
+	/**
+	 * The headless page was created (before the potentially slow post-creation CDP work such as stealth and
+	 * viewport). Lets the supervisor close exactly this target if it kills the worker during init — a killed
+	 * worker can't clean up after itself.
+	 */
+	| { type: "page-created"; targetId: string }
+	/**
+	 * The page closed while omp was not closing it. Not sent once the worker stops; a supervisor that cannot
+	 * see the page in the browser's target list (a connection-scoped page) releases the tab on it.
+	 */
+	| { type: "page-closed" }
 	| { type: "ready"; info: ReadyInfo }
 	| { type: "init-failed"; error: RunErrorPayload }
 	| ({ type: "result"; id: string } & RunOutcome)

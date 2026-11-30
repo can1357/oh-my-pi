@@ -1,10 +1,4 @@
-/**
- * Terminal look of the sign-in scene (`term.role` `omp.setup.sign-in`): the
- * intro over the provider sheet and the last sign-in's outcome under it,
- * the sheet cut to the rows left; or the login dialog, whose middle gives
- * way on short screens (the head keeps its title and first link row, the
- * tail the live step).
- */
+/** Setup sign-in scene (`omp.setup.sign-in`): the provider sheet with intro and outcome, or the login dialog. */
 import { type Block, defineRolePainter } from "@oh-my-pi/pi-tui/term/paint";
 import { wrap } from "@oh-my-pi/pi-tui/text/width";
 

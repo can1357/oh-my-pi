@@ -10,7 +10,13 @@
 import { formatCount, isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { JSXNode } from "@oh-my-pi/pi-tui";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
-import { type FormAnswer, fieldQuestions, type OptionNote } from "../../tools/html-form/data";
+import {
+	cardQuestion,
+	type FormAnswer,
+	fieldQuestions,
+	formContext,
+	type OptionNote,
+} from "../../tools/html-form/data";
 import { type HtmlForm, parseHtmlForm } from "../../tools/html-form/parse";
 import type { ToolHead, ToolPresenter, ToolView } from "./contract";
 import { resultText } from "./default";
@@ -115,10 +121,20 @@ function askHead(question: string | undefined, meta?: string): ToolHead {
 	return { title: "Ask", ...(first ? { target: first } : {}), targetKind: "text", ...(meta ? { meta: [meta] } : {}) };
 }
 
+/** A `<booldeck>` deck's head: the form's text above the deck (else its first card's question), `N cards`. */
+function deckHead(form: HtmlForm | undefined): ToolHead | undefined {
+	const first = form?.cards[0];
+	if (!form || !first) return undefined;
+	return askHead(formContext(form)[0] ?? cardQuestion(first), formatCount("card", form.cards.length));
+}
+
 function namedQuestions(form: HtmlForm | undefined): string[] {
 	if (!form) return [];
 	const questions = fieldQuestions(form);
-	return form.fields.flatMap(field => (field.name ? [questions.get(field) ?? field.name] : []));
+	return [
+		...form.fields.flatMap(field => (field.name ? [questions.get(field) ?? field.name] : [])),
+		...form.cards.flatMap(card => (card.name ? [cardQuestion(card)] : [])),
+	];
 }
 
 function AnswerSection(props: {
@@ -155,9 +171,12 @@ function AnswerSection(props: {
 export const askPresenter: ToolPresenter<AskArgs, AskDetails> = {
 	merge: true,
 	call(args): ToolView {
-		const questions = namedQuestions(argsForm(args));
+		const form = argsForm(args);
+		const questions = namedQuestions(form);
 		return {
-			head: askHead(questions[0], questions.length > 1 ? formatCount("field", questions.length) : undefined),
+			head:
+				deckHead(form) ??
+				askHead(questions[0], questions.length > 1 ? formatCount("field", questions.length) : undefined),
 			inline: true,
 			body: <text spans={[{ t: "Waiting for your answer…", s: "muted" }]} />,
 			term: { look: "ask" } satisfies AskTerm,
@@ -185,7 +204,9 @@ export const askPresenter: ToolPresenter<AskArgs, AskDetails> = {
 		const notesOf = (answer: FormAnswer): OptionNote[] =>
 			notes.filter(note => note.name === answer.name && note.question === answer.question);
 		return {
-			head: askHead(answers[0]?.question, answers.length > 1 ? formatCount("question", answers.length) : undefined),
+			head:
+				deckHead(form) ??
+				askHead(answers[0]?.question, answers.length > 1 ? formatCount("question", answers.length) : undefined),
 			...(timedOut ? { tone: "warning" as const } : {}),
 			body: [
 				answers.map((answer, index) => (

@@ -22,7 +22,7 @@
 use std::borrow::Cow;
 
 use xutf::{
-	GeneralCategory, GeneralCategoryGroup, IntoUnicodeNormalized, ToUnicodeNormalized, Ucd,
+	GeneralCategory, GeneralCategoryGroup, IntoUnicodeNormalized, ToUnicodeNormalized, Ucd, Unit,
 	canonical_combining_class, is_nfc, is_nfc_codepoints,
 };
 
@@ -31,7 +31,7 @@ use super::constants::{
 	is_funny_space, is_punct_sym, is_stripped_control, is_stripped_private, is_symbol_letter,
 	is_variation_selector,
 };
-use crate::utok::utf::Unit;
+use crate::utok::{chars, decode, utf8_units};
 
 /// The stream class of one codepoint.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -192,42 +192,21 @@ fn fold_chars(chars: impl Iterator<Item = char>, fold_quotes: bool, cap: usize) 
 /// `units` reinterpreted as `&str` when the flavor is UTF-8 and the bytes are
 /// valid — the common case, which keeps [`nfc`]'s borrowed fast path.
 fn as_str<U: Unit>(units: &[U]) -> Option<&str> {
-	std::str::from_utf8(U::as_utf8(units)?).ok()
-}
-
-/// Codepoints decoded permissively off raw units (utf.rs semantics: malformed
-/// sequences and lone surrogates yield U+FFFD, consuming minimally).
-struct UnitChars<'a, U: Unit> {
-	units: &'a [U],
-	pos:   usize,
-}
-
-impl<U: Unit> Iterator for UnitChars<'_, U> {
-	type Item = char;
-
-	#[inline]
-	fn next(&mut self) -> Option<char> {
-		if self.pos >= self.units.len() {
-			return None;
-		}
-		let (c, n) = U::decode(self.units, self.pos);
-		self.pos += n;
-		Some(c)
-	}
+	std::str::from_utf8(utf8_units(units)?).ok()
 }
 
 /// [`nfc`] over any input flavor. Valid UTF-8 keeps the borrowed fast path;
-/// UTF-16/UTF-32 (and malformed UTF-8) decode permissively straight into the
-/// folding loop when the stream is already NFC (the common case, one pass);
-/// only NFC-dirty input pays a materialize-and-compose round.
+/// UTF-16/UTF-32 decode ([`chars`]) straight into the folding loop when the
+/// stream is already NFC (the common case, one pass); only NFC-dirty input
+/// pays a materialize-and-compose round.
 pub fn nfc_units<U: Unit>(units: &[U], fold_quotes: bool) -> Cow<'_, str> {
 	if let Some(text) = as_str(units) {
 		return nfc(text, fold_quotes);
 	}
-	if is_nfc_codepoints(UnitChars { units, pos: 0 }.map(u32::from)) {
-		return Cow::Owned(fold_chars(UnitChars { units, pos: 0 }, fold_quotes, units.len()));
+	if is_nfc_codepoints(chars(units).map(u32::from)) {
+		return Cow::Owned(fold_chars(chars(units), fold_quotes, units.len()));
 	}
-	let composed: String = UnitChars { units, pos: 0 }.collect::<String>().into_nfc();
+	let composed: String = chars(units).collect::<String>().into_nfc();
 	let folded = fold_chars(composed.chars(), fold_quotes, composed.len());
 	Cow::Owned(folded)
 }
@@ -711,7 +690,7 @@ fn contraction_seam(s: &str, r: &Run, prev: Option<&Run>, prev2: Option<&Run>) -
 /// Whether raw (pre-normalization) units supply the leading space the frame
 /// absorbs. A space a fold produced or exposed is not absorbed.
 pub fn raw_head_space_units<U: Unit>(units: &[U]) -> bool {
-	!units.is_empty() && U::decode(units, 0).0 == ' '
+	!units.is_empty() && decode(units, 0).0 == ' '
 }
 
 /// `units` with the trailing ASCII-whitespace run removed (the v5 frame
@@ -719,19 +698,10 @@ pub fn raw_head_space_units<U: Unit>(units: &[U]) -> bool {
 /// standalone character in every flavor — never a UTF-8 continuation byte or
 /// half a surrogate pair — so suffix trimming equals trimming decoded text.
 pub fn trim_end_ws<U: Unit>(units: &[U]) -> &[U] {
-	let Some(&last) = units.last() else {
-		return units;
-	};
-	let mut buf = [last; 4];
-	let ws: [U; 6] = [' ', '\t', '\n', '\r', '\u{0b}', '\u{0c}'].map(|c| {
-		let n = U::encode(c, &mut buf);
-		debug_assert_eq!(n, 1, "ASCII must encode as one unit");
-		buf[0]
-	});
-	let mut end = units.len();
-	while end > 0 && ws.contains(&units[end - 1]) {
-		end -= 1;
-	}
+	let end = units
+		.iter()
+		.rposition(|unit| !matches!(unit.to_u32(), 0x09..=0x0d | 0x20))
+		.map_or(0, |last| last + 1);
 	&units[..end]
 }
 

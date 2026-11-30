@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
-import { stripVTControlCharacters } from "node:util";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { SessionStatusLine } from "@oh-my-pi/pi-coding-agent/modes/interactive/status-line";
 import { quotaFromReports } from "@oh-my-pi/pi-coding-agent/modes/interactive/status-quota";
 import { statusLineHost } from "@oh-my-pi/pi-coding-agent/modes/status-line-host";
 import type { StatusQuota } from "@oh-my-pi/pi-coding-agent/ui/status/facts";
@@ -14,6 +14,8 @@ import {
 	statusLine,
 	statusSession,
 } from "./helpers/session-status-line";
+
+const HOUR = 3_600_000;
 
 beforeAll(async () => {
 	resetSettingsForTest();
@@ -29,833 +31,360 @@ afterEach(() => {
 	vi.useRealTimers();
 });
 
-/** The `usage` segment for `ctx.usage` (the quota facts): visible and its text. */
-function renderUsage(ctx: { usage: unknown }): {
-	visible: boolean;
-	content: string;
-} {
-	const quota = (ctx.usage ?? undefined) as StatusQuota | undefined;
-	const content = segmentText("usage", statusFacts(quota ? { quota } : {}));
-	return { visible: content !== null, content: content ?? "" };
+/** The `usage` segment text for quota facts, or null while hidden. */
+function quotaText(quota?: StatusQuota): string | null {
+	return segmentText("usage", statusFacts(quota ? { quota } : {}));
+}
+
+interface ScopeOptions {
+	provider?: string;
+	modelId?: string;
+	activeIdentity?: { accountId?: string };
+	/** Durable row id the session router is pinned to (API-key account path). */
+	stickyCredentialId?: number;
 }
 
 /** The `usage` segment for the session's reports, scoped to the active provider, model and account. */
-function makeComponent(
-	reports: unknown,
-	options: {
-		provider?: string;
-		modelId?: string;
-		activeIdentity?: { accountId?: string; email?: string; projectId?: string };
-		/** Durable row id the session router is pinned to (API-key account path). */
-		stickyCredentialId?: number;
-	} = {},
-): {
-	refreshUsageInBackground(): void;
-	getTopBorder(width: number): { content: string };
-} {
+function usageText(reports: object[], options: ScopeOptions = {}): string {
 	const identity =
 		options.activeIdentity ??
 		(options.stickyCredentialId !== undefined ? { credentialId: options.stickyCredentialId } : undefined);
+	// Fixtures that omit the provider stand for the active one's reports.
+	const scoped = reports.map(report => ({ provider: options.provider ?? "test-provider", ...report }));
+	const quota = quotaFromReports(
+		scoped,
+		{ provider: options.provider, modelId: options.modelId, identity },
+		statusLineHost,
+		Date.now(),
+	);
+	return quotaText(quota) ?? "";
+}
+
+function lim(windowId: string, usedFraction: number, scope: object = {}, rest: object = {}) {
+	return { ...rest, scope: { windowId, ...scope }, amount: { usedFraction } };
+}
+
+const spark = { tier: "spark", modelId: "GPT-5.3-Codex-Spark" };
+const codexSparkReports = [
+	{
+		provider: "openai-codex",
+		limits: [lim("5h", 0, spark), lim("7d", 0.08), lim("7d", 0, spark)],
+	},
+];
+
+// Regression for #19456: with two stored opencode-go API-key credentials,
+// the segment must show the account the session router serves from (the
+// sticky credential row), not the first stored row's numbers.
+function opencodeGoReport(credentialId: number, weekly: number, monthly: number) {
+	const scope = { provider: "opencode-go" };
 	return {
-		refreshUsageInBackground: () => {},
-		getTopBorder: () => {
-			// Fixtures that omit the provider stand for the active one's reports.
-			const scoped = Array.isArray(reports)
-				? reports.map(report => ({
-						provider: options.provider ?? "test-provider",
-						...report,
-					}))
-				: reports;
-			const quota = quotaFromReports(
-				scoped,
-				{ provider: options.provider, modelId: options.modelId, identity },
-				statusLineHost,
-				Date.now(),
-			);
-			return {
-				content: segmentText("usage", statusFacts(quota ? { quota } : {})) ?? "",
-			};
-		},
+		provider: "opencode-go",
+		metadata: { credentialId },
+		limits: [
+			lim("7d", weekly, scope, { credentialId, window: { resetsAt: Date.now() + 150 * HOUR } }),
+			lim("monthly", monthly, scope, { credentialId, window: { resetsAt: Date.now() + 500 * HOUR } }),
+		],
 	};
 }
 
-async function flushUsageRefresh(): Promise<void> {
-	await flushStatus();
-}
-
 describe("usage status-line segment", () => {
-	it("renders untiered five-hour and seven-day limits", () => {
-		const result = renderUsage({
-			usage: {
-				fiveHour: { percent: 24, resetMinutes: 30 },
-				sevenDay: { percent: 8, resetHours: 141 },
-			},
+	it("renders untiered five-hour and seven-day limits with their reset times", () => {
+		const content = quotaText({
+			fiveHour: { percent: 24, resetMinutes: 30 },
+			sevenDay: { percent: 8, resetHours: 141 },
 		});
-		const content = stripVTControlCharacters(result.content);
-
-		expect(result.visible).toBe(true);
-		expect(content).toContain("5h");
-		expect(content).toContain("24%");
-		expect(content).toContain("30m");
-		expect(content).toContain("7d");
-		expect(content).toContain("8%");
-		expect(content).toContain("5d 21h");
+		for (const part of ["5h", "24%", "30m", "7d", "8%", "5d 21h"]) expect(content).toContain(part);
+		expect(quotaText({ fiveHour: { percent: 80 } })).not.toContain("7d");
 	});
 
-	it("renders tiered usage fetched from provider reports", async () => {
-		const now = Date.now();
-		const component = makeComponent([
-			{
-				limits: [
-					{
-						scope: { windowId: "5h", tier: "prolite" },
-						window: { resetsAt: now + 30 * 60_000 },
-						amount: { usedFraction: 0.24 },
-					},
-					{
-						scope: { windowId: "7d", tier: "prolite" },
-						window: { resetsAt: now + 141 * 3_600_000 },
-						amount: { usedFraction: 0.08 },
-					},
-				],
-			},
-		]);
-
-		component.refreshUsageInBackground();
-		await flushUsageRefresh();
-		const content = stripVTControlCharacters(component.getTopBorder(200).content);
-
-		expect(content).toContain("prolite");
-		expect(content).toContain("5h");
-		expect(content).toContain("24%");
-		expect(content).toContain("7d");
-		expect(content).toContain("8%");
-	});
-
-	it("selects one coherent scope for the active model", async () => {
-		const reports = [
-			{
-				provider: "openai-codex",
-				limits: [
-					{
-						scope: {
-							windowId: "5h",
-							tier: "spark",
-							modelId: "GPT-5.3-Codex-Spark",
-						},
-						amount: { usedFraction: 0 },
-					},
-					{ scope: { windowId: "7d" }, amount: { usedFraction: 0.08 } },
-					{
-						scope: {
-							windowId: "7d",
-							tier: "spark",
-							modelId: "GPT-5.3-Codex-Spark",
-						},
-						amount: { usedFraction: 0 },
-					},
-				],
-			},
-		];
-		const component = makeComponent(reports, {
-			provider: "openai-codex",
-			modelId: "gpt-5.6-sol",
-		});
-
-		component.refreshUsageInBackground();
-		await flushUsageRefresh();
-		const content = stripVTControlCharacters(component.getTopBorder(200).content);
-
-		expect(content).not.toContain("spark");
-		expect(content).not.toContain("5h");
-		expect(content).toContain("7d");
-		expect(content).toContain("8%");
-
-		const sparkComponent = makeComponent(reports, {
-			provider: "openai-codex",
-			modelId: "gpt-5.3-codex-spark",
-		});
-		sparkComponent.refreshUsageInBackground();
-		await flushUsageRefresh();
-		const sparkContent = stripVTControlCharacters(sparkComponent.getTopBorder(200).content);
-
-		expect(sparkContent).toContain("spark");
-		expect(sparkContent).toContain("5h");
-		expect(sparkContent).toContain("7d");
-		expect(sparkContent).not.toContain("8%");
-	});
-
-	it("labels untiered windows with the report's plan tier (Z.AI planType)", async () => {
-		const now = Date.now();
-		const component = makeComponent(
-			[
-				{
-					provider: "zai",
-					metadata: { planType: "pro" },
-					limits: [
-						{
-							scope: { provider: "zai", windowId: "5h" },
-							window: { resetsAt: now + 30 * 60_000 },
-							amount: { usedFraction: 0.21 },
-						},
-						{
-							scope: { provider: "zai", windowId: "7d" },
-							window: { resetsAt: now + 141 * 3_600_000 },
-							amount: { usedFraction: 0.05 },
-						},
-					],
-				},
-			],
-			{ provider: "zai" },
-		);
-
-		component.refreshUsageInBackground();
-		await flushUsageRefresh();
-		const content = stripVTControlCharacters(component.getTopBorder(200).content);
-
-		expect(content).toContain("pro");
-		expect(content).toContain("5h");
-		expect(content).toContain("21%");
-		expect(content).toContain("7d");
-		expect(content).toContain("5%");
-	});
-
-	it("keeps windows within the preferred untiered scope", async () => {
-		const component = makeComponent([
-			{
-				limits: [
-					{
-						scope: { windowId: "5h", tier: "stale" },
-						amount: { usedFraction: 0.5 },
-					},
-					{ scope: { windowId: "5h" }, amount: { usedFraction: 0.24 } },
-					{
-						scope: { windowId: "7d", tier: "prolite" },
-						amount: { usedFraction: 0.08 },
-					},
-				],
-			},
-		]);
-
-		component.refreshUsageInBackground();
-		await flushUsageRefresh();
-		const content = stripVTControlCharacters(component.getTopBorder(200).content);
-
-		expect(content).not.toContain("prolite");
-		expect(content).not.toContain("stale");
-		expect(content).toContain("5h");
-		expect(content).toContain("24%");
-		expect(content).not.toContain("7d");
-		expect(content).not.toContain("8%");
-	});
-
-	it("scopes fetched usage reports to the active provider and account", async () => {
-		const component = makeComponent(
-			[
-				{
-					provider: "anthropic",
-					limits: [
-						{ scope: { windowId: "5h" }, amount: { usedFraction: 0.99 } },
-						{ scope: { windowId: "7d" }, amount: { usedFraction: 0.98 } },
-					],
-				},
-				{
-					provider: "openai-codex",
-					metadata: { accountId: "other-account" },
-					limits: [
-						{
-							scope: { windowId: "5h", tier: "other" },
-							amount: { usedFraction: 0.66 },
-						},
-					],
-				},
-				{
-					provider: "openai-codex",
-					metadata: { accountId: "active-account" },
-					limits: [
-						{
-							scope: { windowId: "5h", tier: "prolite" },
-							amount: { usedFraction: 0.24 },
-						},
-						{
-							scope: { windowId: "7d", tier: "prolite" },
-							amount: { usedFraction: 0.08 },
-						},
-					],
-				},
-			],
-			{
-				provider: "openai-codex",
-				activeIdentity: { accountId: "active-account" },
-			},
-		);
-
-		component.refreshUsageInBackground();
-		await flushUsageRefresh();
-		const content = stripVTControlCharacters(component.getTopBorder(200).content);
-
-		expect(content).toContain("prolite");
-		expect(content).toContain("24%");
-		expect(content).toContain("8%");
-		expect(content).not.toContain("99%");
-		expect(content).not.toContain("98%");
-		expect(content).not.toContain("66%");
-		expect(content).not.toContain("other");
-	});
-
-	it("invalidates cached usage when the active provider changes", async () => {
-		vi.useFakeTimers();
-		let provider = "openai-codex";
-		const model = {
-			id: "model",
-			contextWindow: 1000,
-			provider,
-			input: ["text"],
-		};
-		const reports = [
-			{
-				provider: "anthropic",
-				limits: [{ scope: { windowId: "5h" }, amount: { usedFraction: 0.24 } }],
-			},
-			{
-				provider: "openai-codex",
-				metadata: { accountId: "active-account" },
-				limits: [
-					{
-						scope: { windowId: "5h", tier: "prolite" },
-						amount: { usedFraction: 0.8 },
-					},
-				],
-			},
-		];
-		const line = statusLine(
-			statusSession({
-				state: { messages: [], model },
-				model,
-				fetchUsageReports: async () => reports,
-				modelRegistry: {
-					isUsingSubscription: () => false,
-					authStorage: {
-						oauth: {
-							identity: (requestedProvider: string) =>
-								requestedProvider === provider && provider === "openai-codex"
-									? { accountId: "active-account" }
-									: undefined,
-						},
-					},
-				},
-			}),
-			{
-				preset: "custom",
-				leftSegments: [],
-				rightSegments: ["usage"],
-				sessionAccent: false,
-			},
-		);
-
-		lineText(line);
-		vi.advanceTimersByTime(2_000);
-		await flushUsageRefresh();
-		expect(lineText(line)).toContain("80%");
-
-		provider = "anthropic";
-		model.provider = provider;
-		line.refresh();
-
-		lineText(line);
-		await flushUsageRefresh();
-		expect(lineText(line)).not.toContain("80%");
-		vi.advanceTimersByTime(2_000);
-		await flushUsageRefresh();
-		expect(lineText(line)).toContain("24%");
-	});
-
-	it("invalidates cached usage when the active model changes within a provider", async () => {
-		vi.useFakeTimers();
-		const model = {
-			id: "gpt-5.6-sol",
-			contextWindow: 1000,
-			provider: "openai-codex",
-			input: ["text"],
-		};
-		const reports = [
-			{
-				provider: "openai-codex",
-				metadata: { accountId: "active-account" },
-				limits: [
-					{ scope: { windowId: "7d" }, amount: { usedFraction: 0.08 } },
-					{
-						scope: {
-							windowId: "5h",
-							tier: "spark",
-							modelId: "GPT-5.3-Codex-Spark",
-						},
-						amount: { usedFraction: 0.42 },
-					},
-					{
-						scope: {
-							windowId: "7d",
-							tier: "spark",
-							modelId: "GPT-5.3-Codex-Spark",
-						},
-						amount: { usedFraction: 0.11 },
-					},
-				],
-			},
-		];
-		const line = statusLine(
-			statusSession({
-				state: { messages: [], model },
-				model,
-				fetchUsageReports: async () => reports,
-				modelRegistry: {
-					isUsingSubscription: () => false,
-					authStorage: {
-						oauth: {
-							identity: (requestedProvider: string) =>
-								requestedProvider === "openai-codex" ? { accountId: "active-account" } : undefined,
-						},
-					},
-				},
-			}),
-			{
-				preset: "custom",
-				leftSegments: [],
-				rightSegments: ["usage"],
-				sessionAccent: false,
-			},
-		);
-
-		lineText(line);
-		vi.advanceTimersByTime(2_000);
-		await flushUsageRefresh();
-		const solContent = lineText(line);
-		expect(solContent).not.toContain("spark");
-		expect(solContent).not.toContain("5h");
-		expect(solContent).toContain("8%");
-
-		model.id = "gpt-5.3-codex-spark";
-		line.refresh();
-		lineText(line);
-		await flushUsageRefresh();
-		expect(lineText(line)).not.toContain("8%");
-		vi.advanceTimersByTime(2_000);
-		await flushUsageRefresh();
-		const sparkContent = lineText(line);
-		expect(sparkContent).toContain("spark");
-		expect(sparkContent).toContain("5h");
-		expect(sparkContent).toContain("42%");
-	});
-
-	it("keeps active-provider rate-limit header reports with account metadata", async () => {
-		const component = makeComponent(
-			[
-				{
-					provider: "anthropic",
-					metadata: { source: "ratelimit-headers", accountId: "other-account" },
-					limits: [{ scope: { windowId: "5h" }, amount: { usedFraction: 0.66 } }],
-				},
-				{
-					provider: "anthropic",
-					metadata: {
-						source: "ratelimit-headers",
-						accountId: "active-account",
-					},
-					limits: [
-						{ scope: { windowId: "5h" }, amount: { usedFraction: 0.24 } },
-						{ scope: { windowId: "7d" }, amount: { usedFraction: 0.08 } },
-					],
-				},
-			],
-			{
-				provider: "anthropic",
-				activeIdentity: { accountId: "active-account" },
-			},
-		);
-
-		component.refreshUsageInBackground();
-		await flushUsageRefresh();
-		const content = stripVTControlCharacters(component.getTopBorder(200).content);
-
-		expect(content).toContain("5h");
-		expect(content).toContain("24%");
-		expect(content).toContain("7d");
-		expect(content).toContain("8%");
-		expect(content).not.toContain("66%");
+	it("hides null usage and usage without visible windows", () => {
+		expect(quotaText()).toBeNull();
+		expect(quotaText({})).toBeNull();
 	});
 
 	it("sanitizes tier labels before rendering", () => {
-		const result = renderUsage({
-			usage: {
-				tier: "\u001b[31mbad\t tier\nvalue\u001b[0m",
-				fiveHour: { percent: 50 },
-			},
-		});
-		const content = stripVTControlCharacters(result.content);
-
-		expect(result.visible).toBe(true);
+		const content = quotaText({ tier: "\u001b[31mbad\t tier\nvalue\u001b[0m", fiveHour: { percent: 50 } });
 		expect(content).toContain("bad tier value");
-		expect(result.content).not.toContain("\u001b[31m");
-		expect(result.content).not.toContain("\t");
-		expect(result.content).not.toContain("\n");
+		expect(content).not.toMatch(/[\u001b\t\n]/);
 	});
 
-	it("hides null usage", () => {
-		const result = renderUsage({ usage: null });
-
-		expect(result.visible).toBe(false);
-		expect(result.content).toBe("");
-	});
-
-	it("hides usage without visible windows", () => {
-		const result = renderUsage({ usage: {} });
-
-		expect(result.visible).toBe(false);
-		expect(result.content).toBe("");
-	});
-
-	it("renders five-hour usage without seven-day usage", () => {
-		const result = renderUsage({ usage: { fiveHour: { percent: 80 } } });
-		const content = stripVTControlCharacters(result.content);
-
-		expect(result.visible).toBe(true);
-		expect(content).toContain("5h");
-		expect(content).toContain("80%");
-		expect(content).not.toContain("7d");
-	});
-
-	it("renders monthly Cursor usage when five-hour and seven-day windows are absent", () => {
-		const result = renderUsage({
-			usage: { monthly: { percent: 1.88, resetHours: 743 } },
-		});
-		const content = stripVTControlCharacters(result.content);
-
-		expect(result.visible).toBe(true);
-		expect(content).toContain("mo");
+	it("renders monthly Cursor usage floored like the dashboard when 5h/7d windows are absent", () => {
+		const content = quotaText({ monthly: { percent: 1.88, resetHours: 743 } });
 		// Match Cursor web dashboard flooring (1.88 → 1%), not Math.round → 2%.
-		expect(content).toContain("1%");
-		expect(content).not.toContain("2%");
-		expect(content).toContain("30d 23h");
-		expect(content).not.toContain("5h");
-		expect(content).not.toContain("7d");
-	});
-
-	it("keeps monthly Cursor personal usage from the active provider", async () => {
-		const component = makeComponent(
-			[
-				{
-					provider: "cursor",
-					limits: [
-						{
-							id: "cursor:usd:individual-plan",
-							scope: { windowId: "monthly" },
-							window: { id: "monthly", resetsAt: Date.now() + 743 * 3_600_000 },
-							amount: { usedFraction: 0.132 },
-						},
-					],
-				},
-			],
-			{ provider: "cursor" },
-		);
-
-		component.refreshUsageInBackground();
-		await flushUsageRefresh();
-		const content = stripVTControlCharacters(component.getTopBorder(200).content);
-
-		expect(content).toContain("mo");
-		expect(content).toContain("13%");
-	});
-
-	it("prefers Cursor personal dashboard rails over legacy monthly request limits", async () => {
-		const component = makeComponent(
-			[
-				{
-					provider: "cursor",
-					limits: [
-						{
-							id: "cursor:requests:gpt-4",
-							scope: { windowId: "monthly" },
-							amount: { usedFraction: 0.9 },
-						},
-						{
-							id: "cursor:usd:individual-auto",
-							scope: { windowId: "monthly" },
-							amount: { usedFraction: 0.0185 },
-						},
-					],
-				},
-			],
-			{ provider: "cursor" },
-		);
-
-		component.refreshUsageInBackground();
-		await flushUsageRefresh();
-		const content = stripVTControlCharacters(component.getTopBorder(200).content);
-
-		expect(content).toContain("mo");
-		expect(content).toContain("1%");
-		expect(content).not.toContain("90%");
-	});
-
-	it("renders all three OpenCode Go windows including monthly", async () => {
-		const now = Date.now();
-		const component = makeComponent(
-			[
-				{
-					provider: "opencode-go",
-					limits: [
-						{
-							id: "rolling-5h",
-							scope: { windowId: "5h" },
-							window: {
-								id: "5h",
-								durationMs: 5 * 3_600_000,
-								resetsAt: now + 90 * 60_000,
-							},
-							amount: { used: 12, usedFraction: 0.12, unit: "percent" },
-						},
-						{
-							id: "weekly",
-							scope: { windowId: "7d" },
-							window: {
-								id: "7d",
-								durationMs: 7 * 86_400_000,
-								resetsAt: now + 100 * 3_600_000,
-							},
-							amount: { used: 8, usedFraction: 0.08, unit: "percent" },
-						},
-						{
-							id: "monthly",
-							scope: { windowId: "monthly" },
-							window: { id: "monthly", resetsAt: now + 160 * 3_600_000 },
-							amount: { used: 42, usedFraction: 0.42, unit: "percent" },
-						},
-					],
-				},
-			],
-			{ provider: "opencode-go" },
-		);
-
-		component.refreshUsageInBackground();
-		await flushUsageRefresh();
-		const content = stripVTControlCharacters(component.getTopBorder(200).content);
-
-		expect(content).toContain("5h");
-		expect(content).toContain("12%");
-		expect(content).toContain("7d");
-		expect(content).toContain("8%");
-		expect(content).toContain("mo");
-		expect(content).toContain("42%");
-	});
-
-	it("renders an alibaba-token-plan monthly-only quota without a reported span", async () => {
-		const component = makeComponent(
-			[
-				{
-					provider: "alibaba-token-plan",
-					limits: [
-						{
-							id: "credits:monthly",
-							scope: { provider: "alibaba-token-plan", windowId: "monthly" },
-							window: {
-								id: "monthly",
-								label: "Monthly Credits",
-								resetsAt: Date.now() + 335 * 3_600_000,
-							},
-							amount: { used: 1.04, usedFraction: 0.0104, unit: "percent" },
-						},
-					],
-				},
-			],
-			{ provider: "alibaba-token-plan" },
-		);
-
-		component.refreshUsageInBackground();
-		await flushUsageRefresh();
-		const content = stripVTControlCharacters(component.getTopBorder(200).content);
-
-		expect(content).toContain("mo");
-		expect(content).toContain("1%");
-		expect(content).toContain("13d 23h");
-	});
-
-	it("does not render monthly usage for providers outside the single-bucket gate", async () => {
-		const component = makeComponent(
-			[
-				{
-					provider: "github-copilot",
-					limits: [
-						{
-							id: "copilot:premium",
-							scope: { windowId: "monthly" },
-							amount: { usedFraction: 0.42 },
-						},
-					],
-				},
-			],
-			{ provider: "github-copilot" },
-		);
-
-		component.refreshUsageInBackground();
-		await flushUsageRefresh();
-		const content = stripVTControlCharacters(component.getTopBorder(200).content);
-
-		expect(content).not.toContain("mo");
-		expect(content).not.toContain("42%");
+		for (const part of ["mo", "1%", "30d 23h"]) expect(content).toContain(part);
+		for (const part of ["2%", "5h", "7d"]) expect(content).not.toContain(part);
 	});
 
 	it("uses a distinct error color at the eighty-percent threshold", () => {
-		const percentToken = (percent: number) =>
+		const percentStyle = (percent: number) =>
 			segmentView(
 				"usage",
 				statusFacts({ quota: { fiveHour: { percent } } }),
 				effectiveStatusSettings({ preset: "custom" }),
 			)?.spans.find(span => span.t === `${percent}%`)?.s;
-
-		expect(percentToken(80)).toBe("error");
-		expect(percentToken(24)).not.toBe("error");
-		expect(percentToken(24)).toBeDefined();
+		expect(percentStyle(80)).toBe("error");
+		expect(percentStyle(24)).toBeDefined();
+		expect(percentStyle(24)).not.toBe("error");
 	});
 
-	it("maps non-canonical window ids onto subscription windows by reported span", async () => {
-		// Kimi-shaped rows: the burst window reports duration/timeUnit instead
-		// of a canonical id, and rows written before canonicalization keep the
-		// old id. The reported span still identifies the window.
-		const now = Date.now();
-		const component = makeComponent([
-			{
-				limits: [
-					{
-						scope: { windowId: "300time_unit_minute" },
-						window: { durationMs: 5 * 3_600_000, resetsAt: now + 30 * 60_000 },
-						amount: { usedFraction: 0.24 },
-					},
-					{
-						scope: { windowId: "weekly" },
-						window: {
-							durationMs: 7 * 86_400_000,
-							resetsAt: now + 141 * 3_600_000,
-						},
-						amount: { usedFraction: 0.08 },
-					},
-				],
-			},
-		]);
-
-		component.refreshUsageInBackground();
-		await flushUsageRefresh();
-		const content = stripVTControlCharacters(component.getTopBorder(200).content);
-
-		expect(content).toContain("5h");
-		expect(content).toContain("24%");
-		expect(content).toContain("7d");
-		expect(content).toContain("8%");
+	it.each<{ name: string; reports: object[]; options?: ScopeOptions; has: string[]; lacks?: string[] }>([
+		{
+			name: "selects the untiered scope for a model without its own windows",
+			reports: codexSparkReports,
+			options: { provider: "openai-codex", modelId: "gpt-5.6-sol" },
+			has: ["7d", "8%"],
+			lacks: ["spark", "5h"],
+		},
+		{
+			name: "selects the model's own tier scope coherently",
+			reports: codexSparkReports,
+			options: { provider: "openai-codex", modelId: "gpt-5.3-codex-spark" },
+			has: ["spark", "5h", "7d"],
+			lacks: ["8%"],
+		},
+		{
+			name: "labels untiered windows with the report's plan tier (Z.AI planType)",
+			reports: [
+				{
+					provider: "zai",
+					metadata: { planType: "pro" },
+					limits: [lim("5h", 0.21, { provider: "zai" }), lim("7d", 0.05, { provider: "zai" })],
+				},
+			],
+			options: { provider: "zai" },
+			has: ["pro", "5h", "21%", "7d", "5%"],
+		},
+		{
+			name: "keeps windows within the preferred untiered scope",
+			reports: [
+				{ limits: [lim("5h", 0.5, { tier: "stale" }), lim("5h", 0.24), lim("7d", 0.08, { tier: "prolite" })] },
+			],
+			has: ["5h", "24%"],
+			lacks: ["prolite", "stale", "7d", "8%"],
+		},
+		{
+			name: "scopes fetched usage reports to the active provider and account",
+			reports: [
+				{ provider: "anthropic", limits: [lim("5h", 0.99), lim("7d", 0.98)] },
+				{
+					provider: "openai-codex",
+					metadata: { accountId: "other-account" },
+					limits: [lim("5h", 0.66, { tier: "other" })],
+				},
+				{
+					provider: "openai-codex",
+					metadata: { accountId: "active-account" },
+					limits: [lim("5h", 0.24, { tier: "prolite" }), lim("7d", 0.08, { tier: "prolite" })],
+				},
+			],
+			options: { provider: "openai-codex", activeIdentity: { accountId: "active-account" } },
+			has: ["prolite", "24%", "8%"],
+			lacks: ["99%", "98%", "66%", "other"],
+		},
+		{
+			name: "keeps active-provider rate-limit header reports with account metadata",
+			reports: [
+				{
+					provider: "anthropic",
+					metadata: { source: "ratelimit-headers", accountId: "other-account" },
+					limits: [lim("5h", 0.66)],
+				},
+				{
+					provider: "anthropic",
+					metadata: { source: "ratelimit-headers", accountId: "active-account" },
+					limits: [lim("5h", 0.24), lim("7d", 0.08)],
+				},
+			],
+			options: { provider: "anthropic", activeIdentity: { accountId: "active-account" } },
+			has: ["5h", "24%", "7d", "8%"],
+			lacks: ["66%"],
+		},
+		{
+			name: "prefers Cursor personal dashboard rails over legacy monthly request limits",
+			reports: [
+				{
+					provider: "cursor",
+					limits: [
+						lim("monthly", 0.9, {}, { id: "cursor:requests:gpt-4" }),
+						lim("monthly", 0.0185, {}, { id: "cursor:usd:individual-auto" }),
+					],
+				},
+			],
+			options: { provider: "cursor" },
+			has: ["mo", "1%"],
+			lacks: ["90%"],
+		},
+		{
+			name: "renders all three OpenCode Go windows including monthly",
+			reports: [
+				{
+					provider: "opencode-go",
+					limits: [
+						lim("5h", 0.12, {}, { id: "rolling-5h" }),
+						lim("7d", 0.08, {}, { id: "weekly" }),
+						lim("monthly", 0.42),
+					],
+				},
+			],
+			options: { provider: "opencode-go" },
+			has: ["5h", "12%", "7d", "8%", "mo", "42%"],
+		},
+		{
+			name: "renders an alibaba-token-plan monthly-only quota without a reported span",
+			reports: [
+				{
+					provider: "alibaba-token-plan",
+					limits: [lim("monthly", 0.0104, {}, { window: { id: "monthly", resetsAt: Date.now() + 335 * HOUR } })],
+				},
+			],
+			options: { provider: "alibaba-token-plan" },
+			has: ["mo", "1%", "13d 23h"],
+		},
+		{
+			name: "does not render monthly usage for providers outside the single-bucket gate",
+			reports: [{ provider: "github-copilot", limits: [lim("monthly", 0.42, {}, { id: "copilot:premium" })] }],
+			options: { provider: "github-copilot" },
+			has: [],
+			lacks: ["mo", "42%"],
+		},
+		{
+			// Kimi-shaped rows: the burst window reports duration instead of a canonical id,
+			// and rows written before canonicalization keep the old id.
+			name: "maps non-canonical window ids onto subscription windows by reported span",
+			reports: [
+				{
+					limits: [
+						lim("300time_unit_minute", 0.24, {}, { window: { durationMs: 5 * HOUR } }),
+						lim("weekly", 0.08, {}, { window: { durationMs: 168 * HOUR } }),
+					],
+				},
+			],
+			has: ["5h", "24%", "7d", "8%"],
+		},
+		{
+			name: "ignores non-canonical windows without a reported span",
+			reports: [
+				{
+					limits: [
+						lim("default", 0.24, {}, { window: {} }),
+						lim("monthly", 0.5, {}, { window: { durationMs: 720 * HOUR } }),
+					],
+				},
+			],
+			has: [],
+			lacks: ["24%", "50%"],
+		},
+		{
+			name: "prefers canonical window ids over a conflicting reported span",
+			reports: [{ limits: [lim("5h", 0.24, {}, { window: { durationMs: 168 * HOUR } })] }],
+			has: ["5h", "24%"],
+			lacks: ["7d"],
+		},
+		{
+			name: "shows the sticky API-key credential's windows, not another account's (#19456)",
+			reports: [opencodeGoReport(2, 0, 1), opencodeGoReport(4, 0.04, 0.68)],
+			options: { provider: "opencode-go", stickyCredentialId: 4 },
+			has: ["7d", "4%", "mo", "68%"],
+			lacks: ["100%"],
+		},
+		{
+			name: "renders no usage rather than another account's when the sticky row has no report",
+			reports: [opencodeGoReport(2, 0, 1)],
+			options: { provider: "opencode-go", stickyCredentialId: 4 },
+			has: [],
+			lacks: ["100%", "7d", "mo"],
+		},
+	])("$name", ({ reports, options, has, lacks = [] }) => {
+		const content = usageText(reports, options);
+		for (const part of has) expect(content).toContain(part);
+		for (const part of lacks) expect(content).not.toContain(part);
 	});
 
-	it("ignores non-canonical windows without a reported span", async () => {
-		const component = makeComponent([
-			{
-				limits: [
-					{
-						scope: { windowId: "default" },
-						window: {},
-						amount: { usedFraction: 0.24 },
-					},
-					{
-						scope: { windowId: "monthly" },
-						window: { durationMs: 30 * 86_400_000 },
-						amount: { usedFraction: 0.5 },
-					},
-				],
-			},
-		]);
+	describe("cached usage invalidation", () => {
+		/** A live usage-only line over a session whose model and identity the test mutates. */
+		function liveLine(
+			model: { id: string; provider: string },
+			reports: object[],
+			identity: (provider: string) => unknown,
+		) {
+			vi.useFakeTimers();
+			return statusLine(
+				statusSession({
+					state: { messages: [], model },
+					model,
+					fetchUsageReports: async () => reports,
+					modelRegistry: { isUsingSubscription: () => false, authStorage: { oauth: { identity } } },
+				}),
+				{ preset: "custom", leftSegments: [], rightSegments: ["usage"], sessionAccent: false },
+			);
+		}
 
-		component.refreshUsageInBackground();
-		await flushUsageRefresh();
-		const content = stripVTControlCharacters(component.getTopBorder(200).content);
+		async function settle(line: SessionStatusLine): Promise<string> {
+			vi.advanceTimersByTime(2_000);
+			await flushStatus();
+			return lineText(line);
+		}
 
-		expect(content).not.toContain("24%");
-		expect(content).not.toContain("50%");
-	});
+		/** Repaint after a session change: the stale quota is gone before the refetch lands. */
+		async function repaint(line: SessionStatusLine): Promise<string> {
+			line.refresh();
+			lineText(line);
+			await flushStatus();
+			return lineText(line);
+		}
 
-	it("prefers canonical window ids over a conflicting reported span", async () => {
-		const component = makeComponent([
-			{
-				limits: [
-					{
-						scope: { windowId: "5h" },
-						window: { durationMs: 7 * 86_400_000 },
-						amount: { usedFraction: 0.24 },
-					},
-				],
-			},
-		]);
+		it("when the active provider changes", async () => {
+			const model = { id: "model", contextWindow: 1000, provider: "openai-codex", input: ["text"] };
+			const reports = [
+				{ provider: "anthropic", limits: [lim("5h", 0.24)] },
+				{
+					provider: "openai-codex",
+					metadata: { accountId: "active-account" },
+					limits: [lim("5h", 0.8, { tier: "prolite" })],
+				},
+			];
+			const line = liveLine(model, reports, provider =>
+				provider === model.provider && provider === "openai-codex" ? { accountId: "active-account" } : undefined,
+			);
+			lineText(line);
+			expect(await settle(line)).toContain("80%");
+			model.provider = "anthropic";
+			expect(await repaint(line)).not.toContain("80%");
+			expect(await settle(line)).toContain("24%");
+		});
 
-		component.refreshUsageInBackground();
-		await flushUsageRefresh();
-		const content = stripVTControlCharacters(component.getTopBorder(200).content);
-
-		expect(content).toContain("5h");
-		expect(content).toContain("24%");
-		expect(content).not.toContain("7d");
+		it("when the active model changes within a provider", async () => {
+			const model = { id: "gpt-5.6-sol", contextWindow: 1000, provider: "openai-codex", input: ["text"] };
+			const reports = [
+				{
+					provider: "openai-codex",
+					metadata: { accountId: "active-account" },
+					limits: [lim("7d", 0.08), lim("5h", 0.42, spark), lim("7d", 0.11, spark)],
+				},
+			];
+			const line = liveLine(model, reports, provider =>
+				provider === "openai-codex" ? { accountId: "active-account" } : undefined,
+			);
+			lineText(line);
+			const sol = await settle(line);
+			expect(sol).not.toContain("spark");
+			expect(sol).not.toContain("5h");
+			expect(sol).toContain("8%");
+			model.id = "gpt-5.3-codex-spark";
+			expect(await repaint(line)).not.toContain("8%");
+			const sparkContent = await settle(line);
+			for (const part of ["spark", "5h", "42%"]) expect(sparkContent).toContain(part);
+		});
 	});
 });
 
-describe("usage status-line segment: API-key account attribution", () => {
-	// Regression for #19456: with two stored opencode-go API-key credentials,
-	// the segment must show the account the session router serves from (the
-	// sticky credential row), not the first stored row's numbers.
-	function opencodeGoReports(): unknown[] {
-		const now = Date.now();
-		const limit = (windowId: string, fraction: number, hours: number, credentialId: number) => ({
-			scope: { provider: "opencode-go", windowId },
-			window: { resetsAt: now + hours * 3_600_000 },
-			amount: { usedFraction: fraction },
-			credentialId,
-		});
-		return [
-			{
-				provider: "opencode-go",
-				metadata: { credentialId: 2 },
-				limits: [limit("7d", 0, 161, 2), limit("monthly", 1, 262, 2)],
-			},
-			{
-				provider: "opencode-go",
-				metadata: { credentialId: 4 },
-				limits: [limit("7d", 0.04, 153, 4), limit("monthly", 0.68, 515, 4)],
-			},
-		];
-	}
-
-	it("shows the sticky credential's windows, not another account's", async () => {
-		const component = makeComponent(opencodeGoReports(), {
-			provider: "opencode-go",
-			stickyCredentialId: 4,
-		});
-
-		component.refreshUsageInBackground();
-		await flushUsageRefresh();
-		const content = stripVTControlCharacters(component.getTopBorder(200).content);
-
-		expect(content).toContain("7d");
-		expect(content).toContain("4%");
-		expect(content).toContain("mo");
-		expect(content).toContain("68%");
-		expect(content).not.toContain("100%");
-	});
-
-	it("renders no usage rather than another account's when the sticky row has no report", async () => {
-		const component = makeComponent(opencodeGoReports().slice(0, 1), {
-			provider: "opencode-go",
-			stickyCredentialId: 4,
-		});
-
-		component.refreshUsageInBackground();
-		await flushUsageRefresh();
-		const content = stripVTControlCharacters(component.getTopBorder(200).content);
-
-		expect(content).not.toContain("100%");
-		expect(content).not.toContain("7d");
-		expect(content).not.toContain("mo");
+describe("cost segment after a fork", () => {
+	const usage = (cost: number) => ({ ...statusFacts().usage, cost });
+	const forkBaseline = { own: 4, subagents: 1 };
+	it.each([
+		["right after the fork", 4, 1, "$0.00 [$5.00]"],
+		["after more spend", 4.5, 1.5, "$0.50 (+0.50) [$5.00]"],
+	])("counts from zero above what it held %s", (_, cost, subagentTreeCost, text) => {
+		expect(segmentText("cost", statusFacts({ usage: usage(cost), subagentTreeCost, forkBaseline }))).toBe(text);
 	});
 });

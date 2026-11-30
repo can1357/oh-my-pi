@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -8,58 +8,42 @@ import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { BUILTIN_MODE_SLASH_COMMANDS } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-modes";
 import type { SlashCommandRuntime } from "@oh-my-pi/pi-coding-agent/slash-commands/types";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
+import { cfgSkillful } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { cleanupTempHome } from "./helpers/temp-home-cleanup";
 
-import { cfgSkillful } from "@oh-my-pi/pi-coding-agent/session/settings";
-
-function createUserMessage(content: string): UserMessage {
-	return { role: "user", content, timestamp: Date.now() };
-}
-
-function createIsolatedSkillsSettings(overrides: Record<string, unknown> = {}): Settings {
-	return Settings.isolated({
-		"skills.enabled": true,
-		"skills.enableClaudeProject": false,
-		"skills.enablePiUser": false,
-		"skills.enablePiProject": true,
-		...overrides,
-	});
-}
+const SKILL_DIR = path.join(".omp", "skills", "test-skill");
+const userMessage = (content: string): UserMessage => ({ role: "user", content, timestamp: Date.now() });
+const promptText = (s: AgentSession) => s.agent.state.systemPrompt.join("\n");
+const notices = (s: AgentSession) =>
+	s.agent.state.messages.filter(message => message.role === "custom" && message.customType === "skillful-notice");
 
 describe("skillful setting and /skillful session toggle", () => {
 	let tempDir: string;
 	let tempHomeDir = "";
 	let originalHome: string | undefined;
-	let sharedDir: string;
-	let sharedAuthStorage: AuthStorage;
-	let sharedModelRegistry: ModelRegistry;
+	const sharedDir = TempDir.createSync("@pi-skillful-shared-");
+	const sharedAuthStorage = createInMemoryAuthStorage();
+	const sharedModelRegistry = new ModelRegistry(sharedAuthStorage, sharedDir.join("models.yml"));
 	let session: AgentSession | undefined;
-
-	beforeAll(async () => {
-		sharedDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-skillful-shared-"));
-		sharedAuthStorage = await AuthStorage.create(path.join(sharedDir, "auth.db"));
-		sharedModelRegistry = new ModelRegistry(sharedAuthStorage, path.join(sharedDir, "models.yml"));
-	});
 
 	afterAll(() => {
 		sharedAuthStorage.close();
-		removeSyncWithRetries(sharedDir);
+		sharedDir.removeSync();
 	});
 
-	beforeEach(() => {
+	beforeEach(async () => {
 		tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-skillful-"));
 		originalHome = process.env.HOME;
 		tempHomeDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-skillful-home-"));
 		process.env.HOME = tempHomeDir;
-		fs.mkdirSync(path.join(tempDir, ".omp", "skills", "test-skill"), { recursive: true });
-		fs.writeFileSync(
-			path.join(tempDir, ".omp", "skills", "test-skill", "SKILL.md"),
-			`---\nname: test-skill\ndescription: A test skill for the skillful toggle.\n---\n# Test Skill\n`,
+		await Bun.write(
+			path.join(tempDir, SKILL_DIR, "SKILL.md"),
+			"---\nname: test-skill\ndescription: A test skill for the skillful toggle.\n---\n# Test Skill\n",
 		);
 	});
 
@@ -70,134 +54,100 @@ describe("skillful setting and /skillful session toggle", () => {
 	});
 
 	async function createSession(overrides: Record<string, unknown> = {}, skills?: Skill[]): Promise<AgentSession> {
-		const created = await createAgentSession({
+		await session?.dispose();
+		({ session } = await createAgentSession({
 			cwd: tempDir,
 			agentDir: tempDir,
 			sessionManager: SessionManager.inMemory(tempDir),
 			modelRegistry: sharedModelRegistry,
-			settings: createIsolatedSkillsSettings(overrides),
+			settings: Settings.isolated({
+				"skills.enabled": true,
+				"skills.enableClaudeProject": false,
+				"skills.enablePiUser": false,
+				"skills.enablePiProject": true,
+				...overrides,
+			}),
 			skills,
-		});
-		session = created.session;
+		}));
 		return session;
 	}
 
 	it("lists skills in the system prompt by default and omits them when skillful is false", async () => {
 		const listed = await createSession();
 		expect(listed.skills.some(skill => skill.name === "test-skill")).toBe(true);
-		expect(listed.agent.state.systemPrompt.join("\n")).toContain("- test-skill:");
-		await listed.dispose();
-		session = undefined;
-
+		expect(promptText(listed)).toContain("- test-skill:");
 		const unlisted = await createSession({ skillful: false });
 		expect(unlisted.skills.some(skill => skill.name === "test-skill")).toBe(true);
-		expect(unlisted.agent.state.systemPrompt.join("\n")).not.toContain("- test-skill:");
+		expect(promptText(unlisted)).not.toContain("- test-skill:");
 	});
 
-	it("rebuilds the system prompt when toggled on an empty transcript without persisting", async () => {
+	it("rebuilds the system prompt when toggled on an empty transcript", async () => {
 		const s = await createSession({ skillful: false });
-		expect(s.agent.state.systemPrompt.join("\n")).not.toContain("- test-skill:");
-
 		expect(await s.toggleSkillful()).toBe(true);
 		expect(cfgSkillful.get(s.settings)).toBe(true);
-		expect(s.agent.state.systemPrompt.join("\n")).toContain("- test-skill:");
-
+		expect(promptText(s)).toContain("- test-skill:");
 		expect(await s.toggleSkillful()).toBe(false);
-		expect(s.agent.state.systemPrompt.join("\n")).not.toContain("- test-skill:");
+		expect(promptText(s)).not.toContain("- test-skill:");
 	});
 
 	it("appends one hidden notice instead of rewriting the prompt when enabled mid-session", async () => {
 		const s = await createSession({ skillful: false });
-		s.agent.appendMessage(createUserMessage("earlier work"));
+		s.agent.appendMessage(userMessage("earlier work"));
 		const promptBefore = s.agent.state.systemPrompt;
-
 		expect(await s.toggleSkillful()).toBe(true);
 		expect(s.agent.state.systemPrompt).toBe(promptBefore);
-
-		const notices = s.agent.state.messages.filter(
-			message => message.role === "custom" && message.customType === "skillful-notice",
-		);
-		expect(notices.length).toBe(1);
-		const notice = notices[0];
-		expect(notice.role === "custom" && notice.display).toBe(false);
+		const [notice] = notices(s);
+		expect(notice).toMatchObject({ display: false });
 		const content = notice.role === "custom" ? notice.content : "";
 		expect(content).toContain("- test-skill:");
 		expect(content).toContain("skill://<name>");
-
 		// First enable only: a later disable/enable cycle adds no second notice.
 		await s.toggleSkillful();
 		expect(await s.toggleSkillful()).toBe(true);
-		expect(
-			s.agent.state.messages.filter(message => message.role === "custom" && message.customType === "skillful-notice")
-				.length,
-		).toBe(1);
+		expect(notices(s)).toHaveLength(1);
 	});
 
 	it("announces URI syntax without catalog rows for hidden-only skills mid-session", async () => {
-		const skillDir = path.join(tempDir, ".omp", "skills", "test-skill");
-		const skillFile = path.join(skillDir, "SKILL.md");
+		const baseDir = path.join(tempDir, SKILL_DIR);
+		const filePath = path.join(baseDir, "SKILL.md");
 		await Bun.write(
-			skillFile,
-			`---\nname: test-skill\ndescription: A hidden test skill.\ndisable-model-invocation: true\n---\n# Test Skill\n`,
+			filePath,
+			"---\nname: test-skill\ndescription: A hidden test skill.\ndisable-model-invocation: true\n---\n# Test Skill\n",
 		);
-		const s = await createSession({ skillful: false }, [
-			{
-				name: "test-skill",
-				description: "A hidden test skill.",
-				filePath: skillFile,
-				baseDir: skillDir,
-				source: "test",
-				hide: true,
-			},
-		]);
+		const hidden = { name: "test-skill", description: "A hidden test skill.", filePath, baseDir, source: "test" };
+		const s = await createSession({ skillful: false }, [{ ...hidden, hide: true }]);
 		expect(s.skills.map(skill => skill.name)).toEqual(["test-skill"]);
-		s.agent.appendMessage(createUserMessage("earlier work"));
-
+		s.agent.appendMessage(userMessage("earlier work"));
 		expect(await s.toggleSkillful()).toBe(true);
-
-		const notices = s.agent.state.messages.filter(
-			message => message.role === "custom" && message.customType === "skillful-notice",
-		);
-		expect(notices.length).toBe(1);
-		const notice = notices[0];
-		const content = notice.role === "custom" ? notice.content : "";
+		const found = notices(s);
+		expect(found).toHaveLength(1);
+		const content = found[0].role === "custom" ? found[0].content : "";
 		expect(content).toContain("skill://<name>");
 		expect(content).not.toContain("- test-skill:");
 	});
 
 	it("adds no notice when disabling mid-session", async () => {
 		const s = await createSession();
-		s.agent.appendMessage(createUserMessage("earlier work"));
-
+		s.agent.appendMessage(userMessage("earlier work"));
 		expect(await s.toggleSkillful()).toBe(false);
-		expect(
-			s.agent.state.messages.some(message => message.role === "custom" && message.customType === "skillful-notice"),
-		).toBe(false);
+		expect(notices(s)).toEqual([]);
 	});
 
 	it("/skillful slash command toggles skillful and formats status", async () => {
 		const s = await createSession({ skillful: true });
-		const cmd = BUILTIN_MODE_SLASH_COMMANDS.find(c => c.name === "skillful");
-		expect(cmd).toBeDefined();
-
+		const cmd = BUILTIN_MODE_SLASH_COMMANDS.find(c => c.name === "skillful")!;
 		const outputs: string[] = [];
 		const runtime = {
 			session: s,
 			settings: s.settings,
-			output: async (text: string) => {
-				outputs.push(text);
-			},
+			output: async (text: string) => void outputs.push(text),
 		} as unknown as SlashCommandRuntime;
-
-		await cmd!.handle!({ name: "skillful", args: "off", text: "/skillful off" }, runtime);
-		expect(cfgSkillful.get(s.settings)).toBe(false);
-		expect(outputs.pop()).toContain("disabled");
-
-		await cmd!.handle!({ name: "skillful", args: "status", text: "/skillful status" }, runtime);
-		expect(outputs.pop()).toContain("off");
-
-		await cmd!.handle!({ name: "skillful", args: "toggle", text: "/skillful toggle" }, runtime);
-		expect(cfgSkillful.get(s.settings)).toBe(true);
-		expect(outputs.pop()).toContain("enabled");
+		const run = async (args: string) => {
+			await cmd.handle!({ name: "skillful", args, text: `/skillful ${args}` }, runtime);
+			return [cfgSkillful.get(s.settings), outputs.pop()];
+		};
+		expect(await run("off")).toEqual([false, expect.stringContaining("disabled")]);
+		expect(await run("status")).toEqual([false, expect.stringContaining("off")]);
+		expect(await run("toggle")).toEqual([true, expect.stringContaining("enabled")]);
 	});
 });
