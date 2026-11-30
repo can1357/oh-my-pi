@@ -20,6 +20,7 @@ import {
 	githubRepoSlugEquals,
 	normalizeOptionalString,
 	normalizePrIdentifierList,
+	parsePositiveDecimalInt,
 	parsePullRequestUrl,
 	parseRepoRef,
 	requireCurrentGitBranch,
@@ -837,12 +838,9 @@ export async function executePrUpdate(
 ): Promise<AgentToolResult<GhToolDetails>> {
 	const pr = requireSinglePrIdentifier(params.pr, "pr_update");
 	const repo = normalizeOptionalString(params.repo);
+	// Blank optional fields are ignored like omitted ones, so an empty `body` never wipes the description.
 	const title = normalizeOptionalString(params.title);
-	if (params.title !== undefined && !title) {
-		throw new ToolError("pr_update title must not be empty");
-	}
-	const hasBody = params.body !== undefined;
-	const body = params.body;
+	const body = normalizeOptionalString(params.body) ? params.body : undefined;
 	const base = normalizeOptionalString(params.base);
 	const draft = params.draft;
 	const state = params.state;
@@ -850,9 +848,7 @@ export async function executePrUpdate(
 	const assignees = normalizePrIdentifierList(params.assignee);
 	const labels = normalizePrIdentifierList(params.label);
 
-	const hasEdit = Boolean(
-		title || hasBody || base || reviewers.length > 0 || assignees.length > 0 || labels.length > 0,
-	);
+	const hasEdit = Boolean(title || body || base || reviewers.length > 0 || assignees.length > 0 || labels.length > 0);
 	if (!hasEdit && draft === undefined && state === undefined) {
 		throw new ToolError("pr_update requires at least one field to update");
 	}
@@ -862,9 +858,10 @@ export async function executePrUpdate(
 		throw new ToolError("pr URL repository does not match the provided repo");
 	}
 	const strippedPr = pr.startsWith("#") ? pr.slice(1) : pr;
-	let targetNumber = /^\d+$/.test(strippedPr) ? Number.parseInt(strippedPr, 10) : parsedUrl.prNumber;
+	const prNumberArg = parsePositiveDecimalInt(strippedPr);
+	let targetNumber = prNumberArg ?? parsedUrl.prNumber;
 	let resolvedRepo = parsedUrl.repo ?? repo ?? (await tryResolveCurrentRepoFresh(session.cwd, signal));
-	let targetPr = pr;
+	let targetPr = prNumberArg !== undefined ? String(prNumberArg) : pr;
 
 	// Resolve branch identifiers to a canonical PR number before any write so all
 	// steps, cache invalidation, and summary lookup target the exact same PR.
@@ -884,7 +881,6 @@ export async function executePrUpdate(
 	}
 
 	let bodyDir: string | undefined;
-	let bodyFile: string | undefined;
 	let attemptedWrite = false;
 	const completedSteps: string[] = [];
 	const runStep = async (label: string, stepArgs: string[]) => {
@@ -902,7 +898,8 @@ export async function executePrUpdate(
 
 	try {
 		// Prepare body file before any remote mutation so local I/O errors fail cleanly.
-		if (hasBody && body && body.length > 0) {
+		let bodyFile: string | undefined;
+		if (body) {
 			bodyDir = await fs.mkdtemp(path.join(os.tmpdir(), "gh-pr-body-"));
 			bodyFile = path.join(bodyDir, "body.md");
 			await Bun.write(bodyFile, body);
@@ -920,13 +917,7 @@ export async function executePrUpdate(
 			appendRepoFlag(editArgs, resolvedRepo, targetPr);
 			if (title) editArgs.push("--title", title);
 			if (base) editArgs.push("--base", base);
-			if (hasBody) {
-				if (bodyFile) {
-					editArgs.push("--body-file", bodyFile);
-				} else {
-					editArgs.push("--body", "");
-				}
-			}
+			if (bodyFile) editArgs.push("--body-file", bodyFile);
 			for (const reviewer of reviewers) editArgs.push("--add-reviewer", reviewer);
 			for (const assignee of assignees) editArgs.push("--add-assignee", assignee);
 			for (const label of labels) editArgs.push("--add-label", label);
