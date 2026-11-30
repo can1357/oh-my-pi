@@ -49,6 +49,13 @@ describe("bracketed paste over its byte cap", () => {
 		expect(log).toEqual([`<paste:${"A".repeat(17)}>`, "x"]);
 	});
 
+	it("finds an end marker inside a TSP head open at the cap", () => {
+		const { log, tokenizer } = setup(16);
+		tokenizer.process("\x1b[200~");
+		tokenizer.process("A".repeat(17) + "\x1b_tsp;x\x1b[201~y");
+		expect(log).toEqual([`<paste:${"A".repeat(17)}>`, "y"]);
+	});
+
 	it("delivers the keys after the end marker without a burst delay", () => {
 		const { log, tokenizer } = setup(16);
 		tokenizer.process("\x1b[200~");
