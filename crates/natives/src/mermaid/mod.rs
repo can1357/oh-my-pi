@@ -774,12 +774,13 @@ mod tests {
 			for name in ["N0", "N1", "N2", "N3"] {
 				assert!(art.contains(name), "{art}");
 			}
+			assert_eq!(heads(&art), 5, "{art}");
 		}
 		// At `padding_x` 0 a moved corner can hit the next point and lose a head.
 		let fan = "flowchart TD\nN0 --> N1\nN0 --> N1\nN0 --> N2\nN0 --> N1\nN0 --> N1\nN0 --> \
 		           N1\nN1 --> N2\nN0 --> N2\nN1 --> N2";
 		let art = touching(0, 5, fan);
-		assert!(heads(&art) >= 5, "{art}");
+		assert_eq!(heads(&art), 5, "{art}");
 		// A box with an empty label keeps a center cell for its port.
 		let art = render_with("flowchart LR\nA[\"\"] --- B[\"\"]\nC[\"\"] --> A\nA --> C", 0);
 		assert!(art.lines().any(|line| line.starts_with("└┬┘")), "{art}");
