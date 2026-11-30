@@ -7,7 +7,7 @@ import { normalizeAppArgs } from "./attach";
 import { resolveCmuxKind } from "./cmux/rpc";
 import type { BrowserKind, PuppeteerBrowserKind } from "./registry";
 import { isRelayOnly, resolveRelayEndpoint, selectRelayKind } from "./relay/kind";
-import { isRelayEndpointUrl } from "./relay/discovery";
+import { relayEndpointFor } from "./relay/discovery";
 import { ownsTerminal } from "./terminal-owner";
 import { resolveTernKind } from "./tern/kind";
 import { resolveWebKitKind } from "./webkit/kind";
@@ -137,13 +137,10 @@ export async function resolveBrowserKind(
 	if (kind.kind === "relay") return resolveRelayEndpoint(kind);
 	// A running relay's URL as `app` drives that relay (one runs per Chrome profile with the
 	// extension), not a bare CDP attach; PI_BROWSER_RELAY=0 leaves it a browser to attach to.
-	if (
-		kind.kind === "connected" &&
-		params.app !== undefined &&
-		URL_SCHEME.test(params.app) &&
-		(await isRelayEndpointUrl(kind.cdpUrl, cfgBrowserRelayUrl.get(session.settings)))
-	) {
-		const relay = selectRelayKind({ settingEnabled: true, url: kind.cdpUrl }, env);
+	if (kind.kind === "connected" && params.app !== undefined && URL_SCHEME.test(params.app)) {
+		// The endpoint as discovery spells it, so `localhost:<port>` names the same browser as `targets()` and `relay`.
+		const endpoint = await relayEndpointFor(kind.cdpUrl, cfgBrowserRelayUrl.get(session.settings));
+		const relay = endpoint && selectRelayKind({ settingEnabled: true, url: endpoint }, env);
 		if (relay) return relay;
 	}
 	return kind;

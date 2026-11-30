@@ -362,13 +362,21 @@ async function openBrowser(
 		// A tab that fell back to Chromium keeps it, as does one opened while the WebKit host was not installed.
 		const chromium = chromiumKind(params, session);
 		if (browserKey(existing.browser.kind) === browserKey(chromium)) kind = chromium;
-	} else if (
+	}
+	// The relays this open may use, discovered once: one per Chrome profile running the omp extension.
+	const relays =
+		resolved.kind === "relay" &&
+		((existingKind?.kind === "relay" && existingKind.cdpUrl !== resolved.cdpUrl) || params.target)
+			? await relayEndpointsToSearch(resolved.cdpUrl, boundRelayUrl(params, session, resolved))
+			: [];
+	if (
+		kind === resolved &&
 		existingKind?.kind === "relay" &&
 		resolved.kind === "relay" &&
 		existingKind.cdpUrl !== resolved.cdpUrl &&
 		!existingKind.windowsInstance &&
 		!appNamesUrl(params) &&
-		(await relayEndpointsToSearch(resolved.cdpUrl, boundRelayUrl(params, session))).includes(existingKind.cdpUrl)
+		relays.includes(existingKind.cdpUrl)
 	) {
 		// Reopening by name keeps the live local relay (another Chrome profile's) the tab was adopted from: the open
 		// would otherwise resolve the newest relay and refuse the name as bound to another browser. A relay that is
@@ -378,10 +386,12 @@ async function openBrowser(
 	if (kind.kind === "relay" && params.target) {
 		// With a relay per Chrome profile, the page `target` names may be open in another profile than the one a
 		// new tab goes to: adopt it from the relay that lists it.
-		const relays = await relayEndpointsToSearch(kind.cdpUrl, boundRelayUrl(params, session));
 		if (relays.length > 1) {
-			const listing = await findRelayForTarget(relays, params.target, signal);
-			if (listing && listing !== kind.cdpUrl) kind = { kind: "relay", cdpUrl: listing };
+			// The relay the tab would open in is searched first.
+			const opensIn = kind.cdpUrl;
+			const ordered = [opensIn, ...relays.filter(relay => relay !== opensIn)];
+			const listing = await findRelayForTarget(ordered, params.target, signal);
+			if (listing && listing !== opensIn) kind = { kind: "relay", cdpUrl: listing };
 		}
 	}
 	const startedAt = performance.now();
@@ -735,7 +745,7 @@ async function listTargets(
 			let text: string;
 			if (kind.kind === "relay") {
 				({ targets, text } = await untilAborted(listSignal, () =>
-					listRelayPages(kind.cdpUrl, boundRelayUrl(params, session), listSignal),
+					listRelayPages(kind.cdpUrl, boundRelayUrl(params, session, kind), listSignal),
 				));
 			} else if ("tern" in browser) {
 				const blocks = await listTernBlocks(browser.tern, { timeoutMs, signal: listSignal });
@@ -766,10 +776,10 @@ function appNamesUrl(params: BrowserParams): boolean {
  * The one relay an open or a listing is bound to: the configured relay URL (or a side panel's), else the relay
  * `app` names by URL. Undefined looks in every running relay.
  */
-function boundRelayUrl(params: BrowserParams, session: ToolSession): string | undefined {
+function boundRelayUrl(params: BrowserParams, session: ToolSession, relay: RelayKind): string | undefined {
 	const configured = configuredRelayUrl(session, process.env)?.trim();
 	if (configured) return configured;
-	return appNamesUrl(params) ? params.app : undefined;
+	return appNamesUrl(params) ? relay.cdpUrl : undefined;
 }
 
 /**
