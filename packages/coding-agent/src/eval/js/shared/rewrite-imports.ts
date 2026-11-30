@@ -146,12 +146,13 @@ const FRAME_CONTEXT_LINES = 2;
 const FRAME_MAX_LINE_WIDTH = 120;
 
 // Keyword operators that may follow a template literal with no space between them.
-const TEMPLATE_KEYWORD_OPERATORS = new Set(["in", "instanceof"]);
+const TEMPLATE_KEYWORD_OPERATORS = new Set(["in", "instanceof", "as", "satisfies"]);
 const IDENTIFIER_RUN = /[\p{ID_Continue}$]+/uy;
 const LINE_BREAK = /[\n\r\u2028\u2029]/g;
-// A `/` after one of these starts a regular expression literal rather than a division.
+// A `/` after one of these punctuators starts a regular expression literal rather than a division.
 const REGEX_PREFIX = new Set([
 	"",
+	"}",
 	"(",
 	",",
 	"=",
@@ -172,6 +173,23 @@ const REGEX_PREFIX = new Set([
 	"~",
 	"^",
 ]);
+// A `/` after one of these keywords starts a regular expression literal.
+const REGEX_KEYWORDS = new Set([
+	"await",
+	"case",
+	"delete",
+	"do",
+	"else",
+	"in",
+	"instanceof",
+	"new",
+	"of",
+	"return",
+	"throw",
+	"typeof",
+	"void",
+	"yield",
+]);
 
 /** Index just past the regular expression literal whose body starts at `start`. */
 function regexLiteralEnd(code: string, start: number): number {
@@ -187,6 +205,16 @@ function regexLiteralEnd(code: string, start: number): number {
 	return code.length;
 }
 
+/** Whether the `/` at `index` starts a regular expression literal, judged from the code before it. */
+function startsRegex(code: string, index: number): boolean {
+	const head = code.slice(0, index).trimEnd();
+	// Postfix `++` and `--` end an operand, so the slash after them divides.
+	if (head.endsWith("++") || head.endsWith("--")) return false;
+	const word = /[\p{ID_Continue}$]+$/u.exec(head)?.[0];
+	if (word !== undefined) return REGEX_KEYWORDS.has(word);
+	return REGEX_PREFIX.has(head.at(-1) ?? "");
+}
+
 /**
  * Index of the last backtick before `before` that closes an untagged template literal and is
  * followed directly by a name other than the `in` and `instanceof` operators. Valid JavaScript
@@ -198,7 +226,6 @@ function regexLiteralEnd(code: string, start: number): number {
 function earlyTemplateCloseBefore(code: string, before: number): number | undefined {
 	const modes: Array<"template" | "interpolation" | "block"> = [];
 	let found: number | undefined;
-	let previous = "";
 	let i = 0;
 	while (i < before) {
 		const top = modes.at(-1);
@@ -211,11 +238,9 @@ function earlyTemplateCloseBefore(code: string, before: number): number | undefi
 				IDENTIFIER_RUN.lastIndex = i + 1;
 				const word = IDENTIFIER_RUN.exec(code)?.[0];
 				if (word !== undefined && !TEMPLATE_KEYWORD_OPERATORS.has(word)) found = i;
-				previous = "`";
 				i++;
 			} else if (ch === "$" && code[i + 1] === "{") {
 				modes.push("interpolation");
-				previous = "{";
 				i += 2;
 			} else {
 				i++;
@@ -228,19 +253,16 @@ function earlyTemplateCloseBefore(code: string, before: number): number | undefi
 		} else if (ch === "/" && code[i + 1] === "*") {
 			const end = code.indexOf("*/", i + 2);
 			i = end === -1 ? code.length : end + 2;
-		} else if (ch === "/" && REGEX_PREFIX.has(previous)) {
+		} else if (ch === "/" && startsRegex(code, i)) {
 			i = regexLiteralEnd(code, i + 1);
-			previous = "/";
 		} else if (ch === "'" || ch === '"') {
 			i++;
 			while (i < code.length && code[i] !== ch) i += code[i] === "\\" ? 2 : 1;
 			i++;
-			previous = ch;
 		} else {
 			if (ch === "`") modes.push("template");
 			else if (ch === "{") modes.push("block");
 			else if (ch === "}" && (top === "block" || top === "interpolation")) modes.pop();
-			if (ch.trim() !== "") previous = ch;
 			i++;
 		}
 	}
