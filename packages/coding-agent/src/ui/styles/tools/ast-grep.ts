@@ -92,7 +92,7 @@ function paintAstGrep(node: UiNode, cx: PaintContext): Block {
 			total: matchCount,
 		},
 	);
-	const codeFrame = codeFrameStyler(lines, owners, fitted.shown, "toolOutput", theme, term.lang);
+	const codeFrame = codeFrameStyler(lines, rows, fitted.shown, "toolOutput", theme, term.lang);
 	const style = (index: number): string => {
 		const row = rows[index]!;
 		if (row.kind === "file")

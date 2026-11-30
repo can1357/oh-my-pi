@@ -105,7 +105,7 @@ export function fileRowText(theme: Theme, row: GroupedRow, link: (label: string)
  */
 export function codeFrameStyler(
 	lines: readonly string[],
-	owners: readonly (string | undefined)[],
+	rows: readonly GroupedRow[],
 	shown: readonly (readonly number[])[],
 	color: string,
 	theme: Theme,
@@ -113,36 +113,41 @@ export function codeFrameStyler(
 ): (index: number) => string | undefined {
 	const override = lang && supportsLanguage(lang) ? lang : undefined;
 	const styled = new Map<number, string>();
+	let cursor = 0;
+	let headerLang: string | undefined;
 	for (const group of shown) {
-		// Work backwards from a visible row: later rows cannot affect its lexer state.
-		for (let end = group.length - 1; end >= 0;) {
-			const last = group[end]!;
-			const match = NUMBERED_ROW.exec(lines[last]!);
-			if (!match) {
-				end--;
+		for (let i = 0; i < group.length;) {
+			const first = group[i++]!;
+			const frame = NUMBERED_ROW.exec(lines[first]!);
+			if (!frame) continue;
+			// Directory headers can be absent from the fitted tree but still reset the language.
+			while (cursor < first) {
+				const row = rows[cursor++]!;
+				if (row.kind !== "content") headerLang = row.kind === "file" ? languageFromPath(row.path ?? "") : undefined;
+			}
+			const runLang = override ?? headerLang;
+			if (!runLang || !supportsLanguage(runLang)) {
+				styled.set(first, theme.fg(color, replaceTabs(lines[first]!)));
 				continue;
 			}
-			const runLang = override ?? languageFromPath(owners[last] ?? "");
-			const highlight = runLang && supportsLanguage(runLang);
-			const sources = [match[3]!];
-			let first = last;
-			if (highlight) {
-				let n = Number(match[2]);
-				while (first > 0) {
-					const prev = NUMBERED_ROW.exec(lines[first - 1]!);
-					if (!prev || Number(prev[2]) !== n - 1) break;
-					sources.push(prev[3]!);
-					first--;
-					n--;
-				}
+			let source = frame[3]!;
+			const start = i - 1;
+			const gutters = [lines[first]!.slice(0, lines[first]!.length - source.length)];
+			let n = Number(frame[2]);
+			while (i < group.length && group[i] === group[i - 1]! + 1) {
+				const line = lines[group[i]!]!;
+				const next = NUMBERED_ROW.exec(line);
+				if (!next || Number(next[2]) !== n + 1) break;
+				source += `\n${next[3]}`;
+				gutters.push(line.slice(0, line.length - next[3]!.length));
+				n++;
+				i++;
 			}
-			const code = highlight ? highlightCode(sources.reverse().join("\n"), runLang, theme) : undefined;
-			while (end >= 0 && group[end]! >= first) {
-				const index = group[end--]!;
-				const offset = index - first;
-				const source = sources[offset]!;
-				const gutter = lines[index]!.slice(0, lines[index]!.length - source.length);
-				styled.set(index, theme.fg(color, gutter) + (code?.[offset] ?? theme.fg(color, source)));
+			cursor = group[i - 1]! + 1;
+			const code = highlightCode(replaceTabs(source), runLang, theme);
+			for (let j = start; j < i; j++) {
+				const offset = j - start;
+				styled.set(group[j]!, theme.fg(color, gutters[offset]!) + code[offset]!);
 			}
 		}
 	}
