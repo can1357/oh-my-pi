@@ -619,14 +619,18 @@ export class HtmlFormModel {
 		this.#callbacks.onSubmit(this.data(), this.notes());
 	}
 
+	/** End the form unanswered; once ended, the form ignores further ends (a double Enter reports once). */
 	cancel(): void {
+		if (this.#done) return;
+		this.#done = true;
 		this.#submitAfterPastes = false;
 		this.#callbacks.onCancel();
 	}
 
-	/** End the form with one of its {@link actions}, whatever the fields hold. */
+	/** End the form with one of its {@link actions}, whatever the fields hold; like {@link cancel}, only once. */
 	act(id: string): void {
 		if (this.#done) return;
+		this.#done = true;
 		this.#submitAfterPastes = false;
 		this.#callbacks.onAction?.(id);
 	}

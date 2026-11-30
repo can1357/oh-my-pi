@@ -371,7 +371,13 @@ function Parts(props: PartsProps & { readonly parts: readonly FormPart[] }): JSX
 		const children: JSXNode[] = [];
 		if (start === 0 && section.title.length > 0)
 			children.push(
-				<text key={`l${s}`} motionKey={`l${s}`} role="omp.ask.legend" wrap="word" spans={tspSpans(section.title)} />,
+				<text
+					key={`l${s}`}
+					motionKey={`l${s}`}
+					role="omp.ask.legend"
+					wrap="word"
+					spans={tspSpans(section.title)}
+				/>,
 			);
 		for (let at = start; at < end; at++) {
 			const block = section.blocks[at]!;
@@ -423,10 +429,7 @@ function Actions(props: { readonly model: HtmlFormModel; readonly remaining?: nu
 	if (model.note())
 		return (
 			<row key="actions" motionKey="actions" role="omp.actions" align="center" gap="sm">
-				<text
-					role="omp.ask.note"
-					text={noteEditHint(model)}
-				/>
+				<text role="omp.ask.note" text={noteEditHint(model)} />
 				<ActionButton
 					id="cancel"
 					label="Keep"
