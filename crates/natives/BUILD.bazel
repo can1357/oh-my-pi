@@ -27,7 +27,10 @@ rust_binary(
     crate_root = "src/syntaxes/generate.rs",
     edition = "2024",
     rustc_env_files = _DARWIN_RUSTC_ENV_FILES,
-    deps = ["@crates//:syntect"],
+    deps = [
+        "@crates//:syntect",
+        "@crates//:two-face",
+    ],
 )
 
 genrule(
