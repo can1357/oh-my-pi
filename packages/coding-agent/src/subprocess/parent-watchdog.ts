@@ -27,7 +27,8 @@ export interface ParentWatchdogRequest extends ParentWatchdogOptions {
  * then SIGKILL after the grace.
  *
  * Called by `runIpcSubprocessWorker` (cli.ts) for every IPC subprocess worker,
- * and by the interactive mode for the process that owns the terminal.
+ * and once by `runInteractiveMode` (main.ts) for the process that owns the
+ * terminal.
  * Liveness is polled on a dedicated worker thread rather than the main event
  * loop: inference workers pin their main thread inside synchronous native calls
  * (onnxruntime `session.run`) for minutes at a time, and a main-loop watchdog
