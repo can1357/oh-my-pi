@@ -370,4 +370,39 @@ describe("TrustedRouter inference request routing", () => {
 		expect(body().reasoning_effort).toBe("none");
 		expect(body().reasoning).toBeUndefined();
 	});
+
+	test("omits the reasoning object when enabling or disabling an effort-only default-off row", async () => {
+		const model = await discoverModel(
+			{
+				mandatory: false,
+				default_enabled: false,
+				supported_efforts: ["none", "low", "medium", "high"],
+				default_effort: "medium",
+			},
+			{
+				id: "openai/gpt-5.2",
+				name: "OpenAI: GPT-5.2",
+				supportedParameters: ["tools", "tool_choice", "max_tokens", "reasoning_effort"],
+			},
+		);
+		const context: Context = { messages: [{ role: "user", content: "hi", timestamp: Date.now() }] };
+
+		const on = captureBody();
+		await streamOpenAICompletions(model, context, {
+			apiKey: "sk-tr-test",
+			reasoning: Effort.High,
+			fetch: on.fetch,
+		}).result();
+		expect(on.body().reasoning_effort).toBe("high");
+		expect(on.body().reasoning).toBeUndefined();
+
+		const off = captureBody();
+		await streamOpenAICompletions(model, context, {
+			apiKey: "sk-tr-test",
+			disableReasoning: true,
+			fetch: off.fetch,
+		}).result();
+		expect(off.body().reasoning_effort).toBe("none");
+		expect(off.body().reasoning).toBeUndefined();
+	});
 });

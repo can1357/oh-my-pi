@@ -5846,22 +5846,10 @@ function mapTrustedRouterThinkingConfig(
 	rawEfforts: readonly string[],
 	canDisable: boolean,
 ): ThinkingConfig | undefined {
-	const efforts = THINKING_EFFORTS.filter(effort => rawEfforts.includes(effort));
-	if (efforts.length === 0) {
-		return undefined;
-	}
-	const defaultLevel =
-		typeof reasoning?.default_effort === "string"
-			? THINKING_EFFORTS.find(effort => effort === reasoning.default_effort)
-			: undefined;
-	return {
-		mode: "effort",
-		efforts,
-		...(defaultLevel !== undefined && efforts.includes(defaultLevel) ? { defaultLevel } : {}),
-		// Published both ways so a model-identity default (e.g. a `-thinking` id
-		// read as reasoning-locked) cannot override what the row says.
-		requiresEffort: !canDisable,
-	};
+	const thinking = toAdvertisedEffortThinking(rawEfforts, reasoning?.default_effort, !canDisable);
+	// Published both ways so a model-identity default (e.g. a `-thinking` id
+	// read as reasoning-locked) cannot override what the row says.
+	return thinking && { ...thinking, requiresEffort: !canDisable };
 }
 
 function mapTrustedRouterModel(
@@ -5908,11 +5896,12 @@ function mapTrustedRouterModel(
 		? mapTrustedRouterThinkingConfig(reasoning, rawEfforts, canDisable)
 		: undefined;
 
+	const supportsReasoningParam = params !== undefined ? params.includes("reasoning") : true;
 	const disableMode: OpenAICompat["reasoningDisableMode"] = !supportsReasoning
 		? undefined
 		: !canDisable
 			? "lowest-effort"
-			: params && !params.includes("reasoning") && rawEfforts.includes("none")
+			: !supportsReasoningParam && rawEfforts.includes("none")
 				? "none-effort"
 				: undefined;
 	const supportsToolChoice = params !== undefined ? params.includes("tool_choice") : true;
@@ -5926,9 +5915,11 @@ function mapTrustedRouterModel(
 		...(supportsReasoning && publishedThinking === undefined && { supportsReasoningEffort: false }),
 		...(disableMode !== undefined && { reasoningDisableMode: disableMode }),
 		// A disableable default-off model needs an explicit switch-on when
-		// thinking is requested, or picking a thinking level leaves it off.
+		// thinking is requested, unless the row only advertises `reasoning_effort`
+		// (where the effort field itself enables reasoning and `reasoning` is unsupported).
 		...(supportsReasoning &&
 			canDisable &&
+			supportsReasoningParam &&
 			reasoning?.default_enabled === false && {
 				whenThinking: { extraBody: { reasoning: { enabled: true } } },
 			}),
@@ -5993,22 +5984,20 @@ export function trustedRouterModelManagerOptions(
 	config?: ModelManagerConfig,
 ): ModelManagerOptions<"openai-completions"> {
 	const baseUrl = normalizeTrustedRouterBaseUrl(config?.baseUrl?.trim() || Bun.env.TRUSTEDROUTER_BASE_URL);
-	return {
+	return createOpenAICompatibleModelManagerOptions({
+		api: "openai-completions",
 		providerId: "trustedrouter",
+		baseUrl,
+		apiKey: config?.apiKey,
+		config,
+		withoutBundledReferences: true,
+		skipPublishedEffortLadders: true,
+		discovery: { retryWithoutApiKeyOnUnauthorized: true },
 		cacheProviderId: resolveModelCacheProviderId("trustedrouter", { baseUrl }),
 		dynamicCostAuthoritative: true,
 		dynamicInputAuthoritative: true,
 		dynamicReasoningAuthoritative: true,
 		dynamicModelsAuthoritative: true,
-		fetchDynamicModels: () =>
-			fetchOpenAICompatibleModels({
-				api: "openai-completions",
-				provider: "trustedrouter",
-				baseUrl,
-				apiKey: config?.apiKey,
-				retryWithoutApiKeyOnUnauthorized: true,
-				mapModel: mapTrustedRouterModel,
-				fetch: config?.fetch,
-			}),
-	};
+		mapModel: mapTrustedRouterModel,
+	});
 }

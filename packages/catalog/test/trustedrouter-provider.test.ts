@@ -462,6 +462,39 @@ describe("TrustedRouter provider discovery", () => {
 		expect(models?.[0]?.compat?.whenThinking).toBeUndefined();
 	});
 
+	test("does not add reasoning.enabled whenThinking extraBody to effort-only default-off rows", async () => {
+		const { fetch } = trustedRouterModelsFetch({
+			data: [
+				{
+					id: "openai/gpt-5.2",
+					name: "OpenAI: GPT-5.2",
+					context_length: 400_000,
+					architecture: { modality: "text+image->text", input_modalities: ["text", "image"] },
+					pricing: { prompt: "0.00000175", completion: "0.000014" },
+					top_provider: { max_completion_tokens: 128_000 },
+					supported_parameters: ["tools", "tool_choice", "reasoning_effort"],
+					reasoning: {
+						mandatory: false,
+						default_enabled: false,
+						supported_efforts: ["high", "medium", "low", "none"],
+						default_effort: "medium",
+					},
+					trustedrouter: { supports_chat: true },
+				},
+			],
+		});
+		const models = await trustedRouterModelManagerOptions({ fetch }).fetchDynamicModels?.();
+
+		expect(models?.[0]?.thinking).toEqual({
+			mode: "effort",
+			efforts: [Effort.Low, Effort.Medium, Effort.High],
+			defaultLevel: Effort.Medium,
+			requiresEffort: false,
+		});
+		expect(models?.[0]?.compat?.reasoningDisableMode).toBe("none-effort");
+		expect(models?.[0]?.compat?.whenThinking).toBeUndefined();
+	});
+
 	test("preserves authoritative mandatory/disableable state through buildModel for ladder-free rows", async () => {
 		const { fetch } = trustedRouterModelsFetch({
 			data: [
