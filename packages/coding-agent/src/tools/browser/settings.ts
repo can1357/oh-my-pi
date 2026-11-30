@@ -129,7 +129,7 @@ export const cfgBrowserFreezeOnTurnEnd = register({
 		group: "Grep & Browser",
 		label: "Freeze Browser Tabs On Turn End",
 		description:
-			"Freeze OMP-owned headless Chromium tabs when a turn settles so animated pages stop burning CPU/GPU while idle (WebKit tabs draw nothing unless asked). Tabs unfreeze automatically on next use; pass persist:true on open to opt a tab out.",
+			"Freeze OMP-owned headless Chromium tabs when a turn settles so animated pages stop burning CPU/GPU while idle. WebKit tabs are not frozen: their pages keep animating until closed or reaped by browser.idleCloseSec. Tabs unfreeze automatically on next use; pass persist:true on open to opt a tab out.",
 	},
 });
 
