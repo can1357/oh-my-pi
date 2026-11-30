@@ -29,12 +29,14 @@ import {
 	storeCredentialMasterKey,
 } from "./credential-cipher";
 import type { AuthCredentialStore, CredentialRefreshLeaseFence, CredentialRefreshLeaseHolder } from "./store";
-import type {
-	AuthCredential,
-	DisabledCredentialSummary,
-	OAuthCredential,
-	StoredAuthCredential,
-	StoredCredentialBlock,
+import {
+	type AuthCredential,
+	type DisabledCredentialSummary,
+	isAutoDisabledCredential,
+	isUserRemovalCause,
+	type OAuthCredential,
+	type StoredAuthCredential,
+	type StoredCredentialBlock,
 } from "./types";
 import type { OAuthCredentials } from "../registry/oauth/types";
 import type { Provider } from "../types";
@@ -479,6 +481,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	#updateStmt: Statement;
 	#deleteStmt: Statement;
 	#deleteByProviderStmt: Statement;
+	#retireTombstoneStmt: Statement;
 	#hardDeleteStmt: Statement;
 	#getCacheStmt: Statement;
 	#getCacheIncludingExpiredStmt: Statement;
@@ -551,6 +554,9 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			);
 			this.#deleteByProviderStmt = prepare(
 				`UPDATE auth_credentials SET disabled_cause = ?, updated_at = ${SQLITE_NOW_EPOCH} WHERE provider = ? AND disabled_cause IS NULL`,
+			);
+			this.#retireTombstoneStmt = prepare(
+				`UPDATE auth_credentials SET disabled_cause = ?, updated_at = ${SQLITE_NOW_EPOCH} WHERE id = ? AND disabled_cause IS NOT NULL`,
 			);
 			this.#hardDeleteStmt = prepare("DELETE FROM auth_credentials WHERE id = ?");
 			this.#getCacheStmt = prepare(`SELECT value FROM cache WHERE key = ? AND expires_at > ${SQLITE_NOW_EPOCH}`);
@@ -1688,6 +1694,10 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	async listDisabledCredentials(provider?: string): Promise<DisabledCredentialSummary[]> {
+		return this.#listDisabled(provider);
+	}
+
+	#listDisabled(provider?: string): DisabledCredentialSummary[] {
 		const results: DisabledCredentialSummary[] = [];
 		for (const row of this.#disabledRows(provider)) {
 			const credential = deserializeCredential(row);
@@ -1709,6 +1719,21 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			results.push(summary);
 		}
 		return results;
+	}
+
+	/**
+	 * Record the user's removal on the tombstones of the provider's logins a failure
+	 * disabled ({@link isAutoDisabledCredential}): such a login reads as one a new
+	 * login restores, and a turn waits for it. Without this, removing a provider whose
+	 * only login a failure had already disabled would change no row.
+	 */
+	#retireAutoDisabledTombstones(provider: string, disabledCause: string): void {
+		if (!isUserRemovalCause(disabledCause)) return;
+		for (const tombstone of this.#listDisabled(provider)) {
+			if (isAutoDisabledCredential(tombstone)) {
+				this.#retireTombstoneStmt.run(normalizeDisabledCause(disabledCause), tombstone.id);
+			}
+		}
 	}
 
 	async replaceAuthCredentials(provider: string, credentials: AuthCredential[]): Promise<StoredAuthCredential[]> {
@@ -1972,7 +1997,10 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	}
 	async deleteAuthCredentials(provider: string, disabledCause: string): Promise<void> {
 		try {
-			this.#deleteByProviderStmt.run(normalizeDisabledCause(disabledCause), provider);
+			this.#db.transaction(() => {
+				this.#deleteByProviderStmt.run(normalizeDisabledCause(disabledCause), provider);
+				this.#retireAutoDisabledTombstones(provider, disabledCause);
+			})();
 		} catch {
 			// Ignore delete failures
 		}

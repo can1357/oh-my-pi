@@ -237,6 +237,8 @@ describe("AgentSession prompt admission racing abort", () => {
 		// The second key lookup holds turn two's setup, then fails it: an in-flight prompt no agent loop owns yet.
 		const keyGate = hold();
 		let keyCalls = 0;
+		// The key is a plain runtime key, not a `!command` or a stored credential, so a
+		// missing one fails setup at once.
 		vi.spyOn(modelRegistry, "getApiKey").mockImplementation(async () => {
 			if (++keyCalls === 1) return "test-key";
 			await keyGate.wait();

@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `CredentialUnavailableError`, a transient error for a configured credential source that produced no key; unlike `MissingApiKeyError`, a retry may succeed. It accepts a `cause`, and `OAuthRefreshUnavailableError` is a `CredentialUnavailableError` ([#17764](https://github.com/can1357/oh-my-pi/pull/17764) by [@sjawhar](https://github.com/sjawhar))
+- Added the `AssistantMessage` field `credentialUnavailable` for a turn that failed because no credential could give a key (nothing was sent, so no provider refused it), `isAutoDisabledCredential` and `isRecoverableDisabledCredential` for tombstones of OAuth logins a failure disabled, and `isUserRemovalCause` with the `DELETED_BY_USER` and `LOGGED_OUT_BY_USER` causes, beside the `REPLACED_BY_CAUSE_PREFIX` and `DEDUPLICATED_CAUSE_PREFIX` cause prefixes. Removing or logging out of a provider in the SQLite credential store now also records the user's removal on that provider's logins a failure had already disabled ([#17764](https://github.com/can1357/oh-my-pi/pull/17764) by [@sjawhar](https://github.com/sjawhar))
+
+### Fixed
+
+- `withAuth` now rethrows the caller's abort when the key lookup was aborted, instead of reporting a missing key or a resolver failure ([#17764](https://github.com/can1357/oh-my-pi/pull/17764) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.0] - 2026-11-30
 
 ### Added
