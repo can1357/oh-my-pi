@@ -180,4 +180,20 @@ describe("bracketed paste over its byte cap", () => {
 		tokenizer.process("DDDDD\x1b[201~x");
 		expect(log).toEqual([`<paste:${"A".repeat(17)}>`, "\x1b_tsp;BBBBCCCCDDDDD", "\x1b[201~", "x"]);
 	});
+
+	it("bounds an unterminated terminal message held while a paste is dropped", () => {
+		const clock = new FakeClock();
+		const log: string[] = [];
+		const tokenizer = new InputTokenizer(
+			{ sequence: seq => log.push(seq), paste: text => log.push(`<paste:${text}>`) },
+			{ clock, pasteByteLimit: 16, maxStringBytes: 64, pasteTimeout: 500 },
+		);
+		tokenizer.process("\x1b[200~");
+		tokenizer.process("A".repeat(17));
+		tokenizer.process("\x1b_tsp;");
+		for (let i = 0; i < 1000; i++) tokenizer.process("B".repeat(100));
+		clock.advance(600);
+		tokenizer.process("x");
+		expect(log).toEqual([`<paste:${"A".repeat(17)}>`, "x"]);
+	});
 });
