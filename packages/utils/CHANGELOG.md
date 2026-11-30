@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `subreaper: true` now implies `detached` on Linux; `subreaper` with `detached: false` throws there ([#21179](https://github.com/can1357/oh-my-pi/pull/21179) by [@sjawhar](https://github.com/sjawhar))
+
+### Fixed
+
+- Fixed `ChildProcess.kill()` and disposing a `ChildProcess` reporting an unhandled rejection when nothing waits on the process's exit ([#21179](https://github.com/can1357/oh-my-pi/pull/21179) by [@sjawhar](https://github.com/sjawhar))
+- Fixed a kill of a `subreaper` command on Linux missing a command the subreaper was still launching ([#21179](https://github.com/can1357/oh-my-pi/pull/21179) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.0] - 2026-11-30
 
 ### Breaking Changes
