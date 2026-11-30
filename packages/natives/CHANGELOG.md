@@ -14,7 +14,7 @@
 
 ### Changed
 
-- Mermaid flowcharts and state diagrams render several times faster when edges repeat. Other flowcharts and state diagrams see smaller gains or no measurable change.
+- Mermaid flowcharts and state diagrams render several times faster when edges repeat. Other flowcharts and state diagrams see smaller gains or no measurable change ([#21097](https://github.com/can1357/oh-my-pi/pull/21097) by [@loishi](https://github.com/loishi)).
 
 ### Fixed
 
