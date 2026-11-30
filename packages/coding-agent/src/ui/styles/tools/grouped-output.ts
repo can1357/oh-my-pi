@@ -105,57 +105,48 @@ export function fileRowText(theme: Theme, row: GroupedRow, link: (label: string)
  */
 export function codeFrameStyler(
 	lines: readonly string[],
-	rows: readonly GroupedRow[],
+	owners: readonly (string | undefined)[],
+	shown: readonly (readonly number[])[],
 	color: string,
 	theme: Theme,
 	lang?: string,
 ): (index: number) => string | undefined {
 	const override = lang && supportsLanguage(lang) ? lang : undefined;
-	const langs: (string | undefined)[] = [];
-	let headerLang: string | undefined;
-	for (let index = 0; index < lines.length; index++) {
-		const row = rows[index]!;
-		if (row.kind === "content") {
-			langs.push(override ?? headerLang);
-			continue;
+	const styled = new Map<number, string>();
+	for (const group of shown) {
+		// Work backwards from a visible row: later rows cannot affect its lexer state.
+		for (let end = group.length - 1; end >= 0;) {
+			const last = group[end]!;
+			const match = NUMBERED_ROW.exec(lines[last]!);
+			if (!match) {
+				end--;
+				continue;
+			}
+			const runLang = override ?? languageFromPath(owners[last] ?? "");
+			const highlight = runLang && supportsLanguage(runLang);
+			const sources = [match[3]!];
+			let first = last;
+			if (highlight) {
+				let n = Number(match[2]);
+				while (first > 0) {
+					const prev = NUMBERED_ROW.exec(lines[first - 1]!);
+					if (!prev || Number(prev[2]) !== n - 1) break;
+					sources.push(prev[3]!);
+					first--;
+					n--;
+				}
+			}
+			const code = highlight ? highlightCode(sources.reverse().join("\n"), runLang, theme) : undefined;
+			while (end >= 0 && group[end]! >= first) {
+				const index = group[end--]!;
+				const offset = index - first;
+				const source = sources[offset]!;
+				const gutter = lines[index]!.slice(0, lines[index]!.length - source.length);
+				styled.set(index, theme.fg(color, gutter) + (code?.[offset] ?? theme.fg(color, source)));
+			}
 		}
-		headerLang = row.kind === "file" ? languageFromPath(row.path ?? "") : undefined;
-		langs.push(undefined);
 	}
-	const frames = lines.map((line, index) => {
-		if (rows[index]!.kind !== "content") return undefined;
-		const match = NUMBERED_ROW.exec(line);
-		if (!match) return undefined;
-		const source = match[3]!;
-		return {
-			gutter: line.slice(0, line.length - source.length),
-			source,
-			n: Number(match[2]),
-		};
-	});
-	const styled: (string | undefined)[] = [];
-	let index = 0;
-	while (index < lines.length) {
-		if (!frames[index]) {
-			index++;
-			continue;
-		}
-		let end = index + 1;
-		while (
-			end < lines.length &&
-			frames[end] &&
-			langs[end] === langs[index] &&
-			frames[end]!.n === frames[end - 1]!.n + 1
-		)
-			end++;
-		const run = frames.slice(index, end).map(frame => replaceTabs(frame!.source));
-		const runLang = langs[index];
-		const code = runLang && supportsLanguage(runLang) ? highlightCode(run.join("\n"), runLang, theme) : undefined;
-		for (let i = index; i < end; i++)
-			styled[i] = `${theme.fg(color, frames[i]!.gutter)}${code?.[i - index] ?? theme.fg(color, run[i - index]!)}`;
-		index = end;
-	}
-	return i => styled[i];
+	return index => styled.get(index);
 }
 
 /** The head glyph. */
