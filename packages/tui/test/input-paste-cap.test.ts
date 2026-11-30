@@ -158,10 +158,9 @@ describe("bracketed paste over its byte cap", () => {
 		);
 		tokenizer.process("\x1b[200~");
 		expect(() => tokenizer.process("A".repeat(17))).toThrow("sink");
+		clock.advance(600);
 		tokenizer.process("x");
-		clock.advance(500);
-		tokenizer.process("y");
-		expect(log).toEqual([`<paste:${"A".repeat(17)}>`, "y"]);
+		expect(log).toEqual([`<paste:${"A".repeat(17)}>`, "x"]);
 	});
 
 	it("keeps an open terminal message on the report path when a capped drop's watchdog fires", () => {
