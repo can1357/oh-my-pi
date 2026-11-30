@@ -45,12 +45,12 @@ export function FleetButtons(props: { readonly buttons: readonly FleetButton[]; 
 	);
 }
 
-/** Agent `id`'s thread actions: Steer, Stop turn while under way, Kill…, Fold (Esc). */
+/** Agent `id`'s thread actions: View (its own chat), Stop turn while under way, Kill, Fold (Esc). */
 export function agentThreadButtons(id: string, live: boolean): FleetButton[] {
 	return [
-		{ key: "steer", text: `Steer @${id}`, act: `agent.steer=${id}`, variant: "primary" },
+		{ key: "view", text: "View", act: `tray.open=${id}`, variant: "primary" },
 		...(live ? [{ key: "stop", text: "Stop turn", act: `tray.stop=${id}` }] : []),
-		{ key: "kill", text: "Kill…", act: `tray.kill=${id}` },
+		{ key: "kill", text: "Kill", act: `tray.kill=${id}` },
 		{ key: "fold", text: "Fold", act: `agent.fold=${id}`, variant: "quiet", keys: ["escape"] },
 	];
 }
