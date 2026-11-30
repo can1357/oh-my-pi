@@ -54,11 +54,12 @@ import { stopPendingStartupComposer } from "./modes/startup-frame";
 import type * as JsProcessEntry from "./eval/js/process-entry";
 import type { WorkerInbound as JsWorkerInbound, WorkerOutbound as JsWorkerOutbound } from "./eval/js/worker-protocol";
 import { startParentWatchdog } from "./subprocess/parent-watchdog";
-import { captureProgramResumeToken } from "./utils/program-resume-token";
+import { captureProgramResumePrefix, captureProgramResumeToken } from "./utils/program-resume-token";
 
-// Capture OSC7577_TOKEN into memory and remove it from process.env before any
-// subprocess, worker, or tool can inherit it.
+// Capture OSC7577_TOKEN and OMP_RESUME_PREFIX into memory and remove them from
+// process.env before any subprocess, worker, or tool can inherit them.
 captureProgramResumeToken();
+captureProgramResumePrefix();
 
 if (Bun.semver.order(Bun.version, MIN_BUN_VERSION) < 0) {
 	process.stderr.write(

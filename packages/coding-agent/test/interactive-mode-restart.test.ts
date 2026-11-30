@@ -11,6 +11,11 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as natives from "@oh-my-pi/pi-natives";
 import { postmortem, TempDir } from "@oh-my-pi/pi-utils";
+import {
+	captureProgramResumePrefix,
+	RESUME_PREFIX_ENV,
+	resetProgramResumeTokenForTests,
+} from "../src/utils/program-resume-token";
 import { initTheme } from "../src/ui/theme/service";
 import { createModeTerminal } from "./helpers/mode-terminal";
 
@@ -32,6 +37,8 @@ describe("InteractiveMode restart", () => {
 
 	afterEach(async () => {
 		vi.restoreAllMocks();
+		resetProgramResumeTokenForTests();
+		delete process.env[RESUME_PREFIX_ENV];
 		process.argv = originalArgv;
 		await session?.dispose();
 		session = undefined;
@@ -51,6 +58,11 @@ describe("InteractiveMode restart", () => {
 
 	/** Restart with `argv` and parse the replacement command's arguments from `--model` on. */
 	async function restart(argv: string[]) {
+		return parseArgs(replacementCommand(await runRestart(argv)));
+	}
+
+	/** Run `/restart` with `argv`, stopping at the process-replacement boundary. */
+	async function runRestart(argv: string[]) {
 		const modelRegistry = new ModelRegistry(authStorage);
 		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("expected bundled model");
@@ -77,9 +89,13 @@ describe("InteractiveMode restart", () => {
 		vi.spyOn(postmortem, "drainStdout").mockResolvedValue();
 		vi.spyOn(postmortem, "quit").mockResolvedValue();
 		await mode.restart();
+		return { exec, spawn };
+	}
+
+	function replacementCommand({ exec, spawn }: Awaited<ReturnType<typeof runRestart>>): string[] {
 		const command = process.platform === "win32" ? spawn.mock.calls[0]?.[0] : exec.mock.calls[0]?.[1];
 		if (!Array.isArray(command)) throw new Error("expected replacement command");
-		return parseArgs(command.slice(command.indexOf("--model")));
+		return command.slice(command.indexOf("--model"));
 	}
 
 	/** Open what the restarted process would resume and check it is the journal `file`/`id` with `messages`. */
@@ -156,5 +172,21 @@ describe("InteractiveMode restart", () => {
 		expect(sessionManager.isSessionOnDisk()).toBe(false);
 		if (!file) throw new Error("expected allocated journal path");
 		expect(await Bun.file(file).exists()).toBe(false);
+	});
+
+	it("hands the launcher resume prefix to the replacement process without prepending it to the relaunch", async () => {
+		const raw = JSON.stringify(["tern-kata", "agent", "--"]);
+		process.env[RESUME_PREFIX_ENV] = raw;
+		captureProgramResumePrefix({ [RESUME_PREFIX_ENV]: raw });
+		expect(process.env[RESUME_PREFIX_ENV]).toBeUndefined();
+
+		// The mocked execReplace returns, so the Bun.spawn fallback runs too and both branches are observed.
+		const { exec, spawn } = await runRestart(["--model", "anthropic/claude-sonnet-4-5"]);
+		expect(spawn.mock.calls[0]?.[0]).not.toContain("tern-kata");
+		expect(spawn.mock.calls[0]?.[1]?.env?.[RESUME_PREFIX_ENV]).toBe(raw);
+		if (process.platform !== "win32") {
+			expect(exec.mock.calls[0]?.[1]).not.toContain("tern-kata");
+			expect(exec.mock.calls[0]?.[2]?.[RESUME_PREFIX_ENV]).toBe(raw);
+		}
 	});
 });

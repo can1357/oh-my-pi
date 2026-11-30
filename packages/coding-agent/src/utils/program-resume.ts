@@ -29,6 +29,7 @@ import {
 	getProgramResumePrefix,
 	getProgramResumeToken,
 	hasControlChar,
+	isValidProgram,
 	resetProgramResumeTokenForTests,
 } from "./program-resume-token";
 
@@ -46,7 +47,7 @@ export interface ProgramResumeSource {
 	cwd(): string;
 	/** Optional override for process.argv.slice(2), for tests. */
 	launchArgs?(): string[];
-	/** Optional override for the base executable command, for tests. */
+	/** Optional override for the omp executable command, for tests; the launcher prefix is still prepended. */
 	baseCmd?(): string[];
 	/** Optional clock override returning Unix seconds, for tests. */
 	nowSeconds?(): number;
@@ -88,13 +89,6 @@ export function buildResumeArgv(
 	];
 	if (activeProfile) cmd.push("--profile", activeProfile);
 	return cmd;
-}
-
-function isValidProgram(arg0: string): boolean {
-	if (!arg0 || hasControlChar(arg0)) return false;
-	if (path.isAbsolute(arg0)) return true;
-	const hasSep = process.platform === "win32" ? /[/\\:]/.test(arg0) : arg0.includes("/");
-	return !hasSep && !arg0.startsWith("-") && arg0 !== "." && arg0 !== "..";
 }
 
 function signBody(body: string, token: string): string {

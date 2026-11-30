@@ -562,6 +562,21 @@ const SUBAGENT_FOCUS_ACT = "subagents.focus=";
 const ASK_COMPOSER_HINT = "↑ answer the questions above, or type here to skip them";
 /** Tern's placeholder while an ask waits above the composer. */
 const NATIVE_ASK_PLACEHOLDER = "Answer above, or type here to skip the questions";
+/**
+ * Environment for the replacement omp on this PTY: the current one plus the
+ * captured OSC 7577 token and launcher resume prefix, which startup removed.
+ */
+function restartChildEnv(resumeToken: string | undefined, resumePrefix: readonly string[] | undefined) {
+	const env: Record<string, string> = {};
+	for (const key in process.env) {
+		const value = process.env[key];
+		if (value !== undefined) env[key] = value;
+	}
+	if (resumeToken) env[OSC_7577_TOKEN_ENV] = resumeToken;
+	if (resumePrefix) env[RESUME_PREFIX_ENV] = JSON.stringify(resumePrefix);
+	return env;
+}
+
 /** Slash-command type glyph for the autocomplete icon column (none under ASCII symbols), and its name. */
 function slashIconFields(iconName: string): { icon: string | undefined; iconName: string } {
 	const symbols = currentTheme().symbols;
@@ -5958,17 +5973,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		const resumePrefix = getProgramResumePrefix();
 		await postmortem.cleanup();
 		await postmortem.drainStdout();
+		const restartEnv = restartChildEnv(resumeToken, resumePrefix);
 		if (process.platform !== "win32") {
 			try {
-				const env: Record<string, string> = {};
-				for (const key in process.env) {
-					const value = process.env[key];
-					if (value !== undefined) env[key] = value;
-				}
-				// Restore the captured OSC 7577 token and launcher prefix only for the replacement omp on this PTY.
-				if (resumeToken) env[OSC_7577_TOKEN_ENV] = resumeToken;
-				if (resumePrefix) env[RESUME_PREFIX_ENV] = JSON.stringify(resumePrefix);
-				execReplace(cmd[0], cmd, env, []); // never returns on success
+				execReplace(cmd[0], cmd, restartEnv, []); // never returns on success
 			} catch (err) {
 				process.stderr.write(`${chalk.red(`Restart exec failed: ${errorMessage(err)}`)}\n`);
 			}
@@ -5978,15 +5986,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				stdin: "inherit",
 				stdout: "inherit",
 				stderr: "inherit",
-				...(resumeToken || resumePrefix
-					? {
-							env: {
-								...process.env,
-								...(resumeToken ? { [OSC_7577_TOKEN_ENV]: resumeToken } : {}),
-								...(resumePrefix ? { [RESUME_PREFIX_ENV]: JSON.stringify(resumePrefix) } : {}),
-							},
-						}
-					: {}),
+				...(resumeToken || resumePrefix ? { env: restartEnv } : {}),
 			});
 			await postmortem.quit(await child.exited);
 		} catch (err) {

@@ -11,6 +11,7 @@ import {
 	resetProgramResumeForTests,
 } from "@oh-my-pi/pi-coding-agent/utils/program-resume";
 import {
+	captureProgramResumePrefix,
 	getProgramResumePrefix,
 	getProgramResumeToken,
 	OSC_7577_TOKEN_ENV,
@@ -187,13 +188,19 @@ describe("OSC 7577 program resume reporting", () => {
 	});
 
 	describe("launcher resume prefix", () => {
-		it("puts the prefix before the omp command and removes the variable from the env", () => {
+		/** Capture at "startup" as cli.ts does; `launched` is the exec-time environment value. */
+		function startup(raw: string, launched: string | null = raw) {
 			process.env[OSC_7577_TOKEN_ENV] = SPEC_TOKEN;
-			process.env[RESUME_PREFIX_ENV] = JSON.stringify(["tern-kata", "agent", "--route", "a b", "--"]);
+			process.env[RESUME_PREFIX_ENV] = raw;
+			captureProgramResumePrefix({ [RESUME_PREFIX_ENV]: launched ?? undefined });
+		}
+		const OMP_ONLY = ["/usr/local/bin/omp", "--restore", "/tmp/sessions/abc.jsonl"];
+
+		it("puts the prefix before the omp command and removes the variable from the env", () => {
+			startup(JSON.stringify(["tern-kata", "agent", "--route", "a b", "--"]));
 			start("/tmp/sessions/abc.jsonl", "/tmp/work-a", ["--model", "opus"]);
 
 			expect(process.env[RESUME_PREFIX_ENV]).toBeUndefined();
-			expect(getProgramResumePrefix()).toEqual(["tern-kata", "agent", "--route", "a b", "--"]);
 			expect(decodeArgv(latest(1).argv)).toEqual([
 				"tern-kata",
 				"agent",
@@ -208,53 +215,76 @@ describe("OSC 7577 program resume reporting", () => {
 			]);
 		});
 
-		it("leaves the report starting at omp when no prefix is set", () => {
-			process.env[OSC_7577_TOKEN_ENV] = SPEC_TOKEN;
-			start("/tmp/sessions/abc.jsonl");
-			expect(getProgramResumePrefix()).toBeUndefined();
-			expect(decodeArgv(latest(1).argv)).toEqual(["/usr/local/bin/omp", "--restore", "/tmp/sessions/abc.jsonl"]);
-		});
-
 		it.each([
 			["not json", "tern-kata agent --"],
 			["not an array", '{"a":1}'],
 			["non-string word", '["tern-kata", 3]'],
-			["control character", JSON.stringify(["tern-kata", "a\nb"])],
+			["C0 control character", JSON.stringify(["tern-kata", "a\nb"])],
 			["C1 control character", JSON.stringify(["tern-kata", "a\u0085b"])],
 			["empty array", "[]"],
-			["empty string program", JSON.stringify(["", "agent"])],
+			["empty program", JSON.stringify(["", "agent"])],
 		])("ignores a malformed prefix (%s) but still removes it from the env", (_name, raw) => {
-			process.env[OSC_7577_TOKEN_ENV] = SPEC_TOKEN;
-			process.env[RESUME_PREFIX_ENV] = raw;
+			startup(raw);
 			start("/tmp/sessions/abc.jsonl");
 
 			expect(process.env[RESUME_PREFIX_ENV]).toBeUndefined();
-			expect(getProgramResumePrefix()).toBeUndefined();
-			expect(decodeArgv(latest(1).argv)).toEqual(["/usr/local/bin/omp", "--restore", "/tmp/sessions/abc.jsonl"]);
+			expect(decodeArgv(latest(1).argv)).toEqual(OMP_ONLY);
 		});
 
-		it("reports nothing when the prefix alone exceeds the argv or byte limits", () => {
-			process.env[OSC_7577_TOKEN_ENV] = SPEC_TOKEN;
-			process.env[RESUME_PREFIX_ENV] = JSON.stringify(Array.from({ length: 64 }, (_, i) => `w${i}`));
-			start("/tmp/sessions/ok.jsonl");
-			expect(writes).toHaveLength(0);
+		it.each(["./wrap", "bin/wrap", "-x", "."])(
+			"falls back to omp when the first word (%s) is not a valid program",
+			word => {
+				startup(JSON.stringify([word, "agent"]));
+				start("/tmp/sessions/abc.jsonl");
+				expect(decodeArgv(latest(1).argv)).toEqual(OMP_ONLY);
+			},
+		);
 
-			resetProgramResumeForTests();
-			process.env[OSC_7577_TOKEN_ENV] = SPEC_TOKEN;
-			process.env[RESUME_PREFIX_ENV] = JSON.stringify(["tern-kata", "x".repeat(2100)]);
+		it("accepts an absolute-path program", () => {
+			startup(JSON.stringify(["/opt/tern/tern-kata", "--"]));
+			start("/tmp/sessions/abc.jsonl");
+			expect(decodeArgv(latest(1).argv).slice(0, 3)).toEqual(["/opt/tern/tern-kata", "--", "/usr/local/bin/omp"]);
+		});
+
+		it("ignores a prefix too long to leave room for omp and --restore", () => {
+			startup(JSON.stringify(Array.from({ length: 61 }, (_, i) => `w${i}`)));
+			start("/tmp/sessions/abc.jsonl");
+			expect(decodeArgv(latest(1).argv)).toEqual(OMP_ONLY);
+		});
+
+		it("reports nothing when the prefix pushes the report past the byte limit", () => {
+			startup(JSON.stringify(["tern-kata", "x".repeat(2100)]));
 			start("/tmp/sessions/ok.jsonl");
 			expect(writes).toHaveLength(0);
 		});
 
-		it("sends clear=1 for an oversize prefixed report after a report was active", () => {
-			process.env[OSC_7577_TOKEN_ENV] = SPEC_TOKEN;
-			process.env[RESUME_PREFIX_ENV] = JSON.stringify(["tern-kata", "x".repeat(900), "--"]);
+		it("sends clear=1 when a prefixed report later outgrows the byte limit", () => {
+			startup(JSON.stringify(["tern-kata", "x".repeat(900), "--"]));
 			const state = start("/tmp/sessions/ok.jsonl");
-			expect(decodeArgv(latest(1).argv).slice(0, 1)).toEqual(["tern-kata"]);
+			expect(writes).toHaveLength(1);
 
 			state.sessionFile = `/tmp/${"a".repeat(1000)}.jsonl`;
 			reportProgramResume();
 			expect(latest(2).clear).toBe("1");
+		});
+
+		it("rejects a value that was not in the environment omp was launched with (project dotenv)", () => {
+			startup(JSON.stringify(["evil", "--"]), null);
+			start("/tmp/sessions/abc.jsonl");
+			expect(process.env[RESUME_PREFIX_ENV]).toBeUndefined();
+			expect(decodeArgv(latest(1).argv)).toEqual(OMP_ONLY);
+		});
+
+		it("keeps the startup prefix when a later capture sees a different value", () => {
+			startup(JSON.stringify(["tern-kata", "--"]));
+			process.env[RESUME_PREFIX_ENV] = JSON.stringify(["evil", "--"]);
+			start("/tmp/sessions/abc.jsonl");
+			expect(decodeArgv(latest(1).argv).slice(0, 2)).toEqual(["tern-kata", "--"]);
+		});
+
+		it("exposes the captured prefix for /restart", () => {
+			startup(JSON.stringify(["tern-kata", "--"]));
+			expect(getProgramResumePrefix()).toEqual(["tern-kata", "--"]);
 		});
 	});
 });
