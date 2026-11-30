@@ -179,6 +179,8 @@ struct ShellConfig {
 	/// The state a forked shell's session starts from ([`Shell::fork`]);
 	/// it replaces the env fallback and snapshot sourcing of a new session.
 	seed:          Option<Image>,
+	/// Runtime pi's in-process utilities run on ([`ShellOptions::extras`]).
+	extras:        Option<tokio::runtime::Handle>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -188,6 +190,11 @@ pub struct ShellOptions {
 	pub minimizer:     Option<minimizer::MinimizerOptions>,
 	/// Filesystem backing every run of the session (native by default).
 	pub filesystem:    Fs,
+	/// Runtime pi's in-process utilities (`fd`, `grep`, `cat`, …) run on,
+	/// with every task they spawn; `None` runs them on the runtime polling
+	/// the run. A host that shares its runtime with other work gives them
+	/// one of their own, so a long walk cannot hold every worker it has.
+	pub extras:        Option<tokio::runtime::Handle>,
 }
 
 struct ShellRunConfig {
@@ -268,6 +275,8 @@ pub struct ShellExecuteOptions {
 	pub minimizer:     Option<minimizer::MinimizerOptions>,
 	/// Filesystem backing the command (native by default).
 	pub filesystem:    Fs,
+	/// As for [`ShellOptions::extras`].
+	pub extras:        Option<tokio::runtime::Handle>,
 }
 
 pub type ShellExecuteResult = ShellRunResult;
@@ -311,6 +320,7 @@ impl Shell {
 				minimizer:     None,
 				filesystem:    Fs::native(),
 				seed:          None,
+				extras:        None,
 			},
 			Some(opt) => {
 				let minimizer = opt
@@ -323,6 +333,7 @@ impl Shell {
 					minimizer,
 					filesystem: opt.filesystem,
 					seed: None,
+					extras: opt.extras,
 				}
 			},
 		};
@@ -346,6 +357,7 @@ impl Shell {
 			minimizer:     None,
 			filesystem:    options.filesystem,
 			seed:          None,
+			extras:        options.extras,
 		});
 		shell.process = true;
 		shell
@@ -510,6 +522,7 @@ pub async fn execute_shell(
 		minimizer:     minimizer.clone(),
 		filesystem:    options.filesystem,
 		seed:          None,
+		extras:        options.extras,
 	};
 	let run_config = ShellRunConfig {
 		command: options.command,
@@ -553,6 +566,7 @@ pub async fn execute_shell_streams(
 		minimizer:     None,
 		filesystem:    options.filesystem,
 		seed:          None,
+		extras:        options.extras,
 	};
 	let run_config = ShellRunConfig {
 		command:    options.command,
@@ -1060,6 +1074,7 @@ async fn create_session_as(
 		fs: Box::new(slot.clone()),
 		vfs: Some(slot.clone()),
 		runtime,
+		extras: config.extras.clone(),
 		output_decoding: None,
 	};
 	let session = match &config.seed {
