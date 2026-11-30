@@ -417,14 +417,21 @@ describe("LiteLLM provider discovery", () => {
 		}
 	});
 
-	const discoverDeploymentLadders = async (ladders: readonly (readonly string[])[], api: Api = "openai-completions") => {
+	const discoverDeploymentLadders = async (
+		ladders: readonly (readonly string[])[],
+		api: Api = "openai-completions",
+	) => {
 		const deployments = ladders.map(levels => ({
 			model_name: api === "anthropic-messages" ? "claude-opus-4-7" : "coding-pro",
 			model_info: { reasoning_effort_levels: levels },
 		}));
 		const { models } = await rich(
 			{
-				[GROUP]: rows({ model_group: deployments[0]?.model_name, supports_vision: false, supports_reasoning: true }),
+				[GROUP]: rows({
+					model_group: deployments[0]?.model_name,
+					supports_vision: false,
+					supports_reasoning: true,
+				}),
 				[INFO]: rows(...deployments),
 			},
 			{ api, resolveApi: () => api },
@@ -435,8 +442,20 @@ describe("LiteLLM provider discovery", () => {
 	};
 
 	test.each([
-		["first order", [["low", "high", "none"], ["low", "max", "none"]]],
-		["reverse order", [["low", "max", "none"], ["low", "high", "none"]]],
+		[
+			"first order",
+			[
+				["low", "high", "none"],
+				["low", "max", "none"],
+			],
+		],
+		[
+			"reverse order",
+			[
+				["low", "max", "none"],
+				["low", "high", "none"],
+			],
+		],
 	] as const)("offers only the levels every deployment of a group accepts (%s)", async (_order, ladders) => {
 		const model = await discoverDeploymentLadders(ladders);
 		expect(model.thinking?.efforts).toEqual([Effort.Low]);
@@ -444,7 +463,14 @@ describe("LiteLLM provider discovery", () => {
 	});
 
 	test.each([
-		["both accept none", [["high", "none"], ["max", "none"]], "none"],
+		[
+			"both accept none",
+			[
+				["high", "none"],
+				["max", "none"],
+			],
+			"none",
+		],
 		["one omits none", [["high", "none"], ["max"]], undefined],
 	] as const)(
 		"keeps no effort dial when a group's deployments share no level (%s)",

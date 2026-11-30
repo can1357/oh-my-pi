@@ -2092,8 +2092,10 @@ function isSettleManaged(tab: TabSession): boolean {
  * Tabs idle-close may reap: every settle-managed tab plus Tern tabs (live,
  * visible pages never frozen, but closed when abandoned like headless tabs;
  * an adopted user block is released, not closed) and WebKit tabs (never
- * frozen either: the host draws nothing unless asked; its process exits with
- * its last tab), minus `persist` opt-outs.
+ * frozen either: the host protocol has no lifecycle op and the page always
+ * sees a visible window, so rAF keeps running while idle — idle-close is
+ * their only bound; the host process exits with its last tab), minus
+ * `persist` opt-outs.
  */
 function isIdleManaged(tab: TabSession): boolean {
 	return (
