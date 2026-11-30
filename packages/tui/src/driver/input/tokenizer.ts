@@ -267,9 +267,8 @@ export class InputTokenizer {
 			return;
 		}
 		if (this.#pasteDrop) {
-			const rest = this.#feedPasteDrop(data);
-			if (rest === null) return;
-			data = rest;
+			this.#feedPasteDrop(data);
+			return;
 		}
 		if (this.#discard) {
 			const rest = this.#feedDiscard(data);
@@ -773,8 +772,8 @@ export class InputTokenizer {
 		});
 	}
 
-	/** Drops a capped paste's body up to its end marker; returns the input after it, or null while it is missing. */
-	#feedPasteDrop(data: string): string | null {
+	/** Drops a capped paste's body up to its end marker, then delivers the input after the marker as usual. */
+	#feedPasteDrop(data: string): void {
 		const text = this.#dropTail + data;
 		const end = text.indexOf(PASTE_END);
 		if (end >= 0) {
@@ -782,14 +781,15 @@ export class InputTokenizer {
 			this.#dropTail = "";
 			this.#cancelPasteWatchdog?.();
 			this.#cancelPasteWatchdog = null;
-			return text.slice(end + PASTE_END.length);
+			const rest = text.slice(end + PASTE_END.length);
+			if (rest) this.#append(rest);
+			return;
 		}
 		// Keep the longest tail that could still complete the end marker in the next read.
 		let keep = Math.min(PASTE_END.length - 1, text.length);
 		while (keep > 0 && !PASTE_END.startsWith(text.slice(text.length - keep))) keep--;
 		this.#dropTail = text.slice(text.length - keep);
 		this.#armPasteWatchdog();
-		return null;
 	}
 
 	#feedPaste(data: string): void {
@@ -853,8 +853,12 @@ export class InputTokenizer {
 			i = k + 1;
 		}
 		if (paste.bytes > this.#pasteByteLimit) {
+			// What the paste held open at the cap (a partial end marker or TSP head) starts the drop, so it can still complete.
+			const open = paste.pending;
+			paste.pending = "";
 			this.#endPaste("");
 			this.#pasteDrop = true;
+			this.#dropTail = open;
 			this.#armPasteWatchdog();
 			return;
 		}
