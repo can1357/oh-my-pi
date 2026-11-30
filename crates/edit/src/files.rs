@@ -573,4 +573,61 @@ mod tests {
 			.collect();
 		assert_eq!(out, expected);
 	}
+
+	#[test]
+	fn restore_untouched_line_endings_keeps_surviving_duplicate_ending() {
+		let mut out = String::new();
+		restore_untouched_line_endings("old\nold\r\n", "old\nold\n", "new\nold\n", &mut out);
+		assert_eq!(out, "new\nold\r\n");
+	}
+
+	#[test]
+	fn restore_untouched_line_endings_keeps_uniform_crlf_over_small_grammar() {
+		fn all_files<'a>(lines: &[&'a str], max_lines: usize) -> Vec<Vec<&'a str>> {
+			let mut all = vec![Vec::new()];
+			let mut layer = vec![Vec::new()];
+			for _ in 0..max_lines {
+				let mut next = Vec::new();
+				for file in &layer {
+					for line in lines {
+						let mut grown = file.clone();
+						grown.push(*line);
+						next.push(grown);
+					}
+				}
+				all.extend(next.iter().cloned());
+				layer = next;
+			}
+			all
+		}
+		let befores = all_files(&["a", "b"], 4)
+			.into_iter()
+			.filter(|lines| !lines.is_empty())
+			.flat_map(|lines| {
+				let full: String = lines.iter().map(|line| format!("{line}\r\n")).collect();
+				let bare = full.strip_suffix("\r\n").unwrap_or(&full).to_owned();
+				[full, bare]
+			})
+			.filter(|raw| raw.contains("\r\n"))
+			.collect::<Vec<String>>();
+		for before_raw in &befores {
+			let before_lf = before_raw.replace("\r\n", "\n");
+			let afters = all_files(&["a", "b", "c"], 4)
+				.into_iter()
+				.flat_map(|lines| {
+					let full: String = lines.iter().map(|line| format!("{line}\n")).collect();
+					let bare = full.strip_suffix('\n').unwrap_or(&full).to_owned();
+					[full, bare]
+				})
+				.collect::<Vec<String>>();
+			for after_lf in &afters {
+				let mut out = String::new();
+				restore_untouched_line_endings(&before_raw, &before_lf, &after_lf, &mut out);
+				assert!(
+					!out.replace("\r\n", "").contains('\n'),
+					"counterexample before={before_raw:?} after={after_lf:?} out={out:?}"
+				);
+			}
+		}
+	}
 }
