@@ -291,7 +291,7 @@ describe("searchGemini with a Google Cloud API key", () => {
 	beforeEach(() => {
 		delete Bun.env.GEMINI_API_KEY;
 		Bun.env.GOOGLE_CLOUD_API_KEY = "vertex-test-key";
-		authStorage = new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")));
+		authStorage = createInMemoryAuthStorage();
 		modelRegistry = new ModelRegistry(authStorage);
 	});
 
@@ -315,7 +315,7 @@ describe("searchGemini with a Google Cloud API key", () => {
 			requestUrl = String(url);
 			requestHeaders = new Headers(init?.headers);
 			return Promise.resolve(
-				new Response(DEVELOPER_SSE_RESPONSE, { status: 200, headers: { "Content-Type": "text/event-stream" } }),
+				new Response(developerResponse(developerModel.id), { status: 200, headers: { "Content-Type": "text/event-stream" } }),
 			);
 		};
 		await searchGemini({
@@ -338,7 +338,7 @@ describe("searchGemini with a Google Cloud API key", () => {
 			requestUrl = String(url);
 			requestHeaders = new Headers(init?.headers);
 			return Promise.resolve(
-				new Response(DEVELOPER_SSE_RESPONSE, { status: 200, headers: { "Content-Type": "text/event-stream" } }),
+				new Response(developerResponse(developerModel.id), { status: 200, headers: { "Content-Type": "text/event-stream" } }),
 			);
 		};
 		const response = await searchGemini({
@@ -367,7 +367,7 @@ describe("web_search with only GOOGLE_CLOUD_API_KEY", () => {
 		await Settings.init({ inMemory: true });
 		delete Bun.env.GEMINI_API_KEY;
 		Bun.env.GOOGLE_CLOUD_API_KEY = "vertex-test-key";
-		authStorage = new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")));
+		authStorage = createInMemoryAuthStorage();
 		modelRegistry = new ModelRegistry(authStorage);
 	});
 
@@ -387,7 +387,7 @@ describe("web_search with only GOOGLE_CLOUD_API_KEY", () => {
 		vi.spyOn(globalThis, "fetch").mockImplementation((async (url: string | URL | Request, init?: RequestInit) => {
 			requestUrl = String(url);
 			requestHeaders = new Headers(init?.headers);
-			return new Response(SSE_RESPONSE, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+			return new Response(developerResponse(), { status: 200, headers: { "Content-Type": "text/event-stream" } });
 		}) as typeof fetch);
 
 		const result = await runSearchQuery(
@@ -409,7 +409,7 @@ describe("web_search with only GOOGLE_CLOUD_API_KEY", () => {
 		let requestUrl = "";
 		vi.spyOn(globalThis, "fetch").mockImplementation((async (url: string | URL | Request) => {
 			requestUrl = String(url);
-			return new Response(SSE_RESPONSE, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+			return new Response(developerResponse(), { status: 200, headers: { "Content-Type": "text/event-stream" } });
 		}) as typeof fetch);
 
 		await runSearchQuery({ query: "test query", model: "google/gemini-2.5-flash" }, { authStorage, modelRegistry });
