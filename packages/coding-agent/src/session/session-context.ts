@@ -686,11 +686,7 @@ export function buildSessionContext(
 		const snapcompactBlocks = snapcompactHistoryBlocksForContext(snapcompactArchive, options);
 		const userBlocks =
 			snapcompactArchive && snapcompactBlocks
-				? retainedUserTextBlocks(
-						path,
-						resetBoundaryIdx + 1,
-						firstKeptIdx >= 0 ? firstKeptIdx : compactionIdx,
-					)
+				? retainedUserTextBlocks(path, resetBoundaryIdx + 1, firstKeptIdx >= 0 ? firstKeptIdx : compactionIdx)
 				: [];
 		const compactionSummaryMsg = createCompactionSummaryMessage(
 			compaction.summary,
