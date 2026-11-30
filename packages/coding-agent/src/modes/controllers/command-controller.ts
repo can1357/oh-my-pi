@@ -80,7 +80,7 @@ import { TernError, type TernErrorKind, type TernForked, TernSocketClient } from
 import { outputMeta } from "../../tools/output-meta";
 import { resolveToCwd, stripOuterDoubleQuotes } from "../../tools/path-utils";
 import { replaceTabs, truncateToWidth, wrapTextWithAnsi } from "../../utils/text-width";
-import { shortenEmbeddedPaths } from "../../utils/render-utils";
+import { sanitizeDisplayWarning, shortenEmbeddedPaths } from "../../utils/render-utils";
 import {
 	getChangelogPath,
 	parseChangelog,
@@ -814,6 +814,11 @@ export class CommandController {
 				info += `\n${currentTheme().fg(color, glyph)} ${bold(a.name)} ${currentTheme().fg("dim", `[${label}]`)}\n`;
 				if (a.model) {
 					info += `${currentTheme().fg("dim", "Model:")} ${a.model.provider}/${a.model.id}\n`;
+				} else if (a.unavailableModel !== undefined) {
+					const selector = sanitizeDisplayWarning(a.unavailableModel);
+					info += `${currentTheme().fg("warning", `Configured model "${selector}" is unavailable.`)}\n`;
+				} else if (a.status === "no_model") {
+					info += `${currentTheme().fg("dim", "No model is assigned to the 'advisor' role.")}\n`;
 				}
 				if (a.model && usageReports) {
 					const identity = resolveActiveAdvisorAccount(a.model.provider, a.sessionId);
