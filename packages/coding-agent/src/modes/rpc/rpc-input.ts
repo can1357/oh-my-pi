@@ -94,12 +94,13 @@ export async function readRpcInputFrames(
 				}
 			}
 			if (newline === -1) break;
-			if (!overflowed) parseRecord(Buffer.concat(record));
+			// A record that arrived in one chunk decodes from that chunk's view; only a split record is copied.
+			if (!overflowed) parseRecord(record.length === 1 ? record[0]! : Buffer.concat(record));
 			record = [];
 			recordBytes = 0;
 			overflowed = false;
 			start = newline + 1;
 		}
 	}
-	if (!overflowed) parseRecord(Buffer.concat(record));
+	if (!overflowed) parseRecord(record.length === 1 ? record[0]! : Buffer.concat(record));
 }
