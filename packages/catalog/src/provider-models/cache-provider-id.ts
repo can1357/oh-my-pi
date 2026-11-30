@@ -354,6 +354,14 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 			// Its rows are re-based to `TYPESAFE_BASE_URL` by design, not redirected,
 			// so one namespace serves every endpoint.
 			return providerId;
+		case "cloudflare-workers-ai":
+		case "liquid":
+		case "local":
+		case "nace":
+		case "web":
+			// Seed rows with no endpoint of their own (local inference, web search,
+			// judges): their managers write one namespace at any endpoint.
+			return providerId;
 		default: {
 			const endpointBaseUrl = options.endpointBaseUrl?.trim().replace(/\/+$/, "");
 			// Only a generated provider an operator pointed away from its own catalog
