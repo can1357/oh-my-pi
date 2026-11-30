@@ -161,6 +161,17 @@ if (!Bun.env.PI_UI_SCREEN_RUNNER) {
 		expect(run.completion()?.output).toBe(source);
 	});
 
+	test("a git show of a tree prints its listing plain; a blob draws as code", () => {
+		for (const [output, kind] of [
+			["tree HEAD:src.ts\n\na.py\nlib/", "ansi"],
+			["export const a = 1;", "code"],
+		] as const) {
+			const run = new ExecRun({ kind: "bash", source: "git show HEAD:src.ts" });
+			run.setComplete(0, false, { output });
+			expect(runView(run).output()?.kind, output).toBe(kind);
+		}
+	});
+
 	test("controls are detected before sanitation; only plain PTY replay can be highlighted", async () => {
 		const run = new ExecRun({ kind: "bash", source: "cat test.py" });
 		const { output } = runView(run);
@@ -244,6 +255,18 @@ if (!Bun.env.PI_UI_SCREEN_RUNNER) {
 				run.setComplete(0, false);
 				expect(runView(run).output()?.kind).toBe(kind);
 			}
+		}
+	});
+
+	test("a user-run diff keeps patch colors on exit 1 but not on an error", () => {
+		for (const code of [1, 2]) {
+			const run = new ExecRun({ kind: "bash", source: "diff -u old new" });
+			run.setComplete(code, false, { output: "--- old\n+++ new\n@@ -0,0 +1 @@\n+yes" });
+			const node = runView(run).output();
+			expect(run.exitCode()).toBe(code);
+			if (code === 1)
+				expect(node?.props()).toMatchObject({ spans: expect.arrayContaining([{ t: "+yes", s: "toolDiffAdded" }]) });
+			else expect(node?.kind).toBe("ansi");
 		}
 	});
 

@@ -1,6 +1,7 @@
 import { analyzeBashApproval } from "@oh-my-pi/pi-natives";
 import { lexShellCommand, type ShellToken } from "../../../tools/shell-tokenize";
 import { type BashOutputFormat, bashArgvOutputFormat, bashLineFilter, pipelineFormat } from "./classify";
+import { gitOutputFormat } from "./git";
 
 function tokenStart(source: string, matches: (token: ShellToken) => boolean): number {
 	let offset = 0;
@@ -32,8 +33,13 @@ function readerStage(source: string): readonly string[] | undefined {
 }
 
 /** Display hint only: never evaluate the command or inspect the filesystem. */
-export function bashOutputFormat(command: string | undefined): BashOutputFormat | undefined {
+export function bashOutputFormat(command: string | undefined, differencesOnly = false): BashOutputFormat | undefined {
 	if (!command) return undefined;
+	if (differencesOnly) {
+		// Only a standalone diff can explain exit 1 without a journal identifying the writer.
+		const argv = readerStage(command);
+		return argv?.[0] === "diff" ? gitOutputFormat(argv) : undefined;
+	}
 
 	const stages: (readonly string[])[] = [];
 	let start = 0;

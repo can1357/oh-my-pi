@@ -1,7 +1,7 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
- * A Bash run's output pane. A known format draws file content in its grammar, or selected and
- * numbered source rows one by one; anything else is the run's terminal output ({@link RunOutput}).
+ * A Bash run's output pane. A known format draws file content in its grammar, or recognized
+ * records styled row by row; anything else is the run's terminal output ({@link RunOutput}).
  *
  * Terminal look: `styledBashRows` (`src/ui/styles/tools/bash.ts`) paints the rows in {@link BashOutputTerm}.
  */
@@ -11,6 +11,7 @@ import type { TspText } from "@oh-my-pi/pi-wire";
 import { PREVIEW_WINDOW_ROWS } from "../../styles/tools/frame";
 import { RunOutput } from "../run";
 import type { BashOutputFormat } from "./classify";
+import { gitBlobFormat } from "./git";
 import { earlierLinesLabel, styledBashOutput } from "./style";
 
 /** Theme-independent styled rows behind an output node, so the terminal does not style them again. */
@@ -26,7 +27,9 @@ export function BashRunOutput(props: {
 	readonly format: BashOutputFormat | undefined;
 	readonly expanded: boolean;
 }): JSXNode {
-	const { format } = props;
+	let { format } = props;
+	// Unwrapped here, a blob still draws as one code block.
+	if (typeof format === "object" && format.kind === "git-blob") format = gitBlobFormat(format, props.output);
 	if (!format) return <RunOutput output={props.output} role={props.role} previewLines={props.previewLines} />;
 	if (typeof format === "object") {
 		// Style every row either view can show: the native fold and the terminal's taller tail window.

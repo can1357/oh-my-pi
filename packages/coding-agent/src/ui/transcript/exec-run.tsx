@@ -271,10 +271,12 @@ export class ExecRun {
 	setComplete(exitCode: number | undefined, cancelled: boolean, completion?: ExecCompletion): void {
 		this.#formatBeforeCR = undefined;
 		this.#clippedLine = undefined;
-		// Only output the run printed whole is the file's content.
+		const format = this.#outputFormat.peek();
+		// Only output the run printed whole is the file's content; a standalone `diff -u` exits 1 on differences.
+		const differences = exitCode === 1 && format !== undefined && bashOutputFormat(this.source, true) !== undefined;
 		if (
-			this.#outputFormat.peek() &&
-			(exitCode !== 0 ||
+			format &&
+			((exitCode !== 0 && !differences) ||
 				cancelled ||
 				completion?.truncation ||
 				completion?.columnTruncated ||

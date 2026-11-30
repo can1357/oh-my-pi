@@ -1,24 +1,38 @@
-import { fileLanguage, type SelectedLinesOutput, selectedLines } from "./file";
+import { type BashFileFormat, fileOutputFormat, type SelectedLinesOutput, selectedLines } from "./file";
+import { type GitBlobOutput, type GitOutput, gitOutputFormat } from "./git";
+import { type BashJsonOutput, JSON_OUTPUT, jqOutputFormat } from "./json";
+import { type BashListOutput, bashListOutputFormat } from "./list";
 import { type NumberedSearchOutput, searchFilter, searchFormat } from "./search";
 
-export type BashOutputFormat = string | SelectedLinesOutput | NumberedSearchOutput;
+export type BashOutputFormat =
+	| string
+	| SelectedLinesOutput
+	| NumberedSearchOutput
+	| BashListOutput
+	| BashJsonOutput
+	| GitOutput
+	| GitBlobOutput;
 
 /** How a stdin filter changes the rows it passes on. */
-export interface BashLineFilter {
-	/**
-	 * `keep`: rows pass unchanged and stay adjacent; `select`: whole rows, possibly no longer
-	 * adjacent; `number`: rows gain an `N:` prefix; `prefix`: each row is clipped to its start.
-	 * Selected and clipped rows may have lost a comment's or string's closing delimiter.
-	 */
-	readonly rows: "keep" | "select" | "number" | "prefix";
-	/** The filter may stop reading early (`head`, `grep -m`), which explains an upstream SIGPIPE. */
-	readonly limit: boolean;
-}
+export type BashLineFilter =
+	| {
+			/**
+			 * `keep`: rows pass unchanged and stay adjacent; `select`: whole rows, possibly no longer
+			 * adjacent; `number`: rows gain an `N:` prefix; `prefix`: each row is clipped to its start.
+			 * Selected and clipped rows may have lost a comment's or string's closing delimiter.
+			 */
+			readonly rows: "keep" | "select" | "number" | "prefix";
+			/** The filter may stop reading early (`head`, `grep -m`), which explains an upstream SIGPIPE. */
+			readonly limit: boolean;
+	  }
+	/** The filter prints its own validated format (`jq`), whatever it reads. */
+	| { readonly rows: "json"; readonly format: BashJsonOutput; readonly limit: false };
 
 const KEEP: BashLineFilter = { rows: "keep", limit: false };
 const LIMIT: BashLineFilter = { rows: "keep", limit: true };
 const SELECT: BashLineFilter = { rows: "select", limit: false };
 const PREFIX: BashLineFilter = { rows: "prefix", limit: false };
+const JQ_FILTER: BashLineFilter = { rows: "json", format: JSON_OUTPUT, limit: false };
 
 // Match the entire script, not just its final `p`: substitutions and other sed commands can change the rows.
 const SED_LINE = String.raw`(?:\d+|\$)`;
@@ -94,19 +108,19 @@ function catOptionsEnd(argv: readonly string[]): number {
 	return i;
 }
 
-function catFormat(argv: readonly string[]): string | undefined {
+function catFormat(argv: readonly string[]): BashFileFormat | undefined {
 	let i = catOptionsEnd(argv);
 	const optionsEnded = argv[i] === "--";
 	if (optionsEnded) i++;
-	let language: string | undefined;
+	let format: BashFileFormat | undefined;
 	for (; i < argv.length; i++) {
 		const path = argv[i]!;
 		if (path === "-" || (!optionsEnded && path.startsWith("-"))) return undefined;
-		const next = fileLanguage(path);
-		if (!next || (language && next !== language)) return undefined;
-		language = next;
+		const next = fileOutputFormat(path);
+		if (!next || (format && next !== format)) return undefined;
+		format = next;
 	}
-	return language;
+	return format;
 }
 
 /** The input of `head`/`tail`, and whether reading stops early. */
@@ -145,26 +159,38 @@ export function bashArgvOutputFormat(argv: readonly string[]): BashOutputFormat 
 	switch (argv[0]) {
 		case "cat":
 			return catFormat(argv);
+		case "jq":
+			return jqOutputFormat(argv);
+		case "wc":
+		case "du":
+		case "ls":
+		case "find":
+			return bashListOutputFormat(argv);
+		case "git":
+		case "diff":
+			return gitOutputFormat(argv);
 		case "rg":
 		case "grep":
 			return searchFormat(argv);
 		case "head":
 		case "tail": {
 			const input = lineCountInput(argv)?.input;
-			return input && input !== "-" ? fileLanguage(input) : undefined;
+			return input && input !== "-" ? fileOutputFormat(input) : undefined;
 		}
 		case "sed": {
 			const sed = sedInput(argv);
 			if (!sed || sed.input === "-") return undefined;
-			const language = fileLanguage(sed.input);
-			return language && sed.select ? selectedLines(language) : language;
+			const format = fileOutputFormat(sed.input);
+			return format && sed.select ? selectedLines(format) : format;
 		}
 	}
 }
 
-/** Inherit upstream styling only for stdin filters. */
+/** Inherit upstream styling only for stdin filters. jq describes its own output instead. */
 export function bashLineFilter(argv: readonly string[]): BashLineFilter | undefined {
 	switch (argv[0]) {
+		case "jq":
+			return jqOutputFormat(argv) ? JQ_FILTER : undefined;
 		case "cat":
 			return singleInput(argv, catOptionsEnd(argv)) === "-" ? KEEP : undefined;
 		case "head":
@@ -186,15 +212,31 @@ export function bashLineFilter(argv: readonly string[]): BashLineFilter | undefi
 	}
 }
 
-function filterBashOutput(format: BashOutputFormat, filter: BashLineFilter): BashOutputFormat | undefined {
+function filterBashOutput(
+	format: BashOutputFormat,
+	filter: Exclude<BashLineFilter, { rows: "json" }>,
+): BashOutputFormat | undefined {
+	if (typeof format === "object" && format.kind === "git-blob") {
+		// The tree heading is checked again on whatever rows the filter leaves.
+		const inner = filterBashOutput(format.format, filter);
+		return inner && { ...format, format: inner };
+	}
 	switch (filter.rows) {
 		case "keep":
 			return format;
 		case "select":
-			return typeof format === "string" ? selectedLines(format) : format;
+			if (typeof format === "string") return selectedLines(format);
+			// Hunk lengths count the rows a selection may drop, so the rows it keeps from a patch stand alone.
+			return format.kind === "git" && format.view === "patch" ? { kind: "git", view: "patch-rows" } : format;
 		case "prefix":
 			if (typeof format === "string") return selectedLines(format);
-			return format.kind === "numbered" ? { ...format, standalone: true } : format;
+			if (format.kind === "numbered") return { ...format, standalone: true };
+			// A clip keeps each patch row's change mark.
+			if (format.kind === "git" && (format.view === "patch" || format.view === "patch-rows")) {
+				return { kind: "git", view: "patch-rows" };
+			}
+			// A clipped name, status, or other header may look like a different complete record.
+			return format.kind === "lines" ? format : undefined;
 		case "number":
 			// Rows of a whole file or of one line range: consecutive numbers still mean adjacent lines.
 			if (typeof format === "string") return { kind: "numbered", paths: "never", language: format };
@@ -213,7 +255,8 @@ export function pipelineFormat(
 ): BashOutputFormat | undefined {
 	let format = reader;
 	for (const filter of filters) {
-		format = format && filter ? filterBashOutput(format, filter) : undefined;
+		if (filter?.rows === "json") format = filter.format;
+		else format = format && filter ? filterBashOutput(format, filter) : undefined;
 	}
 	return format;
 }

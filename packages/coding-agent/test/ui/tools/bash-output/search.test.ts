@@ -92,3 +92,72 @@ test("rg rows under the operand's path show it searched a directory and stay pla
 		matches.map(line => highlightSpans(line, "typescript")[0]),
 	);
 });
+
+test.each([
+	"ls",
+	"find src -type f -name '*.ts' -print | head",
+	"rg --files -g '*.ts' src | tail -5",
+	"grep -rln token src | head",
+	"rg --files-without-match pattern src",
+])("%s styles known paths without interpreting filenames as source code", command => {
+	const format = bashOutputFormat(command);
+	if (typeof format !== "object") throw new Error("expected path output");
+	const paths = ["src/my file.ts", "extensionless", "src/", "a.ts  b.ts"];
+	const { rows } = styledBashOutput(paths.join("\n"), format, undefined);
+	expect(rows).toEqual([
+		[
+			{ t: "src/", s: "dim" },
+			{ t: "my file.ts", s: "customMessageLabel" },
+		],
+		paths[1],
+		[{ t: "src/", s: "customMessageLabel" }],
+		paths[3],
+	]);
+});
+
+test("long listings distinguish directory and symlink names without styling the timestamp or target", () => {
+	const format = bashOutputFormat("ls -lah");
+	if (typeof format !== "object") throw new Error("expected long listing");
+	const dir = "drwxr-xr-x 2 user staff 4.0K Jan  2 14:30 ";
+	const link = "lrwxr-xr-x 1 user staff 9 2026-11-19 14:30 ";
+	const { rows } = styledBashOutput(`${dir}bin\n${link}current -> my app.ts\ntotal 9`, format, undefined);
+	expect(rows).toEqual([
+		[{ t: dir }, { t: "bin", s: "customMessageLabel" }],
+		[{ t: link }, { t: "current", s: "link" }, { t: " -> my app.ts" }],
+		"total 9",
+	]);
+});
+
+test.each([
+	[
+		"wc -llw -- '2026 report.txt'",
+		"  10  24 2026 report.txt",
+		[{ t: "  10  24", s: "num" }, { t: " " }, { t: "2026 report.txt", s: "customMessageLabel" }],
+	],
+	["du -sh src", "1.5M\tsrc", [{ t: "1.5M", s: "num" }, { t: "\t" }, { t: "src", s: "customMessageLabel" }]],
+	[
+		"grep -Hc token a.ts",
+		"C:\\work\\a.ts:3",
+		[{ t: "C:\\work\\a.ts", s: "customMessageLabel" }, { t: ":" }, { t: "3", s: "num" }],
+	],
+] as const)("styles labeled measurements but not bare numbers: %s", (command, measured, expected) => {
+	const format = bashOutputFormat(command);
+	if (typeof format !== "object") throw new Error("expected labeled output");
+	const text = `${measured}\n7`;
+	const { rows, spans } = styledBashOutput(text, format, undefined);
+	expect(rows).toEqual([expected, "7"]);
+	expect(spans.map(span => span.t).join("")).toBe(text);
+});
+
+test.each(["tail -2 events.jsonl", "cat records.ndjson | jq -c '.'"])(
+	"%s colors a JSON record but not malformed output",
+	command => {
+		const format = bashOutputFormat(command);
+		if (typeof format !== "object") throw new Error("expected validated JSON");
+		const record = '{"score":42}';
+		expect(styledBashOutput(`${record}\n{"score":`, format, undefined).rows).toEqual([
+			highlightSpans(record, "json")[0]!,
+			'{"score":',
+		]);
+	},
+);

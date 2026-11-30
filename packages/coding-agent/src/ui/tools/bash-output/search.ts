@@ -2,7 +2,8 @@ import { highlightSpans } from "@oh-my-pi/pi-tui/text/highlight";
 import type { TspText } from "@oh-my-pi/pi-wire";
 import type { BashLineFilter, BashOutputFormat } from "./classify";
 import { DIGITS, nameTable } from "./args";
-import { fileLanguage, PATH_LINE_DELIMITER, selectedLines } from "./file";
+import { fileLanguage, fileOutputFormat, PATH_LINE_DELIMITER, selectedLines } from "./file";
+import { PATH_COUNT, PATH_LIST } from "./list";
 
 export interface NumberedSearchOutput {
 	readonly kind: "numbered";
@@ -134,9 +135,15 @@ export function searchFormat(argv: readonly string[]): BashOutputFormat | undefi
 	const { files, grep, recursive, numbered, context, summary } = search;
 	let { paths } = search;
 	const count = files.length;
-	// File names and counts list files rather than print their contents.
-	if (summary || files.includes("-")) return undefined;
-	if (context && !numbered) return undefined;
+	if (files.includes("-")) return undefined;
+	if (context && (!numbered || summary)) return undefined;
+	if (summary) {
+		if (summary === "files") return PATH_LIST;
+		if (!count && grep && !recursive) return undefined;
+		if (summary === "count" && (paths === "never" || (paths !== "always" && grep && !recursive && count === 1)))
+			return undefined;
+		return summary === "names" ? PATH_LIST : PATH_COUNT;
+	}
 	let language: string | undefined;
 	if (count === 0) {
 		// rg and recursive grep can search the cwd. Require names on the resulting rows.
@@ -149,9 +156,12 @@ export function searchFormat(argv: readonly string[]): BashOutputFormat | undefi
 		// rg searches a directory operand too, and -I drops the paths that would show it did.
 		if (!grep && paths === "never") return undefined;
 		if (recursive && (!numbered || paths === "never")) return undefined;
+		if (!numbered) {
+			// Rows are no longer adjacent: a match or an inverted search can drop a comment's closing line.
+			const format = fileOutputFormat(files[0]!);
+			return format && selectedLines(format, grep ? undefined : files[0]);
+		}
 		language = fileLanguage(files[0]!);
-		// Rows are no longer adjacent: a match or an inverted search can drop a comment's closing line.
-		if (!numbered) return language && selectedLines(language, grep ? undefined : files[0]);
 		if (grep && !recursive) paths = "never";
 		if (paths === "never" && !language) return undefined;
 	}
