@@ -1,188 +1,107 @@
-/**
- * Regression for #15878: a transcript placed in a session directory as a
- * symlink — a launcher's, a supervisor's clean-up tool's — is a transcript
- * like any other. `Bun.Glob` walks no symlink unless it is asked to, so
- * `omp --session-dir <dir> --resume <id>` found nothing where a hardlink, or
- * a copy, resumed the very same bytes.
- */
+/** Regression for #15878: a symlinked transcript in a session dir must list, resume, and write like any other. */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import * as fs from "node:fs";
-import * as os from "node:os";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import {
 	findSessionFiles,
 	listAllSessions,
+	listAllSessionsForPicker,
 	listRecentSessions,
 	listSessions,
 	resolveResumableSession,
 } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { writeJsonl } from "./helpers/session-dirs-3";
+import { SYMLINKS_USABLE } from "./helpers/symlink-support";
 
 const SESSION_ID = "0198aaaa-0000-7000-8000-000000000001";
 const SESSION_NAME = `2026-10-15T00-00-00-000Z_${SESSION_ID}.jsonl`;
+const PREFIX = SESSION_ID.slice(0, 8);
+const storage = new FileSessionStorage();
 
-// This account's filesystem may not be able to make a symlink at all: Windows
-// needs SeCreateSymbolicLink, which an unprivileged account doesn't have.
-const symlinksAvailable = ((): boolean => {
-	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-symlink-probe-"));
-	try {
-		fs.symlinkSync(path.join(dir, "target"), path.join(dir, "link"));
-		return true;
-	} catch {
-		return false;
-	} finally {
-		fs.rmSync(dir, { recursive: true, force: true });
-	}
-})();
-
-describe("a transcript that is a symlink", () => {
+describe.skipIf(!SYMLINKS_USABLE)("a transcript that is a symlink", () => {
+	let root: TempDir;
 	let sessionsDir = "";
 	let real = "";
 
 	beforeEach(async () => {
-		sessionsDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "omp-session-symlink-"));
-		real = path.join(
-			await fs.promises.mkdtemp(path.join(os.tmpdir(), "omp-session-symlink-src-")),
-			"transcript.jsonl",
-		);
-		// a session file as the CLI writes one: its header, then a turn
-		await fs.promises.writeFile(
-			real,
-			[
-				JSON.stringify({
-					type: "session",
-					version: CURRENT_SESSION_VERSION,
-					id: SESSION_ID,
-					timestamp: "2026-10-15T00:00:00.000Z",
-					cwd: "/tmp",
-				}),
-				JSON.stringify({
-					type: "message",
-					id: "u0",
-					parentId: null,
-					timestamp: "2026-10-15T00:00:00.000Z",
-					message: { role: "user", content: "ping", timestamp: 0 },
-				}),
-			].join("\n") + "\n",
-		);
+		root = TempDir.createSync("@omp-session-symlink-");
+		sessionsDir = root.join("sessions");
+		await fs.mkdir(sessionsDir);
+		real = await writeJsonl(root.join("src", "transcript.jsonl"), [
+			{ type: "session", version: CURRENT_SESSION_VERSION, id: SESSION_ID, timestamp: "2026-10-15", cwd: "/tmp" },
+			{
+				type: "message",
+				id: "u0",
+				parentId: null,
+				timestamp: "2026-10-15",
+				message: { role: "user", content: "ping", timestamp: 0 },
+			},
+		]);
 	});
 
-	afterEach(async () => {
-		// `real` is empty when `beforeEach` threw before assigning it; removing
-		// `path.dirname("")` (`.`) recursively would sweep the test runner's cwd.
-		if (sessionsDir) await fs.promises.rm(sessionsDir, { recursive: true, force: true });
-		if (real) await fs.promises.rm(path.dirname(real), { recursive: true, force: true });
-	});
+	afterEach(() => root.removeSync());
 
-	it.skipIf(!symlinksAvailable)("is listed, and resumed from --session-dir", async () => {
-		await fs.promises.symlink(real, path.join(sessionsDir, SESSION_NAME));
+	async function linkIn(dir: string, name = SESSION_NAME): Promise<string> {
+		await fs.mkdir(dir, { recursive: true });
+		const link = path.join(dir, name);
+		await fs.symlink(real, link);
+		return link;
+	}
 
-		const storage = new FileSessionStorage();
+	it("is listed, resumed from --session-dir, and found under a project bucket by id prefix", async () => {
+		await linkIn(sessionsDir);
 		expect((await listSessions(sessionsDir, storage)).map(session => session.id)).toEqual([SESSION_ID]);
 		expect((await resolveResumableSession(SESSION_ID, "/tmp", sessionsDir))?.session.id).toBe(SESSION_ID);
+
+		await fs.rm(path.join(sessionsDir, SESSION_NAME));
+		const link = await linkIn(path.join(sessionsDir, "-Users-me-proj"));
+		expect(await findSessionFiles(PREFIX, sessionsDir)).toEqual([link]);
 	});
 
-	it.skipIf(!symlinksAvailable)("is found under a project bucket, by id prefix", async () => {
-		const bucket = path.join(sessionsDir, "-Users-me-proj");
-		await fs.promises.mkdir(bucket, { recursive: true });
-		await fs.promises.symlink(real, path.join(bucket, SESSION_NAME));
+	it("is listed once when a project bucket is a symlink to another (#5385)", async () => {
+		const link = await linkIn(path.join(sessionsDir, "-Users-me-real-proj"));
+		await fs.symlink("-Users-me-real-proj", path.join(sessionsDir, "-Users-me-alias-proj"));
 
-		expect(await findSessionFiles(SESSION_ID.slice(0, 8), sessionsDir)).toEqual([path.join(bucket, SESSION_NAME)]);
-	});
-
-	it.skipIf(!symlinksAvailable)("is listed once when a project bucket is a symlink to another", async () => {
-		// The layout people build after renaming a project (#5385): one bucket
-		// points at the other, so following symlinks reaches the transcript by
-		// both names. It is one session, not two, and not an ambiguous match.
-		const realBucket = path.join(sessionsDir, "-Users-me-real-proj");
-		const aliasBucket = path.join(sessionsDir, "-Users-me-alias-proj");
-		await fs.promises.mkdir(realBucket, { recursive: true });
-		await fs.promises.symlink(real, path.join(realBucket, SESSION_NAME));
-		await fs.promises.symlink(path.basename(realBucket), aliasBucket);
-
-		const storage = new FileSessionStorage();
 		expect((await listAllSessions(storage, sessionsDir)).map(session => session.id)).toEqual([SESSION_ID]);
-		expect(await findSessionFiles(SESSION_ID.slice(0, 8), sessionsDir)).toEqual([
-			path.join(realBucket, SESSION_NAME),
-		]);
+		expect(await findSessionFiles(PREFIX, sessionsDir)).toEqual([link]);
 		expect((await listRecentSessions({ limit: 10, sessionsRoot: sessionsDir })).map(s => s.id)).toEqual([SESSION_ID]);
 	});
 
-	it.skipIf(!symlinksAvailable)("does not follow a bucket symlink out of the sessions root", async () => {
-		// A bucket that is a symlink is not traversed, so a scan stays inside
-		// the sessions root instead of listing whatever the alias points at.
-		const outside = path.join(path.dirname(sessionsDir), `${path.basename(sessionsDir)}-outside`);
-		await fs.promises.mkdir(outside, { recursive: true });
-		await fs.promises.copyFile(real, path.join(outside, SESSION_NAME));
-		await fs.promises.symlink(outside, path.join(sessionsDir, "alias"));
+	it("keeps distinct hardlinks but collapses symlinks in the all-projects picker", async () => {
+		const bucket = path.join(sessionsDir, "project");
+		await linkIn(bucket, "alias-a.jsonl");
+		await linkIn(bucket, "alias-b.jsonl");
+		const hardlink = path.join(bucket, "hard.jsonl");
+		await fs.link(real, hardlink);
 
-		const storage = new FileSessionStorage();
+		const listing = await listAllSessionsForPicker(storage, new Set(), sessionsDir);
+		const paths = await Promise.all((await listing.complete).map(session => fs.realpath(session.path)));
+		expect(paths.sort()).toEqual([await fs.realpath(real), await fs.realpath(hardlink)].sort());
+	});
+
+	it("does not follow a bucket symlink out of the sessions root", async () => {
+		const outside = root.join("outside");
+		await fs.mkdir(outside);
+		await fs.copyFile(real, path.join(outside, SESSION_NAME));
+		await fs.symlink(outside, path.join(sessionsDir, "alias"));
+
 		expect(await listAllSessions(storage, sessionsDir)).toEqual([]);
-		expect(await findSessionFiles(SESSION_ID.slice(0, 8), sessionsDir)).toEqual([]);
+		expect(await findSessionFiles(PREFIX, sessionsDir)).toEqual([]);
 		expect(await listRecentSessions({ limit: 10, sessionsRoot: sessionsDir })).toEqual([]);
 	});
-});
 
-describe("resuming through a symlinked transcript", () => {
-	let sessionsDir = "";
-	let staged = "";
-	let real = "";
-	let link = "";
-
-	beforeEach(async () => {
-		sessionsDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "omp-session-symlink-"));
-		staged = await fs.promises.mkdtemp(path.join(os.tmpdir(), "omp-session-symlink-src-"));
-		real = path.join(staged, "transcript.jsonl");
-		link = path.join(sessionsDir, SESSION_NAME);
-		await fs.promises.writeFile(
-			real,
-			[
-				JSON.stringify({
-					type: "session",
-					version: CURRENT_SESSION_VERSION,
-					id: SESSION_ID,
-					timestamp: "2026-10-15T00:00:00.000Z",
-					cwd: "/tmp",
-				}),
-				JSON.stringify({
-					type: "message",
-					id: "u0",
-					parentId: null,
-					timestamp: "2026-10-15T00:00:00.000Z",
-					message: { role: "user", content: "ping", timestamp: 0 },
-				}),
-			].join("\n") + "\n",
-		);
-		await fs.promises.symlink(real, link);
-	});
-
-	afterEach(async () => {
-		if (sessionsDir) await fs.promises.rm(sessionsDir, { recursive: true, force: true });
-		if (staged) await fs.promises.rm(staged, { recursive: true, force: true });
-	});
-
-	// A full rewrite renames a staged file over the path. Left alone, that
-	// replaces the link: the staged transcript keeps every turn before it and a
-	// new regular file beside it takes the rest (#15878).
-	it.skipIf(!symlinksAvailable)("rewrites the referent and keeps the link", async () => {
-		const storage = new FileSessionStorage();
-		const before = await fs.promises.readFile(link, "utf8");
-		storage.writeTextSync(link, `${before}${JSON.stringify({ type: "message", id: "a1" })}\n`);
-
-		expect((await fs.promises.lstat(link)).isSymbolicLink()).toBe(true);
-		expect(await fs.promises.readFile(real, "utf8")).toContain(`"id":"a1"`);
-	});
-
-	it.skipIf(!symlinksAvailable)("appends through the link to the referent", async () => {
-		const storage = new FileSessionStorage();
+	// A full rewrite renames a staged file over the path; left alone, that would replace the link.
+	it("rewrites and appends through the link to the referent, keeping the link", async () => {
+		const link = await linkIn(sessionsDir);
+		storage.writeTextSync(link, `${await fs.readFile(link, "utf8")}{"type":"message","id":"a1"}\n`);
 		const writer = storage.openWriter(link);
-		const appendSync = writer.appendSync?.bind(writer);
-		if (!appendSync) throw new Error("File writer must expose appendSync");
-		appendSync(`${JSON.stringify({ type: "message", id: "a2" })}\n`);
+		writer.appendSync?.('{"type":"message","id":"a2"}\n');
 		await writer.flush();
 
-		expect(await fs.promises.readFile(real, "utf8")).toContain(`"id":"a2"`);
-		expect((await fs.promises.lstat(link)).isSymbolicLink()).toBe(true);
+		expect((await fs.lstat(link)).isSymbolicLink()).toBe(true);
+		expect(await fs.readFile(real, "utf8")).toMatch(/"id":"a1".*\n.*"id":"a2"/);
 	});
 });

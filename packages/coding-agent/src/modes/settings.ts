@@ -76,6 +76,7 @@ export const cfgGitChildRepoDiscovery = register({
 // Theme
 export const cfgThemeDark = register({
 	id: "theme.dark",
+	prepaint: true,
 	type: "string",
 	default: "titanium",
 	ui: {
@@ -90,6 +91,7 @@ effect(cfgThemeDark, name => setThemeSlot("dark", name));
 
 export const cfgThemeLight = register({
 	id: "theme.light",
+	prepaint: true,
 	type: "string",
 	default: "light",
 	ui: {
@@ -104,6 +106,7 @@ effect(cfgThemeLight, name => setThemeSlot("light", name));
 
 export const cfgSymbolPreset = register({
 	id: "symbolPreset",
+	prepaint: true,
 	type: "enum",
 	values: ["unicode", "nerd", "ascii"] as const,
 	default: "unicode",
@@ -127,6 +130,7 @@ effect(cfgSymbolPreset, setSymbolPreset);
 
 export const cfgColorBlindMode = register({
 	id: "colorBlindMode",
+	prepaint: true,
 	type: "boolean",
 	default: false,
 	ui: {
@@ -141,6 +145,7 @@ effect(cfgColorBlindMode, setColorBlindMode);
 // Composer
 export const cfgComposerShape = register({
 	id: "composer.shape",
+	prepaint: true,
 	type: "string",
 	default: "band",
 	ui: {
@@ -162,6 +167,19 @@ export const cfgComposerTokenRate = register({
 		label: "Generation Rate",
 		description:
 			"Show a live generation tok/s readout: on the working row next to the session title, or in the native composer bar right after the thinking level, where the last reading stays between turns. Estimated from streamed deltas and corrected by the provider's billed output count as each message completes.",
+	},
+});
+
+export const cfgComposerProviderIcon = register({
+	id: "composer.providerIcon",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "appearance",
+		group: "Composer",
+		label: "Provider Icon",
+		description:
+			"In the native composer bar, lead the model name with the provider's icon: the one set in the /model hub (`providerIcons` in models.yml), else Tern's logo for it.",
 	},
 });
 
@@ -197,7 +215,8 @@ export const cfgStatusLineSeparator = register({
 		tab: "appearance",
 		group: "Status Line",
 		label: "Status Line Separator",
-		description: "Style of separators between segments",
+		description:
+			"Style of separators between segments (built-in box and band layouts, or top-border/top-band attachments)",
 		options: [
 			{ value: "powerline", label: "Powerline", description: "Solid arrows (Nerd Font)" },
 			{ value: "powerline-thin", label: "Thin chevron", description: "Thin arrows (Nerd Font)" },
@@ -377,6 +396,7 @@ export const cfgTuiMaxInlineImages = register({
 
 export const cfgTuiResizeScrollback = register({
 	id: "tui.resizeScrollback",
+	prepaint: true,
 	type: "enum",
 	values: ["append", "rebuild", "preserve"] as const,
 	default: "rebuild",
@@ -407,6 +427,7 @@ export const cfgTuiResizeScrollback = register({
 
 export const cfgTuiScreen = register({
 	id: "tui.screen",
+	prepaint: true,
 	type: "enum",
 	values: ["inline", "fullscreen"] as const,
 	default: "inline",
@@ -556,6 +577,19 @@ export const cfgTuiRenderMermaid = register({
 		group: "Display",
 		label: "Render Mermaid Diagrams",
 		description: "Render Mermaid fenced code blocks as ASCII diagrams",
+	},
+});
+
+export const cfgTuiCodeFrame = register({
+	id: "tui.codeFrame",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "appearance",
+		group: "Display",
+		label: "Frame Code Blocks",
+		description:
+			"Draw code blocks between a dashed hairline carrying the language and a bare one, instead of literal ``` rows (indented blocks included). Selecting the code rows copies the same text; selecting the whole block copies the hairlines, not ``` fences. Plain terminal only; the native view ignores it.",
 	},
 });
 
@@ -1020,6 +1054,7 @@ export const cfgShowHardwareCursor = register({
 
 export const cfgTuiImeSafeCursor = register({
 	id: "tui.imeSafeCursor",
+	prepaint: true,
 	type: "boolean",
 	default: false,
 	ui: {
@@ -1090,6 +1125,7 @@ export const cfgBtwInject = register({
 
 export const cfgTuiVimMode = register({
 	id: "tui.vimMode",
+	prepaint: true,
 	type: "boolean",
 	default: false,
 	ui: {
@@ -1287,6 +1323,7 @@ export const cfgTreeFilterMode = register({
 
 export const cfgAutocompleteMaxVisible = register({
 	id: "autocompleteMaxVisible",
+	prepaint: true,
 	type: "number",
 	default: 10,
 	ui: {
@@ -1426,6 +1463,7 @@ export const cfgPasteLargeMenuThreshold = register({
 
 export const cfgStartupQuiet = register({
 	id: "startup.quiet",
+	prepaint: true,
 	type: "boolean",
 	default: false,
 	ui: {
@@ -1433,6 +1471,19 @@ export const cfgStartupQuiet = register({
 		group: "Startup & Updates",
 		label: "Quiet Startup",
 		description: "Skip welcome screen and startup status messages",
+	},
+});
+
+export const cfgStartupModelScopeNotice = register({
+	id: "startup.modelScopeNotice",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "interaction",
+		group: "Startup & Updates",
+		label: "Model Scope Notice",
+		description:
+			"On startup, list the models Ctrl+P cycles through when --models or enabledModels scopes them. Quiet Startup still suppresses it.",
 	},
 });
 

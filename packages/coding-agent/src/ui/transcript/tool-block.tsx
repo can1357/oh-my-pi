@@ -59,6 +59,16 @@ import { presenterRows } from "./figures/presented-block";
 import { RESULT_IMAGE_ROLE } from "./image-links";
 import { ShellVizState } from "./shell-viz-state";
 import type { ToolCommandResolver } from "../tools/tool-command";
+import type { ShellRanIn } from "../tools/bash";
+import { type FleetButton, FleetButtons } from "../fleet/thread";
+
+/** A background job's card unfolded as its thread (`tray.thread`): its actions and reveal counter. */
+export interface ToolThread {
+	/** Bumped each time the thread is asked for: the host scrolls the card into view. */
+	readonly reveal: number;
+	/** Cancel or Re-run, then Fold (`omp.job.acts`). */
+	readonly buttons: readonly FleetButton[];
+}
 
 /** An extension presenter's own compact row: its label and the rows below it (theme-token spans kept). */
 export interface CompactRow {
@@ -148,6 +158,18 @@ function resultTrace(result: ToolCallResult, held: ShellTrace | undefined): Shel
 	return isShellTrace(details.trace) ? details.trace : undefined;
 }
 
+/**
+ * Where the run behind a held trace ran: the result's own directory, else the one `held` from an
+ * earlier frame (an aborted run's error result carries no details).
+ */
+function resultRanIn(result: ToolCallResult, held: ShellRanIn | undefined): ShellRanIn | undefined {
+	const details = result.details;
+	if (typeof details !== "object" || details === null || !("cwd" in details)) return held;
+	if (typeof details.cwd !== "string") return held;
+	const separator = "cdSeparator" in details && details.cdSeparator === ";" ? ";" : undefined;
+	return separator ? { cwd: details.cwd, cdSeparator: separator } : { cwd: details.cwd };
+}
+
 /** A tool call's live state and its presenter's view of it. */
 export class ToolCall {
 	readonly id: string;
@@ -172,6 +194,8 @@ export class ToolCall {
 	readonly #presentation = signal<ToolPresentation>("full");
 	readonly #renderContext = signal<Readonly<Record<string, unknown>> | undefined>(undefined);
 	readonly #streamPreview = signal<unknown>(undefined);
+	/** Unfolded as a job's thread. */
+	readonly #thread = signal<ToolThread | undefined>(undefined);
 	readonly #resolveToolCommand: ToolCallOptions["resolveToolCommand"];
 	/** A bash call's shell-viz state (undefined: another tool, or visualization off). */
 	readonly #shell: ShellVizState | undefined;
@@ -182,6 +206,8 @@ export class ToolCall {
 	readonly #shellTouched = signal(0);
 	/** The last trace a result carried: a later result without one (an abort) keeps presenting it. */
 	#shellTrace: ShellTrace | undefined;
+	/** The last directory a result said the run ran in, held as the trace is. */
+	#shellRanIn: ShellRanIn | undefined;
 
 	/** What presenters see. */
 	readonly state: Accessor<ToolViewState>;
@@ -273,6 +299,7 @@ export class ToolCall {
 		const old = this.#shellTrace;
 		const trace = this.#shell && resultTrace(result, old);
 		this.#shellTrace = trace || undefined;
+		if (this.#shell) this.#shellRanIn = resultRanIn(result, this.#shellRanIn);
 		this.#result.set(result);
 		if (trace && trace !== old) this.#shell?.adopt(old, trace);
 		this.#partial.set(partial);
@@ -402,6 +429,8 @@ export class ToolCall {
 			const presentation = this.#shellPresentation();
 			if (presentation && this.#shell) {
 				context.shellPresentation = presentation;
+				// Mirrors #presentShell: a traced presentation shows the script after any hoisted `cd`.
+				if (result && this.#shellTrace) context.shellRanIn = this.#shellRanIn ?? {};
 				context.shellReplayEpoch = this.#shell.replayEpoch();
 				context.shellStep = { focus: [] };
 				context.shellEvent = this.#shellEvent;
@@ -422,6 +451,17 @@ export class ToolCall {
 	/** Tool-specific context threaded to the presenter. */
 	setRenderContext(context: Readonly<Record<string, unknown>> | undefined): void {
 		this.#renderContext.set(context);
+	}
+
+	/** The job thread the card is unfolded as (reactive). */
+	readonly thread = (): ToolThread | undefined => this.#thread();
+
+	/** Unfold the card as a job's thread (and show it), or fold it back (`undefined`). */
+	setThread(thread: ToolThread | undefined): void {
+		const was = this.#thread.peek();
+		this.#thread.set(thread);
+		if (thread && thread.reveal !== was?.reveal) this.toggle(false);
+		else if (!thread && was) this.toggle(true);
 	}
 
 	/**
@@ -518,13 +558,13 @@ function withImagesAsText(result: ToolCallResult): ToolCallResult {
 /** `[Image: [image/png] 1x1]`. */
 export function imagePlaceholder(block: { readonly data?: string; readonly mimeType?: string }): string {
 	const mime = block.mimeType ?? "image";
-	const size = block.data ? imageSize(block.data) : undefined;
+	const size = block.data ? imageSize(Buffer.from(block.data, "base64")) : undefined;
 	return `[Image: [${mime}]${size ? ` ${size.w}x${size.h}` : ""}]`;
 }
 
-/** Pixel size of a base64 PNG/GIF/JPEG/WebP, when its header says. */
-export function imageSize(base64: string): { w: number; h: number } | undefined {
-	const size = readImageHeaderDimensions(Buffer.from(base64, "base64"));
+/** Pixel size of decoded PNG/JPEG/GIF/WebP bytes, when the header says. */
+export function imageSize(bytes: Uint8Array): { w: number; h: number } | undefined {
+	const size = readImageHeaderDimensions(bytes);
 	return size ? { w: size.width, h: size.height } : undefined;
 }
 
@@ -746,12 +786,13 @@ export function toolNodeProps(input: ToolNodeInput): ToolNodeProps {
 /** A result's images as `image` nodes (shown under the body while images are on). */
 function imageNodes(result: ToolCallResult | undefined): JSXNode {
 	return resultImages(result).map((image, index) => {
-		const size = imageSize(image.data);
+		const bytes = Buffer.from(image.data, "base64");
+		const size = imageSize(bytes);
 		return (
 			<image
 				key={`img${index}`}
 				term={inlineImageTerm({ role: RESULT_IMAGE_ROLE })}
-				blob={registerBlob(Buffer.from(image.data, "base64"), image.mimeType ?? "image/png")}
+				blob={registerBlob(bytes, image.mimeType ?? "image/png")}
 				alt={image.mimeType}
 				w={size?.w}
 				h={size?.h}
@@ -861,9 +902,17 @@ export function ToolBlock(props: { readonly call: ToolCall }): JSXNode {
 			tools={prop("tools")}
 			intent={prop("intent")}
 			term={prop("term")}
+			reveal={() => {
+				const reveal = call.thread()?.reveal ?? 0;
+				return reveal > 0 ? { at: "nearest", n: reveal } : undefined;
+			}}
 			onToggle={collapsed => call.toggle(collapsed)}
 		>
 			{() => body()}
+			{() => {
+				const thread = call.thread();
+				return thread && <FleetButtons buttons={thread.buttons} role="omp.job.acts" />;
+			}}
 		</tool>
 	);
 }

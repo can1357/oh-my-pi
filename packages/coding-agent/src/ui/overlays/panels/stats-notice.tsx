@@ -1,8 +1,5 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
-/**
- * The stats-dashboard notice: where the dashboard runs, and a button that
- * opens it. The terminal shows the dimmed message under a blank row.
- */
+/** The stats-dashboard notice: where the dashboard runs and a button opening it. */
 import type { JSXNode } from "@oh-my-pi/pi-tui";
 import "../../styles/panels/stats-notice";
 import { ActionButton } from "./common";
@@ -11,7 +8,6 @@ export interface StatsNoticeProps {
 	readonly message: string;
 	/** The dashboard's address. */
 	readonly url: string;
-	/** Open the dashboard. */
 	readonly onOpen?: () => void;
 }
 

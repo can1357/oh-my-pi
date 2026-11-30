@@ -4,46 +4,32 @@ import { InternalUrlRouter } from "../internal-urls/router";
 import type { ResolveContext } from "../internal-urls/types";
 import { formatPathRelativeToCwd, resolveSearchResultPath } from "./path-utils";
 
-/**
- * Creates a deduplicating recorder for relative file paths.
- * Preserves insertion order in `list`; subsequent duplicates are ignored.
- */
-export function createFileRecorder(): {
-	record: (relativePath: string) => void;
-	list: string[];
-} {
+/** A deduplicating recorder of relative file paths; `list` keeps first-insertion order. */
+export function createFileRecorder(): { record: (relativePath: string) => void; list: string[] } {
 	const seen = new Set<string>();
 	const list: string[] = [];
-	return {
-		record(relativePath: string) {
-			if (!seen.has(relativePath)) {
-				seen.add(relativePath);
-				list.push(relativePath);
-			}
-		},
-		list,
+	const record = (relativePath: string): void => {
+		if (seen.has(relativePath)) return;
+		seen.add(relativePath);
+		list.push(relativePath);
 	};
+	return { record, list };
 }
 
 /**
- * Display path of a native search result: URL results as-is, else native
- * virtual-root prefixes stripped and the result joined onto `basePath` (a host
- * directory or URL), relative to cwd when inside it. Paths outside cwd remain absolute.
+ * Display path of a native search result: URL results as-is, else its virtual-root prefix stripped and joined
+ * onto `basePath` (a host directory or URL), relative to cwd when inside it.
  */
 export function formatResultPath(filePath: string, isDirectory: boolean, basePath: string, cwd: string): string {
 	if (InternalUrlRouter.instance().canHandle(filePath)) return filePath;
+	if (!isDirectory) return formatPathRelativeToCwd(basePath, cwd);
 	const cleanPath = filePath.startsWith("/") ? filePath.slice(1) : filePath;
-	if (isDirectory) {
-		return formatPathRelativeToCwd(resolveSearchResultPath(basePath, cleanPath), cwd);
-	}
-	return formatPathRelativeToCwd(basePath, cwd);
+	return formatPathRelativeToCwd(resolveSearchResultPath(basePath, cleanPath), cwd);
 }
 
 /**
- * Host file a hashline snapshot for the displayed result `resultPath` binds to:
- * cwd-resolved host paths, and the located backing file of a mutable
- * file-backed URL (`local://`). Undefined for immutable schemes and URLs
- * without a local file, whose results must not mint edit anchors.
+ * Host file a hashline snapshot for the displayed `resultPath` binds to: cwd-resolved host paths and the
+ * backing file of a mutable file-backed URL (`local://`); undefined for URLs whose results must not mint anchors.
  */
 export async function resultSnapshotPath(
 	resultPath: string,

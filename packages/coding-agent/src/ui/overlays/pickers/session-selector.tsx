@@ -1,10 +1,7 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
- * Resume a session (`/resume`): the sessions of this folder (Tab: all
- * projects, loaded on first switch) as a `cards` picker grouped by day, pins
- * first, ranked by the search (title matches lead, then literal matches by
- * recency, then strong fuzzy matches). The selected session's preview shows
- * its facts and conversation; it follows the selection once it rests.
+ * Resume a session (`/resume`): compact results with a matching passage when one
+ * exists. Tab nests the results under their projects without changing the query.
  *
  * Enter resumes; Backspace (on an empty query) asks to delete; F2 renames in
  * a form that takes the sheet's place; Alt+K / Alt+Shift+K pin and unpin.
@@ -18,21 +15,24 @@ import {
 	type Reactive,
 	read,
 	signal,
+	structural,
 	type UiNode,
 } from "@oh-my-pi/pi-tui";
-import { formatBytes } from "@oh-my-pi/pi-utils";
-import type { TspPickerAction, TspPickerGroup, TspPickerItem, TspSpan, TspTone } from "@oh-my-pi/pi-wire";
+import { formatBytes, sanitizeText } from "@oh-my-pi/pi-utils";
+import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
+import * as path from "node:path";
+import type { TspPickerAction, TspPickerGroup, TspPickerItem, TspSpan } from "@oh-my-pi/pi-wire";
+import { excerptAround, wordQuery } from "../../../session/search-query";
 import {
-	rankSessionSearchMatches,
+	SessionSearch,
 	type SessionHistoryMatcher,
 	type SessionListing,
 	type SessionSelectorEntry,
-	type SessionSelectorStatus,
 } from "../../../modes/view-model/overlays/session-selector";
 import { tokenHits } from "../../styles/pickers/common";
 import "../../styles/pickers/sessions";
 import type { SessionsLookTerm } from "../../styles/pickers/sessions";
-import { findNode } from "../../styles/panels/common";
+import { findNode } from "../../node-tree";
 import { applyEdit } from "../panels/common";
 import { editLine, type LineState } from "../settings/line-edit";
 import { pickerAge, pickerDate } from "./format";
@@ -43,8 +43,8 @@ import {
 	matchesSelectCancel,
 	selectKeyId,
 } from "../../../config/keybindings/matchers";
-import { shortenPath } from "../../../utils/render-utils";
-import { replaceTabs } from "../../../utils/text-width";
+import { shortenPath, TRUNCATE_LENGTHS } from "../../../utils/render-utils";
+import { replaceTabs, truncateToWidth } from "../../../utils/text-width";
 import { actionKbd, confirmKbd, formatKeyHint, formatKeyHints, interruptKbd, kbdOf } from "../../keys/hints";
 import { pickerAction } from "./select-sheet";
 
@@ -60,7 +60,7 @@ export interface SessionSelectorProps {
 	loadAllSessions?(): Promise<SessionListing>;
 	/** The complete folder listing replacing the preliminary `sessions` once it settles. */
 	readonly completeSessions?: Promise<readonly SessionSelectorEntry[]>;
-	/** Session ids whose recorded prompts match a query (prompt history), merged into the ranking. */
+	/** The matching passage from each session's newest recorded prompt, in prompt-recency order. */
 	readonly historyMatcher?: SessionHistoryMatcher;
 	readonly currentSessionPath?: string;
 	readonly pinnedIds?: ReadonlySet<string>;
@@ -68,7 +68,7 @@ export interface SessionSelectorProps {
 	readonly scopeLabel?: string;
 	/** Heading in place of `Resume Session (…)` (an import picker's). */
 	readonly title?: string;
-	/** Always show each session's folder (default: only across folders). */
+	/** Group sessions by project even without an All projects toggle (foreign imports). */
 	readonly showCwd?: boolean;
 	readonly projectName?: string;
 	/** Terminal rows: the list's row budget, and how far Page Up/Down jump. */
@@ -81,8 +81,6 @@ export interface SessionSelectorProps {
 	readonly locked?: () => boolean;
 	/** Clock of ages (default `Date.now`). */
 	now?(): number;
-	/** Local midnight of the day groups (default: from `now`). */
-	dayStart?(): number;
 }
 
 /** Focus the picker or the title field when the rename form takes its place. */
@@ -90,49 +88,21 @@ export function sessionSelectorFocus(root: UiNode): UiNode {
 	return findNode(root, node => node.kind === "picker" || node.kind === "input") ?? root;
 }
 
-const DAY_MS = 86_400_000;
-const PREVIEW_EXCERPT_CHARS = 1200;
-const PREVIEW_SETTLE_MS = 60;
 /** Prompt-history lookups wait for typing to pause (they hit SQLite synchronously). */
 const HISTORY_MERGE_DEBOUNCE_MS = 150;
 const HISTORY_MERGE_MIN_QUERY = 2;
-
-function statusTone(status: SessionSelectorStatus | undefined): TspTone | undefined {
-	switch (status) {
-		case "complete":
-			return "success";
-		case "interrupted":
-			return "warning";
-		case "aborted":
-		case "error":
-			return "error";
-		case "pending":
-			return "pending";
-		default:
-			return undefined;
-	}
-}
-
-function statusSpan(status: SessionSelectorStatus | undefined): TspSpan | undefined {
-	switch (status) {
-		case "complete":
-			return { t: "done", s: "success" };
-		case "interrupted":
-			return { t: "interrupted", s: "warning" };
-		case "aborted":
-			return { t: "aborted", s: "muted" };
-		case "error":
-			return { t: "error", s: "error" };
-		case "pending":
-			return { t: "pending", s: "accent" };
-		default:
-			return undefined;
-	}
-}
+/** Leave most of a frame free for input and painting, even on an all-projects search. */
+const FUZZY_SLICE_MS = 4;
+/** Initial native row window: keeps wire frames under one 64KB APC chunk even over 100k sessions. */
+const NATIVE_WINDOW_STEP = 200;
+/** Expand the native window before keyboard navigation reaches its tail. */
+const NATIVE_WINDOW_LOOKAHEAD = 40;
+/** Avoid exploding every row into 2 lines on a lone ASCII letter while typing a word. */
+const SINGLE_ASCII = /^[\x00-\x7f]$/;
 
 /** The name a session goes by: its title, else its first message on one line, else its id. */
 export function sessionLabel(session: SessionSelectorEntry): string {
-	return session.title?.trim() || session.firstMessage.replace(/\s+/g, " ").trim() || session.id;
+	return flattenLine(sanitizeText(session.title?.trim() || session.firstMessage)) || session.id;
 }
 
 /** Query edits that delete backward: a session-delete key that is one of these edits a typed query. */
@@ -142,53 +112,55 @@ const SEARCH_BACKWARD_DELETE = [
 	"tui.editor.deleteToLineStart",
 ] as const;
 
-/** A folder as dim-prefix / strong-tail path spans. */
-function cwdSpans(cwd: string): TspSpan[] {
-	const cut = cwd.lastIndexOf("/") + 1;
-	return cut > 0 && cut < cwd.length
-		? [
-				{ t: cwd.slice(0, cut), s: "path dim" },
-				{ t: cwd.slice(cut), s: "path" },
-			]
-		: [{ t: cwd, s: "path" }];
-}
-
-function dayGroup(modified: number, startOfToday: number): { id: string; label: string } {
-	if (modified >= startOfToday) return { id: "today", label: "Today" };
-	if (modified >= startOfToday - DAY_MS) return { id: "yesterday", label: "Yesterday" };
-	if (modified >= startOfToday - 6 * DAY_MS) return { id: "week", label: "This week" };
-	return { id: "earlier", label: "Earlier" };
-}
-
-/** BCP 47 tag from the POSIX locale variables (`LC_ALL`, then `LC_TIME`, then `LANG`), or undefined for the runtime default. */
-function systemDateLocale(env: Readonly<Record<string, string | undefined>>): string | undefined {
-	const raw = env.LC_ALL || env.LC_TIME || env.LANG;
-	const tag = raw?.replace(/[.@].*$/, "").replace(/_/g, "-");
-	if (!tag || tag === "C" || tag === "POSIX") return undefined;
-	try {
-		return Intl.DateTimeFormat.supportedLocalesOf(tag)[0];
-	} catch {
-		return undefined;
+/** The earliest literal token in a passage. Listing search matches infixes as well as words. */
+function firstLiteralHit(text: string, tokens: string[]): { start: number; end: number } | undefined {
+	const lower = text.toLowerCase();
+	let start = Infinity;
+	let end = 0;
+	for (const token of tokens) {
+		const at = lower.indexOf(token);
+		if (at >= 0 && at < start) {
+			start = at;
+			end = at + token.length;
+		}
 	}
+	return start === Infinity ? undefined : { start, end };
 }
 
-const dateLocale = systemDateLocale(process.env);
-
-/** Relative age of a session's last change for the terminal rows (`3 hours ago`), its date after a week. */
-function sessionAge(modified: Date, now: number): string {
-	const diff = now - modified.getTime();
-	const minutes = Math.floor(diff / 60_000);
-	const hours = Math.floor(diff / 3_600_000);
-	const days = Math.floor(diff / DAY_MS);
-	if (minutes < 1) return "just now";
-	if (minutes < 60) return `${minutes} minute${minutes !== 1 ? "s" : ""} ago`;
-	if (hours < 24) return `${hours} hour${hours !== 1 ? "s" : ""} ago`;
-	if (days === 1) return "1 day ago";
-	if (days < 7) return `${days} days ago`;
-	return modified.toLocaleDateString(dateLocale);
+interface Passage {
+	text: string;
+	hits: [number, number][];
+	spans: TspSpan[];
 }
 
-const dirname = (file: string): string => file.slice(0, Math.max(0, file.lastIndexOf("/")));
+interface ProjectSections {
+	sessions: SessionSelectorEntry[];
+	headings: Map<string, string>;
+	counts: Map<string, number>;
+}
+
+/** A ranked list in project sections, ordered by each project's first hit. */
+function projectSections(ranked: SessionSelectorEntry[]): ProjectSections {
+	const projects = new Map<string, SessionSelectorEntry[]>();
+	for (const session of ranked) {
+		// Even a legacy transcript without a recorded cwd has a real storage folder.
+		const folder = session.cwd || path.dirname(session.path);
+		const entries = projects.get(folder);
+		if (entries) entries.push(session);
+		else projects.set(folder, [session]);
+	}
+	const sessions: SessionSelectorEntry[] = [];
+	const headings = new Map<string, string>();
+	const counts = new Map<string, number>();
+	for (const [cwd, entries] of projects) {
+		const label = shortenPath(cwd);
+		const firstPath = entries[0]!.path;
+		headings.set(firstPath, label);
+		counts.set(firstPath, entries.length);
+		for (const row of entries) sessions.push(row);
+	}
+	return { sessions, headings, counts };
+}
 
 export function SessionSelector(props: SessionSelectorProps): JSXNode {
 	const now = (): number => props.now?.() ?? Date.now();
@@ -205,10 +177,19 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 	const rename = signal<{ session: SessionSelectorEntry; line: LineState } | undefined>(undefined);
 	const search = signal<LineState>({ text: "", cursor: 0 });
 	const folderSessions = signal<readonly SessionSelectorEntry[]>(props.sessions);
-	/** Prompt-history matches of `query` (the search they answered). */
-	const history = signal<{ query: string; ids: string[] } | undefined>(undefined);
-	let historyTimer: Timer | undefined;
-	onCleanup(() => clearTimeout(historyTimer));
+	/** Prompt-history matches of `query` (scoped to folder unless `scope === "all"`). */
+	const history = signal<
+		{ query: string; scope: "folder" | "all"; excerpts: ReadonlyMap<string, string> } | undefined
+	>(undefined);
+	let settleTimer: Timer | undefined;
+	let fuzzyTimer: Timer | undefined;
+	const cancelSettle = (): void => {
+		clearTimeout(settleTimer);
+		clearTimeout(fuzzyTimer);
+		settleTimer = undefined;
+		fuzzyTimer = undefined;
+	};
+	onCleanup(cancelSettle);
 	let alive = true;
 	onCleanup(() => {
 		alive = false;
@@ -234,40 +215,44 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 				const title = titles().get(session.path);
 				return title === undefined ? session : { ...session, title };
 			});
-	const all = computed(() => withEdits(scope() === "all" ? (global() ?? []) : folderSessions()));
-	const showCwd = (): boolean =>
-		props.showCwd === true || scope() === "all" || new Set(folderSessions().map(s => dirname(s.path))).size > 1;
-	const pinnedFirst = (list: readonly SessionSelectorEntry[]): SessionSelectorEntry[] => {
+	const all = structural(() => withEdits(scope() === "all" ? (global() ?? []) : folderSessions()));
+	const grouped = structural(() => scope() === "all" || props.showCwd === true);
+	const pinnedFirst = (list: SessionSelectorEntry[]): SessionSelectorEntry[] => {
+		if (!pins().size) return list;
 		const pinned = list.filter(session => pins().has(session.id));
-		return pinned.length > 0 ? [...pinned, ...list.filter(session => !pins().has(session.id))] : [...list];
+		return pinned.length > 0 ? [...pinned, ...list.filter(session => !pins().has(session.id))] : list;
 	};
-	const tokens = (): string[] => {
-		const trimmed = search().text.trim().toLowerCase();
-		return trimmed ? trimmed.split(/\s+/) : [];
-	};
-	const visible = computed(() => {
-		if (tokens().length === 0) return pinnedFirst(all());
+	const query = structural(() => search().text.trim());
+	const folderIds = structural(() => new Set(folderSessions().map(session => session.id)));
+	const matches = structural(() => (query() ? new SessionSearch(all(), query()) : undefined));
+	const fuzzy = signal<{ search: SessionSearch<SessionSelectorEntry>; rows: SessionSelectorEntry[] } | undefined>(
+		undefined,
+	);
+	const promptExcerpts = structural(() => {
 		const found = history();
-		const historyIds = found && found.query === search().text.trim() ? found.ids : [];
-		return pinnedFirst(rankSessionSearchMatches([...all()], search().text, historyIds));
+		return found?.query === query() ? found.excerpts : undefined;
 	});
-	/** Look the query up in prompt history once typing pauses. */
-	const scheduleHistory = (query: string): void => {
-		clearTimeout(historyTimer);
-		const matcher = props.historyMatcher;
-		const trimmed = query.trim();
-		if (!matcher || trimmed.length < HISTORY_MERGE_MIN_QUERY) return;
-		historyTimer = setTimeout(() => {
-			if (search().text.trim() !== trimmed) return;
-			const ids = matcher(trimmed);
-			if (ids.length > 0) history.set({ query: trimmed, ids });
-		}, HISTORY_MERGE_DEBOUNCE_MS);
+	const ranked = structural(() => {
+		const plan = matches();
+		if (!plan) return pinnedFirst(all());
+		const late = fuzzy();
+		return pinnedFirst(plan.rank(Array.from(promptExcerpts()?.keys() ?? []), late?.search === plan ? late.rows : []));
+	});
+	const sections = structural(() => (grouped() ? projectSections(ranked()) : undefined));
+	const visible = structural(() => sections()?.sessions ?? ranked());
+	const nativeLimit = signal(NATIVE_WINDOW_STEP);
+	const ensureWindow = (index: number): void => {
+		if (index >= nativeLimit.peek() - NATIVE_WINDOW_LOOKAHEAD) {
+			nativeLimit.set(Math.max(nativeLimit.peek() + NATIVE_WINDOW_STEP, index + NATIVE_WINDOW_LOOKAHEAD + 1));
+		}
 	};
 	const selectedPath = signal<string | null>(null);
 	const pickCurrent = (): void => {
 		const list = visible();
-		const current = list.find(s => s.path === props.currentSessionPath);
-		selectedPath.set((current ?? list[0])?.path ?? null);
+		const at = props.currentSessionPath ? list.findIndex(s => s.path === props.currentSessionPath) : -1;
+		const index = at >= 0 ? at : 0;
+		nativeLimit.set(Math.max(NATIVE_WINDOW_STEP, index + NATIVE_WINDOW_LOOKAHEAD + 1));
+		selectedPath.set(list[index]?.path ?? null);
 	};
 	pickCurrent();
 	/** The selection, clamped onto a visible session. */
@@ -278,21 +263,74 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 	});
 	const selected = (): SessionSelectorEntry | undefined => visible()[selectedIndex()];
 
-	// The preview follows the selection once it rests (the first selection shows at once).
-	const previewed = signal<SessionSelectorEntry | undefined>(selected());
-	let settle: Timer | undefined;
-	onCleanup(() => clearTimeout(settle));
-	const followPreview = (): void => {
-		clearTimeout(settle);
-		settle = setTimeout(() => previewed.set(selected()), PREVIEW_SETTLE_MS);
+	/** Run prompt-history lookup and short-label fuzzy search together once typing pauses, committing cleanly. */
+	const runSettle = (trimmed: string, immediateHistory = false): void => {
+		if (search().text.trim() !== trimmed) return;
+		const plan = matches();
+		if (!plan) return;
+		const currentScope = scope();
+		const matcher = props.historyMatcher;
+		let nextHistory: { query: string; scope: "folder" | "all"; excerpts: ReadonlyMap<string, string> } | undefined;
+		if (matcher && trimmed.length >= HISTORY_MERGE_MIN_QUERY) {
+			const existing = history();
+			const alreadyCovers =
+				existing?.query === trimmed && (existing.scope === "all" || existing.scope === currentScope);
+			if (!alreadyCovers) {
+				const excerpts = matcher(trimmed, currentScope === "all" ? undefined : folderIds());
+				if (excerpts.size) nextHistory = { query: trimmed, scope: currentScope, excerpts };
+			}
+		}
+		// Fuzzy matches always rank after literal and history matches; skip when the window is already full.
+		const needFuzzy = !immediateHistory && plan.literalCount + (nextHistory?.excerpts.size ?? 0) < nativeLimit.peek();
+		if (!needFuzzy) {
+			if (nextHistory) history.set(nextHistory);
+			return;
+		}
+		const scan = plan.fuzzyMatches();
+		const firstUntil = performance.now() + FUZZY_SLICE_MS;
+		let stepResult = scan.next();
+		while (!stepResult.done && performance.now() < firstUntil) stepResult = scan.next();
+		if (stepResult.done) {
+			batch(() => {
+				if (nextHistory) history.set(nextHistory);
+				if (stepResult.value.length) fuzzy.set({ search: plan, rows: stepResult.value });
+			});
+			return;
+		}
+		// Publish history right at the debounce boundary; finish remaining fuzzy slices cooperatively.
+		if (nextHistory) history.set(nextHistory);
+		const step = (): void => {
+			if (matches() !== plan) return;
+			const until = performance.now() + FUZZY_SLICE_MS;
+			do {
+				const result = scan.next();
+				if (result.done) {
+					if (result.value.length) fuzzy.set({ search: plan, rows: result.value });
+					return;
+				}
+			} while (performance.now() < until);
+			fuzzyTimer = setTimeout(step, 0);
+		};
+		fuzzyTimer = setTimeout(step, 0);
 	};
+
+	const scheduleSettle = (text: string): void => {
+		cancelSettle();
+		const trimmed = text.trim();
+		if (!trimmed) return;
+		settleTimer = setTimeout(() => {
+			settleTimer = undefined;
+			runSettle(trimmed);
+		}, HISTORY_MERGE_DEBOUNCE_MS);
+	};
+
 	const selectAt = (index: number): void => {
 		const target = visible()[index];
 		if (!target || target.path === selectedPath()) return;
-		// The user picked a row: a late history merge must not reorder the list under it.
-		clearTimeout(historyTimer);
+		// The user picked a row: a late history/fuzzy merge must not reorder the list under it.
+		cancelSettle();
+		ensureWindow(index);
 		selectedPath.set(target.path);
-		followPreview();
 	};
 	const move = (delta: number): void => {
 		const list = visible();
@@ -305,13 +343,16 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 	const pageSize = (): number => Math.max(2, Math.floor(lineBudget() / 4));
 
 	const setQuery = (line: LineState): void => {
-		const before = tokens().length > 0;
+		const before = !!query();
 		const changed = line.text !== search().text;
 		batch(() => {
 			search.set(line);
 			if (!changed) return;
-			scheduleHistory(line.text);
-			if (tokens().length > 0) selectedPath.set(visible()[0]?.path ?? null);
+			fuzzy.set(undefined);
+			nativeLimit.set(NATIVE_WINDOW_STEP);
+			scheduleSettle(line.text);
+			// Follow the best result as more matches arrive, unless the user picks a row.
+			if (line.text.trim()) selectedPath.set(null);
 			else if (before) pickCurrent();
 		});
 	};
@@ -385,14 +426,33 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		else updated.delete(session.id);
 		pins.set(updated);
 	};
+	const switchScope = (next: "folder" | "all"): void => {
+		const prevSelected = selected()?.path;
+		cancelSettle();
+		batch(() => {
+			scope.set(next);
+			fuzzy.set(undefined);
+			nativeLimit.set(NATIVE_WINDOW_STEP);
+			const activeQuery = query();
+			if (activeQuery && next === "all") runSettle(activeQuery, true);
+			const list = visible();
+			const at = prevSelected ? list.findIndex(row => row.path === prevSelected) : -1;
+			if (at >= 0) {
+				ensureWindow(at);
+				selectedPath.set(prevSelected!);
+			} else if (activeQuery) {
+				selectedPath.set(null);
+			} else {
+				pickCurrent();
+			}
+			if (activeQuery) scheduleSettle(activeQuery);
+		});
+	};
 	let toggling = false;
 	const toggleScope = async (): Promise<void> => {
 		if (toggling || confirmDelete() || rename()) return;
 		if (scope() === "all") {
-			batch(() => {
-				scope.set("folder");
-				pickCurrent();
-			});
+			switchScope("folder");
 			return;
 		}
 		if (!global()) {
@@ -411,10 +471,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 			}
 			toggling = false;
 		}
-		batch(() => {
-			scope.set("all");
-			pickCurrent();
-		});
+		switchScope("all");
 	};
 
 	const onKey = (key: KeyEvent): boolean => {
@@ -494,64 +551,136 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		return true;
 	};
 
+	// Only build a full path index when a displayed fork row actually needs its parent's label.
+	const byPath = structural(() => {
+		let index: Map<string, SessionSelectorEntry> | undefined;
+		const list = all();
+		return (file: string): SessionSelectorEntry | undefined => {
+			index ??= new Map(list.map(session => [session.path, session]));
+			return index.get(file);
+		};
+	});
 	const parentLabel = (file: string): string => {
-		const parent = all().find(s => s.path === file);
+		const parent = byPath()(file);
 		return parent ? sessionLabel(parent) : (file.split("/").pop() ?? file).replace(/\.jsonl$/, "");
 	};
-	const items = computed<TspPickerItem[]>(() => {
+	/** Lazily computes and caches each row's matching passage for the current query + history wave. */
+	const passageFor = structural(() => {
+		const plan = matches();
+		const q = query();
+		if (!plan || SINGLE_ASCII.test(q))
+			return (_row: SessionSelectorEntry, _label?: string): Passage | undefined => undefined;
+		const excerpts = promptExcerpts();
+		const words = excerpts?.size ? wordQuery(q) : undefined;
+		const cache = new Map<string, Passage | null>();
+		return (row: SessionSelectorEntry, label?: string): Passage | undefined => {
+			const cached = cache.get(row.path);
+			if (cached !== undefined) return cached ?? undefined;
+			const prompt = excerpts?.get(row.id);
+			let source = prompt ?? row.allMessagesText;
+			let hit = firstLiteralHit(source, plan.tokens);
+			if (!hit && prompt) hit = words?.locate(source);
+			if (!hit && row.firstMessage && !source.startsWith(row.firstMessage)) {
+				source = row.firstMessage;
+				hit = firstLiteralHit(source, plan.tokens);
+			}
+			if (!hit) {
+				cache.set(row.path, null);
+				return undefined;
+			}
+			if (!prompt && row.firstMessage && source.startsWith(row.firstMessage)) {
+				const boundary = row.firstMessage.length;
+				if (hit.start >= boundary) {
+					source = source.slice(boundary);
+					hit = { start: hit.start - boundary, end: hit.end - boundary };
+				} else if (hit.end <= boundary) {
+					source = row.firstMessage;
+				}
+			}
+			// Keep short prompts intact; for long passages, leave room for the hit on a phone.
+			const text = sanitizeText(
+				source.length <= TRUNCATE_LENGTHS.LINE ? flattenLine(source) : excerptAround(source, hit, 20),
+			);
+			const rowLabel = label ?? truncateToWidth(sessionLabel(row), TRUNCATE_LENGTHS.LINE);
+			if (text === rowLabel) {
+				cache.set(row.path, null);
+				return undefined;
+			}
+			const ranges = tokenHits(text, plan.tokens);
+			if (!ranges.length && words) {
+				const normalized = words.locate(text);
+				if (normalized) ranges.push([normalized.start, normalized.end]);
+			}
+			const spans: TspSpan[] = [];
+			let pos = 0;
+			for (const [start, end] of ranges) {
+				if (start > pos) spans.push({ t: text.slice(pos, start) });
+				spans.push({ t: text.slice(start, end), s: "accent strong" });
+				pos = end;
+			}
+			if (pos < text.length) spans.push({ t: text.slice(pos) });
+			const passage: Passage = { text, spans, hits: ranges };
+			cache.set(row.path, passage);
+			return passage;
+		};
+	});
+	const nativeRows = structural(() => visible().slice(0, nativeLimit()));
+	const items = structural<TspPickerItem[]>(() => {
 		const at = now();
-		const cwd = showCwd();
-		return all().map(session => {
-			const first = session.firstMessage.replace(/\s+/g, " ").trim();
-			const title = session.title?.trim() ?? "";
+		const nested = grouped();
+		const pinned = pins();
+		const lookupPassage = passageFor();
+		return nativeRows().map(session => {
+			const label = truncateToWidth(sessionLabel(session), TRUNCATE_LENGTHS.LINE);
+			const passage = lookupPassage(session, label);
 			const badges: NonNullable<TspPickerItem["badges"]>[number][] = [];
+			if (session.path === props.currentSessionPath) badges.push({ text: "Current", tone: "accent" });
+			if (pinned.has(session.id)) badges.push({ text: "Pinned" });
+			if (session.status === "interrupted") badges.push({ text: "Interrupted", tone: "warning" });
+			if (session.status === "error") badges.push({ text: "Error", tone: "error" });
+			if (session.status === "aborted") badges.push({ text: "Aborted", tone: "muted" });
 			if (session.parentSessionPath)
-				badges.push({ text: "fork", title: `Forked from “${parentLabel(session.parentSessionPath)}”` });
-			if (session.path === props.currentSessionPath) badges.push({ text: "current", tone: "accent" });
-			const when = pickerDate(session.modified.getTime());
-			const detail = cwd ? (session.cwd ? cwdSpans(session.cwd) : undefined) : title ? first : undefined;
-			const dot = statusTone(session.status);
+				badges.push({ text: "Fork", title: `Forked from “${parentLabel(session.parentSessionPath)}”` });
 			return {
 				id: session.path,
-				label: title || first || session.id,
-				...(detail ? { detail } : {}),
+				label,
+				...(passage ? { detail: passage.spans } : {}),
+				...(nested ? { depth: 1 } : {}),
+				...(badges.length ? { badges } : {}),
 				facts: { when: pickerAge(session.modified.getTime(), at), size: formatBytes(session.size) },
-				...(dot ? { dot } : {}),
-				...(pins().has(session.id) ? { icon: "pin" } : {}),
-				...(badges.length > 0 ? { badges } : {}),
-				title: cwd && first ? `${first}\n${when}` : when,
+				title: `${session.cwd ? `${shortenPath(session.cwd)} · ` : ""}${pickerDate(session.modified.getTime())} · ${formatBytes(session.size)}`,
 			};
 		});
 	});
-	const order = computed<(string | TspPickerGroup)[]>(() => {
-		const list = visible();
-		if (tokens().length > 0) return list.map(s => s.path);
-		const start = props.dayStart?.() ?? new Date(new Date(now()).toDateString()).getTime();
-		const groups = list.map(s =>
-			pins().has(s.id) ? { id: "pinned", label: "Pinned" } : dayGroup(s.modified.getTime(), start),
-		);
+	const order = structural<(string | TspPickerGroup)[]>(() => {
+		const rows = nativeRows();
+		const sec = sections();
+		if (!sec) return rows.map(row => row.path);
 		const out: (string | TspPickerGroup)[] = [];
-		for (let i = 0; i < list.length; i++) {
-			const group = groups[i]!;
-			if (i === 0 || groups[i - 1]!.id !== group.id) {
-				let count = 1;
-				while (i + count < list.length && groups[i + count]!.id === group.id) count++;
-				out.push({ group: `${group.id}-${i}`, label: group.label, count });
+		for (const row of rows) {
+			const label = sec.headings.get(row.path);
+			if (label !== undefined) {
+				out.push({
+					group: `project:${row.cwd || path.dirname(row.path)}`,
+					label,
+					count: sec.counts.get(row.path),
+				});
 			}
-			out.push(list[i]!.path);
+			out.push(row.path);
 		}
 		return out;
 	});
-	const hits = (): Record<string, [number, number][]> | undefined => {
-		if (tokens().length === 0) return undefined;
+	const hits = structural((): Record<string, [number, number][]> | undefined => {
+		const tokens = matches()?.tokens;
+		if (!tokens) return undefined;
 		let out: Record<string, [number, number][]> | undefined;
-		const labels = new Map(items().map(item => [item.id, item.label as string]));
-		for (const session of visible()) {
-			const ranges = tokenHits(labels.get(session.path) ?? "", tokens());
-			if (ranges.length > 0) (out ??= {})[session.path] = ranges;
+		for (const item of items()) {
+			if (typeof item.label !== "string") continue;
+			const ranges = tokenHits(item.label, tokens);
+			if (ranges.length) (out ??= {})[item.id] = ranges;
 		}
 		return out;
-	};
+	});
 	const actions = (): TspPickerAction[] => {
 		const out = [pickerAction("resume", "Resume", confirmKbd(), { primary: true })];
 		const [deleteKey] = getKeybindings().keysFor("app.session.delete");
@@ -582,44 +711,6 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 				: "Search sessions…";
 	const state = (): "ready" | "loading" | "error" =>
 		message()?.kind === "loading" ? "loading" : errorOpen() && message()?.kind === "error" ? "error" : "ready";
-	const preview = (): JSXNode => {
-		const rested = previewed();
-		if (!rested) return null;
-		// The complete listing replaces the preliminary entries (it adds their folder, status and text).
-		const session = all().find(entry => entry.path === rested.path) ?? rested;
-		const shown = titles().has(session.path) ? { ...session, title: titles().get(session.path) } : session;
-		const status = statusSpan(shown.status);
-		const facts: { k: TspSpan[]; v: string | TspSpan[] }[] = [];
-		if (shown.cwd) facts.push({ k: [{ t: "Folder", s: "muted" }], v: cwdSpans(shown.cwd) });
-		if (shown.created && !Number.isNaN(shown.created.getTime()))
-			facts.push({ k: [{ t: "Created", s: "muted" }], v: pickerDate(shown.created.getTime()) });
-		facts.push({ k: [{ t: "Modified", s: "muted" }], v: pickerDate(shown.modified.getTime()) });
-		facts.push({ k: [{ t: "Size", s: "muted" }], v: formatBytes(shown.size) });
-		if (status) facts.push({ k: [{ t: "Status", s: "muted" }], v: [status] });
-		if (shown.parentSessionPath)
-			facts.push({ k: [{ t: "Forked from", s: "muted" }], v: parentLabel(shown.parentSessionPath) });
-		const first = shown.firstMessage.trim();
-		const rest = shown.allMessagesText.startsWith(shown.firstMessage)
-			? shown.allMessagesText.slice(shown.firstMessage.length).trim()
-			: "";
-		const conversation: JSXNode[] = [];
-		if (first)
-			conversation.push(
-				<md
-					text={first.length > PREVIEW_EXCERPT_CHARS ? `${first.slice(0, PREVIEW_EXCERPT_CHARS)}…` : first}
-					tone="user"
-				/>,
-			);
-		if (rest)
-			conversation.push(
-				<md text={rest.length > PREVIEW_EXCERPT_CHARS ? `…${rest.slice(-PREVIEW_EXCERPT_CHARS)}` : rest} />,
-			);
-		return [
-			<text text={sessionLabel(shown)} role="omp.picker.title" />,
-			<kv items={facts} />,
-			conversation.length > 0 ? <section head="Conversation">{conversation}</section> : null,
-		];
-	};
 	/** The key hints under the list, naming only what this picker can do. */
 	const hints = (): string => {
 		const keybindings = getKeybindings();
@@ -640,32 +731,42 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 	};
 	const term = (): SessionsLookTerm => {
 		const at = now();
-		const cwd = showCwd();
+		const lookupPassage = passageFor();
 		const choice = confirmDelete();
 		const dialog = rename();
+		const pinned = pins();
 		return {
 			look: "omp.sessions",
 			title:
 				props.title ??
 				`Resume Session (${props.scopeLabel ?? (scope() === "all" ? "all projects" : "current folder")})`,
 			field: search(),
-			sessions: visible().map(session => ({
-				id: session.path,
-				title: session.title ?? "",
-				first: replaceTabs(session.firstMessage.replace(/\n/g, " ").trim()),
-				age: sessionAge(session.modified, at),
-				size: formatBytes(session.size),
-				current: session.path === props.currentSessionPath,
-				pinned: pins().has(session.id),
-				status: session.status,
-				fork: session.parentSessionPath !== undefined,
-				// Folders show only across folders (all projects, worktrees) or when asked.
-				cwd: cwd && session.cwd ? shortenPath(session.cwd) : "",
-			})),
+			sessions: visible(),
+			tokens: matches()?.tokens ?? [],
+			groups: sections()?.headings,
+			describe: session => {
+				const title = replaceTabs(sessionLabel(session));
+				const passage = lookupPassage(session, title);
+				return {
+					id: session.path,
+					title,
+					detail: passage?.text ?? "",
+					detailHits: passage?.hits ?? [],
+					age: pickerAge(session.modified.getTime(), at),
+					size: formatBytes(session.size),
+					current: session.path === props.currentSessionPath,
+					pinned: pinned.has(session.id),
+					status: session.status,
+					fork: session.parentSessionPath !== undefined,
+				};
+			},
 			message: message(),
 			...(choice ? { confirm: { name: sessionLabel(choice), answer: deleteAnswer() } } : {}),
 			...(dialog ? { rename: dialog.line } : {}),
-			empty: cwd ? "No sessions found" : `No sessions in current folder. Press ${formatKeyHint("tab")} to view all.`,
+			empty:
+				query() || grouped()
+					? "No matching sessions"
+					: `No sessions in current folder. Press ${formatKeyHint("tab")} to view all.`,
 			hints: hints(),
 			budget: lineBudget(),
 			...(props.fillHeight ? { fill: terminalRows() } : {}),
@@ -760,20 +861,21 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 				icon="history"
 				noun="sessions"
 				size={props.standalone ? "screen" : "lg"}
+				role="omp.picker.sessions"
 				layout="cards"
-				preview="side"
+				density="snug"
+				preview="none"
 				query={() => search().text}
 				cursor={() => search().cursor}
 				placeholder={placeholder}
 				columns={[
-					{ id: "when", format: "time" },
+					{ id: "when", format: "time", priority: 80 },
 					{ id: "size", format: "dim" },
 				]}
 				items={items}
 				order={order}
 				hits={hits}
 				selected={() => selected()?.path ?? null}
-				current={props.currentSessionPath ? [props.currentSessionPath] : []}
 				total={() => all().length}
 				actions={actions}
 				state={state}
@@ -807,8 +909,6 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 					resume();
 				}}
 				onAction={handleAction}
-			>
-				{preview}
-			</picker>
+			/>
 		);
 }

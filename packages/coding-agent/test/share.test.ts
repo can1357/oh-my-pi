@@ -33,22 +33,75 @@ async function open(key: CryptoKey, sealed: Uint8Array<ArrayBuffer>): Promise<Se
 	return JSON.parse(new TextDecoder().decode(Bun.gunzipSync(new Uint8Array(plain))));
 }
 
-function messageEntry(id: string, parentId: string | null, text: string): SessionEntry {
-	return {
-		type: "message",
-		id,
-		parentId,
-		timestamp: "2026-06-12T00:00:00.000Z",
-		message: { role: "user", content: [{ type: "text", text }] },
-	} as unknown as SessionEntry;
+const timestamp = "2026-06-12T00:00:00.000Z";
+
+function entry(id: string, fields: object, parentId: string | null = null): SessionEntry {
+	return { id, parentId, timestamp, ...fields } as SessionEntry;
 }
 
-function sessionData(entries: SessionEntry[], leafId: string): SessionData {
+function message(id: string, payload: object, parentId: string | null = null): SessionEntry {
+	return entry(id, { type: "message", message: { timestamp: 1, ...payload } }, parentId);
+}
+
+function messageEntry(id: string, parentId: string | null, text: string): SessionEntry {
+	return message(id, { role: "user", content: [{ type: "text", text }] }, parentId);
+}
+
+function sessionData(entries: SessionEntry[], leafId: string, header: Partial<SessionHeader> = {}): SessionData {
+	return { header: { type: "session", version: 3, id: "t", timestamp, cwd: "/tmp", ...header }, entries, leafId };
+}
+
+function manager(data: SessionData): SessionManager {
 	return {
-		header: { type: "session", version: 3, id: "t", timestamp: "2026-06-12T00:00:00.000Z", cwd: "/tmp" },
-		entries,
-		leafId,
-	};
+		getHeader: () => data.header,
+		getEntries: () => data.entries,
+		getLeafId: () => data.leafId,
+	} as SessionManager;
+}
+
+function snapshot(entries: SessionEntry[], obfuscator?: SecretObfuscator, header?: Partial<SessionHeader>): string {
+	const data = sessionData(entries, entries.at(-1)!.id, header);
+	return JSON.stringify(buildShareSnapshot(manager(data), { obfuscator }));
+}
+
+function plain(content: string, friendlyName?: string) {
+	return { type: "plain" as const, content, friendlyName };
+}
+
+function redactor(secret: string): SecretObfuscator {
+	return new SecretObfuscator([plain(secret)]);
+}
+
+function bashMessage(fields: object, parentId: string | null = null): SessionEntry {
+	return message(
+		"bash",
+		{
+			role: "bashExecution",
+			command: "cat token.txt",
+			output: "",
+			exitCode: 0,
+			cancelled: false,
+			truncated: false,
+			...fields,
+		},
+		parentId,
+	);
+}
+
+function assistant(content: object[], fields: object = {}): SessionEntry {
+	return message("a1", {
+		role: "assistant",
+		api: "openai-completions",
+		provider: "openrouter",
+		model: "google/gemini-3-pro-preview",
+		stopReason: "toolUse",
+		content,
+		...fields,
+	});
+}
+
+function titleChange(title: string, previousTitle: string, trigger: string): SessionEntry {
+	return entry("title-1", { type: "title_change", source: "user", title, previousTitle, trigger });
 }
 
 /** Incompressible filler so gzip cannot absorb the payload. */
@@ -87,20 +140,14 @@ describe("sealToFit", () => {
 
 	test("replaces large inline images with placeholders before trimming text", async () => {
 		const key = await makeKey();
-		const imageEntry = {
-			type: "message",
-			id: "img",
-			parentId: null,
-			timestamp: "2026-06-12T00:00:00.000Z",
-			message: {
-				role: "user",
-				content: [
-					{ type: "text", text: "see screenshot" },
-					{ type: "image", data: randomHex(2_000), mimeType: "image/png" },
-				],
-			},
-		} as unknown as SessionEntry;
-		const data = sessionData([imageEntry], "img");
+		const image = message("img", {
+			role: "user",
+			content: [
+				{ type: "text", text: "see screenshot" },
+				{ type: "image", data: randomHex(2_000), mimeType: "image/png" },
+			],
+		});
+		const data = sessionData([image], "img");
 
 		const { sealed, truncated } = await sealToFit(key, data, TEST_MAX_SEALED_BYTES);
 
@@ -112,594 +159,201 @@ describe("sealToFit", () => {
 });
 
 describe("buildShareSnapshot", () => {
-	test("redacts secrets through the obfuscator and leaves the original untouched", () => {
-		const entries = [messageEntry("e1", null, "the token is hunter2-XYZZY, keep safe")];
-		const sm = {
-			getHeader: () => sessionData([], "x").header,
-			getEntries: () => entries,
-			getLeafId: () => "e1",
-		} as unknown as SessionManager;
-		const obfuscator = new SecretObfuscator([{ type: "plain", content: "hunter2-XYZZY" }]);
-
-		const snapshot = buildShareSnapshot(sm, { obfuscator });
-
-		expect(JSON.stringify(snapshot)).not.toContain("hunter2-XYZZY");
-		expect(JSON.stringify(snapshot)).toContain("the token is");
-		// Source entries must keep the real value; redaction is share-only.
-		expect(JSON.stringify(entries)).toContain("hunter2-XYZZY");
-
-		const plain = buildShareSnapshot(sm, {});
-		expect(JSON.stringify(plain)).toContain("hunter2-XYZZY");
+	test("redacts text, header paths, bookmark labels and file mentions without editing the source", () => {
+		const secret = "shareleak-ABCDE";
+		const entries = [
+			entry("bookmark", { type: "label", targetId: "file", label: `bookmark ${secret}` }),
+			message("file", { role: "fileMention", files: [{ path: `/home/${secret}/.env`, content: `KEY=${secret}` }] }),
+			messageEntry("user", "file", `the token is ${secret}, keep safe`),
+		];
+		const header = { cwd: `/home/${secret}/proj`, previousSessionFiles: [`/home/${secret}/old/session.jsonl`] };
+		const source = JSON.stringify({ entries, header });
+		const flat = snapshot(entries, redactor(secret), header);
+		expect(flat).not.toContain(secret);
+		expect(flat).toContain("/.env");
+		expect(flat).toContain("the token is");
+		expect(JSON.stringify({ entries, header })).toBe(source);
+		expect(snapshot(entries, undefined, header)).toContain(secret);
 	});
 
 	test("drops revival-only work-pool yield items from a subagent's session_init", () => {
-		const secret = "poolleak-QWERTY";
-		const entries: SessionEntry[] = [
-			{
-				type: "session_init",
-				id: "si",
-				parentId: null,
-				timestamp: "2026-10-04T00:00:00.000Z",
-				systemPrompt: ["base"],
-				task: "work",
-				tools: ["yield"],
-				workPoolYieldItems: [{ id: `pool-${secret}`, index: 0 }],
-			},
-		];
-		const sm = {
-			getHeader: () => sessionData([], "x").header,
-			getEntries: () => entries,
-			getLeafId: () => "si",
-		} as unknown as SessionManager;
-		const obfuscator = new SecretObfuscator([{ type: "plain", content: secret }]);
-
-		const snapshot = buildShareSnapshot(sm, { obfuscator });
-
-		expect(JSON.stringify(snapshot)).not.toContain(secret);
-		expect(JSON.stringify(entries)).toContain(secret);
+		const init = entry("si", {
+			type: "session_init",
+			systemPrompt: ["base"],
+			task: "work",
+			tools: ["yield"],
+			workPoolYieldItems: [{ id: "pool-revival-only", index: 0 }],
+		});
+		expect(snapshot([init], redactor("unrelated-secret"))).not.toContain("workPoolYieldItems");
+		expect(init).toHaveProperty("workPoolYieldItems");
 	});
 
-	test("redacts header cwd, bookmark labels, and file-mention paths", () => {
-		const secret = "shareleak-ABCDE";
-		const ts = "2026-06-12T00:00:00.000Z";
-		const entries: SessionEntry[] = [
-			{
-				type: "label",
-				id: "l1",
-				parentId: null,
-				timestamp: ts,
-				targetId: "e1",
-				label: `bookmark ${secret}`,
-			} as SessionEntry,
-			{
-				type: "message",
-				id: "e1",
-				parentId: null,
-				timestamp: ts,
-				message: {
-					role: "fileMention",
-					files: [{ path: `/home/${secret}/.env`, content: `KEY=${secret}` }],
-					timestamp: 1,
-				},
-			} as unknown as SessionEntry,
-		];
-		const header = {
-			type: "session",
-			version: 3,
-			id: "t",
-			timestamp: ts,
-			cwd: `/home/${secret}/proj`,
-			previousSessionFiles: [`/home/${secret}/old/session.jsonl`],
-		};
-		const sm = {
-			getHeader: () => header,
-			getEntries: () => entries,
-			getLeafId: () => "e1",
-		} as unknown as SessionManager;
-		const obfuscator = new SecretObfuscator([{ type: "plain", content: secret }]);
-
-		const snapshot = buildShareSnapshot(sm, { obfuscator });
-		const flat = JSON.stringify(snapshot);
-
-		// cwd, label, file path, and file content are all redacted...
-		expect(flat).not.toContain(secret);
-		// ...while surrounding structure (the path shape) survives.
-		expect(flat).toContain("/.env");
-		// Source entries keep the real values; redaction is share-only.
-		expect(JSON.stringify(entries)).toContain(secret);
-		expect(JSON.stringify(header)).toContain(secret);
-	});
-
-	test("redacts assistant tool calls / error messages and bash meta, and drops provider replay payloads", () => {
+	test("redacts tool calls, errors, and bash metadata and drops opaque provider replay", () => {
 		const secret = "asst-secret-ABCDE";
-		const replaySentinel = "REPLAY_BLOB_SENTINEL_XYZ";
-		const serverToolSentinel = "SERVER_TOOL_ENCRYPTED_SENTINEL_QWE";
-		const ts = "2026-06-12T00:00:00.000Z";
-		const usage = {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		};
-		const entries: SessionEntry[] = [
-			{
-				type: "message",
-				id: "a1",
-				parentId: null,
-				timestamp: ts,
-				message: {
-					role: "assistant",
-					content: [
-						{ type: "text", text: `answer ${secret}` },
-						{
-							type: "toolCall",
-							id: "c1",
-							name: "read",
-							arguments: { path: `/x/${secret}` },
-							intent: `intent ${secret}`,
-							rawBlock: `raw ${secret}`,
+		const entries = [
+			assistant(
+				[
+					{ type: "text", text: `answer ${secret}` },
+					{
+						type: "toolCall",
+						id: "c1",
+						name: "read",
+						arguments: { path: `/x/${secret}` },
+						intent: `intent ${secret}`,
+						rawBlock: `raw ${secret}`,
+					},
+					{
+						type: "anthropicServerTool",
+						block: {
+							type: "server_tool_use",
+							id: "srvtoolu_1",
+							name: "web_search",
+							input: { query: `find ${secret}` },
 						},
-						{
-							type: "anthropicServerTool",
-							block: {
-								type: "server_tool_use",
-								id: "srvtoolu_1",
-								name: "web_search",
-								input: { query: `find ${secret}` },
-							},
+					},
+					{
+						type: "anthropicServerTool",
+						block: {
+							type: "web_search_tool_result",
+							tool_use_id: "srvtoolu_1",
+							content: [{ type: "web_search_result", encrypted_content: "ENCRYPTED_SERVER_RESULT" }],
 						},
-						{
-							type: "anthropicServerTool",
-							block: {
-								type: "web_search_tool_result",
-								tool_use_id: "srvtoolu_1",
-								content: [{ type: "web_search_result", encrypted_content: serverToolSentinel }],
-							},
-						},
-					],
-					api: "test",
-					provider: "test",
-					model: "test",
-					usage,
-					stopReason: "toolUse",
+					},
+				],
+				{
 					errorMessage: `boom ${secret}`,
-					providerPayload: { type: "openaiResponsesHistory", items: [{ note: replaySentinel }] },
-					timestamp: 1,
+					providerPayload: { type: "openaiResponsesHistory", items: [{ note: "OPAQUE_REPLAY" }] },
 				},
-			} as unknown as SessionEntry,
-			{
-				type: "message",
-				id: "b1",
-				parentId: "a1",
-				timestamp: ts,
-				message: {
-					role: "bashExecution",
+			),
+			bashMessage(
+				{
 					command: `echo ${secret}`,
 					output: `out ${secret}`,
-					exitCode: 0,
-					cancelled: false,
-					truncated: false,
 					meta: {
 						source: { type: "path", value: `/home/${secret}/log` },
 						diagnostics: { summary: `diag ${secret}`, messages: [`msg ${secret}`] },
 						minimized: { filter: `lint-${secret}`, inputBytes: 1960, outputBytes: 27, artifactId: "2" },
 					},
-					timestamp: 2,
 				},
-			} as unknown as SessionEntry,
+				"a1",
+			),
 		];
-		const sm = {
-			getHeader: () => sessionData([], "x").header,
-			getEntries: () => entries,
-			getLeafId: () => "b1",
-		} as unknown as SessionManager;
-		const obfuscator = new SecretObfuscator([{ type: "plain", content: secret }]);
-
-		const flat = JSON.stringify(buildShareSnapshot(sm, { obfuscator }));
-
-		// Every freeform occurrence (text, tool-call args/intent/rawBlock, errorMessage, bash output + meta) is redacted.
-		expect(flat).not.toContain(secret);
-		// Opaque provider-replay payload is dropped wholesale — the sentinel is NOT a configured secret,
-		// so its absence proves the subtree was removed rather than merely obfuscated.
-		expect(flat).not.toContain(replaySentinel);
-		// Native Anthropic server-tool blocks are opaque provider-replay state: dropped wholesale,
-		// so neither the obfuscated query secret nor the encrypted result sentinel can leak.
-		expect(flat).not.toContain(serverToolSentinel);
-		// Source entries keep the real values; redaction is share-only.
-		expect(JSON.stringify(entries)).toContain(secret);
+		const source = JSON.stringify(entries);
+		const flat = snapshot(entries, redactor(secret));
+		for (const forbidden of [secret, "OPAQUE_REPLAY", "ENCRYPTED_SERVER_RESULT"])
+			expect(flat).not.toContain(forbidden);
+		expect(JSON.stringify(entries)).toBe(source);
 	});
 
-	test("drops chat-completions reasoning_details envelopes, which hold the raw reasoning text", () => {
+	test("strips reasoning_details from thinking and tool calls but preserves Gemini signatures", () => {
 		const secret = "share-details-secret-ABCDE";
-		const entries: SessionEntry[] = [
-			{
-				type: "message",
-				id: "a1",
-				parentId: null,
-				timestamp: "2026-06-12T00:00:00.000Z",
-				message: {
-					role: "assistant",
-					content: [
-						{
-							type: "thinking",
-							thinking: `Use ${secret} now.`,
-							thinkingSignature: JSON.stringify({
-								reasoningDetails: [{ type: "reasoning.text", text: `Use ${secret} now.`, index: 0 }],
-								field: "reasoning",
-							}),
-						},
-					],
-					api: "openai-completions",
-					provider: "openrouter",
-					model: "google/gemini-3-pro-preview",
-					stopReason: "stop",
-					timestamp: 1,
-				},
-			} as unknown as SessionEntry,
-		];
-		const sm = {
-			getHeader: () => sessionData([], "x").header,
-			getEntries: () => entries,
-			getLeafId: () => "a1",
-		} as unknown as SessionManager;
-		const obfuscator = new SecretObfuscator([{ type: "plain", content: secret }]);
-
-		const flat = JSON.stringify(buildShareSnapshot(sm, { obfuscator }));
-
-		expect(flat).not.toContain(secret);
-		expect(flat).toContain('"thinkingSignature":"reasoning"');
-	});
-
-	test("drops the encrypted reasoning_details entry a tool call keeps, but not its Gemini signature", () => {
-		const blob = "share-encrypted-reasoning-blob";
-		const geminiSignature = JSON.stringify({ perCall: { google: { thought_signature: "gemini-call-signature" } } });
-		const entries: SessionEntry[] = [
-			{
-				type: "message",
-				id: "a1",
-				parentId: null,
-				timestamp: "2026-06-12T00:00:00.000Z",
-				message: {
-					role: "assistant",
-					content: [
-						{
-							type: "toolCall",
-							id: "call_1",
-							name: "get_weather",
-							arguments: { city: "Paris" },
-							thoughtSignature: JSON.stringify({
-								perCall: { type: "reasoning.encrypted", id: "call_1", data: blob, index: 1 },
-							}),
-						},
-						{
-							type: "toolCall",
-							id: "call_2",
-							name: "get_weather",
-							arguments: { city: "Rome" },
-							thoughtSignature: geminiSignature,
-						},
-					],
-					api: "openai-completions",
-					provider: "openrouter",
-					model: "google/gemini-3-pro-preview",
-					stopReason: "toolUse",
-					timestamp: 1,
-				},
-			} as unknown as SessionEntry,
-		];
-		const sm = {
-			getHeader: () => sessionData([], "x").header,
-			getEntries: () => entries,
-			getLeafId: () => "a1",
-		} as unknown as SessionManager;
-		const obfuscator = new SecretObfuscator([{ type: "plain", content: "share-unused-secret" }]);
-
-		const flat = JSON.stringify(buildShareSnapshot(sm, { obfuscator }));
-
-		expect(flat).not.toContain(blob);
-		expect(flat).toContain(JSON.stringify(geminiSignature));
-	});
-
-	test("redacts every title-change field before sharing", () => {
-		const secret = "share-title-secret";
-		const entries: SessionEntry[] = [
-			{
-				type: "title_change",
-				id: "title-1",
-				parentId: null,
-				timestamp: "2026-06-12T00:00:00.000Z",
-				title: `new ${secret}`,
-				previousTitle: `old ${secret}`,
-				source: "user",
-				trigger: `rename ${secret}`,
-			} as SessionEntry,
-		];
-		const sm = {
-			getHeader: () => sessionData([], "x").header,
-			getEntries: () => entries,
-			getLeafId: () => "title-1",
-		} as unknown as SessionManager;
-		const snapshot = buildShareSnapshot(sm, {
-			obfuscator: new SecretObfuscator([{ type: "plain", content: secret }]),
+		const gemini = JSON.stringify({ perCall: { google: { thought_signature: "gemini-call-signature" } } });
+		const encrypted = JSON.stringify({
+			perCall: { type: "reasoning.encrypted", id: "call_1", data: "encrypted-blob", index: 1 },
 		});
-
-		expect(JSON.stringify(snapshot)).not.toContain(secret);
-		expect(JSON.stringify(entries)).toContain(secret);
+		const flat = snapshot(
+			[
+				assistant([
+					{
+						type: "thinking",
+						thinking: `Use ${secret} now.`,
+						thinkingSignature: JSON.stringify({
+							reasoningDetails: [{ type: "reasoning.text", text: `Use ${secret} now.`, index: 0 }],
+							field: "reasoning",
+						}),
+					},
+					{ type: "toolCall", id: "call_1", name: "get_weather", arguments: {}, thoughtSignature: encrypted },
+					{ type: "toolCall", id: "call_2", name: "get_weather", arguments: {}, thoughtSignature: gemini },
+				]),
+			],
+			redactor(secret),
+		);
+		expect(flat).not.toContain(secret);
+		expect(flat).not.toContain("encrypted-blob");
+		expect(flat).toContain('"thinkingSignature":"reasoning"');
+		expect(flat).toContain(JSON.stringify(gemini));
 	});
 
-	test("includes every title-change field in the regex collision pre-scan", () => {
-		const plainTitle = "PLAIN_TITLE_SECRET";
-		const plainPreviousTitle = "PLAIN_PREVIOUS_TITLE_SECRET";
-		const plainTrigger = "PLAIN_TRIGGER_SECRET";
-		const friendlyTitle = "TOKTITLEABC";
-		const friendlyPreviousTitle = "TOKPREVABC";
-		const friendlyTrigger = "TOKTRIGGERABC";
-		const entries: SessionEntry[] = [
-			{
-				type: "title_change",
-				id: "title-1",
-				parentId: null,
-				timestamp: "2026-06-12T00:00:00.000Z",
-				title: "tok_title_abc",
-				previousTitle: "tok_prev_abc",
-				source: "user",
-				trigger: "tok_trigger_abc",
-			} as SessionEntry,
-		];
-		const sm = {
-			getHeader: () => ({
-				...sessionData([], "x").header,
-				title: `${plainTitle} ${plainPreviousTitle} ${plainTrigger}`,
-			}),
-			getEntries: () => entries,
-			getLeafId: () => "title-1",
-		} as unknown as SessionManager;
-		const obfuscator = new SecretObfuscator([
-			{ type: "plain", content: plainTitle, friendlyName: friendlyTitle },
-			{ type: "plain", content: plainPreviousTitle, friendlyName: friendlyPreviousTitle },
-			{ type: "plain", content: plainTrigger, friendlyName: friendlyTrigger },
-			{ type: "regex", content: "tok_title_[a-z]+" },
-			{ type: "regex", content: "tok_prev_[a-z]+" },
-			{ type: "regex", content: "tok_trigger_[a-z]+" },
-		]);
-
-		const flat = JSON.stringify(buildShareSnapshot(sm, { obfuscator }));
-
-		expect(flat).not.toContain(friendlyTitle);
-		expect(flat).not.toContain(friendlyPreviousTitle);
-		expect(flat).not.toContain(friendlyTrigger);
-	});
-
-	test("includes the bash minimizer filter in the regex collision pre-scan", () => {
-		const plainSecret = "PLAIN_FILTER_SECRET";
-		const friendlyName = "TOKFILTERABC";
-		const entries: SessionEntry[] = [
-			{
-				type: "message",
-				id: "b1",
-				parentId: null,
-				timestamp: "2026-06-12T00:00:00.000Z",
-				message: {
-					role: "bashExecution",
-					command: "pnpm lint",
-					output: "1 error",
-					exitCode: 1,
-					cancelled: false,
-					truncated: false,
-					meta: { minimized: { filter: "tok_filter_abc", inputBytes: 1960, outputBytes: 27, artifactId: "2" } },
-					timestamp: 2,
+	test("redacts and pre-scans all title-change fields and the bash minimizer filter", () => {
+		const names = ["title", "previous", "trigger", "filter"];
+		const secrets = names.map(name => `PLAIN_${name.toUpperCase()}`);
+		const friendly = names.map(name => `TOK${name.toUpperCase()}ABC`);
+		const [title, previousTitle, trigger, filter] = names.map(name => `tok_${name}_abc`);
+		const entries = [
+			titleChange(title, previousTitle, trigger),
+			bashMessage(
+				{
+					meta: { minimized: { filter, inputBytes: 1960, outputBytes: 27, artifactId: "2" } },
 				},
-			} as unknown as SessionEntry,
+				"title-1",
+			),
 		];
-		const sm = {
-			getHeader: () => ({ ...sessionData([], "x").header, title: `investigating ${plainSecret}` }),
-			getEntries: () => entries,
-			getLeafId: () => "b1",
-		} as unknown as SessionManager;
-		const obfuscator = new SecretObfuscator([
-			{ type: "plain", content: plainSecret, friendlyName },
-			{ type: "regex", content: "tok_filter_[a-z]+" },
-		]);
-
-		const snapshot = buildShareSnapshot(sm, { obfuscator });
-		const flat = JSON.stringify(snapshot);
-
-		expect(flat).not.toContain("tok_filter_abc");
-		expect(flat).not.toContain(friendlyName);
+		const source = JSON.stringify(entries);
+		const flat = snapshot(
+			entries,
+			new SecretObfuscator([
+				...secrets.map((secret, i) => plain(secret, friendly[i])),
+				...names.map(name => ({ type: "regex" as const, content: `tok_${name}_[a-z]+` })),
+			]),
+			{ title: secrets.join(" ") },
+		);
+		for (const forbidden of [title, previousTitle, trigger, filter, ...friendly])
+			expect(flat).not.toContain(forbidden);
 		expect(flat).toContain('"inputBytes":1960');
 		expect(flat).toContain('"artifactId":"2"');
+		expect(JSON.stringify(entries)).toBe(source);
 	});
 
-	test("collects regex-protected values across the whole snapshot so an earlier field's friendly-name placeholder cannot leak a later field's secret", () => {
-		// `buildShareSnapshot` must precompute regex-matched secret values across the ENTIRE
-		// snapshot (header + entries) before redacting any single field. Otherwise the header
-		// (redacted first) would obfuscate `plainSecret` under its friendly name unaware that
-		// `regexSecret` — only present in a LATER bash-output field — sanitizes to the exact
-		// same label, and the friendly prefix would leak the regex secret's shape into the share.
-		const plainSecret = "OTHERSECRET";
-		const friendlyName = "TOKABC123";
-		const regexSecret = "tok_abc123";
-		const ts = "2026-06-12T00:00:00.000Z";
-		const header = {
-			type: "session",
-			version: 3,
-			id: "t",
-			timestamp: ts,
-			cwd: "/tmp",
-			title: `investigating ${plainSecret}`,
-		};
-		const entries: SessionEntry[] = [
-			{
-				type: "message",
-				id: "b1",
-				parentId: null,
-				timestamp: ts,
-				message: {
-					role: "bashExecution",
-					command: "cat token.txt",
-					output: `token is ${regexSecret}`,
-					exitCode: 0,
-					cancelled: false,
-					truncated: false,
-					timestamp: 1,
-				},
-			} as unknown as SessionEntry,
-		];
-		const sm = {
-			getHeader: () => header,
-			getEntries: () => entries,
-			getLeafId: () => "b1",
-		} as unknown as SessionManager;
+	const plainSecret = "OTHERSECRET";
+	const friendlyName = "TOKABC123";
+	const regexSecret = "tok_abc123";
+	const imageData = `binary noise ${regexSecret} more noise`;
+
+	test.each([
+		{
+			field: "later bash output",
+			entry: bashMessage({ output: `token is ${regexSecret}` }),
+			collision: true,
+			retained: false,
+		},
+		{
+			field: "raw image bytes",
+			entry: message("img", { role: "user", content: [{ type: "image", data: imageData, mimeType: "image/png" }] }),
+			collision: false,
+			retained: true,
+		},
+		{
+			field: "opaque replay",
+			entry: assistant([], { providerPayload: { items: [{ note: regexSecret }] } }),
+			collision: false,
+			retained: false,
+		},
+		{
+			field: "image-shaped tool arguments",
+			entry: assistant([
+				{ type: "toolCall", id: "c", name: "read", arguments: { type: "image", value: regexSecret } },
+			]),
+			collision: true,
+			retained: false,
+		},
+	])("pre-scans $field only when redacting it", ({ entry, collision, retained }) => {
 		const obfuscator = new SecretObfuscator([
-			{ type: "plain", content: plainSecret, friendlyName },
+			plain(plainSecret, friendlyName),
 			{ type: "regex", content: "tok_[a-z0-9]+" },
 		]);
-
-		const flat = JSON.stringify(buildShareSnapshot(sm, { obfuscator }));
-
-		// Neither raw secret leaves the share...
+		const flat = snapshot([entry], obfuscator, { title: `investigating ${plainSecret}` });
 		expect(flat).not.toContain(plainSecret);
-		expect(flat).not.toContain(regexSecret);
-		// ...and the header's placeholder for `plainSecret` was NOT minted with the friendly
-		// prefix that spells out the later field's regex-protected value's sanitized shape.
-		expect(flat).not.toContain(`${friendlyName}_`);
-
-		// Deobfuscating the redacted share recovers both originals (the stripped placeholder
-		// still carries its friendly-name-independent alias), and is a fixed point.
-		const recovered = obfuscator.deobfuscate(flat);
-		expect(recovered).toContain(plainSecret);
-		expect(recovered).toContain(regexSecret);
-		expect(obfuscator.deobfuscate(recovered)).toBe(recovered);
-	});
-
-	test("skips raw image payload bytes when collecting regex-protected values, so image data cannot spuriously trigger friendly-prefix collision avoidance", () => {
-		// Regression: the whole-snapshot collision pre-scan only skipped strings
-		// already shaped like a `data:image/...` URL, but `ImageContent.data` at
-		// rest is raw base64 (that URL form only exists in the rendered viewer).
-		// Left unguarded, every image payload gets regex-scanned like any other
-		// string on each share — wasteful for large images, and an accidental
-		// regex match inside the base64 bytes would poison the whole-snapshot
-		// collision set used to decide whether OTHER fields' friendly-name
-		// placeholders are safe to render.
-		const plainSecret = "OTHERSECRET";
-		const friendlyName = "TOKABC123";
-		const regexSecret = "tok_abc123";
-		const ts = "2026-06-12T00:00:00.000Z";
-		// A regex secret ("tok_[a-z0-9]+") happens to match literally inside this
-		// "image" payload, cleanly bounded so the match is exactly `regexSecret`;
-		// a correct scan must never see it.
-		const imageData = `binary noise ${regexSecret} more noise`;
-		const entries: SessionEntry[] = [
-			{
-				type: "message",
-				id: "a1",
-				parentId: null,
-				timestamp: ts,
-				message: {
-					role: "user",
-					content: [
-						{ type: "text", text: `remember ${plainSecret} for later` },
-						{ type: "image", data: imageData, mimeType: "image/png" },
-					],
-					timestamp: 1,
-				},
-			} as unknown as SessionEntry,
-		];
-		const sm = {
-			getHeader: () => sessionData([], "x").header,
-			getEntries: () => entries,
-			getLeafId: () => "a1",
-		} as unknown as SessionManager;
-		const obfuscator = new SecretObfuscator([
-			{ type: "plain", content: plainSecret, friendlyName },
-			{ type: "regex", content: "tok_[a-z0-9]+" },
-		]);
-
-		const flat = JSON.stringify(buildShareSnapshot(sm, { obfuscator }));
-
-		expect(flat).not.toContain(plainSecret);
-		// The image payload is left byte-for-byte intact — redaction never
-		// touches inline image bytes (size trimming is a separate later pass).
-		expect(flat).toContain(imageData);
-		// Because the image bytes were skipped by the collision pre-scan, the
-		// sibling plain secret's friendly-name placeholder needed no collision
-		// avoidance and keeps its normal friendly prefix.
-		expect(flat).toContain(`${friendlyName}_`);
-	});
-
-	test("ignores dropped provider replay payloads when collecting regex collision values", () => {
-		const plainSecret = "OTHERSECRET";
-		const friendlyName = "TOKABC123";
-		const regexSecret = "tok_abc123";
-		const ts = "2026-06-12T00:00:00.000Z";
-		const entries: SessionEntry[] = [
-			{
-				type: "message",
-				id: "a1",
-				parentId: null,
-				timestamp: ts,
-				message: {
-					role: "assistant",
-					content: [{ type: "text", text: `remember ${plainSecret} for later` }],
-					providerPayload: { items: [{ note: regexSecret }] },
-					timestamp: 1,
-				},
-			} as unknown as SessionEntry,
-		];
-		const sm = {
-			getHeader: () => sessionData([], "x").header,
-			getEntries: () => entries,
-			getLeafId: () => "a1",
-		} as unknown as SessionManager;
-		const obfuscator = new SecretObfuscator([
-			{ type: "plain", content: plainSecret, friendlyName },
-			{ type: "regex", content: "tok_[a-z0-9]+" },
-		]);
-
-		const flat = JSON.stringify(buildShareSnapshot(sm, { obfuscator }));
-
-		expect(flat).not.toContain(plainSecret);
-		expect(flat).not.toContain(regexSecret);
-		expect(flat).toContain(`${friendlyName}_`);
-	});
-
-	test("collects regex values from tool arguments that resemble image blocks", () => {
-		const plainSecret = "OTHERSECRET";
-		const friendlyName = "TOKABC123";
-		const regexSecret = "tok_abc123";
-		const ts = "2026-06-12T00:00:00.000Z";
-		const entries: SessionEntry[] = [
-			{
-				type: "message",
-				id: "a1",
-				parentId: null,
-				timestamp: ts,
-				message: {
-					role: "assistant",
-					content: [
-						{ type: "toolCall", id: "call-1", name: "read", arguments: { type: "image", value: regexSecret } },
-					],
-					timestamp: 1,
-				},
-			} as unknown as SessionEntry,
-		];
-		const sm = {
-			getHeader: () => ({ ...sessionData([], "x").header, title: `remember ${plainSecret}` }),
-			getEntries: () => entries,
-			getLeafId: () => "a1",
-		} as unknown as SessionManager;
-		const obfuscator = new SecretObfuscator([
-			{ type: "plain", content: plainSecret, friendlyName },
-			{ type: "regex", content: "tok_[a-z0-9]+" },
-		]);
-
-		const flat = JSON.stringify(buildShareSnapshot(sm, { obfuscator }));
-
-		expect(flat).not.toContain(plainSecret);
-		expect(flat).not.toContain(regexSecret);
-		expect(flat).not.toContain(`${friendlyName}_`);
+		if (retained) expect(flat).toContain(imageData);
+		else expect(flat).not.toContain(regexSecret);
+		if (collision) {
+			expect(flat).not.toContain(`${friendlyName}_`);
+			const recovered = obfuscator.deobfuscate(flat);
+			expect(recovered).toContain(plainSecret);
+			expect(recovered).toContain(regexSecret);
+			expect(obfuscator.deobfuscate(recovered)).toBe(recovered);
+		} else {
+			expect(flat).toContain(`${friendlyName}_`);
+		}
 	});
 });
 
@@ -712,95 +366,69 @@ describe("normalizeShareServerUrl", () => {
 	});
 });
 
+function shareServer() {
+	const uploads: Uint8Array<ArrayBuffer>[] = [];
+	const server = Bun.serve({
+		port: 0,
+		async fetch(request) {
+			if (request.method !== "POST") return new Response(null, { status: 405 });
+			uploads.push(new Uint8Array(await request.arrayBuffer()));
+			return Response.json({ id: "blobshareid01" });
+		},
+	});
+	return { server, uploads, base: `http://localhost:${server.port}` };
+}
+
+async function decodeUpload(url: string, uploaded: Uint8Array<ArrayBuffer>): Promise<SessionData> {
+	const key = await crypto.subtle.importKey("raw", Buffer.from(url.split("#")[1], "base64url"), "AES-GCM", false, [
+		"decrypt",
+	]);
+	return open(key, uploaded);
+}
+
 describe("shareSession", () => {
 	test("omits persisted cache-routing keys from sealed uploads regardless of secret redaction", async () => {
 		using tempDir = TempDir.createSync("@omp-share-cache-keys-");
-		const file = path.join(tempDir.path(), "session.jsonl");
-		const header: SessionHeader = {
-			type: "session",
-			version: 3,
+		const file = tempDir.join("session.jsonl");
+		const data = sessionData([messageEntry("e1", null, "share me")], "e1", {
 			id: "child-session",
-			timestamp: "2026-10-12T00:00:00.000Z",
 			cwd: tempDir.path(),
 			providerPromptCacheKey: "private-explicit-affinity",
 			taskPromptCacheKey: "private-parent-provider-session:reviewer",
-		};
-		await Bun.write(
-			file,
-			`${[header, messageEntry("e1", null, "share me")].map(entry => JSON.stringify(entry)).join("\n")}\n`,
-		);
-		const sm = await SessionManager.open(file);
-		const persisted = await Bun.file(file).text();
-		let uploaded: Uint8Array<ArrayBuffer> | undefined;
-		const server = Bun.serve({
-			port: 0,
-			async fetch(req) {
-				uploaded = new Uint8Array(await req.arrayBuffer());
-				return Response.json({ id: "cache-key-share" });
-			},
 		});
+		const persisted = `${[data.header, ...data.entries].map(entry => JSON.stringify(entry)).join("\n")}\n`;
+		await Bun.write(file, persisted);
+		const sm = await SessionManager.open(file);
+		const { server, uploads, base } = shareServer();
 		try {
-			for (const obfuscator of [new SecretObfuscator([{ type: "plain", content: "unrelated-secret" }]), undefined]) {
-				const result = await shareSession(sm, { serverUrl: `http://localhost:${server.port}`, obfuscator });
-				const key = await crypto.subtle.importKey(
-					"raw",
-					Buffer.from(result.url.split("#")[1], "base64url"),
-					"AES-GCM",
-					false,
-					["decrypt"],
-				);
-				if (!uploaded) throw new Error("Share server received no upload");
-				const opened = await open(key, uploaded);
+			for (const obfuscator of [redactor("unrelated-secret"), undefined]) {
+				const result = await shareSession(sm, { serverUrl: base, obfuscator });
+				const opened = await decodeUpload(result.url, uploads.pop()!);
 				expect(opened.header?.taskPromptCacheKey).toBeUndefined();
 				expect(opened.header?.providerPromptCacheKey).toBeUndefined();
 				expect(JSON.stringify(opened)).not.toContain("private-");
-				expect(opened.header?.id).toBe(header.id);
+				expect(opened.header?.id).toBe(data.header!.id);
 				expect(opened.leafId).toBe("e1");
 				expect(opened.entries).toEqual(sm.getEntries());
 			}
-			expect(sm.getHeader()).toMatchObject(header);
+			expect(sm.getHeader()).toMatchObject(data.header!);
 			expect(await Bun.file(file).text()).toBe(persisted);
-			expect((await SessionManager.open(file)).getHeader()).toMatchObject(header);
 		} finally {
 			server.stop(true);
+			await sm.close();
 		}
 	});
 
-	test("default store seals the snapshot and uploads it to the share server", async () => {
+	test("default store uploads a decryptable snapshot and uses the server-issued share ID", async () => {
 		const entries = [messageEntry("e1", null, "share me"), messageEntry("e2", "e1", "second")];
-		const sm = {
-			getHeader: () => sessionData([], "x").header,
-			getEntries: () => entries,
-			getLeafId: () => "e2",
-		} as unknown as SessionManager;
-
-		let uploaded: Uint8Array<ArrayBuffer> | null = null;
-		const server = Bun.serve({
-			port: 0,
-			async fetch(req) {
-				if (req.method !== "POST") return new Response("nope", { status: 405 });
-				uploaded = new Uint8Array(await req.arrayBuffer());
-				return Response.json({ id: "blobshareid01" });
-			},
-		});
+		const { server, uploads, base } = shareServer();
 		try {
-			const base = `http://localhost:${server.port}`;
-			const result = await shareSession(sm, { serverUrl: base });
-
-			// Default store ("blob") routes to the server, not a gist: server-issued id, no gistUrl.
+			const result = await shareSession(manager(sessionData(entries, "e2")), { serverUrl: base });
 			expect(result.method).toBe("server");
 			expect(result.gistUrl).toBeUndefined();
-			const [link, keyText] = result.url.split("#");
-			expect(link).toBe(`${base}/blobshareid01`);
-			expect(uploaded).not.toBeNull();
-
-			// The #key fragment decrypts the exact bytes the server received.
-			const key = await crypto.subtle.importKey("raw", Buffer.from(keyText, "base64url"), "AES-GCM", false, [
-				"decrypt",
-			]);
-			const opened = await open(key, uploaded as unknown as Uint8Array<ArrayBuffer>);
-			expect(opened.entries).toHaveLength(2);
-			expect(JSON.stringify(opened)).toContain("share me");
+			expect(result.url.split("#")[0]).toBe(`${base}/blobshareid01`);
+			expect(uploads).toHaveLength(1);
+			expect((await decodeUpload(result.url, uploads[0])).entries).toEqual(entries);
 		} finally {
 			server.stop(true);
 		}

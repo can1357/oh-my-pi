@@ -1,75 +1,37 @@
-import { describe, expect, it } from "bun:test";
-import { parseStreamingJsonThrottled, STREAMING_JSON_PARSE_MIN_GROWTH } from "@oh-my-pi/pi-utils/json-parse";
+import { expect, it } from "bun:test";
+import { parseStreamingJsonThrottled } from "@oh-my-pi/pi-utils/json-parse";
 
-describe("parseStreamingJsonThrottled (F5)", () => {
-	it("parses the first non-empty buffer even when growth is below the threshold", () => {
-		const out = parseStreamingJsonThrottled('{"a":1', 0, 256);
-		expect(out).not.toBeNull();
-		expect(out!.parsedLen).toBe(6);
-		expect(out!.value).toEqual({ a: 1 });
-	});
-
-	it("treats undefined/empty buffer as not-ready (no parse)", () => {
-		expect(parseStreamingJsonThrottled(undefined, 0, 256)).toBeNull();
-		expect(parseStreamingJsonThrottled("", 0, 256)).toBeNull();
-	});
-
-	it("geometric gate: large buffers re-parse O(log N) times, not O(N/minGrowth)", () => {
-		// 512KB of args delivered as 1KB deltas — the long-`write`-payload case.
-		// A fixed 256-byte gate would re-parse ~2048 times; the geometric gate
-		// (len/32 above the floor) must land in the low hundreds at most.
-		const payload = `{"q":"${"x".repeat(512 * 1024)}"}`;
-		let lastParsedLen = 0;
-		let parseCalls = 0;
-
-		for (let i = 1; i <= payload.length; i += 1024) {
-			const slice = payload.slice(0, i);
-			const throttled = parseStreamingJsonThrottled<Record<string, unknown>>(slice, lastParsedLen);
-			if (throttled) {
-				parseCalls++;
-				lastParsedLen = throttled.parsedLen;
-			}
+function stream(size: number, step: number) {
+	const payload = `{"q":"${"x".repeat(size)}"}`;
+	let parsedLength = 0;
+	let parses = 0;
+	let maxLag = 0;
+	for (let size = 1; size <= payload.length; size += step) {
+		const result = parseStreamingJsonThrottled(payload.slice(0, size), parsedLength);
+		if (result) {
+			parses++;
+			parsedLength = result.parsedLen;
 		}
+		if (size >= 32 * 1024) maxLag = Math.max(maxLag, (size - parsedLength) / size);
+	}
+	return { parses, maxLag };
+}
 
-		expect(parseCalls).toBeGreaterThan(0);
-		expect(parseCalls).toBeLessThan(200);
-		// Fixed-cadence equivalent for scale: payload/256 ≈ 2049 parses.
-		expect(parseCalls).toBeLessThan(payload.length / STREAMING_JSON_PARSE_MIN_GROWTH / 8);
-	});
+it("parses the first nonempty buffer even below the growth threshold", () => {
+	expect(parseStreamingJsonThrottled(undefined, 0, 256)).toBeNull();
+	expect(parseStreamingJsonThrottled("", 0, 256)).toBeNull();
+	expect(parseStreamingJsonThrottled('{"a":1', 0, 256)).toEqual({ parsedLen: 6, value: { a: 1 } });
+});
 
-	it("geometric gate keeps mid-stream snapshots fresh within ~1/32 of the buffer", () => {
-		// After any settled point, the unparsed tail is bounded by len/32, so UI
-		// built on parsed args lags the raw stream by ~3%, never by kilobytes.
-		const payload = `{"q":"${"x".repeat(256 * 1024)}"}`;
-		let lastParsedLen = 0;
-		let maxLagRatio = 0;
+it("keeps large streams fresh without reparsing every delta", () => {
+	const { parses, maxLag } = stream(512 * 1024, 1024);
+	expect(parses).toBeGreaterThan(0);
+	expect(parses).toBeLessThan(200);
+	expect(maxLag).toBeLessThan(1 / 16);
+});
 
-		for (let i = 1; i <= payload.length; i += 1024) {
-			const throttled = parseStreamingJsonThrottled<Record<string, unknown>>(payload.slice(0, i), lastParsedLen);
-			if (throttled) lastParsedLen = throttled.parsedLen;
-			if (lastParsedLen > 0) maxLagRatio = Math.max(maxLagRatio, (i - lastParsedLen) / i);
-		}
-
-		expect(maxLagRatio).toBeLessThan(1 / 16);
-	});
-
-	it("geometric gate preserves fixed-cadence behavior for small buffers", () => {
-		// Below len/32 == minGrowthBytes the floor dominates, so a 5KB stream
-		// re-parses at the same ~256-byte cadence as before the change.
-		const payload = `{"q":"${"x".repeat(5000)}"}`;
-		let lastParsedLen = 0;
-		let parseCalls = 0;
-
-		for (let i = 1; i <= payload.length; i++) {
-			const throttled = parseStreamingJsonThrottled<Record<string, unknown>>(payload.slice(0, i), lastParsedLen);
-			if (throttled) {
-				parseCalls++;
-				lastParsedLen = throttled.parsedLen;
-			}
-		}
-
-		// 5108/256 ≈ 20 — identical bound to the pre-geometric contract above.
-		expect(parseCalls).toBeLessThanOrEqual(25);
-		expect(parseCalls).toBeGreaterThan(15);
-	});
+it("uses fixed cadence below the geometric threshold", () => {
+	const { parses } = stream(5000, 1);
+	expect(parses).toBeGreaterThan(15);
+	expect(parses).toBeLessThanOrEqual(25);
 });

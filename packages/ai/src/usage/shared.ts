@@ -1,4 +1,5 @@
 import { toNumber } from "@oh-my-pi/pi-catalog/utils";
+import { ProviderHttpError } from "../error/classes";
 import type { UsageAmount, UsageStatus } from "../usage";
 
 /** Milliseconds in one hour. */
@@ -30,6 +31,33 @@ export function usageStatus(usedFraction: number | undefined): UsageStatus {
 	if (usedFraction >= 1) return "exhausted";
 	if (usedFraction >= 0.9) return "warning";
 	return "ok";
+}
+
+/** Builds a percent-unit amount from a used percentage, clamped to 0–100; shared by percent-reporting quota endpoints. */
+export function percentUsageAmount(usedPercent: number): UsageAmount {
+	const clamped = Math.min(Math.max(usedPercent, 0), 100);
+	const usedFraction = clamped / 100;
+	return {
+		used: clamped,
+		limit: 100,
+		remaining: Math.max(0, 100 - clamped),
+		usedFraction,
+		remainingFraction: Math.max(0, 1 - usedFraction),
+		unit: "percent",
+	};
+}
+
+/**
+ * Throws `ProviderHttpError` for a 401/403 usage response so credential checks flag the key as bad
+ * and cached quota is purged; other non-ok statuses stay on the caller's transient (`null`) path.
+ */
+export function throwOnUsageAuthFailure(response: Response, endpointName: string): void {
+	if (response.status === 401 || response.status === 403) {
+		throw new ProviderHttpError(
+			`${endpointName} usage endpoint returned ${response.status} ${response.statusText}`.trim(),
+			response.status,
+		);
+	}
 }
 
 /**

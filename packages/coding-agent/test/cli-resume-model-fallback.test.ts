@@ -4,6 +4,92 @@ import { readJsonl, TempDir } from "@oh-my-pi/pi-utils";
 
 const cliEntry = path.resolve(import.meta.dir, "../src/cli.ts");
 
+/** A loopback provider model; the `local` provider renamed `local-model` to `renamed-model`. */
+function loopbackModel(id: string) {
+	return {
+		id,
+		name: id,
+		reasoning: false,
+		input: ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 131072,
+		maxTokens: 1024,
+	};
+}
+
+async function setupModels(temp: TempDir, url: URL, includeLocal = false): Promise<void> {
+	const provider = (name: string, id: string) => ({
+		baseUrl: `${url.origin}/${name}/v1`,
+		api: "openai-completions",
+		auth: "none",
+		models: [loopbackModel(id)],
+	});
+	const agent = temp.join("home", ".omp", "agent");
+	const providers = {
+		other: provider("other", "default-model"),
+		...(includeLocal ? { local: provider("local", "renamed-model") } : {}),
+	};
+	await Bun.write(path.join(agent, "models.yml"), JSON.stringify({ providers }));
+	await Bun.write(
+		path.join(agent, "config.yml"),
+		JSON.stringify({
+			modelRoles: { default: "other/default-model" },
+			retry: { enabled: false },
+			compaction: { enabled: false },
+		}),
+	);
+}
+
+function spawnCli(temp: TempDir, ...args: string[]) {
+	const home = temp.join("home");
+	return Bun.spawn([process.execPath, cliEntry, "--no-title", "--no-lsp", "--no-extensions", "--no-tools", ...args], {
+		cwd: temp.path(),
+		env: {
+			PATH: Bun.env.PATH,
+			HOME: home,
+			USERPROFILE: home,
+			TMPDIR: Bun.env.TMPDIR,
+			NO_COLOR: "1",
+			PI_TEST_RUNTIME: "1",
+		},
+		stdin: "pipe",
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+}
+
+async function writeTranscript(file: string, cwd: string, id: string, model: string, withReply = false): Promise<void> {
+	const timestamp = "2026-06-01T00:00:00.000Z";
+	const [provider, modelId] = model.split("/");
+	const user = { role: "user", content: "Remember ZEBRA-42.", timestamp: Date.parse(timestamp) };
+	const entries: unknown[] = [
+		{ type: "session", version: 3, id, timestamp, cwd },
+		{ type: "model_change", id: "model", parentId: null, timestamp, model, role: "default" },
+		{ type: "message", id: "user", parentId: "model", timestamp, message: user },
+	];
+	if (withReply) {
+		const assistant = {
+			role: "assistant",
+			content: [{ type: "text", text: "Noted." }],
+			api: "openai-completions",
+			provider,
+			model: modelId,
+			usage: {
+				input: 1,
+				output: 1,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 2,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: Date.parse(timestamp),
+		};
+		entries.push({ type: "message", id: "assistant", parentId: "user", timestamp, message: assistant });
+	}
+	await Bun.write(file, `${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`);
+}
+
 describe("headless startup resume", () => {
 	test.each(["print", "json", "rpc", "rpc-ui"])(
 		"does not send a saved transcript to the settings default in %s mode",
@@ -19,95 +105,13 @@ describe("headless startup resume", () => {
 				},
 			});
 			try {
-				const agentDir = tempDir.join("home", ".omp", "agent");
-				await Bun.write(
-					path.join(agentDir, "models.yml"),
-					JSON.stringify({
-						providers: {
-							other: {
-								baseUrl: `${server.url.origin}/v1`,
-								api: "openai-completions",
-								auth: "none",
-								models: [
-									{
-										id: "default-model",
-										name: "Default Model",
-										reasoning: false,
-										input: ["text"],
-										cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-										contextWindow: 131072,
-										maxTokens: 1024,
-									},
-								],
-							},
-						},
-					}),
-				);
-				await Bun.write(
-					path.join(agentDir, "config.yml"),
-					JSON.stringify({
-						modelRoles: { default: "other/default-model" },
-						retry: { enabled: false },
-						compaction: { enabled: false },
-					}),
-				);
+				await setupModels(tempDir, server.url);
 				const sessionFile = tempDir.join("saved.jsonl");
-				const timestamp = "2026-06-01T00:00:00.000Z";
-				await Bun.write(
-					sessionFile,
-					`${[
-						{ type: "session", version: 3, id: "saved", timestamp, cwd: tempDir.path() },
-						{
-							type: "model_change",
-							id: "model",
-							parentId: null,
-							timestamp,
-							model: "local/missing-model",
-							role: "default",
-						},
-						{
-							type: "message",
-							id: "user",
-							parentId: "model",
-							timestamp,
-							message: { role: "user", content: "Remember ZEBRA-42.", timestamp: Date.parse(timestamp) },
-						},
-					]
-						.map(entry => JSON.stringify(entry))
-						.join("\n")}\n`,
-				);
+				await writeTranscript(sessionFile, tempDir.path(), "saved", "local/missing-model");
 				const rpc = mode === "rpc" || mode === "rpc-ui";
 				const args = mode === "print" ? ["-p"] : ["--mode", mode];
 				if (!rpc) args.push("Continue the previous turn.");
-				const proc = Bun.spawn(
-					[
-						process.execPath,
-						cliEntry,
-						"--no-title",
-						"--no-lsp",
-						"--no-extensions",
-						"--no-tools",
-						"--resume",
-						sessionFile,
-						...args,
-					],
-					{
-						cwd: tempDir.path(),
-						env: {
-							PATH: process.env.PATH,
-							HOME: tempDir.join("home"),
-							// os.homedir() reads USERPROFILE on Windows.
-							USERPROFILE: tempDir.join("home"),
-							TMPDIR: process.env.TMPDIR,
-							NO_COLOR: "1",
-							// Test runtime: keeps the child off the OS keychain.
-							PI_TEST_RUNTIME: "1",
-						},
-						stdin: "pipe",
-						stdout: "pipe",
-						stderr: "pipe",
-					},
-				);
+				const proc = spawnCli(tempDir, "--resume", sessionFile, ...args);
 				try {
 					if (rpc) {
 						proc.stdin.write(`${JSON.stringify({ id: "resume", type: "prompt", message: "Continue." })}\n`);
@@ -163,19 +167,6 @@ describe("headless startup resume", () => {
 
 type RpcFrame = { type?: string; id?: string; success?: boolean; error?: string; data?: Record<string, unknown> };
 
-/** A loopback provider model; the `local` provider renamed `local-model` to `renamed-model`. */
-function loopbackModel(id: string) {
-	return {
-		id,
-		name: id,
-		reasoning: false,
-		input: ["text"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 131072,
-		maxTokens: 1024,
-	};
-}
-
 describe("headless runtime session switch", () => {
 	/**
 	 * Two loopback providers under an isolated HOME: `local`, whose `local-model`
@@ -184,7 +175,6 @@ describe("headless runtime session switch", () => {
 	 */
 	async function withRpcHost(
 		run: (host: {
-			cwd: string;
 			requests: { provider: string; body: string }[];
 			writeThread: (name: string, savedModel: string) => Promise<{ dir: string; file: string }>;
 			request: (command: Record<string, unknown>) => Promise<RpcFrame>;
@@ -202,97 +192,14 @@ describe("headless runtime session switch", () => {
 				return Response.json({ error: { message: "Loopback provider" } }, { status: 400 });
 			},
 		});
-		const agentDir = path.join(cwd, "home", ".omp", "agent");
-		await Bun.write(
-			path.join(agentDir, "models.yml"),
-			JSON.stringify({
-				providers: {
-					local: {
-						baseUrl: `${server.url.origin}/local/v1`,
-						api: "openai-completions",
-						auth: "none",
-						models: [loopbackModel("renamed-model")],
-					},
-					other: {
-						baseUrl: `${server.url.origin}/other/v1`,
-						api: "openai-completions",
-						auth: "none",
-						models: [loopbackModel("default-model")],
-					},
-				},
-			}),
-		);
-		await Bun.write(
-			path.join(agentDir, "config.yml"),
-			JSON.stringify({
-				modelRoles: { default: "other/default-model" },
-				retry: { enabled: false },
-				compaction: { enabled: false },
-			}),
-		);
+		await setupModels(tempDir, server.url, true);
 		const writeThread = async (name: string, savedModel: string) => {
-			const dir = path.join(cwd, "threads", name);
+			const dir = tempDir.join("threads", name);
 			const file = path.join(dir, `2026-06-01T00-00-00-000Z_${name}.jsonl`);
-			const timestamp = "2026-06-01T00:00:00.000Z";
-			const [provider, model] = savedModel.split("/");
-			const assistant = {
-				role: "assistant",
-				content: [{ type: "text", text: "Noted." }],
-				api: "openai-completions",
-				provider,
-				model,
-				usage: {
-					input: 1,
-					output: 1,
-					cacheRead: 0,
-					cacheWrite: 0,
-					totalTokens: 2,
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-				},
-				stopReason: "stop",
-				timestamp: Date.parse(timestamp),
-			};
-			await Bun.write(
-				file,
-				`${[
-					{ type: "session", version: 3, id: name, timestamp, cwd },
-					{ type: "model_change", id: "model", parentId: null, timestamp, model: savedModel, role: "default" },
-					{
-						type: "message",
-						id: "user",
-						parentId: "model",
-						timestamp,
-						message: { role: "user", content: "Remember ZEBRA-42.", timestamp: Date.parse(timestamp) },
-					},
-					{ type: "message", id: "assistant", parentId: "user", timestamp, message: assistant },
-				]
-					.map(entry => JSON.stringify(entry))
-					.join("\n")}\n`,
-			);
+			await writeTranscript(file, cwd, name, savedModel, true);
 			return { dir, file };
 		};
-
-		const proc = Bun.spawn(
-			[process.execPath, cliEntry, "--no-title", "--no-lsp", "--no-extensions", "--no-tools", "--mode", "rpc"],
-			{
-				cwd,
-				env: {
-					PATH: process.env.PATH,
-					HOME: path.join(cwd, "home"),
-					USERPROFILE: path.join(cwd, "home"),
-					TMPDIR: process.env.TMPDIR,
-					NO_COLOR: "1",
-					// Marks the child as a test runtime, as the CI runner does for inherited envs: it stays off the OS
-					// keychain, and its model registry rejects network fetches, so the background discovery that
-					// `open_session` awaits for a model missing from the catalog settles at once instead of waiting on
-					// public provider catalogs.
-					PI_TEST_RUNTIME: "1",
-				},
-				stdin: "pipe",
-				stdout: "pipe",
-				stderr: "pipe",
-			},
-		);
+		const proc = spawnCli(tempDir, "--mode", "rpc");
 		const frames = readJsonl<RpcFrame>(proc.stdout);
 		const waitUntil = async (matches: (frame: RpcFrame) => boolean): Promise<RpcFrame> => {
 			for (;;) {
@@ -304,7 +211,6 @@ describe("headless runtime session switch", () => {
 		try {
 			await waitUntil(frame => frame.type === "ready");
 			await run({
-				cwd,
 				requests,
 				writeThread,
 				request: command => {

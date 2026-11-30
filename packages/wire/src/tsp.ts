@@ -124,6 +124,11 @@ export interface TspSpan {
 	s?: string;
 	fx?: TspEffect;
 	href?: string;
+	/**
+	 * On a fleet mark (an `md` mark whose `href` is `agent://<id>` or `job://<id>`): the item's state, drawn as
+	 * its glyph and word color. A click on the chip sends `fleet.thread=<id>` on the `md` node.
+	 */
+	status?: TspTrayStatus;
 }
 
 /** Text given either as one plain string or as styled spans. */
@@ -176,6 +181,13 @@ export interface TspCommonProps {
 		hold?: readonly TspMenuEntry[];
 		/** Runs on every press starting outside the node (and outside the dock's composer). */
 		outside?: TspAction;
+		/**
+		 * What throwing the node does: a pointer (mouse, pen, finger) drags it, the node following and tilting
+		 * with the drag. Released past the threshold toward a side with an action, it flies off that way and the
+		 * action runs (an `action` event from this node, as a click's); short of it, it springs back. Sides
+		 * without an action do not throw.
+		 */
+		swipe?: { left?: TspAction; right?: TspAction; up?: TspAction; down?: TspAction };
 	};
 	title?: string;
 	/** Accessible name for icon-only or visual-only nodes. */
@@ -242,6 +254,12 @@ export interface TspColProps {
 	 * quiet tray out of sight until the user asks for it.
 	 */
 	quiet?: boolean;
+	/**
+	 * On `omp.tray`: an `agents.open` action on the tray opens the agent hub, as the HUD pill's agents
+	 * segment does. A host that shows no tray (a phone) opens the hub so; without it, it lists the
+	 * tray's agents itself.
+	 */
+	hub?: boolean;
 	/** On `omp.tray.card`: what the card stands for. */
 	item?: TspTrayItem;
 	/** On `omp.tray.card` and `omp.tray.peek`: the item's id (an agent id, a job id, or `done`). */
@@ -257,11 +275,37 @@ export interface TspColProps {
 	acted?: number;
 	/** On `omp.tray.card`: `false` when its closer look would add nothing to its face (`tray.peek` on it is ignored). */
 	look?: boolean;
+	/** On `omp.tape`: epoch ms the time axis starts at (the first item's start). */
+	start?: number;
+	/** On `omp.tape`: epoch ms of the live edge, when the node was built. */
+	now?: number;
+	/** On `omp.tape`: the cursor follows the live edge. */
+	follow?: boolean;
+	/** On `omp.tape.lane`: the item's name. */
+	name?: string;
+	/** On `omp.tape.lane`: what the lane stands for. */
+	kind?: TspFleetKind;
+	/** On `omp.tape.lane`: a dim line after its name (`6m 08s · $0.34`, `bg_4 · bash`). */
+	meta?: string;
 }
 /** What an `omp.tray.card` stands for. */
 export type TspTrayItem = "agent" | "job" | "done";
-/** The state of an `omp.tray.card`. */
-export type TspTrayStatus = "queued" | "running" | "done" | "failed" | "stopped";
+/**
+ * The state of a fleet item (an `omp.tray.card`, an `omp.tape.lane`, a receipt, a mention), in urgency
+ * order: `failed` (▲), `queued` (○), `running` (●), `done` (✓), `stopped` (■, killed, cancelled or aborted).
+ */
+export type TspTrayStatus = "failed" | "queued" | "running" | "done" | "stopped";
+/** What a fleet item is: a subagent or a background job. */
+export type TspFleetKind = "agent" | "job";
+/** How an `omp.tape.span` went, or `run` while it is in flight (open, no `t1`). */
+export type TspTapeState = "run" | "ok" | "err";
+/** What an `omp.tape.span` acted on: a door the Tape's inspector opens (a file at the pane's cwd, a thread, a URL). */
+export interface TspFleetTarget {
+	kind: "file" | "agent" | "job" | "url";
+	value: string;
+	/** A file's line, 1-based. */
+	line?: number;
+}
 /**
  * The main agent on `omp.tray`: `idle` once it has yielded (no turn runs, or the run waits only on
  * outside work); `waiting` while every call it executes only blocks on its agents or jobs (a `wait`,
@@ -274,12 +318,26 @@ export interface TspRowProps {
 	align?: "start" | "center" | "baseline" | "end" | "stretch";
 	justify?: "start" | "between" | "end";
 	wrap?: boolean;
-	/** On `omp.tray.ev`: how the operation went, or `run` while it is in flight. */
-	state?: "ok" | "err" | "run";
-	/** On `omp.tray.done.item`: the finished agent's id. */
+	/** On `omp.tray.ev`, `omp.agent.tail` rows and `omp.tape.span`: how the operation went, or `run` while it is in flight. */
+	state?: TspTapeState;
+	/**
+	 * On `omp.tray.done.item`: the finished agent's id. On `omp.composer.to` and `omp.fleet.sent`: the
+	 * addressed agent's id.
+	 */
 	ref?: string;
-	/** On `omp.tray.done.item`: how the agent ended, which colors its dot. */
-	status?: "done" | "failed" | "stopped";
+	/**
+	 * On `omp.tray.done.item`: how the agent ended (`done`, `failed`, `stopped`), which colors its dot. On
+	 * `omp.composer.to`: the addressed agent's state.
+	 */
+	status?: TspTrayStatus;
+	/** On `omp.tape.span`: epoch ms it began. */
+	t0?: number;
+	/** On `omp.tape.span`: epoch ms it ended; absent while it is open. */
+	t1?: number;
+	/** On `omp.tape.span`: what happened, as a short sentence ("Edit dialog.css"). */
+	label?: string;
+	/** On `omp.tape.span`: what it acted on. */
+	target?: TspFleetTarget;
 }
 export interface TspCardProps {
 	/** Header content, inline. */
@@ -771,14 +829,16 @@ export interface TspPickerItem {
 }
 
 /**
- * A picker avatar: the `icon` when the terminal has it (`provider:<id>` names a
- * model provider's logo by its id), else up to two initials of `text` on a
- * gradient picked by `seed` (default `text`).
+ * A picker avatar: the `blob` picture when set, else the `icon` when the terminal
+ * has it (`provider:<id>` names a model provider's logo by its id), else up to two
+ * initials of `text` on a gradient picked by `seed` (default `text`).
  */
 export interface TspPickerMark {
 	text: string;
 	seed?: string;
 	icon?: string;
+	/** Content address (sha256 hex) of a square picture sent with verb `b`, drawn in place of `icon` and initials. */
+	blob?: string;
 }
 
 /** A right-aligned fact column in a picker. */
@@ -876,13 +936,27 @@ export interface TspPickerProps {
 	 * Where the sheet sits: absent, its size's place in the layer; `"composer"`, rising from the program's composer
 	 * (its `composerPart: "composer"` column), left edges aligned; `{ caret }`, rising from the composer aligned near
 	 * that editor's caret clamped to the composer bounds. Placed as if absent while no composer is drawn, and on a phone.
+	 * `query`: `[from, to]`, UTF-16 offsets into that editor's `text`: the part of the draft the picker's `query` is
+	 * typed as. While the search shows as a `"bar"`, that range and the editor's caret are left out of the editor's
+	 * drawing (the bar shows the query and the caret); ignored with any other `search` and on a phone.
 	 */
-	anchor?: "composer" | { caret: string };
+	anchor?: "composer" | { caret: string; query?: [number, number] };
 	/**
-	 * Where the search sits: the head (default), `"list"` (inline in the list head), or `"none"` (no search box;
-	 * query lives in the composer). Ignored on a phone.
+	 * Where the search sits: the head (default), `"list"` (inline in the list head), `"none"` (no search box;
+	 * query lives in the composer), or `"bar"`: a pill beside the list with the `scopes` as round buttons after
+	 * it; a click on one sends `action {act:"scope", value}` with the scope's id. The bar's pill completes the
+	 * `query` with the `selected` item (its `completion`, else its label) and shows that item's icon in place of the
+	 * search glyph (an active scope's stays) and its last text fact in place of the scope's count. Ignored on a phone.
 	 */
-	search?: "head" | "list" | "none";
+	search?: "head" | "list" | "none" | "bar";
+	/**
+	 * Which way the list reads from a `"bar"` search: `"down"` (default), or `"up"`: the first item is the bottom row,
+	 * by the bar, the entries going up from it, groups and their items last first, and the sheet always rises from its
+	 * anchor. The program's up key then walks away from the bar, down back toward it.
+	 */
+	flow?: "down" | "up";
+	/** What accepting the `selected` item adds after `query` as typed (`crat` → `es/`): a `"bar"` search draws it dim after the query. */
+	completion?: string;
 	/** How tall rows run: regular (default), or `"snug"`: 30px rows and 26px group headers, the chrome tightened to match. Ignored on a phone. */
 	density?: "regular" | "snug";
 	/**
@@ -919,7 +993,13 @@ export interface TspPickerProps {
 	current?: readonly string[];
 	/** Total before filtering, for the head count ("12 of 1,604"). */
 	total?: number;
-	preview?: "side" | "below" | "none";
+	/**
+	 * Where the preview children go: beside the list, below it, nowhere, or `"aside"`: a glass card of their own
+	 * beside an anchored `md` sheet, on the side with more free room, sharing the sheet's vertical edge; the card
+	 * hides (children stay mounted) when that room is too narrow, there are no children, or on a phone. Without an
+	 * `anchor`, `"aside"` behaves as `"side"`.
+	 */
+	preview?: "side" | "below" | "none" | "aside";
 	actions?: readonly TspPickerAction[];
 	/** A chip strip docked above the action bar (the model hub's role assignment). */
 	strip?: {
@@ -1119,6 +1199,13 @@ export interface TspAgentProps {
 	depth?: number;
 	collapsible?: boolean;
 	collapsed?: boolean;
+	/**
+	 * Unfolded inline as a thread (`tray.thread`, a mention click): its children are `omp.agent.tail`,
+	 * `omp.agent.out` and `omp.agent.acts`.
+	 */
+	open?: boolean;
+	/** A counter bumped to ask the host to scroll the row into view and focus it (acted on a change, never on first sight). */
+	reveal?: number;
 }
 
 /**
@@ -1170,9 +1257,29 @@ export interface TspChartMark {
 	title?: string;
 }
 
+/** One dot of a `scatter` chart. */
+export interface TspChartPoint {
+	/** Clicking a point with an id sends `{ev:"select", id:<chart id>, item:<point id>}`. */
+	id?: string;
+	/** Points with a non-finite `x`/`y`, or `x ≤ 0` under `xLog`, are skipped. */
+	x: number;
+	y: number;
+	/** ≥ 0: the dot's area grows with `size / max(size)` over the chart; absent draws the smallest dot. */
+	size?: number;
+	/** Drawn beside a frontier, tagged or selected dot (overlapping lower-priority labels drop); the tooltip's head. */
+	label?: string;
+	/** Dots of one group share a palette color (by first appearance); a legend lists the groups. */
+	group?: string;
+	/** A short word drawn above the label (`fastest`), colored by `tone`. */
+	tag?: string;
+	tone?: TspTone;
+	/** Replaces the generated tooltip (`label · x · y` with units). */
+	title?: string;
+}
+
 /** Series data drawn natively: the usage heatmap, app dashboards (§9.2). */
 export interface TspChartProps {
-	kind: "heatmap" | "bars" | "spark";
+	kind: "heatmap" | "bars" | "spark" | "scatter";
 	/** heatmap: rows × columns of 0–1 intensities (null = no data). */
 	cells?: readonly (readonly (number | null)[])[];
 	/** Column labels placed at column indexes (months). */
@@ -1194,8 +1301,25 @@ export interface TspChartProps {
 	/** Colour token of the fill (`accent`, `statusLineCost`). */
 	token?: string;
 	summary?: TspText;
-	/** Pixel-free size hint: cell size step for heatmaps, height in lines for bars/spark. */
+	/** Pixel-free size hint: cell size step for heatmaps, height in lines for bars/spark, plot height for scatter. */
 	size?: "sm" | "md" | "lg";
+	/** scatter: the dots. */
+	points?: readonly TspChartPoint[];
+	/**
+	 * scatter: the corner better points lie toward. The Pareto set (no other point at least as good on both axes
+	 * and strictly better on one) is joined by a line in x order and the other points dim. Absent: no line.
+	 */
+	frontier?: "up-left" | "up-right" | "down-left" | "down-right";
+	/** scatter: log₁₀ x axis. */
+	xLog?: boolean;
+	/** scatter: axis units, printed as `unit` prints values (`$` `€` `£` `¥` lead, `%` `×` `°` attach, words follow a space). */
+	xUnit?: string;
+	yUnit?: string;
+	/** scatter: axis names (`$/M`, `Int`). */
+	xLabel?: string;
+	yLabel?: string;
+	/** scatter: the point id drawn ringed. */
+	selected?: string;
 }
 
 /** Engine-produced shell presentation; hosts render rows and forward controls, never syntax or history. */
@@ -1417,7 +1541,7 @@ export type TspEvent =
 	| { ev: "toggle"; sf: string; id: string; open: boolean; item?: string }
 	| { ev: "select"; sf: string; id: string; item: string }
 	| { ev: "activate"; sf: string; id: string; item: string }
-	/** A click action; a `menu` check or radio row adds its new `checked` state. */
+	/** A click or `swipe` action; a `menu` check or radio row adds its new `checked` state. */
 	| {
 			ev: "action";
 			sf: string;
