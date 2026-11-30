@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A subagent no longer reports a woken turn to its parent as finished when another message arrives while its own background job runs
+
 ## [19.4.0] - 2026-11-30
 
 ### Breaking Changes

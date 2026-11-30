@@ -3617,6 +3617,16 @@ interface WakeSource {
 	messageId?: string;
 }
 
+/** The parent-owned async job that carries a wake turn's outcome; see {@link attachIrcWakeTurnMonitor}. */
+interface WakeTurnJob {
+	ownerId: string;
+	outcome: PromiseWithResolvers<AsyncJobRunResult>;
+	/** Cancels the turn the job stands for now. */
+	cancel: AbortController;
+	/** Reports that turn's progress on the job; set once the job runs. */
+	report?: (progress: AgentProgress) => void;
+}
+
 function wakeSources(records: AgentMessage[], selfId: string): WakeSource[] {
 	const sources: WakeSource[] = [];
 	for (const record of records) {
@@ -3837,7 +3847,9 @@ function emitSubagentStarted(
  * prompt completed a message result, and the other waking peers via
  * {@link relayWakeTurnOutput}; the relay is registered as a pending reply on
  * the session up front so a `send await:true` waiter holds its "stopped
- * without replying" verdict until the relay has been delivered.
+ * without replying" verdict until the relay has been delivered. A turn that
+ * ended paused on owned async work and is superseded by a newer turn did not
+ * end its run: the newer turn takes its job over, so the parent hears once.
  */
 export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWakeTurnMonitorOptions): void {
 	const { id, agent } = options;
@@ -3845,6 +3857,10 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 	const maxRuntimeMs = options.maxRuntimeMs ?? 0;
 	const softRequestBudget = options.softRequestBudget ?? 0;
 	const softRequestBudgetNotice = options.softRequestBudgetNotice ?? softRequestBudget > 0;
+	// The parent's job of a turn that ended paused on owned async work and was then
+	// superseded by a newer turn. Its run has not ended, so the newer turn takes the
+	// job over: the parent hears once, with the outcome of the turn that ends the run.
+	let carriedWakeJob: WakeTurnJob | undefined;
 	session.setIrcWakeTurnObserver(records => {
 		// Autonomous IRC wake turns reuse the session's YieldTool just like
 		// runSubagentFollowUpTurn; clear the prior run's incremental-section flag
@@ -3882,24 +3898,27 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 		const jobCancel = new AbortController();
 		// The turn's finished tool calls, which the job's widget reads like a first run's.
 		const tools = new TextTap(TOOLS_SOURCE_ID, TOOLS_SOURCE_LABEL);
-		let reportJobProgress: ((progress: AgentProgress) => void) | undefined;
-		let wakeJob: { ownerId: string; outcome: PromiseWithResolvers<AsyncJobRunResult> } | undefined;
+		// A job carried from a superseded turn: its parent waits on this turn's answer as on its own wake's.
+		let wakeJob = carriedWakeJob;
+		carriedWakeJob = undefined;
+		const carriedIn = wakeJob !== undefined;
+		if (wakeJob) wakeJob.cancel = jobCancel;
 		const registerWakeJob = (): void => {
 			if (wakeJob) return;
 			const manager = session.asyncJobManager;
 			if (!ownerId || !manager) return;
-			const outcome = Promise.withResolvers<AsyncJobRunResult>();
+			const job: WakeTurnJob = { ownerId, outcome: Promise.withResolvers<AsyncJobRunResult>(), cancel: jobCancel };
 			try {
 				manager.register(
 					"task",
 					id,
 					({ signal, reportProgress }) => {
-						signal.addEventListener("abort", () => jobCancel.abort(signal.reason), { once: true });
+						signal.addEventListener("abort", () => job.cancel.abort(signal.reason), { once: true });
 						// The progress record is what `wait` reads the turn's stage and estimate from.
-						reportJobProgress = progress => {
+						job.report = progress => {
 							void reportProgress(`Running background task ${id}...`, { progress: [progress] });
 						};
-						return untilAborted(signal, outcome.promise);
+						return untilAborted(signal, job.outcome.promise);
 					},
 					{
 						id,
@@ -3913,7 +3932,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 						}),
 					},
 				);
-				wakeJob = { ownerId, outcome };
+				wakeJob = job;
 			} catch (error) {
 				logger.warn("IRC wake-turn job registration failed", {
 					id,
@@ -3941,7 +3960,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			// assignment the owner waits on.
 			completionProbe: ownerWoken && options.completionProbe === true,
 			signal: jobCancel.signal,
-			onProgress: progress => reportJobProgress?.(progress),
+			onProgress: progress => wakeJob?.report?.(progress),
 			onToolResult: result => appendToolResult(tools, result),
 			onYieldAccepted: registerWakeJob,
 		});
@@ -3964,7 +3983,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 		const userPrompted = records.some(record =>
 			record.role === "user" ? record.attribution === "user" : record.role === "developer" && record.userInitiated,
 		);
-		return async turnError => {
+		return async (turnError, close) => {
 			unsubscribeTurn();
 			unsubscribeParentSteer();
 			const activeSession = turnMonitor.takeActiveSession();
@@ -3995,6 +4014,11 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 				providerError ??
 				(thrown instanceof Error ? thrown.message : thrown === undefined ? undefined : String(thrown));
 			turnMonitor.finish();
+			// Decided before the first await: the superseding turn's observer starts as
+			// soon as this finish yields, and takes the job over from here.
+			const carried =
+				close?.superseded === true && wakeJob !== undefined && !yielded && errorForPeer === undefined && !aborted;
+			if (carried) carriedWakeJob = wakeJob;
 			if (yielded) {
 				// Acceptance boundary for an autonomous wake turn (#11079): the
 				// turn's terminal yield is settled, so terminalize the ref here
@@ -4038,7 +4062,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 					parentToolCallId: options.parentToolCallId,
 					detached: true,
 					followUpTurn: true,
-					publishMessageResult: ownerWoken || ownerPrompted || userPrompted,
+					publishMessageResult: ownerWoken || ownerPrompted || userPrompted || carriedIn,
 					// A cancelled wake job must not replace the accepted result.
 					signal: jobCancel.signal,
 					sessionFile,
@@ -4074,7 +4098,9 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 				// yielded nor produced a message result leaves the previous turn's
 				// output there, which `agent://<id>` must not be offered for.
 				const outputPublished = result?.outputPath !== undefined;
-				if (wakeJob && (yielded || messageResult) && result) {
+				if (carried) {
+					// The turn that ends the run delivers the job.
+				} else if (wakeJob && (yielded || messageResult) && result) {
 					const text = formatTaskResultSummary(result, { totalDurationMs: result.durationMs });
 					const structured = result.structuredOutput;
 					if (result.aborted || result.exitCode !== 0 || result.error !== undefined) {
