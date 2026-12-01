@@ -327,24 +327,27 @@ describe("snapcompact archive read by another model", () => {
 		"sends a model that reads another frame shape the archive as text within its window share when %s",
 		async (_, source) => {
 			const reader = await setup(gpt);
-			// Two frames of this shape fit the window's archive share (0.6 of the compaction threshold, less the text edges).
-			const model: Model = {
+			// Two frames of this shape fit the archive share (0.6 of the compaction threshold, less the text edges) of
+			// either window, so both readers share one render, and the smaller reads after the larger warmed it.
+			const reader43k: Model = {
 				...gemini,
 				snapcompactShape: { variant: "8on22-bw", frameSize: 1024 },
-				contextWindow: 50_000,
+				contextWindow: 43_000,
 			};
 			// The source as kept where an installed font covered it, so the frames were drawn there.
-			const text = source(snapcompact.geometry(snapcompact.resolveShape(model)).capacity);
+			const text = source(snapcompact.geometry(snapcompact.resolveShape(reader43k)).capacity);
 			const entry = reader.sessionManager.getBranch().findLast(entry => entry.type === "compaction");
 			if (entry?.type !== "compaction") throw new Error("Expected a compaction entry");
 			(entry.preserveData![snapcompact.PRESERVE_KEY] as snapcompact.Archive).text = text;
+			const read = async (model: Model) =>
+				requestContent(await reader.session.convertMessagesToLlm(reader.session.messages, undefined, model));
 
-			const { text: sent, images } = requestContent(
-				await reader.session.convertMessagesToLlm(reader.session.messages, undefined, model),
-			);
-			expect(images).toEqual([]);
+			const warmed = await read({ ...reader43k, contextWindow: 50_000 });
+			const { text: sent, images } = await read(reader43k);
+			expect([...warmed.images, ...images]).toEqual([]);
 			expect(sent).toContain(OMITTED);
-			expect(reader.session.agent.tokenizer.countTokens(sent)).toBeLessThan(50_000 * 0.6);
+			expect(sent.length).toBeLessThan(warmed.text.length);
+			expect(reader.session.agent.tokenizer.countTokens(sent)).toBeLessThan(43_000 * 0.6);
 			expect(storedArchive(reader.sessionManager).archive.text).toBe(text);
 		},
 	);
