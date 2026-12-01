@@ -24,6 +24,9 @@
 ### Fixed
 
 - Fixed the embedded shell's process substitution and large here-documents failing with "File exists" when an earlier process with the same PID left its temporary FIFO or file behind ([#21225](https://github.com/can1357/oh-my-pi/pull/21225) by [@sjawhar](https://github.com/sjawhar))
+### Fixed
+
+- Fixed the embedded shell keeping a closed FIFO, pipe or socket open while waiting on it, which could lose a FIFO writer's output and hang the next reader ([#21224](https://github.com/can1357/oh-my-pi/pull/21224) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.0] - 2026-11-30
 
