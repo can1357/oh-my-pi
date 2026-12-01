@@ -17,6 +17,7 @@ import { shortenPath } from "../../utils/render-utils";
 import "../styles/status";
 import type { StatusUsage } from "./facts";
 import { billingSummary, contextColor, contextLevel, contextTone, formatContextUsage } from "./format";
+import { keyedItems } from "./keyed-items";
 
 /** What the footer shows. */
 export interface FooterFacts {
@@ -103,10 +104,7 @@ export interface FooterProps {
 
 export function Footer(props: FooterProps): JSXNode {
 	const segs = computed(() => footerSegs(props.facts()));
-	const byKey = computed(() => new Map(segs().map(seg => [seg.key, seg])));
-	const keys = computed(() => segs().map(seg => seg.key), {
-		equals: (a, b) => a.length === b.length && a.every((key, i) => key === b[i]),
-	});
+	const { byKey, keys } = keyedItems(segs);
 	const statuses = computed(() => props.facts().statuses.map(sanitizeStatusText).join(" "));
 	const bar = (
 		<status key="bar" role="omp.footer">

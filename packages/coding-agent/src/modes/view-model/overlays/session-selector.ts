@@ -196,63 +196,30 @@ export class SessionSearch<T extends SessionSelectorEntry> {
 			.map(hit => hit.session);
 	}
 
-	/** Exact titles lead. Partial titles and matching prompts share a recency tier, ahead of other text and typos. */
+	/**
+	 * Exact titles, then partial titles, then sessions with a matching prompt,
+	 * then other text, then typos; literal tiers newest first. Prompt matches
+	 * arrive after a debounce, so they rank below titles and never push down a
+	 * title match the user already saw.
+	 */
 	rank(historyIds: string[], fuzzy: T[]): T[] {
 		if (!this.tokens.length) return this.sessions;
 		if (!historyIds.length) return [...this.#exact, ...this.#titles, ...this.#literal, ...fuzzy];
-		const direct = mergeSessionRanking(this.sessions, this.#titles, historyIds);
-		// The merge can return its input unchanged if no history ID is in scope.
-		if (direct !== this.#titles) direct.sort(compareSessionRecency);
-		const paths = new Set(this.#exact.map(s => s.path));
-		const result = [...this.#exact];
-		for (const session of direct) {
-			if (!paths.has(session.path)) result.push(session);
-			paths.add(session.path);
-		}
-		for (const group of [this.#literal, fuzzy]) {
-			for (const session of group) if (!paths.has(session.path)) result.push(session);
+		const matched = new Set(historyIds);
+		const result = [...this.#exact, ...this.#titles];
+		const placed = new Set(result.map(session => session.path));
+		// History IDs outside this listing (deleted or out of scope) cannot be resumed here, so they drop out.
+		const prompts = this.sessions.filter(session => matched.has(session.id) && !placed.has(session.path));
+		prompts.sort(compareSessionRecency);
+		for (const group of [prompts, this.#literal, fuzzy]) {
+			for (const session of group) {
+				if (placed.has(session.path)) continue;
+				placed.add(session.path);
+				result.push(session);
+			}
 		}
 		return result;
 	}
-}
-
-/**
- * Combine metadata matches with prompt-history matches for ranking, using both
- * signals rather than replacing one with the other.
- *
- * - `fuzzy` is the ordered metadata/session-text result.
- * - `historyIds` are session IDs whose recorded prompts matched the query,
- *   ordered by prompt-history rank (typically newest matching prompt first); duplicates are tolerated.
- *
- * Ranking: prompt-history matches lead in history order, then remaining
- * metadata matches keep their existing order. A metadata match is never dropped,
- * and history matches not present in `allSessions` (e.g. deleted or out-of-scope
- * sessions) are ignored since they cannot be resumed from here.
- */
-export function mergeSessionRanking<T extends SessionSelectorEntry>(
-	allSessions: T[],
-	fuzzy: T[],
-	historyIds: string[],
-): T[] {
-	if (historyIds.length === 0) return fuzzy;
-
-	const sessionsById = new Map<string, T>();
-	for (const session of allSessions) {
-		if (!sessionsById.has(session.id)) sessionsById.set(session.id, session);
-	}
-
-	const historyMatches: T[] = [];
-	const historyPaths = new Set<string>();
-	for (const id of historyIds) {
-		const session = sessionsById.get(id);
-		if (!session || historyPaths.has(session.path)) continue;
-		historyMatches.push(session);
-		historyPaths.add(session.path);
-	}
-	if (historyMatches.length === 0) return fuzzy;
-
-	const metadataOnly = fuzzy.filter(session => !historyPaths.has(session.path));
-	return [...historyMatches, ...metadataOnly];
 }
 
 export interface SessionSelectorOptions<T extends SessionSelectorEntry = SessionSelectorEntry> {

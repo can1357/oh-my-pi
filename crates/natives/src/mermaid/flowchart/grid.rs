@@ -74,6 +74,8 @@ pub fn set_column_width(graph: &mut AsciiGraph, node: NodeId) {
 	let needs_subgraph_overhead = has_incoming_edge_from_outside_subgraph(graph, node);
 
 	for (offset, width) in dimensions.grid_columns.into_iter().enumerate() {
+		// A center column needs a cell of its own, or a port lands on the corner.
+		let width = if offset == 1 { width.max(1) } else { width };
 		let coordinate = grid_coord.x + offset as i32;
 		graph
 			.column_width

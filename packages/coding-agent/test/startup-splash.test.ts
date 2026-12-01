@@ -8,6 +8,7 @@ describe("startup splash", () => {
 	it("requires the explicit setting and normal interactive TTY startup", () => {
 		const base = {
 			configured: true,
+			motion: true,
 			isInteractive: true,
 			resuming: false,
 			quiet: false,
@@ -18,6 +19,7 @@ describe("startup splash", () => {
 
 		expect(shouldShowStartupSplash(base)).toBe(true);
 		expect(shouldShowStartupSplash({ ...base, configured: false })).toBe(false);
+		expect(shouldShowStartupSplash({ ...base, motion: false })).toBe(false);
 		expect(shouldShowStartupSplash({ ...base, isInteractive: false })).toBe(false);
 		expect(shouldShowStartupSplash({ ...base, resuming: true })).toBe(false);
 		expect(shouldShowStartupSplash({ ...base, quiet: true })).toBe(false);

@@ -135,7 +135,7 @@ test("Tab nests the same highlighted search results by project; Enter follows th
 	try {
 		ui.type("apple");
 		vi.advanceTimersByTime(300);
-		expect(shown().order).toEqual([docs.path, themes.path]);
+		expect(shown().order).toEqual([themes.path, docs.path]);
 		expect(shown().layout).toBe("cards");
 		const hit = shown().items?.find(row => row.id === docs.path);
 		expect(hit?.detail).toEqual([
@@ -149,20 +149,20 @@ test("Tab nests the same highlighted search results by project; Enter follows th
 		const projects = shown();
 		expect(projects.query).toBe("apple");
 		expect(projects.order?.map(row => (typeof row === "string" ? row : row.label))).toEqual([
-			"/w/a",
-			docs.path,
-			themes.path,
 			"/w/b",
 			elsewhere.path,
+			"/w/a",
+			themes.path,
+			docs.path,
 		]);
 		expect(projects.items?.find(row => row.id === themes.path)?.depth).toBe(1);
 		ui.type("\x1b[B");
 		ui.type("\r");
-		expect(picked).toHaveBeenCalledWith(themes);
+		expect(picked).toHaveBeenCalledWith(docs);
 		ui.type("\t");
 		expect(shown().query).toBe("apple");
-		expect(shown().order).toEqual([docs.path, themes.path]);
-		expect(shown().selected).toBe(themes.path);
+		expect(shown().order).toEqual([themes.path, docs.path]);
+		expect(shown().selected).toBe(docs.path);
 		ui.type("\x15");
 		expect(shown().layout).toBe("cards");
 		expect(shown().items?.find(row => row.id === docs.path)?.detail).toBeUndefined();

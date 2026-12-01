@@ -34,13 +34,16 @@ import { clampThinkingLevelForModel, getSupportedEfforts } from "@oh-my-pi/pi-ca
 import { type PiNativeModelsResponse, toPiNativeModelSpec } from "@oh-my-pi/pi-catalog/discovery/pi-native";
 import { type ModelKind, modelKind } from "@oh-my-pi/pi-catalog/types";
 import { logger } from "@oh-my-pi/pi-utils";
+import * as AIError from "../error";
 import { classifyGatewayError } from "../error/gateway";
 import * as anthropicMessages from "../providers/anthropic-messages-server";
 import * as openaiChat from "../providers/openai-chat-server";
 import * as openaiResponses from "../providers/openai-responses-server";
 import * as piNative from "../providers/pi-native-server";
 import { completeSimple, streamSimple } from "../stream";
-import type { Api, AssistantMessageEventStream, Context, Model, SimpleStreamOptions } from "../types";
+import type { ResolvedApiKey } from "../auth-retry";
+import type { Api, AssistantMessage, AssistantMessageEventStream, Context, Model, SimpleStreamOptions } from "../types";
+import type { ClientUsageIdentity } from "../usage";
 import { deterministicUuid } from "../utils/deterministic-id";
 import { parseBind } from "../utils/parse-bind";
 import { resolvePeer } from "../utils/resolve-peer";
@@ -51,13 +54,13 @@ import {
 	type AuthGatewayRouteOptions,
 	buildGatewayApiKeyResolver,
 	gatewayRequestLogFields,
-	mirrorRequestAbort,
 	normalizeClientSessionKey,
 	recordGatewayUsage,
 	resolveGatewayAccount,
 	resolveGatewayApiKey,
 } from "./dispatch";
 import {
+	beginGatewayJsonRequest,
 	corsHeaders,
 	gatewayResponseHeaders,
 	hasMisplacedBearer,
@@ -72,14 +75,16 @@ import { handleEmbeddings } from "./routes/embeddings";
 import { handleImageEdits, handleImageGenerations } from "./routes/images";
 import { handleRerank } from "./routes/rerank";
 import { handleSpeech } from "./routes/speech";
+import { handleSpotlight } from "./routes/spotlight";
 import { handleSystemOne } from "./routes/systemone";
 import { handleTranscriptions } from "./routes/transcriptions";
 import { handleVideoContent, handleVideoPoll, handleVideoSubmit } from "./routes/video";
-import { AuthGatewaySessionStateStore } from "./session-state";
+import { type AuthGatewaySessionStateLease, AuthGatewaySessionStateStore } from "./session-state";
 import type {
 	AuthGatewayServerHandle,
 	AuthGatewayFormatModule as FormatModule,
 	AuthGatewayParsedRequest as ParsedFormatRequest,
+	AuthGatewayStreamControl,
 } from "./types";
 import { DEFAULT_AUTH_GATEWAY_BIND } from "./types";
 
@@ -190,6 +195,28 @@ function normalizeGatewayThinking(model: Model<Api>, options: SimpleStreamOption
 	}
 }
 
+/**
+ * The client's `response_format` when it asks for structured output
+ * (`json_object` / `json_schema`), or `undefined` when absent or `{type:"text"}`
+ * (the default every API already serves).
+ */
+function structuredResponseFormat(responseFormat: unknown): unknown {
+	if (responseFormat === undefined) return undefined;
+	if (typeof responseFormat === "object" && responseFormat !== null && "type" in responseFormat) {
+		if (responseFormat.type === "text") return undefined;
+	}
+	return responseFormat;
+}
+
+/**
+ * Structured output is forwarded only to Chat Completions upstreams, which take
+ * `response_format` verbatim. Any other wire would return unconstrained text as
+ * a 200, so the request is rejected and the caller can fall back on purpose.
+ */
+function responseFormatUnsupported(model: Model<Api>): string {
+	return `response_format (structured output) is not supported by ${model.provider}/${model.id} (${model.api}); put the schema in the prompt or force a tool call instead`;
+}
+
 function buildStreamOptions(parsed: ParsedFormatRequest, model: Model<Api>, signal: AbortSignal): SimpleStreamOptions {
 	const opts: SimpleStreamOptions = { signal, cursorExternalToolExecutor: true };
 	const { options } = parsed;
@@ -258,6 +285,18 @@ function buildStreamOptions(parsed: ParsedFormatRequest, model: Model<Api>, sign
 		};
 		opts.reasoning ??= effort;
 	}
+	const responseFormat = structuredResponseFormat(options.responseFormat);
+	if (responseFormat !== undefined) {
+		// The route already rejected non-Chat-Completions models; a provider
+		// shim can still re-route the wire (Kimi / Cloudflare to Anthropic), so
+		// check the model the payload is actually built for.
+		opts.onPayload = (payload, payloadModel = model) => {
+			if (payloadModel.api !== "openai-completions") {
+				throw new AIError.ValidationError(responseFormatUnsupported(payloadModel));
+			}
+			return { ...(payload as Record<string, unknown>), response_format: responseFormat };
+		};
+	}
 	// Fields that don't yet have a matching pi-ai `SimpleStreamOptions` slot.
 	// Surfaced once in debug logs so they show up when wiring a new provider,
 	// but NEVER widened into `options.extra` — every consumer would have to
@@ -268,8 +307,7 @@ function buildStreamOptions(parsed: ParsedFormatRequest, model: Model<Api>, sign
 		options.previousResponseId !== undefined ||
 		options.seed !== undefined ||
 		options.logitBias !== undefined ||
-		options.user !== undefined ||
-		options.responseFormat !== undefined
+		options.user !== undefined
 	) {
 		logger.debug("auth-gateway dropped unsupported typed options", {
 			api: model.api,
@@ -278,7 +316,6 @@ function buildStreamOptions(parsed: ParsedFormatRequest, model: Model<Api>, sign
 			seed: options.seed,
 			hasLogitBias: options.logitBias !== undefined,
 			user: options.user,
-			hasResponseFormat: options.responseFormat !== undefined,
 		});
 	}
 	return opts;
@@ -308,6 +345,146 @@ function chatRouteRejection(model: Model<Api>): string | undefined {
 
 // (handlePassthrough removed — see note above.)
 
+/** How a chat route speaks its wire: log label, error envelope, and the non-streaming and SSE encoders. */
+interface GatewayTurnWire {
+	label: string;
+	errorResponse: (status: number, type: string, message: string) => Response;
+	encodeResponse: (message: AssistantMessage) => unknown;
+	encodeStream: (events: AssistantMessageEventStream, control: AuthGatewayStreamControl) => ReadableStream<Uint8Array>;
+}
+
+/** A resolved chat turn: credential, provider-state lease and stream options already in place. */
+interface GatewayTurn {
+	bootOpts: AuthGatewayRouteOptions;
+	model: Model<Api>;
+	client: ClientUsageIdentity;
+	context: Context;
+	streamOpts: SimpleStreamOptions;
+	stream: boolean;
+	modelId: string;
+	apiKey: ResolvedApiKey;
+	lease: AuthGatewaySessionStateLease;
+	controller: AbortController;
+	requestId: string;
+	startedAt: number;
+	peer: string;
+	wire: GatewayTurnWire;
+}
+
+/**
+ * Runs a chat turn for a gateway route and answers in its wire: one completion for a non-streaming
+ * request, otherwise an SSE stream that takes over the provider-state lease (and a scoped client's
+ * hold) until the turn settles. Records observed usage either way.
+ */
+async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
+	const { bootOpts, model, client, context, streamOpts, lease, controller, requestId, startedAt, peer, wire } = turn;
+	const aborted = (): Response => wire.errorResponse(499, "request_aborted", "client closed request");
+
+	logger.info("auth-gateway request", {
+		requestId,
+		format: wire.label,
+		model: turn.modelId,
+		resolvedProvider: model.provider,
+		resolvedModel: model.id,
+		stream: turn.stream,
+		peer,
+		...gatewayRequestLogFields(bootOpts, turn.apiKey),
+	});
+
+	if (!turn.stream) {
+		try {
+			if (controller.signal.aborted) return aborted();
+			const message = await completeSimple(model, context, streamOpts);
+			recordGatewayUsage(bootOpts.storage, model, client, message.usage, message.timestamp || undefined);
+			if (message.stopReason === "aborted" || message.stopReason === "error") {
+				const errorMessage =
+					message.errorMessage ??
+					(message.stopReason === "aborted" ? "Request was aborted" : "Upstream request failed");
+				logger.warn("auth-gateway non-streaming failed", {
+					format: wire.label,
+					reason: message.stopReason,
+					error: errorMessage,
+					peer,
+				});
+				if (message.stopReason === "aborted") {
+					return wire.errorResponse(499, "request_aborted", errorMessage);
+				}
+				const classified = classifyGatewayError(message.errorClassificationMessage ?? errorMessage);
+				return wire.errorResponse(classified.status, classified.type, errorMessage);
+			}
+			return json(
+				200,
+				wire.encodeResponse(message),
+				gatewayResponseHeaders(model, { requestId, costUsd: message.usage.cost.total, startedAt }),
+			);
+		} catch (error) {
+			if (controller.signal.aborted) return aborted();
+			const classified = classifyGatewayError(error);
+			logger.warn("auth-gateway non-streaming aborted", { format: wire.label, error: classified.message, peer });
+			return wire.errorResponse(classified.status, classified.type, classified.message);
+		} finally {
+			// Every non-streaming outcome — answered, upstream error, thrown,
+			// client gone — is done with the provider state here.
+			lease.release();
+		}
+	}
+
+	// A streamed turn outlives this function, so the lease, and a scoped
+	// client's hold on its account restriction, travel with the event stream and
+	// are released when the turn settles. Until that handoff happens, the
+	// `finally` below owns them.
+	const clientHold = bootOpts.client?.retain();
+	const settle = (): void => {
+		lease.release();
+		clientHold?.();
+	};
+	let streamOwnsLease = false;
+	try {
+		let events: AssistantMessageEventStream;
+		try {
+			if (controller.signal.aborted) return aborted();
+			events = streamSimple(model, context, streamOpts);
+		} catch (error) {
+			const classified = classifyGatewayError(error);
+			logger.warn("auth-gateway streamSimple threw", { format: wire.label, error: classified.message, peer });
+			return wire.errorResponse(classified.status, classified.type, classified.message);
+		}
+		if (controller.signal.aborted) return aborted();
+		void events
+			.result()
+			.then(message =>
+				recordGatewayUsage(bootOpts.storage, model, client, message.usage, message.timestamp || undefined),
+			)
+			.catch(() => {})
+			.finally(settle);
+		streamOwnsLease = true;
+
+		const sseStream = wire.encodeStream(events, {
+			signal: controller.signal,
+			onCancel: reason => {
+				if (!controller.signal.aborted) {
+					controller.abort(reason instanceof Error ? reason : new Error("client closed request"));
+				}
+			},
+		});
+		return new Response(sseStream, {
+			status: 200,
+			headers: {
+				...gatewayResponseHeaders(model, { requestId }),
+				"Content-Type": "text/event-stream; charset=utf-8",
+				"Cache-Control": "no-cache",
+				Connection: "keep-alive",
+				// Disable proxy buffering (nginx and ingress controllers honor this).
+				// Without it the SSE stream gets held until the buffer flushes, which
+				// stalls the long-thinking-budget calls we exist to support.
+				"X-Accel-Buffering": "no",
+			},
+		});
+	} finally {
+		if (!streamOwnsLease) settle();
+	}
+}
+
 async function handleFormatEndpoint(
 	route: FormatRoute,
 	bootOpts: AuthGatewayRouteOptions,
@@ -315,19 +492,9 @@ async function handleFormatEndpoint(
 	peer: string,
 	sessionStates: AuthGatewaySessionStateStore,
 ): Promise<Response> {
-	const startedAt = performance.now();
-	const requestId = crypto.randomUUID();
-	const controller = mirrorRequestAbort(req);
-	if (controller.signal.aborted) return clientClosedResponse(route);
-
-	let body: unknown;
-	try {
-		body = await req.json();
-	} catch (error) {
-		if (controller.signal.aborted) return clientClosedResponse(route);
-		return route.module.formatError(400, "invalid_request_error", `Invalid JSON body: ${String(error)}`);
-	}
-	if (controller.signal.aborted) return clientClosedResponse(route);
+	const begun = await beginGatewayJsonRequest(req, route.module.formatError);
+	if (begun instanceof Response) return begun;
+	const { startedAt, requestId, controller, body } = begun;
 
 	// All three supported wire formats put the model id on a top-level `model`
 	// field. Read it without running the full strict schema so the route can
@@ -364,6 +531,9 @@ async function handleFormatEndpoint(
 		return route.module.formatError(400, "invalid_request_error", message);
 	}
 	if (controller.signal.aborted) return clientClosedResponse(route);
+	if (model.api !== "openai-completions" && structuredResponseFormat(parsed.options.responseFormat) !== undefined) {
+		return route.module.formatError(400, "invalid_request_error", responseFormatUnsupported(model));
+	}
 
 	const supportsOpenAIImageFileReferences =
 		model.api === "openai-responses" ||
@@ -442,113 +612,27 @@ async function handleFormatEndpoint(
 		resolved => lease.updateAccount(resolveGatewayAccount(resolved)),
 	);
 
-	logger.info("auth-gateway request", {
-		requestId,
-		format: route.label,
-		model: parsed.modelId,
-		resolvedProvider: model.provider,
-		resolvedModel: model.id,
+	return runGatewayTurn({
+		bootOpts,
+		model,
+		client,
+		context: parsed.context,
+		streamOpts,
 		stream: parsed.stream,
+		modelId: parsed.modelId,
+		apiKey,
+		lease,
+		controller,
+		requestId,
+		startedAt,
 		peer,
-		...gatewayRequestLogFields(bootOpts, apiKey),
+		wire: {
+			label: route.label,
+			errorResponse: route.module.formatError,
+			encodeResponse: message => route.module.encodeResponse(message, parsed.modelId),
+			encodeStream: (events, control) => route.module.encodeStream(events, parsed.modelId, parsed.options, control),
+		},
 	});
-
-	if (!parsed.stream) {
-		try {
-			if (controller.signal.aborted) return clientClosedResponse(route);
-			const message = await completeSimple(model, parsed.context, streamOpts);
-			recordGatewayUsage(bootOpts.storage, model, client, message.usage, message.timestamp || undefined);
-			if (message.stopReason === "aborted" || message.stopReason === "error") {
-				const errorMessage =
-					message.errorMessage ??
-					(message.stopReason === "aborted" ? "Request was aborted" : "Upstream request failed");
-				logger.warn("auth-gateway non-streaming failed", {
-					format: route.label,
-					reason: message.stopReason,
-					error: errorMessage,
-					peer,
-				});
-				if (message.stopReason === "aborted") {
-					return route.module.formatError(499, "request_aborted", errorMessage);
-				}
-				const classified = classifyGatewayError(message.errorClassificationMessage ?? errorMessage);
-				return route.module.formatError(classified.status, classified.type, errorMessage);
-			}
-			return json(
-				200,
-				route.module.encodeResponse(message, parsed.modelId),
-				gatewayResponseHeaders(model, { requestId, costUsd: message.usage.cost.total, startedAt }),
-			);
-		} catch (error) {
-			if (controller.signal.aborted) return clientClosedResponse(route);
-			const classified = classifyGatewayError(error);
-			logger.warn("auth-gateway non-streaming aborted", {
-				format: route.label,
-				error: classified.message,
-				peer,
-			});
-			return route.module.formatError(classified.status, classified.type, classified.message);
-		} finally {
-			// Every non-streaming outcome — answered, upstream error, thrown,
-			// client gone — is done with the provider state here.
-			lease.release();
-		}
-	}
-
-	// A streamed turn outlives this function, so the lease, and a scoped
-	// client's hold on its account restriction, travel with the event stream and
-	// are released when the turn settles. Until that handoff happens, the
-	// `finally` below owns them.
-	const clientHold = bootOpts.client?.retain();
-	const settle = (): void => {
-		lease.release();
-		clientHold?.();
-	};
-	let streamOwnsLease = false;
-	try {
-		let events: AssistantMessageEventStream;
-		try {
-			if (controller.signal.aborted) return clientClosedResponse(route);
-			events = streamSimple(model, parsed.context, streamOpts);
-		} catch (error) {
-			const classified = classifyGatewayError(error);
-			logger.warn("auth-gateway streamSimple threw", { format: route.label, error: classified.message, peer });
-			return route.module.formatError(classified.status, classified.type, classified.message);
-		}
-		if (controller.signal.aborted) return clientClosedResponse(route);
-		void events
-			.result()
-			.then(message =>
-				recordGatewayUsage(bootOpts.storage, model, client, message.usage, message.timestamp || undefined),
-			)
-			.catch(() => {})
-			.finally(settle);
-		streamOwnsLease = true;
-
-		const sseStream = route.module.encodeStream(events, parsed.modelId, parsed.options, {
-			signal: controller.signal,
-			onCancel: reason => {
-				if (!controller.signal.aborted) {
-					controller.abort(reason instanceof Error ? reason : new Error("client closed request"));
-				}
-			},
-		});
-		return new Response(sseStream, {
-			status: 200,
-			headers: {
-				...gatewayResponseHeaders(model, { requestId }),
-				"Content-Type": "text/event-stream; charset=utf-8",
-				"Cache-Control": "no-cache",
-				Connection: "keep-alive",
-				// Disable proxy buffering (nginx and ingress controllers honor this).
-				// Without it the SSE stream gets held until the buffer flushes, which
-				// stalls the long-thinking-budget calls we exist to support.
-				"X-Accel-Buffering": "no",
-			},
-		});
-	} finally {
-		if (!streamOwnsLease) settle();
-	}
 }
 
 /**
@@ -571,24 +655,13 @@ async function handlePiNative(
 	peer: string,
 	sessionStates: AuthGatewaySessionStateStore,
 ): Promise<Response> {
-	const startedAt = performance.now();
-	const requestId = crypto.randomUUID();
-	const controller = mirrorRequestAbort(req);
-	const aborted = (): Response => noStoreErrorResponse(499, "request_aborted", "client closed request");
-	if (controller.signal.aborted) return aborted();
-
-	let body: unknown;
-	try {
-		body = await req.json();
-	} catch (error) {
-		if (controller.signal.aborted) return aborted();
-		return noStoreErrorResponse(400, "invalid_request_error", `Invalid JSON body: ${String(error)}`);
-	}
-	if (controller.signal.aborted) return aborted();
+	const begun = await beginGatewayJsonRequest(req, noStoreErrorResponse);
+	if (begun instanceof Response) return begun;
+	const { startedAt, requestId, controller, aborted } = begun;
 
 	let parsed: piNative.PiNativeParsedRequest;
 	try {
-		parsed = piNative.parseRequest(body, req.headers);
+		parsed = piNative.parseRequest(begun.body, req.headers);
 	} catch (error) {
 		if (controller.signal.aborted) return aborted();
 		const message = error instanceof Error ? error.message : String(error);
@@ -670,106 +743,27 @@ async function handlePiNative(
 	applyCallerTrust(streamOpts, req, bootOpts.client !== undefined);
 	streamOpts.sessionId = sessionId;
 
-	logger.info("auth-gateway request", {
-		requestId,
-		format: "pi-native",
-		model: parsed.modelId,
-		resolvedProvider: model.provider,
-		resolvedModel: model.id,
+	return runGatewayTurn({
+		bootOpts,
+		model,
+		client,
+		context: parsed.context,
+		streamOpts,
 		stream: parsed.stream,
+		modelId: parsed.modelId,
+		apiKey,
+		lease,
+		controller,
+		requestId,
+		startedAt,
 		peer,
-		...gatewayRequestLogFields(bootOpts, apiKey),
+		wire: {
+			label: "pi-native",
+			errorResponse: noStoreErrorResponse,
+			encodeResponse: message => ({ message }),
+			encodeStream: (events, control) => piNative.encodeStream(events, parsed.modelId, parsed.options, control),
+		},
 	});
-
-	if (!parsed.stream) {
-		try {
-			if (controller.signal.aborted) return aborted();
-			const message = await completeSimple(model, parsed.context, streamOpts);
-			recordGatewayUsage(bootOpts.storage, model, client, message.usage, message.timestamp || undefined);
-			if (message.stopReason === "aborted" || message.stopReason === "error") {
-				const errorMessage =
-					message.errorMessage ??
-					(message.stopReason === "aborted" ? "Request was aborted" : "Upstream request failed");
-				logger.warn("auth-gateway non-streaming failed", {
-					format: "pi-native",
-					reason: message.stopReason,
-					error: errorMessage,
-					peer,
-				});
-				if (message.stopReason === "aborted") {
-					return noStoreErrorResponse(499, "request_aborted", errorMessage);
-				}
-				const classified = classifyGatewayError(message.errorClassificationMessage ?? errorMessage);
-				return noStoreErrorResponse(classified.status, classified.type, errorMessage);
-			}
-			return json(
-				200,
-				{ message },
-				gatewayResponseHeaders(model, { requestId, costUsd: message.usage.cost.total, startedAt }),
-			);
-		} catch (error) {
-			if (controller.signal.aborted) return aborted();
-			const classified = classifyGatewayError(error);
-			logger.warn("auth-gateway non-streaming aborted", { format: "pi-native", error: classified.message, peer });
-			return noStoreErrorResponse(classified.status, classified.type, classified.message);
-		} finally {
-			// Every non-streaming outcome — answered, upstream error, thrown,
-			// client gone — is done with the provider state here.
-			lease.release();
-		}
-	}
-
-	// A streamed turn outlives this function, so the lease, and a scoped
-	// client's hold on its account restriction, travel with the event stream and
-	// are released when the turn settles. Until that handoff happens, the
-	// `finally` below owns them.
-	const clientHold = bootOpts.client?.retain();
-	const settle = (): void => {
-		lease.release();
-		clientHold?.();
-	};
-	let streamOwnsLease = false;
-	try {
-		let events: AssistantMessageEventStream;
-		try {
-			if (controller.signal.aborted) return aborted();
-			events = streamSimple(model, parsed.context, streamOpts);
-		} catch (error) {
-			const classified = classifyGatewayError(error);
-			logger.warn("auth-gateway streamSimple threw", { format: "pi-native", error: classified.message, peer });
-			return noStoreErrorResponse(classified.status, classified.type, classified.message);
-		}
-		if (controller.signal.aborted) return aborted();
-		void events
-			.result()
-			.then(message =>
-				recordGatewayUsage(bootOpts.storage, model, client, message.usage, message.timestamp || undefined),
-			)
-			.catch(() => {})
-			.finally(settle);
-		streamOwnsLease = true;
-
-		const sseStream = piNative.encodeStream(events, parsed.modelId, parsed.options, {
-			signal: controller.signal,
-			onCancel: reason => {
-				if (!controller.signal.aborted) {
-					controller.abort(reason instanceof Error ? reason : new Error("client closed request"));
-				}
-			},
-		});
-		return new Response(sseStream, {
-			status: 200,
-			headers: {
-				...gatewayResponseHeaders(model, { requestId }),
-				"Content-Type": "text/event-stream; charset=utf-8",
-				"Cache-Control": "no-cache",
-				Connection: "keep-alive",
-				"X-Accel-Buffering": "no",
-			},
-		});
-	} finally {
-		if (!streamOwnsLease) settle();
-	}
 }
 
 /**
@@ -883,6 +877,7 @@ const LOGGABLE_PATHS: Record<string, true> = {
 	"/v1/audio/transcriptions": true,
 	"/v1/embeddings": true,
 	"/v1/rerank": true,
+	"/v1/spotlight": true,
 	"/v1/videos": true,
 	"/v1/models": true,
 	"/v1/pi/models": true,
@@ -1005,6 +1000,12 @@ export function createAuthGatewayRouter(hostOpts: AuthGatewayRouteOptions): Auth
 			// Rerank, OpenRouter wire.
 			if (req.method === "POST" && pathname === "/v1/rerank") {
 				return await handleRerank(opts, req, peer);
+			}
+
+			// Stencil Spotlight ranking: no catalog model, forwarded to Stencil Cloud
+			// under the gateway's stencil.so credential.
+			if (req.method === "POST" && pathname === "/v1/spotlight") {
+				return await handleSpotlight(opts, req, peer);
 			}
 
 			// Video generation, OpenRouter's asynchronous wire: submit, then poll

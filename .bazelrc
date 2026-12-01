@@ -1,5 +1,5 @@
 # Bazel build configuration for the omp-natives NAPI addon pipeline.
-# Cross targets, ISA variants, and release codegen are encoded in the
+# Cross targets, the x64 ISA floor, and release codegen are encoded in the
 # //:natives-* addon targets (bazel/defs.bzl transition), so a bare
 # `bazel build //:natives-<target>` is always release-grade.
 

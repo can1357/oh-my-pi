@@ -201,7 +201,7 @@ describe("AgentSession unexpected stop guard", () => {
 		expect(assistantText(session)).toContain("finished");
 		expect(reminderCount(session)).toBe(thoughts.length);
 		// The signed reasoning stays in context so the continuation replays it.
-		expect(session.agent.state.messages.find(message => message.role === "assistant")?.content).toEqual([
+		expect(session.agent.state.messages.find(message => message.role === "assistant")?.content).toMatchObject([
 			{ type: "thinking", thinking: thoughts[0], thinkingSignature: "reasoning_content" },
 		]);
 	});

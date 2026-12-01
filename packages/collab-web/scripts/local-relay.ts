@@ -106,11 +106,7 @@ export function startLocalRelay(port = 0): LocalRelay {
 					// Rejected second host: the live room is not ours to tear down.
 					if (room.host !== ws) return;
 					rooms.delete(roomId);
-					const closure = JSON.stringify({ t: "room-closed" });
-					for (const guest of room.guests.values()) {
-						guest.send(closure);
-						guest.close(4001, "room closed");
-					}
+					closeGuests(room);
 					room.guests.clear();
 					return;
 				}
@@ -125,11 +121,7 @@ export function startLocalRelay(port = 0): LocalRelay {
 		url: `ws://localhost:${server.port}`,
 		stop(): void {
 			for (const room of rooms.values()) {
-				const closure = JSON.stringify({ t: "room-closed" });
-				for (const guest of room.guests.values()) {
-					guest.send(closure);
-					guest.close(4001, "room closed");
-				}
+				closeGuests(room);
 				room.host.close(1001, "relay shutting down");
 			}
 			rooms.clear();
@@ -137,7 +129,17 @@ export function startLocalRelay(port = 0): LocalRelay {
 		},
 	};
 }
-function parsePort(argv: readonly string[]): number {
+/** Tells every guest of `room` it closed, then closes their sockets. */
+function closeGuests(room: Room): void {
+	const closure = JSON.stringify({ t: "room-closed" });
+	for (const guest of room.guests.values()) {
+		guest.send(closure);
+		guest.close(4001, "room closed");
+	}
+}
+
+/** The `--port N` / `--port=N` flag (default 7466); exits with `<script>: invalid --port` when out of range. */
+export function parsePortFlag(argv: readonly string[], script: string, minPort: number): number {
 	let raw: string | undefined;
 	for (let i = 0; i < argv.length; i++) {
 		const arg = argv[i]!;
@@ -146,15 +148,15 @@ function parsePort(argv: readonly string[]): number {
 	}
 	if (raw === undefined) return DEFAULT_PORT;
 	const port = Number(raw);
-	if (!Number.isInteger(port) || port < 0 || port > 65_535) {
-		console.error(`local-relay: invalid --port ${raw}`);
+	if (!Number.isInteger(port) || port < minPort || port > 65_535) {
+		console.error(`${script}: invalid --port ${raw}`);
 		process.exit(1);
 	}
 	return port;
 }
 
 if (import.meta.main) {
-	const relay = startLocalRelay(parsePort(Bun.argv.slice(2)));
+	const relay = startLocalRelay(parsePortFlag(Bun.argv.slice(2), "local-relay", 0));
 	let stopping = false;
 	const shutdown = (): void => {
 		if (stopping) return;

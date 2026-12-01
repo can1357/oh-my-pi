@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as crypto from "node:crypto";
+import * as path from "node:path";
 import {
 	clearProgramResume,
 	disposeProgramResume,
@@ -175,4 +176,34 @@ describe("OSC 7577 program resume reporting", () => {
 		expect(process.env[OSC_7577_TOKEN_ENV]).toBeUndefined();
 		expect(writes).toHaveLength(0);
 	});
+
+	// `process.env` edits never reach libc's environ in Bun, so the token has to
+	// start in a real process environment for this to exercise the leak.
+	it.skipIf(process.platform === "win32")(
+		"keeps the captured token out of native shell commands",
+		async () => {
+			const tokenModule = Bun.resolveSync("@oh-my-pi/pi-coding-agent/utils/program-resume-token", import.meta.dir);
+			const script = `
+				import { captureProgramResumeToken } from ${JSON.stringify(tokenModule)};
+				import { executeShell } from "@oh-my-pi/pi-natives";
+				const captured = captureProgramResumeToken();
+				let shellOut = "";
+				const shell = await executeShell({ command: "printenv OSC7577_TOKEN" }, (err, chunk) => {
+					if (!err) shellOut += chunk;
+				});
+				console.log(JSON.stringify({ captured, exitCode: shell.exitCode, out: shellOut }));
+				process.exit(0);
+			`;
+			const child = Bun.spawn([process.execPath, "-e", script], {
+				cwd: path.join(import.meta.dir, ".."),
+				env: { ...Bun.env, [OSC_7577_TOKEN_ENV]: SPEC_TOKEN },
+				stdout: "pipe",
+				stderr: "inherit",
+			});
+			const stdout = await new Response(child.stdout).text();
+			expect(await child.exited).toBe(0);
+			expect(JSON.parse(stdout.trim().split("\n").at(-1)!)).toEqual({ captured: SPEC_TOKEN, exitCode: 1, out: "" });
+		},
+		30_000,
+	);
 });

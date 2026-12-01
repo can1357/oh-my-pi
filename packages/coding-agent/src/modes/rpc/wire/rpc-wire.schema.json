@@ -1427,6 +1427,9 @@
 				},
 				"useless": {
 					"type": "boolean"
+				},
+				"noop": {
+					"type": "boolean"
 				}
 			},
 			"required": [
@@ -2918,6 +2921,10 @@
 				"errexit": {
 					"type": "boolean",
 					"description": "The command ended with `set -e` on; the next command starts with it off."
+				},
+				"exited": {
+					"type": "boolean",
+					"description": "The command ended through `exit` or `set -e`: the termination path, not a claim about what was left; a trailing `exit` sets it too."
 				},
 				"images": {
 					"type": "array",
@@ -6087,6 +6094,9 @@
 					"type": "boolean"
 				},
 				"useless": {
+					"type": "boolean"
+				},
+				"noop": {
 					"type": "boolean"
 				},
 				"providerMetadata": {

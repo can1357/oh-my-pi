@@ -1,98 +1,37 @@
-import { describe, expect, it } from "bun:test";
+import { expect, it } from "bun:test";
 import "@oh-my-pi/pi-coding-agent/tools/yield";
 import { subprocessToolRegistry } from "@oh-my-pi/pi-coding-agent/task/subprocess-tool-registry";
 
-describe("yield subprocess extraction", () => {
-	const handler = subprocessToolRegistry.getHandler("yield");
+const handler = subprocessToolRegistry.getHandler("yield");
 
-	it("extracts valid yield payloads", () => {
-		expect(handler?.extractData).toBeDefined();
-		const data = handler?.extractData?.({
-			toolName: "yield",
-			toolCallId: "call-1",
-			result: {
-				content: [{ type: "text", text: "Result submitted." }],
-				details: {
-					status: "success",
-					data: { ok: true },
-					type: ["notes"],
-				},
-			},
-			isError: false,
-		});
-		expect(data).toEqual({
-			status: "success",
-			data: { ok: true },
-			error: undefined,
-			type: ["notes"],
-		});
-	});
+function yieldEvent(details: Record<string, unknown>, isError = false) {
+	return {
+		toolName: "yield",
+		toolCallId: "call",
+		result: { content: [{ type: "text" as const, text: "Result submitted." }], details },
+		isError,
+	};
+}
 
-	it("ignores malformed yield details without status", () => {
-		const data = handler?.extractData?.({
-			toolName: "yield",
-			toolCallId: "call-2",
-			result: {
-				content: [{ type: "text", text: "Tool execution was aborted." }],
-				details: {},
-			},
-			isError: true,
-		});
-		expect(data).toBeUndefined();
+it("extracts valid yield payloads and ignores details without status", () => {
+	expect(handler?.extractData?.(yieldEvent({ status: "success", data: { ok: true }, type: ["notes"] }))).toEqual({
+		status: "success",
+		data: { ok: true },
+		error: undefined,
+		type: ["notes"],
 	});
+	expect(handler?.extractData?.(yieldEvent({}, true))).toBeUndefined();
+});
 
-	it("classifies terminal and incremental yield completions", () => {
-		expect(handler?.shouldTerminate).toBeDefined();
-		expect(
-			handler?.shouldTerminate?.({
-				toolName: "yield",
-				toolCallId: "call-terminal-untyped",
-				result: {
-					content: [{ type: "text", text: "Result submitted." }],
-					details: { status: "success", data: { ok: true } },
-				},
-				isError: false,
-			}),
-		).toBe(true);
-		expect(
-			handler?.shouldTerminate?.({
-				toolName: "yield",
-				toolCallId: "call-terminal-string",
-				result: {
-					content: [{ type: "text", text: "Result submitted." }],
-					details: { status: "success", type: "summary" },
-				},
-				isError: false,
-			}),
-		).toBe(true);
-		expect(
-			handler?.shouldTerminate?.({
-				toolName: "yield",
-				toolCallId: "call-incremental",
-				result: {
-					content: [{ type: "text", text: "Result submitted." }],
-					details: { status: "success", data: { ok: true }, type: ["notes"] },
-				},
-				isError: false,
-			}),
-		).toBe(false);
-		expect(
-			handler?.shouldTerminate?.({
-				toolName: "yield",
-				toolCallId: "call-workpool-complete",
-				result: {
-					content: [{ type: "text", text: "All workpool items are complete." }],
-					details: { status: "success", data: { ok: true }, type: ["review#2"], complete: true },
-				},
-				isError: false,
-			}),
-		).toBe(true);
-		expect(
-			handler?.shouldTerminate?.({
-				toolName: "yield",
-				toolCallId: "call-tool-error",
-				isError: true,
-			}),
-		).toBe(false);
-	});
+it.each([
+	["untyped", { data: { ok: true } }, true],
+	["string-typed", { type: "summary" }, true],
+	["incremental (array type)", { data: { ok: true }, type: ["notes"] }, false],
+	["workpool-complete", { data: { ok: true }, type: ["review#2"], complete: true }, true],
+])("classifies a %s success completion as terminal=%p", (_label, details, terminal) => {
+	expect(handler?.shouldTerminate?.(yieldEvent({ status: "success", ...details }))).toBe(terminal);
+});
+
+it("does not terminate on a tool error without a result", () => {
+	expect(handler?.shouldTerminate?.({ toolName: "yield", toolCallId: "call", isError: true })).toBe(false);
 });

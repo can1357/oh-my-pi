@@ -114,25 +114,7 @@ function acceptSanitizedValue(frame: SanitizerFrame, clean: unknown): void {
  * — use it for element text, not attribute values.
  */
 export function escapeXmlText(input: string): string {
-	let firstEscapable = -1;
-	for (let index = 0; index < input.length; index++) {
-		const char = input.charCodeAt(index);
-		if (char === 38 || char === 60 || char === 62) {
-			firstEscapable = index;
-			break;
-		}
-	}
-	if (firstEscapable === -1) return input;
-
-	let output = input.slice(0, firstEscapable);
-	for (let index = firstEscapable; index < input.length; index++) {
-		const char = input[index];
-		if (char === "&") output += "&amp;";
-		else if (char === "<") output += "&lt;";
-		else if (char === ">") output += "&gt;";
-		else output += char;
-	}
-	return output;
+	return escapeXml(input, false);
 }
 
 /**
@@ -143,10 +125,15 @@ export function escapeXmlText(input: string): string {
  * values; {@link escapeXmlText} is for element bodies and leaves `"` intact.
  */
 export function escapeXmlAttribute(input: string): string {
+	return escapeXml(input, true);
+}
+
+/** Escape `&`, `<`, `>` (and `"` when `quotes`), returning `input` itself when nothing needs escaping. */
+function escapeXml(input: string, quotes: boolean): string {
 	let firstEscapable = -1;
 	for (let index = 0; index < input.length; index++) {
 		const char = input.charCodeAt(index);
-		if (char === 38 || char === 60 || char === 62 || char === 34) {
+		if (char === 38 || char === 60 || char === 62 || (quotes && char === 34)) {
 			firstEscapable = index;
 			break;
 		}
@@ -159,7 +146,7 @@ export function escapeXmlAttribute(input: string): string {
 		if (char === "&") output += "&amp;";
 		else if (char === "<") output += "&lt;";
 		else if (char === ">") output += "&gt;";
-		else if (char === '"') output += "&quot;";
+		else if (quotes && char === '"') output += "&quot;";
 		else output += char;
 	}
 	return output;

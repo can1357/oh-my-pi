@@ -20,7 +20,7 @@ import {
 } from "@oh-my-pi/pi-natives";
 import { DEFAULT_TAB_WIDTH } from "@oh-my-pi/pi-utils";
 import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";
-import { escapeLength, SgrState, stripEscapes, tokens } from "./ansi";
+import { escapeLength, forEachEscape, SgrState, stripEscapes, tokens } from "./ansi";
 
 /** Cells one tab occupies. */
 export const TAB_WIDTH = DEFAULT_TAB_WIDTH;
@@ -129,17 +129,11 @@ function measureWidth(text: string): number {
 		// OSC 66 spans back by their metadata.
 		measured = "";
 		let start = 0;
-		for (let i = text.indexOf("\x1b"); i !== -1; i = text.indexOf("\x1b", i)) {
-			const length = escapeLength(text, i);
-			if (length === 0) {
-				i++;
-				continue;
-			}
-			if (i > start) measured += text.slice(start, i);
-			if (text.startsWith(OSC66, i)) sized += sizedWidth(text.slice(i, i + length));
-			i += length;
-			start = i;
-		}
+		forEachEscape(text, (at, length) => {
+			if (at > start) measured += text.slice(start, at);
+			if (text.startsWith(OSC66, at)) sized += sizedWidth(text.slice(at, at + length));
+			start = at + length;
+		});
 		if (start < text.length) measured += text.slice(start);
 	}
 	let width = Bun.stringWidth(measured, { countAnsiEscapeCodes: false, ambiguousIsNarrow: true }) + sized;

@@ -62,6 +62,19 @@ export interface PixelSize {
 }
 
 /**
+ * An attachment whose chip is in the draft before its image is ready (`Composer.beginAttachment`):
+ * the chip's card shows how far along it is until it lands or fails.
+ */
+export interface AttachmentLoad {
+	/** How far along the image is: 0–1, `undefined` while unknown. */
+	progress(fraction: number | undefined): void;
+	/** The image is ready: the chip stands for `image` (`size` pixels, its file `link`) from now on. */
+	land(image: DraftImage, size: PixelSize | undefined, link: string | undefined): void;
+	/** There is no image after all: the chip leaves the draft. */
+	fail(): void;
+}
+
+/**
  * The draft image and pixel size of a picture the terminal handed back (Tern's annotator, a
  * `change` event's value), when `value` is one: a PNG or JPEG with base64 bytes, whole positive
  * width and height.
@@ -81,6 +94,8 @@ export function pictureDraftImage(
 
 /** An image or video marker's head up to its pixel size (`[Image #1, `), then the size, before `]` or `,`. */
 const MARKER_SIZE = /^(\[(?:Image|Video) #\d+, )(\d+)x(\d+)(?=[\],])/;
+/** An image or video marker stating no pixel size (`[Image #1]`), its head before the `]`. */
+const BARE_MARKER = /^(\[(?:Image|Video) #\d+)\]/;
 
 /** The pixel size an image or video chip's marker states (`[Image #1, 800x600]`), when it states one. */
 export function markerPixelSize(marker: string | undefined): PixelSize | undefined {
@@ -88,9 +103,10 @@ export function markerPixelSize(marker: string | undefined): PixelSize | undefin
 	return size ? { w: Number(size[2]), h: Number(size[3]) } : undefined;
 }
 
-/** `marker` stating pixel size `size` instead of the one it states (unchanged when it states none). */
+/** `marker` stating pixel size `size`: in place of the one it states, else after its number. */
 export function withMarkerPixelSize(marker: string, size: PixelSize): string {
-	return marker.replace(MARKER_SIZE, (_, head: string) => `${head}${size.w}x${size.h}`);
+	if (MARKER_SIZE.test(marker)) return marker.replace(MARKER_SIZE, (_, head: string) => `${head}${size.w}x${size.h}`);
+	return marker.replace(BARE_MARKER, (_, head: string) => `${head}, ${size.w}x${size.h}]`);
 }
 
 /** Lines over which a paste collapses into a text chip. */

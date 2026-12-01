@@ -1,6 +1,6 @@
 import type { Message, ToolCall } from "../types";
 import { parseToolCallArguments } from "../utils/tool-call-arguments";
-import { asRecord, normalizeKimiFunctionName, partialSuffixOverlapAny } from "./coercion";
+import { asRecord, emitTextHolding, normalizeKimiFunctionName, partialSuffixOverlapAny } from "./coercion";
 import dialectPrompt from "./kimi.md" with { type: "text" };
 import {
 	assistantTranscriptParts,
@@ -10,6 +10,7 @@ import {
 	stringifyJson,
 } from "./rendering";
 import { TerminatorWait } from "./terminator-wait";
+import { ThinkingBlock } from "./thinking-block";
 import type {
 	DialectDefinition,
 	DialectRenderOptions,
@@ -45,7 +46,7 @@ export class KimiInbandScanner implements InbandScanner {
 	#id = "";
 	#name = "";
 	#rawBlock = "";
-	#thinking = "";
+	readonly #thinking = new ThinkingBlock();
 	readonly #closeWait = new TerminatorWait();
 	readonly #parseThinking: boolean;
 
@@ -92,7 +93,10 @@ export class KimiInbandScanner implements InbandScanner {
 
 			if (!this.#consumeArgs(final, events)) break;
 		}
-		if (final && this.#state === "thinking") this.#endThinking(events);
+		if (final && this.#state === "thinking") {
+			this.#thinking.end(events);
+			this.#state = "outside";
+		}
 		return events;
 	}
 
@@ -103,10 +107,7 @@ export class KimiInbandScanner implements InbandScanner {
 		if (thinkStart !== -1 && (start === -1 || thinkStart < start)) start = thinkStart;
 		if (start === -1) {
 			const tags = this.#parseThinking ? TOKENS_THINK : TOKENS;
-			const hold = final ? 0 : partialSuffixOverlapAny(this.#buffer, tags);
-			const emitEnd = this.#buffer.length - hold;
-			if (emitEnd > 0) events.push({ type: "text", text: this.#buffer.slice(0, emitEnd) });
-			this.#buffer = this.#buffer.slice(emitEnd);
+			this.#buffer = emitTextHolding(this.#buffer, tags, final, events);
 			return false;
 		}
 
@@ -114,8 +115,7 @@ export class KimiInbandScanner implements InbandScanner {
 		this.#buffer = this.#buffer.slice(start);
 		if (this.#parseThinking && this.#buffer.startsWith(THINK_OPEN)) {
 			this.#buffer = this.#buffer.slice(THINK_OPEN.length);
-			this.#thinking = "";
-			events.push({ type: "thinkingStart" });
+			this.#thinking.start(events);
 			this.#state = "thinking";
 			return true;
 		}
@@ -128,34 +128,10 @@ export class KimiInbandScanner implements InbandScanner {
 	}
 
 	#consumeThinking(final: boolean, events: InbandScanEvent[]): boolean {
-		const close = this.#buffer.indexOf(THINK_CLOSE);
-		if (close === -1) {
-			const hold = final ? 0 : partialSuffixOverlapAny(this.#buffer, [THINK_CLOSE]);
-			this.#emitThinking(this.#buffer.slice(0, this.#buffer.length - hold), events);
-			this.#buffer = this.#buffer.slice(this.#buffer.length - hold);
-			if (final) {
-				this.#endThinking(events);
-				this.#state = "outside";
-			}
-			return false;
-		}
-		this.#emitThinking(this.#buffer.slice(0, close), events);
-		this.#buffer = this.#buffer.slice(close + THINK_CLOSE.length);
-		this.#endThinking(events);
+		this.#buffer = this.#thinking.consumeUntil(this.#buffer, THINK_CLOSE, final, events);
+		if (this.#thinking.open) return false;
 		this.#state = "outside";
 		return true;
-	}
-
-	#emitThinking(delta: string, events: InbandScanEvent[]): void {
-		if (delta.length === 0) return;
-		this.#thinking += delta;
-		events.push({ type: "thinkingDelta", delta });
-	}
-
-	#endThinking(events: InbandScanEvent[]): void {
-		events.push({ type: "thinkingEnd", thinking: this.#thinking });
-		this.#thinking = "";
-		this.#state = "outside";
 	}
 
 	#consumeSection(final: boolean): boolean {

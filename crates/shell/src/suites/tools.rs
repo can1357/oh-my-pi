@@ -27,6 +27,7 @@ fn session() -> Session {
 		fs: Box::new(crate::sys::StdFs::default()),
 		vfs: None,
 		runtime: tokio::runtime::Handle::current(),
+		extras: None,
 		output_decoding: None,
 	})
 	.unwrap()
@@ -172,6 +173,27 @@ async fn kill_after_ends_a_command_that_ignores_the_signal() {
 	assert!(r.elapsed < Duration::from_secs(2), "took {:?}", r.elapsed);
 	let pid = pid_in(&file).await;
 	assert!(gone(pid, Duration::from_millis(500)).await, "sleep {pid} survived -k");
+}
+
+/// After the signal, `timeout` waits for a command whose handler takes its
+/// time, as GNU's does: no `KILL` without `-k`, in the foreground or not.
+#[tokio::test(flavor = "multi_thread")]
+async fn timeout_waits_for_the_signal_handler() {
+	let mut s = session();
+	let dir = tempfile::tempdir().unwrap();
+	for (i, suffix) in ["", " & wait"].into_iter().enumerate() {
+		let file = dir.path().join(format!("done{i}"));
+		let command = format!(
+			"timeout 0.2 /bin/sh -c 'trap \"sleep 1.5; echo done > {}; exit 0\" TERM; sleep 30 & \
+			 wait'{suffix}",
+			file.display()
+		);
+		let r = run(&mut s, &command).await;
+		let status = if suffix.is_empty() { 124 } else { 0 };
+		assert_eq!(r.status, status, "{command}: {}", r.stderr);
+		assert!(r.elapsed >= Duration::from_millis(1600), "{command}: took {:?}", r.elapsed);
+		assert_eq!(std::fs::read_to_string(&file).unwrap_or_default(), "done\n", "{command}");
+	}
 }
 
 /// What the command leaves running dies when it ends, unlike under GNU's

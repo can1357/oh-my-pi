@@ -84,9 +84,14 @@ export interface MentalModelSeed {
  * seeds are skipped in `global` mode (where there is no project axis) and
  * `projectTagged` seeds inherit the scope's `retainTags`. In shared tagged
  * banks, project seeds use project-suffixed ids and accept matching legacy
- * bare ids as already present.
+ * bare ids as already present. `maxTokens` (`hindsight.mentalModelMaxTokens`)
+ * replaces every seed's built-in completion budget when set.
  */
-export function resolveSeedsForScope(scope: BankScope, scoping: HindsightScoping): MentalModelSeed[] {
+export function resolveSeedsForScope(
+	scope: BankScope,
+	scoping: HindsightScoping,
+	maxTokens?: number,
+): MentalModelSeed[] {
 	const out: MentalModelSeed[] = [];
 	for (const seed of BUILTIN_SEEDS) {
 		if (!seed.scopes.includes(scoping)) continue;
@@ -97,7 +102,7 @@ export function resolveSeedsForScope(scope: BankScope, scoping: HindsightScoping
 			name: seed.name,
 			sourceQuery: seed.source_query,
 			tags,
-			maxTokens: seed.max_tokens,
+			maxTokens: maxTokens ?? seed.max_tokens,
 			trigger: seed.trigger,
 			legacyIds: id === seed.id ? undefined : [seed.id],
 		});

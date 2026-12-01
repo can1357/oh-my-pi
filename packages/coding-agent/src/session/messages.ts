@@ -341,6 +341,21 @@ function normalizeProviderReplayValue(value: unknown): unknown {
 	return value;
 }
 
+/** Provider-replay form of a bash or python execution's output meta. */
+function normalizeExecutionMetaForProviderReplay(
+	meta: BashExecutionMessage["meta"] | PythonExecutionMessage["meta"],
+): unknown {
+	if (!meta) return undefined;
+	return {
+		truncation: normalizeProviderReplayValue(meta.truncation),
+		artifactError: meta.artifactError,
+		limits: normalizeProviderReplayValue(meta.limits),
+		diagnostics: meta.diagnostics
+			? normalizeProviderReplayValue({ summary: meta.diagnostics.summary, messages: meta.diagnostics.messages })
+			: undefined,
+	};
+}
+
 function normalizeSessionMessageForProviderReplay(message: AgentMessage): unknown {
 	switch (message.role) {
 		case "user":
@@ -401,19 +416,7 @@ function normalizeSessionMessageForProviderReplay(message: AgentMessage): unknow
 				exitCode: message.exitCode,
 				cancelled: message.cancelled,
 				images: message.images ? normalizeProviderReplayValue(message.images) : undefined,
-				meta: message.meta
-					? {
-							truncation: normalizeProviderReplayValue(message.meta.truncation),
-							artifactError: message.meta.artifactError,
-							limits: normalizeProviderReplayValue(message.meta.limits),
-							diagnostics: message.meta.diagnostics
-								? normalizeProviderReplayValue({
-										summary: message.meta.diagnostics.summary,
-										messages: message.meta.diagnostics.messages,
-									})
-								: undefined,
-						}
-					: undefined,
+				meta: normalizeExecutionMetaForProviderReplay(message.meta),
 				excludeFromContext: message.excludeFromContext,
 			};
 		case "pythonExecution":
@@ -423,19 +426,7 @@ function normalizeSessionMessageForProviderReplay(message: AgentMessage): unknow
 				output: message.output,
 				exitCode: message.exitCode,
 				cancelled: message.cancelled,
-				meta: message.meta
-					? {
-							truncation: normalizeProviderReplayValue(message.meta.truncation),
-							artifactError: message.meta.artifactError,
-							limits: normalizeProviderReplayValue(message.meta.limits),
-							diagnostics: message.meta.diagnostics
-								? normalizeProviderReplayValue({
-										summary: message.meta.diagnostics.summary,
-										messages: message.meta.diagnostics.messages,
-									})
-								: undefined,
-						}
-					: undefined,
+				meta: normalizeExecutionMetaForProviderReplay(message.meta),
 				excludeFromContext: message.excludeFromContext,
 			};
 		case "custom":
@@ -470,6 +461,9 @@ function normalizeSessionMessageForProviderReplay(message: AgentMessage): unknow
 
 /** Custom message type for hidden interrupted-thinking continuity context. */
 export const INTERRUPTED_THINKING_MESSAGE_TYPE = "interrupted-thinking";
+
+/** Custom message type naming the subagents a restored turn must not spawn again (`omp --restore`). */
+export const RESTORED_SUBAGENTS_MESSAGE_TYPE = "restored-subagents";
 
 /** Custom message type for the transient checkpoint-active reminder. */
 export const CHECKPOINT_ACTIVE_REMINDER_TYPE = "checkpoint-active-reminder";
@@ -1140,6 +1134,16 @@ const convertArrayCache = new WeakMap<AgentMessage[], ConvertArrayMemo>();
 /** Drop the outer-array shortcut when an owner replaces a live history in place. */
 export function invalidateConvertToLlmArrayCache(messages: AgentMessage[]): void {
 	convertArrayCache.delete(messages);
+}
+
+/**
+ * Swap a running loop's live history for `replacement` in place. The loop reads
+ * this array (not `Agent.state.messages`) before its next model call, so a
+ * mid-run rewrite of the agent state alone would still send the old history.
+ */
+export function replaceLiveMessages(live: AgentMessage[], replacement: AgentMessage[]): void {
+	live.splice(0, live.length, ...replacement);
+	invalidateConvertToLlmArrayCache(live);
 }
 
 registerMessageCacheInvalidator(message => {

@@ -5,7 +5,8 @@ import { inputLine } from "@oh-my-pi/pi-tui/term/painters/prefs";
 import { truncate } from "@oh-my-pi/pi-tui/text/width";
 import type { TspCardProps, TspInputProps, TspItemProps, TspListProps } from "@oh-my-pi/pi-wire";
 import { keyLabel } from "../../keys/hints";
-import { bindingGlyph, boxRows, findNode, plainText, propsOf, selectNavGlyphs } from "./common";
+import { bindingGlyph, boxRows, plainText, propsOf, selectNavGlyphs } from "./common";
+import { findNode } from "../../node-tree";
 
 defineRolePainter("card", "omp.dialog.move", (node, cx): Block => {
 	const theme = cx.theme;
