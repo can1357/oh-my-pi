@@ -81,6 +81,44 @@ it("collapses the literal members of a mixed union into one enum branch", () => 
 	expect(irToJsonSchema(parseDef("number | 'a'"))).toEqual({ anyOf: [{ type: "number" }, { const: "a" }] });
 });
 
+it("keeps a const branch for each described literal of a mixed union", () => {
+	const ir: IR = {
+		k: "union",
+		members: [
+			{ k: "lit", v: "a", desc: "first option" },
+			{ k: "lit", v: "b", desc: "second option" },
+			{ k: "number" },
+		],
+	};
+	expect(irToJsonSchema(ir)).toEqual({
+		anyOf: [
+			{ const: "a", description: "first option" },
+			{ const: "b", description: "second option" },
+			{ type: "number" },
+		],
+	});
+});
+
+it("collapses only the undescribed literals of a mixed union", () => {
+	const ir: IR = {
+		k: "union",
+		members: [
+			{ k: "lit", v: "a" },
+			{ k: "lit", v: "b", desc: "second option" },
+			{ k: "lit", v: "c" },
+			{ k: "lit", v: "d", desc: "derived", descAuto: true },
+			{ k: "number" },
+		],
+	};
+	expect(irToJsonSchema(ir)).toEqual({
+		anyOf: [
+			{ enum: ["a", "c", "d"], type: "string" },
+			{ const: "b", description: "second option" },
+			{ type: "number" },
+		],
+	});
+});
+
 it("falls back through sub nodes and merges the embedded description", () => {
 	const schema: EmbeddableSchema = {
 		[IR_BRAND]: true,

@@ -235,12 +235,14 @@ function emitUnion(members: IR[], ctx: EmitCtx): JsonSchema {
 	if (defined.length === 1) return emit(defined[0], ctx);
 	const literals = defined.filter(member => member.k === "lit" && isJsonValue(member.v));
 	if (literals.length === defined.length) return emitEnum(literals);
-	if (literals.length < 2) return { anyOf: defined.map(member => emit(member, ctx)) };
-	// One `enum` branch, where the first literal stood, instead of a `const` branch per literal.
+	// Literals with an authored description keep their own `const` branch so the description survives.
+	const collapsible = literals.filter(member => member.desc === undefined || member.descAuto === true);
+	if (collapsible.length < 2) return { anyOf: defined.map(member => emit(member, ctx)) };
+	// One `enum` branch, where the first collapsible literal stood, instead of a `const` branch per literal.
 	const anyOf: JsonSchema[] = [];
 	for (const member of defined) {
-		if (member === literals[0]) anyOf.push(emitEnum(literals));
-		else if (!literals.includes(member)) anyOf.push(emit(member, ctx));
+		if (member === collapsible[0]) anyOf.push(emitEnum(collapsible));
+		else if (!collapsible.includes(member)) anyOf.push(emit(member, ctx));
 	}
 	return { anyOf };
 }
