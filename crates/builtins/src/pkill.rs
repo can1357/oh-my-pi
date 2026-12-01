@@ -75,11 +75,10 @@ mod tests {
 	}
 
 	/// `pkill -CONT -f .` with one zombie (a finished child not yet reaped, so
-	/// its `/proc/<pid>/cmdline` is empty and `.` does not match it) and two
-	/// live `sleep` children, in a machine with far fewer than 33 matching
-	/// processes. `.` selects every process this shell may signal except the
-	/// zombie, so the call must be refused (exit 2) however the guard counts
-	/// the zombie.
+	/// its `/proc/<pid>/cmdline` is empty) and two live `sleep` children, in a
+	/// machine with far fewer than 33 matching processes. `.` selects every
+	/// live process with a command line that this shell may signal, so the call
+	/// must be refused (exit 2) however `-f` and the guard treat the zombie.
 	#[cfg(target_os = "linux")]
 	#[tokio::test]
 	async fn refuses_dot_pattern_with_one_zombie_in_view() {
@@ -168,8 +167,8 @@ mod tests {
 	/// returns while the child's exec is still under way; for a moment
 	/// `/proc/<pid>/cmdline` shows this process's own command line, then
 	/// nothing, until the kernel sets the child's, and until then `-f` cannot
-	/// match it as `sleep`. Fails the test, the child killed and reaped, when it
-	/// shows no such command line within 10 s.
+	/// match its command line `sleep <seconds>`. Fails the test, the child
+	/// killed and reaped, when it shows no such command line within 10 s.
 	#[cfg(target_os = "linux")]
 	fn with_its_command_line(mut child: std::process::Child, seconds: &str) -> std::process::Child {
 		let pid = child.id();
@@ -250,7 +249,7 @@ mod tests {
 	}
 
 	/// `/proc` as `pkill` sees it now: how many processes, which are zombies,
-	/// and how many have a command line (the ones `-f .` matches).
+	/// and how many have a command line.
 	#[cfg(target_os = "linux")]
 	fn census() -> String {
 		let (mut total, mut with_command_line, mut zombies) = (0, 0, Vec::new());
