@@ -859,6 +859,7 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 				continue;
 			}
 			const text = previews[0];
+			// The block already carried this memory past the relevance gate, so its update is reported as is.
 			current.push({ id: memory.id, text });
 			updated.push({ before: quoteMemoryText(memory.text), after: quoteMemoryText(text) });
 		}

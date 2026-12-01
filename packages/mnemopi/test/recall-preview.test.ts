@@ -114,6 +114,19 @@ describe("recall preview coverage gate", () => {
 		});
 	});
 
+	it("disables non-finite coverage gates and caps finite thresholds at full coverage", async () => {
+		const beam = makeBeam();
+		insertWorking(beam, "full", "Alpha and omega.");
+		insertWorking(beam, "partial", "Alpha only.");
+		const options = { queryEmbedding: null, contentPreviewWindows: 2, updateRecallCounts: false, useSynonyms: false };
+		for (const minWindowCoverage of [NaN, Infinity]) {
+			const results = await recall(beam, "alpha omega", 3, { ...options, minWindowCoverage });
+			expect(results.map(row => row.id).sort()).toEqual(["full", "partial"]);
+		}
+		const results = await recall(beam, "alpha omega", 3, { ...options, minWindowCoverage: 2 });
+		expect(results.map(row => row.id)).toEqual(["full"]);
+	});
+
 	it.each(["", "?!"])("does not gate a query without words (%j)", async query => {
 		const beam = makeBeam();
 		insertWorking(beam, "previous", "Previous project notes.");

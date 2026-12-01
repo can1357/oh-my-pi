@@ -95,6 +95,7 @@ export function loadMnemopiConfig(settings: Settings, agentDir: string): Mnemopi
 	const variantModel =
 		embeddingVariant === "multilingual" ? "intfloat/multilingual-e5-large" : "BAAI/bge-base-en-v1.5";
 	const embeddingModel = embeddingOverride?.trim() || variantModel;
+	const minWindowCoverage = cfgMnemopiMinWindowCoverage.get(settings);
 	return {
 		dbPath,
 		baseBank: scope.baseBank,
@@ -114,7 +115,7 @@ export function loadMnemopiConfig(settings: Settings, agentDir: string): Mnemopi
 		recallMaxQueryChars: Math.max(256, Math.floor(cfgMnemopiRecallMaxQueryChars.get(settings))),
 		injectionTokenLimit: Math.max(256, Math.floor(cfgMnemopiInjectionTokenLimit.get(settings))),
 		previewWindows: Math.max(1, Math.min(5, Math.floor(cfgMnemopiPreviewWindows.get(settings)))),
-		minWindowCoverage: Math.max(0, Math.min(1, cfgMnemopiMinWindowCoverage.get(settings))),
+		minWindowCoverage: Number.isFinite(minWindowCoverage) ? Math.max(0, Math.min(1, minWindowCoverage)) : 0,
 		debug: cfgMnemopiDebug.get(settings),
 		providerOptions: {
 			noEmbeddings: cfgMnemopiNoEmbeddings.get(settings),

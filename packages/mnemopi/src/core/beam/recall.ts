@@ -1217,12 +1217,17 @@ async function recallRanked(
 	});
 }
 
+function minPreviewCoverage(options: RecallOptions): number {
+	const minimum = options.minWindowCoverage ?? 0;
+	return Number.isFinite(minimum) && minimum > 0 ? Math.min(1, minimum) : 0;
+}
+
 function filterByWindowCoverage(
 	results: RecallResult[],
 	queryGroups: readonly (readonly string[])[],
 	options: RecallOptions,
 ): RecallResult[] {
-	const minimum = options.minWindowCoverage ?? 0;
+	const minimum = minPreviewCoverage(options);
 	if (queryGroups.length === 0 || !(minimum > 0 || (options.contentPreviewWindows ?? 1) > 1)) return results;
 	return results.filter(result => {
 		const coverage = matchedQueryGroups(result.content, queryGroups) / queryGroups.length;
@@ -1373,7 +1378,7 @@ async function linearRecallEnhanced(
 		true,
 	);
 	return withLoopPhase("mnemopi.recall", () => {
-		const previewEnabled = (options.contentPreviewWindows ?? 1) > 1 || (options.minWindowCoverage ?? 0) > 0;
+		const previewEnabled = (options.contentPreviewWindows ?? 1) > 1 || minPreviewCoverage(options) > 0;
 		const queryGroups = previewEnabled ? expandedTokenGroups(query, useSynonyms) : [];
 		if (options.includeFacts === true) {
 			const facts = factRecall(beam, query, factRecallLimit(topK));
@@ -1515,7 +1520,7 @@ function enhancedRecallCacheScope(
 		topK,
 	};
 	// Query-dependent excerpts and gates cannot reuse rankings for a merely similar query.
-	if ((options.contentPreviewWindows ?? 1) > 1 || (options.minWindowCoverage ?? 0) > 0) scope.previewQuery = query;
+	if ((options.contentPreviewWindows ?? 1) > 1 || minPreviewCoverage(options) > 0) scope.previewQuery = query;
 	const record = options as Record<string, unknown>;
 	for (const key of Object.keys(record).sort()) {
 		const value = record[key];
