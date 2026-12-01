@@ -26,6 +26,8 @@ import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { adjustHsv, formatNumber } from "@oh-my-pi/pi-utils";
 import type { StatusLineSeparatorStyle } from "../../../config/status-line-schema";
 import { sessionAccentHex } from "../../status/accent";
+import type { StatusContext } from "../../status/facts";
+import { compactionMark } from "../../status/format";
 import type { StatusTopLook } from "../../status/status-line";
 import { plainSeparator } from "./status-line";
 
@@ -75,9 +77,15 @@ function embeddedPercent(percent: number): string {
 	return `${percent > 0 && percent < 1 ? percent.toFixed(1) : Math.round(percent)}%`;
 }
 
+/** The gauge's window label: `1M`, `1M ×2` once compacted twice. */
+function windowLabelOf(context: StatusContext): string {
+	return formatNumber(context.window) + compactionMark(context);
+}
+
 /** Cells the embedded gauge needs for its labels (the window label alone while usage is unknown). */
-function embeddedWidth(percent: number | null, window: number): number {
-	return (percent === null ? 0 : embeddedPercent(percent).length + 2) + formatNumber(window).length + 2;
+function embeddedWidth(context: StatusContext): number {
+	const { percent } = context;
+	return (percent === null ? 0 : embeddedPercent(percent).length + 2) + windowLabelOf(context).length + 2;
 }
 
 /** The gauge rule of `width` cells between the groups. */
@@ -97,9 +105,9 @@ function gauge(look: StatusTopLook, width: number, embedded: boolean, cx: PaintC
 	let percentStart = -1;
 	let windowStart = -1;
 	let scale = width;
-	if (embedded && width >= embeddedWidth(percent, window)) {
+	if (embedded && width >= embeddedWidth(look.context)) {
 		percentLabel = percent === null ? "" : embeddedPercent(overflow ? percent : clamped);
-		windowLabel = formatNumber(window);
+		windowLabel = windowLabelOf(look.context);
 		if (overflow) {
 			percentStart = width - percentLabel.length;
 			windowStart = percentStart - 1 - windowLabel.length;
@@ -199,15 +207,14 @@ function paintTop(node: UiNode, cx: PaintContext): Block {
 
 	let segs = look.segs;
 	if (band) segs = segs.filter(seg => seg.key() !== "session_name");
-	const { percent, window } = look.context;
 	const embedded =
 		!chip &&
 		look.contextLine === "embedded" &&
-		window > 0 &&
+		look.context.window > 0 &&
 		segs.some(isContext) &&
 		segs.some(seg => !isContext(seg) && !BADGES.has(seg.key() ?? ""));
 	if (embedded) segs = segs.filter(seg => !isContext(seg));
-	const gaugeWidth = embedded ? embeddedWidth(percent, window) : 0;
+	const gaugeWidth = embedded ? embeddedWidth(look.context) : 0;
 
 	const fit = fitStatus(cx, segs, {
 		separatorWidth: visibleWidth(sep.left),

@@ -4,16 +4,30 @@
 
 ### Added
 
+- Transcript blocks for aborted replies now flag the interruption, including an Esc interrupt that draws no label, while a silent abort still ends the reply as done
+- Signing in now re-discovers the authenticated provider's models online and adopts a default model when the session had none, preferring the provider you just signed into so the status line stops showing `no-model` without a manual `/model`
 - Added `toolInterceptor.enabled` and `toolInterceptor.rules` to intercept matching tool calls before approval using regex patterns and/or batched `judge`-model questions, redirecting the agent with custom guidance ([#19642](https://github.com/can1357/oh-my-pi/pull/19642) by [@asuffield](https://github.com/asuffield))
 - `hindsight.mentalModelMaxTokens` (env `HINDSIGHT_MENTAL_MODEL_MAX_TOKENS`) sets the completion budget for auto-seeded Hindsight mental models; built-in seed budgets rise from 600/800 to 4096 so refreshes no longer truncate ([#6300](https://github.com/can1357/oh-my-pi/issues/6300))
 - `ssh.multiplexing` setting (env `PI_SSH_MULTIPLEXING`): when off, `ssh://` passes no ControlMaster/ControlPath/ControlPersist options and starts no master, so ssh_config applies unmodified ([#17532](https://github.com/can1357/oh-my-pi/issues/17532))
 - The `full` and `nerd` status-line presets include the `usage` segment ([#9929](https://github.com/can1357/oh-my-pi/issues/9929))
 - `statusLine.segmentOptions.usage.showResetCredits: false` hides the saved-reset `✦ … exp …` badge while keeping the quota windows ([#12915](https://github.com/can1357/oh-my-pi/issues/12915))
 - **GitHub:** Edit a PR's title, body, base, reviewers, assignees, labels, draft status, or open/closed state with `github` `pr_update`. `file_read` lists directories and reads `:start-end`, `:start-`, or `:-N` line ranges; `search_code` shows the line that matched; `pr_create` suggests `head="<owner>:<branch>"` when a fork branch is not found ([#20968](https://github.com/can1357/oh-my-pi/pull/20968) by [@asuffield](https://github.com/asuffield))
+- The shell's `rg` refuses grep-style `-rn`/`-nr` with a usage error explaining that `-r` is `--replace` and rg already recurses, instead of printing every match as `n`
+- Bash cards say whether a call read files, wrote them, or ran an outside program, and show each file the shell changed under the output: an edit diff for a file that existed, the new content for one it created
+- models.yml `compat.promptCacheSessionHeader` and `compat.sessionHeader` name the request header that carries the session id, e.g. `x-fal-runner-hint` so KV-cache-aware fal apps keep a conversation on one runner
 
 ### Changed
 
+- Opening a compacted session no longer pops a "Session compacted N times" notice; the context gauge shows the count next to the window size instead (`1M ×2`)
+- `/move` and `/wt` no longer wait for a running turn: they interrupt it, move, and record the move in the transcript so the agent knows the new working directory
+- Shell command previews draw negation as `!` instead of `not` (`while !is_file("x") && !pgrep job`) and `until` loops as `until` instead of `while not`
+- In Tern, images the agent reads gather into a row of named cards instead of full-width previews: rest on one to see it larger, click to open the lightbox; other files it reads (PDFs, models) show as chips that open them
+- In Tern, a background command that finishes lands as a receipt like a finished agent's (its job id, how long it ran, what it was for, its exit code when not 0) instead of a "Background job completed" line. A receipt's Show opens the agent's chat or the command's card; Re-run runs a failed command again
+- In Tern, clicking an agent's name in the conversation, or its tile or row in a wait card, opens its chat, with the tray's Main bar to go back, instead of unfolding it at its task card far up the transcript; clicking a command's tile in a wait card shows its output in a console under the tiles, live while it runs
+- A pasted or dropped image or video shows its chip at once, with a spinner and a progress bar while it loads, instead of holding your typing until it is ready; Enter waits for it and sends it attached
+- Spotlight shows line ranges the agent picks, and source it prints through the shell, whole only up to ~3k characters (was ~12k) and outlines source reads past ~3k; a wider range is cut to the lines the call's intent asks for. Edit results collapse the rows the edit itself wrote.
 - The linux-x64 standalone binary is smaller: it embeds one native addon instead of separate AVX2 and baseline builds.
+- Background job results, notices, and IRC messages that reach an idle agent within a second of each other start one turn together instead of a turn each
 - Auto-QA reports now strip emails, UUIDs, tokens, URL credentials, IP and MAC addresses, long opaque IDs, and `local://` names before they are stored or sent
 - Grep, AST grep, and LSP hover previews skip highlighting hidden output that cannot affect the visible rows. Expanded grep now shows the first match even when one file's context exceeds the preview limit ([#21200](https://github.com/can1357/oh-my-pi/pull/21200) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
 - Folded shell output skips wrapping short hidden lines while preserving the displayed row count ([#21199](https://github.com/can1357/oh-my-pi/pull/21199) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
@@ -22,9 +36,18 @@
 - New session-title prompt that gives more reliable titles with small local models ([#17386](https://github.com/can1357/oh-my-pi/issues/17386))
 - The "Could not restore model" warning now says to log in again with `/login <provider>` or set an API key when credentials are missing ([#12024](https://github.com/can1357/oh-my-pi/issues/12024))
 - The browser tool description notes that `requests()`/`request()` show credential header values as `[redacted]` ([#19582](https://github.com/can1357/oh-my-pi/issues/19582))
+- Spotlight now shows an eval cell's output whole up to ~12k characters when the cell read the session archive (`archive.*`), like a sub-agent's report; cut, 4 in 10 of them were read straight back
 
 ### Fixed
 
+- Session search no longer pushes a session whose title matches down the list a moment after you stop typing: sessions found through your past prompts now rank below title matches instead of jumping above older ones
+- A prompt sent without `streamingBehavior` (ACP, RPC, SDK) while the agent works on its own (an IRC wake, a background result, a continuation) no longer fails with "Agent is already processing": it waits for that turn and runs next, and a delivery about to start its own turn rides the prompt's turn instead, ahead of your message
+- The first frame of the next launch shows your configured default model and thinking level again, instead of whatever the last session switched to: a temporary model pick, a `--model` launch, or a subagent you were viewing
+- In Tern, an agent's receipt or a message you sent an agent that lands while omp is working is saved where it showed, instead of at the end of the run, or not at all when omp quit before the run ended
+- A running `/tan` agent's tray card, subagent HUD row and Agent Hub entry show the call it is running, and that it is waiting when it only waits on its own jobs, instead of "Thinking" for the whole run
+- In Tern, an SVG figure in a reply keeps the colors and icons it streamed with and stays sharp when zoomed, instead of turning into a picture in other colors once the reply finishes
+- After Tab accepts a word completion, typing `?`, `.`, `,`, `)` or another closing mark replaces the added space again (`word?`, not `word ?`), a typed space no longer doubles it, and a new line drops it
+- A long question on the open field of an `ask` form now wraps in full instead of being cut to one line with `…` ([#21231](https://github.com/can1357/oh-my-pi/issues/21231))
 - The localhost-run image backend publishes the tunnel's own URL (e.g. `https://<id>.app.lhr.life`) instead of `https://admin.localhost.run` ([#21147](https://github.com/can1357/oh-my-pi/issues/21147))
 - Key hints such as the interrupt key next to "Working…" honor the theme's `symbols.overrides` for `key.*` glyphs, and a key a theme blanks draws nothing ([#20926](https://github.com/can1357/oh-my-pi/issues/20926), [#21128](https://github.com/can1357/oh-my-pi/pull/21128) by [@JamieJ5926](https://github.com/JamieJ5926))
 - A positive `tools.maxTimeout` now caps bash and eval calls that pass `timeout: 0`, and the watcher hint gives watchers a deadline ([#21164](https://github.com/can1357/oh-my-pi/issues/21164))
@@ -33,9 +56,13 @@
 - `issue://` and `pr://` list URLs reject unsupported query parameters such as `page`/`offset` and say when a list was truncated at its limit ([#17536](https://github.com/can1357/oh-my-pi/issues/17536))
 - Sessions started in the Windows temp folder no longer split between `-tmp` and `-AppData-Local-Temp` folders when `%TEMP%` uses an 8.3 short name ([#18305](https://github.com/can1357/oh-my-pi/issues/18305), [#21127](https://github.com/can1357/oh-my-pi/pull/21127) by [@koeria](https://github.com/koeria))
 - `browser.open` no longer prints a URL's query, fragment or credentials in its summary or status line ([#17724](https://github.com/can1357/oh-my-pi/issues/17724))
+- Table charts drawn as small multiples size each column to its figures, so wide values (`6,667 / 4,891`) no longer run under the next column's bars, and bold row names no longer run into the first bar
+- Chart row names and column headings that wrap start their second line at a parenthetical when it fits there whole (`knapcio v2.9.8` / `(SGLang + 24 overlays, DFlash2)`)
 - Wide tables in `ask` forms wrap each cell within its column instead of cutting rows off with `…` ([#21176](https://github.com/can1357/oh-my-pi/issues/21176))
 - Removed the documented `PI_TUI_TSP_RECORD` variable, which no longer records anything ([#21095](https://github.com/can1357/oh-my-pi/issues/21095))
 - A symlinked skills or commands directory, a symlinked skill inside a skills directory, a symlinked `.mcp.json`, or a skills, commands or MCP config path declared in the plugin manifest, that resolves outside the plugin root no longer loads. The check covers the directories a plugin declares or conventionally uses, each `SKILL.md` before it loads, and the MCP config a manifest declares or the conventional `.mcp.json`. This is entry-point validation, not containment for every file a scan reads: a target replaced after its check can still be read, a known limit ([#20405](https://github.com/can1357/oh-my-pi/pull/20405) by [@JamieJ5926](https://github.com/JamieJ5926))
+- `pgrep`, `pkill`, and `pidwait` in the bash tool read patterns as the system tools do (POSIX extended regular expressions), so a pattern macOS rejects, such as `a||b`, is an error instead of matching every process. `pkill` also refuses to signal more than 32 processes, or every process it may signal, and refuses `-v`; `-0` probes still run
+- `omp --restore` and `/restart` no longer run a cut-off tool call again once it had started; the model answers from the call's recorded or unknown outcome instead
 - Chrome panel sessions now act in the tab you sent the prompt from instead of opening a background tab, unless you ask for a new one
 - Auto-QA reports no longer carry a configured secret that the model quoted by its placeholder
 - A Claude `Refusal (reasoning_extraction)` caused by other models' reasoning is now retried once without it even when Claude is served under an id omp does not recognize (such as Databricks' `databricks-claude-*`), instead of ending the turn ([#21172](https://github.com/can1357/oh-my-pi/issues/21172))
@@ -43,6 +70,8 @@
 - The memories recalled at a session's start now show the part of a long memory that matches the task, not only its first 500 characters, and a resumed session no longer reports such a memory as changed when it is not ([#21203](https://github.com/can1357/oh-my-pi/pull/21203) by [@itskaism](https://github.com/itskaism))
 - A JS eval cell whose raw backtick ends a template literal early now names the escaping rule and the backtick's line and column in its syntax error, instead of only the parser's position ([#14275](https://github.com/can1357/oh-my-pi/issues/14275), [#21106](https://github.com/can1357/oh-my-pi/pull/21106) by [@JamieJ5926](https://github.com/JamieJ5926))
 - Fixed IME text in `ask` forms composing at the terminal's bottom-left corner instead of in the field, and long answers in one-line fields and "Other" boxes scrolling sideways out of view instead of wrapping ([#21129](https://github.com/can1357/oh-my-pi/pull/21129) by [@loishi](https://github.com/loishi)).
+- In Tern, a config warning that arrives after startup (such as a failed `OLLAMA_HOST` model discovery) or an extension error now shows as a warning or error line under the empty chat's composer instead of opening the chat
+- In vibe mode, a finished `vibe_wait` or `vibe_list` wall whose workers were still running stops animating, so the terminal no longer flickers between the top and bottom of scrollback while the card scrolls off screen ([#21243](https://github.com/can1357/oh-my-pi/issues/21243))
 
 ## [19.4.0] - 2026-11-30
 
