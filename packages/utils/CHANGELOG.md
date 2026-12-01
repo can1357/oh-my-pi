@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed HTTP retry hint parsing dropping `Retry-After` HTTP-dates and delimited numeric values in response bodies and misparsing timezone-less `asctime` headers in local time ([#21184](https://github.com/can1357/oh-my-pi/pull/21184) by [@b0r1sOm4g0](https://github.com/b0r1sOm4g0)).
+
 ## [19.4.0] - 2026-11-30
 
 ### Breaking Changes
