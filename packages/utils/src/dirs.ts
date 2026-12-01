@@ -609,6 +609,36 @@ export function __resetDirsFromEnvForTests(): void {
 	refreshDirsFromEnv();
 }
 
+/** `process.env` keys {@link setAgentDir} and {@link setProfile} write. */
+const AGENT_DIR_ENV_KEYS = ["PI_CODING_AGENT_DIR", ...PROFILE_ENV_KEYS] as const;
+
+/**
+ * Test-only: capture the profile + directory state — the active profile, the
+ * resolver, the pre-profile `PI_CODING_AGENT_DIR` snapshot, and the
+ * `PI_CODING_AGENT_DIR`/`OMP_PROFILE`/`PI_PROFILE` env values — and return a
+ * function that puts exactly that state back (an absent env value stays
+ * absent). Unlike {@link __resetDirsFromEnvForTests}, the restore derives
+ * nothing from the environment: the env cannot tell the active profile from an
+ * `OMP_PROFILE` written after module load, and it does not hold the pre-profile
+ * agent dir `setProfile(undefined)` returns to. Production code MUST NOT call
+ * this.
+ */
+export function __saveDirsForTests(): () => void {
+	const savedProfile = activeProfile;
+	const savedDirs = dirs;
+	const savedPreProfileAgentDirEnv = preProfileAgentDirEnv;
+	const savedEnv = AGENT_DIR_ENV_KEYS.map(key => [key, process.env[key]] as const);
+	return () => {
+		activeProfile = savedProfile;
+		dirs = savedDirs;
+		preProfileAgentDirEnv = savedPreProfileAgentDirEnv;
+		for (const [key, value] of savedEnv) {
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		}
+	};
+}
+
 /** Activate a named profile. Passing undefined or "default" returns to the default profile. */
 export function setProfile(profile: string | undefined): void {
 	const next = normalizeProfileName(profile);
