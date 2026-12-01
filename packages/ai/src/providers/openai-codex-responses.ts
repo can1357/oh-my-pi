@@ -2615,7 +2615,7 @@ class CodexStreamProcessor {
 				const nativeOutputItems = runtime.finalizeNativeOutputItems();
 				const replayableResponseItems = sanitizeOpenAIResponsesAssistantHistoryItemsForReplay(
 					cloneJsonTree(nativeOutputItems),
-					{ supportsImageDetailOriginal: model.compat.supportsImageDetailOriginal, keepCallStatus: true },
+					{ supportsImageDetailOriginal: model.compat.supportsImageDetailOriginal, keepItemStatus: true },
 				);
 				if (responseId && replayableResponseItems && replayableResponseItems.length === nativeOutputItems.length) {
 					state.lastResponseId = responseId;
@@ -4405,7 +4405,7 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 				// reasoning item after a call replayed without it (`prefix_mismatch`).
 				const sanitizedHistoryItems = sanitizeOpenAIResponsesAssistantHistoryItemsForReplay(historyItems, {
 					supportsImageDetailOriginal: model.compat.supportsImageDetailOriginal,
-					keepCallStatus: true,
+					keepItemStatus: true,
 				});
 				if (sanitizedHistoryItems) {
 					const rawReplayItems =

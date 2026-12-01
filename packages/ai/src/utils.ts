@@ -82,12 +82,12 @@ interface OpenAIResponsesReplaySanitizeOptions {
 	supportsImageDetailOriginal?: boolean;
 	supportsComputerUse?: boolean;
 	/** Keep the `status` of replayed messages and tool calls; see {@link stripOpenAIResponsesOutputOnlyStatusesForReplay}. */
-	keepCallStatus?: boolean;
+	keepItemStatus?: boolean;
 }
 /**
  * Removes response-only lifecycle status from item types that reject it when replayed as input.
  *
- * `keepCallStatus` keeps it on messages and function/custom tool calls, for the Codex backend: codex-rs
+ * `keepItemStatus` keeps it on messages and function/custom tool calls, for the Codex backend: codex-rs
  * replays it there, and GPT-6.2 treats a call replayed without it as an edited prefix, removing every
  * later reasoning item (`input_transformations` reason `prefix_mismatch`).
  *
@@ -95,7 +95,7 @@ interface OpenAIResponsesReplaySanitizeOptions {
  */
 export function stripOpenAIResponsesOutputOnlyStatusesForReplay<TItem extends { type?: unknown; status?: unknown }>(
 	items: TItem[],
-	keepCallStatus = false,
+	options: { keepItemStatus?: boolean } = {},
 ): TItem[] {
 	let sanitized: TItem[] | undefined;
 	for (let index = 0; index < items.length; index++) {
@@ -103,7 +103,7 @@ export function stripOpenAIResponsesOutputOnlyStatusesForReplay<TItem extends { 
 		const rejectsOutputStatus =
 			item.type === "compaction" ||
 			item.type === "compaction_summary" ||
-			(!keepCallStatus &&
+			(!options.keepItemStatus &&
 				(item.type === "message" || item.type === "function_call" || item.type === "custom_tool_call"));
 		if (!rejectsOutputStatus || !Object.hasOwn(item, "status")) {
 			sanitized?.push(item);
@@ -303,7 +303,7 @@ export function sanitizeOpenAIResponsesHistoryItemsForReplay(
 		}
 		return sanitizedItem ? [sanitizedItem] : [];
 	});
-	return stripOpenAIResponsesOutputOnlyStatusesForReplay(sanitized, options.keepCallStatus);
+	return stripOpenAIResponsesOutputOnlyStatusesForReplay(sanitized, options);
 }
 
 function collectOpenAIResponsesReasoningItemsWithSurvivingOutputIds(
