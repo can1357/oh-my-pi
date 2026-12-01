@@ -17,9 +17,8 @@
 
 ### Fixed
 
-- Fixed the native addon load error printing a `curl` command for a `.node` file that no release publishes, which returned 404; it now names the release page ([#10126](https://github.com/can1357/oh-my-pi/issues/10126), [#19951](https://github.com/can1357/oh-my-pi/pull/19951) by [@JamieJ5926](https://github.com/JamieJ5926))
-- Fixed `highlightCode` never returning on deeply nested JavaScript, which froze the JavaScript thread ([#21133](https://github.com/can1357/oh-my-pi/issues/21133)).
 - Fixed `highlightCode` hanging on deeply nested JavaScript, which froze the JavaScript thread ([#21133](https://github.com/can1357/oh-my-pi/issues/21133)).
+- Fixed the native addon load error printing a `curl` command for a `.node` file that no release publishes, which returned 404; it now names the release page ([#10126](https://github.com/can1357/oh-my-pi/issues/10126), [#19951](https://github.com/can1357/oh-my-pi/pull/19951) by [@JamieJ5926](https://github.com/JamieJ5926))
 
 ## [19.4.0] - 2026-11-30
 
