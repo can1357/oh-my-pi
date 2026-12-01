@@ -245,6 +245,13 @@ export interface ComposerWordCompletion {
 	): void;
 }
 
+/**
+ * Typed graphemes that take the place of the provisional space a Tab word accept adds, so they
+ * attach to the accepted word: closing punctuation, `-` for compounds (`cross-platform`), and a
+ * newline (no trailing blank). Quotes are excluded: they may open a quote.
+ */
+const SPACE_ABSORBERS = /^[-.,;:!?)\]}\n]$/;
+
 /** `[Image #N…]` / `[Video #N…]` reference markers in submitted text (with a legacy ` attachment://N` after them). */
 const VISION_MARKER = /\[(Image|Video) #([1-9]\d*)((?:,[^\]\n]*)?)\](?: attachment:\/\/\2(?!\d))?/g;
 
@@ -377,6 +384,8 @@ export class Composer {
 	readonly #history = new UndoHistory();
 	#typingAt = -1;
 	#typedBlank = false;
+	/** The space a Tab word accept just added, ending at `at` in draft `revision`; the next typed grapheme settles it ({@link #settleSpace}). */
+	#provisionalSpace: { revision: number; at: number } | undefined;
 	#jump: "forward" | "backward" | undefined;
 
 	/** Newest first. */
@@ -592,13 +601,12 @@ export class Composer {
 		if (kind !== "vim") this.#vim?.edited(before);
 	}
 
-	#insert(text: string, kind: "edit" | "type" = "edit"): { from: number; to: number } {
+	#insert(text: string): void {
 		const cursor = this.#cursor();
 		const selection = this.field.fieldSelection!;
 		const range = selection.range(cursor) ?? { from: cursor, to: cursor };
 		selection.anchor = null;
-		this.#change(range.from, range.to, text, range.from + text.length, range.from === range.to ? kind : "edit");
-		return range;
+		this.#change(range.from, range.to, text, range.from + text.length, "edit");
 	}
 
 	/** Lines of the draft and the caret's line and column. */
@@ -992,7 +1000,21 @@ export class Composer {
 		if (!word || !at) return false;
 		this.#words.peek()?.wordCompletionFeedback(at.lines, at.line, at.col, word, true);
 		this.#insert(space ? `${word} ` : word);
+		if (space) this.#provisionalSpace = { revision: this.#revision, at: this.#cursor() };
 		return true;
+	}
+
+	/**
+	 * Settle the provisional space of a Tab word accept against `typed`, typed at `from`: the start
+	 * of the range it replaces (`from - 1` takes the space's place, see {@link SPACE_ABSORBERS}), or
+	 * `undefined` to drop a typed space (the provisional one stands for it). Anything else keeps it.
+	 */
+	#settleSpace(typed: string, from: number): number | undefined {
+		const space = this.#provisionalSpace;
+		this.#provisionalSpace = undefined;
+		if (space?.revision !== this.#revision || space.at !== from) return from;
+		if (typed === " ") return undefined;
+		return SPACE_ABSORBERS.test(typed) ? from - 1 : from;
 	}
 
 	/**
@@ -1699,18 +1721,20 @@ export class Composer {
 
 	// ─── Input ──────────────────────────────────────────────────────────────
 
-	#onEdit(event: TextEdit): void {
+	/** Apply an edit from the field; false when the draft did not take it. */
+	#onEdit(event: TextEdit): boolean {
 		this.#jump = undefined;
 		const text = this.#text();
-		if (event.len !== text.length) return;
+		if (event.len !== text.length) return false;
 		if (event.from === event.to && event.text === "") {
 			const before = { text, cursor: this.#cursor() };
 			if (event.cursor !== before.cursor) this.#closeCompletion();
 			this.#typingAt = -1;
+			this.#provisionalSpace = undefined;
 			this.#cursor.set(Math.max(0, Math.min(text.length, event.cursor)));
 			// A caret move inside a Vim Insert session splits it, as an arrow key does in Vim.
 			this.#vim?.edited(before);
-			return;
+			return true;
 		}
 		// Backspace right after a scope with nothing typed drops the scope, not a character.
 		const open = this.#completion.peek();
@@ -1722,21 +1746,24 @@ export class Composer {
 			event.from === previousBoundary(text, event.to) &&
 			this.#setMentionScope(open, undefined)
 		)
-			return;
+			return true;
 		const typed =
 			!event.paste &&
 			event.from === event.to &&
 			event.cursor === event.from + event.text.length &&
 			isSingleGrapheme(event.text);
+		const from = typed ? this.#settleSpace(event.text, event.from) : event.from;
+		if (from === undefined) return false;
 		const force = this.#forceFiles;
 		const previous = event.from === this.#cursor() ? this.#completion.peek() : null;
-		this.#change(event.from, event.to, event.text, event.cursor, typed ? "type" : "edit");
+		this.#change(from, event.to, event.text, event.cursor - event.from + from, typed ? "type" : "edit");
 		this.#atomizeTyped();
 		// Pasted text is content, not a request to complete: a trailing `@name` must not turn the
 		// next Enter into a file pick (#20681). Tab still completes it explicitly.
 		if (event.paste) this.#closeCompletion();
 		else this.#afterEdit(event.text, event.from < event.to, force, previous);
-		this.#notifyEdit({ from: event.from, to: event.to, insert: event.text, typed });
+		this.#notifyEdit({ from, to: event.to, insert: event.text, typed });
+		return true;
 	}
 
 	#notifyEdit(edit: ComposerEdit): void {
@@ -1792,13 +1819,13 @@ export class Composer {
 			const step = hold.process(key.id, typed?.length ?? 0);
 			if (step === "swallow") return true;
 			if (step === "type" && typed !== undefined) {
-				const force = this.#forceFiles;
-				const previous = this.#completion.peek();
-				const { from, to } = this.#insert(typed, "type");
-				hold.recordTyped(typed.length);
-				this.#atomizeTyped();
-				this.#afterEdit(typed, from < to, force, previous);
-				this.#notifyEdit({ from, to, insert: typed, typed: from === to });
+				const cursor = this.#cursor();
+				const selection = this.field.fieldSelection!;
+				const { from, to } = selection.range(cursor) ?? { from: cursor, to: cursor };
+				selection.anchor = null;
+				const len = this.#text().length;
+				const took = this.#onEdit({ from, to, text: typed, cursor: from + typed.length, len });
+				hold.recordTyped(took ? typed.length : 0);
 				return true;
 			}
 		}
@@ -1819,7 +1846,10 @@ export class Composer {
 				this.#closeCompletion();
 				return true;
 			}
-			if (vim.mode() !== "insert") this.#typingAt = -1;
+			if (vim.mode() !== "insert") {
+				this.#typingAt = -1;
+				this.#provisionalSpace = undefined;
+			}
 			if (vim.handle(key)) {
 				if (vim.mode() !== "insert") this.#closeCompletion();
 				return true;
