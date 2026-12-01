@@ -210,11 +210,7 @@ export async function initDb(): Promise<Database> {
 		db = database;
 		return database;
 	} catch (error) {
-		try {
-			database.close();
-		} catch {
-			// Ignore close errors after a failed initialization attempt.
-		}
+		database.close();
 		throw error;
 	}
 }
