@@ -196,6 +196,8 @@ export class ToolCall {
 	readonly #streamPreview = signal<unknown>(undefined);
 	/** Unfolded as a job's thread. */
 	readonly #thread = signal<ToolThread | undefined>(undefined);
+	/** A wait card's job whose output its console shows (its tile clicked). */
+	readonly #openJob = signal<string | undefined>(undefined);
 	readonly #resolveToolCommand: ToolCallOptions["resolveToolCommand"];
 	/** A bash call's shell-viz state (undefined: another tool, or visualization off). */
 	readonly #shell: ShellVizState | undefined;
@@ -410,7 +412,8 @@ export class ToolCall {
 	 * What the transcript threads to the presenter: the tool's label, the
 	 * shell viewport (bash: output, expand state, preview rows, timeout,
 	 * tool command lookup; eval: output once a result exists), whether a task
-	 * has its result, a streaming edit preview, plus whatever the host set.
+	 * has its result, a wait card's open console, a streaming edit preview,
+	 * plus whatever the host set.
 	 */
 	#buildRenderContext(): Readonly<Record<string, unknown>> {
 		const context: Record<string, unknown> = { label: this.label };
@@ -442,11 +445,19 @@ export class ToolCall {
 		} else if (this.name === "task") {
 			context.hasResult = result !== undefined;
 			context.nowMs = untrack(() => this.#now());
+		} else if (this.name === "wait") {
+			context.openJob = this.#openJob();
+			context.toggleJob = this.#toggleJob;
 		}
 		const preview = this.#streamPreview();
 		if (preview !== undefined) context.streamPreview = preview;
 		return { ...context, ...this.#renderContext() };
 	}
+
+	/** A wait card's tile click: show job `id`'s console, or close it when it shows. */
+	readonly #toggleJob = (id: string): void => {
+		this.#openJob.update(open => (open === id ? undefined : id));
+	};
 
 	/** Tool-specific context threaded to the presenter. */
 	setRenderContext(context: Readonly<Record<string, unknown>> | undefined): void {

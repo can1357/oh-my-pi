@@ -2,7 +2,7 @@
  * The fleet's threads in the transcript (see `ui/fleet`):
  *
  * - **Unfold.** {@link FleetThreads.open} (the tray feed's `tray.thread`, and a mention's
- *   `fleet.thread` when its item has no chat to open) unfolds an agent at the row of the task
+ *   `fleet.open` when its item has no chat to open) unfolds an agent at the row of the task
  *   card that spawned it (`open`, `reveal` and the thread children), or a background job's own
  *   tool card with its Cancel / Re-run; false when this transcript has neither, so the tray falls
  *   back to its peek.
@@ -28,6 +28,7 @@ import {
 	FLEET_RECEIPT_MESSAGE_TYPE,
 	type FleetReceiptDetails,
 	type FleetView,
+	type JobRun,
 } from "../ui/fleet/types";
 import type { ToolCall } from "../ui/transcript/tool-block";
 import { plainLine, trayAgentDetail } from "./tray";
@@ -167,6 +168,8 @@ export class FleetThreads implements FleetView {
 	readonly #jobThreads = new Map<string, { readonly call: ToolCall; reveal: number }>();
 	/** Bumped while anything is unfolded, on every observer change: the threads read live sessions. */
 	readonly #tick = signal(0);
+	/** Bumped on every job manager change: {@link FleetThreads.job} reads live jobs. */
+	readonly #jobsTick = signal(0);
 	/** Every item the tray showed, as last seen. */
 	readonly #known: Signal<ReadonlyMap<string, Known>>;
 	readonly #items: Accessor<readonly TrayItem[]>;
@@ -191,7 +194,12 @@ export class FleetThreads implements FleetView {
 		const jobs = host.jobs();
 		if (jobs) {
 			this.#syncJobs(jobs);
-			this.#disposers.push(jobs.onJobsChanged(() => this.#syncJobs(jobs)));
+			this.#disposers.push(
+				jobs.onJobsChanged(() => {
+					this.#jobsTick.update(n => n + 1);
+					this.#syncJobs(jobs);
+				}),
+			);
 		}
 	}
 
@@ -231,7 +239,22 @@ export class FleetThreads implements FleetView {
 	}
 
 	openMention(ref: string): void {
-		this.#host.act("fleet.thread", ref);
+		this.#host.act("fleet.open", ref);
+	}
+
+	job(id: string): JobRun | undefined {
+		this.#jobsTick();
+		const job = this.#host.jobs()?.getJob(id);
+		if (!job) return undefined;
+		const output =
+			job.status === "running" ? job.progressText : (job.resultText ?? job.errorText ?? job.progressText);
+		const exitCode = job.latestDetails?.exitCode;
+		return {
+			status: job.status,
+			output: output ?? "",
+			...(typeof exitCode === "number" ? { exitCode } : {}),
+			durationMs: Math.max(0, (job.endTime ?? this.#host.now()) - job.startTime),
+		};
 	}
 
 	/**

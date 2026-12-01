@@ -1543,8 +1543,8 @@ export class TrayFeed {
 	}
 
 	/**
-	 * Handle one act from the tray, the Tape, a thread, a receipt or a mention chip (`fleet.thread`):
-	 * `act` with its value (a card's ref; `on`/`off` for `fleet.tape`).
+	 * Handle one act from the tray, the Tape, a thread, a receipt, a mention chip or a wait card's
+	 * agent (`fleet.open`): `act` with its value (a card's ref; `on`/`off` for `fleet.tape`).
 	 */
 	act(act: string, ref: string): void {
 		const item = ref ? this.items.find(candidate => candidate.ref === ref) : undefined;
@@ -1563,7 +1563,7 @@ export class TrayFeed {
 					this.#host.killAgent(ref);
 				}
 				return;
-			case "fleet.thread": {
+			case "fleet.open": {
 				// A mention opens its agent's chat, as the card's Open does, so the MAIN bar and the viewed
 				// card say where the user is and lead back; an item with no chat unfolds as `tray.thread`.
 				const openable = item ? item.item === "agent" && item.openable : this.#doneEntry(ref)?.openable;

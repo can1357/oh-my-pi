@@ -795,13 +795,13 @@ describe("TrayFeed", () => {
 		tray.describe();
 
 		tray.act("tray.peek", "Scout");
-		tray.act("fleet.thread", "Scout");
+		tray.act("fleet.open", "Scout");
 		expect(host.focusAgent.mock.calls).toEqual([["Scout"]]);
 		expect(host.openThread).not.toHaveBeenCalled();
 		expect(prop(tray.describe(), "peek")).toBeUndefined();
 
-		tray.act("fleet.thread", "bg_1");
-		tray.act("fleet.thread", "Advisor");
+		tray.act("fleet.open", "bg_1");
+		tray.act("fleet.open", "Advisor");
 		expect(host.openThread.mock.calls.map(call => call[0])).toEqual(["bg_1", "Advisor"]);
 		expect(host.focusAgent).toHaveBeenCalledTimes(1);
 	});
