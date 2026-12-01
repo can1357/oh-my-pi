@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `edit` on files over 4 MB no longer stalls around the write re-parsing the whole file; syntax checks and syntax-aware diff context are skipped for such files ([#21323](https://github.com/can1357/oh-my-pi/issues/21323))
+
 ## [19.4.1] - 2026-12-01
 
 ### Added
