@@ -390,20 +390,40 @@ describe("askVideoQuestion", () => {
 			if (init.method === "DELETE") return new Response(null, { status: 200 });
 			throw new Error(`unexpected request ${url}`);
 		};
-		const result = await askVideoQuestion(
-			session([
-				vertex,
-				studio("gemini-4-neon", 3, 15),
-				studio("gemini-3.7-flash", 0.75, 3.75),
-				studio("gemini-3.5-flash-lite", 0.3, 2.5),
-			]),
-			{ model: vertex, selectedPattern: undefined },
-			youtube(),
-			"?",
-			undefined,
-			{ completeImpl: completion(geminiPayload).fn, fetchImpl },
-		);
+		// No roles and a video-blind active model: the candidate scan picks Vertex, so no pattern pins the provider.
+		const toolSession = session([
+			vertex,
+			studio("gemini-4-neon", 3, 15),
+			studio("gemini-3.7-flash", 0.75, 3.75),
+			studio("gemini-3.5-flash-lite", 0.3, 2.5),
+		]);
+		const resolved = resolveVideoQuestionModel(toolSession);
+		expect(resolved).toMatchObject({ model: vertex, selectedPattern: undefined });
+		const result = await askVideoQuestion(toolSession, resolved, youtube(), "?", undefined, {
+			completeImpl: completion(geminiPayload).fn,
+			fetchImpl,
+		});
 		expect(result).toMatchObject({ mode: "agentic", model: "google/gemini-3.5-flash-lite" });
 		expect(created).toMatchObject([{ model: "gemini-3.5-flash-lite" }]);
+	});
+
+	it("keeps a long local video on a pinned Vertex video role instead of moving it to AI Studio", async () => {
+		const clip = path.join(testDir, "pinned.mp4");
+		await Bun.write(clip, new Uint8Array([1, 2, 3, 4]));
+		const toolSession = session([vertex, aiStudio], { video: "google-vertex/gemini-3.8-flash" });
+		const resolved = resolveVideoQuestionModel(toolSession);
+		const fetchImpl: FetchImpl = async input => {
+			throw new Error(`a pinned Vertex role must not upload to ${String(input)}`);
+		};
+		const stub = completion(geminiPayload);
+		const result = await askVideoQuestion(
+			toolSession,
+			resolved,
+			{ kind: "file", absolutePath: clip, sizeBytes: 4, durationSec: 3600 },
+			"?",
+			undefined,
+			{ completeImpl: stub.fn, fetchImpl },
+		);
+		expect(result).toMatchObject({ mode: "static", model: "google-vertex/gemini-3.8-flash" });
 	});
 });

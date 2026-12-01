@@ -205,13 +205,17 @@ export function resolveVideoQuestionModel(session: ToolSession): ResolvedVideoQu
 
 /**
  * The AI Studio model that runs agentic processing for a long video: the static
- * model itself when it qualifies, else the same SKU under `google`, else the
- * cheapest agentic-capable `google` model (rows without a rate card last).
+ * model itself when it qualifies. Only when no configured pattern picked the
+ * static model (`pinned` false) may another model stand in: the same SKU under
+ * `google`, else the cheapest agentic-capable `google` model (rows without a
+ * rate card last). A role or active model never moves the video to another
+ * provider's credential.
  */
-function resolveAgenticModel(session: ToolSession, staticModel: Model<Api>): Model<Api> | undefined {
+function resolveAgenticModel(session: ToolSession, staticModel: Model<Api>, pinned: boolean): Model<Api> | undefined {
 	const qualifies = (model: Model<Api>) =>
 		acceptsVideoChat(model) && isOfficialGeminiModel(model) && model.agenticVideoInput === true;
 	if (qualifies(staticModel)) return staticModel;
+	if (pinned) return undefined;
 	const offline = cfgOffline.get(session.settings);
 	if (offline && session.getActiveModel?.()?.provider !== "google") return undefined;
 	const registry = session.modelRegistry;
@@ -399,7 +403,7 @@ export async function askVideoQuestion(
 	const cleanup: (() => Promise<void>)[] = [];
 	try {
 		if (!source.range) {
-			const agenticModel = resolveAgenticModel(session, model);
+			const agenticModel = resolveAgenticModel(session, model, selectedPattern !== undefined);
 			if (agenticModel) {
 				const durationSec =
 					source.kind === "file"
