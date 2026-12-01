@@ -57,6 +57,7 @@
 
 ### Changed
 
+- The working row keeps showing the last tool's intent while the model works, instead of falling back to `Working…` when the tool finishes or the next request starts
 - Opening a compacted session no longer shows a notice; the context gauge shows the compaction count instead (`1M ×2`)
 - `/move` and `/wt` interrupt a running turn instead of waiting, and record the move so the agent knows its new working directory
 - Shell command previews show negation as `!` and draw `until` loops as `until`
