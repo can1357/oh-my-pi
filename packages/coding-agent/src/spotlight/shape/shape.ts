@@ -16,6 +16,7 @@ import { countNewlines, spillUrl } from "@oh-my-pi/pi-utils";
 import { reasonShows, type SpotlightReason } from "../../tools/details/spotlight";
 import { isMarkdownPath } from "../../utils/lang-from-path";
 import { splitPathAndSel } from "../../tools/details/read";
+import shapeIntentProbe from "../../prompts/spotlight/shape-intent-probe.md" with { type: "text" };
 import shapeProbe from "../../prompts/spotlight/shape-probe.md" with { type: "text" };
 import shapeRule from "../../prompts/spotlight/shape-rule.md" with { type: "text" };
 import { parseSel } from "../../tools/read-selector";
@@ -63,6 +64,17 @@ import {
  */
 export const SHAPE_PROBE: string = shapeProbe.trimEnd();
 
+/**
+ * The intent-grounded probe sent when the call carries a non-empty intent: places `{intent}` inside the measured
+ * tail so shallow attention heads attend directly from the call's goal onto matching output lines.
+ */
+export const SHAPE_INTENT_PROBE: string = shapeIntentProbe.trimEnd();
+
+/** The Spotlight probe for a call: intent-grounded when `intent` is non-empty, else {@link SHAPE_PROBE}. */
+export function shapeProbeFor(intent: string): string {
+	return intent.trim() ? SHAPE_INTENT_PROBE : SHAPE_PROBE;
+}
+
 /** The system prompt's Tool I/O notice on how shaped output reads (read narrowly, batch calls). */
 export const SHAPE_RULE: string = shapeRule.trim();
 
@@ -108,6 +120,14 @@ const PROGRAM_SCALE = 2;
  */
 const EXEMPT_MAX = 12_000;
 /**
+ * A source `read` is shown whole up to this size; a longer one is outlined (bodies the conversation names stay open),
+ * and a range the agent chose is then cut against the call's intent like any long result, so the agent asks for the
+ * lines it needs instead of a wide window.
+ */
+const READ_WHOLE = 3_000;
+/** An outlined whole-file read longer than this is cut to the window like any long result. */
+const OUTLINE_WHOLE = 6_000;
+/**
  * A result of a tool without steps of its own this short, in characters and lines, passes whole (under every size
  * the steps act on) but for runs of lines already seen that pay for their marker ({@link SHORT_SEEN_RUN}).
  */
@@ -145,6 +165,7 @@ function isWholeRead(input: ShapeInput): boolean {
 	if (input.tool !== "read") return false;
 	const { path: file, sel } = splitPathAndSel(target.trim());
 	if (isMarkdownPath(file)) return true;
+	if (input.text.length > READ_WHOLE) return false;
 	try {
 		const parsed = parseSel(sel);
 		if (parsed.kind === "tail") return parsed.ranges?.every(r => r.endLine !== undefined) ?? true;
@@ -203,7 +224,7 @@ async function base(run: Run, subject: Subject): Promise<Base> {
 	if (input.read) {
 		let recovery = false;
 		if (SOURCE_PATH.test(input.read.path)) {
-			const o = await outlineRead(run, await realPath(run.cwd, input.read.path), EXEMPT_MAX);
+			const o = await outlineRead(run, await realPath(run.cwd, input.read.path), READ_WHOLE);
 			if (o.view) return { view: o.view, steps: ["outline"], recovery: false };
 			recovery = o.recovery;
 		}
@@ -381,19 +402,10 @@ function seenKeeps(run: Run, lines: readonly string[]): boolean[] {
 }
 
 /**
- * Runs of already-seen lines that shaping may collapse ({@link witnessedRuns}), or none for `edit` results.
- *
- * Intentionally limited to `edit`: search and read tools (`read`, `grep`, `ast_grep`) also record seen rows in
- * `EditStore`, but Spotlight shrinks their repeated/long output by design, whereas `edit` is already exempt from the
- * valve up to 12k and its numbered rows are the edit confirmation the model verifies in place.
+ * Runs of already-seen lines that shaping may collapse ({@link witnessedRuns}). An `edit` result's rows the call itself
+ * wrote are in the agent's context as its own arguments: they collapse to a marker that keeps their new line numbers.
  */
 function seenRuns(run: Run, lines: readonly string[], minRun: number, keep: readonly boolean[]): Witnessed {
-	if (run.input.tool === "edit") {
-		return {
-			mask: Array.from<boolean>({ length: lines.length }).fill(false),
-			starts: Array.from<boolean>({ length: lines.length }).fill(false),
-		};
-	}
 	return witnessedRuns(lines, run.state.seen, minRun, keep);
 }
 
@@ -514,8 +526,11 @@ async function shapeSubject(
 		: input.tool === "bash" && printsFiles(command) && namesSource(command) && !program;
 	// A sub-agent's report is read in full: cut, it came back as a read of the cut's copy (8 of 9), costing more than
 	// the cut saved. An edit's result came back 5 of 13 times for ~600 tokens saved: even, so it stays whole too. A
-	// pull request or issue under 12k came back 76 of 146 times, for ~1.2k tokens saved per read back.
+	// pull request or issue under 12k came back 76 of 146 times, for ~1.2k tokens saved per read back. An eval cell
+	// that read the session archive printed session text to read: cut, 49 of 121 under 12k came back, for ~2.5k
+	// tokens read back each and 24 turns that did nothing else.
 	const report =
+		(input.tool === "eval" && input.archive === true) ||
 		input.tool === "task" ||
 		input.tool === "wait" ||
 		input.tool === "edit" ||
@@ -527,7 +542,14 @@ async function shapeSubject(
 	// get no such pass: cut, 2% of `grep` results and 11% of filtered commands were read back, costing a fraction of
 	// what showing them whole up to 12k added.
 	const diff = isDiff(input.read?.lines ?? lines);
-	const exempt = ((folded || sourceRead || report || diff) && shown <= EXEMPT_MAX) || isGrid(lines);
+	// Lines the agent picked (a range it read, source it printed through the shell) are whole only up to a read's size.
+	const exemptMax =
+		input.read?.selected || (sourceRead && !input.read)
+			? READ_WHOLE
+			: input.read && folded
+				? OUTLINE_WHOLE
+				: EXEMPT_MAX;
+	const exempt = ((folded || sourceRead || report || diff) && shown <= exemptMax) || isGrid(lines);
 	const cut = !again && !exempt && shown > VALVE_OVER * scale * (program ? PROGRAM_SCALE : 1);
 	// Scalars unwrapped above no longer equal their base lines; the view's own lines still do.
 	const origin = viewOrigin(run, b.view) ?? alignedTo(run, b.view.lines);

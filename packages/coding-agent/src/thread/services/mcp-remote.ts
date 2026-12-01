@@ -7,8 +7,21 @@
 import type { TSchema } from "@oh-my-pi/pi-ai";
 import type { MCPToolDetails } from "../../tools/details/mcp";
 import type { CustomTool } from "../../extensibility/custom-tools/types";
-import type { MCPManagerApi, MCPToolGrant, MCPToolScope } from "../../mcp/manager";
-import type { MCPRequestOptions, MCPResource, MCPResourceReadResult, MCPResourceTemplate } from "../../mcp/types";
+import type {
+	MCPManagerApi,
+	MCPMountOptions,
+	MCPServerDetail,
+	MCPServerSummary,
+	MCPToolGrant,
+	MCPToolScope,
+} from "../../mcp/manager";
+import type {
+	MCPInputRequestOptions,
+	MCPResource,
+	MCPResourceReadResult,
+	MCPResourceTemplate,
+	MCPServerConfig,
+} from "../../mcp/types";
 import { type RemoteObject, remoteClass, type RpcMethod } from "../rpc";
 
 /** Remote-object kind of a main-thread `MCPManager`. */
@@ -29,7 +42,7 @@ export interface McpToolsReply {
 export type McpManagerProtocol = {
 	/** One scope's tools as plain cross-thread views (data + `execute` running on main), unless `knownVersion` is current. */
 	tools: RpcMethod<[knownVersion: number, scope: MCPToolScope | undefined], McpToolsReply>;
-	openToolScope: RpcMethod<[scope: MCPToolScope, seed: MCPToolScope | null | undefined], void>;
+	openToolScope: RpcMethod<[scope: MCPToolScope, seed: MCPToolScope | null | undefined], boolean>;
 	closeToolScope: RpcMethod<[scope: MCPToolScope], MCPToolGrant[]>;
 	grantToolScope: RpcMethod<[scope: MCPToolScope, tools: readonly MCPToolGrant[]], void>;
 	/** Attribute a tool call; the returned release is synchronous for the worker. */
@@ -45,11 +58,19 @@ export type McpManagerProtocol = {
 	ensureServerResources: RpcMethod<[name: string], void>;
 	waitForPendingConnections: RpcMethod<[], void>;
 	readServerResource: RpcMethod<
-		[name: string, uri: string, options: MCPRequestOptions | undefined],
+		[name: string, uri: string, options: MCPInputRequestOptions | undefined],
 		MCPResourceReadResult | undefined
 	>;
 	serverInstructions: RpcMethod<[], Map<string, string>>;
 	reconcileBrowserFilter: RpcMethod<[enabled: boolean], void>;
+	mountServer: RpcMethod<
+		[name: string, config: MCPServerConfig | undefined, options: MCPMountOptions | undefined],
+		MCPServerSummary
+	>;
+	unmountServer: RpcMethod<[name: string], void>;
+	restartServer: RpcMethod<[name: string], MCPServerSummary>;
+	listServers: RpcMethod<[], MCPServerSummary[]>;
+	describeServer: RpcMethod<[name: string], MCPServerDetail | undefined>;
 };
 
 /** Worker-side proxy of one main-thread `MCPManager`. */
@@ -67,6 +88,11 @@ export class RemoteMCPManager
 		readServerResource: "call",
 		getServerInstructions: ["callSync", "serverInstructions"],
 		reconcileBrowserFilter: "call",
+		mountServer: "call",
+		unmountServer: "call",
+		restartServer: "call",
+		listServers: "callSync",
+		describeServer: "callSync",
 	})
 	implements MCPManagerApi
 {

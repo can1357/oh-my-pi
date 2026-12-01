@@ -1,4 +1,3 @@
-import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { AgentBusyError, type AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
@@ -48,6 +47,8 @@ import { disableProvider, enableProvider } from "../../capability";
 import { Settings } from "../../config/settings";
 import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../../discovery/helpers";
 import {
+	type ExtensionFormDialogResult,
+	type ExtensionFormDismissal,
 	type ExtensionUIContext,
 	type ExtensionUIDialogOptions,
 	getExtensionUISelectOptionLabel,
@@ -89,7 +90,7 @@ import {
 	textValue,
 } from "../../tools/html-form/data";
 import { type ChoiceField, type HtmlForm, parseHtmlForm, spansText } from "../../tools/html-form/parse";
-import { resolvePlanFilePath } from "../../plan-mode/plan-files";
+import { listPlanFiles, readPlanFile } from "../../plan-mode/plan-files";
 import { ToolError } from "../../tools/tool-errors";
 import {
 	DEFAULT_TTS_SPEED,
@@ -567,7 +568,7 @@ async function elicitFormFromAcpClient(
 	properties: Record<string, ElicitationPropertySchema>,
 	required: string[] | undefined,
 	dialogOptions: ExtensionUIDialogOptions | undefined,
-): Promise<Record<string, ElicitationContentValue> | undefined> {
+): Promise<Record<string, ElicitationContentValue> | ExtensionFormDismissal | undefined> {
 	const signal = dialogOptions?.signal;
 	if (signal?.aborted) {
 		return undefined;
@@ -622,10 +623,9 @@ async function elicitFormFromAcpClient(
 			settle(() => reject(new Error(`ACP client failed the ${method} elicitation: ${reason}`, { cause: error })));
 		});
 	const response = await promise;
-	if (!isAcceptedElicitation(response) || !response.content) {
-		return undefined;
-	}
-	return response.content;
+	if (!response) return undefined;
+	if (isAcceptedElicitation(response) && response.content) return response.content;
+	return response.action === "decline" ? "decline" : "cancel";
 }
 
 /**
@@ -651,7 +651,7 @@ async function elicitFromAcpClient(
 			["value"],
 			dialogOptions,
 		);
-		return content?.value;
+		return typeof content === "object" ? content.value : undefined;
 	} catch {
 		return undefined;
 	}
@@ -825,6 +825,34 @@ export function createAcpExtensionUiContext(
 	clientCapabilities: ClientCapabilities | undefined,
 ): ExtensionUIContext {
 	const supportsForm = clientCapabilities?.elicitation?.form != null;
+	/** An HTML form as one ACP form elicitation: its data, the client's explicit decline or cancel, or `undefined` once aborted. */
+	const formFromAcpClient = async (
+		html: string,
+		dialogOptions: ExtensionUIDialogOptions | undefined,
+	): Promise<ExtensionFormDialogResult | ExtensionFormDismissal | undefined> => {
+		const form = parseHtmlForm(html);
+		const { properties, required } = formElicitationSchema(form);
+		let timedOut = false;
+		const content = await elicitFormFromAcpClient(
+			connection,
+			getSessionId(),
+			"formDialog",
+			// Section titles and captions already title the field properties ({@link formContext}).
+			formContext(form).join("\n\n") || "Fill in the form",
+			properties,
+			required.length > 0 ? required : undefined,
+			{
+				...dialogOptions,
+				onTimeout: () => {
+					timedOut = true;
+					dialogOptions?.onTimeout?.();
+				},
+			},
+		);
+		if (timedOut) return { data: defaultFormData(form), timedOut: true };
+		if (typeof content !== "object") return content;
+		return { data: formDataFromElicitation(form, content) };
+	};
 	return {
 		supportsEditor: false,
 		select: async (title, options, dialogOptions) => {
@@ -921,7 +949,7 @@ export function createAcpExtensionUiContext(
 				},
 			);
 			if (timedOut) return timedOutAskDialogResult(questions);
-			if (!content) return undefined;
+			if (typeof content !== "object") return undefined;
 
 			return {
 				kind: "submit",
@@ -951,31 +979,15 @@ export function createAcpExtensionUiContext(
 				}),
 			};
 		},
-		formDialog: async (html, dialogOptions) => {
-			if (!supportsForm) return undefined;
-			const form = parseHtmlForm(html);
-			const { properties, required } = formElicitationSchema(form);
-			let timedOut = false;
-			const content = await elicitFormFromAcpClient(
-				connection,
-				getSessionId(),
-				"formDialog",
-				// Section titles and captions already title the field properties ({@link formContext}).
-				formContext(form).join("\n\n") || "Fill in the form",
-				properties,
-				required.length > 0 ? required : undefined,
-				{
-					...dialogOptions,
-					onTimeout: () => {
-						timedOut = true;
-						dialogOptions?.onTimeout?.();
-					},
-				},
-			);
-			if (timedOut) return { data: defaultFormData(form), timedOut: true };
-			if (!content) return undefined;
-			return { data: formDataFromElicitation(form, content) };
-		},
+		formDialog: supportsForm
+			? async (html, dialogOptions) => {
+					const answer = await formFromAcpClient(html, dialogOptions);
+					return typeof answer === "string" ? undefined : answer;
+				}
+			: undefined,
+		declinableFormDialog: supportsForm
+			? async (html, dialogOptions) => (await formFromAcpClient(html, dialogOptions)) ?? "cancel"
+			: undefined,
 		notify: (message, type) => {
 			logger.debug("ACP extension notification", { message, type });
 		},
@@ -1324,10 +1336,11 @@ export class AcpAgent implements Agent {
 					return await pendingPrompt.promise;
 				}
 
-				// Autonomous turns stream without an owning promptTurn, so the implicit-cancel
-				// guard above cannot fire and a client prompt lands on AgentSession's busy
-				// guard. Type that failure for the wire instead of letting transport.ts wrap
-				// it as a generic -32603 internal error.
+				// A prompt waits out autonomous turns (they stream without an owning promptTurn,
+				// so the implicit-cancel guard above cannot fire), but another client's prompt in
+				// flight on the session still lands on AgentSession's busy guard. Type that
+				// failure for the wire instead of letting transport.ts wrap it as a generic
+				// -32603 internal error.
 				this.#runPromptOrCommand(record, converted.text, converted.images).catch((error: unknown) => {
 					this.#finishPrompt(
 						record,
@@ -2608,6 +2621,13 @@ export class AcpAgent implements Agent {
 		if (!state?.enabled) {
 			throw new ToolError("Plan mode is not active.");
 		}
+		const planFileOptions = {
+			localProtocolOptions: {
+				getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
+				getSessionId: () => session.sessionManager.getSessionId(),
+			},
+			cwd: session.sessionManager.getCwd(),
+		};
 		const {
 			planFilePath,
 			planContent,
@@ -2615,8 +2635,8 @@ export class AcpAgent implements Agent {
 		} = await resolveApprovedPlan({
 			suppliedTitle: title,
 			statePlanFilePath: state.planFilePath,
-			readPlan: url => this.#readAcpPlanFile(session, url),
-			listPlanFiles: () => this.#listAcpLocalPlanFiles(session),
+			readPlan: url => readPlanFile(url, planFileOptions),
+			listPlanFiles: () => listPlanFiles(planFileOptions),
 		});
 		const approved = await this.#requestAcpPlanApprovalChoice(record.protocolSessionId, resolvedTitle, planContent);
 		const details: PlanApprovalDetails = {
@@ -2686,48 +2706,6 @@ export class AcpAgent implements Agent {
 			],
 			details,
 		};
-	}
-
-	#resolveAcpPlanFilePath(session: AgentSession, planFilePath: string): string {
-		return resolvePlanFilePath(planFilePath, {
-			localProtocolOptions: {
-				getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
-				getSessionId: () => session.sessionManager.getSessionId(),
-			},
-			cwd: session.sessionManager.getCwd(),
-		});
-	}
-
-	async #readAcpPlanFile(session: AgentSession, planFilePath: string): Promise<string | null> {
-		const resolvedPath = this.#resolveAcpPlanFilePath(session, planFilePath);
-		try {
-			return await Bun.file(resolvedPath).text();
-		} catch (error) {
-			if (isEnoent(error)) {
-				return null;
-			}
-			throw error;
-		}
-	}
-
-	/** `local://` URLs of plan files in the session-local root, newest first —
-	 *  the `resolveApprovedPlan` fallback for a dropped `extra.title`. */
-	async #listAcpLocalPlanFiles(session: AgentSession): Promise<string[]> {
-		const localRoot = this.#resolveAcpPlanFilePath(session, "local://");
-		try {
-			const entries = await fs.readdir(localRoot, { withFileTypes: true });
-			const plans = await Promise.all(
-				entries
-					.filter(entry => entry.isFile() && /plan\.md$/i.test(entry.name))
-					.map(async entry => {
-						const stat = await fs.stat(path.join(localRoot, entry.name)).catch(() => null);
-						return { url: `local://${entry.name}`, mtime: stat?.mtimeMs ?? 0 };
-					}),
-			);
-			return plans.sort((a, b) => b.mtime - a.mtime).map(plan => plan.url);
-		} catch {
-			return [];
-		}
 	}
 
 	/**

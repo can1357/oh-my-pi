@@ -20,10 +20,12 @@ import { getOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
 import { providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { MODEL_KINDS, type ModelKind, modelKind } from "@oh-my-pi/pi-catalog/types";
-import { batch, type KeyEvent, signal } from "@oh-my-pi/pi-tui";
+import { batch, type KeyEvent, nativeRendering, signal } from "@oh-my-pi/pi-tui";
 import { errorMessage } from "@oh-my-pi/pi-utils";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
+import { isValidModelPresetName } from "../../../config/model-presets";
 import { formatModelSelectorValue, parseModelString, splitUpstreamRouting } from "../../../config/model-selector";
+import { configuredProviderIconValue, ternLogo } from "../../../config/provider-icons";
 import { providerAccessOff, providerManageUrl, providerRequiredScope } from "@oh-my-pi/pi-catalog/compat/auth";
 import { connectedProviderName } from "../../../modes/view-model/chrome/format";
 import {
@@ -104,7 +106,13 @@ export type StripState =
 			/** The thinking level already committed. */
 			initialThinkingLevel?: ConfiguredThinkingLevel;
 	  }
-	| { kind: "name"; purpose: "role" | "preset"; field: LineState }
+	| {
+			kind: "name";
+			purpose: "role" | "preset";
+			field: LineState;
+			/** Why the last submitted name was refused. */
+			error?: string;
+	  }
 	| {
 			kind: "name";
 			purpose: "compaction";
@@ -167,6 +175,8 @@ export const MODEL_KIND_LABELS: Readonly<Record<"all" | ModelKind, string>> = {
 
 /** Accepted compaction-limit input, shown beside the field. */
 export const COMPACTION_INPUT_HINT = "400k base · f400k fixed · 80% · empty resets";
+/** Accepted role/preset names, shown beside the field. */
+export const NAME_INPUT_HINT = "letters, digits, - and _";
 const PROVIDER_REFRESH_DEBOUNCE_MS = 120;
 const RECENT_LIMIT = 15;
 /** Stable key of a Roles-view row (picker item id). */
@@ -1476,14 +1486,17 @@ export class ModelHubState {
 			return;
 		}
 		const name = strip.field.text.trim();
-		if (!/^[a-zA-Z][\w-]*$/.test(name)) return;
+		const error = nameError(name, strip.purpose === "role" ? this.visibleRoleIds() : []);
+		if (error) {
+			strip.error = error;
+			return;
+		}
 		if (strip.purpose === "preset") {
 			this.#strip = null;
 			this.callbacks.onSavePreset?.(name);
 			this.#sync();
 			return;
 		}
-		if (this.visibleRoleIds().includes(name)) return;
 		this.#strip = null;
 		this.#startAssign(name);
 	}
@@ -1552,6 +1565,10 @@ export class ModelHubState {
 		}
 		if (id === "f6") {
 			this.#manageAccess();
+			return;
+		}
+		if (id === "f7") {
+			this.#pickProviderIcon();
 			return;
 		}
 		if (rolesView && (id === "ctrl+left" || id === "ctrl+right")) {
@@ -1647,7 +1664,7 @@ export class ModelHubState {
 			const next = editLine(strip.field, key);
 			if (next) {
 				strip.field = next;
-				if (strip.purpose === "compaction") strip.error = undefined;
+				strip.error = undefined;
 			}
 			return;
 		}
@@ -1877,6 +1894,23 @@ export class ModelHubState {
 		if (url) this.callbacks.onManageAccess?.(url);
 	}
 
+	/**
+	 * The provider whose icon the hub can set now: the open provider scope, in
+	 * Tern only, when Tern has no logo for it (or the user already set one, so
+	 * it can be changed back).
+	 */
+	iconProviderId(): string | undefined {
+		const entry = this.activeEntry();
+		const providerId = entry.kind === "provider" ? entry.providerId : undefined;
+		if (!providerId || !this.callbacks.onPickProviderIcon || !nativeRendering()) return undefined;
+		return ternLogo(providerId) && configuredProviderIconValue(providerId) === undefined ? undefined : providerId;
+	}
+
+	#pickProviderIcon(): void {
+		const providerId = this.iconProviderId();
+		if (providerId) this.callbacks.onPickProviderIcon?.(providerId);
+	}
+
 	#requestLogin(entry: SidebarEntry): void {
 		if (entry.providerId && entry.oauth) this.callbacks.onLoginRequest?.(entry.providerId);
 	}
@@ -2088,8 +2122,20 @@ export class ModelHubState {
 			case "manage":
 				this.#manageAccess();
 				return;
+			case "icon":
+				this.#pickProviderIcon();
+				return;
 		}
 	}
+}
+
+/** Why `name` can't be used for a new role or preset (`taken` lists names already in use), else `undefined`. */
+function nameError(name: string, taken: readonly string[]): string | undefined {
+	if (name.length === 0) return "Enter a name";
+	if (isValidModelPresetName(name)) return taken.includes(name) ? `Role "${name}" already exists` : undefined;
+	if (/\s/.test(name)) return "No spaces: use - or _ between words";
+	if (!/^[a-zA-Z]/.test(name)) return "Start with a letter";
+	return `Use only ${NAME_INPUT_HINT}`;
 }
 
 /** A browser row for `model`. */

@@ -61,6 +61,7 @@ import type { ToolCommandMounted } from "../../ui/tools/tool-command";
 import type { BlockOptions, Shell, TranscriptBlock, ViewList } from "../../ui/shell";
 import { holdSettle, mountNode } from "../../ui/shell";
 import { type ExecRun, ExecRunBlock } from "../../ui/transcript/exec-run";
+import type { FleetView } from "../../ui/fleet/types";
 import { cardExpansion } from "../../ui/transcript/expansion";
 import { PresentedBlock, presentedMode } from "../../ui/transcript/figures/presented-block";
 import { SpotlightNotice } from "../../ui/transcript/figures/spotlight";
@@ -131,6 +132,8 @@ export interface PresenterHost {
 	openSpotlight?(spotlight: SpotlightDetails, reduced: string): void;
 	/** A reply's transcript action (`retry`, `copy-answer`, …). */
 	onAssistantAction?(act: string, message: AssistantMessage | undefined, copyText?: string): void;
+	/** The session's fleet: task rows unfold as threads, prose mentions of its items become chips. */
+	readonly fleet?: FleetView;
 	/** What message faces read (prompts, custom messages, summaries). */
 	readonly messages: MessageFaceEnv;
 }
@@ -322,6 +325,7 @@ export class TranscriptPresenter {
 			turnUsage: signals.turnUsage,
 			rewound: signals.rewound,
 			thinkingRate,
+			...(this.#host.fleet ? { fleet: this.#host.fleet } : {}),
 			actions: this.#host.onAssistantAction !== undefined,
 			textRenderers: () => {
 				this.#rendererRevision();
@@ -502,12 +506,13 @@ export class TranscriptPresenter {
 			...(spec.timestamp !== undefined ? { timestamp: spec.timestamp } : {}),
 		});
 		const editMode = toolEditMode(spec.name, spec.tool);
-		if (editMode) call.setRenderContext({ editMode });
+		const fleet = (spec.name === "task" || spec.name === "wait") && builtIn ? this.#host.fleet : undefined;
+		if (editMode || fleet) call.setRenderContext({ ...(editMode ? { editMode } : {}), ...(fleet ? { fleet } : {}) });
 		const presentedId = signal(spec.id);
 		// A live `todo` result strikes the tasks it completed through on the spinner clock, which the
 		// look plays only while the block is live: the card holds its settle for the strike while it
 		// draws its look (not with tool activity hidden or a compact presentation). A replayed one
-		// does not hold (a rebuild would pin the transcript behind it).
+		// (its result dated by history) does not hold (a rebuild would pin the transcript behind it).
 		const striking = spec.name === "todo" ? signal(false) : undefined;
 		let strikeEnd: Timer | undefined;
 		const factory = () => {
@@ -565,9 +570,15 @@ export class TranscriptPresenter {
 			call,
 			updateArgs: args => call.updateArgs(args),
 			updateStreamPreview: preview => call.updateStreamPreview(preview),
-			updateResult: (result, partial) => {
-				call.updateResult(result, partial);
-				if (striking && !partial && completesTasks(result) && untrack(call.facts.startedAt) !== undefined) {
+			updateResult: (result, partial, _toolCallId, at) => {
+				call.updateResult(result, partial, at);
+				if (
+					striking &&
+					at === undefined &&
+					!partial &&
+					completesTasks(result) &&
+					untrack(call.facts.startedAt) !== undefined
+				) {
 					clearTimeout(strikeEnd);
 					striking.set(true);
 					strikeEnd = setTimeout(() => striking.set(false), TODO_STRIKE_HOLD_MS);
@@ -575,7 +586,7 @@ export class TranscriptPresenter {
 				settleIfFinal(result, partial);
 			},
 			setArgsComplete: () => call.setArgsComplete(),
-			setExecutionStarted: () => call.setExecutionStarted(),
+			setExecutionStarted: (_toolCallId, at) => call.setExecutionStarted(at),
 			parkAsBackground: () => {},
 			seal: () => {
 				call.seal();

@@ -9,7 +9,8 @@ import {
 	executeInVmContext,
 	setJsEvalWorkerFactoriesForTests,
 } from "../../src/eval/js/context-manager";
-import { executeJs, type JsResult } from "../../src/eval/js/executor";
+import type { EvalCellResult } from "../../src/eval/executor-base";
+import { executeJs } from "../../src/eval/js/executor";
 import type { ToolSession } from "../../src/tools";
 
 const cleanups: Array<() => void> = [];
@@ -118,7 +119,7 @@ interface StoppedRun {
 	/** Whether the host operation saw its cancellation. */
 	aborted: boolean;
 	/** What the caller was told. */
-	result: JsResult;
+	result: EvalCellResult;
 }
 
 /**

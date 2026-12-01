@@ -32,6 +32,7 @@ const STDERR_TAIL_BYTES = 8 * 1024;
 const KILL_GRACE_MS = 3_000;
 /** Request id of the host's own protocol negotiation; its response is not forwarded. */
 const NEGOTIATE_ID = "omp-native-host:negotiate";
+const frameDecoder = new TextDecoder();
 
 /** A spawned `omp --mode rpc` as the host drives it. */
 export interface RpcChild {
@@ -130,10 +131,10 @@ export class NativeFrameReader {
 		while (joined.byteLength - offset >= 4) {
 			const length = joined.readUInt32LE(offset);
 			if (joined.byteLength - offset - 4 < length) break;
-			messages.push(JSON.parse(joined.toString("utf8", offset + 4, offset + 4 + length)));
+			messages.push(JSON.parse(frameDecoder.decode(joined.subarray(offset + 4, offset + 4 + length))));
 			offset += 4 + length;
 		}
-		this.#buffer = joined.subarray(offset);
+		this.#buffer = offset === 0 ? joined : Buffer.from(joined.subarray(offset));
 		return messages;
 	}
 }

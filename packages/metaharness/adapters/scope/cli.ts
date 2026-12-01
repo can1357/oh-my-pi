@@ -26,6 +26,7 @@ import { parseCliThinkingLevel } from "@oh-my-pi/pi-coding-agent/thinking/levels
 import { postmortem } from "@oh-my-pi/pi-utils";
 import { discoverSharedInfra } from "@oh-my-pi/typescript-edit-benchmark/in-process-client";
 import { BENCH_SETTINGS } from "../../src/bench-settings";
+import { runInProcessCli } from "../../src/in-process-cli";
 import { renderComparison, renderReport, type ScopeResult, type ScopeRun, summarize } from "./result";
 import { loadTasks, type ScopeTask } from "./tasks";
 import { type PromptRewrite, rescoreRun, runTrial, type TrialConfig } from "./trial";
@@ -245,15 +246,4 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
 	return run(argv);
 }
 
-if (import.meta.main) {
-	postmortem.installProcessHandlers();
-	main()
-		.then(async () => {
-			// In-process sessions can leave provider keep-alive sockets open after the report is written.
-			await postmortem.quit(Number(process.exitCode ?? 0));
-		})
-		.catch(async error => {
-			process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
-			await postmortem.quit(1);
-		});
-}
+if (import.meta.main) runInProcessCli(main);
