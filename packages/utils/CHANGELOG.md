@@ -4,8 +4,9 @@
 
 ### Fixed
 
-- Fixed HTTP retry hint parsing dropping `Retry-After` HTTP-dates and delimited numeric values in response bodies and misparsing timezone-less `asctime` headers in local time ([#21184](https://github.com/can1357/oh-my-pi/pull/21184) by [@b0r1sOm4g0](https://github.com/b0r1sOm4g0)).
-- `resolveEquivalentPath` now expands Windows 8.3 short-name aliases, so short and long spellings of the same path compare as one identity ([#18305](https://github.com/can1357/oh-my-pi/issues/18305), [#21127](https://github.com/can1357/oh-my-pi/pull/21127) by [@koeria](https://github.com/koeria)).
+- Fixed HTTP retry hint parsing so `Retry-After` HTTP-date values and delimited numeric values in response bodies are recognized, and timezone-less `asctime` headers are no longer misread as local time ([#21184](https://github.com/can1357/oh-my-pi/pull/21184) by [@b0r1sOm4g0](https://github.com/b0r1sOm4g0)).
+- Fixed bash commands on the main session thread receiving the launch directory's dotenv-only values after `omp --cwd`, a resume, or a `/move` before the first command; launches from the home directory behave as before ([#21059](https://github.com/can1357/oh-my-pi/pull/21059) by [@Dangerboi](https://github.com/Dangerboi)).
+- Fixed `resolveEquivalentPath` to expand Windows 8.3 short-name aliases, so short and long spellings of the same path are treated as the same path ([#18305](https://github.com/can1357/oh-my-pi/issues/18305), [#21127](https://github.com/can1357/oh-my-pi/pull/21127) by [@koeria](https://github.com/koeria)).
 
 ## [19.4.0] - 2026-11-30
 

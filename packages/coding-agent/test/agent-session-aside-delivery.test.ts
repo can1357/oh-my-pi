@@ -296,6 +296,33 @@ describe("AgentSession aside delivery", () => {
 		},
 	);
 
+	it("runs a prompt sent during an IRC wake turn as the next turn instead of failing busy", async () => {
+		const wakeStarted = Promise.withResolvers<void>();
+		const wakeReply = Promise.withResolvers<void>();
+		const { session, mock } = createSession({
+			responses: [
+				async () => {
+					wakeStarted.resolve();
+					await wakeReply.promise;
+					return { content: ["wake reply"] };
+				},
+				{ content: ["prompt reply"] },
+			],
+			config: { agentId: "Main" },
+		});
+		await session.deliverIrcMessage(ircMessage("wake-1", "Peer", "Main", "PING_FROM_PEER"));
+		await wakeStarted.promise;
+		expect(session.isStreaming).toBe(true);
+		// No streaming behavior: the caller asked for a turn of its own, which the agent-started run must not refuse.
+		const prompted = session.prompt("CLIENT_PROMPT");
+		wakeReply.resolve();
+		expect(await prompted).toBe(true);
+		expect(mock.calls).toHaveLength(2);
+		expect(sent(mock, 0)).toContain("PING_FROM_PEER");
+		expect(sent(mock, 0)).not.toContain("CLIENT_PROMPT");
+		expect(sent(mock, 1)).toContain("CLIENT_PROMPT");
+	});
+
 	it("a user aside stranded past run completion resumes as a wake turn carrying the user text", async () => {
 		const started = Promise.withResolvers<void>();
 		const { session, mock } = createSession({ responses: [stall(started), { content: ["peer reply"] }] });

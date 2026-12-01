@@ -1,5 +1,6 @@
 import * as fsSync from "node:fs";
 import * as os from "node:os";
+import * as tty from "node:tty";
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { getModelPricingStatus, modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
@@ -131,6 +132,7 @@ import {
 import { ForkSourceNotFoundError, SessionManager, SessionMoveRefusedError } from "./session/session-manager";
 import { forkIfMovedAway } from "./session/session-transfer";
 import { shouldShowStartupSplash } from "./startup-splash";
+import { startParentWatchdog } from "./subprocess/parent-watchdog";
 import {
 	discoverSystemPromptOverride,
 	discoverTitleSystemPromptFile,
@@ -664,6 +666,13 @@ function rebuildScopedModelsInBackground(
 	);
 }
 
+/**
+ * How long an orphaned interactive process may run its hangup teardown before
+ * its parent watchdog kills it: the cleanup pass waits 10 s, or up to 120 s
+ * for an isolated task's hold (`task/isolation-runner.ts`).
+ */
+const ORPHAN_HANGUP_GRACE_MS = 150_000;
+
 async function runInteractiveMode(
 	session: AgentSession,
 	version: string,
@@ -745,6 +754,23 @@ async function runInteractiveMode(
 			settings.getGlobalSettings(),
 			settings.getProjectSettings(),
 		]);
+
+		// The terminal going away ends the session. When this process has lost
+		// its parent (the shell or terminal host exited and it was reparented)
+		// and its terminal is gone (no hangup reached it, or its teardown never
+		// ended), the watchdog raises SIGHUP for the mode's hangup teardown and
+		// kills it if it still lives after the cleanup budget. A process whose
+		// terminal is still open keeps running: its user is there. The watchdog
+		// polls on its own thread, so a blocked main thread, or an exit held by a
+		// wedged native task, cannot leave an orphan that keeps running. It is
+		// armed here, once per process: `init` runs again after `stop`, and the
+		// modes that `omp render` and tests build are not the terminal's process.
+		const terminalFds = [0, 1, 2].filter(fd => tty.isatty(fd));
+		if (process.platform !== "win32" && process.ppid > 1 && terminalFds.length > 0) {
+			startParentWatchdog(process.ppid, {
+				terminal: { fds: terminalFds, hangupGraceMs: ORPHAN_HANGUP_GRACE_MS },
+			});
+		}
 
 		await logger.time("InteractiveMode.init", () =>
 			mode.init({
@@ -2350,11 +2376,11 @@ export async function runRootCommand(
 			hydrateDeferredModelCaches,
 			startDeferredInteractiveWork,
 		} = createdSession;
-		if (isInteractive) {
+		// Long-lived hosts join the agent mesh; an RPC client (e.g. a web UI) stands in for the user.
+		if (isInteractive || isRpcMode(mode)) {
 			session.addDisposer(bindAgentMesh(sessionOptions.cwd ?? getProjectDir(), settingsInstance, session));
-		} else {
-			session.validateRetryFallbackChains();
 		}
+		if (!isInteractive) session.validateRetryFallbackChains();
 		// The preset's thinking level seeds only a fresh session; explicit levels already set `thinkingLevel`.
 		if (presetThinkingLevel !== undefined && !explicitSessionSelection && !autoResumed) {
 			applyPresetLaunchThinkingLevel(session, presetThinkingLevel, sessionOptions.thinkingLevel);

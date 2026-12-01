@@ -34,7 +34,7 @@ use crate::bash::{
 		PatOpts, Pattern,
 		glob::{SkipOpts, dirscan, glob_pattern_p, skipname},
 	},
-	store::OptId,
+	store::{OptId, StateStore, StoreError},
 };
 
 /// What `GLOBSORT` sorts matches by.
@@ -706,6 +706,30 @@ fn var_value(k: &mut super::Kernel, cx: &mut Cx<'_>, vp: &Vproc, name: &[u8]) ->
 	})
 }
 
+/// The options of a pathname expansion in `vp`'s shell: its `shopt`
+/// settings, the locale and `GLOBSORT`. `globignore` is `GLOBIGNORE`'s
+/// value; a non-empty one turns on `dotglob` (bash's `setup_glob_ignore`).
+pub fn shell_opts(
+	k: &mut super::Kernel,
+	store: &mut dyn StateStore,
+	vp: &Vproc,
+	globignore: &[u8],
+) -> Result<GlobOpts, StoreError> {
+	let sort = state::lookup(&k.root, store, vp, b"GLOBSORT")?
+		.and_then(|v| v.as_scalar())
+		.map(BString::from);
+	Ok(GlobOpts {
+		dotglob:  state::option(&mut k.root, store, vp, OptId::Dotglob)?
+			|| !ignore_patterns(globignore).is_empty(),
+		nocase:   state::option(&mut k.root, store, vp, OptId::Nocaseglob)?,
+		extglob:  state::option(&mut k.root, store, vp, OptId::Extglob)?,
+		globstar: state::option(&mut k.root, store, vp, OptId::Globstar)?,
+		skipdots: state::option(&mut k.root, store, vp, OptId::Globskipdots)?,
+		utf8:     super::locale::is_utf8(k, store, vp),
+		sort:     GlobSort::parse(sort.as_ref().map(|v| v.as_slice())),
+	})
+}
+
 /// bash's `split_ignorespec`: `GLOBIGNORE` split at the colons that are
 /// not inside a bracket expression or an extglob group, nor escaped.
 fn ignore_patterns(value: &[u8]) -> Vec<&[u8]> {
@@ -812,18 +836,10 @@ fn expand_globs_with<T>(
 	}
 	let ignore_text = var_value(k, cx, vp, b"GLOBIGNORE").unwrap_or_default();
 	let ignore_src = ignore_patterns(&ignore_text);
-	let sort_var = var_value(k, cx, vp, b"GLOBSORT");
-	let opts = GlobOpts {
-		// A non-empty `GLOBIGNORE` turns on `dotglob` (bash's
-		// `setup_glob_ignore`).
-		dotglob:  option_on(k, cx, vp, OptId::Dotglob) || !ignore_src.is_empty(),
-		nocase:   option_on(k, cx, vp, OptId::Nocaseglob),
-		extglob:  option_on(k, cx, vp, OptId::Extglob),
-		globstar: option_on(k, cx, vp, OptId::Globstar),
-		skipdots: option_on(k, cx, vp, OptId::Globskipdots),
-		utf8:     super::locale::is_utf8(k, cx.store, vp),
-		sort:     GlobSort::parse(sort_var.as_ref().map(|v| v.as_slice())),
-	};
+	let opts = shell_opts(k, cx.store, vp, &ignore_text).unwrap_or_else(|e| {
+		k.fail(e);
+		GlobOpts::default()
+	});
 	let nullglob = option_on(k, cx, vp, OptId::Nullglob);
 	let failglob = option_on(k, cx, vp, OptId::Failglob);
 	let ignore: Vec<Pattern> = ignore_src
