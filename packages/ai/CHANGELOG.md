@@ -5,6 +5,7 @@
 ### Fixed
 
 - auth-gateway forwards structured `response_format` (`json_schema`/`json_object`) to Chat Completions upstreams and returns 400 for upstreams that cannot honor it, instead of silently returning free text ([#20815](https://github.com/can1357/oh-my-pi/issues/20815))
+- After a `reasoning_extraction` refusal, Claude's retry now also leaves out reasoning another model opened its reply with as `<think>…</think>` (as GPT on the Codex endpoint sometimes does), instead of resending it ([#21112](https://github.com/can1357/oh-my-pi/pull/21112) by [@Mannan-Goyal](https://github.com/Mannan-Goyal)).
 
 ## [19.4.0] - 2026-11-30
 
@@ -34,7 +35,6 @@
 - Z.AI account ranking now handles usage reports that have multiple quota meters or no absolute credit values ([#9979](https://github.com/can1357/oh-my-pi/pull/9979) by [@aleister1102](https://github.com/aleister1102)).
 - Pi-native streaming now honors a configured `Authorization` header regardless of capitalization and falls back to the API key when the header is missing or empty ([#20472](https://github.com/can1357/oh-my-pi/pull/20472) by [@enieuwy](https://github.com/enieuwy)).
 - Requests canceled while they are being prepared are no longer sent, even when a custom `fetch` ignores abort signals ([#20673](https://github.com/can1357/oh-my-pi/pull/20673) by [@sjawhar](https://github.com/sjawhar)).
-- After a `reasoning_extraction` refusal, Claude's retry now also leaves out reasoning another model opened its reply with as `<think>…</think>` (as GPT on the Codex endpoint sometimes does), instead of resending it ([#21112](https://github.com/can1357/oh-my-pi/pull/21112) by [@Mannan-Goyal](https://github.com/Mannan-Goyal)).
 
 ## [19.3.0] - 2026-11-28
 
