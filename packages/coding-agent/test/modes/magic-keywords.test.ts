@@ -50,7 +50,6 @@ describe("orchestrate notice", () => {
 
 describe("workflow notice", () => {
 	const base = {
-		taskBatch: true,
 		scoutAvailable: true,
 		evalTools: true,
 		py: true,

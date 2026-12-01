@@ -13,6 +13,7 @@ import { defaultLocalModelInitializer, type StandardEmbeddingModel } from "@oh-m
 import { logger } from "@oh-my-pi/pi-utils";
 import { claimWorkerStdout, type WorkerStdout } from "../daemon/modules/speech-frames";
 import { startParentWatchdog } from "../subprocess/parent-watchdog";
+import { lineReader } from "../utils/line-reader";
 import type { MnemopiEmbedModelId, MnemopiEmbedWorkerInbound, MnemopiEmbedWorkerOutbound } from "./embed-protocol";
 
 /** The reply channel, claimed when the worker starts. */
@@ -108,36 +109,27 @@ export async function startMnemopiEmbedWorker(): Promise<void> {
 	stdout = claimWorkerStdout();
 	// A native embed can pin the main thread; the watchdog thread still notices a dead daemon.
 	if (process.ppid > 1) startParentWatchdog(process.ppid);
-	const decoder = new TextDecoder();
-	let buffered = "";
-	for await (const chunk of Bun.stdin.stream()) {
-		buffered += decoder.decode(chunk, { stream: true });
-		let newline = buffered.indexOf("\n");
-		while (newline >= 0) {
-			const line = buffered.slice(0, newline).trim();
-			buffered = buffered.slice(newline + 1);
-			newline = buffered.indexOf("\n");
-			if (!line) continue;
-			let message: MnemopiEmbedWorkerInbound;
-			try {
-				message = JSON.parse(line) as MnemopiEmbedWorkerInbound;
-			} catch (error) {
-				logger.warn("mnemopi-embed: malformed request line", { error: String(error) });
-				continue;
-			}
-			switch (message.type) {
-				case "ping":
-					send({ type: "pong", id: message.id });
-					break;
-				case "init":
-					void handleInit(message);
-					break;
-				case "embed":
-					void handleEmbed(message);
-					break;
-			}
+	const feed = lineReader(line => {
+		let message: MnemopiEmbedWorkerInbound;
+		try {
+			message = JSON.parse(line) as MnemopiEmbedWorkerInbound;
+		} catch (error) {
+			logger.warn("mnemopi-embed: malformed request line", { error: String(error) });
+			return;
 		}
-	}
+		switch (message.type) {
+			case "ping":
+				send({ type: "pong", id: message.id });
+				break;
+			case "init":
+				void handleInit(message);
+				break;
+			case "embed":
+				void handleEmbed(message);
+				break;
+		}
+	});
+	for await (const chunk of Bun.stdin.stream()) feed(chunk);
 	// The daemon went away: die without running the onnxruntime finalizer.
 	process.kill(process.pid, "SIGKILL");
 }

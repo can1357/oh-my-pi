@@ -232,6 +232,31 @@ export function isRateLimitedGhError(err: unknown): boolean {
 	return err instanceof ToolError && GH_RATE_LIMIT_ERROR_PATTERN.test(err.message);
 }
 
+/** Consecutive poll-failure budget of a CI watch: rate-limited polls back off and retry, anything else rethrows. */
+export class PollFailureBackoff {
+	#failures = 0;
+	readonly #signal: AbortSignal | undefined;
+
+	constructor(signal: AbortSignal | undefined) {
+		this.#signal = signal;
+	}
+
+	/** Rethrow `err` unless it is a rate limit within the failure budget; otherwise wait the slow interval to retry. */
+	async handle(err: unknown): Promise<void> {
+		if (this.#signal?.aborted) throw err;
+		this.#failures += 1;
+		if (!isRateLimitedGhError(err) || this.#failures > RUN_WATCH_MAX_POLL_FAILURES) throw err;
+		// Rate-limited: back off with the slow interval and retry instead of
+		// discarding the whole watch (and its accumulated context).
+		await scheduler.wait(RUN_WATCH_INTERVAL_SLOW * 1000, { signal: this.#signal });
+	}
+
+	/** A poll succeeded: the next failure starts a fresh budget. */
+	reset(): void {
+		this.#failures = 0;
+	}
+}
+
 export function parseTimestampMs(value: string | undefined): number | undefined {
 	if (!value) {
 		return undefined;
@@ -760,15 +785,7 @@ export async function executeRunWatch(
 	// authenticated REST quota.
 	const currentIntervalSeconds = () =>
 		Date.now() - watchStartMs < RUN_WATCH_FAST_WINDOW_MS ? RUN_WATCH_INTERVAL_DEFAULT : RUN_WATCH_INTERVAL_SLOW;
-	let consecutivePollFailures = 0;
-	const handlePollError = async (err: unknown): Promise<void> => {
-		if (signal?.aborted) throw err;
-		consecutivePollFailures += 1;
-		if (!isRateLimitedGhError(err) || consecutivePollFailures > RUN_WATCH_MAX_POLL_FAILURES) throw err;
-		// Rate-limited: back off with the slow interval and retry instead of
-		// discarding the whole watch (and its accumulated context).
-		await scheduler.wait(RUN_WATCH_INTERVAL_SLOW * 1000, { signal });
-	};
+	const pollFailures = new PollFailureBackoff(signal);
 	if (runReference.runId !== undefined) {
 		const runId = runReference.runId;
 		let pollCount = 0;
@@ -781,10 +798,10 @@ export async function executeRunWatch(
 			try {
 				run = await fetchRunSnapshot(session.cwd, repo, runId, signal);
 			} catch (err) {
-				await handlePollError(err);
+				await pollFailures.handle(err);
 				continue;
 			}
-			consecutivePollFailures = 0;
+			pollFailures.reset();
 			const details = buildRunWatchDetails(repo, run, {
 				state: "watching",
 				pollCount,
@@ -890,6 +907,13 @@ export async function executeRunWatch(
 	}
 	let pollCount = 0;
 	let settledSuccessSignature: string | undefined;
+	/** Show the commit's runs with a note while the watch keeps waiting. */
+	const emitCommitNote = (runs: GhRunSnapshot[], note: string): void => {
+		onUpdate?.({
+			content: [{ type: "text", text: formatCommitRunWatchSnapshot(repo, headSha, branch, runs, pollCount, note) }],
+			details: buildCommitRunWatchDetails(repo, headSha, branch, runs, { state: "watching", pollCount, note }),
+		});
+	};
 	let everSawRuns = false;
 	const completedRunJobsCache = new Map<number, GhRunJobSnapshot[]>();
 
@@ -901,10 +925,10 @@ export async function executeRunWatch(
 		try {
 			runs = await fetchRunsForCommit(session.cwd, repo, headSha, signal, completedRunJobsCache);
 		} catch (err) {
-			await handlePollError(err);
+			await pollFailures.handle(err);
 			continue;
 		}
-		consecutivePollFailures = 0;
+		pollFailures.reset();
 		if (runs.length > 0) everSawRuns = true;
 		const details = buildCommitRunWatchDetails(repo, headSha, branch, runs, {
 			state: "watching",
@@ -920,19 +944,7 @@ export async function executeRunWatch(
 			let failedPairs = runs.flatMap(run => run.jobs.filter(isFailedJob).map(job => ({ run, job })));
 			if (graceSeconds > 0) {
 				const note = `Failure detected. Waiting ${graceSeconds}s to capture concurrent failures before fetching logs.`;
-				onUpdate?.({
-					content: [
-						{
-							type: "text",
-							text: formatCommitRunWatchSnapshot(repo, headSha, branch, runs, pollCount, note),
-						},
-					],
-					details: buildCommitRunWatchDetails(repo, headSha, branch, runs, {
-						state: "watching",
-						pollCount,
-						note,
-					}),
-				});
+				emitCommitNote(runs, note);
 				await scheduler.wait(graceSeconds * 1000, { signal });
 				try {
 					const refetched = await fetchRunsForCommit(session.cwd, repo, headSha, signal, completedRunJobsCache);
@@ -983,19 +995,7 @@ export async function executeRunWatch(
 			settledSuccessSignature = signature;
 			const confirmWaitSeconds = currentIntervalSeconds();
 			const note = `All known workflow runs completed successfully. Waiting ${confirmWaitSeconds}s to ensure no additional runs appear for this commit.`;
-			onUpdate?.({
-				content: [
-					{
-						type: "text",
-						text: formatCommitRunWatchSnapshot(repo, headSha, branch, runs, pollCount, note),
-					},
-				],
-				details: buildCommitRunWatchDetails(repo, headSha, branch, runs, {
-					state: "watching",
-					pollCount,
-					note,
-				}),
-			});
+			emitCommitNote(runs, note);
 			await scheduler.wait(confirmWaitSeconds * 1000, { signal });
 			continue;
 		}

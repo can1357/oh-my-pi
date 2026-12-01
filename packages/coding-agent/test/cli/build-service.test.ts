@@ -51,26 +51,27 @@ describe("build service answers", () => {
 		});
 	});
 
-	it("rejects answers that cannot be installed safely", () => {
-		const file = (fields: Record<string, unknown>) => ({ file: { ...(answer().file as object), ...fields } });
-		const parse = (body: Record<string, unknown>) => parseBuildAnswer(body, OMP_BUILD, host);
-		expect(() => parse(answer(file({ sha256: sha("new").toUpperCase() })))).toThrow("invalid sha256");
-		expect(() => parse(answer(file({ sha256: "abc" })))).toThrow("invalid sha256");
-		expect(() => parse(answer(file({ size: 0 })))).toThrow("invalid size");
-		expect(() => parse(answer(file({ name: "omp-darwin-x64" })))).toThrow("omp-darwin-x64 is not omp-darwin-arm64");
-		expect(() => parse(answer({ download: "http://r2.test/omp" }))).toThrow("no HTTPS download");
-		expect(() => parse(answer({ build: { version: "latest" } }))).toThrow("no valid version");
+	const file = (fields: Record<string, unknown>) => ({ file: { ...(answer().file as object), ...fields } });
+	const patch = (fields: Record<string, unknown>) => ({ patch: { ...(answer().patch as object), ...fields } });
+	const parse = (body: Record<string, unknown>) => parseBuildAnswer(body, OMP_BUILD, host);
+
+	it.each([
+		[file({ sha256: sha("new").toUpperCase() }), "invalid sha256"],
+		[file({ sha256: "abc" }), "invalid sha256"],
+		[file({ size: 0 }), "invalid size"],
+		[file({ name: "omp-darwin-x64" }), "omp-darwin-x64 is not omp-darwin-arm64"],
+		[{ download: "http://r2.test/omp" }, "no HTTPS download"],
+		[{ build: { version: "latest" } }, "no valid version"],
+	])("rejects an answer that cannot be installed safely (%j)", (overrides, error) => {
+		expect(() => parse(answer(overrides))).toThrow(error);
 	});
 
-	it("installs the whole file when the patch is incomplete or not a file patch", () => {
-		const parse = (body: Record<string, unknown>) => parseBuildAnswer(body, OMP_BUILD, host);
-		const { url: _url, ...withoutUrl } = answer().patch as Record<string, unknown>;
-		expect(parse(answer({ patch: withoutUrl })).patch).toBeUndefined();
-		expect(parse(answer({ patch: { ...(answer().patch as object), format: "tree" } })).patch).toBeUndefined();
-		expect(
-			parse(answer({ patch: { ...(answer().patch as object), url: "http://r2.test/p" } })).patch,
-		).toBeUndefined();
-	});
+	it.each([patch({ url: undefined }), patch({ format: "tree" }), patch({ url: "http://r2.test/p" })])(
+		"installs the whole file when the patch is incomplete or not a file patch (%j)",
+		overrides => {
+			expect(parse(answer(overrides)).patch).toBeUndefined();
+		},
+	);
 });
 
 describe("build service targets", () => {
@@ -85,24 +86,12 @@ describe("build service targets", () => {
 		expect(resolve("win32", "x64", false)).toEqual({ target: "windows-x86_64", fileName: "omp-windows-x64.exe" });
 	});
 
-	it("does not mistake an installed musl loader for a glibc host", () => {
-		expect(
-			isMuslLinuxForTest({
-				platform: "linux",
-				alpineRelease: false,
-				lddOutput: "ldd (Ubuntu GLIBC 2.39-0ubuntu8.7) 2.39",
-			}),
-		).toBe(false);
-	});
-
-	it("recognizes a musl host from ldd output", () => {
-		expect(
-			isMuslLinuxForTest({
-				platform: "linux",
-				alpineRelease: false,
-				lddOutput: "musl libc (x86_64)",
-			}),
-		).toBe(true);
+	it.each([
+		// An installed musl loader must not turn a glibc host into a musl one.
+		["ldd (Ubuntu GLIBC 2.39-0ubuntu8.7) 2.39", false],
+		["musl libc (x86_64)", true],
+	])("classifies ldd output %j as musl=%p", (lddOutput, musl) => {
+		expect(isMuslLinuxForTest({ platform: "linux", alpineRelease: false, lddOutput })).toBe(musl);
 	});
 });
 
@@ -134,12 +123,13 @@ describe("fetchBuild", () => {
 			},
 		);
 
-		expect(requests).toHaveLength(1);
-		expect(requests[0].url).toBe(
-			"https://build.test/api/products/omp/latest/macos-arm64?channel=canary&from_version=18.8.8",
-		);
-		expect(requests[0].userAgent).toBe(`omp/${VERSION}`);
-		expect(requests[0].signal).toBeInstanceOf(AbortSignal);
+		expect(requests).toEqual([
+			{
+				url: "https://build.test/api/products/omp/latest/macos-arm64?channel=canary&from_version=18.8.8",
+				userAgent: `omp/${VERSION}`,
+				signal: expect.any(AbortSignal),
+			},
+		]);
 		expect(build.patch?.fromVersion).toBe("18.8.8");
 	});
 
@@ -187,6 +177,10 @@ describe("downloadBuildFile", () => {
 		return path.join(temp.path(), "omp-linux-x64");
 	}
 
+	/** A body that serves one pull at a time (no read-ahead). */
+	const lazyBody = (pull: (controller: ReadableStreamDefaultController<Uint8Array>) => void) =>
+		new Response(new ReadableStream<Uint8Array>({ pull }, { highWaterMark: 0 }));
+
 	it("writes a download only after its size and digest match", async () => {
 		const targetPath = await target();
 
@@ -229,66 +223,42 @@ describe("downloadBuildFile", () => {
 	it("aborts the response stream as soon as it exceeds the expected size", async () => {
 		const targetPath = await target();
 		let pulls = 0;
-		const body = new ReadableStream<Uint8Array>(
-			{
-				pull(controller) {
-					pulls++;
-					controller.enqueue(new Uint8Array(pulls === 1 ? 2 : 1));
-					if (pulls === 2) controller.close();
-				},
-			},
-			{ highWaterMark: 0 },
-		);
+		const fetchImpl = async () =>
+			lazyBody(controller => {
+				pulls++;
+				controller.enqueue(new Uint8Array(pulls === 1 ? 2 : 1));
+				if (pulls === 2) controller.close();
+			});
 
-		await expect(
-			downloadBuildFile({ url, targetPath, size: 1, sha256, fetchImpl: async () => new Response(body) }),
-		).rejects.toThrow("received at least 2");
+		await expect(downloadBuildFile({ url, targetPath, size: 1, sha256, fetchImpl })).rejects.toThrow(
+			"received at least 2",
+		);
 		expect(pulls).toBe(1);
 		expect(await Bun.file(targetPath).exists()).toBe(false);
 	});
 
 	it("wraps a timeout during body streaming with a friendly message", async () => {
 		const targetPath = await target();
-		const body = new ReadableStream<Uint8Array>(
-			{
-				pull(controller) {
-					controller.enqueue(new Uint8Array(1));
-					controller.error(new DOMException("The operation timed out.", "TimeoutError"));
-				},
-			},
-			{ highWaterMark: 0 },
-		);
+		const fetchImpl = async () =>
+			lazyBody(controller => {
+				controller.enqueue(new Uint8Array(1));
+				controller.error(new DOMException("The operation timed out.", "TimeoutError"));
+			});
 
 		await expect(
-			downloadBuildFile({
-				url,
-				targetPath,
-				size: Buffer.byteLength(content),
-				sha256,
-				fetchImpl: async () => new Response(body),
-			}),
+			downloadBuildFile({ url, targetPath, size: Buffer.byteLength(content), sha256, fetchImpl }),
 		).rejects.toThrow(`Timed out downloading ${url} after 15 minutes`);
 		expect(await Bun.file(targetPath).exists()).toBe(false);
 	});
 
-	it("removes downloads whose size or digest does not match", async () => {
+	it.each([
+		[Buffer.byteLength(content) + 1, sha256, "size mismatch"],
+		[Buffer.byteLength(content), Bun.SHA256.hash("different binary", "hex"), "digest mismatch"],
+	])("removes a download whose size or digest does not match (%p)", async (size, digest, error) => {
 		const targetPath = await target();
-		const fetchImpl = async () => new Response(content);
-
 		await expect(
-			downloadBuildFile({ url, targetPath, size: Buffer.byteLength(content) + 1, sha256, fetchImpl }),
-		).rejects.toThrow("size mismatch");
-		expect(await Bun.file(targetPath).exists()).toBe(false);
-
-		await expect(
-			downloadBuildFile({
-				url,
-				targetPath,
-				size: Buffer.byteLength(content),
-				sha256: Bun.SHA256.hash("different binary", "hex"),
-				fetchImpl,
-			}),
-		).rejects.toThrow("digest mismatch");
+			downloadBuildFile({ url, targetPath, size, sha256: digest, fetchImpl: async () => new Response(content) }),
+		).rejects.toThrow(error);
 		expect(await Bun.file(targetPath).exists()).toBe(false);
 	});
 });

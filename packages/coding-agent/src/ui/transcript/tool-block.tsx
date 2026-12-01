@@ -38,9 +38,15 @@ import {
 	toolIntentLabel,
 } from "@oh-my-pi/pi-wire";
 import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
+import { truncate } from "@oh-my-pi/pi-tui/text/width";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import { type AgentActivityStatus, toolCallSummary } from "../../modes/view-model/overlays/agent-activity";
+import { readImageHeaderDimensions } from "../../utils/image-resize";
 import { readMediaPath } from "../../session/transcript/tool-execution";
 import { type ShellInspectorSource, shellVizEventAction } from "../apps/shell-visualizer/model";
+import { sanitizeDisplaySingleLine } from "../../extensibility/inventory/display-text";
+import { recentActivityLine } from "../overlays/pickers/agent-hub-model";
+import type { HubRecentLine } from "../styles/pickers/agent-hub";
 import type { ToolTerm } from "../styles/tools/look";
 import type { ToolActivity, ToolPresenter, ToolResult, ToolView, ToolViewState } from "../tools/contract";
 import { defaultPresenter } from "../tools/default";
@@ -53,6 +59,16 @@ import { presenterRows } from "./figures/presented-block";
 import { RESULT_IMAGE_ROLE } from "./image-links";
 import { ShellVizState } from "./shell-viz-state";
 import type { ToolCommandResolver } from "../tools/tool-command";
+import type { ShellRanIn } from "../tools/bash";
+import { type FleetButton, FleetButtons } from "../fleet/thread";
+
+/** A background job's card unfolded as its thread (`tray.thread`): its actions and reveal counter. */
+export interface ToolThread {
+	/** Bumped each time the thread is asked for: the host scrolls the card into view. */
+	readonly reveal: number;
+	/** Cancel or Re-run, then Fold (`omp.job.acts`). */
+	readonly buttons: readonly FleetButton[];
+}
 
 /** An extension presenter's own compact row: its label and the rows below it (theme-token spans kept). */
 export interface CompactRow {
@@ -61,10 +77,12 @@ export interface CompactRow {
 }
 
 /**
- * How an extension transcript presenter wants a call shown: as usual, as a
- * compact line (optionally with its own label and rows), or not at all.
+ * How a call shows: as usual, as an extension presenter's compact line
+ * (optionally with its own label and rows), as its recent-activity row
+ * (`concise`: `display.toolActivity: concise` when no presenter answered), or
+ * not at all.
  */
-export type ToolPresentation = "full" | "compact" | "hidden" | { readonly compact: CompactRow };
+export type ToolPresentation = "full" | "compact" | "concise" | "hidden" | { readonly compact: CompactRow };
 
 /** A tool result as the transcript receives it (images included). */
 export interface ToolCallResult extends ToolResult {
@@ -97,6 +115,8 @@ export interface ToolCallOptions {
 	readonly inspectShell?: (source: ShellInspectorSource) => { close(): void };
 	/** Draw MCP text results as Markdown (`mcp.renderMarkdownResults`; default off). */
 	readonly mcpMarkdown?: boolean;
+	/** Wall-clock ms the model made the call (a replayed call's message time); defaults to now. */
+	readonly timestamp?: number;
 }
 
 /** Wire names of MCP tools (`mcp__<server>_<tool>`). */
@@ -138,12 +158,26 @@ function resultTrace(result: ToolCallResult, held: ShellTrace | undefined): Shel
 	return isShellTrace(details.trace) ? details.trace : undefined;
 }
 
+/**
+ * Where the run behind a held trace ran: the result's own directory, else the one `held` from an
+ * earlier frame (an aborted run's error result carries no details).
+ */
+function resultRanIn(result: ToolCallResult, held: ShellRanIn | undefined): ShellRanIn | undefined {
+	const details = result.details;
+	if (typeof details !== "object" || details === null || !("cwd" in details)) return held;
+	if (typeof details.cwd !== "string") return held;
+	const separator = "cdSeparator" in details && details.cdSeparator === ";" ? ";" : undefined;
+	return separator ? { cwd: details.cwd, cdSeparator: separator } : { cwd: details.cwd };
+}
+
 /** A tool call's live state and its presenter's view of it. */
 export class ToolCall {
 	readonly id: string;
 	readonly name: string;
 	readonly label: string;
 	readonly presenter: ToolPresenter;
+	/** Wall-clock ms the model made the call (the concise row's clock). */
+	readonly calledAt: number;
 	readonly #now: () => number;
 	readonly #args: Signal<unknown>;
 	readonly #argsComplete = signal(false);
@@ -160,6 +194,10 @@ export class ToolCall {
 	readonly #presentation = signal<ToolPresentation>("full");
 	readonly #renderContext = signal<Readonly<Record<string, unknown>> | undefined>(undefined);
 	readonly #streamPreview = signal<unknown>(undefined);
+	/** Unfolded as a job's thread. */
+	readonly #thread = signal<ToolThread | undefined>(undefined);
+	/** A wait card's job whose output its console shows (its tile clicked). */
+	readonly #openJob = signal<string | undefined>(undefined);
 	readonly #resolveToolCommand: ToolCallOptions["resolveToolCommand"];
 	/** A bash call's shell-viz state (undefined: another tool, or visualization off). */
 	readonly #shell: ShellVizState | undefined;
@@ -170,6 +208,8 @@ export class ToolCall {
 	readonly #shellTouched = signal(0);
 	/** The last trace a result carried: a later result without one (an abort) keeps presenting it. */
 	#shellTrace: ShellTrace | undefined;
+	/** The last directory a result said the run ran in, held as the trace is. */
+	#shellRanIn: ShellRanIn | undefined;
 
 	/** What presenters see. */
 	readonly state: Accessor<ToolViewState>;
@@ -189,6 +229,7 @@ export class ToolCall {
 					}) as ToolPresenter)
 				: defaultPresenter);
 		this.#now = options.now ?? Date.now;
+		this.calledAt = options.timestamp ?? this.#now();
 		this.#args = signal(options.args ?? {});
 		this.#resolveToolCommand = options.resolveToolCommand;
 		this.#inspectShell = options.inspectShell;
@@ -249,21 +290,22 @@ export class ToolCall {
 		this.#argsComplete.set(true);
 	}
 
-	/** The call began executing. */
-	setExecutionStarted(): void {
-		if (this.#startedAt.peek() === undefined) this.#startedAt.set(this.#now());
+	/** The call began executing, at `at` (wall-clock ms: a replayed call's persisted start; default now). */
+	setExecutionStarted(at?: number): void {
+		if (this.#startedAt.peek() === undefined) this.#startedAt.set(at ?? this.#now());
 		this.#argsComplete.set(true);
 	}
 
-	/** A progress frame (`partial`) or the final result. */
-	updateResult(result: ToolCallResult, partial: boolean): void {
+	/** A progress frame (`partial`) or the final result, settled at `at` (wall-clock ms: a replayed result's time; default now). */
+	updateResult(result: ToolCallResult, partial: boolean, at?: number): void {
 		const old = this.#shellTrace;
 		const trace = this.#shell && resultTrace(result, old);
 		this.#shellTrace = trace || undefined;
+		if (this.#shell) this.#shellRanIn = resultRanIn(result, this.#shellRanIn);
 		this.#result.set(result);
 		if (trace && trace !== old) this.#shell?.adopt(old, trace);
 		this.#partial.set(partial);
-		if (!partial && this.#settledAt.peek() === undefined) this.#settledAt.set(this.#now());
+		if (!partial && this.#settledAt.peek() === undefined) this.#settledAt.set(at ?? this.#now());
 	}
 
 	/** The transcript's expand state (ctrl+o); resets any native fold. */
@@ -370,7 +412,8 @@ export class ToolCall {
 	 * What the transcript threads to the presenter: the tool's label, the
 	 * shell viewport (bash: output, expand state, preview rows, timeout,
 	 * tool command lookup; eval: output once a result exists), whether a task
-	 * has its result, a streaming edit preview, plus whatever the host set.
+	 * has its result, a wait card's open console, a streaming edit preview,
+	 * plus whatever the host set.
 	 */
 	#buildRenderContext(): Readonly<Record<string, unknown>> {
 		const context: Record<string, unknown> = { label: this.label };
@@ -389,6 +432,8 @@ export class ToolCall {
 			const presentation = this.#shellPresentation();
 			if (presentation && this.#shell) {
 				context.shellPresentation = presentation;
+				// Mirrors #presentShell: a traced presentation shows the script after any hoisted `cd`.
+				if (result && this.#shellTrace) context.shellRanIn = this.#shellRanIn ?? {};
 				context.shellReplayEpoch = this.#shell.replayEpoch();
 				context.shellStep = { focus: [] };
 				context.shellEvent = this.#shellEvent;
@@ -400,15 +445,34 @@ export class ToolCall {
 		} else if (this.name === "task") {
 			context.hasResult = result !== undefined;
 			context.nowMs = untrack(() => this.#now());
+		} else if (this.name === "wait") {
+			context.openJob = this.#openJob();
+			context.toggleJob = this.#toggleJob;
 		}
 		const preview = this.#streamPreview();
 		if (preview !== undefined) context.streamPreview = preview;
 		return { ...context, ...this.#renderContext() };
 	}
 
+	/** A wait card's tile click: show job `id`'s console, or close it when it shows. */
+	readonly #toggleJob = (id: string): void => {
+		this.#openJob.update(open => (open === id ? undefined : id));
+	};
+
 	/** Tool-specific context threaded to the presenter. */
 	setRenderContext(context: Readonly<Record<string, unknown>> | undefined): void {
 		this.#renderContext.set(context);
+	}
+
+	/** The job thread the card is unfolded as (reactive). */
+	readonly thread = (): ToolThread | undefined => this.#thread();
+
+	/** Unfold the card as a job's thread (and show it), or fold it back (`undefined`). */
+	setThread(thread: ToolThread | undefined): void {
+		const was = this.#thread.peek();
+		this.#thread.set(thread);
+		if (thread && thread.reveal !== was?.reveal) this.toggle(false);
+		else if (!thread && was) this.toggle(true);
 	}
 
 	/**
@@ -456,7 +520,12 @@ export class ToolCall {
 			shellTouched: this.#shellTouched,
 			activityVisible: this.#activityVisible,
 			showImages: this.#showImages,
-			presentation: () => (this.#expanded() ? "full" : this.#presentation()),
+			presentation: () => {
+				const presentation = this.#presentation();
+				// A concise row the user unfolds (Ctrl+O, or natively) opens into its full card.
+				if (this.#expanded() || (presentation === "concise" && this.#fold() === false)) return "full";
+				return presentation;
+			},
 			activity: () => this.activity(),
 			running: () => !this.#sealed() && (this.#result() === undefined || this.#partial()),
 			args: this.#args,
@@ -500,18 +569,14 @@ function withImagesAsText(result: ToolCallResult): ToolCallResult {
 /** `[Image: [image/png] 1x1]`. */
 export function imagePlaceholder(block: { readonly data?: string; readonly mimeType?: string }): string {
 	const mime = block.mimeType ?? "image";
-	const size = block.data ? imageSize(block.data) : undefined;
+	const size = block.data ? imageSize(Buffer.from(block.data, "base64")) : undefined;
 	return `[Image: [${mime}]${size ? ` ${size.w}x${size.h}` : ""}]`;
 }
 
-/** Pixel size of a base64 PNG/GIF/JPEG, when its header says. */
-export function imageSize(base64: string): { w: number; h: number } | undefined {
-	const bytes = Buffer.from(base64.slice(0, 64), "base64");
-	if (bytes.length >= 24 && bytes[0] === 0x89 && bytes[1] === 0x50)
-		return { w: bytes.readUInt32BE(16), h: bytes.readUInt32BE(20) };
-	if (bytes.length >= 10 && bytes[0] === 0x47 && bytes[1] === 0x49)
-		return { w: bytes.readUInt16LE(6), h: bytes.readUInt16LE(8) };
-	return undefined;
+/** Pixel size of decoded PNG/JPEG/GIF/WebP bytes, when the header says. */
+export function imageSize(bytes: Uint8Array): { w: number; h: number } | undefined {
+	const size = readImageHeaderDimensions(bytes);
+	return size ? { w: size.width, h: size.height } : undefined;
 }
 
 /** Call view then result view: the result's head facts win; bodies stack. */
@@ -560,6 +625,8 @@ export interface ToolNodeProps {
 	readonly tools?: ToolView["tools"];
 	/** The model's intent line (the call's `i` arg): Tern shows it while running and as the head's tooltip. */
 	readonly intent?: string;
+	/** What a shell call did through its filesystem; absent when it touched nothing. */
+	readonly access?: TspToolProps["access"];
 	readonly term: ToolTerm;
 }
 
@@ -582,6 +649,8 @@ export interface ToolNodeInput {
 	readonly presentation?: ToolPresentation;
 	/** The compact row's summary. */
 	readonly activity?: ToolActivity;
+	/** The concise row (presentation `concise`). */
+	readonly activityLine?: HubRecentLine;
 	/** Still executing (no settled result, not sealed). */
 	readonly running?: boolean;
 	readonly hasBody: boolean;
@@ -673,6 +742,7 @@ export function toolNodeProps(input: ToolNodeInput): ToolNodeProps {
 	const settled = status !== "pending" && status !== "running";
 	const tone: TspTone | undefined = input.interruptSkip ? "info" : view?.tone;
 	const inline = compact || view?.inline === true;
+	const concise = presentation === "concise" ? input.activityLine : undefined;
 	return {
 		name: input.name,
 		title: head?.title ?? view?.label ?? input.label,
@@ -681,17 +751,24 @@ export function toolNodeProps(input: ToolNodeInput): ToolNodeProps {
 		collapsible,
 		...(input.id !== undefined ? { propKey: input.id } : {}),
 		role: `omp.tool.${input.name}`,
+		// A concise row heads with its summary alone: the command, links and facts stay in the card.
 		...(compactSpec?.label !== undefined
 			? { target: compactSpec.label, targetKind: "text" as const }
+			: concise
+				? { target: concise.summary, targetKind: "text" as const }
+				: {
+						target: head?.target,
+						targetKind: head?.targetKind,
+					}),
+		...(concise
+			? {}
 			: {
-					target: head?.target,
-					targetKind: head?.targetKind,
+					lang: head?.lang,
+					command: head?.command,
+					href: head?.href,
+					meta: head?.meta,
+					badges: head?.badges,
 				}),
-		lang: head?.lang,
-		command: head?.command,
-		href: head?.href,
-		meta: head?.meta,
-		badges: head?.badges,
 		age: status === "running" ? (input.elapsedMs ?? 0) : undefined,
 		took: settled && input.elapsedMs !== undefined ? input.elapsedMs : undefined,
 		exit: head?.exit,
@@ -702,14 +779,16 @@ export function toolNodeProps(input: ToolNodeInput): ToolNodeProps {
 		hidden: input.hidden || presentation === "hidden" ? true : undefined,
 		tools: view?.tools,
 		intent: callIntent(input.args),
+		access: view?.access,
 		term: {
 			args: input.args,
 			...view?.term,
 			label: input.label,
 			expanded: input.expanded,
 			...(input.startedAt !== undefined ? { startedAt: input.startedAt } : {}),
-			...(compact ? { compact: compactSpec ? "label" : "bare" } : {}),
+			...(compact ? { compact: compactSpec ? "label" : presentation === "concise" ? "concise" : "bare" } : {}),
 			...(input.activity ? { activity: input.activity } : {}),
+			...(input.activityLine ? { activityLine: input.activityLine } : {}),
 			...(input.running ? { running: true } : {}),
 			...(view?.inline ? { inline: true } : {}),
 			...(input.showImages === false ? { showImages: false } : {}),
@@ -721,12 +800,13 @@ export function toolNodeProps(input: ToolNodeInput): ToolNodeProps {
 /** A result's images as `image` nodes (shown under the body while images are on). */
 function imageNodes(result: ToolCallResult | undefined): JSXNode {
 	return resultImages(result).map((image, index) => {
-		const size = imageSize(image.data);
+		const bytes = Buffer.from(image.data, "base64");
+		const size = imageSize(bytes);
 		return (
 			<image
 				key={`img${index}`}
 				term={inlineImageTerm({ role: RESULT_IMAGE_ROLE })}
-				blob={registerBlob(Buffer.from(image.data, "base64"), image.mimeType ?? "image/png")}
+				blob={registerBlob(bytes, image.mimeType ?? "image/png")}
 				alt={image.mimeType}
 				w={size?.w}
 				h={size?.h}
@@ -750,6 +830,8 @@ export function ToolBlock(props: { readonly call: ToolCall }): JSXNode {
 	const body = structural((): JSXNode => {
 		const presentation = facts.presentation();
 		if (typeof presentation === "object") return compactBody(presentation);
+		// A concise row carries no body: unfolding it presents the full card, which builds its own.
+		if (presentation === "concise") return undefined;
 		const view = call.view();
 		// Result images show under the body unless the view draws them itself.
 		const drawsImages = flattenNodes(view?.body).some(node => {
@@ -764,6 +846,7 @@ export function ToolBlock(props: { readonly call: ToolCall }): JSXNode {
 	});
 	const bodyNodes = structural(() => flattenNodes(body()));
 	const imageLinks = computed(() => imagePlaceholderLinks(facts.result()));
+	const activityLine = computed(() => (facts.presentation() === "concise" ? conciseLine(call) : undefined));
 	const nodeProps = computed(() => {
 		const state = call.state();
 		const result = facts.result();
@@ -785,6 +868,7 @@ export function ToolBlock(props: { readonly call: ToolCall }): JSXNode {
 				(call.name === "wait" && result !== undefined && !facts.partial() && isInterruptSkip(result)),
 			presentation: facts.presentation(),
 			activity: facts.activity(),
+			activityLine: activityLine(),
 			running: facts.running(),
 			hasBody: bodyNodes().length > 0,
 			streamsBody: call.presenter.streamsBody,
@@ -823,6 +907,7 @@ export function ToolBlock(props: { readonly call: ToolCall }): JSXNode {
 			badges={prop("badges")}
 			age={prop("age")}
 			took={prop("took")}
+			at={call.calledAt}
 			exit={prop("exit")}
 			note={prop("note")}
 			collapsed={prop("collapsed")}
@@ -831,12 +916,82 @@ export function ToolBlock(props: { readonly call: ToolCall }): JSXNode {
 			hidden={prop("hidden")}
 			tools={prop("tools")}
 			intent={prop("intent")}
+			access={prop("access")}
 			term={prop("term")}
+			reveal={() => {
+				const reveal = call.thread()?.reveal ?? 0;
+				return reveal > 0 ? { at: "nearest", n: reveal } : undefined;
+			}}
 			onToggle={collapsed => call.toggle(collapsed)}
 		>
 			{() => body()}
+			{() => {
+				const thread = call.thread();
+				return thread && <FleetButtons buttons={thread.buttons} role="omp.job.acts" />;
+			}}
 		</tool>
 	);
+}
+
+/** The recent-activity status a call's state reads as. */
+const ACTIVITY_STATUS: Readonly<Record<TspCardStatus, AgentActivityStatus>> = {
+	pending: "pending",
+	running: "pending",
+	done: "success",
+	error: "error",
+	cancelled: "aborted",
+};
+
+/** Summary characters a failed call's row keeps ahead of its error. */
+const CONCISE_ERROR_SUMMARY_WIDTH = 48;
+
+/** What a concise row shows of a call. */
+export interface ConciseCall {
+	readonly name: string;
+	readonly args: unknown;
+	/** Wall-clock ms the model made the call. */
+	readonly timestamp: number;
+	readonly status: AgentActivityStatus;
+	/** What a failed call reported (its result's text). */
+	readonly error?: string;
+}
+
+/**
+ * A call's concise row, in the Agent Hub's recent-activity format: when it was made, its status,
+ * the tool and its intent (else a short summary of its args). A failure appends the last line of
+ * what it reported, so the error stays readable without opening the card.
+ */
+export function conciseActivityLine(call: ConciseCall): HubRecentLine {
+	const line = recentActivityLine({
+		timestamp: call.timestamp,
+		kind: "tool",
+		status: call.status,
+		title: call.name,
+		toolName: call.name,
+		...toolCallSummary(call.name, call.args),
+	});
+	const text = call.status === "error" ? (call.error?.trimEnd() ?? "") : "";
+	const gist = text.slice(text.lastIndexOf("\n") + 1).trim();
+	// Args and tool output reach Tern's head as they are: one plain line, no control sequences.
+	return {
+		...line,
+		summary: sanitizeDisplaySingleLine(
+			gist ? `${truncate(line.summary, CONCISE_ERROR_SUMMARY_WIDTH)} — ${gist}` : line.summary,
+		),
+	};
+}
+
+/** The concise row of a tool card's call. */
+function conciseLine(call: ToolCall): HubRecentLine {
+	const status = ACTIVITY_STATUS[call.status()];
+	const result = call.facts.result();
+	return conciseActivityLine({
+		name: call.name,
+		args: call.facts.args(),
+		timestamp: call.calledAt,
+		status,
+		...(status === "error" && result ? { error: resultTextOnly(result) } : {}),
+	});
 }
 
 /** The call's intent line (`i` arg), if it gave one: its brief label (`README` of `README: reflow the intro`). */
