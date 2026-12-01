@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { Api, completeSimple, Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import type { FetchImpl } from "@oh-my-pi/pi-coding-agent/blob-broker/uploader-runtime";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
@@ -15,22 +16,20 @@ import {
 } from "@oh-my-pi/pi-coding-agent/utils/video-question";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 
-function gemini(provider: string, api: Api, baseUrl: string, extra: Partial<Model<Api>> = {}): Model<Api> {
-	return {
-		...buildModel({
-			id: "gemini-3.8-flash",
-			name: "Gemini 3.8 Flash",
-			api,
-			provider,
-			baseUrl,
-			reasoning: true,
-			input: ["text", "image"],
-			cost: { input: 0.75, output: 3.75, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 1_000_000,
-			maxTokens: 65_536,
-		}),
-		...extra,
-	};
+function gemini(provider: string, api: Api, baseUrl: string, spec: Partial<ModelSpec<Api>> = {}): Model<Api> {
+	return buildModel({
+		id: "gemini-3.8-flash",
+		name: "Gemini 3.8 Flash",
+		api,
+		provider,
+		baseUrl,
+		reasoning: true,
+		input: ["text", "image"],
+		cost: { input: 0.75, output: 3.75, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 1_000_000,
+		maxTokens: 65_536,
+		...spec,
+	});
 }
 
 const vertex = gemini("google-vertex", "google-vertex", "https://aiplatform.googleapis.com");
@@ -367,5 +366,44 @@ describe("askVideoQuestion", () => {
 		// The player API answers LOGIN_REQUIRED without a length for many server IPs.
 		const unreadable = await ask(player({ playabilityStatus: { status: "LOGIN_REQUIRED" } }));
 		expect(unreadable).toMatchObject({ mode: "agentic", model: "google/gemini-3.8-flash", text: "Elephants." });
+	});
+
+	it("runs agentic on the cheapest AI Studio model when the static SKU has no AI Studio twin", async () => {
+		const studio = (id: string, input: number, output: number) =>
+			gemini("google", "google-generative-ai", "https://generativelanguage.googleapis.com/v1beta", {
+				id,
+				name: id,
+				cost: { input, output, cacheRead: 0, cacheWrite: 0 },
+			});
+		const created: unknown[] = [];
+		const fetchImpl: FetchImpl = async (input, init = {}) => {
+			const url = String(input);
+			if (url.startsWith("https://www.youtube.com/youtubei/v1/player")) return Response.json({});
+			if (url.endsWith("/interactions") && init.method === "POST") {
+				created.push(JSON.parse(String(init.body)));
+				return Response.json({
+					id: "int-3",
+					status: "completed",
+					steps: [{ type: "model_output", content: [{ type: "text", text: "Elephants." }] }],
+				});
+			}
+			if (init.method === "DELETE") return new Response(null, { status: 200 });
+			throw new Error(`unexpected request ${url}`);
+		};
+		const result = await askVideoQuestion(
+			session([
+				vertex,
+				studio("gemini-4-neon", 3, 15),
+				studio("gemini-3.7-flash", 0.75, 3.75),
+				studio("gemini-3.5-flash-lite", 0.3, 2.5),
+			]),
+			{ model: vertex, selectedPattern: undefined },
+			youtube(),
+			"?",
+			undefined,
+			{ completeImpl: completion(geminiPayload).fn, fetchImpl },
+		);
+		expect(result).toMatchObject({ mode: "agentic", model: "google/gemini-3.5-flash-lite" });
+		expect(created).toMatchObject([{ model: "gemini-3.5-flash-lite" }]);
 	});
 });

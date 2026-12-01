@@ -13,7 +13,7 @@ import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import { type Api, type AssistantMessage, completeSimple, type Model, type Usage } from "@oh-my-pi/pi-ai";
 import { resolvedApiKeyBearer, seedApiKeyResolver } from "@oh-my-pi/pi-ai/auth-retry";
 import { mapGoogleUsage } from "@oh-my-pi/pi-ai/providers/google-shared";
-import { calculateCost } from "@oh-my-pi/pi-catalog/models";
+import { calculateCost, getEffectiveTokenCost, getModelPricingStatus } from "@oh-my-pi/pi-catalog/models";
 import { type } from "@oh-my-pi/omptype";
 import { isRecord, prompt } from "@oh-my-pi/pi-utils";
 import { createGeminiProviderFileClient, isOfficialGeminiModel } from "../blob-broker/provider-files-gemini";
@@ -205,8 +205,8 @@ export function resolveVideoQuestionModel(session: ToolSession): ResolvedVideoQu
 
 /**
  * The AI Studio model that runs agentic processing for a long video: the static
- * model itself when it qualifies, else the same SKU under `google`, else any
- * agentic-capable `google` model (Flash first, it is the cheapest).
+ * model itself when it qualifies, else the same SKU under `google`, else the
+ * cheapest agentic-capable `google` model (rows without a rate card last).
  */
 function resolveAgenticModel(session: ToolSession, staticModel: Model<Api>): Model<Api> | undefined {
 	const qualifies = (model: Model<Api>) =>
@@ -217,11 +217,19 @@ function resolveAgenticModel(session: ToolSession, staticModel: Model<Api>): Mod
 	const registry = session.modelRegistry;
 	if (!registry) return undefined;
 	const candidates = registry.getAvailableForProviders(new Set(["google"])).filter(qualifies);
-	return (
-		candidates.find(candidate => candidate.id === staticModel.id) ??
-		candidates.find(candidate => /flash/i.test(candidate.id)) ??
-		candidates[0]
-	);
+	const sameSku = candidates.find(candidate => candidate.id === staticModel.id);
+	if (sameSku) return sameSku;
+	let cheapest: Model<Api> | undefined;
+	let cheapestPrice = Number.POSITIVE_INFINITY;
+	for (const candidate of candidates) {
+		if (getModelPricingStatus(candidate) === "unknown") continue;
+		const { input, output } = getEffectiveTokenCost(candidate.cost);
+		if (input + output < cheapestPrice) {
+			cheapest = candidate;
+			cheapestPrice = input + output;
+		}
+	}
+	return cheapest ?? candidates[0];
 }
 
 /** Video length from YouTube's player endpoint; undefined when it cannot be read. */
