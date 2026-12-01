@@ -359,7 +359,9 @@ describe("listClaudePluginRoots", () => {
 		const result = await loadCapability<Skill>("skills", { cwd: ctx.home });
 
 		expect(result.all.find(skill => skill.name === "escaped")).toBeUndefined();
-		expect(result.warnings.some(warning => warning.includes("outside plugin root"))).toBe(true);
+		expect(
+			result.warnings.some(warning => warning.includes("Ignoring skills directory outside plugin root")),
+		).toBe(true);
 	});
 
 	test("a symlink inside a plugin's skills directory that points at a skill outside the plugin root does not load", async () => {
