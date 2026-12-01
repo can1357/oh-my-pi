@@ -14,7 +14,8 @@
 import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { fromJsonSchema, type } from "@oh-my-pi/omptype";
 import { untilAborted } from "@oh-my-pi/pi-utils";
-import { Lexer, Marked, type Token } from "@oh-my-pi/pi-utils/marked";
+import { Lexer, type Token } from "@oh-my-pi/pi-utils/marked";
+import { decodeEntities } from "@oh-my-pi/pi-tui/text/markdown/inline";
 import type {
 	ExtensionFormDialogResult,
 	ExtensionFormDismissal,
@@ -328,9 +329,6 @@ function markdownParagraph(markdown: string): string {
 	return `<p>${inlineMarkdown(markdown).replaceAll("\n", "<br>")}</p>`;
 }
 
-/** The shared engine's own defaults, without omp's dialect extensions — see {@link inlineMarkdown}. */
-const inlineLexerDefaults = new Marked().defaults;
-
 /** A container token's children as markup; leaf tokens (`br`, `text`, …) simply have none. */
 function childrenMarkupOf(token: Token): string {
 	return ("tokens" in token ? (token.tokens ?? []) : []).map(formMarkupOf).join("");
@@ -344,20 +342,24 @@ function formMarkupOf(token: Token): string {
 		case "em":
 			return `<em>${childrenMarkupOf(token)}</em>`;
 		case "codespan":
-			return `<code>${esc(token.text)}</code>`;
+			return `<code>${esc(decodeEntities(token.text))}</code>`;
 		case "del":
 			// The dialect has no strike style, so the struck text is all that can be drawn.
 			return childrenMarkupOf(token);
 		case "link": {
-			// The dialect has no anchor style either, so the target survives as text.
+			// The dialect has no anchor style, so a target survives as text — unless the
+			// label already is the target, as in a GFM autolink: `bob@corp.com` links to
+			// `mailto:bob@corp.com`, and spelling that out reads like a second address.
 			const label = childrenMarkupOf(token);
-			return token.text === token.href ? label : `${label} (${esc(token.href)})`;
+			const bare = token.text === token.href || token.href === `mailto:${token.text}`;
+			return bare ? label : `${label} (${esc(token.href)})`;
 		}
 		case "br":
 			return "\n";
 		case "escape":
 		case "text":
-			return esc(token.text);
+			// Character references arrive encoded, as they do in the transcript's tokens.
+			return esc(decodeEntities(token.text));
 		default:
 			// `html`, `image` and anything else: literal source text, escaped.
 			return esc(token.raw);
@@ -373,7 +375,7 @@ function formMarkupOf(token: Token): string {
  * server HTML is passed through.
  */
 function inlineMarkdown(text: string): string {
-	return new Lexer(inlineLexerDefaults).inlineTokens(text).map(formMarkupOf).join("");
+	return Lexer.lexInline(text).map(formMarkupOf).join("");
 }
 
 function esc(text: string): string {

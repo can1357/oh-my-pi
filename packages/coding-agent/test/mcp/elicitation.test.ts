@@ -171,6 +171,24 @@ describe("MCP elicitation through the session UI", () => {
 		expect(forms[0]).not.toContain("**");
 	});
 
+	it("draws an address and an entity the way the transcript does", async () => {
+		const { dialog, forms } = host(() => ({ data: { approve: "true" } }));
+		await ask(
+			{
+				message: "Read mail from bob@corp.com? Tom &amp; Jerry wrote it.",
+				requestedSchema: { type: "object", properties: { approve: { type: "boolean" } } },
+			} as MCPElicitRequest,
+			{ declinableFormDialog: dialog },
+		);
+
+		// A GFM autolink is its own label: the `mailto:` target is not spelled out beside it.
+		expect(forms[0]).toContain("<p>Read mail from bob@corp.com? ");
+		expect(forms[0]).not.toContain("mailto:");
+		// A character reference is decoded once and escaped once, so the user reads "Tom & Jerry".
+		expect(forms[0]).toContain("Tom &amp; Jerry wrote it.");
+		expect(forms[0]).not.toContain("&amp;amp;");
+	});
+
 	it.each<{ name: string; field: object; bad?: string | string[]; good: string | string[]; problem?: string }>([
 		{ name: "a missing required choice", field: { type: "boolean" }, good: "false", problem: "Required" },
 		{
