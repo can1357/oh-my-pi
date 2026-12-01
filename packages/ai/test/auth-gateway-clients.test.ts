@@ -531,6 +531,27 @@ describe("auth-gateway scoped clients", () => {
 			expect(servedBy.calls).toHaveLength(0);
 		});
 
+		it("refuses until a blocked account's block lifts when it is the only one outside the reserve", async () => {
+			await reportingStorage([{ provider: "mock", account: { accountId: "acc-a" }, reservePct: 60 }]);
+			windows.set("acc-a", [{ used: 0.5, resetInMs: 2 * HOUR }]);
+			windows.set("acc-b", [{ used: 0.1, resetInMs: 3 * HOUR }]);
+			const b = storage.credentials
+				.list("mock")
+				.find(row => row.credential.type === "oauth" && row.credential.accountId === "acc-b");
+			storage.blocks.upsert({
+				credentialId: b!.id,
+				providerKey: "mock:oauth",
+				blockScope: "",
+				blockedUntilMs: NOW + HOUR / 6,
+			});
+			await boot([servedBy], [BOTH]);
+			const refused = await chat(CI_TOKEN, "mock/granted");
+			expect(refused.status).toBe(429);
+			// b is never measured while blocked; its block lifts before a's window resets.
+			expect(refused.headers.get("retry-after")).toBe(String(HOUR / 6 / 1000));
+			expect(servedBy.calls).toHaveLength(0);
+		});
+
 		it("refuses a reserve on a provider that reports no usage when the table loads", async () => {
 			const error = await boot([], [{ ...CI_CLIENT, reservePct: 10 }]).then(
 				() => undefined,

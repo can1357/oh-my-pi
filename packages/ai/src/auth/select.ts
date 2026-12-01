@@ -466,17 +466,23 @@ export class CredentialSelector {
 	 * usage report there is nothing to gate on.
 	 */
 	#gateOnUsage(
-		scope: { provider: string; providerKey: string; rankingContext: CredentialRankingContext; blockScope?: string },
+		scope: {
+			provider: string;
+			providerKey: string;
+			rankingContext: CredentialRankingContext;
+			blockScope?: string;
+			/** False measures without writing usage blocks. */
+			recordBlocks?: boolean;
+		},
 		result: { selection: { index: number }; usage: UsageReport | null; blockedUntil: number | undefined },
 		strategy: CredentialRankingStrategy | undefined,
 		nowMs: number,
-		recordBlocks = true,
 	): { blockedUntil: number | undefined; primary: UsageLimit | undefined; secondary: UsageLimit | undefined } {
 		const { usage } = result;
 		const scopedLimits = usage && strategy ? scopedUsageLimits(strategy, usage, scope.rankingContext) : undefined;
 		const blockedUntil =
 			result.blockedUntil ??
-			(recordBlocks && scopedLimits
+			(scope.recordBlocks !== false && scopedLimits
 				? this.#blockIfUsageExhausted(
 						scope.provider,
 						scope.providerKey,
@@ -605,7 +611,8 @@ export class CredentialSelector {
 		const nowMs = Date.now();
 		const { strategy } = args;
 		const ranked: RankedOAuthCandidate[] = [];
-		// Earliest reset of a window holding a candidate inside the hard reserve, by its report.
+		// Earliest reset of a window holding a candidate inside the hard reserve, by its report,
+		// or the lift of a block on a candidate that could not be measured.
 		let heldUntil: number | undefined;
 		// Pre-fetch usage reports in parallel for non-blocked credentials.
 		const usagePromise = Promise.all(
@@ -630,13 +637,7 @@ export class CredentialSelector {
 			const result = usageResults[orderPos];
 			if (!result) continue;
 			const { selection, usage, usageChecked } = result;
-			const { blockedUntil, primary, secondary } = this.#gateOnUsage(
-				args,
-				result,
-				strategy,
-				nowMs,
-				args.recordBlocks,
-			);
+			const { blockedUntil, primary, secondary } = this.#gateOnUsage(args, result, strategy, nowMs);
 			const blocked = blockedUntil !== undefined;
 			const remainingFraction = remainingUsageFraction(strategy, usage, args.rankingContext, nowMs);
 			const usageMeasured =
@@ -664,7 +665,9 @@ export class CredentialSelector {
 					usage && reserveFraction !== undefined && reserveFraction < 1
 						? reserveResetAtMs(strategy, usage, args.rankingContext, reserveFraction, nowMs)
 						: undefined;
-				if (resetAtMs !== undefined) heldUntil = Math.min(heldUntil ?? resetAtMs, resetAtMs);
+				// A blocked account is never measured; it can serve again once its block lifts.
+				const releaseAtMs = resetAtMs ?? (usage === null ? blockedUntil : undefined);
+				if (releaseAtMs !== undefined) heldUntil = Math.min(heldUntil ?? releaseAtMs, releaseAtMs);
 				continue;
 			}
 			const serviceTierOffered = args.tier

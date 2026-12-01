@@ -54,7 +54,8 @@ export class OAuthRefreshUnavailableError extends Error {
  * Every account a session restricted with a hard `reservePct` may use is
  * inside its reserve or cannot be measured, so none may serve it. Carries
  * HTTP status 429; `retryAtMs` is the earliest reset of a window holding one
- * of them, when their usage reports give one.
+ * of them, when their usage reports give one, or else when a blocked one's
+ * block lifts.
  */
 export class UsageReserveError extends Error {
 	readonly status = 429;
