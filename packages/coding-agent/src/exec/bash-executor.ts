@@ -119,6 +119,11 @@ export interface BashExecutorOptions {
 	 */
 	onTrace?: (trace: ShellTrace) => void;
 	/**
+	 * Record the embedded shell's trace for {@link BashResult.trace} without
+	 * the live {@link onTrace} poll. The PTY path never records one.
+	 */
+	trace?: boolean;
+	/**
 	 * Invoked once the embedded shell starts the command, with a probe of the
 	 * live pids it spawned (empty once the run ends). Not called on the
 	 * user-shell paths.
@@ -171,7 +176,7 @@ export interface BashResult extends OutputSummary {
 	timedOut?: boolean;
 	/** The command ended through `exit` or `set -e`: the termination path, not a claim about what was left; a trailing `exit` sets it too. */
 	exited?: boolean;
-	/** The final trace snapshot of an embedded-shell run started with `onTrace`. */
+	/** The final trace snapshot of an embedded-shell run started with `onTrace` or `trace`. */
 	trace?: ShellTrace;
 	/** The native minimizer's rewrite, set when its output replaced the raw stream. */
 	minimized?: MinimizedMeta;
@@ -216,13 +221,17 @@ const TRACE_POLL_MS = 80;
 /**
  * Polls `trace` every {@link TRACE_POLL_MS} while the run is in flight and
  * forwards each changed snapshot, bound to the run so a card presents the
- * run itself; `stop()` takes the final one.
+ * run itself; `stop()` takes the final one. Without `onTrace` only `stop()`
+ * reads it.
  *
  * An invalid snapshot is logged once and skipped: the poll runs from a timer,
  * where a throw would escape as an uncaught exception and end the session,
  * and the trace is only a visualization of the run.
  */
-function pollRunTrace(trace: RunTrace, onTrace: (trace: ShellTrace) => void): { stop: () => ShellTrace | undefined } {
+function pollRunTrace(
+	trace: RunTrace,
+	onTrace: ((trace: ShellTrace) => void) | undefined,
+): { stop: () => ShellTrace | undefined } {
 	let last = -1;
 	let latest: ShellTrace | undefined;
 	let warned = false;
@@ -238,9 +247,9 @@ function pollRunTrace(trace: RunTrace, onTrace: (trace: ShellTrace) => void): { 
 		}
 		latest = snapshot;
 		attachShellTrace(latest, trace);
-		onTrace(latest);
+		onTrace?.(latest);
 	};
-	const timer = setInterval(poll, TRACE_POLL_MS);
+	const timer = onTrace ? setInterval(poll, TRACE_POLL_MS) : undefined;
 	return {
 		stop: () => {
 			clearInterval(timer);
@@ -1011,8 +1020,8 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	let resetSession = false;
 	// Set when the command returns before its native run settled.
 	let unsettled: { run: Promise<ShellRunResult>; cleanup: Promise<void> } | undefined;
-	const runTrace = options?.onTrace ? new RunTrace(finalCommand) : undefined;
-	const tracePoll = runTrace && options?.onTrace ? pollRunTrace(runTrace, options.onTrace) : undefined;
+	const runTrace = options?.onTrace || options?.trace ? new RunTrace(finalCommand) : undefined;
+	const tracePoll = runTrace ? pollRunTrace(runTrace, options?.onTrace) : undefined;
 	// The last snapshot once the run settled (any outcome); `stop()` is idempotent past the first call.
 	let finalTrace: ShellTrace | undefined;
 	const settleTrace = (): { trace: ShellTrace } | Record<string, never> => {

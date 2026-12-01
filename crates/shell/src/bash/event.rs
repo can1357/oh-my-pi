@@ -901,7 +901,10 @@ pub enum EventData<'a> {
 	/// A pipeline started.
 	Pipeline {
 		/// Stage vpids.
-		stages: &'a [Vpid],
+		stages:       &'a [Vpid],
+		/// Bit `i`: stage `i`'s stderr joins the pipe too (`|&`); stages past
+		/// the 64th read as unset.
+		stderr_piped: u64,
 	},
 	/// A background job started.
 	Background {

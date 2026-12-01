@@ -174,6 +174,15 @@ enum Invocation {
 	Command(CmdTag),
 }
 
+/// Code running with stdout or stderr redirected: a call (function, `source`,
+/// `eval`, `sh -c`) until its command ends, or a compound (unit, node) on a
+/// vproc until that node ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Scope {
+	Call(CmdTag),
+	Block(Vpid, u32, u32),
+}
+
 /// A stage's expanded argv, redirections and command.
 type ExpandedStage = (Vec<BString>, Vec<RedirInfo>, CmdTag);
 
@@ -410,19 +419,19 @@ struct Inner {
 	segment:         Option<SegmentState>,
 	next_segment:    u32,
 	viz_cache:       viz::printer::Cache,
-	/// Each pipeline stage vproc's invocation and stage position, from its
-	/// `Pipeline` event until the stage expands.
-	stage_of:        HashMap<Vpid, (Invocation, usize)>,
+	/// Each pipeline stage vproc's invocation, stage position, and whether its
+	/// stderr joins the pipe (`|&`), from its `Pipeline` event until it expands.
+	stage_of:        HashMap<Vpid, (Invocation, usize, bool)>,
 	/// Compound nodes (unit, node) that redirected stdout or stderr: what
 	/// their commands print may be the other stream, or never shown.
 	redirected:      HashSet<(u32, u32)>,
 	/// Each traced vproc's parent (pipeline stage, subshell, background job).
 	parent:          HashMap<Vpid, Vpid>,
-	/// Calls (function, `source`, `eval`) running with stdout or stderr
-	/// redirected, by command, and how many each vproc has open: nothing they
-	/// run is classified.
-	open_calls:      HashMap<CmdTag, Vpid>,
-	calls_on:        HashMap<Vpid, u32>,
+	/// Scopes running with stdout or stderr redirected, by the vproc that
+	/// opened them, and how many each vproc has open: nothing they run is
+	/// classified ([`Self::under_redirected_call`]).
+	open_scopes:     HashMap<Scope, Vpid>,
+	scopes_on:       HashMap<Vpid, u32>,
 	/// A simple command's redirections by vproc, held from their `Redirect`
 	/// events until its `CmdExpanded` (unit, simple node).
 	simple_redirs:   HashMap<Vpid, ((u32, u32), Vec<RedirInfo>)>,
@@ -530,8 +539,8 @@ impl RunTrace {
 				stage_of:        HashMap::new(),
 				redirected:      HashSet::new(),
 				parent:          HashMap::new(),
-				open_calls:      HashMap::new(),
-				calls_on:        HashMap::new(),
+				open_scopes:     HashMap::new(),
+				scopes_on:       HashMap::new(),
 				simple_redirs:   HashMap::new(),
 				expanded_redirs: Vec::new(),
 				pending:         HashMap::new(),
@@ -739,7 +748,7 @@ impl Inner {
 				self.descendant(ev.vpid, child, callout || script_file);
 			},
 			EventData::Background { pid: child, .. } => self.descendant(ev.vpid, child, callout),
-			EventData::Pipeline { stages } => {
+			EventData::Pipeline { stages, .. } => {
 				for &child in stages {
 					self.descendant(ev.vpid, child, callout);
 				}
@@ -759,54 +768,80 @@ impl Inner {
 				self.vpids.remove(&old);
 				self.by_id.remove(&old);
 				self.parent.remove(&old);
+				self.forget_vproc(old);
 				self.journal.truncated = true;
 			}
 		}
 	}
 
-	/// Track calls (function, `source`, `eval`) whose stdout or stderr is
-	/// redirected: what their bodies print lands in the other stream, or is
-	/// never shown, so it is not classified ([`Self::under_redirected_call`]).
+	/// Track calls (function, `source`, `eval`, `sh -c`) whose stdout or
+	/// stderr is redirected, and close scopes as their command or node ends:
+	/// what they run prints to the other stream, or is never shown, so it is
+	/// not classified ([`Self::under_redirected_call`]).
 	fn note_call(&mut self, ev: &Event<'_>) {
-		let Some(tag) = ev.command_tag() else {
-			return;
-		};
 		match ev.data {
 			EventData::CmdExpanded { argv, resolved, .. } => {
-				let redirs = &self.expanded_redirs;
-				let call = resolved == ResolvedKind::Function
+				let call = matches!(resolved, ResolvedKind::Function | ResolvedKind::SelfShell)
 					|| argv
 						.first()
 						.is_some_and(|a| matches!(a.as_slice(), b"source" | b"." | b"eval"));
 				if call
-					&& redirs.iter().any(rebinds_output)
-					&& self.open_calls.insert(tag, ev.vpid).is_none()
+					&& self.expanded_redirs.iter().any(rebinds_output)
+					&& let Some(tag) = ev.command_tag()
 				{
-					*self.calls_on.entry(ev.vpid).or_default() += 1;
+					self.open_scope(Scope::Call(tag), ev.vpid);
 				}
 			},
-			EventData::CmdEnd { .. } => {
-				if let Some(vpid) = self.open_calls.remove(&tag)
-					&& let Some(open) = self.calls_on.get_mut(&vpid)
+			EventData::CmdEnd { .. } if !self.open_scopes.is_empty() => {
+				if let Some(tag) = ev.command_tag() {
+					self.close_scope(Scope::Call(tag));
+				}
+				if let Some(node) = ev.node()
+					&& let Some(u) = self.unit_index(ev.vpid, node.unit)
 				{
-					*open -= 1;
-					if *open == 0 {
-						self.calls_on.remove(&vpid);
-					}
+					self.close_scope(Scope::Block(ev.vpid, u, node.node.0));
 				}
 			},
+			// A subshell's `exit` ends whatever it had open.
+			EventData::Exit { .. } => self.forget_vproc(ev.vpid),
 			_ => {},
 		}
 	}
 
-	/// `vpid` or a vproc it descends from is inside a redirected call.
+	fn open_scope(&mut self, scope: Scope, vpid: Vpid) {
+		if self.open_scopes.insert(scope, vpid).is_none() {
+			*self.scopes_on.entry(vpid).or_default() += 1;
+		}
+	}
+
+	fn close_scope(&mut self, scope: Scope) {
+		if let Some(vpid) = self.open_scopes.remove(&scope)
+			&& let Some(open) = self.scopes_on.get_mut(&vpid)
+		{
+			*open -= 1;
+			if *open == 0 {
+				self.scopes_on.remove(&vpid);
+			}
+		}
+	}
+
+	/// Drop what a vproc that ended or was evicted left behind.
+	fn forget_vproc(&mut self, vpid: Vpid) {
+		self.stage_of.remove(&vpid);
+		self.simple_redirs.remove(&vpid);
+		if self.scopes_on.remove(&vpid).is_some() {
+			self.open_scopes.retain(|_, v| *v != vpid);
+		}
+	}
+
+	/// `vpid` or a vproc it descends from is inside a redirected scope.
 	fn under_redirected_call(&self, mut vpid: Vpid) -> bool {
-		if self.calls_on.is_empty() {
+		if self.scopes_on.is_empty() {
 			return false;
 		}
 		// Lineage is acyclic; the bound only guards a corrupted map.
 		for _ in 0..1024 {
-			if self.calls_on.contains_key(&vpid) {
+			if self.scopes_on.contains_key(&vpid) {
 				return true;
 			}
 			match self.parent.get(&vpid) {
@@ -1009,6 +1044,7 @@ impl Inner {
 		}
 		if rebinds_output(redir) {
 			self.redirected.insert((u, id));
+			self.open_scope(Scope::Block(ev.vpid, u, id), ev.vpid);
 		}
 	}
 
@@ -1035,7 +1071,7 @@ impl Inner {
 	/// have all expanded, classify what every stage prints.
 	fn note_format(&mut self, ev: &Event<'_>, (u, n): (u32, u32), tag: Option<CmdTag>) {
 		let (argv, redirs, tag) = match ev.data {
-			EventData::Pipeline { stages } => {
+			EventData::Pipeline { stages, stderr_piped } => {
 				// A compound stage is never classified, so neither is its pipeline:
 				// registering it would leave the other stages pending until the run
 				// ends.
@@ -1054,7 +1090,8 @@ impl Inner {
 				}
 				let invocation = Invocation::Pipeline(ev.seq);
 				for (i, &vpid) in stages.iter().enumerate() {
-					self.stage_of.insert(vpid, (invocation, i));
+					let piped = i < 64 && stderr_piped & (1 << i) != 0;
+					self.stage_of.insert(vpid, (invocation, i, piped));
 				}
 				return;
 			},
@@ -1082,11 +1119,22 @@ impl Inner {
 		let Some(i) = stages.iter().position(|&k| k == n) else {
 			return;
 		};
+		let mut redirs = redirs;
 		let key = if stages.len() == 1 {
 			Invocation::Command(tag)
 		} else {
 			match self.stage_of.remove(&ev.vpid) {
-				Some((key, stage)) if stage == i => key,
+				Some((key, stage, piped)) if stage == i => {
+					// `|&` is `2>&1` applied before the stage's own redirections.
+					if piped {
+						redirs.insert(0, RedirInfo {
+							fd:     2,
+							op:     RedirKind::DupOut,
+							target: "1".into(),
+						});
+					}
+					key
+				},
 				_ => return,
 			}
 		};
@@ -1101,7 +1149,12 @@ impl Inner {
 			return;
 		}
 		if self.under_redirected_call(ev.vpid) {
+			// Kill the whole invocation: its other stages run outside the call
+			// and would otherwise keep it pending until the run ends.
 			self.pending.remove(&key);
+			if matches!(key, Invocation::Pipeline(_)) {
+				self.stage_of.retain(|_, (k, ..)| *k != key);
+			}
 			return;
 		}
 		let mut ancestor = Some(p);

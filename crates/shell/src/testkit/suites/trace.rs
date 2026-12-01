@@ -186,6 +186,7 @@ fn a_redirected_call_leaves_everything_it_runs_unformatted() {
 		"f() { cat a.ts; cat b.rs | head; }; f 2>&1; f\n",
 		"eval 'cat c.ts' >log; eval 'cat c.ts'\n",
 		"cat d.ts | while read l; do :; done; cat e.ts >log; diff -u x y\n",
+		"cat g.ts |& head; { f; } 2>&1; ( f ) >log; sh -c 'cat h.ts' 2>&1\n",
 	);
 	let (snap, ..) = traced(src);
 	let mut formatted: Vec<(String, bool)> = snap
@@ -204,7 +205,8 @@ fn a_redirected_call_leaves_everything_it_runs_unformatted() {
 		.collect();
 	formatted.sort();
 	// Only the unredirected call and eval, and the plain `diff`; never the
-	// pipeline whose stage is a loop, nor a command printing to a file.
+	// pipeline whose stage is a loop, a command printing to a file, a `|&`
+	// pipeline, or anything run inside a redirected block, subshell or `sh -c`.
 	assert_eq!(formatted, [
 		("cat a.ts".to_owned(), false),
 		("cat b.rs".to_owned(), false),

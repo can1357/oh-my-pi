@@ -981,7 +981,7 @@ impl Kernel {
 					EventData::Subshell { child, .. } | EventData::Background { pid: child, .. } => {
 						self.trace_unit_origins.entry(*child).or_insert(origins);
 					},
-					EventData::Pipeline { stages } => {
+					EventData::Pipeline { stages, .. } => {
 						for child in *stages {
 							self
 								.trace_unit_origins

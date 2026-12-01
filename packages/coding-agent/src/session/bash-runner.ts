@@ -149,7 +149,7 @@ export class BashRunner {
 					useUserShell: options?.useUserShell,
 					pty: options?.pty,
 					// Only the final snapshot is kept (`BashResult.trace`).
-					onTrace: options?.trace ? () => {} : undefined,
+					trace: options?.trace,
 				});
 			} finally {
 				this.#abortControllers.delete(abortController);
@@ -328,7 +328,8 @@ export class BashRunner {
 			truncated: result.truncated,
 			images: result.images,
 			meta,
-			trace: result.trace,
+			// Kept only when a reload can render from it (`tracedBashOutput`).
+			trace: result.trace?.formats?.length && !result.trace.historyTruncated ? result.trace : undefined,
 			timestamp: Date.now(),
 			excludeFromContext: options?.excludeFromContext,
 		};
