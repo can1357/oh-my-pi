@@ -1036,6 +1036,33 @@ describe("supermemoryBackend", () => {
 		expect(docs[0]?.content).not.toContain("skill answer two");
 	});
 
+	it("a /skill: prompt sent with memory off is never uploaded after it comes back on", async () => {
+		const create = vi
+			.spyOn(SupermemoryClient.prototype, "addDocument")
+			.mockResolvedValue({ id: "d", status: "queued" });
+		const session = makeSession({ settings: { "supermemory.retainEveryNTurns": 1 } });
+		await start(session);
+		session.addTurn("one");
+		await session.endTurn();
+		await session.setSupermemorySessionState(undefined)?.dispose();
+		session.sessionManager.getEntries().push({
+			type: "custom_message",
+			id: "skill-off",
+			parentId: null,
+			timestamp: new Date(0).toISOString(),
+			customType: SKILL_PROMPT_MESSAGE_TYPE,
+			content: "off-period skill prompt",
+			display: true,
+			attribution: "user",
+		} as never);
+		await start(session);
+		session.addTurn("three");
+		await session.endTurn();
+		const contents = create.mock.calls.map(call => call[1]?.content ?? "").join("\n");
+		expect(contents).toContain("reply to three");
+		expect(contents).not.toContain("off-period");
+	});
+
 	it("continuing a /skill: turn begun with memory off never extends an older window", async () => {
 		const create = vi
 			.spyOn(SupermemoryClient.prototype, "addDocument")

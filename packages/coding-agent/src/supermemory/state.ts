@@ -774,13 +774,16 @@ export class SupermemorySessionState implements SupermemorySessionStateApi {
 		const retainable: SessionEntry[] = [];
 		let turnRetainable = false;
 		for (const entry of own) {
-			// A `/skill:` or collab prompt starts a user turn too, though it is not a user message.
-			if (entry.type === "custom_message" && isUserTurnInitiator(entry)) turnRetainable = inRun.has(entry.id);
-			if (entry.type !== "message") {
+			// A `/skill:` or collab prompt starts a user turn too, though it is not a user message: it counts
+			// like one, only when written inside a run.
+			const turnStart =
+				(entry.type === "message" && entry.message.role === "user") ||
+				(entry.type === "custom_message" && isUserTurnInitiator(entry));
+			if (turnStart) turnRetainable = inRun.has(entry.id);
+			if (entry.type !== "message" && !turnStart) {
 				retainable.push(entry);
 				continue;
 			}
-			if (entry.message.role === "user") turnRetainable = inRun.has(entry.id);
 			if (turnRetainable && inRun.has(entry.id)) retainable.push(entry);
 		}
 		return retainable;
