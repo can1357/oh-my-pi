@@ -1372,8 +1372,11 @@ fn compile_regex(
 		(true, false, true) => crate::bre::RangeCase::Written,
 		(true, false, false) => crate::bre::RangeCase::Filtered,
 	};
+	let syntax = if context.regex_extended { crate::bre::Syntax::Extended } else { crate::bre::Syntax::Basic };
+	let search = crate::bre::Search { ignore_case: icase, null_data: context.null_data, ..Default::default() };
+	let reading = crate::bre::Reading::for_patterns(&[pattern], syntax, search);
 	let translated = if context.regex_extended {
-		crate::bre::ere_to_rust(pattern, false, case, crate::bre::Encoding::Utf8)
+		crate::bre::ere_to_rust(pattern, false, case, crate::bre::Encoding::Utf8, reading)
 	} else {
 		crate::bre::bre_to_ere(
 			pattern,
@@ -1382,6 +1385,7 @@ fn compile_regex(
 			case,
 			crate::bre::Encoding::Utf8,
 			crate::bre::Haystack::Text,
+			reading,
 		)
 		.map(std::borrow::Cow::Owned)
 	}

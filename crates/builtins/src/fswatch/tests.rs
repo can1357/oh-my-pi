@@ -272,6 +272,10 @@ fn filters_select_by_event_type_and_path() {
 	let plus = [("/w/aa", 0, CREATED_FILE), ("/w/a+", 0, CREATED_FILE)];
 	assert_eq!(render(&["-e", "a+"], &plus), "/w/aa\n");
 	assert_eq!(render(&["-E", "-e", "a+"], &plus), "");
+	// A filter that ignores case keeps the earlier reading of `\d`, a digit
+	// class, where the converted reading would be `d` and `D`.
+	let digits = [("/w/d1", 0, CREATED_FILE), ("/w/D1", 0, CREATED_FILE), ("/w/11", 0, CREATED_FILE)];
+	assert_eq!(render(&["-I", "-e", r"\d1"], &digits), "/w/d1\n/w/D1\n");
 	// After `` \` `` at the start, a `\{` that opens no interval is text, as
 	// grep reads it: these exclude only the paths that start with the brace.
 	let braces = [
