@@ -291,7 +291,8 @@ function byRecency(a: Node, b: Node): number {
 function makeAgeFormatter(mode: "relative" | "absolute"): (mtimeMs: number) => string {
 	if (mode === "absolute") return formatMtimeStable;
 	const nowMs = Date.now();
-	return (mtimeMs: number) => formatAge(Math.max(0, Math.floor((nowMs - mtimeMs) / 1000)));
+	// An entry modified this second still reads "just now": an empty age would drop its size and kind columns.
+	return (mtimeMs: number) => formatAge(Math.max(1, Math.floor((nowMs - mtimeMs) / 1000)));
 }
 
 /** Deterministic, render-time-independent timestamp: UTC `YYYY-MM-DD HH:MM`. */

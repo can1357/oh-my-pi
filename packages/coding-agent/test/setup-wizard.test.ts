@@ -190,7 +190,13 @@ describe("setup wizard persistence", () => {
 		const settings = Settings.isolated();
 		const playWelcomeIntro = mock(() => {});
 		const theme = ALL_SCENES.find(scene => scene.id === "theme")!;
-		const ctx = { settings, playWelcomeIntro, shell: { native: () => true } } as unknown as InteractiveModeContext;
+		const ctx = {
+			settings,
+			playWelcomeIntro,
+			shell: { native: () => true },
+			statusLine: { refresh: () => {} },
+			updateEditorBorderColor: () => {},
+		} as unknown as InteractiveModeContext;
 		await runSetupWizard(ctx, [theme], complete ? undefined : { markComplete: false, playWelcomeIntro: false });
 		expect(cfgSetupVersion.get(settings)).toBe(complete ? CURRENT_SETUP_VERSION : 0);
 		expect(playWelcomeIntro).toHaveBeenCalledTimes(complete ? 1 : 0);
