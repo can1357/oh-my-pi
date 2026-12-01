@@ -87,6 +87,30 @@ describe("AuthStorage config-override apiKey", () => {
 		});
 	});
 
+	test("usage probes only the configured key when a stale login key is stored", async () => {
+		const provider = "configured-usage";
+		const probedKeys: string[] = [];
+		await fixture.auth.credentials.set(provider, { type: "api_key", key: "sk-stale", source: "login" });
+		fixture.auth.keys.setConfig(provider, "sk-configured");
+		fixture.auth.usage.setProvider(provider, {
+			id: provider,
+			async fetchUsage({ credential }) {
+				probedKeys.push(credential.apiKey ?? "");
+				return {
+					provider,
+					fetchedAt: Date.now(),
+					limits: [
+						{ id: "quota", label: "Quota", scope: { provider }, amount: { usedFraction: 0.4, unit: "percent" } },
+					],
+				};
+			},
+		});
+
+		const reports = await fixture.auth.usage.reports();
+		expect(reports?.filter(report => report.provider === provider)).toHaveLength(1);
+		expect(probedKeys).toEqual(["sk-configured"]);
+	});
+
 	test("describeCredentialSource reports config override", async () => {
 		await withEnv(SUPPRESS_ANTHROPIC_ENV, async () => {
 			await seedOAuth("anthropic", "oauth-from-broker");
