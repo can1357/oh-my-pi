@@ -26,6 +26,7 @@ use crate::bash::{
 	signal::{SigTarget, Signal},
 	snapshot::{Lost, RestoreReport},
 	store::TrapKey,
+	syntax::RedirOp,
 	text,
 	vm::{Run, Vproc},
 };
@@ -701,6 +702,38 @@ pub enum RedirKind {
 
 crate::bash::packed_names::packed_names!(RedirKind);
 
+impl RedirKind {
+	/// `op`'s kind, and whether it overrides `noclobber` (`>|`, `>>|`,
+	/// `&>|`, `&>>|`).
+	pub const fn from_op(op: RedirOp) -> (Self, bool) {
+		match op {
+			RedirOp::In => (Self::In, false),
+			RedirOp::Out => (Self::Out, false),
+			RedirOp::Append => (Self::Append, false),
+			RedirOp::Clobber => (Self::Clobber, true),
+			RedirOp::ReadWrite => (Self::ReadWrite, false),
+			RedirOp::DupIn => (Self::DupIn, false),
+			RedirOp::DupOut => (Self::DupOut, false),
+			RedirOp::OutErr => (Self::OutErr, false),
+			RedirOp::AppendErr => (Self::AppendErr, false),
+			RedirOp::HereDoc { .. } => (Self::HereDoc, false),
+			RedirOp::HereString => (Self::HereString, false),
+			RedirOp::AppendClobber => (Self::Append, true),
+			RedirOp::OutErrClobber => (Self::OutErr, true),
+			RedirOp::AppendErrClobber => (Self::AppendErr, true),
+		}
+	}
+
+	/// The fd a redirection with no explicit fd applies to: 0 for input, else
+	/// 1.
+	pub const fn default_fd(self) -> i32 {
+		match self {
+			Self::In | Self::ReadWrite | Self::DupIn | Self::HereDoc | Self::HereString => 0,
+			_ => 1,
+		}
+	}
+}
+
 /// One applied redirection.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RedirInfo {
@@ -711,6 +744,13 @@ pub struct RedirInfo {
 	/// Expanded target (path, fd number, here-string).
 	#[serde(serialize_with = "text::bytes")]
 	pub target: BString,
+}
+
+impl RedirInfo {
+	/// `2>&1`, as `|&` applies it before a stage's own redirections.
+	pub fn stderr_into_stdout() -> Self {
+		Self { fd: 2, op: RedirKind::DupOut, target: "1".into() }
+	}
 }
 
 /// Why a virtual process is not progressing (`Blocked`/`Unblocked`, frames).

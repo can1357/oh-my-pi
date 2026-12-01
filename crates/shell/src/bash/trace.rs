@@ -874,39 +874,18 @@ impl Inner {
 	}
 
 	/// Node `id` of unit `u` is `ancestor` or lies inside it.
-	fn within(&self, u: u32, mut id: u32, ancestor: u32) -> bool {
-		let Some(unit) = self.units.get(u as usize) else {
-			return false;
-		};
-		// The tree is acyclic; the bound only guards a corrupted one.
-		for _ in 0..4096 {
-			if id == ancestor {
-				return true;
-			}
-			match unit.nodes.get(id as usize).and_then(|node| node.p) {
-				Some(parent) => id = parent,
-				None => return false,
-			}
-		}
-		false
+	fn within(&self, u: u32, id: u32, ancestor: u32) -> bool {
+		self
+			.units
+			.get(u as usize)
+			.is_some_and(|unit| node_ancestors(unit, id).any(|id| id == ancestor))
 	}
 
 	/// `vpid` or a vproc it descends from is inside a redirected scope.
-	fn under_redirected_call(&self, mut vpid: Vpid) -> bool {
-		if self.scopes_on.is_empty() {
-			return false;
-		}
-		// Lineage is acyclic; the bound only guards a corrupted map.
-		for _ in 0..1024 {
-			if self.scopes_on.contains_key(&vpid) {
-				return true;
-			}
-			match self.parent.get(&vpid) {
-				Some(&parent) => vpid = parent,
-				None => return false,
-			}
-		}
-		false
+	fn under_redirected_call(&self, vpid: Vpid) -> bool {
+		!self.scopes_on.is_empty()
+			&& ancestors(vpid, |vpid| self.parent.get(vpid).copied())
+				.any(|vpid| self.scopes_on.contains_key(&vpid))
 	}
 
 	fn descendant_run(&mut self, run: RunId) {
@@ -1077,27 +1056,27 @@ impl Inner {
 		let Some(unit) = self.units.get(u as usize) else {
 			return;
 		};
-		let mut id = node.node.0;
-		loop {
-			let Some(n) = unit.nodes.get(id as usize) else {
+		// A word's redirection belongs to the command around it.
+		let Some((id, kind)) = node_ancestors(unit, node.node.0)
+			.map(|id| (id, unit.nodes.get(id as usize).map(|n| n.k)))
+			.find(|&(_, kind)| kind != Some(NodeKind::Word))
+		else {
+			return;
+		};
+		match kind {
+			None => return,
+			Some(NodeKind::Simple) => {
+				let held = self
+					.simple_redirs
+					.entry(ev.vpid)
+					.or_insert_with(|| ((u, id), Vec::new()));
+				if held.0 != (u, id) {
+					*held = ((u, id), Vec::new());
+				}
+				held.1.push(redir.clone());
 				return;
-			};
-			match (n.k, n.p) {
-				(NodeKind::Simple, _) => {
-					let held = self
-						.simple_redirs
-						.entry(ev.vpid)
-						.or_insert_with(|| ((u, id), Vec::new()));
-					if held.0 != (u, id) {
-						*held = ((u, id), Vec::new());
-					}
-					held.1.push(redir.clone());
-					return;
-				},
-				(NodeKind::Word, Some(p)) => id = p,
-				(NodeKind::Word, None) => return,
-				_ => break,
-			}
+			},
+			Some(_) => {},
 		}
 		if rebinds_output(redir) {
 			self.redirected.insert((u, id));
@@ -1184,11 +1163,7 @@ impl Inner {
 				Some((key, stage, piped)) if stage == i => {
 					// `|&` is `2>&1` applied before the stage's own redirections.
 					if piped {
-						redirs.insert(0, RedirInfo {
-							fd:     2,
-							op:     RedirKind::DupOut,
-							target: "1".into(),
-						});
+						redirs.insert(0, RedirInfo::stderr_into_stdout());
 					}
 					key
 				},
@@ -1214,12 +1189,8 @@ impl Inner {
 			}
 			return;
 		}
-		let mut ancestor = Some(p);
-		while let Some(a) = ancestor {
-			if self.redirected.contains(&(u, a)) {
-				return;
-			}
-			ancestor = unit.nodes.get(a as usize).and_then(|node| node.p);
+		if node_ancestors(unit, p).any(|a| self.redirected.contains(&(u, a))) {
+			return;
 		}
 		if stages.len() > 1
 			&& !self.pending.contains_key(&key)
@@ -1766,6 +1737,20 @@ struct NodeSlot<'a> {
 /// `a` cut to [`ARG_BYTES`].
 fn cut(a: &BString) -> BString {
 	BString::from(text::cut(a, ARG_BYTES))
+}
+
+/// Most links a parent walk follows: syntax trees and vproc lineage are
+/// acyclic; the bound only guards a corrupted one.
+const ANCESTORS: usize = 4096;
+
+/// `start`, then each parent `parent` names from it, innermost first.
+fn ancestors<T>(start: T, parent: impl FnMut(&T) -> Option<T>) -> impl Iterator<Item = T> {
+	std::iter::successors(Some(start), parent).take(ANCESTORS)
+}
+
+/// Node `id` of `unit`, then the nodes enclosing it.
+fn node_ancestors(unit: &UnitState, id: u32) -> impl Iterator<Item = u32> + '_ {
+	ancestors(id, |&id| unit.nodes.get(id as usize).and_then(|node| node.p))
 }
 
 /// `redir` sends stdout or stderr elsewhere (`2>/dev/null` changes nothing

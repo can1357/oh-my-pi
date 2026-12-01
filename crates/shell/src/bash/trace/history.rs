@@ -25,12 +25,16 @@ struct OutputOrigin {
 }
 
 impl OutputOrigin {
-	fn same_producer(self, other: Self) -> bool {
-		self.segment == other.segment
-			&& self.command == other.command
+	/// One command node's stream, whenever and in whichever segment it wrote.
+	fn same_writer(self, other: Self) -> bool {
+		self.command == other.command
 			&& self.u == other.u
 			&& self.n == other.n
 			&& self.origin_fd == other.origin_fd
+	}
+
+	fn same_producer(self, other: Self) -> bool {
+		self.segment == other.segment && self.same_writer(other)
 	}
 }
 
@@ -450,16 +454,15 @@ impl Journal {
 			return;
 		}
 		let mut contributors: Vec<OutputContributor> = Vec::new();
+		let mut writer = first;
 		for (&byte, &origin) in scalar.iter().zip(origins) {
 			if let Some(last) = contributors.last_mut()
-				&& last.command == origin.command
-				&& last.u == origin.u
-				&& last.n == origin.n
-				&& last.t_ns == origin.t_ns
-				&& last.origin_fd == origin.origin_fd
+				&& writer.same_writer(origin)
+				&& writer.t_ns == origin.t_ns
 			{
 				last.bytes.push(byte);
 			} else {
+				writer = origin;
 				contributors.push(OutputContributor {
 					t_ns:      origin.t_ns,
 					bytes:     vec![byte],
@@ -503,33 +506,12 @@ impl Journal {
 		contributors: Vec<OutputContributor>,
 	) {
 		if !contributors.is_empty() {
-			self.push(HistoryEvent {
-				seq,
-				t_ns,
-				event_seq: None,
-				segment: origin.segment,
-				logical_end: false,
-				logical_status: None,
-				u: None,
-				n: None,
-				command: None,
-				vpid: None,
-				data: HistoryData::Output {
-					text: bytes.into(),
-					fd,
-					origin_fd: origin.origin_fd,
-					contributors,
-				},
-			});
+			self.push_output(seq, t_ns, origin, fd, bytes, contributors);
 			return;
 		}
 		while !bytes.is_empty() {
 			let mut merged = 0;
 			if let Some(last) = self.entries.back_mut()
-				&& last.segment == origin.segment
-				&& last.command == origin.command
-				&& last.u == origin.u
-				&& last.n == origin.n
 				&& let HistoryData::Output {
 					text,
 					fd: previous_fd,
@@ -538,7 +520,14 @@ impl Journal {
 				} = &mut last.data
 				&& contributors.is_empty()
 				&& *previous_fd == fd
-				&& *previous_origin_fd == origin.origin_fd
+				&& origin.same_producer(OutputOrigin {
+					segment:   last.segment,
+					command:   last.command,
+					u:         last.u,
+					n:         last.n,
+					t_ns:      last.t_ns,
+					origin_fd: *previous_origin_fd,
+				})
 				&& text.len() < OUTPUT_CHUNK
 			{
 				let mut count = bytes.len().min(OUTPUT_CHUNK - text.len());
@@ -562,25 +551,39 @@ impl Journal {
 			while count < bytes.len() && bytes[count] & 0xc0 == 0x80 {
 				count -= 1;
 			}
-			self.push(HistoryEvent {
-				seq,
-				t_ns,
-				event_seq: None,
-				segment: origin.segment,
-				logical_end: false,
-				logical_status: None,
-				u: origin.u,
-				n: origin.n,
-				command: origin.command,
-				vpid: origin.command.map(|command| command.vpid),
-				data: HistoryData::Output {
-					text: bytes[..count].into(),
-					fd,
-					origin_fd: origin.origin_fd,
-					contributors: Vec::new(),
-				},
-			});
+			self.push_output(seq, t_ns, origin, fd, &bytes[..count], Vec::new());
 			bytes = &bytes[count..];
 		}
+	}
+
+	/// An `Output` entry of `origin`'s; a split scalar's names no single
+	/// command ([`Self::output_pending`]).
+	fn push_output(
+		&mut self,
+		seq: u64,
+		t_ns: u64,
+		origin: OutputOrigin,
+		fd: i32,
+		text: &[u8],
+		contributors: Vec<OutputContributor>,
+	) {
+		self.push(HistoryEvent {
+			seq,
+			t_ns,
+			event_seq: None,
+			segment: origin.segment,
+			logical_end: false,
+			logical_status: None,
+			u: origin.u,
+			n: origin.n,
+			command: origin.command,
+			vpid: origin.command.map(|command| command.vpid),
+			data: HistoryData::Output {
+				text: text.into(),
+				fd,
+				origin_fd: origin.origin_fd,
+				contributors,
+			},
+		});
 	}
 }

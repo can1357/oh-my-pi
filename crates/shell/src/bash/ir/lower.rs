@@ -1213,22 +1213,7 @@ impl Lower {
 				Some(st::RedirFd::Num(n)) => RedirFdIr::Num(n),
 				Some(st::RedirFd::Var(v)) => RedirFdIr::Var(v.into()),
 			};
-			let (op, clobber) = match r.op() {
-				syn::RedirOp::In => (RedirKind::In, false),
-				syn::RedirOp::Out => (RedirKind::Out, false),
-				syn::RedirOp::Append => (RedirKind::Append, false),
-				syn::RedirOp::Clobber => (RedirKind::Clobber, true),
-				syn::RedirOp::ReadWrite => (RedirKind::ReadWrite, false),
-				syn::RedirOp::DupIn => (RedirKind::DupIn, false),
-				syn::RedirOp::DupOut => (RedirKind::DupOut, false),
-				syn::RedirOp::OutErr => (RedirKind::OutErr, false),
-				syn::RedirOp::AppendErr => (RedirKind::AppendErr, false),
-				syn::RedirOp::HereDoc { .. } => (RedirKind::HereDoc, false),
-				syn::RedirOp::HereString => (RedirKind::HereString, false),
-				syn::RedirOp::AppendClobber => (RedirKind::Append, true),
-				syn::RedirOp::OutErrClobber => (RedirKind::OutErr, true),
-				syn::RedirOp::AppendErrClobber => (RedirKind::AppendErr, true),
-			};
+			let (op, clobber) = RedirKind::from_op(r.op());
 			let target = match r.target() {
 				st::RedirTarget::Word(w) => RedirTargetIr::Word(self.word(w)?),
 				st::RedirTarget::HereDoc(d) => {

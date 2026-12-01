@@ -9,7 +9,7 @@ use crate::{
 	bash::{
 		Budget, Cx, EventSink, Script, Step,
 		event::{NodeKind, ResolvedKind},
-		trace::{Node, RunTrace, Snapshot, State, history::HistoryData},
+		trace::{CommandFormat, Node, RunTrace, Snapshot, State, history::HistoryData},
 	},
 	testkit::{FakeHost, Fault, Rig, fault::skeleton_init},
 };
@@ -131,10 +131,9 @@ fn pipeline_stages_report_their_own_states() {
 	assert_eq!((last.state, last.st), (State::Fail, Some(1)));
 }
 
-#[test]
-fn each_pipeline_invocation_gets_the_format_of_its_own_argv() {
-	let (snap, ..) = traced("for f in a.rs b.md; do cat $f | head -n1; done; cat c.ts");
-	let mut formats: Vec<(String, &str)> = snap
+/// Each formatted command's expanded argv and format, sorted.
+fn formatted(snap: &Snapshot) -> Vec<(String, &CommandFormat)> {
+	let mut formatted: Vec<(String, &CommandFormat)> = snap
 		.history
 		.iter()
 		.filter_map(|event| {
@@ -145,10 +144,25 @@ fn each_pipeline_invocation_gets_the_format_of_its_own_argv() {
 				.formats
 				.iter()
 				.find(|f| Some(f.command) == event.command)?;
-			Some((bstr::join(" ", argv).to_str_lossy().into_owned(), fmt.fmt.as_str()))
+			Some((bstr::join(" ", argv).to_str_lossy().into_owned(), fmt))
 		})
 		.collect();
-	formats.sort();
+	formatted.sort_by(|a, b| (&a.0, &a.1.fmt).cmp(&(&b.0, &b.1.fmt)));
+	formatted
+}
+
+/// The expanded argv of each formatted command, sorted.
+fn formatted_argvs(snap: &Snapshot) -> Vec<String> {
+	formatted(snap).into_iter().map(|(argv, _)| argv).collect()
+}
+
+#[test]
+fn each_pipeline_invocation_gets_the_format_of_its_own_argv() {
+	let (snap, ..) = traced("for f in a.rs b.md; do cat $f | head -n1; done; cat c.ts");
+	let formats: Vec<(String, &str)> = formatted(&snap)
+		.into_iter()
+		.map(|(argv, f)| (argv, f.fmt.as_str()))
+		.collect();
 	assert_eq!(formats, [
 		("cat a.rs".into(), "file:rs"),
 		("cat b.md".into(), "file:md"),
@@ -163,21 +177,7 @@ fn a_compound_redirecting_stdout_or_stderr_leaves_its_commands_unformatted() {
 	let src =
 		"for f in a.ts; do cat $f; done 2>&1; { cat b.ts; } 2>/dev/null; { cat c.ts | head; } >out";
 	let (snap, ..) = traced(src);
-	let formatted: Vec<String> = snap
-		.history
-		.iter()
-		.filter_map(|event| {
-			let HistoryData::CmdExpanded { argv, .. } = &event.data else {
-				return None;
-			};
-			snap
-				.formats
-				.iter()
-				.any(|f| Some(f.command) == event.command)
-				.then(|| bstr::join(" ", argv).to_str_lossy().into_owned())
-		})
-		.collect();
-	assert_eq!(formatted, ["cat b.ts"]);
+	assert_eq!(formatted_argvs(&snap), ["cat b.ts"]);
 }
 
 #[test]
@@ -189,25 +189,14 @@ fn a_redirected_call_leaves_everything_it_runs_unformatted() {
 		"cat g.ts |& head; { f; } 2>&1; ( f ) >log; sh -c 'cat h.ts' 2>&1\n",
 	);
 	let (snap, ..) = traced(src);
-	let mut formatted: Vec<(String, bool)> = snap
-		.history
-		.iter()
-		.filter_map(|event| {
-			let HistoryData::CmdExpanded { argv, .. } = &event.data else {
-				return None;
-			};
-			let f = snap
-				.formats
-				.iter()
-				.find(|f| Some(f.command) == event.command)?;
-			Some((bstr::join(" ", argv).to_str_lossy().into_owned(), f.exit_one_ok))
-		})
+	let exit_one_ok: Vec<(String, bool)> = formatted(&snap)
+		.into_iter()
+		.map(|(argv, f)| (argv, f.exit_one_ok))
 		.collect();
-	formatted.sort();
 	// Only the unredirected call and eval, and the plain `diff`; never the
 	// pipeline whose stage is a loop, a command printing to a file, a `|&`
 	// pipeline, or anything run inside a redirected block, subshell or `sh -c`.
-	assert_eq!(formatted, [
+	assert_eq!(exit_one_ok, [
 		("cat a.ts".to_owned(), false),
 		("cat b.rs".to_owned(), false),
 		("cat c.ts".to_owned(), false),
@@ -223,24 +212,9 @@ fn a_redirected_block_left_early_hides_only_what_ran_inside_it() {
 		"g() { { cat r.ts; return 0; } 2>&1; }; g; cat b.rs\n",
 	);
 	let (snap, ..) = traced(src);
-	let mut formatted: Vec<String> = snap
-		.history
-		.iter()
-		.filter_map(|event| {
-			let HistoryData::CmdExpanded { argv, .. } = &event.data else {
-				return None;
-			};
-			snap
-				.formats
-				.iter()
-				.any(|f| Some(f.command) == event.command)
-				.then(|| bstr::join(" ", argv).to_str_lossy().into_owned())
-		})
-		.collect();
-	formatted.sort();
 	// `break` and `return` unwind the block without ending it; what runs after
 	// is not inside it.
-	assert_eq!(formatted, ["cat a.ts", "cat b.rs"]);
+	assert_eq!(formatted_argvs(&snap), ["cat a.ts", "cat b.rs"]);
 }
 
 #[test]

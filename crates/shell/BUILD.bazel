@@ -31,6 +31,9 @@ rust_library(
         "src/bash/*.txt",
         # The Windows console's terminfo entry (`terminfo_db.rs` `include_bytes!`).
         "src/bash/vm/zsh/terminfo/*",
+        # The weight and transform tables `bash/trace/format.rs` `include_str!`s.
+        "src/bash/trace/format.weights",
+        "src/bash/trace/format.transforms",
     ]),
     crate_name = "omp_shell",
     edition = "2024",

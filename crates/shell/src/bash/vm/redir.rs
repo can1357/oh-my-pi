@@ -177,7 +177,7 @@ pub fn apply(
 		if k.mask.contains(crate::bash::event::EventKind::Redirect) {
 			let fd = match r.fd {
 				RedirFdIr::Num(n) => n as i32,
-				_ => default_fd(r.op),
+				_ => r.op.default_fd(),
 			};
 			let info = RedirInfo { fd, op: r.op, target: target.clone() };
 			k.emit_op(cx, vp, unit.words.get(word_of(r)).map_or(0, |w| w.node), EventData::Redirect {
@@ -203,7 +203,7 @@ fn tap_file(vp: &Vproc, cx: &mut Cx<'_>, unit: &Unit, r: &RedirIr, target: &BStr
 	let fd = match r.fd {
 		RedirFdIr::Num(n) => n as i32,
 		RedirFdIr::Var(_) => return,
-		RedirFdIr::Default => default_fd(r.op),
+		RedirFdIr::Default => r.op.default_fd(),
 	};
 	if vp.fds.get(fd).and_then(FdRef::kind) != Some(FileKind::Regular) {
 		return;
@@ -247,17 +247,6 @@ const fn word_of(r: &RedirIr) -> usize {
 	match r.target {
 		RedirTargetIr::Word(w) => w as usize,
 		RedirTargetIr::HereDoc { .. } => usize::MAX,
-	}
-}
-
-const fn default_fd(op: RedirKind) -> i32 {
-	match op {
-		RedirKind::In
-		| RedirKind::ReadWrite
-		| RedirKind::DupIn
-		| RedirKind::HereDoc
-		| RedirKind::HereString => 0,
-		_ => 1,
 	}
 }
 
@@ -418,7 +407,7 @@ fn target_fd(
 	line: u32,
 ) -> Result<i32, Diag> {
 	match &r.fd {
-		RedirFdIr::Default => Ok(default_fd(r.op)),
+		RedirFdIr::Default => Ok(r.op.default_fd()),
 		RedirFdIr::Num(n) => Ok(*n as i32),
 		RedirFdIr::Var(name) => {
 			if closing {
@@ -966,7 +955,7 @@ fn zsh_target_fd(
 	r: &RedirIr,
 ) -> Result<i32, Diag> {
 	match &r.fd {
-		RedirFdIr::Default => Ok(default_fd(r.op)),
+		RedirFdIr::Default => Ok(r.op.default_fd()),
 		RedirFdIr::Num(n) => Ok(*n as i32),
 		RedirFdIr::Var(name) => {
 			let readonly = state::lookup_declared(&k.root, cx.store, vp, name)
@@ -1264,7 +1253,7 @@ fn zsh_close(
 			fd
 		},
 		RedirFdIr::Num(n) => *n as i32,
-		RedirFdIr::Default => default_fd(r.op),
+		RedirFdIr::Default => r.op.default_fd(),
 	};
 	set_fd(vp, fd, None);
 	super::exec::coproc_fd_closed(k, vp, cx, fd);

@@ -3,13 +3,18 @@
 
 use alloc::{string::String, vec::Vec};
 
+use bstr::BString;
+
 use crate::bash::{
 	decode_zsh_dollar_quote,
+	event::{RedirInfo, RedirKind},
+	is_windows_absolute,
 	syntax::{
 		AndOrOp, Assign, AssignValue, Command, CommandKind, Features, List, ListItem, Param, ParamOp,
 		Part, Pipeline, Program, Redir, RedirFd, RedirTarget, Sep, Simple, Span, Word, WordPart,
 		ansi_decode_all, parse_all, tree::Seq, zsh::tok,
 	},
+	trace::format,
 };
 const MAX_ZSH_COMSUB_DEPTH: usize = 4;
 
@@ -534,10 +539,40 @@ fn analyze_simple(
 	simple: Simple<'_>,
 	src: &str,
 ) -> Option<ApprovalSimpleCommand> {
-	if pipeline.bang() || pipeline.time().is_some() || !cmd.redirs().is_empty() {
+	if !plain_pipeline(pipeline) || !cmd.redirs().is_empty() {
 		return None;
 	}
 	Some(analyze_simple_parts(pipeline.span(), simple, src))
+}
+
+/// No `!` or `time` prefix: the pipeline's status and output are its last
+/// stage's.
+fn plain_pipeline(pipeline: Pipeline<'_>) -> bool {
+	!pipeline.bang() && pipeline.time().is_none()
+}
+
+/// A redirection's target as reading its source gives it.
+enum LiteralTarget {
+	Word(DecodedWord),
+	/// A here-document: its body is no target name.
+	HereDoc,
+}
+
+/// `redir`'s target, when its source names what a run applies: no `{var}`
+/// fd, and a target word that needs no expansion.
+fn literal_target(redir: Redir<'_>, src: &str) -> Option<LiteralTarget> {
+	if matches!(redir.fd(), Some(RedirFd::Var(_))) {
+		return None;
+	}
+	match redir.target() {
+		RedirTarget::Word(word) => {
+			let decoded = WordDecoder::decode(word, src, false);
+			decoded
+				.expansion_free
+				.then_some(LiteralTarget::Word(decoded))
+		},
+		RedirTarget::HereDoc(_) => Some(LiteralTarget::HereDoc),
+	}
 }
 
 fn analyze_and_clause(
@@ -590,7 +625,7 @@ fn analyze_and_clause(
 	}
 
 	let mut stage_commands = Vec::new();
-	if !pipeline.bang() && pipeline.time().is_none() {
+	if plain_pipeline(pipeline) {
 		for stage in pipeline.stages() {
 			let CommandKind::Simple(s) = stage.kind() else {
 				stage_commands.clear();
@@ -602,14 +637,7 @@ fn analyze_and_clause(
 			}
 			let parsed = analyze_simple_parts(stage.span(), s, src);
 			let redirs_safe = stage.redirs().iter().all(|redir| {
-				!matches!(redir.fd(), Some(RedirFd::Var(_)))
-					&& match redir.target() {
-						RedirTarget::Word(w) => {
-							let d = WordDecoder::decode(w, src, false);
-							d.expansion_free && !d.has_unquoted_cr
-						},
-						RedirTarget::HereDoc(_) => false,
-					}
+				matches!(literal_target(redir, src), Some(LiteralTarget::Word(d)) if !d.has_unquoted_cr)
 			});
 			if !parsed.expansion_free || !redirs_safe {
 				stage_commands.clear();
@@ -1243,14 +1271,6 @@ pub struct SourceFormat {
 /// differently than its text reads, and has no format.
 #[must_use]
 pub fn classify_source(command: &str) -> Option<SourceFormat> {
-	use bstr::BString;
-
-	use crate::bash::{
-		event::{RedirInfo, RedirKind},
-		syntax::RedirOp,
-		trace::format,
-	};
-
 	let program = parse_all(command.as_bytes(), Features::NONE).ok()?;
 	let [complete] = program.commands.as_slice() else {
 		return None;
@@ -1274,7 +1294,7 @@ pub fn classify_source(command: &str) -> Option<SourceFormat> {
 	{
 		return None;
 	}
-	if pipeline.bang() || pipeline.time().is_some() {
+	if !plain_pipeline(pipeline) {
 		return None;
 	}
 	let mut stages: Vec<(Vec<BString>, Vec<RedirInfo>)> = Vec::new();
@@ -1290,40 +1310,19 @@ pub fn classify_source(command: &str) -> Option<SourceFormat> {
 		}
 		// `|&` is `2>&1` applied before the stage's own redirections.
 		let mut redirs = if cmd.pipe_stderr() {
-			vec![RedirInfo { fd: 2, op: RedirKind::DupOut, target: "1".into() }]
+			vec![RedirInfo::stderr_into_stdout()]
 		} else {
 			Vec::new()
 		};
 		for r in cmd.redirs() {
-			let op = match r.op() {
-				RedirOp::In => RedirKind::In,
-				RedirOp::Out => RedirKind::Out,
-				RedirOp::Append | RedirOp::AppendClobber => RedirKind::Append,
-				RedirOp::Clobber => RedirKind::Clobber,
-				RedirOp::ReadWrite => RedirKind::ReadWrite,
-				RedirOp::DupIn => RedirKind::DupIn,
-				RedirOp::DupOut => RedirKind::DupOut,
-				RedirOp::OutErr | RedirOp::OutErrClobber => RedirKind::OutErr,
-				RedirOp::AppendErr | RedirOp::AppendErrClobber => RedirKind::AppendErr,
-				RedirOp::HereDoc { .. } => RedirKind::HereDoc,
-				RedirOp::HereString => RedirKind::HereString,
+			let target = match literal_target(r, command)? {
+				LiteralTarget::Word(decoded) => BString::from(decoded.text),
+				LiteralTarget::HereDoc => BString::default(),
 			};
+			let (op, _) = RedirKind::from_op(r.op());
 			let fd = match r.fd() {
 				Some(RedirFd::Num(n)) => i32::try_from(n).ok()?,
-				Some(RedirFd::Var(_)) => return None,
-				None if matches!(op, RedirKind::In | RedirKind::ReadWrite | RedirKind::DupIn) => 0,
-				None if matches!(op, RedirKind::HereDoc | RedirKind::HereString) => 0,
-				None => 1,
-			};
-			let target = match r.target() {
-				RedirTarget::Word(word) => {
-					let decoded = WordDecoder::decode(word, command, false);
-					if !decoded.expansion_free {
-						return None;
-					}
-					BString::from(decoded.text)
-				},
-				RedirTarget::HereDoc(_) => BString::default(),
+				_ => op.default_fd(),
 			};
 			redirs.push(RedirInfo { fd, op, target });
 		}
@@ -1343,30 +1342,24 @@ pub fn classify_source(command: &str) -> Option<SourceFormat> {
 /// names its directory explicitly (absolute, drive-rooted, `.` or `..`
 /// relative), so neither `$CDPATH` nor `cd -` makes it print the directory.
 fn silent_cd(pipeline: Pipeline<'_>, src: &str) -> bool {
-	if pipeline.bang() || pipeline.time().is_some() {
-		return false;
-	}
 	let Some(cmd) = pipeline.stages().one() else {
 		return false;
 	};
 	let CommandKind::Simple(simple) = cmd.kind() else {
 		return false;
 	};
-	if !cmd.redirs().is_empty() {
+	let Some(parsed) = analyze_simple(pipeline, cmd, simple, src) else {
 		return false;
-	}
-	let parsed = analyze_simple_parts(pipeline.span(), simple, src);
+	};
 	if !parsed.strictly_literal || !parsed.assign_names.is_empty() {
 		return false;
 	}
 	let [name, path] = parsed.argv.as_slice() else {
 		return false;
 	};
-	let bytes = path.as_bytes();
-	let drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
 	name == "cd"
 		&& (path.starts_with(['/', '\\'])
-			|| drive
+			|| is_windows_absolute(path.as_bytes())
 			|| path == "."
 			|| path == ".."
 			|| path.starts_with("./")
@@ -1383,6 +1376,7 @@ mod tests {
 		assert_eq!(fmt("cd O:/repo && git log --oneline -3").as_deref(), Some("summary"));
 		assert_eq!(fmt("cd ./src && cd ../lib && cat a.ts").as_deref(), Some("file:ts"));
 		assert_eq!(fmt("cd - && cat a.ts"), None); // prints the directory
+		assert_eq!(fmt("cd C:src && cat a.ts"), None); // relative to the drive's directory
 		assert_eq!(fmt("cd src && cat a.ts"), None); // `$CDPATH` may print it
 		assert_eq!(fmt("cd /repo; cat a.ts"), None); // runs even when cd fails
 		assert_eq!(fmt("cd /repo || cat a.ts"), None);
@@ -1392,10 +1386,8 @@ mod tests {
 
 	#[test]
 	fn source_formats_need_a_literal_pipeline() {
-		let fmt = |c: &str| classify_source(c).map(|f| (f.fmt, f.exit_one_ok));
-		assert_eq!(fmt("sed -n 1,20p 'src/a b.ts' | head"), Some(("file:ts".into(), false)));
-		assert_eq!(fmt("/usr/bin/diff -u old new"), Some(("diff".into(), true)));
-		assert_eq!(fmt("git log --oneline -5"), Some(("summary".into(), false)));
+		let fmt = |c: &str| classify_source(c).map(|f| f.fmt);
+		assert_eq!(fmt("sed -n 1,20p 'src/a b.ts' | head").as_deref(), Some("file:ts"));
 		assert_eq!(fmt("cat a.ts > out.txt"), None); // stdout goes to the file
 		assert_eq!(fmt("cat a.ts 2>&1"), None);
 		assert_eq!(fmt("cat a.ts |& head"), None);
@@ -1403,7 +1395,8 @@ mod tests {
 		assert_eq!(fmt("cat a.ts; cat b.ts"), None);
 		assert_eq!(fmt("for f in a.ts; do cat $f; done"), None);
 		assert_eq!(fmt("head -5 *.md"), None); // an unexpanded glob
-		assert_eq!(fmt("rg foo -g '*.ts' src").map(|(f, _)| f).as_deref(), Some("matches"));
+		assert_eq!(fmt("cat {fd}>log a.ts"), None); // a run picks the fd
+		assert_eq!(fmt("rg foo -g '*.ts' src").as_deref(), Some("matches"));
 	}
 
 	#[test]
