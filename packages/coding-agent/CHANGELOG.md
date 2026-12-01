@@ -17,6 +17,7 @@
 
 ### Changed
 
+- Shell command previews draw negation as `!` instead of `not` (`while !is_file("x") && !pgrep job`)
 - In Tern, images the agent reads gather into a row of named cards instead of full-width previews: rest on one to see it larger, click to open the lightbox; other files it reads (PDFs, models) show as chips that open them
 - In Tern, clicking an agent's name in the conversation opens its chat, with the tray's Main bar to go back, instead of unfolding it at its task card far up the transcript
 - A pasted or dropped image or video shows its chip at once, with a spinner and a progress bar while it loads, instead of holding your typing until it is ready; Enter waits for it and sends it attached

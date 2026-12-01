@@ -369,7 +369,7 @@ fn bare_test_bracket_without_operands_renders_instead_of_panicking() {
 	for (script, expected) in [
 		("[", &[""][..]),
 		("a && [", &["a", "&& "]),
-		("! [", &["not "]),
+		("! [", &["!"]),
 		("x=$(a); [", &["x = ⟨a⟩", ""]),
 		("test", &[""]),
 	] {
