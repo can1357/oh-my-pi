@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the built-in `rsync` sometimes reporting a cancelled read or a protocol stream error, instead of `received SIGUSR1`, for the receiving half of a local copy stopped before its transfer began, such as after a protocol version mismatch on a busy system.
+
 ## [19.4.0] - 2026-11-30
 
 ### Added
