@@ -165,6 +165,7 @@ import {
 	cfgComposerShape,
 	cfgImagesAutoResize,
 	cfgMarketplaceAutoUpdate,
+	cfgMotionResolved,
 	cfgSetupVersion,
 	cfgStartupChangelogMode,
 	cfgStartupCheckUpdate,
@@ -2264,6 +2265,7 @@ export async function runRootCommand(
 
 		const showStartupSplash = shouldShowStartupSplash({
 			configured: cfgStartupShowSplash.get(settingsInstance),
+			motion: cfgMotionResolved.get(settingsInstance).effects,
 			isInteractive,
 			resuming,
 			quiet: cfgStartupQuiet.get(settingsInstance),
@@ -2348,11 +2350,11 @@ export async function runRootCommand(
 			hydrateDeferredModelCaches,
 			startDeferredInteractiveWork,
 		} = createdSession;
-		if (isInteractive) {
+		// Long-lived hosts join the agent mesh; an RPC client (e.g. a web UI) stands in for the user.
+		if (isInteractive || isRpcMode(mode)) {
 			session.addDisposer(bindAgentMesh(sessionOptions.cwd ?? getProjectDir(), settingsInstance, session));
-		} else {
-			session.validateRetryFallbackChains();
 		}
+		if (!isInteractive) session.validateRetryFallbackChains();
 		// The preset's thinking level seeds only a fresh session; explicit levels already set `thinkingLevel`.
 		if (presetThinkingLevel !== undefined && !explicitSessionSelection && !autoResumed) {
 			applyPresetLaunchThinkingLevel(session, presetThinkingLevel, sessionOptions.thinkingLevel);
