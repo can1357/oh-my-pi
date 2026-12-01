@@ -233,22 +233,27 @@ function emitUnion(members: IR[], ctx: EmitCtx): JsonSchema {
 	const defined = members.filter(member => member.k !== "undefined");
 	if (defined.length === 0) return {};
 	if (defined.length === 1) return emit(defined[0], ctx);
-	const literals = defined.filter(member => member.k === "lit" && isJsonValue(member.v));
-	if (literals.length === defined.length) return emitEnum(literals);
 	// Literals with an authored description keep their own `const` branch so the description survives.
-	const collapsible = literals.filter(member => member.desc === undefined || member.descAuto === true);
+	const collapsible = defined.filter(
+		(member): member is LiteralIR =>
+			member.k === "lit" && isJsonValue(member.v) && (member.desc === undefined || member.descAuto === true),
+	);
+	if (collapsible.length === defined.length) return emitEnum(collapsible);
 	if (collapsible.length < 2) return { anyOf: defined.map(member => emit(member, ctx)) };
 	// One `enum` branch, where the first collapsible literal stood, instead of a `const` branch per literal.
 	const anyOf: JsonSchema[] = [];
+	const collapsed = new Set<IR>(collapsible);
 	for (const member of defined) {
 		if (member === collapsible[0]) anyOf.push(emitEnum(collapsible));
-		else if (!collapsible.includes(member)) anyOf.push(emit(member, ctx));
+		else if (!collapsed.has(member)) anyOf.push(emit(member, ctx));
 	}
 	return { anyOf };
 }
 
-function emitEnum(literals: IR[]): JsonSchema {
-	const values = literals.map(member => (member as Extract<IR, { k: "lit" }>).v);
+type LiteralIR = Extract<IR, { k: "lit" }>;
+
+function emitEnum(literals: LiteralIR[]): JsonSchema {
+	const values = literals.map(member => member.v);
 	const schema: JsonSchema = { enum: values };
 	const scalarType = homogeneousScalarType(values);
 	if (scalarType !== undefined) schema.type = scalarType;
