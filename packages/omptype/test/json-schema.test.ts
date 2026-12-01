@@ -119,6 +119,45 @@ it("collapses only the undescribed literals of a mixed union", () => {
 	});
 });
 
+it("keeps a const branch for each described literal of an all-literal union", () => {
+	const allDescribed: IR = {
+		k: "union",
+		members: [
+			{ k: "lit", v: "a", desc: "first option" },
+			{ k: "lit", v: "b", desc: "second option" },
+		],
+	};
+	expect(irToJsonSchema(allDescribed)).toEqual({
+		anyOf: [
+			{ const: "a", description: "first option" },
+			{ const: "b", description: "second option" },
+		],
+	});
+	const oneUndescribed: IR = {
+		k: "union",
+		members: [
+			{ k: "lit", v: "a", desc: "first option" },
+			{ k: "lit", v: "b" },
+		],
+	};
+	expect(irToJsonSchema(oneUndescribed)).toEqual({
+		anyOf: [{ const: "a", description: "first option" }, { const: "b" }],
+	});
+	const partlyDescribed: IR = {
+		k: "union",
+		members: [
+			{ k: "lit", v: "a", desc: "first option" },
+			{ k: "lit", v: "b" },
+			{ k: "lit", v: 1 },
+			{ k: "lit", v: "c", desc: "derived", descAuto: true },
+		],
+	};
+	expect(irToJsonSchema(partlyDescribed)).toEqual({
+		anyOf: [{ const: "a", description: "first option" }, { enum: ["b", 1, "c"] }],
+	});
+	expect(irToJsonSchema(parseDef("'a' | 'b' | 'c'"))).toEqual({ enum: ["a", "b", "c"], type: "string" });
+});
+
 it("falls back through sub nodes and merges the embedded description", () => {
 	const schema: EmbeddableSchema = {
 		[IR_BRAND]: true,
