@@ -183,7 +183,7 @@ The pause/resume events are the sole mechanism that suspends the budget; `%pip` 
 
 On abort/timeout:
 
-- The host sends `kill("SIGINT")` to the runner subprocess.
+- The host writes `{"type":"interrupt","id":…}` naming the cell, then interrupts it. On POSIX it sends `kill("SIGINT")` to the runner subprocess. On Windows, where Bun's `kill("SIGINT")` terminates the process, it sets a named auto-reset event (passed to the runner as `PI_PYTHON_INTERRUPT_EVENT`) that a runner thread turns into an in-process `SIGINT`.
 - The runner's exec-time signal handler raises `KeyboardInterrupt` inside the user code.
 - Result includes `cancelled=true`; a kernel timeout is annotated as `eval cell timed out after <n>s; kernel interrupted but remains running. Reset the kernel via { reset: true } if state appears corrupted.`
 - Between requests the runner installs `SIG_IGN` for SIGINT so a stray cancel does not tear down the kernel.
