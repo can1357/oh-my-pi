@@ -368,7 +368,7 @@ export interface ServerConfig {
 	watchFiles?: boolean;
 	/** Resolved absolute path to the command binary (set during config loading) */
 	resolvedCommand?: string;
-	/** Project the server runs in when its root marker sits below the session cwd (set during config loading). */
+	/** Project a nested server runs in when that project ships its own server binary (set during config loading). */
 	rootDir?: string;
 	/**
 	 * Custom linter client factory. If provided, creates a custom client instead of using LSP.

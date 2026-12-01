@@ -17,7 +17,7 @@ OMP starts from the built-in server definitions, applies config overrides, then 
 
 Root-marker detection at startup is cwd-only; it does not search parent directories. Wildcard markers such as `*.cabal` match entries directly inside the cwd and do not recurse. No configuration is required for common setups; see [`defaults.json`](../packages/coding-agent/src/lsp/defaults.json) for the full built-in set.
 
-A server whose markers are missing from the cwd is enabled later for a project below it: when a file is looked up, the nearest directory between the file and the cwd that holds one of the server's markers becomes that server's project. Each project gets its own server process, started in that project with the binary resolved from that project's local bin directories first, and listed as `<server>@<project>` (for example `pyright@api`). This covers monorepo packages and sessions started in a folder of separate checkouts.
+A server whose markers are missing from the cwd is enabled later for a project below it: when a file is looked up, the outermost directory between the file and the cwd that holds one of the server's markers becomes that server's project, so workspace members (`crates/*`, `packages/*`) belong to their workspace root. A project with its own server binary in its local bin directories gets its own server process, started in that project and listed as `<server>@<project>` (for example `pyright@api`). Projects without one share a single server, started in the cwd with the binary from the cwd's local bin directories or `$PATH`; a project with neither gets no server for that language. This covers monorepo packages and sessions started in a folder of separate checkouts.
 
 ## Config file locations
 

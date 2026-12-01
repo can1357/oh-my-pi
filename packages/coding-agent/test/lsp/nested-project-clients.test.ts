@@ -7,6 +7,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { LspTool } from "@oh-my-pi/pi-coding-agent/lsp";
 import { getOrCreateClient, sendRequest, shutdownAll } from "@oh-my-pi/pi-coding-agent/lsp/client";
 import { configCache, getConfig, getServersForFile } from "@oh-my-pi/pi-coding-agent/lsp/config";
+import type { LspClient } from "@oh-my-pi/pi-coding-agent/lsp/types";
 import { fileToUri } from "@oh-my-pi/pi-coding-agent/lsp/uri";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import type { LspParams } from "@oh-my-pi/pi-coding-agent/tools/details/lsp";
@@ -26,8 +27,7 @@ beforeEach(async () => {
 		JSON.stringify({
 			servers: {
 				"fake-nested-lsp": {
-					command: process.execPath,
-					args: ["run", FIXTURE],
+					command: "fake-nested-lsp",
 					fileTypes: [EXT],
 					rootMarkers: ["xyz.project"],
 					initOptions: {
@@ -41,6 +41,11 @@ beforeEach(async () => {
 	for (const project of ["alpha", "beta"]) {
 		await Bun.write(path.join(cwd, project, "xyz.project"), "");
 		await Bun.write(path.join(cwd, project, `main${EXT}`), "target\n");
+		// The project's own server binary, which gives it a server of its own.
+		await Bun.write(path.join(cwd, project, "package.json"), "{}");
+		const bin = path.join(cwd, project, "node_modules", ".bin", "fake-nested-lsp");
+		await Bun.write(bin, `#!/bin/sh\nexec "${process.execPath}" run "${FIXTURE}" "$@"\n`);
+		await fs.chmod(bin, 0o755);
 	}
 });
 
@@ -60,10 +65,13 @@ async function run(params: LspParams): Promise<string> {
 	return content[0]?.type === "text" ? content[0].text : "";
 }
 
-async function serverRoot(project: string): Promise<unknown> {
+async function projectClient(project: string): Promise<LspClient> {
 	const [[, serverConfig]] = getServersForFile(getConfig(cwd), file(project));
-	const client = await getOrCreateClient(serverConfig, cwd);
-	const state = await sendRequest(client, "test/state", {});
+	return getOrCreateClient(serverConfig, cwd);
+}
+
+async function serverRoot(project: string): Promise<unknown> {
+	const state = await sendRequest(await projectClient(project), "test/state", {});
 	return state && typeof state === "object" && "rootUri" in state ? state.rootUri : undefined;
 }
 
@@ -82,4 +90,23 @@ test("keeps nested project servers usable after reload *", async () => {
 	expect(reload).not.toContain("Failed");
 
 	expect(await run({ action: "hover", file: file("alpha"), line: 1, symbol: "target" })).toContain("hover-ok");
+});
+
+test("refreshes the open document after a nested project server applies an edit", async () => {
+	expect(await run({ action: "hover", file: file("alpha"), line: 1, symbol: "target" })).toContain("hover-ok");
+	const client = await projectClient("alpha");
+	const uri = fileToUri(file("alpha"));
+	const edit = {
+		changes: {
+			[uri]: [{ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 6 } }, newText: "edited" }],
+		},
+	};
+
+	const response = await sendRequest(client, "test/serverRequest", {
+		method: "workspace/applyEdit",
+		params: { edit },
+	});
+	expect(response).toMatchObject({ result: { applied: true } });
+	expect(await Bun.file(file("alpha")).text()).toBe("edited\n");
+	expect(await sendRequest(client, "test/state", {})).toMatchObject({ didChange: { [uri]: [expect.any(Number)] } });
 });
