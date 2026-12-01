@@ -114,19 +114,18 @@ impl MsgCheck {
 		}
 	}
 
-	/// The longest prefix of `msg` the charset accepts, converted, and how many
-	/// input bytes it came from: a short count means the next byte starts an
-	/// invalid or incomplete sequence (upstream rwrite's `iconvbufs` loop).
-	pub(crate) fn convert_prefix(&self, msg: &[u8]) -> (Vec<u8>, usize) {
+	/// Runs one message through the check, as upstream rwrite's `iconvbufs`
+	/// loop does: the conversion is reset once, at the start of the message
+	/// (`ICB_INIT` on the first call only), and resumed after each byte the
+	/// charset refuses, so a shift state the message set before that byte still
+	/// holds after it. `piece` gets each converted run, then the byte that
+	/// stopped it, if any.
+	pub(crate) fn check(&self, msg: &[u8], piece: impl FnMut(&[u8], Option<u8>)) {
 		#[cfg(unix)]
-		{
-			let (out, used, _) = self.conv.run(msg, false);
-			(out, used)
-		}
+		self.conv.check(msg, piece);
 		#[cfg(not(unix))]
 		{
-			let _ = msg;
-			(Vec::new(), 0)
+			let _ = (msg, piece);
 		}
 	}
 }
@@ -240,6 +239,7 @@ fn convert_error(name: &[u8], err: &io::Error) -> RsyncError {
 mod sys {
 	use std::ffi::{CString, c_char, c_void};
 	use std::io;
+	use std::ptr;
 	use std::sync::Mutex;
 
 	use crate::rsync::flists::lock;
@@ -296,69 +296,91 @@ mod sys {
 		/// Converts all of `input` (state reset first, like ICB_INIT); an invalid or
 		/// truncated sequence fails with its errno.
 		pub(super) fn convert(&self, input: &[u8]) -> io::Result<Vec<u8>> {
-			let (out, _, err) = self.run(input, true);
-			match err {
-				Some(err) => Err(err),
-				None => Ok(out),
+			let cd = lock(&self.cd);
+			cd.reset();
+			let mut out = Vec::new();
+			if let (_, Some(err)) = cd.feed(input, &mut out) {
+				return Err(err);
+			}
+			cd.flush(&mut out);
+			Ok(out)
+		}
+
+		/// [`MsgCheck::check`](super::MsgCheck::check): one reset for the whole
+		/// message, one conversion resumed after each refused byte, and one
+		/// output buffer for every run.
+		pub(super) fn check(&self, msg: &[u8], mut piece: impl FnMut(&[u8], Option<u8>)) {
+			let cd = lock(&self.cd);
+			cd.reset();
+			let mut out = Vec::new();
+			let mut rest = msg;
+			while !rest.is_empty() {
+				out.clear();
+				let (used, failed) = cd.feed(rest, &mut out);
+				let refused = failed.and(rest.get(used).copied());
+				piece(&out, refused);
+				rest = &rest[used + usize::from(refused.is_some())..];
+			}
+		}
+	}
+
+	impl Handle {
+		/// Resets the conversion state (upstream ICB_INIT).
+		fn reset(&self) {
+			// SAFETY: null buffers reset the state of the open descriptor.
+			unsafe {
+				iconv(self.0, ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
 			}
 		}
 
-		/// Converts from the start of `input` until it is exhausted or a sequence
-		/// the charset refuses is reached: the output, the input bytes consumed,
-		/// and the error that stopped it. `flush` ends the conversion by writing
-		/// out any shift state.
-		pub(super) fn run(&self, input: &[u8], flush: bool) -> (Vec<u8>, usize, Option<io::Error>) {
-			let guard = lock(&self.cd);
-			let cd = guard.0;
-			// SAFETY: null buffers reset the conversion state.
-			unsafe {
-				iconv(cd, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
-			}
-			let mut out: Vec<u8> = vec![0; input.len() * 2 + 16];
+		/// Converts `input` from the state the conversion is in, appending to
+		/// `out`, until `input` is exhausted or a sequence the charset refuses is
+		/// reached: the input bytes consumed, and the error that stopped it.
+		fn feed(&self, input: &[u8], out: &mut Vec<u8>) -> (usize, Option<io::Error>) {
 			let mut in_ptr = input.as_ptr() as *mut c_char;
 			let mut in_left = input.len();
-			let mut done = 0usize;
-			let mut failure = None;
+			out.reserve(input.len() + 16);
 			while in_left > 0 {
-				let mut out_ptr = out[done..].as_mut_ptr() as *mut c_char;
-				let mut out_left = out.len() - done;
-				// SAFETY: in_ptr/in_left describe the unread rest of `input` (iconv only
-				// reads through it despite the mut cast); out_ptr/out_left describe the
-				// unused tail of `out`, which outlives the call.
-				let rc = unsafe { iconv(cd, &mut in_ptr, &mut in_left, &mut out_ptr, &mut out_left) };
-				done = out.len() - out_left;
-				if rc == usize::MAX {
-					let err = io::Error::last_os_error();
-					match err.raw_os_error() {
-						Some(libc::E2BIG) => {
-							let grow = out.len().max(64);
-							out.resize(out.len() + grow, 0);
-						},
-						Some(libc::EINTR) => {},
-						_ => {
-							failure = Some(err);
-							break;
-						},
-					}
+				// in_ptr/in_left describe the unread rest of `input`, which iconv only
+				// reads through despite the mut cast.
+				let Some(err) = self.call(&mut in_ptr, &mut in_left, out) else { continue };
+				match err.raw_os_error() {
+					Some(libc::E2BIG) => out.reserve(out.capacity().max(64)),
+					Some(libc::EINTR) => {},
+					_ => return (input.len() - in_left, Some(err)),
 				}
 			}
-			while flush && failure.is_none() {
-				let mut out_ptr = out[done..].as_mut_ptr() as *mut c_char;
-				let mut out_left = out.len() - done;
-				// SAFETY: a null input flushes; the output range is the unused tail of `out`.
-				let rc = unsafe {
-					iconv(cd, std::ptr::null_mut(), std::ptr::null_mut(), &mut out_ptr, &mut out_left)
-				};
-				done = out.len() - out_left;
-				if rc == usize::MAX && io::Error::last_os_error().raw_os_error() == Some(libc::E2BIG) {
-					let grow = out.len().max(64);
-					out.resize(out.len() + grow, 0);
-					continue;
+			(input.len(), None)
+		}
+
+		/// Writes out any shift state, ending the conversion.
+		fn flush(&self, out: &mut Vec<u8>) {
+			out.reserve(16);
+			while let Some(err) = self.call(ptr::null_mut(), ptr::null_mut(), out) {
+				if err.raw_os_error() != Some(libc::E2BIG) {
+					break;
 				}
-				break;
+				out.reserve(out.capacity().max(64));
 			}
-			out.truncate(done);
-			(out, input.len() - in_left, failure)
+		}
+
+		/// One `iconv` call from `in_buf`/`in_left` (null for a flush) into the
+		/// spare capacity of `out`, which keeps what it wrote; its errno when it
+		/// failed.
+		fn call(&self, in_buf: *mut *mut c_char, in_left: *mut usize, out: &mut Vec<u8>) -> Option<io::Error> {
+			let spare = out.spare_capacity_mut();
+			let room = spare.len();
+			let mut out_ptr = spare.as_mut_ptr() as *mut c_char;
+			let mut out_left = room;
+			// SAFETY: the descriptor is open while `self` lives; the input is null or
+			// the caller's unread rest; out_ptr/out_left describe the spare capacity
+			// of `out`, which outlives the call.
+			let rc = unsafe { iconv(self.0, in_buf, in_left, &mut out_ptr, &mut out_left) };
+			let err = (rc == usize::MAX).then(io::Error::last_os_error);
+			// SAFETY: iconv initialised the first `room - out_left` bytes of the spare
+			// capacity, right after the old length.
+			unsafe { out.set_len(out.len() + room - out_left) };
+			err
 		}
 	}
 }

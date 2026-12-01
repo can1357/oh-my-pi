@@ -780,14 +780,12 @@ impl Logger {
 				filter_into(&mut line, rest, false, false);
 			},
 			Some(MsgCharset::Other(check)) => {
-				let mut rest = body;
-				while !rest.is_empty() {
-					let (converted, used) = check.convert_prefix(rest);
-					filter_into(&mut line, &converted, false, false);
-					let Some(&bad) = rest.get(used) else { break };
-					push_octal(&mut line, bad);
-					rest = &rest[used + 1..];
-				}
+				check.check(body, |converted, refused| {
+					filter_into(&mut line, converted, false, false);
+					if let Some(byte) = refused {
+						push_octal(&mut line, byte);
+					}
+				});
 			},
 			Some(MsgCharset::Bytes) | None => filter_into(&mut line, body, escape_8bit, false),
 		}
@@ -1116,6 +1114,28 @@ mod tests {
 		let (logger, out, _) = client(LogConfig { charset: MsgCharset::Utf8, ..LogConfig::default() });
 		logger.rprintf(LogCode::Info, b"caf\xe9\n");
 		assert_eq!(out.bytes(), b"caf\\#351\n".to_vec());
+	}
+
+	/// A stateful charset keeps its shift state across an escaped byte, since
+	/// upstream's rwrite resets the check once per message, not once per
+	/// converted run. In ISO-2022-JP, `ESC $ B` starts a JIS X 0208 run that goes
+	/// on after the escaped 0xFF, so `0!` is still a JIS character and the
+	/// `ESC ( B` back to ASCII is still written before `x`; a check reset after
+	/// the escape reads `0!` as ASCII and writes no `ESC ( B`. The next message
+	/// starts from ASCII again: its `x` prints. (ESC is a control byte, so it
+	/// prints as `\#033`.)
+	#[cfg(unix)]
+	#[test]
+	fn stateful_charsets_keep_their_shift_state_across_an_escape() {
+		let jis = MsgCharset::for_locale("ISO-2022-JP");
+		assert!(matches!(jis, MsgCharset::Other(_)), "this iconv cannot open ISO-2022-JP");
+		let (logger, out, _) = client(LogConfig { charset: jis, ..LogConfig::default() });
+		logger.rprintf(LogCode::Info, b"\x1b$B0!\xff0!\x1b(Bx\n");
+		assert_eq!(out.bytes(), b"\\#033$B0!\\#3770!\\#033(Bx\n".to_vec());
+		let (logger, out, _) = client(LogConfig { charset: MsgCharset::for_locale("ISO-2022-JP"), ..LogConfig::default() });
+		logger.rprintf(LogCode::Info, b"\x1b$B0!\n");
+		logger.rprintf(LogCode::Info, b"x\n");
+		assert_eq!(out.bytes(), b"\\#033$B0!\nx\n".to_vec());
 	}
 
 	#[test]
