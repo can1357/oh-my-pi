@@ -158,6 +158,8 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 		beforeAgentStartSystemPrompt?: string[] | ((systemPrompt: string[]) => string[]);
 		/** Inline late tool-command docs for `mcp__nucleus_*` mounts. */
 		inlineDocs?: boolean;
+		/** A trailing base block, as the append prompt that carries MCP route guidance forms. */
+		appendBlock?: string;
 		/** Model binds signed thinking to its prompt prefix, so implicit rebuilds freeze once a reply exists. */
 		prefixBound?: boolean;
 		/** Built-in tools registered and active from the start. */
@@ -244,9 +246,13 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 			rebuildSystemPrompt: async (toolNames, tools, commands) => {
 				rebuildCount++;
 				const base = await (options.rebuild ?? (names => `tools:${names.join(",")}`))(toolNames, tools, commands);
-				if (!options.exposeToolCommandCatalog) return { systemPrompt: [base] };
+				const append = options.appendBlock === undefined ? [] : [options.appendBlock];
+				if (!options.exposeToolCommandCatalog) return { systemPrompt: [base, ...append] };
 				const catalog = commands ? [...commands.mountedNames] : [];
-				return { systemPrompt: [`${base}\ntool commands: ${catalog.join(",")}`], toolCommandCatalogNames: catalog };
+				return {
+					systemPrompt: [`${base}\ntool commands: ${catalog.join(",")}`, ...append],
+					toolCommandCatalogNames: catalog,
+				};
 			},
 			getMcpServerInstructions: options.getMcpServerInstructions,
 			toolCommands,
@@ -945,6 +951,24 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 		expect(systemPrompts[0]?.[0]).toContain(SEARCH.name);
 		expect(mountNoticesIn(contexts[0])).toHaveLength(0);
 	});
+
+	it.each([
+		["keeps", (base: string[]) => [...base, "extension policy"], 0],
+		["rewrites", (base: string[]) => [base[0]!, ...base.slice(1).map(() => "rewritten")], 1],
+	])(
+		"announces a routed command only when a before_agent_start override %s the route block",
+		async (_shape, override, notices) => {
+			const { session, contexts } = newSession({
+				toolCommands: true,
+				responses: 1,
+				appendBlock: "mcp routes",
+				beforeAgentStartSystemPrompt: override,
+			});
+			await session.refreshMCPTools([SEARCH]);
+			await session.prompt("first");
+			expect(mountNoticesIn(contexts[0])).toHaveLength(notices);
+		},
+	);
 
 	it("seeds announced tool commands from resumed history, resets them on /new, and keeps queued ones across a branch", async () => {
 		const prior: AgentMessage = {
