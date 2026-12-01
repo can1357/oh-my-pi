@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A symlinked skills or commands directory, a symlinked skill inside a skills directory, a symlinked `.mcp.json`, or a skills, commands or MCP config path declared in the plugin manifest, that resolves outside the plugin root no longer loads. The check covers the directories a plugin declares or conventionally uses, each `SKILL.md` before it loads, and the MCP config a manifest declares or the conventional `.mcp.json`. This is entry-point validation, not containment for every file a scan reads: a target replaced after its check can still be read, a known limit ([#20405](https://github.com/can1357/oh-my-pi/pull/20405) by [@JamieJ5926](https://github.com/JamieJ5926))
+
 ## [19.4.1] - 2026-12-01
 
 ### Added
@@ -114,8 +118,6 @@
 - The model picker chart uses the selected row's scores, `/model` fallback chains accept only chat-eligible models, and thinking chips use the symbol preset ([#20897](https://github.com/can1357/oh-my-pi/issues/20897), [#20907](https://github.com/can1357/oh-my-pi/pull/20907) by [@koeria](https://github.com/koeria), [#21016](https://github.com/can1357/oh-my-pi/issues/21016))
 - Running tool cards keep updating across turns, and the working row no longer names finished tools ([#11136](https://github.com/can1357/oh-my-pi/issues/11136), [#20313](https://github.com/can1357/oh-my-pi/issues/20313))
 - On Linux, prompts no longer hang when `systemd-logind` doesn't respond ([#20307](https://github.com/can1357/oh-my-pi/issues/20307))
-- A symlinked skills or commands directory, a symlinked skill inside a skills directory, a symlinked `.mcp.json`, or a skills, commands or MCP config path declared in the plugin manifest, that resolves outside the plugin root no longer loads. The check covers the directories a plugin declares or conventionally uses, each `SKILL.md` before it loads, and the MCP config a manifest declares or the conventional `.mcp.json`. This is entry-point validation, not containment for every file a scan reads: a target replaced after its check can still be read, a known limit ([#20405](https://github.com/can1357/oh-my-pi/pull/20405) by [@JamieJ5926](https://github.com/JamieJ5926))
-- Extension fixes: transcript presenters receive TTSR notices and todo reminders; invalid `context` hook messages are dropped with an error; tools run inside `bash` report `parentToolCallId`; compiled binaries can import autolearn settings ([#20994](https://github.com/can1357/oh-my-pi/issues/20994), [#20910](https://github.com/can1357/oh-my-pi/issues/20910), [#21045](https://github.com/can1357/oh-my-pi/issues/21045), [#16454](https://github.com/can1357/oh-my-pi/issues/16454))
 - Extension fixes: transcript presenters receive TTSR notices and todo reminders, invalid `context` hook messages are dropped with an error, tools run inside `bash` report `parentToolCallId`, and compiled binaries can import autolearn settings ([#20994](https://github.com/can1357/oh-my-pi/issues/20994), [#20910](https://github.com/can1357/oh-my-pi/issues/20910), [#21045](https://github.com/can1357/oh-my-pi/issues/21045), [#16454](https://github.com/can1357/oh-my-pi/issues/16454))
 - Codex auto-reset no longer uses another Team member's saved reset ([#20619](https://github.com/can1357/oh-my-pi/issues/20619))
 - Anthropic `compaction_content_mismatch` errors end the turn instead of retrying ([#15377](https://github.com/can1357/oh-my-pi/issues/15377))
