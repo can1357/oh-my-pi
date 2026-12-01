@@ -91,6 +91,18 @@ describe.skipIf(process.platform === "win32")("ssh_config ControlPath (#15974)",
 		},
 	);
 
+	it("never starts, checks, or stops a master when multiplexing is off (#17532)", async () => {
+		const host = { name: "omp-test-17532", host: "iso-host", multiplexing: false };
+		await ensureConnection(host);
+		const args = await buildRemoteCommand(host, "true");
+		await closeConnection(host.name);
+
+		const calls = await callsFor("iso-host");
+		expect(calls.length).toBeGreaterThan(0);
+		expect(calls.some(call => /^-[GOM] /.test(call) || call.includes("Control"))).toBe(false);
+		expect(args.some(arg => arg.startsWith("Control"))).toBe(false);
+	});
+
 	it("keeps omp's socket when ssh_config sets no ControlPath or `none`", async () => {
 		for (const name of ["plain-host", "none-host"]) {
 			const args = await buildRemoteCommand({ name, host: name }, "true", { platform: "linux" });

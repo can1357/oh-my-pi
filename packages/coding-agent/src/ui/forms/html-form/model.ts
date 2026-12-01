@@ -1022,6 +1022,9 @@ export class HtmlFormModel {
 			text: line.text.slice(0, line.cursor) + flat + line.text.slice(line.cursor),
 			cursor: line.cursor + flat.length,
 		});
+		// Like typing, a paste into the open box scrolls the card back to its caret; a late one into a box left behind does not.
+		const active = this.#activeBox();
+		if (active && boxKey(active) === boxKey(target)) this.scroll.set(0);
 	}
 
 	/**
