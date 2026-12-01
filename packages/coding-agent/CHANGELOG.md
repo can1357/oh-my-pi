@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added the `bash.autoBackground.steerGraceMs` setting. When a message arrives while a foreground bash command runs, the command may finish within that many milliseconds and return its output in the same call; one still running after it is backgrounded as before. The default `0` keeps backgrounding at once ([#21138](https://github.com/can1357/oh-my-pi/pull/21138) by [@itskaism](https://github.com/itskaism)).
 - Transcript blocks for aborted replies now flag the interruption, including an Esc interrupt that draws no label, while a silent abort still ends the reply as done
 - Signing in now re-discovers the authenticated provider's models online and adopts a default model when the session had none, preferring the provider you just signed into so the status line stops showing `no-model` without a manual `/model`
 - Added `toolInterceptor.enabled` and `toolInterceptor.rules` to intercept matching tool calls before approval using regex patterns and/or batched `judge`-model questions, redirecting the agent with custom guidance ([#19642](https://github.com/can1357/oh-my-pi/pull/19642) by [@asuffield](https://github.com/asuffield))
