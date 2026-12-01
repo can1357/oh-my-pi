@@ -1577,6 +1577,51 @@ mod tests {
 		);
 	}
 
+	/// Runs `fd -t f -X true` over the files `a` to `j` against a system that
+	/// refuses lines of more than `most` of them with `errno`
+	/// ([`crate::host::Refusing`]): status, stderr, the match counts of the
+	/// lines tried, and the matches that ran.
+	#[cfg(unix)]
+	async fn refused_above(most: usize, errno: i32) -> (i32, String, Vec<usize>, Vec<String>) {
+		let tree = Builder::new().prefix("fd-refused").tempdir().expect("tempdir");
+		for name in ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"] {
+			fs::write(tree.path().join(name), "").expect("write");
+		}
+		let (runner, seen) = crate::host::Refusing::new(1, most, errno);
+		let argv = ["fd", "-t", "f", "-X", "true"];
+		let (code, _, err) = crate::host::run_extra_with(&argv, "", tree.path(), &[], Box::new(runner)).await;
+		let seen = std::mem::take(&mut *seen.lock());
+		(code, err, seen.tried, seen.ran)
+	}
+
+	/// An `-X` line the system refuses as too long (`E2BIG`) runs again as
+	/// two halves of its matches, first then second, until each half runs;
+	/// one match refused on its own is a command that could not run, which
+	/// ends the search. Any other refusal is the shell's diagnostic and
+	/// status 126: the command failed, and its line is not split.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn exec_batch_halves_a_refused_line() {
+		let matches: Vec<String> = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]
+			.iter()
+			.map(|name| format!("./{name}"))
+			.collect();
+		let (code, err, tried, ran) = refused_above(3, libc::E2BIG).await;
+		assert_eq!((code, err.as_str()), (0, ""));
+		assert_eq!(tried, [10, 5, 2, 3, 5, 2, 3]);
+		assert_eq!(ran, matches);
+		let (code, err, tried, ran) = refused_above(0, libc::E2BIG).await;
+		let too_long = std::io::Error::from_raw_os_error(libc::E2BIG);
+		assert_eq!((code, err), (1, format!("fd: Problem while executing command: {too_long}\n")));
+		assert_eq!(tried, [10, 5, 2, 1]);
+		assert!(ran.is_empty(), "{ran:?}");
+		for errno in [libc::EACCES, libc::ENAMETOOLONG] {
+			let (code, err, tried, ran) = refused_above(0, errno).await;
+			assert_eq!((code, err.as_str(), tried.as_slice()), (1, "", &[10][..]), "errno {errno}");
+			assert!(ran.is_empty(), "errno {errno}: {ran:?}");
+		}
+	}
+
 	/// `-l` lists the matches through `ls -l`.
 	#[cfg(all(unix, feature = "util.ls"))]
 	#[tokio::test(flavor = "multi_thread")]

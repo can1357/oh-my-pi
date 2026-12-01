@@ -2645,6 +2645,17 @@ fn spawned_external(
 			s.stage = Stage::Await;
 			k.emit_op(cx, vp, op.node, EventData::Spawn { pid, argv });
 		},
+		Err(err) if e2big_to_host(vp, &err) => {
+			// The host runs the line again with fewer arguments (`xargs`): no
+			// diagnostic, and the `exec` fails as a refused one does.
+			if let (Some(errno), Some(run)) = (err.raw_os_error(), vp.runs.front()) {
+				k.exec_refusals.insert(run.id, errno);
+			}
+			let s = st(vp);
+			s.status = 126;
+			s.stage = Stage::Output;
+			exec_failed(k, cx, vp);
+		},
 		Err(err)
 			if vp.mode.dialect() == crate::bash::ids::Dialect::Zsh
 				&& !interp
@@ -2701,6 +2712,22 @@ fn spawned_external(
 		},
 	}
 	None
+}
+
+/// Whether the host hears of `err` instead of the user: the system refused
+/// the command line as too long
+/// ([`command_line_too_long`](omp_builtins::extras::command_line_too_long),
+/// the rule `xargs`, `find` and `fd` split by) for an `exec` replacing a run
+/// submitted with
+/// [`Script::e2big_to_host`](crate::bash::Script::e2big_to_host): the
+/// `exec` a callout generated for a program. Nothing else runs in that
+/// vproc: a file it cannot `exec` (`ENOEXEC`) runs in a new shell, which
+/// has no run.
+fn e2big_to_host(vp: &mut Vproc, err: &std::io::Error) -> bool {
+	err.raw_os_error().is_some()
+		&& omp_builtins::extras::command_line_too_long(err)
+		&& matches!(st(vp).control, Some(Transfer::Exec))
+		&& vp.runs.front().is_some_and(|run| run.e2big_to_host)
 }
 
 /// The failure of a prefix assignment to `UID`, `EUID`, `GID` or `EGID`

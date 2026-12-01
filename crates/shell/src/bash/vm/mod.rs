@@ -250,6 +250,15 @@ pub struct Script {
 	/// Immutable source input for a new subshell and its children only.
 	/// Host-owned, like its stdio files; not part of a restored image.
 	pub source_snapshot: Option<Arc<omp_builtins::extras::SourceSnapshot>>,
+	/// The host hears of an `exec` replacing the run's vproc that the system
+	/// refuses because the command line is too long
+	/// ([`command_line_too_long`](omp_builtins::extras::command_line_too_long):
+	/// `E2BIG`): the shell prints nothing for it, the run ends with status
+	/// 126, and [`Shell::exec_refusal`] has the error. A callout can then run
+	/// the line again with fewer arguments (`xargs`). Set it only for a
+	/// script that runs nothing before that `exec` (a callout's generated
+	/// `exec` of a program): a retry would run all of it again.
+	pub e2big_to_host:   bool,
 }
 
 impl Script {
@@ -267,6 +276,7 @@ impl Script {
 			foreign_env:     Vec::new(),
 			unexport_env:    Vec::new(),
 			source_snapshot: None,
+			e2big_to_host:   false,
 		}
 	}
 }
@@ -534,6 +544,12 @@ pub struct Kernel {
 	pub exec_signals:       HashMap<RunId, i32>,
 	/// Signal death associated with the most recently reported run.
 	pub reported_signal:    Option<(RunId, i32)>,
+	/// Errors of `exec`s the system refused as too long, replacing a run
+	/// submitted with [`Script::e2big_to_host`], pending its completion
+	/// report; not imaged, as callouts do not survive frame restoration.
+	pub exec_refusals:      HashMap<RunId, i32>,
+	/// Refusal associated with the most recently reported run.
+	pub reported_refusal:   Option<(RunId, i32)>,
 	/// Resource usage of submitted subshell runs that ended
 	/// ([`Vproc::usage`] of their vproc), pending their completion report;
 	/// not imaged, as callouts do not survive frame restoration.
@@ -664,6 +680,8 @@ impl Kernel {
 			exited: None,
 			exec_signals: HashMap::new(),
 			reported_signal: None,
+			exec_refusals: HashMap::new(),
+			reported_refusal: None,
 			run_usage: HashMap::new(),
 			reported_usage: None,
 			bangs: Vec::new(),
@@ -1847,6 +1865,7 @@ impl Shell {
 			env: Vec::new(),
 			started: false,
 			exit_trap_started: false,
+			e2big_to_host: script.e2big_to_host,
 		};
 		let stdio = match script.vproc {
 			VprocSel::Root => {
@@ -2203,6 +2222,7 @@ impl Shell {
 	fn report(&mut self) -> Option<Step> {
 		if let Some((run, status)) = self.k.done.pop_front() {
 			self.k.reported_signal = self.k.exec_signals.remove(&run).map(|signal| (run, signal));
+			self.k.reported_refusal = self.k.exec_refusals.remove(&run).map(|errno| (run, errno));
 			self.k.reported_usage = self.k.run_usage.remove(&run).map(|usage| (run, usage));
 			return Some(Step::Done { run, status });
 		}
@@ -2411,6 +2431,7 @@ impl Shell {
 		let usage = p.usage.as_deref().copied().filter(|_| p.transient);
 		for run in &runs {
 			self.k.exec_signals.remove(&run.id);
+			self.k.exec_refusals.remove(&run.id);
 			if let Some(usage) = usage {
 				self.k.run_usage.insert(run.id, usage);
 			}
@@ -2729,6 +2750,18 @@ impl Shell {
 			.reported_signal
 			.filter(|(id, _)| *id == run)
 			.map(|(_, signal)| signal)
+	}
+
+	/// The error (`E2BIG`) of the `exec` the system refused as too long,
+	/// replacing `run`, if `run` was submitted with
+	/// [`Script::e2big_to_host`]: the shell printed nothing for it, and the
+	/// run's status is 126. Ask immediately after its [`Step::Done`].
+	pub fn exec_refusal(&self, run: RunId) -> Option<i32> {
+		self
+			.k
+			.reported_refusal
+			.filter(|(id, _)| *id == run)
+			.map(|(_, errno)| errno)
 	}
 
 	/// Resource usage of the externals submitted subshell `run` waited for,

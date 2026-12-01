@@ -836,6 +836,8 @@ pub struct Run {
 	pub env:               Vec<(BString, BString)>,
 	pub started:           bool,
 	pub exit_trap_started: bool,
+	/// [`Script::e2big_to_host`](super::Script::e2big_to_host).
+	pub e2big_to_host:     bool,
 }
 
 /// What kind of activation a frame is.

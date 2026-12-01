@@ -1391,8 +1391,10 @@ impl RunningCommand {
 		self.response.recv().map_err(|_| cancelled_command())?
 	}
 
-	/// Removes a finished command without waiting, if one is ready.
-	pub fn try_wait_any(running: &mut Vec<Self>) -> Option<io::Result<CommandStatus>> {
+	/// Removes a finished command without waiting, if one is ready, with its
+	/// index in `running`: it goes as by [`Vec::swap_remove`], so a caller
+	/// keeping per-command data in a parallel `Vec` removes the same index.
+	pub fn try_wait_any(running: &mut Vec<Self>) -> Option<(usize, io::Result<CommandStatus>)> {
 		let (index, response) = running.iter().enumerate().find_map(|(index, command)| {
 			match command.response.try_recv() {
 				Ok(status) => Some((index, status)),
@@ -1401,16 +1403,17 @@ impl RunningCommand {
 			}
 		})?;
 		drop(running.swap_remove(index));
-		Some(response)
+		Some((index, response))
 	}
 
 	/// Waits for whichever of `running` finishes first and removes it from
-	/// the list; `None` when `running` is empty.
+	/// the list as [`RunningCommand::try_wait_any`] does, returning its index;
+	/// `None` when `running` is empty.
 	///
 	/// # Errors
 	///
 	/// As for [`Host::run_command`], for the command that finished.
-	pub fn wait_any(running: &mut Vec<Self>) -> Option<io::Result<CommandStatus>> {
+	pub fn wait_any(running: &mut Vec<Self>) -> Option<(usize, io::Result<CommandStatus>)> {
 		if running.is_empty() {
 			return None;
 		}
@@ -1422,7 +1425,7 @@ impl RunningCommand {
 			})
 			.wait();
 		drop(running.swap_remove(index));
-		Some(response.map_err(|_| cancelled_command()).flatten())
+		Some((index, response.map_err(|_| cancelled_command()).flatten()))
 	}
 }
 
@@ -1473,6 +1476,8 @@ pub struct ShellCommand {
 	source_snapshot: Option<Arc<SourceSnapshot>>,
 	/// Signal numbers to deliver to the command while it runs.
 	signals: Option<flume::Receiver<i32>>,
+	/// [`ShellCommand::too_long_as_error`].
+	too_long_as_error: bool,
 }
 
 /// One environment change a [`ShellCommand`] makes for its own command,
@@ -1502,6 +1507,7 @@ impl ShellCommand {
 			env: Vec::new(),
 			source_snapshot: None,
 			signals: None,
+			too_long_as_error: false,
 		}
 	}
 
@@ -1520,6 +1526,7 @@ impl ShellCommand {
 			env: Vec::new(),
 			source_snapshot: None,
 			signals: None,
+			too_long_as_error: false,
 		}
 	}
 
@@ -1662,6 +1669,64 @@ impl ShellCommand {
 		self.signals = Some(signals);
 		self
 	}
+
+	/// Reports a program the system refuses to start because the command
+	/// line is too long ([`command_line_too_long`]) as that error from
+	/// [`RunningCommand::wait`], with nothing printed for it, so the utility
+	/// can run the line again with fewer arguments (`xargs`, `find -exec …
+	/// +`, `fd -X`). Only the program the command names counts: a builtin's
+	/// own `exec` (`xargs eval '…; exec prog'`) keeps the shell's diagnostic
+	/// and status 126, since a retry would repeat what the builtin did first.
+	/// Without it, and for any other refusal, the shell prints its diagnostic
+	/// and the command ends with status 126.
+	pub fn too_long_as_error(mut self) -> Self {
+		self.too_long_as_error = true;
+		self
+	}
+
+	/// Whether [`ShellCommand::too_long_as_error`] was asked for.
+	#[must_use]
+	pub fn too_long_is_error(&self) -> bool {
+		self.too_long_as_error
+	}
+}
+
+/// Whether `error`, the failure to start a command line, is the system
+/// refusing the line as too long (`E2BIG`), as a command run with
+/// [`ShellCommand::too_long_as_error`] reports it. `xargs`, `find -exec … +`
+/// and `fd -X` then run the line again as two halves of its arguments, as
+/// GNU xargs does: they size a line by `sysconf(_SC_ARG_MAX)` and this
+/// process's environment, but the command gets the shell's exported
+/// variables, and the system also counts the program's path and may take
+/// less (gVisor takes 2 MiB of arguments at any stack size), so a line that
+/// fits their count can still be refused. No other refusal is one: fewer
+/// arguments cannot help an `ENAMETOOLONG`, which is a path's.
+///
+/// A [`CommandRunner`] hands a refusal to a command that asked for it by this
+/// rule, so the utility gets exactly the refusals it splits.
+#[must_use]
+pub fn command_line_too_long(error: &io::Error) -> bool {
+	error.kind() == io::ErrorKind::ArgumentListTooLong
+}
+
+#[cfg(all(test, unix))]
+mod too_long_tests {
+	use std::io;
+
+	use super::command_line_too_long;
+
+	/// Only `E2BIG` is a line too long, whatever the line: no other refusal
+	/// of the system to start a command is split, nor an error of the
+	/// shell's own lookup.
+	#[test]
+	fn only_e2big_is_a_line_too_long() {
+		assert!(command_line_too_long(&io::Error::from_raw_os_error(libc::E2BIG)));
+		for errno in [libc::ENAMETOOLONG, libc::EACCES, libc::ENOEXEC, libc::ENOMEM, libc::ETXTBSY, libc::ENOENT] {
+			let error = io::Error::from_raw_os_error(errno);
+			assert!(!command_line_too_long(&error), "{error}");
+		}
+		assert!(!command_line_too_long(&io::ErrorKind::NotFound.into()), "a lookup's error");
+	}
 }
 
 /// How a command run through [`Host::run_command`] ended.
@@ -1744,7 +1809,10 @@ pub trait CommandRunner: Send {
 	///
 	/// The future fails with [`io::ErrorKind::NotFound`] when nothing is named
 	/// `argv[0]`, [`io::ErrorKind::PermissionDenied`] when it cannot be
-	/// executed, and any other kind for other failures to run it.
+	/// executed, and any other kind for other failures to run it. A command
+	/// line the system refuses as too long fails with that error (`E2BIG`) at
+	/// least for a command that asks for it
+	/// ([`ShellCommand::too_long_is_error`]).
 	fn start(&mut self, command: ShellCommand) -> BoxFuture<'static, io::Result<CommandStatus>>;
 }
 
@@ -3558,6 +3626,38 @@ mod testing {
 		env: &[(&str, &str)],
 		cancel: Option<CancellationToken>,
 	) -> (i32, Vec<u8>, Vec<u8>) {
+		run_extra_served(argv, stdin, cwd, env, cancel, |vars, cwd, stdout, stderr| {
+			Box::new(TestRunner::new(vars, cwd, stdout, stderr))
+		})
+		.await
+	}
+
+	/// [`run_extra`] with its commands served by `runner` instead of a
+	/// [`TestRunner`].
+	#[cfg(unix)]
+	pub(crate) async fn run_extra_with(
+		argv: &[&str],
+		stdin: &str,
+		cwd: &std::path::Path,
+		env: &[(&str, &str)],
+		runner: Box<dyn super::CommandRunner>,
+	) -> (i32, String, String) {
+		let (code, stdout, stderr) =
+			run_extra_served(argv, stdin.as_bytes(), cwd, env, None, |_, _, _, _| runner).await;
+		(code, String::from_utf8_lossy_owned(stdout), String::from_utf8_lossy_owned(stderr))
+	}
+
+	/// [`run_extra_cancellable`] with its commands served by the runner
+	/// `runner` makes from the environment, the working directory, and the
+	/// utility's stdout and stderr.
+	async fn run_extra_served(
+		argv: &[&str],
+		stdin: &[u8],
+		cwd: &std::path::Path,
+		env: &[(&str, &str)],
+		cancel: Option<CancellationToken>,
+		runner: impl FnOnce(HashMap<String, String>, PathBuf, std::fs::File, std::fs::File) -> Box<dyn super::CommandRunner>,
+	) -> (i32, Vec<u8>, Vec<u8>) {
 		use std::io::Seek;
 
 		let mut input = tempfile::tempfile().expect("stdin file");
@@ -3567,7 +3667,7 @@ mod testing {
 		let error = tempfile::tempfile().expect("stderr file");
 		let mut vars: HashMap<String, String> = std::env::vars().collect();
 		vars.extend(env.iter().map(|(name, value)| ((*name).to_string(), (*value).to_string())));
-		let runner = TestRunner::new(
+		let runner = runner(
 			vars.clone(),
 			cwd.to_path_buf(),
 			output.try_clone().expect("stdout"),
@@ -3584,7 +3684,7 @@ mod testing {
 			crate::extras::Fd::File(output.try_clone().expect("stdout")),
 			crate::extras::Fd::File(error.try_clone().expect("stderr")),
 		];
-		invocation.commands = Some(Box::new(runner));
+		invocation.commands = Some(runner);
 		invocation.cancel = cancel;
 		let code = crate::extras::run(invocation).await;
 
@@ -3595,6 +3695,227 @@ mod testing {
 			bytes
 		};
 		(code, read(output), read(error))
+	}
+
+	/// A `sh -c` script that prints an `@ N` line for its N arguments, then
+	/// each of them on a line of its own.
+	#[cfg(target_os = "linux")]
+	pub(crate) const SHOW_ARGS: &str = "echo \"@ $#\"; printf '%s\\n' \"$@\"";
+
+	/// The arguments of each line [`SHOW_ARGS`] ran, in order.
+	#[cfg(target_os = "linux")]
+	pub(crate) fn lines_run(stdout: &str) -> Vec<Vec<&str>> {
+		let mut lines: Vec<(usize, Vec<&str>)> = Vec::new();
+		for row in stdout.lines() {
+			match row.strip_prefix("@ ") {
+				Some(count) => lines.push((count.parse().unwrap(), Vec::new())),
+				None => lines.last_mut().expect("an argument before any line").1.push(row),
+			}
+		}
+		for (count, args) in &lines {
+			assert_eq!(*count, args.len(), "a line printed its arguments whole");
+		}
+		lines.into_iter().map(|(_, args)| args).collect()
+	}
+
+	/// How the running kernel answers an `execve` of `argv` with exactly the
+	/// environment `env` from `cwd`, as [`TestRunner`] starts a command:
+	/// `Some(E2BIG)` when it refuses the line as too long, `None` when the
+	/// program starts (it runs to its end, its output discarded). Panics on
+	/// any other failure.
+	///
+	/// The kernels count different things. Linux (fs/exec.c,
+	/// `bprm_stack_limits` and `do_execveat_common`) refuses once the
+	/// program's path, every argument and environment string with its NUL,
+	/// and a pointer for each argument and environment entry pass a quarter
+	/// of the stack rlimit (at least 128 KiB, at most 6 MiB), or once one
+	/// string passes 128 KiB. gVisor (pkg/sentry/syscalls/linux/
+	/// sys_thread.go, `ExecMaxTotalSize`) counts no pointers, does not count
+	/// the path apart from `argv[0]`, and counts the environment on its own:
+	/// it refuses once the argument strings with their NULs pass 2 MiB, or
+	/// the environment's do, whatever the stack rlimit. xargs and find size
+	/// their lines by glibc's `sysconf(_SC_ARG_MAX)`, a quarter of the stack
+	/// rlimit, counting the strings, the pointers and their own environment,
+	/// less 2,048 bytes.
+	#[cfg(target_os = "linux")]
+	pub(crate) fn exec_refusal(argv: &[&str], env: &HashMap<String, String>, cwd: &std::path::Path) -> Option<i32> {
+		let spawned = std::process::Command::new(argv[0])
+			.args(&argv[1..])
+			.current_dir(cwd)
+			.env_clear()
+			.envs(env)
+			.stdin(std::process::Stdio::null())
+			.stdout(std::process::Stdio::null())
+			.stderr(std::process::Stdio::null())
+			.spawn();
+		match spawned {
+			Ok(mut child) => {
+				child.wait().expect("wait for the probe");
+				None
+			},
+			Err(error) if error.raw_os_error() == Some(libc::E2BIG) => Some(libc::E2BIG),
+			Err(error) => panic!("exec of a {}-word line failed otherwise: {error}", argv.len()),
+		}
+	}
+
+	/// The kernel and the limits this process execs under, for a test to say
+	/// which rule it saw: the kernel's release, the stack rlimit, and
+	/// `sysconf(_SC_ARG_MAX)`.
+	#[cfg(target_os = "linux")]
+	pub(crate) fn exec_limits() -> String {
+		let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+		let mut stack = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+		// SAFETY: getrlimit writes into the struct it is given.
+		unsafe { libc::getrlimit(libc::RLIMIT_STACK, &mut stack) };
+		// SAFETY: sysconf has no preconditions.
+		let arg_max = unsafe { libc::sysconf(libc::_SC_ARG_MAX) };
+		format!(
+			"kernel {}, stack rlimit {} (hard {}), sysconf(_SC_ARG_MAX) {arg_max}",
+			release.trim(),
+			stack.rlim_cur,
+			stack.rlim_max
+		)
+	}
+
+	/// The first executable `name` on this process's `PATH`, as an absolute
+	/// path: a test's external program, wherever the machine keeps it
+	/// (`/usr/bin` on Debian, `/run/current-system/sw/bin` on NixOS).
+	#[cfg(unix)]
+	pub(crate) fn on_path(name: &str) -> String {
+		use std::os::unix::fs::PermissionsExt as _;
+
+		let path = std::env::var_os("PATH").unwrap_or_default();
+		std::env::split_paths(&path)
+			.map(|dir| dir.join(name))
+			.find(|file| {
+				file.is_absolute()
+					&& std::fs::metadata(file)
+						.is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+			})
+			.unwrap_or_else(|| panic!("no executable {name} on PATH"))
+			.display()
+			.to_string()
+	}
+
+	/// What a [`Refusing`] runner was asked to run: how many arguments past
+	/// its `fixed` words each line had, and the arguments of the lines it
+	/// "ran".
+	#[cfg(unix)]
+	#[derive(Default)]
+	pub(crate) struct Refused {
+		pub(crate) tried: Vec<usize>,
+		pub(crate) ran:   Vec<String>,
+		/// The argument counts of the lines asked for after the reply to the
+		/// first refusal of a single argument went out: once the utility
+		/// reads that reply, nothing more may start.
+		pub(crate) after_lone_refusal: Vec<usize>,
+		lone_refusal_answered: bool,
+	}
+
+	/// A reply of a [`Refusing`] runner.
+	#[cfg(unix)]
+	type Reply = io::Result<super::CommandStatus>;
+
+	/// A [`CommandRunner`](super::CommandRunner) standing in for a system
+	/// that refuses, with the error `errno`, every command line with more
+	/// than `most` arguments after its first `fixed` words, and runs every
+	/// other line as a command that succeeds without doing anything. A
+	/// refusal reaches the utility as the shell's does: as the error when the
+	/// command asked to hear of it and it is a line too long
+	/// ([`ShellCommand::too_long_as_error`](super::ShellCommand::too_long_as_error)),
+	/// else as status 126 (the shell's diagnostic, not written here).
+	#[cfg(unix)]
+	pub(crate) struct Refusing {
+		fixed:      usize,
+		most:       usize,
+		errno:      i32,
+		seen:       Arc<Mutex<Refused>>,
+		/// Replies are held back until this many lines were asked for.
+		hold_until: usize,
+		/// The held replies, in the order their lines were asked for, each
+		/// with whether it refuses a single argument.
+		held:       Vec<(flume::Sender<Reply>, Reply, bool)>,
+		/// Disconnects once the last held reply so far has gone out: the
+		/// next one waits for it.
+		delivered:  Option<flume::Receiver<()>>,
+	}
+
+	#[cfg(unix)]
+	impl Refusing {
+		/// The runner, and what it records.
+		pub(crate) fn new(fixed: usize, most: usize, errno: i32) -> (Self, Arc<Mutex<Refused>>) {
+			let seen = Arc::new(Mutex::new(Refused::default()));
+			let runner = Self {
+				fixed,
+				most,
+				errno,
+				seen: Arc::clone(&seen),
+				hold_until: 0,
+				held: Vec::new(),
+				delivered: None,
+			};
+			(runner, seen)
+		}
+
+		/// Answers none of the first `count` lines until the last of them is
+		/// asked for, then all at once, in the order they were asked for: the
+		/// utility finds them all ended together, as when many commands in
+		/// flight finish in one burst.
+		pub(crate) fn holding_replies_until(mut self, count: usize) -> Self {
+			self.hold_until = count;
+			self
+		}
+	}
+
+	#[cfg(unix)]
+	impl super::CommandRunner for Refusing {
+		fn start(&mut self, command: super::ShellCommand) -> futures::future::BoxFuture<'static, Reply> {
+			let args = &command.args()[self.fixed..];
+			let mut seen = self.seen.lock();
+			if seen.lone_refusal_answered {
+				seen.after_lone_refusal.push(args.len());
+			}
+			seen.tried.push(args.len());
+			let outcome = if args.len() > self.most {
+				let error = io::Error::from_raw_os_error(self.errno);
+				if command.too_long_is_error() && super::command_line_too_long(&error) {
+					Err(error)
+				} else {
+					Ok(super::CommandStatus::Exited(126))
+				}
+			} else {
+				seen.ran.extend(args.iter().map(|arg| arg.to_string_lossy().into_owned()));
+				Ok(super::CommandStatus::Exited(0))
+			};
+			let lone = outcome.is_err() && args.len() == 1;
+			let asked = seen.tried.len();
+			if asked > self.hold_until {
+				seen.lone_refusal_answered |= lone;
+				return Box::pin(std::future::ready(outcome));
+			}
+			// A held line, or the last of them: each reply waits for the one
+			// before to go out (the utility's adapter sends a reply in the
+			// poll that completes it).
+			let (reply, replied) = flume::bounded(1);
+			let (done, delivered) = flume::bounded::<()>(0);
+			let before = self.delivered.replace(delivered);
+			self.held.push((reply, outcome, lone));
+			if asked == self.hold_until {
+				for (reply, outcome, lone) in self.held.drain(..) {
+					seen.lone_refusal_answered |= lone;
+					let _ = reply.send(outcome);
+				}
+			}
+			drop(seen);
+			Box::pin(async move {
+				if let Some(before) = before {
+					let _ = before.recv_async().await;
+				}
+				let outcome = replied.recv_async().await.unwrap_or_else(|_| Err(io::ErrorKind::Interrupted.into()));
+				drop(done);
+				outcome
+			})
+		}
 	}
 
 	/// Runs the process builtin `P` with `argv` (`argv[0]` naming it), the
@@ -4450,4 +4771,10 @@ pub(crate) use testing::{
 };
 #[cfg(all(test, unix, feature = "util.grep"))]
 pub(crate) use testing::tree_with_sparse_file;
+#[cfg(all(test, unix))]
+#[allow(unused_imports, reason = "used by utility test modules, which are feature-gated")]
+pub(crate) use testing::{Refused, Refusing, on_path, run_extra_with};
+#[cfg(all(test, target_os = "linux"))]
+#[allow(unused_imports, reason = "used by utility test modules, which are feature-gated")]
+pub(crate) use testing::{SHOW_ARGS, exec_limits, exec_refusal, lines_run};
 
