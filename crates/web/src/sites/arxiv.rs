@@ -1,7 +1,6 @@
 //! arXiv (`arxiv.org/abs/<id>`): paper metadata from the arXiv Atom API in one
-//! request. `/pdf/` URLs are declined so the reader's own PDF path reads the
-//! paper: the TS handler converted the PDF after the metadata, and writing only
-//! the abstract for a PDF link would drop the full text the caller asked for.
+//! request. `/pdf/` URLs are declined so the reader converts the PDF itself;
+//! a metadata-only answer would drop the paper text.
 
 use std::{fmt::Write as _, sync::LazyLock};
 
