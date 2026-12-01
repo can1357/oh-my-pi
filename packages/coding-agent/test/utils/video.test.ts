@@ -22,6 +22,11 @@ describe("video selectors", () => {
 		["1:02:03", { kind: "time", seconds: 3723, raw: "1:02:03" }],
 		// Fractional seconds are a seek position, not a frame.
 		["42.5", { kind: "time", seconds: 42.5, raw: "42.5" }],
+		// Two timestamps (or one with an open end) bound a clip for a `?q=` video question.
+		["1h5m-1h7m", { kind: "range", start: 3900, end: 4020, raw: "1h5m-1h7m" }],
+		["0-30s", { kind: "range", start: 0, end: 30, raw: "0-30s" }],
+		["1:30-", { kind: "range", start: 90, end: undefined, raw: "1:30-" }],
+		["2m-1m", null],
 		// Line-range shapes stay text selector errors.
 		["50-200", null],
 		["raw", null],
@@ -51,6 +56,7 @@ describe("video selectors", () => {
 		["clip.mp4:412", { path: "clip.mp4", sel: "412" }],
 		["notes.txt:12", null],
 		["clip.mp4:50-200", null],
+		["clip.mp4:10m-15m", { path: "clip.mp4", sel: "10m-15m" }],
 		["clip.mp4", null],
 	])("splits read target %p", (target, split) => {
 		expect(splitVideoReadTarget(target)).toEqual(split);

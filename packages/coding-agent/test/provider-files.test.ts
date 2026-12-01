@@ -260,6 +260,58 @@ describe("provider-native file clients", () => {
 		});
 	});
 
+	test("Gemini waits for a video upload to leave PROCESSING before returning its handle", async () => {
+		const uploadUrl = "https://upload.example.test/session/video";
+		const file = (state: string) => ({
+			name: "files/clip-1",
+			uri: "https://generativelanguage.googleapis.com/v1beta/files/clip-1",
+			mimeType: "video/mp4",
+			expirationTime: "2026-08-23T00:00:00.000Z",
+			state,
+		});
+		const wire = scriptedFetch([
+			new Response(null, { status: 200, headers: { "X-Goog-Upload-URL": uploadUrl } }),
+			Response.json({ file: file("PROCESSING") }),
+			Response.json(file("PROCESSING")),
+			Response.json(file("ACTIVE")),
+		]);
+		const client = createGeminiProviderFileClient(geminiModel, "gemini-secret", wire.fetch, { pollIntervalMs: 1 });
+		if (!client) throw new Error("Expected the official Gemini model to support native files");
+
+		const handle = await client.upload({ bytes: new Uint8Array([1, 2, 3]), mimeType: "video/mp4" });
+
+		expect(handle.uri).toBe("https://generativelanguage.googleapis.com/v1beta/files/clip-1");
+		expect(wire.requests.map(request => request.url).slice(2)).toEqual([
+			"https://generativelanguage.googleapis.com/v1beta/files/clip-1",
+			"https://generativelanguage.googleapis.com/v1beta/files/clip-1",
+		]);
+		expect(new Headers(wire.requests[2].init.headers).get("x-goog-api-key")).toBe("gemini-secret");
+	});
+
+	test("Gemini rejects a video upload whose processing fails and deletes the remote file", async () => {
+		const uploadUrl = "https://upload.example.test/session/broken";
+		const file = (state: string) => ({
+			name: "files/broken-1",
+			uri: "https://generativelanguage.googleapis.com/v1beta/files/broken-1",
+			mimeType: "video/mp4",
+			expirationTime: "2026-08-23T00:00:00.000Z",
+			state,
+		});
+		const wire = scriptedFetch([
+			new Response(null, { status: 200, headers: { "X-Goog-Upload-URL": uploadUrl } }),
+			Response.json({ file: file("PROCESSING") }),
+			Response.json(file("FAILED")),
+			new Response(null, { status: 204 }),
+		]);
+		const client = createGeminiProviderFileClient(geminiModel, "gemini-secret", wire.fetch, { pollIntervalMs: 1 });
+		if (!client) throw new Error("Expected the official Gemini model to support native files");
+
+		await expect(client.upload({ bytes: new Uint8Array([1]), mimeType: "video/mp4" })).rejects.toThrow(
+			"Gemini Files API could not process files/broken-1 (state FAILED)",
+		);
+		expect(wire.requests[3]?.init.method).toBe("DELETE");
+	});
+
 	test("all clients reject compatible-looking non-official endpoints before network access", () => {
 		let requestCount = 0;
 		const forbiddenFetch: FetchImpl = async () => {

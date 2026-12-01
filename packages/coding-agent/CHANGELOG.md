@@ -4,6 +4,11 @@
 
 ### Added
 
+- `read clip.mp4?q=<question>` asks a Gemini model about a local video and returns its text answer; `clip.mp4:10m-12m?q=` asks about a clip, and `:<timestamp>?q=` asks about one frame. Clips are cut and, where a wire takes only inline video, downscaled with ffmpeg; a video that cannot be attached fails instead of being answered blind
+- `read https://www.youtube.com/watch?v=ID&q=<question>` (also `youtu.be` and Shorts links) asks a Gemini model that watches the video; `t=`/`start=` and `end=` bound the clip
+- Added the built-in `video` model role for video questions. It accepts Gemini chat models on `google` and `google-vertex` and otherwise falls back to `vision`, `default`, the active model, then any video-capable model
+- Long unclipped videos (10 min or more) use Gemini's agentic video processing on the Interactions API when an AI Studio key (`GEMINI_API_KEY`) is configured, which reads the transcript first and loads only the segments it needs
+- Added the `read.videoQuestionTimeoutMs` setting (default 10 minutes) for video questions
 - With `task.crossInstance`, typing in a session gives the omp instances it messaged in the last 10 minutes a fresh 20-message budget, so human-in-the-loop exchanges between sessions are no longer refused ([#21241](https://github.com/can1357/oh-my-pi/issues/21241))
 - RPC-mode sessions (`--mode rpc`) now join cross-instance agent messaging like the TUI does, and prompts sent by the RPC client also refresh that budget ([#21241](https://github.com/can1357/oh-my-pi/issues/21241))
 - Transcript blocks for aborted replies now flag the interruption, including an Esc interrupt; a silent abort still ends the reply as done
@@ -73,6 +78,7 @@
 
 ### Fixed
 
+- Gemini Files API uploads that are still `PROCESSING` (videos) are now polled until `ACTIVE`, and an upload that fails processing is deleted instead of being used
 - Directory listings from `read` show the size, socket/FIFO type and age of entries modified in the last second, which previously appeared bare
 - Resuming a session that went on in another file opens that newer copy even when its last turn landed in the same millisecond as the original's
 - Moving the selection in `/extensions` is instant again instead of taking seconds per key with many extensions or a slow `~/.aws` filesystem ([#21289](https://github.com/can1357/oh-my-pi/issues/21289))

@@ -43,6 +43,22 @@ function acceptsTinyOrChat(model: Model): boolean {
 	return kind === "tiny" || kind === "chat";
 }
 
+/** Gemini generateContent wires whose `Part` carries video (`fileData`/`inlineData` plus `videoMetadata`). */
+const VIDEO_PART_APIS: Partial<Record<string, true>> = { "google-generative-ai": true, "google-vertex": true };
+
+/**
+ * Chat models a video part reaches on their wire: a vision-capable Gemini SKU
+ * on a Gemini generateContent wire ("all Gemini models can process video data").
+ */
+export function acceptsVideoChat(model: Model): boolean {
+	return (
+		modelKind(model) === "chat" &&
+		VIDEO_PART_APIS[model.api] === true &&
+		model.input.includes("image") &&
+		/^(?:models\/)?gemini-/i.test(model.requestModelId ?? model.id)
+	);
+}
+
 function acceptsWeb(model: Model): boolean {
 	const kind = modelKind(model);
 	return kind === "search" || (kind === "chat" && model.webSearch !== undefined);
@@ -58,6 +74,7 @@ export const MODEL_ROLES: Record<ModelRole, ModelRoleInfo> = {
 	smol: { tag: "SMOL", name: "Fast", color: "warning", section: "chat", accepts: acceptsChat },
 	slow: { tag: "SLOW", name: "Thinking", color: "accent", section: "chat", accepts: acceptsChat },
 	vision: { tag: "VISION", name: "Vision", color: "error", section: "chat", accepts: acceptsChat },
+	video: { tag: "VIDEO", name: "Video", color: "accent", section: "chat", accepts: acceptsVideoChat },
 	plan: { tag: "PLAN", name: "Architect", color: "muted", section: "chat", accepts: acceptsChat },
 	commit: { tag: "COMMIT", name: "Commit", color: "dim", section: "chat", accepts: acceptsChat },
 	tiny: { tag: "TINY", name: "Tiny", color: "dim", section: "chat", accepts: acceptsTinyOrChat },

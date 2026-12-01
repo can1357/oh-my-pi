@@ -1,0 +1,642 @@
+/**
+ * `read <video>?q=<question>`: one Gemini call that watches the video and
+ * returns a text answer, so video tokens never enter the main context.
+ *
+ * The chat context stays text-only; the video part is injected into the built
+ * generateContent payload (`fileData` for YouTube and Files API uploads,
+ * `inlineData` for local bytes). A request that cannot carry the video fails:
+ * a Gemini model asked about a video it never received answers confidently
+ * from the question alone.
+ */
+import { instrumentedCompleteSimple, resolveTelemetry } from "@oh-my-pi/pi-agent-core";
+import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
+import { type Api, type AssistantMessage, completeSimple, type Model, type Usage } from "@oh-my-pi/pi-ai";
+import { resolvedApiKeyBearer, seedApiKeyResolver } from "@oh-my-pi/pi-ai/auth-retry";
+import { mapGoogleUsage } from "@oh-my-pi/pi-ai/providers/google-shared";
+import { calculateCost } from "@oh-my-pi/pi-catalog/models";
+import { type } from "@oh-my-pi/omptype";
+import { isRecord, prompt } from "@oh-my-pi/pi-utils";
+import { createGeminiProviderFileClient, isOfficialGeminiModel } from "../blob-broker/provider-files-gemini";
+import type { FetchImpl } from "../blob-broker/uploader-runtime";
+import { extractTextContent } from "../commit/utils";
+import { cfgOffline } from "../config/auxiliary-model-policy";
+import {
+	expandRoleAlias,
+	extractExplicitThinkingSelector,
+	getModelMatchPreferences,
+	resolveModelFromString,
+} from "../config/model-resolver";
+import { acceptsVideoChat } from "../config/model-roles";
+import videoQuestionSystemPromptTemplate from "../prompts/tools/video-question-system.md" with { type: "text" };
+import { journalCompletion } from "../session/model-usage-journal";
+import { concreteThinkingLevel, resolveThinkingLevelForModel, toReasoningEffort } from "../thinking/levels";
+import type { ToolSession } from "../tools";
+import { cfgReadVideoQuestionTimeoutMs } from "../tools/settings";
+import { ToolError } from "../tools/tool-errors";
+import { formatVideoTimestamp, transcodeVideoForInline, type VideoClipRange, VideoError } from "./video";
+
+/** Raw bytes sent inline; base64 keeps the request under Gemini's 20 MB inline ceiling. */
+export const INLINE_VIDEO_MAX_BYTES = 14 * 1024 * 1024;
+/** Files API per-file ceiling on the free tier. */
+const FILES_API_MAX_BYTES = 2 * 1024 * 1024 * 1024;
+/**
+ * Unclipped videos at least this long take agentic processing when an AI Studio key can serve it.
+ * A length that cannot be read (YouTube bot-walls its player API for many server IPs; no
+ * ffprobe locally) counts as long unless the file fits inline: agentic costs a few thousand
+ * tokens on any length, while a long video sent static can exhaust the context window.
+ */
+export const AGENTIC_MIN_DURATION_SEC = 600;
+const INTERACTION_POLL_MS = 5_000;
+/** Interactions API revision whose response carries `steps` and `usage` as parsed below. */
+const INTERACTIONS_API_REVISION = "2026-05-20";
+
+/** Gemini MIME per container it decodes; anything else is re-encoded to MP4 first. */
+const GEMINI_VIDEO_MIME_BY_EXT: Record<string, string> = {
+	".mp4": "video/mp4",
+	".m4v": "video/mp4",
+	".mov": "video/mov",
+	".webm": "video/webm",
+	".avi": "video/avi",
+	".wmv": "video/wmv",
+	".mpeg": "video/mpeg",
+	".mpg": "video/mpg",
+	".3gp": "video/3gpp",
+	".flv": "video/x-flv",
+};
+
+/** Models that take `"processing": "agentic"` video parts on the Interactions API. */
+const AGENTIC_VIDEO_MODEL_RE = /^gemini-(?:4-(?:carbon|argon|neon|hydrogen)|3\.[678]-flash|3\.5-flash-lite)(?:$|-)/i;
+
+/** What the question is about: a public YouTube video or a local file. */
+export type VideoQuestionSource =
+	| { kind: "youtube"; url: string; videoId: string; range?: VideoClipRange }
+	| {
+			kind: "file";
+			absolutePath: string;
+			sizeBytes: number;
+			/** Probed duration; undefined when ffprobe is unavailable. */
+			durationSec: number | undefined;
+			range?: VideoClipRange;
+	  };
+
+/** Video-capable model selected for an explicit video question. */
+export interface ResolvedVideoQuestionModel {
+	model: Model<Api>;
+	selectedPattern: string | undefined;
+}
+
+/** Text and accounting returned by one video question. */
+export interface VideoQuestionResult {
+	text: string;
+	model: string;
+	usage: Usage;
+	/** `static` samples frames at a fixed rate; `agentic` lets Gemini navigate the timeline. */
+	mode: "static" | "agentic";
+}
+
+/** Injectable transports, for tests. */
+export interface VideoQuestionDeps {
+	completeImpl?: typeof completeSimple;
+	fetchImpl?: FetchImpl;
+	/** Files API processing poll interval; defaults to the client's. */
+	filePollIntervalMs?: number;
+	/** Interaction status poll interval. */
+	interactionPollMs?: number;
+}
+
+const YOUTUBE_ID_RE = /^[A-Za-z0-9_-]{11}$/;
+
+/** The YouTube video id of a watch, short, embed or youtu.be URL; null for anything else. */
+export function youTubeVideoId(url: URL): string | null {
+	const host = url.hostname.replace(/^www\./, "");
+	const segments = url.pathname.split("/").filter(Boolean);
+	let id: string | null | undefined;
+	if (host === "youtube.com" || host === "m.youtube.com") {
+		if (url.pathname === "/watch") id = url.searchParams.get("v");
+		else if (segments[0] === "v" || segments[0] === "embed" || segments[0] === "shorts") id = segments[1];
+	} else if (host === "youtu.be") {
+		id = segments[0];
+	}
+	return id && YOUTUBE_ID_RE.test(id) ? id : null;
+}
+
+/** YouTube `t=`/`start=`/`end=` value (`90`, `90s`, `1m30s`, `1h2m3s`) in seconds. */
+function youTubeSeconds(value: string | null): number | undefined {
+	if (!value) return undefined;
+	const match = /^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s?)?$/i.exec(value.trim());
+	if (!match || (match[1] ?? match[2] ?? match[3]) === undefined) return undefined;
+	return Number(match[1] ?? 0) * 3600 + Number(match[2] ?? 0) * 60 + Number(match[3] ?? 0);
+}
+
+/**
+ * Peel `q=<question>` from a YouTube URL (`watch?v=ID&q=...`, `youtu.be/ID?q=...`).
+ * `t=`/`start=` and `end=` become the clip window. `q` is no YouTube watch
+ * parameter, so taking it never changes which video the URL names. Null when
+ * the target is not a YouTube video URL or carries no question.
+ */
+export function splitYouTubeQuestionTarget(
+	readPath: string,
+): { source: Extract<VideoQuestionSource, { kind: "youtube" }>; question: string } | null {
+	if (!/^https?:\/\//i.test(readPath)) return null;
+	let url: URL;
+	try {
+		url = new URL(readPath);
+	} catch {
+		return null;
+	}
+	const question = url.searchParams.get("q");
+	const videoId = youTubeVideoId(url);
+	if (!question || !videoId) return null;
+	const start = youTubeSeconds(url.searchParams.get("t")) ?? youTubeSeconds(url.searchParams.get("start"));
+	const end = youTubeSeconds(url.searchParams.get("end"));
+	if (start !== undefined && end !== undefined && end <= start) {
+		throw new ToolError(`YouTube clip end (${end}s) must come after its start (${start}s).`);
+	}
+	const range: VideoClipRange | undefined =
+		start !== undefined || end !== undefined
+			? { kind: "range", start: start ?? 0, end, raw: `${start ?? 0}s-${end === undefined ? "" : `${end}s`}` }
+			: undefined;
+	return {
+		question,
+		source: { kind: "youtube", url: `https://www.youtube.com/watch?v=${videoId}`, videoId, ...(range && { range }) },
+	};
+}
+
+/**
+ * Resolve the model behind `read <video>?q=`: the `video` role, then `vision`,
+ * `default` and the active model, keeping only chat models a video part reaches
+ * (Gemini SKUs on Google wires). Otherwise the active provider is preferred,
+ * then any video-capable model. Offline mode (`models.offline`) keeps every
+ * candidate on the active model's provider.
+ */
+export function resolveVideoQuestionModel(session: ToolSession): ResolvedVideoQuestionModel {
+	const modelRegistry = session.modelRegistry;
+	if (!modelRegistry) throw new ToolError("Model registry is unavailable for video questions.");
+	const activeModelPattern = session.getActiveModelString?.() ?? session.getModelString?.();
+	const offline = cfgOffline.get(session.settings);
+	const offlineProvider = offline ? session.getActiveModel?.()?.provider : undefined;
+	const availableModels = !offline
+		? modelRegistry.getAvailable()
+		: offlineProvider
+			? modelRegistry.getAvailableForProviders(new Set([offlineProvider]))
+			: [];
+
+	const matchPreferences = getModelMatchPreferences(session.settings);
+	const resolvePattern = (pattern: string | undefined): Model<Api> | undefined =>
+		pattern
+			? resolveModelFromString(expandRoleAlias(pattern, session.settings), availableModels, matchPreferences)
+			: undefined;
+
+	for (const pattern of ["@video", "@vision", "@default", activeModelPattern]) {
+		const resolved = resolvePattern(pattern);
+		if (resolved && acceptsVideoChat(resolved)) return { model: resolved, selectedPattern: pattern };
+	}
+	const candidates = availableModels.filter(acceptsVideoChat);
+	const activeProvider = session.getActiveModel?.()?.provider;
+	const model = candidates.find(candidate => candidate.provider === activeProvider) ?? candidates[0];
+	if (model) return { model, selectedPattern: undefined };
+	if (offline) {
+		throw new ToolError(
+			`Offline mode (models.offline) keeps video questions on the active model's provider${offlineProvider ? ` (${offlineProvider})` : ""}, which has no video-capable model.`,
+		);
+	}
+	throw new ToolError(
+		"No video-capable model is available. Video questions need a Gemini model on google (AI Studio key) or google-vertex; log in to one and set modelRoles.video.",
+	);
+}
+
+/**
+ * The AI Studio model that runs agentic processing for a long video: the static
+ * model itself when it qualifies, else the same SKU under `google`, else any
+ * agentic-capable `google` model (Flash first, it is the cheapest).
+ */
+function resolveAgenticModel(session: ToolSession, staticModel: Model<Api>): Model<Api> | undefined {
+	const qualifies = (model: Model<Api>) =>
+		acceptsVideoChat(model) &&
+		isOfficialGeminiModel(model) &&
+		AGENTIC_VIDEO_MODEL_RE.test(model.requestModelId ?? model.id);
+	if (qualifies(staticModel)) return staticModel;
+	const offline = cfgOffline.get(session.settings);
+	if (offline && session.getActiveModel?.()?.provider !== "google") return undefined;
+	const registry = session.modelRegistry;
+	if (!registry) return undefined;
+	const candidates = registry.getAvailableForProviders(new Set(["google"])).filter(qualifies);
+	return (
+		candidates.find(candidate => candidate.id === staticModel.id) ??
+		candidates.find(candidate => /flash/i.test(candidate.id)) ??
+		candidates[0]
+	);
+}
+
+/** Video length from YouTube's player endpoint; undefined when it cannot be read. */
+async function youTubeDurationSeconds(
+	videoId: string,
+	fetchImpl: FetchImpl,
+	signal: AbortSignal | undefined,
+): Promise<number | undefined> {
+	try {
+		const response = await fetchImpl("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", {
+			method: "POST",
+			headers: { "Content-Type": "application/json", "User-Agent": "Mozilla/5.0" },
+			body: JSON.stringify({
+				context: { client: { clientName: "WEB", clientVersion: "2.20251120.01.00", hl: "en" } },
+				videoId,
+			}),
+			signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(10_000)]) : AbortSignal.timeout(10_000),
+		});
+		if (!response.ok) return undefined;
+		const body: unknown = await response.json();
+		const details = isRecord(body) && isRecord(body.videoDetails) ? body.videoDetails : undefined;
+		const seconds = Number(details?.lengthSeconds);
+		return Number.isFinite(seconds) && seconds > 0 ? seconds : undefined;
+	} catch {
+		if (signal?.aborted) throw signal.reason;
+		return undefined;
+	}
+}
+
+async function resolveApiKey(session: ToolSession, model: Model<Api>, signal: AbortSignal | undefined) {
+	const apiKey = session.modelRegistry?.resolver(model, session.getSessionId?.() ?? undefined);
+	const initialKey =
+		typeof apiKey === "function" ? await apiKey({ lastChance: false, error: undefined, signal }) : apiKey;
+	const bearer = resolvedApiKeyBearer(initialKey);
+	if (!bearer) {
+		throw new ToolError(
+			`No API key available for ${model.provider}/${model.id}. Configure credentials for this provider or choose another video-capable model for modelRoles.video.`,
+		);
+	}
+	return { apiKey, initialKey, bearer };
+}
+
+/** `"12s"` / `"10.5s"`, the offset form both Gemini wires take. */
+function offset(seconds: number): string {
+	return `${Number(seconds.toFixed(3))}s`;
+}
+
+/**
+ * The generateContent part for the video. Local files ride inline unless a
+ * direct AI Studio key can upload them; a clip range, an unsupported container
+ * or an oversized file on a wire without uploads is re-encoded (cut, then
+ * downscaled) to fit inline, or rejected.
+ */
+async function staticVideoPart(
+	model: Model<Api>,
+	source: VideoQuestionSource,
+	credential: string,
+	deps: VideoQuestionDeps,
+	cleanup: (() => Promise<void>)[],
+	signal: AbortSignal | undefined,
+): Promise<Record<string, unknown>> {
+	if (source.kind === "youtube") {
+		const videoMetadata = source.range && {
+			startOffset: offset(source.range.start),
+			...(source.range.end !== undefined && { endOffset: offset(source.range.end) }),
+		};
+		return {
+			fileData: {
+				fileUri: source.url,
+				// Vertex requires a MIME on every fileData part; AI Studio takes none for YouTube.
+				...(model.api === "google-vertex" && { mimeType: "video/mp4" }),
+			},
+			...(videoMetadata && { videoMetadata }),
+		};
+	}
+	const ext = source.absolutePath.slice(source.absolutePath.lastIndexOf(".")).toLowerCase();
+	const nativeMime = GEMINI_VIDEO_MIME_BY_EXT[ext];
+	if (nativeMime && !source.range && source.sizeBytes <= INLINE_VIDEO_MAX_BYTES) {
+		const bytes = await Bun.file(source.absolutePath).bytes();
+		return { inlineData: { mimeType: nativeMime, data: bytes.toBase64() } };
+	}
+	const files = createGeminiProviderFileClient(model, credential, deps.fetchImpl, {
+		pollIntervalMs: deps.filePollIntervalMs,
+	});
+	try {
+		if (files) {
+			const reencode = source.range !== undefined || !nativeMime;
+			if (!reencode && source.sizeBytes > FILES_API_MAX_BYTES) {
+				throw new ToolError(
+					"Video exceeds the 2 GB Files API limit. Ask about a clip range instead (e.g. clip.mp4:10m-15m?q=...).",
+				);
+			}
+			const bytes = reencode
+				? await transcodeVideoForInline(source.absolutePath, source.range, FILES_API_MAX_BYTES, signal)
+				: await Bun.file(source.absolutePath).bytes();
+			const mimeType = reencode ? "video/mp4" : nativeMime;
+			const handle = await files.upload({ bytes, mimeType, signal });
+			cleanup.push(() => files.delete(handle));
+			return { fileData: { fileUri: handle.uri, mimeType: handle.mimeType } };
+		}
+		const bytes = await transcodeVideoForInline(source.absolutePath, source.range, INLINE_VIDEO_MAX_BYTES, signal);
+		return { inlineData: { mimeType: "video/mp4", data: bytes.toBase64() } };
+	} catch (error) {
+		if (error instanceof VideoError) throw new ToolError(error.message);
+		throw error;
+	}
+}
+
+/**
+ * A local clip is cut before upload, so the model's clock restarts at 0:00; tell it where the
+ * clip sits so its timestamps can be mapped back onto the full video.
+ */
+function withClipOffsetNote(source: VideoQuestionSource, question: string): string {
+	if (source.kind !== "file" || !source.range || source.range.start === 0) return question;
+	const { start, end } = source.range;
+	const span =
+		end === undefined
+			? `from ${formatVideoTimestamp(start)} to the end`
+			: `from ${formatVideoTimestamp(start)} to ${formatVideoTimestamp(end)}`;
+	return `${question}\n\n(The attached video is the clip ${span} of a longer video and its clock starts at 0:00; add ${formatVideoTimestamp(start)} to its timestamps for positions in the full video.)`;
+}
+
+/** The single user turn of a built generateContent payload (AI Studio, Vertex). */
+function userTurnParts(payload: unknown): unknown[] | undefined {
+	const contents = isRecord(payload) && Array.isArray(payload.contents) ? payload.contents : undefined;
+	if (contents?.length !== 1) return undefined;
+	const [turn] = contents;
+	return isRecord(turn) && Array.isArray(turn.parts) ? turn.parts : undefined;
+}
+
+/**
+ * Ask a video question and return the model's text answer. Long unclipped
+ * videos go agentic on the Interactions API when an AI Studio key can serve
+ * them; everything else is one static generateContent call on the resolved
+ * model. Throws a `ToolError` whenever the video cannot be attached.
+ */
+export async function askVideoQuestion(
+	session: ToolSession,
+	resolved: ResolvedVideoQuestionModel,
+	source: VideoQuestionSource,
+	question: string,
+	signal: AbortSignal | undefined,
+	deps: VideoQuestionDeps = {},
+): Promise<VideoQuestionResult> {
+	const fetchImpl = deps.fetchImpl ?? globalThis.fetch;
+	const timeoutMs = cfgReadVideoQuestionTimeoutMs.get(session.settings);
+	const timeoutSignal = timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined;
+	const effectiveSignal = timeoutSignal ? (signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal) : signal;
+	const timedOut = (): boolean => Boolean(timeoutSignal?.aborted) && !signal?.aborted;
+	const timeoutError = () =>
+		new ToolError(
+			`Video question timed out after ${Math.round(timeoutMs / 1000)}s. Increase read.videoQuestionTimeoutMs (currently ${timeoutMs}ms; 0 disables) or ask about a shorter clip range.`,
+		);
+
+	const { model, selectedPattern } = resolved;
+	const configuredThinking = concreteThinkingLevel(
+		extractExplicitThinkingSelector(selectedPattern, session.settings, {
+			isLiteralModelId: (provider, id) =>
+				provider !== undefined
+					? model.provider === provider && model.id === id
+					: model.id.toLowerCase() === id.toLowerCase(),
+		}),
+	);
+	// An unset level sends MINIMAL thinking suppression, which some Gemini SKUs reject; always ask for a real level.
+	const reasoning = toReasoningEffort(resolveThinkingLevelForModel(model, configuredThinking ?? ThinkingLevel.Low));
+
+	const cleanup: (() => Promise<void>)[] = [];
+	try {
+		if (!source.range) {
+			const agenticModel = resolveAgenticModel(session, model);
+			if (agenticModel) {
+				const durationSec =
+					source.kind === "file"
+						? source.durationSec
+						: await youTubeDurationSeconds(source.videoId, fetchImpl, effectiveSignal);
+				const long =
+					durationSec === undefined
+						? source.kind === "youtube" || source.sizeBytes > INLINE_VIDEO_MAX_BYTES
+						: durationSec >= AGENTIC_MIN_DURATION_SEC;
+				if (long) {
+					return await askAgentic(
+						session,
+						agenticModel,
+						source,
+						question,
+						reasoning,
+						effectiveSignal,
+						deps,
+						cleanup,
+					);
+				}
+			}
+		}
+
+		const { apiKey, initialKey, bearer } = await resolveApiKey(session, model, effectiveSignal);
+		const videoPart = await staticVideoPart(model, source, bearer, deps, cleanup, effectiveSignal);
+		let attached = false;
+		session.costGate?.admit();
+		const journal = journalCompletion(session.sessionManager, { purpose: "video-question" });
+		const response: AssistantMessage = await instrumentedCompleteSimple(
+			model,
+			{
+				systemPrompt: [prompt.render(videoQuestionSystemPromptTemplate)],
+				messages: [{ role: "user", content: withClipOffsetNote(source, question), timestamp: Date.now() }],
+			},
+			{
+				apiKey: typeof apiKey === "function" ? seedApiKeyResolver(initialKey, apiKey) : apiKey,
+				signal: effectiveSignal,
+				reasoning,
+				// The context has no video block; the part goes ahead of the question in the only user turn.
+				onPayload: payload => {
+					const parts = userTurnParts(payload);
+					if (!parts) {
+						throw new ToolError(
+							`${model.provider}/${model.id}: unexpected ${model.api} request shape; the video could not be attached.`,
+						);
+					}
+					parts.unshift(videoPart);
+					attached = true;
+					return undefined;
+				},
+			},
+			{
+				telemetry: resolveTelemetry(session.getTelemetry?.(), session.getSessionId?.() ?? undefined),
+				oneshotKind: "video_question",
+				completeImpl: deps.completeImpl,
+			},
+		);
+		session.costGate?.record(response.usage.cost.total);
+		journal?.(response, question);
+		if (response.stopReason === "aborted")
+			throw timedOut() ? timeoutError() : new ToolError("Video question request aborted.");
+		if (response.stopReason === "error") {
+			throw new ToolError(response.errorMessage ?? "Video question request failed.");
+		}
+		if (!attached) throw new ToolError("The video was not attached to the request; refusing to answer without it.");
+		const text = extractTextContent(response);
+		if (!text) throw new ToolError("Video model returned no text output.");
+		return { text, model: `${model.provider}/${model.id}`, usage: response.usage, mode: "static" };
+	} catch (error) {
+		if (timedOut() && !(error instanceof ToolError && error.message.startsWith("Video question timed out"))) {
+			throw timeoutError();
+		}
+		throw error;
+	} finally {
+		for (const release of cleanup) await release().catch(() => undefined);
+	}
+}
+
+const InteractionResourceSchema = type({
+	"id?": "string",
+	"status?": "string",
+	"error?": { "message?": "string" },
+	"usage?": {
+		"total_tokens?": "number",
+		"total_input_tokens?": "number",
+		"total_cached_tokens?": "number",
+		"total_output_tokens?": "number",
+		"total_thought_tokens?": "number",
+		"total_tool_use_tokens?": "number",
+	},
+	"steps?": type({
+		"type?": "string",
+		"content?": type({ "type?": "string", "text?": "string" }).array().or("null"),
+	}).array(),
+});
+type InteractionResource = typeof InteractionResourceSchema.infer;
+
+/**
+ * Agentic video understanding on the AI Studio Interactions API: Gemini reads
+ * the transcript, then loads only the segments it needs (about 256x fewer
+ * tokens than static on an hour-long talk). Runs as a background interaction
+ * polled to completion, then deleted from server storage.
+ */
+async function askAgentic(
+	session: ToolSession,
+	model: Model<Api>,
+	source: VideoQuestionSource,
+	question: string,
+	reasoning: string | undefined,
+	signal: AbortSignal | undefined,
+	deps: VideoQuestionDeps,
+	cleanup: (() => Promise<void>)[],
+): Promise<VideoQuestionResult> {
+	const fetchImpl = deps.fetchImpl ?? globalThis.fetch;
+	const { bearer } = await resolveApiKey(session, model, signal);
+	let uri: string;
+	let mimeType: string | undefined;
+	if (source.kind === "youtube") {
+		uri = source.url;
+	} else {
+		const files = createGeminiProviderFileClient(model, bearer, fetchImpl, {
+			pollIntervalMs: deps.filePollIntervalMs,
+		});
+		if (!files)
+			throw new ToolError(`${model.provider}/${model.id} cannot upload files for agentic video processing.`);
+		const ext = source.absolutePath.slice(source.absolutePath.lastIndexOf(".")).toLowerCase();
+		const nativeMime = GEMINI_VIDEO_MIME_BY_EXT[ext];
+		if (nativeMime && source.sizeBytes > FILES_API_MAX_BYTES) {
+			throw new ToolError(
+				"Video exceeds the 2 GB Files API limit. Ask about a clip range instead (e.g. clip.mp4:10m-15m?q=...).",
+			);
+		}
+		let bytes: Uint8Array;
+		try {
+			bytes = nativeMime
+				? await Bun.file(source.absolutePath).bytes()
+				: await transcodeVideoForInline(source.absolutePath, undefined, FILES_API_MAX_BYTES, signal);
+		} catch (error) {
+			if (error instanceof VideoError) throw new ToolError(error.message);
+			throw error;
+		}
+		const handle = await files.upload({ bytes, mimeType: nativeMime ?? "video/mp4", signal });
+		cleanup.push(() => files.delete(handle));
+		uri = handle.uri ?? "";
+		mimeType = handle.mimeType;
+	}
+
+	const base = model.baseUrl.replace(/\/+$/, "");
+	const headers = {
+		"Content-Type": "application/json",
+		"x-goog-api-key": bearer,
+		"Api-Revision": INTERACTIONS_API_REVISION,
+	};
+	const body = {
+		model: model.requestModelId ?? model.id,
+		system_instruction: prompt.render(videoQuestionSystemPromptTemplate),
+		input: [
+			{ type: "video", uri, ...(mimeType && { mime_type: mimeType }), processing: "agentic" },
+			{ type: "text", text: question },
+		],
+		...(reasoning && { generation_config: { thinking_level: reasoning } }),
+		background: true,
+	};
+	const request = async (url: string, init: RequestInit): Promise<InteractionResource> => {
+		const response = await fetchImpl(url, { ...init, headers, signal });
+		const text = await response.text();
+		if (!response.ok) {
+			throw new ToolError(`Gemini Interactions API error (${response.status}): ${text.slice(0, 500)}`);
+		}
+		const parsed = InteractionResourceSchema(JSON.parse(text));
+		if (parsed instanceof type.errors) {
+			throw new ToolError(`Gemini Interactions API returned an unexpected interaction: ${parsed.summary}`);
+		}
+		return parsed;
+	};
+
+	session.costGate?.admit();
+	const startedAt = Date.now();
+	let interaction = await request(`${base}/interactions`, { method: "POST", body: JSON.stringify(body) });
+	const id = interaction.id;
+	if (!id) throw new ToolError("Gemini Interactions API returned no interaction id.");
+	cleanup.push(async () => {
+		await fetchImpl(`${base}/interactions/${id}`, { method: "DELETE", headers });
+	});
+	try {
+		while (interaction.status === "in_progress" || interaction.status === "requires_action") {
+			if (interaction.status === "requires_action") {
+				throw new ToolError(
+					"Gemini paused the video interaction for client input, which video questions never give.",
+				);
+			}
+			await Bun.sleep(deps.interactionPollMs ?? INTERACTION_POLL_MS);
+			signal?.throwIfAborted();
+			interaction = await request(`${base}/interactions/${id}`, { method: "GET" });
+		}
+	} catch (error) {
+		if (signal?.aborted) {
+			await fetchImpl(`${base}/interactions/${id}/cancel`, { method: "POST", headers }).catch(() => undefined);
+		}
+		throw error;
+	}
+
+	const raw = interaction.usage;
+	const usage = mapGoogleUsage({
+		// Segments the model loads are billed as tool-use input.
+		promptTokenCount: (raw?.total_input_tokens ?? 0) + (raw?.total_tool_use_tokens ?? 0),
+		cachedContentTokenCount: raw?.total_cached_tokens,
+		candidatesTokenCount: raw?.total_output_tokens,
+		thoughtsTokenCount: raw?.total_thought_tokens,
+		totalTokenCount: raw?.total_tokens,
+	});
+	usage.cost = calculateCost(model, usage);
+	session.costGate?.record(usage.cost.total);
+	const text = (interaction.steps ?? [])
+		.filter(step => step.type === "model_output")
+		.flatMap(step => step.content ?? [])
+		.map(part => (part.type === "text" ? (part.text ?? "") : ""))
+		.join("")
+		.trim();
+	const failed = interaction.status !== "completed";
+	journalCompletion(session.sessionManager, { purpose: "video-question" })?.(
+		{
+			role: "assistant",
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			usage,
+			stopReason: failed ? "error" : "stop",
+			...(failed && { errorMessage: interaction.error?.message ?? `status ${interaction.status}` }),
+			duration: Date.now() - startedAt,
+			timestamp: startedAt,
+			content: text ? [{ type: "text", text }] : [],
+		},
+		question,
+	);
+	if (failed) {
+		throw new ToolError(
+			`Agentic video question ended with status ${interaction.status}${interaction.error?.message ? `: ${interaction.error.message}` : ""}.`,
+		);
+	}
+	if (!text) throw new ToolError("Video model returned no text output.");
+	return { text, model: `${model.provider}/${model.id}`, usage, mode: "agentic" };
+}

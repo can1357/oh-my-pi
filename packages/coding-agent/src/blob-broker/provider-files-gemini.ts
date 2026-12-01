@@ -11,7 +11,19 @@ interface GeminiFileResource {
 	uri: string;
 	mimeType: string;
 	expiresAt: number;
+	state: string;
 }
+
+/** Polling of a file the Files API still processes after upload (videos finalize as `PROCESSING`). */
+export interface GeminiFileProcessingOptions {
+	/** Delay between state checks; default 2 s. */
+	readonly pollIntervalMs?: number;
+	/** Longest wait for `ACTIVE` before the upload is abandoned; default 15 min. */
+	readonly maxWaitMs?: number;
+}
+
+const DEFAULT_POLL_INTERVAL_MS = 2_000;
+const DEFAULT_MAX_PROCESSING_WAIT_MS = 15 * 60_000;
 
 function responseObject(value: unknown, context: string): Record<string, unknown> {
 	if (typeof value !== "object" || value === null || Array.isArray(value)) {
@@ -29,33 +41,31 @@ async function responseJson(response: Response, context: string): Promise<Record
 	}
 }
 
-function requireString(value: unknown, field: string): string {
+function requireString(value: unknown, field: string, context: string): string {
 	if (typeof value !== "string" || value.length === 0) {
-		throw new Error(`Gemini Files API finalize response is missing ${field}`);
+		throw new Error(`Gemini Files API ${context} response is missing ${field}`);
 	}
 	return value;
 }
 
-function parseFinalizedFile(payload: Record<string, unknown>): GeminiFileResource {
-	const file = responseObject(payload.file, "finalize file");
-	const state = requireString(file.state, "file.state");
-	if (state !== "ACTIVE") throw new Error("Gemini Files API finalized file state is not ACTIVE");
-
-	const name = requireString(file.name, "file.name");
+function parseFileResource(file: Record<string, unknown>, context: string): GeminiFileResource {
+	const state = requireString(file.state, "file.state", context);
+	const name = requireString(file.name, "file.name", context);
 	if (!/^files\/[^/]+$/.test(name)) {
-		throw new Error("Gemini Files API finalize response contains an invalid file.name");
+		throw new Error(`Gemini Files API ${context} response contains an invalid file.name`);
 	}
-	const uri = requireString(file.uri, "file.uri");
-	const mimeType = requireString(file.mimeType, "file.mimeType");
-	const expirationTime = requireString(file.expirationTime, "file.expirationTime");
+	const uri = requireString(file.uri, "file.uri", context);
+	const mimeType = requireString(file.mimeType, "file.mimeType", context);
+	const expirationTime = requireString(file.expirationTime, "file.expirationTime", context);
 	const expiresAt = Date.parse(expirationTime);
 	if (!Number.isFinite(expiresAt)) {
-		throw new Error("Gemini Files API finalize response contains an invalid file.expirationTime");
+		throw new Error(`Gemini Files API ${context} response contains an invalid file.expirationTime`);
 	}
-	return { name, uri, mimeType, expiresAt };
+	return { name, uri, mimeType, expiresAt, state };
 }
 
-function isOfficialGeminiModel(model: Model): boolean {
+/** Whether `model` is a direct AI Studio (`google`, API key) model on the official v1beta endpoint. */
+export function isOfficialGeminiModel(model: Model): boolean {
 	if (model.provider !== "google" || model.api !== "google-generative-ai") return false;
 	try {
 		const baseUrl = new URL(model.baseUrl);
@@ -77,14 +87,69 @@ function isOfficialGeminiModel(model: Model): boolean {
 /**
  * Create a native Gemini Files API client for a direct Google Generative AI model.
  * Unsupported model transports return `null` without issuing a network request.
+ * Uploads resolve once the file is `ACTIVE`: a video finalizes as `PROCESSING`
+ * and is polled until the service finishes; a file that fails or stalls is
+ * deleted and the upload rejects.
  */
 export function createGeminiProviderFileClient(
 	model: Model,
 	credential: string,
 	fetchImpl: FetchImpl = globalThis.fetch,
+	processing: GeminiFileProcessingOptions = {},
 ): ProviderFileClient | null {
 	if (!isOfficialGeminiModel(model)) return null;
 	if (credential.trim().length === 0) throw new Error("Gemini Files API credential is required");
+
+	const deleteFile = async (name: string): Promise<void> => {
+		let response: Response;
+		try {
+			response = await fetchImpl(`${GEMINI_FILES_RESOURCE_URL}/${name}`, {
+				method: "DELETE",
+				headers: { "x-goog-api-key": credential },
+			});
+		} catch {
+			throw new Error("Gemini Files API delete request failed");
+		}
+		if (!response.ok) throw new Error(`Gemini Files API delete failed with HTTP ${response.status}`);
+	};
+
+	const awaitActive = async (initial: GeminiFileResource, signal: AbortSignal | undefined) => {
+		const pollIntervalMs = processing.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+		const deadline = Date.now() + (processing.maxWaitMs ?? DEFAULT_MAX_PROCESSING_WAIT_MS);
+		let file = initial;
+		try {
+			while (file.state === "PROCESSING" || file.state === "STATE_UNSPECIFIED") {
+				if (Date.now() >= deadline) {
+					throw new Error(`Gemini Files API did not finish processing ${file.name} in time`);
+				}
+				await Bun.sleep(pollIntervalMs);
+				signal?.throwIfAborted();
+				let response: Response;
+				try {
+					response = await fetchImpl(`${GEMINI_FILES_RESOURCE_URL}/${file.name}`, {
+						method: "GET",
+						headers: { "x-goog-api-key": credential },
+						signal,
+					});
+				} catch (error) {
+					if (signal?.aborted) throw error;
+					throw new Error("Gemini Files API file state request failed");
+				}
+				if (!response.ok) {
+					throw new Error(`Gemini Files API file state request failed with HTTP ${response.status}`);
+				}
+				file = parseFileResource(await responseJson(response, "file state"), "file state");
+			}
+			if (file.state !== "ACTIVE") {
+				throw new Error(`Gemini Files API could not process ${file.name} (state ${file.state})`);
+			}
+			return file;
+		} catch (error) {
+			// The bytes are already stored remotely; never leave an unusable upload behind.
+			await deleteFile(initial.name).catch(() => undefined);
+			throw error;
+		}
+	};
 
 	return {
 		provider: "google",
@@ -135,7 +200,9 @@ export function createGeminiProviderFileClient(
 				throw new Error(`Gemini Files API upload finalization failed with HTTP ${finalizeResponse.status}`);
 			}
 
-			const file = parseFinalizedFile(await responseJson(finalizeResponse, "finalize"));
+			const finalized = await responseJson(finalizeResponse, "finalize");
+			let file = parseFileResource(responseObject(finalized.file, "finalize file"), "finalize");
+			if (file.state !== "ACTIVE") file = await awaitActive(file, request.signal);
 			return {
 				provider: "google",
 				id: file.name,
@@ -157,16 +224,7 @@ export function createGeminiProviderFileClient(
 			if (typeof name !== "string" || !/^files\/[^/]+$/.test(name)) {
 				throw new Error("Gemini Files API delete requires a valid file name");
 			}
-			let response: Response;
-			try {
-				response = await fetchImpl(`${GEMINI_FILES_RESOURCE_URL}/${name}`, {
-					method: "DELETE",
-					headers: { "x-goog-api-key": credential },
-				});
-			} catch {
-				throw new Error("Gemini Files API delete request failed");
-			}
-			if (!response.ok) throw new Error(`Gemini Files API delete failed with HTTP ${response.status}`);
+			await deleteFile(name);
 		},
 	};
 }

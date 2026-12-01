@@ -174,7 +174,13 @@ Literal filesystem paths take precedence over selector interpretation, so an exi
 
 - Requires `ffmpeg` and `ffprobe`. Bare video reads return metadata plus a contact-sheet preview for image-capable models; text-only models receive metadata and frame-read hints.
 - `:412` selects a frame index; `:1h5m42s`, `:90s`, or `:01:23` selects a timestamp. These are frame selectors, not text line numbers.
-- `?q=` image questions are not supported for video.
+- `:1h5m-1h7m`, `:90s-` (open end) or `:0-30s` selects a clip range; it only bounds a `?q=` question.
+- `?q=<question>` asks a Gemini model that watches the video and returns its answer as one text block; the video never enters the main context. `clip.mp4:10m-12m?q=` asks about a clip, and `clip.mp4:1h5m42s?q=` (or `:412?q=`) asks the vision model about that single frame.
+- YouTube links take the same question: `https://www.youtube.com/watch?v=ID&q=<question>` (also `youtu.be/ID?q=` and Shorts). `t=`/`start=` and `end=` (seconds or `1m30s`) bound the clip; `q` is peeled before the URL is used, and no page fetch happens.
+- The model is the `video` role, then `vision`, `default` and the active model, keeping only chat models a video part reaches (Gemini SKUs on `google` and `google-vertex`); otherwise any video-capable model, the active provider first.
+- Transport: YouTube rides as `fileData` with `videoMetadata` offsets for a clip. A local file up to 14 MiB in a Gemini container rides inline; a clip range, another container, or a larger file is re-encoded with ffmpeg (cut, 1 fps, 720p down to 360p) to fit inline, except on an AI Studio key, which uploads it through the Files API and waits for processing. A video that still cannot be attached fails with an error; the question is never sent without it.
+- Long unclipped videos (10 min or more, or YouTube videos whose length the player API will not reveal) use agentic processing on the Interactions API when an AI Studio model (`google`, `GEMINI_API_KEY`) is enabled: Gemini reads the transcript and loads only the segments it needs (about 1k tokens instead of about 330k for an hour-long talk). The background interaction and any uploaded file are deleted afterwards.
+- Every call sends a real thinking level (default `low`) rather than the MINIMAL level an unset one sends, which some Gemini SKUs reject. `read.videoQuestionTimeoutMs` (default 10 minutes) bounds the whole question, uploads included.
 
 ### Profiler reports
 
