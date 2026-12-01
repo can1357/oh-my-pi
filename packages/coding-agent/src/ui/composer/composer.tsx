@@ -55,6 +55,7 @@ import { isSingleGrapheme } from "@oh-my-pi/pi-utils/graphemes";
 import type { TspEditorDecoration, TspEffect, TspPickerLevel, TspSpan, TspText } from "@oh-my-pi/pi-wire";
 import { terminalIdentity } from "@oh-my-pi/pi-tui/driver/session";
 import "../styles/composer";
+import { CHIP_BAND_ROWS } from "../styles/composer/chips";
 import type { UnifiedMentionSnapshot } from "../../autocomplete/mentions/engine";
 import { mentionTypedPart } from "../../autocomplete/mentions/parse";
 import { mentionScopeToken } from "../../autocomplete/mentions/scopes";
@@ -1253,10 +1254,20 @@ export class Composer {
 		this.#atomizer = atomizer;
 	}
 
-	/** The attachments the draft's chips stand for, in insertion order (token chips are not attachments). */
+	/**
+	 * The attachments the draft's chips stand for, in insertion order (token chips are not attachments).
+	 */
 	chips(): readonly Atom[] {
 		const text = this.#text();
 		return this.#atoms().filter(atom => atom.kind !== "token" && text.includes(atom.label));
+	}
+
+	/**
+	 * Rows the terminal's attachment band takes above the editor: one 12×4 chip card plus its
+	 * borders while the draft has chips, 0 without (`paintChips` paints a fixed-height band).
+	 */
+	chipsBandRows(): number {
+		return this.chips().length > 0 ? CHIP_BAND_ROWS : 0;
 	}
 
 	/**

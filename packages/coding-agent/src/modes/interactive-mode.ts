@@ -592,11 +592,14 @@ const EDITOR_MIN_RENDERED_ROWS = 3; // bordered editor floor: top+bottom border 
 /**
  * Editor max-height cap: the [6, 18] band on roomy terminals, shrunk on small ones to leave
  * EDITOR_MIN_CHROME_ROWS, but never below the bordered editor's EDITOR_MIN_RENDERED_ROWS floor.
+ * `reservedRows` (the terminal composer's attachment band, above the editor) come out of the
+ * budget first, so a draft with attached images keeps the composer inside the terminal.
  */
-export function computeEditorMaxHeight(terminalRows: number): number {
+export function computeEditorMaxHeight(terminalRows: number, reservedRows = 0): number {
 	const rows = Number.isFinite(terminalRows) && terminalRows > 0 ? terminalRows : EDITOR_FALLBACK_ROWS;
-	const comfortable = Math.max(EDITOR_MAX_HEIGHT_MIN, Math.min(EDITOR_MAX_HEIGHT_MAX, rows - EDITOR_RESERVED_ROWS));
-	return Math.max(EDITOR_MIN_RENDERED_ROWS, Math.min(comfortable, rows - EDITOR_MIN_CHROME_ROWS));
+	const budget = Math.max(0, rows - Math.max(0, reservedRows));
+	const comfortable = Math.max(EDITOR_MAX_HEIGHT_MIN, Math.min(EDITOR_MAX_HEIGHT_MAX, budget - EDITOR_RESERVED_ROWS));
+	return Math.max(EDITOR_MIN_RENDERED_ROWS, Math.min(comfortable, budget - EDITOR_MIN_CHROME_ROWS));
 }
 
 /**
@@ -1766,6 +1769,11 @@ export class InteractiveMode implements InteractiveModeContext {
 				this.hud.todo.compact.set(rows < TODO_COMPACT_ROWS);
 				this.hud.deferred.maxRows.set(deferredMaxRows(rows));
 			});
+		});
+		// A chip appearing or leaving changes the terminal attachment band's height: re-reserve the editor's rows.
+		this.#effect(() => {
+			this.composer.chipsBandRows();
+			untrack(() => this.#syncEditorMaxHeight());
 		});
 		try {
 			this.historyStorage = HistoryStorage.open();
@@ -3387,7 +3395,9 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	#syncEditorMaxHeight(): void {
-		const lines = computeEditorMaxHeight(this.shell.size().rows);
+		// The terminal's attachment band (the chips' card) takes rows above the editor; reserve them
+		// so a draft with attached images cannot push the composer past the screen's bottom.
+		const lines = computeEditorMaxHeight(this.shell.size().rows, this.composer.chipsBandRows());
 		// The terminal composer's two border rows come out of the budget; Tern's editor has none.
 		this.composer.setMaxLines(this.shell.native() ? lines : Math.max(1, lines - 2));
 	}
