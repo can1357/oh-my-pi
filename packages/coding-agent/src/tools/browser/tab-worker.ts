@@ -3287,48 +3287,52 @@ export class WorkerCore {
 			drag: (from, to) => act("tab.drag()", actionOpMs, sig => this.#drag(from, to, sig)),
 			waitFor: (selector, opts) => {
 				const w = waitMs(opts?.timeout);
-				return documentOp(
-					`tab.waitFor(${JSON.stringify(selector)})`,
-					w,
-					async sig => enrich(await this.#resolveActionHandle(selector, w, sig)),
-					{ selector, zeroMatchAfterMs: opts?.timeout === undefined ? ZERO_MATCH_FAIL_FAST_MS : undefined },
-				).catch(error => rethrowSelectorWaitError(selector, error));
+				return markHandled(
+					documentOp(
+						`tab.waitFor(${JSON.stringify(selector)})`,
+						w,
+						async sig => enrich(await this.#resolveActionHandle(selector, w, sig)),
+						{ selector, zeroMatchAfterMs: opts?.timeout === undefined ? ZERO_MATCH_FAIL_FAST_MS : undefined },
+					).catch(error => rethrowSelectorWaitError(selector, error)),
+				);
 			},
 			waitForSelector: async (selector, opts) => {
 				opts = selectorWaitOptions(opts);
 				const w = waitMs(opts?.timeout);
-				return documentOp(
-					`tab.waitForSelector(${JSON.stringify(selector)})`,
-					w,
-					async sig => {
-						const ref = parseAriaRefSelector(selector);
-						if (ref !== null) {
-							const handle = await waitForSelectorHandle(() => resolveAriaRefHandle(page, ref), opts, sig);
+				return markHandled(
+					documentOp(
+						`tab.waitForSelector(${JSON.stringify(selector)})`,
+						w,
+						async sig => {
+							const ref = parseAriaRefSelector(selector);
+							if (ref !== null) {
+								const handle = await waitForSelectorHandle(() => resolveAriaRefHandle(page, ref), opts, sig);
+								return handle ? enrich(handle) : null;
+							}
+							if (opts.state === "detached") {
+								const normalized = normalizeSelector(selector);
+								return await waitForDetached(() => page.$(normalized), sig);
+							}
+							const handle = (await untilAborted(sig, () =>
+								page.waitForSelector(normalizeSelector(selector), {
+									timeout: w,
+									visible: opts?.visible,
+									hidden: opts?.hidden,
+									signal: sig,
+								}),
+							)) as ElementHandle | null;
 							return handle ? enrich(handle) : null;
-						}
-						if (opts.state === "detached") {
-							const normalized = normalizeSelector(selector);
-							return await waitForDetached(() => page.$(normalized), sig);
-						}
-						const handle = (await untilAborted(sig, () =>
-							page.waitForSelector(normalizeSelector(selector), {
-								timeout: w,
-								visible: opts?.visible,
-								hidden: opts?.hidden,
-								signal: sig,
-							}),
-						)) as ElementHandle | null;
-						return handle ? enrich(handle) : null;
-					},
-					{
-						selector,
-						// `hidden: true` waits for zero matches — that is success, never a fast-fail.
-						zeroMatchAfterMs:
-							opts?.timeout === undefined && !opts?.hidden && opts?.state !== "detached"
-								? ZERO_MATCH_FAIL_FAST_MS
-								: undefined,
-					},
-				).catch(error => rethrowSelectorWaitError(selector, error));
+						},
+						{
+							selector,
+							// `hidden: true` waits for zero matches — that is success, never a fast-fail.
+							zeroMatchAfterMs:
+								opts?.timeout === undefined && !opts?.hidden && opts?.state !== "detached"
+									? ZERO_MATCH_FAIL_FAST_MS
+									: undefined,
+						},
+					).catch(error => rethrowSelectorWaitError(selector, error)),
+				);
 			},
 			waitForNavigation: opts => {
 				const w = waitMs(opts?.timeout);
