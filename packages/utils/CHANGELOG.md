@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.4.1] - 2026-12-01
+
 ### Fixed
 
 - Fixed HTTP retry hint parsing: `Retry-After` HTTP-date values and delimited numeric values in response bodies are now recognized, and `asctime` headers without a timezone are no longer read as local time ([#21184](https://github.com/can1357/oh-my-pi/pull/21184) by [@b0r1sOm4g0](https://github.com/b0r1sOm4g0)).

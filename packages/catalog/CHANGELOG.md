@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.4.1] - 2026-12-01
+
 ### Breaking Changes
 
 - Session headers are no longer inferred from the provider base URL. Morph (`api.morphllm.com`) now gets the generic `x-session-id` header with the conversation ID. Custom providers that point at `api.x.ai` send `x-grok-conv-id` only if they set `providerType: xai` or `compat.promptCacheSessionHeader`.

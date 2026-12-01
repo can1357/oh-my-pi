@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.4.1] - 2026-12-01
+
 ### Added
 
 - Thinking blocks in streamed replies now include a `duration` field giving the model's thinking time in milliseconds. Saved replies keep this value.

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.4.1] - 2026-12-01
+
 ### Added
 
 - Added `Mnemopi.embedQuery()`, which returns the query embedding that `recallEnhanced()` would compute. Pass it to `recallEnhanced()` as `queryEmbedding` to limit how long recall waits for embeddings ([#21173](https://github.com/can1357/oh-my-pi/issues/21173)).

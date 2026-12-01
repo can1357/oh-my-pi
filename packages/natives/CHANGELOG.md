@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.4.1] - 2026-12-01
+
 ### Breaking Changes
 
 - x64 platforms now ship one native addon built for x86-64-v2 CPUs, named `pi_natives.<platform>-x64.node` to match the arm64 addons. The separate AVX2 build and the `PI_NATIVE_VARIANT` environment variable have been removed. This halves the linux-x64 package size.
