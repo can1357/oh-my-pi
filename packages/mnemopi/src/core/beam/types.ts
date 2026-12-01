@@ -189,19 +189,18 @@ export interface RecallOptions {
 	useMmr?: boolean;
 	mmrLambda?: number;
 	/**
-	 * Maximum characters of `content` returned per {@link RecallResult}. When the
-	 * stored content exceeds this, the preview is clipped to the head of the row,
-	 * or to the stretch that matches more of the query, and each cut end is marked
-	 * with `…` so callers can see it was truncated. The
-	 * full row is always reachable via {@link BeamMemoryState.get}. `0` or a
+	 * Maximum characters per preview window, including outer ellipses but not
+	 * separators between windows. Long rows are clipped to the head or to
+	 * centered stretches that match more of the query.
+	 * The full row is always reachable via {@link BeamMemoryState.get}. `0` or a
 	 * negative value disables clipping. Defaults to
 	 * {@link RECALL_CONTENT_PREVIEW_CHARS} (500).
 	 */
 	contentPreviewChars?: number;
 	/**
 	 * Maximum number of non-overlapping query-matched preview windows combined
-	 * per long result (1..5, default 1), sharing the {@link contentPreviewChars}
-	 * budget.
+	 * per long result (1..5, default 1). Each has its own
+	 * {@link contentPreviewChars} budget.
 	 */
 	contentPreviewWindows?: number;
 	/**
@@ -277,9 +276,9 @@ export type RecallResult = RecallRowFields & {
 	id: string;
 	content: string;
 	/**
-	 * True when {@link content} is a clipped preview of the stored row. The
-	 * clip is capped at {@link RecallOptions.contentPreviewChars} (default 500)
-	 * and each cut end is marked with `…`. Fetch the full row via
+	 * True when {@link content} is a clipped preview of the stored row. Each
+	 * window is capped at {@link RecallOptions.contentPreviewChars} (default 500).
+	 * Fetch the full row via
 	 * `memory://<id>` (mnemopi backend) or the `Mnemopi.get(id)` API.
 	 */
 	truncated?: boolean;

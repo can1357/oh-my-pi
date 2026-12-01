@@ -115,6 +115,7 @@ export const RECALL_CONTENT_PREVIEW_CHARS = 500;
 interface RecallPreviewOptions {
 	query?: string;
 	maxWindows?: number;
+	minWindowCoverage?: number;
 	useSynonyms?: boolean;
 }
 
@@ -125,11 +126,10 @@ interface RecallPreview {
 }
 
 /**
- * Clip `content` to at most `limit` characters, marking each cut end with `…` so
- * agents can distinguish a preview from a full row. Returns the original string
- * (and `truncated: false`) when the limit is 0/negative or the content already
- * fits. Each `…` occupies one character of the cap, so a 500-char cap yields at
- * most 499 real characters plus the marker.
+ * Clip `content` to at most `limit` characters per window, including outer
+ * ellipses but excluding separators between disjoint windows. Returns the
+ * original string (and `truncated: false`) when clipping is disabled or the
+ * content fits within one window.
  *
  * The preview is the head of the row unless `query` is given and another
  * stretch of the row matches more of its words: then it is the window around
@@ -141,8 +141,9 @@ export function clipRecallContent(
 	queryOrOptions?: string | RecallPreviewOptions,
 ): RecallPreview {
 	const options = typeof queryOrOptions === "string" ? { query: queryOrOptions } : queryOrOptions;
-	const groups = options?.query ? expandedTokenGroups(options.query, options.useSynonyms) : [];
-	return clipToQueryGroups(content, limit, groups, options?.maxWindows);
+	const relaxedMatching = useRelaxedPreviewMatching(options?.maxWindows, options?.minWindowCoverage);
+	const groups = options?.query ? expandedTokenGroups(options.query, options.useSynonyms, relaxedMatching) : [];
+	return clipToQueryGroups(content, limit, groups, options?.maxWindows, relaxedMatching);
 }
 
 function clipToQueryGroups(
@@ -150,13 +151,14 @@ function clipToQueryGroups(
 	limit: number,
 	queryGroups: readonly (readonly string[])[],
 	maxWindows = 1,
+	relaxedMatching = false,
 ): RecallPreview {
 	const fullLength = content.length;
 	if (limit <= 0 || fullLength <= limit) {
 		return { content, truncated: false, fullLength };
 	}
 	const width = limit - 2;
-	const hits = width <= 0 || queryGroups.length === 0 ? [] : queryWordHits(content, queryGroups);
+	const hits = width <= 0 || queryGroups.length === 0 ? [] : queryWordHits(content, queryGroups, relaxedMatching);
 	const start = queryWindowStart(content, width, hits);
 	let preview: string;
 	if (start === 0) {
@@ -168,7 +170,7 @@ function clipToQueryGroups(
 		preview = `…${content.slice(codePointStart(content, start), codePointEnd(content, start + width))}…`;
 	}
 	if (maxWindows > 1 && hits.length > 1 && queryGroups.length > 1) {
-		preview = multiWindowPreview(content, limit, queryGroups, maxWindows, preview);
+		preview = multiWindowPreview(content, limit, queryGroups, maxWindows, hits, preview);
 	}
 	return { content: preview, truncated: true, fullLength };
 }
@@ -236,55 +238,47 @@ function multiWindowPreview(
 	limit: number,
 	queryGroups: readonly (readonly string[])[],
 	maxWindows: number,
+	hits: readonly QueryWordHit[],
 	single: string,
 ): string {
-	let best = single;
-	let bestCoverage = matchedQueryGroups(single, queryGroups);
-	if (bestCoverage === queryGroups.length) return best;
-	const hits = queryWordHits(content, queryGroups, true);
-	for (let count = Math.min(5, Math.floor(maxWindows), queryGroups.length); count >= 2; count--) {
-		// Every cut is accounted for within the same budget as the single-window preview.
-		const width = Math.floor((limit - 2 - (count - 1) * PREVIEW_SEPARATOR.length) / count);
-		if (width <= 0) continue;
-		const covered = new Set<number>();
-		const spans: Array<{ start: number; end: number }> = [];
-		for (let index = 0; index < count; index++) {
-			const remaining = hits.filter(hit => !covered.has(hit.group) && hit.end - hit.start <= width);
-			if (remaining.length === 0) break;
-			const start = queryWindowStart(content, width, remaining, 0);
-			const end = codePointEnd(content, start + width);
-			const from = codePointStart(content, start);
-			for (const hit of remaining) {
-				if (hit.start >= end) break;
-				if (hit.start >= from && hit.end <= end) covered.add(hit.group);
-			}
-			spans.push({ start: from, end });
-			if (covered.size === queryGroups.length) break;
+	const width = Math.floor(limit) - 2;
+	if (width <= 0 || maxWindows < 2) return single;
+	const singleCoverage = matchedQueryGroups(single, queryGroups);
+	if (singleCoverage === queryGroups.length) return single;
+	const count = Math.min(5, Math.floor(maxWindows), queryGroups.length);
+	const covered = new Set<number>();
+	const spans: Array<{ start: number; end: number }> = [];
+	for (let index = 0; index < count; index++) {
+		const remaining = hits.filter(hit => !covered.has(hit.group) && hit.end - hit.start <= width);
+		if (remaining.length === 0) break;
+		const start = queryWindowStart(content, width, remaining, 0);
+		const end = codePointEnd(content, start + width);
+		const from = codePointStart(content, start);
+		const previousCoverage = covered.size;
+		for (const hit of remaining) {
+			if (hit.start >= end) break;
+			if (hit.start >= from && hit.end <= end) covered.add(hit.group);
 		}
-		if (spans.length < 2) continue;
-		spans.sort((left, right) => left.start - right.start);
-		const parts: string[] = [];
-		let { start, end } = spans[0];
-		const prefix = start === 0 ? "" : "…";
-		for (let index = 1; index < spans.length; index++) {
-			const span = spans[index];
-			if (span.start <= end) {
-				end = Math.max(end, span.end);
-			} else {
-				parts.push(content.slice(start, end));
-				({ start, end } = span);
-			}
-		}
-		parts.push(content.slice(start, end));
-		const preview = `${prefix}${parts.join(PREVIEW_SEPARATOR)}${end === content.length ? "" : "…"}`;
-		const coverage = matchedQueryGroups(preview, queryGroups);
-		if (coverage > bestCoverage) {
-			best = preview;
-			bestCoverage = coverage;
-			if (coverage === queryGroups.length) break;
+		if (covered.size === previousCoverage) break;
+		spans.push({ start: from, end });
+	}
+	if (spans.length < 2) return single;
+	spans.sort((left, right) => left.start - right.start);
+	const parts: string[] = [];
+	let { start, end } = spans[0];
+	const prefix = start === 0 ? "" : "…";
+	for (let index = 1; index < spans.length; index++) {
+		const span = spans[index];
+		if (span.start <= end) {
+			end = Math.max(end, span.end);
+		} else {
+			parts.push(content.slice(start, end));
+			({ start, end } = span);
 		}
 	}
-	return best;
+	parts.push(content.slice(start, end));
+	const preview = `${prefix}${parts.join(PREVIEW_SEPARATOR)}${end === content.length ? "" : "…"}`;
+	return matchedQueryGroups(preview, queryGroups) > singleCoverage ? preview : single;
 }
 
 function matchedQueryGroups(content: string, queryGroups: readonly (readonly string[])[]): number {
@@ -292,34 +286,74 @@ function matchedQueryGroups(content: string, queryGroups: readonly (readonly str
 }
 
 const CONTENT_WORD_RE = /[\p{L}\p{N}_]+/gu;
+const MARKED_WORD_RE = /[\p{L}\p{N}_][\p{L}\p{N}_\p{M}]*/gu;
 
-/** Words of `content` that match a query group, as {@link lexicalGroupRelevance} matches them, in order. */
+function stripDiacritics(word: string): string {
+	return word.normalize("NFD").replace(/\p{M}+/gu, "");
+}
+
+/** Shared prefix of at least five code points and 70% of the shorter word. */
+function matchesPreviewPrefix(left: string, right: string): boolean {
+	let offset = 0;
+	let shared = 0;
+	for (const point of left) {
+		if (point.codePointAt(0) !== right.codePointAt(offset)) break;
+		offset += point.length;
+		shared++;
+	}
+	if (shared < 5) return false;
+	let leftEnd = offset;
+	let rightEnd = offset;
+	// At 70% coverage, the shorter word may have at most 3/7 as many unmatched points as shared points.
+	let remaining = Math.floor((shared * 3) / 7);
+	while (remaining > 0 && leftEnd < left.length && rightEnd < right.length) {
+		leftEnd += left.codePointAt(leftEnd)! > 0xffff ? 2 : 1;
+		rightEnd += right.codePointAt(rightEnd)! > 0xffff ? 2 : 1;
+		remaining--;
+	}
+	return leftEnd === left.length || rightEnd === right.length;
+}
+
+/** Word and CJK substring hits in source order, with optional diacritic and prefix matching. */
 function queryWordHits(
 	content: string,
 	queryGroups: readonly (readonly string[])[],
-	allGroups = false,
+	relaxedMatching: boolean,
 ): QueryWordHit[] {
+	const wordGroups = relaxedMatching
+		? queryGroups.map(group => group.filter(token => !hasCjk(token)).map(stripDiacritics))
+		: queryGroups;
 	const groupsOf = new Map<string, number | number[]>();
 	const matchGroups = (word: string): number | number[] => {
 		let groups = groupsOf.get(word);
 		if (groups === undefined) {
-			const forms = word.includes("_") ? [word, ...word.split("_")] : [word];
+			const folded = relaxedMatching ? stripDiacritics(word) : word;
+			const forms = folded.includes("_") ? [folded, ...folded.split("_")] : [folded];
 			const matches = (tokens: readonly string[]) =>
-				tokens.some(token => !hasCjk(token) && forms.some(form => form === token || matchesWordForm(token, form)));
-			if (allGroups) {
+				tokens.some(
+					token =>
+						(relaxedMatching || !hasCjk(token)) &&
+						forms.some(
+							form =>
+								form === token ||
+								matchesWordForm(token, form) ||
+								(relaxedMatching && matchesPreviewPrefix(token, form)),
+						),
+				);
+			if (relaxedMatching) {
 				groups = [];
-				for (let index = 0; index < queryGroups.length; index++) {
-					if (matches(queryGroups[index])) groups.push(index);
+				for (let index = 0; index < wordGroups.length; index++) {
+					if (matches(wordGroups[index])) groups.push(index);
 				}
 			} else {
-				groups = queryGroups.findIndex(matches);
+				groups = wordGroups.findIndex(matches);
 			}
 			groupsOf.set(word, groups);
 		}
 		return groups;
 	};
 	const hits: QueryWordHit[] = [];
-	for (const match of content.matchAll(CONTENT_WORD_RE)) {
+	for (const match of content.matchAll(relaxedMatching ? MARKED_WORD_RE : CONTENT_WORD_RE)) {
 		const groups = matchGroups(match[0].toLowerCase());
 		const start = match.index;
 		const end = start + match[0].length;
@@ -426,9 +460,9 @@ function clamp01(value: number): number {
 	return value;
 }
 
-function tokenize(text: string): string[] {
+function tokenize(text: string, includeMarks = false): string[] {
 	const lowered = text.toLowerCase();
-	const matches = lowered.match(/[\p{L}\p{N}_]+/gu) ?? [];
+	const matches = lowered.match(includeMarks ? MARKED_WORD_RE : CONTENT_WORD_RE) ?? [];
 	const tokens: string[] = [];
 	for (const token of matches) {
 		if (token.length === 0 || STOP_WORDS.has(token)) continue;
@@ -462,12 +496,12 @@ function expandedTokens(query: string, useSynonyms = true): string[] {
 	return [...seen];
 }
 
-function expandedTokenGroups(query: string, useSynonyms = true): string[][] {
+function expandedTokenGroups(query: string, useSynonyms = true, includeMarks = false): string[][] {
 	const groups: string[][] = [];
-	for (const token of tokenize(query)) {
+	for (const token of tokenize(query, includeMarks)) {
 		const seen = new Set<string>();
 		for (const variant of recallSynonyms(token, useSynonyms)) {
-			for (const part of tokenize(variant)) seen.add(part);
+			for (const part of tokenize(variant, includeMarks)) seen.add(part);
 		}
 		if (seen.size > 0) groups.push([...seen]);
 	}
@@ -915,6 +949,7 @@ function scoreCandidate(
 	weights: readonly [number, number, number],
 	trust: TrustWeights,
 	options: RecallOptionsInternal,
+	previewGroups?: readonly (readonly string[])[],
 ): RecallResult | null {
 	const content = asString(candidate.row.content);
 	const searchableContent = asString(candidate.row.embed_text) || content;
@@ -967,8 +1002,9 @@ function scoreCandidate(
 	const preview = clipToQueryGroups(
 		content,
 		options.contentPreviewChars ?? RECALL_CONTENT_PREVIEW_CHARS,
-		queryGroups,
+		previewGroups ?? queryGroups,
 		options.contentPreviewWindows,
+		previewGroups !== undefined,
 	);
 	const result: RecallResult = {
 		...candidate.row,
@@ -1195,11 +1231,14 @@ async function recallRanked(
 		const useSynonyms = options.useSynonyms !== false;
 		const tokens = expandedTokens(query, useSynonyms);
 		const tokenGroups = expandedTokenGroups(query, useSynonyms);
+		const previewGroups = useRelaxedPreviewMatching(options.contentPreviewWindows, options.minWindowCoverage)
+			? expandedTokenGroups(query, useSynonyms, true)
+			: undefined;
 		const candidates = collectMemoryCandidates(beam, query, topK, temporalOptions);
 		const trust = resolveTrustWeights();
 		const scored: RecallResult[] = [];
 		for (const candidate of candidates) {
-			const result = scoreCandidate(candidate, tokens, tokenGroups, weights, trust, temporalOptions);
+			const result = scoreCandidate(candidate, tokens, tokenGroups, weights, trust, temporalOptions, previewGroups);
 			if (result !== null) scored.push(result);
 		}
 		scored.sort((left, right) => (right.score ?? 0) - (left.score ?? 0));
@@ -1211,15 +1250,18 @@ async function recallRanked(
 		} else {
 			finalResults = finalResults.slice(0, topK);
 		}
-		if (!deferCoverage) finalResults = filterByWindowCoverage(finalResults, tokenGroups, options);
+		if (!deferCoverage) finalResults = filterByWindowCoverage(finalResults, previewGroups ?? tokenGroups, options);
 		if (temporalOptions.updateRecallCounts !== false) updateRecallCounts(beam, finalResults, temporalOptions);
 		return finalResults;
 	});
 }
 
-function minPreviewCoverage(options: RecallOptions): number {
-	const minimum = options.minWindowCoverage ?? 0;
+function minPreviewCoverage(minimum = 0): number {
 	return Number.isFinite(minimum) && minimum > 0 ? Math.min(1, minimum) : 0;
+}
+
+function useRelaxedPreviewMatching(maxWindows = 1, minimum?: number): boolean {
+	return maxWindows > 1 || minPreviewCoverage(minimum) > 0;
 }
 
 function filterByWindowCoverage(
@@ -1227,7 +1269,7 @@ function filterByWindowCoverage(
 	queryGroups: readonly (readonly string[])[],
 	options: RecallOptions,
 ): RecallResult[] {
-	const minimum = minPreviewCoverage(options);
+	const minimum = minPreviewCoverage(options.minWindowCoverage);
 	if (queryGroups.length === 0 || !(minimum > 0 || (options.contentPreviewWindows ?? 1) > 1)) return results;
 	return results.filter(result => {
 		const coverage = matchedQueryGroups(result.content, queryGroups) / queryGroups.length;
@@ -1378,8 +1420,8 @@ async function linearRecallEnhanced(
 		true,
 	);
 	return withLoopPhase("mnemopi.recall", () => {
-		const previewEnabled = (options.contentPreviewWindows ?? 1) > 1 || minPreviewCoverage(options) > 0;
-		const queryGroups = previewEnabled ? expandedTokenGroups(query, useSynonyms) : [];
+		const previewEnabled = useRelaxedPreviewMatching(options.contentPreviewWindows, options.minWindowCoverage);
+		const queryGroups = previewEnabled ? expandedTokenGroups(query, useSynonyms, true) : [];
 		if (options.includeFacts === true) {
 			const facts = factRecall(beam, query, factRecallLimit(topK));
 			if (previewEnabled) {
@@ -1405,6 +1447,7 @@ function applyRecallPreview(
 		options.contentPreviewChars ?? RECALL_CONTENT_PREVIEW_CHARS,
 		queryGroups,
 		options.contentPreviewWindows,
+		useRelaxedPreviewMatching(options.contentPreviewWindows, options.minWindowCoverage),
 	);
 	result.content = preview.content;
 	result.truncated = preview.truncated;
@@ -1435,7 +1478,11 @@ async function polyphonicRecallEnhanced(
 		// `recallEnhanced` promises `topK` rows, not a token budget.
 		contextBudget: Number.POSITIVE_INFINITY,
 	});
-	const queryGroups = expandedTokenGroups(query, options.useSynonyms !== false);
+	const queryGroups = expandedTokenGroups(
+		query,
+		options.useSynonyms !== false,
+		useRelaxedPreviewMatching(options.contentPreviewWindows, options.minWindowCoverage),
+	);
 	const results: RecallResult[] = [];
 	for (const result of fused) {
 		if (results.length >= topK) break;
@@ -1520,7 +1567,7 @@ function enhancedRecallCacheScope(
 		topK,
 	};
 	// Query-dependent excerpts and gates cannot reuse rankings for a merely similar query.
-	if ((options.contentPreviewWindows ?? 1) > 1 || minPreviewCoverage(options) > 0) scope.previewQuery = query;
+	if (useRelaxedPreviewMatching(options.contentPreviewWindows, options.minWindowCoverage)) scope.previewQuery = query;
 	const record = options as Record<string, unknown>;
 	for (const key of Object.keys(record).sort()) {
 		const value = record[key];

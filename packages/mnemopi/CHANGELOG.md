@@ -5,7 +5,7 @@
 ### Added
 
 - `Mnemopi.embedQuery()` returns the query embedding that `recallEnhanced()` would compute. Pass it as `queryEmbedding` to bound how long recall waits for embeddings ([#21173](https://github.com/can1357/oh-my-pi/issues/21173))
-- Recall can show several matching passages within the same preview limit and, when configured, omit memories whose preview matches too little of the query.
+- Recall can show several matching passages with a separate character budget per passage, and optionally omit memories whose preview matches too little of the query. Both options let previews match accented and related word forms.
 
 ### Fixed
 

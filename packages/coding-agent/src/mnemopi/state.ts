@@ -850,7 +850,11 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 			const content = hit.store === "fact" ? factRecallContent(hit.row.metadata) : hit.row.content;
 			const previews = queries.map(q =>
 				recalledText(
-					clipRecallContent(content, undefined, { query: q, maxWindows: this.config.previewWindows }).content,
+					clipRecallContent(content, undefined, {
+						query: q,
+						maxWindows: this.config.previewWindows,
+						minWindowCoverage: this.config.minWindowCoverage,
+					}).content,
 				),
 			);
 			// A cut memory changed only if the part the model saw did.

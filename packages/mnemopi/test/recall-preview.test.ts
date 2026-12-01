@@ -56,7 +56,7 @@ afterEach(() => {
 });
 
 describe("recall preview windows", () => {
-	it("joins centered passages in source order within the original character budget", () => {
+	it("joins centered passages in source order with a separate character budget per window", () => {
 		const padding = "Unrelated background notes. ".repeat(32);
 		const first = "Orchard pruning needs clean shears.";
 		const second = "Orchard irrigation uses drip.";
@@ -67,14 +67,16 @@ describe("recall preview windows", () => {
 		expect(opening).toContain(first);
 		expect(closing).toContain(second);
 		expect(extra).toBeUndefined();
-		expect(preview.content.length).toBeLessThanOrEqual(180);
+		expect(opening.length).toBeGreaterThan(150);
+		expect(closing.length).toBeGreaterThan(150);
+		expect(opening.length + closing.length).toBeLessThanOrEqual(2 * 180);
 	});
 
 	it("merges overlapping windows instead of repeating their shared text", () => {
 		const dots = (length: number) => "·".repeat(length);
 		const nearby = `amber${dots(35)}birch${dots(13)}cedar`;
 		const content = `${dots(80)}${nearby}${dots(305)}maple${dots(80)}`;
-		const preview = clipRecallContent(content, 180, { query: "amber birch cedar maple", maxWindows: 3 });
+		const preview = clipRecallContent(content, 60, { query: "amber birch cedar maple", maxWindows: 3 });
 		const [opening, closing, extra] = preview.content.split("\n[…]\n");
 		expect(opening).toContain(nearby);
 		expect(closing).toContain("maple");
@@ -125,6 +127,26 @@ describe("recall preview coverage gate", () => {
 		}
 		const results = await recall(beam, "alpha omega", 3, { ...options, minWindowCoverage: 2 });
 		expect(results.map(row => row.id)).toEqual(["full"]);
+	});
+
+	it("uses folded word prefixes for both window selection and the opt-in gate", async () => {
+		const beam = makeBeam();
+		const padding = "General notes. ".repeat(30);
+		const passage = "Lodging re\u0301servationnelle records.";
+		const content = `Lodging overview. ${padding}${passage}${padding}`;
+		insertWorking(beam, "match", content);
+		insertWorking(beam, "too-short", "Lodging reserchasing records.");
+		const query = "lodging reservations";
+		expect(clipRecallContent(content, 100, query).content).toContain("Lodging overview.");
+		const results = await recall(beam, query, 3, {
+			queryEmbedding: null,
+			contentPreviewChars: 100,
+			minWindowCoverage: 1,
+			useSynonyms: false,
+		});
+		expect(results.map(row => row.id)).toEqual(["match"]);
+		expect(results[0]?.content).toContain(passage);
+		expect(results[0]?.window_lex_cov).toBe(1);
 	});
 
 	it.each(["", "?!"])("does not gate a query without words (%j)", async query => {
