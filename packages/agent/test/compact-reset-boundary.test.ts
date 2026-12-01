@@ -30,6 +30,17 @@ function prepare(entries: SessionEntry[]) {
 	};
 }
 
+/** A native Anthropic compaction that kept no entry and summarized the history through `snapshotId`. */
+const nativeCompaction = (summary: string, snapshotId: string): SessionEntry => ({
+	...base(),
+	type: "compaction",
+	summary,
+	firstKeptEntryId: "",
+	providerReplayThroughEntryId: snapshotId,
+	tokensBefore: 0,
+	preserveData: { anthropicCompaction: { provider: "anthropic", content: summary, signature: "sig" } },
+});
+
 describe("prepareCompaction reset boundary", () => {
 	test("does not resurrect pre-clear turns into the summary", () => {
 		const prep = prepare([
@@ -103,5 +114,26 @@ describe("prepareCompaction reset boundary", () => {
 		expect(covered).toContain("PRE kept answer");
 		// The previous summary already covers what came before the kept tail.
 		expect(covered).not.toContain("PRE request");
+	});
+
+	// The prompt sends every turn after the snapshot of a compaction that kept nothing, those before
+	// the reset included, so the next compaction must cover them.
+	test("a compaction that kept nothing and ran across the reset still covers the turns after its snapshot", () => {
+		const snapshot = user("PRE snapshot request");
+		const prep = prepare([
+			snapshot,
+			assistant("PRE answer after the snapshot"),
+			resetBoundary(),
+			user("LIVE request"),
+			assistant("LIVE answer"),
+			nativeCompaction("NATIVE SUMMARY", snapshot.id),
+			...turn("TAIL one"),
+			...turn("TAIL two"),
+		]);
+		expect(prep.previousSummary).toBe("NATIVE SUMMARY");
+		const covered = prep.summarized + prep.kept;
+		expect(covered).toContain("LIVE request");
+		expect(covered).toContain("LIVE answer");
+		expect(covered).toContain("PRE answer after the snapshot");
 	});
 });

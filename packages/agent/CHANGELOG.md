@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `PrefixToolCallCache`, which prune and shake take as `prefixToolCalls` to reuse the tool calls found before a compaction from one pass to the next, and `compactionKeptStart()`, which finds where a compaction's kept context starts ([#20714](https://github.com/can1357/oh-my-pi/pull/20714) by [@sjawhar](https://github.com/sjawhar))
+
+### Fixed
+
+- After a compaction that kept no entry, prune and shake no longer walk the history it summarized away on every pass, or rewrite tool results in it ([#20714](https://github.com/can1357/oh-my-pi/pull/20714) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.0] - 2026-11-30
 
 ### Changed

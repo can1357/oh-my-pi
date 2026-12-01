@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Prune and shake take less time between turns in long compacted sessions, and no longer rewrite tool results from before `/clear` that the model is no longer sent ([#20714](https://github.com/can1357/oh-my-pi/pull/20714) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.0] - 2026-11-30
 
 ### Breaking Changes

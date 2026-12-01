@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { type AgentMessage, Tokenizer } from "@oh-my-pi/pi-agent-core";
-import type { ShakeConfig } from "@oh-my-pi/pi-agent-core/compaction";
+import type { CompactionEntry, ShakeConfig } from "@oh-my-pi/pi-agent-core/compaction";
 import {
 	AGGRESSIVE_SHAKE_CONFIG,
 	applyShakeRegion,
@@ -104,6 +104,35 @@ describe("collectShakeRegions eligibility", () => {
 		["an empty branch", [], AGGRESSIVE_SHAKE_CONFIG, []],
 	] as [string, AgentMessage[], ShakeConfig, number[]][])("%s", (_case, messages, config, expected) => {
 		expect(collect(messages, config).indices).toEqual(expected);
+	});
+});
+
+describe("collectShakeRegions — compaction boundary", () => {
+	test("a compaction that kept no entry starts the walk and the protect window at that compaction", () => {
+		const summarized = messageEntry(toolResult("bash", wordy));
+		const compaction: CompactionEntry = {
+			type: "compaction",
+			id: "compaction",
+			parentId: null,
+			timestamp: new Date().toISOString(),
+			summary: "summary of the turns before",
+			firstKeptEntryId: "",
+			tokensBefore: 10_000,
+		};
+		const older = messageEntry(toolResult("bash", wordy));
+		const middle = messageEntry(toolResult("bash", wordy));
+		const recent = messageEntry(toolResult("bash", wordy));
+
+		// The window covers the most recent ~1.5 sent entries: middle & recent protected, older eligible,
+		// and the result the compaction summarized away is not sent, so it is not shaken.
+		const regions = collectShakeRegions(
+			[summarized, compaction, older, middle, recent],
+			tokenizer,
+			cfg({ keepBoundaryId: "", protectTokens: Math.floor(perWordyEntry * 1.5) }),
+		);
+
+		expect(regions).toHaveLength(1);
+		expect(regions[0].entry).toBe(older);
 	});
 });
 
