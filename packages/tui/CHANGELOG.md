@@ -11,6 +11,9 @@
 - Fixed key hints ignoring a theme's `symbols.overrides` for `key.*` keys, so custom glyphs such as the Esc symbol now appear in the interrupt hint ([#20926](https://github.com/can1357/oh-my-pi/issues/20926), [#21128](https://github.com/can1357/oh-my-pi/pull/21128) by [@JamieJ5926](https://github.com/JamieJ5926)).
 - Fixed edit diffs losing each line's original spacing when highlighting changed words. Long replacements with many differing words now skip word-level highlighting so rendering stays responsive ([#21201](https://github.com/can1357/oh-my-pi/pull/21201) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
 - Fixed oversized bracketed pastes sending their remaining content as keystrokes after hitting the size limit. The excess content is now discarded up to the end of the paste ([#21124](https://github.com/can1357/oh-my-pi/pull/21124) by [@JamieJ5926](https://github.com/JamieJ5926)).
+### Fixed
+
+- Custom themes without the `btwMode` color load again; it now falls back to `accent` ([#21185](https://github.com/can1357/oh-my-pi/pull/21185) by [@ahashim](https://github.com/ahashim)).
 
 ## [19.4.0] - 2026-11-30
 

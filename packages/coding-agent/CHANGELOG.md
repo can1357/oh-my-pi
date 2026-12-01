@@ -158,6 +158,10 @@
 - Fixed startup failures when several omp processes start up on the same database ([#17968](https://github.com/can1357/oh-my-pi/pull/17968) by [@sjawhar](https://github.com/sjawhar))
 - The TUI no longer freezes on unresponsive filesystems or while streaming large edits under TTSR
 - Tall SVG figures fit on short SIXEL/iTerm2 terminals ([#20977](https://github.com/can1357/oh-my-pi/issues/20977))
+- Chrome panel sessions now act in the tab you sent the prompt from instead of opening a background tab, unless you ask for a new one
+- Auto-QA reports no longer carry a configured secret that the model quoted by its placeholder
+- A long advisor review no longer grows past the advisor model's context window: earlier reviews are summarized mid-review, and the review stops at the window when they cannot be
+- When your configured theme cannot load, omp now shows a warning with the reason instead of silently switching to the built-in `dark` theme ([#21185](https://github.com/can1357/oh-my-pi/pull/21185) by [@ahashim](https://github.com/ahashim))
 
 ## [19.4.0] - 2026-11-30
 

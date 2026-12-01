@@ -59,6 +59,12 @@ export interface ThemeResult {
 	readonly error?: string;
 }
 
+/** A configured theme that failed to load, with the error, while the `dark` fallback stands in for it. */
+export interface ThemeLoadError {
+	readonly name: string;
+	readonly error: string;
+}
+
 /** Built-in theme a failed explicit switch falls back to. */
 const FALLBACK_THEME = "dark";
 /** Delay after the last change to a watched theme file before reloading it. */
@@ -86,6 +92,7 @@ export class ThemeController {
 	#stopPoll: (() => void) | undefined;
 	#reloadTimer: NodeJS.Timeout | undefined;
 	#watching = false;
+	#loadError: ThemeLoadError | undefined;
 	readonly #publish: (theme: ResolvedTheme, cause: ThemeChangeCause) => void;
 
 	constructor(
@@ -103,6 +110,11 @@ export class ThemeController {
 	/** Name of the theme the controller last chose (the fallback's name after a failed switch). */
 	get name(): string {
 		return this.#name;
+	}
+
+	/** Theme that failed to load and is currently replaced by the `dark` fallback; cleared by the next successful load. */
+	get loadError(): ThemeLoadError | undefined {
+		return this.#loadError;
 	}
 
 	get auto(): boolean {
@@ -138,8 +150,11 @@ export class ThemeController {
 		try {
 			this.#apply(name, loadThemeSync(name, this.options), "switch");
 		} catch (error) {
-			logger.debug("Theme loading failed, falling back to dark theme", { name, error: errorMessage(error) });
-			this.#apply(FALLBACK_THEME, loadThemeSync(FALLBACK_THEME, this.options), "switch");
+			logger.warn("Theme loading failed, falling back to dark theme", { name, error: errorMessage(error) });
+			this.#apply(FALLBACK_THEME, loadThemeSync(FALLBACK_THEME, this.options), "switch", {
+				name,
+				error: errorMessage(error),
+			});
 		}
 	}
 
@@ -250,16 +265,19 @@ export class ThemeController {
 			const theme = await loadTheme(name, this.options);
 			if (request === this.#request) this.#apply(name, theme, cause);
 		} catch (error) {
-			logger.debug("Theme reload failed", { name, error: errorMessage(error) });
+			logger.warn("Theme reload failed", { name, error: errorMessage(error) });
 			if (request !== this.#request || !this.#auto) return;
 			const fallback = await loadTheme(FALLBACK_THEME, this.options);
-			if (request === this.#request) this.#apply(FALLBACK_THEME, fallback, cause);
+			if (request === this.#request)
+				this.#apply(FALLBACK_THEME, fallback, cause, { name, error: errorMessage(error) });
 		}
 	}
 
-	#apply(name: string, theme: ResolvedTheme, cause: ThemeChangeCause): void {
+	/** Publish `theme`; `loadError` names the theme it stands in for, so change listeners can report it. */
+	#apply(name: string, theme: ResolvedTheme, cause: ThemeChangeCause, loadError?: ThemeLoadError): void {
 		const renamed = name !== this.#name;
 		this.#name = name;
+		this.#loadError = loadError;
 		this.#publish(theme, cause);
 		if (renamed && this.#watching) this.#rewatch();
 	}
