@@ -137,6 +137,33 @@ fn compgen_filters_across_slashes_and_leading_dots() {
 	assert_eq!(out, "d/ac\n.x\ny\nst=1\nac\nac\nac\n");
 }
 
+/// A non-empty `GLOBIGNORE` turns on `dotglob` for `-G` as for pathname
+/// expansion, but does not filter `-G`'s matches. Goldens: bash 5.2.21, `-G`'s
+/// list in name order (bash lists it in directory order). bash 5.2.21 applies
+/// `dotglob` to `-G` only after a pathname expansion has run in the shell, as
+/// `echo d/*` does here.
+#[test]
+fn compgen_glob_takes_dotglob_from_globignore() {
+	let fs = MemFs::new();
+	for file in ["/d/.dot", "/d/a", "/d/b.x"] {
+		fs.add_file(file, b"", 0o644);
+	}
+	let out = run_script(
+		FakeHost::new().with_fs(fs),
+		b"cd /; GLOBIGNORE=d/b.x; echo d/*; compgen -G 'd/*'; echo -; unset GLOBIGNORE; echo d/*; \
+		  compgen -G 'd/*'",
+		&[],
+		Fault::None,
+	);
+	assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+	assert_eq!(
+		String::from_utf8_lossy(&out.stdout)
+			.lines()
+			.collect::<Vec<_>>(),
+		["d/.dot d/a", "d/.dot", "d/a", "d/b.x", "-", "d/a d/b.x", "d/a", "d/b.x"]
+	);
+}
+
 /// Listing (`-n`, `-r`, relative and out-of-range numbers) and re-running
 /// (`-s` with every `pat=rep` applied, echoed to stderr first).
 #[test]

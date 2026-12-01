@@ -21,7 +21,7 @@ use crate::bash::{
 		Cx, Kernel,
 		exec::mode_of,
 		expand::DEFAULT_IFS,
-		glob::{GlobOpts, GlobSort},
+		glob::{self, GlobOpts},
 		locale,
 		probe::{self, absolute},
 		proc::{AssignValue, Probe, ProbeResult, Vproc},
@@ -694,15 +694,10 @@ pub fn compgen(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 	}
 	words.retain(|w| w.starts_with(&prefix));
 	if let Some(pattern) = o.arg(b'G') {
-		let opts = GlobOpts {
-			dotglob:  ctx.option(OptId::Dotglob)?,
-			nocase:   ctx.option(OptId::Nocaseglob)?,
-			extglob:  ctx.option(OptId::Extglob)?,
-			globstar: ctx.option(OptId::Globstar)?,
-			skipdots: ctx.option(OptId::Globskipdots)?,
-			utf8:     locale::is_utf8(ctx.k, ctx.cx.store, ctx.vp),
-			sort:     GlobSort::parse(ctx.scalar(b"GLOBSORT")?.as_ref().map(|v| v.as_slice())),
-		};
+		// As in bash, `GLOBIGNORE` turns on `dotglob` here but does not
+		// filter the matches (`gen_globpat_matches`).
+		let globignore = ctx.scalar(b"GLOBIGNORE")?.unwrap_or_default();
+		let opts = glob::shell_opts(ctx.k, ctx.cx.store, ctx.vp, &globignore)?;
 		if let ProbeResult::Paths(paths) =
 			ctx.probe(Probe::Glob { pattern: pattern.clone(), opts })?
 		{
