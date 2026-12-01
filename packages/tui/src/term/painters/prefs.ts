@@ -584,7 +584,7 @@ function multiEditor(
 	const back = `${caps(theme, "select.cancel")} to go back`;
 	const hint = ordered
 		? `  Click to toggle · drag selected items to reorder · ${keyCapsFor(theme, ["left", "right"])} move · 1-9 place · ${back}`
-		: `  Click/${caps(theme, "select.confirm")}/${keyCapsFor(theme, ["space"])} to toggle · ${back}`;
+		: `  ${["Click", caps(theme, "select.confirm"), keyCapsFor(theme, ["space"])].filter(part => part !== "").join("/")} to toggle · ${back}`;
 	const field = formField(theme, width, { label: row.label, description: row.hint, control: list.rows, hint });
 	return {
 		rows: field.rows,
@@ -634,10 +634,20 @@ function footerHint(
 	const close = `${cancel} to close`;
 	if (isSearching(props)) return `${confirm} to change · ${tab} to jump tabs · ${cancel} to exit search`;
 	if (term?.body) return `${tab} to switch tabs · ${close}`;
-	if (term?.sectionFocus)
-		return `${caps(theme, "select.up")}/${caps(theme, "select.down")} to jump sections · ${tab}/${confirm} to settings · ${switchTabs} · ${close}`;
+	if (term?.sectionFocus) {
+		const jump = [caps(theme, "select.up"), caps(theme, "select.down")].filter(part => part !== "").join("/");
+		const settings = [tab, confirm].filter(part => part !== "").join("/");
+		const phrases = [
+			jump === "" ? "" : `${jump} to jump sections`,
+			settings === "" ? "" : `${settings} to settings`,
+			switchTabs,
+			close,
+		];
+		return phrases.filter(part => part !== "").join(" · ");
+	}
 	const nav = runs.length >= 2 ? `${tab} to jump sections · ${switchTabs}` : `${tab} to switch tabs`;
-	return `${confirm}/${keyCapsFor(theme, ["space"])} to change · ${nav} · Type to search · ${close}`;
+	const changeKeys = [confirm, keyCapsFor(theme, ["space"])].filter(part => part !== "").join("/");
+	return `${changeKeys} to change · ${nav} · Type to search · ${close}`;
 }
 
 // ─── Page strip ─────────────────────────────────────────────────────────────
