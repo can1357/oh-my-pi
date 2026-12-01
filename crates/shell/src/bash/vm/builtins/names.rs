@@ -21,6 +21,7 @@ use crate::bash::{
 		Cx, Kernel,
 		exec::mode_of,
 		expand::DEFAULT_IFS,
+		glob::{self, GlobOpts},
 		locale,
 		probe::{self, absolute},
 		proc::{AssignValue, Probe, ProbeResult, Vproc},
@@ -586,13 +587,15 @@ pub fn command_v(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 /// (or into the array `varname`); status 1 when there are none.
 ///
 /// Programmable completion is interactive; scripts use `compgen` for word
-/// lists. Generated: the actions answerable from shell state (alias,
-/// builtin, function, keyword, variable, shopt, setopt), then `-W`'s words
-/// (split on `IFS`, without bash's expansions of the list), filtered by
-/// `-X` (a leading `!` keeps the matches instead) and wrapped in `-P`/`-S`.
-/// Actions that read the system (files, commands, users, jobs, …), `-G`,
-/// `-F` and `-C` generate nothing, so those completions come back empty
-/// instead of failing.
+/// lists. Generated, in bash's order: the actions answerable from shell
+/// state (alias, builtin, function, keyword, variable, shopt, setopt) and
+/// from the file system (file, directory), then `-G`'s matches (not
+/// filtered by `word`, as bash's are not), then `-W`'s words (split on
+/// `IFS`, without bash's expansions of the list), filtered by `-X` (a
+/// leading `!` keeps the matches instead) and wrapped in `-P`/`-S`. The
+/// other actions that read the system (commands, users, jobs, …), `-F` and
+/// `-C` generate nothing, so those completions come back empty instead of
+/// failing.
 pub fn compgen(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 	let o = match opts(ctx, args, b"abcdefgjksuv", b"oAGWFCXPSV", false) {
 		Ok(o) => o,
@@ -624,6 +627,20 @@ pub fn compgen(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 			actions.push(name.into());
 		}
 	}
+	// bash keeps the actions as flags: each generates once, the ones answered
+	// from shell state first, then files, then directories.
+	let mut unique: Vec<BString> = Vec::with_capacity(actions.len());
+	for action in actions {
+		if !unique.contains(&action) {
+			unique.push(action);
+		}
+	}
+	unique.sort_by_key(|action| match action.as_slice() {
+		b"file" => 1,
+		b"directory" => 2,
+		_ => 0,
+	});
+	let actions = unique;
 	for c in *b"FC" {
 		if o.has(c) {
 			let msg = format!("warning: -{} option may not work as you expect", char::from(c));
@@ -669,8 +686,22 @@ pub fn compgen(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 					}
 				}
 			},
+			b"file" => words.extend(file_completions(ctx, &prefix, false)?),
+			b"directory" => words.extend(file_completions(ctx, &prefix, true)?),
 			// Read from the system: nothing here.
 			_ => {},
+		}
+	}
+	words.retain(|w| w.starts_with(&prefix));
+	if let Some(pattern) = o.arg(b'G') {
+		// As in bash, `GLOBIGNORE` turns on `dotglob` here but does not
+		// filter the matches (`gen_globpat_matches`).
+		let globignore = ctx.scalar(b"GLOBIGNORE")?.unwrap_or_default();
+		let opts = glob::shell_opts(ctx.k, ctx.cx.store, ctx.vp, &globignore)?;
+		if let ProbeResult::Paths(paths) =
+			ctx.probe(Probe::Glob { pattern: pattern.clone(), opts })?
+		{
+			words.extend(paths);
 		}
 	}
 	if let Some(list) = o.arg(b'W') {
@@ -680,22 +711,26 @@ pub fn compgen(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		words.extend(
 			list
 				.split(|c| ifs.contains(c))
-				.filter(|w| !w.is_empty())
+				.filter(|w| !w.is_empty() && w.starts_with(&prefix))
 				.map(BString::from),
 		);
 	}
-	words.retain(|w| w.starts_with(&prefix));
 	if let Some(filter) = o.arg(b'X') {
 		let (keep_matches, pattern) = match filter.strip_prefix(b"!") {
 			Some(p) => (true, p),
 			None => (false, filter.as_slice()),
 		};
 		let utf8 = locale::is_utf8(ctx.k, ctx.cx.store, ctx.vp);
+		// bash's `filter_stringlist`: `strmatch` with `FNMATCH_EXTFLAG` and,
+		// under `nocasematch`, `FNMATCH_IGNCASE`; no pathname rules, so `*`
+		// matches `/` and a leading `.`.
+		let extglob = ctx.option(OptId::Extglob)?;
+		let nocase = ctx.option(OptId::Nocasematch)?;
 		let pattern = ctx
 			.k
 			.engine
 			.patterns()
-			.get(pattern, PatOpts::strmatch(utf8));
+			.get(pattern, PatOpts::shell(extglob, nocase, utf8));
 		words.retain(|w| pattern.matches(w) == keep_matches);
 	}
 	let (before, after) =
@@ -725,6 +760,40 @@ pub fn compgen(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 	}
 	ctx.out(&out);
 	done(status)
+}
+
+/// readline's file name completion of `word`, as `compgen -f` lists it
+/// (`dirs`: `compgen -d`, directories only): the entries of `word`'s
+/// directory whose names start with its last component, hidden ones
+/// included, and `.` and `..` only when that component is not empty.
+fn file_completions(ctx: &mut Ctx<'_, '_>, word: &[u8], dirs: bool) -> Result<Vec<BString>, Need> {
+	let mut pattern = Vec::with_capacity(word.len() + 2);
+	for (i, part) in word.split(|&c| c == b'/').enumerate() {
+		if i > 0 {
+			pattern.push(b'/');
+		}
+		quote::glob_escape(part, &mut pattern);
+	}
+	pattern.push(b'*');
+	if dirs {
+		pattern.push(b'/');
+	}
+	let opts = GlobOpts {
+		dotglob: true,
+		skipdots: word.last().is_none_or(|&c| c == b'/'),
+		utf8: locale::is_utf8(ctx.k, ctx.cx.store, ctx.vp),
+		..GlobOpts::default()
+	};
+	let ProbeResult::Paths(mut paths) = ctx.probe(Probe::Glob { pattern: pattern.into(), opts })?
+	else {
+		return Ok(Vec::new());
+	};
+	if dirs {
+		for path in &mut paths {
+			path.pop();
+		}
+	}
+	Ok(paths)
 }
 
 /// `complete [-abcdefgjksuv] [-pr] [-DEI] [-o option] [-A action] [-G
