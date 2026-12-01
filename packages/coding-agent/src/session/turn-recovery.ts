@@ -87,7 +87,7 @@ import {
 	failedTurnFallbackCause,
 	type RetryFallbackCause,
 } from "./retry-fallback-reason";
-import { refusedDemotedReasoning } from "./provider-refusal";
+import { demotedReasoningRefusals } from "./provider-refusal";
 import { getLatestCompactionEntry } from "./session-context";
 import { type CustomMessageEntry, EPHEMERAL_MODEL_CHANGE_ROLE, type SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
@@ -495,6 +495,13 @@ export class TurnRecovery {
 	 */
 	#demotedReasoningOmittedFor: string | undefined;
 	/**
+	 * `provider/id` of models that refused other models' reasoning in that
+	 * session. Models the catalog marks as running the classifier are covered by
+	 * policy; this covers the rest, such as Claude behind a gateway id the
+	 * taxonomy does not recognize.
+	 */
+	#demotedReasoningRefusedModels = new Set<string>();
+	/**
 	 * Session whose branch was last checked for such a refusal, so a resumed
 	 * session restores {@link #demotedReasoningOmittedFor} once instead of
 	 * resending the reasoning and paying for the same refusal again.
@@ -649,17 +656,28 @@ export class TurnRecovery {
 	 * Whether a request to `model` leaves other models' reasoning out of its
 	 * input: this session turned it off after a refusal (in this process, or
 	 * recorded on the branch it resumed), and `model`'s classifier refuses
-	 * reasoning replayed as text.
+	 * reasoning replayed as text, per the catalog or because it refused it.
 	 */
 	omitsDemotedReasoning(model: Model): boolean {
-		if (resolveCatalogPolicy(model).classifierCotExtraction !== true) return false;
 		const sessionManager = this.#host.sessionManager;
 		const sessionId = sessionManager.getSessionId();
 		if (this.#demotedReasoningRestoredFor !== sessionId) {
 			this.#demotedReasoningRestoredFor = sessionId;
-			if (refusedDemotedReasoning(sessionManager.getBranchView())) this.#demotedReasoningOmittedFor = sessionId;
+			const refusedModels = demotedReasoningRefusals(sessionManager.getBranchView());
+			if (refusedModels.size > 0) {
+				this.#demotedReasoningOmittedFor = sessionId;
+				this.#demotedReasoningRefusedModels = refusedModels;
+			}
 		}
-		return this.#demotedReasoningOmittedFor === sessionId;
+		return this.#omitsDemotedReasoningFor(model, sessionId);
+	}
+
+	#omitsDemotedReasoningFor(model: Model, sessionId: string): boolean {
+		return (
+			this.#demotedReasoningOmittedFor === sessionId &&
+			(resolveCatalogPolicy(model).classifierCotExtraction === true ||
+				this.#demotedReasoningRefusedModels.has(`${model.provider}/${model.id}`))
+		);
 	}
 
 	/**
@@ -3243,6 +3261,7 @@ export class TurnRecovery {
 		// reasoning as text: resend it once on this model without that reasoning,
 		// and leave it out for the rest of the session, before walking the chain.
 		// A refusal of a request that carried none would only be refused again.
+		// The category itself proves the classifier, whatever the model id says.
 		const sessionId = this.#host.sessionManager.getSessionId();
 		const stripDemotedReasoning =
 			classifierRefusal &&
@@ -3250,10 +3269,11 @@ export class TurnRecovery {
 			message.stopDetails?.category === "reasoning_extraction" &&
 			(message.demotedReasoningBlocks ?? 0) > 0 &&
 			currentModel !== undefined &&
-			resolveCatalogPolicy(currentModel).classifierCotExtraction === true &&
-			this.#demotedReasoningOmittedFor !== sessionId;
+			!this.#omitsDemotedReasoningFor(currentModel, sessionId);
 		if (stripDemotedReasoning) {
+			if (this.#demotedReasoningOmittedFor !== sessionId) this.#demotedReasoningRefusedModels = new Set();
 			this.#demotedReasoningOmittedFor = sessionId;
+			this.#demotedReasoningRefusedModels.add(`${currentModel.provider}/${currentModel.id}`);
 			delayMs = 0;
 			logger.info("Classifier refused other models' reasoning replayed as text; retrying without it", {
 				model: `${currentModel.provider}/${currentModel.id}`,
