@@ -53,11 +53,21 @@ describe("browser URL patterns", () => {
 
 	it("redacts credential headers in every request record", () => {
 		const record = request("https://h/", {
-			requestHeaders: { Cookie: "sid=1", accept: "*/*" },
+			requestHeaders: {
+				Cookie: "sid=1",
+				authorization: "Bearer secret-token",
+				"Proxy-Authorization": "Basic cHJveHk=",
+				accept: "*/*",
+			},
 			responseHeaders: { "set-cookie": "sid=2" },
 		});
 		expect(toPublicRecord(record)).toMatchObject({
-			requestHeaders: { Cookie: "[redacted]", accept: "*/*" },
+			requestHeaders: {
+				Cookie: "[redacted]",
+				authorization: "[redacted]",
+				"Proxy-Authorization": "[redacted]",
+				accept: "*/*",
+			},
 			responseHeaders: { "set-cookie": "[redacted]" },
 		});
 	});

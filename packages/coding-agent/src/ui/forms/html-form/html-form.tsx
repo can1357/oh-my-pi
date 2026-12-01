@@ -38,6 +38,8 @@ export interface HtmlFormProps {
 	readonly now?: () => number;
 	/** Idle time (ms) after which the draft is sent as it is. */
 	readonly timeout?: number;
+	/** Whether the terminal's cursor marks the caret (`showHardwareCursor`), so the card draws none of its own. */
+	readonly terminalCursor?: () => boolean;
 }
 
 /** TSP token of each form span style; a new style fails to compile until it has one. */
@@ -500,6 +502,7 @@ export function HtmlFormDialog(props: HtmlFormProps): JSXNode {
 		media: props.media?.(),
 		skipNotice: props.skipNotice?.(),
 		remaining: remaining(),
+		terminalCursor: props.terminalCursor?.() ?? false,
 	});
 	return (
 		<col
