@@ -837,12 +837,12 @@ fn engine_error_message(error: &grep_regex::Error) -> String {
 }
 
 /// `pattern`, written in the regex crate's syntax, for a matcher built with
-/// Unicode on where `utf8`, else off. With Unicode off (the C locale, where
-/// each byte is a character) each character outside ASCII is written as the
-/// `\x` escapes of its UTF-8 bytes, which the regex crate then reads as those
-/// bytes: `é*` repeats its last byte and `[é]` holds either byte, as GNU grep
-/// reads them. A character after a backslash is left for the regex crate to
-/// refuse, as before.
+/// Unicode on where `utf8`, else off. With Unicode off (the C locale, or
+/// another where each byte is a character) each character outside ASCII is
+/// written as the `\x` escapes of its UTF-8 bytes, which the regex crate then
+/// reads as those bytes: `é*` repeats its last byte and `[é]` holds either
+/// byte, as GNU grep reads them. A character after a backslash is left for
+/// the regex crate to refuse, as before.
 fn for_locale(pattern: String, utf8: bool) -> String {
 	use std::fmt::Write as _;
 
@@ -909,16 +909,20 @@ fn build_matcher(
 	mode: MatchMode,
 	ignore_case: bool,
 ) -> Result<Engine, String> {
-	// In the C locale each byte is a character, as GNU grep reads it: `.` and
-	// a bracket expression match one byte, and the classes, word edges and
-	// case folding are ASCII. grep is in the C locale where any category the
-	// shell names cannot load, whatever `LC_CTYPE` names
-	// ([`locale::locale_is_utf8`]). A pattern byte that is not UTF-8 reaches
-	// grep as U+FFFD (the shell's and `-f`'s lossy reading), which only the
-	// Unicode matcher reads as one character, as before.
+	// Each byte is a character, as GNU grep reads it, where each character is
+	// one byte ([`locale::locale_is_single_byte`]): `.` and a bracket
+	// expression match one byte, and the classes, word edges and case folding
+	// are ASCII. grep is in the C locale where any category the shell names
+	// cannot load, whatever `LC_CTYPE` names ([`locale::locale_is_utf8`]).
+	// Elsewhere the line is read as text: in a UTF-8 locale, in a multibyte
+	// locale that is not (GB18030, EUC-JP), where a letter is several bytes,
+	// and in a locale this process cannot ask about. A pattern byte that is
+	// not UTF-8 reaches grep as U+FFFD (the shell's and `-f`'s lossy reading),
+	// which only the Unicode matcher reads as one character, as before.
 	let locale_utf8 = locale::locale_is_utf8(host);
 	let utf8 = locale_utf8
-		|| patterns.iter().any(|pattern| pattern.contains(char::REPLACEMENT_CHARACTER));
+		|| patterns.iter().any(|pattern| pattern.contains(char::REPLACEMENT_CHARACTER))
+		|| !locale::locale_is_single_byte(host);
 	let encoding = if utf8 { bre::Encoding::Utf8 } else { bre::Encoding::Bytes };
 	if mode == MatchMode::Perl {
 		// GNU grep 3.11 (Debian 13, measured) matches an ASCII digit alone with
@@ -4152,6 +4156,91 @@ mod tests {
 			let (code, out, err) = run_in_locale(args, stdin, "C").await;
 			assert_eq!((code, out), (expected.0, expected.1.to_vec()), "grep {args:?}: {err}");
 		}
+	}
+
+	/// Runs `grep` with `args` on `stdin` in the shell locale `locale` (`LC_ALL`),
+	/// with the `LOCPATH` this process has, as a shell that started it would.
+	/// `None` where this process cannot load `locale`.
+	#[cfg(unix)]
+	async fn run_in_installed_locale(
+		args: &[&str],
+		stdin: &[u8],
+		locale: &str,
+	) -> Option<(i32, Vec<u8>, String)> {
+		if !crate::locale::locale_loadable(locale, libc::LC_CTYPE_MASK) {
+			eprintln!("skipping: the {locale} locale is not installed");
+			return None;
+		}
+		let (mut host, capture) = Host::for_test_async("grep", stdin.to_vec(), "/");
+		host.set_test_var("LC_ALL", locale);
+		if let Ok(locpath) = std::env::var("LOCPATH") {
+			host.set_test_var("LOCPATH", &locpath);
+		}
+		let code = run_parsed(args, &mut host).await;
+		host.sync_output().await.expect("output is delivered");
+		Some((code, capture.stdout(), capture.err()))
+	}
+
+	/// In zh_CN.GB18030 `\xa8\xa6` is the letter é, which GNU grep reads as one
+	/// character, so `fox` after it is inside a word: GNU grep 3.11 exits 1 with
+	/// no output on `-iw fox`. Failure mode: the line was read a byte to a
+	/// character, as in the C locale, where the byte `\xa6` alone is no letter,
+	/// and `fox` matched. Skipped where the system does not make the locale.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_gb18030_letter_before_fox_is_inside_a_word() {
+		let Some(answer) =
+			run_in_installed_locale(&["-iw", "fox"], b"\xa8\xa6fox\n", "zh_CN.GB18030").await
+		else {
+			return;
+		};
+		assert_eq!(answer, (1, Vec::new(), String::new()), "grep -iw fox in zh_CN.GB18030");
+	}
+
+	/// Where this process cannot be asked what the shell's locale makes of a
+	/// byte, grep reads the line as text, as it does in a multibyte locale. Here
+	/// the shell exports a `LOCPATH` that holds zh_CN.GB18030 and this process's
+	/// differs, so libc here would not load the locale the shell's programs do.
+	/// GNU grep 3.11, run by that shell, exits 1 with no output on `-iw fox` and
+	/// `\xa8\xa6fox`. Failure mode: the line was read a byte to a character, as
+	/// in the C locale, and `fox` matched. Skipped where `localedef` cannot make
+	/// the locale.
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_locale_this_process_cannot_be_asked_about_is_read_by_character() {
+		let locales = tempfile::tempdir().unwrap();
+		let made = std::process::Command::new("localedef")
+			.args(["-c", "-i", "zh_CN", "-f", "GB18030"])
+			.arg(locales.path().join("zh_CN.GB18030"))
+			.output();
+		if made.is_err() || !locales.path().join("zh_CN.GB18030/LC_CTYPE").exists() {
+			eprintln!("skipping: localedef cannot make the zh_CN.GB18030 locale");
+			return;
+		}
+		let (mut host, capture) = Host::for_test_async("grep", &b"\xa8\xa6fox\n"[..], "/");
+		host.set_test_var("LC_ALL", "zh_CN.GB18030");
+		host.set_test_var("LOCPATH", locales.path().to_str().unwrap());
+		let code = run_parsed(&["-iw", "fox"], &mut host).await;
+		host.sync_output().await.expect("output is delivered");
+		assert_eq!((code, capture.stdout()), (1, Vec::new()), "grep -iw fox, LOCPATH of the shell");
+	}
+
+	/// A single-byte locale that is not C still reads each byte as a character:
+	/// in de_DE.ISO-8859-1 `f.o` matches `f\xe9o` and the `foo` of `caf\xe9 foo`,
+	/// as GNU grep 3.11 prints them. Failure mode: a locale other than C and
+	/// POSIX was read as text, where `.` does not match the byte `\xe9` alone,
+	/// and `f\xe9o` was skipped. Built only with glibc, the one C library the
+	/// probe asks. Skipped where the system does not make the locale.
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_single_byte_locale_that_is_not_c_is_read_a_byte_to_a_character() {
+		let input = b"caf\xe9 foo\nf\xe9o\n";
+		let Some(answer) =
+			run_in_installed_locale(&["-o", "f.o"], input, "de_DE.ISO-8859-1").await
+		else {
+			return;
+		};
+		assert_eq!(answer, (0, b"foo\nf\xe9o\n".to_vec(), String::new()), "grep -o f.o");
 	}
 }
 

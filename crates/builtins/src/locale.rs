@@ -66,6 +66,24 @@ pub(crate) fn locale_is_utf8(host: &Host) -> bool {
 	ctype_is_utf8(host) && named_categories_load(host)
 }
 
+/// Whether grep reads each byte of its input as a character, as GNU grep does
+/// where each character is one byte: no `LC_CTYPE` named, C or POSIX, a
+/// locale that loads here with `MB_CUR_MAX` 1 (ISO-8859-1), and the C locale
+/// GNU grep stays in where any category the shell names cannot load
+/// ([`locale_is_utf8`]). UTF-8 and the multibyte locales that are not
+/// (EUC-JP, GB18030, EUC-KR, Big5, Shift JIS) are not, and neither is a locale
+/// this process cannot ask about (the shell's `LOCPATH` is not its own, or its
+/// C library is not glibc): a byte is then not known to be a character.
+pub(crate) fn locale_is_single_byte(host: &Host) -> bool {
+	let Some(name) = shell_locale(host, "LC_CTYPE") else {
+		return true;
+	};
+	if matches!(name, "C" | "POSIX") || !named_categories_load(host) {
+		return true;
+	}
+	ctype_has_one_byte_characters(host, name)
+}
+
 /// The categories `setlocale(LC_ALL, "")` loads, with their `newlocale` masks.
 #[cfg(unix)]
 const LOCALE_CATEGORIES: &[(&str, libc::c_int)] = &[
@@ -126,6 +144,47 @@ fn newlocale_searches_shells_locpath(host: &Host) -> bool {
 	let process = std::env::var_os("LOCPATH").filter(|path| !path.is_empty());
 	let shell = host.var("LOCPATH").filter(|path| !path.is_empty());
 	shell.map(std::ffi::OsStr::new) == process.as_deref()
+}
+
+/// Whether `name`, the shell's `LC_CTYPE`, loads here with one byte to a
+/// character (`MB_CUR_MAX` 1, as ISO-8859-1 does), asked of libc as the
+/// shell's programs would be: only where the shell's `LOCPATH` is this
+/// process's, and not for a name with a `;`, which is no one locale's. Where
+/// the load fails, nothing is known and the answer is no.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn ctype_has_one_byte_characters(host: &Host, name: &str) -> bool {
+	unsafe extern "C" {
+		// The libc crate binds neither `MB_CUR_MAX` nor the function behind it.
+		fn __ctype_get_mb_cur_max() -> libc::size_t;
+	}
+	if name.contains(';') || !newlocale_searches_shells_locpath(host) {
+		return false;
+	}
+	let Ok(name) = std::ffi::CString::new(name) else {
+		return false;
+	};
+	// SAFETY: `name` is a valid NUL-terminated string; a non-null result is a
+	// fresh locale object, which `uselocale` makes this thread's only while
+	// `MB_CUR_MAX` is read, puts the previous one back, and is freed here.
+	unsafe {
+		let handle = libc::newlocale(libc::LC_CTYPE_MASK, name.as_ptr(), std::ptr::null_mut());
+		if handle.is_null() {
+			return false;
+		}
+		let previous = libc::uselocale(handle);
+		let one = !previous.is_null() && __ctype_get_mb_cur_max() <= 1;
+		if !previous.is_null() {
+			libc::uselocale(previous);
+		}
+		libc::freelocale(handle);
+		one
+	}
+}
+
+/// Without glibc's `MB_CUR_MAX` nothing can be asked.
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn ctype_has_one_byte_characters(_: &Host, _: &str) -> bool {
+	false
 }
 
 /// Windows has no system locale to load.
