@@ -837,12 +837,12 @@ fn engine_error_message(error: &grep_regex::Error) -> String {
 }
 
 /// `pattern`, written in the regex crate's syntax, for a matcher built with
-/// Unicode on where `utf8`, else off. With Unicode off (the C locale, where
-/// each byte is a character) each character outside ASCII is written as the
-/// `\x` escapes of its UTF-8 bytes, which the regex crate then reads as those
-/// bytes: `é*` repeats its last byte and `[é]` holds either byte, as GNU grep
-/// reads them. A character after a backslash is left for the regex crate to
-/// refuse, as before.
+/// Unicode on where `utf8`, else off. With Unicode off (the C locale, or
+/// another where each byte is a character) each character outside ASCII is
+/// written as the `\x` escapes of its UTF-8 bytes, which the regex crate then
+/// reads as those bytes: `é*` repeats its last byte and `[é]` holds either
+/// byte, as GNU grep reads them. A character after a backslash is left for
+/// the regex crate to refuse, as before.
 fn for_locale(pattern: String, utf8: bool) -> String {
 	use std::fmt::Write as _;
 
@@ -909,16 +909,20 @@ fn build_matcher(
 	mode: MatchMode,
 	ignore_case: bool,
 ) -> Result<Engine, String> {
-	// In the C locale each byte is a character, as GNU grep reads it: `.` and
-	// a bracket expression match one byte, and the classes, word edges and
-	// case folding are ASCII. grep is in the C locale where any category the
-	// shell names cannot load, whatever `LC_CTYPE` names
-	// ([`locale::locale_is_utf8`]). A pattern byte that is not UTF-8 reaches
-	// grep as U+FFFD (the shell's and `-f`'s lossy reading), which only the
-	// Unicode matcher reads as one character, as before.
+	// Each byte is a character, as GNU grep reads it, where each character is
+	// one byte ([`locale::locale_is_single_byte`]): `.` and a bracket
+	// expression match one byte, and the classes, word edges and case folding
+	// are ASCII. grep is in the C locale where any category the shell names
+	// cannot load, whatever `LC_CTYPE` names ([`locale::locale_is_utf8`]).
+	// Elsewhere the line is read as text: in a UTF-8 locale, in a multibyte
+	// locale that is not (GB18030, EUC-JP), where a letter is several bytes,
+	// and in a locale this process cannot ask about. A pattern byte that is
+	// not UTF-8 reaches grep as U+FFFD (the shell's and `-f`'s lossy reading),
+	// which only the Unicode matcher reads as one character, as before.
 	let locale_utf8 = locale::locale_is_utf8(host);
 	let utf8 = locale_utf8
-		|| patterns.iter().any(|pattern| pattern.contains(char::REPLACEMENT_CHARACTER));
+		|| patterns.iter().any(|pattern| pattern.contains(char::REPLACEMENT_CHARACTER))
+		|| !locale::locale_is_single_byte(host);
 	let encoding = if utf8 { bre::Encoding::Utf8 } else { bre::Encoding::Bytes };
 	if mode == MatchMode::Perl {
 		// GNU grep 3.11 (Debian 13, measured) matches an ASCII digit alone with

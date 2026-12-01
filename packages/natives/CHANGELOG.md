@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the built-in `grep` taking `fox` for a word beside a letter in the multibyte locales that are not UTF-8 (EUC-JP, GB18030, EUC-KR, Big5, Shift JIS). `grep` reads their lines as text again, as before 19.3.0, so there `.` and bracket expressions such as `[^a-z]` again fail to match most characters outside ASCII, and `-w` again finds no word edge beside most of them; the C and POSIX locales and single-byte locales such as ISO-8859-1 still read each byte as a character.
+
 ## [19.4.1] - 2026-12-01
 
 ### Breaking Changes
