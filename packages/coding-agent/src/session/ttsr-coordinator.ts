@@ -42,6 +42,24 @@ type TtsrContinueSkipReason =
 
 /** How long a finishing run waits for in-flight judgments; later verdicts still arrive as asides. */
 const JUDGED_SETTLE_TIMEOUT_MS = 5_000;
+/**
+ * Minimum time between two partial checks of one streaming tool call. A check
+ * re-derives the call's whole arguments (an edit tool re-parses its payload
+ * natively to find its files), so checking every delta costs O(n²) per call and
+ * starved the event loop on large edits.
+ */
+const PARTIAL_TOOL_CHECK_INTERVAL_MS = 250;
+
+/** Partial-check pacing of one streaming tool call. */
+interface ToolStreamPace {
+	/** `Date.now()` at the call's last partial check. */
+	checkedAt: number;
+	/** Argument text streamed since that check, still owed to delta-buffered matching. */
+	pending: string;
+	/** Whether `pending` completes a line (a raw or JSON-escaped newline). */
+	lineDone: boolean;
+}
+
 /** Mid-stream checks may defer conditions that can span lines; the stream's end settles them. */
 const PARTIAL_CHECK: TtsrCheckOptions = { final: false };
 const FINAL_CHECK: TtsrCheckOptions = { final: true };
@@ -95,6 +113,8 @@ export class TtsrCoordinator {
 	#pendingJudgments = new Set<Promise<void>>();
 	/** Content indices of the current response's tool calls that reached `toolcall_end`. */
 	#endedToolCalls = new Set<number>();
+	/** Partial-check pacing of the current response's streaming tool calls, by content index. */
+	#toolStreams = new Map<number, ToolStreamPace>();
 
 	constructor(host: TtsrCoordinatorHost, manager: TtsrManager | undefined) {
 		this.#host = host;
@@ -135,6 +155,7 @@ export class TtsrCoordinator {
 	onAssistantMessageStart(): void {
 		this.#manager?.resetBuffer();
 		this.#endedToolCalls.clear();
+		this.#toolStreams.clear();
 	}
 
 	/** Advances repeat-gap tracking at turn end. */
@@ -151,6 +172,7 @@ export class TtsrCoordinator {
 		if (assistantEvent.type === "start") {
 			this.#manager.resetBuffer();
 			this.#endedToolCalls.clear();
+			this.#toolStreams.clear();
 			return false;
 		}
 		let matchContext: TtsrMatchContext | undefined;
@@ -168,10 +190,12 @@ export class TtsrCoordinator {
 			// Without a rule that can interrupt this call, its `toolcall_end` check is the only one
 			// that matters, so its partial arguments are neither inspected nor buffered.
 			if (!this.#manager.interruptsToolStream(streamingToolCall?.name ?? "")) return false;
+			delta = this.#paceToolDelta(assistantEvent.contentIndex, assistantEvent.delta);
+			if (delta === undefined) return false;
 			matchContext = this.#inspector.matchContext(streamingToolCall, assistantEvent.contentIndex);
-			delta = assistantEvent.delta;
 		} else if (assistantEvent.type === "toolcall_end") {
 			this.#endedToolCalls.add(assistantEvent.contentIndex);
+			this.#toolStreams.delete(assistantEvent.contentIndex);
 			streamingToolCall = assistantEvent.toolCall;
 			matchContext = this.#inspector.matchContext(streamingToolCall, assistantEvent.contentIndex);
 			delta = "";
@@ -655,6 +679,31 @@ export class TtsrCoordinator {
 		);
 	}
 
+	/**
+	 * The argument text a partial check of call `index` matches now, or `undefined` to skip this
+	 * delta. A call's first delta is checked at once; later checks wait for a completed line (file
+	 * headers, and so the call's paths, only settle at line ends) and for
+	 * {@link PARTIAL_TOOL_CHECK_INTERVAL_MS}. Skipped text reaches the next check, so delta-buffered
+	 * matching still sees every byte; `toolcall_end` checks the final arguments regardless.
+	 */
+	#paceToolDelta(index: number, delta: string): string | undefined {
+		const now = Date.now();
+		const pace = this.#toolStreams.get(index);
+		if (!pace) {
+			this.#toolStreams.set(index, { checkedAt: now, pending: "", lineDone: false });
+			return delta;
+		}
+		pace.pending += delta;
+		// A JSON-escaped newline split across two deltas only defers the check to the next line.
+		pace.lineDone ||= delta.includes("\n") || delta.includes("\\n");
+		if (!pace.lineDone || now - pace.checkedAt < PARTIAL_TOOL_CHECK_INTERVAL_MS) return undefined;
+		const text = pace.pending;
+		pace.checkedAt = now;
+		pace.pending = "";
+		pace.lineDone = false;
+		return text;
+	}
+
 	#getStreamingToolCallBlock(message: AgentMessage, contentIndex: number): ToolCall | undefined {
 		if (message.role !== "assistant") return undefined;
 		const content = message.content;
@@ -774,7 +823,37 @@ export class TtsrCoordinator {
 				this.#abortPending = false;
 				this.#perToolInjections.clear();
 				if (this.#manager?.getSettings().contextMode === "discard") {
-					this.#host.agent.replaceMessages(this.#host.agent.state.messages.slice(0, targetAssistantIndex));
+					// Drop only the interrupted turn: the assistant, its tool results (an orphaned result is a
+					// provider 400), the hook context the loop appends right after them, and the empty aborted
+					// assistant the unwinding run may append. Messages admitted meanwhile (queued follow-ups,
+					// notices) belong to no discarded turn (#20052). Any empty aborted assistant qualifies: it
+					// carries nothing to lose.
+					const messages = this.#host.agent.state.messages;
+					const target = messages[targetAssistantIndex];
+					const toolCallIds = new Set<string>();
+					if (target.role === "assistant") {
+						for (const block of target.content) if (block.type === "toolCall") toolCallIds.add(block.id);
+					}
+					let followsDroppedResult = false;
+					this.#host.agent.replaceMessages(
+						messages.filter((message, index) => {
+							if (index === targetAssistantIndex) return false;
+							if (message.role === "toolResult") {
+								followsDroppedResult = toolCallIds.has(message.toolCallId);
+								return !followsDroppedResult;
+							}
+							const hookContext =
+								followsDroppedResult && message.role === "developer" && message.attribution === "agent";
+							followsDroppedResult = false;
+							if (hookContext) return false;
+							return !(
+								index > targetAssistantIndex &&
+								message.role === "assistant" &&
+								message.stopReason === "aborted" &&
+								message.content.length === 0
+							);
+						}),
+					);
 				}
 				const injection = this.#getInjectionContent(ttsrInterruptTemplate);
 				if (injection) {

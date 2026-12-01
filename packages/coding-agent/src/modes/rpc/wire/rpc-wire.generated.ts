@@ -89,6 +89,9 @@ export interface Usage {
 	cttl?: Record<string, unknown>;
 	server?: Record<string, unknown>;
 	credits?: Record<string, unknown>;
+	aiu?: Record<string, unknown>;
+	/** The model reports AI credits and this call's billing frame never arrived. */
+	aiuMissing?: boolean;
 }
 
 /** Parent-agent IRC message carried by a steer; render it instead of the model-facing `content` envelope. */
@@ -154,6 +157,7 @@ export interface ToolResultMessage {
 	attribution?: Attribution;
 	prunedAt?: number;
 	useless?: boolean;
+	noop?: boolean;
 }
 
 export interface BashExecutionMessage {
@@ -424,11 +428,11 @@ export interface ContextUsage {
 	percent: number;
 }
 
-/** Displayable queue-chip text for pending user-authored messages; accepted verbatim by `remove_queued_message`. */
+/** Displayable queue-chip text for pending user-authored messages; accepted verbatim by `remove_queued_message`. Input the agent already took leads its list until the transcript records it. */
 export interface QueuedMessagesState {
 	steering: string[];
 	followUp: string[];
-	/** Leading `steering` entries are live steering already sent into the streaming response; `remove_queued_message` cannot reach them. */
+	/** Leading `steering` entries the agent already took (live steering inside the streaming response, or steering on its way into the next request); `remove_queued_message` cannot reach them. */
 	liveSteered?: number;
 }
 
@@ -559,6 +563,12 @@ export interface BashResult {
 	artifactError?: Record<string, unknown>;
 	minimized?: Record<string, unknown>;
 	workingDir?: string;
+	/** The command ended in another directory than it started in; the next command starts in its own cwd. */
+	movedCwd?: boolean;
+	/** The command ended with `set -e` on; the next command starts with it off. */
+	errexit?: boolean;
+	/** The command ended through `exit` or `set -e`: the termination path, not a claim about what was left; a trailing `exit` sets it too. */
+	exited?: boolean;
 	images?: ImageContent[];
 	/** The embedded shell's final `ShellTrace` of the run; only when the caller asked for one. */
 	trace?: Record<string, unknown>;
@@ -712,6 +722,13 @@ export interface SessionCredits {
 	acuCost: number;
 }
 
+export interface SessionAiu {
+	/** Reported charge in nano-AIU (1e9 = 1 AI credit). */
+	nano: number;
+	/** Calls whose billing frame never arrived; positive makes `nano` a lower bound. */
+	unknownCalls: number;
+}
+
 export interface SessionStats {
 	sessionId: string;
 	userMessages: number;
@@ -724,6 +741,8 @@ export interface SessionStats {
 	cost: number;
 	sessionFile?: string;
 	credits?: SessionCredits;
+	/** Server-reported AI credits of the session and its subagent tree. */
+	aiu?: SessionAiu;
 	routedModels?: Record<string, number>;
 	/** Failed edits by the engine's `errorKind`. */
 	editRejections?: Record<string, number>;
@@ -841,6 +860,20 @@ export interface LogoutAccount {
 	detail: string;
 	type: "api_key" | "oauth";
 	active: boolean;
+	/** Present when signing out can also disconnect the account at the provider. */
+	connection?: LogoutAccountConnection;
+}
+
+export interface LogoutAccountConnection {
+	/** Label for the action that disconnects the account at the provider. */
+	disconnectLabel: string;
+	/** Provider page where the connection can be managed. */
+	manage?: LogoutAccountLink;
+}
+
+export interface LogoutAccountLink {
+	label: string;
+	url: string;
 }
 
 export interface HandoffResult {
@@ -1107,7 +1140,7 @@ export interface QueueUpdateEvent {
 	type: "queue_update";
 	steering: string[];
 	followUp: string[];
-	/** Leading `steering` entries are live steering already sent into the streaming response; `remove_queued_message` cannot reach them. */
+	/** Leading `steering` entries the agent already took (live steering inside the streaming response, or steering on its way into the next request); `remove_queued_message` cannot reach them. */
 	liveSteered?: number;
 }
 
@@ -1500,7 +1533,7 @@ export interface AnswersUiResponse {
 export interface DataUiResponse {
 	type: "extension_ui_response";
 	id: string;
-	/** Submitted values by control `name`: a string, a number, or a string array. */
+	/** Submitted values by control `name`: a string, a number, a string array, or a `<booldeck>` card's boolean (skipped cards omitted). */
 	data: Record<string, unknown>;
 }
 
@@ -1527,6 +1560,7 @@ export interface HostToolResultPayload {
 	details?: unknown;
 	isError?: boolean;
 	useless?: boolean;
+	noop?: boolean;
 	providerMetadata?: Record<string, unknown>;
 }
 
@@ -1669,6 +1703,10 @@ export interface AbortAndDeliverQueueResult {
 
 export interface NewSessionParams {
 	parentSession?: string;
+}
+
+export interface ClearContextResult {
+	droppedCount: number;
 }
 
 export interface OpenSessionParams {
@@ -1974,6 +2012,7 @@ export interface LogoutParams {
 
 export interface LogoutResult {
 	remainingSource?: string;
+	signOutError?: string;
 }
 
 export interface PredictWordParams {
@@ -2027,6 +2066,7 @@ export interface RpcWireCommands {
 	abort_and_deliver_queue: { params: undefined; result: AbortAndDeliverQueueResult };
 	resume: { params: undefined; result: undefined };
 	new_session: { params: NewSessionParams; result: CancellationResult };
+	clear_context: { params: undefined; result: ClearContextResult };
 	open_session: { params: OpenSessionParams; result: OpenSessionResult };
 	get_state: { params: undefined; result: SessionState };
 	set_fast_mode: { params: SetFastModeParams; result: FastModeResult };

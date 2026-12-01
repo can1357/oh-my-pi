@@ -10,11 +10,7 @@ import path from "node:path";
 import type { EditStore } from "@oh-my-pi/pi-natives";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { countNewlines, formatAge, formatBytes, isProbablyBinary, readImageMetadata } from "@oh-my-pi/pi-utils";
-import {
-	formatHashlineHeader,
-	formatNumberedLines,
-	splitAddressableFileLines,
-} from "@oh-my-pi/pi-tui/tools/hashline-format";
+import { formatHashlineHeader, formatNumberedLines, splitAddressableFileLines } from "../tools/hashline-format";
 import { normalizeToLF } from "../edit/normalize";
 import type { FileMentionMessage } from "../session/messages";
 import {
@@ -22,12 +18,12 @@ import {
 	formatHeadTruncationNotice,
 	truncateHead,
 	truncateHeadBytes,
-} from "@oh-my-pi/pi-tui/tools/streaming-output";
+} from "../tools/streaming-output";
 import { resolveReadPath } from "../tools/path-utils";
 import { formatDimensionNote, resizeImage } from "./image-resize";
 import { VideoError, buildVideoContactSheetPng, formatVideoDetails, probeVideo, videoMimeForPath } from "./video";
 import { CONVERTIBLE_EXTENSIONS, convertFileWithMarkit } from "./markit";
-import { createVideoPreviewImage, isVideoPath } from "@oh-my-pi/pi-tui/prompt/video";
+import { createVideoPreviewImage, isVideoPath } from "./video-preview";
 
 /** Regex to match @filepath patterns in text */
 const FILE_MENTION_REGEX = /@(?:"([^"]+)"|'([^']+)'|([^\s@]+))/g;
@@ -65,7 +61,7 @@ async function resolveMentionPath(
 	// Resolution itself can throw (an internal-scheme URL such as `@local://x` is not a
 	// filesystem path), so it stays inside the try: an unresolvable mention is prose too.
 	try {
-		const absolutePath = resolveReadPath(filePath, cwd);
+		const absolutePath = await resolveReadPath(filePath, cwd);
 		await Bun.file(absolutePath).stat();
 		return { resolvedPath: filePath, absolutePath };
 	} catch {

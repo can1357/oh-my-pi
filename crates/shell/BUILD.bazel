@@ -19,6 +19,7 @@ cargo_build_script(
 
 rust_library(
     name = "shell",
+    lint_config = "//bazel/lints:workspace_lints",
     srcs = glob(
         ["src/**/*.rs"],
         exclude = ["src/bin/**"],
@@ -26,7 +27,8 @@ rust_library(
     aliases = aliases(),
     compile_data = glob([
         "src/minimizer/filters/fixtures/**",
-        "src/process/*.txt",
+        # The zsh help texts `bash/invocation.rs` `include_bytes!`s.
+        "src/bash/*.txt",
         # The Windows console's terminfo entry (`terminfo_db.rs` `include_bytes!`).
         "src/bash/vm/zsh/terminfo/*",
     ]),
@@ -54,6 +56,7 @@ rust_library(
 # disposition it was started with.
 rust_binary(
     name = "obash",
+    lint_config = "//bazel/lints:workspace_lints",
     srcs = glob(["src/bin/obash/**/*.rs"]),
     aliases = aliases(),
     crate_name = "obash",

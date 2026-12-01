@@ -1,7 +1,6 @@
-import { untilAborted } from "@oh-my-pi/pi-utils";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "../../tool-errors";
 import type { Page } from "puppeteer-core";
-import { type ReactPageEnvelope, requireReactHookResult } from "./devtools-hook";
+import { puppeteerReactHost, type ReactPageEnvelope, requireReactHookResult } from "./devtools-hook";
 
 /** Options controlling React component tree traversal. */
 export interface ReactTreeOptions {
@@ -19,37 +18,24 @@ export interface ReactTreeNode {
 	children: ReactTreeNode[];
 }
 
-/** One hook state entry returned by React component inspection. */
-export interface ReactHookState {
-	index: number;
-	kind: string;
-	value: unknown;
-}
-
-/** Source metadata available on a development React fiber. */
-export interface ReactSourceInfo {
-	fileName?: string;
-	lineNumber?: number;
-	columnNumber?: number;
-	owner?: string;
-}
-
 /** Bounded details for one React fiber selected by its tree id. */
 export interface ReactInspectResult {
 	name: string;
 	props: unknown;
-	state?: unknown | ReactHookState[];
-	source?: ReactSourceInfo;
+	/** Class state, or one `{ index, kind, value }` entry per hook. */
+	state?: unknown;
+	/** Development-build source metadata. */
+	source?: { fileName?: string; lineNumber?: number; columnNumber?: number; owner?: string };
 	domSelector?: string;
 }
 
-const TREE_SOURCE_PREFIX = `(() => {
+/** Opens a page expression that bails with `{ missingHook: true }` unless the hook is installed. */
+const HOOK_PRELUDE = `(() => {
 	const hook = globalThis.__REACT_DEVTOOLS_GLOBAL_HOOK__;
 	if (!hook || !hook.__ompReact) return { missingHook: true };
-	const internals = hook.__ompReact;
-	const options = `;
+	const internals = hook.__ompReact;`;
 
-const TREE_SOURCE_SUFFIX = `;
+const TREE_SOURCE_BODY = `
 	const maxDepth = Number.isFinite(options.maxDepth) ? Math.max(0, Math.min(100, Math.floor(options.maxDepth))) : 20;
 	const primitive = value => {
 		if (value === null || typeof value === "boolean" || typeof value === "number") return value;
@@ -62,37 +48,23 @@ const TREE_SOURCE_SUFFIX = `;
 	const summarizeProps = props => {
 		if (!props || typeof props !== "object") return {};
 		const summary = {};
-		const keys = Object.keys(props).filter(key => key !== "children").slice(0, 20);
-		for (const key of keys) {
+		const keys = Object.keys(props).filter(key => key !== "children");
+		for (const key of keys.slice(0, 20)) {
 			try { summary[key] = primitive(props[key]); } catch { summary[key] = "[Unavailable]"; }
 		}
-		if (Object.keys(props).filter(key => key !== "children").length > keys.length) summary["..."] = "truncated";
+		if (keys.length > 20) summary["..."] = "truncated";
 		return summary;
 	};
 	const visit = (fiber, depth) => {
 		if (!fiber || depth > maxDepth) return [];
 		const kind = internals.fiberType(fiber);
 		const internalWrapper = kind === "fragment" || kind === "mode" || kind === "offscreen";
-		const include =
-			fiber.tag !== 3 &&
-			fiber.tag !== 6 &&
-			!internalWrapper &&
-			(options.includeHost === true || kind !== "host");
-		let children = [];
-		let child = fiber.child;
-		while (child) {
-			children.push(...visit(child, include ? depth + 1 : depth));
-			child = child.sibling;
-		}
+		const include = fiber.tag !== 3 && fiber.tag !== 6 && !internalWrapper && (options.includeHost === true || kind !== "host");
+		const children = [];
+		for (let child = fiber.child; child; child = child.sibling) children.push(...visit(child, include ? depth + 1 : depth));
 		if (!include) return children;
 		const name = internals.fiberName(fiber) || kind;
-		const node = {
-			id: internals.getFiberId(fiber),
-			name,
-			type: kind,
-			props: summarizeProps(fiber.memoizedProps),
-			children,
-		};
+		const node = { id: internals.getFiberId(fiber), name, type: kind, props: summarizeProps(fiber.memoizedProps), children };
 		if (fiber.key != null) node.key = String(fiber.key);
 		return [node];
 	};
@@ -103,13 +75,7 @@ const TREE_SOURCE_SUFFIX = `;
 	return { value };
 })()`;
 
-const INSPECT_SOURCE_PREFIX = `(() => {
-	const hook = globalThis.__REACT_DEVTOOLS_GLOBAL_HOOK__;
-	if (!hook || !hook.__ompReact) return { missingHook: true };
-	const internals = hook.__ompReact;
-	const fiber = internals.fibersById.get(`;
-
-const INSPECT_SOURCE_SUFFIX = `);
+const INSPECT_SOURCE_BODY = `
 	if (!fiber) return { notFound: true };
 	const bounded = (value, depth, seen) => {
 		if (value === null || typeof value === "boolean" || typeof value === "number") return value;
@@ -127,11 +93,11 @@ const INSPECT_SOURCE_SUFFIX = `);
 			return result;
 		}
 		const result = {};
-		const keys = Object.keys(value).slice(0, 20);
-		for (const key of keys) {
+		const keys = Object.keys(value);
+		for (const key of keys.slice(0, 20)) {
 			try { result[key] = bounded(value[key], depth + 1, seen); } catch { result[key] = "[Unavailable]"; }
 		}
-		if (Object.keys(value).length > keys.length) result["..."] = "truncated";
+		if (keys.length > 20) result["..."] = "truncated";
 		return result;
 	};
 	const summarize = value => bounded(value, 0, new WeakSet());
@@ -157,10 +123,9 @@ const INSPECT_SOURCE_SUFFIX = `);
 		index += 1;
 	}
 	const source = {};
-	if (fiber._debugSource) {
-		if (typeof fiber._debugSource.fileName === "string") source.fileName = fiber._debugSource.fileName;
-		if (typeof fiber._debugSource.lineNumber === "number") source.lineNumber = fiber._debugSource.lineNumber;
-		if (typeof fiber._debugSource.columnNumber === "number") source.columnNumber = fiber._debugSource.columnNumber;
+	const debugSource = fiber._debugSource || {};
+	for (const [key, type] of [["fileName", "string"], ["lineNumber", "number"], ["columnNumber", "number"]]) {
+		if (typeof debugSource[key] === type) source[key] = debugSource[key];
 	}
 	if (fiber._debugOwner) source.owner = internals.fiberName(fiber._debugOwner) || undefined;
 	const firstHost = start => {
@@ -191,10 +156,7 @@ const INSPECT_SOURCE_SUFFIX = `);
 		return parts.join(" > ");
 	};
 	const kind = internals.fiberType(fiber);
-	const value = {
-		name: internals.fiberName(fiber) || kind,
-		props: summarize(fiber.memoizedProps),
-	};
+	const value = { name: internals.fiberName(fiber) || kind, props: summarize(fiber.memoizedProps) };
 	if (kind === "class") value.state = summarize(fiber.memoizedState);
 	else if (hooks.length > 0) value.state = hooks;
 	if (Object.keys(source).length > 0) value.source = source;
@@ -205,18 +167,15 @@ const INSPECT_SOURCE_SUFFIX = `);
 
 /** Page expression walking every mounted fiber root; evaluates to a `ReactPageEnvelope<ReactTreeNode[]>`. */
 export function reactTreeSource(options: ReactTreeOptions): string {
-	const normalized: ReactTreeOptions = {
-		maxDepth: options.maxDepth,
-		includeHost: options.includeHost === true,
-	};
-	return `${TREE_SOURCE_PREFIX}${JSON.stringify(normalized)}${TREE_SOURCE_SUFFIX}`;
+	const normalized: ReactTreeOptions = { maxDepth: options.maxDepth, includeHost: options.includeHost === true };
+	return `${HOOK_PRELUDE}\n\tconst options = ${JSON.stringify(normalized)};${TREE_SOURCE_BODY}`;
 }
 
 /** Page expression inspecting fiber `id`; evaluates to a `ReactPageEnvelope<ReactInspectResult>`. Rejects non-positive-integer ids. */
 export function reactInspectSource(id: number): string {
 	if (!Number.isInteger(id) || id <= 0)
 		throw new ToolError("tab.reactInspect(id) expects a positive integer fiber id");
-	return `${INSPECT_SOURCE_PREFIX}${JSON.stringify(id)}${INSPECT_SOURCE_SUFFIX}`;
+	return `${HOOK_PRELUDE}\n\tconst fiber = internals.fibersById.get(${JSON.stringify(id)});${INSPECT_SOURCE_BODY}`;
 }
 
 /** Unwrap the page result of `reactInspectSource(id)`, mapping a missing fiber or hook to `ToolError`. */
@@ -232,16 +191,12 @@ export async function readReactTree(
 	options: ReactTreeOptions = {},
 	signal?: AbortSignal,
 ): Promise<ReactTreeNode[]> {
-	const source = reactTreeSource(options);
-	const result = (await untilAborted(signal, () =>
-		page.mainFrame().mainRealm().evaluate(source),
-	)) as ReactPageEnvelope<ReactTreeNode[]>;
-	return requireReactHookResult(result);
+	const result = await puppeteerReactHost(page).evaluate(reactTreeSource(options), signal);
+	return requireReactHookResult(result as ReactPageEnvelope<ReactTreeNode[]>);
 }
 
 /** Inspect props, state, source, and host DOM location for one React fiber id. */
 export async function inspectReactFiber(page: Page, id: number, signal?: AbortSignal): Promise<ReactInspectResult> {
 	const source = reactInspectSource(id);
-	const result = await untilAborted(signal, () => page.mainFrame().mainRealm().evaluate(source));
-	return reactInspectResult(result, id);
+	return reactInspectResult(await puppeteerReactHost(page).evaluate(source, signal), id);
 }

@@ -278,11 +278,6 @@ export class BedrockApiError extends ProviderHttpError {
 	override readonly name = "BedrockApiError";
 }
 
-/** Non-2xx response (or in-stream error chunk) from the Cloud Code Assist API. */
-export class GeminiCliApiError extends ProviderHttpError {
-	override readonly name = "GeminiCliApiError";
-}
-
 /** Non-2xx response (or in-stream error chunk) from the Google Generative Language / Vertex API. */
 export class GoogleApiError extends ProviderHttpError {
 	override readonly name = "GoogleApiError";
@@ -325,6 +320,7 @@ export class CodexProviderStreamError extends Error {
 	}
 }
 
+/** Auth-broker request failure; `status`/`body` carry the HTTP response when the broker answered. */
 export class AuthBrokerError extends Error {
 	readonly status: number | undefined;
 	readonly body: string | undefined;
@@ -336,6 +332,11 @@ export class AuthBrokerError extends Error {
 	}
 }
 
+/**
+ * Thrown when a broker responds 404 to `GET /v1/snapshot/stream` — old
+ * brokers that predate the SSE endpoint. Callers (`RemoteAuthCredentialStore`)
+ * detect this sentinel to fall back to long-polling permanently.
+ */
 export class AuthBrokerStreamUnsupportedError extends AuthBrokerError {
 	constructor(message = "Auth broker does not support /v1/snapshot/stream") {
 		super(message, { status: 404 });

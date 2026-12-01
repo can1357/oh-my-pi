@@ -1,4 +1,4 @@
-import type { SpotlightRank, SpotlightReason } from "@oh-my-pi/pi-tui/chat/spotlight";
+import type { SpotlightRank, SpotlightReason } from "../tools/details/spotlight";
 import type { SpotlightClient } from "./client";
 
 /**
@@ -16,8 +16,6 @@ import type { SpotlightClient } from "./client";
  * against it.
  */
 
-/** Stencil Cloud's Spotlight route. */
-export const DEFAULT_SPOTLIGHT_URL = "https://cloud.stencil.so/v1/spotlight";
 /** The Spotlight model id requested by default. */
 export const DEFAULT_SPOTLIGHT_MODEL = "whiskers-latest";
 
@@ -107,6 +105,11 @@ export interface ShapeInput {
 	path?: string;
 	/** `read` with `:raw`: the text is the selected bytes, which paste back into tools, and is left whole. */
 	raw?: boolean;
+	/**
+	 * `eval` whose cell called the `archive` prelude: it printed session text the agent asked to read, left whole up
+	 * to ~12k like a sub-agent's report.
+	 */
+	archive?: boolean;
 	/** `read` of a text file: its path as the agent named it, and the file's own content lines of the window. */
 	read?: {
 		path: string;

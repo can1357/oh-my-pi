@@ -1,30 +1,16 @@
 import { constants as fsConstants } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
+import { AuthStorage } from "@oh-my-pi/pi-ai";
+import { openLocalAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-broker";
 import { getBundledModels } from "@oh-my-pi/pi-catalog";
-import { $which, type FetchImpl, formatBytes, getAgentDbPath, isEnoent } from "@oh-my-pi/pi-utils";
-import {
-	queryBlobBrokerDoctor,
-	queryBlobBrokerProbe,
-	queryBlobBrokerPurge,
-	queryBlobBrokerStatus,
-} from "../blob-broker/service";
+import { $which, type FetchImpl, formatBytes, isEnoent, isRecord } from "@oh-my-pi/pi-utils";
 import {
 	type BlobDestinationId,
 	type BlobDestinationMetadata,
 	BUILTIN_BLOB_DESTINATIONS,
 } from "../blob-broker/destinations";
-import type {
-	BlobBrokerDoctorRequest,
-	BlobBrokerDoctorResponse,
-	BlobBrokerProbeRequest,
-	BlobBrokerProbeResponse,
-	BlobBrokerPurgeRequest,
-	BlobBrokerPurgeResponse,
-	BlobBrokerStatus,
-	BlobBrokerWorkerConfig,
-} from "../blob-broker/protocol";
+import type { BlobBrokerPurgeResponse, BlobBrokerStatus, BlobBrokerWorkerConfig } from "../blob-broker/protocol";
 import {
 	hashProviderFileCredential,
 	parsePersistedProviderFileEntry,
@@ -42,12 +28,18 @@ import {
 	blobBrokerSavingsJournalPath,
 	readBlobBrokerSavingsStatus,
 } from "../blob-broker/savings";
-import { providerFileCachePath, resolveBlobBrokerConfigs } from "../blob-broker/service";
+import {
+	providerFileCachePath,
+	queryBlobBrokerDoctor,
+	queryBlobBrokerProbe,
+	queryBlobBrokerPurge,
+	queryBlobBrokerStatus,
+	resolveBlobBrokerConfigs,
+} from "../blob-broker/service";
+import { cfgImagesUrlsBackends, cfgImagesUrlsEnabled } from "../blob-broker/settings";
 import { createConfiguredUploader } from "../blob-broker/uploaders";
 import { Settings } from "../config/settings";
 import { applyUnpausedProviders, resolveEffectiveSettings } from "../session/auth-broker-config";
-
-import { cfgImagesUrlsBackends, cfgImagesUrlsEnabled } from "../blob-broker/settings";
 
 export const IMAGES_ACTIONS = ["status", "doctor", "probe", "purge"] as const;
 export type ImagesAction = (typeof IMAGES_ACTIONS)[number];
@@ -77,18 +69,16 @@ export interface ImagesProviderFileSnapshot {
 	readonly lastError?: string;
 }
 
-export type ImagesDoctorSeverity = "ok" | "warn" | "error";
-
 export interface ImagesDoctorCheck {
 	readonly name: string;
-	readonly severity: ImagesDoctorSeverity;
+	readonly severity: "ok" | "warn" | "error";
 	readonly detail: string;
 }
 
 export interface ImagesCliDependencies {
 	readonly loadSettings: (projectDir: string) => Promise<Settings>;
 	readonly resolveConfig: (settings: Settings, projectDir: string) => ImagesResolvedConfig;
-	readonly readSavings: (journalPath: string) => Promise<BlobBrokerSavingsStatus>;
+	readonly readSavings: typeof readBlobBrokerSavingsStatus;
 	readonly readProviderFileSnapshot: (indexPath: string) => Promise<ImagesProviderFileSnapshot>;
 	readonly loadProviderFileCache: (indexPath: string) => ProviderFileCache;
 	readonly openAuthStorage: () => Promise<AuthStorage>;
@@ -97,20 +87,10 @@ export interface ImagesCliDependencies {
 		credential: string,
 		fetchImpl: FetchImpl,
 	) => ProviderFileClient | null;
-	readonly queryStatus: (projectDir: string) => Promise<BlobBrokerStatus | null>;
-	readonly queryDoctor: (
-		projectDir: string,
-		request?: BlobBrokerDoctorRequest,
-	) => Promise<BlobBrokerDoctorResponse | null>;
-	readonly queryProbe: (
-		projectDir: string,
-		config: BlobBrokerWorkerConfig,
-		request?: BlobBrokerProbeRequest,
-	) => Promise<BlobBrokerProbeResponse | null>;
-	readonly queryPurge: (
-		projectDir: string,
-		request: BlobBrokerPurgeRequest,
-	) => Promise<BlobBrokerPurgeResponse | null>;
+	readonly queryStatus: typeof queryBlobBrokerStatus;
+	readonly queryDoctor: typeof queryBlobBrokerDoctor;
+	readonly queryProbe: typeof queryBlobBrokerProbe;
+	readonly queryPurge: typeof queryBlobBrokerPurge;
 	readonly which: (binary: string) => string | null;
 	readonly fetch: FetchImpl;
 	readonly writeStdout: (text: string) => void;
@@ -125,10 +105,14 @@ export interface SafeDaemonStatus {
 	readonly recentFetches?: BlobBrokerStatus["recentFetches"];
 }
 
-export interface ImagesStatusResult {
-	readonly action: "status";
-	readonly exitCode: 0;
+/** Fields every completed action reports. */
+interface ImagesActionResult<A extends ImagesAction, Code extends number = 0 | 1> {
+	readonly action: A;
+	readonly exitCode: Code;
 	readonly projectDir: string;
+}
+
+export interface ImagesStatusResult extends ImagesActionResult<"status", 0> {
 	readonly enabled: boolean;
 	readonly backends: readonly BlobDestinationId[];
 	readonly daemon: SafeDaemonStatus;
@@ -136,18 +120,12 @@ export interface ImagesStatusResult {
 	readonly savings: BlobBrokerSavingsStatus;
 }
 
-export interface ImagesDoctorResult {
-	readonly action: "doctor";
-	readonly exitCode: 0 | 1;
-	readonly projectDir: string;
+export interface ImagesDoctorResult extends ImagesActionResult<"doctor"> {
 	readonly healthy: boolean;
 	readonly checks: readonly ImagesDoctorCheck[];
 }
 
-export interface ImagesProbeResult {
-	readonly action: "probe";
-	readonly exitCode: 0 | 1;
-	readonly projectDir: string;
+export interface ImagesProbeResult extends ImagesActionResult<"probe"> {
 	readonly backend?: BlobDestinationId;
 	readonly daemonState: "running" | "stopped";
 	readonly ok: boolean;
@@ -155,14 +133,10 @@ export interface ImagesProbeResult {
 	readonly detail: string;
 }
 
-export interface ImagesDaemonPurgeResult {
-	readonly applied: boolean;
-	readonly purgedBlobs: number;
-	readonly reclaimedBytes: number;
-	readonly attempted: number;
-	readonly deleted: number;
-	readonly errors: readonly string[];
-}
+/** Daemon purge response without publication and remote-delete secrets. */
+export type ImagesDaemonPurgeResult = Readonly<
+	Pick<BlobBrokerPurgeResponse, "applied" | "purgedBlobs" | "reclaimedBytes" | "attempted" | "deleted" | "errors">
+>;
 
 export interface ImagesProviderPurgeResult {
 	readonly selected: number;
@@ -172,10 +146,7 @@ export interface ImagesProviderPurgeResult {
 	readonly errors: readonly string[];
 }
 
-export interface ImagesPurgeResult {
-	readonly action: "purge";
-	readonly exitCode: 0 | 1;
-	readonly projectDir: string;
+export interface ImagesPurgeResult extends ImagesActionResult<"purge"> {
 	readonly applied: boolean;
 	readonly all: boolean;
 	readonly daemon: ImagesDaemonPurgeResult | null;
@@ -195,6 +166,16 @@ export type ImagesCommandResult =
 	| ImagesPurgeResult
 	| ImagesErrorResult;
 
+/** Everything one action needs: the resolved project, its image config, runtime seams, and CLI flags. */
+interface ImagesContext {
+	readonly projectDir: string;
+	readonly config: ImagesResolvedConfig;
+	readonly deps: ImagesCliDependencies;
+	readonly flags: ImagesCommandArgs["flags"];
+}
+
+const PROVIDER_FILE_PROVIDERS = ["openai", "anthropic", "google"] as const satisfies readonly ProviderFileProvider[];
+
 const BINARY_BY_DESTINATION: Readonly<Partial<Record<BlobDestinationId, string>>> = {
 	cloudflared: "cloudflared",
 	"named-cloudflared": "cloudflared",
@@ -208,128 +189,90 @@ const BINARY_BY_DESTINATION: Readonly<Partial<Record<BlobDestinationId, string>>
 	bore: "bore",
 };
 
-function defaultResolveConfig(settings: Settings, projectDir: string): ImagesResolvedConfig {
-	return {
+const MALFORMED_INDEX = { entries: [], lastError: "Malformed provider file cache index" };
+
+async function defaultReadProviderFileSnapshot(indexPath: string): Promise<ImagesProviderFileSnapshot> {
+	let parsed: unknown;
+	try {
+		// fs.readFile keeps the Windows event loop alive until ENOENT is delivered (#13470).
+		parsed = JSON.parse(await fs.readFile(indexPath, "utf8"));
+	} catch (error) {
+		if (isEnoent(error)) return { entries: [] };
+		return error instanceof SyntaxError ? MALFORMED_INDEX : { entries: [], lastError: safeDetail(error) };
+	}
+	if (!isRecord(parsed)) return MALFORMED_INDEX;
+	if (parsed.version !== 1 || !Array.isArray(parsed.entries)) {
+		return { entries: [], lastError: "Unsupported provider file cache index" };
+	}
+	return { entries: parsed.entries.flatMap(value => parsePersistedProviderFileEntry(value) ?? []) };
+}
+
+const DEFAULT_DEPENDENCIES: ImagesCliDependencies = {
+	loadSettings: projectDir => Settings.loadReadOnly({ cwd: projectDir }),
+	resolveConfig: (settings, projectDir) => ({
 		enabled: cfgImagesUrlsEnabled.get(settings),
 		orderedBackends: cfgImagesUrlsBackends.get(settings),
 		configs: resolveBlobBrokerConfigs(settings, projectDir),
 		providerFileCachePath: providerFileCachePath(settings, projectDir),
 		savingsJournalPath: blobBrokerSavingsJournalPath(settings, projectDir),
-	};
-}
-
-function defaultCreateProviderFileClient(
-	provider: ProviderFileProvider,
-	credential: string,
-	fetchImpl: FetchImpl,
-): ProviderFileClient | null {
-	for (const model of getBundledModels(provider)) {
-		const client =
-			provider === "openai"
-				? createOpenAIFileClient(model, credential, fetchImpl)
-				: provider === "anthropic"
-					? createAnthropicFileClient(model, credential, fetchImpl)
-					: createGeminiProviderFileClient(model, credential, fetchImpl);
-		if (client) return client;
-	}
-	return null;
-}
-
-async function defaultOpenAuthStorage(): Promise<AuthStorage> {
-	applyUnpausedProviders(await resolveEffectiveSettings());
-	const store = await SqliteAuthCredentialStore.open(getAgentDbPath());
-	const storage = new AuthStorage(store);
-	await storage.credentials.reload();
-	return storage;
-}
-
-async function defaultReadProviderFileSnapshot(indexPath: string): Promise<ImagesProviderFileSnapshot> {
-	let source: string;
-	try {
-		source = await fs.readFile(indexPath, "utf8");
-	} catch (error) {
-		if (isEnoent(error)) return { entries: [] };
-		return { entries: [], lastError: safeDetail(error) };
-	}
-	try {
-		const parsed = JSON.parse(source) as unknown;
-		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-			return { entries: [], lastError: "Malformed provider file cache index" };
-		}
-		const candidate = parsed as { version?: unknown; entries?: unknown };
-		if (candidate.version !== 1 || !Array.isArray(candidate.entries)) {
-			return { entries: [], lastError: "Unsupported provider file cache index" };
-		}
-		return { entries: candidate.entries.flatMap(value => parsePersistedProviderFileEntry(value) ?? []) };
-	} catch {
-		return { entries: [], lastError: "Malformed provider file cache index" };
-	}
-}
-
-const DEFAULT_DEPENDENCIES: ImagesCliDependencies = {
-	loadSettings: projectDir => Settings.loadReadOnly({ cwd: projectDir }),
-	resolveConfig: defaultResolveConfig,
+	}),
 	readSavings: readBlobBrokerSavingsStatus,
 	readProviderFileSnapshot: defaultReadProviderFileSnapshot,
 	loadProviderFileCache: indexPath => new ProviderFileCache(indexPath),
-	openAuthStorage: defaultOpenAuthStorage,
-	createProviderFileClient: defaultCreateProviderFileClient,
+	openAuthStorage: async () => {
+		applyUnpausedProviders(await resolveEffectiveSettings());
+		const storage = new AuthStorage(await openLocalAuthCredentialStore());
+		await storage.credentials.reload();
+		return storage;
+	},
+	createProviderFileClient: (provider, credential, fetchImpl) => {
+		const create =
+			provider === "openai"
+				? createOpenAIFileClient
+				: provider === "anthropic"
+					? createAnthropicFileClient
+					: createGeminiProviderFileClient;
+		for (const model of getBundledModels(provider)) {
+			const client = create(model, credential, fetchImpl);
+			if (client) return client;
+		}
+		return null;
+	},
 	queryStatus: queryBlobBrokerStatus,
 	queryDoctor: queryBlobBrokerDoctor,
 	queryProbe: queryBlobBrokerProbe,
 	queryPurge: queryBlobBrokerPurge,
 	which: binary => $which(binary) ?? null,
 	fetch: globalThis.fetch,
-	writeStdout: text => {
-		process.stdout.write(text);
-	},
-	writeStderr: text => {
-		process.stderr.write(text);
-	},
+	writeStdout: text => void process.stdout.write(text),
+	writeStderr: text => void process.stderr.write(text),
 };
 
-function dependencies(overrides: Partial<ImagesCliDependencies> | undefined): ImagesCliDependencies {
-	return { ...DEFAULT_DEPENDENCIES, ...overrides };
-}
-
+/** Strips bearer tokens, credential query parameters, and URL paths from untrusted detail text. */
 function safeDetail(value: unknown): string {
 	const message = value instanceof Error ? value.message : String(value);
 	return message
 		.replace(/\bBearer\s+[^\s]+/gi, "Bearer [redacted]")
 		.replace(/([?&](?:access_token|api[_-]?key|key|token)=)[^&#\s]+/gi, "$1[redacted]")
-		.replace(/https?:\/\/[^\s)]+/gi, raw => {
-			try {
-				return new URL(raw).origin;
-			} catch {
-				return "[redacted URL]";
-			}
-		})
+		.replace(/https?:\/\/[^\s)]+/gi, raw => URL.parse(raw)?.origin ?? "[redacted URL]")
 		.slice(0, 500);
-}
-
-function safeBaseUrl(value: string): string | undefined {
-	try {
-		const url = new URL(value);
-		return url.origin;
-	} catch {
-		return undefined;
-	}
 }
 
 function publicStatus(status: BlobBrokerStatus | null): SafeDaemonStatus {
 	if (!status) return { state: "stopped" };
+	const baseUrl = URL.parse(status.baseUrl)?.origin;
 	return {
 		state: "running",
-		...(safeBaseUrl(status.baseUrl) ? { baseUrl: safeBaseUrl(status.baseUrl) } : {}),
+		...(baseUrl ? { baseUrl } : {}),
 		lazy: status.lazy,
 		metrics: status.metrics,
-		recentFetches: status.recentFetches.map(event => ({
-			fetcherId: event.fetcherId,
-			corroborated: event.corroborated,
-			timestamp: event.timestamp,
-			method: event.method,
-			found: event.found,
-			tokenSuffix: event.tokenSuffix,
+		recentFetches: status.recentFetches.map(({ fetcherId, corroborated, timestamp, method, found, tokenSuffix }) => ({
+			fetcherId,
+			corroborated,
+			timestamp,
+			method,
+			found,
+			tokenSuffix,
 		})),
 	};
 }
@@ -355,18 +298,12 @@ function providerFileStatus(indexPath: string, snapshot: ImagesProviderFileSnaps
 	};
 }
 
-async function collectStatus(
-	projectDir: string,
-	config: ImagesResolvedConfig,
-	deps: ImagesCliDependencies,
-): Promise<ImagesStatusResult> {
-	const [daemon, journalSavings, providerFileSnapshot] = await Promise.all([
+async function collectStatus({ projectDir, config, deps }: ImagesContext): Promise<ImagesStatusResult> {
+	const [daemon, journalSavings, snapshot] = await Promise.all([
 		deps.queryStatus(projectDir),
 		deps.readSavings(config.savingsJournalPath),
 		deps.readProviderFileSnapshot(config.providerFileCachePath),
 	]);
-	const providerFiles = providerFileStatus(config.providerFileCachePath, providerFileSnapshot);
-	const savings = daemon?.savings ?? journalSavings;
 	return {
 		action: "status",
 		exitCode: 0,
@@ -374,22 +311,55 @@ async function collectStatus(
 		enabled: config.enabled,
 		backends: config.orderedBackends,
 		daemon: publicStatus(daemon),
-		providerFiles,
-		savings,
+		providerFiles: providerFileStatus(config.providerFileCachePath, snapshot),
+		savings: daemon?.savings ?? journalSavings,
 	};
+}
+
+function check(
+	name: string,
+	ok: boolean,
+	okDetail: string,
+	failDetail: string,
+	failSeverity: ImagesDoctorCheck["severity"] = "error",
+): ImagesDoctorCheck {
+	return { name, severity: ok ? "ok" : failSeverity, detail: ok ? okDetail : failDetail };
 }
 
 function configuredValue(value: unknown): boolean {
 	return typeof value === "string" ? value.trim().length > 0 : value !== undefined;
 }
 
+/** Missing required fields or uploader construction error for a configured backend; undefined when usable. */
+function backendConfigProblem(backend: BlobDestinationId, runtime: BlobBrokerWorkerConfig): string | undefined {
+	const metadata: BlobDestinationMetadata = BUILTIN_BLOB_DESTINATIONS[backend];
+	// Serving kinds carry their exposure settings as top-level worker-config fields, while
+	// the registry describes them as option keys; a value in either place is configured.
+	const serveFields: Record<string, string | number | undefined> = {
+		publicBaseUrl: runtime.publicBaseUrl,
+		bindHost: runtime.bindHost,
+		sshTarget: runtime.sshTarget,
+		sshRemotePort: runtime.sshRemotePort,
+	};
+	const missing = [
+		...metadata.options
+			.filter(field => field.required && !configuredValue(runtime.options[field.key] ?? serveFields[field.key]))
+			.map(field => field.key),
+		...metadata.credentials
+			.filter(field => field.required && !configuredValue(runtime.credentials[field.key]))
+			.map(field => field.key),
+	];
+	if (missing.length > 0) return `Missing required fields: ${missing.join(", ")}`;
+	try {
+		createConfiguredUploader(backend, runtime);
+	} catch (error) {
+		return safeDetail(error);
+	}
+	return undefined;
+}
+
 function configChecks(config: ImagesResolvedConfig, deps: ImagesCliDependencies): ImagesDoctorCheck[] {
-	const checks: ImagesDoctorCheck[] = [];
-	checks.push({
-		name: "enabled",
-		severity: config.enabled ? "ok" : "error",
-		detail: config.enabled ? "Image publication is enabled" : "images.urls.enabled is false",
-	});
+	const checks = [check("enabled", config.enabled, "Image publication is enabled", "images.urls.enabled is false")];
 	if (config.orderedBackends.length === 0) {
 		checks.push({ name: "backends", severity: "error", detail: "No image publication backends are configured" });
 	}
@@ -400,58 +370,25 @@ function configChecks(config: ImagesResolvedConfig, deps: ImagesCliDependencies)
 		checks.push({
 			name: `registry:${backend}`,
 			severity: unavailable ? "error" : metadata.status === "requires-account" ? "warn" : "ok",
-			detail: unavailable
-				? `${metadata.label}: ${metadata.reason ?? metadata.status}`
-				: `${metadata.label}: ${metadata.status}`,
+			detail: `${metadata.label}: ${unavailable ? (metadata.reason ?? metadata.status) : metadata.status}`,
 		});
 		const runtime = configByKind.get(backend);
 		if (backend !== "provider-files" && runtime) {
-			// Serving kinds carry their exposure settings as top-level worker-config fields, while
-			// the registry describes them as option keys; a value in either place is configured.
-			const serveFields: Record<string, string | number | undefined> = {
-				publicBaseUrl: runtime.publicBaseUrl,
-				bindHost: runtime.bindHost,
-				sshTarget: runtime.sshTarget,
-				sshRemotePort: runtime.sshRemotePort,
-			};
-			const missingOptions = metadata.options
-				.filter(field => field.required && !configuredValue(runtime.options[field.key] ?? serveFields[field.key]))
-				.map(field => field.key);
-			const missingCredentials = metadata.credentials
-				.filter(field => field.required && !configuredValue(runtime.credentials[field.key]))
-				.map(field => field.key);
-			const missing = [...missingOptions, ...missingCredentials];
-			let runtimeError: string | undefined;
-			if (missing.length === 0) {
-				try {
-					createConfiguredUploader(backend, runtime);
-				} catch (error) {
-					runtimeError = safeDetail(error);
-				}
-			}
-			checks.push({
-				name: `config:${backend}`,
-				severity: missing.length === 0 && runtimeError === undefined ? "ok" : "error",
-				detail:
-					missing.length > 0
-						? `Missing required fields: ${missing.join(", ")}`
-						: (runtimeError ?? "Required configuration is present"),
-			});
+			const problem = backendConfigProblem(backend, runtime);
+			checks.push(
+				check(`config:${backend}`, problem === undefined, "Required configuration is present", problem ?? ""),
+			);
 		}
 		const binary = BINARY_BY_DESTINATION[backend];
 		if (binary) {
-			const found = deps.which(binary);
-			checks.push({
-				name: `binary:${backend}`,
-				severity: found ? "ok" : "error",
-				detail: found ? `${binary} is available` : `${binary} is not on PATH`,
-			});
+			const found = Boolean(deps.which(binary));
+			checks.push(check(`binary:${backend}`, found, `${binary} is available`, `${binary} is not on PATH`));
 		}
 	}
 	return checks;
 }
 
-async function diskChecks(config: ImagesResolvedConfig): Promise<ImagesDoctorCheck[]> {
+function diskChecks(config: ImagesResolvedConfig): Promise<ImagesDoctorCheck[]> {
 	const directories = new Set<string>([
 		path.dirname(config.providerFileCachePath),
 		path.dirname(config.savingsJournalPath),
@@ -459,81 +396,67 @@ async function diskChecks(config: ImagesResolvedConfig): Promise<ImagesDoctorChe
 			item.persist ? [item.persist.blobsDir, path.dirname(item.persist.indexPath)] : [],
 		),
 	]);
-	const checks: ImagesDoctorCheck[] = [];
-	for (const directory of directories) {
-		try {
-			await fs.access(directory, fsConstants.R_OK | fsConstants.W_OK);
-			checks.push({
-				name: "disk",
-				severity: "ok",
-				detail: `Cache directory is readable and writable: ${directory}`,
-			});
-		} catch {
-			checks.push({
-				name: "disk",
-				severity: "warn",
-				detail: `Cache directory is absent or not writable: ${directory}`,
-			});
-		}
-	}
-	return checks;
+	return Promise.all(
+		Array.from(directories, async directory => {
+			const writable = await fs.access(directory, fsConstants.R_OK | fsConstants.W_OK).then(
+				() => true,
+				() => false,
+			);
+			return check(
+				"disk",
+				writable,
+				`Cache directory is readable and writable: ${directory}`,
+				`Cache directory is absent or not writable: ${directory}`,
+				"warn",
+			);
+		}),
+	);
 }
 
-async function collectDoctor(
-	projectDir: string,
-	config: ImagesResolvedConfig,
-	deps: ImagesCliDependencies,
-): Promise<ImagesDoctorResult> {
-	const checks = [...configChecks(config, deps), ...(await diskChecks(config))];
-	if (config.orderedBackends.includes("provider-files")) {
-		let storage: AuthStorage | undefined;
-		try {
-			storage = await deps.openAuthStorage();
-			const authenticated = (["openai", "anthropic", "google"] as const).filter(
-				provider => storage?.keys.source(provider) !== undefined,
-			);
-			checks.push({
-				name: "config:provider-files",
-				severity: authenticated.length > 0 ? "ok" : "error",
-				detail:
-					authenticated.length > 0
-						? `Authentication is available for: ${authenticated.join(", ")}`
-						: "No OpenAI, Anthropic, or Google authentication is available",
-			});
-		} catch {
-			checks.push({
-				name: "config:provider-files",
-				severity: "warn",
-				detail: "Provider authentication storage could not be inspected",
-			});
-		} finally {
-			storage?.close();
-		}
+async function providerAuthCheck(deps: ImagesCliDependencies): Promise<ImagesDoctorCheck> {
+	let storage: AuthStorage | undefined;
+	try {
+		storage = await deps.openAuthStorage();
+		const keys = storage.keys;
+		const authenticated = PROVIDER_FILE_PROVIDERS.filter(provider => keys.source(provider) !== undefined);
+		return check(
+			"config:provider-files",
+			authenticated.length > 0,
+			`Authentication is available for: ${authenticated.join(", ")}`,
+			"No OpenAI, Anthropic, or Google authentication is available",
+		);
+	} catch {
+		return {
+			name: "config:provider-files",
+			severity: "warn",
+			detail: "Provider authentication storage could not be inspected",
+		};
+	} finally {
+		storage?.close();
 	}
+}
+
+async function collectDoctor({ projectDir, config, deps }: ImagesContext): Promise<ImagesDoctorResult> {
+	const checks = [...configChecks(config, deps), ...(await diskChecks(config))];
+	if (config.orderedBackends.includes("provider-files")) checks.push(await providerAuthCheck(deps));
 	const daemon = await deps.queryDoctor(projectDir, { probe: true });
 	if (!daemon) {
 		checks.push({ name: "daemon", severity: "warn", detail: "Image daemon is stopped or unreachable" });
-	} else {
-		for (const check of daemon.checks) {
-			checks.push({
-				name: `daemon:${check.name}`,
-				severity: check.status === "pass" ? "ok" : check.status === "warn" ? "warn" : "error",
-				detail: safeDetail(check.detail),
-			});
-		}
 	}
-	const healthy = !checks.some(check => check.severity === "error");
+	for (const daemonCheck of daemon?.checks ?? []) {
+		checks.push({
+			name: `daemon:${daemonCheck.name}`,
+			severity: daemonCheck.status === "pass" ? "ok" : daemonCheck.status === "warn" ? "warn" : "error",
+			detail: safeDetail(daemonCheck.detail),
+		});
+	}
+	const healthy = !checks.some(item => item.severity === "error");
 	return { action: "doctor", exitCode: healthy ? 0 : 1, projectDir, healthy, checks };
 }
 
-async function collectProbe(
-	projectDir: string,
-	config: ImagesResolvedConfig,
-	timeoutMs: number | undefined,
-	deps: ImagesCliDependencies,
-): Promise<ImagesProbeResult> {
-	const first = config.configs[0];
-	if (!config.enabled || !first) {
+async function collectProbe({ projectDir, config, deps, flags }: ImagesContext): Promise<ImagesProbeResult> {
+	const first = config.enabled ? config.configs[0] : undefined;
+	if (!first) {
 		return {
 			action: "probe",
 			exitCode: 1,
@@ -543,42 +466,26 @@ async function collectProbe(
 			detail: config.enabled ? "No URL backend is configured" : "Image publication is disabled",
 		};
 	}
+	const timeoutMs = flags.timeout === undefined ? undefined : flags.timeout * 1000;
 	const response = await deps.queryProbe(projectDir, first, { timeoutMs });
-	if (!response) {
-		return {
-			action: "probe",
-			exitCode: 1,
-			projectDir,
-			backend: first.kind,
-			daemonState: "stopped",
-			ok: false,
-			detail: "Image daemon could not be started or reached",
-		};
-	}
 	return {
 		action: "probe",
-		exitCode: response.ok ? 0 : 1,
+		exitCode: response?.ok ? 0 : 1,
 		projectDir,
 		backend: first.kind,
-		daemonState: "running",
-		ok: response.ok,
-		durationMs: response.durationMs,
-		detail: safeDetail(response.detail),
+		daemonState: response ? "running" : "stopped",
+		ok: response?.ok ?? false,
+		...(response ? { durationMs: response.durationMs } : {}),
+		detail: response ? safeDetail(response.detail) : "Image daemon could not be started or reached",
 	};
 }
 
-function credentialValues(storage: AuthStorage, provider: ProviderFileProvider): string[] {
-	const values: string[] = [];
-	for (const row of storage.credentials.list(provider)) {
-		const credential = row.credential;
-		if (credential.type === "api_key") values.push(credential.key);
-		else if (credential.access) values.push(credential.access);
-	}
-	return values;
-}
-
 async function credentialForEntry(storage: AuthStorage, entry: ProviderFileCacheEntry): Promise<string | undefined> {
-	const values = credentialValues(storage, entry.provider);
+	const values = storage.credentials
+		.list(entry.provider)
+		.flatMap(({ credential }) =>
+			credential.type === "api_key" ? [credential.key] : credential.access ? [credential.access] : [],
+		);
 	try {
 		const resolved = await storage.keys.get(entry.provider);
 		if (resolved) values.push(resolved);
@@ -589,54 +496,62 @@ async function credentialForEntry(storage: AuthStorage, entry: ProviderFileCache
 }
 
 async function purgeProviderFiles(
+	{ config, deps }: ImagesContext,
 	entries: readonly ProviderFileCacheEntry[],
-	cache: ProviderFileCache | undefined,
 	apply: boolean,
-	deps: ImagesCliDependencies,
 ): Promise<ImagesProviderPurgeResult> {
-	const bytes = entries.reduce((total, entry) => total + entry.handle.bytes, 0);
-	if (!apply || entries.length === 0 || !cache) {
-		return { selected: entries.length, bytes, deleted: 0, skippedAuth: 0, errors: [] };
-	}
+	const result = {
+		selected: entries.length,
+		bytes: entries.reduce((total, entry) => total + entry.handle.bytes, 0),
+		deleted: 0,
+		skippedAuth: 0,
+		errors: [] as string[],
+	};
+	if (!apply || entries.length === 0) return result;
+	const cache = deps.loadProviderFileCache(config.providerFileCachePath);
 	let storage: AuthStorage;
 	try {
 		storage = await deps.openAuthStorage();
 	} catch {
-		return { selected: entries.length, bytes, deleted: 0, skippedAuth: entries.length, errors: [] };
+		return { ...result, skippedAuth: entries.length };
 	}
-	let deleted = 0;
-	let skippedAuth = 0;
-	const errors: string[] = [];
 	try {
 		for (const entry of entries) {
 			const credential = await credentialForEntry(storage, entry);
-			if (!credential) {
-				skippedAuth++;
-				continue;
-			}
-			const client = deps.createProviderFileClient(entry.provider, credential, deps.fetch);
-			if (!client) {
-				skippedAuth++;
+			const client = credential ? deps.createProviderFileClient(entry.provider, credential, deps.fetch) : null;
+			if (!credential || !client) {
+				result.skippedAuth++;
 				continue;
 			}
 			try {
 				await client.delete(entry.handle);
 				cache.delete(entry.provider, credential, entry.contentHash);
-				deleted++;
+				result.deleted++;
 			} catch (error) {
-				errors.push(`${entry.provider}: ${safeDetail(error)}`);
+				result.errors.push(`${entry.provider}: ${safeDetail(error)}`);
 			}
 		}
-		if (deleted > 0) cache.save();
+		if (result.deleted > 0) cache.save();
 	} finally {
 		storage.close();
 	}
-	return { selected: entries.length, bytes, deleted, skippedAuth, errors };
+	return result;
 }
 
-function publicPurgeResponse(response: BlobBrokerPurgeResponse | null): ImagesDaemonPurgeResult | null {
-	if (!response) return null;
-	return {
+async function collectPurge(context: ImagesContext): Promise<ImagesPurgeResult> {
+	const { projectDir, config, deps } = context;
+	const apply = context.flags.apply === true;
+	const all = context.flags.all === true;
+	const snapshot = await deps.readProviderFileSnapshot(config.providerFileCachePath);
+	const now = Date.now();
+	const selected = snapshot.entries.filter(
+		entry => all || (entry.handle.expiresAt !== undefined && entry.handle.expiresAt <= now),
+	);
+	const [response, purged] = await Promise.all([
+		deps.queryPurge(projectDir, { apply, all, expiredOnly: !all }),
+		purgeProviderFiles(context, selected, apply),
+	]);
+	const daemon: ImagesDaemonPurgeResult | null = response && {
 		applied: response.applied,
 		purgedBlobs: response.purgedBlobs,
 		reclaimedBytes: response.reclaimedBytes,
@@ -644,51 +559,20 @@ function publicPurgeResponse(response: BlobBrokerPurgeResponse | null): ImagesDa
 		deleted: response.deleted,
 		errors: response.errors.map(safeDetail),
 	};
-}
-
-async function collectPurge(
-	projectDir: string,
-	config: ImagesResolvedConfig,
-	apply: boolean,
-	all: boolean,
-	deps: ImagesCliDependencies,
-): Promise<ImagesPurgeResult> {
-	const snapshot = await deps.readProviderFileSnapshot(config.providerFileCachePath);
-	const now = Date.now();
-	const selectedEntries = snapshot.entries.filter(
-		entry => all || (entry.handle.expiresAt !== undefined && entry.handle.expiresAt <= now),
-	);
-	const cache =
-		apply && selectedEntries.length > 0 ? deps.loadProviderFileCache(config.providerFileCachePath) : undefined;
-	const [daemonRaw, providerFilesRaw] = await Promise.all([
-		deps.queryPurge(projectDir, { apply, all, expiredOnly: !all }),
-		purgeProviderFiles(selectedEntries, cache, apply, deps),
-	]);
-	const daemon = publicPurgeResponse(daemonRaw);
-	const providerFiles: ImagesProviderPurgeResult =
-		snapshot.lastError === undefined
-			? providerFilesRaw
-			: { ...providerFilesRaw, errors: [...providerFilesRaw.errors, snapshot.lastError] };
+	const providerFiles =
+		snapshot.lastError === undefined ? purged : { ...purged, errors: [...purged.errors, snapshot.lastError] };
 	const failed =
 		(daemon?.errors.length ?? 0) > 0 || providerFiles.errors.length > 0 || (apply && providerFiles.skippedAuth > 0);
-	return {
-		action: "purge",
-		exitCode: failed ? 1 : 0,
-		projectDir,
-		applied: apply,
-		all,
-		daemon,
-		providerFiles,
-	};
+	return { action: "purge", exitCode: failed ? 1 : 0, projectDir, applied: apply, all, daemon, providerFiles };
 }
 
-function renderStatus(result: ImagesStatusResult): string {
+function renderStatus({ backends, enabled, daemon, savings, providerFiles }: ImagesStatusResult): string[] {
 	const lines = [
-		`Image backends: ${result.backends.length > 0 ? result.backends.join(" → ") : "none"}`,
-		`Enabled: ${result.enabled ? "yes" : "no"}`,
-		`Daemon: ${result.daemon.state}${result.daemon.baseUrl ? ` (${result.daemon.baseUrl})` : ""}`,
+		`Image backends: ${backends.length > 0 ? backends.join(" → ") : "none"}`,
+		`Enabled: ${enabled ? "yes" : "no"}`,
+		`Daemon: ${daemon.state}${daemon.baseUrl ? ` (${daemon.baseUrl})` : ""}`,
 	];
-	const metrics = result.daemon.metrics;
+	const metrics = daemon.metrics;
 	if (metrics) {
 		lines.push(
 			`Blobs: ${metrics.activeBlobs} active (${metrics.eagerBlobs} eager, ${metrics.lazyBlobs} lazy)`,
@@ -698,57 +582,70 @@ function renderStatus(result: ImagesStatusResult): string {
 		);
 	}
 	lines.push(
-		`Bytes saved: ${formatBytes(result.savings.savedBytes)} (${formatBytes(result.savings.inlineBytes)} inline → ${formatBytes(result.savings.referenceBytes)} references)`,
-		`Provider files: ${result.providerFiles.entries} active, ${formatBytes(result.providerFiles.bytes)}`,
+		`Bytes saved: ${formatBytes(savings.savedBytes)} (${formatBytes(savings.inlineBytes)} inline → ${formatBytes(savings.referenceBytes)} references)`,
+		`Provider files: ${providerFiles.entries} active, ${formatBytes(providerFiles.bytes)}`,
 	);
-	for (const event of result.daemon.recentFetches ?? []) {
+	for (const event of daemon.recentFetches ?? []) {
 		lines.push(
 			`Recent fetch: ${event.fetcherId ?? "unknown"}; corroborated=${event.corroborated ? "yes" : "no"}; ${event.method} ${event.found ? "hit" : "miss"}`,
 		);
 	}
-	return `${lines.join("\n")}\n`;
+	return lines;
 }
 
-function renderDoctor(result: ImagesDoctorResult): string {
-	const lines = result.checks.map(check => `[${check.severity.toUpperCase()}] ${check.name}: ${check.detail}`);
-	lines.push(result.healthy ? "Image diagnostics passed." : "Image diagnostics found errors.");
-	return `${lines.join("\n")}\n`;
-}
-
-function renderProbe(result: ImagesProbeResult): string {
-	const duration = result.durationMs === undefined ? "" : ` in ${result.durationMs} ms`;
-	return `Image probe ${result.ok ? "passed" : "failed"}${duration}: ${result.detail}\n`;
-}
-
-function renderPurge(result: ImagesPurgeResult): string {
-	const daemonSelected = result.daemon?.purgedBlobs ?? 0;
-	const daemonBytes = result.daemon?.reclaimedBytes ?? 0;
+function renderPurge({ applied, daemon, providerFiles }: ImagesPurgeResult): string[] {
 	const lines = [
-		result.applied ? "Image purge applied." : "Image purge dry-run; pass --apply to delete.",
-		`Daemon blobs: ${daemonSelected}, ${formatBytes(daemonBytes)}`,
-		`Provider files: ${result.providerFiles.selected} selected, ${result.providerFiles.deleted} deleted, ${formatBytes(result.providerFiles.bytes)}`,
+		applied ? "Image purge applied." : "Image purge dry-run; pass --apply to delete.",
+		`Daemon blobs: ${daemon?.purgedBlobs ?? 0}, ${formatBytes(daemon?.reclaimedBytes ?? 0)}`,
+		`Provider files: ${providerFiles.selected} selected, ${providerFiles.deleted} deleted, ${formatBytes(providerFiles.bytes)}`,
 	];
-	if (result.providerFiles.skippedAuth > 0) {
-		lines.push(
-			`Skipped ${result.providerFiles.skippedAuth} provider file(s): matching authentication was unavailable.`,
-		);
+	if (providerFiles.skippedAuth > 0) {
+		lines.push(`Skipped ${providerFiles.skippedAuth} provider file(s): matching authentication was unavailable.`);
 	}
-	for (const error of result.daemon?.errors ?? []) lines.push(`Daemon error: ${error}`);
-	for (const error of result.providerFiles.errors) lines.push(`Provider error: ${error}`);
-	return `${lines.join("\n")}\n`;
+	for (const error of daemon?.errors ?? []) lines.push(`Daemon error: ${error}`);
+	for (const error of providerFiles.errors) lines.push(`Provider error: ${error}`);
+	return lines;
 }
 
-function renderHuman(result: ImagesCommandResult): string {
-	if ("error" in result) return `images ${result.action}: ${result.error}\n`;
+function renderLines(result: Exclude<ImagesCommandResult, ImagesErrorResult>): string[] {
 	switch (result.action) {
 		case "status":
 			return renderStatus(result);
 		case "doctor":
-			return renderDoctor(result);
-		case "probe":
-			return renderProbe(result);
+			return [
+				...result.checks.map(item => `[${item.severity.toUpperCase()}] ${item.name}: ${item.detail}`),
+				result.healthy ? "Image diagnostics passed." : "Image diagnostics found errors.",
+			];
+		case "probe": {
+			const duration = result.durationMs === undefined ? "" : ` in ${result.durationMs} ms`;
+			return [`Image probe ${result.ok ? "passed" : "failed"}${duration}: ${result.detail}`];
+		}
 		case "purge":
 			return renderPurge(result);
+	}
+}
+
+const COLLECTORS: Record<ImagesAction, (context: ImagesContext) => Promise<ImagesCommandResult>> = {
+	status: collectStatus,
+	doctor: collectDoctor,
+	probe: collectProbe,
+	purge: collectPurge,
+};
+
+async function executeImagesCommand(
+	{ action, flags }: ImagesCommandArgs,
+	deps: ImagesCliDependencies,
+): Promise<ImagesCommandResult> {
+	const timeout = flags.timeout;
+	if (timeout !== undefined && (!Number.isSafeInteger(timeout) || timeout <= 0)) {
+		return { action, exitCode: 2, error: "--timeout must be a positive integer" };
+	}
+	const projectDir = path.resolve(flags.dir ?? process.cwd());
+	try {
+		const config = deps.resolveConfig(await deps.loadSettings(projectDir), projectDir);
+		return await COLLECTORS[action]({ projectDir, config, deps, flags });
+	} catch (error) {
+		return { action, exitCode: 1, error: safeDetail(error) };
 	}
 }
 
@@ -757,47 +654,10 @@ export async function runImagesCommand(
 	args: ImagesCommandArgs,
 	overrides?: Partial<ImagesCliDependencies>,
 ): Promise<ImagesCommandResult> {
-	const deps = dependencies(overrides);
-	let result: ImagesCommandResult;
-	const projectDir = path.resolve(args.flags.dir ?? process.cwd());
-	const timeout = args.flags.timeout;
-	if (timeout !== undefined && (!Number.isSafeInteger(timeout) || timeout <= 0)) {
-		result = { action: args.action, exitCode: 2, error: "--timeout must be a positive integer" };
-	} else {
-		try {
-			const settings = await deps.loadSettings(projectDir);
-			const config = deps.resolveConfig(settings, projectDir);
-			switch (args.action) {
-				case "status":
-					result = await collectStatus(projectDir, config, deps);
-					break;
-				case "doctor":
-					result = await collectDoctor(projectDir, config, deps);
-					break;
-				case "probe":
-					result = await collectProbe(
-						projectDir,
-						config,
-						timeout === undefined ? undefined : timeout * 1000,
-						deps,
-					);
-					break;
-				case "purge":
-					result = await collectPurge(
-						projectDir,
-						config,
-						args.flags.apply === true,
-						args.flags.all === true,
-						deps,
-					);
-					break;
-			}
-		} catch (error) {
-			result = { action: args.action, exitCode: 1, error: safeDetail(error) };
-		}
-	}
+	const deps = { ...DEFAULT_DEPENDENCIES, ...overrides };
+	const result = await executeImagesCommand(args, deps);
 	if (args.flags.json) deps.writeStdout(`${JSON.stringify(result)}\n`);
-	else if ("error" in result) deps.writeStderr(renderHuman(result));
-	else deps.writeStdout(renderHuman(result));
+	else if ("error" in result) deps.writeStderr(`images ${result.action}: ${result.error}\n`);
+	else deps.writeStdout(`${renderLines(result).join("\n")}\n`);
 	return result;
 }

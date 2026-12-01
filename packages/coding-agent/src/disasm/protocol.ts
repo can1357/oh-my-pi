@@ -6,7 +6,7 @@
  * omp processes speak NDJSON {@link HostRequest}s to it over an attached daemon tunnel.
  */
 import { type } from "@oh-my-pi/omptype";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "../tools/tool-errors";
 import { DISASM_BACKEND_IDS, type DisasmBackendId } from "./backend";
 
 /** Daemon unit kind and module name. */
@@ -15,27 +15,6 @@ export const DISASM_UNIT_KIND = "disasm";
 /** Unit key of the database registered under `id` (a `locateDatabase` id). */
 export function disasmUnitKey(backend: DisasmBackendId, id: string): string {
 	return `${backend}:${id}`;
-}
-
-/** Message text of any thrown value, for logs and wire errors. */
-export function errorMessage(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
-}
-
-/** Split a byte stream into LF-delimited UTF-8 lines; empty lines are skipped. */
-export function lineReader(onLine: (line: string) => void): (chunk: Uint8Array) => void {
-	const decoder = new TextDecoder();
-	let buffered = "";
-	return chunk => {
-		buffered += decoder.decode(chunk, { stream: true });
-		let newline = buffered.indexOf("\n");
-		while (newline !== -1) {
-			const line = buffered.slice(0, newline).trim();
-			buffered = buffered.slice(newline + 1);
-			if (line) onLine(line);
-			newline = buffered.indexOf("\n");
-		}
-	};
 }
 
 /** Portable reference to one live database incarnation, safe to pass to another agent or process. */

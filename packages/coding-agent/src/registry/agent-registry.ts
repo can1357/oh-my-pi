@@ -10,12 +10,13 @@
  */
 
 import { logger } from "@oh-my-pi/pi-utils";
+import type { MCPToolGrant } from "../mcp/manager";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
+import type { AiuTotals } from "../session/aiu-billing";
 import { AgentAwaits, type AgentAwaitsApi } from "./agent-awaits";
-import { oneLineLabel } from "@oh-my-pi/pi-tui/tools/task";
-
-import { MAIN_AGENT_ID, type AgentStatus, type AgentMetricsSummary } from "@oh-my-pi/pi-tui/overlays/agent-hub-types";
-import { noteAgentArrival } from "@oh-my-pi/pi-tui/overlays/agent-identity";
+import { oneLineLabel } from "../task/task-details";
+import { type AgentMetricsSummary, type AgentStatus, MAIN_AGENT_ID } from "./agent-hub-types";
+import { noteAgentArrival } from "../ui/tools/agent-identity";
 export { MAIN_AGENT_ID };
 export type { AgentStatus, AgentMetricsSummary };
 
@@ -53,7 +54,11 @@ export interface AgentHistorySummary {
 	metrics?: AgentMetricsSummary;
 	/** Cumulative own-session assistant and model_usage cost, excluding nested task results. */
 	directCost?: number;
+	/** Cumulative own-session AI credits (assistant and model_usage calls), excluding nested task results. */
+	directAiu?: AiuTotals;
 	readOnly?: boolean;
+	/** Id of the main session whose subagent tree this agent belongs to, recorded at spawn or restore. */
+	rootSessionId?: string;
 	/** Durable task output artifact, when the executor wrote one. */
 	outputPath?: string;
 	/** Captured isolated-worktree patch, when patch capture succeeded. */
@@ -62,7 +67,15 @@ export interface AgentHistorySummary {
 	branchName?: string;
 	/** Captured nested-repo patches (`<id>.nested-<n>-<path>.patch`), one per nested repository the agent changed. */
 	nestedPatchPaths?: string[];
+	/**
+	 * The MCP tools the agent's view saw when its session last closed (see `MCPManagerApi.closeToolScope`);
+	 * its revive reopens exactly that view. A view with none shares {@link NO_MCP_TOOL_GRANTS}.
+	 */
+	mcpToolGrants?: readonly MCPToolGrant[];
 }
+
+/** The grants of every record whose MCP view had none: one frozen array, not one per record. */
+const NO_MCP_TOOL_GRANTS: readonly MCPToolGrant[] = Object.freeze([]);
 
 export interface AgentRef {
 	id: string;
@@ -71,6 +84,8 @@ export interface AgentRef {
 	displayName: string;
 	kind: AgentKind;
 	parentId?: string;
+	/** Identity of the live spawner, independent of its registry name. */
+	parentSessionKey?: string;
 	status: AgentStatus;
 	/** Null exactly when parked/aborted. */
 	session: AgentSessionHandle | null;
@@ -118,6 +133,8 @@ export interface RegisterInput {
 	displayName: string;
 	kind: AgentKind;
 	parentId?: string;
+	/** Live identity of the session that spawned this agent. */
+	parentSessionKey?: string;
 	session: AgentSessionHandle | null;
 	sessionFile?: string | null;
 	status?: AgentStatus;
@@ -143,6 +160,16 @@ export interface AgentRegistryApi {
 	registerIfAvailable(input: RegisterInput, expected: AgentRef | null): AgentRef | undefined;
 	/** Start a fresh `parked` generation for the killed ref `expected`. */
 	reopen(id: string, expected: AgentRef): AgentRef | undefined;
+	/**
+	 * Reserve `id` for a fresh launch in one step, or confirm a reservation. Without `token`: when no launch holds a
+	 * reservation of `id` and no agent holds it, reserve it and return a new token; a parked agent without a session
+	 * lets the reservation through, since only `freeAgentIdForSpawn`, which the launch runs while it holds the
+	 * reservation, can tell a dead one it reclaims from one that is revivable (a refusal there releases the
+	 * reservation). Else `undefined`. With `token`: `token` when it holds the reservation of `id`, else `undefined`.
+	 */
+	reserveLaunch(id: string, token?: string): string | undefined;
+	/** Release the launch reservation of `id` when `token` holds it. */
+	releaseLaunch(id: string, token: string): void;
 	/** Attach transcript-derived identity and telemetry without changing lifecycle state. */
 	setHistory(id: string, history: AgentHistorySummary, expectedSessionFile?: string): boolean;
 	/** Transition `id` to `status` when it still matches `expected`. */
@@ -166,8 +193,8 @@ export interface AgentRegistryApi {
 	unregister(id: string, expected?: AgentRefExpectation): boolean;
 	/** The current ref for `id`. */
 	get(id: string): AgentRef | undefined;
-	/** Every registered ref. */
-	list(): AgentRef[];
+	/** Every registered ref, in registration order; a shared snapshot, so never mutate it. */
+	list(): readonly AgentRef[];
 	/** Every alive non-advisor agent except `id`. */
 	listVisibleTo(id: string): AgentRef[];
 	/** Whether a ref's claimed running state is corroborated by its attached live session's open run. */
@@ -200,9 +227,13 @@ export class AgentRegistry implements AgentRegistryApi {
 	}
 
 	readonly #refs = new Map<string, AgentRef>();
+	/** {@link list}'s snapshot until a ref is added or removed. */
+	#snapshot: readonly AgentRef[] | undefined;
 	readonly #listeners = new Set<RegistryListener>();
 	/** Last generation minted for a ref object of this registry. */
 	#generation = 0;
+	/** Launch reservations: the token of the launch holding each reserved id. */
+	readonly #launches = new Map<string, string>();
 	/** Which of these agents are blocked until others finish. */
 	readonly awaits: AgentAwaitsApi = new AgentAwaits();
 
@@ -223,6 +254,7 @@ export class AgentRegistry implements AgentRegistryApi {
 			displayName: input.displayName,
 			kind: input.kind,
 			parentId: input.parentId,
+			parentSessionKey: input.parentSessionKey,
 			status: input.status ?? "running",
 			session: input.session,
 			sessionFile: input.sessionFile ?? null,
@@ -234,6 +266,7 @@ export class AgentRegistry implements AgentRegistryApi {
 		};
 		Object.defineProperty(ref, kMintedRef, { value: true });
 		this.#refs.set(ref.id, ref);
+		this.#snapshot = undefined;
 		// Name colours follow arrival order; a re-registered or restored ref keeps its original `createdAt`.
 		if (ref.kind === "sub") noteAgentArrival(ref.id, ref.createdAt);
 		this.#emit({ type: "registered", ref });
@@ -252,6 +285,21 @@ export class AgentRegistry implements AgentRegistryApi {
 		return current === expected && current.status === "parked" && !current.session ? current : undefined;
 	}
 
+	reserveLaunch(id: string, token?: string): string | undefined {
+		const held = this.#launches.get(id);
+		if (token !== undefined) return held === token ? token : undefined;
+		if (held !== undefined) return undefined;
+		const current = this.#refs.get(id);
+		if (current && (current.status !== "parked" || current.session)) return undefined;
+		const reserved = crypto.randomUUID();
+		this.#launches.set(id, reserved);
+		return reserved;
+	}
+
+	releaseLaunch(id: string, token: string): void {
+		if (this.#launches.get(id) === token) this.#launches.delete(id);
+	}
+
 	/**
 	 * Start a fresh `parked` generation for a killed (`aborted`, detached) ref so
 	 * {@link AgentLifecycleManager.ensureLive} can rebuild it from its transcript.
@@ -267,6 +315,7 @@ export class AgentRegistry implements AgentRegistryApi {
 			displayName: current.displayName,
 			kind: current.kind,
 			parentId: current.parentId,
+			parentSessionKey: current.parentSessionKey,
 			session: null,
 			sessionFile: current.sessionFile,
 			status: "parked",
@@ -298,6 +347,16 @@ export class AgentRegistry implements AgentRegistryApi {
 		) {
 			definedHistory.directCost = Math.max(previousDirectCost, incomingDirectCost);
 		}
+		const previousAiu = ref.history?.directAiu;
+		const incomingAiu = definedHistory.directAiu;
+		if (expectedSessionFile !== undefined && previousAiu && incomingAiu) {
+			definedHistory.directAiu = {
+				nano: Math.max(previousAiu.nano, incomingAiu.nano),
+				unknownCalls: Math.max(previousAiu.unknownCalls, incomingAiu.unknownCalls),
+			};
+		}
+		// Every empty grant list, a worker's copy included, becomes the one shared array.
+		if (definedHistory.mcpToolGrants?.length === 0) definedHistory.mcpToolGrants = NO_MCP_TOOL_GRANTS;
 		ref.history = { ...ref.history, ...definedHistory };
 		this.#emit({ type: "metadata_changed", ref });
 		return true;
@@ -417,8 +476,11 @@ export class AgentRegistry implements AgentRegistryApi {
 		ref.session = session;
 		if (sessionFile !== undefined) {
 			// A replacement transcript starts a new cumulative-cost identity.
-			if (ref.sessionFile !== sessionFile && ref.history?.directCost !== undefined) {
-				ref.history = { ...ref.history, directCost: undefined };
+			if (
+				ref.sessionFile !== sessionFile &&
+				(ref.history?.directCost !== undefined || ref.history?.directAiu !== undefined)
+			) {
+				ref.history = { ...ref.history, directCost: undefined, directAiu: undefined };
 			}
 			ref.sessionFile = sessionFile;
 		}
@@ -437,6 +499,7 @@ export class AgentRegistry implements AgentRegistryApi {
 		const ref = this.#refs.get(id);
 		if (!ref || !this.#matchesExpected(ref, expected)) return false;
 		this.#refs.delete(id);
+		this.#snapshot = undefined;
 		this.#emit({ type: "removed", ref });
 		return true;
 	}
@@ -445,8 +508,9 @@ export class AgentRegistry implements AgentRegistryApi {
 		return this.#refs.get(id);
 	}
 
-	list(): AgentRef[] {
-		return [...this.#refs.values()];
+	list(): readonly AgentRef[] {
+		this.#snapshot ??= Object.freeze([...this.#refs.values()]);
+		return this.#snapshot;
 	}
 
 	/**

@@ -1,11 +1,10 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { untilAborted, withTimeout } from "@oh-my-pi/pi-utils";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { hasFsCode, untilAborted, withTimeout } from "@oh-my-pi/pi-utils";
+import { throwIfAborted, ToolError } from "../tool-errors";
 import type { BunFile } from "bun";
 import type { ElementHandle, Page, Realm } from "puppeteer-core";
-import { throwIfAborted } from "../tool-errors";
 
 declare module "puppeteer-core" {
 	interface Frame {
@@ -174,7 +173,7 @@ function processAlive(pid: number): boolean {
 		process.kill(pid, 0);
 		return true;
 	} catch (error) {
-		return error instanceof Error && "code" in error && error.code === "EPERM";
+		return hasFsCode(error, "EPERM");
 	}
 }
 
@@ -252,10 +251,7 @@ export class UploadStaging {
 		if (this.#route) return Promise.resolve(this.#route);
 		this.#checking ??= this.#checkRoute(page)
 			.then(
-				({ route, decided }) => {
-					if (decided) this.#route = route;
-					return route;
-				},
+				route => (this.#route = route),
 				(): UploadRoute => "contents",
 			)
 			.finally(() => {
@@ -304,7 +300,8 @@ export class UploadStaging {
 		return this.#directory;
 	}
 
-	async #checkRoute(page: Page): Promise<{ route: UploadRoute; decided: boolean }> {
+	/** The route the browser proved; rejects when the check decided nothing. */
+	async #checkRoute(page: Page): Promise<UploadRoute> {
 		const token = crypto.randomUUID();
 		// Its own folder, so a tab that never stages a file leaves no staging folder behind.
 		const checkDirectory = await fs.mkdtemp(path.join(os.tmpdir(), `omp-uploads-${process.pid}-check-`));
@@ -319,8 +316,7 @@ export class UploadStaging {
 					await setFileInputPaths(input, [tokenPath]);
 				} catch (error) {
 					// Chrome refuses every path to a client without file access (a relay extension by default).
-					if (error instanceof Error && error.message.includes("Not allowed"))
-						return { route: "contents", decided: true };
+					if (error instanceof Error && error.message.includes("Not allowed")) return "contents";
 					throw error;
 				}
 				const text = await withTimeout(
@@ -329,12 +325,12 @@ export class UploadStaging {
 					"upload route check read timed out",
 				);
 				// Chrome took the path but read nothing or something else: it sees another machine's file system.
-				return { route: text === token ? "paths" : "contents", decided: true };
+				return text === token ? "paths" : "contents";
 			} finally {
 				await picker.dispose().catch(() => undefined);
 			}
 		} finally {
-			await fs.rm(checkDirectory, { recursive: true, force: true }).catch(() => undefined);
+			await removeUploadStaging(checkDirectory);
 		}
 	}
 }

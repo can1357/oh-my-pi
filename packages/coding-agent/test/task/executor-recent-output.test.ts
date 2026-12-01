@@ -9,57 +9,42 @@
  *
  *   tail.slice(-8192).split("\n").filter(l => l.trim()).slice(-8).reverse()
  *
- * covering arbitrary chunk boundaries, blank/whitespace-only lines, tail
- * truncation (partial first line), Unicode code-unit slicing, message_start
- * resets, message_update content replacement, cancellation, and the final
- * flush. Snapshot arrays must also stay immutable after later refreshes.
+ * covering blank/whitespace-only lines, tail truncation (partial first line),
+ * Unicode code-unit slicing, message_start resets, message_update content
+ * replacement, cancellation, and the final flush. Snapshot arrays must also
+ * stay immutable after later refreshes.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as os from "node:os";
 import type { AssistantMessage, AssistantMessageEvent, TextContent, ToolCall } from "@oh-my-pi/pi-ai";
-import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
-import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
-import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
-import { TRUNCATE_LENGTHS } from "@oh-my-pi/pi-tui/render/render-utils";
-import type { AgentProgress, AgentStreaming } from "@oh-my-pi/pi-tui/tools/task";
+import { type ExecutorOptions, runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
+import type { AgentProgress, AgentStreaming } from "@oh-my-pi/pi-coding-agent/task/task-details";
+import { TASK_SUBAGENT_PROGRESS_CHANNEL } from "@oh-my-pi/pi-coding-agent/task/types";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
-import { createSessionDefaults } from "../helpers/session-defaults";
+import { TRUNCATE_LENGTHS } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
+import { executorOptions, fakeSession, mockCreateAgentSession, yieldEnd } from "../helpers/ucodingagen9";
 
 const TAIL_BYTES = 8 * 1024;
 
-/**
- * Reference model: the pre-optimization algorithm, recomputed eagerly from the
- * same raw-tail state machine (append + cap, content replace, reset). Any
- * observed snapshot must equal `expected()` of the events delivered so far.
- */
+afterEach(() => {
+	vi.restoreAllMocks();
+});
+
+/** Reference model: the pre-optimization algorithm, recomputed eagerly from the same raw-tail state machine. */
 class RecentOutputReference {
 	tail = "";
 
-	append(text: string): void {
+	append(text: string | null): void {
 		if (!text) return;
 		this.tail += text;
-		if (this.tail.length > TAIL_BYTES) {
-			this.tail = this.tail.slice(-TAIL_BYTES);
-		}
+		if (this.tail.length > TAIL_BYTES) this.tail = this.tail.slice(-TAIL_BYTES);
 	}
 
 	replace(texts: ReadonlyArray<string | null>): void {
 		this.tail = "";
-		for (const text of texts) {
-			if (!text) continue;
-			this.tail += text;
-			if (this.tail.length > TAIL_BYTES) {
-				this.tail = this.tail.slice(-TAIL_BYTES);
-			}
-		}
-	}
-
-	reset(): void {
-		this.tail = "";
+		for (const text of texts) this.append(text);
 	}
 
 	expected(): string[] {
@@ -81,224 +66,123 @@ type Op =
 	/** tool start+end pair — tool_execution_end flushes progress synchronously. */
 	| { kind: "observe" };
 
-interface Observation {
-	got: string[];
-	want: string[];
-}
+const delta = (text: string): Op => ({ kind: "delta", text });
+const OBSERVE: Op = { kind: "observe" };
+const RESET: Op = { kind: "reset" };
 
-interface ScenarioResult {
-	observations: Observation[];
-	tools: Array<string | undefined>;
-	toolSnapshots: Array<
-		Pick<AgentProgress, "currentTool" | "currentToolArgs" | "currentToolIntent" | "lastIntent" | "recentTools">
-	>;
-	/** Snapshot arrays captured by reference + a deep copy taken at observation time. */
-	immutability: Array<{ live: string[]; copy: string[] }>;
-	exitCode: number;
-	finalWant: string[];
-}
+type ToolSnapshot = Pick<AgentProgress, "currentTool" | "currentToolArgs" | "currentToolIntent" | "recentTools">;
 
-// AssistantMessage requires api/provider/usage/stopReason the executor never
-// reads on this path; cast documents the deliberate structural test double.
-function assistantMessage(content: TextContent[]): AssistantMessage {
-	return { role: "assistant", content } as AssistantMessage;
-}
+const partial = (...content: AssistantMessage["content"]) => ({ role: "assistant", content }) as AssistantMessage;
+const update = (assistantMessageEvent: AssistantMessageEvent, message = partial()) =>
+	({ type: "message_update", message, assistantMessageEvent }) as AgentSessionEvent;
+const deltaEvent = (delta: string) => update({ type: "text_delta", contentIndex: 0, delta, partial: partial() });
+const thinkingEvent = update({ type: "thinking_delta", contentIndex: 0, delta: "hmm", partial: partial() });
+const resetEvent = { type: "message_start", message: partial() } as AgentSessionEvent;
 
-function deltaEvent(delta: string): AgentSessionEvent {
-	// `partial` is unread by the executor's message_update handling; single
-	// cast keeps the test double minimal (same rationale as assistantMessage).
-	return {
-		type: "message_update",
-		message: assistantMessage([]),
-		assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta, partial: assistantMessage([]) },
-	} as AgentSessionEvent;
-}
-
-function replaceEvent(texts: Array<string | null>): AgentSessionEvent {
-	const content = texts.map(text =>
-		text === null ? ({ type: "image", data: "", mimeType: "image/png" } as unknown) : { type: "text", text },
-	);
-	// No assistantMessageEvent → executor takes the content-replacement path.
-	return {
-		type: "message_update",
-		message: { role: "assistant", content },
-	} as AgentSessionEvent;
-}
-
-function resetEvent(): AgentSessionEvent {
-	return { type: "message_start", message: assistantMessage([]) } as AgentSessionEvent;
-}
-
-function toolPair(idx: number): AgentSessionEvent[] {
+/** Start and end events of one tool call; `intent` rides the start, the rest overrides the end. */
+function toolCall(
+	id: string,
+	toolName: string,
+	args: Record<string, unknown> = {},
+	{ intent, ...end }: Record<string, unknown> = {},
+) {
 	return [
-		{ type: "tool_execution_start", toolCallId: `obs-${idx}`, toolName: "read", args: {} },
-		{
-			type: "tool_execution_end",
-			toolCallId: `obs-${idx}`,
-			toolName: "read",
-			result: { content: [{ type: "text", text: "ok" }] },
-			isError: false,
-		},
+		{ type: "tool_execution_start", toolCallId: id, toolName, args, ...(intent ? { intent } : {}) },
+		{ type: "tool_execution_end", toolCallId: id, toolName, result: { content: [] }, isError: false, ...end },
 	] as AgentSessionEvent[];
 }
+const toolPair = (idx: number) =>
+	toolCall(`obs-${idx}`, "read", {}, { result: { content: [{ type: "text", text: "ok" }] } });
 
-function yieldEvents(): AgentSessionEvent[] {
-	return [
-		{ type: "tool_execution_start", toolCallId: "final-yield", toolName: "yield", args: {} },
-		{
-			type: "tool_execution_end",
-			toolCallId: "final-yield",
-			toolName: "yield",
-			result: {
-				content: [{ type: "text", text: "Result submitted." }],
-				details: { status: "success", data: { ok: true } },
-			},
-			isError: false,
-		},
-	] as AgentSessionEvent[];
-}
-
-interface MockSessionControls {
-	session: AgentSession;
-	/** Resolves once prompt() has emitted every scripted event. */
-	emitted: Promise<void>;
-}
-
-function createScriptedSession(
-	script: (emit: (event: AgentSessionEvent) => void) => Promise<void>,
-): MockSessionControls {
-	const listeners: Array<(event: AgentSessionEvent) => void> = [];
-	const emit = (event: AgentSessionEvent) => {
-		// oxlint-disable-next-line unicorn/no-useless-spread -- listeners may change during dispatch
-		for (const listener of [...listeners]) listener(event);
-	};
-	const emittedGate = Promise.withResolvers<void>();
+/**
+ * Run a subagent whose prompt plays `script`, then a terminal yield unless the script returns `false`. `setup` runs
+ * inside session creation, where a fresh spawn registers its agent.
+ */
+async function runScripted(
+	script: (emit: (event: AgentSessionEvent) => void) => unknown,
+	overrides: Partial<ExecutorOptions> = {},
+	setup?: (session: AgentSession) => void,
+) {
 	let aborted = false;
-	const session = {
-		...createSessionDefaults(),
-		state: { messages: [] },
-		agent: { state: { systemPrompt: ["test"] } },
-		model: undefined,
-		extensionRunner: undefined,
-		sessionManager: { appendSessionInit: () => {} },
-		getActiveToolNames: () => ["read", "yield"],
-		getEnabledToolNames: () => ["read", "yield"],
-		getToolByName: () => undefined,
-		subscribe: (listener: (event: AgentSessionEvent) => void) => {
-			listeners.push(listener);
-			return () => {
-				const index = listeners.indexOf(listener);
-				if (index >= 0) listeners.splice(index, 1);
-			};
+	const fake = fakeSession({
+		onPrompt: async handle => {
+			if ((await script(handle.emit)) === false) return;
+			handle.emit({ type: "tool_execution_start", toolCallId: "final-yield", toolName: "yield", args: {} });
+			handle.emit(yieldEnd({ ok: true }, { id: "final-yield" }));
 		},
-		prompt: async () => {
-			await script(emit);
-			emittedGate.resolve();
-			return true;
-		},
-		abort: async () => {
+		onAbort: () => {
 			aborted = true;
 		},
-		isAborted: () => aborted,
-	};
-	// AgentSession is a concrete class; the executor consumes only this
-	// structural subset. Deliberate documented test-double escape hatch,
-	// mirroring test/task/executor-pass-through.test.ts.
-	return { session: session as unknown as AgentSession, emitted: emittedGate.promise };
+		extra: { isAborted: () => aborted },
+	});
+	mockCreateAgentSession(() => {
+		setup?.(fake.session);
+		return fake.session;
+	});
+	return runSubprocess(
+		executorOptions({ description: "recent-output scenario", eventBus: new EventBus(), ...overrides }),
+	);
 }
 
-const agent: AgentDefinition = {
-	name: "task",
-	description: "test",
-	systemPrompt: "test",
-	source: "bundled",
-};
-
-async function runScenario(
-	ops: Op[],
-	options?: { abortAfterOps?: boolean; events?: AgentSessionEvent[] },
-): Promise<ScenarioResult> {
+async function runScenario(ops: Op[], options: { abortAfterOps?: boolean; events?: AgentSessionEvent[] } = {}) {
 	const ref = new RecentOutputReference();
-	const observations: Observation[] = [];
+	const observations: Array<{ got: string[]; want: string[]; live: string[] }> = [];
 	const tools: Array<string | undefined> = [];
-	const toolSnapshots: ScenarioResult["toolSnapshots"] = [];
-	const immutability: Array<{ live: string[]; copy: string[] }> = [];
+	const toolSnapshots: ToolSnapshot[] = [];
 	const abortController = new AbortController();
 
-	const { session } = createScriptedSession(async emit => {
-		for (const op of ops) {
-			// Reference state advances BEFORE delivery: processEvent is synchronous,
-			// so any onProgress fired during emit() observes exactly this state.
-			switch (op.kind) {
-				case "delta":
+	const result = await runScripted(
+		emit => {
+			for (const op of ops) {
+				// Reference state advances BEFORE delivery: any onProgress fired during emit() observes it.
+				if (op.kind === "delta") {
 					ref.append(op.text);
 					emit(deltaEvent(op.text));
-					break;
-				case "replace":
+				} else if (op.kind === "replace") {
 					ref.replace(op.texts);
-					emit(replaceEvent(op.texts));
-					break;
-				case "reset":
-					ref.reset();
-					emit(resetEvent());
-					break;
-				case "observe":
+					const content = op.texts.map(text =>
+						text === null ? { type: "image", data: "", mimeType: "image/png" } : { type: "text", text },
+					);
+					// No assistantMessageEvent → executor takes the content-replacement path.
+					emit({ type: "message_update", message: { role: "assistant", content } } as AgentSessionEvent);
+				} else if (op.kind === "reset") {
+					ref.replace([]);
+					emit(resetEvent);
+				} else {
 					for (const event of toolPair(observations.length)) emit(event);
-					break;
+				}
 			}
-		}
-		for (const event of options?.events ?? []) emit(event);
-		if (options?.abortAfterOps) {
+			for (const event of options.events ?? []) emit(event);
+			if (!options.abortAfterOps) return;
 			abortController.abort();
-			return;
-		}
-		for (const event of yieldEvents()) emit(event);
-	});
-
-	vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue({ session } as CreateAgentSessionResult);
-
-	const result = await runSubprocess({
-		cwd: "/tmp",
-		agent,
-		task: "equivalence scenario",
-		description: "recent-output equivalence",
-		index: 0,
-		id: `recent-output-${Math.random().toString(36).slice(2)}`,
-		settings: Settings.isolated(),
-		modelRegistry: { refresh: async () => {} } as ModelRegistry,
-		enableLsp: false,
-		signal: abortController.signal,
-		eventBus: new EventBus(),
-		onProgress: (progress: AgentProgress) => {
-			tools.push(progress.currentTool);
-			toolSnapshots.push({
-				currentTool: progress.currentTool,
-				currentToolArgs: progress.currentToolArgs,
-				currentToolIntent: progress.currentToolIntent,
-				lastIntent: progress.lastIntent,
-				recentTools: progress.recentTools.slice(),
-			});
-			observations.push({ got: [...progress.recentOutput], want: ref.expected() });
-			immutability.push({ live: progress.recentOutput, copy: [...progress.recentOutput] });
+			return false;
 		},
-	});
-
-	return { observations, tools, toolSnapshots, immutability, exitCode: result.exitCode, finalWant: ref.expected() };
+		{
+			signal: abortController.signal,
+			onProgress: progress => {
+				tools.push(progress.currentTool);
+				toolSnapshots.push({ ...progress, recentTools: progress.recentTools.slice() });
+				observations.push({ got: [...progress.recentOutput], want: ref.expected(), live: progress.recentOutput });
+			},
+		},
+	);
+	const finished = (tool: string) => toolSnapshots.find(snapshot => snapshot.recentTools[0]?.tool === tool);
+	return { observations, tools, toolSnapshots, finished, exitCode: result.exitCode, finalWant: ref.expected() };
 }
 
-function expectAllMatch(result: ScenarioResult, minObservations: number): void {
+async function expectAllMatch(ops: Op[], minObservations: number, options?: { abortAfterOps?: boolean }) {
+	const result = await runScenario(ops, options);
+	expect(result.exitCode === 0).toBe(!options?.abortAfterOps);
 	expect(result.observations.length).toBeGreaterThanOrEqual(minObservations);
 	for (const [index, obs] of result.observations.entries()) {
-		// Index in message aids debugging without a custom matcher.
 		expect({ index, lines: obs.got }).toEqual({ index, lines: obs.want });
+		// Older snapshots must never be mutated by later refreshes.
+		expect(obs.live).toEqual(obs.got);
 	}
 	// Final flush (finalizeRunResult → scheduleProgress(true)) sees full-stream state.
-	const last = result.observations[result.observations.length - 1];
-	expect(last.got).toEqual(result.finalWant);
-	// Older snapshots must never be mutated by later refreshes.
-	for (const snap of result.immutability) {
-		expect(snap.live).toEqual(snap.copy);
-	}
+	const last = result.observations.at(-1)?.got;
+	expect(last).toEqual(result.finalWant);
+	return { ...result, last };
 }
 
 /** Deterministic PRNG (mulberry32) for the property-style scenario. */
@@ -311,97 +195,50 @@ function mulberry32(seed: number): () => number {
 		return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
 	};
 }
+
 describe("tool argument preview semantics", () => {
-	afterEach(() => vi.restoreAllMocks());
-
-	it("does not reinterpret another tool's input as an edit path", async () => {
-		const result = await runScenario([], {
-			events: [
-				{
-					type: "tool_execution_start",
-					toolCallId: "custom-1",
-					toolName: "custom-search",
-					args: { input: "[draft]", query: "real query" },
-				},
-			],
-		});
-		expect(result.toolSnapshots.find(p => p.currentTool === "custom-search")?.currentToolArgs).toBe("real query");
-	});
-
-	it("extracts apply_patch wire-alias paths in executor progress", async () => {
-		const input = ["*** Begin Patch", "*** Update File: src/aliased.ts", "@@", "-old", "+new", "*** End Patch"].join(
-			"\n",
-		);
-		const result = await runScenario([], {
-			events: [
-				{
-					type: "tool_execution_start",
-					toolCallId: "apply-patch-1",
-					toolName: "apply_patch",
-					args: { input },
-				},
-			],
-		});
-
-		const active = result.toolSnapshots.find(snapshot => snapshot.currentTool === "apply_patch");
-		expect(active?.currentToolArgs).toBe("src/aliased.ts");
-	});
-
-	it("shortens home paths before bounding the argument preview", async () => {
-		const home = os.homedir();
-		// Fits the preview bound only once the home directory is shortened; bounding the raw command first
-		// would cut the path inside the home directory or its descendant.
-		const filler = "x".repeat(TRUNCATE_LENGTHS.CONTENT - "echo  ~/private/file".length);
-		const result = await runScenario([], {
-			events: [
-				{
-					type: "tool_execution_start",
-					toolCallId: "bash-1",
-					toolName: "bash",
-					args: { command: `echo ${filler} ${home}/private/file` },
-				},
-			],
-		});
-		const active = result.toolSnapshots.find(p => p.currentTool === "bash");
-		expect(active?.currentToolArgs).toBe(`echo ${filler} ~/private/file`);
+	// Fits the preview bound only once the home directory is shortened: bounding first would cut the path.
+	const filler = "x".repeat(TRUNCATE_LENGTHS.CONTENT - "echo  ~/private/file".length);
+	it.each([
+		[
+			"does not reinterpret another tool's input as an edit path",
+			"custom-search",
+			{ input: "[draft]", query: "real query" },
+			"real query",
+		],
+		[
+			"extracts apply_patch wire-alias paths",
+			"apply_patch",
+			{ input: "*** Begin Patch\n*** Update File: src/aliased.ts\n@@\n-old\n+new\n*** End Patch" },
+			"src/aliased.ts",
+		],
+		[
+			"shortens home paths before bounding the preview",
+			"bash",
+			{ command: `echo ${filler} ${os.homedir()}/private/file` },
+			`echo ${filler} ~/private/file`,
+		],
+	])("%s", async (_name, toolName, args, preview) => {
+		const result = await runScenario([], { events: [toolCall("t-1", toolName, args)[0]!] });
+		expect(result.toolSnapshots.find(p => p.currentTool === toolName)?.currentToolArgs).toBe(preview);
 	});
 
 	it("bounds large arguments in both active and completed progress snapshots", async () => {
 		const result = await runScenario([], {
-			events: [
-				{
-					type: "tool_execution_start",
-					toolCallId: "large",
-					toolName: "bash",
-					args: { command: `echo ${"payload ".repeat(20_000)}` },
-				},
-				{
-					type: "tool_execution_end",
-					toolCallId: "large",
-					toolName: "bash",
-					result: { content: [] },
-					isError: false,
-				},
-			],
+			events: toolCall("large", "bash", { command: `echo ${"payload ".repeat(20_000)}` }),
 		});
-		const active = result.toolSnapshots.find(p => p.currentTool === "bash")!;
-		const completed = result.toolSnapshots.find(p => p.recentTools[0]?.tool === "bash")!;
-		expect(active.currentToolArgs).toContain("echo payload");
-		expect(active.currentToolArgs!.length).toBeLessThanOrEqual(TRUNCATE_LENGTHS.CONTENT);
-		expect(completed.recentTools[0].args.length).toBeLessThanOrEqual(TRUNCATE_LENGTHS.CONTENT);
+		const active = result.toolSnapshots.find(p => p.currentTool === "bash");
+		expect(active?.currentToolArgs).toContain("echo payload");
+		expect(active?.currentToolArgs?.length).toBeLessThanOrEqual(TRUNCATE_LENGTHS.CONTENT);
+		expect(result.finished("bash")?.recentTools[0]?.args.length).toBeLessThanOrEqual(TRUNCATE_LENGTHS.CONTENT);
 	});
 });
 
 describe("streaming progress", () => {
-	afterEach(() => vi.restoreAllMocks());
-
 	it("publishes what the model writes before a call runs: reasoning, prose, then the call until it runs", async () => {
 		// Each event lands past the coalescing window, so each publishes its own snapshot.
 		let clock = 10_000;
 		vi.spyOn(Date, "now").mockImplementation(() => (clock += 200));
-		const partial = (...content: AssistantMessage["content"]) => ({ role: "assistant", content }) as AssistantMessage;
-		const update = (assistantMessageEvent: AssistantMessageEvent): AgentSessionEvent =>
-			({ type: "message_update", message: partial(), assistantMessageEvent }) as AgentSessionEvent;
 		const write = (args: Record<string, unknown>): ToolCall => ({
 			type: "toolCall",
 			id: "write-1",
@@ -411,7 +248,7 @@ describe("streaming progress", () => {
 		const prose: TextContent = { type: "text", text: "Next, the norm test" };
 		const written = write({ i: "Write the norm test.", path: "tests/test_norm.py", content: "import os" });
 		const steps: AgentSessionEvent[] = [
-			resetEvent(),
+			resetEvent,
 			update({ type: "thinking_delta", contentIndex: 0, delta: "plan", partial: partial() }),
 			deltaEvent(prose.text),
 			update({ type: "toolcall_start", contentIndex: 1, partial: partial(prose, write({})) }),
@@ -427,30 +264,16 @@ describe("streaming progress", () => {
 		];
 		let latest: AgentProgress | undefined;
 		const seen: Array<Pick<AgentProgress, "streaming" | "currentTool">> = [];
-		const { session } = createScriptedSession(async emit => {
-			for (const event of steps) {
-				emit(event);
-				seen.push({ streaming: latest?.streaming, currentTool: latest?.currentTool });
-			}
-			for (const event of yieldEvents()) emit(event);
-		});
-		vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue({ session } as CreateAgentSessionResult);
 
-		await runSubprocess({
-			cwd: "/tmp",
-			agent,
-			task: "streaming scenario",
-			description: "streaming progress",
-			index: 0,
-			id: `streaming-${Math.random().toString(36).slice(2)}`,
-			settings: Settings.isolated(),
-			modelRegistry: { refresh: async () => {} } as ModelRegistry,
-			enableLsp: false,
-			eventBus: new EventBus(),
-			onProgress: progress => {
-				latest = progress;
+		await runScripted(
+			emit => {
+				for (const event of steps) {
+					emit(event);
+					seen.push({ streaming: latest?.streaming, currentTool: latest?.currentTool });
+				}
 			},
-		});
+			{ onProgress: progress => (latest = progress) },
+		);
 
 		const call: AgentStreaming = {
 			kind: "call",
@@ -472,11 +295,156 @@ describe("streaming progress", () => {
 	});
 });
 
-describe("recentOutput event-sequence equivalence (deferred reconstruction)", () => {
-	afterEach(() => {
-		vi.restoreAllMocks();
+describe("clock-only progress", () => {
+	it("skips snapshots that change only durationMs, keeps real changes, flushes and a heartbeat", async () => {
+		// Every step lands past the coalescing window, so only the clock-only rule can hold a snapshot back.
+		let clock = 10_000;
+		vi.spyOn(Date, "now").mockImplementation(() => clock);
+		const pause = { type: "agent_pause", messages: [] } as unknown as AgentSessionEvent;
+		const steps: Array<[string, number, AgentSessionEvent]> = [
+			["first thinking", 200, thinkingEvent],
+			["thinking again", 200, thinkingEvent],
+			["prose", 200, deltaEvent("hello")],
+			["empty delta", 200, deltaEvent("")],
+			["heartbeat", 5_000, deltaEvent("")],
+			["pause", 200, pause],
+			["unchanged flush", 200, pause],
+		];
+		const durations: number[] = [];
+		let busFrames = 0;
+		const emitted: Array<{ label: string; count: number; durationMs?: number }> = [];
+		const eventBus = new EventBus();
+		eventBus.on(TASK_SUBAGENT_PROGRESS_CHANNEL, () => busFrames++);
+
+		await runScripted(
+			emit => {
+				for (const [label, advance, event] of steps) {
+					clock += advance;
+					const before = durations.length;
+					emit(event);
+					const count = durations.length - before;
+					emitted.push(count > 0 ? { label, count, durationMs: durations.at(-1) } : { label, count });
+				}
+			},
+			{ eventBus, onProgress: progress => durations.push(progress.durationMs) },
+		);
+
+		// Each emitted snapshot, the heartbeat included, carries the time of its step.
+		expect(emitted).toEqual([
+			{ label: "first thinking", count: 1, durationMs: 200 },
+			{ label: "thinking again", count: 0 },
+			{ label: "prose", count: 1, durationMs: 600 },
+			{ label: "empty delta", count: 0 },
+			{ label: "heartbeat", count: 1, durationMs: 5_800 },
+			{ label: "pause", count: 1, durationMs: 6_000 },
+			{ label: "unchanged flush", count: 1, durationMs: 6_200 },
+		]);
+		// The progress channel carries exactly the snapshots onProgress sees.
+		expect(busFrames).toBe(durations.length);
 	});
 
+	it("keeps the agent registry's last activity current while clock-only snapshots are dropped", async () => {
+		let clock = 10_000;
+		vi.spyOn(Date, "now").mockImplementation(() => clock);
+		const id = "liveness";
+		const seen: Array<{ emitted: boolean; lastActivity: number | undefined; at: number }> = [];
+		let emits = 0;
+
+		try {
+			await runScripted(
+				emit => {
+					for (const event of toolCall("t-1", "read", {}, { intent: "Reading the config" })) emit(event);
+					// Each thinking delta lands past the coalescing window and well inside the heartbeat.
+					for (let step = 0; step < 3; step++) {
+						clock += 1_000;
+						const before = emits;
+						emit(thinkingEvent);
+						seen.push({
+							emitted: emits > before,
+							lastActivity: AgentRegistry.global().get(id)?.lastActivity,
+							at: clock,
+						});
+					}
+				},
+				{ id, onProgress: () => emits++ },
+				// Session creation registers the spawned agent.
+				session => AgentRegistry.global().register({ id, displayName: id, kind: "sub", session }),
+			);
+		} finally {
+			AgentRegistry.global().unregister(id);
+		}
+
+		// The first thinking delta starts the stream (a real change); the rest only advance the clock.
+		expect(seen.map(step => step.emitted)).toEqual([true, false, false]);
+		for (const step of seen) expect(step.lastActivity).toBe(step.at);
+	});
+
+	it("leaves an emitted snapshot's recent tools unchanged when a later tool ends", async () => {
+		const snapshots: AgentProgress[] = [];
+		await runScripted(
+			emit => {
+				for (const event of [...toolPair(0), ...toolPair(1)]) emit(event);
+			},
+			{ onProgress: progress => snapshots.push(progress) },
+		);
+		expect(snapshots.find(progress => progress.recentTools.length > 0)?.recentTools).toHaveLength(1);
+	});
+
+	it("re-reads a streamed call's arguments at most once per coalescing window while its snapshots are dropped", async () => {
+		let clock = 10_000;
+		vi.spyOn(Date, "now").mockImplementation(() => clock);
+		// The streamed call's arguments count their reads: each preview refresh parses them.
+		let argumentReads = 0;
+		const input = { path: "src/a.ts", content: "x" };
+		const call = {
+			type: "toolCall",
+			id: "write-1",
+			name: "write",
+			get arguments() {
+				argumentReads++;
+				return input;
+			},
+		} as unknown as ToolCall;
+		const message = partial(call);
+		const start = update({ type: "toolcall_start", contentIndex: 0, partial: message }, message);
+		const delta = update({ type: "toolcall_delta", contentIndex: 0, delta: "x", partial: message }, message);
+		// The preview never changes, so every snapshot after the first is clock-only and dropped.
+		const steps: Array<[string, number, AgentSessionEvent]> = [
+			["call starts", 200, start],
+			["next window", 200, delta],
+			["same window", 10, delta],
+			["same window", 10, delta],
+			["same window", 10, delta],
+			["next window", 200, delta],
+		];
+		let emits = 0;
+		const seen: Array<{ label: string; refreshed: boolean; emitted: boolean }> = [];
+
+		await runScripted(
+			emit => {
+				for (const [label, advance, event] of steps) {
+					clock += advance;
+					const reads = argumentReads;
+					const before = emits;
+					emit(event);
+					seen.push({ label, refreshed: argumentReads > reads, emitted: emits > before });
+				}
+			},
+			{ onProgress: () => emits++ },
+		);
+
+		expect(seen).toEqual([
+			{ label: "call starts", refreshed: true, emitted: true },
+			{ label: "next window", refreshed: true, emitted: false },
+			{ label: "same window", refreshed: false, emitted: false },
+			{ label: "same window", refreshed: false, emitted: false },
+			{ label: "same window", refreshed: false, emitted: false },
+			{ label: "next window", refreshed: true, emitted: false },
+		]);
+	});
+});
+
+describe("recentOutput event-sequence equivalence (deferred reconstruction)", () => {
 	it("publishes fast tool starts even within the progress coalescing window", async () => {
 		vi.spyOn(Date, "now").mockReturnValue(10_000);
 		const result = await runScenario([{ kind: "delta", text: "Reading" }, { kind: "observe" }, { kind: "observe" }]);
@@ -487,264 +455,176 @@ describe("recentOutput event-sequence equivalence (deferred reconstruction)", ()
 		}
 	});
 
-	it("keeps another concurrent tool running and attributes each completion to its call", async () => {
-		for (const finishReadFirst of [true, false]) {
-			const readEvents = toolPair(1);
-			readEvents[0] = {
-				type: "tool_execution_start",
-				toolCallId: "obs-1",
-				toolName: "read",
-				args: { path: "src/one.ts" },
-				intent: "Reading the first file",
-			};
-			const searchEvents: AgentSessionEvent[] = [
-				{
-					type: "tool_execution_start",
-					toolCallId: "search-2",
-					toolName: "grep",
-					args: { pattern: "needle" },
-					intent: "Searching for the symbol",
-				},
-				{
-					type: "tool_execution_end",
-					toolCallId: "search-2",
-					toolName: "grep",
-					result: { content: [] },
-					isError: true,
-				},
-			];
-			const events = [
-				readEvents[0],
-				searchEvents[0],
-				...(finishReadFirst ? [readEvents[1], searchEvents[1]] : [searchEvents[1], readEvents[1]]),
-			];
-			const result = await runScenario([], { events });
-			expect(result.exitCode).toBe(0);
-			const finishedName = finishReadFirst ? "read" : "grep";
-			const afterFirst = result.toolSnapshots.find(snapshot => snapshot.recentTools[0]?.tool === finishedName);
-			expect(afterFirst?.currentTool).toBe(finishReadFirst ? "grep" : "read");
-			expect(afterFirst?.currentToolArgs).toBe(finishReadFirst ? "needle" : "src/one.ts");
-			// The row shows the surviving call's own intent, not the other call's.
-			expect(afterFirst?.currentToolIntent).toBe(
-				finishReadFirst ? "Searching for the symbol" : "Reading the first file",
+	it.each([true, false])(
+		"keeps another concurrent tool running and attributes each completion (read first: %p)",
+		async finishReadFirst => {
+			const [readStart, readEnd] = toolCall(
+				"obs-1",
+				"read",
+				{ path: "src/one.ts" },
+				{ intent: "Reading the first file" },
 			);
-			expect(afterFirst?.recentTools[0]).toMatchObject({
-				tool: finishedName,
-				args: finishReadFirst ? "src/one.ts" : "needle",
-				intent: finishReadFirst ? "Reading the first file" : "Searching for the symbol",
-				isError: !finishReadFirst,
-			});
-		}
-	});
-
-	it("extracts source and destination paths across supported edit modes", async () => {
-		for (const args of [
-			{
-				input: "*** Begin Patch\n[src/one.ts#A1B2]\nPUT 1.=1:\n+private body\n[src/two.ts#C3D4]\nCUT 2.=2\n*** End Patch",
-			},
-			{ input: "*** Begin Patch\n[src/one.ts#A1B2]\nMV src/two.ts\n*** End Patch" },
-			{
-				input: "*** Begin Patch\n*** Update File: src/one.ts\n@@\n [draft]\n-old body\n+private body\n*** Delete File: src/two.ts\n*** End Patch",
-			},
-			{
-				input: "*** Begin Patch\n*** Update File: src/one.ts\n*** Move to: src/two.ts\n@@\n-old\n+new\n*** End Patch",
-			},
-			{
-				input: "*** Begin Patch\n*** Edit File: src/one.ts\n*** Find\n[draft]\n*** Replace\nprivate body\n*** Edit File: src/two.ts\n*** Find\nold\n*** Replace\nnew\n*** End Patch",
-			},
-			{ path: "src/one.ts", edits: [{ op: "update", rename: "src/two.ts", diff: "@@\n-old\n+new" }] },
-		]) {
+			const [searchStart, searchEnd] = toolCall(
+				"search-2",
+				"grep",
+				{ pattern: "needle" },
+				{ intent: "Searching for the symbol", isError: true },
+			);
 			const result = await runScenario([], {
-				events: [
-					{ type: "tool_execution_start", toolCallId: "edit-1", toolName: "edit", args },
-					{
-						type: "tool_execution_end",
-						toolCallId: "edit-1",
-						toolName: "edit",
-						result: { content: [] },
-						isError: false,
-					},
-				],
+				events: [readStart!, searchStart!, ...(finishReadFirst ? [readEnd!, searchEnd!] : [searchEnd!, readEnd!])],
 			});
-			expect(result.exitCode).toBe(0);
-			expect(result.toolSnapshots.find(snapshot => snapshot.currentTool === "edit")?.currentToolArgs).toBe(
-				"src/one.ts, src/two.ts",
-			);
-			expect(
-				result.toolSnapshots.find(snapshot => snapshot.recentTools[0]?.tool === "edit")?.recentTools[0],
-			).toMatchObject({
-				tool: "edit",
-				args: "src/one.ts, src/two.ts",
-				argsKey: "path",
+			const read = { tool: "read", args: "src/one.ts", intent: "Reading the first file", isError: false };
+			const grep = { tool: "grep", args: "needle", intent: "Searching for the symbol", isError: true };
+			const [done, running] = finishReadFirst ? [read, grep] : [grep, read];
+
+			const afterFirst = result.finished(done.tool);
+			// The row shows the surviving call's own intent, not the other call's.
+			expect(afterFirst).toMatchObject({
+				currentTool: running.tool,
+				currentToolArgs: running.args,
+				currentToolIntent: running.intent,
 			});
-		}
+			expect(afterFirst?.recentTools[0]).toMatchObject(done);
+		},
+	);
+
+	it.each([
+		{
+			input: "*** Begin Patch\n[src/one.ts#A1B2]\nPUT 1.=1:\n+private body\n[src/two.ts#C3D4]\nCUT 2.=2\n*** End Patch",
+		},
+		{ input: "*** Begin Patch\n[src/one.ts#A1B2]\nMV src/two.ts\n*** End Patch" },
+		{
+			input: "*** Begin Patch\n*** Update File: src/one.ts\n@@\n [draft]\n-old body\n+private body\n*** Delete File: src/two.ts\n*** End Patch",
+		},
+		{ input: "*** Begin Patch\n*** Update File: src/one.ts\n*** Move to: src/two.ts\n@@\n-old\n+new\n*** End Patch" },
+		{
+			input: "*** Begin Patch\n*** Edit File: src/one.ts\n*** Find\n[draft]\n*** Replace\nprivate body\n*** Edit File: src/two.ts\n*** Find\nold\n*** Replace\nnew\n*** End Patch",
+		},
+		{ path: "src/one.ts", edits: [{ op: "update", rename: "src/two.ts", diff: "@@\n-old\n+new" }] },
+	])("extracts source and destination paths across edit modes (%#)", async args => {
+		const result = await runScenario([], { events: toolCall("edit-1", "edit", args) });
+		expect(result.toolSnapshots.find(snapshot => snapshot.currentTool === "edit")?.currentToolArgs).toBe(
+			"src/one.ts, src/two.ts",
+		);
+		expect(result.finished("edit")?.recentTools[0]).toMatchObject({
+			tool: "edit",
+			args: "src/one.ts, src/two.ts",
+			argsKey: "path",
+		});
 	});
 
-	it("matches the reference across arbitrary chunk boundaries and blank lines", async () => {
-		const corpus = "first line\n\n  \nsecond line\nthird\t line \n\n\nfourth\npartial trailing";
-		const sizes = [1, 3, 7, 2, 11, 5, 1, 13, 4];
-		const ops: Op[] = [];
-		let offset = 0;
-		let sizeIdx = 0;
-		while (offset < corpus.length) {
-			const size = sizes[sizeIdx % sizes.length];
-			sizeIdx++;
-			ops.push({ kind: "delta", text: corpus.slice(offset, offset + size) });
-			offset += size;
-			ops.push({ kind: "observe" });
-		}
-		const result = await runScenario(ops);
-		expect(result.exitCode).toBe(0);
-		expectAllMatch(result, corpus.length / 13);
-		// Sanity: the scenario actually produced visible lines.
-		const last = result.observations[result.observations.length - 1];
-		expect(last.got[0]).toBe("partial trailing");
-		expect(last.got).toContain("third\t line ");
+	it("counts the lines a finished edit changed, by its result's diff, and nothing for failures or other tools", async () => {
+		const end = (isError: boolean) => ({
+			result: { content: [], details: { diff: "+1|added\n+2|added too\n-3|gone\n 4|kept" } },
+			isError,
+		});
+		const result = await runScenario([], {
+			events: [
+				...toolCall("ok", "edit", { path: "src/one.ts" }, end(false)),
+				...toolCall("bad", "edit", { path: "src/one.ts" }, end(true)),
+				...toolCall("other", "read", { path: "src/one.ts" }, end(false)),
+			],
+		});
+		const finished = result.finished("read")?.recentTools ?? [];
+		expect(finished.map(({ tool, isError, added, removed }) => ({ tool, isError, added, removed }))).toEqual([
+			{ tool: "read", isError: false, added: undefined, removed: undefined },
+			{ tool: "edit", isError: true, added: undefined, removed: undefined },
+			{ tool: "edit", isError: false, added: 2, removed: 1 },
+		]);
 	});
 
-	it("preserves partial-first-line semantics across tail truncation", async () => {
-		const ops: Op[] = [];
-		// One line far longer than the cap: recentOutput[0] must be the code-unit
-		// suffix of the tail, not the whole line.
-		ops.push({ kind: "delta", text: `HEAD-${"x".repeat(9000)}` });
-		ops.push({ kind: "observe" });
-		// Then structured lines pushing the cut point through line boundaries.
-		for (let i = 0; i < 40; i++) {
-			ops.push({ kind: "delta", text: `line-${i}-${"y".repeat(97)}\n` });
-			if (i % 7 === 0) ops.push({ kind: "observe" });
-		}
-		ops.push({ kind: "observe" });
-		const result = await runScenario(ops);
-		expect(result.exitCode).toBe(0);
-		expectAllMatch(result, 6);
-	});
-
-	it("slices by UTF-16 code units across astral characters at the cap", async () => {
-		const ops: Op[] = [];
-		// Surrogate pairs (𝄞 = 2 code units) so the -8192 cut can land mid-pair.
-		ops.push({ kind: "delta", text: "𝄞".repeat(4000) });
-		ops.push({ kind: "observe" });
-		ops.push({ kind: "delta", text: `\né-ü-𝄞 mixed ${"𝄞".repeat(150)}\n` });
-		ops.push({ kind: "delta", text: "z".repeat(300) });
-		ops.push({ kind: "observe" });
-		const result = await runScenario(ops);
-		expect(result.exitCode).toBe(0);
-		expectAllMatch(result, 2);
-	});
-
-	it("handles exact 8192-code-unit cap boundaries and lone surrogates", async () => {
-		const ops: Op[] = [];
-		// Fill the tail to exactly the cap: 16 x (511 chars + "\n") = 8192 units.
-		const line = "L".repeat(511);
-		for (let i = 0; i < 16; i++) ops.push({ kind: "delta", text: `${line}\n` });
-		ops.push({ kind: "observe" }); // tail.length === 8192 — no truncation yet
-		ops.push({ kind: "delta", text: "x" }); // 8193 — cut exactly one leading unit
-		ops.push({ kind: "observe" });
-		// A high surrogate split from its low half across chunk boundaries, then
-		// an unpaired high surrogate that stays lone in the tail.
-		ops.push({ kind: "delta", text: "\uD83D" });
-		ops.push({ kind: "observe" });
-		ops.push({ kind: "delta", text: "\uDE00 paired-now\n" });
-		ops.push({ kind: "delta", text: "lone-tail \uD800" });
-		ops.push({ kind: "observe" });
-		// Land the cap cut mid-pair: 64 astral pairs then 8191 filler units leave
-		// exactly one unit (a lone low surrogate) of the emoji run in the tail.
-		ops.push({ kind: "delta", text: "😀".repeat(64) });
-		ops.push({ kind: "delta", text: "z".repeat(TAIL_BYTES - 1) });
-		ops.push({ kind: "observe" });
-		const result = await runScenario(ops);
-		expect(result.exitCode).toBe(0);
-		expectAllMatch(result, 5);
-	});
-
-	it("resets on assistant message_start and replaces on content updates", async () => {
+	it("matches the reference across tail truncation, the exact cap, and UTF-16 code-unit cuts", async () => {
 		const ops: Op[] = [
-			{ kind: "delta", text: "old stream line\nmore old\n" },
-			{ kind: "observe" },
-			{ kind: "reset" },
-			{ kind: "observe" },
-			{ kind: "delta", text: "fresh after reset\n" },
-			{ kind: "observe" },
+			// One line far longer than the cap: recentOutput[0] must be the code-unit suffix of the tail.
+			delta(`HEAD-${"x".repeat(9000)}`),
+			OBSERVE,
+			// Then structured lines pushing the cut point through line boundaries.
+			...Array.from({ length: 40 }, (_, i) => [
+				delta(`line-${i}-${"y".repeat(97)}\n`),
+				...(i % 7 ? [] : [OBSERVE]),
+			]).flat(),
+			OBSERVE,
+			// Surrogate pairs (𝄞 = 2 code units) so the -8192 cut can land mid-pair.
+			RESET,
+			delta("𝄞".repeat(4000)),
+			OBSERVE,
+			delta(`\né-ü-𝄞 mixed ${"𝄞".repeat(150)}\n`),
+			delta("z".repeat(300)),
+			OBSERVE,
+			// Fill the tail to exactly the cap (16 x 512 units), then cut exactly one leading unit.
+			RESET,
+			...Array.from({ length: 16 }, () => delta(`${"L".repeat(511)}\n`)),
+			OBSERVE,
+			delta("x"),
+			OBSERVE,
+			// A high surrogate split from its low half across chunks, then an unpaired one that stays lone.
+			delta("\uD83D"),
+			OBSERVE,
+			delta("\uDE00 paired-now\n"),
+			delta("lone-tail \uD800"),
+			OBSERVE,
+			// 64 astral pairs then 8191 filler units leave exactly one lone low surrogate of the run in the tail.
+			delta("😀".repeat(64)),
+			delta("z".repeat(TAIL_BYTES - 1)),
+			OBSERVE,
+		];
+		await expectAllMatch(ops, 13);
+	});
+
+	it("resets on message_start, replaces on content updates, and keeps whitespace-only trailing segments", async () => {
+		const ops: Op[] = [
+			delta("old stream line\nmore old\n"),
+			OBSERVE,
+			RESET,
+			OBSERVE,
+			delta("fresh after reset\n"),
+			OBSERVE,
 			{ kind: "replace", texts: ["replaced A\n", null, "", "replaced B\npartial C"] },
-			{ kind: "observe" },
-			{ kind: "delta", text: " extended" },
-			{ kind: "observe" },
+			OBSERVE,
+			delta(" extended"),
+			OBSERVE,
 			{ kind: "replace", texts: [null, ""] },
-			{ kind: "observe" },
-			{ kind: "delta", text: "after empty replace" },
-			{ kind: "observe" },
+			OBSERVE,
+			// Whitespace-only trailing segments make the last line unrepresentable until real text arrives.
+			...["line1\n   ", "\t ", "x", "\n\n \n"].flatMap(text => [delta(text), OBSERVE]),
 		];
-		const result = await runScenario(ops);
-		expect(result.exitCode).toBe(0);
-		expectAllMatch(result, 7);
-		// The reset actually cleared: post-reset observation saw [].
-		const emptyObserved = result.observations.some(obs => obs.want.length === 0 && obs.got.length === 0);
-		expect(emptyObserved).toBe(true);
-	});
-
-	it("handles whitespace-only trailing segments (unrepresentable last line)", async () => {
-		const ops: Op[] = [
-			{ kind: "delta", text: "line1\n   " },
-			{ kind: "observe" },
-			{ kind: "delta", text: "\t " },
-			{ kind: "observe" },
-			{ kind: "delta", text: "x" },
-			{ kind: "observe" },
-			{ kind: "delta", text: "\n\n \n" },
-			{ kind: "observe" },
-		];
-		const result = await runScenario(ops);
-		expect(result.exitCode).toBe(0);
-		expectAllMatch(result, 4);
-		const last = result.observations[result.observations.length - 1];
-		expect(last.got).toEqual(["   \t x", "line1"]);
+		const result = await expectAllMatch(ops, 10);
+		// The reset actually cleared: a post-reset observation saw [].
+		expect(result.observations.some(obs => obs.want.length === 0 && obs.got.length === 0)).toBe(true);
+		expect(result.last).toEqual(["   \t x", "line1"]);
 	});
 
 	it("final flush on cancellation reflects the full delivered stream", async () => {
 		const ops: Op[] = [
-			{ kind: "delta", text: "work in progress\nsecond line" },
-			{ kind: "observe" },
-			{ kind: "delta", text: " grows without another observe boundary\ntail line" },
+			delta("work in progress\nsecond line"),
+			OBSERVE,
+			delta(" grows without another observe boundary\ntail line"),
 		];
-		const result = await runScenario(ops, { abortAfterOps: true });
-		expect(result.exitCode).not.toBe(0);
-		expectAllMatch(result, 2);
-		const last = result.observations[result.observations.length - 1];
-		expect(last.got[0]).toBe("tail line");
+		expect((await expectAllMatch(ops, 2, { abortAfterOps: true })).last?.[0]).toBe("tail line");
 	});
 
 	it("property: seeded random chunk/reset/replace sequences match at every emission", async () => {
 		const rand = mulberry32(0x5eed);
 		const alphabet = ["a", "b", " ", "\t", "\n", "é", "𝄞", "0", "\n\n", "word ", "line\n"];
+		const pick = () => alphabet[Math.floor(rand() * alphabet.length)]!;
 		const ops: Op[] = [];
 		for (let i = 0; i < 400; i++) {
 			const roll = rand();
 			if (roll < 0.02) {
 				ops.push({ kind: "reset" });
 			} else if (roll < 0.05) {
-				const texts: Array<string | null> = [];
 				const blocks = 1 + Math.floor(rand() * 3);
-				for (let b = 0; b < blocks; b++) {
-					texts.push(
-						rand() < 0.2
-							? null
-							: alphabet[Math.floor(rand() * alphabet.length)].repeat(1 + Math.floor(rand() * 40)),
-					);
-				}
+				const texts = Array.from({ length: blocks }, () =>
+					rand() < 0.2 ? null : pick().repeat(1 + Math.floor(rand() * 40)),
+				);
 				ops.push({ kind: "replace", texts });
 			} else {
-				let chunk = "";
 				const pieces = 1 + Math.floor(rand() * 24);
-				for (let p = 0; p < pieces; p++) {
-					chunk += alphabet[Math.floor(rand() * alphabet.length)];
-				}
-				ops.push({ kind: "delta", text: chunk });
+				ops.push({ kind: "delta", text: Array.from({ length: pieces }, pick).join("") });
 			}
 			if (i % 17 === 0) ops.push({ kind: "observe" });
 		}
 		ops.push({ kind: "observe" });
-		const result = await runScenario(ops);
-		expect(result.exitCode).toBe(0);
-		expectAllMatch(result, 20);
+		await expectAllMatch(ops, 20);
 	});
 });

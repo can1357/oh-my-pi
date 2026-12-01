@@ -1,6 +1,6 @@
 import { logger } from "@oh-my-pi/pi-utils";
 import { getAgentDir } from "@oh-my-pi/pi-utils/dirs";
-import { shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
+import { shortenPath } from "../utils/render-utils";
 import { memoryNoticeErrorText } from "../memory-backend/messages";
 import { findPersistedRecall, persistRecall } from "../memory-backend/recall-entry";
 import type { MemoryPromptPreparation } from "../memory-backend/types";
@@ -11,6 +11,7 @@ import type { HindsightConfig } from "./config";
 import {
 	composeRecallQuery,
 	formatMemories,
+	HINDSIGHT_RECALL_MAX_QUERY_TOKENS,
 	type HindsightMessage,
 	prepareRetentionTranscript,
 	sliceLastTurnsByUserBoundary,
@@ -22,7 +23,7 @@ import {
 	resolveSeedsForScope,
 	tryLoadMentalModelsBlock,
 } from "./mental-models";
-import { countUserTurns, extractMessages } from "./transcript";
+import { countUserTurns, extractMessages, retentionStart } from "./transcript";
 import { type DrainResult, HindsightOutbox, type RetainInput } from "./outbox";
 
 /** `notice` source of Hindsight recall/retain failures; print mode writes these to stderr. */
@@ -482,9 +483,12 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	async #retainIfDue(): Promise<void> {
 		if (!this.config.autoRetain) return;
 		// Cheap gate first: most turn ends are not retain turns, so skip text extraction.
-		const userTurns = countUserTurns(this.session.sessionManager);
+		const manager = this.session.sessionManager;
+		const entries = manager.getEntries();
+		const start = retentionStart(entries, manager.getHeader?.());
+		const userTurns = countUserTurns(entries, start);
 		if (userTurns - this.lastRetainedTurn < this.config.retainEveryNTurns) return;
-		const messages = extractMessages(this.session.sessionManager);
+		const messages = extractMessages(entries, start);
 		if (messages.length === 0) return;
 
 		try {
@@ -507,13 +511,15 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		}
 	}
 
-	/** `/memory enqueue`: retain the whole transcript now, after any in-flight retain settles. */
+	/** `/memory enqueue`: rebuild retention for the current session, after any in-flight retain settles. */
 	forceRetainCurrentSession(): Promise<void> {
 		return this.#requestRetain(true);
 	}
 
 	async #forceRetain(): Promise<void> {
-		const messages = extractMessages(this.session.sessionManager);
+		const manager = this.session.sessionManager;
+		const entries = manager.getEntries();
+		const messages = extractMessages(entries, retentionStart(entries, manager.getHeader?.()));
 		if (messages.length === 0) return;
 		// Forced retains are user-initiated rebuilds (`/memory enqueue`): drop the
 		// incremental cache so the full transcript is reformatted and resent even
@@ -558,10 +564,15 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			};
 		}
 
-		const history = extractMessages(this.session.sessionManager);
+		const history = extractMessages(this.session.sessionManager.getEntries());
 		const queryMessages = [...history, { role: "user" as const, content: latestPrompt }];
 		const query = composeRecallQuery(latestPrompt, queryMessages, this.config.recallContextTurns);
-		const truncated = truncateRecallQuery(query, latestPrompt, this.config.recallMaxQueryChars);
+		const truncated = truncateRecallQuery(
+			query,
+			latestPrompt,
+			this.config.recallMaxQueryChars,
+			HINDSIGHT_RECALL_MAX_QUERY_TOKENS,
+		);
 		const { context, ok } = await this.recallForContext(truncated, signal);
 		if (!ok) return undefined;
 
@@ -600,7 +611,12 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		if (!lastUser) return undefined;
 
 		const query = composeRecallQuery(lastUser.content, messages, this.config.recallContextTurns);
-		const truncated = truncateRecallQuery(query, lastUser.content, this.config.recallMaxQueryChars);
+		const truncated = truncateRecallQuery(
+			query,
+			lastUser.content,
+			this.config.recallMaxQueryChars,
+			HINDSIGHT_RECALL_MAX_QUERY_TOKENS,
+		);
 		const { context } = await this.recallForContext(truncated, signal);
 		return context ?? undefined;
 	}
@@ -623,7 +639,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			// bank, but we do NOT POST to create new ones unless they explicitly
 			// asked. `/memory mm seed` remains the explicit-write entry point.
 			if (this.config.mentalModelAutoSeed) {
-				const seeds = resolveSeedsForScope(scope, this.config.scoping);
+				const seeds = resolveSeedsForScope(scope, this.config.scoping, this.config.mentalModelMaxTokens);
 				if (seeds.length > 0) {
 					await ensureMentalModels(this.client, this.bankId, seeds, this.config.debug);
 				}

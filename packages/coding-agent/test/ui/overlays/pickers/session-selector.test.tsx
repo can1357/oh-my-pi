@@ -1,0 +1,238 @@
+/** @jsxImportSource @oh-my-pi/pi-tui */
+import { expect, test, vi } from "bun:test";
+import type { TspPickerProps } from "@oh-my-pi/pi-wire";
+import { fullscreenMenuView } from "../../../../src/modes/controllers/selector-views";
+import { nativeShell } from "../../../helpers/native-shell";
+import { signal, type UiEvent } from "@oh-my-pi/pi-tui";
+import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import type { SessionSelectorEntry } from "../../../../src/modes/view-model/overlays/session-selector";
+import { SessionSelector, sessionSelectorFocus } from "../../../../src/ui/overlays/pickers/session-selector";
+import { Shell } from "../../../../src/ui/shell/shell";
+import { type Driver, pickerSuite } from "./harness";
+
+/** The capture's clock: sessions are aged from it. */
+const NOW = Date.parse("2026-11-23T12:00:00Z");
+
+const mk = (
+	i: number,
+	title: string | undefined,
+	first: string,
+	dir = "/w/a",
+	extra: Partial<SessionSelectorEntry> = {},
+): SessionSelectorEntry => ({
+	path: `${dir}/s${i}.jsonl`,
+	id: `id${i}`,
+	cwd: dir,
+	title,
+	modified: new Date(NOW - i * 3_600_000 * 7),
+	size: 1000 * i + 5,
+	firstMessage: first,
+	allMessagesText: `${first} body text ${i}`,
+	...extra,
+});
+const sessions = (): SessionSelectorEntry[] => [
+	mk(1, "Alpha session", "fix the build"),
+	mk(2, undefined, "日本語のプロンプト\twith tab", "/w/a", { status: "error" }),
+	mk(3, "Beta", "a long long long long long long long long long long long long first message", "/w/a", {
+		status: "interrupted",
+		parentSessionPath: "/w/a/s1.jsonl",
+	}),
+	mk(4, "Gamma", "gamma", "/w/b", { status: "complete" }),
+	...Array.from({ length: 30 }, (_, k) => mk(10 + k, `Filler ${k}`, `filler ${k}`)),
+];
+const tick = (): Promise<void> => Bun.sleep(5);
+const noop = (): void => {};
+
+test("terminal rename preserves the query on cancel and updates search matches on save", async () => {
+	const term = memoryTerminal({ columns: 100, rows: 30 });
+	const shell = new Shell();
+	const selected = mk(1, "Quartz", "first message");
+	const picked = vi.fn();
+	const renamed = vi.fn(async (_session: SessionSelectorEntry, title: string) => title);
+	await shell.start({ theme: currentTheme, driver: term.options, role: "omp.session" });
+	try {
+		shell.overlays.show(
+			() =>
+				fullscreenMenuView(
+					"sessions",
+					<SessionSelector sessions={[selected]} onRename={renamed} onSelect={picked} onCancel={noop} />,
+				),
+			{ focus: sessionSelectorFocus },
+		);
+		term.feed("Quartz");
+		term.feed("\x1bOQ Draft\x03");
+		term.feed("\x1bOQ\x15Zebra\x1b[13u");
+		await Promise.resolve();
+		expect(renamed.mock.calls).toEqual([[selected, "Zebra"]]);
+		term.feed("\x1b[13u");
+		expect(picked).not.toHaveBeenCalled();
+		term.feed("\x15Zebra\x1b[13u");
+		expect(picked).toHaveBeenCalledWith(expect.objectContaining({ path: selected.path, title: "Zebra" }));
+	} finally {
+		shell.overlays.closeAll();
+		await shell.stop();
+		shell.surface.dispose();
+	}
+});
+
+test("native session selection, rename/edit, and Resume address the same session", async () => {
+	await using ui = await nativeShell();
+	const picked = vi.fn();
+	const renamed = vi.fn(async (_session: SessionSelectorEntry, title: string) => title);
+	ui.shell.overlays.show(
+		() =>
+			fullscreenMenuView(
+				"sessions",
+				<SessionSelector sessions={sessions()} onRename={renamed} onSelect={picked} onCancel={noop} />,
+			),
+		{ focus: sessionSelectorFocus },
+	);
+	const shown = (): TspPickerProps => ui.node("picker").p;
+	const target = shown().items!.find(item => item.label === "Beta")!;
+	const action = (label: string): void => {
+		const button = shown().actions!.find(action => action.label === label)!;
+		ui.send({ ev: "action", sf: ui.sf, id: ui.node("picker").id, act: button.id });
+	};
+	ui.send({ ev: "select", sf: ui.sf, id: ui.node("picker").id, item: target.id });
+	expect(picked).not.toHaveBeenCalled();
+	action("Rename");
+	const input = ui.node("input");
+	expect(input.p.text).toBe("Beta");
+	expect(ui.surface().focus).toBe(input.id);
+	ui.send({ ev: "edit", sf: ui.sf, id: input.id, len: 4, from: 0, to: 4, text: "Renamed", cursor: 7 });
+	expect(ui.node("input").p.text).toBe("Renamed");
+	ui.type("\r");
+	await Promise.resolve();
+	expect(renamed).toHaveBeenCalledWith(expect.objectContaining({ path: target.id }), "Renamed");
+	expect(shown().items!.find(item => item.id === target.id)?.label).toBe("Renamed");
+	action("Resume");
+	expect(picked).toHaveBeenCalledWith(expect.objectContaining({ path: target.id }));
+});
+
+test("Tab nests the same highlighted search results by project; Enter follows their displayed order", async () => {
+	await using ui = await nativeShell();
+	const docs = mk(1, "Design notes", "an unrelated opening prompt");
+	const elsewhere = mk(2, "Apple experiments", "old prompt", "/w/b");
+	const themes = mk(3, "Apple themes", "old prompt");
+	const picked = vi.fn();
+	ui.shell.overlays.show(
+		() =>
+			fullscreenMenuView(
+				"sessions",
+				<SessionSelector
+					sessions={[docs, themes]}
+					loadAllSessions={async () => ({ sessions: [docs, elsewhere, themes] })}
+					historyMatcher={() => new Map([[docs.id, "Review the Apple design guidelines."]])}
+					onSelect={picked}
+					onCancel={noop}
+				/>,
+			),
+		{ focus: sessionSelectorFocus },
+	);
+	const shown = (): TspPickerProps => ui.node("picker").p;
+	vi.useFakeTimers();
+	try {
+		ui.type("apple");
+		vi.advanceTimersByTime(300);
+		expect(shown().order).toEqual([themes.path, docs.path]);
+		expect(shown().layout).toBe("cards");
+		const hit = shown().items?.find(row => row.id === docs.path);
+		expect(hit?.detail).toEqual([
+			{ t: "Review the " },
+			{ t: "Apple", s: "accent strong" },
+			{ t: " design guidelines." },
+		]);
+		expect(hit?.dot).toBeUndefined();
+		ui.type("\t");
+		await Promise.resolve();
+		const projects = shown();
+		expect(projects.query).toBe("apple");
+		expect(projects.order?.map(row => (typeof row === "string" ? row : row.label))).toEqual([
+			"/w/b",
+			elsewhere.path,
+			"/w/a",
+			themes.path,
+			docs.path,
+		]);
+		expect(projects.items?.find(row => row.id === themes.path)?.depth).toBe(1);
+		ui.type("\x1b[B");
+		ui.type("\r");
+		expect(picked).toHaveBeenCalledWith(docs);
+		ui.type("\t");
+		expect(shown().query).toBe("apple");
+		expect(shown().order).toEqual([themes.path, docs.path]);
+		expect(shown().selected).toBe(docs.path);
+		ui.type("\x15");
+		expect(shown().layout).toBe("cards");
+		expect(shown().items?.find(row => row.id === docs.path)?.detail).toBeUndefined();
+	} finally {
+		vi.useRealTimers();
+	}
+});
+
+pickerSuite({
+	dir: "overlays/session-selector",
+	mount(caseName) {
+		const locked = signal(false);
+		const press = (raw: string) => async (d: Driver) => {
+			d.press(raw);
+			await tick();
+		};
+		const view =
+			caseName === "empty"
+				? () => <SessionSelector sessions={[]} onSelect={noop} onCancel={noop} projectName="ui" now={() => NOW} />
+				: () => (
+						<SessionSelector
+							sessions={sessions()}
+							onSelect={noop}
+							onCancel={noop}
+							onDelete={async () => true}
+							onRename={async (_s, title) => title}
+							onSetPinned={async () => {}}
+							loadAllSessions={
+								caseName === "load-error"
+									? async () => {
+											throw new Error("boom   here");
+										}
+									: async () => ({ sessions: [...sessions(), mk(99, "Other project", "other", "/w/z")] })
+							}
+							terminalRows={30}
+							currentSessionPath="/w/a/s1.jsonl"
+							projectName="ui"
+							scopeLabel={caseName === "fill" ? "here" : undefined}
+							fillHeight={caseName === "fill"}
+							locked={locked}
+							now={() => NOW}
+						/>
+					);
+		const action = (act: string) => async (d: Driver) => {
+			d.emit({ type: "action", key: "", act, mods: [] } as UiEvent);
+			await tick();
+		};
+		return {
+			view,
+			focus: d => d.root,
+			steps: {
+				"tab scope": press("\t"),
+				"tab back": press("\t"),
+				tab: press("\t"),
+				"native pin": action("pin"),
+				"native delete": action("delete"),
+				"native delete confirm": action("delete-confirm"),
+				"f2 rename": d => d.press("\x1bOQ"),
+				type: d => {
+					d.press("Z");
+					d.press("!");
+				},
+				submit: press("\r"),
+				"select native": d => void d.emit({ type: "select", key: "picker", item: "/w/a/s3.jsonl" }),
+				lock: d => {
+					locked.set(true);
+					d.press("\x1b[B");
+					locked.set(false);
+				},
+			},
+		};
+	},
+});

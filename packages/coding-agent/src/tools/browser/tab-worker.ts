@@ -25,7 +25,6 @@ import type {
 } from "puppeteer-core";
 import { stringifyFunction } from "puppeteer-core/internal/util/Function.js";
 import { JsRuntime, type RuntimeHooks } from "../../eval/js/shared/runtime";
-import { resizeImage } from "../../utils/image-resize";
 import { resolveToCwd } from "../path-utils";
 import {
 	bindRunFacade,
@@ -40,12 +39,12 @@ import {
 	withBrowserPromiseCombinatorTracking,
 } from "../run-scope";
 import { ToolAbortError, throwIfAborted } from "../tool-errors";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "../tool-errors";
 import {
 	type AriaSnapshotOptions,
 	assertSelectorString,
+	assertSupportedSelector,
 	captureAriaSnapshot,
-	PLAYWRIGHT_ONLY_SELECTOR_RE,
 	parseAriaRefSelector,
 	resolveAriaRefHandle,
 } from "./aria/aria-snapshot";
@@ -73,6 +72,7 @@ import {
 	loadedKnownDevices,
 	loadedNetworkConditions,
 	privateTargetId,
+	targetIdForTarget,
 	puppeteerTimeoutError,
 	readPageViewport,
 } from "./launch";
@@ -211,7 +211,7 @@ import {
 import { normalizeSelectOptions, type SelectOptionInput } from "./select-options";
 import {
 	captureScreenshotBuffer,
-	createPngDiff,
+	emitScreenshotDiff,
 	type DiffScreenshotOptions,
 	type DiffScreenshotResult,
 	emitScreenshot,
@@ -346,25 +346,6 @@ const INTERACTIVE_AX_ROLES = new Set([
 	"treeitem",
 ]);
 
-const LEGACY_SELECTOR_PREFIXES = ["p-aria/", "p-text/", "p-xpath/", "p-pierce/"] as const;
-
-const SELECTOR_HANDLER_PREFIXES = [
-	"aria/",
-	"text/",
-	"xpath/",
-	"pierce/",
-	"label/",
-	"placeholder/",
-	"testid/",
-	"alt/",
-	"title/",
-	"role/",
-	"aria-ref=",
-	"aria-ref/",
-	"ariaref/",
-	"p-",
-] as const;
-
 type DragTarget = string | { readonly x: number; readonly y: number; readonly css?: boolean };
 
 /** Maximum wait for a renderer acknowledgement after a wheel event is queued. */
@@ -445,7 +426,8 @@ interface TabApi {
 	screenshot(opts?: ScreenshotOptions): Promise<string | ScreenshotChangeResult>;
 	diffScreenshot(baselinePath: string, opts?: DiffScreenshotOptions): Promise<DiffScreenshotResult>;
 	pdf(opts?: PdfOptions): Promise<string>;
-	extract(format?: ReadableFormat, opts?: ReadableExtractOptions): Promise<string>;
+	/** `format` null (Python `extract(None, selector=…)`) means the default, like an omitted one. */
+	extract(format?: ReadableFormat | null, opts?: ReadableExtractOptions): Promise<string>;
 	click(
 		selector: string,
 		opts?: { button?: "left" | "right" | "middle" | "back" | "forward"; count?: number },
@@ -572,23 +554,8 @@ interface TabApi {
 }
 
 export function normalizeSelector(selector: string): string {
-	assertSelectorString(selector);
+	assertSupportedSelector(selector);
 	if (!selector) return selector;
-	if (
-		!SELECTOR_HANDLER_PREFIXES.some(prefix => selector.startsWith(prefix)) &&
-		PLAYWRIGHT_ONLY_SELECTOR_RE.test(selector)
-	) {
-		throw new ToolError(
-			`Playwright-only selector ${JSON.stringify(selector)} is not supported by the browser tool. ` +
-				`Use a puppeteer text selector ("text/Allow all"), an aria selector ("aria/Name"), CSS, or "xpath/...".`,
-		);
-	}
-	// Only an engine-shaped `p-<name>/` prefix is a retired query handler; `p-button` is a custom element (PrimeNG).
-	if (/^p-[a-z]+\//.test(selector) && !LEGACY_SELECTOR_PREFIXES.some(prefix => selector.startsWith(prefix))) {
-		throw new ToolError(
-			`Unsupported selector prefix. Use CSS or puppeteer query handlers (aria/, text/, xpath/, pierce/). Got: ${selector}`,
-		);
-	}
 	if (selector.startsWith("p-text/")) return `text/${selector.slice("p-text/".length)}`;
 	if (selector.startsWith("p-xpath/")) return `xpath/${selector.slice("p-xpath/".length)}`;
 	if (selector.startsWith("p-pierce/")) return `pierce/${selector.slice("p-pierce/".length)}`;
@@ -1591,23 +1558,6 @@ function replyError(payload: RunErrorPayload): Error {
 	return err;
 }
 
-async function targetIdForTarget(target: Target): Promise<string> {
-	const fastTargetId = privateTargetId(target);
-	if (fastTargetId) return fastTargetId;
-	const session = await target.createCDPSession();
-	try {
-		const info = (await session.send("Target.getTargetInfo")) as { targetInfo?: { targetId?: string } };
-		if (info.targetInfo?.targetId) return info.targetInfo.targetId;
-		throw new ToolError("Target id unavailable from CDP target info");
-	} finally {
-		await session.detach().catch(() => undefined);
-	}
-}
-
-async function targetIdForPage(page: Page): Promise<string> {
-	return await targetIdForTarget(page.target());
-}
-
 async function createTrackedPage(
 	browser: Browser,
 	attach: { nearTargetId?: string } | undefined,
@@ -1899,6 +1849,11 @@ export function formatSelectorMatchHint(count: number): string {
 		? "; selector currently matches no elements — run tab.observe() or tab.ariaSnapshot() to inspect the page"
 		: `; selector currently matches ${count} element(s) but the action never became possible — the element may be hidden or covered (try tab.scrollIntoView() or a more specific selector)`;
 }
+
+/** Chromium's `querySelectorAll` SyntaxError for selector text it cannot parse. */
+const INVALID_SELECTOR_RE = /is not a valid selector/;
+/** A query-handler prefix after a comma: `input[name=q], label/Query` reads as one (invalid) CSS list. */
+const LISTED_HANDLER_PREFIX_RE = /,\s*((?:aria|text|xpath|pierce|label|placeholder|testid|alt|title|role)\/)/;
 
 export interface InflightOp {
 	label: string;
@@ -2229,7 +2184,7 @@ export class WorkerCore {
 				} catch (error) {
 					if (!attach) throw error;
 					throw new ToolError(
-						`Could not create a managed tab in the attached browser profile: ${error instanceof Error ? error.message : String(error)}. To drive one of its existing pages instead, pass target (browser.targets() lists them).`,
+						`Could not create a managed tab in the attached browser profile: ${(error instanceof Error ? error.message : String(error)).replace(/\.+$/, "")}. To drive one of its existing pages instead, pass target (browser.targets() lists them).`,
 					);
 				}
 				this.#observeDialogs();
@@ -2276,7 +2231,7 @@ export class WorkerCore {
 			await installCancelledReleaseGuard(this.#page);
 			if (payload.userAgent !== undefined) await applyUserAgentOverride(this.#page, payload.userAgent);
 			if (payload.insecure) this.#certificateOverride = await applyInsecure(this.#page);
-			const targetId = await targetIdForPage(this.#page);
+			const targetId = await targetIdForTarget(this.#page.target());
 			this.#targetId = targetId;
 			// Only a browser that draws its windows on the user's screen raises native ones, and they are this tab's only
 			// while the browser's tab list shows it in front of its window. A headless-mode worker opens its tab in front;
@@ -2330,6 +2285,7 @@ export class WorkerCore {
 			if (payload.mode === "attach" && payload.page.kind === "create" && payload.page.reload) {
 				// A failed load leaves the new page where it got to; the supervisor reports that from the ready URL.
 				const { url, timeoutMs } = payload.page.reload;
+				await this.#consoleCapture.prepareNavigation(url);
 				await this.#page.goto(url, { waitUntil: "load", timeout: timeoutMs }).catch(() => undefined);
 			}
 			const hiddenFrames = this.#hiddenFrames.splice(0);
@@ -2454,7 +2410,7 @@ export class WorkerCore {
 
 	async #currentReadyInfo(): Promise<ReadyInfo> {
 		const page = this.#requirePage();
-		const targetId = this.#targetId ?? (await targetIdForPage(page));
+		const targetId = this.#targetId ?? (await targetIdForTarget(page.target()));
 		this.#targetId = targetId;
 		const dialogPending = this.#dialogs?.state().open ?? false;
 		return {
@@ -2965,8 +2921,16 @@ export class WorkerCore {
 				const handles = await page.$$(resolved);
 				count = handles.length;
 				for (const handle of handles) void handle.dispose().catch(() => undefined);
-			} catch {
-				// Inconclusive probe — keep polling without advancing toward failure.
+			} catch (error) {
+				// A selector the page cannot parse never matches: say so now, not at the action deadline.
+				const message = (error instanceof Error ? error.message : String(error)).split("\n", 1)[0]!;
+				if (INVALID_SELECTOR_RE.test(message)) {
+					const prefix = LISTED_HANDLER_PREFIX_RE.exec(selector)?.[1];
+					throw new ToolError(
+						`${label}: ${message}${prefix ? `; a ${prefix} prefix applies to the whole selector and cannot join a CSS list: try each selector in its own call` : ""}`,
+					);
+				}
+				// Otherwise inconclusive (mid-navigation, detached frame) — keep polling without advancing toward failure.
 			}
 			if (count !== null && count > 0) break;
 			if (count === 0 && Date.now() >= deadline) {
@@ -3134,6 +3098,7 @@ export class WorkerCore {
 			goto: (url, opts) =>
 				input(`tab.goto(${JSON.stringify(url)})`, INF, async sig => {
 					this.#clearElementCache();
+					await this.#consoleCapture.prepareNavigation(url);
 					try {
 						// Default to "load" because dev servers with HMR/WS never reach networkidle.
 						// budgetBound (not the full cell) so a hung navigation fails named and
@@ -3189,8 +3154,9 @@ export class WorkerCore {
 			},
 			screenshot: opts =>
 				read(describeScreenshot(opts), quickOpMs, sig => this.#captureScreenshot(shots, sig, opts)),
-			extract: (format = "markdown", opts) =>
-				read(`tab.extract(${JSON.stringify(format)})`, quickOpMs, async sig => {
+			extract: (formatArg, opts) => {
+				const format = formatArg ?? "markdown";
+				return read(`tab.extract(${JSON.stringify(format)})`, quickOpMs, async sig => {
 					const html = (await untilAborted(sig, () => page.content())) as string;
 					const result = await extractReadableFromHtml(html, page.url(), format, opts);
 					if (!result) {
@@ -3205,7 +3171,8 @@ export class WorkerCore {
 						);
 					}
 					return content;
-				}),
+				});
+			},
 			click: (selector, opts) =>
 				act(
 					`tab.click(${JSON.stringify(selector)})`,
@@ -4057,36 +4024,9 @@ export class WorkerCore {
 		opts: DiffScreenshotOptions = {},
 	): Promise<DiffScreenshotResult> {
 		const page = this.#requirePage();
-		const absoluteBaseline = resolveToCwd(baselinePath, session.cwd);
-		const baseline = await untilAborted(signal, () => fs.promises.readFile(absoluteBaseline));
-		const current = await whileDrawing(page, signal, () =>
-			captureScreenshotBuffer(page, {}, signal, async () => null, "png"),
+		return await emitScreenshotDiff(baselinePath, opts, { session, output, screenshots, signal }, () =>
+			whileDrawing(page, signal, () => captureScreenshotBuffer(page, {}, signal, async () => null, "png")),
 		);
-		const diff = createPngDiff(baseline, current);
-		const threshold = screenshotThreshold(opts.threshold);
-		const changed = diff.pixelChangeRatio > threshold;
-		const diffPath = opts.output
-			? resolveToCwd(opts.output, session.cwd)
-			: path.join(os.tmpdir(), `omp-screenshot-diff-${Snowflake.next()}.png`);
-		await fs.promises.mkdir(path.dirname(diffPath), { recursive: true });
-		await Bun.write(diffPath, diff.png);
-		const resized = await resizeImage(
-			{ type: "image", data: diff.png.toBase64(), mimeType: "image/png" },
-			{ maxWidth: 1024, maxHeight: 1024, maxBytes: 150 * 1024, jpegQuality: 70, excludeWebP: session.excludeWebP },
-		);
-		screenshots.push({
-			dest: diffPath,
-			mimeType: "image/png",
-			bytes: diff.png.length,
-			width: resized.width,
-			height: resized.height,
-		});
-		output.push({
-			type: "text",
-			text: `Screenshot diff: ${diff.pixelChangeRatio.toFixed(6)} changed-pixel ratio (${changed ? "changed" : "unchanged"}); saved to ${diffPath}`,
-		});
-		output.push({ type: "image", data: resized.data, mimeType: resized.mimeType });
-		return { pixelChangeRatio: diff.pixelChangeRatio, changed, diffPath };
 	}
 
 	async #pdf(session: SessionSnapshot, signal: AbortSignal | undefined, opts: PdfOptions = {}): Promise<string> {

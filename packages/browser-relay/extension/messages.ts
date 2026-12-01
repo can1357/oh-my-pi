@@ -3,23 +3,26 @@
  * {@link PANEL_PORT}), service worker ↔ page overlay and Teach recorder (`chrome.tabs.sendMessage` /
  * `chrome.runtime.sendMessage`), and service worker ↔ the omp native host (`chrome.runtime.connectNative`).
  *
- * The relay protocol (worker ↔ omp relay, carried by the native host's link port) lives in
- * `coding-agent/src/tools/browser/relay/protocol.ts`;
- * this file only re-exports the shapes the panel and overlay share with it.
+ * The relay protocol (worker ↔ omp relay, carried by the native host's link port) and the native host's port messages
+ * live in `coding-agent/src/tools/browser/relay/protocol.ts`, which omp ships;
+ * this file only re-exports the shapes the extension shares with it.
  */
 import type { ImageContent } from "@oh-my-pi/pi-wire";
-import type { OverlayInput, PanelCollabHost, PanelInstall } from "../../coding-agent/src/tools/browser/relay/protocol";
+import type {
+	OverlayInput,
+	PanelCollabHost,
+	PanelInstall,
+	PanelPastSession,
+} from "../../coding-agent/src/tools/browser/relay/protocol";
 
-export { OVERLAY_HOST_TAG } from "../../coding-agent/src/tools/browser/relay/protocol";
-export type { OverlayInput, PanelCollabHost, PanelInstall };
+export { NATIVE_HOST, OVERLAY_HOST_TAG } from "../../coding-agent/src/tools/browser/relay/protocol";
+export type { FromNativeHost, ToNativeHost } from "../../coding-agent/src/tools/browser/relay/protocol";
+export type { OverlayInput, PanelCollabHost, PanelInstall, PanelPastSession };
 
 // ---- shared shapes -------------------------------------------------------------
 
 /** Name of the long-lived port each side panel opens to the worker. */
 export const PANEL_PORT = "omp-panel";
-
-/** Native messaging host name registered by `omp browser-relay install`. */
-export const NATIVE_HOST = "sh.omp.browser";
 
 /** chrome.storage.local key holding the saved {@link Shortcut} list. */
 export const SHORTCUTS_KEY = "omp.shortcuts";
@@ -89,6 +92,11 @@ export interface RelayStatus {
 	connected: boolean;
 	/** omp version stamped into the running worker script; undefined in an unstamped dev build. */
 	extensionVersion: string | undefined;
+	/**
+	 * While unlinked: the browser's reason the last native host port closed (`chrome.runtime.lastError`), e.g. the host
+	 * is not installed or native messaging is blocked by policy; undefined when the browser gave none.
+	 */
+	hostError: string | undefined;
 }
 
 /** A worker-owned `omp --mode rpc` session behind the native host. */
@@ -97,8 +105,10 @@ export interface RpcSessionInfo {
 	cwd: string;
 	title: string;
 	startedAt: number;
-	/** Tabs this conversation works in; the first is its main tab. */
+	/** Tabs this conversation works in; the first is its main tab. A tab belongs to one running session at a time. */
 	tabIds: number[];
+	/** omp's session id once the session reported it: the {@link PanelPastSession.id} this conversation is saved as. */
+	sessionId?: string;
 	/** Set once the native host process exited. */
 	exited?: { code: number | null; stderr: string };
 }
@@ -203,11 +213,14 @@ export interface PanelRequestMap {
 	focusTab: [{ tabId: number }, void];
 	/** Group tabs under `title`, reusing `groupId` when given. */
 	groupTabs: [{ tabIds: number[]; title: string; groupId?: number }, { groupId: number }];
-	rpcOpen: [{ cwd: string; title: string; tabIds: number[] }, RpcSessionInfo];
+	/** Starts a session that takes `tabIds` from any other; with `resume`, it continues that session file. */
+	rpcOpen: [{ cwd: string; title: string; tabIds: number[]; resume?: string }, RpcSessionInfo];
 	/** One rpc JSON command line for the session's `omp --mode rpc` stdin. */
 	rpcSend: [{ sessionKey: string; line: string }, void];
 	rpcClose: [{ sessionKey: string }, void];
 	rpcSessions: [{}, RpcSessionInfo[]];
+	/** Forwarded to the relay as the `pastSessions` call. */
+	pastSessions: [{ cwds: string[] }, PanelPastSession[]];
 	teachStart: [{ tabId: number }, void];
 	/** Stops recording and returns every step since `teachStart`. */
 	teachStop: [{}, TeachStep[]];
@@ -281,35 +294,6 @@ export type TeachCommand = { omp: "teach"; op: "start" | "stop" };
 
 /** Recorder → worker, one per user action; the worker adds the screenshot. */
 export type TeachEvent = { omp: "teach-step"; step: Omit<TeachStep, "screenshot" | "narration"> };
-
-// ---- worker ↔ native host -------------------------------------------------------------------
-
-/**
- * Extension → native host. The first message picks what the port is for:
- * - `open`: a chat. The host starts `omp --mode rpc` in `cwd`; then `rpc` carries its stdin lines.
- * - `link`: the browser relay. The host serves the relay for this browser (or joins the one another browser's host
- *   serves); then `relay` carries the extension's relay protocol messages (`ExtToRelayMessage` JSON).
- */
-export type ToNativeHost =
-	| { t: "open"; cwd: string; extensionId: string }
-	| { t: "link"; extensionId: string }
-	| { t: "rpc"; line: string }
-	| { t: "relay"; line: string };
-
-/**
- * Native host → extension. Chat ports get `ready`, `rpc` lines and a final `exit`. Link ports get `linked` once a
- * relay listens for this browser (the extension then says hello), `relay` messages (`RelayToExtMessage` JSON), and
- * `unlinked` when that relay went away while the host finds or becomes the next one. Lines over Chrome's 1 MiB
- * host→extension limit arrive as `chunk`s with one `id`, concatenated in `index` order up to the `last` one.
- */
-export type FromNativeHost =
-	| { t: "ready"; pid: number }
-	| { t: "rpc"; line: string }
-	| { t: "linked" }
-	| { t: "unlinked"; reason: string }
-	| { t: "relay"; line: string }
-	| { t: "chunk"; relay?: true; id: number; index: number; last: boolean; data: string }
-	| { t: "exit"; code: number | null; stderr: string };
 
 // ---- worker modules ---------------------------------------------------------------------------
 

@@ -1,8 +1,8 @@
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "../tools/tool-errors";
 import { InternalUrlRouter } from "../internal-urls";
 import { sessionResolveContext } from "../internal-urls/context";
 import type { ToolSession } from "../tools";
-import { resolveReadPathAsync } from "../tools/path-utils";
+import { resolveReadPath } from "../tools/path-utils";
 import { throwIfAborted } from "../tools/tool-errors";
 import { parseCommandArgs } from "../utils/command-args";
 import { normalizePackageRequirements } from "./package-requirements";
@@ -73,7 +73,7 @@ export async function prepareEvalSource(
 		if (/^[a-z][a-z0-9+.-]*:\/\//i.test(file) && !file.startsWith("file://")) {
 			throw new ToolError("Eval scripts must be local. Download and inspect remote scripts before executing them.");
 		}
-		filename = await resolveReadPathAsync(file, session.cwd);
+		filename = await resolveReadPath(file, session.cwd);
 	}
 	let code: string;
 	try {

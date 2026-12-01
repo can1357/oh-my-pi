@@ -22,47 +22,47 @@ use crate::bash::{
 
 /// A green thread: its scripts, frames, fds, cwd and global state.
 pub struct Vproc {
-	pub vpid:          Vpid,
-	pub parent:        Option<Vpid>,
+	pub vpid:            Vpid,
+	pub parent:          Option<Vpid>,
 	/// Scripts queued on this vproc (root only); the front one runs.
-	pub runs:          VecDeque<Run>,
+	pub runs:            VecDeque<Run>,
 	/// Activation stack.
-	pub frames:        Vec<Frame>,
+	pub frames:          Vec<Frame>,
 	/// Function-local scopes, innermost last.
-	pub scopes:        Vec<Scope>,
-	pub fds:           FdTable,
-	pub cwd:           BString,
+	pub scopes:          Vec<Scope>,
+	pub fds:             FdTable,
+	pub cwd:             BString,
 	/// `$?`.
-	pub status:        i32,
+	pub status:          i32,
 	/// `PIPESTATUS` of the last pipeline.
-	pub pipestatus:    Vec<i32>,
+	pub pipestatus:      Vec<i32>,
 	/// A forked vproc's global state: its parent's at the fork, then its
 	/// own writes (copy-on-write; see `state`). `None` for the root vproc,
 	/// whose global state is the store.
-	pub image:         Option<Image>,
+	pub image:           Option<Image>,
 	/// A forked vproc's locale-variable count (`state::locale_token`): the
 	/// root's at the fork, `None` once it assigned a locale variable.
-	pub locale_gen:    Option<u64>,
+	pub locale_gen:      Option<u64>,
 	/// Diagnostics waiting to be written to their fds.
-	pub out:           VecDeque<PendingWrite>,
-	pub blocked:       Option<Blocked>,
+	pub out:             VecDeque<PendingWrite>,
+	pub blocked:         Option<Blocked>,
 	/// Signal traps deferred until the foreground command completes.
-	pub pending_traps: SigSet,
+	pub pending_traps:   SigSet,
 	/// Stopped by a virtual `STOP` (job control).
-	pub stopped:       bool,
+	pub stopped:         bool,
 	/// Exit once its frames are done (subshell vprocs).
-	pub transient:     bool,
+	pub transient:       bool,
 	/// Set when this vproc's EXIT trap has been started. A root vproc keeps
 	/// the same flag per run ([`Run::exit_trap_started`]); a forked subshell
 	/// has no `Run`, and its `own_traps`, `trap_frames` and the frame scans
 	/// all go back to their pre-trap values once the trap's frame is popped,
 	/// so without this the trap could start a second time.
-	pub exit_trap_run: bool,
+	pub exit_trap_run:   bool,
 	/// Background jobs not yet waited for or reported, current/previous
 	/// job and the `SIGCHLD` trap runs owed.
-	pub jobs:          JobTable,
+	pub jobs:            JobTable,
 	/// `$!`: the last asynchronous child and the OS pid it is known by.
-	pub last_bg:       LastBg,
+	pub last_bg:         LastBg,
 	/// Cleared scratches kept for the next ops (allocation reuse), at most
 	/// one per nesting level a caller's op parks at (a function call keeps
 	/// its op's scratch while the body needs another); never serialized.
@@ -70,63 +70,69 @@ pub struct Vproc {
 		clippy::vec_box,
 		reason = "the boxes move between frames (`Frame::scratch`) and this pool without copying"
 	)]
-	pub spare:         Vec<Box<Scratch>>,
+	pub spare:           Vec<Box<Scratch>>,
 	/// `getopts` progress between calls.
-	pub getopts:       GetoptsState,
+	pub getopts:         GetoptsState,
 	/// Open process-substitution fds: `(frame depth, fd)`, the depth being
 	/// the frame count when the op that opened it ran.
-	pub procsubs:      Vec<(u32, i32)>,
+	pub procsubs:        Vec<(u32, i32)>,
 	/// Coprocesses not reaped yet.
-	pub coprocs:       Vec<Coproc>,
+	pub coprocs:         Vec<Coproc>,
 	/// `set -o` states saved by `local -` in functions that returned, to
 	/// restore before the next op.
-	pub restore_opts:  Vec<BString>,
+	pub restore_opts:    Vec<BString>,
 	/// Limits `ulimit` set in this vproc or inherited from its parent;
 	/// passed to externals, never applied to the host process.
-	pub rlimits:       Vec<(crate::bash::host::Rlimit, Option<u64>, Option<u64>)>,
+	pub rlimits:         Vec<(crate::bash::host::Rlimit, Option<u64>, Option<u64>)>,
 	/// Host lineage, inherited from the parent (set by
 	/// [`super::ShellApi::run_subshell_in`]) and passed to externals.
-	pub lineage:       crate::bash::host::Lineage,
+	pub lineage:         crate::bash::host::Lineage,
+	/// Private input of a source loader in this command tree, if any.
+	pub source_snapshot: Option<Arc<omp_builtins::extras::SourceSnapshot>>,
+	/// Resource usage of the externals this vproc waited for and of its
+	/// ended child vprocs ([`crate::bash::ProcUsage`]); boxed on the first
+	/// one, so an idle vproc pays a pointer. Not imaged.
+	pub usage:           Option<Box<crate::bash::host::ProcUsage>>,
 	/// `set -x` nesting this vproc starts at, beyond the first level (bash's
 	/// `indirection_level`): its parent's, plus one in a command
 	/// substitution.
-	pub trace_base:    u32,
+	pub trace_base:      u32,
 	/// `$BASH_SUBSHELL`: the subshell nesting (0 for the shell itself and a
 	/// nested shell). A field, not an image record: a record would cost
 	/// every subshell a ~530-byte map allocation (idle vproc ≤ 2 KiB).
-	pub subshell:      u32,
+	pub subshell:        u32,
 	/// The command being run (`BASH_COMMAND`): its unit and syntax node.
 	/// Externalized by unit id (a trap action continuing after a restore
 	/// still names the trapped command).
-	pub command:       Option<(Arc<Unit>, u32)>,
+	pub command:         Option<(Arc<Unit>, u32)>,
 	/// Pushes onto bash's call-stack arrays (`FUNCNAME`, `BASH_SOURCE`,
 	/// `BASH_LINENO`, `BASH_ARGC`, `BASH_ARGV`), oldest first; a subshell
 	/// starts with its parent's.
-	pub calls:         Vec<super::callstack::Call>,
+	pub calls:           Vec<super::callstack::Call>,
 	/// The traps this vproc set itself: a subshell lists its parent's but
 	/// runs only its own (ERR, DEBUG and RETURN also under
 	/// `errtrace`/`functrace`; bash 5.3 keeps listing inherited signal
 	/// traps until the subshell changes one).
-	pub own_traps:     OwnTraps,
+	pub own_traps:       OwnTraps,
 	/// Trap-action frames ([`ScriptKind::Trap`]) on `frames`: zero lets
 	/// the per-op checks (cancellation, `BASH_COMMAND`, a trap inside its
 	/// own action) skip their frame scans. Kept by
 	/// [`super::exec::push_script`], [`super::exec::pop_frame`] and the
 	/// frame restore; never serialized (recounted from the frames).
-	pub trap_frames:   u32,
+	pub trap_frames:     u32,
 	/// Current mode: the emulation its code runs under, set by
 	/// `emulate`, a mode-switching function call (restored on return) and
 	/// a run's explicit mode; inherited by children. The root's is written
 	/// through as `MiscKey::Mode`. Every event reports it.
-	pub mode:          ModeId,
+	pub mode:            ModeId,
 	/// zsh state of a vproc running zsh or mode-switching code (`None` for
 	/// pure bash: nothing to keep, nothing to check).
-	pub zsh:           Option<Box<VprocZsh>>,
+	pub zsh:             Option<Box<VprocZsh>>,
 	/// The line editor's state ([`super::zle::Zle`]): keymaps, widgets,
 	/// kill ring and the line being edited; created when ZLE is first used.
 	/// Inherited (copied) by children; never serialized: a restored shell
 	/// starts with zsh's defaults and no line in progress.
-	pub zle:           Option<Box<super::zle::Zle>>,
+	pub zle:             Option<Box<super::zle::Zle>>,
 }
 
 /// The terminal of the session a vproc runs in when it is not the shell's
@@ -247,6 +253,12 @@ impl VprocZsh {
 }
 
 impl Vproc {
+	/// Count `usage` (a waited-for external's, an ended child's) into
+	/// [`Self::usage`].
+	pub fn count_usage(&mut self, usage: &crate::bash::host::ProcUsage) {
+		self.usage.get_or_insert_default().add(usage);
+	}
+
 	/// zsh's current sticky emulation.
 	pub fn sticky(&self) -> Option<&crate::bash::store::Sticky> {
 		self.zsh.as_ref().and_then(|z| z.sticky.as_ref())
@@ -725,8 +737,8 @@ impl Vproc {
 /// What may still settle a [`Bang`] with an OS pid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BangStage {
-	/// The job's body is one simple command: its external is the program
-	/// (bash's subshell `exec`s it).
+	/// A simple pipeline stage or an exec-like callout's child: its external
+	/// is the program.
 	Lone,
 	/// Only an `exec`'d external is (`{ exec cmd; } &`, a function called
 	/// as the lone command).
@@ -739,6 +751,15 @@ pub enum BangStage {
 	/// The job's body is a pipeline: its last stage, once started, decides
 	/// as a job body of its own would (`$!` names the last process).
 	Pipeline,
+	/// The entire `&` job is one simple command. Its host may prefer an
+	/// external here so `$!` names a real process.
+	SimpleJob,
+}
+
+impl BangStage {
+	pub const fn is_lone(self) -> bool {
+		matches!(self, Self::Lone | Self::SimpleJob)
+	}
 }
 
 /// A running coprocess: its vproc, the variable naming it and the shell's
@@ -1397,26 +1418,44 @@ pub enum Probe {
 	Access { path: BString, mode: u8 },
 	/// PATH search for a command name over `$PATH` = `path`.
 	Path { name: BString, path: BString },
-	/// Whole-file read (`source`).
+	/// Whole-file read (`source`); past
+	/// [`EngineConfig::input_limit`](crate::bash::EngineConfig::input_limit)
+	/// bytes it answers `Bytes(Err(_))`.
 	Read { path: BString },
+	/// Bounded prefix read (shebang and binary-header inspection): at most
+	/// `max` bytes from the start of `path`. An fd path (`/dev/stdin`,
+	/// `/dev/fd/N`) reads whole: it cannot be read again.
+	ReadHead { path: BString, max: usize },
 	/// `cd` target validation.
 	Chdir { path: BString },
 	/// Input from an fd up to a delimiter (`read`): `delim` `None` reads
 	/// to EOF, else the read ends with the `lines`-th delimiter (1 but for
 	/// `mapfile`); `nchars` caps the count; `part` numbers successive reads
 	/// of one command (continuation lines, `select` re-prompts); `timeout_ns`
-	/// gives up after that long without complete input (`read -t`, `TMOUT`).
+	/// gives up after that long without complete input (`read -t`, `TMOUT`),
+	/// whether or not the fd ever blocks. `squeeze_nul` keeps a run of NUL
+	/// bytes as one: bash's `read` drops NULs (a `\` before a run still
+	/// takes the first), so an endless NUL source (`/dev/zero`) is not kept.
+	/// `span_parts` makes the parts of one read share the deadline the first
+	/// sets and the bound on input: bash's `read -t` limits the whole
+	/// command, whose parts end at each continuation line and each NUL `-n`
+	/// drops, and `mapfile` with a count or a callback reads its lines in
+	/// parts.
 	/// Nothing past the end is consumed: a regular file's read-ahead is given
 	/// back, other fds are read a byte at a time. `fd`
 	/// [`Probe::TERMINAL_FD`] reads the shell's terminal
-	/// ([`super::jobctl::open_key_terminal`]).
+	/// ([`super::jobctl::open_key_terminal`]). Input past
+	/// [`EngineConfig::input_limit`](crate::bash::EngineConfig::input_limit)
+	/// bytes answers `Bytes(Err(_))`.
 	Input {
-		fd:         i32,
-		delim:      Option<u8>,
-		lines:      u32,
-		nchars:     Option<usize>,
-		part:       u32,
-		timeout_ns: Option<u64>,
+		fd:          i32,
+		delim:       Option<u8>,
+		lines:       u32,
+		nchars:      Option<usize>,
+		part:        u32,
+		timeout_ns:  Option<u64>,
+		squeeze_nul: bool,
+		span_parts:  bool,
 	},
 	/// Whether fd has input available, without reading it (`read -t 0`).
 	Ready { fd: i32 },
@@ -1628,9 +1667,25 @@ pub enum Target {
 		path: BString,
 		code: i32,
 	},
+	/// Prefer an executable on PATH, or run this in-process command.
+	SearchNative(NativeRef),
+	/// Prefer an executable on PATH, or run this callout.
+	SearchTool(ToolRef),
 }
 
 impl Target {
+	pub const fn is_path_search(&self) -> bool {
+		matches!(self, Self::Search | Self::SearchNative(_) | Self::SearchTool(_))
+	}
+
+	pub const fn search_fallback(&self) -> Option<Self> {
+		match *self {
+			Self::SearchNative(native) => Some(Self::Native(native)),
+			Self::SearchTool(tool) => Some(Self::Tool(tool)),
+			_ => None,
+		}
+	}
+
 	pub const fn kind(&self) -> ResolvedKind {
 		match self {
 			Self::Function(_) => ResolvedKind::Function,
@@ -1642,7 +1697,9 @@ impl Target {
 			Self::External(_) | Self::Script(_) | Self::Interp(_) | Self::Refused { .. } => {
 				ResolvedKind::External
 			},
-			Self::Search | Self::NotFound => ResolvedKind::NotFound,
+			Self::Search | Self::SearchNative(_) | Self::SearchTool(_) | Self::NotFound => {
+				ResolvedKind::NotFound
+			},
 		}
 	}
 }
@@ -1714,8 +1771,14 @@ pub enum Live {
 	/// [`Host::spawn`](crate::bash::Host::spawn) of the external of a
 	/// `Dispatch` still in flight: no process exists yet.
 	Spawn(crate::bash::host::SpawnFuture),
-	/// The timer of an `Input` probe with a timeout.
+	/// The timer of a probe that waits at most a given time (`sysread -t`,
+	/// `zselect -t`, a history file lock's backoff).
 	Timer(Box<dyn crate::bash::host::Timer>),
+	/// The deadline of an `Input` probe with a timeout; the next part of
+	/// the same read keeps it ([`Probe::Input`] `span_parts`).
+	ReadDeadline(crate::bash::host::Deadline),
+	/// That deadline, and the timer that wakes the read waiting for input.
+	ReadTimer(Box<(crate::bash::host::Deadline, Box<dyn crate::bash::host::Timer>)>),
 	/// `read_dir` of a glob walk in flight.
 	OpenDir(Box<dyn FsPending<Box<dyn crate::bash::fs::DirIter>>>),
 	/// The listing of a glob walk.
@@ -1749,7 +1812,13 @@ impl Live {
 			Self::Fs(live) => live.idempotent,
 			Self::File(file) => file.kind() == crate::bash::fs::FileKind::Regular,
 			// Network traffic is not asked twice.
-			Self::Task(_) | Self::Ext(_) | Self::Timer(_) | Self::Zftp(_) | Self::None => false,
+			Self::Task(_)
+			| Self::Ext(_)
+			| Self::Timer(_)
+			| Self::ReadDeadline(_)
+			| Self::ReadTimer(_)
+			| Self::Zftp(_)
+			| Self::None => false,
 		}
 	}
 }

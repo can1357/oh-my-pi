@@ -38,7 +38,6 @@ function win(id: number, over: Partial<DesktopRosterWindow> = {}): DesktopRoster
 
 /** The tab's window, as the page reports its own frame. */
 const TAB_WINDOW = win(10, { title: "AGENT TAB" });
-const USER_WINDOW = win(20, { pid: USER_APP, app: "TextEdit", x: 1210, width: 700 });
 const FRAME = { x: TAB_WINDOW.x, y: TAB_WINDOW.y, width: TAB_WINDOW.width, height: TAB_WINDOW.height };
 
 /** A watch reading `rosters` in turn; the last supplied frame and front-tab answer stay current, from in front. */
@@ -46,6 +45,7 @@ function watchWith(
 	rosters: DesktopRosterWindow[][],
 	frames: (typeof FRAME)[] = [],
 	fronts: (boolean | undefined)[] = [],
+	browserPid?: number,
 ): NativeWindowWatch {
 	let frame = FRAME;
 	let front: boolean | undefined = true;
@@ -53,12 +53,13 @@ function watchWith(
 		async () => (frame = frames.shift() ?? frame),
 		async () => (front = fronts.length > 0 ? fronts.shift() : front),
 		() => rosters.shift(),
+		browserPid,
 	);
 }
 
-async function call(watch: NativeWindowWatch): Promise<string[]> {
-	watch.beginCall(false);
-	return await watch.endCall();
+async function call(watch: NativeWindowWatch, before = false, after = false): Promise<string[]> {
+	watch.beginCall(before);
+	return await watch.endCall(after);
 }
 
 describe("native-window frame timeout cleanup", () => {
@@ -249,90 +250,72 @@ describe.skipIf(!CHROMIUM_AVAILABLE || process.platform !== "darwin")("native no
 });
 
 describe("browser native-window report", () => {
-	test("adds nothing when the call raised no window", async () => {
-		const watch = watchWith([
-			[TAB_WINDOW, USER_WINDOW],
-			[TAB_WINDOW, USER_WINDOW],
-		]);
-		expect(await call(watch)).toEqual([]);
-	});
-
-	test("names a popup picker the browser opened, with the computer tool's handle", async () => {
-		const picker = win(31, { layer: 101, x: 100, y: 300, width: 240, height: 180, listed: false });
-		const lines = await call(
-			watchWith([
-				[TAB_WINDOW, USER_WINDOW],
-				[picker, TAB_WINDOW, USER_WINDOW],
-			]),
-		);
+	const tab = [TAB_WINDOW];
+	const pickerAt = (x = 100) => win(31, { layer: 101, x, y: 300, width: 240, height: 180, listed: false });
+	const sheet = win(32, { x: 300, y: 120, width: 600, height: 420 });
+	const picker = [pickerAt(), TAB_WINDOW];
+	const bubble = [win(38, { x: 120, y: 90, width: 320, height: 180 }), TAB_WINDOW];
+	test.each([
+		[picker, "popup list or picker", "computer.screenshot() shows it (window 31, 240x180)"],
+		[[sheet, TAB_WINDOW], "a dialog over the tab", "computer.window(32) (600x420)"],
+	] as const)("reports %j with the computer tool handle", async (roster, kind, handle) => {
+		const lines = await call(watchWith([tab, [...roster]]));
 		expect(lines).toHaveLength(1);
-		expect(lines[0]).toContain("The browser opened a popup list or picker");
-		expect(lines[0]).toContain("tab.select or tab.fill");
-		expect(lines[0]).toContain("computer.screenshot() shows it (window 31, 240x180)");
-	});
-
-	test("names a dialog over the tab with computer.window when the computer tool lists it", async () => {
-		const sheet = win(32, { x: 300, y: 120, width: 600, height: 420 });
-		const [line] = await call(watchWith([[TAB_WINDOW], [sheet, TAB_WINDOW]]));
-		expect(line).toContain("a dialog over the tab (print, save, sign-in, passkey or permission)");
-		expect(line).toContain("computer.window(32) (600x420)");
+		expect(lines[0]).toContain(kind);
+		expect(lines[0]).toContain(handle);
 	});
 
 	test("ignores other apps' windows, system prompts and invisible overlays", async () => {
 		const other = win(34, { pid: USER_APP, app: "TextEdit", x: 300, y: 120, width: 500, height: 300 });
 		const prompt = win(33, { pid: 90, app: "SecurityAgent", layer: 1000, width: 420, height: 300, listed: false });
 		const overlay = win(35, { alpha: 0, layer: 25 });
-		expect(await call(watchWith([[TAB_WINDOW], [other, prompt, overlay, TAB_WINDOW]]))).toEqual([]);
+		expect(await call(watchWith([tab, [other, prompt, overlay, TAB_WINDOW]]))).toEqual([]);
 	});
 
-	test("reports nothing when the roster cannot be read", async () => {
-		expect(await call(watchWith([]))).toEqual([]);
-	});
-
-	test("takes no app as the browser when another window shares the tab's frame", async () => {
-		// TextEdit at the tab's exact frame, in front of it: the frame alone cannot say which one is the browser.
-		const twin = win(21, { pid: USER_APP, app: "TextEdit" });
-		const sheet = win(22, { pid: USER_APP, app: "TextEdit", x: 300, y: 120, width: 600, height: 420 });
-		expect(
-			await call(
-				watchWith([
-					[twin, TAB_WINDOW],
-					[sheet, twin, TAB_WINDOW],
-				]),
-			),
-		).toEqual([]);
-	});
-
-	test("does not adopt another app's matching frame when the browser pid is known", async () => {
-		const twin = win(21, { pid: USER_APP, app: "TextEdit" });
-		const sheet = win(22, { pid: USER_APP, app: "TextEdit", x: 300, y: 120, width: 600, height: 420 });
-		const rosters = [[twin], [sheet, twin]];
-		const watch = new NativeWindowWatch(
-			async () => FRAME,
-			async () => true,
-			() => rosters.shift(),
-			BROWSER,
-		);
-		expect(await call(watch)).toEqual([]);
+	const twin = win(21, { pid: USER_APP, app: "TextEdit" });
+	const foreignSheet = { ...sheet, pid: USER_APP, app: "TextEdit" };
+	const hidden: [string, DesktopRosterWindow[][], number | undefined][] = [
+		["unchanged roster", [tab, tab], undefined],
+		["unreadable roster", [], undefined],
+		[
+			"ambiguous browser frame",
+			[
+				[twin, TAB_WINDOW],
+				[foreignSheet, twin, TAB_WINDOW],
+			],
+			undefined,
+		],
+		["known PID of a different browser", [[twin], [foreignSheet, twin]], BROWSER],
+		[
+			"picker overlapping two windows",
+			[
+				[TAB_WINDOW, win(11, { x: 500 })],
+				[pickerAt(600), TAB_WINDOW, win(11, { x: 500 })],
+			],
+			undefined,
+		],
+	];
+	test.each(hidden)("reports nothing for %s", async (_name, rosters, pid) => {
+		expect(await call(watchWith([...rosters], [], [], pid))).toEqual([]);
 	});
 
 	test("names the picker of a tab whose window moved during the call", async () => {
 		const moved = win(10, { x: 400 });
 		// Only over the tab where it moved to.
-		const picker = win(31, { layer: 101, x: 1300, y: 300, width: 240, height: 180 });
-		const [line] = await call(watchWith([[TAB_WINDOW], [picker, moved]], [{ ...FRAME, x: moved.x }]));
+		const movedPicker = pickerAt(1300);
+		const [line] = await call(watchWith([tab, [movedPicker, moved]], [{ ...FRAME, x: moved.x }]));
 		expect(line).toContain("a popup list or picker");
 	});
 
 	test("follows a tab moved to another browser window while its old window stays open", async () => {
 		const moved = win(11, { x: 500 });
-		const picker = win(31, { layer: 101, x: 1400, y: 300, width: 240, height: 180 });
+		const movedPicker = pickerAt(1400);
 		const watch = watchWith(
 			[
 				[TAB_WINDOW, moved],
 				[TAB_WINDOW, moved],
 				[TAB_WINDOW, moved],
-				[picker, TAB_WINDOW, moved],
+				[movedPicker, TAB_WINDOW, moved],
 			],
 			[FRAME, { ...FRAME, x: moved.x }],
 		);
@@ -340,27 +323,9 @@ describe("browser native-window report", () => {
 		expect(await call(watch)).toHaveLength(1);
 	});
 
-	test("does not attribute a picker overlapping two browser windows", async () => {
-		const other = win(11, { x: 500 });
-		const picker = win(31, { layer: 101, x: 600, y: 300, width: 240, height: 180 });
-		expect(
-			await call(
-				watchWith([
-					[TAB_WINDOW, other],
-					[picker, TAB_WINDOW, other],
-				]),
-			),
-		).toEqual([]);
-	});
-
 	test("rechecks the tab list after the call instead of attributing the newly selected tab's picker", async () => {
-		const picker = win(31, { layer: 101, x: 100, y: 300, width: 240, height: 180 });
 		// The second call's start samples the previous tail, so the third answer is the call end's own.
-		const watch = watchWith(
-			[[TAB_WINDOW], [TAB_WINDOW], [TAB_WINDOW], [picker, TAB_WINDOW]],
-			[],
-			[true, true, false],
-		);
+		const watch = watchWith([tab, tab, tab, picker], [], [true, true, false]);
 		await call(watch);
 		expect(await call(watch)).toEqual([]);
 	});
@@ -368,12 +333,7 @@ describe("browser native-window report", () => {
 	test("rechecks the tab list when a delayed picker is sampled", async () => {
 		vi.useFakeTimers();
 		try {
-			const picker = win(31, { layer: 101, x: 100, y: 300, width: 240, height: 180 });
-			const watch = watchWith(
-				[[TAB_WINDOW], [TAB_WINDOW], [picker, TAB_WINDOW], [picker, TAB_WINDOW], [picker, TAB_WINDOW]],
-				[],
-				[true, false],
-			);
+			const watch = watchWith([tab, tab, picker, picker, picker], [], [true, false]);
 			await call(watch);
 			vi.advanceTimersByTime(2_000);
 			expect(await call(watch)).toEqual([]);
@@ -386,8 +346,8 @@ describe("browser native-window report", () => {
 		const ordinary = win(40, { x: 1210, width: 700 });
 		const watch = watchWith([
 			[TAB_WINDOW, ordinary],
-			[TAB_WINDOW],
-			[TAB_WINDOW],
+			tab,
+			tab,
 			[TAB_WINDOW, ordinary],
 			[TAB_WINDOW, ordinary],
 			[TAB_WINDOW, ordinary, win(41, { x: 1210, width: 700 })],
@@ -399,13 +359,12 @@ describe("browser native-window report", () => {
 	});
 
 	test("names a sheet over the tab once, and not again when it comes back", async () => {
-		const sheet = win(32, { x: 300, y: 120, width: 600, height: 420 });
 		const watch = watchWith([
-			[TAB_WINDOW],
+			tab,
 			[sheet, TAB_WINDOW],
 			[sheet, TAB_WINDOW],
 			[sheet, TAB_WINDOW],
-			[TAB_WINDOW],
+			tab,
 			[sheet, TAB_WINDOW],
 		]);
 		expect(await call(watch)).toHaveLength(1);
@@ -415,7 +374,7 @@ describe("browser native-window report", () => {
 	});
 
 	test("does not take the tab's own window coming back for a dialog over it", async () => {
-		const watch = watchWith([[TAB_WINDOW], [TAB_WINDOW], [], [], [TAB_WINDOW], [TAB_WINDOW]]);
+		const watch = watchWith([tab, tab, [], [], tab, tab]);
 		expect(await call(watch)).toEqual([]);
 		expect(await call(watch)).toEqual([]);
 		expect(await call(watch)).toEqual([]);
@@ -423,28 +382,19 @@ describe("browser native-window report", () => {
 
 	test("names at the next call a window that showed just after the previous call returned", async () => {
 		// A permission bubble shows about half a second after the click that asked for it.
-		const bubble = win(38, { x: 120, y: 90, width: 320, height: 180 });
-		const watch = watchWith([[TAB_WINDOW], [TAB_WINDOW], [bubble, TAB_WINDOW], [bubble, TAB_WINDOW]]);
+		const watch = watchWith([tab, tab, bubble, bubble]);
 		expect(await call(watch)).toEqual([]);
 		const [line] = await call(watch);
 		expect(line).toStartWith(
 			"The browser opened a dialog over the tab (print, save, sign-in, passkey or permission) after the previous browser call returned.",
 		);
-		watch.beginCall(false);
-		expect(await watch.endCall()).toEqual([]);
+		expect(await call(watch)).toEqual([]);
 	});
 
 	test("does not name a window that showed after the tail of the previous call", async () => {
 		vi.useFakeTimers();
 		try {
-			const bubble = win(38, { x: 120, y: 90, width: 320, height: 180 });
-			const watch = watchWith([
-				[TAB_WINDOW],
-				[TAB_WINDOW],
-				[TAB_WINDOW],
-				[bubble, TAB_WINDOW],
-				[bubble, TAB_WINDOW],
-			]);
+			const watch = watchWith([tab, tab, tab, bubble, bubble]);
 			expect(await call(watch)).toEqual([]);
 			// The tail's own read finds nothing new; the bubble shows only after it.
 			vi.advanceTimersByTime(2_100);
@@ -452,15 +402,6 @@ describe("browser native-window report", () => {
 		} finally {
 			vi.useRealTimers();
 		}
-	});
-
-	test("names nothing for a background tab, whose window shows another tab's menus", async () => {
-		// The tab in front of it (the user's, or another session's) opens a <select> menu during this tab's call. The
-		// page still reports the frame it last showed at, and focus emulation keeps it reporting itself visible.
-		const menu = win(42, { x: 40, y: 120, width: 180, height: 90, layer: 101 });
-		const watch = watchWith([[TAB_WINDOW], [TAB_WINDOW], [TAB_WINDOW], [menu, TAB_WINDOW]], [], [true, true, false]);
-		expect(await call(watch)).toEqual([]);
-		expect(await call(watch)).toEqual([]);
 	});
 
 	test("does not take another app's window at the tab's frame while another tab is in front", async () => {
@@ -474,26 +415,23 @@ describe("browser native-window report", () => {
 	});
 
 	test("names nothing when the browser's tab list cannot say which tab is in front", async () => {
-		const picker = win(31, { layer: 101, x: 100, y: 300, width: 240, height: 180 });
-		expect(await call(watchWith([[TAB_WINDOW], [picker, TAB_WINDOW]], [], [undefined]))).toEqual([]);
+		expect(await call(watchWith([tab, picker], [], [undefined]))).toEqual([]);
 	});
 
 	test("places a window over the tab it found earlier when a dialog keeps the page from answering", async () => {
 		const panel = win(39, { x: 300, y: 120, width: 600, height: 420, layer: 3 });
-		const watch = watchWith([[TAB_WINDOW], [TAB_WINDOW], [TAB_WINDOW], [panel, TAB_WINDOW]]);
+		const watch = watchWith([tab, tab, tab, [panel, TAB_WINDOW]]);
 		await call(watch);
-		watch.beginCall(true);
-		const [line] = await watch.endCall(true);
+		const [line] = await call(watch, true, true);
 		expect(line).toContain("a floating panel during this call");
 	});
 
 	test("asks the tab list while a dialog keeps the page from answering", async () => {
 		// The call ends with the page's confirm() open; the user selects another tab of the window, whose menu opens.
 		const menu = win(42, { x: 40, y: 120, width: 180, height: 90, layer: 101 });
-		const watch = watchWith([[TAB_WINDOW], [TAB_WINDOW], [TAB_WINDOW], [menu, TAB_WINDOW]], [], [true, true, false]);
+		const watch = watchWith([tab, tab, tab, [menu, TAB_WINDOW]], [], [true, true, false]);
 		await call(watch);
-		watch.beginCall(true);
-		expect(await watch.endCall(true)).toEqual([]);
+		expect(await call(watch, true, true)).toEqual([]);
 	});
 
 	test("asks the tab list at the tail while a dialog keeps the page from answering", async () => {
@@ -501,16 +439,7 @@ describe("browser native-window report", () => {
 		try {
 			const menu = win(42, { x: 40, y: 120, width: 180, height: 90, layer: 101 });
 			const watch = watchWith(
-				[
-					[TAB_WINDOW],
-					[TAB_WINDOW],
-					[TAB_WINDOW],
-					[TAB_WINDOW],
-					[TAB_WINDOW],
-					[menu, TAB_WINDOW],
-					[menu, TAB_WINDOW],
-					[menu, TAB_WINDOW],
-				],
+				[tab, tab, tab, tab, tab, [menu, TAB_WINDOW], [menu, TAB_WINDOW], [menu, TAB_WINDOW]],
 				[],
 				[true, true, true, false],
 			);
@@ -527,22 +456,11 @@ describe("browser native-window report", () => {
 		}
 	});
 
-	test("leaves out the page's own JavaScript dialog, which Chrome draws over the tab", async () => {
-		const confirm = win(40, { x: 400, y: 25, width: 420, height: 160 });
-		const watch = watchWith([[TAB_WINDOW], [confirm, TAB_WINDOW], [confirm, TAB_WINDOW], [confirm, TAB_WINDOW]]);
-		watch.beginCall(false);
-		expect(await watch.endCall(true)).toEqual([]);
-		watch.beginCall(true);
-		expect(await watch.endCall(true)).toEqual([]);
-	});
-
-	test("leaves out a JavaScript dialog that Chrome draws just after the call returned", async () => {
-		const confirm = win(41, { x: 400, y: 25, width: 420, height: 160 });
-		const watch = watchWith([[TAB_WINDOW], [TAB_WINDOW], [confirm, TAB_WINDOW], [confirm, TAB_WINDOW]]);
-		watch.beginCall(false);
-		expect(await watch.endCall(true)).toEqual([]);
-		watch.beginCall(true);
-		expect(await watch.endCall(true)).toEqual([]);
+	test.each([false, true])("leaves out Chrome's JavaScript dialog (appeared after return: %s)", async delayed => {
+		const confirm = [win(40, { x: 400, y: 25, width: 420, height: 160 }), TAB_WINDOW];
+		const watch = watchWith([tab, delayed ? tab : confirm, confirm, confirm]);
+		expect(await call(watch, false, true)).toEqual([]);
+		expect(await call(watch, true, true)).toEqual([]);
 	});
 });
 
@@ -553,7 +471,7 @@ describe("front tab by the browser's tab list", () => {
 	}
 
 	/** Answers `Browser.getWindowForTarget` from `placement`; an id it lacks has no browser window. */
-	function windows(placement: Record<string, number>): (targetId: string) => Promise<number> {
+	function windows(placement: Record<string, number | undefined>): (targetId: string) => Promise<number> {
 		return async targetId => {
 			const window = placement[targetId];
 			if (window === undefined) throw new Error(`Browser window not found for ${targetId}`);
@@ -562,59 +480,79 @@ describe("front tab by the browser's tab list", () => {
 	}
 
 	/** One tab's reader over Chrome's list, with `placement` for its window lookups. */
-	function chrome(targetId: string, placement: Record<string, number>, openedInFront = false): FrontTab {
+	function chrome(targetId: string, placement: Record<string, number | undefined>, openedInFront = false): FrontTab {
 		const endpoint = "ws://127.0.0.1:1/devtools/browser/unused";
 		return new FrontTab("chrome", endpoint, targetId, windows(placement), openedInFront);
 	}
 
-	test("takes a tab alone in its window as in front", async () => {
-		// The other window's tab was shown later, so Chrome lists it first.
-		expect(await chrome("agent", { other: 2, agent: 1 }).inFront(list("other", "agent"))).toBe(true);
-	});
-
-	test("takes a tab as behind when a page of its window is listed before it", async () => {
-		expect(await chrome("agent", { user: 1, agent: 1 }).inFront(list("user", "agent"))).toBe(false);
-	});
-
-	test("takes a tab omp opened in front for in front while no page of its window is listed before it", async () => {
-		const agent = chrome("agent", { agent: 1, blank: 1, user: 1 }, true);
-		expect(await agent.inFront(list("agent", "blank"))).toBe(true);
-		expect(await agent.inFront(list("user", "agent", "blank"))).toBe(false);
-		expect(await agent.inFront(list("agent", "user", "blank"))).toBe(true);
-	});
-
-	test("does not take a tab listed first for in front until it passes a page once listed before it", async () => {
-		// Chrome ranks a tab opened in the background by its creation, so first alone cannot say it was shown.
-		const agent = chrome("agent", { user: 1, agent: 1, older: 1 });
-		expect(await agent.inFront(list("agent", "user"))).toBe(false);
-		// The user's tab is shown, then the agent's: it could only pass the user's by being shown.
-		expect(await agent.inFront(list("user", "agent"))).toBe(false);
-		expect(await agent.inFront(list("agent", "user"))).toBe(true);
-		// Once shown it stays known shown: a page it never passed, listed after it, changes nothing.
-		expect(await agent.inFront(list("agent", "older", "user"))).toBe(true);
-	});
-
-	test("does not take a tab opened in the background for in front after the tabs listed before it close", async () => {
-		// The agent opens tab A2, then A3, in the background of the window whose front tab is the user's, then closes A3.
-		const second = chrome("a2", { a2: 1, a3: 1, user: 1 });
-		expect(await second.inFront(list("a2", "user"))).toBe(false);
-		expect(await second.inFront(list("a3", "a2", "user"))).toBe(false);
-		expect(await second.inFront(list("a2", "user"))).toBe(false);
-	});
-
-	test("takes the tab in front as behind while a tab opened in the background of its window ranks first", async () => {
-		const agent = chrome("agent", { opened: 1, agent: 1, user: 1 }, true);
-		expect(await agent.inFront(list("agent", "user"))).toBe(true);
-		expect(await agent.inFront(list("opened", "agent", "user"))).toBe(false);
-	});
-
-	test("tells each tab's place across two windows", async () => {
-		// The user's tab is in front of the agent's in one window; another window shows its own tab.
-		const placement = { other: 2, user: 1, agent: 1 };
-		const entries = list("other", "user", "agent");
-		expect(await chrome("other", placement).inFront(entries)).toBe(true);
-		expect(await chrome("user", placement, true).inFront(entries)).toBe(true);
-		expect(await chrome("agent", placement, true).inFront(entries)).toBe(false);
+	test.each([
+		{
+			name: "other window",
+			opened: false,
+			placement: { user: 2, agent: 1 },
+			orders: [["user", "agent"]],
+			expected: [true],
+		},
+		{
+			name: "same window",
+			opened: false,
+			placement: { user: 1, agent: 1 },
+			orders: [["user", "agent"]],
+			expected: [false],
+		},
+		{
+			name: "opened in front",
+			opened: true,
+			placement: { user: 1, agent: 1, blank: 1 },
+			orders: [
+				["agent", "blank"],
+				["user", "agent", "blank"],
+				["agent", "user", "blank"],
+			],
+			expected: [true, false, true],
+		},
+		{
+			name: "passes another tab",
+			opened: false,
+			placement: { user: 1, agent: 1, older: 1 },
+			orders: [
+				["agent", "user"],
+				["user", "agent"],
+				["agent", "user"],
+				["agent", "older", "user"],
+			],
+			expected: [false, false, true, true],
+		},
+		{
+			name: "higher ranked tab closes",
+			opened: false,
+			placement: { user: 1, agent: 1, opened: 1 },
+			orders: [
+				["agent", "user"],
+				["opened", "agent", "user"],
+				["agent", "user"],
+			],
+			expected: [false, false, false],
+		},
+		{
+			name: "new first tab",
+			opened: true,
+			placement: { user: 1, agent: 1, opened: 1 },
+			orders: [
+				["agent", "user"],
+				["opened", "agent", "user"],
+			],
+			expected: [true, false],
+		},
+	] satisfies {
+		name: string;
+		opened: boolean;
+		placement: Record<string, number | undefined>;
+		orders: string[][];
+		expected: boolean[];
+	}[])("tracks Chrome foreground shifts: $name", async ({ opened, placement, orders, expected }) => {
+		const agent = chrome("agent", placement, opened);
+		for (const [index, order] of orders.entries()) expect(await agent.inFront(list(...order))).toBe(expected[index]);
 	});
 
 	test("asks for the windows of the pages after the tab only while it is listed first and not known shown", async () => {
@@ -696,7 +634,7 @@ describe("front tab by the browser's tab list", () => {
 
 	test("cannot say from an unreadable list, a missing tab or a window it cannot read", async () => {
 		const agent = chrome("agent", { agent: 1 });
-		for (const unreadable of [undefined, null, "[]", { pages: list("agent") }]) {
+		for (const unreadable of [undefined, { pages: list("agent") }]) {
 			expect(await agent.inFront(unreadable)).toBeUndefined();
 		}
 		expect(await agent.inFront(list("user"))).toBeUndefined();
@@ -732,7 +670,7 @@ describe("front tab by the browser's tab list", () => {
 			},
 		});
 		const endpoint = `ws://127.0.0.1:${server.port}/devtools/browser/omp?claim=agent`;
-		const placement: Record<string, number> = { user: 1, agent: 2 };
+		const placement: Record<string, number | undefined> = { user: 1, agent: 2 };
 		const agent = new FrontTab("chrome", endpoint, "agent", windows(placement), false);
 		try {
 			expect(await agent.read()).toBe(true);

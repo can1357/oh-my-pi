@@ -2,6 +2,29 @@
 
 ## [Unreleased]
 
+## [19.4.0] - 2026-11-30
+
+### Added
+
+- Added a session switcher to the side panel that lists your previous chats so you can pick one and continue it.
+
+### Fixed
+
+- Fixed starting a new chat showing "omp is working in another tab" for the chat you just left. The new chat now takes over the tab, and a tab already in use by another chat offers both "New chat here" and "Open chat".
+- Fixed the side panel repeating a running step's label in the working row below it.
+
+## [19.2.0] - 2026-11-25
+
+### Fixed
+
+- Fixed relay sessions leaving an unwanted “omp” tab group in Chrome’s bookmarks bar after closing relay tabs.
+
+## [19.1.1] - 2026-11-23
+
+### Fixed
+
+- The side panel’s Connection settings now show the browser’s specific reason when it refuses the native host (for example, because native messaging is blocked by enterprise policy), instead of incorrectly suggesting that the host may be missing.
+
 ## [19.1.0] - 2026-11-21
 
 ### Breaking Changes
