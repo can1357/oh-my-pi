@@ -2,14 +2,18 @@
 
 ## [Unreleased]
 
-### Fixed
-
-- Databricks Claude serving endpoints (`databricks-claude-*`) are now recognized as Claude and get the same model settings as Claude on other hosts ([#21172](https://github.com/can1357/oh-my-pi/issues/21172))
-- Vercel AI Gateway model discovery now uses the default gateway URL when the configured base URL is empty or whitespace, instead of fetching nothing ([#21125](https://github.com/can1357/oh-my-pi/pull/21125) by [@JamieJ5926](https://github.com/JamieJ5926)).
 ### Added
 
 - `promptCacheSessionHeader` and `sessionHeader` (KDL `prompt-cache-session-header`, `session-header`) accept any header name
 
+### Changed
+
+- Gemini 4 Neon is now the default model for Google, Google Vertex and Google AI Ultra
+
+### Fixed
+
+- Databricks Claude serving endpoints (`databricks-claude-*`) are now recognized as Claude and get the same model settings as Claude on other hosts ([#21172](https://github.com/can1357/oh-my-pi/issues/21172))
+- Vercel AI Gateway model discovery now uses the default gateway URL when the configured base URL is empty or whitespace, instead of fetching nothing ([#21125](https://github.com/can1357/oh-my-pi/pull/21125) by [@JamieJ5926](https://github.com/JamieJ5926)).
 
 ### Removed
 
