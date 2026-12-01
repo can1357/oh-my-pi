@@ -1658,8 +1658,7 @@ impl<S: VizSource> Printer<'_, S> {
 			},
 			CommandKind::While(v) => {
 				let cond = v.cond();
-				let mut seg =
-					head(self, (if v.until() { "until " } else { "while " }).into(), "kw");
+				let mut seg = head(self, (if v.until() { "until " } else { "while " }).into(), "kw");
 				let read = single_list(cond).filter(|_| !v.until()).and_then(|cmd| {
 					if let CommandKind::Simple(s) = cmd.kind() {
 						(command_name(s).as_deref() == Some("read")).then_some((cmd, s))
