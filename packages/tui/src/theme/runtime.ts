@@ -29,7 +29,7 @@ export function setCurrentTheme(theme: ResolvedTheme): void {
 /** Terminal capabilities the theme follows: color support, the background's appearance, emoji and underline drawing. */
 export type ThemeCapabilities = Pick<
 	TerminalCapabilities,
-	"truecolor" | "colors" | "dark" | "emoji" | "styledUnderlines"
+	"truecolor" | "colors" | "dark" | "emoji" | "styledUnderlines" | "italics"
 >;
 
 /** Theme settings the controller reads. */
@@ -86,6 +86,7 @@ export class ThemeController {
 	#appearance: "dark" | "light" = "dark";
 	#emoji: EmojiSupport = CONSERVATIVE_EMOJI;
 	#styledUnderlines = false;
+	#italics = true;
 	#auto = true;
 	#name: string;
 	#request = 0;
@@ -136,6 +137,7 @@ export class ThemeController {
 			colorBlindMode: this.#colorBlindMode,
 			emoji: this.#emoji,
 			styledUnderlines: this.#styledUnderlines,
+			italics: this.#italics,
 		};
 	}
 
@@ -171,17 +173,19 @@ export class ThemeController {
 	#absorb(capabilities: ThemeCapabilities): boolean {
 		const depth = depthOf(capabilities);
 		const appearance = capabilities.dark ? "dark" : "light";
-		const { emoji, styledUnderlines } = capabilities;
+		const { emoji, styledUnderlines, italics } = capabilities;
 		const changed =
 			depth !== this.#depth ||
 			(this.#auto && appearance !== this.#appearance) ||
 			emoji.vs16Wide !== this.#emoji.vs16Wide ||
 			emoji.bareFits !== this.#emoji.bareFits ||
-			styledUnderlines !== this.#styledUnderlines;
+			styledUnderlines !== this.#styledUnderlines ||
+			italics !== this.#italics;
 		this.#depth = depth;
 		this.#appearance = appearance;
 		this.#emoji = emoji;
 		this.#styledUnderlines = styledUnderlines;
+		this.#italics = italics;
 		return changed;
 	}
 

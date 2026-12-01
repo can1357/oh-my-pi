@@ -140,6 +140,13 @@ describe("style tokens", () => {
 		const slot = /^\x1b\[38;5;(\d+)m$/.exec(palette.fgSgr("error"))![1];
 		expect(palette.style("typo", "x")).toBe(`\x1b[4:3m\x1b[58:5:${slot}mx\x1b[24m\x1b[59m`);
 	});
+
+	it("omits SGR 3 for em when the terminal does not support italics", () => {
+		const noItalics = createTheme(builtinThemes().dark!, { italics: false });
+		expect(noItalics.style("em", "thought")).toBe("thought");
+		expect(noItalics.style("thinkingText em", "thought")).toBe(noItalics.fg("thinkingText", "thought"));
+		expect(noItalics.style("thinkingText em", "thought")).not.toContain("\x1b[3m");
+	});
 });
 
 describe("symbols", () => {

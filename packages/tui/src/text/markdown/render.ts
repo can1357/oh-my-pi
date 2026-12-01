@@ -13,7 +13,7 @@ import { listMayContinueAt } from "@oh-my-pi/pi-utils/marked-list";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import type { Theme } from "../../theme/contract";
 import { highlightCode, supportsLanguage } from "../highlight";
-import { latexToUnicode } from "../latex";
+import { type LatexOptions, latexToUnicode } from "../latex";
 import { latexToBlock } from "../latex-block";
 import { textSized } from "../osc";
 import { stripControl } from "../sanitize";
@@ -490,8 +490,8 @@ function renderQuote(r: Renderer, token: Tokens.Blockquote, width: number): Row[
 }
 
 function renderDisplayMath(r: Renderer, latex: string, width: number, ctx: InlineContext): string[] {
-	const rows = latexToBlock(latex);
-	if (rows.length === 0) return wrap(ctx.text(latexToUnicode(latex)), width);
+	const rows = latexToBlock(latex, r.inline.latex);
+	if (rows.length === 0) return wrap(ctx.text(latexToUnicode(latex, r.inline.latex)), width);
 	return rows.flatMap(row => wrap(row, width));
 }
 
@@ -564,6 +564,7 @@ function createRenderer(tokens: readonly Token[], fullWidth: number, options: Ma
 	const colorful = options.colorful ?? true;
 	const styles = markdownStyles(options.theme, colorful);
 	const prose = proseContext(options.theme, options.textStyle);
+	const latex: LatexOptions = { trueColor: options.theme.depth === "truecolor", italics: options.theme.italics };
 	return {
 		options,
 		styles,
@@ -574,6 +575,7 @@ function createRenderer(tokens: readonly Token[], fullWidth: number, options: Ma
 			linkTarget: options.linkTarget,
 			extensionLink: extensionLinkTest(options.linkSchemes ?? []),
 			marks: options.marks,
+			latex,
 		},
 		prose,
 		header:
