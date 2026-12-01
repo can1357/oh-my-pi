@@ -522,7 +522,15 @@ async function embedApiFitted(
 		});
 		return embedApiFitted([clipToWindow(text, max)], role, endpointAnswers);
 	}
-	reportRequestFailure(embeddingBaseUrl(), result.status, result.detail);
+	// The rest of the request embedded, so this is no failed request: the host's "embeddings failed, recall
+	// falls back to keyword search" report would be wrong for every other memory.
+	logger[mnemopiDebugEnabled() ? "warn" : "debug"](
+		"mnemopi: embedding provider refused an input; it stays unembedded",
+		{
+			status: result.status,
+			length: text.length,
+		},
+	);
 	return [null];
 }
 
