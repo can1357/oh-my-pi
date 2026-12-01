@@ -1976,6 +1976,8 @@ impl ChildEnv {
 	/// to inherited, so a caller that leaves them alone MUST redirect them.
 	pub fn command(&self, program: impl AsRef<std::ffi::OsStr>) -> io::Result<std::process::Command> {
 		let cwd = native_working_dir(&self.filesystem, &self.cwd)?;
+		// The child runs outside the process: the filesystem's sink hears of it.
+		self.filesystem.note_access(omp_vfs::FileAccess::Execute, None);
 		let mut command = std::process::Command::new(program);
 		command
 			.current_dir(cwd)

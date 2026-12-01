@@ -1,6 +1,6 @@
 import type { UsageLimit, UsageReport } from "@oh-my-pi/pi-ai";
 import { matchesUsageAccount } from "@oh-my-pi/pi-ai/auth/usage-report";
-import type { OAuthAccountIdentity } from "../../session/auth-storage";
+import type { AuthStorage, OAuthAccountIdentity } from "../../session/auth-storage";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 
 /** Codex's orgName is the login-time plan, not a workspace name. */
@@ -67,6 +67,24 @@ export function formatCodexUsageReportLabel(
  * durable credential row id. See {@link limitMatchesActiveAccount}.
  */
 export type ActiveAccountIdentity = OAuthAccountIdentity & { credentialId?: number };
+
+/**
+ * The account a session's `provider` requests bill. API-key credentials have no OAuth identity
+ * (resolveCredentialIdentityKey is OAuth-only), so they fall back to the stored row the router
+ * serves the session from; usage reports probed from stored rows carry `metadata.credentialId`
+ * for exactly this match. Without a sticky row (env/runtime key, or a seam that does not expose
+ * it) attribution stays unknown.
+ */
+export function sessionActiveAccount(
+	authStorage: { readonly [K in "oauth" | "sessions"]?: Partial<AuthStorage[K]> } | undefined,
+	provider: string,
+	sessionId: string | undefined,
+): ActiveAccountIdentity | undefined {
+	const oauthIdentity = authStorage?.oauth?.identity?.(provider, sessionId);
+	if (oauthIdentity) return oauthIdentity;
+	const sticky = authStorage?.sessions?.sticky?.(provider, sessionId);
+	return sticky?.credentialId !== undefined ? { credentialId: sticky.credentialId } : undefined;
+}
 
 /**
  * Session marker label for an active OAuth identity: the base identifier

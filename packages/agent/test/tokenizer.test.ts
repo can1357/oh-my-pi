@@ -91,6 +91,9 @@ describe("tokenizerEncodingForModel", () => {
 		["deepseek-v3", natives.Encoding.DeepSeekV3],
 		["kimi-k2", natives.Encoding.KimiK2],
 		["glm5", natives.Encoding.Glm5],
+		["qwen2", natives.Encoding.Qwen2],
+		["minimax", natives.Encoding.MiniMax],
+		["llama4", natives.Encoding.Llama4],
 		["o200k", natives.Encoding.O200kBase],
 	] as const)("maps catalog tokenizer %s to its native counter", (tokenizer, encoding) => {
 		expect(tokenizerEncodingForModel({ tokenizer })).toBe(encoding);
@@ -148,6 +151,23 @@ describe("countTokens", () => {
 		const counted = new Tokenizer(bundled("openai", "gpt-4")).countTokens(text, "strict");
 		expect(counted).toBe(natives.countTokens(text, natives.Encoding.Cl100kBase));
 		expect(counted).toBeGreaterThan(natives.countTokens(text, natives.Encoding.O200kBase));
+	});
+
+	test("uses the bundled Gemini model's raw-text vocabulary, not a family-wide guess", () => {
+		const legacy = new Tokenizer(getBundledModel("google", "gemini-2.5-flash"));
+		const flash = new Tokenizer(getBundledModel("google", "gemini-3.5-flash"));
+		// Control spellings are ordinary text in the cleaned SentencePiece model,
+		// but explicit added tokens in Gemma 4 E4B's tokenizer.json.
+		const text = "<bos><eos>";
+		expect(legacy.countTokens(text, "strict")).toBe(5);
+		expect(flash.countTokens(text, "strict")).toBe(2);
+		expect(flash.countTokens(["<bos>", "", "<eos>"], "strict")).toBe(2);
+		for (const id of ["gemini-4-argon", "gemini-4-hydrogen", "gemini-4-carbon", "gemini-4-neon"]) {
+			const estimated = new Tokenizer(getBundledModel("google", id));
+			expect(estimated.countTokens(text, "strict")).toBe(natives.countTokens(text, natives.Encoding.Gemini4));
+			expect(estimated.checkTokenBudget(text, 9)).toEqual({ fits: false, tokens: 10, exact: false });
+			expect(estimated.checkTokenBudget(text, 10)).toEqual({ fits: true, tokens: 10, exact: false });
+		}
 	});
 
 	test("counts current fragment values without merging boundaries or retaining mutable arrays", () => {

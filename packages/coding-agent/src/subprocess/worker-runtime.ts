@@ -7,6 +7,7 @@ import {
 	getTinyModelsCacheDir,
 	installRuntimeModuleResolver,
 	resolveRuntimeModule,
+	runAsBun,
 } from "@oh-my-pi/pi-utils";
 import type { ProgressInfo } from "./transformers-types";
 
@@ -187,11 +188,6 @@ async function missingOnnxRuntimeCudaProviderFiles(binDir: string): Promise<stri
 	return missing;
 }
 
-async function readPipe(stream: ReadableStream<Uint8Array> | null): Promise<string> {
-	if (!stream) return "";
-	return new Response(stream).text();
-}
-
 async function installOnnxRuntimeCudaProviders(packageDir: string, runtimeDir: string, binDir: string): Promise<void> {
 	const script = path.join(packageDir, "script", "install.js");
 	try {
@@ -202,19 +198,11 @@ async function installOnnxRuntimeCudaProviders(packageDir: string, runtimeDir: s
 		);
 	}
 
-	const proc = Bun.spawn([process.execPath, script], {
+	const { exitCode, output } = await runAsBun([script], {
 		cwd: runtimeDir,
-		env: { ...Bun.env, BUN_BE_BUN: "1", ONNXRUNTIME_NODE_INSTALL: ONNX_RUNTIME_CUDA_INSTALL },
-		stdout: "pipe",
-		stderr: "pipe",
+		env: { ONNXRUNTIME_NODE_INSTALL: ONNX_RUNTIME_CUDA_INSTALL },
 	});
-	const [stdout, stderr, exitCode] = await Promise.all([
-		readPipe(proc.stdout as ReadableStream<Uint8Array> | null),
-		readPipe(proc.stderr as ReadableStream<Uint8Array> | null),
-		proc.exited,
-	]);
 	if (exitCode !== 0) {
-		const output = `${stdout}\n${stderr}`.trim();
 		throw new Error(
 			`Failed to install ONNX Runtime CUDA provider binaries into ${binDir} with ${process.execPath} ${script} (exit ${exitCode}). Remove the tiny-model side runtime cache at ${runtimeDir} and retry with network access. ${output}`,
 		);

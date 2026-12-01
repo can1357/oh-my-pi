@@ -31,6 +31,8 @@ interface PasteReadState {
 	kind: PasteReadKind;
 	mimeType: string;
 	chunks: string[];
+	/** An image read's bytes, handed over (`pasteImage`) before they arrive: settled at DONE. */
+	image?: PromiseWithResolvers<ImageContent | null>;
 }
 
 type PasteState = PasteListingState | PasteReadState;
@@ -38,7 +40,11 @@ type PasteState = PasteListingState | PasteReadState;
 export interface EnhancedPasteHandlers {
 	write(data: string): void;
 	pasteText(text: string): void;
-	pasteImage(image: ImageContent): void | Promise<void>;
+	/**
+	 * An image paste of `mimeType`, as soon as it is chosen: `image` settles once its bytes are in
+	 * (`null` when none came), so its chip can show while they arrive.
+	 */
+	pasteImage(image: Promise<ImageContent | null>, mimeType: string): void | Promise<void>;
 	/** Whether the paste lands where styled text goes (the composer): HTML on the clipboard is then read. */
 	acceptsHtml(): boolean;
 	/** A rich paste: the clipboard's HTML, styled text with its images (see `html-paste.ts`). */
@@ -110,6 +116,12 @@ export class EnhancedPasteController {
 
 	disable(): void {
 		this.#handlers.write("\x1b[?5522l");
+		this.#abandon();
+	}
+
+	/** Drop the paste in progress; an image already handed over gets none. */
+	#abandon(): void {
+		if (this.#state?.phase === "reading") this.#state.image?.resolve(null);
 		this.#state = undefined;
 	}
 
@@ -138,7 +150,7 @@ export class EnhancedPasteController {
 			return;
 		}
 		if (status) {
-			this.#state = undefined;
+			this.#abandon();
 			this.#handlers.showStatus(`Enhanced paste failed: ${status}`);
 		}
 	}
@@ -201,6 +213,7 @@ export class EnhancedPasteController {
 		this.#state = undefined;
 		const bytes = Buffer.concat(state.chunks.map(chunk => Buffer.from(chunk, "base64")));
 		if (bytes.byteLength === 0) {
+			state.image?.resolve(null);
 			this.#handlers.showStatus("Clipboard paste was empty");
 			return;
 		}
@@ -212,11 +225,7 @@ export class EnhancedPasteController {
 			await this.#handlers.pasteHtml(bytes.toString("utf8"));
 			return;
 		}
-		await this.#handlers.pasteImage({
-			type: "image",
-			data: bytes.toString("base64"),
-			mimeType: state.mimeType,
-		});
+		state.image?.resolve({ type: "image", data: bytes.toString("base64"), mimeType: state.mimeType });
 	}
 
 	#finishListing(state: PasteListingState): void {
@@ -230,12 +239,17 @@ export class EnhancedPasteController {
 			return;
 		}
 
-		this.#state = {
+		const reading: PasteReadState = {
 			phase: "reading",
 			kind: selected.kind,
 			mimeType: selected.mimeType,
 			chunks: [],
 		};
+		this.#state = reading;
+		if (selected.kind === "image") {
+			reading.image = Promise.withResolvers<ImageContent | null>();
+			void this.#handlers.pasteImage(reading.image.promise, selected.mimeType);
+		}
 
 		const encodedMime = Buffer.from(selected.mimeType, "utf8").toString("base64");
 		const metadata = ["type=read"];

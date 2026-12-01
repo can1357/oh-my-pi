@@ -1,3 +1,4 @@
+import { ToolError, toWorkerErrorPayload } from "../../tools/tool-errors";
 import type { EvalDisplayOutput } from "../types";
 
 export interface EvalPreludeSource {
@@ -31,7 +32,21 @@ export interface RunErrorPayload {
 	isToolError?: boolean;
 }
 
+/** Encode a thrown value for eval IPC; primitive throws carry only their message. */
+export function evalErrorPayload(error: unknown): RunErrorPayload {
+	return error instanceof Error ? toWorkerErrorPayload(error) : { message: String(error) };
+}
+
 export type ToolReply = { ok: true; value: unknown } | { ok: false; error: RunErrorPayload };
+
+/** Rebuilds a {@link RunErrorPayload} as a thrown error on the receiving side: a {@link ToolError} when flagged, else an Error. */
+export function errorFromRunPayload(payload: RunErrorPayload): Error {
+	const ctor = payload.isToolError ? ToolError : Error;
+	const error = new ctor(payload.message);
+	if (payload.name) error.name = payload.name;
+	if (payload.stack) error.stack = payload.stack;
+	return error;
+}
 
 /** Request to inspect or invoke the retained JavaScript tool registry. */
 export type JsToolRequest =

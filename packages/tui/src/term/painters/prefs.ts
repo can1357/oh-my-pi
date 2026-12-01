@@ -23,8 +23,9 @@ import { sliceCells, spaces, truncate, visibleWidth, wrap } from "../../text/wid
 import { type Block, definePainter, type Hit, type PaintContext } from "../paint";
 import { type WidgetAction, widgetKeys } from "../keymap";
 import "../widgets/prefs";
-import { nodeState } from "./state";
+import { nodeState } from "../widgets";
 import {
+	findPrefsRow,
 	isSearching,
 	menuOptions,
 	PREFS_HOVER,
@@ -583,7 +584,7 @@ function multiEditor(
 	const back = `${caps(theme, "select.cancel")} to go back`;
 	const hint = ordered
 		? `  Click to toggle · drag selected items to reorder · ${keyCapsFor(theme, ["left", "right"])} move · 1-9 place · ${back}`
-		: `  Click/${caps(theme, "select.confirm")}/${keyCapsFor(theme, ["space"])} to toggle · ${back}`;
+		: `  ${["Click", caps(theme, "select.confirm"), keyCapsFor(theme, ["space"])].filter(part => part !== "").join("/")} to toggle · ${back}`;
 	const field = formField(theme, width, { label: row.label, description: row.hint, control: list.rows, hint });
 	return {
 		rows: field.rows,
@@ -633,10 +634,20 @@ function footerHint(
 	const close = `${cancel} to close`;
 	if (isSearching(props)) return `${confirm} to change · ${tab} to jump tabs · ${cancel} to exit search`;
 	if (term?.body) return `${tab} to switch tabs · ${close}`;
-	if (term?.sectionFocus)
-		return `${caps(theme, "select.up")}/${caps(theme, "select.down")} to jump sections · ${tab}/${confirm} to settings · ${switchTabs} · ${close}`;
+	if (term?.sectionFocus) {
+		const jump = [caps(theme, "select.up"), caps(theme, "select.down")].filter(part => part !== "").join("/");
+		const settings = [tab, confirm].filter(part => part !== "").join("/");
+		const phrases = [
+			jump === "" ? "" : `${jump} to jump sections`,
+			settings === "" ? "" : `${settings} to settings`,
+			switchTabs,
+			close,
+		];
+		return phrases.filter(part => part !== "").join(" · ");
+	}
 	const nav = runs.length >= 2 ? `${tab} to jump sections · ${switchTabs}` : `${tab} to switch tabs`;
-	return `${confirm}/${keyCapsFor(theme, ["space"])} to change · ${nav} · Type to search · ${close}`;
+	const changeKeys = [confirm, keyCapsFor(theme, ["space"])].filter(part => part !== "").join("/");
+	return `${changeKeys} to change · ${nav} · Type to search · ${close}`;
 }
 
 // ─── Page strip ─────────────────────────────────────────────────────────────
@@ -717,7 +728,7 @@ function paintWindow(node: UiNode, cx: PaintContext): Block {
 	const contentTop = 1 + strip.rows.length + 1 + (searching ? 1 : 0);
 	let content: string[];
 	const optionHover = nodeState(node, PREFS_OPTION_HOVER, () => undefined as number | undefined)();
-	const editingRow = editing ? findRow(props, editing.row) : undefined;
+	const editingRow = editing ? findPrefsRow(props, editing.row) : undefined;
 	if (editorNode) {
 		content = [...cx.paint(editorNode, inner).rows];
 		hits.push({ row: contentTop, col: 2, width: inner, height: contentRows, node, item: "editor" });
@@ -810,11 +821,6 @@ function paintWindow(node: UiNode, cx: PaintContext): Block {
 	rows.push(frameRow(theme, theme.fg("dim", footerHint(theme, props, term, runs)), width));
 	rows.push(frameRule(theme, width, theme.symbols.box.bottomLeft, theme.symbols.box.bottomRight));
 	return { rows, hits };
-}
-
-function findRow(props: TspPrefsProps, id: string): TspPrefsRow | undefined {
-	for (const section of props.sections) for (const row of section.rows) if (row.id === id) return row;
-	return undefined;
 }
 
 /** While searching, the strip highlights the page of the selected result. */

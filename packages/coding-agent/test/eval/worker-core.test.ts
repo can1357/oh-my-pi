@@ -10,6 +10,7 @@ import type {
 	WorkerInbound,
 	WorkerOutbound,
 } from "@oh-my-pi/pi-coding-agent/eval/js/worker-protocol";
+import { withPreludeArguments } from "@oh-my-pi/pi-coding-agent/tools/prelude-arguments";
 import { postmortem } from "@oh-my-pi/pi-utils";
 
 const SAME_REALM_RUN_ERROR = "Cannot run code while another same-realm JS runtime is running";
@@ -139,7 +140,9 @@ const moduleUrl = (rel: string) => JSON.stringify(pathToFileURL(path.resolve(imp
 
 describe("WorkerCore", () => {
 	it("keeps state and reports a late bridge rejection once without killing the worker", async () => {
-		const browserPrelude = await Bun.file(path.resolve(import.meta.dir, "../../src/tools/browser/prelude.js")).text();
+		const browserPrelude = withPreludeArguments(
+			await Bun.file(path.resolve(import.meta.dir, "../../src/tools/browser/prelude.js")).text(),
+		);
 		const { stdout, stderr, exitCode } = await runProbe(`
 import { WorkerCore } from ${moduleUrl("../../src/eval/js/worker-core.ts")};
 process.once("uncaughtException", () => process.exit(17));

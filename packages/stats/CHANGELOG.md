@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Prevented `initDb()` from publishing an unmigrated stats database singleton when schema initialization fails on a transient SQLite lock, closing the handle so retries complete migrations cleanly ([#21254](https://github.com/can1357/oh-my-pi/pull/21254) by [@jerryfane](https://github.com/jerryfane))
+
 ## [19.3.0] - 2026-11-28
 
 ### Added

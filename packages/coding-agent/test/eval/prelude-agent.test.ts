@@ -16,6 +16,11 @@ import { AgentRegistry } from "../../src/registry/agent-registry";
 import type { AgentSession } from "../../src/session/agent-session";
 import { loadPrelude, type PreludeBridge } from "../helpers/prelude-sandbox";
 
+/** Host side of the helpers' text writes, without a session to journal them. */
+async function writeText(file: string, text: string): Promise<void> {
+	await Bun.write(file, text);
+}
+
 /**
  * Runs the shipped JS prelude against a stubbed host bridge and returns an evaluator for prelude code
  * plus the bridge calls it made. Unknown bridge names fail loudly.
@@ -150,6 +155,7 @@ describe("eval js read() URI delegation", () => {
 			cwd: () => process.cwd(),
 			env: new Map(),
 			localRoots: () => ({ local: tmp.path() }),
+			writeText,
 			emitStatus: () => {},
 		});
 
@@ -204,6 +210,7 @@ describe("eval js output() options (issue #17455)", () => {
 			cwd: () => tmp.path(),
 			env: new Map(),
 			localRoots: () => ({}),
+			writeText,
 			emitStatus: () => {},
 		});
 		return (code: string): Promise<unknown> => Promise.resolve(vm.runInContext(code, sandbox));

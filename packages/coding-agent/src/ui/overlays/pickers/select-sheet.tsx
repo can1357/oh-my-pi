@@ -57,6 +57,8 @@ export interface SelectSheetProps {
 	readonly cursor?: Reactive<number>;
 	readonly term?: Reactive<PickerTerm>;
 	onPick(id: string): void;
+	/** Treat the legacy `cancel` action as `close` (default: true). */
+	readonly acceptCancelAction?: boolean;
 	onCancel(): void;
 	onHighlight?(id: string): void;
 	onAction?(act: string): void;
@@ -104,7 +106,7 @@ export function SelectSheet(props: SelectSheetProps): JSXNode {
 					props.onPick(id);
 				}}
 				onAction={act => {
-					if (act === "close" || act === "cancel") props.onCancel();
+					if (act === "close" || (act === "cancel" && props.acceptCancelAction !== false)) props.onCancel();
 					else if (act === "confirm") {
 						const id = selected();
 						if (id !== null) props.onPick(id);

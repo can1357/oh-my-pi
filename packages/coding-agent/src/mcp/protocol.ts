@@ -8,6 +8,7 @@
  * and server-to-client asks arrive as `input_required` results instead of
  * JSON-RPC requests.
  */
+import { type } from "@oh-my-pi/omptype";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { MCPClientCapabilities, MCPImplementation, MCPServerCapabilities } from "./types";
 
@@ -55,10 +56,19 @@ export function isModernErrorCode(code: unknown): boolean {
 export const MCP_CLIENT_INFO: MCPImplementation = { name: "omp-coding-agent", version: "1.0.0" };
 
 /**
- * Capabilities omp declares on every request. Roots are the only server ask it
- * answers, so `roots/list` is the only input request a server may return.
+ * The client capability that allows each `input_required` ask. A request
+ * declares exactly the capabilities of the asks its caller can answer.
  */
-export const MCP_CLIENT_CAPABILITIES: MCPClientCapabilities = { roots: {} };
+export const MCP_ASK_CAPABILITIES = {
+	"roots/list": { roots: {} },
+	"elicitation/create": { elicitation: { form: {} } },
+} as const satisfies Record<string, MCPClientCapabilities>;
+
+/** An ask method omp can answer. */
+export type MCPAskMethod = keyof typeof MCP_ASK_CAPABILITIES;
+
+/** Capabilities of a request that answers only roots, which every caller can. */
+export const MCP_CLIENT_CAPABILITIES: MCPClientCapabilities = MCP_ASK_CAPABILITIES["roots/list"];
 
 const CACHEABLE_METHODS: Record<string, true> = {
 	"server/discover": true,
@@ -117,6 +127,80 @@ export interface MCPInputRequiredResult extends MCPResult {
 	requestState?: string;
 }
 
+/** A titled choice: an entry of a field's `oneOf` or `items.anyOf`. */
+const ElicitChoice = type({ "+": "delete", const: "string", "title?": "string" });
+const ELICIT_FIELD_COMMON = { "+": "delete", "title?": "string", "description?": "string" } as const;
+const ELICIT_NUMBER_FIELD = {
+	...ELICIT_FIELD_COMMON,
+	"minimum?": "number",
+	"maximum?": "number",
+	"default?": "number",
+} as const;
+
+/**
+ * Params of a form-mode `elicitation/create` ask: the flat primitive fields
+ * form mode allows. Decoding drops every key form mode does not define and
+ * rejects a value of the wrong type, so nothing else a server sends reaches the form.
+ */
+export const MCPElicitRequest = type({
+	"+": "delete",
+	"mode?": "'form'",
+	/** What the server asks and why, shown to the user. */
+	message: "string",
+	requestedSchema: {
+		"+": "delete",
+		type: "'object'",
+		properties: {
+			"[string]": type({
+				...ELICIT_FIELD_COMMON,
+				type: "'string'",
+				"minLength?": "number",
+				"maxLength?": "number",
+				"format?": "'email' | 'uri' | 'date' | 'date-time'",
+				"default?": "string",
+				"enum?": "string[]",
+				"oneOf?": ElicitChoice.array(),
+			})
+				// One literal `type` per branch, so a bad key reports that branch's problem alone.
+				.or({ ...ELICIT_NUMBER_FIELD, type: "'number'" })
+				.or({ ...ELICIT_NUMBER_FIELD, type: "'integer'" })
+				.or({ ...ELICIT_FIELD_COMMON, type: "'boolean'", "default?": "boolean" })
+				.or({
+					...ELICIT_FIELD_COMMON,
+					type: "'array'",
+					"minItems?": "number",
+					"maxItems?": "number",
+					items: type({
+						"+": "delete",
+						"type?": "'string'",
+						"enum?": "string[]",
+						"anyOf?": ElicitChoice.array(),
+					}).narrow(
+						(items, ctx) =>
+							items.enum !== undefined || items.anyOf !== undefined || ctx.mustBe("a list of choices"),
+					),
+					"default?": "string[]",
+				}),
+		},
+		"required?": "string[]",
+	},
+});
+export type MCPElicitRequest = typeof MCPElicitRequest.infer;
+
+/** One field of an elicitation form. */
+export type MCPElicitFieldSchema = MCPElicitRequest["requestedSchema"]["properties"][string];
+
+/** A value of an accepted elicitation's `content`. */
+export type MCPElicitValue = string | number | boolean | string[];
+
+/**
+ * The user's answer to an elicitation: `accept` with the form's content,
+ * `decline` when they refused, `cancel` when they dismissed it without choosing.
+ */
+export type MCPElicitResult =
+	| { action: "accept"; content: Record<string, MCPElicitValue> }
+	| { action: "decline" | "cancel" };
+
 /** Opt-in notification filter of `subscriptions/listen`. */
 export interface MCPSubscriptionFilter {
 	toolsListChanged?: boolean;
@@ -129,21 +213,24 @@ export interface MCPSubscriptionFilter {
 export const MCP_SUBSCRIPTION_ACKNOWLEDGED = "notifications/subscriptions/acknowledged";
 
 /** `_meta` every request must carry: revision, capabilities, identity. */
-export function requestMeta(): Record<string, unknown> {
+export function requestMeta(capabilities: MCPClientCapabilities = MCP_CLIENT_CAPABILITIES): Record<string, unknown> {
 	return {
 		[MCPMeta.protocolVersion]: MCP_PROTOCOL_VERSION,
-		[MCPMeta.clientCapabilities]: MCP_CLIENT_CAPABILITIES,
+		[MCPMeta.clientCapabilities]: capabilities,
 		[MCPMeta.clientInfo]: MCP_CLIENT_INFO,
 	};
 }
 
 /**
  * `params` with the required request metadata merged over any caller `_meta`
- * (a progress token, private host hints). Never mutates `params`.
+ * (a progress token, private host hints), declaring `capabilities`. Never mutates `params`.
  */
-export function withRequestMeta(params: Record<string, unknown> | undefined): Record<string, unknown> {
+export function withRequestMeta(
+	params: Record<string, unknown> | undefined,
+	capabilities?: MCPClientCapabilities,
+): Record<string, unknown> {
 	const callerMeta = isRecord(params?._meta) ? params._meta : undefined;
-	return { ...params, _meta: { ...callerMeta, ...requestMeta() } };
+	return { ...params, _meta: { ...callerMeta, ...requestMeta(capabilities) } };
 }
 
 /**

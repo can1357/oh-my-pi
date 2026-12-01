@@ -1,0 +1,22 @@
+Gemma is provided under and subject to the Gemma Terms of Use found at gemma.ai/resources/terms
+
+Gemma 3 tokenizer data — Google LLC
+
+The embedded gemma3.bin.zst is a losslessly zstd-compressed copy of
+Google's gemma3_cleaned_262144_v2.spiece.model. Decompression reproduces
+the original file; its vocabulary, scores and model settings are unchanged.
+
+Source:
+https://raw.githubusercontent.com/google/gemma_pytorch/014acb7ac4563a5f77c76d7ff98f31b568c16508/tokenizer/gemma3_cleaned_262144_v2.spiece.model
+Original SHA-256:
+1299c11d7cf632ef3b4e11937501358ada021bbdf7c47638d13c0ee982f2e79c
+The file and hash are pinned by Google's Python Gen AI SDK:
+https://github.com/googleapis/python-genai/blob/main/google/genai/_local_tokenizer_loader.py
+
+The gemma_pytorch source repository includes the Apache License, Version 2.0:
+https://github.com/google/gemma_pytorch/blob/014acb7ac4563a5f77c76d7ff98f31b568c16508/LICENSE
+
+Use and redistribution of the Gemma 3 tokenizer data are subject to the
+accompanying Gemma Terms of Use (gemma3-TERMS.txt), including the use
+restrictions in Section 3.2 and the incorporated Prohibited Use Policy:
+https://gemma.ai/resources/prohibited-use/

@@ -14,7 +14,7 @@
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { dlopen, FFIType, ptr } from "bun:ffi";
+import { unsetEnv } from "./unset-env";
 
 /** The JSC options (as Bun reads them from the environment) that turn the dump on. */
 const DUMP_VARS = ["BUN_JSC_useJITDump", "BUN_JSC_jitDumpDirectory"] as const;
@@ -33,29 +33,8 @@ export function adoptJitDump(): void {
 	const enabled = process.env.BUN_JSC_useJITDump;
 	if (enabled === undefined) return;
 	const dir = process.env.BUN_JSC_jitDumpDirectory;
-	for (const name of DUMP_VARS) delete process.env[name];
-	unsetLibcEnv(DUMP_VARS);
+	unsetEnv(DUMP_VARS);
 	if (dir && enabled !== "0" && enabled !== "false") pruneExitedDumps(dir);
-}
-
-/** Bun's `delete process.env[name]` leaves libc's environ alone; unset it there too. */
-function unsetLibcEnv(names: readonly string[]): void {
-	if (process.platform === "win32") return;
-	// Darwin: dyld resolves libSystem from the shared cache. Linux: glibc, then musl-style layouts.
-	const candidates = process.platform === "darwin" ? ["libSystem.B.dylib"] : ["libc.so.6", "libc.so"];
-	for (const candidate of candidates) {
-		try {
-			const libc = dlopen(candidate, { unsetenv: { args: [FFIType.ptr], returns: FFIType.i32 } });
-			try {
-				for (const name of names) libc.symbols.unsetenv(ptr(Buffer.from(`${name}\0`)));
-			} finally {
-				libc.close();
-			}
-			return;
-		} catch {
-			// bun:ffi unavailable or this soname missing; try the next candidate.
-		}
-	}
 }
 
 function pruneExitedDumps(dir: string): void {

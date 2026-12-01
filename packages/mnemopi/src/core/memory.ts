@@ -5,12 +5,12 @@ import { popLoopPhase, pushLoopPhase, withLoopPhase } from "@oh-my-pi/pi-utils";
 import { dbPath as configuredDbPath } from "../config";
 import { closeQuietly } from "../db";
 import type { MemoryInput, Metadata } from "../types";
-import { AnnotationStore } from "./annotations";
 import { BankManager } from "./banks";
-import { BeamMemory, initBeam } from "./beam/index";
+import { BeamMemory, buildBeamAnnotations, initBeam } from "./beam/index";
 import { reconcileEmbeddingModel } from "./beam/store";
 import type { RecallEnhancedOptions, RecallOptions, RecallResult, SleepResult } from "./beam/types";
 import { EpisodicGraph } from "./episodic-graph";
+import { embedQuery, type Vector } from "./embeddings";
 import {
 	isPiAiModel,
 	type MnemopiEmbeddingRuntimeOptions,
@@ -389,19 +389,6 @@ function sourceCounts(db: Database): Record<string, number> {
 	return counts;
 }
 
-function buildBeamAnnotations(db: Database, dbPath: string | undefined): BeamMemory["annotations"] {
-	const annotationStore = dbPath === undefined ? new AnnotationStore({ db }) : new AnnotationStore({ db, dbPath });
-	return {
-		add: (memoryId, kind, value, writeOptions) =>
-			annotationStore.add(memoryId, kind, value, writeOptions?.source, writeOptions?.confidence),
-		addMany: (memoryId, kind, values, writeOptions) =>
-			annotationStore.addMany(memoryId, kind, values, writeOptions?.source, writeOptions?.confidence),
-		queryByMemory: (memoryId, kind) => annotationStore.queryByMemory(memoryId, kind),
-		queryByKind: (kind, value) => annotationStore.queryByKind(kind, { value }),
-		getDistinctValues: kind => annotationStore.getDistinctValues(kind),
-	};
-}
-
 function buildEpisodicGraph(db: Database, dbPath: string | undefined): EpisodicGraph {
 	return dbPath === undefined ? new EpisodicGraph({ db }) : new EpisodicGraph({ db, dbPath });
 }
@@ -516,6 +503,16 @@ export class Mnemopi {
 				includeFacts: options.includeFacts,
 			}),
 		);
+	}
+
+	/**
+	 * Embeds a recall `query` with this instance's embedding settings, the vector
+	 * {@link recallEnhanced} derives when no `queryEmbedding` is passed; null when
+	 * embeddings are off or the provider failed. Callers that bound the wait pass the
+	 * result (or `null` for keyword-only recall) as `queryEmbedding`.
+	 */
+	embedQuery(query: string): Promise<Vector | null> {
+		return this.#withRuntimeOptions("mnemopi.recall", () => embedQuery(query));
 	}
 
 	getContext(limit = 10): unknown[] {

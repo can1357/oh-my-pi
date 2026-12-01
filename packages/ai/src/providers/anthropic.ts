@@ -1459,10 +1459,6 @@ const streamAnthropicOnce = (
 				output.usage.premiumRequests = copilotDynamicHeaders.premiumRequests;
 			}
 			const vertexRawPredict = isVertexRawPredictUrl(baseUrl);
-			// A caller-owned client targets its own endpoint: route betas by its URL when it exposes one.
-			const routeIsVertex = isVertexRawPredictUrl(
-				options?.client !== undefined ? (injectedClientBaseUrl(options.client) ?? baseUrl) : baseUrl,
-			);
 			const supportsEagerToolInputStreaming = resolveEagerToolInputStreamingSupport(model, baseUrl);
 			// A caller-owned client decides its endpoint itself; a transport exists only to compact.
 			const compactionSupported =
@@ -1754,8 +1750,13 @@ const streamAnthropicOnce = (
 				// Vertex rawPredict carries betas in the body: the binding token follows the
 				// final params; a token the hook itself put there is left as it is.
 				const bodyBetas = nextParams.anthropic_beta ?? [];
+				const vertexBetaRoute =
+					options?.client !== undefined
+						? isVertexRawPredictUrl(injectedClientBaseUrl(options.client) ?? baseUrl)
+						: vertexRawPredict;
 				if (
-					routeIsVertex &&
+					vertexBetaRoute &&
+					nextParams.thinking &&
 					carriesThinkingBinding(nextParams.thinking) &&
 					!bodyBetas.includes(THINKING_BINDING_CONTROLS_BETA)
 				) {
@@ -1881,15 +1882,15 @@ const streamAnthropicOnce = (
 			const idleTimeoutAbortError = new AIError.StreamTimeoutError(
 				"Anthropic stream stalled while waiting for the next event",
 			);
-			const resetStreamOutputState = (keepRetryAttempt = false): void => {
-				if (!keepRetryAttempt) providerRetryAttempt = 0;
+			const resetStreamOutputState = (mode: "full" | "transient" | "keepTransformations" = "full"): void => {
+				if (mode !== "transient") providerRetryAttempt = 0;
 				output.content.length = 0;
 				output.model = sourceModel.id;
 				output.responseId = undefined;
 				output.upstreamModel = undefined;
 				output.errorMessage = undefined;
 				output.stopDetails = undefined;
-				output.inputTransformations = undefined;
+				if (mode === "full") output.inputTransformations = undefined;
 				output.providerPayload = undefined;
 				output.usage = createEmptyUsage(copilotDynamicHeaders?.premiumRequests);
 				output.stopReason = "stop";
@@ -1951,7 +1952,10 @@ const streamAnthropicOnce = (
 				const { requestSignal } = activeAbortTracker;
 				// Injected clients bypass client-level betas: attach those the body's fields require.
 				let injectedClientBetaHeaders: Record<string, string> | undefined;
-				if (options?.client !== undefined && !routeIsVertex) {
+				if (
+					options?.client !== undefined &&
+					!isVertexRawPredictUrl(injectedClientBaseUrl(options.client) ?? baseUrl)
+				) {
 					const betas = [...controlBetas];
 					if ((params.output_config as AnthropicOutputConfig | undefined)?.effort !== undefined) {
 						betas.push(effortBeta);
@@ -2481,22 +2485,25 @@ const streamAnthropicOnce = (
 					// Every rung below replays only a request that streamed no content yet
 					// (replay-unsafe content implies a started block).
 					const beforeContent = firstTokenTime === undefined;
-					const failureLog = { provider: model.provider, model: model.id, baseUrl, error: streamFailureMessage };
-					// Log a rung, re-encode the body when it changed what is sent
-					// ("forfeit" also gives up a fallback credit), and reset for the replay.
-					const replay = async (message: string, rebuild?: "forfeit" | "fresh"): Promise<void> => {
-						logger.warn(message, failureLog);
-						if (rebuild === "forfeit") params = await rebuildParams(streamFailure);
-						else if (rebuild === "fresh") params = await prepareParams();
-						resetStreamOutputState();
+					const modelError = { model: model.id, error: streamFailureMessage };
+					const routeLog = { provider: model.provider, model: model.id, baseUrl };
+					// Re-encode a changed body ("forfeit" also gives up a fallback credit), then reset for replay.
+					const replay = async (
+						rebuild: "forfeit" | "fresh",
+						mode: "full" | "keepTransformations" = "full",
+					): Promise<void> => {
+						params = rebuild === "forfeit" ? await rebuildParams(streamFailure) : await prepareParams();
+						resetStreamOutputState(mode);
 					};
 					const threadRecovery = beforeContent ? threadTurn?.recover(streamFailure) : undefined;
 					if (threadRecovery) {
-						await replay(
+						logger.warn(
 							threadRecovery === "replay"
 								? "anthropic: thread continue refused, replaying the full conversation"
 								: "anthropic: thread refused, resending without thread",
+							modelError,
 						);
+						resetStreamOutputState();
 						continue;
 					}
 					if (
@@ -2506,10 +2513,13 @@ const streamAnthropicOnce = (
 						AIError.isGrammarError(streamFailure)
 					) {
 						// Log-only: a retried turn carrying an errorMessage would read as failed.
-						failureLog.error = await finalizeErrorMessage(streamFailure, rawRequestDump);
+						logger.warn("anthropic: strict tools rejected, retrying without strict tools", {
+							model: model.id,
+							error: await finalizeErrorMessage(streamFailure, rawRequestDump),
+						});
 						if (providerSessionState) providerSessionState.strictToolsDisabled = true;
 						disableStrictTools = true;
-						await replay("anthropic: strict tools rejected, retrying without strict tools", "forfeit");
+						await replay("forfeit");
 						continue;
 					}
 					if (usingFallbackCredit && frozenRedemption && beforeContent && AIError.status(streamFailure) === 400) {
@@ -2518,25 +2528,32 @@ const streamAnthropicOnce = (
 								throw streamFailure;
 							}
 							fallbackCreditTransientRetries++;
+							logger.warn("anthropic: fallback credit redemption temporarily unavailable, retrying same shape", {
+								model: model.id,
+								attempt: fallbackCreditTransientRetries,
+							});
 							await waitForRetry(options?.providerRetryWait, 500, options?.signal);
-							await replay("anthropic: fallback credit redemption temporarily unavailable, retrying same shape");
+							resetStreamOutputState();
 							continue;
 						}
 						if (fallbackCreditShape === "continuation") {
+							logger.warn(
+								"anthropic: fallback credit continuation shape rejected, retrying with unchanged body",
+								modelError,
+							);
 							fallbackCreditShape = "unchanged";
 							params = fallbackCreditRequestBody(frozenRedemption, targetModelId, undefined);
-							await replay(
-								"anthropic: fallback credit continuation shape rejected, retrying with unchanged body",
-							);
+							resetStreamOutputState();
 							continue;
 						}
 						if (streamFailureMessage.includes("fallback_credit_token")) {
 							forfeitFallbackCredit(streamFailure);
-							dropAllThinking = true;
-							await replay(
+							logger.warn(
 								"anthropic: fallback credit token rejected, falling back to standard request without token",
-								"fresh",
+								modelError,
 							);
+							dropAllThinking = true;
+							await replay("fresh");
 							continue;
 						}
 					}
@@ -2547,12 +2564,14 @@ const streamAnthropicOnce = (
 						adoptRequiredClaudeCodeVersion(streamFailure, sentClaudeCodeVersion)
 					) {
 						sentClaudeCodeVersion = getClaudeCodeVersion();
+						logger.warn("anthropic: Claude Code version rejected as too old, retrying with required version", {
+							model: model.id,
+							version: sentClaudeCodeVersion,
+						});
 						client = createClient(model, { ...clientArgs, disableStrictTools }).client;
 						// The version only changes client headers; a redemption keeps its frozen body.
-						await replay(
-							"anthropic: Claude Code version rejected as too old, retrying with required version",
-							usingFallbackCredit ? undefined : "fresh",
-						);
+						if (!usingFallbackCredit) params = await prepareParams();
+						resetStreamOutputState("keepTransformations");
 						continue;
 					}
 					if (
@@ -2561,10 +2580,11 @@ const streamAnthropicOnce = (
 						beforeContent &&
 						isThinkingPrefixBindingError(streamFailureMessage)
 					) {
+						logger.warn("anthropic: thinking prefix changed, stripping bound thinking and retrying", routeLog);
 						prefixBindingRetryAttempted = true;
 						prefixMismatchBehavior = undefined;
 						dropAllThinking = !rememberPrefixBindingFailure(params, streamFailureMessage, providerSessionState);
-						await replay("anthropic: thinking prefix changed, stripping bound thinking and retrying", "forfeit");
+						await replay("forfeit");
 						continue;
 					}
 					// The latest turn's reasoning was refused as modified: drop it on the wire and retry once.
@@ -2575,16 +2595,17 @@ const streamAnthropicOnce = (
 							? latestAssistantTurnThinkingKeys(params)
 							: [];
 					if (latestTurnKeys.length > 0) {
+						logger.warn(
+							"anthropic: latest assistant turn's thinking rejected as modified, dropping it and retrying",
+							{ ...routeLog, blocks: latestTurnKeys.length },
+						);
 						latestTurnThinkingRetryAttempted = true;
 						if (providerSessionState) {
 							for (const key of latestTurnKeys) providerSessionState.prefixDroppedThinkingBlocks.add(key);
 						} else {
 							dropAllThinking = true;
 						}
-						await replay(
-							"anthropic: latest assistant turn's thinking rejected as modified, dropping it and retrying",
-							"forfeit",
-						);
+						await replay("forfeit");
 						continue;
 					}
 					const signatureRejected =
@@ -2594,10 +2615,11 @@ const streamAnthropicOnce = (
 					if (signatureRejected && !forceDemoteUnsignedThinking) {
 						if (providerSessionState) providerSessionState.replayUnsignedThinkingDisabled = true;
 						forceDemoteUnsignedThinking = true;
-						await replay(
+						logger.warn(
 							"anthropic: signing proxy detected (thinking signature rejected), demoting unsigned thinking and retrying",
-							"forfeit",
+							{ ...routeLog, error: streamFailureMessage },
 						);
+						await replay("forfeit", "keepTransformations");
 						continue;
 					}
 					// Demotion only rewrites unsigned blocks: when every replayed signature is
@@ -2606,10 +2628,11 @@ const streamAnthropicOnce = (
 						if (providerSessionState) providerSessionState.thinkingReplayDisabled = true;
 						droppedAllThinkingForSignature = true;
 						dropAllThinking = true;
-						await replay(
+						logger.warn(
 							"anthropic: thinking signatures still rejected after unsigned demotion, dropping replayed thinking and retrying",
-							"forfeit",
+							{ ...routeLog, error: streamFailureMessage },
 						);
+						await replay("forfeit");
 						continue;
 					}
 					if (
@@ -2618,11 +2641,10 @@ const streamAnthropicOnce = (
 						beforeContent &&
 						AIError.isFastModeUnsupported(streamFailure)
 					) {
-						logger.debug("anthropic: fast mode unsupported, retrying without speed", failureLog);
+						logger.debug("anthropic: fast mode unsupported, retrying without speed", modelError);
 						if (providerSessionState) providerSessionState.fastModeDisabled = true;
 						dropFastMode = true;
-						params = await rebuildParams(streamFailure);
-						resetStreamOutputState();
+						await replay("forfeit", "keepTransformations");
 						continue;
 					}
 					// A `cache_control` 400 may refuse the field or just `ttl`/`scope`: first drop the options,
@@ -2638,10 +2660,14 @@ const streamAnthropicOnce = (
 						cacheControlOptionRejectionReplayed = true;
 						dropCacheControlOptions = true;
 						({ client, isOAuthToken } = resolveClient());
-						await replay(
+						logger.warn(
 							"anthropic: endpoint rejected cache_control, retrying with breakpoints but no ttl/scope",
-							"fresh",
+							{
+								...routeLog,
+								error: streamFailureMessage,
+							},
 						);
+						await replay("fresh", "keepTransformations");
 						continue;
 					}
 					if (slowMode && beforeContent && !activeAbortTracker.wasCallerAbort()) {
@@ -2678,15 +2704,17 @@ const streamAnthropicOnce = (
 						cacheControlRejectionReplayed = true;
 						dropCacheControl = true;
 						({ client, isOAuthToken } = resolveClient());
-						await replay(
-							"anthropic: endpoint rejected cache_control, retrying without prompt-cache breakpoints",
-							"fresh",
-						);
+						logger.warn("anthropic: endpoint rejected cache_control, retrying without prompt-cache breakpoints", {
+							...routeLog,
+							error: streamFailureMessage,
+						});
+						await replay("fresh", "keepTransformations");
 						continue;
 					}
 					// Undocumented thread rejections arrive as plain 400s; resend once without the thread.
 					if (beforeContent && threadTurn?.dropAfterUnexplained400(streamFailure)) {
-						await replay("anthropic: 400 on a thread request, resending without thread");
+						logger.warn("anthropic: 400 on a thread request, resending without thread", modelError);
+						resetStreamOutputState();
 						continue;
 					}
 					const isTransientEnvelopeFailure =
@@ -2711,7 +2739,7 @@ const streamAnthropicOnce = (
 					}
 					const delayMs = headerDelayMs !== undefined ? Math.max(headerDelayMs, backoffDelayMs) : backoffDelayMs;
 					await waitForRetry(options?.providerRetryWait, delayMs, options?.signal);
-					resetStreamOutputState(true);
+					resetStreamOutputState("transient");
 				}
 			}
 			const retained = settleFallbackHandoff();
@@ -4163,8 +4191,7 @@ function toWellFormedDeep(value: unknown): unknown {
 	if (isRecord(value)) {
 		let changed = false;
 		const next: Record<string, unknown> = {};
-		for (const key in value) {
-			const entry = value[key];
+		for (const [key, entry] of Object.entries(value)) {
 			// The compaction signature covers this opaque list; don't sanitize any nested values.
 			const sanitized = value.type === "compaction" && key === "tool_changes" ? entry : toWellFormedDeep(entry);
 			if (sanitized !== entry) changed = true;
@@ -4956,10 +4983,7 @@ function hasAnthropicStrictIncompatibleKeyword(schema: unknown, seen = new Set<o
 	seen.add(schema);
 	if (Array.isArray(schema)) return schema.some(entry => hasAnthropicStrictIncompatibleKeyword(entry, seen));
 	if (ANTHROPIC_STRICT_INCOMPATIBLE_KEYWORDS.some(keyword => schema[keyword] !== undefined)) return true;
-	for (const key in schema) {
-		if (hasAnthropicStrictIncompatibleKeyword(schema[key], seen)) return true;
-	}
-	return false;
+	return Object.values(schema).some(entry => hasAnthropicStrictIncompatibleKeyword(entry, seen));
 }
 
 function convertTools(
