@@ -1,14 +1,14 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, it } from "bun:test";
-import { applyBatchQueryPreviews, clipRecallContent } from "@oh-my-pi/pi-mnemopi/core/beam/preview";
-import { recall, recallEnhanced } from "@oh-my-pi/pi-mnemopi/core/beam/recall";
+import { clipRecallContent, recall, recallEnhanced } from "@oh-my-pi/pi-mnemopi/core/beam/recall";
 import { initBeam } from "@oh-my-pi/pi-mnemopi/core/beam/schema";
 import type { BeamMemoryState } from "@oh-my-pi/pi-mnemopi/core/beam/types";
+import { currentEmbeddingModel } from "@oh-my-pi/pi-mnemopi/core/embeddings";
 
 type TestBeam = BeamMemoryState & { close(): void };
 const beams: TestBeam[] = [];
 
-function makeBeam(): TestBeam {
+function makeBeam(polyphonicRecall = false): TestBeam {
 	const db = new Database(":memory:");
 	initBeam(db);
 	const beam: TestBeam = {
@@ -34,6 +34,7 @@ function makeBeam(): TestBeam {
 			useCloud: false,
 			localLlmEnabled: false,
 			maxEpisodeChars: 100_000,
+			polyphonicRecall,
 		},
 		close() {
 			db.close();
@@ -54,133 +55,84 @@ afterEach(() => {
 	while (beams.length > 0) beams.pop()?.close();
 });
 
-describe("query-aware recall preview and abstention", () => {
-	it("extracts a deep window instead of the opening greeting using Turkish stem and diacritic matching", () => {
-		const filler = "[role: user]\nSelam Echo, bugün günlük işlere bakalım.\n[user:end]\n\n".repeat(45);
-		const decision =
-			"[role: assistant]\nMerkezi sunucuda Cloudflare tüneli üzerinden yayın açılacak; trafik şifresiz geçtiği için özel ilaç notlarında dikkatli olunmalı.\n[assistant:end]\n\n";
-		const tail = "[role: assistant]\nDiğer genel notlar ve kapanış özeti.\n[assistant:end]\n".repeat(25);
-		const transcript = `${filler}${decision}${tail}`;
-
-		const preview = clipRecallContent(transcript, 500, { query: "sunucu cloudflare sifresiz trafik" });
-		expect(preview.truncated).toBe(true);
-		expect(preview.fullLength).toBe(transcript.length);
-		expect(preview.content.length).toBeLessThanOrEqual(500);
-		expect(preview.content).toContain("Cloudflare tüneli");
-		expect(preview.content).toContain("şifresiz");
-		expect(preview.windowCoverage).toBeGreaterThan(0.7);
+describe("recall preview windows", () => {
+	it("joins centered passages in source order within the original character budget", () => {
+		const padding = "Unrelated background notes. ".repeat(32);
+		const first = "Orchard pruning needs clean shears.";
+		const second = "Orchard irrigation uses drip.";
+		const content = `${padding}${first}${padding}${second}${padding}`;
+		const query = "orchard pruning shears irrigation drip";
+		const preview = clipRecallContent(content, 180, { query, maxWindows: 3 });
+		const [opening, closing, extra] = preview.content.split("\n[…]\n");
+		expect(opening).toContain(first);
+		expect(closing).toContain(second);
+		expect(extra).toBeUndefined();
+		expect(preview.content.length).toBeLessThanOrEqual(180);
 	});
 
-	it("preserves exact head clipping length when the best match starts at index 0", () => {
-		const head = "Decision record: the deploy pipeline uses blue-green cutover. ";
-		const rest = "Unrelated background detail sentence. ".repeat(30);
-		const full = `${head}${rest}`;
-
-		const preview = clipRecallContent(full, 500, { query: "deploy pipeline blue-green" });
-		expect(preview.truncated).toBe(true);
-		expect(preview.content.length).toBe(500);
-		expect(preview.content.endsWith("…")).toBe(true);
-		expect(preview.content).toContain("blue-green cutover");
+	it("merges overlapping windows instead of repeating their shared text", () => {
+		const dots = (length: number) => "·".repeat(length);
+		const nearby = `amber${dots(35)}birch${dots(13)}cedar`;
+		const content = `${dots(80)}${nearby}${dots(305)}maple${dots(80)}`;
+		const preview = clipRecallContent(content, 180, { query: "amber birch cedar maple", maxWindows: 3 });
+		const [opening, closing, extra] = preview.content.split("\n[…]\n");
+		expect(opening).toContain(nearby);
+		expect(closing).toContain("maple");
+		expect(extra).toBeUndefined();
 	});
 
-	it("combines multiple non-overlapping windows chronologically when contentPreviewWindows > 1", () => {
-		const pad = "Genel sohbet satırı ve proje dışı küçük açıklamalar burada yer alır. ".repeat(20);
-		const first = "İlk karar: Yanyana projesinde davetler tek kullanımlık ve iptal edilebilir olacak. ";
-		const second = "İkinci karar: Yanyana davetlerinde yönetici yetkisi yalnızca ortam sahibinde kalacak. ";
-		const full = `${pad}${first}${pad}${second}${pad}`;
-
-		const preview = clipRecallContent(full, 300, {
-			query: "Yanyana davet iptal yönetici ortam sahibi",
-			maxWindows: 3,
-		});
-		expect(preview.windowCount).toBe(2);
-		expect(preview.content).toContain("tek kullanımlık");
-		expect(preview.content).toContain("ortam sahibinde");
-		expect(preview.content).toContain("\n[…]\n");
-		expect(preview.content.indexOf("tek kullanımlık")).toBeLessThan(preview.content.indexOf("ortam sahibinde"));
-	});
-
-	it("surfaces deep transcript answers in recall() and recallEnhanced() with contentPreviewWindows", async () => {
+	it("honors the same synonym option when selecting and scoring a preview", async () => {
 		const beam = makeBeam();
-		const opening = "[role: user]\nSelam Echo\n[user:end]\n[role: assistant]\nSelam Gabi.\n[assistant:end]\n".repeat(
-			35,
-		);
-		const buried =
-			"[role: assistant]\nPectures uygulaması kesinlikle native Rust + egui olacak, WebView kullanılmayacak.\n[assistant:end]\n";
-		const closing = "[role: assistant]\nBaşka dosyaları inceledim, sorun yok.\n[assistant:end]\n".repeat(20);
-		insertWorking(beam, "wm-pectures", `${opening}${buried}${closing}`);
-
-		const linear = await recall(beam, "Pectures WebView native Rust", 3, { queryEmbedding: null });
-		expect(linear).toHaveLength(1);
-		expect(linear[0]?.content).toContain("WebView kullanılmayacak");
-		expect(linear[0]?.content.length).toBeLessThanOrEqual(500);
-		expect(linear[0]?.window_lex_cov).toBeGreaterThan(0.7);
-
-		const enhanced = await recallEnhanced(beam, "Pectures WebView native Rust", 3, {
-			queryEmbedding: null,
-			contentPreviewWindows: 3,
-			minWindowCoverage: 0.25,
-		});
-		expect(enhanced).toHaveLength(1);
-		expect(enhanced[0]?.content).toContain("WebView kullanılmayacak");
-	});
-
-	it("abstains on weak trap overlaps when minWindowCoverage is configured and does not bump recall_count", async () => {
-		const beam = makeBeam();
+		const padding = "Unrelated background notes. ".repeat(32);
 		insertWorking(
 			beam,
-			"wm-unrelated",
-			"Bu proje notunda yalnız genel ayar ve sürüm bilgisi vardır; veritabanı veya ödeme altyapısı geçmez.",
+			"orchard",
+			`${padding}Orchard pruning is scheduled.${padding}Positioning is settled.${padding}`,
 		);
-		beam.db.run("INSERT INTO memory_embeddings (memory_id, embedding_json, model) VALUES (?, ?, 'fixture')", [
-			"wm-unrelated",
-			JSON.stringify([0.9, 0.1]),
-		]);
+		const query = "orchard branding";
+		const options = { queryEmbedding: null, contentPreviewWindows: 2, updateRecallCounts: false };
+		const [expanded] = await recall(beam, query, 1, options);
+		const [literal] = await recall(beam, query, 1, { ...options, useSynonyms: false });
+		expect(expanded?.content).toMatch(/Orchard pruning[\s\S]*\n\[…\]\n[\s\S]*Positioning/);
+		expect(expanded?.window_lex_cov).toBe(1);
+		expect(literal?.content).not.toContain("Positioning");
+		expect(literal?.window_lex_cov).toBe(0.5);
+	});
+});
 
-		const gated = await recallEnhanced(
-			beam,
-			"Stripe abonelik webhook imzası ve Redis küme parolası proje ayarları",
-			3,
-			{
-				queryEmbedding: [0.9, 0.1],
-				minWindowCoverage: 0.25,
-				useCache: false,
-			},
-		);
-		expect(gated).toEqual([]);
-
-		const row = beam.db.query("SELECT recall_count FROM working_memory WHERE id = 'wm-unrelated'").get() as {
-			recall_count: number;
-		};
-		expect(row.recall_count).toBe(0);
+describe("recall preview coverage gate", () => {
+	it.each([false, true])("drops weak rendered previews without counting them (fusion: %s)", async polyphonic => {
+		const beam = makeBeam(polyphonic);
+		insertWorking(beam, "weak", `Alpha ${"background notes. ".repeat(40)}Omega`);
+		const options = { queryEmbedding: null, contentPreviewChars: 50, useCache: false };
+		const query = "alpha omega";
+		const unfiltered = await recallEnhanced(beam, query, 3, { ...options, updateRecallCounts: false });
+		expect(unfiltered.map(row => row.id)).toContain("weak");
+		expect(await recallEnhanced(beam, query, 3, { ...options, minWindowCoverage: 1 })).toEqual([]);
+		expect(beam.db.query("SELECT recall_count FROM working_memory WHERE id = 'weak'").get()).toEqual({
+			recall_count: 0,
+		});
 	});
 
-	it("gates a single preview on the text it renders at the clipping boundary", () => {
-		const fullContent = `alpha beta gamma ${"padding ".repeat(8)}`;
-		const [preview] = applyBatchQueryPreviews("alpha beta gam", [{ item: { content: "" }, fullContent }], {
-			limit: 15,
+	it.each(["", "?!"])("does not gate a query without words (%j)", async query => {
+		const beam = makeBeam();
+		insertWorking(beam, "previous", "Previous project notes.");
+		beam.db.run("INSERT INTO memory_embeddings (memory_id, embedding_json, model) VALUES ('previous', '[1,0]', ?)", [
+			currentEmbeddingModel(),
+		]);
+		const results = await recall(beam, query, 1, { queryEmbedding: [1, 0], minWindowCoverage: 1 });
+		expect(results.map(row => row.id)).toEqual(["previous"]);
+	});
+
+	it("counts unsegmented CJK substring matches in the rendered preview", async () => {
+		const beam = makeBeam();
+		const padding = "臨時の議事録でした。".repeat(55);
+		insertWorking(beam, "cjk", `${padding}本番環境の配備先は東京です。${padding}`);
+		const [result] = await recallEnhanced(beam, "配備先", 1, {
+			queryEmbedding: null,
 			minWindowCoverage: 1,
 		});
-		expect(preview).toMatchObject({ content: "alpha beta gam…", window_lex_cov: 1 });
-	});
-
-	it("uses cross-result IDF in applyBatchQueryPreviews to favor rare entity windows", () => {
-		const common = "proje karar notu ".repeat(60);
-		const res = applyBatchQueryPreviews(
-			"proje karar ovnfs izolasyon",
-			[
-				{
-					item: { id: "a", content: "" },
-					fullContent: `${common}Paralel işçiler için ovnfs izolasyon checkout kullanılır.${common}`,
-				},
-				{
-					item: { id: "b", content: "" },
-					fullContent: `${common}Sadece genel proje karar özeti.${common}`,
-				},
-			],
-			{ limit: 300, maxWindows: 1, minWindowCoverage: 0.25 },
-		);
-		expect(res.map(item => item.id)).toEqual(["a"]);
-		expect(res[0]?.content).toContain("ovnfs izolasyon");
+		expect(result?.content).toContain("本番環境の配備先は東京です。");
+		expect(result?.window_lex_cov).toBe(1);
 	});
 });

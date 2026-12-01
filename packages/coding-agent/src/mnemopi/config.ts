@@ -63,9 +63,9 @@ export interface MnemopiBackendConfig {
 	recallContextTurns: number;
 	recallMaxQueryChars: number;
 	injectionTokenLimit: number;
-	/** Maximum non-overlapping query-matched preview windows per long recall result (1..5). */
+	/** Maximum query-matched passages combined within each recall preview (1..5). */
 	previewWindows?: number;
-	/** Minimum preview-window lexical coverage (0..1) required to keep a recall result; 0 disables abstention. */
+	/** Fraction of the query a recall preview must match (0..1); 0 disables filtering. */
 	minWindowCoverage?: number;
 	debug: boolean;
 	providerOptions: MnemopiProviderOptions;

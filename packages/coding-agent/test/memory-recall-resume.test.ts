@@ -419,6 +419,46 @@ describe("Mnemopi recall across a resume", () => {
 		expect(notice).toContain("The deploy host is beta-9.");
 	});
 
+	it("reuses a multi-passage preview and reports only a change inside it", async () => {
+		const dir = tempDir();
+		const overrides = { "mnemopi.previewWindows": 3, "mnemopi.recallRelevance": "off" };
+		const live = startProcess(dir, newSession(dir), overrides);
+		const filler = "Background planning notes. ".repeat(45);
+		const original = `${filler}Deploy uses alpha-7. ${filler}The host owner is Rowan. ${filler}`;
+		const id = live.rememberScoped(original);
+		const { block } = await firstTurn(live);
+		expect(block).toMatch(/Deploy uses alpha-7[\s\S]*\n\[…\]\n[\s\S]*host owner is Rowan/);
+		const sessionFile = await writeTranscript(live.session.sessionManager);
+
+		expect(live.editScopedMemory("update", id, { content: `${original}Appended tail.` }).status).toBe("updated");
+		expect(await firstTurn(await resume(dir, sessionFile, { overrides }))).toEqual({ block, notice: undefined });
+
+		expect(live.editScopedMemory("update", id, { content: original.replace("alpha-7", "beta-9") }).status).toBe(
+			"updated",
+		);
+		const resumed = await firstTurn(await resume(dir, sessionFile, { overrides }));
+		expect(resumed.block).toBe(block);
+		expect(resumed.notice?.content).toContain("Deploy uses beta-9.");
+	});
+
+	it.each([false, true])("finds an in-memory recall with a partially visible memory: %s", async cut => {
+		const dir = tempDir();
+		const sessionManager = newSession(dir);
+		const live = startProcess(dir, sessionManager, { "mnemopi.recallRelevance": "off" });
+		const text = "The deploy host is alpha-7.";
+		const id = live.rememberScoped(text);
+		const shown = "The deploy host";
+		const preparation = await live.beforeAgentStartPrompt(PROMPT, undefined, block =>
+			cut ? `${block.slice(0, block.indexOf(shown) + shown.length)}…` : block,
+		);
+		expect(preparation?.commit()).toBe(true);
+		sessionManager.appendMessage({ role: "user", content: PROMPT, timestamp: Date.now() });
+		const [dbPath] = getMnemopiScopedDbPaths(live.config);
+		const banks = (live.config.recallBanks ?? []).map(bank => [bank, dbPath]);
+		const persisted = findPersistedRecall(sessionManager, JSON.stringify(["mnemopi", banks]));
+		expect(persisted?.memories).toStrictEqual([cut ? { id, text: shown, cut: true } : { id, text }]);
+	});
+
 	it("compares a recall recorded without its query by the head previews it showed", async () => {
 		const memory = `${"Rollback detail. ".repeat(40)}The deploy host is alpha-7. ${"Rollback detail. ".repeat(40)}`;
 		const dir = tempDir();

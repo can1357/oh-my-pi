@@ -22,16 +22,7 @@ import { adjustWeights, classifyIntent } from "../query-intent";
 import { getSynonyms, STOP_WORDS as QUERY_STOP_WORDS } from "../synonyms";
 import { extractTemporal } from "../temporal-parser";
 import { cosineSimilarity } from "../vector-math";
-import {
-	applyBatchQueryPreviews,
-	clipRecallContent as clipQueryPreview,
-	RECALL_CONTENT_PREVIEW_CHARS,
-	type RecallPreviewOptions,
-	type RecallPreviewResult,
-} from "./preview";
 import type { BeamMemoryState, RecallEnhancedOptions, RecallOptions, RecallResult } from "./types";
-
-export { RECALL_CONTENT_PREVIEW_CHARS };
 
 type DbValue = string | number | null | Uint8Array;
 type Row = Record<string, unknown>;
@@ -113,6 +104,27 @@ function resolveTrustWeights(): TrustWeights {
 }
 
 /**
+ * Default per-result content preview cap enforced by {@link recall}. Content
+ * longer than this is clipped (see {@link clipRecallContent}) and each cut end
+ * marked with `…` so callers see the truncation; the full row remains reachable via
+ * `Mnemopi.get()` (and, in the coding-agent, `memory://<id>`). Overridable per
+ * call via {@link RecallOptions.contentPreviewChars}.
+ */
+export const RECALL_CONTENT_PREVIEW_CHARS = 500;
+
+interface RecallPreviewOptions {
+	query?: string;
+	maxWindows?: number;
+	useSynonyms?: boolean;
+}
+
+interface RecallPreview {
+	content: string;
+	truncated: boolean;
+	fullLength: number;
+}
+
+/**
  * Clip `content` to at most `limit` characters, marking each cut end with `…` so
  * agents can distinguish a preview from a full row. Returns the original string
  * (and `truncated: false`) when the limit is 0/negative or the content already
@@ -127,38 +139,48 @@ export function clipRecallContent(
 	content: string,
 	limit: number = RECALL_CONTENT_PREVIEW_CHARS,
 	queryOrOptions?: string | RecallPreviewOptions,
-): RecallPreviewResult {
-	return typeof queryOrOptions === "string"
-		? clipToQueryGroups(content, limit, expandedTokenGroups(queryOrOptions))
-		: clipQueryPreview(content, limit, queryOrOptions);
+): RecallPreview {
+	const options = typeof queryOrOptions === "string" ? { query: queryOrOptions } : queryOrOptions;
+	const groups = options?.query ? expandedTokenGroups(options.query, options.useSynonyms) : [];
+	return clipToQueryGroups(content, limit, groups, options?.maxWindows);
 }
 
 function clipToQueryGroups(
 	content: string,
 	limit: number,
 	queryGroups: readonly (readonly string[])[],
-): { content: string; truncated: boolean; fullLength: number } {
+	maxWindows = 1,
+): RecallPreview {
 	const fullLength = content.length;
 	if (limit <= 0 || fullLength <= limit) {
 		return { content, truncated: false, fullLength };
 	}
-	const start = queryWindowStart(content, limit - 2, queryGroups);
+	const width = limit - 2;
+	const hits = width <= 0 || queryGroups.length === 0 ? [] : queryWordHits(content, queryGroups);
+	const start = queryWindowStart(content, width, hits);
+	let preview: string;
 	if (start === 0) {
-		return { content: `${content.slice(0, Math.max(0, limit - 1))}…`, truncated: true, fullLength };
-	}
-	if (start + limit - 2 >= fullLength) {
+		preview = `${content.slice(0, Math.max(0, limit - 1))}…`;
+	} else if (start + width >= fullLength) {
 		const tail = codePointStart(content, fullLength - (limit - 1));
-		return { content: `…${content.slice(tail)}`, truncated: true, fullLength };
+		preview = `…${content.slice(tail)}`;
+	} else {
+		preview = `…${content.slice(codePointStart(content, start), codePointEnd(content, start + width))}…`;
 	}
-	const from = codePointStart(content, start);
-	let to = start + limit - 2;
-	if ((content.charCodeAt(to - 1) & 0xfc00) === 0xd800) to -= 1;
-	return { content: `…${content.slice(from, to)}…`, truncated: true, fullLength };
+	if (maxWindows > 1 && hits.length > 1 && queryGroups.length > 1) {
+		preview = multiWindowPreview(content, limit, queryGroups, maxWindows, preview);
+	}
+	return { content: preview, truncated: true, fullLength };
 }
 
 /** `at`, moved past the low half of a surrogate pair so a cut never starts on half a character. */
 function codePointStart(content: string, at: number): number {
 	return (content.charCodeAt(at) & 0xfc00) === 0xdc00 ? at + 1 : at;
+}
+
+/** `at`, moved before a surrogate pair if a cut would retain only its high half. */
+function codePointEnd(content: string, at: number): number {
+	return (content.charCodeAt(at - 1) & 0xfc00) === 0xd800 ? at - 1 : at;
 }
 
 /** Where a query word starts and ends in a row, and the index of the query group it matches. */
@@ -172,13 +194,12 @@ interface QueryWordHit {
  * Start of the `width`-character window centered on the tightest stretch that covers the most
  * query groups; 0 when no stretch covers more groups than the head of the row.
  */
-function queryWindowStart(content: string, width: number, queryGroups: readonly (readonly string[])[]): number {
-	if (width <= 0 || queryGroups.length === 0) return 0;
-	const hits = queryWordHits(content, queryGroups);
+function queryWindowStart(content: string, width: number, hits: readonly QueryWordHit[], headExtra = 1): number {
+	if (width <= 0 || hits.length === 0) return 0;
 	const headGroups = new Set<number>();
 	for (const hit of hits) {
 		if (hit.start > width) break;
-		if (hit.end <= width + 1) headGroups.add(hit.group);
+		if (hit.end <= width + headExtra) headGroups.add(hit.group);
 	}
 	let best = { groups: headGroups.size, span: 0, from: -1, to: -1 };
 	const inWindow = new Map<number, number>();
@@ -208,26 +229,105 @@ function queryWindowStart(content: string, width: number, queryGroups: readonly 
 	return Math.max(1, Math.min(centered, content.length - width));
 }
 
+const PREVIEW_SEPARATOR = "\n[…]\n";
+
+function multiWindowPreview(
+	content: string,
+	limit: number,
+	queryGroups: readonly (readonly string[])[],
+	maxWindows: number,
+	single: string,
+): string {
+	let best = single;
+	let bestCoverage = matchedQueryGroups(single, queryGroups);
+	if (bestCoverage === queryGroups.length) return best;
+	const hits = queryWordHits(content, queryGroups, true);
+	for (let count = Math.min(5, Math.floor(maxWindows), queryGroups.length); count >= 2; count--) {
+		// Every cut is accounted for within the same budget as the single-window preview.
+		const width = Math.floor((limit - 2 - (count - 1) * PREVIEW_SEPARATOR.length) / count);
+		if (width <= 0) continue;
+		const covered = new Set<number>();
+		const spans: Array<{ start: number; end: number }> = [];
+		for (let index = 0; index < count; index++) {
+			const remaining = hits.filter(hit => !covered.has(hit.group) && hit.end - hit.start <= width);
+			if (remaining.length === 0) break;
+			const start = queryWindowStart(content, width, remaining, 0);
+			const end = codePointEnd(content, start + width);
+			const from = codePointStart(content, start);
+			for (const hit of remaining) {
+				if (hit.start >= end) break;
+				if (hit.start >= from && hit.end <= end) covered.add(hit.group);
+			}
+			spans.push({ start: from, end });
+			if (covered.size === queryGroups.length) break;
+		}
+		if (spans.length < 2) continue;
+		spans.sort((left, right) => left.start - right.start);
+		const parts: string[] = [];
+		let { start, end } = spans[0];
+		const prefix = start === 0 ? "" : "…";
+		for (let index = 1; index < spans.length; index++) {
+			const span = spans[index];
+			if (span.start <= end) {
+				end = Math.max(end, span.end);
+			} else {
+				parts.push(content.slice(start, end));
+				({ start, end } = span);
+			}
+		}
+		parts.push(content.slice(start, end));
+		const preview = `${prefix}${parts.join(PREVIEW_SEPARATOR)}${end === content.length ? "" : "…"}`;
+		const coverage = matchedQueryGroups(preview, queryGroups);
+		if (coverage > bestCoverage) {
+			best = preview;
+			bestCoverage = coverage;
+			if (coverage === queryGroups.length) break;
+		}
+	}
+	return best;
+}
+
+function matchedQueryGroups(content: string, queryGroups: readonly (readonly string[])[]): number {
+	return new Set(queryWordHits(content, queryGroups, true).map(hit => hit.group)).size;
+}
+
 const CONTENT_WORD_RE = /[\p{L}\p{N}_]+/gu;
 
 /** Words of `content` that match a query group, as {@link lexicalGroupRelevance} matches them, in order. */
-function queryWordHits(content: string, queryGroups: readonly (readonly string[])[]): QueryWordHit[] {
-	const groupOf = new Map<string, number>();
-	const matchGroup = (word: string): number => {
-		let group = groupOf.get(word);
-		if (group === undefined) {
+function queryWordHits(
+	content: string,
+	queryGroups: readonly (readonly string[])[],
+	allGroups = false,
+): QueryWordHit[] {
+	const groupsOf = new Map<string, number | number[]>();
+	const matchGroups = (word: string): number | number[] => {
+		let groups = groupsOf.get(word);
+		if (groups === undefined) {
 			const forms = word.includes("_") ? [word, ...word.split("_")] : [word];
-			group = queryGroups.findIndex(tokens =>
-				tokens.some(token => !hasCjk(token) && forms.some(form => form === token || matchesWordForm(token, form))),
-			);
-			groupOf.set(word, group);
+			const matches = (tokens: readonly string[]) =>
+				tokens.some(token => !hasCjk(token) && forms.some(form => form === token || matchesWordForm(token, form)));
+			if (allGroups) {
+				groups = [];
+				for (let index = 0; index < queryGroups.length; index++) {
+					if (matches(queryGroups[index])) groups.push(index);
+				}
+			} else {
+				groups = queryGroups.findIndex(matches);
+			}
+			groupsOf.set(word, groups);
 		}
-		return group;
+		return groups;
 	};
 	const hits: QueryWordHit[] = [];
 	for (const match of content.matchAll(CONTENT_WORD_RE)) {
-		const group = matchGroup(match[0].toLowerCase());
-		if (group >= 0) hits.push({ start: match.index, end: match.index + match[0].length, group });
+		const groups = matchGroups(match[0].toLowerCase());
+		const start = match.index;
+		const end = start + match[0].length;
+		if (typeof groups === "number") {
+			if (groups >= 0) hits.push({ start, end, group: groups });
+		} else {
+			for (const group of groups) hits.push({ start, end, group });
+		}
 	}
 	// CJK text need not separate words with spaces.
 	queryGroups.forEach((tokens, group) => {
@@ -864,10 +964,16 @@ function scoreCandidate(
 		score *= degradationTier === 1 ? tier1 : degradationTier === 2 ? tier2 : tier3;
 	}
 	score *= veracityWeight * currentContentAdjustment(searchableContent, options.currentSensitive === true);
+	const preview = clipToQueryGroups(
+		content,
+		options.contentPreviewChars ?? RECALL_CONTENT_PREVIEW_CHARS,
+		queryGroups,
+		options.contentPreviewWindows,
+	);
 	const result: RecallResult = {
 		...candidate.row,
 		id: asString(candidate.row.id),
-		content,
+		content: preview.content,
 		source: asNullableString(candidate.row.source),
 		timestamp: asNullableString(candidate.row.timestamp),
 		importance,
@@ -893,6 +999,8 @@ function scoreCandidate(
 			recency_decay: round4(decay),
 			temporal: round4(temporalScore),
 		},
+		truncated: preview.truncated,
+		full_length: preview.fullLength,
 	};
 	return result;
 }
@@ -1057,7 +1165,7 @@ async function recallRanked(
 	query: string,
 	topK: number,
 	options: RecallOptionsInternal,
-	deferredPreviews?: Map<RecallResult, string>,
+	deferCoverage = false,
 ): Promise<RecallResult[]> {
 	if (topK <= 0) return [];
 	const temporalOptions = inferTemporalOptions(query, options);
@@ -1090,45 +1198,36 @@ async function recallRanked(
 		const candidates = collectMemoryCandidates(beam, query, topK, temporalOptions);
 		const trust = resolveTrustWeights();
 		const scored: RecallResult[] = [];
-		const previewChars = options.contentPreviewChars ?? RECALL_CONTENT_PREVIEW_CHARS;
 		for (const candidate of candidates) {
 			const result = scoreCandidate(candidate, tokens, tokenGroups, weights, trust, temporalOptions);
 			if (result !== null) scored.push(result);
 		}
 		scored.sort((left, right) => (right.score ?? 0) - (left.score ?? 0));
 		let finalResults = dedupCrossTierSummaryLinks(beam, dedupeResults(scored));
-		const diversify = query.length > 0 && tokens.length >= 4 && finalResults.length > topK;
-		const useMmr = options.useMmr === true && finalResults.length > 1;
-		let fullContent = deferredPreviews;
-		if (previewChars > 0 && (deferredPreviews || diversify || useMmr)) {
-			for (const result of finalResults) {
-				if (result.content.length <= previewChars) continue;
-				const preview = clipToQueryGroups(result.content, previewChars, tokenGroups);
-				(fullContent ??= new Map()).set(result, result.content);
-				result.content = preview.content;
-				result.truncated = preview.truncated;
-				result.full_length = preview.fullLength;
-			}
-		}
-		if (diversify) finalResults = diversifyByCoverage(finalResults, tokens, topK);
-		if (useMmr && finalResults.length > 1) {
+		if (query.length > 0 && tokens.length >= 4 && finalResults.length > topK)
+			finalResults = diversifyByCoverage(finalResults, tokens, topK);
+		if (options.useMmr === true && finalResults.length > 1) {
 			finalResults = rerankRecallResults(finalResults, options.mmrLambda ?? 0.7, topK);
 		} else {
 			finalResults = finalResults.slice(0, topK);
 		}
-		if (!deferredPreviews) {
-			finalResults = applyBatchQueryPreviews(
-				query,
-				finalResults.map(item => ({ item, fullContent: fullContent?.get(item) ?? item.content })),
-				{
-					limit: previewChars,
-					maxWindows: temporalOptions.contentPreviewWindows,
-					minWindowCoverage: temporalOptions.minWindowCoverage,
-				},
-			);
-		}
+		if (!deferCoverage) finalResults = filterByWindowCoverage(finalResults, tokenGroups, options);
 		if (temporalOptions.updateRecallCounts !== false) updateRecallCounts(beam, finalResults, temporalOptions);
 		return finalResults;
+	});
+}
+
+function filterByWindowCoverage(
+	results: RecallResult[],
+	queryGroups: readonly (readonly string[])[],
+	options: RecallOptions,
+): RecallResult[] {
+	const minimum = options.minWindowCoverage ?? 0;
+	if (queryGroups.length === 0 || !(minimum > 0 || (options.contentPreviewWindows ?? 1) > 1)) return results;
+	return results.filter(result => {
+		const coverage = matchedQueryGroups(result.content, queryGroups) / queryGroups.length;
+		result.window_lex_cov = coverage;
+		return coverage >= minimum;
 	});
 }
 
@@ -1227,7 +1326,7 @@ export async function recallEnhanced(
 				cache.invalidate();
 				beam.caches.queryCacheToken = token;
 			}
-			scope = enhancedRecallCacheScope(beam, topK, options, polyphonic);
+			scope = enhancedRecallCacheScope(beam, topK, options, polyphonic, query);
 			const cached = cache.get(query, queryEmbedding, scope);
 			if (cached !== null) {
 				const results = structuredClone(cached) as RecallResult[];
@@ -1257,7 +1356,7 @@ async function linearRecallEnhanced(
 	query: string,
 	topK: number,
 	options: RecallEnhancedOptions & RecallOptionsInternal,
-	deferredPreviews?: Map<RecallResult, string>,
+	deferCoverage = false,
 ): Promise<RecallResult[]> {
 	const useSynonyms = options.useSynonyms !== false;
 	const enhancedOptions: RecallOptionsInternal = {
@@ -1266,35 +1365,45 @@ async function linearRecallEnhanced(
 		useIntent: options.useIntent !== false,
 		useMmr: options.useMmr !== false,
 	};
-	const fullContent = deferredPreviews ?? new Map<RecallResult, string>();
 	const results = await recallRanked(
 		beam,
 		query,
 		Math.max(topK * 2, topK),
 		{ ...enhancedOptions, updateRecallCounts: false },
-		fullContent,
+		true,
 	);
 	return withLoopPhase("mnemopi.recall", () => {
+		const previewEnabled = (options.contentPreviewWindows ?? 1) > 1 || (options.minWindowCoverage ?? 0) > 0;
+		const queryGroups = previewEnabled ? expandedTokenGroups(query, useSynonyms) : [];
 		if (options.includeFacts === true) {
 			const facts = factRecall(beam, query, factRecallLimit(topK));
+			if (previewEnabled) {
+				for (const fact of facts) applyRecallPreview(fact, queryGroups, options);
+			}
 			results.push(...facts);
 		}
 		results.sort((left, right) => (right.score ?? 0) - (left.score ?? 0));
-		let finalResults = rerankRecallResults(results, options.mmrLambda ?? 0.7, topK);
-		if (!deferredPreviews) {
-			finalResults = applyBatchQueryPreviews(
-				query,
-				finalResults.map(item => ({ item, fullContent: fullContent.get(item) ?? item.content })),
-				{
-					limit: options.contentPreviewChars ?? RECALL_CONTENT_PREVIEW_CHARS,
-					maxWindows: options.contentPreviewWindows,
-					minWindowCoverage: options.minWindowCoverage,
-				},
-			);
-		}
+		const ranked = rerankRecallResults(results, options.mmrLambda ?? 0.7, topK);
+		const finalResults = deferCoverage ? ranked : filterByWindowCoverage(ranked, queryGroups, options);
 		if (enhancedOptions.updateRecallCounts !== false) updateRecallCounts(beam, finalResults, enhancedOptions);
 		return finalResults;
 	});
+}
+
+function applyRecallPreview(
+	result: RecallResult,
+	queryGroups: readonly (readonly string[])[],
+	options: RecallOptions,
+): void {
+	const preview = clipToQueryGroups(
+		result.content,
+		options.contentPreviewChars ?? RECALL_CONTENT_PREVIEW_CHARS,
+		queryGroups,
+		options.contentPreviewWindows,
+	);
+	result.content = preview.content;
+	result.truncated = preview.truncated;
+	result.full_length = preview.fullLength;
 }
 
 /**
@@ -1312,16 +1421,7 @@ async function polyphonicRecallEnhanced(
 	if (topK <= 0) return [];
 	// A wider pool than requested so filters applied below still leave `topK` rows.
 	const pool = Math.max(topK * 2, topK);
-	const fullContent = new Map<RecallResult, string>();
-	const baseline = await linearRecallEnhanced(
-		beam,
-		query,
-		pool,
-		{ ...options, updateRecallCounts: false },
-		fullContent,
-	);
-	const baselineById = new Map<string, RecallResult>();
-	for (const result of baseline) if (!baselineById.has(result.id)) baselineById.set(result.id, result);
+	const baseline = await linearRecallEnhanced(beam, query, pool, options, true);
 	const fused = await orchestrateRecall(beam, query, pool, {
 		...options,
 		includeFacts: options.includeFacts === true,
@@ -1330,7 +1430,7 @@ async function polyphonicRecallEnhanced(
 		// `recallEnhanced` promises `topK` rows, not a token budget.
 		contextBudget: Number.POSITIVE_INFINITY,
 	});
-	const previewChars = options.contentPreviewChars ?? RECALL_CONTENT_PREVIEW_CHARS;
+	const queryGroups = expandedTokenGroups(query, options.useSynonyms !== false);
 	const results: RecallResult[] = [];
 	for (const result of fused) {
 		if (results.length >= topK) break;
@@ -1339,20 +1439,11 @@ async function polyphonicRecallEnhanced(
 			...result,
 			score: round4((result.combined_score ?? 0) / POLYPHONIC_MAX_COMBINED_SCORE),
 		};
+		// Rows reached only through the graph/fact/temporal/vector voices are hydrated in full.
+		if (typeof mapped.truncated !== "boolean") applyRecallPreview(mapped, queryGroups, options);
 		results.push(mapped);
 	}
-	return applyBatchQueryPreviews(
-		query,
-		results.map(item => {
-			const original = baselineById.get(item.id);
-			return { item, fullContent: (original && fullContent.get(original)) ?? item.content };
-		}),
-		{
-			limit: previewChars,
-			maxWindows: options.contentPreviewWindows,
-			minWindowCoverage: options.minWindowCoverage,
-		},
-	);
+	return filterByWindowCoverage(results, queryGroups, options);
 }
 
 /**
@@ -1415,6 +1506,7 @@ function enhancedRecallCacheScope(
 	topK: number,
 	options: RecallEnhancedOptions & RecallOptionsInternal,
 	polyphonic: boolean,
+	query: string,
 ): string {
 	const scope: Record<string, unknown> = {
 		bank: beam.dbPath ?? null,
@@ -1422,6 +1514,8 @@ function enhancedRecallCacheScope(
 		polyphonic,
 		topK,
 	};
+	// Query-dependent excerpts and gates cannot reuse rankings for a merely similar query.
+	if ((options.contentPreviewWindows ?? 1) > 1 || (options.minWindowCoverage ?? 0) > 0) scope.previewQuery = query;
 	const record = options as Record<string, unknown>;
 	for (const key of Object.keys(record).sort()) {
 		const value = record[key];

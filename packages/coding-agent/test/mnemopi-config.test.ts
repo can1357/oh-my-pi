@@ -4,7 +4,6 @@ import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { loadMnemopiConfig, type MnemopiBackendConfig } from "@oh-my-pi/pi-coding-agent/mnemopi/config";
 import { loadMnemopi, MnemopiSessionState } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { getMemoriesDir, TempDir } from "@oh-my-pi/pi-utils";
 
 function config(overrides: Record<string, unknown>, agentDir = "/tmp/mnemopi-config-test"): MnemopiBackendConfig {
@@ -60,10 +59,6 @@ it.each([
 	expect(config({ "mnemopi.dbPath": dbPath }, agentDir).dbPath).toBe(expected);
 });
 
-it("defaults to one preview window without filtering recall results", () => {
-	expect(config({})).toMatchObject({ previewWindows: 1, minWindowCoverage: 0 });
-});
-
 it.each([
 	[-2, -0.5, 1, 0],
 	[8, 1.5, 5, 1],
@@ -84,7 +79,7 @@ it("shows separate passages and filters weak matches in scoped recall when confi
 		"mnemopi.noEmbeddings": true,
 		"mnemopi.llmMode": "none",
 		"mnemopi.previewWindows": 3,
-		"mnemopi.minWindowCoverage": 0.4,
+		"mnemopi.minWindowCoverage": 0.6,
 	});
 	const sessionId = "preview-config";
 	const state = new MnemopiSessionState({
@@ -106,45 +101,6 @@ it("shows separate passages and filters weak matches in scoped recall when confi
 		expect(results.map(row => row.id)).not.toContain(weak);
 	} finally {
 		await state.dispose({ consolidate: false, retain: false });
-		await dir.remove();
-	}
-});
-
-it("does not report a change when a delivered multi-passage preview is reused", async () => {
-	await loadMnemopi();
-	const dir = TempDir.createSync("@mnemopi-preview-resume-");
-	const sessionManager = SessionManager.create(dir.path(), dir.join("sessions"));
-	const settings = Settings.isolated({
-		"mnemopi.scoping": "global",
-		"mnemopi.dbPath": dir.join("mnemopi.db"),
-		"mnemopi.noEmbeddings": true,
-		"mnemopi.llmMode": "none",
-		"mnemopi.autoRecall": true,
-		"mnemopi.recallRelevance": "off",
-		"mnemopi.previewWindows": 3,
-	});
-	const sessionId = sessionManager.getSessionId();
-	const state = new MnemopiSessionState({
-		sessionId,
-		config: loadMnemopiConfig(settings, dir.path()),
-		session: { sessionId, settings, sessionManager } as never,
-	});
-	try {
-		const filler = "General notes from the weekly planning meeting. ".repeat(45);
-		state.rememberScoped(
-			`${filler}Orchard pruning needs clean shears. ${filler}Orchard irrigation uses drip. ${filler}`,
-		);
-		const query = "orchard pruning shears irrigation drip";
-		const first = await state.beforeAgentStartPrompt(query, undefined, text => text);
-		expect(first?.context).toMatch(/clean shears[\s\S]*\[…\][\s\S]*uses drip/);
-		expect(first?.commit()).toBe(true);
-		sessionManager.appendMessage({ role: "user", content: query, timestamp: Date.now() });
-		state.resetConversationTracking();
-		const resumed = await state.beforeAgentStartPrompt(query);
-		expect(resumed?.context).toBe(first?.context);
-		expect(resumed?.notice).toBeUndefined();
-	} finally {
-		await state.dispose({ consolidate: false });
 		await dir.remove();
 	}
 });

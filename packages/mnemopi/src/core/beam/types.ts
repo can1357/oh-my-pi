@@ -200,13 +200,13 @@ export interface RecallOptions {
 	contentPreviewChars?: number;
 	/**
 	 * Maximum number of non-overlapping query-matched preview windows combined
-	 * per long result (1..5, default 1). Each window is capped at
-	 * {@link contentPreviewChars}.
+	 * per long result (1..5, default 1), sharing the {@link contentPreviewChars}
+	 * budget.
 	 */
 	contentPreviewWindows?: number;
 	/**
-	 * Minimum IDF-weighted lexical coverage (0..1) of a result's best preview
-	 * window required to keep the result. `0` (default) disables abstention.
+	 * Fraction of lexical query groups (0..1) that must match the rendered
+	 * preview to keep a result. `0` (default) disables filtering.
 	 */
 	minWindowCoverage?: number;
 }
@@ -285,7 +285,7 @@ export type RecallResult = RecallRowFields & {
 	truncated?: boolean;
 	/** Original character count of `content` before {@link truncated} clipping. */
 	full_length?: number;
-	/** IDF-weighted lexical query coverage of the selected preview window (0..1). */
+	/** Fraction of lexical query groups matched in the preview (0..1), for opt-in preview settings. */
 	window_lex_cov?: number;
 	score?: number;
 	distance?: number;
