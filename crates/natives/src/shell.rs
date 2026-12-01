@@ -301,9 +301,11 @@ pub struct ShellOutputFormat {
 	pub exit_one_ok: bool,
 }
 
-/// Classifies what `command` prints from its text alone: one pipeline of
-/// simple commands with literal words and redirections; `null` for anything
-/// else or plain output. A traced run names each output's format itself.
+/// Classifies what `command` prints from its text alone.
+///
+/// Only one pipeline of simple commands with literal words and redirections
+/// qualifies; `null` for anything else or plain output. A traced run names
+/// each output's format itself.
 #[napi]
 pub fn classify_shell_output(command: String) -> Option<ShellOutputFormat> {
 	classify_source(&command)
