@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the builtin `grep`, `sed` and `nl` reading a backslash before an ordinary character as an engine escape: `\d` and `\x` now match `d` and `x` in `grep`, `\A` and `\z` match `A` and `z` in `sed`, and `` \` `` and `\'` with no repetition operator after them anchor at the start and the end in `grep` and `nl`, as in GNU grep and sed
+
 ## [19.4.1] - 2026-12-01
 
 ### Breaking Changes
