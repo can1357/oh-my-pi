@@ -1129,7 +1129,16 @@ export class SessionTools {
 				scope: "temporary",
 				origin: "top-level",
 			};
-			const info: ToolInfo = { name, description: tool.description, parameters: tool.parameters, sourceInfo };
+			const info: ToolInfo = {
+				name,
+				// Read on demand: some descriptions are costly getters (eval renders its prelude docs),
+				// and most callers only want names and provenance.
+				get description() {
+					return tool.description;
+				},
+				parameters: tool.parameters,
+				sourceInfo,
+			};
 			// MCP-backed tools (MCPTool and its adapters) carry the
 			// server, original name and read-only annotation; expose them so
 			// extensions can act on the hint the runtime already keeps.

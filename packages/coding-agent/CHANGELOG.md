@@ -73,6 +73,7 @@
 
 ### Fixed
 
+- Moving the selection in `/extensions` no longer takes seconds per key: a redraw lists the session's tools at most once and no longer renders every tool's description ([#21289](https://github.com/can1357/oh-my-pi/issues/21289))
 - Directory listings from `read` show the size, socket/FIFO type and age of entries modified in the last second, which previously appeared bare
 - Resuming a session that went on in another file opens that newer copy even when its last turn landed in the same millisecond as the original's
 - In VS Code's integrated terminal, the terminal title no longer animates while omp works, so clicking another terminal's close button closes it on the first click ([#21270](https://github.com/can1357/oh-my-pi/pull/21270) by [@yusufgngor](https://github.com/yusufgngor))
