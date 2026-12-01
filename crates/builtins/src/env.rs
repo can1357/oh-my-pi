@@ -474,7 +474,7 @@ impl Run<'_> {
 			for name in &unset {
 				self.debug_quoted("unsetting: ", name);
 				if name.is_empty() || name.contains(&b'=') {
-					let message = format!("cannot unset {}: Invalid argument", quote(name));
+					let message = format!("cannot unset {}: Invalid argument", self.quote_name(name));
 					return Err(self.die(&message));
 				}
 				env.retain(|entry| entry_name(entry) != Some(name.as_slice()));
@@ -549,7 +549,8 @@ impl Run<'_> {
 					},
 					_ => (EXIT_CANNOT_INVOKE, strip_errno(&error)),
 				};
-				self.error(&format!("{}: {text}", quote(&program)));
+				let name = self.quote_name(&program);
+				self.error(&format!("{name}: {text}"));
 				if code == EXIT_ENOENT && program.iter().any(|byte| C_ISSPACE_CHARS.contains(byte)) {
 					self.error("use -[v]S to pass options in shebang lines");
 				}
@@ -972,7 +973,10 @@ impl Run<'_> {
 	fn operand2sig(&mut self, operand: &[u8]) -> Result<usize, Exit> {
 		match sig::operand2sig(operand) {
 			Some(signum) if signum != 0 => Ok(signum),
-			_ => Err(self.usage(&format!("{}: invalid signal", quote(operand)))),
+			_ => {
+				let name = self.quote_name(operand);
+				Err(self.usage(&format!("{name}: invalid signal")))
+			},
 		}
 	}
 
@@ -1058,6 +1062,12 @@ impl Run<'_> {
 	}
 
 	// Diagnostics.
+
+	/// `name` quoted as GNU `env` quotes it in a diagnostic (gnulib's
+	/// `quote`), for the shell's locale.
+	fn quote_name(&self, name: &[u8]) -> String {
+		locale::gnu_quote(locale::locale_is_utf8(self.host), name)
+	}
 
 	/// Writes a `--debug` message.
 	fn vmsg(&mut self, message: &str) {
@@ -1195,7 +1205,8 @@ fn scan_varname(string: &[u8]) -> Option<&[u8]> {
 	(rest[len] == b'}').then_some(&rest[..len])
 }
 
-/// `bytes` quoted for a diagnostic.
+/// `bytes` quoted as a shell word, for file names and `--debug` lines; a
+/// name in a diagnostic is quoted for the locale ([`Run::quote_name`]).
 fn quote(bytes: &[u8]) -> String {
 	os_string(bytes).quote().to_string()
 }

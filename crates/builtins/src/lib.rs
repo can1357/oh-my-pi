@@ -28,19 +28,8 @@ mod stack;
 #[cfg(any(feature = "util.awk", feature = "util.perl"))]
 mod deep;
 mod stdio;
-/// The shell's locale categories, shared by the locale-aware utilities.
-#[cfg(any(
-	feature = "util.column",
-	feature = "util.date",
-	feature = "util.df",
-	feature = "util.du",
-	feature = "util.env",
-	feature = "util.fold",
-	feature = "util.grep",
-	feature = "util.sed",
-	feature = "util.sort",
-	feature = "util.uniq"
-))]
+/// The shell's locale categories, shared by the locale-aware utilities. Built
+/// with any set of them: the embedding shell's `timeout` quotes names with it.
 mod locale;
 /// GNU `QUOTING_STYLE` names, shared by the utilities that honor them.
 #[cfg(any(feature = "util.du", feature = "util.env"))]
@@ -297,6 +286,10 @@ mod yes;
 
 pub use duration::parse_duration;
 pub use host::{panic_scope_active, rayon_global_pool_available, set_rayon_global_pool_available};
+/// GNU's quotes around a name in a message, for the locale an environment
+/// names. Public so the embedding shell's `timeout` quotes as `env` and
+/// `find` do.
+pub use locale::{Environment, gnu_quote, locale_is_utf8};
 /// The process table the process builtins read, and the liveness state of an
 /// entry in it. Public so an embedding shell can inspect processes through the
 /// same snapshot its `ps`/`pgrep` builtins use.

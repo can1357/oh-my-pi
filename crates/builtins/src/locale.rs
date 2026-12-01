@@ -9,7 +9,9 @@
 //! Used by `sort` and `comm` (collation), `sort` (numerics), `uniq`, `date`,
 //! `du`, `df`, `env`, `fold`, `column` (tree art), `grep` (bytes or
 //! characters, case-insensitive matching and letter classes), and `sed`
-//! (case-insensitive matching).
+//! (case-insensitive matching); and by `env`, `find` and the embedding
+//! shell's `timeout` for the quotes around a name in a message
+//! ([`gnu_quote`]).
 
 #![allow(dead_code, reason = "each utility uses a subset")]
 
@@ -27,13 +29,27 @@ use parking_lot::Mutex;
 
 use crate::host::Host;
 
+/// Variables a locale is read from: the shell's exported variables
+/// ([`Host`]), or the environment the embedding shell runs one of its own
+/// tools with (its `timeout`). "The shell's" below means either.
+pub trait Environment {
+	/// The value of variable `name`; `None` when it is unset.
+	fn var(&self, name: &str) -> Option<&str>;
+}
+
+impl Environment for Host {
+	fn var(&self, name: &str) -> Option<&str> {
+		Host::var(self, name)
+	}
+}
+
 /// The shell's value for locale category `category` (`"LC_CTYPE"`, …):
 /// `LC_ALL`, then the category, then `LANG`, with empty values treated as
 /// unset (POSIX). `None` means the C locale.
-pub(crate) fn shell_locale<'h>(host: &'h Host, category: &str) -> Option<&'h str> {
+pub(crate) fn shell_locale<'e>(env: &'e impl Environment, category: &str) -> Option<&'e str> {
 	["LC_ALL", category, "LANG"]
 		.into_iter()
-		.find_map(|key| host.var(key).filter(|value| !value.is_empty()))
+		.find_map(|key| env.var(key).filter(|value| !value.is_empty()))
 }
 
 /// Whether a `language_TERRITORY[.codeset][@modifier]` name has a UTF-8
@@ -47,8 +63,8 @@ pub(crate) fn codeset_is_utf8(name: &str) -> bool {
 
 /// Whether the shell's `LC_CTYPE` is a UTF-8 locale the system can load: the
 /// multibyte character rules GNU utilities switch on after `setlocale`.
-pub(crate) fn ctype_is_utf8(host: &Host) -> bool {
-	let Some(name) = shell_locale(host, "LC_CTYPE") else {
+pub(crate) fn ctype_is_utf8(env: &impl Environment) -> bool {
+	let Some(name) = shell_locale(env, "LC_CTYPE") else {
 		return false;
 	};
 	#[cfg(unix)]
@@ -58,12 +74,13 @@ pub(crate) fn ctype_is_utf8(host: &Host) -> bool {
 	codeset_is_utf8(name)
 }
 
-/// Whether the shell's locale is a UTF-8 one as GNU grep reads it. GNU sets
-/// its locale once with `setlocale(LC_ALL, "")`, which changes nothing when
-/// any category the environment names fails to load: the process then stays
-/// in the C locale whatever `LC_CTYPE` names.
-pub(crate) fn locale_is_utf8(host: &Host) -> bool {
-	ctype_is_utf8(host) && named_categories_load(host)
+/// Whether the shell's locale is a UTF-8 one as a GNU utility reads it (GNU
+/// grep's matching, and GNU's quotes: [`gnu_quote`]). GNU sets its locale
+/// once with `setlocale(LC_ALL, "")`, which changes nothing when any
+/// category the environment names fails to load: the process then stays in
+/// the C locale whatever `LC_CTYPE` names.
+pub fn locale_is_utf8(env: &impl Environment) -> bool {
+	ctype_is_utf8(env) && named_categories_load(env)
 }
 
 /// The categories `setlocale(LC_ALL, "")` loads, with their `newlocale` masks.
@@ -95,14 +112,14 @@ const LOCALE_CATEGORIES: &[(&str, libc::c_int)] = &[
 /// `LC_CTYPE` (already checked by [`ctype_is_utf8`]) is trusted, so a locale
 /// only the shell's `LOCPATH` holds is not taken for a missing one.
 #[cfg(unix)]
-fn named_categories_load(host: &Host) -> bool {
-	if !newlocale_searches_shells_locpath(host) {
+fn named_categories_load(env: &impl Environment) -> bool {
+	if !newlocale_searches_shells_locpath(env) {
 		return true;
 	}
 	let mut groups: [(&str, libc::c_int); LOCALE_CATEGORIES.len()] = [("", 0); LOCALE_CATEGORIES.len()];
 	let mut used = 0;
 	for &(category, mask) in LOCALE_CATEGORIES {
-		let Some(name) = shell_locale(host, category) else {
+		let Some(name) = shell_locale(env, category) else {
 			continue;
 		};
 		match groups[..used].iter_mut().find(|(group, _)| *group == name) {
@@ -119,18 +136,18 @@ fn named_categories_load(host: &Host) -> bool {
 /// Whether the shell's `LOCPATH` is the one `newlocale` searches (the
 /// process's). Only glibc reads `LOCPATH`.
 #[cfg(unix)]
-fn newlocale_searches_shells_locpath(host: &Host) -> bool {
+fn newlocale_searches_shells_locpath(env: &impl Environment) -> bool {
 	if !cfg!(all(target_os = "linux", target_env = "gnu")) {
 		return true;
 	}
 	let process = std::env::var_os("LOCPATH").filter(|path| !path.is_empty());
-	let shell = host.var("LOCPATH").filter(|path| !path.is_empty());
+	let shell = env.var("LOCPATH").filter(|path| !path.is_empty());
 	shell.map(std::ffi::OsStr::new) == process.as_deref()
 }
 
 /// Windows has no system locale to load.
 #[cfg(not(unix))]
-fn named_categories_load(_: &Host) -> bool {
+fn named_categories_load(_: &impl Environment) -> bool {
 	true
 }
 
@@ -218,6 +235,78 @@ pub(crate) fn locale_loadable(locale: &str, mask: libc::c_int) -> bool {
 		libc::freelocale(handle);
 	}
 	true
+}
+
+/// `name` quoted as GNU's `quote` (gnulib quotearg's `locale_quoting_style`)
+/// quotes a name in a message, as GNU `env`, `find` and `timeout` print one;
+/// `utf8` is whether the utility's locale is UTF-8 ([`locale_is_utf8`]).
+/// `‘name’` in UTF-8, `'name'` in any other locale. A backslash and the
+/// closing quote get a backslash (`\\`; `\'` in C, `\’` in UTF-8). A
+/// character the locale does not print is a C escape (`\t`, `\n`, …) or the
+/// octal escapes of its bytes (`\303\251` for `é` outside UTF-8), and so is
+/// each byte that is not UTF-8 (`\377`). In UTF-8 every character but a
+/// control prints as itself, also the few others glibc's `iswprint` refuses
+/// (U+2028, unassigned code points).
+pub fn gnu_quote(utf8: bool, name: &[u8]) -> String {
+	let (open, close) = if utf8 { ('‘', '’') } else { ('\'', '\'') };
+	let mut out = String::with_capacity(name.len() + 2);
+	out.push(open);
+	for chunk in name.utf8_chunks() {
+		for c in chunk.valid().chars() {
+			if c == '\\' || c == close {
+				out.push('\\');
+				out.push(c);
+			} else if printable(c, utf8) {
+				out.push(c);
+			} else {
+				escape(&mut out, c);
+			}
+		}
+		for &byte in chunk.invalid() {
+			octal(&mut out, byte);
+		}
+	}
+	out.push(close);
+	out
+}
+
+/// Whether quotearg prints `c` as itself: printable ASCII, or in a UTF-8
+/// locale any other character but a control.
+fn printable(c: char, utf8: bool) -> bool {
+	if c.is_ascii() {
+		(' '..='~').contains(&c)
+	} else {
+		utf8 && !c.is_control()
+	}
+}
+
+/// quotearg's backslash escape of the unprintable `c`: a C escape, else the
+/// octal escape of each of its bytes.
+fn escape(out: &mut String, c: char) {
+	let letter = match c {
+		'\x07' => 'a',
+		'\x08' => 'b',
+		'\x0c' => 'f',
+		'\n' => 'n',
+		'\r' => 'r',
+		'\t' => 't',
+		'\x0b' => 'v',
+		_ => {
+			let mut bytes = [0; 4];
+			for &byte in c.encode_utf8(&mut bytes).as_bytes() {
+				octal(out, byte);
+			}
+			return;
+		},
+	};
+	out.push('\\');
+	out.push(letter);
+}
+
+/// quotearg's octal escape of `byte`: a backslash and three digits.
+fn octal(out: &mut String, byte: u8) {
+	use std::fmt::Write as _;
+	let _ = write!(out, "\\{byte:03o}");
 }
 
 /// Single-byte decimal point and thousands separator of a numeric locale.
@@ -325,5 +414,37 @@ mod tests {
 		] {
 			assert_eq!(ask(env), expected, "{env:?}");
 		}
+	}
+
+	/// Names quoted as GNU coreutils 9.7 quotes them, measured as the
+	/// interval of `/usr/bin/timeout NAME true` (`invalid time interval
+	/// NAME`) in the C and the C.UTF-8 locale: for each name, the C quote and
+	/// the UTF-8 one. Failure mode: `‘…’` printed in the C locale, where GNU
+	/// prints `'…'`.
+	#[test]
+	fn names_are_quoted_as_coreutils_quotes_them() {
+		use super::gnu_quote;
+
+		let cases = [
+			("plain", "'plain'", "‘plain’"),
+			("it's", "'it\\'s'", "‘it's’"),
+			("it's\"q", "'it\\'s\"q'", "‘it's\"q’"),
+			("a b", "'a b'", "‘a b’"),
+			("d$x", "'d$x'", "‘d$x’"),
+			("b\\s", "'b\\\\s'", "‘b\\\\s’"),
+			("t\tab", "'t\\tab'", "‘t\\tab’"),
+			("n\nl", "'n\\nl'", "‘n\\nl’"),
+			("x\u{1}y", "'x\\001y'", "‘x\\001y’"),
+			("del\u{7f}", "'del\\177'", "‘del\\177’"),
+			("é", "'\\303\\251'", "‘é’"),
+			("z\u{85}z", "'z\\302\\205z'", "‘z\\302\\205z’"),
+			("a’b‘c", "'a\\342\\200\\231b\\342\\200\\230c'", "‘a\\’b‘c’"),
+		];
+		for (name, c, utf8) in cases {
+			let got = (gnu_quote(false, name.as_bytes()), gnu_quote(true, name.as_bytes()));
+			assert_eq!(got, (c.to_owned(), utf8.to_owned()), "{name:?}");
+		}
+		let got = (gnu_quote(false, b"a\xffb"), gnu_quote(true, b"a\xffb"));
+		assert_eq!(got, ("'a\\377b'".to_owned(), "‘a\\377b’".to_owned()), "a byte that is not UTF-8");
 	}
 }

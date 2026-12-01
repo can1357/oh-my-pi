@@ -259,6 +259,119 @@ async fn env_clear_and_unset_remove_inherited_non_shell_entries() {
 	assert!(unset.lines().any(|line| line == "PI_PROBE_PLAIN=1"));
 }
 
+/// Whether the C library loads `locale`, so a test that needs it tells a
+/// locale this machine lacks from a wrong answer.
+fn locale_loads(locale: &str) -> bool {
+	let name = std::ffi::CString::new(locale).unwrap();
+	// SAFETY: `name` is NUL-terminated; a non-null result is a fresh locale
+	// object, freed at once.
+	unsafe {
+		let handle = libc::newlocale(libc::LC_ALL_MASK, name.as_ptr(), std::ptr::null_mut());
+		if handle.is_null() {
+			return false;
+		}
+		libc::freelocale(handle);
+	}
+	true
+}
+
+/// A name in a message of `env` or `timeout` is quoted as GNU coreutils 9.7
+/// quotes it there (gnulib's `quote`, measured): `'it\'s'` in the C locale,
+/// with C escapes for a tab and octal escapes for `é`, and `‘it's’` in
+/// C.UTF-8. `env` adds its hint for a name with a blank, which a `#!` line
+/// may have split. Failure mode: `env` quoted as a shell word (`"it's"`,
+/// `'é'`) and `timeout` with `'…'`, in every locale.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wrappers_quote_names_as_coreutils_in_the_locale() {
+	const TRY: &str = "Try 'env --help' for more information.\n";
+	let dir = tempfile::tempdir().unwrap();
+	let utf8 = locale_loads("C.UTF-8");
+	if !utf8 {
+		eprintln!("skipping LC_ALL=C.UTF-8: the locale is not installed");
+	}
+	for (name, in_c, in_utf8) in [
+		("it's", "'it\\'s'", "‘it's’"),
+		("it's\"q", "'it\\'s\"q'", "‘it's\"q’"),
+		("a b", "'a b'", "‘a b’"),
+		("t\tab", "'t\\tab'", "‘t\\tab’"),
+		("b\\s", "'b\\\\s'", "‘b\\\\s’"),
+		("é", "'\\303\\251'", "‘é’"),
+	] {
+		for (locale, quoted) in [("C", in_c), ("C.UTF-8", in_utf8)] {
+			if locale != "C" && !utf8 {
+				continue;
+			}
+			let mut s = session_in(dir.path(), &[("LC_ALL", locale), ("P", name)]);
+			let hint = if name.contains([' ', '\t']) {
+				"env: use -[v]S to pass options in shebang lines\n"
+			} else {
+				""
+			};
+			for (command, status, said) in [
+				("env \"$P\"", 127, format!("env: {quoted}: No such file or directory\n{hint}")),
+				("timeout \"$P\" true", 125, format!("timeout: invalid time interval {quoted}\n")),
+				("timeout -s \"$P\" 1 true", 125, format!("timeout: {quoted}: invalid signal\n")),
+			] {
+				let ran = run(&mut s, command).await;
+				let case = format!("LC_ALL={locale} P={name:?} {command}");
+				assert_eq!((ran.status, ran.stderr), (status, said), "{case}");
+			}
+		}
+	}
+	for (locale, o, c) in [("C", "'", "'"), ("C.UTF-8", "‘", "’")] {
+		if locale != "C" && !utf8 {
+			continue;
+		}
+		let mut s = session_in(dir.path(), &[("LC_ALL", locale)]);
+		for (command, status, said) in [
+			("env -u A=B true", 125, format!("env: cannot unset {o}A=B{c}: Invalid argument\n")),
+			("env --ignore-signal=FOO true", 125, format!("env: {o}FOO{c}: invalid signal\n{TRY}")),
+			("timeout -k bogus 1 true", 125, format!("timeout: invalid time interval {o}bogus{c}\n")),
+			(
+				"timeout -v 0.1 sleep 5",
+				124,
+				format!("timeout: sending signal TERM to command {o}sleep{c}\n"),
+			),
+		] {
+			let ran = run(&mut s, command).await;
+			assert_eq!((ran.status, ran.stderr), (status, said), "LC_ALL={locale} {command}");
+		}
+	}
+}
+
+/// A locale environment whose `LC_CTYPE` loads but another category does
+/// not (`xx_YY.UTF-8` exists nowhere): GNU's `setlocale(LC_ALL, "")` fails
+/// as a whole and leaves the C locale, so `env` and `timeout` quote as in
+/// C, as coreutils 9.7 does (measured). `LC_ALL` is empty, so each category
+/// is read from its own variable, then `LANG`; the last case names the
+/// missing locale in `LANG`, for every category left unnamed, and the first
+/// one, where every category loads, gets UTF-8 quotes. Failure mode: UTF-8
+/// quotes decided by `LC_CTYPE` alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wrappers_quote_in_c_when_a_category_does_not_load() {
+	const MISSING: &str = "xx_YY.UTF-8";
+	if !locale_loads("C.UTF-8") || locale_loads(MISSING) {
+		eprintln!("skipping: needs C.UTF-8 and a C library that refuses {MISSING}");
+		return;
+	}
+	let dir = tempfile::tempdir().unwrap();
+	for (vars, quoted) in [
+		([("LC_CTYPE", "C.UTF-8"), ("LANG", "C")], "‘é’"),
+		([("LC_CTYPE", "C.UTF-8"), ("LC_TIME", MISSING)], "'\\303\\251'"),
+		([("LC_CTYPE", "C.UTF-8"), ("LC_MESSAGES", MISSING)], "'\\303\\251'"),
+		([("LC_CTYPE", "C.UTF-8"), ("LANG", MISSING)], "'\\303\\251'"),
+	] {
+		let mut s = session_in(dir.path(), &[("LC_ALL", ""), ("P", "é"), vars[0], vars[1]]);
+		for (command, status, said) in [
+			("env \"$P\"", 127, format!("env: {quoted}: No such file or directory\n")),
+			("timeout \"$P\" true", 125, format!("timeout: invalid time interval {quoted}\n")),
+		] {
+			let ran = run(&mut s, command).await;
+			assert_eq!((ran.status, ran.stderr), (status, said), "{vars:?} {command}");
+		}
+	}
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn xargs_runs_builtins_and_programs() {
 	let mut s = session();

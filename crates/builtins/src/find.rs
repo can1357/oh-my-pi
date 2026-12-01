@@ -4935,9 +4935,10 @@ pub mod matchers {
 									parse_date_str_to_timestamps(time, &now.to_zoned(shell_time_zone(host)))
 								});
 								let Some(comparable_time) = comparable_time else {
+									let utf8 = crate::locale::locale_is_utf8(host);
+									let quoted = crate::locale::gnu_quote(utf8, time.as_bytes());
 									return Err(From::from(format!(
-										"find: I cannot figure out how to interpret ‘{}’ as a date or time",
-										args[i + 1]
+										"find: I cannot figure out how to interpret {quoted} as a date or time"
 									)));
 								};
 								i += 1;
@@ -5606,8 +5607,15 @@ mod tests {
 	}
 
 	async fn run_in_time_zone(root: &Path, args: &[&str], time_zone: &str) -> (i32, Capture) {
+		run_with_vars(root, args, &[("TZ", time_zone)]).await
+	}
+
+	/// Runs find from `root` with the shell variables `vars`.
+	async fn run_with_vars(root: &Path, args: &[&str], vars: &[(&str, &str)]) -> (i32, Capture) {
 		let (mut host, capture) = Host::for_test_async("find", "", root);
-		host.set_test_var("TZ", time_zone);
+		for (key, value) in vars {
+			host.set_test_var(key, value);
+		}
 		let parsed = Find::try_parse_from(std::iter::once("find").chain(args.iter().copied())).unwrap();
 		let code = parsed.run(&mut host).await;
 		(code, capture)
@@ -5735,16 +5743,28 @@ mod tests {
 		}
 	}
 
+	/// A date `-newermt` cannot read is refused with GNU find's message,
+	/// quoted as GNU findutils 4.10.0 quotes it in the locale: `'…'` in C,
+	/// `‘…’` in C.UTF-8. Failure mode: `‘…’` in every locale.
 	#[tokio::test(flavor = "multi_thread")]
 	async fn newermt_rejects_an_invalid_reference_time() {
 		let (_dir, root) = fixture();
-		let (code, capture) = run_in_time_zone(&root, &[".", "-newermt", "not-a-date"], "UTC").await;
-		assert_eq!(code, 1);
-		assert_eq!(capture.out(), "");
-		assert_eq!(
-			capture.err(),
-			"Error: find: I cannot figure out how to interpret ‘not-a-date’ as a date or time\n",
-		);
+		for (locale, quoted) in [("C", "'not-a-date'"), ("C.UTF-8", "‘not-a-date’")] {
+			let (mut probe, _) = Host::for_test("find", "", &root);
+			probe.set_test_var("LC_ALL", locale);
+			if locale != "C" && !crate::locale::ctype_is_utf8(&probe) {
+				eprintln!("skipping LC_ALL={locale}: the locale is not installed");
+				continue;
+			}
+			let vars = [("TZ", "UTC"), ("LC_ALL", locale)];
+			let (code, capture) = run_with_vars(&root, &[".", "-newermt", "not-a-date"], &vars).await;
+			assert_eq!((code, capture.out().as_str()), (1, ""), "LC_ALL={locale}");
+			assert_eq!(
+				capture.err(),
+				format!("Error: find: I cannot figure out how to interpret {quoted} as a date or time\n"),
+				"LC_ALL={locale}",
+			);
+		}
 	}
 
 	/// A chain as deep as path syscalls reach must be walked, in both visit

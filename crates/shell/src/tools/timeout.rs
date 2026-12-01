@@ -21,7 +21,7 @@ use std::time::Duration;
 use bstr::{BString, ByteSlice};
 
 use super::{Child, Out, Turn, nanos, signal_os};
-use crate::bash::{CallOutcome, Platform, ShellApi, SigTarget, Signal, ToolCall};
+use crate::bash::{CallOutcome, EnvView, Platform, ShellApi, SigTarget, Signal, ToolCall};
 
 /// GNU timeout's exit status for its own usage or internal errors.
 const EXIT_FAILURE: i32 = 125;
@@ -130,9 +130,33 @@ fn numeric(arg: &str) -> bool {
 		.is_some_and(|c| c.is_ascii_digit() || c == '.')
 }
 
+/// The command's environment, which GNU `timeout` reads its locale from.
+impl omp_builtins::Environment for EnvView {
+	fn var(&self, name: &str) -> Option<&str> {
+		std::str::from_utf8(self.get(name.as_bytes())?).ok()
+	}
+}
+
+/// `name` quoted as GNU `timeout` quotes it in a message (gnulib's `quote`),
+/// for the locale `env` names: `'name'` in C, `‘name’` in UTF-8.
+fn quote(env: &EnvView, name: &[u8]) -> String {
+	omp_builtins::gnu_quote(omp_builtins::locale_is_utf8(env), name)
+}
+
+/// The message for an interval `timeout` cannot read.
+fn invalid_interval(env: &EnvView, spec: &[u8]) -> String {
+	format!("timeout: invalid time interval {}\n", quote(env, spec))
+}
+
+/// The message for a signal `timeout` does not know.
+fn invalid_signal(env: &EnvView, spec: &[u8]) -> String {
+	format!("timeout: {}: invalid signal\n", quote(env, spec))
+}
+
 /// Parse `argv` (with `timeout` itself) the way GNU's `getopt_long` with a
-/// leading `+` does: options end at the first operand.
-fn parse(argv: &[BString]) -> Parsed {
+/// leading `+` does: options end at the first operand. `env` is the
+/// command's environment, for the quotes of a message.
+fn parse(argv: &[BString], env: &EnvView) -> Parsed {
 	let mut signal = None;
 	let mut kill_after = None;
 	let (mut preserve, mut foreground, mut verbose) = (false, false, false);
@@ -220,21 +244,20 @@ fn parse(argv: &[BString]) -> Parsed {
 	if command.is_empty() {
 		return Parsed::Fail(format!("timeout: missing operand\n{USAGE_HINT}"));
 	}
-	let duration = duration.to_str_lossy();
-	let Some(limit) = omp_builtins::parse_duration(&duration) else {
-		return Parsed::Fail(format!("timeout: invalid time interval '{duration}'\n"));
+	let Some(limit) = omp_builtins::parse_duration(&duration.to_str_lossy()) else {
+		return Parsed::Fail(invalid_interval(env, duration));
 	};
 	let kill_after = match kill_after {
 		Some(spec) => match omp_builtins::parse_duration(&spec) {
 			Some(d) => Some(d),
-			None => return Parsed::Fail(format!("timeout: invalid time interval '{spec}'\n")),
+			None => return Parsed::Fail(invalid_interval(env, spec.as_bytes())),
 		},
 		None => None,
 	};
 	let signal = match signal {
 		Some(spec) => match Signal::parse_spec(spec.trim().as_bytes(), Platform::current()) {
 			Some(sig) => sig,
-			None => return Parsed::Fail(format!("timeout: '{spec}': invalid signal\n")),
+			None => return Parsed::Fail(invalid_signal(env, spec.as_bytes())),
 		},
 		None => Signal::Term,
 	};
@@ -273,7 +296,7 @@ pub(super) struct Timeout {
 impl Timeout {
 	pub(super) fn new(call: ToolCall) -> Self {
 		let mut out = Out::default();
-		let phase = match parse(&call.argv) {
+		let phase = match parse(&call.argv, &call.env) {
 			Parsed::Run(opts) => Phase::Start(opts),
 			Parsed::Print(text) => {
 				out.push(1, text);
@@ -303,10 +326,10 @@ impl Timeout {
 	fn send(&mut self, turn: &Turn<'_>, opts: &Options, signal: Signal) {
 		if opts.verbose {
 			let name: &'static str = signal.into();
-			let command = opts.command[0].to_str_lossy();
+			let command = quote(&self.call.env, &opts.command[0]);
 			self
 				.out
-				.push(2, format!("timeout: sending signal {name} to command '{command}'\n"));
+				.push(2, format!("timeout: sending signal {name} to command {command}\n"));
 		}
 		for &label in turn.group {
 			turn.ctl.signal(SigTarget::Label(label), signal);
@@ -415,7 +438,7 @@ mod tests {
 
 	fn parsed(line: &str) -> Parsed {
 		let argv: Vec<BString> = line.split(' ').map(BString::from).collect();
-		parse(&argv)
+		parse(&argv, &EnvView::default())
 	}
 
 	fn options(line: &str) -> Options {

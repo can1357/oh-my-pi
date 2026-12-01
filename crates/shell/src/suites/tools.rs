@@ -152,7 +152,8 @@ async fn timeout_signals_and_statuses_follow_gnu() {
 			.status,
 		143
 	);
-	let r = run(&mut s, "timeout -v 0.1 sleep 5").await;
+	// The C locale's quotes, whatever the locale of the process running this.
+	let r = run(&mut s, "LC_ALL=C timeout -v 0.1 sleep 5").await;
 	assert_eq!(r.status, 124);
 	assert_eq!(r.stderr, "timeout: sending signal TERM to command 'sleep'\n");
 }
@@ -248,7 +249,7 @@ async fn timeout_spares_nohup_and_foreground_leftovers() {
 #[tokio::test(flavor = "multi_thread")]
 async fn timeout_usage_errors_exit_125() {
 	let mut s = session();
-	let r = run(&mut s, "timeout invalid true").await;
+	let r = run(&mut s, "LC_ALL=C timeout invalid true").await;
 	assert_eq!((r.status, r.stderr.as_str()), (125, "timeout: invalid time interval 'invalid'\n"));
 	assert_eq!(run(&mut s, "timeout").await.status, 125);
 	assert_eq!(run(&mut s, "timeout -s NOSUCH 1 true").await.status, 125);
