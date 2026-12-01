@@ -233,14 +233,24 @@ function emitUnion(members: IR[], ctx: EmitCtx): JsonSchema {
 	const defined = members.filter(member => member.k !== "undefined");
 	if (defined.length === 0) return {};
 	if (defined.length === 1) return emit(defined[0], ctx);
-	if (defined.every(member => member.k === "lit" && isJsonValue(member.v))) {
-		const values = defined.map(member => (member as Extract<IR, { k: "lit" }>).v);
-		const schema: JsonSchema = { enum: values };
-		const scalarType = homogeneousScalarType(values);
-		if (scalarType !== undefined) schema.type = scalarType;
-		return schema;
+	const literals = defined.filter(member => member.k === "lit" && isJsonValue(member.v));
+	if (literals.length === defined.length) return emitEnum(literals);
+	if (literals.length < 2) return { anyOf: defined.map(member => emit(member, ctx)) };
+	// One `enum` branch, where the first literal stood, instead of a `const` branch per literal.
+	const anyOf: JsonSchema[] = [];
+	for (const member of defined) {
+		if (member === literals[0]) anyOf.push(emitEnum(literals));
+		else if (!literals.includes(member)) anyOf.push(emit(member, ctx));
 	}
-	return { anyOf: defined.map(member => emit(member, ctx)) };
+	return { anyOf };
+}
+
+function emitEnum(literals: IR[]): JsonSchema {
+	const values = literals.map(member => (member as Extract<IR, { k: "lit" }>).v);
+	const schema: JsonSchema = { enum: values };
+	const scalarType = homogeneousScalarType(values);
+	if (scalarType !== undefined) schema.type = scalarType;
+	return schema;
 }
 
 function homogeneousScalarType(values: unknown[]): string | undefined {

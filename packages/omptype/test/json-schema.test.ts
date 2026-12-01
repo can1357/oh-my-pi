@@ -74,6 +74,13 @@ it("prunes undefined union members and unwraps the remaining schema", () => {
 	});
 });
 
+it("collapses the literal members of a mixed union into one enum branch", () => {
+	expect(irToJsonSchema(parseDef("'a' | 'b' | number"))).toEqual({
+		anyOf: [{ enum: ["a", "b"], type: "string" }, { type: "number" }],
+	});
+	expect(irToJsonSchema(parseDef("number | 'a'"))).toEqual({ anyOf: [{ type: "number" }, { const: "a" }] });
+});
+
 it("falls back through sub nodes and merges the embedded description", () => {
 	const schema: EmbeddableSchema = {
 		[IR_BRAND]: true,
