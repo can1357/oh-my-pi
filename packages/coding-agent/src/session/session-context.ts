@@ -1,10 +1,5 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import {
-	customMessageEntryMessage,
-	isUserRequestEntry,
-	textContent,
-	transcriptEntryMessage,
-} from "./transcript/transcript-entry";
+import { customMessageEntryMessage, isUserRequestEntry, textContent } from "./transcript/transcript-entry";
 import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
 import {
 	canReplayRemoteCompaction,
@@ -251,20 +246,31 @@ function snapcompactHistoryBlocksForContext(
 export const retainedPromptBlocks = new WeakSet<TextContent>();
 
 /**
- * The plain-text block of the user-written prompts in `messages`, kept beside a
- * snapcompact archive. The archive's frames can drop chronological middle content,
- * so the prompts are read back newest first under `maxTokens` (~4 characters per
- * token), then joined oldest first. A prompt that the archive's text edges also show
- * verbatim can appear twice: matching it against the serialized edges would need the
- * serializer's exact section bounds.
+ * User-written text from the summarized span `[start, end)`, kept as plain text
+ * beside a snapcompact archive. The archive's frames can drop chronological middle
+ * content, so these messages are read back from the session path, newest first,
+ * under the V2 retained-message token budget (~4 characters per token). A prompt
+ * that the archive's text edges also show verbatim can appear twice: matching it
+ * against the serialized edges would need the serializer's exact section bounds.
  */
-export function retainedPromptBlock(messages: readonly AgentMessage[], maxTokens: number): TextContent | undefined {
+function retainedUserTextBlocks(
+	path: readonly SessionEntry[],
+	start: number,
+	end: number,
+	maxTokens: number = V2_RETAINED_MESSAGE_TOKEN_BUDGET,
+): TextContent[] {
 	const kept: string[] = [];
 	let remaining = maxTokens;
-	for (let i = messages.length - 1; i >= 0; i--) {
-		const text = userWrittenText(messages[i])?.trim();
+	for (let i = end - 1; i >= start && remaining > 0; i--) {
+		const entry = path[i];
+		const message =
+			entry.type === "message"
+				? entry.message
+				: entry.type === "custom_message"
+					? customMessageEntryMessage(entry)
+					: undefined;
+		const text = message ? userWrittenText(message)?.trim() : undefined;
 		if (!text) continue;
-		if (remaining <= 0) break;
 		const tokens = Math.ceil(text.length / 4);
 		if (tokens <= remaining) {
 			kept.push(text);
@@ -275,12 +281,12 @@ export function retainedPromptBlock(messages: readonly AgentMessage[], maxTokens
 		const cut = remaining * 4;
 		const unit = text.charCodeAt(cut - 1);
 		kept.push(text.slice(0, unit >= 0xd800 && unit <= 0xdbff ? cut - 1 : cut));
-		break;
+		remaining = 0;
 	}
-	if (kept.length === 0) return undefined;
+	if (kept.length === 0) return [];
 	const block: TextContent = { type: "text", text: kept.reverse().join("\n\n") };
 	retainedPromptBlocks.add(block);
-	return block;
+	return [block];
 }
 
 /** The text of a prompt the user wrote: never agent-sent, synthetic, or excluded from context. */
@@ -683,17 +689,10 @@ export function buildSessionContext(
 		// reading the archived history after every context rebuild.
 		const snapcompactArchive = snapcompact.getPreservedArchive(compaction.preserveData);
 		const snapcompactBlocks = snapcompactHistoryBlocksForContext(snapcompactArchive, options);
-		const retainedPrompts =
+		const userBlocks =
 			snapcompactArchive && snapcompactBlocks
-				? retainedPromptBlock(
-						path
-							.slice(resetBoundaryIdx + 1, firstKeptIdx >= 0 ? firstKeptIdx : compactionIdx)
-							.map(transcriptEntryMessage)
-							.filter((message): message is AgentMessage => message !== undefined),
-						V2_RETAINED_MESSAGE_TOKEN_BUDGET,
-					)
-				: undefined;
-		const userBlocks = retainedPrompts ? [retainedPrompts] : [];
+				? retainedUserTextBlocks(path, resetBoundaryIdx + 1, firstKeptIdx >= 0 ? firstKeptIdx : compactionIdx)
+				: [];
 		const compactionSummaryMsg = createCompactionSummaryMessage(
 			compaction.summary,
 			compaction.tokensBefore,
