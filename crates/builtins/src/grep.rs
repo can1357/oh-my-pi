@@ -920,6 +920,7 @@ fn build_matcher(
 	let utf8 = locale_utf8
 		|| patterns.iter().any(|pattern| pattern.contains(char::REPLACEMENT_CHARACTER));
 	let encoding = if utf8 { bre::Encoding::Utf8 } else { bre::Encoding::Bytes };
+	let word = cli.word && !cli.line_regexp;
 	if mode == MatchMode::Perl {
 		// GNU grep 3.11 (Debian 13, measured) matches an ASCII digit alone with
 		// `\d` under `-P` in every locale. The builtin turns UCP on where it
@@ -928,7 +929,7 @@ fn build_matcher(
 		let mut builder = PcreMatcherBuilder::new();
 		builder
 			.caseless(ignore_case)
-			.word(cli.word && !cli.line_regexp)
+			.word(word)
 			.whole_line(cli.line_regexp)
 			.utf(utf8)
 			.ucp(utf8)
@@ -954,7 +955,7 @@ fn build_matcher(
 	builder
 		.case_insensitive(ignore_case)
 		.unicode(utf8)
-		.word(cli.word && !cli.line_regexp)
+		.word(word)
 		.whole_line(cli.line_regexp);
 	if cli.null_data {
 		builder.line_terminator(Some(b'\0'));
@@ -976,6 +977,9 @@ fn build_matcher(
 	// ASCII, where the patterns of the search (`-e` and `-f`) build with them
 	// together within `UTF8_CLASSES_SIZE_LIMIT`; elsewhere every pattern is
 	// built as before, with the engine's ASCII classes.
+	let syntax = if mode == MatchMode::Default { bre::Syntax::Basic } else { bre::Syntax::Extended };
+	let search = bre::Search { word, ignore_case, null_data: cli.null_data };
+	let reading = bre::Reading::for_patterns(patterns, syntax, search);
 	if mode == MatchMode::Default {
 		// BRE is a distinct dialect, not ERE with different escaping: `\+` is
 		// the operator and a bare `+` is a literal. Translating through the
@@ -990,8 +994,16 @@ fn build_matcher(
 		let translated: Vec<String> = patterns
 			.iter()
 			.map(|pattern| {
-				bre::bre_to_ere(pattern, bre::Backrefs::Unsupported, bre::StackedRepeats::Allowed, case, encoding)
-					.map(|ere| for_locale(bre::fold_dotless_i(ere.into(), utf8_fold).into_owned(), utf8))
+				bre::bre_to_ere(
+					pattern,
+					bre::Backrefs::Unsupported,
+					bre::StackedRepeats::Allowed,
+					case,
+					encoding,
+					bre::Haystack::Lines,
+					reading,
+				)
+				.map(|ere| for_locale(bre::fold_dotless_i(ere.into(), utf8_fold).into_owned(), utf8))
 			})
 			.collect::<Result<_, _>>()
 			.map_err(|error: bre::BreError| error.gnu_message().to_owned())?;
@@ -1008,7 +1020,7 @@ fn build_matcher(
 	let patterns = patterns
 		.iter()
 		.map(|pattern| {
-			bre::ere_to_rust(pattern, true, case, encoding)
+			bre::ere_to_rust(pattern, true, case, encoding, reading)
 				.map(|ere| {
 					if utf8 {
 						bre::fold_dotless_i(ere, utf8_fold)
@@ -3344,6 +3356,49 @@ mod tests {
 			}
 			let code = run_parsed(args, &mut host).await;
 			assert_eq!((code, capture.out().as_str()), (0, expected), "grep {args:?}: {}", capture.err());
+		}
+	}
+
+	#[tokio::test(flavor = "multi_thread")]
+	async fn converted_escapes_keep_the_earlier_utf8_word_reading() {
+		for (args, stdin, expected) in [
+			(&["-c", r"\`\<"][..], "\u{301}\n", (1, "0\n")),
+			(&["-ox", r"\`\<."], "\u{301}\n", (1, "")),
+			(&["-ow", r"\`\<."], "\u{301}\n", (1, "")),
+			(&["-c", "-e", r"\`\<", "-e", r"\d\>"], "\u{301}\n", (1, "0\n")),
+			(&["-cE", r"\`\w"], "\u{301}\n", (1, "0\n")),
+			(&["-c", r"\W\'"], "!\n", (1, "0\n")),
+		] {
+			let (mut host, capture) = Host::for_test_async("grep", stdin, "/");
+			host.set_test_var("LC_ALL", "C.UTF-8");
+			if !crate::locale::ctype_is_utf8(&host) {
+				eprintln!("skipping: the C.UTF-8 locale is not installed");
+				return;
+			}
+			let code = run_parsed(args, &mut host).await;
+			assert_eq!((code, capture.out().as_str()), expected, "grep {args:?}: {}", capture.err());
+		}
+	}
+
+	#[tokio::test(flavor = "multi_thread")]
+	async fn converted_escapes_keep_the_earlier_class_word_and_case_reading() {
+		for (args, stdin, expected) in [
+			(&["-c", r"\`\s"][..], "\u{a0}\n", (1, "0\n")),
+			(&["-c", r"\`x\s"], "x\u{2007}y\n", (1, "0\n")),
+			(&["-cw", r"\`\."], ".\u{301} `.\n", (0, "1\n")),
+			// A search that ignores case keeps the earlier reading too.
+			(&["-ic", r"\d[[:alpha:]]"], "d\u{e9}\n", (1, "0\n")),
+			// With -x, -w does not supply a word boundary.
+			(&["-cwx", r"\`\."], ".\n", (0, "1\n")),
+		] {
+			let (mut host, capture) = Host::for_test_async("grep", stdin, "/");
+			host.set_test_var("LC_ALL", "C.UTF-8");
+			if !crate::locale::ctype_is_utf8(&host) {
+				eprintln!("skipping: the C.UTF-8 locale is not installed");
+				return;
+			}
+			let code = run_parsed(args, &mut host).await;
+			assert_eq!((code, capture.out().as_str()), expected, "grep {args:?}: {}", capture.err());
 		}
 	}
 

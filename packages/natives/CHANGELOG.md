@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the built-in `grep`, `sed` and `nl` reading simple ordinary escapes as regex engine escapes: `\d` matches `d` in `grep`, and `\A` matches `A` in `sed`. In `grep` and `nl`, `` \` `` and `\'` can match the start and end of a line instead of a backtick and a quote ([#20938](https://github.com/can1357/oh-my-pi/pull/20938) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.1] - 2026-12-01
 
 ### Breaking Changes

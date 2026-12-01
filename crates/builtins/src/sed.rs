@@ -1372,11 +1372,22 @@ fn compile_regex(
 		(true, false, true) => crate::bre::RangeCase::Written,
 		(true, false, false) => crate::bre::RangeCase::Filtered,
 	};
+	let syntax = if context.regex_extended { crate::bre::Syntax::Extended } else { crate::bre::Syntax::Basic };
+	let search = crate::bre::Search { ignore_case: icase, null_data: context.null_data, ..Default::default() };
+	let reading = crate::bre::Reading::for_patterns(&[pattern], syntax, search);
 	let translated = if context.regex_extended {
-		crate::bre::ere_to_rust(pattern, false, case, crate::bre::Encoding::Utf8)
+		crate::bre::ere_to_rust(pattern, false, case, crate::bre::Encoding::Utf8, reading)
 	} else {
-		crate::bre::bre_to_ere(pattern, crate::bre::Backrefs::Supported, crate::bre::StackedRepeats::Refused, case, crate::bre::Encoding::Utf8)
-			.map(std::borrow::Cow::Owned)
+		crate::bre::bre_to_ere(
+			pattern,
+			crate::bre::Backrefs::Supported,
+			crate::bre::StackedRepeats::Refused,
+			case,
+			crate::bre::Encoding::Utf8,
+			crate::bre::Haystack::Text,
+			reading,
+		)
+		.map(std::borrow::Cow::Owned)
 	}
 	.map_err(|e| e.gnu_message().to_string())?;
 	let translated = crate::bre::fold_dotless_i(translated, icase && context.utf8);
@@ -4225,17 +4236,6 @@ pub fn parse_regex(
 					// In a regex `\b` is a word boundary, never a backspace; GNU sed
 					// omits the backspace escape for exactly this conflict.
 					result.push_str("\\b");
-					line.advance();
-					continue;
-				}
-				// GNU's buffer anchors, which match only at the very start and end
-				// of the pattern space, even in multiline mode.
-				if let Some(anchor) = match line.current() {
-					'`' => Some("\\A"),
-					'\'' => Some("\\z"),
-					_ => None,
-				} {
-					result.push_str(anchor);
 					line.advance();
 					continue;
 				}

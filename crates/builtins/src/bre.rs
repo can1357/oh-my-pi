@@ -74,6 +74,199 @@ pub(crate) enum Encoding {
 	Bytes,
 }
 
+/// What the engine searches, which decides how glibc's start and end of the
+/// text, `` \` `` and `\'`, are written for it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[allow(dead_code, reason = "each variant is used by a different utility feature")]
+pub(crate) enum Haystack {
+	/// One line at a time (`nl`), `grep`'s records, which `grep-regex`
+	/// matches one at a time, or `fswatch`'s path: the anchors are `^` and
+	/// `$`. A `\{` that opens no interval right after either, at the start of
+	/// a branch, is text, as GNU grep and nl read it.
+	Lines,
+	/// `sed`'s pattern space, where the `M` flag makes `^` and `$` match at
+	/// each line: the anchors are `\A` and `\z`. GNU sed refuses a `\{` that
+	/// opens no interval right after either.
+	Text,
+}
+
+impl Haystack {
+	/// glibc's start (`` \` ``) or end (`\'`) of the text, for the engine.
+	fn text_anchor(self, end: bool) -> &'static str {
+		match (self, end) {
+			(Self::Lines, false) => "^",
+			(Self::Lines, true) => "$",
+			(Self::Text, false) => r"\A",
+			(Self::Text, true) => r"\z",
+		}
+	}
+
+	/// How the translators wrote either escape before reading buffer anchors.
+	fn earlier_anchor(self, end: bool) -> &'static str {
+		match (self, end) {
+			(Self::Lines, false) => r"\`",
+			(Self::Lines, true) => r"\'",
+			(Self::Text, false) => r"\A",
+			(Self::Text, true) => r"\z",
+		}
+	}
+}
+
+/// Whether glibc reads `\c` as `c` itself, as it reads `\d` as `d` and `\x`
+/// as `x`, where the engines read a digit class and a hex escape. GNU's own
+/// escapes (`\w`, `\s`, `\b` and their capitals) and back-references (`\1`
+/// to `\9`) keep their meaning, and so does a backslash before punctuation,
+/// which the engines read as glibc does.
+fn is_ordinary_escape(c: char) -> bool {
+	!c.is_ascii() || (c.is_ascii_alphanumeric() && !matches!(c, 'w' | 'W' | 's' | 'S' | 'b' | 'B' | '1'..='9'))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code, reason = "only grep and sed translate extended patterns")]
+pub(crate) enum Syntax {
+	Basic,
+	Extended,
+}
+
+/// What the search adds to its patterns when [`Reading::for_patterns`]
+/// chooses. Each field can change which text the engine matches.
+#[derive(Clone, Copy, Default, Debug)]
+pub(crate) struct Search {
+	/// grep's `-w`, where `-x` does not take precedence over it.
+	pub(crate) word:        bool,
+	/// The search ignores case: grep's `-i`, `sed`'s `I` flag, an `fswatch`
+	/// filter that is not case sensitive.
+	pub(crate) ignore_case: bool,
+	/// The records end in NUL: `grep -z`, `sed -z`.
+	pub(crate) null_data:   bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Reading {
+	Converted,
+	Earlier,
+}
+
+impl Reading {
+	/// Choose once, before translating any of the patterns. The earlier reading
+	/// applies to the whole set when it holds a converted piece (a buffer anchor
+	/// or an ordinary escape) and also a second pattern, an alternation, a
+	/// group, a repetition, one of `\s \S \w \W \< \> \b \B`, or when the
+	/// `search` has any of its options. Each can change which match the engine
+	/// chooses, or which characters it reads as spaces, word characters or
+	/// equal letters.
+	pub(crate) fn for_patterns(patterns: &[impl AsRef<str>], syntax: Syntax, search: Search) -> Self {
+		let mut converted = false;
+		let mut combined = search.word || search.ignore_case || search.null_data || patterns.len() > 1;
+		for pattern in patterns {
+			let pattern = pattern.as_ref();
+			if !pattern.as_bytes().contains(&b'\\') {
+				continue;
+			}
+			let mut chars = pattern.chars().peekable();
+			let mut has_atom = false;
+			let mut first = true;
+			while let Some(c) = chars.next() {
+				let at_start = std::mem::replace(&mut first, false);
+				let token = if c == '\\' {
+					let Some(escaped) = chars.next() else { break };
+					if matches!(escaped, '`' | '\'') {
+						converted = true;
+						if combined {
+							return Self::Earlier;
+						}
+						continue;
+					}
+					// A non-ASCII escape (`\é`) needs no list check: the earlier reading
+					// is an error in grep and the same match in sed, so nothing is lost.
+					if escaped.is_ascii() && is_ordinary_escape(escaped) {
+						converted = true;
+						// Only one ordinary escape and one operator, with no
+						// surrounding text, may keep the converted reading.
+						if !combined && at_start && syntax.single_repeat(chars.clone()) {
+							break;
+						}
+					}
+					combined |= matches!(escaped, 's' | 'S' | 'w' | 'W' | '<' | '>' | 'b' | 'B');
+					match (syntax, escaped) {
+						(Syntax::Basic, '(' | ')' | '|') => true,
+						(Syntax::Basic, '?' | '+') => true,
+						(Syntax::Basic, '{') => match read_bre_interval(&mut chars.clone()) {
+							Ok(BreInterval::Exact(_)) => true,
+							Ok(BreInterval::Range(low, high)) => (has_atom || low.is_some()) && low <= high.or(low),
+							Err(_) => false,
+						},
+						_ => false,
+					}
+				} else {
+					match (syntax, c) {
+						(_, '[') => {
+							skip_bracket(&mut chars);
+							false
+						},
+						(_, '*') | (Syntax::Extended, '?' | '+') => true,
+						(Syntax::Extended, '(' | '|') => true,
+						(Syntax::Extended, '{') => matches!(
+							classify_brace(&mut chars.clone()),
+							Brace::Interval | Brace::Invalid(BreError::IntervalTooBig)
+						),
+						_ => false,
+					}
+				};
+				combined |= token;
+				if converted && combined {
+					return Self::Earlier;
+				}
+				has_atom = true;
+			}
+		}
+		Self::Converted
+	}
+
+	fn converts(self, escaped: char) -> bool {
+		self == Self::Converted && is_ordinary_escape(escaped)
+	}
+}
+
+impl Syntax {
+	/// Whether `rest`, the text after an ordinary escape, is one repetition
+	/// operator and nothing else. A BRE interval is read, and checked, by the
+	/// parser the translator uses, so it accepts only what the translator does.
+	fn single_repeat(self, mut rest: Peekable<Chars<'_>>) -> bool {
+		match (self, rest.next()) {
+			(_, Some('*')) | (Self::Extended, Some('?' | '+')) => rest.next().is_none(),
+			(Self::Basic, Some('\\')) => match rest.next() {
+				Some('?' | '+') => rest.next().is_none(),
+				Some('{') => read_bre_interval(&mut rest).and_then(BreInterval::validate).is_ok() && rest.next().is_none(),
+				_ => false,
+			},
+			(Self::Extended, Some('{')) => {
+				matches!(classify_brace(&mut rest), Brace::Interval) && rest.next().is_none()
+			},
+			_ => false,
+		}
+	}
+}
+
+/// Skip a POSIX bracket expression, including a leading literal `]` and
+/// any character classes, collating symbols and equivalence classes.
+fn skip_bracket(chars: &mut Peekable<Chars<'_>>) {
+	chars.next_if_eq(&'^');
+	chars.next_if_eq(&']');
+	while let Some(c) = chars.next() {
+		if c == ']' {
+			break;
+		}
+		if c == '[' && let Some(marker) = chars.next_if(|c| matches!(c, ':' | '.' | '=')) {
+			while let Some(c) = chars.next() {
+				if c == marker && chars.next_if_eq(&']').is_some() {
+					break;
+				}
+			}
+		}
+	}
+}
+
 /// A pattern the BRE dialect cannot express.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[cfg_attr(
@@ -150,6 +343,7 @@ impl BreError {
 /// - Puts single-digit back-references in non-capturing groups.
 /// - Escapes ERE-only metacharacters: `+ ? { } | ( )`.
 /// - Translates POSIX bracket expressions.
+/// - Reads ordinary escapes and buffer anchors according to `reading`.
 ///
 /// A repetition character with **no preceding atom** is emitted as a literal,
 /// per POSIX: "an asterisk that is the first character of an RE ... shall lose
@@ -169,6 +363,8 @@ pub(crate) fn bre_to_ere(
 	stacked: StackedRepeats,
 	case: RangeCase,
 	encoding: Encoding,
+	haystack: Haystack,
+	reading: Reading,
 ) -> Result<String, BreError> {
 	let mut result = String::with_capacity(pattern.len());
 	let mut chars = pattern.chars().peekable();
@@ -195,11 +391,14 @@ pub(crate) fn bre_to_ere(
 	let mut anchored = false;
 	// Whether the previous token was a repetition operator, for `stacked`.
 	let mut after_repeat = false;
+	// Whether the previous token was `` \` `` or `\'` read as an anchor.
+	let mut buffer_anchor = false;
 	while let Some(c) = chars.next() {
 		let mut token_start = result.len();
 		let was_repeat = after_repeat;
 		let stacking = was_repeat && stacked == StackedRepeats::Refused;
 		after_repeat = false;
+		let after_buffer_anchor = std::mem::take(&mut buffer_anchor);
 		// Set by tokens that are not atoms of their own: anchors, and a group
 		// end, whose piece starts at its `(`.
 		let mut not_atom = false;
@@ -267,12 +466,19 @@ pub(crate) fn bre_to_ere(
 					// selects every line with a success exit status. That is
 					// the same fail-open this module exists to close, and it
 					// has to be refused here because no later layer sees it.
-					if !has_atom || stacking {
+					//
+					// Right after `` \` `` or `\'` at the start of a branch, a
+					// `\{` that opens no interval is text to grep, nl and fswatch.
+					if !has_atom && after_buffer_anchor && haystack == Haystack::Lines {
+						result.push_str(r"\{");
+						has_atom = true;
+					} else if !has_atom || stacking {
 						return Err(BreError::RepetitionOperandMissing);
+					} else {
+						group_stacked(&mut result, piece_start, was_repeat);
+						push_bre_interval(&mut result, &mut chars)?;
+						after_repeat = true;
 					}
-					group_stacked(&mut result, piece_start, was_repeat);
-					push_bre_interval(&mut result, &mut chars)?;
-					after_repeat = true;
 				},
 				Some('}') => {
 					// Closes no interval: an ordinary brace.
@@ -280,7 +486,7 @@ pub(crate) fn bre_to_ere(
 					result.push_str(r"\}");
 					has_atom = true;
 				},
-				Some(v) if v.is_ascii_digit() => {
+				Some(v) if matches!(v, '1'..='9') => {
 					// Back-reference.  In sed BREs these are single-digit
 					// (\1-\9) whereas fancy_regex supports multi-digit
 					// back-references. Put them in a non-capturing group
@@ -301,6 +507,24 @@ pub(crate) fn bre_to_ere(
 							result.push(v);
 						},
 					}
+					has_atom = true;
+				},
+				// A converted buffer anchor leaves a following BRE caret as text.
+				Some(&anchor @ ('`' | '\'')) => {
+					chars.next();
+					if reading == Reading::Earlier {
+						result.push_str(haystack.earlier_anchor(anchor == '\''));
+						has_atom = true;
+					} else {
+						result.push_str(haystack.text_anchor(anchor == '\''));
+						anchored = true;
+						buffer_anchor = true;
+						not_atom = true;
+					}
+				},
+				Some(&next) if reading.converts(next) => {
+					chars.next();
+					token_start = push_literal(&mut result, next, encoding);
 					has_atom = true;
 				},
 				Some(&next) => {
@@ -420,52 +644,84 @@ fn push_literal(result: &mut String, c: char, encoding: Encoding) -> usize {
 	start
 }
 
+/// The bounds of a BRE interval: `\{n\}`, or `\{n,m\}` with either bound left
+/// out.
+enum BreInterval {
+	Exact(u32),
+	Range(Option<u32>, Option<u32>),
+}
+
+impl BreInterval {
+	fn validate(self) -> Result<Self, BreError> {
+		let (low, high) = match self {
+			Self::Exact(low) => (Some(low), None),
+			Self::Range(low, high) => (low, high),
+		};
+		if low.into_iter().chain(high).any(|n| n > DUP_MAX) {
+			Err(BreError::IntervalTooBig)
+		} else if matches!((low, high), (Some(low), Some(high)) if low > high) {
+			Err(BreError::InvalidInterval)
+		} else {
+			Ok(self)
+		}
+	}
+}
+
+/// Read the bounds and closing `\}` of a BRE interval. An escaped comma
+/// is not a separator. The caller decides whether the bounds may be omitted.
+fn read_bre_interval(chars: &mut Peekable<Chars<'_>>) -> Result<BreInterval, BreError> {
+	fn bound(chars: &mut Peekable<Chars<'_>>) -> Option<u32> {
+		let mut value = None;
+		while let Some(digit) = chars.next_if(char::is_ascii_digit) {
+			let digit = digit.to_digit(10).expect("an ASCII digit");
+			value = Some(value.unwrap_or(0u32).saturating_mul(10).saturating_add(digit));
+		}
+		value
+	}
+
+	let low = bound(chars);
+	let comma = chars.next_if_eq(&',').is_some();
+	let high = if comma { bound(chars) } else { None };
+	if chars.next_if_eq(&'\\').is_none() || chars.next_if_eq(&'}').is_none() {
+		return Err(if comma && low.is_some_and(|n| n > DUP_MAX) {
+			BreError::IntervalTooBig
+		} else {
+			BreError::InvalidInterval
+		});
+	}
+	if comma {
+		Ok(BreInterval::Range(low, high))
+	} else {
+		low.map(BreInterval::Exact).ok_or(BreError::InvalidInterval)
+	}
+}
+
 /// Append a BRE interval as an ERE `{min,max}`; the `\{` is already consumed.
-/// Content runs to the first `\}`: glibc reports a missing `\}` as unmatched
-/// and anything but `n`, `n,`, `,m` or `n,m` (with `n <= m`) as invalid.
+/// glibc reports a missing `\}` as unmatched, and anything but `n`, `n,`, `,m`
+/// or `n,m` (with `n <= m`) as invalid.
 fn push_bre_interval(result: &mut String, chars: &mut Peekable<Chars<'_>>) -> Result<(), BreError> {
-	let mut content = String::new();
-	loop {
-		match chars.next() {
-			None => return Err(BreError::UnmatchedBrace),
-			Some('\\') if chars.peek() == Some(&'}') => {
-				chars.next();
-				break;
-			},
-			Some(c) => content.push(c),
-		}
-	}
-	let (min, max) = match content.split_once(',') {
-		Some((min, max)) => (min, Some(max)),
-		None => (content.as_str(), None),
+	use std::fmt::Write;
+
+	let mut rest = chars.clone();
+	let interval = match read_bre_interval(&mut rest) {
+		Ok(interval) => interval.validate()?,
+		Err(error) => {
+			// A missing closing brace takes precedence over invalid content.
+			while let Some(c) = chars.next() {
+				if c == '\\' && chars.next_if_eq(&'}').is_some() {
+					return Err(error);
+				}
+			}
+			return Err(BreError::UnmatchedBrace);
+		},
 	};
-	let bound = |text: &str| -> Result<Option<u32>, BreError> {
-		if text.is_empty() {
-			return Ok(None);
-		}
-		if !text.bytes().all(|b| b.is_ascii_digit()) {
-			return Err(BreError::InvalidInterval);
-		}
-		let value = text.parse::<u32>().unwrap_or(u32::MAX);
-		if value > DUP_MAX { Err(BreError::IntervalTooBig) } else { Ok(Some(value)) }
-	};
-	let low = bound(min)?;
-	let high = match max {
-		Some(max) => bound(max)?,
-		None if low.is_none() => return Err(BreError::InvalidInterval),
-		None => low,
-	};
-	if let (Some(low), Some(high)) = (low, high)
-		&& low > high
-	{
-		return Err(BreError::InvalidInterval);
+	*chars = rest;
+	match interval {
+		BreInterval::Exact(low) => write!(result, "{{{low}}}"),
+		BreInterval::Range(low, None) => write!(result, "{{{},}}", low.unwrap_or(0)),
+		BreInterval::Range(low, Some(high)) => write!(result, "{{{},{high}}}", low.unwrap_or(0)),
 	}
-	let low = low.unwrap_or(0);
-	match (max, high) {
-		(None, _) => result.push_str(&format!("{{{low}}}")),
-		(Some(_), None) => result.push_str(&format!("{{{low},}}")),
-		(Some(_), Some(high)) => result.push_str(&format!("{{{low},{high}}}")),
-	}
+	.expect("writing to a String cannot fail");
 	Ok(())
 }
 
@@ -952,7 +1208,9 @@ pub(crate) fn ere_to_rust(
 	grep: bool,
 	case: RangeCase,
 	encoding: Encoding,
+	reading: Reading,
 ) -> Result<Cow<'_, str>, BreError> {
+	let haystack = if grep { Haystack::Lines } else { Haystack::Text };
 	let mut result = String::with_capacity(pattern.len());
 	let mut chars = pattern.chars().peekable();
 	let mut has_atom = false;
@@ -971,15 +1229,28 @@ pub(crate) fn ere_to_rust(
 		let token_start = result.len();
 		let was_repeat = std::mem::take(&mut after_repeat);
 		match c {
+			// Read ordinary escapes and buffer anchors as in a BRE.
 			'\\' => {
-				result.push(c);
 				match chars.next() {
+					Some(anchor @ ('`' | '\'')) => {
+						if reading == Reading::Converted {
+							result.push_str(haystack.text_anchor(anchor == '\''));
+							continue;
+						}
+						result.push_str(haystack.earlier_anchor(anchor == '\''));
+					},
+					Some(next) if reading.converts(next) => {
+						piece_start = push_literal(&mut result, next, encoding);
+						has_atom = true;
+						continue;
+					},
 					Some(next) => {
 						if let Some(group @ 1..=9) = next.to_digit(10)
 							&& closed_groups & (1 << group) == 0
 						{
 							return Err(BreError::InvalidBackReference);
 						}
+						result.push(c);
 						result.push(next);
 					},
 					None => return Err(BreError::TrailingBackslash),
@@ -1025,7 +1296,7 @@ pub(crate) fn ere_to_rust(
 				group_stacked(&mut result, piece_start, was_repeat);
 				after_repeat = true;
 			},
-			'{' => match classify_brace(chars.clone()) {
+			'{' => match classify_brace(&mut chars.clone()) {
 				Brace::Interval | Brace::Invalid(BreError::IntervalTooBig) if !has_atom => {
 					return Err(BreError::RepetitionOperandMissing);
 				},
@@ -1069,7 +1340,6 @@ pub(crate) fn ere_to_rust(
 }
 
 /// How GNU grep reads an ERE `{`.
-#[cfg(any(feature = "util.grep", feature = "util.sed"))]
 enum Brace {
 	/// `{n}`, `{n,}`, `{,m}`, `{n,m}` or `{,}`: a repetition.
 	Interval,
@@ -1079,10 +1349,8 @@ enum Brace {
 	Invalid(BreError),
 }
 
-/// Classifies the text just past a `{` the way glibc's `parse_dup_op` does,
-/// bounds clamped just above `RE_DUP_MAX` as glibc clamps them.
-#[cfg(any(feature = "util.grep", feature = "util.sed"))]
-fn classify_brace(mut chars: Peekable<Chars<'_>>) -> Brace {
+/// Classifies the text just past a `{`, clamping bounds above 32767.
+fn classify_brace(chars: &mut Peekable<Chars<'_>>) -> Brace {
 	let number = |chars: &mut Peekable<Chars<'_>>| {
 		let mut value = None;
 		while let Some(digit) = chars.peek().and_then(|c| c.to_digit(10)) {
@@ -1091,12 +1359,12 @@ fn classify_brace(mut chars: Peekable<Chars<'_>>) -> Brace {
 		}
 		value
 	};
-	let min = number(&mut chars);
+	let min = number(chars);
 	let max = match chars.next() {
 		Some('}') if min.is_some() => min,
 		Some('}') => return Brace::Invalid(BreError::InvalidInterval),
 		Some(',') => {
-			let max = number(&mut chars);
+			let max = number(chars);
 			if chars.next() != Some('}') {
 				return Brace::Literal;
 			}
@@ -1167,12 +1435,13 @@ pub(crate) fn utf8_letter_classes(pattern: Cow<'_, str>, ignore_case: bool) -> C
 mod tests {
 	use super::*;
 
+	/// The BRE with stacked repeats allowed, for one text, as `sed` reads it.
 	fn ere(pattern: &str) -> String {
-		bre_to_ere(pattern, Backrefs::Supported, StackedRepeats::Allowed, RangeCase::Exact, Encoding::Utf8).expect("translatable")
+		bre_to_ere(pattern, Backrefs::Supported, StackedRepeats::Allowed, RangeCase::Exact, Encoding::Utf8, Haystack::Text, Reading::Converted).expect("translatable")
 	}
 
 	fn ere_err(pattern: &str) -> Option<BreError> {
-		bre_to_ere(pattern, Backrefs::Supported, StackedRepeats::Allowed, RangeCase::Exact, Encoding::Utf8).err()
+		bre_to_ere(pattern, Backrefs::Supported, StackedRepeats::Allowed, RangeCase::Exact, Encoding::Utf8, Haystack::Text, Reading::Converted).err()
 	}
 
 	// Relocated from `sed`, which owned this translation before `grep` shared it.
@@ -1227,7 +1496,7 @@ mod tests {
 			};
 			check(&ere(pattern));
 			#[cfg(any(feature = "util.grep", feature = "util.sed"))]
-			check(&ere_to_rust(pattern, false, RangeCase::Exact, Encoding::Utf8).unwrap());
+			check(&ere_to_rust(pattern, false, RangeCase::Exact, Encoding::Utf8, Reading::Converted).unwrap());
 		}
 	}
 
@@ -1245,7 +1514,7 @@ mod tests {
 		assert_eq!(ere(r"x\(ab\)*\+"), "x(?:(ab)*)+");
 		assert_eq!(ere(r"[ab]\{2\}*\?"), "(?:(?:[ab]{2})*)?");
 		assert_eq!(ere(r"^**"), r"^\**");
-		let sed = |pattern| bre_to_ere(pattern, Backrefs::Supported, StackedRepeats::Refused, RangeCase::Exact, Encoding::Utf8);
+		let sed = |pattern| bre_to_ere(pattern, Backrefs::Supported, StackedRepeats::Refused, RangeCase::Exact, Encoding::Utf8, Haystack::Text, Reading::Converted);
 		assert_eq!(sed(r"a**"), Err(BreError::RepetitionOperandMissing));
 		assert_eq!(sed(r"a\?\{2\}"), Err(BreError::RepetitionOperandMissing));
 		assert_eq!(sed(r"a*\+").as_deref(), Ok("(?:a*)+"));
@@ -1256,7 +1525,7 @@ mod tests {
 	#[test]
 	fn stacked_ere_quantifiers_group_the_piece_before_them() {
 		for (pattern, rust) in [("a*?", "(?:a*)?"), ("a+*", "(?:a+)*"), ("(ab)?+", "(?:(ab)?)+"), ("a{2}*", "(?:a{2})*")] {
-			assert_eq!(ere_to_rust(pattern, true, RangeCase::Exact, Encoding::Utf8).as_deref(), Ok(rust), "{pattern}");
+			assert_eq!(ere_to_rust(pattern, true, RangeCase::Exact, Encoding::Utf8, Reading::Converted).as_deref(), Ok(rust), "{pattern}");
 		}
 	}
 
@@ -1291,7 +1560,7 @@ mod tests {
 		// happened before this module existed. The behaviour is unchanged by
 		// the refactor; it is not an endorsement of matching `\1` literally.
 		assert_eq!(
-			bre_to_ere(r"\(a\)\1", Backrefs::Unsupported, StackedRepeats::Allowed, RangeCase::Exact, Encoding::Utf8)
+			bre_to_ere(r"\(a\)\1", Backrefs::Unsupported, StackedRepeats::Allowed, RangeCase::Exact, Encoding::Utf8, Haystack::Lines, Reading::Converted)
 				.expect("translatable"),
 			r"(a)\1"
 		);
@@ -1391,7 +1660,7 @@ mod tests {
 	fn ere_rejects_repetition_with_no_operand() {
 		for pattern in ["^+", "^*", "^?", "^{2}", "*x", "+", "(+)", "a|+b", "(|+)"] {
 			assert_eq!(
-				ere_to_rust(pattern, true, RangeCase::Exact, Encoding::Utf8),
+				ere_to_rust(pattern, true, RangeCase::Exact, Encoding::Utf8, Reading::Converted),
 				Err(BreError::RepetitionOperandMissing),
 				"{pattern}"
 			);
@@ -1425,7 +1694,7 @@ mod tests {
 			"^{}",
 			"{1a}",
 		] {
-			assert!(ere_to_rust(pattern, true, RangeCase::Exact, Encoding::Utf8).is_ok(), "should accept {pattern}");
+			assert!(ere_to_rust(pattern, true, RangeCase::Exact, Encoding::Utf8, Reading::Converted).is_ok(), "should accept {pattern}");
 		}
 	}
 
@@ -1441,9 +1710,9 @@ mod tests {
 			("{1}", BreError::RepetitionOperandMissing),
 			(r"(a)\2", BreError::InvalidBackReference),
 		] {
-			assert_eq!(ere_to_rust(pattern, false, RangeCase::Exact, Encoding::Utf8), Err(error), "{pattern}");
+			assert_eq!(ere_to_rust(pattern, false, RangeCase::Exact, Encoding::Utf8, Reading::Converted), Err(error), "{pattern}");
 		}
-		assert!(ere_to_rust("(a)+{1}|b**", false, RangeCase::Exact, Encoding::Utf8).is_ok());
+		assert!(ere_to_rust("(a)+{1}|b**", false, RangeCase::Exact, Encoding::Utf8, Reading::Converted).is_ok());
 	}
 
 	#[cfg(feature = "util.grep")]
@@ -1451,10 +1720,219 @@ mod tests {
 	fn ere_rejects_only_intervals_that_really_open() {
 		for pattern in ["{1}", "^{2}", "{3,}", "{4,5}", "(|{6})", "{,5}"] {
 			assert_eq!(
-				ere_to_rust(pattern, true, RangeCase::Exact, Encoding::Utf8),
+				ere_to_rust(pattern, true, RangeCase::Exact, Encoding::Utf8, Reading::Converted),
 				Err(BreError::RepetitionOperandMissing),
 				"{pattern}"
 			);
+		}
+	}
+
+	/// A backslash before a character with no meaning of its own is that
+	/// character, and `` \` `` and `\'` are the start and the end of the
+	/// text, as glibc reads them for GNU grep, nl and sed. Regressed: `\d`
+	/// was a digit, `\x` and `\0` an error, `` \` `` a backtick to grep, and
+	/// `\A` and `\z` the start and the end of the pattern space to sed.
+	#[cfg(all(feature = "util.grep", feature = "util.nl", feature = "util.sed"))]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_backslash_before_an_ordinary_character_is_that_character() {
+		use crate::{
+			grep::Grep,
+			host::{run_async_util, run_util},
+			nl::Nl,
+			sed::Sed,
+		};
+
+		for (args, stdin, expected) in [
+			(&["-o", r"\d"][..], "d1\n", (0, "d\n")),
+			(&["-oE", r"\d"], "d1\n", (0, "d\n")),
+			(&["-c", r"\x"], "x\n", (0, "1\n")),
+			(&["-c", r"\0"], "0\n", (0, "1\n")),
+			(&["-c", "\\\u{e9}"], "\u{e9}\n", (0, "1\n")),
+			(&["-c", r"\`a"], "ab\n", (0, "1\n")),
+			(&["-c", r"b\'"], "ab\n", (0, "1\n")),
+			// After `` \` `` a BRE caret is text, as it anchors only at the
+			// start of a branch; an ERE caret anchors anywhere.
+			(&["-n", r"\`^a"], "a\n^a\n", (0, "2:^a\n")),
+			(&["-cE", r"\`^a"], "ab\n^ab\n", (0, "1\n")),
+			// The same after `\<`, which was already GNU's answer.
+			(&["-n", r"\<^a"], "a\n^a\n", (1, "")),
+			// A converted piece combined with another branch, a group, or
+			// repetition keeps its earlier reading, even when grep only counts.
+			(&["-n", r"\`\`\+"], "`a\n``a\n+a\n", (0, "2:``a\n")), // GNU: `3:+a`
+			(&["-c", r"\'\>\+"], "a\n", (1, "0\n")), // GNU: 0
+			(&["-c", r"\`\<\+"], "a\n", (1, "0\n")), // GNU: 0
+			(&["-cE", r"\`^\'+a"], "'a\n", (1, "0\n")), // GNU: 0
+			(&["-cE", r"\`\B\'{2}a"], "''a\n", (1, "0\n")), // GNU: 0
+			(&["-cE", r"\'\>{1}"], "a\n", (1, "0\n")), // GNU: 1 in C, 0 in C.UTF-8
+			(&["-c", r"$\'\<*"], "a$\n", (1, "0\n")), // GNU: 1 in C, 0 in C.UTF-8
+			(&["-o", r"x\|\`^\`*"], "^a\nx\n", (0, "x\n")),
+			(&["-c", r"\'\(\B\{,2\}\)"], "a\n", (1, "0\n")),
+			(&["-o", r"\`\|x"], "x\n", (0, "x\n")),
+			(&["-o", r"\(\`x\)\|xyz"], "xyz\n", (0, "xyz\n")),
+			(&["-oE", r"(\`^|x)?"], "x\n", (0, "x\n")),
+			(&["-o", "-e", r"\`", "-e", "foo"], "foo bar\n", (0, "foo\n")),
+			(&["-o", r"\(\`x\)\?\(xy\)*"], "xy\n", (0, "xy\n")),
+			(&["-o", r"\d\|d5"], "d5\n", (0, "d5\n")),
+			(&["-o", r"\d\?\(dab\)*"], "dab\n", (0, "dab\n")),
+			(&["-o", r"\(a\|a5\)\d*"], "a5\n", (0, "a5\n")),
+			(&["-oE", r".?(\d.?)*"], "d1\n", (0, "d1\n")),
+			(&["-o", r".\?\(\d.\?\)*"], "d1\n", (0, "d1\n")),
+			(&["-oE", r"(.?\d.?)+"], "1dd1\n", (0, "1dd1\n")),
+			(&["-c", r"x\`*\d"], "x`d\n", (1, "0\n")),
+			(&["-c", r"\`\|zzz"], "foo bar\n", (1, "0\n")), // GNU: 1
+			(&["-c", "-e", r"\`a", "-e", "zzz"], "ab\nb\n", (1, "0\n")), // GNU: 1
+			(&["-c", r"\`\{,2\}\|x"], "{,2}\n", (0, "1\n")),
+			(&["-c", r"\`\d\|x"], "`d\n", (1, "0\n")),
+			(&["-c", r"\(\`a\|b\)\'"], "x`a\n", (1, "0\n")),
+			(&["-cE", r"\`{2,1}|x"], "{2,1}\nx\n", (2, "")), // GNU: 2 matches
+			(&["-n", r"\`\(^*a\)"], "*a\n`*a\n", (1, "")), // GNU: `1:*a`
+			(&["-oE", r"x|\`^{a"], "x\n{a\n", (0, "x\n")),
+			// A group alone, with no alternation, keeps the earlier reading.
+			(&["-nE", r"\`({a)"], "{a\n`{a\n", (0, "2:`{a\n")), // GNU: `1:{a`
+			// One ordinary escape with one quantifier is still converted.
+			(&["-o", r"\d\+"], "dd1\n", (0, "dd\n")),
+			(&["-o", r"\d\{1,2\}"], "dd1\n", (0, "dd\n")),
+			// GNU's fast matcher repeats a buffer anchor after an atom. Its
+			// regex matcher reads the operator as text. These rows keep the
+			// earlier reading. The comments give GNU's count in C.
+			(&["-c", r"\`\{1\}"], "{1}\na{1}\n", (1, "0\n")), // GNU: 1
+			(&["-c", r"\`*"], "*a\na*\n", (0, "2\n")), // GNU: 1
+			(&["-c", r"x\`*"], "xa\nb\n", (0, "1\n")), // GNU: 1
+			(&["-c", r"x\`\{0,1\}"], "xa\nb\n", (0, "1\n")), // GNU: 1
+			(&["-c", r"x\`\{,2\}y"], "x`y\nxy\n", (0, "2\n")), // GNU: 1
+			(&["-cw", r"b\'\+"], "b\n", (1, "0\n")), // GNU: 1, and 0 in a UTF-8 locale
+			(&["-cE", r"\`*"], "a\nb\n", (0, "2\n")), // GNU: 2
+			(&["-cE", r"\'?"], "a\nb\n", (0, "2\n")), // GNU: 2
+			// A brace that opens no interval is no operator, and stays text
+			// after either anchor, as GNU reads it.
+			(&["-nE", r"\`{a"], "{a\n`{a\n", (0, "1:{a\n")),
+			(&["-nE", r"\`{1,2,3}"], "{1,2,3}\n", (0, "1:{1,2,3}\n")),
+			(&["-cE", r"x\'{a"], "x'{a\nx\n", (1, "0\n")),
+			(&["-n", r"\`\{a"], "{a\n`{a\n", (0, "1:{a\n")),
+			// A BRE brace with no least count opens no interval there either;
+			// an ERE one does, and repeats the earlier reading.
+			(&["-n", r"\`\{,2\}"], "{,2}\n`{,2}\n", (0, "1:{,2}\n")),
+			(&["-nE", r"\`{,2}"], "{,2}\n`{,2}\n", (0, "1:{,2}\n2:`{,2}\n")), // GNU: the same
+			// An escaped comma is no separator: the brace is text there, and
+			// the pattern is not one escape with one interval.
+			(&["-n", r"\`\{1\,2\}"], "{1,2}\n`{1,2}\n", (0, "1:{1,2}\n")),
+			// A class or word escape, or an option that reads the text
+			// differently (-w, -z), keeps the earlier reading. GNU's answer is in
+			// each row's comment.
+			(&["-o", r"\`\w"], "ab\n", (1, "")), // GNU: `a`
+			(&["-ow", r"\`."], "a.\n", (1, "")), // GNU: `a`
+			(&["-zc", r".\d"], "x\nd\na1\n", (0, "1\n")),
+			// After an atom GNU reads a BRE `\{` as an interval, and refuses
+			// this one.
+			(&["-c", r"x\`\{a"], "x{a\nx\n", (2, "")),
+		] {
+			let (code, capture) = run_async_util::<Grep>(args, stdin, "/").await;
+			assert_eq!((code, capture.out().as_str()), expected, "grep {args:?}: {}", capture.err());
+		}
+		let (code, capture) = run_async_util::<Grep>(&["-E", r"\`{40000,33000}"], "x\n", "/").await;
+		assert_eq!(code, 2);
+		assert!(capture.err().contains("Regular expression too big"), "{}", capture.err());
+
+		// nl and sed read the anchors the same way, and keep the earlier
+		// reading right before a repetition operator, as grep does.
+		for (args, stdin, expected) in [
+			(&[r"-bp\`^a"][..], "a\n^a\n", "       a\n     1\t^a\n"),
+			// GNU numbers no line.
+			(&[r"-bpx\`*"], "xa\nb\n", "     1\txa\n       b\n"),
+			(&[r"-bp\`\{a"], "{a\n`{a\n", "     1\t{a\n       `{a\n"),
+			(&[r"-bp\`\{,2\}"], "{,2}\n`{,2}\n", "     1\t{,2}\n       `{,2}\n"),
+		] {
+			let (code, capture) = run_util::<Nl>(args, stdin, "/");
+			assert_eq!((code, capture.out().as_str()), (0, expected), "nl {args:?}: {}", capture.err());
+		}
+		for (args, stdin, expected) in [
+			(&[r"s/\A/Y/"][..], "xA\n", (0, "xY\n")),
+			(&["-E", r"s/\A/Y/"], "xA\n", (0, "xY\n")),
+			(&[r"s/\z/Y/"], "xz\n", (0, "xY\n")),
+			// The earlier reading of `\A` and `\z` before an operator. GNU's
+			// answer is in each row's comment.
+			(&[r"s/\`\{1\}/Y/"], "{1}\n", (0, "Y{1}\n")), // GNU: refused, exit 1
+			(&["-n", r"/x\`\{0,1\}/Mp"], "xa\nb\n", (0, "xa\n")), // GNU: refused, exit 1
+			(&[r"s/x\`*/Y/"], "xa\nb\n", (0, "Ya\nb\n")), // GNU: `xa\nb\n`
+			(&["-n", r"/x\`*/Mp"], "xa\nb\n", (0, "xa\n")), // GNU: `xa\n`
+			(&[r"s/a*\`\+b/X/"], "+b\n", (0, "+b\n")), // GNU: `+b\n`
+			(&["-n", r"s/x\`*/Y/M2;//p"], "xa\n", (0, "xa\n")), // GNU: `xa\n`
+			(&["-n", r"/x\`*\A/p"], "xA\n", (0, "")),
+			(&[r"s/\z\|z5/<&>/"], "z5\n", (0, "<z5>\n")),
+			(&["-E", r"s/.?(.?\z.?)*/<&>/"], "za\n", (0, "<za>\n")),
+			// A class or word escape keeps the earlier reading in every locale,
+			// as sed's matcher reads it as Unicode even in the C locale.
+			(&[r"s/\A[|]\s/<&>/"], "A|\u{a0}\n", (0, "A|\u{a0}\n")),
+			(&["-E", r"s/\A[|]\s/<&>/"], "A|\u{a0}\n", (0, "A|\u{a0}\n")),
+			(&["-n", r"s/\z\w/X/p"], "z\u{301}\n", (0, "")),
+			// The same with the I flag, on a substitution and on an address, and
+			// with NUL-ended records.
+			(&["-n", "s/\\z\u{e9}/<&>/Ip"], "z\u{e9}\n", (0, "")),
+			(&["-n", "/\\z\u{e9}/Ip"], "z\u{e9}\n", (0, "")),
+			(&["-zn", r"s/\zx/X/p"], "zx\n", (0, "")), // GNU: `X`
+		] {
+			let (code, capture) = run_util::<Sed>(args, stdin, "/");
+			assert_eq!((code, capture.out().as_str()), expected, "sed {args:?}: {}", capture.err());
+		}
+	}
+
+	/// The decision reads the whole pattern set once: a converted piece keeps
+	/// the earlier reading beside any item of the list, in every syntax, and
+	/// so does a search that is word-matching (`-w`), ignores case or reads
+	/// NUL-ended records. Regressed: the list held word escapes only in a
+	/// UTF-8 locale and not `\s` or `\S`, and the options were not items.
+	#[test]
+	fn the_earlier_reading_follows_the_whole_pattern_set() {
+		use Reading::{Converted, Earlier};
+
+		let basic = Syntax::Basic;
+		let extended = Syntax::Extended;
+		let none = Search::default();
+		let word = Search { word: true, ..none };
+		let fold = Search { ignore_case: true, ..none };
+		let nul = Search { null_data: true, ..none };
+		for (patterns, syntax, search, expected) in [
+			(&[r"\`a"][..], basic, none, Converted),
+			(&[r"\da"], basic, none, Converted),
+			(&[r"\`\s"], basic, none, Earlier),
+			(&[r"\`\S"], basic, none, Earlier),
+			(&[r"\`\w"], basic, none, Earlier),
+			(&[r"\`\W"], basic, none, Earlier),
+			(&[r"\`\<"], basic, none, Earlier),
+			(&[r"\`\>"], basic, none, Earlier),
+			(&[r"\`\b"], basic, none, Earlier),
+			(&[r"\`\B"], basic, none, Earlier),
+			(&[r"\`\s"], extended, none, Earlier),
+			(&[r"\s\'"], extended, none, Earlier),
+			(&[r"\dx\S"], extended, none, Earlier),
+			(&[r"[\s]\`"], basic, none, Converted),
+			(&[r"\\s\`"], basic, none, Converted),
+			(&[r"\s"], basic, none, Converted),
+			(&[r"\`a"], basic, word, Earlier),
+			(&[r"\da"], extended, word, Earlier),
+			(&[r"a"], basic, word, Converted),
+			(&[r"\`a"], basic, fold, Earlier),
+			(&[r"\da"], extended, fold, Earlier),
+			(&[r"\`a"], basic, nul, Earlier),
+			(&[r"a"], basic, fold, Converted),
+			(&[r"a"], basic, nul, Converted),
+			(&[r"\`a", "b"], basic, none, Earlier),
+			(&[r"\`a|b"], extended, none, Earlier),
+			// One ordinary escape and one operator, and nothing else, may
+			// convert. The interval is read as the translator reads it: an
+			// escaped comma is no interval and a bound may be left out.
+			(&[r"\d\+"], basic, none, Converted),
+			(&[r"\d\{1,2\}"], basic, none, Converted),
+			(&[r"\d\{,2\}"], basic, none, Converted),
+			(&[r"\d{1,2}"], extended, none, Converted),
+			(&[r"\d\{1,2\}x"], basic, none, Earlier),
+			(&[r"\d\{1\,2\}x"], basic, none, Converted),
+			(&[r"\`\{1,2\}"], basic, none, Earlier),
+			(&[r"\`\{1\,2\}"], basic, none, Converted),
+			(&[r"\`\{,2\}"], basic, none, Converted),
+			(&[r"\`{,2}"], extended, none, Earlier),
+		] {
+			assert_eq!(Reading::for_patterns(patterns, syntax, search), expected, "{patterns:?} {search:?}");
 		}
 	}
 }
