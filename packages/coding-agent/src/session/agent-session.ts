@@ -1939,18 +1939,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Closes the idle delivery window: held IRC wakes start a turn that takes the queued yield
 	 * deliveries along; without any, or when the wake starts no turn, the yield queue's idle
-	 * flush starts it.
+	 * flush starts it. Input admitted meanwhile goes first instead: its prompt takes everything
+	 * along ({@link #foldIdleDeliveriesIntoPrompt}), and what it leaves is delivered once it settles.
 	 */
 	async #closeIdleDeliveryWindow(): Promise<void> {
 		const flushYield = this.#idleYieldFlush;
 		this.#idleYieldFlush = undefined;
+		if (this.hasAdmittedSubmission) {
+			if (flushYield) this.yieldQueue.cancelIdleFlushScheduling();
+			void this.waitForAdmittedSubmissions().then(() => {
+				this.#resumeStrandedIrcAsides();
+				this.yieldQueue.requestIdleFlush();
+			});
+			return;
+		}
 		const wakes = this.#irc.drainIdleWakes();
-		if (wakes.length > 0 && this.hasAdmittedSubmission) {
-			// Input admitted meanwhile goes first: its prompt takes the wakes along
-			// (IrcBridge.flushPending), and any it leaves wake once it settles.
-			this.#irc.queueIdleWake(wakes);
-			void this.waitForAdmittedSubmissions().then(() => this.#resumeStrandedIrcAsides());
-		} else if (wakes.length > 0 && this.#startIrcWake(wakes)) {
+		if (wakes.length > 0 && this.#startIrcWake(wakes)) {
 			// Deliveries the wake turn leaves behind are re-requested once its in-flight bracket ends.
 			if (flushYield) this.yieldQueue.cancelIdleFlushScheduling();
 			return;
@@ -1971,18 +1975,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * A prompt starting while IRC wakes wait out the delivery window takes them along, as their
-	 * wake turn would have: what that turn would park (everything under a pooled contract,
-	 * peer messages under a wake hold) stays parked.
+	 * A prompt starting during the idle delivery window takes what the window holds along, as
+	 * the window's turn would have: IRC wakes with the other pending IRC, minus what that turn
+	 * would park (everything under a pooled contract, peer messages under a wake hold), then the
+	 * queued background deliveries.
 	 */
-	#foldIdleWakesIntoPrompt(): void {
+	#foldIdleDeliveriesIntoPrompt(): void {
 		const wakes = this.#irc.drainIdleWakes();
-		if (wakes.length === 0) return;
-		if (this.#workPoolYieldItems.length > 0) {
-			this.#irc.queueDeferredWake(wakes);
-			return;
-		}
-		this.#irc.queueAside(this.#parkHeldPeerWakes(wakes));
+		if (this.#workPoolYieldItems.length > 0) this.#irc.queueDeferredWake(wakes);
+		else this.#irc.queueAside(this.#parkHeldPeerWakes(wakes));
+		this.#irc.flushPending();
+		const delivery = this.yieldQueue.takeIdle();
+		if (delivery.messages.length === 0) return;
+		this.#recordWithoutTurn(this.#withPreludeGuide(delivery.messages));
+		delivery.commit();
 	}
 
 	/** A background job may have made a prelude's first call: its guide rides the job's delivery. */
@@ -10394,8 +10400,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#flushExcludedRows();
 			// This turn carries the assignment: IRC asides parked for it fold in ahead of the message.
 			this.#ircAwaitingAssignment = false;
-			this.#foldIdleWakesIntoPrompt();
-			this.#irc.flushPending();
+			this.#foldIdleDeliveriesIntoPrompt();
 
 			this.#todo.resetCycle();
 			this.#resetPromptMaintenanceState();
