@@ -4,8 +4,9 @@
  * exists. Tab widens the results to every project without changing the query;
  * each result then names its folder ahead of the passage.
  *
- * Enter resumes; Backspace (on an empty query) asks to delete; F2 renames in
- * a form that takes the sheet's place; Alt+K / Alt+Shift+K pin and unpin.
+ * Enter resumes; Home and End jump to the first and last result; Backspace (on
+ * an empty query) asks to delete; F2 renames in a form that takes the sheet's
+ * place; Alt+K / Alt+Shift+K pin and unpin.
  */
 import {
 	batch,
@@ -524,6 +525,17 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 				return true;
 			case "pageDown":
 				move(pageSize());
+				return true;
+			// The query keeps Ctrl+A / Ctrl+E for its caret; Home and End move through the results.
+			case "home":
+				// Back at the top, drop the rows an End or long scroll sent to the terminal.
+				batch(() => {
+					nativeLimit.set(NATIVE_WINDOW_STEP);
+					selectAt(0);
+				});
+				return true;
+			case "end":
+				selectAt(visible().length - 1);
 				return true;
 			case "enter":
 				resume();
