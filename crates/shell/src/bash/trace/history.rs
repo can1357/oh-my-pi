@@ -100,8 +100,8 @@ pub struct HistoryEvent {
 	pub data:           HistoryData,
 }
 
-/// Exact byte provenance when one decoded scalar spans multiple producers.
-/// Such an Output has no single primary u/n/command rather than guessing.
+/// Byte provenance for a decoded scalar spanning multiple commands or streams.
+/// Attribute its fragments through the contributors, not the containing Output.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OutputContributor {
 	/// Original callback timestamp, relative to the root `RunStart`.
@@ -120,7 +120,8 @@ pub struct OutputContributor {
 	/// Producer node, if known.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub n:         Option<u32>,
-	/// Writer's stream when capture merged it into the entry's `fd`.
+	/// This fragment's stream before capture merging; absent when it equals the
+	/// entry's `fd`.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub origin_fd: Option<i32>,
 }
@@ -189,8 +190,10 @@ pub enum HistoryData {
 		#[serde(serialize_with = "text::bytes")]
 		text:         BString,
 		fd:           i32,
-		/// Writer's stream when capture merged it into `fd` (merged stderr:
-		/// `fd` 1, `origin_fd` 2); absent when they are the same.
+		/// A shared writer stream different from `fd` (e.g. 2 for captured
+		/// stderr). Absent when all bytes came from `fd` or when streams differ.
+		/// For a scalar with contributors, use each fragment's `origin_fd`,
+		/// defaulting to `fd`.
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		origin_fd:    Option<i32>,
 		#[serde(default, skip_serializing_if = "Vec::is_empty")]

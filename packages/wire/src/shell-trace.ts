@@ -137,9 +137,8 @@ export interface ShellTraceCommandTag {
 	seq: number;
 }
 
-/** Proven byte fragment of a decoded scalar spanning different producers.
- * The containing Output has no single primary producer; these at-most-four
- * bytes retain the exact contributing executions without guessing ownership. */
+/** Byte provenance for a decoded scalar spanning multiple commands or streams.
+ * Attribute its fragments through the contributors, not the containing Output. */
 export interface ShellTraceOutputContributor {
 	t_ns: number;
 	bytes: number[];
@@ -209,7 +208,8 @@ export interface ShellTraceHistoryEvent {
 	contributors?: ShellTraceOutputContributor[];
 	/** Final visible capture descriptor; merged stderr uses stdout's descriptor. */
 	fd?: number;
-	/** Stream the writer used before capture merged it into `fd`; absent when they are the same. */
+	/** A shared writer stream different from `fd`. Absent for both unmixed `fd` output and mixed streams.
+	 * When contributors are present, each fragment's stream is `contributor.origin_fd ?? fd`. */
 	origin_fd?: number;
 	pid?: number;
 }
