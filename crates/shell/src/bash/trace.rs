@@ -153,10 +153,18 @@ pub struct Node {
 #[derive(Clone, Debug, Serialize)]
 pub struct CommandFormat {
 	/// The writing command.
-	pub command: CmdTag,
+	pub command:     CmdTag,
 	/// Its format.
-	pub fmt:     String,
+	pub fmt:         String,
+	/// Exit status 1 still means it printed its format
+	/// ([`format::exit_one_ok`]).
+	#[serde(rename = "exitOneOk", skip_serializing_if = "std::ops::Not::not")]
+	pub exit_one_ok: bool,
 }
+
+/// Invocations whose stages have not all expanded, at most: a stage that never
+/// expands leaves its invocation behind until the run ends.
+const PENDING_INVOCATIONS: usize = 1024;
 
 /// One run of a pipeline: a multi-stage pipeline is its `Pipeline` event
 /// (by engine event sequence); a one-stage pipeline is its command.
@@ -166,14 +174,16 @@ enum Invocation {
 	Command(CmdTag),
 }
 
+/// A stage's expanded argv, redirections and command.
+type ExpandedStage = (Vec<BString>, Vec<RedirInfo>, CmdTag);
+
 /// A pipeline invocation whose stages have not all expanded yet.
 #[derive(Debug)]
 struct PendingInvocation {
 	/// Unit and pipeline node.
 	at:       (u32, u32),
-	/// Each stage's expanded argv and redirections, by stage position.
-	stages:   Vec<Option<(Vec<BString>, Vec<RedirInfo>)>>,
-	tags:     Vec<CmdTag>,
+	/// Each stage by position, once expanded.
+	stages:   Vec<Option<ExpandedStage>>,
 	/// A stage expanded twice or from another pipeline: never classified.
 	poisoned: bool,
 }
@@ -367,47 +377,59 @@ struct UnitState {
 
 #[derive(Debug)]
 struct Inner {
-	script:       BString,
-	seq:          u64,
-	status:       Option<i32>,
-	t_ns:         u64,
+	script:          BString,
+	seq:             u64,
+	status:          Option<i32>,
+	t_ns:            u64,
 	/// `t_ns` of the root `RunStart`, never a nested run's start.
-	origin:       Option<u64>,
-	run:          Option<RunId>,
-	root_vpid:    Option<Vpid>,
+	origin:          Option<u64>,
+	run:             Option<RunId>,
+	root_vpid:       Option<Vpid>,
 	/// Exact membership learned from engine fork events, each marked when
 	/// it runs a callout's script or an executed script file
 	/// ([`Unit::callout`]): that shell, or a fork of it. Engine forks emit
 	/// `run: None`; API-created subshells have their own `RunId`.
-	vpids:        HashMap<Vpid, bool>,
-	vpid_order:   VecDeque<Vpid>,
-	runs:         HashSet<RunId>,
-	run_order:    VecDeque<RunId>,
-	units:        Vec<UnitState>,
-	by_id:        HashMap<Vpid, HashMap<(Option<u32>, UnitId), u32>>,
-	diags:        Vec<Diag>,
-	journal:      history::Journal,
+	vpids:           HashMap<Vpid, bool>,
+	vpid_order:      VecDeque<Vpid>,
+	runs:            HashSet<RunId>,
+	run_order:       VecDeque<RunId>,
+	units:           Vec<UnitState>,
+	by_id:           HashMap<Vpid, HashMap<(Option<u32>, UnitId), u32>>,
+	diags:           Vec<Diag>,
+	journal:         history::Journal,
 	/// [`SCRIPT_NODES`] and [`SCRIPT_BYTES`] left for runtime-read units.
-	script_room:  (usize, usize),
+	script_room:     (usize, usize),
 	/// The one source-less unit every elided unit resolves to: a runtime-read
 	/// unit past [`SCRIPT_NODES`] or [`SCRIPT_BYTES`], or one defined in such a
 	/// unit. Its events are not journaled. Once set, every later runtime-read
 	/// unit is elided.
-	elided:       Option<u32>,
+	elided:          Option<u32>,
 	/// Keys of units mapped to [`Self::elided`], so a fork re-announcing one
 	/// (a subshell, command substitution or pipeline stage) maps it there too.
-	elided_keys:  HashSet<(Option<u32>, UnitId)>,
-	segment:      Option<SegmentState>,
-	next_segment: u32,
-	viz_cache:    viz::printer::Cache,
+	elided_keys:     HashSet<(Option<u32>, UnitId)>,
+	segment:         Option<SegmentState>,
+	next_segment:    u32,
+	viz_cache:       viz::printer::Cache,
 	/// Each pipeline stage vproc's invocation and stage position, from its
 	/// `Pipeline` event until the stage expands.
-	stage_of:     HashMap<Vpid, (Invocation, usize)>,
+	stage_of:        HashMap<Vpid, (Invocation, usize)>,
 	/// Compound nodes (unit, node) that redirected stdout or stderr: what
 	/// their commands print may be the other stream, or never shown.
-	redirected:   HashSet<(u32, u32)>,
-	pending:      HashMap<Invocation, PendingInvocation>,
-	formats:      Vec<CommandFormat>,
+	redirected:      HashSet<(u32, u32)>,
+	/// Each traced vproc's parent (pipeline stage, subshell, background job).
+	parent:          HashMap<Vpid, Vpid>,
+	/// Calls (function, `source`, `eval`) running with stdout or stderr
+	/// redirected, by command, and how many each vproc has open: nothing they
+	/// run is classified.
+	open_calls:      HashMap<CmdTag, Vpid>,
+	calls_on:        HashMap<Vpid, u32>,
+	/// A simple command's redirections by vproc, held from their `Redirect`
+	/// events until its `CmdExpanded` (unit, simple node).
+	simple_redirs:   HashMap<Vpid, ((u32, u32), Vec<RedirInfo>)>,
+	/// The current `CmdExpanded`'s redirections.
+	expanded_redirs: Vec<RedirInfo>,
+	pending:         HashMap<Invocation, PendingInvocation>,
+	formats:         Vec<CommandFormat>,
 }
 
 /// Exact original byte region of one minimizer-planned segment. The
@@ -484,31 +506,36 @@ impl RunTrace {
 	pub fn new(script: impl Into<BString>) -> Self {
 		Self {
 			inner:   Mutex::new(Inner {
-				script:       script.into(),
-				seq:          0,
-				status:       None,
-				t_ns:         0,
-				origin:       None,
-				run:          None,
-				root_vpid:    None,
-				vpids:        HashMap::new(),
-				vpid_order:   VecDeque::new(),
-				runs:         HashSet::new(),
-				run_order:    VecDeque::new(),
-				units:        Vec::new(),
-				by_id:        HashMap::new(),
-				diags:        Vec::new(),
-				journal:      history::Journal::default(),
-				script_room:  (SCRIPT_NODES, SCRIPT_BYTES),
-				elided:       None,
-				elided_keys:  HashSet::new(),
-				segment:      None,
-				next_segment: 0,
-				viz_cache:    viz::printer::Cache::default(),
-				stage_of:     HashMap::new(),
-				redirected:   HashSet::new(),
-				pending:      HashMap::new(),
-				formats:      Vec::new(),
+				script:          script.into(),
+				seq:             0,
+				status:          None,
+				t_ns:            0,
+				origin:          None,
+				run:             None,
+				root_vpid:       None,
+				vpids:           HashMap::new(),
+				vpid_order:      VecDeque::new(),
+				runs:            HashSet::new(),
+				run_order:       VecDeque::new(),
+				units:           Vec::new(),
+				by_id:           HashMap::new(),
+				diags:           Vec::new(),
+				journal:         history::Journal::default(),
+				script_room:     (SCRIPT_NODES, SCRIPT_BYTES),
+				elided:          None,
+				elided_keys:     HashSet::new(),
+				segment:         None,
+				next_segment:    0,
+				viz_cache:       viz::printer::Cache::default(),
+				stage_of:        HashMap::new(),
+				redirected:      HashSet::new(),
+				parent:          HashMap::new(),
+				open_calls:      HashMap::new(),
+				calls_on:        HashMap::new(),
+				simple_redirs:   HashMap::new(),
+				expanded_redirs: Vec::new(),
+				pending:         HashMap::new(),
+				formats:         Vec::new(),
 			}),
 			version: AtomicU64::new(0),
 		}
@@ -657,6 +684,8 @@ impl EventSink for RunTrace {
 			return;
 		}
 		inner.descendants(ev);
+		inner.attach_redirs(ev);
+		inner.note_call(ev);
 		inner.fold(ev);
 		self.version.store(inner.seq, Ordering::Release);
 	}
@@ -707,30 +736,85 @@ impl Inner {
 		let callout = self.vpids.get(&ev.vpid) == Some(&true);
 		match ev.data {
 			EventData::Subshell { child, script_file } => {
-				self.descendant(child, callout || script_file);
+				self.descendant(ev.vpid, child, callout || script_file);
 			},
-			EventData::Background { pid: child, .. } => self.descendant(child, callout),
+			EventData::Background { pid: child, .. } => self.descendant(ev.vpid, child, callout),
 			EventData::Pipeline { stages } => {
 				for &child in stages {
-					self.descendant(child, callout);
+					self.descendant(ev.vpid, child, callout);
 				}
 			},
 			_ => {},
 		}
 	}
 
-	fn descendant(&mut self, child: Vpid, callout: bool) {
+	fn descendant(&mut self, parent: Vpid, child: Vpid, callout: bool) {
 		if let Entry::Vacant(entry) = self.vpids.entry(child) {
 			entry.insert(callout);
+			self.parent.insert(child, parent);
 			self.vpid_order.push_back(child);
 			if self.vpid_order.len() > history::HISTORY_EVENTS
 				&& let Some(old) = self.vpid_order.pop_front()
 			{
 				self.vpids.remove(&old);
 				self.by_id.remove(&old);
+				self.parent.remove(&old);
 				self.journal.truncated = true;
 			}
 		}
+	}
+
+	/// Track calls (function, `source`, `eval`) whose stdout or stderr is
+	/// redirected: what their bodies print lands in the other stream, or is
+	/// never shown, so it is not classified ([`Self::under_redirected_call`]).
+	fn note_call(&mut self, ev: &Event<'_>) {
+		let Some(tag) = ev.command_tag() else {
+			return;
+		};
+		match ev.data {
+			EventData::CmdExpanded { argv, resolved, .. } => {
+				let redirs = &self.expanded_redirs;
+				let call = resolved == ResolvedKind::Function
+					|| argv
+						.first()
+						.is_some_and(|a| matches!(a.as_slice(), b"source" | b"." | b"eval"));
+				if call
+					&& redirs.iter().any(rebinds_output)
+					&& self.open_calls.insert(tag, ev.vpid).is_none()
+				{
+					*self.calls_on.entry(ev.vpid).or_default() += 1;
+				}
+			},
+			EventData::CmdEnd { .. } => {
+				if let Some(vpid) = self.open_calls.remove(&tag)
+					&& let Some(open) = self.calls_on.get_mut(&vpid)
+				{
+					*open -= 1;
+					if *open == 0 {
+						self.calls_on.remove(&vpid);
+					}
+				}
+			},
+			_ => {},
+		}
+	}
+
+	/// `vpid` or a vproc it descends from is inside a redirected call.
+	fn under_redirected_call(&self, mut vpid: Vpid) -> bool {
+		if self.calls_on.is_empty() {
+			return false;
+		}
+		// Lineage is acyclic; the bound only guards a corrupted map.
+		for _ in 0..1024 {
+			if self.calls_on.contains_key(&vpid) {
+				return true;
+			}
+			match self.parent.get(&vpid) {
+				Some(&parent) => vpid = parent,
+				None => return false,
+			}
+		}
+		false
 	}
 
 	fn descendant_run(&mut self, run: RunId) {
@@ -887,14 +971,11 @@ impl Inner {
 		}
 	}
 
-	/// A compound's redirection of fd 1 or 2 (a simple command's own arrive
-	/// with its `CmdExpanded`); discarding stderr changes nothing shown.
+	/// A redirection, applied before its command's `CmdExpanded` (which
+	/// carries none): a simple command's are held for that event
+	/// ([`Self::attach_redirs`]); a compound's that rebinds fd 1 or 2 marks
+	/// its node.
 	fn note_redirect(&mut self, ev: &Event<'_>, redir: &RedirInfo) {
-		let discards_stderr =
-			redir.fd == 2 && redir.op == RedirKind::Out && redir.target == "/dev/null";
-		if !matches!(redir.fd, 1 | 2) || discards_stderr {
-			return;
-		}
 		let Some(node) = ev.node() else {
 			return;
 		};
@@ -910,13 +991,44 @@ impl Inner {
 				return;
 			};
 			match (n.k, n.p) {
-				(NodeKind::Simple, _) => return,
+				(NodeKind::Simple, _) => {
+					let held = self
+						.simple_redirs
+						.entry(ev.vpid)
+						.or_insert_with(|| ((u, id), Vec::new()));
+					if held.0 != (u, id) {
+						*held = ((u, id), Vec::new());
+					}
+					held.1.push(redir.clone());
+					return;
+				},
 				(NodeKind::Word, Some(p)) => id = p,
 				(NodeKind::Word, None) => return,
 				_ => break,
 			}
 		}
-		self.redirected.insert((u, id));
+		if rebinds_output(redir) {
+			self.redirected.insert((u, id));
+		}
+	}
+
+	/// Move the redirections held for this `CmdExpanded`'s command into
+	/// `expanded_redirs`; held ones of another node (its command never
+	/// expanded) are dropped.
+	fn attach_redirs(&mut self, ev: &Event<'_>) {
+		self.expanded_redirs.clear();
+		if !matches!(ev.data, EventData::CmdExpanded { .. }) {
+			return;
+		}
+		let Some((at, redirs)) = self.simple_redirs.remove(&ev.vpid) else {
+			return;
+		};
+		let here = ev
+			.node()
+			.and_then(|node| Some((self.unit_index(ev.vpid, node.unit)?, node.node.0)));
+		if here == Some(at) {
+			self.expanded_redirs = redirs;
+		}
 	}
 
 	/// Collect a pipeline stage's expansion; once its invocation's stages
@@ -924,14 +1036,30 @@ impl Inner {
 	fn note_format(&mut self, ev: &Event<'_>, (u, n): (u32, u32), tag: Option<CmdTag>) {
 		let (argv, redirs, tag) = match ev.data {
 			EventData::Pipeline { stages } => {
+				// A compound stage is never classified, so neither is its pipeline:
+				// registering it would leave the other stages pending until the run
+				// ends.
+				let simple = self.units.get(u as usize).is_some_and(|unit| {
+					unit.kids.get(n as usize).is_some_and(|kids| {
+						kids.iter().all(|&k| {
+							unit
+								.nodes
+								.get(k as usize)
+								.is_some_and(|node| node.k == NodeKind::Simple)
+						})
+					})
+				});
+				if !simple || self.pending.len() >= PENDING_INVOCATIONS {
+					return;
+				}
 				let invocation = Invocation::Pipeline(ev.seq);
 				for (i, &vpid) in stages.iter().enumerate() {
 					self.stage_of.insert(vpid, (invocation, i));
 				}
 				return;
 			},
-			EventData::CmdExpanded { argv, redirs, .. } => match tag {
-				Some(tag) => (argv, redirs, tag),
+			EventData::CmdExpanded { argv, .. } => match tag {
+				Some(tag) => (argv, std::mem::take(&mut self.expanded_redirs), tag),
 				None => return,
 			},
 			_ => return,
@@ -962,6 +1090,20 @@ impl Inner {
 				_ => return,
 			}
 		};
+		// Once the journal dropped events its formats are never read; past the
+		// journal's own size, later commands go unclassified (plain).
+		if self.journal.truncated {
+			self.formats.clear();
+			self.pending.clear();
+			return;
+		}
+		if self.formats.len() >= history::HISTORY_EVENTS {
+			return;
+		}
+		if self.under_redirected_call(ev.vpid) {
+			self.pending.remove(&key);
+			return;
+		}
 		let mut ancestor = Some(p);
 		while let Some(a) = ancestor {
 			if self.redirected.contains(&(u, a)) {
@@ -969,21 +1111,25 @@ impl Inner {
 			}
 			ancestor = unit.nodes.get(a as usize).and_then(|node| node.p);
 		}
+		if stages.len() > 1
+			&& !self.pending.contains_key(&key)
+			&& self.pending.len() >= PENDING_INVOCATIONS
+		{
+			return;
+		}
 		let pending = self
 			.pending
 			.entry(key)
 			.or_insert_with(|| PendingInvocation {
 				at:       (u, p),
 				stages:   vec![None; stages.len()],
-				tags:     Vec::new(),
 				poisoned: false,
 			});
 		if pending.at != (u, p) || pending.stages[i].is_some() {
 			pending.poisoned = true;
 			return;
 		}
-		pending.stages[i] = Some((argv.to_vec(), redirs.to_vec()));
-		pending.tags.push(tag);
+		pending.stages[i] = Some((argv.to_vec(), redirs, tag));
 		if pending.poisoned || pending.stages.iter().any(Option::is_none) {
 			return;
 		}
@@ -994,15 +1140,22 @@ impl Inner {
 			.stages
 			.iter()
 			.flatten()
-			.map(|(argv, redirs)| format::Stage { argv, redirs })
+			.map(|(argv, redirs, _)| format::Stage { argv, redirs })
 			.collect();
 		if let Some(fmt) = format::classify(&stages) {
-			self.formats.extend(
-				done
-					.tags
-					.into_iter()
-					.map(|command| CommandFormat { command, fmt: fmt.clone() }),
-			);
+			self
+				.formats
+				.extend(
+					done
+						.stages
+						.iter()
+						.flatten()
+						.map(|(argv, _, command)| CommandFormat {
+							command:     *command,
+							fmt:         fmt.clone(),
+							exit_one_ok: format::exit_one_ok(argv),
+						}),
+				);
 		}
 	}
 
@@ -1409,7 +1562,11 @@ impl Inner {
 			diags:             self.diags.clone(),
 			history:           self.journal.entries.iter().cloned().collect(),
 			history_truncated: self.journal.truncated,
-			formats:           self.formats.clone(),
+			formats:           if self.journal.truncated {
+				Vec::new()
+			} else {
+				self.formats.clone()
+			},
 		}
 	}
 }
@@ -1439,7 +1596,7 @@ impl Serialize for SnapshotJson<'_> {
 		if inner.journal.truncated {
 			out.serialize_field("historyTruncated", &true)?;
 		}
-		if !inner.formats.is_empty() {
+		if !inner.formats.is_empty() && !inner.journal.truncated {
 			out.serialize_field("formats", &inner.formats)?;
 		}
 		out.end()
@@ -1499,6 +1656,13 @@ struct NodeSlot<'a> {
 /// `a` cut to [`ARG_BYTES`].
 fn cut(a: &BString) -> BString {
 	BString::from(text::cut(a, ARG_BYTES))
+}
+
+/// `redir` sends stdout or stderr elsewhere (`2>/dev/null` changes nothing
+/// shown): what the command prints may be the other stream, or never shown.
+fn rebinds_output(redir: &RedirInfo) -> bool {
+	let discards_stderr = redir.fd == 2 && redir.op == RedirKind::Out && redir.target == "/dev/null";
+	matches!(redir.fd, 1 | 2) && !discards_stderr
 }
 
 /// Every node's state, children before parents: its own runs, else the

@@ -181,6 +181,40 @@ fn a_compound_redirecting_stdout_or_stderr_leaves_its_commands_unformatted() {
 }
 
 #[test]
+fn a_redirected_call_leaves_everything_it_runs_unformatted() {
+	let src = concat!(
+		"f() { cat a.ts; cat b.rs | head; }; f 2>&1; f\n",
+		"eval 'cat c.ts' >log; eval 'cat c.ts'\n",
+		"cat d.ts | while read l; do :; done; cat e.ts >log; diff -u x y\n",
+	);
+	let (snap, ..) = traced(src);
+	let mut formatted: Vec<(String, bool)> = snap
+		.history
+		.iter()
+		.filter_map(|event| {
+			let HistoryData::CmdExpanded { argv, .. } = &event.data else {
+				return None;
+			};
+			let f = snap
+				.formats
+				.iter()
+				.find(|f| Some(f.command) == event.command)?;
+			Some((bstr::join(" ", argv).to_str_lossy().into_owned(), f.exit_one_ok))
+		})
+		.collect();
+	formatted.sort();
+	// Only the unredirected call and eval, and the plain `diff`; never the
+	// pipeline whose stage is a loop, nor a command printing to a file.
+	assert_eq!(formatted, [
+		("cat a.ts".to_owned(), false),
+		("cat b.rs".to_owned(), false),
+		("cat c.ts".to_owned(), false),
+		("diff -u x y".to_owned(), true),
+		("head".to_owned(), false),
+	]);
+}
+
+#[test]
 fn assignment_keeps_its_value_and_the_substitution_its_argv() {
 	let (snap, ..) = traced("x=$(echo 5)");
 	let assign = node(&snap, 0, NodeKind::Simple, "x=$(echo 5)");

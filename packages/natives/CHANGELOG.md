@@ -8,6 +8,8 @@
 
 ### Added
 
+- Added `classifyShellOutput(command)`, which returns the highlighting class omp-shell's output-format model gives a literal pipeline it has not run, and whether that command's exit status 1 still means success ([#21299](https://github.com/can1357/oh-my-pi/pull/21299))
+- Shell run traces now report each command's output format in `formats` and mark stderr merged into stdout with `origin_fd` ([#21066](https://github.com/can1357/oh-my-pi/pull/21066) by [@JustasMasiulis](https://github.com/JustasMasiulis), [#21299](https://github.com/can1357/oh-my-pi/pull/21299))
 - Added `ShellFilesystem.onAccess`, which reports how a shell run escalates its access: `read` (files read or directories listed), `write` (entries created, changed or removed) and `execute` (a program launched). Each kind is reported at most once.
 - Added `HighlightStream.preview()`, which highlights an unfinished line without advancing the stream ([#21202](https://github.com/can1357/oh-my-pi/pull/21202) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
 

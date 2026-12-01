@@ -13,10 +13,11 @@ function fixture() {
 		history.push(event);
 		return event;
 	}
-	function expand(argv: string[], fmt?: string, extra?: Partial<ShellTraceHistoryEvent>) {
+	/** `exitOneOk`: the shell marked this writer's exit 1 as success (it does so for `diff`). */
+	function expand(argv: string[], fmt?: string, extra?: Partial<ShellTraceHistoryEvent>, exitOneOk?: true) {
 		const v = ++vpid;
 		const command = { run: 0, vpid: v, seq: trace.seq + 1 };
-		if (fmt) trace.formats!.push({ command, fmt });
+		if (fmt) trace.formats!.push({ command, fmt, ...(exitOneOk && { exitOneOk }) });
 		return append("CmdExpanded", { vpid: v, command, resolved: "native", assigns: [], redirs: [], argv, ...extra });
 	}
 	const output = (e: ShellTraceHistoryEvent) =>
@@ -53,7 +54,7 @@ test("a failed writer stays plain unless it is diff reporting differences", () =
 	const cat = f.expand(["cat", "a.ts", "missing.ts"], "file:ts");
 	const catOut = f.output(cat);
 	f.end(cat, 1);
-	const diff = f.expand(["diff", "-u", "old", "new"], "diff");
+	const diff = f.expand(["/usr/bin/diff", "-u", "old", "new"], "diff", undefined, true);
 	const diffOut = f.output(diff);
 	f.end(diff, 1);
 	const filter = f.expand(["cat"], "diff");

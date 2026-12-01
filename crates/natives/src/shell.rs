@@ -295,9 +295,10 @@ pub fn analyze_bash_approval(
 #[derive(Debug, Clone)]
 pub struct ShellOutputFormat {
 	/// The format, as a run trace names it (`file:ts`, `diff`, `paths`, ...).
-	pub fmt:    String,
-	/// The last stage's command name: the writer whose status is the run's.
-	pub writer: String,
+	pub fmt:         String,
+	/// The last stage, whose status is the run's, still printed its format
+	/// when it exits 1 (`diff` reporting differences).
+	pub exit_one_ok: bool,
 }
 
 /// Classifies what `command` prints from its text alone: one pipeline of
@@ -305,7 +306,8 @@ pub struct ShellOutputFormat {
 /// else or plain output. A traced run names each output's format itself.
 #[napi]
 pub fn classify_shell_output(command: String) -> Option<ShellOutputFormat> {
-	classify_source(&command).map(|f| ShellOutputFormat { fmt: f.fmt, writer: f.writer })
+	classify_source(&command)
+		.map(|f| ShellOutputFormat { fmt: f.fmt, exit_one_ok: f.exit_one_ok })
 }
 
 /// N-API opt-in handle for the minimizer.

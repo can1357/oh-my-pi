@@ -1228,9 +1228,10 @@ pub fn analyze_approval(command: &str, dialect: ApprovalDialect) -> BashApproval
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceFormat {
 	/// The format, as a trace names it (`file:ts`, `diff`, `paths`, ...).
-	pub fmt:    String,
-	/// The last stage's command name: the writer whose status is the run's.
-	pub writer: String,
+	pub fmt:         String,
+	/// The last stage, whose status is the run's, still printed its format
+	/// when it exits 1 ([`crate::bash::trace::format::exit_one_ok`]).
+	pub exit_one_ok: bool,
 }
 
 /// [`crate::bash::trace::format::classify`] on `command`'s text, without
@@ -1277,7 +1278,6 @@ pub fn classify_source(command: &str) -> Option<SourceFormat> {
 		return None;
 	}
 	let mut stages: Vec<(Vec<BString>, Vec<RedirInfo>)> = Vec::new();
-	let mut writer = String::new();
 	for cmd in pipeline.stages() {
 		let CommandKind::Simple(simple) = cmd.kind() else {
 			return None;
@@ -1322,14 +1322,16 @@ pub fn classify_source(command: &str) -> Option<SourceFormat> {
 			};
 			redirs.push(RedirInfo { fd, op, target });
 		}
-		writer.clone_from(&parsed.argv[0]);
 		stages.push((parsed.argv.into_iter().map(BString::from).collect(), redirs));
 	}
 	let view: Vec<format::Stage<'_>> = stages
 		.iter()
 		.map(|(argv, redirs)| format::Stage { argv, redirs })
 		.collect();
-	Some(SourceFormat { fmt: format::classify(&view)?, writer })
+	let exit_one_ok = stages
+		.last()
+		.is_some_and(|(argv, _)| format::exit_one_ok(argv));
+	Some(SourceFormat { fmt: format::classify(&view)?, exit_one_ok })
 }
 
 /// `cd <path>` that prints nothing when it succeeds: one literal operand that
@@ -1385,10 +1387,10 @@ mod tests {
 
 	#[test]
 	fn source_formats_need_a_literal_pipeline() {
-		let fmt = |c: &str| classify_source(c).map(|f| (f.fmt, f.writer));
-		assert_eq!(fmt("sed -n 1,20p 'src/a b.ts' | head"), Some(("file:ts".into(), "head".into())));
-		assert_eq!(fmt("diff -u old new"), Some(("diff".into(), "diff".into())));
-		assert_eq!(fmt("git log --oneline -5"), Some(("summary".into(), "git".into())));
+		let fmt = |c: &str| classify_source(c).map(|f| (f.fmt, f.exit_one_ok));
+		assert_eq!(fmt("sed -n 1,20p 'src/a b.ts' | head"), Some(("file:ts".into(), false)));
+		assert_eq!(fmt("/usr/bin/diff -u old new"), Some(("diff".into(), true)));
+		assert_eq!(fmt("git log --oneline -5"), Some(("summary".into(), false)));
 		assert_eq!(fmt("cat a.ts > out.txt"), None); // stdout goes to the file
 		assert_eq!(fmt("cat a.ts 2>&1"), None);
 		assert_eq!(fmt("cat \"$f\""), None); // only a run knows what it expands to

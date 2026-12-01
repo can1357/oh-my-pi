@@ -107,11 +107,16 @@ export interface ShellTraceNode {
 }
 
 /** The highlighter for what one command prints, decided by the shell from the expanded argv of every
- * stage in the pipeline invocation it ran in: `diff`, `json`, `markdown`, `file:<ext>`, `numbered` or
- * `numbered:<ext>`. */
+ * stage in the pipeline invocation it ran in. `fmt` is one of: `file:<ext>` (a file's rows), `rows:<ext>`
+ * (rows selected from a file), `numbered` / `numbered:<ext>` (`N:` / `path:N:` search rows), `diff`,
+ * `patch-rows` (a patch's rows after a filter), `json`, `markdown`, or a row shape: `paths`, `path-count`,
+ * `matches`, `ls-long`, `du`, `wc`, `git-status`, `git-branch`, `git-worktree`, `summary`. `<ext>` is the
+ * operands' file extension, not a grammar name. */
 export interface ShellTraceCommandFormat {
 	command: ShellTraceCommandTag;
 	fmt: string;
+	/** Exit status 1 does not mean failure: the command still printed `fmt` (`diff` reporting differences). */
+	exitOneOk?: boolean;
 }
 
 /** One compiled unit (a top-level command, or an eval/function body). */
@@ -488,7 +493,10 @@ export function isShellTrace(value: unknown): value is ShellTrace {
 			"formats",
 			items =>
 				Array.isArray(items) &&
-				items.every((item: unknown) => record(item) && commandTag(item.command) && string(item.fmt)),
+				items.every(
+					(item: unknown) =>
+						record(item) && commandTag(item.command) && string(item.fmt) && optional(item, "exitOneOk", boolean),
+				),
 		)
 	);
 }

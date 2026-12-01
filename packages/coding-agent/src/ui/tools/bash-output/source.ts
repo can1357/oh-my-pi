@@ -10,6 +10,6 @@ export function bashOutputFormat(command: string | undefined, differencesOnly = 
 	if (!command) return undefined;
 	const verdict = classifyShellOutput(command);
 	if (!verdict) return undefined;
-	if (differencesOnly && (verdict.writer !== "diff" || verdict.fmt !== "diff")) return undefined;
+	if (differencesOnly && !verdict.exitOneOk) return undefined;
 	return shellOutputFormat(verdict.fmt);
 }

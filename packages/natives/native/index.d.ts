@@ -4780,8 +4780,11 @@ export interface ShellOptions {
 export interface ShellOutputFormat {
   /** The format, as a run trace names it (`file:ts`, `diff`, `paths`, ...). */
   fmt: string
-  /** The last stage's command name: the writer whose status is the run's. */
-  writer: string
+  /**
+   * The last stage, whose status is the run's, still printed its format
+   * when it exits 1 (`diff` reporting differences).
+   */
+  exitOneOk: boolean
 }
 
 /**
