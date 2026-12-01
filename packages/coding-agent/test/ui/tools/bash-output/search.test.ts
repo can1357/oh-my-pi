@@ -45,6 +45,14 @@ test("a number-only prefix takes the read file's grammar, leaves tabs intact and
 	expect(spans.map(span => span.t).join("")).toBe(`… 1 earlier line\n009:${body}\n`);
 });
 
+test("cat -n rows keep their padded number and tab plain and highlight the file as one block", () => {
+	const source = ["/* a", "   b */", "const x = 1;"];
+	const lines = source.map((row, k) => `${String(k + 1).padStart(6)}\t${row}`);
+	const { rows } = output("numbered:ts", lines.join("\n"));
+	const block = highlightSpans(source.join("\n"), "typescript");
+	expect(rows).toEqual(lines.map((line, k) => [{ t: line.slice(0, 7) }, ...block[k]!]));
+});
+
 test("selected rows don't share an open comment", () => {
 	const matches = ["foo(); /* start", "const y = 2; /* note */"];
 	expect(output("rows:ts", matches.join("\n")).rows).toEqual(

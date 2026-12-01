@@ -2,7 +2,7 @@ import { highlightSpans } from "@oh-my-pi/pi-tui/text/highlight";
 import type { TspText } from "@oh-my-pi/pi-wire";
 import { fileLanguage } from "./file";
 
-/** Search rows prefixed `N:` / `path:N:` (context rows `N-` / `path-N-`). */
+/** Search rows prefixed `N:` / `path:N:` (context rows `N-` / `path-N-`), or `cat -n` rows (`     N<TAB>`). */
 export interface NumberedSearchOutput {
 	readonly kind: "numbered";
 	/** Grammar for a number-only row: the one file its command read. */
@@ -10,6 +10,8 @@ export interface NumberedSearchOutput {
 }
 
 const LINE_NUMBER_PREFIX = /^0*([1-9]\d*):/;
+/** `cat -n` pads the number to six columns and ends it with a tab. */
+const CAT_NUMBER_PREFIX = /^ *([1-9]\d*)\t/;
 const PATH_LINE_PREFIX = /^((?:[A-Za-z]:(?!\d+:))?[^:]+):0*([1-9]\d*):/;
 /** `file.ts-2-other.py:7:...` may be a context row whose source looks like a match. */
 const CONTEXT_NAME = /(?:^|-)\d+-/;
@@ -23,7 +25,7 @@ interface SearchMatch {
 
 /** Match only a leading, one-based line number. Later colons (including numbers) belong to the source. */
 function searchMatch(line: string): SearchMatch | undefined {
-	const number = LINE_NUMBER_PREFIX.exec(line);
+	const number = LINE_NUMBER_PREFIX.exec(line) ?? CAT_NUMBER_PREFIX.exec(line);
 	if (number) return { start: number[0].length, path: undefined, number: Number(number[1]) };
 	const match = PATH_LINE_PREFIX.exec(line);
 	if (!match || CONTEXT_NAME.test(match[1]!)) return undefined;

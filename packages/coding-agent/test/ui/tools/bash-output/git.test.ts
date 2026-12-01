@@ -11,6 +11,52 @@ function styled(fmt: string, lines: string[], visible?: number) {
 	return styledBashOutput(lines.join("\n"), source, visible).rows;
 }
 
+test("a normal-format diff colors the rows its hunk headers count and marks a one-for-one change", () => {
+	const lines = [
+		"2c2",
+		"< const a = 1;",
+		"---",
+		"> const a = 2;",
+		"5,6d4",
+		"< gone",
+		"< also gone",
+		"9a8",
+		"> new",
+		"< not counted",
+	];
+	const rows = styled("diff", lines);
+	expect(rows[1]).toContainEqual({ t: "1", s: "toolDiffRemoved inverse" });
+	expect(rows[3]).toContainEqual({ t: "2", s: "toolDiffAdded inverse" });
+	expect(rows.slice(5, 7)).toEqual([
+		[{ t: "< gone", s: "toolDiffRemoved" }],
+		[{ t: "< also gone", s: "toolDiffRemoved" }],
+	]);
+	expect(rows[8]).toEqual([{ t: "> new", s: "toolDiffAdded" }]);
+	// Past the counted rows, headers and stray rows stay plain.
+	expect([rows[0], rows[2], rows[4], rows[9]]).toEqual([lines[0], lines[2], lines[4], lines[9]]);
+});
+
+test("a formatter check's blocks take the grammar of the file each names", () => {
+	const lines = [
+		"Diff in \\\\?\\F:\\repo\\src\\a.rs:66:",
+		" fn keep() {}",
+		"-let x=1;",
+		"+let x = 1;",
+		"Diff in /repo/b.rs at line 3:",
+		"-a",
+		"+b",
+		"",
+		"error: done",
+	];
+	const rows = styled("diff", lines);
+	expect(rows[1]).toEqual([{ t: " " }, ...highlightSpans("fn keep() {}", "rust")[0]!]);
+	const text = (row: TspText) => (typeof row === "string" ? row : row.map(span => span.t).join(""));
+	expect(rows[2]![0]).toMatchObject({ s: "toolDiffRemoved" });
+	expect(rows[6]![0]).toMatchObject({ s: "toolDiffAdded" });
+	expect([text(rows[2]!), text(rows[6]!)]).toEqual([lines[2], lines[6]]);
+	expect([rows[0], rows[4], rows[8]]).toEqual([lines[0], lines[4], lines[8]]);
+});
+
 test("a date and subject after a commit hash stay plain, even when they resemble a stat", () => {
 	const tail = " 2026-04-23 subject | 1 +";
 	const lines = [`abcd123${tail}`, `    abcd123${tail}`, `abcd123z${tail}`];

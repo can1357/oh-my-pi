@@ -109,6 +109,8 @@ const LANG: &[(&str, &str)] = &[
 	("psm1", "powershell"),
 	("mdx", "markdown"),
 	("ini", "ini"),
+	("cfg", "conf"),
+	("conf", "conf"),
 	("ex", "elixir"),
 	("exs", "elixir"),
 	("hs", "haskell"),
@@ -206,11 +208,75 @@ static SED_PRINTS_VALUES: LazyLock<Regex> =
 /// `REV:path`; not `:(magic)` pathspecs, `C:/` drive paths, URLs or prose.
 static REV_PATH: LazyLock<Regex> =
 	LazyLock::new(|| Regex::new(r"^[^:\s/\\]{2,}[^:\s]*:[^!(:/\\\s][^:\s]*$").unwrap());
-/// awk programs that select whole rows: `NR` comparisons, `/re/`, and the
-/// `/re/{p=..} p` idiom.
-static AWK_ROWS: LazyLock<Regex> = LazyLock::new(|| {
-	Regex::new(r"^(?:[\sNR<>=!&|\d()]+|/[^/]*/(?:\s*\{\s*p\s*=[^}]*\})?\s*p?)$").unwrap()
-});
+/// An awk program prints only whole input rows, unchanged: every `print` is
+/// bare (or `print $0`), and nothing formats, edits a row or field, or reads
+/// more input. Pattern-only rules (`NR>=5`, `/re/,/re/`, `p&&NF`) print
+/// their rows.
+fn awk_prints_rows(program: &str) -> bool {
+	let p = program.trim();
+	if p.is_empty() {
+		return false;
+	}
+	let bytes = p.as_bytes();
+	let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+	let mut i = 0;
+	while i < bytes.len() {
+		if !word(bytes[i]) {
+			i += 1;
+			continue;
+		}
+		let start = i;
+		while i < bytes.len() && word(bytes[i]) {
+			i += 1;
+		}
+		let ident = &p[start..i];
+		if matches!(
+			ident,
+			"printf" | "sprintf" | "sub" | "gsub" | "getline" | "system" | "OFS" | "ORS"
+		) {
+			return false;
+		}
+		let rest = p[i..].trim_start_matches([' ', '\t']);
+		if start > 0 && bytes[start - 1] == b'$' {
+			// `$1 = x` edits the row; `$1 == x` only tests it.
+			if rest.starts_with('=') && !rest.starts_with("==") {
+				return false;
+			}
+		} else if ident == "print" {
+			let bare = rest.is_empty() || rest.starts_with([';', '}', '\n']);
+			let whole = rest.strip_prefix("$0").is_some_and(|after| {
+				after.is_empty() || after.starts_with([' ', '\t', ';', '}', '\n'])
+			});
+			if !bare && !whole {
+				return false;
+			}
+		}
+	}
+	true
+}
+
+/// An `Accept` header value (`-H 'Accept: application/vnd.github.diff'`): a
+/// patch or raw file content.
+fn accept_kind(value: &str) -> Option<&'static str> {
+	let v = value.trim_start();
+	let rest = v
+		.get(..6)
+		.filter(|h| h.eq_ignore_ascii_case("accept"))
+		.map(|_| &v[6..])?;
+	let media = rest.trim_start().strip_prefix(':')?.trim_start();
+	let media = media
+		.split_whitespace()
+		.next()
+		.unwrap_or("")
+		.to_ascii_lowercase();
+	if media.contains("diff") || media.contains("patch") {
+		Some("accept-diff")
+	} else if media.contains("raw") {
+		Some("accept-raw")
+	} else {
+		None
+	}
+}
 /// A pretty-format whose rows start with the commit hash (`%h %s`, `oneline`,
 /// `medium`, ...).
 static HASH_FORMAT: LazyLock<Regex> = LazyLock::new(|| {
@@ -339,19 +405,37 @@ fn command_name(word: &str) -> String {
 }
 
 /// Whether the command running `argv` still printed its format when it exits
-/// 1: `diff` exits 1 when its inputs differ.
+/// 1: `diff` exits 1 when its inputs differ, `rustfmt --check` and
+/// `cargo fmt --check` when they print a diff.
 pub fn exit_one_ok(argv: &[BString]) -> bool {
-	argv
-		.first()
-		.is_some_and(|first| command_name(&first.to_str_lossy()) == "diff")
+	let Some(first) = argv.first() else {
+		return false;
+	};
+	let has = |word: &str| argv[1..].iter().any(|a| a == word);
+	match command_name(&first.to_str_lossy()).as_str() {
+		"diff" => true,
+		"rustfmt" => has("--check"),
+		"cargo" => has("fmt") && has("--check"),
+		_ => false,
+	}
 }
 
 /// The extension of a file operand: not a glob (expanded argv keeps one only
 /// when quoted: a pattern), an `@file` data argument, or a network URL's host.
 fn operand_extension(word: &str) -> Option<String> {
-	if word.contains(['*', '?', '[', ']']) || word.starts_with('@') {
+	// `?` starts a query (`contents/x.ts?ref=dev`) when a `name=` follows it.
+	let query = word.find('?').is_some_and(|q| {
+		let rest = &word[q + 1..];
+		let name = rest
+			.bytes()
+			.take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+			.count();
+		name > 0 && rest.as_bytes().get(name) == Some(&b'=')
+	});
+	if word.contains(['*', '[', ']']) || (word.contains('?') && !query) || word.starts_with('@') {
 		return None;
 	}
+	let network = URL.is_match(word);
 	let word = match URL.find(word) {
 		Some(url) => {
 			let path = &word[url.end()..];
@@ -362,9 +446,19 @@ fn operand_extension(word: &str) -> Option<String> {
 		},
 		None => word,
 	};
-	(word.contains('/') || word.contains('.'))
+	let ext = (word.contains('/') || word.contains('.'))
 		.then(|| extension(word))
-		.flatten()
+		.flatten();
+	if ext.is_some() || network {
+		return ext;
+	}
+	// An internal URL naming a patch by a path segment
+	// (`pr://owner/repo/12/diff/3`).
+	let (_, path) = word.split_once("://")?;
+	path
+		.split('/')
+		.any(|segment| matches!(segment, "diff" | "patch"))
+		.then(|| "diff".to_owned())
 }
 
 /// One argument after the command name.
@@ -398,6 +492,10 @@ fn parse_args<'a>(args: &'a [Cow<'a, str>]) -> Vec<Arg<'a>> {
 			}
 		} else if a.chars().count() == 2 {
 			out.push(Arg::Flag(a, None));
+		} else if a[1..].bytes().all(|b| b.is_ascii_digit()) {
+			// `head -40`: a count, not a cluster of digit switches.
+			short = false;
+			out.push(Arg::Flag("-NUM", Some(&a[1..])));
 		} else if ATTACHED.is_match(a) || !CLUSTER.is_match(a) {
 			let at = a.char_indices().nth(2).map_or(a.len(), |(i, _)| i);
 			let value = &a[at..];
@@ -454,6 +552,12 @@ fn one_group(s: &str) -> bool {
 	depth == 0
 }
 
+/// A jq filter rather than a file (`.body`, `[.a]`, `.a | .b`); `./x.json`
+/// and `.github/x.yml` are paths.
+fn jq_filter_like(a: &str) -> bool {
+	a.starts_with(['[', '{']) || a.contains('|') || (a.starts_with('.') && !a.contains(['/', '\\']))
+}
+
 /// What a jq filter emits: objects/arrays, one scalar, several kinds, or
 /// unknown (a path).
 fn jq_shape(expr: &str) -> Option<&'static str> {
@@ -461,8 +565,14 @@ fn jq_shape(expr: &str) -> Option<&'static str> {
 	if e.is_empty() {
 		return None;
 	}
-	if top_level(e, &[',']).len() > 1 {
-		return Some("multi");
+	let parts = top_level(e, &[',']);
+	if parts.len() > 1 {
+		// `[..], {..}`: several values, each still JSON.
+		return if parts.iter().all(|part| jq_shape(part) == Some("object")) {
+			Some("object")
+		} else {
+			Some("multi")
+		};
 	}
 	let last = top_level(e, &['|']).last().copied().unwrap_or("").trim();
 	if e == "." || (last.starts_with(['{', '[']) && last.ends_with(['}', ']']) && one_group(last)) {
@@ -559,7 +669,20 @@ fn tokens(stages: &[Stage<'_>]) -> (Scorer, Option<String>) {
 					.position(|p| matches!(p, Arg::Operand(_, false)))
 			})
 			.flatten();
+		// awk's program: its first operand, unless `-f` reads it from a file.
+		let awk_program = (cmd == "awk"
+			&& !parsed
+				.iter()
+				.any(|p| matches!(p, Arg::Flag("-f", _) | Arg::Flag("--file", _))))
+		.then(|| {
+			parsed.iter().enumerate().position(|(k, p)| {
+				matches!(p, Arg::Operand(_, false))
+					&& !(k > 0 && matches!(parsed[k - 1], Arg::Flag("-v" | "-F", None)))
+			})
+		})
+		.flatten();
 		let mut prev_flag: Option<&str> = None;
+		let mut prev_header = false;
 		for (i, arg) in parsed.iter().enumerate() {
 			if let Arg::Operand(a, _) = arg
 				&& let Some(flag) = prev_flag
@@ -567,6 +690,14 @@ fn tokens(stages: &[Stage<'_>]) -> (Scorer, Option<String>) {
 			{
 				toks.add_fmt(format_args!("{role}flag={cmd}:{flag}=from-start")); // `-c 1-90`
 			}
+			let header_value = prev_header && matches!(arg, Arg::Operand(..));
+			if let Arg::Operand(a, _) = arg
+				&& header_value
+				&& let Some(kind) = accept_kind(a)
+			{
+				toks.add_fmt(format_args!("{role}flag={cmd}:-H={kind}"));
+			}
+			prev_header = matches!(*arg, Arg::Flag("-H" | "--header", None));
 			prev_flag = match *arg {
 				Arg::Flag(name, None) if name.chars().count() == 2 => Some(name),
 				_ => None,
@@ -581,6 +712,14 @@ fn tokens(stages: &[Stage<'_>]) -> (Scorer, Option<String>) {
 				},
 				Arg::Flag(name, value) => {
 					toks.add_fmt(format_args!("{role}flag={cmd}:{name}"));
+					if value == Some("") {
+						toks.add_fmt(format_args!("{role}flag={cmd}:{name}=empty")); // `--format=`
+					}
+					if matches!(name, "-H" | "--header")
+						&& let Some(kind) = value.and_then(accept_kind)
+					{
+						toks.add_fmt(format_args!("{role}flag={cmd}:-H={kind}"));
+					}
 					if value.is_some_and(|v| FROM_START.is_match(v)) {
 						toks.add_fmt(format_args!("{role}flag={cmd}:{name}=from-start"));
 					}
@@ -603,7 +742,7 @@ fn tokens(stages: &[Stage<'_>]) -> (Scorer, Option<String>) {
 					toks.add_fmt(format_args!("{role}arg={cmd}:jq-{shape}"));
 				}
 			}
-			if cmd == "awk" && AWK_ROWS.is_match(a.trim()) {
+			if Some(i) == awk_program && awk_prints_rows(a) {
 				toks.add_fmt(format_args!("{role}arg=awk:rows"));
 			}
 			if cmd == "sed" && SED_PRINTS_VALUES.is_match(a) {
@@ -615,6 +754,8 @@ fn tokens(stages: &[Stage<'_>]) -> (Scorer, Option<String>) {
 			if idx == 0
 				&& Some(i) != pattern
 				&& !flag_value
+				&& !header_value
+				&& !((cmd == "jq" || cmd == "gh") && jq_filter_like(a))
 				&& let Some(ext) = operand_extension(a)
 			{
 				toks.add_fmt(format_args!("ext={ext}"));
@@ -755,7 +896,6 @@ mod tests {
 		// A clipping filter keeps rows only when it keeps each row's start.
 		assert_eq!(run(&[&["cat", "a.ts"], &["cut", "-c1-90"]], &[]).as_deref(), Some("file:ts"));
 		assert_eq!(run(&[&["cat", "a.ts"], &["cut", "-c300-"]], &[]), None);
-		assert_eq!(run(&[&["cat", "-n", "a.ts"]], &[]), None);
 	}
 
 	#[test]
@@ -802,6 +942,10 @@ mod tests {
 		assert!(WEIGHTS.index.contains_key("cmdflag=rg:-l"));
 		assert!(exit_one_ok(&[BString::from("/usr/bin/diff"), BString::from("-u")]));
 		assert!(!exit_one_ok(&[BString::from("git"), BString::from("diff")]));
+		let argv = |words: &[&str]| words.iter().map(|w| BString::from(*w)).collect::<Vec<_>>();
+		assert!(exit_one_ok(&argv(&["cargo", "fmt", "-p", "x", "--", "--check"])));
+		assert!(!exit_one_ok(&argv(&["cargo", "fmt"])));
+		assert!(exit_one_ok(&argv(&["rustfmt", "--check", "a.rs"])));
 	}
 
 	#[test]
@@ -834,6 +978,40 @@ mod tests {
 			(&[&["git", "log", "--format=%h %s", "-3"]], Some("summary")),
 			(&[&["git", "log", "-1", "--format=%B"]], None),
 			(&[&["git", "show", "--stat", "--format=%B", "HEAD"]], Some("summary")),
+			// awk printing whole rows, unchanged; not one that formats them.
+			(&[&["awk", "/^## /{p=1;next} /^#/{p=0} p&&NF", "CHANGELOG.md"]], Some("file:md")),
+			(&[&["awk", "{print $2}", "a.ts"]], None),
+			(&[&["awk", "/^#/{print \"== \" FILENAME}", "a.md"]], None),
+			(&[&["gh", "pr", "diff", "1"], &["awk", "/^\\+/{print}"]], Some("patch-rows")),
+			(&[&["cat", "pr://o/r/12/diff/3"]], Some("diff")),
+			(
+				&[&["gh", "api", "repos/o/r/commits/abc", "-H", "Accept: application/vnd.github.diff"]],
+				Some("diff"),
+			),
+			(
+				&[&[
+					"gh",
+					"api",
+					"repos/o/r/contents/x.ts?ref=dev",
+					"-H",
+					"Accept: application/vnd.github.raw",
+				]],
+				Some("file:ts"),
+			),
+			(
+				&[&["git", "show", "abc", "--format=", "--", "x.md"], &["grep", "^[-+]"]],
+				Some("patch-rows"),
+			),
+			(&[&["tar", "-xOzf", "a.tgz", "package/package.json"]], Some("file:json")),
+			(&[&["cat", "-n", "a.ts"]], Some("numbered:ts")),
+			(&[&["git", "show", "HEAD:a.ts"], &["cat", "-n"]], Some("numbered:ts")),
+			(&[&["diff", "a.ts", "b.ts"]], Some("diff")),
+			(&[&["diff", "-y", "a.ts", "b.ts"]], None),
+			(&[&["cargo", "fmt", "--", "--check"]], Some("diff")),
+			(&[&["head", "-40", "a.ts"]], Some("file:ts")),
+			(&[&["jq", "-r", ".body", "pr.json"], &["head", "-60"]], Some("markdown")),
+			(&[&["jq", "-c", "[.a[]], [.b[]]", "x.json"]], Some("json")),
+			(&[&["awk", "/^diff --git/{p=1} p", "x.diff"], &["grep", "-v", "^ "]], Some("rows:diff")),
 			// A `word: text` operand is prose, not REV:path; nor do these print
 			// blobs.
 			(&[&["git", "commit", "-m", "docs: update README.md"]], None),
