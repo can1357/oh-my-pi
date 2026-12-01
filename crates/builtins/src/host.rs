@@ -2031,6 +2031,12 @@ pub(crate) struct Stdin {
 	/// outer command's, not this command's (a `timeout` operand), so its reads
 	/// are raced against this command's token directly.
 	cancel: CommandCancel,
+	/// Whether a stalled read of a blocking FIFO still tries the read in
+	/// [`read_fifo_that_never_polls`]. Cleared once the probe has met a
+	/// writer: only a FIFO that never had a writer needs it, and none that has
+	/// had one is ever again.
+	#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "only the Linux FIFO probe reads it"))]
+	probe_fifo: bool,
 }
 
 /// Whether fd 0 needs the Windows pipe readiness probe; `false` off Windows
@@ -2061,10 +2067,16 @@ impl Stdin {
 	/// Duplicates fd 0 for a helper thread (`ifne` pumping its input into the
 	/// command); the duplicate observes the same cancellation.
 	pub fn try_clone(&self) -> io::Result<Self> {
-		let file = self.file.try_clone()?;
+		Ok(self.reader_for(self.file.try_clone()?))
+	}
+
+	/// Reads an input the utility opened as fd 0 is read, with the same
+	/// cancellation. A shell descriptor such as `<(…)` may not see the
+	/// command's cancellation on its own.
+	pub fn reader_for(&self, file: OpenFile) -> Self {
 		let fd = pollable_fd(&file);
 		let pipe = is_pipe_file(&file);
-		Ok(Self { file, fd, pipe, cancel: self.cancel.clone() })
+		Self { file, fd, pipe, cancel: self.cancel.clone(), probe_fifo: true }
 	}
 
 	/// Whether the command was cancelled, for utilities that read fd 0's
@@ -2094,27 +2106,135 @@ fn pollable_fd(file: &OpenFile) -> Option<i32> {
 	}
 }
 
+/// What [`read_fifo_that_never_polls`] found.
+#[cfg(target_os = "linux")]
+enum FifoProbe {
+	/// What the read returned: data, EOF, or a failure other than "would block".
+	Read(io::Result<usize>),
+	/// The read would block: the FIFO has a writer that has sent nothing.
+	Writer,
+	/// No read was made, or it was interrupted.
+	Unavailable,
+}
+
+/// One read of the FIFO `fd` that cannot block, for the case where nothing is
+/// pending.
+///
+/// On Linux a FIFO that never had a writer (opened `O_NONBLOCK` and then
+/// switched to blocking mode) never polls readable, yet a read of it returns
+/// EOF at once, so waiting for readiness would last until the cancel. The read
+/// goes through a second description of the same FIFO, opened `O_NONBLOCK`,
+/// so it never changes the flags of the shared one. With a writer open and no
+/// data it fails with `EAGAIN` and takes nothing; with data or EOF it returns
+/// them, as the blocking read would. The caller must not pass a write-only
+/// descriptor: the second description is a reader and would take bytes meant
+/// for the FIFO's real reader.
+#[cfg(target_os = "linux")]
+fn read_fifo_that_never_polls(fd: std::os::fd::BorrowedFd<'_>, buf: &mut [u8]) -> FifoProbe {
+	use std::{
+		io::Read as _,
+		os::{fd::AsRawFd as _, unix::fs::OpenOptionsExt as _},
+	};
+
+	let is_fifo = nix::sys::stat::fstat(fd).is_ok_and(|stat| stat.st_mode & libc::S_IFMT == libc::S_IFIFO);
+	if !is_fifo {
+		return FifoProbe::Unavailable;
+	}
+	let Ok(mut second) = std::fs::OpenOptions::new()
+		.read(true)
+		.custom_flags(libc::O_NONBLOCK)
+		.open(format!("/proc/self/fd/{}", fd.as_raw_fd()))
+	else {
+		return FifoProbe::Unavailable;
+	};
+	match second.read(buf) {
+		Err(error) if error.kind() == io::ErrorKind::WouldBlock => FifoProbe::Writer,
+		Err(error) if error.kind() == io::ErrorKind::Interrupted => FifoProbe::Unavailable,
+		read => FifoProbe::Read(read),
+	}
+}
+
+#[cfg(unix)]
+impl Stdin {
+	/// The part of a read of `fd` that needs the descriptor's flags, for a
+	/// read that finds nothing pending. `Some` is what the probe read, `None`
+	/// that the read goes on; an error is the cancel.
+	fn wait_for_input(&mut self, fd: std::os::fd::BorrowedFd<'_>, buf: &mut [u8]) -> io::Result<Option<usize>> {
+		use nix::fcntl::{FcntlArg, fcntl};
+
+		// Another owner of the descriptor may have changed the flags since
+		// this reader was installed.
+		let flags = fcntl(fd, FcntlArg::F_GETFL).ok();
+		// A read of a write-only descriptor fails at once: there is nothing
+		// to wait for, and nothing to read through a reader of our own. A
+		// nonblocking one says by its own result whether it would block, and
+		// a FIFO that never had a writer says end of input where `poll`
+		// reports nothing.
+		let reads_alone = flags.is_some_and(|flags| {
+			flags & libc::O_NONBLOCK != 0 || flags & libc::O_ACCMODE == libc::O_WRONLY
+		});
+		if reads_alone {
+			return Ok(None);
+		}
+		// A blocking FIFO that never had a writer is in this state although a
+		// read returns EOF at once.
+		#[cfg(target_os = "linux")]
+		if self.probe_fifo {
+			match read_fifo_that_never_polls(fd, buf) {
+				FifoProbe::Read(read) => return read.map(Some),
+				FifoProbe::Writer => self.probe_fifo = false,
+				FifoProbe::Unavailable => {},
+			}
+		}
+		#[cfg(not(target_os = "linux"))]
+		let _ = buf;
+		omp_vfs::wait_readable(fd, || self.cancel.fired())?;
+		Ok(None)
+	}
+}
+
 impl Read for Stdin {
 	fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-		if self.cancel.fired() {
-			return Err(omp_vfs::cancelled());
-		}
-		#[cfg(unix)]
-		if let Some(fd) = self.fd {
-			// SAFETY: `fd` is owned by the live `OpenFile` held in this struct.
-			let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
-			omp_vfs::wait_readable(fd, || self.cancel.fired())?;
-		}
-		#[cfg(windows)]
-		if self.pipe
-			&& !buf.is_empty()
-			&& let OpenFile::File(file) = &self.file
-		{
-			omp_vfs::wait_pipe_readable(file, || self.cancel.fired())?;
-		}
-		match (&self.file, &self.cancel.token) {
-			(OpenFile::Vfs(file), Some(token)) => file.read_until_cancelled(buf, token),
-			_ => self.file.read(buf),
+		loop {
+			if self.cancel.fired() {
+				return Err(omp_vfs::cancelled());
+			}
+			#[cfg(unix)]
+			if let Some(fd) = self.fd {
+				// SAFETY: `fd` is owned by the live `OpenFile` held in this struct.
+				let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+				// Input that is ready needs nothing else; only a read that
+				// finds nothing pending looks at the flags.
+				if !matches!(omp_vfs::readable_within(fd, std::time::Duration::ZERO), Ok(true))
+					&& let Some(read) = self.wait_for_input(fd, buf)?
+				{
+					return Ok(read);
+				}
+			}
+			#[cfg(windows)]
+			if self.pipe
+				&& !buf.is_empty()
+				&& let OpenFile::File(file) = &self.file
+			{
+				omp_vfs::wait_pipe_readable(file, || self.cancel.fired())?;
+			}
+			let read = match (&self.file, &self.cancel.token) {
+				(OpenFile::Vfs(file), Some(token)) => file.read_until_cancelled(buf, token),
+				_ => self.file.read(buf),
+			};
+			// A nonblocking descriptor with nothing pending fails with
+			// `WouldBlock`: wait for it as for a blocking one, until the
+			// cancel, then read again.
+			#[cfg(unix)]
+			if let (Err(error), Some(fd)) = (&read, self.fd)
+				&& error.kind() == io::ErrorKind::WouldBlock
+			{
+				// SAFETY: as above.
+				let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+				omp_vfs::wait_readable(fd, || self.cancel.fired())?;
+				continue;
+			}
+			return read;
 		}
 	}
 }
@@ -2816,10 +2936,11 @@ fn build_host(invocation: Opened, spec: Spec) -> Result<Host, i32> {
 
 	Ok(Host {
 		stdin: Stdin {
-			pipe:   is_pipe_file(&stdin),
-			file:   stdin,
-			fd:     stdin_fd,
-			cancel: command_cancel,
+			pipe:       is_pipe_file(&stdin),
+			file:       stdin,
+			fd:         stdin_fd,
+			cancel:     command_cancel,
+			probe_fifo: true,
 		},
 		stdout,
 		stderr,
@@ -3307,10 +3428,11 @@ mod testing {
 			};
 			let host = Self {
 				stdin:                 Stdin {
-					pipe:   false,
-					file:   OpenFile::stream(stdin),
-					fd:     None,
-					cancel: command_cancel.clone(),
+					pipe:       false,
+					file:       OpenFile::stream(stdin),
+					fd:         None,
+					cancel:     command_cancel.clone(),
+					probe_fifo: true,
 				},
 				stdout:                SigpipeGuard::wrap(
 					stdout,
@@ -4156,6 +4278,57 @@ mod testing {
 			drop(host);
 
 			assert_eq!(collector.join().unwrap(), payload);
+		}
+
+		/// Sets `O_NONBLOCK` on the read end of a pipe and wraps it as fd 0.
+		fn nonblocking_stdin(reader: std::io::PipeReader) -> OpenFile {
+			use nix::fcntl::{FcntlArg, OFlag, fcntl};
+
+			fcntl(&reader, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).unwrap();
+			OpenFile::from(reader)
+		}
+
+		/// Contract: a nonblocking pipe that is empty while its writer is open
+		/// is waited for, as a blocking one is. The first read must not fail
+		/// with `WouldBlock`; it returns what the writer sends later.
+		#[test]
+		fn a_nonblocking_pipe_with_a_later_writer_is_waited_for() {
+			let (mut host, _capture) = Host::for_test("reader", "", "/");
+			let (reader, mut writer) = std::io::pipe().unwrap();
+			host.set_test_stdin(nonblocking_stdin(reader));
+			let producer = std::thread::spawn(move || {
+				std::thread::sleep(std::time::Duration::from_millis(300));
+				writer.write_all(b"later").unwrap();
+			});
+
+			let mut bytes = Vec::new();
+			let read = host.stdin.read_to_end(&mut bytes).map_err(|error| error.kind());
+			producer.join().unwrap();
+			assert_eq!(read, Ok(5), "the read failed instead of waiting for the writer");
+			assert_eq!(bytes, b"later");
+		}
+
+		/// Contract: the wait for a nonblocking pipe watches for a cancel. With
+		/// the writer open and silent, the read ends with the cancel error once
+		/// the flag is raised, and not with `WouldBlock` at once.
+		#[test]
+		fn a_cancel_ends_the_wait_for_a_nonblocking_pipe_with_a_silent_writer() {
+			let (mut host, _capture) = Host::for_test("reader", "", "/");
+			let (reader, writer) = std::io::pipe().unwrap();
+			host.set_test_stdin(nonblocking_stdin(reader));
+			let cancel = host.cancel_flag_for_test();
+			let canceller = std::thread::spawn(move || {
+				std::thread::sleep(std::time::Duration::from_millis(300));
+				cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+			});
+
+			let read = host.stdin.read(&mut [0; 8]);
+			canceller.join().unwrap();
+			drop(writer);
+			assert!(
+				read.as_ref().is_err_and(omp_vfs::is_cancelled),
+				"expected the cancel error after the flag was raised, got {read:?}"
+			);
 		}
 	}
 
