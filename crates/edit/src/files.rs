@@ -62,10 +62,13 @@ impl FileRead {
 		}
 		let mut out = String::with_capacity(self.bom.len() + after_lf.len());
 		out.push_str(self.bom);
-		if self.raw.contains("\r\n") {
-			restore_untouched_line_endings(strip_bom(&self.raw).1, &self.text, after_lf, &mut out);
-		} else {
+		let body = strip_bom(&self.raw).1;
+		let crlf = body.matches("\r\n").count();
+		if crlf == 0 || crlf == body.matches('\n').count() {
+			// No CRLF, or every line ends in CRLF: one ending for the whole file.
 			out.push_str(&restore_line_endings(after_lf, self.ending));
+		} else {
+			restore_untouched_line_endings(body, &self.text, after_lf, &mut out);
 		}
 		Ok(out)
 	}
