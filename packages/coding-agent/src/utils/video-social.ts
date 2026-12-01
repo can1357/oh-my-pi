@@ -87,7 +87,9 @@ export function socialVideoPost(url: URL): SocialVideoPost | null {
 	}
 	let redditId: string | undefined;
 	if (REDDIT_HOSTS[host]) {
-		// `/r/<sub>/comments/<id>/<slug>/` or `/comments/<id>`
+		// `/r/<sub>/comments/<id>/<slug>/` or `/comments/<id>`; a `.json` path is the post's API
+		// listing, which `?q=` filters with jq.
+		if (segments.at(-1)?.endsWith(".json")) return null;
 		const at = segments[0] === "r" ? 2 : 0;
 		if (segments[at] === "comments" && (at === 0 || segments[1])) redditId = segments[at + 1];
 	} else if (host === "redd.it" && segments.length === 1) {

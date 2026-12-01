@@ -121,6 +121,16 @@ describe("splitVideoUrlQuestionTarget on social posts", () => {
 			expect(splitVideoUrlQuestionTarget(url)).toBeNull();
 		}
 	});
+
+	it("leaves Reddit .json listings to the URL jq filter", () => {
+		for (const url of [
+			"https://www.reddit.com/r/programming/comments/1abcde/some_title.json?q=.[0].data.children[0].data.title",
+			"https://old.reddit.com/r/programming/comments/1abcde/some_title/.json?q=keys",
+			"https://www.reddit.com/comments/1abcde/.json?q=.[0]",
+		]) {
+			expect(splitVideoUrlQuestionTarget(url)).toBeNull();
+		}
+	});
 });
 
 describe("resolveSocialVideo", () => {
