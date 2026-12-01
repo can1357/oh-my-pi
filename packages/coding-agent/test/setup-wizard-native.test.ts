@@ -89,12 +89,14 @@ function setupContext(shell: Shell, models: readonly Model[] = []) {
 		settings,
 		shell,
 		playWelcomeIntro: () => void events.push("intro"),
+		statusLine: { refresh: () => {} },
+		updateEditorBorderColor: () => {},
 		openInBrowser: () => {},
 		showError: (message: string) => void events.push(`error ${message}`),
 		session: {
 			model: models[0],
 			effectiveServiceTier: () => undefined,
-			refreshScopedModels: async () => {},
+			refreshAfterLogin: async () => {},
 			setModel: async (_model: Model, _role: string, options: { selector: string }) => {
 				events.push(`setModel ${options.selector}`);
 			},

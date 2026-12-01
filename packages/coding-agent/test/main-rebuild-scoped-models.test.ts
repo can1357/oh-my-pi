@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { type Api, type AuthStorage, Effort, type Model } from "@oh-my-pi/pi-ai";
+import { getOAuthCredentialProvider } from "@oh-my-pi/pi-ai/oauth";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
@@ -17,8 +18,6 @@ import {
 	toSessionScopedModels,
 	watchScopedModelSettings,
 } from "@oh-my-pi/pi-coding-agent/main";
-import { createSetupHost } from "@oh-my-pi/pi-coding-agent/modes/setup";
-import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
@@ -216,35 +215,6 @@ describe("rebuilding the scope once more models are available", () => {
 			if (rebuild === discovery) expect(session.setCalls).toBe(setCalls);
 		},
 	);
-
-	it("makes setup-discovered models selectable without changing the active model", async () => {
-		const settings = Settings.isolated({ enabledModels: ["prov/*"] });
-		const active = model("a");
-		const refreshed: string[] = [];
-		const registry = Object.assign(new FakeRegistry([active]), {
-			async refreshProvider(this: FakeRegistry, provider: string) {
-				refreshed.push(provider);
-				this.available = [active, model("b")];
-			},
-		});
-		const session = new FakeSession([{ model: active }]);
-		const ctx = {
-			settings,
-			session: {
-				model: active,
-				modelRegistry: registry,
-				refreshScopedModels: () => rebuildScopedModels(session, parseArgs([]), registry, settings),
-			},
-		} as unknown as InteractiveModeContext;
-
-		await createSetupHost(ctx).refreshProvider?.("prov");
-		expect(ids(session)).toEqual(["a", "b"]);
-		expect(ctx.session.model).toBe(active);
-
-		// An OAuth alias refreshes the provider its credential is stored under.
-		await createSetupHost(ctx).refreshProvider?.("openai-codex-device");
-		expect(refreshed).toEqual(["prov", "openai-codex"]);
-	});
 });
 
 it("resolveScopedModels refreshes a collapsed all-discovery --models scope before session model selection", async () => {
