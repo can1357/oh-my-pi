@@ -6,7 +6,10 @@
  * to the schema and checked against it, the one authority on what the server
  * accepts. Answers that break it reopen the form as the user left it, with the
  * problem stated in it. Choice fields are selects, so the user picks among the
- * server's values and never types an answer the schema does not allow.
+ * server's values and never types an answer the schema does not allow. A choice
+ * wears the label the schema gives it — a `oneOf` entry's title, or the
+ * `enumNames` entry at its index in the spec's legacy enums — and the server's
+ * `message` is drawn as the Markdown it was written as.
  */
 import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { fromJsonSchema, type } from "@oh-my-pi/omptype";
@@ -218,7 +221,7 @@ function controlHtml(
 		}
 		case "array": {
 			const chosen = shown === undefined ? (schema.default ?? []) : Array.isArray(shown) ? shown : [String(shown)];
-			const opts = choices(schema.items.anyOf, schema.items.enum).map(option =>
+			const opts = choices(schema.items.anyOf, schema.items.enum, schema.items.enumNames).map(option =>
 				optionHtml(option, chosen.includes(option.value)),
 			);
 			// HTML `required` demands a pick; a required list may still allow an empty one.
@@ -236,7 +239,7 @@ function controlHtml(
 		}
 		case "string": {
 			const value = shown === undefined ? schema.default : String(shown);
-			const options = choices(schema.oneOf, schema.enum);
+			const options = choices(schema.oneOf, schema.enum, schema.enumNames);
 			if (options.length > 0) return selectHtml(nameAttr, requiredAttr, options, value, !required);
 			const attrs = [nameAttr, ...TEXT_FORMAT_ATTRS[schema.format ?? "text"]];
 			if (schema.minLength !== undefined) attrs.push(`minlength="${schema.minLength}"`);
@@ -261,10 +264,23 @@ interface Choice {
 	label: string;
 }
 
-/** Choices from titled `oneOf`/`anyOf` entries, else from untitled `enum` values. */
-function choices(titled: { const: string; title?: string }[] | undefined, values: string[] | undefined): Choice[] {
+/**
+ * Choices from titled `oneOf`/`anyOf` entries, else from `enum` values, each
+ * shown as the `enumNames` entry at its index when the server pairs one with it.
+ *
+ * `enumNames` is the spec's legacy titled enum (SEP-1330 keeps it working
+ * through the migration), and Google's Workspace servers still send the pair:
+ * `ALLOW_ONCE` should read "Allow once". Names that do not line up with the
+ * values are not labels, so the value shows instead.
+ */
+function choices(
+	titled: { const: string; title?: string }[] | undefined,
+	values: string[] | undefined,
+	names: string[] | undefined,
+): Choice[] {
 	if (titled) return titled.map(entry => ({ value: entry.const, label: entry.title ?? entry.const }));
-	return (values ?? []).map(value => ({ value, label: value }));
+	const labels = names?.length === values?.length ? names : undefined;
+	return (values ?? []).map((value, index) => ({ value, label: labels?.[index] || value }));
 }
 
 /**

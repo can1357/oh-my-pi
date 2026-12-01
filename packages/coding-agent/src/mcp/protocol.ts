@@ -159,6 +159,8 @@ export const MCPElicitRequest = type({
 				"format?": "'email' | 'uri' | 'date' | 'date-time'",
 				"default?": "string",
 				"enum?": "string[]",
+				// The spec's legacy titled enum, which servers still send; see `choices`.
+				"enumNames?": "string[]",
 				"oneOf?": ElicitChoice.array(),
 			})
 				// One literal `type` per branch, so a bad key reports that branch's problem alone.
@@ -174,6 +176,7 @@ export const MCPElicitRequest = type({
 						"+": "delete",
 						"type?": "'string'",
 						"enum?": "string[]",
+						"enumNames?": "string[]",
 						"anyOf?": ElicitChoice.array(),
 					}).narrow(
 						(items, ctx) =>
