@@ -3,7 +3,7 @@ import * as AIError from "../error";
 import { getOAuthApiKey, getOAuthProvider } from "../registry/oauth";
 import type { Provider } from "../types";
 import type { CredentialRankingContext, CredentialRankingStrategy, PlanGate, UsageLimit, UsageReport } from "../usage";
-import { isWithinUsageReserve } from "../usage";
+import { isAnyUsageLimitWithinReserve } from "../usage";
 import type { RankingStrategyResolver } from "../usage/registry";
 import type { SessionAffinity, SessionCredential } from "./affinity";
 import { raceSignal } from "./abort";
@@ -39,9 +39,11 @@ import {
 	type OAuthCredential,
 	oauthAccountKey,
 	type StoredAuthCredential,
+	usageLimitReserveFraction,
 } from "./types";
 import type { UsageService } from "./usage";
 import {
+	currentReserveUsageLimits,
 	isUsageLimitReached,
 	normalizeUsageFraction,
 	remainingUsageFraction,
@@ -623,11 +625,14 @@ export class CredentialSelector {
 				strategy === undefined ? remainingFraction !== undefined : primary !== undefined || secondary !== undefined;
 			const primaryUncapped = primary === undefined && secondary !== undefined;
 			const policy = this.#deps.policies.forCredential(args.provider, selection.credential);
-			const reservePct = policy?.reservePct ?? args.defaultReservePct;
-			const reserveFraction =
-				reservePct === undefined || !Number.isFinite(reservePct)
-					? undefined
-					: Math.max(0, Math.min(1, reservePct / 100));
+			const defaultReserveFraction = args.defaultReservePct === undefined ? undefined : args.defaultReservePct / 100;
+			const inReserve =
+				defaultReserveFraction !== undefined &&
+				usage !== null &&
+				isAnyUsageLimitWithinReserve(
+					currentReserveUsageLimits(strategy, usage, args.rankingContext, nowMs),
+					limit => usageLimitReserveFraction(policy, limit.id, defaultReserveFraction),
+				);
 			const serviceTierOffered = args.tier
 				? this.#offersServiceTier(args.provider, args.providerKey, selection, usage, args.tier)
 				: undefined;
@@ -637,15 +642,14 @@ export class CredentialSelector {
 				usageChecked,
 				blocked,
 				blockedUntil,
-				inReserve:
-					reserveFraction !== undefined &&
-					remainingFraction !== undefined &&
-					isWithinUsageReserve(remainingFraction, reserveFraction),
-				reserveMeasured: reserveFraction !== undefined && remainingFraction !== undefined,
+				inReserve,
+				reserveMeasured: defaultReserveFraction !== undefined && remainingFraction !== undefined,
 				accountPriority: policy?.priority === undefined || !Number.isFinite(policy.priority) ? 0 : policy.priority,
 				allowanceSpent: remainingFraction === 0,
+				// A per-limit reserve can sit above `reclaimAbovePct`; reclaim never targets an account inside one.
 				reclaimReady:
 					!blocked &&
+					!inReserve &&
 					policy?.reclaimAbovePct !== undefined &&
 					remainingFraction !== undefined &&
 					remainingFraction * 100 >= policy.reclaimAbovePct,

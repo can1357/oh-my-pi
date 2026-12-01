@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `reservePctByLimit` to account policies: a reserve for one usage limit, keyed by its report `id` (`anthropic:7d:fable`), that account ranking, reserve moves and model usage health use instead of the account's `reservePct` ([#19700](https://github.com/can1357/oh-my-pi/pull/19700) by [@will-bogusz](https://github.com/will-bogusz))
+
 ### Fixed
 
 - auth-gateway forwards structured `response_format` (`json_schema`/`json_object`) to Chat Completions upstreams and returns 400 for upstreams that cannot honor it, instead of silently returning free text ([#20815](https://github.com/can1357/oh-my-pi/issues/20815))
