@@ -166,25 +166,22 @@ describe("resolveEquivalentPath", () => {
 		}
 	});
 
-	it("expands Windows 8.3 aliases after realpath so short and long spellings match", () => {
-		const shortTemp = path.join("/Users", "ADMINI~1", "AppData", "Local", "Temp");
-		const longTemp = path.join("/Users", "Administrator", "AppData", "Local", "Temp");
-		const missingShort = path.join(shortTemp, "sub", "new.ts");
-		const platform = Object.getOwnPropertyDescriptor(process, "platform");
-		Object.defineProperty(process, "platform", { value: "win32", configurable: true });
-		spyOn(nativePath, "expandWindowsLongPath").mockImplementation(input =>
-			input.replaceAll("ADMINI~1", "Administrator"),
-		);
+	it("expands Windows 8.3 aliases of existing paths, including the ancestor of a missing one", () => {
+		const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "omp-dirs-83-")));
 		try {
+			const shortTemp = path.join(temp, "ADMINI~1", "Temp");
+			const longTemp = path.join(temp, "Administrator", "Temp");
+			fs.mkdirSync(shortTemp, { recursive: true });
+			// GetLongPathNameW stand-in: the alias exists on disk here, so realpath keeps its spelling.
+			spyOn(nativePath, "expandWindowsLongPath").mockImplementation(input =>
+				input.replaceAll("ADMINI~1", "Administrator"),
+			);
 			expect(resolveEquivalentPath(shortTemp)).toBe(longTemp);
-			expect(resolveEquivalentPath(longTemp)).toBe(longTemp);
-			expect(resolveEquivalentPath(missingShort)).toBe(path.join(longTemp, "sub", "new.ts"));
-			expect(resolveEquivalentPath(missingShort, { throughMissing: true })).toBe(
+			expect(resolveEquivalentPath(path.join(shortTemp, "sub", "new.ts"), { throughMissing: true })).toBe(
 				path.join(longTemp, "sub", "new.ts"),
 			);
 		} finally {
-			if (platform) Object.defineProperty(process, "platform", platform);
-			else Reflect.deleteProperty(process, "platform");
+			fs.rmSync(temp, { recursive: true, force: true });
 		}
 	});
 });

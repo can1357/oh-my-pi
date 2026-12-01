@@ -160,6 +160,8 @@ describe("legacy session directory migration", () => {
 		const cwd = path.join(longTemp, "project");
 		const sessionsRoot = path.join(root, "sessions");
 		fs.mkdirSync(cwd, { recursive: true });
+		// A real `%TEMP%` alias exists; only an existing path's 8.3 spelling can be expanded.
+		fs.mkdirSync(shortTemp, { recursive: true });
 		const expand = nativePath.expandWindowsLongPath;
 		vi.spyOn(nativePath, "expandWindowsLongPath").mockImplementation(p =>
 			p.startsWith(shortTemp) ? longTemp + p.slice(shortTemp.length) : expand(p),

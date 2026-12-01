@@ -171,20 +171,22 @@ export interface EquivalentPathOptions {
 
 export function resolveEquivalentPath(inputPath: string, options?: EquivalentPathOptions): string {
 	const resolvedPath = path.resolve(inputPath);
+	// Windows 8.3 aliases survive `realpathSync`; expand them so short and long spellings agree.
+	// Only an existing path can be expanded, so a missing suffix is joined after its ancestor's expansion.
 	try {
-		return standardizeProjectPath(fs.realpathSync(resolvedPath));
+		return expandWindowsLongPath(fs.realpathSync(resolvedPath));
 	} catch {
-		if (!options?.throughMissing) return standardizeProjectPath(resolvedPath);
+		if (!options?.throughMissing) return resolvedPath;
 	}
 	const missing: string[] = [];
 	let current = resolvedPath;
 	for (;;) {
 		const parent = path.dirname(current);
-		if (parent === current) return standardizeProjectPath(resolvedPath);
+		if (parent === current) return resolvedPath;
 		missing.unshift(path.basename(current));
 		current = parent;
 		try {
-			return standardizeProjectPath(path.join(fs.realpathSync(current), ...missing));
+			return path.join(expandWindowsLongPath(fs.realpathSync(current)), ...missing);
 		} catch {
 			// Keep walking: a higher ancestor may exist.
 		}
