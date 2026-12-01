@@ -1,58 +1,25 @@
 /** A bash run's presented output as Tern is sent it: what the command printed, its closing newline included. */
 import { expect, test } from "bun:test";
-import { RunTrace, Shell } from "@oh-my-pi/pi-natives";
-import { createRoot, isUiNode, type UiNode } from "@oh-my-pi/pi-tui";
+import type { UiNode } from "@oh-my-pi/pi-tui";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
-import { cellRow } from "@oh-my-pi/pi-tui/testing/cells";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { isShellTrace, type TspTextProps } from "@oh-my-pi/pi-wire";
+import type { TspTextProps } from "@oh-my-pi/pi-wire";
 import { findChild } from "../../../src/ui/styles/tools/bash";
-import "../../../src/ui/styles/tools/block";
-import { bashPresenter } from "../../../src/ui/tools/bash";
 import { RunOutput } from "../../../src/ui/tools/run";
-import { ToolBlock, ToolCall } from "../../../src/ui/transcript/tool-block";
+import { ToolCall } from "../../../src/ui/transcript/tool-block";
+import { runTraced, textColors, tokenColor, toolCall, withToolBlock } from "../../helpers/tool-text";
 
-const theme = loadThemeSync("dark");
-const env = staticEnvironment(theme);
+const env = staticEnvironment(loadThemeSync("dark"));
 
 function withBashCard(command: string, check: (call: ToolCall, tree: UiNode) => void) {
-	createRoot(dispose => {
-		try {
-			const call = new ToolCall({ id: "bash", name: "bash", args: { command }, presenter: bashPresenter });
-			call.setArgsComplete();
-			call.setExecutionStarted();
-			const tree = ToolBlock({ call });
-			if (!isUiNode(tree)) throw new Error("expected a bash card");
-			check(call, tree);
-		} finally {
-			dispose();
-		}
-	});
+	const call = toolCall({ name: "bash", args: { command } });
+	withToolBlock(call, tree => check(call, tree));
 }
 
-async function run(command: string, dir: TempDir) {
-	const trace = new RunTrace(command);
-	let text = "";
-	const result = await new Shell().run({ command, cwd: dir.path(), trace }, (_err, chunk) => {
-		text += chunk;
-	});
-	const snapshot: unknown = JSON.parse(trace.snapshot());
-	if (!isShellTrace(snapshot)) throw new Error("invalid native trace");
-	return { text, snapshot, exitCode: result.exitCode };
-}
-
+/** The colors of `text` on an output row that holds just it. */
 function colors(rows: readonly string[], text: string): string[] {
-	const row = rows.find(line => Bun.stripANSI(line).includes(`│ ${text} `));
-	if (row === undefined) throw new Error(`missing output row: ${text}`);
-	const start = Bun.stripANSI(row).indexOf(text);
-	return cellRow(row)
-		.slice(start, start + text.length)
-		.map(cell => cell.fg);
-}
-
-function tokenColor(token: string): string {
-	return cellRow(theme.fg(token, "x"))[0]!.fg;
+	return textColors(rows, text, `│ ${text} `);
 }
 
 test("a confirmed leading cd preserves source colors and the shell presentation keeps the original bytes", () => {
@@ -108,7 +75,7 @@ test("a native batch colors each reader’s source, not mixed rows or output fro
 		"grep -n -A1 '^def' beta.py | head -2",
 		"sed -n '1p' beta.py | grep -nv SKIP | cut -c1-12 | tail -1 | cat",
 	].join("; ");
-	const { text, snapshot } = await run(command, dir);
+	const { text, snapshot } = await runTraced(command, dir.path());
 	const displayed = text.replaceAll("\r\n", "\n");
 	withBashCard(command, (call, tree) => {
 		call.setExpanded(true);
@@ -136,7 +103,7 @@ test("a marked column cut before CRLF stays plain and does not carry its open co
 	const last = "const resumed = 42;";
 	await Bun.write(dir.join("long.ts"), `${long}\r\n${last}\r\n`);
 	const command = "echo notice; cat long.ts";
-	const { text, snapshot } = await run(command, dir);
+	const { text, snapshot } = await runTraced(command, dir.path());
 	const cut = `${long.slice(0, 40)}…`;
 	const content = [{ type: "text" as const, text: text.replace(/\r?\n/g, "\r\n").replace(long, cut) }];
 	withBashCard(command, (call, tree) => {
@@ -157,7 +124,7 @@ test("pipefail keeps diff's exit-1 colors through a filter without styling a fai
 	await Bun.write(dir.join("old"), "before\n");
 	await Bun.write(dir.join("new"), "after\n");
 	const command = 'set -o pipefail; cat sibling.ts missing.ts; old=old; diff -u "$old" new | cat';
-	const { text, snapshot, exitCode } = await run(command, dir);
+	const { text, snapshot, exitCode } = await runTraced(command, dir.path());
 	expect(exitCode).toBe(1);
 	withBashCard(command, (call, tree) => {
 		call.setExpanded(true);
@@ -195,38 +162,28 @@ test("opening a folded Bash card restores wrapped filenames and closing it hides
 });
 
 test("a mounted command's output node cannot replace the enclosing shell's stdout", () => {
-	createRoot(dispose => {
-		try {
-			const call = new ToolCall({
-				id: "nested",
-				name: "bash",
-				args: { command: "inspect; cat footer.txt" },
-				resolveToolCommand: () => ({
-					presenter: {
-						result: () => ({
-							body: RunOutput({ output: "nested-row", role: "inspect.output", previewLines: 2 }),
-						}),
-					},
+	const call = new ToolCall({
+		id: "nested",
+		name: "bash",
+		args: { command: "inspect; cat footer.txt" },
+		resolveToolCommand: () => ({
+			presenter: {
+				result: () => ({
+					body: RunOutput({ output: "nested-row", role: "inspect.output", previewLines: 2 }),
 				}),
-			});
-			call.setExpanded(true);
-			call.updateResult(
-				{
-					content: [{ type: "text", text: "shell-row" }],
-					details: { toolCommands: [{ tool: "inspect", mode: "execute", args: {}, exitCode: 0 }] },
-				},
-				false,
-			);
-			const tree = ToolBlock({ call });
-			if (!isUiNode(tree)) throw new Error("expected a bash card");
-			const rows = paintNode(staticEnvironment(loadThemeSync("dark")), tree, 100).rows.map(row =>
-				Bun.stripANSI(row),
-			);
-			expect(rows.some(row => row.includes("shell-row"))).toBe(true);
-		} finally {
-			dispose();
-		}
+			},
+		}),
 	});
+	call.setExpanded(true);
+	call.updateResult(
+		{
+			content: [{ type: "text", text: "shell-row" }],
+			details: { toolCommands: [{ tool: "inspect", mode: "execute", args: {}, exitCode: 0 }] },
+		},
+		false,
+	);
+	const rows = withToolBlock(call, tree => paintNode(env, tree, 100).rows.map(row => Bun.stripANSI(row)));
+	expect(rows.some(row => row.includes("shell-row"))).toBe(true);
 });
 
 test("a trailing carriage return cannot become source when the transcript trims it", () => {

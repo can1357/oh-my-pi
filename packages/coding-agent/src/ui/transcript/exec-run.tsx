@@ -15,13 +15,12 @@ import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { isShellTrace, type ShellTrace, type TspCardStatus, type TspTone } from "@oh-my-pi/pi-wire";
-import type { MinimizedMeta, TruncationMeta } from "../../tools/output-meta-format";
+import type { MinimizedMeta, OutputMeta, TruncationMeta } from "../../tools/output-meta-format";
 import { formatArtifactErrorNotice, formatTruncationMetaNotice } from "../../tools/output-meta-format";
-import { PREVIEW_WINDOW_ROWS } from "../styles/tools/frame";
 import { detectJsonRows } from "../tools/bash-output/json";
 import { BashRunOutput } from "../tools/bash-output/output";
-import { bashOutputFormat } from "../tools/bash-output/source";
-import { plainShellOutput, traceColorsExit, unstyledShellOutput } from "../tools/bash-output/style";
+import { plainShellOutput, reloadableTrace, unstyledShellOutput } from "../tools/bash-output/settled";
+import { bashOutputVerdict } from "../tools/bash-output/source";
 import { type BashDisplayFormat, tracedBashOutput } from "../tools/bash-output/trace";
 import { formatMinimized, RunBox, RunFoot, RunInput, type RunState } from "../tools/run";
 import { imageBlob, inlineImageTerm } from "./messages/image";
@@ -57,6 +56,21 @@ export interface ExecCompletion {
 	readonly showImages?: boolean;
 	/** The embedded shell's trace: colors each command's output by what that command ran. */
 	readonly trace?: ShellTrace;
+}
+
+/** The completion of a run that settled with `output` and `meta`; `bash` adds what only a Bash run reports. */
+export function execCompletion(
+	output: string,
+	meta: OutputMeta | undefined,
+	bash?: Pick<ExecCompletion, "minimized" | "images" | "showImages" | "trace">,
+): ExecCompletion {
+	return {
+		output,
+		truncation: meta?.truncation,
+		columnTruncated: meta?.limits?.columnTruncated !== undefined,
+		artifactError: meta?.artifactError,
+		...bash,
+	};
 }
 
 export interface ExecRunOptions {
@@ -132,6 +146,8 @@ export class ExecRun {
 	readonly #expanded = signal(false);
 	readonly #pty = signal(false);
 	readonly #outputFormat: Signal<RunOutputFormat | undefined>;
+	/** The command's untraced format survives exit 1 (a standalone `diff -u` reporting differences). */
+	readonly #exitOneOk: boolean;
 	readonly #cropped = signal(false);
 	readonly #displayFormat: Accessor<RunOutputFormat | undefined>;
 	/** The format a trailing CR suspended until the next chunk proves it was CRLF. */
@@ -145,7 +161,9 @@ export class ExecRun {
 	constructor(options: ExecRunOptions) {
 		this.kind = options.kind;
 		this.source = options.source;
-		this.#outputFormat = signal(this.kind === "bash" ? (bashOutputFormat(this.source) ?? AUTO_JSON) : undefined);
+		const verdict = this.kind === "bash" ? bashOutputVerdict(this.source) : undefined;
+		this.#exitOneOk = verdict?.exitOneOk === true;
+		this.#outputFormat = signal(this.kind === "bash" ? (verdict?.format ?? AUTO_JSON) : undefined);
 		this.#displayFormat = computed(() => (this.#cropped() ? undefined : this.#outputFormat()));
 		this.excluded = options.excluded ?? false;
 		this.language = options.language ?? "python";
@@ -285,17 +303,20 @@ export class ExecRun {
 		this.#clippedLine = undefined;
 		const format = this.#outputFormat.peek();
 		// Only output the run printed whole is the file's content; a standalone `diff -u` exits 1 on differences.
-		const differences = exitCode === 1 && format !== undefined && bashOutputFormat(this.source, true) !== undefined;
+		const differences = exitCode === 1 && format !== undefined && this.#exitOneOk;
 		const unstyled = unstyledShellOutput(cancelled, completion);
 		// A trace names each output's writer, so compound commands color part by part; it replaces the text's guess.
 		const recorded = completion?.trace;
 		const trace = this.kind === "bash" && isShellTrace(recorded) ? recorded : undefined;
 		if (trace) {
-			const settledOutput = completion?.output === undefined ? "" : sanitizeText(completion.output);
-			const traced =
-				!unstyled && traceColorsExit(exitCode)
-					? tracedBashOutput(trace, settledOutput, exitCode === 1, completion?.columnTruncated === true)
-					: undefined;
+			const traced = reloadableTrace(trace, exitCode, unstyled)
+				? tracedBashOutput(
+						trace,
+						completion?.output === undefined ? "" : sanitizeText(completion.output),
+						exitCode === 1,
+						completion?.columnTruncated === true,
+					)
+				: undefined;
 			this.#outputFormat.set(traced ?? (unstyled || exitCode !== 0 ? undefined : AUTO_JSON));
 		} else if (format && ((exitCode !== 0 && !differences) || unstyled)) this.#outputFormat.set(undefined);
 		this.#exitCode.set(exitCode);
@@ -361,8 +382,8 @@ export function ExecRunBlock(props: { readonly run: ExecRun }): JSXNode {
 	const format = computed(() => {
 		const hint = run.outputFormat();
 		if (hint !== AUTO_JSON) return hint;
-		const limit = run.expanded() ? undefined : Math.max(OUTPUT_PREVIEW_LINES, PREVIEW_WINDOW_ROWS);
-		return detectJsonRows(plainText(), limit, run.completion()?.columnTruncated);
+		const preview = run.expanded() ? undefined : OUTPUT_PREVIEW_LINES;
+		return detectJsonRows(plainText(), preview, run.completion()?.columnTruncated);
 	});
 	const lines = computed(() => {
 		if (!run.pty() || format()) return plainLines();

@@ -1,7 +1,7 @@
 import type { ShellTrace, ShellTraceHistoryEvent } from "@oh-my-pi/pi-wire";
 import { COLUMN_ELLIPSIS } from "../../../tools/streaming-output";
 import type { BashOutputFormat } from "./format";
-import { bashTraceProducers } from "./producers";
+import { bashTraceProducers, tagKey } from "./producers";
 
 interface SourceLines {
 	readonly first: number;
@@ -25,9 +25,7 @@ function sameWriter(a: ShellTraceHistoryEvent, b: ShellTraceHistoryEvent): boole
 	return (
 		a.command !== undefined &&
 		b.command !== undefined &&
-		a.command.run === b.command.run &&
-		a.command.vpid === b.command.vpid &&
-		a.command.seq === b.command.seq &&
+		tagKey(a.command) === tagKey(b.command) &&
 		a.u === b.u &&
 		a.n === b.n &&
 		a.segment === b.segment &&

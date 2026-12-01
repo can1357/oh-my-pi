@@ -118,7 +118,7 @@ import { buildHotkeysMarkdown } from "../../ui/keys/hotkeys";
 import { actionKey } from "../../ui/keys/hints";
 import { ContextViewerModel, contextHead } from "../../ui/overlays/panels/context-viewer";
 import type { OverlayHandle } from "../../ui/shell/overlays";
-import { ExecRun } from "../../ui/transcript/exec-run";
+import { ExecRun, execCompletion } from "../../ui/transcript/exec-run";
 import {
 	contextViewerView,
 	hotkeysSheetView,
@@ -2016,16 +2016,16 @@ export class CommandController {
 				},
 			});
 			const meta = outputMeta().truncationFromSummary(result, { direction: "tail" }).get();
-			run.setComplete(result.exitCode, result.cancelled, {
-				output: result.output,
-				truncation: meta?.truncation,
-				columnTruncated: meta?.limits?.columnTruncated !== undefined,
-				artifactError: meta?.artifactError,
-				minimized: result.minimized,
-				images: result.images,
-				showImages: cfgTerminalShowImages.get(this.ctx.settings),
-				trace: result.trace,
-			});
+			run.setComplete(
+				result.exitCode,
+				result.cancelled,
+				execCompletion(result.output, meta, {
+					minimized: result.minimized,
+					images: result.images,
+					showImages: cfgTerminalShowImages.get(this.ctx.settings),
+					trace: result.trace,
+				}),
+			);
 			try {
 				if (shouldPersistCwd) return await this.#applyBashResultCwd(result);
 			} catch (error) {

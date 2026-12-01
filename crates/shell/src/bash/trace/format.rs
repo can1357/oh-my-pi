@@ -14,9 +14,13 @@
 use std::{borrow::Cow, fmt::Write as _, sync::LazyLock};
 
 use bstr::{BString, ByteSlice};
+use omp_builtins::{SupportLang, search_flag_takes_value};
 use regex::Regex;
 
-use crate::bash::event::{RedirInfo, RedirKind};
+use crate::{
+	bash::event::{RedirInfo, RedirKind},
+	minimizer::detect::subcommand_index,
+};
 
 const N: usize = FORMATS.len();
 
@@ -37,147 +41,12 @@ const FORMATS: [&str; 11] = [
 	"patch-rows",
 ];
 
-/// File extensions grouped by language, only to tell "one language" from
-/// "mixed" and to spot patches; the highlighter maps the emitted extension to
-/// its own grammar.
-const LANG: &[(&str, &str)] = &[
-	// One grammar family each: a mix of them is still one language.
-	("ts", "ts"),
-	("tsx", "ts"),
-	("mts", "ts"),
-	("cts", "ts"),
-	("js", "ts"),
-	("mjs", "ts"),
-	("cjs", "ts"),
-	("jsx", "ts"),
-	("rs", "rust"),
-	("py", "python"),
-	("cs", "csharp"),
-	("md", "markdown"),
-	("toml", "toml"),
-	("yaml", "yaml"),
-	("yml", "yaml"),
-	("sh", "shell"),
-	("go", "go"),
-	("c", "c"),
-	("h", "c"),
-	("cpp", "c"),
-	("cc", "c"),
-	("hpp", "c"),
-	("html", "html"),
-	("css", "css"),
-	("xml", "xml"),
-	("json", "json"),
-	("jsonl", "json"),
-	("diff", "diff"),
-	("patch", "diff"),
-	("csproj", "xml"),
-	("fsproj", "xml"),
-	("vbproj", "xml"),
-	("props", "xml"),
-	("targets", "xml"),
-	("xaml", "xml"),
-	("svg", "xml"),
-	("java", "java"),
-	("kt", "kotlin"),
-	("kts", "kotlin"),
-	("scala", "scala"),
-	("groovy", "groovy"),
-	("gradle", "groovy"),
-	("rb", "ruby"),
-	("php", "php"),
-	("swift", "swift"),
-	("dart", "dart"),
-	("lua", "lua"),
-	("sql", "sql"),
-	("scss", "css"),
-	("sass", "css"),
-	("less", "css"),
-	("vue", "vue"),
-	("svelte", "svelte"),
-	("bash", "shell"),
-	("zsh", "shell"),
-	("fish", "shell"),
-	("ps1", "powershell"),
-	("psm1", "powershell"),
-	("mdx", "markdown"),
-	("ini", "ini"),
-	("cfg", "conf"),
-	("conf", "conf"),
-	("ex", "elixir"),
-	("exs", "elixir"),
-	("hs", "haskell"),
-	("pl", "perl"),
-	("proto", "proto"),
-	("tf", "hcl"),
-	("graphql", "graphql"),
-	("zig", "zig"),
-	("r", "r"),
-];
-
 /// Searches whose first operand is the pattern, unless one of
 /// [`PATTERN_FLAGS`] supplies it (or `rg --files` lists files).
-const PATTERN_FIRST: &[&str] = &["grep", "egrep", "fgrep", "rg"];
+const PATTERN_FIRST: &[&str] = &["grep", "rg"];
 const PATTERN_FLAGS: &[&str] = &["-e", "-f", "--regexp", "--file", "--files"];
 /// Commands that print the files they name, else their input.
 const FILE_READERS: &[&str] = &["cat", "head", "tail", "less", "more"];
-/// grep flags whose value may be the next word (a pattern, count or glob),
-/// never the pattern or a file to read.
-const GREP_VALUE_FLAGS: &[&str] = &[
-	"-e",
-	"-f",
-	"--regexp",
-	"--file",
-	"-A",
-	"-B",
-	"-C",
-	"--after-context",
-	"--before-context",
-	"--context",
-	"-m",
-	"--max-count",
-	"--include",
-	"--exclude",
-	"--exclude-dir",
-	"-d",
-	"--directories",
-	"-D",
-	"--devices",
-	"--label",
-];
-/// rg flags whose value may be the next word; unlike grep's, `-r` replaces.
-const RG_VALUE_FLAGS: &[&str] = &[
-	"-e",
-	"-f",
-	"--regexp",
-	"--file",
-	"-A",
-	"-B",
-	"-C",
-	"--after-context",
-	"--before-context",
-	"--context",
-	"-m",
-	"--max-count",
-	"-g",
-	"--glob",
-	"--iglob",
-	"-t",
-	"--type",
-	"-T",
-	"--type-not",
-	"-r",
-	"--replace",
-	"-j",
-	"--threads",
-	"-M",
-	"--max-columns",
-	"-d",
-	"--max-depth",
-	"--sort",
-	"--sortr",
-	"--type-add",
-];
 /// Source formats that print a file's content: only these lend their language
 /// to numbered rows (`git diff -- a.ts | grep -n x` numbers patch rows).
 const READS: &[&str] = &["file", "rows", "numbered", "json", "markdown"];
@@ -189,9 +58,6 @@ const READS: &[&str] = &["file", "rows", "numbered", "json", "markdown"];
 const TRANSFORMS: [&str; 7] =
 	["destroy", "keep", "select", "number", "cutstart", "context", "source"];
 const T: usize = TRANSFORMS.len();
-
-/// Commands whose first word after global options is a subcommand.
-const SUBCOMMANDS: &[&str] = &["git", "gh", "cargo"];
 
 /// Token → per-format weight, in [`FORMATS`] order.
 static WEIGHTS: LazyLock<Weights<N>> =
@@ -435,8 +301,28 @@ pub struct Stage<'a> {
 	pub redirs: &'a [RedirInfo],
 }
 
+/// The language an extension names, by omp's language registry: one family
+/// for what parses alike (JavaScript and TSX as TypeScript, C++ as C), so a
+/// mix of them is still one language. Build files whose content is another
+/// language's, and dialects the registry lacks, name that language.
 fn lang_of(ext: &str) -> Option<&'static str> {
-	LANG.iter().find(|(e, _)| *e == ext).map(|(_, l)| *l)
+	if let Some(lang) = SupportLang::from_alias(ext) {
+		let family = match lang {
+			SupportLang::JavaScript | SupportLang::Tsx => SupportLang::TypeScript,
+			SupportLang::Cpp => SupportLang::C,
+			other => other,
+		};
+		return Some(family.canonical_name());
+	}
+	Some(match ext {
+		"jsonl" => "json",
+		"csproj" | "fsproj" | "vbproj" | "props" | "targets" | "xaml" => "xml",
+		"scss" | "sass" | "less" => "css",
+		"fish" => "bash",
+		"groovy" | "gradle" => "groovy",
+		"pl" => "perl",
+		_ => return None,
+	})
 }
 
 /// `.ext` (1-7 alphanumerics) at the end of `word`, or before a `?`/`#` suffix;
@@ -580,18 +466,18 @@ fn parse_args<'a>(args: &'a [Cow<'a, str>]) -> Vec<Arg<'a>> {
 	out
 }
 
-/// Operand `k` is the value of the flag before it (`--context 3`, `-t ts`,
-/// `-ie foo`).
-fn flag_value_at(parsed: &[Arg<'_>], k: usize, flags: &[&str]) -> bool {
+/// Operand `k` of search `utility` is the value of the flag before it
+/// (`--context 3`, `-t ts`, `-ie foo`), as the builtin's own options define.
+fn flag_value_at(parsed: &[Arg<'_>], k: usize, utility: &str) -> bool {
 	let Some(prev) = k.checked_sub(1).and_then(|i| parsed.get(i)) else {
 		return false;
 	};
 	match *prev {
-		Arg::Flag(name, None) => flags.contains(&name),
+		Arg::Flag(name, None) => search_flag_takes_value(utility, name),
 		Arg::Cluster(c) => c
 			.chars()
 			.last()
-			.is_some_and(|l| flags.iter().any(|f| f.len() == 2 && f.ends_with(l))),
+			.is_some_and(|l| search_flag_takes_value(utility, &format!("-{l}"))),
 		_ => false,
 	}
 }
@@ -724,43 +610,23 @@ fn tokens<const K: usize>(
 		let cmd = command_name(first);
 		toks.add_fmt(format_args!("cmd={cmd}"));
 		let args = &argv[1..];
-		let has_sub = args.iter().any(|a| !a.starts_with('-') && !a.contains('='));
-		if has_sub && SUBCOMMANDS.contains(&cmd.as_str()) {
-			let mut rest = args;
-			while let Some(head) = rest.first() {
-				match head.as_ref() {
-					"-C" | "-c" | "-R" | "--repo" => rest = rest.get(2..).unwrap_or(&[]),
-					"--no-pager" => rest = &rest[1..],
-					_ => break,
-				}
-			}
-			let mut words = rest.iter().filter(|a| !a.starts_with('-'));
-			if let Some(w0) = words.next() {
-				toks.add_fmt(format_args!("sub={cmd}:{w0}"));
-				if matches!(cmd.as_str(), "gh" | "git")
-					&& let Some(w1) = words.next()
-				{
-					toks.add_fmt(format_args!("sub={cmd}:{w0}:{w1}"));
-				}
+		if let Some(at) = subcommand_index(&cmd, args) {
+			let w0 = &args[at];
+			toks.add_fmt(format_args!("sub={cmd}:{w0}"));
+			if matches!(cmd.as_str(), "gh" | "git")
+				&& let Some(w1) = args[at + 1..].iter().find(|a| !a.starts_with('-'))
+			{
+				toks.add_fmt(format_args!("sub={cmd}:{w0}:{w1}"));
 			}
 		}
 		let parsed = parse_args(args);
-		let value_flags: &[&str] = if cmd == "rg" {
-			RG_VALUE_FLAGS
-		} else if PATTERN_FIRST.contains(&cmd.as_str()) {
-			GREP_VALUE_FLAGS
-		} else {
-			&[]
+		let search = PATTERN_FIRST.contains(&cmd.as_str());
+		// An operand, but not a search flag's separate value (`-e foo`,
+		// `--max-count 5`, `-t ts`).
+		let operand = |k: usize| {
+			matches!(parsed[k], Arg::Operand(_, false)) && !(search && flag_value_at(&parsed, k, &cmd))
 		};
-		// A search flag's separate value (`-e foo`, `--max-count 5`) is no
-		// operand.
-		let operands = parsed
-			.iter()
-			.enumerate()
-			.filter(|&(k, p)| {
-				matches!(p, Arg::Operand(_, false)) && !flag_value_at(&parsed, k, value_flags)
-			})
-			.count();
+		let operands = (0..parsed.len()).filter(|&k| operand(k)).count();
 		if operands == 0 {
 			toks.add_fmt(format_args!("cmdnargs={cmd}:0"));
 		}
@@ -778,24 +644,16 @@ fn tokens<const K: usize>(
 				.any(|l| PATTERN_FLAGS.iter().any(|f| f.len() == 2 && f.ends_with(l))),
 			Arg::Operand(..) => false,
 		});
-		let pattern = (PATTERN_FIRST.contains(&cmd.as_str()) && !pattern_flag)
-			.then(|| {
-				parsed.iter().enumerate().position(|(k, p)| {
-					matches!(p, Arg::Operand(_, false)) && !flag_value_at(&parsed, k, value_flags)
-				})
-			})
+		let pattern = (search && !pattern_flag)
+			.then(|| (0..parsed.len()).find(|&k| operand(k)))
 			.flatten();
 		// A search or reader that names a file reads it, not its input (`... |
 		// grep foo a.ts`, `... | cat a.ts`).
-		if (PATTERN_FIRST.contains(&cmd.as_str()) || FILE_READERS.contains(&cmd.as_str()))
-			&& parsed.iter().enumerate().any(|(k, p)| match *p {
-				Arg::Operand(a, false) => {
-					Some(k) != pattern
-						&& a != "-"
-						&& !a.contains(['*', '?', '[', ']'])
-						&& !flag_value_at(&parsed, k, value_flags)
-				},
-				_ => false,
+		if (search || FILE_READERS.contains(&cmd.as_str()))
+			&& (0..parsed.len()).any(|k| {
+				operand(k)
+					&& Some(k) != pattern
+					&& matches!(parsed[k], Arg::Operand(a, _) if a != "-" && !a.contains(['*', '?', '[', ']']))
 			}) {
 			toks.add("arg=files");
 		}
@@ -952,8 +810,7 @@ fn source_state(stage: &Stage<'_>) -> (usize, Option<String>, bool) {
 	if fmt == "markdown" {
 		ext = Some("md".to_owned());
 	}
-	let index = FORMATS.iter().position(|f| *f == fmt).unwrap_or(0);
-	(index, ext, READS.contains(&fmt))
+	(format_index(fmt), ext, READS.contains(&fmt))
 }
 
 /// The format (index into [`FORMATS`]) of rows `fmt` after a downstream
@@ -990,7 +847,12 @@ fn apply(fmt: usize, transform: &str) -> usize {
 		},
 		_ => "plain",
 	};
-	FORMATS.iter().position(|f| *f == to).unwrap_or(0)
+	format_index(to)
+}
+
+/// `name`'s index in [`FORMATS`]; plain for a name it lacks.
+fn format_index(name: &str) -> usize {
+	FORMATS.iter().position(|f| *f == name).unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -1299,6 +1161,12 @@ mod tests {
 			(&[&["git", "diff"], &["grep", "foo", "a.ts"]], Some("rows:ts")),
 			(&[&["ls", "src"], &["grep", "-v", "-e", "spec", "-e", "log"]], Some("paths")),
 			(&[&["cat", "a.ts"], &["grep", "-H", "foo"]], None),
+			// Global options and their values come before the subcommand.
+			(&[&["git", "--git-dir", "/x", "log", "--oneline", "-3"]], Some("summary")),
+			(&[&["cargo", "+nightly", "fmt", "--", "--check"]], Some("diff")),
+			// Every value-taking option of the builtin, not a copied subset.
+			(&[&["rg", "--color", "never", "foo", "a.ts"]], Some("rows:ts")),
+			(&[&["grep", "--group-separator", "x", "foo", "a.ts"]], Some("rows:ts")),
 			// A flag's separate value is neither the pattern nor a file.
 			(&[&["git", "diff"], &["grep", "--context", "3", "foo"]], Some("patch-rows")),
 			(&[&["git", "diff"], &["grep", "--max-count", "5", "foo"]], Some("patch-rows")),

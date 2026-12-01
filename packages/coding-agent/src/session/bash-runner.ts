@@ -13,7 +13,7 @@ import {
 import type { ExtensionRunner } from "../extensibility/extensions";
 import { outputMeta } from "../tools/output-meta";
 import { clampTimeout } from "../tools/tool-timeouts";
-import { traceColorsExit, unstyledShellOutput } from "../ui/tools/bash-output/style";
+import { reloadableTrace, unstyledShellOutput } from "../ui/tools/bash-output/settled";
 import type { BashExecutionMessage } from "./messages";
 import type { SessionManager } from "./session-manager";
 
@@ -320,18 +320,22 @@ export class BashRunner {
 		options?: { excludeFromContext?: boolean },
 	): BashExecutionMessage {
 		const meta = outputMeta().truncationFromSummary(result, { direction: "tail" }).minimized(result.minimized).get();
-		// Kept only when a reload can render from it: `ExecRun.setComplete` colors from a trace only under these conditions.
-		const traced =
-			result.trace?.formats?.length &&
-			!result.trace.historyTruncated &&
-			traceColorsExit(result.exitCode) &&
-			!unstyledShellOutput(result.cancelled, {
-				output: result.output,
-				truncation: meta?.truncation,
-				artifactError: meta?.artifactError,
-				minimized: meta?.minimized,
-				images: result.images,
-			});
+		// Kept only when a reload can render from it.
+		const trace =
+			result.trace &&
+			reloadableTrace(
+				result.trace,
+				result.exitCode,
+				unstyledShellOutput(result.cancelled, {
+					output: result.output,
+					truncation: meta?.truncation,
+					artifactError: meta?.artifactError,
+					minimized: meta?.minimized,
+					images: result.images,
+				}),
+			)
+				? result.trace
+				: undefined;
 		return {
 			role: "bashExecution",
 			command,
@@ -341,7 +345,7 @@ export class BashRunner {
 			truncated: result.truncated,
 			images: result.images,
 			meta,
-			trace: traced ? result.trace : undefined,
+			trace,
 			timestamp: Date.now(),
 			excludeFromContext: options?.excludeFromContext,
 		};

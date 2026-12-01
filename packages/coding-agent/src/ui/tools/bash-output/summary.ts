@@ -1,5 +1,6 @@
 import type { TspSpan, TspText } from "@oh-my-pi/pi-wire";
-import { filePathSpans } from "./list";
+import { pathSpans } from "../search-common";
+import { FILE_NAME_STYLE } from "./list";
 
 /** `git log` / `git show --stat` rows: commit headers, oneline hashes and diffstat rows. */
 export const GIT_SUMMARY = { kind: "summary" } as const;
@@ -31,8 +32,9 @@ function summaryRow(line: string): TspText {
 	// A rename that keeps a directory or suffix braces what changed (`lib/{a.ts => b.ts}`): one path.
 	const arrow = path.includes("{") || path.includes("}") ? -1 : path.indexOf(" => ");
 	const spans: TspSpan[] = [{ t: " " }];
-	if (arrow < 0) spans.push(...filePathSpans(path));
-	else spans.push(...filePathSpans(path.slice(0, arrow)), { t: " => " }, ...filePathSpans(path.slice(arrow + 4)));
+	const file = (part: string) => pathSpans(part, undefined, FILE_NAME_STYLE);
+	if (arrow < 0) spans.push(...file(path));
+	else spans.push(...file(path.slice(0, arrow)), { t: " => " }, ...file(path.slice(arrow + 4)));
 	spans.push({ t: note + row[2]! });
 	if (row[3]) spans.push({ t: row[3], s: "toolDiffAdded" });
 	if (row[4]) spans.push({ t: row[4], s: "toolDiffRemoved" });

@@ -114,6 +114,20 @@ export function highlightSpans(code: string, lang: string | undefined): Highligh
 	return mapCachedBlock(code, lang, firstBreak, copySourceLine) ?? uncachedSpans(code, lang);
 }
 
+/**
+ * Consecutive `bodies` highlighted as one run, so each row keeps the lexical state of those above
+ * it. A row's `heads` entry (a path, a line number) leads it as plain text, never grammar input.
+ */
+export function highlightRows(
+	bodies: readonly string[],
+	lang: string | undefined,
+	heads?: readonly string[],
+): HighlightedLine[] {
+	const rows = highlightSpans(bodies.join("\n"), lang);
+	if (heads) for (let i = 0; i < rows.length; i++) if (heads[i]) rows[i]!.unshift({ t: heads[i]! });
+	return rows;
+}
+
 function uncachedSpans(code: string, lang: string): HighlightedLine[] {
 	const reader = new SpanReader();
 	reader.read(nativeHighlight(code, lang, SENTINELS));

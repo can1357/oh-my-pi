@@ -160,7 +160,7 @@ export interface ShellTraceOutputContributor {
 	vpid?: number;
 	u?: number;
 	n?: number;
-	/** Stream the writer used before capture merged it into the entry's `fd`; absent when they are the same. */
+	/** {@link ShellTraceHistoryEvent.origin_fd}, for this fragment's writer. */
 	origin_fd?: number;
 }
 
@@ -389,6 +389,10 @@ function commandTag(value: unknown): value is ShellTraceCommandTag {
 	return record(value) && finite(value.run) && finite(value.vpid) && finite(value.seq);
 }
 
+function commandFormat(value: unknown): value is ShellTraceCommandFormat {
+	return record(value) && commandTag(value.command) && string(value.fmt) && optional(value, "exitOneOk", boolean);
+}
+
 function outputContributor(value: unknown): value is ShellTraceOutputContributor {
 	return (
 		record(value) &&
@@ -441,6 +445,7 @@ function historyEntry(value: unknown): value is ShellTraceHistoryEvent {
 		"iteration",
 		"iterations",
 		"fd",
+		"origin_fd",
 		"pid",
 	]) {
 		if (!optional(value, key, finite)) return false;
@@ -461,7 +466,6 @@ function historyEntry(value: unknown): value is ShellTraceHistoryEvent {
 		optional(value, "logicalEnd", boolean) &&
 		optional(value, "command", commandTag) &&
 		optional(value, "contributors", items => Array.isArray(items) && items.every(outputContributor)) &&
-		optional(value, "origin_fd", finite) &&
 		(value.kind !== "Output" || (string(value.text) && finite(value.fd))) &&
 		(value.kind !== "Assign" ||
 			(bytes(value.name) && bytes(value.value) && finite(value.full_len) && string(value.scope)))
@@ -488,15 +492,6 @@ export function isShellTrace(value: unknown): value is ShellTrace {
 		) &&
 		optional(value, "history", items => Array.isArray(items) && items.every(historyEntry)) &&
 		optional(value, "historyTruncated", boolean) &&
-		optional(
-			value,
-			"formats",
-			items =>
-				Array.isArray(items) &&
-				items.every(
-					(item: unknown) =>
-						record(item) && commandTag(item.command) && string(item.fmt) && optional(item, "exitOneOk", boolean),
-				),
-		)
+		optional(value, "formats", items => Array.isArray(items) && items.every(commandFormat))
 	);
 }

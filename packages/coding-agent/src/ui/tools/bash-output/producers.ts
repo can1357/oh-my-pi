@@ -3,7 +3,8 @@ import { type BashOutputFormat, shellOutputFormat } from "./format";
 
 type Event = ShellTraceHistoryEvent;
 
-function tagKey(tag: ShellTraceCommandTag): string {
+/** A command's identity in the trace: its run, process and sequence. */
+export function tagKey(tag: ShellTraceCommandTag): string {
 	return `${tag.run}:${tag.vpid}:${tag.seq}`;
 }
 

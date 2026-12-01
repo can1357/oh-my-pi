@@ -303,9 +303,12 @@ fn skip_option_value(tokens: &[String], index: usize) -> Option<usize> {
 	tokens.get(index + 1).map(|_| index + 2)
 }
 
-fn detect_subcommand(program: &str, args: &[String]) -> Option<String> {
+/// Where `program`'s subcommand sits in `args`, past its global options and
+/// their values: git (and yadm), cargo, and gh, whose subcommand decides what
+/// they print.
+pub(crate) fn subcommand_index<S: AsRef<str>>(program: &str, args: &[S]) -> Option<usize> {
 	match program {
-		"git" | "yadm" => first_non_global_arg(
+		"git" | "yadm" => non_global_arg_index(
 			args,
 			&["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--html-path"],
 			&[
@@ -321,7 +324,7 @@ fn detect_subcommand(program: &str, args: &[String]) -> Option<String> {
 			],
 			&[],
 		),
-		"cargo" => first_non_global_arg(
+		"cargo" => non_global_arg_index(
 			args,
 			&["-C", "--manifest-path", "--target-dir", "--config", "-Z", "--color", "--jobs", "-j"],
 			&[
@@ -337,6 +340,22 @@ fn detect_subcommand(program: &str, args: &[String]) -> Option<String> {
 			],
 			&["+"],
 		),
+		"gh" => non_global_arg_index(
+			args,
+			&["--repo", "-R", "--hostname", "--jq", "--template"],
+			&["--paginate", "--slurp", "--verbose"],
+			&[],
+		),
+		_ => None,
+	}
+}
+
+fn detect_subcommand(program: &str, args: &[String]) -> Option<String> {
+	if let Some(index) = subcommand_index(program, args) {
+		return Some(args[index].to_lowercase());
+	}
+	match program {
+		"git" | "yadm" | "cargo" | "gh" => None,
 		"docker" => first_non_global_arg(
 			args,
 			&[
@@ -351,12 +370,6 @@ fn detect_subcommand(program: &str, args: &[String]) -> Option<String> {
 				"--tlskey",
 			],
 			&["--debug", "-D", "--tls", "--tlsverify"],
-			&[],
-		),
-		"gh" => first_non_global_arg(
-			args,
-			&["--repo", "-R", "--hostname", "--jq", "--template"],
-			&["--paginate", "--slurp", "--verbose"],
 			&[],
 		),
 		// glab's clap-level globals are `-R`/`--repo` and `-g`/`--group`
@@ -502,16 +515,28 @@ fn first_non_global_arg(
 	flag_only: &[&str],
 	bare_prefixes: &[&str],
 ) -> Option<String> {
+	non_global_arg_index(args, flags_with_values, flag_only, bare_prefixes)
+		.map(|index| args[index].to_lowercase())
+}
+
+/// The index of the first argument that is not a global option or its value.
+fn non_global_arg_index<S: AsRef<str>>(
+	args: &[S],
+	flags_with_values: &[&str],
+	flag_only: &[&str],
+	bare_prefixes: &[&str],
+) -> Option<usize> {
 	let mut index = 0;
 	while let Some(arg) = args.get(index) {
+		let arg = arg.as_ref();
 		if arg == "--" {
-			return args.get(index + 1).map(|value| value.to_lowercase());
+			return (index + 1 < args.len()).then_some(index + 1);
 		}
 		if bare_prefixes.iter().any(|prefix| arg.starts_with(prefix)) {
 			index += 1;
 			continue;
 		}
-		if flag_only.contains(&arg.as_str()) {
+		if flag_only.contains(&arg) {
 			index += 1;
 			continue;
 		}
@@ -527,7 +552,7 @@ fn first_non_global_arg(
 			index += 1;
 			continue;
 		}
-		return Some(arg.to_lowercase());
+		return Some(index);
 	}
 	None
 }

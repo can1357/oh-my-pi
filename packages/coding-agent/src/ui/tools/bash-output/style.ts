@@ -1,6 +1,7 @@
-import { highlightSpans } from "@oh-my-pi/pi-tui/text/highlight";
+import { highlightRows, highlightSpans } from "@oh-my-pi/pi-tui/text/highlight";
 import type { TspSpan, TspText } from "@oh-my-pi/pi-wire";
 import { COLUMN_ELLIPSIS } from "../../../tools/streaming-output";
+import { earlierLinesText } from "../../styles/tools/frame";
 import { styleLspRows } from "../lsp-output";
 import { leadingJsonSpans } from "./json";
 import { stylePathRows } from "./list";
@@ -8,44 +9,7 @@ import { styleMatchRows, styleSearchRows } from "./search";
 import { styleSummaryRows } from "./summary";
 import type { BashDisplayFormat, BashRowFormat } from "./trace";
 
-const TERMINAL_CONTROL = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]|\r(?!\n)/;
 const LINE_BREAK = /\r?\n/;
-
-/** ANSI, cursor movement and binary controls belong to terminal replay, not a source-code grammar. */
-export function plainShellOutput(text: string): boolean {
-	return !TERMINAL_CONTROL.test(text);
-}
-
-/** What a settled run reports about its output; any of these, or cancellation, leaves it uncolored. */
-export interface SettledShellOutput {
-	readonly output?: string;
-	readonly truncation?: unknown;
-	readonly artifactError?: unknown;
-	readonly minimized?: unknown;
-	readonly images?: readonly unknown[];
-}
-
-/** The settled output is not what the command printed whole (cancelled, cut, rewritten, or with images or controls). */
-export function unstyledShellOutput(cancelled: boolean, settled: SettledShellOutput | undefined): boolean {
-	return (
-		cancelled ||
-		settled?.truncation !== undefined ||
-		settled?.artifactError !== undefined ||
-		settled?.minimized !== undefined ||
-		(settled?.images?.length ?? 0) > 0 ||
-		(settled?.output !== undefined && !plainShellOutput(settled.output))
-	);
-}
-
-/** A trace colors only a successful run, or one exiting 1 (`diff`, `grep` finding differences or nothing). */
-export function traceColorsExit(exitCode: number | undefined): boolean {
-	return exitCode === 0 || exitCode === 1;
-}
-
-/** The folded head of a tail-following output preview. */
-export function earlierLinesLabel(hidden: number): string {
-	return `… ${hidden} earlier ${hidden === 1 ? "line" : "lines"}`;
-}
 
 /**
  * `lines` styled under `format` from row `firstStyled` on. Earlier rows stay plain, but a string's
@@ -65,8 +29,7 @@ function styleBashRows(
 		if (start >= end) return;
 		if (typeof source === "string") {
 			// A folded preview may start inside a multiline string or comment.
-			const text = end === first + 1 ? lines[first]! : lines.slice(first, end).join("\n");
-			const colored = highlightSpans(text, source);
+			const colored = highlightRows(lines.slice(first, end), source);
 			for (let i = start; i < end; i++) rows[i] = colored[i - first]!;
 		} else if (source.kind === "lsp") {
 			styleLspRows(lines, rows, first, end, start);
@@ -136,7 +99,7 @@ export function styledBashOutput(
 /** Native text spans for the same tail window the terminal draws. */
 export function foldBashRows(rows: TspText[], previewLines?: number): { rows: TspText[]; spans: TspSpan[] } {
 	const hidden = previewLines === undefined ? 0 : Math.max(0, rows.length - previewLines);
-	const spans: TspSpan[] = hidden ? [{ t: earlierLinesLabel(hidden), s: "dim" }] : [];
+	const spans: TspSpan[] = hidden ? [{ t: earlierLinesText(hidden), s: "dim" }] : [];
 	for (let i = hidden; i < rows.length; i++) {
 		const row = rows[i]!;
 		if (i > 0) spans.push({ t: "\n" });

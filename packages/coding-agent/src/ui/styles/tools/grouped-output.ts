@@ -130,24 +130,18 @@ export function codeFrameStyler(
 				styled.set(first, theme.fg(color, replaceTabs(lines[first]!)));
 				continue;
 			}
-			let source = frame[3]!;
 			const start = i - 1;
-			const gutters = [lines[first]!.slice(0, lines[first]!.length - source.length)];
-			let n = Number(frame[2]);
-			while (i < group.length && group[i] === group[i - 1]! + 1) {
-				const line = lines[group[i]!]!;
-				const next = NUMBERED_ROW.exec(line);
-				if (!next || Number(next[2]) !== n + 1) break;
-				source += `\n${next[3]}`;
-				gutters.push(line.slice(0, line.length - next[3]!.length));
-				n++;
-				i++;
+			const bodies = [frame[3]!];
+			for (let n = Number(frame[2]) + 1; i < group.length && group[i] === group[i - 1]! + 1; n++, i++) {
+				const next = NUMBERED_ROW.exec(lines[group[i]!]!);
+				if (!next || Number(next[2]) !== n) break;
+				bodies.push(next[3]!);
 			}
 			cursor = group[i - 1]! + 1;
-			const code = highlightCode(replaceTabs(source), runLang, theme);
-			for (let j = start; j < i; j++) {
-				const offset = j - start;
-				styled.set(group[j]!, theme.fg(color, gutters[offset]!) + code[offset]!);
+			const code = highlightCode(replaceTabs(bodies.join("\n")), runLang, theme);
+			for (let k = 0; k < bodies.length; k++) {
+				const line = lines[group[start + k]!]!;
+				styled.set(group[start + k]!, theme.fg(color, line.slice(0, line.length - bodies[k]!.length)) + code[k]!);
 			}
 		}
 	}

@@ -8,10 +8,10 @@
 import { countNewlines } from "@oh-my-pi/pi-utils";
 import type { JSXNode } from "@oh-my-pi/pi-tui";
 import type { TspText } from "@oh-my-pi/pi-wire";
-import { PREVIEW_WINDOW_ROWS } from "../../styles/tools/frame";
+import { earlierLinesText, PREVIEW_WINDOW_ROWS } from "../../styles/tools/frame";
 import { RunOutput } from "../run";
 import { type DetectedJsonRows, detectJsonRows } from "./json";
-import { earlierLinesLabel, foldBashRows, styledBashOutput } from "./style";
+import { foldBashRows, styledBashOutput } from "./style";
 import type { BashDisplayFormat } from "./trace";
 
 /** Theme-independent styled rows behind an output node, so the terminal does not style them again. */
@@ -32,10 +32,7 @@ export function BashRunOutput(props: {
 }): JSXNode {
 	let { format } = props;
 	const preview = props.expanded ? undefined : props.previewLines;
-	if (!format && props.detectJson) {
-		const limit = preview === undefined ? undefined : Math.max(preview, PREVIEW_WINDOW_ROWS);
-		format = detectJsonRows(props.output, limit, props.columnCut);
-	}
+	if (!format && props.detectJson) format = detectJsonRows(props.output, preview, props.columnCut);
 	if (!format) return <RunOutput output={props.output} role={props.role} previewLines={props.previewLines} />;
 	// A code block cannot leave cut rows plain, so cut source is styled row by row as well.
 	if (typeof format === "object" || props.columnCut) {
@@ -64,7 +61,7 @@ export function BashRunOutput(props: {
 			lang={format}
 			text={props.output}
 			wrap
-			folds={hidden > 0 ? [{ from: 1, to: hidden, label: earlierLinesLabel(hidden) }] : undefined}
+			folds={hidden > 0 ? [{ from: 1, to: hidden, label: earlierLinesText(hidden) }] : undefined}
 		/>
 	);
 }

@@ -26,7 +26,7 @@ import { type EvalTerm, type EvalTermCell, formatMcpProgress, highlightLanguage,
 import { styledModelBadge } from "./agent-common";
 import { resultPictures, withoutDrawnPlaceholders } from "./file-common";
 import { codeCellRows } from "./code-cell";
-import { bracketed, frameInner, PREVIEW_WINDOW_ROWS } from "./frame";
+import { bracketed, frameInner, PREVIEW_WINDOW_ROWS, visualTail } from "./frame";
 import { COLLAPSED_TREE, EXPANDED_TREE, jsonTreeRows } from "./json-tree";
 import { defineToolLook, isExpanded, toolProps } from "./look";
 
@@ -242,20 +242,6 @@ function statusRows(theme: Theme, events: readonly EvalStatusEvent[], expanded: 
 		for (const line of lines.slice(1)) rows.push(`${cont}${line}`);
 	});
 	return rows;
-}
-
-/** Wrap rows at `width` and keep the last `limit` visual rows; the skipped count. */
-function visualTail(lines: readonly string[], limit: number, width: number): { rows: string[]; skipped: number } {
-	const rows: string[] = [];
-	for (const line of lines) {
-		const wrapped = wrap(line, Math.max(1, width));
-		rows.push(...(wrapped.length > 0 ? wrapped : [""]));
-	}
-	if (rows.length <= limit) return { rows, skipped: 0 };
-	return {
-		rows: rows.slice(rows.length - limit),
-		skipped: rows.length - limit,
-	};
 }
 
 /** A cell's output rows (text in the output or error color, views as trees / Markdown), tail-capped while collapsed. */

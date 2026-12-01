@@ -247,8 +247,30 @@ export function capLines(theme: Theme, lines: readonly string[], max: number): s
 	if (lines.length <= max) return [...lines];
 	const visible = max <= 1 ? [] : lines.slice(lines.length - (max - 1));
 	const hidden = lines.length - visible.length;
-	const marker = theme.fg("dim", `… ${hidden} earlier ${hidden === 1 ? "line" : "lines"}`);
-	return [`${marker} ${expandHint(theme)}`, ...visible];
+	return [`${theme.fg("dim", earlierLinesText(hidden))} ${expandHint(theme)}`, ...visible];
+}
+
+/** The marker standing for the `hidden` lines above a tail-following preview. */
+export function earlierLinesText(hidden: number): string {
+	return `… ${hidden} earlier ${hidden === 1 ? "line" : "lines"}`;
+}
+
+/** Wrap rows at `width` and keep the last `limit` visual rows; the skipped count. */
+export function visualTail(
+	lines: readonly string[],
+	limit: number,
+	width: number,
+): { rows: string[]; skipped: number } {
+	const rows: string[] = [];
+	for (const line of lines) {
+		const wrapped = wrap(line, Math.max(1, width));
+		rows.push(...(wrapped.length > 0 ? wrapped : [""]));
+	}
+	if (rows.length <= limit) return { rows, skipped: 0 };
+	return {
+		rows: rows.slice(rows.length - limit),
+		skipped: rows.length - limit,
+	};
 }
 
 /**

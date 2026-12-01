@@ -1,12 +1,12 @@
+import { highlightSpans } from "@oh-my-pi/pi-tui/text/highlight";
 import { classifyJsonPrefix, jsonContainerEnd } from "@oh-my-pi/pi-utils";
 import type { TspSpan, TspText } from "@oh-my-pi/pi-wire";
 import { COLUMN_ELLIPSIS } from "../../../tools/streaming-output";
+import { PREVIEW_WINDOW_ROWS } from "../../styles/tools/frame";
 
 // Reject prose and bracketed log levels before scanning for a closing delimiter.
 const JSON_START = /^([ \t]*)(?:\{[ \t]*["}]|\[[ \t]*(?:[[{"\]\d-]|true|false|null))/;
 const ANY_JSON_LINE = new RegExp(JSON_START.source, "m");
-// Once validated, the only gaps between these tokens are punctuation.
-const JSON_TOKEN = /"(?:[^"\\]|\\[\s\S])*"|[-+\d.eE]+|true|false|null|[ \t\r]+/g;
 
 /** Color just the first container. Its suffix is output, not input to the JSON grammar. */
 export function leadingJsonSpans(line: string, columnCut: boolean): TspSpan[] | undefined {
@@ -18,19 +18,7 @@ export function leadingJsonSpans(line: string, columnCut: boolean): TspSpan[] | 
 	const json = line.slice(0, end);
 	if (classifyJsonPrefix(json) !== "complete") return undefined;
 
-	const spans: TspSpan[] = [];
-	let cursor = 0;
-	for (let match = JSON_TOKEN.exec(json); match; match = JSON_TOKEN.exec(json)) {
-		const token = match[0];
-		const c = token[0];
-		if (cursor < match.index) spans.push({ t: json.slice(cursor, match.index), s: "syntaxPunctuation" });
-		if (c === '"') spans.push({ t: token, s: "syntaxString" });
-		else if (c === " " || c === "\t" || c === "\r") spans.push({ t: token });
-		else if (c === "t" || c === "f" || c === "n") spans.push({ t: token, s: "syntaxKeyword" });
-		else spans.push({ t: token, s: "syntaxNumber" });
-		cursor = JSON_TOKEN.lastIndex;
-	}
-	if (cursor < json.length) spans.push({ t: json.slice(cursor), s: "syntaxPunctuation" });
+	const spans = highlightSpans(json, "json")[0]!;
 	if (end < line.length) spans.push({ t: line.slice(end) });
 	return spans;
 }
@@ -40,12 +28,16 @@ export interface DetectedJsonRows {
 	readonly rows: TspText[];
 }
 
-/** Inspect the visible tail first. Don't split or tokenize hidden output to decide on a plain pane. */
+/**
+ * Inspect the rows either view can show (the `previewLines` fold or the terminal's taller tail window;
+ * all of them when open). Don't split or tokenize hidden output to decide on a plain pane.
+ */
 export function detectJsonRows(
 	text: string,
-	limit: number | undefined,
+	previewLines: number | undefined,
 	columnCut = false,
 ): DetectedJsonRows | undefined {
+	const limit = previewLines === undefined ? undefined : Math.max(previewLines, PREVIEW_WINDOW_ROWS);
 	if (limit === undefined && !ANY_JSON_LINE.test(text)) return undefined;
 	let rows: TspText[] | undefined;
 	let end = text.length;

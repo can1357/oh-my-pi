@@ -1,6 +1,6 @@
-import { highlightSpans, supportsLanguage } from "@oh-my-pi/pi-tui/text/highlight";
-import { languageFromPath } from "@oh-my-pi/pi-tui/text/lang";
+import { highlightRows, supportsLanguage } from "@oh-my-pi/pi-tui/text/highlight";
 import type { TspText } from "@oh-my-pi/pi-wire";
+import { fileLanguage } from "./bash-output/file";
 
 /** Location header and numbered context from formatLocationWithContext. */
 export const LSP_LOCATION = /^ {2}(.+):(\d+):(\d+)$/;
@@ -19,8 +19,9 @@ export function styleLspRows(
 	for (let i = from; i < until; i++) {
 		const line = lines[i]!;
 		const location = LSP_LOCATION.exec(line);
-		const lang = location ? languageFromPath(location[1]!) : !noClosingFence && HOVER_FENCE.exec(line)?.[1];
-		if (!lang || !supportsLanguage(lang)) continue;
+		const fence = !location && !noClosingFence && HOVER_FENCE.exec(line)?.[1];
+		const lang = location ? fileLanguage(location[1]!) : fence && supportsLanguage(fence) ? fence : undefined;
+		if (!lang) continue;
 
 		const first = i + 1;
 		let end = first;
@@ -37,14 +38,11 @@ export function styleLspRows(
 		if (end <= firstStyled || end === first) continue;
 
 		const code = lines.slice(first, end);
-		if (location) {
-			for (let k = 0; k < code.length; k++) code[k] = LSP_CONTEXT.exec(code[k]!)![2]!;
-		}
-		const styled = highlightSpans(code.join("\n"), lang);
-		for (let k = Math.max(first, firstStyled); k < end; k++) {
-			const spans = styled[k - first]!;
-			const raw = lines[k]!;
-			rows[k] = location ? [{ t: raw.slice(0, raw.length - code[k - first]!.length) }, ...spans] : spans;
-		}
+		const heads = location
+			? code.map(raw => raw.slice(0, raw.length - LSP_CONTEXT.exec(raw)![2]!.length))
+			: undefined;
+		if (heads) for (let k = 0; k < code.length; k++) code[k] = code[k]!.slice(heads[k]!.length);
+		const styled = highlightRows(code, lang, heads);
+		for (let k = Math.max(first, firstStyled); k < end; k++) rows[k] = styled[k - first]!;
 	}
 }

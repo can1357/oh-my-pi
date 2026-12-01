@@ -22,7 +22,7 @@ import { expandKeyLabel, keyLabel } from "../../keys/hints";
 import type { ExecRunTerm } from "../../transcript/exec-run";
 import { findChild, styledBashRows } from "../tools/bash";
 import { imageLink } from "../tools/file-common";
-import { PREVIEW_WINDOW_ROWS as PREVIEW_ROWS } from "../tools/frame";
+import { PREVIEW_WINDOW_ROWS as PREVIEW_ROWS, visualTail } from "../tools/frame";
 import { toolProps } from "../tools/look";
 
 /** A full-width rule with an optional label after three rule cells. */
@@ -61,13 +61,10 @@ function paintExecRun(node: UiNode, cx: PaintContext): Block {
 	if (!expanded && lines.length > PREVIEW_ROWS) lines = lines.slice(-PREVIEW_ROWS);
 	if (!styled && !term.styled) lines = lines.map(line => theme.fg("muted", line));
 	if (lines.length > 0) {
-		const wrapped = lines.flatMap(line => {
-			const parts = wrap(line, inner);
-			return parts.length > 0 ? parts : [""];
-		});
-		const shown = expanded ? wrapped : wrapped.slice(-PREVIEW_ROWS);
 		rows.push("");
-		for (const row of shown) rows.push(pad + row);
+		for (const row of visualTail(lines, expanded ? Number.POSITIVE_INFINITY : PREVIEW_ROWS, inner).rows) {
+			rows.push(pad + row);
+		}
 	}
 	const pictures = cx.images && term.images.length > 0 ? node.children().filter(child => child.kind === "image") : [];
 	term.images.forEach((image, index) => {

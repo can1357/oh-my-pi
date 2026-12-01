@@ -1,6 +1,6 @@
-import { highlightSpans } from "@oh-my-pi/pi-tui/text/highlight";
+import { highlightRows } from "@oh-my-pi/pi-tui/text/highlight";
 import type { TspText } from "@oh-my-pi/pi-wire";
-import { fileLanguage, styleMatchBody } from "./file";
+import { fileLanguage } from "./file";
 
 /** Search rows prefixed `N:` / `path:N:` (context rows `N-` / `path-N-`), or `cat -n` rows (`     N<TAB>`). */
 export interface NumberedSearchOutput {
@@ -53,8 +53,9 @@ function contextStart(line: string, path: string | undefined, number: number): n
 export function styleMatchRows(lines: readonly string[], rows: TspText[], start: number, end: number): void {
 	for (let i = start; i < end; i++) {
 		const line = lines[i]!;
-		const match = PATH_PREFIX.exec(line);
-		if (match) rows[i] = styleMatchBody(line, match[0].length, fileLanguage(match[1]!));
+		const head = PATH_PREFIX.exec(line);
+		const language = head && head[0].length < line.length ? fileLanguage(head[1]!) : undefined;
+		if (language) rows[i] = highlightRows([line.slice(head![0].length)], language, [head![0]])[0]!;
 	}
 }
 
@@ -105,12 +106,14 @@ export function styleSearchRows(
 
 		const language = path === undefined ? format.language : fileLanguage(path);
 		if (!language || runEnd <= firstStyled) continue;
-		const block = highlightSpans(starts.map((start, k) => lines[runFirst + k]!.slice(start)).join("\n"), language);
-		for (let k = Math.max(0, firstStyled - runFirst); k < starts.length; k++) {
-			const line = lines[runFirst + k]!;
-			const start = starts[k]!;
-			if (start === line.length) continue;
-			rows[runFirst + k] = [{ t: line.slice(0, start) }, ...block[k]!];
+		const run = lines.slice(runFirst, runEnd);
+		const block = highlightRows(
+			run.map((line, k) => line.slice(starts[k])),
+			language,
+			run.map((line, k) => line.slice(0, starts[k])),
+		);
+		for (let k = Math.max(0, firstStyled - runFirst); k < run.length; k++) {
+			if (starts[k] !== run[k]!.length) rows[runFirst + k] = block[k]!;
 		}
 	}
 }

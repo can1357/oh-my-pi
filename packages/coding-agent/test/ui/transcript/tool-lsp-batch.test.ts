@@ -1,38 +1,12 @@
 import { expect, test } from "bun:test";
-import { createRoot, isUiNode } from "@oh-my-pi/pi-tui";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
-import { cellRow } from "@oh-my-pi/pi-tui/testing/cells";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
-import { ToolBlock } from "../../../src/ui/transcript/tool-block";
-import { toolCall, type ToolTextInput } from "../../helpers/tool-text";
+import { textColors, tokenColor, type ToolTextInput, toolCall, withToolBlock } from "../../helpers/tool-text";
 
-const theme = loadThemeSync("dark");
-const env = staticEnvironment(theme);
+const env = staticEnvironment(loadThemeSync("dark"));
 
 function card(input: ToolTextInput): readonly string[] {
-	const call = toolCall(input);
-	return createRoot(dispose => {
-		try {
-			const node = ToolBlock({ call });
-			if (!isUiNode(node)) throw new Error("Expected a transcript tool node");
-			return paintNode(env, node, 100).rows;
-		} finally {
-			dispose();
-		}
-	});
-}
-
-function colors(rows: readonly string[], text: string): string[] {
-	const row = rows.find(line => Bun.stripANSI(line).includes(text));
-	if (!row) throw new Error(`Missing transcript text: ${text}`);
-	const start = Bun.stripANSI(row).indexOf(text);
-	return cellRow(row)
-		.slice(start, start + text.length)
-		.map(cell => cell.fg);
-}
-
-function tokenColor(token: string): string {
-	return cellRow(theme.fg(token, "x"))[0]!.fg;
+	return withToolBlock(toolCall(input), tree => paintNode(env, tree, 100).rows);
 }
 
 test("an LSP batch colors fenced hover and reference context in the result fileâ€™s language, not its metadata", () => {
@@ -66,11 +40,11 @@ test("an LSP batch colors fenced hover and reference context in the result fileâ
 	const folded = bash(command);
 	const keyword = tokenColor("syntaxKeyword");
 	const string = tokenColor("syntaxString");
-	expect(colors(folded, "5: fn render")[3]).toBe(keyword);
-	expect(colors(folded, "8: def not_code")[3]).toBe(string);
-	expect(colors(folded, "8: def not_code")[0]).not.toBe(string);
-	expect(new Set(colors(folded, "note: index incomplete")).size).toBe(1);
-	expect(colors(bash(command, true), "const continued")[0]).toBe(tokenColor("syntaxComment"));
+	expect(textColors(folded, "5: fn render")[3]).toBe(keyword);
+	expect(textColors(folded, "8: def not_code")[3]).toBe(string);
+	expect(textColors(folded, "8: def not_code")[0]).not.toBe(string);
+	expect(new Set(textColors(folded, "note: index incomplete")).size).toBe(1);
+	expect(textColors(bash(command, true), "const continued")[0]).toBe(tokenColor("syntaxComment"));
 	// The presence of LSP dispatches is not enough to attribute mixed stdout to those calls.
-	expect(new Set(colors(bash(`${command}; cat report.txt`), "5: fn render")).size).toBe(1);
+	expect(new Set(textColors(bash(`${command}; cat report.txt`), "5: fn render")).size).toBe(1);
 });

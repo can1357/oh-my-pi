@@ -7,7 +7,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { afterAll, describe, expect, test } from "bun:test";
-import { RunTrace, Shell } from "@oh-my-pi/pi-natives";
 import { createRoot, isUiNode } from "@oh-my-pi/pi-tui";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { cellRow, firstCellDiff } from "@oh-my-pi/pi-tui/testing/cells";
@@ -24,10 +23,10 @@ import { highlightSpans } from "@oh-my-pi/pi-tui/text/highlight";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { isShellTrace } from "@oh-my-pi/pi-wire";
 import type { BashOutputTerm } from "../../../src/ui/tools/bash-output/output";
 import "../../../src/ui/styles/transcript/exec-run";
 import { type ExecCompletion, ExecRun, ExecRunBlock } from "../../../src/ui/transcript/exec-run";
+import { runTraced } from "../../helpers/tool-text";
 
 // This file publishes corpus themes as the active theme; put the previous one back for later files.
 const restoreTheme = currentTheme();
@@ -112,12 +111,17 @@ async function caseFailures(corpusCase: CorpusCase): Promise<string[]> {
 	return failures;
 }
 
+const dark = loadThemeSync("dark");
+const darkEnv = staticEnvironment(dark);
+
 function runView(run: ExecRun) {
 	const tree = createRoot(() => ExecRunBlock({ run }));
 	if (!isUiNode(tree)) throw new Error("expected a run node");
 	const role = `omp.tool.${run.kind}.output`;
 	return {
 		tree,
+		/** The block's rows at 80 columns in the dark theme. */
+		rows: () => paintNode(darkEnv, tree, 80).rows,
 		output: () =>
 			tree
 				.children()[0]
@@ -129,7 +133,7 @@ function runView(run: ExecRun) {
 if (!Bun.env.PI_UI_SCREEN_RUNNER) {
 	test("a folded user file read keeps its lexical context and exposes plain source to native clients", () => {
 		const run = new ExecRun({ kind: "bash", source: "cat test.ts" });
-		const { tree, output } = runView(run);
+		const { rows, output } = runView(run);
 		const lines = Array.from({ length: 25 }, (_, i) => `const row${i} = ${i};`);
 		lines[0] = "/* row0";
 		lines[24] += " */";
@@ -137,25 +141,22 @@ if (!Bun.env.PI_UI_SCREEN_RUNNER) {
 		run.appendOutput(source);
 		expect(output()?.kind).toBe("code");
 		run.setComplete(0, false, { output: source });
-		const theme = loadThemeSync("dark");
-		const env = staticEnvironment(theme);
-		const rows = paintNode(env, tree, 80).rows;
-		expect(rows.some(row => Bun.stripANSI(row).includes("/* row0"))).toBe(false);
-		expect(rows.find(row => Bun.stripANSI(row).includes("const row24"))).toContain(theme.fgSgr("syntaxComment"));
+		const folded = rows();
+		expect(folded.some(row => Bun.stripANSI(row).includes("/* row0"))).toBe(false);
+		expect(folded.find(row => Bun.stripANSI(row).includes("const row24"))).toContain(dark.fgSgr("syntaxComment"));
 		run.setExpanded(true);
-		expect(paintNode(env, tree, 80).rows.some(row => Bun.stripANSI(row).includes("/* row0"))).toBe(true);
+		expect(rows().some(row => Bun.stripANSI(row).includes("/* row0"))).toBe(true);
 		expect(output()?.props()).toMatchObject({ text: source });
 	});
 
 	test("a user command colors a complete leading JSON array, not a partial stream or later prose", () => {
 		const run = new ExecRun({ kind: "bash", source: "my-report" });
-		const { tree, output } = runView(run);
+		const { rows, output } = runView(run);
 		run.appendOutput('progress\n["value"');
 		expect(output()?.kind).toBe("ansi");
 		run.appendOutput(", 7] done");
-		const theme = loadThemeSync("dark");
-		const row = paintNode(staticEnvironment(theme), tree, 80).rows.find(r => Bun.stripANSI(r).includes("] done"));
-		expect(row).toContain(theme.fg("syntaxNumber", "7"));
+		const row = rows().find(r => Bun.stripANSI(r).includes("] done"));
+		expect(row).toContain(dark.fg("syntaxNumber", "7"));
 		run.setComplete(0, false, { output: 'message ["value", 7]' });
 		expect(output()?.kind).toBe("ansi");
 	});
@@ -174,16 +175,15 @@ if (!Bun.env.PI_UI_SCREEN_RUNNER) {
 
 	test("an unclassified PTY switches from JSON colors back to the program's own colors", async () => {
 		const run = new ExecRun({ kind: "bash", source: "my-report" });
-		const { tree, output } = runView(run);
+		const { rows, output } = runView(run);
 		await run.appendPtyChunk("[true]\r\n");
 		expect(output()?.props()).toMatchObject({
 			text: "[true]",
-			spans: expect.arrayContaining([{ t: "true", s: "syntaxKeyword" }]),
+			spans: highlightSpans("[true]", "json")[0],
 		});
 		await run.appendPtyChunk("\x1b[31m[false]\x1b[0m");
 		expect(output()?.kind).toBe("ansi");
-		const rows = paintNode(staticEnvironment(loadThemeSync("dark")), tree, 80).rows;
-		const red = rows.find(row => Bun.stripANSI(row).includes("[false]"))!;
+		const red = rows().find(row => Bun.stripANSI(row).includes("[false]"))!;
 		expect(cellRow(red)[Bun.stripANSI(red).indexOf("[false]")]?.fg).toBe("p1");
 	});
 
@@ -192,21 +192,14 @@ if (!Bun.env.PI_UI_SCREEN_RUNNER) {
 		await Bun.write(dir.join("a.ts"), "const answer = 1;\n");
 		await Bun.write(dir.join("b.py"), "def answer():\n");
 		const command = `cd ${JSON.stringify(dir.path())} && echo notice; for f in a.ts b.py; do cat $f; done`;
-		const trace = new RunTrace(command);
-		let output = "";
-		await new Shell().run({ command, cwd: dir.path(), trace }, (_err, chunk) => {
-			output += chunk;
-		});
-		const snapshot: unknown = JSON.parse(trace.snapshot());
-		if (!isShellTrace(snapshot)) throw new Error("invalid native trace");
+		const { text: output, snapshot } = await runTraced(command, dir.path());
 		const run = new ExecRun({ kind: "bash", source: command });
 		run.setComplete(0, false, { output, trace: snapshot });
-		const theme = loadThemeSync("dark");
-		const rows = paintNode(staticEnvironment(theme), runView(run).tree, 80).rows;
+		const rows = runView(run).rows();
 		const row = (text: string) => rows.find(line => Bun.stripANSI(line).includes(text)) ?? "";
-		expect(row("const answer")).toContain(theme.fgSgr("syntaxKeyword"));
-		expect(row("def answer")).toContain(theme.fgSgr("syntaxKeyword"));
-		expect(row("notice")).not.toContain(theme.fgSgr("syntaxKeyword"));
+		expect(row("const answer")).toContain(dark.fgSgr("syntaxKeyword"));
+		expect(row("def answer")).toContain(dark.fgSgr("syntaxKeyword"));
+		expect(row("notice")).not.toContain(dark.fgSgr("syntaxKeyword"));
 	});
 
 	test("a user search keeps only source colored after filtering and clipping numbered matches", () => {
@@ -216,18 +209,17 @@ if (!Bun.env.PI_UI_SCREEN_RUNNER) {
 		});
 		const source = "17:    pass";
 		run.setComplete(0, false, { output: source });
-		const { tree } = runView(run);
-		const theme = loadThemeSync("dark");
-		const rows = paintNode(staticEnvironment(theme), tree, 80).rows;
-		const match = rows.find(line => Bun.stripANSI(line).includes(source));
+		const match = runView(run)
+			.rows()
+			.find(line => Bun.stripANSI(line).includes(source));
 		if (!match) throw new Error("missing search result");
-		expect(match).toContain(theme.fgSgr("syntaxKeyword"));
-		expect(match.indexOf("17:")).toBeLessThan(match.indexOf(theme.fgSgr("syntaxKeyword")));
+		expect(match).toContain(dark.fgSgr("syntaxKeyword"));
+		expect(match.indexOf("17:")).toBeLessThan(match.indexOf(dark.fgSgr("syntaxKeyword")));
 	});
 
 	test("controls are detected before sanitation; only plain PTY replay can be highlighted", async () => {
 		const run = new ExecRun({ kind: "bash", source: "cat test.py" });
-		const { tree, output } = runView(run);
+		const { rows, output } = runView(run);
 		await run.appendPtyChunk("x = 1\r");
 		expect(output()?.kind).toBe("ansi");
 		await run.appendPtyChunk("\n");
@@ -236,8 +228,7 @@ if (!Bun.env.PI_UI_SCREEN_RUNNER) {
 		await run.appendPtyChunk("\x1b[31mred\x1b[0m");
 		expect(output()?.kind).toBe("ansi");
 		run.setComplete(0, false);
-		const rows = paintNode(staticEnvironment(loadThemeSync("dark")), tree, 80).rows;
-		const red = rows.find(row => Bun.stripANSI(row).includes("red"))!;
+		const red = rows().find(row => Bun.stripANSI(row).includes("red"))!;
 		expect(cellRow(red)[Bun.stripANSI(red).indexOf("red")]?.fg).toBe("p1");
 
 		const plainRun = new ExecRun({ kind: "bash", source: "cat test.py" });

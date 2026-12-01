@@ -295,6 +295,42 @@ mod xargs;
 #[cfg(feature = "util.yes")]
 mod yes;
 
+/// The spellings (`-e`, `--regexp`) of `command`'s options whose value can
+/// be the next word: they take a value, require at least one, and accept it
+/// without `=`.
+#[cfg(feature = "util.grep")]
+fn separate_value_flags(command: &clap::Command) -> std::collections::HashSet<String> {
+	let mut flags = std::collections::HashSet::new();
+	for arg in command.get_arguments() {
+		let required = arg.get_num_args().is_none_or(|n| n.min_values() > 0);
+		if !arg.get_action().takes_values() || arg.is_require_equals_set() || !required {
+			continue;
+		}
+		let shorts = arg.get_short().into_iter().chain(arg.get_all_short_aliases().unwrap_or_default());
+		flags.extend(shorts.map(|short| format!("-{short}")));
+		let longs = arg.get_long().into_iter().chain(arg.get_all_aliases().unwrap_or_default());
+		flags.extend(longs.map(|long| format!("--{long}")));
+	}
+	flags
+}
+
+/// `flag` of the `grep` or `rg` builtin takes the next word as its value
+/// (`-e PAT`, `--max-count N`, `-t ts`): how a reader of their argv tells a
+/// flag's value from the pattern or a file. From each utility's clap
+/// definition.
+#[cfg(feature = "util.rg")]
+pub fn search_flag_takes_value(utility: &str, flag: &str) -> bool {
+	match utility {
+		"grep" => grep::VALUE_FLAGS.contains(flag),
+		"rg" => rg::VALUE_FLAGS.contains(flag),
+		_ => false,
+	}
+}
+
+/// omp's language registry (file extensions and language names → language),
+/// from the AST engine the `ast-grep` builtin runs on.
+#[cfg(feature = "util.ast-grep")]
+pub use omp_ast::SupportLang;
 pub use duration::parse_duration;
 pub use host::{panic_scope_active, rayon_global_pool_available, set_rayon_global_pool_available};
 /// The process table the process builtins read, and the liveness state of an

@@ -1,25 +1,20 @@
 import { expect, test } from "bun:test";
 import type { TspText } from "@oh-my-pi/pi-wire";
-import { shellOutputFormat } from "../../../../src/ui/tools/bash-output/format";
-import { styledBashOutput } from "../../../../src/ui/tools/bash-output/style";
-
-/** Rows as the renderer draws the shell's format class `fmt`. */
-function styled(fmt: string, lines: string[]) {
-	const source = shellOutputFormat(fmt);
-	if (!source) throw new Error(`No renderer for ${fmt}`);
-	return styledBashOutput(lines.join("\n"), source, undefined).rows;
-}
+import { styledAs } from "../../../helpers/tool-text";
 
 test("a date and subject after a commit hash stay plain, even when they resemble a stat", () => {
 	const tail = " 2026-04-23 subject | 1 +";
 	const lines = [`abcd123${tail}`, `    abcd123${tail}`, `abcd123z${tail}`];
-	expect(styled("summary", lines)).toEqual([[{ t: "abcd123", s: "accent" }, { t: tail }], ...lines.slice(1)]);
+	expect(styledAs("summary", lines.join("\n")).rows).toEqual([
+		[{ t: "abcd123", s: "accent" }, { t: tail }],
+		...lines.slice(1),
+	]);
 });
 
 test("a diffstat bar in commit prose stays plain", () => {
 	const bar = " src/a | 2 +-";
 	const lines = [bar, `   ${bar}`, `${bar} prose`];
-	const rows = styled("summary", lines);
+	const { rows } = styledAs("summary", lines.join("\n"));
 	expect(rows[0]).toContainEqual({ t: "+", s: "toolDiffAdded" });
 	expect(rows[0]).toContainEqual({ t: "-", s: "toolDiffRemoved" });
 	expect(rows.slice(1)).toEqual(lines.slice(1));
@@ -52,7 +47,7 @@ function pathsOf(row: TspText): string | string[] {
 }
 
 test("diffstat rows style each path and keep a --compact-summary note out of it", () => {
-	expect(styled("summary", DIFFSTAT).map(pathsOf)).toEqual([
+	expect(styledAs("summary", DIFFSTAT.join("\n")).rows.map(pathsOf)).toEqual([
 		["added.rs"],
 		["dir with space/f | g.ts"],
 		["img.bin"],
@@ -68,7 +63,7 @@ test("diffstat rows style each path and keep a --compact-summary note out of it"
 });
 
 test("a body line that reads like a hash stays prose: a hash has a digit", () => {
-	expect(styled("summary", ["added more tests", "deadbe7 fix"])).toEqual([
+	expect(styledAs("summary", "added more tests\ndeadbe7 fix").rows).toEqual([
 		"added more tests",
 		[{ t: "deadbe7", s: "accent" }, { t: " fix" }],
 	]);

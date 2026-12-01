@@ -27,8 +27,8 @@ import {
 import { spotlightDetails } from "../../tools/details/spotlight";
 import { extractFlatShellCommandSegments, extractLeadingCdTarget } from "../../tools/shell-tokenize";
 import { BashRunOutput } from "./bash-output/output";
+import { unstyledShellOutput } from "./bash-output/settled";
 import { bashOutputFormat } from "./bash-output/source";
-import { plainShellOutput } from "./bash-output/style";
 import { type BashDisplayFormat, tracedBashOutput } from "./bash-output/trace";
 import { resultText } from "./default";
 import type { ToolHead, ToolPresenter, ToolResult, ToolView, ToolViewState } from "./contract";
@@ -605,15 +605,17 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 				((!isError && (runStateValue === "done" || runStateValue === "running")) || differencesOnly) &&
 				!details?.service &&
 				!details?.async &&
-				!meta?.minimized &&
-				!meta?.artifactError &&
-				!meta?.truncation &&
 				!spotlightDetails(details)?.original &&
 				(dispatches.length === 0 || lspBatch) &&
 				!result.content.some(block => block.type === "image") &&
 				output.length > 0 &&
 				output !== EMPTY_SUCCESS_OUTPUT &&
-				plainShellOutput(raw);
+				!unstyledShellOutput(false, {
+					output: raw,
+					truncation: meta?.truncation,
+					artifactError: meta?.artifactError,
+					minimized: meta?.minimized,
+				});
 			let outputFormat: BashDisplayFormat | undefined;
 			if (canHighlight && lspBatch) {
 				outputFormat = { kind: "lsp" };
