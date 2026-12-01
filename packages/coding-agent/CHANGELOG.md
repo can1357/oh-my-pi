@@ -27,6 +27,7 @@
 - A pasted or dropped image or video shows its chip at once, with a spinner and a progress bar while it loads, instead of holding your typing until it is ready; Enter waits for it and sends it attached
 - Spotlight shows line ranges the agent picks, and source it prints through the shell, whole only up to ~3k characters (was ~12k) and outlines source reads past ~3k; a wider range is cut to the lines the call's intent asks for. Edit results collapse the rows the edit itself wrote.
 - The linux-x64 standalone binary is smaller: it embeds one native addon instead of separate AVX2 and baseline builds.
+- Background job results, notices, and IRC messages that reach an idle agent within a second of each other start one turn together instead of a turn each
 - Auto-QA reports now strip emails, UUIDs, tokens, URL credentials, IP and MAC addresses, long opaque IDs, and `local://` names before they are stored or sent
 - Grep, AST grep, and LSP hover previews skip highlighting hidden output that cannot affect the visible rows. Expanded grep now shows the first match even when one file's context exceeds the preview limit ([#21200](https://github.com/can1357/oh-my-pi/pull/21200) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
 - Folded shell output skips wrapping short hidden lines while preserving the displayed row count ([#21199](https://github.com/can1357/oh-my-pi/pull/21199) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
