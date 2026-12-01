@@ -336,10 +336,9 @@ describe("queued message preparation", () => {
 			commit: () => [],
 			onDelivered: () => agent.setSystemPrompt(["new"]),
 		});
-		const unsubscribe = agent.subscribe(event => {
-			if (event.type !== "turn_end") return;
-			unsubscribe();
-			agent.steer(createUserMessage("steering"));
+		agent.setOnBeforeYield(() => {
+			agent.setOnBeforeYield(undefined);
+			agent.steer(user("steering"));
 		});
 
 		await agent.prompt("ordinary");
@@ -357,10 +356,9 @@ describe("queued message preparation", () => {
 			commit: () => [],
 			onDelivered: () => agent.setSystemPrompt(["new"]),
 		});
-		const unsubscribe = agent.subscribe(event => {
-			if (event.type !== "turn_end") return;
-			unsubscribe();
-			agent.steer(createUserMessage("steering"));
+		agent.setOnBeforeYield(() => {
+			agent.setOnBeforeYield(undefined);
+			agent.steer(user("steering"));
 		});
 
 		await agent.prompt("ordinary");
