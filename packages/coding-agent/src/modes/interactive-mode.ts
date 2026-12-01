@@ -3430,6 +3430,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				"display.collapseCompacted",
 				"display.showTokenUsage",
 				"display.showTurnTime",
+				"display.showRequestCost",
 			)
 		) {
 			rebuildChat = true;
