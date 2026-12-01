@@ -1744,15 +1744,6 @@ export interface CaptureRegion {
   height: number
 }
 
-/**
- * Classifies what `command` prints from its text alone.
- *
- * Only one pipeline of simple commands with literal words and redirections
- * qualifies; `null` for anything else or plain output. A traced run names
- * each output's format itself.
- */
-export declare function classifyShellOutput(command: string): ShellOutputFormat | null
-
 /** Clipboard image payload encoded as PNG bytes. */
 export interface ClipboardImage {
   /** PNG-encoded image bytes. */
@@ -4776,17 +4767,6 @@ export interface ShellOptions {
    * process group, sharing its controlling terminal.
    */
   process?: boolean
-}
-
-/** The output format omp-shell's format model gives a command it has not run. */
-export interface ShellOutputFormat {
-  /** The format, as a run trace names it (`file:ts`, `diff`, `paths`, ...). */
-  fmt: string
-  /**
-   * The last stage, whose status is the run's, still printed its format
-   * when it exits 1 (`diff` reporting differences).
-   */
-  exitOneOk: boolean
 }
 
 /**

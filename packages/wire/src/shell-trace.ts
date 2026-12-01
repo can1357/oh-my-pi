@@ -106,19 +106,6 @@ export interface ShellTraceNode {
 	end_seq?: number;
 }
 
-/** The highlighter for what one command prints, decided by the shell from the expanded argv of every
- * stage in the pipeline invocation it ran in. `fmt` is one of: `file:<ext>` (a file's rows), `rows:<ext>`
- * (rows selected from a file), `numbered` / `numbered:<ext>` (`N:` / `path:N:` search rows), `diff`,
- * `patch-rows` (a patch's rows after a filter), `json`, `markdown`, or a row shape: `paths`, `path-count`,
- * `matches`, `ls-long`, `du`, `wc`, `git-status`, `git-branch`, `git-worktree`, `summary`. `<ext>` is the
- * operands' file extension, not a grammar name. */
-export interface ShellTraceCommandFormat {
-	command: ShellTraceCommandTag;
-	fmt: string;
-	/** Exit status 1 does not mean failure: the command still printed `fmt` (`diff` reporting differences). */
-	exitOneOk?: boolean;
-}
-
 /** One compiled unit (a top-level command, or an eval/function body). */
 export interface ShellTraceUnit {
 	/** Byte offset of the unit inside `script`; absent when the unit is not part of the script. */
@@ -160,8 +147,6 @@ export interface ShellTraceOutputContributor {
 	vpid?: number;
 	u?: number;
 	n?: number;
-	/** Stream the writer used before capture merged it into the entry's `fd`; absent when they are the same. */
-	origin_fd?: number;
 }
 
 /** Bounded replay journal entry. Missing u/n explicitly means unknown attribution. */
@@ -222,8 +207,6 @@ export interface ShellTraceHistoryEvent {
 	contributors?: ShellTraceOutputContributor[];
 	/** Final visible capture descriptor; merged stderr uses stdout's descriptor. */
 	fd?: number;
-	/** Stream the writer used before capture merged it into `fd`; absent when they are the same. */
-	origin_fd?: number;
 	pid?: number;
 }
 
@@ -250,8 +233,6 @@ export interface ShellTrace {
 	history?: ShellTraceHistoryEvent[];
 	/** True when any replay record or output byte was evicted. */
 	historyTruncated?: boolean;
-	/** Output formats of the commands whose pipeline invocation fully expanded; absent means plain. */
-	formats?: ShellTraceCommandFormat[];
 	/** The last ≤ 8 diagnostics. */
 	diags?: ShellTraceDiag[];
 }
@@ -397,8 +378,7 @@ function outputContributor(value: unknown): value is ShellTraceOutputContributor
 		optional(value, "u", finite) &&
 		optional(value, "n", finite) &&
 		optional(value, "vpid", finite) &&
-		optional(value, "command", commandTag) &&
-		optional(value, "origin_fd", finite)
+		optional(value, "command", commandTag)
 	);
 }
 
@@ -461,7 +441,6 @@ function historyEntry(value: unknown): value is ShellTraceHistoryEvent {
 		optional(value, "logicalEnd", boolean) &&
 		optional(value, "command", commandTag) &&
 		optional(value, "contributors", items => Array.isArray(items) && items.every(outputContributor)) &&
-		optional(value, "origin_fd", finite) &&
 		(value.kind !== "Output" || (string(value.text) && finite(value.fd))) &&
 		(value.kind !== "Assign" ||
 			(bytes(value.name) && bytes(value.value) && finite(value.full_len) && string(value.scope)))
@@ -487,16 +466,6 @@ export function isShellTrace(value: unknown): value is ShellTrace {
 				items.every((item: unknown) => record(item) && string(item.code) && bytes(item.message)),
 		) &&
 		optional(value, "history", items => Array.isArray(items) && items.every(historyEntry)) &&
-		optional(value, "historyTruncated", boolean) &&
-		optional(
-			value,
-			"formats",
-			items =>
-				Array.isArray(items) &&
-				items.every(
-					(item: unknown) =>
-						record(item) && commandTag(item.command) && string(item.fmt) && optional(item, "exitOneOk", boolean),
-				),
-		)
+		optional(value, "historyTruncated", boolean)
 	);
 }

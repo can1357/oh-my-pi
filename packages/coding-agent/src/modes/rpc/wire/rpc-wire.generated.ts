@@ -170,7 +170,6 @@ export interface BashExecutionMessage {
 	exitCode?: number;
 	images?: ImageContent[];
 	meta?: Record<string, unknown>;
-	trace?: unknown;
 	excludeFromContext?: boolean;
 }
 

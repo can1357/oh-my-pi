@@ -90,25 +90,17 @@ export function styleReplayedRow(row: string, base: string): string {
 	return hasText ? `${out}${RESET}` : "";
 }
 
-interface ReplayRows {
-	rows: string[];
-	/** No soft wraps or missing scrollback that could change the source grammar. */
-	completeLines: boolean;
-}
-
 /** `terminal`'s rows `[start, end)` as styled text, trailing blanks dropped per row. */
-function readRows(terminal: Terminal, start: number, end: number): ReplayRows {
+function readRows(terminal: Terminal, start: number, end: number): string[] {
 	const buffer = terminal.buffer.active;
 	const cell = buffer.getNullCell();
 	const rows: string[] = [];
-	let completeLines = start === 0 && buffer.baseY < SCROLLBACK_ROWS;
 	for (let index = start; index < end; index++) {
 		const line = buffer.getLine(index);
 		if (!line) {
 			rows.push("");
 			continue;
 		}
-		completeLines &&= !line.isWrapped;
 		const cells: { chars: string; sgr: string }[] = [];
 		let last = -1;
 		for (let column = 0; column < line.length;) {
@@ -131,7 +123,7 @@ function readRows(terminal: Terminal, start: number, end: number): ReplayRows {
 		}
 		rows.push(rendered);
 	}
-	return { rows, completeLines };
+	return rows;
 }
 
 /**
@@ -171,14 +163,13 @@ export class PtyReplay {
 	}
 
 	/** The screen and scrollback as rows (`full`), or the streaming tail, trailing blank rows dropped. */
-	rows(full: boolean): ReplayRows {
+	rows(full: boolean): string[] {
 		const terminal = this.#terminal;
-		if (!terminal) return { rows: [], completeLines: true };
+		if (!terminal) return [];
 		const buffer = terminal.buffer.active;
-		const snapshot = readRows(terminal, full ? 0 : Math.max(0, buffer.length - STREAMING_ROWS), buffer.length);
-		const { rows } = snapshot;
+		const rows = readRows(terminal, full ? 0 : Math.max(0, buffer.length - STREAMING_ROWS), buffer.length);
 		while (rows.length > 0 && rows[rows.length - 1] === "") rows.pop();
-		return snapshot;
+		return rows;
 	}
 
 	/** The visible screen (the viewport's rows, top to bottom; blank rows kept). */
@@ -186,7 +177,7 @@ export class PtyReplay {
 		const terminal = this.#terminal;
 		if (!terminal) return Array.from({ length: this.#rows }, () => "");
 		const buffer = terminal.buffer.active;
-		return readRows(terminal, buffer.viewportY, buffer.viewportY + terminal.rows).rows;
+		return readRows(terminal, buffer.viewportY, buffer.viewportY + terminal.rows);
 	}
 
 	/** Resize the screen (a live console follows its pane). */

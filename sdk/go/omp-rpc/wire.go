@@ -774,7 +774,6 @@ type BashExecutionMessage struct {
 	ExitCode           *int64                     `json:"exitCode,omitempty"`
 	Images             []ImageContent             `json:"images,omitempty"`
 	Meta               map[string]json.RawMessage `json:"meta,omitempty"`
-	Trace              json.RawMessage            `json:"trace,omitempty"`
 	ExcludeFromContext *bool                      `json:"excludeFromContext,omitempty"`
 	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
 	// Encoding writes them back, over a declared field with the same key.
@@ -797,7 +796,6 @@ func (v *BashExecutionMessage) decodeFrom(raw map[string]json.RawMessage) error 
 	d.optional("exitCode", &out.ExitCode)
 	d.optional("images", &out.Images)
 	d.optional("meta", &out.Meta)
-	d.optional("trace", &out.Trace)
 	d.optional("excludeFromContext", &out.ExcludeFromContext)
 	out.Extra = d.rest()
 	if d.err != nil {

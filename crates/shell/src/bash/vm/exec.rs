@@ -4222,10 +4222,7 @@ fn spawn(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, op: 
 								.collect();
 							retarget_bang(k, vp.vpid, unit, &stages);
 						}
-						k.emit_op(cx, vp, op.node, EventData::Pipeline {
-							stages:       &children,
-							stderr_piped: stderr_piped(&info.stages),
-						});
+						k.emit_op(cx, vp, op.node, EventData::Pipeline { stages: &children });
 						let line_shift = top_frame(vp).line_shift;
 						let sc = scratch(vp);
 						sc.children = children.into_iter().map(|v| (v, None)).collect();
@@ -4285,10 +4282,7 @@ fn spawn(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, op: 
 						.collect();
 					retarget_bang(k, vp.vpid, unit, &stages);
 				}
-				k.emit_op(cx, vp, op.node, EventData::Pipeline {
-					stages:       &children,
-					stderr_piped: stderr_piped(&info.stages),
-				});
+				k.emit_op(cx, vp, op.node, EventData::Pipeline { stages: &children });
 			},
 		}
 		scratch(vp).children = children.into_iter().map(|v| (v, None)).collect();
@@ -5677,15 +5671,6 @@ fn run_func_trap(
 	// A lost body leaves the empty trap frame, which ends at once.
 	command::call_record(k, vp, cx, name, &rec, vec![BString::from(number.to_string())], line);
 	true
-}
-
-/// The `Pipeline` event's `stderr_piped` mask of `|&` stages.
-fn stderr_piped(stages: &[crate::bash::ir::StageIr]) -> u64 {
-	stages
-		.iter()
-		.take(64)
-		.enumerate()
-		.fold(0, |mask, (i, stage)| mask | (u64::from(stage.pipe_stderr) << i))
 }
 
 #[cfg(test)]

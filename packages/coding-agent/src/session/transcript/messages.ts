@@ -1,6 +1,6 @@
 import type { AssistantMessage, ImageContent, MessageAttribution, TextContent } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
-import { COLLAB_PROMPT_MESSAGE_TYPE, type ShellTrace } from "@oh-my-pi/pi-wire";
+import { COLLAB_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-wire";
 import type { BranchSummaryMessage, CompactionSummaryMessage } from "@oh-my-pi/pi-agent-core/compaction/messages";
 import type { OutputMeta } from "../../tools/output-meta-format";
 
@@ -249,8 +249,6 @@ export interface BashExecutionMessage {
 	/** Images extracted from terminal graphics in the command's stdout. */
 	images?: ImageContent[];
 	meta?: OutputMeta;
-	/** The embedded shell's trace of the run: which command wrote which output. Display only. */
-	trace?: ShellTrace;
 	timestamp: number;
 	/** If true, this message is excluded from LLM context (!! prefix) */
 	excludeFromContext?: boolean;

@@ -357,7 +357,6 @@ class BashExecutionMessage(TypedDict):
     exitCode: NotRequired[int]
     images: NotRequired[list[ImageContent]]
     meta: NotRequired[JsonObject]
-    trace: NotRequired[JsonValue]
     excludeFromContext: NotRequired[bool]
 
 

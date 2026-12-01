@@ -46,6 +46,7 @@ export interface EvalArgs extends EvalCellArg {
 /** The transcript's viewport context (`state.renderContext`). */
 interface EvalRenderContext {
 	readonly output?: string;
+	readonly expanded?: boolean;
 	readonly previewLines?: number;
 	readonly timeout?: number;
 }
@@ -355,7 +356,7 @@ function resultView(result: ToolResult<EvalToolDetails>, state: ToolViewState, a
 	const details = result.details;
 	const context = state.renderContext as EvalRenderContext | undefined;
 	const cancelled = state.cancelled === true;
-	const { expanded } = state;
+	const expanded = context?.expanded ?? state.expanded;
 	const previewLines = context?.previewLines ?? DEFAULT_PREVIEW_LINES;
 	const callFacts = {
 		facts: details?.notice ? [details.notice] : [],

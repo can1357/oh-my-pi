@@ -111,9 +111,6 @@ export function formatExitCodeNotice(exitCode: number): string {
 	return `[exit code ${exitCode}]`;
 }
 
-/** Model-facing output of a successful run that printed nothing. */
-export const EMPTY_SUCCESS_OUTPUT = "(no output, exit code 0)";
-
 /** Shell arguments used to build a command preview. */
 export interface BashRenderArgs {
 	command?: string;

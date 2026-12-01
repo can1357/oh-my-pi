@@ -27,7 +27,7 @@ use omp_shell::{
 	approval::{
 		ApprovalAndClause as CoreApprovalAndClause, ApprovalDialect,
 		ApprovalSimpleCommand as CoreApprovalSimpleCommand,
-		BashApprovalAnalysis as CoreBashApprovalAnalysis, analyze_approval, classify_source,
+		BashApprovalAnalysis as CoreBashApprovalAnalysis, analyze_approval,
 	},
 	bash::trace::viz::{self, model},
 	execute_shell as core_execute_shell, minimizer,
@@ -288,28 +288,6 @@ pub fn analyze_bash_approval(
 		_ => ApprovalDialect::Bash,
 	};
 	analyze_approval(&command, d).into()
-}
-
-/// The output format omp-shell's format model gives a command it has not run.
-#[napi(object)]
-#[derive(Debug, Clone)]
-pub struct ShellOutputFormat {
-	/// The format, as a run trace names it (`file:ts`, `diff`, `paths`, ...).
-	pub fmt:         String,
-	/// The last stage, whose status is the run's, still printed its format
-	/// when it exits 1 (`diff` reporting differences).
-	pub exit_one_ok: bool,
-}
-
-/// Classifies what `command` prints from its text alone.
-///
-/// Only one pipeline of simple commands with literal words and redirections
-/// qualifies; `null` for anything else or plain output. A traced run names
-/// each output's format itself.
-#[napi]
-pub fn classify_shell_output(command: String) -> Option<ShellOutputFormat> {
-	classify_source(&command)
-		.map(|f| ShellOutputFormat { fmt: f.fmt, exit_one_ok: f.exit_one_ok })
 }
 
 /// N-API opt-in handle for the minimizer.

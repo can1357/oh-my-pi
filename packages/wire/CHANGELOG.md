@@ -2,11 +2,6 @@
 
 ## [Unreleased]
 
-### Added
-
-- Added `ShellTrace.formats`: the highlighting class of each command's output (`file:<ext>`, `diff`, `json`, `paths`, …), and `exitOneOk` for commands whose exit status 1 is not a failure ([#21299](https://github.com/can1357/oh-my-pi/pull/21299))
-- Added `origin_fd` on shell trace output events: the descriptor the bytes were written to before a merge such as `2>&1` ([#21066](https://github.com/can1357/oh-my-pi/pull/21066) by [@JustasMasiulis](https://github.com/JustasMasiulis))
-
 ## [19.4.1] - 2026-12-01
 
 ### Added
