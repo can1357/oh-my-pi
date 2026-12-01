@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added the opt-in `systemPreset: minimal-task` agent frontmatter setting for focused subagents. It replaces the entire default system prompt with the subagent packet, MCP server instructions, and the opaque secret-token line; tools stay top-level with their schema descriptions; settings and child agents are unaffected; the preset survives revival
 - With `task.crossInstance`, typing in a session gives the omp instances it messaged in the last 10 minutes a fresh 20-message budget, so human-in-the-loop exchanges between sessions are no longer refused ([#21241](https://github.com/can1357/oh-my-pi/issues/21241))
 - RPC-mode sessions (`--mode rpc`) now join cross-instance agent messaging like the TUI does, and prompts sent by the RPC client also refresh that budget ([#21241](https://github.com/can1357/oh-my-pi/issues/21241))
 - Transcript blocks for aborted replies now flag the interruption, including an Esc interrupt; a silent abort still ends the reply as done

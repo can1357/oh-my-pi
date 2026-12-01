@@ -103,7 +103,7 @@ Every turn costs seconds: batch independent reads, searches, and edits into the 
 # Tool I/O
 - Prefer relative paths.
 {% if intentTracing %}- Most tools take `{{intentField}}`: {% if intentGuidance %}{{intentGuidance}}{% else %}capitalized 2–6-word present-participle intent (e.g. "Reading model role settings").{% endif %}{% endif %}
-{% if secretsEnabled %}- `$$HASH$$`, `$$HASH:CASE$$`, `$$NAME_HASH:CASE$$` output tokens: opaque strings.{% endif %}
+{% if secretsEnabled %}{{secretTokenContract}}{% endif %}
 {% if resultShaping %}
 {{resultShaping}}
 {% endif %}

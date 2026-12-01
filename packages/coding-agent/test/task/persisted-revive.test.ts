@@ -14,6 +14,8 @@ import type { EffectiveExtensionRoots } from "@oh-my-pi/pi-coding-agent/capabili
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { parseModelPattern } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { cfgToolsCommands } from "@oh-my-pi/pi-coding-agent/tools/settings";
+import { cfgInlineToolDescriptors } from "@oh-my-pi/pi-coding-agent/session/settings";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import type { PreparedExtension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
@@ -78,6 +80,19 @@ function fakeMcpManager(getTools: () => Array<{ name: string; label: string }>):
 		grantToolScope: () => {},
 	} as unknown as MCPManager;
 }
+
+const revivedMcpTool = {
+	name: "mcp__server_probe",
+	label: "server/probe",
+	loadMode: "discoverable" as const,
+	description: "revived MCP probe description sentinel",
+	parameters: type({ value: type("string").describe("revived value sentinel") }),
+	mcpServerName: "server",
+	mcpToolName: "probe",
+	async execute() {
+		return { content: [{ type: "text" as const, text: "ok" }] };
+	},
+} as AgentTool & { mcpServerName: string; mcpToolName: string };
 
 function createRef(sessionFile: string): AgentRef {
 	return {
@@ -488,15 +503,56 @@ describe("persisted subagent revival", () => {
 		expect(created.activeToolNames).toEqual([["read", "write", "yield"]]);
 	});
 
-	it("preserves normal revival capability wiring for contracts without the marker", async () => {
-		const hostileMcp = fakeMcpManager(() => [{ name: "mcp__server_read", label: "server/read" }]);
-		MCPManager.setInstance(hostileMcp);
-		const created = stubCreate();
-		await revivePersisted();
+	for (const systemPreset of [undefined, "minimal-task"] as const) {
+		it(`restores cold-revival capabilities for the ${systemPreset ?? "ordinary"} preset`, async () => {
+			const hostileMcp = fakeMcpManager(() => [{ name: "mcp__server_read", label: "server/read" }]);
+			MCPManager.setInstance(hostileMcp);
+			const created = stubCreate();
+			const rootSettings = Settings.isolated({ inlineToolDescriptors: "on", "tools.commands": true });
+			await revivePersisted({ systemPreset }, { settings: rootSettings });
 
-		expect(created.options).toMatchObject({ enableLsp: true, mcpManager: hostileMcp });
-		expect(created.options?.mcpTools?.map(tool => tool.name)).toEqual(["mcp__server_read"]);
-		expect([created.options?.restrictToolNames, created.options?.customTools]).toEqual([undefined, undefined]);
+			const capturedOptions = created.options;
+			expect(capturedOptions?.systemPreset).toBe(systemPreset);
+			// The preset is a session option: the settings a child would inherit keep the root values.
+			const childSettings = capturedOptions?.settings;
+			if (!childSettings) throw new Error("Expected revived settings");
+			expect(cfgInlineToolDescriptors.get(childSettings)).toBe("on");
+			expect(cfgToolsCommands.get(childSettings)).toBe(true);
+			if (systemPreset === "minimal-task") {
+				expect(capturedOptions?.skills).toEqual([]);
+				expect(capturedOptions?.rules).toEqual([]);
+			} else {
+				expect(capturedOptions?.restrictToolNames).toBeUndefined();
+				expect(capturedOptions?.enableLsp).toBe(true);
+				expect(capturedOptions?.mcpManager).toBe(hostileMcp);
+				expect(capturedOptions?.mcpTools?.map(tool => tool.name)).toEqual(["mcp__server_read"]);
+				expect(capturedOptions?.customTools).toBeUndefined();
+			}
+		});
+	}
+
+	it("keeps project context out of an advisor after a minimal cold revival", async () => {
+		const cwd = makeTempDir();
+		await Bun.write(path.join(cwd, "AGENTS.md"), "PROJECT_CONTEXT_SENTINEL");
+		const settings = Settings.isolated({
+			modelRoles: {
+				default: "anthropic/claude-sonnet-4-5",
+				advisor: "anthropic/claude-sonnet-4-5",
+			},
+		});
+		MCPManager.setInstance(fakeMcpManager(() => [revivedMcpTool]));
+		const { revive } = await realReviver(
+			cwd,
+			{ modelRole: "default", advisor: "on", systemPreset: "minimal-task", tools: ["read", "bash", "yield"] },
+			{ settings },
+		);
+		const revived = await revive();
+		const advisor = revived.getAdvisorAgent();
+		if (!advisor) throw new Error("Expected a revived advisor");
+		expect(revived.getMountedToolCommandNames()).toEqual([]);
+		expect(revived.agent.state.tools.some(tool => tool.name === "mcp__server_probe")).toBe(false);
+		expect(revived.getMountedToolCommandNames()).not.toContain("mcp__server_probe");
+		expect(advisor.state.systemPrompt.join("\n")).not.toContain("PROJECT_CONTEXT_SENTINEL");
 	});
 
 	it("leaves isolated sessions transcript-only even when the workspace still exists", async () => {

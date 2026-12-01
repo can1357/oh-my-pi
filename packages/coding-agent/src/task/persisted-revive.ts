@@ -148,6 +148,7 @@ export function persistedAgentDefinition(displayName: string, init: PersistedSes
 		name: displayName,
 		description: "",
 		systemPrompt: init.systemPrompt.join("\n\n"),
+		systemPreset: init.systemPreset,
 		source: "user",
 	};
 }
@@ -458,6 +459,8 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			expectedAgentRef: expectedRef,
 			taskDepth,
 			toolNames: init.tools,
+			systemPreset: init.systemPreset,
+			...(init.systemPreset === "minimal-task" ? { contextFiles: [], skills: [], rules: [] } : undefined),
 			// The persisted enabled set includes tool commands: keep them as commands,
 			// or they come back as top-level tools and change the replayed tool list.
 			mountedToolNames: init.mountedTools,
