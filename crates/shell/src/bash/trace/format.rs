@@ -126,10 +126,63 @@ const LANG: &[(&str, &str)] = &[
 /// [`PATTERN_FLAGS`] supplies it (or `rg --files` lists files).
 const PATTERN_FIRST: &[&str] = &["grep", "egrep", "fgrep", "rg"];
 const PATTERN_FLAGS: &[&str] = &["-e", "-f", "--regexp", "--file", "--files"];
-/// A search flag whose value is the next word: a pattern, a pattern file, a
-/// glob or a file type, never a file to read.
-const SEARCH_VALUE_FLAGS: &[&str] =
-	&["-e", "-f", "--regexp", "--file", "-g", "--glob", "-t", "--type", "-T", "--type-not"];
+/// grep flags whose value may be the next word (a pattern, count or glob),
+/// never the pattern or a file to read.
+const GREP_VALUE_FLAGS: &[&str] = &[
+	"-e",
+	"-f",
+	"--regexp",
+	"--file",
+	"-A",
+	"-B",
+	"-C",
+	"--after-context",
+	"--before-context",
+	"--context",
+	"-m",
+	"--max-count",
+	"--include",
+	"--exclude",
+	"--exclude-dir",
+	"-d",
+	"--directories",
+	"-D",
+	"--devices",
+	"--label",
+];
+/// rg flags whose value may be the next word; unlike grep's, `-r` replaces.
+const RG_VALUE_FLAGS: &[&str] = &[
+	"-e",
+	"-f",
+	"--regexp",
+	"--file",
+	"-A",
+	"-B",
+	"-C",
+	"--after-context",
+	"--before-context",
+	"--context",
+	"-m",
+	"--max-count",
+	"-g",
+	"--glob",
+	"--iglob",
+	"-t",
+	"--type",
+	"-T",
+	"--type-not",
+	"-r",
+	"--replace",
+	"-j",
+	"--threads",
+	"-M",
+	"--max-columns",
+	"-d",
+	"--max-depth",
+	"--sort",
+	"--sortr",
+	"--type-add",
+];
 /// Source formats that print a file's content: only these lend their language
 /// to numbered rows (`git diff -- a.ts | grep -n x` numbers patch rows).
 const READS: &[&str] = &["file", "rows", "numbered", "json", "markdown"];
@@ -537,6 +590,22 @@ fn parse_args<'a>(args: &'a [Cow<'a, str>]) -> Vec<Arg<'a>> {
 	out
 }
 
+/// Operand `k` is the value of the flag before it (`--context 3`, `-t ts`,
+/// `-ie foo`).
+fn flag_value_at(parsed: &[Arg<'_>], k: usize, flags: &[&str]) -> bool {
+	let Some(prev) = k.checked_sub(1).and_then(|i| parsed.get(i)) else {
+		return false;
+	};
+	match *prev {
+		Arg::Flag(name, None) => flags.contains(&name),
+		Arg::Cluster(c) => c
+			.chars()
+			.last()
+			.is_some_and(|l| flags.iter().any(|f| f.len() == 2 && f.ends_with(l))),
+		_ => false,
+	}
+}
+
 /// Letters that can be a cluster of switches (`-rn`, `-xOzf`): a few, none
 /// repeated.
 fn switch_letters(letters: &str) -> bool {
@@ -699,6 +768,11 @@ fn tokens<const K: usize>(
 		if operands > 2 {
 			toks.add_fmt(format_args!("cmdnargs={cmd}:3+"));
 		}
+		let value_flags = if cmd == "rg" {
+			RG_VALUE_FLAGS
+		} else {
+			GREP_VALUE_FLAGS
+		};
 		// The pattern operand of a search names no file.
 		let pattern_flag = parsed.iter().any(|p| match p {
 			Arg::Flag(name, _) => PATTERN_FLAGS.contains(name),
@@ -709,9 +783,9 @@ fn tokens<const K: usize>(
 		});
 		let pattern = (PATTERN_FIRST.contains(&cmd.as_str()) && !pattern_flag)
 			.then(|| {
-				parsed
-					.iter()
-					.position(|p| matches!(p, Arg::Operand(_, false)))
+				parsed.iter().enumerate().position(|(k, p)| {
+					matches!(p, Arg::Operand(_, false)) && !flag_value_at(&parsed, k, value_flags)
+				})
 			})
 			.flatten();
 		// A search that names a file reads it, not its input (`... | grep foo
@@ -722,12 +796,7 @@ fn tokens<const K: usize>(
 					Some(k) != pattern
 						&& a != "-"
 						&& !a.contains(['*', '?', '[', ']'])
-						&& !(k > 0
-							&& match parsed[k - 1] {
-								Arg::Flag(name, None) => SEARCH_VALUE_FLAGS.contains(&name),
-								Arg::Cluster(c) => c.ends_with(['e', 'f', 'g', 't', 'T']),
-								_ => false,
-							})
+						&& !flag_value_at(&parsed, k, value_flags)
 				},
 				_ => false,
 			}) {
@@ -1254,6 +1323,11 @@ mod tests {
 			(&[&["git", "diff"], &["grep", "foo", "a.ts"]], Some("rows:ts")),
 			(&[&["ls", "src"], &["grep", "-v", "-e", "spec", "-e", "log"]], Some("paths")),
 			(&[&["cat", "a.ts"], &["grep", "-H", "foo"]], None),
+			// A flag's separate value is neither the pattern nor a file.
+			(&[&["git", "diff"], &["grep", "--context", "3", "foo"]], Some("patch-rows")),
+			(&[&["git", "diff"], &["grep", "--max-count", "5", "foo"]], Some("patch-rows")),
+			(&[&["cat", "a.ts"], &["rg", "-t", "ts", "foo"]], Some("rows:ts")),
+			(&[&["cat", "a.ts"], &["rg", "-g", "*.ts", "foo"]], Some("rows:ts")),
 		];
 		for (argv, want) in cases {
 			assert_eq!(run(argv, &[]).as_deref(), *want, "{argv:?}");
