@@ -135,7 +135,12 @@ pub(crate) fn run<'a>(
 							let line = if options.list_full
 								|| (cfg!(target_os = "macos") && options.list_name && options.full)
 							{
-								format!("{} {}", process.pid(), process.args().join(" "))
+								let command_line = full_subject(
+									process.args().join(" "),
+									|| process.command_name(),
+									|| process.state() == 'Z',
+								);
+								format!("{} {command_line}", process.pid())
 							} else if options.list_name {
 								format!("{} {}", process.pid(), process.command_name())
 							} else {
@@ -863,6 +868,27 @@ fn has_proc_selectors(options: &ProcMatchOptions) -> bool {
 		|| !options.states.is_empty()
 }
 
+/// The text `-f` matches and `pgrep -a` prints: the command line, joined by
+/// spaces. A zombie, a kernel thread, or a process in the middle of `exec` or
+/// of its exit has an empty one, and goes by its name as the system tools write
+/// it: `[name]`, or `[name] <defunct>` for a zombie, on Linux (procps-ng);
+/// `name` on macOS; the command line as is on Windows.
+fn full_subject(
+	command_line: String,
+	name: impl FnOnce() -> String,
+	zombie: impl FnOnce() -> bool,
+) -> String {
+	if !command_line.is_empty() || cfg!(target_os = "windows") {
+		command_line
+	} else if cfg!(target_os = "macos") {
+		name()
+	} else if zombie() {
+		format!("[{}] <defunct>", name())
+	} else {
+		format!("[{}]", name())
+	}
+}
+
 /// Compiles the pattern operands.
 ///
 /// # Errors
@@ -986,6 +1012,12 @@ fn select_processes(
 			} else {
 				process.match_name()
 			};
+			// A process with no command line is matched by its name ([`full_subject`]).
+			let subject = if options.full {
+				full_subject(subject, || process.command_name(), || process.state() == 'Z')
+			} else {
+				subject
+			};
 			patterns.iter().any(|pattern| pattern.is_match(&subject))
 		};
 		let selectors_match = (options.parents.is_empty()
@@ -1108,5 +1140,105 @@ mod tests {
 			ShellPaths::with_cwd(r"C:\workspace").resolve("/c/Users/Adam/app.pid"),
 			std::path::PathBuf::from(r"C:\Users\Adam\app.pid"),
 		);
+	}
+
+	/// Spawns `true` and returns it once it is a zombie, whose command line is
+	/// empty. Under `-f` a process with no command line is matched, and listed by
+	/// `-a`, as `[name] <defunct>` for a zombie, as procps-ng does.
+	#[cfg(target_os = "linux")]
+	fn spawn_zombie() -> std::process::Child {
+		let mut child = std::process::Command::new("true").spawn().expect("spawn true");
+		let stat = format!("/proc/{}/stat", child.id());
+		let deadline = std::time::Instant::now() + Duration::from_secs(10);
+		let mut state = None;
+		while std::time::Instant::now() < deadline {
+			// The state letter follows the parenthesized name, which may itself hold `)`.
+			state = std::fs::read_to_string(&stat)
+				.ok()
+				.and_then(|text| text.rsplit_once(')')?.1.trim_start().chars().next());
+			if state == Some('Z') {
+				return child;
+			}
+			std::thread::sleep(Duration::from_millis(5));
+		}
+		child.wait().expect("reap true");
+		panic!("pid {} did not become a zombie within 10 s (last state {state:?})", child.id());
+	}
+
+	/// Matches only a zombie `true`, `[true] <defunct>`.
+	#[cfg(target_os = "linux")]
+	const ZOMBIE_TRUE: &str = "^.true. .defunct.$";
+
+	#[cfg(all(target_os = "linux", feature = "util.pgrep"))]
+	#[tokio::test]
+	async fn full_matches_a_zombie_by_its_bracketed_name() {
+		use crate::{host::run_proc, pgrep::PgrepCommand};
+
+		let mut zombie = spawn_zombie();
+		let pid = zombie.id().to_string();
+		let (code, stdout, stderr) =
+			run_proc::<PgrepCommand>(&["pgrep", "-f", "-p", &pid, ZOMBIE_TRUE], None).await;
+		zombie.wait().expect("reap zombie");
+		assert_eq!((code, stdout), (0, format!("{pid}\n")), "{stderr}");
+	}
+
+	#[cfg(all(target_os = "linux", feature = "util.pgrep"))]
+	#[tokio::test]
+	async fn list_full_prints_a_zombie_by_its_bracketed_name() {
+		use crate::{host::run_proc, pgrep::PgrepCommand};
+
+		let mut zombie = spawn_zombie();
+		let pid = zombie.id().to_string();
+		let (code, stdout, stderr) =
+			run_proc::<PgrepCommand>(&["pgrep", "-a", "-f", "-p", &pid, "."], None).await;
+		zombie.wait().expect("reap zombie");
+		assert_eq!((code, stdout), (0, format!("{pid} [true] <defunct>\n")), "{stderr}");
+	}
+
+	#[cfg(all(target_os = "linux", feature = "util.pkill"))]
+	#[tokio::test]
+	async fn a_probe_matches_a_zombie_by_its_bracketed_name() {
+		use crate::{host::run_proc, pkill::PkillCommand};
+
+		let mut zombie = spawn_zombie();
+		let pid = zombie.id().to_string();
+		let (code, _, stderr) =
+			run_proc::<PkillCommand>(&["pkill", "-0", "-f", "-p", &pid, ZOMBIE_TRUE], None).await;
+		zombie.wait().expect("reap zombie");
+		assert_eq!(code, 0, "{stderr}");
+	}
+
+	#[cfg(all(target_os = "linux", feature = "util.pidwait"))]
+	#[tokio::test]
+	async fn pidwait_matches_a_zombie_by_its_bracketed_name() {
+		use crate::{host::run_proc, pidwait::PidwaitCommand};
+
+		let mut zombie = spawn_zombie();
+		let pid = zombie.id().to_string();
+		let argv = ["pidwait", "-f", "-p", &pid, ZOMBIE_TRUE];
+		let finished =
+			tokio::time::timeout(Duration::from_secs(5), run_proc::<PidwaitCommand>(&argv, None)).await;
+		zombie.wait().expect("reap zombie");
+		let (code, _, stderr) = finished.expect("pidwait still waiting on the zombie after 5 s");
+		assert_eq!(code, 0, "{stderr}");
+	}
+
+	#[test]
+	fn the_full_subject_names_a_process_without_a_command_line() {
+		// A command line is the subject as is, and the name and state go unread.
+		let subject =
+			full_subject("sleep 5".to_string(), || panic!("name read"), || panic!("state read"));
+		assert_eq!(subject, "sleep 5");
+		// No command line: a live process (in the middle of `exec`, or a kernel
+		// thread), then a zombie.
+		let (live, zombie) = if cfg!(target_os = "windows") {
+			("", "")
+		} else if cfg!(target_os = "macos") {
+			("sleep", "true")
+		} else {
+			("[sleep]", "[true] <defunct>")
+		};
+		assert_eq!(full_subject(String::new(), || "sleep".to_string(), || false), live);
+		assert_eq!(full_subject(String::new(), || "true".to_string(), || true), zombie);
 	}
 }
