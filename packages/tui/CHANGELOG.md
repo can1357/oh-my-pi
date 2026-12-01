@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Streaming source previews reuse highlighting for completed lines, even when parallel previews share a header. Repeated grep patterns reuse their syntax spans ([#21202](https://github.com/can1357/oh-my-pi/pull/21202) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
+
+### Fixed
+
+- Key hints draw a theme's `symbols.overrides` for `key.*` keys, so a theme's Esc glyph now reaches the interrupt hint ([#20926](https://github.com/can1357/oh-my-pi/issues/20926), [#21128](https://github.com/can1357/oh-my-pi/pull/21128) by [@JamieJ5926](https://github.com/JamieJ5926)).
+- Edit diffs preserve each line’s original spacing when highlighting changed words. Long replacements with many differing words skip word highlighting to keep rendering responsive ([#21201](https://github.com/can1357/oh-my-pi/pull/21201) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
+- A bracketed paste that passes its byte cap no longer delivers the rest of its body as keystrokes; the body is dropped up to the end marker ([#21124](https://github.com/can1357/oh-my-pi/pull/21124) by [@JamieJ5926](https://github.com/JamieJ5926)).
+
 ## [19.4.0] - 2026-11-30
 
 ### Added

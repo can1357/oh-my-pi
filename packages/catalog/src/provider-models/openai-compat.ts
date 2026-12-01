@@ -2675,7 +2675,7 @@ export function alibabaTokenPlanModelManagerOptions(
 
 export function vercelAiGatewayModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"anthropic-messages"> {
 	const apiKey = config?.apiKey;
-	const gatewayUrl = (config?.baseUrl?.trim() ?? "https://ai-gateway.vercel.sh").replace(/\/+$/, "");
+	const gatewayUrl = (config?.baseUrl?.trim() || "https://ai-gateway.vercel.sh").replace(/\/+$/, "");
 	const catalogBaseUrl = gatewayUrl === "" || gatewayUrl.endsWith("/v1") ? gatewayUrl : `${gatewayUrl}/v1`;
 	const baseUrl = withoutV1Suffix(gatewayUrl);
 	return createOpenAICompatibleModelManagerOptions({
