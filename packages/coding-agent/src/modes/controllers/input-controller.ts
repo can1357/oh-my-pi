@@ -999,6 +999,9 @@ export class InputController {
 			void this.ctx.eventController.stopAwaitingAsyncWork();
 		} else if (this.ctx.session.isStreaming) {
 			this.#abortStreamingTurn();
+		} else if (this.ctx.cancelAsk()) {
+			// No turn whose interrupt would cancel it (an extension command's or `agent_end` handler's ask).
+			this.ctx.lastEscapeTime = 0;
 		} else if (this.ctx.composer.text().trim()) {
 			// Esc must not destroy an in-progress draft.
 			this.ctx.lastEscapeTime = 0;

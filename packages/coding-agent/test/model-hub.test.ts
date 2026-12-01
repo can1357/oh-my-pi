@@ -564,6 +564,24 @@ describe("ModelHub", () => {
 			expect(assignment(onAssign)).toMatchObject({ role: "reviewer", selector: "test/model-b" });
 		});
 
+		test("a refused role name keeps the prompt open and says why until the name is edited", () => {
+			const { hub } = createHub([MODEL_A], { scoped: true });
+			press(hub, UP, ENTER, UP, UP, ENTER);
+			const steps: [string[], string][] = [
+				[[..."Taste Advisor", ENTER], "No spaces"],
+				[[..."\x7f".repeat(13), ..."default", ENTER], 'Role "default" already exists'],
+				[[..."\x7f".repeat(7), ..."1abc", ENTER], "Start with a letter"],
+				[[..."\x7f".repeat(4), ..."a.b", ENTER], "Use only letters, digits, - and _"],
+				[[..."\x7f".repeat(3), ENTER], "Enter a name"],
+				[["x"], "letters, digits, - and _"],
+			];
+			for (const [keys, notice] of steps) {
+				press(hub, ...keys);
+				expectText(footer(hub), ["New role name:", notice]);
+			}
+			expect(screen(hub)).not.toContain("Assigning");
+		});
+
 		test("s saves the current setup as a named model preset", () => {
 			const onSavePreset = vi.fn();
 			const { hub } = createHub([MODEL_A], { scoped: true, callbacks: { onSavePreset } });
