@@ -47,12 +47,14 @@ export const FLEET_RECEIPT_MESSAGE_TYPE = "fleet-receipt";
 /** The custom message type of a draft sent to an addressed agent (display only, never in context). */
 export const FLEET_SENT_MESSAGE_TYPE = "fleet-sent";
 
-/** What a finished background agent's receipt shows (`omp.fleet.receipt`). */
-export interface FleetReceiptDetails {
-	/** Unique per receipt: a live-drawn one is not drawn again when the session records it. */
-	readonly fleetId: string;
+/**
+ * What a receipt shows (`omp.fleet.receipt`, `ui/fleet/thread.tsx`): a finished background
+ * agent's ({@link FleetReceiptDetails}), or a background job's in its `async-result` delivery.
+ */
+export interface Receipt {
+	/** What its buttons act on: the agent's id, or the job's. */
 	readonly ref: string;
-	/** Always `agent` now; `job` receipts are in sessions recorded before, and are not drawn. */
+	/** Goto opens an agent's chat, or unfolds a job at its tool card. */
 	readonly kind: "agent" | "job";
 	readonly name: string;
 	readonly status: "done" | "failed" | "stopped";
@@ -61,8 +63,20 @@ export interface FleetReceiptDetails {
 	readonly removed?: number;
 	readonly durationMs?: number;
 	readonly cost?: number;
-	/** Its outcome or failure, one line; empty when it said nothing. */
+	/** A command's exit code, when not 0. */
+	readonly exitCode?: number;
+	/** One line: an agent's outcome or failure, a job's purpose; empty when there is none. */
 	readonly summary: string;
+}
+
+/**
+ * A finished background agent's receipt, as the fleet records it (`fleet-receipt`). Its `kind`
+ * is always `agent` now: `job` receipts are in sessions recorded before, and are not drawn (the
+ * job's `async-result` draws its receipt).
+ */
+export interface FleetReceiptDetails extends Receipt {
+	/** Unique per receipt: a live-drawn one is not drawn again when the session records it. */
+	readonly fleetId: string;
 }
 
 /** What a sent row shows (`omp.fleet.sent`). */

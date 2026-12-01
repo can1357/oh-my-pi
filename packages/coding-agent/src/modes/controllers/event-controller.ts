@@ -120,8 +120,8 @@ interface AsyncResultJob {
 
 /**
  * Toast text for an `async-result` delivery whose jobs are all background
- * task spawns, or undefined when it is anything else (bash jobs keep their
- * transcript rows). Native rendering only: the task call's agent nodes carry
+ * task spawns, or undefined when it is anything else (other jobs keep their
+ * receipts in the transcript). Native rendering only: the task call's agent nodes carry
  * the outcome, so the delivery needs no transcript block of its own; where
  * the tray draws, each agent left a receipt when it settled
  * (`omp.fleet.receipt`) and the delivery draws nothing at all.
@@ -138,6 +138,19 @@ function nativeTaskJobToast(message: { role: string; customType?: string; detail
 	const name = sanitizeText(job.label ?? job.jobId ?? "task").trim() || "task";
 	const took = typeof job.durationMs === "number" ? ` · ${formatDuration(job.durationMs)}` : "";
 	return `Background task ${name} completed${took}`;
+}
+
+/**
+ * `message` without the background task spawns of an `async-result` delivery: drawn live where the
+ * tray draws receipts, their agents left one each as they settled, so the delivery's receipts
+ * (`AsyncResult`) are its other jobs'. Any other message is `message` itself.
+ */
+function withoutTaskJobs<M extends { role: string; customType?: string; details?: unknown }>(message: M): M {
+	if (message.role !== "custom" || message.customType !== "async-result" || !isRecord(message.details)) return message;
+	const jobs = message.details.jobs;
+	if (!Array.isArray(jobs)) return message;
+	const kept = jobs.filter(job => !isRecord(job) || job.type !== "task");
+	return kept.length === jobs.length ? message : { ...message, details: { ...message.details, jobs: kept } };
 }
 
 function exposesRawPartialJson(toolName: string, rawInput: boolean, tool: unknown): boolean {
@@ -1527,8 +1540,10 @@ export class EventController {
 			} else if (taskJobToast) {
 				// Native: the task call's `agent` nodes already settled in place
 				// (its terminal async update); the agent's receipt (with the tray), else
-				// a toast, replaces the appended "Background job completed" rows.
+				// a toast, replaces the delivery's own receipt.
 				if (!this.ctx.drawsFleetReceipts()) this.ctx.showStatus(taskJobToast);
+			} else if (this.ctx.drawsFleetReceipts()) {
+				this.ctx.addMessageToChat(withoutTaskJobs(event.message));
 			} else {
 				this.ctx.addMessageToChat(event.message);
 			}
