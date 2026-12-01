@@ -35,6 +35,7 @@ import {
 	OAuthError,
 	OAuthRefreshUnavailableError,
 	OnPromptRequiredError,
+	UsageReserveError,
 } from "@oh-my-pi/pi-ai/error";
 import { logger } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../../config/model-registry";
@@ -431,6 +432,12 @@ function registerAuthErrors(): void {
 	registerRpcError("MissingApiKeyError", message => new MissingApiKeyError(undefined, message));
 	registerRpcError("OAuthRefreshUnavailableError", message => {
 		const error = new OAuthRefreshUnavailableError("", undefined);
+		error.message = message;
+		return error;
+	});
+	// Its provider, reserve and retry time travel as fields and are restored onto the rebuilt error.
+	registerRpcError("UsageReserveError", message => {
+		const error = new UsageReserveError("", 0, undefined);
 		error.message = message;
 		return error;
 	});

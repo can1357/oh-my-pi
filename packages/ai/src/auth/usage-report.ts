@@ -314,25 +314,23 @@ export function remainingUsageFraction(
 }
 
 /**
- * When an account `report` measures inside `reserveFraction` leaves it: the
- * latest reset among its current windows within reserve. Undefined when one of
- * them reports no reset.
+ * The earliest future reset among the current windows of `report` that sit
+ * inside `reserveFraction`; undefined when none of them reports one.
  */
-export function reserveReleaseAtMs(
+export function reserveResetAtMs(
 	strategy: CredentialRankingStrategy | undefined,
 	report: UsageReport,
 	rankingContext: CredentialRankingContext,
 	reserveFraction: number,
 	nowMs: number,
 ): number | undefined {
-	let releaseAtMs: number | undefined;
+	let resetAtMs: number | undefined;
 	for (const { limit, usedFraction } of currentReserveUsage(strategy, report, rankingContext, nowMs)) {
 		if (!isWithinUsageReserve(Math.max(0, 1 - usedFraction), reserveFraction)) continue;
 		const resetsAt = windowResetAt(limit.window);
-		if (resetsAt === undefined) return undefined;
-		releaseAtMs = Math.max(releaseAtMs ?? resetsAt, resetsAt);
+		if (resetsAt !== undefined && resetsAt > nowMs) resetAtMs = Math.min(resetAtMs ?? resetsAt, resetsAt);
 	}
-	return releaseAtMs;
+	return resetAtMs;
 }
 
 /**

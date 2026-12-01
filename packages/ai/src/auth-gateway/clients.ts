@@ -194,9 +194,10 @@ class ClientScope implements AuthGatewayClientScope {
 			if (!(Number.isFinite(reservePct) && reservePct >= 0 && reservePct <= 100)) {
 				throw invalid(`${name}.reservePct`, "expected a number from 0 to 100");
 			}
-			// Reserve is measured per bound account; without `accounts` it would bind nothing.
-			if (!this.#bindsAccounts)
+			// Reserve is measured per bound account; with no account listed it would hold nothing.
+			if (!Object.values(client.accounts ?? {}).some(keys => keys.length > 0)) {
 				throw invalid(`${name}.reservePct`, 'needs "accounts" to name the accounts it holds');
+			}
 		}
 		this.reservePct = reservePct;
 		for (const grant of client.models ?? []) {

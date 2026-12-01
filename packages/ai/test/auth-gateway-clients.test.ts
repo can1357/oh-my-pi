@@ -441,25 +441,23 @@ describe("auth-gateway scoped clients", () => {
 	describe("reservePct", () => {
 		const HOUR = 60 * 60_000;
 		const NOW = Date.now();
-		/** Used fraction and reset delay of each account's one usage window; an absent account reports nothing. */
-		const windows = new Map<string, { used: number; resetInMs: number }>();
+		/** Used fraction and reset delay of each account's usage windows; an absent account reports nothing. */
+		const windows = new Map<string, Array<{ used: number; resetInMs: number }>>();
 		const usageProvider: UsageProvider = {
 			id: "mock",
 			async fetchUsage({ credential }) {
-				const window = credential.accountId ? windows.get(credential.accountId) : undefined;
-				if (!window) return null;
+				const limits = credential.accountId ? windows.get(credential.accountId) : undefined;
+				if (!limits) return null;
 				return {
 					provider: "mock",
 					fetchedAt: NOW,
-					limits: [
-						{
-							id: "mock:7d",
-							label: "7d",
-							scope: { provider: "mock", windowId: "7d" },
-							window: { id: "7d", label: "7d", durationMs: 168 * HOUR, resetsAt: NOW + window.resetInMs },
-							amount: { unit: "percent", usedFraction: window.used },
-						},
-					],
+					limits: limits.map(({ used, resetInMs }, i) => ({
+						id: `mock:${i}`,
+						label: `window ${i}`,
+						scope: { provider: "mock", windowId: `${i}` },
+						window: { id: `${i}`, label: `window ${i}`, durationMs: 168 * HOUR, resetsAt: NOW + resetInMs },
+						amount: { unit: "percent", usedFraction: used },
+					})),
 					metadata: { accountId: credential.accountId },
 				};
 			},
@@ -493,24 +491,27 @@ describe("auth-gateway scoped clients", () => {
 
 		it("serves a client from an account outside its reserve and refuses it with a Retry-After once none is", async () => {
 			await reportingStorage();
-			windows.set("acc-a", { used: 0.5, resetInMs: 2 * HOUR });
-			windows.set("acc-b", { used: 0.75, resetInMs: 3 * HOUR });
+			windows.set("acc-a", [{ used: 0.5, resetInMs: 2 * HOUR }]);
+			windows.set("acc-b", [{ used: 0.75, resetInMs: 3 * HOUR }]);
 			await boot([servedBy], [BOTH]);
 			expect(await answer(await chat(CI_TOKEN, "mock/granted"))).toBe("served:access-a");
 
 			// The pinned account drops into reserve while the other leaves it.
-			windows.set("acc-a", { used: 0.8, resetInMs: 2 * HOUR });
-			windows.set("acc-b", { used: 0.1, resetInMs: 3 * HOUR });
+			windows.set("acc-a", [
+				{ used: 0.8, resetInMs: 2 * HOUR },
+				{ used: 0.75, resetInMs: HOUR },
+			]);
+			windows.set("acc-b", [{ used: 0.1, resetInMs: 3 * HOUR }]);
 			await storage.usage.invalidate("mock");
 			expect(await answer(await chat(CI_TOKEN, "mock/granted"))).toBe("served:access-b");
 
-			windows.set("acc-b", { used: 0.9, resetInMs: 3 * HOUR });
+			windows.set("acc-b", [{ used: 0.9, resetInMs: 3 * HOUR }]);
 			await storage.usage.invalidate("mock");
 			servedBy.reset();
 			const refused = await chat(CI_TOKEN, "mock/granted");
 			expect(refused.status).toBe(429);
-			// a's window resets first.
-			expect(refused.headers.get("retry-after")).toBe(String((2 * HOUR) / 1000));
+			// The earliest reset of a window holding either account: a's second window.
+			expect(refused.headers.get("retry-after")).toBe(String(HOUR / 1000));
 			const { error } = (await refused.json()) as { error: { type: string; message: string } };
 			expect(error.type).toBe("rate_limit_error");
 			expect(error.message).toContain("auth-gateway client ci");
@@ -524,7 +525,7 @@ describe("auth-gateway scoped clients", () => {
 		it("holds an account inside its own larger reserve and one whose usage cannot be measured", async () => {
 			await reportingStorage([{ provider: "mock", account: { accountId: "acc-a" }, reservePct: 60 }]);
 			// a has 50% left, above the client's 30% but inside its own 60%; b reports nothing.
-			windows.set("acc-a", { used: 0.5, resetInMs: 2 * HOUR });
+			windows.set("acc-a", [{ used: 0.5, resetInMs: 2 * HOUR }]);
 			await boot([servedBy], [BOTH]);
 			expect((await chat(CI_TOKEN, "mock/granted")).status).toBe(429);
 			expect(servedBy.calls).toHaveLength(0);
@@ -570,6 +571,11 @@ describe("parseAuthGatewayClients", () => {
 			"same",
 		],
 		["a reserve without accounts to hold it on", { ci: { tokenSha256: digest, reservePct: 20 } }, 'needs "accounts"'],
+		[
+			"a reserve whose accounts list no identity",
+			{ ci: { tokenSha256: digest, accounts: { mock: [] }, reservePct: 20 } },
+			'needs "accounts"',
+		],
 		[
 			"a reserve outside 0-100",
 			{ ci: { tokenSha256: digest, accounts: { mock: ["account:acc-b"] }, reservePct: 120 } },
