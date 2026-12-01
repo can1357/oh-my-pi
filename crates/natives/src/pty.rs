@@ -1889,9 +1889,11 @@ mod zombie_repro_tests {
 			let Ok(pid) = name.parse::<u32>() else {
 				continue;
 			};
-			let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+			// Bytes: a name that is no UTF-8 must not hide the process.
+			let Ok(stat) = std::fs::read(format!("/proc/{pid}/stat")) else {
 				continue;
 			};
+			let stat = String::from_utf8_lossy(&stat);
 			// `/proc/[pid]/stat` is `pid (comm) state ppid ...`; comm can itself
 			// contain spaces and parens, so bound it by the first `(` and last
 			// `)`.

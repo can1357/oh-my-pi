@@ -15,6 +15,21 @@ use bstr::BString;
 
 use crate::bash::{Platform, Signal};
 
+/// Makes this thread's reads of `/proc/<pid>/stat` fail with `errno`, for
+/// `pid` (`None`: every pid), until the guard is dropped: `/proc` absent, or
+/// one process's read refused, simulated.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn fail_reads(fails: Vec<(Option<i32>, i32)>) -> impl Drop {
+	struct Restore;
+	impl Drop for Restore {
+		fn drop(&mut self) {
+			sys::FAIL_READS.with_borrow_mut(Vec::clear);
+		}
+	}
+	sys::FAIL_READS.set(fails);
+	Restore
+}
+
 /// One process of the table.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ProcInfo {
@@ -59,6 +74,36 @@ pub fn list() -> io::Result<Vec<ProcInfo>> {
 /// The process `pid`, if it exists.
 pub fn info(pid: i32) -> Option<ProcInfo> {
 	sys::info(pid)
+}
+
+/// The process `pid`, for a check that must not miss one the caller may
+/// signal.
+///
+/// `Ok(None)` only when the failed read proves no signal of the caller's
+/// reaches it: it exited (`ESRCH`), or the read was refused (`ENOENT`,
+/// `EACCES`, `EPERM`: another user's process under `hidepid`) and
+/// `kill(pid, 0)` confirms the caller can signal no such process. `Err` for
+/// any other failure, which proves nothing: no descriptor or memory left, an
+/// I/O error, a line that does not parse, or a refused read of a process the
+/// caller can still signal (no `/proc`, another pid namespace's, or a
+/// set-user-ID child the caller started).
+pub fn read(pid: i32) -> io::Result<Option<ProcInfo>> {
+	match sys::read(pid) {
+		Ok(found) => Ok(Some(found)),
+		Err(error) if out_of_reach(pid, &error) => Ok(None),
+		Err(error) => Err(error),
+	}
+}
+
+/// Whether `error`, a failure to read the process `pid`, proves that no
+/// signal of the caller's reaches it (see [`read`]).
+pub(crate) fn out_of_reach(pid: i32, error: &io::Error) -> bool {
+	match error.raw_os_error() {
+		Some(libc::ESRCH) => true,
+		// SAFETY: signal 0 sends nothing; it only checks the pid.
+		Some(libc::ENOENT | libc::EACCES | libc::EPERM) => (unsafe { libc::kill(pid, 0) }) != 0,
+		_ => false,
+	}
 }
 
 /// The current instant in [`ProcInfo::start`] units: every process that
@@ -279,18 +324,44 @@ mod sys {
 	}
 
 	pub fn info(pid: i32) -> Option<ProcInfo> {
-		let mut file = fs::File::open(format!("/proc/{pid}/stat")).ok()?;
+		read(pid).ok()
+	}
+
+	#[cfg(test)]
+	thread_local! {
+		/// Reads of `/proc/<pid>/stat` on this thread fail with the paired
+		/// `errno`, for that pid (`None`: every pid): `/proc` absent, or one
+		/// process's read refused, without the kernel's help.
+		pub(crate) static FAIL_READS: std::cell::RefCell<Vec<(Option<i32>, i32)>> =
+			const { std::cell::RefCell::new(Vec::new()) };
+	}
+
+	/// `/proc/<pid>/stat`, parsed; `InvalidData` for a line that does not
+	/// parse.
+	pub(super) fn read(pid: i32) -> io::Result<ProcInfo> {
+		#[cfg(test)]
+		if let Some(errno) = FAIL_READS.with_borrow(|fails| {
+			fails
+				.iter()
+				.find(|(at, _)| at.is_none_or(|at| at == pid))
+				.map(|&(_, errno)| errno)
+		}) {
+			return Err(io::Error::from_raw_os_error(errno));
+		}
+		let mut file = fs::File::open(format!("/proc/{pid}/stat"))?;
 		// The kernel hands over the whole line in one read when it fits (52
 		// numbers and a name of at most 64 bytes do); `fs::read` grows from
 		// 32 bytes a read at a time (a spawn reads its child's).
 		let mut buf = [0; 1024];
-		let n = file.read(&mut buf).ok()?;
-		if n < buf.len() {
-			return parse_stat(pid, &buf[..n]);
-		}
-		let mut line = buf.to_vec();
-		file.read_to_end(&mut line).ok()?;
-		parse_stat(pid, &line)
+		let n = file.read(&mut buf)?;
+		let parsed = if n < buf.len() {
+			parse_stat(pid, &buf[..n])
+		} else {
+			let mut line = buf.to_vec();
+			file.read_to_end(&mut line)?;
+			parse_stat(pid, &line)
+		};
+		parsed.ok_or_else(|| io::ErrorKind::InvalidData.into())
 	}
 
 	pub fn now() -> io::Result<u64> {
@@ -389,14 +460,22 @@ mod sys {
 			.collect())
 	}
 
-	fn bsdinfo(pid: i32) -> Option<libc::proc_bsdinfo> {
+	/// `PROC_PIDTBSDINFO` of `pid`. libproc's `proc_pidinfo` returns 0 and
+	/// sets `errno` when the call fails; a short answer is `InvalidData`.
+	fn bsdinfo(pid: i32) -> io::Result<libc::proc_bsdinfo> {
 		// SAFETY: proc_bsdinfo is plain C integers and arrays, valid zeroed.
 		let mut bi: libc::proc_bsdinfo = unsafe { mem::zeroed() };
 		let size = mem::size_of::<libc::proc_bsdinfo>() as i32;
 		// SAFETY: `bi` is writable for `size` bytes; arg 1 includes zombies.
 		let got =
 			unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 1, (&raw mut bi).cast(), size) };
-		(got >= size).then_some(bi)
+		if got <= 0 {
+			return Err(io::Error::last_os_error());
+		}
+		if got < size {
+			return Err(io::ErrorKind::InvalidData.into());
+		}
+		Ok(bi)
 	}
 
 	fn c_name(raw: &[libc::c_char]) -> &[u8] {
@@ -406,6 +485,10 @@ mod sys {
 	}
 
 	pub fn info(pid: i32) -> Option<ProcInfo> {
+		read(pid).ok()
+	}
+
+	pub(super) fn read(pid: i32) -> io::Result<ProcInfo> {
 		let bi = bsdinfo(pid)?;
 		// SAFETY: plain syscall without pointer arguments.
 		let sid = unsafe { libc::getsid(pid) };
@@ -422,7 +505,7 @@ mod sys {
 			5 => ProcState::Zombie,   // SZOMB
 			_ => ProcState::Other,
 		};
-		Some(ProcInfo {
+		Ok(ProcInfo {
 			pid,
 			ppid: bi.pbi_ppid as i32,
 			pgid: bi.pbi_pgid as i32,
@@ -522,5 +605,53 @@ mod tests {
 		assert!(signal_pinned(&p, Signal::Kill).unwrap());
 		let status = child.wait().unwrap();
 		assert!(!status.success());
+	}
+}
+
+/// Test support for checks that need a process short of descriptors: each
+/// runs as an ignored test of this binary in a child process, which lowers
+/// its own descriptor limit.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod short_of_descriptors {
+	/// The variable naming the pid a child test judges.
+	const PID: &str = "PI_SHELL_TEST_PROBE_PID";
+
+	/// Runs the ignored test `test` (its whole path) in a child process of
+	/// this test binary, to judge `pid`: `Err` with the child's output
+	/// unless it ran, and passed. The caller cleans up before it asserts.
+	pub(crate) fn run(test: &str, pid: u32) -> Result<(), String> {
+		let probe = std::process::Command::new(std::env::current_exe().unwrap())
+			.args(["--exact", test, "--ignored", "--nocapture", "--test-threads=1"])
+			.env(PID, pid.to_string())
+			.output()
+			.unwrap();
+		let out = String::from_utf8_lossy(&probe.stdout);
+		let err = String::from_utf8_lossy(&probe.stderr);
+		if !probe.status.success() {
+			return Err(format!("{test} failed: {out}{err}"));
+		}
+		if !out.contains("1 passed") {
+			return Err(format!("{test} did not run: {out}{err}"));
+		}
+		Ok(())
+	}
+
+	/// In the child test, the pid to judge; `None` when no parent test
+	/// started it (`--include-ignored` runs it on its own, with nothing to
+	/// judge).
+	pub(crate) fn pid() -> Option<i32> {
+		std::env::var(PID)
+			.ok()
+			.map(|pid| pid.parse().expect("a pid"))
+	}
+
+	/// No file opens from now on in this process.
+	pub(crate) fn leave_none() {
+		let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+		// SAFETY: `limit` is writable for the call.
+		assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) }, 0);
+		limit.rlim_cur = 0;
+		// SAFETY: `limit` is readable for the call; this process only.
+		assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) }, 0);
 	}
 }

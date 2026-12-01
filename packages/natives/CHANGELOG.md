@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The built-in `kill` and `pkill` now refuse to send a signal while they cannot read one of the shell's ancestor processes, for example when no file descriptor is left, instead of letting it reach the ancestors above that process. A process whose name is not valid UTF-8 is now read like any other, so it no longer ends that check early, nor the desktop's walk from an application's process up to the terminal window it runs in.
+
 ## [19.4.0] - 2026-11-30
 
 ### Added
