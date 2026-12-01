@@ -1,6 +1,6 @@
 import { highlightSpans } from "@oh-my-pi/pi-tui/text/highlight";
 import type { TspText } from "@oh-my-pi/pi-wire";
-import { fileLanguage } from "./file";
+import { fileLanguage, styleMatchBody } from "./file";
 
 /** Search rows prefixed `N:` / `path:N:` (context rows `N-` / `path-N-`), or `cat -n` rows (`     N<TAB>`). */
 export interface NumberedSearchOutput {
@@ -9,11 +9,15 @@ export interface NumberedSearchOutput {
 	readonly language?: string;
 }
 
+/** `path:text` match rows without line numbers (`git grep`, `grep -r`). */
+export const MATCH_ROWS = { kind: "matches" } as const;
+export type MatchRowsOutput = typeof MATCH_ROWS;
+
 const LINE_NUMBER_PREFIX = /^0*([1-9]\d*):/;
 /** `cat -n` pads the number to six columns and ends it with a tab. */
 const CAT_NUMBER_PREFIX = /^ *([1-9]\d*)\t/;
 /** A leading `path:`; a Windows drive letter (`C:/…`) belongs to the path unless digits and a colon follow it. */
-export const PATH_PREFIX = /^((?:[A-Za-z]:(?!\d+:))?[^:]+):/;
+const PATH_PREFIX = /^((?:[A-Za-z]:(?!\d+:))?[^:]+):/;
 const PATH_LINE_PREFIX = new RegExp(`${PATH_PREFIX.source}0*([1-9]\\d*):`);
 /** `file.ts-2-other.py:7:...` may be a context row whose source looks like a match. */
 const CONTEXT_NAME = /(?:^|-)\d+-/;
@@ -43,6 +47,15 @@ function contextStart(line: string, path: string | undefined, number: number): n
 	}
 	const digits = String(number);
 	return line.startsWith(digits, start) && line[start + digits.length] === "-" ? start + digits.length + 1 : -1;
+}
+
+/** Match rows `[start, end)`: the text after each path in that path's grammar. */
+export function styleMatchRows(lines: readonly string[], rows: TspText[], start: number, end: number): void {
+	for (let i = start; i < end; i++) {
+		const line = lines[i]!;
+		const match = PATH_PREFIX.exec(line);
+		if (match) rows[i] = styleMatchBody(line, match[0].length, fileLanguage(match[1]!));
+	}
 }
 
 /**

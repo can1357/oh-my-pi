@@ -53,6 +53,23 @@ test("cat -n rows keep their padded number and tab plain and highlight the file 
 	expect(rows).toEqual(lines.map((line, k) => [{ t: line.slice(0, 7) }, ...block[k]!]));
 });
 
+test("match rows color the text after the path in that path's grammar", () => {
+	const code = "const x = 1;";
+	const lines = [`src/two words.ts:${code}`, "notes:const y = 2;", "no prefix here"];
+	expect(output("matches", lines.join("\n")).rows).toEqual([
+		[{ t: "src/two words.ts:" }, ...highlightSpans(code, "typescript")[0]!],
+		...lines.slice(1),
+	]);
+});
+
+test("a match row under a Windows drive path takes that file's grammar", () => {
+	const code = "const x = 1;";
+	expect(output("matches", `C:/repo/src\\a.ts:${code}`).rows[0]).toEqual([
+		{ t: "C:/repo/src\\a.ts:" },
+		...highlightSpans(code, "typescript")[0]!,
+	]);
+});
+
 test("selected rows don't share an open comment", () => {
 	const matches = ["foo(); /* start", "const y = 2; /* note */"];
 	expect(output("rows:ts", matches.join("\n")).rows).toEqual(

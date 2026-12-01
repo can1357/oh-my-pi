@@ -167,8 +167,9 @@ test("pipefail keeps diff's exit-1 colors through a filter without styling a fai
 		);
 		const rows = paintNode(env, tree, 120).rows;
 		expect(new Set(colors(rows, sibling)).size).toBe(1);
-		expect(colors(rows, "-before")[0]).toBe(tokenColor("toolDiffRemoved"));
-		expect(colors(rows, "+after")[0]).toBe(tokenColor("toolDiffAdded"));
+		// The diff grammar colors the marker as punctuation and the row's text in the change color.
+		expect(colors(rows, "-before")[1]).toBe(tokenColor("toolDiffRemoved"));
+		expect(colors(rows, "+after")[1]).toBe(tokenColor("toolDiffAdded"));
 		expect(tree.props()).toMatchObject({ exit: 1 });
 	});
 });

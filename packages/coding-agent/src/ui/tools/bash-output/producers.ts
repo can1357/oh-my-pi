@@ -59,8 +59,7 @@ export function bashTraceProducers(
 		const code = status.get(key);
 		const differs = code === 1 && exitOneOk.has(key);
 		// After exit 1 only a patch survives: the run's status may be diff reporting differences.
-		const patch = typeof format === "object" && format.kind === "git" && format.view.startsWith("patch");
-		if (differencesOnly && !patch) return undefined;
+		if (differencesOnly && format !== "diff") return undefined;
 		if (code === undefined) return settled ? undefined : format;
 		return code === 0 || differs ? format : undefined;
 	};

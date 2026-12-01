@@ -67,8 +67,8 @@ test("a failed writer stays plain unless it is diff reporting differences", () =
 	for (const differencesOnly of [false, true]) {
 		const format = bashTraceProducers(f.trace, differencesOnly);
 		expect(format(catOut)).toBeUndefined();
-		expect(format(diffOut)).toEqual({ kind: "git", view: "patch" });
-		expect(format(filterOut)).toEqual({ kind: "git", view: "patch" });
+		expect(format(diffOut)).toBe("diff");
+		expect(format(filterOut)).toBe("diff");
 		expect(format(killedOut)).toBeUndefined();
 	}
 });

@@ -1,6 +1,6 @@
 # token  format  weight   — written by reasoning, not trained. Plain wins unless evidence beats its bias.
 # Formats: plain, diff, json, markdown, file/rows (a file's rows, whole or selected), numbered, row shapes (paths,
-# path-count, matches, ls-long, du, wc, git-status, git-branch, git-worktree, summary, patch-rows).
+# matches, summary, patch-rows).
 # `a|b` after a token's last `:` (or its `=` when it has none) lists spellings that weigh the same:
 # `cmdflag=rg:-n|--line-number` is two rows. Rows of one token add up.
 bias                plain        1.0
@@ -60,20 +60,15 @@ redir=2>&1          plain        1.5   # stderr lands among the rows (a failed w
 heredoc             plain       10.0
 
 # --- row shapes beyond source: each class names a renderer that validates every row --------------
-# Formats: rows (selected rows of a file, each alone), paths, path-count, matches (path:text), ls-long,
-# du, wc, git-status, git-branch, git-worktree, summary (log/stat rows).
+# Formats: rows (selected rows of a file, each alone), paths, matches (path:text), summary (log/stat rows).
 cmdflag=grep:-o|-q|--only-matching|--quiet rows        -9.0   # only the matched part, not the row
 
 cmdflag=grep:-l|-L|--files-with-matches|--files-without-match paths       10.0   # names of matching files
 cmdflag=rg:-l|--files-with-matches paths       10.0
-cmd=grep            path-count  -6.0   # only grep -c counts...
-cmdflag=grep:-c|--count path-count  10.0   # ...path:N rows, but one file prints a bare N,
-cmdflag=grep:-r|-R|-H|--recursive|--dereference-recursive|--with-filename path-count   4.0   # ...so only with a path prefix
-cmdnargs=grep:3+    path-count   4.0
-cmdflag=rg:-c|--count path-count   8.0
-lang=known          path-count  -4.0   # rg -c on one named file: a bare N
 cmdflag=grep:-r|-R|-H|--recursive|--dereference-recursive|--with-filename matches      4.0   # path:text rows
 cmdnargs=grep:3+    matches      4.0   # several files
+cmdflag=grep:-c|--count matches     -9.0   # path:N counts, not path:text rows
+cmdflag=rg:-c|--count matches     -9.0
 cmd=rg              matches      2.5   # rg off a terminal: path:text over a directory...
 lang=known          matches     -2.0   # ...but bare rows of one named source file
 cmdnargs=rg:3+      matches      4.0
@@ -83,18 +78,11 @@ cmdflag=rg:-n|-I|--no-filename|--json matches     -9.0
 cmd=find|fd|ls      paths        4.0   # one path per row... off a terminal: one entry per row
 cmdflag=find:-exec|-execdir|-printf|-print0|-ls|-fprint|-delete paths       -9.0   # ...unless it runs or prints something else
 cmdflag=fd:-x|-X|--exec|--exec-batch|-l|--list-details|-0|--print0 paths       -9.0
-cmdflag=ls:-l|-n    ls-long      8.0
+cmdflag=ls:-l|-n|-g|-o paths       -9.0   # long rows: mode, owner, size and date before the name
 sub=git:ls-files    paths        6.0
 cmdflag=git:-s|--stage|-z paths       -9.0   # --stage rows: mode, hash, stage, path
 cmdflag=git:--name-only paths        6.0   # git diff/show --name-only: changed paths
-cmd=du              du           4.0
-cmd=wc              wc           4.0
-cmdnargs=wc:0       wc          -9.0   # counting stdin: a bare number
 
-sub=git:status      git-status   4.0   # short rows colored; long-form rows stay plain
-sub=git:branch      git-branch   4.0
-cmdflag=git:--show-current|-d|-D|-m|-M|-u|--set-upstream-to git-branch  -9.0   # deletes, renames, copies print a sentence
-sub=git:worktree    git-worktree   4.0
 sub=git:log         summary      4.0   # commit headers, oneline hashes, stat rows
 cmdflag=git:--stat|--compact-summary summary     10.0   # git diff/show --stat: its rows outweigh a custom header format
 cmdflag=git:-s|--no-patch summary      4.0   # git show -s: the header only
@@ -108,7 +96,6 @@ arg=git:rev-path    summary     -9.0
 cmdarg=jq:jq-object json         4.0   # -r only changes strings; arrays and objects print as JSON
 
 # --- row shapes a later fix found misfiring ----------------------------------------------------
-sub=git:worktree:add|remove|move|prune|lock|unlock|repair git-worktree  -9.0   # only `worktree` / `worktree list` print the listing
 cmdflag=git:--format|--pretty summary     -6.0   # a custom format prints what it names...
 cmdflag=git:--format=hash|--pretty=hash summary      6.0   # ...a commit-hash-first one is still log rows
 

@@ -23,7 +23,7 @@ const N: usize = FORMATS.len();
 /// Scored formats, in tie-break order. `file` and `rows` carry the operands'
 /// extension; the row-shape classes after them name a renderer that checks
 /// every row.
-const FORMATS: [&str; 18] = [
+const FORMATS: [&str; 11] = [
 	"plain",
 	"diff",
 	"json",
@@ -32,14 +32,7 @@ const FORMATS: [&str; 18] = [
 	"numbered",
 	"rows",
 	"paths",
-	"path-count",
 	"matches",
-	"ls-long",
-	"du",
-	"wc",
-	"git-status",
-	"git-branch",
-	"git-worktree",
 	"summary",
 	"patch-rows",
 ];
@@ -913,10 +906,9 @@ fn tokens<const K: usize>(
 /// The highlighter for what `stages` print: `diff`, `json`, `markdown`,
 /// `file:<ext>` (a file's rows), `rows:<ext>` (rows selected from a file,
 /// each alone), `numbered` / `numbered:<ext>` (search rows with a `N:` /
-/// `path:N:` prefix), a row-shape class (`paths`, `path-count`, `matches`,
-/// `ls-long`, `du`, `wc`, `git-status`, `git-branch`, `git-worktree`,
-/// `summary`, `patch-rows`: a patch's rows after a row filter), or `None` for
-/// plain output. `<ext>` is the operands'
+/// `path:N:` prefix), a row-shape class (`paths`, `matches`: `path:text`
+/// rows, `summary`: log and diffstat rows, `patch-rows`: a patch's rows after
+/// a row filter), or `None` for plain output. `<ext>` is the operands'
 /// extension; the renderer maps it to a grammar.
 pub fn classify(stages: &[Stage<'_>]) -> Option<String> {
 	let (first, rest) = stages.split_first()?;
@@ -968,20 +960,7 @@ fn source_state(stage: &Stage<'_>) -> (usize, Option<String>, bool) {
 /// stage's `transform`.
 fn apply(fmt: usize, transform: &str) -> usize {
 	let class = FORMATS[fmt];
-	let shape = matches!(
-		class,
-		"paths"
-			| "path-count"
-			| "matches"
-			| "ls-long"
-			| "du"
-			| "wc"
-			| "git-status"
-			| "git-branch"
-			| "git-worktree"
-			| "summary"
-			| "patch-rows"
-	);
+	let shape = matches!(class, "paths" | "matches" | "summary" | "patch-rows");
 	let to = match transform {
 		"keep" => class,
 		"select" => match class {
@@ -1152,27 +1131,19 @@ mod tests {
 			(&[&["grep", "-rl", "foo", "src"]], Some("paths")),
 			(&[&["find", ".", "-name", "*.ts"], &["sort"]], Some("paths")),
 			(&[&["find", ".", "-name", "*.ts", "-exec", "wc", "-l", "{}", ";"]], None),
-			(&[&["ls", "-la", "src"]], Some("ls-long")),
+			// Long listings and counts are not path or match rows.
+			(&[&["ls", "-la", "src"]], None),
 			(&[&["ls"], &["wc", "-l"]], None),
-			(&[&["wc", "-l", "a.ts", "b.ts"]], Some("wc")),
-			(&[&["wc", "-l"]], None),                 // stdin: a bare number
-			(&[&["grep", "-c", "x", "a.log"]], None), // one file: a bare number
-			(&[&["grep", "-rc", "x", "src"]], Some("path-count")),
+			(&[&["grep", "-c", "x", "a.log"]], None),
+			(&[&["grep", "-rc", "x", "src"]], None),
 			(&[&["grep", "-r", "x", "src"]], Some("matches")),
 			(&[&["grep", "-rn", "x", "a", "b", "c"]], Some("numbered")),
 			(&[&["rg", "x", "a.ts"]], Some("rows:ts")),
 			(&[&["cat", "a.ts"], &["grep", "x"]], Some("rows:ts")),
 			(&[&["bun", "test", "a.ts"], &["grep", "x"]], None),
-			(&[&["git", "status", "-s"]], Some("git-status")),
-			(&[&["git", "branch"]], Some("git-branch")),
-			(&[&["git", "branch", "--show-current"]], None),
 			(&[&["git", "log", "--oneline", "-5"]], Some("summary")),
 			(&[&["git", "log", "-p", "-1"]], Some("diff")),
 			(&[&["git", "cat-file", "-p", "HEAD"]], None),
-			(&[&["git", "worktree", "list"]], Some("git-worktree")),
-			(&[&["git", "worktree", "add", "--detach", "../x", "HEAD"]], None),
-			(&[&["du", "-sh", "src"]], Some("du")),
-			(&[&["du", "-sh", "src"], &["cut", "-f1"]], None),
 			(&[&["git", "log", "--format=%h %s", "-3"]], Some("summary")),
 			(&[&["git", "log", "-1", "--format=%B"]], None),
 			(&[&["git", "show", "--stat", "--format=%B", "HEAD"]], Some("summary")),

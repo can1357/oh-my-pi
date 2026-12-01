@@ -4,7 +4,7 @@
 
 ### Added
 
-- Bash transcripts highlight each command's output by what it ran — file contents, search results, patches, JSON, Markdown, and path, listing and Git rows — without changing its bytes ([#21067](https://github.com/can1357/oh-my-pi/pull/21067), [#21068](https://github.com/can1357/oh-my-pi/pull/21068) by [@JustasMasiulis](https://github.com/JustasMasiulis), [#21299](https://github.com/can1357/oh-my-pi/pull/21299))
+- Bash transcripts highlight each command's output by what it ran — file contents, search results, patches, JSON, Markdown, path lists and git log rows — without changing its bytes ([#21067](https://github.com/can1357/oh-my-pi/pull/21067), [#21068](https://github.com/can1357/oh-my-pi/pull/21068) by [@JustasMasiulis](https://github.com/JustasMasiulis), [#21299](https://github.com/can1357/oh-my-pi/pull/21299))
 - Bash transcripts also highlight `cat -n` listings, plain and `rustfmt --check` diffs, fetched patches, `head -c` cuts and PR bodies printed by `jq` or `gh` ([#21299](https://github.com/can1357/oh-my-pi/pull/21299), [#21330](https://github.com/can1357/oh-my-pi/pull/21330))
 - Bash transcripts also highlight single-line JSON objects and arrays at the start of otherwise unrecognized output rows, leaving any trailing text plain ([#21068](https://github.com/can1357/oh-my-pi/pull/21068) by [@JustasMasiulis](https://github.com/JustasMasiulis))
 - Batched LSP calls in Bash highlight code excerpts and hover signatures without coloring line numbers or notices ([#21068](https://github.com/can1357/oh-my-pi/pull/21068) by [@JustasMasiulis](https://github.com/JustasMasiulis))

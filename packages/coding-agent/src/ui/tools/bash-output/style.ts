@@ -2,10 +2,10 @@ import { highlightSpans } from "@oh-my-pi/pi-tui/text/highlight";
 import type { TspSpan, TspText } from "@oh-my-pi/pi-wire";
 import { COLUMN_ELLIPSIS } from "../../../tools/streaming-output";
 import { styleLspRows } from "../lsp-output";
-import { styleGitRows } from "./git";
-import { leadingJsonSpans, styleJsonRows } from "./json";
-import { styleListRows } from "./list";
-import { styleSearchRows } from "./search";
+import { leadingJsonSpans } from "./json";
+import { stylePathRows } from "./list";
+import { styleMatchRows, styleSearchRows } from "./search";
+import { styleSummaryRows } from "./summary";
 import type { BashDisplayFormat, BashRowFormat } from "./trace";
 
 const TERMINAL_CONTROL = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]|\r(?!\n)/;
@@ -49,9 +49,8 @@ export function earlierLinesLabel(hidden: number): string {
 
 /**
  * `lines` styled under `format` from row `firstStyled` on. Earlier rows stay plain, but a string's
- * lexical state, a patch's hunks and a jq document still take them into account. With `columnCut`,
- * a row ending in the ellipsis may have lost a closing delimiter or a record's end: it stays plain
- * and splits the rows around it.
+ * lexical state still takes them into account. With `columnCut`, a row ending in the ellipsis may
+ * have lost a closing delimiter: it stays plain and splits the rows around it.
  */
 function styleBashRows(
 	lines: readonly string[],
@@ -73,20 +72,19 @@ function styleBashRows(
 			styleLspRows(lines, rows, first, end, start);
 		} else if (source.kind === "lines") {
 			for (let i = start; i < end; i++) rows[i] = highlightSpans(lines[i]!, source.language)[0]!;
-		} else if (source.kind === "git") {
-			styleGitRows(lines, rows, first, end, start, source, columnCut);
-		} else if (source.kind === "json-output" || source.kind === "json-lines") {
-			styleJsonRows(lines, rows, first, end, start, source);
 		} else if (source.kind === "numbered") {
 			styleSearchRows(lines, rows, first, end, start, source);
+		} else if (source.kind === "matches") {
+			styleMatchRows(lines, rows, start, end);
+		} else if (source.kind === "paths") {
+			stylePathRows(lines, rows, start, end);
 		} else {
-			styleListRows(lines, rows, first, end, start, source);
+			styleSummaryRows(lines, rows, start, end);
 		}
 	};
 	const styleRange = (first: number, end: number, source: BashRowFormat) => {
 		let start = first;
-		// A patch counts a cut row toward its hunk and handles it there.
-		if (columnCut && !(typeof source === "object" && source.kind === "git" && source.view === "patch")) {
+		if (columnCut) {
 			for (let i = first; i < end; i++) {
 				if (!lines[i]!.endsWith(COLUMN_ELLIPSIS)) continue;
 				style(start, i, source);

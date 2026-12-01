@@ -312,11 +312,13 @@ if (!Bun.env.PI_UI_SCREEN_RUNNER) {
 	test("a user-run diff keeps patch colors on exit 1 but not on an error", () => {
 		for (const code of [1, 2]) {
 			const run = new ExecRun({ kind: "bash", source: "diff -u old new" });
-			run.setComplete(code, false, { output: "--- old\n+++ new\n@@ -0,0 +1 @@\n+yes" });
+			const output = "--- old\n+++ new\n@@ -0,0 +1 @@\n+yes";
+			run.setComplete(code, false, { output });
 			const node = runView(run).output();
-			if (code === 1)
-				expect(node?.props()).toMatchObject({ spans: expect.arrayContaining([{ t: "+yes", s: "toolDiffAdded" }]) });
-			else expect(node?.kind).toBe("ansi");
+			if (code === 1) {
+				expect(node?.kind).toBe("code");
+				expect(node?.props()).toMatchObject({ lang: "diff", text: output });
+			} else expect(node?.kind).toBe("ansi");
 		}
 	});
 
