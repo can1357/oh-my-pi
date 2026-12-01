@@ -21,7 +21,7 @@ import * as tty from "node:tty";
 import { startParentWatchdog } from "../../src/subprocess/parent-watchdog";
 
 const BLOCK_MS = 20_000;
-const HANGUP_GRACE_MS = 1_500;
+const HANGUP_GRACE_MS = 500;
 
 const [role, marker, mode] = process.argv.slice(2);
 

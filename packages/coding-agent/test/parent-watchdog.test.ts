@@ -33,12 +33,13 @@ describe("startParentWatchdog", () => {
 	// either never reached it or its teardown never exited. The watchdog of a
 	// terminal's process acts only once both the parent and the terminal are gone:
 	// SIGHUP for the process's own teardown, then SIGKILL after the grace
-	// (1.5 s in the fixture). Each case runs the fixture on a pty of its own.
+	// (0.5 s in the fixture). Each case runs the fixture on a pty of its own.
 	describe.skipIf(process.platform === "win32")("with a terminal", () => {
 		// Real time: the watchdog under test runs in other processes, on their
 		// own clocks, so neither the poll below nor the "stays alive" windows
-		// can use fake timers.
-		const STAYS_MS = 4_000;
+		// can use fake timers. A wrong kill lands by one 250 ms poll plus the
+		// 0.5 s grace, well inside this window.
+		const STAYS_MS = 2_000;
 
 		async function onTerminal(mode: "exit" | "stay") {
 			const marker = path.join(os.tmpdir(), `parent-watchdog-tty-${process.pid}-${Date.now()}-${mode}`);
