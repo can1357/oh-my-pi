@@ -6,7 +6,7 @@ use std::{
 	ffi::OsStr,
 	fs,
 	io::{self, Read, Write},
-	path::{Path, PathBuf},
+	path::{Component, Path, PathBuf},
 	process::{Command, Stdio},
 };
 
@@ -2304,20 +2304,31 @@ fn set_index_executable_bits(
 
 /// Set or clear the executable bit of a regular file under `root`, the way
 /// git's checkout does: an executable file's readers also execute, and its
-/// owner always does. A missing file, a non-regular file, or a path whose
-/// parent under `root` is a symlink is left alone, so the chmod never reaches
-/// outside the clone.
+/// owner always does. The file is opened beneath `root` one component at a
+/// time without following a symlink, and the mode changes on that verified
+/// descriptor, so no later path lookup can reach outside the clone. A missing
+/// file, a non-regular file, a path with a `..` component, or a path with a
+/// symlink or an unopenable component is left alone.
 #[cfg(unix)]
 fn set_executable_bit(root: &Path, path: &Path, executable: bool) -> std::io::Result<()> {
 	use std::os::unix::fs::PermissionsExt;
-	for dir in path.ancestors().skip(1).take_while(|dir| *dir != root) {
-		if !fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir()) {
-			return Ok(());
-		}
-	}
-	let Ok(meta) = fs::symlink_metadata(path) else {
+	let Ok(relative) = path.strip_prefix(root) else {
 		return Ok(());
 	};
+	let mut names = Vec::new();
+	for component in relative.components() {
+		let Component::Normal(name) = component else {
+			return Ok(());
+		};
+		names.push(name);
+	}
+	let Some((file_name, dir_names)) = names.split_last() else {
+		return Ok(());
+	};
+	let Some(file) = open_beneath(root, dir_names, file_name)? else {
+		return Ok(());
+	};
+	let meta = file.metadata()?;
 	if !meta.file_type().is_file() {
 		return Ok(());
 	}
@@ -2329,9 +2340,72 @@ fn set_executable_bit(root: &Path, path: &Path, executable: bool) -> std::io::Re
 		mode & !0o111
 	};
 	if wanted != current {
-		fs::set_permissions(path, fs::Permissions::from_mode(wanted))?;
+		file.set_permissions(fs::Permissions::from_mode(wanted))?;
 	}
 	Ok(())
+}
+
+/// Open `file_name` beneath `root` through the directories `dir_names`, never
+/// following a symlink. `None` means the path is absent, leaves `root`, or has
+/// no permission the owner can open with; the caller leaves it alone.
+#[cfg(unix)]
+fn open_beneath(
+	root: &Path,
+	dir_names: &[&OsStr],
+	file_name: &OsStr,
+) -> io::Result<Option<fs::File>> {
+	let mut dir = match fs::File::open(root) {
+		Ok(dir) => dir,
+		Err(err) if leaves_alone(&err) => return Ok(None),
+		Err(err) => return Err(err),
+	};
+	for name in dir_names {
+		match open_entry(&dir, name, libc::O_DIRECTORY) {
+			Ok(next) => dir = next,
+			Err(err) if leaves_alone(&err) => return Ok(None),
+			Err(err) => return Err(err),
+		}
+	}
+	// A read-only file cannot be opened for writing and a write-only file cannot
+	// be opened for reading, so try both before giving up on the file.
+	for access in [libc::O_RDONLY, libc::O_WRONLY] {
+		match open_entry(&dir, file_name, access) {
+			Ok(file) => return Ok(Some(file)),
+			Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {},
+			Err(err) if leaves_alone(&err) => return Ok(None),
+			Err(err) => return Err(err),
+		}
+	}
+	Ok(None)
+}
+
+/// `openat` of `name` inside `dir` with the access flags `access`, refusing to
+/// follow a symlink.
+#[cfg(unix)]
+fn open_entry(dir: &fs::File, name: &OsStr, access: libc::c_int) -> io::Result<fs::File> {
+	use std::os::fd::{AsRawFd, FromRawFd};
+	use std::os::unix::ffi::OsStrExt;
+	let name = std::ffi::CString::new(name.as_bytes())
+		.map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+	let flags = access | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+	// SAFETY: `dir` is an open descriptor and `name` is NUL-terminated and alive for the call.
+	let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) };
+	if fd < 0 {
+		return Err(io::Error::last_os_error());
+	}
+	// SAFETY: `openat` returned a new descriptor that nothing else owns.
+	Ok(unsafe { fs::File::from_raw_fd(fd) })
+}
+
+/// Whether an open error means the path is not a file under the clone to chmod:
+/// absent, a symlink, not a directory, a device with no reader or writer, or no
+/// permission to open it.
+#[cfg(unix)]
+fn leaves_alone(err: &io::Error) -> bool {
+	matches!(
+		err.kind(),
+		io::ErrorKind::NotFound | io::ErrorKind::InvalidInput | io::ErrorKind::PermissionDenied
+	) || matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR | libc::ENXIO))
 }
 
 fn collect_clone_reconciliation_paths(
@@ -4226,6 +4300,24 @@ mod tests {
 			.unwrap()
 			.permissions()
 			.mode();
+		assert_eq!(mode & 0o777, 0o644, "the chmod reached a file outside the clone");
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn set_executable_bit_stays_inside_the_clone_for_a_parent_dir_component() {
+		use std::os::unix::fs::PermissionsExt;
+
+		let base = TempDir::new().unwrap();
+		let clone = base.path().join("clone");
+		fs::create_dir(&clone).unwrap();
+		fs::write(base.path().join("run.sh"), "echo\n").unwrap();
+		fs::set_permissions(base.path().join("run.sh"), fs::Permissions::from_mode(0o644))
+			.unwrap();
+
+		set_executable_bit(&clone, &clone.join("../run.sh"), true).unwrap();
+
+		let mode = fs::metadata(base.path().join("run.sh")).unwrap().permissions().mode();
 		assert_eq!(mode & 0o777, 0o644, "the chmod reached a file outside the clone");
 	}
 
