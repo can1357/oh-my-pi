@@ -1,4 +1,10 @@
-import type { Agent, AgentMessage } from "@oh-my-pi/pi-agent-core";
+import {
+	type Agent,
+	type AgentMessage,
+	ASIDE_MESSAGE_COMMIT,
+	ASIDE_MESSAGE_DISCARD,
+	type CommittableAsideMessage,
+} from "@oh-my-pi/pi-agent-core";
 import { isRecord, prompt } from "@oh-my-pi/pi-utils";
 import { type IrcMessage } from "../irc/irc-types";
 import parentIrcSteerTemplate from "../prompts/steering/parent-irc.md" with { type: "text" };
@@ -21,11 +27,23 @@ export interface IrcBridgeHost {
 }
 
 /** Every queued IRC record, by queue: what a session transition clears and a rollback restores. */
-interface PendingIrc {
+export interface PendingIrc {
 	interrupts: AgentMessage[];
 	asides: AgentMessage[];
 	deferredWakes: AgentMessage[];
 	idleWakes: AgentMessage[];
+}
+
+/** Settles, as delivered, the receipt each record carries (a yield-queue delivery's): call it once they are in the
+ *  transcript. */
+export function commitRecordReceipts(records: readonly AgentMessage[]): void {
+	for (const record of records) (record as CommittableAsideMessage)[ASIDE_MESSAGE_COMMIT]?.();
+}
+
+/** Settles, as discarded, the receipt each record carries (a yield-queue delivery's): call it for records that will
+ *  never reach the transcript. */
+export function discardRecordReceipts(records: readonly AgentMessage[], error: Error): void {
+	for (const record of records) (record as CommittableAsideMessage)[ASIDE_MESSAGE_DISCARD]?.(error);
 }
 
 /** Owns incoming IRC queues and the session's non-interrupting aside queue. */
@@ -345,6 +363,7 @@ export class IrcBridge {
 		for (const record of [...this.drainPending(), ...this.drainIdleWakes()]) {
 			this.#host.agent.emitExternalEvent({ type: "message_start", message: record });
 			this.#host.agent.emitExternalEvent({ type: "message_end", message: record });
+			commitRecordReceipts([record]);
 		}
 	}
 }
