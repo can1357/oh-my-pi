@@ -41,6 +41,12 @@ export interface AdvisorAgent {
 	 * turn `Agent.#runLoop` records on its internal state.
 	 */
 	rollbackTo?(count: number): void;
+	/**
+	 * Index in `state.messages` where the latest `prompt()`'s messages begin,
+	 * when maintenance inside the prompt can rewrite the history before it.
+	 * Defaults to the message count taken before the prompt.
+	 */
+	reviewStart?(): number;
 	readonly state: { messages: AgentMessage[]; error?: string };
 }
 
@@ -1461,6 +1467,10 @@ export class AdvisorRuntime {
 				// orphan failures into the next successful run's context.
 				const messageSnapshot = this.agent.state.messages.length;
 				const contextWasFresh = resetContext || recoveringOverflow || messageSnapshot === 0;
+				// Maintenance inside the prompt can rewrite the history before the
+				// review; the agent then reports where the review now begins.
+				let prompted = false;
+				const reviewStart = (): number => (prompted ? this.agent.reviewStart?.() : undefined) ?? messageSnapshot;
 				try {
 					this.host.beginAdvisorUpdate?.(wip);
 					// Candidate 4 (multi-message split): deliver the Session update as
@@ -1474,6 +1484,7 @@ export class AdvisorRuntime {
 					const splitMessages = this.#formatRawDeltaMessageChunks(preparedMessages, wip, batchIncludeThinking);
 					const promptInput: string | AgentMessage[] = splitMessages ?? batch();
 					const prompt = this.agent.prompt(promptInput);
+					prompted = true;
 					this.#promptInFlight = prompt;
 					try {
 						await prompt;
@@ -1491,7 +1502,7 @@ export class AdvisorRuntime {
 					// completes the turn. Sessions can legitimately have nothing to advise
 					// on for any number of consecutive turns, so silence is never warned
 					// about (#5216 did, spamming "Advisor unavailable" at quiet models).
-					const turnError = getAdvisorTurnError(this.agent.state.messages.slice(messageSnapshot));
+					const turnError = getAdvisorTurnError(this.agent.state.messages.slice(reviewStart()));
 					if (turnError) throw turnError;
 					success = true;
 					this.#seenContextInFlight = undefined;
@@ -1511,12 +1522,12 @@ export class AdvisorRuntime {
 					}
 				} catch (err) {
 					if (this.#sessionTransitionPaused) {
-						this.#rollbackFailedTurn(messageSnapshot);
+						this.#rollbackFailedTurn(reviewStart());
 						this.#pending.unshift(...popped);
 						continue;
 					}
 					if (this.#superseded) {
-						this.#rollbackFailedTurn(messageSnapshot);
+						this.#rollbackFailedTurn(reviewStart());
 						this.#holdSuperseded(batchText, rawMessages, finalTurns, wip);
 						continue;
 					}
@@ -1531,8 +1542,9 @@ export class AdvisorRuntime {
 					// the fallback switch below.
 					this.#failing = true;
 					this.#releaseFailureWaiters();
-					const failedMessages = this.agent.state.messages.slice(messageSnapshot);
-					const terminalFailure = this.#terminalAssistantFailure(messageSnapshot);
+					const failedStart = reviewStart();
+					const failedMessages = this.agent.state.messages.slice(failedStart);
+					const terminalFailure = this.#terminalAssistantFailure(failedStart);
 					const rawErrorId = AIError.classify(err);
 					const terminalFailureId =
 						terminalFailure === undefined ? undefined : AIError.classifyMessage(terminalFailure);
@@ -1551,7 +1563,7 @@ export class AdvisorRuntime {
 						terminalFailureId === undefined ||
 						AIError.retriable(terminalFailureId) ||
 						AIError.is(terminalFailureId, AIError.Flag.ContextOverflow);
-					this.#rollbackFailedTurn(messageSnapshot);
+					this.#rollbackFailedTurn(failedStart);
 					logger.debug("advisor turn failed", { err: String(err) });
 					if (classifierRefusal) {
 						// Stripping only recovers when it changes what was sent: a batch
