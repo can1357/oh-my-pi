@@ -5,6 +5,7 @@ import { getModelDashboardStats, getOverviewStats } from "@oh-my-pi/omp-stats/ag
 import * as db from "@oh-my-pi/omp-stats/db";
 import { refreshRollups } from "@oh-my-pi/omp-stats/rollup";
 import { getConfigRootDir, getStatsDbPath } from "@oh-my-pi/pi-utils";
+import { whileLocked, withBusyTimeout } from "./helpers/open-lock";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
 installStatsTestIsolation("@pi-stats-schema-migration-");
@@ -16,6 +17,9 @@ installStatsTestIsolation("@pi-stats-schema-migration-");
 async function plantPreAiuNanoDatabase(): Promise<void> {
 	await fs.mkdir(getConfigRootDir(), { recursive: true });
 	const legacy = new Database(getStatsDbPath());
+	// A real 19.3 stats.db is already WAL from a prior initDb(), so the locked
+	// upgrade race contends on the later CREATE/ALTER writes, not on this pragma.
+	legacy.run("PRAGMA journal_mode = WAL");
 	legacy.run(`
 		CREATE TABLE messages (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -68,19 +72,6 @@ function hasAiuNanoColumn(database: Database): boolean {
 		.some(column => column.name === "aiu_nano");
 }
 
-/** Hold the write lock from another connection while `fn` runs. */
-async function whileLocked<T>(fn: () => Promise<T> | T): Promise<T> {
-	const writer = new Database(getStatsDbPath());
-	writer.run("BEGIN IMMEDIATE");
-	writer.run("INSERT OR REPLACE INTO meta (key, value) VALUES ('open-lock-test', 'held')");
-	try {
-		return await fn();
-	} finally {
-		writer.run("ROLLBACK");
-		writer.close();
-	}
-}
-
 describe("dashboard queries against a pre-aiu_nano schema", () => {
 	it("migrates the column before serving overview and model-dashboard payloads", async () => {
 		await plantPreAiuNanoDatabase();
@@ -103,9 +94,7 @@ describe("dashboard queries against a pre-aiu_nano schema", () => {
 	it("retries dashboard queries after a locked init instead of serving 'no such column: aiu_nano'", async () => {
 		await plantPreAiuNanoDatabase();
 
-		const prevTimeout = process.env[db.STATS_BUSY_TIMEOUT_MS_ENV];
-		process.env[db.STATS_BUSY_TIMEOUT_MS_ENV] = "25";
-		try {
+		await withBusyTimeout(25, async () => {
 			const lockedError = await whileLocked(() => getOverviewStats("all")).then(
 				() => null,
 				(error: unknown) => String(error),
@@ -123,9 +112,6 @@ describe("dashboard queries against a pre-aiu_nano schema", () => {
 			expect(models.byModel[0]?.totalRequests).toBe(1);
 			expect(hasAiuNanoColumn(db.currentDb()!)).toBe(true);
 			await expect(refreshRollups()).resolves.toBeUndefined();
-		} finally {
-			if (prevTimeout === undefined) delete process.env[db.STATS_BUSY_TIMEOUT_MS_ENV];
-			else process.env[db.STATS_BUSY_TIMEOUT_MS_ENV] = prevTimeout;
-		}
+		});
 	}, 20_000);
 });
