@@ -25,6 +25,7 @@
 
 ### Fixed
 
+- A long question on the open field of an `ask` form now wraps in full instead of being cut to one line with `…` ([#21231](https://github.com/can1357/oh-my-pi/issues/21231))
 - The localhost-run image backend publishes the tunnel's own URL (e.g. `https://<id>.app.lhr.life`) instead of `https://admin.localhost.run` ([#21147](https://github.com/can1357/oh-my-pi/issues/21147))
 - Key hints such as the interrupt key next to "Working…" honor the theme's `symbols.overrides` for `key.*` glyphs, and a key a theme blanks draws nothing ([#20926](https://github.com/can1357/oh-my-pi/issues/20926), [#21128](https://github.com/can1357/oh-my-pi/pull/21128) by [@JamieJ5926](https://github.com/JamieJ5926))
 - A positive `tools.maxTimeout` now caps bash and eval calls that pass `timeout: 0`, and the watcher hint gives watchers a deadline ([#21164](https://github.com/can1357/oh-my-pi/issues/21164))
