@@ -441,6 +441,21 @@ export function summarizeToolArguments(args: unknown): ToolArgumentSummary | und
 	return summary.command !== undefined || summary.path !== undefined ? summary : undefined;
 }
 
+/**
+ * When each tool call among `entries` began running (wall-clock ms), by call id, from its
+ * `tool_execution_start` marker: a transcript rebuild times the replayed call's run from it.
+ */
+export function toolExecutionStartTimes(entries: readonly SessionEntry[]): Map<string, number> {
+	const starts = new Map<string, number>();
+	for (const entry of entries) {
+		const start = readToolExecutionStart(entry);
+		if (!start) continue;
+		const at = Date.parse(start.startedAt);
+		if (Number.isFinite(at)) starts.set(start.toolCallId, at);
+	}
+	return starts;
+}
+
 function readToolExecutionStart(entry: SessionEntry): ToolExecutionStartData | undefined {
 	if (entry.type !== "custom" || entry.customType !== TOOL_EXECUTION_START_CUSTOM_TYPE) return undefined;
 	const data = entry.data;
