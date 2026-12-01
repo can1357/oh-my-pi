@@ -2011,6 +2011,11 @@ export class Composer {
 		this.#caret.set(caret);
 	}
 
+	/** The caret mode {@link setCaret} chose; reading it tracks changes. */
+	caret(): "drawn" | "terminal" {
+		return this.#caret();
+	}
+
 	/** `tui.imeSafeCursor`: move the box bottom border to its own row at the end of input. */
 	setImeSafeCursor(enabled: boolean): void {
 		this.#imeSafeCursor.set(enabled);

@@ -886,6 +886,8 @@ export class ExtensionUiController {
 						timeout,
 						terminalRows: () => this.ctx.shell.size().rows,
 						skipNotice: () => this.#skipNotice(),
+						// The composer's caret mode (`showHardwareCursor`), live as the setting changes.
+						terminalCursor: () => this.ctx.composer.caret() === "terminal",
 					}),
 				focused => model.focused.set(focused),
 				() => htmlFormKeyHints(model),
