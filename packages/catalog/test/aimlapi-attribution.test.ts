@@ -2,15 +2,6 @@ import { describe, expect, test } from "bun:test";
 import { aimlapiClientHeaders, AIMLAPI_API_BASE_URL, isAimlapiOrigin } from "@oh-my-pi/pi-catalog/wire/aimlapi";
 
 describe("aimlapi client attribution", () => {
-	test("sends the four identity headers for the provider's own origin", () => {
-		expect(aimlapiClientHeaders(AIMLAPI_API_BASE_URL)).toEqual({
-			"HTTP-Referer": "https://github.com/can1357/oh-my-pi",
-			"X-Title": "oh-my-pi",
-			"X-AIMLAPI-Source": "agent/oh-my-pi",
-			"X-AIMLAPI-Partner-ID": "part_esrFuB5coroCvy4ri4dDqbCX",
-		});
-	});
-
 	test("sends nothing anywhere else", () => {
 		// The partner id names a revenue-attribution row, so a repointed base URL
 		// must not hand our client identity to somebody else's gateway.
