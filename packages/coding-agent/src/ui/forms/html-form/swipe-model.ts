@@ -176,7 +176,7 @@ export class SwipeDeckModel {
 			if (!this.#native()) this.hidden.set(!untrack(this.hidden));
 			return true;
 		}
-		// Esc hands the keys to the composer, where Esc interrupts the turn and so cancels the ask.
+		// Esc hands the keys to the composer, where Esc cancels the ask (by interrupting the turn, when one runs).
 		if (matchesSelectCancel(key)) {
 			this.#callbacks.releaseKeys?.();
 			return true;
