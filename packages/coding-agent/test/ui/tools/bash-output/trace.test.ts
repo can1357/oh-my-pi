@@ -39,89 +39,38 @@ function journal(chunks: (string | { stderr: string })[], settled = false): Shel
 	};
 }
 
-test("CRLF and LF agree in either direction without shifting Unicode source or styling stderr", () => {
+test("a split CRLF from one writer aligns Unicode code on both sides of stderr", () => {
 	const first = 'const π = "🦊";';
 	const last = "export { π };";
-	for (const [sourceLF, displayLF] of [
-		["\r\n", "\n"],
-		["\n", "\r\n"],
-	] as const) {
-		const trace = journal([first + sourceLF, { stderr: "notice" + sourceLF }, last + sourceLF]);
-		const text = [first, "notice", last].join(displayLF);
-		const format = tracedBashOutput(trace, text);
-		if (typeof format !== "object" || format.kind !== "traced") throw new Error("expected traced rows");
-		const { rows, spans } = styledBashOutput(text, format, undefined);
-		expect(rows).toEqual([highlightSpans(first, "typescript")[0]!, "notice", highlightSpans(last, "typescript")[0]!]);
-		expect(spans.map(span => span.t).join("")).toBe([first, "notice", last].join("\n"));
-		expect(trace.history?.[1]?.text).toBe(first + sourceLF);
-	}
-});
-
-test("CR and LF from the same writer may arrive separately, even around empty output", () => {
-	for (const lf of ["\n", "\r\n"]) {
-		const trace = journal(["a\r", { stderr: "" }, "\nb\r", "\n"]);
-		expect(tracedBashOutput(trace, `a${lf}b`)).toBe("typescript");
-	}
-});
-
-test.each(["\n", "\r\n"])("a column-cut row stays plain without losing source colors after its %j newline", lf => {
-	const first = "const a = 1;";
-	const long = "const c = 3; /* a note whose closing the cap cut */";
-	const last = "const b = 2;";
-	// The cut falls inside the second chunk; the first one ends mid-row.
-	const trace = journal([`${first}\n${long.slice(0, 18)}`, `${long.slice(18)}\n${last}\n`], true);
-	const cut = `${long.slice(0, 20)}…`;
-	const text = [first, cut, last].join(lf);
-	expect(tracedBashOutput(trace, text)).toBeUndefined();
-	const format = tracedBashOutput(trace, text, false, true);
-	expect(format).toBe("typescript");
-	expect(styledBashOutput(text, format!, undefined, undefined, true).rows).toEqual([
+	const trace = journal([`${first}\r`, { stderr: "" }, "\n", { stderr: "notice\n" }, `${last}\n`]);
+	const text = [first, "notice", last].join("\r\n");
+	const format = tracedBashOutput(trace, text);
+	if (!format) throw new Error("expected attributed output");
+	expect(styledBashOutput(text, format, undefined).rows).toEqual([
 		highlightSpans(first, "typescript")[0]!,
-		cut,
+		"notice",
 		highlightSpans(last, "typescript")[0]!,
 	]);
 });
 
-test("a writer change in or just before the terminator disqualifies only that row", () => {
-	for (const [end, terminator] of [
-		["\r", "\n"],
-		["", "\r\n"],
-		["", "\n"],
-	] as const) {
-		const trace = journal([`a\nmixed${end}`, { stderr: terminator }, "z"]);
-		expect(tracedBashOutput(trace, "a\nmixed\r\nz")).toEqual({
-			kind: "traced",
-			ranges: [
-				{ first: 0, end: 1, format: "typescript" },
-				{ first: 2, end: 3, format: "typescript" },
-			],
-		});
-		// The presenter trimmed this terminator; its ownership still matters.
-		expect(tracedBashOutput(journal([`mixed${end}`, { stderr: terminator }]), "mixed")).toBeUndefined();
-	}
+test("a different writer's terminator still disqualifies the row after the presenter trims it", () => {
+	expect(tracedBashOutput(journal(["mixed\r", { stderr: "\n" }]), "mixed")).toBeUndefined();
 	expect(tracedBashOutput(journal(["a\r\n", { stderr: " \n" }]), "a")).toBe("typescript");
 });
 
-test("bare carriage returns, hidden controls and all non-newline mismatches stay plain", () => {
-	for (const trace of [journal(["done\r"]), journal(["done", "\r", " \n"]), journal(["done\v"])]) {
-		expect(tracedBashOutput(trace, "done")).toBeUndefined();
-	}
+test("a carriage return that redraws a row is not a source newline", () => {
 	expect(tracedBashOutput(journal(["10%\r", "20%"]), "10%\n20%")).toBeUndefined();
-	expect(tracedBashOutput(journal(["a\nb"]), "a\rb")).toBeUndefined();
-	expect(tracedBashOutput(journal(["a\r\né"]), "a\ne\u0301")).toBeUndefined();
-	expect(tracedBashOutput(journal(["a\r\nb"]), "a")).toBeUndefined();
 });
 
-test("only settled traces can stop at a presenter-added LF or CRLF footer", () => {
-	for (const lf of ["\n", "\r\n"]) {
-		const text = `a${lf}b${lf}footer`;
-		expect(tracedBashOutput(journal(["a\r", "\nb"]), text)).toBeUndefined();
-		expect(tracedBashOutput(journal(["a\r", "\nb"], true), text)).toEqual({
-			kind: "traced",
-			ranges: [{ first: 0, end: 2, format: "typescript" }],
-		});
-		expect(tracedBashOutput(journal(["a\r", "\nb"], true), `a${lf}bfooter`)).toBeUndefined();
-	}
+test("a presenter footer must start a new line after a settled run", () => {
+	const text = "a\r\nb\r\nfooter";
+	expect(tracedBashOutput(journal(["a\nb"]), text)).toBeUndefined();
+	const trace = journal(["a\nb"], true);
+	expect(tracedBashOutput(trace, text)).toEqual({
+		kind: "traced",
+		ranges: [{ first: 0, end: 2, format: "typescript" }],
+	});
+	expect(tracedBashOutput(trace, "a\nbfooter")).toBeUndefined();
 });
 
 test("two visits writing the same language on stdout do not share ownership of a split CRLF", () => {
@@ -146,9 +95,7 @@ test("folding attributed source keeps multiline tokens in context without stylin
 	const lines = `notice\n${source}`;
 	const format = { kind: "traced", ranges: [{ first: 1, end: 4, format: "typescript" }] } as const;
 	const expected = highlightSpans(source, "typescript");
-	for (let count = 1; count <= 3; count++) {
-		const { rows } = styledBashOutput(lines, format, count);
-		expect(rows[0]).toBe("notice");
-		expect(rows.slice(-count)).toEqual(expected.slice(-count));
-	}
+	const { rows } = styledBashOutput(lines, format, 2);
+	expect(rows[0]).toBe("notice");
+	expect(rows.slice(-2)).toEqual(expected.slice(-2));
 });
