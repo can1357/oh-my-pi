@@ -574,7 +574,9 @@ mod tests {
 		let writer = super::OpenFile::from(writer);
 		assert!(!writer.reader_gone());
 		drop(reader);
-		assert!(writer.reader_gone());
+		// A child that another test forked while the read end was open holds a
+		// copy of it until the child execs or exits: wait for it.
+		crate::host::widow(writer, || std::thread::sleep(std::time::Duration::from_millis(1)));
 		assert!(!super::OpenFile::from(tempfile::tempfile().unwrap()).reader_gone());
 	}
 
