@@ -20,14 +20,33 @@ const SECOND_USAGE_TS_LABEL = "2026-01-02 03:04:06";
 
 type Assistant = Extract<AgentMessage, { role: "assistant" }>;
 
-function assistant(content: Assistant["content"], input = USAGE_INPUT, timestamp = USAGE_TS): Assistant {
+function assistant(content: Assistant["content"], input = USAGE_INPUT, timestamp = USAGE_TS, cost?: number): Assistant {
 	const message = createAssistantMessage("done");
-	return { ...message, content, timestamp, usage: { ...message.usage, input, output: 7, totalTokens: input + 7 } };
+	return {
+		...message,
+		content,
+		timestamp,
+		usage: {
+			...message.usage,
+			input,
+			output: 7,
+			totalTokens: input + 7,
+			...(cost !== undefined
+				? { cost: { input: cost, output: 0, cacheRead: 0, cacheWrite: 0, total: cost } }
+				: {}),
+		},
+	};
 }
 
-function readTurn(id = "r1", path = "src/foo.ts", input = USAGE_INPUT, timestamp = USAGE_TS): AgentMessage[] {
+function readTurn(
+	id = "r1",
+	path = "src/foo.ts",
+	input = USAGE_INPUT,
+	timestamp = USAGE_TS,
+	cost?: number,
+): AgentMessage[] {
 	return [
-		assistant([{ type: "toolCall", id, name: "read", arguments: { path } }], input, timestamp),
+		assistant([{ type: "toolCall", id, name: "read", arguments: { path } }], input, timestamp, cost),
 		{
 			role: "toolResult",
 			toolCallId: id,
@@ -75,6 +94,11 @@ describe("UiHelpers.renderSessionContext token-usage row placement", () => {
 		expect(fooIndex).toBeLessThan(firstUsageIndex);
 		expect(firstUsageIndex).toBeLessThan(barIndex);
 		expect(barIndex).toBeLessThan(secondUsageIndex);
+	});
+
+	it("shows list-price estimates on grouped read-only calls", () => {
+		const blocks = replay(readTurn("r1", "src/foo.ts", USAGE_INPUT, USAGE_TS, 0.0012345));
+		expect(blocks.some(text => text.includes("src/foo.ts") && text.includes("list $0.0012"))).toBe(true);
 	});
 
 	it("renders no usage row when showTokenUsage is off", () => {

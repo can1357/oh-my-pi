@@ -18,9 +18,11 @@
  * Terminal look: `read-group` (`src/ui/styles/transcript/read-group.ts`), fed by {@link ReadGroupTerm}.
  */
 import * as path from "node:path";
+import type { Usage } from "@oh-my-pi/pi-ai";
 import { type Accessor, computed, type JSXNode, type Signal, signal } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { formatDuration, formatNumber, isUrlLikePath, sanitizeText } from "@oh-my-pi/pi-utils";
+import { formatRequestCost } from "../../modes/view-model/overlays/agent-hub-renderer";
 import type { TspCardStatus, TspSpan, TspText, TspTone } from "@oh-my-pi/pi-wire";
 import { splitUrlScheme } from "../../internal-urls/url-scheme";
 import type { ReadToolDetails } from "../../tools/details/read";
@@ -34,12 +36,13 @@ import { type CompactRow, conciseActivityLine, type ToolPresentation } from "./t
 /** A read's state in the group. */
 export type ReadStatus = "pending" | "success" | "warning" | "error";
 
-/** Token usage of one request. */
+/** Token usage of one request, including its optional cost. */
 export interface ReadUsage {
 	readonly input: number;
 	readonly output: number;
 	readonly cacheRead: number;
 	readonly cacheWrite: number;
+	readonly cost?: Pick<Usage["cost"], "total">;
 }
 
 /** One request's usage line, anchored under its last read. */
@@ -325,7 +328,7 @@ function urlHref(target: string): string | undefined {
 
 // ---------------------------------------------------------------- usage
 
-/** `Δ 5.0s  ⤵ 10  ⤴ 20  ⏱ 0.3s  ⚡ 16.7/s`. */
+/** `Δ 5.0s  ⤵ 10  ⤴ 20  ⏱ 0.3s  ⚡ 16.7/s  list $0.0012`. */
 export function usageLine(row: ReadUsageRow): string {
 	const symbol = (key: string): string => currentTheme().symbols.symbol(key);
 	const parts: string[] = [];
@@ -342,6 +345,8 @@ export function usageLine(row: ReadUsageRow): string {
 	parts.push(`${symbol("icon.output")} ${formatNumber(usage.output)}`);
 	if (usage.cacheRead > 0) parts.push(`${symbol("icon.cache")} ${formatNumber(usage.cacheRead)}`);
 	if (ttftMs && ttftMs > 0) parts.push(`${symbol("icon.time")} ${(ttftMs / 1000).toFixed(1)}s`);
+	const cost = formatRequestCost(usage.cost?.total);
+	if (cost !== undefined) parts.push(cost);
 	if (durationMs && durationMs > 100 && usage.output > 0)
 		parts.push(`${symbol("icon.throughput")} ${((usage.output / durationMs) * 1000).toFixed(1)}/s`);
 	return parts.join("  ");

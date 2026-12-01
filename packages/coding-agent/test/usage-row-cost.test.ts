@@ -15,20 +15,24 @@ function usageRow(total: number): UsageRowProps {
 }
 
 describe("per-request usage cost", () => {
-	it("shows billed cost at per-call precision in terminal metrics", () => {
-		expect(usageMetrics(usageRow(0.0012345))).toContainEqual({ value: "$0.0012" });
+	it("labels each request's list-price estimate in terminal metrics", () => {
+		expect(usageMetrics(usageRow(0.0012345))).toContainEqual({ value: "list $0.0012" });
 	});
 
-	it("omits cost when the request was not billed", () => {
-		expect(usageMetrics(usageRow(0)).some(metric => metric.value.includes("$"))).toBe(false);
+	it("omits zero cost", () => {
+		expect(usageMetrics(usageRow(0)).some(metric => metric.value.includes("list "))).toBe(false);
 	});
 
 	it("bounds costs below the displayed precision", () => {
-		expect(usageMetrics(usageRow(0.00001))).toContainEqual({ value: "<$0.0001" });
+		expect(usageMetrics(usageRow(0.00001))).toContainEqual({ value: "list <$0.0001" });
 	});
 
-	it("renders billed cost in the native usage row", () => {
+	it("renders a list-price estimate in the native usage row", () => {
 		const terminal = createTestTerminal(() => ({ main: [UsageRow(usageRow(0.5))] }), { columns: 100, rows: 10 });
-		expect(terminal.screen().join("\n")).toContain("$0.5000");
+		expect(terminal.screen().join("\n")).toContain("list $0.500");
+	});
+
+	it("uses compact formatting for larger list-price estimates", () => {
+		expect(usageMetrics(usageRow(12.34))).toContainEqual({ value: "list $12.34" });
 	});
 });

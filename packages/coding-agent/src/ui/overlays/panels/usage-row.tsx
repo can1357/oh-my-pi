@@ -1,11 +1,12 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
  * A request's usage under its answer: natively one quiet line (`18:02 · Δ 6.2s · in 18K · out 640 · cache 12K ·
- * ttft 0.9s · $0.0012`, throughput as a `rate`); in the terminal a dim metric strip with icons (`⤵ 18K  ⤴ 640  💾 12K`).
+ * ttft 0.9s · list $0.0012`, throughput as a `rate`); in the terminal a dim metric strip with icons (`⤵ 18K  ⤴ 640  💾 12K`).
  */
 import type { Usage } from "@oh-my-pi/pi-ai";
 import { type JSXNode, type Reactive, read } from "@oh-my-pi/pi-tui";
 import { formatDuration, formatNumber } from "@oh-my-pi/pi-utils";
+import { formatRequestCost } from "../../../modes/view-model/overlays/agent-hub-renderer";
 import "../../styles/panels/usage-row";
 
 /** Below this a rate means nothing (cached or instant responses). */
@@ -52,12 +53,6 @@ function throughput(props: UsageRowProps): number | undefined {
 	if (!durationMs || durationMs <= MIN_RATE_DURATION_MS || props.usage.output <= 0) return undefined;
 	return (props.usage.output / durationMs) * 1000;
 }
-/** Billed cost for one request; omit zero and bound values below display precision. */
-function requestCost(usage: UsageRowUsage): string | undefined {
-	const total = usage.cost?.total;
-	if (total === undefined || !Number.isFinite(total) || total <= 0) return undefined;
-	return total < 0.0001 ? "<$0.0001" : `$${total.toFixed(4)}`;
-}
 
 function stamped(props: UsageRowProps): props is UsageRowProps & { timestamp: number } {
 	return props.timestamp !== undefined && Number.isFinite(props.timestamp) && props.timestamp > 0;
@@ -74,7 +69,7 @@ function sharedMetrics(props: UsageRowProps): (UsageMetric & { readonly label?: 
 	if (usage.cacheRead > 0) metrics.push({ label: "cache", icon: "icon.cache", value: formatNumber(usage.cacheRead) });
 	if (ttftMs && ttftMs > 0)
 		metrics.push({ label: "ttft", icon: "icon.time", value: `${(ttftMs / 1000).toFixed(1)}s` });
-	const cost = requestCost(usage);
+	const cost = formatRequestCost(usage.cost?.total);
 	if (cost !== undefined) metrics.push({ value: cost });
 	return metrics;
 }
