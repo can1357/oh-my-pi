@@ -2,19 +2,33 @@
 
 ## [Unreleased]
 
-### Added
+### Changed
 
-- `MarkdownOptions.codeFrame` / `MarkdownLook.codeFrame` (off by default) draw code blocks as dashed hairlines, the top one carrying the language, instead of ``` rows; the code rows are unchanged and the native view ignores it ([#20913](https://github.com/can1357/oh-my-pi/pull/20913) by [@wapenshaw](https://github.com/wapenshaw))
-- The native renderer uploads blobs referenced by picker item and scope marks (`mark.blob`).
+- Improved rendering performance of streaming source previews by reusing syntax highlighting for completed lines, including when parallel previews share a header and for repeated grep patterns ([#21202](https://github.com/can1357/oh-my-pi/pull/21202) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
 
 ### Fixed
 
-- Figures and images no longer render at half resolution on Retina iTerm2 until the first window resize ([#20979](https://github.com/can1357/oh-my-pi/issues/20979)).
-- A UI computation that throws now keeps reporting its error instead of silently yielding an empty value on later reads, and one failing UI update no longer stops the other pending updates ([#20625](https://github.com/can1357/oh-my-pi/issues/20625)).
-- On Ghostty, images in a resumed session's scrollback are drawn instead of left as blank rows ([#20523](https://github.com/can1357/oh-my-pi/issues/20523)).
-- Theme names containing path separators now fall back like unknown themes instead of loading files outside the themes directory ([#20407](https://github.com/can1357/oh-my-pi/pull/20407) by [@JamieJ5926](https://github.com/JamieJ5926)).
-- Fullscreen mode now preserves your reading position when resizing the terminal rewraps transcript text ([#20976](https://github.com/can1357/oh-my-pi/pull/20976) by [@camjac251](https://github.com/camjac251)).
-- Docked reports and prompts now shrink to fit the available space when the dock is taller than the terminal, keeping their top edges visible ([#20788](https://github.com/can1357/oh-my-pi/pull/20788) by [@jaredlyon](https://github.com/jaredlyon)).
+- Fixed key hints ignoring a theme's `symbols.overrides` for `key.*` keys, so custom glyphs such as the Esc symbol now appear in the interrupt hint ([#20926](https://github.com/can1357/oh-my-pi/issues/20926), [#21128](https://github.com/can1357/oh-my-pi/pull/21128) by [@JamieJ5926](https://github.com/JamieJ5926)).
+- Fixed edit diffs losing each line's original spacing when highlighting changed words. Long replacements with many differing words now skip word-level highlighting so rendering stays responsive ([#21201](https://github.com/can1357/oh-my-pi/pull/21201) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
+- Fixed oversized bracketed pastes sending their remaining content as keystrokes after hitting the size limit. The excess content is now discarded up to the end of the paste ([#21124](https://github.com/can1357/oh-my-pi/pull/21124) by [@JamieJ5926](https://github.com/JamieJ5926)).
+
+## [19.4.0] - 2026-11-30
+
+### Added
+
+- Added an opt-in `codeFrame` option (`MarkdownOptions.codeFrame` / `MarkdownLook.codeFrame`) that draws code blocks with dashed hairlines instead of ``` fence rows and shows the language on the top line. The native view ignores this option ([#20913](https://github.com/can1357/oh-my-pi/pull/20913) by [@wapenshaw](https://github.com/wapenshaw)).
+- The native renderer now shows blobs referenced by picker item and scope marks (`mark.blob`).
+
+### Fixed
+
+- Resizing or scrolling a long session with many edit diffs or grep results no longer re-highlights them in bursts, because the syntax highlight cache is now limited by size rather than by entry count.
+- Figures and images no longer render at half resolution on Retina iTerm2 before the window is first resized ([#20979](https://github.com/can1357/oh-my-pi/issues/20979)).
+- In rxvt, Shift+Insert/Delete/Home/End now register immediately and no longer swallow the next key typed ([#21121](https://github.com/can1357/oh-my-pi/issues/21121)).
+- A UI computation that throws an error now keeps reporting that error on later reads instead of returning an empty value, and one failing UI update no longer stops other pending updates ([#20625](https://github.com/can1357/oh-my-pi/issues/20625)).
+- On Ghostty, images in a resumed session's scrollback now appear instead of showing as blank rows ([#20523](https://github.com/can1357/oh-my-pi/issues/20523)).
+- Theme names that contain path separators are now treated as unknown themes and fall back to the default, so they can no longer load files from outside the themes directory ([#20407](https://github.com/can1357/oh-my-pi/pull/20407) by [@JamieJ5926](https://github.com/JamieJ5926)).
+- Fullscreen mode now keeps your reading position when a terminal resize rewraps transcript text ([#20976](https://github.com/can1357/oh-my-pi/pull/20976) by [@camjac251](https://github.com/camjac251)).
+- Docked reports and prompts now shrink to fit when the dock is taller than the terminal, so their top edges stay visible ([#20788](https://github.com/can1357/oh-my-pi/pull/20788) by [@jaredlyon](https://github.com/jaredlyon)).
 
 ## [19.3.0] - 2026-11-28
 

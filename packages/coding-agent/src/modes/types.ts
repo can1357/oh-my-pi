@@ -327,12 +327,15 @@ export interface PendingTool {
 	updateArgs(args: unknown, toolCallId: string, timestamp?: number): void;
 	/** The edit preview a streaming edit-like call pushes. */
 	updateStreamPreview(preview: unknown): void;
-	/** A progress frame (`partial`) or the final result. */
-	updateResult(result: ToolCallResult, partial: boolean, toolCallId: string): void;
+	/**
+	 * A progress frame (`partial`) or the final result. `at` dates a result replayed from history
+	 * (wall-clock ms): it times the call's run, and plays no live effect; a live one leaves it unset.
+	 */
+	updateResult(result: ToolCallResult, partial: boolean, toolCallId: string, at?: number): void;
 	/** The args are final (message end). */
 	setArgsComplete(toolCallId: string): void;
-	/** The call began executing. */
-	setExecutionStarted(toolCallId: string): void;
+	/** The call began executing, at `at` (wall-clock ms: a replayed call's persisted start; default now). */
+	setExecutionStarted(toolCallId: string, at?: number): void;
 	/** The call returned but its background job keeps sending frames into the card. */
 	parkAsBackground(): void;
 	/** No more events arrive: stop animations and settle the block. */
@@ -505,6 +508,8 @@ export interface InteractiveModeContext {
 	 * Replaces `editorContainer.clear(); editorContainer.addChild(dialog); ui.setFocus(dialog)`.
 	 */
 	showEditorAreaDialog(factory: () => JSXNode, options?: OverlayOptions): OverlayHandle;
+	/** Whether a dialog holds the composer's place. */
+	editorAreaDialogOpen(): boolean;
 	/** Show a pin change already written to the pins file; supersedes any in-flight pins-file reload. */
 	applySessionPin(sessionId: string, pinned: boolean): void;
 	syncComposerShape(): void;
@@ -549,8 +554,6 @@ export interface InteractiveModeContext {
 	 * user-displayable Error when the agent cannot take it.
 	 */
 	sendToAgent(id: string, text: string, images?: readonly ImageContent[]): Promise<void>;
-	/** Whether fleet row `fleetId` (a receipt, a sent row) was drawn live and still shows. */
-	fleetRowShown(fleetId: string): boolean;
 	/** A finished background agent or job leaves a receipt in the transcript (a native host draws the tray). */
 	drawsFleetReceipts(): boolean;
 	/** Focus the focused agent's parent session, falling back to main (delegates to focusParent). */

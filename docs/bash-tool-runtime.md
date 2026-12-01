@@ -90,7 +90,7 @@ A hoisted host `cd` target is resolved relative to session cwd and validated via
 - missing path -> `ToolError("Working directory does not exist: ...")`
 - non-directory -> `ToolError("Working directory is not a directory: ...")`
 
-The default timeout is 300 seconds. `timeout: 0` disables the deadline. Other values are clamped to `[1, 3600]` seconds and by a positive `tools.maxTimeout` ceiling; a clamp notice and both requested/resolved values are recorded when they differ.
+The default timeout is 300 seconds. `timeout: 0` disables the deadline unless a positive `tools.maxTimeout` is set, which then becomes the deadline. Other values are clamped to `[1, 3600]` seconds and by a positive `tools.maxTimeout` ceiling; a clamp notice and both requested/resolved values are recorded when they differ.
 
 ## 4) Artifact allocation
 
@@ -129,9 +129,13 @@ A nonblank `name` routes to `startService()` before finite-command timeout, asyn
 
 The result carries `details.service` (`name`, `state`, `ready`, `timedOut`, optional `pid`), not finite-command timeout/async metadata.
 
-### The `o2ctl services` shell command
+### The `o2ctl` shell command
 
-While services can launch, the embedded shell also has an `o2ctl` command (`src/launch/o2ctl-command.ts`, installed with the session's tool commands for each run). Its `services` namespace reaches the same project-scoped registry as `name`; every other `o2ctl` namespace is reserved:
+While services can launch or the session has MCP, the embedded shell also has an `o2ctl` command (`src/o2ctl/`, installed with the session's tool commands for each run; a mounted tool named `o2ctl` keeps the name). It serves only the namespaces the session enables: `services` while services can launch, `mcp` while the session has an MCP manager. A disabled or unknown namespace prints usage naming the enabled ones and exits 2. The command exists only in the embedded shell, not in a `pty` command, a service's own shell, or the user's shell.
+
+#### `o2ctl services`
+
+The `services` namespace reaches the same project-scoped registry as `name`:
 
 - `o2ctl services add <name> <pid|%job>` adopts an intentionally backgrounded process (`cmd &`, `nohup cmd &`) as service `<name>` without restarting it (`adoptService()`; the daemon's `open` with `adopt: <pid>`). A `%job` spec names a job of the calling shell that runs a program (the shell passes the program's pid with the request, as `jobs -x` would substitute it). The service is owned by the session and held like a started one (session lifetime, or persistent under `launch.persist`); it is never restarted. The daemon watches it by pid like a detached service, and when its stdout (else stderr) is a regular file (`nohup.out`, `> log`), that file is linked in as the service's output log, so `read proc://<name>` and the service output view show it. Fails when the name belongs to a live service, the pid is not a live process of the user, or it is already a service's process.
 - `o2ctl services list` (or `ls`) lists the project's services; `status <name>` shows one service's current state.
@@ -139,7 +143,21 @@ While services can launch, the embedded shell also has an `o2ctl` command (`src/
 - `o2ctl services restart <name>` restarts a service from its saved launch command. An adopted service has no saved command and cannot be restarted.
 - `o2ctl services stop <name>` stops the service and its process tree. For an adopted service, the daemon signals the tree rather than assuming the process leads a group.
 - `o2ctl services detach <name>` removes an adopted service from the registry without signalling its process. It does not change the original shell's lifetime rules and is not the `detached` hold mode.
-- The command exists only in the embedded shell, not in a `pty` command, a service's own shell, or the user's shell.
+
+#### `o2ctl mcp`
+
+The `mcp` namespace (`src/o2ctl/mcp.ts`) mounts MCP servers on the session's shared MCP manager for this process only; nothing is written to any `mcp.json`. See [Mounting servers at runtime](mcp-runtime-lifecycle.md#mounting-servers-at-runtime).
+
+- `o2ctl mcp mount <name> [opts] -- <command> [args...]` mounts a stdio server; `--cwd <dir>` (relative to the shell's working directory, default that directory) and repeatable `--env KEY=VALUE` apply to it.
+- `o2ctl mcp mount <name> [opts] --url <url> [--transport http|sse] [--header 'Key: Value']... [--token <t>]` mounts a remote server (HTTP by default; `https://` is prepended when the URL has no scheme). `--token` adds `Authorization: Bearer <t>`; headers stay pinned to the URL's origin.
+- `o2ctl mcp mount <name> [opts] -` mounts the JSON server config object on stdin (the `mcpServers` entry shape); a relative `cwd` resolves against the shell's working directory.
+- `o2ctl mcp mount <name>` with no transport connects a configured but inactive server (`enabled: false`, `/mcp disable`d, or replaced by a built-in) for this process, without changing config.
+- Mount options: `--replace` swaps an existing mount of that name (never a configured server), `--timeout <seconds>` sets the request timeout, `--no-instructions` keeps the server's instructions out of the system prompt.
+- The shell already expanded `$VARS`, so env values and headers are taken literally: no `!command` execution or env-name lookup.
+- The mount waits for the connect and `tools/list`; a failure, or cancelling the bash call, leaves nothing mounted. Output: `mounted <name> (<transport>, <status>): <N> tools`. A 401/403 failure suggests `--token`/`--header` or `/mcp add`.
+- `o2ctl mcp unmount <name>` disconnects and forgets a mounted server; configured servers are refused. `o2ctl mcp reconnect <name>` restarts any server like `/mcp reconnect`.
+- `o2ctl mcp list` (or `ls`) prints one row per server: name, origin (`config` or `mounted`), transport, status, tool count, and the last error. `o2ctl mcp status <name>` adds the upstream runtime state, tool names, resource, template, and prompt counts, and whether the server sent instructions.
+- Mounted tools need the same approval as any MCP tool. A subagent sees the mounts of its parent's manager and may mount its own into the same set.
 
 ## Non-interactive execution engine (`executeBash`)
 

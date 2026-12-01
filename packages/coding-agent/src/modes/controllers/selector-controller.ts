@@ -256,6 +256,15 @@ export class SelectorController {
 	constructor(private ctx: InteractiveModeContext) {}
 
 	/**
+	 * Mount a fullscreen screen (a menu, picker or dashboard on the alternate screen). Its rows and
+	 * controls answer the pointer, so it tracks clicks, hover and the wheel for its lifetime
+	 * whatever `tui.mouse` says for the session underneath.
+	 */
+	#showScreen(view: () => JSXNode, options: OverlayOptions = {}): OverlayHandle {
+		return this.ctx.shell.overlays.show(view, { ...options, mouse: "any" });
+	}
+
+	/**
 	 * Mount `menu`'s screen as a primary fullscreen menu (the one modal path
 	 * shared by Settings, Model Hub, Agent Hub and the dashboards). `focus`
 	 * picks the node holding the keys (default: the screen); `onKey` takes keys
@@ -270,20 +279,17 @@ export class SelectorController {
 	): OverlayHandle {
 		// Tern docks a prefs sheet beside the session when it is a direct layer child.
 		const sheet = kind === "settings" && this.ctx.shell.host?.feature("aside");
-		const handle = this.ctx.shell.overlays.show(
-			sheet ? view : () => fullscreenMenuView(kind, view(), options.onKey),
-			{
-				focus: root => {
-					const screen = sheet ? root : layerContent(root);
-					menu.focus = options.onKey ? root : (options.focus?.(screen) ?? screen);
-					return menu.focus;
-				},
-				onClose: () => {
-					this.#releaseMenu(kind, menu);
-					options.onClose?.();
-				},
+		const handle = this.#showScreen(sheet ? view : () => fullscreenMenuView(kind, view(), options.onKey), {
+			focus: root => {
+				const screen = sheet ? root : layerContent(root);
+				menu.focus = options.onKey ? root : (options.focus?.(screen) ?? screen);
+				return menu.focus;
 			},
-		);
+			onClose: () => {
+				this.#releaseMenu(kind, menu);
+				options.onClose?.();
+			},
+		});
 		menu.handle = handle;
 		return handle;
 	}
@@ -568,7 +574,7 @@ export class SelectorController {
 			onClose: () => this.#closeMenu(menu),
 		});
 		// Keep focus on the stable layer when the dashboard rebuilds its body.
-		menu.handle = this.ctx.shell.overlays.show(
+		menu.handle = this.#showScreen(
 			() =>
 				usageDashboardView(this.ctx.shell.native(), UsageDashboard({ model: dashboard }), key =>
 					dashboard.key(key.id),
@@ -661,7 +667,7 @@ export class SelectorController {
 					return identity ? (report, limit) => limitMatchesActiveAccount(report, limit, identity) : undefined;
 				},
 			};
-			const overlayHandle = this.ctx.shell.overlays.show(
+			const overlayHandle = this.#showScreen(
 				() =>
 					fullscreenMenuView(
 						"advisor-config",
@@ -675,8 +681,9 @@ export class SelectorController {
 	showHistorySearch(): void {
 		const historyStorage = this.ctx.historyStorage;
 		if (!historyStorage) return;
-		// Ctrl+R also opens over hook/ask prompts that replace the composer in the
-		// editor slot; the pick belongs to that prompt, not the hidden composer.
+		// The search takes the composer's place, which would close the dialog holding it.
+		if (this.ctx.editorAreaDialogOpen()) return;
+		// A dock form note can hold focus; the pick belongs to it, not the composer.
 		const prompt = this.ctx.promptPasteTarget;
 		const focused = this.ctx.shell.focused();
 		const target =
@@ -721,7 +728,7 @@ export class SelectorController {
 			},
 		});
 		// Fullscreen dashboard on the alternate screen (the /settings idiom): the transcript stays untouched underneath.
-		const overlay = this.ctx.shell.overlays.show(
+		const overlay = this.#showScreen(
 			() => fullscreenMenuView("extensions", ExtensionDashboard({ model: dashboard })),
 			{ focus: layerContent, onClose: () => dashboard.dispose() },
 		);
@@ -874,12 +881,14 @@ export class SelectorController {
 	 * failed compaction keeps the current model. A focused subagent switches
 	 * directly: `/compact` drives the main session, and the agent's own context
 	 * maintenance recovers an oversized transcript on its next turn.
+	 * A failed `nativeOverrun` pass still switches; the target then compacts that history itself.
 	 */
 	async #applySessionModel(
 		model: Model,
 		selector: string,
 		thinkingLevel: ConfiguredThinkingLevel | undefined,
 		compactFirst: boolean,
+		beforeCompact?: () => void,
 	): Promise<void> {
 		const target = this.ctx.viewSession;
 		const focusedAgentId = this.ctx.focusedAgentId;
@@ -895,13 +904,15 @@ export class SelectorController {
 			const roleSelectorHint = actionKey("app.model.select", this.ctx.keybindings) || formatKeyHint("alt+m");
 			this.ctx.showStatus(`Session-only model: ${selector}. Use ${roleSelectorHint} or /model for roles.`);
 		};
-		if (!compactFirst || focusedAgentId) {
+		const nativeOverrun = !compactFirst && !focusedAgentId && this.ctx.session.switchOverrunsNativeCompaction(model);
+		if ((!compactFirst && !nativeOverrun) || focusedAgentId) {
 			await apply();
 			return;
 		}
+		beforeCompact?.();
 		let switched = false;
 		const switchAfterCompaction = async (outcome: CompactionOutcome) => {
-			if (switched || outcome !== "ok") return;
+			if (switched || outcome === "cancelled" || (outcome === "failed" && !nativeOverrun)) return;
 			switched = true;
 			await apply();
 		};
@@ -970,11 +981,9 @@ export class SelectorController {
 		const callbacks: ModelPickerProps["callbacks"] = {
 			onPick: (model, selector, { overContext, thinkingLevel }) =>
 				queuePick(`model:${selector}:${thinkingLevel ?? ""}`, async isLatest => {
-					// Over-context pick: close the picker first so the compaction
-					// loader is visible.
-					if (overContext) done();
-					await this.#applySessionModel(model, selector, thinkingLevel, overContext);
-					if (!overContext && isLatest()) done();
+					// The picker closes before a compaction so its loader is visible.
+					await this.#applySessionModel(model, selector, thinkingLevel, overContext, done);
+					if (isLatest()) done();
 				}),
 			onPickRole: entry =>
 				queuePick(`role:${entry.role}`, async isLatest => {
@@ -1491,7 +1500,7 @@ export class SelectorController {
 			// transcript, and the normal screen stays untouched until the rewind
 			// itself rewrites it.
 			const native = this.ctx.shell.native();
-			const overlay = this.ctx.shell.overlays.show(
+			const overlay = this.#showScreen(
 				() =>
 					fullscreenMenuView(
 						"rewind",
@@ -1764,7 +1773,7 @@ export class SelectorController {
 				overlay?.close();
 				this.focusActiveEditorArea();
 			};
-			const overlay = this.ctx.shell.overlays.show(
+			const overlay = this.#showScreen(
 				() =>
 					fullscreenMenuView(
 						"copy",
@@ -2171,7 +2180,7 @@ export class SelectorController {
 			this.focusActiveEditorArea();
 		};
 		const locked = signal(false);
-		const overlay = this.ctx.shell.overlays.show(
+		const overlay = this.#showScreen(
 			() =>
 				fullscreenMenuView(
 					"sessions",
@@ -2441,15 +2450,11 @@ export class SelectorController {
 							)
 					: undefined,
 			});
-			// Scope the post-login refresh to the just-authenticated provider with an
-			// `online` strategy: the default all-provider `online-if-uncached` reuses
-			// a fresh authoritative cache row (e.g. an empty result fetched before
-			// login), so newly persisted credentials would never re-run discovery and
-			// models would stay unavailable in-session (#5780). Unrelated providers
-			// are left untouched. `refreshProvider` swallows discovery failures, so
-			// awaiting cannot reject the login.
-			await this.ctx.session.modelRegistry.refreshProvider(getOAuthCredentialProvider(providerId), "online");
-			await this.ctx.session.refreshScopedModels();
+			// Re-discover the just-authenticated provider and adopt a default model
+			// when the session had none, so the status line stops reading "no-model".
+			await this.ctx.session.refreshAfterLogin(providerId);
+			this.ctx.statusLine.refresh();
+			this.ctx.updateEditorBorderColor();
 			// Name the account (and Anthropic organization) that was stored so a
 			// login that lands on an unintended account/subscription is visible
 			// immediately instead of silently replacing an existing registration.
@@ -2849,16 +2854,13 @@ export class SelectorController {
 					inspectShell: source => presentShellInspector(this.ctx.shell, source),
 					settings: this.ctx.settings,
 				});
-				viewer = this.ctx.shell.overlays.show(
-					() => fullscreenMenuView("agent-transcript", AgentTranscriptViewer({ model })),
-					{
-						focus: transcriptFocus,
-						onClose: () => {
-							viewer = undefined;
-							model.dispose();
-						},
+				viewer = this.#showScreen(() => fullscreenMenuView("agent-transcript", AgentTranscriptViewer({ model })), {
+					focus: transcriptFocus,
+					onClose: () => {
+						viewer = undefined;
+						model.dispose();
 					},
-				);
+				});
 			};
 			this.#showFullscreenMenu(
 				"agent-hub",

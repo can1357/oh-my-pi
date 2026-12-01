@@ -71,7 +71,6 @@ import { type OverlayHandle, type OverlayOptions, within } from "../../ui/shell"
 import { findNode } from "../../ui/node-tree";
 import { registerComposerShape } from "../../ui/styles/composer/shapes";
 import { getAvailableThemesWithPaths, getThemeByName, setTheme } from "../../ui/theme/service";
-import { AnsiText } from "../../ui/transcript/ansi-text";
 import { getEditorCommand, openInEditor } from "../../utils/external-editor";
 import { disambiguateDisplayLabels, sanitizeCarriageReturns } from "../../utils/render-utils";
 import { type BlockedKind, type BlockedStatus, holdBlockedStatus } from "../../utils/run-status";
@@ -84,6 +83,7 @@ import {
 } from "../view-model/overlays/ask-dialog";
 import { boundPromptTitle, type HookEditorOptions } from "../view-model/overlays/hook-editor";
 import type { HookSelectorSlider } from "../view-model/overlays/hook-selector";
+import { successLineView } from "./command-views";
 import { extensionOverlay } from "./extension-ui-blocks";
 
 /** Footer hint for a guest-rendered ask selector: the host can't know the guest's bindings, so the defaults. */
@@ -386,7 +386,7 @@ export class ExtensionUiController {
 				this.ctx.statusLine.resetActiveTime();
 				this.ctx.clearTransientSessionUi();
 				this.ctx.resetTranscript();
-				this.#presentNewSessionNotice();
+				this.ctx.present(() => successLineView("New session started"));
 				await this.ctx.reloadTodos();
 				return { cancelled: false };
 			},
@@ -481,17 +481,6 @@ export class ExtensionUiController {
 		this.ctx.showWarning(`Extension ${what} failed to render: ${errorMessage(error)}`);
 	}
 
-	#presentNewSessionNotice(): void {
-		const theme = currentTheme();
-		const text = theme.fg("accent", `${theme.symbols.symbol("status.success")} New session started`);
-		this.ctx.present(() => AnsiText({ text, padX: 1, padY: 1 }));
-	}
-
-	#presentError(message: string): void {
-		const text = currentTheme().fg("error", message);
-		this.ctx.present(() => AnsiText({ text, padX: 1 }));
-	}
-
 	/** Emit session event to all extension tools. */
 	async emitCustomToolSessionEvent(
 		reason: "start" | "switch" | "branch" | "tree" | "shutdown",
@@ -520,7 +509,7 @@ export class ExtensionUiController {
 
 	/** Show a tool error in the chat. */
 	showToolError(toolName: string, error: string): void {
-		this.#presentError(`Tool "${toolName}" error: ${error}`);
+		this.ctx.showError(`Tool "${toolName}": ${error}`);
 	}
 
 	/** Set hook status text in the footer. */
@@ -886,6 +875,8 @@ export class ExtensionUiController {
 						timeout,
 						terminalRows: () => this.ctx.shell.size().rows,
 						skipNotice: () => this.#skipNotice(),
+						// The composer's caret mode (`showHardwareCursor`), live as the setting changes.
+						terminalCursor: () => this.ctx.composer.caret() === "terminal",
 					}),
 				focused => model.focused.set(focused),
 				() => htmlFormKeyHints(model),
@@ -1640,7 +1631,7 @@ export class ExtensionUiController {
 	}
 
 	showExtensionError(extensionPath: string, error: string): void {
-		this.#presentError(`Extension "${extensionPath}" error: ${error}`);
+		this.ctx.showError(`Extension "${extensionPath}": ${error}`);
 	}
 
 	async #compactSession(instructionsOrOptions: string | CompactOptions | undefined): Promise<void> {

@@ -5,7 +5,7 @@ import type { EvalPreludeContext } from "../../eval/preludes";
 import type { ToolSession } from "../../sdk";
 import { enforceInlineByteCap, saveOutputArtifact } from "../streaming-output";
 import { CmuxUnavailableError } from "./cmux/rpc";
-import { type CdpTarget, describeCdpTargets, listCdpTargets } from "./attach";
+import { type CdpTarget, describeCdpTargets, findRelayForTarget, listCdpTargets } from "./attach";
 import {
 	acquireBrowser,
 	browserKey,
@@ -19,6 +19,7 @@ import { chromiumNeedsDownload, ensureChromiumExecutable } from "./launch";
 import { type EmulationViewport, viewportSchema } from "./viewport";
 import { sameAddress } from "./navigation";
 import { resolveInitScriptSources } from "./open-options";
+import { relayEndpointsToSearch } from "./relay/discovery";
 import { isRelayOnly, type RelayKind } from "./relay/kind";
 import { relayExtensionNotice, resolveWslRelay } from "./relay/probe";
 import { getWslNetworkingMode } from "./relay/wsl-networking";
@@ -48,6 +49,7 @@ import {
 import { assertActEnabled, describeActDecision, describeExpectVerdict } from "../act/decide";
 import { actInTab, expectInTab, type TabActOptions } from "./act";
 import { parseTabCall, tabCallBudgetSeconds } from "./tab-call";
+import { redactUrlForLog } from "../../utils/redact-url";
 import { resolveToCwd } from "../path-utils";
 import { renderFunctionRun, renderStatusCallChain } from "../run-code";
 import { ToolAbortError, throwIfAborted } from "../tool-errors";
@@ -58,7 +60,14 @@ import { clampTimeout } from "../tool-timeouts";
 import { cfgBrowserHeadless, cfgBrowserIdleCloseSec, cfgBrowserWebKit, cfgBrowserWebKitPath } from "./settings";
 import { cfgToolsMaxTimeout } from "../settings";
 
-import { chromiumKind, configuredRelayUrl, ownBrowserKind, resolveBrowserKind, selectBrowserKind } from "./select-kind";
+import {
+	chromiumKind,
+	configuredRelayUrl,
+	ownBrowserKind,
+	resolveBrowserKind,
+	selectBrowserKind,
+	URL_SCHEME,
+} from "./select-kind";
 
 const DEFAULT_TAB_NAME = "main";
 const BROWSER_RUN_SCOPE: readonly string[] = ["tab", "page", "browser", "wait", "assert"];
@@ -354,6 +363,37 @@ async function openBrowser(
 		const chromium = chromiumKind(params, session);
 		if (browserKey(existing.browser.kind) === browserKey(chromium)) kind = chromium;
 	}
+	// The relays this open may use, discovered once: one per Chrome profile running the omp extension.
+	const relays =
+		resolved.kind === "relay" &&
+		((existingKind?.kind === "relay" && existingKind.cdpUrl !== resolved.cdpUrl) || params.target)
+			? await relayEndpointsToSearch(resolved.cdpUrl, boundRelayUrl(params, session, resolved))
+			: [];
+	if (
+		kind === resolved &&
+		existingKind?.kind === "relay" &&
+		resolved.kind === "relay" &&
+		existingKind.cdpUrl !== resolved.cdpUrl &&
+		!existingKind.windowsInstance &&
+		!appNamesUrl(params) &&
+		relays.includes(existingKind.cdpUrl)
+	) {
+		// Reopening by name keeps the live local relay (another Chrome profile's) the tab was adopted from: the open
+		// would otherwise resolve the newest relay and refuse the name as bound to another browser. A relay that is
+		// gone, a Windows relay seen from WSL, or an app naming a relay URL still resolves as before.
+		kind = existingKind;
+	}
+	if (kind.kind === "relay" && params.target) {
+		// With a relay per Chrome profile, the page `target` names may be open in another profile than the one a
+		// new tab goes to: adopt it from the relay that lists it.
+		if (relays.length > 1) {
+			// The relay the tab would open in is searched first.
+			const opensIn = kind.cdpUrl;
+			const ordered = [opensIn, ...relays.filter(relay => relay !== opensIn)];
+			const listing = await findRelayForTarget(ordered, params.target, signal);
+			if (listing && listing !== opensIn) kind = { kind: "relay", cdpUrl: listing };
+		}
+	}
 	const startedAt = performance.now();
 	/** Why each browser tried before `kind` could not take the open. */
 	const failures: Array<{ backend: "tern" | "webkit" | "cmux"; reason: string }> =
@@ -636,12 +676,15 @@ async function openOnKind(
 		const tab = result.tab;
 		const url = tab.info.url;
 		const title = tab.info.title ?? "";
-		details.url = url;
+		// Both the open line and the persisted Eval status use this display URL, which an Eval cell prints even when
+		// it never shows the tab: query, fragment and userinfo are dropped, as redirects and signed links carry
+		// tokens there. The full address stays readable through `tab.url()`.
+		details.url = redactUrlForLog(url, "omit");
 		details.viewport = tab.info.viewport;
 		const verb = result.created ? "Opened" : "Reused";
 		// One line: the tab and its browser, where it landed unless that is the URL the call asked for, and its title.
 		let opened = `${verb} tab ${JSON.stringify(name)} on ${describeBrowser(tab)}`;
-		if (!params.url || !sameAddress(params.url, url)) opened += `, at ${url}`;
+		if (!params.url || !sameAddress(params.url, url)) opened += `, at ${details.url}`;
 		if (title) opened += `, titled ${JSON.stringify(title)}`;
 		const lines = [
 			opened,
@@ -702,8 +745,9 @@ async function listTargets(
 			let targets: TernTarget[] | CdpTarget[];
 			let text: string;
 			if (kind.kind === "relay") {
-				targets = await untilAborted(listSignal, () => listCdpTargets(kind.cdpUrl, listSignal));
-				text = describeCdpTargets(targets, "Chrome pages via the relay");
+				({ targets, text } = await untilAborted(listSignal, () =>
+					listRelayPages(kind.cdpUrl, boundRelayUrl(params, session, kind), listSignal),
+				));
 			} else if ("tern" in browser) {
 				const blocks = await listTernBlocks(browser.tern, { timeoutMs, signal: listSignal });
 				const taken = ternBlocksTaken();
@@ -722,6 +766,61 @@ async function listTargets(
 		if (timeoutSignal.aborted) throw new ToolError(`Listing browser targets timed out after ${timeoutMs}ms`);
 		throw error;
 	}
+}
+
+/** Whether `app` names a browser by URL (a CDP endpoint, or a relay's URL). */
+function appNamesUrl(params: BrowserParams): boolean {
+	return params.app !== undefined && URL_SCHEME.test(params.app);
+}
+
+/**
+ * The one relay an open or a listing is bound to: the configured relay URL (or a side panel's), else the relay
+ * `app` names by URL. Undefined looks in every running relay.
+ */
+function boundRelayUrl(params: BrowserParams, session: ToolSession, relay: RelayKind): string | undefined {
+	const configured = configuredRelayUrl(session, process.env)?.trim();
+	if (configured) return configured;
+	return appNamesUrl(params) ? relay.cdpUrl : undefined;
+}
+
+/**
+ * The pages `target` can adopt from the relays an open looks in. One relay lists its Chrome pages as before; with
+ * several (one per Chrome profile running the omp extension) each is listed under its URL and every page carries
+ * its `relay`, since the default relay alone hides the other profiles' pages.
+ */
+async function listRelayPages(
+	preferred: string,
+	configuredUrl: string | undefined,
+	signal: AbortSignal,
+): Promise<{ targets: CdpTarget[]; text: string }> {
+	const relays = await relayEndpointsToSearch(preferred, configuredUrl);
+	if (relays.length <= 1) {
+		const targets = await listCdpTargets(preferred, signal);
+		return { targets, text: describeCdpTargets(targets, "Chrome pages via the relay") };
+	}
+	const pages = await Promise.all(
+		relays.map(async relay => {
+			try {
+				return { relay, targets: await listCdpTargets(relay, signal), answering: true };
+			} catch (error) {
+				throwIfAborted(signal);
+				if (relay === preferred) throw error;
+				return { relay, targets: [] as CdpTarget[], answering: false };
+			}
+		}),
+	);
+	const targets: CdpTarget[] = [];
+	const lines = [
+		`Chrome pages via the relay. ${relays.length} relays are running, one per Chrome profile with the omp extension: target adopts a page from any of them, and a new tab opens in the first unless app is another relay's URL.`,
+	];
+	for (const { relay, targets: listed, answering } of pages) {
+		for (const page of listed) targets.push({ ...page, relay });
+		const source = `relay ${relay}${relay === preferred ? " (new tabs open here)" : ""}`;
+		lines.push(
+			`- ${answering ? describeCdpTargets(listed, source).replace(/\n/g, "\n  ") : `${source}: not answering.`}`,
+		);
+	}
+	return { targets, text: lines.join("\n") };
 }
 
 async function closeBrowser(

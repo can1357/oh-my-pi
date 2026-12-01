@@ -687,6 +687,12 @@ impl crate::bash::Host for PiHost {
 	/// only after the resolution succeeded, so dropping it earlier spawns
 	/// nothing. Any other spawn launches at once and returns a ready future.
 	fn spawn(&mut self, spec: SpawnSpec<'_>) -> SpawnFuture {
+		// Every external launches through here: the filesystem's sink hears
+		// that the run left the process.
+		if let Some(vfs) = &self.vfs {
+			vfs.filesystem()
+				.note_access(omp_vfs::FileAccess::Execute, None);
+		}
 		let Some(fs) = self
 			.vfs
 			.as_ref()

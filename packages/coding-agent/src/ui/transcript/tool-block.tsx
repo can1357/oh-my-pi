@@ -59,6 +59,7 @@ import { presenterRows } from "./figures/presented-block";
 import { RESULT_IMAGE_ROLE } from "./image-links";
 import { ShellVizState } from "./shell-viz-state";
 import type { ToolCommandResolver } from "../tools/tool-command";
+import type { ShellRanIn } from "../tools/bash";
 import { type FleetButton, FleetButtons } from "../fleet/thread";
 
 /** A background job's card unfolded as its thread (`tray.thread`): its actions and reveal counter. */
@@ -157,6 +158,18 @@ function resultTrace(result: ToolCallResult, held: ShellTrace | undefined): Shel
 	return isShellTrace(details.trace) ? details.trace : undefined;
 }
 
+/**
+ * Where the run behind a held trace ran: the result's own directory, else the one `held` from an
+ * earlier frame (an aborted run's error result carries no details).
+ */
+function resultRanIn(result: ToolCallResult, held: ShellRanIn | undefined): ShellRanIn | undefined {
+	const details = result.details;
+	if (typeof details !== "object" || details === null || !("cwd" in details)) return held;
+	if (typeof details.cwd !== "string") return held;
+	const separator = "cdSeparator" in details && details.cdSeparator === ";" ? ";" : undefined;
+	return separator ? { cwd: details.cwd, cdSeparator: separator } : { cwd: details.cwd };
+}
+
 /** A tool call's live state and its presenter's view of it. */
 export class ToolCall {
 	readonly id: string;
@@ -183,6 +196,8 @@ export class ToolCall {
 	readonly #streamPreview = signal<unknown>(undefined);
 	/** Unfolded as a job's thread. */
 	readonly #thread = signal<ToolThread | undefined>(undefined);
+	/** A wait card's job whose output its console shows (its tile clicked). */
+	readonly #openJob = signal<string | undefined>(undefined);
 	readonly #resolveToolCommand: ToolCallOptions["resolveToolCommand"];
 	/** A bash call's shell-viz state (undefined: another tool, or visualization off). */
 	readonly #shell: ShellVizState | undefined;
@@ -193,6 +208,8 @@ export class ToolCall {
 	readonly #shellTouched = signal(0);
 	/** The last trace a result carried: a later result without one (an abort) keeps presenting it. */
 	#shellTrace: ShellTrace | undefined;
+	/** The last directory a result said the run ran in, held as the trace is. */
+	#shellRanIn: ShellRanIn | undefined;
 
 	/** What presenters see. */
 	readonly state: Accessor<ToolViewState>;
@@ -273,21 +290,22 @@ export class ToolCall {
 		this.#argsComplete.set(true);
 	}
 
-	/** The call began executing. */
-	setExecutionStarted(): void {
-		if (this.#startedAt.peek() === undefined) this.#startedAt.set(this.#now());
+	/** The call began executing, at `at` (wall-clock ms: a replayed call's persisted start; default now). */
+	setExecutionStarted(at?: number): void {
+		if (this.#startedAt.peek() === undefined) this.#startedAt.set(at ?? this.#now());
 		this.#argsComplete.set(true);
 	}
 
-	/** A progress frame (`partial`) or the final result. */
-	updateResult(result: ToolCallResult, partial: boolean): void {
+	/** A progress frame (`partial`) or the final result, settled at `at` (wall-clock ms: a replayed result's time; default now). */
+	updateResult(result: ToolCallResult, partial: boolean, at?: number): void {
 		const old = this.#shellTrace;
 		const trace = this.#shell && resultTrace(result, old);
 		this.#shellTrace = trace || undefined;
+		if (this.#shell) this.#shellRanIn = resultRanIn(result, this.#shellRanIn);
 		this.#result.set(result);
 		if (trace && trace !== old) this.#shell?.adopt(old, trace);
 		this.#partial.set(partial);
-		if (!partial && this.#settledAt.peek() === undefined) this.#settledAt.set(this.#now());
+		if (!partial && this.#settledAt.peek() === undefined) this.#settledAt.set(at ?? this.#now());
 	}
 
 	/** The transcript's expand state (ctrl+o); resets any native fold. */
@@ -394,7 +412,8 @@ export class ToolCall {
 	 * What the transcript threads to the presenter: the tool's label, the
 	 * shell viewport (bash: output, expand state, preview rows, timeout,
 	 * tool command lookup; eval: output once a result exists), whether a task
-	 * has its result, a streaming edit preview, plus whatever the host set.
+	 * has its result, a wait card's open console, a streaming edit preview,
+	 * plus whatever the host set.
 	 */
 	#buildRenderContext(): Readonly<Record<string, unknown>> {
 		const context: Record<string, unknown> = { label: this.label };
@@ -413,6 +432,8 @@ export class ToolCall {
 			const presentation = this.#shellPresentation();
 			if (presentation && this.#shell) {
 				context.shellPresentation = presentation;
+				// Mirrors #presentShell: a traced presentation shows the script after any hoisted `cd`.
+				if (result && this.#shellTrace) context.shellRanIn = this.#shellRanIn ?? {};
 				context.shellReplayEpoch = this.#shell.replayEpoch();
 				context.shellStep = { focus: [] };
 				context.shellEvent = this.#shellEvent;
@@ -424,11 +445,19 @@ export class ToolCall {
 		} else if (this.name === "task") {
 			context.hasResult = result !== undefined;
 			context.nowMs = untrack(() => this.#now());
+		} else if (this.name === "wait") {
+			context.openJob = this.#openJob();
+			context.toggleJob = this.#toggleJob;
 		}
 		const preview = this.#streamPreview();
 		if (preview !== undefined) context.streamPreview = preview;
 		return { ...context, ...this.#renderContext() };
 	}
+
+	/** A wait card's tile click: show job `id`'s console, or close it when it shows. */
+	readonly #toggleJob = (id: string): void => {
+		this.#openJob.update(open => (open === id ? undefined : id));
+	};
 
 	/** Tool-specific context threaded to the presenter. */
 	setRenderContext(context: Readonly<Record<string, unknown>> | undefined): void {
@@ -596,6 +625,8 @@ export interface ToolNodeProps {
 	readonly tools?: ToolView["tools"];
 	/** The model's intent line (the call's `i` arg): Tern shows it while running and as the head's tooltip. */
 	readonly intent?: string;
+	/** What a shell call did through its filesystem; absent when it touched nothing. */
+	readonly access?: TspToolProps["access"];
 	readonly term: ToolTerm;
 }
 
@@ -748,6 +779,7 @@ export function toolNodeProps(input: ToolNodeInput): ToolNodeProps {
 		hidden: input.hidden || presentation === "hidden" ? true : undefined,
 		tools: view?.tools,
 		intent: callIntent(input.args),
+		access: view?.access,
 		term: {
 			args: input.args,
 			...view?.term,
@@ -875,6 +907,7 @@ export function ToolBlock(props: { readonly call: ToolCall }): JSXNode {
 			badges={prop("badges")}
 			age={prop("age")}
 			took={prop("took")}
+			at={call.calledAt}
 			exit={prop("exit")}
 			note={prop("note")}
 			collapsed={prop("collapsed")}
@@ -883,6 +916,7 @@ export function ToolBlock(props: { readonly call: ToolCall }): JSXNode {
 			hidden={prop("hidden")}
 			tools={prop("tools")}
 			intent={prop("intent")}
+			access={prop("access")}
 			term={prop("term")}
 			reveal={() => {
 				const reveal = call.thread()?.reveal ?? 0;

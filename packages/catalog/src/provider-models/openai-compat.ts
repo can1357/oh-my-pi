@@ -2679,7 +2679,7 @@ export function alibabaTokenPlanModelManagerOptions(
 
 export function vercelAiGatewayModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"anthropic-messages"> {
 	const apiKey = config?.apiKey;
-	const gatewayUrl = (config?.baseUrl?.trim() ?? "https://ai-gateway.vercel.sh").replace(/\/+$/, "");
+	const gatewayUrl = (config?.baseUrl?.trim() || "https://ai-gateway.vercel.sh").replace(/\/+$/, "");
 	const catalogBaseUrl = gatewayUrl === "" || gatewayUrl.endsWith("/v1") ? gatewayUrl : `${gatewayUrl}/v1`;
 	const baseUrl = withoutV1Suffix(gatewayUrl);
 	return createOpenAICompatibleModelManagerOptions({
@@ -3954,12 +3954,17 @@ function mapLiteLLMRichEntry<TApi extends Api>(
 	const supportsReasoning = getLiteLLMMetadataValue(entry, "supports_reasoning");
 	const supportsFunctionCalling = getLiteLLMMetadataValue(entry, "supports_function_calling");
 	const supportedOpenAIParams = getSupportedOpenAIParams(entry);
-	const supportsTools =
-		typeof supportsFunctionCalling === "boolean"
+	// LiteLLM's `ModelGroupInfo` coerces every capability it could not look up (a deployment missing from its
+	// cost map) to `false` and `supported_openai_params` to `[]`, so `/model_group/info` proves tool support
+	// only affirmatively; a defaulted `false` must not push a tool-capable model onto an in-band dialect (#21061).
+	const reportedFunctionCalling =
+		supportsFunctionCalling === true || (supportsFunctionCalling === false && endpoint !== "/model_group/info")
 			? supportsFunctionCalling
-			: (supportedOpenAIParams?.some(param =>
-					["tools", "tool_choice", "functions", "function_call"].includes(param),
-				) ?? reference?.supportsTools);
+			: undefined;
+	const reportedToolParams = supportedOpenAIParams?.length
+		? supportedOpenAIParams.some(param => ["tools", "tool_choice", "functions", "function_call"].includes(param))
+		: undefined;
+	const supportsTools = reportedFunctionCalling ?? reportedToolParams ?? reference?.supportsTools;
 	// Only provider-independent effort hints come from the reference: it resolves against the global
 	// catalog, so a colliding proxy alias must not inherit another provider's transport compat (#9938).
 	const referenceCompat = reference?.compat as OpenAICompat | undefined;
@@ -4012,7 +4017,7 @@ function mapLiteLLMRichEntry<TApi extends Api>(
 		supportsReasoning,
 		hasContextWindow: reportedContextWindow !== null,
 		hasMaxTokens: reportedMaxTokens !== null,
-		hasToolMetadata: typeof supportsFunctionCalling === "boolean" || supportedOpenAIParams !== undefined,
+		hasToolMetadata: reportedFunctionCalling !== undefined || reportedToolParams !== undefined,
 		hasSupportedOpenAIParams: supportedOpenAIParams !== undefined,
 		hasMode: typeof getLiteLLMMetadataValue(entry, "mode") === "string",
 		hasDeploymentModelInfo: endpoint !== "/model_group/info",

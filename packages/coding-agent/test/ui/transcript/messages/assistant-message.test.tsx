@@ -7,12 +7,14 @@ import { driverImages } from "@oh-my-pi/pi-tui/term/backend";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
+import { SILENT_ABORT_MARKER, USER_INTERRUPT_LABEL } from "../../../../src/session/messages";
 import type { TurnUsageSummary } from "../../../../src/modes/view-model/overlays/usage-row";
 import type { CacheInvalidation } from "../../../../src/session/transcript/cache-invalidation-marker";
 import type { ServedModelMismatch } from "../../../../src/session/transcript/served-model-marker";
 import { Transcript } from "../../../../src/ui/shell/transcript";
 import { figureWorkSettled } from "../../../../src/ui/transcript/figures/svg";
 import { AssistantMessageBlock, type ToolResultMedia } from "../../../../src/ui/transcript/messages/assistant-message";
+import { nativeShell } from "../../../helpers/native-shell";
 import { KITTY } from "../figures/harness";
 import { screenSuite, single } from "./harness";
 
@@ -230,6 +232,21 @@ describe("assistant message tone", () => {
 	});
 });
 
+test("an aborted reply tells the host it was interrupted, an Esc interrupt drawing no label included", () => {
+	const interrupted = (extra: Partial<AssistantMessage>) => {
+		const node = single(
+			<AssistantMessageBlock
+				model={{ message: assistant([{ type: "text", text: "So the" }], 2, extra), finalized: true, now: () => 0 }}
+			/>,
+		);
+		return (node.props() as { interrupted?: boolean }).interrupted;
+	};
+	expect(interrupted({ stopReason: "aborted", errorMessage: USER_INTERRUPT_LABEL })).toBe(true);
+	expect(interrupted({ stopReason: "aborted" })).toBe(true);
+	expect(interrupted({ stopReason: "aborted", errorMessage: SILENT_ABORT_MARKER })).toBeUndefined();
+	expect(interrupted({})).toBeUndefined();
+});
+
 let transcript: Transcript | undefined;
 afterEach(() => transcript?.clear());
 
@@ -286,6 +303,17 @@ test("a finished assistant SVG fence draws inline on SIXEL, not as XML", async (
 
 	renderSvg.set(false);
 	expect(view.paint()).toContain("viewBox");
+});
+
+test("in Tern a finished reply keeps its SVG fence in its Markdown, for Tern to draw as it streamed", async () => {
+	const ui = await nativeShell();
+	await using _ = ui;
+	const text = "Before\n\n```svg\n<svg viewBox='0 0 80 32'><rect width='80' height='32'/></svg>\n```\n\nAfter";
+	const message = assistant([{ type: "text", text }], 2);
+	ui.shell.transcript.append(() => (
+		<AssistantMessageBlock model={{ message, finalized: true, renderSvg: true, now: () => 0 }} />
+	));
+	expect(String(ui.node("md", "t0").p.text)).toBe(text);
 });
 
 test("assistant embeds draw their image and page still, but do not load when images are turned off", async () => {
