@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- In a session started above several projects (such as a folder of checkouts), a project that ships its own language server binary (a Python `.venv`, `node_modules/.bin`) now gets a server running in that project with that binary, listed as `<server>@<project>` in `lsp status`, instead of every project using the server started for the first one. A project with no binary of its own and none on `$PATH` now gets no server for that language instead of borrowing another project's ([#21076](https://github.com/can1357/oh-my-pi/pull/21076) by [@XL-Lewis](https://github.com/XL-Lewis))
+- `lsp reload *` no longer leaves a language server enabled for a project below the session folder failing with "LSP configuration was superseded during reload" until omp restarts ([#21076](https://github.com/can1357/oh-my-pi/pull/21076) by [@XL-Lewis](https://github.com/XL-Lewis))
+
 ## [19.4.1] - 2026-12-01
 
 ### Added
