@@ -14,7 +14,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import type { AssistantView, PendingTool } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
-import { isSettled, nativeSupports } from "@oh-my-pi/pi-tui";
+import { isSettled } from "@oh-my-pi/pi-tui";
 import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
@@ -150,7 +150,7 @@ describe("EventController read-group accretion", () => {
 		expect(isSettled(group!.block.node)).toBe(true);
 	});
 
-	it("sends the same deduplicated grouped media live and on replay, with blobs for hosts without media", async () => {
+	it("sends the same deduplicated read gallery live and on replay, its files as chips, else previews by path", async () => {
 		const picture = "/tmp/grouped picture.png";
 		const pdf = "/tmp/grouped document.pdf";
 		const reads: readonly Pick<ToolResultMessage, "toolCallId" | "content" | "details">[] = [
@@ -168,26 +168,69 @@ describe("EventController read-group accretion", () => {
 		}));
 		const content = results.map(result => toolCall("read", result.toolCallId, { path: `${result.toolCallId}.bin` }));
 		const env = staticEnvironment(currentTheme());
-		const previews = (fixture: { assistants(): AssistantView[] }) =>
+		const gallery = (fixture: { assistants(): AssistantView[] }) =>
 			fixture
 				.assistants()[0]!
 				.block.native()
-				.flatMap(node =>
-					node
-						.children()
-						.filter(child => child.kind === "media" || child.kind === "image")
-						.map(child => describeTree(child, env)),
-				);
+				.flatMap(node => node.children().filter(child => child.key() === "reads"))
+				.map(child => describeTree(child, env));
+		const blob = expect.any(String);
+		// One tile per file, however often it was read; a nameless image is "Image" and opens nothing.
+		const tile = (key: string, alt: string, file?: string) => ({
+			k: "image",
+			key,
+			p: {
+				role: "omp.reads.image",
+				blob,
+				w: 1,
+				h: 1,
+				alt,
+				...(file ? { href: Bun.pathToFileURL(file).href, actions: { menu: ["open"] } } : {}),
+				hovercard: {
+					k: "col",
+					p: { role: "omp.reads.peek" },
+					c: [
+						{ k: "image", p: { blob, w: 1, h: 1, alt } },
+						{ k: "text", p: { text: file ?? alt, truncate: "middle" } },
+					],
+				},
+			},
+			c: [{ k: "text", key: "name", p: { text: alt, truncate: "middle" } }],
+		});
+		const galleryTree = (files?: object) => ({
+			k: "col",
+			key: "reads",
+			p: { role: "omp.reads", gap: "sm" },
+			c: [
+				{
+					k: "row",
+					key: "images",
+					p: { role: "omp.reads.images", wrap: true },
+					c: [tile("first:0", "grouped picture.png", picture), tile("blob:0", "Image")],
+				},
+				...(files
+					? [{ k: "row", key: "files", p: { role: "omp.reads.files", gap: "sm", wrap: true }, c: [files] }]
+					: []),
+			],
+		});
+		const hosts = [
+			{
+				kinds: TSP_KINDS,
+				shown: galleryTree({ k: "attachment", key: "pdf", p: { name: "grouped document.pdf", path: pdf } }),
+			},
+			{
+				kinds: TSP_KINDS.filter(kind => kind !== "attachment"),
+				shown: galleryTree({ k: "media", key: "pdf", p: { path: pdf, max: { h: "10lines" } } }),
+			},
+			{ kinds: TSP_KINDS.filter(kind => kind !== "attachment" && kind !== "media"), shown: galleryTree() },
+		];
 
 		cfgTuiMaxInlineImageRows.override(settings, 10);
 		const stopSizing = followInlineImageLimits(() => 50);
 		try {
-			for (const drawsMedia of [true, false]) {
+			for (const { kinds, shown } of hosts) {
 				const live = setup();
-				await using _host = await nativeShell(live.ctx.shell, {
-					kinds: drawsMedia ? TSP_KINDS : TSP_KINDS.filter(kind => kind !== "media"),
-				});
-				expect(nativeSupports("media")).toBe(drawsMedia);
+				await using _host = await nativeShell(live.ctx.shell, { kinds });
 				await live.stream(content);
 				for (const result of results) {
 					await feed(live.controller, {
@@ -209,23 +252,9 @@ describe("EventController read-group accretion", () => {
 						injectedTtsrRules: [],
 						mode: "none",
 					});
-					const liveTree = previews(live);
-					expect(previews(rebuilt)).toEqual(liveTree);
-					const blob = { alt: "image/png", blob: expect.any(String), w: 1, h: 1 };
-					const linked = { ...blob, href: Bun.pathToFileURL(picture).href, actions: { menu: ["open"] } };
-					expect(liveTree).toEqual(
-						drawsMedia
-							? [
-									{ k: "media", key: "rfirst", p: { path: picture, max: { h: "10lines" } } },
-									{ k: "media", key: "rpdf", p: { path: pdf, max: { h: "10lines" } } },
-									{ k: "image", key: "rblob:0", p: blob },
-								]
-							: [
-									{ k: "image", key: "rfirst:0", p: linked },
-									{ k: "image", key: "rsecond:0", p: linked },
-									{ k: "image", key: "rblob:0", p: blob },
-								],
-					);
+					const liveTree = gallery(live);
+					expect(gallery(rebuilt)).toEqual(liveTree);
+					expect(liveTree).toEqual([shown]);
 				} finally {
 					rebuilt.ctx.shell.transcript.clear();
 					rebuilt.ctx.shell.surface.dispose();

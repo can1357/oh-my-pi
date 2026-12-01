@@ -4,6 +4,7 @@
  * Warms from the title index. The first mention query fills in unindexed
  * sessions and prompt text in the background, then matches from memory.
  */
+import * as fs from "node:fs";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import {
 	isEmptySession,
@@ -29,6 +30,13 @@ import { formatShortAge } from "./short-age";
 
 const MAX_SESSION_ITEMS = 25;
 const CACHE_TTL_MS = 30_000;
+/**
+ * Past {@link CACHE_TTL_MS}, a listing whose session directory kept its mtime (no session
+ * created, removed or atomically rewritten) stays fresh this long: relisting a bucket of
+ * thousands of sessions is what stalls typing. Appends move no directory mtime, so the
+ * titles and recency of sessions still being written may lag by this much.
+ */
+const UNCHANGED_DIR_TTL_MS = 300_000;
 
 export interface SessionsMentionHost {
 	readonly getCwd: () => string;
@@ -48,6 +56,17 @@ interface SessionSnapshot {
 	readonly entries: readonly SessionSummary[];
 	/** Only a full refresh is fresh; a title-only warm never suppresses it. */
 	readonly loadedAt?: number;
+	/** The session directory's mtime when the refresh that built this listing started. */
+	readonly dirMtimeMs?: number;
+}
+
+/** `dir`'s mtime, or undefined when it cannot be read (no bucket yet). */
+function dirMtimeMs(dir: string): number | undefined {
+	try {
+		return fs.statSync(dir).mtimeMs;
+	} catch {
+		return undefined;
+	}
 }
 
 function toSummaries(infos: readonly SessionInfo[]): SessionSummary[] {
@@ -132,7 +151,14 @@ export class HistoryMentions implements MentionPart {
 
 	#isFresh(cwd: string): boolean {
 		const snap = this.#snapshot;
-		return snap?.cwd === cwd && snap.loadedAt !== undefined && Date.now() - snap.loadedAt < CACHE_TTL_MS;
+		if (snap?.cwd !== cwd || snap.loadedAt === undefined) return false;
+		const age = Date.now() - snap.loadedAt;
+		if (age < CACHE_TTL_MS) return true;
+		return (
+			age < UNCHANGED_DIR_TTL_MS &&
+			snap.dirMtimeMs !== undefined &&
+			dirMtimeMs(sessionDirForCwd(cwd)) === snap.dirMtimeMs
+		);
 	}
 
 	#refresh(cwd: string): Promise<SessionSnapshot | undefined> {
@@ -142,6 +168,8 @@ export class HistoryMentions implements MentionPart {
 		void (async () => {
 			try {
 				const dir = sessionDirForCwd(cwd);
+				// Read before listing: a session created mid-listing must still count as a change.
+				const mtime = dirMtimeMs(dir);
 				const listing = await listSessionsForPicker(dir, new FileSessionStorage(), new Set());
 				if (listing.sessions.length > 0 && this.#inflight?.promise === promise) {
 					this.#snapshot = { cwd, entries: toSummaries(listing.sessions) };
@@ -151,6 +179,7 @@ export class HistoryMentions implements MentionPart {
 					cwd,
 					entries: toSummaries(full.length > 0 ? full : listing.sessions),
 					loadedAt: Date.now(),
+					dirMtimeMs: mtime,
 				};
 				if (this.#inflight?.promise === promise) this.#snapshot = snap;
 				resolve(snap);
