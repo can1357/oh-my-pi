@@ -36,14 +36,14 @@ from robomp import host_tools, persona, pragmas
 from robomp.cancellation import register_cancel_hook, unregister_cancel_hook
 from robomp.config import Settings
 from robomp.db import Database, issue_key
-from robomp.git_ops import DirtyState, inspect_dirty_state
+from robomp.git_ops import DirtyState, _operator_config_overlay, _safe_directory_overlay, inspect_dirty_state
 from robomp.github_backend import GitHubBackend
 from robomp.github_client import CommentInfo, IssueInfo, PullRequestInfo, RepoInfo
 from robomp.host_tools import AbortController, ReleaseToolContext, ToolBindings, _git_identity_env
 from robomp.issue_index import duplicate_candidates
 from robomp.natives_cache import NativesCache
 from robomp.natives_cache import compute_key as natives_compute_key
-from robomp.sandbox import GitTransport, Workspace, _prepare_slot_runtime_env, _safe_directory_env
+from robomp.sandbox import GitTransport, Workspace, _prepare_slot_runtime_env, _workspace_home
 
 log = logging.getLogger(__name__)
 
@@ -128,12 +128,45 @@ def _resolve_pragma_overrides(
 
 
 _SCRUBBED_ENV_KEYS: tuple[str, ...] = (
-    # Secrets that MUST NOT reach the agent subprocess; an agent with the
-    # `bash` tool could otherwise `printenv` them out of roboomp's env.
+    # Blanked in the agent's env (an overlay cannot remove a key from it); a
+    # blank one holds no secret and names no program, socket, file, dir or
+    # profile. An agent with the `bash` tool could otherwise `printenv` them out
+    # of roboomp's env or have a program use them.
+    # GitHub tokens, as gh and omp's GitHub tools read them.
     "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN",
+    # robomp's own secrets, and the Authorization header robomp's own git sets
+    # for an authenticated fetch or push (an ambient copy would reach the agent).
     "GITHUB_WEBHOOK_SECRET",
     "ROBOMP_REPLAY_TOKEN",
     "ROBOMP_GH_PROXY_HMAC_KEY",
+    "ROBOMP_GIT_HTTP_AUTH",
+    # Programs git and ssh run to ask for a credential.
+    "GIT_ASKPASS",
+    "SSH_ASKPASS",
+    # The operator's ssh agent socket: it holds no token, but gives access to an
+    # agent that signs with the operator's ssh keys.
+    "SSH_AUTH_SOCK",
+    # gh's config dir, where gh keeps its tokens (`hosts.yml`); blank, gh uses
+    # `$XDG_CONFIG_HOME/gh`.
+    "GH_CONFIG_DIR",
+    # A file of logins that tools such as the `go` command read in place of
+    # `~/.netrc`; blank, they read the agent's own HOME.
+    "NETRC",
+    # Which omp agent dir and config the agent reads: its config root
+    # (`PI_CONFIG_DIR`), profile (`OMP_PROFILE`, `PI_PROFILE`), agent dir
+    # (`PI_CODING_AGENT_DIR`) and extra config files (`PI_CONFIG_FILES`).
+    # Blank, omp reads `~/.omp/agent` under the agent's HOME: with no agent home,
+    # the one dir `sandbox._workspace_home` fills, with no `.env` from which omp
+    # would refill a variable blanked here. In that default profile omp keeps
+    # its data in the workspace's XDG dirs.
+    "PI_CONFIG_DIR",
+    "OMP_PROFILE",
+    "PI_PROFILE",
+    "PI_CODING_AGENT_DIR",
+    "PI_CONFIG_FILES",
 )
 
 _AGENT_HOME = Path("/srv/agent-home")
@@ -243,9 +276,15 @@ def _build_extra_env(settings: Settings) -> dict[str, str]:
     # (x-omp-app) so broker-side per-client burn tracking shows `robomp`
     # instead of an anonymous gateway client.
     env["OMP_APP_NAME"] = "robomp"
-    if _AGENT_HOME.is_dir():
-        env["HOME"] = str(_AGENT_HOME)
+    agent_home = _agent_home()
+    if agent_home is not None:
+        env["HOME"] = str(agent_home)
     return env
+
+
+def _agent_home() -> Path | None:
+    """The agent's own HOME, when the image provides one."""
+    return _AGENT_HOME if _AGENT_HOME.is_dir() else None
 
 
 _TERMINAL_TRIAGE_TOOLS: frozenset[str] = frozenset({"gh_open_pr", "mark_unable_to_reproduce", "abort_task"})
@@ -603,7 +642,19 @@ def _run_rpc_blocking(
 
     rpc_env = _build_extra_env(settings)
     rpc_env.update(_prepare_slot_runtime_env(inputs.workspace, inputs.slot_uid))
-    rpc_env.update(_safe_directory_env(bindings.workspace.repo_dir))
+    # omp_rpc starts the agent with `{**os.environ, **rpc_env}`. Merged after
+    # the runtime env (whose XDG_CONFIG_HOME is the workspace's own empty dir),
+    # these give the agent the agent home, else its own home under the
+    # workspace (`_workspace_home`), keep robomp's operator's git config
+    # files and programs from it, and leave safe.directory as the only numbered
+    # git config entry it inherits.
+    # Proxy settings (`http_proxy`, `HTTPS_PROXY`, `ALL_PROXY`, `no_proxy`) pass
+    # through unchanged, credentials in a proxy URL included: where robomp
+    # reaches the network through a proxy, the agent needs it too.
+    agent_home = _agent_home()
+    home = agent_home if agent_home is not None else _workspace_home(inputs.workspace.root, "agent")
+    rpc_env.update(_operator_config_overlay(os.environ, home, agent_home=agent_home is not None))
+    rpc_env.update(_safe_directory_overlay(os.environ, bindings.workspace.repo_dir))
     rpc_env.update(_git_identity_env(inputs.settings.resolved_author_name, inputs.settings.git_author_email))
     # Bare worktrees have no node_modules; install (idempotently) so the agent
     # can resolve workspace packages (@oh-my-pi/pi-*) and actually run tests.

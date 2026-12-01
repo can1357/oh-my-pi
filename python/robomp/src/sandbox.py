@@ -14,7 +14,8 @@ Permission model
 There are four ownership zones on disk; do not let them blur:
 
 1. **Workspace tree** (`/data/workspaces/<key>/`, including `repo/`,
-   `.omp-session/`, `context/`, `artifacts/`, `.omp-tmp/`, `.omp-xdg`):
+   `.omp-session/`, `context/`, `artifacts/`, `.omp-tmp/`, `.omp-xdg`,
+   `.omp-home`):
    single-owner. Owned by the active slot UID/GID (`omp-N`) when slot
    isolation is enabled, otherwise by the orchestrator's own UID/GID. Modes
    stay `u=rwX,g=rwX,o=` (effectively `0770` dirs / `0660` files). The
@@ -52,11 +53,13 @@ import threading
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from robomp.git_ops import (
+    _AGENT_HOME,
     GitCommandError,
     PushResult,
+    _append_safe_directory,
     redact_credentials,
 )
 from robomp.git_ops import (
@@ -122,18 +125,9 @@ def workspace_key(repo: str, number: int | str) -> str:
     return f"{repo.replace('/', '__')}__{number}"
 
 
-def _safe_directory_env(repo_dir: Path) -> dict[str, str]:
-    """Return a Git config env overlay whitelisting ``repo_dir`` as safe."""
-    return {
-        "GIT_CONFIG_COUNT": "1",
-        "GIT_CONFIG_KEY_0": "safe.directory",
-        "GIT_CONFIG_VALUE_0": str(repo_dir),
-    }
-
-
 def _git_env_for_repo(repo_dir: Path) -> dict[str, str]:
     env = os.environ.copy()
-    env.update(_safe_directory_env(repo_dir))
+    _append_safe_directory(env, repo_dir)
     env["GIT_TERMINAL_PROMPT"] = "0"
     return env
 
@@ -596,11 +590,15 @@ def _prepare_slot_runtime_env(workspace: Workspace, slot_uid: int | None) -> dic
     xdg_data = xdg_root / "data"
     xdg_state = xdg_root / "state"
     xdg_cache = xdg_root / "cache"
+    # The workspace's own, empty to start: the operator's XDG config (git's
+    # `git/config`, gh's tokens) must not reach code run from the checkout.
+    xdg_config = xdg_root / "config"
     bun_cache = xdg_cache / "bun-install"
 
     for base in (xdg_data, xdg_state, xdg_cache):
         base.mkdir(parents=True, exist_ok=True)
         (base / "omp").mkdir(parents=True, exist_ok=True)
+    xdg_config.mkdir(parents=True, exist_ok=True)
     bun_cache.mkdir(parents=True, exist_ok=True)
 
     return {
@@ -610,18 +608,147 @@ def _prepare_slot_runtime_env(workspace: Workspace, slot_uid: int | None) -> dic
         "XDG_DATA_HOME": str(xdg_data),
         "XDG_STATE_HOME": str(xdg_state),
         "XDG_CACHE_HOME": str(xdg_cache),
+        "XDG_CONFIG_HOME": str(xdg_config),
         "BUN_INSTALL_CACHE_DIR": str(bun_cache),
     }
+
+
+_WORKSPACE_HOMES = ".omp-home"
+_OPEN_DIR_NOFOLLOW = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+# The files omp reads its model configuration from in an agent dir
+# (`ConfigFile` in packages/coding-agent/src/config/config-file.ts):
+# `models.yml`, else `models.yaml`, and a `models.json` it migrates to
+# `models.yml`.
+_OMP_MODELS_CONFIG_FILES: tuple[str, ...] = ("models.yml", "models.yaml", "models.json")
+# omp's profile names (`normalizeProfileName` in packages/utils/src/dirs.ts).
+_OMP_PROFILE_NAME_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
+
+
+def _omp_agent_dir() -> Path:
+    """robomp's own omp agent dir, absolute, as omp resolves it from robomp's env.
+
+    The config root is `<HOME>/<PI_CONFIG_DIR, else .omp>`. A named profile
+    (`OMP_PROFILE`, else `PI_PROFILE`; blank or `default` names none) has the
+    agent dir `<root>/profiles/<name>/agent`; else it is `PI_CODING_AGENT_DIR`,
+    or `<root>/agent`.
+    """
+    root = Path.home() / os.path.normpath((os.environ.get("PI_CONFIG_DIR") or ".omp").lstrip("/"))
+    profile = os.environ["OMP_PROFILE"] if "OMP_PROFILE" in os.environ else os.environ.get("PI_PROFILE", "")
+    profile = profile.strip()
+    if profile != "default" and _OMP_PROFILE_NAME_RE.fullmatch(profile) and not profile.endswith("."):
+        return Path(os.path.abspath(root / "profiles" / profile / "agent"))
+    return Path(os.path.abspath(os.environ.get("PI_CODING_AGENT_DIR") or root / "agent"))
+
+
+def _workspace_home(ws_root: Path, launch: Literal["agent", "repo"]) -> Path:
+    """The agent's or the repo commands' own HOME under the workspace, for when there is no agent home.
+
+    Neither holds the operator's `.netrc`, `.gitconfig`, gh config, ssh keys
+    or `.env`. The repo commands' home starts empty. The agent's home starts
+    with one dir, `.omp/agent`: the omp agent dir its env selects (it gets no
+    `PI_CONFIG_DIR`, profile or `PI_CODING_AGENT_DIR`; see
+    `worker._SCRUBBED_ENV_KEYS`). That dir holds copies of robomp's model
+    configuration files (`_OMP_MODELS_CONFIG_FILES` of `_omp_agent_dir()`)
+    and nothing else: no `.env`, from which omp would refill a blanked
+    variable at startup, no `config.yml`, no `agent.db` credential store, no
+    `auth-broker.token`. So the agent resolves its models from robomp's
+    `models.yml` and the model credentials robomp's env gives it, and omp
+    keeps its data (`agent.db` included) in the workspace's XDG dirs. A model
+    credential that robomp's operator keeps only in one of those stores does
+    not reach the agent, whose model call then fails with omp's missing-key
+    error naming the provider; that operator provides an agent home.
+
+    The copies are in the workspace, which the repo commands share, so they
+    can read them too. Without slot users (a host run), robomp and its
+    children run as the same user and can still read the operator's files by
+    absolute path; only separate slot users, as in the Docker image, keep
+    them apart.
+
+    `_provision_workspace_homes` makes both homes; a launch only names its
+    home here and creates nothing in it.
+    """
+    return ws_root / _WORKSPACE_HOMES / launch
+
+
+def _make_dirs(dir_fd: int, path: Path) -> int:
+    """Make each directory of relative ``path`` under ``dir_fd``, none there yet; return an fd of the last one."""
+    fd = os.dup(dir_fd)
+    try:
+        for part in path.parts:
+            os.mkdir(part, 0o700, dir_fd=fd)
+            child = os.open(part, _OPEN_DIR_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = child
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _copy_regular_file(source: Path, name: str, dir_fd: int) -> None:
+    """Copy ``source``, when it is a regular file, to a new file ``name`` in ``dir_fd``."""
+    try:
+        source_fd = os.open(source, os.O_RDONLY | os.O_NONBLOCK)
+    except (FileNotFoundError, NotADirectoryError):
+        return
+    with os.fdopen(source_fd, "rb") as source_file:
+        if not stat.S_ISREG(os.fstat(source_fd).st_mode):
+            return
+        data = source_file.read()
+    target_fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
+    with os.fdopen(target_fd, "wb") as target_file:
+        target_file.write(data)
+
+
+def _provision_workspace_homes(ws_root: Path) -> None:
+    """Make `.omp-home` with both `_workspace_home` homes, only when nothing is at that path.
+
+    With slot users robomp runs as root, and once `_chown_workspace` has run
+    the slot owns the workspace and can put a link anywhere in it. So root
+    makes `.omp-home` only where nothing is (`mkdir` fails on anything there,
+    a link included), and makes the homes and the copies through file
+    descriptors of the directories it has just made: until the chown the slot
+    cannot write into them, and moving them does not move where root writes.
+    When anything is at `.omp-home`, root creates and changes nothing there,
+    so a workspace keeps the model configuration copied when it was made;
+    when a slot has deleted it, the next provisioning makes it again.
+    """
+    ws_fd = os.open(ws_root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        try:
+            os.mkdir(_WORKSPACE_HOMES, 0o700, dir_fd=ws_fd)
+        except FileExistsError:
+            return
+        homes_fd = os.open(_WORKSPACE_HOMES, _OPEN_DIR_NOFOLLOW, dir_fd=ws_fd)
+    finally:
+        os.close(ws_fd)
+    try:
+        if os.fstat(homes_fd).st_uid != os.geteuid():
+            # Not the directory just made: the slot put its own there.
+            return
+        os.mkdir("repo", 0o700, dir_fd=homes_fd)
+        agent_dir_fd = _make_dirs(homes_fd, Path("agent", ".omp", "agent"))
+        try:
+            source = _omp_agent_dir()
+            for name in _OMP_MODELS_CONFIG_FILES:
+                _copy_regular_file(source / name, name, agent_dir_fd)
+        finally:
+            os.close(agent_dir_fd)
+    finally:
+        os.close(homes_fd)
 
 
 def _provision_runtime_dirs(ws_root: Path) -> None:
     """Create the runtime dirs that ``_chown_workspace`` will hand to the slot.
 
     Runs immediately before ``_chown_workspace`` so the recursive chown sweep
-    picks up ``.omp-tmp`` and the per-workspace XDG tree. Without this,
-    ``_prepare_slot_runtime_env`` would create them later from the orchestrator
-    process — leaving root-owned cache roots that bun/biome/cargo cannot
-    chmod/utime, the original source of the recurring permission failures.
+    picks up ``.omp-tmp``, the per-workspace XDG tree and, when there is no
+    agent home, the agent's and the repo commands' own homes
+    (``_provision_workspace_homes``; nothing else makes them). Without this,
+    ``_prepare_slot_runtime_env`` would create the tmp and XDG dirs later from
+    the orchestrator process — leaving root-owned cache roots that
+    bun/biome/cargo cannot chmod/utime, the original source of the recurring
+    permission failures.
 
     Symlink-safe on ``.omp-tmp`` (replaces a planted non-directory in place).
     """
@@ -640,7 +767,10 @@ def _provision_runtime_dirs(ws_root: Path) -> None:
         base = xdg_root / sub
         base.mkdir(parents=True, exist_ok=True)
         (base / "omp").mkdir(parents=True, exist_ok=True)
+    (xdg_root / "config").mkdir(parents=True, exist_ok=True)
     (xdg_root / "cache" / "bun-install").mkdir(parents=True, exist_ok=True)
+    if not _AGENT_HOME.is_dir():
+        _provision_workspace_homes(ws_root)
 
 
 def _grant_group_bits(path: Path, *, gid: int, bits: int) -> None:

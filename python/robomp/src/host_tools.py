@@ -24,7 +24,12 @@ from omp_rpc import HostTool, HostToolContext, RpcCommandError, host_tool
 from robomp import persona
 from robomp.config import Settings
 from robomp.db import Database, IssueState, issue_key
-from robomp.git_ops import GitCommandError, HeadDriftError
+from robomp.git_ops import (
+    GitCommandError,
+    HeadDriftError,
+    _append_safe_directory,
+    _operator_config_overlay,
+)
 from robomp.github_backend import GitHubBackend
 from robomp.github_client import GitHubError, IssueInfo, PullRequestFileInfo, RepoInfo
 from robomp.issue_index import entry_state, parse_search_query
@@ -32,10 +37,10 @@ from robomp.sandbox import (
     GitTransport,
     Workspace,
     _prepare_slot_runtime_env,
-    _safe_directory_env,
     _share_git_metadata_with_slots,
     _slot_permissions_active,
     _slot_subprocess_kwargs,
+    _workspace_home,
     rename_workspace_branch,
     validate_branch_slug,
     workspace_key,
@@ -47,11 +52,52 @@ _PRE_PR_CHECK_COMMAND = ("bun", "check")
 _PRE_PR_TEST_COMMAND = ("bun", "run", "test")
 _BUN_INSTALL_COMMAND = ("bun", "install", "--frozen-lockfile", "--ignore-scripts")
 _BUN_INSTALL_TIMEOUT_SECONDS = 300.0
-_REPO_COMMAND_SCRUBBED_ENV_KEYS: tuple[str, ...] = (
-    "GITHUB_TOKEN",
-    "GITHUB_WEBHOOK_SECRET",
-    "ROBOMP_REPLAY_TOKEN",
-    "ROBOMP_GH_PROXY_HMAC_KEY",
+# The variables of robomp's env that a repo command (`bun install`, `bun run
+# fix`, `bun check`, `bun run test` and the formatters and cargo runs they
+# start, local git) gets; it gets no other, so no credential of robomp's or its
+# operator's, a model key included, reaches code from the checkout whatever its
+# name. A repo command that needs another variable needs it added here. An
+# entry ending in `*` takes every name it starts. `_repo_command_env` sets the
+# rest itself.
+_REPO_COMMAND_ENV_NAMES: tuple[str, ...] = (
+    # Where `bun`, `git`, `cargo` and the tools they start are found.
+    "PATH",
+    # How tools read and print text: the locale, the terminal, colour.
+    "LANG",
+    "LANGUAGE",
+    "LC_*",
+    "TERM",
+    "NO_COLOR",
+    # CI mode, which test runners such as omp's `scripts/ci-test-ts.ts` read.
+    "CI",
+    # The proxy robomp reaches the network through; `bun install` needs it
+    # too, credentials in a proxy URL included.
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    # Certificates the tools trust (behind a TLS-intercepting proxy, say):
+    # OpenSSL's, curl's, Node's and bun's, Python's requests', git's. They name
+    # no credential.
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "CURL_CA_BUNDLE",
+    "NODE_EXTRA_CA_CERTS",
+    "REQUESTS_CA_BUNDLE",
+    "GIT_SSL_CAINFO",
+    "GIT_SSL_CAPATH",
+    "GIT_PROXY_SSL_CAINFO",
+    # bun's own install dir (the image's `/opt/bun`).
+    "BUN_INSTALL",
+    # The Rust toolchain and caches cargo uses under `bun check` and `bun run
+    # test` (the image's `/data/cache/*`).
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "CARGO_TARGET_DIR",
 )
 _NEEDS_INFO_LABEL = "needs-info"
 _AGENT_HOME = Path("/srv/agent-home")
@@ -240,21 +286,36 @@ def _git_identity_env(author_name: str, author_email: str) -> dict[str, str]:
     }
 
 
+def _passes_to_repo_commands(name: str) -> bool:
+    """Whether `_REPO_COMMAND_ENV_NAMES` lets robomp's variable ``name`` reach a repo command."""
+    return any(
+        name.startswith(entry[:-1]) if entry.endswith("*") else name == entry for entry in _REPO_COMMAND_ENV_NAMES
+    )
+
+
 def _repo_command_env(bindings: ToolBindings) -> dict[str, str]:
     """Environment for repo-owned commands (`bun`, formatter, local git).
 
-    These commands execute code from the checked-out repository, so they must
-    not inherit GitHub credentials from the orchestrator. They also need the
-    exact same HOME/XDG/TMP/Bun cache paths as the agent process; otherwise
-    host-side pre-publish gates validate a different machine than the agent saw.
+    These commands execute code from the checked-out repository, so they get
+    only the variables of robomp's env that `_REPO_COMMAND_ENV_NAMES` names,
+    and those robomp sets here:
+
+    - the agent's `TMPDIR`/`TMP`/`TEMP`, `XDG_*` dirs and bun install cache
+      (`_prepare_slot_runtime_env`), so host-side pre-publish gates validate
+      the machine the agent saw;
+    - the agent home as HOME, else their own empty home under the workspace
+      (`_workspace_home`, with none of the agent's model configuration), its
+      `.gitconfig` as git's global config, and no system config
+      (`_operator_config_overlay`);
+    - `safe.directory` for the repo as the only numbered git config entry,
+      robomp's git identity, and `GIT_TERMINAL_PROMPT=0`.
     """
-    env = os.environ.copy()
-    for key in _REPO_COMMAND_SCRUBBED_ENV_KEYS:
-        env[key] = ""
-    if _AGENT_HOME.is_dir():
-        env["HOME"] = str(_AGENT_HOME)
+    env = {name: value for name, value in os.environ.items() if _passes_to_repo_commands(name)}
     env.update(_prepare_slot_runtime_env(bindings.workspace, bindings.slot_uid))
-    env.update(_safe_directory_env(bindings.workspace.repo_dir))
+    agent_home = _AGENT_HOME if _AGENT_HOME.is_dir() else None
+    home = agent_home if agent_home is not None else _workspace_home(bindings.workspace.root, "repo")
+    env.update(_operator_config_overlay(env, home, agent_home=agent_home is not None))
+    _append_safe_directory(env, bindings.workspace.repo_dir)
     env.update(_git_identity_env(bindings.author_name, bindings.author_email))
     env["GIT_TERMINAL_PROMPT"] = "0"
     return env
