@@ -44,6 +44,7 @@ import type * as TypeBox from "@oh-my-pi/omptype/typebox";
 import type * as zod from "@oh-my-pi/omptype/zod";
 import type {
 	AgentMessage,
+	AgentToolContext,
 	AgentToolResult,
 	AgentToolUpdateCallback,
 	ThinkingLevel,
@@ -204,6 +205,9 @@ export interface ExtensionFormDialogResult {
 	notes?: OptionNote[];
 	timedOut?: boolean;
 }
+
+/** How a {@link ExtensionUIContext.declinableFormDialog} ended without a submit: refused, or closed without a choice. */
+export type ExtensionFormDismissal = "decline" | "cancel";
 
 export function getExtensionUISelectOptionLabel(option: ExtensionUISelectItem): string {
 	return typeof option === "string" ? option : option.label;
@@ -420,6 +424,16 @@ export interface ExtensionUIContext {
 	 * cannot draw a form; callers then fall back to field-by-field `select`/`input`/`editor`.
 	 */
 	formDialog?(html: string, dialogOptions?: ExtensionUIDialogOptions): Promise<ExtensionFormDialogResult | undefined>;
+
+	/**
+	 * {@link formDialog} for a caller that tells refusing from not answering (an MCP elicitation): the
+	 * form also offers Decline, which resolves `"decline"`; closing it resolves `"cancel"`. Absent on
+	 * hosts that only see a form closed; callers then use {@link formDialog} and read `undefined` as `"cancel"`.
+	 */
+	declinableFormDialog?(
+		html: string,
+		dialogOptions?: ExtensionUIDialogOptions,
+	): Promise<ExtensionFormDialogResult | ExtensionFormDismissal>;
 
 	/**
 	 * Show a tool-approval prompt; anything but an explicit approval is `deny`, `session` only when
@@ -965,6 +979,12 @@ export interface ExtensionContext {
 	 * must stay in the ordinary tool result.
 	 */
 	addAdditionalContext?(context: string): void;
+	/**
+	 * The user reach of the tool call this context serves, present only while
+	 * a registered tool is executing. It can differ from {@link ui}/{@link hasUI}:
+	 * plain RPC mode gives extensions a UI but tools none.
+	 */
+	toolContext?: Pick<AgentToolContext, "ui" | "hasUI" | "toolCall">;
 	/**
 	 * Run the NATIVE built-in implementation of the tool this handler re-registered, with `params`,
 	 * and return its result. Lets a tool that re-registers a built-in (e.g. wrapping `write` to add
