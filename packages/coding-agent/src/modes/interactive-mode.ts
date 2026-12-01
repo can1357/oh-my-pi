@@ -29,6 +29,7 @@ import {
 	errorMessage,
 	formatDuration,
 	formatNumber,
+	getActiveProfile,
 	getProjectDir,
 	isEnoent,
 	logger,
@@ -46,6 +47,7 @@ import {
 	formatModelStringWithRouting,
 	type ResolvedModelRoleValue,
 	resolveExactModelIdentity,
+	resolveModelRoleValue,
 } from "../config/model-resolver";
 import { notifyTerminal } from "@oh-my-pi/pi-tui/driver/session";
 import { isSettingsInitialized, Settings, settings } from "../config/settings";
@@ -144,7 +146,12 @@ import { formatCoarseDuration } from "./view-model/chrome/format";
 import { type DictationTarget, MicCursor, type SttCallbacks, STTController, type SttState } from "../stt";
 import type { SpaceHoldHandler } from "../config/keybindings/space-hold";
 
-import { parseConfiguredThinkingLevel } from "../thinking/levels";
+import {
+	AUTO_THINKING,
+	newSessionThinkingLevel,
+	parseConfiguredThinkingLevel,
+	resolveConfiguredThinkingLevel,
+} from "../thinking/levels";
 
 import { isMCPToolName } from "../tools/builtin-names";
 import type { LspStartupServerInfo } from "../tools";
@@ -378,6 +385,7 @@ import {
 import { cfgTaskShowResolvedModelBadge, cfgWorktreeOnExit, cfgWorktreeOnStart } from "../task/settings";
 import { cfgMcpRenderMarkdownResults } from "../mcp/settings";
 import {
+	cfgDefaultThinkingLevel,
 	cfgExpandThinkingBlocks,
 	cfgHideThinkingBlock,
 	cfgProseOnlyThinking,
@@ -475,7 +483,8 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 
 import { composerBorderColor } from "./interactive/border-color";
 import { sharedStartupCache } from "./interactive/startup-cache";
-import { predictStatus } from "./interactive/status-prediction";
+import { statusLineHost } from "./status-line-host";
+import { statusModel } from "../ui/status/facts";
 import { bold } from "@oh-my-pi/pi-tui/theme/theme";
 
 /** Settings with live UI side effects; one coalesced listener applies them so a bulk reload rebuilds once. */
@@ -1867,23 +1876,68 @@ export class InteractiveMode implements InteractiveModeContext {
 		});
 	}
 
-	/** Keep the startup cache's status prediction current for the next launch's first frame. */
+	/**
+	 * Cache the status bar a fresh session here starts with, for the next launch's first frame. Written once per
+	 * launch from persisted config: prepaint runs only for launches without model flags, so `--model` overrides,
+	 * session-only switches and a focused agent's facts stay out of it.
+	 */
 	#predictStatusForNextLaunch(): void {
 		const cache = sharedStartupCache();
 		if (!cache) return;
-		const project = getProjectDir();
-		let freshContext = cache.read(project).status?.facts.context;
-		this.#effect(() => {
-			const facts = this.statusLine.facts();
-			const settings = this.statusLine.settings();
-			if (this.focusedAgentId !== undefined) return;
-			if (untrack(() => this.viewSession.messages.length) === 0) freshContext = facts.context;
-			if (!freshContext) return;
-			// A fresh session runs at the configured tier, not this one's selected tier.
-			const model = untrack(() => this.session.model);
-			const fastTier = model && this.session.configuredFastTier(model);
-			cache.writeStatus(project, predictStatus(facts, settings, { context: freshContext, fastTier }));
+		const roles = {
+			getModelRole: (role: string) =>
+				this.settings.getProjectModelRole(role) ?? this.settings.getGlobalModelRole(role),
+		};
+		const role = resolveModelRoleValue(roles.getModelRole("default"), this.session.modelRegistry.getAvailable(), {
+			settings: this.settings,
+			roleLookup: roles,
 		});
+		const model = role.model;
+		// Without a resolvable default the next launch picks a fallback: keep the previous prediction.
+		if (!model) return;
+		const project = getProjectDir();
+		// A fresh session's occupancy (system prompt and tools); a resumed one keeps the last fresh reading.
+		const tokens =
+			this.session.messages.length === 0
+				? this.session.getContextUsage()?.tokens
+				: cache.read(project).status?.facts.context.tokens;
+		if (tokens === undefined) return;
+		const contextWindow = model.contextWindow ?? 0;
+		const thinking = newSessionThinkingLevel(
+			model,
+			role.explicitThinkingLevel ? role.thinkingLevel : undefined,
+			parseConfiguredThinkingLevel(cfgDefaultThinkingLevel.get(this.settings)),
+		);
+		const thinkingLevel = resolveConfiguredThinkingLevel(model, thinking);
+		const fastTier = this.session.configuredFastTier(model);
+		const autoCompact = this.session.autoCompactionEnabled;
+		const compaction = autoCompact
+			? statusLineHost.computeCompactionBoundaries(this.session, contextWindow, model)
+			: null;
+		const profile = getActiveProfile();
+		cache.writeStatus(
+			project,
+			{
+				settings: statusLineHost.getSettings(),
+				facts: {
+					model: statusModel(model),
+					...(thinkingLevel ? { thinkingLevel } : {}),
+					...(thinking === AUTO_THINKING ? { autoThinking: true } : {}),
+					...(fastTier ? { fastTier } : {}),
+					...(compaction ? { compaction } : {}),
+					...(profile ? { profile } : {}),
+					usingSubscription: this.session.modelRegistry.isUsingSubscription(model),
+					autoCompact,
+					context: {
+						tokens,
+						window: contextWindow,
+						percent: contextWindow > 0 ? (tokens / contextWindow) * 100 : null,
+					},
+				},
+			},
+			// A project-scoped default must not become every other folder's first frame.
+			{ local: this.settings.getProjectModelRole("default") !== undefined },
+		);
 	}
 
 	/** Run `fn` as an effect owned by this mode (disposed at stop). */
