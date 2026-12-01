@@ -52,6 +52,8 @@
 - `task` results include `model` and `fallback` attributes ([#16017](https://github.com/can1357/oh-my-pi/issues/16017))
 - Added a terminal notification when a plan is ready for approval (controlled by `completion.notify`) ([#7724](https://github.com/can1357/oh-my-pi/issues/7724))
 - MCP servers can ask you questions mid-tool-call, during `mcp://` reads and in prompt commands, shown as a form you can submit, decline or cancel ([#20270](https://github.com/can1357/oh-my-pi/pull/20270) by [@ilayu-blip](https://github.com/ilayu-blip))
+- A focused subagent view now runs session reports and controls against the focused agent — `/tools`, `/dump`, `/context`, `/session info`, `/stats`, `/trace`, `/share`, `/dirs`, `/todo`, `/advisor`, `/memory view`, `/rename`, `/changelog` and the `/fast`, `/ultrafast`, `/slow`, `/skillful`, `/extended-context`, `/computer` toggles — instead of refusing them; host-only, workspace-relocation, main-mode and mutating forms (`/compact`, `/usage reset`, `/jobs kill`, `/session delete`) still require the main session
+- Sending one of those commands to a headless subagent (RPC `steer_subagent`, `agent://` chat) now runs it against that subagent's session and records the output in its transcript, instead of paying a model turn
 
 ### Changed
 
