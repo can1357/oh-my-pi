@@ -2205,4 +2205,29 @@ mod tests {
 		assert_eq!(spans("abc", FieldSep::Chars(Rc::from(&b""[..]))), ["a", "b", "c"]);
 		assert_eq!(spans(" a  b", FieldSep::Regex(Rc::new(AwkRegex::new(b" +").unwrap()))), ["", "a", "b"]);
 	}
+
+	/// Failure mode: on a string that is not UTF-8, in a UTF-8 locale, `index`
+	/// compared the needle a character at a time from every character of the
+	/// string, so a needle that matches most of its characters at each offset
+	/// cost the product of the two lengths, where `main` ran one `memmem`. The
+	/// string here is 20,000 `a`, a byte that is not part of a character, and
+	/// 10,000 `a` and `b`. One needle is 10,000 `a` and `b`, the other 10,000
+	/// `a`, such a byte and 10,000 `a`. Each takes about 1e8 character
+	/// comparisons in the loop, seconds in an unoptimized build, where one
+	/// pass takes milliseconds. The bound is far above the one pass and far
+	/// below the loop.
+	#[test]
+	fn index_on_a_long_string_that_is_not_utf8_takes_linear_time() {
+		const RUN: usize = 10_000;
+		let a = "a".repeat(RUN);
+		let a = a.as_bytes();
+		let s = [a, a, b"\x80", a, b"b"].concat();
+		let plain = [a, b"b"].concat();
+		let stray = [a, b"\xff", a].concat();
+		let start = std::time::Instant::now();
+		let found = (index(&s, &plain, true), index(&s, &stray, true));
+		let took = start.elapsed();
+		assert_eq!(found, (2 * RUN + 2, RUN + 1));
+		assert!(took < std::time::Duration::from_secs(1), "index took {took:?}");
+	}
 }
