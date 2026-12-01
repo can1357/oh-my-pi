@@ -73,7 +73,7 @@
 
 ### Fixed
 
-- With the Hindsight memory backend, a session that ends (closed pane, `/exit`, a signal) retains its turns since the last auto-retain, so sessions shorter than `hindsight.retainEveryNTurns` reach memory and longer ones keep their last turns
+- With the Hindsight memory backend, a session that ends (closed pane, `/exit`, a signal) retains its turns since the last auto-retain, so sessions shorter than `hindsight.retainEveryNTurns` reach memory and longer ones keep their last turns ([#21290](https://github.com/can1357/oh-my-pi/pull/21290) by [@enieuwy](https://github.com/enieuwy))
 - Directory listings from `read` show the size, socket/FIFO type and age of entries modified in the last second, which previously appeared bare
 - Resuming a session that went on in another file opens that newer copy even when its last turn landed in the same millisecond as the original's
 - In VS Code's integrated terminal, the terminal title no longer animates while omp works, so clicking another terminal's close button closes it on the first click ([#21270](https://github.com/can1357/oh-my-pi/pull/21270) by [@yusufgngor](https://github.com/yusufgngor))
