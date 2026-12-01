@@ -4,7 +4,6 @@ import chalk from "@oh-my-pi/pi-utils/chalk";
 import { orderedSettings } from "../config/all-settings";
 import { type AnySetting, lookup } from "../config/registry";
 import { Settings, settings } from "../config/settings";
-import { cfgBashPatterns, effectiveBashPatterns } from "../exec/settings";
 import { initXdg } from "./commands/init-xdg";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 
@@ -129,7 +128,7 @@ export async function runConfigCommand(cmd: ConfigCommandArgs): Promise<void> {
 }
 
 async function handleList(json: boolean | undefined): Promise<void> {
-	const entries = orderedSettings().map((setting): [AnySetting, unknown] => [setting, setting.get(settings)]);
+	const entries = orderedSettings().map((setting): [AnySetting, unknown] => [setting, setting.readback(settings)]);
 	if (json) return printEntries(entries, json);
 
 	console.log(chalk.bold("Settings:\n"));
@@ -166,8 +165,7 @@ function requireSetting(key: string | undefined, usage: string): AnySetting {
 /** `get <key>` is an explicit single-value request, so credentials are not redacted. */
 function handleGet(key: string | undefined, json: boolean | undefined): void {
 	const setting = requireSetting(key, "get <key>");
-	// bash.patterns reports the rules the bash tool enforces, not only the session list (oh-my-pi#19196).
-	const value = setting === cfgBashPatterns ? effectiveBashPatterns(settings) : setting.get(settings);
+	const value = setting.readback(settings);
 	if (json) {
 		console.log(
 			JSON.stringify(

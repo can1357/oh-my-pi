@@ -193,6 +193,7 @@ export const cfgBashPatterns = register({
 	default: EMPTY_BASH_PATTERNS,
 	pathScoped: { valuesKey: "patterns", itemType: "object" },
 	merge: "prepend",
+	readback: withOperatorRules,
 	ui: {
 		tab: "shell",
 		group: "Bash",
@@ -203,13 +204,13 @@ export const cfgBashPatterns = register({
 });
 
 /**
- * The `bash.patterns` list `omp config get` reports: the session list, then each operator `deny` or
- * `prompt` rule it lacks. The bash tool enforces those operator rules whatever a project list says, and
- * a project `[]` drops them from the session list. Order is not changed, so a project `allow` can still
- * print before the operator rule that wins.
+ * The `bash.patterns` list readbacks show (`omp config get|list`, `cfg://`): the session list, then each
+ * operator `deny` or `prompt` rule it lacks. The bash tool enforces those operator rules whatever a project
+ * list says, and a project `[]` drops them from the session list. Order is not changed, so a project `allow`
+ * can still print before the operator rule that wins.
  */
-export function effectiveBashPatterns(settings: Settings): BashApprovalPatternRule[] {
-	const effective = [...cfgBashPatterns.get(settings)];
+function withOperatorRules(session: BashApprovalPatternRule[], settings: Settings): BashApprovalPatternRule[] {
+	const effective = [...session];
 	const listed = new Set(effective.map(rule => JSON.stringify(rule)));
 	for (const rule of cfgBashPatterns.get(settings.grantAuthority())) {
 		if (rule.approval === "allow") continue;
