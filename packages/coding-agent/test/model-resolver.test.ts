@@ -712,6 +712,34 @@ describe("resolveModelOverrideWithAuthFallback", () => {
 		);
 		expect(result.model).toBe(parent);
 	});
+
+	test("tries later named entries and reports unauthenticated models when parent fallback is disabled", async () => {
+		const held = { allowParentFallback: false };
+		const selected = await resolveModelOverrideWithAuthFallback(
+			[TASK, "deepseek/shared-id:high"],
+			PARENT,
+			registry({ deepseek: KEY }, [task, shared, parent]),
+			undefined,
+			undefined,
+			held,
+		);
+		expect(selected.model?.id).toBe("shared-id");
+		expect(selected.thinkingLevel?.toString()).toBe("high");
+		expect(selected.authFallbackUsed).toBe(false);
+		expect(selected.unauthenticatedModels).toBeUndefined();
+
+		const failed = await resolveModelOverrideWithAuthFallback(
+			[TASK, "anthropic/claude-opus-4"],
+			PARENT,
+			registry({ deepseek: KEY }, [task, mk("anthropic", "claude-opus-4"), parent]),
+			undefined,
+			undefined,
+			held,
+		);
+		expect(failed.model).toBeUndefined();
+		expect(failed.authFallbackUsed).toBe(false);
+		expect(failed.unauthenticatedModels).toEqual([TASK, "anthropic/claude-opus-4"]);
+	});
 });
 
 describe("resolveExactModelIdentity", () => {

@@ -52,6 +52,8 @@
 - `task` results include `model` and `fallback` attributes ([#16017](https://github.com/can1357/oh-my-pi/issues/16017))
 - Added a terminal notification when a plan is ready for approval (controlled by `completion.notify`) ([#7724](https://github.com/can1357/oh-my-pi/issues/7724))
 - MCP servers can ask you questions mid-tool-call, during `mcp://` reads and in prompt commands, shown as a form you can submit, decline or cancel ([#20270](https://github.com/can1357/oh-my-pi/pull/20270) by [@ilayu-blip](https://github.com/ilayu-blip))
+- Added `task.namedModelFallback`: set to `false`, a subagent whose model its agent definition, `task.agentModelOverrides` or an SDK `modelOverride` names runs only on the models listed there, in order, and its spawn fails when none of them can serve, instead of moving to the parent's model, a `retry.fallbackChains` entry, a context promotion model or a prewalk model; role aliases such as `@task` keep their role's chain ([#20573](https://github.com/can1357/oh-my-pi/pull/20573) by [@sjawhar](https://github.com/sjawhar))
+- Added `retry.fallbackNotice`: set to `true`, a session that a retry fallback moved to another model, or back to its primary, gets one hidden notice naming the model that now serves it and why ([#20573](https://github.com/can1357/oh-my-pi/pull/20573) by [@sjawhar](https://github.com/sjawhar))
 
 ### Changed
 

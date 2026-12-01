@@ -64,6 +64,7 @@ import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { parseModelPattern, formatModelStringWithRouting } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import {
+	installRetryFallbackRole,
 	type ServingModel,
 	validateRetryFallbackChains,
 } from "@oh-my-pi/pi-coding-agent/session/retry-fallback-chains";
@@ -685,6 +686,221 @@ describe("AgentSession retry fallback", () => {
 		await turn(session, "Work after the primary logs back in");
 		expect(requested).toEqual([GPT4O, SONNET]);
 		expect(session.model?.provider).toBe("anthropic");
+	});
+
+	const NOTICE = { "retry.fallbackNotice": true };
+	type NoticeRun = FallbackRun & { requestContexts: string[] };
+
+	/** A fallback run whose `requestContexts` holds the messages each request sent, serialized as sent. */
+	function recordRequests(setup: FallbackSetup & { respond: Responder }): NoticeRun {
+		const requestContexts: string[] = [];
+		const run = h.fallback({
+			...setup,
+			respond: (model, call) => {
+				requestContexts.push(JSON.stringify(call.context.messages));
+				return setup.respond(model, call);
+			},
+			// The default conversion drops hidden custom messages, so a notice would never reach the request.
+			agent: { convertToLlm, ...setup.agent },
+		});
+		return { ...run, requestContexts };
+	}
+
+	/** The `Fallback:` notices a serialized request context carries. */
+	const fallbackNotices = (context: string): string[] => context.match(/Fallback: [^"\\]*/g) ?? [];
+	const primaryRefuses: Responder = model =>
+		model.provider === "anthropic" ? { throw: OVERLOADED_503 } : { content: [`ok:${sel(model)}`] };
+
+	it("tells the session which model serves it once a fallback turn is served (retry.fallbackNotice)", async () => {
+		const { session, requestContexts } = recordRequests({
+			chains: [MINI],
+			settings: NOTICE,
+			respond: primaryRefuses,
+		});
+
+		await turn(session, "First turn: the primary refuses");
+		// The refused attempt and the retry on the fallback ran before any turn was served on it.
+		expect(requestContexts.map(context => fallbackNotices(context).length)).toEqual([0, 0]);
+
+		await turn(session, "Second turn: which model are you?");
+		expect(requestContexts).toHaveLength(3);
+		expect(fallbackNotices(requestContexts[2])).toEqual([`Fallback: ${SONNET} → ${MINI}`]);
+		expect(requestContexts[2]).toContain(OVERLOADED_503);
+	});
+
+	it("adds no notice for a refused attempt that moves on before a turn is served on it", async () => {
+		const { session, requestContexts } = recordRequests({
+			chains: [MINI, GPT4O],
+			settings: NOTICE,
+			respond: model => {
+				if (model.provider === "anthropic") return { throw: OVERLOADED_503 };
+				if (sel(model) === MINI) return { throw: "service unavailable: 503 overloaded" };
+				return { content: [`ok:${sel(model)}`] };
+			},
+		});
+
+		await turn(session, "First turn: two models refuse");
+		await turn(session, "Second turn: which model are you?");
+
+		// Primary, refusing model and serving model each took one request, then the second turn.
+		expect(requestContexts).toHaveLength(4);
+		expect(requestContexts.slice(0, 3).map(context => fallbackNotices(context).length)).toEqual([0, 0, 0]);
+		expect(fallbackNotices(requestContexts[3])).toEqual([`Fallback: ${SONNET} → ${GPT4O}`]);
+		expect(requestContexts[3]).not.toContain(MINI);
+	});
+
+	it("sends one notice on the return to the primary (retry.fallbackNotice)", async () => {
+		let primaryCredential = false;
+		const getApiKey = h.registry.getApiKey.bind(h.registry);
+		vi.spyOn(h.registry, "getApiKey").mockImplementation((model, ...rest) =>
+			model.provider === "anthropic" && !primaryCredential ? Promise.resolve(undefined) : getApiKey(model, ...rest),
+		);
+		const { session, requestContexts } = recordRequests({
+			chains: { "anthropic/*": [GPT4O] },
+			settings: NOTICE,
+			respond: model => ({ content: [`ok:${sel(model)}`] }),
+		});
+
+		await turn(session, "Work while the primary is logged out");
+		primaryCredential = true;
+		await turn(session, "Work after the primary logs back in");
+		await turn(session, "Third turn: which model are you?");
+
+		expect(requestContexts).toHaveLength(3);
+		expect(fallbackNotices(requestContexts[1])).toEqual([`Fallback: ${SONNET} → ${GPT4O}`]);
+		expect(fallbackNotices(requestContexts[2])).toEqual([
+			`Fallback: ${SONNET} → ${GPT4O}`,
+			`Fallback: ${GPT4O} → ${SONNET}`,
+		]);
+		expect(requestContexts[2]).toContain("The primary model is available again.");
+	});
+
+	it("names no serving model in the context by default", async () => {
+		const { session, requestContexts } = recordRequests({ chains: [MINI], respond: primaryRefuses });
+
+		await turn(session, "First turn: the primary refuses");
+		await turn(session, "Second turn: which model are you?");
+
+		expect(requestContexts).toHaveLength(3);
+		expect(requestContexts.map(context => fallbackNotices(context).length)).toEqual([0, 0, 0]);
+	});
+
+	it("reaches the next model request of the same run, without waking an idle session (retry.fallbackNotice)", async () => {
+		const toolSchema = type({ value: type("string") });
+		// The tool call keeps the run going: the turn after its result is the next model request of the same run.
+		const tool: AgentTool<typeof toolSchema, { value: string }> = {
+			name: "probe",
+			label: "Probe",
+			description: "Return its argument",
+			parameters: toolSchema,
+			async execute(_toolCallId, params) {
+				return { content: [{ type: "text", text: params.value }], details: params };
+			},
+		};
+		let toolCalled = false;
+		const { session, requestContexts } = recordRequests({
+			chains: [MINI],
+			settings: NOTICE,
+			agent: { state: { tools: [tool] } },
+			respond: model => {
+				if (model.provider === "anthropic") return { throw: OVERLOADED_503 };
+				if (toolCalled) return { content: ["done"] };
+				toolCalled = true;
+				return { content: [{ type: "toolCall", id: "tool-1", name: "probe", arguments: { value: "x" } }] };
+			},
+		});
+
+		await turn(session, "One run: the primary refuses, then work continues");
+
+		// Primary refusal, the fallback's tool-call turn, then the turn after the tool result, all in this run.
+		expect(requestContexts).toHaveLength(3);
+		expect(fallbackNotices(requestContexts[1])).toEqual([]);
+		expect(fallbackNotices(requestContexts[2])).toEqual([`Fallback: ${SONNET} → ${MINI}`]);
+		expect(requestContexts[2]).toContain(OVERLOADED_503);
+	});
+
+	it.each(["followUp", "steer"] as const)(
+		"gives an idle session the notice with its next queued %s (retry.fallbackNotice)",
+		async kind => {
+			const { session, requestContexts } = recordRequests({
+				chains: [MINI],
+				settings: NOTICE,
+				respond: primaryRefuses,
+			});
+
+			await turn(session, "First turn: the primary refuses");
+			// A queued message starts the next request without `prompt()`.
+			if (kind === "followUp") await session.followUp("Queued: which model are you?");
+			else await session.steer("Queued: which model are you?");
+			await session.waitForIdle();
+
+			expect(requestContexts).toHaveLength(3);
+			expect(fallbackNotices(requestContexts[2])).toEqual([`Fallback: ${SONNET} → ${MINI}`]);
+		},
+	);
+
+	it("gives the notice to the turn an aside delivered at the end of a run buys (retry.fallbackNotice)", async () => {
+		let asideSent = false;
+		const { session, requestContexts }: NoticeRun = recordRequests({
+			chains: [MINI],
+			settings: NOTICE,
+			respond: model => {
+				if (model.provider === "anthropic") return { throw: OVERLOADED_503 };
+				// Queued while the served fallback turn streams, so the end of that turn delivers it.
+				if (!asideSent) {
+					asideSent = true;
+					void session.sendCustomMessage(
+						{ customType: "test-aside", content: "An aside for the end of the run", display: false },
+						{ deliverAs: "aside" },
+					);
+				}
+				return { content: [`ok:${sel(model)}`] };
+			},
+		});
+
+		await turn(session, "First turn: the primary refuses, the fallback serves");
+
+		// The aside buys one more request in the same run, and the notice rides it.
+		expect(requestContexts).toHaveLength(3);
+		expect(requestContexts[2]).toContain("An aside for the end of the run");
+		expect(fallbackNotices(requestContexts[2])).toEqual([`Fallback: ${SONNET} → ${MINI}`]);
+	});
+
+	it("adds no notice for a fallback move no turn was served on once the model is switched by hand (retry.fallbackNotice)", async () => {
+		const { session, requestContexts } = recordRequests({
+			chains: [MINI],
+			settings: { ...NOTICE, "retry.maxRetries": 1 },
+			respond: model =>
+				model.provider === "google" ? { content: [`ok:${sel(model)}`] } : { throw: OVERLOADED_503 },
+		});
+
+		// The primary and its fallback both refuse, so no turn is served on the fallback.
+		await turn(session, "First turn: every model of the chain refuses");
+		await session.setModel(bundled(FLASH));
+		await turn(session, "Second turn on the model picked by hand");
+		await turn(session, "Third turn: which model are you?");
+
+		expect(requestContexts.slice(-2).flatMap(fallbackNotices)).toEqual([]);
+	});
+
+	it("adds no notice in a new session for a fallback move made in the previous one (retry.fallbackNotice)", async () => {
+		let refuse = true;
+		const { session, requestContexts } = recordRequests({
+			chains: [MINI],
+			settings: { ...NOTICE, "retry.maxRetries": 1 },
+			respond: model => (refuse ? { throw: OVERLOADED_503 } : { content: [`ok:${sel(model)}`] }),
+		});
+
+		// The move to the fallback is made, but no turn is served on it before the transcript changes.
+		await turn(session, "First turn: every model of the chain refuses");
+		await session.newSession();
+		refuse = false;
+		await turn(session, "First turn of the new session");
+		await turn(session, "Second turn: which model are you?");
+
+		// The new session runs on the model the old one moved to; its context never named the one it left.
+		expect(sel(session.model!)).toBe(MINI);
+		expect(requestContexts.slice(-2).flatMap(fallbackNotices)).toEqual([]);
 	});
 
 	it("re-syncs the edit-mode system prompt after a retry-fallback model swap (#11983)", async () => {
@@ -2847,6 +3063,31 @@ describe("AgentSession retry fallback", () => {
 		// Switching sessions in place must not describe the new session's model as fallback-routed.
 		vi.spyOn(session.sessionManager, "getSessionId").mockReturnValue("some-other-session");
 		expect(session.servingModel).toEqual(servedBy(base, false));
+	});
+
+	it.each([
+		{ listed: false, case: "does not degrade a held Fireworks Fast model to a Standard id its list does not name" },
+		{ listed: true, case: "moves a held Fireworks Fast model to the Standard id its list names" },
+	])("$case", async ({ listed }) => {
+		const fast = "fireworks/kimi-k3-fast";
+		const base = "fireworks/kimi-k3";
+		const settings = retrySettings({ "retry.maxRetries": 1 });
+		// The subagent's own chain holds the later entries of its list.
+		installRetryFallbackRole(settings, "subagent:held", { primary: fast, chain: listed ? [base] : [] });
+		// Fast refuses every request; the Standard tier answers.
+		const { agent, requested } = scriptedAgent(bundled(fast), { [fast]: { throw: OVERLOADED_503 } });
+		const session = h.session({ agent, settings, exclusiveRetryFallbackRole: "subagent:held" });
+
+		await turn(session, "Fast refuses; the subagent runs only on its list");
+
+		if (listed) {
+			expect(requested).toEqual([fast, base]);
+			expect(sel(session.model!)).toBe(base);
+		} else {
+			expect(requested.length).toBeGreaterThan(0);
+			expect(requested).not.toContain(base);
+			expect(sel(session.model!)).toBe(fast);
+		}
 	});
 
 	it("re-checks context before a cooldown-expiry revert onto a smaller-window model in the auto-continue path", async () => {

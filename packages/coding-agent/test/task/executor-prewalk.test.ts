@@ -309,6 +309,8 @@ describe("runSubprocess task.agentPrewalkAuto", () => {
 		/** Start on OpenRouter and use its native judge instead of TypeSafe. */
 		openRouter?: boolean;
 		smol?: string;
+		/** `task.namedModelFallback`; `false` holds the agent's named model to its own list. */
+		namedModelFallback?: boolean;
 	}
 
 	function autoSpawn(options: FixtureOptions) {
@@ -331,6 +333,7 @@ describe("runSubprocess task.agentPrewalkAuto", () => {
 			...(options.auto ? { "task.agentPrewalkAuto": options.auto } : {}),
 			...(options.unconditional ? { "task.agentPrewalk": options.unconditional } : {}),
 			...(options.noJudge ? { "models.noJudge": true } : {}),
+			...(options.namedModelFallback === false ? { "task.namedModelFallback": false } : {}),
 		});
 		const fake = yieldingSession(["read", "todo", "yield"]);
 		// `description` suppresses the tiny-model label pass, which would issue a request this stub refuses.
@@ -389,6 +392,12 @@ describe("runSubprocess task.agentPrewalkAuto", () => {
 		[
 			"never judges a restricted-tool spawn",
 			{ auto: { task: "on" }, autoTarget: T, restrictToolNames: true },
+			0,
+			false,
+		],
+		[
+			"never judges or prewalks a named model held to its own list",
+			{ auto: { task: "on" }, autoTarget: T, namedModelFallback: false },
 			0,
 			false,
 		],
