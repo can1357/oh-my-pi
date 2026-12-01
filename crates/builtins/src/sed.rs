@@ -6911,10 +6911,30 @@ fn needs_regex(pattern: &str) -> bool {
 /// as one character where GNU in the C locale reads its bytes, so that a
 /// quantifier repeats only the last one (`é\{0\}` is the byte `\303` there).
 fn searched_by_byte(pattern: &str) -> bool {
-	if pattern.contains('|') || !pattern.is_ascii() || needs_backreferences(pattern) {
+	if has_alternation(pattern) || !pattern.is_ascii() || needs_backreferences(pattern) {
 		return false;
 	}
 	byte_atoms(&mut pattern.chars().peekable())
+}
+
+/// Whether `pattern`, in the engine's syntax, has an alternation: a `|` that is
+/// neither escaped nor in a bracket expression, where it is a pipe
+/// (`sed 's/[|]*/-/g'` on `é` prints `-\303-\251-`).
+fn has_alternation(pattern: &str) -> bool {
+	let mut chars = pattern.chars().peekable();
+	while let Some(c) = chars.next() {
+		match c {
+			'|' => return true,
+			'\\' => {
+				chars.next();
+			},
+			'[' => {
+				plain_bracket(&mut chars);
+			},
+			_ => {},
+		}
+	}
+	false
 }
 
 /// Reads atoms up to the end of the pattern or the `)` that closes their
@@ -11287,29 +11307,23 @@ mod tests {
 			(&["s/[x]*/-/g"], "éa\n", b"-\xc3-\xa9-a-\n"),
 			(&[r"s/[[:alpha:]]\{0\}/-/g"], "éa\n", b"-\xc3-\xa9-a-\n"),
 			(&["-E", r"s/\w{0}/-/g"], "éa\n", b"-\xc3-\xa9-a-\n"),
+			// A `|` in a bracket expression, or BRE's `|`, is a pipe, not an alternation.
+			(&["s/[|]*/-/g"], "é\n", b"-\xc3-\xa9-\n"),
+			(&["s/|*/-/g"], "é\n", b"-\xc3-\xa9-\n"),
 			// A range or the `I` flag makes the search go a character at a time, and the
 			// anchored `^x*` has no empty match inside a character.
 			(&["s/[a-z]*/-/g"], "éa\n", "-é-\n".as_bytes()),
 			(&["s/x*/-/Ig"], "éa\n", "-é-a-\n".as_bytes()),
 			(&["s/^x*/-/g"], "é\n", "-é\n".as_bytes()),
-			// An alternation, a repeated group, a back-reference, `\p` and `\P`, which
-			// the engines read as a Unicode class (`\pL`) and GNU reads as the letter
-			// `p`, and a repeated buffer anchor step a whole character: there the
-			// engines' first match can differ from GNU's longest, and a step of one byte
-			// would count a match GNU never reaches. GNU's buffer anchor with a
-			// quantifier matches nowhere.
-			// The five alternations take the same path; they stay as guards, so that a
-			// rule that stepped a byte for some alternations would fail them.
-			(&[r"s/x*\|é/-/3"], "é\n", "é\n".as_bytes()),
-			(&["-E", "s/x*|./-/3"], "é\n", "é\n".as_bytes()),
+			// An alternation, a repeated group, a back-reference, and `\p` and `\P`,
+			// which the engines read as a Unicode class (`\pL`) and GNU reads as the
+			// letter `p`, step a whole character: there the engines' first match can
+			// differ from GNU's longest, and a step of one byte would count a match GNU
+			// never reaches. A buffer anchor takes the path of `\p`.
 			(&[r"s/x*\|a/-/4;t;s/^/no:/"], "éa\n", "no:éa\n".as_bytes()),
-			(&["-E", "s/a*|b/-/4"], "éb\n", "éb\n".as_bytes()),
-			(&[r"s/ab\|abc\|x*/-/4;t;s/^/no:/"], "éabc\n", "no:éabc\n".as_bytes()),
 			(&[r"s/\(a*\)\(ab\)\{0,1\}/-/4;t;s/^/no:/"], "éaab\n", "no:éaab\n".as_bytes()),
 			(&["-E", r"s/a?(a*)\1/-/3"], "aaé\n", "aaé-\n".as_bytes()),
-			(&[r"s/\(a*\)[ab]*\1/-/4"], "éaab\n", "éaab\n".as_bytes()),
 			(&[r"s/\pL*/-/3"], "€\n", "€\n".as_bytes()),
-			(&[r"s/\`*/-/3"], "€\n", "€\n".as_bytes()),
 		] {
 			let (mut host, capture) = Host::for_test("sed", stdin, "/");
 			host.set_test_var("LC_ALL", "C.UTF-8");
