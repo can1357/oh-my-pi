@@ -159,7 +159,7 @@
 - Fixed startup failures when several omp processes start up on the same database ([#17968](https://github.com/can1357/oh-my-pi/pull/17968) by [@sjawhar](https://github.com/sjawhar))
 - The TUI no longer freezes on unresponsive filesystems or while streaming large edits under TTSR
 - Tall SVG figures fit on short SIXEL/iTerm2 terminals ([#20977](https://github.com/can1357/oh-my-pi/issues/20977))
-- Python eval `await tool.<name>(…)` results read as attributes as well as keys (`r.text`, `r.details`), so the common `result.text` no longer fails with `AttributeError: 'dict' object has no attribute 'text'`; a missing field names the ones the result has
+- Python eval `await tool.<name>(…)` results read as attributes as well as keys (`r.text`, `r.details`), so the common `result.text` no longer fails with `AttributeError: 'dict' object has no attribute 'text'`; a missing field names the ones the result has ([#21210](https://github.com/can1357/oh-my-pi/pull/21210) by [@aktanazat](https://github.com/aktanazat))
 - The localhost-run image backend publishes the tunnel's own URL (e.g. `https://<id>.app.lhr.life`) instead of `https://admin.localhost.run` ([#21147](https://github.com/can1357/oh-my-pi/issues/21147))
 - Key hints such as the interrupt key next to "Working…" honor the theme's `symbols.overrides` for `key.*` glyphs, and a key a theme blanks draws nothing ([#20926](https://github.com/can1357/oh-my-pi/issues/20926), [#21128](https://github.com/can1357/oh-my-pi/pull/21128) by [@JamieJ5926](https://github.com/JamieJ5926))
 - A positive `tools.maxTimeout` now caps bash and eval calls that pass `timeout: 0`, and the watcher hint gives watchers a deadline ([#21164](https://github.com/can1357/oh-my-pi/issues/21164))
