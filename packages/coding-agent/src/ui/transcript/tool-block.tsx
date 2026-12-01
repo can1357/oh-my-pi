@@ -127,26 +127,18 @@ const SHELL_PREVIEW_LINES = 10;
 /** Longest shell timeout the transcript shows, in seconds. */
 const MAX_TIMEOUT_SECONDS = 3600;
 
-/** A result's text output (text blocks, image placeholders) without trailing blank lines. */
-function resultOutput(result: ToolCallResult): string {
+/** Keep the raw text through control detection; append image placeholders only for the output pane. */
+function resultOutput(result: ToolCallResult, includeImages: boolean): string {
 	const parts: string[] = [];
 	for (const block of result.content) {
 		if (block.type === "text" && block.text !== undefined) parts.push(block.text);
 	}
-	for (const block of result.content) if (block.type === "image") parts.push(imagePlaceholder(block));
-	return parts.join("\n").trimEnd();
-}
-
-/** A result's text blocks only, verbatim (what a shell run printed, its closing newline included). */
-function resultTextOnly(result: ToolCallResult): string {
-	const parts: string[] = [];
-	for (const block of result.content) {
-		if (block.type === "text" && block.text !== undefined) parts.push(block.text);
+	if (includeImages) {
+		for (const block of result.content) if (block.type === "image") parts.push(imagePlaceholder(block));
 	}
 	return parts.join("\n");
 }
 
-/** The shell trace a bash frame or result carries (`details.trace`), when valid. */
 /**
  * The trace a bash call presents after `result` arrived: the result's own, else the one `held` from
  * an earlier frame (a stopped run's last result carries none, and keeps showing what ran).
@@ -299,8 +291,8 @@ export class ToolCall {
 	/** A progress frame (`partial`) or the final result, settled at `at` (wall-clock ms: a replayed result's time; default now). */
 	updateResult(result: ToolCallResult, partial: boolean, at?: number): void {
 		const old = this.#shellTrace;
-		const trace = this.#shell && resultTrace(result, old);
-		this.#shellTrace = trace || undefined;
+		const trace = this.name === "bash" ? resultTrace(result, old) : undefined;
+		this.#shellTrace = trace;
 		if (this.#shell) this.#shellRanIn = resultRanIn(result, this.#shellRanIn);
 		this.#result.set(result);
 		if (trace && trace !== old) this.#shell?.adopt(old, trace);
@@ -358,7 +350,7 @@ export class ToolCall {
 		const result = this.#result();
 		const args = this.#args();
 		const trace = result ? this.#shellTrace : undefined;
-		const options = { preferences: shell.preferences(), ...(result ? { output: resultTextOnly(result) } : {}) };
+		const options = { preferences: shell.preferences(), ...(result ? { output: resultOutput(result, false) } : {}) };
 		if (trace) return presentShellTrace(trace, options);
 		const command = isRecord(args) ? args.command : undefined;
 		return typeof command === "string" && command !== ""
@@ -410,7 +402,7 @@ export class ToolCall {
 
 	/**
 	 * What the transcript threads to the presenter: the tool's label, the
-	 * shell viewport (bash: output, expand state, preview rows, timeout,
+	 * shell viewport (bash: output, preview rows, timeout,
 	 * tool command lookup; eval: output once a result exists), whether a task
 	 * has its result, a wait card's open console, a streaming edit preview,
 	 * plus whatever the host set.
@@ -419,10 +411,9 @@ export class ToolCall {
 		const context: Record<string, unknown> = { label: this.label };
 		const result = this.#result();
 		const args = this.#args();
-		const output = (): string => (result ? resultOutput(result) : "");
 		if (this.name === "bash") {
-			if (result) context.output = output();
-			context.expanded = this.#expanded();
+			if (result) context.output = resultOutput(result, true);
+			if (this.#shellTrace) context.shellTrace = this.#shellTrace;
 			context.previewLines = SHELL_PREVIEW_LINES;
 			const timeout =
 				args !== null && typeof args === "object" ? (args as { timeout?: unknown }).timeout : undefined;
@@ -439,8 +430,7 @@ export class ToolCall {
 				context.shellEvent = this.#shellEvent;
 			}
 		} else if (this.name === "eval" && result) {
-			context.output = output();
-			context.expanded = this.#expanded();
+			context.output = resultOutput(result, true).trimEnd();
 			context.previewLines = SHELL_PREVIEW_LINES;
 		} else if (this.name === "task") {
 			context.hasResult = result !== undefined;
@@ -990,7 +980,7 @@ function conciseLine(call: ToolCall): HubRecentLine {
 		args: call.facts.args(),
 		timestamp: call.calledAt,
 		status,
-		...(status === "error" && result ? { error: resultTextOnly(result) } : {}),
+		...(status === "error" && result ? { error: resultOutput(result, false) } : {}),
 	});
 }
 

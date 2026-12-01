@@ -727,13 +727,11 @@ fn resolve_max_count(cli: &GrepArgs) -> Result<Option<u64>, String> {
 	}
 }
 
-fn option_takes_next_value(arg: &str) -> bool {
-	matches!(arg, "-e" | "-f" | "-m" | "-A" | "-B" | "-C" | "-D" | "-d"
-		| "--regexp" | "--file" | "--max-count" | "--after-context" | "--before-context"
-		| "--context" | "--label" | "--group-separator" | "--binary-files" | "--devices"
-		| "--directories" | "--include" | "--exclude" | "--exclude-from" | "--exclude-dir"
-		| "--include-dir")
-}
+/// Options whose value can be the next word, from grep's clap definition.
+pub(crate) static VALUE_FLAGS: std::sync::LazyLock<std::collections::HashSet<String>> =
+	std::sync::LazyLock::new(|| crate::separate_value_flags(&GrepArgs::command()));
+
+fn option_takes_next_value(arg: &str) -> bool { VALUE_FLAGS.contains(arg) }
 
 fn normalize_context_args(argv: Vec<OsString>) -> Vec<OsString> {
 	let mut normalized = Vec::with_capacity(argv.len());

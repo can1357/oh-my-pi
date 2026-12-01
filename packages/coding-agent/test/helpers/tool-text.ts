@@ -2,9 +2,16 @@
  * Plain text of a tool call's transcript card: one {@link ToolCall} driven to
  * a final (or partial) result and painted once through {@link ToolBlock}.
  */
+import { RunTrace, Shell } from "@oh-my-pi/pi-natives";
+import { createRoot, isUiNode, type UiNode } from "@oh-my-pi/pi-tui";
+import { cellRow } from "@oh-my-pi/pi-tui/testing/cells";
+import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
+import { isShellTrace } from "@oh-my-pi/pi-wire";
 import "../../src/ui/styles/tools";
 import "../../src/ui/tools";
 import { printRows } from "../../src/ui/print-rows";
+import { shellOutputFormat } from "../../src/ui/tools/bash-output/format";
+import { styledBashOutput } from "../../src/ui/tools/bash-output/style";
 import { ToolBlock, ToolCall, type ToolCallResult } from "../../src/ui/transcript/tool-block";
 
 export interface ToolTextInput {
@@ -34,6 +41,19 @@ export function toolCall(input: ToolTextInput): ToolCall {
 	return call;
 }
 
+/** `check` on `call`'s transcript card, mounted for the duration of the check. */
+export function withToolBlock<T>(call: ToolCall, check: (tree: UiNode) => T): T {
+	return createRoot(dispose => {
+		try {
+			const tree = ToolBlock({ call });
+			if (!isUiNode(tree)) throw new Error("expected a transcript tool node");
+			return check(tree);
+		} finally {
+			dispose();
+		}
+	});
+}
+
 /** The card's rows for `call` at `width`, ANSI stripped. */
 export function toolCallText(call: ToolCall, width = 120): string {
 	return Bun.stripANSI(printRows(() => ToolBlock({ call }), width).join("\n"));
@@ -42,4 +62,40 @@ export function toolCallText(call: ToolCall, width = 120): string {
 /** The card's rows for `input`, ANSI stripped. */
 export function toolText(input: ToolTextInput): string {
 	return toolCallText(toolCall(input), input.width);
+}
+
+/** `command` run by the embedded shell in `cwd`: what it printed, its validated trace and its exit code. */
+export async function runTraced(command: string, cwd: string) {
+	const trace = new RunTrace(command);
+	let text = "";
+	const result = await new Shell().run({ command, cwd, trace }, (_err, chunk) => {
+		text += chunk;
+	});
+	const snapshot: unknown = JSON.parse(trace.snapshot());
+	if (!isShellTrace(snapshot)) throw new Error("invalid native trace");
+	return { text, snapshot, exitCode: result.exitCode };
+}
+
+/** `text` as the renderer draws the shell's format class `fmt`. */
+export function styledAs(fmt: string, text: string, previewLines?: number) {
+	const format = shellOutputFormat(fmt);
+	if (!format) throw new Error(`No renderer for ${fmt}`);
+	return styledBashOutput(text, format, previewLines);
+}
+
+const darkTheme = loadThemeSync("dark");
+
+/** The colors of `text`'s cells in the first painted row whose plain text includes `row` (dark theme). */
+export function textColors(rows: readonly string[], text: string, row = text): string[] {
+	const line = rows.find(painted => Bun.stripANSI(painted).includes(row));
+	if (line === undefined) throw new Error(`missing row: ${row}`);
+	const start = Bun.stripANSI(line).indexOf(text);
+	return cellRow(line)
+		.slice(start, start + text.length)
+		.map(cell => cell.fg);
+}
+
+/** The color the dark theme gives `token`. */
+export function tokenColor(token: string): string {
+	return cellRow(darkTheme.fg(token, "x"))[0]!.fg;
 }

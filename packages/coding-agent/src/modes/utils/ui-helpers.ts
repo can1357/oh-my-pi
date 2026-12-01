@@ -71,7 +71,7 @@ import {
 	materializeImageReferenceLinks,
 	materializeImageReferenceLinksSync,
 } from "../view-model/prompt/image-references";
-import { ExecRun } from "../../ui/transcript/exec-run";
+import { ExecRun, execCompletion } from "../../ui/transcript/exec-run";
 import { continuesConversation } from "./conversation-position";
 import { displaceableBy } from "./displaceable";
 import { UpdateNotice } from "../interactive/update-notice";
@@ -356,18 +356,22 @@ export class UiHelpers {
 					source: message.role === "bashExecution" ? message.command : message.code,
 					excluded: message.excludeFromContext === true,
 				});
-				if (message.output) run.appendOutput(message.output);
-				run.setComplete(message.exitCode, message.cancelled, {
-					truncation: message.meta?.truncation,
-					artifactError: message.meta?.artifactError,
-					...(message.role === "bashExecution"
-						? {
-								minimized: message.meta?.minimized,
-								images: message.images,
-								showImages: cfgTerminalShowImages.get(settings),
-							}
-						: {}),
-				});
+				run.setComplete(
+					message.exitCode,
+					message.cancelled,
+					execCompletion(
+						message.output,
+						message.meta,
+						message.role === "bashExecution"
+							? {
+									minimized: message.meta?.minimized,
+									images: message.images,
+									showImages: cfgTerminalShowImages.get(settings),
+									trace: message.trace,
+								}
+							: undefined,
+					),
+				);
 				ctx.presentExecRun(run, { recorded: message });
 				const block = ctx.shell.transcript.blocks().at(-1);
 				if (block) ctx.transcriptBlocks.set(message, block);

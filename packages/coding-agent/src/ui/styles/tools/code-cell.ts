@@ -9,7 +9,7 @@ import type { PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { highlightCode } from "@oh-my-pi/pi-tui/text/highlight";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
-import { expandHint, frameInner, frameRows, hangingWrap, statusIcon } from "./frame";
+import { earlierLinesText, expandHint, frameInner, frameRows, hangingWrap, statusIcon } from "./frame";
 
 /** A cell's state. */
 export type CellStatus = "pending" | "running" | "warning" | "complete" | "error";
@@ -153,7 +153,7 @@ export function codeCellLines(cx: PaintContext, cell: CodeCell, width: number): 
 	if (hidden > 0) {
 		const pad = gutter > 0 ? " ".repeat(gutter + 1) : "";
 		const hint = cell.expanded ? "" : ` ${expandHint(theme)}`;
-		if (tail) lines.unshift(theme.fg("dim", `${pad}… ${hidden} earlier ${hidden === 1 ? "line" : "lines"}${hint}`));
+		if (tail) lines.unshift(theme.fg("dim", `${pad}${earlierLinesText(hidden)}${hint}`));
 		else lines.push(theme.fg("dim", `${pad}${moreLines(hidden)}${hint}`));
 	}
 	return lines;

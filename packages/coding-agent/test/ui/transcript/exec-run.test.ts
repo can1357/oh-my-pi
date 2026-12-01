@@ -8,8 +8,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { afterAll, describe, expect, test } from "bun:test";
 import { createRoot, isUiNode } from "@oh-my-pi/pi-tui";
-import { paintNode } from "@oh-my-pi/pi-tui/term/paint";
-import { firstCellDiff } from "@oh-my-pi/pi-tui/testing/cells";
+import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
+import { cellRow, firstCellDiff } from "@oh-my-pi/pi-tui/testing/cells";
 import {
 	CORPUS_DIR,
 	CORPUS_NOW,
@@ -19,10 +19,14 @@ import {
 	firstDiff,
 	stageNative,
 } from "@oh-my-pi/pi-tui/testing/corpus";
+import { highlightSpans } from "@oh-my-pi/pi-tui/text/highlight";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import type { BashOutputTerm } from "../../../src/ui/tools/bash-output/output";
 import "../../../src/ui/styles/transcript/exec-run";
 import { type ExecCompletion, ExecRun, ExecRunBlock } from "../../../src/ui/transcript/exec-run";
+import { runTraced } from "../../helpers/tool-text";
 
 // This file publishes corpus themes as the active theme; put the previous one back for later files.
 const restoreTheme = currentTheme();
@@ -107,7 +111,230 @@ async function caseFailures(corpusCase: CorpusCase): Promise<string[]> {
 	return failures;
 }
 
+const dark = loadThemeSync("dark");
+const darkEnv = staticEnvironment(dark);
+
+function runView(run: ExecRun) {
+	const tree = createRoot(() => ExecRunBlock({ run }));
+	if (!isUiNode(tree)) throw new Error("expected a run node");
+	const role = `omp.tool.${run.kind}.output`;
+	return {
+		tree,
+		/** The block's rows at 80 columns in the dark theme. */
+		rows: () => paintNode(darkEnv, tree, 80).rows,
+		output: () =>
+			tree
+				.children()[0]
+				?.children()
+				.find(node => node.props().role === role),
+	};
+}
+
 if (!Bun.env.PI_UI_SCREEN_RUNNER) {
+	test("a folded user file read keeps its lexical context and exposes plain source to native clients", () => {
+		const run = new ExecRun({ kind: "bash", source: "cat test.ts" });
+		const { rows, output } = runView(run);
+		const lines = Array.from({ length: 25 }, (_, i) => `const row${i} = ${i};`);
+		lines[0] = "/* row0";
+		lines[24] += " */";
+		const source = lines.join("\n");
+		run.appendOutput(source);
+		expect(output()?.kind).toBe("code");
+		run.setComplete(0, false, { output: source });
+		const folded = rows();
+		expect(folded.some(row => Bun.stripANSI(row).includes("/* row0"))).toBe(false);
+		expect(folded.find(row => Bun.stripANSI(row).includes("const row24"))).toContain(dark.fgSgr("syntaxComment"));
+		run.setExpanded(true);
+		expect(rows().some(row => Bun.stripANSI(row).includes("/* row0"))).toBe(true);
+		expect(output()?.props()).toMatchObject({ text: source });
+	});
+
+	test("a user command colors a complete leading JSON array, not a partial stream or later prose", () => {
+		const run = new ExecRun({ kind: "bash", source: "my-report" });
+		const { rows, output } = runView(run);
+		run.appendOutput('progress\n["value"');
+		expect(output()?.kind).toBe("ansi");
+		run.appendOutput(", 7] done");
+		const row = rows().find(r => Bun.stripANSI(r).includes("] done"));
+		expect(row).toContain(dark.fg("syntaxNumber", "7"));
+		run.setComplete(0, false, { output: 'message ["value", 7]' });
+		expect(output()?.kind).toBe("ansi");
+	});
+
+	test("a long live log keeps JSON colors and normalizes split CRLF in native rows", () => {
+		const run = new ExecRun({ kind: "bash", source: "my-report" });
+		const { output } = runView(run);
+		run.appendOutput(`${"progress\r\n".repeat(120)}[42]\r`);
+		expect(output()?.kind).toBe("ansi"); // A bare CR could still be cursor movement.
+		run.appendOutput("\nnext");
+		expect(output()?.props()).toMatchObject({
+			text: expect.stringMatching(/progress\n\[42\]\nnext$/),
+			spans: expect.arrayContaining([{ t: "42", s: "syntaxNumber" }]),
+		});
+	});
+
+	test("an unclassified PTY switches from JSON colors back to the program's own colors", async () => {
+		const run = new ExecRun({ kind: "bash", source: "my-report" });
+		const { rows, output } = runView(run);
+		await run.appendPtyChunk("[true]\r\n");
+		expect(output()?.props()).toMatchObject({
+			text: "[true]",
+			spans: highlightSpans("[true]", "json")[0],
+		});
+		await run.appendPtyChunk("\x1b[31m[false]\x1b[0m");
+		expect(output()?.kind).toBe("ansi");
+		const red = rows().find(row => Bun.stripANSI(row).includes("[false]"))!;
+		expect(cellRow(red)[Bun.stripANSI(red).indexOf("[false]")]?.fg).toBe("p1");
+	});
+
+	test("a traced compound command colors each part by its own writer", async () => {
+		await using dir = await TempDir.create("@omp-exec-trace-");
+		await Bun.write(dir.join("a.ts"), "const answer = 1;\n");
+		await Bun.write(dir.join("b.py"), "def answer():\n");
+		const command = `cd ${JSON.stringify(dir.path())} && echo notice; for f in a.ts b.py; do cat $f; done`;
+		const { text: output, snapshot } = await runTraced(command, dir.path());
+		const run = new ExecRun({ kind: "bash", source: command });
+		run.setComplete(0, false, { output, trace: snapshot });
+		const rows = runView(run).rows();
+		const row = (text: string) => rows.find(line => Bun.stripANSI(line).includes(text)) ?? "";
+		expect(row("const answer")).toContain(dark.fgSgr("syntaxKeyword"));
+		expect(row("def answer")).toContain(dark.fgSgr("syntaxKeyword"));
+		expect(row("notice")).not.toContain(dark.fgSgr("syntaxKeyword"));
+	});
+
+	test("a user search keeps only source colored after filtering and clipping numbered matches", () => {
+		const run = new ExecRun({
+			kind: "bash",
+			source: "grep -n pass module.py | grep -v skip | cut -c1-11 | head -n1",
+		});
+		const source = "17:    pass";
+		run.setComplete(0, false, { output: source });
+		const match = runView(run)
+			.rows()
+			.find(line => Bun.stripANSI(line).includes(source));
+		if (!match) throw new Error("missing search result");
+		expect(match).toContain(dark.fgSgr("syntaxKeyword"));
+		expect(match.indexOf("17:")).toBeLessThan(match.indexOf(dark.fgSgr("syntaxKeyword")));
+	});
+
+	test("controls are detected before sanitation; only plain PTY replay can be highlighted", async () => {
+		const run = new ExecRun({ kind: "bash", source: "cat test.py" });
+		const { rows, output } = runView(run);
+		await run.appendPtyChunk("x = 1\r");
+		expect(output()?.kind).toBe("ansi");
+		await run.appendPtyChunk("\n");
+		expect(output()?.kind).toBe("code");
+		expect(output()?.props()).toMatchObject({ text: "x = 1" });
+		await run.appendPtyChunk("\x1b[31mred\x1b[0m");
+		expect(output()?.kind).toBe("ansi");
+		run.setComplete(0, false);
+		const red = rows().find(row => Bun.stripANSI(row).includes("red"))!;
+		expect(cellRow(red)[Bun.stripANSI(red).indexOf("red")]?.fg).toBe("p1");
+
+		const plainRun = new ExecRun({ kind: "bash", source: "cat test.py" });
+		plainRun.setComplete(0, false, { output: "\x1b[31mred\x1b[0m" });
+		const clean = runView(plainRun).output();
+		expect(clean?.kind).toBe("ansi");
+		expect(clean?.props()).toMatchObject({ text: "red" });
+	});
+
+	test("physical PTY wraps are displayed rather than treated as source newlines", async () => {
+		const run = new ExecRun({ kind: "bash", source: "cat test.py", ptyViewport: { cols: 8, rows: 4 } });
+		await run.appendPtyChunk("'long string'");
+		run.setComplete(0, false);
+		const node = runView(run).output();
+		expect(node?.kind).toBe("ansi");
+		expect(run.lines().map(line => Bun.stripANSI(line))).toEqual(["'long st", "ring'"]);
+	});
+
+	test("PTY completion restores syntax only when it recovers the start of the source", async () => {
+		const run = new ExecRun({ kind: "bash", source: "cat test.ts" });
+		const { output } = runView(run);
+		await run.appendPtyChunk(`/*\r\n${"const x = 1;\r\n".repeat(100)}*/`);
+		expect(output()?.kind).toBe("ansi");
+		run.setComplete(0, false);
+		expect(output()?.kind).toBe("code");
+		expect(output()?.props()).toMatchObject({ text: expect.stringMatching(/^\/\*\n/) });
+	});
+
+	test("completion drains already delivered PTY writes before disposing the replay", async () => {
+		const run = new ExecRun({ kind: "bash", source: "cat test.py" });
+		const first = run.appendPtyChunk("first\r\n");
+		const last = run.appendPtyChunk("last");
+		run.setComplete(0, false);
+		await Promise.all([first, last]);
+		expect(runView(run).output()?.props()).toMatchObject({ text: "first\nlast" });
+	});
+
+	test("streaming retains a bounded tail and counts omitted columns across chunks", () => {
+		const run = new ExecRun({ kind: "bash", source: "cat test.py" });
+		run.appendOutput(`${"old\n".repeat(200_000)}${"x".repeat(4500)}`);
+		run.appendOutput("123\nlast");
+		expect(run.lines()).toHaveLength(100);
+		expect(run.lines().at(-2)).toBe(`${"x".repeat(4000)}… [503 visible columns omitted]`);
+		run.setComplete(0, false, { output: "final" });
+		run.appendOutput("late");
+		expect(run.lines()).toEqual(["final"]);
+	});
+
+	test("a clipped stream does not guess lexical context, but complete source can restore it", () => {
+		const run = new ExecRun({ kind: "bash", source: "cat test.ts" });
+		const source = `/*\n${"const x = 1;\n".repeat(100)}*/`;
+		run.appendOutput(source);
+		const { output } = runView(run);
+		expect(output()?.kind).toBe("ansi");
+		run.setComplete(0, false, { output: source });
+		expect(output()?.kind).toBe("code");
+		expect(output()?.props()).toMatchObject({ text: source });
+	});
+
+	test.each([
+		["\nb", "code"], // CR and LF arrived separately.
+		["progress", "ansi"], // A bare CR rewrote the row.
+		["", "ansi"], // Completion never confirmed a newline.
+	] as const)("a streamed CR followed by %j chooses %s output", (next, kind) => {
+		const run = new ExecRun({ kind: "bash", source: "cat x.py" });
+		run.appendOutput("a\r");
+		run.appendOutput(next);
+		run.setComplete(0, false);
+		expect(runView(run).output()?.kind).toBe(kind);
+	});
+
+	test("a user-run diff keeps patch colors on exit 1 but not on an error", () => {
+		for (const code of [1, 2]) {
+			const run = new ExecRun({ kind: "bash", source: "diff -u old new" });
+			const output = "--- old\n+++ new\n@@ -0,0 +1 @@\n+yes";
+			run.setComplete(code, false, { output });
+			const node = runView(run).output();
+			if (code === 1) {
+				expect(node?.kind).toBe("code");
+				expect(node?.props()).toMatchObject({ lang: "diff", text: output });
+			} else expect(node?.kind).toBe("ansi");
+		}
+	});
+
+	test.each([
+		[1, false],
+		[0, true],
+	] as const)("does not color an unsuccessful read (exit %p, cancelled %p)", (exit, cancelled) => {
+		const run = new ExecRun({ kind: "bash", source: "cat test.py" });
+		run.appendOutput("partial output");
+		run.setComplete(exit, cancelled);
+		expect(runView(run).output()?.kind).toBe("ansi");
+	});
+
+	test("a column-cut row stays plain and keeps what it opened from coloring the rows after it", () => {
+		const cut = 's = """a docstring whose closing quotes the cap cu…';
+		const run = new ExecRun({ kind: "bash", source: "cat test.py" });
+		run.setComplete(0, false, { output: ["x = 1", cut, "z = 3"].join("\n"), columnTruncated: true });
+		const output = runView(run).output()?.props() as { term?: BashOutputTerm } | undefined;
+		expect(output?.term?.rows).toEqual([
+			highlightSpans("x = 1", "python")[0],
+			cut,
+			highlightSpans("z = 3", "python")[0],
+		]);
+	});
+
 	for (const screen of ["transcript/bash-exec", "transcript/eval-exec"]) {
 		const dir = path.join(CORPUS_DIR, screen);
 		const files = fs.existsSync(dir)

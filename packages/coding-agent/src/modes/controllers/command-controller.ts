@@ -100,7 +100,7 @@ import { formatAiuCredits } from "../../session/aiu-billing";
 import { formatRemainingOnlyTotal, isUsedOnlyAbsoluteAmount } from "../../slash-commands/helpers/usage-amounts";
 import type { UnavailableUsageAccount } from "../view-model/overlays/usage-dashboard";
 
-import { cfgTerminalShowImages } from "../settings";
+import { cfgDisplayShellVisualization, cfgTerminalShowImages } from "../settings";
 import { cfgProviderAppendOnlyContext } from "../../session/settings";
 import { cfgShareRedactSecrets, cfgShareServerUrl, cfgShareStore } from "../../commands/settings";
 import { flagConsumesValue, restartArgv } from "../../cli/flag-tables";
@@ -118,7 +118,7 @@ import { buildHotkeysMarkdown } from "../../ui/keys/hotkeys";
 import { actionKey } from "../../ui/keys/hints";
 import { ContextViewerModel, contextHead } from "../../ui/overlays/panels/context-viewer";
 import type { OverlayHandle } from "../../ui/shell/overlays";
-import { ExecRun } from "../../ui/transcript/exec-run";
+import { ExecRun, execCompletion } from "../../ui/transcript/exec-run";
 import {
 	contextViewerView,
 	hotkeysSheetView,
@@ -1999,6 +1999,7 @@ export class CommandController {
 				excludeFromContext,
 				onRecorded: message => presentation.record(message),
 				useUserShell: true,
+				trace: cfgDisplayShellVisualization.get(this.ctx.settings),
 				// User-shell zsh/fish `!` commands run on a headless PTY; raw
 				// bytes render through the run's vterm replay (color-safe).
 				pty: {
@@ -2015,14 +2016,16 @@ export class CommandController {
 				},
 			});
 			const meta = outputMeta().truncationFromSummary(result, { direction: "tail" }).get();
-			run.setComplete(result.exitCode, result.cancelled, {
-				output: result.output,
-				truncation: meta?.truncation,
-				artifactError: meta?.artifactError,
-				minimized: result.minimized,
-				images: result.images,
-				showImages: cfgTerminalShowImages.get(this.ctx.settings),
-			});
+			run.setComplete(
+				result.exitCode,
+				result.cancelled,
+				execCompletion(result.output, meta, {
+					minimized: result.minimized,
+					images: result.images,
+					showImages: cfgTerminalShowImages.get(this.ctx.settings),
+					trace: result.trace,
+				}),
+			);
 			try {
 				if (shouldPersistCwd) return await this.#applyBashResultCwd(result);
 			} catch (error) {

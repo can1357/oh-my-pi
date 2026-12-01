@@ -13,6 +13,7 @@ import {
 import type { ExtensionRunner } from "../extensibility/extensions";
 import { outputMeta } from "../tools/output-meta";
 import { clampTimeout } from "../tools/tool-timeouts";
+import { reloadableTrace, unstyledShellOutput } from "../ui/tools/bash-output/settled";
 import type { BashExecutionMessage } from "./messages";
 import type { SessionManager } from "./session-manager";
 
@@ -41,6 +42,8 @@ export interface BashExecuteOptions {
 	excludeFromContext?: boolean;
 	useUserShell?: boolean;
 	pty?: BashPtyOptions;
+	/** Record the embedded shell's run trace (`BashExecutionMessage.trace`); a PTY run has none. */
+	trace?: boolean;
 	/** Receives the `bashExecution` message the run is recorded as, once it is persisted or queued for a mid-turn flush. */
 	onRecorded?: (message: BashExecutionMessage) => void;
 }
@@ -146,6 +149,8 @@ export class BashRunner {
 					},
 					useUserShell: options?.useUserShell,
 					pty: options?.pty,
+					// Only the final snapshot is kept (`BashResult.trace`).
+					trace: options?.trace,
 				});
 			} finally {
 				this.#abortControllers.delete(abortController);
@@ -315,6 +320,22 @@ export class BashRunner {
 		options?: { excludeFromContext?: boolean },
 	): BashExecutionMessage {
 		const meta = outputMeta().truncationFromSummary(result, { direction: "tail" }).minimized(result.minimized).get();
+		// Kept only when a reload can render from it.
+		const trace =
+			result.trace &&
+			reloadableTrace(
+				result.trace,
+				result.exitCode,
+				unstyledShellOutput(result.cancelled, {
+					output: result.output,
+					truncation: meta?.truncation,
+					artifactError: meta?.artifactError,
+					minimized: meta?.minimized,
+					images: result.images,
+				}),
+			)
+				? result.trace
+				: undefined;
 		return {
 			role: "bashExecution",
 			command,
@@ -324,6 +345,7 @@ export class BashRunner {
 			truncated: result.truncated,
 			images: result.images,
 			meta,
+			trace,
 			timestamp: Date.now(),
 			excludeFromContext: options?.excludeFromContext,
 		};

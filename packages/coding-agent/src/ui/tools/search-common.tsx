@@ -45,11 +45,11 @@ export function splitPath(path: string): {
 	return { dir: path.slice(0, cut + 1), name: path.slice(cut + 1) };
 }
 
-/** A path as spans: the directory dim, the name strong (linked to `href` when given). */
-export function pathSpans(path: string, href?: string): TspSpan[] {
+/** A path as spans: the directory dim, the name in `nameStyle` (linked to `href` when given). */
+export function pathSpans(path: string, href?: string, nameStyle: TspSpan["s"] = "strong"): TspSpan[] {
 	const { dir, name } = splitPath(path);
-	const strong: TspSpan = href ? { s: "strong", t: name, href } : { s: "strong", t: name };
-	return dir ? [{ s: "dim", t: dir }, strong] : [strong];
+	const file: TspSpan = href ? { s: nameStyle, t: name, href } : { s: nameStyle, t: name };
+	return dir ? [{ s: "dim", t: dir }, file] : [file];
 }
 
 /** The native link of a listed file under `cwd`; directories stay unlinked. */

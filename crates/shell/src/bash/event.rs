@@ -26,6 +26,7 @@ use crate::bash::{
 	signal::{SigTarget, Signal},
 	snapshot::{Lost, RestoreReport},
 	store::TrapKey,
+	syntax::RedirOp,
 	text,
 	vm::{Run, Vproc},
 };
@@ -246,9 +247,19 @@ pub trait EventSink: Send + Sync {
 	fn output_end(&self, _t_ns: u64, _fd: i32) {}
 	/// Successfully forwarded bytes of a run's visible stdout/stderr.
 	/// `tag` is absent for shell-level output without an executing command;
-	/// `fd` names the final capture stream (merged stderr therefore uses 1).
+	/// `fd` names the final capture stream (merged stderr therefore uses 1);
+	/// `origin_fd` is the writer's own stream, present only when it differs
+	/// from `fd` (merged stderr: `fd` 1, `origin_fd` `Some(2)`).
 	/// The clock is the same monotonic clock used by engine events.
-	fn output(&self, _tag: Option<crate::bash::ids::CmdTag>, _t_ns: u64, _fd: i32, _bytes: &[u8]) {}
+	fn output(
+		&self,
+		_tag: Option<crate::bash::ids::CmdTag>,
+		_t_ns: u64,
+		_fd: i32,
+		_origin_fd: Option<i32>,
+		_bytes: &[u8],
+	) {
+	}
 }
 
 /// The payload of `UnitCompiled`: the unit and the script line of its
@@ -691,6 +702,38 @@ pub enum RedirKind {
 
 crate::bash::packed_names::packed_names!(RedirKind);
 
+impl RedirKind {
+	/// `op`'s kind, and whether it overrides `noclobber` (`>|`, `>>|`,
+	/// `&>|`, `&>>|`).
+	pub const fn from_op(op: RedirOp) -> (Self, bool) {
+		match op {
+			RedirOp::In => (Self::In, false),
+			RedirOp::Out => (Self::Out, false),
+			RedirOp::Append => (Self::Append, false),
+			RedirOp::Clobber => (Self::Clobber, true),
+			RedirOp::ReadWrite => (Self::ReadWrite, false),
+			RedirOp::DupIn => (Self::DupIn, false),
+			RedirOp::DupOut => (Self::DupOut, false),
+			RedirOp::OutErr => (Self::OutErr, false),
+			RedirOp::AppendErr => (Self::AppendErr, false),
+			RedirOp::HereDoc { .. } => (Self::HereDoc, false),
+			RedirOp::HereString => (Self::HereString, false),
+			RedirOp::AppendClobber => (Self::Append, true),
+			RedirOp::OutErrClobber => (Self::OutErr, true),
+			RedirOp::AppendErrClobber => (Self::AppendErr, true),
+		}
+	}
+
+	/// The fd a redirection with no explicit fd applies to: 0 for input, else
+	/// 1.
+	pub const fn default_fd(self) -> i32 {
+		match self {
+			Self::In | Self::ReadWrite | Self::DupIn | Self::HereDoc | Self::HereString => 0,
+			_ => 1,
+		}
+	}
+}
+
 /// One applied redirection.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RedirInfo {
@@ -701,6 +744,13 @@ pub struct RedirInfo {
 	/// Expanded target (path, fd number, here-string).
 	#[serde(serialize_with = "text::bytes")]
 	pub target: BString,
+}
+
+impl RedirInfo {
+	/// `2>&1`, as `|&` applies it before a stage's own redirections.
+	pub fn stderr_into_stdout() -> Self {
+		Self { fd: 2, op: RedirKind::DupOut, target: "1".into() }
+	}
 }
 
 /// Why a virtual process is not progressing (`Blocked`/`Unblocked`, frames).
@@ -891,7 +941,10 @@ pub enum EventData<'a> {
 	/// A pipeline started.
 	Pipeline {
 		/// Stage vpids.
-		stages: &'a [Vpid],
+		stages:       &'a [Vpid],
+		/// Bit `i`: stage `i`'s stderr joins the pipe too (`|&`); stages past
+		/// the 64th read as unset.
+		stderr_piped: u64,
 	},
 	/// A background job started.
 	Background {

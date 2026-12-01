@@ -44,9 +44,8 @@ function groupItem(cx: PaintContext, term: GrepTerm, group: GrepGroup, shown: re
 					end++;
 				}
 			}
-			let source = lines[first]!.text;
-			for (let j = first + 1; j <= last; j++) source += `\n${lines[j]!.text}`;
-			code = highlightCode(source, lang, theme);
+			const run = lines.slice(first, last + 1).map(line => line.text);
+			code = highlightCode(run.join("\n"), lang, theme);
 		}
 		for (; i < end; i++) {
 			const j = shown[i]!;

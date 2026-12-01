@@ -1,0 +1,123 @@
+# token  format  weight   — written by reasoning, not trained. Plain wins unless evidence beats its bias.
+# Formats: plain, diff, json, markdown, file/rows (a file's rows, whole or selected), numbered, row shapes (paths,
+# matches, summary, patch-rows).
+# `a|b` after a token's last `:` (or its `=` when it has none) lists spellings that weigh the same:
+# `cmdflag=rg:-n|--line-number` is two rows. Rows of one token add up.
+bias                plain        1.0
+
+# --- readers: print a file's rows as-is -------------------------------------------------
+cmd=cat|head|tail   file         2.0
+cmd=sed             file         0.5
+cmdflag=sed:-n      file         1.0   # print-only sed: rows are the file's
+cmdflag=cat:-b|-A|-v|-E plain        4.0   # blank-skipping numbers, visible tabs, line ends change the rows
+cmdflag=cat:-n|--number numbered     5.5   # numbered rows: the number plain, the body in the file's language
+cmdflag=tail:-c|--bytes plain     4.0   # a byte cut from the end starts mid-row
+cmdnargs=head:many  plain        4.0   # ==> name <== banners between files
+cmd=curl            file         1.5   # a URL naming a file prints it
+cmd=grep|rg         rows         2.0   # a search with a file prints whole rows of it (rg on a pipe: unnumbered unless -n); each colored alone
+cmdflag=grep:-n|--line-number numbered     5.5   # ...numbered rows: prefix plain, body in the file's language
+cmdflag=grep:-c|-l|-L|-o|--count|--files-with-matches|--files-without-match|--only-matching plain        6.0
+cmdflag=grep:-r|-R|-H|--recursive|--dereference-recursive|--with-filename rows        -6.0
+cmdflag=grep:-A|-B|-C|--after-context|--before-context|--context rows        -3.0
+cmdnargs=grep:3+    rows        -6.0
+cmdflag=rg:-n|--line-number numbered     5.5
+cmdflag=rg:-c|-l|-o|--count|--files-with-matches|--only-matching plain        6.0
+cmdflag=curl:-i|-I|-v|-w|--include plain        4.0   # headers precede the body
+
+# --- git -----------------------------------------------------------------------------------
+sub=git:diff|show   diff         2.0
+arg=git:rev-path    file         4.0   # git show REV:path prints the blob
+cmdflag=git:--stat|--name-only|--name-status|--shortstat|--numstat|--dirstat|--raw|--summary|--compact-summary|--no-patch|-s|--quiet|--check diff        -5.0
+cmd=diff            diff         1.4   # unified or normal (`3c3`, `<`, `>`) format: both render as a patch
+cmdflag=diff:-c|-C|--context|-y|--side-by-side|-e|--ed|-n|--rcs|-s|--brief|--report-identical-files diff        -3.0   # context, side-by-side, ed and summary formats
+cmdflag=diff:-u     diff         1.0
+cmdflag=diff:-q     diff        -4.0
+
+# --- gh ------------------------------------------------------------------------------------
+sub=gh:pr:diff      diff         2.5
+cmdflag=gh:--name-only diff        -5.0
+cmdflag=gh:--patch  diff        -3.0   # --patch=false / --patch reshape it
+sub=gh:api          json         2.0
+cmdflag=gh:--json   json         2.0
+cmdflag=gh:--jq|-q|-H json        -1.5   # a filter may turn it into text... an Accept header usually asks for raw/diff/html instead
+cmdarg=gh:jq-object json         1.5
+cmdarg=gh:jq-body   markdown     4.0   # PR/issue bodies are Markdown
+cmdarg=jq:jq-body   markdown     4.0   # a saved PR/issue's body, read with jq
+
+# --- JSON tools ----------------------------------------------------------------------------
+cmd=jq              json         2.0
+cmdarg=jq:jq-scalar|jq-multi json        -3.0   # `length`, `.a.b`: a bare number or string `a, b`: mixed values
+cmdflag=jq:-r|--raw-output|-j json        -4.0
+cmdflag=npm:--json  json         2.0
+
+# --- downstream filters: keep rows, or transform them --------------------------------------
+cmd=awk             file         0.5
+cmdarg=awk:rows     file         1.5   # awk ROWS FILE prints whole rows of the file
+
+# --- whole-statement shape ------------------------------------------------------------------
+redir=stdout        plain       30.0   # what still prints is diagnostics; outweighs any reachable sum
+redir=2>&1          plain        1.5   # stderr lands among the rows (a failed writer is caught by its exit status)
+heredoc             plain       10.0
+
+# --- row shapes beyond source: each class names a renderer that validates every row --------------
+# Formats: rows (selected rows of a file, each alone), paths, matches (path:text), summary (log/stat rows).
+cmdflag=grep:-o|-q|--only-matching|--quiet rows        -9.0   # only the matched part, not the row
+
+cmdflag=grep:-l|-L|--files-with-matches|--files-without-match paths       10.0   # names of matching files
+cmdflag=rg:-l|--files-with-matches paths       10.0
+cmdflag=grep:-r|-R|-H|--recursive|--dereference-recursive|--with-filename matches      4.0   # path:text rows
+cmdnargs=grep:3+    matches      4.0   # several files
+cmdflag=grep:-c|--count matches     -9.0   # path:N counts, not path:text rows
+cmdflag=rg:-c|--count matches     -9.0
+cmd=rg              matches      2.5   # rg off a terminal: path:text over a directory...
+lang=known          matches     -2.0   # ...but bare rows of one named source file
+cmdnargs=rg:3+      matches      4.0
+cmdflag=grep:-n|-h|--line-number|--no-filename matches     -9.0   # numbered rows are the numbered class no file names
+cmdflag=rg:-n|-I|--no-filename|--json matches     -9.0
+
+cmd=find|fd|ls      paths        4.0   # one path per row... off a terminal: one entry per row
+cmdflag=find:-exec|-execdir|-printf|-print0|-ls|-fprint|-delete paths       -9.0   # ...unless it runs or prints something else
+cmdflag=fd:-x|-X|--exec|--exec-batch|-l|--list-details|-0|--print0 paths       -9.0
+cmdflag=ls:-l|-n|-g|-o paths       -9.0   # long rows: mode, owner, size and date before the name
+sub=git:ls-files    paths        6.0
+cmdflag=git:-s|--stage|-z paths       -9.0   # --stage rows: mode, hash, stage, path
+cmdflag=git:--name-only paths        6.0   # git diff/show --name-only: changed paths
+
+sub=git:log         summary      4.0   # commit headers, oneline hashes, stat rows
+cmdflag=git:--stat|--compact-summary summary     10.0   # git diff/show --stat: its rows outweigh a custom header format
+cmdflag=git:-s|--no-patch summary      4.0   # git show -s: the header only
+cmdflag=git:-p|--patch|--graph|--name-status|--numstat|--name-only summary     -9.0   # a patch after all graph lanes before each row
+cmdflag=git:-p|--patch diff         2.5   # enough to beat plain; a numbering filter still wins
+sub=git:cat-file    diff        -9.0   # cat-file -p prints the object, not a patch
+sub=git:status|ls-files|branch summary     -9.0   # status -s is short status, not show -s
+arg=git:rev-path    summary     -9.0
+
+# --- recall: JSON from jq -r on whole values ----------------------------------------------------
+cmdarg=jq:jq-object json         4.0   # -r only changes strings; arrays and objects print as JSON
+
+# --- row shapes a later fix found misfiring ----------------------------------------------------
+cmdflag=git:--format|--pretty summary     -6.0   # a custom format prints what it names...
+cmdflag=git:--format=hash|--pretty=hash summary      6.0   # ...a commit-hash-first one is still log rows
+
+# --- second review: misfires, missing rows, long options ---------------------------------------
+# A filter never creates a class: only the upstream reader or patch does.
+# Subcommands that never print a blob, and cat-file's size/exists/type modes.
+sub=git:commit|grep|rev-parse|diff|log|push|fetch|clone|merge|stash|tag file        -9.0
+cmdflag=git:-s|-e|-t file        -9.0
+sub=git:commit|merge|shortlog summary     -9.0   # `-s` signs off; it prints no log rows `-s ours` picks a strategy
+sub=git:fetch|commit-tree diff        -9.0   # `-p` prunes `-p` names a parent
+sub=git:merge-tree  paths       -9.0   # Auto-merging notes among the names
+cmdflag=rg:--json   plain       10.0   # JSON event lines
+cmdflag=rg:--files-without-match paths       10.0
+cmdflag=curl:-o|--output|-O|--remote-name plain        6.0   # writes the body to a file
+cmdarg=sed:subst    file        -2.0   # s/../../p and `=` print edited text or line numbers
+redir=2>&1          json         1.5   # JSON and patches survive merged stderr: their renderers check every row
+redir=2>&1          diff         1.5
+
+# --- fetched patches and files, formatter checks, archive members ----------------------------
+cmdflag=gh:-H=accept-diff diff        8.0   # Accept: vnd.github.diff/patch: the patch itself
+cmdflag=gh:-H=accept-raw file         5.0   # Accept: vnd.github.raw: the file's bytes, named by the contents path
+cmdflag=tar:-O|--to-stdout file         3.0   # extracts the named member to stdout
+sub=cargo:fmt       diff         3.0   # --check prints `Diff in PATH:LINE:` blocks; otherwise nothing
+cmd=rustfmt         diff         3.0
+cmdflag=rustfmt:--emit diff        -6.0   # --emit stdout prints the formatted file instead

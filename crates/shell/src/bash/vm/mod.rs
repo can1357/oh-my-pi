@@ -42,6 +42,7 @@ use std::{
 use bstr::{BStr, BString};
 use serde::{Deserialize, Serialize};
 
+pub(crate) use self::probe::is_windows_absolute;
 /// zsh/newuser's startup check, for the process shell's startup files.
 pub use self::builtins::zsh_mod_newuser::startup_scripts as newuser_startup_scripts;
 pub use self::{
@@ -981,7 +982,7 @@ impl Kernel {
 					EventData::Subshell { child, .. } | EventData::Background { pid: child, .. } => {
 						self.trace_unit_origins.entry(*child).or_insert(origins);
 					},
-					EventData::Pipeline { stages } => {
+					EventData::Pipeline { stages, .. } => {
 						for child in *stages {
 							self
 								.trace_unit_origins
