@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Codex V2 remote compaction now replays message and tool-call statuses like a normal turn, so GPT-6.2 keeps earlier reasoning and the request keeps the turn's prompt cache ([#20995](https://github.com/can1357/oh-my-pi/issues/20995), [#21228](https://github.com/can1357/oh-my-pi/pull/21228) by [@alphastorm](https://github.com/alphastorm))
 - Fixed context estimates counting another model's thinking that a Claude request leaves out, including through Factory Droid's and GitLab Duo's inner Claude routes ([#20745](https://github.com/can1357/oh-my-pi/pull/20745) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.0] - 2026-11-30
