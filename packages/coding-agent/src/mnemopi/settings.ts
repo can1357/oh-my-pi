@@ -356,4 +356,16 @@ export const cfgMnemopiInjectionTokenLimit = register({
 	default: 5000,
 });
 
+export const cfgMnemopiPreviewWindows = register({
+	id: "mnemopi.previewWindows",
+	type: "number",
+	default: 1,
+});
+
+export const cfgMnemopiMinWindowCoverage = register({
+	id: "mnemopi.minWindowCoverage",
+	type: "number",
+	default: 0,
+});
+
 export const cfgMnemopiDebug = register({ id: "mnemopi.debug", type: "boolean", default: false });

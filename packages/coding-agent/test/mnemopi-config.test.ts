@@ -3,7 +3,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { loadMnemopiConfig, type MnemopiBackendConfig } from "@oh-my-pi/pi-coding-agent/mnemopi/config";
-import { getMemoriesDir } from "@oh-my-pi/pi-utils";
+import { loadMnemopi, MnemopiSessionState } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
+import { getMemoriesDir, TempDir } from "@oh-my-pi/pi-utils";
 
 function config(overrides: Record<string, unknown>, agentDir = "/tmp/mnemopi-config-test"): MnemopiBackendConfig {
 	return loadMnemopiConfig(Settings.isolated({ "mnemopi.scoping": "global", ...overrides }), agentDir);
@@ -53,7 +54,57 @@ const agentDir = "/tmp/mnemopi-blank-db-path-test";
 it.each([
 	[" \t ", path.join(getMemoriesDir(agentDir), "mnemopi", "mnemopi.db")],
 	["  ~/custom.db  ", path.join(os.homedir(), "custom.db")],
-	["/tmp/link/../db.sqlite3", "/tmp/link/../db.sqlite3"],
+	["/tmp/link/../db.sqlite3", "/tmp/link/../db.sqlite3".replaceAll("/", path.sep)],
 ] as const)("resolves dbPath %s", (dbPath, expected) => {
 	expect(config({ "mnemopi.dbPath": dbPath }, agentDir).dbPath).toBe(expected);
+});
+
+it("defaults to one preview window without filtering recall results", () => {
+	expect(config({})).toMatchObject({ previewWindows: 1, minWindowCoverage: 0 });
+});
+
+it.each([
+	[-2, -0.5, 1, 0],
+	[8, 1.5, 5, 1],
+	[2.9, 0.35, 2, 0.35],
+] as const)("bounds recall preview settings %s and %s", (windows, coverage, previewWindows, minWindowCoverage) => {
+	expect(config({ "mnemopi.previewWindows": windows, "mnemopi.minWindowCoverage": coverage })).toMatchObject({
+		previewWindows,
+		minWindowCoverage,
+	});
+});
+
+it("shows separate passages and filters weak matches in scoped recall when configured", async () => {
+	await loadMnemopi();
+	const dir = TempDir.createSync("@mnemopi-preview-config-");
+	const settings = Settings.isolated({
+		"mnemopi.scoping": "global",
+		"mnemopi.dbPath": dir.join("mnemopi.db"),
+		"mnemopi.noEmbeddings": true,
+		"mnemopi.llmMode": "none",
+		"mnemopi.previewWindows": 3,
+		"mnemopi.minWindowCoverage": 0.4,
+	});
+	const sessionId = "preview-config";
+	const state = new MnemopiSessionState({
+		sessionId,
+		config: loadMnemopiConfig(settings, dir.path()),
+		session: { sessionId, settings } as never,
+	});
+	try {
+		const filler = "General notes from the weekly planning meeting. ".repeat(45);
+		const strong = state.rememberScoped({
+			content: `${filler}Orchard pruning needs clean shears. ${filler}Orchard irrigation uses drip. ${filler}`,
+		});
+		const weak = state.rememberScoped({ content: "Orchard pruning appears in the planning agenda." });
+		const query = "orchard pruning shears irrigation drip";
+		const unfiltered = await state.memory.recallEnhanced(query, 5, { queryEmbedding: null });
+		expect(unfiltered.map(row => row.id)).toContain(weak);
+		const results = await state.collectScopedRecallResults(query);
+		expect(results.find(row => row.id === strong)?.content).toMatch(/clean shears[\s\S]*\n\[…\]\n[\s\S]*uses drip/);
+		expect(results.map(row => row.id)).not.toContain(weak);
+	} finally {
+		await state.dispose({ consolidate: false, retain: false });
+		await dir.remove();
+	}
 });

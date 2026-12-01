@@ -22,7 +22,16 @@ import { adjustWeights, classifyIntent } from "../query-intent";
 import { getSynonyms, STOP_WORDS as QUERY_STOP_WORDS } from "../synonyms";
 import { extractTemporal } from "../temporal-parser";
 import { cosineSimilarity } from "../vector-math";
+import {
+	applyBatchQueryPreviews,
+	clipRecallContent as clipQueryPreview,
+	RECALL_CONTENT_PREVIEW_CHARS,
+	type RecallPreviewOptions,
+	type RecallPreviewResult,
+} from "./preview";
 import type { BeamMemoryState, RecallEnhancedOptions, RecallOptions, RecallResult } from "./types";
+
+export { RECALL_CONTENT_PREVIEW_CHARS };
 
 type DbValue = string | number | null | Uint8Array;
 type Row = Record<string, unknown>;
@@ -46,6 +55,8 @@ type RecallOptionsInternal = RecallOptions & {
 	ignoreSessionScope?: boolean;
 	currentSensitive?: boolean;
 	updateRecallCounts?: boolean;
+	/** Internal flag used when a wrapper applies batch previewing after fusing facts/voices. */
+	skipBatchPreview?: boolean;
 };
 
 type CandidateSignals = {
@@ -104,15 +115,6 @@ function resolveTrustWeights(): TrustWeights {
 }
 
 /**
- * Default per-result content preview cap enforced by {@link recall}. Content
- * longer than this is clipped (see {@link clipRecallContent}) and each cut end
- * marked with `…` so callers see the truncation; the full row remains reachable via
- * `Mnemopi.get()` (and, in the coding-agent, `memory://<id>`). Overridable per
- * call via {@link RecallOptions.contentPreviewChars}.
- */
-export const RECALL_CONTENT_PREVIEW_CHARS = 500;
-
-/**
  * Clip `content` to at most `limit` characters, marking each cut end with `…` so
  * agents can distinguish a preview from a full row. Returns the original string
  * (and `truncated: false`) when the limit is 0/negative or the content already
@@ -126,9 +128,11 @@ export const RECALL_CONTENT_PREVIEW_CHARS = 500;
 export function clipRecallContent(
 	content: string,
 	limit: number = RECALL_CONTENT_PREVIEW_CHARS,
-	query?: string,
-): { content: string; truncated: boolean; fullLength: number } {
-	return clipToQueryGroups(content, limit, query ? expandedTokenGroups(query) : []);
+	queryOrOptions?: string | RecallPreviewOptions,
+): RecallPreviewResult {
+	return typeof queryOrOptions === "string"
+		? clipToQueryGroups(content, limit, expandedTokenGroups(queryOrOptions))
+		: clipQueryPreview(content, limit, queryOrOptions);
 }
 
 function clipToQueryGroups(
@@ -862,7 +866,9 @@ function scoreCandidate(
 		score *= degradationTier === 1 ? tier1 : degradationTier === 2 ? tier2 : tier3;
 	}
 	score *= veracityWeight * currentContentAdjustment(searchableContent, options.currentSensitive === true);
-	const preview = clipToQueryGroups(content, options.contentPreviewChars ?? RECALL_CONTENT_PREVIEW_CHARS, queryGroups);
+	const preview = options.skipBatchPreview
+		? { content, truncated: false, fullLength: content.length }
+		: clipToQueryGroups(content, options.contentPreviewChars ?? RECALL_CONTENT_PREVIEW_CHARS, queryGroups);
 	const result: RecallResult = {
 		...candidate.row,
 		id: asString(candidate.row.id),
@@ -1081,9 +1087,13 @@ export async function recall(
 		const candidates = collectMemoryCandidates(beam, query, topK, temporalOptions);
 		const trust = resolveTrustWeights();
 		const scored: RecallResult[] = [];
+		const fullContentByResult = temporalOptions.skipBatchPreview ? undefined : new Map<RecallResult, string>();
 		for (const candidate of candidates) {
 			const result = scoreCandidate(candidate, tokens, tokenGroups, weights, trust, temporalOptions);
-			if (result !== null) scored.push(result);
+			if (result !== null) {
+				scored.push(result);
+				fullContentByResult?.set(result, asString(candidate.row.content));
+			}
 		}
 		scored.sort((left, right) => (right.score ?? 0) - (left.score ?? 0));
 		let finalResults = dedupCrossTierSummaryLinks(beam, dedupeResults(scored));
@@ -1093,6 +1103,17 @@ export async function recall(
 			finalResults = rerankRecallResults(finalResults, options.mmrLambda ?? 0.7, topK);
 		} else {
 			finalResults = finalResults.slice(0, topK);
+		}
+		if (fullContentByResult) {
+			finalResults = applyBatchQueryPreviews(
+				query,
+				finalResults.map(item => ({ item, fullContent: fullContentByResult.get(item) ?? item.content })),
+				{
+					limit: temporalOptions.contentPreviewChars ?? RECALL_CONTENT_PREVIEW_CHARS,
+					maxWindows: temporalOptions.contentPreviewWindows,
+					minWindowCoverage: temporalOptions.minWindowCoverage,
+				},
+			);
 		}
 		if (temporalOptions.updateRecallCounts !== false) updateRecallCounts(beam, finalResults, temporalOptions);
 		return finalResults;
@@ -1234,6 +1255,9 @@ async function linearRecallEnhanced(
 	};
 	const results = await recall(beam, query, Math.max(topK * 2, topK), {
 		...enhancedOptions,
+		contentPreviewChars: 0,
+		minWindowCoverage: 0,
+		skipBatchPreview: true,
 		updateRecallCounts: false,
 	});
 	return withLoopPhase("mnemopi.recall", () => {
@@ -1242,7 +1266,18 @@ async function linearRecallEnhanced(
 			results.push(...facts);
 		}
 		results.sort((left, right) => (right.score ?? 0) - (left.score ?? 0));
-		const finalResults = rerankRecallResults(results, options.mmrLambda ?? 0.7, topK);
+		let finalResults = rerankRecallResults(results, options.mmrLambda ?? 0.7, topK);
+		if (!options.skipBatchPreview) {
+			finalResults = applyBatchQueryPreviews(
+				query,
+				finalResults.map(item => ({ item, fullContent: item.content })),
+				{
+					limit: options.contentPreviewChars ?? RECALL_CONTENT_PREVIEW_CHARS,
+					maxWindows: options.contentPreviewWindows,
+					minWindowCoverage: options.minWindowCoverage,
+				},
+			);
+		}
 		if (enhancedOptions.updateRecallCounts !== false) updateRecallCounts(beam, finalResults, enhancedOptions);
 		return finalResults;
 	});
@@ -1263,7 +1298,13 @@ async function polyphonicRecallEnhanced(
 	if (topK <= 0) return [];
 	// A wider pool than requested so filters applied below still leave `topK` rows.
 	const pool = Math.max(topK * 2, topK);
-	const baseline = await linearRecallEnhanced(beam, query, pool, options);
+	const baseline = await linearRecallEnhanced(beam, query, pool, {
+		...options,
+		contentPreviewChars: 0,
+		minWindowCoverage: 0,
+		skipBatchPreview: true,
+		updateRecallCounts: false,
+	});
 	const fused = await orchestrateRecall(beam, query, pool, {
 		...options,
 		includeFacts: options.includeFacts === true,
@@ -1273,7 +1314,6 @@ async function polyphonicRecallEnhanced(
 		contextBudget: Number.POSITIVE_INFINITY,
 	});
 	const previewChars = options.contentPreviewChars ?? RECALL_CONTENT_PREVIEW_CHARS;
-	const queryGroups = expandedTokenGroups(query, options.useSynonyms !== false);
 	const results: RecallResult[] = [];
 	for (const result of fused) {
 		if (results.length >= topK) break;
@@ -1282,16 +1322,17 @@ async function polyphonicRecallEnhanced(
 			...result,
 			score: round4((result.combined_score ?? 0) / POLYPHONIC_MAX_COMBINED_SCORE),
 		};
-		// Rows reached only through the graph/fact/temporal/vector voices are hydrated in full.
-		if (typeof mapped.truncated !== "boolean") {
-			const preview = clipToQueryGroups(mapped.content, previewChars, queryGroups);
-			mapped.content = preview.content;
-			mapped.truncated = preview.truncated;
-			mapped.full_length = preview.fullLength;
-		}
 		results.push(mapped);
 	}
-	return results;
+	return applyBatchQueryPreviews(
+		query,
+		results.map(item => ({ item, fullContent: item.content })),
+		{
+			limit: previewChars,
+			maxWindows: options.contentPreviewWindows,
+			minWindowCoverage: options.minWindowCoverage,
+		},
+	);
 }
 
 /**
@@ -1364,7 +1405,7 @@ function enhancedRecallCacheScope(
 	const record = options as Record<string, unknown>;
 	for (const key of Object.keys(record).sort()) {
 		const value = record[key];
-		if (key === "useCache" || key === "queryEmbedding" || value === undefined) continue;
+		if (key === "useCache" || key === "queryEmbedding" || key === "skipBatchPreview" || value === undefined) continue;
 		scope[key] = value instanceof Date ? value.toISOString() : value;
 	}
 	// A caller-supplied embedding changes the ranking; a derived one is a function of the query.

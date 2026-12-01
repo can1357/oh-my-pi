@@ -612,6 +612,8 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 						? await embedQueryUntil(target.memory, recallQuery, embedDeadline)
 						: undefined;
 					const results = await target.memory.recallEnhanced(recallQuery, this.config.recallLimit, {
+						contentPreviewWindows: this.config.previewWindows,
+						minWindowCoverage: this.config.minWindowCoverage,
 						includeFacts: true,
 						channelId: target.bank,
 						queryEmbedding,

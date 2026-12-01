@@ -5,6 +5,7 @@
 ### Added
 
 - `Mnemopi.embedQuery()` returns the query embedding that `recallEnhanced()` would compute. Pass it as `queryEmbedding` to bound how long recall waits for embeddings ([#21173](https://github.com/can1357/oh-my-pi/issues/21173))
+- Recall can show multiple relevant passages from a long memory and skip results without enough query overlap when configured.
 
 ### Fixed
 

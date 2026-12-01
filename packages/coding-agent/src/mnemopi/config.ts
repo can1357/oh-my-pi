@@ -24,8 +24,10 @@ import {
 	cfgMnemopiLlmBaseUrl,
 	cfgMnemopiLlmMode,
 	cfgMnemopiLlmModel,
+	cfgMnemopiMinWindowCoverage,
 	cfgMnemopiNoEmbeddings,
 	cfgMnemopiPolyphonicRecall,
+	cfgMnemopiPreviewWindows,
 	cfgMnemopiProactiveLinking,
 	cfgMnemopiRecallContextTurns,
 	cfgMnemopiRecallLimit,
@@ -61,6 +63,10 @@ export interface MnemopiBackendConfig {
 	recallContextTurns: number;
 	recallMaxQueryChars: number;
 	injectionTokenLimit: number;
+	/** Maximum non-overlapping query-matched preview windows per long recall result (1..5). */
+	previewWindows?: number;
+	/** Minimum preview-window lexical coverage (0..1) required to keep a recall result; 0 disables abstention. */
+	minWindowCoverage?: number;
 	debug: boolean;
 	providerOptions: MnemopiProviderOptions;
 	llmMode: MnemopiLlmMode;
@@ -107,6 +113,8 @@ export function loadMnemopiConfig(settings: Settings, agentDir: string): Mnemopi
 		recallContextTurns: Math.max(1, Math.floor(cfgMnemopiRecallContextTurns.get(settings))),
 		recallMaxQueryChars: Math.max(256, Math.floor(cfgMnemopiRecallMaxQueryChars.get(settings))),
 		injectionTokenLimit: Math.max(256, Math.floor(cfgMnemopiInjectionTokenLimit.get(settings))),
+		previewWindows: Math.max(1, Math.min(5, Math.floor(cfgMnemopiPreviewWindows.get(settings)))),
+		minWindowCoverage: Math.max(0, Math.min(1, cfgMnemopiMinWindowCoverage.get(settings))),
 		debug: cfgMnemopiDebug.get(settings),
 		providerOptions: {
 			noEmbeddings: cfgMnemopiNoEmbeddings.get(settings),

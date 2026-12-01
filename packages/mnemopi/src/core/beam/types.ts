@@ -198,6 +198,17 @@ export interface RecallOptions {
 	 * {@link RECALL_CONTENT_PREVIEW_CHARS} (500).
 	 */
 	contentPreviewChars?: number;
+	/**
+	 * Maximum number of non-overlapping query-matched preview windows combined
+	 * per long result (1..5, default 1). Each window is capped at
+	 * {@link contentPreviewChars}.
+	 */
+	contentPreviewWindows?: number;
+	/**
+	 * Minimum IDF-weighted lexical coverage (0..1) of a result's best preview
+	 * window required to keep the result. `0` (default) disables abstention.
+	 */
+	minWindowCoverage?: number;
 }
 
 export interface RecallEnhancedOptions extends RecallOptions {
@@ -274,6 +285,8 @@ export type RecallResult = RecallRowFields & {
 	truncated?: boolean;
 	/** Original character count of `content` before {@link truncated} clipping. */
 	full_length?: number;
+	/** IDF-weighted lexical query coverage of the selected preview window (0..1). */
+	window_lex_cov?: number;
 	score?: number;
 	distance?: number;
 	rank?: number;
