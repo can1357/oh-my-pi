@@ -2,8 +2,9 @@
  * Input that arrives with or right after a paste:
  * - a menu-sized paste whose stdin read also carries Enter (the driver marks that key
  *   `afterPaste`) is staged as a chip and submitted instead of opening the large-paste menu;
- * - keys typed while an image paste is still landing wait for it and replay in order, so an
- *   Enter right after Ctrl+V submits with the image attached.
+ * - keys typed before an image paste's chip is in the draft wait for it and replay in order;
+ * - the chip shows while its image loads and typing goes on, but Enter waits for the image, so
+ *   it submits with the image attached.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import { isSettingsInitialized, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -100,5 +101,37 @@ describe("keys typed during an image paste", () => {
 		// The submission carries the image the paste attached.
 		expect(ctx.composer.pendingImages).toHaveLength(1);
 		expect(ctx.composer.text()).toBe("");
+	});
+});
+
+describe("an image the terminal pastes (OSC 5522)", () => {
+	it("shows its chip while the bytes arrive, keeps typing, and holds Enter and what follows until it lands", async () => {
+		const { ctx, term, submitted, enter } = setup();
+		const png = Buffer.from("image/png").toString("base64");
+		const osc = (metadata: string, payload?: string) =>
+			ctx.shell.input({
+				type: "osc",
+				raw: `\x1b]5522;type=read:${metadata}${payload === undefined ? "" : `;${payload}`}\x1b\\`,
+			});
+		osc("status=OK");
+		osc(`status=DATA:mime=${png}`);
+		osc("status=DONE");
+		const [chip] = ctx.composer.chips();
+		expect(ctx.composer.attachmentProgress(chip!)).toBeNull();
+
+		term.type("hi");
+		expect(ctx.composer.text()).toBe(`${chip!.label} hi`);
+		enter(false);
+		term.type("x");
+		expect(submitted).toEqual([]);
+		const attached = ctx.composer.whenAttached();
+
+		osc(`status=DATA:mime=${png}`, PNG_1X1.toString("base64"));
+		osc("status=DONE");
+		await attached;
+		expect(submitted).toHaveLength(1);
+		expect(submitted[0]).toMatch(/^\[Image #1, \d+x\d+\] hi$/);
+		// The key typed after Enter starts the next draft.
+		expect(ctx.composer.text()).toBe("x");
 	});
 });
