@@ -2,7 +2,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { Process, ProcessStatus } from "@oh-my-pi/pi-natives";
 import type { Subprocess } from "bun";
-import { getAgentDir, getProjectDir, MAIN_CONFIG_FILENAMES } from "./dirs";
+import { getAgentDir, MAIN_CONFIG_FILENAMES } from "./dirs";
+import { getDotenvProjectDir } from "./dotenv-pin";
 import { $env, filterChildShellEnv } from "./env";
 import { isExecutable } from "./executable";
 import { $which, $whichAll } from "./which";
@@ -29,22 +30,14 @@ let cachedCustomShellConfig: ShellConfig | null = null;
  * until the first refresh, so spawn environments are built from the live environment.
  */
 let capturedChildShellEnv: Record<string, string> | undefined;
-/**
- * Project whose dotenv values the spawn environment filters out: the one current
- * when it was first built or captured.
- * That is normally the launch project, whose dotenv files Bun and omp load into
- * `process.env`; a later session in another project must not receive them.
- */
-let spawnEnvProjectDir: string | undefined;
 
 /**
  * Build the spawn environment (cached).
  */
 function buildSpawnEnv(shell: string): Record<string, string> {
 	const noCI = $env.PI_BASH_NO_CI || $env.CLAUDE_BASH_NO_CI;
-	spawnEnvProjectDir ??= getProjectDir();
 	return {
-		...(capturedChildShellEnv ?? filterChildShellEnv(Bun.env, spawnEnvProjectDir)),
+		...(capturedChildShellEnv ?? filterChildShellEnv(Bun.env, getDotenvProjectDir())),
 		SHELL: shell,
 		GIT_EDITOR: "true",
 		GPG_TTY: "not a tty",
@@ -229,8 +222,7 @@ export function getShellConfig(customShellPath?: string, options: ShellConfigOpt
  * session-scoped variables; later writes reach child shells only at the next call.
  */
 export function refreshShellConfigCache(): void {
-	spawnEnvProjectDir ??= getProjectDir();
-	capturedChildShellEnv = filterChildShellEnv(Bun.env, spawnEnvProjectDir);
+	capturedChildShellEnv = filterChildShellEnv(Bun.env, getDotenvProjectDir());
 	cachedDefaultShellConfig = null;
 	cachedCustomShellConfig = null;
 }
@@ -242,7 +234,6 @@ export function refreshShellConfigCache(): void {
  */
 export function __resetShellConfigCacheForTests(): void {
 	capturedChildShellEnv = undefined;
-	spawnEnvProjectDir = undefined;
 	cachedDefaultShellConfig = null;
 	cachedCustomShellConfig = null;
 }
