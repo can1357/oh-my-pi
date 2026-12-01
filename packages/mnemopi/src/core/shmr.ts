@@ -23,7 +23,8 @@ export interface ShmrItem {
 	readonly confidence?: number;
 	readonly timestamp?: string;
 	readonly source?: string;
-	readonly embedding?: Vector;
+	/** The item's vector; `null` once the provider refused its text, so it is not sent again. */
+	readonly embedding?: Vector | null;
 }
 export interface Belief {
 	readonly subject: string;
@@ -147,11 +148,11 @@ export async function embed(text: string): Promise<Vector> {
  * the provider refused has none ({@link embedBatch}).
  */
 async function resolveItemVectors(items: readonly ShmrItem[]): Promise<(Vector | undefined)[]> {
-	const vectors: (Vector | undefined)[] = items.map(item => item.embedding);
+	const vectors: (Vector | undefined)[] = items.map(item => item.embedding ?? undefined);
 	const missingIndices: number[] = [];
 	const missingTexts: string[] = [];
 	for (let i = 0; i < items.length; i++) {
-		if (vectors[i] !== undefined) continue;
+		if (items[i]?.embedding !== undefined) continue;
 		missingIndices.push(i);
 		missingTexts.push(items[i]?.object ?? items[i]?.content ?? "");
 	}
@@ -466,7 +467,8 @@ export async function harmonize(
 		return vector === undefined ? item : { ...item, embedding: vector };
 	});
 	const itemVectors = await resolveItemVectors(seeded);
-	const candidates: ShmrItem[] = seeded.map((item, i) => ({ ...item, embedding: itemVectors[i] }));
+	// Resolved once: a refused item keeps `null`, so clustering and every harmony pass skip it.
+	const candidates: ShmrItem[] = seeded.map((item, i) => ({ ...item, embedding: itemVectors[i] ?? null }));
 	const clusters = (await clusterBySimilarity(candidates, similarityThreshold)).filter(
 		cluster => cluster.length >= SHMR_MIN_CLUSTER_SIZE,
 	);
