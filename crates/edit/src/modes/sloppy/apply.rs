@@ -12,11 +12,11 @@ use std::{
 	path::Path,
 };
 
-use omp_ast::block::standalone_block_at;
+use omp_ast::{SupportLang, block::standalone_block_at};
 
 use super::{
 	parse::{
-		decode_literal_markers, find_opener, has_marker_lines, missing_unmarked_lines,
+		ParsedSection, decode_literal_markers, find_opener, has_marker_lines, missing_unmarked_lines,
 		operation_payload, parse_section,
 	},
 	types::{
@@ -27,21 +27,64 @@ use super::{
 	},
 };
 use crate::{
+	engine::Location,
 	error::{EditError, Rejection},
 	fuzzy::{PatternDistance, levenshtein_within},
 	store::{EditStore, payload_hash},
 	text::normalize_unicode,
 };
 
+/// What an apply is for, which decides how much work its failures get and
+/// whether it may write session state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApplyPass {
+	/// The real apply: records no-op repeats in the store, and re-locates the
+	/// rejected operations in the final text for their reports.
+	Stage,
+	/// The final preview of complete arguments: reads the store, never
+	/// writes it, and reports only whether the text changed.
+	Preview,
+	/// A preview of arguments still streaming: like [`Self::Preview`], plus a
+	/// trailing `*** Find` without its `*** Replace` is dropped instead of
+	/// run through the recovery ladder, and failures are not explained (no
+	/// closest-match search, no file excerpts), since every one is
+	/// discarded.
+	Streaming,
+}
+
+impl ApplyPass {
+	pub const fn streaming(self) -> bool {
+		matches!(self, Self::Streaming)
+	}
+}
+
 /// State shared by every operation in one file section.
 pub struct ApplyContext<'a> {
 	pub path:      &'a str,
 	pub notes:     &'a mut Vec<String>,
 	pub store:     &'a EditStore,
-	pub canonical: &'a Path,
-	/// The payload is still streaming: a trailing `*** Find` without its
-	/// `*** Replace` is dropped instead of run through the recovery ladder.
-	pub streaming: bool,
+	pub canonical: &'a Location,
+	pub pass:      ApplyPass,
+}
+
+/// One text operations are located in, normalized at most once however many
+/// operations (and recovery attempts) search it.
+pub(crate) struct Haystack<'a> {
+	pub content: &'a str,
+	normalized:  OnceCell<NormalizedText>,
+	/// Failures need only be told apart, not explained: skip the
+	/// closest-match search and the file excerpts.
+	pub quick:   bool,
+}
+
+impl<'a> Haystack<'a> {
+	pub(crate) const fn new(content: &'a str, quick: bool) -> Self {
+		Self { content, normalized: OnceCell::new(), quick }
+	}
+
+	pub(crate) fn normalized(&self) -> &NormalizedText {
+		self.normalized.get_or_init(|| normalize_text(self.content))
+	}
 }
 
 /// Normalize matching text while retaining source byte boundaries.
@@ -1034,38 +1077,99 @@ fn display_fragment(text: &str) -> String {
 	serde_json::to_string(&compact).expect("string serializes")
 }
 
-fn first_literal(pattern: &ParsedPattern) -> Option<(&str, &str)> {
-	pattern.tokens.iter().find_map(|token| match token {
-		PatternToken::Literal { text, normalized } => Some((text.as_str(), normalized.as_str())),
-		PatternToken::Gap { .. } => None,
-	})
-}
-
 fn no_match_error(
-	content: &str,
+	haystack: &Haystack<'_>,
 	pattern: &ParsedPattern,
 	operation: &Operation,
 	operation_number: usize,
 	path: &str,
 ) -> EditError {
-	let normalized = normalize_text(content);
-	let (literal, needle) =
-		first_literal(pattern).unwrap_or((&operation.pattern_text, &operation.pattern_text));
-	let occurrences = exact_occurrences(&normalized.text, needle);
-	let closest = closest_fragment(content, needle);
-	let (reason, offset) = if occurrences.is_empty() {
-		(format!("Failed fragment: {} has 0 occurrences.", display_fragment(literal)), closest.1)
+	let content = haystack.content;
+	let normalized = haystack.normalized();
+	let mut literals = pattern
+		.tokens
+		.iter()
+		.filter_map(|token| match token {
+			PatternToken::Literal { text, normalized } => Some((text.as_str(), normalized.as_str())),
+			PatternToken::Gap { .. } => None,
+		})
+		.collect::<Vec<_>>();
+	if literals.is_empty() {
+		literals.push((&operation.pattern_text, &operation.pattern_text));
+	}
+	// A fragment keeps the newline joining it to a `…`; never show it.
+	let shown = |text: &str| display_fragment(text.trim_matches(['\n', '\r']));
+	let found = literals
+		.iter()
+		.map(|(_, needle)| exact_occurrences(&normalized.text, needle))
+		.collect::<Vec<_>>();
+	// Name the fragment that fails: the first one the file lacks, else the
+	// first one that never follows the fragment before it, else the last one,
+	// which the matcher would not take as the span's end.
+	let (index, failed) = if let Some(missing) = found.iter().position(Vec::is_empty) {
+		(missing, "has 0 occurrences".to_owned())
 	} else {
-		(
-			format!("Failed fragment: {} could not align.", display_fragment(literal)),
-			source_start(&normalized, occurrences[0].start, 0),
-		)
+		let mut floor = 0;
+		let stuck = found.iter().position(|occurrences| {
+			let next = occurrences
+				.iter()
+				.find(|occurrence| occurrence.start >= floor);
+			if let Some(next) = next {
+				floor = next.end;
+			}
+			next.is_none()
+		});
+		let last = literals.len() - 1;
+		match stuck {
+			Some(index) => (index, format!("never follows {}", shown(literals[index - 1].0))),
+			None if literals.len() == 1 => (0, "could not align".to_owned()),
+			None
+				if pattern
+					.tokens
+					.iter()
+					.any(|token| matches!(token, PatternToken::Gap { block: Some(_), .. })) =>
+			{
+				let repeats = match found[last].len() {
+					1 => String::new(),
+					count => format!(", and its {count} occurrences leave the range's end open"),
+				};
+				(
+					last,
+					format!(
+						"could not align: after {}, it is never the whole line closing the block that \
+						 line opens{repeats}",
+						shown(literals[0].0)
+					),
+				)
+			},
+			None => (
+				last,
+				"could not align: every fragment occurs in order, but not as one span this Find \
+				 describes (a … inside a line never crosses lines)"
+					.to_owned(),
+			),
+		}
 	};
+	let (literal, needle) = literals[index];
+	let occurrences = if found[index].is_empty() {
+		&found[index]
+	} else {
+		&found[0]
+	};
+	let reason = format!("Failed fragment: {} {failed}.", shown(literal));
 	let first = if operation.all {
 		format!("Operation {operation_number} (all) found 0 matches in {path}. {reason}")
 	} else {
 		format!("Operation {operation_number} did not match {path}. {reason}")
 	};
+	if haystack.quick {
+		return EditError::matched(first);
+	}
+	// Scores every line of the file: only for failures someone reads.
+	let closest = closest_fragment(content, needle);
+	let offset = occurrences
+		.first()
+		.map_or(closest.1, |occurrence| source_start(normalized, occurrence.start, 0));
 	let missing = if has_marker_lines(&operation.source_pattern_text) {
 		let lines = missing_unmarked_lines(content, &operation.source_pattern_text);
 		if lines.is_empty() {
@@ -1238,14 +1342,15 @@ fn same_deletion(content: &str, (a, b): (usize, usize), (c, d): (usize, usize)) 
 }
 
 pub(crate) fn locate(
-	content: &str,
+	haystack: &Haystack<'_>,
 	pattern: &ParsedPattern,
 	operation: &Operation,
 	operation_number: usize,
 	path: &str,
 	exclusions: &[(usize, usize)],
 ) -> Result<Vec<Candidate>, EditError> {
-	let normalized = normalize_text(content);
+	let content = haystack.content;
+	let normalized = haystack.normalized();
 	let too_broad = || {
 		EditError::matched(format!(
 			"Operation {operation_number} pattern is too broad; add another distinctive {GAP} \
@@ -1259,7 +1364,11 @@ pub(crate) fn locate(
 		.any(|token| matches!(token, PatternToken::Gap { block: Some(_), .. }));
 	let mut result = CandidateResult { candidates: Vec::new(), overflow: false };
 	// A three-line range names its closing line. Never turn it back into
-	// an unrestricted gap after the closing-line checks reject every match.
+	// an unrestricted gap after the closing-line checks reject every match,
+	// unless that line is distinctive text the file holds once: then no nested
+	// or continued closer can stand in for it, wherever in its line the Find
+	// quoted it. A bare `}` never qualifies, even when `} else {` is its only
+	// occurrence.
 	let short_block = has_block
 		&& !marker_op
 		&& pattern.selection_pairs.is_empty()
@@ -1269,12 +1378,20 @@ pub(crate) fn locate(
 				if !pattern.edge_gaps.leading && !pattern.edge_gaps.trailing
 					&& !first.trim().contains('\n') && !last.trim().contains('\n')
 		);
+	let unique_closer = short_block
+		&& matches!(
+			pattern.tokens.last(),
+			Some(PatternToken::Literal { normalized: closer, .. })
+				if closer.len() >= 8
+					&& visible_identifier(closer)
+					&& exact_occurrences(&normalized.text, closer).len() == 1
+		);
 	for strict_blocks in [true, false] {
 		if strict_blocks && !has_block {
 			continue;
 		}
 		let collect = |mode, allow_punctuation| {
-			collect_candidates(content, &normalized, pattern, mode, allow_punctuation, strict_blocks)
+			collect_candidates(content, normalized, pattern, mode, allow_punctuation, strict_blocks)
 		};
 		let raw = collect(MatchMode::Raw, false);
 		if raw.overflow {
@@ -1289,21 +1406,21 @@ pub(crate) fn locate(
 				let candidates = exact
 					.into_iter()
 					.map(|occurrence| {
-						let match_start = source_start(&normalized, occurrence.start, 0);
-						let match_end = source_end(&normalized, occurrence.end, content.len());
+						let match_start = source_start(normalized, occurrence.start, 0);
+						let match_end = source_end(normalized, occurrence.end, content.len());
 						let fallback_start = occurrence.start + fallback.selection_start;
 						let fallback_end = occurrence.start + fallback.selection_end;
 						let start = if fallback.selection_start == fallback.normalized.len() {
 							match_end
 						} else {
-							source_start(&normalized, fallback_start, match_end)
+							source_start(normalized, fallback_start, match_end)
 						};
 						let end = if fallback.selection_end == fallback.normalized.len() {
 							match_end
 						} else if fallback.insertion {
-							source_start(&normalized, fallback_end, match_end)
+							source_start(normalized, fallback_end, match_end)
 						} else {
-							source_end(&normalized, fallback_end, match_end)
+							source_end(normalized, fallback_end, match_end)
 						};
 						Candidate {
 							start,
@@ -1343,7 +1460,7 @@ pub(crate) fn locate(
 		if result.overflow {
 			return Err(too_broad());
 		}
-		if short_block || !result.candidates.is_empty() {
+		if (short_block && !unique_closer) || !result.candidates.is_empty() {
 			break;
 		}
 	}
@@ -1376,7 +1493,7 @@ pub(crate) fn locate(
 		return Ok(candidates);
 	}
 	if candidates.is_empty() {
-		return Err(no_match_error(content, pattern, operation, operation_number, path));
+		return Err(no_match_error(haystack, pattern, operation, operation_number, path));
 	}
 	let deletion = match &operation.rewrite {
 		OperationRewrite::Explicit { text } => text.trim().is_empty() && !pattern.insertion,
@@ -2281,6 +2398,27 @@ fn trailing_all_flag(operation: &Operation, number: usize) -> Option<Operation> 
 	Some(every)
 }
 
+/// Rows of `content` a block `selector` opens on: its first line prefixes
+/// the row's text, and each line after it is the trimmed text of the next
+/// row in turn (the last one may be a prefix).
+pub(crate) fn opener_rows(content: &str, selector: &str) -> Vec<usize> {
+	let mut wanted = selector.lines().map(str::trim);
+	let prefix = wanted.next().unwrap_or_default();
+	let continued = wanted.collect::<Vec<_>>();
+	let lines = content.lines().collect::<Vec<_>>();
+	(0..lines.len())
+		.filter(|&row| {
+			lines[row].trim_start().starts_with(prefix)
+				&& continued.iter().enumerate().all(|(offset, wanted)| {
+					lines.get(row + 1 + offset).is_some_and(|line| {
+						let line = line.trim();
+						line == *wanted || offset + 1 == continued.len() && line.starts_with(wanted)
+					})
+				})
+		})
+		.collect()
+}
+
 /// A Block opener is literal, case-sensitive and line-local. It never takes
 /// the whitespace/fuzzy Find ladder: a near miss could move an entire member.
 fn locate_block(
@@ -2289,11 +2427,14 @@ fn locate_block(
 	operation: &Operation,
 	number: usize,
 ) -> Result<Candidate, EditError> {
+	if SupportLang::from_path(Path::new(path)).is_none() {
+		return Err(EditError::matched(format!(
+			"Operation {number}: block operations need a syntax grammar, and {path} has none. Use \
+			 *** Find with the block's first line, …, and its last line."
+		)));
+	}
 	let prefix = operation.pattern_text.trim();
-	let mut matches = content
-		.lines()
-		.enumerate()
-		.filter(|(_, line)| line.trim_start().starts_with(prefix));
+	let mut matches = opener_rows(content, &operation.pattern_text).into_iter();
 	let missing = || {
 		EditError::matched(format!(
 			"Operation {number}: no line starts with {prefix:?} in {path}. Use *** Find for a text \
@@ -2311,11 +2452,11 @@ fn locate_block(
 				))
 			})
 	};
-	let (first, _) = matches.next().ok_or_else(missing)?;
+	let first = matches.next().ok_or_else(missing)?;
 	let span = span_at(first)?;
 	let delete =
 		matches!(&operation.rewrite, OperationRewrite::Explicit { text } if text.is_empty());
-	let (start, end) = if let Some((next, _)) = matches.next() {
+	let (start, end) = if let Some(next) = matches.next() {
 		let ambiguous = || {
 			EditError::matched(format!(
 				"Operation {number}: more than one line in {path} starts with {prefix:?}. Use a \
@@ -2354,12 +2495,13 @@ fn locate_block(
 }
 
 fn locate_with_recovery(
-	content: &str,
+	haystack: &Haystack<'_>,
 	operation: &Operation,
 	number: usize,
 	path: &str,
 	exclusions: &[(usize, usize)],
 ) -> Result<(Operation, ParsedPattern, Vec<Candidate>), EditError> {
+	let content = haystack.content;
 	if operation.block {
 		let candidate = locate_block(content, path, operation, number)?;
 		return Ok((operation.clone(), literal_pattern(&operation.pattern_text, number)?, vec![
@@ -2367,17 +2509,17 @@ fn locate_with_recovery(
 		]));
 	}
 	let pattern = parse_pattern(&operation.pattern_text, number)?;
-	match locate(content, &pattern, operation, number, path, exclusions) {
+	match locate(haystack, &pattern, operation, number, path, exclusions) {
 		Ok(candidates) => {
 			let mut resolved = operation.clone();
 			if has_marker_lines(&operation.source_pattern_text) {
-				let normalized = normalize_text(content);
+				let normalized = haystack.normalized();
 				let raw =
-					collect_candidates(content, &normalized, &pattern, MatchMode::Raw, false, false);
+					collect_candidates(content, normalized, &pattern, MatchMode::Raw, false, false);
 				let lenient = raw.candidates.is_empty()
 					&& !collect_candidates(
 						content,
-						&normalized,
+						normalized,
 						&pattern,
 						MatchMode::Normalized,
 						false,
@@ -2392,7 +2534,7 @@ fn locate_with_recovery(
 		Err(original) => {
 			if original.to_string().contains(" is ambiguous: ")
 				&& let Some(every) = trailing_all_flag(operation, number)
-				&& let Ok(candidates) = locate(content, &pattern, &every, number, path, exclusions)
+				&& let Ok(candidates) = locate(haystack, &pattern, &every, number, path, exclusions)
 			{
 				return Ok((every, pattern, candidates));
 			}
@@ -2405,7 +2547,7 @@ fn locate_with_recovery(
 				};
 				let mut recovered = operation.clone();
 				recovered.pattern_text = candidate;
-				if let Ok(candidates) = locate(content, &pattern, &recovered, number, path, exclusions)
+				if let Ok(candidates) = locate(haystack, &pattern, &recovered, number, path, exclusions)
 				{
 					return Ok((recovered, pattern, candidates));
 				}
@@ -2414,7 +2556,7 @@ fn locate_with_recovery(
 				let Ok(pattern) = parse_pattern(&variant.pattern_text, number) else {
 					continue;
 				};
-				if let Ok(candidates) = locate(content, &pattern, &variant, number, path, exclusions) {
+				if let Ok(candidates) = locate(haystack, &pattern, &variant, number, path, exclusions) {
 					let partial_run = candidates.iter().any(|candidate| {
 						candidate.selection_spans.iter().any(|(start, end)| {
 							if start >= end {
@@ -2451,7 +2593,7 @@ fn normalized_index_at(normalized: &NormalizedText, raw_offset: usize) -> usize 
 }
 
 fn duplicate_collapse_span(
-	content: &str,
+	haystack: &Haystack<'_>,
 	candidate: &Candidate,
 	replacement: &str,
 ) -> Option<(usize, usize)> {
@@ -2460,9 +2602,10 @@ fn duplicate_collapse_span(
 	if rewrite.len() < MIN_OVERLAP || rewrite.len() > 5000 {
 		return None;
 	}
-	let normalized = normalize_text(content);
-	let match_start = normalized_index_at(&normalized, candidate.start);
-	let match_end = normalized_index_at(&normalized, candidate.end);
+	let content = haystack.content;
+	let normalized = haystack.normalized();
+	let match_start = normalized_index_at(normalized, candidate.start);
+	let match_end = normalized_index_at(normalized, candidate.end);
 	for overlap in (MIN_OVERLAP..=rewrite.len().min(match_start)).rev() {
 		if !normalized
 			.text
@@ -2540,25 +2683,36 @@ fn resolve_references(rewrite: &str, removed: &[Option<String>]) -> Result<Strin
 
 /// Records one apply's no-op in the store at most once, however many of its
 /// operations are rejected as no-ops, so a payload never counts as a repeat
-/// of itself.
+/// of itself. A preview only reads the count a real apply would record: the
+/// streaming and final previews of a payload must not count as its repeats.
 struct NoopTally<'a> {
 	store:     &'a EditStore,
-	canonical: &'a Path,
+	canonical: &'a Location,
 	payload:   u64,
+	pass:      ApplyPass,
 	recorded:  OnceCell<(u32, bool)>,
 }
 
 impl<'a> NoopTally<'a> {
-	const fn new(store: &'a EditStore, canonical: &'a Path, payload: u64) -> Self {
-		Self { store, canonical, payload, recorded: OnceCell::new() }
+	const fn new(
+		store: &'a EditStore,
+		canonical: &'a Location,
+		payload: u64,
+		pass: ApplyPass,
+	) -> Self {
+		Self { store, canonical, payload, pass, recorded: OnceCell::new() }
 	}
 
 	/// How often this payload has been a no-op in a row, and whether that
 	/// reached the escalation limit.
 	fn record(&self) -> (u32, bool) {
-		*self
-			.recorded
-			.get_or_init(|| self.store.record_noop(self.canonical, self.payload))
+		*self.recorded.get_or_init(|| {
+			if self.pass == ApplyPass::Stage {
+				self.store.record_noop(self.canonical, self.payload)
+			} else {
+				self.store.peek_noop(self.canonical, self.payload)
+			}
+		})
 	}
 }
 
@@ -2588,14 +2742,18 @@ fn no_op_error(
 	} else {
 		format!("Edits to {path} made no change.")
 	};
-	let grounding = preview.map_or_default(|(content, offset)| {
-		format!(
-			"\nYour rewrite normalized to text identical to these lines. Indentation-only changes \
-			 are applied verbatim; adjust the authored *** Replace if another whitespace change was \
-			 intended.\nCurrent file content near the closest match (no re-read needed):\n{}",
-			numbered_preview(content, offset)
-		)
-	});
+	let grounding =
+		preview
+			.filter(|_| !noop.pass.streaming())
+			.map_or_default(|(content, offset)| {
+				format!(
+					"\nYour rewrite normalized to text identical to these lines. Indentation-only \
+					 changes are applied verbatim; adjust the authored *** Replace if another \
+					 whitespace change was intended.\nCurrent file content near the closest match (no \
+					 re-read needed):\n{}",
+					numbered_preview(content, offset)
+				)
+			});
 	let hint = hint.map_or_default(|hint| format!("\n{hint}"));
 	EditError::rejected(Rejection::NoChange, format!("{base}{grounding}{hint}"))
 }
@@ -2710,6 +2868,51 @@ struct Plan {
 	last_match: usize,
 	/// Failures of the operations that did not plan, by operation number.
 	rejected:   Vec<(usize, EditError)>,
+	/// Operations the file already shows applied, with the line saying so.
+	applied:    Vec<(usize, String)>,
+}
+
+/// Why the file already shows `operation`'s edit: its Find is gone and its
+/// Replace occurs once, the way a re-sent edit that landed before leaves it.
+/// `None` when the Replace is too short or generic to tell, or merely part of
+/// a stale Find.
+fn already_applied(
+	haystack: &Haystack<'_>,
+	operation: &Operation,
+	number: usize,
+	path: &str,
+) -> Option<String> {
+	let OperationRewrite::Explicit { text } = &operation.rewrite else {
+		return None;
+	};
+	if operation.block
+		|| operation.all
+		|| operation.desired_state
+		|| has_marker_lines(&operation.source_pattern_text)
+		|| [GAP, SELECT_OPEN, SELECT_DIVIDER, SELECT_CLOSE]
+			.iter()
+			.any(|marker| text.contains(marker) || operation.pattern_text.contains(marker))
+	{
+		return None;
+	}
+	let normalized = haystack.normalized();
+	let replacement = normalize_text(text).text;
+	let find = normalize_text(&operation.pattern_text).text;
+	if replacement.len() < 12
+		|| !visible_identifier(&replacement)
+		|| find.contains(&replacement)
+		|| !exact_occurrences(&normalized.text, &find).is_empty()
+	{
+		return None;
+	}
+	let [only] = exact_occurrences(&normalized.text, &replacement)[..] else {
+		return None;
+	};
+	let line = line_number_at(haystack.content, source_start(normalized, only.start, 0));
+	Some(format!(
+		"Operation {number} is already applied: its *** Find text is not in {path}, and its *** \
+		 Replace text is, at line {line}. Nothing changed for it."
+	))
 }
 
 /// Locate the operations at `indices` against `content` and plan their edits.
@@ -2726,6 +2929,8 @@ fn plan_operations(
 	path: &str,
 	noop: &NoopTally<'_>,
 ) -> Plan {
+	// Every operation of the pass locates in the same text: normalize it once.
+	let haystack = Haystack::new(content, noop.pass.streaming());
 	let mut plan = Plan::default();
 	let mut queue = indices.to_vec();
 	let mut retried = HashSet::new();
@@ -2749,7 +2954,7 @@ fn plan_operations(
 			Vec::new()
 		};
 		let (operation, pattern, candidates) =
-			match locate_with_recovery(content, &operations[index], number, path, &exclusions) {
+			match locate_with_recovery(&haystack, &operations[index], number, path, &exclusions) {
 				Ok(value) => value,
 				Err(error)
 					if !retried.contains(&index) && error.to_string().contains(" is ambiguous: ") =>
@@ -2759,7 +2964,10 @@ fn plan_operations(
 					continue;
 				},
 				Err(error) => {
-					plan.rejected.push((number, error));
+					match already_applied(&haystack, &operations[index], number, path) {
+						Some(message) => plan.applied.push((number, message)),
+						None => plan.rejected.push((number, error)),
+					}
 					continue;
 				},
 			};
@@ -2768,7 +2976,7 @@ fn plan_operations(
 			plan.notes.push((number, note.clone()));
 		}
 		let planned = plan_operation(
-			content, operations, index, &operation, &pattern, candidates, removed, path, noop,
+			&haystack, operations, index, &operation, &pattern, candidates, removed, path, noop,
 			&mut plan,
 		);
 		if let Err(error) = planned {
@@ -2793,7 +3001,7 @@ fn plan_operations(
 	reason = "operation and pattern flags are distinct conditions"
 )]
 fn plan_operation(
-	content: &str,
+	haystack: &Haystack<'_>,
 	operations: &[Operation],
 	index: usize,
 	operation: &Operation,
@@ -2804,6 +3012,7 @@ fn plan_operation(
 	noop: &NoopTally<'_>,
 	plan: &mut Plan,
 ) -> Result<(), EditError> {
+	let content = haystack.content;
 	let number = index + 1;
 	if operation.whitespace_matched {
 		plan.notes.push((
@@ -2825,7 +3034,7 @@ fn plan_operation(
 		OperationRewrite::Paste { cut, at } => {
 			let anchor = &candidates[0];
 			let source = &operations[*cut - 1];
-			let (_, _, located) = locate_with_recovery(content, source, *cut, path, &[])?;
+			let (_, _, located) = locate_with_recovery(haystack, source, *cut, path, &[])?;
 			// A cut takes whole lines, however much of them its Find quoted.
 			let lines_start = insertion_offset(content, &located[0], Placement::Before);
 			let lines_end = insertion_offset(content, &located[0], Placement::After);
@@ -3134,7 +3343,7 @@ fn plan_operation(
 						continue;
 					}
 					if let Some((start, end)) =
-						duplicate_collapse_span(content, &candidate, &replacement)
+						duplicate_collapse_span(haystack, &candidate, &replacement)
 					{
 						plan.edits.push(PlannedEdit {
 							start,
@@ -3266,6 +3475,29 @@ pub(super) fn join_failures(failures: impl IntoIterator<Item = EditError>) -> Op
 	Some(remessage(first, |_| messages.join("\n\n")))
 }
 
+const RESTATED_FIND: &str = "Its *** Replace repeats its *** Find exactly, so it was not located. \
+                             To add lines next to that text, use *** Insert After or *** Insert \
+                             Before with only the new lines; otherwise drop the operation.";
+
+/// Whether `operation` replaces its Find with the very same text: a plain
+/// literal pair with nothing a recovery or marker could make differ.
+fn restates_find(operation: &Operation) -> bool {
+	let OperationRewrite::Explicit { text } = &operation.rewrite else {
+		return false;
+	};
+	!operation.block
+		&& !operation.desired_state
+		&& !operation.assumed_deletion
+		&& operation.recovery_note.is_none()
+		&& !text.trim().is_empty()
+		&& *text == operation.pattern_text
+		&& operation.pattern_text == operation.source_pattern_text
+		&& !has_marker_lines(&operation.source_pattern_text)
+		&& ![GAP, SELECT_OPEN, SELECT_DIVIDER, SELECT_CLOSE]
+			.iter()
+			.any(|marker| text.contains(marker))
+}
+
 /// One section's outcome once every operation that locates has applied.
 #[derive(Debug)]
 pub enum Applied {
@@ -3292,8 +3524,9 @@ fn apply_operations(
 	input: &str,
 	context: &mut ApplyContext<'_>,
 ) -> Result<Applied, EditError> {
-	let operations = parse_section(input, content, context.path, context.streaming)?;
-	let noop = NoopTally::new(context.store, context.canonical, payload_hash(input));
+	let ParsedSection { operations, rejected: unparsed, notes: parse_notes } =
+		parse_section(input, content, context.path, context.pass.streaming())?;
+	let noop = NoopTally::new(context.store, context.canonical, payload_hash(input), context.pass);
 	let overlap_note = |later: usize, earlier: usize| {
 		format!(
 			"Note: operation {later} overlaps operation {earlier}, so it was located in the file as \
@@ -3304,9 +3537,30 @@ fn apply_operations(
 	let mut text = content.to_owned();
 	let mut notes = Vec::new();
 	let mut deletions = BTreeMap::new();
-	let mut rejected = BTreeMap::new();
+	let mut rejected = unparsed.into_iter().collect::<BTreeMap<_, _>>();
+	// Operations the file already shows applied: notes beside other edits,
+	// the failure when nothing else changes.
+	let mut already = BTreeMap::new();
+	// A Replace that restates its Find byte for byte changes nothing wherever
+	// it lands: reject it before locating anything.
+	for (index, operation) in operations.iter().enumerate() {
+		if !rejected.contains_key(&(index + 1)) && restates_find(operation) {
+			// A plain substring search grounds the report without the matcher.
+			let at = content
+				.find(&operation.pattern_text)
+				.map(|offset| (content, offset));
+			rejected.insert(
+				index + 1,
+				no_op_error(context.path, &noop, Some(index + 1), at, None, Some(RESTATED_FIND)),
+			);
+		}
+	}
+	// Operations rejected before planning: never located, here or below.
+	let settled = rejected.keys().copied().collect::<BTreeSet<_>>();
 	let mut last_match = None;
-	let mut pending = (0..operations.len()).collect::<Vec<_>>();
+	let mut pending = (0..operations.len())
+		.filter(|index| !settled.contains(&(index + 1)))
+		.collect::<Vec<_>>();
 	// Operation number withheld from the previous pass → the earlier
 	// operation it overlapped.
 	let mut overlapped = BTreeMap::<usize, usize>::new();
@@ -3322,6 +3576,7 @@ fn apply_operations(
 			};
 			rejected.insert(number, error);
 		}
+		already.extend(plan.applied.drain(..));
 		last_match.get_or_insert(plan.last_match);
 		plan.edits.sort_by_key(|edit| (edit.start, edit.end));
 		let mut deferred = BTreeMap::new();
@@ -3354,6 +3609,9 @@ fn apply_operations(
 		overlapped = deferred;
 	}
 	if text == content {
+		for (number, message) in already {
+			rejected.insert(number, EditError::rejected(Rejection::NoChange, message));
+		}
 		let error = join_failures(rejected.into_values()).unwrap_or_else(|| {
 			no_op_error(
 				context.path,
@@ -3366,18 +3624,33 @@ fn apply_operations(
 		});
 		return Ok(Applied::Unchanged(error));
 	}
-	// A rejected operation that would now apply keeps the failure it hit.
+	if context.pass != ApplyPass::Stage {
+		// Previews show the changed text only; the rejections are never read.
+		return Ok(Applied::Changed { text, rejected: None });
+	}
+	// Re-locate each failure in the final text so its report quotes the file
+	// as written; a rejected operation that would now apply keeps the failure
+	// it hit.
 	let rejected = join_failures(rejected.into_iter().map(|(number, error)| {
+		if settled.contains(&number) {
+			return error;
+		}
 		plan_operations(&text, &operations, &[number - 1], &mut removed.clone(), context.path, &noop)
 			.rejected
 			.pop()
 			.map_or(error, |(_, error)| error)
 	}));
 	context.store.reset_noop(context.canonical);
+	context.notes.extend(parse_notes);
 	context
 		.notes
 		.extend(notes.into_iter().map(|(_, note)| note));
 	context.notes.extend(deletions.into_values());
+	context.notes.extend(
+		already
+			.into_values()
+			.map(|message| format!("Note: {}", message.replacen("Operation", "operation", 1))),
+	);
 	Ok(Applied::Changed { text, rejected })
 }
 
@@ -3393,4 +3666,11 @@ pub fn apply_sloppy(
 ) -> Result<Applied, EditError> {
 	apply_operations(content, input, &mut context)
 		.map_err(|error| remessage(error, |message| format!("{PARSE_FAILURE_NOTICE}\n{message}")))
+}
+
+/// [`apply_sloppy`] for one file of a multi-file payload: a section that does
+/// not parse is rejected like a file whose every operation failed, so the
+/// payload's other files still apply.
+pub(super) fn apply_section(content: &str, input: &str, mut context: ApplyContext<'_>) -> Applied {
+	apply_operations(content, input, &mut context).unwrap_or_else(Applied::Unchanged)
 }

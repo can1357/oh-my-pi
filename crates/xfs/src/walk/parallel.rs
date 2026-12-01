@@ -71,7 +71,7 @@ pub(crate) trait Sink: Send + Sync + 'static {
 	/// One worker's state, kept across the directories it settles (buffers,
 	/// scanners).
 	type State: Send + 'static;
-	/// Kept entries are stored, so every entry path goes to the arena.
+	/// Kept entries are stored, their paths in the arena.
 	const COLLECTS: bool;
 	/// Batches carry the directory they were listed from, when the walk may
 	/// keep handles open, so consumers can open files relative to it.
@@ -218,6 +218,9 @@ pub(super) struct Shared {
 	/// panicked, the output channel closed, or the caller set the [`Stop`]
 	/// it kept a clone of.
 	halt:      Stop,
+	/// The [`Stop::scope`] the walk started under, read but never set: it
+	/// is shared with every other walk in that scope.
+	scoped:    Option<Stop>,
 	/// A visitor panicked.
 	panicked:  AtomicBool,
 	errors:    Mutex<Vec<DirError>>,
@@ -240,7 +243,7 @@ impl Shared {
 	}
 
 	fn halted(&self) -> bool {
-		self.halt.stopped()
+		self.halt.stopped() || self.scoped.as_ref().is_some_and(Stop::stopped)
 	}
 
 	fn halt(&self) {
@@ -413,7 +416,7 @@ struct Scratch<S> {
 	state:   S,
 	/// Absolute path scratch (cache keys, opens by path, [`Worker::abs`]).
 	abs:     PathBuf,
-	/// Volatile path of a visited entry that is not retained.
+	/// Path of the entry being visited; copied into `arena` once kept.
 	rel:     Vec<u8>,
 	/// Ignore-matching scratch.
 	ign:     Vec<u8>,
@@ -573,8 +576,11 @@ pub(super) async fn start<K: Sink>(
 ) -> Result<Started<K>, WalkError> {
 	// The caller's flag when it kept a clone, so dropping it ends the walk in
 	// the caller's own frame rather than when a worker next polls this task.
-	let shared =
-		Arc::new(Shared { halt: opts.stop.clone().unwrap_or_default(), ..Shared::default() });
+	let shared = Arc::new(Shared {
+		halt: opts.stop.clone().unwrap_or_default(),
+		scoped: Stop::scoped(),
+		..Shared::default()
+	});
 	let halt = Halt(Arc::clone(&shared));
 	let (fs, given, opts) = (fs.clone(), root.to_path_buf(), opts.clone());
 	let begun = tokio::spawn(async move {
@@ -804,6 +810,10 @@ impl<K: Sink> Ctx<K> {
 	/// halted. Unreadable directories are reported.
 	async fn chain(&self, st: &mut Scratch<K::State>, mut job: Job) {
 		loop {
+			// Native listings never suspend, and the queue hands over jobs
+			// without waiting: spend the task's coop budget so the walk's
+			// consumer, an abort and other tasks still get the worker.
+			tokio::task::consume_budget().await;
 			if self.shared.halted() {
 				break;
 			}
@@ -940,10 +950,14 @@ impl<K: Sink> Ctx<K> {
 		let ignores = match &self.ignorer {
 			None => None,
 			Some(_) if names.is_empty() => Some(DirIgnores::default()),
-			Some(ignorer) => Some(
-				DirIgnores::load(&mut st.session, &dir, names, ignorer.sources(), stamp.is_some())
-					.await,
-			),
+			Some(ignorer) => {
+				join_into(&self.fs, &self.root, rel, &mut st.abs);
+				let sources = ignorer.sources();
+				Some(
+					DirIgnores::load(&mut st.session, &dir, &st.abs, names, sources, stamp.is_some())
+						.await,
+				)
+			},
 		};
 		let frame = match &ignores {
 			Some(ignores) => ignores.frame(frame.as_ref(), names, rel),
@@ -990,6 +1004,12 @@ impl<K: Sink> Ctx<K> {
 			items.reserve(listing.len());
 		}
 		let mut collected = 0usize;
+		volatile.clear();
+		if !rel.is_empty() {
+			volatile.extend_from_slice(rel);
+			volatile.push(b'/');
+		}
+		let stem = volatile.len();
 		let mut held: Option<Arc<Held>> = None;
 		for record in listing.records() {
 			if self.shared.halted() {
@@ -1010,30 +1030,15 @@ impl<K: Sink> Ctx<K> {
 				mtime = Some(info.stamp.mtime);
 			}
 			let is_dir = file_type == FileType::Dir;
-			let kept = (K::COLLECTS || (is_dir && descend)).then(|| {
-				if rel.is_empty() {
-					arena.push(&[name])
-				} else {
-					arena.push(&[rel, b"/", name])
-				}
-			});
-			let path: &[u8] = if let Some(bytes) = kept {
-				// SAFETY: the arena outlives the walk.
-				unsafe { bytes.get() }
-			} else {
-				volatile.clear();
-				if !rel.is_empty() {
-					volatile.extend_from_slice(rel);
-					volatile.push(b'/');
-				}
-				volatile.extend_from_slice(name);
-				volatile.as_slice()
-			};
+			volatile.truncate(stem);
+			volatile.extend_from_slice(name);
+			let path = volatile.as_slice();
 			if let Some(ignorer) = &self.ignorer
 				&& ignorer.ignored(frame.map(|frame| &**frame), path, is_dir, ign)
 			{
 				continue;
 			}
+			let mut kept = None;
 			let mut entry = Entry { path, file_type, depth, size, mtime };
 			let mut worker = Worker { fs: &self.fs, root: &self.root, abs: &mut *abs };
 			match self.sink.visit(&mut worker, &mut entry, &mut batch) {
@@ -1044,9 +1049,9 @@ impl<K: Sink> Ctx<K> {
 				Action::SkipDir => continue,
 				Action::Skip => {},
 				Action::Continue => {
-					if K::COLLECTS
-						&& let Some(bytes) = kept
-					{
+					if K::COLLECTS {
+						let bytes = arena.push(&[path]);
+						kept = Some(bytes);
 						let stored = Stored {
 							path: bytes,
 							file_type: entry.file_type,
@@ -1067,7 +1072,7 @@ impl<K: Sink> Ctx<K> {
 			if !is_dir || !descend || self.fences.contains(path) {
 				continue;
 			}
-			let Some(bytes) = kept else { continue };
+			let bytes = kept.unwrap_or_else(|| arena.push(&[path]));
 			// A linked directory opens by path: `open_child` refuses symlinks.
 			let parent = match dir {
 				Some(dir) if record.file_type != FileType::Symlink => {

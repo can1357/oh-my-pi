@@ -3,7 +3,7 @@ import * as path from "node:path";
 
 import { untilAborted } from "@oh-my-pi/pi-utils";
 import type { HTTPRequest, HTTPResponse, Page } from "puppeteer-core";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "../tool-errors";
 
 /** Maximum number of request records retained per tab; the oldest are evicted first. */
 export const REQUEST_LOG_LIMIT = 200;
@@ -334,21 +334,12 @@ export class BrowserNetworkManager {
 
 	/** Return JSON-safe descriptions of every registered route. */
 	routes(): NetworkRouteDescription[] {
-		return this.#routes.map(route => ({
-			pattern:
-				typeof route.pattern === "string"
-					? route.pattern
-					: { source: route.pattern.source, flags: route.pattern.flags },
-			options: cloneRouteOptions(route.options),
-		}));
+		return this.#routes.map(describeRoute);
 	}
 
 	/** Query the bounded request log. */
 	requests(options: NetworkRequestsOptions = {}): NetworkRequestRecord[] {
-		const limit = normalizeLimit(options.limit);
-		let records = this.#records.filter(record => matchesRequest(record, options));
-		if (limit !== undefined) records = records.slice(-limit);
-		const result = records.map(record => toPublicRecord(record, true));
+		const result = listRequests(this.#records, options);
 		if (options.clear) this.clearRequests();
 		return result;
 	}
@@ -388,10 +379,7 @@ export class BrowserNetworkManager {
 
 	/** Begin collecting subsequent request-log entries for a HAR file. */
 	harStart(content: HarContentPolicy = "none"): void {
-		if (content !== "none" && content !== "text" && content !== "all") {
-			throw new ToolError('tab.harStart() content must be "text", "all", or "none"');
-		}
-		if (this.#harSession) throw new ToolError("A HAR recording is already active on this tab");
+		assertHarStartable(content, this.#harSession !== undefined);
 		this.#harSession = { content, startSeq: this.#nextSeq, startedAt: Date.now() };
 	}
 
@@ -623,7 +611,7 @@ export function normalizeRouteOptions(options: NetworkRouteOptions): NetworkRout
 }
 
 /** Deep-enough copy of route options for JSON-safe reporting. */
-export function cloneRouteOptions(options: NetworkRouteOptions): NetworkRouteOptions {
+function cloneRouteOptions(options: NetworkRouteOptions): NetworkRouteOptions {
 	return {
 		...options,
 		headers: options.headers ? { ...options.headers } : undefined,
@@ -661,6 +649,28 @@ export function routeResponse(options: NetworkRouteOptions): {
 		contentType,
 		body,
 	};
+}
+
+/** JSON-safe description of a registered route, as `tab.routes()` lists it on every backend. */
+export function describeRoute(route: {
+	pattern: NetworkPattern;
+	options: NetworkRouteOptions;
+}): NetworkRouteDescription {
+	return {
+		pattern:
+			typeof route.pattern === "string"
+				? route.pattern
+				: { source: route.pattern.source, flags: route.pattern.flags },
+		options: cloneRouteOptions(route.options),
+	};
+}
+
+/** Throw unless `tab.harStart()` may begin: `content` is a known policy and no recording is `active`. */
+export function assertHarStartable(content: HarContentPolicy, active: boolean): void {
+	if (content !== "none" && content !== "text" && content !== "all") {
+		throw new ToolError('tab.harStart() content must be "text", "all", or "none"');
+	}
+	if (active) throw new ToolError("A HAR recording is already active on this tab");
 }
 
 /** Reject empty glob strings and non-RegExp patterns, naming `label` (e.g. `tab.route`) in the error. */
@@ -743,6 +753,17 @@ function normalizeStringList(value: string | string[] | undefined): string[] | u
 	return (Array.isArray(value) ? value : [value]).map(item => String(item));
 }
 
+/** The `tab.requests()` listing of `records`: filtered, the last `limit` kept, credential headers redacted. */
+export function listRequests(
+	records: readonly NetworkRequestRecord[],
+	options: NetworkRequestsOptions,
+): NetworkRequestRecord[] {
+	const limit = normalizeLimit(options.limit);
+	let matched = records.filter(record => matchesRequest(record, options));
+	if (limit !== undefined) matched = matched.slice(-limit);
+	return matched.map(record => toPublicRecord(record));
+}
+
 /** Validate the `tab.requests()` limit: `undefined` or a non-negative integer. */
 export function normalizeLimit(limit: number | undefined): number | undefined {
 	if (limit === undefined) return undefined;
@@ -751,10 +772,10 @@ export function normalizeLimit(limit: number | undefined): number | undefined {
 	return limit;
 }
 
-/** Headers whose values are credentials: `tab.requests()` lists them as `[redacted]`; `tab.request(id)` has them. */
+/** Headers whose values are credentials: `tab.requests()` and `tab.request(id)` both list them as `[redacted]`. */
 const CREDENTIAL_HEADERS = new Set(["cookie", "set-cookie", "authorization", "proxy-authorization"]);
 
-function redactCredentialHeaders(headers: Record<string, string>): Record<string, string> {
+export function redactCredentialHeaders(headers: Record<string, string>): Record<string, string> {
 	const redacted: Record<string, string> = {};
 	for (const name in headers) {
 		redacted[name] = CREDENTIAL_HEADERS.has(name.toLowerCase()) ? "[redacted]" : headers[name]!;
@@ -763,11 +784,10 @@ function redactCredentialHeaders(headers: Record<string, string>): Record<string
 }
 
 /**
- * A detached copy of the public fields of `record` (backend bookkeeping dropped). `redact` replaces credential
- * header values, for the metadata listing.
+ * A detached copy of the public fields of `record` (backend bookkeeping dropped), with credential header values
+ * replaced by `[redacted]`.
  */
-export function toPublicRecord(record: NetworkRequestRecord, redact = false): NetworkRequestRecord {
-	const copyHeaders = redact ? redactCredentialHeaders : (headers: Record<string, string>) => ({ ...headers });
+export function toPublicRecord(record: NetworkRequestRecord): NetworkRequestRecord {
 	return {
 		id: record.id,
 		seq: record.seq,
@@ -779,8 +799,8 @@ export function toPublicRecord(record: NetworkRequestRecord, redact = false): Ne
 		ok: record.ok,
 		failureText: record.failureText,
 		durationMs: record.durationMs,
-		requestHeaders: copyHeaders(record.requestHeaders),
-		responseHeaders: record.responseHeaders ? copyHeaders(record.responseHeaders) : undefined,
+		requestHeaders: redactCredentialHeaders(record.requestHeaders),
+		responseHeaders: record.responseHeaders ? redactCredentialHeaders(record.responseHeaders) : undefined,
 		sizes: { ...record.sizes },
 	};
 }

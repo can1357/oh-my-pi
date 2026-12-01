@@ -5,7 +5,11 @@
 //! - `timeout`: runs its command in a labeled subshell
 //!   ([`ShellApi::run_subshell_in`]), signals that tree at the deadline
 //!   ([`SigTarget::Label`](crate::bash::SigTarget::Label)), waits for it and
-//!   the externals it started, and escalates to `KILL` after `-k`.
+//!   the externals it started, and escalates to `KILL` after `-k`. Once its
+//!   command ended it kills what that left running ([`SpawnLog::sweep`]).
+//! - `time` with options (`-l`, `-v`, `-p`): runs its command in a subshell and
+//!   reports the times and resource usage of the externals it waited for
+//!   ([`crate::bash::ProcUsage`]), as macOS and GNU `/usr/bin/time` do.
 //! - `nohup`: runs its command in a detached tree ([`Lineage::detached`]): the
 //!   shell's cancel spares it and the spawner leaves its externals running when
 //!   the shell is torn down.
@@ -33,18 +37,26 @@
 mod extra;
 mod git;
 mod nohup;
+mod time;
 mod timeout;
 mod urlmap;
 
 use std::{collections::VecDeque, sync::Arc, task::Waker, time::Duration};
+#[cfg(unix)]
+use std::{
+	io,
+	task::{Context, Poll},
+};
 
 use bstr::{BStr, BString, ByteSlice};
 use parking_lot::Mutex;
 
+#[cfg(unix)]
+use crate::bash::{ExitStatus, ProcEvent, Signal};
 use crate::{
 	bash::{
-		CallId, CallOutcome, ControlHandle, Cx, IoPoll, Lineage, NativeRef, RunId, Script, Shell,
-		ShellApi, ToolCall, ToolRef,
+		CallId, CallOutcome, ControlHandle, Cx, ExtProc, IoPoll, Lineage, NativeRef, ProcUsage,
+		RunId, Script, Shell, ShellApi, ToolCall, ToolRef,
 	},
 	commands::CommandSlot,
 	extras::{ExtrasGate, ReportedError, Speech},
@@ -58,31 +70,40 @@ const GIT: ToolRef = ToolRef(3);
 /// Every extra that runs command lines; `argv[0]` names it.
 const EXTRA: ToolRef = ToolRef(4);
 const URLMAP: ToolRef = ToolRef(5);
+const TIME: ToolRef = ToolRef(6);
 
 /// pi's tools other than the extras, by name; [`ToolConfig::lookup`] offers
 /// `nohup` and `git` only when the session's switches turn them on.
-const TOOLS: [(&str, ToolRef); 4] =
-	[("timeout", TIMEOUT), ("urlmap", URLMAP), ("nohup", NOHUP), ("git", GIT)];
+const TOOLS: [(&str, ToolRef); 5] =
+	[("time", TIME), ("timeout", TIMEOUT), ("urlmap", URLMAP), ("nohup", NOHUP), ("git", GIT)];
 
 /// The switch that hands `nohup` to the system binary.
 const NOHUP_OFF: &str = "PI_DISABLE_NOHUP_BUILTIN";
 
 /// The commands pi adds to bash's own builtins, sorted.
 ///
-/// `timeout`, `urlmap`, `nohup` and the extras [`ExtrasGate`] offers, in a
-/// shell whose starting environment turns on the switches `on` names
-/// ([`flag_on`] of their values). Not `git`, whose layers wrap the binary.
+/// `time`, `timeout`, `urlmap`, `nohup` and the extras [`ExtrasGate`]
+/// offers, in a shell whose starting environment turns on the switches `on`
+/// names ([`flag_on`] of their values). Not `git`, whose layers wrap the
+/// binary.
 /// omp's bash tool lists them to the model.
 pub fn builtins(on: impl Fn(&str) -> bool) -> Vec<&'static str> {
 	let extras = ExtrasGate::from_switches(&on);
 	let mut names: Vec<&'static str> = omp_builtins::extras::extras()
 		.filter(|&(name, kind)| extras.allows(name, kind))
 		.map(|(name, _)| name)
-		.chain(["timeout", "urlmap"])
+		.chain(["time", "timeout", "urlmap"])
 		.chain((!on(NOHUP_OFF)).then_some("nohup"))
 		.collect();
 	names.sort_unstable();
 	names
+}
+
+/// Whether tool `name` was given an option it does not implement, so
+/// `PATH`'s program of that name runs instead
+/// ([`crate::bash::Host::defers_to_path`]): `time -o file`.
+pub fn lacks_option(name: &BStr, argv: &[BString]) -> bool {
+	name == "time" && time::lacks_option(argv)
 }
 
 /// Every name [`ToolConfig::lookup`] or [`ToolConfig::native_extra`] can
@@ -112,7 +133,8 @@ pub struct ToolConfig {
 	pub vfs:            Option<VfsFs>,
 	/// pi's extras the shell offers (`PI_DISABLE_UUTILS_*`).
 	pub extras:         ExtrasGate,
-	/// Where the extras that run command lines run; without one they fail.
+	/// Where pi's extras run, and with it the extras that run command lines;
+	/// without one those fail.
 	pub runtime:        Option<tokio::runtime::Handle>,
 	/// The reported-error flag of the command in flight, for the extras.
 	pub reported_error: ReportedError,
@@ -159,8 +181,16 @@ impl ToolConfig {
 			Some(NOHUP) => self.nohup.then_some(NOHUP),
 			Some(GIT) => self.git.any().then_some(GIT),
 			Some(tool) => Some(tool),
-			None => self.extras.runs_commands(name).then_some(EXTRA),
+			None => self.extra(name),
 		}
+	}
+
+	/// The tool `name` resolves to when it is an offered extra that runs
+	/// command lines (`env`, `xargs`, `find`, `awk`, `perl`, …), not one of
+	/// pi's other tools: what a process shell offers
+	/// ([`crate::process::NativeHost::offer_extras`]).
+	pub fn extra(&self, name: &BStr) -> Option<ToolRef> {
+		self.extras.runs_commands(name).then_some(EXTRA)
 	}
 
 	/// The extra `name` resolves to when it is an offered extra that runs
@@ -186,20 +216,84 @@ impl ToolConfig {
 	}
 }
 
-/// The externals spawned in labeled subshell trees: `(label, pid)`.
+/// The externals spawned in labeled subshell trees, and which trees `time`
+/// measures.
 ///
-/// The host records each spawn whose [`Lineage::label`] is set
-/// ([`SpawnLog::record`]); `timeout` waits for and escalates on its own. Cheap
-/// to clone; clones share the log.
+/// The host hands each spawn whose [`Lineage::label`] is set to
+/// [`SpawnLog::track`]. `timeout` waits for those externals, escalates on them
+/// and kills what they leave running ([`SpawnLog::sweep`]); the externals of an
+/// ended tool pass to the tool it ran in ([`SpawnLog::adopt`]). The host spawns
+/// the externals of measured labels for measurement ([`SpawnLog::measured`]).
+/// Cheap to clone; clones share the log.
 #[derive(Clone, Default)]
-pub struct SpawnLog(Arc<Mutex<Vec<(u32, u32)>>>);
+pub struct SpawnLog(Arc<Mutex<LogState>>);
+
+#[derive(Default)]
+struct LogState {
+	spawns:   Vec<Spawn>,
+	/// Labels of `time` subshells and of the tool subshells below them.
+	measured: Vec<u32>,
+}
+
+/// One recorded external.
+#[cfg_attr(not(unix), expect(dead_code, reason = "only the Unix sweep reads the scope"))]
+struct Spawn {
+	label:    u32,
+	pid:      u32,
+	/// [`ExtProc::pgid`]: the group it leads (with `Sessions::Detach` also
+	/// the session), or the group it joined.
+	group:    Option<u32>,
+	/// Spawned in a `nohup` tree ([`Lineage::detached`]).
+	detached: bool,
+	/// [`crate::sys::proc::now`] when the engine let go of it, read while it
+	/// was still unreaped ([`Tracked`]); `None` while the engine holds it.
+	released: Option<u64>,
+}
 
 impl SpawnLog {
-	/// `pid` was spawned with `lineage`.
-	pub fn record(&self, lineage: Lineage, pid: u32) {
-		if lineage.label != 0 {
-			self.0.lock().push((lineage.label, pid));
+	/// Record `child`, spawned with `lineage`, and hand it back: on Unix a
+	/// labeled external outside `nohup` comes back [`Tracked`].
+	pub fn track(&self, lineage: Lineage, child: Box<dyn ExtProc>) -> Box<dyn ExtProc> {
+		if lineage.label == 0 {
+			return child;
 		}
+		self.0.lock().spawns.push(Spawn {
+			label:    lineage.label,
+			pid:      child.pid(),
+			group:    child.pgid(),
+			detached: lineage.detached,
+			released: None,
+		});
+		#[cfg(unix)]
+		if !lineage.detached {
+			return Box::new(Tracked { child, log: self.clone(), released: false });
+		}
+		child
+	}
+
+	/// The tracked external `pid` is about to be reaped or let go of.
+	#[cfg(unix)]
+	fn release(&self, pid: u32) {
+		// 0 when the clock cannot be read: no member predates it, so a sweep
+		// leaves the scope alone.
+		let at = crate::sys::proc::now().unwrap_or(0);
+		// Unique: every other unreleased record is of an unreaped process.
+		if let Some(spawn) = self
+			.0
+			.lock()
+			.spawns
+			.iter_mut()
+			.find(|s| s.pid == pid && !s.detached && s.released.is_none())
+		{
+			spawn.released = Some(at);
+		}
+	}
+
+	/// Whether externals of label `label` run for `time`, which reports
+	/// their resource usage
+	/// ([`NativeSpawner::spawn_measured`](crate::sys::NativeSpawner::spawn_measured)).
+	pub fn measured(&self, label: u32) -> bool {
+		label != 0 && self.0.lock().measured.contains(&label)
 	}
 
 	/// The recorded externals of `labels` that are still running.
@@ -207,14 +301,159 @@ impl SpawnLog {
 		self
 			.0
 			.lock()
+			.spawns
 			.iter()
-			.filter(|&&(label, pid)| labels.contains(&label) && running(pid))
-			.map(|&(_, pid)| pid)
+			.filter(|s| labels.contains(&s.label) && running(s.pid))
+			.map(|s| s.pid)
 			.collect()
 	}
 
 	fn forget(&self, labels: &[u32]) {
-		self.0.lock().retain(|(label, _)| !labels.contains(label));
+		self.0.lock().spawns.retain(|s| !labels.contains(&s.label));
+	}
+
+	/// The externals of `labels`, an ended tool's tree, belong to the tree of
+	/// `parent`, the tool it ran in: a process stays in its group when the
+	/// program that started it exits.
+	fn adopt(&self, labels: &[u32], parent: u32) {
+		for spawn in &mut self.0.lock().spawns {
+			if labels.contains(&spawn.label) {
+				spawn.label = parent;
+			}
+		}
+	}
+
+	/// `KILL` what the externals of `labels` left running: each one the
+	/// engine still holds, with every member of the group or session it
+	/// leads. `nohup`'s externals are spared, and so is a process that moved
+	/// to a group or session of its own (a daemon's `setsid`).
+	///
+	/// A scope's id is the external's while the external is unreaped. Later
+	/// it names another scope only once this one emptied and the pid was
+	/// reused, so a member that started before the external was released
+	/// ([`Spawn::released`]) has kept the scope from emptying and every member
+	/// is the external's. A released scope without such a member is left
+	/// alone. Starting in the same clock tick counts as before: reusing the
+	/// pid takes the pid counter a full wrap.
+	#[cfg(unix)]
+	fn sweep(&self, labels: &[u32]) {
+		use crate::sys::proc;
+
+		// (pid, whether it leads its group, released)
+		let spawns: Vec<(i32, bool, Option<u64>)> = self
+			.0
+			.lock()
+			.spawns
+			.iter()
+			.filter(|s| !s.detached && labels.contains(&s.label))
+			.filter_map(|s| Some((i32::try_from(s.pid).ok()?, s.group == Some(s.pid), s.released)))
+			.collect();
+		if spawns.is_empty() {
+			return;
+		}
+		let Ok(table) = proc::list() else {
+			return;
+		};
+		let me = std::process::id() as i32;
+		let scope = |id: i32| {
+			table
+				.iter()
+				.filter(move |p| p.pid != me && (p.sid == id || p.pgid == id))
+		};
+		let mut doomed: Vec<&proc::ProcInfo> = Vec::new();
+		for (pid, leads, released) in spawns {
+			if leads {
+				if released.is_none_or(|at| scope(pid).any(|p| p.start <= at)) {
+					doomed.extend(scope(pid));
+				}
+			} else if released.is_none() {
+				// The pid is its only scope (`Sessions::Inherit`), or the group
+				// is another external's.
+				doomed.extend(table.iter().filter(|p| p.pid == pid));
+			}
+		}
+		doomed.sort_unstable_by_key(|p| p.pid);
+		doomed.dedup_by_key(|p| p.pid);
+		proc::signal_each(doomed, libc::SIGKILL);
+	}
+
+	/// Off Unix externals are not watched ([`running`]).
+	#[cfg(not(unix))]
+	const fn sweep(&self, _labels: &[u32]) {}
+
+	/// Measure the externals of `label`, and of the labels started below it.
+	fn measure(&self, label: u32) {
+		self.0.lock().measured.push(label);
+	}
+
+	fn unmeasure(&self, labels: &[u32]) {
+		self
+			.0
+			.lock()
+			.measured
+			.retain(|label| !labels.contains(label));
+	}
+}
+
+/// An external of a labeled tree ([`SpawnLog::track`]): marks its spawn
+/// released when the engine reaps it ([`ExtProc::usage`]) or lets go of it,
+/// before the process is reaped.
+#[cfg(unix)]
+struct Tracked {
+	child:    Box<dyn ExtProc>,
+	log:      SpawnLog,
+	released: bool,
+}
+
+#[cfg(unix)]
+impl Tracked {
+	fn release(&mut self) {
+		if !std::mem::replace(&mut self.released, true) {
+			self.log.release(self.child.pid());
+		}
+	}
+}
+
+#[cfg(unix)]
+impl ExtProc for Tracked {
+	fn pid(&self) -> u32 {
+		self.child.pid()
+	}
+
+	fn poll_wait(&mut self, cx: &mut Context<'_>) -> Poll<ExitStatus> {
+		self.child.poll_wait(cx)
+	}
+
+	fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<ProcEvent> {
+		self.child.poll_event(cx)
+	}
+
+	fn pgid(&self) -> Option<u32> {
+		self.child.pgid()
+	}
+
+	fn signal(&mut self, sig: Signal) -> io::Result<()> {
+		self.child.signal(sig)
+	}
+
+	fn stop(&mut self) -> io::Result<()> {
+		self.child.stop()
+	}
+
+	fn cont(&mut self) -> io::Result<()> {
+		self.child.cont()
+	}
+
+	fn usage(&mut self) -> Option<ProcUsage> {
+		self.release();
+		self.child.usage()
+	}
+}
+
+#[cfg(unix)]
+impl Drop for Tracked {
+	fn drop(&mut self) {
+		self.release();
 	}
 }
 
@@ -256,6 +495,8 @@ const fn signal_os(_pid: u32, _signal: crate::bash::Signal, _group: bool) {}
 struct Labels {
 	last:    u32,
 	parents: Vec<(u32, u32)>,
+	/// Where measured labels are kept: a label below one is measured too.
+	log:     SpawnLog,
 }
 
 impl Labels {
@@ -264,8 +505,20 @@ impl Labels {
 		self.last = self.last.wrapping_add(1).max(1);
 		if parent != 0 {
 			self.parents.push((self.last, parent));
+			if self.log.measured(parent) {
+				self.log.measure(self.last);
+			}
 		}
 		self.last
+	}
+
+	/// The label `label` was started under, while that tool runs.
+	fn parent(&self, label: u32) -> Option<u32> {
+		self
+			.parents
+			.iter()
+			.find(|&&(child, _)| child == label)
+			.map(|&(_, parent)| parent)
 	}
 
 	/// `label` and every label started below it.
@@ -287,6 +540,7 @@ impl Labels {
 
 	fn release(&mut self, group: &[u32]) {
 		self.parents.retain(|(child, _)| !group.contains(child));
+		self.log.unmeasure(group);
 	}
 }
 
@@ -308,6 +562,7 @@ struct Turn<'a> {
 
 /// One running tool call.
 enum Tool {
+	Time(time::Time),
 	Timeout(timeout::Timeout),
 	Nohup(nohup::Nohup),
 	Git(git::Git),
@@ -318,6 +573,7 @@ enum Tool {
 impl Tool {
 	fn start(call: ToolCall, config: &ToolConfig) -> Option<Self> {
 		Some(match call.tool {
+			TIME => Self::Time(time::Time::new(call)),
 			TIMEOUT => Self::Timeout(timeout::Timeout::new(call)),
 			NOHUP => Self::Nohup(nohup::Nohup::new(call)),
 			GIT => Self::Git(git::Git::new(call)),
@@ -330,6 +586,7 @@ impl Tool {
 	/// Make progress; the outcome once the call is answered.
 	fn advance(&mut self, api: &mut ShellApi<'_, '_>, turn: &mut Turn<'_>) -> Option<CallOutcome> {
 		match self {
+			Self::Time(t) => t.advance(api, turn),
 			Self::Timeout(t) => t.advance(api, turn),
 			Self::Nohup(t) => t.advance(api, turn),
 			Self::Git(t) => t.advance(api, turn),
@@ -338,10 +595,17 @@ impl Tool {
 		}
 	}
 
-	/// `run` (one of the tool's subshells) ended; `false` when it is not
-	/// the tool's.
-	fn on_done(&mut self, run: RunId, status: i32, signal: Option<i32>) -> bool {
+	/// `run` (one of the tool's subshells) ended, having used `usage`;
+	/// `false` when it is not the tool's.
+	fn on_done(
+		&mut self,
+		run: RunId,
+		status: i32,
+		signal: Option<i32>,
+		usage: Option<ProcUsage>,
+	) -> bool {
 		let child = match self {
+			Self::Time(t) => return t.on_done(run, status, signal, usage),
 			Self::Timeout(t) => &mut t.child,
 			Self::Nohup(t) => &mut t.child,
 			Self::Git(t) => &mut t.child,
@@ -353,6 +617,7 @@ impl Tool {
 
 	const fn child(&self) -> &Child {
 		match self {
+			Self::Time(t) => &t.child,
 			Self::Timeout(t) => &t.child,
 			Self::Nohup(t) => &t.child,
 			Self::Git(t) => &t.child,
@@ -373,7 +638,7 @@ impl Tool {
 	fn deadline(&self) -> Option<u64> {
 		match self {
 			Self::Timeout(t) => t.deadline(),
-			Self::Nohup(_) | Self::Git(_) | Self::Extra(_) | Self::Urlmap(_) => None,
+			Self::Time(_) | Self::Nohup(_) | Self::Git(_) | Self::Extra(_) | Self::Urlmap(_) => None,
 		}
 	}
 }
@@ -381,9 +646,11 @@ impl Tool {
 /// A tool's subshell: its run and label, and its status once it ended.
 #[derive(Default)]
 struct Child {
-	run:    Option<RunId>,
-	label:  u32,
-	status: Option<i32>,
+	run:      Option<RunId>,
+	label:    u32,
+	status:   Option<i32>,
+	/// Its externals are spawned for measurement (`time`).
+	measured: bool,
 }
 
 impl Child {
@@ -400,6 +667,9 @@ impl Child {
 		redirect: &str,
 	) {
 		self.label = turn.labels.fresh(api.lineage().label);
+		if self.measured {
+			turn.log.measure(self.label);
+		}
 		let mut script = Script::command(format!("\"$@\"{redirect}").into_bytes());
 		script.args = Some(argv);
 		// The command's environment, per-command assignments included.
@@ -482,7 +752,7 @@ impl ToolCalls {
 		Self {
 			active: Vec::new(),
 			orphans: Vec::new(),
-			labels: Labels::default(),
+			labels: Labels { log: log.clone(), ..Labels::default() },
 			log,
 			waker,
 			config,
@@ -504,12 +774,19 @@ impl ToolCalls {
 
 	/// A run that is not the session's own ended; `true` when it belonged
 	/// to a tool (the driver ignores it then). `signal` is the actual
-	/// signal death of a command replacing the run, not an exit code.
-	pub fn on_done(&mut self, run: RunId, status: i32, signal: Option<i32>) -> bool {
+	/// signal death of a command replacing the run, not an exit code;
+	/// `usage` what its externals used ([`Shell::run_usage`]).
+	pub fn on_done(
+		&mut self,
+		run: RunId,
+		status: i32,
+		signal: Option<i32>,
+		usage: Option<ProcUsage>,
+	) -> bool {
 		if self
 			.active
 			.iter_mut()
-			.any(|(_, tool)| tool.on_done(run, status, signal))
+			.any(|(_, tool)| tool.on_done(run, status, signal, usage))
 		{
 			return true;
 		}
@@ -559,7 +836,10 @@ impl ToolCalls {
 			};
 			let (_, tool) = self.active.swap_remove(at);
 			self.orphans.extend(tool.pending());
-			self.log.forget(&group);
+			match self.labels.parent(tool.child().label) {
+				Some(parent) => self.log.adopt(&group, parent),
+				None => self.log.forget(&group),
+			}
 			self.labels.release(&group);
 			if let Some(outcome) = answer {
 				shell.complete(id, outcome);
@@ -638,7 +918,7 @@ mod tests {
 			.expect("runtime");
 		let candidates: Vec<&str> = omp_builtins::extras::extras()
 			.map(|(name, _)| name)
-			.chain(["timeout", "nohup", "urlmap"])
+			.chain(["time", "timeout", "nohup", "urlmap"])
 			.collect();
 		for pairs in [&[][..], &[("PI_DISABLE_UUTILS_BUILTINS", "1"), (NOHUP_OFF, "true")], &[
 			("PI_DISABLE_UUTILS_DESTRUCTIVE", "1"),

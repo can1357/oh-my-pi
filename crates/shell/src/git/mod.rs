@@ -823,6 +823,7 @@ mod tests {
 			fs: Box::new(crate::sys::StdFs::default()),
 			vfs: None,
 			runtime: tokio::runtime::Handle::current(),
+			extras: None,
 			output_decoding: None,
 		})
 		.expect("session");

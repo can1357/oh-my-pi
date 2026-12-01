@@ -19,6 +19,7 @@ import {
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import { isRetryableError } from "@oh-my-pi/pi-utils";
+import { sseResponse } from "./helpers/tai12";
 
 function context(): Context {
 	return { systemPrompt: [], messages: [{ role: "user", content: "go", timestamp: 0 }] };
@@ -30,50 +31,50 @@ async function collect(events: AsyncIterable<AssistantMessageEvent>): Promise<As
 	return out;
 }
 
-/** A degenerate near-duplicate reasoning loop: the same paragraph intent with
- *  cosmetic wording drift, blank-line separated (the gemini-3.5-flash shape). */
+/** `items` rotated left by `shift`: reordered vocabulary with zero novelty and low trigram overlap. */
+const rotate = <T>(items: T[], shift: number) => [
+	...items.slice(shift % items.length),
+	...items.slice(0, shift % items.length),
+];
+
+/** A degenerate near-duplicate reasoning loop with cosmetic wording drift (the gemini-3.5-flash shape). */
 function nearDuplicateLoop(paragraphs: number): string {
 	const variants = [
 		"I am now verifying the test module to guarantee there are no compile errors and the code is completely safe.",
 		"I am now verifying the test module once more to ensure there are no compile errors and the code stays completely safe.",
 		"I am now re-verifying the test module to confirm there are no compile errors and the code remains completely safe.",
 	];
-	const out: string[] = [];
-	for (let i = 0; i < paragraphs; i++) {
-		out.push(`**Confirming Safety ${i}**\n\n${variants[i % variants.length]}`);
-	}
-	return out.join("\n\n\n");
+	return Array.from({ length: paragraphs }, (_, i) => `**Confirming Safety ${i}**\n\n${variants[i % 3]}`).join(
+		"\n\n\n",
+	);
 }
+/** Seven separated duplicates leave the cluster-completing eighth unterminated in the buffer. */
+const UNTERMINATED_LOOP = `${nearDuplicateLoop(7)}\n\n\nI am now verifying the test module to guarantee there are no compile errors and the code is completely safe.`;
 
-/** The exact 311-character cycle observed from Kiro gpt-5-6-sol on 2026-08-14.
- * The persisted assistant message repeated this cycle 58 times before abort. */
+/** The exact 311-character cycle observed from Kiro gpt-5-6-sol, repeated 58 times before abort. */
 const OBSERVED_KIRO_CYCLE =
 	"% shipped. 100% delivered. 100% verified. 100% validated. 100% approved. 100% accepted. 100% merged. 100% deployed. 100% live. 100% operational. 100% successful. 100% excellent. 100% perfect. 100% final. 100% absolute. 100% total. 100% whole. 100% full. 100% entire. 100% complete. 100% done. 100% finished. 100";
+const KIRO_RUNAWAY = `Healthy lead sentence. ${OBSERVED_KIRO_CYCLE.repeat(6)}`;
 
-/** The prose prefix from the first thinking-block trace in issue #13679, up to
- *  the point where the model began repeating punctuation. Real reasoning text
- *  ahead of the run, so the test exercises the suffix check on a live tail. */
+/** Real reasoning prose from issue #13679 ahead of its punctuation run, so the suffix check sees a live tail. */
 const PUNCTUATION_RUN_PREFIX =
 	"10s: 1684 = both directions: uplink ~?? + downlink ~?? mixed ✓✓✓ — 10s downlink+uplink: 168/s ✓ consistent with 65+10 = 75/s + BAR storm to .68??";
 
 /** Genuinely distinct reasoning paragraphs — must never trip the detector. */
-function distinctReasoning(): string {
-	return [
-		"First I read the agent loop to understand how the stream wrapper commits the final assistant message.",
-		"Next I traced the retry classifier to see which error shapes are treated as transient by the session.",
-		"The Vertex transport needs ADC, so its credential path differs from the OpenRouter completions route entirely.",
-		"I should add a regression covering the empty-content terminal so the auto-retry gate stays satisfied later.",
-		"The tokenizer counts code points, which matters for the wide-emoji case in the truncation helper above here.",
-		"Compaction journals are per-request, so they never persist into the on-disk session transcript at all ever.",
-		"The mock provider emits one delta per block, so streaming nuances need a direct detector unit test instead.",
-		"Finally I will run the focused package suite and the type checker before touching the changelog entries now.",
-		"Telemetry spans wrap each provider call, so failing one must still close its span in the catch branch too.",
-		"A device default of CPU keeps the tiny model worker from crashing Bun on teardown across every platform now.",
-	].join("\n\n\n");
-}
+const DISTINCT_REASONING = [
+	"First I read the agent loop to understand how the stream wrapper commits the final assistant message.",
+	"Next I traced the retry classifier to see which error shapes are treated as transient by the session.",
+	"The Vertex transport needs ADC, so its credential path differs from the OpenRouter completions route entirely.",
+	"I should add a regression covering the empty-content terminal so the auto-retry gate stays satisfied later.",
+	"The tokenizer counts code points, which matters for the wide-emoji case in the truncation helper above here.",
+	"Compaction journals are per-request, so they never persist into the on-disk session transcript at all ever.",
+	"The mock provider emits one delta per block, so streaming nuances need a direct detector unit test instead.",
+	"Finally I will run the focused package suite and the type checker before touching the changelog entries now.",
+	"Telemetry spans wrap each provider call, so failing one must still close its span in the catch branch too.",
+	"A device default of CPU keeps the tiny model worker from crashing Bun on teardown across every platform now.",
+].join("\n\n\n");
 
-/** Stream `text` through a fresh detector in small chunks, then flush — mirrors
- *  how the guard feeds thinking deltas per turn. Returns the first loop reason. */
+/** Stream `text` through a fresh detector in `step`-char deltas, then flush; returns the first loop reason. */
 function feed(text: string, step = 17): string | null {
 	const detector = new ThinkingLoopDetector();
 	let detail: string | null = null;
@@ -81,12 +82,8 @@ function feed(text: string, step = 17): string | null {
 	return detail ?? detector.flush();
 }
 
-/** The reported reasoning-summarizer loop: bold-titled "thoughts" that reshuffle
- *  the same motivational filler ("just doing it, pushing ahead, maintaining
- *  momentum") with no new vocabulary and no concrete reference. Trigrams never
- *  match (word order keeps changing); the stall shows up only as recycled
- *  vocabulary. The titles are summarizer formatting the detector must strip —
- *  left in, their ever-changing wording would inflate novelty and hide the loop. */
+/** The reported summarizer loop: bold-titled thoughts reshuffling the same motivational filler. Trigrams
+ *  never match; only recycled vocabulary shows the stall, and the titles must be stripped to see it. */
 function progressLexiconLoop(): string {
 	const paras: [string, string][] = [
 		[
@@ -141,55 +138,27 @@ function progressLexiconLoop(): string {
 	return paras.map(([title, body]) => `**${title}**\n\n${body}`).join("\n\n\n");
 }
 
-/** A sustained stall that fixates on ONE unchanging reference: each paragraph
- *  permutes the same fixed lexicon (near-zero novelty, low trigram overlap) and
- *  repeats `src/memory.rs`, which after the first mention is never a NEW anchor —
- *  so the run is not reset and the lexical path catches it. Contrast
- *  `perFileTemplates`, where a fresh anchor per paragraph keeps the run from
- *  building. The permuted lexicon keeps per-segment novelty at zero so the run
- *  length is deterministic regardless of streaming chunk boundaries. */
+/** A stall fixated on ONE unchanging path: a repeated anchor is never NEW, so the stall run is not reset. */
 function fixedAnchorStall(paragraphs: number): string {
-	const lex = [
-		"just",
-		"doing",
-		"it",
-		"proceeding",
-		"pushing",
-		"ahead",
-		"forward",
-		"focused",
-		"keeping",
-		"momentum",
-		"relentless",
-		"dedicated",
-		"driven",
-		"moving",
-		"executing",
-		"onward",
-		"staying",
-		"locked",
-		"committed",
-		"grinding",
-	];
-	return Array.from({ length: paragraphs }, (_, i) => {
-		const rotated = [...lex.slice(i % lex.length), ...lex.slice(0, i % lex.length)];
-		return `Working src/memory.rs ${rotated.join(" ")} src/memory.rs and again.`;
-	}).join("\n\n\n");
+	const lex =
+		"just doing it proceeding pushing ahead forward focused keeping momentum relentless dedicated driven moving executing onward staying locked committed grinding".split(
+			" ",
+		);
+	return Array.from(
+		{ length: paragraphs },
+		(_, i) => `Working src/memory.rs ${rotate(lex, i).join(" ")} src/memory.rs and again.`,
+	).join("\n\n\n");
 }
 
-/** A tight, near-verbatim paragraph loop (high trigram overlap): caught by the
- *  trigram path, distinct from the reshuffled-wording lexical stall above. */
-function tightDuplicateLoop(paragraphs: number): string {
-	return Array.from(
+/** A tight near-verbatim paragraph loop (high trigram overlap). */
+const tightDuplicateLoop = (paragraphs: number) =>
+	Array.from(
 		{ length: paragraphs },
 		(_, i) =>
 			`Confirming the change is safe and the whole suite is green; pass number ${i} of the final review sweep.`,
 	).join("\n\n\n");
-}
 
-/** Focused single-FILE debugging: the same path appears every paragraph, but each
- *  makes a genuinely new observation (high novelty) — must NOT trip. Guards the
- *  new-anchor rule against flagging legitimate fixation on one file. */
+/** Focused single-FILE debugging: the same path every paragraph, each with a genuinely new observation. */
 const FOCUSED_SINGLE_FILE = [
 	"Reading src/memory.rs I see the AsRawFd import was dropped during the last edit near the top of the file.",
 	"The mmap call in src/memory.rs passes MAP_PRIVATE, so the page cache stays per process rather than shared.",
@@ -201,9 +170,7 @@ const FOCUSED_SINGLE_FILE = [
 	"Finally src/memory.rs needs the volatile read restored or the optimiser elides the probe under release builds.",
 ].join("\n\n\n");
 
-/** Anchor-free, single-topic deliberation: no code identifiers at all, yet each
- *  sentence advances the argument (high novelty). Exercises the novelty gate in
- *  isolation (no anchor to lean on) — must NOT trip. */
+/** Anchor-free single-topic deliberation: no identifiers, but each sentence advances (novelty gate alone). */
 const ANCHOR_FREE_DELIBERATION = [
 	"First I think about how the retry path should behave when the model returns nothing useful at all.",
 	"The summariser tends to repeat encouragement instead of describing any concrete next move it will take.",
@@ -216,496 +183,373 @@ const ANCHOR_FREE_DELIBERATION = [
 	"Finally the threshold has to leave a wide margin so ordinary focused thinking never trips the detector ever.",
 ].join("\n\n\n");
 
-/** Realistic per-file refactor assignments: heavy boilerplate (low novelty) but
- *  each names a distinct file + symbol — a NEW anchor every segment — so neither
- *  the trigram cluster nor the lexical-stall run ever reaches its threshold. */
-function perFileTemplates(): string {
-	const targets: [string, string][] = [
-		["approval-mode.test.ts", "AgentSession"],
-		["gh.test.ts", "TempDir"],
-		["todo.test.ts", "renderResult"],
-		["hook-editor.test.ts", "requestRender"],
-		["mcp-client.test.ts", "McpSession"],
-		["lsp-pool.test.ts", "LspWorker"],
-		["dap-session.test.ts", "DapBridge"],
-		["stats-sync.test.ts", "SyncWorker"],
+/** Issue #20096: advancing Chinese reasoning whose paragraphs reshuffle the same Latin tool/metric names. */
+function cjkPlanWithRecurringLatin(): string {
+	const vocab = "tool_a tool_b campaign spend impressions clicks dashboard ctr roi budget".split(" ");
+	const steps = [
+		"首先确认用户要的是哪个广告账户，以及统计周期是最近七天还是自然月，这决定了查询参数怎么填。",
+		"接着检查返回的字段里有没有缺失值，如果某天没有投放，需要补零而不是直接跳过，否则折线图会断开。",
+		"然后按渠道分组汇总花费，计算每个渠道的点击率和千次展示成本，并把结果按花费从高到低排序。",
+		"第四步是设计面板布局：顶部放核心指标卡片，中间放趋势折线图，底部放渠道明细表格，方便老板快速浏览。",
+		"颜色方面，花费用橙色，点击用蓝色，转化用绿色，保持和公司品牌规范一致，避免红绿色盲用户看不清。",
+		"另外要考虑时区问题，接口返回的是协调世界时，而用户在北京，需要统一换算成东八区再按天切分。",
+		"如果某个活动在周期中途被暂停，表格里应该标注状态，并在备注列说明暂停原因，免得被误读为数据异常。",
+		"写入之前先做一次小规模试跑，只写一个面板验证格式正确，确认无误后再批量创建剩余的六个面板。",
+		"最后整理一段中文说明，告诉用户每个指标的口径、数据刷新频率，以及遇到空数据时应该联系谁处理。",
+		"还要设置每天早上八点自动刷新，并在刷新失败时给负责人发送提醒消息，保证看板数据始终是最新的。",
 	];
-	return targets
+	return steps
 		.map(
-			([file, sym], i) =>
-				`${i + 1}. Subagent Refactor${i}:\n  - target: packages/coding-agent/test/${file}\n  - assignment: Replace the ReturnType annotation in packages/coding-agent/test/${file} with the explicit type ${sym}. Verify where ${sym} is imported from, then run biome check write unsafe on the file.`,
+			(step, i) =>
+				`${step}${rotate(vocab, i)
+					.map(word => `${word} 的`)
+					.join("")}`,
 		)
 		.join("\n\n");
 }
 
-/** A VRML scene drafted inside reasoning — the reported gemini-3.8-flash shape.
- *  Per-part blocks share one keyword skeleton and differ only in numeric
- *  literals, and the fence stays unclosed when the thought summary ends. */
+/** A Chinese progress-lexicon stall: reordered filler clauses naming nothing concrete. */
+function cjkFillerLoop(paragraphs: number): string {
+	const clauses =
+		"我现在继续推进这个任务 保持专注并且全力执行 确保一切都正确无误 不再犹豫而是马上行动 持续保持当前的节奏 坚定地朝着目标前进".split(
+			" ",
+		);
+	return Array.from({ length: paragraphs }, (_, i) => `${rotate(clauses, i).join("，")}。`).join("\n\n");
+}
+
+/** Per-file refactor assignments: heavy boilerplate, but a NEW file + symbol anchor every segment. */
+function perFileTemplates(): string {
+	const targets =
+		"approval-mode:AgentSession gh:TempDir todo:renderResult hook-editor:requestRender mcp-client:McpSession lsp-pool:LspWorker dap-session:DapBridge stats-sync:SyncWorker"
+			.split(" ")
+			.map(pair => pair.split(":"));
+	return targets
+		.map(
+			([name, sym], i) =>
+				`${i + 1}. Subagent Refactor${i}:\n  - target: packages/coding-agent/test/${name}.test.ts\n  - assignment: Replace the ReturnType annotation in packages/coding-agent/test/${name}.test.ts with the explicit type ${sym}. Verify where ${sym} is imported from, then run biome check write unsafe on the file.`,
+		)
+		.join("\n\n");
+}
+
+/** A VRML scene drafted inside reasoning (gemini-3.8-flash): blocks share one keyword skeleton, differ only
+ *  in numeric literals, and the fence stays unclosed when the summary ends. */
 function vrmlDraft(parts: number): string {
-	const blocks = Array.from({ length: parts }, (_, i) =>
-		[
-			"    Transform {",
-			`      translation ${(i * 0.05).toFixed(2)} 0.1 ${(i % 2 ? -0.2 : 0.2).toFixed(1)}`,
-			"      children [",
-			"        Shape {",
-			"          appearance Appearance {",
-			"            material Material {",
-			`              diffuseColor 0.${i % 10} 0.${(i + 3) % 10} 0.${(i + 6) % 10}`,
-			"            }",
-			"          }",
-			"          geometry Sphere {",
-			`            radius 0.0${(i % 9) + 1}`,
-			"          }",
-			"        }",
-			"      ]",
-			"    },",
-		].join("\n"),
+	const blocks = Array.from(
+		{ length: parts },
+		(_, i) =>
+			`    Transform {\n      translation ${(i * 0.05).toFixed(2)} 0.1 ${(i % 2 ? -0.2 : 0.2).toFixed(1)}\n      children [\n        Shape {\n          appearance Appearance {\n            material Material {\n              diffuseColor 0.${i % 10} 0.${(i + 3) % 10} 0.${(i + 6) % 10}\n            }\n          }\n          geometry Sphere {\n            radius 0.0${(i % 9) + 1}\n          }\n        }\n      ]\n    },`,
 	);
 	return `\`\`\`wrl\n#VRML V2.0 utf8\nTransform {\n  children [\n${blocks.join("\n")}\n\n`;
 }
 
-/** A markdown table and a one-line JSON array, each with `n` same-shape rows whose
- *  only variation is a numeric id: the final-answer shape from issue #11129. */
+const caseUrl = (id: number) => `https://example.com/#/CaseEdit?fs_id=${id}`;
+/** Issue #11129's final answer: a markdown table and a one-line JSON array of same-shape rows. */
 function tableAndJsonAnswer(n: number): string {
-	const rows = ["| case_id | case_name | case_url |", "| --- | --- | --- |"];
-	const items: string[] = [];
-	for (let i = 0; i < n; i++) {
-		const id = 35350 + i;
-		rows.push(`| ${id} | case ${i + 1} | https://example.com/#/CaseEdit?fs_id=${id} |`);
-		items.push(
-			`{"case_id": ${id}, "case_name": "case ${i + 1}", "case_url": "https://example.com/#/CaseEdit?fs_id=${id}", "case_sheet": 0}`,
-		);
-	}
-	return `${rows.join("\n")}\n\n[TA_CASES]#{"cases": [${items.join(", ")}]}`;
+	const ids = Array.from({ length: n }, (_, i) => 35350 + i);
+	const rows = ids.map((id, i) => `| ${id} | case ${i + 1} | ${caseUrl(id)} |`);
+	const items = ids.map(
+		(id, i) => `{"case_id": ${id}, "case_name": "case ${i + 1}", "case_url": "${caseUrl(id)}", "case_sheet": 0}`,
+	);
+	return `| case_id | case_name | case_url |\n| --- | --- | --- |\n${rows.join("\n")}\n\n[TA_CASES]#{"cases": [${items.join(", ")}]}`;
 }
-
-/** `records` one-line JSON records with a `valueChars`-long description. Every record
- *  carries the same text and only the digits differ: the shape of issue #11129 with long
- *  values in place of the short ones tableAndJsonAnswer uses. */
-function jsonRecords(records: number, valueChars: number): string[] {
+/** One-line JSON records sharing a `valueChars`-long description; only the digits differ. */
+function jsonRecords(records: number, valueChars: number, extra = ""): string[] {
 	const base =
 		"Open the login page, enter the test account credentials, confirm the dashboard renders the case list, and verify every widget reports data. ";
 	return Array.from({ length: records }, (_, i) => {
-		let description = `Case ${i} `;
-		while (description.length < valueChars) description += base;
-		return `{"case_id": ${35350 + i}, "case_name": "case ${i + 1}", "description": "${description.slice(0, valueChars)}", "case_sheet": 0}`;
+		const description = `Case ${i} ${base.repeat(Math.ceil(valueChars / base.length))}`.slice(0, valueChars);
+		return `{"case_id": ${35350 + i}, "case_name": "case ${i + 1}", "description": "${description}"${extra}, "case_sheet": 0}`;
 	});
 }
-
-/** A degenerate reasoning loop dense with inline code: each paragraph re-reads the same
- *  files with cosmetic wording drift, so most of its punctuation is backticks. */
-function inlineCodeReasoningLoop(paragraphs: number): string {
-	return Array.from(
-		{ length: paragraphs },
-		(_, i) =>
-			`Attempt ${i}: I will call \`read\` on \`src/a/b.ts\`, then \`grep\` for \`foo\` in \`src/\`, then \`edit\` \`src/c/d.ts\`: the \`foo\` helper ${i % 2 ? "again" : "once more"} needs checking, so \`bun test\` follows.`,
-	).join("\n\n");
-}
+const casesArray = (items: string[]) => `[TA_CASES]#{"cases": [${items.join(", ")}]}`;
+/** `count` lines produced by `line(i)`, joined by `separator`. */
+const lines = (count: number, line: (i: number) => string, separator = "\n") =>
+	Array.from({ length: count }, (_, i) => line(i)).join(separator);
 
 describe("ThinkingLoopDetector", () => {
-	test("trips on a tight near-duplicate paragraph loop via the trigram path", () => {
-		// High word-trigram overlap: the cluster check claims it before the lexical
-		// path, so the reason names near-identical segments.
-		expect(feed(tightDuplicateLoop(12))).toContain("near-identical segments");
-	});
+	const NEAR = "near-identical segments";
+	const STALL = "low-information";
+	const CYCLE = "back-to-back";
+	const status = "Still writing the Tern page helper...\n\n";
+	const statusLead = "The helper goes in `tools/browser/tern/user-page.ts` beside the dock code.\n\n";
 
-	test("trips on a reworded progress-lexicon stall with varied bold titles", () => {
-		// The reported reasoning-summarizer loop. Word order keeps changing (trigrams
-		// never cluster); only the recycled vocabulary betrays the stall. The bold
-		// titles must be stripped — left in, their fresh wording would inflate
-		// novelty and hide the loop.
-		expect(feed(progressLexiconLoop())).toContain("low-information");
-	});
-
-	test("trips on a sustained stall fixated on one unchanging reference", () => {
-		// Repeating one path every paragraph is not progress: a fixed anchor is never
-		// a NEW anchor, so the run is not reset.
-		expect(feed(fixedAnchorStall(12))).toContain("low-information");
-	});
-
-	test("trips on verbatim back-to-back repetition", () => {
-		const detector = new ThinkingLoopDetector();
-		const detail = detector.push("🌊 ".repeat(120));
-		expect(detail).toContain("back-to-back");
-	});
-
-	test("does not trip on genuinely distinct reasoning paragraphs", () => {
-		const detector = new ThinkingLoopDetector();
-		let detail: string | null = null;
-		const text = distinctReasoning();
-		for (let i = 0; i < text.length && !detail; i += 23) {
-			detail = detector.push(text.slice(i, i + 23));
-		}
-		// flush the trailing paragraph too
-		detail ??= detector.flush();
-		expect(detail).toBeNull();
-	});
-
-	test("does not collapse distinct per-file assignment templates into a loop", () => {
-		// Eight near-identical templated assignments: heavy boilerplate (low novelty)
-		// but each names a distinct file + symbol — a NEW anchor every segment — so
-		// neither the trigram cluster nor the lexical-stall run reaches its threshold.
-		expect(feed(perFileTemplates(), 37)).toBeNull();
-	});
-
-	test("does not trip on focused single-file debugging that keeps advancing", () => {
-		// The same path appears in every paragraph, but each makes a genuinely new
-		// observation, so novelty stays high and the stall run never builds.
-		expect(feed(FOCUSED_SINGLE_FILE, 23)).toBeNull();
-	});
-
-	test("does not trip on anchor-free single-topic deliberation", () => {
-		// No code identifiers at all: the novelty gate alone must keep real,
-		// advancing reasoning from tripping.
-		expect(feed(ANCHOR_FREE_DELIBERATION, 23)).toBeNull();
+	test.each<[string, string, number, string | null]>([
+		// Loops
+		["a tight near-duplicate paragraph loop (trigram path)", tightDuplicateLoop(12), 17, NEAR],
+		["a reworded progress-lexicon stall with varied bold titles", progressLexiconLoop(), 17, STALL],
+		["a sustained stall fixated on one unchanging reference", fixedAnchorStall(12), 17, STALL],
+		["verbatim back-to-back repetition", "🌊 ".repeat(120), 1000, CYCLE],
+		["a reshuffled CJK filler loop", cjkFillerLoop(12), 17, "segments"],
+		// Issue #13679: punctuation/dingbat runs have no letter or emoji; replayed in the reporter's 4-char deltas.
+		["a punctuation-only runaway", `${PUNCTUATION_RUN_PREFIX}${"?!".repeat(2000)}`, 4, CYCLE],
+		["a long dingbat-only runaway", `${PUNCTUATION_RUN_PREFIX}${"✓".repeat(2000)}`, 4, CYCLE],
+		["a space-separated punctuation runaway", `${PUNCTUATION_RUN_PREFIX}${"?! ".repeat(800)}`, 4, CYCLE],
+		// Whole-line status repetition still trips once it covers the long-cycle floor.
+		["a status line repeated past the long-cycle floor", `${statusLead}${status.repeat(40)}`, 9, CYCLE],
+		// Structured-content exemptions must not swallow reasoning.
+		[
+			"a reasoning loop with one shell pipe per line",
+			lines(
+				80,
+				i =>
+					`Attempt ${i}: I will run cat report.log | grep ${i % 2 ? "again" : "once more"} and check the result before I decide.`,
+			),
+			20,
+			NEAR,
+		],
+		[
+			"a reasoning loop naming a union type",
+			lines(
+				80,
+				i =>
+					`Attempt ${i}: the result is a ChartOptions | TableOptions | null union, so I will narrow it again before the next call.`,
+			),
+			20,
+			NEAR,
+		],
+		[
+			"a reasoning loop of shell pipelines",
+			lines(
+				80,
+				i => `Attempt ${i}: I will run cat report.log | grep case | wc -l and compare the count before I decide.`,
+			),
+			20,
+			NEAR,
+		],
+		// Rows must reach 60% of a segment's non-blank lines.
+		[
+			"a loop where half the lines are table rows",
+			lines(
+				40,
+				i => `| ${35350 + i} | case ${i + 1} | Verify the login page |\nI will check this row again, then move on.`,
+				"\n\n",
+			),
+			20,
+			NEAR,
+		],
+		// Four JSON fields are about a quarter of each segment, under the half-of-segment rule.
+		[
+			"prose quoting a JSON object",
+			lines(
+				40,
+				i =>
+					`Attempt ${i}: the reply was {"id": ${i}, "ok": true, "retries": 0, "cached": false}, so I will check the cache again before the next call.`,
+				"\n\n",
+			),
+			20,
+			NEAR,
+		],
+		// A record needs two fields; the trailing word keeps the line out of the code-line strip.
+		[
+			"a loop of single-field JSON objects",
+			lines(
+				40,
+				i => `{"note": "I will check the cache again before the next call, then verify result ${i}."} done`,
+				"\n\n",
+			),
+			20,
+			NEAR,
+		],
+		[
+			"bulleted same-shape items",
+			lines(70, i => `- Case ${i + 1}: Verify the login page loads and shows the dashboard for user ${35350 + i}`),
+			20,
+			NEAR,
+		],
+		[
+			"numbered same-shape items",
+			lines(100, i => `${i + 1}. Verify the login page loads and shows the dashboard for user ${35350 + i}`),
+			20,
+			NEAR,
+		],
+		// Backticks and commas lower the prose share, but it is still reasoning.
+		[
+			"a drifting loop dense with inline code",
+			lines(
+				40,
+				i =>
+					`Attempt ${i}: I will call \`read\` on \`src/a/b.ts\`, then \`grep\` for \`foo\` in \`src/\`, then \`edit\` \`src/c/d.ts\`: the \`foo\` helper ${i % 2 ? "again" : "once more"} needs checking, so \`bun test\` follows.`,
+				"\n\n",
+			),
+			20,
+			NEAR,
+		],
+		// The exact suffix-cycle path does not bypass structured content.
+		["an exact cycle of identical table rows", lines(40, () => `| 35350 | case 1 | ${caseUrl(35350)} |`), 7, CYCLE],
+		// Without paragraph breaks the loop arrives as forced chunks; the index avoids exact repeats.
+		[
+			"a wall-of-text prose loop with no blank lines",
+			lines(
+				60,
+				i =>
+					`Attempt ${i}: I am now verifying the test module ${i % 2 ? "again" : "once more"} to guarantee there are no compile errors.`,
+				" ",
+			),
+			17,
+			NEAR,
+		],
+		// Healthy output
+		["genuinely distinct reasoning", DISTINCT_REASONING, 23, null],
+		["distinct per-file assignment templates", perFileTemplates(), 37, null],
+		["focused single-file debugging that keeps advancing", FOCUSED_SINGLE_FILE, 23, null],
+		["anchor-free single-topic deliberation", ANCHOR_FREE_DELIBERATION, 23, null],
+		["advancing CJK reasoning whose Latin identifiers recur (#20096)", cjkPlanWithRecurringLatin(), 17, null],
+		// Digit-and-whitespace units are never loops, even past the punctuation floor.
+		["a zero-page hexdump", "00 ".repeat(200), 1000, null],
+		["zero-padded literals", `0x${"0".repeat(1100)}`, 2000, null],
+		["structurally repetitive code differing only in literals", vrmlDraft(24), 97, null],
+		// Claude's summarized thinking restated one status line while hidden reasoning ran.
+		["a summarizer repeating one status line", `${statusLead}${status.repeat(20)}`, 9, null],
+		["short requested repetitive text", "🌊 ".repeat(26), 1000, null],
+		["a punctuation run below the 1024-char floor", `${PUNCTUATION_RUN_PREFIX}${"?!".repeat(400)}`, 1000, null],
+		["whitespace-heavy separators", `${PUNCTUATION_RUN_PREFIX}${"  ".repeat(2000)}`, 5000, null],
+		// Issue #11129: answer content whose rows differ only in numeric ids.
+		["a markdown table followed by a JSON array", tableAndJsonAnswer(33), 20, null],
+		[
+			"a long markdown table with prose cells",
+			`| case_id | status | note |\n| --- | --- | --- |\n${lines(150, i => `| ${35350 + i} | Verify the login page loads | Pass |`)}`,
+			20,
+			null,
+		],
+		[
+			"a long table with a caption every tenth row (above the 60% share)",
+			`| case_id | case_name | case_url |\n| --- | --- | --- |\n${lines(150, i => `| ${35350 + i} | case ${i + 1} | ${caseUrl(35350 + i)} |${i % 10 === 9 ? `\nBatch ${i / 10 + 1} of 15 is done.` : ""}`)}`,
+			20,
+			null,
+		],
+		[
+			"a one-line JSON array of same-shape records",
+			casesArray(
+				lines(
+					100,
+					i =>
+						`{"case_id": ${35350 + i}, "case_name": "case ${i + 1}", "case_url": "${caseUrl(35350 + i)}", "case_sheet": 0}`,
+				).split("\n"),
+			),
+			20,
+			null,
+		],
+		// Values spanning chunk boundaries must stay masked, including a chunk starting at a value's opening quote.
+		["JSON records carrying 250-char values", casesArray(jsonRecords(60, 250)), 20, null],
+		["100 JSON records with 550-char values", casesArray(jsonRecords(100, 550)), 20, null],
+		[
+			"JSON records with array-valued fields",
+			casesArray(jsonRecords(100, 10, ', "steps": [1, 2, 3], "tags": ["auth", "login"]')),
+			20,
+			null,
+		],
+		["JSON records one per line", jsonRecords(150, 60).join("\n"), 20, null],
+	])("%s", (_name, text, step, expected) => {
+		const detail = feed(text, step);
+		if (expected === null) expect(detail).toBeNull();
+		else expect(detail).toContain(expected);
 	});
 
 	test("flush() catches a final unterminated duplicate paragraph", () => {
 		const detector = new ThinkingLoopDetector();
-		// Seven blank-line-separated dupes leave the eighth (cluster-completing)
-		// paragraph in the buffer with no trailing blank line.
-		const block = `${nearDuplicateLoop(7)}\n\n\nI am now verifying the test module to guarantee there are no compile errors and the code is completely safe.`;
-		expect(detector.push(block)).toBeNull();
-		expect(detector.flush()).toContain("near-identical segments");
-	});
-
-	test("does not trip on legitimate repetitive numeric output", () => {
-		// Zero-page hexdumps and zero-padded literals are highly repetitive but
-		// legitimate: a unit of only digits and whitespace never counts as a loop,
-		// even past the punctuation floor.
-		const detector = new ThinkingLoopDetector();
-		expect(detector.push("00 ".repeat(200))).toBeNull();
-		expect(detector.push(`0x${"0".repeat(1100)}`)).toBeNull();
-	});
-
-	test("does not trip on structurally repetitive code that differs only in literals", () => {
-		// Numbers are dropped during normalization, so code chunks reduce to the same
-		// keyword skeleton; code lines must stay out of the prose heuristics.
-		expect(feed(vrmlDraft(24), 97)).toBeNull();
+		expect(detector.push(UNTERMINATED_LOOP)).toBeNull();
+		expect(detector.flush()).toContain(NEAR);
 	});
 
 	test("judges a prose loop after an unclosed code draft as if the code were absent", () => {
-		// Gemini thought summaries often end inside an open fence; later prose must
-		// stay guarded rather than being swallowed as fenced code.
-		const loop = nearDuplicateLoop(12);
-		const detail = feed(loop);
+		// Gemini thought summaries often end inside an open fence; later prose must stay guarded.
+		const detail = feed(nearDuplicateLoop(12));
 		expect(detail).not.toBeNull();
-		expect(feed(`${vrmlDraft(8)}${loop}`)).toBe(detail);
-	});
-
-	test("does not trip on a summarizer repeating one status line", () => {
-		// Claude's summarized thinking restated this line seven times back to back
-		// while hidden reasoning ran; the short-stutter floor misread it as a loop.
-		const lead = "The helper goes in `tools/browser/tern/user-page.ts` beside the dock code.\n\n";
-		const status = "Still writing the Tern page helper...\n\n";
-		expect(feed(`${lead}${status.repeat(20)}`, 9)).toBeNull();
-		// Whole-line repetition still trips once it covers the long-cycle floor.
-		expect(feed(`${lead}${status.repeat(40)}`, 9)).toContain("back-to-back");
-	});
-
-	test("does not trip on short requested repetitive text", () => {
-		// Below the repeated-char floor: a brief on-purpose repeat is not a loop.
-		const detector = new ThinkingLoopDetector();
-		expect(detector.push("🌊 ".repeat(26))).toBeNull();
-	});
-
-	test("trips on a punctuation-only runaway with no letter or emoji", () => {
-		// Issue #13679: a stuck local model emitted `?!?!?!...` in a thinking block.
-		// The unit carries neither a letter nor an emoji, so the guard's letter gate
-		// never fired and the turn ran until the provider's output limit. Replayed
-		// through the detector the way the reporter's transcript arrived, in
-		// four-character deltas, to keep the streaming path honest.
-		const payload = `${PUNCTUATION_RUN_PREFIX}${"?!".repeat(2000)}`;
-		expect(feed(payload, 4)).toContain("back-to-back");
-	});
-
-	test("trips on a long dingbat-only runaway", () => {
-		// Second trace from the same report: a run of U+2713 CHECK MARK. It is in
-		// Dingbats but not Extended_Pictographic, so it was invisible to the old
-		// gate for the same reason `?!` was.
-		expect(feed(`${PUNCTUATION_RUN_PREFIX}${"✓".repeat(2000)}`, 4)).toContain("back-to-back");
-	});
-
-	test("trips on a space-separated punctuation runaway", () => {
-		expect(feed(`${PUNCTUATION_RUN_PREFIX}${"?! ".repeat(800)}`, 4)).toContain("back-to-back");
-	});
-
-	test("does not trip on a punctuation run below the repeated-char floor", () => {
-		// Short separators are ordinary output. 800 repeated characters stays under
-		// the 1024 floor, so a brief burst of `?!` is left alone.
-		const detector = new ThinkingLoopDetector();
-		expect(detector.push(`${PUNCTUATION_RUN_PREFIX}${"?!".repeat(400)}`)).toBeNull();
-	});
-
-	test("does not trip on whitespace-heavy separators", () => {
-		// Alignment padding, table gutters, and indented diffs repeat whitespace
-		// freely at length. Those units are excluded outright, so the punctuation
-		// path cannot reach them.
-		const detector = new ThinkingLoopDetector();
-		expect(detector.push(`${PUNCTUATION_RUN_PREFIX}${"  ".repeat(2000)}`)).toBeNull();
-	});
-
-	test("does not trip on a markdown table followed by a JSON array of same-shape rows (issue #11129)", () => {
-		// Streamed in 20-char deltas as the provider sends them. Both blocks are answer
-		// content, not reasoning: their rows differ only in numeric ids.
-		expect(feed(tableAndJsonAnswer(33), 20)).toBeNull();
-	});
-
-	test("does not trip on a long markdown table whose cells are prose", () => {
-		// Same-shape rows with prose cells and no JSON fields: only the pipe-row shape keeps
-		// them out of the similarity check.
-		const rows = ["| case_id | status | note |", "| --- | --- | --- |"];
-		for (let i = 0; i < 150; i++) rows.push(`| ${35350 + i} | Verify the login page loads | Pass |`);
-		expect(feed(rows.join("\n"), 20)).toBeNull();
-	});
-
-	test("does not trip on a one-line JSON array of same-shape records (issue #11129)", () => {
-		const items = Array.from(
-			{ length: 100 },
-			(_, i) =>
-				`{"case_id": ${35350 + i}, "case_name": "case ${i + 1}", "case_url": "https://example.com/#/CaseEdit?fs_id=${35350 + i}", "case_sheet": 0}`,
-		);
-		expect(feed(`[TA_CASES]#{"cases": [${items.join(", ")}]}`, 20)).toBeNull();
-	});
-
-	test("does not trip on a one-line JSON array whose records carry long text values (issue #11129)", () => {
-		// A 250-character value spans chunk boundaries. A chunk that starts inside a value must
-		// not leave the rest of that value unmasked, or it reads as prose.
-		expect(feed(`[TA_CASES]#{"cases": [${jsonRecords(60, 250).join(", ")}]}`, 20)).toBeNull();
-	});
-
-	test("does not trip on 100 one-line JSON records with 550-character string values (issue #11129)", () => {
-		// At this length a 700-character chunk starts at a value's opening quote after its
-		// `:` landed in the previous chunk; the value must still be masked, not read as prose.
-		expect(feed(`[TA_CASES]#{"cases": [${jsonRecords(100, 550).join(", ")}]}`, 20)).toBeNull();
-	});
-
-	test("does not trip on a one-line JSON array whose records carry array-valued fields (issue #11129)", () => {
-		// A field value may be a flat array of scalars, not only a scalar.
-		const items = Array.from(
-			{ length: 100 },
-			(_, i) =>
-				`{"case_id": ${35350 + i}, "case_name": "case ${i + 1}", "steps": [1, 2, 3], "tags": ["auth", "login"], "case_sheet": 0}`,
-		);
-		expect(feed(`[TA_CASES]#{"cases": [${items.join(", ")}]}`, 20)).toBeNull();
-	});
-
-	test("does not trip on JSON records one per line (issue #11129)", () => {
-		// 150 records: enough to trip the near-duplicate path without the structured skip.
-		expect(feed(jsonRecords(150, 60).join("\n"), 20)).toBeNull();
-	});
-
-	test("still trips on a reasoning loop with one shell pipe per line", () => {
-		// One `|` is a shell pipe, not a table row: the table rule needs two pipes per line.
-		const lines = Array.from(
-			{ length: 80 },
-			(_, i) =>
-				`Attempt ${i}: I will run cat report.log | grep ${i % 2 ? "again" : "once more"} and check the result before I decide.`,
-		);
-		expect(feed(lines.join("\n"), 20)).toContain("near-identical segments");
-	});
-
-	test("still trips on a reasoning loop whose lines name a union type", () => {
-		// Two pipes make a union type, not a table row: a table row leads with a pipe.
-		const lines = Array.from(
-			{ length: 80 },
-			(_, i) =>
-				`Attempt ${i}: the result is a ChartOptions | TableOptions | null union, so I will narrow it again before the next call.`,
-		);
-		expect(feed(lines.join("\n"), 20)).toContain("near-identical segments");
-	});
-
-	test("still trips on a reasoning loop whose lines are shell pipelines", () => {
-		// Two pipes in a pipeline are still prose: a table row leads with a pipe.
-		const lines = Array.from(
-			{ length: 80 },
-			(_, i) => `Attempt ${i}: I will run cat report.log | grep case | wc -l and compare the count before I decide.`,
-		);
-		expect(feed(lines.join("\n"), 20)).toContain("near-identical segments");
-	});
-
-	test("still trips on a reasoning loop where half the lines are table rows", () => {
-		// Rows must reach 60% of a segment's non-blank lines. An even mix of rows and prose
-		// is reasoning, so it must still trip.
-		const paragraphs = Array.from(
-			{ length: 40 },
-			(_, i) =>
-				`| ${35350 + i} | case ${i + 1} | Verify the login page |\nI will check this row again, then move on.`,
-		);
-		expect(feed(paragraphs.join("\n\n"), 20)).toContain("near-identical segments");
-	});
-
-	test("does not trip on a long markdown table with a caption line every tenth row", () => {
-		// About 90% of the lines are rows: above the 60% share, and a share raised past 90%
-		// would let this table trip.
-		const lines = ["| case_id | case_name | case_url |", "| --- | --- | --- |"];
-		for (let i = 0; i < 150; i++) {
-			lines.push(`| ${35350 + i} | case ${i + 1} | https://example.com/#/CaseEdit?fs_id=${35350 + i} |`);
-			if (i % 10 === 9) lines.push(`Batch ${i / 10 + 1} of 15 is done.`);
-		}
-		expect(feed(lines.join("\n"), 20)).toBeNull();
-	});
-
-	test("still trips on reasoning prose that quotes a JSON object", () => {
-		// The four fields are about a quarter of each segment, under the half-of-segment rule.
-		const paragraphs = Array.from(
-			{ length: 40 },
-			(_, i) =>
-				`Attempt ${i}: the reply was {"id": ${i}, "ok": true, "retries": 0, "cached": false}, so I will check the cache again before the next call.`,
-		);
-		expect(feed(paragraphs.join("\n\n"), 20)).toContain("near-identical segments");
-	});
-
-	test("still trips on a loop of single-field JSON objects", () => {
-		// A record needs two fields. One field with a long prose value is still reasoning;
-		// the trailing word keeps the line out of the code-line strip.
-		const paragraphs = Array.from(
-			{ length: 40 },
-			(_, i) => `{"note": "I will check the cache again before the next call, then verify result ${i}."} done`,
-		);
-		expect(feed(paragraphs.join("\n\n"), 20)).toContain("near-identical segments");
-	});
-
-	test("still trips on bullet and numbered lists of same-shape items", () => {
-		// Lists are not table rows or JSON records, so the exemption does not cover them.
-		const bullets = Array.from(
-			{ length: 70 },
-			(_, i) => `- Case ${i + 1}: Verify the login page loads and shows the dashboard for user ${35350 + i}`,
-		).join("\n");
-		const numbered = Array.from(
-			{ length: 100 },
-			(_, i) => `${i + 1}. Verify the login page loads and shows the dashboard for user ${35350 + i}`,
-		).join("\n");
-		expect(feed(bullets, 20)).toContain("near-identical segments");
-		expect(feed(numbered, 20)).toContain("near-identical segments");
-	});
-
-	test("still trips on a drifting reasoning loop dense with inline code", () => {
-		// Backticks and commas lower its prose share, but it is reasoning, not record or
-		// table content, so it must still reach the near-duplicate check.
-		expect(feed(inlineCodeReasoningLoop(40), 20)).toContain("near-identical segments");
-	});
-
-	test("still trips on an exact cycle of identical table rows", () => {
-		// Byte-identical rows fed in small deltas: the exact suffix-cycle path does not
-		// bypass structured content.
-		const rows = Array.from({ length: 40 }, () => "| 35350 | case 1 | https://example.com/#/CaseEdit?fs_id=35350 |");
-		expect(feed(rows.join("\n"), 7)).toContain("back-to-back");
-	});
-
-	test("still trips on a wall-of-text prose loop with no blank lines", () => {
-		// Without paragraph breaks the loop reaches the detector as forced chunks; the
-		// structured-content exemption must leave that prose path armed. The index keeps
-		// the bytes from repeating exactly, so the near-duplicate path is the one tested.
-		const wall = Array.from(
-			{ length: 60 },
-			(_, i) =>
-				`Attempt ${i}: I am now verifying the test module ${i % 2 ? "again" : "once more"} to guarantee there are no compile errors.`,
-		).join(" ");
-		expect(feed(wall)).toContain("near-identical segments");
+		expect(feed(`${vrmlDraft(8)}${nearDuplicateLoop(12)}`)).toBe(detail);
 	});
 });
 
+/** Model shell carrying the structured identity the guard reads. */
+const identityModel = (api: string, provider: string, id: string) =>
+	({ api, provider, id, identity: classifyModel(provider, id) }) as unknown as Model<Api>;
+
+function expectLoopError(result: AssistantMessage, retryable = true): void {
+	expect(result.stopReason).toBe("error");
+	expect(result.content).toEqual([]);
+	expect(result.errorMessage).toContain(THINKING_LOOP_ERROR_MARKER);
+	expect(AIError.is(result.errorId, AIError.Flag.ThinkingLoop)).toBe(true);
+	if (!retryable) return;
+	// Empty content + transient phrasing is what makes the turn auto-retry.
+	expect(result.errorMessage).toContain("stream stall");
+	expect(isRetryableError(new Error(result.errorMessage))).toBe(true);
+}
+
+/** Chat Completions SSE fetch streaming `text` in 23-char deltas. */
+const completionsTextFetch = (text: string) => async () => {
+	const chunk = (delta: unknown, finish_reason?: string) => ({
+		id: "cycle",
+		object: "chat.completion.chunk",
+		created: 0,
+		model: "test",
+		choices: [{ index: 0, delta, ...(finish_reason ? { finish_reason } : {}) }],
+	});
+	const deltas = Array.from({ length: Math.ceil(text.length / 23) }, (_, i) =>
+		chunk({ content: text.slice(i * 23, i * 23 + 23) }),
+	);
+	return sseResponse([...deltas, chunk({}, "stop"), "[DONE]"]);
+};
+
 describe("thinking-loop guard (stream wrapper)", () => {
-	function loopingThinkingResponse(): { content: MockContent[] } {
-		return { content: [{ type: "thinking", thinking: nearDuplicateLoop(12) }] };
-	}
+	beforeEach(() => registerMockApi());
+	afterEach(() => clearCustomApis());
 
-	for (const { label, provider, id } of [
-		{ label: "Gemini", provider: "openrouter", id: "google/gemini-3.5-flash" },
-		{ label: "Grok 4.6", provider: "xai", id: "grok-4-6" },
-	]) {
-		test(`terminates a ${label} loop with a retryable empty-content error`, async () => {
-			registerMockApi();
-			try {
-				const mock = createMockModel({ provider, id });
-				mock.push(loopingThinkingResponse());
+	const looping: MockContent[] = [{ type: "thinking", thinking: nearDuplicateLoop(12) }];
+	const gemini = { provider: "openrouter", id: "google/gemini-3.5-flash" };
 
-				const result = await stream(mock.model, context()).result();
-
-				expect(result.stopReason).toBe("error");
-				expect(result.content).toEqual([]);
-				expect(result.errorMessage).toContain(THINKING_LOOP_ERROR_MARKER);
-				expect(AIError.is(result.errorId, AIError.Flag.ThinkingLoop)).toBe(true);
-				// Empty content + transient phrasing is what makes the turn auto-retry.
-				expect(result.errorMessage).toContain("stream stall");
-				expect(isRetryableError(new Error(result.errorMessage))).toBe(true);
-			} finally {
-				clearCustomApis();
-			}
-		});
-	}
-
-	test("drops the failed attempt from the terminal after a loop is detected", async () => {
-		registerMockApi();
-		try {
-			const mock = createMockModel({ provider: "openrouter", id: "google/gemini-3.5-flash" });
-			mock.push(loopingThinkingResponse());
-
-			const events = await collect(stream(mock.model, context()));
-			const terminal = events.at(-1);
-			expect(terminal?.type).toBe("error");
-			// A prefix can stream before detection, but the failed terminal must not
-			// carry replayable content or forward the normal completion boundary.
-			expect(events.some(e => e.type === "thinking_end")).toBe(false);
-			expect(events.some(e => e.type === "done")).toBe(false);
-			if (terminal?.type === "error") expect(terminal.error.content).toEqual([]);
-		} finally {
-			clearCustomApis();
-		}
-	});
-
-	test("passes a Claude stream through untouched even with an exact cycle", async () => {
-		registerMockApi();
-		try {
-			const mock = createMockModel({ provider: "anthropic", id: "claude-opus-5-5" });
-			// Trips the exact-cycle check at the default level (see the verbatim
-			// back-to-back detector test).
-			mock.push({ content: [{ type: "thinking", thinking: "🌊 ".repeat(120) }] });
-
-			const result = await stream(mock.model, context()).result();
-
+	test.each<[string, { provider: string; id: string }, MockContent[], "loop" | "thinking" | "text"]>([
+		["terminates a Gemini loop", gemini, looping, "loop"],
+		["terminates a Grok 4.6 loop", { provider: "xai", id: "grok-4-6" }, looping, "loop"],
+		[
+			"terminates the observed long-cycle Kiro text runaway",
+			{ provider: "kiro", id: "gpt-5-6-sol" },
+			[KIRO_RUNAWAY],
+			"loop",
+		],
+		// Trips the exact cycle at the default level, but Claude is never guarded.
+		[
+			"passes a Claude stream with an exact cycle through",
+			{ provider: "anthropic", id: "claude-opus-5-5" },
+			[{ type: "thinking", thinking: "🌊 ".repeat(120) }],
+			"thinking",
+		],
+		["passes a looping non-gemini model through", { provider: "openai", id: "gpt-5.5" }, looping, "thinking"],
+		[
+			"lets a healthy gemini turn reason then answer",
+			gemini,
+			[{ type: "thinking", thinking: DISTINCT_REASONING }, "Here is the final answer."],
+			"text",
+		],
+		// A loop re-emitted as cumulative reasoning after visible text must not hijack the turn (armed latch).
+		[
+			"does not retry once a loop re-emerges after visible answer text",
+			gemini,
+			[{ type: "thinking", thinking: DISTINCT_REASONING }, "Here is the final answer.", ...looping],
+			"text",
+		],
+	])("%s", async (_name, spec, content, outcome) => {
+		const mockModel = createMockModel(spec);
+		mockModel.push({ content });
+		const result = await stream(mockModel.model, context()).result();
+		if (outcome === "loop") expectLoopError(result);
+		else {
 			expect(result.stopReason).toBe("stop");
-			expect(result.content.some(b => b.type === "thinking")).toBe(true);
-		} finally {
-			clearCustomApis();
+			expect(result.content.some(block => block.type === outcome)).toBe(true);
 		}
 	});
 
-	test("passes a non-gemini model through untouched even when it loops", async () => {
-		registerMockApi();
-		try {
-			const mock = createMockModel({ provider: "openai", id: "gpt-5.5" });
-			mock.push(loopingThinkingResponse());
-
-			const result = await stream(mock.model, context()).result();
-
-			expect(result.stopReason).toBe("stop");
-			expect(result.content.some(b => b.type === "thinking")).toBe(true);
-		} finally {
-			clearCustomApis();
-		}
-	});
-
-	test("terminates the observed long-cycle Kiro text runaway", async () => {
-		registerMockApi();
-		try {
-			const mock = createMockModel({ provider: "kiro", id: "gpt-5-6-sol" });
-			mock.push({ content: [`Healthy lead sentence. ${OBSERVED_KIRO_CYCLE.repeat(6)}`] });
-
-			const result = await stream(mock.model, context()).result();
-
-			expect(result.stopReason).toBe("error");
-			expect(result.content).toEqual([]);
-			expect(result.errorMessage).toContain(THINKING_LOOP_ERROR_MARKER);
-			expect(AIError.is(result.errorId, AIError.Flag.ThinkingLoop)).toBe(true);
-		} finally {
-			clearCustomApis();
-		}
+	test("guards the streamSimple custom-api path and drops the failed attempt from the terminal", async () => {
+		const mockModel = createMockModel(gemini);
+		mockModel.push({ content: looping });
+		const events = await collect(streamSimple(mockModel.model, context()));
+		const terminal = events.at(-1);
+		// A prefix can stream before detection, but the terminal carries no replayable content or completion.
+		expect(events.some(event => event.type === "thinking_end" || event.type === "done")).toBe(false);
+		if (terminal?.type !== "error") throw new Error("expected loop error terminal");
+		expectLoopError(terminal.error);
 	});
 
 	test("detects the Kiro cycle across token-sized synthetic-provider deltas", async () => {
-		const model = {
+		const model = buildModel({
 			api: "openai-completions",
 			provider: "synthetic",
 			id: "gpt-5-6-sol",
@@ -716,139 +560,114 @@ describe("thinking-loop guard (stream wrapper)", () => {
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 			contextWindow: 200_000,
 			maxTokens: 32_768,
-		} as Model<"openai-completions">;
-		const text = `Healthy lead sentence. ${OBSERVED_KIRO_CYCLE.repeat(6)}`;
-		const fetch = async (): Promise<Response> => {
-			const events: string[] = [];
-			for (let i = 0; i < text.length; i += 23) {
-				events.push(
-					JSON.stringify({
-						id: "cycle",
-						object: "chat.completion.chunk",
-						created: 0,
-						model: model.id,
-						choices: [{ index: 0, delta: { content: text.slice(i, i + 23) } }],
-					}),
-				);
-			}
-			events.push(
-				JSON.stringify({
-					id: "cycle",
-					object: "chat.completion.chunk",
-					created: 0,
-					model: model.id,
-					choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
-				}),
-				"[DONE]",
-			);
-			return new Response(`${events.map(event => `data: ${event}`).join("\n\n")}\n\n`, {
-				headers: { "content-type": "text/event-stream" },
-			});
-		};
-
-		const events = await collect(streamSimple(model, context(), { apiKey: "test", fetch }));
+		});
+		const events = await collect(
+			streamSimple(model, context(), { apiKey: "test", fetch: completionsTextFetch(KIRO_RUNAWAY) }),
+		);
 		const terminal = events.at(-1);
-
 		expect(events.some(event => event.type === "text_delta")).toBe(true);
-		expect(terminal?.type).toBe("error");
 		if (terminal?.type !== "error") throw new Error("expected loop error terminal");
 		expect(terminal.error.content).toEqual([]);
 		expect(AIError.is(terminal.error.errorId, AIError.Flag.ThinkingLoop)).toBe(true);
 	});
-
-	test("does not trip on a healthy gemini turn that reasons then answers", async () => {
-		registerMockApi();
-		try {
-			const mock = createMockModel({ provider: "openrouter", id: "google/gemini-3.5-flash" });
-			mock.push({ content: [{ type: "thinking", thinking: distinctReasoning() }, "Here is the final answer."] });
-
-			const result = await stream(mock.model, context()).result();
-
-			expect(result.stopReason).toBe("stop");
-			expect(result.content.some(b => b.type === "text")).toBe(true);
-		} finally {
-			clearCustomApis();
-		}
-	});
-
-	test("does not retry once a loop re-emerges after visible answer text (armed latch)", async () => {
-		registerMockApi();
-		try {
-			const mock = createMockModel({ provider: "openrouter", id: "google/gemini-3.5-flash" });
-			// Healthy reasoning, then visible answer text, then a runaway loop re-emitted
-			// as cumulative reasoning after `</think>` (the openai-completions shape).
-			mock.push({
-				content: [
-					{ type: "thinking", thinking: distinctReasoning() },
-					"Here is the final answer.",
-					{ type: "thinking", thinking: nearDuplicateLoop(12) },
-				],
-			});
-
-			const result = await stream(mock.model, context()).result();
-
-			// Visible text already streamed, so the loop must NOT hijack the turn.
-			expect(result.stopReason).toBe("stop");
-			expect(result.content.some(b => b.type === "text")).toBe(true);
-		} finally {
-			clearCustomApis();
-		}
-	});
-
-	test("guards the streamSimple custom-api path (agent default entrypoint)", async () => {
-		registerMockApi();
-		try {
-			const mock = createMockModel({ provider: "openrouter", id: "google/gemini-3.5-flash" });
-			mock.push(loopingThinkingResponse());
-
-			const result = await streamSimple(mock.model, context()).result();
-
-			expect(result.stopReason).toBe("error");
-			expect(result.content).toEqual([]);
-			expect(result.errorMessage).toContain(THINKING_LOOP_ERROR_MARKER);
-			expect(AIError.is(result.errorId, AIError.Flag.ThinkingLoop)).toBe(true);
-			expect(isRetryableError(new Error(result.errorMessage))).toBe(true);
-		} finally {
-			clearCustomApis();
-		}
-	});
 });
 
-describe("withThinkingLoopGuard (Vertex transport)", () => {
-	test("emits a retryable empty-content error for a looping Vertex Gemini stream", async () => {
-		const model = {
-			api: "google-vertex",
-			provider: "google-vertex",
-			id: "gemini-2.5-pro",
-			identity: classifyModel("google-vertex", "gemini-2.5-pro"),
-		} as unknown as Model<Api>;
-		const partial = { role: "assistant", content: [] } as unknown as AssistantMessage;
+describe("withThinkingLoopGuard event sequences", () => {
+	const partial = { role: "assistant", content: [], stopReason: "stop" } as unknown as AssistantMessage;
+	const grok = identityModel("openai-responses", "xai-oauth", "grok-4.6");
+	const deepseek = identityModel("openai-completions", "deepseek", "deepseek-reasoner");
+	const thinking = (index: number, delta: string): AssistantMessageEvent[] => [
+		{ type: "thinking_start", contentIndex: index, partial },
+		{ type: "thinking_delta", contentIndex: index, delta, partial },
+		{ type: "thinking_end", contentIndex: index, content: "", partial },
+	];
+	const loop = nearDuplicateLoop(12);
+	const toolStart = (index: number): AssistantMessageEvent => ({
+		type: "toolcall_start",
+		contentIndex: index,
+		partial,
+	});
+	const textStart = (index: number): AssistantMessageEvent => ({ type: "text_start", contentIndex: index, partial });
+	const textDelta = (index: number, delta: string): AssistantMessageEvent => ({
+		type: "text_delta",
+		contentIndex: index,
+		delta,
+		partial,
+	});
 
-		const guarded = withThinkingLoopGuard(model, undefined, () => {
-			const inner = new AssistantMessageEventStream();
-			const events: AssistantMessageEvent[] = [
-				{ type: "start", partial },
+	test.each<[string, Model<Api>, { checkAssistantContent?: boolean } | undefined, AssistantMessageEvent[], boolean]>([
+		[
+			"trips on a looping Vertex Gemini stream",
+			identityModel("google-vertex", "google-vertex", "gemini-2.5-pro"),
+			undefined,
+			thinking(0, loop),
+			true,
+		],
+		[
+			"trips on a thinking loop that continues after toolcall_start",
+			grok,
+			undefined,
+			[
 				{ type: "thinking_start", contentIndex: 0, partial },
-				{ type: "thinking_delta", contentIndex: 0, delta: nearDuplicateLoop(12), partial },
-				{ type: "thinking_end", contentIndex: 0, content: "", partial },
-				{ type: "done", reason: "stop", message: partial },
-			];
-			for (const event of events) inner.push(event);
+				{ type: "thinking_delta", contentIndex: 0, delta: "I'll search the cargo gate next.\n\n", partial },
+				toolStart(1),
+				...thinking(0, loop).slice(1),
+			],
+			true,
+		],
+		[
+			"re-arms thinking after thinking_end when more reasoning follows a tool call",
+			grok,
+			undefined,
+			[...thinking(0, "I'll read the thumper cargo function.\n\n"), toolStart(1), ...thinking(2, loop)],
+			true,
+		],
+		[
+			"does not re-arm thinking after visible answer text",
+			grok,
+			undefined,
+			[toolStart(0), textStart(1), textDelta(1, "Here is the final answer."), ...thinking(2, loop)],
+			false,
+		],
+		[
+			"does not latch thinking off on text_start before any visible text",
+			grok,
+			undefined,
+			[toolStart(0), textStart(1), ...thinking(2, loop)],
+			true,
+		],
+		// Loop-guard text is replay garbage too: dropped so AgentSession can retry cleanly.
+		[
+			"trips on an assistant text loop with checkAssistantContent",
+			deepseek,
+			{ checkAssistantContent: true },
+			[textStart(0), textDelta(0, "First healthy text sentence. "), textDelta(0, loop)],
+			true,
+		],
+		[
+			"ignores an assistant text loop without checkAssistantContent",
+			deepseek,
+			{ checkAssistantContent: false },
+			[textStart(0), textDelta(0, loop)],
+			false,
+		],
+	])("%s", async (_name, model, loopGuard, events, trips) => {
+		const guarded = withThinkingLoopGuard(model, loopGuard ? { loopGuard } : undefined, () => {
+			const inner = new AssistantMessageEventStream();
+			for (const event of [{ type: "start", partial } as const, ...events]) inner.push(event);
+			inner.push({ type: "done", reason: "stop", message: partial });
+			inner.end(partial);
 			return inner;
 		});
-
 		const result = await guarded.result();
-		expect(result.stopReason).toBe("error");
-		expect(result.content.length).toBe(0);
-		expect(result.errorMessage).toContain(THINKING_LOOP_ERROR_MARKER);
-		expect(AIError.is(result.errorId, AIError.Flag.ThinkingLoop)).toBe(true);
-		expect(isRetryableError(new Error(result.errorMessage))).toBe(true);
+		if (trips) expectLoopError(result);
+		else expect(result.stopReason).toBe("stop");
 	});
 });
 
 describe("thinking-loop error accounting", () => {
 	const model = createMockModel({ provider: "google-vertex", id: "gemini-2.5-pro" }).model;
-	// The guard times attempts with `Date.now()`; a virtual clock keeps these assertions independent of host load.
+	// The guard times attempts with `Date.now()`; a virtual clock keeps assertions independent of host load.
 	let clock = 1_700_000_000_000;
 	beforeEach(() => {
 		spyOn(Date, "now").mockImplementation(() => clock);
@@ -881,461 +700,215 @@ describe("thinking-loop error accounting", () => {
 		stopReason: "stop",
 		timestamp: Date.now(),
 	});
+	const delta = (text: string, partial: AssistantMessage): AssistantMessageEvent => ({
+		type: "thinking_delta",
+		contentIndex: 0,
+		delta: text,
+		partial,
+	});
+	/** Guard a stream driven by `script` (run asynchronously against the inner stream). */
+	const guard = (script: (inner: AssistantMessageEventStream) => Promise<void> | void, wrap = false) =>
+		withThinkingLoopGuard(model, undefined, () => {
+			const inner = new AssistantMessageEventStream();
+			void script(inner);
+			return wrap ? wrapLeakedThinkingStream(inner) : inner;
+		}).result();
 
 	test("keeps the aborted attempt's usage, start time, response id and timing", async () => {
 		// Usage reported mid-stream (Gemini, Anthropic) is on the partial when the guard trips.
 		const partial = { ...attempt("resp-looping"), usage: usage(116_000, 2_400, 0.169) };
-		const guarded = withThinkingLoopGuard(model, undefined, () => {
-			const inner = new AssistantMessageEventStream();
-			void (async () => {
-				inner.push({ type: "start", partial });
-				await elapse(30);
-				inner.push({ type: "thinking_start", contentIndex: 0, partial });
-				inner.push({ type: "thinking_delta", contentIndex: 0, delta: "Checking the module.\n\n", partial });
-				await elapse(30);
-				inner.push({ type: "thinking_delta", contentIndex: 0, delta: nearDuplicateLoop(12), partial });
-			})();
-			return inner;
+		const result = await guard(async inner => {
+			inner.push({ type: "start", partial });
+			await elapse(30);
+			inner.push({ type: "thinking_start", contentIndex: 0, partial });
+			inner.push(delta("Checking the module.\n\n", partial));
+			await elapse(30);
+			inner.push(delta(nearDuplicateLoop(12), partial));
 		});
-
-		const result = await guarded.result();
 		// The provider keeps writing to its output while it tears down.
 		partial.usage.output = 9_999;
 
-		expect(result.stopReason).toBe("error");
 		expect(result.errorMessage).toContain(THINKING_LOOP_ERROR_MARKER);
-		expect(result.usage).toEqual(usage(116_000, 2_400, 0.169));
-		expect(result.timestamp).toBe(partial.timestamp);
-		expect(result.responseId).toBe("resp-looping");
-		expect(result.ttft).toBe(30);
-		expect(result.duration).toBe(60);
+		expect(result).toMatchObject({
+			stopReason: "error",
+			usage: usage(116_000, 2_400, 0.169),
+			timestamp: partial.timestamp,
+			responseId: "resp-looping",
+			ttft: 30,
+			duration: 60,
+		});
 	});
 
 	test("reports the attempt that tripped, not the time spent on an earlier retried attempt", async () => {
 		const first = attempt("attempt-1");
 		let second: AssistantMessage | undefined;
-		const guarded = withThinkingLoopGuard(model, undefined, () => {
-			const inner = new AssistantMessageEventStream();
-			void (async () => {
-				inner.push({ type: "start", partial: first });
-				inner.push({ type: "thinking_delta", contentIndex: 0, delta: "Reading the file.\n\n", partial: first });
-				// A replay-safe provider retry: a fresh output after a backoff.
-				await elapse(80);
-				second = { ...attempt("attempt-2"), usage: usage(50_000, 100, 0.05) };
-				inner.push({ type: "thinking_delta", contentIndex: 0, delta: nearDuplicateLoop(12), partial: second });
-			})();
-			return inner;
+		const result = await guard(async inner => {
+			inner.push({ type: "start", partial: first });
+			inner.push(delta("Reading the file.\n\n", first));
+			// A replay-safe provider retry: a fresh output after a backoff.
+			await elapse(80);
+			second = { ...attempt("attempt-2"), usage: usage(50_000, 100, 0.05) };
+			inner.push(delta(nearDuplicateLoop(12), second));
 		});
-
-		const result = await guarded.result();
-		expect(result.responseId).toBe("attempt-2");
-		expect(result.timestamp).toBe(second?.timestamp ?? Number.NaN);
+		expect(result).toMatchObject({ responseId: "attempt-2", timestamp: second?.timestamp, duration: 0, ttft: 0 });
 		expect(result.usage.input).toBe(50_000);
-		expect(result.duration).toBe(0);
-		expect(result.ttft).toBe(0);
 	});
 
 	test("restarts attempt timing when a provider resets its output in place for a retry", async () => {
 		// Google's empty-response retry rewrites the same output object (timestamp included).
 		const output = attempt("attempt-1");
-		const guarded = withThinkingLoopGuard(model, undefined, () => {
-			const inner = new AssistantMessageEventStream();
-			void (async () => {
-				inner.push({ type: "start", partial: output });
-				inner.push({ type: "thinking_delta", contentIndex: 0, delta: "Reading the file.\n\n", partial: output });
-				await elapse(80);
-				output.timestamp = Date.now();
-				output.responseId = "attempt-2";
-				inner.push({ type: "start", partial: output });
-				await elapse(30);
-				inner.push({ type: "thinking_delta", contentIndex: 0, delta: nearDuplicateLoop(12), partial: output });
-			})();
-			return inner;
+		const result = await guard(async inner => {
+			inner.push({ type: "start", partial: output });
+			inner.push(delta("Reading the file.\n\n", output));
+			await elapse(80);
+			output.timestamp = Date.now();
+			output.responseId = "attempt-2";
+			inner.push({ type: "start", partial: output });
+			await elapse(30);
+			inner.push(delta(nearDuplicateLoop(12), output));
 		});
-
-		const result = await guarded.result();
-		expect(result.responseId).toBe("attempt-2");
-		expect(result.ttft).toBe(30);
-		expect(result.duration).toBe(30);
+		expect(result).toMatchObject({ responseId: "attempt-2", ttft: 30, duration: 30 });
 	});
 
 	test("takes the final message when the loop only shows at the end-of-stream flush", async () => {
 		const partial = attempt("partial-id");
-		const final: AssistantMessage = {
+		const final = {
 			...attempt("final-id"),
 			usage: usage(116_000, 2_400, 0.169),
 			timestamp: partial.timestamp,
 			duration: 1_234,
 			ttft: 56,
 		};
-		// Seven separated duplicates leave the cluster-completing eighth unterminated.
-		const block = `${nearDuplicateLoop(7)}\n\n\nI am now verifying the test module to guarantee there are no compile errors and the code is completely safe.`;
-		const guarded = withThinkingLoopGuard(model, undefined, () => {
-			const inner = new AssistantMessageEventStream();
+		const result = await guard(inner => {
 			inner.push({ type: "start", partial });
 			inner.push({ type: "thinking_start", contentIndex: 0, partial });
-			inner.push({ type: "thinking_delta", contentIndex: 0, delta: block, partial });
+			inner.push(delta(UNTERMINATED_LOOP, partial));
 			inner.push({ type: "done", reason: "stop", message: final });
-			return inner;
 		});
-
-		const result = await guarded.result();
 		expect(result.errorMessage).toContain(THINKING_LOOP_ERROR_MARKER);
-		expect(result.responseId).toBe("final-id");
-		expect(result.usage).toEqual(usage(116_000, 2_400, 0.169));
-		expect(result.duration).toBe(1_234);
-		expect(result.ttft).toBe(56);
+		expect(result).toMatchObject({
+			responseId: "final-id",
+			usage: usage(116_000, 2_400, 0.169),
+			duration: 1_234,
+			ttft: 56,
+		});
 	});
 
 	test("sees usage a provider replaces mid-stream through leaked-thinking healing", async () => {
 		// Gemini assigns a fresh `usage` object per chunk; the healing wrapper sits between it and the guard.
 		const output = attempt("resp-gemini");
-		const guarded = withThinkingLoopGuard(model, undefined, () => {
-			const inner = new AssistantMessageEventStream();
-			void (async () => {
-				inner.push({ type: "start", partial: output });
-				inner.push({ type: "thinking_delta", contentIndex: 0, delta: "Reading the file.\n\n", partial: output });
-				await elapse(10);
-				output.usage = usage(116_000, 2_500, 0.17);
-				inner.push({ type: "thinking_delta", contentIndex: 0, delta: nearDuplicateLoop(12), partial: output });
-			})();
-			return wrapLeakedThinkingStream(inner);
-		});
-
-		const result = await guarded.result();
+		const result = await guard(async inner => {
+			inner.push({ type: "start", partial: output });
+			inner.push(delta("Reading the file.\n\n", output));
+			await elapse(10);
+			output.usage = usage(116_000, 2_500, 0.17);
+			inner.push(delta(nearDuplicateLoop(12), output));
+		}, true);
 		expect(result.errorMessage).toContain(THINKING_LOOP_ERROR_MARKER);
 		expect(result.usage).toEqual(usage(116_000, 2_500, 0.17));
 	});
 });
 
-describe("withThinkingLoopGuard (thinking after toolcall)", () => {
-	test("trips on a thinking loop that continues after toolcall_start", async () => {
-		const model = {
-			api: "openai-responses",
-			provider: "xai-oauth",
-			id: "grok-4.6",
-			identity: classifyModel("xai-oauth", "grok-4.6"),
-		} as unknown as Model<Api>;
-		const partial = { role: "assistant", content: [] } as unknown as AssistantMessage;
-
-		const guarded = withThinkingLoopGuard(model, undefined, () => {
-			const inner = new AssistantMessageEventStream();
-			const events: AssistantMessageEvent[] = [
-				{ type: "start", partial },
-				{ type: "thinking_start", contentIndex: 0, partial },
-				{ type: "thinking_delta", contentIndex: 0, delta: "I'll search the cargo gate next.\n\n", partial },
-				{ type: "toolcall_start", contentIndex: 1, partial },
-				{ type: "thinking_delta", contentIndex: 0, delta: nearDuplicateLoop(12), partial },
-				{ type: "thinking_end", contentIndex: 0, content: "", partial },
-				{ type: "done", reason: "stop", message: partial },
-			];
-			for (const event of events) inner.push(event);
-			inner.end({ ...partial, stopReason: "stop" });
-			return inner;
-		});
-
-		const result = await guarded.result();
-		expect(result.stopReason).toBe("error");
-		expect(result.content).toEqual([]);
-		expect(result.errorMessage).toContain(THINKING_LOOP_ERROR_MARKER);
-		expect(AIError.is(result.errorId, AIError.Flag.ThinkingLoop)).toBe(true);
-	});
-
-	test("re-arms thinking after thinking_end when more reasoning arrives after a tool call", async () => {
-		const model = {
-			api: "openai-responses",
-			provider: "xai-oauth",
-			id: "grok-4.6",
-			identity: classifyModel("xai-oauth", "grok-4.6"),
-		} as unknown as Model<Api>;
-		const partial = { role: "assistant", content: [] } as unknown as AssistantMessage;
-
-		const guarded = withThinkingLoopGuard(model, undefined, () => {
-			const inner = new AssistantMessageEventStream();
-			const events: AssistantMessageEvent[] = [
-				{ type: "start", partial },
-				{ type: "thinking_start", contentIndex: 0, partial },
-				{ type: "thinking_delta", contentIndex: 0, delta: "I'll read the thumper cargo function.\n\n", partial },
-				{ type: "thinking_end", contentIndex: 0, content: "", partial },
-				{ type: "toolcall_start", contentIndex: 1, partial },
-				{ type: "thinking_start", contentIndex: 2, partial },
-				{ type: "thinking_delta", contentIndex: 2, delta: nearDuplicateLoop(12), partial },
-				{ type: "thinking_end", contentIndex: 2, content: "", partial },
-				{ type: "done", reason: "stop", message: partial },
-			];
-			for (const event of events) inner.push(event);
-			inner.end({ ...partial, stopReason: "stop" });
-			return inner;
-		});
-
-		const result = await guarded.result();
-		expect(result.stopReason).toBe("error");
-		expect(result.content).toEqual([]);
-		expect(result.errorMessage).toContain(THINKING_LOOP_ERROR_MARKER);
-	});
-
-	test("does not re-arm thinking after visible answer text even if a tool call already started", async () => {
-		const model = {
-			api: "openai-responses",
-			provider: "xai-oauth",
-			id: "grok-4.6",
-			identity: classifyModel("xai-oauth", "grok-4.6"),
-		} as unknown as Model<Api>;
-		const partial = { role: "assistant", content: [] } as unknown as AssistantMessage;
-
-		const guarded = withThinkingLoopGuard(model, undefined, () => {
-			const inner = new AssistantMessageEventStream();
-			const events: AssistantMessageEvent[] = [
-				{ type: "start", partial },
-				{ type: "toolcall_start", contentIndex: 0, partial },
-				{ type: "text_start", contentIndex: 1, partial },
-				{ type: "text_delta", contentIndex: 1, delta: "Here is the final answer.", partial },
-				{ type: "thinking_start", contentIndex: 2, partial },
-				{ type: "thinking_delta", contentIndex: 2, delta: nearDuplicateLoop(12), partial },
-				{ type: "thinking_end", contentIndex: 2, content: "", partial },
-				{ type: "done", reason: "stop", message: { ...partial, stopReason: "stop" } },
-			];
-			for (const event of events) inner.push(event);
-			inner.end({ ...partial, stopReason: "stop" });
-			return inner;
-		});
-
-		const result = await guarded.result();
-		expect(result.stopReason).toBe("stop");
-	});
-
-	test("does not latch thinking off on text_start before any visible answer text", async () => {
-		const model = {
-			api: "openai-responses",
-			provider: "xai-oauth",
-			id: "grok-4.6",
-			identity: classifyModel("xai-oauth", "grok-4.6"),
-		} as unknown as Model<Api>;
-		const partial = { role: "assistant", content: [] } as unknown as AssistantMessage;
-
-		const guarded = withThinkingLoopGuard(model, undefined, () => {
-			const inner = new AssistantMessageEventStream();
-			const events: AssistantMessageEvent[] = [
-				{ type: "start", partial },
-				{ type: "toolcall_start", contentIndex: 0, partial },
-				{ type: "text_start", contentIndex: 1, partial },
-				{ type: "thinking_start", contentIndex: 2, partial },
-				{ type: "thinking_delta", contentIndex: 2, delta: nearDuplicateLoop(12), partial },
-				{ type: "thinking_end", contentIndex: 2, content: "", partial },
-				{ type: "done", reason: "stop", message: { ...partial, stopReason: "stop" } },
-			];
-			for (const event of events) inner.push(event);
-			inner.end({ ...partial, stopReason: "stop" });
-			return inner;
-		});
-
-		const result = await guarded.result();
-		expect(result.stopReason).toBe("error");
-		expect(result.content).toEqual([]);
-		expect(result.errorMessage).toContain(THINKING_LOOP_ERROR_MARKER);
-		expect(AIError.is(result.errorId, AIError.Flag.ThinkingLoop)).toBe(true);
-	});
-});
-
 describe("loopGuardLevel", () => {
-	test("runs semantic heuristics for Gemini, DeepSeek, and xAI structured identity", () => {
-		const gemini = createMockModel({ provider: "openrouter", id: "google/gemini-3.5-flash" }).model;
-		const deepseek = createMockModel({ provider: "deepseek", id: "deepseek-reasoner" }).model;
-		const grok46 = createMockModel({ provider: "venice", id: "grok-4-6" }).model;
-		const cursorGrok46 = createMockModel({ provider: "cursor", id: "cursor-grok-4.6-high" }).model;
-		const grok460 = createMockModel({ provider: "venice", id: "grok-4.60" }).model;
-		const grok45 = createMockModel({ provider: "cursor", id: "cursor-grok-4.5-high" }).model;
-		const opaqueDeepseek = createMockModel({ provider: "deepseek", id: "opaque-model" }).model;
-		const other = createMockModel({ provider: "openai", id: "gpt-4o" }).model;
-		const openaiNamespacedGemini = createMockModel({ provider: "custom", id: "openai/gemini-pro" }).model;
-		const openaiNamespacedDeepseek = createMockModel({ provider: "custom", id: "openai/deepseek-r1" }).model;
-		const openaiNamespacedGrok = createMockModel({ provider: "custom", id: "openai/grok-4.6" }).model;
+	const level = (provider: string, id: string, loopGuard?: { enabled: boolean }) =>
+		loopGuardLevel(createMockModel({ provider, id }).model, loopGuard ? { loopGuard } : undefined);
 
-		expect(loopGuardLevel(gemini)).toBe("semantic");
-		expect(loopGuardLevel(deepseek)).toBe("semantic");
-		expect(loopGuardLevel(grok46)).toBe("semantic");
-		// Cursor's wrapped per-tier Grok ids carry structured xai identity
-		// (`taxonomy/xai.kdl` cursor-grok- prefix), so the guard applies.
-		expect(loopGuardLevel(cursorGrok46)).toBe("semantic");
-		expect(loopGuardLevel(grok460)).toBe("semantic");
-		expect(loopGuardLevel(grok45)).toBe("semantic");
-		expect(loopGuardLevel(opaqueDeepseek)).toBe("exact");
-		expect(loopGuardLevel(other)).toBe("exact");
-
-		expect(loopGuardLevel(openaiNamespacedGemini)).toBe("semantic");
-		expect(loopGuardLevel(openaiNamespacedDeepseek)).toBe("semantic");
-		expect(loopGuardLevel(openaiNamespacedGrok)).toBe("semantic");
-		// enabled: false disables every guarded family.
-		expect(loopGuardLevel(gemini, { loopGuard: { enabled: false } })).toBe("off");
-		expect(loopGuardLevel(deepseek, { loopGuard: { enabled: false } })).toBe("off");
-		expect(loopGuardLevel(grok45, { loopGuard: { enabled: false } })).toBe("off");
-
-		// enabled: true does not opt unrelated models into the semantic heuristics.
-		expect(loopGuardLevel(other, { loopGuard: { enabled: true } })).toBe("exact");
+	test.each([
+		["openrouter", "google/gemini-3.5-flash", "semantic"],
+		["deepseek", "deepseek-reasoner", "semantic"],
+		["venice", "grok-4-6", "semantic"],
+		// Cursor's per-tier Grok ids carry structured xai identity (`taxonomy/xai.kdl` cursor-grok- prefix).
+		["cursor", "cursor-grok-4.6-high", "semantic"],
+		["venice", "grok-4.60", "semantic"],
+		["cursor", "cursor-grok-4.5-high", "semantic"],
+		["custom", "openai/gemini-pro", "semantic"],
+		["custom", "openai/deepseek-r1", "semantic"],
+		["custom", "openai/grok-4.6", "semantic"],
+		["deepseek", "opaque-model", "exact"],
+		["openai", "gpt-4o", "exact"],
+		// Claude's summarized thinking repeats one status line verbatim, so the guard is off on every host.
+		["anthropic", "claude-opus-5-5", "off"],
+		["anthropic", "claude-fable-5-1", "off"],
+		["amazon-bedrock", "us.anthropic.claude-opus-5-5", "off"],
+		["openrouter", "anthropic/claude-opus-5-5", "off"],
+	] as const)("%s/%s runs the %s guard", (provider, id, expected) => {
+		expect(level(provider, id)).toBe(expected);
 	});
 
-	test("turns the guard off for Claude on every host", () => {
-		// Claude's summarized thinking repeats one status line verbatim, which the
-		// exact-cycle check misread as a runaway and discarded whole turns.
+	test("enabled: false turns guarded families off; enabled: true opts nothing in", () => {
 		for (const [provider, id] of [
-			["anthropic", "claude-opus-5-5"],
-			["anthropic", "claude-fable-5-1"],
-			["amazon-bedrock", "us.anthropic.claude-opus-5-5"],
-			["openrouter", "anthropic/claude-opus-5-5"],
+			["openrouter", "google/gemini-3.5-flash"],
+			["deepseek", "deepseek-reasoner"],
+			["cursor", "cursor-grok-4.5-high"],
 		]) {
-			expect(loopGuardLevel(createMockModel({ provider, id }).model)).toBe("off");
+			expect(level(provider, id, { enabled: false })).toBe("off");
 		}
-		// enabled: true is the default, not an opt-in that overrides the lineage rule.
-		const claude = createMockModel({ provider: "anthropic", id: "claude-opus-5-5" }).model;
-		expect(loopGuardLevel(claude, { loopGuard: { enabled: true } })).toBe("off");
+		expect(level("openai", "gpt-4o", { enabled: true })).toBe("exact");
+		expect(level("anthropic", "claude-opus-5-5", { enabled: true })).toBe("off");
 	});
 });
 
-describe("loop guard assistant prose/text loops", () => {
-	test("trips on assistant text/prose loop when checkAssistantContent is enabled", async () => {
-		const model = {
-			api: "openai-completions",
-			provider: "deepseek",
-			id: "deepseek-reasoner",
-			identity: classifyModel("deepseek", "deepseek-reasoner"),
-		} as unknown as Model<Api>;
-		const partial = { role: "assistant", content: [], stopReason: "stop" } as unknown as AssistantMessage;
-		const options = { loopGuard: { checkAssistantContent: true } };
-
-		const guarded = withThinkingLoopGuard(model, options, () => {
-			const inner = new AssistantMessageEventStream();
-			const events: AssistantMessageEvent[] = [
-				{ type: "start", partial },
-				{ type: "text_start", contentIndex: 0, partial },
-				{ type: "text_delta", contentIndex: 0, delta: "First healthy text sentence. ", partial },
-				{ type: "text_delta", contentIndex: 0, delta: nearDuplicateLoop(12), partial },
-				{ type: "done", reason: "stop", message: partial },
-			];
-			for (const event of events) inner.push(event);
-			inner.end({ ...partial, stopReason: "stop" });
-			return inner;
-		});
-
-		const result = await guarded.result();
-		expect(result.stopReason).toBe("error");
-		// Loop-guard output is replay garbage even when it came through text_delta:
-		// drop it so AgentSession can retry with a clean assistant turn.
-		expect(result.content).toEqual([]);
-		expect(result.errorMessage).toContain(THINKING_LOOP_ERROR_MARKER);
-		expect(AIError.is(result.errorId, AIError.Flag.ThinkingLoop)).toBe(true);
-		expect(result.errorMessage).toContain("stream stall");
-		expect(isRetryableError(new Error(result.errorMessage))).toBe(true);
-	});
-
-	test("does not trip on assistant text loop when checkAssistantContent is false", async () => {
-		const model = {
-			api: "openai-completions",
-			provider: "deepseek",
-			id: "deepseek-reasoner",
-			identity: classifyModel("deepseek", "deepseek-reasoner"),
-		} as unknown as Model<Api>;
-		const partial = { role: "assistant", content: [], stopReason: "stop" } as unknown as AssistantMessage;
-		const options = { loopGuard: { checkAssistantContent: false } };
-
-		const guarded = withThinkingLoopGuard(model, options, () => {
-			const inner = new AssistantMessageEventStream();
-			const events: AssistantMessageEvent[] = [
-				{ type: "start", partial },
-				{ type: "text_start", contentIndex: 0, partial },
-				{ type: "text_delta", contentIndex: 0, delta: nearDuplicateLoop(12), partial },
-				{ type: "done", reason: "stop", message: partial },
-			];
-			for (const event of events) inner.push(event);
-			inner.end({ ...partial, stopReason: "stop" });
-			return inner;
-		});
-
-		const result = await guarded.result();
-		expect(result.stopReason).toBe("stop");
-	});
-});
-
-/** Stream `text` through a fresh header detector in small chunks; returns true if
- *  the consecutive-header run tripped the runaway threshold. */
+/** Stream `text` through a fresh header detector in small chunks; true if the header run tripped. */
 function feedHeaders(text: string, step = 13): boolean {
 	const detector = new GeminiHeaderRunDetector();
-	for (let i = 0; i < text.length; i += step) {
-		if (detector.push(text.slice(i, i + step))) return true;
-	}
+	for (let i = 0; i < text.length; i += step) if (detector.push(text.slice(i, i + step))) return true;
 	return false;
 }
 
-/** A genuinely-distinct planning runaway: each thought summary introduces a new
- *  title + a paragraph naming fresh code anchors, so it never trips the
- *  similarity/lexicon loop guard — only the header-count guard catches it. */
-function distinctPlanningRunaway(headers: number): string {
-	const out: string[] = [];
-	for (let i = 0; i < headers; i++) {
-		out.push(
+/** A distinct planning runaway: each summary has a new title and fresh anchors, so only the header count catches it. */
+const distinctPlanningRunaway = (headers: number) =>
+	lines(
+		headers,
+		i =>
 			`**Refining Stage ${i}**\n\nI am now reworking module_${i} so that handler_${i} routes Stage${i}Result through render_${i}.`,
-		);
-	}
-	return out.join("\n\n");
-}
+		"\n\n",
+	);
 
 describe("isReasoningSummaryHeader", () => {
-	test("matches markdown and whole-line bold titles", () => {
-		expect(isReasoningSummaryHeader("## Examining Result Handling")).toBe(true);
-		expect(isReasoningSummaryHeader("### Refining Grammar Expansion")).toBe(true);
-		expect(isReasoningSummaryHeader("**Defining ApplyResult Details**")).toBe(true);
-		expect(isReasoningSummaryHeader("***Adapting Renderer***")).toBe(true);
-	});
-
-	test("rejects prose, inline emphasis, and bare markers", () => {
-		expect(isReasoningSummaryHeader("I'm now incorporating **targetPath** into the result.")).toBe(false);
-		expect(isReasoningSummaryHeader("**bold start** but the rest is prose")).toBe(false);
-		expect(isReasoningSummaryHeader("*single asterisk italic*")).toBe(false);
-		expect(isReasoningSummaryHeader("#hashtag-not-a-heading")).toBe(false);
-		expect(isReasoningSummaryHeader("plain reasoning line")).toBe(false);
+	test.each([
+		["## Examining Result Handling", true],
+		["### Refining Grammar Expansion", true],
+		["**Defining ApplyResult Details**", true],
+		["***Adapting Renderer***", true],
+		["I'm now incorporating **targetPath** into the result.", false],
+		["**bold start** but the rest is prose", false],
+		["*single asterisk italic*", false],
+		["#hashtag-not-a-heading", false],
+		["plain reasoning line", false],
+	])("%p -> %p", (line, expected) => {
+		expect(isReasoningSummaryHeader(line)).toBe(expected);
 	});
 });
 
 describe("GeminiHeaderRunDetector", () => {
 	test("trips on a distinct planning runaway the loop guard misses", () => {
 		const runaway = distinctPlanningRunaway(GEMINI_HEADER_RUNAWAY_THRESHOLD + 2);
-		// The existing similarity/lexicon guard does NOT fire on distinct progress...
 		expect(feed(runaway)).toBeNull();
-		// ...but the header-count guard does.
 		expect(feedHeaders(runaway)).toBe(true);
 	});
 
-	test("does not trip on a legitimate 10-header debugging block (regression)", () => {
-		// A real, productive debugging stretch emitted 10 distinct progressing headers; never interrupt that.
+	test("trips exactly at the threshold, never on a productive 10-header block or plain paragraphs", () => {
 		expect(feedHeaders(distinctPlanningRunaway(10))).toBe(false);
+		expect(feedHeaders(distinctPlanningRunaway(GEMINI_HEADER_RUNAWAY_THRESHOLD - 1))).toBe(false);
 		expect(feedHeaders(distinctPlanningRunaway(GEMINI_HEADER_RUNAWAY_THRESHOLD))).toBe(true);
+		expect(feedHeaders(DISTINCT_REASONING)).toBe(false);
 	});
 
 	test("counts headers across intervening paragraphs (one summary = one header)", () => {
 		const detector = new GeminiHeaderRunDetector();
 		let tripped = false;
-		for (let i = 0; i < GEMINI_HEADER_RUNAWAY_THRESHOLD; i++) {
+		for (let i = 0; i < GEMINI_HEADER_RUNAWAY_THRESHOLD && !tripped; i++) {
 			tripped = detector.push(`**Summary ${i}**\n`) || detector.push("Some distinct reasoning paragraph here.\n\n");
-			if (tripped) break;
 		}
 		expect(tripped).toBe(true);
 		expect(detector.count).toBe(GEMINI_HEADER_RUNAWAY_THRESHOLD);
-	});
-
-	test("does not trip below the threshold", () => {
-		expect(feedHeaders(distinctPlanningRunaway(GEMINI_HEADER_RUNAWAY_THRESHOLD - 1))).toBe(false);
-	});
-
-	test("does not count plain reasoning paragraphs as headers", () => {
-		expect(feedHeaders(distinctReasoning())).toBe(false);
 	});
 
 	test("fires once per run then stays quiet until reset re-arms it", () => {
 		const detector = new GeminiHeaderRunDetector();
 		const runaway = distinctPlanningRunaway(GEMINI_HEADER_RUNAWAY_THRESHOLD);
 		expect(detector.push(runaway)).toBe(true);
-		// Latched: more headers on the same run do not re-fire.
 		expect(detector.push("**Another Header**\n")).toBe(false);
-		// A new reasoning block re-arms the detector.
 		detector.reset();
 		expect(detector.count).toBe(0);
 		expect(detector.push(runaway)).toBe(true);
@@ -1343,114 +916,71 @@ describe("GeminiHeaderRunDetector", () => {
 });
 
 describe("thinking-loop retry budget (result path)", () => {
-	function loopResponse(): { content: MockContent[] } {
-		return { content: [{ type: "thinking", thinking: nearDuplicateLoop(12) }] };
-	}
-
-	test("completeSimple fails closed after three guarded attempts", async () => {
+	const loopResponse = (): { content: MockContent[] } => ({
+		content: [{ type: "thinking", thinking: nearDuplicateLoop(12) }],
+	});
+	const geminiMock = (handler?: () => { content: MockContent[] }) =>
+		createMockModel({ provider: "openrouter", id: "google/gemini-3.5-flash", ...(handler ? { handler } : {}) });
+	beforeEach(() => {
 		registerMockApi();
-		const waitSpy = spyOn(scheduler, "wait").mockResolvedValue(undefined);
-		try {
-			const mock = createMockModel({ provider: "openrouter", id: "google/gemini-3.5-flash" });
-			for (let i = 0; i < 4; i++) mock.push(loopResponse());
-			const attempts: AssistantMessage[] = [];
-
-			const result = await completeSimple(mock.model, context(), { onAttempt: message => attempts.push(message) });
-
-			expect(mock.calls).toHaveLength(3);
-			expect(attempts).toHaveLength(3);
-			expect(result.stopReason).toBe("error");
-			expect(result.content).toEqual([]);
-			expect(result.errorMessage).toContain(THINKING_LOOP_ERROR_MARKER);
-			expect(mock.calls.every(call => call.options?.loopGuard?.enabled !== false)).toBe(true);
-		} finally {
-			waitSpy.mockRestore();
-			clearCustomApis();
-		}
+		spyOn(scheduler, "wait").mockResolvedValue(undefined);
+	});
+	afterEach(() => {
+		mock.restore();
+		clearCustomApis();
 	});
 
-	test("complete (non-simple) also fails closed after three guarded attempts", async () => {
-		registerMockApi();
-		const waitSpy = spyOn(scheduler, "wait").mockResolvedValue(undefined);
-		try {
-			const mock = createMockModel({ provider: "openrouter", id: "google/gemini-3.5-flash" });
-			for (let i = 0; i < 4; i++) mock.push(loopResponse());
+	test.each([
+		["completeSimple", completeSimple],
+		["complete", complete],
+	] as const)("%s fails closed after three guarded attempts", async (_name, run) => {
+		const mockModel = geminiMock();
+		for (let i = 0; i < 4; i++) mockModel.push(loopResponse());
+		const attempts: AssistantMessage[] = [];
 
-			const result = await complete(mock.model, context());
+		const result = await run(mockModel.model, context(), { onAttempt: message => attempts.push(message) });
 
-			expect(mock.calls).toHaveLength(3);
-			expect(result.stopReason).toBe("error");
-			expect(result.content).toEqual([]);
-			expect(result.errorMessage).toContain(THINKING_LOOP_ERROR_MARKER);
-			expect(mock.calls.every(call => call.options?.loopGuard?.enabled !== false)).toBe(true);
-		} finally {
-			waitSpy.mockRestore();
-			clearCustomApis();
-		}
+		expect(mockModel.calls).toHaveLength(3);
+		if (run === completeSimple) expect(attempts).toHaveLength(3);
+		expectLoopError(result, false);
+		expect(mockModel.calls.every(call => call.options?.loopGuard?.enabled !== false)).toBe(true);
 	});
 
 	test("a caller abort during backoff rejects instead of returning the stall", async () => {
-		registerMockApi();
 		const controller = new AbortController();
-		const waitSpy = spyOn(scheduler, "wait").mockImplementation(async (_delay, opts) => {
+		spyOn(scheduler, "wait").mockImplementation(async (_delay, opts) => {
 			controller.abort(new Error("user cancelled"));
 			opts?.signal?.throwIfAborted();
 		});
-		try {
-			const mock = createMockModel({ provider: "openrouter", id: "google/gemini-3.5-flash" });
-			mock.push(loopResponse());
+		const mockModel = geminiMock();
+		mockModel.push(loopResponse());
 
-			await expect(completeSimple(mock.model, context(), { signal: controller.signal })).rejects.toThrow(
-				"user cancelled",
-			);
-			// Only the first guarded attempt ran; the abort pre-empted re-sampling.
-			expect(mock.calls).toHaveLength(1);
-		} finally {
-			waitSpy.mockRestore();
-			clearCustomApis();
-		}
+		await expect(completeSimple(mockModel.model, context(), { signal: controller.signal })).rejects.toThrow(
+			"user cancelled",
+		);
+		// Only the first guarded attempt ran; the abort pre-empted re-sampling.
+		expect(mockModel.calls).toHaveLength(1);
 	});
 
 	test("a caller abort after the third guarded result supersedes the loop error", async () => {
-		registerMockApi();
 		const controller = new AbortController();
-		const waitSpy = spyOn(scheduler, "wait").mockResolvedValue(undefined);
-		try {
-			let attempts = 0;
-			const mock = createMockModel({
-				provider: "openrouter",
-				id: "google/gemini-3.5-flash",
-				handler: () => {
-					if (++attempts === 3) controller.abort(new Error("cancelled after final result"));
-					return loopResponse();
-				},
-			});
+		let attempts = 0;
+		const mockModel = geminiMock(() => {
+			if (++attempts === 3) controller.abort(new Error("cancelled after final result"));
+			return loopResponse();
+		});
 
-			await expect(completeSimple(mock.model, context(), { signal: controller.signal })).rejects.toThrow(
-				"cancelled after final result",
-			);
-			expect(mock.calls).toHaveLength(3);
-		} finally {
-			waitSpy.mockRestore();
-			clearCustomApis();
-		}
+		await expect(completeSimple(mockModel.model, context(), { signal: controller.signal })).rejects.toThrow(
+			"cancelled after final result",
+		);
+		expect(mockModel.calls).toHaveLength(3);
 	});
 
 	test("does not retry a contentful ThinkingLoop error (replay-unsafe output)", async () => {
 		const api = "contentful-loop-test";
+		const { model: base } = createMockModel({ provider: "test", id: "test-model" });
+		const model = { ...base, api } as unknown as Model<Api>;
 		let calls = 0;
-		const model = {
-			api,
-			provider: "test",
-			id: "test-model",
-			name: "Test model",
-			baseUrl: "test://",
-			reasoning: false,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 1_000,
-			maxTokens: 100,
-		} as unknown as Model<Api>;
 		registerCustomApi(api, () => {
 			calls++;
 			const inner = new AssistantMessageEventStream();
@@ -1458,8 +988,8 @@ describe("thinking-loop retry budget (result path)", () => {
 				role: "assistant",
 				content: [{ type: "text", text: "Looping visible reasoning garbage." }],
 				api,
-				provider: model.provider,
-				model: model.id,
+				provider: "test",
+				model: "test-model",
 				usage: {
 					input: 0,
 					output: 0,
@@ -1476,18 +1006,13 @@ describe("thinking-loop retry budget (result path)", () => {
 			inner.push({ type: "error", reason: "error", error });
 			return inner;
 		});
-		const waitSpy = spyOn(scheduler, "wait").mockResolvedValue(undefined);
-		try {
-			const result = await completeSimple(model, context());
 
-			expect(calls).toBe(1);
-			expect(result.stopReason).toBe("error");
-			expect(result.content).toHaveLength(1);
-			expect(AIError.is(result.errorId, AIError.Flag.ThinkingLoop)).toBe(true);
-		} finally {
-			waitSpy.mockRestore();
-			clearCustomApis();
-		}
+		const result = await completeSimple(model, context());
+
+		expect(calls).toBe(1);
+		expect(result.stopReason).toBe("error");
+		expect(result.content).toHaveLength(1);
+		expect(AIError.is(result.errorId, AIError.Flag.ThinkingLoop)).toBe(true);
 	});
 });
 
@@ -1505,24 +1030,19 @@ describe("loopGuard on mapped provider options", () => {
 		contextWindow: 200_000,
 		maxTokens: 32_768,
 	} satisfies ModelSpec<"openai-responses">);
-	const text = `Healthy lead sentence. ${OBSERVED_KIRO_CYCLE.repeat(6)}`;
-	const fetch = async (): Promise<Response> => {
-		const events: unknown[] = [
-			{
-				type: "response.output_item.added",
-				output_index: 0,
-				item: { type: "message", id: "msg_1", role: "assistant", content: [] },
-			},
+	const message = (content: unknown[]) => ({ type: "message", id: "msg_1", role: "assistant", content });
+	const fetch = async (): Promise<Response> =>
+		sseResponse([
+			{ type: "response.output_item.added", output_index: 0, item: message([]) },
 			{ type: "response.content_part.added", part: { type: "output_text", text: "" } },
-		];
-		for (let i = 0; i < text.length; i += 23) {
-			events.push({ type: "response.output_text.delta", delta: text.slice(i, i + 23) });
-		}
-		events.push(
+			...Array.from({ length: Math.ceil(KIRO_RUNAWAY.length / 23) }, (_, i) => ({
+				type: "response.output_text.delta",
+				delta: KIRO_RUNAWAY.slice(i * 23, i * 23 + 23),
+			})),
 			{
 				type: "response.output_item.done",
 				output_index: 0,
-				item: { type: "message", id: "msg_1", role: "assistant", content: [{ type: "output_text", text }] },
+				item: message([{ type: "output_text", text: KIRO_RUNAWAY }]),
 			},
 			{
 				type: "response.completed",
@@ -1536,15 +1056,10 @@ describe("loopGuard on mapped provider options", () => {
 					},
 				},
 			},
-		);
-		return new Response(`${events.map(event => `data: ${JSON.stringify(event)}`).join("\n\n")}\n\n`, {
-			headers: { "content-type": "text/event-stream" },
-		});
-	};
+		]);
 
 	test("trips on an exact answer-text cycle when loopGuard is unset", async () => {
 		const result = await streamSimple(model, context(), { apiKey: "test", fetch }).result();
-
 		expect(result.stopReason).toBe("error");
 		expect(result.errorMessage).toContain(THINKING_LOOP_ERROR_MARKER);
 	});
@@ -1554,9 +1069,8 @@ describe("loopGuard on mapped provider options", () => {
 		["checkAssistantContent: false", { checkAssistantContent: false }],
 	] as const)("returns the full answer when %s", async (_label, loopGuard) => {
 		const result = await streamSimple(model, context(), { apiKey: "test", fetch, loopGuard }).result();
-
 		expect(result.errorMessage).toBeUndefined();
 		expect(result.stopReason).toBe("stop");
-		expect(result.content).toEqual([expect.objectContaining({ type: "text", text })]);
+		expect(result.content).toEqual([expect.objectContaining({ type: "text", text: KIRO_RUNAWAY })]);
 	});
 });

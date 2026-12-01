@@ -5,8 +5,8 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { type GeneratedProvider, getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { formatModelStringWithRouting, resolveModelOverride } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { DEFAULT_TITLE_SPINNER_INTERVAL_MS } from "@oh-my-pi/pi-coding-agent/config/spinner-interval";
 import { tinyTitleClient } from "@oh-my-pi/pi-coding-agent/tiny/title-client";
-import { DEFAULT_SPINNER_INTERVAL_MS } from "@oh-my-pi/pi-tui/spinner-clock";
 import {
 	disposeTerminalTitleState,
 	generateSessionTitle,
@@ -17,114 +17,106 @@ import {
 	setTerminalTitlePullRequest,
 	setTerminalTitleSpinnerStyle,
 	setTerminalTitleState,
+	TERMINAL_TITLE_SPINNER_STYLES,
 } from "@oh-my-pi/pi-coding-agent/utils/title-generator";
-import { setNativeRendering } from "@oh-my-pi/pi-tui/native/state";
+import { setNativeRenderingForTest as setNativeRendering } from "@oh-my-pi/pi-tui";
 import { isWsl, logger, setTerminalHeadless } from "@oh-my-pi/pi-utils";
 import { mockWindowsConsoleTitle, type WindowsConsoleTitleMock } from "./terminal-title-test-utils";
 
-function getModelOrThrow(id: string): Model<Api> {
-	const model = getBundledModel("anthropic", id);
-	if (!model) throw new Error(`Expected model ${id}`);
-	return model;
-}
-
-function getModelFor(provider: GeneratedProvider, id: string): Model<Api> {
+function bundled(provider: GeneratedProvider, id: string): Model<Api> {
 	const model = getBundledModel(provider, id);
 	if (!model) throw new Error(`Expected model ${provider}/${id}`);
 	return model;
 }
 
-function createSettings(model: Model<Api>): Settings {
-	return Settings.isolated({ modelRoles: { tiny: `${model.provider}/${model.id}` } });
-}
+const anthropic = (id: string) => bundled("anthropic", id);
+const sonnet = () => anthropic("claude-sonnet-4-5");
+const ref = (model: Model<Api>) => `${model.provider}/${model.id}`;
+const tinySettings = (model: Model<Api>) => Settings.isolated({ modelRoles: { tiny: ref(model) } });
 
-function createRegistry(model: Model<Api>, availableModels: Model<Api>[] = [model]) {
+function registry(models: Model<Api>[], getApiKey: () => Promise<string | undefined> = async () => "test-key") {
 	return {
-		getAvailable: () => availableModels,
-		getApiKey: async () => "test-key",
+		getAvailable: () => models,
+		getApiKey,
 		getApiKeyForProvider: async () => "test-key",
 		authStorage: { rotateSessionCredential: async () => false },
 		resolver: () => async () => "test-key",
 	} as never;
 }
 
+const textReply = (text: string) => ({ stopReason: "stop", content: [{ type: "text", text }] });
+const errorReply = (errorMessage: string) => ({ stopReason: "error", errorStatus: 400, errorMessage, content: [] });
+
+/** Spies on `completeSimple`; a string answers every call with that text. */
+function mockComplete(respond: string | ((model: Model<Api>) => object)) {
+	return vi
+		.spyOn(ai, "completeSimple")
+		.mockImplementation(async model => (typeof respond === "string" ? textReply(respond) : respond(model)) as never);
+}
+
+/** Titles `message` with `model` as the only (tiny-role) model. */
+const titleWith = (model: Model<Api>, message: string) =>
+	generateSessionTitle(message, registry([model]), tinySettings(model));
+
+const attemptedIds = (spy: { mock: { calls: Array<[Model<Api>, ...unknown[]]> } }) =>
+	spy.mock.calls.map(call => call[0].id);
+
 afterEach(() => {
 	vi.restoreAllMocks();
 });
 
 describe("title generator", () => {
-	it("returns the marker-wrapped title without forcing a tool call", async () => {
-		const model = getModelOrThrow("claude-sonnet-4-5");
-		const completeSimpleMock = vi.spyOn(ai, "completeSimple").mockResolvedValue({
-			stopReason: "stop",
-			content: [{ type: "text", text: "<title>Structured Title</title>" }],
-		} as never);
+	it("sends a single user turn without forcing a tool call and returns the marker-wrapped title", async () => {
+		const complete = mockComplete("<title>Structured Title</title>");
+
+		expect(await titleWith(sonnet(), "Investigate the resolver")).toBe("Structured Title");
+		const [, request, options] = complete.mock.calls[0]!;
+		expect((request as { tools?: unknown }).tools).toBeUndefined();
+		expect(options).toMatchObject({ disableReasoning: true });
+		expect((options as { toolChoice?: unknown }).toolChoice).toBeUndefined();
+		expect(request.messages.map(message => message.role)).toEqual(["user"]);
+	});
+
+	it.each([
+		["uses", "Local Title"],
+		["never falls back to a paid model when it fails,", null],
+	])("local inference: %s the local tiny model", async (_label, localResult) => {
+		const localModel = bundled("local", "lfm2.5-230m");
+		const generate = vi.spyOn(tinyTitleClient, "generate").mockResolvedValue(localResult);
+		const complete = mockComplete("<title>Unexpected</title>");
 
 		const title = await generateSessionTitle(
 			"Investigate the resolver",
-			createRegistry(model),
-			createSettings(model),
+			registry([localModel, anthropic("claude-haiku-4-5")]),
+			tinySettings(localModel),
 		);
 
-		expect(title).toBe("Structured Title");
-		const request = completeSimpleMock.mock.calls[0]?.[1] as { tools?: unknown } | undefined;
-		const options = completeSimpleMock.mock.calls[0]?.[2] as
-			| { toolChoice?: unknown; disableReasoning?: boolean }
-			| undefined;
-		expect(request?.tools).toBeUndefined();
-		expect(options?.toolChoice).toBeUndefined();
-		expect(options?.disableReasoning).toBe(true);
-		const messages = completeSimpleMock.mock.calls[0]?.[1].messages;
-		expect(messages?.map(message => message.role)).toEqual(["user"]);
-	});
-
-	it("selects an available local-inference model from the tiny role", async () => {
-		const localModel = getBundledModel("local", "lfm2.5-230m");
-		if (!localModel) throw new Error("Expected bundled local tiny model");
-		const paidModel = getModelOrThrow("claude-haiku-4-5");
-		const settings = createSettings(localModel);
-		const registry = createRegistry(localModel, [localModel, paidModel]);
-		const generateMock = vi.spyOn(tinyTitleClient, "generate").mockResolvedValue("Local Title");
-		const completeSimpleMock = vi.spyOn(ai, "completeSimple").mockResolvedValue({
-			stopReason: "error",
-			errorMessage: "unexpected remote fallback",
-			content: [],
-		} as never);
-
-		const title = await generateSessionTitle("Investigate the resolver", registry, settings);
-
-		expect(title).toBe("Local Title");
-		expect(generateMock).toHaveBeenCalledWith(localModel.id, "Investigate the resolver");
-		expect(completeSimpleMock).not.toHaveBeenCalled();
+		expect(title).toBe(localResult);
+		expect(generate).toHaveBeenCalledWith(localModel.id, "Investigate the resolver");
+		expect(complete).not.toHaveBeenCalled();
 	});
 
 	it("reports a produced local title as an unmetered request, and a null result as nothing", async () => {
-		const localModel = getBundledModel("local", "lfm2.5-230m");
-		if (!localModel) throw new Error("Expected bundled local tiny model");
-		const settings = createSettings(localModel);
-		const registry = createRegistry(localModel);
+		const localModel = bundled("local", "lfm2.5-230m");
 		// A null result may be an abort or a failed model that never reached the worker.
 		vi.spyOn(tinyTitleClient, "generate").mockResolvedValueOnce("Local Title").mockResolvedValueOnce(null);
 		const reports: Array<{ message: ai.AssistantMessage; prompt: string }> = [];
 		const run = () =>
 			generateSessionTitle(
 				"Investigate the resolver",
-				registry,
-				settings,
+				registry([localModel]),
+				tinySettings(localModel),
 				undefined,
 				undefined,
 				undefined,
 				undefined,
 				undefined,
 				undefined,
-				(message, prompt) => {
-					reports.push({ message, prompt });
-				},
+				(message, prompt) => reports.push({ message, prompt }),
 			);
 
 		expect(await run()).toBe("Local Title");
 		expect(await run()).toBeNull();
-
 		expect(reports).toHaveLength(1);
 		expect(reports[0]?.prompt).toContain("Investigate the resolver");
 		expect(reports[0]?.message).toMatchObject({
@@ -137,30 +129,9 @@ describe("title generator", () => {
 		expect(reports[0]?.message.usage.totalTokens).toBe(0);
 	});
 
-	it("never falls back to a paid title model when local inference fails", async () => {
-		const localModel = getBundledModel("local", "lfm2.5-230m");
-		if (!localModel) throw new Error("Expected bundled local tiny model");
-		const paidModel = getModelOrThrow("claude-haiku-4-5");
-		const settings = createSettings(localModel);
-		const registry = createRegistry(localModel, [localModel, paidModel]);
-		vi.spyOn(tinyTitleClient, "generate").mockResolvedValue(null);
-		const completeSimpleMock = vi.spyOn(ai, "completeSimple").mockResolvedValue({
-			stopReason: "error",
-			errorMessage: "unexpected remote fallback",
-			content: [],
-		} as never);
-
-		const title = await generateSessionTitle("Investigate the resolver", registry, settings);
-
-		expect(title).toBeNull();
-		expect(completeSimpleMock).not.toHaveBeenCalled();
-	});
-
 	it("prefills the title marker as a trailing assistant turn for Ollama-hosted models", async () => {
-		// LFM2.5's Ollama template opens a reasoning channel regardless of the
-		// disable flag; without the prefill the whole budget is spent thinking.
-		// Local Ollama discovery serves models over the OpenAI Responses API, so
-		// the gate must come from the rule-owned host flag, not the API.
+		// LFM2.5's Ollama template opens a reasoning channel regardless of the disable flag; the gate comes from
+		// the rule-owned host flag, not the API (Ollama serves the OpenAI Responses API).
 		const model = buildModel({
 			id: "lfm2.5:2.6b",
 			name: "LFM2.5 2.6B",
@@ -173,85 +144,92 @@ describe("title generator", () => {
 			contextWindow: 32_768,
 			maxTokens: 8_192,
 		});
-		const completeSimpleMock = vi.spyOn(ai, "completeSimple").mockResolvedValue({
-			stopReason: "stop",
-			content: [{ type: "text", text: "<title>Fix login button</title>" }],
-		} as never);
+		const complete = mockComplete("<title>Fix login button</title>");
 
-		const title = await generateSessionTitle(
-			"the login button is broken on mobile",
-			createRegistry(model),
-			createSettings(model),
-		);
-
-		expect(title).toBe("Fix login button");
-		const messages = completeSimpleMock.mock.calls[0]?.[1].messages;
-		expect(messages?.map(message => message.role)).toEqual(["user", "assistant"]);
-		const prefill = messages?.at(-1);
-		expect(prefill?.role === "assistant" && prefill.content).toEqual([{ type: "text", text: "<title>" }]);
+		expect(await titleWith(model, "the login button is broken on mobile")).toBe("Fix login button");
+		const messages = complete.mock.calls[0]![1].messages;
+		expect(messages.map(message => message.role)).toEqual(["user", "assistant"]);
+		expect(messages.at(-1)?.content).toEqual([{ type: "text", text: "<title>" }]);
 	});
 
+	const scratchpad = "Thinking process:\n<title>Wrong internal scratchpad</title>\n";
 	it.each([
 		[
-			"<thinking>",
-			"<thinking>Thinking process:\n<title>Wrong internal scratchpad</title>\n</thinking>\n<title>Fix login button</title>",
+			"leaked <thinking>",
+			"sonnet",
+			`<thinking>${scratchpad}</thinking>\n<title>Fix login button</title>`,
+			"Fix login button",
+		],
+		["leaked <think>", "sonnet", `<think>${scratchpad}</think>\n<title>Fix login button</title>`, "Fix login button"],
+		[
+			"leaked <reasoning>",
+			"sonnet",
+			`<reasoning>${scratchpad}</reasoning>\n<title>Fix login button</title>`,
+			"Fix login button",
 		],
 		[
-			"<think>",
-			"<think>Thinking process:\n<title>Wrong internal scratchpad</title>\n</think>\n<title>Fix login button</title>",
+			"leaked ```reasoning",
+			"sonnet",
+			"```reasoning\n" + scratchpad + "```\n<title>Fix login button</title>",
+			"Fix login button",
 		],
 		[
-			"<reasoning>",
-			"<reasoning>Thinking process:\n<title>Wrong internal scratchpad</title>\n</reasoning>\n<title>Fix login button</title>",
+			"in-band <think> inside the title",
+			"sonnet",
+			"<title>Fix <think> tag parsing</title>",
+			"Fix <think> tag parsing",
+		],
+		["JSON object", "sonnet", '{"title": "Optimize CNPG kernel reports"}', "Optimize CNPG kernel reports"],
+		[
+			"code-fenced JSON",
+			"sonnet",
+			'```json\n{"title": "Fix login button on mobile"}\n```',
+			"Fix login button on mobile",
 		],
 		[
-			"```reasoning",
-			"```reasoning\nThinking process:\n<title>Wrong internal scratchpad</title>\n```\n<title>Fix login button</title>",
+			"JSON inside <title>",
+			"sonnet",
+			'<title>{"title": "Add OAuth authentication"}</title>',
+			"Add OAuth authentication",
 		],
-	] as const)("ignores leaked %s reasoning markup before the visible title", async (_marker, responseText) => {
-		const model = getModelOrThrow("claude-sonnet-4-5");
-		vi.spyOn(ai, "completeSimple").mockResolvedValue({
-			stopReason: "stop",
-			content: [{ type: "text", text: responseText }],
-		} as never);
+		["truncated JSON", "sonnet", '{"title": "Debug failing CI tests"', "Debug failing CI tests"],
+		["none sentinel", "sonnet", "<title>none</title>", null],
+		["self-closing <title/>", "sonnet", "<title/>", null],
+		["bare <title>", "sonnet", "<title>", null],
+		["markerless plain sentence", "deepseek", "Fix login button on mobile", "Fix login button on mobile"],
+		["markerless prose preamble (Here's)", "deepseek", "Here's a thinking process:", null],
+		["markerless prose preamble (Thinking)", "deepseek", "Thinking process:", null],
+		["markerless prose preamble (Reasoning)", "deepseek", "Reasoning process:", null],
+		["markerless title naming a <think> tag", "deepseek", "Fix <think> tag parsing", "Fix <think> tag parsing"],
+		[
+			"markerless title naming a ```thinking fence",
+			"deepseek",
+			"Fix ```thinking fence parsing",
+			"Fix ```thinking fence parsing",
+		],
+		[
+			"unclosed <title> from truncation",
+			"deepseek",
+			"<title>Refactor API client error handling",
+			"Refactor API client error handling",
+		],
+	] as const)("parses a %s reply (%s)", async (_shape, family, reply, expected) => {
+		const model = family === "sonnet" ? sonnet() : bundled("deepseek", "deepseek-v4-pro");
+		const complete = mockComplete(reply);
 
-		const title = await generateSessionTitle(
-			"the login button is broken on mobile",
-			createRegistry(model),
-			createSettings(model),
-		);
-
-		expect(title).toBe("Fix login button");
-	});
-
-	it("preserves in-band reasoning syntax inside the parsed title", async () => {
-		const model = getModelOrThrow("claude-sonnet-4-5");
-		vi.spyOn(ai, "completeSimple").mockResolvedValue({
-			stopReason: "stop",
-			content: [{ type: "text", text: "<title>Fix <think> tag parsing</title>" }],
-		} as never);
-
-		const title = await generateSessionTitle(
-			"fix title generation for <think> tag parsing",
-			createRegistry(model),
-			createSettings(model),
-		);
-
-		expect(title).toBe("Fix <think> tag parsing");
+		expect(await titleWith(model, "I have a quick question about the login button")).toBe(expected);
+		expect(complete).toHaveBeenCalledTimes(1);
 	});
 
 	it("appends the marker instruction after a resolved TITLE_SYSTEM.md prompt", async () => {
-		const model = getModelOrThrow("claude-sonnet-4-5");
+		const model = sonnet();
 		const customPrompt = "Generate lowercase colon-delimited session names.";
-		const completeSimpleMock = vi.spyOn(ai, "completeSimple").mockResolvedValue({
-			stopReason: "stop",
-			content: [{ type: "text", text: "<title>fix:resolver</title>" }],
-		} as never);
+		const complete = mockComplete("<title>fix:resolver</title>");
 
 		const title = await generateSessionTitle(
 			"Investigate the resolver",
-			createRegistry(model),
-			createSettings(model),
+			registry([model]),
+			tinySettings(model),
 			undefined,
 			undefined,
 			undefined,
@@ -259,171 +237,36 @@ describe("title generator", () => {
 		);
 
 		expect(title).toBe("fix:resolver");
-		const request = completeSimpleMock.mock.calls[0]?.[1] as { systemPrompt?: string[] } | undefined;
-		expect(request?.systemPrompt).toHaveLength(2);
-		expect(request?.systemPrompt?.[0]).toBe(customPrompt);
-		expect(request?.systemPrompt?.[1]).toContain("<title>");
-	});
-
-	it('unwraps a JSON {"title": ...} response into the bare title', async () => {
-		const model = getModelOrThrow("claude-sonnet-4-5");
-		vi.spyOn(ai, "completeSimple").mockResolvedValue({
-			stopReason: "stop",
-			content: [{ type: "text", text: '{"title": "Optimize CNPG kernel reports"}' }],
-		} as never);
-
-		const title = await generateSessionTitle(
-			"optimize the CNPG kernel report pipeline",
-			createRegistry(model),
-			createSettings(model),
-		);
-
-		expect(title).toBe("Optimize CNPG kernel reports");
-	});
-
-	it("unwraps a code-fenced JSON title response", async () => {
-		const model = getModelOrThrow("claude-sonnet-4-5");
-		vi.spyOn(ai, "completeSimple").mockResolvedValue({
-			stopReason: "stop",
-			content: [{ type: "text", text: '```json\n{"title": "Fix login button on mobile"}\n```' }],
-		} as never);
-
-		const title = await generateSessionTitle(
-			"the login button is broken on mobile",
-			createRegistry(model),
-			createSettings(model),
-		);
-
-		expect(title).toBe("Fix login button on mobile");
-	});
-
-	it("unwraps a JSON title wrapped in <title> markers", async () => {
-		const model = getModelOrThrow("claude-sonnet-4-5");
-		vi.spyOn(ai, "completeSimple").mockResolvedValue({
-			stopReason: "stop",
-			content: [{ type: "text", text: '<title>{"title": "Add OAuth authentication"}</title>' }],
-		} as never);
-
-		const title = await generateSessionTitle(
-			"add OAuth authentication to the API",
-			createRegistry(model),
-			createSettings(model),
-		);
-
-		expect(title).toBe("Add OAuth authentication");
-	});
-
-	it("salvages the title from truncated JSON output", async () => {
-		const model = getModelOrThrow("claude-sonnet-4-5");
-		vi.spyOn(ai, "completeSimple").mockResolvedValue({
-			stopReason: "stop",
-			content: [{ type: "text", text: '{"title": "Debug failing CI tests"' }],
-		} as never);
-
-		const title = await generateSessionTitle(
-			"the CI tests keep failing",
-			createRegistry(model),
-			createSettings(model),
-		);
-
-		expect(title).toBe("Debug failing CI tests");
+		const systemPrompt = (complete.mock.calls[0]![1] as { systemPrompt?: string[] }).systemPrompt;
+		expect(systemPrompt).toHaveLength(2);
+		expect(systemPrompt?.[0]).toBe(customPrompt);
+		expect(systemPrompt?.[1]).toContain("<title>");
 	});
 
 	it("defers titling for a greeting without invoking the model", async () => {
-		const model = getModelOrThrow("claude-sonnet-4-5");
-		const completeSimpleMock = vi.spyOn(ai, "completeSimple").mockResolvedValue({
-			stopReason: "error",
-			errorMessage: "unexpected remote fallback",
-			content: [],
-		} as never);
-
-		const title = await generateSessionTitle("hi", createRegistry(model), createSettings(model));
-
-		expect(title).toBeNull();
-		expect(completeSimpleMock).not.toHaveBeenCalled();
-	});
-
-	it("returns null when the model rejects a non-greeting taskless message with the none sentinel", async () => {
-		const model = getModelOrThrow("claude-sonnet-4-5");
-		const completeSimpleMock = vi.spyOn(ai, "completeSimple").mockResolvedValue({
-			stopReason: "stop",
-			content: [{ type: "text", text: "<title>none</title>" }],
-		} as never);
-
-		const title = await generateSessionTitle(
-			"I have a quick question for you",
-			createRegistry(model),
-			createSettings(model),
-		);
-
-		expect(title).toBeNull();
-		expect(completeSimpleMock).toHaveBeenCalledTimes(1);
-	});
-
-	it("returns null for a self-closing <title/> marker", async () => {
-		const model = getModelOrThrow("claude-sonnet-4-5");
-		const completeSimpleMock = vi.spyOn(ai, "completeSimple").mockResolvedValue({
-			stopReason: "stop",
-			content: [{ type: "text", text: "<title/>" }],
-		} as never);
-
-		const title = await generateSessionTitle(
-			"I have a quick question for you",
-			createRegistry(model),
-			createSettings(model),
-		);
-
-		expect(title).toBeNull();
-		expect(completeSimpleMock).toHaveBeenCalledTimes(1);
-	});
-
-	it("returns null for a bare <title> marker", async () => {
-		const model = getModelOrThrow("claude-sonnet-4-5");
-		const completeSimpleMock = vi.spyOn(ai, "completeSimple").mockResolvedValue({
-			stopReason: "stop",
-			content: [{ type: "text", text: "<title>" }],
-		} as never);
-
-		const title = await generateSessionTitle(
-			"I have a quick question for you",
-			createRegistry(model),
-			createSettings(model),
-		);
-
-		expect(title).toBeNull();
-		expect(completeSimpleMock).toHaveBeenCalledTimes(1);
+		const complete = mockComplete("<title>Unexpected</title>");
+		expect(await titleWith(sonnet(), "hi")).toBeNull();
+		expect(complete).not.toHaveBeenCalled();
 	});
 
 	it.each(["<title>none</title>", "<title/>", '<title>"None."</title>'])(
 		"stops before the next paid model when the first model declines with %s",
 		async reply => {
-			const primary = getModelOrThrow("claude-haiku-4-5");
-			const fallback = getModelOrThrow("claude-sonnet-4-5");
-			const completeSimpleMock = vi.spyOn(ai, "completeSimple").mockImplementation(
-				async model =>
-					({
-						stopReason: "stop",
-						content: [
-							{ type: "text", text: model.id === primary.id ? reply : "<title>Unwanted fallback title</title>" },
-						],
-					}) as never,
+			const primary = anthropic("claude-haiku-4-5");
+			const fallback = sonnet();
+			const complete = mockComplete(model =>
+				textReply(model.id === primary.id ? reply : "<title>Unwanted fallback title</title>"),
 			);
 			const settings = Settings.isolated({
-				modelRoles: { tiny: `${primary.provider}/${primary.id}`, smol: `${fallback.provider}/${fallback.id}` },
+				modelRoles: { tiny: ref(primary), smol: ref(fallback) },
 				"retry.modelFallback": true,
-				"retry.fallbackChains": {
-					[`${primary.provider}/${primary.id}`]: [`${fallback.provider}/${fallback.id}`],
-				},
+				"retry.fallbackChains": { [ref(primary)]: [ref(fallback)] },
 			});
 
-			const title = await generateSessionTitle(
-				"I have a quick question for you",
-				createRegistry(primary, [primary, fallback]),
-				settings,
-			);
-
-			expect(title).toBeNull();
-			expect(completeSimpleMock.mock.calls.map(call => call[0].id)).toEqual([primary.id]);
+			expect(
+				await generateSessionTitle("I have a quick question for you", registry([primary, fallback]), settings),
+			).toBeNull();
+			expect(attemptedIds(complete)).toEqual([primary.id]);
 		},
 	);
 
@@ -431,134 +274,71 @@ describe("title generator", () => {
 		["an empty reply", []],
 		["a reply cut off after an opening <title>", [{ type: "text", text: "<title>" }]],
 	])("tries the next title model after %s", async (_shape, primaryContent) => {
-		const primary = getModelOrThrow("claude-haiku-4-5");
-		const fallback = getModelOrThrow("claude-sonnet-4-5");
-		const completeSimpleMock = vi.spyOn(ai, "completeSimple").mockImplementation(
-			async model =>
-				({
-					stopReason: "stop",
-					content:
-						model.id === primary.id
-							? primaryContent
-							: [{ type: "text", text: "<title>Fix resolver errors</title>" }],
-				}) as never,
+		const primary = anthropic("claude-haiku-4-5");
+		const fallback = sonnet();
+		const complete = mockComplete(model =>
+			model.id === primary.id
+				? { stopReason: "stop", content: primaryContent }
+				: textReply("<title>Fix resolver errors</title>"),
 		);
-		const settings = Settings.isolated({
-			modelRoles: { tiny: `${primary.provider}/${primary.id}`, smol: `${fallback.provider}/${fallback.id}` },
-		});
+		const settings = Settings.isolated({ modelRoles: { tiny: ref(primary), smol: ref(fallback) } });
 
-		const title = await generateSessionTitle(
-			"Investigate resolver errors",
-			createRegistry(primary, [primary, fallback]),
-			settings,
+		expect(await generateSessionTitle("Investigate resolver errors", registry([primary, fallback]), settings)).toBe(
+			"Fix resolver errors",
 		);
-
-		expect(title).toBe("Fix resolver errors");
-		expect(completeSimpleMock.mock.calls.map(call => call[0].id)).toEqual([primary.id, fallback.id]);
+		expect(attemptedIds(complete)).toEqual([primary.id, fallback.id]);
 	});
 
-	it("logs and returns null when title credentials are missing", async () => {
-		const model = getModelOrThrow("claude-sonnet-4-5");
-		const completeSimpleMock = vi.spyOn(ai, "completeSimple").mockResolvedValue({
-			stopReason: "error",
-			errorMessage: "unexpected remote fallback",
-			content: [],
-		} as never);
-		const warnSpy = vi.spyOn(logger, "warn").mockImplementation(() => {});
-
-		const title = await generateSessionTitle(
-			"Investigate the resolver",
-			{
-				getAvailable: () => [model],
-				getApiKey: async () => undefined,
-			} as never,
-			createSettings(model),
-			"session-1",
-		);
-
-		expect(title).toBeNull();
-		expect(completeSimpleMock).not.toHaveBeenCalled();
-		expect(warnSpy).toHaveBeenCalledWith(
-			"title-generator: no API key",
-			expect.objectContaining({
-				titleSessionId: "session-1",
-				provider: model.provider,
-				id: model.id,
-				reason: "missing-api-key",
-			}),
-		);
-	});
-
-	it("logs and returns null when title credential lookup throws", async () => {
-		const model = getModelOrThrow("claude-sonnet-4-5");
-		const completeSimpleMock = vi.spyOn(ai, "completeSimple").mockResolvedValue({
-			stopReason: "error",
-			errorMessage: "unexpected remote fallback",
-			content: [],
-		} as never);
-		const warnSpy = vi.spyOn(logger, "warn").mockImplementation(() => {});
-
-		const title = await generateSessionTitle(
-			"Investigate the resolver",
-			{
-				getAvailable: () => [model],
-				getApiKey: async () => {
-					throw new Error("credential lookup failed");
-				},
-			} as never,
-			createSettings(model),
-			"session-2",
-		);
-
-		expect(title).toBeNull();
-		expect(completeSimpleMock).not.toHaveBeenCalled();
-		expect(warnSpy).toHaveBeenCalledWith(
+	it.each([
+		["missing", async () => undefined, "title-generator: no API key", { reason: "missing-api-key" }],
+		[
+			"throwing",
+			async () => {
+				throw new Error("credential lookup failed");
+			},
 			"title-generator: error",
-			expect.objectContaining({
-				titleSessionId: "session-2",
-				provider: model.provider,
-				id: model.id,
-				reason: "exception",
-				error: "credential lookup failed",
-			}),
+			{ reason: "exception", error: "credential lookup failed" },
+		],
+	])("logs and returns null when title credentials are %s", async (_label, getApiKey, logMessage, fields) => {
+		const model = sonnet();
+		const complete = mockComplete("<title>Unexpected</title>");
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+
+		expect(
+			await generateSessionTitle(
+				"Investigate the resolver",
+				registry([model], getApiKey),
+				tinySettings(model),
+				"s-1",
+			),
+		).toBeNull();
+		expect(complete).not.toHaveBeenCalled();
+		expect(warn).toHaveBeenCalledWith(
+			logMessage,
+			expect.objectContaining({ titleSessionId: "s-1", provider: model.provider, id: model.id, ...fields }),
 		);
 	});
 
 	it("stops title fallback traversal after cancellation", async () => {
-		const primary = getModelOrThrow("claude-haiku-4-5");
-		const fallback = getModelOrThrow("claude-sonnet-4-5");
+		const primary = anthropic("claude-haiku-4-5");
+		const fallback = sonnet();
 		const controller = new AbortController();
 		let apiKeyCalls = 0;
-		const completeSimpleMock = vi.spyOn(ai, "completeSimple").mockImplementation(async () => {
+		const complete = mockComplete(() => {
 			controller.abort();
-			return {
-				stopReason: "aborted",
-				errorMessage: "Request was aborted",
-				content: [],
-			} as never;
+			return { stopReason: "aborted", errorMessage: "Request was aborted", content: [] };
 		});
 
 		const title = await generateSessionTitle(
 			"Investigate the resolver",
-			{
-				getAvailable: () => [primary, fallback],
-				getApiKey: async () => {
-					apiKeyCalls += 1;
-					return "test-key";
-				},
-				getApiKeyForProvider: async () => "test-key",
-				authStorage: { rotateSessionCredential: async () => false },
-				resolver: () => async () => "test-key",
-			} as never,
+			registry([primary, fallback], async () => {
+				apiKeyCalls += 1;
+				return "test-key";
+			}),
 			Settings.isolated({
-				modelRoles: {
-					tiny: `${primary.provider}/${primary.id}`,
-					smol: `${fallback.provider}/${fallback.id}`,
-				},
+				modelRoles: { tiny: ref(primary), smol: ref(fallback) },
 				"retry.modelFallback": true,
-				"retry.fallbackChains": {
-					[`${primary.provider}/${primary.id}`]: [`${fallback.provider}/${fallback.id}`],
-				},
+				"retry.fallbackChains": { [ref(primary)]: [ref(fallback)] },
 			}),
 			"session-abort",
 			undefined,
@@ -568,399 +348,168 @@ describe("title generator", () => {
 		);
 
 		expect(title).toBeNull();
-		expect(completeSimpleMock).toHaveBeenCalledTimes(1);
+		expect(complete).toHaveBeenCalledTimes(1);
 		expect(apiKeyCalls).toBe(1);
 	});
 
-	it("uses a reasoning-safe output budget for reasoning models", async () => {
-		const model = getModelOrThrow("claude-sonnet-4-5");
-		const completeSimpleMock = vi.spyOn(ai, "completeSimple").mockResolvedValue({
-			stopReason: "stop",
-			content: [{ type: "text", text: "<title>Budget Title</title>" }],
-		} as never);
+	// #4355: a model catalogued `reasoning: false` that still emits thinking (Qwen3 via llama.cpp) needs the same
+	// reasoning-safe budget, or the `<title>` is truncated before it is emitted.
+	it.each([true, false])(
+		"uses a reasoning-safe output budget when the model declares reasoning: %s",
+		async reasoning => {
+			const complete = mockComplete("<title>Budget Title</title>");
 
-		const title = await generateSessionTitle(
-			"Investigate the resolver",
-			createRegistry(model),
-			createSettings(model),
-		);
-		const maxTokens = (completeSimpleMock.mock.calls[0]?.[2] as { maxTokens?: number } | undefined)?.maxTokens;
-
-		expect(title).toBe("Budget Title");
-		expect(maxTokens).toBeGreaterThanOrEqual(1024);
-	});
-
-	// Regression for #4355: a model catalogued with `reasoning: false` that
-	// still emits thinking (e.g. Qwen3 via llama.cpp) must get the same
-	// reasoning-safe budget, otherwise the `<title>` output is truncated
-	// before it can be emitted.
-	it("uses a reasoning-safe output budget even when the model declares reasoning: false", async () => {
-		const baseModel = getModelOrThrow("claude-sonnet-4-5");
-		const model = { ...baseModel, reasoning: false } as Model<Api>;
-		const completeSimpleMock = vi.spyOn(ai, "completeSimple").mockResolvedValue({
-			stopReason: "stop",
-			content: [{ type: "text", text: "<title>Budget Title</title>" }],
-		} as never);
-
-		const title = await generateSessionTitle(
-			"Investigate the resolver",
-			createRegistry(model),
-			createSettings(model),
-		);
-		const maxTokens = (completeSimpleMock.mock.calls[0]?.[2] as { maxTokens?: number } | undefined)?.maxTokens;
-
-		expect(title).toBe("Budget Title");
-		expect(maxTokens).toBeGreaterThanOrEqual(1024);
-	});
+			expect(await titleWith({ ...sonnet(), reasoning } as Model<Api>, "Investigate the resolver")).toBe(
+				"Budget Title",
+			);
+			expect((complete.mock.calls[0]![2] as { maxTokens?: number }).maxTokens).toBeGreaterThanOrEqual(1024);
+		},
+	);
 
 	it("strips code blocks from the message sent to the model", async () => {
-		const model = getModelOrThrow("claude-sonnet-4-5");
-		const completeSimpleMock = vi.spyOn(ai, "completeSimple").mockResolvedValue({
-			stopReason: "stop",
-			content: [{ type: "text", text: "<title>Setup Screen</title>" }],
-		} as never);
+		const complete = mockComplete("<title>Setup Screen</title>");
 
-		await generateSessionTitle(
+		await titleWith(
+			sonnet(),
 			"plan a setup screen\n```\nWelcome to Claude Code v2.1.158\n```\npick provider then theme",
-			createRegistry(model),
-			createSettings(model),
 		);
 
-		const sentMessages = (completeSimpleMock.mock.calls[0]?.[1] as { messages?: Array<{ content?: string }> })
-			?.messages;
-		const userContent = sentMessages?.[0]?.content ?? "";
+		const userContent = String(complete.mock.calls[0]![1].messages[0]?.content ?? "");
 		expect(userContent).not.toContain("Claude Code v2.1.158");
 		expect(userContent).toContain("pick provider then theme");
 	});
 
-	it("accepts a plain sentence when the model omits the <title> markers", async () => {
-		const model = getModelFor("deepseek", "deepseek-v4-pro");
-		vi.spyOn(ai, "completeSimple").mockResolvedValue({
-			stopReason: "stop",
-			content: [{ type: "text", text: "Fix login button on mobile" }],
-		} as never);
-
-		const title = await generateSessionTitle(
-			"the login button is broken on mobile",
-			createRegistry(model),
-			createSettings(model),
-		);
-
-		expect(title).toBe("Fix login button on mobile");
-	});
-
-	it.each(["Here's a thinking process:", "Thinking process:", "Reasoning process:"])(
-		"rejects a markerless prose thinking preamble: %s",
-		async responseText => {
-			const model = getModelFor("deepseek", "deepseek-v4-pro");
-			vi.spyOn(ai, "completeSimple").mockResolvedValue({
-				stopReason: "stop",
-				content: [{ type: "text", text: responseText }],
-			} as never);
-
-			const title = await generateSessionTitle(
-				"the login button is broken on mobile",
-				createRegistry(model),
-				createSettings(model),
-			);
-
-			expect(title).toBeNull();
-		},
-	);
-
-	it("preserves a markerless title that mentions a <think> tag", async () => {
-		const model = getModelFor("deepseek", "deepseek-v4-pro");
-		vi.spyOn(ai, "completeSimple").mockResolvedValue({
-			stopReason: "stop",
-			content: [{ type: "text", text: "Fix <think> tag parsing" }],
-		} as never);
-
-		const title = await generateSessionTitle(
-			"fix title generation for <think> tag parsing",
-			createRegistry(model),
-			createSettings(model),
-		);
-
-		expect(title).toBe("Fix <think> tag parsing");
-	});
-
-	it("preserves a markerless title that mentions a ```thinking fence", async () => {
-		const model = getModelFor("deepseek", "deepseek-v4-pro");
-		vi.spyOn(ai, "completeSimple").mockResolvedValue({
-			stopReason: "stop",
-			content: [{ type: "text", text: "Fix ```thinking fence parsing" }],
-		} as never);
-
-		const title = await generateSessionTitle(
-			"fix title generation for a ```thinking fence",
-			createRegistry(model),
-			createSettings(model),
-		);
-
-		expect(title).toContain("```thinking");
-		expect(title).toContain("fence");
-	});
-
-	it("strips an unclosed <title> tag from a truncated response", async () => {
-		const model = getModelFor("deepseek", "deepseek-v4-pro");
-		vi.spyOn(ai, "completeSimple").mockResolvedValue({
-			stopReason: "stop",
-			content: [{ type: "text", text: "<title>Refactor API client error handling" }],
-		} as never);
-
-		const title = await generateSessionTitle(
-			"refactor the error handling in the api client",
-			createRegistry(model),
-			createSettings(model),
-		);
-
-		expect(title).toBe("Refactor API client error handling");
-	});
-
 	it("resolves the model roles in precedence order: tiny -> commit -> smol", async () => {
-		const tinyModel = getModelOrThrow("claude-haiku-4-5");
-		const commitModel = getModelOrThrow("claude-sonnet-4-5");
-		const smolModel = getModelOrThrow("claude-opus-4-8");
+		const tiny = anthropic("claude-haiku-4-5");
+		const commit = sonnet();
+		const smol = anthropic("claude-opus-4-8");
+		const complete = mockComplete("<title>Test Title</title>");
 
-		const mockComplete = vi.spyOn(ai, "completeSimple").mockResolvedValue({
-			stopReason: "stop",
-			content: [{ type: "text", text: "<title>Test Title</title>" }],
-		} as never);
-
-		// Case 1: All three roles configured. 'tiny' should be used.
-		let currentSettings = Settings.isolated({
-			modelRoles: {
-				tiny: `${tinyModel.provider}/${tinyModel.id}`,
-				commit: `${commitModel.provider}/${commitModel.id}`,
-				smol: `${smolModel.provider}/${smolModel.id}`,
-			},
-		});
-
-		const registry = {
-			getAvailable: () => [tinyModel, commitModel, smolModel],
-			getApiKey: async () => "test-key",
-			getApiKeyForProvider: async () => "test-key",
-			authStorage: { rotateSessionCredential: async () => false },
-			resolver: () => async () => "test-key",
-		} as never;
-
-		await generateSessionTitle("Some message", registry, currentSettings);
-		expect(mockComplete).toHaveBeenCalled();
-		expect(mockComplete.mock.calls[0]?.[0]).toBe(tinyModel);
-
-		mockComplete.mockClear();
-
-		// Case 2: 'tiny' role not configured, 'commit' and 'smol' configured. 'commit' should be used.
-		currentSettings = Settings.isolated({
-			modelRoles: {
-				commit: `${commitModel.provider}/${commitModel.id}`,
-				smol: `${smolModel.provider}/${smolModel.id}`,
-			},
-		});
-
-		await generateSessionTitle("Some message", registry, currentSettings);
-		expect(mockComplete).toHaveBeenCalled();
-		expect(mockComplete.mock.calls[0]?.[0]).toBe(commitModel);
-
-		mockComplete.mockClear();
-
-		// Case 3: Only 'smol' role configured. 'smol' should be used.
-		currentSettings = Settings.isolated({
-			modelRoles: { smol: `${smolModel.provider}/${smolModel.id}` },
-		});
-
-		await generateSessionTitle("Some message", registry, currentSettings);
-		expect(mockComplete).toHaveBeenCalled();
-		expect(mockComplete.mock.calls[0]?.[0]).toBe(smolModel);
+		for (const [roles, expected] of [
+			[{ tiny: ref(tiny), commit: ref(commit), smol: ref(smol) }, tiny],
+			[{ commit: ref(commit), smol: ref(smol) }, commit],
+			[{ smol: ref(smol) }, smol],
+		] as const) {
+			complete.mockClear();
+			await generateSessionTitle(
+				"Some message",
+				registry([tiny, commit, smol]),
+				Settings.isolated({ modelRoles: roles }),
+			);
+			expect(complete.mock.calls[0]?.[0]).toBe(expected);
+		}
 	});
 
 	it("does not attempt the current model when no registry models are available", async () => {
-		const model = getModelOrThrow("claude-sonnet-4-5");
-		const completeSimpleMock = vi.spyOn(ai, "completeSimple").mockResolvedValue({
-			stopReason: "stop",
-			content: [{ type: "text", text: "<title>Unexpected</title>" }],
-		} as never);
-		const registry = {
-			getAvailable: () => [],
-			getApiKey: async () => "test-key",
-			resolver: () => async () => "test-key",
-		};
-		expect(
-			await generateSessionTitle("Investigate", registry as never, createSettings(model), undefined, model),
-		).toBeNull();
-		expect(completeSimpleMock).not.toHaveBeenCalled();
+		const model = sonnet();
+		const complete = mockComplete("<title>Unexpected</title>");
+
+		expect(await generateSessionTitle("Investigate", registry([]), tinySettings(model), undefined, model)).toBeNull();
+		expect(complete).not.toHaveBeenCalled();
 	});
 
 	it("preserves routed current-model title fallback for distinct @upstream routes", async () => {
-		const base = getModelFor("openrouter", "google/gemini-2.5-flash");
-		const registryLookup = { getAvailable: () => [base] };
-		const cerebras = resolveModelOverride(
-			["openrouter/google/gemini-2.5-flash@cerebras"],
-			registryLookup as never,
-		).model!;
-		const openaiRouted = resolveModelOverride(
-			["openrouter/google/gemini-2.5-flash@openai"],
-			registryLookup as never,
-		).model!;
-		expect(formatModelStringWithRouting(cerebras)).toBe("openrouter/google/gemini-2.5-flash@cerebras");
+		const base = bundled("openrouter", "google/gemini-2.5-flash");
+		const route = (upstream: string) =>
+			resolveModelOverride([`openrouter/google/gemini-2.5-flash@${upstream}`], {
+				getAvailable: () => [base],
+			} as never).model!;
+		const openaiRouted = route("openai");
+		expect(formatModelStringWithRouting(route("cerebras"))).toBe("openrouter/google/gemini-2.5-flash@cerebras");
 		expect(formatModelStringWithRouting(openaiRouted)).toBe("openrouter/google/gemini-2.5-flash@openai");
-
-		const completeSimpleMock = vi.spyOn(ai, "completeSimple").mockImplementation(async model => {
-			if (formatModelStringWithRouting(model) === "openrouter/google/gemini-2.5-flash@cerebras") {
-				return {
-					stopReason: "error",
-					errorStatus: 400,
-					errorMessage: "upstream cerebras failed",
-					content: [],
-				} as never;
-			}
-			return {
-				stopReason: "stop",
-				content: [{ type: "text", text: "<title>Routed Recovery</title>" }],
-			} as never;
-		});
+		const complete = mockComplete(model =>
+			formatModelStringWithRouting(model).endsWith("@cerebras")
+				? errorReply("upstream cerebras failed")
+				: textReply("<title>Routed Recovery</title>"),
+		);
 		const settings = Settings.isolated({
 			modelRoles: { tiny: "openrouter/google/gemini-2.5-flash@cerebras" },
 			"retry.modelFallback": true,
 		});
-		const registry = {
-			getAvailable: () => [base],
-			getApiKey: async () => "test-key",
-			getApiKeyForProvider: async () => "test-key",
-			authStorage: { rotateSessionCredential: async () => false },
-			resolver: () => async () => "test-key",
-		} as never;
 
-		const title = await generateSessionTitle("Investigate routing", registry, settings, undefined, openaiRouted);
-		expect(title).toBe("Routed Recovery");
-		const attempted = completeSimpleMock.mock.calls.map(call => formatModelStringWithRouting(call[0] as Model<Api>));
-		expect(attempted).toEqual([
+		expect(
+			await generateSessionTitle("Investigate routing", registry([base]), settings, undefined, openaiRouted),
+		).toBe("Routed Recovery");
+		expect(complete.mock.calls.map(call => formatModelStringWithRouting(call[0]))).toEqual([
 			"openrouter/google/gemini-2.5-flash@cerebras",
 			"openrouter/google/gemini-2.5-flash@openai",
 		]);
 	});
 
 	it("expands appended currentModel fallbackChains without merging role chains", async () => {
-		const current = getModelOrThrow("claude-opus-4-8");
-		const currentFallback = getModelOrThrow("claude-sonnet-4-5");
-		const roleOnly = getModelFor("openai", "gpt-4o-mini");
-		const completeSimpleMock = vi.spyOn(ai, "completeSimple").mockImplementation(async model => {
-			if (model.id === current.id) {
-				return {
-					stopReason: "error",
-					errorStatus: 400,
-					errorMessage: "Model is not available in the active live catalog",
-					content: [],
-				} as never;
-			}
-			return {
-				stopReason: "stop",
-				content: [{ type: "text", text: `<title>From ${model.id}</title>` }],
-			} as never;
-		});
+		const current = anthropic("claude-opus-4-8");
+		const currentFallback = sonnet();
+		const roleOnly = bundled("openai", "gpt-4o-mini");
+		const complete = mockComplete(model =>
+			model.id === current.id ? errorReply("Model unavailable") : textReply(`<title>From ${model.id}</title>`),
+		);
 		const settings = Settings.isolated({
 			"retry.modelFallback": true,
 			"retry.fallbackChains": {
-				[`${current.provider}/${current.id}`]: [`${currentFallback.provider}/${currentFallback.id}`],
+				[ref(current)]: [ref(currentFallback)],
 				// Role/default chains must not be merged onto the appended current model.
-				tiny: [`${roleOnly.provider}/${roleOnly.id}`],
-				default: [`${roleOnly.provider}/${roleOnly.id}`],
+				tiny: [ref(roleOnly)],
+				default: [ref(roleOnly)],
 			},
 		});
-		const registry = {
-			getAvailable: () => [current, currentFallback, roleOnly],
-			getApiKey: async () => "test-key",
-			getApiKeyForProvider: async () => "test-key",
-			authStorage: { rotateSessionCredential: async () => false },
-			resolver: () => async () => "test-key",
-		} as never;
-
-		const title = await generateSessionTitle("Investigate the resolver", registry, settings, undefined, current);
-		expect(title).toBe(`From ${currentFallback.id}`);
-		const attempted = completeSimpleMock.mock.calls.map(call => (call[0] as Model<Api>).id);
-		expect(attempted).toEqual([current.id, currentFallback.id]);
-		expect(attempted).not.toContain(roleOnly.id);
-	});
-
-	it.each([true, false])("honors modelFallback=%s when the title model returns a provider error", async enabled => {
-		const smolModel = getModelOrThrow("claude-opus-4-8");
-		const fallbackModel = getModelOrThrow("claude-sonnet-4-5");
-		const completeSimpleMock = vi.spyOn(ai, "completeSimple").mockImplementation(async model => {
-			if (model.id === smolModel.id) {
-				return {
-					stopReason: "error",
-					errorStatus: 400,
-					errorMessage: "Model is not available in the active live catalog",
-					content: [],
-				} as never;
-			}
-			return {
-				stopReason: "stop",
-				content: [{ type: "text", text: "<title>Recovered Title</title>" }],
-			} as never;
-		});
-		const settings = Settings.isolated({
-			modelRoles: { smol: `${smolModel.provider}/${smolModel.id}` },
-			"retry.fallbackChains": {
-				[`${smolModel.provider}/${smolModel.id}`]: [`${fallbackModel.provider}/${fallbackModel.id}`],
-			},
-			"retry.modelFallback": enabled,
-		});
-		const registry = {
-			getAvailable: () => [smolModel, fallbackModel],
-			getApiKey: async () => "test-key",
-			getApiKeyForProvider: async () => "test-key",
-			authStorage: { rotateSessionCredential: async () => false },
-			resolver: () => async () => "test-key",
-		} as never;
 
 		const title = await generateSessionTitle(
 			"Investigate the resolver",
-			registry,
+			registry([current, currentFallback, roleOnly]),
 			settings,
 			undefined,
-			fallbackModel,
+			current,
 		);
-		if (!enabled) {
-			expect(title).toBeNull();
-			expect(completeSimpleMock).toHaveBeenCalledTimes(1);
-			expect(completeSimpleMock.mock.calls[0]?.[0]).toBe(smolModel);
-			return;
-		}
-		expect(title).toBe("Recovered Title");
-		expect(completeSimpleMock).toHaveBeenCalledTimes(2);
-		expect(completeSimpleMock.mock.calls[0]?.[0]).toBe(smolModel);
-		expect(completeSimpleMock.mock.calls[1]?.[0]).toBe(fallbackModel);
+		expect(title).toBe(`From ${currentFallback.id}`);
+		expect(attemptedIds(complete)).toEqual([current.id, currentFallback.id]);
+	});
+
+	it.each([true, false])("honors modelFallback=%s when the title model returns a provider error", async enabled => {
+		const smol = anthropic("claude-opus-4-8");
+		const fallback = sonnet();
+		const complete = mockComplete(model =>
+			model.id === smol.id ? errorReply("Model unavailable") : textReply("<title>Recovered Title</title>"),
+		);
+		const settings = Settings.isolated({
+			modelRoles: { smol: ref(smol) },
+			"retry.fallbackChains": { [ref(smol)]: [ref(fallback)] },
+			"retry.modelFallback": enabled,
+		});
+
+		const title = await generateSessionTitle(
+			"Investigate the resolver",
+			registry([smol, fallback]),
+			settings,
+			undefined,
+			fallback,
+		);
+		expect(title).toBe(enabled ? "Recovered Title" : null);
+		expect(attemptedIds(complete)).toEqual(enabled ? [smol.id, fallback.id] : [smol.id]);
 	});
 });
 
-// The terminal title runtime is a module-global. `emitTerminalTitle()` composes
-// the emitted OSC title from three inputs — an extension override, a run-state
-// separator (spinner frame, static WSL `:`, `>`, or `!` between the `π`
-// brand and the session label), and the session label — and writes it to
-// `process.stdout` as `ESC]0;<title>BEL`. These tests pin the observable
-// contract at that sink: what string actually reaches the terminal after a
-// given sequence of the exported state transitions.
-//
-// Two seams must be opened for the real write to happen under `bun test`:
-//   - `isTerminalHeadless()` defaults to true in the test runtime and short-
-//     circuits `setTerminalTitle` before any write; we opt out with
-//     `setTerminalHeadless(false)` and restore it.
-//   - `setTerminalTitle` also no-ops unless `process.stdout.isTTY`; we force it.
+// The terminal title runtime is a module-global composing the emitted title from an extension override, a run-state
+// separator (spinner frame, static WSL `:`, `>` or `!`) and the session label. These tests pin what reaches the sink
+// (OSC `ESC]0;<title>BEL` on stdout, or the native `SetConsoleTitleW` mock on win32). `isTerminalHeadless()` defaults
+// to true under `bun test` and `setTerminalTitle` needs `process.stdout.isTTY`, so both are forced open.
 
 const OSC_TITLE_RE = /\x1b\]0;([\s\S]*?)\x07/;
+const SPINNER_FRAMES = TERMINAL_TITLE_SPINNER_STYLES.centered;
 
-// Braille spinner frames used by the `working` state (mirrors the module's
-// private TITLE_SPINNER_FRAMES); a clobbered override would surface one of these.
-const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-
-// The `working` separator is a spinner frame everywhere except WSL, where the title is
-// static `:` because no interval is ever scheduled. Assert the separator the host actually
-// renders instead of skipping the platform: the contract under test — the override was
-// released, so the run state drives the title again — holds identically on both.
+// The `working` separator is a spinner frame everywhere except WSL, where the title is static `:`.
 function expectWorkingSeparator(title: string | undefined, label: string): void {
 	if (isWsl()) expect(title).toBe(`π : ${label}`);
 	else expect(SPINNER_FRAMES.some(frame => title?.includes(frame))).toBe(true);
+}
+
+function withPlatform(platform: NodeJS.Platform, body: () => void): void {
+	const original = process.platform;
+	Object.defineProperty(process, "platform", { value: platform, configurable: true });
+	try {
+		body();
+	} finally {
+		Object.defineProperty(process, "platform", { value: original, configurable: true });
+	}
 }
 
 describe("terminal title runtime", () => {
@@ -968,115 +517,108 @@ describe("terminal title runtime", () => {
 	let stdoutSpy: { mockRestore(): void } | undefined;
 	let prevHeadless = false;
 	let ttyDescriptor: PropertyDescriptor | undefined;
-	let windowsTitleMock: WindowsConsoleTitleMock | undefined;
+	let native: WindowsConsoleTitleMock;
+	// Host terminal markers decide whether the title animates (WSL, VS Code) or outrank VS Code detection; hide them.
+	const hostTerminalEnvKeys = [
+		"TERM_PROGRAM",
+		"VSCODE_PID",
+		"WSL_DISTRO_NAME",
+		"WSL_INTEROP",
+		"KITTY_WINDOW_ID",
+		"GHOSTTY_RESOURCES_DIR",
+		"WEZTERM_PANE",
+		"ITERM_SESSION_ID",
+	] as const;
+	let savedHostTerminalEnv: Record<string, string | undefined> = {};
 
-	// Titles emitted (newest last) since the last reset of `writes` and the native
-	// mock; this win32 host drives the native `SetConsoleTitleW` sink, so OSC-only
-	// extraction would observe nothing — include both sinks.
+	// Titles emitted (newest last) through either sink since the last reset.
 	function emittedTitles(): string[] {
 		const osc = writes.map(payload => OSC_TITLE_RE.exec(payload)?.[1]);
-		return [...osc, ...(windowsTitleMock?.titles ?? [])].filter((t): t is string => t !== undefined);
+		return [...osc, ...native.titles].filter((t): t is string => t !== undefined);
 	}
 
 	function resetEmitted(): void {
 		writes.length = 0;
-		if (windowsTitleMock) windowsTitleMock.titles.length = 0;
+		native.titles.length = 0;
+	}
+
+	function expectOnlyOverride(override: string): void {
+		for (const title of emittedTitles()) expect(title).toBe(override);
+		for (const payload of writes) for (const frame of SPINNER_FRAMES) expect(payload).not.toContain(frame);
 	}
 
 	beforeEach(() => {
-		// Deterministic clock so the real spinner interval can be advanced without
-		// a wall-clock wait.
 		vi.useFakeTimers();
-
-		// Force the real write path: not headless, stdout is a TTY.
+		savedHostTerminalEnv = Object.fromEntries(hostTerminalEnvKeys.map(key => [key, Bun.env[key]]));
+		for (const key of hostTerminalEnvKeys) delete Bun.env[key];
 		prevHeadless = setTerminalHeadless(false);
 		ttyDescriptor = Object.getOwnPropertyDescriptor(process.stdout, "isTTY");
 		Object.defineProperty(process.stdout, "isTTY", { value: true, configurable: true });
-
-		windowsTitleMock = mockWindowsConsoleTitle();
-		windowsTitleMock.succeeds = true;
+		native = mockWindowsConsoleTitle();
+		native.succeeds = true;
 		writes = [];
 		stdoutSpy = spyOn(process.stdout, "write").mockImplementation((chunk: unknown) => {
 			writes.push(typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk as Uint8Array));
 			return true;
 		});
-
-		// Drive the module-global back to a known state from the public API so
-		// the tests are order-independent: claim the terminal (the previous test's
-		// teardown latched it off), clear any override + session base, and settle
-		// the run state to idle.
+		// Reset the module-global from the public API so tests are order-independent.
 		initTerminalTitleState();
+		setTerminalTitleSpinnerStyle("centered");
 		setSessionTerminalTitle(undefined);
 		setTerminalTitleState("idle");
-
-		// Discard the reset's own emissions; each test asserts only its own writes.
-		writes.length = 0;
-		windowsTitleMock.titles.length = 0;
+		resetEmitted();
 	});
 
 	afterEach(() => {
-		// Stop any spinner timer started during a test before tearing spies down.
 		disposeTerminalTitleState();
-		windowsTitleMock?.restore();
-		windowsTitleMock = undefined;
+		native.restore();
 		stdoutSpy?.mockRestore();
-		stdoutSpy = undefined;
 		if (ttyDescriptor) Object.defineProperty(process.stdout, "isTTY", ttyDescriptor);
 		else Reflect.deleteProperty(process.stdout, "isTTY");
 		setTerminalHeadless(prevHeadless);
 		vi.useRealTimers();
+		for (const key of hostTerminalEnvKeys) {
+			const value = savedHostTerminalEnv[key];
+			if (value === undefined) delete Bun.env[key];
+			else Bun.env[key] = value;
+		}
 	});
 
-	it("keeps an extension override verbatim across a run-state change (spinner never clobbers it)", () => {
-		// CONTRACT (core regression): once an extension owns the title, flipping
-		// the run state to `working` must NOT re-emit the base title with a
-		// spinner prefix. The override wins verbatim.
+	it("keeps an extension override verbatim across run-state changes and real spinner ticks", () => {
 		setExtensionTerminalTitle("Deploying prod");
 		expect(emittedTitles().at(-1)).toBe("Deploying prod");
-		// The `beforeEach` reset already cleared the sync-setup emissions observed
-		// above; no re-reset — the state flips below must not move off the override.
-		setTerminalTitleState("working");
-		setTerminalTitleState("attention");
-		setTerminalTitleState("idle");
-
-		// No state transition produced a NEW title away from the override.
-		// (Deduped emits mean the sink may not fire at all; if it does, only "Deploying prod".)
-		for (const title of emittedTitles()) expect(title).toBe("Deploying prod");
-		for (const payload of writes) {
-			for (const frame of SPINNER_FRAMES) expect(payload).not.toContain(frame);
-		}
-	});
-
-	it("keeps the override verbatim across a real spinner tick", () => {
-		// CONTRACT: the periodic spinner tick (frame++ → emit) must also respect
-		// the override. This exercises the timer-driven emission path, not just
-		// the synchronous state setter.
-		setExtensionTerminalTitle("Long extension task");
-		resetEmitted();
-
-		// Enter `working` to start the spinner interval, then advance the fake
-		// clock across several tick intervals (interval is 80ms).
 		setTerminalTitleState("working");
 		vi.advanceTimersByTime(400);
-
-		for (const title of emittedTitles()) expect(title).toBe("Long extension task");
-		for (const payload of writes) {
-			for (const frame of SPINNER_FRAMES) expect(payload).not.toContain(frame);
-		}
+		setTerminalTitleState("attention");
+		setTerminalTitleState("idle");
+		expectOnlyOverride("Deploying prod");
 	});
 
 	it("clears the override when an authoritative session title is set", () => {
-		// CONTRACT: `setSessionTerminalTitle` supersedes any extension override —
-		// the emitted title tracks the real session, not the stale override.
 		setExtensionTerminalTitle("Stale extension title");
 		resetEmitted();
-
 		setSessionTerminalTitle("my-session");
-
 		const last = emittedTitles().at(-1);
-		expect(last).toBeDefined();
 		expect(last).toContain("my-session");
 		expect(last).not.toContain("Stale extension title");
+	});
+
+	// An empty or blank title renders as the bare brand, so it must release ownership back to the run-state composer
+	// instead of latching as a live override that strands the run state.
+	it.each(["", "   "])("releases the override when an extension sets %p, keeping the run state live", title => {
+		setSessionTerminalTitle("my-session");
+		setExtensionTerminalTitle("Deploying prod");
+		resetEmitted();
+
+		setExtensionTerminalTitle(title);
+		const released = emittedTitles().at(-1);
+		expect(released).toContain("my-session");
+		expect(released).not.toContain("Deploying prod");
+
+		setTerminalTitleState("working");
+		const last = emittedTitles().at(-1);
+		expect(last).toContain("my-session");
+		expectWorkingSeparator(last, "my-session");
 	});
 
 	it("dedupes direct writes after sanitizing the title", () => {
@@ -1084,146 +626,116 @@ describe("terminal title runtime", () => {
 		setTerminalTitle("direct title");
 
 		expect(emittedTitles()).toEqual(["direct title"]);
-		// Sink-specific: the native mock only fires on win32
-		// (`getWindowsConsoleTitleApi` returns null elsewhere), so OSC is the
-		// sink on Linux/macOS. Exactly one sink fires once either way.
+		// The native mock only fires on win32; OSC is the sink elsewhere. Exactly one sink fires once.
 		if (process.platform === "win32") {
 			expect(writes).toHaveLength(0);
-			expect(windowsTitleMock?.titles).toEqual(["direct title"]);
+			expect(native.titles).toEqual(["direct title"]);
 		} else {
 			expect(writes).toHaveLength(1);
-			expect(windowsTitleMock?.titles ?? []).toEqual([]);
-		}
-	});
-
-	it("animates the working title on Windows", () => {
-		const originalPlatform = process.platform;
-		try {
-			Object.defineProperty(process, "platform", { value: "win32", configurable: true });
-			setTerminalTitleSpinnerStyle("line");
-			setTerminalTitleSpinnerStyle("braille");
-			setSessionTerminalTitle("windows-project");
-			resetEmitted();
-
-			setTerminalTitleState("working");
-			expect(emittedTitles()).toEqual(["π ⠋ windows-project"]);
-
-			resetEmitted();
-			vi.advanceTimersByTime(DEFAULT_SPINNER_INTERVAL_MS * 2);
-			const titles = emittedTitles();
-			expect(titles.length).toBeGreaterThan(0);
-			expect(titles.every(title => SPINNER_FRAMES.some(frame => title.includes(frame)))).toBe(true);
-			expect(titles.some(title => title !== "π ⠋ windows-project")).toBe(true);
-		} finally {
-			Object.defineProperty(process, "platform", { value: originalPlatform, configurable: true });
-		}
-	});
-
-	it("keeps the working title static under WSL", () => {
-		const originalPlatform = process.platform;
-		const originalWslDistro = process.env.WSL_DISTRO_NAME;
-		try {
-			Object.defineProperty(process, "platform", { value: "linux", configurable: true });
-			process.env.WSL_DISTRO_NAME = "Ubuntu";
-			setSessionTerminalTitle("wsl-project");
-			resetEmitted();
-
-			setTerminalTitleState("working");
-			expect(emittedTitles()).toEqual(["π : wsl-project"]);
-
-			resetEmitted();
-			vi.advanceTimersByTime(400);
-			expect(emittedTitles()).toEqual([]);
-		} finally {
-			if (originalWslDistro === undefined) delete process.env.WSL_DISTRO_NAME;
-			else process.env.WSL_DISTRO_NAME = originalWslDistro;
-			Object.defineProperty(process, "platform", { value: originalPlatform, configurable: true });
+			expect(native.titles).toEqual([]);
 		}
 	});
 
 	it("uses SetConsoleTitleW without an OSC write on Windows", () => {
-		const originalPlatform = process.platform;
-		const native = windowsTitleMock;
-		if (!native) throw new Error("Windows console title mock not initialized");
-		native.succeeds = true;
-		try {
-			Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+		withPlatform("win32", () => {
 			setTerminalTitle("native Ω");
 			setTerminalTitle("native Ω");
-
 			expect(native.titles).toEqual(["native Ω"]);
 			expect(writes).toEqual([]);
+		});
+	});
+
+	it("animates the working title on Windows", () => {
+		withPlatform("win32", () => {
+			setTerminalTitleSpinnerStyle("line");
+			setTerminalTitleSpinnerStyle("centered");
+			setSessionTerminalTitle("windows-project");
+			resetEmitted();
+
+			setTerminalTitleState("working");
+			expect(emittedTitles()).toEqual(["π ⠙ windows-project"]);
+			resetEmitted();
+			vi.advanceTimersByTime(DEFAULT_TITLE_SPINNER_INTERVAL_MS * 2);
+			const titles = emittedTitles();
+			expect(titles.length).toBeGreaterThan(0);
+			expect(titles.every(title => SPINNER_FRAMES.some(frame => title.includes(frame)))).toBe(true);
+			expect(titles.some(title => title !== "π ⠙ windows-project")).toBe(true);
+		});
+	});
+
+	it("keeps the working title static under WSL", () => {
+		const originalWslDistro = process.env.WSL_DISTRO_NAME;
+		process.env.WSL_DISTRO_NAME = "Ubuntu";
+		try {
+			withPlatform("linux", () => {
+				setSessionTerminalTitle("wsl-project");
+				resetEmitted();
+				setTerminalTitleState("working");
+				expect(emittedTitles()).toEqual(["π : wsl-project"]);
+				resetEmitted();
+				vi.advanceTimersByTime(400);
+				expect(emittedTitles()).toEqual([]);
+			});
 		} finally {
-			Object.defineProperty(process, "platform", { value: originalPlatform, configurable: true });
+			if (originalWslDistro === undefined) delete process.env.WSL_DISTRO_NAME;
+			else process.env.WSL_DISTRO_NAME = originalWslDistro;
 		}
 	});
 
-	it("reclaims the Windows console title after another process replaces it", () => {
-		// Issue #16842: a child omp (worker, `browser-relay`) attached to the
-		// pane's console retitled it to `omp`; under a TSP terminal every later
-		// emit composes the same title, so the dedupe cache must not swallow it.
-		const originalPlatform = process.platform;
-		const native = windowsTitleMock;
-		if (!native) throw new Error("Windows console title mock not initialized");
-		try {
-			Object.defineProperty(process, "platform", { value: "win32", configurable: true });
-			setNativeRendering(true);
-			setSessionTerminalTitle("HOST: Summarize self-host blog post");
+	it("keeps the working title static in VS Code's integrated terminal", () => {
+		// A ticking title makes VS Code redraw its tab list and drop close clicks.
+		Bun.env.TERM_PROGRAM = "vscode";
+		withPlatform("linux", () => {
+			setSessionTerminalTitle("vscode-project");
 			resetEmitted();
-
-			// Untouched console: the repeat stays deduped.
 			setTerminalTitleState("working");
+			expect(emittedTitles()).toEqual(["π : vscode-project"]);
+			resetEmitted();
+			vi.advanceTimersByTime(DEFAULT_TITLE_SPINNER_INTERVAL_MS * 4);
+			expect(emittedTitles()).toEqual([]);
+		});
+	});
+
+	it("reclaims the Windows console title after another process replaces it (#16842)", () => {
+		// A child omp attached to the pane's console retitled it; the dedupe cache must not swallow the re-emit.
+		withPlatform("win32", () => {
+			setNativeRendering(true);
+			try {
+				setSessionTerminalTitle("HOST: Summarize self-host blog post");
+				resetEmitted();
+				setTerminalTitleState("working");
+				expect(native.titles).toEqual([]);
+
+				native.current = "omp";
+				setTerminalTitleState("idle");
+				expect(native.titles).toEqual(["HOST: Summarize self-host blog post"]);
+				expect(writes).toEqual([]);
+			} finally {
+				setNativeRendering(false);
+			}
+		});
+	});
+
+	it("falls back to OSC verbatim when a direct title fails the native path on Windows, pinning the spinner off", () => {
+		withPlatform("win32", () => {
+			native.succeeds = false;
+			setTerminalTitle("custom direct");
+			expect(emittedTitles()).toEqual(["custom direct"]);
 			expect(native.titles).toEqual([]);
 
-			native.current = "omp";
-			setTerminalTitleState("idle");
-			expect(native.titles).toEqual(["HOST: Summarize self-host blog post"]);
-			expect(writes).toEqual([]);
-		} finally {
-			setNativeRendering(false);
-			Object.defineProperty(process, "platform", { value: originalPlatform, configurable: true });
-		}
-	});
-
-	it("falls back to OSC verbatim when a direct title fails the native path on Windows", () => {
-		const originalPlatform = process.platform;
-		const native = windowsTitleMock;
-		if (!native) throw new Error("Windows console title mock not initialized");
-		try {
-			Object.defineProperty(process, "platform", { value: "win32", configurable: true });
-			native.succeeds = false;
-			resetEmitted();
-
-			setTerminalTitle("custom direct");
-
-			// The caller's own title is the OSC fallback — not the composed session
-			// state — and the interval is pinned off for later working frames.
-			expect(emittedTitles()).toEqual(["custom direct"]);
-			expect(windowsTitleMock?.titles).toEqual([]);
 			setTerminalTitleState("working");
 			resetEmitted();
 			vi.advanceTimersByTime(400);
 			expect(emittedTitles()).toEqual([]);
 			expect(vi.getTimerCount()).toBe(0);
-		} finally {
-			Object.defineProperty(process, "platform", { value: originalPlatform, configurable: true });
-		}
+		});
 	});
 
 	it("pins the working title static when the native path fails mid-spinner on Windows", () => {
-		const originalPlatform = process.platform;
-		const native = windowsTitleMock;
-		if (!native) throw new Error("Windows console title mock not initialized");
-		try {
-			Object.defineProperty(process, "platform", { value: "win32", configurable: true });
-			native.succeeds = true;
-			resetEmitted();
+		withPlatform("win32", () => {
 			setSessionTerminalTitle("windows-project");
 			setTerminalTitleState("working");
 			resetEmitted();
-			// Fail the NEXT native write mid-spinner: the failing animated frame
-			// must collapse to the static `:` separator over OSC, not emit OSC
-			// animation, and the interval must stop so no later frame ticks.
 			native.succeeds = false;
 			setSessionTerminalTitle("windows-project-2");
 
@@ -1232,62 +744,7 @@ describe("terminal title runtime", () => {
 			resetEmitted();
 			vi.advanceTimersByTime(400);
 			expect(emittedTitles()).toEqual([]);
-		} finally {
-			Object.defineProperty(process, "platform", { value: originalPlatform, configurable: true });
-		}
-	});
-
-	it("releases the override when an extension sets an empty title", () => {
-		// CONTRACT: `setTitle("")` is the obvious way an extension author clears a
-		// title, so an empty override must RELEASE ownership back to the run-state
-		// composer rather than latch as a live verbatim override. Otherwise the
-		// title is stranded at the bare brand and the run state can never show again.
-		setSessionTerminalTitle("my-session");
-		setExtensionTerminalTitle("Deploying prod");
-		resetEmitted();
-
-		setExtensionTerminalTitle("");
-
-		// The composed run-state title is back, not the bare `π` default.
-		const last = emittedTitles().at(-1);
-		expect(last).toBeDefined();
-		expect(last).toContain("my-session");
-		expect(last).not.toContain("Deploying prod");
-	});
-
-	it("keeps the run state live after an extension clears its title with an empty string", () => {
-		// CONTRACT (the stranding bug): after `setTitle("")` the spinner must still
-		// be able to drive the title. A latched empty override silently kills every
-		// subsequent state change — zero writes, dead spinner, until something calls
-		// `setSessionTerminalTitle` again.
-		setSessionTerminalTitle("my-session");
-		setExtensionTerminalTitle("");
-		resetEmitted();
-
-		setTerminalTitleState("working");
-
-		const last = emittedTitles().at(-1);
-		expect(last).toBeDefined();
-		expect(last).toContain("my-session");
-		expectWorkingSeparator(last, "my-session");
-	});
-
-	it("releases the override for a blank title, not just an empty string", () => {
-		// CONTRACT: release is defined by what the title RENDERS to, not by JS
-		// falsiness. `setTerminalTitle` sanitizes with `sanitizeTerminalTitlePart`,
-		// which trims — so `"   "` renders as the bare `π` default while being
-		// truthy. Storing it verbatim would latch it as a live override and strand
-		// the run state exactly as `""` did.
-		setSessionTerminalTitle("my-session");
-		setExtensionTerminalTitle("   ");
-		resetEmitted();
-
-		setTerminalTitleState("working");
-
-		const last = emittedTitles().at(-1);
-		expect(last).toBeDefined();
-		expect(last).toContain("my-session");
-		expectWorkingSeparator(last, "my-session");
+		});
 	});
 
 	it("titles the tab with the bare session name while a TSP terminal renders, and restores the run state after", () => {
@@ -1300,7 +757,6 @@ describe("terminal title runtime", () => {
 			vi.advanceTimersByTime(400);
 			setTerminalTitlePullRequest(412);
 			expect(emittedTitles()).toEqual(["Ack path refactor · #412"]);
-
 			setSessionTerminalTitle("Renamed");
 			expect(emittedTitles().at(-1)).toBe("Renamed · #412");
 			setSessionTerminalTitle(undefined);

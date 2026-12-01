@@ -1,16 +1,17 @@
 import { describe, expect, test, vi } from "bun:test";
 import { type Api, Effort, type Model, type ModelSpec } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { setRuntimeProviderRule } from "@oh-my-pi/pi-catalog/compat/cascade";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { DEFAULT_MODEL_PER_PROVIDER } from "@oh-my-pi/pi-catalog/provider-models";
+import type { ThinkingConfig } from "@oh-my-pi/pi-catalog/types";
 import { logger } from "@oh-my-pi/pi-utils";
-import { parseModelString } from "@oh-my-pi/pi-tui/overlays/model-selector";
+import { parseModelString } from "@oh-my-pi/pi-coding-agent/config/model-selector";
 import {
 	expandRoleAlias,
 	extractExplicitThinkingSelector,
 	filterAvailableModelsByEnabledPatterns,
-	formatModelString,
-	formatModelStringWithRouting,
+	type ModelLookupRegistry,
 	parseModelPattern,
 	pickDefaultAvailableModel,
 	resolveAgentAdvisorRolePattern,
@@ -26,6 +27,7 @@ import {
 	resolveExactModelIdentity,
 	resolveModelFromString,
 	resolveModelOverride,
+	resolveModelOverrideWithAuthFallback,
 	resolveModelRoleValue,
 	resolveModelScope,
 	resolveRoleChain,
@@ -33,862 +35,300 @@ import {
 	scopeAllowList,
 	rolePriorityDefaults,
 	resolveProviderModelReference,
+	formatModelStringWithRouting,
 } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { DEFAULT_MODEL_ROLE_ALIAS, LEGACY_MODEL_ROLE_ALIAS_PREFIX } from "@oh-my-pi/pi-coding-agent/config/model-roles";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { kNoAuth, ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
 
-// Mock models for testing
-const mockModels: Model<"anthropic-messages">[] = [
-	buildModel({
-		id: "claude-sonnet-4-5",
-		name: "Claude Sonnet 4.5",
-		api: "anthropic-messages",
-		provider: "anthropic",
-		baseUrl: "https://api.anthropic.com",
-		reasoning: true,
-		thinking: {
-			mode: "budget",
-			efforts: [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High],
-		},
-		input: ["text", "image"],
-		cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
-		contextWindow: 200000,
-		maxTokens: 8192,
-	}),
-	buildModel({
-		id: "gpt-4o",
-		name: "GPT-4o",
-		api: "anthropic-messages", // Using same type for simplicity
-		provider: "openai",
-		baseUrl: "https://api.openai.com",
-		reasoning: false,
-		input: ["text", "image"],
-		cost: { input: 5, output: 15, cacheRead: 0.5, cacheWrite: 5 },
-		contextWindow: 128000,
-		maxTokens: 4096,
-	}),
-];
+type Level = ConfiguredThinkingLevel | undefined;
+type Roles = Record<string, string | string[]>;
 
-// Mock OpenRouter models with colons in IDs
-const mockOpenRouterModels: Model<Api>[] = [
-	buildModel({
-		id: "qwen/qwen3-coder:exacto",
-		name: "Qwen3 Coder Exacto",
-		api: "anthropic-messages",
-		provider: "openrouter",
-		baseUrl: "https://openrouter.ai/api/v1",
-		reasoning: true,
-		thinking: {
-			mode: "budget",
-			efforts: [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High],
-		},
-		input: ["text"],
-		cost: { input: 1, output: 2, cacheRead: 0.1, cacheWrite: 1 },
-		contextWindow: 128000,
-		maxTokens: 8192,
-	}),
-	buildModel({
-		id: "openai/gpt-4o:extended",
-		name: "GPT-4o Extended",
-		api: "anthropic-messages",
-		provider: "openrouter",
-		baseUrl: "https://openrouter.ai/api/v1",
-		reasoning: false,
-		input: ["text", "image"],
-		cost: { input: 5, output: 15, cacheRead: 0.5, cacheWrite: 5 },
-		contextWindow: 128000,
-		maxTokens: 4096,
-	}),
-	buildModel({
-		id: "z-ai/glm-4.7",
-		name: "GLM 4.7",
-		api: "openai-completions",
-		provider: "openrouter",
-		baseUrl: "https://openrouter.ai/api/v1",
-		reasoning: true,
-		thinking: {
-			mode: "budget",
-			efforts: [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High],
-		},
-		input: ["text"],
-		cost: { input: 1, output: 2, cacheRead: 0.1, cacheWrite: 1 },
-		contextWindow: 128000,
-		maxTokens: 8192,
-	}),
-	buildModel({
-		id: "deepseek/deepseek-v4-pro",
-		name: "DeepSeek V4 Pro",
-		api: "openai-completions",
-		provider: "openrouter",
-		baseUrl: "https://openrouter.ai/api/v1",
-		reasoning: true,
-		input: ["text"],
-		cost: { input: 1, output: 2, cacheRead: 0.1, cacheWrite: 1 },
-		contextWindow: 128000,
-		maxTokens: 8192,
-	}),
-];
+const MIN_HIGH = [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High];
+const LOW_XHIGH = [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh];
 
-const mockMaxSuffixModels: Model<Api>[] = [
-	buildModel({
-		id: "coding-router",
-		name: "NanoGPT Coding Router",
-		api: "openai-completions",
-		provider: "nanogpt",
-		baseUrl: "https://nano-gpt.com/api/v1",
-		reasoning: true,
-		thinking: {
-			mode: "effort",
-			efforts: [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh],
-		},
-		input: ["text"],
-		cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 128000,
-		maxTokens: 8192,
-	}),
-	buildModel({
-		id: "coding-router:max",
-		name: "NanoGPT Coding Router Max",
-		api: "openai-completions",
-		provider: "nanogpt",
-		baseUrl: "https://nano-gpt.com/api/v1",
-		reasoning: false,
-		input: ["text"],
-		cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 128000,
-		maxTokens: 8192,
-	}),
-	buildModel({
-		id: "coding-router:low",
-		name: "NanoGPT Coding Router Low",
-		api: "openai-completions",
-		provider: "nanogpt",
-		baseUrl: "https://nano-gpt.com/api/v1",
-		reasoning: true,
-		thinking: {
-			mode: "effort",
-			efforts: [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh],
-		},
-		input: ["text"],
-		cost: { input: 0.14, output: 0.28, cacheRead: 0.028, cacheWrite: 0 },
-		contextWindow: 128000,
-		maxTokens: 8192,
-	}),
-];
-
-// Sibling models where one id is a prefix of the other AND the longer id embeds
-// a thinking-tier token (`-highspeed` contains `high`). Regression fixture for
-// the fuzzy match swallowing a `:high` thinking suffix into the longer id.
-const mockThinkingSuffixSiblingModels: Model<"openai-completions">[] = [
-	buildModel({
-		id: "kimi-for-coding",
-		name: "K2.7 Code",
-		api: "openai-completions",
-		provider: "kimi-code",
-		baseUrl: "https://api.kimi.com/coding/v1",
-		reasoning: true,
-		thinking: { mode: "effort", efforts: [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High] },
-		input: ["text", "image"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 262144,
-		maxTokens: 32000,
-	}),
-	buildModel({
-		id: "kimi-for-coding-highspeed",
-		name: "K2.7 Code Highspeed",
-		api: "openai-completions",
-		provider: "kimi-code",
-		baseUrl: "https://api.kimi.com/coding/v1",
-		reasoning: true,
-		thinking: { mode: "effort", efforts: [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High] },
-		input: ["text", "image"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 262144,
-		maxTokens: 32000,
-	}),
-];
-
-const mockAutoSuffixModels: Model<Api>[] = [
-	buildModel({
-		id: "runtime:auto",
-		name: "Runtime Auto",
-		api: "openai-completions",
-		provider: "example",
-		baseUrl: "https://example.com/api",
-		reasoning: false,
-		input: ["text"],
-		cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 128000,
-		maxTokens: 8192,
-	}),
-];
-
-const mockProviderOverlapModels: Model<"anthropic-messages">[] = [
-	buildModel({
-		id: "kimi-k2.5",
-		name: "Kimi K2.5",
-		api: "anthropic-messages",
-		provider: "kimi-code",
-		baseUrl: "https://api.kimi.ai",
-		reasoning: false,
-		input: ["text"],
-		cost: { input: 2, output: 6, cacheRead: 0.2, cacheWrite: 2 },
-		contextWindow: 128000,
-		maxTokens: 8192,
-	}),
-	buildModel({
-		id: "moonshotai/kimi-k2.5",
-		name: "Kimi K2.5 (OpenRouter)",
-		api: "anthropic-messages",
-		provider: "openrouter",
-		baseUrl: "https://openrouter.ai/api/v1",
-		reasoning: false,
-		input: ["text"],
-		cost: { input: 2.2, output: 6.2, cacheRead: 0.22, cacheWrite: 2.2 },
-		contextWindow: 128000,
-		maxTokens: 8192,
-	}),
-];
-
-const mockCodexOverlapModels: Model<"anthropic-messages">[] = [
-	buildModel({
-		id: "gpt-5.3-codex",
-		name: "GPT-5.3 Codex",
-		api: "anthropic-messages",
-		provider: "openai-codex",
-		baseUrl: "https://api.openai.com",
-		reasoning: true,
-		thinking: {
-			mode: "effort",
-			efforts: [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh],
-		},
-		input: ["text"],
-		cost: { input: 1.5, output: 6, cacheRead: 0.15, cacheWrite: 1.5 },
-		contextWindow: 200000,
-		maxTokens: 8192,
-	}),
-	buildModel({
-		id: "gpt-5.3-codex-spark",
-		name: "GPT-5.3 Codex Spark",
-		api: "anthropic-messages",
-		provider: "openai-codex",
-		baseUrl: "https://api.openai.com",
-		reasoning: true,
-		thinking: {
-			mode: "effort",
-			efforts: [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh],
-		},
-		input: ["text"],
-		cost: { input: 1, output: 4, cacheRead: 0.1, cacheWrite: 1 },
-		contextWindow: 200000,
-		maxTokens: 8192,
-	}),
-];
-
-const mockMaxCapableModels: Model<"anthropic-messages">[] = [
-	buildModel({
-		id: "claude-opus-4-7",
-		name: "Claude Opus 4.7",
-		api: "anthropic-messages",
-		provider: "anthropic",
-		baseUrl: "https://api.anthropic.com",
-		reasoning: true,
-		thinking: {
-			mode: "anthropic-adaptive",
-			efforts: [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max],
-		},
-		input: ["text", "image"],
-		cost: { input: 15, output: 75, cacheRead: 1.5, cacheWrite: 18.75 },
-		contextWindow: 200000,
-		maxTokens: 32000,
-	}),
-];
-
-const openaiGpt55Models: Model<Api>[] = [
-	buildModel({
-		id: "gpt-5.5",
-		name: "GPT-5.5",
-		api: "openai-responses",
-		provider: "openai",
-		baseUrl: "https://api.openai.com",
-		reasoning: true,
-		thinking: {
-			mode: "effort",
-			efforts: [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh],
-		},
-		input: ["text"],
-		cost: { input: 1, output: 4, cacheRead: 0.1, cacheWrite: 1 },
-		contextWindow: 400000,
-		maxTokens: 128000,
-	}),
-	buildModel({
-		id: "gpt-5.5",
-		name: "GPT-5.5 Codex",
-		api: "openai-codex-responses",
-		provider: "openai-codex",
-		baseUrl: "https://chatgpt.com/backend-api/codex/responses",
-		reasoning: true,
-		thinking: {
-			mode: "effort",
-			efforts: [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh],
-		},
-		input: ["text"],
-		cost: { input: 1, output: 4, cacheRead: 0.1, cacheWrite: 1 },
-		contextWindow: 400000,
-		maxTokens: 128000,
-	}),
-];
-
-function createBedrockDefaultModel(
-	overrides?: Partial<ModelSpec<"bedrock-converse-stream">>,
-): Model<"bedrock-converse-stream"> {
-	return buildModel({
-		id: DEFAULT_MODEL_PER_PROVIDER["amazon-bedrock"],
-		name: "Claude Opus (US)",
-		api: "bedrock-converse-stream",
-		provider: "amazon-bedrock",
-		baseUrl: "https://bedrock-runtime.us-east-1.amazonaws.com",
-		reasoning: true,
-		input: ["text", "image"],
-		cost: { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 },
-		contextWindow: 1000000,
-		maxTokens: 128000,
-		...overrides,
-	});
-}
-
-function createOpusModel(provider: string, id: string, name: string): Model<"anthropic-messages"> {
+/** Minimal model: resolution reads provider, id, api and thinking metadata; the rest is filler. */
+function mk(provider: string, id: string, spec: Partial<ModelSpec<Api>> = {}): Model<Api> {
 	return buildModel({
 		id,
-		name,
+		name: id,
 		api: "anthropic-messages",
-		provider,
-		baseUrl: provider === "anthropic" ? "https://api.anthropic.com" : "https://api.githubcopilot.com",
-		reasoning: true,
-		thinking: {
-			mode: "budget",
-			efforts: [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High, Effort.XHigh],
-		},
-		input: ["text", "image"],
-		cost: { input: 15, output: 75, cacheRead: 1.5, cacheWrite: 18.75 },
-		contextWindow: 200000,
-		maxTokens: 32000,
-	});
-}
-
-const allModels = [...mockModels, ...mockOpenRouterModels, ...mockProviderOverlapModels, ...mockCodexOverlapModels];
-
-function roleChainModel(provider: string, id: string): Model<Api> {
-	return buildModel({
-		id,
-		name: `${provider}/${id}`,
-		api: "openai-completions",
 		provider,
 		baseUrl: `https://${provider}.example.com`,
 		reasoning: false,
 		input: ["text"],
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 128000,
-		maxTokens: 8192,
+		contextWindow: 128_000,
+		maxTokens: 8_192,
+		...spec,
 	});
 }
 
-describe("pickDefaultAvailableModel", () => {
-	test("does not auto-select Apple Foundation Models but retains explicit selection", () => {
-		const apple = buildModel({
-			id: "on-device",
-			name: "Apple Foundation Model",
-			api: "apple-foundation-models",
-			provider: "apple",
-			baseUrl: "local://apple-foundation-models",
-			reasoning: false,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 8192,
-			maxTokens: 4096,
-		});
-		const anthropic = createOpusModel("anthropic", DEFAULT_MODEL_PER_PROVIDER.anthropic, "Claude Opus");
+const think = (mode: ThinkingConfig["mode"], efforts: Effort[], extra: Partial<ThinkingConfig> = {}) => ({
+	reasoning: true,
+	thinking: { mode, efforts, ...extra },
+});
 
+const sonnet = mk("anthropic", "claude-sonnet-4-5", think("budget", MIN_HIGH));
+const gpt4o = mk("openai", "gpt-4o");
+const mockModels = [sonnet, gpt4o];
+const glm47 = mk("openrouter", "z-ai/glm-4.7", { api: "openai-completions", ...think("budget", MIN_HIGH) });
+const openRouterModels = [
+	mk("openrouter", "qwen/qwen3-coder:exacto", think("budget", MIN_HIGH)),
+	mk("openrouter", "openai/gpt-4o:extended"),
+	glm47,
+	mk("openrouter", "deepseek/deepseek-v4-pro", { api: "openai-completions", reasoning: true }),
+];
+const maxSuffixModels = [
+	mk("nanogpt", "coding-router", think("effort", LOW_XHIGH)),
+	mk("nanogpt", "coding-router:max"),
+	mk("nanogpt", "coding-router:low", think("effort", LOW_XHIGH)),
+];
+// The longer sibling embeds a thinking-tier token (`-highspeed` contains `high`).
+const kimiSiblings = ["kimi-for-coding", "kimi-for-coding-highspeed"].map(id =>
+	mk("kimi-code", id, think("effort", MIN_HIGH)),
+);
+const autoSuffixModels = [mk("example", "runtime:auto")];
+const codexModels = ["gpt-5.3-codex", "gpt-5.3-codex-spark"].map(id =>
+	mk("openai-codex", id, think("effort", LOW_XHIGH)),
+);
+const opus47 = mk("anthropic", "claude-opus-4-7", think("anthropic-adaptive", [...LOW_XHIGH, Effort.Max]));
+const gpt55Models = [
+	mk("openai", "gpt-5.5", { api: "openai-responses", ...think("effort", LOW_XHIGH) }),
+	mk("openai-codex", "gpt-5.5", { api: "openai-codex-responses", ...think("effort", LOW_XHIGH) }),
+];
+const allModels = [
+	...mockModels,
+	...openRouterModels,
+	mk("kimi-code", "kimi-k2.5"),
+	mk("openrouter", "moonshotai/kimi-k2.5"),
+	...codexModels,
+];
+
+const SONNET = "anthropic/claude-sonnet-4-5";
+const QWEN_ID = "qwen/qwen3-coder:exacto";
+const QWEN = `openrouter/${QWEN_ID}`;
+const GLM_CEREBRAS = "openrouter/z-ai/glm-4.7@cerebras";
+const RUNTIME = "runtime-provider/runtime-model";
+const PROFILE_ARN = "arn:aws:bedrock:us-east-2:1234567890:application-inference-profile/company-opus-48";
+
+const opus = (provider: string, id: string) => mk(provider, id, think("budget", [...MIN_HIGH, Effort.XHigh]));
+const bedrock = (spec: Partial<ModelSpec<Api>> = {}) =>
+	mk("amazon-bedrock", DEFAULT_MODEL_PER_PROVIDER["amazon-bedrock"], {
+		api: "bedrock-converse-stream",
+		reasoning: true,
+		...spec,
+	});
+const route = (model: Model<Api> | undefined) => model && formatModelStringWithRouting(model);
+const lookup = (models: Model<Api>[]): ModelLookupRegistry => ({ getAvailable: () => models });
+const registryOf = (all: Model<Api>[], available = all) => ({ getAll: () => all, getAvailable: () => available });
+const cli = (cliModel: string, options: Partial<Parameters<typeof resolveCliModel>[0]> = {}) =>
+	resolveCliModel({ cliModel, modelRegistry: registryOf(allModels), ...options });
+const roles = (modelRoles: Roles) => Settings.isolated({ modelRoles });
+const literalIds =
+	(...ids: string[]) =>
+	(provider: string | undefined, id: string) =>
+		ids.includes(provider === undefined ? id : `${provider}/${id}`);
+
+describe("pickDefaultAvailableModel", () => {
+	const anthropicDefault = opus("anthropic", DEFAULT_MODEL_PER_PROVIDER.anthropic);
+
+	test("does not auto-select Apple Foundation Models but retains explicit selection", () => {
+		const apple = mk("apple", "on-device", {
+			api: "apple-foundation-models",
+			baseUrl: "local://apple-foundation-models",
+		});
 		expect(pickDefaultAvailableModel([apple])).toBeUndefined();
-		expect(pickDefaultAvailableModel([apple, anthropic])).toBe(anthropic);
-		expect(pickDefaultAvailableModel([apple, anthropic], () => true)).toBe(anthropic);
+		expect(pickDefaultAvailableModel([apple, anthropicDefault])).toBe(anthropicDefault);
+		expect(pickDefaultAvailableModel([apple, anthropicDefault], () => true)).toBe(anthropicDefault);
 		expect(parseModelPattern("apple/on-device", [apple]).model).toBe(apple);
 	});
-	test("prefers Codex OAuth over plain OpenAI for the shared GPT default", () => {
-		const result = pickDefaultAvailableModel(openaiGpt55Models);
 
-		expect(result?.provider).toBe("openai-codex");
-		expect(result?.id).toBe("gpt-5.5");
-	});
-
-	test("keeps earlier unrelated provider defaults ahead of shared Codex defaults", () => {
-		const anthropicDefault = buildModel({
-			id: DEFAULT_MODEL_PER_PROVIDER.anthropic,
-			name: "Anthropic Default",
-			api: "anthropic-messages",
-			provider: "anthropic",
-			baseUrl: "https://api.anthropic.com",
-			reasoning: true,
-			thinking: {
-				mode: "budget",
-				efforts: [Effort.Low, Effort.Medium, Effort.High],
-			},
-			input: ["text"],
-			cost: { input: 1, output: 4, cacheRead: 0.1, cacheWrite: 1 },
-			contextWindow: 200000,
-			maxTokens: 8192,
-		});
-
-		const result = pickDefaultAvailableModel([anthropicDefault, ...openaiGpt55Models]);
-
-		expect(result?.provider).toBe("anthropic");
-		expect(result?.id).toBe(DEFAULT_MODEL_PER_PROVIDER.anthropic);
+	test("prefers Codex OAuth for the shared GPT default but keeps earlier provider defaults ahead", () => {
+		expect(route(pickDefaultAvailableModel(gpt55Models))).toBe("openai-codex/gpt-5.5");
+		expect(pickDefaultAvailableModel([anthropicDefault, ...gpt55Models])).toBe(anthropicDefault);
 	});
 
 	test("uses the Zhipu Coding Plan login-validated model before newer z.ai defaults", () => {
-		const zhipuGlm51 = buildModel({
-			id: "glm-5.1",
-			name: "GLM-5.1",
-			api: "openai-completions",
-			provider: "zhipu-coding-plan",
-			baseUrl: "https://open.bigmodel.cn/api/coding/paas/v4",
-			reasoning: true,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 200000,
-			maxTokens: 131072,
-		});
-		const zhipuGlm52 = buildModel({
-			id: "glm-5.2",
-			name: "GLM-5.2",
-			api: "openai-completions",
-			provider: "zhipu-coding-plan",
-			baseUrl: "https://open.bigmodel.cn/api/coding/paas/v4",
-			reasoning: true,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 1000000,
-			maxTokens: 131072,
-		});
-		const zaiGlm52 = buildModel({
-			id: "glm-5.2",
-			name: "GLM-5.2",
-			api: "anthropic-messages",
-			provider: "zai",
-			baseUrl: "https://api.z.ai/api/anthropic",
-			reasoning: true,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 1000000,
-			maxTokens: 131072,
-		});
-
-		const result = pickDefaultAvailableModel([zhipuGlm51, zhipuGlm52, zaiGlm52]);
-
-		expect(result?.provider).toBe("zhipu-coding-plan");
-		expect(result?.id).toBe("glm-5.1");
+		const zhipu = (id: string) => mk("zhipu-coding-plan", id, { api: "openai-completions", reasoning: true });
+		const models = [zhipu("glm-5.1"), zhipu("glm-5.2"), mk("zai", "glm-5.2", { reasoning: true })];
+		expect(route(pickDefaultAvailableModel(models))).toBe("zhipu-coding-plan/glm-5.1");
 	});
 
 	test("prefers SuperGrok over paid xAI when both defaults are present", () => {
 		const paid = getBundledModel("xai", DEFAULT_MODEL_PER_PROVIDER.xai);
 		const oauth = getBundledModel("xai-oauth", DEFAULT_MODEL_PER_PROVIDER["xai-oauth"]);
-		if (!paid || !oauth) {
-			throw new Error("Expected bundled xAI provider defaults");
-		}
-
+		if (!paid || !oauth) throw new Error("Expected bundled xAI provider defaults");
 		expect(pickDefaultAvailableModel([paid, oauth])?.provider).toBe("xai-oauth");
 		expect(pickDefaultAvailableModel([paid])?.provider).toBe("xai");
 	});
 
 	test("prefers a concretely-authed provider over a sentinel-only ambient provider (issue #9967)", () => {
-		const bedrockDefault = createBedrockDefaultModel();
-		const anthropicDefault = createOpusModel("anthropic", DEFAULT_MODEL_PER_PROVIDER.anthropic, "Claude Opus");
-		// amazon-bedrock leads in catalog/availability order, exactly as
-		// `getAvailable()` returns it when a stray ~/.aws profile makes Bedrock
-		// ambiently "available" alongside a real Anthropic OAuth login.
-		const models = [bedrockDefault, anthropicDefault];
-
-		// Without the credential hint the ambient provider still wins by order —
-		// this is the reported bug (403 on the first turn).
+		// A stray ~/.aws profile makes Bedrock ambiently available ahead of a real Anthropic login.
+		const models = [bedrock(), anthropicDefault];
 		expect(pickDefaultAvailableModel(models)?.provider).toBe("amazon-bedrock");
-
-		// With the hint, the provider the user actually signed into wins.
-		const picked = pickDefaultAvailableModel(models, provider => provider === "anthropic");
-		expect(picked?.provider).toBe("anthropic");
-		expect(picked?.id).toBe(DEFAULT_MODEL_PER_PROVIDER.anthropic);
-	});
-
-	test("keeps a sentinel-only provider when it is the only credentialed option", () => {
-		const bedrockDefault = createBedrockDefaultModel();
-		const picked = pickDefaultAvailableModel([bedrockDefault], () => false);
-		expect(picked?.provider).toBe("amazon-bedrock");
-		expect(picked?.id).toBe(DEFAULT_MODEL_PER_PROVIDER["amazon-bedrock"]);
+		expect(pickDefaultAvailableModel(models, provider => provider === "anthropic")).toBe(anthropicDefault);
+		// The sentinel-only provider still wins when it is the only option.
+		expect(pickDefaultAvailableModel([bedrock()], () => false)?.provider).toBe("amazon-bedrock");
 	});
 
 	test("checks concrete auth once per provider", () => {
-		const bedrockDefault = createBedrockDefaultModel();
-		const secondBedrockModel = createBedrockDefaultModel({ id: "us.anthropic.claude-sonnet-4-6" });
-		const anthropicDefault = createOpusModel("anthropic", DEFAULT_MODEL_PER_PROVIDER.anthropic, "Claude Opus");
-		const checkedProviders: string[] = [];
-
-		const picked = pickDefaultAvailableModel([bedrockDefault, secondBedrockModel, anthropicDefault], provider => {
-			checkedProviders.push(provider);
+		const checked: string[] = [];
+		const models = [bedrock(), bedrock({ id: "us.anthropic.claude-sonnet-4-6" }), anthropicDefault];
+		const picked = pickDefaultAvailableModel(models, provider => {
+			checked.push(provider);
 			return provider === "anthropic";
 		});
-
-		expect(picked?.provider).toBe("anthropic");
-		expect(checkedProviders).toEqual(["amazon-bedrock", "anthropic"]);
+		expect(picked).toBe(anthropicDefault);
+		expect(checked).toEqual(["amazon-bedrock", "anthropic"]);
 	});
 });
 
 describe("parseModelPattern", () => {
-	describe("simple patterns without colons", () => {
-		test("exact match returns model with undefined thinking level", () => {
-			const result = parseModelPattern("claude-sonnet-4-5", allModels);
-			expect(result.model?.id).toBe("claude-sonnet-4-5");
-			expect(result.thinkingLevel).toBeUndefined();
-			expect(result.explicitThinkingLevel).toBe(false);
-			expect(result.warning).toBeUndefined();
-		});
-
-		test("partial match returns best model with undefined thinking level", () => {
-			const result = parseModelPattern("sonnet", allModels);
-			expect(result.model?.id).toBe("claude-sonnet-4-5");
-			expect(result.thinkingLevel).toBeUndefined();
-			expect(result.explicitThinkingLevel).toBe(false);
-			expect(result.warning).toBeUndefined();
-		});
-
-		test("no match returns undefined model and thinking level", () => {
-			const result = parseModelPattern("nonexistent", allModels);
-			expect(result.model).toBeUndefined();
-			expect(result.thinkingLevel).toBeUndefined();
-			expect(result.explicitThinkingLevel).toBe(false);
-			expect(result.warning).toBeUndefined();
-		});
-	});
-
-	describe("patterns with valid thinking levels", () => {
-		test("all valid thinking levels work", () => {
-			const levels = [
-				"off",
-				Effort.Minimal,
-				Effort.Low,
-				Effort.Medium,
-				Effort.High,
-				Effort.XHigh,
-				Effort.Max,
-			] as const;
-			for (const level of levels) {
-				const result = parseModelPattern(`sonnet:${level}`, allModels);
-				expect(result.model?.id).toBe("claude-sonnet-4-5");
-				expect(result.thinkingLevel).toBe(level);
-				expect(result.warning).toBeUndefined();
-			}
-		});
-		test("max parses as a real thinking level after the literal pattern misses", () => {
-			const result = parseModelPattern("gpt-5.3-codex:max", allModels);
-			expect(result.model?.id).toBe("gpt-5.3-codex");
-			expect(result.thinkingLevel).toBe(Effort.Max);
-			expect(result.explicitThinkingLevel).toBe(true);
-			expect(result.warning).toBeUndefined();
-		});
-
-		test("literal model ids ending in max win over the thinking suffix", () => {
-			const result = parseModelPattern("nanogpt/coding-router:max", mockMaxSuffixModels);
-			expect(result.model?.id).toBe("coding-router:max");
-			expect(result.thinkingLevel).toBeUndefined();
-			expect(result.explicitThinkingLevel).toBe(false);
-			expect(result.warning).toBeUndefined();
-		});
-
-		test("fuzzy selectors preserve literal models ending in a thinking-level suffix", () => {
-			const result = parseModelPattern("router:low", mockMaxSuffixModels);
-			expect(result.model?.id).toBe("coding-router:low");
-			expect(result.thinkingLevel).toBeUndefined();
-			expect(result.explicitThinkingLevel).toBe(false);
-		});
-
-		test("literal model ids ending in auto win over the auto sentinel alias", () => {
-			const result = parseModelPattern("example/runtime:auto", mockAutoSuffixModels);
-			expect(result.model?.id).toBe("runtime:auto");
-			expect(result.thinkingLevel).toBeUndefined();
-			expect(result.explicitThinkingLevel).toBe(false);
-			expect(result.warning).toBeUndefined();
-		});
-
-		test("thinking suffix is stripped before fuzzy match, never absorbed into a longer sibling id", () => {
-			// `kimi-for-coding:high` must resolve to the standard model at high effort,
-			// not fuzzy-match `kimi-for-coding-highspeed` (issue #5151).
-			const result = parseModelPattern("kimi-code/kimi-for-coding:high", mockThinkingSuffixSiblingModels);
-			expect(result.model?.id).toBe("kimi-for-coding");
-			expect(result.thinkingLevel).toBe(Effort.High);
-			expect(result.explicitThinkingLevel).toBe(true);
-			expect(result.warning).toBeUndefined();
-		});
-
-		test("bare id thinking suffix is stripped before fuzzy match against a longer sibling", () => {
-			const result = parseModelPattern("kimi-for-coding:high", mockThinkingSuffixSiblingModels);
-			expect(result.model?.id).toBe("kimi-for-coding");
-			expect(result.thinkingLevel).toBe(Effort.High);
-			expect(result.explicitThinkingLevel).toBe(true);
-		});
-
-		test("the longer sibling still resolves exactly with its own thinking suffix", () => {
-			const result = parseModelPattern("kimi-code/kimi-for-coding-highspeed:high", mockThinkingSuffixSiblingModels);
-			expect(result.model?.id).toBe("kimi-for-coding-highspeed");
-			expect(result.thinkingLevel).toBe(Effort.High);
-			expect(result.explicitThinkingLevel).toBe(true);
+	test.each<[string, Model<Api>[], string | undefined, Level]>([
+		["claude-sonnet-4-5", allModels, SONNET, undefined],
+		["sonnet", allModels, SONNET, undefined],
+		["nonexistent", allModels, undefined, undefined],
+		// max is a real level once the literal pattern misses; literal ids ending in a level suffix win.
+		["gpt-5.3-codex:max", allModels, "openai-codex/gpt-5.3-codex", Effort.Max],
+		["nanogpt/coding-router:max", maxSuffixModels, "nanogpt/coding-router:max", undefined],
+		["router:low", maxSuffixModels, "nanogpt/coding-router:low", undefined],
+		["example/runtime:auto", autoSuffixModels, "example/runtime:auto", undefined],
+		// #5151: the suffix is stripped before fuzzy matching, never absorbed into the longer sibling id.
+		["kimi-code/kimi-for-coding:high", kimiSiblings, "kimi-code/kimi-for-coding", Effort.High],
+		["kimi-for-coding:high", kimiSiblings, "kimi-code/kimi-for-coding", Effort.High],
+		["kimi-code/kimi-for-coding-highspeed:high", kimiSiblings, "kimi-code/kimi-for-coding-highspeed", Effort.High],
+		// OpenRouter ids containing colons.
+		[QWEN_ID, allModels, QWEN, undefined],
+		[QWEN, allModels, QWEN, undefined],
+		["qwen/qwen3-coder:exacto:high", allModels, QWEN, Effort.High],
+		[`${QWEN}:high`, allModels, QWEN, Effort.High],
+		["openai/gpt-4o:extended", allModels, "openrouter/openai/gpt-4o:extended", undefined],
+		// Route suffixes absent from the catalog clone the base; max stays a thinking level, never a route.
+		["openrouter/z-ai/glm-4.7-20251222:nitro", allModels, "openrouter/z-ai/glm-4.7-20251222:nitro", undefined],
+		["openrouter/z-ai/glm-4.7-20251222:nitro:high", allModels, "openrouter/z-ai/glm-4.7-20251222:nitro", Effort.High],
+		["openrouter/z-ai/glm-4.7:max", allModels, "openrouter/z-ai/glm-4.7", Effort.Max],
+	])("%s", (pattern, models, expected, thinkingLevel) => {
+		const result = parseModelPattern(pattern, models);
+		expect(route(result.model)).toBe(expected);
+		expect(result).toMatchObject({
+			thinkingLevel,
+			explicitThinkingLevel: thinkingLevel !== undefined,
+			warning: undefined,
 		});
 	});
 
-	describe("patterns with invalid thinking levels", () => {
-		test("sonnet:random returns sonnet with undefined thinking level and warning", () => {
-			const result = parseModelPattern("sonnet:random", allModels);
-			expect(result.model?.id).toBe("claude-sonnet-4-5");
-			expect(result.thinkingLevel).toBeUndefined();
-			expect(result.explicitThinkingLevel).toBe(false);
-			expect(result.warning).toContain("Invalid thinking level");
-			expect(result.warning).toContain("random");
-		});
-	});
-
-	describe("OpenRouter models with colons in IDs", () => {
-		test("qwen3-coder:exacto matches the model with undefined thinking level", () => {
-			const result = parseModelPattern("qwen/qwen3-coder:exacto", allModels);
-			expect(result.model?.id).toBe("qwen/qwen3-coder:exacto");
-			expect(result.thinkingLevel).toBeUndefined();
-			expect(result.explicitThinkingLevel).toBe(false);
-			expect(result.warning).toBeUndefined();
-		});
-
-		test("openrouter/qwen/qwen3-coder:exacto matches with provider prefix", () => {
-			const result = parseModelPattern("openrouter/qwen/qwen3-coder:exacto", allModels);
-			expect(result.model?.id).toBe("qwen/qwen3-coder:exacto");
-			expect(result.model?.provider).toBe("openrouter");
-			expect(result.thinkingLevel).toBeUndefined();
-			expect(result.explicitThinkingLevel).toBe(false);
-			expect(result.warning).toBeUndefined();
-		});
-
-		test("qwen3-coder:exacto:high matches model with high thinking level", () => {
-			const result = parseModelPattern("qwen/qwen3-coder:exacto:high", allModels);
-			expect(result.model?.id).toBe("qwen/qwen3-coder:exacto");
-			expect(result.thinkingLevel).toBe(Effort.High);
-			expect(result.explicitThinkingLevel).toBe(true);
-			expect(result.warning).toBeUndefined();
-		});
-
-		test("openrouter/qwen/qwen3-coder:exacto:high matches with provider and thinking level", () => {
-			const result = parseModelPattern("openrouter/qwen/qwen3-coder:exacto:high", allModels);
-			expect(result.model?.id).toBe("qwen/qwen3-coder:exacto");
-			expect(result.model?.provider).toBe("openrouter");
-			expect(result.thinkingLevel).toBe(Effort.High);
-			expect(result.explicitThinkingLevel).toBe(true);
-			expect(result.warning).toBeUndefined();
-		});
-
-		test("gpt-4o:extended matches the extended model with undefined thinking level", () => {
-			const result = parseModelPattern("openai/gpt-4o:extended", allModels);
-			expect(result.model?.id).toBe("openai/gpt-4o:extended");
-			expect(result.thinkingLevel).toBeUndefined();
-			expect(result.explicitThinkingLevel).toBe(false);
-			expect(result.warning).toBeUndefined();
-		});
-
-		test("supports OpenRouter route suffixes that are not present in the catalog", () => {
-			const result = parseModelPattern("openrouter/z-ai/glm-4.7-20251222:nitro", allModels);
-			expect(result.model?.provider).toBe("openrouter");
-			expect(result.model?.id).toBe("z-ai/glm-4.7-20251222:nitro");
-			expect(result.thinkingLevel).toBeUndefined();
-			expect(result.explicitThinkingLevel).toBe(false);
-			expect(result.warning).toBeUndefined();
-		});
-
-		test("supports OpenRouter route suffixes with an appended thinking level", () => {
-			const result = parseModelPattern("openrouter/z-ai/glm-4.7-20251222:nitro:high", allModels);
-			expect(result.model?.provider).toBe("openrouter");
-			expect(result.model?.id).toBe("z-ai/glm-4.7-20251222:nitro");
-			expect(result.thinkingLevel).toBe(Effort.High);
-			expect(result.explicitThinkingLevel).toBe(true);
-			expect(result.warning).toBeUndefined();
-		});
-
-		test("openrouter/<id>:max applies max through the exact-selector path, not an OpenRouter route", () => {
-			// `max` is a thinking-level suffix, never an OpenRouter route suffix: the request
-			// must resolve the base model and carry max, not clone a literal `z-ai/glm-4.7:max`.
-			const result = parseModelPattern("openrouter/z-ai/glm-4.7:max", allModels);
-			expect(result.model?.provider).toBe("openrouter");
-			expect(result.model?.id).toBe("z-ai/glm-4.7");
-			expect(result.thinkingLevel).toBe(Effort.Max);
-			expect(result.explicitThinkingLevel).toBe(true);
-		});
-	});
-
-	describe("invalid thinking levels with OpenRouter models", () => {
-		test("qwen3-coder:exacto:random returns model with undefined thinking level and warning", () => {
-			const result = parseModelPattern("qwen/qwen3-coder:exacto:random", allModels);
-			expect(result.model?.id).toBe("qwen/qwen3-coder:exacto");
-			expect(result.thinkingLevel).toBeUndefined();
-			expect(result.explicitThinkingLevel).toBe(false);
-			expect(result.warning).toContain("Invalid thinking level");
-			expect(result.warning).toContain("random");
-		});
-
-		test("qwen3-coder:exacto:high:random returns model with undefined thinking level and warning", () => {
-			const result = parseModelPattern("qwen/qwen3-coder:exacto:high:random", allModels);
-			expect(result.model?.id).toBe("qwen/qwen3-coder:exacto");
-			expect(result.thinkingLevel).toBeUndefined();
-			expect(result.explicitThinkingLevel).toBe(false);
-			expect(result.warning).toContain("Invalid thinking level");
-			expect(result.warning).toContain("random");
-		});
-	});
-
-	describe("provider-qualified selectors vs aggregator raw-id shadowing", () => {
-		const anthropicOpus5 = createOpusModel("anthropic", "claude-opus-5", "Claude Opus 5");
-		const openRouterOpus5 = buildModel({
-			id: "anthropic/claude-opus-5",
-			name: "Claude Opus 5 (OpenRouter)",
-			api: "anthropic-messages",
-			provider: "openrouter",
-			baseUrl: "https://openrouter.ai/api/v1",
-			reasoning: true,
-			thinking: {
-				mode: "budget",
-				efforts: [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High, Effort.XHigh],
-			},
-			input: ["text", "image"],
-			cost: { input: 15, output: 75, cacheRead: 1.5, cacheWrite: 18.75 },
-			contextWindow: 200000,
-			maxTokens: 32000,
-		});
-
-		test("anthropic/claude-opus-5 does not shadow onto the OpenRouter flat id when anthropic is unavailable", () => {
-			// Anthropic carries claude-opus-5 in the bundled catalog but is absent from
-			// the candidate set (disabled provider, missing creds at boot): the selector
-			// is provider-qualified and must fail rather than re-bind to OpenRouter.
-			const result = parseModelPattern("anthropic/claude-opus-5", [openRouterOpus5]);
-			expect(result.model).toBeUndefined();
-		});
-
-		test("the provider lock is case-insensitive (Anthropic/Claude-Opus-5 still fails closed)", () => {
-			// The matcher compares ids case-insensitively, so the lock must too —
-			// otherwise case variance silently re-enables the aggregator shadow.
-			const result = parseModelPattern("Anthropic/Claude-Opus-5", [openRouterOpus5]);
-			expect(result.model).toBeUndefined();
-		});
-
-		test("anthropic/claude-opus-5 resolves to the anthropic provider when it is available", () => {
-			const result = parseModelPattern("anthropic/claude-opus-5", [anthropicOpus5, openRouterOpus5]);
-			expect(result.model?.provider).toBe("anthropic");
-			expect(result.model?.id).toBe("claude-opus-5");
-		});
-
-		test("explicit openrouter/anthropic/claude-opus-5 still selects the OpenRouter model", () => {
-			const result = parseModelPattern("openrouter/anthropic/claude-opus-5", [openRouterOpus5]);
-			expect(result.model?.provider).toBe("openrouter");
-			expect(result.model?.id).toBe("anthropic/claude-opus-5");
-		});
-
-		test("resolveModelFromString keeps the provider lock when anthropic is absent", () => {
-			const result = resolveModelFromString("anthropic/claude-opus-5", [openRouterOpus5]);
-			expect(result).toBeUndefined();
-		});
-
-		test("resolveCliModel keeps the provider lock when anthropic is absent", () => {
-			const result = resolveCliModel({
-				cliModel: "anthropic/claude-opus-5",
-				modelRegistry: {
-					getAll: () => [openRouterOpus5],
-					getAvailable: () => [],
-				},
+	test("accepts every thinking level suffix", () => {
+		const levels: ConfiguredThinkingLevel[] = ["off", ...MIN_HIGH, Effort.XHigh, Effort.Max];
+		for (const level of levels) {
+			expect(parseModelPattern(`sonnet:${level}`, allModels)).toMatchObject({
+				model: sonnet,
+				thinkingLevel: level,
+				warning: undefined,
 			});
-			expect(result.model).toBeUndefined();
-			expect(result.error).toBeTruthy();
+		}
+	});
+
+	test.each([
+		["sonnet:random", sonnet.id],
+		["sonnet:", sonnet.id],
+		["qwen/qwen3-coder:exacto:random", QWEN_ID],
+		["qwen/qwen3-coder:exacto:high:random", QWEN_ID],
+	])("%s warns about the invalid level and keeps the base model", (pattern, id) => {
+		const result = parseModelPattern(pattern, allModels);
+		expect(result.model?.id).toBe(id);
+		expect(result).toMatchObject({ thinkingLevel: undefined, explicitThinkingLevel: false });
+		expect(result.warning).toContain("Invalid thinking level");
+		expect(result.warning).toContain(`"${pattern.slice(pattern.lastIndexOf(":") + 1)}"`);
+	});
+
+	test.each<[string[], string]>([
+		[[], "kimi-code/kimi-k2.5"],
+		[["openrouter/moonshotai/kimi-k2.5"], "openrouter/moonshotai/kimi-k2.5"],
+	])("prefers first-party providers unless usage order %j says otherwise", (usageOrder, expected) => {
+		expect(route(parseModelPattern("k2.5", allModels, { usageOrder }).model)).toBe(expected);
+	});
+
+	describe("provider-qualified selectors never shadow onto another provider's raw ids", () => {
+		const anthropicOpus5 = opus("anthropic", "claude-opus-5");
+		const openRouterOpus5 = opus("openrouter", "anthropic/claude-opus-5");
+		// First-party ids spell revisions with dashes; aggregator flat ids use dots.
+		const anthropicFable = opus("anthropic", "claude-fable-5-1");
+		const openRouterFable = opus("openrouter", "anthropic/claude-fable-5.1");
+		// A models.yml provider carries no bundled catalog, so its literal slash id is never locked out.
+		const proxyOpus5 = opus("my-proxy", "anthropic/claude-opus-5");
+		const openRouterGemini = mk("openrouter", "google/gemini-openrouter-only");
+
+		test.each<[string, Model<Api>[], string | undefined]>([
+			// Bundled anthropic carries the id but is absent (disabled, no creds): fail closed, case-insensitively.
+			["anthropic/claude-opus-5", [openRouterOpus5], undefined],
+			["Anthropic/Claude-Opus-5", [openRouterOpus5], undefined],
+			["anthropic/claude-opus-5", [anthropicOpus5, openRouterOpus5], "anthropic/claude-opus-5"],
+			["openrouter/anthropic/claude-opus-5", [openRouterOpus5], "openrouter/anthropic/claude-opus-5"],
+			["anthropic/claude-fable-5.1", [openRouterFable], undefined],
+			[
+				"openrouter/anthropic/claude-fable-5-1",
+				[anthropicFable, openRouterFable],
+				"openrouter/anthropic/claude-fable-5.1",
+			],
+			["anthropic/claude-opus-5", [proxyOpus5], "my-proxy/anthropic/claude-opus-5"],
+			["my-proxy/anthropic/claude-opus-5", [proxyOpus5], "my-proxy/anthropic/claude-opus-5"],
+			// A catalog provider missing from the pool, even one with no bundled rows, still locks its prefix.
+			["google/gemini-openrouter", [openRouterGemini], undefined],
+			["google/gemini-openrouter-only", [openRouterGemini], "openrouter/google/gemini-openrouter-only"],
+			["ollama/llama3", [mk("custom-gateway", "ollama/llama3-latest")], undefined],
+			// @slug on a non-aggregator model is never silent routing.
+			["gpt-4o@cerebras", allModels, undefined],
+		])("%s", (pattern, models, expected) => {
+			expect(route(parseModelPattern(pattern, models).model)).toBe(expected);
 		});
 
-		describe("dotted revision spelling", () => {
-			// First-party ids spell revisions with dashes (`claude-fable-5-1`);
-			// aggregators use dots, and their flat id is verbatim the dotted
-			// provider-qualified selector (`anthropic/claude-fable-5.1`).
-			const anthropicFable = createOpusModel("anthropic", "claude-fable-5-1", "Claude Fable 5.1");
-			const openRouterFable = createOpusModel("openrouter", "anthropic/claude-fable-5.1", "Claude Fable 5.1 (OR)");
+		test("the dotted revision spelling resolves to the first-party provider", () => {
+			const result = parseModelPattern("anthropic/claude-fable-5.1:high", [openRouterFable, anthropicFable]);
+			expect(result.model).toBe(anthropicFable);
+			expect(result.thinkingLevel).toBe(Effort.High);
+		});
 
-			test("anthropic/claude-fable-5.1:high resolves to anthropic, not the OpenRouter flat id", () => {
-				const result = parseModelPattern("anthropic/claude-fable-5.1:high", [openRouterFable, anthropicFable]);
-				expect(result.model?.provider).toBe("anthropic");
-				expect(result.model?.id).toBe("claude-fable-5-1");
-				expect(result.thinkingLevel).toBe(Effort.High);
-			});
+		test("resolveModelFromString and resolveCliModel apply the same lock", () => {
+			expect(resolveModelFromString("anthropic/claude-opus-5", [openRouterOpus5])).toBeUndefined();
+			const locked = cli("anthropic/claude-opus-5", { modelRegistry: registryOf([openRouterOpus5], []) });
+			expect(locked.model).toBeUndefined();
+			expect(locked.error).toBeTruthy();
+			const proxied = cli("anthropic/claude-opus-5", { modelRegistry: registryOf([proxyOpus5]) });
+			expect(proxied).toMatchObject({ model: proxyOpus5, error: undefined });
+		});
 
-			test("anthropic/claude-fable-5.1 fails closed when anthropic is unavailable", () => {
-				// Bundled anthropic carries claude-fable-5-1: the dotted spelling is
-				// still provider-locked and must not re-bind to OpenRouter.
-				const result = parseModelPattern("anthropic/claude-fable-5.1", [openRouterFable]);
-				expect(result.model).toBeUndefined();
-			});
-
-			test("openrouter/anthropic/claude-fable-5-1 resolves the dotted OpenRouter id", () => {
-				const result = parseModelPattern("openrouter/anthropic/claude-fable-5-1", [
-					anthropicFable,
-					openRouterFable,
-				]);
-				expect(result.model?.provider).toBe("openrouter");
-				expect(result.model?.id).toBe("anthropic/claude-fable-5.1");
-			});
+		test("a registry provider with no models yet still locks its prefix", () => {
+			// `proxy` is a discovery provider whose cache is still empty.
+			const routedProxy = mk("custom-gateway", "proxy/foo-latest");
+			const modelRegistry = {
+				...registryOf([routedProxy]),
+				hasProvider: (provider: string) => provider === "proxy",
+			};
+			expect(cli("proxy/foo", { modelRegistry }).model).toBeUndefined();
+			expect(cli("proxy/foo-latest", { modelRegistry }).model).toBe(routedProxy);
 		});
 
 		test("ids differing only by case on one provider each resolve their exact selector (#17580)", () => {
-			// A models.yml entry `MiMo-V2.6-Pro` beside the bundled `mimo-v2.6-pro`:
-			// the case-insensitive lookup sees two candidates, but an exact id is
-			// never ambiguous, so role assignments written by the hub must resolve.
-			const bundled = createOpusModel("xiaomi", "mimo-v2.6-pro", "MiMo-V2.6-Pro");
-			const custom = createOpusModel("xiaomi", "MiMo-V2.6-Pro", "MiMo V2.6 Pro");
-			const models = [bundled, custom];
-			expect(resolveModelRoleValue("xiaomi/MiMo-V2.6-Pro", models).model).toBe(custom);
-			expect(resolveModelRoleValue("xiaomi/mimo-v2.6-pro:high", models).model).toBe(bundled);
+			const bundled = opus("xiaomi", "mimo-v2.6-pro");
+			const custom = opus("xiaomi", "MiMo-V2.6-Pro");
+			expect(resolveModelRoleValue("xiaomi/MiMo-V2.6-Pro", [bundled, custom]).model).toBe(custom);
+			expect(resolveModelRoleValue("xiaomi/mimo-v2.6-pro:high", [bundled, custom]).model).toBe(bundled);
 			// A spelling matching neither id exactly stays ambiguous and fails closed.
-			expect(resolveModelRoleValue("xiaomi/MIMO-V2.6-PRO", models).model).toBeUndefined();
-		});
-	});
-
-	describe("edge cases", () => {
-		test("pattern ending with colon treats empty suffix as invalid", () => {
-			const result = parseModelPattern("sonnet:", allModels);
-			// Empty string after colon is not a valid thinking level
-			// So it tries to match "sonnet:" which won't match, then tries "sonnet"
-			expect(result.model?.id).toBe("claude-sonnet-4-5");
-			expect(result.warning).toContain("Invalid thinking level");
-		});
-	});
-
-	describe("preference logic", () => {
-		test("prefers most recently used model when multiple providers match", () => {
-			const result = parseModelPattern("k2.5", allModels, {
-				usageOrder: ["kimi-code/kimi-k2.5"],
-			});
-			expect(result.model?.provider).toBe("kimi-code");
-		});
-
-		test("prefers first-party providers over OpenRouter when no usage data exists", () => {
-			const result = parseModelPattern("k2.5", allModels, { usageOrder: [] });
-			expect(result.model?.provider).toBe("kimi-code");
-		});
-
-		test("respects most recently used provider even if openrouter", () => {
-			const result = parseModelPattern("k2.5", allModels, {
-				usageOrder: ["openrouter/moonshotai/kimi-k2.5"],
-			});
-			expect(result.model?.provider).toBe("openrouter");
-			expect(result.model?.id).toBe("moonshotai/kimi-k2.5");
+			expect(resolveModelRoleValue("xiaomi/MIMO-V2.6-PRO", [bundled, custom]).model).toBeUndefined();
 		});
 	});
 });
 
 describe("role priorities and chains", () => {
+	const rc = (provider: string, id: string) => mk(provider, id, { api: "openai-completions" });
+	const exa = rc("web", "exa");
+	const parallel = rc("web", "parallel");
+	const chainOf = (role: string, settings: Settings, models: Model<Api>[]) =>
+		resolveRoleChain(role, settings, models).map(candidate => [route(candidate.model), candidate.explicit]);
+
 	test("role priority defaults accept arbitrary role names safely", () => {
 		expect(rolePriorityDefaults("not-a-built-in-role")).toEqual([]);
 		expect(rolePriorityDefaults("__proto__")).toEqual([]);
@@ -898,686 +338,425 @@ describe("role priorities and chains", () => {
 	test("built-in smol priorities match `*-mini` ids but not gemini or minimax ids", () => {
 		const settings = Settings.isolated({});
 		const large = [
-			roleChainModel("custom", "google/gemini-3.1-pro-preview"),
-			roleChainModel("google", "gemini-2.5-pro"),
-			roleChainModel("minimax", "MiniMax-M2"),
+			rc("custom", "google/gemini-3.1-pro-preview"),
+			rc("google", "gemini-2.5-pro"),
+			rc("minimax", "MiniMax-M2"),
 		];
-
 		expect(resolveModelRoleValue("@smol", large, { settings }).model).toBeUndefined();
-		expect(
-			resolveModelRoleValue("@smol", [...large, roleChainModel("openai", "o4-mini")], { settings }).model?.id,
-		).toBe("o4-mini");
+		const withMini = [...large, rc("openai", "o4-mini")];
+		expect(resolveModelRoleValue("@smol", withMini, { settings }).model?.id).toBe("o4-mini");
 	});
 
 	test("appends non-explicit web defaults after a configured primary", () => {
-		const exa = roleChainModel("web", "exa");
-		const parallel = roleChainModel("web", "parallel");
-		const duckduckgo = roleChainModel("web", "duckduckgo");
-		const settings = Settings.isolated({ modelRoles: { web: "web/exa" } });
-
-		const chain = resolveRoleChain("web", settings, [exa, parallel, duckduckgo]);
-
-		expect(chain.map(candidate => [formatModelStringWithRouting(candidate.model), candidate.explicit])).toEqual([
+		expect(chainOf("web", roles({ web: "web/exa" }), [exa, parallel, rc("web", "duckduckgo")])).toEqual([
 			["web/exa", true],
 			["web/parallel", false],
 			["web/duckduckgo", false],
 		]);
 	});
 
-	test("marks the candidate that runs in place of an unresolved configured selector", () => {
-		const exa = roleChainModel("web", "exa");
-		const parallel = roleChainModel("web", "parallel");
-		const settings = Settings.isolated({ modelRoles: { web: "web/exa-pro" } });
-
-		const chain = resolveRoleChain("web", settings, [exa, parallel]);
-
-		expect(chain[0]?.replaces).toBe("web/exa-pro");
-		expect(chain.slice(1).some(candidate => candidate.replaces !== undefined)).toBe(false);
+	test.each<[Roles, Model<Api>[], (string | undefined)[]]>([
+		[{ web: "web/exa-pro" }, [exa, parallel], ["web/exa-pro", undefined]],
+		[{ web: "web/exa" }, [exa], [undefined]],
+		[{ web: "web/exa-pro,web/exa" }, [exa], ["web/exa-pro"]],
+		[{ web: "missing,web/exa-pro,web/exa" }, [exa], ["web/exa-pro"]],
+		[{ web: "@search", search: "web/exa-pro" }, [parallel], ["web/exa-pro"]],
+	])("marks only the candidate replacing an unresolved configured selector (%j)", (modelRoles, models, expected) => {
+		expect(resolveRoleChain("web", roles(modelRoles), models).map(candidate => candidate.replaces)).toEqual(expected);
 	});
 
-	test("leaves a resolved configured selector unmarked", () => {
-		const exa = roleChainModel("web", "exa");
-		const settings = Settings.isolated({ modelRoles: { web: "web/exa" } });
-
-		expect(resolveRoleChain("web", settings, [exa])[0]?.replaces).toBeUndefined();
-	});
-
-	test("marks the replacement when a configured comma list matched on a later entry", () => {
-		const exa = roleChainModel("web", "exa");
-		const settings = Settings.isolated({ modelRoles: { web: "web/exa-pro,web/exa" } });
-
-		expect(resolveRoleChain("web", settings, [exa])[0]?.replaces).toBe("web/exa-pro");
-	});
-
-	test("marks the replacement when a configured role alias expands to a missing selector", () => {
-		const parallel = roleChainModel("web", "parallel");
-		const settings = Settings.isolated({ modelRoles: { web: "@search", search: "web/exa-pro" } });
-
-		expect(resolveRoleChain("web", settings, [parallel])[0]?.replaces).toBe("web/exa-pro");
-	});
-
-	test("marks the first qualified entry a list skipped before matching", () => {
-		const exa = roleChainModel("web", "exa");
-		const settings = Settings.isolated({ modelRoles: { web: "missing,web/exa-pro,web/exa" } });
-
-		expect(resolveRoleChain("web", settings, [exa])[0]?.replaces).toBe("web/exa-pro");
-	});
-
-	test("upgrades a default primary when a configured fallback resolves the same route", () => {
-		const parallel = roleChainModel("web", "parallel");
-		const settings = Settings.isolated({
-			"retry.fallbackChains": { web: ["web/parallel"] },
-		});
-
-		const chain = resolveRoleChain("web", settings, [parallel]);
-
-		expect(chain.map(candidate => [formatModelStringWithRouting(candidate.model), candidate.explicit])).toEqual([
-			["web/parallel", true],
-		]);
-	});
-
-	test("treats an empty configured role value as explicit by key presence", () => {
-		const parallel = roleChainModel("web", "parallel");
-		const settings = Settings.isolated({ modelRoles: { web: "" } });
-
-		const chain = resolveRoleChain("web", settings, [parallel]);
-
-		expect(chain.map(candidate => [formatModelStringWithRouting(candidate.model), candidate.explicit])).toEqual([
-			["web/parallel", true],
-		]);
+	test("a default primary is explicit when a fallback names it or the role key is present but empty", () => {
+		for (const settings of [
+			Settings.isolated({ "retry.fallbackChains": { web: ["web/parallel"] } }),
+			roles({ web: "" }),
+		]) {
+			expect(chainOf("web", settings, [parallel])).toEqual([["web/parallel", true]]);
+		}
 	});
 
 	test("an explicitly empty retry chain disables role-default fallbacks", () => {
-		const exa = roleChainModel("web", "exa");
-		const parallel = roleChainModel("web", "parallel");
-		const settings = Settings.isolated({
-			modelRoles: { web: "web/exa" },
-			"retry.fallbackChains": { web: [] },
-		});
-
-		expect(resolveRoleChain("web", settings, [exa, parallel]).map(candidate => candidate.model.id)).toEqual(["exa"]);
+		const settings = Settings.isolated({ modelRoles: { web: "web/exa" }, "retry.fallbackChains": { web: [] } });
+		expect(chainOf("web", settings, [exa, parallel])).toEqual([["web/exa", true]]);
 	});
 
 	test("deduplicates by routed identity while retaining distinct upstream routes", () => {
 		const settings = Settings.isolated({
-			modelRoles: { routed: "openrouter/z-ai/glm-4.7@cerebras" },
-			"retry.fallbackChains": {
-				routed: ["openrouter/z-ai/glm-4.7@openai", "openrouter/z-ai/glm-4.7@cerebras"],
-			},
+			modelRoles: { routed: GLM_CEREBRAS },
+			"retry.fallbackChains": { routed: ["openrouter/z-ai/glm-4.7@openai", GLM_CEREBRAS] },
 		});
-
-		const chain = resolveRoleChain("routed", settings, mockOpenRouterModels);
-		expect(chain.map(candidate => formatModelStringWithRouting(candidate.model))).toEqual([
-			"openrouter/z-ai/glm-4.7@cerebras",
-			"openrouter/z-ai/glm-4.7@openai",
+		expect(chainOf("routed", settings, openRouterModels)).toEqual([
+			[GLM_CEREBRAS, true],
+			["openrouter/z-ai/glm-4.7@openai", true],
 		]);
-		expect(chain.every(candidate => candidate.explicit)).toBe(true);
 	});
 
 	test("ignores configured kind roles during default chat-model resolution", () => {
-		const chat = roleChainModel("anthropic", "chat-model");
-		const image = roleChainModel("openai", "gpt-image-2");
-		const settings = Settings.isolated({ modelRoles: { image: "openai/gpt-image-2" } });
-
-		expect(resolveModelFromSettings({ settings, availableModels: [chat, image] })).toBe(chat);
+		const chat = rc("anthropic", "chat-model");
+		const settings = roles({ image: "openai/gpt-image-2" });
+		expect(resolveModelFromSettings({ settings, availableModels: [chat, rc("openai", "gpt-image-2")] })).toBe(chat);
 	});
 
 	test("judge defaults follow the @tiny/@smol/@default roles instead of matching Vertex `@default` ids", () => {
-		const vertex = roleChainModel("google-vertex", "claude-opus-4-8@default");
-		const small = roleChainModel("local", "qwen-small");
-		const big = roleChainModel("local", "big");
-		const settings = Settings.isolated({ modelRoles: { tiny: "local/qwen-small", default: "local/big" } });
-
-		const chain = resolveRoleChain("judge", settings, [vertex, small, big]);
-
-		expect(chain.map(candidate => formatModelStringWithRouting(candidate.model))).toEqual([
+		const models = [rc("google-vertex", "claude-opus-4-8@default"), rc("local", "qwen-small"), rc("local", "big")];
+		const settings = roles({ tiny: "local/qwen-small", default: "local/big" });
+		expect(resolveRoleChain("judge", settings, models).map(candidate => route(candidate.model))).toEqual([
 			"local/qwen-small",
 			"local/big",
 		]);
 	});
 
 	test("memory inherits configured tiny without kind roles inheriting configured default", () => {
-		const tiny = roleChainModel("local", "tiny-model");
-		const defaultModel = roleChainModel("local", "default-model");
-		const image = roleChainModel("openai", "gpt-image-2");
-		const settings = Settings.isolated({
-			modelRoles: {
-				default: "local/default-model",
-				tiny: "local/tiny-model",
-			},
-		});
-
-		expect(resolveRoleChain("memory", settings, [defaultModel, tiny])[0]?.model.id).toBe("tiny-model");
-		expect(resolveRoleChain("image", settings, [defaultModel, image])[0]?.model.id).toBe("gpt-image-2");
+		const tiny = rc("local", "tiny-model");
+		const defaultModel = rc("local", "default-model");
+		const settings = roles({ default: "local/default-model", tiny: "local/tiny-model" });
+		expect(resolveRoleChain("memory", settings, [defaultModel, tiny])[0]?.model).toBe(tiny);
+		const image = rc("openai", "gpt-image-2");
+		expect(resolveRoleChain("image", settings, [defaultModel, image])[0]?.model).toBe(image);
 	});
 });
 
 describe("resolveModelRoleValue", () => {
-	test("resolves @role:<thinking> by expanding role alias before parsing thinking", () => {
-		const settings = Settings.isolated({ modelRoles: { smol: "openrouter/qwen/qwen3-coder:exacto" } });
-
-		const result = resolveModelRoleValue("@smol:high", allModels, { settings });
-
-		expect(result.model?.provider).toBe("openrouter");
-		expect(result.model?.id).toBe("qwen/qwen3-coder:exacto");
-		expect(result.thinkingLevel).toBe(Effort.High);
-		expect(result.explicitThinkingLevel).toBe(true);
-	});
-
-	test("resolves @role:max by expanding role alias before parsing thinking", () => {
-		const settings = Settings.isolated({ modelRoles: { smol: "openai-codex/gpt-5.3-codex" } });
-
-		const result = resolveModelRoleValue("@smol:max", allModels, { settings });
-
-		expect(result.model?.provider).toBe("openai-codex");
-		expect(result.model?.id).toBe("gpt-5.3-codex");
-		// Role-value resolution clamps: gpt-5.3-codex's ladder tops out at xhigh.
-		expect(result.thinkingLevel).toBe(Effort.XHigh);
-		expect(result.explicitThinkingLevel).toBe(true);
-	});
-
-	test("resolves @default through configured default role alias", () => {
-		const settings = Settings.isolated({ modelRoles: { default: "openrouter/qwen/qwen3-coder:exacto" } });
-
-		const result = resolveModelRoleValue("@default", allModels, { settings });
-
-		expect(result.model?.provider).toBe("openrouter");
-		expect(result.model?.id).toBe("qwen/qwen3-coder:exacto");
-		expect(result.thinkingLevel).toBeUndefined();
-		expect(result.explicitThinkingLevel).toBe(false);
-		expect(result.warning).toBeUndefined();
-	});
-
-	test("resolves a custom role that references another custom role (#10853)", () => {
-		// modelRoles.fast_worker = "@task" must expand through the referenced
-		// role to its concrete model at the pure resolution layer, without
-		// relying on the retry model-fallback path (which retry.modelFallback:
-		// false disables).
-		const settings = Settings.isolated({
-			modelRoles: {
-				task: "openrouter/qwen/qwen3-coder:exacto",
-				fast_worker: "@task",
-			},
+	test.each<[string, Roles, Model<Api>[], string, Level]>([
+		// Role aliases expand before the thinking suffix parses; role resolution clamps to the model ladder.
+		["@smol:high", { smol: QWEN }, allModels, QWEN, Effort.High],
+		["@smol:max", { smol: "openai-codex/gpt-5.3-codex" }, allModels, "openai-codex/gpt-5.3-codex", Effort.XHigh],
+		["@default", { default: QWEN }, allModels, QWEN, undefined],
+		// #10853: a custom role referencing another custom role expands without the retry fallback path.
+		["@fast_worker", { task: QWEN, fast_worker: "@task" }, allModels, QWEN, undefined],
+		["@advisor", { default: QWEN, smol: "@default", slow: "@smol" }, allModels, QWEN, undefined],
+		// The outer advisor level overrides the inherited slow effort and keeps a literal suffix id.
+		[
+			"@advisor:high",
+			{ slow: "nanogpt/coding-router:max" },
+			[maxSuffixModels[0]],
+			"nanogpt/coding-router",
+			Effort.High,
+		],
+		[
+			"@advisor:high",
+			{ slow: "nanogpt/coding-router:max" },
+			maxSuffixModels,
+			"nanogpt/coding-router:max",
+			Effort.High,
+		],
+		// Direct comma chains split before parsing thinking; later entries apply when earlier ones miss.
+		[`${SONNET}:off,openai/gpt-4o:off`, {}, allModels, SONNET, "off"],
+		["anthropic/missing:off,openai/gpt-4o:off", {}, allModels, "openai/gpt-4o", "off"],
+		// Exact codex ids never substring-match codex-spark.
+		["openai-codex/gpt-5.3-codex:xhigh", {}, allModels, "openai-codex/gpt-5.3-codex", Effort.XHigh],
+		["gpt-5.3-codex:xhigh", {}, allModels, "openai-codex/gpt-5.3-codex", Effort.XHigh],
+		[`${SONNET}:xhigh`, {}, allModels, SONNET, Effort.High],
+		["anthropic/claude-opus-4-7:max", {}, [opus47], "anthropic/claude-opus-4-7", Effort.Max],
+		[`${SONNET}:auto`, {}, allModels, SONNET, "auto"],
+	])("%s with roles %j", (value, modelRoles, models, expected, thinkingLevel) => {
+		const result = resolveModelRoleValue(value, models, { settings: roles(modelRoles) });
+		expect(route(result.model)).toBe(expected);
+		expect(result).toMatchObject({
+			thinkingLevel,
+			explicitThinkingLevel: thinkingLevel !== undefined,
+			warning: undefined,
 		});
-
-		const result = resolveModelRoleValue("@fast_worker", allModels, { settings });
-
-		expect(result.model?.provider).toBe("openrouter");
-		expect(result.model?.id).toBe("qwen/qwen3-coder:exacto");
 	});
 
-	test("splits direct comma fallback chains before parsing thinking selectors", () => {
-		const result = resolveModelRoleValue("anthropic/claude-sonnet-4-5:off,openai/gpt-4o:off", allModels);
-
-		expect(result.model?.provider).toBe("anthropic");
-		expect(result.model?.id).toBe("claude-sonnet-4-5");
-		expect(result.thinkingLevel).toBe("off");
-		expect(result.explicitThinkingLevel).toBe(true);
-		expect(result.warning).toBeUndefined();
-	});
-
-	test("tries later direct comma fallback entries when earlier entries miss", () => {
-		const result = resolveModelRoleValue("anthropic/missing:off,openai/gpt-4o:off", allModels);
-
-		expect(result.model?.provider).toBe("openai");
-		expect(result.model?.id).toBe("gpt-4o");
-		expect(result.thinkingLevel).toBe("off");
-		expect(result.explicitThinkingLevel).toBe(true);
-		expect(result.warning).toBeUndefined();
-	});
-
-	test("does not resolve exact codex role values to codex-spark via substring matching", () => {
-		const providerQualified = resolveModelRoleValue("openai-codex/gpt-5.3-codex:xhigh", allModels);
-		expect(providerQualified.model?.provider).toBe("openai-codex");
-		expect(providerQualified.model?.id).toBe("gpt-5.3-codex");
-		expect(providerQualified.thinkingLevel).toBe(Effort.XHigh);
-		expect(providerQualified.explicitThinkingLevel).toBe(true);
-
-		const idOnly = resolveModelRoleValue("gpt-5.3-codex:xhigh", allModels);
-		expect(idOnly.model?.provider).toBe("openai-codex");
-		expect(idOnly.model?.id).toBe("gpt-5.3-codex");
-		expect(idOnly.thinkingLevel).toBe(Effort.XHigh);
-		expect(idOnly.explicitThinkingLevel).toBe(true);
-	});
-
-	test("clamps explicit thinking selectors from model metadata", () => {
-		const result = resolveModelRoleValue("anthropic/claude-sonnet-4-5:xhigh", allModels);
-
-		expect(result.model?.provider).toBe("anthropic");
-		expect(result.model?.id).toBe("claude-sonnet-4-5");
-		expect(result.thinkingLevel).toBe(Effort.High);
-		expect(result.explicitThinkingLevel).toBe(true);
-	});
-
-	test("passes max through unclamped when the model ladder includes it", () => {
-		const result = resolveModelRoleValue("anthropic/claude-opus-4-7:max", mockMaxCapableModels);
-
-		expect(result.model?.provider).toBe("anthropic");
-		expect(result.model?.id).toBe("claude-opus-4-7");
-		expect(result.thinkingLevel).toBe(Effort.Max);
-		expect(result.explicitThinkingLevel).toBe(true);
-	});
-
-	test("preserves an explicit :auto suffix as an explicit thinking selector", () => {
-		const result = resolveModelRoleValue("anthropic/claude-sonnet-4-5:auto", allModels);
-
-		expect(result.model?.provider).toBe("anthropic");
-		expect(result.model?.id).toBe("claude-sonnet-4-5");
-		expect(result.thinkingLevel).toBe("auto");
-		expect(result.explicitThinkingLevel).toBe(true);
-		expect(result.warning).toBeUndefined();
-	});
-});
-describe("resolveAgentPrewalkPattern", () => {
-	test("agent definition alone decides: true → default target, pattern → custom, false/absent → off", () => {
-		expect(resolveAgentPrewalkPattern({ agentPrewalk: true })).toBe("@smol");
-		expect(resolveAgentPrewalkPattern({ agentPrewalk: "@very-smol" })).toBe("@very-smol");
-		expect(resolveAgentPrewalkPattern({ agentPrewalk: false })).toBeUndefined();
-		expect(resolveAgentPrewalkPattern({})).toBeUndefined();
-	});
-
-	test("settings override wins over the agent definition", () => {
-		expect(resolveAgentPrewalkPattern({ settingsOverride: "off", agentPrewalk: true })).toBeUndefined();
-		expect(resolveAgentPrewalkPattern({ settingsOverride: "off", agentPrewalk: "@very-smol" })).toBeUndefined();
-		expect(resolveAgentPrewalkPattern({ settingsOverride: "on", agentPrewalk: false })).toBe("@smol");
-		expect(resolveAgentPrewalkPattern({ settingsOverride: "openai/gpt-4o", agentPrewalk: false })).toBe(
-			"openai/gpt-4o",
+	test("provider-qualified roles pick the exact pair and never silently fall back to bedrock", () => {
+		const bedrockSonnet = opus("amazon-bedrock", "claude-3-7-sonnet");
+		const anthropicSonnet = opus("anthropic", "claude-3-7-sonnet");
+		const settings = roles({ default: "anthropic/claude-3-7-sonnet" });
+		expect(resolveModelFromSettings({ settings, availableModels: [bedrockSonnet, anthropicSonnet] })).toBe(
+			anthropicSonnet,
 		);
-	});
 
-	test("override 'on' keeps the agent's custom target when one is defined", () => {
-		expect(resolveAgentPrewalkPattern({ settingsOverride: "on", agentPrewalk: "@very-smol" })).toBe("@very-smol");
-		expect(resolveAgentPrewalkPattern({ settingsOverride: "on" })).toBe("@smol");
-	});
-
-	test("blank override falls through to the agent definition", () => {
-		expect(resolveAgentPrewalkPattern({ settingsOverride: "  ", agentPrewalk: true })).toBe("@smol");
-		expect(resolveAgentPrewalkPattern({ settingsOverride: "", agentPrewalk: false })).toBeUndefined();
-	});
-});
-describe("resolveAgentAdvisorSelection", () => {
-	test("agent definition alone decides: true → advisor role, pattern → custom model, false/absent → off", () => {
-		expect(resolveAgentAdvisorSelection({ agentAdvisor: true })).toEqual({});
-		expect(resolveAgentAdvisorSelection({ agentAdvisor: "moonshot/k3" })).toEqual({ model: "moonshot/k3" });
-		expect(resolveAgentAdvisorSelection({ agentAdvisor: false })).toBeUndefined();
-		expect(resolveAgentAdvisorSelection({})).toBeUndefined();
-	});
-
-	test("settings override wins over the agent definition", () => {
-		expect(resolveAgentAdvisorSelection({ settingsOverride: "off", agentAdvisor: true })).toBeUndefined();
-		expect(resolveAgentAdvisorSelection({ settingsOverride: "off", agentAdvisor: "moonshot/k3" })).toBeUndefined();
-		expect(resolveAgentAdvisorSelection({ settingsOverride: "on", agentAdvisor: false })).toEqual({});
-		expect(resolveAgentAdvisorSelection({ settingsOverride: "openai/gpt-4o", agentAdvisor: false })).toEqual({
-			model: "openai/gpt-4o",
+		const availableModels = [bedrockSonnet, opus("anthropic", "claude-sonnet-4-5")];
+		expect(
+			resolveModelRoleValue(settings.getModelRole("default"), availableModels, { settings }).model,
+		).toBeUndefined();
+		expect(resolveModelFromSettings({ settings, availableModels })).toBeUndefined();
+		expect(cli("anthropic/claude-3-7-sonnet", { modelRegistry: registryOf(availableModels) })).toMatchObject({
+			model: undefined,
+			error: 'Model "anthropic/claude-3-7-sonnet" not found. Run "omp models" to see available models.',
 		});
 	});
-
-	test("override 'on' keeps the agent's custom advisor model when one is defined", () => {
-		expect(resolveAgentAdvisorSelection({ settingsOverride: "on", agentAdvisor: "moonshot/k3" })).toEqual({
-			model: "moonshot/k3",
-		});
-		expect(resolveAgentAdvisorSelection({ settingsOverride: "on" })).toEqual({});
-	});
-
-	test("blank override falls through to the agent definition", () => {
-		expect(resolveAgentAdvisorSelection({ settingsOverride: "  ", agentAdvisor: true })).toEqual({});
-		expect(resolveAgentAdvisorSelection({ settingsOverride: "", agentAdvisor: false })).toBeUndefined();
-	});
 });
-describe("resolveAgentAdvisorRolePattern", () => {
+
+describe("agent prewalk and advisor selection", () => {
+	// Settings override wins; "on" keeps the agent's custom target; a blank override falls through.
+	test.each<[string | undefined, boolean | string | undefined, string | undefined]>([
+		[undefined, true, "@smol"],
+		[undefined, "@very-smol", "@very-smol"],
+		[undefined, false, undefined],
+		[undefined, undefined, undefined],
+		["off", true, undefined],
+		["off", "@very-smol", undefined],
+		["on", false, "@smol"],
+		["openai/gpt-4o", false, "openai/gpt-4o"],
+		["on", "@very-smol", "@very-smol"],
+		["on", undefined, "@smol"],
+		["  ", true, "@smol"],
+		["", false, undefined],
+	])("prewalk: override %p, agent %p → %p", (settingsOverride, agentPrewalk, expected) => {
+		expect(resolveAgentPrewalkPattern({ settingsOverride, agentPrewalk })).toBe(expected);
+	});
+
+	test.each<[string | undefined, boolean | string | undefined, { model?: string } | undefined]>([
+		[undefined, true, {}],
+		[undefined, "moonshot/k3", { model: "moonshot/k3" }],
+		[undefined, false, undefined],
+		[undefined, undefined, undefined],
+		["off", true, undefined],
+		["off", "moonshot/k3", undefined],
+		["on", false, {}],
+		["openai/gpt-4o", false, { model: "openai/gpt-4o" }],
+		["on", "moonshot/k3", { model: "moonshot/k3" }],
+		["on", undefined, {}],
+		["  ", true, {}],
+		["", false, undefined],
+	])("advisor: override %p, agent %p → %j", (settingsOverride, agentAdvisor, expected) => {
+		expect(resolveAgentAdvisorSelection({ settingsOverride, agentAdvisor })).toEqual(expected);
+	});
+
 	test("a self-referential @advisor resolves to the owner's advisor role inside the spawned session", () => {
-		const owner = Settings.isolated({ modelRoles: { advisor: "anthropic/claude-haiku-4-5" } });
-		const child = Settings.isolated({
-			modelRoles: {
-				...owner.getModelRoles(),
-				advisor: resolveAgentAdvisorRolePattern("@advisor:high", owner),
-			},
+		const owner = roles({ advisor: "anthropic/claude-haiku-4-5" });
+		const child = roles({
+			...owner.getModelRoles(),
+			advisor: resolveAgentAdvisorRolePattern("@advisor:high", owner),
 		});
-
 		expect(resolveConfiguredModelPatterns("@advisor", child)).toEqual(["anthropic/claude-haiku-4-5:high"]);
 	});
 });
+
 describe("resolveAgentModelPatterns", () => {
 	test("pairs the first non-empty source's role with its patterns, skipping aliases with no patterns", () => {
-		const settings = Settings.isolated({
-			modelRoles: {
-				empty: "",
-				override: "openai/gpt-4o",
-				definition: "anthropic/claude-sonnet-4-5",
-			},
-		});
+		const settings = roles({ empty: "", override: "openai/gpt-4o", definition: SONNET });
+		const select = (requestModel: string, settingsOverride: string) =>
+			resolveAgentModelSelection({ requestModel, settingsOverride, agentModel: ["@definition"], settings });
 
-		expect(
-			resolveAgentModelSelection({
-				requestModel: "",
-				settingsOverride: "@override",
-				agentModel: ["@definition"],
-				settings,
-			}),
-		).toEqual({ patterns: ["openai/gpt-4o"], role: "override" });
-
-		expect(
-			resolveAgentModelSelection({
-				requestModel: "@empty",
-				settingsOverride: ",,",
-				agentModel: ["@definition"],
-				settings,
-			}),
-		).toEqual({ patterns: ["anthropic/claude-sonnet-4-5"], role: "definition" });
-
-		// An explicit selector carries no role identity, so the child must not
-		// capture the routing of a role that happens to name the same model.
-		expect(
-			resolveAgentModelSelection({
-				requestModel: "openai/gpt-4o",
-				settingsOverride: "@override",
-				agentModel: ["@definition"],
-				settings,
-			}),
-		).toEqual({ patterns: ["openai/gpt-4o"], role: undefined });
+		expect(select("", "@override")).toEqual({ patterns: ["openai/gpt-4o"], role: "override" });
+		expect(select("@empty", ",,")).toEqual({ patterns: [SONNET], role: "definition" });
+		// An explicit selector carries no role identity, even when a role names the same model.
+		expect(select("openai/gpt-4o", "@override")).toEqual({ patterns: ["openai/gpt-4o"], role: undefined });
 	});
 
-	test("falls back to the active session model when @task is unset", () => {
-		const settings = Settings.isolated({
-			modelRoles: { default: "anthropic/claude-sonnet-4-5" },
-		});
-
-		const result = resolveAgentModelPatterns({
-			agentModel: "@task",
-			settings,
-			activeModelPattern: "openai/gpt-4o",
-		});
-
-		expect(result).toEqual(["openai/gpt-4o"]);
+	test.each<[string, string | undefined, Roles, string[]]>([
+		// @task unset falls back to the active session model; a configured task role wins over it.
+		["@task", "openai/gpt-4o", { default: SONNET }, ["openai/gpt-4o"]],
+		["@task", "openai/gpt-4o", { default: "openai/gpt-4o", task: `${SONNET}:high` }, [`${SONNET}:high`]],
+		["@task", undefined, { task: [SONNET, "zai/glm-5.2:high"] }, [SONNET, "zai/glm-5.2:high"]],
+		// Unconfigured roles inherit default / smol / slow before priority defaults.
+		["@smol", undefined, { default: "local/llama" }, ["local/llama"]],
+		["@slow", undefined, { default: "local/llama" }, ["local/llama"]],
+		["@tiny", undefined, { default: "local/default", smol: "baseten/custom-smol:max" }, ["baseten/custom-smol:max"]],
+		[
+			"@advisor",
+			undefined,
+			{ default: "local/default", slow: "baseten/custom-slow:max" },
+			["baseten/custom-slow:max"],
+		],
+		["@smol", undefined, { default: "@slow", slow: SONNET }, [SONNET]],
+	])("%s (active model %s) with roles %j → %j", (agentModel, activeModelPattern, modelRoles, expected) => {
+		const settings = roles(modelRoles);
+		expect(resolveAgentModelPatterns({ agentModel, settings, activeModelPattern })).toEqual(expected);
 	});
 
-	test("uses the configured task role before falling back to the session model", () => {
-		const settings = Settings.isolated({
-			modelRoles: {
-				default: "openai/gpt-4o",
-				task: "anthropic/claude-sonnet-4-5:high",
-			},
-		});
-
-		const result = resolveAgentModelPatterns({
-			agentModel: "@task",
-			settings,
-			activeModelPattern: "openai/gpt-4o",
-		});
-
-		expect(result).toEqual(["anthropic/claude-sonnet-4-5:high"]);
-	});
-
-	test("accepts YAML list values for configured task role patterns", () => {
-		const settings = Settings.isolated({
-			modelRoles: {
-				task: ["anthropic/claude-sonnet-4-6", "zai/glm-5.2:high"],
-			},
-		});
-
-		const result = resolveAgentModelPatterns({
-			agentModel: "@task",
-			settings,
-		});
-
-		expect(result).toEqual(["anthropic/claude-sonnet-4-6", "zai/glm-5.2:high"]);
-	});
-
-	test("uses default for unconfigured smol and slow agent roles before priority defaults", () => {
-		const settings = Settings.isolated({
-			modelRoles: { default: "local/llama" },
-		});
-
-		expect(resolveAgentModelPatterns({ agentModel: "@smol", settings })).toEqual(["local/llama"]);
-		expect(resolveAgentModelPatterns({ agentModel: "@slow", settings })).toEqual(["local/llama"]);
-	});
-
-	test("uses configured smol for unconfigured tiny before priority defaults", () => {
-		const settings = Settings.isolated({
-			modelRoles: {
-				default: "local/default",
-				smol: "baseten/custom-smol:max",
-			},
-		});
-
-		expect(resolveAgentModelPatterns({ agentModel: "@tiny", settings })).toEqual(["baseten/custom-smol:max"]);
-	});
-
-	test("uses configured slow for unconfigured advisor before priority defaults", () => {
-		const settings = Settings.isolated({
-			modelRoles: {
-				default: "local/default",
-				slow: "baseten/custom-slow:max",
-			},
-		});
-
-		expect(resolveAgentModelPatterns({ agentModel: "@advisor", settings })).toEqual(["baseten/custom-slow:max"]);
-	});
-
-	test("expands nested role aliases from the configured slow fallback", () => {
-		const settings = Settings.isolated({
-			modelRoles: {
-				default: "openrouter/qwen/qwen3-coder:exacto",
-				smol: "@default",
-				slow: "@smol",
-			},
-		});
-
-		const result = resolveModelRoleValue("@advisor", allModels, { settings });
-
-		expect(result.model?.provider).toBe("openrouter");
-		expect(result.model?.id).toBe("qwen/qwen3-coder:exacto");
-	});
-
-	test("outer advisor thinking level overrides the inherited slow effort", () => {
-		const settings = Settings.isolated({
-			modelRoles: { slow: "nanogpt/coding-router:max" },
-		});
-
-		const result = resolveModelRoleValue("@advisor:high", [mockMaxSuffixModels[0]], { settings });
-
-		expect(result.model?.id).toBe("coding-router");
-		expect(result.thinkingLevel).toBe(Effort.High);
-		expect(result.explicitThinkingLevel).toBe(true);
-	});
-
-	test("outer advisor thinking level preserves an inherited literal suffix model id", () => {
-		const settings = Settings.isolated({
-			modelRoles: { slow: "nanogpt/coding-router:max" },
-		});
-
-		const result = resolveModelRoleValue("@advisor:high", mockMaxSuffixModels, { settings });
-
-		expect(result.model?.id).toBe("coding-router:max");
-		expect(result.thinkingLevel).toBe(Effort.High);
-		expect(result.explicitThinkingLevel).toBe(true);
-	});
-
-	test("keeps advisor on the built-in slow chain when slow is unconfigured", () => {
-		const baseline = resolveAgentModelPatterns({ agentModel: "@advisor", settings: Settings.isolated() });
-		const settings = Settings.isolated({ modelRoles: { default: "local/default" } });
-
-		const advisor = resolveAgentModelPatterns({ agentModel: "@advisor", settings });
-
-		expect(advisor).not.toContain("local/default");
-		expect(advisor).toEqual(baseline);
-	});
-
-	test("breaks the tiny/smol fallback cycle via a default alias", () => {
-		const settings = Settings.isolated({ modelRoles: { default: "@tiny" } });
-		const baseline = resolveAgentModelPatterns({ agentModel: "@smol", settings: Settings.isolated() });
-
-		const tiny = resolveAgentModelPatterns({ agentModel: "@tiny", settings });
-		const smol = resolveAgentModelPatterns({ agentModel: "@smol", settings });
-
-		expect(baseline.length).toBeGreaterThan(0);
-		expect(tiny).not.toContain("@tiny");
-		expect(smol).not.toContain("@tiny");
-		expect(tiny).toEqual(baseline);
-		expect(smol).toEqual(tiny);
-	});
-
-	test("preserves thinking suffix when breaking the smol fallback cycle", () => {
-		const settings = Settings.isolated({ modelRoles: { smol: "@tiny:high" } });
-		const baseline = resolveAgentModelPatterns({ agentModel: "@smol", settings: Settings.isolated() });
-
-		const tiny = resolveAgentModelPatterns({ agentModel: "@tiny", settings });
-
-		expect(tiny).toEqual(baseline.map(pattern => `${pattern}:high`));
-	});
-
-	test("expands cross-role default aliases when inheriting for an unset role", () => {
-		const settings = Settings.isolated({
-			modelRoles: { default: "@slow", slow: "anthropic/claude-sonnet-4-5" },
-		});
-
-		expect(resolveAgentModelPatterns({ agentModel: "@smol", settings })).toEqual(["anthropic/claude-sonnet-4-5"]);
+	test("unconfigured roles keep their built-in chains through default fallbacks and alias cycles", () => {
+		const builtin = (agentModel: string) => resolveAgentModelPatterns({ agentModel, settings: Settings.isolated() });
+		const patterns = (agentModel: string, modelRoles: Roles) =>
+			resolveAgentModelPatterns({ agentModel, settings: roles(modelRoles) });
+		// Advisor stays on the built-in slow chain instead of inheriting default.
+		expect(patterns("@advisor", { default: "local/default" })).toEqual(builtin("@advisor"));
+		// default: @tiny would cycle tiny → smol → default → tiny; the cycle breaks onto the built-in chain.
+		const smolChain = builtin("@smol");
+		expect(smolChain.length).toBeGreaterThan(0);
+		expect(patterns("@tiny", { default: "@tiny" })).toEqual(smolChain);
+		expect(patterns("@smol", { default: "@tiny" })).toEqual(smolChain);
+		expect(patterns("@tiny", { smol: "@tiny:high" })).toEqual(smolChain.map(pattern => `${pattern}:high`));
 	});
 
 	test("slow priority falls forward to Opus 4.8 before older Opus aliases", () => {
 		const settings = Settings.isolated();
 		const patterns = resolveAgentModelPatterns({ agentModel: "@slow", settings });
-
-		const dottedRegistry = {
-			getAvailable: () => [
-				createOpusModel("github-copilot", "claude-opus-4.7", "Claude Opus 4.7"),
-				createOpusModel("github-copilot", "claude-opus-4.8", "Claude Opus 4.8"),
-			],
-		} as Parameters<typeof resolveModelOverride>[1];
-		const dotted = resolveModelOverride(patterns, dottedRegistry, settings);
-		expect(dotted.model?.provider).toBe("github-copilot");
-		expect(dotted.model?.id).toBe("claude-opus-4.8");
-
-		const dashedRegistry = {
-			getAvailable: () => [
-				createOpusModel("anthropic", "claude-opus-4-7", "Claude Opus 4.7"),
-				createOpusModel("anthropic", "claude-opus-4-8", "Claude Opus 4.8"),
-			],
-		} as Parameters<typeof resolveModelOverride>[1];
-		const dashed = resolveModelOverride(patterns, dashedRegistry, settings);
-		expect(dashed.model?.provider).toBe("anthropic");
-		expect(dashed.model?.id).toBe("claude-opus-4-8");
+		for (const [provider, older, newer] of [
+			["github-copilot", "claude-opus-4.7", "claude-opus-4.8"],
+			["anthropic", "claude-opus-4-7", "claude-opus-4-8"],
+		]) {
+			const resolved = resolveModelOverride(
+				patterns,
+				lookup([opus(provider, older), opus(provider, newer)]),
+				settings,
+			);
+			expect(route(resolved.model)).toBe(`${provider}/${newer}`);
+		}
 	});
 });
 
 describe("resolveModelFromString", () => {
-	test("falls back to pattern parsing for provider/model:thinking when strict provider+id miss", () => {
-		const resolved = resolveModelFromString("openrouter/qwen/qwen3-coder:exacto:high", allModels);
-		expect(resolved?.provider).toBe("openrouter");
-		expect(resolved?.id).toBe("qwen/qwen3-coder:exacto");
-	});
-
-	test("treats colon-containing model IDs without thinking suffix as exact IDs", () => {
-		const resolved = resolveModelFromString("openrouter/qwen/qwen3-coder:exacto", allModels);
-		expect(resolved?.provider).toBe("openrouter");
-		expect(resolved?.id).toBe("qwen/qwen3-coder:exacto");
+	test.each<[string, Model<Api>[], string]>([
+		[`${QWEN}:high`, allModels, QWEN],
+		[QWEN, allModels, QWEN],
+		// max is a selector alias only after the literal lookup misses.
+		["nanogpt/coding-router:max", [maxSuffixModels[0]], "nanogpt/coding-router"],
+		["nanogpt/coding-router:max", maxSuffixModels, "nanogpt/coding-router:max"],
+		["example/runtime:auto", autoSuffixModels, "example/runtime:auto"],
+	])("%s", (selector, models, expected) => {
+		expect(route(resolveModelFromString(selector, models))).toBe(expected);
 	});
 });
 
 describe("resolveModelOverride", () => {
-	test("exactOnly keeps an @upstream pin on the resolved model", () => {
-		const registry = { getAvailable: () => allModels } as Parameters<typeof resolveModelOverride>[1];
+	const registry = lookup(allModels);
+	const exact = (pattern: string) => resolveModelOverride([pattern], registry, undefined, { exactOnly: true });
 
-		const pinned = resolveModelOverride(["openrouter/z-ai/glm-4.7@cerebras:high"], registry, undefined, {
-			exactOnly: true,
-		});
-		const unpinned = resolveModelOverride(["openrouter/z-ai/glm-4.7"], registry, undefined, { exactOnly: true });
-
-		expect(pinned.model && formatModelStringWithRouting(pinned.model)).toBe("openrouter/z-ai/glm-4.7@cerebras");
-		expect(pinned.thinkingLevel).toBe(Effort.High);
-		expect(unpinned.model && formatModelStringWithRouting(unpinned.model)).toBe("openrouter/z-ai/glm-4.7");
-	});
-
-	test("exactOnly accepts an OpenRouter route variant of a catalog model", () => {
-		const registry = { getAvailable: () => allModels } as Parameters<typeof resolveModelOverride>[1];
-
-		const nitro = resolveModelOverride(["openrouter/z-ai/glm-4.7:nitro:high"], registry, undefined, {
-			exactOnly: true,
-		});
-
-		expect(nitro.model && formatModelString(nitro.model)).toBe("openrouter/z-ai/glm-4.7:nitro");
+	test("exactOnly keeps an @upstream pin and accepts OpenRouter route variants of catalog models", () => {
+		expect(exact("openrouter/z-ai/glm-4.7@cerebras:high")).toMatchObject({ thinkingLevel: Effort.High });
+		expect(route(exact("openrouter/z-ai/glm-4.7@cerebras:high").model)).toBe(GLM_CEREBRAS);
+		expect(route(exact("openrouter/z-ai/glm-4.7").model)).toBe("openrouter/z-ai/glm-4.7");
+		const nitro = exact("openrouter/z-ai/glm-4.7:nitro:high");
+		expect(route(nitro.model)).toBe("openrouter/z-ai/glm-4.7:nitro");
 		expect(nitro.thinkingLevel).toBe(Effort.High);
-		expect(nitro.model && resolveExactModelIdentity(formatModelString(nitro.model), registry)?.id).toBe(
-			"z-ai/glm-4.7:nitro",
+		expect(resolveExactModelIdentity("openrouter/z-ai/glm-4.7:nitro", registry)?.id).toBe("z-ai/glm-4.7:nitro");
+		expect(exact("openrouter/z-ai/no-such-model:nitro").model).toBeUndefined();
+	});
+
+	test.each<[string, string, Level]>([
+		["sonnet:off", SONNET, "off"],
+		[`${QWEN}:high`, QWEN, Effort.High],
+	])("%s keeps explicit thinking metadata", (pattern, expected, thinkingLevel) => {
+		const result = resolveModelOverride([pattern], registry);
+		expect(route(result.model)).toBe(expected);
+		expect(result).toMatchObject({ thinkingLevel, explicitThinkingLevel: true });
+	});
+});
+
+describe("resolveModelOverrideWithAuthFallback", () => {
+	// A subagent model without working credentials falls back to the parent session's active model.
+	const parent = mk("deepseek", "deepseek-v4-pro", { api: "openai-completions" });
+	const task = mk("opencode-zen", "qwen3.6-plus-free", { api: "openai-completions" });
+	const shared = mk("deepseek", "shared-id", { api: "openai-completions" });
+	const PARENT = "deepseek/deepseek-v4-pro";
+	const TASK = "opencode-zen/qwen3.6-plus-free";
+	const KEY = "sk-test";
+	const registry = (
+		keys: Record<string, string>,
+		models = [parent, task],
+	): Pick<ModelRegistry, "getAvailable" | "getApiKey"> => ({
+		getAvailable: () => models,
+		getApiKey: async (model: Model<Api>) => keys[model.provider],
+	});
+
+	test.each<[string, string | undefined, Record<string, string>, string, boolean]>([
+		["falls back to the parent", PARENT, { deepseek: KEY }, PARENT, true],
+		["keeps an authenticated subagent model", PARENT, { deepseek: KEY, "opencode-zen": KEY }, TASK, false],
+		["keeps the primary when the parent lacks auth too", PARENT, {}, TASK, false],
+		["keeps the primary without a parent model", undefined, { deepseek: KEY }, TASK, false],
+		// #1008: keyless providers (Ollama, llama.cpp) return kNoAuth and are never rerouted to the parent.
+		["treats keyless providers as authenticated", PARENT, { deepseek: KEY, "opencode-zen": kNoAuth }, TASK, false],
+	])("%s", async (_, parentModel, keys, expected, authFallbackUsed) => {
+		const result = await resolveModelOverrideWithAuthFallback(["qwen3.6-plus-free"], parentModel, registry(keys));
+		expect(route(result.model)).toBe(expected);
+		expect(result.authFallbackUsed).toBe(authFallbackUsed);
+	});
+
+	test("tries configured authenticated fallbacks before the parent and never falls back to the same model", async () => {
+		const chainRegistry = registry({ deepseek: KEY }, [task, shared, parent]);
+		const chained = await resolveModelOverrideWithAuthFallback(
+			[TASK, "deepseek/shared-id:high"],
+			PARENT,
+			chainRegistry,
 		);
-		expect(
-			resolveModelOverride(["openrouter/z-ai/no-such-model:nitro"], registry, undefined, { exactOnly: true }).model,
-		).toBeUndefined();
+		expect(chained).toMatchObject({ model: shared, thinkingLevel: Effort.High, authFallbackUsed: false });
+		const SHARED = "deepseek/shared-id";
+		const same = await resolveModelOverrideWithAuthFallback([SHARED], SHARED, registry({}, [shared]));
+		expect(same).toMatchObject({ model: shared, authFallbackUsed: false });
 	});
 
-	test("preserves explicit off and explicit-thinking metadata", () => {
-		const registry = {
-			getAvailable: () => allModels,
-		} as Parameters<typeof resolveModelOverride>[1];
-
-		const result = resolveModelOverride(["sonnet:off"], registry);
-
-		expect(result.model?.id).toBe("claude-sonnet-4-5");
-		expect(result.thinkingLevel).toBe("off");
-		expect(result.explicitThinkingLevel).toBe(true);
+	test("forwards sessionId to getApiKey for the primary and the fallback model", async () => {
+		// Session-sticky OAuth credentials only resolve with a session id.
+		const run = async (authed: string, sessionId: string) => {
+			const seen: string[] = [];
+			const result = await resolveModelOverrideWithAuthFallback(
+				["qwen3.6-plus-free"],
+				PARENT,
+				{
+					getAvailable: () => [parent, task],
+					getApiKey: async (model: Model<Api>, sid?: string) => {
+						seen.push(`${model.provider}:${sid}`);
+						return sid && model.provider === authed ? KEY : undefined;
+					},
+				},
+				undefined,
+				sessionId,
+			);
+			return [seen, route(result.model), result.authFallbackUsed];
+		};
+		expect(await run("opencode-zen", "s1")).toEqual([["opencode-zen:s1"], TASK, false]);
+		expect(await run("deepseek", "s2")).toEqual([["opencode-zen:s2", "deepseek:s2"], PARENT, true]);
 	});
 
-	test("resolves colon-containing model IDs with appended thinking suffix", () => {
-		const registry = {
-			getAvailable: () => allModels,
-		} as Parameters<typeof resolveModelOverride>[1];
+	test("preserves the requested model warning when auth falls back", async () => {
+		const result = await resolveModelOverrideWithAuthFallback(
+			["qwen3.6-plus-free:invalid"],
+			PARENT,
+			registry({ deepseek: KEY }),
+		);
+		expect(result.authFallbackUsed).toBe(true);
+		expect(result.warning).toBe(
+			'Invalid thinking level "invalid" in pattern "qwen3.6-plus-free:invalid". Using default instead.',
+		);
+	});
 
-		const result = resolveModelOverride(["openrouter/qwen/qwen3-coder:exacto:high"], registry);
-
-		expect(result.model?.provider).toBe("openrouter");
-		expect(result.model?.id).toBe("qwen/qwen3-coder:exacto");
-		expect(result.thinkingLevel).toBe(Effort.High);
-		expect(result.explicitThinkingLevel).toBe(true);
+	test("skips an authenticated model from a disabled provider", async () => {
+		const result = await resolveModelOverrideWithAuthFallback(
+			[TASK, PARENT],
+			undefined,
+			registry({ "opencode-zen": KEY, deepseek: KEY }),
+			Settings.isolated({ disabledProviders: ["opencode-zen"] }),
+		);
+		expect(result.model).toBe(parent);
 	});
 });
 
 describe("resolveExactModelIdentity", () => {
-	const model = (id: string) =>
-		buildModel({
-			id,
-			name: id,
-			api: "anthropic-messages",
-			provider: "mock",
-			baseUrl: "https://example.invalid",
-			reasoning: false,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 200000,
-			maxTokens: 8192,
-		});
-
 	test("never treats a level-shaped suffix as thinking", () => {
-		const base = model("router");
-		const literal = model("router:low");
-		expect(resolveExactModelIdentity("mock/router", { getAvailable: () => [literal] })).toBeUndefined();
-		expect(resolveExactModelIdentity("mock/router:low", { getAvailable: () => [base] })).toBeUndefined();
-		expect(resolveExactModelIdentity("mock/router:low", { getAvailable: () => [base, literal] })).toBe(literal);
+		const base = mk("mock", "router");
+		const literal = mk("mock", "router:low");
+		expect(resolveExactModelIdentity("mock/router", lookup([literal]))).toBeUndefined();
+		expect(resolveExactModelIdentity("mock/router:low", lookup([base]))).toBeUndefined();
+		expect(resolveExactModelIdentity("mock/router:low", lookup([base, literal]))).toBe(literal);
 	});
 
 	test("restores canonical aggregator routing exactly", () => {
-		const routed = resolveExactModelIdentity("openrouter/z-ai/glm-4.7@cerebras", { getAvailable: () => allModels });
-		expect(routed && formatModelStringWithRouting(routed)).toBe("openrouter/z-ai/glm-4.7@cerebras");
-		expect(
-			resolveExactModelIdentity("openrouter/z-ai/glm-4.7@cerebras:high", { getAvailable: () => allModels }),
-		).toBeUndefined();
+		expect(route(resolveExactModelIdentity(GLM_CEREBRAS, lookup(allModels)))).toBe(GLM_CEREBRAS);
+		expect(resolveExactModelIdentity("openrouter/z-ai/glm-4.7@cerebras:high", lookup(allModels))).toBeUndefined();
 	});
 });
 
 describe("resolveSessionModelSelector", () => {
-	const registryFor = (models: Model<Api>[], authenticated = true) =>
-		({
-			find: (provider: string, id: string) => resolveProviderModelReference(provider, id, models),
-			hasConfiguredAuth: () => authenticated,
-		}) as unknown as Parameters<typeof resolveSessionModelSelector>[0];
+	const restore = (models: Model<Api>[], selector: string, authenticated = true) =>
+		resolveSessionModelSelector(
+			{
+				find: (provider: string, id: string) => resolveProviderModelReference(provider, id, models),
+				hasConfiguredAuth: () => authenticated,
+			} as unknown as ModelRegistry,
+			selector,
+		);
+	const CEREBRAS = { openRouterRouting: { only: ["cerebras"] } };
 
-	test.each([
+	test.each<[string, string, Level]>([
 		["openrouter/z-ai/glm-4.7", "openrouter/z-ai/glm-4.7", undefined],
-		["openrouter/z-ai/glm-4.7@cerebras", "openrouter/z-ai/glm-4.7@cerebras", undefined],
-		["openrouter/z-ai/glm-4.7@cerebras:high", "openrouter/z-ai/glm-4.7@cerebras", Effort.High],
-	] as const)("restores saved selector %s without losing routing or thinking", (selector, expected, thinking) => {
-		const restored = resolveSessionModelSelector(registryFor(allModels), selector);
-		expect(restored?.model && formatModelStringWithRouting(restored.model)).toBe(expected);
+		[GLM_CEREBRAS, GLM_CEREBRAS, undefined],
+		["openrouter/z-ai/glm-4.7@cerebras:high", GLM_CEREBRAS, Effort.High],
+	])("restores saved selector %s without losing routing or thinking", (selector, expected, thinking) => {
+		const restored = restore(allModels, selector);
+		expect(route(restored?.model)).toBe(expected);
 		expect(restored?.thinkingLevel).toBe(thinking);
+	});
+
+	test("restores a tiny-kind model but not a web-search runner as the session chat model", () => {
+		// web/exa is kind `search` on api `web-search`: mapOptionsForApi throws on that api at the next turn.
+		const exa = getBundledModel("web", "exa");
+		if (!exa) throw new Error("web/exa is missing from the bundled catalog");
+		expect(restore([exa], "web/exa")).toBeUndefined();
+		const tiny = { ...glm47, kind: "tiny" as const };
+		expect(restore([tiny], `openrouter/${tiny.id}`)?.model.id).toBe(tiny.id);
 	});
 
 	test("restores the wire model and pin separately for an OpenRouter colon variant", async () => {
@@ -1593,10 +772,9 @@ describe("resolveSessionModelSelector", () => {
 				"openrouter/qwen/qwen3-coder@cerebras:exacto",
 				registry.getProviderModels("openrouter"),
 			);
-			const saved = formatModelStringWithRouting(selected.model!);
-			const restored = resolveSessionModelSelector(registry, `${saved}:high`);
-			expect(restored?.model.id).toBe("qwen/qwen3-coder:exacto");
-			expect(restored?.model.compat).toMatchObject({ openRouterRouting: { only: ["cerebras"] } });
+			const restored = resolveSessionModelSelector(registry, `${route(selected.model)}:high`);
+			expect(restored?.model.id).toBe(QWEN_ID);
+			expect(restored?.model.compat).toMatchObject(CEREBRAS);
 			expect(restored?.thinkingLevel).toBe(Effort.High);
 		} finally {
 			auth.close();
@@ -1604,39 +782,32 @@ describe("resolveSessionModelSelector", () => {
 	});
 
 	test("preserves configured gateway caching and order when restoring the same pin", () => {
-		const caching = { caching: "auto", cacheTtl: "1h", cacheAnchorItems: 2 } as const;
-		const order = ["anthropic"];
-		const model = buildModel({
-			...mockOpenRouterModels[2],
+		const routing = {
+			only: ["anthropic"],
+			order: ["anthropic"],
+			caching: "auto" as const,
+			cacheTtl: "1h" as const,
+			cacheAnchorItems: 2,
+		};
+		const model = mk("vercel-ai-gateway", glm47.id, {
 			api: "openai-completions",
-			provider: "vercel-ai-gateway",
-			baseUrl: "https://ai-gateway.vercel.sh/v1",
-			compat: { vercelGatewayRouting: { only: ["anthropic"], order, ...caching } },
+			compat: { vercelGatewayRouting: routing },
 		});
-		const registry = registryFor([model]);
-		const restored = resolveSessionModelSelector(registry, `vercel-ai-gateway/${model.id}@anthropic`);
-		expect(restored?.model.compat).toMatchObject({
-			vercelGatewayRouting: { only: ["anthropic"], order, ...caching },
-		});
+		const restored = restore([model], `vercel-ai-gateway/${model.id}@anthropic`);
+		expect(restored?.model.compat).toMatchObject({ vercelGatewayRouting: routing });
 	});
 
-	test("does not strip a literal thinking suffix before a saved pin", () => {
-		const model = { ...mockOpenRouterModels[2], id: "test/model:max" };
-		const restored = resolveSessionModelSelector(
-			registryFor([{ ...model, id: "test/model" }, model]),
-			`openrouter/${model.id}@cerebras:high`,
-		);
-		expect(restored?.model.id).toBe(model.id);
-		expect(restored?.model.compat).toMatchObject({ openRouterRouting: { only: ["cerebras"] } });
-		expect(restored?.thinkingLevel).toBe(Effort.High);
-	});
-
-	test("restores a legacy pin before :max when only the literal :max ID exists", () => {
-		const model = { ...mockOpenRouterModels[2], id: "test/model:max" };
-		const restored = resolveSessionModelSelector(registryFor([model]), "openrouter/test/model@cerebras:max");
-		expect(restored?.model.id).toBe(model.id);
-		expect(restored?.model.compat).toMatchObject({ openRouterRouting: { only: ["cerebras"] } });
-		expect(restored?.thinkingLevel).toBeUndefined();
+	test.each<[string, boolean, Level]>([
+		// A literal thinking suffix before a saved pin is never stripped.
+		["openrouter/test/model:max@cerebras:high", true, Effort.High],
+		// A legacy pin before :max restores when only the literal :max ID exists.
+		["openrouter/test/model@cerebras:max", false, undefined],
+	])("keeps the literal :max id for %s", (selector, withBase, thinkingLevel) => {
+		const literal = { ...glm47, id: "test/model:max" };
+		const restored = restore(withBase ? [{ ...glm47, id: "test/model" }, literal] : [literal], selector);
+		expect(restored?.model.id).toBe(literal.id);
+		expect(restored?.model.compat).toMatchObject(CEREBRAS);
+		expect(restored?.thinkingLevel).toBe(thinkingLevel);
 	});
 
 	test.each([
@@ -1644,683 +815,252 @@ describe("resolveSessionModelSelector", () => {
 		["-20260101", ""],
 		[":free", "@cerebras"],
 	])("round-trips a variant of a literal OpenRouter @ ID (%s%s)", (variant, pin) => {
-		const base = mockOpenRouterModels[2];
-		const literal = { ...base, id: `${base.id}@preview` };
-		const models = [base, literal];
+		const literal = { ...glm47, id: `${glm47.id}@preview` };
+		const models = [glm47, literal];
 		const wireId = `${literal.id}${variant}`;
 		const selector = `openrouter/${wireId}${pin}`;
-		const selected = parseModelPattern(selector, models).model!;
-		const saved = formatModelStringWithRouting(selected);
-		const restored = resolveSessionModelSelector(registryFor(models), saved)?.model;
-
-		expect(selected.id).toBe(wireId);
-		expect(saved).toBe(selector);
+		const selected = parseModelPattern(selector, models).model;
+		expect(selected?.id).toBe(wireId);
+		expect(route(selected)).toBe(selector);
+		const restored = restore(models, selector)?.model;
 		expect(restored?.id).toBe(wireId);
-		expect(restored && formatModelStringWithRouting(restored)).toBe(selector);
+		expect(route(restored)).toBe(selector);
 	});
 
 	test("prefers registered literal @ IDs and full spelling aliases over a route", () => {
-		const base = { ...mockOpenRouterModels[0], id: "test/model-5-1:exacto" };
+		const base = { ...openRouterModels[0], id: "test/model-5-1:exacto" };
 		const literal = { ...base, id: `${base.id}@cerebras` };
-		const registry = registryFor([base, literal]);
-
-		expect(resolveSessionModelSelector(registry, `openrouter/${literal.id}`)).toEqual({ model: literal });
-		expect(resolveSessionModelSelector(registry, "openrouter/test/model-5.1:exacto@cerebras")).toEqual({
-			model: literal,
-		});
-		expect(resolveSessionModelSelector(registry, `openrouter/${literal.id}:high`)).toEqual({
-			model: literal,
-			thinkingLevel: Effort.High,
-		});
+		const models = [base, literal];
+		expect(restore(models, `openrouter/${literal.id}`)).toEqual({ model: literal });
+		expect(restore(models, "openrouter/test/model-5.1:exacto@cerebras")).toEqual({ model: literal });
+		expect(restore(models, `openrouter/${literal.id}:high`)).toEqual({ model: literal, thinkingLevel: Effort.High });
 	});
 
-	test("rejects routed restore without configured auth", () => {
-		expect(
-			resolveSessionModelSelector(registryFor(allModels, false), "openrouter/z-ai/glm-4.7@cerebras:high"),
-		).toBeUndefined();
-	});
-
-	test("rejects an upstream suffix on a host without routing support", () => {
-		expect(
-			resolveSessionModelSelector(registryFor(allModels), "anthropic/claude-sonnet-4-5@cerebras:high"),
-		).toBeUndefined();
+	test("rejects routed restores without configured auth or on hosts without routing support", () => {
+		expect(restore(allModels, "openrouter/z-ai/glm-4.7@cerebras:high", false)).toBeUndefined();
+		expect(restore(allModels, `${SONNET}@cerebras:high`)).toBeUndefined();
 	});
 });
+
 describe("resolveCliModel", () => {
-	const allModelsRegistry = { getAll: () => allModels, getAvailable: () => allModels };
-
-	test("resolves --model provider/id without --provider", () => {
-		const registry = { getAll: () => allModels, getAvailable: () => allModels } as unknown as Parameters<
-			typeof resolveCliModel
-		>[0]["modelRegistry"];
-
-		const result = resolveCliModel({
-			cliModel: "openai/gpt-4o",
-			modelRegistry: registry,
-		});
-
+	test.each<[string, string | undefined, string, Level]>([
+		["openai/gpt-4o", undefined, "openai/gpt-4o", undefined],
+		["sonnet:high", undefined, SONNET, Effort.High],
+		// Exact flat ids beat provider inference; route suffixes clone a cataloged base model.
+		["openai/gpt-4o:extended", undefined, "openrouter/openai/gpt-4o:extended", undefined],
+		["openrouter/z-ai/glm-4.7-20251222:nitro", undefined, "openrouter/z-ai/glm-4.7-20251222:nitro", undefined],
+		["z-ai/glm-4.7-20251222:nitro", "openrouter", "openrouter/z-ai/glm-4.7-20251222:nitro", undefined],
+		// Provider-prefixed ids resolve exactly while bare selectors keep fuzzy matching.
+		["openai-codex/gpt-5.3-codex-spark", undefined, "openai-codex/gpt-5.3-codex-spark", undefined],
+		["spark", undefined, "openai-codex/gpt-5.3-codex-spark", undefined],
+	])("--model %s (--provider %s) → %s", (cliModel, cliProvider, expected, thinkingLevel) => {
+		const result = cli(cliModel, { cliProvider });
 		expect(result.error).toBeUndefined();
-		expect(result.model?.provider).toBe("openai");
-		expect(result.model?.id).toBe("gpt-4o");
+		expect(route(result.model)).toBe(expected);
+		expect(result.thinkingLevel).toBe(thinkingLevel);
+	});
+
+	test.each<[string, string | undefined]>([
+		["not-a-model", undefined],
+		// An invalid :suffix is not stripped as a thinking level (fail fast).
+		["gpt-4o:extended", "openai"],
+		// Provider-prefixed near misses never fuzzy-match a sibling.
+		["openrouter/qwen", undefined],
+		["anthropic/claude-sonnet-5", undefined],
+		["openai-codex/gpt-5.3-spark", undefined],
+	])("--model %s (--provider %s) is not found", (cliModel, cliProvider) => {
+		const result = cli(cliModel, { cliProvider });
+		expect(result.model).toBeUndefined();
+		expect(result.error).toContain("not found");
+	});
+
+	test("suggests a close sibling for a near miss within a provider, and nothing otherwise", () => {
+		const scoped = cli("4o", { cliProvider: "openai" });
+		expect(scoped.model).toBeUndefined();
+		expect(scoped.error).toContain("not found");
+		expect(scoped.error).toContain("Did you mean openai/gpt-4o");
+		expect(cli("openai/4o").error).toContain("openai/gpt-4o");
+		expect(cli("openai/4o:high").error).toContain("Did you mean openai/gpt-4o");
+		expect(cli("openai/zzzz").error).not.toContain("Did you mean");
+	});
+
+	test("returns a clear error when there are no models", () => {
+		const result = cli("gpt-4o", { cliProvider: "openai", modelRegistry: registryOf([]) });
+		expect(result.model).toBeUndefined();
+		expect(result.error).toContain("No models available");
 	});
 
 	test("prefers an authenticated provider for an unqualified exact model id", () => {
-		const availableModels = openaiGpt55Models.filter(model => model.provider === "openai-codex");
-		const registry = { getAll: () => openaiGpt55Models, getAvailable: () => openaiGpt55Models };
-
-		const result = resolveCliModel({
-			cliModel: "gpt-5.5",
-			modelRegistry: registry,
-			availableModels,
-		});
-
+		const availableModels = gpt55Models.filter(model => model.provider === "openai-codex");
+		const result = cli("gpt-5.5", { modelRegistry: registryOf(gpt55Models), availableModels });
 		expect(result.error).toBeUndefined();
-		expect(result.model?.provider).toBe("openai-codex");
-		expect(result.model?.id).toBe("gpt-5.5");
+		expect(route(result.model)).toBe("openai-codex/gpt-5.5");
 	});
 
 	test("ranks an exact bare id carried by several authenticated providers like modelRoles", () => {
 		// Registry order and the built-in provider priority both favor Codex.
-		const models = [...openaiGpt55Models].reverse();
-		const registry = { getAll: () => models, getAvailable: () => models };
+		const modelRegistry = registryOf([...gpt55Models].reverse());
 		const preferences = { providerOrder: ["openai"] };
-
-		const bare = resolveCliModel({ cliModel: "gpt-5.5", modelRegistry: registry, preferences });
-		const suffixed = resolveCliModel({ cliModel: "gpt-5.5:high", modelRegistry: registry, preferences });
-
-		expect(bare.model?.provider).toBe("openai");
-		expect(suffixed.model?.provider).toBe("openai");
-		expect(suffixed.thinkingLevel).toBe(Effort.High);
-
+		expect(cli("gpt-5.5", { modelRegistry, preferences }).model?.provider).toBe("openai");
+		expect(cli("gpt-5.5:high", { modelRegistry, preferences })).toMatchObject({
+			model: { provider: "openai" },
+			thinkingLevel: Effort.High,
+		});
 		// Recent use outranks modelProviderOrder, as for roles; this registry lists plain OpenAI first.
-		const recent = resolveCliModel({
-			cliModel: "gpt-5.5",
-			modelRegistry: { getAll: () => openaiGpt55Models, getAvailable: () => openaiGpt55Models },
+		const recent = cli("gpt-5.5", {
+			modelRegistry: registryOf(gpt55Models),
 			preferences: { usageOrder: ["openai-codex/gpt-5.5"], providerOrder: ["openai"] },
 		});
 		expect(recent.model?.provider).toBe("openai-codex");
 	});
 
 	test("prefers an authenticated provider for flat slashful ids whose prefix is a provider slug", () => {
-		const mirror = (provider: string, baseUrl: string): Model<"anthropic-messages"> =>
-			buildModel({
-				id: "openai/gpt-oss-120b",
-				name: "GPT-OSS 120B",
-				api: "anthropic-messages",
-				provider,
-				baseUrl,
-				reasoning: false,
-				input: ["text"],
-				cost: { input: 1, output: 2, cacheRead: 0.1, cacheWrite: 1 },
-				contextWindow: 128000,
-				maxTokens: 4096,
-			});
-		const catalogFirst = mirror("fireworks", "https://api.fireworks.ai");
-		const authenticated = mirror("openrouter", "https://openrouter.ai");
-		// "openai" is a real provider slug in the catalog, but it does not carry
-		// this model — the selector is a flat aggregator id, not provider/id.
-		const catalog = [...allModels, catalogFirst, authenticated];
-
-		const result = resolveCliModel({
-			cliModel: "openai/gpt-oss-120b",
-			modelRegistry: { getAll: () => catalog, getAvailable: () => [authenticated] },
+		// "openai" is a real provider slug, but it does not carry this flat aggregator id.
+		const authenticated = mk("openrouter", "openai/gpt-oss-120b");
+		const catalog = [...allModels, mk("fireworks", "openai/gpt-oss-120b"), authenticated];
+		const result = cli("openai/gpt-oss-120b", {
+			modelRegistry: registryOf(catalog, [authenticated]),
 			availableModels: [authenticated],
 		});
-
-		expect(result.error).toBeUndefined();
-		expect(result.model?.provider).toBe("openrouter");
-		expect(result.model?.id).toBe("openai/gpt-oss-120b");
+		expect(result).toMatchObject({ model: authenticated, error: undefined });
 	});
 
-	test("resolves bare configured role names from --model", () => {
-		const registry = { getAll: () => allModels, getAvailable: () => allModels };
-		const settings = Settings.isolated({
-			modelRoles: { task: "openai/gpt-4o" },
-		});
-
-		const result = resolveCliModel({
-			cliModel: "task",
-			modelRegistry: registry,
-			settings,
-		});
-
-		expect(result.error).toBeUndefined();
-		expect(result.model?.provider).toBe("openai");
-		expect(result.model?.id).toBe("gpt-4o");
-	});
-
-	test("resolves bare configured role names with thinking suffixes", () => {
-		const registry = { getAll: () => allModels, getAvailable: () => allModels };
-		const settings = Settings.isolated({
-			modelRoles: { task: "anthropic/claude-sonnet-4-5" },
-		});
-
-		const result = resolveCliModel({
-			cliModel: "task:high",
-			modelRegistry: registry,
-			settings,
-		});
-
-		expect(result.error).toBeUndefined();
-		expect(result.model?.id).toBe("claude-sonnet-4-5");
-		expect(result.thinkingLevel).toBe(Effort.High);
-		expect(result.configuredPatterns).toEqual(["anthropic/claude-sonnet-4-5:high"]);
-	});
-
-	test("preserves configured role fallback selectors for deferred resolution", () => {
-		const registry = { getAll: () => allModels, getAvailable: () => allModels };
-		const settings = Settings.isolated({
-			modelRoles: {
-				task: "openrouter/z-ai/glm-4.7@cerebras,anthropic/claude-sonnet-4-5",
-			},
-		});
-
-		const result = resolveCliModel({
-			cliModel: "task",
-			modelRegistry: registry,
-			settings,
-		});
-
-		expect(result.configuredPatterns).toEqual(["openrouter/z-ai/glm-4.7@cerebras", "anthropic/claude-sonnet-4-5"]);
-	});
-
-	test("reports when a configured role matches after unresolved candidates", () => {
-		const registry = { getAll: () => allModels, getAvailable: () => allModels };
-		const settings = Settings.isolated({
-			modelRoles: {
-				task: "runtime-provider/runtime-model,anthropic/claude-sonnet-4-5",
-			},
-		});
-
-		const result = resolveCliModel({
-			cliModel: "task",
-			modelRegistry: registry,
-			settings,
-		});
-
-		expect(result.model?.provider).toBe("anthropic");
-		expect(result.configuredPatternIndex).toBe(1);
-		expect(result.configuredPatterns).toEqual(["runtime-provider/runtime-model", "anthropic/claude-sonnet-4-5"]);
-	});
-
-	test("does not fuzzy-match unresolved configured roles", () => {
-		const registry = { getAll: () => allModels, getAvailable: () => allModels };
-		const settings = Settings.isolated({
-			modelRoles: { sonnet: "runtime-provider/runtime-model" },
-		});
-
-		const result = resolveCliModel({
-			cliModel: "sonnet",
-			modelRegistry: registry,
-			settings,
-		});
-
-		expect(result.model).toBeUndefined();
-		expect(result.configuredPatterns).toEqual(["runtime-provider/runtime-model"]);
-		expect(result.error).toContain('Model "sonnet" not found');
-	});
-
-	test("keeps unknown --model names on the not-found path", () => {
-		const registry = { getAll: () => allModels, getAvailable: () => allModels };
-
-		const result = resolveCliModel({
-			cliModel: "not-a-model",
-			modelRegistry: registry,
-		});
-
-		expect(result.model).toBeUndefined();
-		expect(result.error).toContain('Model "not-a-model" not found');
-	});
-
-	test("prefers an exact model name over a same-named configured role", () => {
-		const exactModel = buildModel({
-			id: "task",
-			name: "Task",
-			api: "anthropic-messages",
-			provider: "openai",
-			baseUrl: "https://api.openai.com",
-			reasoning: false,
-			input: ["text"],
-			cost: { input: 5, output: 15, cacheRead: 0.5, cacheWrite: 5 },
-			contextWindow: 128000,
-			maxTokens: 4096,
-		});
-		const registry = { getAll: () => [...allModels, exactModel], getAvailable: () => [...allModels, exactModel] };
-		const settings = Settings.isolated({
-			modelRoles: { task: "anthropic/claude-sonnet-4-5" },
-		});
-
-		const result = resolveCliModel({
-			cliModel: "task",
-			modelRegistry: registry,
-			settings,
-		});
-
-		expect(result.error).toBeUndefined();
-		expect(result.model).toBe(exactModel);
-		const suffixed = resolveCliModel({
-			cliModel: "task:high",
-			modelRegistry: registry,
-			settings,
-		});
-
-		expect(suffixed.error).toBeUndefined();
-		expect(suffixed.model).toBe(exactModel);
-		expect(suffixed.thinkingLevel).toBe(Effort.High);
-	});
-
-	test("configured role beats an unauthenticated catalog id collision (#6508)", () => {
-		// A bundled `cursor/default` model has the bare id `default`, which collides
-		// with the reserved `default` role selector. When the user has no Cursor
-		// credentials the catalog entry is not authenticated, so it must not shadow
-		// a configured, runnable `modelRoles.default`.
-		const cursorDefault = buildModel({
-			id: "default",
-			name: "Cursor Default",
-			api: "anthropic-messages",
-			provider: "cursor",
-			baseUrl: "https://cursor.sh",
-			reasoning: false,
-			input: ["text"],
-			cost: { input: 1, output: 2, cacheRead: 0.1, cacheWrite: 1 },
-			contextWindow: 128000,
-			maxTokens: 4096,
-		});
-		const registry = { getAll: () => [...allModels, cursorDefault], getAvailable: () => allModels };
-		const settings = Settings.isolated({
-			modelRoles: { default: "openai/gpt-4o" },
-		});
-
-		const result = resolveCliModel({
-			cliModel: "default",
-			modelRegistry: registry,
-			settings,
-		});
-
-		expect(result.error).toBeUndefined();
-		expect(result.model?.provider).toBe("openai");
-		expect(result.model?.id).toBe("gpt-4o");
-	});
-
-	test("unauthenticated catalog id still resolves when no role matches", () => {
-		// Without a configured role the same bare id must still reach the catalog
-		// model (so `--model default` surfaces the usual "no API key" error rather
-		// than a spurious not-found), confirming the fallback is only deferred.
-		const cursorDefault = buildModel({
-			id: "default",
-			name: "Cursor Default",
-			api: "anthropic-messages",
-			provider: "cursor",
-			baseUrl: "https://cursor.sh",
-			reasoning: false,
-			input: ["text"],
-			cost: { input: 1, output: 2, cacheRead: 0.1, cacheWrite: 1 },
-			contextWindow: 128000,
-			maxTokens: 4096,
-		});
-		const registry = { getAll: () => [...allModels, cursorDefault], getAvailable: () => allModels };
-		const settings = Settings.isolated({ modelRoles: {} });
-
-		const result = resolveCliModel({
-			cliModel: "default",
-			modelRegistry: registry,
-			settings,
-		});
-
-		expect(result.model?.provider).toBe("cursor");
-		expect(result.model?.id).toBe("default");
-	});
-
-	test("resolves configured custom, legacy, and default role aliases from --model", () => {
-		const registry = { getAll: () => allModels, getAvailable: () => allModels };
-		const settings = Settings.isolated({
-			modelRoles: {
-				default: "openai/gpt-4o",
-				fable: "anthropic/claude-sonnet-4-5:high",
-			},
-		});
-
-		const canonical = resolveCliModel({
-			cliModel: "@fable",
-			modelRegistry: registry,
-			settings,
-		});
-		const legacy = resolveCliModel({
-			cliModel: `${LEGACY_MODEL_ROLE_ALIAS_PREFIX}fable`,
-			modelRegistry: registry,
-			settings,
-		});
-		const defaultRole = resolveCliModel({
-			cliModel: DEFAULT_MODEL_ROLE_ALIAS,
-			modelRegistry: registry,
-			settings,
-		});
-
-		expect(canonical.error).toBeUndefined();
-		expect(canonical.model?.provider).toBe("anthropic");
-		expect(canonical.model?.id).toBe("claude-sonnet-4-5");
-		expect(canonical.thinkingLevel).toBe(Effort.High);
-		expect(legacy).toEqual(canonical);
-		expect(defaultRole.model?.provider).toBe("openai");
-		expect(defaultRole.model?.id).toBe("gpt-4o");
-	});
-
-	test("splits thinking suffixes and abbreviations off the * default alias", () => {
-		const registry = { getAll: () => allModels, getAvailable: () => allModels };
-		const settings = Settings.isolated({
-			modelRoles: { default: "anthropic/claude-sonnet-4-5" },
-		});
-
-		const explicit = resolveCliModel({
-			cliModel: `${DEFAULT_MODEL_ROLE_ALIAS}:high`,
-			modelRegistry: registry,
-			settings,
-		});
-		const abbreviated = resolveCliModel({
-			cliModel: `${DEFAULT_MODEL_ROLE_ALIAS}:xhi`,
-			modelRegistry: registry,
-			settings,
-		});
-
-		expect(explicit.error).toBeUndefined();
-		expect(explicit.model?.id).toBe("claude-sonnet-4-5");
-		expect(explicit.thinkingLevel).toBe(Effort.High);
-		// `xhi` → xhigh via unique-prefix parsing, then clamped to the model ladder.
-		expect(abbreviated.error).toBeUndefined();
-		expect(abbreviated.model?.id).toBe("claude-sonnet-4-5");
-		expect(abbreviated.thinkingLevel).toBe(Effort.High);
-	});
-
-	test("rejects a near miss within an explicit --provider and suggests the sibling", () => {
-		const result = resolveCliModel({
-			cliProvider: "openai",
-			cliModel: "4o",
-			modelRegistry: allModelsRegistry,
-		});
-
-		expect(result.model).toBeUndefined();
-		expect(result.error).toContain("not found");
-		expect(result.error).toContain("Did you mean openai/gpt-4o");
-		expect(resolveCliModel({ cliModel: "openai/4o", modelRegistry: allModelsRegistry }).error).toContain(
-			"openai/gpt-4o",
-		);
-		expect(resolveCliModel({ cliModel: "openai/4o:high", modelRegistry: allModelsRegistry }).error).toContain(
-			"Did you mean openai/gpt-4o",
-		);
-	});
-
-	test("offers no suggestion when nothing in the provider is close", () => {
-		expect(resolveCliModel({ cliModel: "openai/zzzz", modelRegistry: allModelsRegistry }).error).not.toContain(
-			"Did you mean",
-		);
-	});
-
-	test("supports --model <pattern>:<thinking> (without explicit --thinking)", () => {
-		const registry = { getAll: () => allModels, getAvailable: () => allModels } as unknown as Parameters<
-			typeof resolveCliModel
-		>[0]["modelRegistry"];
-
-		const result = resolveCliModel({
-			cliModel: "sonnet:high",
-			modelRegistry: registry,
-		});
-
-		expect(result.error).toBeUndefined();
-		expect(result.model?.id).toBe("claude-sonnet-4-5");
-		expect(result.thinkingLevel).toBe(Effort.High);
-	});
-
-	test("prefers exact model id match over provider inference (OpenRouter-style ids)", () => {
-		const registry = { getAll: () => allModels, getAvailable: () => allModels } as unknown as Parameters<
-			typeof resolveCliModel
-		>[0]["modelRegistry"];
-
-		const result = resolveCliModel({
-			cliModel: "openai/gpt-4o:extended",
-			modelRegistry: registry,
-		});
-
-		expect(result.error).toBeUndefined();
-		expect(result.model?.provider).toBe("openrouter");
-		expect(result.model?.id).toBe("openai/gpt-4o:extended");
-	});
-
-	test("does not strip invalid :suffix as thinking level in --model (fail fast)", () => {
-		const registry = { getAll: () => allModels, getAvailable: () => allModels } as unknown as Parameters<
-			typeof resolveCliModel
-		>[0]["modelRegistry"];
-
-		const result = resolveCliModel({
-			cliProvider: "openai",
-			cliModel: "gpt-4o:extended",
-			modelRegistry: registry,
-		});
-
-		expect(result.model).toBeUndefined();
-		expect(result.error).toContain("not found");
-	});
-
-	test("supports provider-prefixed OpenRouter route suffixes even when the base model is cataloged without them", () => {
-		const registry = { getAll: () => allModels, getAvailable: () => allModels } as unknown as Parameters<
-			typeof resolveCliModel
-		>[0]["modelRegistry"];
-
-		const result = resolveCliModel({
-			cliModel: "openrouter/z-ai/glm-4.7-20251222:nitro",
-			modelRegistry: registry,
-		});
-
-		expect(result.error).toBeUndefined();
-		expect(result.model?.provider).toBe("openrouter");
-		expect(result.model?.id).toBe("z-ai/glm-4.7-20251222:nitro");
-	});
-
-	test("supports explicit OpenRouter provider with route suffixes that are not in the catalog", () => {
-		const registry = { getAll: () => allModels, getAvailable: () => allModels } as unknown as Parameters<
-			typeof resolveCliModel
-		>[0]["modelRegistry"];
-
-		const result = resolveCliModel({
-			cliProvider: "openrouter",
-			cliModel: "z-ai/glm-4.7-20251222:nitro",
-			modelRegistry: registry,
-		});
-
-		expect(result.error).toBeUndefined();
-		expect(result.model?.provider).toBe("openrouter");
-		expect(result.model?.id).toBe("z-ai/glm-4.7-20251222:nitro");
+	test("prefers decomposed provider+id over a flat id match when ambiguous", () => {
+		// vercel-ai-gateway carries id "zai/glm-5"; zai carries "glm-5".
+		const zai = mk("zai", "glm-5");
+		const result = cli("zai/glm-5", { modelRegistry: registryOf([mk("vercel-ai-gateway", "zai/glm-5"), zai]) });
+		expect(result).toMatchObject({ model: zai, error: undefined });
 	});
 
 	test("accepts Bedrock inference profile ARNs and preserves thinking suffixes", () => {
-		const defaultBedrockModel = createBedrockDefaultModel();
-		const profileArn = "arn:aws:bedrock:us-east-2:1234567890:application-inference-profile/company-opus-48";
-
-		const baseResult = resolveCliModel({
-			cliProvider: "amazon-bedrock",
-			cliModel: profileArn,
-			modelRegistry: { getAll: () => [defaultBedrockModel], getAvailable: () => [defaultBedrockModel] },
+		const modelRegistry = registryOf([bedrock()]);
+		const base = cli(PROFILE_ARN, { cliProvider: "amazon-bedrock", modelRegistry });
+		expect(base).toMatchObject({ error: undefined, thinkingLevel: undefined });
+		expect(base.model).toMatchObject({
+			provider: "amazon-bedrock",
+			api: "bedrock-converse-stream",
+			id: PROFILE_ARN,
+			name: "Bedrock inference profile",
+			reasoning: false,
+			thinking: undefined,
+			contextWindow: null,
+			maxTokens: null,
 		});
-		const offResult = resolveCliModel({
-			cliProvider: "amazon-bedrock",
-			cliModel: `${profileArn}:off`,
-			modelRegistry: { getAll: () => [defaultBedrockModel], getAvailable: () => [defaultBedrockModel] },
+		expect(cli(`${PROFILE_ARN}:off`, { cliProvider: "amazon-bedrock", modelRegistry })).toMatchObject({
+			error: undefined,
+			model: { id: PROFILE_ARN },
+			thinkingLevel: "off",
 		});
-
-		expect(baseResult.error).toBeUndefined();
-		expect(baseResult.model?.provider).toBe("amazon-bedrock");
-		expect(baseResult.model?.api).toBe("bedrock-converse-stream");
-		expect(baseResult.model?.id).toBe(profileArn);
-		expect(baseResult.model?.name).toBe("Bedrock inference profile");
-		expect(baseResult.model?.reasoning).toBe(false);
-		expect(baseResult.model?.thinking).toBeUndefined();
-		expect(baseResult.model?.contextWindow).toBeNull();
-		expect(baseResult.model?.maxTokens).toBeNull();
-		expect(baseResult.thinkingLevel).toBeUndefined();
-		expect(offResult.error).toBeUndefined();
-		expect(offResult.model?.id).toBe(profileArn);
-		expect(offResult.thinkingLevel).toBe("off");
 	});
 
-	test("inherits provider-scoped guardrail, transport, and header overrides onto an ARN model, but not the template's prompt-cache checkpoints", () => {
-		const templateModel = createBedrockDefaultModel({
+	test("an ARN model inherits provider-scoped overrides but not the template's prompt-cache checkpoints", () => {
+		const overrides = {
 			transport: "pi-native",
 			headers: { "X-Custom-Header": "custom-value" },
 			guardrailIdentifier: "arn:aws:bedrock:eu-west-2:123456789012:guardrail/abcd1234",
 			guardrailVersion: "1",
 			guardrailTrace: "enabled",
-		});
-		const profileArn = "arn:aws:bedrock:us-east-2:1234567890:application-inference-profile/company-opus-48";
-
-		const result = resolveCliModel({
-			cliProvider: "amazon-bedrock",
-			cliModel: profileArn,
-			modelRegistry: { getAll: () => [templateModel], getAvailable: () => [templateModel] },
-		});
-
-		expect(result.error).toBeUndefined();
-		expect(result.model?.id).toBe(profileArn);
-		expect(result.model?.transport).toBe("pi-native");
-		expect(result.model?.headers).toEqual({ "X-Custom-Header": "custom-value" });
-		expect(result.model?.guardrailIdentifier).toBe("arn:aws:bedrock:eu-west-2:123456789012:guardrail/abcd1234");
-		expect(result.model?.guardrailVersion).toBe("1");
-		expect(result.model?.guardrailTrace).toBe("enabled");
-
-		// The template's Opus-4.8 id derives explicit prompt-cache checkpoints;
-		// the synthesized ARN model must not borrow that checkpoint policy.
-		expect((templateModel.compat as { promptCacheMode?: string }).promptCacheMode).toBe("explicit");
-		expect((result.model?.compat as { promptCacheMode?: string } | undefined)?.promptCacheMode).toBe("none");
+		} as const;
+		const template = bedrock(overrides);
+		const result = cli(PROFILE_ARN, { cliProvider: "amazon-bedrock", modelRegistry: registryOf([template]) });
+		expect(result).toMatchObject({ error: undefined, model: { id: PROFILE_ARN, ...overrides } });
+		// The template's Opus-4.8 id derives explicit checkpoints; the synthesized ARN model must not borrow them.
+		expect(template.compat).toMatchObject({ promptCacheMode: "explicit" });
+		expect(result.model?.compat).toMatchObject({ promptCacheMode: "none" });
 	});
 
-	test("returns a clear error when there are no models", () => {
-		const registry = { getAll: () => [], getAvailable: () => [] } as unknown as Parameters<
-			typeof resolveCliModel
-		>[0]["modelRegistry"];
+	describe("configured roles", () => {
+		const fableRoles = { default: "openai/gpt-4o", fable: `${SONNET}:high` };
 
-		const result = resolveCliModel({
-			cliProvider: "openai",
-			cliModel: "gpt-4o",
-			modelRegistry: registry,
+		test.each<[string, Roles, string | undefined, object]>([
+			["task", { task: "openai/gpt-4o" }, "openai/gpt-4o", {}],
+			[
+				"task:high",
+				{ task: SONNET },
+				SONNET,
+				{ thinkingLevel: Effort.High, configuredPatterns: [`${SONNET}:high`] },
+			],
+			// Fallback selectors are preserved for deferred resolution; the matched index is reported.
+			["task", { task: `${GLM_CEREBRAS},${SONNET}` }, GLM_CEREBRAS, { configuredPatterns: [GLM_CEREBRAS, SONNET] }],
+			[
+				"task",
+				{ task: `${RUNTIME},${SONNET}` },
+				SONNET,
+				{ configuredPatternIndex: 1, configuredPatterns: [RUNTIME, SONNET] },
+			],
+			// Unresolved roles never fuzzy-match.
+			[
+				"sonnet",
+				{ sonnet: RUNTIME },
+				undefined,
+				{
+					configuredPatterns: [RUNTIME],
+					error: expect.stringContaining('Model "sonnet" not found'),
+				},
+			],
+			["@fable", fableRoles, SONNET, { thinkingLevel: Effort.High }],
+			[DEFAULT_MODEL_ROLE_ALIAS, fableRoles, "openai/gpt-4o", {}],
+			[`${DEFAULT_MODEL_ROLE_ALIAS}:high`, { default: SONNET }, SONNET, { thinkingLevel: Effort.High }],
+			// `xhi` → xhigh by unique prefix, then clamped to the model ladder.
+			[`${DEFAULT_MODEL_ROLE_ALIAS}:xhi`, { default: SONNET }, SONNET, { thinkingLevel: Effort.High }],
+		])("%s with roles %j", (cliModel, modelRoles, expected, partial) => {
+			const result = cli(cliModel, { settings: roles(modelRoles) });
+			expect(route(result.model)).toBe(expected);
+			expect(result).toMatchObject({ error: undefined, ...partial });
 		});
 
-		expect(result.model).toBeUndefined();
-		expect(result.error).toContain("No models available");
-	});
-
-	test("rejects a provider-prefixed near miss instead of fuzzy-matching a sibling", () => {
-		for (const cliModel of ["openrouter/qwen", "anthropic/claude-sonnet-5", "openai-codex/gpt-5.3-spark"]) {
-			const result = resolveCliModel({ cliModel, modelRegistry: allModelsRegistry });
-			expect(result.model).toBeUndefined();
-			expect(result.error).toContain("not found");
-		}
-	});
-
-	test("provider-prefixed exact ids resolve while bare selectors keep fuzzy matching", () => {
-		const exact = resolveCliModel({ cliModel: "openai-codex/gpt-5.3-codex-spark", modelRegistry: allModelsRegistry });
-		expect(exact.error).toBeUndefined();
-		expect(exact.model?.provider).toBe("openai-codex");
-		expect(exact.model?.id).toBe("gpt-5.3-codex-spark");
-
-		const bare = resolveCliModel({ cliModel: "spark", modelRegistry: allModelsRegistry });
-		expect(bare.error).toBeUndefined();
-		expect(bare.model?.id).toBe("gpt-5.3-codex-spark");
-	});
-
-	test("prefers decomposed provider+id over flat id match when ambiguous", () => {
-		// Simulates the zai/glm-5 bug: vercel-ai-gateway has id="zai/glm-5",
-		// zai has id="glm-5". Input "zai/glm-5" should resolve to provider=zai.
-		const ambiguousModels: Model<"anthropic-messages">[] = [
-			buildModel({
-				id: "zai/glm-5",
-				name: "GLM-5 (Vercel)",
-				api: "anthropic-messages",
-				provider: "vercel-ai-gateway",
-				baseUrl: "https://vercel.ai",
-				reasoning: false,
-				input: ["text"],
-				cost: { input: 1, output: 2, cacheRead: 0.1, cacheWrite: 1 },
-				contextWindow: 128000,
-				maxTokens: 4096,
-			}),
-			buildModel({
-				id: "glm-5",
-				name: "GLM-5",
-				api: "anthropic-messages",
-				provider: "zai",
-				baseUrl: "https://api.z.ai",
-				reasoning: false,
-				input: ["text"],
-				cost: { input: 1, output: 2, cacheRead: 0.1, cacheWrite: 1 },
-				contextWindow: 128000,
-				maxTokens: 4096,
-			}),
-		];
-		const registry = { getAll: () => ambiguousModels, getAvailable: () => ambiguousModels } as unknown as Parameters<
-			typeof resolveCliModel
-		>[0]["modelRegistry"];
-
-		const result = resolveCliModel({
-			cliModel: "zai/glm-5",
-			modelRegistry: registry,
+		test("legacy role aliases resolve exactly like canonical ones", () => {
+			const settings = roles(fableRoles);
+			expect(cli(`${LEGACY_MODEL_ROLE_ALIAS_PREFIX}fable`, { settings })).toEqual(cli("@fable", { settings }));
 		});
 
-		expect(result.error).toBeUndefined();
-		expect(result.model?.provider).toBe("zai");
-		expect(result.model?.id).toBe("glm-5");
+		test("prefers an exact model name over a same-named configured role", () => {
+			const model = mk("openai", "task");
+			const options = { modelRegistry: registryOf([...allModels, model]), settings: roles({ task: SONNET }) };
+			expect(cli("task", options)).toMatchObject({ model, error: undefined });
+			expect(cli("task:high", options)).toMatchObject({ model, error: undefined, thinkingLevel: Effort.High });
+		});
+
+		test("a configured role beats an unauthenticated catalog id collision that still resolves alone (#6508)", () => {
+			// The bundled `cursor/default` id collides with the reserved `default` role selector.
+			const modelRegistry = registryOf([...allModels, mk("cursor", "default")], allModels);
+			const withRole = cli("default", { modelRegistry, settings: roles({ default: "openai/gpt-4o" }) });
+			expect(withRole.error).toBeUndefined();
+			expect(route(withRole.model)).toBe("openai/gpt-4o");
+			expect(route(cli("default", { modelRegistry, settings: roles({}) }).model)).toBe("cursor/default");
+		});
 	});
 
 	describe("issue #13079: disabledProviders gates an explicit pin", () => {
-		const registry = { getAll: () => openaiGpt55Models, getAvailable: () => openaiGpt55Models };
+		const modelRegistry = registryOf(gpt55Models);
 		const settings = Settings.isolated({ disabledProviders: ["openai-codex"] });
 
-		test("refuses a provider-qualified pin and names the disabled provider", () => {
-			const result = resolveCliModel({
-				cliModel: "openai-codex/gpt-5.5",
-				modelRegistry: registry,
-				settings,
-			});
-
+		test.each<[string, string | undefined]>([
+			["openai-codex/gpt-5.5", undefined],
+			["gpt-5.5", "openai-codex"],
+		])("refuses %s (--provider %s) and names the disabled provider", (cliModel, cliProvider) => {
+			const result = cli(cliModel, { cliProvider, modelRegistry, settings });
 			expect(result.model).toBeUndefined();
 			expect(result.disabledProvider).toBe("openai-codex");
 			expect(result.error).toContain("openai-codex");
 		});
 
-		test("refuses a --provider/--model pair naming the disabled provider", () => {
-			const result = resolveCliModel({
-				cliProvider: "openai-codex",
-				cliModel: "gpt-5.5",
-				modelRegistry: registry,
-				settings,
-			});
-
-			expect(result.model).toBeUndefined();
-			expect(result.disabledProvider).toBe("openai-codex");
-		});
-
 		test("falls through to an enabled provider carrying the same id", () => {
-			const result = resolveCliModel({
-				cliModel: "gpt-5.5",
-				modelRegistry: registry,
-				availableModels: openaiGpt55Models.filter(model => model.provider === "openai-codex"),
-				settings,
-			});
-
-			expect(result.error).toBeUndefined();
+			const availableModels = gpt55Models.filter(model => model.provider === "openai-codex");
+			const result = cli("gpt-5.5", { modelRegistry, availableModels, settings });
+			expect(result).toMatchObject({ error: undefined, model: { provider: "openai" } });
 			expect(result.disabledProvider).toBeUndefined();
-			expect(result.model?.provider).toBe("openai");
 		});
 
 		test("refuses a configured role whose only candidate is disabled", () => {
-			const result = resolveCliModel({
-				cliModel: "task",
-				modelRegistry: registry,
+			const result = cli("task", {
+				modelRegistry,
 				settings: Settings.isolated({
 					disabledProviders: ["openai-codex"],
 					modelRoles: { task: "openai-codex/gpt-5.5" },
 				}),
 			});
-
-			expect(result.model).toBeUndefined();
-			expect(result.disabledProvider).toBe("openai-codex");
+			expect(result).toMatchObject({ model: undefined, disabledProvider: "openai-codex" });
 			expect(result.configuredPatterns).toBeUndefined();
 		});
 	});
@@ -2328,39 +1068,20 @@ describe("resolveCliModel", () => {
 
 describe("resolveModelScope", () => {
 	test("does not coalesce explicit provider/id patterns to Codex (regression for enabledModels)", async () => {
-		const scoped = await resolveModelScope(["openai/gpt-5.5"], {
-			getAvailable: () => openaiGpt55Models,
-		});
-		expect(scoped).toHaveLength(1);
-		expect(scoped[0].model.provider).toBe("openai");
-		expect(scoped[0].model.id).toBe("gpt-5.5");
+		const scoped = await resolveModelScope(["openai/gpt-5.5"], lookup(gpt55Models));
+		expect(scoped.map(entry => route(entry.model))).toEqual(["openai/gpt-5.5"]);
 	});
 
 	test("keeps non-chat runners out of the scope without reporting them as unmatched (#14016)", async () => {
-		const runnerSpec = (provider: string, id: string, kind: Model["kind"]) =>
-			buildModel({
-				id,
-				name: id,
-				api: "openai-completions",
-				kind,
-				provider,
-				baseUrl: "https://example.com",
-				reasoning: false,
-				input: ["text"],
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-				contextWindow: 128_000,
-				maxTokens: 1024,
-			});
-		const judge = runnerSpec("openrouter", "~typesafe/jev-latest", "judge");
-		const search = runnerSpec("web", "exa", "search");
-		const chat = openaiGpt55Models;
+		const judge = mk("openrouter", "~typesafe/jev-latest", { api: "openai-completions", kind: "judge" });
+		const search = mk("web", "exa", { api: "openai-completions", kind: "search" });
 		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
 		try {
 			const scoped = await resolveModelScope(
 				["openrouter/~typesafe/jev-latest", "web/*", "openai/gpt-5.5", "nonexistent-model"],
-				{ getAvailable: kind => (kind === "all" ? [...chat, judge, search] : chat) },
+				{ getAvailable: kind => (kind === "all" ? [...gpt55Models, judge, search] : gpt55Models) },
 			);
-			expect(scoped.map(entry => `${entry.model.provider}/${entry.model.id}`)).toEqual(["openai/gpt-5.5"]);
+			expect(scoped.map(entry => route(entry.model))).toEqual(["openai/gpt-5.5"]);
 			expect(warn.mock.calls.map(call => call[0])).toEqual(['No models match pattern "nonexistent-model"']);
 		} finally {
 			warn.mockRestore();
@@ -2368,624 +1089,266 @@ describe("resolveModelScope", () => {
 	});
 
 	test("resolves role aliases in --models scope to the role's model with its thinking level", async () => {
-		const settings = Settings.isolated({
-			modelRoles: { fable: "anthropic/claude-sonnet-4-5:high" },
-		});
-
-		const scoped = await resolveModelScope(
-			["@fable", "openai/gpt-4o"],
-			{ getAvailable: () => allModels },
-			undefined,
-			settings,
-		);
-
-		expect(scoped).toHaveLength(2);
-		expect(scoped[0].model.id).toBe("claude-sonnet-4-5");
-		expect(scoped[0].thinkingLevel).toBe(Effort.High);
-		expect(scoped[0].explicitThinkingLevel).toBe(true);
-		expect(scoped[1].model.id).toBe("gpt-4o");
+		const settings = roles({ fable: `${SONNET}:high` });
+		const scoped = await resolveModelScope(["@fable", "openai/gpt-4o"], lookup(allModels), undefined, settings);
+		expect(scoped.map(entry => [route(entry.model), entry.thinkingLevel, entry.explicitThinkingLevel])).toEqual([
+			[SONNET, Effort.High, true],
+			["openai/gpt-4o", undefined, false],
+		]);
 	});
 
-	test("applies max thinking selectors to glob scopes when no literal max ids match", async () => {
-		const registry = {
-			getAvailable: () => mockCodexOverlapModels,
-		};
-
-		const scoped = await resolveModelScope(["openai-codex/*:max"], registry);
-
-		expect(scoped).toHaveLength(2);
+	test.each<[string, Model<Api>[], [string, Level][]]>([
 		// Scoped levels clamp per model: max on an xhigh-ceiling ladder resolves to xhigh.
-		expect(scoped.map(entry => entry.thinkingLevel)).toEqual([Effort.XHigh, Effort.XHigh]);
-		expect(scoped.every(entry => entry.explicitThinkingLevel)).toBe(true);
-	});
-
-	test("keeps max on glob scopes when the model ladder includes it", async () => {
-		const registry = {
-			getAvailable: () => mockMaxCapableModels,
-		};
-
-		const scoped = await resolveModelScope(["anthropic/*:max"], registry);
-
-		expect(scoped).toHaveLength(1);
-		expect(scoped[0].thinkingLevel).toBe(Effort.Max);
-		expect(scoped[0].explicitThinkingLevel).toBe(true);
-	});
-
-	test("preserves literal :max in scoped-model globs", async () => {
-		const registry = {
-			getAvailable: () => mockMaxSuffixModels,
-		};
-
-		const scoped = await resolveModelScope(["nanogpt/*:max"], registry);
-
-		expect(scoped).toHaveLength(1);
-		expect(scoped[0].model.id).toBe("coding-router:max");
-		expect(scoped[0].thinkingLevel).toBeUndefined();
-		expect(scoped[0].explicitThinkingLevel).toBe(false);
+		[
+			"openai-codex/*:max",
+			codexModels,
+			codexModels.map(model => [formatModelStringWithRouting(model), Effort.XHigh]),
+		],
+		["anthropic/*:max", [opus47], [["anthropic/claude-opus-4-7", Effort.Max]]],
+		// A literal :max id wins over the thinking selector.
+		["nanogpt/*:max", maxSuffixModels, [["nanogpt/coding-router:max", undefined]]],
+	])("applies glob %s with max as a level only when no literal max id matches", async (pattern, models, expected) => {
+		const scoped = await resolveModelScope([pattern], lookup(models));
+		expect(scoped.map(entry => [route(entry.model), entry.thinkingLevel])).toEqual(expected);
+		expect(scoped.map(entry => entry.explicitThinkingLevel)).toEqual(
+			expected.map(([, level]) => level !== undefined),
+		);
 	});
 });
 
 describe("parseModelString", () => {
-	test("parses standard provider/id format", () => {
-		const result = parseModelString("anthropic/claude-sonnet-4-5");
-		expect(result).toEqual({ provider: "anthropic", id: "claude-sonnet-4-5" });
+	test("extracts every strict thinking level suffix", () => {
+		const levels: ConfiguredThinkingLevel[] = ["off", ...MIN_HIGH, Effort.XHigh];
+		for (const thinkingLevel of levels) {
+			expect(parseModelString(`${SONNET}:${thinkingLevel}`)).toEqual({
+				provider: "anthropic",
+				id: "claude-sonnet-4-5",
+				thinkingLevel,
+			});
+		}
 	});
 
-	test("returns undefined for strings without a slash", () => {
-		expect(parseModelString("claude-sonnet-4-5")).toBeUndefined();
-		expect(parseModelString("")).toBeUndefined();
-		expect(parseModelString("sonnet:high")).toBeUndefined();
-	});
-
-	test("returns undefined for strings starting with slash", () => {
-		expect(parseModelString("/claude-sonnet-4-5")).toBeUndefined();
-	});
-
-	describe("thinking level suffix extraction", () => {
-		test("extracts all valid thinking levels", () => {
-			const levels = ["off", Effort.Minimal, Effort.Low, Effort.Medium, Effort.High, Effort.XHigh] as const;
-			for (const level of levels) {
-				const result = parseModelString(`anthropic/claude-sonnet-4-5:${level}`);
-				expect(result?.id).toBe("claude-sonnet-4-5");
-				expect(result?.thinkingLevel).toBe(level);
-			}
-		});
-
-		test("does NOT strip invalid suffix — treats it as part of model ID", () => {
-			const result = parseModelString("openrouter/qwen/qwen3-coder:exacto");
-			expect(result).toEqual({ provider: "openrouter", id: "qwen/qwen3-coder:exacto" });
-		});
-
-		test("handles model ID with colon followed by valid thinking level", () => {
-			// e.g. "openrouter/qwen/qwen3-coder:exacto:high" — last colon is thinking level
-			const result = parseModelString("openrouter/qwen/qwen3-coder:exacto:high");
-			expect(result).toEqual({
-				provider: "openrouter",
-				id: "qwen/qwen3-coder:exacto",
-				thinkingLevel: Effort.High,
-			});
-		});
-
-		test("extracts max when explicitly enabled for provider id selectors", () => {
-			const result = parseModelString("deepseek/deepseek-v4-pro:max", { allowMaxSuffix: true });
-			expect(result).toEqual({ provider: "deepseek", id: "deepseek-v4-pro", thinkingLevel: Effort.Max });
-		});
-
-		test("preserves literal max model ids when the caller can prove they exist", () => {
-			const result = parseModelString("nanogpt/coding-router:max", {
-				allowMaxSuffix: true,
-				isLiteralModelId: (provider, id) => provider === "nanogpt" && id === "coding-router:max",
-			});
-			expect(result).toEqual({ provider: "nanogpt", id: "coding-router:max" });
-		});
-
-		test("leaves :max attached to the model id unless the caller opts in via allowMaxSuffix", () => {
-			// Without allowMaxSuffix, the strict suffix parser must not silently
-			// reinterpret a literal `:max` id as a thinking suffix.
-			const result = parseModelString("anthropic/claude-sonnet-4-5:max");
-			expect(result).toEqual({ provider: "anthropic", id: "claude-sonnet-4-5:max" });
-		});
-
-		test("leaves :auto attached to the model id unless the caller opts in via allowAutoAlias", () => {
-			// Without allowAutoAlias, the strict suffix parser must not silently
-			// reinterpret a literal `:auto` id as an auto-thinking selector.
-			const result = parseModelString("example/runtime:auto");
-			expect(result).toEqual({ provider: "example", id: "runtime:auto" });
-		});
-
-		test("extracts auto sentinel when explicitly enabled for provider id selectors", () => {
-			const result = parseModelString("openai/gpt-5:auto", { allowAutoAlias: true });
-			expect(result).toEqual({ provider: "openai", id: "gpt-5", thinkingLevel: "auto" });
-		});
-
-		test("preserves literal :auto model ids when the caller can prove they exist", () => {
-			const result = parseModelString("example/runtime:auto", {
-				allowAutoAlias: true,
-				isLiteralModelId: (provider, id) => provider === "example" && id === "runtime:auto",
-			});
-			expect(result).toEqual({ provider: "example", id: "runtime:auto" });
-		});
-
-		test("does not strip inherited object keys as thinking suffixes", () => {
-			const result = parseModelString("anthropic/claude-sonnet-4-5:constructor");
-			expect(result).toEqual({ provider: "anthropic", id: "claude-sonnet-4-5:constructor" });
-		});
-
-		test("handles empty suffix after colon", () => {
-			const result = parseModelString("anthropic/claude-sonnet-4-5:");
-			// Empty string is not a valid thinking level, so colon stays as part of ID
-			expect(result).toEqual({ provider: "anthropic", id: "claude-sonnet-4-5:" });
-		});
+	type Parsed = { provider: string; id: string; thinkingLevel?: Level } | undefined;
+	test.each<[string, Parameters<typeof parseModelString>[1], Parsed]>([
+		[SONNET, undefined, { provider: "anthropic", id: "claude-sonnet-4-5" }],
+		["claude-sonnet-4-5", undefined, undefined],
+		["", undefined, undefined],
+		["sonnet:high", undefined, undefined],
+		["/claude-sonnet-4-5", undefined, undefined],
+		// Invalid, inherited-key and empty suffixes stay part of the id; only the last colon carries a level.
+		[QWEN, undefined, { provider: "openrouter", id: QWEN_ID }],
+		[`${QWEN}:high`, undefined, { provider: "openrouter", id: QWEN_ID, thinkingLevel: Effort.High }],
+		[`${SONNET}:constructor`, undefined, { provider: "anthropic", id: "claude-sonnet-4-5:constructor" }],
+		[`${SONNET}:`, undefined, { provider: "anthropic", id: "claude-sonnet-4-5:" }],
+		// :max and :auto split only when the caller opts in, and never for proven literal ids.
+		[`${SONNET}:max`, undefined, { provider: "anthropic", id: "claude-sonnet-4-5:max" }],
+		[
+			"deepseek/deepseek-v4-pro:max",
+			{ allowMaxSuffix: true },
+			{ provider: "deepseek", id: "deepseek-v4-pro", thinkingLevel: Effort.Max },
+		],
+		[
+			"nanogpt/coding-router:max",
+			{ allowMaxSuffix: true, isLiteralModelId: literalIds("nanogpt/coding-router:max") },
+			{ provider: "nanogpt", id: "coding-router:max" },
+		],
+		["example/runtime:auto", undefined, { provider: "example", id: "runtime:auto" }],
+		["openai/gpt-5:auto", { allowAutoAlias: true }, { provider: "openai", id: "gpt-5", thinkingLevel: "auto" }],
+		[
+			"example/runtime:auto",
+			{ allowAutoAlias: true, isLiteralModelId: literalIds("example/runtime:auto") },
+			{ provider: "example", id: "runtime:auto" },
+		],
+	])("%s with options %j", (selector, options, expected) => {
+		expect(parseModelString(selector, options)).toEqual(expected);
 	});
 });
 
-describe("resolveModelFromString", () => {
-	test("applies max as a provider model selector alias after literal lookup misses", () => {
-		const result = resolveModelFromString("nanogpt/coding-router:max", [mockMaxSuffixModels[0]]);
-		expect(result?.provider).toBe("nanogpt");
-		expect(result?.id).toBe("coding-router");
-	});
-
-	test("preserves literal max provider model ids before alias parsing", () => {
-		const result = resolveModelFromString("nanogpt/coding-router:max", mockMaxSuffixModels);
-		expect(result?.provider).toBe("nanogpt");
-		expect(result?.id).toBe("coding-router:max");
-	});
-
-	test("preserves literal :auto provider model ids before alias parsing", () => {
-		const result = resolveModelFromString("example/runtime:auto", mockAutoSuffixModels);
-		expect(result?.provider).toBe("example");
-		expect(result?.id).toBe("runtime:auto");
-	});
-});
-
-describe("resolveExplicitModelRole", () => {
-	test("extracts built-in, custom, legacy, default, and thinking-suffixed aliases before expansion", () => {
-		const settings = Settings.isolated({
-			modelRoles: {
-				reviewer: "openai/gpt-4o",
-			},
-		});
-
+describe("role alias helpers", () => {
+	test("resolveExplicitModelRole extracts aliases before expansion but never infers one from a model selector", () => {
+		const settings = roles({ reviewer: "openai/gpt-4o" });
 		expect(resolveExplicitModelRole("@task", settings)).toBe("task");
 		expect(resolveExplicitModelRole("pi/reviewer:high", settings)).toBe("reviewer");
 		expect(resolveExplicitModelRole("@reviewer:xhigh", settings)).toBe("reviewer");
 		expect(resolveExplicitModelRole("*:low", settings)).toBe("default");
-	});
-
-	test("does not infer a role from an explicit model selector", () => {
-		const settings = Settings.isolated({ modelRoles: { reviewer: "openai/gpt-4o" } });
-		expect(resolveExplicitModelRole("openai/gpt-4o", settings)).toBeUndefined();
-		expect(resolveExplicitModelRole("openai/gpt-4o:high", settings)).toBeUndefined();
-		expect(resolveExplicitModelRole("openai/gpt-4o:max", settings)).toBeUndefined();
+		for (const selector of ["openai/gpt-4o", "openai/gpt-4o:high", "openai/gpt-4o:max"]) {
+			expect(resolveExplicitModelRole(selector, settings)).toBeUndefined();
+		}
 		expect(resolveExplicitModelRole(["openai/gpt-4o", "@reviewer:high"], settings)).toBe("reviewer");
 	});
-});
 
-describe("expandRoleAlias", () => {
-	test("expands @vision to configured vision role", () => {
-		const settings = Settings.isolated();
-		settings.setModelRole("vision", "openai/gpt-4o");
-
-		expect(expandRoleAlias("@vision", settings)).toBe("openai/gpt-4o");
+	test("expandRoleAlias expands @vision only when the vision role is configured", () => {
+		expect(expandRoleAlias("@vision", roles({ vision: "openai/gpt-4o" }))).toBe("openai/gpt-4o");
+		expect(expandRoleAlias("@vision", roles({ default: SONNET }))).toBe("@vision");
 	});
 
-	test("keeps @vision alias when vision role is unset", () => {
-		const settings = Settings.isolated();
-		settings.setModelRole("default", "anthropic/claude-sonnet-4-5");
-
-		expect(expandRoleAlias("@vision", settings)).toBe("@vision");
-	});
-});
-
-describe("extractExplicitThinkingSelector", () => {
-	test("does not carry max from literal role model ids", () => {
-		const result = extractExplicitThinkingSelector("nanogpt/coding-router:max", undefined, {
-			isLiteralModelId: (provider, id) => provider === "nanogpt" && id === "coding-router:max",
-		});
-		expect(result).toBeUndefined();
-	});
-
-	test("treats max as an explicit selector when the model id is not literal", () => {
-		const result = extractExplicitThinkingSelector("nanogpt/coding-router:max", undefined, {
-			isLiteralModelId: () => false,
-		});
-		expect(result).toBe(Effort.Max);
-	});
-
-	test("treats max on pi role aliases as an explicit selector before expansion", () => {
-		const settings = Settings.isolated();
-		settings.setModelRole("smol", "nanogpt/coding-router:max");
-		const result = extractExplicitThinkingSelector("@smol:max", settings, {
-			isLiteralModelId: (provider, id) => provider === "nanogpt" && id === "coding-router:max",
-		});
-		expect(result).toBe(Effort.Max);
-	});
-
-	test("does not carry auto from literal role model ids", () => {
-		const result = extractExplicitThinkingSelector("nanogpt/coding-router:auto", undefined, {
-			isLiteralModelId: (provider, id) => provider === "nanogpt" && id === "coding-router:auto",
-		});
-		expect(result).toBeUndefined();
-	});
-
-	test("treats auto as an explicit selector when the model id is not literal", () => {
-		const result = extractExplicitThinkingSelector("openai/gpt-5:auto", undefined, {
-			isLiteralModelId: () => false,
-		});
-		expect(result).toBe("auto");
-	});
-
-	test("extracts max from a short qualified selector", () => {
-		expect(
-			extractExplicitThinkingSelector("p/a:max", undefined, {
-				isLiteralModelId: () => false,
-			}),
-		).toBe(Effort.Max);
-	});
-
-	test("extracts max from a short unqualified selector when no literal exists", () => {
-		expect(
-			extractExplicitThinkingSelector("a:max", undefined, {
-				isLiteralModelId: (provider, id) => provider !== undefined || id !== "a:max",
-			}),
-		).toBe(Effort.Max);
-	});
-
-	test("requires an exact provider match for qualified literal model ids", () => {
-		expect(
-			extractExplicitThinkingSelector("p/a:max", undefined, {
-				isLiteralModelId: (provider, id) => provider === "other" && id === "a:max",
-			}),
-		).toBe(Effort.Max);
-	});
-
-	test("extracts off from short qualified and unqualified selectors", () => {
-		expect(extractExplicitThinkingSelector("p/a:off")).toBe("off");
-		expect(extractExplicitThinkingSelector("a:off")).toBe("off");
-	});
-
-	test("keeps a strict outer suffix ahead of literal :max detection", () => {
-		expect(
-			extractExplicitThinkingSelector("a:max:off", undefined, {
-				isLiteralModelId: (provider, id) => provider === undefined && id === "a:max",
-			}),
-		).toBe("off");
-	});
-
-	test("extracts max from a role alias targeting a short selector", () => {
-		const settings = Settings.isolated({ modelRoles: { smol: "p/a" } });
-		expect(
-			extractExplicitThinkingSelector("@smol:max", settings, {
-				isLiteralModelId: () => false,
-			}),
-		).toBe(Effort.Max);
-	});
-
-	test("preserves literal qualified and unqualified :max and :auto model ids", () => {
-		const literalIds: Record<string, true> = {
-			"p/a:max": true,
-			"p/a:auto": true,
-			"a:max": true,
-			"a:auto": true,
-		};
-		const isLiteralModelId = (provider: string | undefined, id: string) =>
-			literalIds[provider === undefined ? id : `${provider}/${id}`] === true;
-
-		expect(extractExplicitThinkingSelector("p/a:max", undefined, { isLiteralModelId })).toBeUndefined();
-		expect(extractExplicitThinkingSelector("p/a:auto", undefined, { isLiteralModelId })).toBeUndefined();
-		expect(extractExplicitThinkingSelector("a:max", undefined, { isLiteralModelId })).toBeUndefined();
-		expect(extractExplicitThinkingSelector("a:auto", undefined, { isLiteralModelId })).toBeUndefined();
-	});
-
-	test("treats a missing unqualified literal :auto model id as the auto selector", () => {
-		const availableIds: Record<string, true> = { a: true };
-		const isLiteralModelId = (provider: string | undefined, id: string) =>
-			provider === undefined && availableIds[id] === true;
-
-		expect(extractExplicitThinkingSelector("a:auto", undefined, { isLiteralModelId })).toBe("auto");
-	});
+	test.each<[string, Roles | undefined, string[] | undefined, Level]>([
+		// Literal :max / :auto model ids carry no selector; otherwise the suffix is explicit.
+		["nanogpt/coding-router:max", undefined, ["nanogpt/coding-router:max"], undefined],
+		["nanogpt/coding-router:max", undefined, [], Effort.Max],
+		["nanogpt/coding-router:auto", undefined, ["nanogpt/coding-router:auto"], undefined],
+		["openai/gpt-5:auto", undefined, [], "auto"],
+		["p/a:max", undefined, [], Effort.Max],
+		["a:max", undefined, [], Effort.Max],
+		["p/a:max", undefined, ["other/a:max"], Effort.Max],
+		["p/a:max", undefined, ["p/a:max"], undefined],
+		["p/a:auto", undefined, ["p/a:auto"], undefined],
+		["a:max", undefined, ["a:max"], undefined],
+		["a:auto", undefined, ["a:auto"], undefined],
+		["a:auto", undefined, ["a"], "auto"],
+		["p/a:off", undefined, undefined, "off"],
+		["a:off", undefined, undefined, "off"],
+		// A strict outer suffix wins over literal :max detection.
+		["a:max:off", undefined, ["a:max"], "off"],
+		// Role aliases carry their own suffix before expansion.
+		["@smol:max", { smol: "nanogpt/coding-router:max" }, ["nanogpt/coding-router:max"], Effort.Max],
+		["@smol:max", { smol: "p/a" }, [], Effort.Max],
+	])(
+		"extractExplicitThinkingSelector(%s, roles %j, literal ids %j) → %p",
+		(selector, modelRoles, literals, expected) => {
+			const options = literals && { isLiteralModelId: literalIds(...literals) };
+			expect(extractExplicitThinkingSelector(selector, modelRoles && roles(modelRoles), options)).toBe(expected);
+		},
+	);
 });
 
 describe("provider routing selector (@upstream)", () => {
 	const openRouterOnly = (model: Model<Api> | undefined): string[] | undefined =>
 		(model?.compat as { openRouterRouting?: { only?: string[] } } | undefined)?.openRouterRouting?.only;
+	const vertex = (id: string, provider = "google-vertex") => mk(provider, id, { reasoning: true });
 
-	test("pins an OpenRouter model to one upstream via @slug", () => {
-		const result = parseModelPattern("openrouter/z-ai/glm-4.7@cerebras", allModels);
-		expect(result.model?.id).toBe("z-ai/glm-4.7");
-		expect(result.model?.provider).toBe("openrouter");
-		expect(result.upstream).toBe("cerebras");
-		expect(openRouterOnly(result.model)).toEqual(["cerebras"]);
-	});
+	const opus48 = vertex("claude-opus-4-8@default");
 
-	test("resolves @slug without an explicit provider prefix", () => {
-		const result = parseModelPattern("z-ai/glm-4.7@cerebras", allModels);
-		expect(result.model?.id).toBe("z-ai/glm-4.7");
-		expect(openRouterOnly(result.model)).toEqual(["cerebras"]);
-	});
-
-	test("pins a tiered upstream slug with a path segment", () => {
-		const result = parseModelPattern("openrouter/z-ai/glm-4.7@google-ai-studio/priority:high", allModels);
-		expect(result.model?.id).toBe("z-ai/glm-4.7");
-		expect(result.thinkingLevel).toBe(Effort.High);
-		expect(openRouterOnly(result.model)).toEqual(["google-ai-studio/priority"]);
-	});
-
-	test("combines @slug with a trailing thinking level", () => {
-		const result = parseModelPattern("openrouter/z-ai/glm-4.7@cerebras:high", allModels);
-		expect(result.model?.id).toBe("z-ai/glm-4.7");
-		expect(result.thinkingLevel).toBe(Effort.High);
-		expect(openRouterOnly(result.model)).toEqual(["cerebras"]);
-	});
-
-	test("preserves @upstream when the slug also matches model tokens", () => {
-		const result = parseModelPattern("openrouter/deepseek/deepseek-v4-pro@deepseek:high", allModels);
-		expect(result.model?.id).toBe("deepseek/deepseek-v4-pro");
-		expect(result.thinkingLevel).toBe(Effort.High);
-		expect(result.upstream).toBe("deepseek");
-		expect(openRouterOnly(result.model)).toEqual(["deepseek"]);
+	test.each<[string, string, string[] | undefined, Level]>([
+		[GLM_CEREBRAS, "z-ai/glm-4.7", ["cerebras"], undefined],
+		["z-ai/glm-4.7@cerebras", "z-ai/glm-4.7", ["cerebras"], undefined],
+		[`${GLM_CEREBRAS}:high`, "z-ai/glm-4.7", ["cerebras"], Effort.High],
+		// Tiered slugs carry a path segment.
+		[
+			"openrouter/z-ai/glm-4.7@google-ai-studio/priority:high",
+			"z-ai/glm-4.7",
+			["google-ai-studio/priority"],
+			Effort.High,
+		],
+		// A slug that also matches model tokens is still the upstream.
+		["openrouter/deepseek/deepseek-v4-pro@deepseek:high", "deepseek/deepseek-v4-pro", ["deepseek"], Effort.High],
+		// Vertex ids legitimately contain `@`, and google-vertex is no aggregator.
+		["claude-opus-4-8@default", opus48.id, undefined, undefined],
+		["google-vertex/claude-opus-4-8@default", opus48.id, undefined, undefined],
+	])("%s", (pattern, id, only, thinkingLevel) => {
+		const result = parseModelPattern(pattern, [...allModels, opus48]);
+		expect(result.model?.id).toBe(id);
+		expect(openRouterOnly(result.model)).toEqual(only);
+		expect(result.upstream).toBe(only?.[0]);
+		expect(result.thinkingLevel).toBe(thinkingLevel);
 	});
 
 	test("routes Vercel AI Gateway models via vercelGatewayRouting", () => {
-		const gatewayModel: Model<"openai-completions"> = buildModel({
-			id: "zai/glm-4.7",
-			name: "GLM 4.7 (Gateway)",
-			api: "openai-completions",
-			provider: "vercel-ai-gateway",
-			baseUrl: "https://ai-gateway.vercel.sh/v1",
-			reasoning: true,
-			input: ["text"],
-			cost: { input: 1, output: 2, cacheRead: 0.1, cacheWrite: 1 },
-			contextWindow: 128000,
-			maxTokens: 8192,
-		});
-		const result = parseModelPattern("vercel-ai-gateway/zai/glm-4.7@cerebras", [gatewayModel]);
+		const gateway = mk("vercel-ai-gateway", "zai/glm-4.7", { api: "openai-completions", reasoning: true });
+		const result = parseModelPattern("vercel-ai-gateway/zai/glm-4.7@cerebras", [gateway]);
 		expect(result.model?.id).toBe("zai/glm-4.7");
-		expect(
-			(result.model?.compat as { vercelGatewayRouting?: { only?: string[] } } | undefined)?.vercelGatewayRouting
-				?.only,
-		).toEqual(["cerebras"]);
-		expect(openRouterOnly(result.model)).toBeUndefined();
-	});
-
-	test("does not split a model id that legitimately ends in @ (Vertex)", () => {
-		const vertexModel: Model<"anthropic-messages"> = buildModel({
-			id: "claude-opus-4-8@default",
-			name: "Claude Opus 4.8",
-			api: "anthropic-messages",
-			provider: "google-vertex",
-			baseUrl: "https://us-aiplatform.googleapis.com",
-			reasoning: true,
-			input: ["text"],
-			cost: { input: 15, output: 75, cacheRead: 1.5, cacheWrite: 18.75 },
-			contextWindow: 200000,
-			maxTokens: 32000,
-		});
-		const result = parseModelPattern("claude-opus-4-8@default", [vertexModel]);
-		expect(result.model?.id).toBe("claude-opus-4-8@default");
-		expect(result.upstream).toBeUndefined();
-		expect(openRouterOnly(result.model)).toBeUndefined();
-	});
-
-	test("resolves an exact non-aggregator provider id that ends in @ (Vertex)", () => {
-		const vertexModel: Model<"anthropic-messages"> = buildModel({
-			id: "claude-opus-4-8@default",
-			name: "Claude Opus 4.8",
-			api: "anthropic-messages",
-			provider: "google-vertex",
-			baseUrl: "https://us-aiplatform.googleapis.com",
-			reasoning: true,
-			input: ["text"],
-			cost: { input: 15, output: 75, cacheRead: 1.5, cacheWrite: 18.75 },
-			contextWindow: 200000,
-			maxTokens: 32000,
-		});
-		// The `@upstream` bypass must not swallow an exact provider-qualified id ending in `@`,
-		// because google-vertex is not an aggregator and the routing fallback would never
-		// resolve it, leaving the selector unmatched.
-		const result = parseModelPattern("google-vertex/claude-opus-4-8@default", [vertexModel]);
-		expect(result.model?.id).toBe("claude-opus-4-8@default");
-		expect(result.upstream).toBeUndefined();
+		expect(result.model?.compat).toMatchObject({ vercelGatewayRouting: { only: ["cerebras"] } });
 		expect(openRouterOnly(result.model)).toBeUndefined();
 	});
 
 	test("resolves a Vertex id written without the catalog's declared @revision only", () => {
-		const vertexModel = (id: string, provider = "google-vertex"): Model<Api> =>
-			buildModel({
-				id,
-				name: "Claude Opus 4.8",
-				api: "anthropic-messages",
-				provider,
-				baseUrl: "https://us-aiplatform.googleapis.com",
-				reasoning: true,
-				input: ["text"],
-				cost: { input: 15, output: 75, cacheRead: 1.5, cacheWrite: 18.75 },
-				contextWindow: 200000,
-				maxTokens: 32000,
-			});
-		expect(
-			parseModelPattern("google-vertex/claude-opus-4-8", [vertexModel("claude-opus-4-8@default")]).model?.id,
-		).toBe("claude-opus-4-8@default");
+		expect(parseModelPattern("google-vertex/claude-opus-4-8", [opus48]).model).toBe(opus48);
 		// `@bar` is part of a literal id, not a declared revision.
-		expect(parseModelPattern("google-vertex/foo", [vertexModel("foo@bar")]).model).toBeUndefined();
+		expect(parseModelPattern("google-vertex/foo", [vertex("foo@bar")]).model).toBeUndefined();
 		// Other providers declare no revision suffix.
 		expect(
-			parseModelPattern("custom/claude-opus-4-8", [vertexModel("claude-opus-4-8@default", "custom")]).model,
+			parseModelPattern("custom/claude-opus-4-8", [vertex("claude-opus-4-8@default", "custom")]).model,
 		).toBeUndefined();
 	});
 
-	test("a selector naming a catalog provider missing from the pool never matches another provider's raw ids", () => {
-		const openRouterGemini = buildModel({
-			id: "google/gemini-openrouter-only",
-			name: "Gemini 2.5 Pro",
-			api: "openai-completions",
-			provider: "openrouter",
-			baseUrl: "https://openrouter.ai/api/v1",
-			reasoning: true,
-			input: ["text"],
-			cost: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 1_000_000,
-			maxTokens: 65_536,
-		});
-		expect(parseModelPattern("google/gemini-openrouter", [openRouterGemini]).model).toBeUndefined();
-		// The exact raw id, which the google catalog does not carry, still resolves.
-		expect(parseModelPattern("google/gemini-openrouter-only", [openRouterGemini]).model?.provider).toBe("openrouter");
+	test("unpinning respects the policy provider, catalog order and live rule changes on the same pool", () => {
+		const provider = "test-revision-suffix";
+		const pool = ["FOO@PIN", "foo@pin"].map(id => ({ ...sonnet, provider: "gateway", providerType: provider, id }));
+		const find = (id: string) => resolveProviderModelReference("gateway", id, pool);
+		expect(find("foo")).toBeUndefined();
+		try {
+			setRuntimeProviderRule(provider, { "selector-revision-suffix": "@pin" });
+			expect(find("foo")).toBe(pool[0]);
+			expect(find("Foo@pin")).toBeUndefined(); // ambiguous raw id
+			expect(find("foo@pin")).toBe(pool[1]); // exact case still wins
+		} finally {
+			setRuntimeProviderRule(provider, undefined);
+		}
+		expect(find("foo")).toBeUndefined();
 	});
 
-	test("a catalog provider with no bundled rows still locks its prefix", () => {
-		const customOllamaId = buildModel({
-			id: "ollama/llama3-latest",
-			name: "Llama 3",
-			api: "openai-completions",
-			provider: "custom-gateway",
-			baseUrl: "https://gateway.example/v1",
-			reasoning: false,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 128_000,
-			maxTokens: 8_192,
-		});
-		expect(parseModelPattern("ollama/llama3", [customOllamaId]).model).toBeUndefined();
+	test("resolveCliModel keeps @upstream in the selector, also through a role alias, and carries compat", () => {
+		const direct = cli(GLM_CEREBRAS);
+		expect(direct.model?.id).toBe("z-ai/glm-4.7");
+		expect(direct.selector).toBe(GLM_CEREBRAS);
+		expect(openRouterOnly(direct.model)).toEqual(["cerebras"]);
+		const viaRole = cli("@smol", { settings: roles({ smol: GLM_CEREBRAS }) });
+		expect(viaRole.selector).toBe(GLM_CEREBRAS);
 	});
 
-	test("a registry provider with no models yet still locks its prefix", () => {
-		const routedProxyId = buildModel({
-			id: "proxy/foo-latest",
-			name: "Foo",
-			api: "openai-completions",
-			provider: "custom-gateway",
-			baseUrl: "https://gateway.example/v1",
-			reasoning: false,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 128_000,
-			maxTokens: 8_192,
-		});
-		// `proxy` is a discovery provider whose cache is still empty: no model and no catalog entry name it.
+	test.each(["@smol", "pi/smol"])("%s resolves an authenticated exact role before composing the catalog", cliModel => {
 		const registry = {
-			getAll: () => [routedProxyId],
-			getAvailable: () => [routedProxyId],
-			hasProvider: (provider: string) => provider === "proxy",
+			getAvailable: () => allModels,
+			getProviderModels: (provider: string) => allModels.filter(model => model.provider === provider),
+			getAll: (): never => {
+				throw new Error("composed full catalog");
+			},
 		};
-		expect(resolveCliModel({ cliModel: "proxy/foo", modelRegistry: registry }).model).toBeUndefined();
-		expect(resolveCliModel({ cliModel: "proxy/foo-latest", modelRegistry: registry }).model?.provider).toBe(
-			"custom-gateway",
-		);
-	});
-
-	test("ignores @slug on a non-aggregator model (no silent routing)", () => {
-		const result = parseModelPattern("gpt-4o@cerebras", allModels);
-		expect(result.model).toBeUndefined();
-	});
-
-	test("resolveCliModel round-trips @upstream in the selector and carries compat", () => {
-		const registry = { getAll: () => allModels, getAvailable: () => allModels } as unknown as Parameters<
-			typeof resolveCliModel
-		>[0]["modelRegistry"];
-		const result = resolveCliModel({ cliModel: "openrouter/z-ai/glm-4.7@cerebras", modelRegistry: registry });
-		expect(result.model?.id).toBe("z-ai/glm-4.7");
-		expect(result.selector).toBe("openrouter/z-ai/glm-4.7@cerebras");
-		expect(openRouterOnly(result.model)).toEqual(["cerebras"]);
-	});
-
-	test("resolveCliModel keeps a role alias's upstream pin in the selector", () => {
-		const registry = { getAll: () => allModels, getAvailable: () => allModels };
-		const settings = Settings.isolated({ modelRoles: { smol: "openrouter/z-ai/glm-4.7@cerebras" } });
-		const result = resolveCliModel({ cliModel: "@smol", modelRegistry: registry, settings });
-		expect(result.selector).toBe("openrouter/z-ai/glm-4.7@cerebras");
+		const settings = roles({ smol: "openrouter/z-ai/glm-4.7:high" });
+		const expected = cli(cliModel, {
+			settings,
+			modelRegistry: { ...registry, getProviderModels: undefined, getAll: () => allModels },
+		});
+		expect(expected).toMatchObject({ configuredRole: "smol", thinkingLevel: Effort.High });
+		expect(cli(cliModel, { settings, modelRegistry: registry })).toEqual(expected);
 	});
 
 	test("resolveCliModel routes an aggregator id the first-party provider also bundles", () => {
-		// `google/gemini-2.5-pro` is provider-locked to the bundled `google` provider when
-		// matched as a raw id; the explicit `openrouter/` prefix must unlock it so the
-		// tiered upstream selector reaches OpenRouter's copy.
-		const mirrored = buildModel({
-			id: "google/gemini-2.5-pro",
-			name: "Gemini 2.5 Pro",
-			api: "openai-completions",
-			provider: "openrouter",
-			baseUrl: "https://openrouter.ai/api/v1",
-			reasoning: true,
-			input: ["text"],
-			cost: { input: 1, output: 2, cacheRead: 0.1, cacheWrite: 1 },
-			contextWindow: 128000,
-			maxTokens: 8192,
-		});
-		const models = [...allModels, mirrored];
-		const registry = { getAll: () => models, getAvailable: () => models } as unknown as Parameters<
-			typeof resolveCliModel
-		>[0]["modelRegistry"];
-		const result = resolveCliModel({
-			cliModel: "openrouter/google/gemini-2.5-pro@google-ai-studio/priority",
-			modelRegistry: registry,
-		});
-		expect(result.error).toBeUndefined();
-		expect(result.model?.provider).toBe("openrouter");
-		expect(result.selector).toBe("openrouter/google/gemini-2.5-pro@google-ai-studio/priority");
+		// The raw id is provider-locked to bundled `google`; the explicit `openrouter/` prefix unlocks it.
+		const mirrored = mk("openrouter", "google/gemini-2.5-pro", { api: "openai-completions", reasoning: true });
+		const selector = "openrouter/google/gemini-2.5-pro@google-ai-studio/priority";
+		const result = cli(selector, { modelRegistry: registryOf([...allModels, mirrored]) });
+		expect(result).toMatchObject({ error: undefined, selector, model: { provider: "openrouter" } });
 		expect(openRouterOnly(result.model)).toEqual(["google-ai-studio/priority"]);
 	});
 });
 
 describe("filterAvailableModelsByEnabledPatterns", () => {
-	test("uses settings provider order for ordinary selectors in scopes and allow-lists", async () => {
-		const registry = { getAvailable: () => openaiGpt55Models };
-		const settings = Settings.isolated({ modelProviderOrder: ["openai", "openai-codex"] });
-		const scoped = await resolveModelScope(["gpt-5.5"], registry, undefined, settings);
-		const allowed = filterAvailableModelsByEnabledPatterns(openaiGpt55Models, ["gpt-5.5"], settings);
+	const filter = filterAvailableModelsByEnabledPatterns;
+	const routes = (models: Model<Api>[]) => models.map(model => route(model));
 
-		expect(scoped.map(entry => entry.model.provider)).toEqual(["openai"]);
-		expect(allowed.map(model => model.provider)).toEqual(["openai"]);
-	});
-
-	const models = mockModels as Model[];
-	test("returns all models when patterns is empty", () => {
-		expect(filterAvailableModelsByEnabledPatterns(models, [])).toEqual(models);
+	test.each<[string, Model<Api>[], string[], string[]]>([
+		["returns all models when patterns is empty", mockModels, [], [SONNET, "openai/gpt-4o"]],
+		["filters by exact provider/modelId", mockModels, [SONNET], [SONNET]],
+		["matches a bare model id across providers", mockModels, ["claude-sonnet-4-5"], [SONNET]],
+		["strips a :thinkingLevel suffix before matching", mockModels, [`${SONNET}:high`], [SONNET]],
+		["preserves colon-bearing OpenRouter ids", openRouterModels, [QWEN], [QWEN]],
+		["matches a bare slashful id without provider prefix", openRouterModels, [QWEN_ID], [QWEN]],
+		["evaluates globs against provider/modelId", mockModels, ["anthropic/*"], [SONNET]],
+		["evaluates globs against the bare model id", mockModels, ["claude-*"], [SONNET]],
+		["preserves literal :max in globs", maxSuffixModels, ["nanogpt/*:max"], ["nanogpt/coding-router:max"]],
+		["combines glob and exact patterns", mockModels, ["anthropic/*", "openai/gpt-4o"], [SONNET, "openai/gpt-4o"]],
+		["returns nothing when no pattern matches", mockModels, ["nonexistent-model"], []],
+		["does not coalesce explicit provider/id to Codex", gpt55Models, ["openai/gpt-5.5"], ["openai/gpt-5.5"]],
+	])("%s", (_, models, patterns, expected) => {
+		expect(routes(filter(models, patterns))).toEqual(expected);
 	});
 
 	test("resolves role aliases to the role's model when settings are provided", () => {
-		const settings = Settings.isolated({
-			modelRoles: { fable: "anthropic/claude-sonnet-4-5:high" },
-		});
-		const result = filterAvailableModelsByEnabledPatterns(models, ["@fable"], settings);
-		expect(result).toHaveLength(1);
-		expect(result[0].id).toBe("claude-sonnet-4-5");
+		expect(routes(filter(mockModels, ["@fable"], roles({ fable: `${SONNET}:high` })))).toEqual([SONNET]);
 	});
 
-	test("filters by exact provider/modelId", () => {
-		const result = filterAvailableModelsByEnabledPatterns(models, ["anthropic/claude-sonnet-4-5"]);
-		expect(result).toHaveLength(1);
-		expect(result[0].id).toBe("claude-sonnet-4-5");
-	});
-
-	test("filters by bare model id matching across providers", () => {
-		const result = filterAvailableModelsByEnabledPatterns(models, ["claude-sonnet-4-5"]);
-		expect(result).toHaveLength(1);
-		expect(result[0].provider).toBe("anthropic");
-	});
-
-	test("strips :thinkingLevel suffix before matching", () => {
-		const result = filterAvailableModelsByEnabledPatterns(models, ["anthropic/claude-sonnet-4-5:high"]);
-		expect(result).toHaveLength(1);
-		expect(result[0].id).toBe("claude-sonnet-4-5");
-	});
-
-	test("preserves colon-bearing OpenRouter ids (suffix is not a thinking level)", () => {
-		const openRouterModels = mockOpenRouterModels as Model[];
-		const result = filterAvailableModelsByEnabledPatterns(openRouterModels, ["openrouter/qwen/qwen3-coder:exacto"]);
-		expect(result).toHaveLength(1);
-		expect(result[0].id).toBe("qwen/qwen3-coder:exacto");
+	test("uses settings provider order for ordinary selectors in scopes and allow-lists", async () => {
+		const settings = Settings.isolated({ modelProviderOrder: ["openai", "openai-codex"] });
+		const scoped = await resolveModelScope(["gpt-5.5"], lookup(gpt55Models), undefined, settings);
+		expect(scoped.map(entry => entry.model.provider)).toEqual(["openai"]);
+		expect(filter(gpt55Models, ["gpt-5.5"], settings).map(model => model.provider)).toEqual(["openai"]);
 	});
 
 	test("keeps abbreviated Ollama tags usable after building CLI and enabledModels scopes", async () => {
-		const model = { ...mockModels[0], provider: "ollama", id: "qwen3:30b-a3b" };
-		const patterns = ["qwen3:30b"];
-		const registry = { getAvailable: () => [model] };
-		const scoped = await resolveModelScope(patterns, registry);
-		for (const allowed of [
-			scopeAllowList(scoped),
-			filterAvailableModelsByEnabledPatterns(registry.getAvailable(), patterns),
-		]) {
+		const model = { ...sonnet, provider: "ollama", id: "qwen3:30b-a3b" };
+		const scoped = await resolveModelScope(["qwen3:30b"], lookup([model]));
+		for (const allowed of [scopeAllowList(scoped), filter([model], ["qwen3:30b"])]) {
 			expect([...allowed]).toEqual([model]);
 			expect(parseModelPattern("qwen3:30b", allowed).model).toBe(model);
 			expect(parseModelPattern("qwen3:30b:high", allowed)).toMatchObject({
@@ -2997,207 +1360,103 @@ describe("filterAvailableModelsByEnabledPatterns", () => {
 		}
 	});
 
-	test("keeps distinct upstream pins on the free wire ID in CLI scopes and enabled-model lists", async () => {
-		const base = { ...mockOpenRouterModels[2], id: "qwen/qwen3-coder" };
+	describe("upstream pins on OpenRouter ids", () => {
+		const base = { ...glm47, id: "qwen/qwen3-coder" };
 		const free = { ...base, id: `${base.id}:free` };
-		const catalog = [free, base];
-		const cerebras = `openrouter/${free.id}@cerebras`;
-		const sambanova = `openrouter/${free.id}@sambanova`;
-		const patterns = [cerebras, sambanova, cerebras, `openrouter/${base.id}`];
-		const settings = Settings.isolated({ enabledModels: patterns });
-		const registry = { getAvailable: () => catalog };
-		const scoped = await resolveModelScope(patterns, registry);
-		for (const models of [
-			scoped.map(entry => entry.model),
-			await resolveAllowedModels(registry, settings),
-			filterAvailableModelsByEnabledPatterns(catalog, patterns),
-		]) {
-			expect(models.map(formatModelStringWithRouting)).toEqual([cerebras, sambanova, `openrouter/${base.id}`]);
-		}
-	});
-
-	test.each(["", "openrouter/"])("falls through a conflicting free pin with provider prefix %j", prefix => {
-		const base = { ...mockOpenRouterModels[2], id: "qwen/qwen3-coder" };
-		const free = { ...base, id: `${base.id}:free` };
-		const allowedFree = `openrouter/${free.id}@cerebras`;
-		const allowed = filterAvailableModelsByEnabledPatterns(
-			[base, free],
-			[`openrouter/${base.id}@sambanova`, allowedFree],
-		);
-		const resolved = resolveModelRoleValue(`${prefix}${free.id}@sambanova,${allowedFree}`, allowed);
-		expect(resolved.model && formatModelStringWithRouting(resolved.model)).toBe(allowedFree);
-		expect(resolved.matchedPatternIndex).toBe(1);
-	});
-
-	test("prefers an allowed exact pin over the bare model with the same ID", () => {
-		const bare = mockOpenRouterModels[2];
-		const selector = `openrouter/${bare.id}`;
-		const pinned = buildModel({
-			...bare,
+		const selector = `openrouter/${glm47.id}`;
+		const pinnedGlm = buildModel({
+			...glm47,
 			api: "openai-completions",
 			compat: { openRouterRouting: { only: ["cerebras"], order: ["cerebras"] } },
 		});
-		const allowed = scopeAllowList([{ model: bare }, { model: pinned }]);
-		const exactPin = resolveModelRoleValue(`${selector}@cerebras:high`, allowed);
-		expect(exactPin.model?.compat).toMatchObject({ openRouterRouting: { only: ["cerebras"], order: ["cerebras"] } });
-		expect(exactPin.thinkingLevel).toBe(Effort.High);
-		const fromBare = resolveModelRoleValue(`${selector}@sambanova`, allowed);
-		expect(fromBare.model && formatModelStringWithRouting(fromBare.model)).toBe(`${selector}@sambanova`);
-	});
+		const routeIn = (scope: Model<Api>[], pattern: string) => route(resolveModelRoleValue(pattern, scope).model);
 
-	test("an allow-list listing a model unpinned and pinned resolves each selector to its own route", () => {
-		const bare = mockOpenRouterModels[2];
-		const selector = `openrouter/${bare.id}`;
-		const scope = filterAvailableModelsByEnabledPatterns([bare], [`${selector}@cerebras`, selector]);
-		const route = (pattern: string) => {
-			const { model } = resolveModelRoleValue(pattern, scope);
-			return model && formatModelStringWithRouting(model);
-		};
-		expect(route(selector)).toBe(selector);
-		expect(route(bare.id)).toBe(selector);
-		expect(route(`${selector}@cerebras`)).toBe(`${selector}@cerebras`);
-		expect(route(`${selector}@groq`)).toBe(`${selector}@groq`);
+		test("keeps distinct upstream pins on the free wire ID in CLI scopes and enabled-model lists", async () => {
+			const cerebras = `openrouter/${free.id}@cerebras`;
+			const sambanova = `openrouter/${free.id}@sambanova`;
+			const patterns = [cerebras, sambanova, cerebras, `openrouter/${base.id}`];
+			const registry = lookup([free, base]);
+			const scoped = await resolveModelScope(patterns, registry);
+			for (const models of [
+				scoped.map(entry => entry.model),
+				await resolveAllowedModels(registry, Settings.isolated({ enabledModels: patterns })),
+				filter([free, base], patterns),
+			]) {
+				expect(routes(models)).toEqual([cerebras, sambanova, `openrouter/${base.id}`]);
+			}
+		});
+
+		test.each(["", "openrouter/"])("falls through a conflicting free pin with provider prefix %j", prefix => {
+			const allowedFree = `openrouter/${free.id}@cerebras`;
+			const allowed = filter([base, free], [`openrouter/${base.id}@sambanova`, allowedFree]);
+			const resolved = resolveModelRoleValue(`${prefix}${free.id}@sambanova,${allowedFree}`, allowed);
+			expect(route(resolved.model)).toBe(allowedFree);
+			expect(resolved.matchedPatternIndex).toBe(1);
+		});
+
+		test("prefers an allowed exact pin over the bare model with the same ID", () => {
+			const allowed = scopeAllowList([{ model: glm47 }, { model: pinnedGlm }]);
+			const exactPin = resolveModelRoleValue(`${selector}@cerebras:high`, allowed);
+			expect(exactPin.model?.compat).toMatchObject({
+				openRouterRouting: { only: ["cerebras"], order: ["cerebras"] },
+			});
+			expect(exactPin.thinkingLevel).toBe(Effort.High);
+			expect(routeIn(allowed, `${selector}@sambanova`)).toBe(`${selector}@sambanova`);
+		});
+
+		test("an allow-list listing a model unpinned and pinned resolves each selector to its own route", () => {
+			const scope = filter([glm47], [`${selector}@cerebras`, selector]);
+			expect(routeIn(scope, selector)).toBe(selector);
+			expect(routeIn(scope, glm47.id)).toBe(selector);
+			expect(routeIn(scope, `${selector}@cerebras`)).toBe(`${selector}@cerebras`);
+			expect(routeIn(scope, `${selector}@groq`)).toBe(`${selector}@groq`);
+		});
+
+		test("an allow-list keeps its pin while the open catalog re-pins the same selector", () => {
+			const scope = filter([glm47, pinnedGlm], [`${selector}@cerebras`]);
+			expect(routeIn(scope, `${selector}@sambanova`)).toBeUndefined();
+			expect(routeIn([pinnedGlm], `${selector}@sambanova`)).toBe(`${selector}@sambanova`);
+		});
+
+		test("a scope constrains pins but not OpenRouter wire variants", () => {
+			const open = filter([glm47], [selector]);
+			expect(routeIn(open, `${selector}:free`)).toBe(`${selector}:free`);
+			expect(routeIn(open, `${selector}:free@cerebras`)).toBe(`${selector}:free@cerebras`);
+			const pinned = filter([glm47], [`${selector}@cerebras`]);
+			expect(routeIn(pinned, `${selector}:free`)).toBe(`${selector}:free@cerebras`);
+			expect(routeIn(pinned, `${selector}:free@sambanova`)).toBeUndefined();
+		});
 	});
 
 	test("an allow-list keeps a literal `@` ID whose selector carries an invalid suffix", () => {
-		const vertexModel = buildModel({
-			id: "claude-opus-4-8@default",
-			name: "Claude Opus 4.8",
-			api: "anthropic-messages",
-			provider: "google-vertex",
-			baseUrl: "https://us-aiplatform.googleapis.com",
-			reasoning: true,
-			input: ["text"],
-			cost: { input: 15, output: 75, cacheRead: 1.5, cacheWrite: 18.75 },
-			contextWindow: 200000,
-			maxTokens: 32000,
-		});
-		const scope = filterAvailableModelsByEnabledPatterns([vertexModel], ["google-vertex/claude-opus-4-8@default"]);
+		const scope = filter([mk("google-vertex", "claude-opus-4-8@default")], ["google-vertex/claude-opus-4-8@default"]);
 		const resolved = resolveModelRoleValue("google-vertex/claude-opus-4-8@default:bogus", scope);
 		expect(resolved.model?.id).toBe("claude-opus-4-8@default");
 		expect(resolved.warning).toContain('Invalid thinking level "bogus"');
 	});
 
-	test("an allow-list keeps its pin while the open catalog re-pins the same selector", () => {
-		const bare = mockOpenRouterModels[2];
-		const selector = `openrouter/${bare.id}@sambanova`;
-		const pinned = buildModel({
-			...bare,
-			api: "openai-completions",
-			compat: { openRouterRouting: { only: ["cerebras"], order: ["cerebras"] } },
-		});
-		const scope = filterAvailableModelsByEnabledPatterns([bare, pinned], [`openrouter/${bare.id}@cerebras`]);
-		expect(resolveModelRoleValue(selector, scope).model).toBeUndefined();
-		const open = resolveModelRoleValue(selector, [pinned]);
-		expect(open.model && formatModelStringWithRouting(open.model)).toBe(selector);
-	});
-
-	test("matches bare OpenRouter-style model id with slash but no provider prefix", () => {
-		const openRouterModels = mockOpenRouterModels as Model[];
-		const result = filterAvailableModelsByEnabledPatterns(openRouterModels, ["qwen/qwen3-coder:exacto"]);
-		expect(result).toHaveLength(1);
-		expect(result[0].id).toBe("qwen/qwen3-coder:exacto");
-		expect(result[0].provider).toBe("openrouter");
-	});
-
-	test("evaluates glob patterns against provider/modelId", () => {
-		const result = filterAvailableModelsByEnabledPatterns(models, ["anthropic/*"]);
-		expect(result).toHaveLength(1);
-		expect(result[0].provider).toBe("anthropic");
-	});
-	test("preserves literal :max in enabledModels globs", () => {
-		const result = filterAvailableModelsByEnabledPatterns(mockMaxSuffixModels, ["nanogpt/*:max"]);
-		expect(result).toHaveLength(1);
-		expect(result[0].id).toBe("coding-router:max");
-	});
-
-	test("evaluates glob patterns against bare model id", () => {
-		const result = filterAvailableModelsByEnabledPatterns(models, ["claude-*"]);
-		expect(result).toHaveLength(1);
-		expect(result[0].id).toBe("claude-sonnet-4-5");
-	});
-
-	test("applies glob and exact patterns together", () => {
-		const result = filterAvailableModelsByEnabledPatterns(models, ["anthropic/*", "openai/gpt-4o"]);
-		expect(result).toHaveLength(2);
-	});
-
-	test("returns empty list when no pattern matches (misconfiguration)", () => {
-		const result = filterAvailableModelsByEnabledPatterns(models, ["nonexistent-model"]);
-		expect(result).toHaveLength(0);
-	});
-
-	test("keeps synthetic Bedrock inference profile matches", () => {
-		const bedrockModels = [createBedrockDefaultModel()];
-		const profileArn = "arn:aws:bedrock:us-east-2:1234567890:application-inference-profile/company-opus-48";
-
-		const result = filterAvailableModelsByEnabledPatterns(bedrockModels, [`amazon-bedrock/${profileArn}`]);
-
-		expect(result).toHaveLength(1);
-		expect(result[0].provider).toBe("amazon-bedrock");
-		expect(result[0].id).toBe(profileArn);
-		expect(result[0].reasoning).toBe(false);
-	});
-
-	test("a provider-wide scope still resolves an unlisted Bedrock inference profile", () => {
-		const scope = filterAvailableModelsByEnabledPatterns([createBedrockDefaultModel()], ["amazon-bedrock/*"]);
-		const profileArn = "arn:aws:bedrock:us-east-2:1234567890:application-inference-profile/company-opus-48";
-		expect(resolveModelRoleValue(`amazon-bedrock/${profileArn}`, scope).model?.id).toBe(profileArn);
-	});
-
-	test("a scope constrains pins but not OpenRouter wire variants", () => {
-		const bare = mockOpenRouterModels[2];
-		const selector = `openrouter/${bare.id}`;
-		const route = (scope: Model<Api>[], pattern: string) => {
-			const { model } = resolveModelRoleValue(pattern, scope);
-			return model && formatModelStringWithRouting(model);
-		};
-		const open = filterAvailableModelsByEnabledPatterns([bare], [selector]);
-		expect(route(open, `${selector}:free`)).toBe(`${selector}:free`);
-		expect(route(open, `${selector}:free@cerebras`)).toBe(`${selector}:free@cerebras`);
-		const pinned = filterAvailableModelsByEnabledPatterns([bare], [`${selector}@cerebras`]);
-		expect(route(pinned, `${selector}:free`)).toBe(`${selector}:free@cerebras`);
-		expect(route(pinned, `${selector}:free@sambanova`)).toBeUndefined();
-	});
-
-	test("resolveAllowedModels keeps synthetic Bedrock inference profile matches", async () => {
-		const bedrockModels = [createBedrockDefaultModel()];
-		const profileArn = "arn:aws:bedrock:us-east-2:1234567890:application-inference-profile/company-opus-48";
-		const settings = Settings.isolated({ enabledModels: [profileArn] });
-
-		const result = await resolveAllowedModels(
-			{
-				getAvailable: () => bedrockModels,
-			},
-			settings,
-		);
-
-		expect(result).toHaveLength(1);
-		expect(result[0].provider).toBe("amazon-bedrock");
-		expect(result[0].id).toBe(profileArn);
-		expect(result[0].reasoning).toBe(false);
-	});
-	test("does not coalesce explicit provider/id patterns to Codex (regression for enabledModels)", () => {
-		const result = filterAvailableModelsByEnabledPatterns(openaiGpt55Models, ["openai/gpt-5.5"]);
-		expect(result).toHaveLength(1);
-		expect(result[0].provider).toBe("openai");
-		expect(result[0].id).toBe("gpt-5.5");
+	test("keeps synthetic Bedrock inference profiles in allow-lists and provider-wide scopes", async () => {
+		const template = bedrock();
+		const synthetic = (models: Model<Api>[]) => models.map(model => [route(model), model.reasoning]);
+		const expected = [[`amazon-bedrock/${PROFILE_ARN}`, false]];
+		expect(synthetic(filter([template], [`amazon-bedrock/${PROFILE_ARN}`]))).toEqual(expected);
+		const enabled = Settings.isolated({ enabledModels: [PROFILE_ARN] });
+		expect(synthetic(await resolveAllowedModels(lookup([template]), enabled))).toEqual(expected);
+		// A provider-wide scope resolves unlisted profiles and strips a :max thinking suffix.
+		const scope = filter([template], ["amazon-bedrock/*"]);
+		expect(resolveModelRoleValue(`amazon-bedrock/${PROFILE_ARN}`, scope).model?.id).toBe(PROFILE_ARN);
+		const haiku = "arn:aws:bedrock:us-east-2:123456789012:inference-profile/global.anthropic.claude-haiku-5-5";
+		expect(resolveModelRoleValue(`amazon-bedrock/${haiku}:max`, scope).model?.id).toBe(haiku);
 	});
 });
 
 describe("effort-tier variant aliases", () => {
-	const variantModels: Model<Api>[] = [
-		buildModel({
-			id: "gemini-3.5-flash",
+	const google = { api: "google-generative-ai" } as const;
+	const variantModels = [
+		mk("google", "gemini-3.5-flash", {
+			...google,
 			requestModelId: "gemini-3.5-flash-extra-low",
-			name: "Gemini 3.5 Flash",
-			api: "google-gemini-cli",
-			provider: "google-antigravity",
-			baseUrl: "https://daily-cloudcode-pa.googleapis.com",
-			reasoning: true,
-			thinking: {
-				mode: "google-level",
-				efforts: [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High],
+			...think("google-level", MIN_HIGH, {
 				effortRouting: {
 					off: "gemini-3.5-flash-extra-low",
 					[Effort.Minimal]: "gemini-3-flash-agent",
@@ -3206,175 +1465,97 @@ describe("effort-tier variant aliases", () => {
 					[Effort.High]: "gemini-3.5-flash-low",
 				},
 				suppressWhenOff: true,
-			},
-			input: ["text", "image"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 1_048_576,
-			maxTokens: 65_535,
+			}),
 		}),
-		// Live legacy model whose id is also a recycled alias of the family —
-		// exact matches must keep winning while it exists.
-		buildModel({
-			id: "gemini-3-flash",
-			name: "Gemini 3 Flash",
-			api: "google-gemini-cli",
-			provider: "google-antigravity",
-			baseUrl: "https://daily-cloudcode-pa.googleapis.com",
-			reasoning: true,
-			thinking: { mode: "google-level", efforts: [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High] },
-			input: ["text", "image"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 1_048_576,
-			maxTokens: 65_535,
-		}),
+		// Live legacy model whose id is also a recycled alias of the family: exact matches keep winning.
+		mk("google", "gemini-3-flash", { ...google, ...think("google-level", MIN_HIGH) }),
 		// Auto-derived pair target on a provider without a hand table.
-		buildModel({
-			id: "kimi-k2",
-			name: "Kimi K2",
-			api: "openai-completions",
-			provider: "venice",
-			baseUrl: "https://api.venice.ai/api/v1",
-			reasoning: true,
-			thinking: { mode: "budget", efforts: [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High] },
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 128_000,
-			maxTokens: 8_192,
-		}),
+		mk("venice", "kimi-k2", { api: "openai-completions", ...think("budget", MIN_HIGH) }),
 	];
 
-	test("provider-qualified retired tier ids preserve their routed effort", () => {
-		const result = parseModelPattern("google-antigravity/gemini-3.5-flash-low", variantModels);
-		expect(result.model?.id).toBe("gemini-3.5-flash");
-		expect(result.thinkingLevel).toBe(Effort.High);
+	test.each<[string, Level]>([
+		// Retired tier ids keep their routed effort; the default wire id shared by several levels sets none.
+		["google/gemini-3.5-flash-low", Effort.High],
+		["google/gemini-3.5-flash-extra-low", undefined],
+		["google/gemini-3.5-flash-low:high", Effort.High],
+	])("%s resolves to the collapsed family", (pattern, thinkingLevel) => {
+		expect(parseModelPattern(pattern, variantModels)).toMatchObject({
+			model: { id: "gemini-3.5-flash" },
+			thinkingLevel,
+			explicitThinkingLevel: thinkingLevel !== undefined,
+		});
 	});
 
-	test("the default wire id shared by several levels leaves the thinking level unset", () => {
-		const result = parseModelPattern("google-antigravity/gemini-3.5-flash-extra-low", variantModels);
-		expect(result.model?.id).toBe("gemini-3.5-flash");
-		expect(result.thinkingLevel).toBeUndefined();
-		expect(result.explicitThinkingLevel).toBe(false);
-	});
-
-	test("retired tier ids keep explicit :level suffixes", () => {
-		const result = parseModelPattern("google-antigravity/gemini-3.5-flash-low:high", variantModels);
-		expect(result.model?.id).toBe("gemini-3.5-flash");
-		expect(result.thinkingLevel).toBe(Effort.High);
-	});
-
-	test("bare retired tier ids resolve through the alias table", () => {
-		const result = parseModelPattern("gemini-3.5-flash-extra-low", variantModels);
-		expect(result.model?.id).toBe("gemini-3.5-flash");
-		expect(result.model?.provider).toBe("google-antigravity");
-	});
-
-	test("live models always beat recycled aliases", () => {
-		const result = parseModelPattern("google-antigravity/gemini-3-flash", variantModels);
-		expect(result.model?.id).toBe("gemini-3-flash");
-	});
-
-	test("consumed X-thinking twins resolve via the grammar fallback", () => {
+	test("live models beat recycled aliases and consumed X-thinking twins resolve via the grammar fallback", () => {
+		expect(parseModelPattern("google/gemini-3-flash", variantModels).model?.id).toBe("gemini-3-flash");
 		expect(parseModelPattern("venice/kimi-k2-thinking", variantModels).model?.id).toBe("kimi-k2");
 		expect(parseModelPattern("kimi-k2-thinking", variantModels).model?.id).toBe("kimi-k2");
 	});
 });
 
 describe("Devin selector parity", () => {
-	const devinModel = (id: string, overrides: Partial<Model<"devin-agent">> = {}): Model<Api> =>
-		buildModel({
-			id,
-			name: id,
+	/** Collapsed Devin family; its request model id is the first effort route. */
+	const devin = (
+		id: string,
+		efforts?: Effort[],
+		effortRouting?: Partial<Record<Effort, string>>,
+		defaultLevel?: Effort,
+	) =>
+		mk("devin", id, {
 			api: "devin-agent",
-			provider: "devin",
-			baseUrl: "https://server.codeium.com",
 			reasoning: true,
-			input: ["text", "image"],
 			supportsTools: true,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 200_000,
-			maxTokens: 64_000,
-			...overrides,
+			...(efforts &&
+				effortRouting && {
+					requestModelId: Object.values(effortRouting)[0],
+					thinking: { mode: "effort", efforts, effortRouting, defaultLevel, requiresEffort: true },
+				}),
 		});
-
-	const devinModels: Model<Api>[] = [
-		devinModel("claude-opus-5", {
-			requestModelId: "claude-opus-5-low",
-			thinking: {
-				mode: "effort",
-				efforts: [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max],
-				effortRouting: {
-					[Effort.Low]: "claude-opus-5-low",
-					[Effort.XHigh]: "claude-opus-5-xhigh",
-				},
-				requiresEffort: true,
-			},
+	const devinModels = [
+		devin("claude-opus-5", [...LOW_XHIGH, Effort.Max], {
+			[Effort.Low]: "claude-opus-5-low",
+			[Effort.XHigh]: "claude-opus-5-xhigh",
 		}),
 		// Fuzzy-match decoy: `opus` must not land here.
-		devinModel("claude-opus-4-6"),
-		devinModel("swe-1-7-lightning", {
-			requestModelId: "swe-1-7-lightning-medium",
-			thinking: {
-				mode: "effort",
-				efforts: [Effort.Medium, Effort.Max],
-				effortRouting: {
-					[Effort.Medium]: "swe-1-7-lightning-medium",
-					[Effort.Max]: "swe-1-7-lightning",
-				},
-				defaultLevel: Effort.Medium,
-				requiresEffort: true,
-			},
-		}),
-		devinModel("gemini-3-7-flash", {
-			requestModelId: "gemini-3-7-flash-medium",
-			thinking: {
-				mode: "effort",
-				efforts: [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High],
-				effortRouting: {
-					[Effort.Medium]: "gemini-3-7-flash-medium",
-					[Effort.High]: "gemini-3-7-flash-high",
-				},
-				defaultLevel: Effort.Medium,
-				requiresEffort: true,
-			},
-		}),
-		// A family that only exists in the live catalog: collapsed at discovery
-		// time, so no hand-table alias covers its wire ids.
-		devinModel("claude-mythos-9", {
-			requestModelId: "claude-mythos-9-medium",
-			thinking: {
-				mode: "effort",
-				efforts: [Effort.Medium, Effort.High],
-				effortRouting: {
-					[Effort.Medium]: "claude-mythos-9-medium",
-					[Effort.High]: "claude-mythos-9-high",
-				},
-				requiresEffort: true,
-			},
+		devin("claude-opus-4-6"),
+		devin(
+			"swe-1-7-lightning",
+			[Effort.Medium, Effort.Max],
+			{ [Effort.Medium]: "swe-1-7-lightning-medium", [Effort.Max]: "swe-1-7-lightning" },
+			Effort.Medium,
+		),
+		devin(
+			"gemini-3-7-flash",
+			MIN_HIGH,
+			{ [Effort.Medium]: "gemini-3-7-flash-medium", [Effort.High]: "gemini-3-7-flash-high" },
+			Effort.Medium,
+		),
+		// Live-catalog-only family collapsed at discovery: no hand-table alias covers its wire ids.
+		devin("claude-mythos-9", [Effort.Medium, Effort.High], {
+			[Effort.Medium]: "claude-mythos-9-medium",
+			[Effort.High]: "claude-mythos-9-high",
 		}),
 	];
 
-	test("provider-scoped native aliases beat fuzzy id matches", () => {
+	test("bare retired tier ids, native aliases and dotted spellings resolve to the logical id", () => {
+		expect(route(parseModelPattern("claude-opus-5-xhigh", devinModels).model)).toBe("devin/claude-opus-5");
+		// Provider-scoped native aliases beat fuzzy id matches.
 		expect(parseModelPattern("devin/opus", devinModels).model?.id).toBe("claude-opus-5");
 		expect(parseModelPattern("devin/swe", devinModels).model?.id).toBe("swe-1-7-lightning");
 		expect(parseModelPattern("devin/gemini", devinModels).model?.id).toBe("gemini-3-7-flash");
-		const withLevel = parseModelPattern("devin/opus:high", devinModels);
-		expect(withLevel.model?.id).toBe("claude-opus-5");
-		expect(withLevel.thinkingLevel).toBe(Effort.High);
-	});
-
-	test("dotted native spellings resolve to the hyphenated logical id", () => {
+		expect(parseModelPattern("devin/opus:high", devinModels)).toMatchObject({
+			model: { id: "claude-opus-5" },
+			thinkingLevel: Effort.High,
+		});
 		expect(parseModelPattern("devin/gemini-3.7-flash", devinModels).model?.id).toBe("gemini-3-7-flash");
 		expect(parseModelPattern("devin/swe-1.7-lightning", devinModels).model?.id).toBe("swe-1-7-lightning");
 	});
 
-	test("raw effort-route wire ids resolve to their collapsed model, provider-scoped", () => {
+	test("raw effort-route wire ids resolve to their collapsed model, provider-scoped, unless a live raw model exists", () => {
 		expect(resolveProviderModelReference("devin", "claude-mythos-9-high", devinModels)?.id).toBe("claude-mythos-9");
 		expect(resolveProviderModelReference("devin", "gemini-3-7-flash-high", devinModels)?.id).toBe("gemini-3-7-flash");
 		expect(resolveProviderModelReference("openai", "claude-mythos-9-high", devinModels)).toBeUndefined();
-	});
-
-	test("a live raw model still wins over the collapsed carrier routing to it", () => {
-		const withRaw = [...devinModels, devinModel("claude-mythos-9-high")];
+		const withRaw = [...devinModels, devin("claude-mythos-9-high")];
 		expect(resolveProviderModelReference("devin", "claude-mythos-9-high", withRaw)?.id).toBe("claude-mythos-9-high");
 	});
 });

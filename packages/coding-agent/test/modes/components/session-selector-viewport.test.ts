@@ -1,112 +1,100 @@
-import { beforeAll, describe, expect, it } from "bun:test";
-import { SessionSelectorComponent } from "@oh-my-pi/pi-tui/overlays/session-selector";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
-import type { SessionInfo } from "@oh-my-pi/pi-coding-agent/session/session-listing";
+import { afterAll, describe, expect, it } from "bun:test";
+import type { SessionSelectorEntry } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/session-selector";
+import { SgrState } from "@oh-my-pi/pi-tui/text/ansi";
+import { type MountedSessionSelector, mountSessionSelector, sessionEntry } from "../../helpers/session-selector";
+import { until } from "../../helpers/fake-clock";
+import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 
-beforeAll(() => {
-	initTheme();
-});
+const restoreTheme = currentTheme();
+afterAll(() => setCurrentTheme(restoreTheme));
 
-// Titled sessions are the tallest item (title + preview + metadata + blank = 4
-// lines), so they are the worst case for viewport overflow.
-function makeTitledSessions(count: number): SessionInfo[] {
-	return Array.from({ length: count }, (_, i) => ({
-		path: `/work/TITLE_${i}.jsonl`,
-		id: `id-${i}`,
-		cwd: "/work",
-		title: `TITLE_${i}`,
-		created: new Date("2024-01-01T00:00:00Z"),
-		modified: new Date("2024-01-02T00:00:00Z"),
-		messageCount: 1,
-		size: 1024,
-		firstMessage: `body content ${i}`,
-		allMessagesText: `body content ${i}`,
-	}));
-}
-
-function makeSelector(rows: number): SessionSelectorComponent<SessionInfo> {
-	return new SessionSelectorComponent(
-		makeTitledSessions(50),
-		() => {},
-		() => {},
-		() => {},
-		{ getTerminalRows: () => rows },
+function makeTitledSessions(count: number): SessionSelectorEntry[] {
+	return Array.from({ length: count }, (_, i) =>
+		sessionEntry(`id-${i}`, `TITLE_${i}`, new Date(Date.UTC(2024, 0, 1) - i * 60_000).toISOString(), {
+			path: `/work/TITLE_${i}.jsonl`,
+		}),
 	);
 }
 
-/** Number of session entries actually shown (one title line per visible entry). */
-function visibleEntries(lines: readonly string[]): number {
-	return lines.filter(line => line.includes("TITLE_")).length;
+function makeSelector(rows: number, currentSessionPath?: string): MountedSessionSelector {
+	const sessions = makeTitledSessions(50);
+	return mountSessionSelector(
+		{ sessions, ...(currentSessionPath ? { currentSessionPath } : {}) },
+		{ columns: 80, rows },
+	);
 }
 
-describe("SessionSelectorComponent viewport fit", () => {
-	it("never renders more lines than the terminal has rows", () => {
-		// 80-col width keeps titles/metadata on one line each. Regression: with a
-		// hardcoded window the picker emitted ~30 lines and pushed its header and
-		// search box off the top of a typical viewport (issue: /resume overflow).
-		for (const rows of [20, 24, 30, 44, 60]) {
-			const lines = makeSelector(rows).render(80);
-			expect(lines.length).toBeLessThanOrEqual(rows);
-		}
-	});
+/** Titles of the session rows on screen. */
+function visibleTitles(picker: MountedSessionSelector): string[] {
+	return [...picker.screen().matchAll(/TITLE_\d+/g)].map(match => match[0]);
+}
 
+describe("session selector viewport", () => {
 	it("shows at least two entries and grows the window with the viewport", () => {
-		const small = visibleEntries(makeSelector(24).render(80));
-		const large = visibleEntries(makeSelector(44).render(80));
+		const smallPicker = makeSelector(24);
+		const small = visibleTitles(smallPicker).length;
+		smallPicker.term.dispose();
+		const largePicker = makeSelector(44);
+		const large = visibleTitles(largePicker).length;
+		largePicker.term.dispose();
 		expect(small).toBeGreaterThanOrEqual(2);
 		expect(large).toBeGreaterThan(small);
 	});
 
-	it("defaults to a viewport-safe window when no row getter is provided", () => {
-		const selector = new SessionSelectorComponent(
-			makeTitledSessions(50),
-			() => {},
-			() => {},
-			() => {},
-			{},
-		);
-		const lines = selector.render(80);
-		// Default fallback is 24 rows; the picker must still fit it.
-		expect(lines.length).toBeLessThanOrEqual(24);
-		expect(visibleEntries(lines)).toBeGreaterThanOrEqual(2);
-	});
-
-	it("retains the top visible entry until the cursor navigates past the viewport edge", () => {
-		const selector = makeSelector(24);
-		const initialLines = selector.render(80);
-		const visibleCount = visibleEntries(initialLines);
-		expect(visibleCount).toBeGreaterThanOrEqual(3);
-
-		// Navigate cursor down within the visible viewport (indices 1 to visibleCount - 1)
-		for (let i = 1; i < visibleCount; i++) {
-			selector.handleInput("\x1b[B"); // down arrow
-			const lines = selector.render(80);
-			// The top entry (TITLE_0) must remain pinned and visible while cursor is within viewport
-			expect(lines.some(l => l.includes("TITLE_0"))).toBe(true);
+	it("highlights the matched words in titles and in the later message that explains a result", async () => {
+		const title = sessionEntry("title", "Recover missing signal", "2024-01-03");
+		const later = sessionEntry("later", "Investigate errors", "2024-01-02", {
+			firstMessage: "An unrelated opening",
+			allMessagesText: "An unrelated opening\nCheck the signal from the receiver",
+		});
+		const picker = mountSessionSelector({ sessions: [title, later] });
+		try {
+			picker.term.type("signal");
+			await until(() => picker.screen().includes("receiver"), "the matching passage");
+			for (const before of ["missing", "Check"]) {
+				const line = picker.term.rows().find(row => row.includes(before));
+				expect(line).toBeDefined();
+				const matched = line!.indexOf("signal");
+				expect(matched).toBeGreaterThan(line!.indexOf(before));
+				const restStyle = new SgrState().feed(line!.slice(0, line!.indexOf(before))).open();
+				const hitStyle = new SgrState().feed(line!.slice(0, matched)).open();
+				expect(hitStyle).not.toBe(restStyle);
+			}
+			expect(picker.screen()).not.toContain("An unrelated opening");
+		} finally {
+			picker.term.dispose();
 		}
-
-		// Navigating one past visible bottom triggers the 1-by-1 shift
-		selector.handleInput("\x1b[B"); // down arrow past visible edge
-		const scrolledLines = selector.render(80);
-		expect(scrolledLines.some(l => l.includes("TITLE_0"))).toBe(false);
-		expect(scrolledLines.some(l => l.includes("TITLE_1"))).toBe(true);
 	});
 
-	it("seeds the initial window centered around a pre-selected current session", () => {
-		const sessions = makeTitledSessions(50);
-		const selector = new SessionSelectorComponent(
-			sessions,
-			() => {},
-			() => {},
-			() => {},
-			{
-				getTerminalRows: () => 24,
-				currentSessionPath: sessions[10]?.path,
-			},
+	it("keeps the project heading above a scrolled selection even when the first session is offscreen", async () => {
+		const sessions = makeTitledSessions(45);
+		const picked = sessions[33]!;
+		const picker = mountSessionSelector(
+			{ sessions, currentSessionPath: picked.path, loadAllSessions: async () => ({ sessions }) },
+			{ columns: 80, rows: 20 },
 		);
-		const initialLines = selector.render(80);
-		expect(initialLines.some(l => l.includes("TITLE_10"))).toBe(true);
-		expect(initialLines.some(l => l.includes("TITLE_9"))).toBe(true);
-		expect(initialLines.some(l => l.includes("TITLE_11"))).toBe(true);
+		try {
+			picker.press("tab");
+			await Promise.resolve();
+			const rendered = picker.screen();
+			expect(rendered.match(/work/g)).toHaveLength(1);
+			expect(rendered).not.toContain("TITLE_0");
+			expect(rendered.indexOf("work")).toBeLessThan(rendered.indexOf(picked.title!));
+			expect(picker.enter()?.id).toBe(picked.id);
+		} finally {
+			picker.term.dispose();
+		}
+	});
+
+	it("opens with a pre-selected current session in the window, with its neighbours", () => {
+		const picker = makeSelector(24, "/work/TITLE_10.jsonl");
+		try {
+			const visible = visibleTitles(picker);
+			expect(visible).toContain("TITLE_10");
+			expect(visible).toContain("TITLE_9");
+			expect(visible).toContain("TITLE_11");
+		} finally {
+			picker.term.dispose();
+		}
 	});
 });

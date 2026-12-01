@@ -5,7 +5,7 @@ use std::{
 	fs, io,
 	os::windows::{
 		ffi::{OsStrExt, OsStringExt},
-		fs::OpenOptionsExt,
+		fs::{FileExt, OpenOptionsExt},
 		io::{AsRawHandle, IntoRawHandle},
 	},
 	path::{Path, PathBuf},
@@ -212,6 +212,38 @@ pub(crate) fn file_id_of(file: &fs::File) -> io::Result<FileId> {
 		return Err(unsupported("file identity"));
 	}
 	Ok(FileId::native(info.volume_serial, info.file_index))
+}
+
+/// What reusing an open of a file stands on: the file's identity, and
+/// whether it is read-only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Stamp {
+	id:       FileId,
+	readonly: bool,
+}
+
+/// The stamp of `file` when it is a regular file.
+pub(crate) fn regular_stamp(file: &fs::File) -> Option<Stamp> {
+	let meta = file.metadata().ok()?;
+	if !meta.is_file() {
+		return None;
+	}
+	Some(Stamp { id: file_id_of(file).ok()?, readonly: meta.permissions().readonly() })
+}
+
+/// The stamp of what `path` names now, following symlinks.
+pub(crate) fn stamp(path: &Path) -> Option<Stamp> {
+	regular_stamp(&open_for_info(path, true, 0).ok()?)
+}
+
+/// Reads at `offset`; unlike `pread`, moves the file position.
+pub(crate) fn read_at(file: &fs::File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+	file.seek_read(buf, offset)
+}
+
+/// Writes at `offset`; unlike `pwrite`, moves the file position.
+pub(crate) fn write_at(file: &fs::File, buf: &[u8], offset: u64) -> io::Result<usize> {
+	file.seek_write(buf, offset)
 }
 
 pub(crate) fn link_count(path: &Path, follow: bool) -> io::Result<u64> {

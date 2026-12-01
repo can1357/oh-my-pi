@@ -54,6 +54,11 @@ pub use self::{
 	text::TextKind,
 	zsh::zpattern::Cache as ZshPatternCache,
 };
+
+pub(crate) fn decode_zsh_dollar_quote(s: &[u8]) -> (Vec<u8>, usize) {
+	let k = zsh::text::getkeystring(s, zsh::text::getkey::DOLLARS_QUOTE);
+	(k.text, k.consumed)
+}
 use self::{
 	control::{CANCEL, Ctl, PAUSE, RESUME, SIGNAL, SUSPEND},
 	proc::{Frame, FrameKind, Live, PendingWrite, ScriptKind},
@@ -218,46 +223,50 @@ impl Default for ShellInit {
 /// A script to run ([`Shell::submit`]).
 pub struct Script {
 	/// Source bytes.
-	pub source:       Arc<[u8]>,
+	pub source:          Arc<[u8]>,
 	/// Where they came from (diagnostic prefixes, events).
-	pub origin:       Origin,
+	pub origin:          Origin,
 	/// Mode to parse and run in; the vproc's mode before the run comes
 	/// back when it ends (`None`: the shell's current mode, which an
 	/// `emulate` in the script changes for later runs too).
-	pub mode:         Option<ModeId>,
+	pub mode:            Option<ModeId>,
 	/// Positional parameters for the script, replacing the inherited current
 	/// positional scope in a new subshell without changing its caller.
-	pub args:         Option<Vec<BString>>,
+	pub args:            Option<Vec<BString>>,
 	/// Which virtual process runs it.
-	pub vproc:        VprocSel,
+	pub vproc:           VprocSel,
 	/// Opaque host tag, echoed in `RunStart`.
-	pub tag:          u64,
+	pub tag:             u64,
 	/// Working directory for the run.
-	pub cwd:          Option<BString>,
+	pub cwd:             Option<BString>,
 	/// Exported variables for the run.
-	pub env:          Vec<(BString, BString)>,
+	pub env:             Vec<(BString, BString)>,
 	/// Changes to inherited non-shell environment entries for a new subshell.
 	/// A `None` name clears them; otherwise `None` removes and `Some` sets.
-	pub foreign_env:  Vec<(Option<BString>, Option<BString>)>,
+	pub foreign_env:     Vec<(Option<BString>, Option<BString>)>,
 	/// Shell variable names whose inherited bindings must not be exported in
 	/// the new subshell, including bindings hidden by local scopes.
-	pub unexport_env: Vec<BString>,
+	pub unexport_env:    Vec<BString>,
+	/// Immutable source input for a new subshell and its children only.
+	/// Host-owned, like its stdio files; not part of a restored image.
+	pub source_snapshot: Option<Arc<omp_builtins::extras::SourceSnapshot>>,
 }
 
 impl Script {
 	/// A command script (`-c` semantics) on the root vproc.
 	pub fn command(source: impl Into<Arc<[u8]>>) -> Self {
 		Self {
-			source:       source.into(),
-			origin:       Origin::Command,
-			mode:         None,
-			args:         None,
-			vproc:        VprocSel::Root,
-			tag:          0,
-			cwd:          None,
-			env:          Vec::new(),
-			foreign_env:  Vec::new(),
-			unexport_env: Vec::new(),
+			source:          source.into(),
+			origin:          Origin::Command,
+			mode:            None,
+			args:            None,
+			vproc:           VprocSel::Root,
+			tag:             0,
+			cwd:             None,
+			env:             Vec::new(),
+			foreign_env:     Vec::new(),
+			unexport_env:    Vec::new(),
+			source_snapshot: None,
 		}
 	}
 }
@@ -343,23 +352,25 @@ pub enum Step {
 #[derive(Clone, Debug)]
 pub struct ToolCall {
 	/// From [`Resolved::Tool`](crate::bash::Resolved::Tool).
-	pub tool:      ToolRef,
+	pub tool:            ToolRef,
 	/// Expanded argv.
-	pub argv:      Vec<BString>,
+	pub argv:            Vec<BString>,
 	/// Calling vproc.
-	pub vpid:      Vpid,
+	pub vpid:            Vpid,
 	/// Output tag of this execution.
-	pub tag:       CmdTag,
+	pub tag:             CmdTag,
 	/// Working directory.
-	pub cwd:       BString,
+	pub cwd:             BString,
 	/// fds 0, 1, 2 (also reachable by number through [`ShellApi`]).
-	pub stdio:     [FdRef; 3],
+	pub stdio:           [FdRef; 3],
 	/// Further open fds.
-	pub extra_fds: Vec<(i32, FdRef)>,
+	pub extra_fds:       Vec<(i32, FdRef)>,
 	/// Environment.
-	pub env:       EnvView,
+	pub env:             EnvView,
 	/// File-creation mask: the shell's `umask`.
-	pub umask:     u32,
+	pub umask:           u32,
+	/// File snapshot available to the source loader, if any.
+	pub source_snapshot: Option<Arc<omp_builtins::extras::SourceSnapshot>>,
 }
 
 /// How a host callout ended.
@@ -523,6 +534,12 @@ pub struct Kernel {
 	pub exec_signals:       HashMap<RunId, i32>,
 	/// Signal death associated with the most recently reported run.
 	pub reported_signal:    Option<(RunId, i32)>,
+	/// Resource usage of submitted subshell runs that ended
+	/// ([`Vproc::usage`] of their vproc), pending their completion report;
+	/// not imaged, as callouts do not survive frame restoration.
+	pub run_usage:          HashMap<RunId, crate::bash::host::ProcUsage>,
+	/// Resource usage of the most recently reported run.
+	pub reported_usage:     Option<(RunId, crate::bash::host::ProcUsage)>,
 	/// Background jobs whose pid is still to be settled
 	/// ([`proc::Bang`]): imaged (a restored job still decides).
 	pub bangs:              Vec<proc::Bang>,
@@ -647,6 +664,8 @@ impl Kernel {
 			exited: None,
 			exec_signals: HashMap::new(),
 			reported_signal: None,
+			run_usage: HashMap::new(),
+			reported_usage: None,
 			bangs: Vec::new(),
 			settled: Vec::new(),
 			pid_owners: Vec::new(),
@@ -959,7 +978,7 @@ impl Kernel {
 				&& let Some(origins) = self.trace_unit_origins.get(&vp.vpid).cloned()
 			{
 				match &data {
-					EventData::Subshell { child } | EventData::Background { pid: child, .. } => {
+					EventData::Subshell { child, .. } | EventData::Background { pid: child, .. } => {
 						self.trace_unit_origins.entry(*child).or_insert(origins);
 					},
 					EventData::Pipeline { stages } => {
@@ -1887,6 +1906,7 @@ impl Shell {
 		let parent_lineage = self.procs[parent].lineage;
 		let mut vp = Vproc::new(vpid, Some(parent_vpid), fds, cwd, Some(Image::default()), true);
 		vp.lineage = lineage.unwrap_or(parent_lineage);
+		vp.source_snapshot = script.source_snapshot;
 		vp.status = status;
 		vp.mode = mode;
 		vp.runs.push_back(run);
@@ -2045,6 +2065,7 @@ impl Shell {
 				self.k.settle_bang(p.vpid, None);
 				self.k.forget_deferral(p.vpid);
 				self.k.proc_exited(cx.store, p.vpid, p.parent, p.status);
+				self.hand_usage(&p);
 				self.k.ctl.notify();
 				self.rr = 0;
 				self.reaped(cx, p.parent, p.vpid, p.status);
@@ -2182,6 +2203,7 @@ impl Shell {
 	fn report(&mut self) -> Option<Step> {
 		if let Some((run, status)) = self.k.done.pop_front() {
 			self.k.reported_signal = self.k.exec_signals.remove(&run).map(|signal| (run, signal));
+			self.k.reported_usage = self.k.run_usage.remove(&run).map(|usage| (run, usage));
 			return Some(Step::Done { run, status });
 		}
 		let (id, call) = self.k.calls_out.pop_front()?;
@@ -2386,8 +2408,12 @@ impl Shell {
 		p.status = status;
 		let runs: Vec<Run> = p.runs.drain(..).collect();
 		let vpid = (p.vpid, p.mode);
+		let usage = p.usage.as_deref().copied().filter(|_| p.transient);
 		for run in &runs {
 			self.k.exec_signals.remove(&run.id);
+			if let Some(usage) = usage {
+				self.k.run_usage.insert(run.id, usage);
+			}
 			if run.started {
 				self
 					.k
@@ -2402,8 +2428,21 @@ impl Shell {
 			self.k.settle_bang(p.vpid, None);
 			self.k.forget_deferral(p.vpid);
 			self.k.proc_exited(cx.store, p.vpid, p.parent, status);
+			self.hand_usage(&p);
 			self.rr = 0;
 			self.reaped(cx, p.parent, p.vpid, status);
+		}
+	}
+
+	/// Ended vproc `child` hands what it used to its parent (when that still
+	/// runs), as a reaped process's usage joins its parent's children
+	/// usage: a `time`d subshell or pipeline counts its stages' programs.
+	fn hand_usage(&mut self, child: &Vproc) {
+		let (Some(usage), Some(parent)) = (child.usage.as_deref(), child.parent) else {
+			return;
+		};
+		if let Some(p) = self.procs.iter_mut().find(|p| p.vpid == parent) {
+			p.count_usage(usage);
 		}
 	}
 
@@ -2692,6 +2731,18 @@ impl Shell {
 			.map(|(_, signal)| signal)
 	}
 
+	/// Resource usage of the externals submitted subshell `run` waited for,
+	/// itself or through the subshells and pipeline stages it ran
+	/// ([`crate::bash::ProcUsage`]); `None` when it ran none, or for a root
+	/// run. Ask immediately after its [`Step::Done`].
+	pub fn run_usage(&self, run: RunId) -> Option<crate::bash::host::ProcUsage> {
+		self
+			.k
+			.reported_usage
+			.filter(|(id, _)| *id == run)
+			.map(|(_, usage)| usage)
+	}
+
 	/// Number of the root's background jobs that still wait for a running
 	/// external process, or for the host to finish starting one (`/bin/sleep
 	/// 9 &`, a pipeline stage), or that run a nested shell (`sh -c 'sleep 9'
@@ -2865,10 +2916,11 @@ fn interrupt_wait(p: &mut Vproc, status: i32) {
 /// rather than of `p` itself, as when bash `exec`s a subshell's last
 /// command: `Some(true)` when `p` is a subshell vproc (no `EXIT` trap of its
 /// own) whose one frame awaits the external that is its last command (`cmd
-/// &`, a pipeline stage, `( cmd )`) or one it `exec`s; `Some(false)` when it
-/// only waits for the stages of its pipeline or its `( … )` before it exits
-/// (the job vproc of `a | b &`), and the signal reaches those too
-/// (`children`: a job, label or broadcast target); `None` otherwise.
+/// &`, a pipeline stage, `( cmd )`, a callout's operand) or one it `exec`s;
+/// `Some(false)` when it only waits for the stages of its pipeline or its
+/// `( … )` before it exits (the job vproc of `a | b &`), and the signal
+/// reaches those too (`children`: a job, label or broadcast target); `None`
+/// otherwise.
 fn transparent(p: &Vproc, children: bool) -> Option<bool> {
 	if !p.transient || p.own_traps.has(crate::bash::store::TrapKey::Exit) {
 		return None;
@@ -2883,7 +2935,8 @@ fn transparent(p: &Vproc, children: bool) -> Option<bool> {
 	match (&sc.live, op.code) {
 		(Live::Ext(_), ir::Opcode::Exec) => {
 			let exec = sc.exec.as_ref().is_some_and(|e| e.exec_as.is_some());
-			(exec || code_at(frame.pc + 1) == Some(ir::Opcode::SubExit)).then_some(true)
+			let last = matches!(code_at(frame.pc + 1), Some(ir::Opcode::SubExit | ir::Opcode::End));
+			(exec || last).then_some(true)
 		},
 		(_, ir::Opcode::Spawn) if children && !sc.children.is_empty() => {
 			let spawn = unit.spawns.get(op.a as usize)?;
@@ -3060,6 +3113,8 @@ impl Vproc {
 			restore_opts: Vec::new(),
 			rlimits: Vec::new(),
 			lineage: crate::bash::host::Lineage::default(),
+			source_snapshot: None,
+			usage: None,
 			trace_base: 0,
 			subshell: 0,
 			command: None,
@@ -3158,6 +3213,7 @@ impl Vproc {
 		vp.command.clone_from(&self.command);
 		vp.rlimits.clone_from(&self.rlimits);
 		vp.lineage = self.lineage;
+		vp.source_snapshot.clone_from(&self.source_snapshot);
 		jobctl::inherit(k, vp.vpid, self.vpid);
 		vp.mode = self.mode;
 		vp.zle.clone_from(&self.zle);

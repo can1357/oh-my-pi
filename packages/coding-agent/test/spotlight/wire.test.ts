@@ -19,17 +19,17 @@ import {
 	type SpotlightExperimentOptions,
 	startSpotlightExperiment,
 } from "@oh-my-pi/pi-coding-agent/spotlight/session";
-import { countTokens } from "@oh-my-pi/pi-coding-agent/spotlight/shape/shape";
+import { countTokens, SHAPE_INTENT_PROBE, SHAPE_PROBE } from "@oh-my-pi/pi-coding-agent/spotlight/shape/shape";
 import { SPOTLIGHT_ENTRY } from "@oh-my-pi/pi-coding-agent/spotlight/types";
 import { StencilCredential } from "@oh-my-pi/pi-coding-agent/stencil/credential";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { wrapToolWithMetaNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
-import * as scrapers from "@oh-my-pi/pi-coding-agent/web/scrapers/types";
-import { reasonShows, type SpotlightReason, spotlightDetails } from "@oh-my-pi/pi-tui/chat/spotlight";
-import { formatOutputNotice } from "@oh-my-pi/pi-tui/tools/output-meta";
+import { reasonShows, type SpotlightReason, spotlightDetails } from "@oh-my-pi/pi-coding-agent/tools/details/spotlight";
+import { formatOutputNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta-format";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { mockFetch } from "../helpers/fetch-mock";
 
 const tmpDirs: string[] = [];
 
@@ -91,6 +91,20 @@ function spotlightClient(spotlightFetch: typeof fetch, timeoutMs = 2_000): Spotl
 		credential,
 		fetch: spotlightFetch,
 	});
+}
+
+/** Spotlight scoring items that contain `match` 1 and every other item `low`. */
+function matchClient(match: string, low: number): SpotlightClient {
+	return spotlightClient(fakeSpotlight({ score: item => (item.includes(match) ? 1 : low) }));
+}
+
+/** Scores one item through a fresh scorer, as one shaped call would. */
+async function scoreOnce(client: SpotlightClient) {
+	const scorer = new RecordingScorer(client, "low");
+	return {
+		scores: await scorer.score(["a"], buildCallContext([], "x", "./ingest.sh", undefined)),
+		usage: scorer.usage,
+	};
 }
 
 /** A tool session with the experiment on, shaping the tools `shares.tools` names (default all). */
@@ -208,7 +222,7 @@ describe("spotlight shaping hooks", () => {
 	});
 
 	it("cuts a long bash output to the lines Spotlight ranks highest and journals its size", async () => {
-		const client = spotlightClient(fakeSpotlight({ score: item => (item.includes("ERROR") ? 1 : 0) }));
+		const client = matchClient("ERROR", 0);
 		const { session, manager } = await experimentSession(client);
 		vi.spyOn(bashExecutor, "executeBash").mockResolvedValue(bashOutput(LONG_LOG));
 
@@ -226,7 +240,7 @@ describe("spotlight shaping hooks", () => {
 	});
 
 	it("keeps a trace on the result: tokens saved, the original as an artifact, its heat and kept lines", async () => {
-		const client = spotlightClient(fakeSpotlight({ score: item => (item.includes("ERROR") ? 1 : 0.1) }));
+		const client = matchClient("ERROR", 0.1);
 		const { session, manager } = await experimentSession(client);
 		vi.spyOn(bashExecutor, "executeBash").mockResolvedValue(bashOutput(LONG_LOG));
 
@@ -268,6 +282,31 @@ describe("spotlight shaping hooks", () => {
 		expect(kept2.details?.spotlight?.original).toBeUndefined();
 	});
 
+	it("sends the intent-grounded probe when the call has an intent and falls back to SHAPE_PROBE when empty", async () => {
+		const probes: string[] = [];
+		const client = spotlightClient((async (_url: string | URL | Request, init?: RequestInit) => {
+			const body = JSON.parse(String(init?.body)) as {
+				items: string[];
+				questions: Record<string, { probe: string }>;
+			};
+			probes.push(body.questions.line.probe);
+			return Response.json({
+				answers: { line: { scores: body.items.map(() => 0.5) } },
+				usage: { input_tokens: 42 },
+			});
+		}) as typeof fetch);
+
+		const withIntent = new RecordingScorer(client, "med");
+		await withIntent.score(["a", "b"], buildCallContext([], "x", "rg foo", "find foo callers"));
+		expect(withIntent.params?.probe).toBe(SHAPE_INTENT_PROBE);
+
+		const withoutIntent = new RecordingScorer(client, "med");
+		await withoutIntent.score(["a", "b"], buildCallContext([], "x", "rg foo", "   "));
+		expect(withoutIntent.params?.probe).toBe(SHAPE_PROBE);
+
+		expect(probes).toEqual([SHAPE_INTENT_PROBE, SHAPE_PROBE]);
+	});
+
 	it("falls back to unranked shaping when Spotlight times out, and the call still returns its output", async () => {
 		const client = spotlightClient(fakeSpotlight({ hang: true }), 30);
 		const scorer = new RecordingScorer(client, "low");
@@ -298,11 +337,7 @@ describe("spotlight shaping hooks", () => {
 		});
 		let missing = 0;
 		client.onCredentialMissing = () => missing++;
-		const ctx = buildCallContext([], "x", "./ingest.sh", undefined);
-		const score = async () => {
-			const scorer = new RecordingScorer(client, "low");
-			return { scores: await scorer.score(["a"], ctx), usage: scorer.usage };
-		};
+		const score = () => scoreOnce(client);
 
 		// The warm-up finds no credential too, but leaves it to the first ranking: one report below, not two.
 		client.warm();
@@ -343,11 +378,7 @@ describe("spotlight access denial", () => {
 		});
 		const denied: string[] = [];
 		client.onAccessDenied = reason => denied.push(reason);
-		const ctx = buildCallContext([], "x", "./ingest.sh", undefined);
-		const score = async () => {
-			const scorer = new RecordingScorer(client, "low");
-			return { scores: await scorer.score(["a"], ctx), usage: scorer.usage };
-		};
+		const score = () => scoreOnce(client);
 
 		for (let call = 0; call < 3; call++) {
 			const result = await score();
@@ -376,7 +407,7 @@ const BIG_SOURCE = Array.from(
 
 describe("spotlight holdout", () => {
 	it("gives a held-out bash cut plain's output, and traces the cut it would have made", async () => {
-		const client = spotlightClient(fakeSpotlight({ score: item => (item.includes("ERROR") ? 1 : 0.1) }));
+		const client = matchClient("ERROR", 0.1);
 		const held = await experimentSession(client, {}, { holdout: 1 });
 		const plain = await plainSession();
 		vi.spyOn(bashExecutor, "executeBash").mockResolvedValue(bashOutput(LONG_LOG));
@@ -456,14 +487,16 @@ describe("spotlight holdout", () => {
 });
 
 describe("spotlight whole reads", () => {
-	it("shows a Markdown read and bounded line ranges as plain does, but still cuts an open-ended range", async () => {
+	it("shows Markdown and bounded line ranges up to ~3k chars as plain does, but cuts longer and open-ended ranges", async () => {
 		const shaped = await experimentSession(undefined, {}, { scoreFree: 1 });
 		const plain = await plainSession();
-		// Every line is past the 400-character cap a cut read applies.
+		// Every line is past the 400-character cap a cut read applies; any range of a few of them is past ~3k.
 		const wide = Array.from({ length: 50 }, (_, i) => `const row${i} = "${String(i).repeat(600)}";`).join("\n");
+		const narrow = Array.from({ length: 50 }, (_, i) => `const row${i} = ${i};`).join("\n");
 		for (const { session } of [shaped, plain]) {
 			await Bun.write(path.join(session.cwd, "wide.ts"), wide);
 			await Bun.write(path.join(session.cwd, "wide.md"), wide);
+			await Bun.write(path.join(session.cwd, "narrow.ts"), narrow);
 		}
 		const read = async ({ session }: { session: ToolSession }, target: string) =>
 			resultText(await new ReadTool(session).execute("r1", { path: target }));
@@ -471,15 +504,17 @@ describe("spotlight whole reads", () => {
 		for (const target of [
 			"wide.md",
 			"wide.md:1-10,20-30",
-			"wide.ts:5-40",
-			"wide.ts:5+30",
-			"wide.ts:1-10,20-30",
+			"narrow.ts:5-40",
+			"narrow.ts:5+30",
+			"narrow.ts:1-10,20-30",
 			"wide.ts:raw:5-40",
-			"wide.ts:-20",
+			"narrow.ts:-20",
 		]) {
 			expect(await read(shaped, target)).toBe(await read(plain, target));
 		}
-		expect(await read(shaped, "wide.ts:5-")).not.toBe(await read(plain, "wide.ts:5-"));
+		for (const target of ["wide.ts:5-40", "wide.ts:1-10,20-30", "wide.ts:-20", "wide.ts:5-"]) {
+			expect(await read(shaped, target)).not.toBe(await read(plain, target));
+		}
 	});
 });
 
@@ -498,6 +533,8 @@ describe("spotlight raw reads and path lists", () => {
 		.join("\n");
 	/** Lines past the 400-character cap a cut read applies. */
 	const WIDE = Array.from({ length: 50 }, (_, i) => `const row${i} = "${String(i).repeat(600)}";`).join("\n");
+	/** Short lines: a range of them stays under the size a bounded range is shown whole up to. */
+	const NARROW = Array.from({ length: 50 }, (_, i) => `const row${i} = ${i};`).join("\n");
 
 	async function sessions() {
 		const shaped = await experimentSession(undefined, {}, { scoreFree: 1 });
@@ -505,6 +542,7 @@ describe("spotlight raw reads and path lists", () => {
 		for (const { session } of [shaped, plain]) {
 			await Bun.write(path.join(session.cwd, "raw.py"), SOURCE);
 			await Bun.write(path.join(session.cwd, "wide.ts"), WIDE);
+			await Bun.write(path.join(session.cwd, "narrow.ts"), NARROW);
 			await Bun.write(path.join(session.cwd, "b.txt"), "b\n");
 		}
 		return { shaped, plain };
@@ -528,13 +566,11 @@ describe("spotlight raw reads and path lists", () => {
 		const body = Array.from({ length: 200 }, (_, i) => `row ${i}: the ledger reconciles against shard ${i % 4}`).join(
 			"\n",
 		);
-		vi.spyOn(scrapers, "loadPage").mockImplementation(async (requestedUrl: string) => ({
-			ok: true,
-			status: 200,
-			finalUrl: requestedUrl,
-			contentType: "text/plain",
-			content: body,
-		}));
+		shaped.session.fetch = mockFetch(input =>
+			input === "https://example.test/data.txt"
+				? new Response(body, { headers: { "content-type": "text/plain" } })
+				: new Response(null, { status: 404 }),
+		);
 
 		const result = await new ReadTool(shaped.session).execute("r1", { path: "https://example.test/data.txt:raw" });
 
@@ -544,7 +580,7 @@ describe("spotlight raw reads and path lists", () => {
 
 	it("shapes each part of a path list on its own, as one call with one journal entry and one windowed trace", async () => {
 		const { shaped, plain } = await sessions();
-		const target = "raw.py;raw.py:raw;wide.ts:5-40;b.txt";
+		const target = "raw.py;raw.py:raw;narrow.ts:5-40;b.txt";
 		const plainRead = async (path: string) => resultText(await new ReadTool(plain.session).execute("p", { path }));
 
 		const result = await new ReadTool(shaped.session).execute("list", { path: target });
@@ -552,7 +588,7 @@ describe("spotlight raw reads and path lists", () => {
 
 		// The `:raw` part and the bounded range stay as their own reads show them; the whole source file is outlined.
 		expect(text).toContain(SOURCE);
-		expect(text).toContain(await plainRead("wide.ts:5-40"));
+		expect(text).toContain(await plainRead("narrow.ts:5-40"));
 		expect(text.length).toBeLessThan((await plainRead(target)).length);
 		const journal = entries(shaped.manager, SPOTLIGHT_ENTRY.shape);
 		expect(journal.map(entry => entry.toolCallId)).toEqual(["list"]);
@@ -560,7 +596,7 @@ describe("spotlight raw reads and path lists", () => {
 		expect(journal[0]?.stats).toMatchObject({ rawReads: 1, wholeReads: 1 });
 		// Each part is its own window of the original; the `:raw` part has no file window.
 		const windows = spotlightDetails(result.details)?.original?.windows;
-		expect(windows?.map(window => window.path)).toEqual(["raw.py", undefined, "wide.ts", "b.txt"]);
+		expect(windows?.map(window => window.path)).toEqual(["raw.py", undefined, "narrow.ts", "b.txt"]);
 	});
 
 	it("keeps the trace's line map on the lines the model saw when a part carries a repeat-read hint", async () => {
@@ -591,10 +627,10 @@ describe("spotlight raw reads and path lists", () => {
 		const { shaped, plain } = await sessions();
 		for (const { session } of [shaped, plain]) await Bun.write(path.join(session.cwd, "wide.md"), WIDE);
 
-		const result = await new ReadTool(shaped.session).execute("list", { path: "wide.ts:5-40;wide.md" });
+		const result = await new ReadTool(shaped.session).execute("list", { path: "narrow.ts:5-40;wide.md" });
 
 		expect(resultText(result)).toBe(
-			resultText(await new ReadTool(plain.session).execute("list", { path: "wide.ts:5-40;wide.md" })),
+			resultText(await new ReadTool(plain.session).execute("list", { path: "narrow.ts:5-40;wide.md" })),
 		);
 		expect(spotlightDetails(result.details)?.original).toBeUndefined();
 		expect(entries(shaped.manager, SPOTLIGHT_ENTRY.shape).map(entry => entry.toolCallId)).toEqual(["list"]);
@@ -637,7 +673,7 @@ describe("spotlight plain baseline", () => {
 	}
 
 	it("counts a spilled bash output's saving against the capped text plain shows, not the whole artifact", async () => {
-		const client = spotlightClient(fakeSpotlight({ score: item => (item.includes("ERROR") ? 1 : 0.1) }));
+		const client = matchClient("ERROR", 0.1);
 		const shaping = await experimentSession(client);
 		await spill(shaping.manager);
 
@@ -657,7 +693,7 @@ describe("spotlight plain baseline", () => {
 	});
 
 	it("cuts a rerun of a spilled output like the first run, rather than showing it whole as a re-ask", async () => {
-		const client = spotlightClient(fakeSpotlight({ score: item => (item.includes("ERROR") ? 1 : 0.1) }));
+		const client = matchClient("ERROR", 0.1);
 		const { session, manager } = await experimentSession(client);
 		await spill(manager);
 		const bash = new BashTool(session);
@@ -687,24 +723,25 @@ describe("spotlight column-capped output", () => {
 	}));
 	const FULL = JSON.stringify({ items: ITEMS });
 
-	it("gives a short cut of the whole artifact over the column cap's preview, counting what it costs", async () => {
-		const client = spotlightClient(fakeSpotlight({ score: item => (item.includes("on_hold") ? 1 : 0.05) }));
-		const { session, manager } = await experimentSession(client);
+	/** Runs `./orders.sh` whose bash result is the column cap's `preview` of the saved whole output. */
+	async function cappedRun(preview: string, extra: Partial<bashExecutor.BashResult> = {}, timeout?: number) {
+		const { session, manager } = await experimentSession(matchClient("on_hold", 0.05));
 		const artifactId = await manager.saveArtifact(FULL);
 		if (artifactId === undefined) throw new Error("the in-memory session keeps artifacts");
-		const preview = `${FULL.slice(0, 768)}…`;
-		const capped: bashExecutor.BashResult = {
+		vi.spyOn(bashExecutor, "executeBash").mockResolvedValue({
 			...bashOutput(preview),
 			artifactId,
 			totalBytes: FULL.length,
 			columnMax: 768,
 			columnTruncatedLines: 1,
 			columnTruncatedRange: { first: 1, last: 1 },
-		};
-		vi.spyOn(bashExecutor, "executeBash").mockResolvedValue(capped);
+			...extra,
+		});
+		return new BashTool(session).execute("b1", { command: "./orders.sh", timeout });
+	}
 
-		const result = await new BashTool(session).execute("b1", { command: "./orders.sh" });
-
+	it("gives a short cut of the whole artifact over the column cap's preview, counting what it costs", async () => {
+		const result = await cappedRun(`${FULL.slice(0, 768)}…`);
 		const trace = result.details?.spotlight;
 		expect(trace?.inChars).toBe(FULL.length);
 		expect(resultText(result)).toContain("317|item317|on_hold");
@@ -714,29 +751,15 @@ describe("spotlight column-capped output", () => {
 	});
 
 	it("still says a timed-out command timed out when its cut comes from the artifact", async () => {
-		const client = spotlightClient(fakeSpotlight({ score: item => (item.includes("on_hold") ? 1 : 0.05) }));
-		const { session, manager } = await experimentSession(client);
-		const artifactId = await manager.saveArtifact(FULL);
-		if (artifactId === undefined) throw new Error("the in-memory session keeps artifacts");
 		// The sink puts its timeout notice above the preview; the artifact holds only what the command printed.
-		const preview = `[Command timed out after 1 seconds]\n${FULL.slice(0, 768)}…`;
-		const timedOut: bashExecutor.BashResult = {
-			...bashOutput(preview),
-			exitCode: undefined,
-			timedOut: true,
-			artifactId,
-			totalBytes: FULL.length,
-			columnMax: 768,
-			columnTruncatedLines: 1,
-			columnTruncatedRange: { first: 1, last: 1 },
-		};
-		vi.spyOn(bashExecutor, "executeBash").mockResolvedValue(timedOut);
-
-		const result = await new BashTool(session).execute("b1", { command: "./orders.sh", timeout: 1 });
-
+		const result = await cappedRun(
+			`[timed out after 1s]\n${FULL.slice(0, 768)}…`,
+			{ exitCode: undefined, timedOut: true },
+			1,
+		);
 		expect(result.details?.spotlight?.inChars).toBe(FULL.length);
 		expect(result.isError).toBe(true);
-		expect(resultText(result).match(/\[Command timed out after 1 seconds\]/g)).toHaveLength(1);
+		expect(resultText(result).match(/\[timed out after 1s\]/g)).toHaveLength(1);
 	});
 });
 
@@ -974,6 +997,17 @@ describe("spotlight shaping of any tool", () => {
 		expect(trace?.savedTokens).toBe((trace?.plainTokens ?? 0) - (trace?.outTokens ?? 0));
 	});
 
+	it("gives a session without an active read the whole result, since it could not read a cut's hidden lines back", async () => {
+		const run = await experimentSession(ranked());
+		run.session.isToolActive = name => name !== "read";
+
+		const result = await agentCall(fakeTool("grep", OUTPUT), run, "g1", ARGS);
+
+		expect(resultText(result)).toBe(OUTPUT);
+		expect(spotlightDetails(result.details)).toBeUndefined();
+		expect(entries(run.manager, SPOTLIGHT_ENTRY.shape)).toEqual([]);
+	});
+
 	it("gives a held-out cut the wrapper's text and traces the would-be cut", async () => {
 		const run = await experimentSession(ranked(), {}, { holdout: 1 });
 
@@ -1074,17 +1108,17 @@ describe("spotlight shaping of any tool", () => {
 		expect(entries(run.manager, SPOTLIGHT_ENTRY.shape).map(e => e.toolCallId)).toEqual(["t1"]);
 	});
 
-	it.each([10, 50])("keeps all %i numbered lines in an edit result when their text appeared earlier", async count => {
+	it("collapses the rows of an edit result the call itself wrote, keeping where they landed", async () => {
 		const run = await experimentSession(ranked());
-		const text = [
-			"Edit preview:",
-			...Array.from({ length: count }, (_, i) => `  ${i + 15}: ${OPEN[i % OPEN.length]}`),
-		].join("\n");
-		await agentCall(fakeTool("edit", text), run, "e1", { path: "example.ts" });
+		const text = ["Edit preview:", ...OPEN.map((line, i) => `  ${i + 15}: ${line}`)].join("\n");
+		const input = ["[example.ts#TAG]", "PUT 15:", ...OPEN.map(line => `+${line}`)].join("\n");
 
-		const again = await agentCall(fakeTool("edit", text), run, "e2", { path: "example.ts" });
+		const result = await agentCall(fakeTool("edit", text), run, "e1", { path: "example.ts", input });
 
-		expect(resultText(again)).toBe(text);
+		expect(resultText(result)).toContain("Edit preview:");
+		// The last row stays, as the last line of any changed output does.
+		expect(resultText(result)).toMatch(/… \[9 lines as shown before: read \S+:2-10\]\n {2}24: /);
+		expect(resultText(result).length).toBeLessThan(text.length / 2);
 	});
 
 	it("passes a short result whole when its runs already shown are too short to pay for a marker", async () => {

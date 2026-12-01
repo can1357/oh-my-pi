@@ -21,10 +21,15 @@ Several viable choices: pick conservative/standard, proceed, state choice.
   - lone checkbox or radio group left unchecked → omitted
   - type="number" → a number; text fields → their text
   - automatic "Other" text → the radio's value, or an extra checkbox array entry
-- Free input: `<input type="text|number|date|email|url">`, <textarea>; placeholder, min/max, pattern, required are enforced.
-- Pictures: `<img src="…" alt="…">` and inline <svg> diagrams, as their own blocks.
+- Free input: `<input type="text|number|date|email|url">`, <textarea>; placeholder, min/max, pattern, required are hints: broken answers get flagged, never blocked, so answers MAY break them.
+- Pictures: `<img src="…" alt="…">`, inline <svg> and `<pre class="mermaid">` diagrams (one statement per line), as their own blocks.
   - `src`: an http(s) URL, a data: URI, or a file path relative to the working directory.
   - Inside a <label> an image shows only its alt.
+- Rapid-fire yes/no (triage findings, pick designs): `<booldeck>` of `<card name="…">`s; the user swipes each card right (yes), left (no) or up (skip).
+  - Card = its question as text (first <p> or heading) + OPTIONAL picture and context.
+  - Answers: `true`/`false` per card name; skipped cards omitted.
+  - `<booldeck yes="Fix" no="Ignore">` relabels both sides.
+  - A form with <booldeck> holds only cards: no other controls.
 - Example, a choice with context and a number:
 ```html
 <form>
@@ -35,6 +40,21 @@ Several viable choices: pick conservative/standard, proceed, state choice.
     <label><input type="radio" name="store" value="redis"> Redis: shared across instances, needs ops</label>
   </fieldset>
   <label>Session lifetime (days) <input type="number" name="ttl_days" value="30" min="1"></label>
+</form>
+```
+- Example, a deck:
+```html
+<form>
+  <p>Which findings should I fix?</p>
+  <booldeck yes="Fix" no="Ignore">
+    <card name="n_plus_one">
+      <pre class="mermaid">flowchart LR
+  orders --> q1
+  orders --> q2</pre>
+      <p>N+1 queries in /orders</p>
+    </card>
+    <card name="stale_badge"><img src="shots/badge.png" alt="Badge after logout"><p>Badge count lags after logout</p></card>
+  </booldeck>
 </form>
 ```
 </instruction>
