@@ -1174,6 +1174,59 @@ describe("queued user delivery policy", () => {
 		15_000,
 	);
 
+	it.each([false, true])("gives an admitted prompt the turn during wake preparation (IRC: %s)", async irc => {
+		const { requests, delivered, pausePreparation } = setup(undefined, undefined, { policy: false });
+		const held = gate();
+		// Only the wake is held, not the prompt that takes its delivery.
+		pausePreparation(async () => {
+			pausePreparation();
+			await held.pause();
+		});
+		const body = "background result";
+		session.yieldQueue.register<string>("held-result", {
+			build: ([content]) => ({
+				role: "custom",
+				customType: "held-result",
+				content,
+				display: true,
+				attribution: "agent",
+				timestamp: Date.now(),
+			}),
+		});
+		if (irc) {
+			await session.deliverIrcMessage({
+				id: "irc-1",
+				from: "Peer",
+				to: MAIN_AGENT_ID,
+				body: "ping",
+				ts: Date.now(),
+			});
+			await held.started.promise;
+		}
+		let settlements = 0;
+		const receipt = session.yieldQueue.enqueueWithReceipt("held-result", body).finally(() => settlements++);
+		await held.started.promise;
+		const prompted = session.prompt("client prompt");
+		const admitted = session.hasAdmittedSubmission;
+		held.release.resolve();
+
+		expect(await prompted).toBe(true);
+		await receipt;
+		await session.waitForIdle();
+		expect(admitted).toBe(true);
+		expect(requests).toHaveLength(1);
+		expect(settlements).toBe(1);
+		expect(
+			delivered.flatMap(message =>
+				message.role === "custom" && (message.customType === "irc:incoming" || message.customType === "held-result")
+					? [message.customType]
+					: message.role === "user" && message.attribution !== "agent"
+						? ["client"]
+						: [],
+			),
+		).toEqual(irc ? ["irc:incoming", "held-result", "client"] : ["held-result", "client"]);
+	});
+
 	it("ends an IRC wake's setup at an abort during its work-pool wait without waiting out MCP discovery, and keeps the message", async () => {
 		const { events, delivered } = setup();
 		const yieldSettled = Promise.withResolvers<void>();
