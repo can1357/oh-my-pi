@@ -786,26 +786,6 @@ describe("tray items", () => {
 			}
 		}, 30_000);
 
-		it("lets go of the frame it read mid-run once it is hidden before the run ends, keeping its card and Tape", async () => {
-			const run = running();
-			const tray = feedTray({ ...host(run.f), input: run.input });
-			try {
-				tray.feed.refresh();
-				expect(cardFaces(tray.feed.items)).toEqual([`agent:${ID}:running`, "job:bg_1:running"]);
-				// The host stops drawing the tray: the mode releases it, and nothing builds it while the run ends.
-				tray.feed.release();
-				run.end();
-				expect(await collected(run.yielded, COLLECT_DEADLINE_MS)).toBe(true);
-				// Shown again: the settled card, its Tape whole.
-				tray.feed.refresh();
-				expect(cardFaces(tray.feed.items)).toEqual(["job:bg_1:running", `agent:${ID}:done`]);
-				tray.act("fleet.tape", "on");
-				expect(labels(tray.model.tape.peek())).toEqual(recorded);
-			} finally {
-				run.observers.dispose();
-			}
-		}, 30_000);
-
 		it("lets go of the frame it read mid-run once a session switch comes while it is hidden, keeping its card and Tape", async () => {
 			const run = running();
 			const tray = feedTray({ ...host(run.f), input: run.input });

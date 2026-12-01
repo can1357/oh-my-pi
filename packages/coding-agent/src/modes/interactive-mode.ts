@@ -1074,7 +1074,6 @@ export class InteractiveMode implements InteractiveModeContext {
 	#releaseTray(): void {
 		this.#trayJobsListener?.unsubscribe();
 		this.#trayJobsListener = undefined;
-		this.#showTapeSheet(false);
 		for (const unsubscribe of this.#traySessionWatches.values()) unsubscribe();
 		this.#traySessionWatches.clear();
 		if (this.#traySyncTimer) {
