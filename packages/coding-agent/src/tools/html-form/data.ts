@@ -1,5 +1,4 @@
 import type { ImageContent } from "@oh-my-pi/pi-wire";
-import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
 import {
 	type ChoiceField,
 	type FormBlock,
@@ -9,6 +8,10 @@ import {
 	spansText,
 	type TextField,
 } from "./parse";
+
+function flattenLine(text: string): string {
+	return text.replace(/\s+/g, " ").trim();
+}
 
 /**
  * Submitted value of one control: text, a number for `number`/`range` inputs, a group's checked values, or a
