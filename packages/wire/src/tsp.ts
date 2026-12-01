@@ -942,7 +942,7 @@ export interface TspPickerLevel {
 	label: string;
 	/** An icon drawn in place of the label. */
 	icon?: string;
-	/** A dim note after the value in its chip (the model switcher: the highlighted model's provider). */
+	/** A dim note after the value in its chip (the model switcher: the highlighted model's `provider/id`). */
 	detail?: string;
 	/** Its steps, low to high: the terminal heats the track up the ladder (color, then motion). */
 	steps: readonly { id: string; label: string }[];

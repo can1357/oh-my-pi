@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- The model switcher lists every model by its display name; its thinking bar shows the highlighted model's `provider/id`, and each row's tooltip its own
+
 ## [19.4.1] - 2026-12-01
 
 ### Added
