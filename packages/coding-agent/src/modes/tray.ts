@@ -624,7 +624,7 @@ function callTarget(args: string | undefined, argsKey: string | undefined): TspF
 
 /** An open call closed at `t1`. */
 function callSpan(call: NonNullable<TapeLog["call"]>, t1: number, state: TspTapeState): TapeSpan {
-	return { t0: call.t0, t1, state, label: call.label, target: call.target };
+	return { t0: call.t0, t1, state, label: call.label, target: call.target, tool: call.tool };
 }
 
 /** Close a span into `log`, keeping the newest {@link TAPE_SPAN_LIMIT}. */
@@ -668,6 +668,7 @@ function recordAgent(
 				state: call.isError ? "err" : "ok",
 				label: open?.label ?? callLabel(call.tool, call.args, call.argsKey),
 				target: open?.target ?? callTarget(call.args, call.argsKey),
+				tool: call.tool,
 			});
 			log.lastEnd = call.endMs;
 		}
@@ -711,6 +712,7 @@ function recordAgent(
 		state: status === "failed" ? "err" : "ok",
 		label,
 		target: undefined,
+		tool: undefined,
 	});
 	log.lastEnd = end;
 }
@@ -1223,7 +1225,7 @@ export function buildTape(input: TrayInput, memory: TrayMemory, items: readonly 
 		const log = memory.tape.get(`agent:${ref}`);
 		const spans: TapeSpan[] = log ? [...log.spans] : [];
 		if (log?.call)
-			spans.push({ t0: log.call.t0, t1: undefined, state: "run", label: log.call.label, target: log.call.target });
+			spans.push({ t0: log.call.t0, t1: undefined, state: "run", label: log.call.label, target: log.call.target, tool: log.call.tool });
 		spans.sort((a, b) => a.t0 - b.t0);
 		if (spans[0]) start = Math.min(start, spans[0].t0);
 		lanes.push({ ref, name, kind: "agent", status, meta, spans });
@@ -1256,6 +1258,7 @@ export function buildTape(input: TrayInput, memory: TrayMemory, items: readonly 
 								? `${item.command || item.name}: ${item.why}`
 								: item.command || item.name,
 						target: undefined,
+						tool: undefined,
 					},
 				],
 			});

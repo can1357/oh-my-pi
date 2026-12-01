@@ -1183,12 +1183,12 @@ describe("fleet", () => {
 			["job", "bg_1", "running"],
 		]);
 		expect(open.lanes[0]!.spans).toEqual([
-			{ t0: 11_000, t1: 15_000, state: "ok", label: "Read a.ts", target: { kind: "file", value: "src/a.ts" } },
-			{ t0: 16_000, t1: 22_000, state: "err", label: "Edit a.ts", target: { kind: "file", value: "src/a.ts" } },
-			{ t0: 24_000, t1: undefined, state: "run", label: "Bash rm -rf build", target: undefined },
+			{ t0: 11_000, t1: 15_000, state: "ok", label: "Read a.ts", target: { kind: "file", value: "src/a.ts" }, tool: "read" },
+			{ t0: 16_000, t1: 22_000, state: "err", label: "Edit a.ts", target: { kind: "file", value: "src/a.ts" }, tool: "edit" },
+			{ t0: 24_000, t1: undefined, state: "run", label: "Bash rm -rf build", target: undefined, tool: "bash" },
 		]);
 		expect(open.lanes[1]!.spans).toEqual([
-			{ t0: 12_000, t1: undefined, state: "run", label: "cargo build", target: undefined },
+			{ t0: 12_000, t1: undefined, state: "run", label: "cargo build", target: undefined, tool: undefined },
 		]);
 
 		// Done: the call ends, and the result closes the lane.
@@ -1212,8 +1212,8 @@ describe("fleet", () => {
 		// Done, it moves after what still runs.
 		expect(later.lanes.map(lane => lane.ref)).toEqual(["bg_1", "Scout"]);
 		expect(later.lanes[1]!.spans.slice(2)).toEqual([
-			{ t0: 24_000, t1: 36_000, state: "ok", label: "Bash rm -rf build", target: undefined },
-			{ t0: 36_000, t1: 40_000, state: "ok", label: "Done: Cleaned the build", target: undefined },
+			{ t0: 24_000, t1: 36_000, state: "ok", label: "Bash rm -rf build", target: undefined, tool: "bash" },
+			{ t0: 36_000, t1: 40_000, state: "ok", label: "Done: Cleaned the build", target: undefined, tool: undefined },
 		]);
 
 		tray.act("fleet.tape", "off");
