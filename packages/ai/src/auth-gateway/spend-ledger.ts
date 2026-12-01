@@ -21,7 +21,12 @@ export class ClientSpendLedger {
 
 	open(): Database | undefined {
 		if (this.#db || this.#closed) return this.#db;
-		this.#db = openSqliteDatabaseSync(this.#path, db => {
+		this.#db = this.#connect();
+		return this.#db;
+	}
+
+	#connect(): Database {
+		return openSqliteDatabaseSync(this.#path, db => {
 			db.run("PRAGMA journal_mode = WAL");
 			initializeSqliteSchema(db, () => {
 				db.run(
@@ -32,16 +37,22 @@ export class ClientSpendLedger {
 			});
 			return db;
 		});
-		return this.#db;
 	}
 
-	/** Record `nanos` spent by `client` at `at`. Ignored after `close`. */
+	/**
+	 * Record `nanos` spent by `client` at `at`. A request that settles after
+	 * `close` (one in flight at shutdown) still counts, through its own connection.
+	 */
 	record(client: string, nanos: number, at: number): void {
-		const db = this.open();
-		db?.transaction(() => {
-			db.query("INSERT INTO client_spend (client, nanos, at) VALUES (?, ?, ?)").run(client, nanos, at);
-			db.query("DELETE FROM client_spend WHERE at <= ?").run(at - MAX_BUDGET_WINDOW_MS);
-		})();
+		const db = this.open() ?? this.#connect();
+		try {
+			db.transaction(() => {
+				db.query("INSERT INTO client_spend (client, nanos, at) VALUES (?, ?, ?)").run(client, nanos, at);
+				db.query("DELETE FROM client_spend WHERE at <= ?").run(at - MAX_BUDGET_WINDOW_MS);
+			})();
+		} finally {
+			if (db !== this.#db) db.close();
+		}
 	}
 
 	/** Nanodollars `client` spent after `since`. */

@@ -1,7 +1,12 @@
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, setSystemTime, vi } from "bun:test";
 import { clearCustomApis } from "@oh-my-pi/pi-ai/api-registry";
-import { type AuthGatewayClient, hashAuthGatewayToken, parseAuthGatewayClients } from "@oh-my-pi/pi-ai/auth-gateway";
+import {
+	type AuthGatewayClient,
+	AuthGatewayClientTable,
+	hashAuthGatewayToken,
+	parseAuthGatewayClients,
+} from "@oh-my-pi/pi-ai/auth-gateway";
 import { AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
 import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import { THINKING_BINDING_CONTROLS_BETA } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
@@ -527,6 +532,27 @@ describe("auth-gateway scoped clients", () => {
 			} finally {
 				// Close the ledger before its directory goes.
 				await gateway?.close();
+				await temp.remove();
+			}
+		});
+
+		it("counts a request that settles after the gateway closed", async () => {
+			const temp = await TempDir.create("@pi-ai-gateway-budgets-");
+			try {
+				const spendLedger = path.join(temp.path(), "clients.json.spend.db");
+				const table = new AuthGatewayClientTable(storage.sessions, [], spendLedger);
+				table.set([guest(0.01)]);
+				const inFlight = table.authenticate(GUEST_TOKEN)!;
+				const release = inFlight.retain();
+				table.close();
+				inFlight.recordSpend!(0.02);
+				release();
+
+				const restarted = new AuthGatewayClientTable(storage.sessions, [], spendLedger);
+				restarted.set([guest(0.01)]);
+				expect(restarted.authenticate(GUEST_TOKEN)!.budgetRefusal!()).toBeDefined();
+				restarted.close();
+			} finally {
 				await temp.remove();
 			}
 		});

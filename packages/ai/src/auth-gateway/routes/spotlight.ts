@@ -99,7 +99,7 @@ export async function handleSpotlight(
 	}
 
 	// Stencil Cloud bills the ranking itself and reports what it charged.
-	bootOpts.client?.recordSpend(Number(upstream.headers.get("stencil-cost-usd")));
+	bootOpts.client?.recordSpend?.(Number(upstream.headers.get("stencil-cost-usd")));
 	const headers = new Headers({ "cache-control": "no-store", "x-request-id": requestId });
 	for (const name of RELAYED_HEADERS) {
 		const value = upstream.headers.get(name);

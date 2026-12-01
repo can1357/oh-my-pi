@@ -964,7 +964,7 @@ export function createAuthGatewayRouter(hostOpts: AuthGatewayRouteOptions): Auth
 					`Client ${client.name} has a spend budget, which ${pathname} cannot be counted against`,
 				);
 			}
-			const refusal = req.method === "POST" ? client?.budgetRefusal() : undefined;
+			const refusal = req.method === "POST" ? client?.budgetRefusal?.() : undefined;
 			if (refusal) {
 				const respond =
 					pathname === "/v1/spotlight"

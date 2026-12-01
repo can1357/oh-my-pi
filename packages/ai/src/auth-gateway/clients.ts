@@ -95,11 +95,11 @@ export interface AuthGatewayClientScope {
 	 */
 	retain(): () => void;
 	/** Whether the client has budgets, which work that settles outside a request cannot be counted against. */
-	readonly budgeted: boolean;
+	readonly budgeted?: boolean;
 	/** Why the client may not start paid work now, when a budget is used up. */
-	budgetRefusal(): { message: string; retryAfterSeconds: number } | undefined;
+	budgetRefusal?(): { message: string; retryAfterSeconds: number } | undefined;
 	/** Count `usd` a settled request cost against the client's budgets. */
-	recordSpend(usd: number): void;
+	recordSpend?(usd: number): void;
 }
 
 const CLIENT_FIELDS: Record<string, true> = { tokenSha256: true, models: true, accounts: true, budgets: true };
@@ -331,9 +331,15 @@ class ClientScope implements AuthGatewayClientScope {
 		if (!this.#ledger || !(nanos > 0)) return;
 		const now = Date.now();
 		// The answer already went out: a ledger failure must neither fail it nor stop its usage report, only show.
+		let wasUsedUp: boolean[];
 		try {
-			const wasUsedUp = this.#budgets.map(budget => this.#usage(budget, now).freesAt !== undefined);
+			wasUsedUp = this.#budgets.map(budget => this.#usage(budget, now).freesAt !== undefined);
 			this.#ledger.record(this.name, nanos, now);
+		} catch (error) {
+			logger.error("auth-gateway client spend not recorded", { client: this.name, usd, error: String(error) });
+			return;
+		}
+		try {
 			this.#budgets.forEach((budget, index) => {
 				const { spent, freesAt } = this.#usage(budget, now);
 				if (wasUsedUp[index] || freesAt === undefined) return;
@@ -345,7 +351,7 @@ class ClientScope implements AuthGatewayClientScope {
 				});
 			});
 		} catch (error) {
-			logger.error("auth-gateway client spend not recorded", { client: this.name, usd, error: String(error) });
+			logger.error("auth-gateway client budget state unreadable", { client: this.name, error: String(error) });
 		}
 	}
 
