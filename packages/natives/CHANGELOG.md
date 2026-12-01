@@ -4,11 +4,11 @@
 
 ### Changed
 
-- A directory walk that does not follow symlinks no longer reads a `.gitignore` or `.ignore` file inside the walked directory that is a symbolic link, as git 2.32 and later read no symlinked `.gitignore`. A symlinked `.git/info/exclude` is still read, as git reads it.
+- A directory walk that does not follow symlinks no longer reads a `.gitignore` or `.ignore` file inside the walked directory that is a symbolic link, as git 2.32 and later read no symlinked `.gitignore`. A symlinked `.git/info/exclude` is still read, as git reads it ([#21249](https://github.com/can1357/oh-my-pi/pull/21249) by [@sjawhar](https://github.com/sjawhar)).
 
 ### Fixed
 
-- `grep()` over a host directory without following symlinks no longer reads a file through a symlink swapped in after the walk listed it: the file opens below the walk's own open root, and a swapped directory makes that file's read fail instead of reaching outside the tree.
+- `grep()` over a host directory without following symlinks no longer reads a file through a symlink swapped in after the walk listed it: the file opens below the walk's own open root, and a swapped directory makes that file's read fail instead of reaching outside the tree ([#21249](https://github.com/can1357/oh-my-pi/pull/21249) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.4.0] - 2026-11-30
 

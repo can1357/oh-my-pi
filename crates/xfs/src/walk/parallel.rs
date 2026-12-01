@@ -1359,6 +1359,7 @@ pub(super) mod seam {
 	/// many as it may keep ([`super::MAX_RETAINED_DIRS`]): no listing hands
 	/// its handle on, so every directory below the root opens below the
 	/// root's handle.
+	#[cfg_attr(not(unix), expect(dead_code, reason = "only a Unix swap test uses it"))]
 	pub(crate) fn at_handle_cap(root: &Path) {
 		CAPPED.lock().push(root.to_path_buf());
 	}

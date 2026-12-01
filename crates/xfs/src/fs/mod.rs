@@ -718,7 +718,7 @@ impl Session {
 	///
 	/// [`io::ErrorKind::InvalidInput`] for a `rel` that is not walk-relative;
 	/// the refusal of a symlink, which a provider reports as a native open
-	/// does (`ELOOP` on Unix, [`io::ErrorKind::FilesystemLoop`] elsewhere);
+	/// does (`ELOOP` on Unix, `ERROR_STOPPED_ON_SYMLINK` on Windows);
 	/// [`is_not_regular`] for directories and special files; and the open's
 	/// own errors.
 	pub async fn open_file_beneath(
