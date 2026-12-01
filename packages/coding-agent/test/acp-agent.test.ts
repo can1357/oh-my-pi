@@ -2197,6 +2197,16 @@ describe("ACP elicitation bridge", () => {
 		expect(await ctx.formDialog!(DEPLOY_FORM)).toBeUndefined();
 	});
 
+	it.each(["decline", "cancel"] as const)("reports the client's explicit %s to a declinable form", async action => {
+		expect(await bridge({ action }).ctx.declinableFormDialog!(DEPLOY_FORM)).toBe(action);
+	});
+
+	it("offers no form dialogs to a client without form elicitation", () => {
+		const { ctx } = bridge({ action: "cancel" }, {});
+		expect(ctx.formDialog).toBeUndefined();
+		expect(ctx.declinableFormDialog).toBeUndefined();
+	});
+
 	async function expireTimeout<T>(start: (onTimeout: () => void) => Promise<T>): Promise<T> {
 		vi.useFakeTimers();
 		const onTimeout = vi.fn();
