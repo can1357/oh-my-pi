@@ -341,6 +341,8 @@ export interface TspRowProps {
 	label?: string;
 	/** On `omp.tape.span`: what it acted on. */
 	target?: TspFleetTarget;
+	/** On `omp.tape.span`: the tool the call ran (`read`, `bash`); absent on a result or a job's life. */
+	tool?: string;
 }
 export interface TspCardProps {
 	/** Header content, inline. */

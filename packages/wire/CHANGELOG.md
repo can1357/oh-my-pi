@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `tool` on `omp.tape.span` rows: the raw tool name of the call the span records (`read`, `bash`), absent on a result or a job's life.
+
 ## [19.4.0] - 2026-11-30
 
 ### Added
