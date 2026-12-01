@@ -43,6 +43,9 @@
 
 - Added an `interrupted` flag on `omp.assistant` blocks. It's set when a reply stops early, for example when it's aborted. Hosts can use it to treat the reply as unanswered and keep the earlier work open. An Esc interrupt doesn't show a label.
 - Added a `tool` field on `omp.tape.span` rows. It holds the raw name of the tool the span records, such as `read` or `bash`. Spans for tool results and job lifetimes don't include it.
+### Added
+
+- Added the form-v2 Collab response wire contract ([#20344](https://github.com/can1357/oh-my-pi/pull/20344) by [@andrewleech](https://github.com/andrewleech)).
 
 ## [19.4.0] - 2026-11-30
 
@@ -76,9 +79,6 @@
 - Added a TSP checkout event to indicate when a pane displays its checkout view.
 - Added a waiting state for agent tray cards when an agent is running but waiting on its own agents or jobs.
 - Extended the TSP toggle event to support the open state used by menus and selectable controls, including the selected item ID when available.
-- Added the form-v2 Collab response wire contract ([#20344](https://github.com/can1357/oh-my-pi/pull/20344) by [@andrewleech](https://github.com/andrewleech)).
-- Added `waiting` on agent tray cards: the agent runs, but its current call only waits on its own agents or jobs.
-- TSP `toggle` also accepts the `open` state Tern sends for menus and selectable controls, including the item id when supplied.
 
 ## [19.1.0] - 2026-11-21
 

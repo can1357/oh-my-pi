@@ -579,57 +579,57 @@ describe("guest HTML form race", () => {
 		return request as Extract<UiRequest, { kind: K }>;
 	}
 
-	describe("whole forms", () => {
-		const makeAskHostContext = askContext;
-		async function nextUiRequest(guest: { nextFrame(): Promise<CollabFrame> }) {
-			for (;;) {
-				const frame = await guest.nextFrame();
-				if (frame.t === "ui-request") return frame;
-			}
+	const makeAskHostContext = askContext;
+	async function nextUiRequest(guest: { nextFrame(): Promise<CollabFrame> }) {
+		for (;;) {
+			const frame = await guest.nextFrame();
+			if (frame.t === "ui-request") return frame;
 		}
+	}
 
-/** Raw wire-speaking guest with a configurable hello proto. */
-async function joinRawGuest(
-	link: string,
-	proto: number,
-	capabilities?: string[],
-): Promise<{ socket: CollabSocket; nextFrame(): Promise<CollabFrame> }> {
-	const parsed = parseCollabLink(link);
-	if ("error" in parsed) throw new Error(parsed.error);
-	const writeToken = parsed.writeToken ? Buffer.from(parsed.writeToken).toString("base64url") : undefined;
-	const key = await importRoomKey(parsed.key);
-	const socket = new CollabSocket({ wsUrl: parsed.wsUrl, role: "guest", key });
-	defer(() => socket.close());
-	const queue: CollabFrame[] = [];
-	const waiters: ((frame: CollabFrame) => void)[] = [];
-	// Directed welcome/error/ui frames only: the host's debounced broadcasts
-	// (state/agents/entry/event/bus) and the snapshot-chunk train interleave
-	// nondeterministically with the frames these tests assert on.
-	const filtered: Record<string, true> = {
-		state: true,
-		agents: true,
-		entry: true,
-		event: true,
-		bus: true,
-		"snapshot-chunk": true,
-	};
-	socket.onFrame = frame => {
-		if (filtered[frame.t]) return;
-		const waiter = waiters.shift();
-		if (waiter) waiter(frame);
-		else queue.push(frame);
-	};
-	socket.onOpen = () => socket.send({ t: "hello", proto, name: `guest-v${proto}`, writeToken, capabilities });
-	socket.connect();
-	const nextFrame = (): Promise<CollabFrame> => {
-		const queued = queue.shift();
-		if (queued) return Promise.resolve(queued);
-		const { promise, resolve } = Promise.withResolvers<CollabFrame>();
-		waiters.push(resolve);
-		return promise;
-	};
-	return { socket, nextFrame };
-}
+	/** Raw wire-speaking guest with a configurable hello proto. */
+	async function joinRawGuest(
+		link: string,
+		proto: number,
+		capabilities?: string[],
+	): Promise<{ socket: CollabSocket; nextFrame(): Promise<CollabFrame> }> {
+		const parsed = parseCollabLink(link);
+		if ("error" in parsed) throw new Error(parsed.error);
+		const writeToken = parsed.writeToken ? Buffer.from(parsed.writeToken).toString("base64url") : undefined;
+		const key = await importRoomKey(parsed.key);
+		const socket = new CollabSocket({ wsUrl: parsed.wsUrl, role: "guest", key });
+		defer(() => socket.close());
+		const queue: CollabFrame[] = [];
+		const waiters: ((frame: CollabFrame) => void)[] = [];
+		// Directed welcome/error/ui frames only: the host's debounced broadcasts
+		// (state/agents/entry/event/bus) and the snapshot-chunk train interleave
+		// nondeterministically with the frames these tests assert on.
+		const filtered: Record<string, true> = {
+			state: true,
+			agents: true,
+			entry: true,
+			event: true,
+			bus: true,
+			"snapshot-chunk": true,
+		};
+		socket.onFrame = frame => {
+			if (filtered[frame.t]) return;
+			const waiter = waiters.shift();
+			if (waiter) waiter(frame);
+			else queue.push(frame);
+		};
+		socket.onOpen = () => socket.send({ t: "hello", proto, name: `guest-v${proto}`, writeToken, capabilities });
+		socket.connect();
+		const nextFrame = (): Promise<CollabFrame> => {
+			const queued = queue.shift();
+			if (queued) return Promise.resolve(queued);
+			const { promise, resolve } = Promise.withResolvers<CollabFrame>();
+			waiters.push(resolve);
+			return promise;
+		};
+		return { socket, nextFrame };
+	}
+
 	for (const earlyGuest of [false, true]) {
 		it(`sends booldeck cards as legacy prompts to a capable guest ${earlyGuest ? "already in the room" : "joining later"}`, async () => {
 			const ctx = makeAskHostContext();
@@ -649,7 +649,11 @@ async function joinRawGuest(
 				guest = await joinRawGuest(host.link, COLLAB_PROTO, ["form-v2"]);
 				if ((await guest.nextFrame()).t !== "welcome") throw new Error("expected welcome");
 			}
-			for (const [question, value] of [["First?", "Fix"], ["Second?", "Ignore"], ["Third?", "Skip"]] as const) {
+			for (const [question, value] of [
+				["First?", "Fix"],
+				["Second?", "Ignore"],
+				["Third?", "Skip"],
+			] as const) {
 				const { request } = await nextUiRequest(guest);
 				expect(request.kind).toBe("select");
 				if (request.kind !== "select") throw new Error(`expected select, got ${request.kind}`);
@@ -1054,7 +1058,6 @@ async function joinRawGuest(
 		expect(await result).toEqual({ data: { plan: "v2", db: "sqlite", extras: ["queue"], workers: 0 } });
 	});
 
-	});
 	it("walks the guest through each field and returns its answers as form data", async () => {
 		const { controller, guest } = await openAsk();
 		const result = controller.showFormDialog(`<form>
