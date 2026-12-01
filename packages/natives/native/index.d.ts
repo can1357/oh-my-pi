@@ -348,6 +348,12 @@ export declare class HighlightStream {
   get supported(): boolean
   /** Highlight the next chunk and advance parser state. */
   push(chunk: string): string
+  /**
+   * Highlight a provisional tail without consuming it. The next push still
+   * starts at the last committed line, even if the provisional line opened a
+   * string or comment.
+   */
+  preview(chunk: string): string
 }
 
 /** One accepted or dialed IPC connection. */
