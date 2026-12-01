@@ -1183,8 +1183,22 @@ describe("fleet", () => {
 			["job", "bg_1", "running"],
 		]);
 		expect(open.lanes[0]!.spans).toEqual([
-			{ t0: 11_000, t1: 15_000, state: "ok", label: "Read a.ts", target: { kind: "file", value: "src/a.ts" }, tool: "read" },
-			{ t0: 16_000, t1: 22_000, state: "err", label: "Edit a.ts", target: { kind: "file", value: "src/a.ts" }, tool: "edit" },
+			{
+				t0: 11_000,
+				t1: 15_000,
+				state: "ok",
+				label: "Read a.ts",
+				target: { kind: "file", value: "src/a.ts" },
+				tool: "read",
+			},
+			{
+				t0: 16_000,
+				t1: 22_000,
+				state: "err",
+				label: "Edit a.ts",
+				target: { kind: "file", value: "src/a.ts" },
+				tool: "edit",
+			},
 			{ t0: 24_000, t1: undefined, state: "run", label: "Bash rm -rf build", target: undefined, tool: "bash" },
 		]);
 		expect(open.lanes[1]!.spans).toEqual([

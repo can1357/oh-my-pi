@@ -246,6 +246,11 @@ export interface TspColProps {
 	folded?: boolean;
 	/** On a transcript block (`omp.assistant`, a read group's `omp.tool.read`): when it began, in the program's own ms clock. */
 	at?: number;
+	/**
+	 * On `omp.assistant`: the reply stopped short (aborted; an Esc interrupt draws no label). The host's work
+	 * fold takes it as no answer and leaves the work before it open.
+	 */
+	interrupted?: boolean;
 	/** On `omp.tray`: a counter the program bumps to move keyboard focus into the tray (acted on a change, never on first sight). */
 	focus?: number;
 	/** On `omp.tray`: the `ref` of the card its `omp.tray.peek` child belongs to. */

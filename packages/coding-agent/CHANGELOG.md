@@ -8,6 +8,7 @@
   including faithful native and in-band tool guidance, MCP server instructions,
   opaque secret-token guidance, and cold-revival behavior
   ([#6548](https://github.com/can1357/oh-my-pi/pull/6548) by [@dexhunter](https://github.com/dexhunter)).
+- Transcript blocks for aborted replies now flag the interruption, including an Esc interrupt that draws no label, while a silent abort still ends the reply as done
 - Signing in now re-discovers the authenticated provider's models online and adopts a default model when the session had none, preferring the provider you just signed into so the status line stops showing `no-model` without a manual `/model`
 - Added `toolInterceptor.enabled` and `toolInterceptor.rules` to intercept matching tool calls before approval using regex patterns and/or batched `judge`-model questions, redirecting the agent with custom guidance ([#19642](https://github.com/can1357/oh-my-pi/pull/19642) by [@asuffield](https://github.com/asuffield))
 - `hindsight.mentalModelMaxTokens` (env `HINDSIGHT_MENTAL_MODEL_MAX_TOKENS`) sets the completion budget for auto-seeded Hindsight mental models; built-in seed budgets rise from 600/800 to 4096 so refreshes no longer truncate ([#6300](https://github.com/can1357/oh-my-pi/issues/6300))
@@ -30,6 +31,7 @@
 - A pasted or dropped image or video shows its chip at once, with a spinner and a progress bar while it loads, instead of holding your typing until it is ready; Enter waits for it and sends it attached
 - Spotlight shows line ranges the agent picks, and source it prints through the shell, whole only up to ~3k characters (was ~12k) and outlines source reads past ~3k; a wider range is cut to the lines the call's intent asks for. Edit results collapse the rows the edit itself wrote.
 - The linux-x64 standalone binary is smaller: it embeds one native addon instead of separate AVX2 and baseline builds.
+- Background job results, notices, and IRC messages that reach an idle agent within a second of each other start one turn together instead of a turn each
 - Auto-QA reports now strip emails, UUIDs, tokens, URL credentials, IP and MAC addresses, long opaque IDs, and `local://` names before they are stored or sent
 - Grep, AST grep, and LSP hover previews skip highlighting hidden output that cannot affect the visible rows. Expanded grep now shows the first match even when one file's context exceeds the preview limit ([#21200](https://github.com/can1357/oh-my-pi/pull/21200) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
 - Folded shell output skips wrapping short hidden lines while preserving the displayed row count ([#21199](https://github.com/can1357/oh-my-pi/pull/21199) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
@@ -42,6 +44,8 @@
 
 ### Fixed
 
+- Session search no longer pushes a session whose title matches down the list a moment after you stop typing: sessions found through your past prompts now rank below title matches instead of jumping above older ones
+- A prompt sent without `streamingBehavior` (ACP, RPC, SDK) while the agent works on its own (an IRC wake, a background result, a continuation) no longer fails with "Agent is already processing": it waits for that turn and runs next, and a delivery about to start its own turn rides the prompt's turn instead, ahead of your message
 - The first frame of the next launch shows your configured default model and thinking level again, instead of whatever the last session switched to: a temporary model pick, a `--model` launch, or a subagent you were viewing
 - In Tern, an agent's receipt or a message you sent an agent that lands while omp is working is saved where it showed, instead of at the end of the run, or not at all when omp quit before the run ended
 - A running `/tan` agent's tray card, subagent HUD row and Agent Hub entry show the call it is running, and that it is waiting when it only waits on its own jobs, instead of "Thinking" for the whole run
@@ -70,6 +74,7 @@
 - A JS eval cell whose raw backtick ends a template literal early now names the escaping rule and the backtick's line and column in its syntax error, instead of only the parser's position ([#14275](https://github.com/can1357/oh-my-pi/issues/14275), [#21106](https://github.com/can1357/oh-my-pi/pull/21106) by [@JamieJ5926](https://github.com/JamieJ5926))
 - Fixed IME text in `ask` forms composing at the terminal's bottom-left corner instead of in the field, and long answers in one-line fields and "Other" boxes scrolling sideways out of view instead of wrapping ([#21129](https://github.com/can1357/oh-my-pi/pull/21129) by [@loishi](https://github.com/loishi)).
 - In Tern, a config warning that arrives after startup (such as a failed `OLLAMA_HOST` model discovery) or an extension error now shows as a warning or error line under the empty chat's composer instead of opening the chat
+- In vibe mode, a finished `vibe_wait` or `vibe_list` wall whose workers were still running stops animating, so the terminal no longer flickers between the top and bottom of scrollback while the card scrolls off screen ([#21243](https://github.com/can1357/oh-my-pi/issues/21243))
 
 ## [19.4.0] - 2026-11-30
 

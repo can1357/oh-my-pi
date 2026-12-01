@@ -25,6 +25,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { LAUNCH_COMPLETION_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
 import {
 	cfgFeaturesUnexpectedStopDetection,
 	cfgRetryBaseDelayMs,
@@ -808,6 +809,26 @@ describe("AgentSession auto-compaction queue resume", () => {
 					: [],
 		);
 		expect(delivered).toEqual(["irc", "prompt"]);
+	});
+
+	it("lets input typed meanwhile start its turn, carrying a background delivery held by idle compaction", async () => {
+		const held = await holdIdleCompaction();
+		const delivered = queueLaunchCompletion(session);
+		// No streaming behavior: the delivery's turn must not claim the session ahead of the admitted prompt.
+		const prompted = session.prompt("typed meanwhile");
+		await held.finishAfterYield();
+		expect(await prompted).toBe(true);
+		await delivered;
+		await settleTurn();
+		expect(held.order).toEqual(["compaction ended", "agent_start"]);
+		const sent = session.agent.state.messages.flatMap(message =>
+			message.role === "custom" && message.customType === LAUNCH_COMPLETION_MESSAGE_TYPE
+				? ["completion"]
+				: message.role === "user" && textOf(message) === "typed meanwhile"
+					? ["prompt"]
+					: [],
+		);
+		expect(sent).toEqual(["completion", "prompt"]);
 	});
 
 	it("starts held custom messages and a prompt in the order they arrived", async () => {
