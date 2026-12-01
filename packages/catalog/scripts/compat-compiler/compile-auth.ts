@@ -21,6 +21,7 @@ import type {
 	CompiledRefresh,
 	CompiledUserinfo,
 } from "../../src/compat/types";
+import { utcInstant } from "../../src/utils";
 import {
 	CompatCompileError,
 	type KdlNodeView,
@@ -774,6 +775,13 @@ function provider(node: KdlNodeView): CompiledAuthProvider {
 			case "show-in-login-list":
 				result.showInLoginList = singleBool(child);
 				break;
+			case "listed-from": {
+				leaf(child, []);
+				const instant = utcInstant(singleString(child));
+				if (instant === undefined) malformed(child);
+				result.listedFrom = instant;
+				break;
+			}
 			case "disabled":
 				leaf(child, []);
 				result.disabled = singleString(child);
