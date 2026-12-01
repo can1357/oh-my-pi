@@ -798,8 +798,11 @@ export class Composer {
 	/** Remember `label` as an atom of the draft without inserting it (the text already holds it). */
 	#registerAtom(label: string, expansion: string, options?: { kind?: ChipKind; image?: DraftImage }): void {
 		const n = Number(/#(\d+)/.exec(label)?.[1] ?? 0);
+		// A label names one attachment. Atoms outlive their chips (undo brings a deleted chip back),
+		// so a chip that left the draft (a sent or cleared draft) hands its label to the new one;
+		// two atoms under one label would show two attachments and expand the stale one (#21267).
 		this.#atoms.set([
-			...this.#atoms.peek(),
+			...this.#atoms.peek().filter(atom => atom.label !== label),
 			{ label, kind: options?.kind ?? "paste", n, expansion, image: options?.image },
 		]);
 	}

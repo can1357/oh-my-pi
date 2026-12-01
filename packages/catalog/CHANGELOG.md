@@ -2,9 +2,11 @@
 
 ## [Unreleased]
 
+## [19.4.1] - 2026-12-01
+
 ### Breaking Changes
 
-- Session headers are no longer inferred from the provider base URL. Morph (`api.morphllm.com`) now receives the generic `x-session-id` header with the conversation ID. Custom providers pointing at `api.x.ai` send `x-grok-conv-id` only when they set `providerType: xai` or `compat.promptCacheSessionHeader`.
+- Session headers are no longer inferred from the provider base URL. Morph (`api.morphllm.com`) now gets the generic `x-session-id` header with the conversation ID. Custom providers that point at `api.x.ai` send `x-grok-conv-id` only if they set `providerType: xai` or `compat.promptCacheSessionHeader`.
 
 ### Added
 
@@ -16,11 +18,10 @@
 
 ### Fixed
 
-- Databricks Claude serving endpoints (`databricks-claude-*`) are now recognized as Claude models and get the same model settings as Claude on other hosts ([#21172](https://github.com/can1357/oh-my-pi/issues/21172)).
-- Vercel AI Gateway model discovery now falls back to the default gateway URL when the configured base URL is empty or contains only whitespace. Before, it returned no models ([#21125](https://github.com/can1357/oh-my-pi/pull/21125) by [@JamieJ5926](https://github.com/JamieJ5926)).
-### Fixed
-
-- Fixed Devin SWE-2.1 session cost estimates reading $0. They now use Devin's published $0.50 input / $2.50 output per million tokens through January 30, 2027, then its list price ([#21190](https://github.com/can1357/oh-my-pi/pull/21190) by [@will-bogusz](https://github.com/will-bogusz))
+- Databricks Claude serving endpoints (`databricks-claude-*`) are now recognized as Claude models and use the same model settings as Claude on other hosts ([#21172](https://github.com/can1357/oh-my-pi/issues/21172)).
+- Fixed Vercel AI Gateway model discovery returning no models when the configured base URL is empty or contains only whitespace. It now uses the default gateway URL in that case ([#21125](https://github.com/can1357/oh-my-pi/pull/21125) by [@JamieJ5926](https://github.com/JamieJ5926)).
+- Fixed Devin SWE-2.1 session cost estimates showing $0. They now use Devin's published price of $0.50 input and $2.50 output per million tokens through January 30, 2027, and its list price after that ([#21190](https://github.com/can1357/oh-my-pi/pull/21190) by [@will-bogusz](https://github.com/will-bogusz)).
+- Removed Modular Cloud's retired `deepseek/deepseek-v4.1-flash` and `minimax/minimax-m3` models, which returned 404 errors when selected. DeepSeek V4.1 Flash is available as `deepseek/deepseek-v4.1-flash-1017` ([#21193](https://github.com/can1357/oh-my-pi/pull/21193) by [@tommyjtl](https://github.com/tommyjtl)).
 
 ## [19.4.0] - 2026-11-30
 

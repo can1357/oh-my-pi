@@ -2081,8 +2081,9 @@ export async function compact(
 					}
 					nativeInput.push(item);
 				}
+				// Messages and calls keep their status, as in a normal Codex turn, so the prefix stays byte-stable.
 				remoteHistory = degradeUnresolvedBlobHistoryItems(
-					stripOpenAIResponsesOutputOnlyStatusesForReplay(nativeInput),
+					stripOpenAIResponsesOutputOnlyStatusesForReplay(nativeInput, { keepItemStatus: true }),
 				);
 				codexBody.input = remoteHistory;
 				for (const message of userMessages) {
