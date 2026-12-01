@@ -34,7 +34,7 @@ import type {
 } from "../../../modes/view-model/overlays/model-hub";
 import { getConfiguredThinkingLevelMetadata } from "../../../thinking/levels";
 import "../../styles/pickers/model-hub";
-import { compactionNotice, type ModelHubTerm } from "../../styles/pickers/model-hub";
+import { compactionNotice, type ModelHubTerm, nameNotice } from "../../styles/pickers/model-hub";
 import { modelPreview } from "./model-browser";
 import {
 	compactionConfirmPending,
@@ -279,11 +279,13 @@ function pickerStrip(hub: ModelHubState, strip: StripState): NonNullable<TspPick
 				items: [],
 			};
 		}
+		const notice = nameNotice(strip);
 		return {
 			label: [
 				{ s: "muted", t: strip.purpose === "preset" ? "Preset name " : "New role name " },
 				{ s: "mono", t: strip.field.text },
 				{ s: "accent", t: "▏" },
+				{ s: notice.style, t: `  ${notice.text}` },
 			],
 			items: [],
 		};
