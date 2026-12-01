@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added an `interrupted` flag on `omp.assistant` blocks. It is set when a reply stops early, such as when it is aborted. Hosts can use it to treat the reply as unanswered and keep the preceding work open. An Esc interrupt does not show a label.
+- Added a `tool` field on `omp.tape.span` rows. It holds the raw name of the tool the span records, such as `read` or `bash`. Spans for results and job lifetimes don't include it.
+
+## [19.4.0] - 2026-11-30
+
+### Added
+
+- Added the TSP `actions.swipe` prop. Dragging a node past the threshold toward a side that has an action throws the node off in that direction and sends that action.
+- Added `TspPickerMark.blob`, a square picture that a picker mark shows in place of its icon and initials.
+- Added the TSP picker option `flow: "up"` for `bar` searches, which lists entries upward from the bar with the first item in the bottom row. Also added the `completion` option: the text appended to the query when the selected item is accepted, shown dimmed after the query in the bar.
+- Added `open` and `reveal` on agent rows to unfold a row inline as a thread, and `status` on `md` marks for fleet mention chips.
+- Added the Tape timeline. An `omp.tape` column (`start`, `now`, `follow`) holds `omp.tape.lane` columns (`ref`, `name`, `kind`, `status`, `meta`), and each lane holds `omp.tape.span` rows (`t0`, `t1`, `state` of `run`/`ok`/`err`, `label`, `target`).
+- Added `hub` on `omp.tray`. For hosts that don't show a tray, an `agents.open` action on the tray opens the agent hub.
+
 ## [19.3.0] - 2026-11-28
 
 ### Added

@@ -1,25 +1,15 @@
 /**
- * Page-world instrumentation for Tern tabs: console and uncaught-error
- * capture, a fetch/XHR observer with persistent routes, and the JS-visible
- * emulation overrides (geolocation, locale, offline) WKWebView has no native
- * switch for. It reports to omp through
- * `webkit.messageHandlers.stencil.postMessage(JSON)`; response bodies stay in
- * the page (the last 200) until omp asks for one.
- *
- * Everything here runs in the page's own world, so pages can see (and
- * tamper with) the wrappers — the price of observing page-world `fetch`.
- * Navigations and subresources (images, scripts, styles, frames) are not
- * observable or routable from page script; omp adds navigation responses
- * from Tern's `response` events.
+ * Page-world instrumentation for Tern tabs: console and uncaught-error capture, a fetch/XHR observer with persistent
+ * routes, and the JS-visible emulation overrides (geolocation, locale, offline) WKWebView has no native switch for. It
+ * reports through `webkit.messageHandlers.stencil.postMessage(JSON)`; response bodies stay in the page (the last 200)
+ * until omp asks for one. Running in the page's own world, pages can see (and tamper with) the wrappers. Navigations
+ * and subresources are not observable from page script; omp adds navigation responses from Tern's `response` events.
  */
 
-/** A persistent route as the page applies it. */
+/** A persistent route as the page applies it: a URL regex, optionally limited to `fetch`/`xhr`. */
 export interface TernRouteRule {
-	/** URL regular expression source. */
 	source: string;
-	/** Its flags. */
 	flags: string;
-	/** Only these resource types (`fetch`, `xhr`). */
 	resourceTypes?: string[];
 	/** Fail matching requests. */
 	abort?: boolean;
@@ -29,21 +19,17 @@ export interface TernRouteRule {
 	fulfill?: { status: number; headers?: Record<string, string>; contentType?: string; body?: string };
 }
 
-/** JS-visible emulation overrides applied in the page world. */
+/** JS-visible emulation overrides applied in the page world (`offline`: `navigator.onLine` false, fetch/XHR fail). */
 export interface TernPageEmulation {
-	/** `navigator.geolocation` answers these coordinates. */
 	geolocation?: { latitude: number; longitude: number; accuracy?: number };
 	/** `navigator.language(s)` and `Intl`/`toLocale*` defaults use this locale. */
 	locale?: string;
-	/** `navigator.onLine` is false and fetch/XHR fail. */
 	offline?: boolean;
 }
 
-/** Configuration of the page-world capture script. */
+/** Configuration of the page-world capture script; routes in registration order (first match wins). */
 export interface TernCaptureConfig {
-	/** Persistent routes, in registration order (first match wins). */
 	routes: TernRouteRule[];
-	/** Emulation overrides. */
 	emulation: TernPageEmulation;
 }
 
@@ -51,9 +37,8 @@ export interface TernCaptureConfig {
 export const TERN_CAPTURE_GLOBAL = "__ompTernCapture";
 
 /**
- * Source of a page function `(config) => void` that installs the capture in
- * the current document (first call) or swaps its configuration (later
- * calls). No `eval`: page CSP never applies to it.
+ * Source of a page function `(config) => void` that installs the capture in the current document (first call) or
+ * swaps its configuration (later calls). No `eval`: page CSP never applies to it.
  */
 export const TERN_CAPTURE_INSTALLER = String.raw`function (config) {
 	const KEY = "__ompTernCapture";
@@ -162,6 +147,7 @@ export const TERN_CAPTURE_INSTALLER = String.raw`function (config) {
 		state.bodies.set(id, { value, contentType: contentType || "application/octet-stream", truncated: size > LIMIT, bytes: size, isText: textual(contentType) });
 		while (state.bodies.size > 200) state.bodies.delete(state.bodies.keys().next().value);
 	};
+	const rememberText = (id, body, contentType) => remember(id, new TextEncoder().encode(body), contentType);
 	// Read a response body incrementally, keeping at most LIMIT (+1 chunk) bytes and cancelling past it.
 	const readBounded = async (id, response, contentType) => {
 		const stream = response.body;
@@ -289,8 +275,7 @@ export const TERN_CAPTURE_INSTALLER = String.raw`function (config) {
 						return;
 					}
 					const fulfill = rule.fulfill;
-					const headers = {};
-					for (const name of Object.keys(fulfill.headers || {})) headers[name.toLowerCase()] = String(fulfill.headers[name]);
+					const headers = headerRecord(fulfill.headers);
 					if (fulfill.contentType) headers["content-type"] = fulfill.contentType;
 					const bodyText = fulfill.body == null ? "" : String(fulfill.body);
 					fake("readyState", 4);
@@ -305,7 +290,7 @@ export const TERN_CAPTURE_INSTALLER = String.raw`function (config) {
 					xhr.dispatchEvent(new ProgressEvent("load"));
 					xhr.dispatchEvent(new ProgressEvent("loadend"));
 					send({ kind: "response", id, url: info.url, status: fulfill.status, statusText: "", headers, durationMs: Date.now() - started, routed: true, local: true });
-					remember(id, new TextEncoder().encode(bodyText), headers["content-type"]);
+					rememberText(id, bodyText, headers["content-type"]);
 					finish();
 				}, rule.delay || 0);
 				return;
@@ -324,9 +309,10 @@ export const TERN_CAPTURE_INSTALLER = String.raw`function (config) {
 				}
 				send({ kind: "response", id, url: xhr.responseURL || info.url, status: xhr.status, statusText: xhr.statusText, headers, durationMs: Date.now() - started, routed: false });
 				try {
-					if (xhr.responseType === "" || xhr.responseType === "text") remember(id, new TextEncoder().encode(xhr.responseText), headers["content-type"]);
-					else if (xhr.responseType === "arraybuffer" && xhr.response) remember(id, new Uint8Array(xhr.response), headers["content-type"]);
-					else if (xhr.responseType === "json") remember(id, new TextEncoder().encode(JSON.stringify(xhr.response)), headers["content-type"]);
+					const type = headers["content-type"];
+					if (xhr.responseType === "" || xhr.responseType === "text") rememberText(id, xhr.responseText, type);
+					else if (xhr.responseType === "arraybuffer" && xhr.response) remember(id, new Uint8Array(xhr.response), type);
+					else if (xhr.responseType === "json") rememberText(id, JSON.stringify(xhr.response), type);
 				} catch {}
 				finish();
 			};

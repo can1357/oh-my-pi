@@ -1,19 +1,9 @@
 /**
- * `/tree` re-answer for a past `ask` toolResult (issue #5642).
- *
- * Selecting an `ask` toolResult in the tree must not silently reposition the
- * leaf onto the old answer. `navigateTree()` instead hands back the original
- * form `html` (`reopenAsk`) so the caller can re-open the form, then a
- * follow-up call with `reanswerAskResult` branches a *new* sibling toolResult
- * off the same `ask` toolCall — leaving the original answer's branch intact.
- *
- * The two-phase protocol is opt-in via `allowAskReopen`: only the
- * interactive `/tree` selector understands `reopenAsk`, so every other
- * `navigateTree()` caller (extensions, hooks, ACP, session-extension
- * actions) must keep getting the pre-#5642 plain leaf move instead of
- * silently reporting a successful no-op navigation (review on #5895).
+ * `/tree` re-answer for a past `ask` toolResult (issue #5642): a probe hands back the original form
+ * (`reopenAsk`) without moving the leaf, and `reanswerAskResult` branches a new sibling toolResult.
+ * Only callers opting in via `allowAskReopen` get this; everyone else keeps the plain leaf move (#5895).
  */
-import { describe, expect, it, vi } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import { Agent, AgentBusyError, type AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -24,33 +14,41 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import type { AskToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/ask";
 
 const TEST_MODEL = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+const ASK_ID = "ask-call-1";
+const READ_ID = "read-call-1";
+const ORIGINAL_HTML = `<form>
+  <fieldset>
+    <legend>Which deploy target?</legend>
+    <label><input type="radio" name="deploy_target" value="staging" checked> staging</label>
+    <label><input type="radio" name="deploy_target" value="production"> production</label>
+  </fieldset>
+</form>`;
 
-async function createTestSession(
-	options: { inMemory?: boolean; extensionRunner?: ExtensionRunner; obfuscator?: SecretObfuscator } = {},
-) {
-	const sessionManager = SessionManager.inMemory();
-	const settings = Settings.isolated();
-	const modelRegistry = {} as never;
+type ToolCallSpec = [id: string, name: string, args: Record<string, unknown>];
+type SeedOptions = { calls?: ToolCallSpec[]; between?: (sm: SessionManager) => void; reply?: boolean };
+
+const ASK_CALL: ToolCallSpec = [ASK_ID, "ask", { html: ORIGINAL_HTML }];
+const READ_CALL: ToolCallSpec = [READ_ID, "read", { path: "config.txt" }];
+const sessions: AgentSession[] = [];
+
+afterEach(async () => {
+	vi.restoreAllMocks();
+	for (const session of sessions.splice(0)) await session.dispose();
+});
+
+function createTestSession(options: { extensionRunner?: ExtensionRunner; obfuscator?: SecretObfuscator } = {}) {
 	const session = new AgentSession({
 		agent: new Agent({
 			getApiKey: () => "test-key",
-			initialState: {
-				model: TEST_MODEL,
-				systemPrompt: ["test"],
-				tools: [],
-			},
+			initialState: { model: TEST_MODEL, systemPrompt: ["test"], tools: [] },
 		}),
-		sessionManager,
-		settings,
-		modelRegistry,
-		extensionRunner: options.extensionRunner,
-		obfuscator: options.obfuscator,
+		sessionManager: SessionManager.inMemory(),
+		settings: Settings.isolated(),
+		modelRegistry: {} as never,
+		...options,
 	});
-	return {
-		session,
-		sessionManager,
-		cleanup: () => session.dispose(),
-	};
+	sessions.push(session);
+	return { session, sm: session.sessionManager };
 }
 
 function userMsg(text: string) {
@@ -77,28 +75,10 @@ function assistantMsg(text: string) {
 	};
 }
 
-const ORIGINAL_HTML = `<form>
-  <fieldset>
-    <legend>Which deploy target?</legend>
-    <label><input type="radio" name="deploy_target" value="staging" checked> staging</label>
-    <label><input type="radio" name="deploy_target" value="production"> production</label>
-  </fieldset>
-</form>`;
-
-/** Assistant message whose only content is a single `toolCall` block. */
-function toolCallMsg(toolCallId: string, toolName: string, args: Record<string, unknown>) {
+function toolCallMsg(...calls: ToolCallSpec[]) {
 	return {
 		...assistantMsg(""),
-		content: [{ type: "toolCall" as const, id: toolCallId, name: toolName, arguments: args }],
-		stopReason: "toolUse" as const,
-	};
-}
-
-/** Assistant message emitting multiple `toolCall` blocks in one turn. */
-function multiToolCallMsg(calls: Array<{ id: string; name: string; args: Record<string, unknown> }>) {
-	return {
-		...assistantMsg(""),
-		content: calls.map(c => ({ type: "toolCall" as const, id: c.id, name: c.name, arguments: c.args })),
+		content: calls.map(([id, name, args]) => ({ type: "toolCall" as const, id, name, arguments: args })),
 		stopReason: "toolUse" as const,
 	};
 }
@@ -115,434 +95,173 @@ function toolResultMsg(toolCallId: string, toolName: string, text: string, detai
 	};
 }
 
-function staleAnswerResult(): AgentToolResult<AskToolDetails> {
+function answer(target: string): AgentToolResult<AskToolDetails> {
 	return {
-		content: [{ type: "text", text: 'User answers:\n{\n  "deploy_target": "staging"\n}' }],
-		details: { answers: [{ name: "deploy_target", question: "Which deploy target?", answer: "staging" }] },
+		content: [{ type: "text", text: `User answers:\n{\n  "deploy_target": "${target}"\n}` }],
+		details: { answers: [{ name: "deploy_target", question: "Which deploy target?", answer: target }] },
 	};
 }
 
-function newAnswerResult(): AgentToolResult<AskToolDetails> {
-	return {
-		content: [{ type: "text", text: 'User answers:\n{\n  "deploy_target": "production"\n}' }],
-		details: { answers: [{ name: "deploy_target", question: "Which deploy target?", answer: "production" }] },
-	};
+/** user -> assistant(toolCalls) -> [between] -> ask toolResult (staging) -> [assistant reply]. */
+function seedAsk(sm: SessionManager, { calls = [ASK_CALL], between, reply = true }: SeedOptions = {}) {
+	sm.appendMessage(userMsg("please deploy"));
+	const askCallEntryId = sm.appendMessage(toolCallMsg(...calls));
+	between?.(sm);
+	const tr1Id = sm.appendMessage(toolResultMsg(ASK_ID, "ask", "User selected: staging", answer("staging").details));
+	const a2Id = reply ? sm.appendMessage(assistantMsg("deploying to staging")) : undefined;
+	return { askCallEntryId, tr1Id, a2Id };
+}
+
+function seedRead(sm: SessionManager): string {
+	sm.appendMessage(userMsg("read the config"));
+	sm.appendMessage(toolCallMsg(READ_CALL));
+	const tr1Id = sm.appendMessage(toolResultMsg(READ_ID, "read", "file body"));
+	sm.appendMessage(assistantMsg("done reading"));
+	return tr1Id;
 }
 
 describe("AgentSession tree navigation onto an ask toolResult", () => {
-	it("(a) hands back reopenAsk with the original form instead of moving the leaf", async () => {
-		const ctx = await createTestSession({ inMemory: true });
-		try {
-			const { session, sessionManager } = ctx;
+	it.each<[string, SeedOptions]>([
+		["is the toolResult's direct parent", {}],
+		// One assistant turn can emit another tool call first; its toolResult becomes the ask result's parent.
+		[
+			"precedes a sibling tool's result",
+			{ calls: [READ_CALL, ASK_CALL], between: sm => sm.appendMessage(toolResultMsg(READ_ID, "read", "file body")) },
+		],
+		// Real sessions persist a `custom` tool_execution_start entry before every toolResult.
+		[
+			"precedes a tool_execution_start entry",
+			{ between: sm => sm.appendCustomEntry("tool_execution_start", { toolCallId: ASK_ID, toolName: "ask" }) },
+		],
+	])("hands back reopenAsk without moving the leaf when the ask toolCall %s", async (_, seed) => {
+		const { session, sm } = createTestSession();
+		const { tr1Id } = seedAsk(sm, seed);
+		const leafBeforeProbe = sm.getLeafId();
 
-			// u1 -> a1(ask toolCall) -> tr1(stale answer) -> a2(next reply, leaf)
-			sessionManager.appendMessage(userMsg("please deploy"));
-			const askCallId = "ask-call-1";
-			sessionManager.appendMessage(toolCallMsg(askCallId, "ask", { html: ORIGINAL_HTML }));
-			const tr1Id = sessionManager.appendMessage(
-				toolResultMsg(askCallId, "ask", "User selected: staging", staleAnswerResult().details),
-			);
-			sessionManager.appendMessage(assistantMsg("deploying to staging"));
-			const leafBeforeProbe = sessionManager.getLeafId();
+		const result = await session.navigateTree(tr1Id, { allowAskReopen: true });
 
-			const result = await session.navigateTree(tr1Id, { allowAskReopen: true });
-
-			expect(result.cancelled).toBe(false);
-			expect(result.reopenAsk).toBeDefined();
-			expect(result.reopenAsk?.toolCallId).toBe(askCallId);
-			expect(result.reopenAsk?.html).toBe(ORIGINAL_HTML);
-			// Nothing was mutated: the leaf is exactly where it was before probing.
-			expect(sessionManager.getLeafId()).toBe(leafBeforeProbe);
-		} finally {
-			await ctx.cleanup();
-		}
+		expect(result).toMatchObject({ cancelled: false, reopenAsk: { toolCallId: ASK_ID, html: ORIGINAL_HTML } });
+		expect(result.askReanswerCommitted).toBeFalsy();
+		expect(sm.getLeafId()).toBe(leafBeforeProbe);
 	});
 
-	it("(b)+(c) branches a new sibling toolResult and keeps the original branch reachable", async () => {
-		const ctx = await createTestSession({ inMemory: true });
-		try {
-			const { session, sessionManager } = ctx;
+	it.each([
+		["after a follow-up reply", true],
+		// The user interrupted right after answering: the `targetId === oldLeafId` no-op must not swallow the protocol.
+		["when the ask result is the current leaf", false],
+	])("branches a re-answer as a new sibling and resumes only on request %s", async (_, reply) => {
+		const { session, sm } = createTestSession();
+		const { askCallEntryId, tr1Id, a2Id } = seedAsk(sm, { reply });
+		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue(undefined);
+		const leafBeforeProbe = sm.getLeafId();
 
-			sessionManager.appendMessage(userMsg("please deploy"));
-			const askCallId = "ask-call-1";
-			const askCallEntryId = sessionManager.appendMessage(toolCallMsg(askCallId, "ask", { html: ORIGINAL_HTML }));
-			const tr1Id = sessionManager.appendMessage(
-				toolResultMsg(askCallId, "ask", "User selected: staging", staleAnswerResult().details),
-			);
-			const a2Id = sessionManager.appendMessage(assistantMsg("deploying to staging"));
+		const probe = await session.navigateTree(tr1Id, { allowAskReopen: true });
+		expect(probe.reopenAsk?.html).toBe(ORIGINAL_HTML);
+		expect(sm.getLeafId()).toBe(leafBeforeProbe);
 
-			const probe = await session.navigateTree(tr1Id, { allowAskReopen: true });
-			expect(probe.reopenAsk).toBeDefined();
+		const result = await session.navigateTree(tr1Id, {
+			allowAskReopen: true,
+			reanswerAskResult: answer("production"),
+		});
 
-			const result = await session.navigateTree(tr1Id, {
-				allowAskReopen: true,
-				reanswerAskResult: newAnswerResult(),
-			});
+		expect(result).toMatchObject({ cancelled: false, askReanswerCommitted: true });
+		const newLeafId = sm.getLeafId()!;
+		expect(newLeafId).not.toBe(tr1Id);
+		expect(sm.getEntry(newLeafId)).toMatchObject({
+			type: "message",
+			parentId: askCallEntryId,
+			message: { role: "toolResult", toolCallId: ASK_ID, toolName: "ask", ...answer("production") },
+		});
+		expect(sm.getEntry(tr1Id)).toMatchObject({
+			type: "message",
+			parentId: askCallEntryId,
+			message: { role: "toolResult", details: answer("staging").details },
+		});
+		expect(sm.getChildren(askCallEntryId).map(e => e.id)).toEqual(expect.arrayContaining([tr1Id, newLeafId]));
+		if (a2Id) expect(sm.getEntry(a2Id)?.parentId).toBe(tr1Id);
 
-			expect(result.cancelled).toBe(false);
-			const newLeafId = sessionManager.getLeafId();
-			expect(newLeafId).not.toBeNull();
-			// (b) sibling, not mutation: a fresh entry, and the old one is untouched.
-			expect(newLeafId).not.toBe(tr1Id);
-			const newEntry = sessionManager.getEntry(newLeafId!);
-			expect(newEntry?.parentId).toBe(askCallEntryId);
-			const originalEntry = sessionManager.getEntry(tr1Id);
-			expect(originalEntry).toBeDefined();
-			expect(originalEntry?.parentId).toBe(askCallEntryId);
-			if (originalEntry?.type === "message" && originalEntry.message.role === "toolResult") {
-				expect(originalEntry.message.details).toEqual(staleAnswerResult().details);
-			} else {
-				throw new Error("expected original toolResult entry to survive untouched");
-			}
-			// The original branch (tr1 -> a2) is still fully reachable.
-			expect(sessionManager.getEntry(a2Id)?.parentId).toBe(tr1Id);
-			const siblingIds = sessionManager.getChildren(askCallEntryId).map(e => e.id);
-			expect(siblingIds).toContain(tr1Id);
-			expect(siblingIds).toContain(newLeafId!);
-
-			// (c) the new toolResult reflects the *new* answer, same toolCallId.
-			if (newEntry?.type === "message" && newEntry.message.role === "toolResult") {
-				expect(newEntry.message.toolCallId).toBe(askCallId);
-				expect(newEntry.message.toolName).toBe("ask");
-				expect(newEntry.message.details).toEqual(newAnswerResult().details);
-				expect(newEntry.message.content).toEqual(newAnswerResult().content);
-			} else {
-				throw new Error("expected the new leaf to be a toolResult entry");
-			}
-		} finally {
-			await ctx.cleanup();
-		}
+		// navigateTree only reports the commit; the caller resumes after rebuilding its transcript (#6483).
+		await session.waitForIdle();
+		expect(continueSpy).not.toHaveBeenCalled();
+		expect(session.messages.at(-1)?.role).toBe("toolResult");
+		session.resumeAfterAskReanswer();
+		await session.waitForIdle();
+		expect(continueSpy).toHaveBeenCalledTimes(1);
 	});
 
-	it("(d) leaves plain (non-ask) toolResult navigation as a direct leaf move", async () => {
-		const ctx = await createTestSession({ inMemory: true });
-		try {
-			const { session, sessionManager } = ctx;
+	it.each<[string, (sm: SessionManager) => string, { allowAskReopen?: boolean }]>([
+		["a non-ask toolResult", seedRead, { allowAskReopen: true }],
+		// Neither form `html` nor a legacy `questions[]` entry with its question text.
+		[
+			"an ask whose arguments can't be recovered",
+			sm => seedAsk(sm, { calls: [[ASK_ID, "ask", { questions: [{ id: "deploy_target" }] }]] }).tr1Id,
+			{ allowAskReopen: true },
+		],
+		// Extensions, hooks, ACP and session-extension actions never handle reopenAsk.
+		["an ask for a caller without allowAskReopen", sm => seedAsk(sm).tr1Id, {}],
+	])("moves the leaf directly onto %s", async (_, seed, options) => {
+		const { session, sm } = createTestSession();
+		const targetId = seed(sm);
+		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue(undefined);
 
-			sessionManager.appendMessage(userMsg("read the config"));
-			sessionManager.appendMessage(toolCallMsg("read-call-1", "read", { path: "config.txt" }));
-			const tr1Id = sessionManager.appendMessage(toolResultMsg("read-call-1", "read", "file body"));
-			sessionManager.appendMessage(assistantMsg("done reading"));
+		const result = await session.navigateTree(targetId, options);
 
-			const result = await session.navigateTree(tr1Id, { allowAskReopen: true });
-
-			expect(result.cancelled).toBe(false);
-			expect(result.reopenAsk).toBeUndefined();
-			expect(result.editorText).toBeUndefined();
-			// Unlike `ask`, a plain toolResult lands the leaf directly on the target.
-			expect(sessionManager.getLeafId()).toBe(tr1Id);
-		} finally {
-			await ctx.cleanup();
-		}
+		expect(result.cancelled).toBe(false);
+		expect(result.reopenAsk).toBeUndefined();
+		expect(result.editorText).toBeUndefined();
+		expect(result.askReanswerCommitted).toBeFalsy();
+		expect(sm.getLeafId()).toBe(targetId);
+		await session.waitForIdle();
+		expect(continueSpy).not.toHaveBeenCalled();
 	});
 
-	it("(e) falls back to a plain leaf move when the original ask arguments can't be recovered", async () => {
-		const ctx = await createTestSession({ inMemory: true });
-		try {
-			const { session, sessionManager } = ctx;
-
-			sessionManager.appendMessage(userMsg("please deploy"));
-			// Neither form `html` nor a legacy `questions[]` entry with its question text.
-			sessionManager.appendMessage(toolCallMsg("ask-call-bad", "ask", { questions: [{ id: "deploy_target" }] }));
-			const trBadId = sessionManager.appendMessage(toolResultMsg("ask-call-bad", "ask", "User selected: staging"));
-			sessionManager.appendMessage(assistantMsg("deploying to staging"));
-
-			const result = await session.navigateTree(trBadId, { allowAskReopen: true });
-
-			expect(result.cancelled).toBe(false);
-			expect(result.reopenAsk).toBeUndefined();
-			expect(sessionManager.getLeafId()).toBe(trBadId);
-		} finally {
-			await ctx.cleanup();
-		}
-	});
-
-	it("(f) without allowAskReopen, a caller that doesn't understand reopenAsk gets a direct leaf move", async () => {
-		const ctx = await createTestSession({ inMemory: true });
-		try {
-			const { session, sessionManager } = ctx;
-
-			// Recoverable ask args — proves this is gated on the caller's opt-in,
-			// not on corrupted/legacy data like test (e).
-			sessionManager.appendMessage(userMsg("please deploy"));
-			const askCallId = "ask-call-1";
-			sessionManager.appendMessage(toolCallMsg(askCallId, "ask", { html: ORIGINAL_HTML }));
-			const tr1Id = sessionManager.appendMessage(
-				toolResultMsg(askCallId, "ask", "User selected: staging", staleAnswerResult().details),
-			);
-			sessionManager.appendMessage(assistantMsg("deploying to staging"));
-
-			// Mirrors extension-ui-controller.ts / runtime-init.ts / acp-agent.ts /
-			// the session-extension navigateTree action, none of which pass
-			// `allowAskReopen` or handle `reopenAsk`.
-			const result = await session.navigateTree(tr1Id);
-
-			expect(result.cancelled).toBe(false);
-			expect(result.reopenAsk).toBeUndefined();
-			expect(sessionManager.getLeafId()).toBe(tr1Id);
-		} finally {
-			await ctx.cleanup();
-		}
-	});
-
-	it("(g) recovers the reopenAsk form when the ask toolCall isn't the toolResult's direct parent", async () => {
-		const ctx = await createTestSession({ inMemory: true });
-		try {
-			const { session, sessionManager } = ctx;
-
-			// `ask` runs `exclusive` (serialized *execution*), but a single
-			// assistant turn can still emit another tool call first — that tool
-			// call's persisted toolResult becomes the `ask` toolResult's parent,
-			// not the assistant message that issued both toolCalls.
-			sessionManager.appendMessage(userMsg("please deploy and check the config"));
-			const readCallId = "read-call-1";
-			const askCallId = "ask-call-1";
-			sessionManager.appendMessage(
-				multiToolCallMsg([
-					{ id: readCallId, name: "read", args: { path: "config.txt" } },
-					{ id: askCallId, name: "ask", args: { html: ORIGINAL_HTML } },
-				]),
-			);
-			sessionManager.appendMessage(toolResultMsg(readCallId, "read", "file body"));
-			const trAskId = sessionManager.appendMessage(
-				toolResultMsg(askCallId, "ask", "User selected: staging", staleAnswerResult().details),
-			);
-			sessionManager.appendMessage(assistantMsg("deploying to staging"));
-
-			const result = await session.navigateTree(trAskId, { allowAskReopen: true });
-
-			expect(result.cancelled).toBe(false);
-			expect(result.reopenAsk).toBeDefined();
-			expect(result.reopenAsk?.toolCallId).toBe(askCallId);
-			expect(result.reopenAsk?.html).toBe(ORIGINAL_HTML);
-		} finally {
-			await ctx.cleanup();
-		}
-	});
-
-	it("(g2) recovers the reopenAsk form past a tool_execution_start bookkeeping entry", async () => {
-		const ctx = await createTestSession({ inMemory: true });
-		try {
-			const { session, sessionManager } = ctx;
-
-			// Real persisted sessions insert a `custom` (not `custom_message`)
-			// `tool_execution_start` entry between the assistant message and every
-			// toolResult — `#recordToolExecutionStart()` appends it before the
-			// tool actually runs. The ancestor walk must skip this bookkeeping
-			// entry too, not just other `message`-typed toolResults.
-			sessionManager.appendMessage(userMsg("please deploy"));
-			const askCallId = "ask-call-1";
-			sessionManager.appendMessage(toolCallMsg(askCallId, "ask", { html: ORIGINAL_HTML }));
-			sessionManager.appendCustomEntry("tool_execution_start", { toolCallId: askCallId, toolName: "ask" });
-			const trAskId = sessionManager.appendMessage(
-				toolResultMsg(askCallId, "ask", "User selected: staging", staleAnswerResult().details),
-			);
-			sessionManager.appendMessage(assistantMsg("deploying to staging"));
-
-			const result = await session.navigateTree(trAskId, { allowAskReopen: true });
-
-			expect(result.cancelled).toBe(false);
-			expect(result.reopenAsk).toBeDefined();
-			expect(result.reopenAsk?.toolCallId).toBe(askCallId);
-			expect(result.reopenAsk?.html).toBe(ORIGINAL_HTML);
-		} finally {
-			await ctx.cleanup();
-		}
-	});
-
-	it("(h) a reanswer completion summarizes the abandoned branch including the replaced answer", async () => {
+	it("summarizes the abandoned branch, including the replaced answer, on a re-answer completion", async () => {
 		const capturedEntryIds: string[][] = [];
 		const extensionRunner = {
 			hasHandlers: vi.fn((eventType: string) => eventType === "session_before_tree"),
 			emit: vi.fn(async (event: { type: string; preparation?: { entriesToSummarize: Array<{ id: string }> } }) => {
-				if (event.type === "session_before_tree" && event.preparation) {
-					capturedEntryIds.push(event.preparation.entriesToSummarize.map(e => e.id));
-					// Stub summary — skips the default model-backed summarizer so this
-					// test needs no API key.
-					return { summary: { summary: "stub summary" } };
-				}
-				return undefined;
+				if (event.type !== "session_before_tree" || !event.preparation) return undefined;
+				capturedEntryIds.push(event.preparation.entriesToSummarize.map(e => e.id));
+				// Stub summary skips the model-backed summarizer.
+				return { summary: { summary: "stub summary" } };
 			}),
 		} as unknown as ExtensionRunner;
+		const { session, sm } = createTestSession({ extensionRunner });
+		const { askCallEntryId, tr1Id } = seedAsk(sm);
 
-		const ctx = await createTestSession({ inMemory: true, extensionRunner });
-		try {
-			const { session, sessionManager } = ctx;
+		await session.navigateTree(tr1Id, { allowAskReopen: true });
+		const result = await session.navigateTree(tr1Id, {
+			allowAskReopen: true,
+			summarize: true,
+			reanswerAskResult: answer("production"),
+		});
 
-			sessionManager.appendMessage(userMsg("please deploy"));
-			const askCallId = "ask-call-1";
-			const askCallEntryId = sessionManager.appendMessage(toolCallMsg(askCallId, "ask", { html: ORIGINAL_HTML }));
-			const tr1Id = sessionManager.appendMessage(
-				toolResultMsg(askCallId, "ask", "User selected: staging", staleAnswerResult().details),
-			);
-			sessionManager.appendMessage(assistantMsg("deploying to staging"));
-
-			const probe = await session.navigateTree(tr1Id, { allowAskReopen: true });
-			expect(probe.reopenAsk).toBeDefined();
-
-			const result = await session.navigateTree(tr1Id, {
-				allowAskReopen: true,
-				summarize: true,
-				reanswerAskResult: newAnswerResult(),
-			});
-
-			expect(result.cancelled).toBe(false);
-			expect(result.summaryEntry).toBeDefined();
-			expect(capturedEntryIds).toHaveLength(1);
-			// The old (staging) answer must be part of the summarized/abandoned
-			// range — it's neither reachable from the new (production) leaf nor
-			// the branch point, so omitting it from the summary would silently
-			// drop the fact that staging was ever chosen.
-			expect(capturedEntryIds[0]).toContain(tr1Id);
-			expect(capturedEntryIds[0]).not.toContain(askCallEntryId);
-		} finally {
-			await ctx.cleanup();
-		}
+		expect(result.cancelled).toBe(false);
+		expect(result.summaryEntry).toBeDefined();
+		// The staging answer is neither on the new leaf's path nor the branch point; omitting it loses that choice.
+		expect(capturedEntryIds).toHaveLength(1);
+		expect(capturedEntryIds[0]).toContain(tr1Id);
+		expect(capturedEntryIds[0]).not.toContain(askCallEntryId);
 	});
 
-	it("(i) deobfuscates recovered ask arguments when secret obfuscation is active", async () => {
-		// The recovery path must mirror the live tool path's
-		// `transformToolCallArguments`: persisted `ask` toolCall arguments may
-		// hold `$$HASH$$` placeholders in place of real secrets, and must be
-		// deobfuscated before validation — otherwise the reopened form shows
-		// the raw placeholder instead of the original question text
-		// (chatgpt-codex review on #5895).
+	it("deobfuscates recovered ask arguments when secret obfuscation is active", async () => {
 		const SECRET = "SUPER_SECRET_TOKEN_12345";
 		const obfuscator = new SecretObfuscator([{ type: "plain", content: SECRET }]);
 		const plainQuestion = `Deploy using token ${SECRET}?`;
 		const obfuscatedQuestion = obfuscator.obfuscate(plainQuestion);
-		// Sanity: the persisted argument actually holds a placeholder, not the secret.
 		expect(obfuscatedQuestion).not.toContain(SECRET);
+		const { session, sm } = createTestSession({ obfuscator });
+		// A replacer function: the `$$…$$` placeholder would read as `$` escapes in a replacement string.
+		const html = ORIGINAL_HTML.replace("Which deploy target?", () => obfuscatedQuestion);
+		const { tr1Id } = seedAsk(sm, { calls: [[ASK_ID, "ask", { html }]] });
 
-		const ctx = await createTestSession({ inMemory: true, obfuscator });
-		try {
-			const { session, sessionManager } = ctx;
+		const result = await session.navigateTree(tr1Id, { allowAskReopen: true });
 
-			sessionManager.appendMessage(userMsg("please deploy"));
-			const askCallId = "ask-call-1";
-			sessionManager.appendMessage(
-				// A replacer function: the `$$…$$` placeholder would read as `$` escapes in a replacement string.
-				toolCallMsg(askCallId, "ask", {
-					html: ORIGINAL_HTML.replace("Which deploy target?", () => obfuscatedQuestion),
-				}),
-			);
-			const tr1Id = sessionManager.appendMessage(
-				toolResultMsg(askCallId, "ask", "User selected: staging", staleAnswerResult().details),
-			);
-			sessionManager.appendMessage(assistantMsg("deploying to staging"));
-
-			const result = await session.navigateTree(tr1Id, { allowAskReopen: true });
-
-			expect(result.cancelled).toBe(false);
-			expect(result.reopenAsk).toBeDefined();
-			// The recovered question must be the deobfuscated plaintext, not the
-			// raw persisted placeholder.
-			expect(result.reopenAsk?.html).toBe(ORIGINAL_HTML.replace("Which deploy target?", () => plainQuestion));
-		} finally {
-			await ctx.cleanup();
-		}
-	});
-
-	it("(j) allows probing and completing an ask re-answer when the ask toolResult is already the current leaf", async () => {
-		// If the user interrupts right after answering `ask` (before a
-		// follow-up assistant message is appended), or another caller navigates
-		// straight onto the ask result, the ask toolResult itself is the
-		// current leaf. The `targetId === oldLeafId` no-op short-circuit must
-		// not swallow the re-answer protocol in that case — a probe still
-		// needs to return `reopenAsk`, and a completion still needs to branch
-		// a new sibling (chatgpt-codex review on #5895).
-		const ctx = await createTestSession({ inMemory: true });
-		try {
-			const { session, sessionManager } = ctx;
-
-			sessionManager.appendMessage(userMsg("please deploy"));
-			const askCallId = "ask-call-1";
-			const askCallEntryId = sessionManager.appendMessage(toolCallMsg(askCallId, "ask", { html: ORIGINAL_HTML }));
-			const tr1Id = sessionManager.appendMessage(
-				toolResultMsg(askCallId, "ask", "User selected: staging", staleAnswerResult().details),
-			);
-			// No follow-up assistant message: tr1 is the current leaf.
-			expect(sessionManager.getLeafId()).toBe(tr1Id);
-
-			const probe = await session.navigateTree(tr1Id, { allowAskReopen: true });
-			expect(probe.cancelled).toBe(false);
-			expect(probe.reopenAsk).toBeDefined();
-			expect(probe.reopenAsk?.toolCallId).toBe(askCallId);
-			expect(probe.reopenAsk?.html).toBe(ORIGINAL_HTML);
-			// The probe must not mutate anything.
-			expect(sessionManager.getLeafId()).toBe(tr1Id);
-
-			const result = await session.navigateTree(tr1Id, {
-				allowAskReopen: true,
-				reanswerAskResult: newAnswerResult(),
-			});
-
-			expect(result.cancelled).toBe(false);
-			const newLeafId = sessionManager.getLeafId();
-			expect(newLeafId).not.toBe(tr1Id);
-			const newEntry = sessionManager.getEntry(newLeafId!);
-			expect(newEntry?.parentId).toBe(askCallEntryId);
-			if (newEntry?.type === "message" && newEntry.message.role === "toolResult") {
-				expect(newEntry.message.details).toEqual(newAnswerResult().details);
-			} else {
-				throw new Error("expected the new leaf to be a toolResult entry");
-			}
-			// The original (stale) answer's branch is still reachable.
-			const originalEntry = sessionManager.getEntry(tr1Id);
-			expect(originalEntry?.parentId).toBe(askCallEntryId);
-		} finally {
-			await ctx.cleanup();
-		}
-	});
-
-	it("(k) reports a committed re-answer and resumes the agent only via resumeAfterAskReanswer", async () => {
-		const ctx = await createTestSession({ inMemory: true });
-		try {
-			const { session, sessionManager } = ctx;
-
-			// u1 -> a1(ask toolCall) -> tr1(stale answer) -> a2(next reply, leaf)
-			sessionManager.appendMessage(userMsg("please deploy"));
-			const askCallId = "ask-call-1";
-			sessionManager.appendMessage(toolCallMsg(askCallId, "ask", { html: ORIGINAL_HTML }));
-			const tr1Id = sessionManager.appendMessage(
-				toolResultMsg(askCallId, "ask", "User selected: staging", staleAnswerResult().details),
-			);
-			sessionManager.appendMessage(assistantMsg("deploying to staging"));
-
-			const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue(undefined);
-
-			const probe = await session.navigateTree(tr1Id, { allowAskReopen: true });
-			expect(probe.reopenAsk).toBeDefined();
-			// The read-only probe commits nothing, so it must not report a re-answer.
-			expect(probe.askReanswerCommitted).toBeFalsy();
-
-			const result = await session.navigateTree(tr1Id, {
-				allowAskReopen: true,
-				reanswerAskResult: newAnswerResult(),
-			});
-			expect(result.cancelled).toBe(false);
-			// navigateTree reports the commit but does NOT resume on its own — the
-			// interactive caller owns the timing so the resumed turn renders against
-			// the rebuilt transcript (issue #6483).
-			expect(result.askReanswerCommitted).toBe(true);
-			await session.waitForIdle();
-			expect(continueSpy).not.toHaveBeenCalled();
-			// The tail the resume will continue from is the new answer toolResult.
-			const messages = session.messages;
-			expect(messages[messages.length - 1]?.role).toBe("toolResult");
-
-			// The caller resumes explicitly after rebuilding its UI.
-			session.resumeAfterAskReanswer();
-			await session.waitForIdle();
-			expect(continueSpy).toHaveBeenCalledTimes(1);
-		} finally {
-			await ctx.cleanup();
-		}
+		expect(result.reopenAsk?.html).toBe(ORIGINAL_HTML.replace("Which deploy target?", () => plainQuestion));
 	});
 
 	it("coalesces concurrent continuation sources instead of calling a busy agent", async () => {
-		const ctx = await createTestSession({ inMemory: true });
-		const { session } = ctx;
+		const { session } = createTestSession();
 		const releaseContinue = Promise.withResolvers<void>();
 		const continueStarted = Promise.withResolvers<void>();
 		let continueInFlight = false;
@@ -553,77 +272,37 @@ describe("AgentSession tree navigation onto an ask toolResult", () => {
 			await releaseContinue.promise;
 			continueInFlight = false;
 		});
-		try {
-			session.resumeAfterAskReanswer();
-			session.resumeAfterAskReanswer();
-			await continueStarted.promise;
-			releaseContinue.resolve();
-			await session.waitForIdle();
 
-			expect(continueSpy).toHaveBeenCalledTimes(1);
-		} finally {
-			releaseContinue.resolve();
-			continueSpy.mockRestore();
-			await ctx.cleanup();
-		}
+		session.resumeAfterAskReanswer();
+		session.resumeAfterAskReanswer();
+		await continueStarted.promise;
+		releaseContinue.resolve();
+		await session.waitForIdle();
+
+		expect(continueSpy).toHaveBeenCalledTimes(1);
 	});
 
 	it("starts a fresh continue for work queued while a scheduled continuation settles", async () => {
-		// A continuation scheduled during the previous attempt's settle drain
-		// (#endInFlight -> #drainStrandedQueuedMessages -> queued-message-drain)
-		// must run its own agent.continue(), not coalesce onto the finished attempt
-		// and strand the queued message until the next prompt.
-		const ctx = await createTestSession({ inMemory: true });
-		const { session } = ctx;
+		// A continuation scheduled during the settle drain must not coalesce onto the finished attempt.
+		const { session } = createTestSession();
 		let calls = 0;
-		const continueSpy = vi.spyOn(session.agent, "continue").mockImplementation(async () => {
+		vi.spyOn(session.agent, "continue").mockImplementation(async () => {
 			calls++;
-			if (calls === 1) {
-				// The turn ended with a steer stranded past its final queue poll.
-				session.agent.steer({
-					role: "user",
-					content: "stranded",
-					steering: true,
-					attribution: "user",
-					timestamp: Date.now(),
-				});
-			} else {
-				session.agent.replaceQueues([], []);
-			}
+			if (calls > 1) return session.agent.replaceQueues([], []);
+			// The turn ended with a steer stranded past its final queue poll.
+			session.agent.steer({
+				role: "user",
+				content: "stranded",
+				steering: true,
+				attribution: "user",
+				timestamp: Date.now(),
+			});
 		});
-		try {
-			session.resumeAfterAskReanswer();
-			await session.waitForIdle();
 
-			expect(calls).toBe(2);
-			expect(session.agent.hasQueuedMessages()).toBe(false);
-		} finally {
-			continueSpy.mockRestore();
-			await ctx.cleanup();
-		}
-	});
+		session.resumeAfterAskReanswer();
+		await session.waitForIdle();
 
-	it("(l) does not report a committed re-answer for a plain non-ask leaf move", async () => {
-		const ctx = await createTestSession({ inMemory: true });
-		try {
-			const { session, sessionManager } = ctx;
-
-			sessionManager.appendMessage(userMsg("read the config"));
-			sessionManager.appendMessage(toolCallMsg("read-call-1", "read", { path: "config.txt" }));
-			const tr1Id = sessionManager.appendMessage(toolResultMsg("read-call-1", "read", "file body"));
-			sessionManager.appendMessage(assistantMsg("done reading"));
-
-			const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue(undefined);
-
-			const result = await session.navigateTree(tr1Id, { allowAskReopen: true });
-			expect(result.cancelled).toBe(false);
-			expect(result.reopenAsk).toBeUndefined();
-			expect(result.askReanswerCommitted).toBeFalsy();
-
-			await session.waitForIdle();
-			expect(continueSpy).not.toHaveBeenCalled();
-		} finally {
-			await ctx.cleanup();
-		}
+		expect(calls).toBe(2);
+		expect(session.agent.hasQueuedMessages()).toBe(false);
 	});
 });

@@ -73,7 +73,7 @@ export interface AgentRecordLike {
 
 /** Registry operations needed to display a live roster. */
 export interface AgentHubRegistry<TRecord extends AgentRecordLike = AgentRecordLike> {
-	list(): TRecord[];
+	list(): readonly TRecord[];
 	get(id: string): TRecord | undefined;
 	onChange(listener: () => void): () => void;
 }

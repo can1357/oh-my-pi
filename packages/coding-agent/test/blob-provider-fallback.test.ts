@@ -3,6 +3,7 @@ import type { StreamFn } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Context, Model } from "@oh-my-pi/pi-ai";
 import { reachesBudgetedHost } from "@oh-my-pi/pi-ai";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { resolveInlineImageByteBudget } from "@oh-my-pi/pi-catalog/compat/request-size";
 import { ImageUrlService } from "@oh-my-pi/pi-coding-agent/blob-broker/service";
@@ -23,22 +24,12 @@ const model: Model = buildModel({
 
 function message(text: string, stopReason: "stop" | "error" = "stop"): AssistantMessage {
 	return {
-		role: "assistant",
-		content: [{ type: "text", text }],
+		...createAssistantMessage(text),
 		api: model.api,
 		provider: model.provider,
 		model: model.id,
-		usage: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
 		stopReason,
 		...(stopReason === "error" ? { errorMessage: "image rejected" } : {}),
-		timestamp: 0,
 	};
 }
 
@@ -110,35 +101,24 @@ async function eventTypes(stream: AssistantMessageEventStream): Promise<string[]
 }
 
 describe("provider-file stream fallback", () => {
-	it("recovers native to URL to inline without duplicate start events", async () => {
+	it.each([
+		["inline", ["native", "url", "inline"], ["start", "done"]],
+		["url", ["native", "url"], ["start", "done"]],
+		["partial output", ["native"], ["start", "text_start", "text_delta", "error"]],
+	] as const)("retries only until %s", async (stopAt, expected, events) => {
 		const calls: string[] = [];
 		const base: StreamFn = (_model, context) => {
 			const channel = channelOf(context);
 			calls.push(channel);
-			return scriptedStream(channel === "inline" ? "success" : "error");
+			return scriptedStream(
+				stopAt === "partial output" ? "content-error" : channel === stopAt ? "success" : "error",
+			);
 		};
 		const service = new FakeFallbackService();
 		const wrapped = wrapStreamFnWithBlobUrlFallback(base, () => service);
-
-		const events = await eventTypes(await wrapped(model, imageContext("native")));
-
-		expect(calls).toEqual(["native", "url", "inline"]);
-		expect(service.fallbacks).toEqual(["native", "url"]);
-		expect(events).toEqual(["start", "done"]);
-	});
-
-	it("removes a rejected native handle and stops after URL succeeds", async () => {
-		const seen: Context[] = [];
-		const base: StreamFn = (_model, context) => {
-			seen.push(context);
-			return scriptedStream(seen.length === 1 ? "error" : "success");
-		};
-		const service = new FakeFallbackService();
-		const wrapped = wrapStreamFnWithBlobUrlFallback(base, () => service);
-
-		expect(await eventTypes(await wrapped(model, imageContext("native")))).toEqual(["start", "done"]);
-		expect(seen.map(channelOf)).toEqual(["native", "url"]);
-		expect(service.fallbacks).toEqual(["native"]);
+		expect(await eventTypes(await wrapped(model, imageContext("native")))).toEqual([...events]);
+		expect(calls).toEqual([...expected]);
+		expect(service.fallbacks).toEqual(expected.slice(0, -1));
 	});
 
 	it("limits restored inline screenshot bytes before retrying a failed URL request", async () => {
@@ -190,21 +170,5 @@ describe("provider-file stream fallback", () => {
 		expect(kept.length).toBeGreaterThan(0);
 		expect(kept.length).toBeLessThanOrEqual(withinBudget);
 		expect(kept).toEqual(ids.slice(ids.length - kept.length));
-	});
-
-	it("never retries after content has been emitted", async () => {
-		const calls: string[] = [];
-		const base: StreamFn = (_model, context) => {
-			calls.push(channelOf(context));
-			return scriptedStream("content-error");
-		};
-		const service = new FakeFallbackService();
-		const wrapped = wrapStreamFnWithBlobUrlFallback(base, () => service);
-
-		const events = await eventTypes(await wrapped(model, imageContext("native")));
-
-		expect(calls).toEqual(["native"]);
-		expect(service.fallbacks).toEqual([]);
-		expect(events).toEqual(["start", "text_start", "text_delta", "error"]);
 	});
 });

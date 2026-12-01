@@ -294,7 +294,7 @@ impl WordPrinter<'_> {
 	pub fn condition(&self, c: CondExpr<'_>) -> String {
 		match c.get() {
 			Cond::Word(w) => format!("nonempty({})", self.word(w)),
-			Cond::Not(c) => format!("not ({})", self.condition(c)),
+			Cond::Not(c) => format!("!({})", self.condition(c)),
 			Cond::Group(c) => format!("({})", self.condition(c)),
 			Cond::And(a, b) => format!("({} and {})", self.condition(a), self.condition(b)),
 			Cond::Or(a, b) => format!("({} or {})", self.condition(a), self.condition(b)),
@@ -321,7 +321,7 @@ impl WordPrinter<'_> {
 				match op {
 					b"=~" => format!("regex({a}, {b})"),
 					b"=" | b"==" => format!("matches({a}, {b})"),
-					b"!=" => format!("not matches({a}, {b})"),
+					b"!=" => format!("!matches({a}, {b})"),
 					b"-eq" | b"-ne" | b"-lt" | b"-le" | b"-gt" | b"-ge" => {
 						format!("int({a}) {} int({b})", match op {
 							b"-eq" => "==",
@@ -427,7 +427,7 @@ impl WordPrinter<'_> {
 			.collect::<Vec<_>>()
 			.join(" ");
 		if p.bang() {
-			value = format!("not ({value})");
+			value = format!("!({value})");
 		}
 		if let Some(time) = p.time() {
 			value = format!("time{}({value})", if time.posix { "_posix" } else { "" });

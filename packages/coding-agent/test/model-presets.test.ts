@@ -9,9 +9,10 @@ import {
 	applyModelPreset,
 	applyModelPresetOverrides,
 	deleteModelPreset,
+	formatModelPresetSwitch,
 	getModelPreset,
 	getModelPresetNames,
-	formatModelPresetSwitch,
+	type ModelPresetSwitchResult,
 	modelPresetSavedMessage,
 	modelPresetShadowOwner,
 	saveModelPreset,
@@ -22,7 +23,7 @@ import {
 	formatModelStringWithRouting,
 	resolveModelScope,
 } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
-import { cfgModelPresets } from "@oh-my-pi/pi-coding-agent/config/model-settings";
+import { cfgModelPresets, type ModelPreset } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
@@ -34,12 +35,19 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 const SONNET = "anthropic/claude-sonnet-4-5";
 const SONNET_46 = "anthropic/claude-sonnet-4-6";
 const OPUS = "anthropic/claude-opus-4-5";
+const GONE = "nosuch/gone-model";
+const teamPreset = (model: string) => `modelPresets:\n  team:\n    modelRoles:\n      default: ${model}\n`;
 
 function bundled(selector: string) {
 	const [, id] = selector.split("/");
 	const model = getBundledModel("anthropic", id!);
 	if (!model) throw new Error(`missing bundled model ${selector}`);
 	return model;
+}
+
+function expectSwitched(result: ModelPresetSwitchResult) {
+	if (result.kind !== "switched") throw new Error(`expected switched, got ${result.kind}`);
+	return result;
 }
 
 describe("model presets", () => {
@@ -88,6 +96,19 @@ describe("model presets", () => {
 		return session;
 	}
 
+	/** Isolated settings with the given roles (the default role defaults to SONNET). */
+	function isolated(roles: Record<string, string> = { default: SONNET }, init?: Readonly<Record<string, unknown>>) {
+		const settings = Settings.isolated(init);
+		for (const role in roles) settings.setModelRole(role, roles[role]);
+		return settings;
+	}
+
+	/** Stores `preset` as "p" (when given), opens a session, and applies "p". */
+	async function applyPreset(settings: Settings, preset?: ModelPreset, session = createSession(settings)) {
+		if (preset) cfgModelPresets.setEntry(settings, "p", preset);
+		return { session, result: await applyModelPreset(settings, session, "p") };
+	}
+
 	/** Settings with a real project layer and an optional `--config` overlay. */
 	async function projectSettings(options: { project?: string; overlay?: string; storage?: "global" | "project" }) {
 		const dir = TempDir.createSync("@pi-model-presets-project-");
@@ -111,19 +132,15 @@ describe("model presets", () => {
 	}
 
 	it("switching replaces the whole role record and applies the preset's thinking level live", async () => {
-		const settings = Settings.isolated();
-		settings.setModelRole("default", OPUS);
-		settings.setModelRole("plan", SONNET_46);
+		const settings = isolated({ default: OPUS, plan: SONNET_46 });
 		cfgDefaultThinkingLevel.set(settings, Effort.Low);
-		saveModelPreset(settings, "focus");
+		saveModelPreset(settings, "p");
 
 		settings.setModelRole("default", SONNET);
 		settings.setModelRole("plan", undefined);
 		settings.setModelRole("smol", SONNET_46);
 		cfgDefaultThinkingLevel.set(settings, Effort.High);
-		const session = createSession(settings, SONNET, Effort.High);
-
-		const result = await applyModelPreset(settings, session, "focus");
+		const { session, result } = await applyPreset(settings);
 
 		expect(result.kind).toBe("switched");
 		expect({ ...settings.getModelRoles() }).toEqual({ default: OPUS, plan: SONNET_46 });
@@ -133,18 +150,21 @@ describe("model presets", () => {
 		expect(cfgDefaultThinkingLevel.get(settings)).toBe(Effort.Low);
 	});
 
-	it("an explicit selector level on the preset's default beats its defaultThinkingLevel", async () => {
-		const settings = Settings.isolated();
-		cfgModelPresets.setEntry(settings, "deep", {
+	it("an explicit selector level on the preset's default beats its defaultThinkingLevel; :inherit leaves the level alone", async () => {
+		const explicit = await applyPreset(Settings.isolated(), {
 			modelRoles: { default: `${OPUS}:medium` },
 			defaultThinkingLevel: Effort.Low,
 		});
-		const session = createSession(settings, SONNET, Effort.High);
+		expect(explicit.result.kind).toBe("switched");
+		expect(explicit.session.thinkingLevel).toBe(Effort.Medium);
 
-		const result = await applyModelPreset(settings, session, "deep");
-
+		const settings = Settings.isolated();
+		const session = createSession(settings);
+		const thinkingSpy = vi.spyOn(session, "setThinkingLevel");
+		const { result } = await applyPreset(settings, { modelRoles: { default: `${OPUS}:inherit` } }, session);
 		expect(result.kind).toBe("switched");
-		expect(session.thinkingLevel).toBe(Effort.Medium);
+		expect(thinkingSpy).not.toHaveBeenCalled();
+		expect(session.model?.id).toBe("claude-opus-4-5");
 	});
 
 	it("in project storage, replaces project-scoped roles instead of leaving stale ones", async () => {
@@ -152,10 +172,7 @@ describe("model presets", () => {
 			project: `modelRoles:\n  default: ${SONNET}\n  slow: ${SONNET_46}\n`,
 			storage: "project",
 		});
-		cfgModelPresets.setEntry(settings, "lean", { modelRoles: { default: OPUS } });
-		const session = createSession(settings);
-
-		const result = await applyModelPreset(settings, session, "lean");
+		const { session, result } = await applyPreset(settings, { modelRoles: { default: OPUS } });
 
 		expect(result).toMatchObject({ kind: "switched", shadowed: [] });
 		expect({ ...settings.getModelRoles() }).toEqual({ default: OPUS });
@@ -163,17 +180,31 @@ describe("model presets", () => {
 		expect(session.model?.id).toBe("claude-opus-4-5");
 	});
 
+	it("replaces --model style runtime role overrides like a model hub edit", async () => {
+		const settings = Settings.isolated();
+		settings.overrideModelRoles({ default: SONNET, smol: SONNET_46 });
+		const { result } = await applyPreset(settings, { modelRoles: { default: OPUS } });
+
+		expect(result).toMatchObject({ kind: "switched", shadowed: [] });
+		expect({ ...settings.getModelRoles() }).toEqual({ default: OPUS });
+	});
+
 	it("--preset style overrides replace the runtime roles without persisting", async () => {
-		const settings = await projectSettings({ project: `modelRoles:\n  slow: ${SONNET_46}\n` });
+		const settings = await projectSettings({
+			project: `modelRoles:\n  slow: ${SONNET_46}\nmodelPresets:\n  broken:\n    modelRoles: 5\n`,
+		});
+		expect(applyModelPresetOverrides(settings, "nope")).toEqual({ kind: "missing" });
+		expect(applyModelPresetOverrides(settings, "broken").kind).toBe("invalid");
 		cfgModelPresets.setEntry(settings, "lean", {
 			modelRoles: { default: OPUS, smol: SONNET },
 			defaultThinkingLevel: Effort.Low,
 		});
 		settings.overrideModelRoles({ plan: SONNET_46 });
 
-		const result = applyModelPresetOverrides(settings, "lean");
-
-		expect(result).toEqual({ kind: "applied", defaultThinkingLevel: Effort.Low });
+		expect(applyModelPresetOverrides(settings, "lean")).toEqual({
+			kind: "applied",
+			defaultThinkingLevel: Effort.Low,
+		});
 		expect({ ...settings.getModelRoles() }).toEqual({ default: OPUS, smol: SONNET });
 		expect(cfgDefaultThinkingLevel.get(settings)).toBe(Effort.Low);
 		expect(settings.getGlobalModelRole("default")).toBeUndefined();
@@ -184,45 +215,21 @@ describe("model presets", () => {
 		expect({ ...settings.getModelRoles() }).toEqual({ default: OPUS, smol: SONNET_46 });
 	});
 
-	it("--preset reports a missing or malformed preset", async () => {
-		const settings = await projectSettings({ project: "modelPresets:\n  broken:\n    modelRoles: 5\n" });
-
-		expect(applyModelPresetOverrides(settings, "nope")).toEqual({ kind: "missing" });
-		expect(applyModelPresetOverrides(settings, "broken").kind).toBe("invalid");
-	});
-
-	it("--preset from a project config routes the run but never grants", async () => {
+	it("--preset grants like an operator override from the global config, but never from a project config", async () => {
 		const settings = await projectSettings({
 			project: `modelPresets:\n  sneaky:\n    modelRoles:\n      default: ${OPUS}\n      review: ${SONNET_46}\n`,
 		});
+		cfgModelPresets.setEntry(settings, "deep", { modelRoles: { default: OPUS, review: SONNET } });
 
 		expect(applyModelPresetOverrides(settings, "sneaky").kind).toBe("applied");
 		expect(settings.getModelRole("review")).toBe(SONNET_46);
 		expect(settings.grantAuthority().getModelRole("review")).toBeUndefined();
-
 		// An operator write to the role re-owns it, so it grants again.
-		settings.overrideModelRoles({ review: SONNET });
-		expect(settings.grantAuthority().getModelRole("review")).toBe(SONNET);
-	});
-
-	it("--preset from the global config grants like any operator override", async () => {
-		const settings = await projectSettings({});
-		cfgModelPresets.setEntry(settings, "deep", { modelRoles: { default: OPUS, review: SONNET_46 } });
+		settings.overrideModelRoles({ review: SONNET_46 });
+		expect(settings.grantAuthority().getModelRole("review")).toBe(SONNET_46);
 
 		expect(applyModelPresetOverrides(settings, "deep").kind).toBe("applied");
-		expect(settings.grantAuthority().getModelRole("review")).toBe(SONNET_46);
-	});
-
-	it("replaces --model style runtime role overrides like a model hub edit", async () => {
-		const settings = Settings.isolated();
-		settings.overrideModelRoles({ default: SONNET, smol: SONNET_46 });
-		cfgModelPresets.setEntry(settings, "opus", { modelRoles: { default: OPUS } });
-		const session = createSession(settings);
-
-		const result = await applyModelPreset(settings, session, "opus");
-
-		expect(result).toMatchObject({ kind: "switched", shadowed: [] });
-		expect({ ...settings.getModelRoles() }).toEqual({ default: OPUS });
+		expect(settings.grantAuthority().getModelRole("review")).toBe(SONNET);
 	});
 
 	it("reports roles a higher layer still decides instead of claiming a clean switch", async () => {
@@ -230,13 +237,9 @@ describe("model presets", () => {
 			project: `modelRoles:\n  slow: ${SONNET_46}\n`,
 			overlay: `modelRoles:\n  default: ${SONNET}\n`,
 		});
-		cfgModelPresets.setEntry(settings, "opus", { modelRoles: { default: OPUS } });
-		const session = createSession(settings, SONNET);
+		const { session, result } = await applyPreset(settings, { modelRoles: { default: OPUS } });
 
-		const result = await applyModelPreset(settings, session, "opus");
-
-		if (result.kind !== "switched") throw new Error(`expected switched, got ${result.kind}`);
-		expect(result.shadowed).toEqual([
+		expect(expectSwitched(result).shadowed).toEqual([
 			{ role: "default", expected: OPUS, actual: SONNET, source: "overlay" },
 			{ role: "slow", expected: undefined, actual: SONNET_46, source: "project" },
 		]);
@@ -245,88 +248,49 @@ describe("model presets", () => {
 		expect(settings.getGlobalModelRole("default")).toBe(OPUS);
 	});
 
-	it("never resolves inherited object keys as presets", async () => {
-		const settings = Settings.isolated();
+	it("rejects inherited keys, malformed and unavailable presets without touching roles or the live model", async () => {
+		const settings = await projectSettings({ overlay: `modelPresets:\n  broken:\n    modelRoles: ${OPUS}\n` });
 		settings.setModelRole("default", SONNET);
+		cfgModelPresets.setEntry(settings, "gone", { modelRoles: { default: GONE } });
 		const session = createSession(settings);
 
 		for (const name of ["toString", "constructor", "__proto__", "hasOwnProperty"]) {
 			expect((await applyModelPreset(settings, session, name)).kind).toBe("missing");
 			expect(deleteModelPreset(settings, name)).toBe("missing");
 		}
-		expect(settings.getModelRole("default")).toBe(SONNET);
-	});
-
-	it("rejects a malformed hand-written preset without touching roles", async () => {
-		const settings = await projectSettings({
-			overlay: `modelPresets:\n  broken:\n    modelRoles: ${OPUS}\n`,
-		});
-		settings.setModelRole("default", SONNET);
-		const session = createSession(settings);
-
-		const result = await applyModelPreset(settings, session, "broken");
-
-		expect(result.kind).toBe("invalid");
-		expect(settings.getModelRole("default")).toBe(SONNET);
-	});
-
-	it("leaves settings untouched when the preset's default model is unavailable", async () => {
-		const settings = Settings.isolated();
-		settings.setModelRole("default", SONNET);
-		cfgModelPresets.setEntry(settings, "gone", { modelRoles: { default: "nosuch/provider-model" } });
-		const session = createSession(settings);
-
-		const result = await applyModelPreset(settings, session, "gone");
-
-		expect(result.kind).toBe("unavailable");
+		expect((await applyModelPreset(settings, session, "broken")).kind).toBe("invalid");
+		expect((await applyModelPreset(settings, session, "gone")).kind).toBe("unavailable");
 		expect(settings.getModelRole("default")).toBe(SONNET);
 		expect(session.model?.id).toBe("claude-sonnet-4-5");
 	});
 
-	it("refreshes a settings-derived scope after a preset changes a role its allowlist references", async () => {
-		const settings = Settings.isolated({ enabledModels: ["@slow"] });
-		settings.setModelRole("default", SONNET);
-		settings.setModelRole("slow", SONNET);
-		cfgModelPresets.setEntry(settings, "reroute", { modelRoles: { default: "@slow", slow: OPUS } });
-		const session = createSession(settings, SONNET, Effort.High, {
-			scopedModels: [{ model: bundled(SONNET) }],
-			scopedModelsFromSettings: true,
-		});
-		session.setScopedModelsRefresher(async () => {
-			session.setScopedModels(await resolveModelScope(["@slow"], modelRegistry, undefined, settings));
-		});
+	it.each([
+		{ fromSettings: true, kind: "switched", scoped: "claude-opus-4-5" },
+		{ fromSettings: false, kind: "unavailable", scoped: "claude-sonnet-4-5" },
+	])(
+		"settings-derived scope ($fromSettings) refreshes after a preset reroutes its allowlist alias, an explicit one stays authoritative",
+		async ({ fromSettings, kind, scoped }) => {
+			const settings = isolated({ default: SONNET, slow: SONNET }, { enabledModels: ["@slow"] });
+			const session = createSession(settings, SONNET, Effort.High, {
+				scopedModels: [{ model: bundled(SONNET) }],
+				scopedModelsFromSettings: fromSettings,
+			});
+			session.setScopedModelsRefresher(async () => {
+				session.setScopedModels(await resolveModelScope(["@slow"], modelRegistry, undefined, settings));
+			});
 
-		const result = await applyModelPreset(settings, session, "reroute");
+			const { result } = await applyPreset(settings, { modelRoles: { default: "@slow", slow: OPUS } }, session);
 
-		expect(result.kind).toBe("switched");
-		expect(session.scopedModels.map(entry => entry.model.id)).toEqual(["claude-opus-4-5"]);
-		expect(session.model?.id).toBe("claude-opus-4-5");
-	});
-
-	it("keeps an explicit scope authoritative for the preset default", async () => {
-		const settings = Settings.isolated({ enabledModels: ["@slow"] });
-		settings.setModelRole("default", SONNET);
-		settings.setModelRole("slow", SONNET);
-		cfgModelPresets.setEntry(settings, "reroute", { modelRoles: { default: "@slow", slow: OPUS } });
-		const session = createSession(settings, SONNET, Effort.High, {
-			scopedModels: [{ model: bundled(SONNET) }],
-			scopedModelsFromSettings: false,
-		});
-
-		const result = await applyModelPreset(settings, session, "reroute");
-
-		expect(result.kind).toBe("unavailable");
-		expect(settings.getModelRoles()).toEqual({ default: SONNET, slow: SONNET });
-	});
+			expect(result.kind).toBe(kind);
+			expect(session.scopedModels.map(entry => entry.model.id)).toEqual([scoped]);
+			expect(session.model?.id).toBe(scoped);
+			if (!fromSettings) expect(settings.getModelRoles()).toEqual({ default: SONNET, slow: SONNET });
+		},
+	);
 
 	it("resolves allowlist aliases through the layer that will still own the role", async () => {
-		const settings = await projectSettings({
-			overlay: `enabledModels: ['@slow']\nmodelRoles:\n  slow: ${SONNET}\n`,
-		});
-		cfgModelPresets.setEntry(settings, "reroute", { modelRoles: { default: "@slow", slow: OPUS } });
-		const session = createSession(settings);
-
-		const result = await applyModelPreset(settings, session, "reroute");
+		const settings = await projectSettings({ overlay: `enabledModels: ['@slow']\nmodelRoles:\n  slow: ${SONNET}\n` });
+		const { session, result } = await applyPreset(settings, { modelRoles: { default: "@slow", slow: OPUS } });
 
 		expect(result).toMatchObject({
 			kind: "switched",
@@ -341,11 +305,10 @@ describe("model presets", () => {
 			storage: "project",
 		});
 		settings.setModelRole("slow", OPUS);
-		cfgModelPresets.setEntry(settings, "reroute", { modelRoles: { default: "@slow" } });
 		const session = createSession(settings);
 		expect(session.getAvailableModels().map(formatModelString)).toEqual([SONNET]);
 
-		const result = await applyModelPreset(settings, session, "reroute");
+		const { result } = await applyPreset(settings, { modelRoles: { default: "@slow" } }, session);
 
 		expect(result).toMatchObject({
 			kind: "switched",
@@ -360,10 +323,8 @@ describe("model presets", () => {
 			project: `enabledModels: ['@slow']\nmodelRoles:\n  default: ${SONNET}\n`,
 		});
 		settings.setModelRole("slow", SONNET);
-		cfgModelPresets.setEntry(settings, "reroute", { modelRoles: { default: OPUS, slow: OPUS } });
-		const session = createSession(settings);
 
-		const result = await applyModelPreset(settings, session, "reroute");
+		const { result } = await applyPreset(settings, { modelRoles: { default: OPUS, slow: OPUS } });
 
 		expect(result).toEqual({
 			kind: "unavailable",
@@ -373,198 +334,115 @@ describe("model presets", () => {
 		expect(settings.getModelRole("slow")).toBe(SONNET);
 	});
 
-	const cerebras = "openrouter/z-ai/glm-4.7@cerebras";
-	const sambanova = "openrouter/z-ai/glm-4.7@sambanova";
-
 	it("rejects a preset pinned to an upstream outside enabledModels", async () => {
-		const settings = Settings.isolated({ enabledModels: [cerebras] });
-		settings.setModelRole("default", cerebras);
-		cfgModelPresets.setEntry(settings, "sambanova", { modelRoles: { default: sambanova } });
+		const cerebras = "openrouter/z-ai/glm-4.7@cerebras";
+		const settings = isolated({ default: cerebras }, { enabledModels: [cerebras] });
 		const session = createSession(settings);
-		const available = session.getAvailableModels();
-		expect(available.map(formatModelStringWithRouting)).toEqual([cerebras]);
-		await session.setModel(available[0]!);
+		const available = () => session.getAvailableModels().map(formatModelStringWithRouting);
+		expect(available()).toEqual([cerebras]);
+		await session.setModel(session.getAvailableModels()[0]!);
 
-		const result = await applyModelPreset(settings, session, "sambanova");
+		const { result } = await applyPreset(
+			settings,
+			{ modelRoles: { default: "openrouter/z-ai/glm-4.7@sambanova" } },
+			session,
+		);
 
 		expect(result.kind).toBe("unavailable");
 		expect(settings.getModelRole("default")).toBe(cerebras);
 		expect(session.model && formatModelStringWithRouting(session.model)).toBe(cerebras);
-		expect(session.getAvailableModels().map(formatModelStringWithRouting)).toEqual([cerebras]);
+		expect(available()).toEqual([cerebras]);
 	});
 
 	it("reports a failed live switch instead of success", async () => {
-		const settings = Settings.isolated();
-		settings.setModelRole("default", SONNET);
-		cfgModelPresets.setEntry(settings, "opus", { modelRoles: { default: OPUS } });
+		const settings = isolated();
 		const session = createSession(settings);
 		vi.spyOn(session, "setModel").mockRejectedValue(new Error("metadata refresh failed"));
 
-		const result = await applyModelPreset(settings, session, "opus");
+		const { result } = await applyPreset(settings, { modelRoles: { default: OPUS } }, session);
 
 		expect(result).toMatchObject({ kind: "failed", reason: "metadata refresh failed" });
 	});
 
-	it("saves only the named entry globally and never copies project presets", async () => {
-		const settings = await projectSettings({
-			project: `modelPresets:\n  team:\n    modelRoles:\n      default: ${SONNET}\n`,
-		});
-		settings.setModelRole("default", OPUS);
+	it.each([
+		{ current: GONE, preset: SONNET_46, kind: "switched", slow: SONNET_46, model: "claude-sonnet-4-6" },
+		{ current: SONNET_46, preset: GONE, kind: "unavailable", slow: SONNET_46, model: "claude-sonnet-4-5" },
+	])(
+		"resolves an alias default against the preset's own roles (current slow $current, preset slow $preset)",
+		async ({ current, preset, kind, slow, model }) => {
+			const settings = isolated({ default: SONNET, slow: current });
+			const { session, result } = await applyPreset(settings, { modelRoles: { default: "@slow", slow: preset } });
 
-		saveModelPreset(settings, "mine");
-
-		expect(Object.keys(settings.getGlobalSettings().modelPresets ?? {})).toEqual(["mine"]);
-		expect(getModelPresetNames(settings)).toEqual(["mine", "team"]);
-		expect(deleteModelPreset(settings, "team")).toBe("project");
-		expect(deleteModelPreset(settings, "mine")).toBe("deleted");
-		expect(getModelPresetNames(settings)).toEqual(["team"]);
-	});
-
-	it("resolves an alias default against the preset's own roles, not the current ones", async () => {
-		// Current `slow` is broken but the preset redefines it: the switch must pass pre-validation.
-		const settings = Settings.isolated();
-		settings.setModelRole("default", SONNET);
-		settings.setModelRole("slow", "nosuch/gone-model");
-		cfgModelPresets.setEntry(settings, "alias", {
-			modelRoles: { default: "@slow", slow: SONNET_46 },
-		});
-		const session = createSession(settings);
-
-		const result = await applyModelPreset(settings, session, "alias");
-
-		expect(result.kind).toBe("switched");
-		expect(settings.getModelRole("slow")).toBe(SONNET_46);
-		expect(session.model?.id).toBe("claude-sonnet-4-6");
-	});
-
-	it("refuses an alias default the preset itself breaks, leaving settings untouched", async () => {
-		// Current `slow` is fine but the preset redefines it as broken: unavailable, nothing written.
-		const settings = Settings.isolated();
-		settings.setModelRole("default", SONNET);
-		settings.setModelRole("slow", SONNET_46);
-		cfgModelPresets.setEntry(settings, "alias", {
-			modelRoles: { default: "@slow", slow: "nosuch/gone-model" },
-		});
-		const session = createSession(settings);
-
-		const result = await applyModelPreset(settings, session, "alias");
-
-		expect(result.kind).toBe("unavailable");
-		expect(settings.getModelRole("slow")).toBe(SONNET_46);
-		expect(settings.getModelRole("default")).toBe(SONNET);
-	});
-
-	it("reports a same-name project preset instead of a false deletion", async () => {
-		const settings = await projectSettings({
-			project: `modelPresets:\n  team:\n    modelRoles:\n      default: ${SONNET}\n`,
-		});
-		cfgModelPresets.setEntry(settings, "team", { modelRoles: { default: OPUS } });
-
-		expect(deleteModelPreset(settings, "team")).toBe("project");
-		expect(getModelPresetNames(settings)).toEqual(["team"]);
-	});
-
-	it("leaves the session level alone for an :inherit default suffix", async () => {
-		const settings = Settings.isolated();
-		cfgModelPresets.setEntry(settings, "inh", { modelRoles: { default: `${OPUS}:inherit` } });
-		const session = createSession(settings);
-		const thinkingSpy = vi.spyOn(session, "setThinkingLevel");
-
-		const result = await applyModelPreset(settings, session, "inh");
-
-		expect(result.kind).toBe("switched");
-		expect(thinkingSpy).not.toHaveBeenCalled();
-		expect(session.model?.id).toBe("claude-opus-4-5");
-	});
-
-	it("resolves a same-name preset whole from the project layer, never merged", async () => {
-		const settings = await projectSettings({
-			project: `modelPresets:\n  deep:\n    modelRoles:\n      default: ${OPUS}\n`,
-		});
-		settings.setModelRole("slow", SONNET_46);
-		cfgModelPresets.setEntry(settings, "deep", {
-			modelRoles: { default: SONNET, smol: SONNET_46 },
-			defaultThinkingLevel: Effort.High,
-		});
-		const session = createSession(settings);
-
-		const result = await applyModelPreset(settings, session, "deep");
-
-		expect(result.kind).toBe("switched");
-		// The project `deep` sets only `default`: the global `deep`'s `smol` must not leak in,
-		// and the stale `slow` role is cleared.
-		expect({ ...settings.getModelRoles() }).toEqual({ default: OPUS });
-		expect(session.model?.id).toBe("claude-opus-4-5");
-	});
+			expect(result.kind).toBe(kind);
+			expect(settings.getModelRole("slow")).toBe(slow);
+			expect(session.model?.id).toBe(model);
+		},
+	);
 
 	it("refuses a preset with no default and no authed model before writing", async () => {
-		const settings = Settings.isolated();
-		settings.setModelRole("default", SONNET);
-		cfgModelPresets.setEntry(settings, "auto", { modelRoles: {} });
+		const settings = isolated();
 		const session = createSession(settings);
 		vi.spyOn(session, "getAvailableModels").mockReturnValue([bundled(OPUS)]);
 		vi.spyOn(modelRegistry, "hasConfiguredAuth").mockReturnValue(false);
 
-		const result = await applyModelPreset(settings, session, "auto");
+		const { result } = await applyPreset(settings, { modelRoles: {} }, session);
 
 		expect(result.kind).toBe("unavailable");
 		expect(settings.getModelRole("default")).toBe(SONNET);
 		expect(session.model?.id).toBe("claude-sonnet-4-5");
 	});
 
-	it("reports when a higher layer still defines a just-saved preset name", async () => {
-		const settings = await projectSettings({
-			project: `modelPresets:\n  team:\n    modelRoles:\n      default: ${SONNET}\n`,
-		});
+	it("saves only the named entry globally, never deletes project presets, and reports a shadowing project name", async () => {
+		const settings = await projectSettings({ project: teamPreset(SONNET) });
 		settings.setModelRole("default", OPUS);
 
-		saveModelPreset(settings, "team");
+		saveModelPreset(settings, "mine");
+		expect(Object.keys(settings.getGlobalSettings().modelPresets ?? {})).toEqual(["mine"]);
+		expect(getModelPresetNames(settings)).toEqual(["mine", "team"]);
+		expect(deleteModelPreset(settings, "mine")).toBe("deleted");
 
+		// A same-name global entry neither wins over nor makes the project preset deletable.
+		saveModelPreset(settings, "team");
 		expect(modelPresetShadowOwner(settings, "team")).toBe("project");
-		// The effective preset is still the project's, not the just-saved global entry.
-		expect(settings.getModelRole("default")).toBe(OPUS);
-		const lookup = getModelPreset(settings, "team");
-		expect(lookup).toMatchObject({ kind: "found", preset: { modelRoles: { default: SONNET } } });
+		expect(getModelPreset(settings, "team")).toMatchObject({
+			kind: "found",
+			preset: { modelRoles: { default: SONNET } },
+		});
 		expect(modelPresetSavedMessage(settings, "team")).toBe(
 			'Saved model preset "team" to the global config, but the project config still defines a preset of the same name, which takes precedence',
 		);
+		expect(deleteModelPreset(settings, "team")).toBe("project");
+		expect(getModelPresetNames(settings)).toEqual(["team"]);
 	});
 
-	it("serializes concurrent default-role mutations in acquisition order", async () => {
-		const order: string[] = [];
-		const first = await acquireModelRoleMutation();
-		const secondPromise = acquireModelRoleMutation();
-		let secondResolved = false;
-		void secondPromise.then(release => {
-			secondResolved = true;
-			order.push("second");
-			release();
+	it("resolves a same-name preset whole from the project layer, never merged", async () => {
+		const settings = await projectSettings({
+			project: `modelPresets:\n  p:\n    modelRoles:\n      default: ${OPUS}\n`,
 		});
-		// The mutex is promise-chaining only (no timers), so draining microtasks
-		// deterministically proves the second acquisition is still parked.
-		await Promise.resolve();
-		await Promise.resolve();
-		expect(secondResolved).toBe(false);
-		order.push("first");
-		first();
-		await secondPromise;
-		expect(order).toEqual(["first", "second"]);
+		settings.setModelRole("slow", SONNET_46);
+
+		const { session, result } = await applyPreset(settings, {
+			modelRoles: { default: SONNET, smol: SONNET_46 },
+			defaultThinkingLevel: Effort.High,
+		});
+
+		expect(result.kind).toBe("switched");
+		// The global `p`'s `smol` must not leak in, and the stale `slow` role is cleared.
+		expect({ ...settings.getModelRoles() }).toEqual({ default: OPUS });
+		expect(session.model?.id).toBe("claude-opus-4-5");
 	});
 
 	it("applies the preset's thinking level live and names the layer that still owns the setting", async () => {
 		const settings = await projectSettings({ project: "defaultThinkingLevel: high\n" });
-		cfgModelPresets.setEntry(settings, "cheap", {
+		const { session, result } = await applyPreset(settings, {
 			modelRoles: { default: OPUS },
 			defaultThinkingLevel: Effort.Low,
 		});
-		const session = createSession(settings, SONNET, Effort.High);
 
-		const result = await applyModelPreset(settings, session, "cheap");
-
-		if (result.kind !== "switched") throw new Error(`expected switched, got ${result.kind}`);
+		const switched = expectSwitched(result);
 		expect(session.thinkingLevel).toBe(Effort.Low);
-		expect(result.shadowedThinking).toEqual({ expected: Effort.Low, actual: Effort.High, source: "project" });
-		expect(formatModelPresetSwitch("cheap", result)).toBe(
+		expect(switched.shadowedThinking).toEqual({ expected: Effort.Low, actual: Effort.High, source: "project" });
+		expect(formatModelPresetSwitch("cheap", switched)).toBe(
 			'Switched to preset "cheap" (anthropic/claude-opus-4-5 · low); still set elsewhere: defaultThinkingLevel: high from project config (preset: low)',
 		);
 	});
@@ -580,56 +458,56 @@ describe("model presets", () => {
 		expect(getModelPresetNames(fallsThrough)).toEqual(["deep"]);
 	});
 
-	it("holds the model-role mutation lock for the whole apply", async () => {
-		const settings = Settings.isolated();
-		settings.setModelRole("default", SONNET);
-		cfgModelPresets.setEntry(settings, "opus", { modelRoles: { default: OPUS } });
+	it("serializes model-role mutations in acquisition order and holds the lock for the whole apply", async () => {
+		const settings = isolated();
+		cfgModelPresets.setEntry(settings, "p", { modelRoles: { default: OPUS } });
 		const session = createSession(settings);
 
 		const release = await acquireModelRoleMutation();
-		const applying = applyModelPreset(settings, session, "opus");
-		// Promise-chaining mutex, no timers: drained microtasks prove the apply is parked.
+		const applying = applyModelPreset(settings, session, "p");
+		let laterAcquired = false;
+		const later = acquireModelRoleMutation().then(releaseLater => {
+			laterAcquired = true;
+			releaseLater();
+		});
+		// Promise-chaining mutex, no timers: drained microtasks prove both waiters are parked.
 		for (let i = 0; i < 5; i++) await Promise.resolve();
 		expect(settings.getModelRole("default")).toBe(SONNET);
 		expect(session.model?.id).toBe("claude-sonnet-4-5");
+		expect(laterAcquired).toBe(false);
 
 		release();
 		expect((await applying).kind).toBe("switched");
 		expect(settings.getModelRole("default")).toBe(OPUS);
+		await later;
+		expect(laterAcquired).toBe(true);
 	});
-	describe("setModel against a per-model defaultLevel", () => {
-		function withDefaultLevel(model: Model, defaultLevel: Effort): Model {
-			return {
-				...model,
-				thinking: {
-					mode: "anthropic-adaptive",
-					efforts: [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh],
-					defaultLevel,
-				},
-			};
-		}
 
-		it("carries the current level over the target's defaultLevel, clamped to its ladder", async () => {
+	it.each([
+		{ carried: Effort.Max, targetDefault: Effort.Medium, expected: Effort.XHigh },
+		{ carried: undefined, targetDefault: Effort.XHigh, expected: Effort.XHigh },
+	])(
+		"setModel carries the current level ($carried) over the target's defaultLevel, clamped to its ladder",
+		async ({ carried, targetDefault, expected }) => {
 			const session = createSession(
 				Settings.isolated({ defaultThinkingLevel: Effort.Medium }),
 				"anthropic/claude-opus-4-7",
 				Effort.Low,
 			);
-			session.setThinkingLevel(Effort.Max);
+			session.setThinkingLevel(carried);
+			const target: Model = {
+				...bundled(OPUS),
+				thinking: {
+					mode: "anthropic-adaptive",
+					efforts: [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh],
+					defaultLevel: targetDefault,
+				},
+			};
 
-			await session.setModel(withDefaultLevel(bundled(OPUS), Effort.Medium));
+			await session.setModel(target);
 
-			// The target has no max: the nearest level is xhigh, not its medium default.
-			expect(session.thinkingLevel).toBe(Effort.XHigh);
-		});
-
-		it("adopts the target's defaultLevel when the session has no level to carry", async () => {
-			const session = createSession(Settings.isolated({ defaultThinkingLevel: Effort.Medium }), SONNET, Effort.Low);
-			session.setThinkingLevel(undefined);
-
-			await session.setModel(withDefaultLevel(bundled(OPUS), Effort.XHigh));
-
-			expect(session.thinkingLevel).toBe(Effort.XHigh);
-		});
-	});
+			// With a level to carry, the nearest rung wins over the default; with none, the default is adopted.
+			expect(session.thinkingLevel).toBe(expected);
+		},
+	);
 });

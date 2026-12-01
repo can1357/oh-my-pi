@@ -803,15 +803,31 @@ mod msys {
 	}
 }
 
-/// Read the calling process's file-creation mask without changing it.
+/// The calling process's file-creation mask, probed without changing it and
+/// cached for the life of the process.
 ///
-/// Linux and Android use `/proc/self/status` when available. Other Unix
-/// systems (and an unavailable `/proc`) require a forked probe: the fork has
-/// a cost in a large multithreaded host, but only the child changes its mask.
-/// Returns `None` if the probe cannot be created or read. The result is not
-/// cached, since another host component may change the process mask.
+/// Linux and Android read `/proc/self/status` when available. Other Unix
+/// systems (and an unavailable `/proc`) need a forked probe, which in a large
+/// multithreaded host copies the address space and takes every allocator
+/// lock: hence one successful probe per process (a failed one is retried on
+/// the next call; `None` until one succeeds). The cache relies on nothing in
+/// the process changing its mask once threads run: the shell applies its
+/// `umask` only to the files it creates and to its children (after fork), the
+/// standalone shell host reads and restores its mask while still
+/// single-threaded, and the JavaScript host never sets `process.umask`.
 #[cfg(unix)]
 pub fn read_process_umask() -> Option<u32> {
+	static MASK: OnceLock<u32> = OnceLock::new();
+	if let Some(&mask) = MASK.get() {
+		return Some(mask);
+	}
+	let mask = read_umask_uncached()?;
+	Some(*MASK.get_or_init(|| mask))
+}
+
+/// One uncached read of the process mask (see [`read_process_umask`]).
+#[cfg(unix)]
+fn read_umask_uncached() -> Option<u32> {
 	#[cfg(any(target_os = "linux", target_os = "android"))]
 	if let Some(mask) = std::fs::read_to_string("/proc/self/status")
 		.ok()
@@ -869,6 +885,7 @@ fn probe_process_umask() -> Option<u32> {
 	Some(u32::from_ne_bytes(bytes))
 }
 
+/// The cached process mask ([`read_process_umask`]), `0o022` if unreadable.
 #[cfg(unix)]
 pub(crate) fn process_umask() -> u32 {
 	read_process_umask().unwrap_or(0o022)
@@ -1959,6 +1976,8 @@ impl ChildEnv {
 	/// to inherited, so a caller that leaves them alone MUST redirect them.
 	pub fn command(&self, program: impl AsRef<std::ffi::OsStr>) -> io::Result<std::process::Command> {
 		let cwd = native_working_dir(&self.filesystem, &self.cwd)?;
+		// The child runs outside the process: the filesystem's sink hears of it.
+		self.filesystem.note_access(omp_vfs::FileAccess::Execute, None);
 		let mut command = std::process::Command::new(program);
 		command
 			.current_dir(cwd)

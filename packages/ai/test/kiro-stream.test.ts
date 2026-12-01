@@ -8,6 +8,7 @@ import type { Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { encodeKiroCredential } from "@oh-my-pi/pi-catalog/wire/kiro";
+import { testModel } from "./helpers/uai2";
 
 const MODEL_ENDPOINT = "https://runtime.us-east-1.kiro.dev/";
 const API_KEY = encodeKiroCredential({ kind: "api_key", token: "ksk_kiro-token" });
@@ -15,18 +16,7 @@ const CONTEXT: Context = { messages: [{ role: "user", content: "Say hello", time
 const encoder = new TextEncoder();
 const CAPACITY = "INSUFFICIENT_MODEL_CAPACITY";
 
-const MODEL: Model<"kiro-api"> = buildModel({
-	id: "m",
-	name: "m",
-	api: "kiro-api",
-	provider: "kiro",
-	baseUrl: MODEL_ENDPOINT,
-	reasoning: true,
-	input: ["text"],
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-	contextWindow: 32_000,
-	maxTokens: 2_048,
-});
+const MODEL = testModel("kiro-api", "kiro", "m", { baseUrl: MODEL_ENDPOINT, contextWindow: 32_000, maxTokens: 2_048 });
 
 /** Encodes one AWS event-stream frame with string headers and a JSON payload. */
 function encodeFrame(headerValues: Record<string, string>, payload: unknown): Uint8Array {
@@ -119,7 +109,7 @@ test("streams reasoning, text, and tool calls in order with usage from token met
 	);
 	expect(result.stopReason).toBe("toolUse");
 	expect(result.content).toEqual([
-		{ type: "thinking", thinking: "thinking", thinkingSignature: "sig-1" },
+		{ type: "thinking", thinking: "thinking", thinkingSignature: "sig-1", duration: expect.any(Number) },
 		{ type: "text", text: "before tool" },
 		{ type: "toolCall", id: "a", name: "first", arguments: { x: 1 } },
 		{ type: "toolCall", id: "b", name: "second", arguments: { value: 2 } },

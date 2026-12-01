@@ -26,6 +26,7 @@ import type { ComposerShape, ComposerStatusSource, StatusAttachment } from "../s
 import { jobWidgetGlance, plainLine, toneColor } from "../tools/jobs/widget";
 import "../styles/status";
 import type { StatusFacts, StatusPlacement } from "./facts";
+import { keyedItems } from "./keyed-items";
 import type { LookPiece, SegLook } from "./look";
 import { effectiveStatusSettings, type SegMotion, segmentView } from "./segments";
 
@@ -174,6 +175,8 @@ export type StatusTopLook = {
 /** Terminal look facts of a bar (`omp.status`). */
 export type StatusBarLook = {
 	readonly groups: "both" | "left";
+	/** The configured separator style, drawn as the plain glyph for it (`plainSeparator`). */
+	readonly separator: StatusLineSeparatorStyle;
 	/** Segments of another bar to draw (the chrome's bars borrow the panel's). */
 	readonly segs?: readonly UiNode[];
 };
@@ -211,15 +214,14 @@ export function createStatusLine(props: StatusLineProps): {
 	preview(attachment: StatusAttachment | undefined): UiNode;
 } {
 	const segs = computed(() => statusSegs(props.settings(), props.facts()));
-	const byKey = computed(() => new Map(segs().map(seg => [seg.key, seg])));
-	const keys = computed(() => segs().map(seg => seg.key), {
-		equals: (a, b) => a.length === b.length && a.every((key, i) => key === b[i]),
-	});
+	const { byKey, keys } = keyedItems(segs);
 	const hooks = computed(() =>
 		(props.settings().showHookStatus ?? true) ? props.facts().hooks.filter(text => sanitizeStatusText(text)) : [],
 	);
 	let bar: UiNode | undefined;
 	const barSegs = () => bar?.children() ?? [];
+	const separator = (): StatusLineSeparatorStyle =>
+		effectiveStatusSettings(props.settings()).separator ?? "powerline-thin";
 	const top = (attachment: StatusAttachment): UiNode => {
 		const look = (): StatusTopLook => {
 			const settings = effectiveStatusSettings(props.settings());
@@ -227,7 +229,7 @@ export function createStatusLine(props: StatusLineProps): {
 			return {
 				attachment,
 				segs: barSegs(),
-				separator: settings.separator ?? "powerline-thin",
+				separator: separator(),
 				transparent: settings.transparent === true,
 				...(settings.contextLine ? { contextLine: settings.contextLine } : {}),
 				...(settings.sessionAccent !== false && facts.sessionName ? { accent: facts.sessionName } : {}),
@@ -245,7 +247,9 @@ export function createStatusLine(props: StatusLineProps): {
 		"top-rule-chip": top("top-rule-chip"),
 	};
 	const bottom = (groups: StatusBarLook["groups"]): UiNode =>
-		(<status role="omp.status" term={(): StatusBarLook => ({ groups, segs: barSegs() })} />) as UiNode;
+		(
+			<status role="omp.status" term={(): StatusBarLook => ({ groups, separator: separator(), segs: barSegs() })} />
+		) as UiNode;
 	const bottoms = { full: bottom("both"), left: bottom("left") };
 	const chrome: StatusChrome = {
 		composerStatus(cx, attachment, width) {
@@ -263,7 +267,10 @@ export function createStatusLine(props: StatusLineProps): {
 				}}
 				role="omp.status"
 				transparent={() => props.settings().transparent === true}
-				term={(): StatusBarLook => ({ groups: props.placement().bar === "left" ? "left" : "both" })}
+				term={(): StatusBarLook => ({
+					groups: props.placement().bar === "left" ? "left" : "both",
+					separator: separator(),
+				})}
 			>
 				<For each={keys}>
 					{key => {
