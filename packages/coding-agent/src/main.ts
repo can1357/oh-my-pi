@@ -165,6 +165,7 @@ import {
 	cfgComposerShape,
 	cfgImagesAutoResize,
 	cfgMarketplaceAutoUpdate,
+	cfgMotionResolved,
 	cfgSetupVersion,
 	cfgStartupChangelogMode,
 	cfgStartupCheckUpdate,
@@ -2264,6 +2265,7 @@ export async function runRootCommand(
 
 		const showStartupSplash = shouldShowStartupSplash({
 			configured: cfgStartupShowSplash.get(settingsInstance),
+			motion: cfgMotionResolved.get(settingsInstance).effects,
 			isInteractive,
 			resuming,
 			quiet: cfgStartupQuiet.get(settingsInstance),
