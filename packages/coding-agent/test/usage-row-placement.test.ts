@@ -1,3 +1,4 @@
+import type { Model } from "@oh-my-pi/pi-ai";
 import { describe, expect, it } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -17,6 +18,7 @@ const USAGE_TS = new Date(2026, 0, 2, 3, 4, 5).getTime();
 const USAGE_TS_LABEL = "2026-01-02 03:04:05";
 const SECOND_USAGE_TS = new Date(2026, 0, 2, 3, 4, 6).getTime();
 const SECOND_USAGE_TS_LABEL = "2026-01-02 03:04:06";
+const SUBSCRIPTION_MODEL = { provider: "test", id: "test" } as unknown as Model;
 
 type Assistant = Extract<AgentMessage, { role: "assistant" }>;
 
@@ -58,8 +60,23 @@ function readTurn(
 	];
 }
 
-function replay(messages: AgentMessage[], showTokenUsage = true, showRequestCost?: boolean) {
+function replay(
+	messages: AgentMessage[],
+	showTokenUsage = true,
+	showRequestCost?: boolean,
+	usingSubscription = false,
+) {
 	const ctx = createInteractiveModeContext({
+		...(usingSubscription
+			? {
+					viewSession: {
+						modelRegistry: {
+							find: () => SUBSCRIPTION_MODEL,
+							isUsingSubscription: () => true,
+						},
+					},
+				}
+			: {}),
 		settings: Settings.isolated({
 			"display.showTokenUsage": showTokenUsage,
 			...(showRequestCost === undefined ? {} : { "display.showRequestCost": showRequestCost }),
@@ -99,14 +116,20 @@ describe("UiHelpers.renderSessionContext token-usage row placement", () => {
 		expect(barIndex).toBeLessThan(secondUsageIndex);
 	});
 
-	it("shows list-price estimates on grouped read-only calls", () => {
+	it("shows request costs on grouped read-only calls", () => {
 		const blocks = replay(readTurn("r1", "src/foo.ts", USAGE_INPUT, USAGE_TS, 0.0012345));
-		expect(blocks.some(text => text.includes("src/foo.ts") && text.includes("list $0.0012"))).toBe(true);
+		expect(blocks.some(text => text.includes("src/foo.ts") && text.includes("$0.0012"))).toBe(true);
+	});
+	it("uses the subscription unit for grouped request estimates", () => {
+		const blocks = replay(readTurn("r1", "src/foo.ts", USAGE_INPUT, USAGE_TS, 0.0012345), true, undefined, true);
+		const grouped = blocks.find(text => text.includes("src/foo.ts"));
+		expect(grouped).toContain("S0.0012");
+		expect(grouped).not.toContain("$0.0012");
 	});
 
-	it("hides list-price estimates on grouped read-only calls when disabled", () => {
-		const blocks = replay(readTurn("r1", "src/foo.ts", USAGE_INPUT, USAGE_TS, 0.0012345), true, false);
-		expect(blocks.some(text => text.includes("list $"))).toBe(false);
+	it("hides request costs on grouped read-only calls when disabled", () => {
+		const blocks = replay(readTurn("r1", "src/foo.ts", USAGE_INPUT, USAGE_TS, 0.0012345), true, false, true);
+		expect(blocks.some(text => text.includes("$0.0012") || text.includes("S0.0012"))).toBe(false);
 	});
 
 	it("renders no usage row when showTokenUsage is off", () => {

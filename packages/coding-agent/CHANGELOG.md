@@ -4,7 +4,7 @@
 
 ### Added
 
-- Added per-request list-price estimates to transcript usage rows, including grouped read-only calls; toggle with `display.showRequestCost` (on by default) ([#21194](https://github.com/can1357/oh-my-pi/pull/21194) by [@slact](https://github.com/slact)).
+- Added per-request cost estimates to transcript usage rows, including grouped read-only calls; subscription estimates use the `S` unit where applicable, and `display.showRequestCost` toggles them (on by default) ([#21194](https://github.com/can1357/oh-my-pi/pull/21194) by [@slact](https://github.com/slact)).
 - Added `toolInterceptor.enabled` and `toolInterceptor.rules` to intercept matching tool calls before approval using regex patterns and/or batched `judge`-model questions, redirecting the agent with custom guidance ([#19642](https://github.com/can1357/oh-my-pi/pull/19642) by [@asuffield](https://github.com/asuffield))
 - **GitHub:** Edit a PR's title, body, base, reviewers, assignees, labels, draft status, or open/closed state with `github` `pr_update`. `file_read` lists directories and reads `:start-end`, `:start-`, or `:-N` line ranges; `search_code` shows the line that matched; `pr_create` suggests `head="<owner>:<branch>"` when a fork branch is not found ([#20968](https://github.com/can1357/oh-my-pi/pull/20968) by [@asuffield](https://github.com/asuffield))
 

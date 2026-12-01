@@ -54,6 +54,7 @@ export interface ReadUsageRow {
 	readonly timestamp?: number;
 	readonly turnElapsedMs?: number;
 	readonly showRequestCost?: boolean;
+	readonly usingSubscription?: boolean;
 }
 
 /** A read as the group keeps it. */
@@ -329,7 +330,7 @@ function urlHref(target: string): string | undefined {
 
 // ---------------------------------------------------------------- usage
 
-/** `Δ 5.0s  ⤵ 10  ⤴ 20  ⏱ 0.3s  ⚡ 16.7/s  list $0.0012`. */
+/** `Δ 5.0s  ⤵ 10  ⤴ 20  ⏱ 0.3s  ⚡ 16.7/s  $0.0012` (`S0.0012` for subscription estimates). */
 export function usageLine(row: ReadUsageRow): string {
 	const symbol = (key: string): string => currentTheme().symbols.symbol(key);
 	const parts: string[] = [];
@@ -347,7 +348,7 @@ export function usageLine(row: ReadUsageRow): string {
 	if (usage.cacheRead > 0) parts.push(`${symbol("icon.cache")} ${formatNumber(usage.cacheRead)}`);
 	if (ttftMs && ttftMs > 0) parts.push(`${symbol("icon.time")} ${(ttftMs / 1000).toFixed(1)}s`);
 	if (row.showRequestCost !== false) {
-		const cost = formatRequestCost(usage.cost?.total);
+		const cost = formatRequestCost(usage.cost?.total, row.usingSubscription);
 		if (cost !== undefined) parts.push(cost);
 	}
 	if (durationMs && durationMs > 100 && usage.output > 0)
@@ -557,6 +558,7 @@ export class ReadGroup {
 		timestamp?: number,
 		turnElapsedMs?: number,
 		showRequestCost = true,
+		usingSubscription = false,
 	): boolean {
 		const present = new Set(this.#entries().map(entry => entry.id));
 		const attached = ids.filter(id => present.has(id));
@@ -574,6 +576,7 @@ export class ReadGroup {
 			timestamp,
 			turnElapsedMs,
 			showRequestCost,
+			usingSubscription,
 		});
 		this.#usage.set(rows);
 		return true;

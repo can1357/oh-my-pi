@@ -159,12 +159,12 @@ describe("transcript replay turn elapsed", () => {
 		expect(elapsedRows(rendered)).toEqual(Array.from({ length: count }, () => TURN_ELAPSED_LABEL));
 	});
 
-	it("shows list-price estimates by default in replayed usage rows", () => {
-		expect(replay([user, assistantMessageWithCost()])).toContain("list $0.250");
+	it("shows request costs by default in replayed usage rows", () => {
+		expect(replay([user, assistantMessageWithCost()])).toContain("$0.250");
 	});
 
-	it("hides list-price estimates when disabled in replayed usage rows", () => {
-		expect(replay([user, assistantMessageWithCost()], true, false)).not.toContain("list $0.250");
+	it("hides request costs when disabled in replayed usage rows", () => {
+		expect(replay([user, assistantMessageWithCost()], true, false)).not.toContain("$0.250");
 	});
 });
 
@@ -217,11 +217,11 @@ describe("focus-attach mid-turn keeps the prompt→yield delta", () => {
 		expect(transcriptText(ctx)).toContain(USAGE_LABEL);
 	});
 
-	it("hides list-price estimates in live usage rows when disabled", async () => {
+	it("hides request costs in live usage rows when disabled", async () => {
 		const { ctx, controller } = createFixture();
 		cfgDisplayShowRequestCost.set(settings, false);
 		await driveAssistantTurn(controller, userMessage(), assistantMessageWithCost());
-		expect(transcriptText(ctx)).not.toContain("list $0.250");
+		expect(transcriptText(ctx)).not.toContain("$0.250");
 	});
 
 	it.each(["next run", "same run"])("clears a stale live prompt anchor in the %s", async when => {
