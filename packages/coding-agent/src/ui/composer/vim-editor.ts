@@ -168,6 +168,16 @@ export interface VimEditorHost {
 /** What the app gives a dialog's text box for Vim: the start mode and the clipboard registers. */
 export type DialogVim = Pick<VimEditorHost, "startMode" | "onYank" | "readClipboard">;
 
+/** Whether a write reported to `onYank` reaches the system clipboard, given the two `tui.vim*ToClipboard` settings. */
+export function shouldCopyVimWrite(
+	kind: "yank" | "delete",
+	register: string | undefined,
+	settings: { yankToClipboard: boolean; deleteToClipboard: boolean },
+): boolean {
+	if (register === "+" || register === "*") return true;
+	return kind === "yank" ? settings.yankToClipboard : settings.deleteToClipboard;
+}
+
 /** A register: its text (no trailing newline) and whether `p` puts it as whole lines. */
 interface Register {
 	text: string;
