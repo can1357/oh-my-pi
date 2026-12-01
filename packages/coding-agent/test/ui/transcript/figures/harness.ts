@@ -47,6 +47,7 @@ export const KITTY: TerminalCapabilities = {
 	tsp: false,
 	emoji: CONSERVATIVE_EMOJI,
 	styledUnderlines: false,
+	italics: true,
 };
 
 /** A block under test and how its model moves through the stages. */

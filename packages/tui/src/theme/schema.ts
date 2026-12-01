@@ -109,11 +109,12 @@ export function isBackgroundKey(key: string): key is BackgroundKey {
 
 /**
  * Tokens a theme may leave out. `thinkingMax` falls back to `thinkingXhigh`,
- * `mdExtensionLink` is derived from `mdLink` and `text`, the rest paint in the
- * terminal default.
+ * `btwMode` to `accent`, `mdExtensionLink` is derived from `mdLink` and
+ * `text`, the rest paint in the terminal default.
  */
 export const OPTIONAL_KEYS: Readonly<Record<string, true>> = {
 	assistantMessageText: true,
+	btwMode: true,
 	mdExtensionLink: true,
 	thinkingMax: true,
 	subagent1: true,
