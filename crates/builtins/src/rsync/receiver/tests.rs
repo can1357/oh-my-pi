@@ -737,6 +737,7 @@ fn inplace_partial_dir_output_is_not_followed_through_a_refused_symlink() {
 #[cfg(unix)]
 mod foreign_owner {
 	use super::*;
+	use crate::rsync::paths::test_support::{ANOTHER_USER, can_give_files_away};
 
 	/// The in-place partial-dir race of
 	/// `inplace_partial_retry_resolves_the_partial_dir_again` with the real
@@ -744,10 +745,10 @@ mod foreign_owner {
 	/// retry prints upstream's notice.
 	#[test]
 	fn inplace_partial_retry_refuses_a_foreign_symlink_swapped_in() {
-		if !crate::rsync::paths::can_give_files_away("inplace_partial_retry_refuses_a_foreign_symlink_swapped_in") {
+		if !can_give_files_away("inplace_partial_retry_refuses_a_foreign_symlink_swapped_in") {
 			return;
 		}
-		let another = Some(crate::rsync::paths::ANOTHER_USER);
+		let another = Some(ANOTHER_USER);
 		let mut o = opts();
 		o.keep_partial = true;
 		o.partial_dir = Some("pdir".into());
@@ -779,10 +780,10 @@ mod foreign_owner {
 	/// is refused even though it stays inside the tree.
 	#[test]
 	fn inplace_partial_dir_refuses_a_foreign_owned_symlink() {
-		if !crate::rsync::paths::can_give_files_away("inplace_partial_dir_refuses_a_foreign_owned_symlink") {
+		if !can_give_files_away("inplace_partial_dir_refuses_a_foreign_owned_symlink") {
 			return;
 		}
-		let another = Some(crate::rsync::paths::ANOTHER_USER);
+		let another = Some(ANOTHER_USER);
 		let mut o = opts();
 		o.keep_partial = true;
 		o.partial_dir = Some("pdir".into());

@@ -1618,9 +1618,7 @@ mod tests {
 			tree.mkdir(Path::new("x"), 0o755).unwrap();
 			assert!(base.join("disk/x").is_dir());
 			// A root that refuses our symlink's owner (the trust seam) is refused.
-			// A seam trusting only root would trust it when the tests run as root.
-			let owner = std::fs::symlink_metadata(base.join("backup")).unwrap().uid();
-			let strict = |uid: u32| uid != owner;
+			let strict = paths::test_support::distrusting_the_owner_of(&base.join("backup"));
 			let err = paths::open_operator_dir(&base.join("backup"), false, None, &strict).unwrap_err();
 			assert!(paths::is_untrusted_symlink(&err));
 			// --confine-root refuses a root outside it.

@@ -701,45 +701,6 @@ pub(crate) fn trusted_owner(_uid: u32) -> bool {
 	true
 }
 
-/// Test support: whether this process can give a file to another user
-/// ([`ANOTHER_USER`]), which the tests of the real ownership rule need to
-/// plant a symlink [`trusted_owner`] refuses. Root can, except in a user
-/// namespace that maps no other uid (Bazel's linux-sandbox, `unshare -r`):
-/// there `lchown` to an unmapped id fails with `EINVAL`, and no file of
-/// another user can exist. A test that cannot plant one says so: a "not
-/// run" line written to the process's stderr itself, past libtest's
-/// capture, so it shows in the log of a passing run too.
-#[cfg(all(test, unix))]
-pub(crate) fn can_give_files_away(test: &str) -> bool {
-	use std::io::Write as _;
-
-	let can = effective_uid() == Some(0) && {
-		let dir = tempfile::tempdir().unwrap();
-		let probe = dir.path().join("probe");
-		std::os::unix::fs::symlink("probe", &probe).unwrap();
-		match std::os::unix::fs::lchown(&probe, Some(ANOTHER_USER), Some(ANOTHER_USER)) {
-			Ok(()) => true,
-			Err(error) if error.raw_os_error() == Some(libc::EINVAL) => false,
-			Err(error) => panic!("lchown {}: {error}", probe.display()),
-		}
-	};
-	if !can {
-		// One write(2), so no other output lands inside the line: `writeln!` on
-		// unbuffered stderr writes each formatted piece apart, and libtest's own
-		// lines on stdout can land between them.
-		let line = format!(
-			"{test}: not run: this process cannot give a file to uid {ANOTHER_USER} (not root, or root in a user \
-			 namespace that maps no other uid)\n"
-		);
-		let _ = io::stderr().write_all(line.as_bytes());
-	}
-	can
-}
-
-/// The uid and gid the ownership tests give their planted symlinks.
-#[cfg(all(test, unix))]
-pub(crate) const ANOTHER_USER: u32 = 65534;
-
 /// Advances the tracked absolute path by one resolved element.
 #[cfg(unix)]
 fn abspath_step(abspath: &mut Vec<u8>, comp: &[u8]) -> io::Result<()> {
@@ -1114,6 +1075,63 @@ pub(crate) fn open_operator_dir(
 	owner_walk_open(bytes, sys::TRAVERSE, 0, &walk)
 }
 
+/// Fixtures shared by the tests of the real ownership rule.
+#[cfg(all(test, unix))]
+pub(crate) mod test_support {
+	use std::{
+		fs,
+		io::{self, Write as _},
+		os::unix::fs::{MetadataExt as _, lchown, symlink},
+		path::Path,
+	};
+
+	use crate::rsync::ids::effective_uid;
+
+	/// The uid and gid the ownership tests give their planted symlinks.
+	pub(crate) const ANOTHER_USER: u32 = 65534;
+
+	/// Whether this process can give a file to another user
+	/// ([`ANOTHER_USER`]), which the tests of the real ownership rule need to
+	/// plant a symlink [`super::trusted_owner`] refuses. Root can, unless
+	/// `lchown` to that uid fails with `EPERM` (no `CAP_CHOWN`, or a file
+	/// system that refuses the chown, such as NFS with `root_squash`) or with
+	/// `EINVAL` (a user namespace that maps no other uid: Bazel's
+	/// linux-sandbox, `unshare -r`); any other error panics. A test that
+	/// cannot plant one says so and why: a "not run" line written to the
+	/// process's stderr itself, past libtest's capture, so it shows in the log
+	/// of a passing run too.
+	pub(crate) fn can_give_files_away(test: &str) -> bool {
+		let why = if effective_uid() == Some(0) {
+			let dir = tempfile::tempdir().unwrap();
+			let probe = dir.path().join("probe");
+			symlink("probe", &probe).unwrap();
+			match lchown(&probe, Some(ANOTHER_USER), Some(ANOTHER_USER)) {
+				Ok(()) => return true,
+				Err(error) if matches!(error.raw_os_error(), Some(libc::EINVAL | libc::EPERM)) => {
+					format!("root, but lchown fails: {error}")
+				},
+				Err(error) => panic!("lchown {}: {error}", probe.display()),
+			}
+		} else {
+			"not root".to_owned()
+		};
+		// One write(2), so no other output lands inside the line: `writeln!` on
+		// unbuffered stderr writes each formatted piece apart, and libtest's own
+		// lines on stdout can land between them.
+		let line = format!("{test}: not run: this process cannot give a file to uid {ANOTHER_USER} ({why})\n");
+		let _ = io::stderr().write_all(line.as_bytes());
+		false
+	}
+
+	/// A trust rule that refuses whoever owns `link`, the test's own symlink.
+	/// A rule that trusts only root would trust that symlink when the tests
+	/// run as root, so the rule names the owner the symlink really has.
+	pub(crate) fn distrusting_the_owner_of(link: &Path) -> impl Fn(u32) -> bool + use<> {
+		let owner = fs::symlink_metadata(link).unwrap().uid();
+		move |uid| uid != owner
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -1295,6 +1313,7 @@ mod tests {
 	use std::{fs, os::unix::fs::symlink};
 
 	use super::*;
+	use crate::rsync::paths::test_support::distrusting_the_owner_of;
 
 	fn canonical_tempdir() -> (tempfile::TempDir, PathBuf) {
 		let dir = tempfile::tempdir().unwrap();
@@ -1305,14 +1324,6 @@ mod tests {
 	fn walk_bytes(path: &Path, trusted: &dyn Fn(u32) -> bool, flags: libc::c_int) -> io::Result<OwnedFd> {
 		let walk = OwnerWalk { confine: None, trusted };
 		owner_walk_open(path.as_os_str().as_bytes(), flags, 0o600, &walk)
-	}
-
-	/// A trust rule that refuses whoever owns `link`, the test's own symlink.
-	/// A rule that trusts only root would trust that symlink when the tests
-	/// run as root, so the rule names the owner the symlink really has.
-	fn distrusting_the_owner_of(link: &Path) -> impl Fn(u32) -> bool + use<> {
-		let owner = std::os::unix::fs::MetadataExt::uid(&fs::symlink_metadata(link).unwrap());
-		move |uid| uid != owner
 	}
 
 	#[test]
