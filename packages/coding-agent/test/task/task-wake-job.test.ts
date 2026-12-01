@@ -34,9 +34,28 @@ describe("task agent revived after its run ended", () => {
 	it("reports the new run's job, progress, and outcome on the task call that spawned it", async () => {
 		mockDiscovery([AGENT]);
 		const manager = jobManager();
+		let observer: WakeObserver | undefined;
+		const child = fakeSession({
+			extra: {
+				asyncJobManager: manager,
+				setIrcWakeTurnObserver: (next: WakeObserver | undefined) => {
+					observer = next;
+				},
+				trackIrcReply: () => {},
+			},
+		});
 		let spawned: executorModule.ExecutorOptions | undefined;
 		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
 			spawned = options;
+			// The run registers its agent, which stays messageable after the run ends.
+			AgentRegistry.global().register({
+				id: options.id,
+				displayName: options.id,
+				kind: "sub",
+				parentId: "Parent",
+				session: child.session,
+				status: "idle",
+			});
 			return taskResult(options.id, "worker", { exitCode: 1, error: "connection dropped" });
 		});
 		const frames: AgentToolResult<TaskToolDetails>[] = [];
@@ -51,25 +70,7 @@ describe("task agent revived after its run ended", () => {
 		expect(frames.at(-1)?.details?.async).toEqual({ state: "failed", jobId: agentId, type: "task" });
 		const firstRunFrames = frames.length;
 
-		// The ended agent stays messageable; the executor arms its wake monitor with the spawn's options.
-		let observer: WakeObserver | undefined;
-		const child = fakeSession({
-			extra: {
-				asyncJobManager: manager,
-				setIrcWakeTurnObserver: (next: WakeObserver | undefined) => {
-					observer = next;
-				},
-				trackIrcReply: () => {},
-			},
-		});
-		AgentRegistry.global().register({
-			id: agentId,
-			displayName: agentId,
-			kind: "sub",
-			parentId: "Parent",
-			session: child.session,
-			status: "idle",
-		});
+		// The executor arms the ended agent's wake monitor with the spawn's options.
 		executorModule.attachIrcWakeTurnMonitor(child.session, {
 			id: agentId,
 			agent: AGENT,
@@ -94,5 +95,16 @@ describe("task agent revived after its run ended", () => {
 			async: { state: "completed", jobId: rerunJobId },
 			progress: [{ id: agentId, status: "completed" }],
 		});
+
+		// Once the registry drops the agent, its sink (and the call it reports on) is released.
+		AgentRegistry.global().unregister(agentId);
+		const framesBeforeRemoval = frames.length;
+		spawned?.onWakeJob?.({
+			jobId: `${agentId}-3`,
+			state: "running",
+			text: "late",
+			progress: { ...last!.details!.progress![0]!, status: "running" },
+		});
+		expect(frames.length).toBe(framesBeforeRemoval);
 	});
 });
