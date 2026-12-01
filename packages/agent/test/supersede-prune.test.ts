@@ -149,6 +149,13 @@ describe("pruneSupersededToolResults — tail case", () => {
 		expect(texts(results)).toEqual([S, F]);
 		expect(resultMessage(results[0]!).prunedAt).toBeDefined();
 		expect(resultMessage(results[1]!).prunedAt).toBeUndefined();
+		expect(result.pruned).toEqual([
+			{
+				entryId: results[0]!.id,
+				content: [{ type: "text", text: S }],
+				prunedAt: resultMessage(results[0]!).prunedAt,
+			},
+		]);
 	});
 
 	test.each<{ name: string; paths: number; over: Partial<SupersedePruneConfig>; idle: number; expected: string[] }>([
@@ -305,14 +312,22 @@ describe("pruneSupersededToolResults — protection & latest", () => {
 describe("pruneToolOutputs — supersede priority fold", () => {
 	test("with supersedeKey, superseded results bypass the protect window and get the supersede placeholder", () => {
 		const { entries, results } = reads("src/foo.ts", "src/foo.ts");
-		expect(overflowPass(entries, { supersedeKey: readToolSupersedeKey }).prunedCount).toBe(1);
+		const result = overflowPass(entries, { supersedeKey: readToolSupersedeKey });
+		expect(result.prunedCount).toBe(1);
+		expect(result.pruned).toEqual([
+			{
+				entryId: results[0]!.id,
+				content: [{ type: "text", text: S }],
+				prunedAt: resultMessage(results[0]!).prunedAt,
+			},
+		]);
 		expect(texts(results)).toEqual([S, F]);
 	});
 
 	test("(g) without supersedeKey, behavior is unchanged (regression guard)", () => {
 		// Protect window covers everything: nothing pruned, superseded reads included.
 		const covered = reads("src/foo.ts", "src/foo.ts");
-		expect(overflowPass(covered.entries)).toMatchObject({ prunedCount: 0, tokensSaved: 0 });
+		expect(overflowPass(covered.entries)).toMatchObject({ prunedCount: 0, tokensSaved: 0, pruned: [] });
 		expect(texts(covered.results)).toEqual([F, F]);
 
 		// Protect window empty: every result pruned with the legacy truncation placeholder.

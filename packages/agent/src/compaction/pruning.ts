@@ -81,9 +81,17 @@ export const DEFAULT_PRUNE_CONFIG: PruneConfig = {
 	pruneUseless: true,
 };
 
+interface PrunedToolResult {
+	entryId: string;
+	content: ToolResultMessage["content"];
+	prunedAt: number;
+}
+
 export interface PruneResult {
 	prunedCount: number;
 	tokensSaved: number;
+	/** The exact tool results this pass blanked, for updating separate live copies. */
+	pruned: readonly PrunedToolResult[];
 	/**
 	 * Restore every result this pass blanked. Pruning mutates entries in place,
 	 * so a caller whose persistence of the pruned history fails calls this to keep
@@ -92,7 +100,7 @@ export interface PruneResult {
 	undo(): void;
 }
 
-const NOTHING_PRUNED: PruneResult = { prunedCount: 0, tokensSaved: 0, undo: () => {} };
+const NOTHING_PRUNED: PruneResult = { prunedCount: 0, tokensSaved: 0, pruned: [], undo: () => {} };
 
 /** Blank `message` to `notice`, returning the step that restores it. */
 function blankToolResult(message: ToolResultMessage, notice: string, prunedAt: number): () => void {
@@ -530,8 +538,13 @@ export function pruneSupersededToolResults(
 	for (const candidate of toPrune) tokensSaved += estimatePrunedSavings(candidate.tokens, candidate.notice);
 
 	const prunedAt = Date.now();
-	const steps = toPrune.map(candidate => blankToolResult(candidate.message, candidate.notice, prunedAt));
-	return { prunedCount: toPrune.length, tokensSaved, undo: undoAll(steps) };
+	const pruned: PrunedToolResult[] = [];
+	const steps = toPrune.map(({ entry, message, notice }) => {
+		const undo = blankToolResult(message, notice, prunedAt);
+		pruned.push({ entryId: entry.id, content: message.content, prunedAt });
+		return undo;
+	});
+	return { prunedCount: toPrune.length, tokensSaved, pruned, undo: undoAll(steps) };
 }
 
 export function pruneToolOutputs(
@@ -653,16 +666,20 @@ export function pruneToolOutputs(
 	}
 
 	const prunedAt = Date.now();
+	const pruned: PrunedToolResult[] = [];
 	const steps = candidates.map(candidate => {
 		const notice = candidate.superseded
 			? SUPERSEDED_NOTICE
 			: candidate.useless
 				? USELESS_NOTICE
 				: createPrunedNotice(candidate.tokens);
-		return blankToolResult(candidate.entry.message as ToolResultMessage, notice, prunedAt);
+		const message = candidate.entry.message as ToolResultMessage;
+		const undo = blankToolResult(message, notice, prunedAt);
+		pruned.push({ entryId: candidate.entry.id, content: message.content, prunedAt });
+		return undo;
 	});
 
-	return { prunedCount: candidates.length, tokensSaved, undo: undoAll(steps) };
+	return { prunedCount: candidates.length, tokensSaved, pruned, undo: undoAll(steps) };
 }
 
 /**

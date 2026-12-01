@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Pruning reports which tool results it replaced so callers can update live copies without rebuilding the conversation.
+
 ## [19.4.4] - 2026-12-04
 
 ### Added
