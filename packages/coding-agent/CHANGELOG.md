@@ -2,8 +2,6 @@
 
 ## [Unreleased]
 
-## [19.4.1] - 2026-12-01
-
 ### Added
 
 - Bash transcripts highlight file contents, search results, patches, JSON, Markdown and recognizable path, count, listing and Git output without changing the command's bytes. Each command run, including every iteration of a loop and each part of a compound `!` command, is highlighted by what it actually ran ([#21067](https://github.com/can1357/oh-my-pi/pull/21067), [#21068](https://github.com/can1357/oh-my-pi/pull/21068) by [@JustasMasiulis](https://github.com/JustasMasiulis), [#21299](https://github.com/can1357/oh-my-pi/pull/21299))
@@ -11,15 +9,16 @@
 - Bash transcripts also highlight single-line JSON objects and arrays at the start of otherwise unrecognized output rows, leaving any trailing text plain ([#21068](https://github.com/can1357/oh-my-pi/pull/21068) by [@JustasMasiulis](https://github.com/JustasMasiulis))
 - Batched LSP calls in Bash highlight code excerpts and hover signatures without coloring line numbers or notices ([#21068](https://github.com/can1357/oh-my-pi/pull/21068) by [@JustasMasiulis](https://github.com/JustasMasiulis))
 - `!` commands run by the embedded shell keep a trace of which command wrote which output in the session, used only to highlight it after a reload ([#21299](https://github.com/can1357/oh-my-pi/pull/21299))
-- With `task.crossInstance`, typing in a session gives the omp instances it messaged in the last 10 minutes a fresh 20-message budget, so human-in-the-loop exchanges between sessions are no longer refused ([#21241](https://github.com/can1357/oh-my-pi/issues/21241))
-- RPC-mode sessions (`--mode rpc`) now join cross-instance agent messaging like the TUI does, and prompts sent by the RPC client also refresh that budget ([#21241](https://github.com/can1357/oh-my-pi/issues/21241))
-- Transcript blocks for aborted replies now flag the interruption, including an Esc interrupt; a silent abort still ends the reply as done
-- Signing in with `/login` or the setup wizard now re-discovers the provider's models and selects a default model when the session had none, preferring the provider you just signed into, so the status line no longer shows `no-model`
-- Added `toolInterceptor.enabled` and `toolInterceptor.rules`, which catch matching tool calls before approval using regex patterns and/or batched `judge`-model questions, then redirect the agent with custom guidance ([#19642](https://github.com/can1357/oh-my-pi/pull/19642) by [@asuffield](https://github.com/asuffield))
-- Added `hindsight.mentalModelMaxTokens` (env `HINDSIGHT_MENTAL_MODEL_MAX_TOKENS`); built-in seed budgets rise from 600/800 to 4096 tokens so mental model refreshes no longer get cut off ([#6300](https://github.com/can1357/oh-my-pi/issues/6300))
-- Added the `ssh.multiplexing` setting (env `PI_SSH_MULTIPLEXING`); turning it off applies ssh_config unmodified, with no ControlMaster options ([#17532](https://github.com/can1357/oh-my-pi/issues/17532))
-- The `full` and `nerd` status-line presets now include the `usage` segment, and `statusLine.segmentOptions.usage.showResetCredits: false` hides the saved-reset badge ([#9929](https://github.com/can1357/oh-my-pi/issues/9929), [#12915](https://github.com/can1357/oh-my-pi/issues/12915))
-- GitHub tool: added `pr_update` to edit a PR's title, body, base, reviewers, assignees, labels, draft status and open/closed state. `file_read` lists directories and reads line ranges, `search_code` shows the matched line, and `pr_create` suggests `head="<owner>:<branch>"` for fork branches ([#20968](https://github.com/can1357/oh-my-pi/pull/20968) by [@asuffield](https://github.com/asuffield))
+
+### Fixed
+
+- Reopening a session keeps the full saved output of manual Bash and Python commands available when expanded ([#21067](https://github.com/can1357/oh-my-pi/pull/21067) by [@JustasMasiulis](https://github.com/JustasMasiulis))
+- Expanding an individual Bash or eval card now reveals its folded content even when the rest of the transcript stays collapsed ([#21068](https://github.com/can1357/oh-my-pi/pull/21068) by [@JustasMasiulis](https://github.com/JustasMasiulis))
+
+## [19.4.1] - 2026-12-01
+
+### Added
+
 - With `task.crossInstance`, typing in a session gives the omp instances it messaged in the last 10 minutes a fresh 20-message budget, so human-in-the-loop exchanges between sessions are no longer refused. RPC-mode sessions (`--mode rpc`) now join cross-instance messaging, and RPC client prompts also refresh the budget ([#21241](https://github.com/can1357/oh-my-pi/issues/21241))
 - Transcript blocks for aborted replies now flag the interruption, including Esc interrupts
 - Signing in with `/login` or the setup wizard re-discovers the provider's models and selects a default model when none is set, so the status line no longer shows `no-model`
@@ -80,19 +79,6 @@
 
 ### Fixed
 
-- Reopening a session keeps the full saved output of manual Bash and Python commands available when expanded ([#21067](https://github.com/can1357/oh-my-pi/pull/21067) by [@JustasMasiulis](https://github.com/JustasMasiulis))
-- Expanding an individual Bash or eval card now reveals its folded content even when the rest of the transcript stays collapsed ([#21068](https://github.com/can1357/oh-my-pi/pull/21068) by [@JustasMasiulis](https://github.com/JustasMasiulis))
-- Directory listings from `read` show the size, socket/FIFO type and age of entries modified in the last second, which previously appeared bare
-- Resuming a session that went on in another file opens that newer copy even when its last turn landed in the same millisecond as the original's
-- Moving the selection in `/extensions` is instant again instead of taking seconds per key with many extensions or a slow `~/.aws` filesystem ([#21289](https://github.com/can1357/oh-my-pi/issues/21289))
-- In VS Code's integrated terminal, the terminal title no longer animates while omp works, so clicking another terminal's close button closes it on the first click ([#21270](https://github.com/can1357/oh-my-pi/pull/21270) by [@yusufgngor](https://github.com/yusufgngor))
-- Esc in the composer cancels an extension's `formDialog`/`askDialog` opened while no turn runs (from a slash command or `agent_end` handler), instead of leaving it open until its Cancel is clicked ([#21272](https://github.com/can1357/oh-my-pi/issues/21272))
-- An image pasted after sending a message with the follow-up key no longer shows up next to the sent message's image under the same `#N` chip ([#21267](https://github.com/can1357/oh-my-pi/issues/21267))
-- A repeated `vibe_wait` with no worker in flight now trips the tool-call loop guard instead of letting the model poll forever ([#19938](https://github.com/can1357/oh-my-pi/pull/19938) by [@JamieJ5926](https://github.com/JamieJ5926))
-- Extension and hook `tool_result` handlers that rewrite a result's content no longer clear its idle-poll flags, which had reset the tool-call loop guard ([#19938](https://github.com/can1357/oh-my-pi/pull/19938) by [@JamieJ5926](https://github.com/JamieJ5926))
-- MCP tool results that return resource links now give the model each link's MIME type, title and description, not only its URI ([#16561](https://github.com/can1357/oh-my-pi/pull/16561) by [@mottopanikeiku](https://github.com/mottopanikeiku))
-- Session search and `/resume`: title matches rank above prompt-history matches, and large histories open and filter faster
-- Prompts sent through ACP/RPC/SDK while the agent is busy on its own now queue instead of failing with "Agent is already processing"
 - `read` directory listings include sockets, FIFOs and device files, and show size, type and age for recently modified entries ([#16014](https://github.com/can1357/oh-my-pi/issues/16014))
 - Resuming a session that continued in another file reliably opens the newer copy
 - `/extensions` selection is no longer slow ([#21289](https://github.com/can1357/oh-my-pi/issues/21289), [#21101](https://github.com/can1357/oh-my-pi/issues/21101))
