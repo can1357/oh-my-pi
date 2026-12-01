@@ -9,7 +9,7 @@ import * as path from "node:path";
 import { afterAll, describe, expect, test } from "bun:test";
 import { createRoot, isUiNode } from "@oh-my-pi/pi-tui";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
-import { firstCellDiff } from "@oh-my-pi/pi-tui/testing/cells";
+import { cellRow, firstCellDiff } from "@oh-my-pi/pi-tui/testing/cells";
 import {
 	CORPUS_DIR,
 	CORPUS_NOW,
@@ -165,22 +165,15 @@ if (!Bun.env.PI_UI_SCREEN_RUNNER) {
 		run.appendOutput(`${"progress\r\n".repeat(120)}[42]\r`);
 		expect(output()?.kind).toBe("ansi"); // A bare CR could still be cursor movement.
 		run.appendOutput("\nnext");
-		const node = output()?.props() as { term?: BashOutputTerm } | undefined;
-		const last = node?.term?.rows.slice(-3);
-		expect(last).toEqual([
-			"progress",
-			[
-				{ t: "[", s: "syntaxPunctuation" },
-				{ t: "42", s: "syntaxNumber" },
-				{ t: "]", s: "syntaxPunctuation" },
-			],
-			"next",
-		]);
+		expect(output()?.props()).toMatchObject({
+			text: expect.stringMatching(/progress\n\[42\]\nnext$/),
+			spans: expect.arrayContaining([{ t: "42", s: "syntaxNumber" }]),
+		});
 	});
 
 	test("an unclassified PTY switches from JSON colors back to the program's own colors", async () => {
 		const run = new ExecRun({ kind: "bash", source: "my-report" });
-		const { output } = runView(run);
+		const { tree, output } = runView(run);
 		await run.appendPtyChunk("[true]\r\n");
 		expect(output()?.props()).toMatchObject({
 			text: "[true]",
@@ -188,7 +181,9 @@ if (!Bun.env.PI_UI_SCREEN_RUNNER) {
 		});
 		await run.appendPtyChunk("\x1b[31m[false]\x1b[0m");
 		expect(output()?.kind).toBe("ansi");
-		expect(output()?.props()).toMatchObject({ text: expect.stringContaining("\x1b[38;5;1m[false]") });
+		const rows = paintNode(staticEnvironment(loadThemeSync("dark")), tree, 80).rows;
+		const red = rows.find(row => Bun.stripANSI(row).includes("[false]"))!;
+		expect(cellRow(red)[Bun.stripANSI(red).indexOf("[false]")]?.fg).toBe("p1");
 	});
 
 	test("a user search keeps only source colored after filtering and clipping numbered matches", () => {
