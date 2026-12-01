@@ -6,6 +6,7 @@
 
 - auth-gateway forwards structured `response_format` (`json_schema`/`json_object`) to Chat Completions upstreams and returns 400 for upstreams that cannot honor it, instead of silently returning free text ([#20815](https://github.com/can1357/oh-my-pi/issues/20815))
 - Fixed `400 string_above_max_length` on OpenAI-compatible endpoints after switching models mid-session: tool-call IDs from the other model that are longer than 64 characters are now shortened on replay ([#15056](https://github.com/can1357/oh-my-pi/issues/15056), [#19940](https://github.com/can1357/oh-my-pi/pull/19940) by [@JamieJ5926](https://github.com/JamieJ5926))
+- After a `reasoning_extraction` refusal, Claude's retry now also leaves out reasoning another model opened its reply with as `<think>…</think>` (as GPT on the Codex endpoint sometimes does), instead of resending it ([#21112](https://github.com/can1357/oh-my-pi/pull/21112) by [@Mannan-Goyal](https://github.com/Mannan-Goyal)).
 
 ## [19.4.0] - 2026-11-30
 

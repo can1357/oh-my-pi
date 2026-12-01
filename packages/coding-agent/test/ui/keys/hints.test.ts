@@ -16,8 +16,10 @@ import {
 } from "@oh-my-pi/pi-coding-agent/ui/keys/hints";
 import type { SymbolPreset } from "@oh-my-pi/pi-tui/theme/schema";
 import { loadThemeJsonSync, loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
-import { createTheme } from "@oh-my-pi/pi-tui/theme/theme";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { formatKeyCaps, formatKeys, formatKeyTwice, keyStyleOf } from "@oh-my-pi/pi-tui/theme/keys";
+import { ThemeSymbols } from "@oh-my-pi/pi-tui/theme/symbols";
+import { createTheme } from "@oh-my-pi/pi-tui/theme/theme";
 
 const original = currentTheme();
 const usePreset = (preset: SymbolPreset): void => setCurrentTheme(loadThemeSync("dark", { symbolPreset: preset }));
@@ -118,6 +120,31 @@ describe("formatKeyHint with keycap glyphs", () => {
 		usePreset("nerd");
 		expect(formatKeyHint("shift+tab")).toBe("\u{f0636} \u{f0312}");
 		expect(formatKeyHint("ctrl+shift+c")).toBe("\u{f0634} \u{f0636} C");
+	});
+
+	it("draws a theme's symbol override for a key in its key hints", () => {
+		setKeyHintPlatform("linux");
+		const themed = loadThemeJsonSync("dark");
+		setCurrentTheme(createTheme({ ...themed, symbols: { preset: "nerd", overrides: { "key.esc": "⎋" } } }));
+		expect(formatKeyHint("escape")).toBe("⎋");
+	});
+
+	it("leaves no stray joiner, slash or space where a theme blanked a key", () => {
+		const blanked = (preset: SymbolPreset, overrides: Record<string, string>) =>
+			keyStyleOf(new ThemeSymbols({ preset, overrides }), "linux");
+		expect(formatKey("ctrl+c", blanked("nerd", { "key.ctrl": "" }))).toBe("C");
+		expect(formatKeys(["up", "down"], blanked("unicode", { "key.up": "" }))).toBe("↓");
+		expect(formatKeyCaps(["left", "right"], blanked("unicode", { "key.right": "" }))).toBe("←");
+		expect(formatKeyTwice("escape", blanked("nerd", { "key.esc": "" }))).toBe("");
+		expect(formatKey("alt+left", blanked("ascii", { "key.left": "" }))).toBe("");
+		expect(formatKey("shift+tab", blanked("ascii", { "key.tab": "" }))).toBe("");
+	});
+
+	it("draws a key a theme blanked as nothing, not as the key's word", () => {
+		setKeyHintPlatform("linux");
+		const themed = loadThemeJsonSync("dark");
+		setCurrentTheme(createTheme({ ...themed, symbols: { preset: "nerd", overrides: { "key.esc": "" } } }));
+		expect(formatKeyHint("escape")).toBe("");
 	});
 
 	it("spells keys out in the ascii preset", () => {
