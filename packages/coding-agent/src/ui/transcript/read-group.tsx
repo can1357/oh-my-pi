@@ -53,6 +53,7 @@ export interface ReadUsageRow {
 	readonly ttftMs?: number;
 	readonly timestamp?: number;
 	readonly turnElapsedMs?: number;
+	readonly showRequestCost?: boolean;
 }
 
 /** A read as the group keeps it. */
@@ -345,8 +346,10 @@ export function usageLine(row: ReadUsageRow): string {
 	parts.push(`${symbol("icon.output")} ${formatNumber(usage.output)}`);
 	if (usage.cacheRead > 0) parts.push(`${symbol("icon.cache")} ${formatNumber(usage.cacheRead)}`);
 	if (ttftMs && ttftMs > 0) parts.push(`${symbol("icon.time")} ${(ttftMs / 1000).toFixed(1)}s`);
-	const cost = formatRequestCost(usage.cost?.total);
-	if (cost !== undefined) parts.push(cost);
+	if (row.showRequestCost !== false) {
+		const cost = formatRequestCost(usage.cost?.total);
+		if (cost !== undefined) parts.push(cost);
+	}
 	if (durationMs && durationMs > 100 && usage.output > 0)
 		parts.push(`${symbol("icon.throughput")} ${((usage.output / durationMs) * 1000).toFixed(1)}/s`);
 	return parts.join("  ");
@@ -553,6 +556,7 @@ export class ReadGroup {
 		ttftMs?: number,
 		timestamp?: number,
 		turnElapsedMs?: number,
+		showRequestCost = true,
 	): boolean {
 		const present = new Set(this.#entries().map(entry => entry.id));
 		const attached = ids.filter(id => present.has(id));
@@ -569,6 +573,7 @@ export class ReadGroup {
 			ttftMs,
 			timestamp,
 			turnElapsedMs,
+			showRequestCost,
 		});
 		this.#usage.set(rows);
 		return true;

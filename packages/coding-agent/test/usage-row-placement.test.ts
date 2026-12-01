@@ -58,9 +58,12 @@ function readTurn(
 	];
 }
 
-function replay(messages: AgentMessage[], showTokenUsage = true) {
+function replay(messages: AgentMessage[], showTokenUsage = true, showRequestCost?: boolean) {
 	const ctx = createInteractiveModeContext({
-		settings: Settings.isolated({ "display.showTokenUsage": showTokenUsage }),
+		settings: Settings.isolated({
+			"display.showTokenUsage": showTokenUsage,
+			...(showRequestCost === undefined ? {} : { "display.showRequestCost": showRequestCost }),
+		}),
 	});
 	const helpers = new UiHelpers(ctx);
 	ctx.addMessageToChat = message => helpers.addMessageToChat(message);
@@ -99,6 +102,11 @@ describe("UiHelpers.renderSessionContext token-usage row placement", () => {
 	it("shows list-price estimates on grouped read-only calls", () => {
 		const blocks = replay(readTurn("r1", "src/foo.ts", USAGE_INPUT, USAGE_TS, 0.0012345));
 		expect(blocks.some(text => text.includes("src/foo.ts") && text.includes("list $0.0012"))).toBe(true);
+	});
+
+	it("hides list-price estimates on grouped read-only calls when disabled", () => {
+		const blocks = replay(readTurn("r1", "src/foo.ts", USAGE_INPUT, USAGE_TS, 0.0012345), true, false);
+		expect(blocks.some(text => text.includes("list $"))).toBe(false);
 	});
 
 	it("renders no usage row when showTokenUsage is off", () => {

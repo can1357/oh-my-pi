@@ -6,7 +6,11 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
-import { cfgDisplayShowTokenUsage, cfgDisplayShowTurnTime } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import {
+	cfgDisplayShowRequestCost,
+	cfgDisplayShowTokenUsage,
+	cfgDisplayShowTurnTime,
+} from "@oh-my-pi/pi-coding-agent/modes/settings";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -38,6 +42,17 @@ function assistantMessage(overrides: Partial<AssistantFixture> = {}): AssistantF
 		duration: REQUEST_DURATION_MS,
 		completedAt: PROMPT_AT + 60_000,
 		...overrides,
+	};
+}
+
+function assistantMessageWithCost(): AssistantFixture {
+	const message = assistantMessage();
+	return {
+		...message,
+		usage: {
+			...message.usage,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.25 },
+		},
 	};
 }
 
@@ -94,11 +109,12 @@ describe("usage row turn elapsed", () => {
 
 describe("transcript replay turn elapsed", () => {
 	/** Replay `messages` with token usage shown and the turn time on or off; returns the transcript text. */
-	function replay(messages: AgentMessage[], turnTime = true): string {
+	function replay(messages: AgentMessage[], turnTime = true, showRequestCost?: boolean): string {
 		const ctx = createInteractiveModeContext({
 			settings: Settings.isolated({
 				"display.showTokenUsage": true,
 				"display.showTurnTime": turnTime,
+				...(showRequestCost === undefined ? {} : { "display.showRequestCost": showRequestCost }),
 			}),
 		});
 		const helpers = new UiHelpers(ctx);
@@ -142,6 +158,14 @@ describe("transcript replay turn elapsed", () => {
 		if (_name === "enabled") expect(rendered).toContain(USAGE_LABEL);
 		expect(elapsedRows(rendered)).toEqual(Array.from({ length: count }, () => TURN_ELAPSED_LABEL));
 	});
+
+	it("shows list-price estimates by default in replayed usage rows", () => {
+		expect(replay([user, assistantMessageWithCost()])).toContain("list $0.250");
+	});
+
+	it("hides list-price estimates when disabled in replayed usage rows", () => {
+		expect(replay([user, assistantMessageWithCost()], true, false)).not.toContain("list $0.250");
+	});
 });
 
 describe("focus-attach mid-turn keeps the prompt→yield delta", () => {
@@ -172,9 +196,13 @@ describe("focus-attach mid-turn keeps the prompt→yield delta", () => {
 		return { ctx, controller, helpers, streamState };
 	}
 
-	async function driveAssistantTurn(controller: EventController, input?: AgentMessage): Promise<void> {
+	async function driveAssistantTurn(
+		controller: EventController,
+		input?: AgentMessage,
+		reply = assistantMessage(),
+	): Promise<void> {
 		if (input) await controller.handleEvent({ type: "message_start", message: input });
-		const message = assistantMessage();
+		const message = reply;
 		await controller.handleEvent({ type: "message_start", message });
 		await controller.handleEvent({ type: "message_end", message });
 	}
@@ -187,6 +215,13 @@ describe("focus-attach mid-turn keeps the prompt→yield delta", () => {
 		await driveAssistantTurn(controller);
 		expect(transcriptText(ctx)).toContain(TURN_ELAPSED_LABEL);
 		expect(transcriptText(ctx)).toContain(USAGE_LABEL);
+	});
+
+	it("hides list-price estimates in live usage rows when disabled", async () => {
+		const { ctx, controller } = createFixture();
+		cfgDisplayShowRequestCost.set(settings, false);
+		await driveAssistantTurn(controller, userMessage(), assistantMessageWithCost());
+		expect(transcriptText(ctx)).not.toContain("list $0.250");
 	});
 
 	it.each(["next run", "same run"])("clears a stale live prompt anchor in the %s", async when => {

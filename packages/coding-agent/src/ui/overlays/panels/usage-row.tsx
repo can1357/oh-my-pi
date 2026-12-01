@@ -24,6 +24,8 @@ export interface UsageRowProps {
 	readonly timestamp?: number;
 	/** Prompt→yield wall time. */
 	readonly turnElapsedMs?: number;
+	/** Whether the request's list-price estimate is visible. */
+	readonly showRequestCost?: boolean;
 	/** The terminal's clock; 24-hour when unset. */
 	readonly hour12?: Reactive<boolean | undefined>;
 }
@@ -69,8 +71,10 @@ function sharedMetrics(props: UsageRowProps): (UsageMetric & { readonly label?: 
 	if (usage.cacheRead > 0) metrics.push({ label: "cache", icon: "icon.cache", value: formatNumber(usage.cacheRead) });
 	if (ttftMs && ttftMs > 0)
 		metrics.push({ label: "ttft", icon: "icon.time", value: `${(ttftMs / 1000).toFixed(1)}s` });
-	const cost = formatRequestCost(usage.cost?.total);
-	if (cost !== undefined) metrics.push({ value: cost });
+	if (props.showRequestCost !== false) {
+		const cost = formatRequestCost(usage.cost?.total);
+		if (cost !== undefined) metrics.push({ value: cost });
+	}
 	return metrics;
 }
 

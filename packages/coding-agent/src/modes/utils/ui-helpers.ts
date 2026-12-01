@@ -52,6 +52,7 @@ import {
 	cfgDisplayCacheMissMarker,
 	cfgDisplayCollapseCompacted,
 	cfgDisplayShowTokenUsage,
+	cfgDisplayShowRequestCost,
 	cfgDisplayShowTurnTime,
 	cfgTerminalShowImages,
 } from "../settings";
@@ -485,6 +486,7 @@ export class UiHelpers {
 		const flushPendingUsage = () => {
 			if (!pendingUsage) return;
 			const usage = pendingUsage;
+			const showRequestCost = cfgDisplayShowRequestCost.get(ctx.settings);
 			const usageAttached =
 				pendingReadUsageCallIds !== undefined &&
 				(readGroup?.group?.attachUsage(
@@ -494,6 +496,7 @@ export class UiHelpers {
 					pendingUsageTtft,
 					pendingUsageTimestamp,
 					pendingUsageTurnElapsed,
+					showRequestCost,
 				) ??
 					false);
 			if (!usageAttached) {
@@ -504,7 +507,16 @@ export class UiHelpers {
 				const ttftMs = pendingUsageTtft;
 				const timestamp = pendingUsageTimestamp;
 				const turnElapsed = pendingUsageTurnElapsed;
-				ctx.present(() => usageRowBlock({ usage, durationMs, ttftMs, timestamp, turnElapsedMs: turnElapsed }));
+				ctx.present(() =>
+					usageRowBlock({
+						usage,
+						durationMs,
+						ttftMs,
+						timestamp,
+						turnElapsedMs: turnElapsed,
+						showRequestCost,
+					}),
+				);
 			}
 			pendingUsage = undefined;
 			pendingUsageDuration = undefined;
