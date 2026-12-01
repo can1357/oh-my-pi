@@ -21,6 +21,7 @@ import type {
 	ExtensionCustomOptions,
 	ExtensionError,
 	ExtensionFormDialogResult,
+	ExtensionFormDismissal,
 	ExtensionUIContext,
 	ExtensionUIDialogOptions,
 	ExtensionUISelectItem,
@@ -59,7 +60,14 @@ import {
 	type TextField,
 } from "../../tools/html-form/parse";
 import { extensionOutput, extensionTheme, singleNode } from "../../ui/extensions/render-output";
-import { formMedia, HtmlFormDialog, HtmlFormModel, SwipeDeckDialog, SwipeDeckModel } from "../../ui/forms/html-form";
+import {
+	formMedia,
+	type HtmlFormAction,
+	HtmlFormDialog,
+	HtmlFormModel,
+	SwipeDeckDialog,
+	SwipeDeckModel,
+} from "../../ui/forms/html-form";
 import { htmlFormKeyHints } from "../../ui/styles/forms/html-form";
 import { swipeDeckKeyHints } from "../../ui/styles/forms/swipe-deck";
 import { formatKeyHint, formatKeyHints } from "../../ui/keys/hints";
@@ -105,6 +113,8 @@ const ASK_SKIP_NOTICE = "Sending your message skips these questions";
 /** The local ask shown above the composer (`#mountAsk`). */
 interface MountedAsk {
 	readonly node: UiNode;
+	/** Settles the ask unanswered, as its Cancel does (the composer's Esc with no turn to interrupt). */
+	cancel(): void;
 	/** The view draws whether it holds the keys (the HTML form's faint state). */
 	setFocused?(focused: boolean): void;
 	/** Its keys on one line, for the composer under it to show while the ask holds them. */
@@ -175,6 +185,9 @@ function givenFormAnswers(
 	return changed ? withNotes(data, notes) : undefined;
 }
 
+/** The Decline button of a declinable form; see `ExtensionUIContext.declinableFormDialog`. */
+const DECLINE_ACTIONS: readonly HtmlFormAction[] = [{ id: "decline", label: "Decline" }];
+
 export class ExtensionUiController {
 	#extensionTerminalInputUnsubscribers = new Set<() => void>();
 	#composerShapeDisposers: Array<() => void> = [];
@@ -244,6 +257,7 @@ export class ExtensionUiController {
 			input: (title, placeholder, dialogOptions) => this.showHookInput(title, placeholder, dialogOptions),
 			askDialog: (questions, dialogOptions) => this.showAskDialog(questions, dialogOptions),
 			formDialog: (html, dialogOptions) => this.showFormDialog(html, dialogOptions),
+			declinableFormDialog: (html, dialogOptions) => this.showDeclinableFormDialog(html, dialogOptions),
 			approve: (prompt, dialogOptions) => this.showCollabAwareApproval(prompt, dialogOptions),
 			notify: (message, type) => this.showHookNotify(message, type),
 			onTerminalInput: handler => this.addExtensionTerminalInputListener(handler),
@@ -680,13 +694,30 @@ export class ExtensionUiController {
 		html: string,
 		dialogOptions?: ExtensionUIDialogOptions,
 	): Promise<ExtensionFormDialogResult | undefined> {
+		const answer = await this.#formDialog(html, dialogOptions, false);
+		return typeof answer === "string" ? undefined : answer;
+	}
+
+	/** {@link showFormDialog} with Decline beside Cancel: see `ExtensionUIContext.declinableFormDialog`. */
+	async showDeclinableFormDialog(
+		html: string,
+		dialogOptions?: ExtensionUIDialogOptions,
+	): Promise<ExtensionFormDialogResult | ExtensionFormDismissal> {
+		return (await this.#formDialog(html, dialogOptions, true)) ?? "cancel";
+	}
+
+	#formDialog(
+		html: string,
+		dialogOptions: ExtensionUIDialogOptions | undefined,
+		declinable: boolean,
+	): Promise<ExtensionFormDialogResult | ExtensionFormDismissal | undefined> {
 		const form = parseHtmlForm(html);
-		return this.#raceGuest(
+		return this.#raceGuest<ExtensionFormDialogResult | ExtensionFormDismissal>(
 			dialogOptions?.signal,
 			signal =>
 				form.cards.length > 0
 					? this.#showLocalSwipeDeck(form, signal, dialogOptions)
-					: this.#showLocalFormDialog(form, signal, dialogOptions),
+					: this.#showLocalFormDialog(form, signal, dialogOptions, declinable),
 			(host, signal) => this.#runGuestForm(host, form, signal),
 		);
 	}
@@ -761,6 +792,17 @@ export class ExtensionUiController {
 		return true;
 	}
 
+	/**
+	 * Cancels the ask waiting above the composer, as its Cancel does; false when none waits. The
+	 * composer's Esc calls it when no turn runs whose interrupt would cancel the ask (#21272).
+	 */
+	cancelAsk(): boolean {
+		const ask = this.#ask.peek();
+		if (!ask) return false;
+		ask.cancel();
+		return true;
+	}
+
 	/** Gives the keys to the composer (Tab past an ask's last stop, the ask closing). */
 	#focusComposer(): void {
 		this.#ask.peek()?.setFocused?.(false);
@@ -793,14 +835,20 @@ export class ExtensionUiController {
 
 	/**
 	 * Shows a local ask above the composer, which stays; the ask takes the keys unless the composer
-	 * holds a draft. Returns the unmount, which gives the composer its place and the keys back.
+	 * holds a draft. `cancel` settles it unanswered. Returns the unmount, which gives the composer its
+	 * place and the keys back.
 	 */
-	#mountAsk(view: () => JSXNode, setFocused?: (focused: boolean) => void, keyHints?: () => string): () => void {
+	#mountAsk(
+		view: () => JSXNode,
+		cancel: () => void,
+		setFocused?: (focused: boolean) => void,
+		keyHints?: () => string,
+	): () => void {
 		this.ctx.closeLinkBrowser();
 		const slot = this.ctx.shell.dock.slot("ask");
 		let node: UiNode | undefined;
 		slot.set(() => (node = singleNode(view())));
-		const ask: MountedAsk = { node: node!, setFocused, keyHints };
+		const ask: MountedAsk = { node: node!, cancel, setFocused, keyHints };
 		this.#ask.set(ask);
 		this.ctx.statusLine.setAwaitingAnswer(true);
 		if (this.ctx.composer.text().trim()) setFocused?.(false);
@@ -831,18 +879,20 @@ export class ExtensionUiController {
 		form: HtmlForm,
 		signal: AbortSignal | undefined,
 		dialogOptions: ExtensionUIDialogOptions = {},
-	): Promise<ExtensionFormDialogResult | undefined> {
+		declinable: boolean,
+	): Promise<ExtensionFormDialogResult | ExtensionFormDismissal | undefined> {
 		const first = form.fields.find(field => field.name);
 		const prompt = {
 			kind: "question",
 			msg: first && fieldQuestions(form).get(first),
 		} as const;
-		return this.#presentDialog<ExtensionFormDialogResult>(prompt, signal, settle => {
+		return this.#presentDialog<ExtensionFormDialogResult | ExtensionFormDismissal>(prompt, signal, settle => {
 			const model = new HtmlFormModel(
 				form,
 				{
 					onSubmit: (data, notes) => settle(withNotes(data, notes)),
 					onCancel: () => settle(undefined),
+					onAction: id => settle(id === "decline" ? "decline" : undefined),
 					onTimeout: (data, notes) => {
 						dialogOptions.onTimeout?.();
 						settle({ ...withNotes(data, notes), timedOut: true });
@@ -862,6 +912,7 @@ export class ExtensionUiController {
 					focused: false,
 					vim: this.ctx.dialogVim(),
 					native: () => this.ctx.shell.native(),
+					actions: declinable ? DECLINE_ACTIONS : undefined,
 				},
 			);
 			const media = formMedia(form, this.ctx.sessionManager.getCwd());
@@ -878,6 +929,7 @@ export class ExtensionUiController {
 						// The composer's caret mode (`showHardwareCursor`), live as the setting changes.
 						terminalCursor: () => this.ctx.composer.caret() === "terminal",
 					}),
+				() => settle(undefined),
 				focused => model.focused.set(focused),
 				() => htmlFormKeyHints(model),
 			);
@@ -950,6 +1002,7 @@ export class ExtensionUiController {
 						terminalRows: () => this.ctx.shell.size().rows,
 						skipNotice: () => this.#skipNotice(),
 					}),
+				() => settle(undefined),
 				focused => model.focused.set(focused),
 				() => swipeDeckKeyHints(model),
 			);
@@ -1250,7 +1303,10 @@ export class ExtensionUiController {
 					terminalRows: () => this.ctx.shell.size().rows,
 				},
 			);
-			const unmount = this.#mountAsk(() => AskDialog({ model }));
+			const unmount = this.#mountAsk(
+				() => AskDialog({ model }),
+				() => settle(undefined),
+			);
 
 			return () => {
 				closed = true;
