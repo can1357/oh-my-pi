@@ -218,8 +218,9 @@ describe("InteractiveMode restart", () => {
 			if (!resumed) throw new Error("expected resumed journal");
 			try {
 				expect(resumed.getCwd()).toBe(dirB);
-				expect(resumed.buildSessionContext().messages).toEqual([
+				expect(resumed.buildSessionContext().messages).toMatchObject([
 					{ role: "user", content: "moved session", timestamp: 1 },
+					{ role: "custom", customType: "session-move", details: { fromCwd: dirA, cwd: dirB } },
 				]);
 			} finally {
 				await resumed.close();
