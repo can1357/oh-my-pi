@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Anthropic warm resumes now keep effort and tool controls in place after empty error turns.
+- Anthropic warm resumes now keep effort and tool controls in place after empty error turns ([#21322](https://github.com/can1357/oh-my-pi/pull/21322) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.4] - 2026-12-04
 
