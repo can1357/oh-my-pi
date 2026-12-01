@@ -327,12 +327,15 @@ export interface PendingTool {
 	updateArgs(args: unknown, toolCallId: string, timestamp?: number): void;
 	/** The edit preview a streaming edit-like call pushes. */
 	updateStreamPreview(preview: unknown): void;
-	/** A progress frame (`partial`) or the final result. */
-	updateResult(result: ToolCallResult, partial: boolean, toolCallId: string): void;
+	/**
+	 * A progress frame (`partial`) or the final result. `at` dates a result replayed from history
+	 * (wall-clock ms): it times the call's run, and plays no live effect; a live one leaves it unset.
+	 */
+	updateResult(result: ToolCallResult, partial: boolean, toolCallId: string, at?: number): void;
 	/** The args are final (message end). */
 	setArgsComplete(toolCallId: string): void;
-	/** The call began executing. */
-	setExecutionStarted(toolCallId: string): void;
+	/** The call began executing, at `at` (wall-clock ms: a replayed call's persisted start; default now). */
+	setExecutionStarted(toolCallId: string, at?: number): void;
 	/** The call returned but its background job keeps sending frames into the card. */
 	parkAsBackground(): void;
 	/** No more events arrive: stop animations and settle the block. */
