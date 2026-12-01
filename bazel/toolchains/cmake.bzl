@@ -91,6 +91,17 @@ def _cmake_ninja_impl(rctx):
     # reStructuredText docs, over half the tree); drop the GUI, ctest, cpack,
     # docs, man pages and desktop files.
     share_name = "cmake-" + ".".join(cmake_version.split(".")[:2])
+
+    # Stop before the prune when the module tree is not at share/<share_name>
+    # (a release that renames it), rather than delete it and leave cmake
+    # without its CMAKE_ROOT, which fails only later inside a build script.
+    share = rctx.path("share")
+    if not share.get_child(share_name).exists:
+        fail("bazel/toolchains/cmake.bzl: the CMake {} archive has no share/{} (the module tree cmake finds beside bin/cmake); its share/ holds: {}".format(
+            cmake_version,
+            share_name,
+            ", ".join(sorted([entry.basename for entry in share.readdir()])) if share.exists else "nothing (the archive has no share/)",
+        ))
     for entry in rctx.path(".").readdir():
         if entry.basename not in ("bin", "share"):
             rctx.delete(entry)
