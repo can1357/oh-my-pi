@@ -6,6 +6,7 @@
 
 - Databricks Claude serving endpoints (`databricks-claude-*`) are now recognized as Claude and get the same model settings as Claude on other hosts ([#21172](https://github.com/can1357/oh-my-pi/issues/21172))
 - Fixed Bedrock Grok 4.6 and 4.7 requests failing with HTTP 400 on `temperature`, which left session titles untitled ([#13730](https://github.com/can1357/oh-my-pi/issues/13730)) ([#19963](https://github.com/can1357/oh-my-pi/pull/19963) by [@JamieJ5926](https://github.com/JamieJ5926))
+- Vercel AI Gateway model discovery now uses the default gateway URL when the configured base URL is empty or whitespace, instead of fetching nothing ([#21125](https://github.com/can1357/oh-my-pi/pull/21125) by [@JamieJ5926](https://github.com/JamieJ5926)).
 
 ## [19.4.0] - 2026-11-30
 
