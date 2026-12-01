@@ -73,6 +73,7 @@
 
 ### Fixed
 
+- The prompt box keeps its attachment chips, borders and status line on screen when the layout overflows: the editor now reserves the rows the attachment band takes, so the transcript gives up rows instead of clipping the composer's bottom ([#21288](https://github.com/can1357/oh-my-pi/issues/21288))
 - Directory listings from `read` show the size, socket/FIFO type and age of entries modified in the last second, which previously appeared bare
 - Resuming a session that went on in another file opens that newer copy even when its last turn landed in the same millisecond as the original's
 - Moving the selection in `/extensions` is instant again instead of taking seconds per key with many extensions or a slow `~/.aws` filesystem ([#21289](https://github.com/can1357/oh-my-pi/issues/21289))

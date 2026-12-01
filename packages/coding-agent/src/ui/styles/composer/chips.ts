@@ -26,6 +26,8 @@ export type ChipCardTerm = {
 
 const INNER_COLS = 12;
 const INNER_ROWS = 4;
+/** Rows a chip card band paints: the 12×4 card interior plus its top and bottom borders. */
+export const CHIP_BAND_ROWS = INNER_ROWS + 2;
 const CARD_GAP = 2;
 /** Cells of a loading chip's progress bar. */
 const BAR_COLS = 10;
