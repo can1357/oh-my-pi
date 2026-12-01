@@ -1075,6 +1075,8 @@ export class EventController {
 			tool,
 			id: toolCallId,
 			cwd: this.ctx.sessionManager.getCwd(),
+			// The making message's time, as a resume replays it; a call executing before its message streams uses now.
+			...(this.ctx.streamingMessage ? { timestamp: this.ctx.streamingMessage.timestamp } : {}),
 		});
 		this.#trackPreview(toolCallId, name, tool);
 		this.#applyPendingStreamPreview(toolCallId, card);
@@ -1933,7 +1935,7 @@ export class EventController {
 							this.#resolveDisplaceablePoll(renderToolName);
 							this.#trackReadToolCall(content.id, content.arguments);
 							const group = this.#getReadGroup();
-							group.updateArgs(content.arguments, content.id);
+							group.updateArgs(content.arguments, content.id, this.ctx.streamingMessage.timestamp);
 							this.ctx.pendingTools.set(content.id, group);
 							this.#toolTimelineComponents.set(content.id, group);
 							this.#settleHeldCompletionIfPresent(content.id, group);
@@ -2283,7 +2285,7 @@ export class EventController {
 			if (renderToolName === "read" && readArgsCollapseIntoGroup(event.args)) {
 				this.#trackReadToolCall(event.toolCallId, event.args);
 				const group = this.#getReadGroup();
-				group.updateArgs(event.args, event.toolCallId);
+				group.updateArgs(event.args, event.toolCallId, this.ctx.streamingMessage?.timestamp);
 				this.ctx.pendingTools.set(event.toolCallId, group);
 				this.#toolTimelineComponents.set(event.toolCallId, group);
 				this.#settleHeldCompletionIfPresent(event.toolCallId, group);

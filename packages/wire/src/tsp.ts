@@ -243,6 +243,8 @@ export interface TspColProps {
 	 * while the keys are elsewhere in the document (a question above it).
 	 */
 	folded?: boolean;
+	/** On a transcript block (`omp.assistant`, a read group's `omp.tool.read`): when it began, in the program's own ms clock. */
+	at?: number;
 	/** On `omp.tray`: a counter the program bumps to move keyboard focus into the tray (acted on a change, never on first sight). */
 	focus?: number;
 	/** On `omp.tray`: the `ref` of the card its `omp.tray.peek` child belongs to. */
@@ -1122,6 +1124,8 @@ export interface TspToolProps {
 	/** Running: ms already elapsed when sent. Done: total duration. */
 	age?: number;
 	took?: number;
+	/** When the call began, in the program's own ms clock (the same live and when rebuilt from history). */
+	at?: number;
 	/** Non-zero exit renders as an error chip `exit 1`. */
 	exit?: number | null;
 	/** A one-word state note: "timed out", "cancelled", "partial". */
