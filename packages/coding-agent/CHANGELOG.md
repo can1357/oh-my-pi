@@ -319,7 +319,7 @@
 - Chrome panel sessions now act in the tab you sent the prompt from instead of opening a background tab, unless you ask for a new one
 - Auto-QA reports no longer carry a configured secret that the model quoted by its placeholder
 - A long advisor review no longer grows past the advisor model's context window: earlier reviews are summarized mid-review, and the review stops at the window when they cannot be
-- Vim deletes, changes and Visual `p` now copy to the system clipboard when `tui.vimYankToClipboard` is on, as in Vim with `clipboard=unnamed`; named and black-hole deletes still don't
+- Vim deletes, changes and Visual `p` now copy to the system clipboard when `tui.vimYankToClipboard` is on, as in Vim with `clipboard=unnamed`; named and black-hole deletes still don't ([#21274](https://github.com/can1357/oh-my-pi/pull/21274) by [@piqusy](https://github.com/piqusy))
 
 ## [19.4.0] - 2026-11-30
 
