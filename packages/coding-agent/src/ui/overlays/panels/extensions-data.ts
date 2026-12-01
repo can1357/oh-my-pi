@@ -154,14 +154,23 @@ function memoizedCanonicalPath(source: ToolRuntimeSource): (filePath: string) =>
 	};
 }
 
-/** One listing of the live tools for a draw (the session is asked once). */
+/**
+ * One listing of the live tools for a draw (the session is asked at most once).
+ * The listing is taken on first lookup, so a draw without tool rows never lists.
+ */
 export function snapshotTools(source: ToolRuntimeSource | undefined): ToolSnapshot | undefined {
 	if (!source) return undefined;
 	const canonicalPath = memoizedCanonicalPath(source);
 	if (!source.listLiveTools) return { getLiveTool: name => source.getLiveTool(name), canonicalPath };
-	const listed = source.listLiveTools();
-	const byName = new Map(listed.map(entry => [entry.name, entry]));
-	return { getLiveTool: name => byName.get(name), listLiveTools: () => listed, canonicalPath };
+	const listAll = source.listLiveTools.bind(source);
+	let listed: LiveToolRecord[] | undefined;
+	let byName: Map<string, LiveToolRecord> | undefined;
+	const listLiveTools = () => (listed ??= listAll());
+	return {
+		getLiveTool: name => (byName ??= new Map(listLiveTools().map(entry => [entry.name, entry]))).get(name),
+		listLiveTools,
+		canonicalPath,
+	};
 }
 
 export function isDiscoveredMcpServer(raw: unknown): raw is MCPServerDisplay {
