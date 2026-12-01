@@ -38,6 +38,7 @@ import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type { Api, FetchImpl, KnownApi, Model, Provider, ThinkingBudgets, Usage } from "@oh-my-pi/pi-catalog/types";
 import type { ApiKey } from "./auth-retry";
 import type { OAuthRequestIdentity } from "./auth/types";
+import type { CredentialUnavailableSource } from "./error/auth";
 import type { BedrockOptions } from "./providers/amazon-bedrock";
 import type { AnthropicOptions } from "./providers/anthropic";
 import type { AntigravityCliOptions } from "./providers/antigravity-cli";
@@ -1499,9 +1500,10 @@ export interface AssistantMessage {
 	/**
 	 * The turn failed because no credential could give a key when the request was
 	 * made (a thrown `CredentialUnavailableError`): nothing was sent to the
-	 * provider, so no provider refused the request.
+	 * provider, so no provider refused the request. The value is the error's
+	 * `source`: `command` for a `!command` apiKey, `stored` for stored credentials.
 	 */
-	credentialUnavailable?: true;
+	credentialUnavailable?: CredentialUnavailableSource;
 	/**
 	 * Stable identifiers for request features the provider silently dropped
 	 * during this turn (e.g. `"priority"`). Set when a server-side rejection

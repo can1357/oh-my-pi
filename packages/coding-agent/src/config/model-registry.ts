@@ -9,10 +9,12 @@ import {
 	isRecoverableDisabledCredential,
 	oauthAccountKey,
 } from "@oh-my-pi/pi-ai/auth-storage";
+import { oauthRefreshSkewMs } from "@oh-my-pi/pi-ai/auth/refresh";
 import { registerCustomApi, unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { getProviderHooks, type ProviderHooks, setProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
 import {
 	providerPauseReason,
+	providerRefreshesOAuthToken,
 	registerOAuthProvider,
 	unregisterOAuthProvider,
 	unregisterOAuthProviders,
@@ -485,11 +487,19 @@ function tagModel<T>(row: Model<Api>, key: symbol, state: T): T {
 type ModifyModelsHook = (models: Model<Api>[], credentials: OAuthCredentials) => Model<Api>[];
 
 /**
- * Why a provider's stored credentials may give a key again: `cannot-serve`, they
- * exist but none can serve now; `unreadable`, the store could not tell, since its
- * lookup of disabled credentials failed.
+ * Why a provider's stored credentials may give a key again soon: `refreshing`,
+ * an active OAuth login that can refresh failed to refresh for now; `disabled`, a failure disabled
+ * a login a new one may replace; `unreadable`, the store could not tell, since
+ * its lookup of disabled credentials failed.
  */
-type StoredCredentialsOutage = "cannot-serve" | "unreadable";
+type StoredCredentialsOutage = "refreshing" | "disabled" | "unreadable";
+
+/** What a turn's missing-key error says of each {@link StoredCredentialsOutage}. */
+const STORED_CREDENTIALS_OUTAGE_DETAIL: Record<StoredCredentialsOutage, string> = {
+	refreshing: "its stored OAuth login could not be refreshed now",
+	disabled: "a failure disabled its stored OAuth login",
+	unreadable: "its stored credentials could not be read",
+};
 
 function getDisabledProviderIdsFromSettings(settingsInstance?: Settings): Set<string> {
 	try {
@@ -5061,9 +5071,9 @@ export class ModelRegistry {
 	/**
 	 * Whether a missing key for the provider may come back without the user
 	 * configuring one: its `!command` apiKey produced nothing
-	 * ({@link retriesFailedCommandKey}), or its stored credentials exist but none
-	 * can serve now ({@link #storedCredentialsOutage}). A turn's request
-	 * reports such a key retryably ({@link turnResolver}).
+	 * ({@link retriesFailedCommandKey}), or its stored credentials are out for a
+	 * moment ({@link #storedCredentialsOutage}). A turn's request reports such a
+	 * key retryably ({@link turnResolver}).
 	 */
 	async missingKeyMayRecover(provider: string, signal?: AbortSignal): Promise<boolean> {
 		return (
@@ -5072,19 +5082,33 @@ export class ModelRegistry {
 	}
 
 	/**
-	 * Why the provider's stored credentials may give a key again, if they may:
-	 * `cannot-serve` when they exist but could not serve a request: an active row
-	 * that resolved no key, or an OAuth credential a failure disabled
-	 * ({@link isRecoverableDisabledCredential}) that the user has not since removed.
-	 * A new login, here or in another session sharing the store, brings such a
-	 * credential back, so a turn waits for it; a provider whose latest teardown was
-	 * the user's own (a logout), or that never had a credential, does not count: no
-	 * key comes back until the user logs in again, so waiting would only delay the error.
-	 * A tombstone lookup that fails is `unreadable`, since the store could not tell;
-	 * one the caller aborted does not count. Undefined for a disabled provider (in
-	 * settings, or paused by its auth rules: no key comes back until the user or the
-	 * rules change) and for one whose catalog dispatches without a key. A session
-	 * restricted to an OAuth account pool never gets here: its key lookup throws.
+	 * Why the provider's stored credentials may give a key again soon, if they
+	 * may, once a lookup gave none:
+	 * - `refreshing`: an active OAuth login that can refresh (it holds a refresh
+	 *   token, and its provider's login has a refresher:
+	 *   `providerRefreshesOAuthToken`) is due for refresh (its access token
+	 *   expires within the provider's refresh window), so the lookup's refresh
+	 *   failed with a retryable error: a definitive failure disables the login
+	 *   (the next case). A request's own lookup throws that failure
+	 *   (`OAuthRefreshUnavailableError`); an availability lookup such as
+	 *   `prompt()`'s key check resolves no key, and this reads the failure back.
+	 *   An expired login that cannot refresh never renews, so it does not count.
+	 * - `disabled`: an OAuth login a failure disabled
+	 *   ({@link isRecoverableDisabledCredential}) that the user has not since
+	 *   removed. A new login, here or in another session sharing the store,
+	 *   brings it back, so a turn waits for it.
+	 * - `unreadable`: the lookup of disabled logins failed, so the store could
+	 *   not tell; one the caller aborted does not count.
+	 * Any other active login or key that gave no key does not count: one scoped
+	 * to another `baseUrl` or model, or one the pool skips for a usage or policy
+	 * block, gives none on the next lookup either. Nor does a provider whose
+	 * latest teardown was the user's own (a logout), or that never had a
+	 * credential: no key comes back until the user logs in again. Waiting for
+	 * those would only delay the error. Undefined as well for a disabled provider
+	 * (in settings, or paused by its auth rules: no key comes back until the user
+	 * or the rules change) and for one whose catalog dispatches without a key. A
+	 * session restricted to an OAuth account pool never gets here: its key lookup
+	 * throws.
 	 */
 	async #storedCredentialsOutage(
 		provider: string,
@@ -5096,7 +5120,19 @@ export class ModelRegistry {
 			getProviderDefinition(provider)?.allowsMissingApiKey
 		)
 			return undefined;
-		if (this.authStorage.credentials.list(provider).length > 0) return "cannot-serve";
+		const refreshDueBy = Date.now() + oauthRefreshSkewMs(provider);
+		if (
+			providerRefreshesOAuthToken(provider) &&
+			this.authStorage.credentials
+				.list(provider)
+				.some(
+					row =>
+						row.credential.type === "oauth" &&
+						row.credential.refresh.trim().length > 0 &&
+						refreshDueBy >= row.credential.expires,
+				)
+		)
+			return "refreshing";
 		let tombstones: DisabledCredentialSummary[];
 		try {
 			tombstones = await this.authStorage.credentials.listDisabled(provider, signal);
@@ -5108,9 +5144,7 @@ export class ModelRegistry {
 			});
 			return "unreadable";
 		}
-		return tombstones.some(failure => isRecoverableDisabledCredential(failure, tombstones))
-			? "cannot-serve"
-			: undefined;
+		return tombstones.some(failure => isRecoverableDisabledCredential(failure, tombstones)) ? "disabled" : undefined;
 	}
 
 	getDiscoverableProviders(): string[] {
@@ -5396,25 +5430,25 @@ export class ModelRegistry {
 
 	/**
 	 * The {@link resolver} for an agent turn's requests. When the initial resolve
-	 * finds no key that may come back ({@link failCommandKeyRetryably}), it throws
+	 * finds no key that may come back ({@link failMissingKeyRetryably}), it throws
 	 * a {@link CredentialUnavailableError} instead of returning no key, so the
 	 * turn fails retryably and turn recovery resolves again. Other callers keep
 	 * {@link resolver}, where such a request fails at once as a missing key.
 	 */
 	turnResolver(model: ApiKeyResolverModel, sessionId?: string): ApiKeyResolver {
-		return this.failCommandKeyRetryably(model.provider, this.resolver(model, sessionId));
+		return this.failMissingKeyRetryably(model.provider, this.resolver(model, sessionId));
 	}
 
 	/**
 	 * `resolve` as {@link turnResolver} hands it out. An initial resolve that
 	 * finds no key throws a transient {@link CredentialUnavailableError} when the
 	 * key may come back without the user configuring one:
-	 * - the provider's apiKey is a `!command` that produced nothing ({@link ApiKeyCommandError});
-	 * - the provider's stored credentials exist but none can serve now, or the store
-	 *   could not tell ({@link #storedCredentialsOutage}).
+	 * - the provider's apiKey is a `!command` that produced nothing ({@link ApiKeyCommandError}, source `command`);
+	 * - the provider's stored credentials are out for a moment, or the store could
+	 *   not tell ({@link #storedCredentialsOutage}, source `stored`).
 	 * A registry view that builds its own resolvers wraps them with this.
 	 */
-	failCommandKeyRetryably(provider: string, resolve: ApiKeyResolver): ApiKeyResolver {
+	failMissingKeyRetryably(provider: string, resolve: ApiKeyResolver): ApiKeyResolver {
 		return async ctx => {
 			const resolved = await resolve(ctx);
 			if (ctx.error !== undefined || resolvedApiKeyBearer(resolved) !== undefined) return resolved;
@@ -5424,9 +5458,8 @@ export class ModelRegistry {
 			const outage = await this.#storedCredentialsOutage(provider, ctx.signal);
 			if (outage !== undefined) {
 				throw new CredentialUnavailableError(
-					outage === "unreadable"
-						? `No API key for provider: ${provider} (its stored credentials could not be read)`
-						: `No API key for provider: ${provider} (its stored credentials are disabled or cannot serve now)`,
+					"stored",
+					`No API key for provider: ${provider} (${STORED_CREDENTIALS_OUTAGE_DETAIL[outage]})`,
 				);
 			}
 			return resolved;

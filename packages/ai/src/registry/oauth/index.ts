@@ -154,6 +154,17 @@ export async function refreshOAuthToken(
 }
 
 /**
+ * Whether the login that owns `provider` can exchange a grant for a new token, under the
+ * same dispatch as {@link refreshProviderOAuthToken}: an extension's registered OAuth
+ * provider when it supplies `refreshToken`, else a built-in one whose auth rules declare a
+ * refresh (`createRefresh` gives none for `refresh none`, so such tokens never renew).
+ */
+export function providerRefreshesOAuthToken(provider: string): boolean {
+	const custom = customOAuthProviders.get(provider);
+	return custom ? custom.refreshToken !== undefined : getProviderDefinition(provider)?.refreshToken !== undefined;
+}
+
+/**
  * Refresh `credentials` through the login that owns `provider`: an extension's registered
  * OAuth provider, else the built-in one ({@link refreshOAuthToken}). This is the local token
  * exchange AuthStorage runs when no store or caller refresh hook owns the credential.

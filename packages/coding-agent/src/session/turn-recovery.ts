@@ -30,7 +30,6 @@ import { isFireworksFastModelId, toFireworksBaseModelId } from "@oh-my-pi/pi-cat
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { isUnexpectedSocketCloseMessage, logger, prompt, sleepLong, sleepUntil } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
-import { isApiKeyCommandFailureMessage } from "../config/api-key-resolver";
 import type { ModelRegistry } from "../config/model-registry";
 import { formatModelStringWithRouting, resolveModelOverride } from "../config/model-resolver";
 
@@ -346,6 +345,8 @@ export interface TurnRecoveryHost {
 		generation?: number;
 		shouldContinue?: () => boolean;
 		onSkip?: () => void;
+		/** Runs once the continuation passed its last check, right before `agent.continue()`. */
+		onContinue?: () => void;
 		onError?: (error: unknown) => void;
 	}): void;
 	waitForSessionMessagePersistence(message: AssistantMessage): Promise<void>;
@@ -2932,11 +2933,13 @@ export class TurnRecovery {
 		// The transport already spent this model's retry budget on the status:
 		// no same-model replay, but the fallback chain still gets its turn.
 		const transportRetriesExhausted = AIError.is(id, AIError.Flag.RetriesExhausted);
-		// A failing apiKey command has its own cap, like the other per-kind retry
-		// limits, counted within this retry run (`#retryAttempt` is 1 on its first failure).
-		this.#keyCommandRetryCount = isApiKeyCommandFailureMessage(message.errorMessage)
-			? (this.#retryAttempt === 1 ? 0 : this.#keyCommandRetryCount) + 1
-			: 0;
+		// A failing apiKey command (`credentialUnavailable: "command"`) has its own cap,
+		// like the other per-kind retry limits, counted within this retry run
+		// (`#retryAttempt` is 1 on its first failure).
+		this.#keyCommandRetryCount =
+			message.credentialUnavailable === "command"
+				? (this.#retryAttempt === 1 ? 0 : this.#keyCommandRetryCount) + 1
+				: 0;
 		const keyCommandCapReached = this.#keyCommandRetryCount > KEY_COMMAND_MAX_RETRIES;
 		if (keyCommandCapReached) {
 			logger.warn("apiKey command kept producing no key after retry cap", {
@@ -3536,9 +3539,10 @@ export class TurnRecovery {
 		// continuation that still fails locally must close the retry saga —
 		// otherwise auto_retry_end never fires, retryPromise stays pending, and
 		// the in-flight prompt() (and the TUI retry indicator) hang forever.
-		// The backoff's controller stays the retry's until the continuation runs:
-		// a stop in between (Esc, an abort, a quit) skips it and closes the saga
-		// as a stop during the backoff does.
+		// The backoff's controller stays the retry's until the continuation starts
+		// (`onContinue`), which drops it: a stop in between (Esc, an abort, a quit)
+		// skips the continuation and closes the saga as a stop during the backoff
+		// does. From there on, the retried request runs as any request does.
 		this.#host.scheduleAgentContinue({
 			source: "automatic-retry",
 			delayMs: 1,
@@ -3551,6 +3555,9 @@ export class TurnRecovery {
 						error: failure instanceof Error ? failure.message : String(failure),
 					}),
 				);
+			},
+			onContinue: () => {
+				if (this.#retryAbortController === retryAbortController) this.#retryAbortController = undefined;
 			},
 			onError: error =>
 				void this.#failRetryAfterLocalContinueError(message, error).catch(failure =>

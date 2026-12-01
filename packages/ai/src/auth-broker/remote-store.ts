@@ -18,6 +18,7 @@ import {
 	type OAuthRefreshReason,
 	REMOTE_REFRESH_SENTINEL,
 	type RemoteOAuthCredential,
+	REPLACED_BY_NEWER_CREDENTIAL,
 	type StoredAuthCredential,
 	type StoredCredentialBlock,
 } from "../auth/types";
@@ -1016,7 +1017,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		const existing = this.listAuthCredentials(provider);
 		for (const entry of existing) {
 			try {
-				await this.#client.disableCredential(entry.id, "replaced by newer credential");
+				await this.#client.disableCredential(entry.id, REPLACED_BY_NEWER_CREDENTIAL);
 			} catch (error) {
 				logger.warn("auth-broker disable during replace failed", {
 					provider,

@@ -31,16 +31,26 @@ export class ProviderDisabledError extends MissingApiKeyError {
 }
 
 /**
+ * The kind of credential source that produced no key: `command`, a provider's
+ * `!command` apiKey; `stored`, the stored credentials (a login a failed refresh
+ * disabled or that could not refresh now, or a store that could not be read).
+ */
+export type CredentialUnavailableSource = "command" | "stored";
+
+/**
  * A configured credential source produced no key for this request (for example
  * a key helper failed, or the stored credentials are disabled or refreshing).
  * Unlike {@link MissingApiKeyError} it is transient: the same source may produce
- * a key on retry. Nothing was sent, so an agent turn that ends on it is marked
- * `credentialUnavailable` on its assistant message.
+ * a key on retry. Nothing was sent, so an agent turn that ends on it carries
+ * {@link source} as `credentialUnavailable` on its assistant message.
  */
 export class CredentialUnavailableError extends Error {
-	constructor(message: string, options?: ErrorOptions) {
+	readonly source: CredentialUnavailableSource;
+
+	constructor(source: CredentialUnavailableSource, message: string, options?: ErrorOptions) {
 		super(message, options);
 		this.name = "CredentialUnavailableError";
+		this.source = source;
 		attach(this, create(Flag.Transient));
 	}
 }
@@ -56,6 +66,7 @@ export class OAuthRefreshUnavailableError extends CredentialUnavailableError {
 
 	constructor(provider: string, cause: unknown) {
 		super(
+			"stored",
 			`OAuth token refresh failed for provider ${provider}: ${cause instanceof Error ? cause.message : String(cause)}`,
 			{ cause },
 		);

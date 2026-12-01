@@ -31,10 +31,13 @@ import {
 import type { AuthCredentialStore, CredentialRefreshLeaseFence, CredentialRefreshLeaseHolder } from "./store";
 import {
 	type AuthCredential,
+	DELETED_BY_USER,
 	type DisabledCredentialSummary,
 	isAutoDisabledCredential,
 	isUserRemovalCause,
 	type OAuthCredential,
+	REPLACED_BY_NEWER_CREDENTIAL,
+	REPLACED_BY_OAUTH_LOGIN,
 	type StoredAuthCredential,
 	type StoredCredentialBlock,
 } from "./types";
@@ -1769,7 +1772,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 
 			for (const row of existing) {
 				if (!matchedExistingIds.has(row.id)) {
-					this.#deleteStmt.run("replaced by newer credential", row.id);
+					this.#deleteStmt.run(REPLACED_BY_NEWER_CREDENTIAL, row.id);
 				}
 			}
 
@@ -1795,7 +1798,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			if (item.type === "oauth") {
 				for (const row of existing) {
 					if (row.credential && row.credential.type === "api_key") {
-						this.#deleteStmt.run("replaced by oauth login", row.id);
+						this.#deleteStmt.run(REPLACED_BY_OAUTH_LOGIN, row.id);
 					}
 				}
 			}
@@ -1808,7 +1811,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 					this.#updateRow(row.id, serialized);
 					continue;
 				}
-				this.#deleteStmt.run("replaced by newer credential", row.id);
+				this.#deleteStmt.run(REPLACED_BY_NEWER_CREDENTIAL, row.id);
 			}
 
 			if (targetId === null) this.#insertRow(providerName, serialized);
@@ -2485,7 +2488,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	 * Delete all credentials for a provider.
 	 */
 	async deleteProvider(provider: string): Promise<void> {
-		await this.deleteAuthCredentials(provider, "deleted by user");
+		await this.deleteAuthCredentials(provider, DELETED_BY_USER);
 	}
 
 	/**

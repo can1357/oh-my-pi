@@ -17,6 +17,7 @@ import { Agent, type AgentMessage, type AgentTool, type StreamFn } from "@oh-my-
 import {
 	type Api,
 	type AssistantMessage,
+	LOGGED_OUT_BY_USER,
 	type Message,
 	type Model,
 	resolveCredentialIdentityKey,
@@ -87,8 +88,6 @@ const ANTHROPIC_MODEL = { provider: "anthropic", id: "claude-sonnet-4-5" };
 const COPILOT_MODEL = { provider: "github-copilot", id: "gpt-4o" };
 /** A models.yml provider whose apiKey is a `!command`. */
 const COMMAND_PROVIDER = "custom-proxy";
-/** What `omp auth-broker logout` records. */
-const LOGGED_OUT_BY_USER = "logged out by user";
 
 const probeSchema = type({ value: "string" });
 
@@ -343,10 +342,8 @@ interface KeyResolutionContext {
  *   login (here or in another session sharing the store) brings one back.
  * - `refresh-unavailable`: the login expired and its refresh fails with a
  *   network error the error text does not name as transient; a refresh succeeds.
- * - `active-row-no-key`: the login stays stored and active, but its lookup
- *   yields no key; a later lookup yields one.
  */
-const OUTAGE_MODES = ["credential-disabled", "refresh-unavailable", "active-row-no-key"] as const;
+const OUTAGE_MODES = ["credential-disabled", "refresh-unavailable"] as const;
 type OutageMode = (typeof OUTAGE_MODES)[number];
 
 function bundledModel(ref: { provider: string; id: string }): Model<Api> {
@@ -371,7 +368,7 @@ async function setUp(models?: object): Promise<KeyResolutionContext> {
 
 /**
  * The outage `mode` describes, on the test's own credential store. `refresh-unavailable`
- * and `active-row-no-key` spy on shared modules, which `afterEach` restores.
+ * spies on a shared module, which `afterEach` restores.
  */
 function keyOutage(ctx: KeyResolutionContext, mode: OutageMode): KeyOutage {
 	const { authStorage } = ctx;
@@ -401,25 +398,6 @@ function keyOutage(ctx: KeyResolutionContext, mode: OutageMode): KeyOutage {
 				},
 			};
 		}
-		case "active-row-no-key": {
-			let readable = true;
-			const readKey = authStorage.keys.get.bind(authStorage.keys);
-			const readKeyWithCredential = authStorage.keys.getWithCredential.bind(authStorage.keys);
-			vi.spyOn(authStorage.keys, "get").mockImplementation(async (provider, sessionId, options) =>
-				readable ? readKey(provider, sessionId, options) : undefined,
-			);
-			vi.spyOn(authStorage.keys, "getWithCredential").mockImplementation(async (provider, sessionId, options) =>
-				readable ? readKeyWithCredential(provider, sessionId, options) : undefined,
-			);
-			return {
-				start: async () => {
-					readable = false;
-				},
-				end: async () => {
-					readable = true;
-				},
-			};
-		}
 	}
 }
 
@@ -429,7 +407,8 @@ function keyOutage(ctx: KeyResolutionContext, mode: OutageMode): KeyOutage {
  * `outage`, the key goes away while `probe` runs (`startOn: "probe"`) or
  * before the prompt (`startOn: "prompt"`, the caller starts it), and comes
  * back after `resolvesWhileDown` of the turn's key resolutions have failed.
- * `extensionRunner` runs extension handlers on the session's events.
+ * `extensionRunner` runs extension handlers on the session's events. With
+ * `providerError`, every request of the model fails with that streamed error text.
  */
 async function openSession(
 	ctx: KeyResolutionContext,
@@ -439,6 +418,7 @@ async function openSession(
 		model?: Model<Api>;
 		outage?: { keys: KeyOutage; startOn: "probe" | "prompt"; resolvesWhileDown: number };
 		extensionRunner?: ExtensionRunner;
+		providerError?: string;
 	},
 ) {
 	const { modelRegistry } = ctx;
@@ -465,12 +445,14 @@ async function openSession(
 		id: model.id,
 		provider: model.provider,
 		handler: context =>
-			context.messages.some(message => message.role === "toolResult")
-				? { content: [FINAL_ANSWER], stopReason: "stop" }
-				: {
-						content: [{ type: "toolCall", id: "call_probe", name: "probe", arguments: { value: "x" } }],
-						stopReason: "toolUse",
-					},
+			options.providerError !== undefined
+				? { throw: options.providerError }
+				: context.messages.some(message => message.role === "toolResult")
+					? { content: [FINAL_ANSWER], stopReason: "stop" }
+					: {
+							content: [{ type: "toolCall", id: "call_probe", name: "probe", arguments: { value: "x" } }],
+							stopReason: "toolUse",
+						},
 	});
 	const agent = new Agent({
 		getApiKey: async requestModel => {
@@ -637,7 +619,7 @@ describe("AgentSession: a provider key that cannot be resolved for a moment", ()
 				stopReason: failed.stopReason,
 				credentialUnavailable: failed.credentialUnavailable,
 				errorStatus: failed.errorStatus,
-			}).toEqual({ stopReason: "error", credentialUnavailable: true, errorStatus: undefined });
+			}).toEqual({ stopReason: "error", credentialUnavailable: "stored", errorStatus: undefined });
 			expect(failed.errorMessage).toStartWith("Retry budget exhausted after 2 retries: ");
 			expect(worker.retryStarts.map(event => event.attempt)).toEqual([1, 2]);
 			expect(worker.retryEnds).toEqual([expect.objectContaining({ success: false, attempt: 2 })]);
@@ -668,7 +650,7 @@ describe("AgentSession: a provider key that cannot be resolved for a moment", ()
 			stopReason: failed.stopReason,
 			credentialUnavailable: failed.credentialUnavailable,
 			retryAttempts: retryStarts.map(event => event.attempt),
-		}).toEqual({ stopReason: "error", credentialUnavailable: true, retryAttempts: [1, 2] });
+		}).toEqual({ stopReason: "error", credentialUnavailable: "stored", retryAttempts: [1, 2] });
 		expect(failed.errorMessage).toContain(
 			"No API key for provider: anthropic (its stored credentials could not be read)",
 		);
@@ -710,9 +692,32 @@ describe("AgentSession: a provider key that cannot be resolved for a moment", ()
 			stopReason: failed.stopReason,
 			credentialUnavailable: failed.credentialUnavailable,
 			retryAttempts: worker.retryStarts.map(event => event.attempt),
-		}).toEqual({ stopReason: "error", credentialUnavailable: true, retryAttempts: [1, 2, 3] });
+		}).toEqual({ stopReason: "error", credentialUnavailable: "command", retryAttempts: [1, 2, 3] });
 		expect(failed.errorMessage).toContain(`The apiKey command for provider ${COMMAND_PROVIDER} produced no key`);
 		expect(worker.mock.calls).toHaveLength(0);
+	});
+
+	it("a provider error whose text quotes a key command's failure spends retry.maxRetries, not the command's cap", async () => {
+		// If this regresses, retry accounting reads the error's wording: a provider error that quotes an apiKey
+		// command's failure ends the turn after the command's own cap of 3 retries.
+		const ctx = await setUp();
+		const { session, mock, retryStarts } = await openSession(ctx, {
+			maxRetries: 5,
+			sessionManager: SessionManager.inMemory(),
+			providerError: "500 upstream is unwell: The apiKey command for provider anthropic produced no key",
+		});
+		mockSchedulerWaitWithClock();
+
+		await session.prompt("run the probe");
+		await session.waitForIdle();
+
+		const failed = lastAssistant(session);
+		expect({
+			stopReason: failed.stopReason,
+			credentialUnavailable: failed.credentialUnavailable,
+			retryAttempts: retryStarts.map(event => event.attempt),
+		}).toEqual({ stopReason: "error", credentialUnavailable: undefined, retryAttempts: [1, 2, 3, 4, 5] });
+		expect(mock.calls).toHaveLength(6);
 	});
 
 	it("retries a turn whose auth broker cannot be reached while a tool runs, and finishes once it answers", async () => {
@@ -901,26 +906,42 @@ describe("AgentSession: a provider key that cannot be resolved for a moment", ()
 		expect(waited).not.toContain("No job finished");
 	}, 30_000);
 
-	/** Ways the user ends a provider's credentials; each must end a turn at once, never retry it. */
-	const USER_REMOVALS: Record<string, (authStorage: AuthStorage) => Promise<void>> = {
-		"removed the credential": authStorage => authStorage.credentials.remove("anthropic"),
-		"logged out on the auth broker": async authStorage => {
+	/**
+	 * Ways a provider's key goes away for good; each must end a turn at once, never retry it. Besides the
+	 * user's own removals, a login that stays stored and active while its lookup gives no key (one scoped
+	 * to another `baseUrl` or model, or skipped for a long usage block) gives none on the next lookup either.
+	 */
+	const FINAL_OUTAGES: Record<string, (authStorage: AuthStorage) => Promise<void>> = {
+		"the user removed the credential": authStorage => authStorage.credentials.remove("anthropic"),
+		"the user logged out on the auth broker": async authStorage => {
 			for (const account of authStorage.oauth.accounts("anthropic")) {
 				await authStorage.credentials.disable(account.credentialId, LOGGED_OUT_BY_USER);
 			}
 		},
-		"removed it after a failure disabled it": async authStorage => {
+		"the user removed it after a failure disabled it": async authStorage => {
 			await disableLoginsAfterFailedRefresh(authStorage);
 			await authStorage.credentials.remove("anthropic");
 		},
+		"a stored login stays active, not due for refresh, but its lookup gives no key": async authStorage => {
+			vi.spyOn(authStorage.keys, "get").mockResolvedValue(undefined);
+			vi.spyOn(authStorage.keys, "getWithCredential").mockResolvedValue(undefined);
+		},
+		"a stored login expired without a refresh token, so no refresh renews it, and its lookup gives no key":
+			async authStorage => {
+				await authStorage.credentials.set("anthropic", [
+					{ ...oauthLogin("acc-live", Date.now() - 60_000), refresh: "" },
+				]);
+				vi.spyOn(authStorage.keys, "get").mockResolvedValue(undefined);
+				vi.spyOn(authStorage.keys, "getWithCredential").mockResolvedValue(undefined);
+			},
 	};
 
-	for (const [removal, remove] of Object.entries(USER_REMOVALS)) {
-		it(`ends the turn at once, and refuses the next prompt, when the user ${removal}`, async () => {
-			// If this regresses, the turn waits out the retry budget for a key the user removed, or the next
-			// prompt starts another such turn.
+	for (const [outage, start] of Object.entries(FINAL_OUTAGES)) {
+		it(`ends the turn at once, and refuses the next prompt, when ${outage}`, async () => {
+			// If this regresses, the turn waits out the retry budget for a key that does not come back, or the
+			// next prompt starts another such turn.
 			const ctx = await setUp();
-			const keys: KeyOutage = { start: () => remove(ctx.authStorage), end: async () => {} };
+			const keys: KeyOutage = { start: () => start(ctx.authStorage), end: async () => {} };
 			const { session, mock, retryStarts } = await openSession(ctx, {
 				maxRetries: 5,
 				sessionManager: SessionManager.create(root.path(), root.join("sessions")),
@@ -950,10 +971,11 @@ describe("AgentSession: a provider key that cannot be resolved for a moment", ()
 		// A tombstone does not say which account it held, so any later removal of the provider ends the wait.
 		const ctx = await setUp();
 		const { authStorage } = ctx;
-		await authStorage.credentials.set("anthropic", [oauthLogin("acc-a"), oauthLogin("acc-b")]);
+		// A second login joins the one `setUp` stored, with no teardown: a replacement would end the wait too.
+		await authStorage.credentials.upsert("anthropic", oauthLogin("acc-b"));
 		const [a, b] = authStorage.oauth.accounts("anthropic");
 		await authStorage.credentials.disable(a!.credentialId, LOGIN_DISABLED_CAUSE);
-		// B is still stored, so a missing key may come back.
+		// No login of the provider was removed since the failure disabled A, so a missing key may come back.
 		expect(await ctx.modelRegistry.missingKeyMayRecover("anthropic")).toBe(true);
 		await authStorage.credentials.removeById("anthropic", b!.credentialId);
 		expect(await ctx.modelRegistry.missingKeyMayRecover("anthropic")).toBe(false);
@@ -963,16 +985,42 @@ describe("AgentSession: a provider key that cannot be resolved for a moment", ()
 		expect(mock.calls).toHaveLength(0);
 	});
 
-	it("keeps a stored GitHub Copilot credential whose lookup yields nothing, so the retry can use it", async () => {
+	it("does not wait for an expired stored login whose provider's login cannot refresh", async () => {
+		// If this regresses, a turn on such a provider waits out retry.maxRetries for a token that never renews:
+		// openrouter's auth rules declare `refresh "none"`, so no refresh brings its key back.
+		const ctx = await setUp();
+		const expired = oauthLogin("acc-expired", Date.now() - 60_000);
+		await ctx.authStorage.credentials.set("openrouter", [expired]);
+		await ctx.authStorage.credentials.set("anthropic", [expired]);
+		vi.spyOn(ctx.authStorage.keys, "get").mockResolvedValue(undefined);
+		vi.spyOn(ctx.authStorage.keys, "getWithCredential").mockResolvedValue(undefined);
+		// Control: anthropic's login refreshes, so the same expired login there may come back.
+		expect(await ctx.modelRegistry.missingKeyMayRecover("anthropic")).toBe(true);
+		expect(await ctx.modelRegistry.missingKeyMayRecover("openrouter")).toBe(false);
+		// A turn's request on it resolves no key, which fails at once as a missing key, instead of throwing retryably.
+		const model = { provider: "openrouter", baseUrl: "https://openrouter.ai/api/v1", id: "openrouter/auto" };
+		await expect(
+			resolveApiKeyOnce(ctx.modelRegistry.turnResolver(model, PROVIDER_SESSION_ID)),
+		).resolves.toBeUndefined();
+	});
+
+	it("keeps a stored GitHub Copilot credential while its store cannot be read, so the retry can use it", async () => {
 		// If this regresses, the failed lookup reads as a rejected token and the stored credential is removed.
 		const ctx = await setUp();
 		const { authStorage } = ctx;
 		await authStorage.credentials.set("github-copilot", [{ type: "api_key", key: "ghu_test_token" }]);
+		// While the store cannot be reached (an auth broker that is down), its key lookup gives nothing and
+		// its disabled logins cannot be listed.
 		let readable = true;
 		const readKey = authStorage.keys.getWithCredential.bind(authStorage.keys);
+		const listDisabled = authStorage.credentials.listDisabled.bind(authStorage.credentials);
 		vi.spyOn(authStorage.keys, "getWithCredential").mockImplementation(async (provider, sessionId, options) =>
 			readable ? readKey(provider, sessionId, options) : undefined,
 		);
+		vi.spyOn(authStorage.credentials, "listDisabled").mockImplementation(async (provider, signal) => {
+			if (!readable) throw new Error("auth broker unreachable");
+			return listDisabled(provider, signal);
+		});
 		const keys: KeyOutage = {
 			start: async () => {
 				readable = false;

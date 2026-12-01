@@ -2290,14 +2290,14 @@ export class Agent {
 					: AIError.classify(loopSignal.reason) || undefined
 				: AIError.classify(err, errorModel.api) || undefined;
 			const errorFromAgentLoop = (!stoppedForAbort && err instanceof AgentLoopError) || undefined;
-			// A credential source that produced no key (a failed key command, stored
-			// credentials that cannot serve now, a transient OAuth refresh failure)
-			// keeps its Transient flag in `errorId` so turn recovery retries it: the key
-			// may come back, and nothing was sent. Only that error marks the message
-			// `credentialUnavailable`, so a host can tell that no provider refused
-			// the request.
+			// A credential source that produced no key (a failed key command, a login
+			// a failed refresh disabled, a transient OAuth refresh failure, a store that
+			// could not be read) keeps its Transient flag in `errorId` so turn recovery
+			// retries it: the key may come back, and nothing was sent. Only that error
+			// marks the message `credentialUnavailable`, with the error's source kind,
+			// so a host can tell that no provider refused the request.
 			const credentialUnavailable =
-				!stoppedForAbort && err instanceof AIError.CredentialUnavailableError ? true : undefined;
+				!stoppedForAbort && err instanceof AIError.CredentialUnavailableError ? err.source : undefined;
 			const shouldEmitVisibleError = !stoppedForAbort;
 			const assistantPartial = partial?.role === "assistant" ? partial : undefined;
 			const hadAssistantStart = assistantPartial !== undefined;

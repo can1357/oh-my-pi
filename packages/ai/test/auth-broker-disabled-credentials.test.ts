@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
 	AuthStorage,
+	isAutoDisabledCredential,
+	isUserRemovalCause,
 	type OAuthCredential,
 	registerOAuthProvider,
 	SqliteAuthCredentialStore,
@@ -106,6 +108,57 @@ describe("disabled credential tombstones", () => {
 		expect(await store.deleteAuthCredential(id, "original cause")).toBe(true);
 		expect(await store.deleteAuthCredential(id, "later cause")).toBe(false);
 		expect((await store.listDisabledCredentials("anthropic"))[0]?.cause).toBe("original cause");
+	});
+
+	test("each writer's teardown cause reads as the user's removal or a replacement, never as a failure", async () => {
+		// If this regresses, a writer's cause and the tombstone matchers drift apart: a login the user removed
+		// or a newer login replaced reads as one a failure disabled, and a turn waits for a login that never
+		// comes back (or a removal stops ending that wait).
+		// Each teardown runs on its own provider, which holds one OAuth login (the control stores none).
+		const teardowns: Record<string, [provider: string, teardown: (provider: string) => Promise<unknown>]> = {
+			"a failed refresh (control)": [
+				"teardown-control",
+				provider => saveDisabled(provider, mintOAuth(`dead@${provider}.test`)),
+			],
+			"credentials.remove": ["teardown-remove", provider => storage.credentials.remove(provider)],
+			"credentials.removeById": [
+				"teardown-remove-by-id",
+				provider => storage.credentials.removeById(provider, store.listAuthCredentials(provider)[0]!.id),
+			],
+			"store.deleteProvider": ["teardown-delete-provider", provider => store.deleteProvider(provider)],
+			"credentials.set with another login": [
+				"teardown-replace",
+				provider => storage.credentials.set(provider, [mintOAuth(`new@${provider}.test`)]),
+			],
+			"credentials.set with another login, through the broker": [
+				"anthropic",
+				async provider => {
+					const client = await connectClient();
+					await client.credentials.revalidate();
+					await client.credentials.set(provider, [mintOAuth("new@anthropic.test")]);
+				},
+			],
+		};
+		const read: Record<string, Array<{ autoDisabled: boolean; userRemoval: boolean }>> = {};
+		for (const [name, [provider, teardown]] of Object.entries(teardowns)) {
+			if (provider !== "teardown-control") await store.saveOAuth(provider, mintOAuth(`old@${provider}.test`));
+			await storage.credentials.reload();
+			await teardown(provider);
+			read[name] = (await storage.credentials.listDisabled(provider)).map(tombstone => ({
+				autoDisabled: isAutoDisabledCredential(tombstone),
+				userRemoval: isUserRemovalCause(tombstone.cause),
+			}));
+		}
+		const removal = [{ autoDisabled: false, userRemoval: true }];
+		const replacement = [{ autoDisabled: false, userRemoval: false }];
+		expect(read).toEqual({
+			"a failed refresh (control)": [{ autoDisabled: true, userRemoval: false }],
+			"credentials.remove": removal,
+			"credentials.removeById": removal,
+			"store.deleteProvider": removal,
+			"credentials.set with another login": replacement,
+			"credentials.set with another login, through the broker": replacement,
+		});
 	});
 
 	test("re-login to an identity-less MCP OAuth server purges its tombstone, never an identified one", async () => {

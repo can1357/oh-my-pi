@@ -897,6 +897,8 @@ type ScheduledAgentContinueOptions = {
 	generation?: number;
 	shouldContinue?: () => boolean;
 	onSkip?: (reason: AgentContinueSkipReason) => void;
+	/** Runs once the continuation passed its last check, right before each `agent.continue()` call. */
+	onContinue?: () => void;
 	onError?: (error: unknown) => void;
 	/** Messages the continued turn answers, handed to the turn observer (see `#startTurnObservation`). */
 	turnRecords?: AgentMessage[];
@@ -5586,7 +5588,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				const isConcurrencyCap = AIError.parseRateLimitReason(msg.errorMessage ?? "") === "CONCURRENT_LIMIT";
 				if (
 					AIError.is(errorId, AIError.Flag.AuthFailed) &&
-					msg.credentialUnavailable !== true &&
+					msg.credentialUnavailable === undefined &&
 					!AIError.is(errorId, AIError.Flag.UsageLimit) &&
 					!isConcurrencyCap &&
 					!AIError.isGitHubCopilotPolicyDenial(msg.provider, msg.errorStatus, msg.errorMessage)
@@ -6024,6 +6026,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					if (isAutomaticRetry && request.options.shouldContinue && !request.options.shouldContinue()) {
 						return { status: "skipped", reason: "should-continue-false" };
 					}
+					request.options.onContinue?.();
 					await this.agent.continue(signal, { queuedOnly: request.options.queuedOnly });
 					return { status: "completed" };
 				} catch (error) {
@@ -10282,10 +10285,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 
 			// Validate API key. A key that may come back without the user configuring
-			// one (a `!command` apiKey that produced nothing, stored credentials that
-			// cannot serve now) is left to the turn, whose resolver fails retryably so
-			// auto-retry covers it. Any other provider without one walks the retry
-			// fallback chain first.
+			// one (a `!command` apiKey that produced nothing, an OAuth login whose
+			// refresh failed for now or that a failed refresh disabled, a credential
+			// store that could not be read) is left to the turn, whose resolver fails
+			// retryably so auto-retry covers it. Any other provider without one walks
+			// the retry fallback chain first.
 			const apiKey = await logger.time("prompt:apiKey", () => this.#modelRegistry.getApiKey(model, this.sessionId));
 			if (
 				!apiKey &&

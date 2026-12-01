@@ -5,7 +5,7 @@ import { resolveCredentialIdentityKey, serializeCredential } from "./sqlite-cred
 import type { BlockStoreHealth } from "./blocks";
 import type { AccountPolicies } from "./policy";
 import type { AuthCredentialStore } from "./store";
-import { REMOTE_REFRESH_SENTINEL } from "./types";
+import { DEDUPLICATED_DUPLICATE_CREDENTIAL, DELETED_BY_USER, REMOTE_REFRESH_SENTINEL } from "./types";
 import type {
 	ApiKeyCredential,
 	AuthCredential,
@@ -474,7 +474,7 @@ export class CredentialPool implements CredentialsApi {
 		}
 		if (removed.length > 0) {
 			for (const entry of removed) {
-				await this.#store.deleteAuthCredential(entry.id, "deduplicated duplicate credential");
+				await this.#store.deleteAuthCredential(entry.id, DEDUPLICATED_DUPLICATE_CREDENTIAL);
 			}
 			this.#store.acknowledgeLocalChanges?.();
 			this.reset(provider);
@@ -680,7 +680,7 @@ export class CredentialPool implements CredentialsApi {
 	 * Remove credential for a provider.
 	 */
 	async remove(provider: string): Promise<void> {
-		await this.#store.deleteAuthCredentials(provider, "deleted by user");
+		await this.#store.deleteAuthCredentials(provider, DELETED_BY_USER);
 		this.replace(provider, []);
 		this.reset(provider);
 	}
@@ -693,7 +693,7 @@ export class CredentialPool implements CredentialsApi {
 		const index = entries.findIndex(entry => entry.id === credentialId);
 		if (index === -1) return false;
 		const remainingEntries = entries.filter((_entry, entryIndex) => entryIndex !== index);
-		const deleted = await this.#store.deleteAuthCredential(credentialId, "deleted by user");
+		const deleted = await this.#store.deleteAuthCredential(credentialId, DELETED_BY_USER);
 		if (!deleted) return false;
 		this.replace(provider, remainingEntries);
 		this.reset(provider);

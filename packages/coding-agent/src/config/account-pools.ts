@@ -166,7 +166,7 @@ export class SessionAccountPoolScope {
 				}
 			},
 			resolver,
-			turnResolver: (model, sessionId) => target.failCommandKeyRetryably(model.provider, resolver(model, sessionId)),
+			turnResolver: (model, sessionId) => target.failMissingKeyRetryably(model.provider, resolver(model, sessionId)),
 		};
 		// ModelRegistry keeps its state in #private fields, so every other member
 		// runs against the target itself; bound methods are cached per name.
