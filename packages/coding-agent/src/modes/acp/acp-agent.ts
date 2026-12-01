@@ -1323,10 +1323,11 @@ export class AcpAgent implements Agent {
 					return await pendingPrompt.promise;
 				}
 
-				// Autonomous turns stream without an owning promptTurn, so the implicit-cancel
-				// guard above cannot fire and a client prompt lands on AgentSession's busy
-				// guard. Type that failure for the wire instead of letting transport.ts wrap
-				// it as a generic -32603 internal error.
+				// A prompt waits out autonomous turns (they stream without an owning promptTurn,
+				// so the implicit-cancel guard above cannot fire), but another client's prompt in
+				// flight on the session still lands on AgentSession's busy guard. Type that
+				// failure for the wire instead of letting transport.ts wrap it as a generic
+				// -32603 internal error.
 				this.#runPromptOrCommand(record, converted.text, converted.images).catch((error: unknown) => {
 					this.#finishPrompt(
 						record,

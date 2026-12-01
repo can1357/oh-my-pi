@@ -224,9 +224,9 @@ export function UserMessage(props: { model: UserMessageModel }): JSXNode {
 				reaction: read(model.reaction),
 			})}
 			onAction={(act, event) => {
-				// An agent chip in the prompt: open its thread.
+				// An agent chip in the prompt: open that item.
 				if (act === "fleet.thread") {
-					if (event.value) fleet?.openThread(event.value);
+					if (event.value) fleet?.openMention(event.value);
 				} else model.onAction?.(act);
 			}}
 		>
