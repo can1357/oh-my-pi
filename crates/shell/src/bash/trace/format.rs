@@ -734,7 +734,12 @@ fn tokens(stages: &[Stage<'_>]) -> (Scorer, Option<String>) {
 				toks.add_fmt(format_args!("{role}arg={cmd}:range"));
 			}
 			if cmd == "jq" || cmd == "gh" {
-				if a == ".body" {
+				// `.body`, or a filter whose last step is (`.[] | select(..) |
+				// .body`).
+				if top_level(a, &['|'])
+					.last()
+					.is_some_and(|step| step.trim() == ".body")
+				{
 					toks.add_fmt(format_args!("{role}arg={cmd}:jq-body"));
 				} else if (a.starts_with(['.', '[', '{']) || a.contains('|') || JQ_WORD.is_match(a))
 					&& let Some(shape) = jq_shape(a)
@@ -1010,6 +1015,10 @@ mod tests {
 			(&[&["cargo", "fmt", "--", "--check"]], Some("diff")),
 			(&[&["head", "-40", "a.ts"]], Some("file:ts")),
 			(&[&["jq", "-r", ".body", "pr.json"], &["head", "-60"]], Some("markdown")),
+			(
+				&[&["jq", "-r", ".comments[] | select(.author.login==\"a\") | .body", "pr.json"]],
+				Some("markdown"),
+			),
 			(&[&["jq", "-c", "[.a[]], [.b[]]", "x.json"]], Some("json")),
 			(&[&["awk", "/^diff --git/{p=1} p", "x.diff"], &["grep", "-v", "^ "]], Some("rows:diff")),
 			// A `word: text` operand is prose, not REV:path; nor do these print
