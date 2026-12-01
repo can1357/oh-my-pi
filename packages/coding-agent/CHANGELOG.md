@@ -183,6 +183,8 @@
 - `/models` now says why a new role or preset name is refused (spaces, a leading non-letter, other characters, or a role that already exists) instead of silently ignoring Enter, and Tern shows the naming rule beside the field ([#21226](https://github.com/can1357/oh-my-pi/pull/21226) by [@peterrauscher](https://github.com/peterrauscher))
 - A subagent stopped inside its own `task` call no longer keeps that call's nested subagent progress in memory for the rest of the session when its cleanup ran past the abort grace period ([#21156](https://github.com/can1357/oh-my-pi/pull/21156) by [@sjawhar](https://github.com/sjawhar)).
 - Agent Hub's terminal view and the Agent Activity line show subagent assignments as written, or the overall brief for multi-step tasks, and a finished subagent's row no longer keeps its task text twice ([#21155](https://github.com/can1357/oh-my-pi/pull/21155) by [@sjawhar](https://github.com/sjawhar))
+- Fixed the tray keeping a finished subagent's yields and task results in memory after a session switch, with `display.pinnedAgents: off`, or after the tray was hidden while the subagent ran ([#21152](https://github.com/can1357/oh-my-pi/pull/21152) by [@sjawhar](https://github.com/sjawhar))
+- Fixed the Tape not reopening from `/hub` after the tray was hidden with the Tape open ([#21152](https://github.com/can1357/oh-my-pi/pull/21152) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.0] - 2026-11-30
 
