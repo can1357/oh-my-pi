@@ -13,7 +13,7 @@
 
 import { type Type, type } from "@oh-my-pi/omptype";
 import { parseLocalRefPointer } from "@oh-my-pi/omptype";
-import { structuredCloneJSON } from "@oh-my-pi/pi-utils";
+import { isRecord, structuredCloneJSON } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import type { Tool, ToolCall } from "../types";
 import { upgradeJsonSchemaTo202012 } from "./schema/draft";
@@ -21,6 +21,7 @@ import {
 	getTagSelectedUnionBranch,
 	isJsonSchemaValueValid,
 	type JsonSchemaValidationIssue,
+	matchesJsonSchemaTypes,
 	validateJsonSchemaValue,
 } from "./schema/json-schema-validator";
 import { stamp } from "./schema/stamps";
@@ -49,33 +50,6 @@ const JSON_NUMBER_PATTERN = /^[+-]?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
 /** Regex matching numeric strings (allows leading zeros) */
 const NUMERIC_STRING_PATTERN = /^[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
 
-/**
- * Checks if a value matches any of the expected JSON Schema types.
- * Used to verify that a parsed JSON value is actually what the schema wants.
- */
-function matchesExpectedType(value: unknown, expectedTypes: string[]): boolean {
-	return expectedTypes.some(type => {
-		switch (type) {
-			case "string":
-				return typeof value === "string";
-			case "number":
-				return typeof value === "number" && Number.isFinite(value);
-			case "integer":
-				return typeof value === "number" && Number.isInteger(value);
-			case "boolean":
-				return typeof value === "boolean";
-			case "null":
-				return value === null;
-			case "array":
-				return Array.isArray(value);
-			case "object":
-				return value !== null && typeof value === "object" && !Array.isArray(value);
-			default:
-				return false;
-		}
-	});
-}
-
 function tryParseNumberString(value: string, expectedTypes: string[]): { value: unknown; changed: boolean } {
 	if (!expectedTypes.includes("number") && !expectedTypes.includes("integer")) {
 		return { value, changed: false };
@@ -91,7 +65,7 @@ function tryParseNumberString(value: string, expectedTypes: string[]): { value: 
 		return { value, changed: false };
 	}
 
-	if (!matchesExpectedType(parsed, expectedTypes)) {
+	if (!matchesJsonSchemaTypes(parsed, expectedTypes)) {
 		return { value, changed: false };
 	}
 
@@ -428,7 +402,7 @@ function acceptParsedJsonForTypes(
 	if (parsed === null && source.trim() === "null") {
 		return { value: null, changed: true };
 	}
-	if (matchesExpectedType(parsed, expectedTypes)) {
+	if (matchesJsonSchemaTypes(parsed, expectedTypes)) {
 		return { value: parsed, changed: true };
 	}
 	if (typeof parsed === "string" && !expectedTypes.includes("string") && depth < MAX_NESTED_JSON_STRING_PARSE_DEPTH) {
@@ -672,6 +646,64 @@ function branchMatchesSchema(branch: unknown, value: unknown, root: unknown = br
 	return isJsonSchemaValueValid(branch, value, root);
 }
 
+/** `value` threaded through each `allOf` branch's normalization in order. */
+function normalizeAllOf(
+	branches: readonly unknown[],
+	value: unknown,
+	normalize: (branch: unknown, value: unknown) => { value: unknown; changed: boolean },
+): { value: unknown; changed: boolean } {
+	let changed = false;
+	let nextValue = value;
+	for (const branch of branches) {
+		const normalized = normalize(branch, nextValue);
+		if (!normalized.changed) continue;
+		nextValue = normalized.value;
+		changed = true;
+	}
+	return { value: nextValue, changed };
+}
+
+/** `items` with each element normalized, copied on the first change so an untouched array keeps its identity. */
+function normalizeArrayItems(
+	items: unknown[],
+	normalize: (item: unknown, index: number) => { value: unknown; changed: boolean },
+	limit = items.length,
+): { value: unknown; changed: boolean } {
+	let changed = false;
+	let next = items;
+	for (let i = 0; i < limit; i += 1) {
+		const normalized = normalize(items[i], i);
+		if (!normalized.changed) continue;
+		if (!changed) {
+			next = [...items];
+			changed = true;
+		}
+		next[i] = normalized.value;
+	}
+	return { value: changed ? next : items, changed };
+}
+
+/** `object` with each present property normalized against its schema in `properties`, copied on the first change. */
+function normalizeDeclaredProperties(
+	object: Record<string, unknown>,
+	properties: Record<string, unknown>,
+	normalize: (schema: unknown, value: unknown) => { value: unknown; changed: boolean },
+): { value: unknown; changed: boolean } {
+	let changed = false;
+	let next = object;
+	for (const [key, propertySchema] of Object.entries(properties)) {
+		if (!(key in next)) continue;
+		const normalized = normalize(propertySchema, next[key]);
+		if (!normalized.changed) continue;
+		if (!changed) {
+			next = { ...next };
+			changed = true;
+		}
+		next[key] = normalized.value;
+	}
+	return { value: changed ? next : object, changed };
+}
+
 function normalizeOptionalNullsForSchema(
 	schema: unknown,
 	value: unknown,
@@ -756,22 +788,10 @@ function normalizeOptionalNullsForSchema(
 	if (oneOfNormalization.changed) return oneOfNormalization;
 
 	if (Array.isArray(schemaObject.allOf)) {
-		let changed = false;
-		let nextValue: unknown = value;
-		for (const branch of schemaObject.allOf) {
-			const normalized = normalizeOptionalNullsForSchema(
-				branch,
-				nextValue,
-				isRoot,
-				root,
-				insideContent,
-				speculativeUnion,
-			);
-			if (!normalized.changed) continue;
-			nextValue = normalized.value;
-			changed = true;
-		}
-		if (changed) return { value: nextValue, changed: true };
+		const allOf = normalizeAllOf(schemaObject.allOf, value, (branch, current) =>
+			normalizeOptionalNullsForSchema(branch, current, isRoot, root, insideContent, speculativeUnion),
+		);
+		if (allOf.changed) return allOf;
 	}
 
 	if (Array.isArray(value)) {
@@ -779,26 +799,9 @@ function normalizeOptionalNullsForSchema(
 		if (itemSchema === null || typeof itemSchema !== "object" || Array.isArray(itemSchema)) {
 			return { value, changed: false };
 		}
-
-		let changed = false;
-		let nextValue = value;
-		for (let i = 0; i < value.length; i += 1) {
-			const normalized = normalizeOptionalNullsForSchema(
-				itemSchema,
-				value[i],
-				false,
-				root,
-				insideContent,
-				speculativeUnion,
-			);
-			if (!normalized.changed) continue;
-			if (!changed) {
-				nextValue = [...value];
-				changed = true;
-			}
-			nextValue[i] = normalized.value;
-		}
-		return { value: changed ? nextValue : value, changed };
+		return normalizeArrayItems(value, item =>
+			normalizeOptionalNullsForSchema(itemSchema, item, false, root, insideContent, speculativeUnion),
+		);
 	}
 
 	// Coerce string → number/integer when the schema branch declares those types.
@@ -824,14 +827,19 @@ function normalizeOptionalNullsForSchema(
 	for (const [key, propertySchema] of Object.entries(properties)) {
 		if (!(key in nextValue)) continue;
 		const currentValue = nextValue[key];
-		const isNullish = currentValue === null || currentValue === "null";
+		const isNullish =
+			currentValue === null ||
+			(currentValue === "null" &&
+				!(Object.hasOwn(CONTENT_CARRYING_KEYS, key) && branchMatchesSchema(propertySchema, currentValue, root)));
 		const isInvalidEmptyString =
 			currentValue === "" && !required.has(key) && !branchMatchesSchema(propertySchema, currentValue, root);
+		const isAcceptedNull = currentValue === null && branchMatchesSchema(propertySchema, null, root);
 
-		// Strip null/string "null" from optional fields, and strip empty
-		// strings only when the property schema would reject the explicit value.
-		// LLMs sometimes output these placeholders to mean "no value".
-		if ((isNullish || isInvalidEmptyString) && !required.has(key)) {
+		// Strip optional null placeholders the property schema rejects; an explicit
+		// null it accepts is data (e.g. "clear this field") and is kept. Preserve
+		// literal "null" in content fields whose schema accepts it (e.g. JSON payloads).
+		// Strip empty strings only when the property schema rejects them.
+		if (((isNullish && !isAcceptedNull) || isInvalidEmptyString) && !required.has(key)) {
 			if (!changed) {
 				nextValue = { ...nextValue };
 				changed = true;
@@ -839,6 +847,7 @@ function normalizeOptionalNullsForSchema(
 			delete nextValue[key];
 			continue;
 		}
+		if (isAcceptedNull && !required.has(key)) continue;
 
 		// Substitute the schema-supplied default when a required field arrives
 		// as null/"null". LLMs commonly emit null for "I have nothing to say
@@ -861,7 +870,7 @@ function normalizeOptionalNullsForSchema(
 			currentValue,
 			false,
 			root,
-			insideContent || CONTENT_CARRYING_KEYS.has(key),
+			insideContent || Object.hasOwn(CONTENT_CARRYING_KEYS, key),
 			speculativeUnion,
 		);
 		if (!normalized.changed) continue;
@@ -950,15 +959,10 @@ function normalizeEnumStringWhitespace(
 	if (oneOfNormalization.changed) return oneOfNormalization;
 
 	if (Array.isArray(schemaObject.allOf)) {
-		let changed = false;
-		let nextValue: unknown = value;
-		for (const branch of schemaObject.allOf) {
-			const normalized = normalizeEnumStringWhitespace(branch, nextValue, root, refs);
-			if (!normalized.changed) continue;
-			nextValue = normalized.value;
-			changed = true;
-		}
-		if (changed) return { value: nextValue, changed: true };
+		const allOf = normalizeAllOf(schemaObject.allOf, value, (branch, current) =>
+			normalizeEnumStringWhitespace(branch, current, root, refs),
+		);
+		if (allOf.changed) return allOf;
 	}
 
 	if (typeof value === "string") {
@@ -977,57 +981,28 @@ function normalizeEnumStringWhitespace(
 	}
 
 	if (Array.isArray(value)) {
-		let changed = false;
-		let nextValue = value;
-		const prefixItems = schemaObject.prefixItems;
-		if (Array.isArray(prefixItems)) {
-			for (let i = 0; i < value.length && i < prefixItems.length; i += 1) {
-				const itemSchema = prefixItems[i];
-				const normalized = normalizeEnumStringWhitespace(itemSchema, value[i], root, refs);
-				if (!normalized.changed) continue;
-				if (!changed) {
-					nextValue = [...value];
-					changed = true;
-				}
-				nextValue[i] = normalized.value;
-			}
-		}
-
-		const itemSchema = schemaObject.items;
-		if (itemSchema !== null && typeof itemSchema === "object" && !Array.isArray(itemSchema)) {
-			for (let i = 0; i < value.length; i += 1) {
-				if (Array.isArray(prefixItems) && i < prefixItems.length) continue;
-				const normalized = normalizeEnumStringWhitespace(itemSchema, nextValue[i], root, refs);
-				if (!normalized.changed) continue;
-				if (!changed) {
-					nextValue = [...value];
-					changed = true;
-				}
-				nextValue[i] = normalized.value;
-			}
-		}
-		return { value: changed ? nextValue : value, changed };
+		const prefixItems = Array.isArray(schemaObject.prefixItems) ? schemaObject.prefixItems : [];
+		const items = schemaObject.items;
+		const itemSchema = items !== null && typeof items === "object" && !Array.isArray(items) ? items : undefined;
+		return normalizeArrayItems(
+			value,
+			(item, i) => {
+				const schemaAt = i < prefixItems.length ? prefixItems[i] : itemSchema;
+				if (schemaAt === undefined) return { value: item, changed: false };
+				return normalizeEnumStringWhitespace(schemaAt, item, root, refs);
+			},
+			itemSchema === undefined ? Math.min(value.length, prefixItems.length) : value.length,
+		);
 	}
 
 	if (typeof value !== "object") return { value, changed: false };
 	const properties = schemaObject.properties;
 	if (!properties || typeof properties !== "object") return { value, changed: false };
-
-	const propsObject = properties as Record<string, unknown>;
-	const valueObject = value as Record<string, unknown>;
-	let changed = false;
-	let nextValue = valueObject;
-	for (const [key, propertySchema] of Object.entries(propsObject)) {
-		if (!(key in nextValue)) continue;
-		const normalized = normalizeEnumStringWhitespace(propertySchema, nextValue[key], root, refs);
-		if (!normalized.changed) continue;
-		if (!changed) {
-			nextValue = { ...nextValue };
-			changed = true;
-		}
-		nextValue[key] = normalized.value;
-	}
-	return { value: changed ? nextValue : valueObject, changed };
+	return normalizeDeclaredProperties(
+		value as Record<string, unknown>,
+		properties as Record<string, unknown>,
+		(propertySchema, current) => normalizeEnumStringWhitespace(propertySchema, current, root, refs),
+	);
 }
 
 // ============================================================================
@@ -1063,7 +1038,15 @@ const IDENTIFIER_STRING_KEYS: ReadonlySet<string> = new Set([
 	"label",
 ]);
 
-const CONTENT_CARRYING_KEYS: ReadonlySet<string> = new Set(["content", "input", "body", "text", "command", "code"]);
+const CONTENT_CARRYING_KEYS: Record<string, true> = {
+	content: true,
+	input: true,
+	body: true,
+	text: true,
+	command: true,
+	code: true,
+	payload: true,
+};
 
 const TRAILING_LINE_TERMINATOR_RE = /[\r\n]+$/;
 
@@ -1106,20 +1089,7 @@ function normalizeIdentifierStringWhitespace(
 	insideContent = false,
 ): { value: unknown; changed: boolean } {
 	if (insideContent) return { value, changed: false };
-	if (Array.isArray(value)) {
-		let changed = false;
-		let next = value;
-		for (let i = 0; i < value.length; i += 1) {
-			const normalized = normalizeIdentifierStringWhitespace(value[i]);
-			if (!normalized.changed) continue;
-			if (!changed) {
-				next = [...value];
-				changed = true;
-			}
-			next[i] = normalized.value;
-		}
-		return { value: changed ? next : value, changed };
-	}
+	if (Array.isArray(value)) return normalizeArrayItems(value, item => normalizeIdentifierStringWhitespace(item));
 
 	if (value === null || typeof value !== "object") return { value, changed: false };
 
@@ -1128,7 +1098,7 @@ function normalizeIdentifierStringWhitespace(
 	let out: Record<string, unknown> = source;
 	for (const [key, entry] of Object.entries(source)) {
 		let nextEntry = entry;
-		if (CONTENT_CARRYING_KEYS.has(key)) continue;
+		if (Object.hasOwn(CONTENT_CARRYING_KEYS, key)) continue;
 		if (IDENTIFIER_STRING_KEYS.has(key)) {
 			const trimmed = trimIdentifierStringLeaf(entry);
 			if (trimmed !== entry) nextEntry = trimmed;
@@ -1195,20 +1165,7 @@ function decodeDoubleEncodedKey(key: string): string | null {
  * otherwise clobber a sibling and silently lose data.
  */
 function normalizeDoubleEncodedKeys(value: unknown): { value: unknown; changed: boolean } {
-	if (Array.isArray(value)) {
-		let changed = false;
-		let next = value;
-		for (let i = 0; i < value.length; i += 1) {
-			const normalized = normalizeDoubleEncodedKeys(value[i]);
-			if (!normalized.changed) continue;
-			if (!changed) {
-				next = [...value];
-				changed = true;
-			}
-			next[i] = normalized.value;
-		}
-		return { value: changed ? next : value, changed };
-	}
+	if (Array.isArray(value)) return normalizeArrayItems(value, item => normalizeDoubleEncodedKeys(item));
 
 	if (value === null || typeof value !== "object") return { value, changed: false };
 
@@ -1351,18 +1308,7 @@ function normalizeStringEncodedArrayUnions(schema: unknown, value: unknown): { v
 		if (!itemSchema || typeof itemSchema !== "object" || Array.isArray(itemSchema)) {
 			return { value, changed: false };
 		}
-		let changed = false;
-		let nextValue = value;
-		for (let i = 0; i < value.length; i += 1) {
-			const normalized = normalizeStringEncodedArrayUnions(itemSchema, value[i]);
-			if (!normalized.changed) continue;
-			if (!changed) {
-				nextValue = [...value];
-				changed = true;
-			}
-			nextValue[i] = normalized.value;
-		}
-		return { value: changed ? nextValue : value, changed };
+		return normalizeArrayItems(value, item => normalizeStringEncodedArrayUnions(itemSchema, item));
 	}
 
 	// Recurse into object properties.
@@ -1370,22 +1316,11 @@ function normalizeStringEncodedArrayUnions(schema: unknown, value: unknown): { v
 	if (typeof value !== "object" || value === null) return { value, changed: false };
 	const properties = schemaObject.properties;
 	if (!properties || typeof properties !== "object") return { value, changed: false };
-
-	const propsObject = properties as Record<string, unknown>;
-	const valueObject = value as Record<string, unknown>;
-	let changed = false;
-	let nextValue = valueObject;
-	for (const [key, propertySchema] of Object.entries(propsObject)) {
-		if (!(key in nextValue)) continue;
-		const normalized = normalizeStringEncodedArrayUnions(propertySchema, nextValue[key]);
-		if (!normalized.changed) continue;
-		if (!changed) {
-			nextValue = { ...nextValue };
-			changed = true;
-		}
-		nextValue[key] = normalized.value;
-	}
-	return { value: changed ? nextValue : valueObject, changed };
+	return normalizeDeclaredProperties(
+		value as Record<string, unknown>,
+		properties as Record<string, unknown>,
+		normalizeStringEncodedArrayUnions,
+	);
 }
 
 /**
@@ -1604,7 +1539,7 @@ function buildFlattenedPath(root: Record<string, unknown>, steps: FlattenedPathS
  * See https://github.com/can1357/oh-my-pi/issues/8886.
  */
 function normalizeFlattenedArrayProperties(value: unknown): { value: unknown; changed: boolean } {
-	if (!isPlainRecord(value)) return { value, changed: false };
+	if (!isRecord(value)) return { value, changed: false };
 	const source = value as Record<string, unknown>;
 	const out: Record<string, unknown> = {};
 	let changed = false;
@@ -1756,18 +1691,14 @@ type ContextValidationResult =
 	| { success: true; value: unknown }
 	| { success: false; flatIssues: FlatIssue[]; messages: string[] };
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 function preserveUnknownRootFields(input: unknown, parsed: unknown): unknown {
-	if (!isPlainRecord(input) || !isPlainRecord(parsed)) return parsed;
+	if (!isRecord(input) || !isRecord(parsed)) return parsed;
 	return { ...input, ...parsed };
 }
 
 /** Put root keys the unrecognized-key repair deleted back onto a validated value, never overwriting a key it kept. */
 function restoreDroppedRootKeys(value: unknown, dropped: ReadonlyMap<string, unknown> | undefined): unknown {
-	if (!dropped || dropped.size === 0 || !isPlainRecord(value)) return value;
+	if (!dropped || dropped.size === 0 || !isRecord(value)) return value;
 	const out: Record<string, unknown> = { ...value };
 	for (const [key, entry] of dropped) {
 		// Own-property check and define: `constructor`/`__proto__` must restore as plain fields.
@@ -1967,7 +1898,7 @@ function splitSpilledValue(text: string): SpillSplit | null {
  * whose string content legitimately contains tag-like text are never touched.
  */
 function healInbandArgSpill(value: unknown): { value: unknown; changed: boolean } {
-	if (!isPlainRecord(value)) return { value, changed: false };
+	if (!isRecord(value)) return { value, changed: false };
 	let changed = false;
 	const out: Record<string, unknown> = { ...value };
 	const recovered: [string, string][] = [];

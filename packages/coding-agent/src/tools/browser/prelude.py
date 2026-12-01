@@ -18,23 +18,32 @@ def _make_browser():
             if value.flags & re.DOTALL:
                 flags += "s"
             return {"__omp_re": {"source": value.pattern, "flags": flags}}
+        # Patterns nested in dicts and lists (`requests(filter=re.compile(...))` inside options) are encoded too.
+        if isinstance(value, dict):
+            return {key: _encode_arg(item) for key, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [_encode_arg(item) for item in value]
         return value
 
     def _arguments(args, kwargs):
-        values = list(args)
-        while values and values[-1] is None:
-            values.pop()
-        values = [_encode_arg(value) for value in values]
         options = {
             key: _encode_arg(value)
             for key, value in kwargs.items()
             if value is not None
         }
+        values = list(args)
+        # Trailing `None`s are dropped as omitted arguments, but not when keyword options follow:
+        # `ariaSnapshot(None, interactive=True)` must keep the options in the second slot.
+        if not options:
+            while values and values[-1] is None:
+                values.pop()
+        values = [_encode_arg(value) for value in values]
         if options:
             values.append(options)
         return values
 
-    async def _invoke(action, options):
+    # `quiet`: the caller returns the structured value, so its listing (page URLs with tokens) is not printed.
+    async def _invoke(action, options, quiet=False):
         response = await _omp_prelude(
             "browser",
             {
@@ -49,7 +58,7 @@ def _make_browser():
         if not isinstance(response, dict):
             raise RuntimeError("browser returned an invalid response")
         text = response.get("text")
-        if isinstance(text, str) and text:
+        if not quiet and isinstance(text, str) and text:
             print(text)
         details = response.get("details")
         if not isinstance(details, dict):
@@ -569,6 +578,33 @@ def _make_browser():
                 raise TypeError("tab.frame() expects a non-empty selector, name, or URL")
             return _Frame(self._name, selector_or_name_or_url)
 
+        async def act(self, intent, *, fill=None, select=None, threshold=None, dryRun=None):
+            """Pick the element `intent` describes with the judge, then click, fill or select it."""
+            if not isinstance(intent, str) or not intent.strip():
+                raise TypeError("tab.act() expects a non-empty intent string")
+            details = await _invoke(
+                "act",
+                {
+                    "name": self._name,
+                    "intent": intent,
+                    "fill": fill,
+                    "select": select,
+                    "threshold": threshold,
+                    "dry_run": dryRun,
+                },
+            )
+            return details.get("value")
+
+        async def expect(self, condition, *, threshold=None):
+            """Judge whether the page shows `condition`; returns True or False."""
+            if not isinstance(condition, str) or not condition.strip():
+                raise TypeError("tab.expect() expects a non-empty condition string")
+            details = await _invoke(
+                "expect",
+                {"name": self._name, "condition": condition, "threshold": threshold},
+            )
+            return details.get("value")
+
         async def run(self, code, *, timeout=None):
             """Run a JavaScript code string in this tab and return its value."""
             if not isinstance(code, str) or not code.strip():
@@ -598,6 +634,8 @@ def _make_browser():
             name=None,
             url=None,
             app=None,
+            argv=None,
+            target=None,
             viewport=None,
             wait_until=None,
             dialogs=None,
@@ -605,8 +643,7 @@ def _make_browser():
             init_scripts=None,
             downloads=None,
             user_agent=None,
-            ignore_https_errors=None,
-            allow_file_access=None,
+            insecure=None,
             headed=None,
             timeout=None,
             persist=None,
@@ -620,6 +657,8 @@ def _make_browser():
                     "name": name,
                     "url": url,
                     "app": app,
+                    "argv": argv,
+                    "target": target,
                     "viewport": viewport,
                     "wait_until": wait_until,
                     "dialogs": dialogs,
@@ -627,8 +666,7 @@ def _make_browser():
                     "init_scripts": init_scripts,
                     "downloads": downloads,
                     "user_agent": user_agent,
-                    "ignore_https_errors": ignore_https_errors,
-                    "allow_file_access": allow_file_access,
+                    "insecure": insecure,
                     "headed": headed,
                     "timeout": timeout,
                     "persist": persist,
@@ -645,13 +683,13 @@ def _make_browser():
 
         async def tabs(self):
             """List managed browser tabs."""
-            details = await _invoke("tabs", {})
+            details = await _invoke("tabs", {}, quiet=True)
             value = details.get("value")
             return value if isinstance(value, list) else []
 
         async def targets(self, *, app=None, timeout=None):
-            """List the user's own pages app.target can adopt (Tern browser blocks or relay Chrome tabs)."""
-            details = await _invoke("targets", {"app": app, "timeout": timeout})
+            """List the user's own pages `target` can adopt (Tern browser blocks or relay Chrome tabs)."""
+            details = await _invoke("targets", {"app": app, "timeout": timeout}, quiet=True)
             value = details.get("value")
             return value if isinstance(value, list) else []
 

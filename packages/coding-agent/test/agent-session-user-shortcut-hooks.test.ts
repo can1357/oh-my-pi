@@ -1,194 +1,134 @@
-import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import { Agent } from "@oh-my-pi/pi-agent-core";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as pythonExecutor from "@oh-my-pi/pi-coding-agent/eval/py/executor";
 import * as bashExecutor from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
-import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { TempDir } from "@oh-my-pi/pi-utils";
-import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { useSessionHarness } from "./helpers/agent-session-8";
 
-const sharedAuthStorage = createInMemoryAuthStorage();
-const sharedModelRegistry = new ModelRegistry(sharedAuthStorage);
+const baseResult = {
+	exitCode: 0,
+	cancelled: false,
+	truncated: false,
+	totalLines: 1,
+	totalBytes: 2,
+	outputLines: 1,
+	outputBytes: 2,
+};
+const pythonResult = { ...baseResult, displayOutputs: [], stdinRequested: false };
 
-afterAll(() => {
-	sharedAuthStorage.close();
-});
+/** Extension runner whose user_bash/user_python hooks resolve the given values. */
+function hookRunner(bash: unknown, python: unknown) {
+	return {
+		hasHandlers: vi.fn((eventType: string) => eventType === "user_bash" || eventType === "user_python"),
+		emitUserBash: vi.fn().mockResolvedValue(bash),
+		emitUserPython: vi.fn().mockResolvedValue(python),
+	};
+}
 
 describe("AgentSession user shortcut hooks", () => {
-	let tempDir: TempDir;
-	let session: AgentSession;
-	let modelRegistry: ModelRegistry;
+	const harness = useSessionHarness();
+	afterEach(() => pythonExecutor.disposeAllKernelSessions());
 
-	beforeEach(() => {
-		tempDir = TempDir.createSync("@pi-user-shortcut-hooks-");
-		modelRegistry = sharedModelRegistry;
-	});
-
-	afterEach(async () => {
-		vi.restoreAllMocks();
-		if (session) {
-			await session.dispose();
-		}
-		await pythonExecutor.disposeAllKernelSessions();
-		tempDir.removeSync();
-	});
-
-	function createSession(extensionRunner?: ExtensionRunner): AgentSession {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected claude-sonnet-4-5 model to exist");
-
-		const agent = new Agent({
-			initialState: {
-				model,
-				systemPrompt: ["Test"],
-				tools: [],
-				messages: [],
-			},
-		});
-
-		session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(tempDir.path()),
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry,
-			extensionRunner,
-		});
-		return session;
+	function createSession(runner?: unknown) {
+		return harness.create({ config: { extensionRunner: runner as ExtensionRunner } }).session;
 	}
 
-	it("invokes user_bash hook and honors replacement result", async () => {
-		const replacement = {
-			output: "hooked bash output",
-			exitCode: 0,
-			cancelled: false,
-			truncated: false,
-			totalLines: 1,
-			totalBytes: 18,
-			outputLines: 1,
-			outputBytes: 18,
-		};
-		const emitUserBash = vi.fn().mockResolvedValue({ result: replacement });
-		const extensionRunner = {
-			hasHandlers: vi.fn((eventType: string) => eventType === "user_bash"),
-			emitUserBash,
-		} as unknown as ExtensionRunner;
-		const executeBashSpy = vi.spyOn(bashExecutor, "executeBash");
+	it("lets user_bash/user_python hooks replace execution, recording their result", async () => {
+		const runner = hookRunner(
+			{ result: { ...baseResult, output: "hooked bash" } },
+			{ result: { ...pythonResult, output: "hooked python" } },
+		);
+		const executeBash = vi.spyOn(bashExecutor, "executeBash");
+		const executePython = vi.spyOn(pythonExecutor, "executePython");
+		const session = createSession(runner);
 
-		createSession(extensionRunner);
-		const result = await session.executeBash("echo hello", undefined, { excludeFromContext: true });
+		expect(await session.executeBash("echo hello", undefined, { excludeFromContext: true })).toEqual({
+			...baseResult,
+			output: "hooked bash",
+		});
+		expect(session.messages.at(-1)).toMatchObject({
+			role: "bashExecution",
+			output: "hooked bash",
+			excludeFromContext: true,
+		});
+		expect(await session.executePython("print('hi')", undefined, { excludeFromContext: true })).toEqual({
+			...pythonResult,
+			output: "hooked python",
+		});
+		expect(session.messages.at(-1)).toMatchObject({
+			role: "pythonExecution",
+			output: "hooked python",
+			excludeFromContext: true,
+		});
 
-		expect(emitUserBash).toHaveBeenCalledWith({
+		const cwd = expect.any(String);
+		expect(runner.emitUserBash).toHaveBeenCalledWith({
 			type: "user_bash",
 			command: "echo hello",
 			excludeFromContext: true,
-			cwd: expect.any(String),
+			cwd,
 		});
-		expect(executeBashSpy).not.toHaveBeenCalled();
-		expect(result).toEqual(replacement);
-		const bashMessage = session.messages.at(-1);
-		expect(bashMessage?.role).toBe("bashExecution");
-		expect(bashMessage).toMatchObject({
-			output: "hooked bash output",
-			excludeFromContext: true,
-		});
-	});
-
-	it("invokes user_python hook and honors replacement result", async () => {
-		const replacement = {
-			output: "hooked python output",
-			exitCode: 0,
-			cancelled: false,
-			truncated: false,
-			totalLines: 1,
-			totalBytes: 20,
-			outputLines: 1,
-			outputBytes: 20,
-			displayOutputs: [],
-			stdinRequested: false,
-		};
-		const emitUserPython = vi.fn().mockResolvedValue({ result: replacement });
-		const extensionRunner = {
-			hasHandlers: vi.fn((eventType: string) => eventType === "user_python"),
-			emitUserPython,
-		} as unknown as ExtensionRunner;
-		const executePythonSpy = vi.spyOn(pythonExecutor, "executePython");
-
-		createSession(extensionRunner);
-		const result = await session.executePython("print('hi')", undefined, { excludeFromContext: true });
-
-		expect(emitUserPython).toHaveBeenCalledWith({
+		expect(runner.emitUserPython).toHaveBeenCalledWith({
 			type: "user_python",
 			code: "print('hi')",
 			excludeFromContext: true,
-			cwd: expect.any(String),
+			cwd,
 		});
-		expect(executePythonSpy).not.toHaveBeenCalled();
-		expect(result).toEqual(replacement);
-		const pythonMessage = session.messages.at(-1);
-		expect(pythonMessage?.role).toBe("pythonExecution");
-		expect(pythonMessage).toMatchObject({
-			output: "hooked python output",
-			excludeFromContext: true,
-		});
+		expect(executeBash).not.toHaveBeenCalled();
+		expect(executePython).not.toHaveBeenCalled();
 	});
 
-	it("falls back to normal execution when hook does not return a replacement", async () => {
-		const extensionRunner = {
-			hasHandlers: vi.fn((eventType: string) => eventType === "user_bash" || eventType === "user_python"),
-			emitUserBash: vi.fn().mockResolvedValue({}),
-			emitUserPython: vi.fn().mockResolvedValue(undefined),
-		} as unknown as ExtensionRunner;
-		vi.spyOn(bashExecutor, "executeBash").mockResolvedValue({
-			output: "bash fallback",
-			exitCode: 0,
-			cancelled: false,
-			truncated: false,
-			totalLines: 1,
-			totalBytes: 13,
-			outputLines: 1,
-			outputBytes: 13,
-		});
-		vi.spyOn(pythonExecutor, "executePython").mockResolvedValue({
-			output: "python fallback",
-			exitCode: 0,
-			cancelled: false,
-			truncated: false,
-			totalLines: 1,
-			totalBytes: 15,
-			outputLines: 1,
-			outputBytes: 15,
-			displayOutputs: [],
-			stdinRequested: false,
+	it("falls back to normal execution when a hook returns no replacement", async () => {
+		const executeBash = vi
+			.spyOn(bashExecutor, "executeBash")
+			.mockResolvedValue({ ...baseResult, output: "bash fallback" });
+		const executePython = vi
+			.spyOn(pythonExecutor, "executePython")
+			.mockResolvedValue({ ...pythonResult, output: "python fallback" });
+		const session = createSession(hookRunner({}, undefined));
+
+		expect((await session.executeBash("pwd", undefined, { excludeFromContext: true })).output).toBe("bash fallback");
+		expect((await session.executePython("1+1", undefined, { excludeFromContext: false })).output).toBe(
+			"python fallback",
+		);
+		expect(executeBash).toHaveBeenCalledTimes(1);
+		expect(executePython).toHaveBeenCalledTimes(1);
+		expect(session.messages.slice(-2)).toMatchObject([
+			{ role: "bashExecution", excludeFromContext: true },
+			{ role: "pythonExecution", excludeFromContext: false },
+		]);
+	});
+
+	it("records a user run even when its onRecorded callback throws", async () => {
+		const session = createSession(
+			hookRunner({ result: { ...baseResult, output: "sh" } }, { result: { ...pythonResult, output: "py" } }),
+		);
+		const onRecorded = vi.fn((_message: unknown) => {
+			throw new Error("presenter redraw failed");
 		});
 
-		createSession(extensionRunner);
-		const bashResult = await session.executeBash("pwd", undefined, { excludeFromContext: true });
-		const pythonResult = await session.executePython("1+1", undefined, { excludeFromContext: false });
+		await session.executeBash("true", undefined, { onRecorded });
+		await session.executePython("1", undefined, { onRecorded });
 
-		expect(bashResult.output).toBe("bash fallback");
-		expect(pythonResult.output).toBe("python fallback");
-		expect(bashExecutor.executeBash).toHaveBeenCalledTimes(1);
-		expect(pythonExecutor.executePython).toHaveBeenCalledTimes(1);
-		expect(
-			session.messages.some(message => message.role === "bashExecution" && message.excludeFromContext === true),
-		).toBe(true);
-		expect(
-			session.messages.some(message => message.role === "pythonExecution" && message.excludeFromContext === false),
-		).toBe(true);
+		const recorded = session.messages.filter(
+			message => message.role === "bashExecution" || message.role === "pythonExecution",
+		);
+		expect(recorded.map(message => message.output)).toEqual(["sh", "py"]);
+		expect(onRecorded.mock.calls.map(([message]) => message)).toEqual(recorded);
+
+		// Mid-turn, the run is queued for the next safe boundary instead.
+		Object.defineProperty(session, "isStreaming", { configurable: true, get: () => true });
+		await session.executeBash("true", undefined, { onRecorded });
+		await session.executePython("1", undefined, { onRecorded });
+		expect(onRecorded).toHaveBeenCalledTimes(4);
+		expect(session.hasPendingBashMessages).toBe(true);
+		expect(session.hasPendingPythonMessages).toBe(true);
 	});
 
 	it("shares Python state between eval and user shortcut execution", async () => {
-		createSession();
-		const evalSessionId = session.getEvalSessionId();
-		if (!evalSessionId) throw new Error("Expected eval session ID");
-
+		const session = createSession();
 		await pythonExecutor.executePython("shared_value = 123", {
-			cwd: tempDir.path(),
-			sessionId: `python:${evalSessionId}`,
+			cwd: harness.cwd,
+			sessionId: `python:${session.getEvalSessionId()}`,
 			kernelMode: "session",
 		});
 

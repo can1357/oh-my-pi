@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
-import { parseCodeStatus, summarizeCode } from "../native";
+import { parseCodeStatus, summarizeCode, wasmGrammarFor } from "../native";
+import { spawnText } from "./helpers/tnatives1";
 
 describe("parseCodeStatus", () => {
 	it.each([
@@ -26,6 +27,11 @@ describe("parseCodeStatus", () => {
 		expect(status.language ?? null).toBe(summary.language ?? null);
 	});
 
+	it("infers .bzl files as Starlark rather than Python", () => {
+		expect(wasmGrammarFor({ path: "defs.bzl" })?.language).toBe("starlark");
+		expect(wasmGrammarFor({ path: "defs.bzl" })).toEqual(wasmGrammarFor({ lang: "bzl" }));
+	});
+
 	it("reports syntax recovery across repeated edits to the same path", () => {
 		const file = `parse-status-${crypto.randomUUID()}.ts`;
 		for (const [code, parsed] of [
@@ -39,18 +45,8 @@ describe("parseCodeStatus", () => {
 	});
 
 	it("distinguishes a missing wasm grammar from a corrupt grammar", async () => {
-		const child = Bun.spawn(
-			[process.execPath, path.join(import.meta.dir, "fixtures/parse-status-grammar-probe.ts")],
-			{
-				stdout: "pipe",
-				stderr: "pipe",
-			},
-		);
-		const [stdout, stderr, exitCode] = await Promise.all([
-			new Response(child.stdout).text(),
-			new Response(child.stderr).text(),
-			child.exited,
-		]);
+		const probe = path.join(import.meta.dir, "fixtures/parse-status-grammar-probe.ts");
+		const { stdout, stderr, exitCode } = await spawnText([process.execPath, probe]);
 		expect({ exitCode, stderr }).toEqual({ exitCode: 0, stderr: "" });
 		const result = JSON.parse(stdout);
 		expect(result.missing).toEqual({ parsed: false, language: null });

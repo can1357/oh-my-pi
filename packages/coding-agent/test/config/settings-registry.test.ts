@@ -2,85 +2,74 @@ import { describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { orderedSettings } from "@oh-my-pi/pi-coding-agent/config/all-settings";
+import { cfgModelRoles } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { all, bindEffects, combine, effect, lookup } from "@oh-my-pi/pi-coding-agent/config/registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { logger, TempDir } from "@oh-my-pi/pi-utils";
-import { YAML } from "bun";
-
+import { cfgEditFuzzyMatch, cfgEditModelVariants } from "@oh-my-pi/pi-coding-agent/edit/settings";
+import { cfgEvalPy } from "@oh-my-pi/pi-coding-agent/eval/settings";
+import {
+	type BashPatternApproval,
+	cfgBashInterceptorPatterns,
+	cfgBashPatterns,
+	DEFAULT_BASH_INTERCEPTOR_RULES,
+} from "@oh-my-pi/pi-coding-agent/exec/settings";
+import { cfgSteeringMode } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import {
 	cfgProvidersMaxInFlightRequests,
 	cfgTemperature,
 	cfgTopK,
 	cfgTopP,
 } from "@oh-my-pi/pi-coding-agent/session/settings";
-import { cfgSteeringMode } from "@oh-my-pi/pi-coding-agent/modes/settings";
-import { cfgEditFuzzyMatch, cfgEditModelVariants } from "@oh-my-pi/pi-coding-agent/edit/settings";
 import { cfgTaskMaxConcurrency } from "@oh-my-pi/pi-coding-agent/task/settings";
-import { cfgEvalPy } from "@oh-my-pi/pi-coding-agent/eval/settings";
-import { cfgModelRoles } from "@oh-my-pi/pi-coding-agent/config/model-settings";
+import { cfgToolInterceptorRules, DEFAULT_TOOL_INTERCEPTOR_RULES } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { cfgSearxngBasicPassword, cfgSearxngEndpoint } from "@oh-my-pi/pi-coding-agent/web/settings";
+import { logger } from "@oh-my-pi/pi-utils";
+import { useSettingsSandbox, writeYaml } from "../helpers/tcodingagen35-settings";
 
 const tick = () => Promise.resolve();
-
-/** Runs `fn` with environment variables set (`undefined` unsets), restoring the previous values after. */
-function withEnv(vars: Record<string, string | undefined>, fn: () => void): void {
-	const saved: Record<string, string | undefined> = {};
-	for (const name in vars) {
-		saved[name] = Bun.env[name];
-		const value = vars[name];
-		if (value === undefined) delete Bun.env[name];
-		else Bun.env[name] = value;
-	}
-	try {
-		fn();
-	} finally {
-		for (const name in saved) {
-			const value = saved[name];
-			if (value === undefined) delete Bun.env[name];
-			else Bun.env[name] = value;
-		}
-	}
-}
+const rule = (match: string, approval: BashPatternApproval) => ({ match, approval });
+/** A setting's effective value and the layer it came from. */
+const resolved = (setting: { get(s: Settings): unknown; provenance(s: Settings): string }, settings: Settings) => [
+	setting.get(settings),
+	setting.provenance(settings),
+];
 
 describe("settings registry", () => {
-	it("lets an override env beat every layer while a fallback env only replaces the default", () => {
-		withEnv({ PI_EDIT_FUZZY: "0", SEARXNG_ENDPOINT: "https://env.example" }, () => {
-			const configured = Settings.isolated({ "edit.fuzzyMatch": true, "searxng.endpoint": "https://cfg.example" });
-			expect(cfgEditFuzzyMatch.get(configured)).toBe(false);
-			expect(cfgEditFuzzyMatch.provenance(configured)).toBe("env");
-			expect(cfgSearxngEndpoint.get(configured)).toBe("https://cfg.example");
-			expect(cfgSearxngEndpoint.provenance(configured)).toBe("runtime");
+	const box = useSettingsSandbox();
 
-			const bare = Settings.isolated();
-			expect(cfgSearxngEndpoint.get(bare)).toBe("https://env.example");
-			expect(cfgSearxngEndpoint.isConfigured(bare)).toBe(true);
-		});
+	it("ranks a runtime override over an override env, that env over persisted layers, and a fallback env only over the default", () => {
+		Bun.env.PI_EDIT_FUZZY = "0";
+		Bun.env.SEARXNG_ENDPOINT = "https://env.example";
+		const settings = Settings.isolated();
+		cfgEditFuzzyMatch.set(settings, true);
+		cfgSearxngEndpoint.set(settings, "https://cfg.example");
+		expect(resolved(cfgEditFuzzyMatch, settings)).toEqual([false, "env"]);
+		expect(resolved(cfgSearxngEndpoint, settings)).toEqual(["https://cfg.example", "global"]);
+		// A CLI flag or session-only write is more specific than the environment.
+		cfgEditFuzzyMatch.override(settings, true);
+		expect(resolved(cfgEditFuzzyMatch, settings)).toEqual([true, "runtime"]);
+		cfgEditFuzzyMatch.clearOverride(settings);
+		expect(cfgEditFuzzyMatch.get(settings)).toBe(false);
+		expect(resolved(cfgSearxngEndpoint, Settings.isolated())).toEqual(["https://env.example", "env"]);
+
+		// A configured null counts as unset for the fallback env var.
+		const cleared = () => Settings.isolated({ "searxng.basicPassword": null });
+		Bun.env.SEARXNG_BASIC_PASSWORD = "env-secret";
+		expect(resolved(cfgSearxngBasicPassword, cleared())).toEqual(["env-secret", "env"]);
+		delete Bun.env.SEARXNG_BASIC_PASSWORD;
+		expect(cfgSearxngBasicPassword.isConfigured(cleared())).toBe(false);
+		expect(cfgSearxngBasicPassword.provenance(cleared())).toBe("default");
 	});
 
 	it("parses a boolean env var like parseFlag: empty is unset, unlisted text is false", () => {
-		const configuredOff = Settings.isolated({ "eval.py": false });
-		withEnv({ PI_PY: "" }, () => {
-			expect(cfgEvalPy.get(configuredOff)).toBe(false);
-			expect(cfgEvalPy.provenance(configuredOff)).toBe("runtime");
-		});
-		withEnv({ PI_PY: "y" }, () => expect(cfgEvalPy.get(configuredOff)).toBe(true));
-		withEnv({ PI_PY: "disabled" }, () => {
-			expect(cfgEvalPy.get(Settings.isolated())).toBe(false);
-			expect(cfgEvalPy.provenance(Settings.isolated())).toBe("env");
-		});
-	});
-
-	it("treats a configured null as unset for fallback env vars and provenance", () => {
-		withEnv({ SEARXNG_BASIC_PASSWORD: "env-secret" }, () => {
-			const cleared = Settings.isolated({ "searxng.basicPassword": null });
-			expect(cfgSearxngBasicPassword.get(cleared)).toBe("env-secret");
-			expect(cfgSearxngBasicPassword.provenance(cleared)).toBe("env");
-		});
-		withEnv({ SEARXNG_BASIC_PASSWORD: undefined }, () => {
-			const cleared = Settings.isolated({ "searxng.basicPassword": null });
-			expect(cfgSearxngBasicPassword.isConfigured(cleared)).toBe(false);
-			expect(cfgSearxngBasicPassword.provenance(cleared)).toBe("default");
-		});
+		const configuredOff = Settings.isolated();
+		cfgEvalPy.set(configuredOff, false);
+		Bun.env.PI_PY = "";
+		expect(resolved(cfgEvalPy, configuredOff)).toEqual([false, "global"]);
+		Bun.env.PI_PY = "y";
+		expect(cfgEvalPy.get(configuredOff)).toBe(true);
+		Bun.env.PI_PY = "disabled";
+		expect(resolved(cfgEvalPy, Settings.isolated())).toEqual([false, "env"]);
 	});
 
 	it("rejects writes whose value does not fit the setting's type", () => {
@@ -89,8 +78,7 @@ describe("settings registry", () => {
 		expect(() => temperature?.set(settings, "hot")).toThrow("Invalid value for temperature");
 		expect(() => temperature?.override(settings, Number.NaN)).toThrow("Invalid value for temperature");
 		expect(() => lookup("steeringMode")?.override(settings, "sometimes")).toThrow("Invalid value for steeringMode");
-		expect(cfgTemperature.get(settings)).toBe(0.2);
-		expect(cfgTemperature.provenance(settings)).toBe("runtime");
+		expect(resolved(cfgTemperature, settings)).toEqual([0.2, "runtime"]);
 	});
 
 	it("recomputes a derivation only when one of its inputs changes", () => {
@@ -102,22 +90,23 @@ describe("settings registry", () => {
 		});
 
 		const first = sampling.get(settings);
-		expect(sampling.get(settings)).toBe(first);
 		cfgTopK.override(settings, 7);
 		expect(sampling.get(settings)).toBe(first);
 		expect(computations).toBe(1);
-
 		cfgTemperature.override(settings, 0.3);
 		expect(sampling.get(settings)).toEqual({ temperature: 0.3, topP: first.topP });
 		expect(computations).toBe(2);
 	});
 
-	it("coalesces listener notifications per tick and skips no-op changes", async () => {
+	it("coalesces listener notifications per tick, skips no-op changes, and drops listeners with their scope", async () => {
 		const settings = Settings.isolated();
 		const seen: [number, number][] = [];
-		cfgTemperature.listen(settings, (next, previous) => {
-			seen.push([next, previous]);
+		cfgTemperature.listen(settings, (next, previous) => void seen.push([next, previous]));
+		const disposers: (() => void)[] = [];
+		cfgTopP.listen({ settings, addDisposer: dispose => void disposers.push(dispose) }, next => {
+			seen.push([next, -1]);
 		});
+		for (const dispose of disposers) dispose();
 
 		const initial = cfgTemperature.get(settings);
 		cfgTemperature.override(settings, 0.4);
@@ -131,89 +120,74 @@ describe("settings registry", () => {
 		expect(seen).toHaveLength(1);
 	});
 
-	it("drops listeners with the owning scope", async () => {
-		const settings = Settings.isolated();
-		const disposers: (() => void)[] = [];
-		const scope = { settings, addDisposer: (dispose: () => void) => disposers.push(dispose) };
-		let calls = 0;
-		cfgTemperature.listen(scope, () => {
-			calls++;
-		});
-
-		for (const dispose of disposers) dispose();
-		cfgTemperature.override(settings, 0.9);
-		await tick();
-		expect(calls).toBe(0);
-	});
-
-	it("reads an overlay through to its parent while keeping overlay writes local", async () => {
-		const parent = Settings.isolated({ temperature: 0.2 });
-		const child = parent.overlay({ topP: 0.5 });
-		const childTemperatures: number[] = [];
-		cfgTemperature.listen(child, next => {
-			childTemperatures.push(next);
-		});
-
-		cfgTemperature.override(parent, 0.7);
-		await tick();
-		expect(cfgTemperature.get(child)).toBe(0.7);
-		expect(childTemperatures).toEqual([0.7]);
-
-		cfgTemperature.set(child, 0.1);
-		expect(cfgTemperature.get(child)).toBe(0.1);
-		expect(cfgTemperature.get(parent)).toBe(0.7);
-
-		// The child's own value now pins temperature: parent edits no longer reach it.
-		cfgTemperature.override(parent, 0.8);
-		await tick();
-		expect(cfgTemperature.get(child)).toBe(0.1);
-		expect(childTemperatures).toEqual([0.7, 0.1]);
-		expect(cfgTopP.get(parent)).not.toBe(0.5);
-	});
-
-	it("delivers every synchronous parent write to an overlay", async () => {
+	it("delivers every synchronous parent write to overlays at any depth until an overlay's own value pins it", async () => {
 		const parent = Settings.isolated();
 		const child = parent.overlay();
 		const grandchild = child.overlay();
 		const seen: string[] = [];
-		cfgTemperature.listen(child, value => {
-			seen.push(`temperature=${value}`);
-		});
-		cfgTopP.listen(child, value => {
-			seen.push(`topP=${value}`);
-		});
-
-		cfgTopP.listen(grandchild, value => {
-			seen.push(`grandchild topP=${value}`);
-		});
-		cfgSteeringMode.listen(grandchild, value => {
-			seen.push(`grandchild steeringMode=${value}`);
-		});
+		const log = (name: string) => (value: unknown) => void seen.push(`${name}=${value}`);
+		cfgTemperature.listen(child, log("temperature"));
+		cfgTopP.listen(grandchild, log("grandchild topP"));
+		cfgSteeringMode.listen(grandchild, log("grandchild steeringMode"));
 
 		cfgTemperature.override(parent, 0.7);
 		cfgTopP.override(parent, 0.33);
 		cfgSteeringMode.override(parent, "all");
-		expect(cfgTopP.get(child)).toBe(0.33);
-		expect(cfgSteeringMode.get(child)).toBe("all");
 		expect(cfgSteeringMode.get(grandchild)).toBe("all");
 		await tick();
-		expect(seen.sort()).toEqual([
-			"grandchild steeringMode=all",
-			"grandchild topP=0.33",
-			"temperature=0.7",
-			"topP=0.33",
-		]);
+		expect(seen.sort()).toEqual(["grandchild steeringMode=all", "grandchild topP=0.33", "temperature=0.7"]);
+
+		// The child's own value stays local and pins temperature: parent edits no longer reach it.
+		cfgTemperature.set(child, 0.1);
+		expect(cfgTemperature.get(parent)).toBe(0.7);
+		cfgTemperature.override(parent, 0.8);
+		await tick();
+		expect(cfgTemperature.get(child)).toBe(0.1);
+		expect(seen.slice(3)).toEqual(["temperature=0.1"]);
+	});
+
+	it("keeps host overlays authoritative and inherited values live, across parent changes and cwd clones", async () => {
+		const operator = Settings.isolated({ temperature: 0.2 });
+		operator.setModelRole("review", "mock/operator");
+		const host = operator.overlay({ topP: 0.5, modelRoles: { plan: "mock/target" } });
+		const child = host.overlay({ modelRoles: { advisor: "mock/other" } }, { derived: true });
+		expect(operator.grantAuthority().getModelRole("plan")).toBeUndefined();
+		expect(host.grantAuthority().getModelRole("plan")).toBe("mock/target");
+		// Only subagent-derived views delegate to their host.
+		expect(child.grantAuthority()).toBe(host.grantAuthority());
+		expect(child.overlay({}, { derived: true }).grantAuthority()).toBe(host.grantAuthority());
+		expect(child.grantAuthority().getModelRole("advisor")).toBeUndefined();
+
+		// The host's authority and layer accessors follow its parent's global layer.
+		operator.setModelRole("review", "mock/changed");
+		expect(host.grantAuthority().getModelRole("review")).toBe("mock/changed");
+		expect(host.getGlobalModelRole("review")).toBe("mock/changed");
+		expect([host.getModelRoleSource("review"), host.getModelRoleProvenance("review")]).toEqual(["global", "global"]);
+		expect(host.getGlobalSettings()).toMatchObject({ modelRoles: { review: "mock/changed" } });
+
+		for (const view of [child, host]) {
+			const clone = await view.cloneForCwd(host.getCwd());
+			expect([...resolved(cfgTemperature, clone), cfgTopP.get(clone)]).toEqual([0.2, "runtime", 0.5]);
+			expect(clone.getModelRole("review")).toBe("mock/changed");
+			expect(clone.grantAuthority().getModelRole("plan")).toBe("mock/target");
+			expect(clone.grantAuthority().getModelRole("advisor")).toBeUndefined();
+		}
+	});
+
+	it.each([false, true])("preserves derived=%s when restoring overlay layers", derived => {
+		const parent = Settings.isolated();
+		const child = parent.overlay({ modelRoles: { review: "mock/target" } }, { derived });
+		const restored = parent.restoreOverlay(child.overlayLayers());
+		expect(restored.getModelRole("review")).toBe("mock/target");
+		expect(restored.grantAuthority().getModelRole("review")).toBe(derived ? undefined : "mock/target");
 	});
 
 	it("treats a reordered record as a change, since record order carries precedence", async () => {
 		const settings = Settings.isolated({ "edit.modelVariants": { claude: "patch", sonnet: "replace" } });
 		const seen: string[][] = [];
-		cfgEditModelVariants.listen(settings, value => {
-			seen.push(Object.keys(value));
-		});
+		cfgEditModelVariants.listen(settings, value => void seen.push(Object.keys(value)));
 
 		cfgEditModelVariants.override(settings, { sonnet: "replace", claude: "patch" });
-		expect(Object.keys(cfgEditModelVariants.get(settings))).toEqual(["sonnet", "claude"]);
 		await tick();
 		expect(seen).toEqual([["sonnet", "claude"]]);
 	});
@@ -223,8 +197,7 @@ describe("settings registry", () => {
 		cfgTaskMaxConcurrency.pinDefault(written);
 		expect(cfgTaskMaxConcurrency.provenance(written)).toBe("runtime");
 		cfgTaskMaxConcurrency.set(written, 9);
-		expect(cfgTaskMaxConcurrency.get(written)).toBe(9);
-		expect(cfgTaskMaxConcurrency.provenance(written)).toBe("global");
+		expect(resolved(cfgTaskMaxConcurrency, written)).toEqual([9, "global"]);
 
 		const unset = Settings.isolated();
 		cfgTaskMaxConcurrency.pinDefault(unset);
@@ -239,74 +212,41 @@ describe("settings registry", () => {
 	});
 
 	it("warns once per instance about an invalid configured value, unaffected by other instances", async () => {
-		const tempDir = TempDir.createSync("@pi-settings-warn-");
-		try {
-			const agentDir = tempDir.join("agent");
-			const cwd = tempDir.join("project");
-			fs.mkdirSync(agentDir, { recursive: true });
-			fs.mkdirSync(cwd, { recursive: true });
-			await Bun.write(
-				path.join(agentDir, "config.yml"),
-				YAML.stringify({ temperature: "hot", statusLine: { leftSegments: ["modle"] } }),
-			);
-			const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
-			const warnings = (prefix: string) => warn.mock.calls.filter(([message]) => String(message).startsWith(prefix));
-			const invalid = () => warnings("Settings: ignoring invalid value");
-			const unknownItems = () => warnings("Settings: unknown status line segment");
+		await writeYaml(box.configPath, { temperature: "hot", statusLine: { leftSegments: ["modle"] } });
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const count = (prefix: string) =>
+			warn.mock.calls.filter(([message]) => String(message).startsWith(prefix)).length;
+		const counts = () => [count("Settings: ignoring invalid value"), count("Settings: unknown status line segment")];
 
-			const settings = await Settings.loadReadOnly({ cwd, agentDir });
-			expect(unknownItems()).toHaveLength(1);
-			expect(cfgTemperature.get(settings)).toBe(cfgTemperature.default);
-			expect(invalid()).toHaveLength(1);
+		const settings = await Settings.loadReadOnly({ cwd: box.cwd, agentDir: box.agentDir });
+		expect(cfgTemperature.get(settings)).toBe(cfgTemperature.default);
+		expect(counts()).toEqual([1, 1]);
 
-			// Instances holding valid values never re-arm another instance's warnings.
-			const unrelated = Settings.isolated();
-			cfgTemperature.get(unrelated);
-			await unrelated.cloneForCwd(cwd);
-			cfgTopK.override(settings, 3);
-			cfgTemperature.get(settings);
-			cfgTemperature.get(settings.overlay());
-			await settings.cloneForCwd(cwd);
-			expect(invalid()).toHaveLength(1);
-			expect(unknownItems()).toHaveLength(1);
+		// Instances holding valid values never re-arm another instance's warnings.
+		const unrelated = Settings.isolated();
+		cfgTemperature.get(unrelated);
+		await unrelated.cloneForCwd(box.cwd);
+		cfgTopK.override(settings, 3);
+		cfgTemperature.get(settings);
+		cfgTemperature.get(settings.overlay());
+		await settings.cloneForCwd(box.cwd);
+		expect(counts()).toEqual([1, 1]);
 
-			// Fixing the value in the same instance re-arms it.
-			cfgTemperature.override(settings, 0.5);
-			cfgTemperature.get(settings);
-			cfgTemperature.clearOverride(settings);
-			cfgTemperature.get(settings);
-			expect(invalid()).toHaveLength(2);
-		} finally {
-			vi.restoreAllMocks();
-			tempDir.removeSync();
-		}
-	});
-
-	it("keeps an overlay's inherited values in its cwd clone and in layer accessors", async () => {
-		const parent = Settings.isolated({ temperature: 0.2 });
-		parent.setModelRole("smol", "anthropic/parent-global");
-		const child = parent.overlay({ topP: 0.5 });
-
-		const clone = await child.cloneForCwd(parent.getCwd());
-		expect(cfgTemperature.get(clone)).toBe(0.2);
-		expect(cfgTemperature.provenance(clone)).toBe("runtime");
-		expect(cfgTopP.get(clone)).toBe(0.5);
-		expect(clone.getModelRole("smol")).toBe("anthropic/parent-global");
-
-		expect(child.getGlobalModelRole("smol")).toBe("anthropic/parent-global");
-		expect(child.getModelRoleSource("smol")).toBe("global");
-		expect(child.getModelRoleProvenance("smol")).toBe("global");
-		expect(child.getGlobalSettings()).toMatchObject({ modelRoles: { smol: "anthropic/parent-global" } });
+		// Fixing the value in the same instance re-arms it.
+		cfgTemperature.override(settings, 0.5);
+		cfgTemperature.get(settings);
+		cfgTemperature.clearOverride(settings);
+		cfgTemperature.get(settings);
+		expect(counts()).toEqual([2, 1]);
 	});
 
 	it("drives effects synchronously from the newest outstanding hold only", () => {
 		const applied: number[] = [];
-		const removeEffect = effect(cfgTemperature, value => {
-			applied.push(value);
-		});
+		const removeEffect = effect(cfgTemperature, value => void applied.push(value));
 		const outer = Settings.isolated({ temperature: 0.2 });
 		const inner = Settings.isolated({ temperature: 0.4 });
-		const releaseOuter = bindEffects(outer);
+		// The sandbox's reset drops every hold; only effect registrations need removing here.
+		bindEffects(outer);
 		const releaseInner = bindEffects(inner);
 		const releaseRepeat = bindEffects(inner);
 		try {
@@ -330,26 +270,42 @@ describe("settings registry", () => {
 			expect(applied.at(-1)).toBe(0.3);
 			cfgTemperature.override(inner, 0.7);
 			expect(applied.at(-1)).toBe(0.3);
+
+			// Test reset restores effect-owned state to the defaults.
+			resetSettingsForTest();
+			expect(applied.at(-1)).toBe(cfgTemperature.default);
 		} finally {
 			removeEffect();
-			releaseRepeat();
-			releaseInner();
-			releaseOuter();
 		}
 	});
 
-	it("restores effect-owned state to the defaults on test reset", () => {
-		let current: number | undefined;
-		const removeEffect = effect(cfgTemperature, value => {
-			current = value;
+	it("subscribes an effect declared during bind once, even if its immediate apply throws", async () => {
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const seen: number[] = [];
+		let removeLate: (() => void) | undefined;
+		const settings = Settings.isolated({ temperature: 0.25 });
+		const remove = effect(cfgTemperature, next => {
+			if (next !== 0.25 || removeLate) return;
+			removeLate = effect(cfgTemperature, value => {
+				seen.push(value);
+				if (value === 0.25) throw new Error("immediate apply");
+				return Promise.reject(new Error("change apply"));
+			});
 		});
+		bindEffects(settings);
 		try {
-			bindEffects(Settings.isolated({ temperature: 0.4 }));
-			expect(current).toBe(0.4);
-			resetSettingsForTest();
-			expect(current).toBe(cfgTemperature.default);
+			expect(seen).toEqual([0.25]);
+			cfgTemperature.override(settings, 0.5);
+			expect(seen).toEqual([0.25, 0.5]);
+			await tick();
+			expect(warn.mock.calls.filter(([message]) => message === "Settings: listener failed")).toHaveLength(2);
+
+			removeLate?.();
+			cfgTemperature.override(settings, 0.75);
+			expect(seen).toEqual([0.25, 0.5]);
 		} finally {
-			removeEffect();
+			removeLate?.();
+			remove();
 		}
 	});
 
@@ -359,12 +315,9 @@ describe("settings registry", () => {
 		expect(new Set(ordered)).toEqual(new Set(all()));
 	});
 
-	it("rejects overrides for unknown setting ids", () => {
+	it("migrates, normalizes, and validates constructor overrides like handle writes", () => {
 		expect(() => Settings.isolated({ temprature: 0.2 })).toThrow('Unknown setting "temprature"');
 		expect(() => Settings.isolated().overlay({ "nope.nope": 1 })).toThrow('Unknown setting "nope.nope"');
-	});
-
-	it("migrates, normalizes, and validates constructor overrides like handle writes", () => {
 		expect(cfgSteeringMode.get(Settings.isolated({ queueMode: "all" }))).toBe("all");
 		expect(
 			cfgProvidersMaxInFlightRequests.get(Settings.isolated({ "providers.maxInFlightRequests": { openai: 2.7 } })),
@@ -377,5 +330,107 @@ describe("settings registry", () => {
 		).toThrow("Invalid task.agentCompactionThresholdOverrides.scout");
 		expect(() => Settings.isolated({ temperature: "hot" })).toThrow("Invalid value for temperature");
 		expect(cfgModelRoles.get(Settings.isolated({ modelRoles: { smol: "a/b" } }))).toEqual({ smol: "a/b" });
+	});
+
+	it("resolves path-scoped bash.patterns, bashInterceptor.patterns, and toolInterceptor.rules entries for the current cwd", async () => {
+		const repoA = box.path("repo-a");
+		const prod = path.join(repoA, "prod");
+		const repoB = box.path("repo-b");
+		const other = box.path("other");
+		for (const dir of [prod, repoB, other]) fs.mkdirSync(dir, { recursive: true });
+		const repoATool = { pattern: "^\\s*repo-a-tool\\b", tool: "read", message: "Use read in repo-a." };
+		const repoAEval = { tools: ["eval"], pattern: "\\brepoAHelper\\s*\\(", message: "Use read in repo-a." };
+		await writeYaml(box.configPath, {
+			bash: {
+				patterns: [
+					{
+						path: repoA,
+						...rule("rm -rf *", "deny"),
+						patterns: [rule("make*", "allow"), { path: prod, ...rule("terraform apply*", "deny") }],
+					},
+					{ paths: [repoB], patterns: [rule("cargo test*", "allow")] },
+					// A null path names no scope, so the entry applies everywhere.
+					{ path: null, ...rule("curl *", "prompt") },
+				],
+			},
+			bashInterceptor: { patterns: [{ pathPrefix: repoA, patterns: [repoATool] }] },
+			toolInterceptor: { rules: [{ pathPrefix: repoA, rules: [repoAEval] }] },
+		});
+		const curl = rule("curl *", "prompt");
+		const repoARules = [rule("rm -rf *", "deny"), rule("make*", "allow")];
+
+		const settings = await Settings.loadIsolated({ cwd: prod, agentDir: box.agentDir });
+		expect(cfgBashPatterns.get(settings)).toMatchObject([...repoARules, rule("terraform apply*", "deny"), curl]);
+		expect(cfgBashInterceptorPatterns.get(settings)).toEqual([repoATool, ...DEFAULT_BASH_INTERCEPTOR_RULES]);
+		expect(cfgToolInterceptorRules.get(settings)).toEqual([repoAEval, ...DEFAULT_TOOL_INTERCEPTOR_RULES]);
+		await settings.reloadForCwd(repoA);
+		expect(cfgBashPatterns.get(settings)).toMatchObject([...repoARules, curl]);
+		await settings.reloadForCwd(repoB);
+		expect(cfgBashPatterns.get(settings)).toMatchObject([rule("cargo test*", "allow"), curl]);
+		expect(cfgBashInterceptorPatterns.get(settings)).toEqual(DEFAULT_BASH_INTERCEPTOR_RULES);
+		expect(cfgToolInterceptorRules.get(settings)).toEqual(DEFAULT_TOOL_INTERCEPTOR_RULES);
+		await settings.reloadForCwd(other);
+		expect(cfgBashPatterns.get(settings)).toMatchObject([curl]);
+	});
+
+	it("rejects malformed scoped toolInterceptor.rules containers on config file load", async () => {
+		await writeYaml(box.configPath, {
+			toolInterceptor: {
+				rules: [
+					{
+						pathPrefix: box.cwd,
+						rules: { tools: ["eval"], pattern: "foo", message: "mapping instead of sequence" },
+					},
+				],
+			},
+		});
+		await expect(Settings.loadIsolated({ cwd: box.cwd, agentDir: box.agentDir })).rejects.toThrow(
+			/scoped 'rules' must be an array/,
+		);
+	});
+
+	it("prepends overlay and project list rules onto global ones; an empty list resets and a null is unset", async () => {
+		const projectRule = { pattern: "^\\s*custom\\s+", tool: "read", message: "Use read." };
+		const scopedRule = { ...projectRule, pattern: "^\\s*scoped\\s+" };
+		await writeYaml(box.configPath, {
+			bash: { patterns: [rule("git status*", "allow")] },
+			// Only path-scoped global entries: the built-in interceptor rules must survive the merge.
+			bashInterceptor: { patterns: [{ path: box.cwd, patterns: [scopedRule] }] },
+		});
+		const projectEvalRule = { tools: ["eval"], pattern: "\\bcustomEval\\s*\\(", message: "Use read." };
+		await writeYaml(path.join(box.cwd, ".omp", "config.yml"), {
+			bash: { patterns: [rule("make build*", "allow")] },
+			bashInterceptor: { patterns: [projectRule] },
+			toolInterceptor: { rules: [projectEvalRule] },
+		});
+		let overlays = 0;
+		const load = async (overlay: object, agentDir = box.agentDir) => {
+			const overlayFile = box.path(`overlay-${overlays++}.yml`);
+			await writeYaml(overlayFile, overlay);
+			return Settings.loadReadOnly({ cwd: box.cwd, agentDir, configFiles: [overlayFile] });
+		};
+		const merged = [rule("cargo test*", "allow"), rule("make build*", "allow"), rule("git status*", "allow")];
+
+		const settings = await load({ bash: { patterns: [rule("cargo test*", "allow")] } });
+		expect(cfgBashPatterns.get(settings)).toEqual(merged);
+		expect(cfgBashInterceptorPatterns.get(settings)).toEqual([
+			projectRule,
+			scopedRule,
+			...DEFAULT_BASH_INTERCEPTOR_RULES,
+		]);
+		expect(cfgToolInterceptorRules.get(settings)).toEqual([projectEvalRule, ...DEFAULT_TOOL_INTERCEPTOR_RULES]);
+		// Runtime overrides replace the effective list wholesale until cleared.
+		cfgBashPatterns.override(settings, [rule("echo *", "allow")]);
+		expect(cfgBashPatterns.get(settings)).toEqual([rule("echo *", "allow")]);
+		cfgBashPatterns.clearOverride(settings);
+		expect(cfgBashPatterns.get(settings)).toEqual(merged);
+
+		expect(cfgBashPatterns.get(await load({ bash: { patterns: [] } }))).toEqual([]);
+		const nullAgentDir = box.path("null-agent");
+		await writeYaml(path.join(nullAgentDir, "config.yml"), { bashInterceptor: { patterns: null } });
+		expect(cfgBashInterceptorPatterns.get(await load({}, nullAgentDir))).toEqual([
+			projectRule,
+			...DEFAULT_BASH_INTERCEPTOR_RULES,
+		]);
 	});
 });

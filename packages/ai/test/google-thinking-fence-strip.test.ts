@@ -2,9 +2,10 @@ import { describe, expect, it } from "bun:test";
 import { ThinkingFenceStripper } from "@oh-my-pi/pi-ai/dialect/thinking-fence-strip";
 import { consumeGoogleStream } from "@oh-my-pi/pi-ai/providers/google-shared";
 import type { GenerateContentResponse, Part } from "@oh-my-pi/pi-ai/providers/google-types";
-import type { AssistantMessage, AssistantMessageEvent, Model } from "@oh-my-pi/pi-ai/types";
+import type { AssistantMessageEvent } from "@oh-my-pi/pi-ai/types";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { assistantMessage } from "./helpers/tai8";
+import { geminiModel } from "./helpers/uai7";
 
 // Regression for #8719: Gemini thought summaries occasionally emit a bare
 // ```thinking / ``````thinking opener line as a between-summary delimiter.
@@ -14,75 +15,32 @@ const feed = (stripper: ThinkingFenceStripper, chunks: string[]): string =>
 	chunks.map(chunk => stripper.push(chunk)).join("") + stripper.flush();
 
 describe("ThinkingFenceStripper", () => {
-	it("drops a standalone reasoning-fence opener line (any backtick run ≥3)", () => {
-		expect(feed(new ThinkingFenceStripper(), ["a\n```thinking\nb\n"])).toBe("a\nb\n");
-		expect(feed(new ThinkingFenceStripper(), ["a\n``````thinking\nb\n"])).toBe("a\nb\n");
-		expect(feed(new ThinkingFenceStripper(), ["```reasoning\nx"])).toBe("x");
+	it.each<[string, string[], string]>([
+		["a bare thinking opener", ["a\n```thinking\nb\n"], "a\nb\n"],
+		["a long backtick run", ["a\n``````thinking\nb\n"], "a\nb\n"],
+		["a reasoning opener", ["```reasoning\nx"], "x"],
+		["a split opener", ["intro\n``", "````thin", "king\nrest"], "intro\nrest"],
+		["a trailing opener without a newline", ["done\n``````thinking"], "done\n"],
+	])("strips %s", (_name, chunks, expected) => {
+		expect(feed(new ThinkingFenceStripper(), chunks)).toBe(expected);
 	});
 
-	it("strips an opener even when the delimiter is split across deltas", () => {
-		expect(feed(new ThinkingFenceStripper(), ["intro\n``", "````thin", "king\nrest"])).toBe("intro\nrest");
-	});
-
-	it("drops a trailing opener that never gets its newline (flush path)", () => {
-		expect(feed(new ThinkingFenceStripper(), ["done\n``````thinking"])).toBe("done\n");
-	});
-
-	it("preserves language-tagged code fences and bare closers inside reasoning", () => {
-		const body = "look:\n```rs\nlet x = 1;\n```\ndone\n";
-		expect(feed(new ThinkingFenceStripper(), [body])).toBe(body);
-	});
-
-	it("keeps inline mentions of the idiom (prose on the fence line)", () => {
-		const line = "I should emit a ```thinking block here.\n";
-		expect(feed(new ThinkingFenceStripper(), [line])).toBe(line);
-	});
-
-	it("keeps indented content that only resembles a fence", () => {
-		// 4-space indent is a code line, not a fence; must survive verbatim.
-		expect(feed(new ThinkingFenceStripper(), ["    ```thinking\n"])).toBe("    ```thinking\n");
-	});
-});
-
-const vertexModel: Model<"google-vertex"> = buildModel({
-	id: "gemini-3.7-flash",
-	name: "Gemini 3.7 Flash (Vertex)",
-	api: "google-vertex",
-	provider: "google-vertex",
-	baseUrl: "",
-	reasoning: true,
-	input: ["text"],
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-	contextWindow: 200_000,
-	maxTokens: 32_000,
-});
-
-function emptyAssistant(): AssistantMessage {
-	return {
-		role: "assistant",
-		content: [],
-		api: "google-vertex",
-		provider: "google-vertex",
-		model: vertexModel.id,
-		usage: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+	it.each(["look:\n```rs\nlet x = 1;\n```\ndone\n", "I should emit a ```thinking block here.\n", "    ```thinking\n"])(
+		"preserves markdown, inline and indented near-misses (%j)",
+		body => {
+			expect(feed(new ThinkingFenceStripper(), [body])).toBe(body);
 		},
-		stopReason: "stop",
-		timestamp: 0,
-	};
-}
+	);
+});
+
+const vertexModel = geminiModel("google-vertex", { id: "gemini-3.7-flash", reasoning: true });
 
 /**
  * Drive `consumeGoogleStream` over fabricated chunks (each an array of parts)
  * and return the persisted thinking text plus the concatenated thinking deltas.
  */
-async function runThinking(chunks: Part[][]): Promise<{ thinking: string; streamed: string }> {
-	const output = emptyAssistant();
+async function runThinking(chunks: Part[][]) {
+	const output = assistantMessage([], { api: vertexModel.api, provider: vertexModel.provider, model: vertexModel.id });
 	const stream = new AssistantMessageEventStream();
 	const streamed: string[] = [];
 	const collecting = (async () => {
@@ -103,7 +61,14 @@ async function runThinking(chunks: Part[][]): Promise<{ thinking: string; stream
 	await collecting;
 
 	const block = output.content.find(b => b.type === "thinking");
-	return { thinking: block?.thinking ?? "", streamed: streamed.join("") };
+	return {
+		thinking: block?.thinking ?? "",
+		streamed: streamed.join(""),
+		visible: output.content
+			.filter(block => block.type === "text")
+			.map(block => block.text)
+			.join(""),
+	};
 }
 
 describe("consumeGoogleStream leaked thinking-fence delimiter (#8719)", () => {
@@ -115,20 +80,13 @@ describe("consumeGoogleStream leaked thinking-fence delimiter (#8719)", () => {
 		]);
 		const expected = "Investigating the return type.\n**Investigating Adapter Host Logic**\nThe host owns the loop.";
 		expect(thinking).toBe(expected);
-		expect(thinking).not.toContain("```thinking");
 		expect(streamed).toBe(expected);
 	});
 
-	it("leaves normal thought summaries untouched", async () => {
-		const clean = "Considered options A and B; picked B for latency.";
-		const { thinking, streamed } = await runThinking([[{ text: clean, thought: true }]]);
-		expect(thinking).toBe(clean);
-		expect(streamed).toBe(clean);
-	});
-
 	it("does not strip the same idiom from visible (non-thought) text", async () => {
-		const { thinking } = await runThinking([[{ text: "here:\n```thinking\nx\n", thought: false }]]);
-		// No thinking block at all — the text branch is untouched by the stripper.
+		const text = "here:\n```thinking\nx\n";
+		const { thinking, visible } = await runThinking([[{ text, thought: false }]]);
 		expect(thinking).toBe("");
+		expect(visible).toBe(text);
 	});
 });

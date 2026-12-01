@@ -1,14 +1,18 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 
-import { getProjectDir, logger, Snowflake } from "@oh-my-pi/pi-utils";
-import type { OutputArtifactError } from "@oh-my-pi/pi-tui/tools/streaming-output";
+import { getProjectDir, isRecord, logger, Snowflake } from "@oh-my-pi/pi-utils";
+import type { ArtifactAllocator } from "../../tools/streaming-output";
 import type { ToolSession } from "../../tools";
+import { formatTimeoutNotice } from "../../tools/details/bash";
 import {
+	abortReasonError,
 	buildManagedKernelEnv,
 	buildManagedKernelEnvPatch,
 	createCancelledKernelResult,
+	type DisposeByOwnerOptions,
 	EvalKernelNotRunningError,
+	type EvalCellResult,
 	executeWithKernelBase,
 	getExecutionDeadlineMs,
 	getRemainingTimeoutMs,
@@ -19,17 +23,15 @@ import {
 import type { JsStatusEvent } from "../js/shared/types";
 import { getEnabledEvalPreludes } from "../preludes";
 import { updateEvalState } from "../state";
-import type { EvalDisplayOutput, EvalToolDescriptor, EvalToolInvokeResult } from "../types";
+import { type EvalToolDescriptor, type EvalToolInvokeResult, parseEvalToolDescriptors } from "../types";
 import {
 	createKernelSessionRegistry,
 	formatSessionKernelTimeoutAnnotation,
-	formatSessionTimeoutAnnotation,
 	type KernelSession,
 	type KernelSessionRegistryContext,
 	normalizeKernelSessionCwd,
 	requireRemainingKernelTimeoutMs,
 } from "../kernel-session-registry";
-import type { PythonShadowPlan, PythonShadowSnapshot } from "./kernel";
 import {
 	checkPythonKernelAvailability,
 	type KernelExecuteOptions,
@@ -55,6 +57,7 @@ export interface PythonToolInvokeOptions {
 	interpreter?: string;
 	kernelOwnerId?: string;
 	toolSession: ToolSession;
+	parentToolCallId?: string;
 	signal?: AbortSignal;
 }
 
@@ -99,9 +102,8 @@ export interface PythonExecutorOptions {
 	 * preferred over `PI_SESSION_FILE`-derived paths.
 	 */
 	artifactsDir?: string;
-	/** Artifact path/id for full output storage */
-	artifactPath?: string;
-	artifactId?: string;
+	/** Claims the spill file for output that overflows the inline view. */
+	allocateArtifact?: ArtifactAllocator;
 	/**
 	 * On-disk roots the prelude helpers (`read`/`write`) substitute for
 	 * internal-URL schemes (e.g. `{ local: "/…/artifacts/local" }`). Exported to
@@ -115,6 +117,7 @@ export interface PythonExecutorOptions {
 	 * not injected and any `tool.foo(...)` raises in Python.
 	 */
 	toolSession?: ToolSession;
+	parentToolCallId?: string;
 	/** Callback for status events emitted by tool bridge invocations. */
 	emitStatus?: (event: JsStatusEvent) => void;
 	/**
@@ -124,6 +127,8 @@ export interface PythonExecutorOptions {
 	 * cell finishes.
 	 */
 	onStatus?: (event: JsStatusEvent) => void;
+	/** Shows the user `out://` replies of the cell's bridged tool calls; absent, those calls are refused. */
+	onReply?: (text: string) => void;
 	/** @internal Bridge session id, set by `executePython` before delegating. */
 	bridgeSessionId?: string;
 	/** @internal Bridge endpoint info, set by `executePython` before delegating. */
@@ -139,30 +144,7 @@ export interface PythonKernelExecutor {
 	) => Promise<void>;
 }
 
-export interface PythonResult {
-	/** Combined stdout + stderr output (sanitized, possibly truncated) */
-	output: string;
-	/** Execution exit code (0 ok, 1 error, undefined if cancelled) */
-	exitCode: number | undefined;
-	/** Whether the execution was cancelled via signal */
-	cancelled: boolean;
-	/** Whether the output was truncated */
-	truncated: boolean;
-	/** Artifact ID if full output was saved to artifact storage */
-	artifactId?: string;
-	/** Bytes the artifact cap dropped from the saved file's middle (the artifact is a head/tail sample). */
-	artifactElidedBytes?: number;
-	artifactError?: OutputArtifactError;
-	/** Total number of lines in the output stream */
-	totalLines: number;
-	/** Total number of bytes in the output stream */
-	totalBytes: number;
-	/** Number of lines included in the output text */
-	outputLines: number;
-	/** Number of bytes included in the output text */
-	outputBytes: number;
-	/** Images, views and status events the cell emitted, in order */
-	displayOutputs: EvalDisplayOutput[];
+export interface PythonResult extends EvalCellResult {
 	/** Whether stdin was requested */
 	stdinRequested: boolean;
 }
@@ -247,14 +229,9 @@ function requireRemainingTimeoutMs(deadlineMs?: number): number | undefined {
 // Result formatting
 // ---------------------------------------------------------------------------
 
-const formatTimeoutAnnotation = formatSessionTimeoutAnnotation;
+const formatTimeoutAnnotation = formatTimeoutNotice;
 
 const formatKernelTimeoutAnnotation = formatSessionKernelTimeoutAnnotation;
-
-function createCancelledPythonResult(timedOut: boolean, timeoutMs?: number): PythonResult {
-	const output = timedOut ? (formatTimeoutAnnotation(timeoutMs) ?? "Command timed out") : "";
-	return createCancelledKernelResult(output);
-}
 
 // ---------------------------------------------------------------------------
 // Kernel start helpers
@@ -268,6 +245,7 @@ async function startKernel(cwd: string, options: PythonExecutorOptions): Promise
 		signal: options.signal,
 		deadlineMs: options.deadlineMs,
 		interpreter: options.interpreter,
+		sessionId: options.toolSession?.getSessionId?.() ?? undefined,
 	});
 }
 
@@ -482,14 +460,18 @@ interface PythonToolRequestOutcome {
 	envelope: unknown;
 }
 
-function isUnknownRecord(value: unknown): value is Record<string, unknown> {
-	return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
-function pythonToolError(execution: KernelExecuteResult): string {
-	const error = execution.error;
-	if (!error) return "Python tool request failed";
-	return error.value || error.name || "Python tool request failed";
+/** Why a tool request produced no usable reply, or `undefined` when it completed. */
+function pythonToolFailure(execution: KernelExecuteResult, signal: AbortSignal | undefined): string | undefined {
+	if (execution.status === "error") {
+		const error = execution.error;
+		return error?.value || error?.name || "Python tool request failed";
+	}
+	// The caller's abort settles the request without waiting for the runner's reply.
+	if (execution.cancelled) {
+		if (execution.timedOut) return "Python tool request timed out";
+		return abortReasonError(signal?.reason, "Python tool request was cancelled").message;
+	}
+	return undefined;
 }
 
 async function invokePythonToolRequest(
@@ -518,6 +500,7 @@ async function invokePythonToolRequest(
 	const runId = Snowflake.next();
 	const unregister = registerPyToolBridge(options.sessionId, runId, {
 		toolSession: options.toolSession,
+		parentToolCallId: options.parentToolCallId,
 		signal: options.signal,
 		emitStatus: undefined,
 	});
@@ -535,23 +518,13 @@ export async function describePythonTools(
 	options: PythonToolInvokeOptions,
 ): Promise<{ tools: EvalToolDescriptor[]; missing: string[] }> {
 	const { execution, envelope } = await invokePythonToolRequest({ op: "describe", names }, options);
-	if (execution.status === "error") throw new Error(pythonToolError(execution));
-	if (!isUnknownRecord(envelope) || envelope.ok !== true) {
+	const failure = pythonToolFailure(execution, options.signal);
+	if (failure) throw new Error(failure);
+	if (!isRecord(envelope) || envelope.ok !== true) {
 		throw new Error("Python tool describe request returned an invalid response");
 	}
 
-	const rawTools = Array.isArray(envelope.tools) ? envelope.tools : [];
-	const tools: EvalToolDescriptor[] = [];
-	for (const rawTool of rawTools) {
-		if (!isUnknownRecord(rawTool)) continue;
-		const { name, description, parameters } = rawTool;
-		if (typeof name !== "string" || typeof description !== "string" || !isUnknownRecord(parameters)) continue;
-		tools.push({ name, description, parameters, language: "python" });
-	}
-	const missing = Array.isArray(envelope.missing)
-		? envelope.missing.filter((name): name is string => typeof name === "string")
-		: [];
-	return { tools, missing };
+	return parseEvalToolDescriptors(envelope, "python");
 }
 
 /** Invoke a named tool defined in a retained Python kernel. */
@@ -561,52 +534,25 @@ export async function callPythonTool(
 	options: PythonToolInvokeOptions,
 ): Promise<EvalToolInvokeResult> {
 	const { execution, envelope } = await invokePythonToolRequest({ op: "call", name, args }, options);
-	if (execution.status === "error") return { ok: false, error: pythonToolError(execution) };
-	if (!isUnknownRecord(envelope) || envelope.ok !== true || !("value" in envelope)) {
+	const failure = pythonToolFailure(execution, options.signal);
+	if (failure) return { ok: false, error: failure };
+	if (!isRecord(envelope) || envelope.ok !== true || !("value" in envelope)) {
 		return { ok: false, error: "Python tool call returned an invalid response" };
 	}
 	return { ok: true, value: envelope.value };
+}
+
+/** Live retained kernels `ownerId` holds; the session's {@link PythonMemoryGuard} watches them. */
+export function livePythonKernelsOwnedBy(ownerId: string): PythonKernel[] {
+	return sessionRegistry.liveKernelsOwnedBy(ownerId);
 }
 
 export async function disposeAllKernelSessions(): Promise<void> {
 	await sessionRegistry.disposeAll();
 }
 
-export async function disposeKernelSessionsByOwner(ownerId: string): Promise<void> {
-	await sessionRegistry.disposeByOwner(ownerId);
-}
-
-/** Projects against an already-retained, idle Python session without starting a kernel. */
-export async function shadowPlanPythonIfPresent(options: {
-	cwd: string;
-	sessionId: string;
-	kernelOwnerId?: string;
-	code: string;
-	timeoutMs?: number;
-}): Promise<PythonShadowPlan | null> {
-	const cwd = normalizeKernelSessionCwd(options.cwd);
-	const session = sessionRegistry.getPresentSession(cwd, {
-		sessionId: options.sessionId,
-		kernelOwnerId: options.kernelOwnerId,
-	});
-	if (!session?.kernel.isAlive()) return null;
-	return await session.kernel.shadowPlan(options.code, options.timeoutMs);
-}
-
-/** Captures the current retained-namespace token without planning or starting a kernel. */
-export async function snapshotPythonNamespaceIfPresent(options: {
-	cwd: string;
-	sessionId: string;
-	kernelOwnerId?: string;
-	timeoutMs?: number;
-}): Promise<Pick<PythonShadowSnapshot, "revision" | "digest"> | null> {
-	const cwd = normalizeKernelSessionCwd(options.cwd);
-	const session = sessionRegistry.getPresentSession(cwd, {
-		sessionId: options.sessionId,
-		kernelOwnerId: options.kernelOwnerId,
-	});
-	if (!session?.kernel.isAlive()) return null;
-	return await session.kernel.snapshotUserNamespace(options.timeoutMs);
+export async function disposeKernelSessionsByOwner(ownerId: string, options?: DisposeByOwnerOptions): Promise<void> {
+	await sessionRegistry.disposeByOwner(ownerId, options);
 }
 
 export async function executePythonWithKernel(
@@ -646,10 +592,12 @@ export async function executePython(code: string, options?: PythonExecutorOption
 		}
 		return await sessionRegistry.executeOnSession(code, cwd, executionOptions);
 	} catch (err) {
-		if (isCancellationError(err, PythonExecutionCancelledError) || executionOptions.signal?.aborted) {
-			return createCancelledPythonResult(
-				isTimedOutCancellation(err, PythonExecutionCancelledError, executionOptions.signal),
-			);
+		// Only a cancellation someone asked for is reported as one; any other
+		// failure, whatever its name, reaches the caller with its text.
+		const request = { signal: executionOptions.signal, deadlineMs };
+		if (isCancellationError(err, PythonExecutionCancelledError, request)) {
+			const timedOut = isTimedOutCancellation(err, PythonExecutionCancelledError, request.signal, deadlineMs);
+			return createCancelledKernelResult(timedOut ? `[${formatTimeoutAnnotation(executionOptions.timeoutMs)}]` : "");
 		}
 		throw err;
 	}

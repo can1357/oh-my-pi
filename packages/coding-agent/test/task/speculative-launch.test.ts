@@ -1,36 +1,12 @@
-/**
- * Contracts: speculative subagent launch for streamed batch `task` calls.
- *
- * 1. The scanner surfaces a `tasks[]` item only once its object closes —
- *    braces/quotes inside strings never close it early.
- * 2. An item's subagent starts while later items still stream; dispatch
- *    adopts the running agents instead of spawning duplicates.
- * 3. A finished call that is invalid, or whose items differ from what was
- *    launched, aborts every speculative agent.
- * 4. The host only authorizes launches under auto-allow approval with no
- *    extension lifecycle handlers.
- */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { AgentToolCall, SpeculativeOperationSink } from "@oh-my-pi/pi-agent-core";
-import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import type { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
-import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { createSpeculativeToolExecutionConfig } from "@oh-my-pi/pi-coding-agent/speculation/host";
 import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
-import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { BatchArgsScanner, type TaskLaunchSession } from "@oh-my-pi/pi-coding-agent/task/speculative-launch";
-import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import type { SingleResult } from "@oh-my-pi/pi-tui/tools/task";
-
-const taskAgent: AgentDefinition = {
-	name: "task",
-	description: "General-purpose task agent",
-	systemPrompt: "You are a task agent.",
-	source: "bundled",
-};
+import { mockDiscovery, taskResult, taskSession, testAgent, useJobManagers } from "../helpers/Ucodingagen10";
 
 const sink: SpeculativeOperationSink = {
 	maxInFlight: 2,
@@ -38,36 +14,6 @@ const sink: SpeculativeOperationSink = {
 	authorizeLaunch: async () => ({ allowed: true }),
 	close: () => {},
 };
-
-function createSession(manager: AsyncJobManager): ToolSession {
-	return {
-		cwd: "/tmp",
-		hasUI: false,
-		settings: Settings.isolated({ "async.enabled": true, "task.batch": true }),
-		getSessionFile: () => null,
-		getSessionSpawns: () => "*",
-		getAgentId: () => null,
-		asyncJobManager: manager,
-	} as unknown as ToolSession;
-}
-
-function makeResult(id: string): SingleResult {
-	return {
-		index: 0,
-		id,
-		agent: "task",
-		agentSource: "bundled",
-		task: "task prompt",
-		assignment: "Do the thing.",
-		exitCode: 0,
-		output: `${id} output.`,
-		stderr: "",
-		truncated: false,
-		durationMs: 5,
-		tokens: 0,
-		requests: 1,
-	};
-}
 
 /** Observable lifecycle of one mocked subagent run, keyed by agent id. */
 interface SpawnEvents {
@@ -108,10 +54,27 @@ describe("BatchArgsScanner", () => {
 		expect(seen.indexOf(1)).toBe(raw.indexOf('"},{"name":"B"') + 1);
 		expect(seen.indexOf(2)).toBe(raw.length - 3);
 	});
+
+	it("scans appended deltas exactly like the growing buffer they add up to", () => {
+		const raw =
+			'{"context":"shared }\\" ctx","tasks":[{"name":"A","task":"use {x} and \\"}\\""},{"name":"B","task":"b"}]}';
+		for (const size of [1, 3, 7]) {
+			const fed = new BatchArgsScanner();
+			const appended = new BatchArgsScanner();
+			for (let start = 0; start < raw.length; start += size) {
+				fed.feed(raw.slice(0, start + size));
+				appended.append(raw.slice(start, start + size));
+				expect([appended.context, appended.items, appended.itemsOpened]).toEqual([
+					fed.context,
+					fed.items,
+					fed.itemsOpened,
+				]);
+			}
+		}
+	});
 });
 
 describe("task speculative launch", () => {
-	const managers: AsyncJobManager[] = [];
 	const spawns = new Map<string, SpawnEvents>();
 	const startedIds = new Set<string>();
 	const spawn = (id: string): SpawnEvents => {
@@ -128,18 +91,23 @@ describe("task speculative launch", () => {
 	};
 
 	async function openSession(): Promise<{ tool: TaskTool; manager: AsyncJobManager; session: TaskLaunchSession }> {
-		const manager = new AsyncJobManager({ onJobComplete: () => {} });
-		managers.push(manager);
-		const tool = await TaskTool.create(createSession(manager));
+		const manager = createManager();
+		const tool = await TaskTool.create(
+			taskSession(
+				{ "async.enabled": true, "task.batch": true },
+				{
+					asyncJobManager: manager,
+					getAgentId: () => null,
+				},
+			),
+		);
 		const session = await tool.speculation.stream?.open({ coordinator: sink, parentToolCallId: toolCall.id });
 		if (!session) throw new Error("expected a task launch session");
 		return { tool, manager, session: session as TaskLaunchSession };
 	}
 
 	beforeEach(() => {
-		AgentRegistry.resetGlobalForTests();
-		AgentLifecycleManager.resetGlobalForTests();
-		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [taskAgent], projectAgentsDir: null });
+		mockDiscovery([testAgent()]);
 		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
 			const id = options.id ?? "?";
 			const events = spawn(id);
@@ -154,19 +122,17 @@ describe("task speculative launch", () => {
 			);
 			events.started.resolve();
 			await events.release.promise;
-			return makeResult(id);
+			return taskResult(id);
 		});
 	});
 
-	afterEach(async () => {
+	afterEach(() => {
 		for (const events of spawns.values()) events.release.resolve();
 		spawns.clear();
 		startedIds.clear();
-		vi.restoreAllMocks();
-		for (const manager of managers.splice(0)) await manager.dispose({ timeoutMs: 1000 });
-		AgentLifecycleManager.resetGlobalForTests();
-		AgentRegistry.resetGlobalForTests();
 	});
+
+	const createManager = useJobManagers();
 
 	it("starts each item as it closes and dispatch adopts the running agents", async () => {
 		const { tool, manager, session } = await openSession();
@@ -190,40 +156,41 @@ describe("task speculative launch", () => {
 		expect(manager.getJob("Beta")!.status).toBe("completed");
 	});
 
-	it("aborts launched agents when the finished call is invalid", async () => {
-		const { session } = await openSession();
-		session.update(toolCall, alphaClosed);
+	it("adopts an empty model placeholder without changing the submitted arguments", async () => {
+		const { tool, manager, session } = await openSession();
+		const submitted = {
+			context: "ctx",
+			tasks: [{ name: "Alpha", agent: "task", task: "Do A.", model: [] as string[] }],
+		};
+		const original = structuredClone(submitted);
+		session.update(toolCall, JSON.stringify(submitted));
 		await spawn("Alpha").started.promise;
-
-		session.finalize({
-			toolCall,
-			args: {
-				context: "ctx",
-				tasks: [
-					{ name: "Alpha", task: "Do A." },
-					{ name: "alpha", task: "dup" },
-				],
-			},
-		});
-
-		await spawn("Alpha").aborted.promise;
-		expect([...startedIds]).toEqual(["Alpha"]);
+		session.finalize({ toolCall, args: submitted });
+		const result = await tool.execute(toolCall.id, submitted);
+		expect(executorModule.runSubprocess).toHaveBeenCalledTimes(1);
+		expect(submitted).toEqual(original);
+		expect(result.details?.progress?.map(progress => progress.id)).toEqual(["Alpha"]);
+		spawn("Alpha").release.resolve();
+		await manager.getJob("Alpha")!.promise;
+		expect(manager.getJob("Alpha")!.status).toBe("completed");
 	});
 
-	it("aborts launched agents when finished items differ from what launched", async () => {
+	it.each([
+		{
+			label: "contains duplicate names",
+			tasks: [
+				{ name: "Alpha", task: "Do A." },
+				{ name: "alpha", task: "dup" },
+			],
+		},
+		{ label: "changes after launch", tasks: [{ ...args.tasks[0], task: "Do something else." }, args.tasks[1]] },
+	])("aborts started agents when the final call $label", async ({ label, tasks }) => {
 		const { session } = await openSession();
 		session.update(toolCall, alphaClosed);
 		await spawn("Alpha").started.promise;
-
-		const changed = {
-			context: "ctx",
-			tasks: [
-				{ name: "Alpha", agent: "task", task: "Do something else." },
-				{ name: "Beta", agent: "task", task: "Do B." },
-			],
-		};
-		expect(session.matchesFinalArgs(changed)).toBe(false);
-		session.finalize({ toolCall, args: changed });
+		const finalArgs = { ...args, tasks };
+		if (label === "changes after launch") expect(session.matchesFinalArgs(finalArgs)).toBe(false);
+		session.finalize({ toolCall, args: finalArgs });
 
 		await spawn("Alpha").aborted.promise;
 		expect([...startedIds]).toEqual(["Alpha"]);

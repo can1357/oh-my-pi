@@ -1,16 +1,16 @@
-{{#if catBefore}}
+{% if catBefore %}
 {{catDirective}}
-{{/if}}
-{{#if start}}
+{% endif %}
+{% if start %}
 START <{{start}}>
-{{/if}}
+{% endif %}
 ACTIONS {{actionsHead}}
-{{#if catMiddle}}
+{% if catMiddle %}
 {{catDirective}}
-{{/if}}
-{{#if actionsTail}}
+{% endif %}
+{% if actionsTail %}
 ACTIONS {{actionsTail}}
-{{/if}}
-{{#if catAfter}}
+{% endif %}
+{% if catAfter %}
 {{catDirective}}
-{{/if}}
+{% endif %}

@@ -1,172 +1,97 @@
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
-import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { beforeEach, describe, expect, it, vi } from "bun:test";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
-import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { Loader, TERMINAL } from "@oh-my-pi/pi-tui";
+import * as runStatus from "@oh-my-pi/pi-coding-agent/utils/run-status";
+import * as terminalSession from "@oh-my-pi/pi-tui/driver/session";
 import { createInteractiveModeContext } from "../../helpers/interactive-mode-context";
+import { AGENT_START, agentEnd, agentPause, assistantMessage, useControllerEnv } from "../../helpers/ucodingagen14";
 
-/**
- * Models the loader lifecycle InteractiveMode owns: `agent_start` creates the
- * loader via `ensureLoadingAnimation`; `agent_end` stops and drops it. The
- * streaming getter is backed by mutable flags the tests drive directly.
- */
-function createContext() {
-	const streamState = { isStreaming: false, viewIsStreaming: false };
+useControllerEnv();
+beforeEach(() => {
+	vi.spyOn(terminalSession, "notifyTerminal").mockImplementation(() => {});
+});
+
+/** Main session's run state and the viewed session's streaming state are flags the tests drive. */
+function createContext(options: { viewSessionIsMain?: boolean } = {}) {
+	const state = { mainRunActive: false, viewIsStreaming: false };
 	const ctx = createInteractiveModeContext({
 		session: {
+			get isRunActive() {
+				return state.mainRunActive;
+			},
 			get isStreaming() {
-				return streamState.isStreaming;
+				return state.viewIsStreaming;
 			},
 		},
-		viewSession: {
-			isCompacting: false,
-			getLastAssistantMessage: () => undefined,
-			get isStreaming() {
-				return streamState.viewIsStreaming;
-			},
-		},
+		// No override: the helper's `viewSession` getter returns the main session.
+		viewSession: options.viewSessionIsMain
+			? undefined
+			: {
+					isCompacting: false,
+					getLastAssistantMessage: () => undefined,
+					get isStreaming() {
+						return state.viewIsStreaming;
+					},
+				},
 	});
-	const loader = new Loader(
-		ctx.ui,
-		text => text,
-		text => text,
-	);
-	vi.spyOn(loader, "stop");
-	ctx.ensureLoadingAnimation = vi.fn(() => {
-		ctx.loadingAnimation ??= loader;
-	});
-	return { ctx, streamState, loader };
+	return { ctx, state, controller: new EventController(ctx) };
 }
 
-const AGENT_START = { type: "agent_start" } as unknown as AgentSessionEvent;
-const AGENT_END = { type: "agent_end", messages: [] } as unknown as AgentSessionEvent;
+const DONE_END = agentEnd([assistantMessage([{ type: "text", text: "result" }])]);
 
-describe("EventController superseded agent_end", () => {
-	beforeAll(async () => {
-		await initTheme(false);
-	});
-
-	beforeEach(async () => {
-		resetSettingsForTest();
-		await Settings.init({ inMemory: true });
-		vi.spyOn(TERMINAL, "sendNotification").mockImplementation(() => {});
-	});
-
-	afterEach(() => {
-		vi.restoreAllMocks();
-		vi.useRealTimers();
-		resetSettingsForTest();
-	});
-
-	it("keeps the loader alive when a stale agent_end lands after the resumed turn's agent_start", async () => {
-		const { ctx, streamState, loader } = createContext();
-		const controller = new EventController(ctx);
-
-		// Turn 1 begins and creates the loader.
+describe("EventController agent_end teardown", () => {
+	it("takes the working row down on the live turn's own final agent_end", async () => {
+		const { ctx, controller } = createContext();
 		await controller.handleEvent(AGENT_START);
-		expect(ctx.loadingAnimation).toBeDefined();
+		expect(ctx.working).toBe("turn");
+		await controller.handleEvent(agentEnd());
+		expect(ctx.clearWorking).toHaveBeenCalledWith("turn");
+		expect(ctx.working).toBeUndefined();
+	});
 
-		// User abort of a queued steer: the resumed turn's agent_start arrives and
-		// the agent is streaming again. The interrupted turn's agent_end is still in
-		// flight through the async event pipeline.
-		streamState.isStreaming = true;
-		streamState.viewIsStreaming = true;
+	it("releases the worker's working row when a focused worker ends while the main session's run goes on", async () => {
+		const { ctx, state, controller } = createContext();
+		state.viewIsStreaming = true;
 		await controller.handleEvent(AGENT_START);
 
-		// The interrupted turn's agent_end finally propagates. Because the agent is
-		// already streaming the resumed turn, it must not tear down the live loader —
-		// otherwise "Working…" vanishes while the agent keeps running.
-		await controller.handleEvent(AGENT_END);
+		state.mainRunActive = true;
+		state.viewIsStreaming = false;
+		const report = vi.spyOn(runStatus, "setRunStatus").mockImplementation(() => {});
+		await controller.handleEvent(agentEnd());
 
-		expect(loader.stop).not.toHaveBeenCalled();
-		expect(ctx.loadingAnimation).toBeDefined();
-		expect(TERMINAL.sendNotification).not.toHaveBeenCalled();
+		expect(ctx.clearWorking).toHaveBeenCalledWith("turn");
+		expect(ctx.working).toBeUndefined();
+		expect(report).not.toHaveBeenCalled();
+		expect(terminalSession.notifyTerminal).not.toHaveBeenCalled();
 	});
 
-	it("tears the loader down on the live turn's own final agent_end", async () => {
-		const { ctx, streamState, loader } = createContext();
-		const controller = new EventController(ctx);
+	it("does not report done for a stale agent_end but still tears the ended run down when the next run opened on the viewed main session", async () => {
+		const { ctx, state, controller } = createContext({ viewSessionIsMain: true });
+		state.mainRunActive = true;
+		state.viewIsStreaming = true;
+		await controller.handleEvent(AGENT_START);
+
+		// Run 1 closed and run 2 opened before the serialized chain delivers run 1's end.
+		const report = vi.spyOn(runStatus, "setRunStatus").mockImplementation(() => {});
+		await controller.handleEvent(DONE_END);
+		expect(report).not.toHaveBeenCalled();
+		expect(ctx.flushPendingModelSwitch).toHaveBeenCalled();
+		expect(ctx.clearWorking).toHaveBeenCalledWith("turn");
+		expect(ctx.working).toBeUndefined();
+		expect(terminalSession.notifyTerminal).toHaveBeenCalled();
 
 		await controller.handleEvent(AGENT_START);
-		expect(ctx.loadingAnimation).toBeDefined();
+		expect(ctx.working).toBe("turn");
 
-		// A genuine turn boundary: the agent is no longer streaming, so the guard
-		// must not fire and the loader is torn down as before.
-		streamState.isStreaming = false;
-		await controller.handleEvent(AGENT_END);
-
-		expect(loader.stop).toHaveBeenCalledTimes(1);
-		expect(ctx.loadingAnimation).toBeUndefined();
+		state.mainRunActive = false;
+		state.viewIsStreaming = false;
+		await controller.handleEvent(DONE_END);
+		expect(report).toHaveBeenCalledWith({ state: "done" });
 	});
 
-	it("releases the worker's run flag and loader when a focused worker ends while the main session still streams", async () => {
-		const { ctx, streamState, loader } = createContext();
-		const controller = new EventController(ctx);
-
-		streamState.viewIsStreaming = true;
+	it("flushes queued command panels at a pause", async () => {
+		const { ctx, controller } = createContext();
 		await controller.handleEvent(AGENT_START);
-		expect(ctx.composer.setRunActive).toHaveBeenLastCalledWith(true);
-
-		// The viewed worker finishes; the main session's run keeps going underneath.
-		streamState.isStreaming = true;
-		streamState.viewIsStreaming = false;
-		await controller.handleEvent(AGENT_END);
-
-		expect(ctx.composer.setRunActive).toHaveBeenLastCalledWith(false);
-		// A stale "Working…" row would otherwise stay under the finished worker.
-		expect(loader.stop).toHaveBeenCalledTimes(1);
-		expect(ctx.loadingAnimation).toBeUndefined();
-	});
-
-	it("keeps the run flag when a stale agent_end lands after the viewed worker started a new turn", async () => {
-		const { ctx, streamState } = createContext();
-		const controller = new EventController(ctx);
-
-		streamState.viewIsStreaming = true;
-		await controller.handleEvent(AGENT_START);
-		// The main session is idle, so the stale end passes the main-stream guard.
-		await controller.handleEvent(AGENT_END);
-
-		expect(ctx.composer.setRunActive).toHaveBeenLastCalledWith(true);
-	});
-
-	it("keeps the composer busy for idle auto-compaction and releases it at the end", async () => {
-		const { ctx } = createContext();
-		const controller = new EventController(ctx);
-
-		await controller.handleEvent({
-			type: "auto_compaction_start",
-			reason: "idle",
-			action: "context-full",
-		} as unknown as AgentSessionEvent);
-		expect(ctx.composer.setRunActive).toHaveBeenLastCalledWith(true);
-
-		// An aborted compaction leaves no rebuilt transcript to refill the loader's row.
-		await controller.handleEvent({
-			type: "auto_compaction_end",
-			action: "context-full",
-			aborted: true,
-		} as unknown as AgentSessionEvent);
-		expect(ctx.composer.setRunActive).toHaveBeenLastCalledWith(false);
-	});
-
-	it("flushes queued command panels at a non-terminal settle", async () => {
-		const { ctx, streamState } = createContext();
-		const controller = new EventController(ctx);
-
-		await controller.handleEvent(AGENT_START);
-		// An async fan-out settles the loop without ending the run. `isStreaming`
-		// is already false here, so any command issued now mounts immediately —
-		// panels queued during the turn have to mount too, or they render out of
-		// order whenever the terminal settle finally lands.
-		streamState.isStreaming = false;
-		await controller.handleEvent({
-			type: "agent_end",
-			messages: [],
-			isTerminal: false,
-		} as unknown as AgentSessionEvent);
-
+		await controller.handleEvent(agentPause(true));
 		expect(ctx.flushPendingModelSwitch).toHaveBeenCalled();
 		expect(ctx.flushPendingCommandOutput).toHaveBeenCalled();
 	});

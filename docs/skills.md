@@ -67,7 +67,7 @@ Current runtime behavior:
 - `name` defaults to the skill directory name
 - `description` is required for:
    - native `.omp` provider skill discovery (`requireDescription: true`)
-   - `omp-plugins` extension-package skills and the `github` provider (`.github/skills/`), which also pass `requireDescription: true`
+   - `omp-plugins` extension-package skills, which also pass `requireDescription: true`
    - `skills.customDirectories` scans via `scanSkillsFromDir` in `src/discovery/helpers.ts` (non-recursive)
 - the claude/codex/agents/opencode/claude-plugins providers can load skills without description
 - `agent-plugins` validates required `name` and `description` against the Agent Skills specification
@@ -98,8 +98,7 @@ Current registered skill providers:
    - `agents`
    - `codex`
 7. `opencode` (priority 55)
-8. `github` (priority 30) — `.github/skills/<name>/SKILL.md` (GitHub Agent Skills layout, project-only)
-9. `omp-managed` (priority 5) — auto-learn skills under `~/.omp/agent/managed-skills`, registered in `src/discovery/builtin.ts` and discovered unconditionally (only writing/nudging is gated by `autolearn.enabled`); always defers to a same-named authored skill
+8. `omp-managed` (priority 5) — auto-learn skills under `~/.omp/agent/managed-skills`, registered in `src/discovery/builtin.ts` and discovered unconditionally (only writing/nudging is gated by `autolearn.enabled`); always defers to a same-named authored skill. Each carries `x-omp-provenance` frontmatter (writing tool, created/updated, contributing sessions and projects); `/skills learned` lists them with that provenance, including shadowed ones, and `/skills forget <name>` deletes one
 
 Capability dedup key is skill name; the first item with a given name wins in the deduped `items` view. `loadSkills()` resolves same-name collisions itself (see "Collision and duplicate handling").
 
@@ -107,7 +106,7 @@ Capability dedup key is skill name; the first item with a given name wins in the
 
 `loadSkills()` applies these controls:
 
-- source toggles: `enableCodexUser`, `enableClaudeUser`, `enableClaudeProject`, `enablePiUser`, `enablePiProject`, `enableAgentsUser`, `enableAgentsProject`
+- source toggles: `enableClaudeProject`, `enablePiUser`, `enablePiProject`, `enableAgentsUser`, `enableAgentsProject`
 - `disabledExtensions` entries with `skill:<name>`
 - `ignoredSkills` (exclude; glob patterns)
 - `includeSkills` (include allowlist; glob patterns; empty means include all)
@@ -119,7 +118,22 @@ Filter order is:
 3. not ignored
 4. included (if include list present)
 
-The `agents` provider (`.agent[s]/skills`) has its own `enableAgentsUser`/`enableAgentsProject` toggles — disabling Claude/Codex/Pi does **not** turn it off. Foreign user-level providers are opt-in through `enabledProviders`; their project roots still load by default. Native OMP sources and marketplace plugins registered under `~/.omp/plugins` also load by default. For `claude-plugins`, the opt-in controls only plugins from Claude Code's own user registry.
+The `agents` provider (`.agent[s]/skills`) has its own `enableAgentsUser`/`enableAgentsProject` toggles — disabling Claude/Codex/Pi does **not** turn it off. Claude, Codex, and OpenCode skills load only from project roots (`.claude/skills`, `.codex/skills`, `.opencode/skills`); their home-directory skills are never read. Native OMP sources and marketplace plugins registered under `~/.omp/plugins` load by default.
+
+### Manual-only skills
+
+`skills.manualSkills` (glob patterns, default `[]`) keeps matching skills loaded but removes them from the model's skill catalog, the same as frontmatter `hide: true`, without editing their `SKILL.md`. Use it for third-party skills whose files an update would overwrite:
+
+```yaml
+skills:
+  manualSkills: ["third-party-*", "pdf"]
+```
+
+- Matches stay reachable through `/skill:<name>` (when skill commands are enabled) and `skill://<name>`, and report `hide: true` in `omp skill list --json`.
+- Each pattern is tested against the raw frontmatter name and the final name. Matching the raw name covers every collision alias: `calendar` also hides `second/calendar` and `second/calendar~2`. A `<namespace>/*` pattern matches only collision aliases, because a skill gets a namespace only when its name collides; it does not select every skill of a plugin.
+- `*` does not cross `/`; use `**` to match namespaced names as well.
+- `manualSkills` only adds hiding: frontmatter-hidden skills stay hidden, and `ignoredSkills` still removes a skill entirely.
+- Like other array settings, a project `manualSkills` replaces the global list; project `manualSkills: []` clears it.
 
 ### Collision and duplicate handling
 
@@ -142,7 +156,7 @@ System prompt construction (`src/system-prompt.ts`) uses discovered skills as fo
 
 - if an active tool declares `readsSkillUris: true`:
    - include the discovered skills list, excluding hidden skills
-   - mounted `xd://` tools count when their capability metadata is projected
+   - mounted tool commands count when their capability metadata is projected
 - otherwise:
    - omit the discovered list
 
@@ -155,6 +169,8 @@ Task tool subagents receive the session's discovered/provided skills list via no
 ### Interactive `/skill:<name>` commands
 
 If `skills.enableSkillCommands` is true, interactive mode registers one slash command per discovered skill.
+
+A CLI prompt that starts with one (`omp "/skill:implement fix the bug"`, also with `-p`) runs the skill the same way. Only the positional prompt selects a skill: piped stdin and `@file` text are passed to the skill as context, and a `/skill:` token inside them is never invoked.
 
 `/skill:<name> [args]` behavior:
 
@@ -207,6 +223,7 @@ Resolution details:
 - Agent Plugins and Skillshare skills also realpath-check containment within their package root, preventing symlink escapes; symlinks to another location inside that package are allowed
 - directories return directory listings
 - missing files return an explicit `File not found` error
+- a name no loaded skill owns rediscovers the main session's skills before failing, so a skill created or installed after the session started resolves (and joins the session's skill list and system prompt); such misses start at most one rediscovery every 2 seconds, and a subagent's inherited list gains no new skills
 
 Content type:
 

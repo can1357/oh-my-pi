@@ -8,7 +8,8 @@
 // Usage:
 //   bun scripts/ci-build-upload.ts <tag> <file>...    # all 8 release binaries
 // The viewer is read from packages/coding-agent/export-assets and must exactly
-// match src/export/html/viewer.generated.json before any network request.
+// match the src/export/html/viewer.generated.json generated with it (both come
+// from the linux-x64 release_binary leg) before any network request.
 //
 // Runs in ci.yml's `release_build` job (which npm and the Homebrew tap wait
 // for), on the binaries this run built. Requests the job's GitHub OIDC token
@@ -40,7 +41,7 @@ const MAX_NOTES_BYTES = 16 << 10;
 const ATTEMPTS = 3;
 
 /** Release asset name → build-service target. Only these are uploaded. */
-export const ASSETS: Readonly<Record<string, { platform: string; arch: string }>> = {
+const ASSETS: Readonly<Record<string, { platform: string; arch: string }>> = {
 	"omp-darwin-arm64": { platform: "macos", arch: "arm64" },
 	"omp-darwin-x64": { platform: "macos", arch: "x86_64" },
 	"omp-linux-x64": { platform: "linux", arch: "x86_64" },

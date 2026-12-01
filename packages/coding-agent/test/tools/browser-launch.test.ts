@@ -1,27 +1,33 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, onTestFinished } from "bun:test";
 
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { findFreeCdpPort, gracefulKillTreeOnce } from "@oh-my-pi/pi-coding-agent/tools/browser/attach";
 import {
 	chromiumExecutableProbeForTest,
+	closeLaunchedBrowser,
+	launchHeadlessBrowser,
+	loadPuppeteer,
+	removeUserDataDir,
 	resolveSharedBrowserLaunchSpec,
 	stealthIgnoreDefaultArgs,
 	systemChromiumCandidatesForTest,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { readJsonl, TempDir } from "@oh-my-pi/pi-utils";
 import { BrowserPlatform, computeExecutablePath, detectBrowserPlatform } from "@oh-my-pi/pi-utils/browsers";
 import { APP_NAME } from "@oh-my-pi/pi-utils/dirs";
+import type { Browser } from "puppeteer-core";
 import { PUPPETEER_REVISIONS } from "puppeteer-core/internal/revisions.js";
+import { chromiumAvailable } from "./chromium-probe";
 
 const EXECUTABLE_PROBE = path.resolve(import.meta.dir, "../fixtures/browser-executable-probe.ts");
+const HEADLESS_OWNER = path.resolve(import.meta.dir, "../fixtures/headless-browser-owner.ts");
+/** What the owner fixture prints about the browser it launched. */
+type OwnerReport = { wsEndpoint: string; userDataDir: string; pid?: number };
+const CHROMIUM_AVAILABLE = await chromiumAvailable();
 
-/**
- * The parent's environment without the variables that relocate omp's directories or pick a browser.
- * `setAgentDir()` exports `PI_CODING_AGENT_DIR` for the rest of the process, and an agent-dir or
- * profile override disables the XDG roots the tests below pin the child's puppeteer cache with, so
- * an inherited one would point the child at a cache without the seeded Chrome for Testing.
- */
+// Inherited profile and cache overrides would bypass the child's seeded Chromium cache.
 function probeEnv(): Record<string, string | undefined> {
 	const env: Record<string, string | undefined> = { ...process.env };
 	for (const key in env) {
@@ -49,21 +55,13 @@ const CHROME_EXECUTABLE_PATHS = [
 ] as const;
 
 describe("browser launch stealth defaults", () => {
-	it("keeps Puppeteer's automation default for Microsoft Edge executables", () => {
-		for (const executablePath of EDGE_EXECUTABLE_PATHS) {
-			const ignoreDefaultArgs = stealthIgnoreDefaultArgs(executablePath);
-
-			expect(ignoreDefaultArgs).not.toContain(AUTOMATION_FLAG);
-			expect(ignoreDefaultArgs).toContain("--disable-extensions");
-		}
-	});
-
-	it("continues filtering Puppeteer's automation default for Chrome and Chromium executables", () => {
-		for (const executablePath of CHROME_EXECUTABLE_PATHS) {
-			const ignoreDefaultArgs = stealthIgnoreDefaultArgs(executablePath);
-
-			expect(ignoreDefaultArgs).toContain(AUTOMATION_FLAG);
-		}
+	it.each([
+		...EDGE_EXECUTABLE_PATHS.map(executable => ({ executable, automates: true })),
+		...CHROME_EXECUTABLE_PATHS.map(executable => ({ executable, automates: false })),
+	])("resolves automation defaults for $executable", ({ executable, automates }) => {
+		const ignored = stealthIgnoreDefaultArgs(executable);
+		expect(ignored.includes(AUTOMATION_FLAG)).toBe(!automates);
+		if (automates) expect(ignored).toContain("--disable-extensions");
 	});
 });
 
@@ -83,6 +81,64 @@ describe("shared browser launch", () => {
 			else process.env.PUPPETEER_EXECUTABLE_PATH = previousExecutable;
 		}
 	});
+});
+
+describe.skipIf(!CHROMIUM_AVAILABLE)("process-local headless launch", () => {
+	// SIGKILL and process groups are POSIX semantics; Windows never detached Chromium.
+	it.skipIf(process.platform === "win32")(
+		"exits with the process that launched it, even when that process is SIGKILLed",
+		async () => {
+			const owner = Bun.spawn([process.execPath, HEADLESS_OWNER], {
+				stdin: "pipe",
+				stdout: "pipe",
+				stderr: "inherit",
+			});
+			const started: { observer?: Browser; report?: OwnerReport } = {};
+			// Runs when the case times out too: a Chrome that survived its owner is the failure under test.
+			onTestFinished(async () => {
+				owner.kill("SIGKILL");
+				await owner.exited;
+				started.observer?.disconnect();
+				if (started.report?.pid !== undefined) await gracefulKillTreeOnce(started.report.pid);
+				if (started.report) await removeUserDataDir(started.report.userDataDir);
+			});
+			const first = await readJsonl<OwnerReport>(owner.stdout).next();
+			if (first.done) throw new Error("The owner exited before reporting its browser");
+			const launched = first.value;
+			started.report = launched;
+			const puppeteer = await loadPuppeteer();
+			const observer = await puppeteer.connect({ browserWSEndpoint: launched.wsEndpoint });
+			started.observer = observer;
+			const disconnected = Promise.withResolvers<void>();
+			observer.once("disconnected", () => disconnected.resolve());
+			owner.stdin.write("kill\n");
+			await owner.stdin.flush();
+			await owner.exited;
+			expect(owner.signalCode).toBe("SIGKILL");
+			// Chromium closing its DevTools socket is it exiting; a survivor keeps this pending.
+			await disconnected.promise;
+			expect(observer.connected).toBe(false);
+		},
+		30_000,
+	);
+
+	it("serves the tab-worker endpoint on a debugging port the caller picked", async () => {
+		const port = await findFreeCdpPort();
+		const { browser, wsEndpoint, userDataDir } = await launchHeadlessBrowser({
+			headless: true,
+			args: [`--remote-debugging-port=${port}`],
+		});
+		try {
+			expect(new URL(wsEndpoint).port).toBe(String(port));
+			const puppeteer = await loadPuppeteer();
+			const worker = await puppeteer.connect({ browserWSEndpoint: wsEndpoint });
+			expect(await worker.version()).toBe(await browser.version());
+			worker.disconnect();
+		} finally {
+			await closeLaunchedBrowser({ browser, userDataDir });
+			if (userDataDir) await removeUserDataDir(userDataDir);
+		}
+	}, 30_000);
 });
 
 const UNGOOGLED_CHROMIUM_FLATPAK_ID = "io.github.ungoogled_software.ungoogled_chromium";
@@ -140,6 +196,33 @@ describe("system Chromium candidates", () => {
 		}
 	});
 });
+
+function runExecutableProbe(env: Record<string, string | undefined>): string {
+	const result = Bun.spawnSync([process.execPath, EXECUTABLE_PROBE], { env, stdout: "pipe", stderr: "pipe" });
+	expect(result.exitCode, new TextDecoder().decode(result.stderr)).toBe(0);
+	return new TextDecoder().decode(result.stdout);
+}
+
+async function seedChromeForTesting(dir: TempDir, platform: BrowserPlatform) {
+	const env = {
+		...probeEnv(),
+		HOME: dir.join("home"),
+		XDG_CACHE_HOME: dir.join("cache"),
+		XDG_DATA_HOME: dir.join("data"),
+		XDG_STATE_HOME: dir.join("state"),
+	};
+	for (const xdg of [env.XDG_CACHE_HOME, env.XDG_DATA_HOME, env.XDG_STATE_HOME]) {
+		fs.mkdirSync(path.join(xdg, APP_NAME), { recursive: true });
+	}
+	const executable = computeExecutablePath({
+		buildId: PUPPETEER_REVISIONS.chrome,
+		cacheDir: path.join(env.XDG_CACHE_HOME, APP_NAME, "puppeteer"),
+		platform,
+	});
+	await Bun.write(executable, "#!/bin/sh\necho 'Chrome for Testing'\n");
+	fs.chmodSync(executable, 0o755);
+	return { env, executable };
+}
 
 describe("browser executable selection", () => {
 	it.skipIf(process.platform !== "linux")(
@@ -200,126 +283,60 @@ describe("browser executable selection", () => {
 			await Bun.write(override, "override");
 			await Bun.write(systemChrome, "system");
 
-			const result = Bun.spawnSync([process.execPath, EXECUTABLE_PROBE], {
-				env: {
+			expect(
+				runExecutableProbe({
 					...probeEnv(),
 					OMP_BROWSER_PROBE_PLATFORM: "win32",
 					ProgramFiles: tempDir.path(),
-					"ProgramFiles(x86)": path.join(tempDir.path(), "missing-x86"),
-					LOCALAPPDATA: path.join(tempDir.path(), "missing-local"),
+					"ProgramFiles(x86)": tempDir.join("missing-x86"),
+					LOCALAPPDATA: tempDir.join("missing-local"),
 					PUPPETEER_EXECUTABLE_PATH: override,
-				},
-				stdout: "pipe",
-				stderr: "pipe",
-			});
-			const stderr = new TextDecoder().decode(result.stderr);
-
-			expect(result.exitCode, stderr).toBe(0);
-			expect(new TextDecoder().decode(result.stdout)).toBe(override);
+				}),
+			).toBe(override);
 		} finally {
 			await tempDir.remove();
 		}
 	});
 
-	// The child pins its puppeteer cache via XDG_CACHE_HOME, which the dirs
-	// resolver honors only on Linux/macOS hosts; on Windows it would resolve the
-	// real user cache and attempt a network download.
+	// XDG_CACHE_HOME does not relocate the Puppeteer cache on Windows.
 	it.skipIf(process.platform === "win32")(
-		"prefers Chrome for Testing over a detected system Chrome on macOS (#8673)",
+		"prefers Chrome for Testing over system Chrome on macOS (#8673)",
 		async () => {
-			const tempDir = TempDir.createSync("@browser-macos-cft-");
+			const dir = TempDir.createSync("@browser-macos-cft-");
 			try {
-				const home = path.join(tempDir.path(), "home");
-				const xdgCache = path.join(tempDir.path(), "cache");
-				// resolveIf() (packages/utils/src/dirs.ts) only redirects to an XDG
-				// root when its `<XDG>/omp` dir already exists, so create them to pin
-				// the child's puppeteer cache to this isolated location.
-				for (const xdg of [xdgCache, path.join(tempDir.path(), "data"), path.join(tempDir.path(), "state")]) {
-					fs.mkdirSync(path.join(xdg, APP_NAME), { recursive: true });
-				}
-				const env = {
-					...probeEnv(),
-					HOME: home,
-					XDG_CACHE_HOME: xdgCache,
-					XDG_DATA_HOME: path.join(tempDir.path(), "data"),
-					XDG_STATE_HOME: path.join(tempDir.path(), "state"),
-					OMP_BROWSER_PROBE_PLATFORM: "darwin",
-					PUPPETEER_EXECUTABLE_PATH: "",
-				};
-
-				// System Google Chrome bundle (com.google.Chrome) — the LaunchServices
-				// hijacker the fix must avoid selecting.
-				const systemChrome = path.join(home, "Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
-				await Bun.write(systemChrome, "#!/bin/sh\necho 'Google Chrome 151'\n");
-				fs.chmodSync(systemChrome, 0o755);
-
-				// Seed the isolated Chrome for Testing binary in the child's cache so the
-				// probe resolves it without a network download. getPuppeteerDir() resolves
-				// to `<XDG_CACHE_HOME>/omp/puppeteer` given the dirs created above.
-				const cacheDir = path.join(xdgCache, APP_NAME, "puppeteer");
-				// The child emulates macOS on this host's CPU, so Chrome for Testing resolves to mac/mac_arm.
 				const platform = os.arch() === "arm64" ? BrowserPlatform.MAC_ARM : BrowserPlatform.MAC;
-				const buildId = PUPPETEER_REVISIONS.chrome;
-				const chromeForTesting = computeExecutablePath({ buildId, cacheDir, platform });
-				await Bun.write(chromeForTesting, "#!/bin/sh\necho 'Chrome for Testing'\n");
-				fs.chmodSync(chromeForTesting, 0o755);
-
-				const result = Bun.spawnSync([process.execPath, EXECUTABLE_PROBE], { env, stdout: "pipe", stderr: "pipe" });
-				const stderr = new TextDecoder().decode(result.stderr);
-
-				expect(result.exitCode, stderr).toBe(0);
-				const selected = new TextDecoder().decode(result.stdout);
-				expect(selected).toBe(chromeForTesting);
-				expect(selected).not.toBe(systemChrome);
+				const { env, executable } = await seedChromeForTesting(dir, platform);
+				const system = path.join(env.HOME, "Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
+				await Bun.write(system, "#!/bin/sh\necho 'Google Chrome 151'\n");
+				fs.chmodSync(system, 0o755);
+				expect(
+					runExecutableProbe({ ...env, OMP_BROWSER_PROBE_PLATFORM: "darwin", PUPPETEER_EXECUTABLE_PATH: "" }),
+				).toBe(executable);
 			} finally {
-				await tempDir.remove();
+				await dir.remove();
 			}
 		},
 	);
 
-	// Same Windows limit as above: XDG_CACHE_HOME cannot pin the child's Chrome for Testing cache there.
 	it.skipIf(process.platform === "win32")(
-		"replaces Microsoft Edge with Chrome for Testing for sign-in windows (#16141)",
+		"uses Chrome for Testing, not Edge, for sign-in windows (#16141)",
 		async () => {
-			const tempDir = TempDir.createSync("@browser-signin-edge-");
+			const dir = TempDir.createSync("@browser-signin-edge-");
 			try {
-				const xdgCache = path.join(tempDir.path(), "cache");
-				for (const xdg of [xdgCache, path.join(tempDir.path(), "data"), path.join(tempDir.path(), "state")]) {
-					fs.mkdirSync(path.join(xdg, APP_NAME), { recursive: true });
-				}
 				const platform = detectBrowserPlatform();
 				if (!platform) throw new Error("Expected a Chrome for Testing platform");
-				const chromeForTesting = computeExecutablePath({
-					buildId: PUPPETEER_REVISIONS.chrome,
-					cacheDir: path.join(xdgCache, APP_NAME, "puppeteer"),
-					platform,
-				});
-				await Bun.write(chromeForTesting, "#!/bin/sh\necho 'Chrome for Testing'\n");
-				fs.chmodSync(chromeForTesting, 0o755);
+				const { env, executable } = await seedChromeForTesting(dir, platform);
 				const edge = EDGE_EXECUTABLE_PATHS[0];
-				const env = {
-					...probeEnv(),
-					HOME: path.join(tempDir.path(), "home"),
-					XDG_CACHE_HOME: xdgCache,
-					XDG_DATA_HOME: path.join(tempDir.path(), "data"),
-					XDG_STATE_HOME: path.join(tempDir.path(), "state"),
-					PUPPETEER_EXECUTABLE_PATH: edge,
-				};
-				const probe = (purpose: string) => {
-					const result = Bun.spawnSync([process.execPath, EXECUTABLE_PROBE], {
-						env: { ...env, OMP_BROWSER_PROBE_PURPOSE: purpose },
-						stdout: "pipe",
-						stderr: "pipe",
+				const probe = (purpose: string) =>
+					runExecutableProbe({
+						...env,
+						PUPPETEER_EXECUTABLE_PATH: edge,
+						OMP_BROWSER_PROBE_PURPOSE: purpose,
 					});
-					expect(result.exitCode, new TextDecoder().decode(result.stderr)).toBe(0);
-					return new TextDecoder().decode(result.stdout);
-				};
-
-				// Edge must keep `--enable-automation` to launch, which Google sign-in rejects.
-				expect(probe("sign-in")).toBe(chromeForTesting);
+				expect(probe("sign-in")).toBe(executable);
 				expect(probe("browser")).toBe(edge);
 			} finally {
-				await tempDir.remove();
+				await dir.remove();
 			}
 		},
 	);

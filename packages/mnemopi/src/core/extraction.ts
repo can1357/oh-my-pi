@@ -1,8 +1,9 @@
-import { withLoopPhase } from "@oh-my-pi/pi-utils";
-import { getDiagnostics, safeForLog } from "./extraction/diagnostics";
-import { callHostLlm, getHostLlmBackend } from "./llm-backends";
+import { isRecord, withLoopPhase } from "@oh-my-pi/pi-utils";
+import { type ExtractionDiagnostics, type ExtractionTier, getDiagnostics, safeForLog } from "./extraction/diagnostics";
+import { getHostLlmBackend } from "./llm-backends";
 import {
 	callConfiguredCompletion,
+	callHostLlmText,
 	callLocalLlm,
 	callRemoteLlm,
 	cleanOutput,
@@ -12,29 +13,14 @@ import {
 } from "./local-llm";
 import { getMnemopiRuntimeOptions } from "./runtime-options";
 import { clipToWindow, DEFAULT_INPUT_CHARS } from "./text-window";
-
-const TRUE_VALUES: Record<string, true> = { "1": true, true: true, yes: true, on: true };
-
-function env(name: string): string {
-	return process.env[name] ?? "";
-}
-
-function envBool(name: string, defaultValue: boolean): boolean {
-	const value = env(name).trim().toLowerCase();
-	return value === "" ? defaultValue : TRUE_VALUES[value] === true;
-}
-
-function envInt(name: string, defaultValue: number): number {
-	const parsed = Number.parseInt(env(name), 10);
-	return Number.isFinite(parsed) ? parsed : defaultValue;
-}
+import { envFlag, envInt, envString } from "../util/env";
 
 function llmEnabled(): boolean {
-	return envBool("MNEMOPI_LLM_ENABLED", true);
+	return envFlag("MNEMOPI_LLM_ENABLED", true);
 }
 
 function hostLlmEnabled(): boolean {
-	return envBool("MNEMOPI_HOST_LLM_ENABLED", false);
+	return envFlag("MNEMOPI_HOST_LLM_ENABLED", false);
 }
 
 function llmMaxTokens(): number {
@@ -42,7 +28,7 @@ function llmMaxTokens(): number {
 }
 
 export const EXTRACTION_PROMPT_TEMPLATE =
-	env("MNEMOPI_EXTRACTION_PROMPT") ||
+	envString("MNEMOPI_EXTRACTION_PROMPT") ||
 	`You are an expert structured memory extractor for Mnemopi v3.0+ MEMORIA tables.
 The user message below may be in English, German, Russian, or another language.
 First detect the language, then extract ONLY high-signal, long-term relevant items.
@@ -157,10 +143,6 @@ function normalizeFactArray(items: unknown, options: FactArrayOptions): string[]
 		}
 	}
 	return out;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
 function triplePart(value: unknown): string {
@@ -337,15 +319,29 @@ async function tryHostExtraction(prompt: string): Promise<[boolean, string | nul
 	if (!llmEnabled() || !hostLlmEnabled() || getHostLlmBackend() === null) {
 		return [false, null];
 	}
-	const raw = await callHostLlm(prompt, {
-		maxTokens: llmMaxTokens(),
-		temperature: 0,
-		timeout: 15,
-		provider: env("MNEMOPI_HOST_LLM_PROVIDER").trim() || null,
-		model: env("MNEMOPI_HOST_LLM_MODEL").trim() || null,
-	});
-	const text = typeof raw === "string" ? raw.trim() : "";
-	return [true, text === "" ? null : text];
+	return [true, await callHostLlmText(prompt, llmMaxTokens(), 0)];
+}
+
+/** Whether `extracted` holds any fact; records `tier`'s successful call when it does. */
+function acceptExtracted(
+	diag: ExtractionDiagnostics,
+	tier: ExtractionTier,
+	extracted: ExtractedFactCategories,
+): boolean {
+	const count = countExtractedFactCategories(extracted);
+	if (count <= 0) return false;
+	diag.recordSuccess(tier, count);
+	diag.recordCall({ succeeded: true });
+	return true;
+}
+
+/** Facts the heuristic extractor finds in `text`, recorded as a local success; undefined when none. */
+function heuristicCategories(diag: ExtractionDiagnostics, text: string): ExtractedFactCategories | undefined {
+	const facts = heuristicExtractFacts(text);
+	if (facts.length === 0) return undefined;
+	diag.recordSuccess("local", facts.length);
+	diag.recordCall({ succeeded: true });
+	return { ...emptyFactCategories(), facts };
 }
 
 async function localFallback(
@@ -358,12 +354,7 @@ async function localFallback(
 		const raw = await callLocalLlm(prompt);
 		if (raw !== null) {
 			const extracted = withLoopPhase("mnemopi.extract", () => parseExtractedFactCategories(cleanOutput(raw)));
-			const count = countExtractedFactCategories(extracted);
-			if (count > 0) {
-				diag.recordSuccess("local", count);
-				diag.recordCall({ succeeded: true });
-				return extracted;
-			}
+			if (acceptExtracted(diag, "local", extracted)) return extracted;
 			diag.recordNoOutput("local");
 		}
 	} catch (exc) {
@@ -372,12 +363,8 @@ async function localFallback(
 		return emptyFactCategories();
 	}
 	diag.recordFailure("local", undefined, "model_not_loaded");
-	const heuristic = heuristicExtractFacts(sourceText);
-	if (heuristic.length > 0) {
-		diag.recordSuccess("local", heuristic.length);
-		diag.recordCall({ succeeded: true });
-		return { ...emptyFactCategories(), facts: heuristic };
-	}
+	const heuristic = heuristicCategories(diag, sourceText);
+	if (heuristic) return heuristic;
 	diag.recordCall({ succeeded: false, allEmpty: true });
 	return emptyFactCategories();
 }
@@ -407,12 +394,7 @@ export async function extractFactCategories(
 			});
 			if (typeof raw === "string" && raw.trim() !== "") {
 				const extracted = parseExtractedFactCategories(raw);
-				const count = countExtractedFactCategories(extracted);
-				if (count > 0) {
-					diag.recordSuccess("host", count);
-					diag.recordCall({ succeeded: true });
-					return extracted;
-				}
+				if (acceptExtracted(diag, "host", extracted)) return extracted;
 			}
 			diag.recordNoOutput("host");
 		} catch (exc) {
@@ -430,12 +412,7 @@ export async function extractFactCategories(
 			diag.recordAttempt("host");
 			if (hostText !== null) {
 				const extracted = parseExtractedFactCategories(hostText);
-				const count = countExtractedFactCategories(extracted);
-				if (count > 0) {
-					diag.recordSuccess("host", count);
-					diag.recordCall({ succeeded: true });
-					return extracted;
-				}
+				if (acceptExtracted(diag, "host", extracted)) return extracted;
 			}
 			diag.recordNoOutput("host");
 			return localFallback(prompt, input, diag);
@@ -450,12 +427,8 @@ export async function extractFactCategories(
 
 	if (!llmAvailable()) {
 		diag.recordAttempt("local");
-		const heuristic = heuristicExtractFacts(input);
-		if (heuristic.length > 0) {
-			diag.recordSuccess("local", heuristic.length);
-			diag.recordCall({ succeeded: true });
-			return { ...emptyFactCategories(), facts: heuristic };
-		}
+		const heuristic = heuristicCategories(diag, input);
+		if (heuristic) return heuristic;
 		diag.recordFailure("local", undefined, "llm_unavailable_at_call_site");
 		diag.recordCall({ succeeded: false });
 		return emptyFactCategories();
@@ -466,12 +439,7 @@ export async function extractFactCategories(
 		const raw = await callRemoteLlm(prompt, 0, options);
 		if (raw !== null) {
 			const extracted = withLoopPhase("mnemopi.extract", () => parseExtractedFactCategories(cleanOutput(raw)));
-			const count = countExtractedFactCategories(extracted);
-			if (count > 0) {
-				diag.recordSuccess("remote", count);
-				diag.recordCall({ succeeded: true });
-				return extracted;
-			}
+			if (acceptExtracted(diag, "remote", extracted)) return extracted;
 		}
 		diag.recordNoOutput("remote");
 	} catch (exc) {

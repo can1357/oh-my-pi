@@ -46,43 +46,40 @@ describe("browser run output — stream text reaches the tool result", () => {
 	});
 });
 
-// The tool docs promise `.fill()` on handles from tab.id()/tab.ref()/tab.waitFor();
-// raw puppeteer ElementHandles only expose `.type()`. `input.fill is not a function`
-// was a live failure.
-describe("browser handle enrichment — fill()", () => {
-	it("adds a fill() that clears the current value before typing", async () => {
-		const node = { value: "old", focused: false };
-		const stub = {
-			evaluate: async (fn: (el: unknown) => unknown) =>
-				fn({
-					get value() {
-						return node.value;
+function fillableStub() {
+	const node = { value: "old", focused: false };
+	const stub = {
+		evaluate: async (fn: (el: unknown) => unknown) =>
+			fn({
+				get value() {
+					return node.value;
+				},
+				set value(v: string) {
+					node.value = v;
+				},
+				focus: () => {
+					node.focused = true;
+				},
+				matches: () => false,
+				getRootNode() {
+					return { activeElement: this };
+				},
+			}),
+		type: async () => {},
+		remoteObject: () => ({ objectId: "field" }),
+		frame: {
+			client: { send: async () => ({}) },
+			page: () => ({
+				keyboard: {
+					sendCharacter: async (text: string) => {
+						node.value += text;
 					},
-					set value(v: string) {
-						node.value = v;
-					},
-					focus: () => {
-						node.focused = true;
-					},
-					matches: () => false,
-				}),
-			frame: {
-				page: () => ({
-					keyboard: {
-						type: async (text: string) => {
-							node.value += text;
-						},
-					},
-				}),
-			},
-		} as unknown as ElementHandle;
-
-		await toActionableHandle(stub).fill("fresh");
-
-		expect(node.focused).toBe(true);
-		expect(node.value).toBe("fresh");
-	});
-});
+				},
+			}),
+		},
+	} as unknown as ElementHandle;
+	return { node, stub };
+}
 
 // Regression (#9535): handles from tab.id()/tab.ref()/tab.waitFor() used to return raw
 // puppeteer methods that ran outside the per-op guard, so a stalled `(await tab.id(n)).click()`
@@ -105,29 +102,32 @@ describe("browser handle enrichment — guarded actions", () => {
 	};
 
 	// handle.click() resolves a stable, unoccluded click point (boundingBox + the
-	// actionability probe), watches for the page receiving it, and then dispatches
-	// through the page mouse, so a stub stands in for those seams rather than a
-	// raw `click` method. The watch reports the click as delivered.
-	const clickableStub = (mouseClick: () => Promise<void>, extra: Record<string, unknown> = {}): ElementHandle =>
-		({
+	// actionability probe), checks the page has not replaced the element, watches
+	// for the page receiving the click, and then dispatches through the page mouse,
+	// so a stub stands in for those seams rather than a raw `click` method. The
+	// watch's in-page state reports the element attached and the click delivered.
+	// The element sits in the main frame, which outlives any press.
+	/** A clickable handle whose page's mouse press is `mousePress`; the move before it and the release succeed. */
+	const clickableStub = (mousePress: () => Promise<void>, extra: Record<string, unknown> = {}): ElementHandle => {
+		const page = {
+			mouse: { move: async () => {}, down: mousePress, up: async () => {} },
+			mainFrame: () => frame,
+		};
+		const frame = { page: () => page };
+		return {
 			boundingBox: async () => ({ x: 10, y: 10, width: 20, height: 20 }),
 			evaluate: async () => ({ ok: true, x: 20, y: 20 }),
-			evaluateHandle: async () => ({ evaluate: async () => true, dispose: async () => {} }),
-			frame: { page: () => ({ mouse: { click: mouseClick } }) },
+			evaluateHandle: async () => ({
+				evaluate: async (fn: (state: unknown) => unknown) =>
+					fn({ detached: false, delivered: () => true, stop: () => {} }),
+				dispose: async () => {},
+			}),
+			frame,
 			type: async () => {},
 			dispose: async () => {},
 			...extra,
-		}) as unknown as ElementHandle;
-
-	it("fails a stalled handle.click() fast with a named error instead of hanging", async () => {
-		const stalled = Promise.withResolvers<void>();
-		// never settles — a busy popup/navigation stall
-		const stub = clickableStub(() => stalled.promise);
-		const { guard, labels } = makeGuard(50);
-
-		await expect(toActionableHandle(stub, guard).click()).rejects.toThrow("handle.click() timed out after 50ms");
-		expect(labels).toEqual(["handle.click()"]);
-	});
+		} as unknown as ElementHandle;
+	};
 
 	it("invalidates a timed-out handle before rejecting and blocks a caught retry", async () => {
 		let clicks = 0;
@@ -145,12 +145,13 @@ describe("browser handle enrichment — guarded actions", () => {
 				},
 			},
 		);
-		const { guard } = makeGuard(50);
+		const { guard, labels } = makeGuard(50);
 		const handle = toActionableHandle(stub, guard, async () => {
 			cacheCleared = true;
 		});
 
 		await expect(handle.click()).rejects.toThrow("handle.click() timed out after 50ms");
+		expect(labels).toEqual(["handle.click()"]);
 		expect(disposed).toBe(true);
 		expect(cacheCleared).toBe(true);
 		await expect(handle.click()).rejects.toThrow("this handle was invalidated after handle.click() timed out");
@@ -165,7 +166,13 @@ describe("browser handle enrichment — guarded actions", () => {
 		const stub = {
 			type: async () => {},
 			evaluate: async (fn: (el: unknown) => unknown) => {
-				fn({ focus: () => {}, matches: () => false });
+				fn({
+					focus: () => {},
+					matches: () => false,
+					getRootNode() {
+						return { activeElement: this };
+					},
+				});
 			},
 			frame: {
 				page: () => ({
@@ -211,61 +218,25 @@ describe("browser handle enrichment — guarded actions", () => {
 		expect(labels).toEqual(["handle.drag()"]);
 	});
 
-	it("guards drag and touch input methods, not just click/type", async () => {
-		const makeStalled = (method: string): ElementHandle =>
-			({
-				[method]: () => Promise.withResolvers<void>().promise, // stalled CDP input
-				type: async () => {},
-				evaluate: async () => {},
-				dispose: async () => {},
-			}) as unknown as ElementHandle;
+	it.each(["drag", "touchStart"])("times out a stalled handle.%s()", async method => {
+		const stub = {
+			[method]: () => Promise.withResolvers<void>().promise,
+			type: async () => {},
+			evaluate: async () => {},
+			dispose: async () => {},
+		} as unknown as ElementHandle;
 		const { guard, labels } = makeGuard(50);
-
-		const drag = toActionableHandle(makeStalled("drag"), guard) as unknown as Record<string, () => Promise<void>>;
-		await expect(drag.drag!()).rejects.toThrow("handle.drag() timed out after 50ms");
-		const touch = toActionableHandle(makeStalled("touchStart"), guard) as unknown as Record<
-			string,
-			() => Promise<void>
-		>;
-		await expect(touch.touchStart!()).rejects.toThrow("handle.touchStart() timed out after 50ms");
-		expect(labels).toEqual(["handle.drag()", "handle.touchStart()"]);
+		const handle = toActionableHandle(stub, guard) as unknown as Record<string, () => Promise<void>>;
+		await expect(handle[method]!()).rejects.toThrow(`handle.${method}() timed out after 50ms`);
+		expect(labels).toEqual([`handle.${method}()`]);
 	});
 
-	it("runs the guarded fill as a single op without re-entering the wrapped type()", async () => {
-		const node = { value: "old", focused: false };
-		const stub = {
-			evaluate: async (fn: (el: unknown) => unknown) =>
-				fn({
-					get value() {
-						return node.value;
-					},
-					set value(v: string) {
-						node.value = v;
-					},
-					focus: () => {
-						node.focused = true;
-					},
-					matches: () => false,
-				}),
-			type: async () => {},
-			frame: {
-				page: () => ({
-					keyboard: {
-						type: async (text: string) => {
-							node.value += text;
-						},
-					},
-				}),
-			},
-		} as unknown as ElementHandle;
+	it.each([true, false])("clears the focused field when filling (operation guard: %p)", async guarded => {
+		const { node, stub } = fillableStub();
 		const { guard, labels } = makeGuard(1_000);
-
-		await toActionableHandle(stub, guard).fill("fresh");
-
-		expect(node.value).toBe("fresh");
-		expect(node.focused).toBe(true);
-		// fill() drives the signal-aware typer internally, so it is guarded once, not nested.
-		expect(labels).toEqual(["handle.fill()"]);
+		await toActionableHandle(stub, guarded ? guard : undefined).fill("fresh");
+		expect(node).toEqual({ value: "fresh", focused: true });
+		expect(labels).toEqual(guarded ? ["handle.fill()"] : []);
 	});
 
 	it("rewraps a cached handle from its original methods for each browser run", async () => {

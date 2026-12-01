@@ -81,12 +81,19 @@ export const messageDefs = {
 		"cttl?": JSON_OBJECT,
 		"server?": JSON_OBJECT,
 		"credits?": JSON_OBJECT,
+		"aiu?": JSON_OBJECT,
+		"aiuMissing?": doc("boolean", "The model reports AI credits and this call's billing frame never arrived."),
 		cost: "UsageCost",
 	},
 
+	ParentIrc: doc(
+		{ from: doc("string", "Sending parent agent id."), body: doc("string", "Message body as the parent wrote it.") },
+		"Parent-agent IRC message carried by a steer; render it instead of the model-facing `content` envelope.",
+	),
 	UserMessage: {
 		role: "'user'",
 		content: "MessageContent",
+		"parentIrc?": "ParentIrc",
 		"synthetic?": "boolean",
 		"steering?": "boolean",
 		"liveSteered?": "boolean",
@@ -134,6 +141,7 @@ export const messageDefs = {
 		"attribution?": "Attribution",
 		"prunedAt?": "number",
 		"useless?": "boolean",
+		"noop?": "boolean",
 		timestamp: "number",
 	},
 	BashExecutionMessage: {
@@ -167,6 +175,7 @@ export const messageDefs = {
 		"details?": "unknown",
 		"attribution?": "Attribution",
 		timestamp: "number",
+		"excludeFromContext?": "boolean",
 	},
 	HookMessage: {
 		role: "'hookMessage'",

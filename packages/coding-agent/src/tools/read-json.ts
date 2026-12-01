@@ -3,9 +3,16 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { Shell } from "@oh-my-pi/pi-natives";
-import type { ReadToolDetails } from "@oh-my-pi/pi-tui/tools/read";
-import { DEFAULT_MAX_LINES, truncateHead, truncateMiddle, truncateTail } from "@oh-my-pi/pi-tui/tools/streaming-output";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import type { ReadToolDetails } from "./details/read";
+import {
+	DEFAULT_MAX_BYTES,
+	DEFAULT_MAX_LINES,
+	truncateHead,
+	truncateHeadBytes,
+	truncateMiddle,
+	truncateTail,
+} from "./streaming-output";
+import { ToolError } from "./tool-errors";
 import {
 	IMAGE_METADATA_HEADER_BYTES,
 	isEnoent,
@@ -17,6 +24,7 @@ import {
 import { peekFile } from "@oh-my-pi/pi-utils/peek-file";
 import type { ToolSession } from "../sdk";
 import { quotePosixArgument } from "../utils/shell-quote";
+import { resolveArtifactSpillThreshold } from "./output-meta";
 import { resolveReadPath } from "./path-utils";
 import { buildInMemorySelectorResult, prependSuffixResolutionNotice, toReadTruncationStats } from "./read-format";
 import {
@@ -51,14 +59,14 @@ const MAX_QUERY_CAPTURE_CHARS = 5 * 1024 * 1024;
 const JSON_QUERY_TIMEOUT_MS = 30_000;
 /**
  * Aborting a shell run costs a reader grace period (hundreds of ms), while a
- * filled page usually means jaq is about to exit; let it finish first.
+ * filled page usually means jq is about to exit; let it finish first.
  */
 const PAGE_FULL_ABORT_DELAY_MS = 50;
-/** jaq interpolates the offending value into a diagnostic; middle-eliding each line keeps its reason and key. */
+/** jq interpolates the offending value into a diagnostic; middle-eliding each line keeps its reason and key. */
 const JSON_QUERY_ERROR_LINE_MAX_BYTES = 512;
 /** Bounds the jq stderr quoted in a result; the tail keeps the error after any `debug` lines. */
 const JSON_QUERY_ERROR_MAX_BYTES = 8 * 1024;
-/** jaq's default pretty-print indent. */
+/** jq's default pretty-print indent. */
 const PRETTY_INDENT = "  ";
 
 function boundJqStderr(stderr: string): string {
@@ -158,7 +166,7 @@ function stringEnd(text: string, open: number): number {
 }
 
 /**
- * Lays out one compact JSON value the way jaq pretty-prints it. Works on the
+ * Lays out one compact JSON value the way jq pretty-prints it. Works on the
  * text, so number literals beyond f64 precision stay verbatim.
  */
 function prettyJson(compact: string): string {
@@ -261,12 +269,12 @@ async function readStderr(stderrPath: string): Promise<string> {
 }
 
 /**
- * Runs the bundled jaq over `filePath` and captures stdout; stderr goes to a
+ * Runs the shell's builtin jq over `filePath` and captures stdout; stderr goes to a
  * temp file so diagnostics never mix into result values. Capture stops at
  * {@link MAX_QUERY_CAPTURE_CHARS} or after `stopAfterLines` newlines.
  *
- * Like jq, jaq reports an input that fails and goes on with the rest, exiting
- * 0 unless the last input failed; `stderr` carries those reports.
+ * jq reports an input that fails and goes on with the rest, exiting 0 unless
+ * the last input failed; `stderr` carries those reports.
  *
  * @throws ToolError when jq fails, times out, or the caller aborts.
  */
@@ -280,8 +288,8 @@ async function runJq(
 	throwIfAborted(signal);
 
 	const stderrPath = path.join(os.tmpdir(), `omp-jq-${crypto.randomUUID()}.err`);
-	// jaq parses any argument starting with `-` as flags even when shell-quoted;
-	// `--` keeps filters such as `-.price` positional.
+	// `--` keeps filters such as `-.price` positional, even where jq would
+	// read them as options.
 	const command = `jq ${flags.join(" ")} -- ${quotePosixArgument(query)} ${quotePosixArgument(filePath)} 2>${quotePosixArgument(stderrPath)}`;
 
 	let output = "";
@@ -339,13 +347,13 @@ function withStderr(text: string, stderr: string): string {
 }
 
 /**
- * Evaluates `selector.query` over `filePath` with the bundled jaq.
+ * Evaluates `selector.query` over `filePath` with the shell's builtin jq.
  *
- * Without a page, returns jaq's output verbatim (minus the final newline).
- * With one, jaq runs compact so each line is exactly one value and stops once
+ * Without a page, returns jq's output verbatim (minus the final newline).
+ * With one, jq runs compact so each line is exactly one value and stops once
  * the page plus one lookahead value is captured; a single array result pages
  * its elements instead. Values are re-rendered from text, never reparsed.
- * Anything jaq wrote to stderr leads the result.
+ * Anything jq wrote to stderr leads the result.
  *
  * @throws ToolError on jq errors and timeouts, or when the values before the
  * requested page exceed the capture cap.
@@ -367,7 +375,7 @@ export async function executeJsonQuery(
 		stopAfterLines: page.offset + page.limit + 1,
 	});
 	const values = output.split("\n");
-	// jaq ends every compact value with a newline; text after the last one is a cut-off value.
+	// jq ends every compact value with a newline; text after the last one is a cut-off value.
 	const tail = values.pop();
 	if (tail && !stopped) values.push(tail);
 	if (stopped === "capture-cap" && values.length <= page.offset) {
@@ -390,11 +398,9 @@ export interface ResolvedJsonReadPath {
 }
 
 /** An already-bounded virtual text resource, queried locally without exposing scratch paths. */
-export interface ResolvedJsonReadResource {
-	url: string;
+export type ResolvedJsonReadResource = {
 	content: string;
-	selector: JsonSelector;
-}
+} & (ResolvedJsonReadPath | { url: string; selector: JsonSelector });
 
 /**
  * Resolves `file?q=…` to an existing non-image file, falling back to a unique
@@ -411,7 +417,7 @@ export async function resolveJsonReadPath(
 	const selector = parseJsonSelector(target.queryString);
 	if (!selector) return null;
 
-	const absolutePath = resolveReadPath(target.jsonPath, session.cwd);
+	const absolutePath = await resolveReadPath(target.jsonPath, session.cwd);
 	// A `.json`/`.jsonl`/`.ndjson` name always admits; any other name (a backup, an
 	// extensionless file) admits only when it opens like JSON, so `?q=` on a video,
 	// SVG, PDF or raster image keeps its vision-question route.
@@ -462,7 +468,7 @@ export async function readJson(
 	};
 
 	let queryOutput: string;
-	if ("url" in resolvedJsonPath) {
+	if ("content" in resolvedJsonPath) {
 		await using scratch = await TempDir.create("@omp-read-json-");
 		const inputPath = scratch.join("input.json");
 		await Bun.write(inputPath, resolvedJsonPath.content);
@@ -486,13 +492,29 @@ export async function readJson(
 		}
 	}
 
-	const truncation = truncateHead(output, { maxLines: DEFAULT_MAX_LINES });
+	// A spill of an already-cut preview would advertise the prefix as the full query result.
+	const maxBytes = Math.min(DEFAULT_MAX_BYTES, resolveArtifactSpillThreshold(session.settings));
+	let truncation = truncateHead(output, { maxLines: DEFAULT_MAX_LINES, maxBytes });
+	if (truncation.firstLineExceedsLimit) {
+		// truncateHead keeps nothing when the first line alone is over budget; show its
+		// UTF-8-safe byte prefix as one partial line instead of an empty result.
+		const newline = output.indexOf("\n");
+		const firstLine = newline === -1 ? output : output.slice(0, newline);
+		const snippet = truncateHeadBytes(firstLine, maxBytes);
+		truncation = {
+			...truncation,
+			content: snippet.text,
+			totalBytes: Buffer.byteLength(firstLine, "utf-8"),
+			outputLines: snippet.bytes > 0 ? 1 : 0,
+			outputBytes: snippet.bytes,
+		};
+	}
 	details.truncation = truncation.truncated ? toReadTruncationStats(truncation) : undefined;
 	const resultBuilder = toolResult<ReadToolDetails>(details).text(truncation.content);
 	if (resource) resultBuilder.sourceInternal(resource.url);
 	else if (file) resultBuilder.sourcePath(file.absolutePath);
 	if (truncation.truncated) {
-		resultBuilder.truncation(truncation, { direction: "head" });
+		resultBuilder.truncation(truncation, { direction: "head", maxBytes });
 	}
 
 	return resultBuilder.done();

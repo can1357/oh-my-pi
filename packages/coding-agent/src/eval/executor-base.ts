@@ -1,8 +1,14 @@
-import { logger } from "@oh-my-pi/pi-utils";
+import { logger, toError } from "@oh-my-pi/pi-utils";
 import { Settings } from "../config/settings";
-import { type OutputArtifactError, OutputSink } from "@oh-my-pi/pi-tui/tools/streaming-output";
-import { statusEventKey } from "@oh-my-pi/pi-tui/tools/eval";
+import {
+	type ArtifactAllocator,
+	type OutputArtifactError,
+	OutputSink,
+	type OutputSummary,
+} from "../tools/streaming-output";
+import { statusEventKey } from "../tools/details/eval";
 import type { ToolSession } from "../tools";
+import { ToolAbortError } from "../tools/tool-errors";
 import {
 	resolveOutputMaxColumns,
 	resolveOutputSinkArtifactMaxBytes,
@@ -11,7 +17,6 @@ import {
 import { EVAL_TIMEOUT_PAUSE_OP, EVAL_TIMEOUT_RESUME_OP, isEvalTimeoutControlEvent } from "./bridge-timeout";
 import type { JsStatusEvent } from "./js/shared/types";
 import { registerPyToolBridge } from "./py/tool-bridge";
-import { getActiveEvalShadowCell } from "./speculation/runtime-context";
 import type { EvalDisplayOutput } from "./types";
 
 /**
@@ -29,6 +34,13 @@ export class EvalKernelNotRunningError extends Error {
 		);
 		this.name = "EvalKernelNotRunningError";
 	}
+}
+
+/** The error an aborted kernel call reports: the signal's own reason (`Interrupted by user`, …) or `fallback`. */
+export function abortReasonError(reason: unknown, fallback: string): Error {
+	if (reason instanceof Error) return reason;
+	if (typeof reason === "string") return new ToolAbortError(reason);
+	return new ToolAbortError(fallback);
 }
 
 /**
@@ -72,28 +84,94 @@ export interface KernelExecutorBaseOptions {
 	signal?: AbortSignal;
 	onStatus?: (event: JsStatusEvent) => void;
 	emitStatus?: (event: JsStatusEvent) => void;
+	/** Shows the user `out://` replies of the cell's bridged tool calls; absent, those calls are refused. */
+	onReply?: (text: string) => void;
 	toolSession?: ToolSession;
+	parentToolCallId?: string;
 	bridgeSessionId?: string;
-	artifactId?: string;
-	artifactPath?: string;
+	allocateArtifact?: ArtifactAllocator;
+	/** Set by the kernel session registry; true when this cell is the first on a replacement for a dead kernel. */
+	claimKernelRestartNotice?: () => boolean;
 }
 
-/** Normalised execution result produced by {@link executeWithKernelBase}. */
-export interface KernelExecutionResult {
+/** Output of one eval cell, common to the JS VM and Python kernel executors. */
+export interface EvalCellResult {
+	/** Combined stdout + stderr output (sanitized, possibly truncated) */
 	output: string;
+	/** Execution exit code (0 ok, 1 error, undefined if cancelled) */
 	exitCode: number | undefined;
+	/** Whether the execution was cancelled via signal */
 	cancelled: boolean;
+	/** Whether the output was truncated */
 	truncated: boolean;
-	artifactId: string | undefined;
+	/** Artifact ID if full output was saved to artifact storage */
+	artifactId?: string;
 	/** Bytes the artifact cap dropped from the saved file's middle (the artifact is a head/tail sample). */
 	artifactElidedBytes?: number;
 	artifactError?: OutputArtifactError;
+	/** Total number of lines in the output stream */
 	totalLines: number;
+	/** Total number of bytes in the output stream */
 	totalBytes: number;
+	/** Number of lines included in the output text */
 	outputLines: number;
+	/** Number of bytes included in the output text */
 	outputBytes: number;
+	/** Images, views and status events the cell emitted, in order */
 	displayOutputs: EvalDisplayOutput[];
+}
+
+/** Normalised execution result produced by {@link executeWithKernelBase}. */
+export interface KernelExecutionResult extends EvalCellResult {
+	artifactId: string | undefined;
+	/** Whether stdin was requested */
 	stdinRequested: boolean;
+}
+
+/**
+ * Settles session resets before a cell runs. With `reset`, starts it unless one is already in flight for
+ * `sessionKey` (concurrent resets coalesce: the in-flight one already yields a fresh context); without it, only
+ * waits for an in-flight reset so the cell runs on the rebuilt context.
+ */
+export function settleSessionReset(
+	resettingSessions: Map<string, Promise<void>>,
+	sessionKey: string,
+	reset?: () => Promise<unknown>,
+): Promise<void> | undefined {
+	const inFlight = resettingSessions.get(sessionKey);
+	if (inFlight) return inFlight.catch(() => undefined);
+	if (!reset) return;
+	const resetPromise = reset().then(() => undefined);
+	resettingSessions.set(sessionKey, resetPromise);
+	return resetPromise.finally(() => resettingSessions.delete(sessionKey));
+}
+
+/** Project a drained output sink plus the cell's outcome onto a {@link KernelExecutionResult}. */
+function kernelResultFromDump(
+	dumped: OutputSummary,
+	displayOutputs: EvalDisplayOutput[],
+	outcome: { exitCode: number | undefined; cancelled: boolean; stdinRequested: boolean },
+): KernelExecutionResult {
+	return {
+		exitCode: outcome.exitCode,
+		cancelled: outcome.cancelled,
+		truncated: dumped.truncated,
+		output: dumped.output,
+		artifactId: dumped.artifactId ?? undefined,
+		artifactElidedBytes: dumped.artifactElidedBytes,
+		artifactError: dumped.artifactError,
+		totalLines: dumped.totalLines,
+		totalBytes: dumped.totalBytes,
+		outputLines: dumped.outputLines,
+		outputBytes: dumped.outputBytes,
+		displayOutputs,
+		stdinRequested: outcome.stdinRequested,
+	};
+}
+
+/** Opens the first cell run on a replacement runtime: what earlier cells defined is gone. */
+export function formatKernelRestartNotice(runtimeLabel: string): string {
+	return `[${runtimeLabel} restarted; earlier state gone]`;
 }
 
 /** Minimal kernel surface the base executor drives, satisfied by every backend kernel. */
@@ -133,27 +211,47 @@ export function getRemainingTimeoutMs(deadlineMs?: number): number | undefined {
 	return deadlineMs - Date.now();
 }
 
-export function isCancellationError(error: unknown, cancelledErrorClass: CancelledErrorClass): boolean {
-	return (
-		error instanceof cancelledErrorClass ||
-		(typeof DOMException !== "undefined" &&
-			error instanceof DOMException &&
-			(error.name === "AbortError" || error.name === "TimeoutError")) ||
-		(error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError"))
-	);
+/** What can ask for a cell to stop: the caller's (or the cell's own) abort signal, and the caller's deadline. */
+export interface CancellationRequest {
+	signal?: AbortSignal;
+	deadlineMs?: number;
 }
 
+/**
+ * Whether `error` ended the cell because a cancellation was requested: it is
+ * the executor's own cancelled error (thrown only on an abort or a passed
+ * deadline), or the request's signal aborted, or its deadline has passed. The
+ * error's name proves nothing: a kernel's own startup budget, a transport's
+ * request timeout and the user's code all throw errors named "AbortError" or
+ * "TimeoutError" that nobody asked for, and those are failures to report
+ * with their text, not cancellations.
+ */
+export function isCancellationError(
+	error: unknown,
+	cancelledErrorClass: CancelledErrorClass,
+	request: CancellationRequest,
+): boolean {
+	if (error instanceof cancelledErrorClass) return true;
+	if (request.signal?.aborted) return true;
+	const remainingMs = getRemainingTimeoutMs(request.deadlineMs);
+	return remainingMs !== undefined && remainingMs <= 0;
+}
+
+/** For a cancellation (see {@link isCancellationError}): whether it was a timeout rather than an abort. */
 export function isTimedOutCancellation(
 	error: unknown,
 	cancelledErrorClass: CancelledErrorClass,
 	signal?: AbortSignal,
+	deadlineMs?: number,
 ): boolean {
 	if (error instanceof cancelledErrorClass) return error.timedOut;
 	if (typeof DOMException !== "undefined" && error instanceof DOMException) return error.name === "TimeoutError";
 	if (error instanceof Error && error.name === "TimeoutError") return true;
 	const reason = signal?.reason;
 	if (typeof DOMException !== "undefined" && reason instanceof DOMException) return reason.name === "TimeoutError";
-	return reason instanceof Error ? reason.name === "TimeoutError" : false;
+	if (reason instanceof Error) return reason.name === "TimeoutError";
+	const remainingMs = getRemainingTimeoutMs(deadlineMs);
+	return remainingMs !== undefined && remainingMs <= 0;
 }
 
 export async function waitForPromiseWithCancellation<T>(
@@ -405,6 +503,12 @@ export interface SessionOwners {
 	hasFallbackOwner: boolean;
 }
 
+/** Narrows owner-scoped retained-kernel disposal. */
+export interface DisposeByOwnerOptions {
+	/** Sessions with this (language-namespaced) session id keep their kernel and owner registration. */
+	keepSessionId?: string;
+}
+
 // ---------------------------------------------------------------------------
 // Base executor implementation
 // ---------------------------------------------------------------------------
@@ -445,8 +549,7 @@ export async function executeWithKernelBase<
 	const settings = await Settings.init();
 	const sink = new OutputSink({
 		onChunk: options?.onChunk,
-		artifactPath: options?.artifactPath,
-		artifactId: options?.artifactId,
+		allocateArtifact: options?.allocateArtifact,
 		headBytes: resolveOutputSinkHeadBytes(settings),
 		artifactMaxBytes: resolveOutputSinkArtifactMaxBytes(settings),
 		maxColumns: resolveOutputMaxColumns(settings),
@@ -499,17 +602,23 @@ export async function executeWithKernelBase<
 		options?.toolSession && options?.bridgeSessionId
 			? registerPyToolBridge(options.bridgeSessionId, runId, {
 					toolSession: options.toolSession,
+					parentToolCallId: options.parentToolCallId,
 					signal: options.signal,
+					cellTimeoutMs: executionTimeoutMs ?? options.idleTimeoutMs ?? 0,
 					shieldedSignal: abortShield.signal,
 					emitStatus,
-					shadowCell: getActiveEvalShadowCell(),
+					onReply: options.onReply,
 					abortRequested: () => {
 						return abortShield.abortRequested;
 					},
 				})
 			: null;
 
+	const restartNotice = options?.claimKernelRestartNotice?.()
+		? formatKernelRestartNotice(`${errorLogLabel} kernel`)
+		: undefined;
 	try {
+		if (restartNotice) sink.push(`${restartNotice}\n`);
 		if (remainingMs !== undefined && remainingMs <= 0) {
 			throw new cancelledErrorClass(true);
 		}
@@ -529,86 +638,48 @@ export async function executeWithKernelBase<
 			const annotation = timedOut
 				? formatKernelTimeoutAnnotation(executionTimeoutMs ?? options?.idleTimeoutMs, result.kernelKilled ?? false)
 				: result.kernelKilled && !abortShield.abortRequested
-					? "Kernel died during execution; completion is uncertain. The cell was not replayed; check for partial side effects before retrying."
+					? "kernel died mid-cell; completion uncertain, not replayed"
 					: undefined;
-			const dumped = await sink.dump(annotation);
-			return {
+			return kernelResultFromDump(await sink.dump(annotation), displayOutputs, {
 				exitCode: undefined,
 				cancelled: true,
-				truncated: dumped.truncated,
-				output: dumped.output,
-				artifactId: dumped.artifactId ?? undefined,
-				artifactElidedBytes: dumped.artifactElidedBytes,
-				artifactError: dumped.artifactError,
-				totalLines: dumped.totalLines,
-				totalBytes: dumped.totalBytes,
-				outputLines: dumped.outputLines,
-				outputBytes: dumped.outputBytes,
-				displayOutputs,
 				stdinRequested: !!result.stdinRequested,
-			};
+			});
 		}
 
 		if (result.stdinRequested) {
-			const dumped = await sink.dump("Kernel requested stdin; interactive input is not supported.");
-			return {
+			return kernelResultFromDump(await sink.dump("stdin unsupported"), displayOutputs, {
 				exitCode: 1,
 				cancelled: false,
-				truncated: dumped.truncated,
-				output: dumped.output,
-				artifactId: dumped.artifactId ?? undefined,
-				artifactElidedBytes: dumped.artifactElidedBytes,
-				artifactError: dumped.artifactError,
-				totalLines: dumped.totalLines,
-				totalBytes: dumped.totalBytes,
-				outputLines: dumped.outputLines,
-				outputBytes: dumped.outputBytes,
-				displayOutputs,
 				stdinRequested: true,
-			};
+			});
 		}
 
-		const exitCode = result.status === "ok" ? 0 : 1;
-		const dumped = await sink.dump();
-		return {
-			exitCode,
+		return kernelResultFromDump(await sink.dump(), displayOutputs, {
+			exitCode: result.status === "ok" ? 0 : 1,
 			cancelled: false,
-			truncated: dumped.truncated,
-			output: dumped.output,
-			artifactId: dumped.artifactId ?? undefined,
-			artifactElidedBytes: dumped.artifactElidedBytes,
-			artifactError: dumped.artifactError,
-			totalLines: dumped.totalLines,
-			totalBytes: dumped.totalBytes,
-			outputLines: dumped.outputLines,
-			outputBytes: dumped.outputBytes,
-			displayOutputs,
 			stdinRequested: false,
-		};
+		});
 	} catch (err) {
-		if (isCancellationError(err, cancelledErrorClass) || abortShield.abortRequested || abortShield.signal?.aborted) {
-			const timedOut = abortShield.timedOut || isTimedOutCancellation(err, cancelledErrorClass, abortShield.signal);
+		if (
+			isCancellationError(err, cancelledErrorClass, { signal: abortShield.signal, deadlineMs }) ||
+			abortShield.abortRequested
+		) {
+			const timedOut =
+				abortShield.timedOut || isTimedOutCancellation(err, cancelledErrorClass, abortShield.signal, deadlineMs);
 			const dumped = await sink.dump(
 				timedOut ? formatTimeoutAnnotation(executionTimeoutMs ?? options?.idleTimeoutMs) : undefined,
 			);
-			return {
+			return kernelResultFromDump(dumped, displayOutputs, {
 				exitCode: undefined,
 				cancelled: true,
-				truncated: dumped.truncated,
-				output: dumped.output,
-				artifactId: dumped.artifactId ?? undefined,
-				artifactElidedBytes: dumped.artifactElidedBytes,
-				artifactError: dumped.artifactError,
-				totalLines: dumped.totalLines,
-				totalBytes: dumped.totalBytes,
-				outputLines: dumped.outputLines,
-				outputBytes: dumped.outputBytes,
-				displayOutputs,
 				stdinRequested: false,
-			};
+			});
 		}
-		const error = err instanceof Error ? err : new Error(String(err));
+		const error = toError(err);
 		logger.error(`${errorLogLabel} execution failed`, { error: error.message });
+		// The notice was claimed for this cell; a thrown error drops streamed output, so carry it here.
+		if (restartNotice) error.message = `${restartNotice}\n${error.message}`;
 		throw error;
 	} finally {
 		await sink.dispose();

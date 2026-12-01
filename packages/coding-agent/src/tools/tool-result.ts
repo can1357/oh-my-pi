@@ -1,12 +1,11 @@
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
-import type { OutputSummary, TruncationResult } from "@oh-my-pi/pi-tui/tools/streaming-output";
-import type { OutputMeta } from "@oh-my-pi/pi-tui/tools/output-meta";
-import type { LimitsInput, TruncationMetaInput, TruncationSummaryOptions, TruncationTextOptions } from "./output-meta";
+import type { OutputSummary, TruncationResult } from "./streaming-output";
+import type { MinimizedMeta, OutputMeta } from "./output-meta-format";
+import type { LimitsInput, TruncationMetaInput, TruncationSummaryOptions } from "./output-meta";
 import { outputMeta } from "./output-meta";
 
 type ToolContent = Array<TextContent | ImageContent>;
-
 type DetailsWithMeta = { meta?: OutputMeta };
 
 export class ToolResultBuilder<TDetails extends DetailsWithMeta> {
@@ -37,11 +36,6 @@ export class ToolResultBuilder<TDetails extends DetailsWithMeta> {
 
 	truncationFromSummary(summary: OutputSummary, options: TruncationSummaryOptions): this {
 		this.#meta.truncationFromSummary(summary, options);
-		return this;
-	}
-
-	truncationFromText(text: string, options: TruncationTextOptions): this {
-		this.#meta.truncationFromText(text, options);
 		return this;
 	}
 
@@ -76,6 +70,12 @@ export class ToolResultBuilder<TDetails extends DetailsWithMeta> {
 		return this;
 	}
 
+	/** Record the bash minimizer's rewrite of this output, when there was one. */
+	minimized(value: MinimizedMeta | undefined): this {
+		this.#meta.minimized(value);
+		return this;
+	}
+
 	/** Flag the result as a non-throwing failure (agent-loop surfaces it as a tool error). */
 	error(value = true): this {
 		this.#isError = value;
@@ -90,11 +90,8 @@ export class ToolResultBuilder<TDetails extends DetailsWithMeta> {
 
 	done(): AgentToolResult<TDetails> {
 		const meta = this.#meta.get();
-		if (meta) {
-			this.#details.meta = meta;
-		}
-		const hasDetails = Object.entries(this.#details).some(([, value]) => value !== undefined);
-
+		if (meta) this.#details.meta = meta;
+		const hasDetails = Object.values(this.#details).some(value => value !== undefined);
 		return {
 			content: this.#content,
 			details: hasDetails ? this.#details : undefined,

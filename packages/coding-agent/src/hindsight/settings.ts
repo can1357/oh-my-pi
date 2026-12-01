@@ -92,6 +92,20 @@ export const cfgHindsightScoping = register({
 	},
 });
 
+export const cfgHindsightGlobalScope = register({
+	id: "hindsight.globalScope",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "memory",
+		group: "Hindsight",
+		label: "Hindsight Global Scope",
+		description:
+			"Let retain and learn take scope: global, which stores a memory without the project tag so every project recalls it. Needs global or per-project-tagged scoping",
+		condition: "hindsightActive",
+	},
+});
+
 export const cfgHindsightBankMission = register({
 	id: "hindsight.bankMission",
 	env: "HINDSIGHT_BANK_MISSION",
@@ -266,6 +280,42 @@ export const cfgHindsightMentalModelAutoSeed = register({
 		description:
 			"At session start, create any built-in mental models (project-conventions, project-decisions, user-preferences) that do not yet exist on the bank.",
 		condition: "hindsightActive",
+	},
+});
+
+/** Hindsight's accepted `max_tokens` range for mental-model create/update. */
+const MENTAL_MODEL_MAX_TOKENS_MIN = 256;
+const MENTAL_MODEL_MAX_TOKENS_MAX = 8192;
+
+function isMentalModelMaxTokens(value: unknown): value is number {
+	return (
+		typeof value === "number" &&
+		Number.isInteger(value) &&
+		value >= MENTAL_MODEL_MAX_TOKENS_MIN &&
+		value <= MENTAL_MODEL_MAX_TOKENS_MAX
+	);
+}
+
+/**
+ * Server-side completion budget for reflect/refresh of auto-seeded mental models; overrides each
+ * built-in seed's `max_tokens` when set. Applied only when a model is created (seeding is create-only).
+ */
+export const cfgHindsightMentalModelMaxTokens = register({
+	id: "hindsight.mentalModelMaxTokens",
+	env: {
+		name: "HINDSIGHT_MENTAL_MODEL_MAX_TOKENS",
+		parse: raw => {
+			const value = parseEnvInteger(raw);
+			return isMentalModelMaxTokens(value) ? value : undefined;
+		},
+	},
+	type: "number",
+	default: undefined,
+	validate: raw => {
+		if (raw === undefined || raw === null || isMentalModelMaxTokens(raw)) return;
+		throw new Error(
+			`Invalid hindsight.mentalModelMaxTokens: expected an integer from ${MENTAL_MODEL_MAX_TOKENS_MIN} to ${MENTAL_MODEL_MAX_TOKENS_MAX}, got ${Bun.inspect(raw)}.`,
+		);
 	},
 });
 

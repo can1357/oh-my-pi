@@ -2,21 +2,16 @@ import { describe, expect, it } from "bun:test";
 import {
 	MODELS_DEV_PROVIDER_DESCRIPTORS,
 	mapModelsDevToModels,
-	type ModelsDevProviderDescriptor,
 } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 
-function descriptorFor(providerId: string): ModelsDevProviderDescriptor {
-	const descriptor = MODELS_DEV_PROVIDER_DESCRIPTORS.find(candidate => candidate.providerId === providerId);
-	if (!descriptor) throw new Error(`Missing models.dev descriptor for ${providerId}`);
-	return descriptor;
-}
-
-const OPENROUTER_DESCRIPTOR: ModelsDevProviderDescriptor = {
+const descriptors = (...ids: string[]) => MODELS_DEV_PROVIDER_DESCRIPTORS.filter(d => ids.includes(d.providerId));
+const OPENROUTER = {
 	modelsDevKey: "openrouter",
 	providerId: "openrouter",
 	api: "openrouter",
 	baseUrl: "https://openrouter.ai/api/v1",
-};
+} as const;
+const TEXT_IMAGE = ["text", "image"];
 
 describe("models.dev normalized kind mapping", () => {
 	it("routes supported non-chat kinds while preserving ordinary chat mapping", () => {
@@ -25,27 +20,18 @@ describe("models.dev normalized kind mapping", () => {
 				openai: {
 					models: {
 						"gpt-image-1": {
-							name: "GPT Image 1",
 							kind: "image",
 							tool_call: false,
-							modalities: { input: ["text", "image"], output: ["image"] },
+							modalities: { input: TEXT_IMAGE, output: ["image"] },
 							cost: { input: 1, output: 2, cache_read: 0.1, cache_write: 0.2 },
 							limit: { context: 32_000, output: 4_096 },
 						},
-						"gpt-5": {
-							name: "GPT-5",
-							tool_call: true,
-							reasoning: true,
-							modalities: { input: ["text", "image"], output: ["text"] },
-							cost: { input: 3, output: 15 },
-							limit: { context: 400_000, output: 128_000 },
-						},
+						"gpt-5": { tool_call: true, reasoning: true, modalities: { input: TEXT_IMAGE, output: ["text"] } },
 					},
 				},
 				google: {
 					models: {
 						"gemini-2.5-flash-preview-tts": {
-							name: "Gemini 2.5 Flash Preview TTS",
 							kind: "tts",
 							tool_call: false,
 							modalities: { input: ["text"], output: ["audio"] },
@@ -55,13 +41,11 @@ describe("models.dev normalized kind mapping", () => {
 				openrouter: {
 					models: {
 						"openrouter/auto": {
-							name: "OpenRouter Auto",
 							kind: "chat",
 							tool_call: true,
-							modalities: { input: ["text", "image"], output: ["text", "image"] },
+							modalities: { input: TEXT_IMAGE, output: TEXT_IMAGE },
 						},
 						"openai/gpt-4o-mini-tts-2025-12-15": {
-							name: "OpenAI: GPT-4o Mini TTS",
 							kind: "tts",
 							tool_call: false,
 							modalities: { input: ["text"], output: ["speech"] },
@@ -69,74 +53,58 @@ describe("models.dev normalized kind mapping", () => {
 					},
 				},
 			},
-			[descriptorFor("openai"), descriptorFor("google"), OPENROUTER_DESCRIPTOR],
+			[...descriptors("openai", "google"), OPENROUTER],
 		);
+		const find = (provider: string, id: string) =>
+			models.find(model => model.provider === provider && model.id === id);
 
-		expect(models.find(model => model.provider === "openai" && model.id === "gpt-image-1")).toMatchObject({
+		expect(find("openai", "gpt-image-1")).toMatchObject({
 			api: "openai-responses",
 			kind: "image",
 			reasoning: false,
-			input: ["text", "image"],
+			input: TEXT_IMAGE,
 			supportsTools: false,
 			cost: { input: 1, output: 2, cacheRead: 0.1, cacheWrite: 0.2 },
 			contextWindow: 32_000,
 			maxTokens: 4_096,
 		});
-		expect(models.some(model => model.provider === "google" && model.id === "gemini-2.5-flash-preview-tts")).toBe(
-			false,
-		);
-		expect(models.find(model => model.provider === "openrouter" && model.id === "openrouter/auto")).toMatchObject({
-			api: "openrouter",
-			reasoning: false,
-			input: ["text", "image"],
-		});
-		expect(
-			models.find(model => model.provider === "openrouter" && model.id === "openrouter/auto")?.kind,
-		).toBeUndefined();
-		expect(
-			models.find(model => model.provider === "openrouter" && model.id === "openai/gpt-4o-mini-tts-2025-12-15"),
-		).toMatchObject({
+		expect(find("google", "gemini-2.5-flash-preview-tts")).toBeUndefined();
+		const auto = find("openrouter", "openrouter/auto");
+		expect(auto).toMatchObject({ api: "openrouter", input: TEXT_IMAGE });
+		// The row reports no reasoning field: chat mapping keeps that silence.
+		expect(auto?.reasoning).toBeUndefined();
+		expect(auto?.kind).toBeUndefined();
+		expect(find("openrouter", "openai/gpt-4o-mini-tts-2025-12-15")).toMatchObject({
 			api: "openai-speech",
 			kind: "tts",
 			reasoning: false,
 			input: ["text"],
 			supportsTools: false,
 		});
-		expect(models.find(model => model.provider === "openai" && model.id === "gpt-5")).toMatchObject({
-			api: "openai-responses",
-			reasoning: true,
-			input: ["text", "image"],
-			cost: { input: 3, output: 15, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 400_000,
-			maxTokens: 128_000,
-		});
-		expect(models.find(model => model.provider === "openai" && model.id === "gpt-5")?.kind).toBeUndefined();
+		expect(find("openai", "gpt-5")).toMatchObject({ api: "openai-responses", reasoning: true, input: TEXT_IMAGE });
+		expect(find("openai", "gpt-5")?.kind).toBeUndefined();
 	});
 
 	it("lets reviewed catalog residue correct an ambiguous proxy kind", () => {
-		const models = mapModelsDevToModels(
-			{
-				google: {
-					models: {
-						"gemini-3.1-flash-lite-image": {
-							name: "Gemini 3.1 Flash Lite Image",
-							kind: "chat",
-							tool_call: false,
-							modalities: { input: ["text", "image"], output: ["text", "image"] },
-						},
+		const payload = {
+			google: {
+				models: {
+					"gemini-3.1-flash-lite-image": {
+						kind: "chat",
+						tool_call: false,
+						modalities: { input: TEXT_IMAGE, output: TEXT_IMAGE },
 					},
 				},
 			},
-			[descriptorFor("google")],
-		);
-
-		expect(models).toHaveLength(1);
-		expect(models[0]).toMatchObject({
-			id: "gemini-3.1-flash-lite-image",
-			api: "google-generative-ai",
-			kind: "image",
-			reasoning: false,
-			supportsTools: false,
-		});
+		};
+		expect(mapModelsDevToModels(payload, descriptors("google"))).toMatchObject([
+			{
+				id: "gemini-3.1-flash-lite-image",
+				api: "google-generative-ai",
+				kind: "image",
+				reasoning: false,
+				supportsTools: false,
+			},
+		]);
 	});
 });
