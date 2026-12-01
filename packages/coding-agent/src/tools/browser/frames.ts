@@ -240,39 +240,41 @@ export function createFrameApi(frame: Frame, hooks: FrameApiHooks): BrowserFrame
 			return markHandled(Promise.reject(error));
 		}
 		const deadline = hooks.waitMs(options?.timeout);
-		return hooks.op(
-			call("waitForSelector", selector),
-			deadline,
-			async signal => {
-				const ref = parseAriaRefSelector(selector);
-				let handle: ElementHandle | null;
-				if (ref !== null) {
-					handle = await waitForSelectorHandle(() => resolveAriaRefHandle(frame, ref), options, signal);
-				} else if (options?.state === "detached") {
-					const normalized = hooks.normalizeSelector(selector);
-					await waitForDetached(() => frame.$(normalized), signal);
+		return hooks
+			.op(
+				call("waitForSelector", selector),
+				deadline,
+				async signal => {
+					const ref = parseAriaRefSelector(selector);
+					let handle: ElementHandle | null;
+					if (ref !== null) {
+						handle = await waitForSelectorHandle(() => resolveAriaRefHandle(frame, ref), options, signal);
+					} else if (options?.state === "detached") {
+						const normalized = hooks.normalizeSelector(selector);
+						await waitForDetached(() => frame.$(normalized), signal);
+						return true;
+					} else {
+						handle = await untilAborted(signal, () =>
+							frame.waitForSelector(hooks.normalizeSelector(selector), {
+								timeout: deadline,
+								visible: options?.visible,
+								hidden: options?.hidden,
+								signal,
+							}),
+						);
+					}
+					await handle?.dispose().catch(() => undefined);
 					return true;
-				} else {
-					handle = await untilAborted(signal, () =>
-						frame.waitForSelector(hooks.normalizeSelector(selector), {
-							timeout: deadline,
-							visible: options?.visible,
-							hidden: options?.hidden,
-							signal,
-						}),
-					);
-				}
-				await handle?.dispose().catch(() => undefined);
-				return true;
-			},
-			{
-				selector,
-				zeroMatchAfterMs:
-					options?.timeout === undefined && !options?.hidden && options?.state !== "detached"
-						? hooks.zeroMatchAfterMs
-						: undefined,
-			},
-		);
+				},
+				{
+					selector,
+					zeroMatchAfterMs:
+						options?.timeout === undefined && !options?.hidden && options?.state !== "detached"
+							? hooks.zeroMatchAfterMs
+							: undefined,
+				},
+			)
+			.catch(rethrowSelectorWaitError);
 	};
 	return {
 		click: (selector, options) => {

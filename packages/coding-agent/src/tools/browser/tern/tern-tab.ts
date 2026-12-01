@@ -4370,8 +4370,9 @@ export class TernFrame {
 		selector: string,
 		options?: { timeout?: number; visible?: boolean; hidden?: boolean },
 	): Promise<boolean> {
-		assertSelectorString(selector);
-		return (await this.#tab.waitForSelectorIn(selector, options, this.#path)) !== null;
+		return (
+			(await this.#tab.waitForSelectorIn(selector, options, this.#path).catch(rethrowSelectorWaitError)) !== null
+		);
 	}
 
 	/** Wait until a function or expression evaluated in the frame returns a truthy value, and resolve with it. */
