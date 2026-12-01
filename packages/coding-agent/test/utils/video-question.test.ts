@@ -320,7 +320,7 @@ describe("askVideoQuestion", () => {
 	it("keeps short or clipped videos static on Vertex even when an AI Studio key exists", async () => {
 		const stub = completion(geminiPayload);
 		const fetchImpl: FetchImpl = async () => {
-			throw new Error("a clipped question must not probe or upload");
+			throw new Error("a clipped question must not upload");
 		};
 		const result = await askVideoQuestion(
 			session([vertex, aiStudio]),
@@ -334,38 +334,32 @@ describe("askVideoQuestion", () => {
 		expect(result.model).toBe("google-vertex/gemini-3.8-flash");
 	});
 
-	it("routes an unclipped YouTube video by its length: short stays static, unreadable goes agentic", async () => {
-		const player = (body: unknown) => {
-			const fetchImpl: FetchImpl = async (input, init = {}) => {
-				const url = String(input);
-				if (url.startsWith("https://www.youtube.com/youtubei/v1/player")) return Response.json(body);
-				if (url.endsWith("/interactions") && init.method === "POST") {
-					return Response.json({
-						id: "int-2",
-						status: "completed",
-						usage: { total_input_tokens: 12, total_tool_use_tokens: 1253, total_output_tokens: 31 },
-						steps: [{ type: "model_output", content: [{ type: "text", text: "Elephants." }] }],
-					});
-				}
-				if (init.method === "DELETE") return new Response(null, { status: 200 });
-				throw new Error(`unexpected request ${url}`);
-			};
-			return fetchImpl;
+	it("sends an unclipped YouTube video agentic when an AI Studio model resolves, static otherwise", async () => {
+		const fetchImpl: FetchImpl = async (input, init = {}) => {
+			const url = String(input);
+			if (url.endsWith("/interactions") && init.method === "POST") {
+				return Response.json({
+					id: "int-2",
+					status: "completed",
+					usage: { total_input_tokens: 12, total_tool_use_tokens: 1253, total_output_tokens: 31 },
+					steps: [{ type: "model_output", content: [{ type: "text", text: "Elephants." }] }],
+				});
+			}
+			if (init.method === "DELETE") return new Response(null, { status: 200 });
+			throw new Error(`unexpected request ${url}`);
 		};
-		const ask = (fetchImpl: FetchImpl) =>
-			askVideoQuestion(
-				session([vertex, aiStudio]),
-				{ model: vertex, selectedPattern: undefined },
-				youtube(),
-				"?",
-				undefined,
-				{ completeImpl: completion(geminiPayload).fn, fetchImpl },
-			);
+		const ask = (models: Model<Api>[]) =>
+			askVideoQuestion(session(models), { model: vertex, selectedPattern: undefined }, youtube(), "?", undefined, {
+				completeImpl: completion(geminiPayload).fn,
+				fetchImpl,
+			});
 
-		expect((await ask(player({ videoDetails: { lengthSeconds: "120" } }))).mode).toBe("static");
-		// The player API answers LOGIN_REQUIRED without a length for many server IPs.
-		const unreadable = await ask(player({ playabilityStatus: { status: "LOGIN_REQUIRED" } }));
-		expect(unreadable).toMatchObject({ mode: "agentic", model: "google/gemini-3.8-flash", text: "Elephants." });
+		expect(await ask([vertex, aiStudio])).toMatchObject({
+			mode: "agentic",
+			model: "google/gemini-3.8-flash",
+			text: "Elephants.",
+		});
+		expect(await ask([vertex])).toMatchObject({ mode: "static", model: "google-vertex/gemini-3.8-flash" });
 	});
 
 	it("runs agentic on the cheapest AI Studio model when the static SKU has no AI Studio twin", async () => {
@@ -378,7 +372,6 @@ describe("askVideoQuestion", () => {
 		const created: unknown[] = [];
 		const fetchImpl: FetchImpl = async (input, init = {}) => {
 			const url = String(input);
-			if (url.startsWith("https://www.youtube.com/youtubei/v1/player")) return Response.json({});
 			if (url.endsWith("/interactions") && init.method === "POST") {
 				created.push(JSON.parse(String(init.body)));
 				return Response.json({

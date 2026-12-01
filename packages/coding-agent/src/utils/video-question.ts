@@ -41,10 +41,10 @@ export const INLINE_VIDEO_MAX_BYTES = 14 * 1024 * 1024;
 /** Files API per-file ceiling on the free tier. */
 const FILES_API_MAX_BYTES = 2 * 1024 * 1024 * 1024;
 /**
- * Unclipped videos at least this long take agentic processing when an AI Studio key can serve it.
- * A length that cannot be read (YouTube bot-walls its player API for many server IPs; no
- * ffprobe locally) counts as long unless the file fits inline: agentic costs a few thousand
- * tokens on any length, while a long video sent static can exhaust the context window.
+ * Unclipped local videos at least this long take agentic processing when an AI Studio key can
+ * serve it; unclipped YouTube links always do. A local length ffprobe cannot read counts as long
+ * unless the file fits inline: agentic costs a few thousand tokens on any length, while a long
+ * video sent static can exhaust the context window.
  */
 export const AGENTIC_MIN_DURATION_SEC = 600;
 const INTERACTION_POLL_MS = 5_000;
@@ -236,33 +236,6 @@ function resolveAgenticModel(session: ToolSession, staticModel: Model<Api>, pinn
 	return cheapest ?? candidates[0];
 }
 
-/** Video length from YouTube's player endpoint; undefined when it cannot be read. */
-async function youTubeDurationSeconds(
-	videoId: string,
-	fetchImpl: FetchImpl,
-	signal: AbortSignal | undefined,
-): Promise<number | undefined> {
-	try {
-		const response = await fetchImpl("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", {
-			method: "POST",
-			headers: { "Content-Type": "application/json", "User-Agent": "Mozilla/5.0" },
-			body: JSON.stringify({
-				context: { client: { clientName: "WEB", clientVersion: "2.20251120.01.00", hl: "en" } },
-				videoId,
-			}),
-			signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(10_000)]) : AbortSignal.timeout(10_000),
-		});
-		if (!response.ok) return undefined;
-		const body: unknown = await response.json();
-		const details = isRecord(body) && isRecord(body.videoDetails) ? body.videoDetails : undefined;
-		const seconds = Number(details?.lengthSeconds);
-		return Number.isFinite(seconds) && seconds > 0 ? seconds : undefined;
-	} catch {
-		if (signal?.aborted) throw signal.reason;
-		return undefined;
-	}
-}
-
 async function resolveApiKey(session: ToolSession, model: Model<Api>, signal: AbortSignal | undefined) {
 	const apiKey = session.modelRegistry?.resolver(model, session.getSessionId?.() ?? undefined);
 	const initialKey =
@@ -378,7 +351,6 @@ export async function askVideoQuestion(
 	signal: AbortSignal | undefined,
 	deps: VideoQuestionDeps = {},
 ): Promise<VideoQuestionResult> {
-	const fetchImpl = deps.fetchImpl ?? globalThis.fetch;
 	const timeoutMs = cfgReadVideoQuestionTimeoutMs.get(session.settings);
 	const timeoutSignal = timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined;
 	const effectiveSignal = timeoutSignal ? (signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal) : signal;
@@ -405,14 +377,13 @@ export async function askVideoQuestion(
 		if (!source.range) {
 			const agenticModel = resolveAgenticModel(session, model, selectedPattern !== undefined);
 			if (agenticModel) {
-				const durationSec =
-					source.kind === "file"
-						? source.durationSec
-						: await youTubeDurationSeconds(source.videoId, fetchImpl, effectiveSignal);
+				// YouTube has no sanctioned length API: an unclipped link counts as long, since agentic
+				// wastes little on a short video while static can cost far more on a long one.
 				const long =
-					durationSec === undefined
-						? source.kind === "youtube" || source.sizeBytes > INLINE_VIDEO_MAX_BYTES
-						: durationSec >= AGENTIC_MIN_DURATION_SEC;
+					source.kind === "youtube" ||
+					(source.durationSec === undefined
+						? source.sizeBytes > INLINE_VIDEO_MAX_BYTES
+						: source.durationSec >= AGENTIC_MIN_DURATION_SEC);
 				if (long) {
 					return await askAgentic(
 						session,
