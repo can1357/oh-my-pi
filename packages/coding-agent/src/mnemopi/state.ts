@@ -777,17 +777,15 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 	}
 
 	/**
-	 * What the transcript records for a fresh recall of `query`: the block as delivered, so a
-	 * later budget change cannot show a resumed turn memories the bookkeeping never saw, the
-	 * memories that block shows, and the query that chose their previews. One the budget cut
-	 * keeps only its visible prefix.
+	 * What the transcript records for a fresh recall: the block as delivered, so a later
+	 * budget change cannot show a resumed turn memories the bookkeeping never saw, and the
+	 * memories that block shows. One the budget cut keeps only its visible prefix.
 	 */
-	#deliveredRecall(recall: RecallBlock, budget: (block: string) => string, query: string): PersistedRecall {
+	#deliveredRecall(recall: RecallBlock, budget: (block: string) => string): PersistedRecall {
 		const delivered = recall.text ? budget(recall.text) : "";
 		const shown = delivered.replace(/…$/, "").length;
 		return {
 			text: delivered,
-			query,
 			memories: recall.memories.flatMap(({ id, text, offset, cut }): RecalledMemory[] => {
 				if (offset >= shown) return [];
 				const visible = shown - offset;
@@ -799,20 +797,11 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 
 	/**
 	 * Compares a reused recall's memories with the live store as the recall block would
-	 * show them now, previewed for the recall's `query`. Returns the model-facing note about
-	 * what changed since the model last heard, and the memories still current, or undefined
-	 * when nothing changed.
+	 * show them now. Returns the model-facing note about what changed since the model last
+	 * heard, and the memories still current, or undefined when nothing changed.
 	 */
-	#recallChanges(
-		memories: readonly RecalledMemory[],
-		query: string | undefined,
-	): { content: string; memories: RecalledMemory[] } | undefined {
+	#recallChanges(memories: readonly RecalledMemory[]): { content: string; memories: RecalledMemory[] } | undefined {
 		const { clipRecallContent } = requireMnemopi();
-		// The shared bank is also recalled with a broadened query, which may have chosen the preview.
-		const scoped = this.#scoped;
-		const fallback =
-			query && scoped ? deriveSharedRecallFallbackQuery(query, scoped.retain.bank, scoped.global?.bank) : undefined;
-		const queries = fallback ? [query, fallback] : [query];
 		const removed: string[] = [];
 		const updated: Array<{ before: string; after: string }> = [];
 		const current: RecalledMemory[] = [];
@@ -824,13 +813,12 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 			}
 			// Compare what a fresh recall would show: a fact recalls as its object.
 			const content = hit.store === "fact" ? factRecallContent(hit.row.metadata) : hit.row.content;
-			const previews = queries.map(q => recalledText(clipRecallContent(content, undefined, q).content));
+			const text = recalledText(clipRecallContent(content).content);
 			// A cut memory changed only if the part the model saw did.
-			if (previews.some(text => (memory.cut ? text.startsWith(memory.text) : text === memory.text))) {
+			if (memory.cut ? text.startsWith(memory.text) : text === memory.text) {
 				current.push(memory);
 				continue;
 			}
-			const text = previews[0];
 			// The block already carried this memory past the relevance gate, so its update is reported as is.
 			current.push({ id: memory.id, text });
 			updated.push({ before: quoteMemoryText(memory.text), after: quoteMemoryText(text) });
@@ -860,7 +848,7 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		if (persisted !== undefined) {
 			// The note carries what it reports, so a turn that never delivers it leaves the
 			// change for the next resume to report.
-			const changes = this.#recallChanges(persisted.memories, persisted.query);
+			const changes = this.#recallChanges(persisted.memories);
 			return {
 				context: persisted.text || undefined,
 				notice: changes && {
@@ -880,7 +868,7 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		// An aborted or failed relevance check delivers nothing yet still consumes the first turn: one
 		// attempt per session, so the system prompt never changes mid-session. Nothing is persisted, so a
 		// resume recalls afresh.
-		const record = recall && this.#deliveredRecall(recall, budget, truncated);
+		const record = recall && this.#deliveredRecall(recall, budget);
 		// The staged block and the transcript carry it as delivered; the session caches the
 		// full one, which every later prompt render cuts to the current budget.
 		return {
@@ -1048,7 +1036,7 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 			try {
 				const budget = (block: string) => this.budgetRecallBlock(block);
 				const recall = await this.#recallBlock(truncated, undefined, budget);
-				record = recall && this.#deliveredRecall(recall, budget, truncated);
+				record = recall && this.#deliveredRecall(recall, budget);
 				context = recall?.text;
 			} catch (error) {
 				logger.warn("Mnemopi: auto-recall failed", {
@@ -1086,7 +1074,8 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 	 * session-scoped `sleep` covers rows written by every prior session. Cheap
 	 * when nothing is old enough — `sleep` short-circuits to a no-op with no
 	 * eligible rows — and failures are logged, never thrown, so a consolidation
-	 * error cannot make the backend inert.
+	 * error cannot make the backend inert. Startup stays deterministic: it must
+	 * finish before the first write, so it never waits on the configured LLM.
 	 */
 	promoteEligibleWorkingMemory(): void {
 		if (this.aliasOf) return;
@@ -1144,9 +1133,9 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 			await memory.flushExtractions();
 			if (options.sleep === false) continue;
 			if (options.full) {
-				memory.sleepAllSessions(false);
+				await memory.sleepAllSessionsAsync(false);
 			} else {
-				memory.sleep(false);
+				await memory.sleepAsync(false);
 			}
 		}
 	}

@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Fixed `sleepAsync` and `sleepAllSessionsAsync` consolidating with the configured LLM: summaries now use the configured model and fall back to the deterministic summary for a chunk when the model fails ([#21021](https://github.com/can1357/oh-my-pi/pull/21021) by [@aleister1102](https://github.com/aleister1102)).
 - Fixed recall previews of long memories showing only the first 500 characters. Previews now show the part of the memory that best matches the query and fall back to the beginning when no later part matches better ([#21203](https://github.com/can1357/oh-my-pi/pull/21203) by [@itskaism](https://github.com/itskaism)).
 - Fixed sleep consolidation altering transcripts and other free-form text. Commands and punctuation are now kept, and Unicode characters are no longer split when episode size is limited ([#21142](https://github.com/can1357/oh-my-pi/pull/21142) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
 

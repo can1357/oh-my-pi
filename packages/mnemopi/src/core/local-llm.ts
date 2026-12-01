@@ -430,7 +430,7 @@ async function summarizeChunk(
 export async function summarizeMemories(
 	memories: readonly string[],
 	source = "",
-	options: RemoteLlmOptions = {},
+	options: RemoteLlmOptions & { requireAll?: boolean } = {},
 ): Promise<string | null> {
 	if (memories.length === 0) {
 		return null;
@@ -442,6 +442,8 @@ export async function summarizeMemories(
 		const summary = await summarizeChunk(chunk, source, options);
 		if (summary !== null) {
 			chunkSummaries.push(summary);
+		} else if (options.requireAll) {
+			return null;
 		}
 	}
 
@@ -450,6 +452,7 @@ export async function summarizeMemories(
 	}
 	if (chunkSummaries.length > 1) {
 		const final = await summarizeChunk(chunkSummaries, `${source} [chunked ${chunks.length} parts]`, options);
+		if (options.requireAll) return final;
 		return final ?? chunkSummaries[0] ?? null;
 	}
 	return chunkSummaries[0] ?? null;

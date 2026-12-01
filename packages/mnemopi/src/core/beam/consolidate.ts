@@ -6,6 +6,7 @@ import { aaakEncode } from "../aaak";
 import { REGEX_EXTRACTION_MAX_INPUT_CHARS } from "../entities";
 import { EpisodicGraph } from "../episodic-graph";
 import { type ExtractedFactCategories, heuristicExtractFacts } from "../extraction";
+import { chunkMemoriesByBudget, summarizeMemories } from "../local-llm";
 import { clipHead } from "../text-window";
 import { clampVeracity, VERACITY_WEIGHTS, type Veracity, VeracityConsolidator } from "../veracity-consolidation";
 import { authorFilter, scheduleEmbedding } from "./helpers";
@@ -95,6 +96,11 @@ type SleepSummary = {
 	maxChars: number;
 	encodedItems: number;
 };
+type SleepMethod = "llm" | "aaak" | "verbatim" | "mixed";
+type SleepSummaryResult = SleepSummary & {
+	llmUsed: boolean;
+	method: SleepMethod;
+};
 type SleepChunk = {
 	items: Row[];
 	originalChars: number;
@@ -155,6 +161,45 @@ function buildSleepSummary(beam: BeamMemoryState, source: string, chunk: SleepCh
 		maxChars,
 		encodedItems,
 	};
+}
+
+function deterministicSleepSummary(beam: BeamMemoryState, source: string, chunk: SleepChunk): SleepSummaryResult {
+	const summary = buildSleepSummary(beam, source, chunk);
+	const method: SleepMethod =
+		summary.encodedItems === 0 ? "verbatim" : summary.encodedItems === chunk.items.length ? "aaak" : "mixed";
+	return { ...summary, llmUsed: false, method };
+}
+
+async function buildLlmSleepSummary(
+	beam: BeamMemoryState,
+	source: string,
+	chunk: SleepChunk,
+): Promise<SleepSummaryResult> {
+	const maxChars = normalizedMaxEpisodeChars(beam);
+	const memories = chunk.items.map(item => rowValue(item, "content") ?? "").filter(Boolean);
+	// summarizeMemories drops any memory larger than the prompt budget, and the chunk's rows are
+	// still claimed. Take the LLM path only when every memory fits; otherwise summarize deterministically.
+	let llmSummary: string | null = null;
+	if (memories.length > 0 && chunkMemoriesByBudget(memories, source).flat().length === memories.length) {
+		try {
+			llmSummary = (await summarizeMemories(memories, source, { requireAll: true }))?.trim() ?? null;
+		} catch {
+			llmSummary = null;
+		}
+	}
+	if (llmSummary) {
+		const truncated = llmSummary.length > maxChars;
+		return {
+			summary: truncated ? markTruncated(llmSummary, maxChars) : llmSummary,
+			originalChars: chunk.originalChars,
+			truncated,
+			maxChars,
+			encodedItems: 0,
+			llmUsed: true,
+			method: "llm",
+		};
+	}
+	return deterministicSleepSummary(beam, source, chunk);
 }
 
 function isoNow(): string {
@@ -1091,84 +1136,169 @@ function eligibleWorkingRows(beam: BeamMemoryState, sessionId: string): Row[] {
 	);
 }
 
-export function sleep(beam: BeamMemoryState, dryRun = false): SleepResult {
-	let rows = eligibleWorkingRows(beam, sourceSession(beam));
-	if (rows.length === 0)
-		return { dry_run: dryRun, status: "no_op", message: "No old working memories to consolidate" };
-	if (!dryRun) {
-		const claimTs = isoNow();
-		const ids = rows.map(row => rowValue(row, "id")).filter((id): id is string => id !== null);
-		const placeholders = ids.map(() => "?").join(",");
-		beam.db.run(
-			`UPDATE working_memory SET consolidated_at = ? WHERE id IN (${placeholders}) AND consolidated_at IS NULL`,
-			[claimTs, ...ids],
-		);
-		const claimed = new Set(
-			asRows(
-				beam.db
-					.query(`SELECT id FROM working_memory WHERE id IN (${placeholders}) AND consolidated_at = ?`)
-					.all(...ids, claimTs),
-			).map(row => rowValue(row, "id")),
-		);
-		if (claimed.size === 0)
-			return {
-				dry_run: false,
-				status: "no_op",
-				message: "All eligible rows claimed by concurrent sleep",
-			};
-		rows = rows.filter(row => claimed.has(rowValue(row, "id")));
-	}
+type SleepPlanChunk = {
+	source: string;
+	chunk: SleepChunk;
+	ids: string[];
+	snapshots: Map<string, string | null>;
+	scope: string;
+	validUntil: string | null;
+	veracity: EpisodicVeracity;
+};
 
+type SleepTotals = {
+	consolidatedIds: string[];
+	summariesCreated: number;
+	llmChunks: number;
+	deterministicChunks: number;
+	encodedItems: number;
+};
+
+class SleepClaimConflict extends Error {}
+
+function noEligibleSleep(dryRun: boolean): SleepResult {
+	return { dry_run: dryRun, status: "no_op", message: "No old working memories to consolidate" };
+}
+
+function newSleepTotals(): SleepTotals {
+	return { consolidatedIds: [], summariesCreated: 0, llmChunks: 0, deterministicChunks: 0, encodedItems: 0 };
+}
+
+/** Groups eligible rows by source and splits them into the chunks each sleep variant summarizes. */
+function planSleepChunks(beam: BeamMemoryState, rows: readonly Row[]): SleepPlanChunk[] {
 	const grouped = new Map<string, Row[]>();
 	for (const row of rows) {
+		// Recovered banks can contain NULL IDs; skip unclaimable rows before building chunks.
+		if (rowValue(row, "id") === null) continue;
 		const source = rowValue(row, "source") ?? "unknown";
 		const group = grouped.get(source);
 		if (group) group.push(row);
 		else grouped.set(source, [row]);
 	}
-
-	const consolidatedIds: string[] = [];
-	let summariesCreated = 0;
-	let encodedItems = 0;
+	const plan: SleepPlanChunk[] = [];
 	for (const [source, items] of grouped) {
 		for (const chunk of splitSleepItems(beam, source, items)) {
-			const ids = chunk.items.map(item => rowValue(item, "id")).filter((id): id is string => id !== null);
 			let scope = "session";
 			let validUntil: string | null = null;
+			const ids: string[] = [];
+			const snapshots = new Map<string, string | null>();
 			for (const item of chunk.items) {
+				const id = rowValue(item, "id");
+				if (id === null) continue;
+				ids.push(id);
+				snapshots.set(id, rowValue(item, "content"));
 				if (rowValue(item, "scope") === "global") scope = "global";
 				const itemValidUntil = rowValue(item, "valid_until");
 				if (itemValidUntil && (validUntil === null || itemValidUntil < validUntil)) validUntil = itemValidUntil;
 			}
-			const sleepSummary = buildSleepSummary(beam, source, chunk);
-			encodedItems += sleepSummary.encodedItems;
-			const metadata: Metadata = { original_count: chunk.items.length, source, llm_used: false };
-			if (sleepSummary.truncated) {
-				metadata.truncated = true;
-				metadata.original_chars = sleepSummary.originalChars;
-				metadata.max_chars = sleepSummary.maxChars;
-			}
-			const summary = sleepSummary.summary;
-			if (!dryRun) {
-				consolidateToEpisodic(beam, summary, ids, "sleep_consolidation", 0.6, {
-					scope,
-					validUntil,
-					veracity: aggregateEpisodicVeracity(chunk.items.map(item => rowValue(item, "veracity") ?? "unknown")),
-					metadata,
-				});
-			}
-			consolidatedIds.push(...ids);
-			summariesCreated++;
+			if (ids.length === 0) continue;
+			plan.push({
+				source,
+				chunk,
+				ids,
+				snapshots,
+				scope,
+				validUntil,
+				veracity: aggregateEpisodicVeracity(chunk.items.map(item => rowValue(item, "veracity") ?? "unknown")),
+			});
 		}
 	}
-	const method = encodedItems === 0 ? "verbatim" : encodedItems === consolidatedIds.length ? "aaak" : "mixed";
+	return plan;
+}
+
+/**
+ * Claims the chunk's rows and writes its episodic summary in one transaction, so a row is
+ * never marked consolidated without its summary. Returns false, and writes nothing, when a
+ * concurrent sleep already claimed any of the rows or a row's content changed while awaiting.
+ */
+function commitSleepChunk(beam: BeamMemoryState, plan: SleepPlanChunk, summary: SleepSummaryResult): boolean {
+	const claimTs = isoNow();
+	const placeholders = plan.ids.map(() => "?").join(",");
+	try {
+		beam.db.transaction(() => {
+			const current = asRows(
+				beam.db
+					.query(
+						`SELECT id, COALESCE(embed_text, content) AS content FROM working_memory WHERE id IN (${placeholders}) AND consolidated_at IS NULL`,
+					)
+					.all(...plan.ids),
+			);
+			if (current.length !== plan.ids.length) throw new SleepClaimConflict();
+			for (const row of current) {
+				const id = rowValue(row, "id");
+				if (id === null || rowValue(row, "content") !== plan.snapshots.get(id)) {
+					throw new SleepClaimConflict();
+				}
+			}
+			const result = beam.db.run(
+				`UPDATE working_memory SET consolidated_at = ? WHERE id IN (${placeholders}) AND consolidated_at IS NULL`,
+				[claimTs, ...plan.ids],
+			);
+			if (result.changes !== plan.ids.length) throw new SleepClaimConflict();
+			const metadata: Metadata = {
+				original_count: plan.chunk.items.length,
+				source: plan.source,
+				llm_used: summary.llmUsed,
+				method: summary.method,
+			};
+			if (summary.truncated) {
+				metadata.truncated = true;
+				metadata.original_chars = summary.originalChars;
+				metadata.max_chars = summary.maxChars;
+			}
+			consolidateToEpisodic(beam, summary.summary, plan.ids, "sleep_consolidation", 0.6, {
+				scope: plan.scope,
+				validUntil: plan.validUntil,
+				veracity: plan.veracity,
+				metadata,
+			});
+		})();
+		return true;
+	} catch (error) {
+		if (error instanceof SleepClaimConflict) return false;
+		throw error;
+	}
+}
+
+function applySleepChunk(
+	beam: BeamMemoryState,
+	plan: SleepPlanChunk,
+	summary: SleepSummaryResult,
+	dryRun: boolean,
+	totals: SleepTotals,
+): void {
+	if (!dryRun && !commitSleepChunk(beam, plan, summary)) return;
+	if (summary.llmUsed) totals.llmChunks++;
+	else {
+		totals.deterministicChunks++;
+		totals.encodedItems += summary.encodedItems;
+	}
+	totals.consolidatedIds.push(...plan.ids);
+	totals.summariesCreated++;
+}
+
+function finishSleep(beam: BeamMemoryState, dryRun: boolean, totals: SleepTotals): SleepResult {
+	if (!dryRun && totals.consolidatedIds.length === 0) {
+		return { dry_run: false, status: "no_op", message: "All eligible rows claimed by concurrent sleep" };
+	}
+	const llmUsed = totals.llmChunks > 0;
+	let method: SleepMethod;
+	if (totals.llmChunks > 0 && totals.deterministicChunks > 0) method = "mixed";
+	else if (llmUsed) method = "llm";
+	else
+		method =
+			totals.encodedItems === 0
+				? "verbatim"
+				: totals.encodedItems === totals.consolidatedIds.length
+					? "aaak"
+					: "mixed";
 	if (!dryRun) {
 		beam.db.run(
 			`INSERT INTO consolidation_log (session_id, items_consolidated, summary_preview, created_at) VALUES (?, ?, ?, ?)`,
 			[
 				sourceSession(beam),
-				consolidatedIds.length,
-				`${summariesCreated} summaries (${method}) from ${consolidatedIds.length} items`,
+				totals.consolidatedIds.length,
+				`${totals.summariesCreated} summaries (${method}) from ${totals.consolidatedIds.length} items`,
 				isoNow(),
 			],
 		);
@@ -1177,20 +1307,56 @@ export function sleep(beam: BeamMemoryState, dryRun = false): SleepResult {
 	return {
 		dry_run: dryRun,
 		status: dryRun ? "dry_run" : "consolidated",
-		items_consolidated: consolidatedIds.length,
-		summaries_created: summariesCreated,
+		items_consolidated: totals.consolidatedIds.length,
+		summaries_created: totals.summariesCreated,
 		conflicts_resolved: 0,
-		llm_used: 0,
+		llm_used: llmUsed ? 1 : 0,
 		method,
-		consolidated_ids: consolidatedIds,
+		consolidated_ids: totals.consolidatedIds,
 		degradation,
 	};
 }
 
-export function sleepAllSessions(beam: BeamMemoryState, dryRun = false): SleepResult {
+export function sleep(beam: BeamMemoryState, dryRun = false): SleepResult {
+	const rows = eligibleWorkingRows(beam, sourceSession(beam));
+	if (rows.length === 0) return noEligibleSleep(dryRun);
+	const totals = newSleepTotals();
+	for (const plan of planSleepChunks(beam, rows)) {
+		applySleepChunk(beam, plan, deterministicSleepSummary(beam, plan.source, plan.chunk), dryRun, totals);
+	}
+	return finishSleep(beam, dryRun, totals);
+}
+
+/**
+ * Async sleep: each chunk's summary is awaited before its rows are claimed (see
+ * commitSleepChunk), so an interrupted call leaves those rows eligible for the next pass.
+ */
+async function sleepCore(
+	beam: BeamMemoryState,
+	dryRun: boolean,
+	summarize: (beam: BeamMemoryState, source: string, chunk: SleepChunk) => Promise<SleepSummaryResult>,
+): Promise<SleepResult> {
+	const rows = eligibleWorkingRows(beam, sourceSession(beam));
+	if (rows.length === 0) return noEligibleSleep(dryRun);
+	const totals = newSleepTotals();
+	for (const plan of planSleepChunks(beam, rows)) {
+		// Dry runs never call the model; they count the chunks a real pass would summarize.
+		const summary = dryRun
+			? deterministicSleepSummary(beam, plan.source, plan.chunk)
+			: await summarize(beam, plan.source, plan.chunk);
+		applySleepChunk(beam, plan, summary, dryRun, totals);
+	}
+	return finishSleep(beam, dryRun, totals);
+}
+
+export function sleepAsync(beam: BeamMemoryState, dryRun = false): Promise<SleepResult> {
+	return sleepCore(beam, dryRun, buildLlmSleepSummary);
+}
+
+function listSleepSessions(beam: BeamMemoryState): Row[] {
 	const ttl = beam.config?.workingMemoryTtlHours ?? 24;
 	const cutoff = cutoffIso(Math.floor(ttl / 2), 60 * 60 * 1000);
-	const sessions = asRows(
+	return asRows(
 		beam.db
 			.query(
 				`SELECT session_id, COUNT(*) AS eligible FROM working_memory
@@ -1198,37 +1364,57 @@ export function sleepAllSessions(beam: BeamMemoryState, dryRun = false): SleepRe
 			)
 			.all(cutoff),
 	);
-	if (sessions.length === 0) {
-		return {
-			dry_run: dryRun,
-			status: "no_op",
-			message: "No old working memories to consolidate",
-			sessions_scanned: 0,
-			sessions_consolidated: 0,
-			items_consolidated: 0,
-			summaries_created: 0,
-			llm_used: 0,
-			errors: 0,
-			session_results: [],
-		};
-	}
-	const originalSession = beam.sessionId;
-	const results: Row[] = [];
+}
+
+function sessionSleepBeam(beam: BeamMemoryState, sessionId: string): BeamMemoryState {
+	const scoped = Object.create(Object.getPrototypeOf(beam)) as BeamMemoryState;
+	Object.assign(scoped, beam, { sessionId, channelId: sessionId });
+	return scoped;
+}
+
+function tagSessionResult(result: Row, sessionId: string, eligible: unknown): Row {
+	result.session_id = sessionId;
+	result.eligible = eligible;
+	return result;
+}
+
+function noSleepSessions(dryRun: boolean): SleepResult {
+	return {
+		dry_run: dryRun,
+		status: "no_op",
+		message: "No old working memories to consolidate",
+		sessions_scanned: 0,
+		sessions_consolidated: 0,
+		items_consolidated: 0,
+		summaries_created: 0,
+		llm_used: 0,
+		errors: 0,
+		session_results: [],
+	};
+}
+
+function sleepAllSessionsResult(
+	beam: BeamMemoryState,
+	dryRun: boolean,
+	sessions: readonly Row[],
+	results: Row[],
+): SleepResult {
 	let items = 0;
 	let summaries = 0;
 	let consolidated = 0;
-	for (const row of sessions) {
-		const sessionId = rowValue(row, "session_id") ?? "default";
-		const scoped = Object.create(Object.getPrototypeOf(beam)) as BeamMemoryState;
-		Object.assign(scoped, beam, { sessionId, channelId: sessionId });
-		const result = sleep(scoped, dryRun) as Row;
-		result.session_id = sessionId;
-		result.eligible = row.eligible;
-		results.push(result);
+	let llmSessions = 0;
+	const methods = new Set<string>();
+	for (const result of results) {
 		if (result.status === "consolidated" || result.status === "dry_run") consolidated++;
 		items += Number(result.items_consolidated ?? 0);
 		summaries += Number(result.summaries_created ?? 0);
+		// No-op sessions summarized nothing, so they count toward neither method.
+		if (typeof result.method === "string") {
+			methods.add(result.method);
+			if (result.method === "llm" || result.method === "mixed") llmSessions++;
+		}
 	}
+	const method = methods.size === 0 ? "verbatim" : methods.size === 1 ? [...methods][0] : "mixed";
 	const degradation = degradeEpisodic(beam, dryRun);
 	return {
 		dry_run: dryRun,
@@ -1237,13 +1423,38 @@ export function sleepAllSessions(beam: BeamMemoryState, dryRun = false): SleepRe
 		sessions_consolidated: consolidated,
 		items_consolidated: items,
 		summaries_created: summaries,
-		llm_used: 0,
+		llm_used: llmSessions > 0 ? 1 : 0,
+		method,
 		errors: 0,
 		error_details: [],
 		session_results: results,
 		degradation,
-		original_session: originalSession,
+		original_session: beam.sessionId,
 	};
+}
+
+export function sleepAllSessions(beam: BeamMemoryState, dryRun = false): SleepResult {
+	const sessions = listSleepSessions(beam);
+	if (sessions.length === 0) return noSleepSessions(dryRun);
+	const results: Row[] = [];
+	for (const row of sessions) {
+		const sessionId = rowValue(row, "session_id") ?? "default";
+		const result = sleep(sessionSleepBeam(beam, sessionId), dryRun) as Row;
+		results.push(tagSessionResult(result, sessionId, row.eligible));
+	}
+	return sleepAllSessionsResult(beam, dryRun, sessions, results);
+}
+
+export async function sleepAllSessionsAsync(beam: BeamMemoryState, dryRun = false): Promise<SleepResult> {
+	const sessions = listSleepSessions(beam);
+	if (sessions.length === 0) return noSleepSessions(dryRun);
+	const results: Row[] = [];
+	for (const row of sessions) {
+		const sessionId = rowValue(row, "session_id") ?? "default";
+		const result = (await sleepAsync(sessionSleepBeam(beam, sessionId), dryRun)) as Row;
+		results.push(tagSessionResult(result, sessionId, row.eligible));
+	}
+	return sleepAllSessionsResult(beam, dryRun, sessions, results);
 }
 export function getConsolidationLog(beam: BeamMemoryState, limit = 10): Row[] {
 	return asRows(

@@ -59,6 +59,18 @@ describe("local LLM", () => {
 		expect(calls).toBe(0);
 	});
 
+	it("fails the whole summary when a required chunk fails, but keeps the first success by default", async () => {
+		using _env = environment({ MNEMOPI_HOST_LLM_ENABLED: "true", MNEMOPI_HOST_LLM_N_CTX: "512" });
+		const memories = ["a".repeat(600), "b".repeat(600)];
+		const answers = (): Array<string | null> => ["first chunk summary", null];
+		let queue = answers();
+		setHostLlmBackend(new CallableLlmBackend("host", () => queue.shift() ?? null));
+		expect(chunkMemoriesByBudget(memories).length).toBe(2);
+		expect(await summarizeMemories(memories, "")).toBe("first chunk summary");
+		queue = answers();
+		expect(await summarizeMemories(memories, "", { requireAll: true })).toBeNull();
+	});
+
 	it("substitutes the source and memories into the host sleep prompt", () => {
 		using _env = environment({ MNEMOPI_SLEEP_PROMPT: "Write in German. Source={source}. Memories:\n{memories}" });
 		expect(buildHostPrompt(["User prefers tea"], "profile")).toBe(
