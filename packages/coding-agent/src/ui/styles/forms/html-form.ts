@@ -388,7 +388,8 @@ function foldLines(theme: Theme, model: HtmlFormModel, index: number, width: num
 
 // ─── The open field ─────────────────────────────────────────────────────────
 
-function labelLine(theme: Theme, model: HtmlFormModel, field: FormField, view: View, width: number): string {
+/** The open field's label, wrapped under the focus pointer so a long question stays readable in full. */
+function labelLines(theme: Theme, field: FormField, view: View, width: number): string[] {
 	const pointer = view.focused ? theme.fg("accent", "❯ ") : "  ";
 	let label = styled(theme, field.label, view.focused ? "accent" : "text");
 	if (field.required) label += theme.fg("error", " *");
@@ -401,7 +402,9 @@ function labelLine(theme: Theme, model: HtmlFormModel, field: FormField, view: V
 					: `≤ ${field.max}`;
 		label += theme.fg("dim", `  ${range}`);
 	}
-	return truncate(`${pointer}${label}`, width, "…");
+	const rows = wrap(label, Math.max(1, width - 2));
+	if (rows.length === 0) return [clip(pointer, width)];
+	return rows.map((row, i) => clip(`${i === 0 ? pointer : "  "}${row}`, width));
 }
 
 function optionRows(
@@ -559,10 +562,10 @@ function openFieldLines(
 	const error = model.error(index);
 	column.focusStart = lines.length;
 	if (field.kind === "choice" && !isDropdown(field)) {
-		if (field.label.length > 0) lines.push(labelLine(theme, model, field, view, width));
+		if (field.label.length > 0) lines.push(...labelLines(theme, field, view, width));
 		optionRows(theme, model, index, field, view, width, column, layouts);
 	} else if (field.kind === "choice") {
-		lines.push(labelLine(theme, model, field, view, width));
+		lines.push(...labelLines(theme, field, view, width));
 		const chosen = [...model.answer(index).checked][0] ?? 0;
 		const bar = view.focused ? theme.fg("accent", "│") : theme.fg("dim", "│");
 		const counter = `  ${chosen + 1}/${field.options.length}`;
@@ -580,7 +583,7 @@ function openFieldLines(
 			column.overlay = { at: lines.length, rows };
 		} else if (view.dropdown !== undefined) column.overlay = { at: lines.length, rows: [] };
 	} else {
-		lines.push(labelLine(theme, model, field, view, width));
+		lines.push(...labelLines(theme, field, view, width));
 		const answer = model.answer(index);
 		const bar = view.focused ? theme.fg("accent", "│") : theme.fg("dim", "│");
 		if (field.multiline) {
