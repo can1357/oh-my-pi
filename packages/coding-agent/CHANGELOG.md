@@ -70,6 +70,7 @@
 - Session titles are more reliable with small local models ([#17386](https://github.com/can1357/oh-my-pi/issues/17386))
 - The "Could not restore model" warning now explains how to log in again ([#12024](https://github.com/can1357/oh-my-pi/issues/12024))
 - The browser tool shows Authorization, Cookie, Set-Cookie and Proxy-Authorization header values as `[redacted]` in both `request(id)` and `requests()`, and its description says so ([#19582](https://github.com/can1357/oh-my-pi/issues/19582), [#20427](https://github.com/can1357/oh-my-pi/pull/20427) by [@JamieJ5926](https://github.com/JamieJ5926))
+- ACP `usage_update` now carries the context size at which omp will auto-compact under `_meta.compaction.thresholdTokens`, so clients can show it beside the full window; it is left out when compaction cannot run for the model: no usable method, or system prompt and tools alone fill the recovery band ([#20566](https://github.com/can1357/oh-my-pi/pull/20566) by [@terrxo](https://github.com/terrxo))
 
 ### Fixed
 

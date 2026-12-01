@@ -10,7 +10,11 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import type { ExtensionAskDialogResult, ExtensionUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import type {
+	ContextUsage,
+	ExtensionAskDialogResult,
+	ExtensionUIContext,
+} from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { cfgExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/settings";
 import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
@@ -65,6 +69,14 @@ import { TOOL_NAME as DELAYED_MCP_TOOL_NAME } from "./fixtures/delayed-tool-mcp"
 
 import { cfgMcpStartupTimeoutMs } from "@oh-my-pi/pi-coding-agent/mcp/settings";
 import { cfgPlanAutosave, cfgPlanAutosaveDir, cfgPlanEnabled } from "@oh-my-pi/pi-coding-agent/plan-mode/settings";
+import {
+	cfgCompactionEnabled,
+	cfgCompactionMethodOrder,
+	cfgCompactionModelThresholds,
+	cfgCompactionThresholdPercent,
+	cfgCompactionThresholdTokens,
+} from "@oh-my-pi/pi-coding-agent/session/context-settings";
+import { resolveAutoCompactionThresholdTokens } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 
 /** Validates an ACP wire payload against the in-house protocol schemas. */
 function expectAcpStructure(schema: Validator<unknown>, value: unknown): void {
@@ -362,7 +374,12 @@ class FakeAgentSession {
 	getAvailableModels = (): Model[] => this.#models;
 	getAvailableThinkingLevels = (): ReadonlyArray<string> => ["low", "medium", "high"];
 	getAvailableEffortSelectors = (): ReadonlyArray<string> => ["off", "auto", ...this.getAvailableThinkingLevels()];
-	getContextUsage = (): unknown => undefined;
+	getContextUsage = (): ContextUsage | undefined => undefined;
+	/** System prompt plus tool schema tokens the fake reports to the compaction-point gate. */
+	fixedContextTokens = 0;
+	getAutoCompactionThresholdTokens(): number | undefined {
+		return resolveAutoCompactionThresholdTokens(this.settings, this.model, false, this.fixedContextTokens);
+	}
 	getActiveToolNames = (): string[] => [];
 	getAllToolNames = (): string[] => [];
 	getToolByName = (_name: string): undefined => undefined;
@@ -1237,7 +1254,7 @@ describe("ACP agent", () => {
 
 	it("adds background subagent spend to usage_update cost (#19102)", async () => {
 		const { harness, sessionId, session } = await openSession();
-		session.getContextUsage = () => ({ contextWindow: 1000, tokens: 10 });
+		session.getContextUsage = () => ({ contextWindow: 1000, tokens: 10, percent: 1 });
 		session.sessionManager.appendMessage(costing(1));
 		// A blocking `task` result carries its child's $0.30; a background spawn's carries nothing.
 		session.sessionManager.appendMessage(toolResult("blocking", "task", "done", { usage: costing(0.3).usage }));
@@ -1270,6 +1287,82 @@ describe("ACP agent", () => {
 		expect(lastCost(harness, sessionId)).toBeCloseTo(1.5, 10);
 	});
 
+	/** Reports `tokens` of usage against whatever model the session holds when asked. */
+	const reportUsageOf = (session: FakeAgentSession, tokens: number) => {
+		session.getContextUsage = () => {
+			const contextWindow = session.model?.contextWindow ?? 0;
+			return { tokens, contextWindow, percent: (tokens / contextWindow) * 100 };
+		};
+	};
+
+	it("reports the resolved auto-compaction point in usage_update _meta", async () => {
+		const { harness, sessionId, session } = await openSession();
+		reportUsageOf(session, 10);
+		const model = session.model!;
+		const lastUsage = () => updatesOf(harness, "usage_update", sessionId).at(-1);
+
+		try {
+			cfgCompactionThresholdTokens.set(Settings.instance, 64_000);
+			await promptText(harness, sessionId, "ping");
+			expect(lastUsage()?.size).toBe(200_000);
+			expect(lastUsage()?._meta?.compaction).toEqual({ thresholdTokens: 64_000 });
+
+			// The model's own percentage entry outranks the global fixed limit.
+			cfgCompactionModelThresholds.set(Settings.instance, { [`${model.provider}/${model.id}`]: "75%" });
+			await promptText(harness, sessionId, "ping");
+			expect(lastUsage()?.size).toBe(200_000);
+			expect(lastUsage()?._meta?.compaction).toEqual({ thresholdTokens: 150_000 });
+			cfgCompactionModelThresholds.set(Settings.instance, {});
+
+			// Fixed context past the recovery band: every threshold pass is blocked, so no point.
+			session.fixedContextTokens = 60_000;
+			await promptText(harness, sessionId, "ping");
+			expect(lastUsage()?._meta?.compaction).toBeUndefined();
+			session.fixedContextTokens = 0;
+
+			cfgCompactionEnabled.set(Settings.instance, false);
+			await promptText(harness, sessionId, "ping");
+			expect(lastUsage()?.size).toBe(200_000);
+			expect(lastUsage()?._meta?.compaction).toBeUndefined();
+			cfgCompactionEnabled.set(Settings.instance, true);
+
+			// No compaction method (what the legacy `strategy: off` migrates to): omp never compacts.
+			cfgCompactionMethodOrder.set(Settings.instance, []);
+			await promptText(harness, sessionId, "ping");
+			expect(lastUsage()?._meta?.compaction).toBeUndefined();
+
+			// Only a method this model cannot run (snapcompact needs image input).
+			cfgCompactionMethodOrder.set(Settings.instance, ["snapcompact"]);
+			await session.setModel({ ...model, input: ["text"] });
+			await promptText(harness, sessionId, "ping");
+			expect(lastUsage()?._meta?.compaction).toBeUndefined();
+		} finally {
+			harness.abortController.abort();
+			await Bun.sleep(0);
+		}
+	});
+
+	it("reports the compaction point of the model whose window usage_update reports", async () => {
+		const { harness, sessionId, session } = await openSession();
+		// The window reported is the model's at the moment the update is built.
+		const turnModel = session.model!;
+		session.getContextUsage = () => ({ tokens: 10, contextWindow: turnModel.contextWindow ?? 0, percent: 0 });
+		cfgCompactionThresholdPercent.set(Settings.instance, 50);
+		// The model switches to a 1M window while the end-of-turn update is being prepared.
+		session.hydratePersistedSubagents = () => session.setModel({ ...TEST_MODELS[1], contextWindow: 1_000_000 });
+
+		try {
+			await promptText(harness, sessionId, "ping");
+			const usage = updatesOf(harness, "usage_update", sessionId).at(-1);
+			// Window and point both from the 200K model that took the turn: half of 200K, not half of 1M.
+			expect(usage?.size).toBe(200_000);
+			expect(usage?._meta?.compaction).toEqual({ thresholdTokens: 100_000 });
+		} finally {
+			harness.abortController.abort();
+			await Bun.sleep(0);
+		}
+	});
+
 	it("counts a loaded session's persisted background subagent spend (#19102)", async () => {
 		const harness = await createHarness();
 		const stored = await storeSession(harness, [userMessage("spawn"), costing(1)]);
@@ -1284,7 +1377,7 @@ describe("ACP agent", () => {
 
 		try {
 			await loadSession(harness, stored.sessionId);
-			harness.sessions.at(-1)!.getContextUsage = () => ({ contextWindow: 1000, tokens: 10 });
+			harness.sessions.at(-1)!.getContextUsage = () => ({ contextWindow: 1000, tokens: 10, percent: 1 });
 			await promptText(harness, stored.sessionId, "ping");
 			expect(lastCost(harness, stored.sessionId)).toBeCloseTo(1.2, 10);
 		} finally {
