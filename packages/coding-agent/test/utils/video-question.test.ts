@@ -419,4 +419,47 @@ describe("askVideoQuestion", () => {
 		);
 		expect(result).toMatchObject({ mode: "static", model: "google-vertex/gemini-3.8-flash" });
 	});
+
+	it("records the billed usage and cancels promptly when a question is aborted mid-poll", async () => {
+		const controller = new AbortController();
+		const requests: string[] = [];
+		const fetchImpl: FetchImpl = async (input, init = {}) => {
+			const url = String(input);
+			requests.push(`${init.method} ${url}`);
+			if (url.endsWith("/interactions") && init.method === "POST") {
+				setTimeout(() => controller.abort(), 1);
+				return Response.json({
+					id: "int-4",
+					status: "in_progress",
+					usage: { total_input_tokens: 1_000_000, total_output_tokens: 100_000 },
+				});
+			}
+			if (init.method === "POST" || init.method === "DELETE") return new Response(null, { status: 200 });
+			throw new Error(`unexpected request ${url}`);
+		};
+		const recorded: number[] = [];
+		const toolSession: ToolSession = {
+			...session([aiStudio]),
+			costGate: {
+				admit: () => {},
+				record: (cost: number) => recorded.push(cost),
+			} as unknown as ToolSession["costGate"],
+		};
+		const startedAt = performance.now();
+		await expect(
+			askVideoQuestion(
+				toolSession,
+				{ model: aiStudio, selectedPattern: undefined },
+				youtube(),
+				"?",
+				controller.signal,
+				{ completeImpl: completion(geminiPayload).fn, fetchImpl, interactionPollMs: 3_000 },
+			),
+		).rejects.toThrow();
+		expect(performance.now() - startedAt).toBeLessThan(1_000);
+		// 1M input at $0.75/M plus 100k output at $3.75/M.
+		expect(recorded).toHaveLength(1);
+		expect(recorded[0]).toBeCloseTo(1.125);
+		expect(requests).toContain("POST https://generativelanguage.googleapis.com/v1beta/interactions/int-4/cancel");
+	});
 });

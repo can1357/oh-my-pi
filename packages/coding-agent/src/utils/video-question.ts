@@ -15,7 +15,7 @@ import { resolvedApiKeyBearer, seedApiKeyResolver } from "@oh-my-pi/pi-ai/auth-r
 import { mapGoogleUsage } from "@oh-my-pi/pi-ai/providers/google-shared";
 import { calculateCost, getEffectiveTokenCost, getModelPricingStatus } from "@oh-my-pi/pi-catalog/models";
 import { type } from "@oh-my-pi/omptype";
-import { isRecord, prompt } from "@oh-my-pi/pi-utils";
+import { isRecord, prompt, sleepLong } from "@oh-my-pi/pi-utils";
 import { createGeminiProviderFileClient, isOfficialGeminiModel } from "../blob-broker/provider-files-gemini";
 import type { FetchImpl } from "../blob-broker/uploader-runtime";
 import { extractTextContent } from "../commit/utils";
@@ -552,6 +552,19 @@ async function askAgentic(
 		return parsed;
 	};
 
+	const usageOf = (raw: InteractionResource["usage"]): Usage => {
+		const usage = mapGoogleUsage({
+			// Segments the model loads are billed as tool-use input.
+			promptTokenCount: (raw?.total_input_tokens ?? 0) + (raw?.total_tool_use_tokens ?? 0),
+			cachedContentTokenCount: raw?.total_cached_tokens,
+			candidatesTokenCount: raw?.total_output_tokens,
+			thoughtsTokenCount: raw?.total_thought_tokens,
+			totalTokenCount: raw?.total_tokens,
+		});
+		usage.cost = calculateCost(model, usage);
+		return usage;
+	};
+
 	session.costGate?.admit();
 	const startedAt = Date.now();
 	let interaction = await request(`${base}/interactions`, { method: "POST", body: JSON.stringify(body) });
@@ -567,27 +580,20 @@ async function askAgentic(
 					"Gemini paused the video interaction for client input, which video questions never give.",
 				);
 			}
-			await Bun.sleep(deps.interactionPollMs ?? INTERACTION_POLL_MS);
-			signal?.throwIfAborted();
+			await sleepLong(deps.interactionPollMs ?? INTERACTION_POLL_MS, signal);
 			interaction = await request(`${base}/interactions/${id}`, { method: "GET" });
 		}
 	} catch (error) {
+		// The background interaction already billed whatever the last poll reported.
+		if (interaction.usage) session.costGate?.record(usageOf(interaction.usage).cost.total);
 		if (signal?.aborted) {
 			await fetchImpl(`${base}/interactions/${id}/cancel`, { method: "POST", headers }).catch(() => undefined);
+			throw signal.reason;
 		}
 		throw error;
 	}
 
-	const raw = interaction.usage;
-	const usage = mapGoogleUsage({
-		// Segments the model loads are billed as tool-use input.
-		promptTokenCount: (raw?.total_input_tokens ?? 0) + (raw?.total_tool_use_tokens ?? 0),
-		cachedContentTokenCount: raw?.total_cached_tokens,
-		candidatesTokenCount: raw?.total_output_tokens,
-		thoughtsTokenCount: raw?.total_thought_tokens,
-		totalTokenCount: raw?.total_tokens,
-	});
-	usage.cost = calculateCost(model, usage);
+	const usage = usageOf(interaction.usage);
 	session.costGate?.record(usage.cost.total);
 	const text = (interaction.steps ?? [])
 		.filter(step => step.type === "model_output")
