@@ -9,6 +9,7 @@
 ### Fixed
 
 - The auth-gateway now passes structured `response_format` (`json_schema`/`json_object`) through to Chat Completions upstreams. If an upstream can't honor it, the gateway returns a 400 error instead of silently returning free text ([#20815](https://github.com/can1357/oh-my-pi/issues/20815)).
+- `omp usage` now reports quota for the key requests actually use. Previously, when a `models.yml` key or `--api-key` overrode a stored login key, it probed the stored login key instead ([#16084](https://github.com/can1357/oh-my-pi/pull/16084)).
 - When Claude retries after a `reasoning_extraction` refusal, it no longer resends `<think>…</think>` reasoning that another model placed at the start of its reply, as GPT sometimes does on the Codex endpoint ([#21112](https://github.com/can1357/oh-my-pi/pull/21112) by [@Mannan-Goyal](https://github.com/Mannan-Goyal)).
 
 ## [19.4.0] - 2026-11-30
