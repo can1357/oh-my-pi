@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed the `sed` builtin refusing an extended regex of groups nested 250 or more deep; such a regex now runs as in GNU sed, except that one nested 4,096 or more levels deep is refused (each group is a level, and so is each `|`, repetition or run of two or more items inside a group, so `((…(a)…))` is refused from 4,096 groups and `(a(a(…)))` from 2,049), as is one with a back-reference and 64 or more nested groups, and on a line that is not valid UTF-8 a regex of groups nested 2,048 or more deep fails with an error.
+- Fixed the `sed` builtin refusing an extended regex of groups nested 250 or more deep; such a regex now runs as in GNU sed, except that one nested 4,096 or more levels deep is refused (each group is a level, and so is each `|`, repetition or run of two or more items inside a group, so `((…(a)…))` is refused from 4,096 groups and `(a(a(…)))` from 2,049), as is one with a back-reference and 64 or more nested groups, and on a line that is not valid UTF-8 a regex of groups nested 2,048 or more deep fails with an error ([#20934](https://github.com/can1357/oh-my-pi/pull/20934) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.1] - 2026-12-01
 
