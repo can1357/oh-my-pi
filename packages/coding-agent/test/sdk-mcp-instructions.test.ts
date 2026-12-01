@@ -12,7 +12,7 @@ import type { MCPStdioServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { buildSubagentSystemPrompt } from "@oh-my-pi/pi-coding-agent/task/system-prompt";
+import { cfgToolsCommands } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
 import {
@@ -37,6 +37,8 @@ const INSTRUCTIONS_SECTION = "## MCP Server Instructions";
 const CONTEXT_MODE_ROUTE = '- "ctx_execute" → `mcp__context_mode_ctx_execute`';
 const CONTEXT_MODE_MCP_TOOL_NAME = "mcp__context_mode_ctx_execute";
 const USER_APPEND_MARKER = "USER_APPEND_SENTINEL_7d13f2: prefer Bun APIs over Node APIs.";
+const TASK_PACKET_MARKER = "TASK_PACKET_SENTINEL_41c8";
+const SECRET_TOKEN_LINE = "- `$$HASH$$`, `$$HASH:CASE$$`, `$$NAME_HASH:CASE$$` output tokens: opaque strings.";
 
 /**
  * Polls `read` until `done` accepts its value or 12s elapse. Deferred discovery is
@@ -110,21 +112,8 @@ describe("createAgentSession MCP server instructions (deferred UI)", () => {
 				settings,
 				enableMCP,
 				appendSystemPrompt: USER_APPEND_MARKER,
-				systemPrompt: (defaultPrompt, runtimeInstructions) =>
-					buildSubagentSystemPrompt(
-						defaultPrompt,
-						"minimal-task",
-						{
-							agent: "Inspect the fixture.",
-							context: "",
-							planReference: "",
-							planReferencePath: "",
-							worktree: "",
-							outputSchema: undefined,
-							outputSchemaOverridesAgent: false,
-						},
-						runtimeInstructions,
-					),
+				systemPreset: "minimal-task",
+				systemPrompt: defaultPrompt => [...defaultPrompt, TASK_PACKET_MARKER],
 			},
 			async session => verify(promptOf(session), session),
 		);
@@ -132,12 +121,22 @@ describe("createAgentSession MCP server instructions (deferred UI)", () => {
 
 	it("keeps callable MCP server protocols in a minimal prompt without inherited user instructions", async () => {
 		await withMinimalSession(
-			Settings.isolated({ "mcp.startupTimeoutMs": 0, "tools.commands": false, inlineToolDescriptors: "off" }),
+			Settings.isolated({ "mcp.startupTimeoutMs": 0, "tools.commands": true, inlineToolDescriptors: "on" }),
 			true,
 			async (rendered, session) => {
 				expect(rendered).toContain(SERVER_INSTRUCTIONS);
 				expect(rendered).toContain("server-controlled and may not be verified");
 				expect(rendered).not.toContain(USER_APPEND_MARKER);
+				// The whole default harness prompt is replaced, and the task packet stays last.
+				expect(rendered).not.toContain("Tool Policy");
+				expect(rendered.indexOf(SERVER_INSTRUCTIONS)).toBeLessThan(rendered.indexOf(TASK_PACKET_MARKER));
+				expect(session.getMountedToolCommandNames()).toEqual([]);
+				// A live `tools.commands` change must not mount commands the prompt cannot document.
+				cfgToolsCommands.set(session.settings, false);
+				await session.reconcileBuiltinTools();
+				cfgToolsCommands.set(session.settings, true);
+				await session.reconcileBuiltinTools();
+				expect(session.getMountedToolCommandNames()).toEqual([]);
 				expect(
 					textOf(await session.getToolByName(MCP_TOOL_NAME)?.execute("minimal-server-protocol-call", {})),
 				).toBe(TOOL_RESULT);
@@ -149,9 +148,7 @@ describe("createAgentSession MCP server instructions (deferred UI)", () => {
 		it(`keeps the opaque-token contract only with active secret obfuscation (${enabled})`, async () => {
 			await withMinimalSession(Settings.isolated({ "secrets.enabled": enabled }), false, rendered => {
 				if (enabled) {
-					expect(rendered).toContain(
-						"`$$HASH$$`, `$$HASH:CASE$$`, `$$NAME_HASH:CASE$$` output tokens: opaque strings.",
-					);
+					expect(rendered).toContain(SECRET_TOKEN_LINE);
 				} else {
 					expect(rendered).not.toContain("$$HASH$$");
 				}
@@ -159,6 +156,17 @@ describe("createAgentSession MCP server instructions (deferred UI)", () => {
 			});
 		}, 20_000);
 	}
+
+	it("renders the same opaque-token line in the default prompt", async () => {
+		await withSession(
+			{ settings: Settings.isolated({ "secrets.enabled": true }), enableMCP: false },
+			async session => {
+				const lines = promptOf(session).split("\n");
+				expect(lines).toContain(SECRET_TOKEN_LINE);
+				expect(lines).toContain("⁂ Tool Policy");
+			},
+		);
+	}, 20_000);
 
 	function writeServers(servers: Record<string, MCPStdioServerConfig & { instructions?: boolean }>) {
 		fs.writeFileSync(path.join(tempDir, ".mcp.json"), JSON.stringify({ mcpServers: servers }));

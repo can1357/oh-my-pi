@@ -70,6 +70,7 @@ import type { MCPManagerApi, MCPToolGrant, MCPToolScope } from "../mcp/manager";
 import type { MnemopiSessionStateApi } from "../mnemopi/state";
 import { initializeExtensions } from "../modes/runtime-init";
 import subagentAsyncPendingTemplate from "../prompts/system/subagent-async-pending.md" with { type: "text" };
+import subagentSystemPromptTemplate from "../prompts/system/subagent-system-prompt.md" with { type: "text" };
 import submitReminderTemplate from "../prompts/system/subagent-yield-reminder.md" with { type: "text" };
 import {
 	AgentIdOwnedError,
@@ -140,11 +141,9 @@ import { isReadOnlyAgent } from "./read-only-policy";
 import { formatTaskResultSummary } from "./result-summary";
 import { subprocessToolRegistry } from "./subprocess-tool-registry";
 import { recordStepsSent, type StepProgress, type StepReportRoute, sendStepReport } from "./steps";
-import { buildSubagentSystemPrompt } from "./system-prompt";
 import type { WorkPoolYieldItem } from "./workpool-yield";
 import {
 	type AgentDefinition,
-	type SystemPromptPreset,
 	MAX_OUTPUT_BYTES,
 	MAX_OUTPUT_LINES,
 	TASK_SUBAGENT_EVENT_CHANNEL,
@@ -186,11 +185,9 @@ import {
 	cfgTiers,
 	cfgRetryFallbackChains,
 	cfgDefaultThinkingLevel,
-	cfgInlineToolDescriptors,
 	cfgPrewalkAutoTarget,
 	PREWALK_INITIAL_TARGET,
 } from "../session/settings";
-import { cfgToolsCommands } from "../tools/settings";
 import { type AutoPrewalkDecision, classifyAutoPrewalk } from "../auto-prewalk/classifier";
 import { type JudgmentUsage, journalJudgmentUsage, type NativeJudgmentDeps } from "../judgment";
 import { cfgDisabledProviders } from "../config/model-settings";
@@ -1357,7 +1354,6 @@ function inheritedSubagentServiceTiers(
  * root values, not an ancestor's override.
  */
 const kRootCompactionThresholds = Symbol("task.rootCompactionThresholds");
-const kMinimalTaskParentSettings = Symbol("task.minimalTaskParentSettings");
 
 /** Root compaction thresholds a subagent chain pins (see {@link kRootCompactionThresholds}). */
 export interface RootCompactionThresholds extends CompactionThresholdPair {
@@ -1367,29 +1363,6 @@ export interface RootCompactionThresholds extends CompactionThresholdPair {
 /** Settings from {@link createSubagentSettings}, tagged with its chain's root compaction thresholds. */
 interface SubagentChainSettings extends Settings {
 	[kRootCompactionThresholds]?: RootCompactionThresholds;
-	[kMinimalTaskParentSettings]?: Settings;
-}
-
-/** Restore prompt preferences below a minimal parent without pinning the child's own writes. */
-function restorePromptPreferences(parent: Settings, source: Settings): Settings {
-	const restored = parent.overlay(
-		{
-			inlineToolDescriptors: cfgInlineToolDescriptors.get(source),
-			"tools.commands": cfgToolsCommands.get(source),
-		},
-		{ derived: true },
-	);
-	const ref = new WeakRef(restored);
-	const stop = source.onEffectiveChange([cfgInlineToolDescriptors, cfgToolsCommands], () => {
-		const target = ref.deref();
-		if (!target) {
-			stop();
-			return;
-		}
-		cfgInlineToolDescriptors.override(target, cfgInlineToolDescriptors.get(source));
-		cfgToolsCommands.override(target, cfgToolsCommands.get(source));
-	});
-	return restored;
 }
 
 /**
@@ -1424,7 +1397,6 @@ export function createSubagentSettings(
 	baseSettings: SubagentChainSettings,
 	overrides?: Readonly<Record<string, unknown>>,
 	inheritedServiceTier?: ServiceTierByFamily | null,
-	systemPreset?: SystemPromptPreset,
 ): Settings {
 	// Resolve the subagent's per-family tiers from `tier.subagent` ("inherit" =
 	// match the parent's live tiers when a live session supplied them, else the
@@ -1440,15 +1412,8 @@ export function createSubagentSettings(
 		thresholdTokens: cfgCompactionThresholdTokens.get(baseSettings),
 		modelThresholdsEnabled: cfgCompactionModelThresholdsEnabled.get(baseSettings),
 	};
-	// Minimal-task prompt workarounds belong to this session, not ordinary descendants.
-	const promptParentSettings = baseSettings[kMinimalTaskParentSettings] ?? baseSettings;
-	const inheritedPromptSettings = baseSettings[kMinimalTaskParentSettings];
-	const parentSettings =
-		inheritedPromptSettings && systemPreset !== "minimal-task"
-			? restorePromptPreferences(baseSettings, inheritedPromptSettings)
-			: baseSettings;
 	// Every other setting reads through to the parent live; writes on the overlay stay local.
-	const subagentSettings: SubagentChainSettings = parentSettings.overlay(
+	const subagentSettings: SubagentChainSettings = baseSettings.overlay(
 		{
 			...(inheritedRootThresholds && {
 				"compaction.thresholdPercent": inheritedRootThresholds.thresholdPercent,
@@ -1485,11 +1450,9 @@ export function createSubagentSettings(
 			// rejected the context (#13211). A per-spawn override still wins.
 			"compaction.midTurnEnabled": true,
 			...overrides,
-			...(systemPreset === "minimal-task" ? { inlineToolDescriptors: "off", "tools.commands": false } : undefined),
 		},
 		{ derived: true },
 	);
-	if (systemPreset === "minimal-task") subagentSettings[kMinimalTaskParentSettings] = promptParentSettings;
 	subagentSettings[kRootCompactionThresholds] = rootThresholds;
 	return subagentSettings;
 }
@@ -4661,7 +4624,6 @@ interface SubagentPromptInputs {
 	ircEnabled: boolean;
 	/** Root resolved by the latest roster ensure; peer rows render scoped to it, so a session switch hides stale parked trees. */
 	ircRoot: { sessionFile?: string };
-	systemPreset?: AgentDefinition["systemPreset"];
 	/** Peer roster each prompt block the live session rendered shows, keyed by that block. */
 	ircRenders: Map<string, IrcPeerRosterData>;
 	/** Peer roster of the prompt the parked session held; a warm revive renders it again. */
@@ -4726,8 +4688,7 @@ function buildSubagentSessionOptions(
 		onFirstChatDispatch: launch?.onFirstChatDispatch,
 		// A launch prompts its assignment only after setup; a revive's turns are its IRC wakes.
 		awaitingAssignment: launch !== undefined,
-		systemPrompt: (defaultPrompt, runtimeInstructions) => {
-			const promptPrefix = inputs.systemPreset === "minimal-task" ? (runtimeInstructions ?? []) : defaultPrompt;
+		systemPrompt: defaultPrompt => {
 			// A revive shows the roster the parked session's prompt held, and a rebuild that leaves the
 			// rest of the prompt unchanged keeps the roster the prompt it replaces showed: peer rows carry
 			// each peer's live activity, so a re-collected roster changed the prompt's bytes on every such
@@ -4737,37 +4698,32 @@ function buildSubagentSessionOptions(
 				? undefined
 				: inputs.reviving && inputs.ircRoster
 					? inputs.ircRoster
-					: (heldIrcRoster(inputs, promptPrefix) ??
+					: (heldIrcRoster(inputs, defaultPrompt) ??
 						collectIrcPeerRoster(AgentRegistry.global(), inputs.id, inputs.ircRoot.sessionFile));
-			const subagentPrompt = buildSubagentSystemPrompt(
-				defaultPrompt,
-				inputs.systemPreset,
-				{
-					agent: inputs.agentSystemPrompt,
-					context: inputs.context,
-					planReference: inputs.planReference,
-					planReferencePath: inputs.planReferencePath,
-					worktree: inputs.worktree,
-					structured: inputs.structured,
-					outputSchema: inputs.outputSchema,
-					outputSchemaOverridesAgent: inputs.outputSchemaOverridesAgent,
-					// Read the live item set through the registry instead of capturing the session, which
-					// would pin its whole graph past park. A revive builds while the registry session is
-					// null, so it renders the cleared set rather than the launch-time pooled instructions.
-					workPoolYieldItems:
-						ownAttachedSession(inputs.id)?.getWorkPoolYieldItems?.() ?? launch?.workPoolYieldItems ?? [],
-					ircPeers: ircRoster?.peers ?? [],
-					ircParkedCount: ircRoster?.parkedCount ?? 0,
-					ircOmittedCount: ircRoster?.omittedCount ?? 0,
-					ircSelfId: inputs.ircEnabled ? inputs.id : "",
-				},
-				runtimeInstructions,
-			);
-			if (ircRoster) recordIrcRender(inputs, subagentPrompt.at(-1)!, ircRoster);
+			const subagentPrompt = prompt.render(subagentSystemPromptTemplate, {
+				agent: inputs.agentSystemPrompt,
+				context: inputs.context,
+				planReference: inputs.planReference,
+				planReferencePath: inputs.planReferencePath,
+				worktree: inputs.worktree,
+				structured: inputs.structured,
+				outputSchema: inputs.outputSchema,
+				outputSchemaOverridesAgent: inputs.outputSchemaOverridesAgent,
+				// Read the live item set through the registry instead of capturing the session, which
+				// would pin its whole graph past park. A revive builds while the registry session is
+				// null, so it renders the cleared set rather than the launch-time pooled instructions.
+				workPoolYieldItems:
+					ownAttachedSession(inputs.id)?.getWorkPoolYieldItems?.() ?? launch?.workPoolYieldItems ?? [],
+				ircPeers: ircRoster?.peers ?? [],
+				ircParkedCount: ircRoster?.parkedCount ?? 0,
+				ircOmittedCount: ircRoster?.omittedCount ?? 0,
+				ircSelfId: inputs.ircEnabled ? inputs.id : "",
+			});
+			if (ircRoster) recordIrcRender(inputs, subagentPrompt, ircRoster);
 			// Per-spawn text (context, worktree, IRC roster) goes after the trailing
 			// `<project-context>` block so spawns of the same agent share the static
 			// prompt prefix as a cache hit.
-			return subagentPrompt;
+			return [...defaultPrompt, subagentPrompt];
 		},
 	};
 }
@@ -4831,22 +4787,15 @@ interface SubagentSettingsRecipe {
 	parent: Settings;
 	layers: OverlayLayers;
 	rootThresholds: RootCompactionThresholds | undefined;
-	minimalTaskParentSettings: Settings | undefined;
 }
 
 function captureSubagentSettings(parent: Settings, settings: SubagentChainSettings): SubagentSettingsRecipe {
-	return {
-		parent: settings.overlayParent() ?? parent,
-		layers: settings.overlayLayers(),
-		rootThresholds: settings[kRootCompactionThresholds],
-		minimalTaskParentSettings: settings[kMinimalTaskParentSettings],
-	};
+	return { parent, layers: settings.overlayLayers(), rootThresholds: settings[kRootCompactionThresholds] };
 }
 
 function restoreSubagentSettings(recipe: SubagentSettingsRecipe): Settings {
 	const settings: SubagentChainSettings = recipe.parent.restoreOverlay(recipe.layers);
 	settings[kRootCompactionThresholds] = recipe.rootThresholds;
-	settings[kMinimalTaskParentSettings] = recipe.minimalTaskParentSettings;
 	return settings;
 }
 
@@ -5040,24 +4989,18 @@ export interface SubagentRunRequest {
 	readonly options: ExecutorOptions;
 	/** Root compaction thresholds tagged on `options.settings` (a symbol property, which never crosses). */
 	readonly rootThresholds: RootCompactionThresholds | undefined;
-	readonly minimalTaskParentSettings: Settings | undefined;
 }
 
 /** Package `options` for a worker, carrying what the settings' symbol tag holds explicitly. */
 export function subagentRunRequest(options: ExecutorOptions): SubagentRunRequest {
 	const settings: SubagentChainSettings | undefined = options.settings;
-	return {
-		options,
-		rootThresholds: settings?.[kRootCompactionThresholds],
-		minimalTaskParentSettings: settings?.[kMinimalTaskParentSettings],
-	};
+	return { options, rootThresholds: settings?.[kRootCompactionThresholds] };
 }
 
 /** Worker entry of a routed run: re-tag the settings mirror, then run here. */
 export function runSubagentRunRequest(request: SubagentRunRequest): Promise<SingleResult> {
 	const settings: SubagentChainSettings | undefined = request.options.settings;
 	if (settings && request.rootThresholds) settings[kRootCompactionThresholds] = request.rootThresholds;
-	if (settings) settings[kMinimalTaskParentSettings] = request.minimalTaskParentSettings;
 	return runSubprocessOnThisThread(request.options);
 }
 
@@ -5151,7 +5094,6 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				: undefined),
 		},
 		options.parentServiceTier,
-		agent.systemPreset,
 	);
 	const maxRecursionDepth = cfgTaskMaxRecursionDepth.get(settings);
 	const maxRuntimeMs = Math.max(0, Math.trunc(Number(options.maxRuntimeMs ?? cfgTaskMaxRuntimeMs.get(settings)) || 0));
@@ -5650,6 +5592,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					outputSchemaMode: options.outputSchemaMode,
 					restrictToolNames,
 					requireYieldTool: structured,
+					systemPreset: agent.systemPreset,
 					contextFiles: isMinimalTask ? [] : options.contextFiles,
 					noContextFiles: options.noContextFiles,
 					// Subagents never receive AGENTS.md, including from additional workspace roots they rediscover.
@@ -5695,7 +5638,6 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					id,
 					model: progress.resolvedModel,
 					agentSystemPrompt: agent.systemPrompt,
-					systemPreset: agent.systemPreset,
 					context: options.context?.trim() ?? "",
 					planReference: options.planReference?.content ?? "",
 					planReferencePath: options.planReference?.path ?? "",

@@ -314,6 +314,8 @@ export interface ToolSession {
 	 * required yield tool). Suppresses automatic tool-set expansion.
 	 */
 	restrictToolNames?: boolean;
+	/** Keep every tool top-level: this session's prompt carries no tool-command docs. */
+	toolCommandsDisabled?: boolean;
 	/** Task recursion depth (0 = top-level, 1 = first child, etc.) */
 	taskDepth?: number;
 	/**
@@ -963,7 +965,10 @@ export async function createTools(
 	// later SDK assembly could populate. Explicitly requested built-ins keep
 	// their top-level presentation.
 	const toolCommandsEnabled =
-		!restrictToolNames && cfgToolsCommands.get(session.settings) && tools.some(tool => tool.name === "bash");
+		!restrictToolNames &&
+		session.toolCommandsDisabled !== true &&
+		cfgToolsCommands.get(session.settings) &&
+		tools.some(tool => tool.name === "bash");
 	let presentedSpecialTool = false;
 	if (toolCommandsEnabled) {
 		const mountBuiltinTools = requestedTools === undefined;

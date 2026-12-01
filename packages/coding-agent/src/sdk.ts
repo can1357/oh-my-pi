@@ -307,7 +307,7 @@ import {
 	projectSystemPromptToolMetadata,
 	withoutAgentsMd,
 } from "./system-prompt";
-import type { AgentDefinition } from "./task/types";
+import type { AgentDefinition, SystemPromptPreset } from "./task/types";
 import { refreshAgentDiscovery } from "./task";
 import { modelGrantAdvertisementNeedsCatalog } from "./task/model-approval";
 import { AgentOutputManager } from "./task/output-manager";
@@ -771,10 +771,13 @@ export interface CreateAgentSessionOptions {
 	planYolo?: PlanYolo;
 
 	/** Provider-facing system prompt override. Replaces the fully rendered default blocks. */
-	systemPrompt?:
-		| string
-		| string[]
-		| ((defaultPrompt: string[], runtimeInstructions?: readonly string[]) => string | string[]);
+	systemPrompt?: string | string[] | ((defaultPrompt: string[]) => string | string[]);
+	/**
+	 * Prompt preset of this session only; settings and child sessions do not inherit it.
+	 * `minimal-task` replaces every default prompt block with the MCP server instructions and
+	 * the secret-token line. Tools keep their schema descriptions and none mounts as a tool command.
+	 */
+	systemPreset?: SystemPromptPreset;
 	/** Raw template replacing the bundled default system prompt rendering. */
 	systemPromptTemplate?: string;
 	/** Already-loaded custom prompt text rendered through the bundled custom system prompt template. */
@@ -2615,6 +2618,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	let hasSession = false;
 	let hasRegistered = false;
 	const restrictToolNames = options.restrictToolNames === true;
+	const minimalTask = options.systemPreset === "minimal-task";
 	// The session tree shares one cost gate: a subagent is given its parent's; a root
 	// session owns one that follows its session file. Read it per request, so a request
 	// lands on the gate of the session file it was sent for.
@@ -2764,6 +2768,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				return session?.getFindHintVisible();
 			},
 			restrictToolNames,
+			toolCommandsDisabled: minimalTask,
 			get hasEditTool() {
 				if (options.hasEditTool !== undefined) return options.hasEditTool;
 				const requestedToolNames = options.toolNames ? normalizeToolNames(options.toolNames) : undefined;
@@ -4269,7 +4274,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			toolCommandHostAvailable(builtInRegistryToolNames, name => extensionRunner.hasNativeTool(name));
 		const syncToolCommandState = (): void => {
 			const wanted =
-				!restrictToolNames && cfgToolsCommands.get(settings) && toolRegistry.has("bash") && commandHostAvailable();
+				!restrictToolNames &&
+				!minimalTask &&
+				cfgToolsCommands.get(settings) &&
+				toolRegistry.has("bash") &&
+				commandHostAvailable();
 			if (wanted === (toolSession.toolCommands !== undefined)) return;
 			if (wanted) {
 				toolSession.toolCommands = createToolCommandState(toolSession, toolRegistry, builtInRegistryToolNames);
@@ -4445,6 +4454,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// a mid-session model switch re-decides it. Prompt and agent (description
 		// pruning) must agree: every prompt rebuild re-syncs the agent's pruning.
 		const resolveInlineToolDescriptors = (): boolean =>
+			!minimalTask &&
 			shouldInlineToolDescriptors(cfgInlineToolDescriptors.get(settings), (agent?.state.model ?? model)?.id);
 		// Latest memory backend instructions rendered for advisor system prompts.
 		// Populated by the initial rebuildSystemPrompt below (before the session is
@@ -4498,6 +4508,18 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			if (!hosted || hosted.size === 0) return own;
 			if (!own || own.size === 0) return hosted;
 			return new Map([...own, ...hosted].sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0)));
+		};
+		/** Passes the default blocks through a `systemPrompt` callback, when the session has one. */
+		const applySystemPromptCallback = (defaultPrompt: BuildSystemPromptResult): BuildSystemPromptResult => {
+			if (typeof options.systemPrompt !== "function") {
+				return defaultPrompt;
+			}
+			const customPrompt = options.systemPrompt(defaultPrompt.systemPrompt);
+			return {
+				systemPrompt: typeof customPrompt === "string" ? [customPrompt] : customPrompt,
+				// The viewer attributes only default blocks the callback left unchanged.
+				sources: defaultPrompt.sources,
+			};
 		};
 		const rebuildSystemPrompt: SystemPromptRebuilder = async (
 			toolNames,
@@ -4661,6 +4683,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					serverInstructionParts.push(`### ${srvName}\n${truncated}`);
 				}
 			}
+			if (minimalTask) {
+				// No other default block is rendered: the preset would discard it.
+				if (obfuscator?.obfuscates()) serverInstructionParts.push(secretTokenContractTemplate.trim());
+				return applySystemPromptCallback({ systemPrompt: serverInstructionParts });
+			}
 			appendParts.push(...serverInstructionParts);
 			const appendPrompt = composeAppendPrompt(appendParts, options.appendSystemPrompt);
 			// Owned/in-band tool dialects (non-native) require the full functions-
@@ -4768,20 +4795,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				activeRepoContext,
 			});
 
-			if (typeof options.systemPrompt !== "function") {
-				return defaultPrompt;
-			}
-			// Prompt filters can retain live tool protocols without inheriting project context.
-			const runtimeInstructions = [...serverInstructionParts];
-			if (obfuscator?.obfuscates() === true) {
-				runtimeInstructions.push(secretTokenContractTemplate.trim());
-			}
-			const customPrompt = options.systemPrompt(defaultPrompt.systemPrompt, runtimeInstructions);
-			return {
-				systemPrompt: typeof customPrompt === "string" ? [customPrompt] : customPrompt,
-				// The viewer attributes only default blocks the callback left unchanged.
-				sources: defaultPrompt.sources,
-			};
+			return applySystemPromptCallback(defaultPrompt);
 		};
 
 		const toolNamesFromRegistry = Array.from(toolRegistry.keys());

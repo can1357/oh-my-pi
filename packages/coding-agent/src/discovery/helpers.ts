@@ -250,11 +250,10 @@ export function parseAgentFields(frontmatter: Record<string, unknown>): ParsedAg
 		return null;
 	}
 
-	const rawSystemPreset = frontmatter.systemPreset;
-	if (rawSystemPreset !== undefined && rawSystemPreset !== "minimal-task") {
-		throw new Error("Invalid systemPreset: " + String(rawSystemPreset) + '. Expected "minimal-task".');
+	const systemPreset = frontmatter.systemPreset;
+	if (systemPreset !== undefined && systemPreset !== "minimal-task") {
+		throw new Error("Invalid systemPreset: " + String(systemPreset) + '. Expected "minimal-task".');
 	}
-	const systemPreset = rawSystemPreset as SystemPromptPreset | undefined;
 
 	// Only absent or null tools select defaults; malformed restrictions must not widen access.
 	const rawTools = frontmatter.tools;

@@ -234,31 +234,19 @@ it("minimal-task omits inherited prompt and autoload skill content while default
 	expect(JSON.stringify(minimalYieldTool?.parameters)).toContain("Optional result type");
 }, 15_000);
 
-it("warm revival keeps ordinary descendants on the original live prompt preferences", async () => {
+it("minimal-task leaves the settings its children inherit unchanged, also after a warm revival", async () => {
 	using minimal = await spawnKeptAliveChild({ systemPreset: "minimal-task" });
-	const rootSettings = minimal.session.settings.overlayParent()!;
+	expect(cfgInlineToolDescriptors.get(minimal.session.settings)).toBe("on");
+	expect(cfgToolsCommands.get(minimal.session.settings)).toBe(true);
 	const lifecycle = AgentLifecycleManager.global();
 	await lifecycle.park(AGENT_ID);
 	const revived = localSession(await lifecycle.ensureLive(AGENT_ID));
+	// The revived session keeps the preset: every tool stays top-level.
+	expect(revived.getMountedToolCommandNames()).toEqual([]);
 	using ordinary = await spawnKeptAliveChild({ agentId: "Ordinary", settings: revived.settings });
 	const tools = ordinary.mock.calls.flatMap(call => call.context.tools ?? []);
 	expect(tools.find(tool => tool.name === "yield")?.description).toBe("");
 	expect(tools.some(tool => tool.name === "mounted_probe")).toBe(false);
-	cfgInlineToolDescriptors.override(rootSettings, "off");
-	cfgToolsCommands.override(rootSettings, false);
-	expect(cfgInlineToolDescriptors.get(ordinary.session.settings)).toBe("off");
-	expect(cfgToolsCommands.get(ordinary.session.settings)).toBe(false);
-	// An ordinary child's restored preference link must survive its own park as well.
-	await lifecycle.park("Ordinary");
-	cfgInlineToolDescriptors.override(rootSettings, "on");
-	cfgToolsCommands.override(rootSettings, true);
-	const restoredOrdinary = localSession(await lifecycle.ensureLive("Ordinary"));
-	expect(cfgInlineToolDescriptors.get(restoredOrdinary.settings)).toBe("on");
-	expect(cfgToolsCommands.get(restoredOrdinary.settings)).toBe(true);
-	cfgInlineToolDescriptors.override(rootSettings, "off");
-	cfgToolsCommands.override(rootSettings, false);
-	expect(cfgInlineToolDescriptors.get(restoredOrdinary.settings)).toBe("off");
-	expect(cfgToolsCommands.get(restoredOrdinary.settings)).toBe(false);
 }, 15_000);
 
 it("a prompt typed while the previous turn awaits owned background work reports each turn's own result", async () => {

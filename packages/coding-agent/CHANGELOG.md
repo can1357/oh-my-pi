@@ -4,7 +4,7 @@
 
 ### Added
 
-- Added the opt-in `systemPreset: minimal-task` agent frontmatter setting for focused subagents, including faithful native and in-band tool guidance, MCP server instructions, opaque secret-token guidance, and cold-revival behavior
+- Added the opt-in `systemPreset: minimal-task` agent frontmatter setting for focused subagents. It replaces the entire default system prompt with the subagent packet, MCP server instructions, and the opaque secret-token line; tools stay top-level with their schema descriptions; settings and child agents are unaffected; the preset survives revival
 - Transcript blocks for aborted replies now flag the interruption, including an Esc interrupt; a silent abort still ends the reply as done
 - Signing in with `/login` or the setup wizard now re-discovers the provider's models and selects a default model when the session had none, preferring the provider you just signed into, so the status line no longer shows `no-model`
 - Added `toolInterceptor.enabled` and `toolInterceptor.rules`, which catch matching tool calls before approval using regex patterns and/or batched `judge`-model questions, then redirect the agent with custom guidance ([#19642](https://github.com/can1357/oh-my-pi/pull/19642) by [@asuffield](https://github.com/asuffield))

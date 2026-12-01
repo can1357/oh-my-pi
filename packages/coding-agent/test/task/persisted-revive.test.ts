@@ -360,20 +360,6 @@ afterEach(async () => {
 	await Promise.all(tempDirs.splice(0).map(dir => dir.remove()));
 });
 
-function expectPromptPreferences(settings: Settings, inline: "on" | "off" | "auto", toolCommands: boolean): void {
-	expect(cfgInlineToolDescriptors.get(settings)).toBe(inline);
-	expect(cfgToolsCommands.get(settings)).toBe(toolCommands);
-}
-
-function expectMinimalInheritance(root: Settings, minimal: Settings | undefined): Settings {
-	if (!minimal) throw new Error("Expected minimal settings");
-	const ordinary = executorModule.createSubagentSettings(minimal);
-	expectPromptPreferences(ordinary, "on", true);
-	expectPromptPreferences(minimal, "off", false);
-	expectPromptPreferences(root, "on", true);
-	return ordinary;
-}
-
 describe("persisted subagent revival", () => {
 	beforeEach(() => {
 		MCPManager.setInstance(fakeMcpManager(() => []));
@@ -526,10 +512,15 @@ describe("persisted subagent revival", () => {
 			await revivePersisted({ systemPreset }, { settings: rootSettings });
 
 			const capturedOptions = created.options;
+			expect(capturedOptions?.systemPreset).toBe(systemPreset);
+			// The preset is a session option: the settings a child would inherit keep the root values.
+			const childSettings = capturedOptions?.settings;
+			if (!childSettings) throw new Error("Expected revived settings");
+			expect(cfgInlineToolDescriptors.get(childSettings)).toBe("on");
+			expect(cfgToolsCommands.get(childSettings)).toBe(true);
 			if (systemPreset === "minimal-task") {
 				expect(capturedOptions?.skills).toEqual([]);
 				expect(capturedOptions?.rules).toEqual([]);
-				expectMinimalInheritance(rootSettings, capturedOptions?.settings);
 			} else {
 				expect(capturedOptions?.restrictToolNames).toBeUndefined();
 				expect(capturedOptions?.enableLsp).toBe(true);
@@ -1246,25 +1237,18 @@ describe("cold revival replays the system prompt the last request sent", () => {
 	];
 
 	/** Next `createAgentSession` call builds a recording session; `onCreate` sees it first. */
-	type ProtocolContext = { defaultPrompt: string[]; runtimeInstructions: readonly string[] };
 	function nextRecordingSession(
 		buildPrompt: PromptBuilder,
 		responses: MockResponseSource,
 		hooks?: ExtensionHooks,
 		toolNames?: string[],
 		onCreate?: (recording: RecordingSession, options: CreateAgentSessionOptions) => void,
-		sdkProtocolContext?: ProtocolContext,
 	): { current?: RecordingSession } {
 		const holder: { current?: RecordingSession } = {};
 		vi.spyOn(sdkModule, "createAgentSession").mockImplementationOnce(async options => {
 			const recording = createRecordingSession(
 				options!.sessionManager!,
-				names => {
-					if (!sdkProtocolContext) return buildPrompt(names, options);
-					const build = options!.systemPrompt;
-					if (typeof build !== "function") throw new Error("Expected the task prompt builder");
-					return [build(sdkProtocolContext.defaultPrompt, sdkProtocolContext.runtimeInstructions)].flat();
-				},
+				names => buildPrompt(names, options),
 				responses,
 				hooks,
 				toolNames,
@@ -1276,16 +1260,10 @@ describe("cold revival replays the system prompt the last request sent", () => {
 		return holder;
 	}
 
-	function runChild(cwd: string, extra: { sessionFile?: string; artifactsDir: string }, minimal = false) {
+	function runChild(cwd: string, extra: { sessionFile?: string; artifactsDir: string }) {
 		return executorModule.runSubprocess({
 			cwd,
-			agent: {
-				name: "task",
-				description: "test",
-				systemPrompt: "charter",
-				source: "bundled",
-				...(minimal ? { systemPreset: "minimal-task" as const } : {}),
-			},
+			agent: { name: "task", description: "test", systemPrompt: "charter", source: "bundled" },
 			task: "do work",
 			index: 0,
 			id: "prompt-blocks",
@@ -1308,54 +1286,20 @@ describe("cold revival replays the system prompt the last request sent", () => {
 		responses: MockResponseSource = spawnResponses(),
 		hooks?: ExtensionHooks,
 		toolNames?: string[],
-		sdkProtocolContext?: ProtocolContext,
 	): Promise<RecordingSession> {
-		const spawned = nextRecordingSession(
-			buildPrompt,
-			responses,
-			hooks,
-			toolNames,
-			(recording, options) => {
-				// The SDK registers a spawned child, which keeps it live after it yields.
-				registerAgent("prompt-blocks", {
-					parentId: undefined,
-					session: recording.session,
-					sessionFile: options.sessionManager!.getSessionFile() ?? null,
-					status: "running",
-				});
-			},
-			sdkProtocolContext,
-		);
-		expect((await runChild(cwd, { artifactsDir: cwd }, !!sdkProtocolContext)).exitCode).toBe(0);
+		const spawned = nextRecordingSession(buildPrompt, responses, hooks, toolNames, (recording, options) => {
+			// The SDK registers a spawned child, which keeps it live after it yields.
+			registerAgent("prompt-blocks", {
+				parentId: undefined,
+				session: recording.session,
+				sessionFile: options.sessionManager!.getSessionFile() ?? null,
+				status: "running",
+			});
+		});
+		expect((await runChild(cwd, { artifactsDir: cwd })).exitCode).toBe(0);
 		if (!spawned.current) throw new Error("Expected the spawn to create a session");
 		return spawned.current;
 	}
-
-	it("keeps live SDK protocols in the provider prompt during a minimal cold revival", async () => {
-		const cwd = makeTempDir();
-		const protocols = [
-			"## MCP Server Instructions\n\n### fixture\nInitialize the fixture before calling its tools.",
-			"- `$$HASH$$`, `$$HASH:CASE$$`, `$$NAME_HASH:CASE$$` output tokens: opaque strings.",
-		];
-		// Produce the persisted prompt through the real executor callback first.
-		// Cold revival must replay that prompt, rather than rebuild a seeded transcript.
-		const spawned = await spawn(cwd, () => [], spawnResponses(), undefined, undefined, {
-			defaultPrompt: ["INHERITED_PROJECT_PROTOCOL_SENTINEL"],
-			runtimeInstructions: protocols,
-		});
-		const recordedPrompt = spawned.requests.at(-1);
-		if (!recordedPrompt) throw new Error("Expected a recorded provider request");
-		await spawned.session.dispose();
-
-		const replayed = await reviveAndFollowUp(cwd);
-		expect(replayed.system).toEqual(recordedPrompt);
-		const providerPrompt = replayed.system.join("\n");
-		expect(providerPrompt).toContain("Initialize the fixture before calling its tools.");
-		expect(providerPrompt).toContain(
-			"`$$HASH$$`, `$$HASH:CASE$$`, `$$NAME_HASH:CASE$$` output tokens: opaque strings.",
-		);
-		expect(providerPrompt).not.toContain("INHERITED_PROJECT_PROTOCOL_SENTINEL");
-	});
 
 	/** Cold-revives the parked transcript the way the Agent Hub does and returns the follow-up's request. */
 	async function reviveAndFollowUp(cwd: string, hooks?: ExtensionHooks): Promise<{ system: string[]; tools: string }> {
@@ -1662,59 +1606,5 @@ describe("fail-closed revival", () => {
 
 		await expect(revive()).rejects.toThrow(error);
 		expect(await Bun.file(sessionFile).text()).toBe(kept);
-	});
-});
-
-describe("minimal-task settings stay session-local", () => {
-	it("restores non-preset preferences through nested ordinary descendants", () => {
-		const root = Settings.isolated({ inlineToolDescriptors: "on", "tools.commands": true });
-		const minimal = executorModule.createSubagentSettings(root, undefined, undefined, "minimal-task");
-		const nestedMinimal = executorModule.createSubagentSettings(minimal, undefined, undefined, "minimal-task");
-		for (const parent of [minimal, nestedMinimal]) {
-			const ordinary = expectMinimalInheritance(root, parent);
-			const ordinaryGrandchild = executorModule.createSubagentSettings(ordinary);
-			expectPromptPreferences(ordinaryGrandchild, "on", true);
-		}
-	});
-
-	it("keeps existing ordinary descendants live while preserving their own overrides", async () => {
-		const root = Settings.isolated();
-		cfgInlineToolDescriptors.set(root, "on");
-		cfgToolsCommands.set(root, true);
-		const minimal = executorModule.createSubagentSettings(root, undefined, undefined, "minimal-task");
-		cfgInlineToolDescriptors.set(root, "auto");
-		cfgToolsCommands.set(root, false);
-		expectPromptPreferences(root, "auto", false);
-		const ordinary = executorModule.createSubagentSettings(minimal);
-		expectPromptPreferences(ordinary, "auto", false);
-		const explicit = executorModule.createSubagentSettings(minimal, {
-			inlineToolDescriptors: "on",
-			"tools.commands": true,
-		});
-		expectPromptPreferences(explicit, "on", true);
-		expectPromptPreferences(minimal, "off", false);
-		const grandchild = executorModule.createSubagentSettings(ordinary);
-		const changes: string[] = [];
-		const stop = cfgInlineToolDescriptors.listen(grandchild, value => {
-			changes.push(value);
-		});
-		try {
-			cfgInlineToolDescriptors.set(root, "off");
-			cfgToolsCommands.set(root, true);
-			expectPromptPreferences(grandchild, "off", true);
-			await Promise.resolve();
-			expect(changes).toEqual(["off"]);
-			expect(cfgInlineToolDescriptors.get(explicit)).toBe("on");
-			expect(cfgToolsCommands.get(minimal)).toBe(false);
-
-			cfgInlineToolDescriptors.set(ordinary, "on");
-			cfgToolsCommands.set(ordinary, false);
-			cfgInlineToolDescriptors.set(root, "auto");
-			cfgToolsCommands.set(root, false);
-			cfgToolsCommands.set(root, true);
-			expectPromptPreferences(grandchild, "on", false);
-		} finally {
-			stop();
-		}
 	});
 });

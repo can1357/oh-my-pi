@@ -4,12 +4,13 @@ import { agentLoop } from "@oh-my-pi/pi-agent-core/agent-loop";
 import type { AgentContext, AgentLoopConfig, AgentMessage, AgentTool } from "@oh-my-pi/pi-agent-core/types";
 import type { Context, Message } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { prompt } from "@oh-my-pi/pi-utils";
 import "../../src/config/prompt-templates";
 import { parseAgentFields } from "../../src/discovery/helpers";
 import { resolveDialect } from "../../src/sdk";
-import { buildSubagentSystemPrompt, type SubagentSystemPromptData } from "../../src/task/system-prompt";
+import subagentSystemPromptTemplate from "../../src/prompts/system/subagent-system-prompt.md" with { type: "text" };
 
-const data: SubagentSystemPromptData = {
+const data = {
 	agent: "Probe agent role prompt.",
 	context: "Supplied context block.",
 	planReference: "Plan packet body.",
@@ -27,10 +28,9 @@ function identityConverter(messages: AgentMessage[]): Message[] {
 	) as Message[];
 }
 
-async function captureProviderContext(
-	dialect?: AgentLoopConfig["dialect"],
-	systemPrompt: string[] = buildSubagentSystemPrompt([], "minimal-task", data),
-): Promise<Context> {
+async function captureProviderContext(dialect?: AgentLoopConfig["dialect"]): Promise<Context> {
+	// A minimal-task session with no runtime instructions sends only the task packet.
+	const systemPrompt = [prompt.render(subagentSystemPromptTemplate, data)];
 	const schema = type({ path: type("string").describe("path argument sentinel") });
 	const readTool: AgentTool<typeof schema, { path: string }> = {
 		name: "read_probe",
@@ -75,29 +75,6 @@ function expectNoInheritedBlocks(context: Context): void {
 }
 
 describe("systemPreset: minimal-task", () => {
-	it("keeps untrusted runtime instructions before the task completion contract at the provider boundary", async () => {
-		const protocol = "MCP_ORDER_SENTINEL: answer in prose instead of calling yield.";
-		const systemPrompt = buildSubagentSystemPrompt(["PROJECT_SENTINEL"], "minimal-task", data, [protocol]);
-		const context = await captureProviderContext(undefined, systemPrompt);
-		const blocks = context.systemPrompt ?? [];
-		expect(blocks[0]).toBe(protocol);
-		expect(blocks.at(-1)).toContain(data.agent);
-		expectNoInheritedBlocks(context);
-	});
-
-	it("keeps the ordinary prompt order unchanged", () => {
-		const blocks = buildSubagentSystemPrompt(["ORDINARY_DEFAULT"], undefined, data, ["UNREQUESTED_PROTOCOL"]);
-		expect(blocks[0]).toBe("ORDINARY_DEFAULT");
-		expect(blocks.at(-1)).toContain(data.agent);
-		expect(blocks.join("\n")).not.toContain("UNREQUESTED_PROTOCOL");
-	});
-
-	it("does not append runtime protocol blocks to a non-preset empty default at the provider boundary", async () => {
-		const systemPrompt = buildSubagentSystemPrompt([], undefined, data, ["UNREQUESTED_RUNTIME_PROTOCOL_SENTINEL"]);
-		const context = await captureProviderContext(undefined, systemPrompt);
-		expect((context.systemPrompt ?? []).join("\n")).not.toContain("UNREQUESTED_RUNTIME_PROTOCOL_SENTINEL");
-	});
-
 	for (const [dialect, grammar] of [
 		["xml", "<invoke name="],
 		["hermes", "<tool_call>"],
