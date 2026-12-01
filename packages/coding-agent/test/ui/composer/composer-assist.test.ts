@@ -113,6 +113,19 @@ describe("macOS spelling", () => {
 		});
 		expect(autocorrectWord).toHaveBeenCalledWith("recieved and more", 0, 8);
 	});
+
+	test("autocorrects before the caret using the whole logical line as context", async () => {
+		const checker = new MacOSSpellingProvider({
+			...backend,
+			autocorrectWord: async (line, start, length) =>
+				line === "we recieved more" && line.slice(start, start + length) === "recieved" ? "received" : null,
+		});
+		checker.setFeatures({ typoDetection: false, autocorrect: true });
+		expect(await checker.tryAutocorrect(["an earlier line", "we recieved more"], 1, "we recieved ".length)).toEqual({
+			replaceLen: "recieved ".length,
+			insert: "received ",
+		});
+	});
 });
 
 describe("chip links where the terminal draws links", () => {
