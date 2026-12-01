@@ -303,7 +303,8 @@ describe("InputController.handleImagePathPaste unreachable and non-image paths",
 		expect(t.insertText).not.toHaveBeenCalled();
 		expect(t.ctx.showStatus).not.toHaveBeenCalled();
 		expect(t.editor.pendingImages.map(image => image.mimeType)).toEqual(["image/png"]);
-		expect(t.insertAtom).toHaveBeenCalledWith(chipLabel("video", 1), "[Video #1, 960x480]", expect.anything());
+		expect(t.editor.text()).toBe(`${chipLabel("video", 1)} `);
+		expect(t.editor.expandedText()).toBe("[Video #1, 960x480] ");
 	});
 });
 
