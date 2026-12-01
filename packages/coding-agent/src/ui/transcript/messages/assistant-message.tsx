@@ -6,7 +6,9 @@
  *
  * - Text is `md`; the block being written carries `stream: true` until the
  *   reply settles. Relative links are handed to native terminals resolved
- *   (once the block closes).
+ *   (once the block closes). A settled reply's ```svg fences become rasters
+ *   in a terminal; a native terminal keeps them in its Markdown and draws
+ *   them itself.
  * - Thinking is a quiet collapsible `section`: "Thinking…" with a starburst,
  *   a ticking timer and tok/s while it streams, then "Thought for 12s"
  *   (folded unless thinking stays expanded). Hidden thinking shows only the
@@ -358,9 +360,10 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 		const hide = flag(model.hideThinking, false);
 		const expand = flag(model.expandThinking, false);
 		const showImages = flag(model.showImages, true);
-		const renderSvg = flag(model.renderSvg, false) && showFigureImages();
-		const renderEmbeds = flag(model.renderEmbeds, false);
 		const native = nativeRendering();
+		// Tern draws a reply's ```svg fences itself, as vectors in its own palette and fonts, streaming or settled.
+		const renderSvg = !native && flag(model.renderSvg, false) && showFigureImages();
+		const renderEmbeds = flag(model.renderEmbeds, false);
 		const charts = flag(model.tableCharts, false) && showFigureImages();
 		const tail = finalized ? undefined : thinkingTail(answer);
 		const links = read(model.linkTargets);
