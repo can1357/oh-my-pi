@@ -30,6 +30,7 @@ import {
 import {
 	type AriaSnapshotOptions,
 	type AriaSnapshotPayload,
+	assertSelectorString,
 	rethrowSelectorWaitError,
 	buildAriaSnapshotPayloadScript,
 } from "../aria/aria-snapshot";
