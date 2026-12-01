@@ -1475,6 +1475,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly #streamingEditGuard: StreamingEditGuard;
 	readonly #loopGuards: LoopGuards;
 	#promptInFlightCount = 0;
+	/** Resolvers woken when the in-flight bracket drains or is reset (see {@link #waitOutAgentStartedRuns}). */
+	readonly #inFlightDrainWaiters = new Set<() => void>();
 	/**
 	 * Brackets owned by a client-submitted prompt (`#prompt`) only: claimed
 	 * synchronously at submission, before any dispatch preprocessing await, and
@@ -1662,8 +1664,32 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// settled without ever going live (setup failure, abort, disposal) —
 		// they re-check liveness and keep their content.
 		this.#wakeDispatchLiveWaiters();
+		this.#wakeInFlightDrainWaiters();
 		this.#flushExcludedRows();
 		this.#settleInFlight();
+	}
+
+	#wakeInFlightDrainWaiters(): void {
+		for (const wake of this.#inFlightDrainWaiters) wake();
+		this.#inFlightDrainWaiters.clear();
+	}
+
+	/**
+	 * Parks a prompt that asked for a turn of its own while only agent-started work streams (an
+	 * IRC wake, a background delivery, a continuation), so it takes the next turn instead of
+	 * failing busy. Returns at once while another client prompt is in flight: that stays busy.
+	 */
+	async #waitOutAgentStartedRuns(): Promise<void> {
+		while (this.isStreaming && this.#clientPromptInFlightCount <= 1 && !this.#isDisposed) {
+			// Agent activity outside any in-flight bracket has no drain to wake on.
+			if (this.#promptInFlightCount === 0) {
+				await this.agent.waitForIdle();
+				continue;
+			}
+			const { promise, resolve } = Promise.withResolvers<void>();
+			this.#inFlightDrainWaiters.add(resolve);
+			await promise;
+		}
 	}
 
 	/** Run settle callbacks, then drain stranded input; the open run is re-checked once both are done. */
@@ -2332,6 +2358,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// parked on a dispatch that will never go live — they re-check
 		// `#abortInProgress` and keep their content.
 		this.#wakeDispatchLiveWaiters();
+		this.#wakeInFlightDrainWaiters();
 		this.#settleInFlight();
 	}
 
@@ -9713,6 +9740,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// agent-initiated turns never trigger them.
 		const keywordNotices = options?.synthetic ? [] : this.#createMagicKeywordNotices(expandedText);
 
+		// Captured before the awaits below (waiting out an agent-started run, image normalization)
+		// so an abort() landing during them can be told apart from a fresh submission — see the
+		// drop check after them.
+		const preflightGeneration = this.#promptGeneration;
+		// A turn the agent started on its own (an IRC wake, a background delivery, a continuation)
+		// does not make a prompt that asked for a turn of its own busy: it takes the next turn.
+		if (!options?.streamingBehavior) await this.#waitOutAgentStartedRuns();
+
 		// A `^` mention in a non-synthetic prompt mints a new alias. The hidden
 		// session-agent notice (which tells the model about the alias) must ride
 		// with the message via prependMessages — not as a separate steer — so the
@@ -9734,9 +9769,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.isStreaming) {
 			const streamingBehavior = options?.streamingBehavior;
 			if (!streamingBehavior) {
-				// Busy because the agent owns a turn: that turn supersedes the interrupted
-				// one (after compaction it is the queued-message drain). Busy only from
-				// another prompt's setup claims nothing yet.
+				// Busy because another client prompt is in flight (agent-started runs were waited
+				// out above). Its live turn holds the session; its setup claims nothing yet.
 				outcome.sessionClaimed = this.agent.state.isStreaming;
 				throw new AgentBusyError();
 			}
@@ -9759,10 +9793,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return true;
 		}
 
-		// Captured before the image-normalization await below so an
-		// abort() landing during it can be told apart from a fresh submission —
-		// see the drop check right after that await.
-		const preflightGeneration = this.#promptGeneration;
 		// Skip eager preludes when the user has already queued a directive
 		const hasPendingUserDirective = this.#toolChoiceQueue.inspect().includes("user-force");
 		const activeModel = this.agent.state.model;
@@ -9786,8 +9816,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			userContent.push(...normalizedImages);
 		}
 
-		// abort() bumps #promptGeneration and can land while image normalization
-		// above is still in flight. #promptWithMessage below
+		// An agent-started run may have begun during the awaits above.
+		if (!options?.streamingBehavior) await this.#waitOutAgentStartedRuns();
+		// abort() bumps #promptGeneration and can land while waiting or while image
+		// normalization above is still in flight. #promptWithMessage below
 		// captures its own generation fresh at entry, so it cannot see this race and
 		// would dispatch a brand-new turn as if the abort never happened. Drop the
 		// prompt here instead — same contract as #promptWithMessage's own

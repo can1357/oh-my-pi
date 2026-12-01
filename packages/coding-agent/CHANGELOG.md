@@ -41,7 +41,7 @@
 ### Fixed
 
 - Session search no longer pushes a session whose title matches down the list a moment after you stop typing: sessions found through your past prompts now rank below title matches instead of jumping above older ones
-- A prompt sent while a background result or IRC message was about to start its own turn no longer fails with "Agent is already processing": the prompt's turn carries the delivery, ahead of your message
+- A prompt sent without `streamingBehavior` (ACP, RPC, SDK) while the agent works on its own (an IRC wake, a background result, a continuation) no longer fails with "Agent is already processing": it waits for that turn and runs next, and a delivery about to start its own turn rides the prompt's turn instead, ahead of your message
 - The first frame of the next launch shows your configured default model and thinking level again, instead of whatever the last session switched to: a temporary model pick, a `--model` launch, or a subagent you were viewing
 - In Tern, an agent's receipt or a message you sent an agent that lands while omp is working is saved where it showed, instead of at the end of the run, or not at all when omp quit before the run ended
 - A running `/tan` agent's tray card, subagent HUD row and Agent Hub entry show the call it is running, and that it is waiting when it only waits on its own jobs, instead of "Thinking" for the whole run
