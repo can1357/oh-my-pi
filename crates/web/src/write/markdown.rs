@@ -3323,6 +3323,29 @@ mod tests {
 	}
 
 	#[test]
+	fn scripts_after_emphasized_punctuation_stay_attached() {
+		assert_eq!(
+			md("<p><em>word.</em><sup>1</sup> <strong>foo.</strong><sup>123</sup> \
+			    <del>gone.</del><sub>2</sub></p>"),
+			"word.¹ foo.¹²³ gone.₂\n",
+		);
+		assert_eq!(
+			md("<p><em><a href=\"https://example.com/\">ref</a></em><sup>1</sup> \
+			    <em><code>x</code></em><sup>1</sup> <b>a<i>b</i></b><sup>1</sup></p>"),
+			"[ref](https://example.com/)¹ `x`¹ a*b*¹\n",
+		);
+	}
+
+	#[test]
+	fn script_notation_keeps_emphasis_when_it_cannot_flank() {
+		assert_eq!(
+			md("<p><em>foo.</em><sup>1é</sup> <em>foo.</em><sup>[1]</sup></p>"),
+			"*foo.*^1é *foo.*^\\[1\\]\n",
+		);
+		assert_eq!(md("<p><em>foo.</em><sup></sup>bar</p>"), "foo.bar\n");
+	}
+
+	#[test]
 	fn heading_conventions() {
 		assert_eq!(
 			md("<div class=\"md-h1 heading-h1\">1. Intro</div><p \
