@@ -31,7 +31,7 @@ export interface ToolCallLoopTurn {
 }
 
 /** The part of a tool result the loop guard reads: its id, its text, and whether its tool flagged it useless. */
-export type ToolCallResult = Pick<ToolResultMessage, "toolCallId" | "content" | "useless">;
+export type ToolCallResult = Pick<ToolResultMessage, "toolCallId" | "content" | "useless" | "noop">;
 
 /**
  * Details needed to steer the model away from a tool-call loop.
@@ -154,6 +154,11 @@ export class ToolCallLoopGuard {
 		return alias !== undefined && this.#exemptTools.has(alias);
 	}
 
+	/** A poll flagged `noop` is an ordinary call even when its tool is exempt, so an empty poll loop still trips the guard. */
+	#isExemptCall(call: ToolCall, toolResults: readonly ToolCallResult[]): boolean {
+		return this.#isExempt(call) && toolResults.find(result => result.toolCallId === call.id)?.noop !== true;
+	}
+
 	/** Records one completed turn and reports repetitions at or beyond the threshold. */
 	recordTurn(turn: ToolCallLoopTurn): RepeatedToolCallDetection | null {
 		const toolCalls = turn.message.content.filter((part): part is ToolCall => part.type === "toolCall");
@@ -199,7 +204,7 @@ export class ToolCallLoopGuard {
 			// arguments is still no progress. Exemptions cover real polling
 			// tools; a call that resolved to nothing polls nothing.
 			this.#unresolvedCount++;
-		} else if (toolCalls.every(tc => this.#isExempt(tc))) {
+		} else if (toolCalls.every(tc => this.#isExemptCall(tc, toolResults))) {
 			// An exempt poll its tool flagged useless (a wait that elapsed or found
 			// nothing to wait for) is skipped, so alternating it with a repeated call
 			// cannot hide the loop. Any other exempt turn, failures included, may have
@@ -259,7 +264,7 @@ export class ToolCallLoopGuard {
 			);
 		}
 		if (this.#count < this.#threshold) return null;
-		const reportCall = toolCalls.find(tc => !this.#isExempt(tc)) ?? toolCalls[0]!;
+		const reportCall = toolCalls.find(tc => !this.#isExemptCall(tc, toolResults)) ?? toolCalls[0]!;
 		return this.#detection("repeated_tool_call", reportCall, this.#count, toolResults);
 	}
 
