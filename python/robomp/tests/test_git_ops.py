@@ -396,6 +396,49 @@ def test_robomp_git_dir_refuses_a_root_others_can_write(tmp_path: Path, monkeypa
         git_ops.robomp_git_env(pool)
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="robomp as root needs a root its owner alone can write")
+def test_robomp_git_dir_as_non_root_takes_a_root_another_uid_owns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Not root, robomp may write its root through its group while another uid
+    owns it; its own dir there is then robomp's, not that uid's. The test user
+    cannot chown, so the root's `os.stat` reports another owner."""
+    root, _, pool = _pool_clone(tmp_path)
+    real_stat = os.stat
+
+    def stat_root_owned_by_another_uid(path, *args, **kwargs):
+        st = real_stat(path, *args, **kwargs)
+        if not isinstance(path, str | os.PathLike) or Path(path) != root:
+            return st
+        fields = list(st[:10])
+        fields[stat.ST_UID] = os.geteuid() + 1
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(git_ops.os, "stat", stat_root_owned_by_another_uid)
+
+    env = git_ops.robomp_git_env(pool)
+
+    assert os.lstat(env["GIT_COMMON_DIR"]).st_uid == os.geteuid()
+
+
+def test_fetch_repair_deletes_only_the_pools_own_checkouts(tmp_path: Path) -> None:
+    """A repository's name may hold `__`: `octo__widget__x__7` is issue 7 of
+    `octo/widget__x`, whose checkout a registration in pool `octo__widget`
+    must not get deleted."""
+    root, _, pool = _pool_clone(tmp_path)
+    other = root / "octo__widget__x__7" / "repo"
+    other.mkdir(parents=True)
+    (other / "keep").write_text("octo/widget__x\n", encoding="utf-8")
+
+    git_ops._remove_worktrees(pool, [str(other)])
+
+    assert (other / "keep").read_text(encoding="utf-8") == "octo/widget__x\n"
+    for name in ("octo__widget__7", "octo__widget__release"):
+        assert git_ops._robomp_checkout(pool, str(root / name / "repo")) == root / name / "repo"
+    for name in ("octo__widget__x__7", "octo__widget__", "octo__widget__7x", "octo__widget__releases", "7"):
+        assert git_ops._robomp_checkout(pool, str(root / name / "repo")) is None
+
+
 def test_reset_shared_origin_url_replaces_a_link_instead_of_following_it(tmp_path: Path) -> None:
     _, _, pool = _pool_clone(tmp_path)
     victim = tmp_path / "victim.config"

@@ -23,8 +23,9 @@ There are four ownership zones on disk; do not let them blur:
    `ensure_workspace` + `_chown_workspace` are the single point of truth for
    this zone — no other helper sets ownership inside `ws_root`.
 2. **Clone pool** (`/data/workspaces/_pool/<owner>__<repo>/`): genuinely
-   multi-slot. Owned by `root:omp` (gid 2000) with setgid `02770`; cross-slot
-   writes are bridged by `_share_git_metadata_with_slots`.
+   multi-slot. Owned by the pool-git user, `omp-git:omp` (uid 1999, gid 2000),
+   with setgid `02770`; cross-slot writes are bridged by
+   `_share_git_metadata_with_slots`.
 3. **Language tool caches** (`/data/cache/{cargo,cargo-target,rustup,bun-cache}`):
    multi-slot. Owned by `root:omp` with setgid `02770`; provisioned by
    `entrypoint.sh`.
@@ -59,6 +60,7 @@ from robomp.git_ops import (
     POOL_GIT_UID,
     GitCommandError,
     PushResult,
+    check_robomp_root,
     point_worktree_at_pool,
     pool_git_identity,
     redact_credentials,
@@ -467,12 +469,16 @@ def _unregister_worktree(pool: Path, repo_dir: Path) -> subprocess.CompletedProc
 
     `git worktree remove` finds the registration by that path and, with the
     checkout gone, only drops it (`--force` twice: also one that a killed
-    `git worktree add` left locked). No registration is nothing to do. Not
-    `git worktree prune`: robomp's pool git runs as the pool-git user, which
-    cannot see the checkouts the slots own, so prune would drop all of theirs.
+    `git worktree add` left locked). No registration is nothing to do; git
+    says so only in its stderr, so the call runs in the C locale, where that
+    message is English. Not `git worktree prune`: robomp's pool git runs as
+    the pool-git user, which cannot see the checkouts the slots own, so prune
+    would drop all of theirs.
     """
     cmd = ["git", "worktree", "remove", "--force", "--force", str(repo_dir)]
-    proc = _safe_run(cmd, cwd=pool, **_pool_git_kwargs(pool))
+    kwargs = _pool_git_kwargs(pool)
+    kwargs["env"]["LC_ALL"] = "C"
+    proc = _safe_run(cmd, cwd=pool, **kwargs)
     if proc.returncode == 128 and "is not a working tree" in proc.stderr:
         return subprocess.CompletedProcess(cmd, 0, proc.stdout, proc.stderr)
     return proc
@@ -928,6 +934,7 @@ class SandboxManager:
         self.natives_cache = natives_cache
         root.mkdir(parents=True, exist_ok=True)
         self.pool.mkdir(parents=True, exist_ok=True)
+        check_robomp_root(self.root)
         self._repo_locks: dict[str, threading.RLock] = {}
         self._repo_locks_guard = threading.Lock()
 
@@ -1053,6 +1060,8 @@ class SandboxManager:
             workspace_prepared = False
             slot_git_kwargs = _slot_subprocess_kwargs(slot_uid)
             slot_git_env: dict[str, str] | None = None
+            # The remote branch a new branch starts from, and so tracks.
+            upstream: str | None = None
             if repo_exists:
                 # Existing workspaces are already slot-owned from the previous run.
                 # Refresh pool-side group bits, then hand the tree to the current
@@ -1097,7 +1106,7 @@ class SandboxManager:
                             repo_dir=repo_dir,
                         )
                     else:
-                        start_point = f"origin/{default_branch}"
+                        upstream = default_branch
                         if existing_branch:
                             remote_probe = ["git", "rev-parse", "--verify", f"refs/remotes/origin/{existing_branch}"]
                             remote = _safe_run(remote_probe, cwd=pool, **_pool_git_kwargs(pool))
@@ -1106,9 +1115,9 @@ class SandboxManager:
                                 # back to origin/default and lose the PR's commits.
                                 raise GitCommandError(remote_probe, remote.returncode, remote.stdout, remote.stderr)
                             if remote.returncode == 0:
-                                start_point = f"origin/{existing_branch}"
+                                upstream = existing_branch
                         _worktree_add(
-                            ["git", "worktree", "add", "-b", branch, str(repo_dir), start_point],
+                            ["git", "worktree", "add", "-b", branch, str(repo_dir), f"origin/{upstream}"],
                             pool=pool,
                             repo_dir=repo_dir,
                         )
@@ -1142,7 +1151,16 @@ class SandboxManager:
                 slot_git_env = _git_env_for_repo(repo_dir)
             # Identity is set on the worktree's shared config; idempotent. Run as
             # the slot after the chown so git never trips over safe.directory.
-            for command in (["git", "config", "user.email", author_email], ["git", "config", "user.name", author_name]):
+            commands = [["git", "config", "user.email", author_email], ["git", "config", "user.name", author_name]]
+            if upstream is not None:
+                # The upstream `git worktree add -b` would set from its start
+                # point: robomp's own config, which the pool-git user cannot
+                # write, turns that off (`branch.autoSetupMerge = false`).
+                commands += [
+                    ["git", "config", f"branch.{branch}.remote", "origin"],
+                    ["git", "config", f"branch.{branch}.merge", f"refs/heads/{upstream}"],
+                ]
+            for command in commands:
                 proc = _safe_run(command, cwd=repo_dir, env=slot_git_env, **slot_git_kwargs)
                 if proc.returncode != 0:
                     raise GitCommandError(command, proc.returncode, proc.stdout, proc.stderr)

@@ -608,31 +608,44 @@ def _linked_common_dir(git_dir: Path) -> Path:
     return common if common.is_absolute() else (git_dir / common).resolve()
 
 
-def _ensure_robomp_git_dir(repo_dir: Path, common_dir: Path, *, bare: bool, pool: bool, origin_url: str | None) -> Path:
-    """Create or check robomp's own common dir for ``repo_dir`` and return it.
+def check_robomp_root(root: Path) -> os.stat_result:
+    """Refuse robomp's root ``root`` if a slot could replace what robomp keeps there, and return its stat.
 
-    Robomp's root (``repo_dir.parent.parent``) is where trust starts: running
-    as root, robomp refuses a root that others can write, or that its group
-    can write when that group is not gid 0. Only root is in gid 0 in robomp's
-    image: ``entrypoint.sh`` puts the slots and the pool-git user in groups of
-    their own and ``omp`` and makes no other member of gid 0, and robomp runs
-    them with those groups alone. The image's ``/data/workspaces``, which the
-    entrypoint makes under umask 0002, is ``0775 root:root``. Below it,
-    ``.robomp-git``, its subdirectory and the common dir itself are made with
-    ``mkdir`` (which does not follow a link), opened with ``O_NOFOLLOW``, and
-    must be directories owned by the root's owner that group and others cannot
-    write; robomp adds read and search bits for all where they are missing,
-    so the pool-git user can read them. Only that owner and root can create,
-    replace or write anything in them.
+    Running as root, robomp refuses a root that others can write, or that its
+    group can write when that group is not gid 0. Only root is in gid 0 in
+    robomp's image: ``entrypoint.sh`` puts the slots and the pool-git user in
+    groups of their own and ``omp`` and makes no other member of gid 0, and
+    robomp runs them with those groups alone. The entrypoint makes the image's
+    ``/data/workspaces`` ``0755 root:root``. `SandboxManager` checks its root
+    once when it starts, so a bad root fails at boot, and
+    `_ensure_robomp_git_dir` checks it again before each git robomp runs there.
     """
-    root = repo_dir.parent.parent
     root_stat = os.stat(root)
     group_can_write = root_stat.st_mode & stat.S_IWGRP and root_stat.st_gid != 0
     if os.geteuid() == 0 and (root_stat.st_mode & stat.S_IWOTH or group_can_write):
         raise RuntimeError(f"robomp's root {root} must not be writable by others, nor by a group other than gid 0")
+    return root_stat
+
+
+def _ensure_robomp_git_dir(repo_dir: Path, common_dir: Path, *, bare: bool, pool: bool, origin_url: str | None) -> Path:
+    """Create or check robomp's own common dir for ``repo_dir`` and return it.
+
+    Robomp's root (``repo_dir.parent.parent``) is where trust starts
+    (`check_robomp_root`). Below it, ``.robomp-git``, its subdirectory and the
+    common dir itself are made with ``mkdir`` (which does not follow a link),
+    opened with ``O_NOFOLLOW``, and must be directories that group and others
+    cannot write, owned by the root's owner when robomp is root, else by
+    robomp's own uid (a root robomp writes through its group is not its own);
+    robomp adds read and search bits for all where they are missing, so the
+    pool-git user can read them. Only that owner and root can create, replace
+    or write anything in them.
+    """
+    root = repo_dir.parent.parent
+    root_stat = check_robomp_root(root)
+    owner = root_stat.st_uid if os.geteuid() == 0 else os.geteuid()
     own_dir = robomp_git_dir(repo_dir)
     for path in (own_dir.parent.parent, own_dir.parent, own_dir):
-        _ensure_owner_writable_dir(path, owner=root_stat.st_uid)
+        _ensure_owner_writable_dir(path, owner=owner)
     if pool:
         _hand_pool_to_pool_git_user(repo_dir, own_dir)
         _make_shared_dirs(repo_dir)
@@ -862,9 +875,11 @@ def _write_robomp_git_config(own_dir: Path, *, bare: bool, origin_urls: list[str
     """Write robomp's config for a pool: the settings `clone` gives every pool clone.
 
     The pool-git user cannot write this config, so nothing robomp's git does
-    may need to: branches it creates get no upstream, and no git it runs
-    collects garbage on its own; `fetch_prune` runs `git gc --auto` itself
-    (`_gc_pool`). The slots' own git gcs the pool too.
+    may need to: branches it creates get no upstream here (the slot writes the
+    one `git worktree add -b` would have set into the slots' config,
+    `SandboxManager.ensure_workspace`), and no git it runs collects garbage
+    on its own; `fetch_prune` runs `git gc --auto` itself (`_gc_pool`). The
+    slots' own git gcs the pool too.
     """
     lines = [
         "[core]",
@@ -1037,18 +1052,27 @@ def _worktrees_holding_refs(repo_dir: Path, refs: tuple[str, ...]) -> dict[str, 
     return by_ref
 
 
+# What follows ``<key>__`` in the name of one of robomp's workspaces
+# (`SandboxManager.workspace_root`): an issue number, or the release checkout.
+_WORKSPACE_SUFFIX = re.compile(r"[0-9]+|release")
+
+
 def _robomp_checkout(repo_dir: Path, path: str) -> Path | None:
     """Return ``path`` if it is one of robomp's checkouts of the pool ``repo_dir``, else ``None``.
 
     Robomp checks ``<root>/_pool/<key>`` out at ``<root>/<key>__<number>/repo``
-    (`SandboxManager.workspace_root`). The slots can write the registration
-    that names a checkout, so only a path of that shape counts.
+    or ``<root>/<key>__release/repo`` (`SandboxManager.workspace_root`). The
+    slots can write the registration that names a checkout, so only a path of
+    that shape counts. A repository's name may hold ``__``, so the whole
+    suffix must match: ``<root>/octo__widget__x__7/repo`` is the checkout of
+    ``octo/widget__x``, not one of pool ``octo__widget``'s.
     """
     checkout = Path(os.path.normpath(path))
     workspace = checkout.parent
-    if checkout.name != "repo" or workspace.parent != repo_dir.parent.parent:
+    prefix = f"{repo_dir.name}__"
+    if checkout.name != "repo" or workspace.parent != repo_dir.parent.parent or not workspace.name.startswith(prefix):
         return None
-    return checkout if workspace.name.startswith(f"{repo_dir.name}__") else None
+    return checkout if _WORKSPACE_SUFFIX.fullmatch(workspace.name.removeprefix(prefix)) else None
 
 
 def _remove_worktrees(repo_dir: Path, paths: list[str]) -> None:

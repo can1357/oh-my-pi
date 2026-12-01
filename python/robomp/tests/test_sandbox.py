@@ -41,6 +41,7 @@ from robomp.sandbox import (
     _slot_pids,
     _slot_subprocess_kwargs,
     _sweep_slot_tmp,
+    _unregister_worktree,
     make_branch,
     rename_workspace_branch,
     workspace_key,
@@ -413,6 +414,92 @@ def test_ensure_workspace_creates_worktree(tmp_path: Path, upstream_repo: Path) 
     assert ws.context_dir.is_dir()
     assert ws.repro_dir.is_dir()
     assert ws.artifacts_dir.is_dir()
+
+
+def _upstream(repo_dir: Path) -> str:
+    """The checked-out branch's upstream, as the slot's git reads it from the pool's config."""
+    return subprocess.run(
+        ["git", "-C", str(repo_dir), "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+
+
+def test_new_workspace_branch_tracks_the_branch_it_starts_from(tmp_path: Path, upstream_repo: Path) -> None:
+    """On `main`, `git worktree add -b <branch> <dir> origin/main` set that
+    upstream. Robomp's own config turns it off for its pool git, so the slot
+    sets it in the pool's config; the resumed workspace keeps it."""
+    mgr = SandboxManager(tmp_path / "workspaces")
+    issue = {
+        "repo": "octo/widget",
+        "number": 42,
+        "title": "t",
+        "clone_url": str(upstream_repo),
+        "default_branch": "main",
+        "author_name": "robomp-bot",
+        "author_email": "robomp-bot@example.invalid",
+    }
+
+    ws = mgr.ensure_workspace(**issue)
+    assert _upstream(ws.repo_dir) == "origin/main"
+
+    resumed = mgr.ensure_workspace(**issue)
+    assert _upstream(resumed.repo_dir) == "origin/main"
+
+
+def test_release_workspace_branch_tracks_the_remote_default_branch(tmp_path: Path, upstream_repo: Path) -> None:
+    """The pool git's `git worktree add -B main <dir> origin/main` sets no
+    upstream; the slot's `git checkout -B main origin/main` does."""
+    mgr = SandboxManager(tmp_path / "workspaces")
+    workspace = mgr.ensure_release_workspace(
+        repo="octo/widget",
+        clone_url=str(upstream_repo),
+        default_branch="main",
+        tag="v1.2.3",
+        author_name="robomp-bot",
+        author_email="robomp-bot@example.invalid",
+    )
+
+    assert _upstream(workspace.repo_dir) == "origin/main"
+
+
+def test_sandbox_manager_refuses_a_root_others_can_write_when_it_starts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Running as root, robomp checks its root once when it starts, so a bad
+    root fails at boot, not at each git robomp runs there."""
+    root = tmp_path / "workspaces"
+    root.mkdir()
+    root.chmod(0o757)
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+
+    with pytest.raises(RuntimeError, match="must not be writable by others"):
+        SandboxManager(root)
+
+
+def test_unregister_worktree_reads_git_stderr_in_the_c_locale(
+    tmp_path: Path, upstream_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`is not a working tree` is git's English message: a translated git
+    under the deployment's locale must not turn "nothing to drop" into an
+    error."""
+    mgr = SandboxManager(tmp_path / "workspaces")
+    pool = mgr.ensure_clone(repo="octo/widget", clone_url=str(upstream_repo), default_branch="main")
+    checkout = mgr.workspace_root("octo/widget", 1) / "repo"
+    monkeypatch.setenv("LC_ALL", "de_DE.UTF-8")
+    locales: list[str | None] = []
+
+    def git_in_its_locale(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        locale = kwargs["env"].get("LC_ALL")  # type: ignore[attr-defined]
+        locales.append(locale)
+        stderr = f"fatal: '{checkout}' is not a working tree\n" if locale == "C" else "fatal: kein Arbeitsverzeichnis\n"
+        return subprocess.CompletedProcess(cmd, 128, "", stderr)
+
+    monkeypatch.setattr("robomp.sandbox._safe_run", git_in_its_locale)
+
+    assert _unregister_worktree(pool, checkout).returncode == 0
+    assert locales == ["C"]
 
 
 def test_release_workspace_resets_to_remote_main_and_uses_tag_session(
@@ -1202,6 +1289,8 @@ def test_ensure_workspace_existing_branch_starts_from_remote_head(tmp_path: Path
 
     assert ws.branch == branch
     assert (ws.repo_dir / "README.md").read_text(encoding="utf-8") == "from pr branch\n"
+    # As `main`'s `git worktree add -b <branch> <dir> origin/<branch>` set it.
+    assert _upstream(ws.repo_dir) == f"origin/{branch}"
 
 
 def test_remove_workspace(tmp_path: Path, upstream_repo: Path) -> None:
