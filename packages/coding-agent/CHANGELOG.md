@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `tui.titleBrand`: set it to `false` to drop the `π` from the start of the terminal title; with `tui.titleState` also off, the title is just the session name ([#17493](https://github.com/can1357/oh-my-pi/pull/17493) by [@felipefdl](https://github.com/felipefdl))
+
 ## [19.4.1] - 2026-12-01
 
 ### Added

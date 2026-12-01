@@ -10,6 +10,7 @@ import {
 	setSessionTerminalTitle,
 	setTerminalSessionSource,
 	setTerminalTitle,
+	setTerminalTitleLayout,
 	setTerminalTitleSpinnerInterval,
 	setTerminalTitleSpinnerStyle,
 	setTerminalTitleState,
@@ -86,6 +87,18 @@ describe("buildTerminalTitleWithState", () => {
 		expect(wrapped).toMatch(new RegExp(`^${BRAND} \\S ${LABEL}$`));
 		expect(wrapped).not.toContain("undefined");
 	});
+
+	it("drops the brand when it is turned off, down to the bare label without run state", () => {
+		const unbranded = (label: string | undefined, state: TerminalTitleState, enabled: boolean) =>
+			buildTerminalTitleWithState(label, state, 0, enabled, "linux", "braille", {}, false, false);
+		expect(unbranded(LABEL, "idle", true)).toBe(`> ${LABEL}`);
+		expect(unbranded(LABEL, "working", true)).toBe(`⠋ ${LABEL}`);
+		expect(unbranded(LABEL, "attention", true)).toBe(`! ${LABEL}`);
+		expect(unbranded(LABEL, "working", false)).toBe(LABEL);
+		// With neither brand nor label the title still names the program instead of going blank.
+		expect(unbranded(undefined, "idle", true)).toBe("> omp");
+		expect(unbranded(undefined, "idle", false)).toBe("omp");
+	});
 });
 
 // Shutdown-leak regression (PR #4451): the `working` spinner's interval re-emits the title as
@@ -136,6 +149,7 @@ describe("disposeTerminalTitleState", () => {
 		initTerminalTitleState();
 		setTerminalTitleSpinnerStyle("braille");
 		setTerminalTitleSpinnerInterval(DEFAULT_SPINNER_INTERVAL_MS);
+		setTerminalTitleLayout(true, true);
 		setSessionTerminalTitle("my-project");
 		setTerminalTitleState("idle");
 		reset();
@@ -219,6 +233,16 @@ describe("disposeTerminalTitleState", () => {
 		initTerminalTitleState();
 		setSessionTerminalTitle("same-session");
 		expect(titles().some(title => title.includes("same-session"))).toBe(true);
+	});
+
+	it("turns the brand and run state off in one write, with no intermediate title", () => {
+		setTerminalTitleState("working");
+		reset();
+
+		setTerminalTitleLayout(false, false);
+
+		expect(titles()).toEqual(["my-project"]);
+		expect(vi.getTimerCount()).toBe(0);
 	});
 
 	it("releases the latch and re-arms a live spinner when the terminal is claimed again", () => {

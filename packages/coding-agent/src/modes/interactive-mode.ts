@@ -206,11 +206,11 @@ import {
 	reportTernSession,
 	setSessionTerminalTitle,
 	setTerminalSessionSource,
+	setTerminalTitleLayout,
 	setTerminalTitlePullRequest,
 	setTerminalTitleSpinnerInterval,
 	setTerminalTitleHandoff,
 	setTerminalTitleSpinnerStyle,
-	setTerminalTitleStateEnabled,
 } from "../utils/title-generator";
 import {
 	aggregateVibeWorkerTokensPerSecond,
@@ -360,6 +360,7 @@ import {
 	cfgTuiFullscreenMouse,
 	cfgTuiTextSizing,
 	cfgTuiTight,
+	cfgTuiTitleBrand,
 	cfgTuiTitleSpinner,
 	cfgMotionResolved,
 	cfgTuiTitleState,
@@ -544,6 +545,7 @@ const cfgLiveUiSettings = combine({
 	"tui.exitTranscript": cfgTuiExitTranscript,
 	"tui.fullscreenMouse": cfgTuiFullscreenMouse,
 	"tui.titleState": cfgTuiTitleState,
+	"tui.titleBrand": cfgTuiTitleBrand,
 	"tui.titleSpinner": cfgTuiTitleSpinner,
 	motion: cfgMotionResolved,
 	"statusLine.preset": cfgStatusLinePreset,
@@ -2285,7 +2287,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		pushTerminalTitle();
 		// The one path that releases the teardown latch: a late title write after shutdown cannot reach the parent tab.
 		initTerminalTitleState();
-		setTerminalTitleStateEnabled(cfgTuiTitleState.get(this.settings));
+		setTerminalTitleLayout(cfgTuiTitleState.get(this.settings), cfgTuiTitleBrand.get(this.settings));
 		setTerminalTitleSpinnerStyle(cfgTuiTitleSpinner.get(this.settings));
 		setTerminalTitleSpinnerInterval(cfgMotionResolved.get(this.settings).titleSpinnerInterval);
 		initProgramStatus({ startupRun: options.startupRun });
@@ -3536,7 +3538,9 @@ export class InteractiveMode implements InteractiveModeContext {
 			)
 		)
 			this.#syncFrameSettings();
-		if (any("tui.titleState")) setTerminalTitleStateEnabled(cfgTuiTitleState.get(this.settings));
+		if (any("tui.titleState", "tui.titleBrand")) {
+			setTerminalTitleLayout(cfgTuiTitleState.get(this.settings), cfgTuiTitleBrand.get(this.settings));
+		}
 		if (any("tui.titleSpinner")) setTerminalTitleSpinnerStyle(cfgTuiTitleSpinner.get(this.settings));
 		if (any("terminal.programStatus")) setProgramStatusEnabled(cfgTerminalProgramStatus.get(this.settings));
 		if (any("motion")) {
