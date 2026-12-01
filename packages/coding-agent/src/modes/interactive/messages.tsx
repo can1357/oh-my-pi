@@ -58,7 +58,7 @@ import { FleetReceipt, FleetSent } from "../../ui/fleet/thread";
 import {
 	FLEET_RECEIPT_MESSAGE_TYPE,
 	FLEET_SENT_MESSAGE_TYPE,
-	type FleetReceiptDetails,
+	type Receipt,
 	type FleetSentDetails,
 	type FleetView,
 } from "../../ui/fleet/types";
@@ -227,7 +227,7 @@ function customFace(message: CustomOrHookMessage, env: MessageFaceEnv): MessageF
 		return { face: () => <HandoffSummaryBlock content={message.content} expanded={env.expanded} /> };
 	}
 	if (customType === FLEET_RECEIPT_MESSAGE_TYPE) {
-		const details = (message as CustomMessage<FleetReceiptDetails>).details;
+		const details = (message as CustomMessage<Receipt>).details;
 		return details?.kind === "agent" ? { face: () => <FleetReceipt details={details} /> } : undefined;
 	}
 	if (customType === FLEET_SENT_MESSAGE_TYPE) {

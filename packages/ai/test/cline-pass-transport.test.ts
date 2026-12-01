@@ -196,6 +196,7 @@ describe("ClinePass OpenAI transport", () => {
 			thinking: reasoningText,
 			thinkingSignature: "reasoning",
 			summary: false,
+			duration: expect.any(Number),
 		});
 		const { payload } = await capturePayload({
 			model,
