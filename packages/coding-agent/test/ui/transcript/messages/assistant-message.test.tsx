@@ -7,6 +7,7 @@ import { driverImages } from "@oh-my-pi/pi-tui/term/backend";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
+import { SILENT_ABORT_MARKER, USER_INTERRUPT_LABEL } from "../../../../src/session/messages";
 import type { TurnUsageSummary } from "../../../../src/modes/view-model/overlays/usage-row";
 import type { CacheInvalidation } from "../../../../src/session/transcript/cache-invalidation-marker";
 import type { ServedModelMismatch } from "../../../../src/session/transcript/served-model-marker";
@@ -229,6 +230,21 @@ describe("assistant message tone", () => {
 		expect(row(toned)).toContain(accentOpen);
 		expect(row(plain)).not.toContain(accentOpen);
 	});
+});
+
+test("an aborted reply tells the host it was interrupted, an Esc interrupt drawing no label included", () => {
+	const interrupted = (extra: Partial<AssistantMessage>) => {
+		const node = single(
+			<AssistantMessageBlock
+				model={{ message: assistant([{ type: "text", text: "So the" }], 2, extra), finalized: true, now: () => 0 }}
+			/>,
+		);
+		return (node.props() as { interrupted?: boolean }).interrupted;
+	};
+	expect(interrupted({ stopReason: "aborted", errorMessage: USER_INTERRUPT_LABEL })).toBe(true);
+	expect(interrupted({ stopReason: "aborted" })).toBe(true);
+	expect(interrupted({ stopReason: "aborted", errorMessage: SILENT_ABORT_MARKER })).toBeUndefined();
+	expect(interrupted({})).toBeUndefined();
 });
 
 let transcript: Transcript | undefined;

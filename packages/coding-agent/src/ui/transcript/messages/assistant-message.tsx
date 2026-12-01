@@ -44,6 +44,7 @@ import type { TspSpan, TspTone } from "@oh-my-pi/pi-wire";
 import type { TurnUsageSummary } from "../../../modes/view-model/overlays/usage-row";
 import type { CacheInvalidation } from "../../../session/transcript/cache-invalidation-marker";
 import { chartFence, hasChartTable, lookupTableChart, splitTableCharts } from "../../../session/transcript/table-chart";
+import { isSilentAbort } from "../../../session/transcript/messages";
 import { splitReaction } from "../../../session/transcript/reaction";
 import type { ServedModelMismatch } from "../../../session/transcript/served-model-marker";
 import {
@@ -545,6 +546,11 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 		<col
 			role={() => (rewound() ? "omp.assistant.rewound" : "omp.assistant")}
 			at={() => reply()?.answer.timestamp}
+			// Aborted, a user's interrupt included (it draws no label); a silent abort ends the reply as done.
+			interrupted={() => {
+				const answer = reply()?.answer;
+				return answer?.stopReason === "aborted" && !isSilentAbort(answer) ? true : undefined;
+			}}
 			actions={() => {
 				const at = reply()?.answer.timestamp;
 				return usage() && answered() && at !== undefined && !rewound() && actions()
