@@ -20,7 +20,6 @@ import logging
 import os
 import platform
 import re
-import shutil
 import stat
 import subprocess
 from collections.abc import Callable, Mapping
@@ -29,6 +28,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
+
+from robomp.safe_fs import (
+    Registration,
+    RegistrationDropError,
+    delete_registration,
+    drop_worktree_registration,
+    find_git_dir,
+    open_dir_without_links,
+    real_path,
+    registered_worktrees,
+)
 
 log = logging.getLogger(__name__)
 
@@ -116,6 +126,11 @@ def _http_extra_header_key(auth_url: str | None) -> str:
 _CRED_URL = re.compile(r"(https?://)([^:/@\s]+):([^@/\s]+)@")
 _BAD_OBJECT_REF_RE = re.compile(
     r"(?:fatal: bad object (?P<bad>refs/[^\s]+)|error: (?P<invalid>refs/[^\s]+) does not point to a valid object!)"
+)
+# A linked worktree's `HEAD` detached at a missing object, which git names `worktrees/<id>/HEAD`.
+_BAD_WORKTREE_HEAD_RE = re.compile(
+    r"(?:fatal: bad object worktrees/(?P<bad>[^/\s]+)/HEAD\b"
+    r"|error: worktrees/(?P<invalid>[^/\s]+)/HEAD does not point to a valid object!)"
 )
 _FETCH_PRUNE_REPAIR_ATTEMPTS = 8
 
@@ -294,83 +309,11 @@ def _check(proc: subprocess.CompletedProcess[str], cmd: list[str]) -> subprocess
     return proc
 
 
-def _git_dir(repo_dir: Path) -> Path | None:
-    dot_git = repo_dir / ".git"
-    if dot_git.is_dir():
-        return dot_git
-    if dot_git.is_file():
-        try:
-            text = dot_git.read_text(encoding="utf-8").strip()
-        except OSError:
-            return None
-        prefix = "gitdir:"
-        if not text.startswith(prefix):
-            return None
-        git_dir = Path(text[len(prefix) :].strip())
-        return git_dir if git_dir.is_absolute() else (repo_dir / git_dir).resolve()
-    if (repo_dir / "HEAD").exists() and (repo_dir / "objects").is_dir():
-        return repo_dir
-    return None
-
-
 def _resolve_alternate_path(objects_dir: Path, raw: str) -> Path:
     path = Path(raw)
     if path.is_absolute():
         return path
     return (objects_dir / path).resolve()
-
-
-def _open_child_dir(parent: int, name: str) -> int:
-    """Open directory ``name`` in directory fd ``parent``, refusing a link.
-
-    ``name`` is checked with `lstat`, opened, and must be the directory
-    checked (`shutil.rmtree`'s own guard). A link is refused with `ELOOP`
-    right after `lstat` rather than relying on `open`: on Linux
-    `open(<link>, O_DIRECTORY|O_NOFOLLOW)` fails with `ENOTDIR` (which
-    callers like `_open_dir_if_there` read as absence), while gVisor opens
-    the link's target. A non-directory swapped in between `lstat` and `open`
-    is refused with `ELOOP` as well. The caller closes the returned fd.
-    """
-    checked = os.stat(name, dir_fd=parent, follow_symlinks=False)
-    if stat.S_ISLNK(checked.st_mode):
-        raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), name)
-    if not stat.S_ISDIR(checked.st_mode):
-        raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), name)
-    try:
-        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
-    except NotADirectoryError:
-        raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), name) from None
-    if not os.path.samestat(checked, os.fstat(fd)):
-        os.close(fd)
-        raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), name)
-    return fd
-
-
-def _open_dir_without_links(top: Path, path: Path) -> int:
-    """Open ``path``, a directory at or under the trusted root ``top``, refusing a link at any part below ``top``.
-
-    robomp runs as root on paths a slot can change: a link left, or swapped
-    in, at one of those parts would take a root-run rename, write or delete
-    into whatever the link names. ``top`` is robomp's own directory, resolved
-    by the caller with `os.path.realpath`, and is opened by its path, so the
-    directories above it need search permission only. Each part of ``path``
-    below it is opened from the one above it (`_open_child_dir`). ``path``
-    must be ``top`` or a path under it, as text, with no `..` part: anything
-    else raises ValueError. The caller closes the returned fd.
-    """
-    parts = path.relative_to(top).parts
-    if ".." in parts:
-        raise ValueError(f"{path} has a '..' part")
-    fd = os.open(top, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        for part in parts:
-            child = _open_child_dir(fd, part)
-            os.close(fd)
-            fd = child
-    except OSError:
-        os.close(fd)
-        raise
-    return fd
 
 
 def _prune_missing_alternates(repo_dir: Path) -> bool:
@@ -390,13 +333,13 @@ def _prune_missing_alternates(repo_dir: Path) -> bool:
     A git directory outside the pool is left alone too.
     """
     root = Path(os.path.realpath(repo_dir))
-    git_dir = _git_dir(root)
+    git_dir = find_git_dir(root)
     if git_dir is None:
         return False
     objects_dir = git_dir / "objects"
     with ExitStack() as stack:
         try:
-            info = _open_dir_without_links(root, objects_dir / "info")
+            info = open_dir_without_links(root, objects_dir / "info")
             stack.callback(os.close, info)
             fd = os.open("alternates", os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=info)
             stack.callback(os.close, fd)
@@ -455,17 +398,29 @@ def _bad_refs_from_fetch_output(output: str) -> tuple[str, ...]:
     return tuple(refs)
 
 
+def _bad_worktree_heads_from_fetch_output(output: str) -> tuple[str, ...]:
+    """The registration ids of the `worktrees/<id>/HEAD` the fetch reports as bad objects, each once."""
+    ids: list[str] = []
+    for match in _BAD_WORKTREE_HEAD_RE.finditer(output):
+        entry_id = match.group("bad") or match.group("invalid") or ""
+        if entry_id not in ids and entry_id not in ("", ".", ".."):
+            ids.append(entry_id)
+    return tuple(ids)
+
+
 def _worktrees_holding_refs(repo_dir: Path, refs: tuple[str, ...]) -> dict[str, list[str]]:
     """Map each ref in ``refs`` to the linked worktrees whose ``HEAD`` is on it.
 
-    A worktree that has the soon-to-be-deleted branch checked out keeps a
-    stale ``HEAD`` pointer after the ref is deleted from the shared refs
-    store (`_delete_ref`). The next ``git fetch`` then re-reports the same
-    "bad object" error because git inspects every worktree's ``HEAD`` for
-    connectivity. Dropping the offending worktree's registration clears that
-    pointer so the fetch can recover.
+    Git checks every worktree's ``HEAD`` when it fetches: one detached at a
+    missing object fails the fetch (`_worktrees_with_bad_heads`). A ``HEAD``
+    on a branch whose ref is gone is unborn and is not checked, so once the
+    bad ref is deleted (`_delete_ref`) the fetch recovers even while a
+    registration's ``HEAD`` still names it (git 2.47.3). That registration
+    still holds the branch, though: `git worktree add -b <branch>` refuses it
+    ("is already used by worktree"), so the workspace on that branch cannot
+    be added again until the registration is dropped.
 
-    Each `worktrees/<id>` entry's `HEAD` is read as `_registered_worktrees`
+    Each `worktrees/<id>` entry's `HEAD` is read as `registered_worktrees`
     reads it, with no listing parsed, so one oddly named entry cannot stop the
     repair; the pool's own (main) worktree is never one of them. A path is
     the worktree's resolved path.
@@ -474,221 +429,65 @@ def _worktrees_holding_refs(repo_dir: Path, refs: tuple[str, ...]) -> dict[str, 
         return {}
     refs_set = set(refs)
     by_ref: dict[str, list[str]] = {}
-    for registration in _registered_worktrees(repo_dir):
+    for registration in registered_worktrees(repo_dir):
         if registration.head in refs_set:
             by_ref.setdefault(registration.head, []).append(registration.worktree)
     return by_ref
 
 
-def _real_path(path: str | Path) -> str:
-    """``path`` made absolute, its parents resolved as the kernel walks them, its last part kept as is.
+def _worktrees_with_bad_heads(repo_dir: Path, ids: tuple[str, ...]) -> dict[str, list[str]]:
+    """Map each registration id in ``ids`` to the linked worktree whose `HEAD`, on no ref, the fetch reports as bad.
 
-    `os.path.abspath` would drop `<link>/..` as text before resolving the
-    link; the kernel and git resolve `<link>` first and go up from its target.
+    Git names a linked worktree's `HEAD` `worktrees/<id>/HEAD`, and one
+    detached at a missing object fails every fetch of the pool ("fatal: bad
+    object worktrees/<id>/HEAD", git 2.47.3). It is on no ref, so no ref the
+    repair deletes clears it: its registration must go. Each id is matched
+    against the names of the entries `registered_worktrees` lists through
+    directories opened without following a link, and is never used as a
+    path. An entry whose `HEAD` is on a ref is left to that ref's repair. A
+    path is the worktree's resolved path.
     """
-    head, tail = os.path.split(os.path.join(os.getcwd(), path))
-    return os.path.join(os.path.realpath(head), tail)
+    if not ids:
+        return {}
+    wanted = set(ids)
+    by_id: dict[str, list[str]] = {}
+    for registration in registered_worktrees(repo_dir):
+        entry_id = os.path.basename(registration.entry)
+        if entry_id in wanted and registration.head is None:
+            by_id.setdefault(entry_id, []).append(registration.worktree)
+    return by_id
 
 
-# `gitdir` holds one path and `HEAD` one ref: read at most this much of either.
-_ADMIN_FILE_MAX_BYTES = 65536
+def _drop_holding_registrations(
+    repo_dir: Path, paths: list[str], name: str, holds: Callable[[Registration], bool]
+) -> bool:
+    """Drop the registrations of the linked worktrees at ``paths`` that ``holds`` picks; delete no checkout; True if any went.
 
-
-def _read_admin_file(entry: int, name: str) -> bytes | None:
-    """The bytes of the regular file ``name`` in directory fd ``entry``, or None.
-
-    ``name`` is opened without following a link and with `O_NONBLOCK`, so a
-    FIFO there cannot block the open, and it must be a regular file once
-    open, so nothing reads from a FIFO or a device. A link, a FIFO, any other
-    file that is not a regular one, or one that cannot be opened reads as
-    None.
-    """
-    try:
-        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=entry)
-    except OSError:
-        return None
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            return None
-        return os.read(fd, _ADMIN_FILE_MAX_BYTES)
-    except OSError:
-        return None
-    finally:
-        os.close(fd)
-
-
-@dataclass(frozen=True)
-class _Registration:
-    """A `worktrees/<id>` entry as `_registered_worktrees` read it."""
-
-    entry: str
-    """The entry's path."""
-    worktree: str
-    """The resolved path of the worktree its `gitdir` registers."""
-    head: str | None
-    """The ref its `HEAD` is on; None when detached or unreadable."""
-    locked: bool
-    """A `locked` file is there, or its absence cannot be confirmed."""
-
-
-def _registered_worktrees(pool: Path) -> list[_Registration]:
-    """Each `worktrees/<id>` entry of ``pool``, with the worktree it registers, its `HEAD` ref and its lock.
-
-    Each entry's `gitdir` (`<worktree>/.git`, as git writes it) is read as
-    bytes and its worktree resolved as git and the kernel resolve it. No
-    listing is parsed and git does not run, so one unreadable, locked or oddly
-    named entry cannot stop the others. The pool directory is resolved first,
-    and `worktrees` is listed through a directory opened from it without
-    following a link below it. With slot isolation on, a slot can write the
-    git directory: a `worktrees` that is a link lists nothing, as it could
-    name another pool's registrations, and neither does a git directory
-    outside the pool.
-
-    A slot can write every entry too, so each one is opened from that pinned
-    `worktrees` directory without following a link, and its `gitdir` and
-    `HEAD` are read through it with `_read_admin_file`: a link there is not
-    followed to a file of the slot's choosing, and a FIFO there cannot block
-    root. An entry that is a link, or whose `gitdir` cannot be read that way
-    or is relative (git 2.48's `worktree.useRelativePaths`), is left out:
-    robomp cannot tell which worktree it registers, so nothing that works from
-    this list deletes it. A `HEAD` that cannot be read that way is on no ref,
-    so the fetch repair never takes the entry for one that holds the bad ref.
-    `locked` is checked with `lstat` through the entry's directory, and
-    anything but its confirmed absence counts as locked.
-    """
-    root = Path(os.path.realpath(pool))
-    git_dir = _git_dir(root)
-    if git_dir is None:
-        return []
-    worktrees = git_dir / "worktrees"
-    try:
-        fd = _open_dir_without_links(root, worktrees)
-    except (FileNotFoundError, NotADirectoryError):
-        return []
-    except ValueError:
-        log.warning("left the worktree registrations outside the pool", extra={"worktrees": str(worktrees)})
-        return []
-    except OSError as exc:
-        if exc.errno != errno.ELOOP:
-            raise
-        log.warning("left the worktree registrations behind a link", extra={"worktrees": str(worktrees)})
-        return []
-    registered: list[_Registration] = []
-    try:
-        names = [entry.name for entry in os.scandir(fd) if entry.is_dir(follow_symlinks=False)]
-        for name in names:
-            try:
-                entry_fd = _open_child_dir(fd, name)
-            except OSError:
-                continue
-            try:
-                back = _read_admin_file(entry_fd, "gitdir")
-                head = _read_admin_file(entry_fd, "HEAD")
-                try:
-                    os.stat("locked", dir_fd=entry_fd, follow_symlinks=False)
-                except FileNotFoundError:
-                    locked = False
-                except OSError:
-                    locked = True
-                else:
-                    locked = True
-            finally:
-                os.close(entry_fd)
-            if back is None:
-                continue
-            path = os.fsdecode(back.rstrip(b"\r\n"))
-            if not path.endswith("/.git") or not os.path.isabs(path):
-                continue
-            ref = os.fsdecode(head).strip() if head is not None else ""
-            registered.append(
-                _Registration(
-                    entry=os.path.join(worktrees, name),
-                    worktree=_real_path(path.removesuffix("/.git")),
-                    head=ref.removeprefix("ref: ") if ref.startswith("ref: ") else None,
-                    locked=locked,
-                )
-            )
-    finally:
-        os.close(fd)
-    return registered
-
-
-def _dead_registrations(pool: Path, matches: Callable[[str], bool]) -> list[str]:
-    """The `worktrees/<id>` entries of ``pool`` whose worktree is gone and whose resolved path ``matches``."""
-    return [
-        registration.entry
-        for registration in _registered_worktrees(pool)
-        if not os.path.lexists(registration.worktree) and matches(registration.worktree)
-    ]
-
-
-def _drop_worktree_registration(checkout: Path, pool: Path, *, under: bool = False) -> None:
-    """Delete ``pool``'s registrations of ``checkout`` once it is gone; with ``under``, of everything below it too.
-
-    A failed remove or add leaves a registration behind, and it keeps holding
-    its branch: the next add at that path, or of that branch, fails. Every dead
-    entry whose worktree resolves to ``checkout`` is deleted, locked or not (a
-    `git` wrapper on PATH may lock every `git worktree add`), and every live
-    one, and every other dead one, is left alone. Nothing is deleted while
-    anything is left at a registered path, and git never runs: it would follow
-    a link left there into another worktree. Each entry is deleted through
-    its parent, opened from the resolved pool without following a link below
-    it (`_delete_registration`).
-    Raises GitCommandError when an entry cannot be deleted; the others are
-    deleted first.
-    """
-    target = _real_path(checkout)
-    if not under and os.path.lexists(target):
-        return
-    prefix = target + os.sep
-    failed: list[str] = []
-    for admin in _dead_registrations(pool, lambda wt: wt == target or (under and wt.startswith(prefix))):
-        try:
-            _delete_registration(pool, admin)
-        except (OSError, ValueError) as exc:
-            failed.append(f"{admin}: {exc}")
-    if failed:
-        raise GitCommandError(["git", "worktree", "remove", str(checkout)], 1, "", "; ".join(failed))
-
-
-def _delete_registration(pool: Path, entry: str) -> None:
-    """Delete ``pool``'s `worktrees/<id>` entry ``entry`` through its parent, opened from the resolved pool.
-
-    With slot isolation on, a slot can write the pool's git directory, so
-    `shutil.rmtree` by path would follow a link swapped in for `worktrees`
-    into whatever it names: no link below the pool directory is followed. An
-    entry outside the pool raises ValueError.
-    """
-    head, name = os.path.split(entry)
-    fd = _open_dir_without_links(Path(os.path.realpath(pool)), Path(head))
-    try:
-        shutil.rmtree(name, dir_fd=fd)
-    finally:
-        os.close(fd)
-
-
-def _drop_holding_registrations(repo_dir: Path, paths: list[str], ref: str) -> None:
-    """Drop the registrations of the linked worktrees at ``paths`` that hold ``ref``; delete no checkout.
-
-    Dropping a registration clears the HEAD that blocks the fetch. No
-    checkout is deleted: with slot isolation on, every slot can write every
-    registration's `HEAD` and put it on a ref it planted as a bad object, so
-    a checkout on the bad ref can be another workspace's, uncommitted work
-    included. Whatever is at a path is left as it is. Once nothing is there,
-    every dead registration at or under the path goes, locked or not
-    (`_drop_worktree_registration`). While something is there, its holding
+    ``name`` is the bad object's name in the fetch's error: a ref whose
+    holders are the registrations on it, or `worktrees/<id>/HEAD`, whose
+    holder is that registration, detached at a missing object. Dropping a
+    registration on a ref frees its branch for the next `git worktree add`
+    (`_worktrees_holding_refs`); the fetch recovers once the ref is deleted.
+    Dropping one detached at a missing object is what lets the fetch recover
+    (`_worktrees_with_bad_heads`). No checkout is deleted: with slot
+    isolation on, every slot can write every registration's `HEAD` and put
+    it on a ref it planted as a bad object, or on a missing object, so a
+    checkout on it can be another workspace's, uncommitted work included.
+    Whatever is at a path is left as it is. Once nothing is there, every dead
+    registration at or under the path goes, locked or not
+    (`drop_worktree_registration`). While something is there, its holding
     registrations go, unless a registration of the path is locked: then all
     of them are kept. Git does not run: `git worktree remove` deletes the
-    checkout. A registration that cannot be deleted raises GitCommandError,
-    after the other paths are done: a registration left behind keeps holding
-    the ref, and the next fetch fails the same way.
+    checkout. A registration that cannot be deleted raises
+    RegistrationDropError, after the other paths are done.
     """
-    registered = _registered_worktrees(repo_dir)
+    registered = registered_worktrees(repo_dir)
     failed: list[str] = []
+    dropped = False
     for path in dict.fromkeys(paths):
-        target = _real_path(path)
+        target = real_path(path)
         entries = [registration for registration in registered if registration.worktree == target]
-        holders = [registration.entry for registration in entries if registration.head == ref]
+        holders = [registration.entry for registration in entries if holds(registration)]
         if not holders:
             log.warning(
                 "left a path no linked worktree on the bad ref registers during fetch repair",
@@ -705,27 +504,43 @@ def _drop_holding_registrations(repo_dir: Path, paths: list[str], ref: str) -> N
         try:
             if present:
                 for holder in holders:
-                    _delete_registration(repo_dir, holder)
+                    delete_registration(repo_dir, holder)
             else:
-                _drop_worktree_registration(Path(target), repo_dir, under=True)
-        except GitCommandError as exc:
-            failed.append(exc.stderr)
+                drop_worktree_registration(Path(target), repo_dir, under=True)
+        except RegistrationDropError as exc:
+            failed.append(str(exc))
             continue
         except (OSError, ValueError) as exc:
             failed.append(f"{target}: {exc}")
             continue
+        dropped = True
         log.warning(
             "dropped the registration of a worktree on the bad ref during fetch repair",
-            extra={"repo_dir": str(repo_dir), "worktree": target},
+            extra={"repo_dir": str(repo_dir), "worktree": target, "git_ref": name},
         )
     if failed:
-        raise GitCommandError(["git", "worktree", "remove", *paths], 1, "", "; ".join(failed))
+        raise RegistrationDropError(f"could not drop the registrations that hold {name}: " + "; ".join(failed))
+    return dropped
+
+
+def _drop_holding_registrations_or_log(
+    repo_dir: Path, paths: list[str], name: str, holds: Callable[[Registration], bool]
+) -> bool:
+    """`_drop_holding_registrations`, with a registration it cannot drop logged and left; True if any went."""
+    try:
+        return _drop_holding_registrations(repo_dir, paths, name, holds)
+    except RegistrationDropError as exc:
+        log.warning(
+            "failed to drop the registration of a worktree on the bad ref during fetch repair",
+            extra={"repo_dir": str(repo_dir), "git_ref": name, "error": str(exc)},
+        )
+        return False
 
 
 def _open_dir_if_there(top: Path, path: Path) -> int | None:
-    """`_open_dir_without_links(top, path)`, or None when ``path``, or a directory on the way to it, is not there."""
+    """`open_dir_without_links(top, path)`, or None when ``path``, or a directory on the way to it, is not there."""
     try:
-        return _open_dir_without_links(top, path)
+        return open_dir_without_links(top, path)
     except (FileNotFoundError, NotADirectoryError):
         return None
 
@@ -819,12 +634,12 @@ def _delete_ref(repo_dir: Path, ref: str) -> bool:
     a name `_is_safe_ref_name` accepts.
     """
     root = Path(os.path.realpath(repo_dir))
-    git_dir = _git_dir(root)
+    git_dir = find_git_dir(root)
     if git_dir is None:
         return False
     parent, name = os.path.split(ref)
     with ExitStack() as stack:
-        git_fd = _open_dir_without_links(root, git_dir)
+        git_fd = open_dir_without_links(root, git_dir)
         stack.callback(os.close, git_fd)
         ref_fd = _open_dir_if_there(root, git_dir / parent)
         loose = False
@@ -863,15 +678,30 @@ def _delete_ref(repo_dir: Path, ref: str) -> bool:
 
 
 def _delete_bad_refs(repo_dir: Path, output: str) -> bool:
+    """Repair the bad objects ``output`` names; True if it changed anything.
+
+    For each bad ref, the registrations on it are dropped, then the ref is
+    deleted. A registration that cannot be dropped is logged and left, and
+    its ref is still deleted (`_delete_ref`, which refuses what it cannot
+    delete safely): the ref names an object that does not exist, so while it
+    stays every fetch of the pool fails on it, and deleting it changes
+    neither the registration nor its checkout, whose `HEAD` then names a
+    branch with no commit. For each bad `worktrees/<id>/HEAD`, a `HEAD`
+    detached at a missing object, that registration is dropped
+    (`_worktrees_with_bad_heads`); one that cannot be dropped is logged and
+    left. A failure on one does not stop the later ones.
+    """
     bad_refs = _bad_refs_from_fetch_output(output)
-    if not bad_refs:
+    bad_heads = _bad_worktree_heads_from_fetch_output(output)
+    if not bad_refs and not bad_heads:
         return False
     holding = _worktrees_holding_refs(repo_dir, bad_refs)
     changed = False
     for ref in bad_refs:
         worktrees = holding.get(ref) or []
-        if worktrees:
-            _drop_holding_registrations(repo_dir, worktrees, ref)
+        if worktrees and _drop_holding_registrations_or_log(
+            repo_dir, worktrees, ref, lambda registration, ref=ref: registration.head == ref
+        ):
             changed = True
         try:
             deleted = _delete_ref(repo_dir, ref)
@@ -887,6 +717,25 @@ def _delete_bad_refs(repo_dir: Path, output: str) -> bool:
                 "deleted invalid git ref during fetch repair",
                 extra={"repo_dir": str(repo_dir), "git_ref": ref},
             )
+    detached = _worktrees_with_bad_heads(repo_dir, bad_heads)
+    for entry_id in bad_heads:
+        name = f"worktrees/{entry_id}/HEAD"
+        worktrees = detached.get(entry_id) or []
+        if not worktrees:
+            log.warning(
+                "found no detached registration for a bad worktree HEAD during fetch repair",
+                extra={"repo_dir": str(repo_dir), "git_ref": name},
+            )
+            continue
+        if _drop_holding_registrations_or_log(
+            repo_dir,
+            worktrees,
+            name,
+            lambda registration, entry_id=entry_id: (
+                os.path.basename(registration.entry) == entry_id and registration.head is None
+            ),
+        ):
+            changed = True
     return changed
 
 

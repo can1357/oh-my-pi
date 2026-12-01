@@ -499,7 +499,7 @@ def test_delete_bad_refs_leaves_what_a_link_swapped_in_above_the_checkout_names(
             work_dir.parent.symlink_to(outside.parent)
         real_rmtree(path, *args, **kwargs)
 
-    monkeypatch.setattr("robomp.git_ops.shutil.rmtree", rmtree)
+    monkeypatch.setattr("robomp.safe_fs.shutil.rmtree", rmtree)
 
     g._delete_bad_refs(pool, _BAD_REF_FETCH_OUTPUT)
 
@@ -752,23 +752,111 @@ def test_delete_bad_refs_drops_a_locked_registration_whose_checkout_is_gone(tmp_
     assert _worktree_state(pool, bystander) == "unlocked"
 
 
-def test_delete_bad_refs_raises_when_dropping_the_registration_fails(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_delete_bad_refs_logs_a_registration_it_cannot_drop_and_still_deletes_every_bad_ref(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    # A registration left behind keeps holding the ref; the repair must not
-    # report success over it.
+    # A registration that cannot be deleted is left, and logged as a failed
+    # drop, not as a `git worktree remove` that never ran. Its ref is deleted
+    # all the same, and so is a later bad ref: the fetch fails on a ref that
+    # names a missing object, not on a registration whose `HEAD` names a
+    # deleted branch.
     import robomp.git_ops as g
 
     pool, work_dir = _pool_with_worktree_on_bad_ref(tmp_path)
     _set_worktree_lock(pool, work_dir, locked=True)
     own = _admin(work_dir)
     shutil.rmtree(work_dir)
-    monkeypatch.setattr("robomp.git_ops.shutil.rmtree", _failing_rmtree_under(pool / ".git" / "worktrees"))
+    later = pool / ".git" / "refs" / "heads" / "farm" / "later"
+    later.write_text("1" * 40 + "\n", encoding="utf-8")
+    monkeypatch.setattr("robomp.safe_fs.shutil.rmtree", _failing_rmtree_under(pool / ".git" / "worktrees"))
 
-    with pytest.raises(GitCommandError) as exc:
-        g._delete_bad_refs(pool, _BAD_REF_FETCH_OUTPUT)
-    assert str(own) in exc.value.stderr
+    with caplog.at_level(logging.WARNING, logger="robomp.git_ops"):
+        assert g._delete_bad_refs(pool, f"{_BAD_REF_FETCH_OUTPUT}fatal: bad object refs/heads/farm/later\n") is True
+
+    assert own.exists(), "the registration that could not be deleted is gone"
+    assert not (pool / ".git" / _BAD_REF).exists(), "the ref the registration holds was not deleted"
+    assert not later.exists(), "the later bad ref was not deleted"
+    drops = [
+        r
+        for r in caplog.records
+        if r.getMessage() == "failed to drop the registration of a worktree on the bad ref during fetch repair"
+    ]
+    assert len(drops) == 1
+    assert str(own) in drops[0].error and "could not drop the registration" in drops[0].error
+
+
+def test_delete_bad_refs_drops_a_registration_whose_gitdir_is_relative(tmp_path: Path) -> None:
+    # git 2.48's `worktree.useRelativePaths` writes `gitdir` relative to the
+    # registration's own directory, and `git worktree list` reads it so. The
+    # repair must find such a registration on the bad ref, drop it, and keep
+    # the checkout.
+    from robomp.git_ops import _delete_bad_refs
+
+    pool, work_dir = _pool_with_worktree_on_bad_ref(tmp_path)
+    own = _admin(work_dir)
+    (own / "gitdir").write_text(f"{os.path.relpath(work_dir / '.git', own)}\n", encoding="utf-8")
+    (work_dir / "work.txt").write_text("work in progress\n", encoding="utf-8")
+
+    assert _delete_bad_refs(pool, _BAD_REF_FETCH_OUTPUT) is True
+
+    assert not own.exists(), "the registration with a relative gitdir was left"
+    assert (work_dir / "work.txt").read_text(encoding="utf-8") == "work in progress\n"
+
+
+def test_delete_bad_refs_lists_no_registrations_when_worktrees_cannot_be_opened(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # When `git worktree list` failed, the repair dropped nothing and went on.
+    # An error opening `worktrees` other than a link is the same: it is
+    # logged, no registration is dropped, and the bad ref is deleted.
+    import robomp.safe_fs as fs
+    from robomp.git_ops import _delete_bad_refs
+
+    pool, work_dir = _pool_with_worktree_on_bad_ref(tmp_path)
+    own = _admin(work_dir)
+    real_open = fs.open_dir_without_links
+
+    def no_worktrees(top: Path, path: Path) -> int:
+        if path.name == "worktrees":
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_open(top, path)
+
+    monkeypatch.setattr(fs, "open_dir_without_links", no_worktrees)
+
+    with caplog.at_level(logging.WARNING, logger="robomp.safe_fs"):
+        assert _delete_bad_refs(pool, _BAD_REF_FETCH_OUTPUT) is True
+
     assert own.exists()
+    assert not (pool / ".git" / _BAD_REF).exists()
+    assert any(r.getMessage() == "could not list the worktree registrations" for r in caplog.records)
+
+
+def test_fetch_repair_drops_a_registration_whose_head_is_detached_at_a_missing_object(
+    tmp_path: Path, upstream_repo: Path
+) -> None:
+    # Git checks every worktree's `HEAD` when it fetches, and one detached at
+    # a missing object fails every fetch of the pool ("bad object
+    # worktrees/<id>/HEAD"); it is on no ref, so deleting a ref does not
+    # clear it. The repair must drop that registration and keep its checkout,
+    # and the fetch must succeed; the next resume of that workspace moves the
+    # checkout aside and adds a new one.
+    mgr = SandboxManager(tmp_path / "workspaces")
+    ws = _ensure_test_workspace(mgr, 1, upstream_repo)
+    pool = mgr.pool_path("octo/widget")
+    _set_worktree_lock(pool, ws.repo_dir, locked=False)
+    own = _admin(ws.repo_dir)
+    (ws.repo_dir / "work.txt").write_text("work in progress\n", encoding="utf-8")
+    (own / "HEAD").write_text("1" * 40 + "\n", encoding="utf-8")
+    failing = subprocess.run(["git", "-C", str(pool), "fetch", "--prune", "origin"], capture_output=True, text=True)
+    assert f"bad object worktrees/{own.name}/HEAD" in failing.stderr, f"precondition: {failing.stderr}"
+
+    git_fetch_prune(pool, token=None)
+
+    assert not own.exists(), "the registration detached at a missing object was left"
+    assert (ws.repo_dir / "work.txt").read_text(encoding="utf-8") == "work in progress\n"
+    again = _ensure_test_workspace(mgr, 1, upstream_repo)
+    assert (ws.root / "repo.stranded" / "work.txt").read_text(encoding="utf-8") == "work in progress\n"
+    assert (_admin(again.repo_dir) / "HEAD").read_text(encoding="utf-8") == f"ref: refs/heads/{ws.branch}\n"
 
 
 def test_delete_bad_refs_leaves_a_locked_present_worktree_on_the_bad_ref(tmp_path: Path) -> None:
@@ -3015,7 +3103,7 @@ def test_worktree_add_failure_clears_locked_registration(tmp_path: Path, upstrea
 def test_drop_worktree_registration_leaves_the_target_of_a_symlink_alone(tmp_path: Path, upstream_repo: Path) -> None:
     # A link left where a checkout was names, to git, the worktree it points at;
     # the cleanup must not drop, unlock or delete that worktree.
-    from robomp.git_ops import _drop_worktree_registration
+    from robomp.safe_fs import drop_worktree_registration
 
     pool = tmp_path / "pool"
     _git(["clone", str(upstream_repo), str(pool)], cwd=tmp_path)
@@ -3026,7 +3114,7 @@ def test_drop_worktree_registration_leaves_the_target_of_a_symlink_alone(tmp_pat
     link.parent.mkdir()
     link.symlink_to(other)
 
-    _drop_worktree_registration(link, pool)
+    drop_worktree_registration(link, pool)
 
     assert _worktree_state(pool, other) == _TEST_LOCKED
     assert (other / "README.md").is_file()
@@ -3037,7 +3125,7 @@ def test_drop_worktree_registration_reads_a_relative_path_from_the_process_cwd(
 ) -> None:
     # git runs with the pool as its cwd, where a relative path names another,
     # live worktree; the cleanup must leave that one alone.
-    from robomp.git_ops import _drop_worktree_registration
+    from robomp.safe_fs import drop_worktree_registration
 
     pool = tmp_path / "pool"
     _git(["clone", str(upstream_repo), str(pool)], cwd=tmp_path)
@@ -3047,7 +3135,7 @@ def test_drop_worktree_registration_reads_a_relative_path_from_the_process_cwd(
     (tmp_path / "proc").mkdir()
     monkeypatch.chdir(tmp_path / "proc")
 
-    _drop_worktree_registration(Path("ws/repo"), pool)
+    drop_worktree_registration(Path("ws/repo"), pool)
 
     assert _worktree_state(pool, inside_pool) == _TEST_LOCKED
     assert (inside_pool / "README.md").is_file()
@@ -3332,7 +3420,7 @@ def test_remove_workspace_deletes_nothing_a_link_swapped_in_for_worktrees_names(
             worktrees.symlink_to(outside)
         real_rmtree(path, *args, **kwargs)
 
-    monkeypatch.setattr("robomp.git_ops.shutil.rmtree", rmtree)
+    monkeypatch.setattr("robomp.safe_fs.shutil.rmtree", rmtree)
 
     mgr.remove_workspace(repo="octo/widget", number=1)
 
@@ -3340,12 +3428,14 @@ def test_remove_workspace_deletes_nothing_a_link_swapped_in_for_worktrees_names(
     assert (outside / own.name / "important.txt").read_text(encoding="utf-8") == "not a registration\n"
 
 
-def test_ensure_workspace_names_the_cause_when_the_fetch_repair_dropped_its_registration(
-    tmp_path: Path, upstream_repo: Path
+def test_ensure_workspace_moves_aside_a_checkout_the_fetch_repair_dropped_and_adds_a_new_one(
+    tmp_path: Path, upstream_repo: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     # The fetch repair drops the registration of a worktree on a bad ref and
-    # keeps its checkout. Git cannot run in that checkout any more, so the next
-    # resume must say why and how to recover, and leave the files alone.
+    # keeps its checkout, where git cannot run any more. The next resume must
+    # not stall the issue: it moves that checkout, with its files, to
+    # `repo.stranded`, logs both paths, and adds a new checkout on the
+    # workspace's branch.
     from robomp.git_ops import _delete_bad_refs
 
     mgr = SandboxManager(tmp_path / "workspaces")
@@ -3355,19 +3445,34 @@ def test_ensure_workspace_names_the_cause_when_the_fetch_repair_dropped_its_regi
     (ws.repo_dir / "work.txt").write_text("work in progress\n", encoding="utf-8")
     assert _delete_bad_refs(pool, f"fatal: bad object refs/heads/{ws.branch}\n") is True
 
-    with pytest.raises(RuntimeError, match=r"a registration that is gone.*Remove the workspace"):
-        _ensure_test_workspace(mgr, 1, upstream_repo)
-    assert (ws.repo_dir / "work.txt").read_text(encoding="utf-8") == "work in progress\n"
+    with caplog.at_level(logging.WARNING, logger="robomp.sandbox"):
+        again = _ensure_test_workspace(mgr, 1, upstream_repo)
+
+    kept = ws.root / "repo.stranded"
+    assert (kept / "work.txt").read_text(encoding="utf-8") == "work in progress\n"
+    assert (again.repo_dir, again.branch) == (ws.repo_dir, ws.branch)
+    head = subprocess.run(
+        ["git", "-C", str(again.repo_dir), "symbolic-ref", "--short", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert head.stdout.strip() == ws.branch
+    assert not (again.repo_dir / "work.txt").exists()
+    moved = [r for r in caplog.records if r.getMessage() == "moved aside a checkout with no registration of its own"]
+    assert len(moved) == 1
+    assert moved[0].checkout == str(ws.repo_dir) and os.path.samefile(moved[0].kept_at, kept)
 
 
 @pytest.mark.parametrize("dropped", ["issue-workspace", "release-workspace"])
-def test_ensure_workspace_refuses_a_checkout_whose_registration_id_another_checkout_took(
+def test_ensure_workspace_moves_aside_a_checkout_whose_registration_id_another_checkout_took(
     tmp_path: Path, upstream_repo: Path, dropped: str
 ) -> None:
     # Every checkout is named `repo`, and `git worktree add` takes the first
     # free registration id. Once the fetch repair drops B's registration, the
     # next workspace C takes B's id, and B's `.git` then names C's
-    # registration. B's next run must be refused, and C left as it was.
+    # registration. B's next run must move B's checkout aside and add a new
+    # one, and leave C as it was.
     from robomp.git_ops import _delete_bad_refs
 
     mgr = SandboxManager(tmp_path / "workspaces")
@@ -3386,19 +3491,137 @@ def test_ensure_workspace_refuses_a_checkout_whose_registration_id_another_check
         b = mgr.ensure_release_workspace(**release)  # type: ignore[arg-type]
     _set_worktree_lock(pool, b.repo_dir, locked=False)
     b_id = _admin(b.repo_dir).name
+    (b.repo_dir / "work.txt").write_text("B's work\n", encoding="utf-8")
     assert _delete_bad_refs(pool, f"fatal: bad object refs/heads/{b.branch}\n") is True
     c = _ensure_test_workspace(mgr, 2, upstream_repo)
     assert _admin(c.repo_dir).name == b_id, "precondition: C took B's freed registration id"
     (c.repo_dir / "work.txt").write_text("C's work\n", encoding="utf-8")
 
-    with pytest.raises(RuntimeError, match=r"which registers .*Remove the workspace"):
-        if dropped == "issue-workspace":
-            _ensure_test_workspace(mgr, 1, upstream_repo)
-        else:
-            mgr.ensure_release_workspace(**release)  # type: ignore[arg-type]
+    if dropped == "issue-workspace":
+        again = _ensure_test_workspace(mgr, 1, upstream_repo)
+    else:
+        again = mgr.ensure_release_workspace(**release)  # type: ignore[arg-type]
 
     assert (_admin(c.repo_dir) / "HEAD").read_text(encoding="utf-8") == f"ref: refs/heads/{c.branch}\n"
     assert (c.repo_dir / "work.txt").read_text(encoding="utf-8") == "C's work\n"
+    assert (b.root / "repo.stranded" / "work.txt").read_text(encoding="utf-8") == "B's work\n"
+    assert _admin(again.repo_dir) != _admin(c.repo_dir)
+    assert (_admin(again.repo_dir) / "HEAD").read_text(encoding="utf-8") == f"ref: refs/heads/{again.branch}\n"
+
+
+def test_ensure_workspace_moves_a_link_at_repo_aside_and_leaves_what_it_names(
+    tmp_path: Path, upstream_repo: Path
+) -> None:
+    # The workspace is the agent's to change: it can replace `repo` with a
+    # link to another workspace's checkout. The resume must move the link
+    # itself aside, leave the checkout it names as it was, and add a new
+    # checkout of its own.
+    mgr = SandboxManager(tmp_path / "workspaces")
+    a = _ensure_test_workspace(mgr, 1, upstream_repo)
+    b = _ensure_test_workspace(mgr, 2, upstream_repo)
+    (b.repo_dir / "work.txt").write_text("B's work\n", encoding="utf-8")
+    b_admin = _admin(b.repo_dir)
+    b_head = (b_admin / "HEAD").read_bytes()
+    shutil.rmtree(a.repo_dir)
+    a.repo_dir.symlink_to(b.repo_dir)
+
+    again = _ensure_test_workspace(mgr, 1, upstream_repo)
+
+    kept = a.root / "repo.stranded"
+    assert kept.is_symlink() and os.readlink(kept) == str(b.repo_dir)
+    assert (b.repo_dir / "work.txt").read_text(encoding="utf-8") == "B's work\n"
+    assert (b_admin / "HEAD").read_bytes() == b_head
+    assert (b.repo_dir / ".git").is_file() and not (b.repo_dir / ".git.stranded").exists(), "B's .git was renamed"
+    assert not again.repo_dir.is_symlink() and again.repo_dir.is_dir()
+    assert _admin(again.repo_dir) != b_admin
+    assert (_admin(again.repo_dir) / "HEAD").read_text(encoding="utf-8") == f"ref: refs/heads/{again.branch}\n"
+
+
+def test_ensure_workspace_leaves_no_git_pointer_in_a_stranded_checkout(tmp_path: Path, upstream_repo: Path) -> None:
+    # B's moved checkout keeps the `.git` file that names `worktrees/<id>`,
+    # an id C has since taken: git run there would work on C's branch and
+    # index. The move renames that `.git` to `.git.stranded`, so git finds no
+    # repository there, and the old pointer is kept.
+    from robomp.git_ops import _delete_bad_refs
+
+    mgr = SandboxManager(tmp_path / "workspaces")
+    pool = mgr.pool_path("octo/widget")
+    b = _ensure_test_workspace(mgr, 1, upstream_repo)
+    _set_worktree_lock(pool, b.repo_dir, locked=False)
+    pointer = (b.repo_dir / ".git").read_bytes()
+    assert _delete_bad_refs(pool, f"fatal: bad object refs/heads/{b.branch}\n") is True
+    c = _ensure_test_workspace(mgr, 2, upstream_repo)
+    assert f"gitdir: {_admin(c.repo_dir)}".encode() in pointer, "precondition: C took B's freed registration id"
+    (c.repo_dir / "work.txt").write_text("C's work\n", encoding="utf-8")
+
+    _ensure_test_workspace(mgr, 1, upstream_repo)
+
+    kept = b.root / "repo.stranded"
+    run = subprocess.run(
+        ["git", "-C", str(kept), "status", "--porcelain", "--branch"],
+        capture_output=True,
+        text=True,
+        env=os.environ | {"GIT_CEILING_DIRECTORIES": os.path.realpath(b.root)},
+    )
+    assert c.branch not in run.stdout, f"git in the stranded checkout works on C's branch: {run.stdout}"
+    assert run.returncode != 0 and "not a git repository" in run.stderr, run.stdout + run.stderr
+    assert (kept / ".git.stranded").read_bytes() == pointer
+    assert not os.path.lexists(kept / ".git")
+
+
+def test_reclaim_caches_leaves_a_stranded_checkout_and_takes_an_older_one(tmp_path: Path, upstream_repo: Path) -> None:
+    # A checkout moved aside keeps its files until the workspace is removed:
+    # the cache reclaim must not delete them, its `node_modules` included.
+    # One is kept: when a second checkout is moved aside, the older one goes
+    # to the reclaim's trash.
+    from robomp.git_ops import _delete_bad_refs
+
+    mgr = SandboxManager(tmp_path / "workspaces")
+    pool = mgr.pool_path("octo/widget")
+    for work in ("first", "second"):
+        ws = _ensure_test_workspace(mgr, 1, upstream_repo)
+        _set_worktree_lock(pool, ws.repo_dir, locked=False)
+        (ws.repo_dir / "work.txt").write_text(f"{work} work\n", encoding="utf-8")
+        (ws.repo_dir / "node_modules" / "dep").mkdir(parents=True)
+        assert _delete_bad_refs(pool, f"fatal: bad object refs/heads/{ws.branch}\n") is True
+    ws = _ensure_test_workspace(mgr, 1, upstream_repo)
+    kept = ws.root / "repo.stranded"
+
+    mgr.reclaim_workspace_caches(repo="octo/widget", number=1)
+
+    assert (kept / "work.txt").read_text(encoding="utf-8") == "second work\n"
+    assert (kept / "node_modules" / "dep").is_dir()
+    assert [path.read_text(encoding="utf-8") for path in ws.root.rglob("work.txt")] == ["second work\n"]
+    assert [path.name for path in ws.root.iterdir() if path.name.startswith(".trash-")] == []
+
+
+def test_ensure_workspace_names_the_cause_when_it_cannot_move_the_checkout_aside(
+    tmp_path: Path, upstream_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The error is left for what the move cannot fix: here the rename fails.
+    # The resume must say why and how to recover, and leave the checkout and
+    # its files where they are.
+    from robomp.git_ops import _delete_bad_refs
+
+    mgr = SandboxManager(tmp_path / "workspaces")
+    ws = _ensure_test_workspace(mgr, 1, upstream_repo)
+    pool = mgr.pool_path("octo/widget")
+    _set_worktree_lock(pool, ws.repo_dir, locked=False)
+    (ws.repo_dir / "work.txt").write_text("work in progress\n", encoding="utf-8")
+    assert _delete_bad_refs(pool, f"fatal: bad object refs/heads/{ws.branch}\n") is True
+    real_rename = os.rename
+
+    def rename(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+        if (src, dst) == ("repo", "repo.stranded"):
+            raise PermissionError(13, "Permission denied", src)
+        real_rename(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "rename", rename)
+
+    with pytest.raises(RuntimeError, match=r"a registration that is gone, and it cannot be moved aside .*Remove the"):
+        _ensure_test_workspace(mgr, 1, upstream_repo)
+    assert (ws.repo_dir / "work.txt").read_text(encoding="utf-8") == "work in progress\n"
+    assert not (ws.root / "repo.stranded").exists()
 
 
 def test_worktree_cleanup_runs_no_git_once_the_checkout_is_gone(
@@ -3500,13 +3723,13 @@ def test_worktree_add_raises_drop_failure_chained_from_add_error(
         raise add_err
 
     monkeypatch.setattr("robomp.sandbox._run", boom_run)
-    monkeypatch.setattr("robomp.git_ops.shutil.rmtree", _failing_rmtree_under(pool / ".git" / "worktrees"))
+    monkeypatch.setattr("robomp.safe_fs.shutil.rmtree", _failing_rmtree_under(pool / ".git" / "worktrees"))
 
-    with pytest.raises(GitCommandError) as exc:
+    with pytest.raises(s.RegistrationDropError) as exc:
         s._worktree_add(["git", "worktree", "add", str(repo_dir), "main"], pool=pool, repo_dir=repo_dir)
 
-    assert exc.value is not add_err  # the DROP failure, not the add's
-    assert str(own) in exc.value.stderr
+    assert str(exc.value).startswith(f"could not drop the registration of {repo_dir}: ")  # the DROP failure
+    assert str(own) in str(exc.value)
     assert exc.value.__cause__ is add_err  # chained from the add error
 
 
@@ -3514,11 +3737,12 @@ def test_worktree_add_raises_drop_failure_chained_from_add_error(
 def test_worktree_add_failure_keeps_registrations_it_cannot_resolve(
     tmp_path: Path, upstream_repo: Path, monkeypatch: pytest.MonkeyPatch, entry: str
 ) -> None:
-    # A failed add's cleanup drops only the registration of its own path. An
-    # entry whose `gitdir` is missing, relative (git 2.48's
-    # `worktree.useRelativePaths`) or not a `.git` path cannot be resolved
-    # without guessing; a pool-wide `git worktree prune` deletes it, a live
-    # worktree's included. The cleanup must keep it.
+    # A failed add's cleanup drops only the registration of its own path, and
+    # keeps every other: one whose `gitdir` is missing or not a `.git` path,
+    # which robomp cannot resolve without guessing, and one whose `gitdir` is
+    # relative (git 2.48's `worktree.useRelativePaths`), which resolves from
+    # its own directory to a live worktree. A pool-wide `git worktree prune`
+    # deletes them, a live worktree's included.
     import robomp.sandbox as s
 
     pool = tmp_path / "pool"
@@ -3588,16 +3812,18 @@ def test_remove_workspace_raises_when_dropping_the_registration_fails(
     # fails, remove_workspace must raise so the cleanup event retries — not
     # record success while stale metadata still blocks the next add. The
     # workspace root is removed first all the same.
+    from robomp.safe_fs import RegistrationDropError
+
     mgr = SandboxManager(tmp_path)
     ws_root, repo_dir, pool = _fake_pool_workspace(mgr, 31)
     repo_dir.mkdir()
     own = _fake_registration(pool, "repo", repo_dir)
     monkeypatch.setattr("robomp.sandbox._safe_run", _no_git)
-    monkeypatch.setattr("robomp.git_ops.shutil.rmtree", _failing_rmtree_under(pool / ".git" / "worktrees"))
+    monkeypatch.setattr("robomp.safe_fs.shutil.rmtree", _failing_rmtree_under(pool / ".git" / "worktrees"))
 
-    with pytest.raises(GitCommandError) as exc:
+    with pytest.raises(RegistrationDropError) as exc:
         mgr.remove_workspace(repo="o/r", number=31)
-    assert str(own) in exc.value.stderr
+    assert str(own) in str(exc.value)
     assert own.exists()
     assert not ws_root.exists()
 

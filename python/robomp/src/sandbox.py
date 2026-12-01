@@ -57,9 +57,6 @@ from typing import Any, Protocol
 from robomp.git_ops import (
     GitCommandError,
     PushResult,
-    _drop_worktree_registration,
-    _open_dir_without_links,
-    _read_admin_file,
     redact_credentials,
 )
 from robomp.git_ops import (
@@ -82,6 +79,13 @@ from robomp.git_ops import (
 )
 from robomp.natives_cache import NativesCache
 from robomp.natives_cache import compute_key as natives_compute_key
+from robomp.safe_fs import (
+    RegistrationDropError,
+    drop_worktree_registration,
+    open_child_dir,
+    open_dir_without_links,
+    read_admin_file,
+)
 
 log = logging.getLogger(__name__)
 
@@ -435,8 +439,8 @@ def _worktree_add(add_cmd: list[str], *, pool: Path, repo_dir: Path) -> None:
     except GitCommandError as add_err:
         shutil.rmtree(repo_dir, ignore_errors=True)
         try:
-            _drop_worktree_registration(repo_dir, pool)
-        except GitCommandError as drop_err:
+            drop_worktree_registration(repo_dir, pool)
+        except RegistrationDropError as drop_err:
             raise drop_err from add_err
         raise
 
@@ -451,19 +455,19 @@ def _registration_problem(root: Path, repo_dir: Path, pool: Path) -> str | None:
     `.git` then names the other one's registration, and git run there works
     on the other checkout's branch and index. Both files are read through
     directories opened from ``root`` and from ``pool`` without following a
-    link, and must be regular files (`_read_admin_file`). A `.git` directory
+    link, and must be regular files (`read_admin_file`). A `.git` directory
     is a repository of its own, with no registration to check.
     """
     top = Path(os.path.realpath(root))
     checkout = top / repo_dir.relative_to(root)
     try:
-        fd = _open_dir_without_links(top, checkout)
+        fd = open_dir_without_links(top, checkout)
     except (OSError, ValueError) as exc:
         return f"it cannot be opened without following a link ({exc})"
     try:
         if stat.S_ISDIR(os.stat(".git", dir_fd=fd, follow_symlinks=False).st_mode):
             return None
-        text = _read_admin_file(fd, ".git")
+        text = read_admin_file(fd, ".git")
     except OSError as exc:
         return f"its .git cannot be read ({exc})"
     finally:
@@ -472,13 +476,13 @@ def _registration_problem(root: Path, repo_dir: Path, pool: Path) -> str | None:
         return "its .git is no regular file that names a registration"
     entry = os.path.normpath(os.path.join(checkout, os.fsdecode(text.removeprefix(b"gitdir: ").strip())))
     try:
-        entry_fd = _open_dir_without_links(Path(os.path.realpath(pool)), Path(entry))
+        entry_fd = open_dir_without_links(Path(os.path.realpath(pool)), Path(entry))
     except FileNotFoundError:
         return f"its .git names {entry}, a registration that is gone"
     except (OSError, ValueError):
         return f"its .git names {entry}, which is no registration robomp can open in the pool"
     try:
-        back = _read_admin_file(entry_fd, "gitdir")
+        back = read_admin_file(entry_fd, "gitdir")
     finally:
         os.close(entry_fd)
     if back is None:
@@ -489,18 +493,114 @@ def _registration_problem(root: Path, repo_dir: Path, pool: Path) -> str | None:
     return None
 
 
-def _require_own_registration(root: Path, repo_dir: Path, pool: Path) -> None:
-    """Raise RuntimeError, with what can cause it and the fix, when ``repo_dir`` has no registration of its own (`_registration_problem`)."""
+_STRANDED_CHECKOUT = "repo.stranded"
+
+
+def _unregistered_checkout_error(repo_dir: Path, pool: Path, problem: str, exc: Exception) -> RuntimeError:
+    return RuntimeError(
+        f"{repo_dir} has no registration of its own in {pool}: {problem}, and it cannot be moved aside ({exc}). "
+        "The fetch repair drops the registration of a worktree whose HEAD is on a ref the fetch reports as a bad "
+        "object and keeps the checkout and its files, and a later `git worktree add` can give the freed id to "
+        "another checkout. Remove the workspace (close the issue, or run `robomp cleanup <issue>`; for the release "
+        f"workspace, delete {repo_dir.parent}), and a later run adds a new checkout."
+    )
+
+
+def _disconnect_stranded_checkout(ws_fd: int, kept: Path) -> None:
+    """Rename the `.git` of the checkout just moved to ``kept`` to `.git.stranded`, so git run there finds no repository.
+
+    That `.git` names a registration a later `git worktree add` may have
+    given to another checkout, and git run in the moved checkout would work
+    on that checkout's branch and index. The moved checkout is opened from
+    the workspace root's fd ``ws_fd`` without following a link
+    (`open_child_dir`): a link moved there is left as it is, and so is what
+    it names. `.git` is renamed as an entry, never followed, and only when it
+    is a regular file or a link; a `.git` directory is a repository of its
+    own. `.git.stranded` keeps the old pointer. A failure is logged and not
+    raised: the checkout is already moved, and the new one does not depend
+    on it.
+    """
+    try:
+        if stat.S_ISLNK(os.stat(_STRANDED_CHECKOUT, dir_fd=ws_fd, follow_symlinks=False).st_mode):
+            return
+        checkout = open_child_dir(ws_fd, _STRANDED_CHECKOUT)
+        try:
+            mode = os.stat(".git", dir_fd=checkout, follow_symlinks=False).st_mode
+            if stat.S_ISREG(mode) or stat.S_ISLNK(mode):
+                os.rename(".git", ".git.stranded", src_dir_fd=checkout, dst_dir_fd=checkout)
+        finally:
+            os.close(checkout)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        log.warning("left the .git of a stranded checkout", extra={"path": str(kept), "error": str(exc)})
+
+
+def _set_aside_unregistered_checkout(root: Path, ws_root: Path, pool: Path) -> bool:
+    """Move the checkout `repo` of ``ws_root`` aside when it has no registration of its own in ``pool``; True if it did.
+
+    The fetch repair drops the registration of a worktree on a bad ref and
+    keeps the checkout and its files, and a later `git worktree add` can give
+    the freed id to another checkout (`_registration_problem`). Git must not
+    run in that checkout, and the workspace must not stall on it either: it
+    is renamed to `repo.stranded` in the workspace root, and the caller adds
+    a new checkout at `repo`. The rename goes through the workspace root,
+    opened from robomp's resolved ``root`` without following a link below it
+    (`open_dir_without_links`), so a link at `repo` is moved itself and what
+    it names is left alone. Then the moved checkout's `.git` file is renamed
+    to `.git.stranded` (`_disconnect_stranded_checkout`), so git run there
+    finds no repository instead of the registration another checkout may
+    now hold. The moved checkout keeps its files until the workspace is
+    removed: the cache reclaim takes only caches under `repo` and `.trash-*`
+    dirs. At most one is kept: an older `repo.stranded` is moved into a new
+    `.trash-*` dir, which the next reclaim deletes. Then any dead
+    registration of `repo` is dropped (`drop_worktree_registration`), so the
+    add does not trip on it.
+
+    Raises RuntimeError, naming the problem and the fix, when the checkout
+    cannot be moved: the workspace root cannot be opened without following a
+    link, or a rename fails.
+    """
+    repo_dir = ws_root / "repo"
     problem = _registration_problem(root, repo_dir, pool)
     if problem is None:
-        return
-    raise RuntimeError(
-        f"{repo_dir} has no registration of its own in {pool}: {problem}. The fetch repair drops the registration "
-        "of a worktree whose HEAD is on a ref the fetch reports as a bad object and keeps the checkout and its "
-        "files, and a later `git worktree add` can give the freed id to another checkout. Remove the workspace "
-        f"(close the issue, or run `robomp cleanup <issue>`; for the release workspace, delete {repo_dir.parent}), "
-        "and a later run adds a new checkout."
+        return False
+    top = Path(os.path.realpath(root))
+    ws = top / ws_root.relative_to(root)
+    kept = ws / _STRANDED_CHECKOUT
+    try:
+        fd = open_dir_without_links(top, ws)
+    except (OSError, ValueError) as exc:
+        raise _unregistered_checkout_error(repo_dir, pool, problem, exc) from exc
+    try:
+        try:
+            os.stat(_STRANDED_CHECKOUT, dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            trash_root = ws / f"{_TRASH_PREFIX}{secrets.token_hex(4)}"
+            os.mkdir(trash_root.name, 0o700, dir_fd=fd)
+            trash = open_dir_without_links(top, trash_root)
+            try:
+                os.rename(_STRANDED_CHECKOUT, _STRANDED_CHECKOUT, src_dir_fd=fd, dst_dir_fd=trash)
+            finally:
+                os.close(trash)
+            log.warning(
+                "moved an older stranded checkout into the cache reclaim's trash",
+                extra={"path": str(kept), "trash": str(trash_root)},
+            )
+        os.rename("repo", _STRANDED_CHECKOUT, src_dir_fd=fd, dst_dir_fd=fd)
+        _disconnect_stranded_checkout(fd, kept)
+    except OSError as exc:
+        raise _unregistered_checkout_error(repo_dir, pool, problem, exc) from exc
+    finally:
+        os.close(fd)
+    log.warning(
+        "moved aside a checkout with no registration of its own",
+        extra={"checkout": str(repo_dir), "kept_at": str(kept), "problem": problem},
     )
+    drop_worktree_registration(repo_dir, pool)
+    return True
 
 
 _SHARED_OMP_GID = 2000
@@ -870,7 +970,7 @@ def _stage_workspace_trash(ws_root: Path) -> tuple[Path, ...]:
     a target reached through a link: each target's parent and the staging dir
     are opened from robomp's resolved root (the directory that holds
     ``ws_root``) without following a link below it
-    (`_open_dir_without_links`), and the rename goes through both fds.
+    (`open_dir_without_links`), and the rename goes through both fds.
 
     Returns every staged trash dir, including leftovers from a previous
     interrupted reclaim.
@@ -889,7 +989,7 @@ def _stage_workspace_trash(ws_root: Path) -> tuple[Path, ...]:
     try:
         for index, victim in enumerate(candidates):
             try:
-                parent = _open_dir_without_links(root, victim.parent)
+                parent = open_dir_without_links(root, victim.parent)
             except FileNotFoundError:
                 continue
             except OSError as exc:
@@ -907,7 +1007,7 @@ def _stage_workspace_trash(ws_root: Path) -> tuple[Path, ...]:
                     trash_root.mkdir(mode=0o700)
                     staged.append(trash_root)
                     try:
-                        trash = _open_dir_without_links(root, trash_root)
+                        trash = open_dir_without_links(root, trash_root)
                     except OSError as exc:
                         log.warning("cache reclaim open failed", extra={"path": str(trash_root), "err": str(exc)})
                         break
@@ -1063,8 +1163,8 @@ class SandboxManager:
             )
 
             repo_exists = (repo_dir / ".git").exists()
-            if repo_exists:
-                _require_own_registration(self.root, repo_dir, pool)
+            if repo_exists and _set_aside_unregistered_checkout(self.root, ws_root, pool):
+                repo_exists = False
             workspace_prepared = False
             slot_git_kwargs = _slot_subprocess_kwargs(slot_uid)
             slot_git_env: dict[str, str] | None = None
@@ -1209,9 +1309,10 @@ class SandboxManager:
             if detached.returncode != 0:
                 raise GitCommandError(detach, detached.returncode, detached.stdout, detached.stderr)
 
-            if (repo_dir / ".git").exists():
-                _require_own_registration(self.root, repo_dir, pool)
-            else:
+            repo_exists = (repo_dir / ".git").exists()
+            if repo_exists and _set_aside_unregistered_checkout(self.root, ws_root, pool):
+                repo_exists = False
+            if not repo_exists:
                 _worktree_add(
                     [
                         "git",
@@ -1317,7 +1418,7 @@ class SandboxManager:
                 # cleanup event retries (this runs again with ws_root already
                 # gone). Without a dead registration under ws_root (a repeat
                 # close) it deletes nothing.
-                _drop_worktree_registration(ws_root, pool, under=True)
+                drop_worktree_registration(ws_root, pool, under=True)
 
     def reclaim_workspace_caches(self, *, repo: str, number: int | str) -> bool:
         """Strip re-creatable dependency caches from an idle workspace.
