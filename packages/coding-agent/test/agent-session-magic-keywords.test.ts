@@ -111,9 +111,7 @@ describe("AgentSession magic keyword settings", () => {
 	});
 
 	it("does not apply magic keyword notices to agent-attributed Collab prompts", async () => {
-		const created = await createMagicKeywordSession(modelRegistry);
-		session = created.session;
-		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined);
+		const { session, promptSpy } = create();
 
 		await session.promptCustomMessage({
 			customType: COLLAB_PROMPT_MESSAGE_TYPE,
@@ -127,9 +125,7 @@ describe("AgentSession magic keyword settings", () => {
 	});
 
 	it("does not apply magic keyword notices to unrelated user-attributed custom messages", async () => {
-		const created = await createMagicKeywordSession(modelRegistry);
-		session = created.session;
-		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined);
+		const { session, promptSpy } = create();
 
 		await session.promptCustomMessage({
 			customType: "unrelated-message",
