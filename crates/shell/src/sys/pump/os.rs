@@ -5,7 +5,7 @@
 //! - **Unix**: our end is non-blocking (it is ours alone: close-on-exec and
 //!   never handed to a child, so `O_NONBLOCK` on its open file description
 //!   affects nobody else). I/O that would wait registers the task's waker with
-//!   the process-wide readiness poller ([`ready::watch`]). The timer is a
+//!   the process-wide readiness poller ([`ready::rewatch`]). The timer is a
 //!   `timerfd` (Linux) or a kqueue timer (BSD, macOS), watched the same way.
 //! - **Windows**: anonymous pipes cannot do overlapped I/O, so a pump pipe is a
 //!   private named-pipe instance: our server end is overlapped, the child's
@@ -19,7 +19,7 @@
 //!   frees the timer once its owner is gone. No engine future is polled outside
 //!   the task polling it.
 //!
-//! [`ready::watch`]: crate::sys::ready::watch
+//! [`ready::rewatch`]: crate::sys::ready::rewatch
 
 use std::{
 	fs, io,
@@ -249,9 +249,9 @@ mod imp {
 	}
 
 	/// Run `op` on the non-blocking `fd`; on `WouldBlock` register the
-	/// waker for `events` (replacing the earlier wait, so only the latest
-	/// waker is kept) and try once more, as readiness may have come before
-	/// the registration did.
+	/// waker for `events` (an earlier wait takes it in place, so only the
+	/// latest waker is kept) and try once more, as readiness may have come
+	/// before the registration did.
 	fn poll_io(
 		cx: &Context<'_>,
 		fd: RawFd,
@@ -272,10 +272,8 @@ mod imp {
 			if registered {
 				return Poll::Pending;
 			}
-			*watch = None;
-			match ready::watch(fd, events, cx.waker()) {
-				Ok(w) => *watch = Some(w),
-				Err(e) => return Poll::Ready(Err(e)),
+			if let Err(e) = ready::rewatch(watch, fd, events, cx.waker()) {
+				return Poll::Ready(Err(e));
 			}
 			registered = true;
 		}
@@ -307,10 +305,8 @@ mod imp {
 			let Some(fd) = self.fd.as_ref().map(AsRawFd::as_raw_fd) else {
 				return Poll::Ready(());
 			};
-			self.watch = None;
-			match ready::watch(fd, ready::READ, cx.waker()) {
-				Ok(w) => self.watch = Some(w),
-				Err(_) => return Poll::Ready(()),
+			if ready::rewatch(&mut self.watch, fd, ready::READ, cx.waker()).is_err() {
+				return Poll::Ready(());
 			}
 			if Instant::now() >= self.deadline {
 				Poll::Ready(())

@@ -293,6 +293,14 @@ impl CompiledSection {
 	}
 }
 
+/// A section body as matchers see it: the IR without its internal
+/// [`HEADERS_LINE`] marker, which only steers the applier.
+pub(super) fn digest_body(body: &str) -> &str {
+	body
+		.strip_prefix(HEADERS_LINE)
+		.map_or(body, |rest| rest.strip_prefix('\n').unwrap_or(rest))
+}
+
 fn parse_error(message: impl Into<String>) -> EditError {
 	EditError::parse(message)
 }

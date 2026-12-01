@@ -518,6 +518,18 @@ describe("terminal title runtime", () => {
 	let prevHeadless = false;
 	let ttyDescriptor: PropertyDescriptor | undefined;
 	let native: WindowsConsoleTitleMock;
+	// Host terminal markers decide whether the title animates (WSL, VS Code) or outrank VS Code detection; hide them.
+	const hostTerminalEnvKeys = [
+		"TERM_PROGRAM",
+		"VSCODE_PID",
+		"WSL_DISTRO_NAME",
+		"WSL_INTEROP",
+		"KITTY_WINDOW_ID",
+		"GHOSTTY_RESOURCES_DIR",
+		"WEZTERM_PANE",
+		"ITERM_SESSION_ID",
+	] as const;
+	let savedHostTerminalEnv: Record<string, string | undefined> = {};
 
 	// Titles emitted (newest last) through either sink since the last reset.
 	function emittedTitles(): string[] {
@@ -537,6 +549,8 @@ describe("terminal title runtime", () => {
 
 	beforeEach(() => {
 		vi.useFakeTimers();
+		savedHostTerminalEnv = Object.fromEntries(hostTerminalEnvKeys.map(key => [key, Bun.env[key]]));
+		for (const key of hostTerminalEnvKeys) delete Bun.env[key];
 		prevHeadless = setTerminalHeadless(false);
 		ttyDescriptor = Object.getOwnPropertyDescriptor(process.stdout, "isTTY");
 		Object.defineProperty(process.stdout, "isTTY", { value: true, configurable: true });
@@ -563,6 +577,11 @@ describe("terminal title runtime", () => {
 		else Reflect.deleteProperty(process.stdout, "isTTY");
 		setTerminalHeadless(prevHeadless);
 		vi.useRealTimers();
+		for (const key of hostTerminalEnvKeys) {
+			const value = savedHostTerminalEnv[key];
+			if (value === undefined) delete Bun.env[key];
+			else Bun.env[key] = value;
+		}
 	});
 
 	it("keeps an extension override verbatim across run-state changes and real spinner ticks", () => {
@@ -661,6 +680,20 @@ describe("terminal title runtime", () => {
 			if (originalWslDistro === undefined) delete process.env.WSL_DISTRO_NAME;
 			else process.env.WSL_DISTRO_NAME = originalWslDistro;
 		}
+	});
+
+	it("keeps the working title static in VS Code's integrated terminal", () => {
+		// A ticking title makes VS Code redraw its tab list and drop close clicks.
+		Bun.env.TERM_PROGRAM = "vscode";
+		withPlatform("linux", () => {
+			setSessionTerminalTitle("vscode-project");
+			resetEmitted();
+			setTerminalTitleState("working");
+			expect(emittedTitles()).toEqual(["π : vscode-project"]);
+			resetEmitted();
+			vi.advanceTimersByTime(DEFAULT_TITLE_SPINNER_INTERVAL_MS * 4);
+			expect(emittedTitles()).toEqual([]);
+		});
 	});
 
 	it("reclaims the Windows console title after another process replaces it (#16842)", () => {

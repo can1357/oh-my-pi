@@ -11,7 +11,7 @@ import type {
 } from "@oh-my-pi/pi-mnemopi";
 import type * as MnemopiCoreNs from "@oh-my-pi/pi-mnemopi/core";
 import type { LocalModelInitializer } from "@oh-my-pi/pi-mnemopi/core";
-import { logger, prompt, toError, withLoopPhase } from "@oh-my-pi/pi-utils";
+import { logger, prompt, toError, untilAborted, withLoopPhase } from "@oh-my-pi/pi-utils";
 import {
 	composeRecallQuery,
 	prepareEmbeddableRetentionTranscript,
@@ -51,7 +51,11 @@ interface RecallBlock {
 /** A recall result, possibly cut to the prefix the injection budget leaves visible. */
 type RecallCandidate = RecallResult & { cut?: boolean };
 
-/** Bound optional context selection so an unavailable judge cannot hold the user turn indefinitely. */
+/**
+ * Bound optional context selection so a busy embedder or an unavailable judge cannot hold the
+ * user turn indefinitely: automatic recall waits this long for its query embedding, then for
+ * its relevance check.
+ */
 const AUTOMATIC_RECALL_TIMEOUT_MS = 10_000;
 
 // The mnemopi package pulls the embeddings stack; keep it off the CLI startup
@@ -292,6 +296,8 @@ export interface MnemopiSessionStateOptions {
 	hasRecalledForFirstTurn?: boolean;
 	/** Override the judge-role chain that `mnemopi.recallRelevance` consults. */
 	automaticRecallJudge?: Pick<ChainJudge, "withCandidate">;
+	/** Override how long automatic recall waits for each of its query embedding and relevance check. */
+	automaticRecallTimeoutMs?: number;
 }
 
 /**
@@ -353,6 +359,7 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 	#retentionCursorLoaded = false;
 	#recallGeneration = 0;
 	readonly #automaticRecallJudge?: Pick<ChainJudge, "withCandidate">;
+	readonly #automaticRecallTimeoutMs: number;
 
 	constructor(options: MnemopiSessionStateOptions) {
 		this.sessionId = options.sessionId;
@@ -360,6 +367,7 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		this.session = options.session;
 		this.aliasOf = options.aliasOf;
 		this.#automaticRecallJudge = options.automaticRecallJudge;
+		this.#automaticRecallTimeoutMs = options.automaticRecallTimeoutMs ?? AUTOMATIC_RECALL_TIMEOUT_MS;
 		this.lastRetainedTurn = options.lastRetainedTurn ?? 0;
 		this.hasRecalledForFirstTurn = options.hasRecalledForFirstTurn ?? false;
 		const parent = options.aliasOf;
@@ -575,7 +583,16 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		});
 	}
 
-	async collectScopedRecallResults(query: string): Promise<RecallResult[]> {
+	collectScopedRecallResults(query: string): Promise<RecallResult[]> {
+		return this.#collectRecall(query);
+	}
+
+	/**
+	 * Recalls `query` from every recall bank. Once `embedDeadline` aborts, the banks still to
+	 * recall rank by keyword alone instead of waiting for the query embedding (a parent on
+	 * another thread recalls without the deadline).
+	 */
+	async #collectRecall(query: string, embedDeadline?: AbortSignal): Promise<RecallResult[]> {
 		const parent = this.#remoteParent();
 		if (parent) return await parent.collectScopedRecallResults(query);
 		const scoped = this.#local();
@@ -591,9 +608,13 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 			let targetSucceeded = false;
 			try {
 				for (const recallQuery of queries) {
+					const queryEmbedding = embedDeadline
+						? await embedQueryUntil(target.memory, recallQuery, embedDeadline)
+						: undefined;
 					const results = await target.memory.recallEnhanced(recallQuery, this.config.recallLimit, {
 						includeFacts: true,
 						channelId: target.bank,
+						queryEmbedding,
 					});
 					targetSucceeded = true;
 					withLoopPhase("mnemopi.recall", () => {
@@ -692,7 +713,8 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		signal?: AbortSignal,
 		budget?: (block: string) => string,
 	): Promise<RecallBlock | undefined> {
-		const recalled = await this.collectScopedRecallResults(query);
+		const deadline = AbortSignal.timeout(this.#automaticRecallTimeoutMs);
+		const recalled = await this.#collectRecall(query, signal ? AbortSignal.any([signal, deadline]) : deadline);
 		if (signal?.aborted) return undefined;
 		const results: RecallCandidate[] | undefined = this.#relevanceFilterActive()
 			? await this.#filterAutomaticRecall(query, budget ? visibleCandidates(recalled, budget) : recalled, signal)
@@ -738,7 +760,7 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 				});
 			return await filterRelevantMemories(query, candidates, judge, {
 				signal,
-				timeoutMs: AUTOMATIC_RECALL_TIMEOUT_MS,
+				timeoutMs: this.#automaticRecallTimeoutMs,
 				nativeOnly,
 			});
 		} catch (error) {
@@ -746,7 +768,7 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 				logger.warn("Mnemopi: automatic recall relevance check failed", { error: toError(error).message });
 				this.session.emitNotice(
 					"warning",
-					`Automatic memory recall skipped: the task relevance check failed or exceeded ${AUTOMATIC_RECALL_TIMEOUT_MS / 1000} seconds. Explicit memory search is still available.`,
+					`Automatic memory recall skipped: the task relevance check failed or exceeded ${this.#automaticRecallTimeoutMs / 1000} seconds. Explicit memory search is still available.`,
 					"mnemopi",
 				);
 			}
@@ -1314,6 +1336,22 @@ function dedupeScopedTargets(targets: readonly MnemopiScopedMemory[]): readonly 
 
 function uniqueBanks(banks: readonly string[]): readonly string[] {
 	return [...new Set(banks)];
+}
+
+/**
+ * `memory`'s embedding of `query`, or null (keyword-only recall) when `deadline` aborts first.
+ * An abandoned embedding keeps running and lands in mnemopi's query cache.
+ */
+async function embedQueryUntil(memory: Mnemopi, query: string, deadline: AbortSignal): Promise<number[] | null> {
+	if (deadline.aborted) return null;
+	try {
+		const vector = await untilAborted(deadline, memory.embedQuery(query));
+		return vector && Array.from(vector);
+	} catch (error) {
+		if (!deadline.aborted) throw error;
+		logger.warn("Mnemopi: automatic recall stopped waiting for the query embedding; recalling by keyword");
+		return null;
+	}
 }
 
 /**
