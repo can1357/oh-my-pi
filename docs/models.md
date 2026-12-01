@@ -1076,6 +1076,8 @@ Request shaping:
 - `streamIdleTimeoutMs` — stream-watchdog idle-timeout floor in ms for slow reasoning hosts. Default: auto (GLM coding-plan hosts, direct DeepSeek reasoning).
 - `streamMarkupHealingPattern` — recover leaked stream control markup with the `kimi`, `dsml`, `qwen`, or `thinking` grammar. Default: endpoint/model policy.
 - `cacheControlFormat` — `"anthropic"` to include Anthropic-style prompt-cache markers in chat-completions payloads. Default: auto (OpenRouter `anthropic/*` models).
+- `promptCacheSessionHeader` — request header that carries the prompt-cache key, so the host keeps a conversation on the worker holding its cached prefix (e.g. `x-fal-runner-hint` for KV-cache-aware fal apps). Not sent when prompt caching is off. Default: catalog rules (`x-grok-conv-id` on xAI).
+- `sessionHeader` — request header that carries the conversation session id, sent even with prompt caching off. Default: catalog rules (`x-litellm-session-id` on LiteLLM). Setting either header stops the generic `x-session-id` that other OpenAI-compatible hosts receive.
 - `supportsLongPromptCacheRetention` — host honors `prompt_cache_retention: "24h"` on the Responses API. Default: auto (api.openai.com).
 - `supportsImageDetailOriginal` — allow the Responses API's nonstandard `detail: "original"` image
   mode where the endpoint supports it. Default: `true` for OpenAI, Azure OpenAI, and Codex;

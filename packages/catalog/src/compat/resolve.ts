@@ -614,7 +614,9 @@ function detectOpenAICompat(
 		reasoningDeltasMayBeCumulative: false,
 		emptyLengthFinishIsContextError: false,
 		usesOpenAIToolCallIdLimit: false,
-		promptCacheSessionHeader: detectPromptCacheSessionHeader(endpoint),
+		// Present as keys so models.yml `compat` can set them; unset unless a rule assigns them.
+		promptCacheSessionHeader: undefined,
+		sessionHeader: undefined,
 		dropThinkingWhenReasoningEffort: false,
 		nativeKimiK3Reasoning: false,
 		zaiReasoningEffortDialect: false,
@@ -624,15 +626,6 @@ function detectOpenAICompat(
 		retryWithoutStrictOnGrammarError: false,
 		supportsPromptCacheKey: false,
 	};
-}
-
-/** Worker-affinity header a host routes on to keep a conversation on its cached prefix. */
-function detectPromptCacheSessionHeader(
-	endpoint: OpenAIEndpoint,
-): ResolvedOpenAISharedCompat["promptCacheSessionHeader"] {
-	if (endpoint.hosts.url.xai) return "x-grok-conv-id";
-	if (endpoint.hosts.url.morph) return "x-session-id";
-	return undefined;
 }
 
 /**
@@ -842,7 +835,9 @@ function resolveOpenAIResponsesPolicy(
 		reasoningDeltasMayBeCumulative: false,
 		emptyLengthFinishIsContextError: false,
 		usesOpenAIToolCallIdLimit: false,
-		promptCacheSessionHeader: detectPromptCacheSessionHeader(endpoint),
+		// Present as keys so models.yml `compat` can set them; unset unless a rule assigns them.
+		promptCacheSessionHeader: undefined,
+		sessionHeader: undefined,
 		streamFirstEventTimeoutMs: isLocalServingBackend ? 0 : spec.compat?.streamFirstEventTimeoutMs,
 		streamIdleTimeoutMs: isLocalServingBackend
 			? LOCAL_OPENAI_COMPAT_STREAM_IDLE_TIMEOUT_MS
