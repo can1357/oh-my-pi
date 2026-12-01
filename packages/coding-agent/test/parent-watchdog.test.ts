@@ -41,7 +41,7 @@ describe("startParentWatchdog", () => {
 		// 0.5 s grace, well inside this window.
 		const STAYS_MS = 2_000;
 
-		async function onTerminal(mode: "exit" | "stay") {
+		async function onTerminal(mode: "exit" | "stay" | "orphan") {
 			const marker = path.join(os.tmpdir(), `parent-watchdog-tty-${process.pid}-${Date.now()}-${mode}`);
 			const middle = Bun.spawn([process.execPath, FIXTURE, "terminal-middle", marker, mode], {
 				terminal: { cols: 80, rows: 24, data() {} },
@@ -75,14 +75,17 @@ describe("startParentWatchdog", () => {
 		}, 20_000);
 
 		it("keeps an orphan whose terminal is still open", async () => {
-			const { middle, child, read, cleanup } = await onTerminal("exit");
+			const { middle, child, read, cleanup } = await onTerminal("orphan");
 			try {
 				expect(child).not.toBeNull();
-				await middle.exited;
-				expect(middle.signalCode).toBe("SIGKILL");
+				// The wrapper, the child's parent, dies; the terminal's session leader lives on.
+				const wrapperPid = Number(/wrapper (\d+)/.exec(read())?.[1]);
+				expect(Number.isInteger(wrapperPid)).toBe(true);
+				expect((await Process.fromPid(wrapperPid)?.waitForExit({ timeoutMs: 8_000 })) ?? true).toBe(true);
 				expect(await child!.waitForExit({ timeoutMs: STAYS_MS })).toBe(false);
 				expect(read()).not.toContain("hup");
 				// The terminal going away then ends it.
+				middle.kill("SIGKILL");
 				middle.terminal?.close();
 				expect(await child!.waitForExit({ timeoutMs: 8_000 })).toBe(true);
 			} finally {
