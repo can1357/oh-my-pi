@@ -1694,7 +1694,7 @@ fn process_start(pid: u32) -> io::Result<u64> {
 /// A `/proc/<pid>/stat` line, with bytes that are no UTF-8 replaced: a
 /// process name may be anything, and must not hide the fields after it.
 fn read_stat(path: &str) -> io::Result<String> {
-	Ok(String::from_utf8_lossy(&fs::read(path)?).into_owned())
+	fs::read(path).map(String::from_utf8_lossy_owned)
 }
 
 #[cfg(test)]

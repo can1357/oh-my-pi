@@ -894,11 +894,17 @@ impl crate::bash::Host for PiHost {
 /// that proves nothing ([`crate::sys::proc::read`]: no descriptor left, an
 /// `ENOENT` while it still exists, say) refuses every signal the ancestors
 /// read so far do not already refuse, since the target may be one above
-/// it. One that exited, or another user's, ends the walk: no signal of ours
-/// reaches it. Without `/proc` (this process's own entry is `ENOENT`: none
-/// is mounted, or a sandbox hides it) there is no chain to walk: only this
-/// process and its group are refused, as in a shell without the guard; the
-/// guard needs a mounted `/proc`.
+/// it. One that exited ends the walk. So does another user's that cannot
+/// be read (`hidepid`): no signal of ours reaches it, but one may reach a
+/// process above it. On Linux the processes that may be above it are
+/// refused too: each one this process can read with a child hidden from
+/// it, and its ancestors (`omp_builtins::proc_sys::above_hidden`), such as
+/// a shell running `sudo`. When the children of a process cannot be read
+/// (a kernel without `CONFIG_PROC_CHILDREN`), every signal is refused.
+/// Without `/proc` (this process's own entry is `ENOENT`: none is mounted,
+/// or a sandbox hides it) there is no chain to walk: only this process and
+/// its group are refused, as in a shell without the guard; the guard needs
+/// a mounted `/proc`.
 ///
 /// # Errors
 ///
@@ -926,10 +932,11 @@ pub fn check_signal_target(pid: i32) -> io::Result<()> {
 }
 
 /// This process and its ancestors with their process groups, nearest first,
-/// and the error of an ancestor the walk could not read for a reason that
-/// proves nothing ([`crate::sys::proc::read`]), above which it could not go.
-/// A recorded parent is followed only while it started no later than its
-/// child: a younger process holding the number is a recycled pid. When this
+/// then those that may be above an ancestor hidden from it, and the error of
+/// an ancestor the walk could not read for a reason that proves nothing
+/// ([`crate::sys::proc::read`]), above which it could not go. A recorded
+/// parent is followed only while it started no later than its child: a
+/// younger process holding the number is a recycled pid. When this
 /// process's own entry cannot be read, its parent is the kernel's
 /// (`getppid`, which names the live parent, never a recycled pid).
 #[cfg(unix)]
@@ -941,6 +948,12 @@ fn protected_processes() -> (Vec<(i32, i32)>, Option<io::Error>) {
 	// SAFETY: getpgrp has no preconditions.
 	let own_group = unsafe { libc::getpgrp() };
 	let mut chain = vec![(me, own_group)];
+	let cannot_read = |pid: i32, error: &io::Error| {
+		let why = crate::bash::diag::strerror(error);
+		let message =
+			format!("cannot read process {pid} to check it is not the shell's ancestor: {why}");
+		io::Error::new(io::ErrorKind::PermissionDenied, message)
+	};
 	// The process walked from, its parent, and its start (none for this
 	// process read by `getppid`: its parent is no recycled pid).
 	let (mut pid, mut ppid, mut start) = match proc::read(me) {
@@ -957,18 +970,30 @@ fn protected_processes() -> (Vec<(i32, i32)>, Option<io::Error>) {
 		}
 		let parent = match proc::read(ppid) {
 			Ok(Some(parent)) => parent,
-			// Exited, or another user's: no signal of ours reaches it.
-			Ok(None) => break,
+			// Exited, or another user's: no signal of ours reaches it, but one
+			// may reach a process above another user's hidden from us.
+			Ok(None) => {
+				#[cfg(target_os = "linux")]
+				{
+					use omp_builtins::proc_sys::{above_hidden, children};
+					let table = || {
+						let ids = |p: proc::ProcInfo| (p.pid, p.ppid, p.pgid, p.start);
+						proc::list().map(|all| all.into_iter().map(ids).collect())
+					};
+					match above_hidden(ppid, table, children, proc::hidden) {
+						Ok(above) => chain.extend(above),
+						Err(error) => return (chain, Some(cannot_read(ppid, &error))),
+					}
+				}
+				break;
+			},
 			Err(error) => {
 				if start.is_none() {
 					// The kernel's parent is ours, read or not.
 					// SAFETY: getpgid has no preconditions.
 					chain.push((ppid, unsafe { libc::getpgid(ppid) }));
 				}
-				let why = crate::bash::diag::strerror(&error);
-				let message =
-					format!("cannot read process {ppid} to check it is not the shell's ancestor: {why}");
-				return (chain, Some(io::Error::new(io::ErrorKind::PermissionDenied, message)));
+				return (chain, Some(cannot_read(ppid, &error)));
 			},
 		};
 		if start.is_some_and(|start| parent.start > start) {

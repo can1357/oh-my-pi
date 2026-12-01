@@ -20,14 +20,30 @@ use crate::bash::{Platform, Signal};
 /// one process's read refused, simulated.
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) fn fail_reads(fails: Vec<(Option<i32>, i32)>) -> impl Drop {
-	struct Restore;
-	impl Drop for Restore {
-		fn drop(&mut self) {
-			sys::FAIL_READS.with_borrow_mut(Vec::clear);
-		}
-	}
 	sys::FAIL_READS.set(fails);
 	Restore
+}
+
+/// Makes this thread see `pid` as another user's process under `hidepid`
+/// until the guard is dropped: its read fails with `ENOENT` and
+/// `kill(pid, 0)` with `EPERM`.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn hide(pid: i32) -> impl Drop {
+	sys::FAIL_READS.set(vec![(Some(pid), libc::ENOENT)]);
+	sys::HIDDEN.set(Some(pid));
+	Restore
+}
+
+/// Ends [`fail_reads`] and [`hide`].
+#[cfg(all(test, target_os = "linux"))]
+struct Restore;
+
+#[cfg(all(test, target_os = "linux"))]
+impl Drop for Restore {
+	fn drop(&mut self) {
+		sys::FAIL_READS.with_borrow_mut(Vec::clear);
+		sys::HIDDEN.set(None);
+	}
 }
 
 /// One process of the table.
@@ -86,12 +102,26 @@ pub fn info(pid: i32) -> Option<ProcInfo> {
 /// any other failure, which proves nothing: no descriptor or memory left, an
 /// I/O error, a line that does not parse, or a refused read of a process the
 /// caller can still signal (no `/proc`, another pid namespace's, or a
-/// set-user-ID child the caller started).
+/// set-user-ID child the caller started). On macOS, another user's process
+/// whose full record libproc refuses (`EPERM`) is read from the records
+/// anyone may read (`sys::other_users`).
 pub fn read(pid: i32) -> io::Result<Option<ProcInfo>> {
-	match sys::read(pid) {
-		Ok(found) => Ok(Some(found)),
-		Err(error) if out_of_reach(pid, &error) => Ok(None),
-		Err(error) => Err(error),
+	let error = match sys::read(pid) {
+		Ok(found) => return Ok(Some(found)),
+		Err(error) => error,
+	};
+	// Such as `login`, which Terminal runs as root above the shell: it keeps
+	// our real uid, so a signal of ours reaches it.
+	#[cfg(target_os = "macos")]
+	if error.raw_os_error() == Some(libc::EPERM)
+		&& let Some(found) = sys::other_users(pid)
+	{
+		return Ok(Some(found));
+	}
+	if out_of_reach(pid, &error) {
+		Ok(None)
+	} else {
+		Err(error)
 	}
 }
 
@@ -100,9 +130,29 @@ pub fn read(pid: i32) -> io::Result<Option<ProcInfo>> {
 pub(crate) fn out_of_reach(pid: i32, error: &io::Error) -> bool {
 	match error.raw_os_error() {
 		Some(libc::ESRCH) => true,
-		// SAFETY: signal 0 sends nothing; it only checks the pid.
-		Some(libc::ENOENT | libc::EACCES | libc::EPERM) => (unsafe { libc::kill(pid, 0) }) != 0,
+		Some(libc::ENOENT | libc::EACCES | libc::EPERM) => signal_probe(pid).is_some(),
 		_ => false,
+	}
+}
+
+/// Whether `pid` is a process the caller cannot read: its read fails, though
+/// `kill(pid, 0)` finds it (the call succeeds, or fails with `EPERM`).
+#[cfg(target_os = "linux")]
+pub(crate) fn hidden(pid: i32) -> bool {
+	sys::read(pid).is_err() && signal_probe(pid) != Some(libc::ESRCH)
+}
+
+/// The `errno` of `kill(pid, 0)`, `None` when it succeeds.
+fn signal_probe(pid: i32) -> Option<i32> {
+	#[cfg(all(test, target_os = "linux"))]
+	if sys::HIDDEN.get() == Some(pid) {
+		return Some(libc::EPERM);
+	}
+	// SAFETY: signal 0 sends nothing; it only checks the pid.
+	if unsafe { libc::kill(pid, 0) } == 0 {
+		None
+	} else {
+		io::Error::last_os_error().raw_os_error()
 	}
 }
 
@@ -334,6 +384,9 @@ mod sys {
 		/// process's read refused, without the kernel's help.
 		pub(crate) static FAIL_READS: std::cell::RefCell<Vec<(Option<i32>, i32)>> =
 			const { std::cell::RefCell::new(Vec::new()) };
+		/// A pid `kill(pid, 0)` on this thread finds with `EPERM` (another
+		/// user's process), without the kernel's help.
+		pub(crate) static HIDDEN: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
 	}
 
 	/// `/proc/<pid>/stat`, parsed; `InvalidData` for a line that does not
@@ -489,7 +542,27 @@ mod sys {
 	}
 
 	pub(super) fn read(pid: i32) -> io::Result<ProcInfo> {
-		let bi = bsdinfo(pid)?;
+		Ok(from_bsdinfo(pid, &bsdinfo(pid)?))
+	}
+
+	/// Another user's process, as `ps` reads it: `PROC_PIDTBSDINFO` is the
+	/// same user's only (`EPERM` for anyone else), `PROC_PIDT_SHORTBSDINFO`
+	/// and `sysctl(KERN_PROC_PID)`'s start time are anyone's.
+	pub(super) fn other_users(pid: i32) -> Option<ProcInfo> {
+		let short = omp_builtins::proc_sys::short_bsdinfo(pid)?;
+		let (seconds, micros) = omp_builtins::proc_sys::bsd_start_time(pid)?;
+		// SAFETY: proc_bsdinfo is plain C integers and arrays, valid zeroed.
+		let mut bi: libc::proc_bsdinfo = unsafe { mem::zeroed() };
+		bi.pbi_ppid = short.pbsi_ppid;
+		bi.pbi_pgid = short.pbsi_pgid;
+		bi.pbi_status = short.pbsi_status;
+		bi.pbi_comm = short.pbsi_comm;
+		bi.pbi_start_tvsec = seconds;
+		bi.pbi_start_tvusec = micros;
+		Some(from_bsdinfo(pid, &bi))
+	}
+
+	fn from_bsdinfo(pid: i32, bi: &libc::proc_bsdinfo) -> ProcInfo {
 		// SAFETY: plain syscall without pointer arguments.
 		let sid = unsafe { libc::getsid(pid) };
 		let name = c_name(&bi.pbi_name);
@@ -505,7 +578,7 @@ mod sys {
 			5 => ProcState::Zombie,   // SZOMB
 			_ => ProcState::Other,
 		};
-		Ok(ProcInfo {
+		ProcInfo {
 			pid,
 			ppid: bi.pbi_ppid as i32,
 			pgid: bi.pbi_pgid as i32,
@@ -516,7 +589,7 @@ mod sys {
 				.pbi_start_tvsec
 				.saturating_mul(1_000_000)
 				.saturating_add(bi.pbi_start_tvusec),
-		})
+		}
 	}
 
 	pub fn now() -> io::Result<u64> {

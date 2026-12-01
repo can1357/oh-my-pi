@@ -232,9 +232,8 @@ pub mod sys {
 	/// `path` read whole, with bytes that are no UTF-8 replaced: a process
 	/// name (`comm`, cut by the kernel at 15 bytes) may be anything, and
 	/// must not hide the fields after it.
-	pub(crate) fn read_lossy(path: &str) -> Option<String> {
-		let bytes = fs::read(path).ok()?;
-		Some(String::from_utf8_lossy(&bytes).into_owned())
+	pub(crate) fn read_lossy(path: impl AsRef<std::path::Path>) -> Option<String> {
+		fs::read(path).ok().map(String::from_utf8_lossy_owned)
 	}
 
 	/// Start time in clock ticks since boot (`starttime`, field 22). Together
@@ -292,6 +291,96 @@ pub mod sys {
 			return None;
 		}
 		fs::read_link(&link).ok()
+	}
+
+	/// The children of `pid`'s threads, from `/proc/<pid>/task/<tid>/children`
+	/// (which a kernel built without `CONFIG_PROC_CHILDREN` lacks); none when
+	/// `pid` exited.
+	///
+	/// # Errors
+	///
+	/// When a thread's list cannot be read, as on such a kernel.
+	pub fn children(pid: i32) -> std::io::Result<Vec<i32>> {
+		let tasks = match fs::read_dir(format!("/proc/{pid}/task")) {
+			Ok(tasks) => tasks,
+			Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+			Err(error) => return Err(error),
+		};
+		let mut children = Vec::new();
+		for task in tasks {
+			let task = task?.path();
+			match fs::read(task.join("children")) {
+				Ok(list) => children.extend(
+					list
+						.split(u8::is_ascii_whitespace)
+						.filter_map(|child| std::str::from_utf8(child).ok()?.parse::<i32>().ok()),
+				),
+				// The thread exited since the listing.
+				Err(error) if error.kind() == std::io::ErrorKind::NotFound && !task.exists() => {},
+				Err(error) => return Err(error),
+			}
+		}
+		Ok(children)
+	}
+
+	/// Whether `pid` is a process the caller cannot read: its
+	/// `/proc/<pid>/stat` does not open, though `kill(pid, 0)` finds it (the
+	/// call succeeds, or fails with `EPERM`).
+	pub fn hidden(pid: i32) -> bool {
+		fs::File::open(format!("/proc/{pid}/stat")).is_err()
+			// SAFETY: signal 0 sends nothing; it only checks the pid.
+			&& (unsafe { libc::kill(pid, 0) } == 0
+				|| std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
+	}
+
+	/// The processes, with their process groups, that a signal of the
+	/// caller's may reach above `ancestor`, an ancestor of the caller's that it
+	/// can neither read nor signal (another user's, under `hidepid`): each
+	/// process of `table` (those the caller can read, as pid, parent pid,
+	/// process group and start time) with a child that is `hidden`, and its
+	/// ancestors in `table`, none younger than its child. Above `ancestor`, the
+	/// nearest process the caller can read has a hidden child, so these hold
+	/// every process above it that the caller can read, and more: a shell
+	/// running `sudo`, say. None when `ancestor` is not hidden (it exited) or
+	/// is pid 1, above which there is nothing.
+	///
+	/// # Errors
+	///
+	/// The first error of `table` or `children`: what is above `ancestor` is
+	/// then unknown.
+	pub fn above_hidden(
+		ancestor: i32,
+		table: impl FnOnce() -> std::io::Result<Vec<(i32, i32, i32, u64)>>,
+		children: impl Fn(i32) -> std::io::Result<Vec<i32>>,
+		hidden: impl Fn(i32) -> bool,
+	) -> std::io::Result<Vec<(i32, i32)>> {
+		if ancestor == 1 || !hidden(ancestor) {
+			return Ok(Vec::new());
+		}
+		let table = table()?;
+		let listed: std::collections::HashMap<i32, (i32, i32, u64)> =
+			table.iter().map(|&(pid, ppid, pgid, start)| (pid, (ppid, pgid, start))).collect();
+		let mut above: Vec<(i32, i32)> = Vec::new();
+		for &(holder, ..) in &table {
+			if above.iter().any(|&(pid, _)| pid == holder)
+				|| !children(holder)?
+					.into_iter()
+					.any(|child| !listed.contains_key(&child) && hidden(child))
+			{
+				continue;
+			}
+			let mut pid = holder;
+			while let Some(&(ppid, pgid, start)) = listed.get(&pid)
+				&& !above.iter().any(|&(seen, _)| seen == pid)
+			{
+				above.push((pid, pgid));
+				match listed.get(&ppid) {
+					Some(&(.., parent_start)) if parent_start <= start => pid = ppid,
+					_ => break,
+				}
+			}
+		}
+		Ok(above)
 	}
 }
 
@@ -520,7 +609,7 @@ mod proc_snapshot {
 		};
 		entries
 			.flatten()
-			.filter_map(|entry| parse_stat(&fs::read_to_string(entry.path().join("stat")).ok()?))
+			.filter_map(|entry| parse_stat(&sys::read_lossy(entry.path().join("stat"))?))
 			.map(|stat| {
 				let seconds = |value: u64| ticks.map(|ticks| Duration::from_secs_f64(value as f64 / ticks));
 				// A thread started within the current clock tick has no elapsed time
@@ -749,8 +838,9 @@ pub mod sys {
 	}
 
 	/// BSD `ps` reads this record to get start times even when libproc denies
-	/// full BSD info for another user's process.
-	pub(super) fn bsd_start_time(pid: i32) -> Option<(u64, u64)> {
+	/// full BSD info for another user's process (seconds and microseconds
+	/// since the epoch).
+	pub fn bsd_start_time(pid: i32) -> Option<(u64, u64)> {
 		let info = kinfo_proc(pid)?;
 		// SAFETY: the record holds a timeval at this offset; the read does not
 		// rely on the byte array's alignment.
@@ -2127,20 +2217,27 @@ pub use proc_snapshot::{ProcInfo, threads_by_pid};
 /// The walk fails closed: a recorded parent missing from the snapshot that
 /// the caller can still signal (`kill(pid, 0)` succeeds) was not read, not
 /// gone, so the chain above it is unknown and every signal is refused
-/// ([`Self::unread`]). One that exited, or another user's, ends the walk: no
-/// signal of ours reaches it. Without `/proc` (on Linux, this process's own
-/// entry is `ENOENT`: none is mounted, or a sandbox hides it) there is no
-/// chain to walk: only this process is protected, as in a shell without the
-/// guard; the guard needs a mounted `/proc`.
+/// ([`Self::unread`]). One that exited ends the walk. So does another
+/// user's that is missing (hidden by `hidepid`): no signal of ours reaches
+/// it, but one may reach a process above it. On Linux the processes that
+/// may be above it are protected too: each one the snapshot holds with a
+/// child hidden from us, and its ancestors (`sys::above_hidden`), such as
+/// a shell running `sudo`. When the children of a process cannot be read
+/// (a kernel without `CONFIG_PROC_CHILDREN`), every signal is refused.
+/// Without `/proc` (on Linux, this process's own entry is `ENOENT`: none
+/// is mounted, or a sandbox hides it) there is no chain to walk: only this
+/// process is protected, as in a shell without the guard; the guard needs
+/// a mounted `/proc`.
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 pub struct HostProcesses {
-	/// This process and its ancestors, nearest first.
+	/// This process and its ancestors, nearest first, then the processes
+	/// that may be above an ancestor hidden from us.
 	pub pids:   smallvec::SmallVec<[i32; 16]>,
 	/// The process groups those processes belong to.
 	pub pgids:  smallvec::SmallVec<[i32; 16]>,
 	/// An ancestor the snapshot did not read though the caller can signal it,
-	/// above which the chain is unknown, with why its read failed
-	/// (`strerror`).
+	/// or a hidden one above which the processes could not be read, with why
+	/// its read failed (`strerror`).
 	pub unread: Option<(i32, String)>,
 }
 
@@ -2206,14 +2303,33 @@ impl HostProcesses {
 					start: process.start_time(),
 				})
 		};
-		Self::walk(self_pid, lookup, signalable, read_error)
+		// Only on Linux does the snapshot miss another user's processes
+		// (`hidepid`) while their children are listed.
+		#[cfg(target_os = "linux")]
+		let above = |ancestor| {
+			let table = || {
+				Ok(all
+					.iter()
+					.map(|process| {
+						let (ppid, pgid) = (process.ppid().unwrap_or(0), process.group_id().unwrap_or(0));
+						(process.pid(), ppid, pgid, process.start_time())
+					})
+					.collect())
+			};
+			sys::above_hidden(ancestor, table, sys::children, sys::hidden)
+		};
+		#[cfg(not(target_os = "linux"))]
+		let above = |_: i32| -> std::io::Result<Vec<(i32, i32)>> { Ok(Vec::new()) };
+		Self::walk(self_pid, lookup, signalable, read_error, above)
 	}
 
 	/// Walks from `self_pid` up through `lookup`, collecting the chain;
 	/// `signalable` says whether a pid missing from `lookup` is one the caller
 	/// can still signal (then it was not read, and the walk fails closed),
-	/// and `read_error` why reading it fails (`NotFound` for `self_pid`: no
-	/// `/proc`, nothing to walk).
+	/// `read_error` why reading it fails (`NotFound` for `self_pid`: no
+	/// `/proc`, nothing to walk), and `above`, for one the caller cannot
+	/// signal, the processes with their groups a signal may reach above it
+	/// (none when it exited; Linux's `sys::above_hidden`).
 	///
 	/// A recorded parent pid is followed only when the process holding it is both
 	/// **present** and **no younger than its child**. Presence alone is not enough:
@@ -2228,6 +2344,7 @@ impl HostProcesses {
 		lookup: impl Fn(i32) -> Option<ChainNode>,
 		signalable: impl Fn(i32) -> bool,
 		read_error: impl Fn(i32) -> Option<std::io::Error>,
+		above: impl Fn(i32) -> std::io::Result<Vec<(i32, i32)>>,
 	) -> Self {
 		let mut pids = smallvec::SmallVec::new();
 		let mut pgids = smallvec::SmallVec::new();
@@ -2265,10 +2382,26 @@ impl HostProcesses {
 				break;
 			}
 			let Some(found) = lookup(parent) else {
-				// A live parent we may signal was not read: the chain above
-				// it is unknown.
 				if signalable(parent) {
+					// A live parent we may signal was not read: the chain above
+					// it is unknown.
 					unread = Some((parent, why(read_error(parent))));
+				} else {
+					// Exited, or another user's hidden from us, above which a
+					// process we may signal can be.
+					match above(parent) {
+						Ok(above) => {
+							for (pid, pgid) in above {
+								if !pids.contains(&pid) {
+									pids.push(pid);
+								}
+								if pgid > 0 && !pgids.contains(&pgid) {
+									pgids.push(pgid);
+								}
+							}
+						},
+						Err(error) => unread = Some((parent, why(Some(error)))),
+					}
 				}
 				break;
 			};
@@ -2536,7 +2669,7 @@ mod tests {
 	/// goes through, as in a shell without the guard.
 	#[test]
 	fn without_proc_only_we_are_protected() {
-		let host = HostProcesses::walk(100, tree(&[]), |_| true, failing(2));
+		let host = HostProcesses::walk(100, tree(&[]), |_| true, failing(2), nothing_above);
 		assert_eq!((host.pids.as_slice(), host.unread.is_none()), (&[100][..], true));
 		assert!(host.blocks(100) && !host.blocks(4242) && !host.blocks(-4242));
 	}
@@ -2555,7 +2688,8 @@ mod tests {
 			(12, "Cannot allocate memory"),
 			(5, "Input/output error"),
 		] {
-			let host = HostProcesses::walk(100, tree(&[(100, Some(42), Some(7), 50)]), |_| true, failing(errno));
+			let host =
+				HostProcesses::walk(100, tree(&[(100, Some(42), Some(7), 50)]), |_| true, failing(errno), nothing_above);
 			assert_eq!(host.unread, Some((42, said.to_owned())), "errno {errno}");
 			assert!(host.blocks(4242), "errno {errno}: a signal went through above the unread parent");
 		}
@@ -2573,28 +2707,46 @@ mod tests {
 
 	/// A process whose name is no UTF-8 (the kernel cuts `comm` at 15 bytes,
 	/// mid-character, or a program is named so) is read like any other: its
-	/// `stat` and `status` fields are not lost with its name, so a walk of
-	/// the shell's ancestors does not take it for one it cannot read.
+	/// `stat` and `status` fields, and its thread's, are not lost with its
+	/// name, so a walk of the shell's ancestors does not take it for one it
+	/// cannot read, and `ps -L` lists its thread.
 	#[cfg(target_os = "linux")]
 	#[test]
 	fn a_process_whose_name_is_no_utf8_is_read() {
-		use std::os::unix::ffi::OsStrExt as _;
+		use std::os::unix::{ffi::OsStrExt as _, process::CommandExt as _};
 
 		let dir = tempfile::tempdir().unwrap();
 		let link = dir.path().join(std::ffi::OsStr::from_bytes(b"p\xffq"));
 		std::os::unix::fs::symlink("/bin/sleep", &link).unwrap();
-		let mut child = std::process::Command::new(&link).arg("30").spawn().unwrap();
+		// The kernel names the process after the path it runs (`p\377q`);
+		// `argv[0]` stays `sleep`, so that a multicall `/bin/sleep` (busybox,
+		// uutils) runs as `sleep`.
+		let mut child = std::process::Command::new(&link).arg0("sleep").arg("30").spawn().unwrap();
 		let pid = i32::try_from(child.id()).unwrap();
-		// Until the exec named it.
-		while std::fs::read(format!("/proc/{pid}/comm")).ok().as_deref() != Some(b"p\xffq\n") {
+		// Until the exec named it, for at most 5 s.
+		let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+		let named = loop {
+			if std::fs::read(format!("/proc/{pid}/comm")).ok().as_deref() == Some(b"p\xffq\n") {
+				break true;
+			}
+			if std::time::Instant::now() > deadline {
+				break false;
+			}
 			std::thread::sleep(std::time::Duration::from_millis(10));
-		}
+		};
 		let found = ProcInfo::all().into_iter().find(|process| process.pid() == pid);
+		let threads = found.as_ref().map(|found| super::threads_by_pid(std::slice::from_ref(found))[&pid].len());
 		let start = super::sys::start_time(pid);
 		let _ = child.kill();
 		let _ = child.wait();
+		assert!(named, "the exec did not name process {pid} p\\377q within 5 s");
 		let found = found.expect("the process named p\\377q is in the snapshot");
-		assert_eq!((found.ppid(), start.is_some()), (Some(i32::try_from(std::process::id()).unwrap()), true));
+		let me = i32::try_from(std::process::id()).unwrap();
+		assert_eq!(
+			(found.ppid(), found.state() != 'Z', start.is_some(), threads),
+			(Some(me), true, true, Some(1)),
+			"a running sleep, with its one thread"
+		);
 	}
 
 	/// The case presence alone cannot catch: our recorded parent exited and its pid
@@ -2610,6 +2762,7 @@ mod tests {
 			tree(&[(100, Some(42), Some(7), 50), (42, Some(1), Some(9), 90)]),
 			gone,
 			no_error,
+			nothing_above,
 		);
 		assert_eq!(host.pids.as_slice(), [100], "a younger impostor must not join the chain");
 		assert!(!host.pgids.contains(&9), "the impostor's group must not be protected either");
@@ -2624,6 +2777,7 @@ mod tests {
 			tree(&[(100, Some(42), Some(7), 50), (42, Some(1), Some(9), 10), (1, None, Some(1), 0)]),
 			gone,
 			no_error,
+			nothing_above,
 		);
 		assert_eq!(host.pids.as_slice(), [100, 42, 1], "the real chain must be walked to the root");
 		assert!(host.pgids.contains(&9), "an ancestor's group must be protected");
@@ -2639,16 +2793,18 @@ mod tests {
 			tree(&[(100, Some(42), Some(7), 50), (42, None, Some(7), 50)]),
 			gone,
 			no_error,
+			nothing_above,
 		);
 		assert_eq!(host.pids.as_slice(), [100, 42], "same-tick parent must still be an ancestor");
 	}
 
-	/// A parent absent from the table that no signal of ours reaches has
-	/// exited (or is another user's) and its number may already be reused;
-	/// the walk stops rather than protecting it, and signals elsewhere go on.
+	/// A parent absent from the table that no signal of ours reaches, with
+	/// nothing hidden above it, has exited and its number may already be
+	/// reused; the walk stops rather than protecting it, and signals
+	/// elsewhere go on.
 	#[test]
 	fn a_departed_parent_stops_the_walk() {
-		let host = HostProcesses::walk(100, tree(&[(100, Some(42), Some(7), 50)]), gone, no_error);
+		let host = HostProcesses::walk(100, tree(&[(100, Some(42), Some(7), 50)]), gone, no_error, nothing_above);
 		assert_eq!(host.pids.as_slice(), [100], "an unobserved parent must not join the chain");
 		assert_eq!(host.unread, None);
 		assert!(!host.blocks(42) && !host.blocks(4242), "the chain ends at us");
@@ -2660,12 +2816,18 @@ mod tests {
 	/// are ours. So too when our own entry was not read.
 	#[test]
 	fn an_unread_parent_we_can_signal_refuses_every_signal() {
-		let host = HostProcesses::walk(100, tree(&[(100, Some(42), Some(7), 50)]), |pid| pid == 42, failing(24));
+		let host = HostProcesses::walk(
+			100,
+			tree(&[(100, Some(42), Some(7), 50)]),
+			|pid| pid == 42,
+			failing(24),
+			nothing_above,
+		);
 		let unread = host.unread.as_ref().map(|(pid, _)| *pid);
 		assert_eq!((host.pids.as_slice(), unread), (&[100][..], Some(42)));
 		assert!(host.blocks(4242) && host.blocks(-4242), "a signal went through above an unread ancestor");
 		assert!(host.protects(100) && !host.protects(4242));
-		let host = HostProcesses::walk(100, tree(&[]), |_| true, failing(24));
+		let host = HostProcesses::walk(100, tree(&[]), |_| true, failing(24), nothing_above);
 		let unread = host.unread.as_ref().map(|(pid, _)| *pid);
 		assert_eq!((host.pids.as_slice(), unread), (&[100][..], Some(100)));
 		assert!(host.blocks(4242), "a signal went through with our own entry unread");
@@ -2676,6 +2838,102 @@ mod tests {
 		false
 	}
 
+	/// Nothing is hidden: a missing parent we cannot signal exited.
+	fn nothing_above(_pid: i32) -> std::io::Result<Vec<(i32, i32)>> {
+		Ok(Vec::new())
+	}
+
+	/// The shared `above_hidden` over a synthetic table: `visible` holds the
+	/// `(pid, ppid, pgid, start)` of each process we can read, `children`
+	/// their children; any other pid is hidden.
+	#[cfg(target_os = "linux")]
+	fn hidden_above<'a>(
+		visible: &'a [(i32, Option<i32>, Option<i32>, u64)],
+		children: impl Fn(i32) -> std::io::Result<Vec<i32>> + 'a,
+	) -> impl Fn(i32) -> std::io::Result<Vec<(i32, i32)>> + 'a {
+		move |ancestor| {
+			let table = || {
+				Ok(visible
+					.iter()
+					.map(|&(pid, ppid, pgid, start)| (pid, ppid.unwrap_or(0), pgid.unwrap_or(0), start))
+					.collect())
+			};
+			let hidden = |pid: i32| !visible.iter().any(|&(seen, ..)| seen == pid);
+			super::sys::above_hidden(ancestor, table, &children, hidden)
+		}
+	}
+
+	/// Under `hidepid`, another user's ancestor (`sudo`, 30, run by the
+	/// shell 20 in the terminal 10) can be neither read nor signalled, so the
+	/// walk cannot see above it. The shell has it as a child we cannot read:
+	/// the shell and the terminal, with their groups, are refused; a process
+	/// without a hidden child (300) is not.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn the_processes_above_a_hidden_ancestor_are_refused() {
+		let visible = [
+			(100, Some(30), Some(100), 50),
+			(20, Some(10), Some(20), 20),
+			(10, Some(1), Some(10), 10),
+			(300, Some(1), Some(300), 5),
+		];
+		let children = |pid: i32| {
+			Ok(match pid {
+				10 => vec![20],
+				20 => vec![30],
+				_ => Vec::new(),
+			})
+		};
+		let host = HostProcesses::walk(100, tree(&visible), gone, no_error, hidden_above(&visible, children));
+		assert_eq!((host.pids.as_slice(), host.unread.as_ref()), (&[100, 20, 10][..], None));
+		assert!(
+			host.blocks(20) && host.blocks(10) && host.blocks(-10),
+			"a signal went through above the hidden ancestor"
+		);
+		assert!(!host.blocks(300) && !host.blocks(-300));
+	}
+
+	/// When the children of the processes we can read cannot be read (a
+	/// kernel without `CONFIG_PROC_CHILDREN`), what is above the hidden
+	/// ancestor is unknown: every signal is refused, naming it and the
+	/// error.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_hidden_ancestor_refuses_every_signal_while_children_are_unread() {
+		let visible = [(100, Some(30), Some(100), 50), (300, Some(1), Some(300), 5)];
+		let unread = |_: i32| Err(std::io::Error::from_raw_os_error(libc::ENOENT));
+		let host = HostProcesses::walk(100, tree(&visible), gone, no_error, hidden_above(&visible, unread));
+		assert_eq!(host.unread, Some((30, "No such file or directory".to_owned())));
+		assert!(host.blocks(300) && host.blocks(-300), "a signal went through above the hidden ancestor");
+	}
+
+	/// An ssh login: our shell (50) runs under the user's half of `sshd`
+	/// (40), whose parent, root's half (30), is hidden. No process we can
+	/// read has a hidden child (above 30 are only root's), so nothing more
+	/// is refused: not another of our processes (200, with its child 201).
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_hidden_ancestor_above_an_ssh_login_refuses_nothing_more() {
+		let visible = [
+			(100, Some(50), Some(100), 50),
+			(50, Some(40), Some(50), 40),
+			(40, Some(30), Some(40), 30),
+			(200, Some(1), Some(200), 5),
+			(201, Some(200), Some(200), 6),
+		];
+		let children = |pid: i32| {
+			Ok(match pid {
+				40 => vec![50],
+				50 => vec![100],
+				200 => vec![201],
+				_ => Vec::new(),
+			})
+		};
+		let host = HostProcesses::walk(100, tree(&visible), gone, no_error, hidden_above(&visible, children));
+		assert_eq!((host.pids.as_slice(), host.unread.as_ref()), (&[100, 50, 40][..], None));
+		assert!(!host.blocks(200) && !host.blocks(201) && !host.blocks(-200));
+	}
+
 	/// A cycle in the recorded parent links must not spin forever.
 	#[test]
 	fn a_cyclic_parent_chain_terminates() {
@@ -2684,6 +2942,7 @@ mod tests {
 			tree(&[(100, Some(42), Some(7), 50), (42, Some(100), Some(7), 10)]),
 			gone,
 			no_error,
+			nothing_above,
 		);
 		assert_eq!(host.pids.as_slice(), [100, 42], "the cycle must close the walk");
 	}

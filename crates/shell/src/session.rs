@@ -2411,6 +2411,40 @@ mod tests {
 		assert_eq!((err.kind(), err.to_string()), (io::ErrorKind::PermissionDenied, said));
 	}
 
+	/// Under `hidepid`, the walk up stops at another user's ancestor that it
+	/// can neither read nor signal (simulated for the shell's parent), and a
+	/// process above that one may be ours. The process that has it as a
+	/// child (the grandparent here, by `/proc/<pid>/task/<tid>/children`) is
+	/// refused, with its ancestors; an unrelated `sleep` is not.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_hidden_ancestor_leaves_the_processes_above_it_refused() {
+		use crate::{host::check_signal_target, sys::proc};
+		let mut child = std::process::Command::new("/bin/sleep")
+			.arg("30")
+			.spawn()
+			.unwrap();
+		let pid = i32::try_from(child.id()).unwrap();
+		// SAFETY: getppid has no preconditions.
+		let parent = unsafe { libc::getppid() };
+		let grandparent = proc::info(parent).expect("the parent is read").ppid;
+		let checked = {
+			let _hidden = proc::hide(parent);
+			(check_signal_target(grandparent), check_signal_target(pid))
+		};
+		child.kill().unwrap();
+		child.wait().unwrap();
+		let err = checked
+			.0
+			.expect_err("the signal above the hidden parent went through");
+		assert_eq!(
+			err.to_string(),
+			"refusing to signal the shell process",
+			"the grandparent {grandparent}"
+		);
+		assert!(checked.1.is_ok(), "the unrelated sleep {pid}: {:?}", checked.1);
+	}
+
 	/// [`crate::sys::proc::read`] proves a process out of reach only when no
 	/// signal of ours reaches it: a reaped child is, whatever the read said
 	/// (`ESRCH`, or a refusal: `ENOENT`, `EACCES`, `EPERM`); a refused read of
