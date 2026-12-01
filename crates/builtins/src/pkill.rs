@@ -54,6 +54,7 @@ mod tests {
 	#[cfg(unix)]
 	#[tokio::test]
 	async fn refuses_patterns_that_match_every_process() {
+		let _cap = CAP_SLEEPERS.lock().await;
 		// Two processes of ours the patterns match, so the selection is never a
 		// lone process however bare the machine. The pattern operands match
 		// every process: an empty alternative (macOS's regcomp rejects it,

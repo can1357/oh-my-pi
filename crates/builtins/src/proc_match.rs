@@ -912,15 +912,16 @@ fn kill_refusal(targets: usize, spared: usize) -> Option<String> {
 }
 
 /// Whether [`kill_refusal`] counts a process this shell may signal, from
-/// whether it is a zombie, whether `-f` is given, and whether it has any
-/// arguments.
+/// whether it is a zombie and the arguments `-f` reads of it (`None` when `-f`
+/// is not given).
 ///
 /// A zombie has exited, so no signal has an effect on it. Under `-f` a process
-/// without arguments (a zombie, a process in the middle of `exec` or of its
-/// exit, a Linux kernel thread) is one the pattern cannot be checked against,
+/// with no argument that is not empty (a zombie, a process in the middle of
+/// `exec` or of its exit, a Linux kernel thread, a Windows process whose
+/// command line reads as empty) is one the pattern cannot be checked against,
 /// so `-f` not matching it says nothing of what the criteria spare.
-fn guard_counts(zombie: bool, full: bool, has_args: bool) -> bool {
-	!zombie && (!full || has_args)
+fn guard_counts(zombie: bool, args: Option<&[String]>) -> bool {
+	!zombie && args.is_none_or(|args| args.iter().any(|arg| !arg.is_empty()))
 }
 
 /// Selects the processes matching `options`, and resolves the host chain from the
@@ -995,7 +996,7 @@ fn select_processes(
 			continue;
 		}
 		// Read once under `-f`: the patterns match its arguments joined, and the
-		// guard asks whether it has any ([`guard_counts`]).
+		// guard asks whether any of them is not empty ([`guard_counts`]).
 		let args = (options.full && (guard || !patterns.is_empty())).then(|| process.args());
 		let pattern_matches = patterns.is_empty() || {
 			let subject = match &args {
@@ -1035,11 +1036,10 @@ fn select_processes(
 				.is_none_or(|age| process.age().is_some_and(|process_age| process_age >= age))
 			&& (options.states.is_empty() || options.states.contains(&process.state()));
 		let matches = pattern_matches && selectors_match;
-		let has_args = args.is_some_and(|args| !args.is_empty());
 		let counted = guard
 			&& !host.blocks(process.pid())
 			&& may_signal(&process)
-			&& guard_counts(process.is_zombie(), options.full, has_args);
+			&& guard_counts(process.is_zombie(), args.as_deref());
 		if matches != options.invert {
 			selected.push((process, counted));
 		} else if counted {
@@ -1121,17 +1121,20 @@ mod tests {
 
 	#[test]
 	fn the_guard_counts_neither_a_zombie_nor_an_unread_command_line() {
-		// (zombie, -f, has arguments). A zombie has exited: no signal reaches it,
-		// `-f` or not, with arguments or without.
-		assert!(!guard_counts(true, false, true));
-		assert!(!guard_counts(true, true, false));
-		assert!(!guard_counts(true, true, true));
+		// (zombie, the arguments `-f` reads; `None` without `-f`). A zombie has
+		// exited: no signal reaches it, `-f` or not, with arguments or without.
+		assert!(!guard_counts(true, None));
+		assert!(!guard_counts(true, Some(&[])));
+		assert!(!guard_counts(true, Some(&["sleep 5".to_owned()])));
 		// A live process without arguments (in the middle of `exec` or of its
 		// exit, or a kernel thread): `-f` cannot check it, its name can.
-		assert!(!guard_counts(false, true, false));
-		assert!(guard_counts(false, false, false));
+		assert!(!guard_counts(false, Some(&[])));
+		assert!(guard_counts(false, None));
+		// A live process whose command line reads as empty, as Windows can
+		// report: `-f` cannot check it either.
+		assert!(!guard_counts(false, Some(&[String::new()])));
 		// A live process with arguments, which `-f` checks.
-		assert!(guard_counts(false, true, true));
+		assert!(guard_counts(false, Some(&["sleep".to_owned(), "5".to_owned()])));
 	}
 
 	#[cfg(windows)]
