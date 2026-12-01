@@ -12,6 +12,7 @@ import {
 	type ResolvedTheme,
 	setCurrentTheme,
 	ThemeController,
+	type ThemeLoadError,
 } from "@oh-my-pi/pi-tui/theme/index";
 
 const TRUECOLOR_DARK = {
@@ -144,6 +145,17 @@ describe("ThemeController", () => {
 		const themes = controller({ dark: "__missing__" });
 		expect(themes.name).toBe("dark");
 		expect(published[0]!.name).toBe("dark");
+	});
+
+	it("reports the failed theme to change listeners until a theme loads", async () => {
+		let seen: ThemeLoadError | undefined;
+		const themes: ThemeController = new ThemeController({ dark: "__missing__" }, () => {
+			seen = themes.loadError;
+		});
+		themes.initSync(TRUECOLOR_DARK);
+		expect(seen).toEqual({ name: "__missing__", error: "Theme not found: __missing__" });
+		await themes.setSlot("dark", "titanium");
+		expect(seen).toBeUndefined();
 	});
 
 	// Real stat polls: they run on real timers, which fake timers cannot drive.

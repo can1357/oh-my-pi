@@ -413,7 +413,7 @@ import {
 	cfgCompactionIdleTimeoutSeconds,
 	cfgCompactionMethodOrder,
 } from "../session/context-settings";
-import { followTerminal, onThemeChange, setSymbolPreset } from "../ui/theme/service";
+import { followTerminal, getThemeLoadError, onThemeChange, setSymbolPreset } from "../ui/theme/service";
 import {
 	type Accessor,
 	batch,
@@ -1302,6 +1302,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** Kept so a live config-warning change can rebuild the header (#10048). */
 	#headerAfter: (() => JSXNode) | undefined;
 	#headerBlocks: TranscriptBlock[] = [];
+	/** The theme load failure last warned about, so a repeated fallback does not warn again. */
+	#warnedThemeLoadError: string | undefined;
 	#planModePreviousToolPresentation: { enabled: string[]; mounted: string[]; registered: string[] } | undefined;
 	/** Goal mode owns the `goal` tool in the live roster; exit strips only that tool. */
 	#goalToolAddedByMode = false;
@@ -2438,6 +2440,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				this.#refreshSlashCommandIcons();
 				this.statusLine.refresh();
 				this.updateEditorBorderColor();
+				this.#warnThemeLoadError();
 				// A committed theme swap replays history (not previews, not multiplexer panes).
 				const replay = !change.ephemeral && !insideMultiplexer(Bun.env);
 				// The header carries theme colors as text; a retired header block is only rebuilt with the replay.
@@ -2454,6 +2457,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		for (const cfg of [cfgComputerEnabled, cfgRatchetEnabled, cfgArchiveEnabled, cfgCommitEnabled]) {
 			this.#eventBusUnsubscribers.push(cfg.listen(this.settings, repaintAfterPromptRebuild));
 		}
+		// The startup theme loaded before this listener existed.
+		this.#warnThemeLoadError();
 		// Config warnings and the symbol preset may have changed before their listeners existed.
 		this.#syncHeaderExtras();
 		this.#refreshSlashCommandIcons();
@@ -6756,6 +6761,14 @@ export class InteractiveMode implements InteractiveModeContext {
 		const detail = failed.length === 1 && failed[0].error ? `: ${failed[0].error}` : "";
 		const names = failed.map(server => server.name).join(", ");
 		this.showWarning(`LSP startup failed for ${names}${detail}. It will retry lazily on write.`);
+	}
+
+	#warnThemeLoadError(): void {
+		const failure = getThemeLoadError();
+		const message = failure && `Theme "${failure.name}" could not load; using "dark". ${failure.error}`;
+		if (message === this.#warnedThemeLoadError) return;
+		this.#warnedThemeLoadError = message;
+		if (message) this.showWarning(message);
 	}
 
 	/**
