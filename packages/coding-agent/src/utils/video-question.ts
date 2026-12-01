@@ -64,9 +64,6 @@ const GEMINI_VIDEO_MIME_BY_EXT: Record<string, string> = {
 	".flv": "video/x-flv",
 };
 
-/** Models that take `"processing": "agentic"` video parts on the Interactions API. */
-const AGENTIC_VIDEO_MODEL_RE = /^gemini-(?:4-(?:carbon|argon|neon|hydrogen)|3\.[678]-flash|3\.5-flash-lite)(?:$|-)/i;
-
 /** What the question is about: a public YouTube video or a local file. */
 export type VideoQuestionSource =
 	| { kind: "youtube"; url: string; videoId: string; range?: VideoClipRange }
@@ -212,9 +209,7 @@ export function resolveVideoQuestionModel(session: ToolSession): ResolvedVideoQu
  */
 function resolveAgenticModel(session: ToolSession, staticModel: Model<Api>): Model<Api> | undefined {
 	const qualifies = (model: Model<Api>) =>
-		acceptsVideoChat(model) &&
-		isOfficialGeminiModel(model) &&
-		AGENTIC_VIDEO_MODEL_RE.test(model.requestModelId ?? model.id);
+		acceptsVideoChat(model) && isOfficialGeminiModel(model) && model.agenticVideoInput === true;
 	if (qualifies(staticModel)) return staticModel;
 	const offline = cfgOffline.get(session.settings);
 	if (offline && session.getActiveModel?.()?.provider !== "google") return undefined;
