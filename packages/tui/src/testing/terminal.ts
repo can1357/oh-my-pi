@@ -94,6 +94,7 @@ const BASE_CAPABILITIES: TerminalCapabilities = {
 	tsp: false,
 	emoji: CONSERVATIVE_EMOJI,
 	styledUnderlines: false,
+	italics: true,
 };
 
 /** Printable text of a bare key id (`a`, `space`, `shift+a`), if it produces any. */
