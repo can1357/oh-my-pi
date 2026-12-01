@@ -12,12 +12,14 @@ import { type FleetRow, FleetThreads, type FleetThreadsHost, fleetMarks } from "
 import type { InteractiveModeContext } from "../../src/modes/types";
 import type { ObservableSession } from "../../src/task/session-observer-registry";
 import type { AgentProgress, TaskToolDetails } from "../../src/task/task-details";
+import type { AgentActivitySnapshot, CoordinationDetails, JobSnapshot } from "../../src/tools/details/wait";
 import { addressTo, draftAddress } from "../../src/ui/composer/address";
 import { Composer } from "../../src/ui/composer/composer";
 import type { TrayAgentItem, TrayItem } from "../../src/ui/dock/tray";
 import { FleetReceipt } from "../../src/ui/fleet/thread";
 import type { FleetReceiptDetails, FleetView } from "../../src/ui/fleet/types";
 import "../../src/ui/tools/task";
+import "../../src/ui/tools/wait";
 import { ToolCall } from "../../src/ui/transcript/tool-block";
 
 /** Every node under `value` (accessors read, lists flattened), depth first. */
@@ -232,6 +234,89 @@ describe("unfolded agents", () => {
 		const { threads } = fleet({ toolCalls: () => [card], jobs: () => jobs.manager });
 		expect(threads.open("task-9")).toBe(true);
 		expect(threads.thread("UxMenus")).toBeDefined();
+	});
+});
+
+describe("wait cards", () => {
+	function snapshot(
+		id: string,
+		type: JobSnapshot["type"],
+		status: JobSnapshot["status"],
+		extra: Partial<JobSnapshot> = {},
+	): JobSnapshot {
+		return { id, type, status, label: id, durationMs: 5_000, ...extra };
+	}
+
+	function waitCall(jobs: JobSnapshot[], agents: AgentActivitySnapshot[]): ToolCall {
+		const call = new ToolCall({ id: "wait-1", name: "wait", args: {} });
+		const details: CoordinationDetails = { op: "wait", jobs, agents };
+		call.updateResult({ content: [{ type: "text", text: "" }], details }, false);
+		return call;
+	}
+
+	/** The click act of `node`. */
+	function act(node: UiNode): string | undefined {
+		const actions = propsOf(node).actions;
+		if (typeof actions !== "object" || actions === null || !("click" in actions)) return undefined;
+		return typeof actions.click === "string" ? actions.click : undefined;
+	}
+
+	/** The job a tile node draws (its terminal look's `tile`). */
+	function tileId(node: UiNode): string | undefined {
+		const term = propsOf(node).term;
+		if (typeof term !== "object" || term === null || !("tile" in term)) return undefined;
+		const tile = term.tile;
+		return typeof tile === "object" && tile !== null && "id" in tile && typeof tile.id === "string"
+			? tile.id
+			: undefined;
+	}
+
+	/** Click `node` as Tern does: its action event goes to the node's own handler. */
+	function click(node: UiNode): void {
+		const name = act(node)!;
+		node.handlers.onAction?.(name, { type: "action", key: "", act: name, mods: [] });
+	}
+
+	it("show a command job's output under its tile, live while it runs; a task's tile and an agent row open its chat", () => {
+		const jobs = jobManager([job("bg_2", "running", { progressText: "compiling 3/9" })]);
+		const { threads } = fleet({ jobs: () => jobs.manager });
+		const card = waitCall(
+			[
+				snapshot("bg_1", "bash", "completed", { label: "cargo test", resultText: "test result: ok", exitCode: 0 }),
+				snapshot("bg_2", "bash", "running", { label: "cargo build" }),
+				snapshot("Charts-2", "task", "running", { agentUrlId: "Charts" }),
+			],
+			[{ id: "Scout", ageMs: 1_000, live: true }],
+		);
+		card.setRenderContext({ fleet: threads satisfies FleetView });
+		createRoot(dispose => {
+			const body = () => card.view()?.body;
+			const tile = (id: string) => byRole(body(), "omp.job.tile").find(node => tileId(node) === id)!;
+			const output = () => byRole(body(), "omp.wait.output").map(node => propsOf(node).text);
+
+			// A subagent's tile and an agent row go on to the transcript, which opens the agent's chat.
+			expect(act(tile("Charts-2"))).toBe("fleet.open=Charts");
+			expect(tile("Charts-2").handlers.onAction).toBeUndefined();
+			expect(byRole(body(), "omp.wait.agent").map(act)).toEqual(["fleet.open=Scout"]);
+
+			// A settled job the manager no longer holds shows what the wait saw.
+			expect(output()).toEqual([]);
+			click(tile("bg_1"));
+			expect(output()).toEqual(["test result: ok"]);
+			expect(propsOf(tile("bg_1")).mark).toBe("pick");
+
+			// Another tile moves the console; a running job's output follows the manager.
+			click(tile("bg_2"));
+			expect(output()).toEqual(["compiling 3/9"]);
+			expect(propsOf(tile("bg_1")).mark).toBeUndefined();
+			jobs.set([job("bg_2", "running", { progressText: "compiling 3/9\ncompiling 9/9" })]);
+			expect(output()).toEqual(["compiling 3/9\ncompiling 9/9"]);
+
+			// Its tile again closes it.
+			click(tile("bg_2"));
+			expect(output()).toEqual([]);
+			dispose();
+		});
 	});
 });
 

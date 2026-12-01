@@ -981,8 +981,9 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	/**
 	 * A fleet button's act on its item: tray acts (`tray.thread`, `tray.stop`, `tray.retry`, …) and
-	 * a mention's `fleet.thread` go to the tray feed; `agent.steer` addresses the draft to the
-	 * agent; `agent.fold` folds its thread. A terminal sends `act=value` in one string.
+	 * `fleet.open` (a wait card's agent; a mention chip sends it as `fleet.thread`) go to the tray
+	 * feed; `agent.steer` addresses the draft to the agent; `agent.fold` folds its thread. A terminal
+	 * sends `act=value` in one string.
 	 */
 	#onFleetAction(act: string, value: string | undefined): void {
 		const split = value === undefined ? act.indexOf("=") : -1;
@@ -991,7 +992,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (!ref) return;
 		switch (name) {
 			case "fleet.thread":
-				this.#tray.act("fleet.thread", ref);
+			case "fleet.open":
+				this.#tray.act("fleet.open", ref);
 				return;
 			case "agent.steer":
 				this.#steerAgent(ref);
