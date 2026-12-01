@@ -8,7 +8,8 @@
  * - `top-band` (band): the same, opened flush left by the soft band cap and
  *   without the session title (the working row carries it).
  * - `top-rule-chip` (claude, rule): the right group alone as a chip on the
- *   status background, joined by the status separator, no caps.
+ *   status background, joined by the plain glyph of the configured separator
+ *   (the theme's dot for the powerline styles), no caps.
  *
  * The gauge is a rule in the session accent up to the context share and in
  * the border color after it. With `contextLine: "embedded"` (default) the
@@ -26,6 +27,7 @@ import { adjustHsv, formatNumber } from "@oh-my-pi/pi-utils";
 import type { StatusLineSeparatorStyle } from "../../../config/status-line-schema";
 import { sessionAccentHex } from "../../status/accent";
 import type { StatusTopLook } from "../../status/status-line";
+import { plainSeparator } from "./status-line";
 
 const RESET = "\x1b[0m";
 const BG_DEFAULT = "\x1b[49m";
@@ -190,7 +192,7 @@ function paintTop(node: UiNode, cx: PaintContext): Block {
 	const { theme, width } = cx;
 	const chip = look.attachment === "top-rule-chip";
 	const band = look.attachment === "top-band";
-	const sep: Separator = chip ? { left: "·", right: "·" } : separatorOf(look.separator, theme);
+	const sep: Separator = chip ? plainSeparator(look.separator, theme) : separatorOf(look.separator, theme);
 	const bg = look.transparent ? BG_DEFAULT : bgSgr(theme, "statusLineBg");
 	const caps = sep.caps && !look.transparent ? sep.caps : undefined;
 	const bandCap = band && caps ? theme.symbols.symbol("sep.powerlineCapLeft") : "";
