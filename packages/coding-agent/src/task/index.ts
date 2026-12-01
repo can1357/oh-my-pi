@@ -688,10 +688,22 @@ function formatApprovalSteps(steps: unknown): string[] {
 	);
 }
 
-/** An async call's `details.async.state` from its async spawns' latest runs: running until each settles, then failed if any did. */
-function asyncCallState(progress: AgentProgress[]): "running" | "completed" | "failed" {
-	if (progress.some(entry => entry.status === "pending" || entry.status === "running")) return "running";
-	return progress.some(entry => entry.status === "failed" || entry.status === "aborted") ? "failed" : "completed";
+/**
+ * An async call's `details.async.state` from its async (non-blocking) spawns' latest runs: running until
+ * each settles, then failed if any did.
+ */
+function asyncCallState(
+	spawns: readonly { blocking?: boolean }[],
+	progress: readonly AgentProgress[],
+): "running" | "completed" | "failed" {
+	let failed = false;
+	for (let index = 0; index < progress.length; index++) {
+		if (spawns[index]?.blocking) continue;
+		const status = progress[index]?.status;
+		if (status === "pending" || status === "running") return "running";
+		if (status === "failed" || status === "aborted") failed = true;
+	}
+	return failed ? "failed" : "completed";
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -802,9 +814,12 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	/**
 	 * Report sinks of async calls, keyed by the agent each spawned: a later turn
 	 * of that agent (a message after its run ended) reports its job on the call
-	 * that started it. Fed through `ExecutorOptions.onWakeJob`.
+	 * that started it. Fed through `ExecutorOptions.onWakeJob`. An entry lives
+	 * while the registry knows its agent ({@link #setWakeJobSink}).
 	 */
 	readonly #wakeJobSinks = new Map<string, (update: WakeJobUpdate) => void>();
+	/** Drops the sinks of agents the registry removes; subscribed only while {@link #wakeJobSinks} holds any. */
+	#unwatchRemovedAgents: (() => void) | undefined;
 	readonly #launcher: TaskLauncher = {
 		spawns: args => {
 			const plan = planSpawns(
@@ -983,11 +998,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		detached: boolean;
 	}): SpawnRun {
 		const { agentId } = spawn;
-		// Weak: the agent's revive capture holds this callback past its parking
-		// and must not keep this session's sinks (and the calls they report on) alive.
-		const sinks = new WeakRef(this.#wakeJobSinks);
 		const onWakeJob =
-			spawn.detached && agentId ? (update: WakeJobUpdate) => sinks.deref()?.get(agentId)?.(update) : undefined;
+			spawn.detached && agentId ? (update: WakeJobUpdate) => this.#wakeJobSinks.get(agentId)?.(update) : undefined;
 		return new SpawnRun(
 			this.#permit,
 			run =>
@@ -1295,7 +1307,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		// run inline below and land in `results` before the call returns, so
 		// post-return job updates never drop them.
 		let primaryJobId = asyncSpawns[0].agentId;
-		const wakeProgress = new Map<string, AgentProgress>();
+		/** Each spawned agent's latest later-turn report; its progress is the live monitor's, copied per build. */
+		const wakeRuns = new Map<string, WakeJobUpdate>();
 		const syncResults: SingleResult[] = [];
 		// oxlint-disable-next-line prefer-const -- read by buildAsyncDetails before assignment
 		let syncUsage: Usage | undefined;
@@ -1303,7 +1316,10 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		let syncOutputPaths: string[] | undefined;
 		let syncProjectAgentsDir: string | null = null;
 		const buildAsyncDetails = (jobId = primaryJobId): TaskToolDetails => {
-			const progress = spawns.map(spawn => ({ ...(wakeProgress.get(spawn.agentId) ?? spawn.progress) }));
+			const progress = spawns.map(spawn => {
+				const wake = wakeRuns.get(spawn.agentId);
+				return wake ? { ...wake.progress, status: wake.state } : { ...spawn.progress };
+			});
 			return {
 				projectAgentsDir: syncProjectAgentsDir,
 				results: [...syncResults],
@@ -1312,7 +1328,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				outputPaths: syncOutputPaths,
 				progress,
 				async: {
-					state: asyncCallState(progress.filter((_, index) => !spawns[index].blocking)),
+					state: asyncCallState(spawns, progress),
 					jobId,
 					type: "task",
 				},
@@ -1336,8 +1352,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				});
 				if (started.length === 0) primaryJobId = jobId;
 				started.push({ agentId: spawn.agentId, jobId });
-				this.#wakeJobSinks.set(spawn.agentId, update => {
-					wakeProgress.set(spawn.agentId, { ...update.progress, status: update.state });
+				this.#setWakeJobSink(manager, jobId, spawn.agentId, update => {
+					wakeRuns.set(spawn.agentId, update);
 					onUpdate?.({ content: [{ type: "text", text: update.text }], details: buildAsyncDetails(update.jobId) });
 				});
 			} catch (error) {
@@ -1498,6 +1514,34 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			},
 			advisory,
 		);
+	}
+
+	/**
+	 * Route `agentId`'s later-turn jobs to `sink` while the registry knows the agent: a
+	 * `removed` event drops it, and so does the spawn's job settling with no agent registered
+	 * (cancelled while queued, or failed before its session opened). Holding it longer would
+	 * keep the call's update callback and progress snapshot for the session's lifetime.
+	 */
+	#setWakeJobSink(
+		manager: AsyncJobManagerApi,
+		jobId: string,
+		agentId: string,
+		sink: (update: WakeJobUpdate) => void,
+	): void {
+		this.#wakeJobSinks.set(agentId, sink);
+		this.#unwatchRemovedAgents ??= AgentRegistry.global().onChange(event => {
+			if (event.type === "removed") this.#dropWakeJobSink(event.ref.id);
+		});
+		const dropIfUnregistered = () => {
+			if (!AgentRegistry.global().get(agentId)) this.#dropWakeJobSink(agentId);
+		};
+		void manager.getJob(jobId)?.promise.then(dropIfUnregistered, dropIfUnregistered);
+	}
+
+	#dropWakeJobSink(agentId: string): void {
+		if (!this.#wakeJobSinks.delete(agentId) || this.#wakeJobSinks.size > 0) return;
+		this.#unwatchRemovedAgents?.();
+		this.#unwatchRemovedAgents = undefined;
 	}
 
 	/**
