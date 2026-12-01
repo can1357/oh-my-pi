@@ -1108,40 +1108,44 @@ impl<W: Write> RecordDelivery<'_, W> {
 }
 
 /// What GNU grep prints under `-v` with a negative `-m`, where its count of
-/// lines left to select stays below zero. It then selects no line,
-/// yet still runs at the start of each run of lines the pattern misses: it
-/// prints the trailing context pending after the last line printed (from
-/// its buffer's start before any), then up to `-B` lines before the run,
+/// lines left to select stays below zero. It then selects no line, yet each
+/// run of lines the pattern misses still starts an output group: GNU prints
+/// the trailing context pending after the last line printed (from the start
+/// of its current read before any), then up to `-B` lines before the run,
 /// after a group separator unless those follow the last line printed.
+///
+/// GNU does this read by read: at the end of each read it prints the context
+/// still pending and keeps only the `-B` lines before the next read, and a
+/// run that goes on into the next read starts again there. So a last line
+/// that lacks its terminator, which GNU searches in a pass of its own, starts
+/// a run of its own. From a pipe a read is what each write delivered. From a
+/// file GNU's first read is 96 KiB, and a later one is as long only while it
+/// carries little over from the read before (the `-B` lines and the start of
+/// a line the read cut); with more it is shorter by whole 4 KiB pages. The
+/// builtin's reads, [`FIRST_READ`] bytes each, stand for GNU's; the sink learns
+/// of a read's end at the next line or at the input's end (see
+/// [`GrepSink::end_read`]).
 #[derive(Default)]
 struct Unselected {
-	/// The bytes of the lines after the last one printed, or since the
-	/// input's start: at most [`READ_CHUNK`] of them, as GNU's buffer holds
-	/// a bounded part of its input, and dropping the oldest moves that start.
+	/// The bytes of the lines after the last one printed, of the current
+	/// read and of the `-B` lines kept from the read before.
 	text:    VecDeque<u8>,
 	/// Each kept line's number, byte offset and length, oldest first.
 	lines:   VecDeque<(Option<u64>, u64, usize)>,
-	/// Whether the oldest kept line follows a printed one.
+	/// Whether the oldest kept line follows the last line printed.
 	printed: bool,
 	/// Lines of trailing context still to print.
 	pending: usize,
-	/// Whether a run was met before.
+	/// Whether a run started an output group before, in this input or in an
+	/// earlier one.
 	used:    bool,
 	/// Whether the last line was one the pattern misses.
 	in_run:  bool,
 }
 
 impl Unselected {
-	/// Keeps a line, dropping the oldest past the bound first; a line longer
-	/// than the bound is not copied, and leaves no line kept.
+	/// Keeps a line until it is printed or dropped.
 	fn keep(&mut self, number: Option<u64>, offset: u64, line: &[u8]) {
-		if line.len() > READ_CHUNK {
-			self.drop_oldest(self.lines.len());
-			return;
-		}
-		while self.text.len() + line.len() > READ_CHUNK {
-			self.drop_oldest(1);
-		}
 		self.text.extend(line);
 		self.lines.push_back((number, offset, line.len()));
 	}
@@ -1161,6 +1165,9 @@ struct GrepSink<'a, M: Matcher, W: Write> {
 	display:     &'a [u8],
 	opts:        &'a Options,
 	binary:      &'a AtomicBool,
+	/// Raised at the end of each read of a search that selects none (see
+	/// [`Unselected`]).
+	read_end:    &'a AtomicBool,
 	result:      SearchResult,
 	after_left:  usize,
 	/// Until the input's first group of lines starts, whether an earlier
@@ -1293,36 +1300,29 @@ impl<M: Matcher, W: Write> GrepSink<'_, M, W> {
 		line: &[u8],
 		missed: bool,
 	) -> io::Result<bool> {
-		// GNU searches a last line that lacks its terminator in a pass of its
-		// own, where a line `-v` would select starts a run of its own.
-		let last = line.last() != Some(&self.opts.record.terminator);
-		let run_starts = missed && (last || !self.unselected.in_run);
-		self.unselected.in_run = missed;
 		if self.opts.quiet {
 			// GNU's `-q` exits at the first line `-v` would select.
-			if run_starts {
+			if missed {
 				self.result.count = 1;
 			}
-			return Ok(!run_starts);
+			return Ok(!missed);
 		}
-		// The list and count modes select nothing, and GNU prints no line of
-		// a binary file; without a context option nothing is printed at all.
-		// GNU still reads the input to its end.
+		// The list and count modes select nothing; without a context option
+		// nothing is printed at all. GNU still reads the input to its end.
 		let context = self.opts.before > 0 || self.opts.after > 0 || self.opts.zero_context_groups;
-		if self.normal_output_is_suppressed() || self.binary_summary() || !context {
+		if self.normal_output_is_suppressed() || !context {
 			return Ok(true);
 		}
-		if last {
-			// Before that pass GNU prints the context pending up to the line
-			// and keeps only the `-B` lines before it.
-			let pending = self.unselected.pending.min(self.unselected.lines.len());
-			self.write_unselected(pending)?;
-			self.unselected.pending -= pending;
-			let kept = self.unselected.lines.len();
-			if kept > self.opts.before {
-				self.unselected.drop_oldest(kept - self.opts.before);
-			}
+		// A read that ended before a NUL was found still prints the context
+		// it left pending; GNU prints no line of a binary file after that.
+		if self.read_end.swap(false, Ordering::Relaxed) {
+			self.end_read()?;
 		}
+		if self.binary_summary() {
+			return Ok(true);
+		}
+		let run_starts = missed && !self.unselected.in_run;
+		self.unselected.in_run = missed;
 		if run_starts {
 			let pending = std::mem::take(&mut self.unselected.pending);
 			self.write_unselected(pending)?;
@@ -1340,6 +1340,21 @@ impl<M: Matcher, W: Write> GrepSink<'_, M, W> {
 		}
 		self.unselected.keep(number, offset, line);
 		Ok(true)
+	}
+
+	/// The end of one of GNU's reads (see [`Unselected`]): prints the context
+	/// still pending, keeps only the `-B` lines before the next read, and
+	/// ends the run.
+	fn end_read(&mut self) -> io::Result<()> {
+		let pending = self.unselected.pending.min(self.unselected.lines.len());
+		self.write_unselected(pending)?;
+		self.unselected.pending -= pending;
+		let kept = self.unselected.lines.len();
+		if kept > self.opts.before {
+			self.unselected.drop_oldest(kept - self.opts.before);
+		}
+		self.unselected.in_run = false;
+		Ok(())
 	}
 
 	/// Prints up to `count` of the oldest kept lines as context.
@@ -1488,8 +1503,14 @@ impl Drop for HaltGuard {
 const READ_CHUNK: usize = 64 * 1024;
 
 /// Bytes GNU grep 3.11 asks for in its first read of an input: `-L -m 0`
-/// reads this much of standard input before it lists it.
+/// reads this much of standard input before it lists it, and each read of a
+/// search that selects no line asks for as much (see [`Unselected`]).
 const FIRST_READ: usize = 96 * 1024;
+
+/// Bytes one read of a search asks for.
+const fn read_size(opts: &Options) -> usize {
+	if opts.select_none { FIRST_READ } else { READ_CHUNK }
+}
 
 fn display_path_for_operand(operand: &OsStr, resolved: &Path, path: &Path) -> PathBuf {
 	let rel = path.strip_prefix(resolved).unwrap_or(path);
@@ -1650,7 +1671,9 @@ async fn scan<M: Matcher, W: Write>(
 	grouped: bool,
 ) -> (SearchResult, io::Result<()>) {
 	let binary = AtomicBool::new(false);
+	let read_end = AtomicBool::new(false);
 	let first_group = opts.separate_inputs.then_some(grouped);
+	let unselected = Unselected { used: grouped, ..Unselected::default() };
 	if opts.line_buffered {
 		let pending = parking_lot::Mutex::new(Records::default());
 		let mut writer = RecordWriter(&pending);
@@ -1660,10 +1683,11 @@ async fn scan<M: Matcher, W: Write>(
 			display,
 			opts,
 			binary: &binary,
+			read_end: &read_end,
 			result: SearchResult::default(),
 			after_left: opts.after,
 			first_group,
-			unselected: Unselected::default(),
+			unselected,
 		};
 		let delivery = Some(RecordDelivery { pending: &pending, out });
 		let scanned = scan_into(input, searcher, &mut sink, buf, delivery).await;
@@ -1675,10 +1699,11 @@ async fn scan<M: Matcher, W: Write>(
 			display,
 			opts,
 			binary: &binary,
+			read_end: &read_end,
 			result: SearchResult::default(),
 			after_left: opts.after,
 			first_group,
-			unselected: Unselected::default(),
+			unselected,
 		};
 		let scanned = scan_into::<_, _, W>(input, searcher, &mut sink, buf, None).await;
 		(sink.result, scanned)
@@ -1705,6 +1730,9 @@ async fn scan_into<M: Matcher, W: Write, D: Write>(
 	let binary = sink.binary;
 	let mode = sink.opts.binary_files;
 	let detect = mode != BinaryFiles::Text && sink.opts.record.terminator != b'\0';
+	let select_none = sink.opts.select_none;
+	let read_end = sink.read_end;
+	let grouped = sink.unselected.used;
 	let mut search = searcher.search_push(sink.matcher, &mut *sink);
 	let mut run = 0;
 	loop {
@@ -1727,12 +1755,16 @@ async fn scan_into<M: Matcher, W: Write, D: Write>(
 		}
 		check_run(terminator, &mut run, chunk)?;
 		let more = search.push(chunk)?;
+		if select_none {
+			read_end.store(true, Ordering::Relaxed);
+		}
 		deliver_scan_output(input.host(), delivery.as_mut()).await?;
 		if !more {
 			break;
 		}
 	}
 	search.finish()?;
+	sink.result.opened_group |= !grouped && sink.unselected.used;
 	deliver_scan_output(input.host(), delivery.as_mut()).await
 }
 
@@ -1790,7 +1822,7 @@ impl<M: Matcher + Send + Sync + 'static> DirSearch<M> {
 	fn worker(&self) -> Worker {
 		Worker {
 			searcher: self.searcher.build(),
-			buf:      vec![0u8; READ_CHUNK],
+			buf:      vec![0u8; read_size(&self.opts)],
 			out:      Vec::new(),
 			opener:   self
 				.listed
@@ -1909,7 +1941,13 @@ impl<M: Matcher + Send + Sync + 'static> DirSearch<M> {
 	) -> FileSearch {
 		match self.open(worker, path).await {
 			Ok(mut input) => {
-				let output_len = self.output_file_len(&input).await;
+				// Only the refusal and a negative `-m` look for the file stdout
+				// lands in.
+				let output_len = if self.opts.refuse_output_file || self.opts.cap_output_file {
+					self.output_file_len(&input).await
+				} else {
+					None
+				};
 				if self.opts.refuse_output_file && output_len.is_some() {
 					return self.refused(display_path);
 				}
@@ -2309,7 +2347,7 @@ async fn search_stdin<M: Matcher>(
 	} else {
 		None
 	};
-	let mut buf = vec![0u8; if opts.max_count == Some(0) { FIRST_READ } else { READ_CHUNK }];
+	let mut buf = vec![0u8; if opts.max_count == Some(0) { FIRST_READ } else { read_size(opts) }];
 	let (result, scanned) = scan(
 		&mut ScanInput::Stdin { host, left },
 		&mut builder.build(),
@@ -2901,13 +2939,14 @@ mod tests {
 
 	/// GNU grep 3.11 reads a negative `-m` that fits in 64 bits as no limit,
 	/// except that under `-v` it selects no line, yet prints the context and
-	/// group separators its output state leaves, a last line that lacks its
-	/// newline in a pass of its own, and reads its input to the end. With no
-	/// pattern at all `-v` matches every line, which then counts without a
-	/// limit. `-m 0` compiles no pattern and opens no input, save that `-L`
-	/// without `-q` lists each input after its first buffer. Regressed: a
-	/// negative count other than -1 was refused with exit 2, and `-v -m -1`
-	/// selected every other line.
+	/// group separators its output state leaves, and reads its input to the
+	/// end. It prints that context read by read, and a last line that lacks
+	/// its newline in a pass of its own; its group separators run from one
+	/// input to the next. With no pattern at all `-v` matches every line,
+	/// which then counts without a limit. `-m 0` runs no matcher; it compiles
+	/// the pattern only under `-L` without `-q`, where an invalid one exits 2.
+	/// Regressed: a negative count other than -1 was refused with exit 2, and
+	/// `-v -m -1` selected every other line.
 	#[tokio::test(flavor = "multi_thread")]
 	async fn a_negative_or_zero_max_count_answers_as_gnu() {
 		let tree = tempfile::tempdir().unwrap();
@@ -2919,14 +2958,15 @@ mod tests {
 			(&["-m", "-2", "x", "in"][..], "", (0, "x\n", "")),
 			(&["-v", "-m", "-1", "x", "in"], "", (1, "", "")),
 			(&["-v", "-m", "-1", "-A1", "b", "abc"], "", (1, "a\n--\nb\n", "")),
-			(&["-v", "-m", "-2", "-A1", "b", "abc"], "", (1, "a\n--\nb\n", "")),
 			(&["-v", "-m", "-1", "-B1", "b", "abc"], "", (1, "--\nb\n", "")),
 			(&["-v", "-m", "-1", "-A0", "b", "abc"], "", (1, "--\n", "")),
 			(&["-n", "-v", "-m", "-1", "-A1", "b", "abc"], "", (1, "1-a\n--\n2-b\n", "")),
 			(&["-v", "-m", "-1", "-q", "x", "in"], "", (0, "", "")),
 			(&["-v", "-m", "-1", "-c", "-f", "empty"], "a\nb\n", (0, "2\n", "")),
 			(&["-m0", "-E", "(", "t"], "", (1, "", "")),
-			(&["-q", "-L", "-m0", "x", "nosuch"], "", (1, "", "")),
+			(&["-m0", "-L", "-E", "a(", "t"], "", (2, "", "grep: Unmatched ( or \\(\n")),
+			(&["-q", "-L", "-m0", "-E", "a(", "t"], "", (1, "", "")),
+			(&["-v", "-m", "-1", "-A1", "b", "abc", "abc"], "", (1, "abc-a\n--\nabc-b\n--\nabc-a\n--\nabc-b\n", "")),
 			(&["-v", "-m", "-1", "-A1", "b"], "a\nb\nc", (1, "a\n--\nc\n", "")),
 			(&["-n", "-v", "-m", "-1", "-A1", "b"], "a\nb\nc", (1, "1-a\n--\n3-c\n", "")),
 			(&["-v", "-m", "-1", "-B1", "b"], "b\na\nc", (1, "b\na\n", "")),
@@ -2936,17 +2976,38 @@ mod tests {
 			let (code, capture) = run_async_util::<Grep>(args, stdin, tree.path()).await;
 			assert_eq!((code, capture.out().as_str(), capture.err().as_str()), expected, "grep {args:?}");
 		}
-		let (code, capture) = run_async_util::<Grep>(&["-m0", "-L", "x", "t", "nosuch"], "", tree.path()).await;
-		assert_eq!((code, capture.out().as_str()), (2, "t\n"));
-		assert!(capture.err().contains("nosuch"), "{}", capture.err());
-		// GNU reads one buffer of an input that never ends, then lists it.
+		// GNU's first read of a file is 96 KiB, and so is a later one while it
+		// carries little over from the read before. At the end of each read it
+		// prints the trailing context still pending, and a run of lines `-v`
+		// would select that goes on into the next read starts again there. A
+		// line longer than a read is still the context before the line after
+		// it.
+		let long = format!("{}\n", "b".repeat(70 * 1024));
+		std::fs::write(tree.path().join("long"), format!("{long}a\n")).unwrap();
+		let (code, capture) = run_async_util::<Grep>(&["-v", "-m", "-1", "-B1", "b", "long"], "", tree.path()).await;
+		assert!(capture.out() == long, "grep -B1 printed {} bytes: {}", capture.out().len(), capture.err());
+		assert_eq!(code, 1);
+		for (lines, expected) in [(49_152, "a\n"), (49_153, "a\n--\na\n")] {
+			std::fs::write(tree.path().join("reads"), format!("{}b\n", "a\n".repeat(lines))).unwrap();
+			let (code, capture) = run_async_util::<Grep>(&["-v", "-m", "-1", "-A1", "b", "reads"], "", tree.path()).await;
+			assert_eq!((code, capture.out().as_str(), capture.err().as_str()), (1, expected, ""), "{lines} lines");
+		}
+		// A file whose second read finds a NUL still prints the context its
+		// first read left pending.
+		let mut binlate = "a\n".repeat(49_152).into_bytes();
+		binlate.extend_from_slice(b"x\0\n");
+		std::fs::write(tree.path().join("binlate"), binlate).unwrap();
+		let (code, capture) = run_async_util::<Grep>(&["-v", "-m", "-1", "-A1", "b", "binlate"], "", tree.path()).await;
+		assert_eq!((code, capture.out().as_str(), capture.err().as_str()), (1, "a\n", ""), "binlate");
+		// With stdout on `/dev/null` GNU's `-L -m0` exits 1 with no message,
+		// though one input is missing and the other has a line past PCRE2's
+		// match limit.
 		#[cfg(unix)]
 		{
-			let listed = run_async_util::<Grep>(&["-L", "-m0", "x", "/dev/zero"], "", tree.path());
-			let (code, capture) = tokio::time::timeout(std::time::Duration::from_secs(10), listed)
-				.await
-				.expect("grep -L -m0 read all of /dev/zero");
-			assert_eq!((code, capture.out().as_str()), (1, "/dev/zero\n"), "{}", capture.err());
+			std::fs::write(tree.path().join("bt"), format!("{}b\n", "a".repeat(40))).unwrap();
+			let args = ["-L", "-m0", "-P", "^(a|aa)+$", "bt", "nosuch"];
+			let (code, err) = run_with_stdout_file(&args, tree.path(), std::path::Path::new("/dev/null")).await;
+			assert_eq!((code, err.as_str()), (1, ""), "grep {args:?}");
 		}
 
 		// With nothing to print GNU still reads the input to its end, so a
