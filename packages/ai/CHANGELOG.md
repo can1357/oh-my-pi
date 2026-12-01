@@ -4,7 +4,7 @@
 
 ### Added
 
-- AI/ML API chat requests sent to `https://api.aimlapi.com` now identify oh-my-pi to the gateway with client-identity and partner-attribution headers; requests to any other base URL, and redirects away from that origin, carry none of them ([#17374](https://github.com/can1357/oh-my-pi/pull/17374) by [@hugoaimlapi](https://github.com/hugoaimlapi))
+- AI/ML API chat requests sent to `https://api.aimlapi.com` now identify oh-my-pi to the gateway with client-identity headers; requests to any other base URL, and redirects away from that origin, carry none of them ([#17374](https://github.com/can1357/oh-my-pi/pull/17374) by [@hugoaimlapi](https://github.com/hugoaimlapi))
 - Thinking blocks in streamed replies now include a `duration` field with the time the model spent thinking, in milliseconds. Saved replies keep their thinking time.
 
 ### Fixed

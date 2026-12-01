@@ -6,7 +6,7 @@ interface Arrival {
 	origin: string;
 	path: string;
 	method: string;
-	partner: string | null;
+	client: string | null;
 	authorization: string | null;
 	body: string;
 }
@@ -27,7 +27,7 @@ function serve(arrivals: Arrival[], route: (path: string) => Response | undefine
 				origin: url.origin,
 				path: url.pathname,
 				method: request.method,
-				partner: request.headers.get("x-partner-id"),
+				client: request.headers.get("x-client-id"),
 				authorization: request.headers.get("authorization"),
 				body: await request.text(),
 			});
@@ -55,21 +55,21 @@ describe("wrapFetchForOriginLockedHeaders", () => {
 		);
 		const lockedFetch = wrapFetchForOriginLockedHeaders(fetch, {
 			origin: locked.url.origin,
-			names: ["X-Partner-ID"],
+			names: ["X-Client-ID"],
 		});
 
 		const response = await lockedFetch(new URL("/start", locked.url), {
 			method: "POST",
 			body: "payload",
-			headers: { "x-partner-id": "part_test", Authorization: "Bearer key" },
+			headers: { "x-client-id": "client_test", Authorization: "Bearer key" },
 		});
 
 		expect(await response.text()).toBe("ok");
 		const hop = { method: "POST", body: "payload" };
 		expect(arrivals).toEqual([
-			{ ...hop, origin: locked.url.origin, path: "/start", partner: "part_test", authorization: "Bearer key" },
-			{ ...hop, origin: locked.url.origin, path: "/moved", partner: "part_test", authorization: "Bearer key" },
-			{ ...hop, origin: elsewhere.url.origin, path: "/landed", partner: null, authorization: null },
+			{ ...hop, origin: locked.url.origin, path: "/start", client: "client_test", authorization: "Bearer key" },
+			{ ...hop, origin: locked.url.origin, path: "/moved", client: "client_test", authorization: "Bearer key" },
+			{ ...hop, origin: elsewhere.url.origin, path: "/landed", client: null, authorization: null },
 		]);
 	});
 
@@ -78,9 +78,9 @@ describe("wrapFetchForOriginLockedHeaders", () => {
 		const elsewhere = serve(arrivals, () => undefined);
 		const lockedFetch = wrapFetchForOriginLockedHeaders(fetch, {
 			origin: "https://locked.example",
-			names: ["X-Partner-ID"],
+			names: ["X-Client-ID"],
 		});
-		const headers = { "x-partner-id": "part_test", Authorization: "Bearer key" };
+		const headers = { "x-client-id": "client_test", Authorization: "Bearer key" };
 
 		await lockedFetch(new Request(new URL("/request", elsewhere.url).href, { headers }));
 		await lockedFetch(new URL("/request-init", elsewhere.url).href, { headers });
@@ -88,12 +88,12 @@ describe("wrapFetchForOriginLockedHeaders", () => {
 		await lockedFetch(new URL("/manual", elsewhere.url), { headers, redirect: "manual" });
 		await lockedFetch(new URL("/error", elsewhere.url), { headers: new Headers(headers), redirect: "error" });
 
-		expect(arrivals.map(({ path, partner, authorization }) => ({ path, partner, authorization }))).toEqual([
-			{ path: "/request", partner: null, authorization: "Bearer key" },
-			{ path: "/request-init", partner: null, authorization: "Bearer key" },
-			{ path: "/request-with-init", partner: null, authorization: "Bearer key" },
-			{ path: "/manual", partner: null, authorization: "Bearer key" },
-			{ path: "/error", partner: null, authorization: "Bearer key" },
+		expect(arrivals.map(({ path, client, authorization }) => ({ path, client, authorization }))).toEqual([
+			{ path: "/request", client: null, authorization: "Bearer key" },
+			{ path: "/request-init", client: null, authorization: "Bearer key" },
+			{ path: "/request-with-init", client: null, authorization: "Bearer key" },
+			{ path: "/manual", client: null, authorization: "Bearer key" },
+			{ path: "/error", client: null, authorization: "Bearer key" },
 		]);
 	});
 

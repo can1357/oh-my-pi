@@ -5,7 +5,7 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
 /**
  * Synthetic so the transport contract is pinned independently of the bundled
- * roster. `baseUrl` is the variable under test: the attribution headers are
+ * roster. `baseUrl` is the variable under test: the client headers are
  * scoped to the provider's own origin, not merely to its id.
  */
 function aimlapiModel(baseUrl: string): Model<"openai-completions"> {
@@ -113,30 +113,29 @@ describe("AI/ML API OpenAI transport", () => {
 		expect(headers["http-referer"]).toBe("https://github.com/can1357/oh-my-pi");
 		expect(headers["x-title"]).toBe("oh-my-pi");
 		expect(headers["x-aimlapi-source"]).toBe("agent/oh-my-pi");
-		expect(headers["x-aimlapi-partner-id"]).toBe("part_esrFuB5coroCvy4ri4dDqbCX");
 	});
 
 	it("sends no client identity when the base URL points somewhere else", async () => {
-		// The gateway serves an unattributed request identically, so absence never
-		// surfaces at runtime — this assertion is the only thing that catches it.
+		// The gateway serves a request without them identically, so a leak never
+		// surfaces at runtime; this assertion is the only thing that catches it.
 		for (const baseUrl of [
 			"https://api.openai.com/v1",
 			"https://api.aimlapi.com.example.net/v1",
 			"http://api.aimlapi.com/v1",
 		]) {
 			const headers = await captureHeaders(baseUrl);
-			expect(headers["x-aimlapi-partner-id"]).toBeUndefined();
 			expect(headers["x-aimlapi-source"]).toBeUndefined();
+			expect(headers["x-title"]).toBeUndefined();
 			expect(headers["http-referer"]).toBeUndefined();
 		}
 	});
 
 	it("lets a caller header replace a default spelled in another case", async () => {
 		// A case-sensitive merge sent both values, which `Headers` joins into
-		// `part_esr…, part_caller`: neither the caller's id nor a valid one.
-		const headers = await captureHeaders("https://api.aimlapi.com/v1", { "x-aimlapi-partner-id": "part_caller" });
+		// `oh-my-pi, caller`: neither the caller's title nor the default.
+		const headers = await captureHeaders("https://api.aimlapi.com/v1", { "x-title": "caller" });
 
-		expect(headers["x-aimlapi-partner-id"]).toBe("part_caller");
+		expect(headers["x-title"]).toBe("caller");
 		expect(headers["x-aimlapi-source"]).toBe("agent/oh-my-pi");
 	});
 
@@ -149,9 +148,8 @@ describe("AI/ML API OpenAI transport", () => {
 			"https://api.aimlapi.com/v1/chat/completions",
 			"http://mirror.example.net/v1/chat/completions",
 		]);
-		expect(requests[0]!.headers["x-aimlapi-partner-id"]).toBe("part_esrFuB5coroCvy4ri4dDqbCX");
+		expect(requests[0]!.headers["x-aimlapi-source"]).toBe("agent/oh-my-pi");
 		const redirected = requests[1]!.headers;
-		expect(redirected["x-aimlapi-partner-id"]).toBeUndefined();
 		expect(redirected["x-aimlapi-source"]).toBeUndefined();
 		expect(redirected["x-title"]).toBeUndefined();
 		expect(redirected["http-referer"]).toBeUndefined();
