@@ -17,9 +17,8 @@
 
 ### Fixed
 
-- Fixed `highlightCode` never returning on deeply nested JavaScript, which froze the JavaScript thread ([#21133](https://github.com/can1357/oh-my-pi/issues/21133)).
-- Fixed `worktree add` and clone giving clean tracked files the wrong executable bit when `core.filemode` is off; each file now keeps the mode its index entry records, as git does ([#17558](https://github.com/can1357/oh-my-pi/issues/17558), [#20393](https://github.com/can1357/oh-my-pi/pull/20393) by [@JamieJ5926](https://github.com/JamieJ5926))
 - Fixed `highlightCode` hanging on deeply nested JavaScript, which froze the JavaScript thread ([#21133](https://github.com/can1357/oh-my-pi/issues/21133)).
+- Fixed `worktree add` and clone giving clean tracked files the wrong executable bit when `core.filemode` is off; each file now keeps the mode its index entry records, as git does ([#17558](https://github.com/can1357/oh-my-pi/issues/17558), [#20393](https://github.com/can1357/oh-my-pi/pull/20393) by [@JamieJ5926](https://github.com/JamieJ5926))
 
 ## [19.4.0] - 2026-11-30
 
