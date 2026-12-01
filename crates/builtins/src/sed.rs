@@ -8053,7 +8053,7 @@ impl NamedWriter {
 
 		let open_error =
 			|e: &io::Error| SedError::new(4, format!("couldn't open file {}: {}", path.display(), strip_errno(e)));
-		if let Some(error) = descriptor_directory_error(&path, paths) {
+		if let Some(error) = dropped_tail_error(&path, paths) {
 			return Err(open_error(&error));
 		}
 		let target = match DescriptorPath::parse(&path) {
@@ -8156,31 +8156,73 @@ impl Drop for NamedWriter {
 }
 
 /// Why `w` cannot open `path` when it ends in `/` or `/.` and resolving drops
-/// that tail, which for a local Unix path happens only for one of the shell's
-/// descriptors (`/dev/stdout/`, `/dev/fd/3/.`): as GNU's open does, it refuses
-/// to create a name ending in `/`, and `.` needs the descriptor's file to be a
-/// directory. `/dev/tty` is a file in every process, though the shell resolves
-/// it only when its stdin is a terminal, so `.` after it asks `/dev/tty`
+/// that tail. Resolving drops it from the name of a shell descriptor on every
+/// platform (`/dev/stdout/` and `/dev/fd/3/.` become the descriptor's own
+/// path), on Windows from a name under `/tmp`, which the shell maps to the
+/// temporary directory, and from a `/.` after a name when the working
+/// directory is a URL. Anywhere else the tail stays and the open answers for
 /// itself.
-fn descriptor_directory_error(path: &Path, paths: &ShellPaths) -> Option<io::Error> {
+///
+/// As GNU's open does, this refuses to create a name ending in `/` with `Is a
+/// directory`, but only once the name can be looked up in its parent: a parent
+/// whose lookup fails gives its own error (`No such file or directory`, `Not a
+/// directory`), and so does a lookup of the name in it that the parent refuses
+/// (`Permission denied`). `.` needs the name to be a directory, so it is the
+/// name that is looked up. `/dev/tty` is a file in every process, though the
+/// shell resolves it only when its stdin is a terminal, so `.` after it asks
+/// `/dev/tty` itself.
+///
+/// The parent of a descriptor's name (`/dev`, `/dev/fd`, `/proc/self/fd`) is
+/// the host's own directory on Unix, and a host without `/proc` answers
+/// `No such file or directory` for `/proc/self/fd/N/`. On Windows the shell
+/// never uses it: `/dev` resolves to `\dev` on the working directory's drive,
+/// so a host that has none says nothing about the name, and the descriptor
+/// keeps `Is a directory`.
+fn dropped_tail_error(path: &Path, paths: &ShellPaths) -> Option<io::Error> {
 	let dot = directory_tail(path)?;
 	let resolved = paths.resolve(path);
 	if directory_tail(&resolved).is_some() {
 		return None;
 	}
 	let is_directory = || io::Error::new(io::ErrorKind::IsADirectory, "Is a directory");
-	if !dot {
-		return Some(is_directory());
+	let not_a_directory = || io::Error::new(io::ErrorKind::NotADirectory, "Not a directory");
+	let fs = paths.fs();
+	if dot {
+		let file = match DescriptorPath::parse(&paths.resolve_link(path)) {
+			Some(DescriptorPath::Terminal) => PathBuf::from("/dev/tty"),
+			_ => resolved,
+		};
+		return Some(match fs.metadata(&file) {
+			Ok(metadata) if metadata.is_dir() => is_directory(),
+			Ok(_) => not_a_directory(),
+			Err(error) => error,
+		});
 	}
-	let file = match DescriptorPath::parse(&paths.resolve_link(path)) {
-		Some(DescriptorPath::Terminal) => Path::new("/dev/tty"),
-		_ => resolved.as_path(),
-	};
-	Some(match paths.fs().metadata(file) {
-		Ok(metadata) if metadata.is_dir() => is_directory(),
-		Ok(_) => io::Error::new(io::ErrorKind::NotADirectory, "Not a directory"),
-		Err(error) => error,
-	})
+
+	// The parent as written, resolved as the shell resolves any name: for
+	// `/dev/stdout/` it is `/dev`, not the descriptor's own path.
+	let mut names = path.components();
+	let name = names.next_back();
+	let parent = paths.resolve(names.as_path());
+	match fs.metadata(&parent) {
+		Ok(metadata) if metadata.is_dir() => {},
+		Ok(_) => return Some(not_a_directory()),
+		Err(error)
+			if cfg!(windows)
+				&& error.kind() == io::ErrorKind::NotFound
+				&& DescriptorPath::parse(path).is_some() =>
+		{
+			return Some(is_directory());
+		},
+		Err(error) => return Some(error),
+	}
+	// Then the name in its parent: only a refused lookup is an answer. Any
+	// other outcome, even that there is no such entry, leaves a name to create,
+	// which is refused as a directory.
+	let refused = name
+		.and_then(|name| fs.symlink_metadata(parent.join(name)).err())
+		.filter(|error| error.kind() == io::ErrorKind::PermissionDenied);
+	Some(refused.unwrap_or_else(is_directory))
 }
 
 /// Whether `path` ends in `/` or `/.` names (`d/`, `d/./`), and if so whether
