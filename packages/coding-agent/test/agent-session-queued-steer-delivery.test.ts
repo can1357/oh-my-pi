@@ -23,7 +23,7 @@ import { type CustomMessage, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-ag
 import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgPrewalkAuto } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { tagImageAttachmentSource } from "@oh-my-pi/pi-coding-agent/utils/image-source";
-import { AUTO_THINKING, resolveProvisionalAutoLevel } from "@oh-my-pi/pi-tui/thinking";
+import { AUTO_THINKING, resolveProvisionalAutoLevel } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import { withTimeout } from "@oh-my-pi/pi-utils";
 import manualContinuePrompt from "../src/prompts/system/manual-continue.md" with { type: "text" };
 import { useSessionHarness } from "./helpers/agent-session-9";
