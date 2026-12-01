@@ -12235,9 +12235,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *   3. the host's built-in slash commands, when it lends a runner: one with a text-mode handler
 	 *      runs with the hooks the host gives its own typed input; a TUI-only one answers
 	 *      `terminal-only`;
-	 *   4. everything else through {@link prompt}, which runs extension and custom commands,
-	 *      expands file slash commands and prompt templates, and submits any other text, slash
-	 *      text that names no command (`/nosuch`, a path like `/var/log/app.log`) included.
+	 *   4. everything else through {@link prompt}, which runs extension and custom commands (in a
+	 *      subagent, the built-ins it owns before them), expands file slash commands and prompt
+	 *      templates, and submits any other text, slash text that names no command (`/nosuch`, a
+	 *      path like `/var/log/app.log`) included.
 	 */
 	async #sendExpandedUserInput(
 		text: string,
@@ -12285,8 +12286,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return { handled: "command", ...(result?.agentInvoked === true && { agentInvoked: true }), ...output };
 		}
 
-		// prompt() answers `false` only when an extension or custom command handled the text locally;
-		// a drop rejects with PromptDroppedError. A built-in that hands back prompt text submits it here.
+		// prompt() answers `false` when an extension or custom command handled the text locally, or
+		// when a subagent ran a built-in it owns; a drop rejects with PromptDroppedError. A built-in
+		// that hands back prompt text submits it here.
 		const submitted = await this.prompt(result && "prompt" in result ? result.prompt : text, {
 			attribution,
 			images,

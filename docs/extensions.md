@@ -444,8 +444,10 @@ person's text can tell a command from a submitted prompt:
 | `"skill"` | `/skill:<name>` was submitted as the skill prompt message, carrying the `tag`. |
 | `"terminal-only"` | A built-in only the interactive terminal runs; nothing was sent. |
 
-A built-in that ran also answers `output` (what it printed) and `agentInvoked: true`
-when it started a turn without submitting a message, as `/retry` does.
+A built-in that ran in the TUI, RPC or ACP also answers `output` (what it printed) and
+`agentInvoked: true` when it started a turn without submitting a message, as `/retry`
+does. A subagent's own built-in answers `"command"` with neither: it prints into the
+subagent's transcript.
 
 A message the session drops before the agent sees it still rejects with
 `PromptDroppedError`, whichever form sent it; nothing was submitted or persisted, so

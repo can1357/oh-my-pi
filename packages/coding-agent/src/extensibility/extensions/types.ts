@@ -2269,8 +2269,9 @@ export interface ExtensionAPI {
 	 *  Rejects with `PromptDroppedError` if the message was not admitted (e.g. abort or cost cap).
 	 *
 	 *  `expand` instead runs the text as typed input: extension `input` handlers see it first (with
-	 *  `source: "extension"`), then `/skill:<name>`, extension and custom commands, file slash commands
-	 *  and prompt templates are handled as commands, and anything left is submitted as a user message;
+	 *  `source: "extension"`), then `/skill:<name>`, built-in slash commands (in the TUI, RPC and ACP;
+	 *  in a subagent, the ones it owns), extension and custom commands, file slash commands and prompt
+	 *  templates are handled as commands, and anything left is submitted as a user message;
 	 *  `deliverAs` is then the submitted prompt's streaming behavior, as for typed input. `tag` is
 	 *  recorded on the message the call submits, so a caller can match it on `message_start`/`message_end`.
 	 *  Resolves with how the text was handled; see {@link SendUserMessageResult}. */

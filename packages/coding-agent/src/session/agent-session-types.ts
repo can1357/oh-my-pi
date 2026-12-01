@@ -589,7 +589,8 @@ export interface SendUserMessageOptions {
 	/** Explicit billing/initiator attribution. */
 	attribution?: MessageAttribution;
 	/** Run the text as typed input rather than sending it verbatim: extension `input` handlers see
-	 *  it first (`source: "extension"`), then `/skill:<name>`, extension and custom commands, file
+	 *  it first (`source: "extension"`), then `/skill:<name>`, built-in slash commands (the host's,
+	 *  when it lends a runner; in a subagent, the ones it owns), extension and custom commands, file
 	 *  slash commands and prompt templates are handled as they are for typed input, and anything
 	 *  left is submitted as a user message. */
 	expand?: boolean;
@@ -603,16 +604,18 @@ export interface SendUserMessageOptions {
  * the agent sees it rejects the call with `PromptDroppedError` instead.
  * - `prompt`: submitted as a user message (plain text, a prompt template, a file slash command, or
  *   slash text that names no command); the message carries the caller's `tag`.
- * - `command`: handled locally and submitted nothing itself: an extension or custom command ran, an
- *   extension `input` handler consumed the text, or no text was left to send.
+ * - `command`: handled locally and submitted nothing itself: a built-in, extension or custom command
+ *   ran, an extension `input` handler consumed the text, or no text was left to send.
  * - `skill`: `/skill:<name>` was submitted as the user's skill prompt message, carrying the `tag`.
  * - `terminal-only`: a built-in slash command only the interactive terminal runs; nothing ran.
  */
 export interface SendUserMessageResult {
 	handled: "prompt" | "command" | "skill" | "terminal-only";
-	/** Text a built-in slash command printed, when it printed any. */
+	/** Text a built-in printed when the host's runner ran it, if it printed any. A subagent's own
+	 *  built-in prints into the subagent's transcript instead and answers none. */
 	output?: string;
-	/** True when a `command` started an agent turn without submitting a message, as `/retry` does. */
+	/** True when a built-in the host's runner ran started an agent turn without submitting a
+	 *  message, as `/retry` does. */
 	agentInvoked?: boolean;
 }
 
@@ -620,7 +623,7 @@ export interface SendUserMessageResult {
 export interface SendUserMessageHost {
 	/** Runs the text as one of the host's built-in slash commands, reporting where its typed ones
 	 *  report. Without it (subagents, print mode, an SDK embedder that passes none) built-in names go
-	 *  through the prompt flow, as `prompt()` sends them. */
+	 *  through the prompt flow, which runs no built-in but those a subagent owns. */
 	runBuiltinSlashCommand?: BuiltinSlashCommandRunner;
 }
 
