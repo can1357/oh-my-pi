@@ -281,7 +281,14 @@ class FakeNativeSession implements NativeDesktopSession {
 	): Promise<DesktopDragResult | null | void> {
 		return this.dragSelection ? { selection: this.dragSelection } : null;
 	}
-	async scroll(): Promise<void> {}
+	async scroll(
+		_target: string,
+		_x: number,
+		_y: number,
+		_dx: number,
+		_dy: number,
+		_opts?: PointerOptions | null,
+	): Promise<void> {}
 	async typeText(_target: string, _text: string, _opts?: PointerOptions | null): Promise<DesktopTypeResult | void> {}
 	async keyChord(_target: string, _keys: string[], _opts?: PointerOptions | null): Promise<void> {}
 	async raiseWindow(_windowId: string): Promise<void> {}
@@ -3483,7 +3490,7 @@ describe("computer background fallback", () => {
 		}
 		const native = new ScrollSession();
 		const result = await run(native, 'await (await desktop.window("42")).scroll(1, 2, { dy: 3 })', "fallback");
-		const [text, ...rest] = texts(result);
+		const [text, ...rest] = textsOf(result);
 		expect(rest).toEqual([]);
 		// One notice: the refusal's reason, the rerun delivered, no unsent claim.
 		expect(text).toContain("UI Automation unavailable (provider gone)");
