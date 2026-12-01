@@ -229,6 +229,11 @@ function mapCachedBlock<T>(
 	map: (line: SourceLine) => T,
 ): T[] | undefined {
 	if (firstBreak < 0 || code.length >= HIGHLIGHT_CACHE_SIZE) return undefined;
+	// The loaded addon can predate this tree's `HighlightStream.preview`: a workspace tree
+	// runs its previous release's addon by design (see the loader's `validateLoadedBindings`),
+	// whose `missingNativeExport` guard covers exports, not methods. Without a provisional
+	// tail there is no block to reuse: the caller highlights from scratch.
+	if (typeof HighlightStream.prototype.preview !== "function") return undefined;
 	const { key, block: previous } = sourceSlot(`${lang}\0${code.slice(0, firstBreak)}`, code);
 	let block = previous;
 	if (block?.text === code) {

@@ -66,25 +66,46 @@ describe("highlighting", () => {
 		}
 	});
 
-	it("parses only new lines when alternating previews share a header", () => {
-		const header = 'import { read } from "./parallel";\n';
-		const prefixes = [`${header}/* inside a comment\n`, `${header}const ready = true;\n`];
-		const delta = "const next = 1;\n";
-		const frames = prefixes.map(prefix => `${prefix}${delta}unfinished`);
-		const expected = frames.map(code => {
-			const fresh = new Highlighter("typescript");
-			return [...fresh.push(code), ...fresh.finish()].map(row => renderSpans(row, theme));
-		});
+	// Incremental parsing needs the addon's provisional-tail preview.
+	it.skipIf(typeof HighlightStream.prototype.preview !== "function")(
+		"parses only new lines when alternating previews share a header",
+		() => {
+			const header = 'import { read } from "./parallel";\n';
+			const prefixes = [`${header}/* inside a comment\n`, `${header}const ready = true;\n`];
+			const delta = "const next = 1;\n";
+			const frames = prefixes.map(prefix => `${prefix}${delta}unfinished`);
+			const expected = frames.map(code => {
+				const fresh = new Highlighter("typescript");
+				return [...fresh.push(code), ...fresh.finish()].map(row => renderSpans(row, theme));
+			});
 
-		for (const prefix of prefixes) highlightCode(`${prefix}pending`, "typescript", theme);
-		// This shorter preview's committed header also matches both frames.
-		highlightCode(`${header}pending`, "typescript", theme);
-		const push = spyOn(HighlightStream.prototype, "push");
+			for (const prefix of prefixes) highlightCode(`${prefix}pending`, "typescript", theme);
+			// This shorter preview's committed header also matches both frames.
+			highlightCode(`${header}pending`, "typescript", theme);
+			const push = spyOn(HighlightStream.prototype, "push");
+			try {
+				expect(frames.map(code => highlightCode(code, "typescript", theme))).toEqual(expected);
+				expect(push.mock.calls.map(([chunk]) => chunk)).toEqual([delta, delta]);
+			} finally {
+				push.mockRestore();
+			}
+		},
+	);
+
+	it("highlights from scratch when the loaded addon's HighlightStream predates preview", () => {
+		const proto = HighlightStream.prototype as { preview?: unknown };
+		const original = Object.getOwnPropertyDescriptor(proto, "preview");
+		// The previous release's addon: `push` and `supported`, no `preview`.
+		Object.defineProperty(proto, "preview", { value: undefined, configurable: true, writable: true });
 		try {
-			expect(frames.map(code => highlightCode(code, "typescript", theme))).toEqual(expected);
-			expect(push.mock.calls.map(([chunk]) => chunk)).toEqual([delta, delta]);
+			const code = "const x = 1;\n/* open\nstill open";
+			const fresh = new Highlighter("typescript");
+			const spans = [...fresh.push(code), ...fresh.finish()];
+			expect(highlightSpans(code, "typescript")).toEqual(spans);
+			expect(highlightCode(code, "typescript", theme)).toEqual(spans.map(row => renderSpans(row, theme)));
 		} finally {
-			push.mockRestore();
+			if (original) Object.defineProperty(proto, "preview", original);
+			else delete proto.preview;
 		}
 	});
 
