@@ -4,6 +4,7 @@ import { InternalUrlRouter, posixCksum, RemoteEditConflictError } from "../../in
 import type {
 	InternalResource,
 	InternalUrl,
+	InternalWriteResult,
 	ProtocolHandler,
 	RemoteEditHooks,
 	ResolveContext,
@@ -39,7 +40,7 @@ export function isRpcHostUriResult(value: unknown): value is RpcHostUriResult {
 class RpcHostUriProtocolHandler implements ProtocolHandler {
 	readonly scheme: string;
 	readonly spec: SchemeSpec;
-	readonly write?: (url: InternalUrl, content: string, context?: WriteContext) => Promise<void>;
+	readonly write?: (url: InternalUrl, content: string, context?: WriteContext) => Promise<InternalWriteResult | void>;
 	readonly edit?: RemoteEditHooks;
 	readonly #bridge: RpcHostUriBridge;
 
@@ -202,10 +203,18 @@ export class RpcHostUriBridge {
 		};
 	}
 
-	async requestWrite(_scheme: string, url: InternalUrl, content: string, context?: WriteContext): Promise<void> {
+	async requestWrite(
+		_scheme: string,
+		url: InternalUrl,
+		content: string,
+		context?: WriteContext,
+	): Promise<InternalWriteResult | void> {
 		const result = await this.#dispatch("write", url.href, content, context?.signal);
 		if (result.isError) {
 			throw new Error(result.error || result.content || `Host URI write failed for ${url.href}`);
+		}
+		if (typeof result.content === "string") {
+			return { content: [{ type: "text", text: result.content }] };
 		}
 	}
 
