@@ -3,11 +3,10 @@ import * as path from "node:path";
 import { type ApiKeyResolver, completeSimple, retryTransientCompletion } from "@oh-my-pi/pi-ai";
 import { hostMatchesUrl } from "@oh-my-pi/pi-catalog/hosts";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
-import type { Mnemopi } from "@oh-my-pi/pi-mnemopi";
 import type { MnemopiLlmCompleteOptions } from "@oh-my-pi/pi-mnemopi/core/runtime-options";
 import type * as MnemopiDiagnoseNs from "@oh-my-pi/pi-mnemopi/diagnose";
 import type { DiagnosticSummary } from "@oh-my-pi/pi-mnemopi/diagnose";
-import { logger, prompt, withLoopPhase } from "@oh-my-pi/pi-utils";
+import { logger, withLoopPhase } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
 import { roleCandidatePool } from "../config/model-roles";
@@ -23,12 +22,11 @@ import type {
 } from "../memory-backend/types";
 import memoryConsolidationPrompt from "../prompts/system/memory-consolidation-system.md" with { type: "text" };
 import memoryExtractionPrompt from "../prompts/system/memory-extraction-system.md" with { type: "text" };
-import mnemopiInstructions from "../prompts/system/mnemopi-instructions.md" with { type: "text" };
 import type { AgentSession } from "../session/agent-session";
 import { tinyModelClient } from "../tiny/title-client";
 import { unmeteredMessage } from "../utils/title-generator";
-import { shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
-import { concreteThinkingLevel, shouldDisableReasoning, toReasoningEffort } from "@oh-my-pi/pi-tui/thinking";
+import { shortenPath } from "../utils/render-utils";
+import { concreteThinkingLevel, shouldDisableReasoning, toReasoningEffort } from "../thinking/levels";
 import {
 	loadMnemopiConfig,
 	type MnemopiBackendConfig,
@@ -45,7 +43,8 @@ import {
 	type MnemopiBankStats,
 	MnemopiSessionState,
 	type MnemopiSessionStateApi,
-	requireMnemopi,
+	openBankMemory,
+	renderMnemopiInstructions,
 	requireMnemopiCore,
 	setMnemopiSessionState,
 } from "./state";
@@ -159,11 +158,12 @@ export const mnemopiBackend: MemoryBackend = {
 		}
 	},
 
-	async buildDeveloperInstructions(_agentDir, _cwd, settings, session): Promise<string | undefined> {
+	async buildDeveloperInstructions(_agentDir, _cwd, settings, session, taskDepth): Promise<string | undefined> {
 		return withLoopPhase("mnemopi.recall", () => {
 			const state = getMnemopiSessionState(session);
 			const primary = state?.aliasOf ?? state;
-			const parts = [prompt.render(mnemopiInstructions)];
+			const subagent = (taskDepth ?? 0) > 0 || state?.aliasOf !== undefined;
+			const parts = [renderMnemopiInstructions(settings, subagent)];
 			if (primary?.lastRecallSnippet) parts.push(primary.lastRecallSnippet);
 			const rendered = parts.join("\n\n").trim();
 			if (!rendered) return undefined;
@@ -358,35 +358,13 @@ function collectBankStats(agentDir: string, session: AgentSession | undefined): 
 	if (!session) return [];
 	const config = loadMnemopiConfig(session.settings, agentDir);
 	const owned = withLoopPhase("mnemopi.open", () =>
-		getMnemopiScopedBanks(config).map(bank => ({ bank, memory: createStatsMemory(config, bank) })),
+		getMnemopiScopedBanks(config).map(bank => ({ bank, memory: openBankMemory(config, bank, { reconcile: false }) })),
 	);
 	try {
 		return owned.map(({ bank, memory }) => ({ bank, stats: memory.getStats() }));
 	} finally {
 		for (const { memory } of owned) memory.close();
 	}
-}
-
-function createStatsMemory(config: MnemopiBackendConfig, bank: string): Mnemopi {
-	const providerOptions = config.providerOptions as Record<string, unknown>;
-	const { Mnemopi } = requireMnemopi();
-	return new Mnemopi({
-		dbPath: resolveBankDbPath(config, bank),
-		bank,
-		sessionId: bank,
-		authorId: "coding-agent",
-		authorType: "agent",
-		channelId: bank,
-		...providerOptions,
-		reconcile: false,
-	} as ConstructorParameters<typeof Mnemopi>[0]);
-}
-
-function resolveBankDbPath(config: MnemopiBackendConfig, bank: string): string {
-	const sharedBank = config.globalBank ?? config.baseBank ?? "default";
-	if (bank === sharedBank) return config.dbPath;
-	const { BankManager } = requireMnemopiCore();
-	return new BankManager(path.dirname(config.dbPath)).getBankDbPath(bank);
 }
 
 function renderMnemopiStats(banks: readonly MnemopiBankStats[]): string {

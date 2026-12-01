@@ -1,26 +1,23 @@
 /**
- * The Tern tab's request log: fetch/XHR records the page-world capture script
- * reports, plus navigation responses from Tern's `response` events, bounded
- * like the Chromium log. Bodies of fetch/XHR responses stay in the page until
- * asked for; navigation bodies are not observable.
+ * The Tern tab's request log: fetch/XHR records the page-world capture script reports, plus navigation responses from
+ * Tern's `response` events, bounded like the Chromium log. Fetch/XHR bodies stay in the page until asked for;
+ * navigation bodies are not observable.
  *
- * A server that lists `network` in its welcome (omp's WebKit host) reports
- * every resource load itself, as `request` / `response` / `requestFinished` /
- * `requestFailed` events. Those are then the log's only source for loads that
- * reach the network: of what a capture script reports, only the requests it
- * answered itself (a fulfilling or aborting route, offline emulation) are
- * recorded, since the engine never saw them. Natively observed loads have no
- * body store and no request body size; their response body size is the
- * Content-Length the response declared, unknown without one.
+ * A server listing `network` in its welcome (omp's WebKit host) reports every resource load itself (`request` /
+ * `response` / `requestFinished` / `requestFailed` events), the log's only source for loads that reach the network:
+ * of the capture script's reports, only requests it answered itself (a fulfilling or aborting route, offline
+ * emulation) are recorded. Natively observed loads have no body store and no request body size; their response body
+ * size is the declared Content-Length, unknown without one.
  */
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "../../tool-errors";
 import {
+	assertHarStartable,
 	buildHarEntry,
 	buildHarLog,
-	cloneRouteOptions,
+	describeRoute,
 	globToRegExp,
 	type HarContentPolicy,
-	matchesRequest,
+	listRequests,
 	type NetworkPattern,
 	type NetworkRequestDetail,
 	type NetworkRequestRecord,
@@ -28,7 +25,6 @@ import {
 	type NetworkResponseBody,
 	type NetworkRouteDescription,
 	type NetworkRouteOptions,
-	normalizeLimit,
 	normalizeRouteOptions,
 	REQUEST_LOG_LIMIT,
 	routeFulfills,
@@ -49,7 +45,6 @@ export interface TernRequestEntry extends NetworkRequestRecord {
 	frame?: string | null;
 	/** Order in which its response (or failure) arrived; absent while in flight. */
 	settledSeq?: number;
-	/** Response status text. */
 	statusText?: string;
 	/** Whether a route answered it. */
 	routed?: boolean;
@@ -68,13 +63,18 @@ export type TernBodyLoader = (entry: TernRequestEntry) => Promise<NetworkRespons
 function headerRecord(value: unknown): Record<string, string> {
 	const out: Record<string, string> = {};
 	if (!value || typeof value !== "object") return out;
-	const record = value as Record<string, unknown>;
-	for (const key in record) {
+	for (const [key, raw] of Object.entries(value)) {
 		const name = key.toLowerCase();
-		const text = String(record[key]);
-		out[name] = out[name] === undefined ? text : `${out[name]}, ${text}`;
+		out[name] = out[name] === undefined ? String(raw) : `${out[name]}, ${String(raw)}`;
 	}
 	return out;
+}
+
+/** An event's response headers, with its `mime` standing in for a missing Content-Type. */
+function responseHeaderRecord(event: Record<string, unknown>, mime: string | undefined): Record<string, string> {
+	const headers = headerRecord(event.headers);
+	if (mime && !headers["content-type"]) headers["content-type"] = mime;
+	return headers;
 }
 
 /** Puppeteer resource types by the request's `Sec-Fetch-Dest`. */
@@ -94,15 +94,10 @@ const TYPE_BY_FETCH_DEST: Record<string, string> = {
 };
 
 /**
- * The Puppeteer resource type of a natively observed load. The engine names
- * none: the main document is known, the rest is read off the request's
- * `Sec-Fetch-Dest`, else off the response's MIME type. WebKit sends
- * `Sec-Fetch-Dest` to potentially trustworthy origins only; to the others
- * (plain http off this machine) it marks a frame's document request with
- * `Upgrade-Insecure-Requests` instead, so only such a request is a
- * `subdocument`, and an HTML answer to any other request (an API that answers
- * `text/html`) is `fetch`. `fetch` also stands for XHR, which the engine does
- * not tell apart.
+ * The Puppeteer resource type of a natively observed load, which the engine does not name: the main document is
+ * known, the rest is read off `Sec-Fetch-Dest`, else the response's MIME type. WebKit sends `Sec-Fetch-Dest` to
+ * potentially trustworthy origins only; to others it marks a frame's document request `Upgrade-Insecure-Requests`, so
+ * only such a request is a `subdocument` and any other HTML answer is `fetch` (which also stands for XHR).
  */
 function nativeResourceType(main: boolean, requestHeaders: Record<string, string>, mime: string | undefined): string {
 	if (main) return "document";
@@ -128,6 +123,15 @@ const ROUTABLE_TYPES: Record<string, true> = { fetch: true, xhr: true };
 
 function num(value: unknown): number | undefined {
 	return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function str(value: unknown, fallback: string): string {
+	return typeof value === "string" ? value : fallback;
+}
+
+/** `value` when a non-empty string. */
+function text(value: unknown): string | undefined {
+	return typeof value === "string" && value ? value : undefined;
 }
 
 /** Request log, routes and HAR recording of one Tern tab. */
@@ -159,10 +163,7 @@ export class TernNetworkLog {
 		return this.#nativeInflight.size;
 	}
 
-	/**
-	 * Forget which native loads are running: a new document replaced the one
-	 * that made them, or the server dropped events (their ends may be among them).
-	 */
+	/** Forget which native loads are running: a new document replaced their maker, or the server dropped events. */
 	forgetInflight(): void {
 		this.#nativeInflight.clear();
 	}
@@ -178,9 +179,8 @@ export class TernNetworkLog {
 	}
 
 	/**
-	 * Record a capture-script network message (`kind` = request/response/requestfailed).
-	 * Returns whether it entered the log: on a native server only a request the
-	 * capture answered itself (`local`) does, once that answer arrives.
+	 * Record a capture-script network message (`kind` = request/response/requestfailed). Returns whether it entered the
+	 * log: on a native server only a request the capture answered itself (`local`) does, once that answer arrives.
 	 */
 	ingestPageMessage(message: Record<string, unknown>): boolean {
 		if (!this.#native) {
@@ -204,33 +204,30 @@ export class TernNetworkLog {
 		return true;
 	}
 
-	/**
-	 * Record one native network event (`request`, `response` with an `id`,
-	 * `requestFinished`, `requestFailed`) of a server that lists `network`.
-	 * Returns the record when the event is its failure.
-	 */
+	/** Record one native network event of a server that lists `network`; returns the record when it is its failure. */
 	ingestNative(event: Record<string, unknown>): TernRequestEntry | undefined {
 		const id = num(event.id);
 		if (id === undefined) return undefined;
 		const ts = num(event.ts) ?? Date.now();
-		// A load whose `request` event was lost to the server's event ring still gets a record. The engine
-		// reports no request bodies: their sizes stay unknown.
-		const entryFor = (): TernRequestEntry =>
-			this.#byNativeId.get(id) ??
+		const main = event.main === true;
+		const url = str(event.url, "");
+		// The engine reports no request bodies: their sizes stay unknown.
+		const pushNative = (method: string, requestHeaders: Record<string, string>) =>
 			this.#push({
 				nativeId: id,
 				ts,
-				method: "GET",
-				url: typeof event.url === "string" ? event.url : "",
-				resourceType: nativeResourceType(event.main === true, {}, undefined),
-				requestHeaders: {},
+				method,
+				url,
+				resourceType: nativeResourceType(main, requestHeaders, undefined),
+				requestHeaders,
 				sizes: {},
 			});
+		// A load whose `request` event was lost to the server's event ring still gets a record.
+		const entryFor = (): TernRequestEntry => this.#byNativeId.get(id) ?? pushNative("GET", {});
 		switch (event.type) {
 			case "request": {
 				const headers = headerRecord(event.headers);
 				const method = typeof event.method === "string" ? event.method.toUpperCase() : "GET";
-				const url = typeof event.url === "string" ? event.url : "";
 				const known = this.#byNativeId.get(id);
 				if (known) {
 					// The same load asking again: a redirect.
@@ -238,30 +235,20 @@ export class TernNetworkLog {
 					known.method = method;
 					known.requestHeaders = headers;
 				} else {
-					this.#push({
-						nativeId: id,
-						ts,
-						method,
-						url,
-						resourceType: nativeResourceType(event.main === true, headers, undefined),
-						requestHeaders: headers,
-						sizes: {},
-					});
+					pushNative(method, headers);
 				}
 				this.#nativeInflight.add(id);
 				return undefined;
 			}
 			case "response": {
 				const entry = entryFor();
-				const headers = headerRecord(event.headers);
-				const mime = typeof event.mime === "string" && event.mime ? event.mime : undefined;
-				if (mime && !headers["content-type"]) headers["content-type"] = mime;
+				const mime = text(event.mime);
 				entry.status = num(event.status) ?? 0;
 				entry.ok = entry.status >= 200 && entry.status < 300;
-				entry.responseHeaders = headers;
-				if (typeof event.url === "string" && event.url) entry.url = event.url;
-				if (entry.resourceType === "other" || event.main === true) {
-					entry.resourceType = nativeResourceType(event.main === true, entry.requestHeaders, mime);
+				entry.responseHeaders = responseHeaderRecord(event, mime);
+				if (url) entry.url = url;
+				if (entry.resourceType === "other" || main) {
+					entry.resourceType = nativeResourceType(main, entry.requestHeaders, mime);
 				}
 				entry.settledSeq ??= ++this.#settled;
 				return undefined;
@@ -270,8 +257,7 @@ export class TernNetworkLog {
 				const entry = this.#byNativeId.get(id);
 				this.#nativeInflight.delete(id);
 				if (!entry) return undefined;
-				// The length the response declared (Content-Length), which the engine also gives as 0 for one that
-				// declared none: that size stays unknown.
+				// The declared Content-Length, which the engine gives as 0 for one that declared none (size unknown).
 				const length = num(event.length);
 				if (length !== undefined && (length > 0 || entry.responseHeaders?.["content-length"] !== undefined)) {
 					entry.sizes.responseBody = length;
@@ -283,7 +269,7 @@ export class TernNetworkLog {
 			case "requestFailed": {
 				const entry = entryFor();
 				this.#nativeInflight.delete(id);
-				entry.failureText = typeof event.error === "string" && event.error ? event.error : "request failed";
+				entry.failureText = text(event.error) ?? "request failed";
 				entry.settledSeq ??= ++this.#settled;
 				return entry;
 			}
@@ -301,9 +287,9 @@ export class TernNetworkLog {
 					pageId: id,
 					frame: typeof message.frame === "string" ? message.frame : null,
 					ts,
-					method: typeof message.method === "string" ? message.method : "GET",
-					url: typeof message.url === "string" ? message.url : "",
-					resourceType: typeof message.resourceType === "string" ? message.resourceType : "fetch",
+					method: str(message.method, "GET"),
+					url: str(message.url, ""),
+					resourceType: str(message.resourceType, "fetch"),
 					requestHeaders: headerRecord(message.headers),
 					sizes: { requestBody: num(message.bodySize) ?? 0 },
 				});
@@ -314,35 +300,27 @@ export class TernNetworkLog {
 				if (!entry) return;
 				entry.status = num(message.status);
 				entry.ok = entry.status !== undefined && entry.status >= 200 && entry.status < 300;
-				entry.statusText = typeof message.statusText === "string" ? message.statusText : "";
+				entry.statusText = str(message.statusText, "");
 				entry.responseHeaders = headerRecord(message.headers);
 				entry.durationMs = num(message.durationMs);
 				entry.routed = message.routed === true;
 				entry.settledSeq = ++this.#settled;
-				if (typeof message.url === "string" && message.url) entry.url = message.url;
+				entry.url = text(message.url) ?? entry.url;
 				const length = Number(entry.responseHeaders["content-length"]);
 				if (Number.isFinite(length) && length >= 0) entry.sizes.responseBody = length;
 				return;
 			}
 			case "requestfailed": {
 				const entry = id ? this.#byPageId.get(id) : undefined;
+				const failureText = str(message.error, "request failed");
 				if (entry) {
-					entry.failureText = typeof message.error === "string" ? message.error : "request failed";
+					entry.failureText = failureText;
 					entry.durationMs = num(message.durationMs);
 					entry.settledSeq = ++this.#settled;
 					return;
 				}
 				// A subresource the page saw fail (img/script/link error event).
-				this.#push({
-					ts,
-					method: "GET",
-					url: typeof message.url === "string" ? message.url : "",
-					resourceType: typeof message.resourceType === "string" ? message.resourceType : "other",
-					requestHeaders: {},
-					sizes: { requestBody: 0 },
-					failureText: typeof message.error === "string" ? message.error : "request failed",
-					settledSeq: ++this.#settled,
-				});
+				this.#pushSettled(str(message.url, ""), str(message.resourceType, "other"), { failureText }, ts);
 				return;
 			}
 		}
@@ -351,33 +329,32 @@ export class TernNetworkLog {
 	/** Record a navigation response Tern reported (`main`: the main frame's document). */
 	ingestNavigationResponse(event: Record<string, unknown>): TernRequestEntry {
 		const status = num(event.status) ?? 0;
-		const headers = headerRecord(event.headers);
-		const mime = typeof event.mime === "string" ? event.mime : undefined;
-		if (mime && !headers["content-type"]) headers["content-type"] = mime;
-		return this.#push({
-			ts: Date.now(),
-			method: "GET",
-			url: typeof event.url === "string" ? event.url : "",
-			resourceType: event.main === false ? "subdocument" : "document",
-			requestHeaders: {},
-			status,
-			ok: status >= 200 && status < 300,
-			responseHeaders: headers,
-			sizes: { requestBody: 0 },
-			settledSeq: ++this.#settled,
-		});
+		const responseHeaders = responseHeaderRecord(event, typeof event.mime === "string" ? event.mime : undefined);
+		const ok = status >= 200 && status < 300;
+		const resourceType = event.main === false ? "subdocument" : "document";
+		return this.#pushSettled(str(event.url, ""), resourceType, { status, ok, responseHeaders });
 	}
 
 	/** Record a navigation Tern's allowlist blocked. */
 	ingestBlocked(url: string): void {
-		this.#push({
-			ts: Date.now(),
+		this.#pushSettled(url, "document", { failureText: "blocked by allowed_domains" });
+	}
+
+	/** Record a bodiless GET that already settled. */
+	#pushSettled(
+		url: string,
+		resourceType: string,
+		fields: Partial<TernRequestEntry>,
+		ts = Date.now(),
+	): TernRequestEntry {
+		return this.#push({
+			ts,
 			method: "GET",
 			url,
-			resourceType: "document",
+			resourceType,
 			requestHeaders: {},
 			sizes: { requestBody: 0 },
-			failureText: "blocked by allowed_domains",
+			...fields,
 			settledSeq: ++this.#settled,
 		});
 	}
@@ -391,10 +368,7 @@ export class TernNetworkLog {
 
 	/** Query the log like `BrowserNetworkManager.requests`. */
 	requests(options: NetworkRequestsOptions = {}): NetworkRequestRecord[] {
-		const limit = normalizeLimit(options.limit);
-		let records = this.#records.filter(record => matchesRequest(record, options));
-		if (limit !== undefined) records = records.slice(-limit);
-		const result = records.map(record => toPublicRecord(record, true));
+		const result = listRequests(this.#records, options);
 		if (options.clear) this.clear();
 		return result;
 	}
@@ -424,10 +398,7 @@ export class TernNetworkLog {
 
 	/** Begin a HAR recording of subsequent records. */
 	harStart(content: HarContentPolicy = "none"): void {
-		if (content !== "none" && content !== "text" && content !== "all") {
-			throw new ToolError('tab.harStart() content must be "text", "all", or "none"');
-		}
-		if (this.#har) throw new ToolError("A HAR recording is already active on this tab");
+		assertHarStartable(content, this.#har !== undefined);
 		this.#har = { content, startSeq: this.#nextSeq };
 	}
 
@@ -470,11 +441,11 @@ export class TernNetworkLog {
 
 	/** Remove matching routes, or all of them. */
 	unroute(pattern?: NetworkPattern): void {
-		if (pattern !== undefined) validatePattern(pattern, "tab.unroute");
 		if (pattern === undefined) {
 			this.#routes.length = 0;
 			return;
 		}
+		validatePattern(pattern, "tab.unroute");
 		for (let index = this.#routes.length - 1; index >= 0; index--) {
 			if (samePattern(this.#routes[index]!.pattern, pattern)) this.#routes.splice(index, 1);
 		}
@@ -482,13 +453,7 @@ export class TernNetworkLog {
 
 	/** JSON-safe route descriptions. */
 	routes(): NetworkRouteDescription[] {
-		return this.#routes.map(route => ({
-			pattern:
-				typeof route.pattern === "string"
-					? route.pattern
-					: { source: route.pattern.source, flags: route.pattern.flags },
-			options: cloneRouteOptions(route.options),
-		}));
+		return this.#routes.map(describeRoute);
 	}
 
 	/** Routes as the capture script applies them. */

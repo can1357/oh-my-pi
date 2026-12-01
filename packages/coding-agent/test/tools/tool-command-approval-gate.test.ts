@@ -1,18 +1,7 @@
-/**
- * Approval for tools reached as bash tool commands: a line made only of mounted
- * tool commands passes the bash gate at read tier, and every command's own
- * wrapped tool is then prompted, denied, or allowed by its own tier and
- * `tools.approval.<tool>` policy.
- */
 import { afterAll, beforeAll, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import {
-	type AgentTool,
-	type AgentToolContext,
-	type AgentToolResult,
-	type ToolApproval,
-} from "@oh-my-pi/pi-agent-core";
+import { type AgentTool, type AgentToolContext, type ToolApproval } from "@oh-my-pi/pi-agent-core";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
@@ -29,32 +18,29 @@ import {
 	type ToolCommandState,
 } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { noopContextActions, noopExtensionActions } from "../helpers/sdk-bare-session";
+import { toolSession, resultText } from "../helpers/Ucodingagen5";
 
 const COMMENT_TOOL = "jira_addcomment";
 const ISSUE_TOOL = "linear_create_issue";
 
 /** Session with both tools mounted and `bash` active, so both resolve as commands. */
-function mountedBashSession(): ToolSession {
+function mountedBashSession(settings: Record<string, unknown> = {}): ToolSession {
 	const toolCommands: ToolCommandState = {
 		tools: new Map(),
 		mountedNames: new Set([COMMENT_TOOL, ISSUE_TOOL]),
 		builtInNames: new Set(),
 		isActive: () => false,
 	};
-	return {
-		cwd: ".",
-		hasUI: false,
-		getSessionFile: () => null,
-		getSessionSpawns: () => "*",
-		enableLsp: false,
-		settings: Settings.isolated({}),
+	return toolSession(".", {
+		settings: Settings.isolated(settings),
 		toolCommands,
 		isToolActive: name => name === "bash",
-	};
+	});
 }
 
-function bashApproval(command: string) {
-	return new BashTool(mountedBashSession()).approval({ command });
+function bashApproval(command: string, settings?: Record<string, unknown>) {
+	return new BashTool(mountedBashSession(settings)).approval({ command });
 }
 
 describe("bash gate for tool-command lines", () => {
@@ -69,6 +55,27 @@ describe("bash gate for tool-command lines", () => {
 		]) {
 			expect(bashApproval(command)).toBe("read");
 		}
+	});
+
+	it("does not match bash.patterns or critical patterns against tool arguments", () => {
+		const settings = {
+			"bash.patterns": [
+				{ match: "*git*reset* --hard*", approval: "deny" },
+				{ match: "*curl*", approval: "prompt" },
+			],
+		};
+		for (const command of [
+			`${COMMENT_TOOL} body="how to git reset --hard safely"`,
+			`${COMMENT_TOOL} body="curl example" && ${ISSUE_TOOL} title=bug`,
+			`${COMMENT_TOOL} body="rm -rf /"`,
+		]) {
+			expect(bashApproval(command, settings)).toBe("read");
+		}
+		// The same text run as a shell command stays gated.
+		expect(bashApproval("git reset --hard", settings)).toMatchObject({ policy: "deny" });
+		expect(bashApproval(`echo hi && ${COMMENT_TOOL} body="git reset --hard"`, settings)).toMatchObject({
+			policy: "deny",
+		});
 	});
 
 	it("keeps its normal decision for anything the scan cannot vouch for", () => {
@@ -106,66 +113,7 @@ afterAll(() => {
 
 function runnerWith(sessionManager: SessionManager, select: ExtensionUIContext["select"]): ExtensionRunner {
 	const runner = new ExtensionRunner([], new ExtensionRuntime(), root.path(), sessionManager, modelRegistry);
-	runner.initialize(
-		{
-			sendMessage: () => {},
-			sendUserMessage: async () => {},
-			appendEntry: () => {},
-			setLabel: () => {},
-			getActiveTools: () => [],
-			getAllTools: () => [],
-			setActiveTools: async () => {},
-			getCommands: () => [],
-			setModel: async () => false,
-			getThinkingLevel: () => undefined,
-			setThinkingLevel: () => {},
-			getSessionName: () => undefined,
-			setSessionName: async () => {},
-		},
-		{
-			getModel: () => undefined,
-			isIdle: () => true,
-			abort: () => {},
-			hasPendingMessages: () => false,
-			shutdown: () => {},
-			getContextUsage: () => undefined,
-			compact: async () => {},
-			getSystemPrompt: () => [],
-		},
-		undefined,
-		{
-			select,
-			confirm: async () => false,
-			input: async () => undefined,
-			notify: () => {},
-			onTerminalInput: () => () => {},
-			rerenderMessage: () => {},
-			refreshTranscript: () => {},
-			getLinkClicksAvailable: () => false,
-			setStatus: () => {},
-			setWorkingMessage: () => {},
-			setWidget: () => {},
-			setFooter: () => {},
-			setHeader: () => {},
-			setTitle: () => {},
-			custom: async <T>() => undefined as T,
-			pasteToEditor: () => {},
-			setEditorText: () => {},
-			getEditorText: () => "",
-			editor: async () => undefined,
-			addAutocompleteProvider: () => {},
-			setEditorComponent: () => {},
-			getEditorComponent: () => undefined,
-			get theme() {
-				return {} as never;
-			},
-			getAllThemes: async () => [],
-			getTheme: async () => undefined,
-			setTheme: async () => ({ success: false, error: "not implemented" }),
-			getToolsExpanded: () => false,
-			setToolsExpanded: () => {},
-		} satisfies ExtensionUIContext,
-	);
+	runner.initialize(noopExtensionActions(), noopContextActions(), undefined, { ...runner.getUIContext(), select });
 	return runner;
 }
 
@@ -211,102 +159,32 @@ function commandState(runner: ExtensionRunner, tool: AgentTool): ToolCommandStat
 	return state;
 }
 
-function textOf(result: AgentToolResult<unknown>): string {
-	for (const block of result.content) {
-		if (block.type === "text") return block.text;
-	}
-	return "";
-}
-
-describe("tool command dispatch approval", () => {
+it.each([
+	{ approval: "prompt", mode: "write", tier: "exec" },
+	{ approval: "deny", mode: "always-ask", tier: "exec" },
+	{ approval: "allow", mode: "always-ask", tier: "exec" },
+	{ approval: undefined, mode: "write", tier: "read" },
+] as const)("dispatches $tier tool in $mode with policy $approval", async ({ approval, mode, tier }) => {
 	const args = { body: "hello" };
-
-	it("asks the mounted tool's own prompt policy and then executes", async () => {
-		const sessionManager = SessionManager.inMemory(root.path());
-		const select = vi.fn(async (_title: string, options: string[]) => options[0]);
-		const executed: unknown[] = [];
-		const state = commandState(runnerWith(sessionManager, select), mountedTool(COMMENT_TOOL, executed));
-
-		const { result, dispatch } = await dispatchToolCommand(
-			state,
-			COMMENT_TOOL,
-			args,
-			"call-prompt",
-			undefined,
-			undefined,
-			context(sessionManager, { "tools.approvalMode": "write", "tools.approval": { [COMMENT_TOOL]: "prompt" } }),
-		);
-
-		expect(select).toHaveBeenCalledTimes(1);
-		expect(result.isError).toBeUndefined();
-		expect(dispatch).toMatchObject({ tool: COMMENT_TOOL, mode: "execute", exitCode: 0, tier: "exec" });
-		expect(executed).toEqual([args]);
-	});
-
-	it("denies through the mounted tool's own deny policy without asking", async () => {
-		const sessionManager = SessionManager.inMemory(root.path());
-		const select = vi.fn(async (_title: string, options: string[]) => options[0]);
-		const executed: unknown[] = [];
-		const state = commandState(runnerWith(sessionManager, select), mountedTool(COMMENT_TOOL, executed));
-
-		const { result, dispatch } = await dispatchToolCommand(
-			state,
-			COMMENT_TOOL,
-			args,
-			"call-deny",
-			undefined,
-			undefined,
-			context(sessionManager, { "tools.approvalMode": "always-ask", "tools.approval": { [COMMENT_TOOL]: "deny" } }),
-		);
-
-		expect(select).not.toHaveBeenCalled();
-		expect(result.isError).toBe(true);
-		expect(textOf(result)).toContain("blocked by user policy");
-		expect(dispatch).toMatchObject({ tool: COMMENT_TOOL, exitCode: 1, tier: "exec" });
-		expect(executed).toEqual([]);
-	});
-
-	it("allows through the mounted tool's own allow policy without asking", async () => {
-		const sessionManager = SessionManager.inMemory(root.path());
-		const select = vi.fn(async (_title: string, options: string[]) => options[0]);
-		const executed: unknown[] = [];
-		const state = commandState(runnerWith(sessionManager, select), mountedTool(COMMENT_TOOL, executed));
-
-		const { result, dispatch } = await dispatchToolCommand(
-			state,
-			COMMENT_TOOL,
-			args,
-			"call-allow",
-			undefined,
-			undefined,
-			context(sessionManager, { "tools.approvalMode": "always-ask", "tools.approval": { [COMMENT_TOOL]: "allow" } }),
-		);
-
-		expect(select).not.toHaveBeenCalled();
-		expect(result.isError).toBeUndefined();
-		expect(dispatch).toMatchObject({ exitCode: 0, tier: "exec" });
-		expect(executed).toEqual([args]);
-	});
-
-	it("allows a read-tier mounted tool in write mode without asking", async () => {
-		const sessionManager = SessionManager.inMemory(root.path());
-		const select = vi.fn(async (_title: string, options: string[]) => options[0]);
-		const executed: unknown[] = [];
-		const state = commandState(runnerWith(sessionManager, select), mountedTool(COMMENT_TOOL, executed, "read"));
-
-		const { result, dispatch } = await dispatchToolCommand(
-			state,
-			COMMENT_TOOL,
-			args,
-			"call-read-tier",
-			undefined,
-			undefined,
-			context(sessionManager, { "tools.approvalMode": "write" }),
-		);
-
-		expect(select).not.toHaveBeenCalled();
-		expect(result.isError).toBeUndefined();
-		expect(dispatch).toMatchObject({ exitCode: 0, tier: "read" });
-		expect(executed).toEqual([args]);
-	});
+	const sessionManager = SessionManager.inMemory(root.path());
+	const select = vi.fn(async (_title: string, options: string[]) => options[0]);
+	const executed: unknown[] = [];
+	const state = commandState(runnerWith(sessionManager, select), mountedTool(COMMENT_TOOL, executed, tier));
+	const settings = { "tools.approvalMode": mode, ...(approval && { "tools.approval": { [COMMENT_TOOL]: approval } }) };
+	const { result, dispatch } = await dispatchToolCommand(
+		state,
+		COMMENT_TOOL,
+		args,
+		"call",
+		undefined,
+		undefined,
+		context(sessionManager, settings),
+	);
+	const denied = approval === "deny";
+	expect(select).toHaveBeenCalledTimes(approval === "prompt" ? 1 : 0);
+	expect(result.isError).toBe(denied ? true : undefined);
+	if (denied) expect(resultText(result)).toContain("blocked by user policy");
+	expect(dispatch).toMatchObject({ tool: COMMENT_TOOL, exitCode: denied ? 1 : 0, tier });
+	if (!denied) expect(dispatch).toMatchObject({ mode: "execute" });
+	expect(executed).toEqual(denied ? [] : [args]);
 });

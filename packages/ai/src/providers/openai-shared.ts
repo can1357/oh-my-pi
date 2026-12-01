@@ -15,6 +15,7 @@ import type {
 	VercelGatewayRouting,
 } from "@oh-my-pi/pi-catalog/types";
 import { parseAlibabaTokenPlanCredential } from "@oh-my-pi/pi-catalog/wire/alibaba-token-plan";
+import { parseOtariCredential } from "@oh-my-pi/pi-catalog/wire/otari";
 import { resolveXiaomiRequestBaseUrl } from "../registry/oauth/xiaomi";
 import {
 	COREWEAVE_PROJECT_HEADER,
@@ -22,7 +23,8 @@ import {
 	hasCoreWeaveProjectHeader,
 	removeBlankCoreWeaveProjectHeaders,
 } from "@oh-my-pi/pi-catalog/wire/coreweave";
-import { parseGitHubCopilotApiKey } from "@oh-my-pi/pi-catalog/wire/github-copilot";
+import { parseGitHubCopilotApiKey, resolveCopilotTokenBilling } from "@oh-my-pi/pi-catalog/wire/github-copilot";
+import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import {
 	$env,
 	classifyJsonPrefix,
@@ -31,7 +33,7 @@ import {
 	isRecord,
 	logger,
 	parseImageMetadata,
-	parseStreamingJsonThrottled,
+	type ServerSentEvent,
 	stringifyJson,
 	USER_AGENT,
 } from "@oh-my-pi/pi-utils";
@@ -49,6 +51,7 @@ import {
 	type Message,
 	type MessageAttribution,
 	type Model,
+	type ProviderInputTransformation,
 	OPENAI_MAX_OUTPUT_TOKENS,
 	getPremiumServiceTierRequests,
 	parseServiceTier,
@@ -67,6 +70,7 @@ import {
 } from "../types";
 import { mergeHeaders } from "./anthropic-headers";
 import { resolveCopilotRequestIdentity } from "./github-copilot-headers";
+import { applyCopilotUsageFrame } from "./github-copilot-billing";
 import { resolveXaiBaseUrl } from "./xai-base-url";
 
 export type { OpenAIPromptCacheOptions } from "../types";
@@ -90,6 +94,7 @@ import {
 	kStreamingArgumentsDone,
 	kStreamingLastParseLen,
 	kStreamingPartialJson,
+	appendStreamingArguments,
 } from "../utils/block-symbols";
 import { hasVisibleAssistantContent } from "../utils/empty-completion-retry";
 import type { AssistantMessageEventStream } from "../utils/event-stream";
@@ -138,6 +143,7 @@ import {
 	setHeaderIfAbsent,
 } from "./inference-headers";
 import { isMalformedToolCallName, isValidToolCallId, transformMessages } from "./transform-messages";
+import { isUnresolvedBlobRef, UNRESOLVED_BLOB_IMAGE_PLACEHOLDER } from "../utils/blob-ref";
 import { joinTextWithImagePlaceholder, NON_VISION_IMAGE_PLACEHOLDER, partitionVisionContent } from "./vision-guard";
 
 export interface OpenAIModelIdentity {
@@ -194,6 +200,8 @@ export interface OpenAIRequestSetupOptions {
 	};
 	sessionId?: string;
 	promptCacheSessionId?: string;
+	/** Parent conversation of a side request; routes OpenCode's `x-opencode-session` (see `applyInferenceHeaders`). */
+	parentSessionId?: string;
 	/**
 	 * Explicit prompt-cache identity only, never the sessionId fallback:
 	 * callers set it from the already-resolved `promptCacheSessionId` when an
@@ -309,6 +317,7 @@ export function resolveOpenAIRequestSetup(
 			enterpriseUrl: copilotApiKey.enterpriseUrl,
 			integrationId: resolveCopilotRequestIdentity(options.extraHeaders),
 			cachedIntegrationId: copilotCached,
+			tokenBasedBilling: resolveCopilotTokenBilling(copilotApiKey),
 		});
 		Object.assign(headers, copilot.headers);
 		copilotPremiumRequests = copilot.premiumRequests;
@@ -325,6 +334,13 @@ export function resolveOpenAIRequestSetup(
 		}
 		const credential = parseAlibabaTokenPlanCredential(rawApiKey);
 		if (!credential) throw new AIError.ConfigurationError("Invalid QwenCloud Token Plan credential");
+		apiKey = credential.token;
+		if (credential.baseUrl) baseUrl = credential.baseUrl;
+	}
+
+	if (model.provider === "otari" && options.apiKey) {
+		const credential = parseOtariCredential(rawApiKey);
+		if (!credential) throw new AIError.ConfigurationError("Invalid Otari credential");
 		apiKey = credential.token;
 		if (credential.baseUrl) baseUrl = credential.baseUrl;
 	}
@@ -362,6 +378,8 @@ export function resolveOpenAIRequestSetup(
 		protocol: "openai",
 		sessionId,
 		cacheAffinity: resolveOpenCodeGoCacheAffinity(model, options.promptCacheAffinityKey),
+		parentSessionId: options.parentSessionId,
+		compat: model.compat,
 	});
 	if (options.promptCacheSessionId && model.compat?.promptCacheSessionHeader) {
 		setHeaderIfAbsent(headers, model.compat.promptCacheSessionHeader, options.promptCacheSessionId);
@@ -424,6 +442,15 @@ function getOpenAIResponsesServiceTierCostMultiplier(
 	}
 }
 
+/** Multiplies every cost component by `multiplier` and re-totals them; shared by the Codex and standard service-tier pricing. */
+export function scaleUsageCost(usage: Usage, multiplier: number): void {
+	usage.cost.input *= multiplier;
+	usage.cost.output *= multiplier;
+	usage.cost.cacheRead *= multiplier;
+	usage.cost.cacheWrite *= multiplier;
+	usage.cost.total = usage.cost.input + usage.cost.output + usage.cost.cacheRead + usage.cost.cacheWrite;
+}
+
 /**
  * Adjust resolved cost by the service tier OpenAI actually billed — parity with
  * Codex (`applyCodexServiceTierPricing`), but with the standard (non-Codex)
@@ -449,11 +476,7 @@ export function applyOpenAIResponsesServiceTierCost(
 	usage.premiumRequests ??= getPremiumServiceTierRequests(served, model);
 	const multiplier = getOpenAIResponsesServiceTierCostMultiplier(model, served);
 	if (multiplier === 1) return served;
-	usage.cost.input *= multiplier;
-	usage.cost.output *= multiplier;
-	usage.cost.cacheRead *= multiplier;
-	usage.cost.cacheWrite *= multiplier;
-	usage.cost.total = usage.cost.input + usage.cost.output + usage.cost.cacheRead + usage.cost.cacheWrite;
+	scaleUsageCost(usage, multiplier);
 	return served;
 }
 
@@ -554,6 +577,62 @@ export function normalizeOpenAIPromptCacheKey(sessionId: string | undefined): st
 
 export function normalizeOpenRouterResponsesSessionId(sessionId: string | undefined): string | undefined {
 	return normalizeOpenAIStableId(sessionId, 256, "session_");
+}
+
+/** Prompt items whose end can close an explicit prompt-cache boundary. */
+export type OpenAIPromptCacheBoundary = "instructions" | "user" | "output";
+
+/**
+ * Mark explicit prompt-cache breakpoints. Explicit mode reads a cached prefix
+ * only at a breakpoint the request itself carries, so every boundary a later
+ * request repeats keeps one: the end of the leading instruction run, each user
+ * message, and each run of tool outputs. Placement depends only on the items,
+ * so replayed history carries identical markers (stateful appends stay
+ * prefix-equal) and each request reads the prefix the previous one wrote.
+ *
+ * `classify` names an item's boundary kind (instructions count only in the
+ * leading run); `mark` returns a marked copy, or undefined when the item cannot
+ * carry a breakpoint, in which case an earlier item of the same run closes it.
+ */
+export function markOpenAIPromptCacheBoundaries<T>(
+	items: T[],
+	classify: (item: T) => OpenAIPromptCacheBoundary | undefined,
+	mark: (item: T) => T | undefined,
+): void {
+	let leading = true;
+	const boundaries = items.map(item => {
+		const boundary = classify(item);
+		if (boundary === "instructions") return leading ? boundary : undefined;
+		leading = false;
+		return boundary;
+	});
+	for (let end = 0; end < items.length; end++) {
+		const boundary = boundaries[end];
+		if (!boundary || (boundary !== "user" && boundaries[end + 1] === boundary)) continue;
+		for (let i = end; i >= 0 && boundaries[i] === boundary; i--) {
+			const marked = mark(items[i]!);
+			if (marked) {
+				items[i] = marked;
+				break;
+			}
+			if (boundary === "user") break;
+		}
+	}
+}
+
+/** A copy of `blocks` whose last `cacheable` block carries an explicit breakpoint; undefined when none qualifies. */
+export function withOpenAIPromptCacheBreakpoint<T extends object>(
+	blocks: readonly T[],
+	cacheable: (block: T) => boolean,
+): T[] | undefined {
+	for (let i = blocks.length - 1; i >= 0; i--) {
+		const block = blocks[i]!;
+		if (!cacheable(block)) continue;
+		const marked = blocks.slice();
+		marked[i] = { ...block, prompt_cache_breakpoint: { mode: "explicit" } };
+		return marked;
+	}
+	return undefined;
 }
 
 /** Resolve a prompt-cache identity, falling back to the provider session unless caching is disabled. */
@@ -1901,15 +1980,26 @@ function clampResponsesImageDetail(
 	return resolved === "original" && !supportsImageDetailOriginal ? "auto" : resolved;
 }
 
-function convertResponsesInputImage(image: ImageContent, supportsImageDetailOriginal: boolean): ResponseInputImage {
+function convertResponsesInputImage(image: ImageContent, supportsImageDetailOriginal: boolean): ResponseInputContent {
 	const detail = clampResponsesImageDetail(image.detail, supportsImageDetailOriginal);
 	if (image.providerFile?.provider === "openai" && image.providerFile.id) {
 		return { type: "input_image", detail, file_id: image.providerFile.id };
 	}
+	// A valid `url` wins, matching the other wire paths: stale blob `data`
+	// must not displace an image the provider can fetch.
+	if (image.url) {
+		return { type: "input_image", detail, image_url: image.url };
+	}
+	// An unresolved `blob:sha256:` reference (bare or data-URL-wrapped) must
+	// never become a data URL: providers reject it with HTTP 400 and the ref
+	// persists in history, failing every later turn. Degrade to a placeholder.
+	if (isUnresolvedBlobRef(image.data)) {
+		return { type: "input_text", text: UNRESOLVED_BLOB_IMAGE_PLACEHOLDER };
+	}
 	return {
 		type: "input_image",
 		detail,
-		image_url: image.url ?? `data:${image.mimeType};base64,${image.data}`,
+		image_url: `data:${image.mimeType};base64,${image.data}`,
 	};
 }
 
@@ -2335,9 +2425,7 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 		options.context.messages,
 		options.model,
 		normalizeResponsesToolCallIdForTransform,
-		undefined,
-		undefined,
-		filteredCompat,
+		{ targetCompat: filteredCompat },
 	);
 	const filterReasoning = <T extends { type?: string }>(items: T[], dropEncrypted: boolean): T[] =>
 		options.nativeHistory?.filterReasoning
@@ -3023,7 +3111,50 @@ export function appendResponsesToolResultMessages<TApi extends Api>(
  * Codex uses the open item's recorded index) so the emitted stream events match
  * each decoder's existing behavior byte-for-byte.
  */
-type ResponsesToolCallBlock = ToolCall & { [kStreamingPartialJson]: string; [kStreamingLastParseLen]?: number };
+/** A tool-call block still accumulating its streamed arguments in `partialJson`. */
+export type ResponsesToolCallBlock = ToolCall & { [kStreamingPartialJson]: string; [kStreamingLastParseLen]?: number };
+
+/** The streaming block a Responses `function_call` item opens, named `name` (its wire name unless remapped). */
+export function functionCallStreamingBlock(item: ResponseFunctionToolCall, name: string): ResponsesToolCallBlock {
+	return {
+		type: "toolCall",
+		id: encodeResponsesToolCallId(item.call_id, item.id),
+		name,
+		arguments: {},
+		...(item.namespace ? { namespace: item.namespace } : {}),
+		[kStreamingPartialJson]: item.arguments || "",
+	};
+}
+
+/** The streaming block a Responses `computer_call` item opens. */
+export function computerCallStreamingBlock(item: ResponseComputerToolCall): ResponsesToolCallBlock {
+	return {
+		type: "toolCall",
+		id: encodeResponsesToolCallId(item.call_id, item.id),
+		name: "computer",
+		arguments: {},
+		providerMetadata: computerCallMetadata(item),
+		[kStreamingPartialJson]: "",
+	};
+}
+
+/**
+ * The streaming block a Responses `custom_tool_call` item opens. The raw wire
+ * name (e.g. `apply_patch`) is kept: the agent-loop dispatcher matches it
+ * against both `Tool.name` and `Tool.customWireName`, so it stays wire-accurate
+ * through history replay. The raw input string accumulates in `partialJson`.
+ */
+export function customToolCallStreamingBlock(item: ResponseCustomToolCall): ResponsesToolCallBlock {
+	return {
+		type: "toolCall",
+		id: encodeResponsesToolCallId(item.call_id, item.id),
+		name: item.name,
+		arguments: { input: item.input ?? "" },
+		customWireName: item.name,
+		...(item.namespace ? { namespace: item.namespace } : {}),
+		[kStreamingPartialJson]: item.input ?? "",
+	};
+}
 
 // Proxies sometimes send payloadless progress frames. They carry no text; a
 // supplied non-string payload is malformed output, not an empty delta.
@@ -3357,12 +3488,7 @@ export function accumulateToolCallArgumentsDelta(
 	delta = optionalResponsesText(delta, "function call arguments delta") ?? "";
 	// A non-blank `.done` consumed the buffer; a late delta must not reopen it.
 	if (!delta || block[kStreamingPartialJson] === undefined) return;
-	block[kStreamingPartialJson] += delta;
-	const throttled = parseStreamingJsonThrottled(block[kStreamingPartialJson], block[kStreamingLastParseLen] ?? 0);
-	if (throttled) {
-		block.arguments = throttled.value;
-		block[kStreamingLastParseLen] = throttled.parsedLen;
-	}
+	appendStreamingArguments(block, delta);
 	stream.push({ type: "toolcall_delta", contentIndex, delta, partial: output });
 }
 
@@ -3399,6 +3525,29 @@ export function accumulateCustomToolCallInputDelta(
 
 export function finalizeCustomToolCallInputDone(block: ResponsesToolCallBlock, input: string): void {
 	block.arguments = { input };
+}
+
+/**
+ * Record `input_transformations` a terminal Responses event reports. From
+ * GPT-6.2 the API removes reasoning items that follow an edited or inserted
+ * prefix and reports each removal with reason `prefix_mismatch`.
+ */
+export function recordResponsesInputTransformations(output: AssistantMessage, value: unknown): void {
+	if (!Array.isArray(value)) return;
+	const transformations: ProviderInputTransformation[] = [];
+	for (const entry of value) {
+		if (!isRecord(entry) || typeof entry.type !== "string") continue;
+		transformations.push({ ...entry, type: entry.type });
+	}
+	if (transformations.length === 0) return;
+	output.inputTransformations = transformations;
+	const removed = transformations.filter(transformation => transformation.reason === "prefix_mismatch");
+	if (removed.length === 0) return;
+	logger.warn(`${output.provider}: API removed reasoning items after conversation prefix changed`, {
+		model: output.model,
+		count: removed.length,
+		transformations: removed,
+	});
 }
 
 type OpenAIResponsesTerminalStreamEvent =
@@ -3706,6 +3855,45 @@ export async function processResponsesStream<TApi extends Api>(
 		// keep the fallback so an unexpected lookup stays correct.
 		return index ?? output.content.indexOf(block);
 	};
+	/** Appends a streamed tool-call block, registers its open item and announces `toolcall_start`. */
+	const openToolCall = (
+		block: StreamingToolCallBlock,
+		entry: StreamingItem,
+		outputIndex: number | undefined,
+		itemId: string | undefined,
+		alternateItemKey?: string,
+		prefixedAlternateItemKey?: string,
+	): void => {
+		pushContentBlock(block);
+		registerOpenItem(outputIndex, itemId, entry, alternateItemKey, prefixedAlternateItemKey);
+		stream.push({ type: "toolcall_start", contentIndex: contentIndexOf(block), partial: output });
+	};
+	/**
+	 * Emits `toolcall_end` for a finished call on its streamed block (partial input
+	 * cleared) or, when `output_item.added` never arrived (lossy proxy), on a
+	 * synthesized block so the final message carries the call the consumer was
+	 * told completed; then closes its open item.
+	 */
+	const endToolCall = (
+		block: StreamingToolCallBlock | undefined,
+		toolCall: ToolCall,
+		entry: StreamingItem | undefined,
+		outputIndex: number | undefined,
+		itemId: string | undefined,
+		alternateItemKey?: string,
+		prefixedAlternateItemKey?: string,
+	): void => {
+		let contentIndex: number;
+		if (block) {
+			clearStreamingPartialJson(block);
+			contentIndex = contentIndexOf(block);
+		} else {
+			pushContentBlock(toolCall);
+			contentIndex = output.content.length - 1;
+		}
+		closeOpenItem(outputIndex, itemId, entry, alternateItemKey, prefixedAlternateItemKey);
+		stream.push({ type: "toolcall_end", contentIndex, toolCall, partial: output });
+	};
 
 	let sawFirstToken = false;
 	// Whether the current stream produced a completed native `web_search_call`
@@ -3738,60 +3926,31 @@ export async function processResponsesStream<TApi extends Api>(
 				registerOpenItem(event.output_index, item.id, { item, block });
 				stream.push({ type: "text_start", contentIndex: contentIndexOf(block), partial: output });
 			} else if (item.type === "function_call") {
-				const block: StreamingToolCallBlock = {
-					type: "toolCall",
-					id: encodeResponsesToolCallId(item.call_id, item.id),
-					name: options?.toolNamesByWire?.get(item.name) ?? item.name,
-					arguments: {},
-					...(item.namespace ? { namespace: item.namespace } : {}),
-					[kStreamingPartialJson]: item.arguments || "",
-				};
-				pushContentBlock(block);
-				registerOpenItem(
+				const block: StreamingToolCallBlock = functionCallStreamingBlock(
+					item,
+					options?.toolNamesByWire?.get(item.name) ?? item.name,
+				);
+				openToolCall(
+					block,
+					{ item, block },
 					event.output_index,
 					item.id,
-					{ item, block },
 					item.call_id,
 					prefixedFunctionCallItemKey(item.call_id),
 				);
-				stream.push({ type: "toolcall_start", contentIndex: contentIndexOf(block), partial: output });
 			} else if (item.type === "computer_call") {
-				const block: StreamingToolCallBlock = {
-					type: "toolCall",
-					id: encodeResponsesToolCallId(item.call_id, item.id),
-					name: "computer",
-					arguments: {},
-					providerMetadata: computerCallMetadata(item),
-					[kStreamingPartialJson]: "",
-				};
-				pushContentBlock(block);
-				registerOpenItem(event.output_index, item.id, { item, block }, item.call_id);
-				stream.push({ type: "toolcall_start", contentIndex: contentIndexOf(block), partial: output });
+				const block: StreamingToolCallBlock = computerCallStreamingBlock(item);
+				openToolCall(block, { item, block }, event.output_index, item.id, item.call_id);
 			} else if (item.type === "custom_tool_call") {
-				const block: StreamingToolCallBlock = {
-					type: "toolCall",
-					id: encodeResponsesToolCallId(item.call_id, item.id),
-					// Preserve the raw wire name (e.g. `apply_patch`). The agent-loop
-					// dispatcher matches it against both `Tool.name` and
-					// `Tool.customWireName`, so this stays wire-accurate through
-					// history replay while still routing to the right handler.
-					name: item.name,
-					arguments: { input: item.input ?? "" },
-					customWireName: item.name,
-					...(item.namespace ? { namespace: item.namespace } : {}),
-					// Custom tools stream a raw string, but we reuse `partialJson` as the
-					// accumulation buffer so later code that inspects the field still works.
-					[kStreamingPartialJson]: item.input ?? "",
-				};
-				pushContentBlock(block);
-				registerOpenItem(
+				const block: StreamingToolCallBlock = customToolCallStreamingBlock(item);
+				openToolCall(
+					block,
+					{ item, block },
 					event.output_index,
 					item.id,
-					{ item, block },
 					item.call_id,
 					prefixedFunctionCallItemKey(item.call_id),
 				);
-				stream.push({ type: "toolcall_start", contentIndex: contentIndexOf(block), partial: output });
 			}
 		} else if (event.type === "response.reasoning_summary_part.added") {
 			const entry = lookupOpenItem(event);
@@ -3844,7 +4003,7 @@ export async function processResponsesStream<TApi extends Api>(
 		} else if (event.type === "response.content_part.added") {
 			const entry = lookupOpenItem(event);
 			if (entry?.item.type === "message") appendMessageContentPart(entry.item, event.part);
-		} else if (event.type === "response.output_text.delta") {
+		} else if (event.type === "response.output_text.delta" || event.type === "response.refusal.delta") {
 			const entry = lookupOpenItem(event);
 			if (entry?.item.type === "message" && entry.block.type === "text") {
 				appendMessageTextDelta(
@@ -3854,20 +4013,7 @@ export async function processResponsesStream<TApi extends Api>(
 					stream,
 					output,
 					contentIndexOf(entry.block),
-					"output_text",
-				);
-			}
-		} else if (event.type === "response.refusal.delta") {
-			const entry = lookupOpenItem(event);
-			if (entry?.item.type === "message" && entry.block.type === "text") {
-				appendMessageTextDelta(
-					entry.item,
-					entry.block,
-					event.delta,
-					stream,
-					output,
-					contentIndexOf(entry.block),
-					"refusal",
+					event.type === "response.output_text.delta" ? "output_text" : "refusal",
 				);
 			}
 		} else if (event.type === "response.output_text.done" || event.type === "response.refusal.done") {
@@ -3971,7 +4117,6 @@ export async function processResponsesStream<TApi extends Api>(
 					arguments: args,
 					...(item.namespace ? { namespace: item.namespace } : {}),
 				};
-				let contentIndex: number;
 				if (block) {
 					// Persist the authoritative final args on the stored block. The
 					// throttled delta parser may have skipped the last partial parse,
@@ -3979,17 +4124,16 @@ export async function processResponsesStream<TApi extends Api>(
 					// and the persisted block must agree.
 					block.arguments = args;
 					if (item.namespace) block.namespace = item.namespace;
-					clearStreamingPartialJson(block);
-					contentIndex = contentIndexOf(block);
-				} else {
-					// `output_item.added` never arrived (lossy proxy) — synthesize the
-					// block so the final message carries the call the consumer was told
-					// completed (the agent loop executes tools from message.content).
-					pushContentBlock(toolCall);
-					contentIndex = output.content.length - 1;
 				}
-				closeOpenItem(event.output_index, item.id, entry, item.call_id, prefixedFunctionCallItemKey(item.call_id));
-				stream.push({ type: "toolcall_end", contentIndex, toolCall, partial: output });
+				endToolCall(
+					block,
+					toolCall,
+					entry,
+					event.output_index,
+					item.id,
+					item.call_id,
+					prefixedFunctionCallItemKey(item.call_id),
+				);
 			} else if (item.type === "computer_call") {
 				const block = entry?.block.type === "toolCall" ? entry.block : undefined;
 				const toolCall: ToolCall = {
@@ -3999,18 +4143,11 @@ export async function processResponsesStream<TApi extends Api>(
 					arguments: {},
 					providerMetadata: computerCallMetadata(item),
 				};
-				let contentIndex: number;
 				if (block) {
 					block.id = toolCall.id;
 					block.providerMetadata = toolCall.providerMetadata;
-					clearStreamingPartialJson(block);
-					contentIndex = contentIndexOf(block);
-				} else {
-					pushContentBlock(toolCall);
-					contentIndex = output.content.length - 1;
 				}
-				closeOpenItem(event.output_index, item.id, entry, item.call_id);
-				stream.push({ type: "toolcall_end", contentIndex, toolCall, partial: output });
+				endToolCall(block, toolCall, entry, event.output_index, item.id, item.call_id);
 			} else if (item.type === "custom_tool_call") {
 				const block = entry?.block.type === "toolCall" ? entry.block : undefined;
 				// A supplied null/non-string terminal input is malformed; an empty or
@@ -4038,20 +4175,20 @@ export async function processResponsesStream<TApi extends Api>(
 					customWireName: item.name,
 					...(item.namespace ? { namespace: item.namespace } : {}),
 				};
-				let contentIndex: number;
 				if (block) {
-					// Persist the final input on the stored block and drop the transient
-					// accumulation buffer, mirroring the function_call branch above.
+					// Persist the final input on the stored block, mirroring the function_call branch above.
 					block.arguments = { input: rawInput };
 					if (item.namespace) block.namespace = item.namespace;
-					clearStreamingPartialJson(block);
-					contentIndex = contentIndexOf(block);
-				} else {
-					pushContentBlock(toolCall);
-					contentIndex = output.content.length - 1;
 				}
-				closeOpenItem(event.output_index, item.id, entry, item.call_id, prefixedFunctionCallItemKey(item.call_id));
-				stream.push({ type: "toolcall_end", contentIndex, toolCall, partial: output });
+				endToolCall(
+					block,
+					toolCall,
+					entry,
+					event.output_index,
+					item.id,
+					item.call_id,
+					prefixedFunctionCallItemKey(item.call_id),
+				);
 			} else if (item.type === "web_search_call" && (item.status === undefined || item.status === "completed")) {
 				// A completed provider-hosted web search is progress evidence even when
 				// the model never surfaced an answer; the agent loop continues from it.
@@ -4072,6 +4209,12 @@ export async function processResponsesStream<TApi extends Api>(
 				output.responseId = response.id;
 			}
 			populateResponsesUsageFromResponse(output, response?.usage);
+			if (resolveCatalogPolicy(model).reportsAiu === true) {
+				// Copilot reports the charge as a top-level `copilot_usage` field of the
+				// terminal event, a sibling of `response`.
+				applyCopilotUsageFrame(output.usage, terminalEvent);
+			}
+			recordResponsesInputTransformations(output, response?.input_transformations);
 			calculateCost(model, output.usage, output.timestamp);
 			applyProviderReportedCost(model, output.usage, response?.usage);
 			output.serviceTier = applyOpenAIResponsesServiceTierCost(
@@ -4231,24 +4374,39 @@ export function promoteResponsesToolUseStopReason(
 	}
 }
 
-/** Initial empty `AssistantMessage` that streaming providers accumulate into. */
-export function createInitialResponsesAssistantMessage(api: Api, provider: string, modelId: string): AssistantMessage {
-	return {
-		role: "assistant",
-		content: [],
-		api,
-		provider,
-		model: modelId,
-		usage: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
-		stopReason: "stop",
-		timestamp: Date.now(),
+/** A copy of `headers` carrying `X-Stainless-Timeout` (whole seconds) when the request has a timeout. */
+export function withStainlessTimeout(
+	headers: Record<string, string>,
+	requestTimeoutMs: number | undefined,
+): Record<string, string> {
+	const out = { ...headers };
+	if (requestTimeoutMs !== undefined) out["X-Stainless-Timeout"] = Math.floor(requestTimeoutMs / 1000).toString();
+	return out;
+}
+
+/**
+ * Forwards raw SSE frames to `onSseEvent`, naming untyped frames after their
+ * JSON payload's `type` (or `object`) so diagnostics read like typed streams;
+ * undefined without a listener so raw wire capture stays off.
+ */
+export function openAIRawSseObserver(
+	onSseEvent: StreamOptions["onSseEvent"],
+	model: Model<Api>,
+): ((event: ServerSentEvent) => void) | undefined {
+	if (!onSseEvent) return undefined;
+	return event => {
+		if (!event.event && event.data && event.data !== "[DONE]") {
+			try {
+				const parsed = JSON.parse(event.data);
+				const resolvedEvent =
+					typeof parsed.type === "string" ? parsed.type : typeof parsed.object === "string" ? parsed.object : null;
+				if (resolvedEvent) {
+					event.event = resolvedEvent;
+					event.raw = [`event: ${resolvedEvent}`, ...event.raw];
+				}
+			} catch {}
+		}
+		onSseEvent({ event: event.event, data: event.data, raw: [...event.raw] }, model);
 	};
 }
 
@@ -4325,7 +4483,10 @@ export function resolveReasoningSummaryOption(
 	model: Model<"openai-responses" | "azure-openai-responses" | "openai-codex-responses">,
 	options: { reasoning?: string; reasoningSummary?: "auto" | "detailed" | "concise" | null } | undefined,
 ): "auto" | "detailed" | "concise" | null | undefined {
-	if (model.compat.supportsReasoningSummary) return options?.reasoningSummary;
+	if (model.compat.supportsReasoningSummary) {
+		if (options?.reasoningSummary !== undefined) return options.reasoningSummary;
+		return options?.reasoning === undefined ? undefined : model.compat.reasoningSummaryDefault;
+	}
 	return options?.reasoning === undefined ? undefined : null;
 }
 

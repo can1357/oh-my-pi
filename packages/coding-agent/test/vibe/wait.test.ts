@@ -4,6 +4,8 @@ import type { ToolSession } from "../../src/tools";
 import { VibeWaitTool } from "../../src/tools/vibe";
 import { VibeSessionRegistry } from "../../src/vibe/runtime";
 
+import { vibeParent } from "../helpers/Ucodingagen20";
+
 const OWNER = "test-owner";
 const WORKER = "test-worker";
 
@@ -42,12 +44,7 @@ function startTurn(options?: { onDelivery?: (jobId: string, text: string) => voi
 
 beforeEach(() => {
 	manager = new AsyncJobManager({});
-	session = {
-		getAgentId: () => OWNER,
-		getSessionId: () => "test-parent-session",
-		getSessionFile: () => null,
-		asyncJobManager: manager,
-	} as unknown as ToolSession;
+	session = vibeParent(manager, { getAgentId: () => OWNER, getSessionId: () => "test-parent-session" });
 });
 
 afterEach(async () => {
@@ -126,5 +123,15 @@ describe("vibe wait completion classification", () => {
 
 		expect(outcome.timedOut).toBe(false);
 		expect(outcome.settled[0]).toMatchObject({ id: WORKER, jobId: turn.jobId, status: "cancelled" });
+	});
+
+	it("marks an empty poll with no worker in flight as noop, and a poll with a worker in flight as not noop", async () => {
+		const empty = await new VibeWaitTool(session).execute("wait-empty", { timeout: 0.01 }, undefined);
+		expect(empty.noop).toBe(true);
+		expect(empty.useless).toBe(true);
+
+		startTurn();
+		const running = await new VibeWaitTool(session).execute("wait-running", { timeout: 0.01 }, undefined);
+		expect(running.noop).not.toBe(true);
 	});
 });

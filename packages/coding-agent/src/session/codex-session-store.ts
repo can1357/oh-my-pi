@@ -13,7 +13,7 @@ import type {
 } from "@oh-my-pi/pi-ai";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { readForeignJsonRecords } from "./foreign-session-jsonl";
-import type { ForeignSessionInfo, ForeignSessionStore } from "./foreign-session-store";
+import { emptyForeignUsage, type ForeignSessionInfo, type ForeignSessionStore } from "./foreign-session-store";
 import type { CompactionEntry, ModelChangeEntry, SessionEntry, SessionMessageEntry } from "./session-entries";
 import { SessionManager } from "./session-manager";
 
@@ -48,15 +48,6 @@ interface ConvertedRecord {
 	timestamp?: number;
 	compaction?: CodexCompaction;
 }
-
-const EMPTY_USAGE: AssistantMessage["usage"] = {
-	input: 0,
-	output: 0,
-	cacheRead: 0,
-	cacheWrite: 0,
-	totalTokens: 0,
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-};
 
 function stringField(record: Record<string, unknown>, key: string): string | undefined {
 	const value = record[key];
@@ -167,7 +158,7 @@ function assistantMessage(
 		api: "openai-codex-responses",
 		provider: "openai-codex",
 		model,
-		usage: EMPTY_USAGE,
+		usage: emptyForeignUsage(),
 		stopReason,
 		timestamp,
 	};

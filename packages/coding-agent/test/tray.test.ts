@@ -1,24 +1,37 @@
-import { beforeAll, describe, expect, it, vi } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { AsyncJob } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import {
+	buildTape,
 	buildTrayItems,
-	describeTrayCard,
 	runsInlineAgent,
-	Tray,
+	TrayFeed,
 	type TrayHost,
 	type TrayInput,
 	type TrayMain,
+	type TrayMainEvent,
 	TrayMainActivity,
 	TrayMemory,
 	trayAgentDetail,
 } from "@oh-my-pi/pi-coding-agent/modes/tray";
-import type { NativeNode, NativeUiEvent } from "@oh-my-pi/pi-tui/native/node";
-import type { AgentRecordLike } from "@oh-my-pi/pi-tui/overlays/agent-hub-types";
-import type { ObservableSession } from "@oh-my-pi/pi-tui/overlays/session-observer-registry";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
-import type { JobWidgetView } from "@oh-my-pi/pi-tui/tools/job-widget";
-import type { AgentProgress } from "@oh-my-pi/pi-tui/tools/task";
+import type { AgentRecordLike } from "@oh-my-pi/pi-coding-agent/registry/agent-hub-types";
+import {
+	type ObservableSession,
+	SessionObserverRegistry,
+	type SubagentLifecyclePayload,
+	type SubagentProgressPayload,
+	TASK_SUBAGENT_LIFECYCLE_CHANNEL,
+	TASK_SUBAGENT_PROGRESS_CHANNEL,
+} from "@oh-my-pi/pi-coding-agent/task/session-observer-registry";
+import type { AgentProgress } from "@oh-my-pi/pi-coding-agent/task/task-details";
+import type { JobWidgetView } from "@oh-my-pi/pi-coding-agent/tools/details/job-widget";
+import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import { createRoot, resolveChildren } from "@oh-my-pi/pi-tui";
+import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
+import { describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
+import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
+import { type TapeView, Tray, type TrayAgentItem, type TrayItem, TrayModel, trayDoingText } from "../src/ui/dock";
+import { COLLECT_DEADLINE_MS, collected } from "./helpers/gc";
 
 function progress(id: string, overrides: Partial<AgentProgress> = {}): AgentProgress {
 	return {
@@ -84,6 +97,11 @@ function job(id: string, overrides: Partial<AsyncJob> = {}): AsyncJob {
 	};
 }
 
+/** The job that ran agent `id`, settled as `status`. */
+function taskJob(id: string, status: AsyncJob["status"], overrides: Partial<AsyncJob> = {}): AsyncJob {
+	return job(id, { type: "task", agentId: id, status, ...overrides });
+}
+
 const WIDGET: JobWidgetView = {
 	title: "loadtest",
 	headline: { text: "186 tok/s" },
@@ -140,25 +158,51 @@ function input(f: Fixture, now = 60_000): TrayInput {
 	};
 }
 
+const build = (f: Fixture, memory = new TrayMemory()) => buildTrayItems(input(f), memory);
+
 function cards(f: Fixture, memory = new TrayMemory()): string[] {
-	return buildTrayItems(input(f), memory).items.map(item => `${item.item}:${item.ref}:${item.status}`);
+	return build(f, memory).items.map(item => `${item.item}:${item.ref}:${item.status}`);
+}
+
+/** Agent `id`'s job settled as `status`, its result not yet consumed. */
+function settle(f: Fixture, id: string, status: AsyncJob["status"]): void {
+	f.agentJobs.set(id, taskJob(id, status));
+}
+
+/** A described native node. */
+interface NativeNode {
+	readonly k: string;
+	readonly key?: string;
+	readonly p?: Readonly<Record<string, unknown>>;
+	readonly c?: readonly NativeNode[];
 }
 
 function children(node: NativeNode | undefined): NativeNode[] {
-	return (node?.c ?? []).filter((child): child is NativeNode => "k" in child);
+	return [...(node?.c ?? [])];
 }
 
-function role(node: NativeNode | undefined): unknown {
-	return node?.p ? Reflect.get(node.p, "role") : undefined;
+function prop(node: NativeNode | undefined, key: string): unknown {
+	return node?.p?.[key];
 }
 
-const action = (act: string, value: string): NativeUiEvent => ({ type: "action", key: "", act, value, mods: [] });
+const role = (node: NativeNode | undefined): unknown => prop(node, "role");
+
+const env = staticEnvironment(loadThemeSync("dark"));
+
+/** The tray node the dock describes for `model` now. */
+function describeTray(model: TrayModel): NativeNode {
+	return createRoot(dispose => {
+		try {
+			const [root] = resolveChildren(Tray({ model, now: () => 60_000 }))();
+			if (!root) throw new Error("built nothing");
+			return describeTree(root, env) as NativeNode;
+		} finally {
+			dispose();
+		}
+	});
+}
 
 describe("tray items", () => {
-	beforeAll(async () => {
-		await initTheme();
-	});
-
 	it("gives cards to live agents and to settled ones until their job's result is consumed, and folds the rest into the done card", () => {
 		const f = fixture();
 		f.sessions.push(
@@ -177,11 +221,11 @@ describe("tray items", () => {
 			// A message woke it: running in the registry, unknown to the observer.
 			ref("Woken", "running"),
 		);
-		f.agentJobs.set("Unread", job("Unread", { type: "task", agentId: "Unread", status: "completed" }));
-		f.agentJobs.set("Delivered", job("Delivered", { type: "task", agentId: "Delivered", status: "completed" }));
+		settle(f, "Unread", "completed");
+		settle(f, "Delivered", "completed");
 		f.consumed.add("Delivered");
 
-		const items = buildTrayItems(input(f), new TrayMemory()).items;
+		const items = build(f).items;
 		expect(items.map(item => `${item.item}:${item.ref}:${item.status}`)).toEqual([
 			"agent:Queued:queued",
 			"agent:Running:running",
@@ -230,34 +274,62 @@ describe("tray items", () => {
 		]);
 	});
 
+	it("orders cards by urgency (failed, live, done), each group in spawn order, so a change of state moves a card once", () => {
+		const f = fixture();
+		const memory = new TrayMemory();
+		f.sessions.push(observed("A", "active"), observed("B", "failed"), observed("C", "active"));
+		f.refs.push(ref("A", "running", 1), ref("B", "idle", 2), ref("C", "running", 3));
+		settle(f, "B", "failed");
+		f.jobs.push(
+			job("bg_1", { startTime: 10, status: "failed", endTime: 20, errorText: "boom" }),
+			job("bg_2", { startTime: 30 }),
+		);
+		expect(cards(f, memory)).toEqual([
+			"agent:B:failed",
+			"job:bg_1:failed",
+			"agent:A:running",
+			"agent:C:running",
+			"job:bg_2:running",
+		]);
+
+		// A finishes, its result not yet delivered: it joins the done ones, after what is under way.
+		f.sessions[0] = observed("A", "completed");
+		f.refs[0] = ref("A", "idle", 1);
+		settle(f, "A", "completed");
+		expect(cards(f, memory)).toEqual([
+			"agent:B:failed",
+			"job:bg_1:failed",
+			"agent:C:running",
+			"job:bg_2:running",
+			"agent:A:done",
+		]);
+	});
+
 	it("reads an agent being revived to be viewed as still finished, and its dot as it ended", () => {
 		const f = fixture();
 		const memory = new TrayMemory();
 		f.refs.push(ref("Seen", "aborted", 1), ref("Kept", "idle", 2));
-		expect(buildTrayItems(input(f), memory)).toMatchObject({
+		expect(build(f, memory)).toMatchObject({
 			quiet: true,
 			items: [
-				{ ref: "Seen", status: "stopped" },
 				{ ref: "Kept", status: "done" },
+				{ ref: "Seen", status: "stopped" },
 			],
 		});
 		// Opened to view: reopened `parked`, then `running` while it revives, its last activity bumped.
 		f.reviving.add("Seen");
 		f.refs[0] = { ...ref("Seen", "running", 1), lastActivity: 99_000 };
-		expect(buildTrayItems(input(f), memory)).toMatchObject({
+		expect(build(f, memory)).toMatchObject({
 			quiet: true,
 			items: [
-				{ ref: "Seen", status: "stopped" },
 				{ ref: "Kept", status: "done" },
+				{ ref: "Seen", status: "stopped" },
 			],
 		});
 		// Revived and idle: unchanged still.
 		f.reviving.delete("Seen");
 		f.refs[0] = { ...ref("Seen", "idle", 1), lastActivity: 99_000 };
-		expect(buildTrayItems(input(f), memory).items.map(item => `${item.ref}:${item.status}`)).toEqual([
-			"Seen:stopped",
-			"Kept:done",
-		]);
+		expect(build(f, memory).items.map(item => `${item.ref}:${item.status}`)).toEqual(["Kept:done", "Seen:stopped"]);
 	});
 
 	it("keeps agents and jobs disjoint: a job that runs an agent is that agent's card, never a job card", () => {
@@ -279,7 +351,7 @@ describe("tray items", () => {
 			job("bg_2", { status: "failed", endTime: 2_000, errorText: "boom" }),
 			job("bg_3", { status: "cancelled", endTime: 2_000 }),
 		);
-		expect(cards(f)).toEqual(["job:bg_1:done", "job:bg_2:failed"]);
+		expect(cards(f)).toEqual(["job:bg_2:failed", "job:bg_1:done"]);
 		f.consumed.add("bg_1");
 		expect(cards(f)).toEqual(["job:bg_2:failed"]);
 	});
@@ -287,7 +359,7 @@ describe("tray items", () => {
 	it("keeps every card while nothing is live, calling the tray quiet unless something runs or failed", () => {
 		const f = fixture();
 		const memory = new TrayMemory();
-		const quiet = (): boolean => buildTrayItems(input(f), memory).quiet;
+		const quiet = (): boolean => build(f, memory).quiet;
 		f.refs.push(ref("Old", "idle"));
 		// Only finished work: quiet, and the finished agent has its own card.
 		expect(cards(f, memory)).toEqual(["agent:Old:done"]);
@@ -300,7 +372,7 @@ describe("tray items", () => {
 		// A settled agent whose result still waits keeps its card once the job is done and delivered.
 		f.sessions.push({ ...observed("Scout", "completed"), lastUpdate: 90_000 });
 		f.refs.push(ref("Scout", "idle", 5));
-		f.agentJobs.set("Scout", job("Scout", { type: "task", agentId: "Scout", status: "completed" }));
+		settle(f, "Scout", "completed");
 		f.jobs[0] = job("bg_1", { status: "completed", endTime: 95_000, resultText: "ok" });
 		f.consumed.add("bg_1");
 		expect(cards(f, memory)).toEqual(["agent:Old:done", "agent:Scout:done"]);
@@ -309,7 +381,7 @@ describe("tray items", () => {
 		// A failure alone is worth the room.
 		f.jobs.push(job("bg_2", { status: "failed", endTime: 96_000, errorText: "boom" }));
 		expect(quiet()).toBe(false);
-		expect(cards(f, memory)).toEqual(["agent:Scout:done", "job:bg_2:failed", "done:done:done"]);
+		expect(cards(f, memory)).toEqual(["job:bg_2:failed", "agent:Scout:done", "done:done:done"]);
 		memory.dismissed.add("job:bg_2");
 		expect(quiet()).toBe(true);
 	});
@@ -328,15 +400,12 @@ describe("tray items", () => {
 			}),
 		});
 		f.refs.push({ ...ref("Fresh", "idle", 30), sessionFile: "/tmp/Fresh.jsonl" });
-		f.agentJobs.set("Fresh", job("Fresh", { type: "task", agentId: "Fresh", status: "completed" }));
+		settle(f, "Fresh", "completed");
 		f.consumed.add("Fresh");
 		// Failed, its result delivered: red, yet the tray stays quiet.
 		f.sessions.push(observed("Broke", "failed"));
 		f.refs.push({ ...ref("Broke", "idle", 20), sessionFile: "/tmp/Broke.jsonl" });
-		f.agentJobs.set(
-			"Broke",
-			job("Broke", { type: "task", agentId: "Broke", status: "failed", errorText: "boom\nstack" }),
-		);
+		f.agentJobs.set("Broke", taskJob("Broke", "failed", { errorText: "boom\nstack" }));
 		f.consumed.add("Broke");
 		// Restored from disk: no observer session, only the registry's saved history.
 		f.refs.push({
@@ -346,14 +415,9 @@ describe("tray items", () => {
 			history: { agent: "m2", metrics: { tokens: 0, requests: 0, tools: 4, cost: 0, durationMs: 95_000 } },
 		});
 
-		const build = buildTrayItems(input(f), new TrayMemory());
-		expect(build.quiet).toBe(true);
-		expect(build.items.map(item => `${item.item}:${item.ref}:${item.status}`)).toEqual([
-			"agent:Restored:done",
-			"agent:Broke:failed",
-			"agent:Fresh:done",
-		]);
-		const [restored, broke, fresh] = build.items;
+		expect(build(f).quiet).toBe(true);
+		expect(cards(f)).toEqual(["agent:Broke:failed", "agent:Restored:done", "agent:Fresh:done"]);
+		const [broke, restored, fresh] = build(f).items;
 		expect(fresh).toMatchObject({
 			acted: 30,
 			text: "Checker: ✓ wrapper passes (exit 0)",
@@ -377,7 +441,9 @@ describe("tray items", () => {
 			// No task, no calls recorded: a closer look would repeat the card.
 			look: false,
 		});
-		const card = describeTrayCard(restored!, 0);
+		const model = new TrayModel();
+		model.items.set([restored as TrayAgentItem]);
+		const card = children(describeTray(model))[0];
 		expect(children(children(card)[0]).map(role)).toEqual([
 			"omp.tray.dot",
 			"omp.tray.name",
@@ -390,7 +456,7 @@ describe("tray items", () => {
 	it("shows the newest 48 finished agents as cards in a quiet tray, the done card standing for the earlier ones", () => {
 		const f = fixture();
 		for (let i = 0; i < 60; i++) f.refs.push(ref(`Agent${i}`, "idle", i));
-		const { items, quiet } = buildTrayItems(input(f), new TrayMemory());
+		const { items, quiet } = build(f);
 		expect(quiet).toBe(true);
 		expect(items).toHaveLength(49);
 		// In spawn order, the done card last.
@@ -408,7 +474,7 @@ describe("tray items", () => {
 		f.jobs.push(job("bg_1"));
 		const said = (activity: string): string => {
 			f.refs.splice(0, f.refs.length, { ...ref("Done", "idle"), activity });
-			const done = buildTrayItems(input(f), new TrayMemory()).items.at(-1);
+			const done = build(f).items.at(-1);
 			return done?.item === "done" ? done.entries[0]!.line : "";
 		};
 		expect(said("**Checker:** `✓ wrapper passes` (exit 0)…")).toBe("Checker: ✓ wrapper passes (exit 0)…");
@@ -424,7 +490,7 @@ describe("tray items", () => {
 		);
 		// The registry's display name for a task subagent is its agent type.
 		f.refs.push({ ...ref("ScanAuth", "running"), displayName: "m2" }, { ...ref("Old", "idle"), displayName: "m2" });
-		const [card, done] = buildTrayItems(input(f), new TrayMemory()).items;
+		const [card, done] = build(f).items;
 		expect(card).toMatchObject({
 			name: "ScanAuth",
 			type: "m2",
@@ -436,40 +502,94 @@ describe("tray items", () => {
 		expect(done?.item === "done" && done.entries[0]?.name).toBe("Old");
 	});
 
-	it("follows a running agent's stream between calls: the call it writes, its newest line, its reasoning", () => {
+	it("shows a running agent's latest call: the one it runs, else writes, else its last, with what that changed", () => {
 		const f = fixture();
 		f.refs.push(ref("Scout", "running"));
-		const last = { tool: "edit", args: "src/norm.py", argsKey: "path", endMs: 30_000 };
-		const writing = { kind: "call", tool: "write", args: "tests/test_norm.py", argsKey: "path" } as const;
-		const doing = (overrides: Partial<AgentProgress>): [string, string] => {
-			f.sessions.splice(0, 1, observed("Scout", "active", { recentTools: [last], ...overrides }));
-			const card = buildTrayItems(input(f), new TrayMemory()).items[0];
-			return card?.item === "agent" ? [card.tool, card.text] : ["", ""];
+		const last = {
+			tool: "edit",
+			args: "src/norm.py, ~/lib/test_norm.py",
+			argsKey: "path",
+			intent: "Fixing the norm",
+			added: 42,
+			removed: 12,
+			endMs: 30_000,
 		};
-		expect(doing({})).toEqual(["edit", "src/norm.py"]);
-		expect(doing({ streaming: writing })).toEqual(["write", "tests/test_norm.py"]);
-		expect(doing({ streaming: { ...writing, intent: "Writing the norm test: Cover the zero vector" } })).toEqual([
-			"write",
-			"Writing the norm test",
-		]);
-		expect(doing({ currentTool: "bash", currentToolArgs: "[ -f norm.ts ]: echo found" })).toEqual([
-			"bash",
-			"[ -f norm.ts ]: echo found",
-		]);
+		const writing = {
+			kind: "call",
+			tool: "write",
+			args: "tests/test_norm.py",
+			argsKey: "path",
+			intent: "Writing the norm test: Cover the zero vector",
+		} as const;
+		const doing = (overrides: Partial<AgentProgress>): string => {
+			f.sessions.splice(0, 1, observed("Scout", "active", { recentTools: [last], ...overrides }));
+			const card = build(f).items[0];
+			return card?.item === "agent" ? trayDoingText(card) : "";
+		};
+		// File names only, never the intent; an edit's diff counts at the end.
+		expect(doing({})).toBe("Edit norm.py, test_norm.py +42 −12");
+		// Reasoning and prose between calls leave the last call shown.
+		expect(doing({ streaming: { kind: "thinking" } })).toBe("Edit norm.py, test_norm.py +42 −12");
+		expect(doing({ streaming: { kind: "text" }, recentOutput: ["Next, the norm test"] })).toBe(
+			"Edit norm.py, test_norm.py +42 −12",
+		);
+		expect(doing({ recentTools: [{ ...last, removed: 0 }] })).toBe("Edit norm.py, test_norm.py +42");
+		expect(doing({ recentTools: [{ ...last, added: undefined, removed: undefined, isError: true }] })).toBe(
+			"Edit norm.py, test_norm.py failed",
+		);
+		expect(doing({ streaming: writing })).toBe("Write test_norm.py");
+		expect(doing({ currentTool: "ast_grep", currentToolArgs: "fn $A($$$)", currentToolArgsKey: "pattern" })).toBe(
+			"Ast grep fn $A($$$)",
+		);
+		// A call that runs outranks what streams beside it; a command keeps its paths.
 		expect(
-			doing({ streaming: { kind: "text" }, recentOutput: ["**Next**, the norm test", "Fixed the edit"] }),
-		).toEqual(["", "Next, the norm test"]);
-		expect(doing({ streaming: { kind: "thinking" } })).toEqual(["", "Thinking"]);
-		// A call that runs outranks what streams beside it.
-		expect(
-			doing({ currentTool: "bash", currentToolArgs: "bun test", currentToolArgsKey: "command", streaming: writing }),
-		).toEqual(["bash", "bun test"]);
-		// The closer look ends with the call being written, as the card says.
+			doing({
+				currentTool: "bash",
+				currentToolArgs: "bun test test/norm.test.ts",
+				currentToolArgsKey: "command",
+				streaming: writing,
+			}),
+		).toBe("Bash bun test test/norm.test.ts");
+		expect(doing({ recentTools: [], streaming: { kind: "thinking" } })).toBe("Thinking");
+		// The closer look has the room for intents; it ends with the call being written.
 		expect(
 			trayAgentDetail(observed("Scout", "active", { recentTools: [last], streaming: writing }), 60_000).tail,
 		).toEqual([
-			{ tool: "edit", text: "src/norm.py", state: "ok", age: undefined },
-			{ tool: "write", text: "tests/test_norm.py", state: "run", age: undefined },
+			{ tool: "edit", text: "Fixing the norm", state: "ok", age: undefined },
+			{
+				tool: "write",
+				text: "Writing the norm test",
+				state: "run",
+				age: undefined,
+			},
+		]);
+	});
+
+	it("marks a running agent inside a wait as waiting, never one at work, between calls or revived", () => {
+		const f = fixture();
+		f.sessions.push(
+			observed("Waiter", "active", { currentTool: "wait" }),
+			observed("Worker", "active", { currentTool: "bash" }),
+			observed("Between", "active"),
+			// Its registry says it runs again; its observer snapshot is the last run's.
+			observed("Revived", "completed", { currentTool: "wait" }),
+		);
+		f.refs.push(
+			ref("Waiter", "running"),
+			ref("Worker", "running", 1),
+			ref("Between", "running", 2),
+			ref("Revived", "running", 3),
+		);
+		const faces = build(f).items.map(item => [
+			item.ref,
+			item.status,
+			item.item === "agent" && item.waiting ? true : undefined,
+		]);
+		expect(faces).toEqual([
+			["Waiter", "running", true],
+			["Worker", "running", undefined],
+			["Between", "running", undefined],
+			["Revived", "running", undefined],
 		]);
 	});
 
@@ -485,9 +605,8 @@ describe("tray items", () => {
 			{ ...ref("Running", "running"), session: switched },
 			{ ...ref("Settled", "idle"), session: switched },
 		);
-		f.agentJobs.set("Settled", job("Settled", { type: "task", agentId: "Settled", status: "completed" }));
-		const models = () =>
-			buildTrayItems(input(f), new TrayMemory()).items.map(item => (item.item === "agent" ? item.model : ""));
+		settle(f, "Settled", "completed");
+		const models = () => build(f).items.map(item => (item.item === "agent" ? item.model : ""));
 		// A job's undelivered result keeps the settled card beside the running one.
 		expect(models()).toEqual(["gpt-5.5 · low", "claude-opus-4-5 · high"]);
 		// Nothing runs: the settled agent's own card in a quiet tray.
@@ -534,30 +653,276 @@ describe("tray items", () => {
 		f.jobs.push(job("bg_1"));
 		f.sessions[0] = { ...observed("Scout", "completed"), lastUpdate: 90_000 };
 		f.refs[0] = ref("Scout", "idle");
-		f.agentJobs.set("Scout", job("Scout", { type: "task", agentId: "Scout", status: "completed" }));
+		settle(f, "Scout", "completed");
 		expect(acted(95_000)).toBe(90_000);
 		expect(acted(99_000)).toBe(90_000);
 	});
+
+	describe("an ended agent's run data", () => {
+		const ID = "Indexer";
+
+		const started: SubagentLifecyclePayload = {
+			id: ID,
+			agent: "task",
+			agentSource: "bundled",
+			description: "Index the repo",
+			status: "started",
+			index: 0,
+		};
+
+		/** The agent's span labels on the Tape once the tray saw it settle: its calls, then its result. */
+		const recorded = ["Bash bun run index", "Done: Index the repo", "Read index.ts"];
+
+		const cardFaces = (items: readonly TrayItem[]): string[] =>
+			items.map(item => `${item.item}:${item.ref}:${item.status}`);
+
+		/** The agent's span labels on `tape`. */
+		const labels = (tape: TapeView | undefined): string[] | undefined =>
+			tape?.lanes
+				.find(lane => lane.ref === ID)
+				?.spans.map(span => span.label)
+				.toSorted();
+
+		/**
+		 * Emits a running frame whose yield data holds a large payload, as the executor reports a run
+		 * mid-flight; returns a weak reference to that payload. Kept out of the test body so no strong
+		 * local outlives the frame.
+		 */
+		function emitRunningFrame(bus: EventBus): WeakRef<object> {
+			const now = Date.now();
+			const payload = { rows: Array.from({ length: 50_000 }, (_, i) => `row ${i}`) };
+			const frame: SubagentProgressPayload = {
+				index: 0,
+				agent: "task",
+				agentSource: "bundled",
+				task: ID,
+				progress: progress(ID, {
+					durationMs: 3_000,
+					recentTools: [{ tool: "read", args: "src/index.ts", argsKey: "path", endMs: now - 2_000 }],
+					currentTool: "bash",
+					currentToolArgs: "bun run index",
+					currentToolArgsKey: "command",
+					currentToolStartMs: now - 1_000,
+					extractedToolData: { yield: [payload] },
+				}),
+			};
+			bus.emit(TASK_SUBAGENT_PROGRESS_CHANNEL, frame);
+			return new WeakRef(payload);
+		}
+
+		/**
+		 * Agent `ID` mid-run in a real observer registry, its frame carrying a large yield payload (a running
+		 * job keeps the tray up). `input()` is the tray's input over the registry's rows now, and `reads()` how
+		 * many times it was read (each build reads it once); `read()` builds the tray from it with one memory,
+		 * giving its cards and the agent's labels on the Tape for them; `end()` ends the run as the executor
+		 * reports it, its job's result not yet delivered.
+		 */
+		function running() {
+			const f = fixture();
+			const memory = new TrayMemory();
+			const bus = new EventBus();
+			const observers = new SessionObserverRegistry();
+			observers.subscribeToEventBus(bus, bus);
+			f.refs.push(ref(ID, "running"));
+			f.jobs.push(job("bg_1"));
+			bus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, started);
+			const yielded = emitRunningFrame(bus);
+			let reads = 0;
+			const now = (): TrayInput => {
+				reads++;
+				return { ...input(f, Date.now()), sessions: observers.getSessions() };
+			};
+			return {
+				f,
+				observers,
+				yielded,
+				input: now,
+				reads: () => reads,
+				read: () => {
+					const tray = now();
+					const { items } = buildTrayItems(tray, memory);
+					return { cards: cardFaces(items), tape: labels(buildTape(tray, memory, items)) };
+				},
+				end: (): void => {
+					bus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, { ...started, status: "completed" });
+					f.refs[0] = ref(ID, "idle");
+					settle(f, ID, "completed");
+				},
+			};
+		}
+
+		it("lets go of the frame it read mid-run once a session switch drops the agent's row, keeping its Tape", async () => {
+			const run = running();
+			try {
+				expect(run.read().cards).toEqual([`agent:${ID}:running`, "job:bg_1:running"]);
+				run.end();
+				// A session switch resets the observer registry, as the mode's `resetObserverRegistry` does; the
+				// tray's memory stays, and the agent goes to the done card.
+				run.observers.resetSessions();
+				expect(run.read().cards).toEqual(["job:bg_1:running", "done:done:done"]);
+				expect(await collected(run.yielded, COLLECT_DEADLINE_MS)).toBe(true);
+				// Read after the collection, so the tray's memory stayed reachable through it: the done card's Tape
+				// still shows the calls the tray saw.
+				expect(run.read().tape).toEqual(["Bash bun run index", "Read index.ts"]);
+			} finally {
+				run.observers.dispose();
+			}
+		}, 30_000);
+
+		it("lets go of the frame it read mid-run while pinned agents are off, keeping its card and Tape for when they are on", async () => {
+			const run = running();
+			try {
+				expect(run.read().cards).toEqual([`agent:${ID}:running`, "job:bg_1:running"]);
+				run.end();
+				run.f.showAgents = false;
+				expect(run.read().cards).toEqual(["job:bg_1:running"]);
+				expect(await collected(run.yielded, COLLECT_DEADLINE_MS)).toBe(true);
+				// Pinned agents on again, read after the collection so the tray's memory stayed reachable through
+				// it: the settled card is back, its Tape whole.
+				run.f.showAgents = true;
+				expect(run.read()).toEqual({ cards: ["job:bg_1:running", `agent:${ID}:done`], tape: recorded });
+			} finally {
+				run.observers.dispose();
+			}
+		}, 30_000);
+
+		it("lets go of the frame it read mid-run once a session switch comes while it is hidden, keeping its card and Tape", async () => {
+			const run = running();
+			const tray = feedTray({ ...host(run.f), input: run.input });
+			try {
+				tray.feed.refresh();
+				expect(cardFaces(tray.feed.items)).toEqual([`agent:${ID}:running`, "job:bg_1:running"]);
+				// Hidden, then a session switch resets the observer registry mid-run; the run's end makes a new
+				// row without its frames, and nothing builds the tray meanwhile.
+				tray.feed.release();
+				run.observers.resetSessions();
+				run.end();
+				expect(await collected(run.yielded, COLLECT_DEADLINE_MS)).toBe(true);
+				// Shown again: the settled card, its Tape whole.
+				tray.feed.refresh();
+				expect(cardFaces(tray.feed.items)).toEqual(["job:bg_1:running", `agent:${ID}:done`]);
+				tray.act("fleet.tape", "on");
+				expect(labels(tray.model.tape.peek())).toEqual(recorded);
+			} finally {
+				run.observers.dispose();
+			}
+		}, 30_000);
+
+		it("lets go of the frame it read mid-run once it is hidden with the agent's closer look open, keeping its card and Tape", async () => {
+			// The closer look's timer runs on the fake clock, so it comes due before the run ends, as it can in use.
+			vi.useFakeTimers();
+			const run = running();
+			const tray = feedTray({ ...host(run.f), input: run.input });
+			try {
+				tray.feed.refresh();
+				tray.act("tray.peek", ID);
+				// The running call shows no elapsed time yet: the closer look's timer rebuilds it once the call is 5 s old.
+				expect(tray.model.peekDetail.peek()?.tail.at(-1)).toMatchObject({
+					tool: "bash",
+					state: "run",
+					age: undefined,
+				});
+				tray.feed.release();
+				// Past that moment, then the run ends, nothing building the tray.
+				vi.advanceTimersByTime(5_000);
+				vi.useRealTimers();
+				run.end();
+				expect(await collected(run.yielded, COLLECT_DEADLINE_MS)).toBe(true);
+				// Shown again: the settled card, its closer look with no running call, its Tape whole.
+				tray.feed.refresh();
+				expect(cardFaces(tray.feed.items)).toEqual(["job:bg_1:running", `agent:${ID}:done`]);
+				expect(tray.model.peekDetail.peek()?.tail.map(event => [event.tool, event.state])).toEqual([
+					["read", "ok"],
+				]);
+				tray.act("fleet.tape", "on");
+				expect(labels(tray.model.tape.peek())).toEqual(recorded);
+			} finally {
+				vi.useRealTimers();
+				run.observers.dispose();
+			}
+		}, 30_000);
+
+		it("stops rebuilding its open Tape once it is hidden, and opens it again, ticking, once shown", () => {
+			// The Tape ticks on the fake clock, so each tick's rebuild (one read of the tray's input) is counted.
+			vi.useFakeTimers();
+			const run = running();
+			const spies = host(run.f);
+			const tray = feedTray({ ...spies, input: run.input });
+			try {
+				tray.feed.refresh();
+				tray.act("fleet.tape", "on");
+				// Open, it rebuilds once a second.
+				const opened = run.reads();
+				vi.advanceTimersByTime(1_000);
+				expect(run.reads()).toBe(opened + 1);
+				// Hidden: the mode releases it, and nothing rebuilds it.
+				tray.feed.release();
+				const hidden = run.reads();
+				vi.advanceTimersByTime(3_000);
+				expect(run.reads()).toBe(hidden);
+				// Shown again, `/hub` rebuilds the tray and opens the Tape: its sheet mounts again, and its live edge
+				// moves with each tick.
+				tray.feed.refresh();
+				tray.act("fleet.tape", "on");
+				expect(spies.showTape.mock.calls).toEqual([[true], [false], [true]]);
+				const reopened = tray.model.tape.peek()?.now ?? Number.NaN;
+				vi.advanceTimersByTime(1_000);
+				expect(tray.model.tape.peek()?.now).toBe(reopened + 1_000);
+				expect(labels(tray.model.tape.peek())).toEqual(["Bash bun run index", "Read index.ts"]);
+			} finally {
+				// The Tape's tick is a fake timer: stop it before the real timers return.
+				tray.feed.dispose();
+				vi.useRealTimers();
+				run.observers.dispose();
+			}
+		}, 30_000);
+	});
 });
 
-describe("Tray", () => {
-	beforeAll(async () => {
-		await initTheme();
-	});
+/** A tray fed from `host`: its feed, model, actions as the dock sends them, and its described node (refreshed). */
+function feedTray(host: TrayHost) {
+	const model = new TrayModel();
+	const feed = new TrayFeed(host, model);
+	feeds.push(feed);
+	return {
+		feed,
+		model,
+		act: (act: string, ref: string) => model.onAction?.(act, ref),
+		describe: (): NativeNode => {
+			feed.refresh();
+			return describeTray(model);
+		},
+	};
+}
 
+const feeds: TrayFeed[] = [];
+afterEach(() => {
+	for (const feed of feeds.splice(0)) feed.dispose();
+});
+
+/** A host over `f` whose actions are spies. */
+function host(f: Fixture, main = () => f.main) {
+	return {
+		input: () => input(f),
+		main,
+		focusAgent: vi.fn(),
+		showAgentHub: vi.fn(),
+		showJobsSheet: vi.fn(),
+		steer: vi.fn(),
+		stopTurn: vi.fn(),
+		killAgent: vi.fn(),
+		retryAgent: vi.fn(),
+		retryJob: vi.fn(),
+		cancelJob: vi.fn(),
+		openThread: vi.fn((_ref: string) => false),
+		showTape: vi.fn(),
+	} satisfies TrayHost;
+}
+
+describe("TrayFeed", () => {
 	function setup(f: Fixture) {
-		const host = {
-			input: () => input(f),
-			main: () => f.main,
-			focusAgent: vi.fn(),
-			showJobsSheet: vi.fn(),
-			stopAgent: vi.fn(),
-			cancelJob: vi.fn(),
-			requestRender: vi.fn(),
-		} satisfies TrayHost;
-		const tray = new Tray(host);
-		tray.setOnHost(true);
-		return { host, tray };
+		const spies = host(f);
+		return { host: spies, tray: feedTray(spies) };
 	}
 
 	function seeded(): Fixture {
@@ -567,7 +932,7 @@ describe("Tray", () => {
 			observed("Review", "completed"),
 		);
 		f.refs.push(ref("Scout", "running"), ref("Review", "idle"), ref("Old", "idle"));
-		f.agentJobs.set("Review", job("Review", { type: "task", agentId: "Review", status: "completed" }));
+		settle(f, "Review", "completed");
 		f.jobs.push(
 			job("bg_1", { progressText: "one\ntwo" }),
 			job("bg_2", { status: "completed", endTime: 3_000, resultText: "one\ntwo\nok" }),
@@ -578,111 +943,137 @@ describe("Tray", () => {
 	const refs = (root: NativeNode): unknown[] =>
 		children(root)
 			.filter(node => role(node) === "omp.tray.card")
-			.map(node => node.p && Reflect.get(node.p, "ref"));
+			.map(node => prop(node, "ref"));
 
-	it("routes each event: open, stop, dismiss and the jobs sheet; the done card and `agents.open` open nothing", () => {
+	it("keeps the cards nothing happened to and redraws those whose facts were replaced", () => {
+		const f = seeded();
+		const { tray } = setup(f);
+		tray.feed.refresh();
+		const before = new Map(tray.model.items.peek().map(item => [item.ref, item]));
+
+		// Nothing changed: the same list.
+		const items = tray.model.items.peek();
+		tray.feed.refresh();
+		expect(tray.model.items.peek()).toBe(items);
+
+		// A new progress frame for Scout; the registry replaces Old's history in place.
+		f.sessions[0] = observed("Scout", "active", { currentTool: "read", currentToolStartMs: 41_000, toolCount: 3 });
+		f.refs[2]!.history = {
+			resolvedModel: "anthropic/claude-haiku-4-5",
+			metrics: { tokens: 10, requests: 1, tools: 2, cost: 0, durationMs: 0 },
+		};
+		tray.feed.refresh();
+		const after = new Map(tray.model.items.peek().map(item => [item.ref, item]));
+		expect(after.get("Review")).toBe(before.get("Review"));
+		expect(after.get("bg_1")).toBe(before.get("bg_1"));
+		expect(after.get("Scout")).toMatchObject({ tools: 3 });
+		const done = after.get("done");
+		expect(done?.item === "done" && done.entries.find(entry => entry.id === "Old")?.meta).toBe(
+			"claude-haiku-4-5 · 2 tools",
+		);
+	});
+
+	it("routes each event: open, stop, dismiss, the jobs sheet and the hub; the done card opens nothing", () => {
 		const { host, tray } = setup(seeded());
 		tray.describe();
 
-		tray.handleNativeEvent(action("tray.peek", "Scout"));
+		tray.act("tray.peek", "Scout");
 		expect(tray.describe().p).toMatchObject({ peek: "Scout" });
-		tray.handleNativeEvent(action("tray.open", "Scout"));
+		tray.act("tray.open", "Scout");
 		expect(host.focusAgent).toHaveBeenCalledWith("Scout");
 		// Opening clears the closer look.
-		expect(tray.describe().p && Reflect.get(tray.describe().p!, "peek")).toBeUndefined();
-		tray.handleNativeEvent(action("tray.open", "bg_1"));
+		expect(prop(tray.describe(), "peek")).toBeUndefined();
+		tray.act("tray.open", "bg_1");
 		// The sheet opens on that job.
 		expect(host.showJobsSheet).toHaveBeenCalledWith("bg_1");
-		tray.handleNativeEvent(action("tray.peek", "done"));
-		tray.handleNativeEvent(action("tray.open", "done"));
+		tray.act("tray.peek", "done");
+		tray.act("tray.open", "done");
 		// The closer look stays: the done card is opened row by row.
 		expect(tray.describe().p).toMatchObject({ peek: "done" });
-		tray.handleNativeEvent(action("tray.peek", ""));
+		tray.act("tray.peek", "");
 
-		tray.handleNativeEvent(action("tray.stop", "Scout"));
-		expect(host.stopAgent).toHaveBeenCalledWith("Scout");
-		tray.handleNativeEvent(action("tray.stop", "bg_1"));
+		tray.act("tray.stop", "Scout");
+		expect(host.stopTurn).toHaveBeenCalledWith("Scout");
+		tray.act("tray.stop", "bg_1");
 		expect(host.cancelJob).toHaveBeenCalledWith("bg_1");
 		// A settled item has nothing to stop.
-		tray.handleNativeEvent(action("tray.stop", "bg_2"));
+		tray.act("tray.stop", "bg_2");
 		expect(host.cancelJob).toHaveBeenCalledTimes(1);
 
 		// Dismissing a settled agent folds it into the done card; a settled job's card goes.
-		expect(refs(tray.describe())).toEqual(["Scout", "Review", "bg_1", "bg_2", "done"]);
-		tray.handleNativeEvent(action("tray.dismiss", "Review"));
-		tray.handleNativeEvent(action("tray.dismiss", "bg_2"));
+		expect(refs(tray.describe())).toEqual(["Scout", "bg_1", "Review", "bg_2", "done"]);
+		tray.act("tray.dismiss", "Review");
+		tray.act("tray.dismiss", "bg_2");
 		// A live card cannot be dismissed.
-		tray.handleNativeEvent(action("tray.dismiss", "bg_1"));
+		tray.act("tray.dismiss", "bg_1");
 		const after = tray.describe();
 		expect(refs(after)).toEqual(["Scout", "bg_1", "done"]);
-		expect(JSON.stringify(children(after).find(node => node.p && Reflect.get(node.p, "ref") === "done"))).toContain(
-			'"2 done"',
-		);
+		expect(JSON.stringify(children(after).find(node => prop(node, "ref") === "done"))).toContain('"2 done"');
 
-		const calls = (): number[] =>
-			[host.focusAgent, host.showJobsSheet, host.stopAgent, host.cancelJob].map(fn => fn.mock.calls.length);
-		const before = calls();
-		tray.handleNativeEvent(action("agents.open", ""));
-		expect(calls()).toEqual(before);
-		tray.handleNativeEvent(action("jobs.open", ""));
+		// A host that shows no tray (Tern's phone) opens the hub through it.
+		tray.act("agents.open", "");
+		expect(host.showAgentHub).toHaveBeenCalledTimes(1);
+		tray.act("jobs.open", "");
 		expect(host.showJobsSheet).toHaveBeenCalledTimes(2);
+	});
+
+	it("opens a mentioned agent's chat; a mentioned job or agent with no chat unfolds its thread", () => {
+		const f = seeded();
+		f.refs.push({ ...ref("Advisor", "idle", 1), kind: "advisor" });
+		f.unopenable.add("Advisor");
+		const { host, tray } = setup(f);
+		tray.describe();
+
+		tray.act("tray.peek", "Scout");
+		tray.act("fleet.open", "Scout");
+		expect(host.focusAgent.mock.calls).toEqual([["Scout"]]);
+		expect(host.openThread).not.toHaveBeenCalled();
+		expect(prop(tray.describe(), "peek")).toBeUndefined();
+
+		tray.act("fleet.open", "bg_1");
+		tray.act("fleet.open", "Advisor");
+		expect(host.openThread.mock.calls.map(call => call[0])).toEqual(["bg_1", "Advisor"]);
+		expect(host.focusAgent).toHaveBeenCalledTimes(1);
 	});
 
 	it("drops the closer look when its card goes, and ignores a peek at no card", () => {
 		const f = seeded();
 		const { tray } = setup(f);
 		tray.describe();
-		tray.handleNativeEvent(action("tray.peek", "nobody"));
+		tray.act("tray.peek", "nobody");
 		expect(children(tray.describe()).some(node => role(node) === "omp.tray.peek")).toBe(false);
 
-		tray.handleNativeEvent(action("tray.peek", "bg_2"));
+		tray.act("tray.peek", "bg_2");
 		const look = children(tray.describe()).at(-1);
 		expect(look?.p).toMatchObject({ role: "omp.tray.peek", ref: "bg_2" });
 		expect(JSON.stringify(look)).toContain('"tray.dismiss=bg_2"');
 
 		f.consumed.add("bg_2");
-		tray.refresh();
 		const root = tray.describe();
 		expect(children(root).some(node => role(node) === "omp.tray.peek")).toBe(false);
-		expect(root.p && Reflect.get(root.p, "peek")).toBeUndefined();
+		expect(prop(root, "peek")).toBeUndefined();
 	});
 
-	it("captions the idle status row while the tray shows cards, and stays silent without them", () => {
+	it("captions the status row while the tray shows cards, and stays silent without them", () => {
 		const f = fixture();
 		f.jobs.push(job("bg_1"), job("bg_2", { status: "failed", endTime: 2_000, errorText: "boom" }));
 		const { tray } = setup(f);
-		expect(tray.caption(true)?.p).toEqual({
-			role: "omp.tray.caption",
-			text: "1 job in the background",
-			wrap: "none",
-			truncate: "end",
-		});
-		expect(tray.caption(false)).toBeUndefined();
+		tray.feed.refresh();
+		expect(tray.model.focusTray()).toBe(true);
+		expect(tray.describe().p).toMatchObject({ focus: 1 });
+		expect(tray.feed.caption()).toBe("1 job in the background");
 		// A failure alone is still worth the row.
 		f.jobs.splice(0, 1);
-		expect(tray.caption(true)?.p).toMatchObject({ text: "1 job finished" });
+		tray.feed.refresh();
+		expect(tray.feed.caption()).toBe("1 job finished");
 		// Only finished work: the tray is quiet, and a caption over it would announce nothing.
 		f.jobs[0] = job("bg_2", { status: "completed", endTime: 2_000, resultText: "ok" });
-		expect(tray.caption(true)).toBeUndefined();
 		expect(tray.describe().p).toMatchObject({ role: "omp.tray", quiet: true, main: "working" });
+		expect(tray.feed.caption()).toBeUndefined();
 		f.jobs.splice(0, 1);
-		expect(tray.caption(true)).toBeUndefined();
-	});
-
-	it("describes nothing in the header off a tray host, and focuses the tray only while it shows cards", () => {
-		const f = fixture();
-		const { host, tray } = setup(f);
-		tray.describe();
-		expect(tray.focus()).toBe(false);
-		f.jobs.push(job("bg_1"));
-		tray.refresh();
-		expect(tray.focus()).toBe(true);
-		expect(tray.describe().p).toMatchObject({ focus: 1 });
-		expect(host.requestRender).toHaveBeenCalled();
-
-		tray.setOnHost(false);
-		expect(tray.caption(true)).toBeUndefined();
-		expect(tray.focus()).toBe(false);
+		tray.feed.refresh();
+		expect(tray.feed.caption()).toBeUndefined();
+		expect(tray.model.focusTray()).toBe(false);
 	});
 
 	it("looks closer at, opens and dismisses a finished agent's own card in a quiet tray", () => {
@@ -699,35 +1090,33 @@ describe("Tray", () => {
 		const { host, tray } = setup(f);
 		expect(refs(tray.describe())).toEqual(["Advisor", "Openable"]);
 
-		tray.handleNativeEvent(action("tray.peek", "Openable"));
+		tray.act("tray.peek", "Openable");
 		const look = children(tray.describe()).at(-1)!;
 		expect(look.p).toMatchObject({ role: "omp.tray.peek", ref: "Openable" });
 		expect(
 			children(children(look)[0])
 				.filter(node => node.k === "button")
-				.map(node => node.p && Reflect.get(node.p, "actions")),
+				.map(node => prop(node, "actions")),
 		).toEqual([{ click: "tray.open=Openable" }, { click: "tray.dismiss=Openable" }, { click: "tray.peek=" }]);
-		tray.handleNativeEvent(action("tray.open", "Openable"));
+		tray.act("tray.open", "Openable");
 		expect(host.focusAgent).toHaveBeenCalledWith("Openable");
 
 		// One nothing can open, with nothing more to show than its card: no closer look, no Open.
-		tray.handleNativeEvent(action("tray.peek", "Openable"));
-		const advisor = children(tray.describe()).find(node => node.p && Reflect.get(node.p, "ref") === "Advisor")!;
+		tray.act("tray.peek", "Openable");
+		const advisor = children(tray.describe()).find(node => prop(node, "ref") === "Advisor")!;
 		expect(advisor.p).toMatchObject({ look: false });
-		tray.handleNativeEvent(action("tray.peek", "Advisor"));
+		tray.act("tray.peek", "Advisor");
 		// The open closer look stays where it was.
 		expect(tray.describe().p).toMatchObject({ peek: "Openable" });
-		tray.handleNativeEvent(action("tray.open", "Advisor"));
+		tray.act("tray.open", "Advisor");
 		expect(host.focusAgent).toHaveBeenCalledTimes(1);
 
 		// Dismissed without a closer look ever opened on it: its card goes, the done card keeps it reachable.
-		tray.handleNativeEvent(action("tray.peek", ""));
-		tray.handleNativeEvent(action("tray.dismiss", "Advisor"));
+		tray.act("tray.peek", "");
+		tray.act("tray.dismiss", "Advisor");
 		const after = tray.describe();
 		expect(refs(after)).toEqual(["Openable", "done"]);
-		expect(JSON.stringify(children(after).find(node => node.p && Reflect.get(node.p, "ref") === "done"))).toContain(
-			'"1 more done"',
-		);
+		expect(JSON.stringify(children(after).find(node => prop(node, "ref") === "done"))).toContain('"1 more done"');
 	});
 
 	it("marks the cards whose closer look would add nothing, and ignores a look at them", () => {
@@ -747,12 +1136,7 @@ describe("Tray", () => {
 		);
 		f.widgets.add("bg_1");
 		const { host, tray } = setup(f);
-		const looks = Object.fromEntries(
-			children(tray.describe()).map(card => [
-				card.p && Reflect.get(card.p, "ref"),
-				card.p && Reflect.get(card.p, "look"),
-			]),
-		);
+		const looks = Object.fromEntries(children(tray.describe()).map(card => [prop(card, "ref"), prop(card, "look")]));
 		expect(looks).toEqual({
 			Scout: undefined,
 			Woken: false,
@@ -761,14 +1145,14 @@ describe("Tray", () => {
 			bg_2: false,
 			bg_3: undefined,
 		});
-		tray.handleNativeEvent(action("tray.peek", "bg_2"));
+		tray.act("tray.peek", "bg_2");
 		expect(children(tray.describe()).some(node => role(node) === "omp.tray.peek")).toBe(false);
 		// Its menu works without a closer look.
-		tray.handleNativeEvent(action("tray.stop", "bg_2"));
+		tray.act("tray.stop", "bg_2");
 		expect(host.cancelJob).toHaveBeenCalledWith("bg_2");
-		tray.handleNativeEvent(action("tray.stop", "Woken"));
-		expect(host.stopAgent).toHaveBeenCalledWith("Woken");
-		tray.handleNativeEvent(action("tray.peek", "Scout"));
+		tray.act("tray.stop", "Woken");
+		expect(host.stopTurn).toHaveBeenCalledWith("Woken");
+		tray.act("tray.peek", "Scout");
 		expect(tray.describe().p).toMatchObject({ peek: "Scout" });
 	});
 
@@ -805,7 +1189,7 @@ describe("Tray", () => {
 		f.unopenable.add("Old52");
 		const { host, tray } = setup(f);
 		tray.describe();
-		tray.handleNativeEvent(action("tray.peek", "done"));
+		tray.act("tray.peek", "done");
 		const look = children(tray.describe()).at(-1)!;
 		expect(look.p).toMatchObject({ role: "omp.tray.peek", ref: "done" });
 		// Only the close button: the rows open agents, nothing opens the done card.
@@ -813,14 +1197,14 @@ describe("Tray", () => {
 		expect(
 			children(head)
 				.filter(node => node.k === "button")
-				.map(node => node.p && Reflect.get(node.p, "actions")),
+				.map(node => prop(node, "actions")),
 		).toEqual([{ click: "tray.peek=" }]);
 
 		const list = children(look)[1]!;
 		expect(list.p).toMatchObject({ role: "omp.tray.done" });
 		const rows = children(list);
 		expect(rows).toHaveLength(51);
-		expect(rows.slice(0, 3).map(row => row.p && Reflect.get(row.p, "ref"))).toEqual(["Fresh", "Restored", "Old52"]);
+		expect(rows.slice(0, 3).map(row => prop(row, "ref"))).toEqual(["Fresh", "Restored", "Old52"]);
 		expect(rows.at(-1)!.p).toMatchObject({ role: "omp.tray.done.more", text: "+5 earlier" });
 
 		const [fresh, restored, old] = rows;
@@ -830,13 +1214,8 @@ describe("Tray", () => {
 			actions: { click: "tray.open=Fresh" },
 			aria: "Fresh, failed, claude-opus-4-5 · high · 4m12s · 38 tools · $0.120, Tests fail in auth",
 		});
-		expect(
-			children(fresh).map(node => [
-				role(node),
-				node.p && (Reflect.get(node.p, "text") ?? Reflect.get(node.p, "spans")),
-			]),
-		).toEqual([
-			["omp.tray.dot", [{ t: "●", s: "error" }]],
+		expect(children(fresh).map(node => [role(node), prop(node, "text") ?? prop(node, "spans")])).toEqual([
+			["omp.tray.dot", [{ t: "▲", s: "error" }]],
 			["omp.tray.name", "Fresh"],
 			["omp.tray.meta", [{ t: "claude-opus-4-5 · high · 4m12s · 38 tools · $0.120", s: "dim" }]],
 			["omp.tray.line", "Tests fail in auth"],
@@ -844,124 +1223,324 @@ describe("Tray", () => {
 		// Unknown numbers are left out rather than printed as zeros.
 		expect(children(restored).map(role)).toEqual(["omp.tray.dot", "omp.tray.name", "omp.tray.meta", "omp.tray.line"]);
 		expect(JSON.stringify(children(restored)[2]!.p)).toContain('"4 tools"');
-		expect(children(restored)[0]!.p).toMatchObject({ spans: [{ t: "●", s: "muted" }] });
+		expect(children(restored)[0]!.p).toMatchObject({ spans: [{ t: "■", s: "muted" }] });
 		// A row nothing can open sends no click.
-		expect(old!.p && Reflect.get(old!.p, "actions")).toBeUndefined();
+		expect(prop(old, "actions")).toBeUndefined();
 
-		tray.handleNativeEvent(action("tray.open", "Old52"));
+		tray.act("tray.open", "Old52");
 		expect(host.focusAgent).not.toHaveBeenCalled();
-		tray.handleNativeEvent(action("tray.open", "Restored"));
+		tray.act("tray.open", "Restored");
 		expect(host.focusAgent).toHaveBeenCalledWith("Restored");
-		expect(tray.describe().p && Reflect.get(tray.describe().p!, "peek")).toBeUndefined();
+		expect(prop(tray.describe(), "peek")).toBeUndefined();
 	});
 
 	it("says what the main agent is doing on the tray node while it has cards, and nothing without", () => {
 		const f = fixture();
 		const { tray } = setup(f);
-		expect(tray.describe().p).toEqual({ role: "omp.tray", hidden: true });
+		expect(tray.describe().p).toEqual({ role: "omp.tray", hub: true, hidden: true });
 		f.main = "waiting";
-		expect(tray.mainChanged()).toBe(false);
+		expect(tray.feed.syncMain()).toBe(false);
 
 		f.jobs.push(job("bg_1"));
-		tray.refresh();
 		expect(tray.describe().p).toMatchObject({ role: "omp.tray", main: "waiting" });
 		f.main = "idle";
-		expect(tray.mainChanged()).toBe(true);
+		expect(tray.feed.syncMain()).toBe(true);
 		expect(tray.describe().p).toMatchObject({ main: "idle" });
-		expect(tray.mainChanged()).toBe(false);
+		expect(tray.feed.syncMain()).toBe(false);
+	});
+});
+
+describe("fleet", () => {
+	function fleetHost(f: Fixture, now: () => number = () => 60_000) {
+		const spies = { ...host(f), input: () => input(f, now()) };
+		return { host: spies, tray: feedTray(spies) };
+	}
+
+	function card(root: NativeNode, ref: string): NativeNode {
+		return children(root).find(node => role(node) === "omp.tray.card" && node.p?.ref === ref)!;
+	}
+
+	function clicks(node: NativeNode): unknown[] {
+		const acts = children(node).find(child => role(child) === "omp.tray.acts");
+		return children(acts).map(button => [
+			button.p?.text,
+			(button.p?.actions as { click?: string } | undefined)?.click,
+		]);
+	}
+
+	it("puts a failure first, saying why, with Retry and Log; a running agent's acts stay in its menu", () => {
+		const f = fixture();
+		f.sessions.push(observed("Dialogs", "active"), observed("Charts", "failed"));
+		f.refs.push(ref("Dialogs", "running", 1), ref("Charts", "idle", 2));
+		f.agentJobs.set(
+			"Charts",
+			job("Charts", {
+				type: "task",
+				agentId: "Charts",
+				status: "failed",
+				errorText: "error[E0425] cpu.rs:652\n-->",
+			}),
+		);
+		expect(cards(f)).toEqual(["agent:Charts:failed", "agent:Dialogs:running"]);
+
+		const { tray } = fleetHost(f);
+		const root = tray.describe();
+		const charts = card(root, "Charts");
+		expect(children(charts).find(node => role(node) === "omp.tray.why")?.p?.text).toBe("error[E0425] cpu.rs:652");
+		expect(clicks(charts)).toEqual([
+			["Retry", "tray.retry=Charts"],
+			["Log", "tray.thread=Charts"],
+		]);
+		const dialogs = card(root, "Dialogs");
+		expect(clicks(dialogs)).toEqual([]);
+		expect(dialogs.p?.actions).toEqual({
+			menu: [
+				{ id: "agent.steer=Dialogs", label: "Steer…", danger: false },
+				{ id: "tray.stop=Dialogs", label: "Stop turn", danger: false },
+				{ id: "tray.kill=Dialogs", label: "Kill", danger: true },
+			],
+		});
+	});
+
+	it("routes retry, stop, kill and thread by item and state", () => {
+		const f = fixture();
+		f.sessions.push(observed("Live", "active"), observed("Broke", "failed"), observed("Fine", "completed"));
+		f.refs.push(ref("Live", "running", 1), ref("Broke", "idle", 2), ref("Fine", "idle", 3));
+		f.agentJobs.set("Broke", job("Broke", { type: "task", agentId: "Broke", status: "failed", errorText: "boom" }));
+		f.agentJobs.set("Fine", job("Fine", { type: "task", agentId: "Fine", status: "completed" }));
+		f.jobs.push(
+			job("bg_1", { status: "failed", endTime: 2_000, errorText: "exit 1" }),
+			job("bg_2", { progressText: "one\ntwo\nthree" }),
+		);
+		const { host, tray } = fleetHost(f);
+		const root = tray.describe();
+		expect(clicks(card(root, "Fine"))).toEqual([["Result", "tray.thread=Fine"]]);
+		expect(clicks(card(root, "bg_1"))).toEqual([
+			["Re-run", "tray.retry=bg_1"],
+			["Output", "tray.thread=bg_1"],
+		]);
+		expect(clicks(card(root, "bg_2"))).toEqual([["Output", "tray.thread=bg_2"]]);
+
+		tray.act("tray.retry", "Broke");
+		tray.act("tray.retry", "bg_1");
+		// Only a failure is retried.
+		tray.act("tray.retry", "Live");
+		tray.act("tray.retry", "bg_2");
+		expect(host.retryAgent.mock.calls).toEqual([["Broke", "boom"]]);
+		expect(host.retryJob.mock.calls).toEqual([["bg_1"]]);
+
+		// Stop ends the turn; Kill destroys the agent; a job's Kill cancels it while it runs.
+		tray.act("tray.stop", "Live");
+		tray.act("tray.kill", "Live");
+		tray.act("tray.kill", "bg_2");
+		tray.act("tray.kill", "bg_1");
+		expect(host.stopTurn.mock.calls).toEqual([["Live"]]);
+		expect(host.killAgent.mock.calls).toEqual([["Live"]]);
+		expect(host.cancelJob.mock.calls).toEqual([["bg_2"]]);
+		// Steer addresses an agent under way.
+		tray.act("agent.steer", "Live");
+		tray.act("agent.steer", "Broke");
+		expect(host.steer.mock.calls).toEqual([["Live"]]);
+
+		// The thread unfolds where the host can; else the closer look, else the jobs sheet.
+		host.openThread.mockImplementation(ref => ref === "Live");
+		tray.act("tray.thread", "Live");
+		expect(tray.describe().p?.peek).toBeUndefined();
+		tray.act("tray.thread", "bg_2");
+		expect(tray.describe().p?.peek).toBe("bg_2");
+		tray.act("tray.thread", "bg_9");
+		expect(host.showJobsSheet).toHaveBeenCalledWith("bg_9");
+		expect(host.openThread.mock.calls.map(call => call[0])).toEqual(["Live", "bg_2", "bg_9"]);
+	});
+
+	it("records the Tape: each call from start to end, the result, and a job's life", () => {
+		const f = fixture();
+		let now = 10_000;
+		const { host, tray } = fleetHost(f, () => now);
+		// Scout's frames as they arrive at `at`, its run started at 10 s.
+		const step = (at: number, session: ObservableSession): void => {
+			now = at;
+			f.sessions[0] = {
+				...session,
+				lastUpdate: at,
+				progressAt: at,
+				progress: { ...session.progress!, durationMs: at - 10_000 },
+			};
+			tray.feed.refresh();
+		};
+		f.refs.push(ref("Scout", "running", 1));
+		f.jobs.push(job("bg_1", { startTime: 12_000, process: { command: "cargo build", cwd: "/", pids: () => [] } }));
+		step(
+			10_000,
+			observed("Scout", "active", {
+				currentTool: "read",
+				currentToolArgs: "src/a.ts",
+				currentToolArgsKey: "path",
+				currentToolStartMs: 11_000,
+			}),
+		);
+		step(
+			20_000,
+			observed("Scout", "active", {
+				currentTool: "edit",
+				currentToolArgs: "src/a.ts",
+				currentToolArgsKey: "path",
+				currentToolStartMs: 16_000,
+				recentTools: [{ tool: "read", args: "src/a.ts", argsKey: "path", endMs: 15_000 }],
+			}),
+		);
+		step(
+			30_000,
+			observed("Scout", "active", {
+				currentTool: "bash",
+				currentToolArgs: "rm -rf build",
+				currentToolArgsKey: "command",
+				currentToolStartMs: 24_000,
+				recentTools: [
+					// A call that ended between two frames, never seen running.
+					{ tool: "edit", args: "src/a.ts", argsKey: "path", endMs: 22_000, isError: true },
+					{ tool: "read", args: "src/a.ts", argsKey: "path", endMs: 15_000 },
+				],
+			}),
+		);
+
+		tray.act("fleet.tape", "on");
+		expect(host.showTape).toHaveBeenLastCalledWith(true);
+		const open = tray.model.tape.peek()!;
+		expect(open).toMatchObject({ now: 30_000 });
+		expect(open.lanes.map(lane => [lane.kind, lane.ref, lane.status])).toEqual([
+			["agent", "Scout", "running"],
+			["job", "bg_1", "running"],
+		]);
+		expect(open.lanes[0]!.spans).toEqual([
+			{
+				t0: 11_000,
+				t1: 15_000,
+				state: "ok",
+				label: "Read a.ts",
+				target: { kind: "file", value: "src/a.ts" },
+				tool: "read",
+			},
+			{
+				t0: 16_000,
+				t1: 22_000,
+				state: "err",
+				label: "Edit a.ts",
+				target: { kind: "file", value: "src/a.ts" },
+				tool: "edit",
+			},
+			{ t0: 24_000, t1: undefined, state: "run", label: "Bash rm -rf build", target: undefined, tool: "bash" },
+		]);
+		expect(open.lanes[1]!.spans).toEqual([
+			{ t0: 12_000, t1: undefined, state: "run", label: "cargo build", target: undefined, tool: undefined },
+		]);
+
+		// Done: the call ends, and the result closes the lane.
+		step(
+			40_000,
+			observed("Scout", "completed", {
+				status: "completed",
+				recentTools: [
+					{ tool: "bash", args: "rm -rf build", argsKey: "command", endMs: 36_000 },
+					{ tool: "edit", args: "src/a.ts", argsKey: "path", endMs: 22_000, isError: true },
+				],
+				recentOutput: ["Cleaned the build"],
+			}),
+		);
+		f.refs[0] = ref("Scout", "idle", 1);
+		f.agentJobs.set("Scout", job("Scout", { type: "task", agentId: "Scout", status: "completed" }));
+		now = 41_000;
+		tray.feed.refresh();
+		const later = tray.model.tape.peek()!;
+		expect(later.now).toBe(41_000);
+		// Done, it moves after what still runs.
+		expect(later.lanes.map(lane => lane.ref)).toEqual(["bg_1", "Scout"]);
+		expect(later.lanes[1]!.spans.slice(2)).toEqual([
+			{ t0: 24_000, t1: 36_000, state: "ok", label: "Bash rm -rf build", target: undefined, tool: "bash" },
+			{ t0: 36_000, t1: 40_000, state: "ok", label: "Done: Cleaned the build", target: undefined, tool: undefined },
+		]);
+
+		tray.act("fleet.tape", "off");
+		expect(host.showTape).toHaveBeenLastCalledWith(false);
+		expect(tray.model.tape.peek()).toBeUndefined();
 	});
 });
 
 describe("TrayMainActivity", () => {
-	const start = (toolCallId: string, toolName: string) => ({
-		type: "tool_execution_start" as const,
+	const start = (toolCallId: string, toolName: string): TrayMainEvent => ({
+		type: "tool_execution_start",
 		toolCallId,
 		toolName,
 	});
-	const end = (toolCallId: string) => ({ type: "tool_execution_end" as const, toolCallId });
+	const end = (toolCallId: string): TrayMainEvent => ({ type: "tool_execution_end", toolCallId });
 	const none = (): boolean => false;
+	/** The state after each event; `agent_end` reports the run closed. */
+	const states = (main: TrayMainActivity, events: TrayMainEvent[]) =>
+		events.map(event => {
+			main.handle(event, event.type !== "agent_end", none);
+			return main.state(none);
+		});
 
-	it("stays waiting after a wait returns, while the model thinks and writes, until another call starts or it yields", () => {
+	it("stays waiting after a wait returns until another call starts or the turn ends", () => {
 		const main = new TrayMainActivity(false);
-		const state = () => main.state(none);
-		expect(state()).toBe("idle");
-		main.handle({ type: "agent_start" }, true, none);
-		expect(state()).toBe("working");
-		main.handle(start("call-1", "wait"), true, none);
-		expect(state()).toBe("waiting");
-		// The wait returns; the model thinks and streams text (no call executes).
-		main.handle(end("call-1"), true, none);
-		expect(state()).toBe("waiting");
-		// Another kind of call ends the wait.
-		main.handle(start("call-2", "bash"), true, none);
-		expect(state()).toBe("working");
-		main.handle(end("call-2"), true, none);
-		expect(state()).toBe("working");
+		expect(main.state(none)).toBe("idle");
+		expect(
+			states(main, [
+				{ type: "agent_start" },
+				start("call-1", "wait"),
+				// The model thinks and streams text between calls.
+				end("call-1"),
+				start("call-2", "bash"),
+				end("call-2"),
+				start("call-3", "wait"),
+				end("call-3"),
+				{ type: "agent_end" },
+				{ type: "agent_start" },
+			]),
+		).toEqual(["working", "waiting", "waiting", "working", "working", "waiting", "waiting", "idle", "working"]);
+	});
 
-		main.handle(start("call-3", "wait"), true, none);
-		main.handle(end("call-3"), true, none);
-		// The turn ends after the wait.
-		main.handle({ type: "agent_end" }, false, none);
-		expect(state()).toBe("idle");
-		// The next turn starts working.
-		main.handle({ type: "agent_start" }, true, none);
-		expect(state()).toBe("working");
+	it("stays working when a wait ends beside another call; idles on a yield, keeps its state through a pause it continues", () => {
+		const main = new TrayMainActivity(true);
+		expect(
+			states(main, [
+				start("call-1", "wait"),
+				start("call-2", "bash"),
+				end("call-1"),
+				end("call-2"),
+				start("call-3", "wait"),
+				end("call-3"),
+				{ type: "agent_pause", yielded: false },
+				{ type: "agent_start" },
+				{ type: "agent_pause", yielded: true },
+				{ type: "agent_start" },
+			]),
+		).toEqual([
+			"waiting",
+			"working",
+			"working",
+			"working",
+			"waiting",
+			"waiting",
+			"waiting",
+			"waiting",
+			"idle",
+			"working",
+		]);
 	});
 
 	it("keeps wait, return, wait as one unbroken waiting, with no frame asked of the tray", () => {
 		const f = fixture();
 		f.jobs.push(job("bg_1"));
 		const main = new TrayMainActivity(true);
-		const host = {
-			input: () => input(f),
-			main: () => main.state(none),
-			focusAgent: vi.fn(),
-			showJobsSheet: vi.fn(),
-			stopAgent: vi.fn(),
-			cancelJob: vi.fn(),
-			requestRender: vi.fn(),
-		} satisfies TrayHost;
-		const tray = new Tray(host);
-		tray.setOnHost(true);
+		const tray = feedTray(host(f, () => main.state(none)));
 		main.handle(start("call-1", "wait"), true, none);
 		expect(tray.describe().p).toMatchObject({ main: "waiting" });
 		for (const event of [end("call-1"), start("call-2", "wait"), end("call-2"), start("call-3", "vibe_wait")]) {
 			main.handle(event, true, none);
-			expect(tray.mainChanged()).toBe(false);
+			expect(tray.feed.syncMain()).toBe(false);
 		}
 		expect(tray.describe().p).toMatchObject({ main: "waiting" });
-	});
-
-	it("stays working when a wait ends beside another call, and idles when the turn yields to background work", () => {
-		const main = new TrayMainActivity(true);
-		const state = () => main.state(none);
-		main.handle(start("call-1", "wait"), true, none);
-		main.handle(start("call-2", "bash"), true, none);
-		expect(state()).toBe("working");
-		// The wait ends first: the bash still runs, and once it ends nothing was waiting.
-		main.handle(end("call-1"), true, none);
-		main.handle(end("call-2"), true, none);
-		expect(state()).toBe("working");
-
-		main.handle(start("call-3", "wait"), true, none);
-		main.handle(end("call-3"), true, none);
-		expect(state()).toBe("waiting");
-		// The run stays open on background jobs, but the model yielded.
-		main.handle({ type: "agent_pause", yielded: true }, true, none);
-		expect(state()).toBe("idle");
-		main.handle({ type: "agent_start" }, true, none);
-		expect(state()).toBe("working");
-	});
-
-	it("keeps its state through a pause the session continues on its own", () => {
-		const main = new TrayMainActivity(true);
-		const state = () => main.state(none);
-		main.handle(start("call-1", "wait"), true, none);
-		main.handle(end("call-1"), true, none);
-		main.handle({ type: "agent_pause", yielded: false }, true, none);
-		expect(state()).toBe("waiting");
-		main.handle({ type: "agent_start" }, true, none);
-		expect(state()).toBe("waiting");
 	});
 
 	it("counts a task call as waiting only while it runs an agent inline", () => {
@@ -969,15 +1548,14 @@ describe("TrayMainActivity", () => {
 		const sessions: ObservableSession[] = [];
 		const inline = (id: string): boolean => runsInlineAgent(sessions, id);
 		main.handle(start("call-1", "task"), true, inline);
-		const state = () => main.state(inline);
-		expect(state()).toBe("working");
+		expect(main.state(inline)).toBe("working");
 		// A background spawn of the same call blocks nothing.
 		sessions.push({ ...observed("Bg", "active"), parentToolCallId: "call-1", detached: true });
-		expect(state()).toBe("working");
+		expect(main.state(inline)).toBe("working");
 		sessions.push({ ...observed("Inline", "active"), parentToolCallId: "call-1", detached: false });
-		expect(state()).toBe("waiting");
+		expect(main.state(inline)).toBe("waiting");
 		// It returns while running its agent inline: still waiting until something else starts.
 		main.handle(end("call-1"), true, inline);
-		expect(state()).toBe("waiting");
+		expect(main.state(inline)).toBe("waiting");
 	});
 });

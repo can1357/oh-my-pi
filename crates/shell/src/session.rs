@@ -17,6 +17,8 @@
 //! **State.** Variables, functions, aliases, options, traps and the working
 //! directory live in the store and the root virtual process; every command
 //! runs on the root ([`VprocSel::Root`]), so they persist across commands.
+//! A host that wants each of its commands to start like a new `bash -c` sets
+//! [`RunOptions::reset_errexit`] on the command's first run.
 //! An `EXIT` trap is consumed when it fires at a run boundary; other traps
 //! remain installed.
 //! Each command starts with its own standard streams, even if an earlier
@@ -79,7 +81,7 @@ use crate::{
 		Budget, CallId, Cx, Engine, EngineConfig, EventMask, EventSink, Fs, ImageDiff, MemStore,
 		PipeTap, Profile, RestoreError, RestoreOpts, RunId, Script, Shell, ShellError, ShellInit,
 		Signal, StateStore, Step, ToolCall, UnitId, VprocSel,
-		store::{BlobSlot, Key, MiscKey, Record, Table},
+		store::{BlobSlot, Key, MiscKey, OptId, Record, Table},
 	},
 	commands::SessionCommands,
 	host::{PiHost, SpawnObserver, TERM_GRACE},
@@ -118,6 +120,8 @@ pub struct SessionConfig {
 	pub vfs:             Option<VfsFs>,
 	/// Runtime the host's timers (`read -t`, `TMOUT`) sleep on.
 	pub runtime:         tokio::runtime::Handle,
+	/// Runtime pi's in-process utilities run on; `None` is `runtime`.
+	pub extras:          Option<tokio::runtime::Handle>,
 	/// Decodes what externals write into a text capture
 	/// ([`RunOptions::text_capture`]); `None` is the platform default
 	/// ([`crate::output_decode::external_output_decoding`]).
@@ -165,6 +169,11 @@ pub struct RunOptions {
 	/// observer receives units lazily, including persistent function bodies
 	/// only when this command executes them.
 	pub events:         Option<Arc<dyn EventSink>>,
+	/// Turn `errexit` off before the command, as a new `bash -c` starts. A
+	/// host running one command as several runs sets it on the first only,
+	/// so a `set -e` holds for the rest of that command but never stops a
+	/// later one ([`RunOutcome::errexit`] says one was left on).
+	pub reset_errexit:  bool,
 }
 
 impl RunOptions {
@@ -180,6 +189,7 @@ impl RunOptions {
 			commands:       None,
 			text_capture:   false,
 			events:         None,
+			reset_errexit:  false,
 		}
 	}
 }
@@ -195,6 +205,7 @@ impl std::fmt::Debug for RunOptions {
 			.field("speech", &self.speech)
 			.field("commands", &self.commands)
 			.field("events", &self.events.is_some())
+			.field("reset_errexit", &self.reset_errexit)
 			.finish()
 	}
 }
@@ -226,6 +237,8 @@ pub struct RunOutcome {
 	pub exited:    bool,
 	/// The shell's working directory after the command.
 	pub cwd:       BString,
+	/// `errexit` was on when the command ended.
+	pub errexit:   bool,
 }
 
 /// Failure of a [`Session`] call.
@@ -260,8 +273,9 @@ pub struct Children(Arc<ChildrenState>);
 struct ChildrenState {
 	/// A run is in flight.
 	active: AtomicBool,
-	/// Live pids in spawn order.
-	pids:   Mutex<Vec<u32>>,
+	/// Live pids in spawn order, each with whether it runs in a detached
+	/// (`nohup`) tree.
+	pids:   Mutex<Vec<(u32, bool)>>,
 }
 
 impl Children {
@@ -276,7 +290,21 @@ impl Children {
 			.pids
 			.lock()
 			.iter()
-			.filter_map(|&pid| i32::try_from(pid).ok())
+			.filter_map(|&(pid, _)| i32::try_from(pid).ok())
+			.collect()
+	}
+
+	/// Every live external the session holds, whether a run is in flight or
+	/// not, background jobs (`cmd &`, `nohup cmd &`) that outlived their run
+	/// included: its pid, and whether it runs in a detached (`nohup`) tree.
+	/// A held external is unreaped, so its pid cannot name another process.
+	pub fn held(&self) -> Vec<(i32, bool)> {
+		self
+			.0
+			.pids
+			.lock()
+			.iter()
+			.filter_map(|&(pid, detached)| Some((i32::try_from(pid).ok()?, detached)))
 			.collect()
 	}
 
@@ -286,13 +314,13 @@ impl Children {
 }
 
 impl SpawnObserver for Children {
-	fn spawned(&self, pid: u32) {
-		self.0.pids.lock().push(pid);
+	fn spawned(&self, pid: u32, detached: bool) {
+		self.0.pids.lock().push((pid, detached));
 	}
 
 	fn released(&self, pid: u32) {
 		let mut pids = self.0.pids.lock();
-		if let Some(i) = pids.iter().position(|&p| p == pid) {
+		if let Some(i) = pids.iter().position(|&(p, _)| p == pid) {
 			pids.remove(i);
 		}
 	}
@@ -585,12 +613,13 @@ impl Session {
 		image: Option<&Image>,
 		sessions: Sessions,
 	) -> Result<Self, SessionError> {
-		let SessionConfig { env, cwd, fs, vfs, runtime, output_decoding } = config;
+		let SessionConfig { env, cwd, fs, vfs, runtime, extras, output_decoding } = config;
 		let (jobs, rx) = flume::unbounded();
 		let children = Children::default();
 		let bell = Arc::new(Bell::default());
 		let waker = Waker::from(Arc::clone(&bell));
-		let tools = ToolConfig::from_env(&env, vfs.clone(), runtime.clone());
+		let extras = extras.unwrap_or_else(|| runtime.clone());
+		let tools = ToolConfig::from_env(&env, vfs.clone(), extras);
 		let mut host = PiHost::with_sessions(fs, runtime.clone(), sessions);
 		if output_decoding.is_some() {
 			host.set_output_decoding(output_decoding);
@@ -886,7 +915,13 @@ impl Driver {
 			commands,
 			text_capture,
 			events,
+			reset_errexit,
 		} = options;
+		if reset_errexit {
+			self
+				.shell
+				.set_root_option(&mut self.store, OptId::Errexit, false);
+		}
 		self.host.set_speech(speech);
 		self.host.set_pipe_tap(pipe_tap);
 		self.host.set_commands(commands);
@@ -966,8 +1001,9 @@ impl Driver {
 		self.restore_overlay(saved);
 		self.image.publish(&mut self.store);
 		let cwd = store_cwd(&self.store);
+		let errexit = self.shell.root_option(&mut self.store, OptId::Errexit);
 		// The caller may have stopped waiting (dropped future).
-		let _ = reply.send(RunOutcome { status, cancelled: applied > 0, exited, cwd });
+		let _ = reply.send(RunOutcome { status, cancelled: applied > 0, exited, cwd, errexit });
 	}
 
 	/// Let the background work a command started reach its first wait (an
@@ -1004,7 +1040,8 @@ impl Driver {
 	/// host callout ([`ToolCalls::on_done`]); nothing else submits scripts.
 	fn on_done(&mut self, run: RunId, status: i32) {
 		let signal = self.shell.exec_signal(run);
-		self.tools.on_done(run, status, signal);
+		let usage = self.shell.run_usage(run);
+		self.tools.on_done(run, status, signal, usage);
 	}
 
 	/// Start a host callout ([`crate::bash::Resolved::Tool`]).
@@ -1080,6 +1117,7 @@ mod tests {
 			fs: Box::new(StdFs::default()),
 			vfs: None,
 			runtime: tokio::runtime::Handle::current(),
+			extras: None,
 			output_decoding: None,
 		})
 		.unwrap()
@@ -1776,6 +1814,96 @@ mod tests {
 	}
 
 	#[tokio::test(flavor = "multi_thread")]
+	async fn trace_does_not_grow_with_a_sourced_library() {
+		use std::fmt::Write;
+
+		use crate::bash::trace::history::HistoryData;
+		let dir = tempfile::tempdir().unwrap();
+		let mut sizes = Vec::new();
+		for fillers in [4000, 8000] {
+			let lib = dir.path().join(format!("lib{fillers}.sh"));
+			let mut body = String::from("first() { echo first-body; }\n");
+			for i in 0..fillers {
+				writeln!(body, "filler_{i}=value_{i}").unwrap();
+			}
+			body.push_str("last() { echo last-body; }\ntail_var=set\n");
+			std::fs::write(&lib, &body).unwrap();
+			let script = format!(". '{}'; first; last; echo \"$tail_var\"", lib.display());
+			let (captured, trace) = trace_capture(&mut session(), &script).await;
+			// Execution is untouched: every library line ran.
+			assert_eq!(captured.stdout, "first-body\nlast-body\nset\n");
+			let snapshot = trace.snapshot();
+			let last = format!("filler_{}", fillers - 1);
+			assert!(
+				!snapshot.history.iter().any(|event| matches!(
+					&event.data,
+					HistoryData::Assign { name, .. } if name.as_slice() == last.as_bytes()
+				)),
+				"events of an elided unit are not journaled"
+			);
+			// A function the kept part defines is still traced; the output of
+			// the rest stays in the journal, unattributed.
+			assert!(
+				snapshot
+					.history
+					.iter()
+					.filter(|event| matches!(event.data, HistoryData::Output { .. }))
+					.any(|event| producer_source(&snapshot, event) == b"echo first-body")
+			);
+			assert_eq!(trace_output(&snapshot), captured.stdout);
+			// A stored copy still draws: the kept library part, not the rest.
+			let json = trace.snapshot_json();
+			let stored =
+				crate::bash::trace::viz::StoredVisualization::from_snapshot_json(&json).unwrap();
+			let drawn = stored.presentation_json(&Default::default()).unwrap();
+			assert!(drawn.contains("filler_1="), "kept part is drawn");
+			assert!(!drawn.contains(&format!("{last}=")), "elided part is not drawn");
+			sizes.push(json.len());
+		}
+		// Twice the library, the same trace (timestamps may gain a digit).
+		assert!(sizes[1] < sizes[0] * 11 / 10, "trace sizes {sizes:?}");
+	}
+
+	#[tokio::test(flavor = "multi_thread")]
+	async fn trace_does_not_keep_a_huge_literal_of_a_sourced_script() {
+		let dir = tempfile::tempdir().unwrap();
+		let lib = dir.path().join("big.sh");
+		let literal = "x".repeat(1024 * 1024);
+		std::fs::write(&lib, format!("big='{literal}'\n")).unwrap();
+		let script = format!(". '{}'; echo \"${{#big}}\"", lib.display());
+		let (captured, trace) = trace_capture(&mut session(), &script).await;
+		assert_eq!(captured.stdout, "1048576\n");
+		let json = trace.snapshot_json().len();
+		assert!(json < 64 * 1024, "trace is {json} bytes for a 1 MiB literal");
+	}
+
+	#[tokio::test(flavor = "multi_thread")]
+	async fn trace_does_not_grow_with_forks_in_a_sourced_library() {
+		use std::fmt::Write;
+		let dir = tempfile::tempdir().unwrap();
+		let mut sizes = Vec::new();
+		for lines in [1000, 2000] {
+			let lib = dir.path().join(format!("forks{lines}.sh"));
+			let mut body = String::new();
+			for i in 0..lines {
+				writeln!(body, "v_{i}=$(echo {i}); ( : {i} ); echo {i} | cat >/dev/null").unwrap();
+			}
+			std::fs::write(&lib, &body).unwrap();
+			let script = format!(". '{}'; echo \"$v_{}\"", lib.display(), lines - 1);
+			let (captured, trace) = trace_capture(&mut session(), &script).await;
+			assert_eq!(captured.stdout, format!("{}\n", lines - 1));
+			let snapshot = trace.snapshot();
+			let units = snapshot.units.len();
+			sizes.push((trace.snapshot_json().len(), units));
+		}
+		// A fork re-announcing an elided unit maps it to the elided unit too.
+		assert!(
+			sizes[1].1 == sizes[0].1 && sizes[1].0 < sizes[0].0 * 11 / 10,
+			"trace sizes {sizes:?}"
+		);
+	}
+
+	#[tokio::test(flavor = "multi_thread")]
 	async fn trace_cancelled_run_detaches_its_observer_before_the_next_call() {
 		let mut session = session();
 		let trace = Arc::new(crate::bash::trace::RunTrace::new("/bin/sleep 30"));
@@ -1981,6 +2109,24 @@ mod tests {
 		assert!(sh(&mut s, "exit 0").await.outcome.exited);
 		assert!(sh(&mut s, "set -e; false; echo no").await.outcome.exited);
 		assert!(!sh(&mut s, "set +e; (exit 4)").await.outcome.exited);
+	}
+
+	#[tokio::test(flavor = "multi_thread")]
+	async fn reset_errexit_turns_off_only_errexit_before_the_run() {
+		let mut s = session();
+		let c = sh(&mut s, "set -eu; false; echo no").await;
+		assert_eq!((c.stdout.as_str(), c.outcome.errexit), ("", true));
+		// Without the reset a later run keeps it, as a host's next segment must.
+		assert!(sh(&mut s, "(exit 4); echo no").await.outcome.exited);
+		let fresh = RunOptions {
+			reset_errexit: true,
+			..RunOptions::new("false; echo \"$-\"; echo \"$SHELLOPTS\"")
+		};
+		let c = capture(&mut s, fresh).await;
+		assert_eq!((c.outcome.status, c.outcome.errexit), (0, false));
+		let (flags, shellopts) = c.stdout.trim_end().split_once('\n').unwrap();
+		assert!(flags.contains('u') && !flags.contains('e'), "{flags}");
+		assert!(shellopts.contains("nounset") && !shellopts.contains("errexit"), "{shellopts}");
 	}
 
 	#[tokio::test(flavor = "multi_thread")]

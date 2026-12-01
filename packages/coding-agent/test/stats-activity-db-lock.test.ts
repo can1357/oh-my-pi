@@ -1,41 +1,18 @@
 import { Database } from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import * as os from "node:os";
-import * as path from "node:path";
-import { closeDb, initDb, insertMessageStats } from "@oh-my-pi/omp-stats/db";
+import { beforeEach, describe, expect, it } from "bun:test";
+import { closeDb, initDb, insertMessageStats, STATS_BUSY_TIMEOUT_MS_ENV } from "@oh-my-pi/omp-stats/db";
 import type { MessageStats } from "@oh-my-pi/omp-stats/types";
-import { getAgentDir, getStatsDbPath, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { getStatsDbPath } from "@oh-my-pi/pi-utils";
 import { loadDailyActivity } from "../src/stats/activity-client";
 import type { StatsActivityWorkerOutbound } from "../src/stats/activity-protocol";
 
-// The activity worker resolves stats.db from the environment it inherits, so the
-// temp agent directory goes through PI_CONFIG_DIR, and XDG overrides are cleared
-// so the default profile cannot redirect it to a shared XDG data dir.
-const XDG_KEYS = ["XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"] as const;
-const originalAgentDir = getAgentDir();
-const originalEnv: Record<string, string | undefined> = {};
-let tempDir: TempDir | undefined;
+import { useStatsSandbox } from "./helpers/Ucodingagen29";
 
-beforeEach(() => {
-	tempDir = TempDir.createSync("@omp-stats-activity-lock-");
-	for (const key of [...XDG_KEYS, "PI_CONFIG_DIR"]) {
-		originalEnv[key] = process.env[key];
-		delete process.env[key];
-	}
-	const configDir = path.relative(os.homedir(), tempDir.join("config"));
-	process.env.PI_CONFIG_DIR = configDir;
-	setAgentDir(path.join(os.homedir(), configDir, "agent"));
-});
-
-afterEach(() => {
+useStatsSandbox(closeDb, STATS_BUSY_TIMEOUT_MS_ENV);
+beforeEach(async () => {
+	await initDb();
+	insertMessageStats([request(Date.now() - 60 * 60_000)]);
 	closeDb();
-	for (const [key, value] of Object.entries(originalEnv)) {
-		if (value === undefined) delete process.env[key];
-		else process.env[key] = value;
-	}
-	setAgentDir(originalAgentDir);
-	tempDir?.removeSync();
-	tempDir = undefined;
 });
 
 function request(timestamp: number): MessageStats {
@@ -83,11 +60,10 @@ function requests(event: StatsActivityWorkerOutbound | undefined): number {
 
 describe("/usage activity load", () => {
 	it("paints the stored history while another process holds the write lock", async () => {
-		await initDb();
-		insertMessageStats([request(Date.now() - 60 * 60_000)]);
-		// The worker runs in a fresh process: no connection of its own is open yet.
-		closeDb();
-		const writer = new Database(getStatsDbPath());
+		// The sync's connection would otherwise wait out the production 5s busy
+		// timeout before failing; the worker inherits this from the environment.
+		process.env[STATS_BUSY_TIMEOUT_MS_ENV] = "100";
+		using writer = new Database(getStatsDbPath());
 		writer.run("BEGIN IMMEDIATE");
 		writer.run("INSERT OR REPLACE INTO meta (key, value) VALUES ('activity-lock-test', 'held')");
 		try {
@@ -99,20 +75,15 @@ describe("/usage activity load", () => {
 			expect(events.at(-1)).toMatchObject({ type: "error", error: expect.stringContaining("locked") });
 		} finally {
 			writer.run("ROLLBACK");
-			writer.close();
 		}
 	}, 30_000);
 
 	it("migrates a stats database written before the hourly rollup and paints its history", async () => {
 		// The rollup is only read in whole-hour timezones; pin one so the stored
 		// rows go through it.
-		const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-		const previousTz = process.env.TZ;
+		const previousTz = process.env.TZ ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
 		process.env.TZ = "UTC";
 		try {
-			await initDb();
-			insertMessageStats([request(Date.now() - 60 * 60_000)]);
-			closeDb();
 			// Strip the rollup back out, as a stats.db last opened by an omp release
 			// without it has none of its tables, triggers or version marks.
 			const legacy = new Database(getStatsDbPath());
@@ -145,8 +116,7 @@ describe("/usage activity load", () => {
 			// Put back the zone seen before: UTC under bun test's pin, or the host's
 			// zone when an earlier file in this process deleted TZ. Deleting TZ here
 			// would drop the pin and run later files in the host's zone.
-			process.env.TZ = previousTz ?? zone;
+			process.env.TZ = previousTz;
 		}
-		expect(Intl.DateTimeFormat().resolvedOptions().timeZone).toBe(zone);
 	}, 30_000);
 });

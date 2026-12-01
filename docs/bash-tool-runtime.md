@@ -10,7 +10,7 @@ There are two different bash execution surfaces in coding-agent:
 
 1. **Tool-call surface** (`toolName: "bash"`): used when the model calls the bash tool.
    - Entry point: `BashTool.execute()`.
-   - Parameters include `command`, optional `timeout`, `cwd`, `pty`, and, when `async.enabled` is true, `async`. With `launch.enabled` (default `true`), `name` and `ready` select managed service execution. `notify` is present with either. There is no model-facing `env` parameter.
+   - Parameters include `command`, optional `timeout`, `pty`, and, when `async.enabled` is true, `async`. With `launch.enabled` (default `true`), `name` and `ready` select managed service execution. `notify` is present with either. There is no model-facing `env` parameter.
 2. **User bang-command surface** (`!cmd` from interactive input or RPC `bash` command): session-level helper path.
    - Entry point: `AgentSession.executeBash()`.
 
@@ -25,7 +25,7 @@ Set `bash.enabled: false` in settings to remove the model-facing `bash` tool fro
 `BashTool.execute()` currently handles input as follows:
 
 - trims service names and normalizes empty readiness fields,
-- extracts a leading single-line `cd <path> && ...` into `cwd` when `cwd` was not supplied, unless the path needs shell expansion,
+- extracts a leading single-line `cd <path> && ...` into the working directory, unless the path needs shell expansion,
 - treats a nonblank `notify` regex without a service name as `async: true`, and rejects either when `async.enabled` is false,
 - rejects a `notify` regex that does not compile, or a session that cannot take its notices, before running anything,
 - passes `notify` with a service name to the launch broker, which reports the service's matching output,
@@ -33,7 +33,7 @@ Set `bash.enabled: false` in settings to remove the model-facing `bash` tool fro
 - ignores `async: true` and any supplied `timeout` in named-service mode, adding a notice for each; readiness uses `ready.timeout`,
 - ignores `ready` without a nonblank `name`, adding a notice.
 
-There are no structured `head` or `tail` parameters. Command text is never rewritten for internal URLs. The embedded shell and its in-process coreutils resolve `scheme://` paths through an injected async filesystem (`InternalUrlFilesystem`) at the moment of each operation, so URLs built from variables, redirections, globs, `cd`, and a URL `cwd` all work. File-backed schemes operate on their backing files, and `ln -s` from one to a host path stores the backing file's path; rendered resources are read-only. An external program has no view of that filesystem, so the program path, every argument (`skill://example-skill/tool.py`, `--index=skill://example-skill/data`), and the working directory it is spawned with are translated to the files they alias. Translation covers whole arguments and `--option=URL` values only; a bare scheme root (`local://`), a root followed by words (`skill:// external command`), and URLs embedded in other text stay literal, as do schemes the filesystem does not route (`https://`, `s3://`) and arguments naming a scheme that aliases no file (`omp://`, `history://`). A URL the provider rejects (an unknown skill, a path escaping its root) fails the command with the provider's error. External programs cannot start in a scheme that aliases no file, nor in a read-only one (`skill://`), since the child could write anywhere under its working directory; read-only is otherwise enforced only for builtins, so an external program handed a translated read-only path can still write it. `xargs`, `find -exec`/`-execdir`, and `ifne` run their commands through the shell's own dispatch in a subshell, so `… | xargs cat` reaches the in-process `cat` and its URL arguments. The finite-command routes also load configured direnv/devenv changes. SDK callers of the executor can supply an `env` overlay; the bash tool itself uses shell assignments for per-command variables.
+There are no structured `head` or `tail` parameters. Command text is never rewritten for internal URLs. The embedded shell and its in-process coreutils resolve `scheme://` paths through an injected async filesystem (`InternalUrlFilesystem`) at the moment of each operation, so URLs built from variables, redirections, globs, and `cd` into a URL all work. File-backed schemes operate on their backing files, and `ln -s` from one to a host path stores the backing file's path; rendered resources are read-only. An external program has no view of that filesystem, so the program path, every argument (`skill://example-skill/tool.py`, `--index=skill://example-skill/data`), and the working directory it is spawned with are translated to the files they alias. Translation covers whole arguments and `--option=URL` values only; a bare scheme root (`local://`), a root followed by words (`skill:// external command`), and URLs embedded in other text stay literal, as do schemes the filesystem does not route (`https://`, `s3://`) and arguments naming a scheme that aliases no file (`omp://`, `history://`). A URL the provider rejects (an unknown skill, a path escaping its root) fails the command with the provider's error. External programs cannot start in a scheme that aliases no file, nor in a read-only one (`skill://`), since the child could write anywhere under its working directory; read-only is otherwise enforced only for builtins, so an external program handed a translated read-only path can still write it. `xargs`, `find -exec`/`-execdir`, and `ifne` run their commands through the shell's own dispatch in a subshell, so `… | xargs cat` reaches the in-process `cat` and its URL arguments. The finite-command routes also load configured direnv/devenv changes. SDK callers of the executor can supply an `env` overlay; the bash tool itself uses shell assignments for per-command variables.
 
 ### Approval policy
 
@@ -85,12 +85,12 @@ Named-service calls omit the rules whose suggested tool is `bash`, so service co
 
 ## 3) CWD validation and timeout resolution
 
-A host `cwd` is resolved relative to session cwd (`resolveToCwd`) and validated via filesystem `stat`. A recognized internal-URL cwd is normalized and validated through `InternalUrlFilesystem`; the embedded shell enters it, and a service's or pty command's shell process starts in the session cwd and enters it from there. Client-terminal routing is skipped for a virtual cwd.
+A hoisted host `cd` target is resolved relative to session cwd and validated via filesystem `stat`. A recognized internal-URL target is normalized and validated through `InternalUrlFilesystem`; the embedded shell enters it, and a service's or pty command's shell process starts in the session cwd and enters it from there. Client-terminal routing is skipped for a virtual cwd.
 
 - missing path -> `ToolError("Working directory does not exist: ...")`
 - non-directory -> `ToolError("Working directory is not a directory: ...")`
 
-The default timeout is 300 seconds. `timeout: 0` disables the deadline. Other values are clamped to `[1, 3600]` seconds and by a positive `tools.maxTimeout` ceiling; a clamp notice and both requested/resolved values are recorded when they differ.
+The default timeout is 300 seconds. `timeout: 0` disables the deadline unless a positive `tools.maxTimeout` is set, which then becomes the deadline. Other values are clamped to `[1, 3600]` seconds and by a positive `tools.maxTimeout` ceiling; a clamp notice and both requested/resolved values are recorded when they differ.
 
 ## 4) Artifact allocation
 
@@ -111,7 +111,7 @@ If `pty` is requested but unavailable, the call falls back to non-PTY and append
 
 A pty command runs as a shell process (`src/exec/shell-process.ts`): the embedded engine with the tool profile in a process of its own, leading the overlay's pseudo-terminal, so its programs own that terminal (`/dev/tty`, terminal signals, resize). It starts from the session shell's exports, functions and aliases, and its `local://` (spills included), `skill://` and `attachment://` paths resolve to the session's host files; other schemes are missing there.
 
-Before the local PTY/non-PTY choice, a foreground (`async: false`) call can route to a managed background job (auto-backgrounding; see below) or — when the session's client advertises a terminal capability (`clientBridge.capabilities.terminal` + `createTerminal`, with `pty` false) — to a **client-bridge editor terminal** that runs the command remotely (streaming `terminalId` updates, killing on timeout, mapping a signal kill to exit code `137`). Otherwise it uses non-interactive `executeBash()`.
+Before the local PTY/non-PTY choice, a foreground (`async: false`) call can route to a managed background job (auto-backgrounding; see below) or — when the session's client advertises a terminal capability (`clientBridge.capabilities.terminal` + `createTerminal`, with `pty` false) — to a **client-bridge editor terminal** that runs the command remotely (streaming `terminalId` updates, killing on timeout, mapping a signal kill to exit code `128` plus the signal's number, so SIGTERM gives `143`. The mapping applies only when the exit code is absent: a supplied exit code is kept as it is, and a signal name the OS table does not contain gives `128` alone). Otherwise it uses non-interactive `executeBash()`.
 
 Print mode and non-UI RPC/tool contexts cannot use the local interactive overlay. Named services have their own broker-owned PTY and do not require a TUI.
 
@@ -128,6 +128,36 @@ A nonblank `name` routes to `startService()` before finite-command timeout, asyn
 - `read proc://<name>` inspects state and logs; `write proc://<name>` sends input (empty content sends Enter), `write proc://<name>/kill` stops it, and `/mode` accepts `persist`, `session`, or `detached`.
 
 The result carries `details.service` (`name`, `state`, `ready`, `timedOut`, optional `pid`), not finite-command timeout/async metadata.
+
+### The `o2ctl` shell command
+
+While services can launch or the session has MCP, the embedded shell also has an `o2ctl` command (`src/o2ctl/`, installed with the session's tool commands for each run; a mounted tool named `o2ctl` keeps the name). It serves only the namespaces the session enables: `services` while services can launch, `mcp` while the session has an MCP manager. A disabled or unknown namespace prints usage naming the enabled ones and exits 2. The command exists only in the embedded shell, not in a `pty` command, a service's own shell, or the user's shell.
+
+#### `o2ctl services`
+
+The `services` namespace reaches the same project-scoped registry as `name`:
+
+- `o2ctl services add <name> <pid|%job>` adopts an intentionally backgrounded process (`cmd &`, `nohup cmd &`) as service `<name>` without restarting it (`adoptService()`; the daemon's `open` with `adopt: <pid>`). A `%job` spec names a job of the calling shell that runs a program (the shell passes the program's pid with the request, as `jobs -x` would substitute it). The service is owned by the session and held like a started one (session lifetime, or persistent under `launch.persist`); it is never restarted. The daemon watches it by pid like a detached service, and when its stdout (else stderr) is a regular file (`nohup.out`, `> log`), that file is linked in as the service's output log, so `read proc://<name>` and the service output view show it. Fails when the name belongs to a live service, the pid is not a live process of the user, or it is already a service's process.
+- `o2ctl services list` (or `ls`) lists the project's services; `status <name>` shows one service's current state.
+- `o2ctl services logs <name> [--lines N]` writes a text tail to stdout, as the service's terminal shows it: a line the service redrew in place (a progress bar, a spinner) appears once, in its last state, without escape sequences. It defaults to 100 lines, accepts 1–1000, and works in a pipeline. Use `read proc://<name>` for state and logs together.
+- `o2ctl services restart <name>` restarts a service from its saved launch command. An adopted service has no saved command and cannot be restarted.
+- `o2ctl services stop <name>` stops the service and its process tree. For an adopted service, the daemon signals the tree rather than assuming the process leads a group.
+- `o2ctl services detach <name>` removes an adopted service from the registry without signalling its process. It does not change the original shell's lifetime rules and is not the `detached` hold mode.
+
+#### `o2ctl mcp`
+
+The `mcp` namespace (`src/o2ctl/mcp.ts`) mounts MCP servers on the session's shared MCP manager for this process only; nothing is written to any `mcp.json`. See [Mounting servers at runtime](mcp-runtime-lifecycle.md#mounting-servers-at-runtime).
+
+- `o2ctl mcp mount <name> [opts] -- <command> [args...]` mounts a stdio server; `--cwd <dir>` (relative to the shell's working directory, default that directory) and repeatable `--env KEY=VALUE` apply to it.
+- `o2ctl mcp mount <name> [opts] --url <url> [--transport http|sse] [--header 'Key: Value']... [--token <t>]` mounts a remote server (HTTP by default; `https://` is prepended when the URL has no scheme). `--token` adds `Authorization: Bearer <t>`; headers stay pinned to the URL's origin.
+- `o2ctl mcp mount <name> [opts] -` mounts the JSON server config object on stdin (the `mcpServers` entry shape); a relative `cwd` resolves against the shell's working directory.
+- `o2ctl mcp mount <name>` with no transport connects a configured but inactive server (`enabled: false`, `/mcp disable`d, or replaced by a built-in) for this process, without changing config.
+- Mount options: `--replace` swaps an existing mount of that name (never a configured server), `--timeout <seconds>` sets the request timeout, `--no-instructions` keeps the server's instructions out of the system prompt.
+- The shell already expanded `$VARS`, so env values and headers are taken literally: no `!command` execution or env-name lookup.
+- The mount waits for the connect and `tools/list`; a failure, or cancelling the bash call, leaves nothing mounted. Output: `mounted <name> (<transport>, <status>): <N> tools`. A 401/403 failure suggests `--token`/`--header` or `/mcp add`.
+- `o2ctl mcp unmount <name>` disconnects and forgets a mounted server; configured servers are refused. `o2ctl mcp reconnect <name>` restarts any server like `/mcp reconnect`.
+- `o2ctl mcp list` (or `ls`) prints one row per server: name, origin (`config` or `mounted`), transport, status, tool count, and the last error. `o2ctl mcp status <name>` adds the upstream runtime state, tool names, resource, template, and prompt counts, and whether the server sent instructions.
+- Mounted tools need the same approval as any MCP tool. A subagent sees the mounts of its parent's manager and may mount its own into the same set.
 
 ## Non-interactive execution engine (`executeBash`)
 
@@ -147,7 +177,7 @@ Session-level bang-command executions pass the session ID captured when executio
 Tool-call executions pass `sessionKey: this.session.getSessionId?.()`, when available, including calls that start in the foreground on the auto-background path, so variables, functions, and shell options carry over between calls. A managed job that starts in the background (`async: true`, or no foreground wait) uses a per-job `<session>:async:<jobId>` key instead, so it never holds the session's shell. In both surfaces, a session key isolates shell reuse per session; without one, reuse falls back to shell config/snapshot/env.
 Concurrent calls never share one `Shell`: the native session runs one command at a time and `Shell.abort()` kills every in-flight run on it. `executeBash()` tracks in-flight keys in `shellSessionsInUse`; while a key is busy, overlapping calls skip the cache and run in a one-shot `Shell.fork()` of the session's shell, which starts from its state before the running command. When a fork's run settles, `executeBash()` hands it to `Shell.adopt()`: what it set (variables, functions, aliases, options, traps; not the working directory or the hash table) carries back into the session's shell at the end of its running command (at once when it is idle) and into every later fork; a name both set keeps the value of the command that ended last. A fork that left background jobs running is retained while they run, as a released session is. `BashResult.fork` reports both; `BashTool` adds a notice only when the state could not be carried back or background jobs stay in the fork. A call that moves to the background keeps the session's shell until it finishes. Only the owning call releases the in-use flag or deletes the cached session in its `finally`.
 
-`exit`, errexit (`set -e`), and a stray top-level `return`/`break` end the command, not the native session; a timeout, cancellation, or failed run quarantines the session and the next call starts a fresh one.
+`exit`, errexit (`set -e`), and a stray top-level `return`/`break` end the command, not the native session; `exit` and errexit mark the tool result with `[ended by exit/errexit]`, which names how the call ended without claiming what was left, so the model can tell the abort from a plain exit status. A timeout, cancellation, or failed run quarantines the session and the next call starts a fresh one.
 
 A call keeps the session ID it started with, even if the session changes before its shell starts. Leaving a session (new, fork, switch, branch) releases its shells, and a command still running or pending from a left session drops its shell when it settles (`isSessionCurrent`), so returning to a session starts a fresh shell.
 
@@ -180,7 +210,13 @@ At each call, the executor loads settings shell config (`shell`, `env`, optional
 
 Unless `bash.direnv` is `"off"`, preflight attempts to load the cwd's direnv/devenv changes within `bash.direnvLoadTimeoutMs`, additionally bounded by a positive command timeout. Direnv-provided variables are merged below explicit caller `env`; safe variables removed by direnv are prepended as `unset -v ...`. ACP-terminal and PTY routes run the same preflight before their backend; the non-PTY executor runs it internally. Every `BashTool` route passes the session identity (`PI_SESSION_ID`, and `PI_SESSION_FILE` as an absolute path or empty when unpersisted) and the call's `PI_TOOL_CALL_ID` as caller `env`, read with the session ID when the call starts; it is not part of the shell session key, so it never starts a new shell.
 
-Successful exports retain their loaded environment and `DIRENV_*` state per `.envrc` directory. Each call still runs `direnv export json` to check direnv's watched inputs and authorization state, but an unchanged environment avoids re-running `.envrc` and devenv setup. OMP returns the complete diff relative to its process environment. A change to that process environment, or to the nanosecond timestamp, size, or existence of the `.envrc` or any direnv-watched path (including direnv's allow/deny files), restarts the load from a clean baseline; so does a warm export that reports any change. This cache does not modify OMP's process environment.
+Preflight uses the embedded direnv builtin, even when `PI_DISABLE_UUTILS_BUILTINS` disables utilities in the command shell. It reads `.envrc` (or `.env` with `load_dotenv = true` in `direnv.toml`) without looking for `direnv` on `PATH`. The builtin honors direnv's XDG allow and deny files and configured whitelists; an explicit deny wins. As in [upstream direnv](https://github.com/direnv/direnv/blob/master/internal/cmd/rc.go), `whitelist.prefix` matches a string prefix; end it with `/` to trust only a directory's contents. Manage approvals with `direnv allow` and `direnv deny` in the embedded shell or a regular direnv installation.
+
+Evaluation uses the exact root file bytes checked against the allow list. Replacing the file during user direnv startup does not change what runs: the current load uses the approved bytes, with the original `.envrc` source name and working directory, and the next load checks the new bytes. The same rule applies when `.env` is the root file.
+
+The standard library includes `PATH_add`, `dotenv`, `watch_file`, `require_allowed`, `source_env`, and other direnv helpers. As with direnv, an approved `.envrc` can source other scripts and run subprocesses with your ordinary permissions; approval is not a sandbox. `use nix`, `use flake`, and devenv still require their respective tools, and custom helpers may have their own dependencies.
+
+Successful environments are cached per environment file. Process environment changes, changes to direnv configuration, and changes to watched files (including same-second edits and removal or creation of allow/deny files) invalidate the cache. Preflight applies the diff without changing OMP's own process environment.
 
 If the selected shell includes `bash`, it attempts `getOrCreateSnapshot()`:
 
@@ -352,7 +388,7 @@ This table covers finite-command execution; named-service routing is described s
 ## Implementation files
 
 - [`src/tools/bash.ts`](../packages/coding-agent/src/tools/bash.ts) — tool entrypoint, normalization/interception, service/async/PTY selection, result/error mapping.
-- [`packages/tui/src/tools/bash.ts`](../packages/tui/src/tools/bash.ts) — bash tool renderer and result detail types.
+- [`packages/coding-agent/src/ui/tools/bash.tsx`](../packages/coding-agent/src/ui/tools/bash.tsx) — bash tool renderer (detail types: `packages/coding-agent/src/tools/details/bash.ts`).
 - [`src/launch/services.ts`](../packages/coding-agent/src/launch/services.ts) — named-service validation and project-broker supervision.
 - [`src/internal-urls/proc-protocol.ts`](../packages/coding-agent/src/internal-urls/proc-protocol.ts) — service/job inspection, input, stop, and lifetime controls.
 - [`src/tools/bash-pty-selection.ts`](../packages/coding-agent/src/tools/bash-pty-selection.ts) — `canUseInteractiveBashPty` predicate for choosing the local PTY overlay.
@@ -362,12 +398,12 @@ This table covers finite-command execution; named-service routing is described s
 - [`src/exec/non-interactive-env.ts`](../packages/coding-agent/src/exec/non-interactive-env.ts) — non-interactive child-process env defaults (`buildNonInteractiveEnv`) used by the non-PTY executor.
 - [`src/exec/direnv.ts`](../packages/coding-agent/src/exec/direnv.ts) — direnv/devenv environment loading used by executor preflight.
 - [`src/tools/bash-interactive.ts`](../packages/coding-agent/src/tools/bash-interactive.ts) — PTY runtime, overlay UI, input normalization, and interactive `TERM` setup.
-- [`packages/tui/src/tools/streaming-output.ts`](../packages/tui/src/tools/streaming-output.ts) — `OutputSink`, `TailBuffer`, truncation/artifact spill, and summary metadata.
+- [`packages/coding-agent/src/tools/streaming-output.ts`](../packages/coding-agent/src/tools/streaming-output.ts) — `OutputSink`, `TailBuffer`, truncation/artifact spill, and summary metadata.
 - [`src/tools/output-meta.ts`](../packages/coding-agent/src/tools/output-meta.ts) — settings-to-output-budget helpers.
-- [`packages/tui/src/tools/output-meta.ts`](../packages/tui/src/tools/output-meta.ts) — truncation metadata and recovery notices.
+- [`packages/coding-agent/src/tools/output-meta.ts`](../packages/coding-agent/src/tools/output-meta.ts) — truncation metadata and recovery notices.
 - [`src/session/agent-session.ts`](../packages/coding-agent/src/session/agent-session.ts) — session-level `executeBash` surface.
 - [`src/session/bash-runner.ts`](../packages/coding-agent/src/session/bash-runner.ts) — bang-command execution, result ownership, message recording, and abort lifecycle.
-- [`packages/tui/src/chat/bash-execution.ts`](../packages/tui/src/chat/bash-execution.ts) — interactive `!` command execution component.
+- [`packages/coding-agent/src/ui/transcript/exec-run.tsx`](../packages/coding-agent/src/ui/transcript/exec-run.tsx) — interactive `!` command execution component.
 - [`src/modes/controllers/command-controller.ts`](../packages/coding-agent/src/modes/controllers/command-controller.ts) — wiring for interactive `!` command UI stream/update completion.
 - [`src/modes/rpc/rpc-mode.ts`](../packages/coding-agent/src/modes/rpc/rpc-mode.ts) — RPC `bash` and `abort_bash` command surface.
 - [`src/internal-urls/local-protocol.ts`](../packages/coding-agent/src/internal-urls/local-protocol.ts) — `local://` resolution, including spills (`local://<id>.log`).

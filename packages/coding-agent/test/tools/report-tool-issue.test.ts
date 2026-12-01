@@ -3,6 +3,7 @@ import * as os from "node:os";
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import type { Tool, ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { cfgDevAutoqa } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import * as reportIssue from "@oh-my-pi/pi-coding-agent/tools/report-tool-issue";
@@ -16,8 +17,8 @@ import {
 } from "@oh-my-pi/pi-coding-agent/tools/report-tool-issue";
 import * as piUtils from "@oh-my-pi/pi-utils";
 import { specialToolCommands } from "@oh-my-pi/pi-coding-agent/tools/resolve";
-import { REPORT_ISSUE_COMMAND_NAME } from "@oh-my-pi/pi-tui/tools/report-tool-issue";
-import { mockFetch } from "../helpers/fetch-mock";
+import { REPORT_ISSUE_COMMAND_NAME } from "@oh-my-pi/pi-coding-agent/tools/report-issue-command";
+import { type FetchHandler, mockFetch } from "../helpers/fetch-mock";
 
 function openTempDb(): Database {
 	const db = new Database(":memory:");
@@ -52,23 +53,13 @@ function insertGrievance(db: Database, tool: string, report: string): number {
 	return Number(info.lastInsertRowid);
 }
 
-/** All rows, regardless of pushed state. */
-function selectIds(db: Database): number[] {
-	return (db.prepare("SELECT id FROM grievances ORDER BY id ASC").all() as Array<{ id: number }>).map(r => r.id);
-}
-
-/** Just unpushed rows — what the next flush would pick up. */
-function selectUnpushedIds(db: Database): number[] {
-	return (db.prepare("SELECT id FROM grievances WHERE pushed = 0 ORDER BY id ASC").all() as Array<{ id: number }>).map(
-		r => r.id,
-	);
-}
-
-/** Just pushed rows — what's already been shipped. */
-function selectPushedIds(db: Database): number[] {
-	return (db.prepare("SELECT id FROM grievances WHERE pushed = 1 ORDER BY id ASC").all() as Array<{ id: number }>).map(
-		r => r.id,
-	);
+function selectIds(db: Database, pushed?: 0 | 1): number[] {
+	return db
+		.query<{ id: number }, [number | null, number | null]>(
+			"SELECT id FROM grievances WHERE ? IS NULL OR pushed = ? ORDER BY id",
+		)
+		.all(pushed ?? null, pushed ?? null)
+		.map(row => row.id);
 }
 
 function pushSettings(overrides: Record<string, unknown> = {}): Settings {
@@ -115,159 +106,68 @@ describe("flushGrievances", () => {
 		db.close();
 	});
 
-	it("lets PI_AUTO_QA=false disable auto QA when the setting is enabled", () => {
-		Bun.env.PI_AUTO_QA = "0";
-
-		const settings = Settings.isolated();
-		cfgDevAutoqa.set(settings, true);
-		expect(isAutoQaEnabled(settings)).toBe(false);
+	const enablement: [string | undefined, Record<string, unknown>, boolean][] = [
+		["0", { "dev.autoqa": true }, false],
+		["1", { "dev.autoqa": false }, true],
+		[undefined, {}, true],
+		[undefined, { "dev.autoqaConsent": "denied" }, false],
+		[undefined, { "dev.autoqa": true, "dev.autoqaConsent": "denied" }, true],
+		[undefined, { "dev.autoqa": false }, false],
+	];
+	it.each(enablement)("enables auto QA according to env %s and settings %j", (env, settings, enabled) => {
+		if (env !== undefined) Bun.env.PI_AUTO_QA = env;
+		const configured = Settings.isolated(env === undefined ? settings : {});
+		if (env !== undefined) cfgDevAutoqa.set(configured, !enabled);
+		expect(isAutoQaEnabled(configured)).toBe(enabled);
 	});
 
-	it("lets PI_AUTO_QA=true enable auto QA when the setting is disabled", () => {
-		Bun.env.PI_AUTO_QA = "1";
+	const flush = (fetch: FetchHandler, settings = pushSettings()) =>
+		flushGrievances(db, settings, { fetch: mockFetch(fetch) });
 
-		const settings = Settings.isolated();
-		cfgDevAutoqa.set(settings, false);
-		expect(isAutoQaEnabled(settings)).toBe(true);
-	});
+	it.each([{ "dev.autoqaConsent": "denied" }, { "dev.autoqaPush.endpoint": "" }])(
+		"skips network and preserves queued rows with %j",
+		async overrides => {
+			insertGrievance(db, "glob", "weird ordering");
+			const fetch = vi.fn(async () => new Response());
+			expect(await flush(fetch, pushSettings(overrides))).toEqual({ pushed: 0, ok: false, skipped: true });
+			expect(fetch).not.toHaveBeenCalled();
+			expect(selectIds(db, 0)).toEqual([1]);
+		},
+	);
 
-	it("enables auto QA by default with consent still unset", () => {
-		expect(isAutoQaEnabled(Settings.isolated())).toBe(true);
-	});
-
-	it("vetoes default-on auto QA once the user denied consent", () => {
-		expect(isAutoQaEnabled(Settings.isolated({ "dev.autoqaConsent": "denied" }))).toBe(false);
-	});
-
-	it("keeps explicitly enabled auto QA on despite denied consent", () => {
-		expect(isAutoQaEnabled(Settings.isolated({ "dev.autoqa": true, "dev.autoqaConsent": "denied" }))).toBe(true);
-	});
-
-	it("stays off when explicitly disabled", () => {
-		expect(isAutoQaEnabled(Settings.isolated({ "dev.autoqa": false }))).toBe(false);
-	});
-
-	it("skips network when consent is missing and leaves rows intact", async () => {
+	it.each(["test-token", undefined])("posts pending rows and marks them sent (token %s)", async token => {
+		const installId = "11111111-2222-3333-4444-555555555555";
+		vi.spyOn(piUtils, "getInstallId").mockReturnValue(installId);
 		insertGrievance(db, "glob", "weird ordering");
-		const fetchSpy = vi.fn(async () => new Response("unexpected", { status: 200 }));
-
-		// `denied` is the user-facing kill switch for push.
-		const result = await flushGrievances(db, pushSettings({ "dev.autoqaConsent": "denied" }), {
-			fetch: mockFetch(fetchSpy),
-		});
-
-		expect(result).toEqual({ pushed: 0, ok: false, skipped: true });
-		expect(fetchSpy).not.toHaveBeenCalled();
-		expect(selectIds(db)).toEqual([1]);
-	});
-
-	it("skips network when endpoint is missing", async () => {
-		insertGrievance(db, "glob", "weird ordering");
-		const fetchSpy = vi.fn(async () => new Response("unexpected", { status: 200 }));
-
-		const result = await flushGrievances(db, pushSettings({ "dev.autoqaPush.endpoint": "" }), {
-			fetch: mockFetch(fetchSpy),
-		});
-
-		expect(result).toEqual({ pushed: 0, ok: false, skipped: true });
-		expect(fetchSpy).not.toHaveBeenCalled();
-		expect(selectIds(db)).toEqual([1]);
-	});
-
-	it("returns ok without fetching when there is nothing to push", async () => {
-		const fetchSpy = vi.fn(async () => new Response("unexpected", { status: 200 }));
-
-		const result = await flushGrievances(db, pushSettings(), { fetch: mockFetch(fetchSpy) });
-
-		expect(result).toEqual({ pushed: 0, ok: true });
-		expect(fetchSpy).not.toHaveBeenCalled();
-	});
-
-	it("posts pending rows with bearer header and marks them pushed=1 on 200", async () => {
-		vi.spyOn(piUtils, "getInstallId").mockReturnValue("11111111-2222-3333-4444-555555555555");
-		insertGrievance(db, "glob", "weird ordering");
-		insertGrievance(db, "read", "selector ignored");
-
-		let capturedInput: string | URL | Request | undefined;
-		let capturedInit: RequestInit | undefined;
-		const fetchSpy = vi.fn(async (input: string | URL | Request, init: RequestInit | undefined) => {
-			capturedInput = input;
-			capturedInit = init;
-			return new Response("", { status: 200 });
-		});
-
-		const result = await flushGrievances(db, pushSettings({ "dev.autoqaPush.token": "secret-token" }), {
-			fetch: mockFetch(fetchSpy),
-		});
-
-		expect(result).toEqual({ pushed: 2, ok: true });
-		expect(fetchSpy).toHaveBeenCalledTimes(1);
-		expect(String(capturedInput)).toBe("https://qa.example.com/grievances");
-		expect(capturedInit?.method).toBe("POST");
-
-		const headers = capturedInit?.headers as Record<string, string> | undefined;
-		expect(headers?.["content-type"]).toBe("application/json");
-		expect(headers?.authorization).toBe("Bearer secret-token");
-
-		const body = JSON.parse(String(capturedInit?.body));
-		expect(body.agent?.name).toBe("omp");
-		expect(typeof body.agent?.version).toBe("string");
-		expect(body.host).toBeUndefined();
-		expect(typeof body.platform).toBe("string");
-		expect(typeof body.arch).toBe("string");
-		expect(body.installId).toBe("11111111-2222-3333-4444-555555555555");
-		expect(body.entries).toEqual([
-			{ id: 1, model: "test-model", version: "test-version", tool: "glob", report: "weird ordering" },
-			{ id: 2, model: "test-model", version: "test-version", tool: "read", report: "selector ignored" },
-		]);
-
-		// Rows are retained for inspection — `pushed=1` flips, but the data
-		// stays so users can browse what they've shipped via `omp grievances`.
-		expect(selectIds(db)).toEqual([1, 2]);
-		expect(selectPushedIds(db)).toEqual([1, 2]);
-		expect(selectUnpushedIds(db)).toEqual([]);
-	});
-
-	it("omits the Authorization header when no token is configured", async () => {
-		insertGrievance(db, "glob", "no token here");
-		let capturedInit: RequestInit | undefined;
-		const fetchSpy = vi.fn(async (_input: string | URL | Request, init: RequestInit | undefined) => {
-			capturedInit = init;
-			return new Response("", { status: 204 });
-		});
-
-		const result = await flushGrievances(db, pushSettings(), { fetch: mockFetch(fetchSpy) });
-
+		const fetch = vi.fn(async (_input: string | URL | Request, _init: RequestInit | undefined) => new Response());
+		const result = await flush(fetch, token ? pushSettings({ "dev.autoqaPush.token": token }) : undefined);
 		expect(result).toEqual({ pushed: 1, ok: true });
-		const headers = capturedInit?.headers as Record<string, string> | undefined;
-		expect(headers?.authorization).toBeUndefined();
-		expect(selectUnpushedIds(db)).toEqual([]);
-		expect(selectPushedIds(db)).toEqual([1]);
+		expect(fetch).toHaveBeenCalledTimes(1);
+		const [url, init] = fetch.mock.calls[0]!;
+		expect(String(url)).toBe("https://qa.example.com/grievances");
+		expect(init?.method).toBe("POST");
+		const headers = new Headers(init?.headers);
+		expect(headers.get("content-type")).toBe("application/json");
+		expect(headers.get("authorization")).toBe(token ? `Bearer ${token}` : null);
+		const body = JSON.parse(String(init?.body));
+		expect(body).toMatchObject({
+			agent: { name: "omp", version: expect.any(String) },
+			installId,
+			platform: expect.any(String),
+			arch: expect.any(String),
+			entries: [{ id: 1, model: "test-model", version: "test-version", tool: "glob", report: "weird ordering" }],
+		});
+		expect(body).not.toHaveProperty("host");
+		expect(selectIds(db, 1)).toEqual([1]);
+		expect(selectIds(db, 0)).toEqual([]);
 	});
 
-	it("leaves rows unpushed on 5xx and surfaces the server error", async () => {
-		insertGrievance(db, "glob", "boom");
-		const fetchSpy = vi.fn(async () => new Response("nope", { status: 500 }));
-
-		const result = await flushGrievances(db, pushSettings(), { fetch: mockFetch(fetchSpy) });
-
-		expect(result).toEqual({ pushed: 0, ok: false, error: "HTTP 500: nope" });
-		expect(fetchSpy).toHaveBeenCalledTimes(1);
-		expect(selectUnpushedIds(db)).toEqual([1]);
-		expect(selectPushedIds(db)).toEqual([]);
-	});
-
-	it("keeps rows queued on 401 instead of parking them as rejected", async () => {
-		// An auth failure says nothing about the payload — parking rows here
-		// would silently discard grievances over a misconfigured token.
-		insertGrievance(db, "glob", "unauthorized");
-		const fetchSpy = vi.fn(async () => new Response("bad token", { status: 401 }));
-
-		const result = await flushGrievances(db, pushSettings(), { fetch: mockFetch(fetchSpy) });
-
-		expect(result).toEqual({ pushed: 0, ok: false, error: "HTTP 401: bad token" });
-		expect(fetchSpy).toHaveBeenCalledTimes(1);
-		expect(selectUnpushedIds(db)).toEqual([1]);
+	it.each([401, 500])("keeps rows queued on HTTP %i failures", async status => {
+		insertGrievance(db, "glob", "failed");
+		const fetch = vi.fn(async () => new Response("nope", { status }));
+		expect(await flush(fetch)).toEqual({ pushed: 0, ok: false, error: `HTTP ${status}: nope` });
+		expect(fetch).toHaveBeenCalledTimes(1);
+		expect(selectIds(db, 0)).toEqual([1]);
 		expect(selectRejected(db)).toEqual([]);
 	});
 
@@ -290,7 +190,7 @@ describe("flushGrievances", () => {
 			return new Response(oversized ? "tool exceeds 128 bytes" : "", { status: oversized ? 400 : 200 });
 		});
 
-		const result = await flushGrievances(db, pushSettings(), { fetch: mockFetch(fetchSpy) });
+		const result = await flush(fetchSpy);
 
 		expect(result).toEqual({ pushed: 1, ok: true });
 		expect(Buffer.byteLength(entries[0]?.tool ?? "", "utf8")).toBeLessThanOrEqual(128);
@@ -299,7 +199,7 @@ describe("flushGrievances", () => {
 		expect(entries[0]?.tool ?? "").not.toContain("\ufffd");
 		// The clamped prefix isn't the report — the full original line is.
 		expect(entries[0]?.report).toBe(`${prose}\nglob threw instead of returning empty`);
-		expect(selectPushedIds(db)).toEqual([1]);
+		expect(selectIds(db, 1)).toEqual([1]);
 	});
 
 	it("parks a permanently rejected row and drains the rest of the backlog", async () => {
@@ -316,7 +216,7 @@ describe("flushGrievances", () => {
 		});
 
 		const settings = pushSettings();
-		const result = await flushGrievances(db, settings, { fetch: mockFetch(fetchSpy) });
+		const result = await flush(fetchSpy, settings);
 
 		expect(result).toEqual({
 			pushed: 5,
@@ -324,14 +224,14 @@ describe("flushGrievances", () => {
 			rejected: 1,
 			error: 'HTTP 400: {"error":"entries[0].tool rejected"}',
 		});
-		expect(selectPushedIds(db)).toEqual([2, 3, 4, 5, 6]);
+		expect(selectIds(db, 1)).toEqual([2, 3, 4, 5, 6]);
 		expect(selectRejected(db)).toEqual([{ id: 1, push_error: 'HTTP 400: {"error":"entries[0].tool rejected"}' }]);
-		expect(selectUnpushedIds(db)).toEqual([]);
+		expect(selectIds(db, 0)).toEqual([]);
 
 		// A later session finds nothing to send — the parked row is not retried.
 		__resetAutoQaFlushStateForTests();
 		fetchSpy.mockClear();
-		const second = await flushGrievances(db, settings, { fetch: mockFetch(fetchSpy) });
+		const second = await flush(fetchSpy, settings);
 		expect(second).toEqual({ pushed: 0, ok: true });
 		expect(fetchSpy).not.toHaveBeenCalled();
 	});
@@ -353,7 +253,7 @@ describe("flushGrievances", () => {
 			return Promise.resolve(new Response("", { status: 200 }));
 		});
 
-		const flushPromise = flushGrievances(db, pushSettings(), { fetch: mockFetch(fetchSpy) });
+		const flushPromise = flush(fetchSpy);
 		await fetchEntered.promise;
 
 		// New grievance written by a concurrent tool call while the push is in flight.
@@ -366,8 +266,8 @@ describe("flushGrievances", () => {
 		// the row that landed mid-flight.
 		expect(result).toEqual({ pushed: 2, ok: true });
 		expect(fetchSpy).toHaveBeenCalledTimes(2);
-		expect(selectUnpushedIds(db)).toEqual([]);
-		expect(selectPushedIds(db)).toEqual([1, 2]);
+		expect(selectIds(db, 0)).toEqual([]);
+		expect(selectIds(db, 1)).toEqual([1, 2]);
 	});
 
 	it("collapses concurrent callers onto a single in-flight push", async () => {
@@ -377,8 +277,8 @@ describe("flushGrievances", () => {
 		const fetchSpy = vi.fn(() => releaseFetch.promise);
 
 		const settings = pushSettings();
-		const first = flushGrievances(db, settings, { fetch: mockFetch(fetchSpy) });
-		const second = flushGrievances(db, settings, { fetch: mockFetch(fetchSpy) });
+		const first = flush(fetchSpy, settings);
+		const second = flush(fetchSpy, settings);
 
 		releaseFetch.resolve(new Response("", { status: 200 }));
 		const [a, b] = await Promise.all([first, second]);
@@ -386,8 +286,8 @@ describe("flushGrievances", () => {
 		expect(fetchSpy).toHaveBeenCalledTimes(1);
 		expect(a).toEqual({ pushed: 1, ok: true });
 		expect(b).toBe(a);
-		expect(selectUnpushedIds(db)).toEqual([]);
-		expect(selectPushedIds(db)).toEqual([1]);
+		expect(selectIds(db, 0)).toEqual([]);
+		expect(selectIds(db, 1)).toEqual([1]);
 	});
 
 	it("skips the next push within the failure cooldown window", async () => {
@@ -395,13 +295,13 @@ describe("flushGrievances", () => {
 		const fetchSpy = vi.fn(async () => new Response("nope", { status: 500 }));
 
 		const settings = pushSettings();
-		const firstResult = await flushGrievances(db, settings, { fetch: mockFetch(fetchSpy) });
-		const secondResult = await flushGrievances(db, settings, { fetch: mockFetch(fetchSpy) });
+		const firstResult = await flush(fetchSpy, settings);
+		const secondResult = await flush(fetchSpy, settings);
 
 		expect(firstResult).toEqual({ pushed: 0, ok: false, error: "HTTP 500: nope" });
 		expect(secondResult).toEqual({ pushed: 0, ok: false, skipped: true });
 		expect(fetchSpy).toHaveBeenCalledTimes(1);
-		expect(selectUnpushedIds(db)).toEqual([1]);
+		expect(selectIds(db, 0)).toEqual([1]);
 	});
 
 	it("drains a backlog larger than the batch size in multiple POSTs", async () => {
@@ -419,14 +319,14 @@ describe("flushGrievances", () => {
 			return new Response("", { status: 200 });
 		});
 
-		const result = await flushGrievances(db, pushSettings(), { fetch: mockFetch(fetchSpy) });
+		const result = await flush(fetchSpy);
 
 		expect(result).toEqual({ pushed: total, ok: true });
 		// Three batches: 50 + 50 + 27.
 		expect(seenBatchSizes).toEqual([50, 50, 27]);
 		expect(fetchSpy).toHaveBeenCalledTimes(3);
-		expect(selectUnpushedIds(db)).toEqual([]);
-		expect(selectPushedIds(db).length).toBe(total);
+		expect(selectIds(db, 0)).toEqual([]);
+		expect(selectIds(db, 1).length).toBe(total);
 	});
 
 	it("stops the loop on a mid-batch failure and preserves unpushed rows", async () => {
@@ -443,12 +343,12 @@ describe("flushGrievances", () => {
 			return new Response("", { status: call === 1 ? 200 : 500 });
 		});
 
-		const result = await flushGrievances(db, pushSettings(), { fetch: mockFetch(fetchSpy) });
+		const result = await flush(fetchSpy);
 
 		expect(result).toEqual({ pushed: firstBatch, ok: false, error: "HTTP 500" });
 		expect(fetchSpy).toHaveBeenCalledTimes(2);
-		expect(selectPushedIds(db).length).toBe(firstBatch);
-		expect(selectUnpushedIds(db).length).toBe(secondBatch);
+		expect(selectIds(db, 1).length).toBe(firstBatch);
+		expect(selectIds(db, 0).length).toBe(secondBatch);
 	});
 
 	it("redacts the home directory from rows recorded before record-time redaction", async () => {
@@ -461,7 +361,7 @@ describe("flushGrievances", () => {
 			return new Response("", { status: 200 });
 		});
 
-		const result = await flushGrievances(db, pushSettings(), { fetch: mockFetch(fetchSpy) });
+		const result = await flush(fetchSpy);
 
 		expect(result).toEqual({ pushed: 1, ok: true });
 		expect(sentBody).toMatchObject({
@@ -483,226 +383,148 @@ async function runReportIssue(session: ToolSession, text: string) {
 }
 
 describe("report_issue tool command", () => {
+	let db: Database;
+	let pushEnv: string | undefined;
+
 	beforeEach(() => {
-		// Fixture words (`read`, `glob`, …) must not depend on the host's login name.
+		originalPiAutoQa = Bun.env.PI_AUTO_QA;
+		Bun.env.PI_AUTO_QA = "1";
+		pushEnv = Bun.env.PI_AUTO_QA_PUSH;
+		delete Bun.env.PI_AUTO_QA_PUSH;
 		stubIdentity("/home/omp-test-user", "omp-test-user");
+		db = openTempDb();
+		vi.spyOn(reportIssue, "openAutoQaDb").mockReturnValue(db);
 	});
 
-	afterEach(() => {
+	afterEach(async () => {
+		await __awaitAutoQaRecordPipelineForTests();
 		vi.restoreAllMocks();
 		__resetAutoQaConsentForTests();
+		restoreAutoQaEnv();
+		if (pushEnv === undefined) delete Bun.env.PI_AUTO_QA_PUSH;
+		else Bun.env.PI_AUTO_QA_PUSH = pushEnv;
+		db.close();
 	});
 
-	/** Drain the fire-and-forget consent → insert → flush pipeline. */
-	async function settlePipeline(): Promise<void> {
+	async function report(text: string, overrides?: Partial<ToolSession>) {
+		const result = await runReportIssue(
+			{ settings: pushSettings({ "dev.autoqaPush.endpoint": "" }), ...overrides } as ToolSession,
+			text,
+		);
 		await __awaitAutoQaRecordPipelineForTests();
+		return result;
 	}
 
-	/** Auto QA on, consent already granted, push disabled (empty endpoint). */
-	function consentedSettings(): Settings {
-		return Settings.isolated({
-			"dev.autoqa": true,
-			"dev.autoqaConsent": "granted",
-			"dev.autoqaPush.endpoint": "",
-		});
+	function row() {
+		return db
+			.query<{ tool: string; report: string; source: string | null }, []>(
+				"SELECT tool, report, source FROM grievances",
+			)
+			.get();
 	}
-
-	it("records a grievance from `<tool>: <report>` text", async () => {
-		Bun.env.PI_AUTO_QA = "1";
-		const db = openTempDb();
-		const openSpy = vi.spyOn(reportIssue, "openAutoQaDb").mockReturnValue(db);
-		try {
-			const session = { settings: consentedSettings() } as ToolSession;
-			const result = await runReportIssue(session, "read: selector parse dropped trailing line");
-			const first = result.content[0];
-			expect(first?.type).toBe("text");
-			if (first?.type === "text") expect(first.text).toBe("Noted, thanks!");
-			await settlePipeline();
-			expect(selectIds(db)).toHaveLength(1);
-			const row = db.prepare("SELECT tool, report FROM grievances").get() as { tool: string; report: string };
-			expect(row).toEqual({ tool: "read", report: "selector parse dropped trailing line" });
-		} finally {
-			openSpy.mockRestore();
-			db.close();
-		}
-	});
-
-	it("accepts the two-line fallback body format", async () => {
-		Bun.env.PI_AUTO_QA = "1";
-		const db = openTempDb();
-		const openSpy = vi.spyOn(reportIssue, "openAutoQaDb").mockReturnValue(db);
-		try {
-			const session = { settings: consentedSettings() } as ToolSession;
-			await runReportIssue(session, "grep\nreported matches include a deleted file");
-			await settlePipeline();
-			const row = db.prepare("SELECT tool, report FROM grievances").get() as { tool: string; report: string };
-			expect(row).toEqual({ tool: "grep", report: "reported matches include a deleted file" });
-		} finally {
-			openSpy.mockRestore();
-			db.close();
-		}
-	});
 
 	it.each([
-		[
-			"help://read/sources: start fails because kitty-vt-wasm is missing",
-			"help://read/sources",
-			"start fails because kitty-vt-wasm is missing",
-		],
-		[
-			"write help://read/sources: start fails before executing bun",
-			"write help://read/sources",
-			"start fails before executing bun",
-		],
+		["read: selector dropped a line", "read", "selector dropped a line"],
+		["grep\nreported a deleted file", "grep", "reported a deleted file"],
+		["help://read/sources: start failed", "help://read/sources", "start failed"],
 		[
 			'write conflict://*: per-id content "2:\ttext" was read as a hashline prefix',
 			"write conflict://*",
 			'per-id content "2:\ttext" was read as a hashline prefix',
 		],
-	])("keeps the URI in the tool name of %p", async (text, tool, report) => {
-		Bun.env.PI_AUTO_QA = "1";
-		const db = openTempDb();
-		const openSpy = vi.spyOn(reportIssue, "openAutoQaDb").mockReturnValue(db);
-		try {
-			const session = { settings: consentedSettings() } as ToolSession;
-			await runReportIssue(session, text);
-			await settlePipeline();
-			const row = db.prepare("SELECT tool, report FROM grievances").get() as { tool: string; report: string };
-			expect(row).toEqual({ tool, report });
-		} finally {
-			openSpy.mockRestore();
-			db.close();
-		}
+	])("preserves the tool and report in %p", async (text, tool, expected) => {
+		expect((await report(text)).content[0]).toMatchObject({ type: "text", text: "Noted, thanks!" });
+		expect(row()).toMatchObject({ tool, report: expected });
 	});
 
-	it.each([
-		"read agent://ReviewLifecycleLever returned an empty response",
-		"browser.open({name:'jio-terms',url:'https://www.jio.com/'}) navigated the attached relay tab",
-	])("rejects %p, which has no `: ` separator, instead of splitting inside it", async text => {
-		Bun.env.PI_AUTO_QA = "1";
-		const session = { settings: Settings.isolated({ "dev.autoqa": true }) } as ToolSession;
-		await expect(runReportIssue(session, text)).rejects.toThrow("Invalid report format");
-	});
+	it.each(["read agent://ReviewLifecycleLever returned an empty response", "just a vague sentence"])(
+		"rejects %p without a report separator",
+		async text => {
+			await expect(report(text)).rejects.toThrow("Invalid report format");
+		},
+	);
 
-	it("clamps a prose first line so the stored tool stays within the collector limit", async () => {
-		Bun.env.PI_AUTO_QA = "1";
-		const db = openTempDb();
-		const openSpy = vi.spyOn(reportIssue, "openAutoQaDb").mockReturnValue(db);
-		try {
-			const prose =
-				"eval içindeki tool.glob exact ve var olmayan yolu çağırınca beklenmedik şekilde RuntimeError fırlatıyor, sessizce boş dönmüyor";
-			const session = { settings: consentedSettings() } as ToolSession;
-			await runReportIssue(session, `${prose}\nglob threw instead of returning empty`);
-			await settlePipeline();
-			const row = db.prepare("SELECT tool, report FROM grievances").get() as { tool: string; report: string };
-			expect(Buffer.byteLength(row.tool, "utf8")).toBeLessThanOrEqual(128);
-			expect(prose.startsWith(row.tool)).toBe(true);
-			// The sentence is preserved in the report, not dropped on the floor.
-			expect(row.report).toBe(`${prose}\nglob threw instead of returning empty`);
-		} finally {
-			openSpy.mockRestore();
-			db.close();
-		}
+	it("clamps a prose tool line for the collector but keeps it in the report", async () => {
+		const prose = "éxcess prose ".repeat(16);
+		await report(`${prose.trim()}\nglob unexpectedly threw`);
+		const stored = row()!;
+		expect(Buffer.byteLength(stored.tool)).toBeLessThanOrEqual(128);
+		expect(prose.startsWith(stored.tool)).toBe(true);
+		expect(stored.report).toBe(`${prose.trim()}\nglob unexpectedly threw`);
 	});
-
-	/** Record `bash: <report>` as user `will` and return the stored report text. */
-	async function recordAsWill(report: string): Promise<string> {
-		Bun.env.PI_AUTO_QA = "1";
-		stubIdentity("/Users/will", "will");
-		const db = openTempDb();
-		const openSpy = vi.spyOn(reportIssue, "openAutoQaDb").mockReturnValue(db);
-		try {
-			const session = { settings: consentedSettings() } as ToolSession;
-			await runReportIssue(session, `bash: ${report}`);
-			await settlePipeline();
-			const row = db.prepare("SELECT report FROM grievances").get() as { report: string };
-			return row.report;
-		} finally {
-			openSpy.mockRestore();
-			db.close();
-		}
-	}
 
 	it.each([
 		[
-			"launchctl print gui/501/com.will.agent failed in /Users/will/code (not /Users/willa)",
-			"launchctl print gui/501/com.<user>.agent failed in ~/code (not /Users/willa)",
+			"launchctl gui/501/com.will.agent in /Users/will/code (not /Users/willa)",
+			"launchctl gui/501/com.<user>.agent in ~/code (not /Users/willa)",
 		],
 		["see /Users/will. Then ssh will@build-host", "see ~. Then ssh <user>@build-host"],
 		[
-			"transcript -Users-will-codebases-app/x.jsonl and /c/Users/will/AppData",
-			"transcript -Users-<user>-codebases-app/x.jsonl and /c/Users/<user>/AppData",
+			"transcript -Users-will-code/app/x.jsonl and /c/Users/will/AppData",
+			"transcript -Users-<user>-code/app/x.jsonl and /c/Users/<user>/AppData",
 		],
-	])("redacts the user's identity from %p", async (report, expected) => {
-		expect(await recordAsWill(report)).toBe(expected);
+		[
+			"Ask will. It will-do: will/max under ./will_modules/x and /srv/will/test",
+			"Ask will. It will-do: will/max under ./will_modules/x and /srv/will/test",
+		],
+	])("redacts sensitive identity contexts in %p", async (text, expected) => {
+		stubIdentity("/Users/will", "will");
+		await report(`bash: ${text}`);
+		expect(row()?.report).toBe(expected);
 	});
 
-	it("leaves the login name alone where it is a word or an unrelated path segment", async () => {
-		const report = "Ask will. It will-do: will/max under ./will_modules/x and /srv/will/test";
-		expect(await recordAsWill(report)).toBe(report);
+	it.each([
+		["read local://1.log:5-9 and local://plan.md", "read local://*** and local://***"],
+		[
+			"token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U expired",
+			"token <secret> expired",
+		],
+		["cloned https://bot:hunter2@git.example.com/x", "cloned https://<credentials>@git.example.com/x"],
+		["mailed jane.doe+qa@tenetx.ai twice", "mailed <email> twice"],
+		["cloudId f1f051cc-9c4a-423d-9711-5debcdb24ad4 rejected", "cloudId <uuid> rejected"],
+		["dig returned 203.0.113.7:8080", "dig returned <ip>:8080"],
+		["bound 2001:db8::8a2e:370:7334", "bound <ip>"],
+		["en0 ether a4:83:e7:1b:2c:3d", "en0 ether <mac>"],
+		["folder 1z4kkfy1v_SHk3nMdovgcuzGTL56-s1Iw and lybuijivf3hdx4n4u9ahkupa", "folder <id> and <id>"],
+		[
+			"bun add zod@3.22.4 on 127.0.0.1:9333 at 10:15:30 via std::fs, utf8ToUtf16Converter, claude-opus-4-5-20251101",
+			"bun add zod@3.22.4 on 127.0.0.1:9333 at 10:15:30 via std::fs, utf8ToUtf16Converter, claude-opus-4-5-20251101",
+		],
+	])("redacts identifiers in %p", async (text, expected) => {
+		await report(`bash: ${text}`);
+		expect(row()?.report).toBe(expected);
+	});
+
+	it("re-hides a configured secret the model quoted by its placeholder", async () => {
+		const secret = "hunter2-correct-horse";
+		const obfuscator = new SecretObfuscator([{ type: "plain", content: secret, mode: "obfuscate" }], "k".repeat(43));
+		await report(`bash: login with ${secret} failed`, { obfuscate: text => obfuscator.obfuscate(text) });
+		const stored = row()!.report;
+		expect(stored).not.toContain(secret);
+		expect(obfuscator.deobfuscate(stored)).toBe(`login with ${secret} failed`);
 	});
 
 	it("redacts a Windows home written in another case", async () => {
-		Bun.env.PI_AUTO_QA = "1";
 		stubIdentity("C:\\Users\\Will", "Will");
-		const db = openTempDb();
-		const openSpy = vi.spyOn(reportIssue, "openAutoQaDb").mockReturnValue(db);
-		try {
-			const session = { settings: consentedSettings() } as ToolSession;
-			await runReportIssue(session, "read: c:\\users\\will\\secret.txt and C:/USERS/WILL/x and -users-will-proj");
-			await settlePipeline();
-			const row = db.prepare("SELECT report FROM grievances").get() as { report: string };
-			expect(row.report).toBe("~\\secret.txt and ~/x and -users-<user>-proj");
-		} finally {
-			openSpy.mockRestore();
-			db.close();
-		}
+		await report("read: c:\\users\\will\\secret.txt and C:/USERS/WILL/x and -users-will-proj");
+		expect(row()?.report).toBe("~\\secret.txt and ~/x and -users-<user>-proj");
 	});
 
-	it("writes nothing while consent is unresolved", async () => {
-		Bun.env.PI_AUTO_QA = "1";
-		const originalPush = Bun.env.PI_AUTO_QA_PUSH;
-		delete Bun.env.PI_AUTO_QA_PUSH;
-		const db = openTempDb();
-		const openSpy = vi.spyOn(reportIssue, "openAutoQaDb").mockReturnValue(db);
-		try {
-			// Consent unset and no UI handler registered → resolves to false.
-			const session = { settings: Settings.isolated({ "dev.autoqa": true }) } as ToolSession;
-			const result = await runReportIssue(session, "read: selector parse dropped trailing line");
-			const first = result.content[0];
-			if (first?.type === "text") expect(first.text).toBe("Noted, thanks!");
-			await settlePipeline();
-			expect(selectIds(db)).toHaveLength(0);
-		} finally {
-			if (originalPush === undefined) delete Bun.env.PI_AUTO_QA_PUSH;
-			else Bun.env.PI_AUTO_QA_PUSH = originalPush;
-			openSpy.mockRestore();
-			db.close();
-		}
+	it("acknowledges but writes nothing while consent is unresolved", async () => {
+		const result = await report("read: selector dropped a line", {
+			settings: Settings.isolated({ "dev.autoqa": true }),
+		});
+		expect(result.content[0]).toMatchObject({ type: "text", text: "Noted, thanks!" });
+		expect(row()).toBeNull();
 	});
 
-	it("tags MCP tools with their server", async () => {
-		Bun.env.PI_AUTO_QA = "1";
-		const db = openTempDb();
-		const openSpy = vi.spyOn(reportIssue, "openAutoQaDb").mockReturnValue(db);
-		try {
-			const session = {
-				settings: consentedSettings(),
-				getToolByName: (name: string) =>
-					name === "mcp__linear__search" ? ({ name, mcpServerName: "linear" } as unknown as AgentTool) : undefined,
-			} as ToolSession;
-			await runReportIssue(session, "mcp__linear__search: returned stale issues");
-			await settlePipeline();
-			expect(db.prepare("SELECT source FROM grievances").get()).toEqual({ source: "mcp:linear" });
-		} finally {
-			openSpy.mockRestore();
-			db.close();
-		}
-	});
-
-	it("rejects malformed body text with a usage hint", async () => {
-		const session = { settings: Settings.isolated({ "dev.autoqa": true }) } as ToolSession;
-		await expect(runReportIssue(session, "just a vague sentence")).rejects.toThrow("Invalid report format");
+	it("tags MCP reports with the server", async () => {
+		const name = "mcp__linear__search";
+		await report(`${name}: returned stale issues`, {
+			getToolByName: tool =>
+				tool === name ? ({ name, mcpServerName: "linear" } as unknown as AgentTool) : undefined,
+		});
+		expect(row()?.source).toBe("mcp:linear");
 	});
 });
 

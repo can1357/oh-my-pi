@@ -9,7 +9,7 @@
  * - any other labels → {@link ChoiceQuestion} over them; `{}` when the caller
  *   supplies every label (table rows, labels shared with another question)
  *
- * Instructions may be Handlebars templates; {@link renderQuestion} fills them.
+ * Instructions may be templates; {@link renderQuestion} fills them.
  *
  * @example
  * ```ts ignore
@@ -59,7 +59,7 @@ export function judgeQuestions(file: QuestionFile): Questions {
 	return questions;
 }
 
-/** `question` with its instructions rendered as a Handlebars template over `context`. */
+/** `question` with its instructions rendered as a template over `context`. */
 export function renderQuestion<Q extends Question>(question: Q, context: prompt.TemplateContext): Q {
 	return { ...question, instructions: prompt.render(question.instructions, context) };
 }

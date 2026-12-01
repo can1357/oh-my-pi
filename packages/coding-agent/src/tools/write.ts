@@ -1,9 +1,6 @@
-import type { WriteToolDetails } from "@oh-my-pi/pi-tui/tools/write";
 import { Database } from "bun:sqlite";
-import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-
 import { type } from "@oh-my-pi/omptype";
 import type {
 	AgentTool,
@@ -12,9 +9,9 @@ import type {
 	AgentToolUpdateCallback,
 	ToolApprovalDecision,
 } from "@oh-my-pi/pi-agent-core";
-
 import {
 	BINARY_SNIFF_BYTES,
+	errorMessage,
 	isEnoent,
 	isProbablyBinaryHeader,
 	isRecord,
@@ -32,36 +29,40 @@ import {
 	readArchiveEntries,
 	writeArchive,
 } from "@oh-my-pi/pi-utils/ar";
-import { detectLineEnding, normalizeToLF, restoreLineEndings } from "../edit/normalize";
-
-import { InternalUrlRouter, sessionResolveContext, sessionWriteContext } from "../internal-urls";
+import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
 import { readSnapshot } from "../commit/selective/journal";
+import { detectLineEnding, normalizeToLF, restoreLineEndings } from "../edit/normalize";
+import { InternalUrlRouter, sessionResolveContext, sessionWriteContext } from "../internal-urls";
 import { createLspWritethrough, type WritethroughCallback, writethroughNoop } from "../lsp";
-
-import { DeferredDiagnostics } from "../lsp/deferred-diagnostics";
 import { getLspBatchRequest } from "../lsp/batch";
+import { DeferredDiagnostics } from "../lsp/deferred-diagnostics";
 import { getDiagnosticsLedger } from "../lsp/diagnostics-ledger";
-
+import {
+	cfgLspDiagnosticsDeduplicate,
+	cfgLspDiagnosticsOnWrite,
+	cfgLspEnabled,
+	cfgLspFormatOnWrite,
+	cfgLspRequestTimeout,
+} from "../lsp/settings";
 import writeDescription from "../prompts/tools/write.md" with { type: "text" };
 import type { ToolSession } from "../sdk";
-
+import { shortenPath } from "../utils/render-utils";
 import { routeWriteThroughBridge, shouldRouteWriteThroughBridge } from "./acp-bridge";
 import { truncateForPrompt } from "./approval";
 import { approvalTargetKey } from "./approval-targets";
 import { assertEditableFile } from "./auto-generated-guard";
-
-import { isReadTruncationNotice } from "@oh-my-pi/pi-tui/tools/hashline-format";
-import { hasColumnTruncationClause, isColumnTruncationNotice } from "@oh-my-pi/pi-tui/tools/output-meta";
 import { recoverConflictUriPrefix } from "./conflict-detect";
+import { splitPathAndSel } from "./details/read";
+import type { WriteToolDetails } from "./details/write";
+import { docTopicsReadable } from "./doc-topics";
+import { isReadTruncationNotice } from "./hashline-format";
 import { unwrapHashlineHeaderPath } from "./hashline-header-path";
 import { outputMeta } from "./output-meta";
+import { hasColumnTruncationClause, isColumnTruncationNotice } from "./output-meta-format";
 import { formatPathRelativeToCwd, probeLiteralPathExists, resolveToCwd, specialFileKind } from "./path-utils";
-import { splitPathAndSel } from "@oh-my-pi/pi-tui/tools/read";
 import { enforcePlanModeWrite, resolvePlanPath } from "./plan-mode-guard";
 import { decodeUtf8Text } from "./read-format";
 import { routeReadThroughBridge } from "./read-summary";
-import { shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
-
 import {
 	deleteRowByKey,
 	deleteRowByRowId,
@@ -72,28 +73,22 @@ import {
 	updateRowByKey,
 	updateRowByRowId,
 } from "./sqlite-reader";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
 import { maybeWriteSnapshotHeader, stripWriteContent } from "./write-content";
-import { docTopicsReadable } from "./doc-topics";
-
-import {
-	cfgLspDiagnosticsDeduplicate,
-	cfgLspDiagnosticsOnWrite,
-	cfgLspEnabled,
-	cfgLspFormatOnWrite,
-	cfgLspRequestTimeout,
-} from "../lsp/settings";
 
 const EXECUTABLE_NOTICE = "[Notice: Made executable via chmod +x]";
+const STRIPPED_NOTE = "Note: auto-stripped hashline display prefixes from content before writing.";
 const URI_LIKE_WRITE_PATH_RE = /^([a-z][a-z0-9+.-]*):\/{1,2}(.*)$/i;
+/** Bytes read per step while looking for a first line break past the binary sniff window. */
+const LINE_BREAK_SCAN_BYTES = 64 * 1024;
 
+/** Reject an unknown `scheme://` target (issue #6123) instead of creating a literal file by that name. */
 function assertWriteTargetAddressable(target: string, router: InternalUrlRouter): void {
 	const trimmed = target.trim();
 	if (path.win32.isAbsolute(trimmed) || router.canHandle(trimmed)) return;
 	const uriLike = trimmed.match(URI_LIKE_WRITE_PATH_RE);
 	if (!uriLike) return;
-
 	const scheme = uriLike[1]!.toLowerCase();
 	const suggestion = router.spec(scheme) ? ` Did you mean '${scheme}://${uriLike[2]}'?` : "";
 	throw new ToolError(
@@ -102,28 +97,17 @@ function assertWriteTargetAddressable(target: string, router: InternalUrlRouter)
 }
 
 /**
- * Fail closed when a local write target looks like a mis-dispatched read.
- *
- * A read-only step that selects `write` instead of `read` passes the full read
- * expression (`src/foo.tsx:1-260:raw`) as the target. Because a literal colon
- * filename is legal on POSIX (issue #4618), that request otherwise resolves to
- * filesystem creation and reports success, leaving a stray zero-byte file the
- * model cannot recover from — the local analogue of the URI-scheme near-miss guard
- * ({@link assertWriteTargetAddressable}, issue #6123).
- *
- * Fires only on the high-confidence combination the report identifies: the tail
- * parses as a read-tool selector, the literal target is missing, and no content
- * was supplied. Non-empty content is the escape hatch — it is never blocked, so
- * a deliberate write to a selector-shaped filename still succeeds. An existing
- * literal path or an ambiguous stat (`"unknown"`: EACCES, transient I/O) also
- * passes through so a real file is never shadowed by the guard.
+ * Refuse an empty write to a missing target ending in a read-tool selector (`src/foo.tsx:1-260:raw`,
+ * issue #4618): a mis-dispatched read. Non-empty content is the escape hatch for such a filename.
  */
-function readSelectorForEmptyWrite(target: string, content: string): string | undefined {
-	if (content.length > 0) return undefined;
-	return splitPathAndSel(target).sel;
-}
-
-function throwReadSelectorMisfire(target: string, sel: string): never {
+async function assertNotEmptySelectorWrite(
+	target: string,
+	content: string,
+	isMissing: () => boolean | Promise<boolean>,
+): Promise<void> {
+	if (content.length > 0) return;
+	const sel = splitPathAndSel(target).sel;
+	if (sel === undefined || !(await isMissing())) return;
 	throw new ToolError(
 		`write target '${target}' ends with a read-tool selector ':${sel}' and no such file exists — refusing to create a literal file by that name. ` +
 			`If you meant to read it, use read({ path: "${target}" }). ` +
@@ -132,45 +116,21 @@ function throwReadSelectorMisfire(target: string, sel: string): never {
 }
 
 /**
- * Recognize a semicolon-joined list of read-tool selectors mis-dispatched as a
- * single write target — the multi-file read expression the scout emitted in
- * issue #6809 (`a.txt:1-2;b/c.txt:3-4`). Every `;`-segment must be non-empty and
- * carry its own read selector ({@link splitPathAndSel} peels a `:N-M`, `:raw`,
- * or `:conflicts` tail). No real call targets such a list: `read` accepts one
- * path, `write` writes one file. Unlike {@link readSelectorForEmptyWrite} this
- * fires regardless of `content` — the non-empty-content escape hatch exists for
- * a lone selector-shaped *filename*, never a `;`-list, and honoring it here
- * silently creates a nested directory tree (`a.txt:1-2;b/`) in the workspace.
- * The caller still probes the literal target first, so an existing POSIX file
- * by that exact name stays writable (same escape as the single-selector guard).
+ * Fail closed when a missing local target is a mis-dispatched read expression: a `;`-joined selector
+ * list (issue #6809, any content) or an empty selector write. An existing or `"unknown"` path passes.
  */
-function readSelectorListMisfire(target: string): number | undefined {
-	if (!target.includes(";")) return undefined;
-	const segments = target.split(";");
-	if (segments.length < 2) return undefined;
-	for (const segment of segments) {
-		const trimmed = segment.trim();
-		if (trimmed.length === 0 || splitPathAndSel(trimmed).sel === undefined) return undefined;
-	}
-	return segments.length;
-}
-
-function throwReadSelectorListMisfire(target: string, count: number): never {
-	throw new ToolError(
-		`write target '${target}' is a semicolon-joined list of ${count} read-tool selectors, not a filesystem path — refusing to create it. ` +
-			`write creates a single file; issue one read() per path to read these ranges (e.g. read({ path: "<one path>:<range>" })).`,
-	);
-}
-
 async function assertNotReadSelectorMisfire(target: string, content: string, cwd: string): Promise<void> {
-	const listCount = readSelectorListMisfire(target);
-	if (listCount !== undefined && (await probeLiteralPathExists(target, cwd)) === "missing") {
-		throwReadSelectorListMisfire(target, listCount);
+	const isMissing = async () => (await probeLiteralPathExists(target, cwd)) === "missing";
+	const segments = target.split(";").map(segment => segment.trim());
+	const selectorList =
+		segments.length > 1 && segments.every(s => s.length > 0 && splitPathAndSel(s).sel !== undefined);
+	if (selectorList && (await isMissing())) {
+		throw new ToolError(
+			`write target '${target}' is a semicolon-joined list of ${segments.length} read-tool selectors, not a filesystem path — refusing to create it. ` +
+				`write creates a single file; issue one read() per path to read these ranges (e.g. read({ path: "<one path>:<range>" })).`,
+		);
 	}
-	const sel = readSelectorForEmptyWrite(target, content);
-	if (sel === undefined) return;
-	if ((await probeLiteralPathExists(target, cwd)) !== "missing") return;
-	throwReadSelectorMisfire(target, sel);
+	await assertNotEmptySelectorWrite(target, content, isMissing);
 }
 
 const writeSchema = type({
@@ -184,27 +144,15 @@ const writeSchema = type({
  */
 export type WriteToolInput = typeof writeSchema.infer;
 
-/**
- * A `read` notice that its projection is incomplete: a truncation notice, or the column-cap
- * notice of a page whose long lines are shown cut (`[Some lines truncated to 768 chars. …]`).
- */
-function isReadProjectionNotice(line: string): boolean {
-	return isReadTruncationNotice(line) || isColumnTruncationNotice(line);
+/** A string-typed write argument from unvalidated tool-call `args`. */
+function stringArg(args: unknown, key: keyof WriteToolInput): string | undefined {
+	const value = (args as Partial<WriteToolInput> | null | undefined)?.[key];
+	return typeof value === "string" ? value : undefined;
 }
 
-/**
- * Offset of the last non-blank line of LF-only `text` when that line is a `read`
- * truncation notice, else -1. Walks lines backward from the end instead of splitting.
- */
-function readTruncationNoticeStart(text: string): number {
-	let end = text.length;
-	while (end > 0) {
-		const start = text.lastIndexOf("\n", end - 1) + 1;
-		const line = text.slice(start, end);
-		if (line.trim().length > 0) return isReadProjectionNotice(line) ? start : -1;
-		end = start - 1;
-	}
-	return -1;
+/** A `read` notice that its projection is incomplete: truncation, or the column cap cutting long lines. */
+function isReadProjectionNotice(line: string): boolean {
+	return isReadTruncationNotice(line) || isColumnTruncationNotice(line);
 }
 
 /** `normalizeToLF(text).length` without the copy: each CRLF collapses to one LF; a lone CR stays one char. */
@@ -214,96 +162,73 @@ function lfNormalizedLength(text: string): number {
 	return length;
 }
 
-/**
- * The last non-blank line of `content` without normalizing the payload, bounded in the raw
- * text by CR or LF (exactly the line normalization would produce); `undefined` when blank.
- */
+/** The last non-blank line of `content`, bounded by CR or LF without normalizing; `undefined` when blank. */
 function lastContentLine(content: string): string | undefined {
 	const contentEnd = content.trimEnd().length;
 	if (contentEnd === 0) return undefined;
-	let start = contentEnd;
-	while (start > 0) {
-		const ch = content.charCodeAt(start - 1);
-		if (ch === 0x0a || ch === 0x0d) break;
-		start--;
-	}
+	const start = Math.max(content.lastIndexOf("\n", contentEnd - 1), content.lastIndexOf("\r", contentEnd - 1)) + 1;
 	let end = contentEnd;
-	while (end < content.length) {
-		const ch = content.charCodeAt(end);
-		if (ch === 0x0a || ch === 0x0d) break;
-		end++;
-	}
+	while (end < content.length && content[end] !== "\n" && content[end] !== "\r") end++;
 	return content.slice(start, end);
 }
 
-/** `readTruncationNoticeStart(normalizeToLF(content)) !== -1` without normalizing the payload. */
-function endsWithReadTruncationNotice(content: string): boolean {
-	const line = lastContentLine(content);
-	return line !== undefined && isReadProjectionNotice(line);
-}
-
+/** Current text of a file a write replaces, through the ACP editor when it owns the file; ENOENT → undefined. */
 async function readCurrentWriteSource(
 	session: ToolSession,
 	requestedPath: string,
 	absolutePath: string,
 ): Promise<string | undefined> {
-	const readDisk = async (): Promise<string | undefined> => {
-		try {
-			return await Bun.file(absolutePath).text();
-		} catch (error) {
+	const bridgeRead = (await shouldRouteWriteThroughBridge(session, requestedPath, absolutePath))
+		? routeReadThroughBridge(session, absolutePath)
+		: undefined;
+	const bridged = await bridgeRead?.catch(() => undefined);
+	if (bridged !== undefined) return bridged;
+	return Bun.file(absolutePath)
+		.text()
+		.catch(error => {
 			if (isEnoent(error)) return undefined;
 			throw error;
-		}
-	};
-	if (!(await shouldRouteWriteThroughBridge(session, requestedPath, absolutePath))) return readDisk();
-	const bridgeRead = routeReadThroughBridge(session, absolutePath);
-	if (!bridgeRead) return readDisk();
-	try {
-		return await bridgeRead;
-	} catch {
-		return readDisk();
-	}
+		});
+}
+
+/** UTF-16 length of a read projection's payload before its trailing truncation notice; `undefined` without one.
+ * The payload, not the rendered length, is compared: a truncated line plus footer can outgrow the source. */
+function readProjectionPayloadLength(content: string): number | undefined {
+	const text = normalizeToLF(content);
+	const contentEnd = text.trimEnd().length;
+	if (contentEnd === 0) return undefined;
+	const noticeStart = text.lastIndexOf("\n", contentEnd - 1) + 1;
+	const noticeEnd = text.indexOf("\n", contentEnd);
+	if (!isReadProjectionNotice(text.slice(noticeStart, noticeEnd === -1 ? text.length : noticeEnd))) return undefined;
+	const payloadEnd = text.slice(0, noticeStart).trimEnd().length;
+	// The payload keeps its last line's trailing whitespace: it ends at that line's LF.
+	return payloadEnd === 0 ? 0 : text.indexOf("\n", payloadEnd);
 }
 
 /**
- * Byte span (UTF-16 length) of a read projection's shown payload — everything
- * up to but excluding its trailing `read` truncation notice and the blank
- * separator before it. Returns `undefined` when the content does not end in
- * such a notice.
- *
- * Excluding the notice matters at the byte-budget boundary: a single line
- * truncated just past the limit renders as a ~50 KB prefix plus a footer whose
- * combined length can exceed the original line, yet it still covers strictly
- * less source. Measuring the shown payload — not the rendered length — is what
- * the truncation marker, not character count, establishes as incomplete.
+ * Refuse content that ends in an omp read truncation/column-cap notice when it would create an
+ * incomplete file or replace the source (`readCurrent`, `undefined` when absent) with less of it.
  */
-function readProjectionPayloadLength(content: string): number | undefined {
-	const text = normalizeToLF(content);
-	let payloadEnd = readTruncationNoticeStart(text);
-	if (payloadEnd === -1) return undefined;
-	// Back over the blank lines separating the payload from the notice. `lastIndexOf` clamps a
-	// negative start to 0, so the first line (ending at the LF at 0) needs the explicit guard.
-	while (payloadEnd > 0) {
-		const previousStart = payloadEnd > 1 ? text.lastIndexOf("\n", payloadEnd - 2) + 1 : 0;
-		if (text.slice(previousStart, payloadEnd - 1).trim().length > 0) break;
-		payloadEnd = previousStart;
-	}
-	// `payloadEnd` starts the first dropped line; the payload excludes the LF before it.
-	return Math.max(0, payloadEnd - 1);
-}
-
-function assertNotShorterReadProjection(
+async function assertCompleteReadProjection(
 	displayPath: string,
 	rawContent: string,
-	currentContent: string | undefined,
-	writeContent: string = rawContent,
-): void {
+	writeContent: string,
+	readCurrent: () => Promise<string | undefined>,
+): Promise<void> {
+	const lastLine = lastContentLine(rawContent);
+	if (lastLine === undefined || !isReadProjectionNotice(lastLine)) return;
+	const currentContent = await readCurrent();
 	const rawPayloadLength = readProjectionPayloadLength(rawContent);
-	if (rawPayloadLength === undefined || currentContent === undefined) return;
-	// A column-cap notice proves the page lossy at any length: a cut line ends in `…` in place of
-	// its tail, and a line one column past the cap renders exactly as long as its source. So does
-	// a truncation notice carrying the column clause, whose line-number prefixes pad the payload.
-	const columnCut = hasColumnTruncationClause(lastContentLine(rawContent) ?? "");
+	if (rawPayloadLength === undefined) return;
+	if (currentContent === undefined) {
+		// No source to discard, but the new file would be a silently incomplete copy ending in the notice.
+		throw new ToolError(
+			`Refusing to create '${displayPath}' from an incomplete read projection: the content ends with an omp read truncation notice, so the new file would be missing the omitted content and contain the notice. Re-read the omitted ranges and write the complete file.`,
+		);
+	}
+	// A column-cap notice (or a truncation notice carrying the column clause) proves the page lossy
+	// at any length: a cut line ends in `…`, and a line one column past the cap renders as long as its source.
+	const columnCut = hasColumnTruncationClause(lastLine);
 	if (!columnCut) {
 		const payloadLength = writeContent === rawContent ? rawPayloadLength : lfNormalizedLength(writeContent);
 		if (payloadLength >= lfNormalizedLength(currentContent)) return;
@@ -315,65 +240,24 @@ function assertNotShorterReadProjection(
 	);
 }
 
-async function assertNotTruncatedFileReadProjection(
-	session: ToolSession,
-	requestedPath: string,
-	absolutePath: string,
-	displayPath: string,
-	rawContent: string,
-	writeContent: string,
-): Promise<void> {
-	if (!endsWithReadTruncationNotice(rawContent)) return;
-	const currentContent = await readCurrentWriteSource(session, requestedPath, absolutePath);
-	assertNotShorterReadProjection(displayPath, rawContent, currentContent, writeContent);
-}
-
-/**
- * Append a trailing note line to the first text block of a tool result.
- * Mutates `result` in place (the result object is owned by this call).
- */
+/** Append a note line to the first text block of `result` (mutated in place). */
 function appendNoteToResult(result: AgentToolResult<WriteToolDetails>, note: string): void {
-	const firstText = result.content.find(
-		(block): block is { type: "text"; text: string } => block.type === "text" && typeof block.text === "string",
-	);
-	if (firstText) {
+	const firstText = result.content.find(block => block.type === "text");
+	if (firstText?.type === "text") {
 		firstText.text = firstText.text.length > 0 ? `${firstText.text}\n${note}` : note;
 	} else {
 		result.content.push({ type: "text", text: note });
 	}
 }
 
-function emitWriteProgress(
-	onUpdate: AgentToolUpdateCallback<WriteToolDetails> | undefined,
-	byteLength: number,
-	displayPath: string,
-	resolvedPath?: string,
-): void {
-	onUpdate?.({
-		content: [
-			{
-				type: "text",
-				text: `Writing ${byteLength} bytes to ${shortenPath(displayPath)}...`,
-			},
-		],
-		details: resolvedPath ? { resolvedPath } : {},
-	});
-}
-
 /**
- * If `content` begins with an interpreter shebang (not a Rust inner attribute), ensure the file is executable.
- *
- * Mirrors `chmod a+x` (adds user/group/other execute bits to existing mode).
- * Errors are swallowed: chmod failure (e.g. Windows ACL, read-only mount)
- * MUST NOT fail an otherwise successful write. Returns whether the mode
- * actually changed so the caller can surface a note — re-read after the chmod,
- * since Windows (and some mounts) accept it while keeping no execute bits.
+ * `chmod a+x` a file whose content starts with an interpreter shebang (not a Rust `#![`).
+ * Failures never fail the write; returns whether execute bits actually stuck (Windows may ignore it).
  */
 async function maybeMarkExecutableForShebang(absolutePath: string, content: string): Promise<boolean> {
 	if (!content.startsWith("#!") || content.startsWith("#![")) return false;
 	try {
-		const stat = await fs.stat(absolutePath);
-		const currentMode = stat.mode & 0o7777;
+		const currentMode = (await fs.stat(absolutePath)).mode & 0o7777;
 		const newMode = currentMode | 0o111;
 		if (newMode === currentMode) return false;
 		await fs.chmod(absolutePath, newMode);
@@ -389,15 +273,7 @@ interface TextFileConvention {
 	crlf: boolean;
 }
 
-/** Bytes read per step while looking for a first line break past the binary sniff window. */
-const LINE_BREAK_SCAN_BYTES = 64 * 1024;
-
-/**
- * Read the convention of the `size`-byte file at `absolutePath`: a leading UTF-8 BOM, and CRLF when
- * its first line break is one (the rule `edit` applies). The first {@link BINARY_SNIFF_BYTES} decide
- * whether it is text; a longer first line is scanned to its end, stopping when `signal` aborts.
- * `undefined` for a binary file, whose bytes say nothing about text line endings.
- */
+/** BOM and first-line-break convention of the `size`-byte file (the rule `edit` applies); `undefined` when binary. */
 async function readTextFileConvention(
 	absolutePath: string,
 	size: number,
@@ -420,47 +296,24 @@ async function readTextFileConvention(
 	}
 }
 
-/**
- * Give `content` the CRLF line endings and BOM of the file it replaces, as `edit` keeps them.
- * Models write LF text, so without this replacing a CRLF file rewrites every line and drops its BOM.
- * Each is independent: content with a carriage return keeps its line endings, content that starts
- * with a BOM keeps it, and empty content stays empty. `applied` says which were added.
- */
+/** Give LF `content` the CRLF endings and BOM of the file it replaces unless it has its own; `applied` says what. */
 function applyTextFileConvention(
 	content: string,
 	convention: TextFileConvention | undefined,
 ): { text: string; applied: TextFileConvention } {
-	const applied = { bom: false, crlf: false };
-	if (!convention) return { text: content, applied };
-	let text = content;
-	if (convention.crlf && text.includes("\n") && !text.includes("\r")) {
-		text = restoreLineEndings(text, "\r\n");
-		applied.crlf = true;
-	}
-	if (convention.bom && text.length > 0 && !text.startsWith("\uFEFF")) {
-		text = `\uFEFF${text}`;
-		applied.bom = true;
-	}
-	return { text, applied };
+	const crlf = convention?.crlf === true && content.includes("\n") && !content.includes("\r");
+	const text = crlf ? restoreLineEndings(content, "\r\n") : content;
+	const bom = convention?.bom === true && text.length > 0 && !text.startsWith("\uFEFF");
+	return { text: bom ? `\uFEFF${text}` : text, applied: { bom, crlf } };
 }
 
-/**
- * Name each convention `applied` added that `finalText` (what the LSP formatter left, or the content
- * as written) still has, so the model knows the file differs from the text it sent. A convention a
- * formatter removed again is not claimed.
- */
+/** Name each `applied` convention `finalText` still has (a formatter may have removed it again). */
 function textFileConventionNote(applied: TextFileConvention, finalText: string): string | undefined {
 	const kept: string[] = [];
 	if (applied.crlf && detectLineEnding(finalText) === "\r\n") kept.push("CRLF line endings");
 	if (applied.bom && finalText.startsWith("\uFEFF")) kept.push("UTF-8 BOM");
 	return kept.length === 0 ? undefined : `Note: kept the replaced file's ${kept.join(" and ")}.`;
 }
-
-// ═══════════════════════════════════════════════════════════════════════════
-// Tool Class
-// ═══════════════════════════════════════════════════════════════════════════
-
-type WriteParams = WriteToolInput;
 
 interface ResolvedArchiveWritePath {
 	absolutePath: string;
@@ -477,101 +330,86 @@ interface ResolvedSqliteWritePath {
 	exists: boolean;
 }
 
-function isArchivePathNotFound(error: unknown): boolean {
-	if (isEnoent(error)) return true;
-	return typeof error === "object" && error !== null && "code" in error && error.code === "ENOTDIR";
+/** Stat of `absolutePath`, or `undefined` when it or a parent component does not exist. */
+async function statIfExists(absolutePath: string) {
+	try {
+		return await Bun.file(absolutePath).stat();
+	} catch (error) {
+		if (isEnoent(error) || (isRecord(error) && error.code === "ENOTDIR")) return undefined;
+		throw error;
+	}
 }
 
 function normalizeArchiveWriteSubPath(rawPath: string): string {
 	const normalized = rawPath.replace(/\\/g, "/");
-	if (normalized.length === 0) {
-		throw new ToolError("Archive write path must target a file inside the archive");
-	}
-	if (normalized.endsWith("/")) {
-		throw new ToolError("Archive write path must target a file, not a directory");
-	}
-
-	const parts = normalized.split("/");
-	const normalizedParts: string[] = [];
-	for (const part of parts) {
-		if (!part || part === ".") continue;
-		if (part === "..") {
-			throw new ToolError("Archive path cannot contain '..'");
-		}
-		normalizedParts.push(part);
-	}
-
-	if (normalizedParts.length === 0) {
-		throw new ToolError("Archive write path must target a file inside the archive");
-	}
-
-	return normalizedParts.join("/");
+	if (normalized.endsWith("/")) throw new ToolError("Archive write path must target a file, not a directory");
+	const parts = normalized.split("/").filter(part => part && part !== ".");
+	if (parts.includes("..")) throw new ToolError("Archive path cannot contain '..'");
+	if (parts.length === 0) throw new ToolError("Archive write path must target a file inside the archive");
+	return parts.join("/");
 }
 
 function parseSqliteWriteTarget(subPath: string, queryString: string): { table: string; key?: string } {
-	if (queryString.trim().length > 0) {
-		throw new ToolError("SQLite write paths do not support query parameters");
-	}
-
+	if (queryString.trim().length > 0) throw new ToolError("SQLite write paths do not support query parameters");
 	const normalized = subPath.replace(/^:+/, "").trim();
-	if (!normalized) {
-		throw new ToolError("SQLite write path must target a table");
-	}
-
 	const separatorIndex = normalized.indexOf(":");
 	const table = separatorIndex === -1 ? normalized : normalized.slice(0, separatorIndex);
 	const key = separatorIndex === -1 ? undefined : normalized.slice(separatorIndex + 1);
-	if (!table) {
-		throw new ToolError("SQLite write path must target a table");
-	}
-	if (key !== undefined && key.length === 0) {
-		throw new ToolError("SQLite row writes require a non-empty row key");
-	}
-
+	if (!table) throw new ToolError("SQLite write path must target a table");
+	if (key?.length === 0) throw new ToolError("SQLite row writes require a non-empty row key");
 	return { table, key };
 }
 
-/**
- * Write tool implementation.
- *
- * Creates or overwrites files with optional LSP formatting and diagnostics.
- */
+/** Insert (no key), update (key + JSON5 object), or delete (key + blank content) one row; returns the result line. */
+function writeSqliteRow(db: Database, table: string, key: string | undefined, content: string): string {
+	if (content.trim().length === 0) {
+		if (!key) throw new ToolError("SQLite deletes require a row key in the path");
+		const lookup = resolveTableRowLookup(db, table);
+		const deleted = lookup.kind === "pk" ? deleteRowByKey(db, table, lookup, key) : deleteRowByRowId(db, table, key);
+		return deleted > 0 ? `Deleted row '${key}' from ${table}` : `No row deleted from ${table} for key '${key}'`;
+	}
+	let row: unknown;
+	try {
+		row = Bun.JSON5.parse(content);
+	} catch (error) {
+		throw new ToolError(`SQLite write content must be valid JSON5: ${errorMessage(error)}`);
+	}
+	if (!isRecord(row)) throw new ToolError("SQLite write content must be a JSON object");
+	if (!key) {
+		insertRow(db, table, row);
+		return `Inserted row into ${table}`;
+	}
+	const lookup = resolveTableRowLookup(db, table);
+	const updated =
+		lookup.kind === "pk" ? updateRowByKey(db, table, lookup, key, row) : updateRowByRowId(db, table, key, row);
+	return updated > 0 ? `Updated row '${key}' in ${table}` : `No row updated in ${table} for key '${key}'`;
+}
+
+/** Creates or overwrites files (and archive members / SQLite rows) with optional LSP formatting and diagnostics. */
 export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails> {
 	readonly name = "write";
 	readonly approval = (args: unknown): ToolApprovalDecision => {
-		const { path: rawPath, content } = args as Partial<WriteParams>;
-		if (typeof rawPath !== "string") return "write";
-		// Unwrap a hashline `[path#TAG]` wrapper first (parity with execute) so a
-		// wrapped `[scheme://h/x#ABCD]` gets the same tier as the bare URL.
-		return InternalUrlRouter.instance().writeTier(
-			unwrapHashlineHeaderPath(rawPath),
-			typeof content === "string" ? content : undefined,
-			this.session,
-		);
+		const rawPath = stringArg(args, "path");
+		if (rawPath === undefined) return "write";
+		// Unwrap a hashline `[path#TAG]` wrapper (parity with execute) so it gets the bare URL's tier.
+		const router = InternalUrlRouter.instance();
+		return router.writeTier(unwrapHashlineHeaderPath(rawPath), stringArg(args, "content"), this.session);
 	};
-	readonly formatApprovalDetails = (args: unknown): string[] => {
-		const params = args as Partial<WriteParams>;
-		const targetPath = typeof params.path === "string" ? params.path : "(missing)";
-		const content = typeof params.content === "string" ? params.content : "";
-		return [`Path: ${truncateForPrompt(targetPath)}`, `Content:\n${truncateForPrompt(content)}`];
-	};
-	/**
-	 * `always-ask-cached` key: the path this write targets, unwrapped from a
-	 * hashline `[path#TAG]` header exactly like the approval tier above, so all
-	 * writes to one file share a single grant.
-	 */
+	readonly formatApprovalDetails = (args: unknown): string[] => [
+		`Path: ${truncateForPrompt(stringArg(args, "path") ?? "(missing)")}`,
+		`Content:\n${truncateForPrompt(stringArg(args, "content") ?? "")}`,
+	];
+	/** `always-ask-cached` key: the unwrapped target path, so all writes to one file share a grant. */
 	readonly approvalCacheTargets = (args: unknown): readonly string[] | undefined => {
-		const rawPath = (args as Partial<WriteParams> | null | undefined)?.path;
-		if (typeof rawPath !== "string" || rawPath.length === 0) return undefined;
+		const rawPath = stringArg(args, "path");
+		if (!rawPath) return undefined;
 		const key = approvalTargetKey(this.session.cwd, unwrapHashlineHeaderPath(rawPath));
 		return key === undefined ? undefined : [key];
 	};
 	readonly label = "Write";
 	get description(): string {
 		// The archive/SQLite target grammar lives in `help://read/sources`; inline it when that doc is unreachable.
-		return prompt.render(writeDescription, {
-			readActive: docTopicsReadable(this.session),
-		});
+		return prompt.render(writeDescription, { readActive: docTopicsReadable(this.session) });
 	}
 	readonly parameters = writeSchema;
 	readonly strict = true;
@@ -580,8 +418,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 
 	/** Stream matchers should see the real file content, not its JSON-escaped argument encoding. */
 	matcherDigest(args: unknown): string | undefined {
-		const content = (args as Partial<WriteParams>).content;
-		return typeof content === "string" ? content : undefined;
+		return stringArg(args, "content");
 	}
 
 	readonly #deferredDiagnostics: DeferredDiagnostics | undefined;
@@ -592,10 +429,10 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 
 	/** Resolves the LSP writethrough from the current `lsp.*` settings so changes apply to the next write. */
 	#lspWritethrough(): { writethrough: WritethroughCallback; deferred: DeferredDiagnostics | undefined } {
-		if (!(this.session.enableLsp ?? true) || !cfgLspEnabled.get(this.session.settings)) {
+		const { settings } = this.session;
+		if (!(this.session.enableLsp ?? true) || !cfgLspEnabled.get(settings)) {
 			return { writethrough: writethroughNoop, deferred: undefined };
 		}
-		const { settings } = this.session;
 		const enableDiagnostics = cfgLspDiagnosticsOnWrite.get(settings);
 		const dedup = enableDiagnostics && cfgLspDiagnosticsDeduplicate.get(settings);
 		const writethrough = createLspWritethrough(this.session.cwd, {
@@ -609,66 +446,45 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 		return { writethrough, deferred: enableDiagnostics ? this.#deferredDiagnostics : undefined };
 	}
 
+	/** First `archive:member` split whose archive exists as a file, else the last split as a new archive. */
 	async #resolveArchiveWritePath(writePath: string, signal?: AbortSignal): Promise<ResolvedArchiveWritePath | null> {
 		const candidates = parseArchivePathCandidates(writePath).filter(candidate => candidate.archivePath !== writePath);
-		if (candidates.length === 0) {
-			return null;
-		}
-
-		const fallbackCandidate = candidates[candidates.length - 1]!;
+		const last = candidates.at(-1);
+		if (!last) return null;
 		const fallback: ResolvedArchiveWritePath = {
-			absolutePath: await resolvePlanPath(this.session, fallbackCandidate.archivePath, signal),
-			archivePath: fallbackCandidate.archivePath,
-			archiveSubPath: normalizeArchiveWriteSubPath(fallbackCandidate.subPath),
+			absolutePath: await resolvePlanPath(this.session, last.archivePath, signal),
+			archivePath: last.archivePath,
+			archiveSubPath: normalizeArchiveWriteSubPath(last.subPath),
 			exists: false,
 		};
-
-		for (const candidate of candidates) {
-			const absolutePath = await resolvePlanPath(this.session, candidate.archivePath, signal);
-			try {
-				const stat = await Bun.file(absolutePath).stat();
-				if (stat.isDirectory()) {
-					continue;
-				}
-
-				return {
-					absolutePath,
-					archivePath: candidate.archivePath,
-					archiveSubPath: normalizeArchiveWriteSubPath(candidate.subPath),
-					exists: true,
-				};
-			} catch (error) {
-				if (!isArchivePathNotFound(error)) {
-					throw error;
-				}
+		for (const { archivePath, subPath } of candidates) {
+			const absolutePath = await resolvePlanPath(this.session, archivePath, signal);
+			const stat = await statIfExists(absolutePath);
+			if (stat && !stat.isDirectory()) {
+				return { absolutePath, archivePath, archiveSubPath: normalizeArchiveWriteSubPath(subPath), exists: true };
 			}
 		}
-
 		return fallback;
 	}
 
 	async #writeArchiveEntry(
+		resolved: ResolvedArchiveWritePath,
+		displayPath: string,
 		content: string,
 		contentBytes: number,
 		rawContent: string,
-		resolvedArchivePath: ResolvedArchiveWritePath,
 		signal?: AbortSignal,
 	): Promise<AgentToolResult<WriteToolDetails>> {
-		const parentDir = path.dirname(resolvedArchivePath.absolutePath);
-		if (parentDir && parentDir !== ".") {
-			await fs.mkdir(parentDir, { recursive: true });
-		}
-		// Canonicalize the parent when the archive is not yet present. Existing
-		// archive symlinks resolve to their target, so every spelling locks the
-		// same resource before reading any members.
-		const finalPath = await fs.realpath(resolvedArchivePath.absolutePath).catch(async error => {
+		const { absolutePath, archiveSubPath } = resolved;
+		const parentDir = path.dirname(absolutePath);
+		await fs.mkdir(parentDir, { recursive: true });
+		// Canonicalize so every spelling (symlinks, a not-yet-existing archive) locks the same resource.
+		const finalPath = await fs.realpath(absolutePath).catch(async error => {
 			if (!isEnoent(error)) throw error;
-			return path.join(await fs.realpath(parentDir), path.basename(resolvedArchivePath.absolutePath));
+			return path.join(await fs.realpath(parentDir), path.basename(absolutePath));
 		});
-		// A realpath swap can land on a name without an archive extension; a
-		// whole-archive rewrite then defaults to an uncompressed tar.
-		const inferredFormat = archiveFormatFromPath(finalPath);
-		const format = inferredFormat ?? "tar";
+		// A realpath swap can land on a name without an archive extension; rewrite it as a plain tar.
+		const format = archiveFormatFromPath(finalPath) ?? "tar";
 		if (!isWritableArchiveFormat(format)) {
 			throw new ToolError(`Writing entries inside ${format} archives is not supported (read-only format).`);
 		}
@@ -678,46 +494,27 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 			async () => {
 				signal?.throwIfAborted();
 				// A second writer may have created the archive while this one waited.
-				let exists = resolvedArchivePath.exists;
-				if (!exists) {
-					try {
-						await fs.stat(finalPath);
-						exists = true;
-					} catch (error) {
-						if (!isEnoent(error)) throw error;
-					}
-				}
-
-				const entries = new Map<string, ArchiveMemberContent>();
+				const exists = resolved.exists || (await statIfExists(finalPath)) !== undefined;
+				let entries: Map<string, ArchiveMemberContent> = new Map();
 				if (exists) {
 					try {
 						// A plain tar indexes lazily, so nothing upstream bounds its size; the
 						// rewrite holds every member in memory, so reject before reading any.
 						if (format === "tar") assertInMemorySize((await fs.stat(finalPath)).size, DEFAULT_ARCHIVE_LIMITS);
-						const existing = await readArchiveEntries({ path: finalPath, format });
-						for (const [entryPath, data] of existing) {
-							entries.set(entryPath, data);
-						}
+						entries = await readArchiveEntries({ path: finalPath, format });
 					} catch (error) {
-						throw new ToolError(error instanceof Error ? error.message : String(error));
+						throw new ToolError(errorMessage(error));
 					}
 				}
-				const writeTarget = `${resolvedArchivePath.archivePath}:${resolvedArchivePath.archiveSubPath}`;
-				const sel = readSelectorForEmptyWrite(writeTarget, content);
-				if (sel !== undefined && !entries.has(resolvedArchivePath.archiveSubPath)) {
-					throwReadSelectorMisfire(writeTarget, sel);
-				}
-				const existingTarget = entries.get(resolvedArchivePath.archiveSubPath);
-				if (existingTarget !== undefined && endsWithReadTruncationNotice(rawContent)) {
-					const existingBytes =
-						existingTarget instanceof Blob ? new Uint8Array(await existingTarget.arrayBuffer()) : existingTarget;
-					const existingText = typeof existingBytes === "string" ? existingBytes : decodeUtf8Text(existingBytes);
-					assertNotShorterReadProjection(writeTarget, rawContent, existingText ?? undefined, content);
-				}
-				entries.set(resolvedArchivePath.archiveSubPath, content);
+				const writeTarget = `${resolved.archivePath}:${archiveSubPath}`;
+				const existing = entries.get(archiveSubPath);
+				await assertNotEmptySelectorWrite(writeTarget, content, () => existing === undefined);
+				await assertCompleteReadProjection(writeTarget, rawContent, content, async () =>
+					existing instanceof Uint8Array ? (decodeUtf8Text(existing) ?? undefined) : undefined,
+				);
+				entries.set(archiveSubPath, content);
 
-				// Publish atomically while holding the lock; a distinct temporary
-				// path also avoids collisions with stale files left by prior runs.
+				// Publish atomically under the lock; a unique temp path avoids stale leftovers.
 				const tmpPath = `${finalPath}.tmp-${process.pid}-${Bun.randomUUIDv7()}`;
 				try {
 					await writeArchive(tmpPath, format, entries);
@@ -725,227 +522,124 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 					await fs.rename(tmpPath, finalPath);
 				} catch (error) {
 					await fs.rm(tmpPath, { force: true }).catch(() => {});
-					throw new ToolError(error instanceof Error ? error.message : String(error));
+					throw new ToolError(errorMessage(error));
 				}
-
-				const outputPath = `${formatPathRelativeToCwd(resolvedArchivePath.absolutePath, this.session.cwd)}:${
-					resolvedArchivePath.archiveSubPath
-				}`;
 				return {
-					content: [{ type: "text", text: `Successfully wrote ${contentBytes} bytes to ${outputPath}` }],
-					details: { resolvedPath: resolvedArchivePath.absolutePath },
+					content: [{ type: "text", text: `Successfully wrote ${contentBytes} bytes to ${displayPath}` }],
+					details: { resolvedPath: absolutePath },
 				};
 			},
 			{ signal },
 		);
 	}
 
+	/** First `db:table[:key]` split whose database is a SQLite file, else the last as missing; `null` if none. */
 	async #resolveSqliteWritePath(writePath: string, signal?: AbortSignal): Promise<ResolvedSqliteWritePath | null> {
 		const candidates = parseSqlitePathCandidates(writePath).filter(candidate => candidate.sqlitePath !== writePath);
-		if (candidates.length === 0) {
-			return null;
-		}
-
-		const fallbackCandidate = candidates[candidates.length - 1]!;
-		const fallbackTarget = parseSqliteWriteTarget(fallbackCandidate.subPath, fallbackCandidate.queryString);
+		const last = candidates.at(-1);
+		if (!last) return null;
 		const fallback: ResolvedSqliteWritePath = {
-			absolutePath: await resolvePlanPath(this.session, fallbackCandidate.sqlitePath, signal),
-			sqlitePath: fallbackCandidate.sqlitePath,
-			table: fallbackTarget.table,
-			key: fallbackTarget.key,
+			absolutePath: await resolvePlanPath(this.session, last.sqlitePath, signal),
+			sqlitePath: last.sqlitePath,
+			...parseSqliteWriteTarget(last.subPath, last.queryString),
 			exists: false,
 		};
-
 		let sawExistingNonSqlite = false;
-		for (const candidate of candidates) {
-			const target = parseSqliteWriteTarget(candidate.subPath, candidate.queryString);
-			const absolutePath = await resolvePlanPath(this.session, candidate.sqlitePath, signal);
-			try {
-				const stat = await Bun.file(absolutePath).stat();
-				if (stat.isDirectory()) {
-					continue;
-				}
-				const kind = specialFileKind(stat);
-				if (kind) {
-					throw new ToolError(
-						`Cannot write '${candidate.sqlitePath}': it is a ${kind}, not a regular file or directory.`,
-					);
-				}
-				if (!(await isSqliteFile(absolutePath))) {
-					sawExistingNonSqlite = true;
-					continue;
-				}
-
-				return {
-					absolutePath,
-					sqlitePath: candidate.sqlitePath,
-					table: target.table,
-					key: target.key,
-					exists: true,
-				};
-			} catch (error) {
-				if (!isArchivePathNotFound(error)) {
-					throw error;
-				}
+		for (const { sqlitePath, subPath, queryString } of candidates) {
+			const target = parseSqliteWriteTarget(subPath, queryString);
+			const absolutePath = await resolvePlanPath(this.session, sqlitePath, signal);
+			const stat = await statIfExists(absolutePath);
+			if (!stat || stat.isDirectory()) continue;
+			const kind = specialFileKind(stat);
+			if (kind) {
+				throw new ToolError(`Cannot write '${sqlitePath}': it is a ${kind}, not a regular file or directory.`);
 			}
+			if (await isSqliteFile(absolutePath)) return { absolutePath, sqlitePath, ...target, exists: true };
+			sawExistingNonSqlite = true;
 		}
-
-		if (sawExistingNonSqlite) {
-			return null;
-		}
-
-		return fallback;
+		return sawExistingNonSqlite ? null : fallback;
 	}
 
 	async #writeSqliteRow(
 		displayPath: string,
 		content: string,
-		resolvedSqlitePath: ResolvedSqliteWritePath,
+		{ absolutePath, table, key, exists }: ResolvedSqliteWritePath,
 	): Promise<AgentToolResult<WriteToolDetails>> {
-		let db: Database | null = null;
+		const notFound = () => new ToolError(`SQLite database '${displayPath}' not found`);
+		if (!exists) throw notFound();
 		try {
-			if (!resolvedSqlitePath.exists) {
-				throw new ToolError(`SQLite database '${displayPath}' not found`);
-			}
-
-			db = new Database(resolvedSqlitePath.absolutePath, { create: false, strict: true });
+			using db = new Database(absolutePath, { create: false, strict: true });
 			db.run("PRAGMA busy_timeout = 3000");
-			// FK enforcement is per-connection and off by default; enable it so edits
-			// honor the schema's REFERENCES constraints and ON DELETE/UPDATE actions.
+			// FK enforcement is per-connection and off by default; honor REFERENCES and ON DELETE/UPDATE.
 			db.run("PRAGMA foreign_keys = ON");
-
-			const trimmedContent = content.trim();
-			let resultText: string;
-			if (trimmedContent.length === 0) {
-				if (!resolvedSqlitePath.key) {
-					throw new ToolError("SQLite deletes require a row key in the path");
-				}
-
-				const lookup = resolveTableRowLookup(db, resolvedSqlitePath.table);
-				const deleted =
-					lookup.kind === "pk"
-						? deleteRowByKey(db, resolvedSqlitePath.table, lookup, resolvedSqlitePath.key)
-						: deleteRowByRowId(db, resolvedSqlitePath.table, resolvedSqlitePath.key);
-				resultText =
-					deleted > 0
-						? `Deleted row '${resolvedSqlitePath.key}' from ${resolvedSqlitePath.table}`
-						: `No row deleted from ${resolvedSqlitePath.table} for key '${resolvedSqlitePath.key}'`;
-			} else {
-				let parsedContent: unknown;
-				try {
-					parsedContent = Bun.JSON5.parse(content);
-				} catch (error) {
-					throw new ToolError(
-						`SQLite write content must be valid JSON5: ${error instanceof Error ? error.message : String(error)}`,
-					);
-				}
-
-				if (!isRecord(parsedContent)) {
-					throw new ToolError("SQLite write content must be a JSON object");
-				}
-
-				if (resolvedSqlitePath.key) {
-					const lookup = resolveTableRowLookup(db, resolvedSqlitePath.table);
-					const updated =
-						lookup.kind === "pk"
-							? updateRowByKey(db, resolvedSqlitePath.table, lookup, resolvedSqlitePath.key, parsedContent)
-							: updateRowByRowId(db, resolvedSqlitePath.table, resolvedSqlitePath.key, parsedContent);
-					resultText =
-						updated > 0
-							? `Updated row '${resolvedSqlitePath.key}' in ${resolvedSqlitePath.table}`
-							: `No row updated in ${resolvedSqlitePath.table} for key '${resolvedSqlitePath.key}'`;
-				} else {
-					insertRow(db, resolvedSqlitePath.table, parsedContent);
-					resultText = `Inserted row into ${resolvedSqlitePath.table}`;
-				}
-			}
-
-			return toolResult<WriteToolDetails>({ resolvedPath: resolvedSqlitePath.absolutePath })
-				.text(resultText)
-				.sourcePath(resolvedSqlitePath.absolutePath)
+			return toolResult<WriteToolDetails>({ resolvedPath: absolutePath })
+				.text(writeSqliteRow(db, table, key, content))
+				.sourcePath(absolutePath)
 				.done();
 		} catch (error) {
-			if (isEnoent(error)) {
-				throw new ToolError(`SQLite database '${displayPath}' not found`);
-			}
-			if (error instanceof ToolError) {
-				throw error;
-			}
-			throw new ToolError(error instanceof Error ? error.message : String(error));
-		} finally {
-			db?.close();
+			if (isEnoent(error)) throw notFound();
+			throw error instanceof ToolError ? error : new ToolError(errorMessage(error));
 		}
 	}
 
 	async execute(
-		_toolCallId: string,
-		{ path: rawPath, content }: WriteParams,
+		toolCallId: string,
+		{ path: rawPath, content }: WriteToolInput,
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<WriteToolDetails>,
 		context?: AgentToolContext,
 	): Promise<AgentToolResult<WriteToolDetails>> {
-		// Strip a hashline `[path#TAG]` wrapper up front so every downstream
-		// decision (scheme routing, internal-URL handler dispatch, plan-mode
-		// guard, plan path resolution, ACP bridge routing) sees the same
-		// filesystem target. Without this, a model that pastes a `read`
-		// header as the `path` arg would slip past internal-URL detection
-		// (which fails on a leading `[`) and the bridge router would send a
-		// `[local://scratch.md#ABCD]` write to the editor instead of the
-		// session-local sandbox.
-		// Peel a read-tool selector (`:raw`, `:1-20`, …) so the write target matches
-		// what `read` resolves for the same URL; line-range/malformed selectors throw.
-		// A `<file>:conflict://N` target is normalized to its URL; the note tells the model.
+		// Downstream decisions must see one target: unwrap a pasted `[path#TAG]` header, peel a read selector,
+		// and normalize `<file>:conflict://N` to its URL.
 		const router = InternalUrlRouter.instance();
 		const recovered = recoverConflictUriPrefix(router.peelWriteSelector(unwrapHashlineHeaderPath(rawPath), "write"));
 		const path = recovered.path;
 		const target = router.writeTarget(path);
 		const policy = target?.spec.write;
-		// Coordination writes (peer messages, background-work cancellation) and replies to the
-		// user touch no files, so neither gate below applies to them.
+		// Coordination writes and replies touch no files, so neither file gate applies to them.
 		const touchesNoFiles =
 			policy?.scope === "coordination" ||
 			policy?.scope === "reply" ||
 			(target !== undefined && policy?.cancels?.(target.url) === true);
+		const emitWriteProgress = (byteLength: number, displayPath: string, resolvedPath?: string) =>
+			onUpdate?.({
+				content: [{ type: "text", text: `Writing ${byteLength} bytes to ${shortenPath(displayPath)}...` }],
+				details: resolvedPath ? { resolvedPath } : {},
+			});
 		return untilAborted(signal, async () => {
-			// Text payloads get hashline display prefixes ([PATH#HASH] + LINE:) stripped if the model
-			// copied them from read output. Verbatim payloads (messages, process stdin, setting
-			// values, conflict directives) reach their handler exactly as the model wrote them.
+			// Text payloads lose hashline display prefixes copied from read output; verbatim payloads
+			// (messages, stdin, setting values, conflict directives) reach their handler as written.
 			const verbatim = policy?.payload === "verbatim";
 			const { text: cleanContent, stripped } = verbatim
 				? { text: content, stripped: false }
 				: stripWriteContent(this.session, content, {
 						targetPath: target ? undefined : resolveToCwd(path, this.session.cwd),
 					});
-			// One UTF-8 scan per call, shared by the progress and result lines.
 			const cleanBytes = Buffer.byteLength(cleanContent, "utf8");
 			assertWriteTargetAddressable(path, router);
 			if (target) {
 				if (policy?.via === "handler") {
-					if (!verbatim && endsWithReadTruncationNotice(content)) {
-						let currentContent: string | undefined;
-						try {
-							const current = (await router.resolve(path, sessionResolveContext(this.session, { signal })))
-								.content;
-							// Bytes were never read as text, so no read projection of them can be truncated.
-							if (typeof current === "string") currentContent = current;
-						} catch (error) {
-							// A missing target has no source to discard, as for a new disk file (readCurrentWriteSource).
-							if (!isEnoent(error)) throw error;
-						}
-						assertNotShorterReadProjection(path, content, currentContent, cleanContent);
+					if (!verbatim) {
+						await assertCompleteReadProjection(path, content, cleanContent, () =>
+							router.resolve(path, sessionResolveContext(this.session, { signal })).then(
+								// Bytes were never read as text, so no read projection of them can be truncated.
+								({ content: current }) => (typeof current === "string" ? current : undefined),
+								// A missing target has no source to discard, as for a new disk file.
+								error => {
+									if (!isEnoent(error)) throw error;
+									return undefined;
+								},
+							),
+						);
 					}
-					// Handler-owned writes mutate state outside the sandbox unless they touch no files (peer messages, replies, background-work cancellation).
 					if (!touchesNoFiles) {
 						await enforcePlanModeWrite(this.session, path, { op: "update", signal });
 					}
-					emitWriteProgress(onUpdate, cleanBytes, path);
+					emitWriteProgress(cleanBytes, path);
 					const handlerResult = await router.write(
 						path,
 						cleanContent,
-						sessionWriteContext(this.session, {
-							signal,
-							toolCall: { id: _toolCallId, onUpdate, context },
-						}),
+						sessionWriteContext(this.session, { signal, toolCall: { id: toolCallId, onUpdate, context } }),
 					);
 					// The flag tells the prewalk gate this write was not implementation work.
 					const fileFreeDetails: WriteToolDetails = touchesNoFiles ? { touchesNoFiles: true } : {};
@@ -959,68 +653,42 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 						if (recovered.note) appendNoteToResult(result, recovered.note);
 						return result;
 					}
-					let resultText = `Successfully wrote ${cleanBytes} bytes to ${path}`;
-					if (stripped) {
-						resultText += `\nNote: auto-stripped hashline display prefixes from content before writing.`;
-					}
-					return { content: [{ type: "text", text: resultText }], details: fileFreeDetails };
+					const resultText = `Successfully wrote ${cleanBytes} bytes to ${path}`;
+					return {
+						content: [{ type: "text", text: stripped ? `${resultText}\n${STRIPPED_NOTE}` : resultText }],
+						details: fileFreeDetails,
+					};
 				}
-				// Read-only scheme: the router rejects the write with its uniform error.
+				// Read-only scheme: the router rejects the write with its uniform error. `via: "file"`
+				// falls through so the pipeline below writes the located target (resolvePlanPath).
 				if (!policy) await router.write(path, cleanContent);
-				// `via: "file"`: the pipeline below writes the located target (resolvePlanPath),
-				// so write and read share one path.
 			}
 
-			const resolvedArchivePath = await this.#resolveArchiveWritePath(path, signal);
-			if (resolvedArchivePath) {
-				await enforcePlanModeWrite(this.session, resolvedArchivePath.archivePath, {
-					op: resolvedArchivePath.exists ? "update" : "create",
-					signal,
-				});
-
-				emitWriteProgress(
-					onUpdate,
-					cleanBytes,
-					`${formatPathRelativeToCwd(resolvedArchivePath.absolutePath, this.session.cwd)}:${
-						resolvedArchivePath.archiveSubPath
-					}`,
-					resolvedArchivePath.absolutePath,
-				);
-				const archiveResult = await this.#writeArchiveEntry(
+			const archive = await this.#resolveArchiveWritePath(path, signal);
+			if (archive) {
+				const op = archive.exists ? "update" : "create";
+				await enforcePlanModeWrite(this.session, archive.archivePath, { op, signal });
+				const displayPath = `${formatPathRelativeToCwd(archive.absolutePath, this.session.cwd)}:${archive.archiveSubPath}`;
+				emitWriteProgress(cleanBytes, displayPath, archive.absolutePath);
+				const result = await this.#writeArchiveEntry(
+					archive,
+					displayPath,
 					cleanContent,
 					cleanBytes,
 					content,
-					resolvedArchivePath,
 					signal,
 				);
-				if (stripped) {
-					const firstText = archiveResult.content.find(
-						(block): block is { type: "text"; text: string } =>
-							block.type === "text" && typeof block.text === "string",
-					);
-					if (firstText) {
-						firstText.text += `\nNote: auto-stripped hashline display prefixes from content before writing.`;
-					}
-				}
-				return archiveResult;
+				if (stripped) appendNoteToResult(result, STRIPPED_NOTE);
+				return result;
 			}
 
-			const resolvedSqlitePath = await this.#resolveSqliteWritePath(path, signal);
-			if (resolvedSqlitePath) {
-				await enforcePlanModeWrite(this.session, resolvedSqlitePath.sqlitePath, { op: "update", signal });
-
-				emitWriteProgress(onUpdate, cleanBytes, path, resolvedSqlitePath.absolutePath);
-				const sqliteResult = await this.#writeSqliteRow(path, cleanContent, resolvedSqlitePath);
-				if (stripped) {
-					const firstText = sqliteResult.content.find(
-						(block): block is { type: "text"; text: string } =>
-							block.type === "text" && typeof block.text === "string",
-					);
-					if (firstText) {
-						firstText.text += `\nNote: auto-stripped hashline display prefixes from content before writing.`;
-					}
-				}
-				return sqliteResult;
+			const sqlite = await this.#resolveSqliteWritePath(path, signal);
+			if (sqlite) {
+				await enforcePlanModeWrite(this.session, sqlite.sqlitePath, { op: "update", signal });
+				emitWriteProgress(cleanBytes, path, sqlite.absolutePath);
+				const result = await this.#writeSqliteRow(path, cleanContent, sqlite);
+				if (stripped) appendNoteToResult(result, STRIPPED_NOTE);
+				return result;
 			}
 
 			await assertNotReadSelectorMisfire(path, cleanContent, this.session.cwd);
@@ -1038,29 +706,21 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 			if (kind) {
 				throw new ToolError(`Cannot write '${path}': it is a ${kind}, not a regular file or directory.`);
 			}
-			// Overwriting a live SQLite database or `-shm` destroys it (issue #15586).
 			if (existing) {
+				// Overwriting a live SQLite database or `-shm` destroys it (issue #15586).
 				try {
 					assertNotHeldOpen(absolutePath);
 				} catch (error) {
-					throw new ToolError(`Cannot write '${path}': ${(error as Error).message}`);
+					throw new ToolError(`Cannot write '${path}': ${errorMessage(error)}`);
 				}
-			}
-			// Check if file exists and is auto-generated before overwriting.
-			if (existing) {
 				await assertEditableFile(absolutePath, path, this.session.settings);
 			}
-			await assertNotTruncatedFileReadProjection(
-				this.session,
-				path,
-				absolutePath,
-				displayPath,
-				content,
-				cleanContent,
+			await assertCompleteReadProjection(displayPath, content, cleanContent, () =>
+				readCurrentWriteSource(this.session, path, absolutePath),
 			);
 
 			// An ACP editor saves with its buffer's own line endings and encoding, so a write routed to
-			// it goes as given. Elsewhere an unreadable file keeps today's behavior; the write reports why.
+			// it goes as given. Elsewhere an unreadable file keeps today's behavior.
 			const bridge = this.session.getClientBridge?.();
 			const editorOwnsFile =
 				bridge?.capabilities.writeTextFile === true &&
@@ -1074,51 +734,60 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 			signal?.throwIfAborted();
 			const { text: writeContent, applied } = applyTextFileConvention(cleanContent, convention);
 			const writeBytes = writeContent === cleanContent ? cleanBytes : Buffer.byteLength(writeContent, "utf8");
-
-			emitWriteProgress(onUpdate, writeBytes, displayPath, absolutePath);
+			emitWriteProgress(writeBytes, displayPath, absolutePath);
 
 			const before = this.session.recordFileChange ? await readSnapshot(absolutePath) : undefined;
-			const journal = (after: string) => {
-				if (!before) return;
-				this.session.recordFileChange?.({
-					path: absolutePath,
-					tool: "write",
-					before: before.text,
-					after,
-				});
+			const fileResult = (
+				finalContent: string,
+				bytes: number,
+				madeExecutable: boolean,
+				conventionNote?: string,
+				diagnostics?: WriteToolDetails["diagnostics"],
+			): AgentToolResult<WriteToolDetails> => {
+				if (before) {
+					this.session.recordFileChange?.({
+						path: absolutePath,
+						tool: "write",
+						before: before.text,
+						after: finalContent,
+					});
+				}
+				const lines = [
+					maybeWriteSnapshotHeader(this.session, absolutePath, finalContent, displayPath),
+					`Successfully wrote ${bytes} bytes to ${displayPath}`,
+					stripped ? STRIPPED_NOTE : undefined,
+					conventionNote,
+					madeExecutable ? EXECUTABLE_NOTICE : undefined,
+				];
+				return {
+					content: [{ type: "text", text: lines.filter(Boolean).join("\n") }],
+					details: {
+						resolvedPath: absolutePath,
+						madeExecutable: madeExecutable || undefined,
+						...(diagnostics && {
+							diagnostics,
+							meta: outputMeta()
+								.diagnostics(diagnostics.summary, diagnostics.messages ?? [])
+								.get(),
+						}),
+					},
+				};
 			};
 
-			// Try ACP bridge first for editor-visible filesystem paths. Internal
-			// artifacts such as local:// plans are owned by OMP, not the editor.
+			// Editor-visible paths go through the ACP bridge; internal artifacts (local:// plans) are OMP's.
 			const bridgeWrite = await routeWriteThroughBridge(this.session, path, absolutePath, cleanContent, signal);
 			if (bridgeWrite) {
-				journal(bridgeWrite.text);
-				// `write` always replaces the whole file, so (unlike hashline's
-				// hunk-scoped diff) there's no size cost to keying the header/
-				// executable-bit check on the verified post-write content —
-				// use it so a drifted write (e.g. client format-on-save) still
-				// hands back a tag that matches what's actually on disk.
+				// Key the header and executable bit on the verified post-write content so a drifted
+				// write (client format-on-save) still hands back a tag that matches the disk.
 				const madeExecutable = await maybeMarkExecutableForShebang(absolutePath, bridgeWrite.text);
-				const header = maybeWriteSnapshotHeader(this.session, absolutePath, bridgeWrite.text, displayPath);
-				const writeLine = `Successfully wrote ${cleanBytes} bytes to ${displayPath}`;
-				let resultText = header ? `${header}\n${writeLine}` : writeLine;
-				if (stripped) {
-					resultText += `\nNote: auto-stripped hashline display prefixes from content before writing.`;
-				}
-				if (madeExecutable) {
-					resultText += `\n${EXECUTABLE_NOTICE}`;
-				}
-				return {
-					content: [{ type: "text", text: resultText }],
-					details: { resolvedPath: absolutePath, madeExecutable: madeExecutable || undefined },
-				};
+				return fileResult(bridgeWrite.text, cleanBytes, madeExecutable);
 			}
 
 			const { writethrough, deferred } = this.#lspWritethrough();
 			// Linters read a shebang's execute bits (Ruff's EXE001), so they are set once the final
 			// bytes land, before the writethrough collects diagnostics for them.
 			let madeExecutable = false;
-			const diagnostics = await writethrough(
+			const result = await writethrough(
 				absolutePath,
 				writeContent,
 				signal,
@@ -1132,43 +801,12 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 			if (!deferred || batchRequest?.flush === false) {
 				this.session.bumpFileMutationVersion?.(absolutePath);
 			}
-			const finalContent = diagnostics.finalContent;
-			journal(finalContent);
-
-			const header = maybeWriteSnapshotHeader(this.session, absolutePath, finalContent, displayPath);
+			const { finalContent } = result;
 			const finalBytes = finalContent === writeContent ? writeBytes : Buffer.byteLength(finalContent, "utf8");
-			const writeLine = `Successfully wrote ${finalBytes} bytes to ${displayPath}`;
-			let resultText = header ? `${header}\n${writeLine}` : writeLine;
-			if (stripped) {
-				resultText += `\nNote: auto-stripped hashline display prefixes from content before writing.`;
-			}
 			// A non-final batch entry returns before the batch's formatter runs: claim nothing yet.
 			const conventionNote =
 				batchRequest?.flush === false ? undefined : textFileConventionNote(applied, finalContent);
-			if (conventionNote) {
-				resultText += `\n${conventionNote}`;
-			}
-			if (madeExecutable) {
-				resultText += `\n${EXECUTABLE_NOTICE}`;
-			}
-			if (!diagnostics.diagnostics) {
-				return {
-					content: [{ type: "text", text: resultText }],
-					details: { resolvedPath: absolutePath, madeExecutable: madeExecutable || undefined },
-				};
-			}
-
-			return {
-				content: [{ type: "text", text: resultText }],
-				details: {
-					resolvedPath: absolutePath,
-					diagnostics: diagnostics.diagnostics,
-					madeExecutable: madeExecutable || undefined,
-					meta: outputMeta()
-						.diagnostics(diagnostics.diagnostics.summary, diagnostics.diagnostics.messages ?? [])
-						.get(),
-				},
-			};
+			return fileResult(finalContent, finalBytes, madeExecutable, conventionNote, result.diagnostics);
 		});
 	}
 }
