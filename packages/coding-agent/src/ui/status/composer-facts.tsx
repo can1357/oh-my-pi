@@ -22,6 +22,7 @@ import type { PromptCacheStatus } from "../../modes/view-model/status-line/host"
 import { promptCacheBrief } from "../../modes/view-model/status-line/prompt-cache";
 import type { StatusLineSettings } from "../../modes/view-model/status-line/types";
 import type { StatusFacts } from "./facts";
+import { contextWindowLabel } from "./format";
 import { keyedItems } from "./keyed-items";
 import {
 	effectiveStatusSettings,
@@ -181,12 +182,13 @@ export function composerFacts(props: {
 
 	const meter = computed(() => {
 		const state = props.facts();
-		const { percent, window, tokens } = state.context;
+		const { percent, window, tokens, compactions } = state.context;
 		const boundaries = state.autoCompact ? state.compaction : undefined;
 		const lines = [
 			percent === null ? "Context usage unknown" : `Context ${Math.round(percent)}% used`,
 			window > 0 ? `${formatNumber(tokens)} of ${formatNumber(window)} tokens` : "No context window",
 		];
+		if (compactions) lines.push(`Compacted ${compactions === 1 ? "once" : `${compactions} times`}`);
 		if (boundaries) lines.push(`Auto-compact at ${Math.round(boundaries.thresholdPercent)}%`);
 		if (state.speculation === "running") lines.push("Compaction summary in progress");
 		else if (state.speculation === "armed") lines.push("Compaction summary ready");
@@ -218,7 +220,7 @@ export function composerFacts(props: {
 					: undefined,
 			marks: marks.length > 0 ? marks : undefined,
 			label: percent === null ? undefined : `${Math.round(percent)}%`,
-			total: window > 0 ? formatNumber(window) : undefined,
+			total: window > 0 ? contextWindowLabel(state.context) : undefined,
 			title: lines.join("\n"),
 		};
 	});

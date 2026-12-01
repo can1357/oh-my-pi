@@ -23,9 +23,11 @@ import { fitStatus } from "@oh-my-pi/pi-tui/term/painters/status";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { fgSgr } from "@oh-my-pi/pi-tui/theme/color";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
-import { adjustHsv, formatNumber } from "@oh-my-pi/pi-utils";
+import { adjustHsv } from "@oh-my-pi/pi-utils";
 import type { StatusLineSeparatorStyle } from "../../../config/status-line-schema";
 import { sessionAccentHex } from "../../status/accent";
+import type { StatusContext } from "../../status/facts";
+import { contextWindowLabel } from "../../status/format";
 import type { StatusTopLook } from "../../status/status-line";
 import { plainSeparator } from "./status-line";
 
@@ -76,8 +78,9 @@ function embeddedPercent(percent: number): string {
 }
 
 /** Cells the embedded gauge needs for its labels (the window label alone while usage is unknown). */
-function embeddedWidth(percent: number | null, window: number): number {
-	return (percent === null ? 0 : embeddedPercent(percent).length + 2) + formatNumber(window).length + 2;
+function embeddedWidth(context: StatusContext): number {
+	const { percent } = context;
+	return (percent === null ? 0 : embeddedPercent(percent).length + 2) + contextWindowLabel(context).length + 2;
 }
 
 /** The gauge rule of `width` cells between the groups. */
@@ -97,9 +100,9 @@ function gauge(look: StatusTopLook, width: number, embedded: boolean, cx: PaintC
 	let percentStart = -1;
 	let windowStart = -1;
 	let scale = width;
-	if (embedded && width >= embeddedWidth(percent, window)) {
+	if (embedded && width >= embeddedWidth(look.context)) {
 		percentLabel = percent === null ? "" : embeddedPercent(overflow ? percent : clamped);
-		windowLabel = formatNumber(window);
+		windowLabel = contextWindowLabel(look.context);
 		if (overflow) {
 			percentStart = width - percentLabel.length;
 			windowStart = percentStart - 1 - windowLabel.length;
@@ -199,15 +202,14 @@ function paintTop(node: UiNode, cx: PaintContext): Block {
 
 	let segs = look.segs;
 	if (band) segs = segs.filter(seg => seg.key() !== "session_name");
-	const { percent, window } = look.context;
 	const embedded =
 		!chip &&
 		look.contextLine === "embedded" &&
-		window > 0 &&
+		look.context.window > 0 &&
 		segs.some(isContext) &&
 		segs.some(seg => !isContext(seg) && !BADGES.has(seg.key() ?? ""));
 	if (embedded) segs = segs.filter(seg => !isContext(seg));
-	const gaugeWidth = embedded ? embeddedWidth(percent, window) : 0;
+	const gaugeWidth = embedded ? embeddedWidth(look.context) : 0;
 
 	const fit = fitStatus(cx, segs, {
 		separatorWidth: visibleWidth(sep.left),

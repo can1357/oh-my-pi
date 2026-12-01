@@ -22,6 +22,7 @@ import {
 	contextColor,
 	contextLevel,
 	contextTone,
+	contextWindowLabel,
 	displayCwd,
 	formatContextUsage,
 } from "./format";
@@ -735,9 +736,8 @@ export function segmentView(
 		case "context_pct":
 			return contextSeg(input);
 		case "context_total": {
-			const window = facts.context.window;
-			if (!window) return null;
-			const text = formatNumber(window);
+			if (!facts.context.window) return null;
+			const text = contextWindowLabel(facts.context);
 			return view(
 				input,
 				[span(text, "statusLineContext")],

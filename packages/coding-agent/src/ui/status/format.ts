@@ -10,6 +10,7 @@ import type { TspTone } from "@oh-my-pi/pi-wire";
 import { shortenPath } from "../../utils/render-utils";
 import { type AiuTotals, formatAiuCredits } from "../../session/aiu-billing";
 import type { SessionSpend } from "../../session/session-entries";
+import type { StatusContext } from "./facts";
 
 /** How full the context window reads. */
 export type ContextLevel = "normal" | "warning" | "purple" | "error";
@@ -54,6 +55,12 @@ export function contextTone(level: ContextLevel): TspTone | undefined {
 export function formatContextUsage(percent: number | null, window: number, tokens: number): string {
 	if (!Number.isFinite(window) || window <= 0) return `${formatNumber(tokens)}/?`;
 	return `${percent === null ? "?" : `${percent.toFixed(1)}%`}/${formatNumber(window)}`;
+}
+
+/** The context window as the gauge and the `context_total` segment label it: `1M`, or `1M 2x` once compacted twice. */
+export function contextWindowLabel(context: StatusContext): string {
+	const window = formatNumber(context.window);
+	return context.compactions ? `${window} ${context.compactions}x` : window;
 }
 
 /** What a billing summary covers. */

@@ -595,9 +595,13 @@ export class SessionStatusLine implements StatusLineModel {
 			tokens = override.tokens ?? tokens;
 			percent = override.percent ?? percent;
 		}
-		return previous?.tokens === tokens && previous.window === contextWindow && previous.percent === percent
+		const compactions = session.sessionManager.getCompactionCount();
+		return previous?.tokens === tokens &&
+			previous.window === contextWindow &&
+			previous.percent === percent &&
+			(previous.compactions ?? 0) === compactions
 			? previous
-			: { tokens, window: contextWindow, percent };
+			: { tokens, window: contextWindow, percent, ...(compactions > 0 ? { compactions } : {}) };
 	}
 
 	#buildSessionFacts(): SessionFacts {
