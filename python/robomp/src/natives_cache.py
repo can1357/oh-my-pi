@@ -27,6 +27,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO
 
+from robomp.fs_safety import pinned_directory
+
 log = logging.getLogger(__name__)
 
 
@@ -165,54 +167,6 @@ def _repo_slug(repo: str) -> str:
     return repo.replace("/", "__")
 
 
-def _open_directory_at(name: str, *, dir_fd: int) -> int:
-    """Open directory ``name`` in ``dir_fd``; raise if it is a symbolic link or not a directory.
-
-    ``O_NOFOLLOW`` goes without ``O_DIRECTORY``: gVisor follows a final
-    symbolic link when both flags are set, so the type check runs on the open
-    descriptor instead. ``O_NONBLOCK`` keeps a FIFO at ``name`` from blocking.
-    """
-    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
-    if not stat.S_ISDIR(os.fstat(fd).st_mode):
-        os.close(fd)
-        raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), name)
-    return fd
-
-
-@contextmanager
-def _directory(path: Path, *, root: Path, create: bool = False, owner: tuple[int, int] | None = None) -> Generator[int]:
-    """Pin directory ``path``, which is ``root`` or below it, and yield a descriptor for it.
-
-    ``root`` is opened by its path, following links: the caller vouches that
-    no slot can change ``root`` or a directory above it. Each component of
-    ``path`` below ``root`` is then opened without following a link, so a
-    link planted there raises instead of leading elsewhere. With ``create``,
-    a missing component is made with mode 0700 and handed to ``owner`` if
-    given. Raises ``ValueError`` when ``path`` is not ``root`` or below it.
-    """
-    rel = Path(os.path.abspath(path)).relative_to(os.path.abspath(root))
-    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        for part in rel.parts:
-            try:
-                child = _open_directory_at(part, dir_fd=fd)
-            except FileNotFoundError:
-                if not create:
-                    raise
-                try:
-                    os.mkdir(part, 0o700, dir_fd=fd)
-                except FileExistsError:
-                    pass
-                child = _open_directory_at(part, dir_fd=fd)
-                if owner is not None:
-                    os.fchown(child, *owner)
-            os.close(fd)
-            fd = child
-        yield fd
-    finally:
-        os.close(fd)
-
-
 def _copy_file(
     src_dir: int, dst_dir: int, name: str, *, expected_uid: int | None = None, owner: tuple[int, int] | None = None
 ) -> None:
@@ -300,7 +254,7 @@ class NativesCache:
         max_bytes: int = 4 * 1024**3,
     ) -> None:
         root.mkdir(parents=True, exist_ok=True)
-        # Operator-configured, so resolved once; `_directory` pins the cache's
+        # Operator-configured, so resolved once; `pinned_directory` pins the cache's
         # entries from this root.
         self.root = Path(os.path.realpath(root))
         self.max_entries_per_repo = max(1, max_entries_per_repo)
@@ -357,15 +311,15 @@ class NativesCache:
         """Copy cached artifacts into independent workspace inodes.
 
         ``native_dir`` lies below ``trusted_root``, a directory no slot can
-        change (the configured workspace root); see `_directory`.
+        change (the configured workspace root); see `pinned_directory`.
         """
         entry = self.lookup(repo, key)
         if entry is None:
             return None
         copied: list[Path] = []
         with (
-            _directory(entry, root=self.root) as source,
-            _directory(native_dir, root=trusted_root, create=True, owner=owner) as dest,
+            pinned_directory(entry, root=self.root) as source,
+            pinned_directory(native_dir, root=trusted_root, create=True, owner=owner) as dest,
         ):
             if owner is not None:
                 os.fchown(dest, *owner)
@@ -391,7 +345,7 @@ class NativesCache:
 
         ``native_dir`` lies below ``trusted_root``, a directory no slot can
         change (the configured workspace root, or the image seed dir); see
-        `_directory`.
+        `pinned_directory`.
         Returns the final cache directory on store, ``None`` if there was
         nothing to capture or if another worker already populated the same
         key (idempotent under flock).
@@ -399,7 +353,7 @@ class NativesCache:
         if expected_uid is None:
             expected_uid = os.geteuid()
         try:
-            with _directory(native_dir, root=trusted_root) as source:
+            with pinned_directory(native_dir, root=trusted_root) as source:
                 node_names = sorted(name for name in os.listdir(source) if fnmatch.fnmatchcase(name, _CACHED_NODE_GLOB))
                 if not node_names or any(name not in os.listdir(source) for name in _CACHED_COMPANION_FILES):
                     return None
@@ -416,7 +370,7 @@ class NativesCache:
                         shutil.rmtree(staging, ignore_errors=True)
                     staging.mkdir(parents=True)
                     try:
-                        with _directory(staging, root=self.root) as dest:
+                        with pinned_directory(staging, root=self.root) as dest:
                             for name in (*node_names, *_CACHED_COMPANION_FILES):
                                 _copy_file(source, dest, name, expected_uid=expected_uid)
                         manifest = {

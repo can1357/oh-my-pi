@@ -54,6 +54,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
+from robomp.fs_safety import pinned_directory
 from robomp.git_ops import (
     GitCommandError,
     PushResult,
@@ -77,7 +78,7 @@ from robomp.git_ops import (
 from robomp.git_ops import (
     push_release as git_push_release,
 )
-from robomp.natives_cache import NativesCache, _directory
+from robomp.natives_cache import NativesCache
 from robomp.natives_cache import compute_key as natives_compute_key
 
 log = logging.getLogger(__name__)
@@ -120,6 +121,11 @@ def _short_hex(seed: str | None = None) -> str:
 
 def workspace_key(repo: str, number: int | str) -> str:
     return f"{repo.replace('/', '__')}__{number}"
+
+
+def pool_clone(root: Path, repo: str) -> Path:
+    """Return ``repo``'s shared clone below the workspace root ``root``: ``<root>/_pool/<owner>__<repo>``."""
+    return root / "_pool" / repo.replace("/", "__")
 
 
 def _safe_directory_env(repo_dir: Path) -> dict[str, str]:
@@ -212,7 +218,7 @@ def rename_workspace_branch(
             proc.stdout,
             proc.stderr,
         )
-    _share_git_metadata_with_slots(workspace.repo_dir, slot_uid)
+    _share_git_metadata_with_slots(workspace.repo_dir, slot_uid, repo=workspace.repo_full_name)
     workspace.branch = new_branch
     return new_branch
 
@@ -639,12 +645,12 @@ def _make_workspace_dirs(ws_root: Path, *dirs: Path) -> None:
     """Create each of ``dirs``, which lie below ``ws_root``, through no link.
 
     The slot owns ``ws_root``; its parent, the configured workspace root, is
-    the trusted root `_directory` pins from. Each directory below it is
+    the trusted root `pinned_directory` pins from. Each directory below it is
     opened without following a link: a link the slot planted makes this
     raise instead of creating directories where the link points.
     """
     for path in dirs:
-        with _directory(path, root=ws_root.parent, create=True):
+        with pinned_directory(path, root=ws_root.parent, create=True):
             pass
 
 
@@ -740,29 +746,28 @@ def _grant_group_tree(
         return
 
 
-def _pool_common_dir(repo_dir: Path) -> tuple[Path, Path] | None:
-    """Return the trusted root and this workspace's pool clone ``.git`` if ``repo_dir`` is registered there.
+def _pool_common_dir(repo_dir: Path, repo: str) -> tuple[Path, Path] | None:
+    """Return the trusted root and ``repo``'s pool clone ``.git`` if ``repo_dir`` is registered there.
 
-    ``repo_dir`` is ``<root>/<workspace key>/repo``, where ``<root>`` is the
-    configured workspace root and the key is ``workspace_key(repo, number)``;
-    that repository's clone is ``<root>/_pool/<repo slug>`` (see
-    ``SandboxManager.pool_path``). The slot owns ``repo_dir/.git`` and can
-    rewrite any registration in the pool, so the clone comes from the key,
-    and the checkout is accepted only when ``repo_dir/.git`` names a
-    registration ``<clone>/.git/worktrees/<name>`` whose ``commondir`` names
+    ``repo_dir`` is a checkout of ``repo``, ``<root>/<workspace>/repo``, where
+    ``<root>`` is the configured workspace root. The caller names ``repo``,
+    so its clone is ``pool_clone(<root>, repo)``, the same path as
+    ``SandboxManager.pool_path``, not one read back from a name. The slot owns
+    ``repo_dir/.git`` and can rewrite any registration in the pool, so the
+    checkout is accepted only when ``repo_dir/.git`` names a registration
+    ``<clone>/.git/worktrees/<name>`` whose ``commondir`` names
     ``<clone>/.git`` and whose ``gitdir`` names this checkout's ``.git``.
 
     ``<root>`` is resolved with ``os.path.realpath``, since git writes real
     paths into these files; below it, each file is read through directories
-    opened without following a link (see `_directory`).
+    opened without following a link (see `pinned_directory`).
     """
     repo_dir = Path(os.path.abspath(repo_dir))
     root = Path(os.path.realpath(repo_dir.parent.parent))
-    workspace_name = repo_dir.parent.name
-    checkout = root / workspace_name / repo_dir.name
-    clone_git = root / "_pool" / workspace_name.rsplit("__", 1)[0] / ".git"
+    checkout = root / repo_dir.parent.name / repo_dir.name
+    clone_git = pool_clone(root, repo) / ".git"
     try:
-        with _directory(checkout, root=root) as checkout_fd:
+        with pinned_directory(checkout, root=root) as checkout_fd:
             pointer = _read_git_pointer(".git", dir_fd=checkout_fd)
         if pointer is None or not pointer.startswith("gitdir:"):
             log.warning("not sharing git metadata: %s/.git is not a worktree's gitdir file", checkout)
@@ -773,7 +778,7 @@ def _pool_common_dir(repo_dir: Path) -> tuple[Path, Path] | None:
                 "not sharing git metadata: %s/.git names %s, not a worktree of %s", checkout, git_dir, clone_git
             )
             return None
-        with _directory(git_dir, root=root) as git_fd:
+        with pinned_directory(git_dir, root=root) as git_fd:
             raw_common_dir = _read_git_pointer("commondir", dir_fd=git_fd)
             raw_gitdir = _read_git_pointer("gitdir", dir_fd=git_fd)
     except (OSError, ValueError) as exc:
@@ -788,7 +793,7 @@ def _pool_common_dir(repo_dir: Path) -> tuple[Path, Path] | None:
     return root, clone_git
 
 
-def _share_git_metadata_with_slots(repo_dir: Path, slot_uid: int | None) -> None:
+def _share_git_metadata_with_slots(repo_dir: Path, slot_uid: int | None, *, repo: str) -> None:
     """Keep shared Git metadata writable by whichever slot gets the retry.
 
     The worktree checkout itself is slot-private, but `.git` in a Git worktree
@@ -797,19 +802,20 @@ def _share_git_metadata_with_slots(repo_dir: Path, slot_uid: int | None) -> None
     directories must stay writable through the shared `omp` group.
 
     This runs as root on paths that slots can write. `_pool_common_dir`
-    grants only this workspace's own pool clone, and only when the checkout
-    is registered there; each change goes through a descriptor for a
-    directory or file reached without following a link.
+    grants only the pool clone of ``repo``, the repository the caller checked
+    out at ``repo_dir``, and only when the checkout is registered there; each
+    change goes through a descriptor for a directory or file reached without
+    following a link.
     """
     if not _slot_permissions_active(slot_uid):
         return
-    found = _pool_common_dir(repo_dir)
+    found = _pool_common_dir(repo_dir, repo)
     if found is None:
         return
     root, common_dir = found
     gid = _SHARED_OMP_GID
     dir_mode = _add_mode_bits(stat.S_IRWXG | stat.S_ISGID)
-    with _directory(common_dir, root=root) as common_fd:
+    with pinned_directory(common_dir, root=root) as common_fd:
         _set_group_and_mode(common_fd, gid=gid, mode=dir_mode)
         # `worktrees` holds the checkout's own gitdir.
         for rel, files_group_writable in (
@@ -958,7 +964,7 @@ class SandboxManager:
         root.mkdir(parents=True, exist_ok=True)
         # Operator-configured, so resolved once: workspace and pool paths are
         # then the real paths git writes into a worktree's `.git` file and
-        # registration, and `_directory` pins from this root.
+        # registration, and `pinned_directory` pins from this root.
         self.root = Path(os.path.realpath(root))
         self.pool = self.root / "_pool"
         self.transport: GitTransport = transport or LocalGitTransport(token=None)
@@ -977,7 +983,7 @@ class SandboxManager:
 
     # ---- pool ----
     def pool_path(self, repo: str) -> Path:
-        return self.pool / repo.replace("/", "__")
+        return pool_clone(self.root, repo)
 
     def ensure_clone(
         self,
@@ -1081,7 +1087,7 @@ class SandboxManager:
                 # Refresh pool-side group bits, then hand the tree to the current
                 # slot before running any git command inside the worktree; root's
                 # uid-0 bypass does not bypass git's safe.directory ownership check.
-                _share_git_metadata_with_slots(repo_dir, slot_uid)
+                _share_git_metadata_with_slots(repo_dir, slot_uid, repo=repo)
                 _provision_runtime_dirs(ws_root)
                 _chown_workspace(ws_root, slot_uid)
                 workspace_prepared = True
@@ -1158,7 +1164,7 @@ class SandboxManager:
                             branch,
                         )
             if not workspace_prepared:
-                _share_git_metadata_with_slots(repo_dir, slot_uid)
+                _share_git_metadata_with_slots(repo_dir, slot_uid, repo=repo)
                 _provision_runtime_dirs(ws_root)
                 _chown_workspace(ws_root, slot_uid)
             if slot_git_env is None:
@@ -1169,7 +1175,7 @@ class SandboxManager:
                 proc = _safe_run(command, cwd=repo_dir, env=slot_git_env, **slot_git_kwargs)
                 if proc.returncode != 0:
                     raise GitCommandError(command, proc.returncode, proc.stdout, proc.stderr)
-            _share_git_metadata_with_slots(repo_dir, slot_uid)
+            _share_git_metadata_with_slots(repo_dir, slot_uid, repo=repo)
             workspace = Workspace(
                 root=ws_root,
                 repo_dir=repo_dir,
@@ -1231,7 +1237,7 @@ class SandboxManager:
                     repo_dir=repo_dir,
                 )
 
-            _share_git_metadata_with_slots(repo_dir, slot_uid)
+            _share_git_metadata_with_slots(repo_dir, slot_uid, repo=repo)
             _provision_runtime_dirs(ws_root)
             _chown_workspace(ws_root, slot_uid)
             slot_git_kwargs = _slot_subprocess_kwargs(slot_uid)
@@ -1247,7 +1253,7 @@ class SandboxManager:
                 proc = _safe_run(command, cwd=repo_dir, env=slot_git_env, **slot_git_kwargs)
                 if proc.returncode != 0:
                     raise GitCommandError(command, proc.returncode, proc.stdout, proc.stderr)
-            _share_git_metadata_with_slots(repo_dir, slot_uid)
+            _share_git_metadata_with_slots(repo_dir, slot_uid, repo=repo)
             workspace = Workspace(
                 root=ws_root,
                 repo_dir=repo_dir,

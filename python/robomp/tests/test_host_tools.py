@@ -341,7 +341,7 @@ def test_guarded_push_branch_rev_parse_runs_via_repo_command_and_passes_slot_uid
         return subprocess.CompletedProcess(command, 0, "", "")
 
     monkeypatch.setattr(host_tools, "_run_repo_command", fake_run_repo_command)
-    monkeypatch.setattr(host_tools, "_share_git_metadata_with_slots", lambda _repo_dir, _slot_uid: None)
+    monkeypatch.setattr(host_tools, "_share_git_metadata_with_slots", lambda _repo_dir, _slot_uid, *, repo: None)
     try:
         head = host_tools._guarded_push_branch(bindings, {}, "gh_push_branch", bindings.workspace.branch)
     finally:
@@ -740,6 +740,30 @@ def test_gh_open_pr_replaces_a_planted_pr_record_link(
     assert "opened #7" in result
     assert not planted.is_symlink()
     assert json.loads(planted.read_text(encoding="utf-8"))["number"] == 7
+
+
+def test_gh_open_pr_reports_the_pr_it_opened_when_a_slot_links_artifacts(
+    db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The PR exists once GitHub opens it; `artifacts/pr.json` is only a local
+    # record. A slot's link at `artifacts` makes that write refuse, and the
+    # tool still reports the PR and writes its audit row.
+    _skip_open_pr_gates(monkeypatch)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    bindings, loop, t = _bindings(db, tmp_path, httpx.MockTransport(_opened_pr))
+    artifacts = bindings.workspace.artifacts_dir
+    shutil.rmtree(artifacts)
+    artifacts.symlink_to(outside, target_is_directory=True)
+    try:
+        tool = next(x for x in build(bindings) if x.name == "gh_open_pr")
+        result = tool.execute(dict(_OPEN_PR_ARGS), _ctx())
+    finally:
+        _stop_loop(loop, t)
+
+    assert "opened #7" in result
+    assert db.has_successful_tool_call(bindings.issue_key, "gh_open_pr")
+    assert list(outside.iterdir()) == []
 
 
 def test_workspace_writes_work_under_a_symlinked_root_and_refuse_links_below(

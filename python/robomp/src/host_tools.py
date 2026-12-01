@@ -25,11 +25,11 @@ from omp_rpc import HostTool, HostToolContext, RpcCommandError, host_tool
 from robomp import persona
 from robomp.config import Settings
 from robomp.db import Database, IssueState, issue_key
+from robomp.fs_safety import pinned_directory
 from robomp.git_ops import GitCommandError, HeadDriftError
 from robomp.github_backend import GitHubBackend
 from robomp.github_client import GitHubError, IssueInfo, PullRequestFileInfo, RepoInfo
 from robomp.issue_index import entry_state, parse_search_query
-from robomp.natives_cache import _directory
 from robomp.sandbox import (
     GitTransport,
     Workspace,
@@ -963,7 +963,7 @@ def _guarded_push_branch(bindings: ToolBindings, args: Mapping[str, Any], tool_n
         msg = f"gh-proxy rejected push: {exc.status} {exc.message}"
         _audit(bindings, tool_name, args, error=msg)
         _raise_command(msg)
-    _share_git_metadata_with_slots(repo_dir_path, bindings.slot_uid)
+    _share_git_metadata_with_slots(repo_dir_path, bindings.slot_uid, repo=bindings.workspace.repo_full_name)
     _audit(bindings, tool_name, args, result={"head": result.head, "branch": result.branch})
     return result.head
 
@@ -1203,7 +1203,9 @@ def _build_release_retag(bindings: ToolBindings) -> HostTool[Any, Any]:
         except GitHubError as exc:
             refuse(args, f"gh-proxy rejected push: {exc.status} {exc.message}")
 
-        _share_git_metadata_with_slots(bindings.workspace.repo_dir, bindings.slot_uid)
+        _share_git_metadata_with_slots(
+            bindings.workspace.repo_dir, bindings.slot_uid, repo=bindings.workspace.repo_full_name
+        )
         row = bindings.db.get_release(release.key)
         if row is None:
             refuse(args, f"release state missing for {release.key}")
@@ -1300,7 +1302,7 @@ def _write_workspace_file(
     that then replaces ``name``: a symlink or hard link the slot left at
     ``name`` is replaced, never written through or handed over.
     """
-    with _directory(directory, root=workspace.root.parent, create=True, owner=owner) as dir_fd:
+    with pinned_directory(directory, root=workspace.root.parent, create=True, owner=owner) as dir_fd:
         tmp = f".{name}.{secrets.token_hex(12)}.tmp"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o666, dir_fd=dir_fd)
         try:
@@ -1381,13 +1383,19 @@ def _build_open_pr(bindings: ToolBindings) -> HostTool[Any, Any]:
             "head": pr.head_ref,
             "base": pr.base_ref,
         }
-        _write_workspace_file(
-            bindings.workspace,
-            bindings.workspace.artifacts_dir,
-            "pr.json",
-            json.dumps(pr_record, indent=2),
-            owner=None,
-        )
+        # The PR exists now; `artifacts/pr.json` is only a local record of it.
+        # A slot's link at `artifacts` makes the write refuse (`OSError`), and
+        # that must not hide the PR from the agent or from the audit row.
+        try:
+            _write_workspace_file(
+                bindings.workspace,
+                bindings.workspace.artifacts_dir,
+                "pr.json",
+                json.dumps(pr_record, indent=2),
+                owner=None,
+            )
+        except OSError as exc:
+            log.warning("gh_open_pr opened #%d but could not write artifacts/pr.json: %s", pr.number, exc)
         result: dict[str, Any] = {"pr_number": pr.number, "url": pr.html_url}
         if needs_info_label_cleared:
             result["cleared_needs_info"] = True

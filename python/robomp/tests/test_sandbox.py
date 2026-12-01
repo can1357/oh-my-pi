@@ -182,12 +182,12 @@ def test_rename_workspace_branch_refreshes_shared_metadata(tmp_path: Path, monke
     calls: list[tuple[Path, int | None]] = []
     monkeypatch.setattr(
         "robomp.sandbox._share_git_metadata_with_slots",
-        lambda repo_dir, slot_uid: calls.append((repo_dir, slot_uid)),
+        lambda repo_dir, slot_uid, *, repo: calls.append((repo_dir, slot_uid, repo)),
     )
 
     rename_workspace_branch(ws, "fix-json-bom", slot_uid=2004)
 
-    assert calls == [(repo_dir, 2004)]
+    assert calls == [(repo_dir, 2004, "octo/widget")]
 
 
 def test_rename_workspace_branch_runs_git_as_slot_when_permissions_active(
@@ -217,7 +217,7 @@ def test_rename_workspace_branch_runs_git_as_slot_when_permissions_active(
     monkeypatch.setattr("robomp.sandbox.platform.system", lambda: "Linux")
     monkeypatch.setattr("robomp.sandbox.os.geteuid", lambda: 0)
     monkeypatch.setattr("robomp.sandbox.subprocess.run", fake_run)
-    monkeypatch.setattr("robomp.sandbox._share_git_metadata_with_slots", lambda _repo_dir, _slot_uid: None)
+    monkeypatch.setattr("robomp.sandbox._share_git_metadata_with_slots", lambda _repo_dir, _slot_uid, *, repo: None)
 
     new_branch = rename_workspace_branch(ws, "fix-json-bom", slot_uid=2004)
 
@@ -929,7 +929,7 @@ def test_share_git_metadata_keeps_pool_writable_for_retry_slot(tmp_path: Path, m
     )
     monkeypatch.setattr("robomp.sandbox.os.fchown", lambda fd, uid, gid: chowns.append((os.fstat(fd).st_ino, uid, gid)))
 
-    _share_git_metadata_with_slots(repo_dir, 2002)
+    _share_git_metadata_with_slots(repo_dir, 2002, repo="octo/widget")
 
     assert object_dir.stat().st_mode & stat.S_IWGRP
     assert object_dir.stat().st_mode & stat.S_ISGID
@@ -1082,7 +1082,7 @@ def test_share_git_metadata_grants_nothing_outside_the_pool(
     monkeypatch.setattr("robomp.sandbox.os.geteuid", lambda: 0)
     monkeypatch.setattr("robomp.sandbox._SHARED_OMP_GID", os.getgid())
 
-    _share_git_metadata_with_slots(ws.repo_dir, 2002)
+    _share_git_metadata_with_slots(ws.repo_dir, 2002, repo="octo/widget")
 
     if fired is not None:
         assert fired, "the planted race never ran"
@@ -1130,9 +1130,49 @@ def test_share_git_metadata_refuses_a_registration_that_is_not_this_checkouts(
     monkeypatch.setattr("robomp.sandbox.os.geteuid", lambda: 0)
     monkeypatch.setattr("robomp.sandbox._SHARED_OMP_GID", os.getgid())
 
-    _share_git_metadata_with_slots(ws.repo_dir, 2002)
+    _share_git_metadata_with_slots(ws.repo_dir, 2002, repo="octo/widget")
 
     assert {str(path.relative_to(pool)): oct(path.stat().st_mode) for path in pool.rglob("*")} == before
+
+
+def test_share_git_metadata_grants_nothing_in_the_clone_of_another_repo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The caller names the repository it checked out: `octo__widget__43`'s
+    # registration in `_pool/octo__widget` is not one of `octo/other`'s.
+    ws = _pool_checkout(tmp_path)
+    pool = tmp_path / "workspaces" / "_pool"
+    for path in pool.rglob("*"):
+        path.chmod(0o700 if path.is_dir() else 0o600)
+    before = {str(path.relative_to(pool)): oct(path.stat().st_mode) for path in pool.rglob("*")}
+    monkeypatch.setattr("robomp.sandbox.platform.system", lambda: "Linux")
+    monkeypatch.setattr("robomp.sandbox.os.geteuid", lambda: 0)
+    monkeypatch.setattr("robomp.sandbox._SHARED_OMP_GID", os.getgid())
+
+    _share_git_metadata_with_slots(ws.repo_dir, 2002, repo="octo/other")
+
+    assert {str(path.relative_to(pool)): oct(path.stat().st_mode) for path in pool.rglob("*")} == before
+
+
+def test_share_git_metadata_finds_the_clone_by_the_callers_repo_not_the_workspace_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Nothing is read back from the workspace directory's name: a checkout of
+    # `octo/widget` at `issue-43/repo`, registered in its clone, is shared.
+    ws = _pool_checkout(tmp_path)
+    checkout = tmp_path / "workspaces" / "issue-43" / "repo"
+    checkout.parent.mkdir()
+    ws.repo_dir.rename(checkout)
+    (ws.git_dir / "gitdir").write_text(f"{checkout / '.git'}\n", encoding="utf-8")
+    ref = ws.common_dir / "refs" / "heads" / "a" / "ref"
+    ref.chmod(0o600)
+    monkeypatch.setattr("robomp.sandbox.platform.system", lambda: "Linux")
+    monkeypatch.setattr("robomp.sandbox.os.geteuid", lambda: 0)
+    monkeypatch.setattr("robomp.sandbox._SHARED_OMP_GID", os.getgid())
+
+    _share_git_metadata_with_slots(checkout, 2002, repo="octo/widget")
+
+    assert oct(stat.S_IMODE(ref.stat().st_mode)) == "0o660"
 
 
 def test_workspace_under_a_symlinked_root_is_shared_and_refuses_links_below(
@@ -1163,7 +1203,7 @@ def test_workspace_under_a_symlinked_root_is_shared_and_refuses_links_below(
         mp.setattr("robomp.sandbox._SHARED_OMP_GID", os.getgid())
 
         # Reached through the link, as a caller holding the configured path would.
-        _share_git_metadata_with_slots(workspaces / ws.root.name / "repo", 2002)
+        _share_git_metadata_with_slots(workspaces / ws.root.name / "repo", 2002, repo="octo/widget")
 
     assert oct(stat.S_IMODE(head.stat().st_mode)) == "0o660"
     outside = tmp_path / "outside"
@@ -1220,9 +1260,9 @@ def test_ensure_workspace_refreshes_permissions_for_retry_slot_and_session(
         # Delegate so subsequent slot-identity git ops can stat the tree.
         real_chown(root, slot_uid)
 
-    def record_share(repo_dir: Path, slot_uid: int | None) -> None:
+    def record_share(repo_dir: Path, slot_uid: int | None, *, repo: str) -> None:
         shared.append((repo_dir, slot_uid))
-        real_share(repo_dir, slot_uid)
+        real_share(repo_dir, slot_uid, repo=repo)
 
     monkeypatch.setattr("robomp.sandbox._chown_workspace", record_chown)
     monkeypatch.setattr("robomp.sandbox._share_git_metadata_with_slots", record_share)
@@ -1331,7 +1371,7 @@ def test_ensure_workspace_runs_existing_worktree_git_as_slot_after_chown(
     monkeypatch.setattr("robomp.sandbox.os.geteuid", lambda: 0)
     monkeypatch.setattr("robomp.sandbox.subprocess.run", fake_run)
     monkeypatch.setattr("robomp.sandbox._chown_workspace", record_chown)
-    monkeypatch.setattr("robomp.sandbox._share_git_metadata_with_slots", lambda _repo_dir, _slot_uid: None)
+    monkeypatch.setattr("robomp.sandbox._share_git_metadata_with_slots", lambda _repo_dir, _slot_uid, *, repo: None)
 
     ws2 = mgr.ensure_workspace(
         repo="octo/widget",
