@@ -4,10 +4,10 @@ import { markHandled } from "../run-scope";
 import { ToolError, throwIfAborted } from "../tool-errors";
 import {
 	type AriaSnapshotOptions,
-	assertSelectorString,
 	captureAriaSnapshot,
 	parseAriaRefSelector,
 	resolveAriaRefHandle,
+	rethrowSelectorWaitError,
 } from "./aria/aria-snapshot";
 import {
 	clickElement,
@@ -235,7 +235,6 @@ export function createFrameApi(frame: Frame, hooks: FrameApiHooks): BrowserFrame
 	};
 	const waitForSelector = (selector: string, options?: SelectorWaitOptions): Promise<boolean> => {
 		try {
-			assertSelectorString(selector);
 			options = selectorWaitOptions(options);
 		} catch (error) {
 			return markHandled(Promise.reject(error));

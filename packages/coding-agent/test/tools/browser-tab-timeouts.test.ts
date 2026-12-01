@@ -10,7 +10,6 @@ import { dispatchScroll, normalizeSelector } from "@oh-my-pi/pi-coding-agent/too
 import { resolvePredicateTimeout } from "@oh-my-pi/pi-coding-agent/tools/run-scope";
 import type { ConnectionTransport, Logger } from "puppeteer-core";
 import { Connection } from "puppeteer-core/lib/puppeteer/cdp/Connection.js";
-import { rejectionOf } from "../helpers/rejection";
 
 const silentLogger: Logger = () => undefined;
 

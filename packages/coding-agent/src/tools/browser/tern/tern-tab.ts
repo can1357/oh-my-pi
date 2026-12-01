@@ -31,7 +31,7 @@ import {
 	formatA11ySummary,
 	normalizeA11yResult,
 } from "../a11y/audit";
-import { type AriaSnapshotOptions, assertSelectorString, parseAriaRefSelector } from "../aria/aria-snapshot";
+import { type AriaSnapshotOptions, parseAriaRefSelector, rethrowSelectorWaitError } from "../aria/aria-snapshot";
 import {
 	type BrowserCaptureResult,
 	type BrowserConsoleEntry,
@@ -2790,8 +2790,7 @@ export class TernTab implements InProcessRunTab {
 
 	/** Wait for a visible matching element and return its handle. */
 	async waitFor(selector: string, opts?: { timeout?: number }): Promise<TernElementHandle> {
-		assertSelectorString(selector);
-		return await this.waitForIn(selector, opts, null);
+		return await this.waitForIn(selector, opts, null).catch(rethrowSelectorWaitError);
 	}
 
 	/** {@link waitFor} inside `frame`. */
@@ -2818,8 +2817,7 @@ export class TernTab implements InProcessRunTab {
 		selector: string,
 		opts?: { timeout?: number; visible?: boolean; hidden?: boolean },
 	): Promise<TernElementHandle | null> {
-		assertSelectorString(selector);
-		return await this.waitForSelectorIn(selector, opts, null);
+		return await this.waitForSelectorIn(selector, opts, null).catch(rethrowSelectorWaitError);
 	}
 
 	/** {@link waitForSelector} inside `frame`. */
@@ -4363,8 +4361,7 @@ export class TernFrame {
 
 	/** Wait for a visible element; reports whether it appeared. */
 	async waitFor(selector: string, options?: { timeout?: number }): Promise<boolean> {
-		assertSelectorString(selector);
-		await this.#tab.waitForIn(selector, options, this.#path);
+		await this.#tab.waitForIn(selector, options, this.#path).catch(rethrowSelectorWaitError);
 		return true;
 	}
 

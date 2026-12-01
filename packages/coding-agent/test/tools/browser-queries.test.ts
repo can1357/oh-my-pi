@@ -304,6 +304,39 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser semantic selectors and queries", (
 		});
 	});
 
+	it.each([
+		{
+			name: "wait validation order and asynchronous rejection",
+			script: `const option = await tab.waitForSelector(123, { typo: true }).catch(error => error.message);
+				const rejected = await tab.waitFor(123).catch(error => error.message.includes("got a number"));
+				return [option.startsWith("waitForSelector(): unknown option(s): typo"), rejected];`,
+			expected: [true, true],
+		},
+		{
+			name: "text comparison errors and lazy timeout serialization",
+			script: `const message = await tab.waitForText({
+					toString() { throw new Error("Execution context was destroyed"); },
+					toJSON() { return "search"; }
+				}, { timeout: 200 }).catch(error => error.message);
+				let serializations = 0;
+				await tab.waitForText({
+					toString() { return "Hello world"; },
+					toJSON() { if (++serializations > 1) throw new Error("serialized twice"); return "search"; }
+				}, { timeout: 200 });
+				return [message, serializations];`,
+			expected: ["Execution context was destroyed", 1],
+		},
+		{
+			name: "selector guidance outside waits",
+			script: `const click = await tab.click(() => true).catch(error => error.message);
+				const wait = await tab.waitForSelector(() => true).catch(error => error.message);
+				return [click.includes("page.waitForFunction(fn) inside tab.run"), wait.includes("call tab.waitForFunction(fn)")];`,
+			expected: [true, true],
+		},
+	])("preserves main's $name", async ({ script, expected }) => {
+		expect(await run(script)).toEqual(expected);
+	});
+
 	it("waits for delayed body and scoped exact text and reports a named timeout", async () => {
 		// Chromium and the worker share the CI host with other test processes; allow for scheduling delays
 		// while still exercising the page's real timer and the text polling path.

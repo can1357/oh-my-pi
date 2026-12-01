@@ -582,6 +582,30 @@ describe("TernTab", () => {
 		expect(fake.requests.length).toBe(before);
 	});
 
+	it.each([{ engine: "css", query: "#ready" }] as const)(
+		"preserves main's parsed selector waits ($query)",
+		async selector => {
+			const reads: unknown[][] = [];
+			const fake = await startPage({
+				kit: {
+					read: args => {
+						reads.push(args);
+						return true;
+					},
+					count: args => {
+						reads.push(args);
+						return 1;
+					},
+				},
+			});
+			const tab = await openTab(fake);
+			await tab.waitFor(selector as never);
+			await tab.waitForSelector(selector as never);
+			await tab.page.waitForSelector(selector as never);
+			expect(reads.map(args => args[0])).toEqual([selector, selector, selector]);
+		},
+	);
+
 	it("says what replaces page.setExtraHTTPHeaders and accepts clearing them", async () => {
 		const tab = new TernTab({
 			client: new TernSocketClient({ socketPath: "/nonexistent" }),

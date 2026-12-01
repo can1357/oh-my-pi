@@ -181,23 +181,30 @@ export async function waitForPageText(
 	text: string,
 	opts: { timeout: number; selector?: string; exact?: boolean; signal: AbortSignal },
 ): Promise<void> {
+	const deadline = Date.now() + opts.timeout;
 	const readBody = () =>
 		page.evaluate(
 			() =>
 				(globalThis as unknown as { document: { body?: { innerText?: string } } }).document.body?.innerText ?? "",
 		);
-	await pollPage(
-		async () => {
-			const content = opts.selector
+	while (Date.now() <= deadline) {
+		let content: string | null;
+		try {
+			content = opts.selector
 				? await queryText(page, opts.selector, opts.signal)
 				: await untilAborted(opts.signal, readBody);
-			if (content === null) return undefined;
+		} catch (error) {
+			// The text may well be on the page a navigation is bringing in; read that one on the next poll.
+			if (opts.signal.aborted || !isNavigatedContextError(error)) throw error;
+			content = null;
+		}
+		if (content !== null) {
 			const candidate = content.trim();
-			return (opts.exact ? candidate === text : candidate.includes(text)) ? true : undefined;
-		},
-		{ timeout: opts.timeout, interval: 100, signal: opts.signal },
-		`tab.waitForText(${JSON.stringify(text)}) timed out after ${opts.timeout}ms`,
-	);
+			if (opts.exact ? candidate === text : candidate.includes(text)) return;
+		}
+		await untilAborted(opts.signal, () => Bun.sleep(Math.min(100, Math.max(1, deadline - Date.now()))));
+	}
+	throw new ToolError(`tab.waitForText(${JSON.stringify(text)}) timed out after ${opts.timeout}ms`);
 }
 
 /** Options for {@link waitForPagePredicate}. */

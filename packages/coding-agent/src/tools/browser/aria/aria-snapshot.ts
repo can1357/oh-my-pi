@@ -87,7 +87,7 @@ function describeNonString(selector: unknown): string {
 	if (typeof selector === "number")
 		return "a number (an observe() id goes through tab.id(n); to pause for milliseconds, sleep in the cell with await Bun.sleep(ms) or call wait(ms) inside tab.run)";
 	if (typeof selector === "function")
-		return "a function (to wait for a page condition, call tab.waitForFunction(fn), or use tab.waitForText/tab.waitForUrl)";
+		return "a function (to wait for a page condition, call page.waitForFunction(fn) inside tab.run, or use tab.waitForText/tab.waitForUrl)";
 	if (typeof selector !== "object") return `a ${typeof selector}`;
 	if ("then" in selector && typeof selector.then === "function") return "a Promise (missing await?)";
 	const proto = Object.getPrototypeOf(selector);
@@ -108,6 +108,14 @@ export function assertSelectorString(selector: unknown): asserts selector is str
 			"tab.click/type/fill/waitFor take string selectors only — " +
 			'call the element\'s own method instead (tab.id(n).click()) or pass a string like "aria-ref=eN".',
 	);
+}
+
+/** Give selector waits their predicate alternative without changing the shared selector diagnostics. */
+export function rethrowSelectorWaitError(error: unknown): never {
+	if (error instanceof Error && error.message.includes("Browser selector must be a string; got a function ")) {
+		error.message = error.message.replace("page.waitForFunction(fn) inside tab.run", "tab.waitForFunction(fn)");
+	}
+	throw error;
 }
 
 /** Query-handler and legacy prefixes whose selectors are never Playwright syntax. */

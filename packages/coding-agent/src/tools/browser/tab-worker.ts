@@ -47,6 +47,7 @@ import {
 	captureAriaSnapshot,
 	parseAriaRefSelector,
 	resolveAriaRefHandle,
+	rethrowSelectorWaitError,
 } from "./aria/aria-snapshot";
 import { resolveOpTimeouts, resolveWaitTimeout, ZERO_MATCH_FAIL_FAST_MS, ZERO_MATCH_POLL_MS } from "./op-timeouts";
 import { type BrowserA11yOptions, type BrowserA11yResult, formatA11ySummary, runA11yAudit } from "./a11y/audit";
@@ -3285,17 +3286,15 @@ export class WorkerCore {
 			},
 			drag: (from, to) => act("tab.drag()", actionOpMs, sig => this.#drag(from, to, sig)),
 			waitFor: (selector, opts) => {
-				assertSelectorString(selector);
 				const w = waitMs(opts?.timeout);
 				return documentOp(
 					`tab.waitFor(${JSON.stringify(selector)})`,
 					w,
 					async sig => enrich(await this.#resolveActionHandle(selector, w, sig)),
 					{ selector, zeroMatchAfterMs: opts?.timeout === undefined ? ZERO_MATCH_FAIL_FAST_MS : undefined },
-				);
+				).catch(rethrowSelectorWaitError);
 			},
 			waitForSelector: async (selector, opts) => {
-				assertSelectorString(selector);
 				opts = selectorWaitOptions(opts);
 				const w = waitMs(opts?.timeout);
 				return documentOp(
@@ -3329,7 +3328,7 @@ export class WorkerCore {
 								? ZERO_MATCH_FAIL_FAST_MS
 								: undefined,
 					},
-				);
+				).catch(rethrowSelectorWaitError);
 			},
 			waitForNavigation: opts => {
 				const w = waitMs(opts?.timeout);
