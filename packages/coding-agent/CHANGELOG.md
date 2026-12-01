@@ -70,6 +70,7 @@
 
 ### Fixed
 
+- In VS Code's integrated terminal, the terminal title no longer animates while omp works, so clicking another terminal's close button closes it on the first click ([#21270](https://github.com/can1357/oh-my-pi/pull/21270) by [@yusufgngor](https://github.com/yusufgngor))
 - Session search and `/resume`: title matches rank above prompt-history matches, and large histories open and filter faster
 - Prompts sent through ACP/RPC/SDK while the agent is busy on its own now queue instead of failing with "Agent is already processing"
 - The first frame of a new launch shows your configured default model and thinking level again
