@@ -1236,9 +1236,9 @@ export interface AnthropicMessagePayload {
  */
 export interface AnthropicRequestControls {
 	/**
-	 * `context.messages.length` of the request that produced this response, i.e. the
-	 * response's own index. A record found at another index belongs to a history that was
-	 * rewritten before it (compaction, dropped messages) and is not replayed as controls.
+	 * The response's index, counted over the request's messages other than empty
+	 * error turns. Replay treats a record at a different counted index as rewritten
+	 * history and does not replay its control changes.
 	 */
 	messageIndex: number;
 	/** Present when the request kept a stable tool declaration (`supportsMidConversationToolChanges`). Source tool names, not wire names. */

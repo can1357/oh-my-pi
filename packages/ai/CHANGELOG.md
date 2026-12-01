@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Anthropic warm resumes now keep effort and tool controls in place after empty error turns.
+
 ## [19.4.5] - 2026-12-05
 
 ### Added
