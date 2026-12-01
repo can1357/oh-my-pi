@@ -9,6 +9,7 @@
 ### Added
 
 - `promptCacheSessionHeader` and `sessionHeader` (KDL `prompt-cache-session-header` and `session-header`) now accept any header name.
+- Models carry `videoInput` and `agenticVideoInput` (KDL `video-input`, `agentic-video-input`), which mark Gemini models that accept video and the SKUs that take agentic video processing on the Interactions API.
 
 ### Changed
 
