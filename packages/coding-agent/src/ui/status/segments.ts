@@ -19,6 +19,7 @@ import type { StatusFacts } from "./facts";
 import {
 	billingSummary,
 	clampStart,
+	compactionMark,
 	contextColor,
 	contextLevel,
 	contextTone,
@@ -738,15 +739,17 @@ export function segmentView(
 			const window = facts.context.window;
 			if (!window) return null;
 			const text = formatNumber(window);
-			return view(
-				input,
-				[span(text, "statusLineContext")],
-				[
-					{ icon: "context", s: "statusLineContext" },
-					{ t: text, s: "statusLineContext" },
-				],
-				"context",
-			);
+			const spans = [span(text, "statusLineContext")];
+			const pieces: LookPiece[] = [
+				{ icon: "context", s: "statusLineContext" },
+				{ t: text, s: "statusLineContext" },
+			];
+			const mark = compactionMark(facts.context);
+			if (mark) {
+				spans.push(span(mark, "dim"));
+				pieces.push({ t: mark, s: "dim" });
+			}
+			return view(input, spans, pieces, "context");
 		}
 		case "time_spent": {
 			if (facts.activeMs < 1000) return null;
