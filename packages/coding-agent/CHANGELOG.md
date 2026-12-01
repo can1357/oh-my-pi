@@ -75,6 +75,7 @@
 
 - A repeated `vibe_wait` with no worker in flight now trips the tool-call loop guard instead of letting the model poll forever ([#19938](https://github.com/can1357/oh-my-pi/pull/19938) by [@JamieJ5926](https://github.com/JamieJ5926))
 - Extension and hook `tool_result` handlers that rewrite a result's content no longer clear its idle-poll flags, which had reset the tool-call loop guard ([#19938](https://github.com/can1357/oh-my-pi/pull/19938) by [@JamieJ5926](https://github.com/JamieJ5926))
+- MCP tool results that return resource links now give the model each link's MIME type, title and description, not only its URI ([#16561](https://github.com/can1357/oh-my-pi/pull/16561) by [@mottopanikeiku](https://github.com/mottopanikeiku))
 - Session search and `/resume`: title matches rank above prompt-history matches, and large histories open and filter faster
 - Prompts sent through ACP/RPC/SDK while the agent is busy on its own now queue instead of failing with "Agent is already processing"
 - The first frame of a new launch shows your configured default model and thinking level again
