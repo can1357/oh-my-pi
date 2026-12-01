@@ -12,20 +12,24 @@ import {
 	GOOGLE_THINKING_BUDGETS,
 	mapEffortToAnthropicAdaptiveEffort,
 	mapEffortToGoogleThinkingLevel,
+	minimumSupportedEffort,
 	requireSupportedEffort,
 	resolveWireModelId,
 	withoutUnverifiedThinking,
 } from "@oh-my-pi/pi-catalog/model-thinking";
+import { isKimiCodeEndpoint } from "@oh-my-pi/pi-catalog/compat/kimi-code";
 import { $env, logger } from "@oh-my-pi/pi-utils";
 import { getCustomApi } from "./api-registry";
 import {
+	type ApiKeyResolution,
 	createAuthRetryKeyState,
 	isApiKeyResolver,
 	preferAuthRetryError,
 	resolvedApiKeyBearer,
 	resolveNextAuthRetryKey,
+	SERVICE_TIER_UNAVAILABLE_FEATURE,
+	withRequestServiceTier,
 } from "./auth-retry";
-import type { OAuthRequestIdentity } from "./auth/types";
 import { withProbedThinking } from "./thinking-probe";
 import { getEnvApiKey } from "./env-api-key";
 import * as AIError from "./error";
@@ -43,9 +47,8 @@ import { type FactoryDroidOptions, streamFactoryDroid } from "./providers/factor
 import { streamGitLabDuo } from "./providers/gitlab-duo";
 import { type GitLabDuoWorkflowOptions, streamGitLabDuoWorkflow } from "./providers/gitlab-duo-workflow";
 import type { GoogleOptions } from "./providers/google";
-import { perturbContext } from "./prompts/perturbation";
 import { getVertexAccessToken } from "./providers/google-auth";
-import type { GoogleGeminiCliOptions } from "./providers/google-gemini-cli";
+import type { GoogleInteractionsOptions } from "./providers/google-interactions";
 import type { GoogleVertexOptions } from "./providers/google-vertex";
 import { streamKimi } from "./providers/kimi";
 import type { KiroOptions } from "./providers/kiro/stream";
@@ -62,7 +65,7 @@ import {
 	streamCursor,
 	streamDevin,
 	streamGoogle,
-	streamGoogleGeminiCli,
+	streamGoogleInteractions,
 	streamGoogleVertex,
 	streamKiro,
 	streamOllama,
@@ -449,7 +452,6 @@ function streamDispatch<TApi extends Api>(
 	limited: boolean,
 ): AssistantMessageEventStream {
 	// A provider turned off in its auth rules is never called, even with a key passed in directly.
-	context = perturbContext(model, context);
 	assertProviderEnabled(model.provider);
 	const requestOptions = withSupportedSamplingParams(
 		model,
@@ -576,11 +578,11 @@ function streamDispatch<TApi extends Api>(
 		case "google-generative-ai":
 			return streamGoogle(providerModel as Model<"google-generative-ai">, context, providerOptions);
 
-		case "google-gemini-cli":
-			return streamGoogleGeminiCli(
-				providerModel as Model<"google-gemini-cli">,
+		case "google-interactions":
+			return streamGoogleInteractions(
+				providerModel as Model<"google-interactions">,
 				context,
-				providerOptions as GoogleGeminiCliOptions,
+				providerOptions as GoogleInteractionsOptions,
 			);
 
 		case "ollama-chat":
@@ -693,14 +695,19 @@ function isRetryableUpstreamError(
 	status: number | undefined,
 	message: string | undefined,
 ): boolean {
+	// A signed-content rejection replays identically on any credential, whatever quota wording rides along.
+	if (AIError.isSignedContentRejection(model.api, { errorStatus: status, errorMessage: message })) return false;
 	if (AIError.isAuthRetryableError(error)) return true;
+	// Zen's free tier serves only the OpenCode app: every key 403s identically (#12306).
+	if (AIError.isOpenCodeFreeTierGateMessage(message)) return false;
+	if (AIError.isClientAccessDisabledMessage(message)) return false;
 	// 401 means the credential is bad; 403 is its valid-token twin (access
 	// denied by plan, model policy, or org restriction — a sibling account may
 	// not share it). Explicit account-scoped policy errors such as Codex
 	// `cyber_policy` are likewise rotatable. A denial of only the requested
 	// model (Codex ChatGPT account, Cursor plan, Anthropic model-not-found 404,
-	// agy `Unknown model ID`) is rotatable when its provider and requested model
-	// match.
+	// agy `Unknown model ID`, Gemini per-user quota model refusal) is rotatable
+	// when its provider and requested model match.
 	// Usage-limit phrasing (Codex's
 	// "You have hit your ChatGPT usage limit", Anthropic's "usage_limit_reached",
 	// Google's "resource_exhausted", OpenAI's "insufficient_quota") and 429s
@@ -836,27 +843,41 @@ function streamSimpleRequest<TApi extends Api>(
 		withTransportFetch(model, (options || {}) as SimpleStreamOptions),
 	);
 
-	const apiKeyResolver = isApiKeyResolver(requestOptions?.apiKey) ? requestOptions.apiKey : undefined;
+	// Every resolve carries the tier the request will ask for, so the credential is chosen for it.
+	const apiKeyResolver = isApiKeyResolver(requestOptions?.apiKey)
+		? withRequestServiceTier(requestOptions.apiKey, requestOptions.serviceTier)
+		: undefined;
 	if (apiKeyResolver) {
 		const outer = new AssistantMessageEventStream();
 		const signal = requestOptions?.signal;
 		// One inner attempt against a resolved key, or against the Bedrock AWS
 		// credential chain when its optional resolver has no stored bearer key.
 		// Retryable auth failures are buffered until replay is safe.
-		const runAttempt = async (
-			apiKey?: string,
-			credentialId?: number,
-			oauthIdentity?: OAuthRequestIdentity,
-		): Promise<AuthRetryFailure | undefined> => {
+		const runAttempt = async (resolved?: ApiKeyResolution): Promise<AuthRetryFailure | undefined> => {
 			const bufferedEvents: AssistantMessageEvent[] = [];
 			let emittedReplayUnsafeEvent = false;
 			const flushBuffered = (): void => {
 				emitBufferedEvents(outer, bufferedEvents);
 				bufferedEvents.length = 0;
 			};
+			const credential = typeof resolved === "object" ? resolved : undefined;
+			const credentialId = credential?.credentialId;
+			// A credential known not to offer the requested tier serves at standard
+			// speed; sending the tier anyway would only buy a rejected round trip.
+			const withheldTier = credential?.serviceTierUnavailable === true && requestOptions.serviceTier !== undefined;
+			const tagWithheldTier = (message: AssistantMessage): void => {
+				if (!withheldTier || message.disabledFeatures?.includes(SERVICE_TIER_UNAVAILABLE_FEATURE)) return;
+				message.disabledFeatures = [...(message.disabledFeatures ?? []), SERVICE_TIER_UNAVAILABLE_FEATURE];
+			};
 
 			try {
-				const attemptOptions = { ...requestOptions, apiKey, credentialId, oauthIdentity };
+				const attemptOptions = {
+					...requestOptions,
+					apiKey: resolvedApiKeyBearer(resolved),
+					credentialId,
+					oauthIdentity: credential?.oauthIdentity,
+					...(withheldTier ? { serviceTier: undefined } : {}),
+				};
 				const inner = streamSimpleRequest(model, context, attemptOptions);
 				for await (const event of inner) {
 					if (credentialId !== undefined) {
@@ -864,6 +885,7 @@ function streamSimpleRequest<TApi extends Api>(
 						else if (event.type === "done") event.message.credentialId = credentialId;
 						else event.error.credentialId = credentialId;
 					}
+					if (event.type === "done") tagWithheldTier(event.message);
 					if (!emittedReplayUnsafeEvent && event.type === "start") {
 						bufferedEvents.push(event);
 						continue;
@@ -893,6 +915,7 @@ function streamSimpleRequest<TApi extends Api>(
 				if (!outer.done) {
 					const result = await inner.result();
 					if (credentialId !== undefined) result.credentialId = credentialId;
+					tagWithheldTier(result);
 					outer.end(result);
 				}
 			} catch (error) {
@@ -923,13 +946,10 @@ function streamSimpleRequest<TApi extends Api>(
 
 		void (async () => {
 			let lastKey: string | undefined;
-			let credentialId: number | undefined;
-			let oauthIdentity: OAuthRequestIdentity | undefined;
+			let initial: ApiKeyResolution;
 			try {
-				const resolved = await apiKeyResolver({ lastChance: false, error: undefined, signal });
-				lastKey = resolvedApiKeyBearer(resolved);
-				credentialId = typeof resolved === "string" ? undefined : resolved?.credentialId;
-				oauthIdentity = typeof resolved === "string" ? undefined : resolved?.oauthIdentity;
+				initial = await apiKeyResolver({ lastChance: false, error: undefined, signal });
+				lastKey = resolvedApiKeyBearer(initial);
 			} catch (error) {
 				// A thrown resolver is a broker/OAuth/network failure, not a missing
 				// key — surface the cause instead of masking it as "No API key".
@@ -951,27 +971,25 @@ function streamSimpleRequest<TApi extends Api>(
 				return;
 			}
 			const retryState = createAuthRetryKeyState(lastKey);
-			let failure = await runAttempt(lastKey, credentialId, oauthIdentity);
+			let failure = await runAttempt(initial);
 			if (!failure) return;
 			let reportedFailure = failure;
 			while (true) {
 				// Caller aborted between attempts: don't mint a fresh token or fire
 				// another doomed request — emit the captured failure instead.
 				if (signal?.aborted) break;
-				let nextCredentialId: number | undefined;
-				let nextOAuthIdentity: OAuthRequestIdentity | undefined;
+				let nextResolved: ApiKeyResolution;
 				const nextKey = await resolveNextAuthRetryKey(
 					retryState,
 					apiKeyResolver,
 					failure.error,
 					signal,
 					resolved => {
-						nextCredentialId = typeof resolved === "string" ? undefined : resolved?.credentialId;
-						nextOAuthIdentity = typeof resolved === "string" ? undefined : resolved?.oauthIdentity;
+						nextResolved = resolved;
 					},
 				);
 				if (nextKey === undefined) break;
-				const next = await runAttempt(nextKey, nextCredentialId, nextOAuthIdentity);
+				const next = await runAttempt(nextResolved);
 				if (!next) return;
 				reportedFailure =
 					preferAuthRetryError(reportedFailure.error, next.error) === reportedFailure.error
@@ -1101,8 +1119,9 @@ function streamSimpleDispatch<TApi extends Api>(
 		});
 	}
 
-	// Kimi Code - route to dedicated handler that wraps OpenAI or Anthropic API
-	if (model.provider === "kimi-code") {
+	// Kimi Code managed endpoint (`kimi-code-endpoint` axis) - route to the
+	// dedicated handler that wraps OpenAI or Anthropic API.
+	if (isKimiCodeEndpoint(model)) {
 		// streamKimi handles openai/anthropic format mapping internally, but the
 		// mandatory-reasoning clamp is a request-shaping concern owned here: K3's
 		// `supports_thinking_type: "only"` endpoint rejects disabled/omitted
@@ -1246,7 +1265,7 @@ export function mapAnthropicToolChoice(choice?: ToolChoice): AnthropicOptions["t
 
 export function mapGoogleToolChoice(
 	choice?: ToolChoice,
-): GoogleOptions["toolChoice"] | GoogleGeminiCliOptions["toolChoice"] | GoogleVertexOptions["toolChoice"] {
+): GoogleOptions["toolChoice"] | GoogleVertexOptions["toolChoice"] {
 	if (!choice) return undefined;
 	if (typeof choice === "string") {
 		if (choice === "required") return "any";
@@ -1451,6 +1470,7 @@ function mapOptionsForApi<TApi extends Api>(
 		fetch: options?.fetch,
 		fallbacks: options?.fallbacks,
 		acceptEmptyResponse: options?.acceptEmptyResponse,
+		onDiscardedAttempt: options?.onDiscardedAttempt,
 		anthropicPrefixMismatchBehavior: options?.anthropicPrefixMismatchBehavior,
 		omitDemotedReasoning: options?.omitDemotedReasoning,
 		anthropicCompaction: options?.anthropicCompaction,
@@ -1791,75 +1811,6 @@ function mapOptionsForApi<TApi extends Api>(
 			});
 		}
 
-		case "google-gemini-cli": {
-			const reasoning = options?.reasoning;
-			const toolChoice = mapGoogleToolChoice(options?.toolChoice);
-			if (reasoning && model.reasoning && !options?.disableReasoning && !options?.forceReasoningOff) {
-				const effort = requireSupportedEffort(model, reasoning);
-
-				// Gemini 3+ models use thinkingLevel instead of thinkingBudget
-				if (model.thinking?.mode === "google-level") {
-					return castApi<"google-gemini-cli">({
-						...base,
-						// Caller's maxTokens is desired output; Gemini counts thinking against the cap.
-						maxTokens: googleMaxOutputTokens(
-							base.maxTokens,
-							model,
-							googleThinkingHeadroom(model, effort, options.thinkingBudgets),
-						),
-						requestModelId: resolveWireModelId(model, effort),
-						thinking: {
-							enabled: true,
-							level: mapEffortToGoogleThinkingLevel(effort, model),
-						},
-						hideThinkingSummary: options?.hideThinkingSummary,
-						toolChoice,
-						antigravityEndpointMode: options?.antigravityEndpointMode,
-					});
-				}
-
-				let thinkingBudget =
-					options.thinkingBudgets?.[effort] ??
-					model.thinking?.effortBudgets?.[effort] ??
-					GOOGLE_THINKING_BUDGETS[effort];
-
-				// Caller's maxTokens is desired output, so add thinking budget on top. With no caller/model cap, use a finite total fallback.
-				const maxTokens = maxTokensWithThinkingBudget(base.maxTokens, model.maxTokens, thinkingBudget);
-
-				// If not enough room for thinking + output, reduce thinking budget
-				if (maxTokens <= thinkingBudget) {
-					thinkingBudget = Math.max(0, maxTokens - MIN_OUTPUT_TOKENS);
-				}
-
-				if (thinkingBudget > 0) {
-					return castApi<"google-gemini-cli">({
-						...base,
-						maxTokens,
-						requestModelId: resolveWireModelId(model, effort),
-						thinking: { enabled: true, budgetTokens: thinkingBudget },
-						hideThinkingSummary: options?.hideThinkingSummary,
-						toolChoice,
-						antigravityEndpointMode: options?.antigravityEndpointMode,
-					});
-				}
-				// Budget clamped to zero — fall through to the thinking-off path.
-			}
-
-			const thinking: GoogleGeminiCliOptions["thinking"] = { enabled: false };
-			if (model.reasoning && model.thinking?.suppressWhenOff) {
-				// CCA re-applies the per-id baked server default when the config
-				// is omitted; suppression must be explicit on the wire.
-				thinking.suppress = model.thinking.mode === "google-level" ? { level: "MINIMAL" } : { budget: 0 };
-			}
-			return castApi<"google-gemini-cli">({
-				...base,
-				requestModelId: resolveWireModelId(model, undefined),
-				thinking,
-				toolChoice,
-				antigravityEndpointMode: options?.antigravityEndpointMode,
-			});
-		}
-
 		case "google-vertex": {
 			// Explicitly disable thinking when reasoning is absent, unsupported, or
 			// replaced by the caller's external scratchpad.
@@ -1923,6 +1874,25 @@ function mapOptionsForApi<TApi extends Api>(
 				hideThinkingSummary: options?.hideThinkingSummary,
 				toolChoice: mapGoogleToolChoice(options?.toolChoice),
 				cachedContent: options?.cachedContent,
+			});
+		}
+
+		case "google-interactions": {
+			// Gemini cannot turn thinking off; reasoning-off maps to the model's lowest
+			// level. `max_output_tokens` is sent only when the caller asked for a cap:
+			// the row's 65,536 default would only restate the server's own.
+			const thinkingOff = !options?.reasoning || options.disableReasoning || options.forceReasoningOff;
+			const thinkingLevel = !model.reasoning
+				? undefined
+				: thinkingOff || !options?.reasoning
+					? minimumSupportedEffort(model)
+					: requireSupportedEffort(model, options.reasoning);
+			return castApi<"google-interactions">({
+				...base,
+				maxTokens: rawOptions?.maxTokens,
+				thinkingLevel,
+				hideThinkingSummary: options?.hideThinkingSummary,
+				toolChoice: mapGoogleToolChoice(options?.toolChoice),
 			});
 		}
 
@@ -2001,6 +1971,7 @@ function mapOptionsForApi<TApi extends Api>(
 			return castApi<"devin-agent">({
 				...base,
 				chatModelUid: resolveWireModelId(devinModel, effort),
+				serviceTier: options?.serviceTier,
 			});
 		}
 		case "antigravity-acp": {

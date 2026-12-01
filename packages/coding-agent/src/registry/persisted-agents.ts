@@ -102,10 +102,62 @@ function rosterScanError(error: unknown): string {
 
 /** Whether `sessionFile` is the root transcript or lives in its artifacts tree. */
 export function sessionFileBelongsToRoot(sessionFile: string, rootSessionFile: string): boolean {
-	const file = path.resolve(sessionFile);
-	const root = path.resolve(rootSessionFile);
-	const artifactRoot = root.slice(0, -".jsonl".length);
-	return file === root || file.startsWith(`${artifactRoot}${path.sep}`);
+	return resolvedFileInSessionTree(path.resolve(sessionFile), sessionTreeRoot(rootSessionFile));
+}
+
+/** A root transcript resolved once, to test many transcripts against it; see {@link resolvedFileInSessionTree}. */
+export interface SessionTreeRoot {
+	/** The resolved root transcript. */
+	readonly file: string;
+	/** Its artifacts directory, with a trailing separator. */
+	readonly artifactsPrefix: string;
+}
+
+/** The last absolute root {@link sessionTreeRoot} resolved: rosters test every ref against one root. */
+let lastSessionTreeRoot: { source: string; root: SessionTreeRoot } | undefined;
+
+/** Resolve `rootSessionFile` for {@link resolvedFileInSessionTree}. */
+export function sessionTreeRoot(rootSessionFile: string): SessionTreeRoot {
+	if (lastSessionTreeRoot?.source === rootSessionFile) return lastSessionTreeRoot.root;
+	const file = path.resolve(rootSessionFile);
+	const root = { file, artifactsPrefix: `${file.slice(0, -".jsonl".length)}${path.sep}` };
+	// A relative path resolves against the cwd of the moment.
+	if (path.isAbsolute(rootSessionFile)) lastSessionTreeRoot = { source: rootSessionFile, root };
+	return root;
+}
+
+/** A ref's resolved transcript, reused while its `sessionFile` is the same absolute path. */
+const kResolvedSessionFile = Symbol("persisted-agents.resolved-session-file");
+
+interface ResolvedSessionFileRef {
+	[kResolvedSessionFile]?: { sessionFile: string; resolved: string };
+}
+
+/** `path.resolve(sessionFile)` of `ref`, without re-resolving an absolute path already seen for it. */
+function resolvedRefFile(ref: object, sessionFile: string): string {
+	const tagged = ref as ResolvedSessionFileRef;
+	const cached = tagged[kResolvedSessionFile];
+	if (cached?.sessionFile === sessionFile) return cached.resolved;
+	const resolved = path.resolve(sessionFile);
+	// A relative path resolves against the cwd of the moment.
+	if (path.isAbsolute(sessionFile)) tagged[kResolvedSessionFile] = { sessionFile, resolved };
+	return resolved;
+}
+
+/** {@link sessionFileBelongsToRoot} for an already-resolved `file` and root. */
+export function resolvedFileInSessionTree(file: string, root: SessionTreeRoot): boolean {
+	return file === root.file || file.startsWith(root.artifactsPrefix);
+}
+
+/**
+ * Whether `ref` is an agent of the session whose transcript is `rootSessionFile`: the
+ * process-global registry keeps earlier sessions' agents (a `/resume` leaves the last one's
+ * behind), whose transcripts sit outside its artifacts tree. File-less refs belong, and so does
+ * every ref while there is no root to compare against.
+ */
+export function isSessionTreeRef(ref: { sessionFile: string | null }, rootSessionFile: string | undefined): boolean {
+	if (!rootSessionFile || !ref.sessionFile) return true;
+	return resolvedFileInSessionTree(resolvedRefFile(ref, ref.sessionFile), sessionTreeRoot(rootSessionFile));
 }
 
 /** Keep old parked trees out of a new/current session's model-facing roster. */

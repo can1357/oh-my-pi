@@ -174,12 +174,12 @@ export interface FoundMcpServer {
 	/** Live-manager entry that lives in no writable config file; writes go to user scope. */
 	discovered: boolean;
 	/**
-	 * The manager entry belongs to an ACP-isolated session: the client declared
-	 * this server at `session/new` and re-declares it (headers included) every
-	 * session, so its definition is session-owned — never a candidate for
-	 * user-config write-back.
+	 * The definition lives only in this process — declared by an ACP client at
+	 * `session/new` (re-declared, headers included, every session) or mounted
+	 * with `o2ctl mcp` — so it is never a candidate for config write-back; the
+	 * flow's url-keyed credential row is its binding.
 	 */
-	acpOwned?: boolean;
+	sessionOwned?: boolean;
 }
 
 /**
@@ -208,6 +208,18 @@ export async function findMcpServerForAuth(
 	mcpManager?: MCPManager,
 	options?: { preferManager?: boolean; enableProjectConfig?: boolean },
 ): Promise<FoundMcpServer | null> {
+	// A mount never shares its name with a configured server, and lives in no file.
+	const mountedConfig =
+		mcpManager?.describeServer(name)?.origin === "mounted" ? mcpManager.getServerConfig(name) : undefined;
+	if (mountedConfig) {
+		return {
+			filePath: getMCPConfigPath("user", cwd),
+			scope: "user",
+			config: mountedConfig,
+			discovered: true,
+			sessionOwned: true,
+		};
+	}
 	if (options?.preferManager) {
 		const managerConfig = mcpManager?.getServerConfig(name);
 		const managerSource = mcpManager?.getSource(name);
@@ -217,7 +229,7 @@ export async function findMcpServerForAuth(
 				scope: "user",
 				config: managerConfig,
 				discovered: true,
-				acpOwned: true,
+				sessionOwned: true,
 			};
 		}
 	}
@@ -819,7 +831,9 @@ export async function reauthorizeMcpServer(
 	const oauthResource =
 		oauth.resource ?? currentAuthResource ?? ("url" in runtimeBaseConfig ? runtimeBaseConfig.url : undefined);
 	const oauthResourceIsFallback = !oauth.resource && !currentAuthResource;
-	const baseScopes = oauth.scopes || runtimeBaseConfig.oauth?.scope || "";
+	// An explicit `oauth.scope` is the user's exact request; discovered scopes
+	// only fill in when none is configured.
+	const baseScopes = runtimeBaseConfig.oauth?.scope?.trim() || oauth.scopes || "";
 	// Step-up (RFC 6750 §3.1): protected-resource metadata names only the
 	// baseline, so keep what the grant holds and add what the challenge asks for.
 	const stepUpScopes = opts.authChallenge ? insufficientScopeOf(opts.authChallenge.wwwAuthenticate) : undefined;
@@ -875,16 +889,17 @@ export async function reauthorizeMcpServer(
 	// credential never wins again and the next process reuses the stale
 	// bearer despite the reported success.
 	//
-	// ACP-owned manager entries never persist at all: the client re-declares
-	// the definition (header included) on every `session/new`, so a
-	// user-file copy could never override it — it would only leak a
-	// session-owned server definition and its bearer into the global user
-	// config. The fresh url-keyed credential row the flow just wrote to
-	// authStorage is the binding, and the live reconnect applies it now.
+	// Session-owned definitions never persist at all: an ACP client re-declares
+	// the definition (header included) on every `session/new`, so a user-file
+	// copy could never override it — it would only leak a session-owned server
+	// definition and its bearer into the global user config; an `o2ctl mcp`
+	// mount is ephemeral by contract. The fresh url-keyed credential row the
+	// flow just wrote to authStorage is the binding, and the live reconnect
+	// applies it now.
 	const hadClientBearerHeader = hasMcpAuthorizationHeader(found.config);
 	const urlKeyedId = serverUrl ? mcpOAuthCredentialId(serverUrl) : undefined;
 	const shouldPersist =
-		found.acpOwned !== true &&
+		found.sessionOwned !== true &&
 		(currentAuth !== undefined || hadClientBearerHeader || oauthResult.credentialId !== urlKeyedId);
 	const updatedConfig = shouldPersist
 		? // Strip the client-supplied auth surface (an `Authorization` header

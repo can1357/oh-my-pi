@@ -511,7 +511,8 @@ where
 	Ok(PromiseRaw::new(env.raw(), promise.raw()))
 }
 
-/// The runtime every filesystem walk runs on.
+/// The runtime every filesystem walk runs on, and the shell's in-process
+/// utilities with it ([`filesystem_runtime`]).
 ///
 /// Separate from the addon's scheduler pool on purpose, and the separation has
 /// to be a *runtime* rather than a thread: the walkers spawn their own tasks
@@ -533,6 +534,14 @@ static FS_RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
 		.build()
 		.expect("filesystem runtime")
 });
+
+/// [`FS_RUNTIME`]'s handle, where a shell runs its in-process utilities: they
+/// walk and read files like the callers below, and on the scheduler pool a
+/// long `fd` or `grep` would leave no worker for the shell's own timers and
+/// every other native call.
+pub(crate) fn filesystem_runtime() -> tokio::runtime::Handle {
+	FS_RUNTIME.handle().clone()
+}
 
 /// Drive the work future until it settles or its caller cancels.
 ///
@@ -558,10 +567,18 @@ where
 	let cancellation = CancellationToken::new();
 	let _cancel_on_exit = cancellation.clone().drop_guard();
 	let fs = fs.with_cancellation(cancellation.clone());
+	// Set from this frame, on the caller's runtime, when it returns or is
+	// dropped. The aborts below land only when an `FS_RUNTIME` worker next
+	// polls the aborted task, which workers blocked in slow listings may not
+	// do for long, so the walks ran on after their callers had timed out.
+	// Every walk the work starts reads this flag at its next directory
+	// instead.
+	let stop = omp_xfs::walk::Stop::new();
+	let _stop_on_exit = stop.clone().on_drop();
 	let spawned = FS_RUNTIME.spawn(async move {
 		let _guard = profile_region(tag);
 		let _work = native_work();
-		let mut work = pin!(work(fs));
+		let mut work = pin!(stop.scope(work(fs)));
 		let scoped = future::poll_fn(|cx| {
 			crate::crash_handler::blocking_task_panic_scope(|| work.as_mut().poll(cx))
 		});
@@ -580,9 +597,10 @@ where
 			Err(err) => Err(Error::from_reason(format!("native task `{tag}` failed: {err}"))),
 		}),
 		_ = cancel_token.wait() => {
-			// Stop the walk two ways: the provider's cancellation ends the work
-			// in flight, and aborting the task drops the future at its next
-			// yield so nothing runs on unobserved.
+			// Stop the walk three ways: the scope stop (set as this returns)
+			// halts the walkers, the provider's cancellation ends the work in
+			// flight, and aborting the task drops the future at its next yield
+			// so nothing runs on unobserved.
 			cancellation.cancel();
 			worker.abort();
 			None

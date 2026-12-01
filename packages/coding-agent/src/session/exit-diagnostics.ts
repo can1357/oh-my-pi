@@ -3,9 +3,17 @@ import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { type AsyncJobManagerApi, formatAsyncJobLabel } from "../async/job-manager";
 import { EVAL_STATE_CONTEXT_TYPE, isEvalStateContext } from "../eval/state";
 import type { SessionEntry } from "./session-entries";
+import type { SessionManager } from "./session-manager";
 
 export const TOOL_EXECUTION_START_CUSTOM_TYPE = "tool_execution_start";
 export const SESSION_EXIT_CUSTOM_TYPE = "session_exit";
+/** Persisted boundary between activations of a top-level session. */
+export const SESSION_ACTIVATION_CUSTOM_TYPE = "session_activation";
+
+/** Record a persisted root session becoming active before it starts new work. */
+export function recordSessionActivation(manager: SessionManager): void {
+	if (manager.getSessionFile()) manager.appendCustomEntry(SESSION_ACTIVATION_CUSTOM_TYPE);
+}
 
 /**
  * Compact projection of tool-call arguments persisted with the start marker.
@@ -98,6 +106,33 @@ function readSessionExit(entry: SessionEntry): SessionExitData | undefined {
 		recordedAt,
 		pendingToolCalls: readPendingToolCalls(entry.data.pendingToolCalls),
 	};
+}
+
+/**
+ * Subagents `omp --restore` goes on with as background jobs, keyed by the id of the
+ * parent's `task` call that spawned them. A restored turn whose cut-off batch holds
+ * such a call must not replay it: the replay would spawn them a second time.
+ */
+export type ContinuingSubagents = Readonly<Record<string, readonly string[]>>;
+
+/**
+ * The `continuing` subagents spawned by a call of the branch's last tool batch since
+ * its last user prompt: the batch a restored turn would otherwise replay.
+ */
+export function continuingFromLastBatch(entries: readonly SessionEntry[], continuing: ContinuingSubagents): string[] {
+	for (let index = entries.length - 1; index >= 0; index--) {
+		const entry = entries[index]!;
+		if (entry.type !== "message") continue;
+		const message = entry.message;
+		if (message.role === "user") return [];
+		if (message.role !== "assistant" || !message.content.some(isToolCallContent)) continue;
+		const ids: string[] = [];
+		for (const part of message.content) {
+			if (part.type === "toolCall") ids.push(...(continuing[part.id] ?? []));
+		}
+		return ids;
+	}
+	return [];
 }
 
 /** Why an interrupted-turn abort record ends a turn its process never finished. */
@@ -344,7 +379,7 @@ export function createInterruptedToolResults(
 					type: "text",
 					text:
 						context === "fork"
-							? "The parent session may still be running this tool; its outcome is unknown."
+							? "Owned by the parent session, which may still be running this tool; its outcome is unknown."
 							: "Previous OMP process exited before this tool returned; its outcome is unknown.",
 				},
 			],

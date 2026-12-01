@@ -21,11 +21,13 @@
  *
  * - `present(factory, { live, before })` appends to `shell.transcript` (before
  *   `before`), settled unless `live`; `presentCommandOutput` appends settled.
+ *   `presentAssistant`, `presentMessage`, `presentEvent` and the other block
+ *   presenters run the real transcript presenter.
  * - `showEditorAreaDialog(factory, options)` opens the view as a shell overlay
  *   (focus moves in; closing restores it).
  * - Working rows keep real state: `working` follows `showWorking` /
  *   `clearWorking` / `ensureWorkingRow` (all `vi.fn`).
- * - Display flags (`toolOutputExpanded`, `hideToolActivity`, `hideThinkingBlock`,
+ * - Display flags (`toolOutputExpanded`, `toolActivity`, `hideThinkingBlock`,
  *   `proseOnlyThinking`, `expandThinkingBlocks`) are signals behind plain
  *   properties ({@link contextDisplay} returns them).
  *
@@ -43,6 +45,7 @@
  * that also import the module-level `settings` need the global initialized.
  */
 import { vi } from "bun:test";
+import type { FigureCell } from "../../src/ui/transcript/figures/svg";
 import { isSettingsInitialized, Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
 import type { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
@@ -51,7 +54,7 @@ import type { MCPServerConnection } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { AppFrame } from "../../src/modes/interactive/frame";
 import { TranscriptPresenter } from "../../src/modes/interactive/transcript";
 import { OAuthManualInputManager } from "@oh-my-pi/pi-coding-agent/modes/oauth-manual-input";
-import { cfgTerminalShowImages } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { cfgTerminalShowImages, type ToolActivityMode } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import type {
 	InteractiveModeContext,
 	PresentOptions,
@@ -63,6 +66,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { ServedModelTracker } from "@oh-my-pi/pi-coding-agent/session/transcript/served-model-marker";
 import { getAssistantMessageLinkTargets } from "../../src/session/transcript/link-targets";
 import type { BlockOptions, InputInterceptor, OverlayOptions } from "../../src/ui/shell";
+import type { OverlayHandle } from "../../src/ui/shell/overlays";
 import { ViewList } from "../../src/ui/shell/views";
 import type { StatusFacts, StatusLineSettings } from "@oh-my-pi/pi-coding-agent/ui/status/facts";
 import { TokenRateMeter } from "@oh-my-pi/pi-coding-agent/utils/token-rate";
@@ -206,6 +210,8 @@ export function createMcpManagerStub(overrides?: McpManagerOverrides): MCPManage
 		getConnectionStatus: vi.fn(() => "connected" as const),
 		getConnectedServers: vi.fn(() => []),
 		getAllServerNames: vi.fn(() => []),
+		listServers: vi.fn(() => []),
+		describeServer: vi.fn(() => undefined),
 		getSource: vi.fn(() => undefined),
 		getBuiltinDrops: vi.fn(() => new Map<string, MCPDroppedServer>()),
 		getServerConfig: vi.fn(() => undefined),
@@ -286,6 +292,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		if (!options?.live) shell.transcript.settle(block);
 		return block;
 	};
+	let editorAreaDialog: OverlayHandle | undefined;
 	const ctx = {
 		shell,
 		composer: frame.composer,
@@ -296,9 +303,11 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		suspend: <R>(run: () => Promise<R>) => run(),
 		dialogVim: vi.fn(() => undefined),
 		setTerminalProgress: vi.fn(),
-		showEditorAreaDialog: vi.fn((factory: () => JSXNode, options?: OverlayOptions) =>
-			shell.overlays.show(factory, options),
-		),
+		showEditorAreaDialog: vi.fn((factory: () => JSXNode, options?: OverlayOptions) => {
+			editorAreaDialog = shell.overlays.show(factory, options);
+			return editorAreaDialog;
+		}),
+		editorAreaDialogOpen: vi.fn(() => editorAreaDialog !== undefined && !editorAreaDialog.closed),
 		closeLinkBrowser: vi.fn(),
 		syncComposerShape: vi.fn(),
 		syncExtensionLinks: vi.fn(),
@@ -322,6 +331,9 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		),
 		presentExecRun: vi.fn((...args: Parameters<TranscriptPresenter["presentExecRun"]>) =>
 			presenter().presentExecRun(...args),
+		),
+		presentEvent: vi.fn((...args: Parameters<TranscriptPresenter["presentEvent"]>) =>
+			presenter().presentEvent(...args),
 		),
 		flushPendingExecRuns: vi.fn(() => presenter().flushPendingExecRuns()),
 		clearPendingExecRuns: vi.fn(() => presenter().clearPendingExecRuns()),
@@ -358,11 +370,11 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		set toolOutputExpanded(value: boolean) {
 			display.toolOutputExpanded.set(value);
 		},
-		get hideToolActivity() {
-			return display.hideToolActivity();
+		get toolActivity() {
+			return display.toolActivity();
 		},
-		set hideToolActivity(value: boolean) {
-			display.hideToolActivity.set(value);
+		set toolActivity(value: ToolActivityMode) {
+			display.toolActivity.set(value);
 		},
 		get hideThinkingBlock() {
 			return display.hideThinkingBlock();
@@ -414,6 +426,10 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		hookEditor: undefined,
 		composerOwner: undefined,
 		approvalOwnsComposer: false,
+		isAddressable: vi.fn(() => false),
+		sendToAgent: vi.fn(async () => {}),
+		fleetRowShown: vi.fn(() => false),
+		drawsFleetReceipts: vi.fn(() => false),
 		todoPhases: [],
 		init: vi.fn(async () => {}),
 		present: vi.fn(present),
@@ -421,9 +437,11 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 			present(factory, options);
 		}),
 		flushPendingCommandOutput: vi.fn(),
+		dismissDeferredCommandOutput: vi.fn(() => false),
 		showStatus: vi.fn(),
 		showError: vi.fn(),
 		showWarning: vi.fn(),
+		showActiveModelNotice: vi.fn(),
 		showModelCycleTrack: vi.fn(),
 		showPinnedError: vi.fn(),
 		clearPinnedError: vi.fn(),
@@ -469,11 +487,15 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 			},
 			display: {
 				toolOutputExpanded: display.toolOutputExpanded,
-				hideToolActivity: display.hideToolActivity,
+				toolActivity: display.toolActivity,
 				hideThinking: display.hideThinkingBlock,
 				proseOnlyThinking: display.proseOnlyThinking,
 				expandThinkingBlocks: display.expandThinkingBlocks,
 				showImages: signal(cfgTerminalShowImages.get(contextSettings)),
+				renderSvg: signal(false),
+				renderEmbeds: signal(false),
+				figureCell: signal<FigureCell | undefined>(undefined),
+				figureRows: signal<number | undefined>(undefined),
 				tableCharts: signal(true),
 				shellVisualization: signal(true),
 				mcpMarkdown: signal(false),
@@ -483,7 +505,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 			linkTargets: () => getAssistantMessageLinkTargets(built),
 			messages: {
 				expanded: () => display.toolOutputExpanded(),
-				activityVisible: () => !display.hideToolActivity(),
+				activityVisible: () => display.toolActivity() !== "hidden",
 				advisorCollapsedLines: () => 0,
 				renderer: customType => built.viewSession.extensionRunner?.getMessageRenderer(customType),
 				onRenderError: () => {},
@@ -504,7 +526,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 /** The display flags behind a fixture context's flag properties. */
 export interface ContextDisplay {
 	readonly toolOutputExpanded: Signal<boolean>;
-	readonly hideToolActivity: Signal<boolean>;
+	readonly toolActivity: Signal<ToolActivityMode>;
 	readonly hideThinkingBlock: Signal<boolean>;
 	readonly proseOnlyThinking: Signal<boolean>;
 	readonly expandThinkingBlocks: Signal<boolean>;
@@ -515,7 +537,7 @@ const displays = new WeakMap<object, ContextDisplay>();
 function createDisplay(): ContextDisplay {
 	return {
 		toolOutputExpanded: signal(false),
-		hideToolActivity: signal(false),
+		toolActivity: signal<ToolActivityMode>("detailed"),
 		hideThinkingBlock: signal(false),
 		proseOnlyThinking: signal(true),
 		expandThinkingBlocks: signal(false),

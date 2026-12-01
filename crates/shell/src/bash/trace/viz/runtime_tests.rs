@@ -62,6 +62,21 @@ fn rows(p: &Value) -> Vec<(String, &Value)> {
 		.collect()
 }
 
+#[test]
+fn zsh_child_words_show_source_text_not_token_bytes() {
+	let (trace, stdout) = run_native_shell("zsh -c 'v=$(echo x)\nprintf %s -m1 \"a b\" \"$v\"'");
+	assert_eq!(stdout, b"-m1a bx");
+	let shown = rows(&present(&trace, &Options::default()))
+		.into_iter()
+		.map(|(text, _)| text)
+		.collect::<Vec<_>>()
+		.join("\n");
+	assert!(!shown.contains('\u{fffd}'), "{shown}");
+	for expected in ["v = $(echo x)", "printf %s -m1 \"a b\" \"$v\""] {
+		assert!(shown.contains(expected), "missing {expected}: {shown}");
+	}
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn uncompiled_script_is_parsed_ahead_without_outcomes_until_it_stops_parsing() {
 	// A command still streaming in: nothing has run, its last line is
@@ -393,6 +408,46 @@ async fn callout_scripts_are_drawn_by_their_command_but_eval_code_gets_a_frame()
 
 	let trace = run(&shell, "x=true; eval \"$x\"").await;
 	assert_eq!(frames(&present(&trace, &Options::default())), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn executed_script_files_are_drawn_by_their_command() {
+	// The shape of an npm bin shim. Windows refuses any `#!` file
+	// (`ERROR_BAD_EXE_FORMAT`); elsewhere only a file without `#!` is refused
+	// (`ENOEXEC`). Either way the engine runs the script itself.
+	const SHIM: &str = "basedir=$(dirname \"$(echo \"$0\" | sed -e 's,\\\\,/,g')\")\ncase `uname` \
+	                    in\n  *CYGWIN*) basedir=`cygpath -w \"$basedir\"`;;\nesac\nif [ -x \
+	                    \"$basedir/node\" ]; then\n  exec \"$basedir/node\" \"$@\"\nelse\n  exec \
+	                    true \"$@\"\nfi\n";
+	let root = tempfile::tempdir().unwrap();
+	let shim = root.path().join("shim");
+	if cfg!(windows) {
+		std::fs::write(&shim, format!("#!/bin/sh\n{SHIM}")).unwrap();
+	} else {
+		std::fs::write(&shim, SHIM).unwrap();
+	}
+	#[cfg(unix)]
+	{
+		use std::os::unix::fs::PermissionsExt;
+		std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+	}
+	let shell = Shell::new(None);
+	let command = format!("'{}' --version", shim.display());
+	let trace = run(&shell, &command).await;
+	for options in [Options::default(), Options { view: View::Raw, ..Options::default() }] {
+		let live = present(&trace, &options);
+		let live_rows = rows(&live);
+		assert_eq!(live_rows.len(), 1, "{live}");
+		// The pseudo view drops the quoting; the row still reads as the
+		// invocation.
+		assert_eq!(live_rows[0].0.replace('\'', ""), command.replace('\'', ""), "{live}");
+		assert_eq!(live["watches"], serde_json::json!([]), "{live}");
+		let stored = StoredVisualization::from_snapshot_json(&trace.snapshot_json()).unwrap();
+		let restored: Value =
+			serde_json::from_str(&stored.presentation_json(&options).unwrap()).unwrap();
+		assert_eq!(rows(&restored).len(), 1, "{restored}");
+		assert_eq!(restored["watches"], serde_json::json!([]), "{restored}");
+	}
 }
 
 #[test]
@@ -1139,7 +1194,14 @@ async fn running_command_keeps_the_script_it_runs_active() {
 		let probe = async {
 			loop {
 				let p = present(&trace, &Options::default());
-				if p["running"] == true {
+				// `running` flips before `sh -c` spawns; until then its script
+				// shows as a raw two-line document instead of the expanded rows.
+				let expanded = rows(&p)
+					.iter()
+					.filter(|(_, row)| row["depth"].as_u64() > Some(0))
+					.count()
+					>= 3;
+				if p["running"] == true && expanded {
 					let raw = present(&trace, &Options { view: View::Raw, ..Options::default() });
 					std::fs::write(&gate, []).unwrap();
 					return (p, raw);

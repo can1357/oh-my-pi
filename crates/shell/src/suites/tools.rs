@@ -27,6 +27,7 @@ fn session() -> Session {
 		fs: Box::new(crate::sys::StdFs::default()),
 		vfs: None,
 		runtime: tokio::runtime::Handle::current(),
+		extras: None,
 		output_decoding: None,
 	})
 	.unwrap()
@@ -70,9 +71,9 @@ async fn run(s: &mut Session, command: &str) -> Ran {
 	run_with(s, command, CancellationToken::new()).await
 }
 
+/// Whether `pid` runs: a zombie, killed but not reaped yet, does not.
 fn alive(pid: i32) -> bool {
-	// SAFETY: signal 0 only probes existence.
-	unsafe { libc::kill(pid, 0) == 0 }
+	crate::sys::proc::info(pid).is_some_and(|p| p.state != crate::sys::proc::ProcState::Zombie)
 }
 
 /// Waits (bounded) for `pid` to be gone; whether it is.
@@ -172,6 +173,55 @@ async fn kill_after_ends_a_command_that_ignores_the_signal() {
 	assert!(r.elapsed < Duration::from_secs(2), "took {:?}", r.elapsed);
 	let pid = pid_in(&file).await;
 	assert!(gone(pid, Duration::from_millis(500)).await, "sleep {pid} survived -k");
+}
+
+/// What the command leaves running dies when it ends, unlike under GNU's
+/// `timeout`: a background program of an external that exited, one the
+/// command still runs itself, and one an inner tool's command left.
+#[tokio::test(flavor = "multi_thread")]
+async fn timeout_kills_what_its_command_leaves_running() {
+	let mut s = session();
+	let dir = tempfile::tempdir().unwrap();
+	for (i, command) in [
+		"timeout 5 /bin/sh -c '/bin/sleep 30 & echo $! > PIDFILE'",
+		"f(){ /bin/sleep 30 & echo $! > PIDFILE; }; timeout 5 f",
+		"timeout 5 env /bin/sh -c '/bin/sleep 30 & echo $! > PIDFILE'",
+	]
+	.into_iter()
+	.enumerate()
+	{
+		let file = dir.path().join(format!("pid{i}"));
+		let command = command.replace("PIDFILE", &file.display().to_string());
+		let r = run(&mut s, &command).await;
+		assert_eq!(r.status, 0, "{command}: {}", r.stderr);
+		let pid = pid_in(&file).await;
+		let _reap = Reap(pid);
+		assert!(gone(pid, Duration::from_secs(2)).await, "{command}: sleep {pid} survived");
+	}
+}
+
+/// `nohup`'s programs and, with `--foreground`, everything the command
+/// leaves outlive `timeout`.
+#[tokio::test(flavor = "multi_thread")]
+async fn timeout_spares_nohup_and_foreground_leftovers() {
+	let mut s = session();
+	let dir = tempfile::tempdir().unwrap();
+	for (i, command) in [
+		"timeout 5 sh -c 'nohup /bin/sleep 30 >/dev/null 2>&1 & echo $! > PIDFILE'",
+		"timeout --foreground 5 /bin/sh -c '/bin/sleep 30 & echo $! > PIDFILE'",
+	]
+	.into_iter()
+	.enumerate()
+	{
+		let file = dir.path().join(format!("pid{i}"));
+		let command = command.replace("PIDFILE", &file.display().to_string());
+		let r = run(&mut s, &command).await;
+		assert_eq!(r.status, 0, "{command}: {}", r.stderr);
+		let pid = pid_in(&file).await;
+		let _reap = Reap(pid);
+		tokio::time::sleep(Duration::from_millis(300)).await;
+		assert!(alive(pid), "{command}: sleep {pid} was killed");
+	}
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -297,25 +347,11 @@ async fn dd_rss(s: &mut Session, command: &str) -> u64 {
 		.unwrap_or_else(|_| panic!("{command}: {:?}", r.stdout))
 }
 
-/// The most `time` may report as the peak of a program this process
-/// spawned: 1 GiB, or on Linux this process's own peak when larger, since
-/// exec keeps the spawner's high-water mark in the child's `ru_maxrss`.
-fn rss_ceiling() -> u64 {
-	let gib = 1 << 30;
-	if !cfg!(target_os = "linux") {
-		return gib;
-	}
-	// SAFETY: rusage is plain data, valid zeroed; `ru` is writable.
-	let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
-	// SAFETY: RUSAGE_SELF is always valid and `ru` is writable.
-	unsafe { libc::getrusage(libc::RUSAGE_SELF, &raw mut ru) };
-	// Linux counts kilobytes.
-	gib.max(ru.ru_maxrss.max(0) as u64 * 1024 + 1)
-}
-
 /// `time -l` is the utility, not the keyword timing a command named `-l`:
 /// it reports the program's own peak memory, on its stderr, so a pipe
 /// reads it; a program run inside a nested shell's pipeline counts too.
+/// The peak is the program's, not this process's (Linux exec keeps the
+/// spawner's high-water mark).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn time_reports_a_programs_peak_memory() {
 	let mut s = session();
@@ -323,7 +359,7 @@ async fn time_reports_a_programs_peak_memory() {
 	for command in [format!("time -l {dd}"), format!("time -l sh -c '{dd} 2>/dev/null | cat; true'")]
 	{
 		let rss = dd_rss(&mut s, &command).await;
-		assert!((64 << 20..rss_ceiling()).contains(&rss), "{command}: {rss}");
+		assert!((64 << 20..1 << 30).contains(&rss), "{command}: {rss}");
 	}
 }
 

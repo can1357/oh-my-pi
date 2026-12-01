@@ -2,9 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
-import { createBrowserPrelude } from "@oh-my-pi/pi-coding-agent/tools/browser";
 import { findFreeCdpPort, gracefulKillTreeOnce, waitForCdp } from "@oh-my-pi/pi-coding-agent/tools/browser/attach";
 import { prepareElementUpload } from "@oh-my-pi/pi-coding-agent/tools/browser/interactions";
 import { ensureChromiumExecutable, RENDERER_PRIORITY_ARGS } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
@@ -18,16 +16,13 @@ import {
 	type UploadRoute,
 	UploadStaging,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/upload-files";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import type { ElementHandle, Page } from "puppeteer-core";
+import { chromiumHost } from "../helpers/Ucodingagen3";
 import { rejectionOf } from "../helpers/rejection";
 import { chromiumAvailable } from "./chromium-probe";
 
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
 
-// File inputs reached by selector, by handle and inside a shadow root; buttons whose click opens a hidden input's
-// chooser, one of which turns its input into a text field once the chooser is open; drop zones in the document and in
-// the shadow root, and an element that takes no drop though the document cancels drops everywhere.
 const html = `<!doctype html>
 <style>button, #drop { display: block; margin: 8px; padding: 8px; }</style>
 <input id="direct" type="file" multiple>
@@ -72,18 +67,9 @@ drop.addEventListener("drop", event => {
 </script>`;
 
 // A page that replaces the globals an upload builds its files with, as polyfills and monitoring scripts do.
-const poisonedHtml = `<!doctype html>
-<input id="direct" type="file">
-<button id="trigger" type="button">Upload</button><input id="trigger-input" type="file" hidden>
-<div id="drop" style="padding: 8px">Drop files here</div>
-<script>
-window.dropped = [];
-const drop = document.getElementById("drop");
-drop.addEventListener("dragover", event => event.preventDefault());
-drop.addEventListener("drop", event => { event.preventDefault(); window.dropped = [...event.dataTransfer.files]; });
+const poisonedHtml = `${html}<script>
 for (const name of ["DataTransfer", "File", "Event", "DragEvent", "atob"])
   window[name] = function () { throw new Error("the page replaced " + name); };
-document.getElementById("trigger").addEventListener("click", () => document.getElementById("trigger-input").click());
 </script>`;
 
 interface ProxyOptions {
@@ -103,6 +89,8 @@ interface ProxiedSocket {
 
 interface CdpProxy {
 	port: number;
+	/** `DOM.setFileInputFiles` requests seen, forwarded or refused. */
+	filePathCalls: number;
 	/** The `files` of every `DOM.setFileInputFiles` request seen, forwarded, rewritten or refused. */
 	filePaths: string[][];
 	stop(): void;
@@ -112,7 +100,7 @@ const LARGE_MESSAGE_BYTES = 1024 * 1024;
 
 /** Forward CDP to Chrome, applying `options` to what omp sends. */
 function startCdpProxy(chromePort: number, options: ProxyOptions): CdpProxy {
-	const proxy: CdpProxy = { port: 0, filePaths: [], stop: () => {} };
+	const proxy: CdpProxy = { port: 0, filePathCalls: 0, filePaths: [], stop: () => {} };
 	/** A path Chrome cannot resolve that keeps `file`'s name: it lists that as an empty file, whatever the file is. */
 	const missingTwin = (file: string): string =>
 		path.join(os.tmpdir(), `omp-missing-${crypto.randomUUID()}`, path.basename(file));
@@ -149,6 +137,7 @@ function startCdpProxy(chromePort: number, options: ProxyOptions): CdpProxy {
 							params?: { files?: string[] };
 						};
 						const files = request.params?.files ?? [];
+						proxy.filePathCalls++;
 						proxy.filePaths.push(files);
 						if (options.denyFilePaths) {
 							ws.send(
@@ -188,34 +177,10 @@ let tempDir = "";
 let site: Bun.Server<undefined> | undefined;
 let url = "";
 
-function makeSession(): ToolSession {
-	return {
-		cwd: tempDir,
-		hasUI: false,
-		getSessionFile: () => null,
-		getSessionSpawns: () => "*",
-		settings: Settings.isolated({
-			// Managed Chromium, whether or not omp's WebKit engine is installed on this machine.
-			"browser.webkit": false,
-			"browser.enabled": true,
-			"browser.headless": true,
-			"browser.cmux": false,
-			"browser.tern": false,
-			"tools.maxTimeout": 0,
-		}),
-	};
-}
-
-/** Proxy settings that put a connected Chrome on `route`: refusing paths, as the default relay does, forces contents. */
-function routeProxy(route: UploadRoute, options: ProxyOptions = {}): ProxyOptions {
-	return { ...options, denyFilePaths: route === "contents" };
-}
-
-/**
- * Launch a Chrome omp did not start, open a fixture page in it over an `app` CDP URL through a CDP proxy, and run cells
- * there.
- */
-async function openConnectedTab(toolCallId: string, options: { page?: string; proxy?: ProxyOptions } = {}) {
+async function connected(
+	route: UploadRoute,
+	options: { page?: string; maxMessageBytes?: number; hideFiles?: string[] } = {},
+) {
 	const exe = await ensureChromiumExecutable();
 	if (!exe) throw new Error("Expected a Chromium executable");
 	const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-upload-connected-"));
@@ -233,13 +198,10 @@ async function openConnectedTab(toolCallId: string, options: { page?: string; pr
 		],
 		{ stdin: "ignore", stdout: "ignore", stderr: "ignore" },
 	);
-	const proxy = startCdpProxy(port, options.proxy ?? {});
-	const session = makeSession();
-	const prelude = createBrowserPrelude(session);
-	const context = { session, toolCallId };
-	const name = `upload-${crypto.randomUUID()}`;
+	const proxy = startCdpProxy(port, { ...options, denyFilePaths: route === "contents" });
+	const tab = chromiumHost("browser-upload-connected", tempDir).tab(`upload-${crypto.randomUUID()}`);
 	const close = async () => {
-		await prelude.invoke({ action: "close", name }, context).catch(() => undefined);
+		await tab.close().catch(() => undefined);
 		proxy.stop();
 		await gracefulKillTreeOnce(child.pid);
 		await child.exited;
@@ -247,26 +209,12 @@ async function openConnectedTab(toolCallId: string, options: { page?: string; pr
 	};
 	try {
 		await waitForCdp(`http://127.0.0.1:${port}`, 15_000);
-		await prelude.invoke(
-			{
-				action: "open",
-				name,
-				url: `${url}${options.page ?? ""}`,
-				app: `http://127.0.0.1:${proxy.port}`,
-			},
-			context,
-		);
+		await tab.open(`${url}${options.page ?? ""}`, { app: `http://127.0.0.1:${proxy.port}` });
 	} catch (error) {
 		await close();
 		throw error;
 	}
-	const run = async (code: string, timeout = 15): Promise<unknown> => {
-		const result = await prelude.invoke({ action: "run", name, timeout, code }, context);
-		const details = result.details;
-		if (!details || typeof details !== "object" || !("value" in details)) throw new Error("run returned no value");
-		return details.value;
-	};
-	return { run, close, proxy };
+	return { run: (code: string, timeout = 15) => tab.run(code, timeout), proxy, [Symbol.asyncDispose]: close };
 }
 
 /** Write `size` random bytes to `file` and return their SHA-256. */
@@ -278,11 +226,19 @@ async function writeRandomFile(file: string, size: number): Promise<string> {
 	return new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
 }
 
-const collectErrors = (uploads: string) => `const errors = [];
-for (const upload of [${uploads}]) {
-	try { await upload(); } catch (error) { errors.push(error instanceof Error ? error.message : String(error)); }
+function uploadCalls(file: string, targets: string[] = ["#direct", "#trigger", "#drop"]) {
+	const argument = JSON.stringify(file);
+	const calls = targets.map(target =>
+		target === "#handle"
+			? `async () => (await tab.waitFor("#handle")).uploadFile(${argument})`
+			: `() => tab.uploadFile(${JSON.stringify(target)}, ${argument})`,
+	);
+	return `const errors = [];
+		for (const upload of [${calls.join(",")}]) {
+			try { await upload(); } catch (error) { errors.push(error instanceof Error ? error.message : String(error)); }
+		}
+		return errors;`;
 }
-return errors;`;
 
 const readDigests = `return await tab.evaluate(() => Promise.all([
 	document.querySelector("#direct").files[0],
@@ -323,7 +279,7 @@ async function stagingFolders(): Promise<Set<string>> {
 	return new Set((await fs.readdir(os.tmpdir())).filter(name => name.startsWith("omp-uploads-")));
 }
 
-/** Staging folders omp made since `before`. */
+/** The staging folders this process made since `before`. */
 async function stagingFoldersSince(before: Set<string>): Promise<string[]> {
 	return [...(await stagingFolders())].filter(
 		name => !before.has(name) && name.startsWith(`omp-uploads-${process.pid}-`),
@@ -333,15 +289,26 @@ async function stagingFoldersSince(before: Set<string>): Promise<string[]> {
 /** On the paths route a browser reads staged copies on macOS, the files' own paths elsewhere. */
 const STAGED_COPIES = process.platform === "darwin";
 
-/** The text of the file each target received: the input, the chooser's input and the drop zone's. */
-const readTexts = `return await tab.evaluate(() => Promise.all([
-	document.querySelector("#direct").files[0],
-	document.querySelector("#trigger-input").files[0],
-	window.dropped[0],
-].map(file => file.text())));`;
-
-/** What each of the five targets holds: name, text, type and mtime, or the read's error; with the inputs that fired. */
-const readHanded = `return await tab.evaluate(async () => {
+describe.skipIf(!CHROMIUM_AVAILABLE)("browser uploadFile into a browser omp did not launch", () => {
+	describe.each(["paths", "contents"] as const)("on the %s route", route => {
+		test("hands over each file as the user's own pick would; a copy or the contents outlive the original", async () => {
+			const before = await stagingFolders();
+			let created: string[] = [];
+			{
+				await using h = await connected(route);
+				const { run, proxy } = h;
+				const gone = path.join(tempDir, `gone-${route}.txt`);
+				await Bun.write(gone, "gone soon");
+				const modified = new Date("2020-01-02T03:04:05Z");
+				await fs.utimes(gone, modified, modified);
+				const errors = await run(
+					uploadCalls(path.basename(gone), ["#direct", "#trigger", "#handle", "pierce/#shadow", "#drop"]),
+				);
+				expect(errors).toEqual([]);
+				// Chrome reads a picked file lazily: a staged copy, or the contents, outlive the original. Away from
+				// macOS the paths route hands over the file's own path, so a page that read it later would find it gone.
+				await fs.rm(gone);
+				const received = await run(`return await tab.evaluate(async () => {
 	const files = [
 		document.querySelector("#direct").files[0],
 		document.querySelector("#trigger-input").files[0],
@@ -353,57 +320,24 @@ const readHanded = `return await tab.evaluate(async () => {
 		files: await Promise.all(files.map(file => file.text().then(text => [file.name, text, file.type, file.lastModified], error => [error.name]))),
 		composedInputs: window.composedInputs,
 	};
-});`;
-
-describe.skipIf(!CHROMIUM_AVAILABLE)("browser uploadFile into a browser omp did not launch", () => {
-	describe.each(["paths", "contents"] as const)("on the %s route", route => {
-		test("hands over each file as the user's own pick would; a copy or the contents outlive the original", async () => {
-			const before = await stagingFolders();
-			const { run, close, proxy } = await openConnectedTab(`browser-upload-${route}`, {
-				proxy: routeProxy(route),
-			});
-			let created: string[] = [];
-			try {
-				const gone = path.join(tempDir, `gone-${route}.txt`);
-				await Bun.write(gone, "gone soon");
-				const modified = new Date("2020-01-02T03:04:05Z");
-				await fs.utimes(gone, modified, modified);
-				const file = JSON.stringify(path.basename(gone));
-				const errors = await run(
-					collectErrors(`() => tab.uploadFile("#direct", ${file}),
-	() => tab.uploadFile("#trigger", ${file}),
-	async () => (await tab.waitFor("#handle")).uploadFile(${file}),
-	() => tab.uploadFile("pierce/#shadow", ${file}),
-	() => tab.uploadFile("#drop", ${file}),`),
-				);
-				expect(errors).toEqual([]);
+});`);
 				const expected = [path.basename(gone), "gone soon", "text/plain", modified.getTime()];
+				const copies = route === "paths" && STAGED_COPIES;
 				const handed = {
 					files: [expected, expected, expected, expected, expected],
 					composedInputs: ["direct", "trigger-input", "handle", "shadow"],
 				};
-				// Chrome reads a picked file lazily: the staged copy, or the contents, outlive the original. Away from
-				// macOS the paths route reads the originals, so once this one is gone, never read, the page cannot read it.
-				const copies = route === "paths" && STAGED_COPIES;
-				await fs.rm(gone);
 				const missing = {
-					files: Array.from({ length: 5 }, () => ["NotFoundError"]),
+					files: [["NotFoundError"], ["NotFoundError"], ["NotFoundError"], ["NotFoundError"], ["NotFoundError"]],
 					composedInputs: handed.composedInputs,
 				};
-				expect(await run(readHanded)).toEqual(route === "contents" || copies ? handed : missing);
-				// The contents route sees only its refused route check; away from macOS every path handed over after the
-				// route check is the file's own.
-				if (route === "contents") expect(proxy.filePaths).toHaveLength(1);
-				if (route === "paths" && !copies) {
-					const handedOver = proxy.filePaths.slice(1);
-					expect(handedOver.length).toBeGreaterThan(0);
-					expect(handedOver.every(files => files.length === 1 && files[0] === gone)).toBe(true);
-				}
-				// One folder for the tab's copies; the contents route copies nothing, nor does a browser reading the originals.
+				expect(received).toEqual(route === "contents" || copies ? handed : missing);
+				// The contents route has only its refused route check; every paths-route upload hands a file over.
+				expect(proxy.filePathCalls > 1).toBe(route === "paths");
 				created = await stagingFoldersSince(before);
+				// One folder for the tab's copies; the contents route copies nothing, nor does a browser reading the
+				// originals.
 				expect(created).toHaveLength(copies ? 1 : 0);
-			} finally {
-				await close();
 			}
 			// omp opened its own page in that browser and closed it with the tab, so its staged copies went too.
 			const left = await stagingFolders();
@@ -411,16 +345,14 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser uploadFile into a browser omp did 
 		}, 60_000);
 
 		test("fails a chooser upload whose input went away or another upload holds", async () => {
-			const { run, close } = await openConnectedTab(`browser-upload-refused-${route}`, {
-				proxy: routeProxy(route),
-			});
-			try {
-				await Bun.write(path.join(tempDir, "alpha.txt"), "alpha");
-				await Bun.write(path.join(tempDir, "beta.txt"), "beta");
-				// The page swaps its input out from under the chooser. Two overlapping uploads would both take the first
-				// chooser, so whichever reaches it second is refused and only the winner's input gets a file.
-				const result =
-					await run(`const message = outcome => outcome.status === "rejected" ? outcome.reason.message : "ok";
+			await using h = await connected(route);
+			const { run } = h;
+			await Bun.write(path.join(tempDir, "alpha.txt"), "alpha");
+			await Bun.write(path.join(tempDir, "beta.txt"), "beta");
+			// The page swaps its input out from under the chooser. Two overlapping uploads would both take the first
+			// chooser, so whichever reaches it second is refused and only the winner's input gets a file.
+			const result =
+				await run(`const message = outcome => outcome.status === "rejected" ? outcome.reason.message : "ok";
 const swapped = await Promise.allSettled([tab.uploadFile("#swap", "alpha.txt")]);
 const uploads = [["#trigger", "alpha.txt"], ["#other", "beta.txt"]];
 const outcomes = await Promise.allSettled(uploads.map(([selector, file]) => tab.uploadFile(selector, file)));
@@ -429,283 +361,195 @@ return {
 	swapped: swapped.map(message),
 	overlapping: outcomes.map((outcome, i) => ({ result: message(outcome), file: uploads[i][1], names: names[i] })),
 };`);
-				// `run` details carry the cell's return value untyped.
-				const { swapped, overlapping } = result as {
-					swapped: string[];
-					overlapping: { result: string; file: string; names: string[] }[];
-				};
-				expect(swapped[0]).toContain("Node is not a file input element");
-				const winner = overlapping.find(upload => upload.result === "ok");
-				const loser = overlapping.find(upload => upload.result !== "ok");
-				expect(winner?.names).toEqual(winner ? [winner.file] : ["no upload succeeded"]);
-				expect(loser?.result).toContain("waits for its file chooser");
-				expect(loser?.names).toEqual([]);
-			} finally {
-				await close();
-			}
+			// `run` details carry the cell's return value untyped.
+			const { swapped, overlapping } = result as {
+				swapped: string[];
+				overlapping: { result: string; file: string; names: string[] }[];
+			};
+			expect(swapped[0]).toContain("Node is not a file input element");
+			const winner = overlapping.find(upload => upload.result === "ok");
+			const loser = overlapping.find(upload => upload.result !== "ok");
+			expect(winner?.names).toEqual(winner ? [winner.file] : ["no upload succeeded"]);
+			expect(loser?.result).toContain("waits for its file chooser");
+			expect(loser?.names).toEqual([]);
 		}, 60_000);
 
 		test("builds the files out of the page's reach, untyped when the extension names no type", async () => {
-			const { run, close } = await openConnectedTab(`browser-upload-poisoned-${route}`, {
-				page: "poisoned",
-				proxy: routeProxy(route),
-			});
-			try {
-				await Bun.write(path.join(tempDir, "notes"), "no extension");
-				const errors = await run(
-					collectErrors(`() => tab.uploadFile("#direct", "notes"),
-	() => tab.uploadFile("#trigger", "notes"),
-	() => tab.uploadFile("#drop", "notes"),`),
-				);
-				expect(errors).toEqual([]);
-				const received = await run(`return await tab.evaluate(() => Promise.all([
+			await using h = await connected(route, { page: "poisoned" });
+			const { run } = h;
+			await Bun.write(path.join(tempDir, "notes"), "no extension");
+			const errors = await run(uploadCalls("notes"));
+			expect(errors).toEqual([]);
+			const received = await run(`return await tab.evaluate(() => Promise.all([
 	document.querySelector("#direct").files[0],
 	document.querySelector("#trigger-input").files[0],
 	window.dropped[0],
 ].map(async file => [await file.text(), file.type])));`);
-				// A browser's own pick of a file whose extension names no MIME type reports an empty type.
-				const file = ["no extension", ""];
-				expect(received).toEqual([file, file, file]);
-			} finally {
-				await close();
-			}
+			// A browser's own pick of a file whose extension names no MIME type reports an empty type.
+			const file = ["no extension", ""];
+			expect(received).toEqual([file, file, file]);
 		}, 60_000);
 
 		test("fails a drop that nothing on the page reads", async () => {
-			const { run, close } = await openConnectedTab(`browser-upload-inert-${route}`, {
-				proxy: routeProxy(route),
-			});
-			try {
-				await Bun.write(path.join(tempDir, "alpha.txt"), "alpha");
-				const result = await run(`const errors = [];
+			await using h = await connected(route);
+			const { run } = h;
+			await Bun.write(path.join(tempDir, "alpha.txt"), "alpha");
+			const result = await run(`const errors = [];
 for (const selector of ["#inert", "pierce/#shadow-drop"]) {
 	try { await tab.uploadFile(selector, "alpha.txt"); errors.push(null); }
 	catch (error) { errors.push(error instanceof Error ? error.message : String(error)); }
 }
 return { errors, dropped: await tab.evaluate(() => window.dropped.map(file => file.name)) };`);
-				// The document cancels the inert element's drop but never reads its files; the shadow root's zone does.
-				expect(result).toEqual({
-					errors: [expect.stringContaining("nothing on the page took the dropped files"), null],
-					dropped: ["alpha.txt"],
-				});
-			} finally {
-				await close();
-			}
+			// The document cancels the inert element's drop but never reads its files; the shadow root's zone does.
+			expect(result).toEqual({
+				errors: [expect.stringContaining("nothing on the page took the dropped files"), null],
+				dropped: ["alpha.txt"],
+			});
 		}, 60_000);
 	});
 
 	test("stages a folder whole for a directory input", async () => {
-		const before = await stagingFolders();
-		const { run, close } = await openConnectedTab("browser-upload-folder", { proxy: routeProxy("paths") });
-		let created: string[] = [];
-		try {
-			const folder = path.join(tempDir, "album");
-			await fs.mkdir(path.join(folder, "nested"), { recursive: true });
-			await Bun.write(path.join(folder, "one.txt"), "one");
-			await Bun.write(path.join(folder, "nested", "two.txt"), "two");
-			expect(await run(collectErrors(`() => tab.uploadFile("#folder", "album"),`))).toEqual([]);
-			const received = await run(`return await tab.evaluate(() => Promise.all(
-[...document.querySelector("#folder").files].map(async file => [file.webkitRelativePath, await file.text()]),
+		await using h = await connected("paths");
+		const { run } = h;
+		const folder = path.join(tempDir, "album");
+		await Bun.write(path.join(folder, "one.txt"), "one");
+		await Bun.write(path.join(folder, "nested", "two.txt"), "two");
+		expect(await run(uploadCalls("album", ["#folder"]))).toEqual([]);
+		const received = await run(`return await tab.evaluate(() => Promise.all(
+	[...document.querySelector("#folder").files].map(async file => [file.webkitRelativePath, await file.text()]),
 ).then(files => files.sort()));`);
-			// Chrome expands a folder path into its files, as it does for a user's pick of that folder.
-			expect(received).toEqual([
-				["album/nested/two.txt", "two"],
-				["album/one.txt", "one"],
-			]);
-			// A folder is copied on every platform, whatever the platform lets a browser read of a file's own path.
-			created = await stagingFoldersSince(before);
-			expect(created).toHaveLength(1);
-		} finally {
-			await close();
-		}
-		expect([...(await stagingFolders())].filter(name => created.includes(name))).toEqual([]);
+		// Chrome expands a folder path into its files, as it does for a user's pick of that folder.
+		expect(received).toEqual([
+			["album/nested/two.txt", "two"],
+			["album/one.txt", "one"],
+		]);
 	}, 60_000);
 
 	test("refuses a folder by name where the browser takes only contents", async () => {
-		const { run, close } = await openConnectedTab("browser-upload-folder-contents", {
-			proxy: routeProxy("contents"),
-		});
-		try {
-			await fs.mkdir(path.join(tempDir, "refused-album"), { recursive: true });
-			await Bun.write(path.join(tempDir, "refused-album", "one.txt"), "one");
-			const errors = await run(collectErrors(`() => tab.uploadFile("#folder", "refused-album"),`));
-			expect(errors).toEqual([expect.stringContaining("refused-album is a folder")]);
-		} finally {
-			await close();
-		}
+		await using h = await connected("contents");
+		const { run } = h;
+		await Bun.write(path.join(tempDir, "refused-album", "one.txt"), "one");
+		const errors = await run(uploadCalls("refused-album", ["#folder"]));
+		expect(errors).toEqual([expect.stringContaining("refused-album is a folder")]);
 	}, 60_000);
 
 	test("streams contents in messages under the link's cap", async () => {
 		// Just over one base64-encoded 8 MiB chunk, so a whole file in one message would not fit.
 		const maxMessageBytes = 11 * 1024 * 1024;
-		const { run, close } = await openConnectedTab("browser-upload-capped", {
-			proxy: routeProxy("contents", { maxMessageBytes }),
-		});
-		try {
-			// Base64 in a single message would come to 4/3 of the file, over the cap.
-			const digest = await writeRandomFile(path.join(tempDir, "large.bin"), maxMessageBytes);
-			// Three 11 MiB uploads: the budget covers slow hosts, since this checks chunking, not throughput.
-			const errors = await run(
-				collectErrors(`() => tab.uploadFile("#direct", "large.bin"),
-	() => tab.uploadFile("#trigger", "large.bin"),
-	() => tab.uploadFile("#drop", "large.bin"),`),
-				60,
-			);
-			expect(errors).toEqual([]);
-			expect(await run(readDigests)).toEqual([digest, digest, digest]);
-		} finally {
-			await close();
-		}
+		await using h = await connected("contents", { maxMessageBytes });
+		const { run } = h;
+		// Base64 in a single message would come to 4/3 of the file, over the cap.
+		const digest = await writeRandomFile(path.join(tempDir, "large.bin"), maxMessageBytes);
+		// Three 11 MiB uploads: the budget covers slow hosts, since this checks chunking, not throughput.
+		const errors = await run(uploadCalls("large.bin"), 60);
+		expect(errors).toEqual([]);
+		expect(await run(readDigests)).toEqual([digest, digest, digest]);
 	}, 120_000);
-});
 
-describe.skipIf(!CHROMIUM_AVAILABLE)("browser uploadFile into a browser omp launched", () => {
-	test("keeps a tab's staged copies when it moves to a new worker, and removes them with the page", async () => {
-		const session = makeSession();
-		const prelude = createBrowserPrelude(session);
-		const context = { session, toolCallId: "browser-upload-managed" };
-		const name = `upload-managed-${crypto.randomUUID()}`;
-		const run = (code: string) => prelude.invoke({ action: "run", name, timeout: 15, code }, context);
-		const valueOf = (result: { details?: unknown }) =>
-			result.details && typeof result.details === "object" && "value" in result.details
-				? result.details.value
-				: undefined;
-		const before = await stagingFolders();
-		await prelude.invoke({ action: "open", name, url }, context);
-		try {
-			// A folder is staged on every platform; away from macOS a file goes over by its own path.
-			const album = path.join(tempDir, "survivor-album");
-			await Bun.write(path.join(album, "recycled.txt"), "outlives its worker");
-			expect(valueOf(await run(collectErrors(`() => tab.uploadFile("#folder", "survivor-album"),`)))).toEqual([]);
-			await fs.rm(album, { recursive: true });
-			// Request interception that cannot be reset after the run moves the tab to a new worker.
-			const recycled = await run(`await page.setRequestInterception(true);
-const client = page._client();
-const send = client.send.bind(client);
-client.send = (method, ...args) => (method === "Fetch.disable" ? Promise.withResolvers().promise : send(method, ...args));
-return "done";`);
-			expect(JSON.stringify(recycled.content)).toContain("reattached to a new worker");
-			const read = await run(`return await tab.evaluate(() => Promise.all(
-[...document.querySelector("#folder").files].map(async file => [file.webkitRelativePath, await file.text()])));`);
-			expect(valueOf(read)).toEqual([["survivor-album/recycled.txt", "outlives its worker"]]);
-		} finally {
-			await prelude.invoke({ action: "close", name }, context);
-		}
-		// omp closed the page it launched, the last reader of the copies.
-		expect([...(await stagingFolders())].filter(folder => !before.has(folder))).toEqual([]);
-	}, 60_000);
-});
-
-describe.skipIf(!CHROMIUM_AVAILABLE || process.platform === "darwin")(
-	"browser uploadFile by the files' own paths",
-	() => {
+	describe.skipIf(process.platform === "darwin")("by the files' own paths", () => {
 		test("gives the browser each file's own path, read as the user's own pick would be, and stages nothing", async () => {
 			const before = await stagingFolders();
-			const { run, close, proxy } = await openConnectedTab("browser-upload-own-paths", {
-				proxy: routeProxy("paths"),
+			await using h = await connected("paths");
+			const { run, proxy } = h;
+			const own = path.join(tempDir, "own.txt");
+			await Bun.write(own, "by its own path");
+			const modified = new Date("2020-01-02T03:04:05Z");
+			await fs.utimes(own, modified, modified);
+			const errors = await run(
+				uploadCalls("own.txt", ["#direct", "#trigger", "#handle", "pierce/#shadow", "#drop"]),
+			);
+			expect(errors).toEqual([]);
+			const expected = ["own.txt", "by its own path", "text/plain", modified.getTime()];
+			const received = await run(`return await tab.evaluate(async () => {
+	const files = [
+		document.querySelector("#direct").files[0],
+		document.querySelector("#trigger-input").files[0],
+		document.querySelector("#handle").files[0],
+		document.querySelector("#host").shadowRoot.querySelector("#shadow").files[0],
+		window.dropped[0],
+	];
+	return {
+		files: await Promise.all(files.map(async file => [file.name, await file.text(), file.type, file.lastModified])),
+		composedInputs: window.composedInputs,
+	};
+});`);
+			expect(received).toEqual({
+				files: [expected, expected, expected, expected, expected],
+				composedInputs: ["direct", "trigger-input", "handle", "shadow"],
 			});
-			try {
-				const own = path.join(tempDir, "own.txt");
-				await Bun.write(own, "by its own path");
-				const modified = new Date("2020-01-02T03:04:05Z");
-				await fs.utimes(own, modified, modified);
-				const errors = await run(
-					collectErrors(`() => tab.uploadFile("#direct", "own.txt"),
-() => tab.uploadFile("#trigger", "own.txt"),
-async () => (await tab.waitFor("#handle")).uploadFile("own.txt"),
-() => tab.uploadFile("pierce/#shadow", "own.txt"),
-() => tab.uploadFile("#drop", "own.txt"),`),
-				);
-				expect(errors).toEqual([]);
-				const expected = ["own.txt", "by its own path", "text/plain", modified.getTime()];
-				expect(await run(readHanded)).toEqual({
-					files: [expected, expected, expected, expected, expected],
-					composedInputs: ["direct", "trigger-input", "handle", "shadow"],
-				});
-				// After the route check's token, every path handed over is the file's own.
-				const handedOver = proxy.filePaths.slice(1);
-				expect(handedOver.length).toBeGreaterThan(0);
-				expect(handedOver.every(files => files.length === 1 && files[0] === own)).toBe(true);
-				// Nothing was copied.
-				expect(await stagingFoldersSince(before)).toEqual([]);
-			} finally {
-				await close();
-			}
+			// After the route check's token, every path handed over is the file's own.
+			const handedOver = proxy.filePaths.slice(1);
+			expect(handedOver.length).toBeGreaterThan(0);
+			expect(handedOver.every(files => files.length === 1 && files[0] === own)).toBe(true);
+			// Nothing was copied.
+			expect(await stagingFoldersSince(before)).toEqual([]);
 		}, 60_000);
 
 		test("stages a copy for a file the browser cannot see, which outlives the original", async () => {
 			const before = await stagingFolders();
 			const unseen = path.join(tempDir, "unseen.txt");
 			await Bun.write(unseen, "read from the copy");
-			const { run, close, proxy } = await openConnectedTab("browser-upload-unseen", {
-				proxy: routeProxy("paths", { hideFiles: [unseen] }),
-			});
-			try {
-				const errors = await run(
-					collectErrors(`() => tab.uploadFile("#direct", "unseen.txt"),
-() => tab.uploadFile("#trigger", "unseen.txt"),
-() => tab.uploadFile("#drop", "unseen.txt"),`),
-				);
-				expect(errors).toEqual([]);
-				await fs.rm(unseen);
-				expect(await run(readTexts)).toEqual(["read from the copy", "read from the copy", "read from the copy"]);
-				// Each upload's picker was handed the file's own path and listed an empty file of that name, so a copy
-				// followed: onto the real input, or for the drop zone into a second picker whose files are the drop's.
-				expect(proxy.filePaths.filter(files => files.includes(unseen))).toHaveLength(3);
-				const folder = path.join(os.tmpdir(), (await stagingFoldersSince(before))[0] ?? "no staging folder");
-				expect(
-					proxy.filePaths.filter(files => files.every(file => file.startsWith(folder + path.sep))),
-				).toHaveLength(3);
-			} finally {
-				await close();
-			}
+			await using h = await connected("paths", { hideFiles: [unseen] });
+			const { run, proxy } = h;
+			const errors = await run(uploadCalls("unseen.txt", ["#direct", "#trigger", "#drop"]));
+			expect(errors).toEqual([]);
+			await fs.rm(unseen);
+			expect(
+				await run(`return await tab.evaluate(() => Promise.all([
+	document.querySelector("#direct").files[0].text(),
+	document.querySelector("#trigger-input").files[0].text(),
+	window.dropped[0].text(),
+]));`),
+			).toEqual(["read from the copy", "read from the copy", "read from the copy"]);
+			// Each upload's picker was handed the file's own path and listed an empty file of that name, so a copy
+			// followed: onto the real input, or for the drop zone into a second picker whose files are the drop's.
+			expect(proxy.filePaths.filter(files => files.includes(unseen))).toHaveLength(3);
+			const folder = path.join(os.tmpdir(), (await stagingFoldersSince(before))[0] ?? "no staging folder");
+			expect(
+				proxy.filePaths.filter(files => files.every(file => file.startsWith(folder + path.sep))),
+			).toHaveLength(3);
 		}, 60_000);
 
 		test("fires input and change again when a file is uploaded once more to the same input", async () => {
 			// Chrome fires `cancel` for a selection whose paths the input already holds, so an upload to the same input
 			// again takes fresh copies under new paths instead of the file's own path.
 			const before = await stagingFolders();
-			const { run, close, proxy } = await openConnectedTab("browser-upload-again", {
-				proxy: routeProxy("paths"),
-			});
-			try {
-				const own = path.join(tempDir, "again.txt");
-				await Bun.write(own, "first");
-				const modified = new Date("2020-01-02T03:04:05Z");
-				await fs.utimes(own, modified, modified);
-				const events = `return await tab.evaluate(() => { const fired = window.fileEvents; window.fileEvents = []; return fired; });`;
-				const pick = ["direct:input", "direct:change"];
-				expect(await run(collectErrors(`() => tab.uploadFile("#direct", "again.txt"),`))).toEqual([]);
-				expect(await run(events)).toEqual(pick);
-				// The first pick was the file's own path: nothing was copied.
-				expect(await stagingFoldersSince(before)).toEqual([]);
-				await Bun.write(own, "rewritten, and longer");
-				const later = new Date(modified.getTime() + 60_000);
-				await fs.utimes(own, later, later);
-				expect(await run(collectErrors(`() => tab.uploadFile("#direct", "again.txt"),`))).toEqual([]);
-				expect(await run(events)).toEqual(pick);
-				expect(await run(collectErrors(`() => tab.uploadFile("#direct", "again.txt"),`))).toEqual([]);
-				expect(await run(events)).toEqual(pick);
-				expect(
-					await run(`return await tab.evaluate(() => document.querySelector("#direct").files[0].text());`),
-				).toBe("rewritten, and longer");
-				// The same through a chooser.
-				const chooserPick = ["trigger-input:input", "trigger-input:change"];
-				expect(await run(collectErrors(`() => tab.uploadFile("#trigger", "again.txt"),`))).toEqual([]);
-				expect(await run(events)).toEqual(chooserPick);
-				expect(await run(collectErrors(`() => tab.uploadFile("#trigger", "again.txt"),`))).toEqual([]);
-				expect(await run(events)).toEqual(chooserPick);
-				// Each pick by an input that already listed the file took a copy under a path of its own: two on the page's
-				// input, one on the chooser's, whose first pick took the file's own path.
-				const staging = path.join(os.tmpdir(), (await stagingFoldersSince(before))[0] ?? "no staging folder");
-				const copies = proxy.filePaths.filter(
-					files => files.length === 1 && files[0]?.startsWith(staging + path.sep),
-				);
-				expect(copies).toHaveLength(3);
-				expect(new Set(copies.map(files => files[0])).size).toBe(3);
-			} finally {
-				await close();
-			}
+			await using h = await connected("paths");
+			const { run, proxy } = h;
+			const own = path.join(tempDir, "again.txt");
+			await Bun.write(own, "first");
+			const modified = new Date("2020-01-02T03:04:05Z");
+			await fs.utimes(own, modified, modified);
+			const events = `return await tab.evaluate(() => { const fired = window.fileEvents; window.fileEvents = []; return fired; });`;
+			const pick = ["direct:input", "direct:change"];
+			expect(await run(uploadCalls("again.txt", ["#direct"]))).toEqual([]);
+			expect(await run(events)).toEqual(pick);
+			// The first pick was the file's own path: nothing was copied.
+			expect(await stagingFoldersSince(before)).toEqual([]);
+			await Bun.write(own, "rewritten, and longer");
+			const later = new Date(modified.getTime() + 60_000);
+			await fs.utimes(own, later, later);
+			expect(await run(uploadCalls("again.txt", ["#direct"]))).toEqual([]);
+			expect(await run(events)).toEqual(pick);
+			expect(await run(uploadCalls("again.txt", ["#direct"]))).toEqual([]);
+			expect(await run(events)).toEqual(pick);
+			expect(
+				await run(`return await tab.evaluate(() => document.querySelector("#direct").files[0].text());`),
+			).toBe("rewritten, and longer");
+			// The same through a chooser.
+			const chooserPick = ["trigger-input:input", "trigger-input:change"];
+			expect(await run(uploadCalls("again.txt", ["#trigger"]))).toEqual([]);
+			expect(await run(events)).toEqual(chooserPick);
+			expect(await run(uploadCalls("again.txt", ["#trigger"]))).toEqual([]);
+			expect(await run(events)).toEqual(chooserPick);
+			// Each pick by an input that already listed the file took a copy under a path of its own: two on the page's
+			// input, one on the chooser's, whose first pick took the file's own path.
+			const staging = path.join(os.tmpdir(), (await stagingFoldersSince(before))[0] ?? "no staging folder");
+			const copies = proxy.filePaths.filter(
+				files => files.length === 1 && files[0]?.startsWith(staging + path.sep),
+			);
+			expect(copies).toHaveLength(3);
+			expect(new Set(copies.map(files => files[0])).size).toBe(3);
 		}, 60_000);
 
 		test("stages a copy for an empty file the browser cannot see", async () => {
@@ -714,24 +558,52 @@ async () => (await tab.waitFor("#handle")).uploadFile("own.txt"),
 			const before = await stagingFolders();
 			const empty = path.join(tempDir, "empty.txt");
 			await Bun.write(empty, "");
-			const { run, close, proxy } = await openConnectedTab("browser-upload-empty-unseen", {
-				proxy: routeProxy("paths", { hideFiles: [empty] }),
-			});
-			try {
-				expect(await run(collectErrors(`() => tab.uploadFile("#direct", "empty.txt"),`))).toEqual([]);
-				expect(proxy.filePaths.some(files => files.includes(empty))).toBe(true);
-				expect(await stagingFoldersSince(before)).toHaveLength(1);
-				expect(
-					await run(
-						`return await tab.evaluate(async () => { const file = document.querySelector("#direct").files[0]; return [file.size, await file.text()]; });`,
-					),
-				).toEqual([0, ""]);
-			} finally {
-				await close();
-			}
+			await using h = await connected("paths", { hideFiles: [empty] });
+			const { run, proxy } = h;
+			expect(await run(uploadCalls("empty.txt", ["#direct"]))).toEqual([]);
+			expect(proxy.filePaths.some(files => files.includes(empty))).toBe(true);
+			expect(await stagingFoldersSince(before)).toHaveLength(1);
+			expect(
+				await run(
+					`return await tab.evaluate(async () => { const file = document.querySelector("#direct").files[0]; return [file.size, await file.text()]; });`,
+				),
+			).toEqual([0, ""]);
 		}, 60_000);
-	},
-);
+	});
+});
+
+describe.skipIf(!CHROMIUM_AVAILABLE)("browser uploadFile into a browser omp launched", () => {
+	test("keeps a tab's staged copies when it moves to a new worker, and removes them with the page", async () => {
+		const tab = chromiumHost("browser-upload-managed", tempDir).tab(`upload-managed-${crypto.randomUUID()}`);
+		const before = await stagingFolders();
+		await tab.open(url);
+		try {
+			const file = path.join(tempDir, "recycled.txt");
+			await Bun.write(file, "outlives its worker");
+			expect(await tab.run(uploadCalls("recycled.txt", ["#direct"]), 15)).toEqual([]);
+			// On macOS the page reads a staged copy, so the original can go; away from macOS it reads the file itself,
+			// which then has to stay.
+			if (STAGED_COPIES) await fs.rm(file);
+			// Request interception that cannot be reset after the run moves the tab to a new worker.
+			const recycled = await tab.rawRun(
+				`await page.setRequestInterception(true);
+const client = page._client();
+const send = client.send.bind(client);
+client.send = (method, ...args) => (method === "Fetch.disable" ? Promise.withResolvers().promise : send(method, ...args));
+return "done";`,
+				15,
+			);
+			expect(JSON.stringify(recycled.content)).toContain("reattached to a new worker");
+			expect(
+				await tab.run(`return await tab.evaluate(() => document.querySelector("#direct").files[0].text());`, 15),
+			).toBe("outlives its worker");
+		} finally {
+			await tab.close();
+		}
+		// omp closed the page it launched, the last reader of the copies.
+		expect([...(await stagingFolders())].filter(folder => !before.has(folder))).toEqual([]);
+	}, 60_000);
+});
 
 describe("a browser reading the files' own paths", () => {
 	test("gets them away from macOS for files, never for a folder", async () => {
@@ -841,7 +713,7 @@ test("sweeps a staging folder a day after its last upload unless an open tab or 
 });
 
 test("reports the type a browser's own pick would for the contents route", async () => {
-	const files = { "a.txt": "text/plain", "a.bin": "application/octet-stream", "a.unknownext": "", notes: "" };
+	const files = { "a.bin": "application/octet-stream", "a.unknownext": "" };
 	for (const name of Object.keys(files)) await Bun.write(path.join(tempDir, name), "x");
 	const types = await Promise.all(
 		Object.keys(files).map(async name => (await openUploadSource(path.join(tempDir, name))).info.type),

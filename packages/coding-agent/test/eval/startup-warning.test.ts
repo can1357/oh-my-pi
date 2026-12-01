@@ -11,43 +11,36 @@ import {
 const FIX_HINT = "Install Python 3.8+ or set python.interpreter, then verify with `omp setup python --check`.";
 const CWD = "/tmp/eval-startup-warning";
 
-let savedPiPy: string | undefined;
-let savedPiJs: string | undefined;
-
-function restoreEnv(name: "PI_PY" | "PI_JS", value: string | undefined): void {
-	if (value === undefined) delete Bun.env[name];
-	else Bun.env[name] = value;
-}
+const savedEnv = { PI_PY: Bun.env.PI_PY, PI_JS: Bun.env.PI_JS };
 
 function mockProbe(reason = "Python executable not found on PATH") {
 	return vi.spyOn(pyKernel, "checkPythonKernelAvailability").mockResolvedValue({ ok: false, reason });
 }
 
 beforeEach(() => {
-	savedPiPy = Bun.env.PI_PY;
-	savedPiJs = Bun.env.PI_JS;
 	delete Bun.env.PI_PY;
 	delete Bun.env.PI_JS;
 });
 
 afterEach(() => {
 	vi.restoreAllMocks();
-	restoreEnv("PI_PY", savedPiPy);
-	restoreEnv("PI_JS", savedPiJs);
+	for (const [name, value] of Object.entries(savedEnv)) {
+		if (value === undefined) delete Bun.env[name];
+		else Bun.env[name] = value;
+	}
 });
 
 describe("resolvePythonEvalWarning", () => {
-	it("falls back to JavaScript when Python is missing and JS eval is on", async () => {
+	it.each([
+		[{}, "Python eval unavailable (Python executable not found on PATH); eval will run JavaScript only."],
+		[
+			{ "eval.js": false },
+			"Eval tool unavailable: Python executable not found on PATH, and JavaScript eval is disabled.",
+		],
+	])("reports a missing Python with settings %j", async (settings, message) => {
 		mockProbe();
-		expect(await resolvePythonEvalWarning({ cwd: CWD, settings: Settings.isolated() })).toBe(
-			`Python eval unavailable (Python executable not found on PATH); eval will run JavaScript only. ${FIX_HINT}`,
-		);
-	});
-
-	it("reports no eval backend when Python is missing and JS eval is off", async () => {
-		mockProbe();
-		expect(await resolvePythonEvalWarning({ cwd: CWD, settings: Settings.isolated({ "eval.js": false }) })).toBe(
-			`Eval tool unavailable: Python executable not found on PATH, and JavaScript eval is disabled. ${FIX_HINT}`,
+		expect(await resolvePythonEvalWarning({ cwd: CWD, settings: Settings.isolated(settings) })).toBe(
+			`${message} ${FIX_HINT}`,
 		);
 	});
 

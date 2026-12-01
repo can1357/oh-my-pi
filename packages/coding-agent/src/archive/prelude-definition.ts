@@ -7,17 +7,9 @@ import type { TimeWindow } from "../session/time-window";
 import type { ToolSession } from "../tools";
 import { resolveToCwd } from "../tools/path-utils";
 import { cfgArchiveEnabled } from "../tools/settings";
+import type { TranscriptRegexFlags } from "@oh-my-pi/pi-natives";
+import { type ActivityScope, archiveCalls, archiveGrep, archiveMessages, archiveStats } from "./activity";
 import {
-	type ActivityCallFilter,
-	type ActivityFlags,
-	type ActivityScope,
-	archiveCalls,
-	archiveGrep,
-	archiveMessages,
-	archiveStats,
-} from "./activity";
-import {
-	type ArchiveScope,
 	type ArchiveView,
 	archiveProjects,
 	archivePrompts,
@@ -26,12 +18,15 @@ import {
 	archiveSession,
 	archiveSessions,
 } from "./archive";
+import { archiveTranscript } from "./transcript";
 // @ts-expect-error Bun imports this JavaScript source as text instead of evaluating its module shape.
 import archiveJavascript from "./prelude.js" with { type: "text" };
 import archivePython from "./prelude.py" with { type: "text" };
 
 /** Listing size when a call omits `limit`. */
 const DEFAULT_LIMIT = 20;
+/** Characters of a transcript rendering when a call omits `budget`: about a thousand tokens. */
+const DEFAULT_TRANSCRIPT_BUDGET = 4000;
 /** Milliseconds per unit of a relative `since`/`until` age. */
 const AGE_UNIT_MS: Record<string, number> = { m: 60_000, h: 3_600_000, d: 86_400_000, w: 604_800_000 };
 
@@ -41,9 +36,9 @@ const recordLimit = "1 <= number.integer <= 10000";
 const project = "string > 0";
 const pattern = "string > 0";
 const tools = "string > 0 | (string > 0)[]";
-const window = { "since?": "string > 0", "until?": "string > 0" } as const;
-const grepSources = type("'user' | 'assistant' | 'thinking' | 'args' | 'result'").array().atLeastLength(1);
-const messageKinds = type("'user' | 'assistant' | 'thinking' | 'call' | 'result'").array().atLeastLength(1);
+const windowed = { "since?": "string > 0", "until?": "string > 0", "+": "reject" } as const;
+const scoped = { "project?": project, "limit?": limit, ...windowed } as const;
+const detailLevel = type("'auto' | 'omit' | 'brief' | 'normal' | 'full'");
 const callFilter = {
 	"tool?": tools,
 	"match?": pattern,
@@ -54,57 +49,58 @@ const callFilter = {
 	"subagents?": "boolean",
 } as const;
 
-const paramsSchema = type({ action: "'projects'", "limit?": limit, ...window, "+": "reject" })
-	.or({ action: "'sessions' | 'recaps'", "project?": project, "limit?": limit, ...window, "+": "reject" })
+const paramsSchema = type({ action: "'projects'", "limit?": limit, ...windowed })
+	.or({ action: "'sessions' | 'recaps'", ...scoped })
 	.or({ action: "'session'", id: "string > 0", "limit?": limit, "+": "reject" })
-	.or({ action: "'prompts'", "query?": "string > 0", "project?": project, "limit?": limit, ...window, "+": "reject" })
-	.or({ action: "'search'", query: "string > 0", "project?": project, "limit?": limit, ...window, "+": "reject" })
-	.or({ action: "'calls'", ...callFilter, "limit?": recordLimit, ...window, "+": "reject" })
+	.or({ action: "'prompts'", "query?": "string > 0", ...scoped })
+	.or({ action: "'search'", query: "string > 0", ...scoped })
+	.or({ action: "'calls'", ...callFilter, "limit?": recordLimit, ...windowed })
 	.or({
 		action: "'grep'",
 		pattern,
-		"sources?": grepSources,
+		"sources?": type("'user' | 'assistant' | 'thinking' | 'args' | 'result'").array().atLeastLength(1),
 		"tool?": tools,
 		"flags?": "string",
 		"project?": project,
 		"subagents?": "boolean",
 		"limit?": recordLimit,
-		...window,
-		"+": "reject",
+		...windowed,
 	})
 	.or({
 		action: "'stats'",
 		"by?": "'tool' | 'day' | 'model' | 'version' | 'project' | 'session'",
 		...callFilter,
 		"limit?": limit,
-		...window,
-		"+": "reject",
+		...windowed,
 	})
 	.or({
 		action: "'messages'",
 		id: "string > 0",
-		"kinds?": messageKinds,
+		"kinds?": type("'user' | 'assistant' | 'thinking' | 'call' | 'result'").array().atLeastLength(1),
 		"limit?": recordLimit,
-		...window,
-		"+": "reject",
+		...windowed,
+	})
+	.or({
+		action: "'transcript'",
+		id: "string > 0",
+		"budget?": "500 <= number.integer <= 1000000",
+		"detail?": detailLevel.or({
+			"user?": detailLevel,
+			"assistant?": detailLevel,
+			"thinking?": detailLevel,
+			"call?": detailLevel,
+			"result?": detailLevel,
+			"+": "reject",
+		}),
+		"turns?": type("number.integer").or(type(["number.integer", "number.integer"])),
+		...windowed,
 	});
 
 type ArchiveParams = typeof paramsSchema.infer;
 
 /**
- * Absolute project directory for a `project` argument; `undefined` spans every
- * project. Omitted means the session's own working directory, `"*"` every
- * project, anything else a path (`~` expanded, relative to the session cwd).
- */
-function resolveProject(project: string | undefined, cwd: string): string | undefined {
-	if (project === "*") return undefined;
-	return project === undefined ? cwd : resolveToCwd(project, cwd);
-}
-
-/**
- * Unix milliseconds of a `since`/`until` argument: an age before now (`90m`,
- * `36h`, `8d`, `2w`), an ISO date (local midnight), or an ISO date-time (local
- * unless it names a zone).
+ * Unix milliseconds of a `since`/`until` argument: an age before now (`90m`, `36h`, `8d`, `2w`), an ISO date (local
+ * midnight), or an ISO date-time (local unless it names a zone).
  *
  * @throws {ToolError} when the value is none of these.
  */
@@ -141,40 +137,14 @@ function resolveWindow(params: { since?: string; until?: string }): TimeWindow |
 }
 
 /**
- * Regex flags of the grep tool's dialect: `i` ignores case, `s` lets `.` and
- * matches cross newlines; `m` is always on (`^`/`$` anchor at lines).
+ * Regex flags of the grep tool's dialect: `i` ignores case, `s` lets `.` and matches cross newlines; `m` is always on.
  *
  * @throws {ToolError} when the flags hold any other letter.
  */
-function regexFlags(flags: string | undefined): ActivityFlags {
+function regexFlags(flags: string | undefined): TranscriptRegexFlags {
 	const letters = flags ?? "";
 	if (!/^[ims]*$/.test(letters)) throw new ToolError(`archive flags may hold only i, m, and s; got "${letters}"`);
 	return { ignoreCase: letters.includes("i"), dotAll: letters.includes("s") };
-}
-
-function scopeOf(
-	params: { project?: string; since?: string; until?: string },
-	cwd: string,
-	count: number,
-): ArchiveScope {
-	return { cwd: resolveProject(params.project, cwd), window: resolveWindow(params), limit: count };
-}
-
-function activityScopeOf(
-	params: { project?: string; since?: string; until?: string; subagents?: boolean },
-	cwd: string,
-	count: number,
-): ActivityScope {
-	return { ...scopeOf(params, cwd, count), subagents: params.subagents === true };
-}
-
-function callFilterOf(params: {
-	tool?: string | string[];
-	match?: string;
-	result?: string;
-	error?: boolean;
-}): ActivityCallFilter {
-	return { tools: toolList(params.tool), args: params.match, result: params.result, error: params.error };
 }
 
 function toolList(tool: string | string[] | undefined): string[] | undefined {
@@ -182,80 +152,68 @@ function toolList(tool: string | string[] | undefined): string[] | undefined {
 }
 
 async function archiveView(params: ArchiveParams, cwd: string, signal?: AbortSignal): Promise<ArchiveView<unknown>> {
-	const count = params.limit ?? DEFAULT_LIMIT;
-	switch (params.action) {
-		case "projects":
-			return archiveProjects(count, resolveWindow(params));
-		case "sessions":
-			return archiveSessions(scopeOf(params, cwd, count));
-		case "session":
-			return archiveSession(params.id.endsWith(".jsonl") ? resolveToCwd(params.id, cwd) : params.id, count);
-		case "prompts":
-			return archivePrompts(params.query, scopeOf(params, cwd, count));
-		case "search":
-			return archiveSearch(params.query, scopeOf(params, cwd, count));
-		case "recaps":
-			return archiveRecaps(scopeOf(params, cwd, count));
-		case "calls":
-			return archiveCalls(
-				callFilterOf(params),
-				regexFlags(params.flags),
-				activityScopeOf(params, cwd, count),
-				signal,
-			);
-		case "grep":
-			return archiveGrep(
-				params.pattern,
-				regexFlags(params.flags),
-				{
-					sources: params.sources ?? ["user", "assistant", "thinking", "args", "result"],
-					tools: toolList(params.tool),
-				},
-				activityScopeOf(params, cwd, count),
-				signal,
-			);
-		case "stats":
-			return archiveStats(
-				params.by ?? "tool",
-				callFilterOf(params),
-				regexFlags(params.flags),
-				activityScopeOf(params, cwd, count),
-				signal,
-			);
-		case "messages":
-			return archiveMessages(params.id.endsWith(".jsonl") ? resolveToCwd(params.id, cwd) : params.id, {
-				kinds: params.kinds,
-				window: resolveWindow(params),
-				limit: count,
-				signal,
-			});
+	// A session id prefix as given, or a `.jsonl` transcript path resolved against the cwd.
+	const ref = (id: string) => (id.endsWith(".jsonl") ? resolveToCwd(id, cwd) : id);
+	// A transcript is bounded by its character budget, not a record limit.
+	if (params.action === "transcript") {
+		const budget = params.budget ?? DEFAULT_TRANSCRIPT_BUDGET;
+		return archiveTranscript(ref(params.id), {
+			budget,
+			detail: params.detail ?? "auto",
+			turns: params.turns,
+			window: resolveWindow(params),
+			signal,
+		});
 	}
+	const count = params.limit ?? DEFAULT_LIMIT;
+	if (params.action === "projects") return archiveProjects(count, resolveWindow(params));
+	if (params.action === "session") return archiveSession(ref(params.id), count);
+	if (params.action === "messages")
+		return archiveMessages(ref(params.id), {
+			kinds: params.kinds,
+			window: resolveWindow(params),
+			limit: count,
+			signal,
+		});
+	// Omitted `project` means the session's own working directory, `"*"` every project, anything else a path.
+	const scope = (): ActivityScope => ({
+		cwd: params.project === "*" ? undefined : params.project === undefined ? cwd : resolveToCwd(params.project, cwd),
+		window: resolveWindow(params),
+		limit: count,
+		subagents: "subagents" in params && params.subagents === true,
+	});
+	switch (params.action) {
+		case "sessions":
+			return archiveSessions(scope());
+		case "prompts":
+			return archivePrompts(params.query, scope());
+		case "search":
+			return archiveSearch(params.query, scope());
+		case "recaps":
+			return archiveRecaps(scope());
+		case "grep": {
+			const sources = params.sources ?? ["user", "assistant", "thinking", "args", "result"];
+			const options = { sources, tools: toolList(params.tool) };
+			return archiveGrep(params.pattern, regexFlags(params.flags), options, scope(), signal);
+		}
+	}
+	const filter = { tools: toolList(params.tool), args: params.match, result: params.result, error: params.error };
+	if (params.action === "calls") return archiveCalls(filter, regexFlags(params.flags), scope(), signal);
+	return archiveStats(params.by ?? "tool", filter, regexFlags(params.flags), scope(), signal);
 }
 
 /** Status-tree line for a completed archive call: `archive.search("retry")`, `archive.sessions(*)`. */
 function describeArchiveCall(parameters: unknown): string | undefined {
 	const parsed = paramsSchema(parameters);
 	if (parsed instanceof type.errors) return undefined;
-	switch (parsed.action) {
-		case "projects":
-			return "archive.projects()";
-		case "session":
-		case "messages":
-			return `archive.${parsed.action}(${parsed.id})`;
-		case "search":
-			return `archive.search(${JSON.stringify(parsed.query)})`;
-		case "grep":
-			return `archive.grep(${JSON.stringify(parsed.pattern)})`;
-		case "prompts":
-			if (parsed.query) return `archive.prompts(${JSON.stringify(parsed.query)})`;
-			return `archive.prompts(${parsed.project ? shortenPath(parsed.project) : ""})`;
-		case "stats":
-			return `archive.stats(${parsed.by ?? "tool"})`;
-		case "calls":
-		case "sessions":
-		case "recaps":
-			return `archive.${parsed.action}(${parsed.project ? shortenPath(parsed.project) : ""})`;
-	}
+	let arg = "";
+	if ("id" in parsed) arg = parsed.id;
+	else if (parsed.action === "grep") arg = JSON.stringify(parsed.pattern);
+	else if (parsed.action === "stats") arg = parsed.by ?? "tool";
+	else if ((parsed.action === "search" || parsed.action === "prompts") && parsed.query) {
+		arg = JSON.stringify(parsed.query);
+	} else if ("project" in parsed && parsed.project) arg = shortenPath(parsed.project);
+	return `archive.${parsed.action}(${arg})`;
 }
 
 /**

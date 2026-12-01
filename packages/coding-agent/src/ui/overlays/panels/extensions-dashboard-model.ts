@@ -1,8 +1,7 @@
 /**
  * The extension control center: provider tabs over the inventory list and
- * the inspector of the selected extension. Toggling an item, a provider
- * (its master switch) or a provider's `~/` opt-in goes through the runtime,
- * then the inventory reloads.
+ * the inspector of the selected extension. Toggling an item or a provider
+ * (its master switch) goes through the runtime, then the inventory reloads.
  *
  * Keys: Tab/Shift+Tab or ←/→ switch provider, ↑/↓ move, Space/Enter toggle,
  * PgUp/PgDn page the inspector (when it overflows), the expand key expands
@@ -11,6 +10,7 @@
 import type { Accessor } from "@oh-my-pi/pi-tui";
 import { signal } from "@oh-my-pi/pi-tui";
 import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
+import { tabAt } from "@oh-my-pi/pi-tui/term/painters/tabs";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { ExtensionDashboardRuntime } from "../../../extensibility/inventory/extension-dashboard";
@@ -111,7 +111,6 @@ export class ExtensionDashboardModel {
 				},
 				onToggle: (id, enabled) => this.#toggleExtension(id, enabled),
 				onMasterToggle: id => this.#toggleProvider(id),
-				onUserSourceToggle: id => this.#toggleUserSource(id),
 				masterSwitchProvider: null,
 				mcpSource: runtime.mcpSource,
 				toolSource,
@@ -202,22 +201,11 @@ export class ExtensionDashboardModel {
 		else void this.#reload();
 	}
 
-	#toggleUserSource(providerId: string): void {
-		if (!this.runtime.toggleUserSource(providerId)) void this.#disconnectMcp(providerId, "user");
-		else void this.#reload();
-	}
-
 	/** A disabled provider's MCP servers leave the session (its configs stay as they are). */
-	async #disconnectMcp(providerId: string, level?: "user" | "project"): Promise<void> {
+	async #disconnectMcp(providerId: string): Promise<void> {
 		const names = new Set(
 			this.extensions
-				.filter(
-					ext =>
-						ext.kind === "mcp" &&
-						ext.source.provider === providerId &&
-						(level === undefined || ext.source.level === level) &&
-						!isShadowedExtension(ext),
-				)
+				.filter(ext => ext.kind === "mcp" && ext.source.provider === providerId && !isShadowedExtension(ext))
 				.map(ext => ext.name),
 		);
 		for (const name of names) {
@@ -396,11 +384,9 @@ export class ExtensionDashboardModel {
 			bodyLine >= 0 && bodyLine < layout.contentRows && col >= 2 && col < 2 + layout.left + 3 + layout.right;
 		const overList = inBody && innerCol < layout.left;
 		const overInspector = inBody && innerCol >= layout.left + 3;
-		const tabAt = () => {
-			const zone = layout.zones.find(
-				entry => entry.line === tabLine && innerCol >= entry.start && innerCol < entry.end,
-			);
-			return zone ? this.tabViews()[zone.index] : undefined;
+		const tabUnderPointer = () => {
+			const id = tabAt(layout.tabs, tabLine, innerCol);
+			return id === undefined ? undefined : this.tabViews().find(view => view.id === id);
 		};
 		if (event.button === "wheel-up" || event.button === "wheel-down") {
 			const delta = event.button === "wheel-down" ? 1 : -1;
@@ -410,12 +396,12 @@ export class ExtensionDashboardModel {
 				this.inspectorScroll = Math.max(0, Math.min(this.inspectorScroll + delta, max));
 			}
 		} else if (event.action === "move" || event.action === "drag") {
-			const tab = overTabs ? tabAt() : undefined;
+			const tab = overTabs ? tabUnderPointer() : undefined;
 			this.hoverTab = tab && !tab.muted ? tab.id : null;
 			this.list.setHoverIndex(overList ? this.list.hitTest(bodyLine) : null);
 		} else if (event.button === "left" && event.action === "press") {
 			if (overTabs) {
-				const tab = tabAt();
+				const tab = tabUnderPointer();
 				if (tab) this.selectTab(tab.id);
 			} else if (overList) this.list.handleClick(bodyLine);
 		}

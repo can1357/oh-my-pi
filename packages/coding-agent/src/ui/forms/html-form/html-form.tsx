@@ -6,19 +6,23 @@
  * terminal draws the card from the model (`../../styles/forms/html-form.ts`).
  */
 import { computed, effect, type JSXNode, signal, untrack } from "@oh-my-pi/pi-tui";
+import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
-import type { ChoiceField, FormBlock, FormField, FormSpan } from "../../../tools/html-form/parse";
+import type { ChoiceField, FormBlock, FormField, FormSpan, FormSpanStyle } from "../../../tools/html-form/parse";
 import { spansText } from "../../../tools/html-form/parse";
 import { keyLabel } from "../../setup/scenes/choice";
 import "../../styles/forms";
 import { type HtmlFormLook, noteEditHint } from "../../styles/forms/html-form";
 import { type FormGroup, type FormPart, isFoldCaption } from "./layout";
 import { isDropdown, OTHER_ROW, type HtmlFormModel, type TextBox } from "./model";
-import type { MediaState } from "./media";
+import { idleCountdown } from "./countdown";
+import { type MediaState, pictureRowLimit } from "./media";
 import { actionKbd, actionKeyId, cancelKbd, confirmKbd } from "../../keys/hints";
 import { keyTitle } from "../../styles/panels/common";
 import { FoldSummaryNode } from "../../overlays/panels/ask-dialog";
 import { ActionButton } from "../../overlays/panels/common";
+import { fenced } from "../../transcript/figures/svg-figure";
 
 export interface HtmlFormProps {
 	readonly model: HtmlFormModel;
@@ -34,24 +38,20 @@ export interface HtmlFormProps {
 	readonly now?: () => number;
 	/** Idle time (ms) after which the draft is sent as it is. */
 	readonly timeout?: number;
+	/** Whether the terminal's cursor marks the caret (`showHardwareCursor`), so the card draws none of its own. */
+	readonly terminalCursor?: () => boolean;
 }
 
-/** Rows a picture takes on a tall terminal. */
-const MAX_PICTURE_ROWS = 14;
-
-const STYLE: Record<string, string> = { code: "code", strong: "strong", em: "em" };
+/** TSP token of each form span style; a new style fails to compile until it has one. */
+const STYLE: Record<FormSpanStyle, string> = { code: "code", strong: "strong", em: "em", mark: "mark" };
 
 /** Form spans as TSP spans. */
 export function tspSpans(spans: readonly FormSpan[]): TspSpan[] {
-	return spans.map(span => (span.style ? { s: STYLE[span.style]!, t: span.text } : { t: span.text }));
+	return spans.map(span => (span.style ? { s: STYLE[span.style], t: span.text } : { t: span.text }));
 }
 
 function mask(text: string): string {
 	return "•".repeat([...text].length);
-}
-
-function oneLine(text: string): string {
-	return text.replace(/\s+/g, " ").trim();
 }
 
 /** A text box's Vim state as Tern shows it: the mode badge and, in Visual modes, the selection's anchor. */
@@ -68,8 +68,8 @@ function vimProps(model: HtmlFormModel, box: TextBox, cursor: number): { mode?: 
 	return { mode: "VISUAL", anchor: anchor <= cursor ? selection.from : selection.to };
 }
 
-/** A content block (`c<section>.<block>`). */
-function Block(props: {
+/** A content block (`c<section>.<block>`, or `k<card>.<block>` of a card). */
+export function Block(props: {
 	readonly nodeKey: string;
 	readonly block: FormBlock;
 	readonly media?: MediaState;
@@ -102,6 +102,8 @@ function Block(props: {
 			);
 		case "pre":
 			return <code key={key} motionKey={key} role="omp.ask.pre" text={block.text.replaceAll("\t", "   ")} />;
+		case "mermaid":
+			return <md key={key} motionKey={key} role="omp.ask.figure" text={fenced("mermaid", block.source)} />;
 		case "table": {
 			const width = Math.max(0, ...block.rows.map(row => row.length));
 			const heads = block.rows.slice(0, block.headerRows)[0];
@@ -129,6 +131,8 @@ function Block(props: {
 						motionKey={key}
 						alt={block.alt}
 						blob={media.blob}
+						w={media.w}
+						h={media.h}
 						max={{ h: `${props.maxLines}lines` }}
 					/>
 				);
@@ -152,7 +156,7 @@ function OpenField(props: {
 	const { model, index } = props;
 	const field = model.field(index);
 	const answer = model.answer(index);
-	const error = model.errors().get(index);
+	const error = model.error(index);
 	const children: JSXNode[] = [];
 	if (field.label.length > 0) {
 		const spans = tspSpans(field.label);
@@ -269,7 +273,7 @@ function choiceControls(model: HtmlFormModel, index: number, field: ChoiceField)
 			<text
 				role="omp.ask.note"
 				wrap="word"
-				text={`Note for ${oneLine(spansText(field.options[note.option]!.label))}`}
+				text={`Note for ${flattenLine(spansText(field.options[note.option]!.label))}`}
 			/>,
 			<col role="omp.field">
 				<editor
@@ -291,7 +295,7 @@ function choiceControls(model: HtmlFormModel, index: number, field: ChoiceField)
 function Fold(props: { readonly model: HtmlFormModel; readonly index: number; readonly nodeKey: string }): JSXNode {
 	const { model, index, nodeKey } = props;
 	const field = model.field(index);
-	const error = model.errors().get(index);
+	const error = model.error(index);
 	const mark: TspSpan = error
 		? { s: "error", t: "!" }
 		: model.answered(index)
@@ -331,7 +335,7 @@ function foldSummary(model: HtmlFormModel, index: number, field: FormField, key:
 					spans={[{ s: "dim", t: field.placeholder || "type your answer" }]}
 				/>
 			);
-		const text = field.type === "password" ? mask(value) : oneLine(value);
+		const text = field.type === "password" ? mask(value) : flattenLine(value);
 		return FoldSummaryNode({ summary: { kind: "answer", text }, nodeKey: key, more: `open:${index}` });
 	}
 	const { pills, note } = model.foldChoice(index);
@@ -480,9 +484,7 @@ export function HtmlFormDialog(props: HtmlFormProps): JSXNode {
 		return active === "submit" ? -1 : groups.findIndex(group => group.fields.includes(active));
 	});
 	const reveal = signal(0);
-	// Pictures take at most 14 rows, fewer when the card is short (it gets 70% of the terminal).
-	const pictureRows = (): number =>
-		Math.max(1, Math.min(MAX_PICTURE_ROWS, Math.floor((props.terminalRows?.() ?? 40) * 0.7) - 4));
+	const pictureRows = (): number => pictureRowLimit(props.terminalRows?.() ?? 40);
 	let last = untrack(openGroup);
 	effect(() => {
 		const group = openGroup();
@@ -491,25 +493,7 @@ export function HtmlFormDialog(props: HtmlFormProps): JSXNode {
 		reveal.set(untrack(reveal) + 1);
 	});
 	// The countdown restarts on every key; when it runs out the draft is sent as it is.
-	const timeout = props.timeout;
-	const now = props.now ?? (() => Date.now());
-	const deadline = signal(timeout === undefined ? undefined : untrack(now) + timeout);
-	const timedOut = signal(false);
-	const remaining = (): number | undefined => {
-		const end = deadline();
-		return end === undefined || timedOut() ? undefined : Math.max(0, end - now());
-	};
-	effect(() => {
-		const left = remaining();
-		if (left !== undefined && left <= 0)
-			untrack(() => {
-				timedOut.set(true);
-				model.timeout();
-			});
-	});
-	const restart = (): void => {
-		if (timeout !== undefined && !untrack(timedOut)) deadline.set(untrack(now) + timeout);
-	};
+	const { remaining, restart } = idleCountdown(props.timeout, props.now ?? Date.now, () => model.timeout());
 	const look = (): HtmlFormLook => ({
 		look: "omp.html-form",
 		model,
@@ -518,6 +502,7 @@ export function HtmlFormDialog(props: HtmlFormProps): JSXNode {
 		media: props.media?.(),
 		skipNotice: props.skipNotice?.(),
 		remaining: remaining(),
+		terminalCursor: props.terminalCursor?.() ?? false,
 	});
 	return (
 		<col
@@ -567,7 +552,7 @@ export function HtmlFormDialog(props: HtmlFormProps): JSXNode {
 						motionKey="skip"
 						role="omp.ask.skip"
 						wrap="word"
-						spans={[{ s: "warning", t: `⚠ ${notice}` }]}
+						spans={[{ s: "warning", t: `${currentTheme().symbols.symbol("status.warning")} ${notice}` }]}
 					/>
 				) : null;
 			}}

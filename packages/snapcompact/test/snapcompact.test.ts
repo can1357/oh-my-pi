@@ -1,18 +1,173 @@
 import { describe, expect, it } from "bun:test";
-import type { AssistantMessage, Message, Model, ModelSpec, Usage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Message, Model, ToolResultMessage, Usage } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-references";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
-import * as snapcompact from "../src";
+import {
+	type Archive,
+	type ArchiveView,
+	archiveSourceText,
+	type CompactionPreparation,
+	type CompactionResult,
+	compact,
+	computeFileLists,
+	createFileOps,
+	DEFAULT_FRAME_DATA_BYTES_BUDGET,
+	DEFAULT_PROVIDER_IMAGE_BUDGET,
+	DIM_OFF,
+	DIM_ON,
+	dimStopwords,
+	FRAME_DATA_BYTES_ESTIMATE,
+	FRAME_TOKEN_ESTIMATE,
+	type Frame,
+	frameDataBytesBudget,
+	frames,
+	geometry,
+	getPreservedArchive,
+	historyBlocks,
+	idealShapeVariant,
+	images,
+	isShape,
+	isShapeVariantName,
+	isUrlSchemePath,
+	MAX_FRAMES_DEFAULT,
+	maxFramesForDataBudget,
+	NEWLINE_GLYPH,
+	normalize,
+	type Options,
+	PRESERVE_KEY,
+	plannedFrameTokens,
+	providerFrameBudget,
+	providerImageBudget,
+	render,
+	renderMany,
+	resolveShape,
+	resolveShapeForText,
+	SHAPE_VARIANT_NAMES,
+	SHAPES,
+	type Shape,
+	type ShapeTarget,
+	type ShapeVariantName,
+	scanRenderability,
+	serializeConversation,
+	stripPreservedArchive,
+	textWithoutThinking,
+	upsertFileOperations,
+	viewWithoutFrames,
+	viewWithoutThinking,
+	wrap,
+} from "../src";
 
 // Small frames keep render time negligible. Legacy 5x8 shape: 320px → 64 cols
 // x 40 rows = 2560 chars. Default (anthropic 8x8r-bw): 40 cols x 20 rows = 800.
-const TEST_FRAME_SIZE = 320;
+const SIZE = 320;
+const WHITE = 0xffffff;
+const HIGHLIGHT = 0xfff7c2;
+const FRAME: Frame = { data: "ZmFrZQ==", mimeType: "image/png", cols: 64, rows: 40, chars: 10 };
+const LEGEND = "- `¶user:`, `¶think:`, `¶ai:`, `¶call:`: user, assistant reasoning, assistant reply, tool call.";
+const LEGEND_NO_THINK = "`¶user:`, `¶ai:`, `¶call:`: user, assistant reply, tool call.";
 
-function createUserMessage(content: string): Message {
-	return { role: "user", content, timestamp: 0 };
+const user = (content: string): Message => ({ role: "user", content, timestamp: 0 });
+const say = (text: string) => ({ type: "text" as const, text });
+const think = (thinking: string) => ({ type: "thinking" as const, thinking });
+const call = (id: string, name: string, args: Record<string, unknown>) => ({
+	type: "toolCall" as const,
+	id,
+	name,
+	arguments: args,
+});
+
+const ZERO_USAGE: Usage = {
+	input: 0,
+	output: 0,
+	cacheRead: 0,
+	cacheWrite: 0,
+	totalTokens: 0,
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+};
+
+function assistant(content: AssistantMessage["content"]): Message {
+	return {
+		role: "assistant",
+		content,
+		api: "mock",
+		provider: "mock",
+		model: "mock",
+		usage: ZERO_USAGE,
+		stopReason: "stop",
+		timestamp: 0,
+	};
 }
+
+function toolResult(text: string, extra: Partial<ToolResultMessage> = {}): Message {
+	return {
+		role: "toolResult",
+		toolCallId: "call-1",
+		toolName: "bash",
+		content: [{ type: "text", text }],
+		isError: false,
+		timestamp: 0,
+		...extra,
+	};
+}
+
+function makePreparation(overrides: Partial<CompactionPreparation<Message>> = {}): CompactionPreparation<Message> {
+	return {
+		firstKeptEntryId: "kept-1",
+		messagesToSummarize: [
+			user("Fix the login bug. The token expires too early!"),
+			assistant([say("Fixed the TTL comparison in src/login.ts.")]),
+		],
+		turnPrefixMessages: [],
+		tokensBefore: 99000,
+		previousSummary: undefined,
+		previousPreserveData: undefined,
+		fileOps: createFileOps(),
+		...overrides,
+	};
+}
+
+/** Compacts `messages` at the small test frame size unless `options` says otherwise. */
+function compactWith(
+	messages: Message[],
+	options: Options = {},
+	overrides: Partial<CompactionPreparation<Message>> = {},
+): Promise<CompactionResult> {
+	return compact(makePreparation({ messagesToSummarize: messages, ...overrides }), { frameSize: SIZE, ...options });
+}
+
+/** Compacts `messages` on top of an earlier compaction's archive and, when given, its summary. */
+function compactAfter(
+	previous: { summary?: string; preserveData?: CompactionResult["preserveData"] },
+	messages: Message[],
+	options: Options = {},
+): Promise<CompactionResult> {
+	return compactWith(messages, options, {
+		previousSummary: previous.summary,
+		previousPreserveData: previous.preserveData,
+	});
+}
+
+const NO_THINKING = { includeThinking: false };
+const CONTINUE = [user("Continue after switching to Claude.")];
+
+/** The fields of `value` named by `keys`, so `toEqual` treats an expected `undefined` like a missing field. */
+function pick<T extends object>(value: T, keys: object): Partial<T> {
+	const picked: Partial<T> = {};
+	for (const key in keys) picked[key as keyof T] = value[key as keyof T];
+	return picked;
+}
+
+const archiveOf = (result: CompactionResult) => getPreservedArchive(result.preserveData);
+const archiveText = (result: CompactionResult) => archiveOf(result)?.text ?? "";
+const legacyTextArchive = (text: string) => ({
+	snapcompact: { frames: [], totalChars: text.length, truncatedChars: 0, text },
+});
+const blocksText = (archive: Archive) =>
+	historyBlocks(archive)
+		.map(block => (block.type === "text" ? block.text : ""))
+		.join("\n");
 
 /** The grids a summary's `Frame:` line states, as `colsxrows` ("29 or 40 characters wide" names two widths of one height). */
 function statedGrids(summary: string): string[] {
@@ -23,9 +178,7 @@ function statedGrids(summary: string): string[] {
 }
 
 /** The distinct nominal grids of the frames, as `colsxrows`, in reading order. */
-function frameGrids(frames: readonly snapcompact.Frame[]): string[] {
-	return [...new Set(frames.map(frame => `${frame.cols}x${frame.rows}`))];
-}
+const frameGrids = (frames: readonly Frame[] = []) => [...new Set(frames.map(frame => `${frame.cols}x${frame.rows}`))];
 
 /** Runs `fn` with `overrides` applied to `Bun.env` (`undefined` deletes), then restores the previous values. */
 function withEnv(overrides: Readonly<Record<string, string | undefined>>, fn: () => void): void {
@@ -44,645 +197,355 @@ function withEnv(overrides: Readonly<Record<string, string | undefined>>, fn: ()
 	}
 }
 
-const ZERO_USAGE: Usage = {
-	input: 0,
-	output: 0,
-	cacheRead: 0,
-	cacheWrite: 0,
-	totalTokens: 0,
-	cost: {
-		input: 0,
-		output: 0,
-		cacheRead: 0,
-		cacheWrite: 0,
-		total: 0,
-	},
-};
-
-function createAssistantMessage(content: AssistantMessage["content"]): Message {
-	return {
-		role: "assistant",
-		content,
-		api: "mock",
-		provider: "mock",
-		model: "mock",
-		usage: ZERO_USAGE,
-		stopReason: "stop",
-		timestamp: 0,
-	};
-}
-
-function createToolResultMessage(text: string): Message {
-	return {
-		role: "toolResult",
-		toolCallId: "call-1",
-		toolName: "bash",
-		content: [{ type: "text", text }],
-		isError: false,
-		timestamp: 0,
-	};
-}
-
-function makePreparation(
-	overrides: Partial<snapcompact.CompactionPreparation<Message>> = {},
-): snapcompact.CompactionPreparation<Message> {
-	return {
-		firstKeptEntryId: "kept-1",
-		messagesToSummarize: [
-			createUserMessage("Fix the login bug. The token expires too early!"),
-			createAssistantMessage([{ type: "text", text: "Fixed the TTL comparison in src/login.ts." }]),
-		],
-		turnPrefixMessages: [],
-		tokensBefore: 99000,
-		previousSummary: undefined,
-		previousPreserveData: undefined,
-		fileOps: snapcompact.createFileOps(),
-		...overrides,
-	};
+/** Decode the renderer's packed palette indices to RGB for visual assertions. */
+function decodePng({ data }: { data: string }) {
+	const png = Buffer.from(data, "base64");
+	expect(png.subarray(0, 8)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+	const width = png.readUInt32BE(16);
+	const height = png.readUInt32BE(20);
+	const depth = png[24];
+	expect(png[25]).toBe(3);
+	const parts: Uint8Array[] = [];
+	const palette: number[] = [];
+	for (let offset = 8; offset < png.length;) {
+		const length = png.readUInt32BE(offset);
+		const type = png.toString("ascii", offset + 4, offset + 8);
+		const start = offset + 8;
+		if (type === "IDAT") parts.push(png.subarray(start, start + length));
+		if (type === "PLTE") {
+			for (let i = start; i < start + length; i += 3) palette.push(png.readUIntBE(i, 3));
+		}
+		offset += 12 + length;
+	}
+	const raw = Bun.inflateSync(Buffer.concat(parts).subarray(2, -4));
+	const perByte = 8 / depth;
+	const stride = Math.ceil(width / perByte) + 1;
+	const mask = (1 << depth) - 1;
+	expect(raw.length).toBe(height * stride);
+	const pixels = new Uint32Array(width * height);
+	for (let y = 0; y < height; y++) {
+		const row = y * stride;
+		expect(raw[row]).toBe(0);
+		for (let x = 0; x < width; x++) {
+			const byte = raw[row + 1 + Math.floor(x / perByte)];
+			const shift = 8 - ((x % perByte) + 1) * depth;
+			pixels[y * width + x] = palette[(byte >> shift) & mask];
+		}
+	}
+	return { width, height, depth, pixels };
 }
 
 describe("scanRenderability", () => {
-	it("considers pure ASCII text safe", () => {
-		const res = snapcompact.scanRenderability("function hello() { return 'world'; }");
-		expect(res.isSafe).toBe(true);
-		expect(res.unrenderableRatio).toBe(0);
+	it.each([
+		["function hello() { return 'world'; }", true],
+		["café résumé naïve", true],
+		// Whitespace, ANSI, and zero-width dim markers do not count.
+		["\u001b[31mhello \u000e \u000f \n\t   world\u001b[0m", true],
+		// Noncharacters are dropped, not counted.
+		[`${"a".repeat(200)}\u{10ffff}`, true],
+	])("scans %j", (text, isSafe) => {
+		expect(scanRenderability(text)).toMatchObject({ isSafe, unrenderableRatio: isSafe ? 0 : 1 });
 	});
 
-	it("considers Latin-1 text safe", () => {
-		const res = snapcompact.scanRenderability("café résumé naïve");
-		expect(res.isSafe).toBe(true);
-		expect(res.unrenderableRatio).toBe(0);
-	});
-
-	it("uses the embedded Silver fallback for CJK text", () => {
-		const res = snapcompact.scanRenderability("const a = '你好世界';");
-		expect(res.isSafe).toBe(true);
-		expect(res.unrenderableRatio).toBe(0);
-	});
-
-	it("detects high unrenderable rates when neither bitmap fonts nor Silver cover the text", () => {
-		const res = snapcompact.scanRenderability("\u{e000}".repeat(10));
-		expect(res.isSafe).toBe(false);
-		expect(res.unrenderableRatio).toBe(1);
-	});
-
-	it("ignores whitespace, ANSI, and zero-width markers in ratio calculations", () => {
-		// \u001b[31m is ANSI.
-		// \u000e \u000f are DIM markers.
-		const res = snapcompact.scanRenderability("\u001b[31mhello \u000e \u000f \n\t   world\u001b[0m");
-		expect(res.isSafe).toBe(true);
-		expect(res.unrenderableRatio).toBe(0);
+	// U+0378 is unassigned: no face has a glyph for it, so it prints as ? up to 5% of the transcript.
+	it.each([
+		[`${"a".repeat(200)}\u{378}`, true, 1 / 201],
+		[`${"a".repeat(10)}${"\u{378}".repeat(5)}`, false, 5 / 15],
+	])("counts the glyphs %j prints as ?", (text, isSafe, ratio) => {
+		const res = scanRenderability(text);
+		expect(res.isSafe).toBe(isSafe);
+		expect(res.unrenderableRatio).toBeCloseTo(ratio, 5);
 	});
 });
 
-describe("computeFileLists", () => {
+describe("file lists", () => {
 	it("drops scheme:// URLs from legacy fileOps before rendering <files>", () => {
-		const fileOps = snapcompact.createFileOps();
+		const fileOps = createFileOps();
 		fileOps.read.add("src/read-only.ts");
 		fileOps.edited.add("src/edited.ts");
 		fileOps.edited.add("conflict://1");
 		fileOps.written.add("local://ctx.md");
-		expect(snapcompact.computeFileLists(fileOps)).toEqual({
-			readFiles: ["src/read-only.ts"],
-			modifiedFiles: ["src/edited.ts"],
-		});
+		expect(computeFileLists(fileOps)).toEqual({ readFiles: ["src/read-only.ts"], modifiedFiles: ["src/edited.ts"] });
 	});
-});
 
-describe("upsertFileOperations", () => {
 	it("renders one grouped <files> tree with Read/Write/RW markers", () => {
-		const rendered = snapcompact.upsertFileOperations(
-			"",
-			["src/a.ts", "src/b.ts"],
-			["src/c.ts", "src/d.ts"],
-			new Set(["src/a.ts", "src/b.ts", "src/c.ts"]),
+		const read = new Set(["src/a.ts", "src/b.ts", "src/c.ts"]);
+		expect(upsertFileOperations("", ["src/a.ts", "src/b.ts"], ["src/c.ts", "src/d.ts"], read)).toBe(
+			"<files>\n# src/\na.ts (Read)\nb.ts (Read)\nc.ts (RW)\nd.ts (Write)\n</files>",
 		);
-		expect(rendered).toBe(
-			["<files>", "# src/", "a.ts (Read)", "b.ts (Read)", "c.ts (RW)", "d.ts (Write)", "</files>"].join("\n"),
-		);
+		// Without a read set, modified files are Write.
+		expect(upsertFileOperations("", [], ["c.ts"])).toBe("<files>\nc.ts (Write)\n</files>");
 	});
 
-	it("marks modified files Write when no read set is provided", () => {
-		const rendered = snapcompact.upsertFileOperations("", [], ["c.ts"]);
-		expect(rendered).toBe(["<files>", "c.ts (Write)", "</files>"].join("\n"));
+	it.each([
+		["conflict://1", true],
+		["conflict://*", true],
+		["local://ctx.md", true],
+		["history://AuthLoader", true],
+		["https://example.com/page", true],
+		// Prefixed conflict typo form: scheme after a colon, not at start.
+		["src/login.ts:conflict://3", true],
+		["src/foo.ts", false],
+		["C:/Users/me/file.ts", false],
+		["db.sqlite:users", false],
+		["archive.zip:dir/file.ts", false],
+		["docs/compaction.md:100-170:raw", false],
+	])("isUrlSchemePath(%j) is %p", (path, expected) => {
+		expect(isUrlSchemePath(path)).toBe(expected);
 	});
 });
-
-describe("isUrlSchemePath", () => {
-	it("flags internal URIs and web URLs", () => {
-		expect(snapcompact.isUrlSchemePath("conflict://1")).toBe(true);
-		expect(snapcompact.isUrlSchemePath("conflict://*")).toBe(true);
-		expect(snapcompact.isUrlSchemePath("local://ctx.md")).toBe(true);
-		expect(snapcompact.isUrlSchemePath("history://AuthLoader")).toBe(true);
-		expect(snapcompact.isUrlSchemePath("https://example.com/page")).toBe(true);
-		// Prefixed conflict typo form — scheme appears after a colon, not at start.
-		expect(snapcompact.isUrlSchemePath("src/login.ts:conflict://3")).toBe(true);
-	});
-
-	it("leaves real filesystem paths untouched", () => {
-		expect(snapcompact.isUrlSchemePath("src/foo.ts")).toBe(false);
-		expect(snapcompact.isUrlSchemePath("C:/Users/me/file.ts")).toBe(false);
-		expect(snapcompact.isUrlSchemePath("db.sqlite:users")).toBe(false);
-		expect(snapcompact.isUrlSchemePath("archive.zip:dir/file.ts")).toBe(false);
-		expect(snapcompact.isUrlSchemePath("docs/compaction.md:100-170:raw")).toBe(false);
-	});
-});
-
-interface DecodedPng {
-	width: number;
-	height: number;
-	colorType: number;
-	/** GLOBAL palette indices (mapped back through PLTE), one byte per pixel. */
-	pixels: Uint8Array;
-}
-
-/** The renderer's fixed global palette (see PALETTE in snapcompact.rs). */
-const GLOBAL_PALETTE = [
-	[255, 255, 255],
-	[109, 2, 2],
-	[109, 53, 2],
-	[24, 109, 2],
-	[2, 109, 109],
-	[2, 32, 109],
-	[75, 2, 109],
-	[0, 0, 0],
-	[255, 247, 194],
-	[128, 128, 128],
-] as const;
-
-/**
- * Minimal PNG reader for the encoder's own output (indexed, filter None,
- * 1/2/4/8-bit). The encoder narrows each frame's palette to the colors it
- * uses, so decoded indices are mapped back to GLOBAL palette slots via PLTE.
- */
-function decodePng(png: Uint8Array): DecodedPng {
-	expect(Array.from(png.subarray(0, 8))).toEqual([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-	const view = new DataView(png.buffer, png.byteOffset, png.byteLength);
-	let pos = 8;
-	let width = 0;
-	let height = 0;
-	let colorType = -1;
-	let depth = 0;
-	let plte: Uint8Array | undefined;
-	const idatParts: Uint8Array[] = [];
-	while (pos < png.length) {
-		const length = view.getUint32(pos);
-		const type = String.fromCharCode(png[pos + 4], png[pos + 5], png[pos + 6], png[pos + 7]);
-		const data = png.subarray(pos + 8, pos + 8 + length);
-		if (type === "IHDR") {
-			width = view.getUint32(pos + 8);
-			height = view.getUint32(pos + 12);
-			depth = data[8];
-			colorType = data[9];
-		} else if (type === "PLTE") {
-			plte = data;
-		} else if (type === "IDAT") {
-			idatParts.push(data);
-		}
-		pos += 12 + length;
-	}
-	// Local palette slot -> global palette index, matched by RGB.
-	const toGlobal = new Uint8Array(plte ? plte.length / 3 : 0);
-	if (plte) {
-		for (let i = 0; i < toGlobal.length; i++) {
-			const global = GLOBAL_PALETTE.findIndex(
-				([r, g, b]) => plte[i * 3] === r && plte[i * 3 + 1] === g && plte[i * 3 + 2] === b,
-			);
-			expect(global).toBeGreaterThanOrEqual(0);
-			toGlobal[i] = global;
-		}
-	}
-	let idatLength = 0;
-	for (const part of idatParts) idatLength += part.length;
-	const idat = new Uint8Array(idatLength);
-	let offset = 0;
-	for (const part of idatParts) {
-		idat.set(part, offset);
-		offset += part.length;
-	}
-	// Strip the zlib envelope (2-byte header + trailing Adler-32).
-	const raw = Bun.inflateSync(idat.subarray(2, idat.length - 4));
-	const per = 8 / depth;
-	const rowBytes = Math.ceil(width / per);
-	expect(raw.length).toBe(height * (rowBytes + 1));
-	const mask = (1 << depth) - 1;
-	const pixels = new Uint8Array(width * height);
-	for (let y = 0; y < height; y++) {
-		expect(raw[y * (rowBytes + 1)]).toBe(0); // filter byte: None
-		const row = raw.subarray(y * (rowBytes + 1) + 1, (y + 1) * (rowBytes + 1));
-		for (let x = 0; x < width; x++) {
-			const byte = row[Math.floor(x / per)];
-			const shift = depth * (per - 1 - (x % per));
-			const local = (byte >> shift) & mask;
-			pixels[y * width + x] = colorType === 3 ? toGlobal[local] : local;
-		}
-	}
-	return { width, height, colorType, pixels };
-}
 
 describe("normalize", () => {
-	it("collapses horizontal whitespace and folds non-Latin-1 to ASCII", () => {
-		expect(snapcompact.normalize("a \t b   c")).toBe("a b c");
-		expect(snapcompact.normalize("x → y ✓ “quoted” — em…")).toBe(`x -> y v "quoted" - em...`);
-		expect(snapcompact.normalize("café größe")).toBe("café größe"); // Latin-1 has glyphs
-		expect(snapcompact.normalize("box │─┌ emoji 🎞")).toBe("box |-+ emoji");
-	});
-
-	it("folds newline runs to one full-block glyph, trimming the edges", () => {
-		expect(snapcompact.normalize("a\n\n\tb   c\r\nd")).toBe(
-			`a${snapcompact.NEWLINE_GLYPH}b c${snapcompact.NEWLINE_GLYPH}d`,
-		);
-		expect(snapcompact.normalize("\n\nbody\n")).toBe("body");
-		expect(snapcompact.normalize("  \n\t  ")).toBe("");
-	});
-
-	it("skips characters it cannot render instead of printing ?", () => {
-		// Whole ANSI sequences vanish, not just the ESC byte.
-		expect(snapcompact.normalize("\u001b[31mred\u001b[0m plain")).toBe("red plain");
-		// Bare controls, zero-width format chars, and combining marks drop out.
-		expect(snapcompact.normalize("a\u0000b\u0007c\u200bd\ufeffe\u0301f")).toBe("abcdef");
-		// Zero-width dim ink toggles survive untouched.
-		expect(snapcompact.normalize(`x ${snapcompact.DIM_ON}y${snapcompact.DIM_OFF} z`)).toBe(
-			`x ${snapcompact.DIM_ON}y${snapcompact.DIM_OFF} z`,
-		);
-	});
-
-	it("preserves Silver-supported kana and Hangul for bitmap font fallback", () => {
-		expect(snapcompact.normalize("こんにちは")).toBe("こんにちは");
-		expect(snapcompact.normalize("カタカナ")).toBe("カタカナ");
-		expect(snapcompact.normalize("안녕하세요")).toBe("안녕하세요");
-	});
-
-	it("folds semantic emoji and drops decorative emoji", () => {
-		expect(snapcompact.normalize("✅ pass ⚠️ warn ❌ fail 😄")).toBe("[OK] pass [WARN] warn [FAIL] fail");
-		expect(snapcompact.normalize("✗ ✘")).toBe("x x");
-	});
-
-	it("folds compatibility characters to their ASCII skeleton via NFKD", () => {
-		expect(snapcompact.normalize("x⁵")).toBe("x5"); // superscript outside Latin-1
-		expect(snapcompact.normalize("ＨＥＬＬＯ")).toBe("HELLO"); // fullwidth forms
-		expect(snapcompact.normalize("ﬁle")).toBe("file"); // fi ligature
-		expect(snapcompact.normalize("step ① then ②")).toBe("step 1 then 2"); // circled digits
-		expect(snapcompact.normalize("section Ⅻ")).toBe("section XII"); // roman numeral
-		expect(snapcompact.normalize("⅓ cup")).toBe("1/3 cup"); // vulgar fraction
-		expect(snapcompact.normalize("𝐇𝐞𝐥𝐥𝐨")).toBe("Hello"); // math-styled alphanumerics
-		expect(snapcompact.normalize("™ ‹q› ′ ″ ⇐ ↑")).toBe(`TM <q> ' " <= ^`);
-		// Emoji drops, while characters missing from both selected font and Silver fall back to ?.
-		expect(snapcompact.normalize("emoji 🎞 \u{e000}")).toBe("emoji ?");
+	it.each([
+		// Horizontal whitespace collapses; non-Latin-1 folds to ASCII.
+		["a \t b   c", "a b c"],
+		["x → y ✓ “quoted” — em…", `x -> y v "quoted" - em...`],
+		["café größe", "café größe"],
+		["box │─┌ emoji 🎞", "box |-+ emoji"],
+		// Newline runs fold to one full-block glyph, trimmed at the edges.
+		["a\n\n\tb   c\r\nd", `a${NEWLINE_GLYPH}b c${NEWLINE_GLYPH}d`],
+		["\n\nbody\n", "body"],
+		["  \n\t  ", ""],
+		// Unrenderable characters vanish instead of printing `?`: whole ANSI sequences, controls, zero-width
+		// format chars; accents compose; dim toggles survive.
+		["\u001b[31mred\u001b[0m plain", "red plain"],
+		["a\u0000b\u0007c\u200bd\ufeffe\u0301f", "abcdéf"],
+		[`x ${DIM_ON}y${DIM_OFF} z`, `x ${DIM_ON}y${DIM_OFF} z`],
+		// Kana and Hangul are kept independently of the installed fonts.
+		["こんにちは カタカナ 안녕하세요", "こんにちは カタカナ 안녕하세요"],
+		// Semantic emoji fold; decorative emoji drop.
+		["✅ pass ⚠️ warn ❌ fail 😄", "[OK] pass [WARN] warn [FAIL] fail"],
+		["✗ ✘", "x x"],
+		// NFKD compatibility folding.
+		["x⁵ ＨＥＬＬＯ ﬁle", "x5 HELLO file"],
+		["step ① then ② section Ⅻ ⅓ cup", "step 1 then 2 section XII 1/3 cup"],
+		["𝐇𝐞𝐥𝐥𝐨", "Hello"],
+		["™ ‹q› ′ ″ ⇐ ↑", `TM <q> ' " <= ^`],
+		// Decoration drops, but a noncharacter still triggers the text fallback.
+		["emoji 🎞 \u{e000}\u{100000}\u{10ffff}", "emoji \u{10ffff}"],
+	])("normalize(%j)", (input, expected) => {
+		expect(normalize(input)).toBe(expected);
 	});
 });
 
 describe("shape resolution", () => {
-	it("maps provider APIs to their eval-winning shapes", () => {
-		expect(snapcompact.resolveShape({ api: "anthropic-messages" })).toEqual(snapcompact.SHAPES.anthropic);
-		expect(snapcompact.resolveShape({ api: "openai-responses" })).toEqual(snapcompact.SHAPES.openai);
-		expect(snapcompact.resolveShape({ api: "azure-openai-responses" })).toEqual(snapcompact.SHAPES.openai);
-		expect(snapcompact.resolveShape({ api: "google-generative-ai" })).toEqual(snapcompact.SHAPES.google);
+	const anthropic = (id: string) => ({ api: "anthropic-messages", id });
+	const compat = (id: string) => ({ api: "openai-completions", id });
+	const cursor = (id: string) => ({ provider: "cursor", api: "cursor-agent", id });
+	const codex = { api: "openai-codex-responses", id: "gpt-6-astra" };
+	const gpt2576 = Math.ceil(81 * 81 * 1.2);
+	const gemini = { api: "google-generative-ai", id: "gemini-3.5-flash" };
+	const highRes = { cellWidth: 11, frameSize: 1932 };
+	const bedrockHaiku = {
+		api: "bedrock-converse-stream",
+		provider: "amazon-bedrock",
+		id: "us.anthropic.claude-haiku-4-5-v1:0",
+	};
+	const opus46 = { class: "anthropic", family: "opus", revision: "4.6.0" } as const;
+	// Pricing follows the provider's family shape, including its (absent) detail hint.
+	const billed = (shape: Shape) => ({ frameTokenEstimate: shape.frameTokenEstimate, imageDetail: shape.imageDetail });
+
+	it.each<[ShapeTarget, Partial<Shape>]>([
 		// Unknown and absent APIs fall back to the unknown family default (8on22-bw, billed at the ceiling).
-		const unknownFallback = snapcompact.resolveShape({ api: "some-future-api" });
-		expect(unknownFallback.cellHeight).toBe(22);
-		expect(unknownFallback.variant).toBe("bw");
-		expect(snapcompact.resolveShape(undefined)).toEqual(unknownFallback);
+		[{ api: "some-future-api" }, { cellHeight: 22, variant: "bw" }],
+		// The measured 8×16 grid applies only to Opus 5.5 and GPT-6.1 Terra.
+		[compat("anthropic/claude-opus-5.5"), { cellWidth: 8, cellHeight: 16, frameSize: 1932 }],
+		[compat("claude-opus-5-5"), { cellWidth: 8, cellHeight: 16, frameSize: 1932 }],
+		[compat("claude-opus-4-8"), { cellWidth: 11, cellHeight: 16, frameSize: 1932 }],
+		[compat("openai/gpt-6.1-terra"), { cellWidth: 8, cellHeight: 16, frameSize: 1568 }],
+		[compat("gpt-6.1-sol"), { cellWidth: 8, cellHeight: 22, frameSize: 1568 }],
+		// High-res Claude through an OpenAI gateway or on Vertex keeps its own tracked geometry, 1932px frame and
+		// Anthropic billing (69² patches), never Gemini's; the gateway only adds its detail hint.
+		[compat("anthropic/claude-fable-5"), { ...highRes, frameTokenEstimate: 4761, imageDetail: "original" }],
+		[
+			{ api: "google-vertex", id: "claude-fable-5@20250929" },
+			{ ...highRes, frameTokenEstimate: 4761 },
+		],
+		[anthropic("claude-opus-4-8"), { frameSize: 1932 }],
+		[anthropic("anthropic--claude-4.8-opus"), { frameSize: 1932 }],
+		[anthropic("claude-opus-4-10"), { frameSize: 1932 }],
+		// Versionless Fable aliases never parse a version but read the high-res tier by name (#8257).
+		[compat("anthropic/claude-fable-latest"), { frameSize: 1932 }],
+		[compat("~anthropic/claude-fable-latest"), { frameSize: 1932 }],
+		// Opus 5+ shares the Anthropic visual-token cap (#8256), also mixed-case and past the old 9.10 bound.
+		[anthropic("claude-opus-5"), { frameSize: 1932 }],
+		[anthropic("CLAUDE-OPUS-5"), { frameSize: 1932 }],
+		[anthropic("claude-opus-5-11"), { frameSize: 1932 }],
+		[anthropic("claude-opus-5-5"), { frameTokenEstimate: 4761 }],
+		// Gemini reads 2048px single-column frames with extra leading at a fixed bill, also behind a gateway.
+		[gemini, { frameSize: 2048, cellHeight: 22, frameTokenEstimate: 1120, columns: undefined }],
+		[compat("google/gemini-3.5-flash"), { frameTokenEstimate: 1120 }],
+		// Cursor fits Claude and GPT images into 1024×1024 before the model reads them, also when the target
+		// names only the host; readers whose host passes images through keep their own frame size.
+		[cursor("claude-opus-5-high"), { cellWidth: 11, frameSize: 1024, frameTokenEstimate: 37 * 37 }],
+		[cursor("gpt-5.4-nano"), { cellHeight: 22, frameSize: 1024, frameTokenEstimate: Math.ceil(32 * 32 * 1.2) }],
+		[{ provider: "cursor", id: "claude-opus-5-high" }, { frameSize: 1024 }],
+		[cursor("gemini-3.7-flash"), { frameSize: 2048 }],
+		[
+			{ provider: "anthropic", ...anthropic("claude-opus-5") },
+			{ frameSize: 1932, frameTokenEstimate: 69 * 69 },
+		],
+		// Frames are priced by the reading model's lineage, not the wire API.
+		[codex, { frameSize: 1568, frameTokenEstimate: 2882, imageDetail: "original" }],
+		// The standard tier bills under its 1,568-token cap on every host, even for a forced 2576px variant.
+		[compat("anthropic/claude-sonnet-4.6"), { frameTokenEstimate: 1521 }],
+		[bedrockHaiku, { frameTokenEstimate: 1521 }],
+		// A built model's identity wins over re-parsing its id.
+		[{ ...compat("house-vision-model"), identity: opus46 }, { frameTokenEstimate: 1521 }],
+		// Unversioned Claude aliases price at the high-res tier: 56² for a 1568px frame.
+		[
+			{ api: "openrouter", provider: "openrouter", id: "~anthropic/claude-opus-latest" },
+			{ frameTokenEstimate: 56 * 56 },
+		],
+		// An unclassified model bills at its wire API's rule; with no rule at all it costs the ceiling.
+		[compat("qwen/qwen3-vl"), { frameTokenEstimate: 2882 }],
+		[{ api: "some-future-api", id: "qwen/qwen3-vl" }, { frameTokenEstimate: FRAME_TOKEN_ESTIMATE }],
+	])("resolves %j to %j", (target, expected) => {
+		expect(pick(resolveShape(target), expected)).toEqual(expected);
+	});
+
+	it.each<[ShapeVariantName, ShapeTarget, Partial<Shape>]>([
+		// An explicit variant wins over identity detection, at the variant's own research frame size.
+		["8x8r-bw", anthropic("claude-fable-5"), { lineRepeat: 2, frameSize: 1568 }],
+		// Forced geometry survives; billing follows the provider, not the variant.
+		["6x6u-sent", { api: "anthropic-messages" }, { cellWidth: 6, variant: "sent", ...billed(SHAPES.anthropic) }],
+		["8x8r-bw", { api: "openai-responses" }, { lineRepeat: 2, ...billed(SHAPES.openai) }],
+		// Billing at the variant's own frame size: the legacy 2576px frame caps Anthropic's visual-token budget,
+		// stays at Gemini's fixed price, and costs 81² patches × 1.2 on GPT.
+		[
+			"5x8-bw",
+			{ api: "google-generative-ai" },
+			{ frameSize: 2576, frameTokenEstimate: SHAPES.google.frameTokenEstimate },
+		],
+		["5x8-bw", { api: "anthropic-messages" }, { frameTokenEstimate: 69 * 69 }],
+		["5x8-bw", codex, { frameTokenEstimate: gpt2576 }],
+		["5x8-bw", cursor("claude-opus-5-high"), { frameSize: 1024 }],
+		["5x8-bw", anthropic("claude-opus-4-6"), { frameTokenEstimate: 1521 }],
+	])("forces %s on %j to %j", (variant, target, expected) => {
+		expect(pick(resolveShape(target, variant), expected)).toEqual(expected);
+	});
+
+	it("resolves whole family shapes for APIs, standard-tier Claude, and measured model lines", () => {
+		expect(resolveShape({ api: "anthropic-messages" })).toEqual(SHAPES.anthropic);
+		expect(resolveShape({ api: "anthropic-messages" }, "auto")).toEqual(SHAPES.anthropic);
+		expect(resolveShape({ api: "openai-responses" })).toEqual(SHAPES.openai);
+		expect(resolveShape({ api: "azure-openai-responses" })).toEqual(SHAPES.openai);
+		expect(resolveShape({ api: "google-generative-ai" })).toEqual(SHAPES.google);
+		expect(resolveShape(undefined)).toEqual(resolveShape({ api: "some-future-api" }));
+		// Opus below 4.7 and older Sonnet downscale: 1568px family geometry under the standard 1,568-token cap
+		// (39²); only Sonnet 4.6 was billing-verified.
+		const standard = { ...SHAPES.anthropic, frameTokenEstimate: 1521 };
+		expect(resolveShape(anthropic("claude-opus-4-6"))).toEqual(standard);
+		expect(resolveShape(anthropic("claude-3-5-sonnet"))).toEqual(standard);
+		expect(resolveShape(anthropic("claude-sonnet-4-6"))).toEqual({ ...standard, frameTokensVerified: true });
+		// Kimi models resolve to 8on22-bw; GLM keeps 8on16-bw; unmeasured ids keep the API family default.
+		expect(resolveShape(compat("moonshotai/kimi-k2.6"))).toEqual(resolveShape(compat("x"), "8on22-bw"));
+		expect(resolveShape(compat("z-ai/glm-4.6v"))).toEqual(resolveShape(compat("x"), "8on16-bw"));
+		expect(resolveShape(compat("qwen/qwen3-vl"))).toEqual(SHAPES.openai);
+		expect(idealShapeVariant("qwen/qwen3-vl")).toBeUndefined();
 	});
 
 	it("lets a model's configured shape replace its model-line default, below an explicit setting", () => {
 		const gemini = { api: "google-generative-ai", id: "gemini-3.5-flash" } as const;
-		const claudeShaped = snapcompact.resolveShape({
-			...gemini,
-			snapcompactShape: { variant: "11on16-bw", frameSize: 1932 },
-		});
-		expect(claudeShaped.cellWidth).toBe(11);
-		expect(claudeShaped.cellHeight).toBe(16);
-		expect(claudeShaped.frameSize).toBe(1932);
-		// The variant's own frame size applies when none is configured.
-		expect(snapcompact.resolveShape({ ...gemini, snapcompactShape: { variant: "11on16-bw" } }).frameSize).toBe(1568);
-		// An out-of-range frame size falls back to the variant's own rather than
-		// rendering one character per frame or an unbounded PNG.
-		for (const frameSize of [4, 63, 2577, 100_000]) {
-			expect(
-				snapcompact.resolveShape({ ...gemini, snapcompactShape: { variant: "11on16-bw", frameSize } }).frameSize,
-			).toBe(1568);
-		}
-		expect(
-			snapcompact.resolveShape({ ...gemini, snapcompactShape: { variant: "11on16-bw", frameSize: 64 } }).frameSize,
-		).toBe(64);
+		const configured = (frameSize?: number) =>
+			resolveShape({ ...gemini, snapcompactShape: { variant: "11on16-bw", frameSize } });
+		expect(configured(1932)).toMatchObject({ cellWidth: 11, cellHeight: 16, frameSize: 1932 });
+		// The variant's own frame size applies when none is configured or the configured one is out of range.
+		for (const frameSize of [undefined, 4, 63, 2577, 100_000]) expect(configured(frameSize).frameSize).toBe(1568);
+		expect(configured(64).frameSize).toBe(64);
 		// Billing still follows the reader, not the borrowed shape.
-		expect(claudeShaped.frameTokenEstimate).toBe(snapcompact.resolveShape(gemini).frameTokenEstimate);
+		expect(configured(1932).frameTokenEstimate).toBe(resolveShape(gemini).frameTokenEstimate);
 		// An unknown variant leaves the model-line default; an explicit setting wins over the model.
-		expect(snapcompact.resolveShape({ ...gemini, snapcompactShape: { variant: "nope" } })).toEqual(
-			snapcompact.resolveShape(gemini),
-		);
-		expect(
-			snapcompact.resolveShape({ ...gemini, snapcompactShape: { variant: "11on16-bw" } }, "8on22-bw").cellWidth,
-		).toBe(8);
+		expect(resolveShape({ ...gemini, snapcompactShape: { variant: "nope" } })).toEqual(resolveShape(gemini));
+		expect(resolveShape({ ...gemini, snapcompactShape: { variant: "11on16-bw" } }, "8on22-bw").cellWidth).toBe(8);
 	});
 
-	it("detects the ideal shape from the model id across gateways", () => {
-		// A high-res Claude served through an OpenAI-compatible gateway keeps
-		// its own geometry (tracked 8x13), its 1932px frame, and Anthropic's
-		// billing (69² 28px patches); the gateway only adds its detail hint.
-		const claudeViaOpenRouter = snapcompact.resolveShape({
-			api: "openai-completions",
-			id: "anthropic/claude-fable-5",
-		});
-		expect(claudeViaOpenRouter.font).toBe("8x13");
-		expect(claudeViaOpenRouter.cellWidth).toBe(11); // extra tracking
-		expect(claudeViaOpenRouter.frameSize).toBe(1932);
-		expect(claudeViaOpenRouter.frameTokenEstimate).toBe(4761);
-		expect(claudeViaOpenRouter.imageDetail).toBe("original");
-
-		// Claude on Vertex must not inherit the Gemini shape or Gemini's fixed
-		// per-image price.
-		const claudeOnVertex = snapcompact.resolveShape({ api: "google-vertex", id: "claude-fable-5@20250929" });
-		expect(claudeOnVertex.font).toBe("8x13");
-		expect(claudeOnVertex.cellWidth).toBe(11);
-		expect(claudeOnVertex.frameSize).toBe(1932);
-		expect(claudeOnVertex.frameTokenEstimate).toBe(4761);
-
-		// High-res frames are reserved for the lines that read them natively;
-		// older Claude lines keep the safe 1568px family default.
-		expect(snapcompact.resolveShape({ api: "anthropic-messages", id: "claude-opus-4-8" }).frameSize).toBe(1932);
-		expect(snapcompact.resolveShape({ api: "anthropic-messages", id: "anthropic--claude-4.8-opus" }).frameSize).toBe(
-			1932,
-		);
-		expect(snapcompact.resolveShape({ api: "anthropic-messages", id: "claude-opus-4-10" }).frameSize).toBe(1932);
-		// Versionless Fable/Mythos aliases (bundled `claude-fable-latest`) never
-		// parse a numeric version but still read the high-res tier by name (#8257).
-		expect(
-			snapcompact.resolveShape({ api: "openai-completions", id: "anthropic/claude-fable-latest" }).frameSize,
-		).toBe(1932);
-		expect(
-			snapcompact.resolveShape({ api: "openai-completions", id: "~anthropic/claude-fable-latest" }).frameSize,
-		).toBe(1932);
-		// Opus 5+ shares the Anthropic visual-token cap, so it stays on the
-		// high-res tier rather than falling back to the 1568px default (#8256).
-		expect(snapcompact.resolveShape({ api: "anthropic-messages", id: "claude-opus-5" }).frameSize).toBe(1932);
-		expect(snapcompact.resolveShape({ api: "anthropic-messages", id: "claude-opus-6" }).frameSize).toBe(1932);
-		// Mixed-case gateway ids matched the pre-catalog-parser /i regex; the
-		// parser input is normalized so they stay on the high-res tier.
-		expect(snapcompact.resolveShape({ api: "anthropic-messages", id: "CLAUDE-OPUS-5" }).frameSize).toBe(1932);
-		// Minor versions past the old 9.10 semver-table bound must not fall
-		// back to the 1568px default (same staleness class as #8256).
-		expect(snapcompact.resolveShape({ api: "anthropic-messages", id: "claude-opus-5-11" }).frameSize).toBe(1932);
-		// Opus lines below 4.7 downscale, so they keep the 1568px family
-		// geometry, billed under the standard tier's 1,568-token cap (39²).
-		const opus46 = snapcompact.resolveShape({ api: "anthropic-messages", id: "claude-opus-4-6" });
-		expect(opus46).toEqual({ ...snapcompact.SHAPES.anthropic, frameTokenEstimate: 1521 });
-		// Older Sonnet lines share that tier but only Sonnet 4.6 was billing-verified.
-		expect(snapcompact.resolveShape({ api: "anthropic-messages", id: "claude-3-5-sonnet" })).toEqual({
-			...snapcompact.SHAPES.anthropic,
-			frameTokenEstimate: 1521,
-		});
-		expect(snapcompact.resolveShape({ api: "anthropic-messages", id: "claude-sonnet-4-6" })).toEqual({
-			...snapcompact.SHAPES.anthropic,
-			frameTokenEstimate: 1521,
-			frameTokensVerified: true,
-		});
-
-		// Gemini reads 2048px frames at the same fixed bill, single-column with
-		// extra leading (22px pitch).
-		const gemini = snapcompact.resolveShape({ api: "google-generative-ai", id: "gemini-3.5-flash" });
-		expect(gemini.frameSize).toBe(2048);
-		expect(gemini.columns).toBeUndefined();
-		expect(gemini.cellHeight).toBe(22); // extra leading
-		expect(gemini.frameTokenEstimate).toBe(1120);
-
-		// Kimi models resolve to 8on22-bw; GLM keeps 8on16-bw.
-		const kimiShape = snapcompact.resolveShape({ api: "openai-completions" }, "8on22-bw");
-		const glmShape = snapcompact.resolveShape({ api: "openai-completions" }, "8on16-bw");
-		expect(snapcompact.resolveShape({ api: "openai-completions", id: "moonshotai/kimi-k2.6" })).toEqual(kimiShape);
-		expect(snapcompact.resolveShape({ api: "openai-completions", id: "z-ai/glm-4.6v" })).toEqual(glmShape);
-
-		// Unmeasured model ids fall back to the API family default shape and,
-		// without a catalog image rule, to the wire family's billing.
-		expect(snapcompact.resolveShape({ api: "openai-completions", id: "qwen/qwen3-vl" })).toEqual(
-			snapcompact.SHAPES.openai,
-		);
-		expect(snapcompact.idealShapeVariant("qwen/qwen3-vl")).toBeUndefined();
-
-		// An explicit variant wins over identity detection, at the variant's
-		// own research frame size.
-		const forced = snapcompact.resolveShape({ api: "anthropic-messages", id: "claude-fable-5" }, "8x8r-bw");
-		expect(forced.lineRepeat).toBe(2);
-		expect(forced.frameSize).toBe(1568);
+	it("renders frames no wider than the host's image edge", async () => {
+		const shape = resolveShape(cursor("claude-opus-5-high"));
+		const [frame] = await renderMany("cursor ".repeat(2000), { shape, maxFrames: 1 });
+		expect(decodePng(frame).width).toBe(1024);
+		// Targets naming only Cursor's wire reach the same backend.
+		const model = { api: "cursor-agent", id: "claude-opus-5-high" };
+		const [apiOnly] = await renderMany("cursor ".repeat(2000), { model, maxFrames: 1 });
+		expect(decodePng(apiOnly).width).toBe(1024);
 	});
 
-	it("forces a named variant and re-prices it for the provider's billing", () => {
-		// "auto" behaves exactly like no override.
-		expect(snapcompact.resolveShape({ api: "anthropic-messages" }, "auto")).toEqual(snapcompact.SHAPES.anthropic);
-
-		// Forced geometry survives; billing follows the provider, not the variant.
-		const denseOnAnthropic = snapcompact.resolveShape({ api: "anthropic-messages" }, "6x6u-sent");
-		expect(denseOnAnthropic.cellWidth).toBe(6);
-		expect(denseOnAnthropic.variant).toBe("sent");
-		expect(denseOnAnthropic.frameTokenEstimate).toBe(snapcompact.SHAPES.anthropic.frameTokenEstimate);
-		expect(denseOnAnthropic.imageDetail).toBeUndefined();
-
-		const repeatedOnOpenai = snapcompact.resolveShape({ api: "openai-responses" }, "8x8r-bw");
-		expect(repeatedOnOpenai.lineRepeat).toBe(2);
-		expect(repeatedOnOpenai.frameTokenEstimate).toBe(snapcompact.SHAPES.openai.frameTokenEstimate);
-		expect(repeatedOnOpenai.imageDetail).toBe("original");
-
-		// Billing is computed for the variant's own frame size: the legacy
-		// 2576px frame caps out Anthropic's visual-token budget but stays at
-		// Gemini's fixed per-image price.
-		const legacyOnGoogle = snapcompact.resolveShape({ api: "google-generative-ai" }, "5x8-bw");
-		expect(legacyOnGoogle.frameSize).toBe(2576);
-		expect(legacyOnGoogle.frameTokenEstimate).toBe(snapcompact.SHAPES.google.frameTokenEstimate);
-		const legacyOnAnthropic = snapcompact.resolveShape({ api: "anthropic-messages" }, "5x8-bw");
-		expect(legacyOnAnthropic.frameTokenEstimate).toBe(69 * 69);
-	});
-
-	it("renders frames no wider than the host's image edge, priced at that size", async () => {
-		// Cursor fits Claude and GPT images into 1024×1024 before the model reads them.
-		const claude = snapcompact.resolveShape({ provider: "cursor", api: "cursor-agent", id: "claude-opus-5-high" });
-		expect(claude).toMatchObject({ cellWidth: 11, frameSize: 1024, frameTokenEstimate: 37 * 37 });
-		const gpt = snapcompact.resolveShape({ provider: "cursor", api: "cursor-agent", id: "gpt-5.4-nano" });
-		expect(gpt).toMatchObject({ cellHeight: 22, frameSize: 1024, frameTokenEstimate: Math.ceil(32 * 32 * 1.2) });
-		expect(
-			snapcompact.resolveShape({ provider: "cursor", api: "cursor-agent", id: "claude-opus-5-high" }, "5x8-bw")
-				.frameSize,
-		).toBe(1024);
-		const [frame] = await snapcompact.renderMany("cursor ".repeat(2000), { shape: claude, maxFrames: 1 });
-		expect(decodePng(Buffer.from(frame.data, "base64")).width).toBe(1024);
-		// Targets naming only the host or only Cursor's wire reach the same backend.
-		expect(snapcompact.resolveShape({ provider: "cursor", id: "claude-opus-5-high" }).frameSize).toBe(1024);
-		const [apiOnly] = await snapcompact.renderMany("cursor ".repeat(2000), {
-			model: { api: "cursor-agent", id: "claude-opus-5-high" },
-			maxFrames: 1,
-		});
-		expect(decodePng(Buffer.from(apiOnly.data, "base64")).width).toBe(1024);
-
-		// Readers whose host passes images through keep their own frame size.
-		expect(
-			snapcompact.resolveShape({ provider: "cursor", api: "cursor-agent", id: "gemini-3.7-flash" }).frameSize,
-		).toBe(2048);
-		expect(
-			snapcompact.resolveShape({ provider: "anthropic", api: "anthropic-messages", id: "claude-opus-5" }),
-		).toMatchObject({ frameSize: 1932, frameTokenEstimate: 69 * 69 });
-	});
-
-	it("prices frames by the reading model's lineage, not the wire API", () => {
-		const codex = snapcompact.resolveShape({ api: "openai-codex-responses", id: "gpt-6-astra" });
-		expect(codex.frameSize).toBe(1568);
-		expect(codex.frameTokenEstimate).toBe(2882);
-		expect(codex.imageDetail).toBe("original");
-		expect(snapcompact.resolveShape({ api: "anthropic-messages", id: "claude-opus-5-5" }).frameTokenEstimate).toBe(
-			4761,
-		);
-		// The standard tier bills under its 1,568-token cap on every host.
-		for (const target of [
-			{ api: "anthropic-messages", id: "claude-opus-4-6" },
-			{ api: "openai-completions", id: "anthropic/claude-sonnet-4.6" },
-			{ api: "bedrock-converse-stream", provider: "amazon-bedrock", id: "us.anthropic.claude-haiku-4-5-v1:0" },
-		] as const) {
-			expect(snapcompact.resolveShape(target).frameTokenEstimate).toBe(1521);
-		}
-		// A forced 2576px variant is priced at its own size: 81² patches × 1.2
-		// on GPT, while the standard Claude tier still fits its cap.
-		const forcedOnCodex = snapcompact.resolveShape({ api: "openai-codex-responses", id: "gpt-6-astra" }, "5x8-bw");
-		expect(forcedOnCodex.frameTokenEstimate).toBe(Math.ceil(81 * 81 * 1.2));
-		expect(
-			snapcompact.resolveShape({ api: "anthropic-messages", id: "claude-opus-4-6" }, "5x8-bw").frameTokenEstimate,
-		).toBe(1521);
-		// Gemini 3 keeps its fixed budget behind an OpenAI-compatible gateway.
-		expect(
-			snapcompact.resolveShape({ api: "openai-completions", id: "google/gemini-3.5-flash" }).frameTokenEstimate,
-		).toBe(1120);
-		// A built model's identity wins over re-parsing its id.
-		expect(
-			snapcompact.resolveShape({
-				api: "openai-completions",
-				id: "house-vision-model",
-				identity: { class: "anthropic", family: "opus", revision: "4.6.0" },
-			}).frameTokenEstimate,
-		).toBe(1521);
-		// Unversioned Claude aliases price at the high-res tier: 56² for a 1568px frame.
-		expect(
-			snapcompact.resolveShape({ api: "openrouter", provider: "openrouter", id: "~anthropic/claude-opus-latest" })
-				.frameTokenEstimate,
-		).toBe(56 * 56);
-		// An unclassified model bills at its wire API's rule; with no rule at all it costs the ceiling.
-		expect(snapcompact.resolveShape({ api: "openai-completions", id: "qwen/qwen3-vl" }).frameTokenEstimate).toBe(
-			2882,
-		);
-		expect(snapcompact.resolveShape({ api: "some-future-api", id: "qwen/qwen3-vl" }).frameTokenEstimate).toBe(
-			snapcompact.FRAME_TOKEN_ESTIMATE,
-		);
-	});
-
-	it("plans archives at a billing-verified frame price and at least the ceiling otherwise", () => {
-		const codex = snapcompact.resolveShape({ api: "openai-codex-responses", id: "gpt-6.1-sol" });
-		expect(codex.frameTokensVerified).toBe(true);
-		expect(snapcompact.plannedFrameTokens(codex)).toBe(2882);
-		expect(snapcompact.plannedFrameTokens({ ...codex, frameTokensVerified: false })).toBe(
-			snapcompact.FRAME_TOKEN_ESTIMATE,
-		);
-		expect(
-			snapcompact.plannedFrameTokens(snapcompact.resolveShape({ api: "anthropic-messages", id: "claude-opus-5-5" })),
-		).toBe(4761);
-		// Same 2,882 price, but Grok 4.5 is priced by the OpenAI-wire fallback and Opus 4.6 by the standard tier.
-		const grok = snapcompact.resolveShape({ api: "openai-responses", provider: "xai", id: "grok-4.5" });
-		expect(grok.frameTokenEstimate).toBe(2882);
-		expect(grok.frameTokensVerified).toBeUndefined();
-		expect(snapcompact.plannedFrameTokens(grok)).toBe(snapcompact.FRAME_TOKEN_ESTIMATE);
-		// Grok 4.7's own rule is verified at its frame price.
-		expect(
-			snapcompact.plannedFrameTokens(
-				snapcompact.resolveShape({ api: "openai-responses", provider: "xai", id: "grok-4.7" }),
-			),
-		).toBe(2442);
+	it.each<[ShapeTarget, ShapeVariantName | undefined, number]>([
+		[{ api: "openai-codex-responses", id: "gpt-6.1-sol" }, undefined, 2882],
+		[anthropic("claude-opus-5-5"), undefined, 4761],
+		// Grok 4.5 matches Sol's price only through the unverified OpenAI-wire fallback; Grok 4.7's own rule is verified.
+		[{ api: "openai-responses", provider: "xai", id: "grok-4.5" }, undefined, FRAME_TOKEN_ESTIMATE],
+		[{ api: "openai-responses", provider: "xai", id: "grok-4.7" }, undefined, 2442],
 		// DeepSeek V4.1 Flash via OpenRouter: its own verified rule, not the Anthropic-wire fallback's 3,136.
-		expect(
-			snapcompact.plannedFrameTokens(
-				snapcompact.resolveShape(getBundledModel("openrouter", "deepseek/deepseek-v4.1-flash-1017")),
-			),
-		).toBe(994);
-		expect(
-			snapcompact.plannedFrameTokens(snapcompact.resolveShape({ api: "anthropic-messages", id: "claude-opus-4-6" })),
-		).toBe(snapcompact.FRAME_TOKEN_ESTIMATE);
+		[getBundledModel("openrouter", "deepseek/deepseek-v4.1-flash-1017"), undefined, 994],
+		[anthropic("claude-opus-4-6"), undefined, FRAME_TOKEN_ESTIMATE],
 		// A forced 2576px shape bills above the ceiling, verified or not.
-		const forced = Math.ceil(81 * 81 * 1.2);
-		expect(
-			snapcompact.plannedFrameTokens(
-				snapcompact.resolveShape({ api: "openai-codex-responses", id: "gpt-6.1-sol" }, "5x8-bw"),
-			),
-		).toBe(forced);
-		expect(
-			snapcompact.plannedFrameTokens(
-				snapcompact.resolveShape({ api: "openai-responses", provider: "xai", id: "grok-4.5" }, "5x8-bw"),
-			),
-		).toBe(forced);
+		[{ api: "openai-codex-responses", id: "gpt-6.1-sol" }, "5x8-bw", gpt2576],
+		[{ api: "openai-responses", provider: "xai", id: "grok-4.5" }, "5x8-bw", gpt2576],
+	])("plans %j (variant %s) at its verified frame price, else at least the ceiling", (target, variant, tokens) => {
+		expect(plannedFrameTokens(resolveShape(target, variant))).toBe(tokens);
+	});
+
+	it("plans unverified prices at the ceiling", () => {
+		const sol = resolveShape({ api: "openai-codex-responses", id: "gpt-6.1-sol" });
+		expect(sol.frameTokensVerified).toBe(true);
+		expect(plannedFrameTokens({ ...sol, frameTokensVerified: false })).toBe(FRAME_TOKEN_ESTIMATE);
+		const grok = resolveShape({ api: "openai-responses", provider: "xai", id: "grok-4.5" });
+		expect(grok).toMatchObject({ frameTokenEstimate: 2882 });
+		expect(grok.frameTokensVerified).toBeUndefined();
 	});
 
 	it("every catalog variant resolves to a complete, renderable shape", () => {
-		for (const name of snapcompact.SHAPE_VARIANT_NAMES) {
-			expect(snapcompact.isShapeVariantName(name)).toBe(true);
-			expect(snapcompact.isShape(snapcompact.resolveShape({ api: "openai-responses" }, name))).toBe(true);
-			expect(snapcompact.isShape(snapcompact.resolveShape(undefined, name))).toBe(true);
+		for (const name of SHAPE_VARIANT_NAMES) {
+			expect(isShapeVariantName(name)).toBe(true);
+			expect(isShape(resolveShape({ api: "openai-responses" }, name))).toBe(true);
+			expect(isShape(resolveShape(undefined, name))).toBe(true);
 		}
-		expect(snapcompact.isShapeVariantName("auto")).toBe(false);
-		expect(snapcompact.isShapeVariantName("6x10-sent")).toBe(false);
+		expect(isShapeVariantName("auto")).toBe(false);
+		expect(isShapeVariantName("6x10-sent")).toBe(false);
+		// The research winners are registered at their 1568px research frame size.
+		const winners = [
+			"6x12-dim",
+			"8x13-bw",
+			"8on16-bw",
+			"doc-8on16-bw",
+			"doc-8on16-sent",
+			"doc-8on16-sent-dim",
+		] as const;
+		for (const name of winners) {
+			expect(SHAPE_VARIANT_NAMES).toContain(name);
+			expect(resolveShape(undefined, name).frameSize).toBe(1568);
+		}
 	});
 
 	it("recognizes complete shape overrides and rejects malformed ones", () => {
-		expect(snapcompact.isShape(snapcompact.SHAPES.openai)).toBe(true);
-		expect(snapcompact.isShape({ ...snapcompact.SHAPES.openai, cellWidth: 0 })).toBe(false);
-		expect(snapcompact.isShape({ ...snapcompact.SHAPES.openai, variant: "color" })).toBe(false);
-		expect(snapcompact.isShape({ ...snapcompact.SHAPES.openai, imageDetail: "original" })).toBe(true);
+		expect(isShape(SHAPES.openai)).toBe(true);
+		expect(isShape({ ...SHAPES.openai, imageDetail: "original" })).toBe(true);
+		expect(isShape({ ...SHAPES.openai, cellWidth: 0 })).toBe(false);
+		expect(isShape({ ...SHAPES.openai, variant: "color" })).toBe(false);
+		const doc = resolveShape(undefined, "doc-8on16-sent-dim");
+		expect(isShape({ ...doc, columns: 1 })).toBe(true);
+		expect(isShape({ ...doc, columns: 3 })).toBe(false);
+		expect(isShape({ ...doc, wideCells: "no" })).toBe(false);
+		expect(isShape({ ...doc, stopwordDim: 1 })).toBe(false);
 	});
 
-	it("keeps bitmap shapes render-safe via Silver fallback while CJK-heavy auto archives use Silver", () => {
-		const cjkHeavyText = "こんにちは 你好 안녕 世界 한국어";
-		const silver = snapcompact.resolveShape({ api: "anthropic-messages" }, "silver16-bw");
-
-		expect(snapcompact.scanRenderability(cjkHeavyText).isSafe).toBe(true);
-		expect(snapcompact.scanRenderability(cjkHeavyText, { shape: silver }).isSafe).toBe(true);
-		expect(snapcompact.normalize(cjkHeavyText)).toBe(cjkHeavyText);
-		expect(snapcompact.normalize(cjkHeavyText, { shape: silver })).toBe(cjkHeavyText);
-		expect(snapcompact.resolveShapeForText(cjkHeavyText, { api: "anthropic-messages" }, "auto")).toEqual(silver);
-	});
-
-	it("keeps ASCII-heavy auto archives on the provider/model shape", () => {
-		const model = { api: "openai-responses" as const, id: "gpt-5.5" };
-		const expected = snapcompact.resolveShape(model, "auto");
-		const actual = snapcompact.resolveShapeForText(
-			"function render(value: string) { return value.trim().toLowerCase(); }",
-			model,
-			"auto",
-		);
-
-		expect(actual).toEqual(expected);
-		expect(actual.font).not.toBe("silver");
-	});
-
-	it("respects explicit non-auto variants even for CJK-heavy text", () => {
-		const model = { api: "anthropic-messages" as const };
-		const expected = snapcompact.resolveShape(model, "8on16-bw");
-		const actual = snapcompact.resolveShapeForText("こんにちは 你好 안녕 世界 한국어", model, "8on16-bw");
-
-		expect(actual).toEqual(expected);
-		expect(actual.font).not.toBe("silver");
-	});
-
-	it("reports unsupported CJK ideographs unsafe even with the Silver shape selected", () => {
-		const silver = snapcompact.resolveShape(undefined, "silver16-bw");
-		const res = snapcompact.scanRenderability("\u{31350}".repeat(12), { shape: silver });
-
-		expect(res.isSafe).toBe(false);
-		expect(res.unrenderableRatio).toBe(1);
+	it("gives CJK-heavy text more room between rows only in auto mode", () => {
+		const cjk = "こんにちは 你好 안녕 世界 한국어";
+		const model = { api: "anthropic-messages" } as const;
+		expect(geometry(resolveShapeForText(cjk, model), 1568)).toEqual({ cols: 98, rows: 71, capacity: 6958 });
+		const configured = { ...model, snapcompactShape: { variant: "8on22-bw", frameSize: 1024 } };
+		expect(resolveShapeForText(cjk, configured)).toMatchObject({ cellWidth: 8, frameSize: 1024 });
+		// Explicit variants win even for CJK; ASCII auto archives keep the provider/model shape.
+		expect(resolveShapeForText(cjk, model, "8on16-bw")).toEqual(resolveShape(model, "8on16-bw"));
+		const gpt = { api: "openai-responses", id: "gpt-5.5" } as const;
+		const ascii = "function render(value: string) { return value.trim().toLowerCase(); }";
+		expect(resolveShapeForText(ascii, gpt, "auto")).toEqual(resolveShape(gpt, "auto"));
 	});
 
 	it("images forwards the per-frame detail hint", () => {
-		const archive: snapcompact.Archive = {
-			frames: [
-				{ data: "ZmFrZQ==", mimeType: "image/png", cols: 10, rows: 10, chars: 5, detail: "original" },
-				{ data: "ZmFrZTI=", mimeType: "image/png", cols: 10, rows: 10, chars: 5 },
-			],
-			totalChars: 10,
-			truncatedChars: 0,
-		};
-		const [withDetail, without] = snapcompact.images(archive);
+		const archive = { frames: [{ ...FRAME, detail: "original" as const }, FRAME], totalChars: 20, truncatedChars: 0 };
+		const [withDetail, without] = images(archive);
 		expect(withDetail.detail).toBe("original");
 		expect("detail" in without).toBe(false);
 	});
@@ -690,963 +553,544 @@ describe("shape resolution", () => {
 
 describe("render", () => {
 	it("produces an indexed PNG of the declared geometry with sentence-cycled ink (legacy 5x8)", async () => {
-		const geometry = snapcompact.geometry(snapcompact.SHAPES.legacy, TEST_FRAME_SIZE);
-		expect(geometry).toEqual({ cols: 64, rows: 40, capacity: 2560 });
-
-		const frame = await snapcompact.render(
-			"First sentence here. Second one differs.",
-			snapcompact.SHAPES.legacy,
-			TEST_FRAME_SIZE,
-		);
-		expect(frame.cols).toBe(64);
-		expect(frame.rows).toBe(40);
-		expect(frame.chars).toBe(40);
-
-		const decoded = decodePng(Buffer.from(frame.data, "base64"));
-		expect(decoded.width).toBe(TEST_FRAME_SIZE);
+		expect(geometry(SHAPES.legacy, SIZE)).toEqual({ cols: 64, rows: 40, capacity: 2560 });
+		const frame = await render("First sentence here. Second one differs.", SHAPES.legacy, SIZE);
+		expect(frame).toMatchObject({ cols: 64, rows: 40, chars: 40 });
+		const decoded = decodePng(frame);
 		// A short page stays compact without creating a subminimum image.
-		expect(decoded.height).toBe(64);
-		expect(decoded.colorType).toBe(3); // indexed color
-
-		// Two sentences → glyphs printed in ink 1 then ink 2; background stays 0.
-		const used = new Set(decoded.pixels);
-		expect(used.has(1)).toBe(true);
-		expect(used.has(2)).toBe(true);
-		expect(used.has(3)).toBe(false);
+		expect(decoded).toMatchObject({ width: SIZE, height: 64 });
+		expect(decoded.pixels.some(rgb => rgb >> 16 > (rgb & 255))).toBe(true);
+		expect(decoded.pixels.some(rgb => ((rgb >> 8) & 255) > (rgb & 255))).toBe(true);
 	});
 
 	it("pads a short final page without altering the printed rows", async () => {
-		const shape = snapcompact.resolveShape(undefined, "8on22-bw");
-		const [last] = await snapcompact.renderMany("x".repeat(83), { shape });
-		const short = decodePng(Buffer.from(last.data, "base64"));
-		const full = await snapcompact.render("x".repeat(83) + " ".repeat(113) + "y".repeat(400), shape);
-		const longer = decodePng(Buffer.from(full.data, "base64"));
-		expect(short.width).toBe(1568);
-		expect(short.height).toBe(64);
+		const shape = resolveShape(undefined, "8on22-bw");
+		const [last] = await renderMany("x".repeat(83), { shape });
+		const short = decodePng(last);
+		const longer = decodePng(await render("x".repeat(83) + " ".repeat(113) + "y".repeat(400), shape));
+		expect(short).toMatchObject({ width: 1568, height: 64 });
 		expect(longer.height).toBe(88);
 		expect(short.pixels.subarray(0, 22 * short.width)).toEqual(longer.pixels.subarray(0, 22 * short.width));
-		expect(short.pixels.subarray(22 * short.width).every(pixel => pixel === 0)).toBe(true);
+		expect(short.pixels.subarray(22 * short.width).every(pixel => pixel === WHITE)).toBe(true);
 	});
 
-	it("leaves the repeated-row highlight out of padding", async () => {
-		const shape = snapcompact.resolveShape(undefined, "8x8r-bw");
-		const frame = await snapcompact.render("x", shape);
-		const decoded = decodePng(Buffer.from(frame.data, "base64"));
-		expect(decoded.height).toBe(64);
-		expect(decoded.pixels.subarray(8 * decoded.width, 16 * decoded.width).includes(8)).toBe(true);
-		expect(decoded.pixels.subarray(16 * decoded.width).every(pixel => pixel === 0)).toBe(true);
+	it("packs antialiased black ink at two bits even when scanlines need padding", async () => {
+		const png = decodePng(await render("█Hello! █Again.", resolveShape(undefined, "8on16-bw"), 65));
+		expect(png.depth).toBe(2);
+		expect(png.pixels[15 * 65 + 7]).toBe(0);
+		expect(png.pixels[31 * 65 + 7]).toBe(0);
+		expect(png.pixels[15 * 65 + 64]).toBe(WHITE);
+		expect(png.pixels.some(rgb => rgb !== 0 && rgb !== WHITE)).toBe(true);
 	});
 
-	it("renders the repeated grid with doubled lines, black ink, and highlight bands", async () => {
-		const repeated = snapcompact.resolveShape({ api: "anthropic-messages" }, "8x8r-bw");
-		const geometry = snapcompact.geometry(repeated, TEST_FRAME_SIZE);
-		expect(geometry).toEqual({ cols: 40, rows: 20, capacity: 800 });
-
-		const frame = await snapcompact.render("Hello world. Again.", repeated, TEST_FRAME_SIZE);
-		const decoded = decodePng(Buffer.from(frame.data, "base64"));
-		expect(decoded.colorType).toBe(3);
-		const used = new Set(decoded.pixels);
-		expect(used.has(7)).toBe(true); // black bw ink
-		expect(used.has(8)).toBe(true); // repeat highlight band
-		expect(used.has(1)).toBe(false); // no sentence hues in bw
+	it("renders the repeated grid with highlight bands, leaving them out of padding", async () => {
+		const repeated = resolveShape({ api: "anthropic-messages" }, "8x8r-bw");
+		expect(geometry(repeated, SIZE)).toEqual({ cols: 40, rows: 20, capacity: 800 });
+		const full = decodePng(await render("Hello world. Again.", repeated, SIZE));
+		expect(full.pixels.includes(HIGHLIGHT)).toBe(true);
+		expect(full.pixels.subarray(0, 8 * full.width).some(rgb => rgb !== WHITE)).toBe(true);
+		const padded = decodePng(await render("x", repeated));
+		expect(padded.height).toBe(64);
+		expect(padded.pixels.subarray(8 * padded.width, 16 * padded.width).includes(HIGHLIGHT)).toBe(true);
+		expect(padded.pixels.subarray(16 * padded.width).every(pixel => pixel === WHITE)).toBe(true);
 	});
 
-	it("renders the anthropic default (tracked 8x13) in plain black, no dim or bands", async () => {
-		const geometry = snapcompact.geometry(snapcompact.SHAPES.anthropic, TEST_FRAME_SIZE);
-		expect(geometry).toEqual({ cols: 29, rows: 20, capacity: 580 });
-
-		const frames = await snapcompact.renderMany("Reading the films of the archive. Again.", {
-			shape: snapcompact.SHAPES.anthropic,
-			frameSize: TEST_FRAME_SIZE,
-		});
-		const decoded = decodePng(Buffer.from(frames[0].data, "base64"));
-		expect(decoded.colorType).toBe(3);
-		const used = new Set(decoded.pixels);
-		expect(used.has(7)).toBe(true); // black ink for all words
-		expect(used.has(9)).toBe(false); // tracked default does not dim stopwords
-		expect(used.has(8)).toBe(false); // no repeat highlight band
-		expect(used.has(1)).toBe(false); // no sentence hues
-	});
-
-	it("still dims stopwords on the selectable 6x12-dim variant", async () => {
-		const dim = snapcompact.resolveShape({ api: "anthropic-messages" }, "6x12-dim");
-		const frames = await snapcompact.renderMany("Reading the films of the archive. Again.", {
-			shape: dim,
-			frameSize: TEST_FRAME_SIZE,
-		});
-		const used = new Set(decodePng(Buffer.from(frames[0].data, "base64")).pixels);
-		expect(used.has(7)).toBe(true); // black ink for content words
-		expect(used.has(9)).toBe(true); // dim gray ink for stopwords ("the", "of")
-	});
-
-	it("renders a stretched shape as truecolor RGB", async () => {
-		const stretched = snapcompact.resolveShape({ api: "openai-responses" }, "6x6u-sent");
-		const frame = await snapcompact.render("Hello world.", stretched, TEST_FRAME_SIZE);
-		// IHDR color type byte: 2 = truecolor RGB (anti-aliased stretch output).
-		expect(Buffer.from(frame.data, "base64")[25]).toBe(2);
-		expect(frame.cols).toBe(Math.floor(TEST_FRAME_SIZE / 6));
-	});
-
-	it("pads stretched RGB frames as well as indexed frames", async () => {
-		const shape = snapcompact.resolveShape(undefined, "6x6u-bw");
-		const frame = await snapcompact.render("x", shape);
-		const png = Buffer.from(frame.data, "base64");
-		expect(png[25]).toBe(2);
-		expect(png.readUInt32BE(20)).toBe(64);
-	});
-
-	it("renders Silver TrueType Unicode text as truecolor RGB", async () => {
-		const silver = snapcompact.resolveShape(undefined, "silver16-bw");
-		const frame = await snapcompact.render("你好안녕", silver, 64);
-		const png = Buffer.from(frame.data, "base64");
-		expect(png[25]).toBe(2);
-		expect(png.readUInt32BE(16)).toBe(64);
-		expect(png.readUInt32BE(20)).toBe(64);
-		expect(frame.cols).toBe(4);
-		expect(frame.chars).toBe(4);
-	});
-
-	it("renders a Silver fallback glyph across two cells in a bitmap frame", async () => {
-		const bitmap = snapcompact.resolveShape(undefined, "8on16-bw"); // 8px-wide cells at 64px → cols 8
-		const frame = await snapcompact.render("你", bitmap, 64);
-		const decoded = decodePng(Buffer.from(frame.data, "base64"));
-		expect(decoded.colorType).toBe(3);
-		expect(frame.chars).toBe(1);
-		// The wide glyph fills the full two-cell (16px) span, not a single 8px cell.
-		let inkBeyondFirstCell = false;
-		for (let y = 0; y < decoded.height; y++) {
-			for (let x = 8; x < 16; x++) {
-				if (decoded.pixels[y * decoded.width + x] === 7) inkBeyondFirstCell = true;
-			}
+	it("lightens stopwords without lightening content words", async () => {
+		const shape = resolveShape(undefined, "6x12-dim");
+		const [dim] = await renderMany("the archive", { shape, frameSize: 64 });
+		const [plain] = await renderMany("the archive", { shape: { ...shape, stopwordDim: false }, frameSize: 64 });
+		const normal = decodePng(plain).pixels;
+		let changed = false;
+		for (const [i, rgb] of decodePng(dim).pixels.entries()) {
+			if (rgb === normal[i]) continue;
+			changed = true;
+			expect(i % 64).toBeLessThan(3 * shape.cellWidth);
+			expect(rgb).toBeGreaterThan(normal[i]);
 		}
-		expect(inkBeyondFirstCell).toBe(true);
+		expect(changed).toBe(true);
+	});
+
+	it("rejects unsupported text instead of returning a PNG with missing glyphs", async () => {
+		const shape = resolveShape(undefined, "cjk16-bw");
+		await expect(render("font\u{10ffff}", shape, 64)).rejects.toThrow("No installed font covers");
 	});
 
 	it("caps printed characters at frame capacity", async () => {
-		const { capacity } = snapcompact.geometry(snapcompact.SHAPES.legacy, TEST_FRAME_SIZE);
-		const frame = await snapcompact.render("x".repeat(capacity + 500), snapcompact.SHAPES.legacy, TEST_FRAME_SIZE);
-		expect(frame.chars).toBe(capacity);
+		const { capacity } = geometry(SHAPES.legacy, SIZE);
+		expect((await render("x".repeat(capacity + 500), SHAPES.legacy, SIZE)).chars).toBe(capacity);
 	});
 
 	it("fills a full pitch-black cell for the newline glyph", async () => {
 		// Legacy 5x8 cells: the glyph at row 0, col 1 spans x 5..10, y 0..8.
-		const frame = await snapcompact.render(
-			`a${snapcompact.NEWLINE_GLYPH}b`,
-			snapcompact.SHAPES.legacy,
-			TEST_FRAME_SIZE,
-		);
+		const frame = await render(`a${NEWLINE_GLYPH}b`, SHAPES.legacy, SIZE);
 		expect(frame.chars).toBe(3); // the block occupies exactly one cell
-		const decoded = decodePng(Buffer.from(frame.data, "base64"));
-		for (let y = 0; y < 8; y++) {
-			for (let x = 5; x < 10; x++) {
-				// Pitch-black ink (palette 7), even in the sentence-hue variant.
-				expect(decoded.pixels[y * decoded.width + x]).toBe(7);
-			}
-		}
+		const { pixels, width } = decodePng(frame);
+		// Pitch-black ink, even in the sentence-hue variant.
+		for (let y = 0; y < 8; y++) for (let x = 5; x < 10; x++) expect(pixels[y * width + x]).toBe(0);
 	});
 });
 
 describe("renderMany", () => {
-	it("returns no frames for empty or whitespace-only input", async () => {
-		expect(
-			await snapcompact.renderMany("", { shape: snapcompact.SHAPES.anthropic, frameSize: TEST_FRAME_SIZE }),
-		).toEqual([]);
-		expect(
-			await snapcompact.renderMany("  \n\t  ", { shape: snapcompact.SHAPES.anthropic, frameSize: TEST_FRAME_SIZE }),
-		).toEqual([]);
-		expect(snapcompact.frames("", { shape: snapcompact.SHAPES.anthropic, frameSize: TEST_FRAME_SIZE })).toBe(0);
-	});
+	const options = { shape: SHAPES.anthropic, frameSize: SIZE };
 
 	it("pages text into image blocks matching the predicted frame count", async () => {
-		const shape = snapcompact.SHAPES.anthropic;
-		const { capacity } = snapcompact.geometry(shape, TEST_FRAME_SIZE);
-
-		const short = await snapcompact.renderMany("hello world", { shape, frameSize: TEST_FRAME_SIZE });
-		expect(short).toHaveLength(1);
-		expect(short[0].type).toBe("image");
-		expect(short[0].mimeType).toBe("image/png");
-
-		const text = "x".repeat(capacity * 2 + 10);
-		const frames = await snapcompact.renderMany(text, { shape, frameSize: TEST_FRAME_SIZE });
-		expect(frames).toHaveLength(3);
-		expect(snapcompact.frames(text, { shape, frameSize: TEST_FRAME_SIZE })).toBe(3);
+		expect(await renderMany("", options)).toEqual([]);
+		expect(await renderMany("  \n\t  ", options)).toEqual([]);
+		expect(frames("", options)).toBe(0);
+		const [short] = await renderMany("hello world", options);
+		expect(short).toMatchObject({ type: "image", mimeType: "image/png" });
+		// The anthropic shape carries no detail hint.
+		expect(short.detail).toBeUndefined();
+		const text = "x".repeat(geometry(SHAPES.anthropic, SIZE).capacity * 2 + 10);
+		expect(await renderMany(text, options)).toHaveLength(3);
+		expect(frames(text, options)).toBe(3);
 	});
 
-	it("counts wide CJK as two grid cells in bitmap shapes and one in Silver", () => {
-		const bitmap = snapcompact.resolveShape(undefined, "8on16-bw"); // cols 8 (even) at 64px
-		const cap = snapcompact.geometry(bitmap, 64).capacity;
-		// Wide glyphs take two cells, so half a frame's worth of cells fits as chars.
-		expect(snapcompact.frames("你".repeat(cap / 2), { shape: bitmap, frameSize: 64 })).toBe(1);
-		expect(snapcompact.frames("你".repeat(cap / 2 + 1), { shape: bitmap, frameSize: 64 })).toBe(2);
-		// ASCII stays one cell per char on the same shape.
-		expect(snapcompact.frames("a".repeat(cap), { shape: bitmap, frameSize: 64 })).toBe(1);
-		// The square-celled Silver shape draws CJK one cell each (no doubling).
-		const silver = snapcompact.resolveShape(undefined, "silver16-bw");
-		const silverCap = snapcompact.geometry(silver, 64).capacity;
-		expect(snapcompact.frames("你".repeat(silverCap), { shape: silver, frameSize: 64 })).toBe(1);
-	});
+	it.skipIf(!scanRenderability("你").isSafe)(
+		"counts wide CJK as two cells on a narrow grid and one on a full-width grid",
+		() => {
+			const bitmap = resolveShape(undefined, "8on16-bw"); // cols 8 (even) at 64px
+			const cap = geometry(bitmap, 64).capacity;
+			// Wide glyphs take two cells, so half a frame's worth of cells fits as chars.
+			expect(frames("你".repeat(cap / 2), { shape: bitmap, frameSize: 64 })).toBe(1);
+			expect(frames("你".repeat(cap / 2 + 1), { shape: bitmap, frameSize: 64 })).toBe(2);
+			// ASCII stays one cell per char on the same shape.
+			expect(frames("a".repeat(cap), { shape: bitmap, frameSize: 64 })).toBe(1);
+			const spaced = resolveShape(undefined, "cjk16-bw");
+			const spacedCap = geometry(spaced, 64).capacity;
+			expect(frames("你".repeat(spacedCap), { shape: spaced, frameSize: 64 })).toBe(1);
+			expect(frames("你".repeat(spacedCap + 1), { shape: spaced, frameSize: 64 })).toBe(2);
+		},
+	);
 
 	it("honors maxFrames and propagates the shape's detail hint", async () => {
-		const shape = snapcompact.SHAPES.openai;
-		const { capacity } = snapcompact.geometry(shape, TEST_FRAME_SIZE);
-		const frames = await snapcompact.renderMany("x".repeat(capacity * 3), {
-			shape,
-			frameSize: TEST_FRAME_SIZE,
-			maxFrames: 2,
-		});
-		expect(frames).toHaveLength(2);
-		// The openai shape carries imageDetail: "original"; anthropic carries none.
-		expect(frames[0].detail).toBe("original");
-		const bw = await snapcompact.renderMany("hi", {
-			shape: snapcompact.SHAPES.anthropic,
-			frameSize: TEST_FRAME_SIZE,
-		});
-		expect(bw[0].detail).toBeUndefined();
+		const shape = SHAPES.openai;
+		const text = "x".repeat(geometry(shape, SIZE).capacity * 3);
+		const rendered = await renderMany(text, { shape, frameSize: SIZE, maxFrames: 2 });
+		expect(rendered).toHaveLength(2);
+		expect(rendered[0].detail).toBe("original");
 	});
 });
 
 describe("serializeConversation", () => {
-	it("truncates oversized tool results keeping head and tail", () => {
-		const text = `HEAD-${"x".repeat(5000)}-TAIL`;
-		const out = snapcompact.serializeConversation([createToolResultMessage(text)]);
-		// Default cap 2000 at 0.6 head ratio: 1200 head + 800 tail survive.
-		expect(out).toContain("<out>");
-		expect(out).toContain("HEAD-");
-		expect(out).toContain("[…3010ch elided…]");
-		expect(out.endsWith(`-TAIL${snapcompact.DIM_OFF}\n</out>`)).toBe(true);
+	const raw = { dimToolResults: false };
+	const readA = call("c1", "read", { path: "a.ts" });
+
+	it("renders compact role headings, merging consecutive same-role blocks and tool calls", () => {
+		expect(serializeConversation([user("do the thing"), assistant([say("done")])])).toBe(
+			"¶user:do the thing\n\n¶ai:done",
+		);
+		const sameRole = [user("hello"), user("world"), assistant([say("hi")]), assistant([say("there")])];
+		expect(serializeConversation(sameRole)).toBe("¶user:hello\nworld\n\n¶ai:hi\nthere");
+		const calls = [assistant([readA, call("c2", "read", { path: "b.ts" })])];
+		expect(serializeConversation(calls)).toBe('¶call:read(path="a.ts")\nread(path="b.ts")');
+		// An orphan tool result (call outside the window) renders standalone.
+		expect(serializeConversation([toolResult("ok")], raw)).toBe("¶call:\n<out>\nok\n</out>");
+		// Tool-result bodies are dimmed by default; stray toggles in content cannot forge a dim span.
+		expect(serializeConversation([user(`hello ${DIM_ON}world`), toolResult("ok")])).toBe(
+			`¶user:hello world\n\n¶call:\n<out>\n${DIM_ON}ok${DIM_OFF}\n</out>`,
+		);
 	});
 
-	it("honors configured budgets; Infinity disables a cap", () => {
+	it("merges a tool call with its paired result, intent as a // comment", () => {
+		const paired = [
+			assistant([call("c1", "bash", { [INTENT_FIELD]: "Running tests", command: "bun test" })]),
+			toolResult("3 pass", { toolCallId: "c1" }),
+		];
+		expect(serializeConversation(paired, raw)).toBe(
+			'¶call:bash(command="bun test")//Running tests\n<out>\n3 pass\n</out>',
+		);
+		// The harness-derived intent wins over the raw intent arg, with newlines squashed.
+		const derived = {
+			...call("c1", "bash", { [INTENT_FIELD]: "raw arg", command: "ls" }),
+			intent: "Derived\nintent  line",
+		};
+		expect(serializeConversation([assistant([derived])])).toBe('¶call:bash(command="ls")//Derived intent line');
+		// Text before and after a call stays split around it; blank text/thinking blocks emit no heading.
+		const ordered = [assistant([say("before"), readA, say("after")]), toolResult("file body", { toolCallId: "c1" })];
+		expect(serializeConversation(ordered, raw)).toBe(
+			'¶ai:before\n\n¶call:read(path="a.ts")\n<out>\nfile body\n</out>\n\n¶ai:after',
+		);
+		const blank = [assistant([think("   "), say(""), readA]), toolResult("body", { toolCallId: "c1" })];
+		expect(serializeConversation(blank, raw)).toBe('¶call:read(path="a.ts")\n<out>\nbody\n</out>');
+	});
+
+	it("folds thinking into its own sections, dropped when includeThinking is false", () => {
+		const turn = [assistant([think("weigh options"), say("the answer")])];
+		expect(serializeConversation(turn)).toBe("¶think:weigh options\n\n¶ai:the answer");
+		expect(serializeConversation(turn, { includeThinking: false })).toBe("¶ai:the answer");
+		const thinkingOnly = [assistant([think("plan first"), readA])];
+		expect(serializeConversation(thinkingOnly)).toBe('¶think:plan first\n\n¶call:read(path="a.ts")');
+	});
+
+	it("skips tool call/result pairs flagged useless without splitting the prose around them", () => {
+		const drop = call("c-drop", "search", { pattern: "zzz_nothing" });
+		const useless = toolResult("No matches found", { toolCallId: "c-drop", useless: true });
+		expect(serializeConversation([assistant([say("before"), drop, say("after")]), useless])).toBe(
+			"¶ai:before\nafter",
+		);
+		const mixed = [
+			assistant([call("c-keep", "search", { pattern: "alpha" }), drop]),
+			toolResult("alpha match found", { toolCallId: "c-keep" }),
+			useless,
+		];
+		expect(serializeConversation(mixed, raw)).toBe('¶call:search(pattern="alpha")\n<out>\nalpha match found\n</out>');
+	});
+
+	it("truncates oversized tool results keeping head and tail at configured budgets", () => {
+		// Default cap 2000 at 0.6 head ratio: 1200 head + 800 tail survive.
+		const out = serializeConversation([toolResult(`HEAD-${"x".repeat(5000)}-TAIL`)]);
+		expect(out).toStartWith(`¶call:\n<out>\n${DIM_ON}HEAD-`);
+		expect(out).toContain("[…3010ch elided…]");
+		expect(out).toEndWith(`-TAIL${DIM_OFF}\n</out>`);
 		const text = "a".repeat(100);
-		const tight = snapcompact.serializeConversation([createToolResultMessage(text)], {
-			toolResultMaxChars: 10,
-			truncateHeadRatio: 0.5,
-		});
+		const tight = serializeConversation([toolResult(text)], { toolResultMaxChars: 10, truncateHeadRatio: 0.5 });
 		expect(tight).toContain("[…90ch elided…]");
-		const off = snapcompact.serializeConversation([createToolResultMessage(text)], {
-			toolResultMaxChars: Number.POSITIVE_INFINITY,
-		});
+		// Infinity disables the cap.
+		const off = serializeConversation([toolResult(text)], { toolResultMaxChars: Number.POSITIVE_INFINITY });
 		expect(off).toContain(text);
 	});
 
-	it("caps oversized tool-call argument values without touching small ones", () => {
-		const out = snapcompact.serializeConversation([
-			createAssistantMessage([
-				{ type: "toolCall", id: "c1", name: "write", arguments: { path: "a.ts", content: "y".repeat(3000) } },
-			]),
-		]);
+	it("caps oversized tool-call argument values and the whole argument list per call", () => {
 		// JSON-encoded content is 3002 chars; per-value cap 500 elides 2502.
-		expect(out).toContain('write(path="a.ts", content=');
-		expect(out).toContain("[…2502ch elided…]");
-	});
-
-	it("caps the whole serialized argument list per call", () => {
-		const args: Record<string, unknown> = {};
-		for (let i = 0; i < 10; i++) args[`arg${i}`] = "z".repeat(400);
-		const out = snapcompact.serializeConversation([
-			createAssistantMessage([{ type: "toolCall", id: "c1", name: "tool", arguments: args }]),
+		const write = serializeConversation([
+			assistant([call("c1", "write", { path: "a.ts", content: "y".repeat(3000) })]),
 		]);
-		expect(out).toContain("arg0=");
-		expect(out).toContain("ch elided");
+		expect(write).toContain('write(path="a.ts", content=');
+		expect(write).toContain("[…2502ch elided…]");
 		// 10 values x ~400 chars collapse to the 2000-char call budget plus markers.
-		expect(out.length).toBeLessThan(2200);
-	});
-
-	it("renders roles with compact inline headings", () => {
-		const out = snapcompact.serializeConversation([
-			createUserMessage("do the thing"),
-			createAssistantMessage([{ type: "text", text: "done" }]),
-		]);
-		expect(out).toBe("¶user:do the thing\n\n¶ai:done");
-	});
-
-	it("merges a tool call with its paired result into one block, intent as a // comment", () => {
-		const out = snapcompact.serializeConversation(
-			[
-				createAssistantMessage([
-					{
-						type: "toolCall",
-						id: "c1",
-						name: "bash",
-						arguments: { [INTENT_FIELD]: "Running tests", command: "bun test" },
-					},
-				]),
-				{ ...createToolResultMessage("3 pass"), toolCallId: "c1" } as Message,
-			],
-			{ dimToolResults: false },
-		);
-		expect(out).toBe('¶call:bash(command="bun test")//Running tests\n<out>\n3 pass\n</out>');
-	});
-
-	it("prefers the harness-derived intent over the raw intent arg and squashes newlines", () => {
-		const out = snapcompact.serializeConversation([
-			createAssistantMessage([
-				{
-					type: "toolCall",
-					id: "c1",
-					name: "bash",
-					arguments: { [INTENT_FIELD]: "raw arg", command: "ls" },
-					intent: "Derived\nintent  line",
-				},
-			]),
-		]);
-		expect(out).toContain("//Derived intent line");
-		expect(out).not.toContain("raw arg");
-		expect(out).not.toContain(`${INTENT_FIELD}=`);
-	});
-
-	it("folds thinking into separate sections above the text", () => {
-		const out = snapcompact.serializeConversation([
-			createAssistantMessage([
-				{ type: "thinking", thinking: "weigh options" },
-				{ type: "text", text: "the answer" },
-			]),
-		]);
-		expect(out).toBe("¶think:weigh options\n\n¶ai:the answer");
-	});
-
-	it("drops ¶think reasoning sections when includeThinking is false but keeps the reply", () => {
-		const out = snapcompact.serializeConversation(
-			[
-				createAssistantMessage([
-					{ type: "thinking", thinking: "private chain of thought" },
-					{ type: "text", text: "the answer" },
-				]),
-			],
-			{ includeThinking: false },
-		);
-		expect(out).not.toContain("¶think:");
-		expect(out).not.toContain("private chain of thought");
-		expect(out).toBe("¶ai:the answer");
-	});
-
-	it("gives a thinking-only turn its own heading before the tool calls", () => {
-		const out = snapcompact.serializeConversation([
-			createAssistantMessage([
-				{ type: "thinking", thinking: "plan first" },
-				{ type: "toolCall", id: "c1", name: "read", arguments: { path: "a.ts" } },
-			]),
-		]);
-		expect(out).toBe('¶think:plan first\n\n¶call:read(path="a.ts")');
-	});
-
-	it("renders an orphan tool result (call outside the window) standalone", () => {
-		const out = snapcompact.serializeConversation([createToolResultMessage("ok")], { dimToolResults: false });
-		expect(out).toBe("¶call:\n<out>\nok\n</out>");
-	});
-
-	it("preserves content order: text before and after a tool call stay split around it", () => {
-		const out = snapcompact.serializeConversation(
-			[
-				createAssistantMessage([
-					{ type: "text", text: "before" },
-					{ type: "toolCall", id: "c1", name: "read", arguments: { path: "a.ts" } },
-					{ type: "text", text: "after" },
-				]),
-				{ ...createToolResultMessage("file body"), toolCallId: "c1" } as Message,
-			],
-			{ dimToolResults: false },
-		);
-		expect(out).toBe('¶ai:before\n\n¶call:read(path="a.ts")\n<out>\nfile body\n</out>\n\n¶ai:after');
-	});
-
-	it("does not split assistant prose around a useless tool call", () => {
-		const out = snapcompact.serializeConversation([
-			createAssistantMessage([
-				{ type: "text", text: "before" },
-				{ type: "toolCall", id: "c-drop", name: "search", arguments: { pattern: "zzz" } },
-				{ type: "text", text: "after" },
-			]),
-			{ ...createToolResultMessage("No matches found"), toolCallId: "c-drop", useless: true } as Message,
-		]);
-		// The useless call vanishes and its surrounding prose stays in one block.
-		expect(out).toBe("¶ai:before\nafter");
-	});
-
-	it("drops blank text/thinking blocks instead of emitting an empty assistant heading", () => {
-		const out = snapcompact.serializeConversation(
-			[
-				createAssistantMessage([
-					{ type: "thinking", thinking: "   " },
-					{ type: "text", text: "" },
-					{ type: "toolCall", id: "c1", name: "read", arguments: { path: "a.ts" } },
-				]),
-				{ ...createToolResultMessage("body"), toolCallId: "c1" } as Message,
-			],
-			{ dimToolResults: false },
-		);
-		expect(out).toBe('¶call:read(path="a.ts")\n<out>\nbody\n</out>');
-		expect(out).not.toContain("¶ai:");
-	});
-
-	it("wraps tool-result bodies in dim toggles by default and strips stray toggles from content", () => {
-		const out = snapcompact.serializeConversation([
-			createUserMessage(`hello ${snapcompact.DIM_ON}world`),
-			createToolResultMessage("ok"),
-		]);
-		expect(out).toContain(`<out>\n${snapcompact.DIM_ON}ok${snapcompact.DIM_OFF}\n</out>`);
-		// A stray toggle in user content cannot forge a dim span.
-		expect(out).toContain("¶user:hello world");
-	});
-
-	it("skips tool call/result pairs flagged useless", () => {
-		const out = snapcompact.serializeConversation([
-			createAssistantMessage([
-				{ type: "toolCall", id: "c-keep", name: "search", arguments: { pattern: "alpha" } },
-				{ type: "toolCall", id: "c-drop", name: "search", arguments: { pattern: "zzz_nothing" } },
-			]),
-			{ ...createToolResultMessage("alpha match found"), toolCallId: "c-keep" } as Message,
-			{ ...createToolResultMessage("No matches found"), toolCallId: "c-drop", useless: true } as Message,
-		]);
-		expect(out).toContain('pattern="alpha"');
-		expect(out).toContain("alpha match found");
-		expect(out).not.toContain("zzz_nothing");
-		expect(out).not.toContain("No matches found");
-	});
-
-	it("merges consecutive blocks of the same role", () => {
-		const out = snapcompact.serializeConversation([
-			createUserMessage("hello"),
-			createUserMessage("world"),
-			createAssistantMessage([{ type: "text", text: "hi" }]),
-			createAssistantMessage([{ type: "text", text: "there" }]),
-		]);
-		expect(out).toBe("¶user:hello\nworld\n\n¶ai:hi\nthere");
-	});
-
-	it("merges consecutive tool calls under a single prefix", () => {
-		const out = snapcompact.serializeConversation([
-			createAssistantMessage([
-				{ type: "toolCall", id: "c1", name: "read", arguments: { path: "a.ts" } },
-				{ type: "toolCall", id: "c2", name: "read", arguments: { path: "b.ts" } },
-			]),
-		]);
-		expect(out).toBe('¶call:read(path="a.ts")\nread(path="b.ts")');
+		const args = Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`arg${i}`, "z".repeat(400)]));
+		const many = serializeConversation([assistant([call("c1", "tool", args)])]);
+		expect(many).toContain("arg0=");
+		expect(many).toContain("ch elided");
+		expect(many.length).toBeLessThan(2200);
 	});
 });
 
 describe("compact", () => {
-	it("stores small archives as plain text with no frames", async () => {
-		const fileOps = snapcompact.createFileOps();
+	it("stores small archives as plain text with a legend and file list", async () => {
+		const fileOps = createFileOps();
 		fileOps.read.add("src/auth.ts");
 		fileOps.edited.add("src/login.ts");
-		const result = await snapcompact.compact(makePreparation({ fileOps }), { frameSize: TEST_FRAME_SIZE });
-
-		expect(result.summary).toContain("HISTORY");
-		expect(result.summary).toContain("`¶user:`");
-		expect(result.summary).toContain("`¶call:`");
-		expect(result.summary).toContain("`¶call:name(args)//intent`");
+		const prep = makePreparation({ fileOps });
+		const result = await compact(prep, { frameSize: SIZE });
+		for (const legend of ["HISTORY", "`¶user:`", "`¶call:`", "`¶call:name(args)//intent`", "`¶think:`"]) {
+			expect(result.summary).toContain(legend);
+		}
 		expect(result.summary).toContain("FILES\n===================\n# src/\nauth.ts (Read)\nlogin.ts (Write)");
-
-		const archive = snapcompact.getPreservedArchive(result.preserveData);
-		expect(archive?.frames).toHaveLength(0);
-		expect(archive?.textTail).toBeUndefined();
-		expect(archive?.truncatedChars).toBe(0);
-
-		const blocks = archive ? snapcompact.historyBlocks(archive) : [];
-		expect(blocks).toHaveLength(1);
-		expect(blocks[0]?.type).toBe("text");
-	});
-
-	it("omits the ¶think: legend from the preamble when thinking is excluded", async () => {
-		const fileOps = snapcompact.createFileOps();
-		fileOps.read.add("src/auth.ts");
-		const result = await snapcompact.compact(makePreparation({ fileOps }), {
-			frameSize: TEST_FRAME_SIZE,
-			includeThinking: false,
-		});
-
-		expect(result.summary).toContain("`¶user:`");
-		expect(result.summary).toContain("`¶call:`");
-		expect(result.summary).not.toContain("`¶think:`");
-	});
-
-	it("keeps the ¶think: legend in the preamble when thinking is included", async () => {
-		const fileOps = snapcompact.createFileOps();
-		fileOps.read.add("src/auth.ts");
-		const result = await snapcompact.compact(makePreparation({ fileOps }), { frameSize: TEST_FRAME_SIZE });
-
-		expect(result.summary).toContain("`¶think:`");
+		const archive = archiveOf(result)!;
+		expect(archive).toMatchObject({ frames: [], truncatedChars: 0 });
+		expect(archive.textTail).toBeUndefined();
+		expect(historyBlocks(archive).map(block => block.type)).toEqual(["text"]);
+		// The ¶think: legend goes when thinking is excluded.
+		const withoutThinking = await compact(prep, { frameSize: SIZE, includeThinking: false });
+		expect(withoutThinking.summary).toContain("`¶call:`");
+		expect(withoutThinking.summary).not.toContain("`¶think:`");
 	});
 
 	it("carries dim tool-output spans from text into the first image frame", async () => {
-		const result = await snapcompact.compact(
-			makePreparation({
-				messagesToSummarize: [createUserMessage("Run the suite."), createToolResultMessage("FAIL ".repeat(330))],
-			}),
-			{ frameSize: TEST_FRAME_SIZE, maxFrames: 2 },
-		);
-		const archive = snapcompact.getPreservedArchive(result.preserveData);
-		expect(archive?.frames.length).toBeGreaterThanOrEqual(1);
-		const decoded = decodePng(Buffer.from(archive?.frames[0].data ?? "", "base64"));
-		// Palette index 9 is the dim tool-output ink.
-		expect(new Set(decoded.pixels).has(9)).toBe(true);
-	});
-
-	it("keeps image frames free of dim ink when dimToolResults is false", async () => {
-		const result = await snapcompact.compact(
-			makePreparation({
-				messagesToSummarize: [createUserMessage("Run."), createToolResultMessage("all good ".repeat(200))],
-			}),
-			{ frameSize: TEST_FRAME_SIZE, maxFrames: 2, dimToolResults: false },
-		);
-		const archive = snapcompact.getPreservedArchive(result.preserveData);
-		expect(archive?.frames.length).toBeGreaterThanOrEqual(1);
-		const decoded = decodePng(Buffer.from(archive?.frames[0].data ?? "", "base64"));
-		expect(new Set(decoded.pixels).has(9)).toBe(false);
+		const messages = [user("Run the suite."), toolResult("FAIL ".repeat(330))];
+		const [dim, plain] = await Promise.all([
+			compactWith(messages, { maxFrames: 2 }),
+			compactWith(messages, { maxFrames: 2, dimToolResults: false }),
+		]);
+		const pixels = (result: CompactionResult) => decodePng(archiveOf(result)!.frames[0]).pixels;
+		const bright = pixels(plain);
+		expect(pixels(dim).some((rgb, i) => rgb > bright[i] && rgb !== WHITE)).toBe(true);
 	});
 
 	it("keeps plain text at both edges and images in the middle", async () => {
 		const longText = `HEAD sentinel AA. ${"Important fact number one. ".repeat(400)}TAIL sentinel QQZZ.`;
-		const result = await snapcompact.compact(
-			makePreparation({ messagesToSummarize: [createUserMessage(longText)] }),
-			{ frameSize: TEST_FRAME_SIZE, maxFrames: 5 },
-		);
-		const archive = snapcompact.getPreservedArchive(result.preserveData);
-		expect(archive?.frames).toHaveLength(5);
-		expect(archive?.textHead).toContain("HEAD sentinel AA");
-		expect(archive?.textTail).toContain("TAIL sentinel QQZZ");
-
-		const blocks = archive ? snapcompact.historyBlocks(archive) : [];
-		expect(blocks[0]?.type).toBe("text");
-		expect((blocks[0] as { text: string }).text).toContain("imaged middle below");
-		expect(blocks.at(-1)?.type).toBe("text");
-		expect((blocks.at(-1) as { text: string }).text).toContain("imaged middle above");
-		expect(blocks.filter(block => block.type === "image")).toHaveLength(5);
+		const archive = archiveOf(await compactWith([user(longText)], { maxFrames: 5 }))!;
+		expect(archive.frames).toHaveLength(5);
+		expect(archive.textHead).toContain("HEAD sentinel AA");
+		expect(archive.textTail).toContain("TAIL sentinel QQZZ");
+		const blocks = historyBlocks(archive);
+		expect(blocks.map(block => block.type)).toEqual(["text", ...Array(5).fill("image"), "text"]);
+		expect(blocks[0]).toMatchObject({ text: expect.stringContaining("imaged middle below") });
+		expect(blocks.at(-1)).toMatchObject({ text: expect.stringContaining("imaged middle above") });
 	});
 
 	it("uses three HQ image frames on each edge when the budget allows", async () => {
 		const hugeText = `HEAD sentinel. ${"Important fact number one. ".repeat(1000)}TAIL sentinel.`;
-		const result = await snapcompact.compact(
-			makePreparation({ messagesToSummarize: [createUserMessage(hugeText)] }),
-			{ model: { api: "anthropic-messages" }, frameSize: TEST_FRAME_SIZE, maxFrames: 7 },
-		);
-		const archive = snapcompact.getPreservedArchive(result.preserveData);
-		expect(archive?.frames).toHaveLength(7);
-		const hiCols = snapcompact.geometry(snapcompact.SHAPES.anthropic, TEST_FRAME_SIZE).cols;
-		const cols = archive?.frames.map(frame => frame.cols) ?? [];
-		expect(cols.slice(0, 3)).toEqual([hiCols, hiCols, hiCols]);
-		expect(cols.slice(-3)).toEqual([hiCols, hiCols, hiCols]);
-		expect(cols[3]).toBeGreaterThan(hiCols);
-		expect(statedGrids(result.summary)).toEqual(frameGrids(archive?.frames ?? []));
+		const result = await compactWith([user(hugeText)], { model: { api: "anthropic-messages" }, maxFrames: 7 });
+		const archive = archiveOf(result)!;
+		const hi = geometry(SHAPES.anthropic, SIZE).cols;
+		const cols = archive.frames.map(frame => frame.cols);
+		expect(cols).toHaveLength(7);
+		expect([...cols.slice(0, 3), ...cols.slice(-3)]).toEqual(Array(6).fill(hi));
+		expect(cols[3]).toBeGreaterThan(hi);
+		expect(statedGrids(result.summary)).toEqual(frameGrids(archive.frames));
 	});
 
 	it("states both grids of a 2048px reader's overflowing archive", async () => {
 		// 8on22-bw edges with an 8on16-bw middle: same width, more rows.
 		const lines = Array.from({ length: 40_000 }, (_, i) => `line ${i} ${"x".repeat(i % 40)} id ${i * 7}`);
-		const result = await snapcompact.compact(
-			makePreparation({ messagesToSummarize: [createUserMessage(lines.join("\n"))] }),
-			{ model: { api: "google-generative-ai", id: "gemini-3.8-flash" }, maxFrames: 10 },
-		);
-		const archive = snapcompact.getPreservedArchive(result.preserveData);
-		expect(archive?.truncatedChars).toBeGreaterThan(0);
-		const grids = frameGrids(archive?.frames ?? []);
-		expect(grids).toEqual(["256x93", "256x128"]);
-		expect(statedGrids(result.summary)).toEqual(grids);
+		const model = { api: "google-generative-ai", id: "gemini-3.8-flash" };
+		const result = await compactWith([user(lines.join("\n"))], { model, maxFrames: 10, frameSize: undefined });
+		const archive = archiveOf(result)!;
+		expect(archive.truncatedChars).toBeGreaterThan(0);
+		expect(frameGrids(archive.frames)).toEqual(["256x93", "256x128"]);
+		expect(statedGrids(result.summary)).toEqual(["256x93", "256x128"]);
 	});
 
 	it("states the dense grid alone when an archive's only frame is its dense middle", async () => {
-		const result = await snapcompact.compact(
-			makePreparation({ messagesToSummarize: [createUserMessage("dense middle line. ".repeat(400))] }),
-			{ model: { api: "openai-responses", id: "gpt-5.5" }, frameSize: 64, maxFrames: 1 },
-		);
-		const archive = snapcompact.getPreservedArchive(result.preserveData);
-		const grids = frameGrids(archive?.frames ?? []);
-		expect(grids).toEqual(
-			[snapcompact.geometry(snapcompact.resolveShape(undefined, "8on16-bw"), 64)].map(
-				({ cols, rows }) => `${cols}x${rows}`,
-			),
-		);
-		expect(statedGrids(result.summary)).toEqual(grids);
+		const model = { api: "openai-responses", id: "gpt-5.5" };
+		const result = await compactWith([user("dense middle line. ".repeat(400))], {
+			model,
+			frameSize: 64,
+			maxFrames: 1,
+		});
+		const { cols, rows } = geometry(resolveShape(undefined, "8on16-bw"), 64);
+		expect(frameGrids(archiveOf(result)?.frames)).toEqual([`${cols}x${rows}`]);
+		expect(statedGrids(result.summary)).toEqual([`${cols}x${rows}`]);
 	});
 
-	it("keeps foveated Silver archives on the Silver font", async () => {
-		const silver = snapcompact.resolveShape(undefined, "silver16-bw");
-		const result = await snapcompact.compact(
-			makePreparation({ messagesToSummarize: [createUserMessage("你好世界".repeat(200))] }),
-			{ shape: silver, frameSize: 64, maxFrames: 1 },
-		);
-		const archive = snapcompact.getPreservedArchive(result.preserveData);
-		expect(archive?.frames.length).toBeGreaterThan(0);
-		expect(archive?.frames.every(frame => frame.font === "silver")).toBe(true);
+	it("keeps the entire transcript as text when too many characters cannot be covered", async () => {
+		const text = `${"readable history ".repeat(100)}${"\u{378}".repeat(200)}`;
+		const options = { shape: SHAPES.openai, frameSize: 64, maxFrames: 1 };
+		expect(frames(text, options)).toBe(0);
+		expect(await renderMany(text, options)).toEqual([]);
+		const archive = archiveOf(await compactWith([user(text)], options))!;
+		expect(archive).toMatchObject({ frames: [], truncatedChars: 0 });
+		expect(archive.textHead).toContain(text);
 	});
 
-	it("re-renders later compactions from the kept source text", async () => {
-		const first = await snapcompact.compact(
-			makePreparation({
-				messagesToSummarize: [createUserMessage("A long first turn. ".repeat(500))],
-			}),
-			{ frameSize: TEST_FRAME_SIZE, maxFrames: 5 },
-		);
-		const second = await snapcompact.compact(
-			makePreparation({
-				messagesToSummarize: [createUserMessage("A short follow-up turn.")],
-				previousSummary: first.summary,
-				previousPreserveData: first.preserveData,
-			}),
-			{ frameSize: TEST_FRAME_SIZE, maxFrames: 5 },
-		);
-		const archive = snapcompact.getPreservedArchive(second.preserveData);
-		expect(archive?.text).toContain("A short follow-up turn.");
-		expect(archive?.textTail ?? archive?.textHead).toContain("A short follow-up turn.");
-		expect(archive?.frames.length).toBe(5);
+	it("renders frames when current and archived terminal output contain Nerd Font icons", async () => {
+		const text = `\u{F0349} Session title ${"earlier output ".repeat(40)}`;
+		const messages = [toolResult(`${"recent output ".repeat(40)}\n\u{F0AA5} Model\n\u{F12B7} Working...`)];
+		const options = { shape: SHAPES.openai, frameSize: 128, maxFrames: 3 };
+		const archive = archiveOf(await compactAfter({ preserveData: legacyTextArchive(text) }, messages, options))!;
+		expect(archive.frames[0]?.mimeType).toBe("image/png");
+		expect(archive.textHead?.trimStart()).toStartWith("Session title");
+		expect(archive.textTail).toContain(`Model${NEWLINE_GLYPH}Working...`);
+		expect(archive.text).not.toMatch(/\p{Co}/u);
+	});
+	it("frames a history whose few uncoverable characters print as ? without rewriting its text", async () => {
+		const archive = archiveOf(await compactWith([user(`${"readable history ".repeat(200)}\u{378} tail`)]))!;
+		expect(archive.frames.length).toBeGreaterThan(0);
+		// The stored source and the plain-text edge keep the character; only frame pixels fall back.
+		expect(archive.text).toContain("\u{378} tail");
+		expect(archive.textTail).toContain("\u{378} tail");
+	});
+
+	it("re-renders later compactions from the kept source text, keeping the original head", async () => {
+		const first = await compactWith([user(`ORIGINAL BEGINNING SENTINEL. ${"A long first turn. ".repeat(600)}`)], {
+			maxFrames: 5,
+		});
+		const archive = archiveOf(await compactAfter(first, [user("A short follow-up turn.")], { maxFrames: 5 }))!;
+		expect(archive.frames).toHaveLength(5);
+		expect(archive.text).toContain("ORIGINAL BEGINNING SENTINEL.");
+		expect(archive.text).toContain("A short follow-up turn.");
+		expect(archive.textHead).toContain("ORIGINAL BEGINNING SENTINEL.");
+		expect(archive.textTail ?? archive.textHead).toContain("A short follow-up turn.");
 	});
 
 	it("re-compacting with a smaller maxFrames than the previous archive shrinks the frame count", async () => {
-		const first = await snapcompact.compact(
-			makePreparation({
-				messagesToSummarize: [
-					createUserMessage(`HEAD SENTINEL. ${"Important fact number one. ".repeat(1000)}TAIL SENTINEL.`),
-				],
-			}),
-			{ frameSize: TEST_FRAME_SIZE, maxFrames: 7 },
-		);
-		const firstArchive = snapcompact.getPreservedArchive(first.preserveData);
-		expect(firstArchive?.frames.length).toBe(7);
-
-		// No new messages: rebuild the SAME archive at a reduced budget — the
-		// dead-end rescue path for a trailing over-threshold archive.
-		const shrunk = await snapcompact.compact(
-			makePreparation({
-				messagesToSummarize: [],
-				previousSummary: first.summary,
-				previousPreserveData: first.preserveData,
-			}),
-			{ frameSize: TEST_FRAME_SIZE, maxFrames: 3 },
-		);
-		const shrunkArchive = snapcompact.getPreservedArchive(shrunk.preserveData);
-		expect(shrunkArchive?.frames.length).toBeGreaterThan(0);
-		expect(shrunkArchive?.frames.length).toBeLessThanOrEqual(3);
-		expect(shrunkArchive?.textHead ?? shrunkArchive?.text).toContain("HEAD SENTINEL.");
-	});
-
-	it("keeps the original text head across later compactions", async () => {
-		const first = await snapcompact.compact(
-			makePreparation({
-				messagesToSummarize: [
-					createUserMessage(`ORIGINAL BEGINNING SENTINEL. ${"A long first turn. ".repeat(500)}`),
-				],
-			}),
-			{ frameSize: TEST_FRAME_SIZE, maxFrames: 5 },
-		);
-		const second = await snapcompact.compact(
-			makePreparation({
-				messagesToSummarize: [createUserMessage("A short follow-up turn.")],
-				previousSummary: first.summary,
-				previousPreserveData: first.preserveData,
-			}),
-			{ frameSize: TEST_FRAME_SIZE, maxFrames: 5 },
-		);
-		const archive = snapcompact.getPreservedArchive(second.preserveData);
-		expect(archive?.text).toContain("ORIGINAL BEGINNING SENTINEL.");
-		expect(archive?.textHead).toContain("ORIGINAL BEGINNING SENTINEL.");
-		expect(archive?.textTail ?? archive?.textHead).toContain("A short follow-up turn.");
+		const text = `HEAD SENTINEL. ${"Important fact number one. ".repeat(1000)}TAIL SENTINEL.`;
+		const first = await compactWith([user(text)], { maxFrames: 7 });
+		expect(archiveOf(first)?.frames).toHaveLength(7);
+		// No new messages: rebuild the SAME archive at a reduced budget, the dead-end rescue path for a trailing
+		// over-threshold archive.
+		const shrunk = archiveOf(await compactAfter(first, [], { maxFrames: 3 }))!;
+		expect(shrunk.frames.length).toBeGreaterThan(0);
+		expect(shrunk.frames.length).toBeLessThanOrEqual(3);
+		expect(shrunk.textHead ?? shrunk.text).toContain("HEAD SENTINEL.");
 	});
 
 	it("keeps continuity for legacy frame-only archives by falling back to the prior summary, counting the frames as dropped", async () => {
-		const result = await snapcompact.compact(
-			makePreparation({
-				messagesToSummarize: [createUserMessage("New work after a legacy archive.")],
-				previousSummary: "Legacy beginning summary: user approved PLAN.md and started auth work.",
-				previousPreserveData: {
-					snapcompact: {
-						frames: [
-							{
-								data: btoa("legacy-frame"),
-								mimeType: "image/png",
-								cols: 1,
-								rows: 1,
-								chars: 12,
-							},
-						],
-						totalChars: 12,
-						truncatedChars: 0,
-					},
-				},
-			}),
-			{ frameSize: TEST_FRAME_SIZE, maxFrames: 5 },
+		const legacyFrame = { data: btoa("legacy-frame"), mimeType: "image/png", cols: 1, rows: 1, chars: 12 };
+		const result = await compactAfter(
+			{
+				summary: "Legacy beginning summary: user approved PLAN.md and started auth work.",
+				preserveData: { snapcompact: { frames: [legacyFrame], totalChars: 12, truncatedChars: 0 } },
+			},
+			[user("New work after a legacy archive.")],
+			{ maxFrames: 5 },
 		);
-		const archive = snapcompact.getPreservedArchive(result.preserveData);
-		expect(archive?.text).toContain("Legacy beginning summary");
+		expect(archiveText(result)).toContain("Legacy beginning summary");
 		expect(result.summary).toContain("condensed digest of still-older context");
 		// The frames hold history no re-render can recover: counted as dropped, which the summary reports.
-		expect(archive?.truncatedChars).toBe(12);
+		expect(archiveOf(result)?.truncatedChars).toBe(12);
 	});
 
 	it("strips the OpenAI remote payload and preserves unrelated preserveData", async () => {
-		const first = await snapcompact.compact(makePreparation(), { frameSize: TEST_FRAME_SIZE });
-		const second = await snapcompact.compact(
-			makePreparation({
-				messagesToSummarize: [createUserMessage("A new turn happened after the first compaction.")],
-				previousSummary: first.summary,
-				previousPreserveData: {
-					...first.preserveData,
-					openaiRemoteCompaction: { provider: "openai", replacementHistory: [] },
-					appKey: "kept",
-				},
-			}),
-			{ frameSize: TEST_FRAME_SIZE },
-		);
-
+		const first = await compact(makePreparation(), { frameSize: SIZE });
+		const remote = { openaiRemoteCompaction: { provider: "openai", replacementHistory: [] }, appKey: "kept" };
+		const preserveData = { ...first.preserveData, ...remote };
+		const second = await compactAfter({ summary: first.summary, preserveData }, [user("A new turn happened.")]);
 		expect(second.summary).not.toContain("[Summary of earlier history]");
 		expect(second.preserveData?.openaiRemoteCompaction).toBeUndefined();
 		expect(second.preserveData?.appKey).toBe("kept");
 	});
 
-	it("scrubs every paragraph of ¶think: sections from the prior archive when thinking is excluded", async () => {
-		const first = await snapcompact.compact(
-			makePreparation({
-				messagesToSummarize: [
-					createUserMessage("Investigate the flaky auth test."),
-					createAssistantMessage([
-						{
-							type: "thinking",
-							thinking: "First reasoning paragraph.\n\nSecond reasoning paragraph.\nThird reasoning line.",
-						},
-						{ type: "text", text: "The token clock is skewed." },
-					]),
-				],
-			}),
-			{ frameSize: TEST_FRAME_SIZE },
-		);
-		expect(snapcompact.getPreservedArchive(first.preserveData)?.text ?? "").toContain("¶think:");
-
-		const second = await snapcompact.compact(
-			makePreparation({
-				messagesToSummarize: [createUserMessage("Continue after switching to Claude.")],
-				previousPreserveData: first.preserveData,
-			}),
-			{ frameSize: TEST_FRAME_SIZE, includeThinking: false },
-		);
-		const archiveText = snapcompact.getPreservedArchive(second.preserveData)?.text ?? "";
-		expect(archiveText).not.toContain("¶think:");
-		expect(archiveText).not.toContain("reasoning");
-		expect(archiveText).toContain("Investigate the flaky auth test.");
-		expect(archiveText).toContain("The token clock is skewed.");
+	it("scrubs every paragraph of prior ¶think: sections only when thinking is excluded", async () => {
+		const first = await compactWith([
+			user("Investigate the flaky auth test."),
+			assistant([
+				think("First reasoning paragraph.\n\nSecond reasoning paragraph.\nThird reasoning line."),
+				say("The token clock is skewed."),
+			]),
+		]);
+		const prior = { preserveData: first.preserveData };
+		expect(archiveText(await compactAfter(prior, CONTINUE))).toContain("¶think:");
+		const scrubbed = archiveText(await compactAfter(prior, CONTINUE, NO_THINKING));
+		expect(scrubbed).not.toContain("¶think:");
+		expect(scrubbed).not.toContain("reasoning");
+		expect(scrubbed).toContain("Investigate the flaky auth test.");
+		expect(scrubbed).toContain("The token clock is skewed.");
 	});
 
 	it("scrubs multi-paragraph ¶think: sections from legacy archive text with real newlines", async () => {
 		const text =
 			"¶user: Investigate the flaky auth test.\n¶think: First reasoning paragraph.\n\nSecond reasoning paragraph.\n¶ai: The token clock is skewed.";
-		const second = await snapcompact.compact(
-			makePreparation({
-				messagesToSummarize: [createUserMessage("Continue after switching to Claude.")],
-				previousPreserveData: { snapcompact: { frames: [], totalChars: text.length, truncatedChars: 0, text } },
-			}),
-			{ frameSize: TEST_FRAME_SIZE, includeThinking: false },
-		);
-		const archiveText = snapcompact.getPreservedArchive(second.preserveData)?.text ?? "";
-		expect(archiveText).not.toContain("reasoning");
-		expect(archiveText).toContain("Investigate the flaky auth test.");
-		expect(archiveText).toContain("The token clock is skewed.");
+		const second = await compactAfter({ preserveData: legacyTextArchive(text) }, CONTINUE, NO_THINKING);
+		expect(archiveText(second)).not.toContain("reasoning");
+		expect(archiveText(second)).toContain("Investigate the flaky auth test.");
+		expect(archiveText(second)).toContain("The token clock is skewed.");
 	});
 
 	it("keeps a ¶think: line printed inside archived tool output", async () => {
-		const first = await snapcompact.compact(
-			makePreparation({
-				messagesToSummarize: [
-					createAssistantMessage([
-						{ type: "toolCall", id: "call-1", name: "bash", arguments: { command: "cat dump.txt" } },
-					]),
-					createToolResultMessage("dump start\n¶think: dumped line\ndump end"),
-					createAssistantMessage([{ type: "text", text: "Read the dump." }]),
-				],
-			}),
-			{ frameSize: TEST_FRAME_SIZE },
-		);
-		const second = await snapcompact.compact(
-			makePreparation({
-				messagesToSummarize: [createUserMessage("Continue after switching to Claude.")],
-				previousPreserveData: first.preserveData,
-			}),
-			{ frameSize: TEST_FRAME_SIZE, includeThinking: false },
-		);
-		const archiveText = snapcompact.getPreservedArchive(second.preserveData)?.text ?? "";
-		expect(archiveText).toContain("¶think: dumped line");
-		expect(archiveText).toContain("dump end");
-		expect(archiveText).toContain("Read the dump.");
-	});
-
-	it("keeps legacy ¶think: sections when thinking stays included", async () => {
-		const first = await snapcompact.compact(
-			makePreparation({
-				messagesToSummarize: [
-					createAssistantMessage([
-						{ type: "thinking", thinking: "legacy private chain of thought" },
-						{ type: "text", text: "Visible reply." },
-					]),
-				],
-			}),
-			{ frameSize: TEST_FRAME_SIZE },
-		);
-		const second = await snapcompact.compact(
-			makePreparation({
-				messagesToSummarize: [createUserMessage("Another turn.")],
-				previousPreserveData: first.preserveData,
-			}),
-			{ frameSize: TEST_FRAME_SIZE },
-		);
-		expect(snapcompact.getPreservedArchive(second.preserveData)?.text ?? "").toContain("¶think:");
+		const first = await compactWith([
+			assistant([call("call-1", "bash", { command: "cat dump.txt" })]),
+			toolResult("dump start\n¶think: dumped line\ndump end"),
+			assistant([say("Read the dump.")]),
+		]);
+		const second = await compactAfter({ preserveData: first.preserveData }, CONTINUE, NO_THINKING);
+		expect(archiveText(second)).toContain("¶think: dumped line");
+		expect(archiveText(second)).toContain("dump end");
+		expect(archiveText(second)).toContain("Read the dump.");
 	});
 });
 
 describe("frame data budget", () => {
-	const codex = { api: "openai-codex-responses", id: "gpt-6-astra" } as const;
-	const budget = snapcompact.DEFAULT_FRAME_DATA_BYTES_BUDGET;
-	const highResFrames = Math.floor(budget / snapcompact.FRAME_DATA_BYTES_ESTIMATE);
+	const budget = DEFAULT_FRAME_DATA_BYTES_BUDGET;
+	const highResFrames = Math.floor(budget / FRAME_DATA_BYTES_ESTIMATE);
+	const opus = getBundledModel("anthropic", "claude-opus-5-5");
+	const sol = getBundledModel("openai-codex", "gpt-6.1-sol");
 
 	it("gives the default 1568px shapes more of the same byte budget", () => {
-		const opus = snapcompact.resolveShape({ api: "anthropic-messages", id: "claude-opus-4-8" });
-		const sonnet = snapcompact.resolveShape({ api: "anthropic-messages", id: "claude-sonnet-4-5" });
-		expect(snapcompact.maxFramesForDataBudget(opus, budget)).toBe(highResFrames);
-		expect(snapcompact.maxFramesForDataBudget(snapcompact.resolveShape(codex), budget)).toBe(26);
-		expect(snapcompact.maxFramesForDataBudget(sonnet, budget)).toBe(26);
-		// Frames larger than 1932px keep the 1932px charge rather than losing frames.
-		const gemini = snapcompact.resolveShape({ api: "google-generative-ai", id: "gemini-3.5-flash" });
-		expect(snapcompact.maxFramesForDataBudget(gemini, budget)).toBe(highResFrames);
-		// Inkier 1568px variants keep the 1932px charge.
-		for (const variant of ["8x13-bw", "6x12-dim", "doc-8on16-sent-dim", "8on16-bw", "silver16-bw"] as const) {
-			expect(snapcompact.maxFramesForDataBudget(snapcompact.resolveShape(codex, variant), budget)).toBe(
-				highResFrames,
-			);
+		const codex = { api: "openai-codex-responses", id: "gpt-6-astra" } as const;
+		const framesFor = (target: ShapeTarget, variant?: ShapeVariantName) =>
+			maxFramesForDataBudget(resolveShape(target, variant), budget);
+		expect(framesFor({ api: "anthropic-messages", id: "claude-opus-4-8" })).toBe(highResFrames);
+		expect(framesFor(codex)).toBe(26);
+		expect(framesFor({ api: "anthropic-messages", id: "claude-sonnet-4-5" })).toBe(26);
+		// Frames larger than 1932px, and inkier 1568px variants, keep the 1932px charge.
+		expect(framesFor({ api: "google-generative-ai", id: "gemini-3.5-flash" })).toBe(highResFrames);
+		for (const variant of ["8x13-bw", "6x12-dim", "doc-8on16-sent-dim", "8on16-bw", "cjk16-bw"] as const) {
+			expect(framesFor(codex, variant)).toBe(highResFrames);
 		}
 	});
 
 	it("gives frames half the deployment's inline-image budget, and the default elsewhere", () => {
-		const opus = getBundledModel("anthropic", "claude-opus-5-5");
-		const sol = getBundledModel("openai-codex", "gpt-6.1-sol");
 		const throughProxy = (model: Model) => buildModel({ ...toModelSpec(model), baseUrl: "https://proxy.example/v1" });
-		expect(snapcompact.frameDataBytesBudget(opus)).toBe(60_000_000);
-		expect(snapcompact.frameDataBytesBudget(sol)).toBe(12_000_000);
+		expect(frameDataBytesBudget(opus)).toBe(60_000_000);
+		expect(frameDataBytesBudget(sol)).toBe(12_000_000);
 		// A rerouted baseUrl has its own body limit; so does a host without a budget rule.
-		expect(snapcompact.frameDataBytesBudget(throughProxy(opus))).toBe(budget);
-		expect(snapcompact.frameDataBytesBudget(throughProxy(sol))).toBe(budget);
-		expect(snapcompact.frameDataBytesBudget(getBundledModel("openrouter", "anthropic/claude-opus-5.5"))).toBe(budget);
-		expect(snapcompact.frameDataBytesBudget(undefined)).toBe(budget);
+		expect(frameDataBytesBudget(throughProxy(opus))).toBe(budget);
+		expect(frameDataBytesBudget(throughProxy(sol))).toBe(budget);
+		expect(frameDataBytesBudget(getBundledModel("openrouter", "anthropic/claude-opus-5.5"))).toBe(budget);
+		expect(frameDataBytesBudget(undefined)).toBe(budget);
 		// Factory Droid's own hosts carry a smaller budget; a custom gateway in front of Factory keeps the default.
-		const factory = (baseUrl: string) => {
-			const spec: ModelSpec<"factory-droid-agent"> = {
-				id: "claude-haiku-4-5-20251001",
-				name: "Haiku 4.5",
-				api: "factory-droid-agent",
-				provider: "factory-droid",
-				baseUrl,
-				reasoning: true,
-				input: ["text", "image"],
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-				contextWindow: 200_000,
-				maxTokens: 64_000,
-			};
-			return buildModel(spec);
-		};
-		expect(snapcompact.frameDataBytesBudget(factory("https://api.factory.ai/api/llm/a"))).toBeLessThan(budget);
-		expect(snapcompact.frameDataBytesBudget(factory("https://factory-gateway.example/api/llm/a"))).toBe(budget);
+		const haiku = toModelSpec(getBundledModel("anthropic", "claude-haiku-4-5"));
+		const factory = (baseUrl: string) =>
+			buildModel({ ...haiku, api: "factory-droid-agent", provider: "factory-droid", baseUrl });
+		expect(frameDataBytesBudget(factory("https://api.factory.ai/api/llm/a"))).toBeLessThan(budget);
+		expect(frameDataBytesBudget(factory("https://factory-gateway.example/api/llm/a"))).toBe(budget);
 		// Opus's 1932px frames: 17 under the default, 352 under Anthropic's share.
-		const opusShape = snapcompact.resolveShape(opus);
-		expect(snapcompact.maxFramesForDataBudget(opusShape, budget)).toBe(17);
-		expect(snapcompact.maxFramesForDataBudget(opusShape, snapcompact.frameDataBytesBudget(opus))).toBe(352);
+		expect(maxFramesForDataBudget(resolveShape(opus), budget)).toBe(17);
+		expect(maxFramesForDataBudget(resolveShape(opus), frameDataBytesBudget(opus))).toBe(352);
 	});
 
 	it.each([
 		["ANTHROPIC_BASE_URL", { ANTHROPIC_BASE_URL: "https://anthropic-proxy.example/v1" }],
-		[
-			"Foundry's FOUNDRY_BASE_URL",
-			{ CLAUDE_CODE_USE_FOUNDRY: "1", FOUNDRY_BASE_URL: "https://foundry-proxy.example" },
-		],
-	] as const)(
-		"an official Anthropic model rerouted by %s gets the proxy's 3 MB frame budget and 90 images",
-		(_, reroute) => {
-			const opus = getBundledModel("anthropic", "claude-opus-5-5");
-			const sol = getBundledModel("openai-codex", "gpt-6.1-sol");
-			const official = {
-				ANTHROPIC_BASE_URL: undefined,
-				CLAUDE_CODE_USE_FOUNDRY: undefined,
-				FOUNDRY_BASE_URL: undefined,
-			};
-			withEnv(official, () => {
-				expect(snapcompact.frameDataBytesBudget(opus)).toBe(60_000_000);
-				expect(snapcompact.providerImageBudget(opus)).toBe(600);
-			});
-			withEnv({ ...official, ...reroute }, () => {
-				expect(snapcompact.frameDataBytesBudget(opus)).toBe(budget);
-				expect(snapcompact.providerImageBudget(opus)).toBe(90);
-				// Anthropic's env reroute leaves the Codex backend official.
-				expect(snapcompact.frameDataBytesBudget(sol)).toBe(12_000_000);
-				expect(snapcompact.providerImageBudget(sol)).toBe(2000);
-			});
-		},
-	);
+		["FOUNDRY_BASE_URL", { CLAUDE_CODE_USE_FOUNDRY: "1", FOUNDRY_BASE_URL: "https://foundry-proxy.example" }],
+	] as const)("a %s reroute gives official Anthropic models the proxy's 3 MB budget and 90 images", (_, reroute) => {
+		const official = {
+			ANTHROPIC_BASE_URL: undefined,
+			CLAUDE_CODE_USE_FOUNDRY: undefined,
+			FOUNDRY_BASE_URL: undefined,
+		};
+		withEnv(official, () => {
+			expect(frameDataBytesBudget(opus)).toBe(60_000_000);
+			expect(providerImageBudget(opus)).toBe(600);
+		});
+		withEnv({ ...official, ...reroute }, () => {
+			expect(frameDataBytesBudget(opus)).toBe(budget);
+			expect(providerImageBudget(opus)).toBe(90);
+			// Anthropic's env reroute leaves the Codex backend official.
+			expect(frameDataBytesBudget(sol)).toBe(12_000_000);
+			expect(providerImageBudget(sol)).toBe(2000);
+		});
+	});
+
+	it("caps images at the deployment's budget and unknown hosts at the safe floor", () => {
+		const ramp = buildModel({ ...toModelSpec(opus), provider: "ramp" });
+		expect(providerImageBudget(ramp)).toBe(DEFAULT_PROVIDER_IMAGE_BUDGET);
+		expect(providerImageBudget(undefined)).toBe(DEFAULT_PROVIDER_IMAGE_BUDGET);
+		expect(providerFrameBudget(ramp)).toBe(DEFAULT_PROVIDER_IMAGE_BUDGET);
+		// The frame cap never exceeds the default frame count, even under a 600-image budget.
+		expect(providerFrameBudget(opus)).toBe(MAX_FRAMES_DEFAULT);
+		// The strictest Anthropic budget (200k-window models) still holds a full default archive.
+		const haiku = getBundledModel("anthropic", "claude-haiku-4-5");
+		expect(MAX_FRAMES_DEFAULT).toBeLessThanOrEqual(providerImageBudget(haiku));
+	});
 });
 
 describe("archive helpers", () => {
-	it("getPreservedArchive rejects malformed payloads", () => {
-		expect(snapcompact.getPreservedArchive(undefined)).toBeUndefined();
-		expect(snapcompact.getPreservedArchive({ [snapcompact.PRESERVE_KEY]: "nope" })).toBeUndefined();
-		expect(snapcompact.getPreservedArchive({ [snapcompact.PRESERVE_KEY]: { frames: [] } })).toBeUndefined();
-		const valid: snapcompact.Archive = {
-			frames: [{ data: "ZmFrZQ==", mimeType: "image/png", cols: 64, rows: 40, chars: 10 }],
-			totalChars: 10,
-			truncatedChars: 0,
-		};
-		expect(snapcompact.getPreservedArchive({ [snapcompact.PRESERVE_KEY]: valid })).toEqual(valid);
-	});
+	const base = { frames: [FRAME], totalChars: 10, truncatedChars: 0 };
+	const preserved = (archive: unknown) => getPreservedArchive({ [PRESERVE_KEY]: archive });
+	// Legacy archive without whole source: the tail may open inside a thought whose label sat in the imaged middle.
+	const legacy = {
+		frames: [FRAME],
+		totalChars: 100,
+		truncatedChars: 0,
+		textHead: "¶user: ask\n¶ai: answer one",
+		textTail: "secret continuation\n¶ai: answer two",
+	};
 
-	it("getPreservedArchive carries a valid no-reasoning variant and drops a malformed one", () => {
-		const frame = { data: "ZmFrZQ==", mimeType: "image/png", cols: 64, rows: 40, chars: 10 };
-		const variant: snapcompact.ArchiveView = {
-			summary: "plain legend",
-			archive: { frames: [frame], totalChars: 10, truncatedChars: 0, text: "¶ai: hi" },
-		};
-		const base = { frames: [frame], totalChars: 10, truncatedChars: 0 };
-		expect(
-			snapcompact.getPreservedArchive({ [snapcompact.PRESERVE_KEY]: { ...base, withoutThinking: variant } }),
-		).toEqual({ ...base, withoutThinking: variant });
+	it("getPreservedArchive validates payloads and their no-reasoning variant", () => {
+		expect(getPreservedArchive(undefined)).toBeUndefined();
+		expect(preserved("nope")).toBeUndefined();
+		expect(preserved({ frames: [] })).toBeUndefined();
+		expect(preserved(base)).toEqual(base);
+		const variant: ArchiveView = { summary: "plain legend", archive: { ...base, text: "¶ai: hi" } };
+		expect(preserved({ ...base, withoutThinking: variant })).toEqual({ ...base, withoutThinking: variant });
 		for (const malformed of [
 			{ summary: "", archive: variant.archive },
 			{ summary: "s", archive: { frames: [] } },
 		]) {
-			expect(
-				snapcompact.getPreservedArchive({ [snapcompact.PRESERVE_KEY]: { ...base, withoutThinking: malformed } }),
-			).toEqual(base);
+			expect(preserved({ ...base, withoutThinking: malformed })).toEqual(base);
 		}
 	});
 
 	describe("viewWithoutThinking", () => {
 		// Ends like a template-rendered summary, which a view renders again (`viewSummary`).
-		const THINKING_SUMMARY =
-			"Archived transcript scopes:\n- `¶user:`, `¶think:`, `¶ai:`, `¶call:`: user, assistant reasoning, assistant reply, tool call.\nHISTORY\n===================";
-		const frame = { data: "ZmFrZQ==", mimeType: "image/png", cols: 64, rows: 40, chars: 10 };
+		const THINKING_SUMMARY = `Archived transcript scopes:\n${LEGEND}\nHISTORY\n===================`;
 
 		it("reads the stored variant, or the original when its summary declares no reasoning", () => {
-			const variant: snapcompact.ArchiveView = {
-				summary: "plain",
-				archive: { frames: [frame], totalChars: 10, truncatedChars: 0 },
-			};
-			const archive = { frames: [frame], totalChars: 10, truncatedChars: 0, withoutThinking: variant };
-			expect(snapcompact.viewWithoutThinking(THINKING_SUMMARY, archive)).toBe(variant);
-			const plain = { frames: [frame], totalChars: 10, truncatedChars: 0 };
-			expect(snapcompact.viewWithoutThinking("no scopes", plain)).toEqual({ summary: "no scopes", archive: plain });
+			const variant: ArchiveView = { summary: "plain", archive: base };
+			expect(viewWithoutThinking(THINKING_SUMMARY, { ...base, withoutThinking: variant })).toBe(variant);
+			expect(viewWithoutThinking("no scopes", base)).toEqual({ summary: "no scopes", archive: base });
 		});
 
 		it("fails closed to text edges without frames, reasoning or its legend", () => {
-			// The head edge ends inside a reasoning section: stripping the whole
-			// source before cutting the edges keeps its continuation out too.
+			// The head edge ends inside a reasoning section: stripping the whole source before cutting the edges
+			// keeps its continuation out too.
 			const text =
 				"¶user: ask\n¶think: secret one\n\nsecret two\n¶ai: answer one\nfiller middle line\n¶ai: answer two";
 			const textHead = text.slice(0, text.indexOf("secret two") + 6);
 			const textTail = "¶ai: answer two";
-			const view = snapcompact.viewWithoutThinking(
+			const view = viewWithoutThinking(
 				THINKING_SUMMARY,
-				{ frames: [frame], totalChars: 100, truncatedChars: 5, text, textHead, textTail },
+				{ frames: [FRAME], totalChars: 100, truncatedChars: 5, text, textHead, textTail },
 				{ readFiles: ["src/a.ts"], modifiedFiles: [] },
 			);
 			expect(view.archive.frames).toEqual([]);
-			const blocks = snapcompact.historyBlocks(view.archive);
-			const sent = `${view.summary}\n${blocks.map(block => (block.type === "text" ? block.text : "")).join("\n")}`;
-			expect(sent).not.toContain("¶think:");
-			expect(sent).not.toContain("secret");
-			expect(sent).not.toContain("assistant reasoning");
-			expect(sent).toContain("`¶user:`, `¶ai:`, `¶call:`: user, assistant reply, tool call.");
+			const sent = `${view.summary}\n${blocksText(view.archive)}`;
+			for (const leak of ["¶think:", "secret", "assistant reasoning"]) expect(sent).not.toContain(leak);
+			expect(sent).toContain(LEGEND_NO_THINK);
 			expect(sent).toContain("a.ts (Read)");
 			expect(view.archive.textHead).toStartWith("¶user: ask\n¶ai: answer one");
 			expect(view.archive.textTail).toBe(textTail);
@@ -1655,98 +1099,68 @@ describe("archive helpers", () => {
 		});
 
 		it("leaves out a tail's opening lines when the archive kept no whole source to scope them", async () => {
-			// Without `text` the tail may open inside a thought whose label sat in
-			// the dropped middle; both the fail-closed view and a re-render skip it.
-			const legacy = {
-				frames: [frame],
-				totalChars: 100,
-				truncatedChars: 0,
-				textHead: "¶user: ask\n¶ai: answer one",
-				textTail: "secret continuation\n¶ai: answer two",
-			};
-			const view = snapcompact.viewWithoutThinking(THINKING_SUMMARY, legacy);
-			const sent = snapcompact
-				.historyBlocks(view.archive)
-				.map(block => (block.type === "text" ? block.text : ""))
-				.join("\n");
+			// Both the fail-closed view and a re-render skip it.
+			const sent = blocksText(viewWithoutThinking(THINKING_SUMMARY, legacy).archive);
 			expect(sent).not.toContain("secret");
 			expect(sent).toContain("answer two");
-
-			const rendered = await snapcompact.compact(
-				{
-					firstKeptEntryId: "kept",
-					messagesToSummarize: [createUserMessage("Continue.")],
-					turnPrefixMessages: [],
-					tokensBefore: 0,
-					previousPreserveData: { [snapcompact.PRESERVE_KEY]: legacy },
-					fileOps: snapcompact.createFileOps(),
-				},
-				{ frameSize: TEST_FRAME_SIZE, includeThinking: false },
-			);
-			const archive = snapcompact.getPreservedArchive(rendered.preserveData);
-			const source = archive?.text ?? "";
-			expect(source).not.toContain("secret");
-			expect(source).toContain("answer two");
+			const rendered = await compactAfter({ preserveData: { [PRESERVE_KEY]: legacy } }, CONTINUE, NO_THINKING);
+			expect(archiveText(rendered)).not.toContain("secret");
+			expect(archiveText(rendered)).toContain("answer two");
 			// The frame and the left-out tail opening both count as dropped.
-			expect(archive?.truncatedChars).toBe(frame.chars + "secret continuation\n".length);
+			expect(archiveOf(rendered)?.truncatedChars).toBe(FRAME.chars + "secret continuation\n".length);
 		});
 
 		it("fails closed when the summary declares no reasoning scope but the archive's text keeps a thought", () => {
 			const text = "¶user: ask\n¶think: secret\n¶ai: answer";
-			const archive = { frames: [frame], totalChars: text.length, truncatedChars: 0, text, textHead: text };
-			const view = snapcompact.viewWithoutThinking("Summarized by an extension.", archive);
+			const archive = { frames: [FRAME], totalChars: text.length, truncatedChars: 0, text, textHead: text };
+			const view = viewWithoutThinking("Summarized by an extension.", archive);
 			expect(view.archive.frames).toEqual([]);
-			const sent = `${view.summary}\n${snapcompact.archiveSourceText(view.archive)}`;
+			const sent = `${view.summary}\n${archiveSourceText(view.archive)}`;
 			expect(sent).not.toContain("secret");
 			expect(sent).toContain("answer");
 			// The extension's own words lead, followed by the template's guide to the view's text.
 			expect(view.summary).toStartWith("Summarized by an extension.\n\n");
 			expect(view.summary.trimEnd()).toEndWith("HISTORY\n===================");
 			// Those words lose any reasoning they quote.
-			const quoting = snapcompact.viewWithoutThinking("Extension notes.\n¶think: secret plan\n¶ai: done", archive);
+			const quoting = viewWithoutThinking("Extension notes.\n¶think: secret plan\n¶ai: done", archive);
 			expect(quoting.summary).toStartWith("Extension notes.\n¶ai: done\n\n");
 			expect(quoting.summary).not.toContain("secret plan");
 		});
 	});
 
 	describe("viewWithoutFrames", () => {
-		function sentText(view: snapcompact.ArchiveView): string {
-			const blocks = snapcompact.historyBlocks(view.archive);
-			expect(blocks.every(block => block.type === "text")).toBe(true);
-			return `${view.summary}\n${blocks.map(block => (block.type === "text" ? block.text : "")).join("\n")}`;
+		const EXTENSION = "Summarized by an extension.";
+		function sentText(view: ArchiveView): string {
+			expect(historyBlocks(view.archive).every(block => block.type === "text")).toBe(true);
+			return `${view.summary}\n${blocksText(view.archive)}`;
 		}
 
-		async function framedArchive(): Promise<snapcompact.CompactionResult> {
-			const fileOps = snapcompact.createFileOps();
+		async function framedArchive(): Promise<[CompactionResult, Archive]> {
+			const fileOps = createFileOps();
 			fileOps.read.add("src/read-only.ts");
 			fileOps.read.add("src/both.ts");
 			fileOps.edited.add("src/both.ts");
 			fileOps.edited.add("src/edited.ts");
-			const result = await snapcompact.compact(
-				makePreparation({
-					messagesToSummarize: [
-						createUserMessage(`HEAD sentinel. ${"Important fact number one. ".repeat(60)}`),
-						createAssistantMessage([
-							{ type: "thinking", thinking: "PRIVATE plan." },
-							{ type: "text", text: `MIDDLE sentinel. ${"Important fact number two. ".repeat(60)}` },
-						]),
-						createUserMessage(`${"Important fact number three. ".repeat(60)}TAIL sentinel.`),
-					],
-					fileOps,
-				}),
-				{ model: { api: "anthropic-messages" }, frameSize: TEST_FRAME_SIZE, maxFrames: 5 },
+			const messages = [
+				user(`HEAD sentinel. ${"Important fact number one. ".repeat(60)}`),
+				assistant([think("PRIVATE plan."), say(`MIDDLE sentinel. ${"Important fact number two. ".repeat(60)}`)]),
+				user(`${"Important fact number three. ".repeat(60)}TAIL sentinel.`),
+			];
+			const result = await compactWith(
+				messages,
+				{ model: { api: "anthropic-messages" }, maxFrames: 5 },
+				{ fileOps },
 			);
-			const archive = snapcompact.getPreservedArchive(result.preserveData)!;
+			const archive = archiveOf(result)!;
 			expect(archive.frames.length).toBeGreaterThan(0);
 			expect(archive.textHead).not.toContain("MIDDLE sentinel");
 			expect(archive.textTail).not.toContain("MIDDLE sentinel");
-			return result;
+			return [result, archive];
 		}
 
 		it("reads the archive's whole kept source as text in place of its frames, with its file list", async () => {
-			const result = await framedArchive();
-			const archive = snapcompact.getPreservedArchive(result.preserveData)!;
-			const view = snapcompact.viewWithoutFrames(result.summary, archive);
+			const [result, archive] = await framedArchive();
+			const view = viewWithoutFrames(result.summary, archive);
 			expect(view.archive.frames).toEqual([]);
 			expect(view.archive.text).toBe(archive.text);
 			const sent = sentText(view);
@@ -1757,7 +1171,6 @@ describe("archive helpers", () => {
 			expect(sent).not.toContain("images, not text");
 			// This reader may read reasoning, so the legend keeps it.
 			expect(sent).toContain("`¶think:`");
-			// The summary's own file list, read-and-written files included.
 			for (const file of ["read-only.ts (Read)", "both.ts (RW)", "edited.ts (Write)"]) {
 				expect(result.summary).toContain(file);
 				expect(sent).toContain(file);
@@ -1765,9 +1178,8 @@ describe("archive helpers", () => {
 		});
 
 		it("keeps both ends of the text past maxChars and counts the cut middle as dropped", async () => {
-			const result = await framedArchive();
-			const archive = snapcompact.getPreservedArchive(result.preserveData)!;
-			const view = snapcompact.viewWithoutFrames(result.summary, archive, { maxChars: 400 });
+			const [result, archive] = await framedArchive();
+			const view = viewWithoutFrames(result.summary, archive, { maxChars: 400 });
 			expect(view.archive.frames).toEqual([]);
 			expect(view.archive.textHead).toHaveLength(200);
 			expect(view.archive.textTail).toHaveLength(200);
@@ -1782,228 +1194,115 @@ describe("archive helpers", () => {
 		});
 
 		it("drops reasoning for a reader without it when the summary declares no reasoning scope", async () => {
-			// An extension's summary over the archive, without the `¶think:` legend.
-			const result = await framedArchive();
-			const archive = snapcompact.getPreservedArchive(result.preserveData)!;
+			const [, archive] = await framedArchive();
 			expect(archive.text).toContain("PRIVATE plan");
-			const view = snapcompact.viewWithoutFrames("Summarized by an extension.", archive, { includeThinking: false });
+			const view = viewWithoutFrames(EXTENSION, archive, { includeThinking: false });
 			const sent = sentText(view);
 			expect(sent).not.toContain("PRIVATE plan");
 			expect(sent).not.toContain("¶think:");
 			expect(sent).toContain("MIDDLE sentinel");
-			expect(view.summary).toStartWith("Summarized by an extension.\n\n");
-
+			expect(view.summary).toStartWith(`${EXTENSION}\n\n`);
 			const frameless = { frames: [], totalChars: archive.text!.length, truncatedChars: 0, textHead: archive.text! };
-			const framelessSent = sentText(
-				snapcompact.viewWithoutFrames("Summarized by an extension.", frameless, { includeThinking: false }),
-			);
+			const framelessSent = sentText(viewWithoutFrames(EXTENSION, frameless, { includeThinking: false }));
 			expect(framelessSent).not.toContain("PRIVATE plan");
 			expect(framelessSent).toContain("TAIL sentinel");
 		});
 
 		it("skips a legacy archive's unscoped tail lines for a reader without reasoning whatever its summary declares", () => {
-			// No whole source and no label on either edge: the tail opens inside a section whose label
-			// sat in the imaged middle, which may be a thought.
-			const frame = { data: "ZmFrZQ==", mimeType: "image/png", cols: 64, rows: 40, chars: 10 };
-			const legacy = {
-				frames: [frame],
-				totalChars: 100,
-				truncatedChars: 0,
-				textHead: "¶user: ask\n¶ai: answer one",
-				textTail: "secret continuation\n¶ai: answer two",
-			};
-			const sent = sentText(
-				snapcompact.viewWithoutFrames("Summarized by an extension.", legacy, { includeThinking: false }),
-			);
+			const sent = sentText(viewWithoutFrames(EXTENSION, legacy, { includeThinking: false }));
 			expect(sent).not.toContain("secret");
 			expect(sent).toContain("answer two");
 			// A reader that may read reasoning keeps the whole tail.
-			expect(sentText(snapcompact.viewWithoutFrames("Summarized by an extension.", legacy))).toContain("secret");
+			expect(sentText(viewWithoutFrames(EXTENSION, legacy))).toContain("secret");
 		});
 	});
 
 	it("textWithoutThinking drops reasoning sections and the reasoning scope from either legend wording", () => {
 		const summary = [
-			"- `¶user:`, `¶think:`, `¶ai:`, `¶call:`: user, assistant reasoning, assistant reply, tool call.",
+			LEGEND,
 			"- `¶user:`, `¶think:`, `¶ai:`, and `¶call:` open user, assistant reasoning, assistant reply, and tool-call scopes.",
-			"¶user: hi",
-			"¶think: hidden",
-			"¶ai: shown",
+			"¶user: hi\n¶think: hidden\n¶ai: shown",
 		].join("\n");
-		expect(snapcompact.textWithoutThinking(summary)).toBe(
+		expect(textWithoutThinking(summary)).toBe(
 			[
-				"- `¶user:`, `¶ai:`, `¶call:`: user, assistant reply, tool call.",
+				`- ${LEGEND_NO_THINK}`,
 				"- `¶user:`, `¶ai:`, and `¶call:` open user, assistant reply, and tool-call scopes.",
-				"¶user: hi",
-				"¶ai: shown",
+				"¶user: hi\n¶ai: shown",
 			].join("\n"),
 		);
 	});
 
 	it("re-renders an archive without the reasoning legend of a summary archived inside it", async () => {
-		// A compaction summary later archived as conversation keeps its legend
-		// mid-line in the normalized source, where no section boundary marks it.
-		const legend = "- `¶user:`, `¶think:`, `¶ai:`, `¶call:`: user, assistant reasoning, assistant reply, tool call.";
-		const text = `¶user: 41822 Resume prior conversation.${snapcompact.NEWLINE_GLYPH}${legend}${snapcompact.NEWLINE_GLYPH}¶ai: done`;
-		const rendered = await snapcompact.compact(
-			{
-				firstKeptEntryId: "kept",
-				messagesToSummarize: [createUserMessage("Continue.")],
-				turnPrefixMessages: [],
-				tokensBefore: 0,
-				previousPreserveData: { snapcompact: { frames: [], totalChars: text.length, truncatedChars: 0, text } },
-				fileOps: snapcompact.createFileOps(),
-			},
-			{ frameSize: TEST_FRAME_SIZE, includeThinking: false },
-		);
-		const archiveText = snapcompact.getPreservedArchive(rendered.preserveData)?.text ?? "";
-		expect(archiveText).not.toContain("¶think:");
-		expect(archiveText).not.toContain("assistant reasoning");
-		expect(archiveText).toContain("`¶user:`, `¶ai:`, `¶call:`: user, assistant reply, tool call.");
+		// A compaction summary later archived as conversation keeps its legend mid-line in the normalized source,
+		// where no section boundary marks it.
+		const text = `¶user: 41822 Resume prior conversation.${NEWLINE_GLYPH}${LEGEND}${NEWLINE_GLYPH}¶ai: done`;
+		const rendered = await compactAfter({ preserveData: legacyTextArchive(text) }, CONTINUE, NO_THINKING);
+		expect(archiveText(rendered)).not.toContain("¶think:");
+		expect(archiveText(rendered)).not.toContain("assistant reasoning");
+		expect(archiveText(rendered)).toContain(LEGEND_NO_THINK);
 	});
 
 	it("stripPreservedArchive drops the frame archive and collapses to undefined when empty", () => {
-		expect(snapcompact.stripPreservedArchive(undefined)).toBeUndefined();
-		// No archive key: pass through unchanged.
-		expect(snapcompact.stripPreservedArchive({ other: "keep-me" })).toEqual({ other: "keep-me" });
-		// Archive key alongside unrelated state: strip only the archive.
-		expect(
-			snapcompact.stripPreservedArchive({
-				other: "keep-me",
-				[snapcompact.PRESERVE_KEY]: { frames: [], totalChars: 0, truncatedChars: 0 },
-			}),
-		).toEqual({ other: "keep-me" });
-		// Archive key was the only state: collapse to undefined, never persist `{}`.
-		expect(
-			snapcompact.stripPreservedArchive({
-				[snapcompact.PRESERVE_KEY]: { frames: [], totalChars: 0, truncatedChars: 0 },
-			}),
-		).toBeUndefined();
+		const empty = { frames: [], totalChars: 0, truncatedChars: 0 };
+		expect(stripPreservedArchive(undefined)).toBeUndefined();
+		expect(stripPreservedArchive({ other: "keep-me" })).toEqual({ other: "keep-me" });
+		expect(stripPreservedArchive({ other: "keep-me", [PRESERVE_KEY]: empty })).toEqual({ other: "keep-me" });
+		// Never persist `{}`.
+		expect(stripPreservedArchive({ [PRESERVE_KEY]: empty })).toBeUndefined();
 	});
 
 	it("historyBlocks orders text head, imaged middle, then text tail", () => {
-		const archive: snapcompact.Archive = {
-			frames: [{ data: btoa("middle"), mimeType: "image/png", cols: 8, rows: 8, chars: 4 }],
+		const blocks = historyBlocks({
+			frames: [{ ...FRAME, data: btoa("middle") }],
 			totalChars: 40,
 			truncatedChars: 0,
 			text: "head text middle tail text",
 			textHead: "head text",
 			textTail: "tail text",
-		};
-		const blocks = snapcompact.historyBlocks(archive);
+		});
 		expect(blocks.map(block => block.type)).toEqual(["text", "image", "text"]);
-		expect((blocks[0] as { text: string }).text).toContain("head text");
-		expect((blocks[1] as { data: string }).data).toBe(btoa("middle"));
-		expect((blocks[2] as { text: string }).text).toContain("tail text");
-	});
-
-	it("caps images at the deployment's budget and unknown hosts at the safe floor", () => {
-		const ramp = buildModel({ ...toModelSpec(getBundledModel("anthropic", "claude-opus-5-5")), provider: "ramp" });
-		expect(snapcompact.providerImageBudget(ramp)).toBe(snapcompact.DEFAULT_PROVIDER_IMAGE_BUDGET);
-		expect(snapcompact.providerImageBudget(undefined)).toBe(snapcompact.DEFAULT_PROVIDER_IMAGE_BUDGET);
-		expect(snapcompact.providerFrameBudget(ramp)).toBe(snapcompact.DEFAULT_PROVIDER_IMAGE_BUDGET);
-		// The frame cap never exceeds the default frame count, even under a 600-image budget.
-		const opus = getBundledModel("anthropic", "claude-opus-5-5");
-		expect(snapcompact.providerImageBudget(opus)).toBe(600);
-		expect(snapcompact.providerFrameBudget(opus)).toBe(snapcompact.MAX_FRAMES_DEFAULT);
-		// The strictest Anthropic budget (200k-window models) still holds a full default archive.
-		expect(snapcompact.MAX_FRAMES_DEFAULT).toBeLessThanOrEqual(
-			snapcompact.providerImageBudget(getBundledModel("anthropic", "claude-haiku-4-5")),
-		);
+		expect(blocks[0]).toMatchObject({ text: expect.stringContaining("head text") });
+		expect(blocks[1]).toMatchObject({ data: btoa("middle") });
+		expect(blocks[2]).toMatchObject({ text: expect.stringContaining("tail text") });
 	});
 });
 
-describe("dimStopwords", () => {
-	const { DIM_ON, DIM_OFF, dimStopwords } = snapcompact;
-
-	it("wraps maximal alphabetic stopword runs in zero-width dim toggles", () => {
+describe("text layout", () => {
+	it("dimStopwords wraps maximal stopword runs in zero-width toggles, never changing visible glyphs", () => {
 		expect(dimStopwords("the cat sat on a mat")).toBe(
 			`${DIM_ON}the${DIM_OFF} cat sat ${DIM_ON}on${DIM_OFF} ${DIM_ON}a${DIM_OFF} mat`,
 		);
-		// Case-insensitive; punctuation bounds the run.
-		expect(dimStopwords("The end.")).toBe(`${DIM_ON}The${DIM_OFF} end.`);
-		// A stopword embedded in a longer word stays untouched.
-		expect(dimStopwords("theory")).toBe("theory");
-	});
-
-	it("passes through spans that are already dim", () => {
-		const input = `alpha ${DIM_ON}the tool output${DIM_OFF} and omega`;
-		expect(dimStopwords(input)).toBe(`alpha ${DIM_ON}the tool output${DIM_OFF} ${DIM_ON}and${DIM_OFF} omega`);
-		// An unterminated dim span (page straddle) suppresses wrapping to its end.
+		// Case-insensitive; punctuation bounds the run; embedded stopwords stay untouched.
+		expect(dimStopwords("The end. theory")).toBe(`${DIM_ON}The${DIM_OFF} end. theory`);
+		// Already-dim spans pass through, including an unterminated one (page straddle).
+		expect(dimStopwords(`alpha ${DIM_ON}the tool output${DIM_OFF} and omega`)).toBe(
+			`alpha ${DIM_ON}the tool output${DIM_OFF} ${DIM_ON}and${DIM_OFF} omega`,
+		);
 		expect(dimStopwords(`${DIM_ON}so it goes`)).toBe(`${DIM_ON}so it goes`);
 	});
 
-	it("changes only zero-width markers, never visible glyphs", () => {
-		const input = "this is the content of a frame";
-		const dimmed = dimStopwords(input);
-		expect(dimmed).not.toBe(input);
-		expect(dimmed.replace(/[\u000e\u000f]/g, "")).toBe(input);
-	});
-});
-
-describe("wrap", () => {
-	it("greedily packs words at the column width", () => {
-		expect(snapcompact.wrap("aa bb cc dd", 5)).toEqual(["aa bb", "cc dd"]);
-		expect(snapcompact.wrap("one two three", 8)).toEqual(["one two", "three"]);
-		// Exactly-width words fit without splitting.
-		expect(snapcompact.wrap("abcd", 4)).toEqual(["abcd"]);
-		expect(snapcompact.wrap("", 10)).toEqual([]);
+	it.each([
+		["aa bb cc dd", 5, ["aa bb", "cc dd"]],
+		["one two three", 8, ["one two", "three"]],
+		["abcd", 4, ["abcd"]],
+		["", 10, []],
+		// Only words wider than the line hard-split; the current line flushes first.
+		["abcdefghij", 4, ["abcd", "efgh", "ij"]],
+		["xx abcdefghij yy", 4, ["xx", "abcd", "efgh", "ij", "yy"]],
+	])("wrap(%j, %d) greedily packs words", (text, width, expected) => {
+		expect(wrap(text, width)).toEqual(expected);
 	});
 
-	it("hard-splits only words wider than the line", () => {
-		expect(snapcompact.wrap("abcdefghij", 4)).toEqual(["abcd", "efgh", "ij"]);
-		// The current line flushes before the oversized word's slices, and the
-		// remainder seeds the next line.
-		expect(snapcompact.wrap("xx abcdefghij yy", 4)).toEqual(["xx", "abcd", "efgh", "ij", "yy"]);
-	});
-});
-
-describe("doc layout", () => {
-	const docShape = snapcompact.resolveShape(undefined, "doc-8on16-bw");
-
-	it("computes two-column geometry with the 3-cell gutter", () => {
+	it("lays out doc shapes in two columns with a 3-cell gutter, counting pages of wrapped lines", () => {
+		const docShape = resolveShape(undefined, "doc-8on16-bw");
 		// 1568px: 196 grid cells → (196-3)/2 = 96 per column; 1568/16 = 98 rows.
-		expect(snapcompact.geometry(docShape)).toEqual({ cols: 96, rows: 98, capacity: 2 * 96 * 98 });
-		// 160px: 20 grid cells → 8 per column, 10 rows per column.
-		expect(snapcompact.geometry(docShape, 160)).toEqual({ cols: 8, rows: 10, capacity: 160 });
-	});
-
-	it("frames() counts pages of wrapped lines, two columns per page", () => {
-		// 8-char column x 10 rows → 20 lines per page; "ab ab ab" fills a line.
-		const words = (n: number) => Array.from({ length: n }, () => "ab").join(" ");
-		expect(snapcompact.frames(words(60), { shape: docShape, frameSize: 160 })).toBe(1);
-		expect(snapcompact.frames(words(61), { shape: docShape, frameSize: 160 })).toBe(2);
-		expect(snapcompact.frames("", { shape: docShape, frameSize: 160 })).toBe(0);
-	});
-});
-
-describe("new shape variants", () => {
-	const newNames = [
-		"6x12-dim",
-		"8x13-bw",
-		"8on16-bw",
-		"doc-8on16-bw",
-		"doc-8on16-sent",
-		"doc-8on16-sent-dim",
-	] as const;
-
-	it("registers the six research winners as priceable variants", () => {
-		for (const name of newNames) {
-			expect(snapcompact.isShapeVariantName(name)).toBe(true);
-			expect(snapcompact.SHAPE_VARIANT_NAMES).toContain(name);
-			const shape = snapcompact.resolveShape(undefined, name);
-			expect(snapcompact.isShape(shape)).toBe(true);
-			expect(shape.frameSize).toBe(1568);
-		}
-	});
-
-	it("isShape validates the new optional fields", () => {
-		const base = snapcompact.resolveShape(undefined, "doc-8on16-sent-dim");
-		expect(snapcompact.isShape({ ...base, columns: 3 })).toBe(false);
-		expect(snapcompact.isShape({ ...base, columns: 1 })).toBe(true);
-		expect(snapcompact.isShape({ ...base, stretch: "no" })).toBe(false);
-		expect(snapcompact.isShape({ ...base, stopwordDim: 1 })).toBe(false);
-		expect(snapcompact.isShape({ ...base, font: "9x9" })).toBe(false);
+		expect(geometry(docShape)).toEqual({ cols: 96, rows: 98, capacity: 2 * 96 * 98 });
+		// 160px: 8-char columns x 10 rows → 20 lines per page; "ab ab ab" fills a line.
+		expect(geometry(docShape, 160)).toEqual({ cols: 8, rows: 10, capacity: 160 });
+		const words = (n: number) => Array(n).fill("ab").join(" ");
+		expect(frames(words(60), { shape: docShape, frameSize: 160 })).toBe(1);
+		expect(frames(words(61), { shape: docShape, frameSize: 160 })).toBe(2);
+		expect(frames("", { shape: docShape, frameSize: 160 })).toBe(0);
 	});
 });
 
@@ -2011,196 +1310,121 @@ describe("data URL elision", () => {
 	const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><desc>${"A".repeat(6000)}</desc></svg>`;
 	const b64 = Buffer.from(svg, "utf8").toString("base64");
 	const dataUrl = `data:image/svg+xml;base64,${b64}`;
-	const placeholder = `[data URL omitted: image/svg+xml, ${b64.length} base64 chars]`;
+	const omitted = (mime: string, chars: number) => `[data URL omitted: ${mime}, ${chars} base64 chars]`;
+	const placeholder = omitted("image/svg+xml", b64.length);
+	const textArchive = (textHead: string, extra: Partial<Archive> = {}): Archive => ({
+		frames: [],
+		totalChars: textHead.length,
+		truncatedChars: 0,
+		textHead,
+		...extra,
+	});
+	const poisonedBlocksText = (textHead: string) =>
+		blocksText(textArchive(textHead, { truncatedChars: 5, textTail: "tail" }));
+	const gif = "R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==";
 	// No base64 run long enough to read as an image payload may survive.
 	const leakedPayload = /;base64,[A-Za-z0-9+/=]{40}/;
 	const markerInPayload = /;base64,[A-Za-z0-9+/=]*\s*\[(?:…|\.{3})\d+ch elided/;
 	const recognizableDataUrl = /data:[A-Za-z][\w.+-]*\/[\w.+-]+(?:;[\w!#$%&'*+.^|~-]+=[\w!#$%&'*+.^|~-]+)*;base64,/i;
+	const archived = (archive?: Archive) =>
+		`${archive?.text ?? ""}\n${archive?.textHead ?? ""}\n${archive?.textTail ?? ""}`;
 
-	it("prevents archived Markdown tool-result images from reaching providers as sliced undecodable data URLs", () => {
-		const out = snapcompact.serializeConversation([
-			createToolResultMessage(`Reader output:\n\n![inline SVG](${dataUrl})\ntrailing text`),
-		]);
-		expect(out).toContain(placeholder);
+	it.each([
+		["Markdown image", `Reader output:\n\n![inline SVG](${dataUrl})\ntrailing text`, [placeholder, "trailing text"]],
+		["bare data URL", `see ${dataUrl} end`, [placeholder]],
+		["1x1 GIF", `const BLANK = "data:image/gif;base64,${gif}";`, [omitted("image/gif", gif.length)]],
+		[
+			"charset",
+			`see data:image/svg+xml;charset=utf-8;base64,${b64} end`,
+			[omitted("image/svg+xml;charset=utf-8", b64.length)],
+		],
+		["uppercase", `see DATA:IMAGE/PNG;BASE64,${b64} end`, [omitted("IMAGE/PNG", b64.length)]],
+	])("replaces %s in archived tool results with a placeholder", (_, text, expected) => {
+		const out = serializeConversation([toolResult(text)]);
+		for (const part of expected) expect(out).toContain(part);
 		expect(out).not.toMatch(leakedPayload);
-		expect(out).toContain("trailing text");
+		expect(out).not.toMatch(recognizableDataUrl);
 	});
 
-	it("prevents archived bare tool-result data URLs from reaching providers as sliced undecodable payloads", () => {
-		const out = snapcompact.serializeConversation([createToolResultMessage(`see ${dataUrl} end`)]);
-		expect(out).toContain(placeholder);
-		expect(out).not.toMatch(leakedPayload);
+	it("leaves prose mentions like data:image/png;base64,abc alone", () => {
+		const prose = "e.g. 'data:image/png;base64,abc' is the expected shape";
+		const out = serializeConversation([toolResult(prose)]);
+		expect(out).toContain(prose);
+		expect(out).not.toContain("data URL omitted");
 	});
 
 	it("prevents character-cap head/tail cuts from leaving a recognizable data URL in archived tool results", () => {
-		// Sweep the atom across the 1,200-char head and 800-char tail boundaries.
-		// Each pad is a distinct cut landing: 0 start, 600 inside head, 1150/1199
-		// straddle the head cut, 4000 discarded middle, 6500 straddle tail, 7400 tail.
+		// Sweep the atom across the 1,200-char head and 800-char tail boundaries: 0 start, 600 inside head,
+		// 1150/1199 straddle the head cut, 4000 discarded middle, 6500 straddle tail, 7400 tail.
 		for (const pad of [0, 600, 1150, 1199, 4000, 6500, 7400]) {
 			const text = `${"p".repeat(pad)} ![img](${dataUrl}) ${"s".repeat(7600 - pad)}`;
-			const out = snapcompact.normalize(snapcompact.serializeConversation([createToolResultMessage(text)]));
+			const out = normalize(serializeConversation([toolResult(text)]));
 			expect(out).not.toMatch(leakedPayload);
 			expect(out).not.toMatch(markerInPayload);
 		}
 	});
 
 	it("prevents archived tool-call arguments from reaching providers as sliced undecodable data URLs", () => {
-		const out = snapcompact.serializeConversation([
-			createAssistantMessage([
-				{
-					type: "toolCall",
-					id: "c1",
-					name: "write",
-					arguments: { path: "a.html", content: `<img src="${dataUrl}">` },
-				},
-			]),
+		const out = serializeConversation([
+			assistant([call("c1", "write", { path: "a.html", content: `<img src="${dataUrl}">` })]),
 		]);
 		expect(out).not.toMatch(leakedPayload);
 		expect(out).toContain("data URL omitted: image/svg+xml");
 	});
 
-	it("prevents a canonical 1x1 GIF data URL from surviving in archived tool results as image input", () => {
-		const payload = "R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==";
-		const out = snapcompact.serializeConversation([
-			createToolResultMessage(`const BLANK = "data:image/gif;base64,${payload}";`),
-		]);
-		expect(out).toContain(`[data URL omitted: image/gif, ${payload.length} base64 chars]`);
-		expect(out).not.toMatch(/data:image\/gif;base64,/i);
-	});
-
-	it("prevents prose mentions like data:image/png;base64,abc from being rewritten into placeholders", () => {
-		const prose = "e.g. 'data:image/png;base64,abc' is the expected shape";
-		const out = snapcompact.serializeConversation([createToolResultMessage(prose)]);
-		expect(out).toContain(prose);
-		expect(out).not.toContain("data URL omitted");
-	});
-
-	it("prevents a ;charset=utf-8 data URL from surviving in archived tool results as image input", () => {
-		const url = `data:image/svg+xml;charset=utf-8;base64,${b64}`;
-		const out = snapcompact.serializeConversation([createToolResultMessage(`see ${url} end`)]);
-		expect(out).toContain(`[data URL omitted: image/svg+xml;charset=utf-8, ${b64.length} base64 chars]`);
-		expect(out).not.toMatch(recognizableDataUrl);
-	});
-
-	it("prevents uppercase DATA:/BASE64 data URLs from surviving in archived tool results as image input", () => {
-		const url = `DATA:IMAGE/PNG;BASE64,${b64}`;
-		const out = snapcompact.serializeConversation([createToolResultMessage(`see ${url} end`)]);
-		expect(out).toContain(`[data URL omitted: IMAGE/PNG, ${b64.length} base64 chars]`);
-		expect(out).not.toMatch(recognizableDataUrl);
-	});
-
 	it("prevents user-message data URLs from surviving as sliced undecodable image refs in the compacted archive", async () => {
-		const result = await snapcompact.compact(
-			makePreparation({
-				messagesToSummarize: [
-					createUserMessage(`${"context ".repeat(400)}![img](${dataUrl})${" more".repeat(400)}`),
-				],
-			}),
-			{ frameSize: TEST_FRAME_SIZE, maxFrames: 3 },
-		);
-		const archive = snapcompact.getPreservedArchive(result.preserveData);
-		const all = `${archive?.text ?? ""}\n${archive?.textHead ?? ""}\n${archive?.textTail ?? ""}`;
+		const text = `${"context ".repeat(400)}![img](${dataUrl})${" more".repeat(400)}`;
+		const all = archived(archiveOf(await compactWith([user(text)], { maxFrames: 3 })));
 		expect(all).not.toMatch(leakedPayload);
 		expect(all).not.toMatch(markerInPayload);
 	});
 
 	it("prevents re-compaction of a pre-guard archive from replaying undecodable data-URL fragments", async () => {
-		const legacyHead =
+		const textHead =
 			`earlier work ![a](${dataUrl}) then ` +
 			`data:image/png;base64,${"QUFB".repeat(50)} [...900ch elided...] ${"QUFB".repeat(10)} and ` +
 			`data:image/webp;base64, [...123ch elided...] QUFB plus a bare cut data:image/jpeg;base64,`;
-		const result = await snapcompact.compact(
-			makePreparation({
-				messagesToSummarize: [createUserMessage("Next turn after legacy archive.")],
-				previousPreserveData: {
-					snapcompact: {
-						frames: [],
-						totalChars: legacyHead.length,
-						truncatedChars: 0,
-						textHead: legacyHead,
-						textTail: "recent tail",
-					},
-				},
-			}),
-			{ frameSize: TEST_FRAME_SIZE, maxFrames: 3 },
-		);
-		const archive = snapcompact.getPreservedArchive(result.preserveData);
-		const all = `${archive?.text ?? ""}\n${archive?.textHead ?? ""}\n${archive?.textTail ?? ""}`;
+		const preserveData = { snapcompact: textArchive(textHead, { textTail: "recent tail" }) };
+		const result = await compactAfter({ preserveData }, [user("Next turn after legacy archive.")], { maxFrames: 3 });
+		const all = archived(archiveOf(result));
 		expect(all).not.toMatch(/data:[A-Za-z][\w.+-]*\/[\w.+-]+;base64,/);
 		expect(all).not.toMatch(markerInPayload);
 		expect(all).toContain("data URL omitted: image/svg+xml");
 		expect(all).toContain("data URL omitted: image/webp");
 	});
 
-	it("prevents historyBlocks from replaying poisoned archive prefixes as invalid image input", () => {
-		const rows: Array<{ head: string; placeholder: string; retain?: string }> = [
-			{
-				// cut +0: empty payload after `;base64,` (exercises regex `*` zero-width match)
-				head: "history ![x](data:image/svg+xml;base64,",
-				placeholder: "data URL omitted: image/svg+xml",
-			},
-			{
-				// cut +1: `Q` (strict archive path below source floor)
-				head: "history ![x](data:image/svg+xml;base64,Q",
-				placeholder: "data URL omitted: image/svg+xml",
-			},
-			{
-				// cut +39: `${"QUFB".repeat(9)}QUL` (just below 40-char floor)
-				head: `history ![x](data:image/svg+xml;base64,${"QUFB".repeat(9)}QUL`,
-				placeholder: "data URL omitted: image/svg+xml",
-			},
-			{
-				// marker directly after comma: pre-guard slice landed on `;base64,`
-				head: "data:image/webp;base64, [...900ch elided...] QUFB rest",
-				placeholder: "data URL omitted: image/webp",
-				retain: " rest",
-			},
-			{
-				// parameterized archive fragment: explicit source+archive RFC 2397 requirement
-				head: "data:image/svg+xml;charset=utf-8;base64,Q",
-				placeholder: "data URL omitted: image/svg+xml;charset=utf-8",
-			},
-		];
-		for (const row of rows) {
-			const blocks = snapcompact.historyBlocks({
-				frames: [],
-				totalChars: row.head.length,
-				truncatedChars: 5,
-				textHead: row.head,
-				textTail: "tail",
-			});
-			const text = blocks.map(b => (b.type === "text" ? b.text : "")).join("\n");
-			expect(text).not.toMatch(recognizableDataUrl);
-			expect(text).toContain(row.placeholder);
-			if (row.retain !== undefined) {
-				expect(text).toContain(row.retain);
-				expect(text).not.toContain(";base64,");
-				expect(text).not.toContain("ch elided");
-			}
-		}
+	it.each([
+		// Empty payload after `;base64,` (regex `*` zero-width match).
+		["history ![x](data:image/svg+xml;base64,", "image/svg+xml"],
+		// One char: strict archive path below the source floor.
+		["history ![x](data:image/svg+xml;base64,Q", "image/svg+xml"],
+		// 39 chars: just below the 40-char floor.
+		[`history ![x](data:image/svg+xml;base64,${"QUFB".repeat(9)}QUL`, "image/svg+xml"],
+		// Parameterized archive fragment (RFC 2397).
+		["data:image/svg+xml;charset=utf-8;base64,Q", "image/svg+xml;charset=utf-8"],
+	])("prevents historyBlocks from replaying the poisoned archive prefix %j", (textHead, mime) => {
+		const text = poisonedBlocksText(textHead);
+		expect(text).not.toMatch(recognizableDataUrl);
+		expect(text).toContain(`data URL omitted: ${mime}`);
 	});
 
-	it("prevents archive migration text from replaying invalid image input to summarizers/providers", () => {
-		const poisoned = "data:image/png;base64,QUFB [...900ch elided...] QUFB";
-		const text = snapcompact.archiveSourceText({
-			frames: [],
-			totalChars: poisoned.length,
-			truncatedChars: 0,
-			textHead: poisoned,
-		});
-		expect(text).toContain("[data URL omitted: image/png, 908 base64 chars]");
+	it("prevents a pre-guard elision marker after `;base64,` from replaying through historyBlocks or migration text", () => {
+		// The pre-guard slice landed right on `;base64,`.
+		const text = poisonedBlocksText("data:image/webp;base64, [...900ch elided...] QUFB rest");
 		expect(text).not.toMatch(recognizableDataUrl);
+		expect(text).toContain("data URL omitted: image/webp");
+		expect(text).toContain(" rest");
+		expect(text).not.toContain(";base64,");
+		expect(text).not.toContain("ch elided");
+		const migrated = archiveSourceText(textArchive("data:image/png;base64,QUFB [...900ch elided...] QUFB"));
+		expect(migrated).toContain(omitted("image/png", 908));
+		expect(migrated).not.toMatch(recognizableDataUrl);
 	});
 
 	it("prevents unmatched Markdown brackets from stalling tool-result compaction", () => {
-		// Unmatched `[` plus `;base64,` used to stall tool-result compaction in
-		// the data-URL matcher before the 2,000-character cap could apply.
-		const text = `${"[".repeat(80_000)};base64,`;
-		const out = snapcompact.serializeConversation([createToolResultMessage(text)]);
+		// Unmatched `[` plus `;base64,` used to stall the data-URL matcher before the 2,000-character cap applied.
+		const out = serializeConversation([toolResult(`${"[".repeat(80_000)};base64,`)]);
 		const marker = "[…78008ch elided…]";
-		expect(out).toContain(marker);
-		expect(out).toContain(
-			`${snapcompact.DIM_ON}${"[".repeat(1200)} ${marker} ${"[".repeat(792)};base64,${snapcompact.DIM_OFF}`,
-		);
+		expect(out).toContain(`${DIM_ON}${"[".repeat(1200)} ${marker} ${"[".repeat(792)};base64,${DIM_OFF}`);
 	}, 2_000);
 });

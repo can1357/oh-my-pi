@@ -13,6 +13,7 @@ import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import type { ShellVizPresentation } from "@oh-my-pi/pi-wire";
 import type { OutputMeta } from "../../tools/output-meta-format";
 import { stripOutputNotice, stripTrailingNotice } from "../../tools/output-meta-format";
+import { formatExitCodeNotice, formatWallTimeNotice } from "../../tools/details/bash";
 import { resultText } from "./default";
 import type { ToolHead, ToolPresenter, ToolResult, ToolView, ToolViewState } from "./contract";
 import { registerToolPresenter } from "./registry";
@@ -241,15 +242,14 @@ function stripNotices(raw: string, details: BashDetails | undefined): { text: st
 	let text =
 		job?.state === "running"
 			? stripTrailingNotice(raw, line => {
-					const prefix = `Backgrounded as job ${job.jobId}`;
-					return line.startsWith(prefix) && (line[prefix.length] === ";" || line[prefix.length] === " ");
+					const prefix = `[backgrounded as ${job.jobId}`;
+					return line.startsWith(prefix) && (line[prefix.length] === "," || line[prefix.length] === " ");
 				})
 			: raw;
 	text = stripOutputNotice(text, details?.meta);
-	if (details?.exitCode !== undefined)
-		text = stripTrailingNotice(text, `Command exited with code ${details.exitCode}`);
+	if (details?.exitCode !== undefined) text = stripTrailingNotice(text, formatExitCodeNotice(details.exitCode));
 	if (details?.wallTimeMs !== undefined && details.wallTimeNoticeEmitted !== false)
-		text = stripTrailingNotice(text, `Wall time: ${(details.wallTimeMs / 1000).toFixed(2)} seconds`);
+		text = stripTrailingNotice(text, formatWallTimeNotice(details.wallTimeMs));
 	return stripRawOutputNotice(text);
 }
 
@@ -378,9 +378,20 @@ function shellHead(
 	};
 }
 
+/** Where a bash run ran: the directory the executor hoisted a leading `cd` into, and how that `cd` was joined. */
+export interface ShellRanIn {
+	readonly cwd?: string;
+	readonly cdSeparator?: ";";
+}
+
 /** The shell engine's presentation the transcript threads in (`bash` with shell visualization). */
 interface ShellContext {
 	readonly shellPresentation?: ShellVizPresentation;
+	/**
+	 * Set when the presentation is of the run's trace (the script after any hoisted leading `cd`, not the
+	 * raw command): where it ran, held across a later result without details (an abort).
+	 */
+	readonly shellRanIn?: ShellRanIn;
 	readonly shellReplayEpoch?: number;
 	readonly shellStep?: { readonly focus: readonly string[] };
 	/** Takes the `shell` node's events (its view toggle and menu: layers, split, inspect). */
@@ -483,6 +494,11 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 			const previewLines = context?.previewLines ?? DEFAULT_PREVIEW_LINES;
 			const shell = state.renderContext as ShellContext | undefined;
 			const presentation = shell?.shellPresentation;
+			// The traced script is the command after the executor hoisted any leading `cd`,
+			// so its directory comes from where the run ran; untraced, the raw command still carries it.
+			const ranIn = shell?.shellRanIn;
+			const scriptCwd = ranIn?.cwd ?? config.cwd?.(args);
+			const prefix = ranIn ? line(args, ranIn).prefix : cmd.prefix;
 			const runStateValue = runState(details, isError, isPartial, state.cancelled === true);
 			const elapsedMs = isPartial
 				? state.elapsedMs
@@ -517,7 +533,7 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 							context={shell!}
 							presentation={presentation}
 							liveOrigin={state.executionStarted}
-							cwd={displayWorkdir(config.cwd?.(args))}
+							cwd={displayWorkdir(scriptCwd)}
 						/>
 					) : (
 						<RunInput source={cmd.text} role="omp.tool.bash.command" lang="bash" wrap />
@@ -547,7 +563,7 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 				inline: true,
 				term: {
 					look: "bash",
-					prefix: cmd.prefix,
+					prefix,
 					header: config.header,
 					...(callIntent(args) ? { intent: callIntent(args) } : {}),
 					result: true,
@@ -566,7 +582,6 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 /** Shell args of the `bash` tool. */
 export interface BashArgs {
 	readonly command?: string;
-	readonly cwd?: string;
 	readonly env?: Record<string, unknown>;
 	readonly timeout?: number;
 	readonly name?: string;
@@ -575,7 +590,6 @@ export interface BashArgs {
 export const bashPresenter = shellPresenter<BashArgs>({
 	title: args => (args?.name ? `Bash · ${String(args.name)}` : "Bash"),
 	command: args => args?.command,
-	cwd: args => args?.cwd,
 	env: args => args?.env,
 	header: false,
 });

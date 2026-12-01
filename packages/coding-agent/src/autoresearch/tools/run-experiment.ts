@@ -1,11 +1,10 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import * as vcs from "@oh-my-pi/pi-natives/vcs";
 
 import { formatBytes, procmgr } from "@oh-my-pi/pi-utils";
 import { Settings } from "../../config/settings";
-import { executeBash } from "../../exec/bash-executor";
+import { executeBash, sessionShellEnv } from "../../exec/bash-executor";
 import type { ToolDefinition } from "../../extensibility/extensions";
 
 import {
@@ -28,7 +27,7 @@ import { formatNum } from "../tool-details";
 import { formatElapsed } from "../results-data";
 import { buildExperimentState } from "../state";
 import { quotePosixArgument } from "../../utils/shell-quote";
-import { openAutoresearchStorageIfExists } from "../storage";
+import { NO_ACTIVE_SESSION_ERROR, openActiveSession } from "../storage";
 import type { AutoresearchToolFactoryOptions } from "../types";
 import type { ASIData, RunDetails, RunExperimentProgressDetails } from "../tool-details";
 import { DEFAULT_HARNESS_COMMAND, HARNESS_FILENAME } from "../tool-details";
@@ -68,19 +67,9 @@ export function createRunExperimentTool(
 		parameters: runExperimentSchema,
 		defaultInactive: true,
 		async execute(_toolCallId, params, signal, onUpdate, ctx) {
-			const storage = await openAutoresearchStorageIfExists(ctx.cwd);
-			const currentBranch = (await vcs.git(ctx.cwd)?.currentBranch()) ?? null;
-			const session = storage?.getActiveSessionForBranch(currentBranch) ?? null;
-			if (!storage || !session) {
-				return {
-					content: [
-						{
-							type: "text",
-							text: "Error: no active autoresearch session for the current branch. Call init_experiment first.",
-						},
-					],
-				};
-			}
+			const active = await openActiveSession(ctx.cwd);
+			if (!active) return { content: [{ type: "text", text: NO_ACTIVE_SESSION_ERROR }] };
+			const { storage, session } = active;
 
 			const runtime = options.getRuntime(ctx);
 
@@ -131,6 +120,10 @@ export function createRunExperimentTool(
 				execution = await executeProcess({
 					command: await resolveHarnessExecLine(),
 					cwd: ctx.cwd,
+					env: sessionShellEnv({
+						id: ctx.sessionManager.getSessionId(),
+						file: ctx.sessionManager.getSessionFile(),
+					}),
 					logPath: benchmarkLogPath,
 					timeoutMs,
 					signal,
@@ -260,6 +253,8 @@ async function resolveHarnessExecLine(): Promise<string> {
 async function executeProcess(opts: {
 	command: string;
 	cwd: string;
+	/** Session identity for the command ({@link sessionShellEnv}). */
+	env: Record<string, string>;
 	logPath: string;
 	timeoutMs: number;
 	signal?: AbortSignal;
@@ -302,6 +297,7 @@ async function executeProcess(opts: {
 	try {
 		const result = await executeBash(opts.command, {
 			cwd: opts.cwd,
+			env: opts.env,
 			sessionKey: `autoresearch:${opts.cwd}`,
 			timeout: opts.timeoutMs > 0 ? opts.timeoutMs : 2_147_000_000,
 			signal: opts.signal,

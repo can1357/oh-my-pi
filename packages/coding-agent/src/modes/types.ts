@@ -12,6 +12,7 @@ import type { KeyId } from "../config/keybindings/key-id";
 import type { KeybindingsManager } from "../config/keybindings/keybindings";
 import type { SpaceHoldHandler } from "../config/keybindings/space-hold";
 import type { Settings } from "../config/settings";
+import type { AiuTotals } from "../session/aiu-billing";
 import type {
 	AutocompleteProviderFactory,
 	ExtensionCustomFactory,
@@ -21,6 +22,7 @@ import type {
 	ExtensionUISelectItem,
 	ExtensionWidgetContent,
 	ExtensionWidgetOptions,
+	TranscriptEvent,
 } from "../extensibility/extensions";
 import type {
 	CompactOptions,
@@ -38,6 +40,7 @@ import type { AgentSession } from "../session/agent-session";
 import type { AgentViewSession } from "../session/agent-session-handle";
 import type { DroppedPrompt } from "../session/agent-session-types";
 import type { CompactMode } from "../session/compact-modes";
+import type { ToolActivityMode } from "./settings";
 import type { ForeignSessionSource } from "../session/foreign-session-store";
 import type { HistoryStorage } from "../session/history-storage";
 import type { SessionContext } from "../session/session-context";
@@ -65,6 +68,7 @@ import type {
 	TrayModel,
 	WorkingSpec,
 } from "../ui/dock";
+import type { ErrorBannerAction } from "../ui/overlays/panels/error-banner";
 import type { HookSelectorProps } from "../ui/overlays/pickers/hook-selector";
 import type {
 	BlockOptions,
@@ -82,7 +86,7 @@ import type { ToolCall, ToolCallResult } from "../ui/transcript/tool-block";
 import type { EventBus } from "../utils/event-bus";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { BlockedKind } from "../utils/run-status";
-import type { TokenRateMeter } from "../utils/token-rate";
+import type { TokenRateReading } from "../utils/token-rate";
 import type { TranscriptReplica } from "./interactive/transcript-replica";
 import type { EventController } from "./controllers/event-controller";
 import type { OAuthManualInputManager } from "./oauth-manual-input";
@@ -303,6 +307,8 @@ export interface ToolCallSpec {
 	readonly id: string;
 	/** Directory the call's relative paths resolve against. */
 	readonly cwd: string;
+	/** Wall-clock ms the model made the call (a replayed call's message time); defaults to now. */
+	readonly timestamp?: number;
 }
 
 /**
@@ -317,8 +323,8 @@ export interface PendingTool {
 	readonly call?: ToolCall;
 	readonly group?: ReadGroup;
 	readonly reply?: AssistantView;
-	/** Streamed (or final) args. */
-	updateArgs(args: unknown, toolCallId: string): void;
+	/** Streamed (or final) args; `timestamp` dates a read joining a group (wall-clock ms, default now). */
+	updateArgs(args: unknown, toolCallId: string, timestamp?: number): void;
 	/** The edit preview a streaming edit-like call pushes. */
 	updateStreamPreview(preview: unknown): void;
 	/** A progress frame (`partial`) or the final result. */
@@ -355,6 +361,8 @@ export interface InteractiveModeInitOptions {
 	autoStartCollab?: boolean;
 	/** A command-line prompt runs once startup ends: report `working` from the first frame. */
 	startupRun?: boolean;
+	/** Host-owned work that can wait until the live composer has had time to handle input. */
+	startupBackgroundWork?: () => void;
 }
 
 export type InteractiveSelectorDialogOptions = ExtensionUIDialogOptions &
@@ -373,6 +381,17 @@ export interface ResumeSessionOptions {
 	 * `sessionPath` is that copy, and the notice names the file it came from.
 	 */
 	continuation?: SessionContinuation;
+}
+
+/** How {@link InteractiveModeContext.applyCwdChange} re-scopes the session and reports memory. */
+export interface CwdChangeOptions {
+	/** The session returns to a directory after a failed move; see `CwdRescopeOptions.restore`. */
+	restore?: boolean;
+	/**
+	 * Receives the memory warning for the directory the call leaves the session in, at most once per call.
+	 * A caller that applies a cwd again during a rollback shows only the last call's warning.
+	 */
+	onWarning: (warning: string) => void;
 }
 
 export interface RenderSessionContextOptions {
@@ -486,6 +505,8 @@ export interface InteractiveModeContext {
 	 * Replaces `editorContainer.clear(); editorContainer.addChild(dialog); ui.setFocus(dialog)`.
 	 */
 	showEditorAreaDialog(factory: () => JSXNode, options?: OverlayOptions): OverlayHandle;
+	/** Whether a dialog holds the composer's place. */
+	editorAreaDialogOpen(): boolean;
 	/** Show a pin change already written to the pins file; supersedes any in-flight pins-file reload. */
 	applySessionPin(sessionId: string, pinned: boolean): void;
 	syncComposerShape(): void;
@@ -522,6 +543,18 @@ export interface InteractiveModeContext {
 	};
 	/** Focus the main view on an agent's live session (delegates to SessionFocusController.focusAgent). */
 	focusAgentSession(id: string): Promise<void>;
+	/** Whether a draft may be addressed to agent `id` (a local subagent other than the viewed one). */
+	isAddressable(id: string): boolean;
+	/**
+	 * Send `text` to agent `id` as the user's message without moving the view (a parked agent
+	 * revives; a busy one is steered), and record it as an `omp.fleet.sent` row. Throws a
+	 * user-displayable Error when the agent cannot take it.
+	 */
+	sendToAgent(id: string, text: string, images?: readonly ImageContent[]): Promise<void>;
+	/** Whether fleet row `fleetId` (a receipt, a sent row) was drawn live and still shows. */
+	fleetRowShown(fleetId: string): boolean;
+	/** A finished background agent or job leaves a receipt in the transcript (a native host draws the tray). */
+	drawsFleetReceipts(): boolean;
 	/** Focus the focused agent's parent session, falling back to main (delegates to focusParent). */
 	focusParentSession(): Promise<void>;
 	/** Return the view to the main session (delegates to SessionFocusController.unfocus). */
@@ -606,14 +639,14 @@ export interface InteractiveModeContext {
 	isBashMode: boolean;
 	/**
 	 * Ctrl+O: tool output, read groups, `!`/`$` runs and expandable messages show in full.
-	 * Reactive like every display flag below ({@link hideToolActivity}, {@link hideThinkingBlock},
+	 * Reactive like every display flag below ({@link toolActivity}, {@link hideThinkingBlock},
 	 * {@link proseOnlyThinking}, {@link expandThinkingBlocks}): assigning it repaints every live
 	 * block that reads it; blocks already in terminal scrollback keep their rows until the
 	 * scrollback is rebuilt (`shell.host?.replayHistory()`). No walking blocks to push it.
 	 */
 	toolOutputExpanded: boolean;
-	/** Tool activity hidden (reactive, see {@link toolOutputExpanded}). */
-	hideToolActivity: boolean;
+	/** How tool activity shows: `display.toolActivity` (reactive, see {@link toolOutputExpanded}). */
+	toolActivity: ToolActivityMode;
 	todoExpanded: boolean;
 	planModeEnabled: boolean;
 	vibeModeEnabled: boolean;
@@ -678,7 +711,7 @@ export interface InteractiveModeContext {
 	 */
 	servedModelTracker: ServedModelTracker;
 	/** Live gen tok/s for the working row; fed by streamed deltas, reset per run. */
-	tokenRate: TokenRateMeter;
+	tokenRate: TokenRateReading;
 	/**
 	 * What holds the status row's working row, undefined while none does (the idle retry hint and
 	 * a background compaction, `hud.status.background.run`, are not working rows). Replaces the
@@ -718,7 +751,7 @@ export interface InteractiveModeContext {
 	playWelcomeIntro(): void;
 	/** Close and quit. Operator quits are cancellable by extensions; pass `cancellable: false` for forced closes. */
 	shutdown(options?: { cancellable?: boolean }): Promise<void>;
-	/** Tear down like {@link shutdown}, then relaunch the CLI with the original launch flags, resuming this session. */
+	/** Restart with the original launch flags, resuming this session. Refuse if the working directory was removed. */
 	restart(): Promise<void>;
 	/** Request graceful shutdown at the next fully settled boundary, including background turns. */
 	requestShutdown(): void;
@@ -726,7 +759,6 @@ export interface InteractiveModeContext {
 
 	// Extension UI integration
 	setToolUIContext(uiContext: ExtensionUIContext, hasUI: boolean): void;
-	initializeHookRunner(uiContext: ExtensionUIContext, hasUI: boolean): void;
 	/** Stack extension autocomplete behavior on top of the built-in editor provider. */
 	addAutocompleteProvider(factory: AutocompleteProviderFactory): void;
 
@@ -752,9 +784,10 @@ export interface InteractiveModeContext {
 	presentAssistant(message?: AssistantMessage, options?: PresentAssistantOptions): AssistantView;
 	/**
 	 * Replay `entries` into a transcript of their own, drawn by the session's block presenters (the
-	 * rewind page's turns). Dispose it when the page closes.
+	 * rewind page's turns). `clipped`: the entries are a later part of the session, so the run they
+	 * open in may have started above them. Dispose it when the page closes.
 	 */
-	createTranscriptReplica(entries: readonly TranscriptEntryLike[]): TranscriptReplica;
+	createTranscriptReplica(entries: readonly TranscriptEntryLike[], clipped: boolean): TranscriptReplica;
 	/**
 	 * Mount a tool call's block: a tool card, or a reply block for a built-in `write` to a reply
 	 * URL (`out://`). Wired to the display flags; registers nothing in {@link pendingTools}.
@@ -772,12 +805,19 @@ export interface InteractiveModeContext {
 		run: ExecRun,
 		options?: { readonly deferred?: boolean; readonly recorded?: BashExecutionMessage | PythonExecutionMessage },
 	): ExecRunPresentation;
+	/**
+	 * Mount a session event's notice (a TTSR hit, a todo reminder), drawn as the extension
+	 * transcript presenters ask. `event` may change while on screen (a TTSR hit merging more rules).
+	 */
+	presentEvent(event: Accessor<TranscriptEvent>): TranscriptBlock;
 	/** What `block` shows (assistant reply, tool call, exec run, message), undefined for static blocks. */
 	transcriptEntry(block: TranscriptBlock): TranscriptEntry | undefined;
 	/** Show session information in a focused transient overlay; `context` adds a context-window meter natively. */
 	showSessionInfo(info: string, context?: ContextUsage): void;
 	/** Mount command output deferred by {@link presentCommandOutput}. */
 	flushPendingCommandOutput(): void;
+	/** Hide the deferred command output preview; the output still mounts at the settle. False when none is shown (Esc falls through). */
+	dismissDeferredCommandOutput(): boolean;
 	/**
 	 * Remove every transcript block (disposing their roots, so timers and subscriptions stop) and
 	 * forget the block maps. Used before a full rebuild.
@@ -787,9 +827,11 @@ export interface InteractiveModeContext {
 	/** Show the ctrl+p role chip track above the editor, `activeIndex` filled. */
 	showModelCycleTrack(segments: readonly TrackSegment[], activeIndex: number): void;
 	showError(message: string): void;
-	showPinnedError(message: string): void;
+	showPinnedError(message: string, actions?: readonly ErrorBannerAction[]): void;
 	clearPinnedError(): void;
 	showWarning(message: string, options?: { hideWithToolActivity?: boolean }): void;
+	/** The provider's `active-notice` line when the viewed session moves onto a new model of that provider. */
+	showActiveModelNotice(): void;
 	showNewVersionNotification(newVersion: string): void;
 	clearEditor(): void;
 	updatePendingMessagesDisplay(): void;
@@ -992,12 +1034,12 @@ export interface InteractiveModeContext {
 	refreshSlashCommandState(cwd?: string): Promise<void>;
 	/** Reload session skills and derived `/skill:<name>` commands. */
 	refreshSkillState(): Promise<void>;
-	applyCwdChange(newCwd: string): Promise<boolean>;
+	applyCwdChange(newCwd: string, options: CwdChangeOptions): Promise<boolean>;
 
 	// Selector handling
 	showSettingsSelector(): void;
 	/** Open the fullscreen `/usage` dashboard overlay for the given reports. */
-	showUsageDashboard(reports: UsageReport[]): void;
+	showUsageDashboard(reports: UsageReport[], sessionAiu?: AiuTotals): void;
 	showAdvisorConfigure(): void;
 	showHistorySearch(): void;
 	showExtensionsDashboard(): void;
@@ -1008,9 +1050,9 @@ export interface InteractiveModeContext {
 	/** Session-only switch to an already-resolved model (`/switch <selector>`); compacts first when over context. */
 	switchSessionModel(model: Model, thinkingLevel?: ConfiguredThinkingLevel): Promise<void>;
 	showPluginSelector(mode?: "install" | "uninstall"): Promise<void>;
-	showUserMessageSelector(startAt?: string): void;
-	showCopySelector(): void;
-	showTreeSelector(): void;
+	showUserMessageSelector(startAt?: string): Promise<void>;
+	showCopySelector(): Promise<void>;
+	showTreeSelector(): Promise<void>;
 	/** Open the `/effort` picker over the levels the current model accepts. */
 	showThinkingSelector(): void;
 	showSessionSelector(source?: ForeignSessionSource): void;
@@ -1083,16 +1125,23 @@ export interface InteractiveModeContext {
 	handleCleanseEscape(): boolean;
 	/**
 	 * Show a read-only command report outside the transcript: in the `report` slot above the
-	 * composer like `/btw` (a full-screen page when taller) in text mode, a `/usage`-style sheet
-	 * natively. `body` builds the report's content (runs once, in the report's root). Replaces the
-	 * report already shown.
+	 * composer like `/btw` (a full-screen page when taller, and always in fullscreen mode) in text
+	 * mode, a `/usage`-style sheet natively. `body` builds the report's content (runs once, in the
+	 * report's root). Replaces the report already shown.
 	 */
 	showCommandReport(options: { title: string; head?: TspText; body: () => JSXNode }): void;
 	/** The jobs sheet (the jobs pill's), on job `selected` when it lists it. */
 	showJobsSheet(selected?: string): void;
+	/** On a native host with the tray: open the Tape (the fleet over time); false elsewhere. */
+	openFleetTape(): boolean;
+	/** On a native host with the tray: move the keys into its glance; false elsewhere or with nothing on it. */
+	focusFleet(): boolean;
 	/** Clear the docked command report; false when none was shown (Esc falls through). */
 	dismissCommandReport(): boolean;
-	/** Screen rows a report above the editor may take (all of them but the editor and the chrome under it). */
+	/**
+	 * Screen rows a report above the editor may take: all of them but the editor and the chrome
+	 * under it, none in fullscreen mode; undefined natively.
+	 */
 	commandReportRows(): number | undefined;
 	cycleThinkingLevel(): void;
 	cycleRoleModel(direction?: "forward" | "backward"): Promise<void>;

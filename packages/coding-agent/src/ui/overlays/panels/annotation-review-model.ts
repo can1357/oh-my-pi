@@ -13,6 +13,7 @@
  */
 import type { Accessor, TextEdit } from "@oh-my-pi/pi-tui";
 import { signal } from "@oh-my-pi/pi-tui";
+import type { HighlightedLine } from "@oh-my-pi/pi-tui/text/highlight";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import type {
 	AnnotationOverlayDraft,
@@ -25,7 +26,9 @@ import type {
 	TextReviewOverlayResult,
 	TextReviewSource,
 } from "../../../extensibility/custom-commands/bundled/annotate/annotation-types";
-import { type AnnotationFrame, annotationFrame, canShowRail } from "./annotation-review-frame";
+import { type AnnotationFrame, annotationFrame, canShowRail, viewportSource } from "./annotation-review-frame";
+import { applyEdit, isDownKey, isUpKey, stepChooser } from "./common";
+import { highlightReviewDiff, highlightReviewText } from "./annotation-review-syntax";
 import { selectKeyId } from "../../../config/keybindings/matchers";
 
 export const CONTINUE_CODE_REVIEW_ACTION = "Continue with LLM review";
@@ -121,6 +124,8 @@ export class AnnotationReviewModel {
 	viewportDriven = false;
 	viewportTowardEnd = false;
 	#textEdited = false;
+	#sourceSyntaxKey: readonly string[] | ReviewDiffFile | undefined;
+	#sourceSyntaxRows: readonly (HighlightedLine | undefined)[] | undefined;
 	#external = false;
 	#rev = 0;
 	/** Moves since the last draw: the view follows the cursor (or the cursor the view) once drawn. */
@@ -193,19 +198,9 @@ export class AnnotationReviewModel {
 
 	/** The source line the view rests on: its top line, or its last after paging to the end. */
 	#viewportSource(frame: AnnotationFrame, rows: number): number {
-		const rowBySource = frame.rowBySource;
-		if (rowBySource.length === 0) return this.sourceIndex;
+		if (frame.rowBySource.length === 0) return this.sourceIndex;
 		const top = Math.max(0, Math.min(this.offset, frame.maxOffset));
-		const bottom = top + Math.max(0, rows - 1);
-		let topSource = 0;
-		let lastVisible = 0;
-		for (let index = 1; index < rowBySource.length; index++) {
-			const row = rowBySource[index];
-			if (row === undefined || row > bottom) break;
-			lastVisible = index;
-			if (row <= top) topSource = index;
-		}
-		return this.viewportTowardEnd && top >= frame.maxOffset ? lastVisible : topSource;
+		return viewportSource(frame.rowBySource, top, rows, this.viewportTowardEnd, frame.maxOffset);
 	}
 
 	/** Whether the file rail is shown (diffs, wide enough). */
@@ -346,6 +341,20 @@ export class AnnotationReviewModel {
 		return this.currentFile()?.rows.filter(isSourceRow) ?? [];
 	}
 
+	/** Syntax spans for the current snapshot, independent of width, theme and note edits. */
+	sourceSyntax(): readonly (HighlightedLine | undefined)[] | undefined {
+		const source = this.textSource;
+		const file = this.currentFile();
+		const key = source ? this.textLines : file;
+		if (this.#sourceSyntaxKey !== key) {
+			this.#sourceSyntaxKey = key;
+			this.#sourceSyntaxRows = source
+				? highlightReviewText(source, this.textLines)
+				: file && highlightReviewDiff(file);
+		}
+		return this.#sourceSyntaxRows;
+	}
+
 	#rowCount(): number {
 		return this.textSource ? this.textLines.length : this.currentSourceRows().length;
 	}
@@ -449,14 +458,6 @@ export class AnnotationReviewModel {
 		return true;
 	}
 
-	#isUp(id: string, text: string | undefined): boolean {
-		return id === "up" || text === "k";
-	}
-
-	#isDown(id: string, text: string | undefined): boolean {
-		return id === "down" || text === "j";
-	}
-
 	#cycle(direction: number): void {
 		// The native sheet always has the rail for diffs.
 		const regions: ReviewFocus[] = this.textSource ? ["diff", "actions"] : ["files", "diff", "actions"];
@@ -467,8 +468,8 @@ export class AnnotationReviewModel {
 
 	#filesKey(id: string, text: string | undefined): void {
 		if (text === "a") this.#startNote("file");
-		else if (this.#isUp(id, text)) this.#selectFile(Math.max(0, this.fileIndex - 1));
-		else if (this.#isDown(id, text)) this.#selectFile(Math.min(this.files.length - 1, this.fileIndex + 1));
+		else if (isUpKey(id, text)) this.#selectFile(Math.max(0, this.fileIndex - 1));
+		else if (isDownKey(id, text)) this.#selectFile(Math.min(this.files.length - 1, this.fileIndex + 1));
 		else if (id === "right" || text === "l" || id === "enter") this.focus = "diff";
 	}
 
@@ -484,8 +485,8 @@ export class AnnotationReviewModel {
 		}
 		if (id === "shift+up") return this.#moveCursor(-FAST_ROWS);
 		if (id === "shift+down") return this.#moveCursor(FAST_ROWS);
-		if (this.#isUp(id, text)) return this.#moveCursor(-1);
-		if (this.#isDown(id, text)) return this.#moveCursor(1);
+		if (isUpKey(id, text)) return this.#moveCursor(-1);
+		if (isDownKey(id, text)) return this.#moveCursor(1);
 		if (id === "pageUp" || id === "pageDown") {
 			const frame = this.reference();
 			const step = Math.max(1, frame.bodyRows - 1) * (id === "pageUp" ? -1 : 1);
@@ -515,8 +516,8 @@ export class AnnotationReviewModel {
 	}
 
 	#actionsKey(id: string, text: string | undefined, armed: boolean): void {
-		const up = this.#isUp(id, text);
-		if (up || this.#isDown(id, text)) {
+		const up = isUpKey(id, text);
+		if (up || isDownKey(id, text)) {
 			const step = up ? -1 : 1;
 			for (let index = this.actionIndex + step; index >= 0 && index < this.actions.length; index += step) {
 				if (this.actionDisabled(index)) continue;
@@ -604,11 +605,9 @@ export class AnnotationReviewModel {
 
 	/** An edit of the note draft. */
 	editDraft(edit: TextEdit): void {
-		if (!this.annotating || edit.len !== this.draft.text.length) return;
-		this.draft = {
-			text: `${this.draft.text.slice(0, edit.from)}${edit.text}${this.draft.text.slice(edit.to)}`,
-			cursor: edit.cursor,
-		};
+		const draft = this.annotating ? applyEdit(this.draft, edit) : undefined;
+		if (!draft) return;
+		this.draft = draft;
 		this.touch();
 	}
 
@@ -698,10 +697,7 @@ export class AnnotationReviewModel {
 	#chooserKey(id: string, text: string | undefined): void {
 		const chooser = this.chooser!;
 		if (id === this.cancelKey) this.chooser = undefined;
-		else if (this.#isUp(id, text))
-			chooser.selected = (chooser.selected - 1 + chooser.entries.length) % chooser.entries.length;
-		else if (this.#isDown(id, text)) chooser.selected = (chooser.selected + 1) % chooser.entries.length;
-		else if (id === "enter") this.#pickChosen();
+		else if (!stepChooser(chooser, id, text) && id === "enter") this.#pickChosen();
 	}
 
 	#pickChosen(): void {
