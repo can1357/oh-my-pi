@@ -1045,6 +1045,20 @@ function ephemeralMaxTokensRejection(model: Model): string | undefined {
 	return undefined;
 }
 
+/**
+ * Whether a `before_agent_start` system prompt still carries the base tool-command catalog, so mount
+ * and roster notices need not repeat it. The catalog rides the base's first block (see
+ * `buildSystemPrompt`), so only that block counts: an override may edit or drop any other block, append
+ * blocks, or wrap the first one in text. The exact-element check settles the usual kept-and-appended
+ * case without scanning the prompt.
+ */
+function overrideKeepsToolCommandCatalog(base: readonly string[], override: readonly string[] | undefined): boolean {
+	if (override === undefined) return true;
+	const catalogBlock = base[0];
+	if (catalogBlock === undefined) return false;
+	return override.includes(catalogBlock) || override.some(part => part.includes(catalogBlock));
+}
+
 /** True for transcript messages that create, use, or report on eval runtime state. */
 function isEvalActivity(message: AgentMessage): boolean {
 	if (message.role === "pythonExecution" || (message.role === "toolResult" && message.toolName === "eval")) {
@@ -10374,13 +10388,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			laps.lap("messagesMs");
 			if (!overrideIsCurrent()) continue;
 			logger.debug("Agent start prepared", { origin, attempts: attempt + 1, ...laps.record() });
-			const override = result?.systemPrompt;
 			return {
-				// An override that keeps every base block verbatim (appending blocks or text) still
-				// delivers the base tool-command catalog, so mount and roster notices need not repeat it.
-				baseToolCommandCatalogDelivered:
-					override === undefined ||
-					basePreparation.systemPrompt.every(block => override.some(part => part.includes(block))),
+				baseToolCommandCatalogDelivered: overrideKeepsToolCommandCatalog(
+					basePreparation.systemPrompt,
+					result?.systemPrompt,
+				),
 				commit: () => {
 					// No await may separate ownership validation from publishing memory and policy.
 					if (!isCurrent() || !overrideIsCurrent()) return undefined;
