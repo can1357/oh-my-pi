@@ -2169,13 +2169,19 @@ function denseCompanion(high: Shape, api: Api | undefined): Shape {
 
 /**
  * Whether every frame of `archive` is laid out as {@link compact} lays one out
- * in `shape` for `reader`: the grid, ink and detail hint of `shape` or of its
- * dense companion for the foveated middle. Frames without shape metadata
- * (older renderers) are the legacy sentence-ink grid.
+ * in `shape` for `reader`: the edge, grid, ink and detail hint of `shape` or of
+ * its dense companion for the foveated middle. Frames without shape metadata
+ * (older renderers) are the legacy sentence-ink grid. An externalized frame
+ * payload is read through `resolveFrameData`, at most once.
  */
-export function archiveInShape(archive: Archive, shape: Shape, reader: ShapeTarget | undefined): boolean {
+export function archiveInShape(
+	archive: Archive,
+	shape: Shape,
+	reader: ShapeTarget | undefined,
+	resolveFrameData?: HistoryBlockOptions["resolveFrameData"],
+): boolean {
 	const tiers = [shape, denseCompanion(shape, reader?.api)].map(tier => ({ tier, ...geometry(tier) }));
-	return archive.frames.every(frame =>
+	const laidOut = archive.frames.every(frame =>
 		tiers.some(
 			({ tier, cols, rows }) =>
 				frame.cols === cols &&
@@ -2186,6 +2192,16 @@ export function archiveInShape(archive: Archive, shape: Shape, reader: ShapeTarg
 				(frame.stopwordDim ?? false) === (tier.stopwordDim ?? false) &&
 				frame.detail === tier.imageDetail,
 		),
+	);
+	const first = archive.frames[0];
+	if (!laidOut || !first) return laidOut;
+	// Grids collide across cells and edges (8x8 cells at 1536 px and 6x6 at 1152 px are both 192x192), and all
+	// frames of an archive share one edge: the first frame's PNG header (IHDR width) holds it.
+	const data = isUnresolvedBlobReference(first.data) ? resolveFrameData?.(first.data)?.read() : first.data;
+	return (
+		data !== undefined &&
+		data.length >= 32 &&
+		Buffer.from(data.slice(0, 32), "base64").readUInt32BE(16) === shape.frameSize
 	);
 }
 
