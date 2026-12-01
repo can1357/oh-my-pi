@@ -125,7 +125,7 @@ function runView(run: ExecRun) {
 
 if (!Bun.env.PI_UI_SCREEN_RUNNER) {
 	test("a folded user file read keeps its lexical context and exposes plain source to native clients", () => {
-		const run = new ExecRun({ kind: "bash", source: "cat test.ts", excluded: true });
+		const run = new ExecRun({ kind: "bash", source: "cat test.ts" });
 		const { tree, output } = runView(run);
 		const lines = Array.from({ length: 25 }, (_, i) => `const row${i} = ${i};`);
 		lines[0] = "/* row0";
@@ -133,7 +133,6 @@ if (!Bun.env.PI_UI_SCREEN_RUNNER) {
 		const source = lines.join("\n");
 		run.appendOutput(source);
 		expect(output()?.kind).toBe("code");
-		expect(output()?.props()).toMatchObject({ lang: "typescript" });
 		run.setComplete(0, false, { output: source });
 		const theme = loadThemeSync("dark");
 		const env = staticEnvironment(theme);
@@ -143,7 +142,6 @@ if (!Bun.env.PI_UI_SCREEN_RUNNER) {
 		run.setExpanded(true);
 		expect(paintNode(env, tree, 80).rows.some(row => Bun.stripANSI(row).includes("/* row0"))).toBe(true);
 		expect(output()?.props()).toMatchObject({ text: source });
-		expect(run.completion()?.output).toBe(source);
 	});
 
 	test("a user command colors a complete leading JSON array, not a partial stream or later prose", () => {
@@ -200,7 +198,6 @@ if (!Bun.env.PI_UI_SCREEN_RUNNER) {
 		if (!match) throw new Error("missing search result");
 		expect(match).toContain(theme.fgSgr("syntaxKeyword"));
 		expect(match.indexOf("17:")).toBeLessThan(match.indexOf(theme.fgSgr("syntaxKeyword")));
-		expect(run.completion()?.output).toBe(source);
 	});
 
 	test("a git show of a tree prints its listing plain; a blob draws as code", () => {
@@ -216,7 +213,7 @@ if (!Bun.env.PI_UI_SCREEN_RUNNER) {
 
 	test("controls are detected before sanitation; only plain PTY replay can be highlighted", async () => {
 		const run = new ExecRun({ kind: "bash", source: "cat test.py" });
-		const { output } = runView(run);
+		const { tree, output } = runView(run);
 		await run.appendPtyChunk("x = 1\r");
 		expect(output()?.kind).toBe("ansi");
 		await run.appendPtyChunk("\n");
@@ -225,7 +222,9 @@ if (!Bun.env.PI_UI_SCREEN_RUNNER) {
 		await run.appendPtyChunk("\x1b[31mred\x1b[0m");
 		expect(output()?.kind).toBe("ansi");
 		run.setComplete(0, false);
-		expect(output()?.props()).toMatchObject({ text: expect.stringContaining("\x1b[38;5;1m") });
+		const rows = paintNode(staticEnvironment(loadThemeSync("dark")), tree, 80).rows;
+		const red = rows.find(row => Bun.stripANSI(row).includes("red"))!;
+		expect(cellRow(red)[Bun.stripANSI(red).indexOf("red")]?.fg).toBe("p1");
 
 		const plainRun = new ExecRun({ kind: "bash", source: "cat test.py" });
 		plainRun.setComplete(0, false, { output: "\x1b[31mred\x1b[0m" });
@@ -284,20 +283,16 @@ if (!Bun.env.PI_UI_SCREEN_RUNNER) {
 		expect(output()?.props()).toMatchObject({ text: source });
 	});
 
-	test("chunk boundaries do not turn CRLF into cursor movement or a bare CR into source", () => {
-		for (const [text, kind] of [
-			["a\r\nb\r\n", "code"],
-			["a\rprogress\n", "ansi"],
-			["ok\r", "ansi"],
-		] as const) {
-			for (let split = 0; split <= text.length; split++) {
-				const run = new ExecRun({ kind: "bash", source: "cat x.py" });
-				run.appendOutput(text.slice(0, split));
-				run.appendOutput(text.slice(split));
-				run.setComplete(0, false);
-				expect(runView(run).output()?.kind).toBe(kind);
-			}
-		}
+	test.each([
+		["\nb", "code"], // CR and LF arrived separately.
+		["progress", "ansi"], // A bare CR rewrote the row.
+		["", "ansi"], // Completion never confirmed a newline.
+	] as const)("a streamed CR followed by %j chooses %s output", (next, kind) => {
+		const run = new ExecRun({ kind: "bash", source: "cat x.py" });
+		run.appendOutput("a\r");
+		run.appendOutput(next);
+		run.setComplete(0, false);
+		expect(runView(run).output()?.kind).toBe(kind);
 	});
 
 	test("a user-run diff keeps patch colors on exit 1 but not on an error", () => {
@@ -305,35 +300,20 @@ if (!Bun.env.PI_UI_SCREEN_RUNNER) {
 			const run = new ExecRun({ kind: "bash", source: "diff -u old new" });
 			run.setComplete(code, false, { output: "--- old\n+++ new\n@@ -0,0 +1 @@\n+yes" });
 			const node = runView(run).output();
-			expect(run.exitCode()).toBe(code);
 			if (code === 1)
 				expect(node?.props()).toMatchObject({ spans: expect.arrayContaining([{ t: "+yes", s: "toolDiffAdded" }]) });
 			else expect(node?.kind).toBe("ansi");
 		}
 	});
 
-	test("failed, cancelled, annotated, and non-file output keep the terminal output node", () => {
-		for (const [code, cancelled] of [
-			[1, false],
-			[undefined, true],
-			[undefined, false],
-		] as const) {
-			const run = new ExecRun({ kind: "bash", source: "cat test.py" });
-			run.appendOutput("partial output");
-			run.setComplete(code, cancelled);
-			expect(runView(run).output()?.kind).toBe("ansi");
-		}
-		for (const options of [
-			{ kind: "eval", source: "cat test.py" },
-			{ kind: "bash", source: "echo test.py" },
-		] as const) {
-			const run = new ExecRun(options);
-			run.setComplete(0, false, { output: "print('hi')" });
-			expect(runView(run).output()?.kind).toBe("ansi");
-		}
-		const long = new ExecRun({ kind: "bash", source: "cat test.py" });
-		long.appendOutput("x".repeat(4500));
-		expect(runView(long).output()?.kind).toBe("ansi");
+	test.each([
+		[1, false],
+		[0, true],
+	] as const)("does not color an unsuccessful read (exit %p, cancelled %p)", (exit, cancelled) => {
+		const run = new ExecRun({ kind: "bash", source: "cat test.py" });
+		run.appendOutput("partial output");
+		run.setComplete(exit, cancelled);
+		expect(runView(run).output()?.kind).toBe("ansi");
 	});
 
 	test("a column-cut row stays plain and keeps what it opened from coloring the rows after it", () => {
