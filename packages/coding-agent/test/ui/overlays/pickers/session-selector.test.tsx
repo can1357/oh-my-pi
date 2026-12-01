@@ -110,7 +110,7 @@ test("native session selection, rename/edit, and Resume address the same session
 	expect(picked).toHaveBeenCalledWith(expect.objectContaining({ path: target.id }));
 });
 
-test("Tab nests the same highlighted search results by project; Enter follows their displayed order", async () => {
+test("Tab keeps the highlighted search results in rank order, each naming its folder", async () => {
 	await using ui = await nativeShell();
 	const docs = mk(1, "Design notes", "an unrelated opening prompt");
 	const elsewhere = mk(2, "Apple experiments", "old prompt", "/w/b");
@@ -148,14 +148,19 @@ test("Tab nests the same highlighted search results by project; Enter follows th
 		await Promise.resolve();
 		const projects = shown();
 		expect(projects.query).toBe("apple");
-		expect(projects.order?.map(row => (typeof row === "string" ? row : row.label))).toEqual([
-			"/w/b",
-			elsewhere.path,
-			"/w/a",
-			themes.path,
-			docs.path,
+		expect(projects.order).toEqual([elsewhere.path, themes.path, docs.path]);
+		expect(projects.items?.find(row => row.id === elsewhere.path)?.detail).toEqual([
+			{ t: "/w/", s: "path dim" },
+			{ t: "b", s: "path" },
 		]);
-		expect(projects.items?.find(row => row.id === themes.path)?.depth).toBe(1);
+		expect(projects.items?.find(row => row.id === docs.path)?.detail).toEqual([
+			{ t: "/w/", s: "path dim" },
+			{ t: "a", s: "path" },
+			{ t: " · ", s: "dim" },
+			{ t: "Review the " },
+			{ t: "Apple", s: "accent strong" },
+			{ t: " design guidelines." },
+		]);
 		ui.type("\x1b[B");
 		ui.type("\r");
 		expect(picked).toHaveBeenCalledWith(docs);

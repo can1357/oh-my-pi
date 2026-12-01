@@ -5,6 +5,7 @@
 ### Changed
 
 - The model switcher lists every model by its display name; its thinking bar shows the highlighted model's `provider/id`, and each row's tooltip its own
+- `/resume` across all projects (Tab) lists sessions newest or best match first, each naming its folder, instead of grouping them by folder, so a large project no longer hides sessions from others
 
 ## [19.4.1] - 2026-12-01
 

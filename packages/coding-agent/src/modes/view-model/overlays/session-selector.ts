@@ -246,7 +246,7 @@ export interface SessionSelectorOptions<T extends SessionSelectorEntry = Session
 	title?: string;
 	/** Fixed scope label, or false to omit the scope suffix. */
 	scopeLabel?: string | false;
-	/** Group even a single-scope listing by project, e.g. an import picker. */
+	/** Name each session's folder even in a single-scope listing, e.g. an import picker. */
 	showCwd?: boolean;
 	/**
 	 * Reads the live terminal height so the visible window fits the viewport.
