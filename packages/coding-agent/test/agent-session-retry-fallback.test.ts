@@ -468,8 +468,8 @@ function copilotLongContextPair(baseId: string): [Model<Api>, Model<Api>] {
  * an id the online refresh supplies; `publishVariant` stands in for that refresh writing the row.
  */
 async function hydrateCopilotCacheWithoutVariant(dir: TempDir, auth: AuthStorage) {
-	const cachedPair = copilotLongContextPair("gpt-5.6-terra");
-	const laterPair = copilotLongContextPair("gpt-5.6-sol");
+	const cachedPair = copilotLongContextPair("claude-opus-5");
+	const laterPair = copilotLongContextPair("gpt-5.6-terra");
 	auth.keys.setRuntime("github-copilot", "ghp_startup_validation_token");
 	const cacheDbPath = path.join(dir.path(), "models.db");
 	const cacheProviderId = resolveModelCacheProviderId("github-copilot", { apiKey: "ghp_startup_validation_token" });
@@ -3052,7 +3052,7 @@ describe("AgentSession retry fallback", () => {
 		withScratchAuth(async (dir, auth) => {
 			const { registry, variantSelector, publishVariant } = await hydrateCopilotCacheWithoutVariant(dir, auth);
 			expect(registry.getProviderDiscoveryState("github-copilot")?.status).toBe("cached");
-			expect(registry.find("github-copilot", "gpt-5.6-sol-1m")).toBeUndefined();
+			expect(registry.find("github-copilot", "gpt-5.6-terra-1m")).toBeUndefined();
 			const unknown = chainWarning("github-copilot/no-such-model");
 			// An embedder managing discovery itself never starts a background refresh, so nothing would lift a deferral.
 			expect(chainSession(h, registry, ["github-copilot/no-such-model"]).configWarnings).toContain(unknown);
@@ -3064,7 +3064,7 @@ describe("AgentSession retry fallback", () => {
 			expect(session.configWarnings).not.toContain(unknown);
 			await warningsChanged;
 
-			expect(registry.find("github-copilot", "gpt-5.6-sol-1m")).toBeDefined();
+			expect(registry.find("github-copilot", "gpt-5.6-terra-1m")).toBeDefined();
 			expect(session.configWarnings).not.toContain(chainWarning(variantSelector));
 			expect(session.configWarnings.filter(message => message === unknown)).toHaveLength(1);
 		}));
