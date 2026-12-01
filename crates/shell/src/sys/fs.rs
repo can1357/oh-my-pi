@@ -937,17 +937,33 @@ fn read_dir(path: &BStr) -> io::Result<Box<dyn DirIter>> {
 	Ok(Box::new(StdDir(entries.into_iter())))
 }
 
-/// Unique temp names within this process.
+/// Temp names within this process: `obash-<pid>-<seq>`.
 static TEMP_SEQ: AtomicU32 = AtomicU32::new(0);
 
+/// A new FIFO (`purpose` a Unix process substitution) or empty file in the
+/// temp directory. A node an earlier process with this pid left (one killed
+/// before its cleanup; pids are reused within minutes on a busy machine) can
+/// hold a name: each create is exclusive, and a name already held moves on
+/// to the next.
 fn temp(purpose: TempPurpose) -> io::Result<TempNode> {
-	let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
 	#[cfg(windows)]
 	if let TempPurpose::ProcSub { output } = purpose {
-		return pipe::create(output, seq);
+		return pipe::create(output, TEMP_SEQ.fetch_add(1, Ordering::Relaxed));
 	}
-	let path = std::env::temp_dir().join(format!("obash-{}-{seq}", std::process::id()));
 	let fifo = matches!(purpose, TempPurpose::ProcSub { .. }) && cfg!(unix);
+	loop {
+		let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+		let path = std::env::temp_dir().join(format!("obash-{}-{seq}", std::process::id()));
+		match create_temp_node(&path, fifo) {
+			Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {},
+			made => return made.map(|()| TempNode { path: engine_path(&path), fifo }),
+		}
+	}
+}
+
+/// Creates `path`, a FIFO when `fifo`, else an empty file; fails with
+/// `AlreadyExists` when something is there already.
+fn create_temp_node(path: &Path, fifo: bool) -> io::Result<()> {
 	if fifo {
 		#[cfg(unix)]
 		{
@@ -959,10 +975,9 @@ fn temp(purpose: TempPurpose) -> io::Result<TempNode> {
 				return Err(io::Error::last_os_error());
 			}
 		}
-	} else {
-		fs::File::create_new(&path)?;
+		return Ok(());
 	}
-	Ok(TempNode { path: engine_path(&path), fifo })
+	fs::File::create_new(path).map(drop)
 }
 
 fn chdir_check(path: &BStr) -> io::Result<()> {
@@ -1379,6 +1394,46 @@ mod tests {
 		match p {
 			FsPoll::Ready(r) => r,
 			FsPoll::Pending(_) => panic!("StdFs never pends"),
+		}
+	}
+
+	/// A temp name is this process's pid and a counter, so a node an earlier
+	/// process with the same pid left (one killed before its cleanup; pids
+	/// are reused within minutes on a busy machine) holds a name this
+	/// process would take: the next free name is taken instead of failing
+	/// with `EEXIST`. Both kinds: a file, and on Unix the FIFO of a process
+	/// substitution (Windows makes a named pipe there).
+	#[test]
+	fn a_temp_node_skips_names_another_process_left() {
+		let purposes: &[TempPurpose] = if cfg!(unix) {
+			&[TempPurpose::HereDoc, TempPurpose::ProcSub { output: false }]
+		} else {
+			&[TempPurpose::HereDoc]
+		};
+		for &purpose in purposes {
+			// Other tests of this process (Bazel runs them all in one) take
+			// names too, so one of this window can be held already: by them,
+			// or by a node an earlier process left. Either serves, and only
+			// the names this test made are its to remove.
+			let next = TEMP_SEQ.load(Ordering::Relaxed);
+			let mine: Vec<_> = (next..next + 4)
+				.filter_map(|seq| {
+					let path = std::env::temp_dir().join(format!("obash-{}-{seq}", std::process::id()));
+					match fs::File::create_new(&path) {
+						Ok(_) => Some(path),
+						Err(e) if e.kind() == io::ErrorKind::AlreadyExists => None,
+						Err(e) => panic!("{path:?}: {e}"),
+					}
+				})
+				.collect();
+			let node = temp(purpose);
+			for path in &mine {
+				fs::remove_file(path).unwrap();
+			}
+			let node = node.unwrap_or_else(|e| panic!("{purpose:?}: {e}"));
+			let path = host_path(node.path.as_ref()).unwrap().to_path_buf();
+			assert!(!mine.contains(&path), "{purpose:?} took a name already held: {path:?}");
+			fs::remove_file(&path).unwrap();
 		}
 	}
 
