@@ -353,7 +353,7 @@ export const cfgImagesAutoResize = register({
 		group: "Images",
 		label: "Auto-Resize Images",
 		description:
-			"Resize large images to 1568px max for model compatibility. Images that extension context hooks add are not resized, except WebP a model cannot decode, which is re-encoded under the same caps. When off, images sent to the model keep their original size.",
+			"Resize large images to 1568px max for model compatibility. When off, attached and @file images keep their original size. Images from extension before_agent_start payloads and custom messages stay capped either way. Images that extension context hooks add are not resized, except WebP a model cannot decode, which is re-encoded at full size when off.",
 	},
 });
 
