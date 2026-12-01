@@ -797,7 +797,7 @@ export class HtmlFormModel {
 			if (untrack(this.note)) return this.#noteKey(key);
 			if (untrack(this.dropdown) !== undefined) return this.#dropdownKey(key);
 		}
-		// Esc hands the keys to the composer, where Esc interrupts the turn and so cancels the ask.
+		// Esc hands the keys to the composer, where Esc cancels the ask (by interrupting the turn, when one runs).
 		if (matchesSelectCancel(key)) {
 			this.#callbacks.releaseKeys?.();
 			return true;

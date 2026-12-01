@@ -48,6 +48,7 @@ import {
 	skillData,
 	snapshotTools,
 	type ToolParam,
+	type ToolSnapshot,
 	toolData,
 	toolParams,
 } from "../../overlays/panels/extensions-data";
@@ -111,6 +112,7 @@ function listRow(
 	width: number,
 	theme: Theme,
 	masterOff: boolean,
+	tools: ToolSnapshot | undefined,
 ): string {
 	const picked = (line: string) => theme.bg("selectedBg", theme.style("strong", theme.fg("accent", line)));
 	const check = (on: boolean) =>
@@ -144,7 +146,7 @@ function listRow(
 			else if (shadowed) name = theme.fg("warning", name);
 			const nameWidth = Math.min(24, width - 16);
 			let line = `   ${icon} ${visibleWidth(name) >= nameWidth ? truncate(name, nameWidth, "…") : padTo(name, nameWidth)}`;
-			const hint = rowHint(ext, mcp, snapshotTools(model.toolSource));
+			const hint = rowHint(ext, mcp, tools);
 			if (hint) {
 				const tone = off
 					? "dim"
@@ -187,10 +189,11 @@ export function listRows(
 	const start = clampOffset(offset, rows.length, maxVisible);
 	const end = Math.min(rows.length, start + Math.max(0, maxVisible));
 	const rowWidth = Math.max(0, width - (rows.length > maxVisible ? 1 : 0));
+	const tools = snapshotTools(model.toolSource);
 	const shown: string[] = [];
 	for (let i = start; i < end; i++) {
 		const selected = model.focused && i === model.selected;
-		let line = listRow(model, rows[i]!, selected, rowWidth, theme, masterOff);
+		let line = listRow(model, rows[i]!, selected, rowWidth, theme, masterOff, tools);
 		if (model.focused && i === model.hovered && !selected) line = theme.bg("selectedBg", line);
 		shown.push(line);
 	}

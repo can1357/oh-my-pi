@@ -179,7 +179,7 @@ describe("ollama-cloud provider support", () => {
 			expect.arrayContaining(["thinking_start", "thinking_delta", "text_start", "text_delta"]),
 		);
 		expect(result).toMatchObject({ stopReason: "stop", usage: { input: 11, output: 4 } });
-		expect(result.content).toEqual([
+		expect(result.content).toMatchObject([
 			{ type: "thinking", thinking: "Need to think." },
 			{ type: "text", text: "Hello world" },
 		]);

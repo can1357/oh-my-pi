@@ -646,6 +646,8 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 					details: modifiedDetails,
 					providerMetadata: result.providerMetadata,
 					...(effectiveError ? { isError: true } : {}),
+					...(result.useless ? { useless: true } : {}),
+					...(result.noop ? { noop: true } : {}),
 				};
 			}
 		}
