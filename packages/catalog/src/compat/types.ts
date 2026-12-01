@@ -623,8 +623,18 @@ export interface CompiledAuthProvider {
 	listedFrom?: number;
 	/** Why the provider is turned off: no login, and no credential of any source reaches it. */
 	disabled?: string;
-	/** Optional menu shared by related sign-in methods. */
+	/**
+	 * The `/login` menu this provider shares with related sign-in methods
+	 * (`login-group` in `auth/_order.kdl`): `title` heads the menu, `label` is
+	 * its row in the roster, `order` (from 1) is this member's place in it.
+	 */
 	loginGroup?: { title: string; label: string; order: number };
+	/**
+	 * Provider id whose brand logo this provider shows, for a regional or
+	 * alternate deployment of another provider's product (`kimi-code` for
+	 * `kimi-code-global`).
+	 */
+	logo?: string;
 	/** Account risk a user must accept (by typing "yes") before a new login starts. */
 	loginWarning?: string;
 	/**

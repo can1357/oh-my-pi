@@ -5,6 +5,7 @@
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { providerLogo } from "@oh-my-pi/pi-catalog/compat/auth";
 import { signal } from "@oh-my-pi/pi-tui/reactive";
 import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { expandTilde, isEnoent, logger } from "@oh-my-pi/pi-utils";
@@ -117,9 +118,23 @@ export const TERN_LOGOS: readonly string[] = [
 	"parallel",
 ];
 
-/** Tern's logo icon for `provider` (`provider:<id>`), when it ships one (`llama.cpp` → `provider:llama-cpp`). */
+/**
+ * The id of the logo `provider` shows, as Tern spells it: the provider its auth
+ * rules borrow a logo from, else itself (`kimi-code-global` → `kimi-code`,
+ * `llama.cpp` → `llama-cpp`).
+ */
+function logoId(provider: string): string {
+	return (providerLogo(provider) ?? provider).replace(/[^a-z0-9-]+/gi, "-").toLowerCase();
+}
+
+/** The icon naming `provider`'s logo (`provider:<id>`); Tern draws initials for one it lacks. */
+export function logoIcon(provider: string): string {
+	return `provider:${logoId(provider)}`;
+}
+
+/** Tern's logo icon for `provider`, when it ships one (`llama.cpp` → `provider:llama-cpp`). */
 export function ternLogo(provider: string): string | undefined {
-	const id = provider.replace(/[^a-z0-9-]+/gi, "-").toLowerCase();
+	const id = logoId(provider);
 	return TERN_LOGOS.includes(id) ? `provider:${id}` : undefined;
 }
 
