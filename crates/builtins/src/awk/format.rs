@@ -20,8 +20,87 @@ pub(super) struct Flags {
 	pub width: usize,
 }
 
-/// Number of characters in `s`: UTF-8 lead bytes and stray bytes.
-pub(super) fn char_count(s: &[u8]) -> usize {
+/// How awk reads the characters of a string. On valid UTF-8 nothing changes:
+/// each byte that is not a continuation byte starts a character
+/// ([`Reading::Text`]). On a string that is not valid UTF-8, awk reads it as
+/// GNU awk 5.3.2 does in the current locale. In a UTF-8 `LC_CTYPE`, each byte
+/// that is not part of a character is one character, and so is a whole 4- to
+/// 6-byte form that [`wide_len`] takes ([`Reading::Chars`]). Outside one,
+/// each byte is one character ([`Reading::Bytes`]).
+///
+/// The whole string decides its reading, and every count of the string or of
+/// a part of it follows that one reading: `length`, `index`, `substr`,
+/// `match`'s `RSTART` and `RLENGTH`, `split` and `FS = ""`, `printf`'s `%c`,
+/// precision and width, and the step of `sub` and `gsub` past an empty match.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Reading {
+	Text,
+	Chars,
+	Bytes,
+}
+
+impl Reading {
+	/// The reading of the whole string `s`, where `utf8` says whether
+	/// `LC_CTYPE` is a UTF-8 locale.
+	pub(super) fn of(s: &[u8], utf8: bool) -> Self {
+		if std::str::from_utf8(s).is_ok() {
+			Self::Text
+		} else if utf8 {
+			Self::Chars
+		} else {
+			Self::Bytes
+		}
+	}
+
+	/// Number of characters in `s`, a string read this way or a part of one.
+	pub(super) fn count(self, s: &[u8]) -> usize {
+		match self {
+			Self::Text => lead_count(s),
+			Self::Chars => char_count(s),
+			Self::Bytes => s.len(),
+		}
+	}
+
+	/// Byte length of the first `chars` characters of `s`, a string read this
+	/// way or a part of one.
+	pub(super) fn prefix(self, s: &[u8], chars: usize) -> usize {
+		match self {
+			Self::Text => lead_prefix(s, chars),
+			Self::Chars => char_prefix(s, chars),
+			Self::Bytes => chars.min(s.len()),
+		}
+	}
+
+	/// Position, from 1, of the character of the whole string `s` that holds
+	/// the byte at `at`, or one past the last character when `at` is the end.
+	pub(super) fn position(self, s: &[u8], at: usize) -> usize {
+		match self {
+			Self::Text => lead_count(&s[..at]) + 1,
+			Self::Chars => {
+				let mut end = 0;
+				chars(s).take_while(|c| {
+					end += c.len();
+					end <= at
+				})
+				.count() + 1
+			},
+			Self::Bytes => at + 1,
+		}
+	}
+}
+
+/// Number of characters in `s` read as [`Reading::Chars`] reads a string
+/// that is not UTF-8; valid UTF-8 counts as [`Reading::Text`] counts it.
+fn char_count(s: &[u8]) -> usize {
+	if std::str::from_utf8(s).is_ok() {
+		return lead_count(s);
+	}
+	runs(s).map(|(text, odd)| lead_count(text.as_bytes()) + usize::from(odd > 0)).sum()
+}
+
+/// Number of characters in the UTF-8 text `s`: its bytes that are not
+/// continuation bytes.
+fn lead_count(s: &[u8]) -> usize {
 	const CONTINUATIONS: xutf::UnitSet = xutf::UnitSet::from_ranges(&[0x80..=0xbf]);
 	if s.len() >= 64 {
 		s.len() - CONTINUATIONS.count::<xutf::Utf8>(s)
@@ -30,8 +109,15 @@ pub(super) fn char_count(s: &[u8]) -> usize {
 	}
 }
 
-/// Byte length of the first `chars` characters of `s`.
-pub(super) fn char_prefix(s: &[u8], chars: usize) -> usize {
+/// Byte length of the first `chars` characters of `s`, counted as
+/// [`char_count`] counts them.
+fn char_prefix(s: &[u8], chars: usize) -> usize {
+	self::chars(s).take(chars).map(<[u8]>::len).sum()
+}
+
+/// Byte length of the first `chars` characters of `s`, counted as
+/// [`lead_count`] counts them.
+fn lead_prefix(s: &[u8], chars: usize) -> usize {
 	let mut seen = 0;
 	for (index, &b) in s.iter().enumerate() {
 		if b & 0xC0 != 0x80 {
@@ -44,10 +130,62 @@ pub(super) fn char_prefix(s: &[u8], chars: usize) -> usize {
 	s.len()
 }
 
-/// Appends `sign`, `prefix` and `body` padded to the flags' width.
-fn pad(out: &mut Vec<u8>, sign: &str, prefix: &str, body: &[u8], flags: Flags, zero: bool) {
-	let len = sign.len() + prefix.len() + char_count(body);
-	let fill = flags.width.saturating_sub(len);
+/// The runs of `s`: each a run of UTF-8 text and the byte length of the one
+/// character after it that is not UTF-8, 0 after the last run. GNU awk reads
+/// such a character in a UTF-8 locale as one byte, or as a whole 4- to 6-byte
+/// form that is not overlong and whose value runs from U+110000 to
+/// U+7FFFFFFF: `\xf4\x90\x80\x80` is one character, `\xf0\x8f\xbf\xbf` four.
+fn runs(s: &[u8]) -> impl Iterator<Item = (&str, usize)> {
+	let mut rest = s;
+	std::iter::from_fn(move || {
+		let text = rest.utf8_chunks().next()?.valid();
+		let after = &rest[text.len()..];
+		let odd = if after.is_empty() { 0 } else { wide_len(after).unwrap_or(1) };
+		rest = &after[odd..];
+		Some((text, odd))
+	})
+}
+
+/// Length of the 4- to 6-byte form at the start of `s` that is not overlong
+/// and whose value runs from U+110000 to U+7FFFFFFF; `None` for any other
+/// start.
+fn wide_len(s: &[u8]) -> Option<usize> {
+	let (len, bits, least) = match *s.first()? {
+		0xf4..=0xf7 => (4, 0x07, 0x11_0000),
+		0xf8..=0xfb => (5, 0x03, 0x20_0000),
+		0xfc..=0xfd => (6, 0x01, 0x400_0000),
+		_ => return None,
+	};
+	let tail = s.get(1..len)?;
+	if tail.iter().any(|&byte| byte & 0xc0 != 0x80) {
+		return None;
+	}
+	let value = tail.iter().fold(u32::from(s[0] & bits), |value, &byte| value << 6 | u32::from(byte & 0x3f));
+	(value >= least).then_some(len)
+}
+
+/// The characters of `s`, each as its bytes, split as [`runs`] splits them;
+/// each reads at most 4 bytes, or 6 for a long form.
+pub(super) fn chars(s: &[u8]) -> impl Iterator<Item = &[u8]> {
+	let mut rest = s;
+	std::iter::from_fn(move || {
+		let len = match *rest.first()? {
+			0..=0x7f => 1,
+			_ => match rest[..rest.len().min(4)].utf8_chunks().next().and_then(|chunk| chunk.valid().chars().next()) {
+				Some(first) => first.len_utf8(),
+				None => wide_len(rest).unwrap_or(1),
+			},
+		};
+		let (first, after) = rest.split_at(len);
+		rest = after;
+		Some(first)
+	})
+}
+
+/// Appends `sign`, `prefix` and `body` padded to the flags' width, counting
+/// the characters of `body` as `reading` reads them.
+fn pad(out: &mut Vec<u8>, sign: &str, prefix: &str, body: &[u8], reading: Reading, flags: Flags, zero: bool) {
+	let fill = if flags.width == 0 { 0 } else { flags.width.saturating_sub(sign.len() + prefix.len() + reading.count(body)) };
 	if fill == 0 {
 		out.extend_from_slice(sign.as_bytes());
 		out.extend_from_slice(prefix.as_bytes());
@@ -121,7 +259,7 @@ pub(super) fn push_float(out: &mut Vec<u8>, n: f64, conv: u8, prec: usize, flags
 			(false, false) => b"inf",
 			(false, true) => b"INF",
 		};
-		pad(out, sign_of(negative, flags), "", body, flags, false);
+		pad(out, sign_of(negative, flags), "", body, Reading::Text, flags, false);
 		return;
 	}
 	let mut body = match conv.to_ascii_lowercase() {
@@ -161,7 +299,7 @@ pub(super) fn push_float(out: &mut Vec<u8>, n: f64, conv: u8, prec: usize, flags
 	if upper {
 		body.make_ascii_uppercase();
 	}
-	pad(out, sign_of(negative, flags), "", body.as_bytes(), flags, flags.zero && !flags.minus);
+	pad(out, sign_of(negative, flags), "", body.as_bytes(), Reading::Text, flags, flags.zero && !flags.minus);
 }
 
 /// Appends `n` in an integer conversion (`conv` one of `diouxX`).
@@ -203,7 +341,7 @@ fn push_int(out: &mut Vec<u8>, n: f64, conv: u8, prec: Option<usize>, flags: Fla
 		}
 	}
 	let sign = if signed { sign_of(negative, flags) } else { "" };
-	pad(out, sign, prefix, digits.as_bytes(), flags, flags.zero && !flags.minus && prec.is_none());
+	pad(out, sign, prefix, digits.as_bytes(), Reading::Text, flags, flags.zero && !flags.minus && prec.is_none());
 }
 
 /// Appends a value's string form for `%s`: numbers go through `convfmt`.
@@ -215,12 +353,13 @@ fn push_str_value(out: &mut Vec<u8>, value: &Value, convfmt: &[u8]) {
 	}
 }
 
-/// Formats `format` with `args` into `out`, as AWK's `sprintf`.
+/// Formats `format` with `args` into `out`, as AWK's `sprintf`; `utf8` says
+/// whether `LC_CTYPE` is a UTF-8 locale, for the [`Reading`] of a string.
 ///
 /// # Errors
 ///
 /// A malformed conversion or too few arguments.
-pub(super) fn sprintf(out: &mut Vec<u8>, format: &[u8], args: &[Value], convfmt: &[u8]) -> Result<(), String> {
+pub(super) fn sprintf(out: &mut Vec<u8>, format: &[u8], args: &[Value], convfmt: &[u8], utf8: bool) -> Result<(), String> {
 	let mut args = args.iter();
 	let missing = || format!("format error: not enough args for format {:?}", String::from_utf8_lossy(format));
 	let mut i = 0;
@@ -303,31 +442,36 @@ pub(super) fn sprintf(out: &mut Vec<u8>, format: &[u8], args: &[Value], convfmt:
 			b'c' => {
 				let value = args.next().ok_or_else(missing)?;
 				scratch.clear();
-				match value.numeric().filter(|_| !matches!(value, Value::Null)) {
+				let reading = match value.numeric().filter(|_| !matches!(value, Value::Null)) {
 					Some(n) if !matches!(value, Value::Str(_)) => {
 						let code = if n.is_finite() && n >= 0.0 { n as u32 } else { 0 };
 						let c = char::from_u32(code).unwrap_or('\u{FFFD}');
 						let mut buf = [0; 4];
 						scratch.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+						Reading::Text
 					},
 					_ => {
 						let mut text = Vec::new();
 						push_str_value(&mut text, value, convfmt);
-						let len = char_prefix(&text, 1);
+						let reading = Reading::of(&text, utf8);
+						let len = reading.prefix(&text, 1);
 						scratch.extend_from_slice(&text[..len]);
+						reading
 					},
-				}
-				pad(out, "", "", &scratch, flags, flags.zero && !flags.minus);
+				};
+				pad(out, "", "", &scratch, reading, flags, flags.zero && !flags.minus);
 			},
 			b's' => {
 				let value = args.next().ok_or_else(missing)?;
 				scratch.clear();
 				push_str_value(&mut scratch, value, convfmt);
+				// Only a precision or a width counts characters.
+				let reading = if prec.is_some() || flags.width > 0 { Reading::of(&scratch, utf8) } else { Reading::Text };
 				if let Some(prec) = prec {
-					let len = char_prefix(&scratch, prec);
+					let len = reading.prefix(&scratch, prec);
 					scratch.truncate(len);
 				}
-				pad(out, "", "", &scratch, flags, flags.zero && !flags.minus);
+				pad(out, "", "", &scratch, reading, flags, flags.zero && !flags.minus);
 			},
 			other => {
 				return Err(format!("format error: invalid format type {:?}", char::from(other)));
@@ -341,7 +485,7 @@ pub(super) fn sprintf(out: &mut Vec<u8>, format: &[u8], args: &[Value], convfmt:
 /// format that cannot take one number is used literally, as gawk does.
 pub(super) fn format_number(out: &mut Vec<u8>, n: f64, fmt: &[u8]) {
 	let mut formatted = Vec::new();
-	match sprintf(&mut formatted, fmt, &[Value::Num(n)], b"%.6g") {
+	match sprintf(&mut formatted, fmt, &[Value::Num(n)], b"%.6g", true) {
 		Ok(()) => out.extend_from_slice(&formatted),
 		Err(_) => out.extend_from_slice(fmt),
 	}
@@ -353,17 +497,44 @@ mod tests {
 
 	fn f(format: &str, args: &[Value]) -> String {
 		let mut out = Vec::new();
-		sprintf(&mut out, format.as_bytes(), args, b"%.6g").unwrap();
+		sprintf(&mut out, format.as_bytes(), args, b"%.6g", true).unwrap();
 		String::from_utf8(out).unwrap()
 	}
 
+	/// Each byte that is not part of a UTF-8 character is one character. GNU
+	/// awk 5.3.2 in C.UTF-8 measures the same strings so: `length` is 134,
+	/// `substr(s, 1, 130)` is 130 bytes, and `substr("\200a\200b", 1, 1)`
+	/// is `\200`. Valid text of 64 bytes or more still takes the vectorized
+	/// count, continuation bytes included.
 	#[test]
 	fn character_helpers_preserve_raw_byte_semantics() {
 		let mut bytes = vec![b'a'; 130];
 		bytes.extend_from_slice(&[0x80, 0xbf, 0xc0, 0xff]);
-		assert_eq!(char_count(&bytes), 132);
-		assert_eq!(char_prefix(&bytes, 130), 132);
-		assert_eq!(char_prefix(&[0x80, b'a', 0x80, b'b'], 0), 1);
+		assert_eq!(char_count(&bytes), 134);
+		assert_eq!(char_prefix(&bytes, 130), 130);
+		assert_eq!(char_prefix(&[0x80, b'a', 0x80, b'b'], 1), 1);
+		assert_eq!(char_count("é".repeat(40).as_bytes()), 40);
+	}
+
+	/// A 4- to 6-byte form with a value from U+110000 to U+7FFFFFFF that is
+	/// not overlong is one character, as GNU awk 5.3.2 counts it in C.UTF-8:
+	/// `printf '\364\220\200\200x'` has `length` 2, and its `substr(s, 2)`
+	/// is `x`.
+	#[test]
+	fn a_form_beyond_unicode_is_one_character() {
+		let forms: [(&[u8], usize); 3] =
+			[(b"\xf4\x90\x80\x80x", 4), (b"\xf8\x88\x80\x80\x80x", 5), (b"\xfc\x84\x80\x80\x80\x80x", 6)];
+		for (bytes, first) in forms {
+			assert_eq!((char_count(bytes), char_prefix(bytes, 1)), (2, first), "{bytes:x?}");
+		}
+	}
+
+	/// Failure mode: the overlong 5-byte form `\370\200\200\200\200`, then
+	/// `x`, counted as 2 characters. GNU awk 5.3.2 in C.UTF-8 reads an overlong
+	/// form a byte to a character: 6.
+	#[test]
+	fn an_overlong_form_is_a_character_a_byte() {
+		assert_eq!(char_count(b"\xf8\x80\x80\x80\x80x"), 6);
 	}
 
 	#[test]
@@ -395,7 +566,7 @@ mod tests {
 	#[test]
 	fn missing_args_and_bad_conversions_fail() {
 		let mut out = Vec::new();
-		assert!(sprintf(&mut out, b"%s %s", &[Value::str(b"a")], b"%.6g").is_err());
-		assert!(sprintf(&mut out, b"%z", &[Value::Num(1.0)], b"%.6g").is_err());
+		assert!(sprintf(&mut out, b"%s %s", &[Value::str(b"a")], b"%.6g", true).is_err());
+		assert!(sprintf(&mut out, b"%z", &[Value::Num(1.0)], b"%.6g", true).is_err());
 	}
 }

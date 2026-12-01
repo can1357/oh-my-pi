@@ -24,7 +24,7 @@ use super::{
 		ArrayRef, ArraySlot, BinOp, Expr, GetlineSrc, Param, Pattern, Program, Redirect, ScalarRef, Slot, Special,
 		Stmt, UnOp,
 	},
-	format::{char_count, char_prefix, sprintf},
+	format::{Reading, chars, sprintf},
 	io::{RecordReader, RecordSep},
 	lexer::Func,
 	regex::AwkRegex,
@@ -212,6 +212,9 @@ pub(super) struct Interp<'a> {
 	exit_status:  i32,
 	/// An input file could not be opened (gawk goes on, exiting 2).
 	input_failed: bool,
+	/// Whether `LC_CTYPE` is a UTF-8 locale, for the [`Reading`] of a string
+	/// that is not UTF-8.
+	utf8:         bool,
 }
 
 const fn is_blank(c: u8) -> bool {
@@ -254,8 +257,10 @@ fn shell(script: &[u8]) -> ShellCommand {
 }
 
 /// Splits `text` per `sep` into byte spans; with `newline_too` (paragraph
-/// mode and a one-character `FS`), newlines also separate fields.
-fn split_spans(text: &[u8], sep: &FieldSep, newline_too: bool, spans: &mut Vec<(usize, usize)>) {
+/// mode and a one-character `FS`), newlines also separate fields. An empty
+/// `FS` takes each character as the [`Reading`] of `text` reads it, where
+/// `utf8` says whether `LC_CTYPE` is a UTF-8 locale.
+fn split_spans(text: &[u8], sep: &FieldSep, newline_too: bool, utf8: bool, spans: &mut Vec<(usize, usize)>) {
 	spans.clear();
 	match sep {
 		FieldSep::Space => {
@@ -276,9 +281,10 @@ fn split_spans(text: &[u8], sep: &FieldSep, newline_too: bool, spans: &mut Vec<(
 		},
 		_ if text.is_empty() => {},
 		FieldSep::Chars(chars) if chars.is_empty() => {
+			let reading = Reading::of(text, utf8);
 			let mut i = 0;
 			while i < text.len() {
-				let len = char_prefix(&text[i..], 1).max(1);
+				let len = reading.prefix(&text[i..], 1).max(1);
 				spans.push((i, i + len));
 				i += len;
 			}
@@ -323,9 +329,9 @@ fn split_spans(text: &[u8], sep: &FieldSep, newline_too: bool, spans: &mut Vec<(
 	}
 }
 
-/// Byte offset of character `index` (0-based) in `s`.
+/// Byte offset of character `index` (0-based) in the UTF-8 text `s`.
 fn char_offset(s: &[u8], index: usize) -> usize {
-	char_prefix(s, index)
+	Reading::Text.prefix(s, index)
 }
 
 /// One boxed future around a statement's cycle edge: a recursive `async fn`
@@ -440,6 +446,7 @@ impl<'a> Interp<'a> {
 			print_buf: Vec::new(),
 			exit_status: 0,
 			input_failed: false,
+			utf8: crate::locale::ctype_is_utf8(host),
 			empty,
 			host,
 		};
@@ -838,7 +845,7 @@ impl<'a> Interp<'a> {
 			values.push(self.eval_child(arg).await?);
 		}
 		let mut out = Vec::new();
-		sprintf(&mut out, &format, &values, &self.convfmt).map_err(Stop::Error)?;
+		sprintf(&mut out, &format, &values, &self.convfmt, self.utf8).map_err(Stop::Error)?;
 		Ok(out)
 	}
 
@@ -1315,7 +1322,7 @@ impl<'a> Interp<'a> {
 	fn field_sep(&mut self, sep: &Bytes) -> R<FieldSep> {
 		Ok(if &sep[..] == b" " {
 			FieldSep::Space
-		} else if char_count(sep) <= 1 {
+		} else if Reading::Text.count(sep) <= 1 {
 			FieldSep::Chars(Rc::clone(sep))
 		} else {
 			FieldSep::Regex(self.compile(sep)?)
@@ -1497,7 +1504,7 @@ impl<'a> Interp<'a> {
 		}
 		self.split_done = true;
 		let newline_too = self.split_para && matches!(&self.split_fs, FieldSep::Chars(c) if !c.is_empty());
-		split_spans(&self.record, &self.split_fs, newline_too, &mut self.spans);
+		split_spans(&self.record, &self.split_fs, newline_too, self.utf8, &mut self.spans);
 		self.nf = self.spans.len();
 	}
 
@@ -1808,29 +1815,34 @@ impl<'a> Interp<'a> {
 		Ok(match func {
 			Func::Length => {
 				if args.is_empty() {
-					Value::Num(char_count(&self.record) as f64)
+					Value::Num(Reading::of(&self.record, self.utf8).count(&self.record) as f64)
 				} else {
-					Value::Num(char_count(&self.arg_string(args, 0).await?) as f64)
+					let s = self.arg_string(args, 0).await?;
+					Value::Num(Reading::of(&s, self.utf8).count(&s) as f64)
 				}
 			},
 			Func::Substr => {
 				let s = self.arg_string(args, 0).await?;
 				let m = self.arg_num(args, 1).await?;
 				let n = if args.len() > 2 { Some(self.arg_num(args, 2).await?) } else { None };
-				Value::string(substr(&s, m, n))
+				Value::string(match Reading::of(&s, self.utf8) {
+					Reading::Text => substr(&s, m, n),
+					reading => substr_not_utf8(&s, m, n, reading),
+				})
 			},
 			Func::Index => {
 				let s = self.arg_string(args, 0).await?;
 				let t = self.arg_string(args, 1).await?;
-				Value::Num(memchr::memmem::find(&s, &t).map_or(0.0, |at| (char_count(&s[..at]) + 1) as f64))
+				Value::Num(index(&s, &t, self.utf8) as f64)
 			},
 			Func::Match => {
 				let s = self.arg_string(args, 0).await?;
 				let regex = self.regex_of(&args[1]).await?;
 				match regex.find_at(&s, 0) {
 					Some((start, end)) => {
-						self.rstart = Value::Num((char_count(&s[..start]) + 1) as f64);
-						self.rlength = Value::Num(char_count(&s[start..end]) as f64);
+						let reading = Reading::of(&s, self.utf8);
+						self.rstart = Value::Num(reading.position(&s, start) as f64);
+						self.rlength = Value::Num(reading.count(&s[start..end]) as f64);
 					},
 					None => {
 						self.rstart = Value::Num(0.0);
@@ -1848,7 +1860,7 @@ impl<'a> Interp<'a> {
 				};
 				let current = self.get_place(&place)?;
 				let current = self.to_str(&current);
-				let (out, count) = substitute(&regex, &repl, &current, func == Func::Gsub);
+				let (out, count) = substitute(&regex, &repl, &current, func == Func::Gsub, self.utf8);
 				if count > 0 {
 					self.set_place(place, Value::string(out))?;
 				}
@@ -1942,7 +1954,7 @@ impl<'a> Interp<'a> {
 			},
 		};
 		let mut spans = Vec::new();
-		split_spans(&text, &sep, false, &mut spans);
+		split_spans(&text, &sep, false, self.utf8, &mut spans);
 		let slot = self.array_index(array)?;
 		let target = &mut self.arrays[slot];
 		target.clear();
@@ -2029,7 +2041,7 @@ fn substr(s: &[u8], m: f64, n: Option<f64>) -> Vec<u8> {
 	if m.is_nan() || n.is_some_and(f64::is_nan) {
 		return Vec::new();
 	}
-	let len = char_count(s) as f64;
+	let len = Reading::Text.count(s) as f64;
 	let start = m.round();
 	let end = n.map_or(f64::INFINITY, |n| start + n.round());
 	let start = start.max(1.0);
@@ -2042,13 +2054,68 @@ fn substr(s: &[u8], m: f64, n: Option<f64>) -> Vec<u8> {
 	s[from..to].to_vec()
 }
 
+/// `substr(s, m[, n])` on a string that is not UTF-8, as GNU awk 5.3.2 reads
+/// one ([`Reading`]): a start below 1 counts as 1, the fraction of a start
+/// or a length is dropped, and a length below 1 gives the empty string.
+fn substr_not_utf8(s: &[u8], m: f64, n: Option<f64>, reading: Reading) -> Vec<u8> {
+	if n.is_some_and(|n| n.is_nan() || n < 1.0) {
+		return Vec::new();
+	}
+	let skip = if m >= 1.0 { (m - 1.0) as usize } else { 0 };
+	let take = n.map_or(usize::MAX, |n| n as usize);
+	if reading == Reading::Bytes {
+		s.iter().skip(skip).take(take).copied().collect()
+	} else {
+		chars(s).skip(skip).take(take).flatten().copied().collect()
+	}
+}
+
+/// `index(s, t)`: the position of the first character of `s` where `t`
+/// starts, 0 for none. Where both are UTF-8, `t` is found by its bytes and
+/// its position counted as [`Reading::Text`] counts. Where one is not, it
+/// reads them as GNU awk 5.3.2 does ([`Reading`]): outside a UTF-8
+/// `LC_CTYPE`, `t` is found by its bytes and its position counted in bytes.
+/// In one, it finds no `t` of more bytes than `s`, gives 1 when `s` starts
+/// with the bytes of `t`, and else compares the two a character at a time,
+/// where every byte that is not part of a character is the same character,
+/// and so is U+FFFD.
+fn index(s: &[u8], t: &[u8], utf8: bool) -> usize {
+	let text = std::str::from_utf8(s).is_ok() && std::str::from_utf8(t).is_ok();
+	if text || !utf8 {
+		let reading = if text { Reading::Text } else { Reading::Bytes };
+		return memchr::memmem::find(s, t).map_or(0, |at| reading.count(&s[..at]) + 1);
+	}
+	if t.len() > s.len() {
+		return 0;
+	}
+	if s.starts_with(t) {
+		return 1;
+	}
+	let stray = |c: &[u8]| c == "\u{fffd}".as_bytes() || matches!(c, [byte] if *byte >= 0x80);
+	let mut rest = s;
+	let mut at = 1;
+	while let Some(first) = chars(rest).next() {
+		let mut here = chars(rest);
+		if chars(t).all(|c| here.next().is_some_and(|h| h == c || (stray(h) && stray(c)))) {
+			return at;
+		}
+		rest = &rest[first.len()..];
+		at += 1;
+	}
+	0
+}
+
 /// `sub`/`gsub`: replaces the first (or every) leftmost-longest match of
-/// `regex` in `text`; `&` in `repl` is the match, `\&` a literal `&`.
-fn substitute(regex: &AwkRegex, repl: &[u8], text: &[u8], global: bool) -> (Vec<u8>, usize) {
+/// `regex` in `text`; `&` in `repl` is the match, `\&` a literal `&`. Past
+/// an empty match it steps one character, as the [`Reading`] of `text`
+/// reads it, where `utf8` says whether `LC_CTYPE` is a UTF-8 locale.
+fn substitute(regex: &AwkRegex, repl: &[u8], text: &[u8], global: bool, utf8: bool) -> (Vec<u8>, usize) {
 	let mut out = Vec::with_capacity(text.len());
 	let mut count = 0;
 	let mut pos = 0;
 	let mut last_end = None;
+	let mut reading = None;
+	let mut step = |at: usize| reading.get_or_insert_with(|| Reading::of(text, utf8)).prefix(&text[at..], 1).max(1);
 	while pos <= text.len() {
 		let Some((start, end)) = regex.find_at(text, pos) else {
 			break;
@@ -2058,7 +2125,7 @@ fn substitute(regex: &AwkRegex, repl: &[u8], text: &[u8], global: bool) -> (Vec<
 			if start >= text.len() {
 				break;
 			}
-			let len = char_prefix(&text[start..], 1).max(1);
+			let len = step(start);
 			out.extend_from_slice(&text[pos..start + len]);
 			pos = start + len;
 			continue;
@@ -2080,7 +2147,7 @@ fn substitute(regex: &AwkRegex, repl: &[u8], text: &[u8], global: bool) -> (Vec<
 		count += 1;
 		if start == end {
 			if start < text.len() {
-				let len = char_prefix(&text[start..], 1).max(1);
+				let len = step(start);
 				out.extend_from_slice(&text[start..start + len]);
 				pos = start + len;
 			} else {
@@ -2117,19 +2184,19 @@ mod tests {
 	#[test]
 	fn gsub_handles_empty_matches_and_ampersands() {
 		let re = AwkRegex::new(b"x*").unwrap();
-		assert_eq!(substitute(&re, b"-", b"abc", true), (b"-a-b-c-".to_vec(), 4));
+		assert_eq!(substitute(&re, b"-", b"abc", true, true), (b"-a-b-c-".to_vec(), 4));
 		let re = AwkRegex::new(b"b*").unwrap();
-		assert_eq!(substitute(&re, b"-", b"abc", true).0, b"-a-c-");
+		assert_eq!(substitute(&re, b"-", b"abc", true, true).0, b"-a-c-");
 		let re = AwkRegex::new(b"o").unwrap();
-		assert_eq!(substitute(&re, b"[&]\\&", b"foo", true).0, b"f[o]&[o]&");
-		assert_eq!(substitute(&re, b"0", b"foo", false), (b"f0o".to_vec(), 1));
+		assert_eq!(substitute(&re, b"[&]\\&", b"foo", true, true).0, b"f[o]&[o]&");
+		assert_eq!(substitute(&re, b"0", b"foo", false, true), (b"f0o".to_vec(), 1));
 	}
 
 	#[test]
 	fn field_splitting_modes() {
 		let spans = |text: &str, sep: FieldSep| {
 			let mut spans = Vec::new();
-			split_spans(text.as_bytes(), &sep, false, &mut spans);
+			split_spans(text.as_bytes(), &sep, false, true, &mut spans);
 			spans.iter().map(|&(s, e)| text[s..e].to_owned()).collect::<Vec<_>>()
 		};
 		assert_eq!(spans("  a \t b\n", FieldSep::Space), ["a", "b"]);

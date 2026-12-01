@@ -8,8 +8,9 @@
 //!
 //! Used by `sort` and `comm` (collation), `sort` (numerics), `uniq`, `date`,
 //! `du`, `df`, `env`, `fold`, `column` (tree art), `grep` (bytes or
-//! characters, case-insensitive matching and letter classes), and `sed`
-//! (case-insensitive matching).
+//! characters, case-insensitive matching and letter classes), `sed`
+//! (case-insensitive matching), and `awk` (bytes or characters of a string
+//! that is not UTF-8).
 
 #![allow(dead_code, reason = "each utility uses a subset")]
 
