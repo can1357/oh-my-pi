@@ -14,6 +14,7 @@
 import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { fromJsonSchema, type } from "@oh-my-pi/omptype";
 import { untilAborted } from "@oh-my-pi/pi-utils";
+import { Lexer, Marked, type Token } from "@oh-my-pi/pi-utils/marked";
 import type {
 	ExtensionFormDialogResult,
 	ExtensionFormDismissal,
@@ -121,7 +122,7 @@ function elicitationFormHtml(
 	problem: string | undefined,
 ): string {
 	const { properties, required = [] } = request.requestedSchema;
-	const parts = ["<form>", `<p><strong>${esc(serverName)}</strong> asks:</p>`, paragraph(request.message)];
+	const parts = ["<form>", `<p><strong>${esc(serverName)}</strong> asks:</p>`, markdownParagraph(request.message)];
 	if (problem) parts.push(`<p><strong>Please fix:</strong> ${esc(problem)}</p>`);
 	for (const name of Object.keys(properties)) {
 		// Once the user submitted, a field missing from the draft was left empty (hosts may omit empty fields):
@@ -309,6 +310,70 @@ function optionHtml(option: Choice, selected: boolean): string {
 /** Text as a paragraph, its line breaks kept. */
 function paragraph(text: string): string {
 	return `<p>${esc(text).replaceAll("\n", "<br>")}</p>`;
+}
+
+/**
+ * Markdown as a paragraph: the server's `message`, drawn as the emphasis and
+ * code spans the form dialect has rather than the symbols it was written with.
+ *
+ * Google's Workspace servers write the elicitation `message` as Markdown and
+ * ask clients to "render `message` directly with a safe Markdown renderer
+ * rather than displaying raw Markdown symbols"
+ * (developers.google.com/workspace/guides/mcp-elicitation, recommendation 2).
+ *
+ * Markdown beyond a paragraph's inline spans — lists, quotes, headings — is
+ * not drawn: a form's prose is a run of lines.
+ */
+function markdownParagraph(markdown: string): string {
+	return `<p>${inlineMarkdown(markdown).replaceAll("\n", "<br>")}</p>`;
+}
+
+/** The shared engine's own defaults, without omp's dialect extensions — see {@link inlineMarkdown}. */
+const inlineLexerDefaults = new Marked().defaults;
+
+/** A container token's children as markup; leaf tokens (`br`, `text`, …) simply have none. */
+function childrenMarkupOf(token: Token): string {
+	return ("tokens" in token ? (token.tokens ?? []) : []).map(formMarkupOf).join("");
+}
+
+/** One inline token of the shared engine's output as the markup the form dialect draws it with. */
+function formMarkupOf(token: Token): string {
+	switch (token.type) {
+		case "strong":
+			return `<strong>${childrenMarkupOf(token)}</strong>`;
+		case "em":
+			return `<em>${childrenMarkupOf(token)}</em>`;
+		case "codespan":
+			return `<code>${esc(token.text)}</code>`;
+		case "del":
+			// The dialect has no strike style, so the struck text is all that can be drawn.
+			return childrenMarkupOf(token);
+		case "link": {
+			// The dialect has no anchor style either, so the target survives as text.
+			const label = childrenMarkupOf(token);
+			return token.text === token.href ? label : `${label} (${esc(token.href)})`;
+		}
+		case "br":
+			return "\n";
+		case "escape":
+		case "text":
+			return esc(token.text);
+		default:
+			// `html`, `image` and anything else: literal source text, escaped.
+			return esc(token.raw);
+	}
+}
+
+/**
+ * Inline Markdown as the markup the form dialect draws: the shared
+ * `@oh-my-pi/pi-utils/marked` engine the transcript renders through, so
+ * emphasis, code spans, escapes and entities read the same in a form as in the
+ * conversation. Only the omp-dialect extensions a form cannot draw (math,
+ * box-ruled breaks, bounded autolinks, strict strike) are left out, and no
+ * server HTML is passed through.
+ */
+function inlineMarkdown(text: string): string {
+	return new Lexer(inlineLexerDefaults).inlineTokens(text).map(formMarkupOf).join("");
 }
 
 function esc(text: string): string {

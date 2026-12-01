@@ -154,6 +154,23 @@ describe("MCP elicitation through the session UI", () => {
 		});
 	});
 
+	it("draws the server's Markdown message as the form's emphasis, not its symbols", async () => {
+		const { dialog, forms } = host(() => ({ data: { approve: "true" } }));
+		const result = await ask(
+			{
+				message: 'Read **"Quarterly report"** from `bob_corp`? <b>Confirm</b>\nThis approves one call.',
+				requestedSchema: { type: "object", properties: { approve: { type: "boolean" } } },
+			} as MCPElicitRequest,
+			{ declinableFormDialog: dialog },
+		);
+
+		expect(result).toEqual({ action: "accept", content: { approve: true } });
+		expect(forms[0]).toContain(
+			"<p>Read <strong>&quot;Quarterly report&quot;</strong> from <code>bob_corp</code>? &lt;b&gt;Confirm&lt;/b&gt;<br>This approves one call.</p>",
+		);
+		expect(forms[0]).not.toContain("**");
+	});
+
 	it.each<{ name: string; field: object; bad?: string | string[]; good: string | string[]; problem?: string }>([
 		{ name: "a missing required choice", field: { type: "boolean" }, good: "false", problem: "Required" },
 		{
