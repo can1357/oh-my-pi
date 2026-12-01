@@ -290,14 +290,14 @@ export class ToolCall {
 		this.#argsComplete.set(true);
 	}
 
-	/** The call began executing. */
-	setExecutionStarted(): void {
-		if (this.#startedAt.peek() === undefined) this.#startedAt.set(this.#now());
+	/** The call began executing, at `at` (wall-clock ms: a replayed call's persisted start; default now). */
+	setExecutionStarted(at?: number): void {
+		if (this.#startedAt.peek() === undefined) this.#startedAt.set(at ?? this.#now());
 		this.#argsComplete.set(true);
 	}
 
-	/** A progress frame (`partial`) or the final result. */
-	updateResult(result: ToolCallResult, partial: boolean): void {
+	/** A progress frame (`partial`) or the final result, settled at `at` (wall-clock ms: a replayed result's time; default now). */
+	updateResult(result: ToolCallResult, partial: boolean, at?: number): void {
 		const old = this.#shellTrace;
 		const trace = this.#shell && resultTrace(result, old);
 		this.#shellTrace = trace || undefined;
@@ -305,7 +305,7 @@ export class ToolCall {
 		this.#result.set(result);
 		if (trace && trace !== old) this.#shell?.adopt(old, trace);
 		this.#partial.set(partial);
-		if (!partial && this.#settledAt.peek() === undefined) this.#settledAt.set(this.#now());
+		if (!partial && this.#settledAt.peek() === undefined) this.#settledAt.set(at ?? this.#now());
 	}
 
 	/** The transcript's expand state (ctrl+o); resets any native fold. */
