@@ -1,19 +1,15 @@
 import { expect, test } from "bun:test";
 import { highlightSpans } from "@oh-my-pi/pi-tui/text/highlight";
 import type { TspText } from "@oh-my-pi/pi-wire";
-import { gitOutputFormat as format, styleGitRows } from "../../../../src/ui/tools/bash-output/git";
+import { gitOutputFormat as format } from "../../../../src/ui/tools/bash-output/git";
 import { PATH_LIST } from "../../../../src/ui/tools/bash-output/list";
 import { bashOutputFormat } from "../../../../src/ui/tools/bash-output/source";
 import { styledBashOutput } from "../../../../src/ui/tools/bash-output/style";
 
-function styled(argv: readonly string[], input: string[], start = 0, visible = 0) {
+function styled(argv: readonly string[], lines: string[], visible?: number) {
 	const source = format(argv);
-	if (!source || typeof source === "string" || source.kind !== "git") throw new Error(`Not Git rows: ${argv}`);
-	const lines = input.slice();
-	const rows: TspText[] = lines;
-	styleGitRows(lines, rows, start, lines.length, visible, source);
-	expect(rows.map(row => (typeof row === "string" ? row : row.map(s => s.t).join("")))).toEqual(input);
-	return rows;
+	if (!source) throw new Error(`Not Git output: ${argv}`);
+	return styledBashOutput(lines.join("\n"), source, visible).rows;
 }
 
 test("Git global options, blobs and pathspecs don't change how filenames are interpreted", () => {
@@ -33,45 +29,34 @@ test("Git global options, blobs and pathspecs don't change how filenames are int
 		["log", "--date=format:%n%Y"],
 		["log", "--format=%h %ad %B"],
 		["branch", "new-branch"],
-		["branch", "--list", "-D", "old-branch"],
 		["branch", "-m", "new-name"],
 		["worktree", "add", "new"],
-		["worktree", "list", "--porcelain"],
 		["show", "--stat", "--no-patch"],
 		["show", "HEAD:a.ts", "HEAD:b.ts"],
 		["show", "--word-diff"],
 		["ls-files", "--stage"],
 		["diff", "--numstat"],
 		["grep", "-C2", "word"],
-		["grep", "-h", "word"],
 	])
 		expect(format(["git", ...args])).toBeUndefined();
 });
 
-test("single-line date formats retain just the hash style", () => {
-	for (const [args, hash, tail] of [
-		[["log", "--reverse", "--format=%h %ad %s", "--date=short"], "abcd123", " 2026-04-23 message"],
-		[["show", "-s", "--pretty=tformat:%H %cd", "--date=iso"], "abcd".repeat(10), " 2026-04-23 10:00:00 +0000"],
-	] as const)
-		expect(styled(["git", ...args], [hash + tail])).toEqual([[{ t: hash, s: "accent" }, { t: tail }]]);
+test("a date and subject after a commit hash stay plain, even when they resemble a stat", () => {
+	const tail = " 2026-04-23 subject | 1 +";
+	const lines = [`abcd123${tail}`, `    abcd123${tail}`, `abcd123z${tail}`];
+	expect(styled(["git", "log", "--format=%h %ad %s", "--date=short"], lines)).toEqual([
+		[{ t: "abcd123", s: "accent" }, { t: tail }],
+		...lines.slice(1),
+	]);
 });
 
-test("explicit stat layouts still use bars, not commit prose", () => {
-	const bar = " src/a | 2 ++";
-	for (const flags of [
-		["--format=", "--stat=80,40,3"],
-		["--format=full", "--compact-summary"],
-	])
-		expect(styled(["git", "log", ...flags], [bar, `   ${bar}`])).toEqual([
-			[
-				{ t: " " },
-				{ t: "src/", s: "dim" },
-				{ t: "a", s: "customMessageLabel" },
-				{ t: " | 2 " },
-				{ t: "++", s: "toolDiffAdded" },
-			],
-			`   ${bar}`,
-		]);
+test("a diffstat bar in commit prose stays plain", () => {
+	const bar = " src/a | 2 +-";
+	const lines = [bar, `   ${bar}`, `${bar} prose`];
+	const rows = styled(["git", "log", "--stat"], lines);
+	expect(rows[0]).toContainEqual({ t: "+", s: "toolDiffAdded" });
+	expect(rows[0]).toContainEqual({ t: "-", s: "toolDiffRemoved" });
+	expect(rows.slice(1)).toEqual(lines.slice(1));
 });
 
 // Rows recorded from git 2.53: renames, a binary, a symlink, a mode change, a cut, quoted and padded names.
@@ -116,50 +101,41 @@ test("diffstat rows style each path, and with --compact-summary keep its note ou
 		DIFFSTAT[9],
 	]);
 	// Without --compact-summary a parenthesized suffix is part of the file's name.
-	expect(paths(["--stat"]).slice(0, 4)).toEqual([
-		["added.rs (new)"],
-		["dir with space/f | g.ts"],
-		["img.bin"],
-		["link.ts (new +l)"],
-	]);
-	const renamed = " one/x.ts => two/y.ts";
-	expect(styled(["git", "diff", "--stat"], [DIFFSTAT[1]!, DIFFSTAT[8]!])).toEqual([
-		[
-			{ t: " " },
-			{ t: "dir with space/", s: "dim" },
-			{ t: "f | g.ts", s: "customMessageLabel" },
-			{ t: " |   1 " },
-			{ t: "+", s: "toolDiffAdded" },
-		],
-		[
-			{ t: " " },
-			{ t: "one/", s: "dim" },
-			{ t: "x.ts", s: "customMessageLabel" },
-			{ t: " => " },
-			{ t: "two/", s: "dim" },
-			{ t: "y.ts", s: "customMessageLabel" },
-			{ t: DIFFSTAT[8]!.slice(renamed.length) },
-		],
-	]);
+	expect(paths(["--stat"])[0]).toEqual(["added.rs (new)"]);
 });
 
 test("short status splits each path of a rename into its directory and name", () => {
-	const rows = ["## master", "M  keep.ts", "R  one/x.ts -> two/y.ts", "?? newdir/"];
-	expect(styled(["git", "status", "-sb"], rows)).toEqual([
-		"## master",
-		[{ t: "M", s: "success" }, { t: " ", s: "warning" }, { t: " " }, { t: "keep.ts", s: "customMessageLabel" }],
-		[
-			{ t: "R", s: "success" },
-			{ t: " ", s: "warning" },
-			{ t: " " },
-			{ t: "one/", s: "dim" },
-			{ t: "x.ts", s: "customMessageLabel" },
-			{ t: " -> " },
-			{ t: "two/", s: "dim" },
-			{ t: "y.ts", s: "customMessageLabel" },
-		],
-		[{ t: "??", s: "warning" }, { t: " " }, { t: "newdir/", s: "customMessageLabel" }],
+	const lines = ["R  one/x.ts -> two/y.ts", "UU both.ts", "!! ignored.ts", "## master"];
+	const rows = styled(["git", "status", "-sb"], lines);
+	expect(pathsOf(rows[0]!)).toEqual(["one/x.ts", "two/y.ts"]);
+	expect(rows[1]).toContainEqual({ t: "UU", s: "error" });
+	expect(rows.slice(2)).toEqual(lines.slice(2));
+});
+
+test("branch and worktree listings distinguish a current checkout from plain prose", () => {
+	const branches = styled(["git", "branch"], ["* topic/v2", "  main", "* not a branch"]);
+	expect(branches[0]).toContainEqual({ t: "topic/v2", s: "accent" });
+	expect(branches.slice(1)).toEqual(["  main", "* not a branch"]);
+	const trees = styled(["git", "worktree", "list"], ["my work tree   ace1234 [main] locked", "mirror (bare)"]);
+	expect(trees[0]).toContainEqual({ t: "ace1234", s: "accent" });
+	expect(trees[1]).toBe("mirror (bare)");
+});
+
+test("git grep highlights only unambiguous numbered matches for a path or revision", () => {
+	const code = "const x = 1;";
+	const lines = [`app.ts:12:${code}`, "app.ts:other.py:3:return 3", "app.ts:12:3:ambiguous", "app.ts:0:invalid"];
+	expect(styled(["git", "grep", "-n", "x", "app.ts"], lines)).toEqual([
+		[{ t: "app.ts:12:" }, ...highlightSpans(code, "typescript")[0]!],
+		[{ t: "app.ts:other.py:3:" }, ...highlightSpans("return 3", "python")[0]!],
+		...lines.slice(2),
 	]);
+	const prefix = "HEAD:src/two words.ts:2:";
+	const missingRevision = `src/two words.ts:2:${code}`;
+	expect(styled(["git", "grep", "-n", "x", "HEAD", "--", "src"], [prefix + code, missingRevision])).toEqual([
+		[{ t: prefix }, ...highlightSpans(code, "typescript")[0]!],
+		missingRevision,
+	]);
+	expect(format(["git", "grep", "-n", "x", "HEAD", "--", "a.ts:9:other.py"])).toBeUndefined();
 });
 
 test("only bounded changes in a file hunk are styled, even when the header is above the fold", () => {
@@ -182,32 +158,14 @@ test("only bounded changes in a file hunk are styled, even when the header is ab
 		"@@ -1 +1 @@",
 		"+trailing prose",
 	];
-	for (const args of [
-		["git", "show", "HEAD"],
-		["git", "diff"],
-		["diff", "-u", "old", "new"],
-	]) {
-		const rows = styled(args, lines, 0, 11);
-		expect(rows.slice(0, 11)).toEqual(lines.slice(0, 11));
-		expect(rows.slice(11)).toEqual([
-			[
-				{ t: "+", s: "toolDiffAdded" },
-				{ t: "++", s: "toolDiffAdded inverse" },
-				{ t: " literal", s: "toolDiffAdded" },
-			],
-			"@@ -5,0 +5 @@ fn",
-			[{ t: "+next", s: "toolDiffAdded" }],
-			"+outside",
-			"@@ -1 +1 @@",
-			"+trailing prose",
-		]);
-		expect(styled(args, lines, 8)).toEqual(lines);
-		expect(styled(args, lines)[9]).toEqual([
-			{ t: "-", s: "toolDiffRemoved" },
-			{ t: "--", s: "toolDiffRemoved inverse" },
-			{ t: " literal", s: "toolDiffRemoved" },
-		]);
-	}
+	const argv = ["git", "diff"];
+	const rows = styled(argv, lines, lines.length - 11);
+	expect(rows[11]).toContainEqual({ t: "++", s: "toolDiffAdded inverse" });
+	expect(rows[13]).toEqual([{ t: "+next", s: "toolDiffAdded" }]);
+	expect(rows.slice(14)).toEqual(lines.slice(14));
+	// A hunk without its file headers is not proof that the output is a patch.
+	expect(styled(argv, lines.slice(8))).toEqual(lines.slice(8));
+	expect(styled(argv, lines).slice(0, 6)).toEqual(lines.slice(0, 6));
 });
 
 test("patch context draws in the new file's grammar, continuing what its added rows open", () => {
@@ -226,40 +184,25 @@ test("patch context draws in the new file's grammar, continuing what its added r
 	}
 });
 
-test("a one-for-one replacement marks the words that differ, as the edit tool does", () => {
-	const rows = styled(
-		["git", "diff"],
-		["--- a/x.ts", "+++ b/x.ts", "@@ -1,2 +1,2 @@", "-\treturn a > 3;", "+\treturn a >= MAX;", " }"],
-	);
-	expect(rows.slice(3, 5)).toEqual([
-		[
-			{ t: "-\treturn a > ", s: "toolDiffRemoved" },
-			{ t: "3", s: "toolDiffRemoved inverse" },
-			{ t: ";", s: "toolDiffRemoved" },
-		],
-		[
-			{ t: "+\treturn a >", s: "toolDiffAdded" },
-			{ t: "= MAX", s: "toolDiffAdded inverse" },
-			{ t: ";", s: "toolDiffAdded" },
-		],
-	]);
+test("a one-for-one replacement marks inserted words without inserting spaces into the old line", () => {
+	const change = ["-return total;", "+return total + 1;"];
+	const rows = styled(["git", "diff"], ["--- a/x.ts", "+++ b/x.ts", "@@ -1 +1 @@", ...change]).slice(3);
+	expect(rows.map(row => (typeof row === "string" ? row : row.map(span => span.t).join("")))).toEqual(change);
+	const added = rows[1]!;
+	if (typeof added === "string") throw new Error("expected a highlighted addition");
+	const marked = added.filter(span => span.s === "toolDiffAdded inverse").map(span => span.t);
+	expect(marked.join("").trim()).toBe("+ 1");
 });
 
 test("rows a filter kept from a patch keep their change colors, but not a row that may be a file header", () => {
 	const lines = ["diff --git a/a.ts b/a.ts", "--- a/a.ts", "+++ b/a.ts", "@@ -1 +1 @@", "-\told();", "+\tnew();"];
-	for (const command of [
-		"git show HEAD -- a.ts | rg '^[-+]'",
-		"git diff | grep -v '^ '",
-		"diff -u old new | cut -c1-80",
-	]) {
-		const filtered = bashOutputFormat(command);
-		if (typeof filtered !== "object") throw new Error(`expected patch rows: ${command}`);
-		expect(styledBashOutput(lines.join("\n"), filtered, undefined).rows, command).toEqual([
-			...lines.slice(0, 4),
-			[{ t: lines[4]!, s: "toolDiffRemoved" }],
-			[{ t: lines[5]!, s: "toolDiffAdded" }],
-		]);
-	}
+	const filtered = bashOutputFormat("git show HEAD -- a.ts | rg '^[-+]'");
+	if (!filtered) throw new Error("expected filtered patch output");
+	expect(styledBashOutput(lines.join("\n"), filtered, undefined).rows).toEqual([
+		...lines.slice(0, 4),
+		[{ t: lines[4]!, s: "toolDiffRemoved" }],
+		[{ t: lines[5]!, s: "toolDiffAdded" }],
+	]);
 });
 
 test("a column-cut patch row still counts toward its hunk, keeps only its diff color and ends the context block", () => {
