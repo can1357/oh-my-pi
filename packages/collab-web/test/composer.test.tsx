@@ -27,6 +27,16 @@ it("offers host choices and their descriptions to mobile guests", () => {
 	for (const label of ["Continue?", "Yes", "Stop here"]) expect(html).toContain(label);
 });
 
+it("renders whole-form requests with a cancel action", () => {
+	const html = render({
+		reqId: 4,
+		kind: "form",
+		title: "Questions",
+		html: '<form><label><input type="radio" name="answer" value="yes">Yes</label><label><input type="radio" name="answer" value="no">No</label></form>',
+	});
+	for (const label of ["Questions", "Other", "Submit", "Cancel"]) expect(html).toContain(label);
+});
+
 it("preserves a whitespace-only host editor draft and keeps submit enabled", () => {
 	const html = render({ reqId: 2, kind: "editor", title: "Other", prefill: "   " });
 	expect(html).toContain("Other");

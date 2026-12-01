@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the form-v2 Collab response wire contract ([#20344](https://github.com/can1357/oh-my-pi/pull/20344) by [@andrewleech](https://github.com/andrewleech)).
+
 ## [19.4.0] - 2026-11-30
 
 ### Added

@@ -263,3 +263,21 @@ it("ends on process exit, rejecting pending and future calls with the host error
 	session.close();
 	expect(worker.closed).toEqual(["s1"]);
 });
+
+it("rejects a form response without consuming a pending dialog", async () => {
+	const { worker, session, snap } = await attached();
+	worker.line("extension_ui_request", { id: "ui-1", method: "editor", title: "Edit" });
+	const request = snap().uiRequest;
+	expect(request).not.toBeNull();
+
+	expect(() => session.answer(request!.reqId, { fields: [] })).toThrow(
+		"form responses are not supported by the RPC panel",
+	);
+	expect(snap().uiRequest).toEqual(request);
+	expect(worker.sent.filter(command => command.type === "extension_ui_response")).toEqual([]);
+
+	session.answer(request!.reqId, "text");
+	expect(worker.sent.filter(command => command.type === "extension_ui_response")).toEqual([
+		{ type: "extension_ui_response", id: "ui-1", value: "text" },
+	]);
+});

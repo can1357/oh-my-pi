@@ -3,6 +3,7 @@ import { SendHorizontal, Square } from "lucide-react";
 import type { KeyboardEvent, ReactNode, RefObject } from "react";
 import { memo, useCallback, useLayoutEffect, useRef, useState } from "react";
 import type { ConnectionPhase, GuestClient } from "../../lib/client";
+import { AskForm } from "./AskForm";
 import { AskOptions } from "./AskOptions";
 
 export interface ComposerProps {
@@ -11,6 +12,7 @@ export interface ComposerProps {
 	readOnly: boolean;
 	/** Pending host-side UI request this guest can answer. */
 	uiRequest: CollabUiRequest | null;
+	uiFormStatus?: "idle" | "pending" | "rejected";
 	/** Host agent turn in flight. */
 	working: boolean;
 	/** Prompts queued behind the running turn. */
@@ -123,6 +125,7 @@ export const Composer = memo(function Composer({
 	phase,
 	readOnly,
 	uiRequest,
+	uiFormStatus = "idle",
 	working,
 	queuedMessageCount,
 }: ComposerProps): ReactNode {
@@ -160,6 +163,15 @@ export const Composer = memo(function Composer({
 				<div className="sh-ask-title">{uiRequest.title}</div>
 				{uiRequest.kind === "select" ? (
 					<AskOptions request={uiRequest} onPick={label => client.sendUiResponse(uiRequest.reqId, label)} />
+				) : uiRequest.kind === "form" ? (
+					<AskForm
+						key={uiRequest.reqId}
+						reqId={uiRequest.reqId}
+						html={uiRequest.html}
+						pending={uiFormStatus === "pending"}
+						rejected={uiFormStatus === "rejected"}
+						onSubmit={value => client.sendUiResponse(uiRequest.reqId, value)}
+					/>
 				) : (
 					<AskEditor
 						key={uiRequest.reqId}
