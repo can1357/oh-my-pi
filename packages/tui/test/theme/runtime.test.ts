@@ -21,6 +21,7 @@ const TRUECOLOR_DARK = {
 	dark: true,
 	emoji: CONSERVATIVE_EMOJI,
 	styledUnderlines: false,
+	italics: true,
 } as const;
 const TRUECOLOR_LIGHT = { ...TRUECOLOR_DARK, dark: false };
 const PALETTE_DARK = { ...TRUECOLOR_DARK, truecolor: false, colors: 256 } as const;
