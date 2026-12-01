@@ -2,7 +2,7 @@ import { describe, expect, it } from "bun:test";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { cfgSetupVersion } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { cfgSetupVersion, cfgTuiMotion } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import {
 	ALL_SCENES,
 	CURRENT_SETUP_VERSION,
@@ -151,6 +151,24 @@ describe("the setup page in Tern", () => {
 		expect(cfgSetupVersion.get(settings)).toBe(0);
 		expect(events).toEqual([]);
 	});
+
+	it.each(["reduced", "none"] as const)(
+		"skips the splash and outro under %s motion: /setup opens on sign-in and Escape returns to the session",
+		async motion => {
+			await using ui = await nativeShell();
+			const { ctx, settings } = setupContext(ui.shell);
+			cfgTuiMotion.set(settings, motion);
+			const done = runProviderSetupWizard(ctx);
+			await settle();
+
+			expect(screen(ui.page())).toEqual(["col:omp.setup.scene"]);
+			expect(region(ui.page(), "layer")[0]?.p?.title).toBe("Sign in to your providers");
+
+			ui.type(ESCAPE);
+			await done;
+			expect(ui.page()).toBeUndefined();
+		},
+	);
 
 	it.each([false, true])("leaves the setup outro via Space or click (click: %s)", click => exitSetup(click));
 

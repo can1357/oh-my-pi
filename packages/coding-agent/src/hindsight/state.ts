@@ -639,7 +639,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			// bank, but we do NOT POST to create new ones unless they explicitly
 			// asked. `/memory mm seed` remains the explicit-write entry point.
 			if (this.config.mentalModelAutoSeed) {
-				const seeds = resolveSeedsForScope(scope, this.config.scoping);
+				const seeds = resolveSeedsForScope(scope, this.config.scoping, this.config.mentalModelMaxTokens);
 				if (seeds.length > 0) {
 					await ensureMentalModels(this.client, this.bankId, seeds, this.config.debug);
 				}
