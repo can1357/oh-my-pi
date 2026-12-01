@@ -120,9 +120,11 @@ function hashEmbedding(text: string): Vector {
 /**
  * Embed a batch of texts with the configured embedding provider. Falls back to the
  * deterministic SHA1 bag-of-words hash for the entire batch when no provider is
- * available or the provider fails, so every returned vector shares one space.
+ * available or the provider fails, so every returned vector shares one space. An input
+ * the provider refused on its own comes back `undefined`: hashing just that one would mix
+ * two spaces, and hashing the whole batch would discard the vectors that did embed.
  */
-export async function embedBatch(texts: readonly string[]): Promise<Vector[]> {
+export async function embedBatch(texts: readonly string[]): Promise<(Vector | undefined)[]> {
 	if (texts.length === 0) return [];
 	let matrix: embeddings.EmbeddingResult | null = null;
 	try {
@@ -130,8 +132,7 @@ export async function embedBatch(texts: readonly string[]): Promise<Vector[]> {
 	} catch (error) {
 		logger.debug("mnemopi shmr embedding failed; using hash fallback", { error: String(error) });
 	}
-	// A refused input leaves a `null` row; hashing just that one would mix two vector spaces.
-	if (matrix?.length === texts.length && matrix.every(vector => vector !== null)) return matrix;
+	if (matrix?.length === texts.length) return matrix.map(vector => vector ?? undefined);
 	return texts.map(hashEmbedding);
 }
 
@@ -142,9 +143,10 @@ export async function embed(text: string): Promise<Vector> {
 
 /**
  * Resolve one vector per item: caller-provided embeddings are kept, the rest are
- * batch-embedded in a single provider call (hash fallback when unavailable).
+ * batch-embedded in a single provider call (hash fallback when unavailable). An item
+ * the provider refused has none ({@link embedBatch}).
  */
-async function resolveItemVectors(items: readonly ShmrItem[]): Promise<Vector[]> {
+async function resolveItemVectors(items: readonly ShmrItem[]): Promise<(Vector | undefined)[]> {
 	const vectors: (Vector | undefined)[] = items.map(item => item.embedding);
 	const missingIndices: number[] = [];
 	const missingTexts: string[] = [];
@@ -161,7 +163,7 @@ async function resolveItemVectors(items: readonly ShmrItem[]): Promise<Vector[]>
 			if (index !== undefined && vector !== undefined) vectors[index] = vector;
 		}
 	}
-	return vectors.map((vector, i) => vector ?? hashEmbedding(items[i]?.object ?? items[i]?.content ?? ""));
+	return vectors;
 }
 
 export async function clusterBySimilarity(items: readonly ShmrItem[], threshold: number): Promise<ShmrItem[][]> {
@@ -172,7 +174,7 @@ export async function clusterBySimilarity(items: readonly ShmrItem[], threshold:
 	// Vectors are zero-padded to a shared dim, matching the TS `?? 0`
 	// missing-element semantics of cosineSimilarity.
 	let dim = 0;
-	for (const vector of vectors) if (vector.length > dim) dim = vector.length;
+	for (const vector of vectors) if (vector !== undefined && vector.length > dim) dim = vector.length;
 	const flat = new Float64Array(vectors.length * dim);
 	for (let i = 0; i < vectors.length; i++) {
 		const vector = vectors[i];
@@ -303,11 +305,14 @@ export async function computeHarmonyScore(beliefs: readonly Belief[], cluster: r
 	if (beliefs.length === 0 || cluster.length === 0) return 0;
 	const itemVectors = await resolveItemVectors(cluster);
 	const beliefVectors = await embedBatch(beliefs.map(belief => `${belief.predicate} ${belief.object}`));
+	// The centroid of the items that have a vector; a refused item has none.
+	const present = itemVectors.filter(vector => vector !== undefined);
+	if (present.length === 0) return 0;
 	let dim = 0;
-	for (const vector of itemVectors) if (vector.length > dim) dim = vector.length;
+	for (const vector of present) if (vector.length > dim) dim = vector.length;
 	const centroid = new Float32Array(dim);
-	for (const vector of itemVectors)
-		for (let i = 0; i < vector.length; i++) centroid[i] = (centroid[i] ?? 0) + (vector[i] ?? 0) / cluster.length;
+	for (const vector of present)
+		for (let i = 0; i < vector.length; i++) centroid[i] = (centroid[i] ?? 0) + (vector[i] ?? 0) / present.length;
 	let total = 0;
 	for (let k = 0; k < beliefs.length; k++) {
 		const belief = beliefs[k];
@@ -520,14 +525,20 @@ export async function recallBeliefs(beam: BeamLike, query: string, topK = 10): P
 			"SELECT belief_id, subject, predicate, object, confidence, provenance, created_at FROM harmonic_beliefs ORDER BY confidence DESC LIMIT ?",
 		)
 		.all(topK * 2) as BeliefRow[];
-	const vectors = await embedBatch([query, ...rows.map(row => row.object)]);
+	const texts = [query, ...rows.map(row => row.object)];
+	let vectors = await embedBatch(texts);
+	// Without the query's vector nothing ranks in the provider's space: rank the whole batch by hash.
+	if (vectors[0] === undefined) vectors = texts.map(hashEmbedding);
 	const queryEmbedding = vectors[0] ?? hashEmbedding(query);
 	return rows
-		.map((row, index) => ({
-			row,
-			score:
-				cosineSimilarity(queryEmbedding, vectors[index + 1] ?? hashEmbedding(row.object)) * (row.confidence ?? 0.5),
-		}))
+		.map((row, index) => {
+			// A belief the provider refused has no vector to compare, so it ranks last.
+			const vector = vectors[index + 1];
+			return {
+				row,
+				score: vector === undefined ? 0 : cosineSimilarity(queryEmbedding, vector) * (row.confidence ?? 0.5),
+			};
+		})
 		.sort((a, b) => b.score - a.score)
 		.slice(0, topK)
 		.map(({ row, score }) => ({

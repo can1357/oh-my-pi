@@ -771,17 +771,22 @@ export function insertLiveEmbeddings(db: Database, rows: readonly StagedEmbeddin
 	return committed;
 }
 
+/** Digest of an embedded text: `embedding_refusals` keys a refusal to it without keeping a copy of the memory. */
+export function embeddedTextDigest(text: string): string {
+	return Bun.hash(text).toString(36);
+}
+
 /**
  * Remember that the embedding provider refused these texts under `model` (a `null` row from
  * `embed()`), so the store-open resume in `reconcileEmbeddingModel` stops re-sending them. Keyed to
- * the exact text embedded: an edited memory, or another model, is tried again.
+ * the digest of the text embedded: an edited memory, or another model, is tried again.
  */
 export function recordRefusedEmbeddings(db: Database, items: readonly EmbedItem[], model: string): void {
 	if (items.length === 0) return;
 	using statement = db.prepare(
-		"INSERT OR REPLACE INTO embedding_refusals(memory_id, model, content) VALUES (?, ?, ?)",
+		"INSERT OR REPLACE INTO embedding_refusals(memory_id, model, content_digest) VALUES (?, ?, ?)",
 	);
-	for (const item of items) statement.run(item.memoryId, model, item.content);
+	for (const item of items) statement.run(item.memoryId, model, embeddedTextDigest(item.content));
 }
 
 async function runEmbedding(beam: BeamMemoryState, items: readonly EmbedItem[]): Promise<void> {

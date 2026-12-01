@@ -11,6 +11,7 @@ import { storeExtractedFactCategories } from "./consolidate";
 import {
 	authorFilter,
 	type EmbedItem,
+	embeddedTextDigest,
 	insertLiveEmbeddings,
 	recordRefusedEmbeddings,
 	type StagedEmbedding,
@@ -580,7 +581,7 @@ export function reconcileEmbeddingModel(beam: BeamMemoryState): void {
 	// when the subquery returns a NULL. It would drop a row with no id before embeddableRows()
 	// reports it, and one active-model vector with no memory_id would hide every missing memory.
 	// A text the provider already refused under the active model is not re-sent on every open.
-	const missing = embeddableRows(
+	const unembedded = embeddableRows(
 		beam.db
 			.query(`
 				SELECT 'working_memory' AS tableName, CAST(m.rowid AS TEXT) AS rowid, m.id AS memoryId,
@@ -588,25 +589,45 @@ export function reconcileEmbeddingModel(beam: BeamMemoryState): void {
 				FROM working_memory AS m
 				WHERE m.superseded_by IS NULL
 					AND NOT EXISTS (SELECT 1 FROM memory_embeddings AS e WHERE e.memory_id = m.id AND e.model = ?1)
-					AND NOT EXISTS (
-						SELECT 1 FROM embedding_refusals AS r
-						WHERE r.memory_id = m.id AND r.model = ?1 AND r.content = COALESCE(m.embed_text, m.content)
-					)
 				UNION ALL
 				SELECT 'episodic_memory' AS tableName, CAST(m.rowid AS TEXT) AS rowid, m.id AS memoryId, m.content
 				FROM episodic_memory AS m
 				WHERE m.superseded_by IS NULL
 					AND NOT EXISTS (SELECT 1 FROM memory_embeddings AS e WHERE e.memory_id = m.id AND e.model = ?1)
-					AND NOT EXISTS (
-						SELECT 1 FROM embedding_refusals AS r
-						WHERE r.memory_id = m.id AND r.model = ?1 AND r.content = m.content
-					)
 			`)
 			.all(active) as LiveMemoryRow[],
 	);
+	const refusals = liveRefusals(beam, active);
+	const missing =
+		refusals.size === 0
+			? unembedded
+			: unembedded.filter(row => refusals.get(row.memoryId) !== embeddedTextDigest(row.content));
 	if (missing.length === 0) return;
 	logger.info("mnemopi: resuming interrupted embedding rebuild", { to: active, count: missing.length });
 	rebuild(missing);
+}
+
+/**
+ * The active model's refusals by memory id, after dropping the rows that can no longer apply: another
+ * model's, and those of memories deleted or superseded since. The table holds only refused texts, so
+ * the sweep stays small.
+ */
+function liveRefusals(beam: BeamMemoryState, active: string): Map<string, string> {
+	beam.db
+		.query(`
+			DELETE FROM embedding_refusals
+			WHERE model IS NOT ?1
+				OR (
+					NOT EXISTS (SELECT 1 FROM working_memory AS m WHERE m.id = memory_id AND m.superseded_by IS NULL)
+					AND NOT EXISTS (SELECT 1 FROM episodic_memory AS m WHERE m.id = memory_id AND m.superseded_by IS NULL)
+				)
+		`)
+		.run(active);
+	const rows = beam.db.query("SELECT memory_id, content_digest FROM embedding_refusals").all() as {
+		memory_id: string;
+		content_digest: string;
+	}[];
+	return new Map(rows.map(row => [row.memory_id, row.content_digest]));
 }
 
 export function remember(beam: BeamMemoryState, content: string, options: StoreRememberOptions = {}): string {

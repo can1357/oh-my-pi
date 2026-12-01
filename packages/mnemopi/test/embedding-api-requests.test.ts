@@ -98,8 +98,9 @@ describe("embedding inputs over a server's token limit (#20450)", () => {
 			[12, 3500],
 			[],
 		],
-		// An input still too large at the shortest window fails once, reported once, and is left unembedded.
-		["gives up at the shortest window", 0, ["y".repeat(7000)], [[7000], [3500], [1750], [875], [437]], [null], [500]],
+		// An input still too large at the shortest window is left unembedded; the endpoint answered, so no
+		// failed request is reported.
+		["gives up at the shortest window", 0, ["y".repeat(7000)], [[7000], [3500], [1750], [875], [437]], [null], []],
 	])("%s", async (_name, maxChars, texts, requests, embedded, failures) => {
 		using server = tokenCappedServer(maxChars);
 		const reported: (number | undefined)[] = [];
@@ -155,7 +156,8 @@ describe("an input the provider refuses on its own (#21162)", () => {
 		expect(matrix?.map(row => row?.[0] ?? null)).toEqual([1, null, 3]);
 		expect(sizes(server.requests)).toEqual([3, 1, 1, 2, 1, 1]);
 		expect(server.requests[1]?.input).toEqual([EMBEDDING_PROBE_TEXT]);
-		expect(reported).toEqual([422]);
+		// The other inputs embedded: "embeddings failed, recall falls back to keyword search" would be wrong.
+		expect(reported).toEqual([]);
 	});
 
 	it("fails the whole request without bisecting when the endpoint refuses a probe too", async () => {
@@ -187,6 +189,22 @@ describe("an input the provider refuses on its own (#21162)", () => {
 		db.run("UPDATE working_memory SET content = 'the chart image' WHERE id = 'img'");
 		await open();
 		expect(embedded()).toEqual([{ memory_id: "clean" }, { memory_id: "img" }]);
+	});
+
+	it("drops a refusal once its memory is superseded", async () => {
+		using server = screenedServer();
+		using db = screenedStore();
+		const open = async () => {
+			using memory = owned(new Mnemopi({ db, embeddings: options(server.url) }));
+			await memory.flushExtractions();
+		};
+		const refusals = () => db.query("SELECT memory_id FROM embedding_refusals").all();
+
+		await open();
+		expect(refusals()).toEqual([{ memory_id: "img" }]);
+		db.run("UPDATE working_memory SET superseded_by = 'clean' WHERE id = 'img'");
+		await open();
+		expect(refusals()).toEqual([]);
 	});
 
 	it("lets a model switch finish without the refused memory", async () => {
