@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the keyless Academic Papers search engine (`web/papers`), which searches OpenAlex, Semantic Scholar, Europe PMC and Crossref directly, without an API key. Select it like any other engine: in `modelRoles.web`, in `retry.fallbackChains.web`, or with `omp q --model web/papers`. It is not part of the default `web` chain. Results are merged into one entry per paper (matched by DOI, arXiv id, or title and year) and ranked by how many indexes found the paper. Each entry links the DOI or arXiv page and includes citation count, venue, open-access PDF and abstract. If an index fails or times out, the answer says so and the other indexes still return results. `papers.sources` (`PAPERS_SOURCES`) selects and orders the indexes; `papers.email` (`PAPERS_EMAIL`) identifies you to the indexes' polite pools
+
 ## [19.4.1] - 2026-12-01
 
 ### Added

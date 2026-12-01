@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the keyless `web/papers` search engine model for scholarly literature
+
 ## [19.4.1] - 2026-12-01
 
 ### Breaking Changes

@@ -74,3 +74,48 @@ export const cfgSearxngEngines = register({ id: "searxng.engines", type: "string
 export const cfgSearxngLanguage = register({ id: "searxng.language", type: "string", default: undefined });
 
 export const cfgSearxngSafesearch = register({ id: "searxng.safesearch", type: "number", default: undefined });
+
+// Academic papers (`web/papers`)
+export const cfgPapersSources = register({
+	id: "papers.sources",
+	type: "array",
+	default: ["openalex", "semantic", "europepmc", "crossref"] as string[],
+	env: {
+		name: "PAPERS_SOURCES",
+		parse: raw => {
+			const ids = raw
+				.split(",")
+				.map(id => id.trim().toLowerCase())
+				.filter(Boolean);
+			return ids.length > 0 ? ids : undefined;
+		},
+		fallback: true,
+	},
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "Paper Search Indexes",
+		description: "Scholarly indexes the papers search engine queries; order breaks ranking ties",
+		options: [
+			{ value: "openalex", label: "OpenAlex" },
+			{ value: "semantic", label: "Semantic Scholar" },
+			{ value: "europepmc", label: "Europe PMC" },
+			{ value: "crossref", label: "Crossref" },
+		],
+		ordered: true,
+	},
+});
+
+export const cfgPapersEmail = register({
+	id: "papers.email",
+	type: "string",
+	default: undefined,
+	env: { name: "PAPERS_EMAIL", fallback: "blank" },
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "Paper Search Contact Email",
+		description:
+			"Contact address sent to Crossref, OpenAlex and Europe PMC, which route identified callers to their polite pools",
+	},
+});

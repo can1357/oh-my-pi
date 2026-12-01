@@ -40,6 +40,7 @@ const PROVIDER_LOADERS: ProviderRegistry<SearchEngineId> = {
 	mojeek: () => import("./providers/mojeek").then(m => new m.MojeekProvider()),
 	public: () => import("./providers/public").then(m => new m.PublicWebProvider()),
 	hackernews: () => import("./providers/hackernews").then(m => new m.HackerNewsProvider()),
+	papers: () => import("./providers/papers").then(m => new m.PapersProvider()),
 };
 
 const GROUNDED_PROVIDER_LOADERS: ProviderRegistry<WebSearchGrounding> = {
