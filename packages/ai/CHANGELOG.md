@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Thinking blocks of streamed replies carry `duration`, how long the model spent on each (ms), so a saved reply keeps its thinking time
+
 ### Fixed
 
 - auth-gateway forwards structured `response_format` (`json_schema`/`json_object`) to Chat Completions upstreams and returns 400 for upstreams that cannot honor it, instead of silently returning free text ([#20815](https://github.com/can1357/oh-my-pi/issues/20815))
