@@ -121,6 +121,39 @@ describe("EventController message_start (optimistic submission on InteractiveMod
 	});
 });
 
+describe("EventController async-result delivery where the tray draws receipts", () => {
+	const delivery = (...jobs: { jobId: string; type: string }[]): CustomMessage<{ jobs: typeof jobs }> => ({
+		role: "custom",
+		customType: "async-result",
+		content: "done",
+		display: true,
+		details: { jobs },
+		timestamp: 7,
+	});
+
+	function setup() {
+		const ctx = createInteractiveModeContext();
+		vi.spyOn(ctx.shell, "native").mockImplementation(() => true);
+		ctx.drawsFleetReceipts = vi.fn(() => true);
+		return { ctx, controller: new EventController(ctx) };
+	}
+
+	it("draws a batch's other jobs, its task jobs having left their agents' receipts", async () => {
+		const { ctx, controller } = setup();
+		const bash = { jobId: "bg_2", type: "bash" };
+		await feed(controller, { type: "message_start", message: delivery({ jobId: "UxCharts", type: "task" }, bash) });
+		expect(ctx.addMessageToChat).toHaveBeenCalledTimes(1);
+		expect(ctx.addMessageToChat).toHaveBeenCalledWith(expect.objectContaining({ details: { jobs: [bash] } }));
+	});
+
+	it("draws nothing for a batch of task jobs alone", async () => {
+		const { ctx, controller } = setup();
+		await feed(controller, { type: "message_start", message: delivery({ jobId: "UxCharts", type: "task" }) });
+		expect(ctx.addMessageToChat).not.toHaveBeenCalled();
+		expect(ctx.showStatus).not.toHaveBeenCalled();
+	});
+});
+
 describe("EventController IRC expiry", () => {
 	const irc = (timestamp: number): CustomMessage<{ from: string; message: string }> => ({
 		role: "custom",

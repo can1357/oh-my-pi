@@ -22,7 +22,7 @@ import type { ObservableSession } from "../task/session-observer-registry";
 import { isTaskToolDetails, type TaskToolDetails } from "../task/task-details";
 import type { Addressee } from "../ui/composer/address";
 import { isActive, type TrayAgentItem, type TrayItem, trayDoingText } from "../ui/dock/tray";
-import { jobThreadButtons, receiptText } from "../ui/fleet/thread";
+import { jobThreadButtons, receiptLine, receiptText } from "../ui/fleet/thread";
 import {
 	type AgentThread,
 	FLEET_RECEIPT_MESSAGE_TYPE,
@@ -433,7 +433,7 @@ export class FleetThreads implements FleetView {
 			...(tally && (tally.added || tally.removed) ? { added: tally.added, removed: tally.removed } : {}),
 			...(job.endTime !== undefined ? { durationMs: Math.max(0, job.endTime - job.startTime) } : {}),
 			...(session?.progress?.cost ? { cost: session.progress.cost } : {}),
-			summary: summary.length > 240 ? `${summary.slice(0, 239)}…` : summary,
+			summary: receiptLine(summary),
 		};
 		// The next run's receipt counts its own edits.
 		if (tally) {

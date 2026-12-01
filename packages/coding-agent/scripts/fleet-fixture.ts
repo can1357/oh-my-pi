@@ -31,6 +31,7 @@ import { FleetReceipt, FleetSent } from "../src/ui/fleet/thread";
 import type { AgentThread, FleetView } from "../src/ui/fleet/types";
 import { sheetView } from "../src/ui/overlays/sheet";
 import { taskPresenter } from "../src/ui/tools/task";
+import { AsyncResult } from "../src/ui/transcript/messages/async-cards";
 import { toolNodeProps } from "../src/ui/transcript/tool-block";
 
 /** The scenario's clock: minute 0, and now (minute 12). */
@@ -637,6 +638,37 @@ async function main(): Promise<void> {
 							cost: 0.58,
 							summary: "Added Files & Editor settings page; 14/14 prefs tests pass.",
 						},
+					}),
+					// Two commands finishing together: one delivery, its receipts one list.
+					jsx(AsyncResult, {
+						message: {
+							customType: "async-result",
+							content: "",
+							details: {
+								jobs: [
+									{
+										jobId: "bg_2",
+										type: "bash",
+										status: "completed",
+										label: "cargo nextest run -p stencil-surface stylesheets_parse",
+										intent: "Does the stylesheet parse test pass with the new rules?",
+										durationMs: 2 * MIN + 55_000,
+									},
+									{
+										jobId: "bg_4",
+										type: "bash",
+										status: "failed",
+										label: "just check-windows",
+										intent: "Windows clippy",
+										exitCode: 101,
+										durationMs: 6 * MIN + 12_000,
+										meta: { artifactError: "write" },
+									},
+								],
+							},
+						},
+						expanded: false,
+						visible: true,
 					}),
 				]),
 			),
