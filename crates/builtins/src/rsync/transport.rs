@@ -1609,13 +1609,17 @@ mod tests {
 		fn a_child_forked_while_the_script_is_written_leaves_it_runnable() {
 			use crate::testprog::{LINGER, LINGERING, end_lingering};
 
-			/// Ends the lingering child however the test ends. The child holds
-			/// copies of the test binary's stdout and stderr and never exits on
-			/// its own, so a failed assertion that left it would keep whatever
-			/// reads the test's output waiting for an end.
+			/// Clears `LINGER` and ends the lingering child however the test
+			/// ends. The child holds copies of the test binary's stdout and
+			/// stderr and never exits on its own, so a failed assertion that
+			/// left it would keep whatever reads the test's output waiting for
+			/// an end. A panic inside the write would leave `LINGER` set on
+			/// this thread, and a later write there would fork a child that
+			/// nothing ends.
 			struct EndLingering;
 			impl Drop for EndLingering {
 				fn drop(&mut self) {
+					LINGER.set(false);
 					end_lingering();
 				}
 			}
