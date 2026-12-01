@@ -421,6 +421,12 @@ mod proc_snapshot {
 			self.stat.state
 		}
 
+		/// Whether this is an exited process its parent has not reaped yet, read
+		/// from the snapshot alone.
+		pub const fn is_zombie(&self) -> bool {
+			self.stat.state == 'Z'
+		}
+
 		pub const fn start_time(&self) -> u64 {
 			self.stat.start_time
 		}
@@ -1045,6 +1051,12 @@ mod proc_snapshot {
 				5 => 'Z',
 				_ => '?',
 			}
+		}
+
+		/// Whether this is an exited process its parent has not reaped yet
+		/// (`SZOMB`), read from the snapshot alone.
+		pub const fn is_zombie(&self) -> bool {
+			self.info.pbi_status == 5
 		}
 
 		pub const fn start_time(&self) -> u64 {
@@ -1924,6 +1936,12 @@ mod proc_snapshot {
 			} else {
 				'?'
 			}
+		}
+
+		/// Whether this is an exited process its parent has not reaped yet: never,
+		/// since the snapshot reports no such state.
+		pub const fn is_zombie(&self) -> bool {
+			false
 		}
 
 		pub fn start_time(&self) -> u64 {
