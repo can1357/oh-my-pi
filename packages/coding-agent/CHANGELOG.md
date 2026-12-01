@@ -70,6 +70,7 @@
 
 ### Fixed
 
+- Fixed explicit memory consolidation ignoring the configured LLM: sleep summaries now use the configured model and fall back to the deterministic summary when it fails; startup consolidation stays deterministic ([#21021](https://github.com/can1357/oh-my-pi/pull/21021) by [@aleister1102](https://github.com/aleister1102))
 - Session search and `/resume`: title matches rank above prompt-history matches, and large histories open and filter faster
 - Prompts sent through ACP/RPC/SDK while the agent is busy on its own now queue instead of failing with "Agent is already processing"
 - The first frame of a new launch shows your configured default model and thinking level again

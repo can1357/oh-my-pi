@@ -15,7 +15,8 @@ import {
 import { recall } from "@oh-my-pi/pi-mnemopi/core/beam/recall";
 import type { BeamMemoryState } from "@oh-my-pi/pi-mnemopi/core/beam/types";
 import { REGEX_EXTRACTION_MAX_INPUT_CHARS } from "@oh-my-pi/pi-mnemopi/core/entities";
-import { closeQuietly } from "@oh-my-pi/pi-mnemopi/db";
+import { Mnemopi } from "@oh-my-pi/pi-mnemopi/core/memory";
+import { closeQuietly, openDatabase } from "@oh-my-pi/pi-mnemopi/db";
 import { beamState } from "./helpers/Umnemopi1";
 
 function oldIso(hours = 20): string {
@@ -393,5 +394,290 @@ describe("beam consolidation free functions", () => {
 			.query("SELECT value FROM memoria_facts WHERE fact_type = 'version' ORDER BY id")
 			.all() as Array<{ value: string }>;
 		expect(rows.map(row => row.value)).toEqual(["1.3.2", "2.4", "v18.18.8", "3.1", "5.0"]);
+	});
+});
+
+describe("async LLM-backed sleep", () => {
+	it("uses the configured completion for episodic summaries", async () => {
+		const db = openDatabase(":memory:", { create: true, readwrite: true });
+		const memory = new Mnemopi({
+			db,
+			sessionId: "llm-sleep",
+			noEmbeddings: true,
+			llm: { complete: async () => "The user decided to keep the old server online." },
+		});
+		try {
+			const id = memory.remember("Keep the old server online until verification passes", {
+				source: "conversation",
+				extract: false,
+			});
+			db.run("UPDATE working_memory SET timestamp = ?, created_at = ? WHERE id = ?", [oldIso(), oldIso(), id]);
+			const result = await memory.sleepAsync(false);
+			expect(result.llm_used).toBe(1);
+			const row = db.query("SELECT content, metadata_json FROM episodic_memory LIMIT 1").get() as {
+				content: string;
+				metadata_json: string;
+			};
+			expect(row.content).toBe("The user decided to keep the old server online.");
+			expect(JSON.parse(row.metadata_json)).toMatchObject({ llm_used: true, method: "llm" });
+		} finally {
+			memory.close();
+			db.close();
+		}
+	});
+
+	it("falls back safely when the configured completion throws", async () => {
+		const db = openDatabase(":memory:", { create: true, readwrite: true });
+		const memory = new Mnemopi({
+			db,
+			sessionId: "llm-sleep-fallback",
+			noEmbeddings: true,
+			llm: {
+				complete: async () => {
+					throw new Error("provider unavailable");
+				},
+			},
+		});
+		try {
+			const id = memory.remember("Keep the old server online until verification passes", {
+				source: "conversation",
+				extract: false,
+			});
+			db.run("UPDATE working_memory SET timestamp = ?, created_at = ? WHERE id = ?", [oldIso(), oldIso(), id]);
+			const result = await memory.sleepAsync(false);
+			expect(result.llm_used).toBe(0);
+			expect(db.query("SELECT COUNT(*) AS count FROM episodic_memory").get()).toEqual({ count: 1 });
+		} finally {
+			memory.close();
+			db.close();
+		}
+	});
+
+	it("dry run does not call the configured completion or write rows", async () => {
+		const db = openDatabase(":memory:", { create: true, readwrite: true });
+		let calls = 0;
+		const memory = new Mnemopi({
+			db,
+			sessionId: "llm-sleep-dry-run",
+			noEmbeddings: true,
+			llm: {
+				complete: async () => {
+					calls++;
+					return "unused summary";
+				},
+			},
+		});
+		try {
+			const id = memory.remember("Keep the old server online until verification passes", {
+				source: "conversation",
+				extract: false,
+			});
+			db.run("UPDATE working_memory SET timestamp = ?, created_at = ? WHERE id = ?", [oldIso(), oldIso(), id]);
+			const result = await memory.sleepAsync(true);
+			expect(result.dry_run).toBe(true);
+			expect(calls).toBe(0);
+			expect(db.query("SELECT COUNT(*) AS count FROM episodic_memory").get()).toEqual({ count: 0 });
+			expect(db.query("SELECT consolidated_at FROM working_memory WHERE id = ?").get(id)).toEqual({
+				consolidated_at: null,
+			});
+		} finally {
+			memory.close();
+			db.close();
+		}
+	});
+
+	it("keeps rows unclaimed until their summary is produced", async () => {
+		const db = openDatabase(":memory:", { create: true, readwrite: true });
+		let claimedDuringSummary: unknown = "not called";
+		const memory = new Mnemopi({
+			db,
+			sessionId: "llm-sleep-claim-order",
+			noEmbeddings: true,
+			llm: {
+				complete: async () => {
+					claimedDuringSummary = db.query("SELECT consolidated_at FROM working_memory LIMIT 1").get() as {
+						consolidated_at: string | null;
+					};
+					return "The user decided to keep the old server online.";
+				},
+			},
+		});
+		try {
+			const id = memory.remember("Keep the old server online until verification passes", {
+				source: "conversation",
+				extract: false,
+			});
+			db.run("UPDATE working_memory SET timestamp = ?, created_at = ? WHERE id = ?", [oldIso(), oldIso(), id]);
+			const result = await memory.sleepAsync(false);
+			expect(claimedDuringSummary).toEqual({ consolidated_at: null });
+			expect(result.llm_used).toBe(1);
+			expect(db.query("SELECT consolidated_at FROM working_memory WHERE id = ?").get(id)).toEqual({
+				consolidated_at: expect.any(String),
+			});
+		} finally {
+			memory.close();
+			db.close();
+		}
+	});
+
+	it("writes one episode when two sleeps plan the same rows and finish together", async () => {
+		const db = openDatabase(":memory:", { create: true, readwrite: true });
+		const release = Promise.withResolvers<void>();
+		const memory = new Mnemopi({
+			db,
+			sessionId: "llm-sleep-race",
+			noEmbeddings: true,
+			llm: {
+				complete: async () => {
+					await release.promise;
+					return "The user decided to keep the old server online.";
+				},
+			},
+		});
+		try {
+			const id = memory.remember("Keep the old server online until verification passes", {
+				source: "conversation",
+				extract: false,
+			});
+			db.run("UPDATE working_memory SET timestamp = ?, created_at = ? WHERE id = ?", [oldIso(), oldIso(), id]);
+			const first = memory.sleepAsync(false);
+			const second = memory.sleepAsync(false);
+			release.resolve();
+			const results = await Promise.all([first, second]);
+			expect(results.map(result => result.status).sort()).toEqual(["consolidated", "no_op"]);
+			expect(db.query("SELECT COUNT(*) AS count FROM episodic_memory").get()).toEqual({ count: 1 });
+		} finally {
+			memory.close();
+			db.close();
+		}
+	});
+
+	it("leaves a row eligible when its content changes while the summary is pending", async () => {
+		const db = openDatabase(":memory:", { create: true, readwrite: true });
+		const holder = { id: "" };
+		const memory = new Mnemopi({
+			db,
+			sessionId: "llm-sleep-edit",
+			noEmbeddings: true,
+			llm: {
+				complete: async () => {
+					db.run("UPDATE working_memory SET content = ? WHERE id = ?", ["Edited while summarizing", holder.id]);
+					return "Summary of the old text.";
+				},
+			},
+		});
+		try {
+			holder.id = memory.remember("Keep the old server online until verification passes", {
+				source: "conversation",
+				extract: false,
+			});
+			db.run("UPDATE working_memory SET timestamp = ?, created_at = ? WHERE id = ?", [
+				oldIso(),
+				oldIso(),
+				holder.id,
+			]);
+			const result = await memory.sleepAsync(false);
+			expect(result.status).toBe("no_op");
+			expect(db.query("SELECT COUNT(*) AS count FROM episodic_memory").get()).toEqual({ count: 0 });
+			expect(db.query("SELECT consolidated_at FROM working_memory WHERE id = ?").get(holder.id)).toEqual({
+				consolidated_at: null,
+			});
+		} finally {
+			memory.close();
+			db.close();
+		}
+	});
+
+	it("reports mixed use when one source falls back to the deterministic summary", async () => {
+		const db = openDatabase(":memory:", { create: true, readwrite: true });
+		const memory = new Mnemopi({
+			db,
+			sessionId: "llm-sleep-mixed",
+			noEmbeddings: true,
+			llm: {
+				complete: async prompt => {
+					if (prompt.includes("Source: broken")) throw new Error("provider unavailable");
+					return "A model summary.";
+				},
+			},
+		});
+		try {
+			for (const source of ["working", "broken"]) {
+				const id = memory.remember(`Fact from ${source}`, { source, extract: false });
+				db.run("UPDATE working_memory SET timestamp = ?, created_at = ? WHERE id = ?", [oldIso(), oldIso(), id]);
+			}
+			const result = await memory.sleepAsync(false);
+			expect(result.summaries_created).toBe(2);
+			expect(result.llm_used).toBe(1);
+			expect(result.method).toBe("mixed");
+		} finally {
+			memory.close();
+			db.close();
+		}
+	});
+
+	it("reports model use across sessions when one session falls back", async () => {
+		const db = openDatabase(":memory:", { create: true, readwrite: true });
+		const memory = new Mnemopi({
+			db,
+			sessionId: "llm-sleep-all-mixed",
+			noEmbeddings: true,
+			llm: {
+				complete: async prompt => {
+					if (prompt.includes("Source: broken")) throw new Error("provider unavailable");
+					return "A model summary.";
+				},
+			},
+		});
+		try {
+			for (const source of ["working", "broken"]) {
+				const id = memory.remember(`Fact from ${source}`, { source, extract: false });
+				db.run("UPDATE working_memory SET session_id = ?, timestamp = ?, created_at = ? WHERE id = ?", [
+					`session-${source}`,
+					oldIso(),
+					oldIso(),
+					id,
+				]);
+			}
+			const result = await memory.sleepAllSessionsAsync(false);
+			expect(result.sessions_consolidated).toBe(2);
+			expect(result.llm_used).toBe(1);
+			expect(result.method).toBe("mixed");
+		} finally {
+			memory.close();
+			db.close();
+		}
+	});
+
+	it("skips rows with no id instead of writing an episode that never claims them", async () => {
+		const db = openDatabase(":memory:", { create: true, readwrite: true });
+		const memory = new Mnemopi({
+			db,
+			sessionId: "llm-sleep-null-id",
+			noEmbeddings: true,
+			llm: { complete: async () => "A model summary." },
+		});
+		try {
+			db.run(
+				`INSERT INTO working_memory (id, content, source, timestamp, session_id, importance, veracity, scope, created_at)
+				 VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				[
+					"Recovered row without an id",
+					"conversation",
+					oldIso(),
+					"llm-sleep-null-id",
+					0.7,
+					"unknown",
+					"session",
+					oldIso(),
+				],
+			);
+			await memory.sleepAsync(false);
+			await memory.sleepAsync(false);
+			expect(db.query("SELECT COUNT(*) AS count FROM episodic_memory").get()).toEqual({ count: 0 });
+		} finally {
+			memory.close();
+			db.close();
+		}
 	});
 });

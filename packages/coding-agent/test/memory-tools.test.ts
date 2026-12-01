@@ -686,7 +686,7 @@ describe("Mnemopi backend lifecycle", () => {
 		const entries = [userEntry("explicitly retained turn")];
 		const state = registerMnemopiState(makeMnemopiConfig({ autoRetain: false }), { entries: () => entries });
 		const retainMemory = state.getScopedRetainTarget().memory;
-		const sleepSpy = vi.spyOn(retainMemory, "sleepAllSessions");
+		const sleepSpy = vi.spyOn(retainMemory, "sleepAllSessionsAsync");
 
 		await mnemopiBackend.enqueue(tmp.path(), "/tmp", state.session);
 		expect(transcriptCount(retainMemory.beam.db)).toBe(1);
@@ -827,7 +827,7 @@ describe("Mnemopi backend lifecycle", () => {
 		const retainSpy = vi.spyOn(state, "forceRetainCurrentSession").mockResolvedValue();
 		const perBank = ownedBanks(state).map(memory => ({
 			flush: vi.spyOn(memory, "flushExtractions"),
-			sleep: vi.spyOn(memory, "sleep"),
+			sleep: vi.spyOn(memory, "sleepAsync"),
 			close: vi.spyOn(memory, "close"),
 		}));
 
@@ -920,7 +920,7 @@ describe("Mnemopi backend lifecycle", () => {
 		expect(child.aliasOf).toBe(parent);
 		const parentMemory = parent.getScopedRetainTarget().memory;
 		const flush = vi.spyOn(parentMemory, "flushExtractions");
-		const sleep = vi.spyOn(parentMemory, "sleepAllSessions");
+		const sleep = vi.spyOn(parentMemory, "sleepAllSessionsAsync");
 		const close = vi.spyOn(parentMemory, "close");
 		const parentRetain = vi.spyOn(parent, "forceRetainCurrentSession");
 		const childRetain = vi.spyOn(child, "forceRetainCurrentSession");
@@ -950,7 +950,7 @@ describe("Mnemopi backend lifecycle", () => {
 			vi.spyOn(state, "consolidate"),
 			...ownedBanks(state).flatMap(memory => [
 				vi.spyOn(memory, "flushExtractions"),
-				vi.spyOn(memory, "sleepAllSessions"),
+				vi.spyOn(memory, "sleepAllSessionsAsync"),
 			]),
 		];
 		const closes = ownedBanks(state).map(memory => vi.spyOn(memory, "close"));
