@@ -614,6 +614,8 @@ export interface ToolNodeProps {
 	readonly tools?: ToolView["tools"];
 	/** The model's intent line (the call's `i` arg): Tern shows it while running and as the head's tooltip. */
 	readonly intent?: string;
+	/** What a shell call did through its filesystem; absent when it touched nothing. */
+	readonly access?: TspToolProps["access"];
 	readonly term: ToolTerm;
 }
 
@@ -766,6 +768,7 @@ export function toolNodeProps(input: ToolNodeInput): ToolNodeProps {
 		hidden: input.hidden || presentation === "hidden" ? true : undefined,
 		tools: view?.tools,
 		intent: callIntent(input.args),
+		access: view?.access,
 		term: {
 			args: input.args,
 			...view?.term,
@@ -901,6 +904,7 @@ export function ToolBlock(props: { readonly call: ToolCall }): JSXNode {
 			hidden={prop("hidden")}
 			tools={prop("tools")}
 			intent={prop("intent")}
+			access={prop("access")}
 			term={prop("term")}
 			reveal={() => {
 				const reveal = call.thread()?.reveal ?? 0;

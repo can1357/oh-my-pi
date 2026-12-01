@@ -1128,6 +1128,12 @@ export interface TspToolProps {
 	note?: TspText;
 	/** The model's intent line (`i` arg): shown in the working row while running, as the head's tooltip after. */
 	intent?: string;
+	/**
+	 * The most consequential work a shell call did through its filesystem: `read` (read files or listed
+	 * directories), `write` (created, changed or removed entries), `execute` (ran a program outside the
+	 * shell). Absent when it touched nothing, or when the run was not observed (a PTY or service command).
+	 */
+	access?: "read" | "write" | "execute";
 	/** `card`: one frame. `inline`: no ring, a head line plus a disclosed body. */
 	frame?: "card" | "inline";
 	collapsible?: boolean;

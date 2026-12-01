@@ -26,7 +26,7 @@ use tokio_util::sync::CancellationToken;
 #[cfg(unix)]
 use crate::file::POLL_SLICE;
 use crate::{
-	changes::{ChangeGuard, ChangeSink, Changes},
+	changes::{ChangeGuard, ChangeSink, Changes, FileAccess},
 	dir::{EntryBinding, ReadDir},
 	error::{
 		already_exists, invalid_argument, no_provider, not_a_directory, not_permitted,
@@ -151,6 +151,28 @@ fn temp_dir_options(options: &TempOptions) -> DirOptions {
 /// never reach.
 fn host_mask(scope: &Scope) -> Option<u32> {
 	scope.creation_mask.filter(|_| cfg!(unix))
+}
+
+/// What opening a file with `options` does to it.
+const fn open_access(options: &OpenOptions) -> FileAccess {
+	if options.is_writable()
+		|| options.is_create()
+		|| options.is_create_new()
+		|| options.is_truncate()
+	{
+		FileAccess::Write
+	} else {
+		FileAccess::Read
+	}
+}
+
+/// Tells `scope`'s sink of `access` to `path` where `route` reaches a file
+/// system (a host path or a provider's); a descriptor overlay is the
+/// caller's own stream, not a file it touched.
+fn note_routed(scope: &Scope, route: &Route<'_>, access: FileAccess, path: &Path) {
+	if !matches!(route, Route::Mounted(_)) {
+		scope.changes.accessed(access, Some(path));
+	}
 }
 
 /// Opens a host path under the facade's creation mask: a file the open
@@ -845,6 +867,14 @@ impl Fs {
 			.flatten()
 	}
 
+	/// Declares `access` the caller makes without this facade (a host fast
+	/// path reading files itself, a program launch: `path` `None`), so the
+	/// installed [`ChangeSink`] hears of it as of one made through it
+	/// ([`ChangeSink::accessed`]). Nothing without a sink.
+	pub fn note_access(&self, access: FileAccess, path: Option<&Path>) {
+		self.scope.changes.accessed(access, path);
+	}
+
 	/// The same filesystem without cancellation, for deleting the caller's
 	/// own temporary artifacts in `Drop`/error paths after a cancelled run.
 	/// Providers may substitute a cleanup view ([`FileSystem::for_cleanup`]).
@@ -947,7 +977,9 @@ impl Fs {
 		options: &OpenOptions,
 	) -> io::Result<File> {
 		let path = path.as_ref();
-		match self.route(path)? {
+		let route = self.route(path)?;
+		note_routed(&self.scope, &route, open_access(options), path);
+		match route {
 			Route::Native => native_open_scoped_async(&self.scope, path, options).await,
 			Route::Provider(provider) => Ok(self
 				.guard(provider.open(path, options))
@@ -1010,7 +1042,9 @@ impl Fs {
 
 	pub async fn read(&self, path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
 		let path = path.as_ref();
-		match self.route(path)? {
+		let route = self.route(path)?;
+		note_routed(&self.scope, &route, FileAccess::Read, path);
+		match route {
 			Route::Native => native_read_async(&self.scope, path).await,
 			Route::Provider(provider) => self.guard(provider.read(path)).await,
 			Route::Mounted(file) => {
@@ -1029,7 +1063,9 @@ impl Fs {
 	/// Replaces the contents of `path`, creating it if needed.
 	pub async fn write(&self, path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> io::Result<()> {
 		let (path, contents) = (path.as_ref(), contents.as_ref());
-		match self.route(path)? {
+		let route = self.route(path)?;
+		note_routed(&self.scope, &route, FileAccess::Write, path);
+		match route {
 			Route::Native => {
 				self.scope.changes.touch(path);
 				std::fs::write(path, contents)
@@ -1072,7 +1108,9 @@ impl Fs {
 
 	pub async fn read_dir(&self, path: impl AsRef<Path>) -> io::Result<ReadDir> {
 		let path = path.as_ref();
-		match self.route(path)? {
+		let route = self.route(path)?;
+		note_routed(&self.scope, &route, FileAccess::Read, path);
+		match route {
 			Route::Native => native::read_dir(path),
 			Route::Provider(provider) => {
 				let read_dir = self.guard(provider.read_dir(path)).await?;
@@ -1146,7 +1184,9 @@ impl Fs {
 	) -> io::Result<()> {
 		let path = path.as_ref();
 		let (mode, recursive) = (options.get_mode(), options.is_recursive());
-		match self.route(path)? {
+		let route = self.route(path)?;
+		note_routed(&self.scope, &route, FileAccess::Write, path);
+		match route {
 			Route::Native => native_create_dir(&self.scope, path, mode, recursive),
 			Route::Provider(provider) if recursive => {
 				self.guard(provider.create_dir_all(path, mode)).await
@@ -1158,7 +1198,9 @@ impl Fs {
 
 	pub async fn remove_file(&self, path: impl AsRef<Path>) -> io::Result<()> {
 		let path = path.as_ref();
-		match self.route(path)? {
+		let route = self.route(path)?;
+		note_routed(&self.scope, &route, FileAccess::Write, path);
+		match route {
 			Route::Native => {
 				self.scope.changes.touch(path);
 				std::fs::remove_file(path)
@@ -1170,7 +1212,9 @@ impl Fs {
 
 	pub async fn remove_dir(&self, path: impl AsRef<Path>) -> io::Result<()> {
 		let path = path.as_ref();
-		match self.route(path)? {
+		let route = self.route(path)?;
+		note_routed(&self.scope, &route, FileAccess::Write, path);
+		match route {
 			Route::Native => std::fs::remove_dir(path),
 			Route::Provider(provider) => self.guard(provider.remove_dir(path)).await,
 			Route::Mounted(_) => Err(not_permitted()),
@@ -1179,7 +1223,9 @@ impl Fs {
 
 	pub async fn remove_dir_all(&self, path: impl AsRef<Path>) -> io::Result<()> {
 		let path = path.as_ref();
-		match self.route(path)? {
+		let route = self.route(path)?;
+		note_routed(&self.scope, &route, FileAccess::Write, path);
+		match route {
 			Route::Native => {
 				self.scope.changes.touch(path);
 				std::fs::remove_dir_all(path)
@@ -1193,6 +1239,7 @@ impl Fs {
 	/// `EXDEV` and nothing is copied.
 	pub async fn rename(&self, from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
 		let (from, to) = (from.as_ref(), to.as_ref());
+		self.scope.changes.accessed(FileAccess::Write, Some(to));
 		match self.route_pair(from, to)? {
 			PairRoute::Native => {
 				self.scope.changes.touch(from);
@@ -1206,6 +1253,8 @@ impl Fs {
 	/// Copies contents and permission bits; returns the byte count.
 	pub async fn copy(&self, from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<u64> {
 		let (from, to) = (from.as_ref(), to.as_ref());
+		self.scope.changes.accessed(FileAccess::Read, Some(from));
+		self.scope.changes.accessed(FileAccess::Write, Some(to));
 		match (self.route(from)?, self.route(to)?) {
 			(Route::Native, Route::Native) => {
 				self.scope.changes.touch(to);
@@ -1239,6 +1288,7 @@ impl Fs {
 		link: impl AsRef<Path>,
 	) -> io::Result<()> {
 		let (original, link) = (original.as_ref(), link.as_ref());
+		self.scope.changes.accessed(FileAccess::Write, Some(link));
 		match self.route_pair(original, link)? {
 			PairRoute::Native => {
 				self.scope.changes.touch(link);
@@ -1261,7 +1311,9 @@ impl Fs {
 		kind: SymlinkKind,
 	) -> io::Result<()> {
 		let (target, link) = (target.as_ref(), link.as_ref());
-		match self.route(link)? {
+		let route = self.route(link)?;
+		note_routed(&self.scope, &route, FileAccess::Write, link);
+		match route {
 			Route::Native => native::symlink(target, link, kind),
 			Route::Provider(provider) => self.guard(provider.symlink(target, link, kind)).await,
 			Route::Mounted(_) => Err(already_exists()),
@@ -1275,7 +1327,9 @@ impl Fs {
 		permissions: Permissions,
 	) -> io::Result<()> {
 		let path = path.as_ref();
-		match self.route(path)? {
+		let route = self.route(path)?;
+		note_routed(&self.scope, &route, FileAccess::Write, path);
+		match route {
 			Route::Native => native::set_permissions(path, permissions),
 			Route::Provider(provider) => {
 				self
@@ -1297,7 +1351,9 @@ impl Fs {
 	) -> io::Result<()> {
 		let path = path.as_ref();
 		let (accessed, modified) = (accessed.into(), modified.into());
-		match self.route(path)? {
+		let route = self.route(path)?;
+		note_routed(&self.scope, &route, FileAccess::Write, path);
+		match route {
 			Route::Native => native::set_times(path, accessed, modified, follow),
 			Route::Provider(provider) => {
 				self
@@ -1316,7 +1372,9 @@ impl Fs {
 		follow: bool,
 	) -> io::Result<()> {
 		let path = path.as_ref();
-		match self.route(path)? {
+		let route = self.route(path)?;
+		note_routed(&self.scope, &route, FileAccess::Write, path);
+		match route {
 			Route::Native => native::chown(path, uid, gid, follow),
 			Route::Provider(provider) => self.guard(provider.chown(path, uid, gid, follow)).await,
 			Route::Mounted(_) => Err(not_permitted()),
@@ -1471,7 +1529,9 @@ impl Fs {
 		follow: bool,
 	) -> io::Result<()> {
 		let (path, name) = (path.as_ref(), name.as_ref());
-		match self.route(path)? {
+		let route = self.route(path)?;
+		note_routed(&self.scope, &route, FileAccess::Write, path);
+		match route {
 			Route::Native => native::set_xattr(path, name, value, follow),
 			Route::Provider(provider) => {
 				self
@@ -1489,7 +1549,9 @@ impl Fs {
 		follow: bool,
 	) -> io::Result<()> {
 		let (path, name) = (path.as_ref(), name.as_ref());
-		match self.route(path)? {
+		let route = self.route(path)?;
+		note_routed(&self.scope, &route, FileAccess::Write, path);
+		match route {
 			Route::Native => native::remove_xattr(path, name, follow),
 			Route::Provider(provider) => self.guard(provider.remove_xattr(path, name, follow)).await,
 			Route::Mounted(_) => Err(not_permitted()),
@@ -1509,7 +1571,9 @@ impl Fs {
 		mode: u32,
 	) -> io::Result<()> {
 		let path = path.as_ref();
-		match self.route(path)? {
+		let route = self.route(path)?;
+		note_routed(&self.scope, &route, FileAccess::Write, path);
+		match route {
 			Route::Native => native_make_node(&self.scope, path, kind, mode),
 			Route::Provider(provider) => self.guard(provider.make_node(path, kind, mode)).await,
 			Route::Mounted(_) => Err(already_exists()),
@@ -1569,6 +1633,11 @@ impl BlockingFs {
 		self.fs.note_change(path);
 	}
 
+	/// See [`Fs::note_access`].
+	pub fn note_access(&self, access: FileAccess, path: Option<&Path>) {
+		self.fs.note_access(access, path);
+	}
+
 	/// See [`Fs::mount_file`].
 	pub fn mount_file(&self, path: impl Into<PathBuf>, file: File) -> Self {
 		Self { fs: self.fs.mount_file(path, file), runtime: self.runtime.clone() }
@@ -1602,7 +1671,9 @@ impl BlockingFs {
 
 	pub fn open_with(&self, path: impl AsRef<Path>, options: &OpenOptions) -> io::Result<File> {
 		let path = path.as_ref();
-		match self.fs.route(path)? {
+		let route = self.fs.route(path)?;
+		note_routed(&self.fs.scope, &route, open_access(options), path);
+		match route {
 			Route::Native => native_open_scoped(&self.fs.scope, path, options),
 			Route::Provider(provider) => {
 				Ok(self.run(provider.open(path, options))?.bind(&self.fs.scope))
@@ -1663,7 +1734,9 @@ impl BlockingFs {
 
 	pub fn read(&self, path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
 		let path = path.as_ref();
-		match self.fs.route(path)? {
+		let route = self.fs.route(path)?;
+		note_routed(&self.fs.scope, &route, FileAccess::Read, path);
+		match route {
 			Route::Native => native_read(&self.fs.scope, path),
 			Route::Provider(provider) => self.run(provider.read(path)),
 			Route::Mounted(file) => {
@@ -1681,7 +1754,9 @@ impl BlockingFs {
 	/// Replaces the contents of `path`, creating it if needed.
 	pub fn write(&self, path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> io::Result<()> {
 		let (path, contents) = (path.as_ref(), contents.as_ref());
-		match self.fs.route(path)? {
+		let route = self.fs.route(path)?;
+		note_routed(&self.fs.scope, &route, FileAccess::Write, path);
+		match route {
 			Route::Native => {
 				self.fs.scope.changes.touch(path);
 				std::fs::write(path, contents)
@@ -1721,7 +1796,9 @@ impl BlockingFs {
 
 	pub fn read_dir(&self, path: impl AsRef<Path>) -> io::Result<ReadDir> {
 		let path = path.as_ref();
-		match self.fs.route(path)? {
+		let route = self.fs.route(path)?;
+		note_routed(&self.fs.scope, &route, FileAccess::Read, path);
+		match route {
 			Route::Native => native::read_dir(path),
 			Route::Provider(provider) => {
 				let read_dir = self.run(provider.read_dir(path))?;
@@ -1787,7 +1864,9 @@ impl BlockingFs {
 	pub fn create_dir_with(&self, path: impl AsRef<Path>, options: &DirOptions) -> io::Result<()> {
 		let path = path.as_ref();
 		let (mode, recursive) = (options.get_mode(), options.is_recursive());
-		match self.fs.route(path)? {
+		let route = self.fs.route(path)?;
+		note_routed(&self.fs.scope, &route, FileAccess::Write, path);
+		match route {
 			Route::Native => native_create_dir(&self.fs.scope, path, mode, recursive),
 			Route::Provider(provider) if recursive => self.run(provider.create_dir_all(path, mode)),
 			Route::Provider(provider) => self.run(provider.create_dir(path, mode)),
@@ -1797,7 +1876,9 @@ impl BlockingFs {
 
 	pub fn remove_file(&self, path: impl AsRef<Path>) -> io::Result<()> {
 		let path = path.as_ref();
-		match self.fs.route(path)? {
+		let route = self.fs.route(path)?;
+		note_routed(&self.fs.scope, &route, FileAccess::Write, path);
+		match route {
 			Route::Native => {
 				self.fs.scope.changes.touch(path);
 				std::fs::remove_file(path)
@@ -1809,7 +1890,9 @@ impl BlockingFs {
 
 	pub fn remove_dir(&self, path: impl AsRef<Path>) -> io::Result<()> {
 		let path = path.as_ref();
-		match self.fs.route(path)? {
+		let route = self.fs.route(path)?;
+		note_routed(&self.fs.scope, &route, FileAccess::Write, path);
+		match route {
 			Route::Native => std::fs::remove_dir(path),
 			Route::Provider(provider) => self.run(provider.remove_dir(path)),
 			Route::Mounted(_) => Err(not_permitted()),
@@ -1818,7 +1901,9 @@ impl BlockingFs {
 
 	pub fn remove_dir_all(&self, path: impl AsRef<Path>) -> io::Result<()> {
 		let path = path.as_ref();
-		match self.fs.route(path)? {
+		let route = self.fs.route(path)?;
+		note_routed(&self.fs.scope, &route, FileAccess::Write, path);
+		match route {
 			Route::Native => {
 				self.fs.scope.changes.touch(path);
 				std::fs::remove_dir_all(path)
@@ -1831,6 +1916,7 @@ impl BlockingFs {
 	/// See [`Fs::rename`].
 	pub fn rename(&self, from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
 		let (from, to) = (from.as_ref(), to.as_ref());
+		self.fs.scope.changes.accessed(FileAccess::Write, Some(to));
 		match self.fs.route_pair(from, to)? {
 			PairRoute::Native => {
 				self.fs.scope.changes.touch(from);
@@ -1844,6 +1930,8 @@ impl BlockingFs {
 	/// See [`Fs::copy`].
 	pub fn copy(&self, from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<u64> {
 		let (from, to) = (from.as_ref(), to.as_ref());
+		self.fs.scope.changes.accessed(FileAccess::Read, Some(from));
+		self.fs.scope.changes.accessed(FileAccess::Write, Some(to));
 		match (self.fs.route(from)?, self.fs.route(to)?) {
 			(Route::Native, Route::Native) => {
 				self.fs.scope.changes.touch(to);
@@ -1864,6 +1952,11 @@ impl BlockingFs {
 
 	pub fn hard_link(&self, original: impl AsRef<Path>, link: impl AsRef<Path>) -> io::Result<()> {
 		let (original, link) = (original.as_ref(), link.as_ref());
+		self
+			.fs
+			.scope
+			.changes
+			.accessed(FileAccess::Write, Some(link));
 		match self.fs.route_pair(original, link)? {
 			PairRoute::Native => {
 				self.fs.scope.changes.touch(link);
@@ -1885,7 +1978,9 @@ impl BlockingFs {
 		kind: SymlinkKind,
 	) -> io::Result<()> {
 		let (target, link) = (target.as_ref(), link.as_ref());
-		match self.fs.route(link)? {
+		let route = self.fs.route(link)?;
+		note_routed(&self.fs.scope, &route, FileAccess::Write, link);
+		match route {
 			Route::Native => native::symlink(target, link, kind),
 			Route::Provider(provider) => self.run(provider.symlink(target, link, kind)),
 			Route::Mounted(_) => Err(already_exists()),
@@ -1899,7 +1994,9 @@ impl BlockingFs {
 		permissions: Permissions,
 	) -> io::Result<()> {
 		let path = path.as_ref();
-		match self.fs.route(path)? {
+		let route = self.fs.route(path)?;
+		note_routed(&self.fs.scope, &route, FileAccess::Write, path);
+		match route {
 			Route::Native => native::set_permissions(path, permissions),
 			Route::Provider(provider) => self.run(provider.set_permissions(path, permissions)),
 			Route::Mounted(file) => file.set_permissions(permissions),
@@ -1916,7 +2013,9 @@ impl BlockingFs {
 	) -> io::Result<()> {
 		let path = path.as_ref();
 		let (accessed, modified) = (accessed.into(), modified.into());
-		match self.fs.route(path)? {
+		let route = self.fs.route(path)?;
+		note_routed(&self.fs.scope, &route, FileAccess::Write, path);
+		match route {
 			Route::Native => native::set_times(path, accessed, modified, follow),
 			Route::Provider(provider) => {
 				self.run(provider.set_times(path, accessed, modified, follow))
@@ -1933,7 +2032,9 @@ impl BlockingFs {
 		follow: bool,
 	) -> io::Result<()> {
 		let path = path.as_ref();
-		match self.fs.route(path)? {
+		let route = self.fs.route(path)?;
+		note_routed(&self.fs.scope, &route, FileAccess::Write, path);
+		match route {
 			Route::Native => native::chown(path, uid, gid, follow),
 			Route::Provider(provider) => self.run(provider.chown(path, uid, gid, follow)),
 			Route::Mounted(_) => Err(not_permitted()),
@@ -2067,7 +2168,9 @@ impl BlockingFs {
 		follow: bool,
 	) -> io::Result<()> {
 		let (path, name) = (path.as_ref(), name.as_ref());
-		match self.fs.route(path)? {
+		let route = self.fs.route(path)?;
+		note_routed(&self.fs.scope, &route, FileAccess::Write, path);
+		match route {
 			Route::Native => native::set_xattr(path, name, value, follow),
 			Route::Provider(provider) => self.run(provider.set_xattr(path, name, value, follow)),
 			Route::Mounted(_) => Err(not_permitted()),
@@ -2081,7 +2184,9 @@ impl BlockingFs {
 		follow: bool,
 	) -> io::Result<()> {
 		let (path, name) = (path.as_ref(), name.as_ref());
-		match self.fs.route(path)? {
+		let route = self.fs.route(path)?;
+		note_routed(&self.fs.scope, &route, FileAccess::Write, path);
+		match route {
 			Route::Native => native::remove_xattr(path, name, follow),
 			Route::Provider(provider) => self.run(provider.remove_xattr(path, name, follow)),
 			Route::Mounted(_) => Err(not_permitted()),
@@ -2096,7 +2201,9 @@ impl BlockingFs {
 	/// See [`Fs::make_node`].
 	pub fn make_node(&self, path: impl AsRef<Path>, kind: NodeKind, mode: u32) -> io::Result<()> {
 		let path = path.as_ref();
-		match self.fs.route(path)? {
+		let route = self.fs.route(path)?;
+		note_routed(&self.fs.scope, &route, FileAccess::Write, path);
+		match route {
 			Route::Native => native_make_node(&self.fs.scope, path, kind, mode),
 			Route::Provider(provider) => self.run(provider.make_node(path, kind, mode)),
 			Route::Mounted(_) => Err(already_exists()),
