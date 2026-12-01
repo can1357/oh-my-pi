@@ -11,7 +11,15 @@ import type { ToolSession } from "../../src/tools";
  * creating a junk `local:` directory under the cwd instead of landing where `read local://x.md` resolves.
  */
 function helpersIn(cwd: string, roots: Record<string, string>) {
-	return createHelpers({ cwd: () => cwd, env: new Map(), localRoots: () => roots, emitStatus: () => {} });
+	return createHelpers({
+		cwd: () => cwd,
+		env: new Map(),
+		localRoots: () => roots,
+		writeText: async (file, text) => {
+			await Bun.write(file, text);
+		},
+		emitStatus: () => {},
+	});
 }
 
 describe("eval js helpers internal-url resolution", () => {
