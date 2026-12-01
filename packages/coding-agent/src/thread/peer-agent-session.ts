@@ -107,6 +107,7 @@ export class PeerAgentSession implements AgentSessionHandle {
 			getSessionFile: () => this.#field("sessionFile"),
 			getArtifactsDir: () => this.#field("artifactsDir"),
 			getUsageStatistics: () => this.#field("usageStatistics"),
+			getForkBaseline: () => this.#field("forkBaseline"),
 		};
 	}
 

@@ -28,6 +28,7 @@ import {
 	formatPersistenceDurabilityFailure,
 	formatPersistenceFailure,
 	formatPersistenceNotice,
+	writeStderrLineFlushed,
 } from "./persistence-failure";
 import { initializeExtensions } from "./runtime-init";
 import { submitCliPrompt } from "./skill-command";
@@ -253,22 +254,7 @@ async function runPrintModeCore(
 	let stderrTail: Promise<void> = Promise.resolve();
 	const writeStderrLine = (line: string): void => {
 		stderrTail = stderrTail
-			.then(async () => {
-				if (process.stderr.write(`${line}\n`)) return;
-				const { promise, resolve } = Promise.withResolvers<void>();
-				// A closed stream never emits `drain`; resolve on error/close too so
-				// an undeliverable diagnostic cannot strand the tail.
-				const settle = (): void => {
-					process.stderr.off("drain", settle);
-					process.stderr.off("error", settle);
-					process.stderr.off("close", settle);
-					resolve();
-				};
-				process.stderr.on("drain", settle);
-				process.stderr.on("error", settle);
-				process.stderr.on("close", settle);
-				await promise;
-			})
+			.then(() => writeStderrLineFlushed(line))
 			// A stderr that throws (EPIPE) must not poison the tail: it would skip
 			// every later diagnostic and reject the awaited tail below.
 			.catch(() => {});

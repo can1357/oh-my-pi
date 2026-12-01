@@ -34,6 +34,7 @@ import type {
 } from "../driver/contract";
 import { dropCutImages, holdsImage } from "../driver/images/anchor";
 import { DEFAULT_CELL } from "../driver/images/fit";
+import type { TerminalImages } from "../driver/images/store";
 import { KITTY_PLACEHOLDER } from "../driver/images/kitty";
 import { clipViewportImages, maskOverlayImages } from "../driver/images/viewport";
 import { bubbleEvent, bubbleKey, bubblePaste, keypathOf, pathTo } from "../dispatch";
@@ -260,12 +261,17 @@ interface Placed {
 
 /**
  * The paint seam over a driver's image store: its rows, measured in the
- * terminal's reported cell size (a default until the terminal reports one).
+ * terminal's reported cell size (a default until the terminal reports one),
+ * and whether an image is still being prepared.
  */
-export function driverImages(images: Pick<PaintImages, "rows">, capabilities: () => TerminalCapabilities): PaintImages {
+export function driverImages(
+	images: Pick<TerminalImages, "rows" | "pending">,
+	capabilities: () => TerminalCapabilities,
+): PaintImages {
 	return {
 		rows: (source, request) => images.rows(source, request),
 		cell: () => capabilities().cell ?? DEFAULT_CELL,
+		pending: () => images.pending(),
 	};
 }
 
@@ -464,7 +470,7 @@ function lowerBound(values: readonly number[], value: number): number {
 	return lo;
 }
 
-/** Drop a covering block's caches together with the child blocks it composes. */
+/** Drop a fitted dock block's caches together with the child blocks it composes. */
 function releasePaintTree(node: UiNode): void {
 	releasePaintCache(node);
 	for (const child of node.children()) releasePaintTree(child);
@@ -502,7 +508,7 @@ export class TermBackend {
 	readonly #emitted = new Map<UiNode, Emitted>();
 	/** Main nodes with rows of their own in terminal history: a separator alone does not count. */
 	readonly #withContent = new Set<UiNode>();
-	/** Covering dock nodes composed at a fixed height while the dock overflowed, with the block composed (absent: natural). */
+	/** Covering or `fittable` dock nodes composed at a fixed height while the dock overflowed, with the block composed (absent: natural). */
 	readonly #dockFit = new WeakMap<UiNode, { readonly height: number; readonly block: Block }>();
 	/** The next frame is the shutdown flush (see {@link flush}). */
 	#flushing = false;
@@ -889,22 +895,25 @@ export class TermBackend {
 	}
 
 	/**
-	 * The dock's blocks at `width`, first painted at their remembered heights. A covering block keeps
-	 * its natural height while the dock fits; when it would not, the block gets the rows every other
-	 * block actually takes (a fixed `cx.height`), so earlier covers shrink first. A fitted block whose
-	 * room or contents changed is measured at its natural height again. Every height change repaints
-	 * the subtree, so the painter's last run is the block composed on screen.
+	 * The dock's blocks at `width`, first painted at their remembered heights. A covering or
+	 * `fittable` block keeps its natural height while the dock fits; when it would not, the block
+	 * gets the rows every other block actually takes (a fixed `cx.height`), so earlier ones shrink
+	 * first. A fitted block whose room or contents changed is measured at its natural height again.
+	 * Every height change repaints the subtree, so the painter's last run is the block composed on
+	 * screen.
 	 */
 	#paintDock(width: number, height: number): Block[] {
 		const nodes = this.#surface.dock();
 		const blocks = nodes.map(node => this.#paint(node, width, this.#dockFit.get(node)?.height));
 		let total = blocks.reduce((sum, block) => sum + block.rows.length, 0);
+		const fittable = (candidate: Block) => Boolean(candidate.covering || candidate.fittable);
 		for (let i = 0; i < blocks.length; i++) {
 			const node = nodes[i]!;
 			const block = blocks[i]!;
-			if (!block.covering) continue;
-			const room = Math.max(1, height - (total - block.rows.length));
 			const fit = this.#dockFit.get(node);
+			// A block that is no longer fittable still drops a height remembered from when it was.
+			if (!fittable(block) && fit === undefined) continue;
+			const room = Math.max(1, height - (total - block.rows.length));
 			if (fit === undefined ? block.rows.length <= room : room === fit.height && block === fit.block) continue;
 			let next = block;
 			if (fit !== undefined) {
@@ -912,7 +921,7 @@ export class TermBackend {
 				next = this.#paint(node, width);
 				this.#dockFit.delete(node);
 			}
-			if (next.rows.length > room) {
+			if (fittable(next) && next.rows.length > room) {
 				releasePaintTree(node);
 				next = this.#paint(node, width, room);
 				this.#dockFit.set(node, { height: room, block: next });
@@ -1255,6 +1264,13 @@ export class TermBackend {
 		// Retire the settled prefix only while the live tail does not fit.
 		let live = 0;
 		let history: FramePlan["history"];
+		// A settled block is final once painted with no image still being prepared: rows of a pending
+		// image written to history now would stay blank, for history is never painted again.
+		const final = (i: number): boolean => {
+			if (!isSettled(main[first + i]!)) return false;
+			blockAt(i);
+			return !this.#options.images?.pending?.();
+		};
 		if (pending) {
 			history = pending.history;
 		} else if (boundary >= 0 || ledger) {
@@ -1298,7 +1314,7 @@ export class TermBackend {
 				live++;
 			};
 			// Settled blocks whose every row must leave retire whole; the shutdown flush retires everything.
-			while (live < count && (flush || (live < boundary && isSettled(main[first + live]!)))) retireWhole();
+			while (live < count && (flush || (live < boundary && final(live)))) retireWhole();
 			leads[live] = undefined;
 			// The block the room ends in gives up only the rows that would scroll away: all of a settled
 			// block's rows are final, a streaming one offers its stable head. The rest stays live (a
@@ -1310,7 +1326,7 @@ export class TermBackend {
 				const node = main[first + live]!;
 				const block = blockAt(live);
 				const skip = skipAt(live);
-				const settled = isSettled(node);
+				const settled = final(live);
 				const stable = settled ? block.rows.length : block.stable;
 				if (stable !== undefined && stable > skip) {
 					let liveRows = 0;

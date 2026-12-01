@@ -22,7 +22,7 @@ declare module "@oh-my-pi/pi-agent-core" {
 		rawImages?: boolean;
 		/** Eval's tool bridge: a program consumes the result, so no artifact spill or display notices; `:raw` reads whole. */
 		programmatic?: boolean;
-		/** Enclosing eval invocation for a host-dispatched session tool. */
+		/** Enclosing eval or `bash` invocation for a host-dispatched session tool. */
 		parentToolCallId?: string;
 		/** Spotlight experiment: shapes the final result of each of the agent's own calls. */
 		spotlightShape?: CalledToolShaper;

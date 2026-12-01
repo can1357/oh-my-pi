@@ -536,7 +536,8 @@ fn inspect_exposes_matcher_paths_and_entries() {
 	let inspection = engine.inspect(&args);
 	assert_eq!(inspection.paths, ["a.ts", "b.ts"]);
 	assert_eq!(inspection.entries.len(), 2);
-	assert!(inspection.entries[0].1.contains('b'));
+	// Matchers see the edit itself, never the parser's internal markers.
+	assert_eq!(inspection.entries[0].1, "«\na\n»\nb");
 }
 
 #[tokio::test]
