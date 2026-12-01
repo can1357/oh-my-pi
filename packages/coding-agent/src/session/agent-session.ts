@@ -2252,6 +2252,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let turnError: unknown;
 		let delivery: IdleDelivery | undefined;
 		let prepared = false;
+		let cededToSubmission = false;
 		// A pooled-turn yield transition (item-set mutation + prompt rebuild) may be
 		// in flight when the wake lands. Starting the turn on the stale prompt would
 		// advertise one yield schema while the runtime enforces the other, so join
@@ -2306,6 +2307,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					logger.debug("IRC wake turn deferred behind the running turn");
 					return;
 				}
+				// An admitted prompt takes these wakes and the queued background deliveries. Release the bracket
+				// without waiting for that prompt: it may be waiting for the bracket to drain.
+				if (this.hasAdmittedSubmission) {
+					this.#irc.queueIdleWake(records);
+					cededToSubmission = true;
+					return;
+				}
 				// An abort during the preparation superseded it without cancelling the wake: as after an abort during a
 				// compaction wait, the records take the stranded-aside path.
 				if (preparation.commit() === undefined) {
@@ -2350,7 +2358,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#setupAbortControllers.delete(setupAbort);
 				dispatched();
 				try {
-					await this.#waitForPostPromptRecovery(generation);
+					if (!cededToSubmission) await this.#waitForPostPromptRecovery(generation);
 				} catch (error) {
 					turnError ??= error;
 					logger.warn("IRC wake turn recovery failed", { error: String(error) });
@@ -3079,12 +3087,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				const inFlightEpoch = this.#beginInFlight();
 				try {
 					// The turn applies the extensions' system prompt, as every run start does. The flush's signal ends the
-					// preparation when abort() cancels the flush, which it waits for. A run that started during the
-					// preparation keeps its own system prompt and takes the deliveries as asides, as it does an IRC
-					// wake's records, so a delivery with no receipt is not lost; a receipt settles where the aside reaches
-					// the transcript, or is discarded with it by a transition or a dispose that clears it first. An abort
-					// during the preparation folds them into context as the interrupt above does, unless the transcript
-					// they were sent to was replaced.
+					// preparation when abort() cancels the flush, which it waits for. A run that starts or a prompt
+					// admitted during preparation takes the deliveries as asides. Their receipts settle when the
+					// records reach the transcript, or are discarded if a transition or dispose removes them first.
+					// An abort folds them into context as the interrupt above does, unless the transcript was
+					// replaced or the session was disposed.
 					const sessionGeneration = this.#sessionGeneration;
 					const preparation = await this.#prepareAgentStart(
 						first,
@@ -3095,20 +3102,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						"direct",
 						"wake",
 					);
-					if (this.#sessionGeneration === sessionGeneration && this.agent.state.isStreaming) {
-						// A dispose during the preparation leaves no turn to take the asides, and its drain of this flush
-						// is bounded, so its own discard of the IRC queues can have run already: discard their receipts
-						// here, as a wake does.
-						if (this.#isDisposed) {
-							discardRecordReceipts(messages, new Error(RECORDS_LEFT_WITH_DISPOSED_SESSION));
-							return;
-						}
+					// Extension loading can outlast dispose's bounded drain, even when no run is streaming.
+					if (this.#isDisposed) {
+						discardRecordReceipts(messages, new Error(RECORDS_LEFT_WITH_DISPOSED_SESSION));
+						return;
+					}
+					if (
+						this.#sessionGeneration === sessionGeneration &&
+						(this.agent.state.isStreaming || this.hasAdmittedSubmission)
+					) {
 						this.#irc.queueAside(messages);
 						return "deferred";
 					}
 					if (preparation.commit() === undefined) {
 						if (await this.#sessionGenerationChanged(sessionGeneration)) {
 							discardRecordReceipts(messages, new Error(RECORDS_LEFT_WITH_SESSION));
+						} else if (this.#isDisposed) {
+							discardRecordReceipts(messages, new Error(RECORDS_LEFT_WITH_DISPOSED_SESSION));
 						} else {
 							this.#recordWithoutTurn(messages);
 						}

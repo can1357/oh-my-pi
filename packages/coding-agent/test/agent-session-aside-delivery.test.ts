@@ -541,6 +541,56 @@ describe("AgentSession aside delivery", () => {
 		// The job manager's dispose waits up to 3 s for the delivery while its receipt is pending.
 	}, 15_000);
 
+	it("rejects an idle delivery after dispose returns while its deferred extension loader is held", async () => {
+		const { session, mock } = createSession();
+		const loadStarted = Promise.withResolvers<void>();
+		const releaseLoad = Promise.withResolvers<void>();
+		session.setDeferredExtensionLoader(async () => {
+			loadStarted.resolve();
+			await releaseLoad.promise;
+		});
+		const body = "LATE_RESULT";
+		session.yieldQueue.register<string>("late-result", {
+			build: ([content]) => ({
+				role: "custom",
+				customType: "late-result",
+				content,
+				display: true,
+				attribution: "agent",
+				timestamp: Date.now(),
+			}),
+		});
+		const outcome = session.yieldQueue.enqueueWithReceipt("late-result", body).then(
+			() => "delivered",
+			(error: Error) => error.message,
+		);
+		await loadStarted.promise;
+
+		// Dispose's bounded drain returns while extension loading still blocks the idle flush.
+		let streaming: boolean;
+		let entries: number;
+		try {
+			await session.dispose();
+			streaming = session.agent.state.isStreaming;
+			entries = session.sessionManager.getEntries().length;
+		} finally {
+			releaseLoad.resolve();
+		}
+		expect({
+			outcome: await outcome,
+			streaming,
+			recorded: transcriptCount(session, body),
+			entriesAppended: session.sessionManager.getEntries().length - entries,
+			calls: mock.calls.length,
+		}).toEqual({
+			outcome: "Session disposed before the records reached it",
+			streaming: false,
+			recorded: 0,
+			entriesAppended: 0,
+			calls: 0,
+		});
+	}, 15_000);
+
 	it.each([
 		["newSession", (s: AgentSession, _target: string) => s.newSession()],
 		["switchSession", (s: AgentSession, target: string) => s.switchSession(target)],
