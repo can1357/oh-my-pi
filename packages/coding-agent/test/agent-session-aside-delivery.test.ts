@@ -382,20 +382,27 @@ describe("AgentSession aside delivery", () => {
 	/**
 	 * Delivers a job result while another run takes the agent during the preparation of the result's own turn, so the
 	 * result goes to that run as an aside. `firstResponse` answers that run's first request, and `duringPreparation`
-	 * runs in the preparation once that run has taken the agent. Returns once the delivery's flush has ended, with the
-	 * outcome of the delivery's receipt so far.
+	 * runs in the preparation once that run has taken the agent. With `laterWake`, the preparation of each later wake
+	 * awaits it instead of starting another run. Returns once the delivery's flush has ended, with the outcome of the
+	 * delivery's receipt so far.
 	 */
 	async function deliverJobResultDuringAnotherRun(
 		firstResponse: MockHandler,
 		duringPreparation?: (current: AgentSession) => void,
+		laterWake?: () => Promise<void>,
 	) {
 		const sessionManager = SessionManager.inMemory(tempDir.path());
 		const runtime = new ExtensionRuntime();
+		let wakes = 0;
 		const extension = await loadExtensionFromFactory(
 			pi => {
 				pi.on("before_agent_start", async event => {
-					// Another run takes the agent while the result's turn is prepared, as a scheduled continue can.
 					if (event.reason !== "wake" || !session) return;
+					if (wakes++ > 0 && laterWake) {
+						await laterWake();
+						return;
+					}
+					// Another run takes the agent while the result's turn is prepared, as a scheduled continue can.
 					void session.agent.prompt("other work").catch(() => {});
 					duringPreparation?.(session);
 				});
@@ -428,16 +435,18 @@ describe("AgentSession aside delivery", () => {
 		const receipt = enqueue.mock.results[0]?.value as Promise<void> | undefined;
 		if (!receipt) throw new Error("Expected the job result's delivery");
 		let outcome: "delivered" | "discarded" | undefined;
+		let discardError: Error | undefined;
 		const settled = receipt.then(
 			() => {
 				outcome = "delivered";
 			},
-			() => {
+			(error: Error) => {
 				outcome = "discarded";
+				discardError = error;
 			},
 		);
 		for (let turn = 0; turn < 50; turn++) await setImmediate();
-		return { current, mock, settled, outcome: () => outcome };
+		return { current, mock, settled, outcome: () => outcome, discardError: () => discardError };
 	}
 
 	it("keeps a job result's receipt pending while its aside waits for the running turn, and discards it when newSession clears the aside first", async () => {
@@ -476,7 +485,7 @@ describe("AgentSession aside delivery", () => {
 	it("discards a job result's receipt that waits as an aside when the session is disposed during the preparation of the result's turn", async () => {
 		const release = Promise.withResolvers<void>();
 		let disposed: Promise<void> | undefined;
-		const { settled, outcome } = await deliverJobResultDuringAnotherRun(
+		const { settled, outcome, discardError } = await deliverJobResultDuringAnotherRun(
 			// The other run streams until released, through the dispose's abort too.
 			async () => {
 				await release.promise;
@@ -487,14 +496,47 @@ describe("AgentSession aside delivery", () => {
 			},
 		);
 		if (!disposed) throw new Error("Expected the dispose to start during the preparation");
-		// The dispose's own flush of queued records ran before the preparation ended, so the aside waits.
-		expect(outcome()).toBeUndefined();
+		// The preparation ends with the session disposed, so the asides it would hand the running turn are discarded
+		// there and then, with the dispose's reason, instead of waiting for the dispose's own discard of the IRC queues.
+		expect({ outcome: outcome(), reason: discardError()?.message }).toEqual({
+			outcome: "discarded",
+			reason: "Session disposed before the records reached it",
+		});
 
-		// No turn takes the aside after the dispose, which ends with its receipt discarded rather than pending.
+		// The dispose ends, once the other run is released, with the receipt still discarded rather than pending.
 		release.resolve();
 		await disposed;
 		for (let turn = 0; turn < 50 && outcome() === undefined; turn++) await setImmediate();
 		expect(outcome()).toBe("discarded");
+		await settled;
+		// Without the discard, the job manager's dispose waits up to 3 s for the delivery while its receipt is pending.
+	}, 15_000);
+
+	it("discards a job result's receipt that an IRC wake carries when the session is disposed while the wake's preparation waits on a handler", async () => {
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const { current, settled, outcome, discardError } = await deliverJobResultDuringAnotherRun(
+			{ content: ["working"], delayMs: 60_000 },
+			undefined,
+			async () => {
+				entered.resolve();
+				await release.promise;
+			},
+		);
+		expect(outcome()).toBeUndefined();
+
+		// A non-user abort skips the running turn's last aside poll: the aside strands and resumes as an IRC wake,
+		// whose preparation waits on the handler.
+		await current.abort({ reason: "internal" });
+		await entered.promise;
+		// The dispose does not end that wait; the handler returns only once the dispose is done.
+		await current.dispose();
+		release.resolve();
+		for (let turn = 0; turn < 50 && outcome() === undefined; turn++) await setImmediate();
+		expect({ outcome: outcome(), reason: discardError()?.message }).toEqual({
+			outcome: "discarded",
+			reason: "Session disposed before the records reached it",
+		});
 		await settled;
 		// The job manager's dispose waits up to 3 s for the delivery while its receipt is pending.
 	}, 15_000);

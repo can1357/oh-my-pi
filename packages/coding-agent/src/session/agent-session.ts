@@ -2280,6 +2280,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					discardRecordReceipts(records, new Error(RECORDS_LEFT_WITH_SESSION));
 					return;
 				}
+				// A dispose during the preparation leaves no turn to take these records, and its own discard of the IRC
+				// queues can have run already: discard their receipts here, as the compaction branch above does.
+				if (this.#isDisposed) {
+					discardRecordReceipts(records, new Error(RECORDS_LEFT_WITH_DISPOSED_SESSION));
+					return;
+				}
 				// Synchronous ownership check, atomic with the dispatch below:
 				// agent.prompt() claims streaming with no await in between, and the
 				// yield contract above mutates synchronously, so no install can
@@ -3090,6 +3096,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						"wake",
 					);
 					if (this.#sessionGeneration === sessionGeneration && this.agent.state.isStreaming) {
+						// A dispose during the preparation leaves no turn to take the asides, and its drain of this flush
+						// is bounded, so its own discard of the IRC queues can have run already: discard their receipts
+						// here, as a wake does.
+						if (this.#isDisposed) {
+							discardRecordReceipts(messages, new Error(RECORDS_LEFT_WITH_DISPOSED_SESSION));
+							return;
+						}
 						this.#irc.queueAside(messages);
 						return "deferred";
 					}
@@ -8066,10 +8079,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#accountPoolScope?.release();
 			})().catch(error => logger.warn("Deferred dispose finalization failed", { error: String(error) }));
 		}
-		// beginDispose() wrote the queued IRC records to the transcript, but work still unwinding then can queue records
-		// after it: an idle delivery whose preparation the dispose cut short while another run streamed hands its
-		// records to that run as asides, and a wake requeues its records behind the run it waited on. No turn takes them
-		// from here, so they are discarded with their receipts, as `/new` discards what the outgoing session leaves.
+		// beginDispose() wrote the queued interrupts, asides and idle wakes to the transcript, but not the deferred wakes,
+		// which flushPending does not take, and work still unwinding then can queue records after it (an extension aside
+		// whose send was still normalizing its images, say). No turn takes them from here, so they are discarded with
+		// their receipts, as `/new` discards what the outgoing session leaves.
 		this.#discardIrcReceipts(this.#irc.clearPending(), RECORDS_LEFT_WITH_DISPOSED_SESSION);
 	}
 
