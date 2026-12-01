@@ -74,7 +74,6 @@ import { isWarpCliAgentProtocolActive } from "../warp-events";
 import { ComposerPredictionController } from "./composer-prediction-controller";
 import { recapBlock, usageRowBlock } from "./event-blocks";
 import { StreamingRevealController } from "./streaming-reveal";
-import { fleetRowId } from "../../ui/fleet/types";
 import { streamingStringKeysForTool, ToolArgsRevealController } from "./tool-args-reveal";
 
 type AgentSessionEventKind = AgentSessionEvent["type"];
@@ -138,19 +137,6 @@ function nativeTaskJobToast(message: { role: string; customType?: string; detail
 	const name = sanitizeText(job.label ?? job.jobId ?? "task").trim() || "task";
 	const took = typeof job.durationMs === "number" ? ` · ${formatDuration(job.durationMs)}` : "";
 	return `Background task ${name} completed${took}`;
-}
-
-/**
- * `message` without the background task spawns of an `async-result` delivery: drawn live where the
- * tray draws receipts, their agents left one each as they settled, so the delivery's receipts
- * (`AsyncResult`) are its other jobs'. Any other message is `message` itself.
- */
-function withoutTaskJobs<M extends { role: string; customType?: string; details?: unknown }>(message: M): M {
-	if (message.role !== "custom" || message.customType !== "async-result" || !isRecord(message.details)) return message;
-	const jobs = message.details.jobs;
-	if (!Array.isArray(jobs)) return message;
-	const kept = jobs.filter(job => !isRecord(job) || job.type !== "task");
-	return kept.length === jobs.length ? message : { ...message, details: { ...message.details, jobs: kept } };
 }
 
 function exposesRawPartialJson(toolName: string, rawInput: boolean, tool: unknown): boolean {
@@ -1525,8 +1511,6 @@ export class EventController {
 				this.#turnUsage.reset();
 			}
 			const taskJobToast = this.ctx.shell.native() ? nativeTaskJobToast(event.message) : undefined;
-			// A receipt or sent row drawn the moment it happened: the session's record of it draws nothing more.
-			const fleetRow = event.message.role === "custom" ? fleetRowId(event.message.details) : undefined;
 			if (
 				event.message.role === "custom" &&
 				this.ctx.optimisticSkillMessagePending &&
@@ -1535,15 +1519,11 @@ export class EventController {
 				// The optimistic `/skill:` row painted at submit time (issue #8895):
 				// swap it for the canonical message instead of appending a duplicate.
 				this.ctx.reconcileOptimisticSkillMessage(event.message);
-			} else if (fleetRow !== undefined && this.ctx.fleetRowShown(fleetRow)) {
-				// Drawn already.
 			} else if (taskJobToast) {
 				// Native: the task call's `agent` nodes already settled in place
 				// (its terminal async update); the agent's receipt (with the tray), else
-				// a toast, replaces the delivery's own receipt.
+				// a toast, stands in for the delivery, which draws no task job natively.
 				if (!this.ctx.drawsFleetReceipts()) this.ctx.showStatus(taskJobToast);
-			} else if (this.ctx.drawsFleetReceipts()) {
-				this.ctx.addMessageToChat(withoutTaskJobs(event.message));
 			} else {
 				this.ctx.addMessageToChat(event.message);
 			}

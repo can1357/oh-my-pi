@@ -613,7 +613,6 @@ async function main(): Promise<void> {
 				scenario(() => [
 					jsx(FleetReceipt, {
 						details: {
-							fleetId: "receipt:UxCharts:1",
 							ref: "UxCharts",
 							kind: "agent",
 							name: "UxCharts",
@@ -627,7 +626,6 @@ async function main(): Promise<void> {
 					}),
 					jsx(FleetReceipt, {
 						details: {
-							fleetId: "receipt:UxSettings:2",
 							ref: "UxSettings",
 							kind: "agent",
 							name: "UxSettings",
@@ -689,7 +687,7 @@ async function main(): Promise<void> {
 				scenario(
 					() =>
 						jsx(FleetSent, {
-							details: { fleetId: "sent:1", ref: "UxDialogs", text: "use the 260px alert width from the audit" },
+							details: { ref: "UxDialogs", text: "use the 260px alert width from the audit" },
 						}),
 					() => composer.node,
 				),

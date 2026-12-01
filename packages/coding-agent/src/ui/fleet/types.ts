@@ -49,12 +49,14 @@ export const FLEET_SENT_MESSAGE_TYPE = "fleet-sent";
 
 /**
  * What a receipt shows (`omp.fleet.receipt`, `ui/fleet/thread.tsx`): a finished background
- * agent's ({@link FleetReceiptDetails}), or a background job's in its `async-result` delivery.
+ * agent's, recorded as a `fleet-receipt` message, or a background job's in its `async-result`
+ * delivery. A recorded one's `kind` is always `agent` now: `job` receipts are in sessions recorded
+ * before, and are not drawn (the job's `async-result` draws its receipt).
  */
 export interface Receipt {
 	/** What its buttons act on: the agent's id, or the job's. */
 	readonly ref: string;
-	/** Goto opens an agent's chat, or unfolds a job at its tool card. */
+	/** Show opens an agent's chat, or unfolds a job at its tool card. */
 	readonly kind: "agent" | "job";
 	readonly name: string;
 	readonly status: "done" | "failed" | "stopped";
@@ -69,26 +71,9 @@ export interface Receipt {
 	readonly summary: string;
 }
 
-/**
- * A finished background agent's receipt, as the fleet records it (`fleet-receipt`). Its `kind`
- * is always `agent` now: `job` receipts are in sessions recorded before, and are not drawn (the
- * job's `async-result` draws its receipt).
- */
-export interface FleetReceiptDetails extends Receipt {
-	/** Unique per receipt: a live-drawn one is not drawn again when the session records it. */
-	readonly fleetId: string;
-}
-
 /** What a sent row shows (`omp.fleet.sent`). */
 export interface FleetSentDetails {
-	readonly fleetId: string;
 	/** The addressed agent's id. */
 	readonly ref: string;
 	readonly text: string;
-}
-
-/** Whether `value` is a live-drawn fleet row's details (they carry their {@link FleetReceiptDetails.fleetId}). */
-export function fleetRowId(value: unknown): string | undefined {
-	if (typeof value !== "object" || value === null || !("fleetId" in value)) return undefined;
-	return typeof value.fleetId === "string" ? value.fleetId : undefined;
 }

@@ -36,6 +36,7 @@
 
 ### Fixed
 
+- In Tern, an agent's receipt or a message you sent an agent that lands while omp is working is saved where it showed, instead of at the end of the run, or not at all when omp quit before the run ended
 - A running `/tan` agent's tray card, subagent HUD row and Agent Hub entry show the call it is running, and that it is waiting when it only waits on its own jobs, instead of "Thinking" for the whole run
 - In Tern, an SVG figure in a reply keeps the colors and icons it streamed with and stays sharp when zoomed, instead of turning into a picture in other colors once the reply finishes
 - After Tab accepts a word completion, typing `?`, `.`, `,`, `)` or another closing mark replaces the added space again (`word?`, not `word ?`), a typed space no longer doubles it, and a new line drops it

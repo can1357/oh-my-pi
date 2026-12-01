@@ -121,7 +121,7 @@ import type { CompactMode } from "../session/compact-modes";
 import type { ForeignSessionSource } from "../session/foreign-session-store";
 import { HistoryStorage } from "../session/history-storage";
 import { syncTextPrediction, textPredictionBackend } from "../predict/client";
-import { type CustomMessage, USER_INTERRUPT_LABEL } from "../session/messages";
+import { USER_INTERRUPT_LABEL } from "../session/messages";
 import type { ToolCall } from "../ui/transcript/tool-block";
 import { resolveMarkdownLinkHrefs } from "../internal-urls/hyperlink-targets";
 import type { ResolveContext } from "../internal-urls/index";
@@ -963,20 +963,32 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	/**
-	 * Draw a fleet row at the end of the main transcript now (when it is shown) and record it in the
-	 * session as a display-only message: mid-run the session saves it at the turn's end, where the
-	 * live row stands in for it until a rebuild draws the record.
+	 * Draw a fleet row at the end of the main transcript now (when it is shown) and save it in the
+	 * session there, a display-only message: it emits no message events (this draws it) and, never
+	 * in context, needs no turn boundary, so a row landing mid-run is saved where it showed.
 	 */
 	#recordFleetRow(row: FleetRow): void {
-		const payload = { customType: row.customType, content: row.content, display: true, details: row.details };
+		const timestamp = Date.now();
 		if (this.focusedAgentId === undefined) {
-			const message: CustomMessage = { role: "custom", ...payload, excludeFromContext: true, timestamp: Date.now() };
-			const block = this.#presenter.presentMessage(message);
-			if (block) this.#fleetRows.set(row.details.fleetId, block);
+			this.#presenter.presentMessage({
+				role: "custom",
+				customType: row.customType,
+				content: row.content,
+				display: true,
+				details: row.details,
+				excludeFromContext: true,
+				timestamp,
+			});
 		}
-		this.session
-			.sendCustomMessage({ ...payload, excludeFromContext: true })
-			.catch((error: unknown) => logger.warn("Fleet row not recorded", { error: String(error) }));
+		this.session.sessionManager.appendCustomMessageEntry(
+			row.customType,
+			row.content,
+			true,
+			row.details,
+			"agent",
+			timestamp,
+			true,
+		);
 	}
 
 	/**
@@ -1437,18 +1449,12 @@ export class InteractiveMode implements InteractiveModeContext {
 		// A parked agent revives, as a message sent to it does; the view stays where it is.
 		const live = await AgentLifecycleManager.global().ensureLive(id);
 		if (!isAgentViewSession(live)) throw new Error(`Agent ${id} is homed on another thread: open it to message it.`);
-		const sent: FleetSentDetails = { fleetId: `sent:${id}:${Date.now().toString(36)}`, ref: id, text };
+		const sent: FleetSentDetails = { ref: id, text };
 		this.#recordFleetRow({ customType: FLEET_SENT_MESSAGE_TYPE, content: `You → ${id}: ${text}`, details: sent });
 		// Its turn runs on its own: the composer is free at once, as for any send to a peer.
 		live
 			.prompt(text, { streamingBehavior: "steer", ...(images && images.length > 0 ? { images: [...images] } : {}) })
 			.catch((error: unknown) => this.showError(error instanceof Error ? error.message : String(error)));
-	}
-	fleetRowShown(fleetId: string): boolean {
-		const block = this.#fleetRows.get(fleetId);
-		if (!block) return false;
-		this.#fleetRows.delete(fleetId);
-		return this.shell.transcript.blocks().includes(block);
 	}
 	drawsFleetReceipts(): boolean {
 		return this.#trayShown() && this.collabGuest === undefined;
@@ -1507,8 +1513,6 @@ export class InteractiveMode implements InteractiveModeContext {
 	readonly #tray: TrayFeed;
 	/** The fleet's threads in the transcript: unfolded agents and job cards, mention states, receipts. */
 	readonly #fleet: FleetThreads;
-	/** Fleet rows (receipts, sent rows) drawn the moment they happened, by id, until the session records them. */
-	readonly #fleetRows = new Map<string, TranscriptBlock>();
 	/** Agents being opened for viewing; see `TrayInput.reviving`. */
 	readonly #trayReviving = new Set<string>();
 	readonly #trayMain = new TrayMainActivity(false);

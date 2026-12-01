@@ -6,8 +6,9 @@
  * - `AsyncResult` (`async-result`): one `✔ Background job completed [type] id
  *   (duration)` row per finished job, its artifact-error and minimizer rows
  *   beneath; natively a receipt per job (`omp.fleet.receipt`, as a finished
- *   agent leaves) over those notes. A registered extension renderer owns the
- *   card (#14131); the built-in block stands in while it declines or when it throws.
+ *   agent leaves) over those notes, task jobs left to their agents' receipts
+ *   and task cards. A registered extension renderer owns the card (#14131);
+ *   the built-in block stands in while it declines or when it throws.
  * - `LaunchCompletion` (`launch-completion`): one `Supervised process
  *   completed|failed name (exit N) (duration)` row per exited service.
  * - `AsyncNotify` (`async-notify`): one `Background job output` /
@@ -20,7 +21,7 @@
  * `omp.activity` (`panel.ts`), the `omp.custom` frame (`frame.ts`) and the
  * `omp.irc.*` cards (`src/ui/styles/tools/irc.ts`).
  */
-import { type JSXNode, type Reactive, read } from "@oh-my-pi/pi-tui";
+import { type JSXNode, nativeRendering, type Reactive, read } from "@oh-my-pi/pi-tui";
 import { replaceTabs, truncate } from "@oh-my-pi/pi-tui/text/width";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { formatCount, formatDuration, sanitizeText } from "@oh-my-pi/pi-utils";
@@ -66,8 +67,6 @@ export interface AsyncResultJob {
 	readonly type?: string;
 	/** How it ended (`completed`, `failed`, `cancelled`); older sessions did not record it. */
 	readonly status?: string;
-	/** The subagent a task job ran. */
-	readonly agentId?: string;
 	readonly label?: string;
 	/** What it was for, in the model's words (the `i` of the call that started it). */
 	readonly intent?: string;
@@ -145,17 +144,13 @@ export function asyncResultRows(details: AsyncResultDetails | undefined, indent?
 	return rows;
 }
 
-/**
- * The receipt `job` leaves: a task job's is its subagent's (Goto opens its chat), any other's
- * names the job (Goto unfolds its tool card) over what it was for, else its label.
- */
+/** The receipt a job other than a task leaves: its id (Show unfolds its tool card) over what it was for, else its label. */
 function jobReceipt(job: AsyncResultJob): Receipt {
-	const agent = job.type === "task" ? job.agentId : undefined;
-	const name = agent ?? job.jobId ?? "unknown";
+	const name = job.jobId ?? "unknown";
 	const line = receiptLine(sanitizeText(job.intent ? toolIntentLabel(job.intent) : (job.label ?? "")));
 	return {
 		ref: name,
-		kind: agent === undefined ? "job" : "agent",
+		kind: "job",
 		name,
 		status: job.status === "failed" ? "failed" : job.status === "cancelled" ? "stopped" : "done",
 		...(job.durationMs !== undefined ? { durationMs: job.durationMs } : {}),
@@ -171,7 +166,9 @@ function NoteRow(props: { row: StatusRow }): JSXNode {
 
 /**
  * Finished background jobs, hidden with tool activity: the terminal draws {@link asyncResultRows}
- * (`indent` pads them); natively each job is a receipt with its notes under it.
+ * (`indent` pads them). Natively each job is a receipt with its notes under it, but a task job,
+ * whose task card already settled its agent (and whose agent left a receipt where the tray draws),
+ * draws nothing; a delivery with nothing else is hidden.
  */
 function AsyncResultBlock(props: {
 	details: AsyncResultDetails | undefined;
@@ -179,11 +176,13 @@ function AsyncResultBlock(props: {
 	visible: Reactive<boolean>;
 }): JSXNode {
 	const { details, indent } = props;
+	const jobs = asyncResultJobs(details).filter(job => job.type !== "task");
 	const note = deliveryNote(details, indent);
+	const empty = jobs.length === 0 && note === undefined;
 	return (
-		<ToolActivity visible={props.visible}>
+		<ToolActivity visible={() => read(props.visible) && !(empty && nativeRendering())}>
 			<col role="omp.status-block" term={{ rows: asyncResultRows(details, indent) }}>
-				{asyncResultJobs(details).map(job => [
+				{jobs.map(job => [
 					<FleetReceipt details={jobReceipt(job)} />,
 					...jobNotes(job, indent).map(row => <NoteRow row={row} />),
 				])}
