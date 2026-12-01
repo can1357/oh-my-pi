@@ -5,6 +5,7 @@
 ### Added
 
 - With `task.crossInstance`, typing in a session gives the omp instances it messaged in the last 10 minutes a fresh 20-message budget, so human-in-the-loop exchanges between sessions are no longer refused ([#21241](https://github.com/can1357/oh-my-pi/issues/21241))
+- RPC-mode sessions (`--mode rpc`) now join cross-instance agent messaging like the TUI does, and prompts sent by the RPC client also refresh that budget ([#21241](https://github.com/can1357/oh-my-pi/issues/21241))
 - Transcript blocks for aborted replies now flag the interruption, including an Esc interrupt; a silent abort still ends the reply as done
 - Signing in with `/login` or the setup wizard now re-discovers the provider's models and selects a default model when the session had none, preferring the provider you just signed into, so the status line no longer shows `no-model`
 - Added `toolInterceptor.enabled` and `toolInterceptor.rules`, which catch matching tool calls before approval using regex patterns and/or batched `judge`-model questions, then redirect the agent with custom guidance ([#19642](https://github.com/can1357/oh-my-pi/pull/19642) by [@asuffield](https://github.com/asuffield))

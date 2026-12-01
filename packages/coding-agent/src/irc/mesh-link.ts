@@ -3,7 +3,7 @@
  * daemon's global room, mirrors its roster, sends messages to agents of other
  * omp instances (any project) and hands theirs to the local {@link IrcBus}.
  *
- * Bound to the interactive main session's settings by {@link bindAgentMesh};
+ * Bound to the interactive or RPC main session's settings by {@link bindAgentMesh};
  * without a daemon (or one lacking the `agents` module) the mesh stays empty
  * and every remote send fails with a clear receipt.
  */
