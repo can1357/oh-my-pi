@@ -40,6 +40,7 @@
 
 ### Fixed
 
+- A prompt sent while a background result or IRC message was about to start its own turn no longer fails with "Agent is already processing": the prompt's turn carries the delivery, ahead of your message
 - The first frame of the next launch shows your configured default model and thinking level again, instead of whatever the last session switched to: a temporary model pick, a `--model` launch, or a subagent you were viewing
 - In Tern, an agent's receipt or a message you sent an agent that lands while omp is working is saved where it showed, instead of at the end of the run, or not at all when omp quit before the run ended
 - A running `/tan` agent's tray card, subagent HUD row and Agent Hub entry show the call it is running, and that it is waiting when it only waits on its own jobs, instead of "Thinking" for the whole run
