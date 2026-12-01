@@ -6,6 +6,7 @@
 
 - Databricks Claude serving endpoints (`databricks-claude-*`) are now recognized as Claude and get the same model settings as Claude on other hosts ([#21172](https://github.com/can1357/oh-my-pi/issues/21172))
 - Fixed custom providers that register the OpenRouter roster failing at startup because `typesafe/jev-router` was classified as a judge model instead of chat ([#15244](https://github.com/can1357/oh-my-pi/issues/15244), [#19953](https://github.com/can1357/oh-my-pi/pull/19953) by [@JamieJ5926](https://github.com/JamieJ5926))
+- Vercel AI Gateway model discovery now uses the default gateway URL when the configured base URL is empty or whitespace, instead of fetching nothing ([#21125](https://github.com/can1357/oh-my-pi/pull/21125) by [@JamieJ5926](https://github.com/JamieJ5926)).
 
 ## [19.4.0] - 2026-11-30
 
