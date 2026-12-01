@@ -125,7 +125,9 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 				trackExtensionSend?.(sendTask);
 				// Expanded input can be handled locally without submitting anything (a command ran, an
 				// `input` handler consumed the text, a TUI-only built-in was named); a drop rejects. Only
-				// a submitted message, or a command that started a turn itself (`/retry`), owns a turn.
+				// a submitted message, or a built-in the host's runner ran that started a turn itself
+				// (`/retry`), claims a turn. A subagent's own built-in reports no `agentInvoked`, so a turn
+				// it starts claims nothing here (the subagent hosts pass no turn tracker).
 				claimTurnWhen(
 					sendTask,
 					result => result.handled === "prompt" || result.handled === "skill" || result.agentInvoked === true,
