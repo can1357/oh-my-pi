@@ -44,6 +44,7 @@
 - Added a terminal notification when a plan is ready for approval (controlled by `completion.notify`) ([#7724](https://github.com/can1357/oh-my-pi/issues/7724))
 - MCP servers can ask you questions during tool calls, `mcp://` reads and prompt commands, shown as a form you can submit, decline or cancel ([#20270](https://github.com/can1357/oh-my-pi/pull/20270) by [@ilayu-blip](https://github.com/ilayu-blip))
 - MCP form elicitation labels an enum's choices with the `enumNames` a server pairs with its `enum`, so the spec's legacy titled enums read "Allow once" instead of `ALLOW_ONCE`
+- MCP form elicitation draws a server's Markdown `message` as the form's emphasis and code, as Google's approval-dialog guidance asks, instead of showing its `**` and backticks
 - Session reports and toggles (such as `/tools`, `/context`, `/stats` and `/fast`) now run against a focused subagent instead of being refused. Sent to a headless subagent, they run against its session without using a model turn
 
 ### Changed
