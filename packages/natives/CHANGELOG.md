@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the bash tool's built-in `grep` refusing a negative `-m` count that fits in 64 bits, which GNU grep reads as no limit (selecting no line under `-v`)
+
 ## [19.4.1] - 2026-12-01
 
 ### Breaking Changes
