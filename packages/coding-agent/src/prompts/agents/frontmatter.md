@@ -11,6 +11,9 @@ model: {{ model | tojson }}
 {% if thinkingLevel %}
 thinking-level: {{ thinkingLevel | tojson }}
 {% endif %}
+{% if systemPreset %}
+systemPreset: {{ systemPreset | tojson }}
+{% endif %}
 {% if blocking %}
 blocking: true
 {% endif %}

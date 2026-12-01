@@ -61,6 +61,7 @@ describe("SessionManager.peekSessionInit", () => {
 			systemPrompt: ["second", "rules"],
 			task: "t2",
 			tools: ["read", "bash", "yield"],
+			systemPreset: "minimal-task" as const,
 			spawns: "task",
 			readSummarize: false,
 			restrictToolNames: true,

@@ -12,6 +12,7 @@ import type { MCPStdioServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { buildSubagentSystemPrompt } from "@oh-my-pi/pi-coding-agent/task/system-prompt";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
 import {
@@ -98,6 +99,66 @@ describe("createAgentSession MCP server instructions (deferred UI)", () => {
 		removeSyncWithRetries(tempDir);
 		mock.restore();
 	});
+
+	async function withMinimalSession(
+		settings: Settings,
+		enableMCP: boolean,
+		verify: (prompt: string, session: AgentSession) => void | Promise<void>,
+	): Promise<void> {
+		await withSession(
+			{
+				settings,
+				enableMCP,
+				appendSystemPrompt: USER_APPEND_MARKER,
+				systemPrompt: (defaultPrompt, runtimeInstructions) =>
+					buildSubagentSystemPrompt(
+						defaultPrompt,
+						"minimal-task",
+						{
+							agent: "Inspect the fixture.",
+							context: "",
+							planReference: "",
+							planReferencePath: "",
+							worktree: "",
+							outputSchema: undefined,
+							outputSchemaOverridesAgent: false,
+						},
+						runtimeInstructions,
+					),
+			},
+			async session => verify(promptOf(session), session),
+		);
+	}
+
+	it("keeps callable MCP server protocols in a minimal prompt without inherited user instructions", async () => {
+		await withMinimalSession(
+			Settings.isolated({ "mcp.startupTimeoutMs": 0, "tools.commands": false, inlineToolDescriptors: "off" }),
+			true,
+			async (rendered, session) => {
+				expect(rendered).toContain(SERVER_INSTRUCTIONS);
+				expect(rendered).toContain("server-controlled and may not be verified");
+				expect(rendered).not.toContain(USER_APPEND_MARKER);
+				expect(
+					textOf(await session.getToolByName(MCP_TOOL_NAME)?.execute("minimal-server-protocol-call", {})),
+				).toBe(TOOL_RESULT);
+			},
+		);
+	}, 20_000);
+
+	for (const enabled of [true, false]) {
+		it(`keeps the opaque-token contract only with active secret obfuscation (${enabled})`, async () => {
+			await withMinimalSession(Settings.isolated({ "secrets.enabled": enabled }), false, rendered => {
+				if (enabled) {
+					expect(rendered).toContain(
+						"`$$HASH$$`, `$$HASH:CASE$$`, `$$NAME_HASH:CASE$$` output tokens: opaque strings.",
+					);
+				} else {
+					expect(rendered).not.toContain("$$HASH$$");
+				}
+				expect(rendered).not.toContain(USER_APPEND_MARKER);
+			});
+		}, 20_000);
+	}
 
 	function writeServers(servers: Record<string, MCPStdioServerConfig & { instructions?: boolean }>) {
 		fs.writeFileSync(path.join(tempDir, ".mcp.json"), JSON.stringify({ mcpServers: servers }));
