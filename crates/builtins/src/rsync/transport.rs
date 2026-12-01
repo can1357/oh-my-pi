@@ -1609,19 +1609,30 @@ mod tests {
 		fn a_child_forked_while_the_script_is_written_leaves_it_runnable() {
 			use crate::testprog::{LINGER, LINGERING, end_lingering};
 
+			/// Ends the lingering child however the test ends. The child holds
+			/// copies of the test binary's stdout and stderr and never exits on
+			/// its own, so a failed assertion that left it would keep whatever
+			/// reads the test's output waiting for an end.
+			struct EndLingering;
+			impl Drop for EndLingering {
+				fn drop(&mut self) {
+					end_lingering();
+				}
+			}
+
 			let dir = tempfile::tempdir().unwrap();
 			let logger = logger();
+			let _end = EndLingering;
 			LINGER.set(true);
 			let rsh = script(dir.path(), "forked-rsh", "exit 3\n");
 			LINGER.set(false);
 			let lingering = LINGERING.get().expect("a child was forked during the write");
-			// SAFETY: signal 0 sends nothing.
-			let alive = unsafe { libc::kill(lingering, 0) } == 0;
 			let cancel = Arc::new(AtomicBool::new(false));
 			let got = spawn_shell(&child_env(dir.path()), &base_cfg(&rsh, &logger), cancel)
 				.map(|conn| conn.finish().err().map(|e| e.code))
 				.map_err(|e| e.message);
-			end_lingering();
+			// SAFETY: signal 0 sends nothing.
+			let alive = unsafe { libc::kill(lingering, 0) } == 0;
 			assert!(alive, "the child forked during the write ran on while the script ran");
 			assert_eq!(got, Ok(Some(3)));
 		}
