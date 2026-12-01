@@ -21,6 +21,8 @@ describe("classifyModel", () => {
 		// Bounded matchers are prefix-anchored, so `zai-glm-*` needs its own rule.
 		["mistral", "zai-glm-5-2", { class: "glm", revision: "5.2.0" }],
 		["cerebras", "zai-glm-4.7", { class: "glm", revision: "4.7.0" }],
+		// Databricks serving endpoints prefix the vendor id; `bounded "claude"` alone misses them.
+		["databricks", "databricks-claude-opus-5-5", { class: "anthropic", family: "opus", revision: "5.5.0" }],
 		// Bare K3 SKUs and provider-qualified selectors retain Kimi K3 identity.
 		["", "k3", { class: "kimi", family: "k3" }],
 		["", "kimi-coding/K3-256K", { class: "kimi", family: "k3" }],
