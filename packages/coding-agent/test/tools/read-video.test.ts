@@ -245,4 +245,14 @@ describe("read video target routing", () => {
 			videoMetadata: { startOffset: "5s" },
 		});
 	});
+
+	it("refuses a YouTube question when URL reads are disabled", async () => {
+		const stub = recordingCompletion("He talks about elephants' trunks.");
+		const session = { ...makeQuestionSession(testDir), settings: Settings.isolated({ "fetch.enabled": false }) };
+		const error = await errorOf(
+			new ReadTool(session, stub.fn).execute("call", { path: "https://youtu.be/jNQXAC9IVRw?q=What does he say?" }),
+		);
+		expect(error).toContain("URL reads are disabled by settings.");
+		expect(stub.calls).toHaveLength(0);
+	});
 });

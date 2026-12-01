@@ -2026,6 +2026,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		// `watch?v=ID&q=...` / `youtu.be/ID?q=...`: a video question, not a page fetch.
 		const youTubeQuestion = splitYouTubeQuestionTarget(readPath);
 		if (youTubeQuestion) {
+			if (!cfgFetchEnabled.get(this.session.settings)) {
+				throw new ToolError("URL reads are disabled by settings.");
+			}
 			const resolved = resolveVideoQuestionModel(this.session);
 			return this.#videoQuestionResult(resolved, youTubeQuestion.source, youTubeQuestion.question, {}, signal);
 		}
