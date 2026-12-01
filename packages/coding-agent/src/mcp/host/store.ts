@@ -13,6 +13,7 @@ import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { isRecord, logger, stableStringifyJson } from "@oh-my-pi/pi-utils";
+import { MCP_CLIENT_CAPABILITIES, MCPMeta } from "../protocol";
 import type { McpEra } from "./contract";
 
 const SCHEMA_VERSION = 2;
@@ -64,15 +65,23 @@ export function isFresh(entry: McpCacheEntry, now = Date.now()): boolean {
 	return now < entry.receivedAt + entry.ttlMs;
 }
 
+const DEFAULT_CAPABILITIES_KEY = stableStringifyJson(MCP_CLIENT_CAPABILITIES);
+
 /**
- * Cache key part for a request's parameters: everything that affects the
- * result (`uri`, `cursor`), in stable order. `_meta` is per-caller and never
- * part of it.
+ * Cache key part for a request: everything that affects the result. That is
+ * its parameters (`uri`, `cursor`) and the client capabilities it declares,
+ * since a server may answer differently depending on what the client can do;
+ * the default capabilities add nothing. The rest of `_meta` is per-caller.
+ * A JSON key never holds a raw line break, so the capabilities follow one.
  */
 export function cacheParamsKey(params: Record<string, unknown> | undefined): string {
 	if (!params) return "{}";
-	const { _meta: _, ...rest } = params;
-	return stableStringifyJson(rest);
+	const { _meta: meta, ...rest } = params;
+	const key = stableStringifyJson(rest);
+	const capabilities = isRecord(meta) ? meta[MCPMeta.clientCapabilities] : undefined;
+	if (capabilities === undefined) return key;
+	const declared = stableStringifyJson(capabilities);
+	return declared === DEFAULT_CAPABILITIES_KEY ? key : `${key}\n${declared}`;
 }
 
 function migrate(db: Database): void {
@@ -233,12 +242,17 @@ export class McpStore {
 
 	/**
 	 * Drop the stored results of `methods` for `key`: every one of them, or
-	 * with `params` (a {@link cacheParamsKey}) only the one for those parameters.
+	 * with `params` (a {@link cacheParamsKey}) the ones for those parameters,
+	 * whatever capabilities their requests declared.
 	 */
 	invalidate(key: string, methods: readonly string[], params?: string): void {
 		for (const method of methods) {
 			if (params === undefined) this.#db.run("DELETE FROM results WHERE key = ? AND method = ?", [key, method]);
-			else this.#db.run("DELETE FROM results WHERE key = ? AND method = ? AND params = ?", [key, method, params]);
+			else
+				this.#db.run(
+					"DELETE FROM results WHERE key = ?1 AND method = ?2 AND (params = ?3 OR substr(params, 1, length(?4)) = ?4)",
+					[key, method, params, `${params}\n`],
+				);
 		}
 	}
 
