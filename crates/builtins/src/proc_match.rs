@@ -21,6 +21,7 @@ use std::{
 use crate::{
 	host::{INTERRUPTED_EXIT_CODE, ProcContext, ShellPaths},
 	proc_select::{parse_group_list, parse_i32_list, parse_terminal_list, parse_user_list},
+	proc_pattern::ProcPattern,
 	proc_snapshot,
 	stdio::Source,
 };
@@ -107,7 +108,7 @@ pub(crate) fn run<'a>(
 				return Ok(INTERRUPTED_EXIT_CODE);
 			}
 
-			let (processes, host) = match select_processes(&mut options) {
+			let (processes, host) = match select_processes(mode, &mut options) {
 				Ok(selected) => selected,
 				Err(message) => {
 					writeln!(context.stderr(), "{command_name}: {message}")?;
@@ -386,7 +387,9 @@ async fn wait_for_watchable_exits(
 		if process.status() == proc_snapshot::ProcessStatus::Exited {
 			continue;
 		}
-		match AsyncFd::with_interest(fd, Interest::READABLE) {
+		// SAFETY: the `OwnedFd` keeps its descriptor open and unchanged for the
+		// `AsyncFd`'s lifetime.
+		match unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE) } {
 			Ok(fd) => watched.push((process, fd)),
 			Err(_) => polled.push(process),
 		}
@@ -835,6 +838,10 @@ fn validate_proc_match_options(
 	if options.newest && options.oldest {
 		return Err((2, "-n and -o are mutually exclusive".to_string()));
 	}
+	// An inverted `pkill` signals every process its criteria miss: nearly all of them.
+	if mode == ProcMatchMode::Kill && options.invert && options.signal != 0 {
+		return Err((2, "refusing -v: it signals every process the criteria miss".to_string()));
+	}
 	if mode != ProcMatchMode::Grep
 		&& (options.list_name || options.list_full || options.delimiter != "\n")
 	{
@@ -856,15 +863,64 @@ fn has_proc_selectors(options: &ProcMatchOptions) -> bool {
 		|| !options.states.is_empty()
 }
 
+/// Compiles the pattern operands.
+///
+/// # Errors
+/// The message for a pattern the C library rejects.
+fn compile_patterns(options: &ProcMatchOptions) -> std::result::Result<Vec<ProcPattern>, String> {
+	options
+		.patterns
+		.iter()
+		.map(|pattern| {
+			ProcPattern::new(pattern, options.ignore_case, options.exact).map_err(|err| {
+				if cfg!(target_os = "macos") {
+					format!("Cannot compile regular expression `{pattern}' ({err})")
+				} else {
+					format!("invalid regular expression: {err}")
+				}
+			})
+		})
+		.collect()
+}
+
+/// Most processes one `pkill` signals; a larger selection is refused ([`kill_refusal`]).
+const KILL_CAP: usize = 32;
+
+/// Why `pkill` refuses to signal its selection, if it does.
+///
+/// `targets` counts the selected processes it may signal, `spared` the
+/// unselected ones; omp's own process chain counts as neither, since `pkill`
+/// never signals it. Refused: more than [`KILL_CAP`] targets, or more than one
+/// target and none spared. That selection is every process this shell may
+/// signal, which no criteria mean (`pkill -f 'a||b'` on glibc, `pkill -f .`,
+/// `pkill -u $USER`); the `kill` builtin refuses `kill -1` the same way.
+fn kill_refusal(targets: usize, spared: usize) -> Option<String> {
+	if targets > KILL_CAP {
+		return Some(format!(
+			"refusing to signal {targets} processes (more than {KILL_CAP}); narrow the criteria or \
+			 signal exact PIDs"
+		));
+	}
+	(targets > 1 && spared == 0).then(|| {
+		format!(
+			"refusing to signal every process this shell may signal ({targets}); narrow the criteria \
+			 or signal exact PIDs"
+		)
+	})
+}
+
 /// Selects the processes matching `options`, and resolves the host chain from the
-/// same process-table snapshot.
+/// same process-table snapshot. `pkill` with a real signal (not `-0`) refuses a
+/// selection [`kill_refusal`] names.
 ///
 /// Both come from one `ProcInfo::all()`: `pkill` needs the chain to decide what it
 /// may signal, and taking a second snapshot for it would walk the whole table
 /// again.
 fn select_processes(
+	mode: ProcMatchMode,
 	options: &mut ProcMatchOptions,
 ) -> std::result::Result<(Vec<proc_snapshot::ProcInfo>, proc_snapshot::HostProcesses), String> {
+	let patterns = compile_patterns(options)?;
 	let all = proc_snapshot::ProcInfo::all();
 	let host = proc_snapshot::HostProcesses::resolve_in(&all);
 	let host_pid = std::process::id() as i32;
@@ -906,41 +962,32 @@ fn select_processes(
 			current = by_pid.get(&pid).copied().flatten();
 		}
 	}
-	let regex = if options.patterns.is_empty() {
-		None
-	} else {
-		let source = options
-			.patterns
-			.iter()
-			.map(|pattern| {
-				if options.exact {
-					format!("^(?:{pattern})$")
-				} else {
-					format!("(?:{pattern})")
-				}
-			})
-			.collect::<Vec<_>>()
-			.join("|");
-		Some(
-			regex::RegexBuilder::new(&source)
-				.case_insensitive(options.ignore_case)
-				.build()
-				.map_err(|err| format!("invalid regular expression: {err}"))?,
-		)
+	// `kill(2)` lets root signal anyone, and anyone a process whose real uid is
+	// its own real or effective uid.
+	#[cfg(unix)]
+	let may_signal = {
+		let (uid, euid) = (nix::unistd::getuid().as_raw(), nix::unistd::geteuid().as_raw());
+		move |process: &proc_snapshot::ProcInfo| {
+			euid == 0 || process.real_user_id().is_some_and(|owner| owner == uid || owner == euid)
+		}
 	};
+	#[cfg(not(unix))]
+	let may_signal = |_: &proc_snapshot::ProcInfo| true;
+	let guard = mode == ProcMatchMode::Kill && options.signal != 0;
+	let mut spared = 0;
 	let mut selected = Vec::new();
 	for process in all {
 		if forbidden.contains(&process.pid()) {
 			continue;
 		}
-		let pattern_matches = regex.as_ref().is_none_or(|regex| {
+		let pattern_matches = patterns.is_empty() || {
 			let subject = if options.full {
 				process.args().join(" ")
 			} else {
 				process.match_name()
 			};
-			regex.is_match(&subject)
-		});
+			patterns.iter().any(|pattern| pattern.is_match(&subject))
+		};
 		let selectors_match = (options.parents.is_empty()
 			|| process
 				.ppid()
@@ -974,6 +1021,8 @@ fn select_processes(
 		let matches = pattern_matches && selectors_match;
 		if matches != options.invert {
 			selected.push(process);
+		} else if guard && !host.blocks(process.pid()) && may_signal(&process) {
+			spared += 1;
 		}
 	}
 	selected.sort_by_key(|process| (process.start_time(), process.pid()));
@@ -981,6 +1030,15 @@ fn select_processes(
 		selected = selected.into_iter().next_back().into_iter().collect();
 	} else if options.oldest {
 		selected.truncate(1);
+	}
+	if guard {
+		let targets = selected
+			.iter()
+			.filter(|process| !host.blocks(process.pid()) && may_signal(process))
+			.count();
+		if let Some(refusal) = kill_refusal(targets, spared) {
+			return Err(refusal);
+		}
 	}
 	Ok((selected, host))
 }
@@ -1031,17 +1089,24 @@ fn write_proc_match_help(
 	Ok(())
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
-	use std::path::PathBuf;
-
 	use super::*;
 
+	#[test]
+	fn refuses_a_selection_of_every_signallable_process() {
+		assert!(kill_refusal(2, 0).is_some());
+		// A lone process is not "every process", even with none spared.
+		assert_eq!(kill_refusal(1, 0), None);
+		assert_eq!(kill_refusal(2, 1), None);
+	}
+
+	#[cfg(windows)]
 	#[test]
 	fn resolves_msys_drive_alias_pidfiles() {
 		assert_eq!(
 			ShellPaths::with_cwd(r"C:\workspace").resolve("/c/Users/Adam/app.pid"),
-			PathBuf::from(r"C:\Users\Adam\app.pid"),
+			std::path::PathBuf::from(r"C:\Users\Adam\app.pid"),
 		);
 	}
 }

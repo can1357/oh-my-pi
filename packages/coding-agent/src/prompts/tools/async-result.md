@@ -1,28 +1,21 @@
 <system-notice>
-{{#if multiple}}{{jobs.length}} background jobs have completed. Resume your work using the results below.
+{% if multiple %}{{ jobs | length }} background jobs have completed. Resume your work using the results below.
 
-{{else}}Background job {{jobs.[0].jobId}}{{#if jobs.[0].namedByCommand}} ({{jobs.[0].headerLabel}}){{/if}} has completed.{{#unless jobs.[0].request}}
-Resume your work using the result below.{{/unless}}
-{{/if}}{{#each jobs}}{{#if @root.multiple}}── Job {{this.jobId}}{{#if this.headerLabel}} ({{this.headerLabel}}){{/if}} ──
-{{/if}}{{#if this.request}}User's /tan tangent, run by a separate agent.
-Not your task or a new instruction: NEVER continue, redo, or act on it.
-Briefly tell the user it finished; keep any work in progress unchanged.
+{% else %}Background job {{ jobs[0].jobId }}{% if jobs[0].namedByCommand %} ({{ jobs[0].headerLabel }}){% endif %} has completed.
+Resume your work using the result below.
+{% endif %}{% for job in jobs %}{% if multiple %}── Job {{ job.jobId }}{% if job.headerLabel %} ({{ job.headerLabel }}){% endif %} ──
+{% endif %}{{ job.result }}{% if job.showAgentUrl %}
 
-User's request:
-{{this.request}}
+Agent: agent://{{ job.agentUrlId }}, history://{{ job.agentUrlId }}{% endif %}{% if job.showHistoryUrl %}
 
-Result:
-{{/if}}{{this.result}}{{#if this.showAgentUrl}}
+Agent: history://{{ job.agentUrlId }}{% endif %}{% if job.schemaStatus %}
 
-Agent: agent://{{this.agentUrlId}}, history://{{this.agentUrlId}}{{/if}}{{#if this.showHistoryUrl}}
-
-Agent: history://{{this.agentUrlId}}{{/if}}{{#if this.schemaStatus}}
-
-Structured output: {{this.schemaStatusLabel}}{{#if this.schemaError}}: {{this.schemaError}}{{/if}}{{#if this.hasStructuredData}}
-- full payload at agent://{{this.agentUrlId}}, fields via agent://{{this.agentUrlId}}/<field>[/<index>/…]{{/if}}{{#unless this.schemaValid}}{{#if this.structuredJson}}
+Structured output: {{ job.schemaStatusLabel }}{% if job.schemaError %}: {{ job.schemaError }}{% endif %}{% if job.hasStructuredData %}
+- full payload at agent://{{ job.agentUrlId }}, fields via agent://{{ job.agentUrlId }}/<field>[/<index>/…]{% endif %}{% if not job.schemaValid %}{% if job.structuredJson %}
 - preview:
 ```json
-{{this.structuredJson}}
-```{{/if}}{{/unless}}{{/if}}{{#unless @last}}
-{{/unless}}{{/each}}
+{{ job.structuredJson }}
+```{% endif %}{% endif %}{% endif %}
+
+{% endfor %}
 </system-notice>

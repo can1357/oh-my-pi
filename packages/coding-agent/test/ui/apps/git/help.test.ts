@@ -11,7 +11,4 @@ test("Git help paints navigation and dismissal with ASCII key names", () => {
 	expect(rows.at(-1)?.trim()).toBe("Esc close");
 });
 
-appSuite({
-	dir: "apps/git-help",
-	mount: () => ({ view: () => GitHelp({ onClose: () => {} }) }),
-});
+appSuite({ dir: "apps/git-help", mount: () => ({ view: () => GitHelp({ onClose: () => {} }) }) });

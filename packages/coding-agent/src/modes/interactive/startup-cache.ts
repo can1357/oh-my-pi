@@ -7,8 +7,8 @@
  * {@link StatusPrediction}).
  *
  * Each row is one JSON payload keyed by project (the resolved cwd) and kind;
- * it is also written under the empty project, so a folder that never ran omp
- * still paints with the user's theme and composer.
+ * unless it is project-scoped, it is also written under the empty project, so
+ * a folder that never ran omp still paints with the user's theme and composer.
  *
  * ```text
  * entries (project TEXT, kind TEXT, value TEXT JSON, PRIMARY KEY (project, kind))
@@ -21,6 +21,7 @@ import type { Database, Statement } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ResizeScrollback } from "@oh-my-pi/pi-tui/driver/index";
+import type { ScreenMode } from "@oh-my-pi/pi-tui/term/backend";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { getComposerCacheDbPath } from "@oh-my-pi/pi-utils/dirs";
 import { isBunTestRuntime } from "@oh-my-pi/pi-utils/env";
@@ -55,6 +56,8 @@ export interface StartupPreferences {
 	readonly autocompleteMaxVisible: number;
 	readonly vim: boolean;
 	readonly imeSafeCursor: boolean;
+	/** `tui.screen`: the first frame draws inline or on the alternate screen. */
+	readonly screen: ScreenMode;
 }
 
 /** What the cache knows for a project. */
@@ -82,6 +85,8 @@ const RESIZE_SCROLLBACK: Record<string, ResizeScrollback> = {
 
 const SYMBOL_PRESETS: Record<string, true> = { unicode: true, nerd: true, ascii: true };
 
+const SCREEN_MODES: Record<string, ScreenMode> = { inline: "inline", fullscreen: "fullscreen" };
+
 function parseJson(value: string | undefined): unknown {
 	if (value === undefined) return undefined;
 	try {
@@ -95,7 +100,8 @@ function parseUi(
 	value: unknown,
 ): { readonly preferences: StartupPreferences; readonly theme: ComposerThemePreferences } | undefined {
 	if (!isRecord(value) || !isRecord(value.preferences) || !isRecord(value.theme)) return undefined;
-	const { quiet, composerShape, resizeScrollback, autocompleteMaxVisible, vim, imeSafeCursor } = value.preferences;
+	const { quiet, composerShape, resizeScrollback, autocompleteMaxVisible, vim, imeSafeCursor, screen } =
+		value.preferences;
 	const scrollback = typeof resizeScrollback === "string" ? RESIZE_SCROLLBACK[resizeScrollback] : undefined;
 	if (
 		typeof quiet !== "boolean" ||
@@ -124,6 +130,8 @@ function parseUi(
 			autocompleteMaxVisible,
 			vim,
 			imeSafeCursor: imeSafeCursor === true,
+			// Caches written before the setting existed start inline.
+			screen: (typeof screen === "string" ? SCREEN_MODES[screen] : undefined) ?? "inline",
 		},
 		theme: { symbolPreset, colorBlindMode, darkTheme, lightTheme } as ComposerThemePreferences,
 	};
@@ -218,13 +226,16 @@ export class StartupCache {
 		this.#put("terminal", cwd, JSON.stringify({ dark: appearance === "dark" }));
 	}
 
-	/** The status bar the next prepaint draws; a failed write only costs that speculation. */
-	writeStatus(cwd: string, status: StatusPrediction): void {
-		this.#put("status", cwd, JSON.stringify(status));
+	/**
+	 * The status bar the next prepaint draws; a failed write only costs that speculation. `local` keeps it out of
+	 * the any-project row, for a prediction that only holds in `cwd`.
+	 */
+	writeStatus(cwd: string, status: StatusPrediction, options?: { readonly local?: boolean }): void {
+		this.#put("status", cwd, JSON.stringify(status), options);
 	}
 
-	#put(kind: EntryKind, cwd: string, json: string): void {
-		const projects = [path.resolve(cwd), ANY_PROJECT];
+	#put(kind: EntryKind, cwd: string, json: string, options?: { readonly local?: boolean }): void {
+		const projects = options?.local ? [path.resolve(cwd)] : [path.resolve(cwd), ANY_PROJECT];
 		if (projects.every(project => this.#known.get(knownKey(kind, project)) === json)) return;
 		try {
 			this.#db.transaction(() => {

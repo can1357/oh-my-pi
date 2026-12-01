@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import {
@@ -9,6 +9,8 @@ import {
 	TempDir,
 	VERSION,
 } from "@oh-my-pi/pi-utils";
+import * as utils from "@oh-my-pi/pi-utils";
+import * as discovery from "../../src/tools/browser/relay/discovery";
 import { syncRelayAfterVerifiedUpdate } from "../../src/cli/update-cli";
 import { findFreeCdpPort } from "../../src/tools/browser/attach";
 import {
@@ -47,7 +49,32 @@ afterEach(async () => {
 	await home.remove();
 });
 
+const install = (folder: string) => installRelayExtension(home.join(folder), { registryFile });
+
+async function startRelay(log?: (message: string) => void) {
+	const port = await findFreeCdpPort();
+	relay = startRelayServer({ port, group: false, installRegistryFile: registryFile, log });
+	return { port, relay };
+}
+
 describe("browser relay install registry", () => {
+	it("discovers a relay only when changed install files need a reload", async () => {
+		const defaultDir = home.join("extension");
+		const registry = spyOn(utils, "getBrowserRelayInstallRegistryFile").mockReturnValue(registryFile);
+		const discover = spyOn(discovery, "discoverRelayEndpoints").mockResolvedValue([]);
+		try {
+			expect(await syncRelayInstalls({ defaultDir, mode: "startup" })).toEqual([]);
+			expect(discover).not.toHaveBeenCalled();
+			await installRelayExtension(defaultDir, { defaultDir });
+			expect(discover).toHaveBeenCalledTimes(1);
+			await installRelayExtension(defaultDir, { defaultDir });
+			expect(discover).toHaveBeenCalledTimes(1);
+		} finally {
+			discover.mockRestore();
+			registry.mockRestore();
+		}
+	});
+
 	it("uses the same registry path across omp profiles", () => {
 		const previous = getActiveProfile();
 		try {
@@ -93,12 +120,8 @@ describe("browser relay install registry", () => {
 	});
 
 	it("syncs stale files, reports a deleted install without recreating it, and skips an already-synced startup", async () => {
-		const installed = await installRelayExtension(home.join("present"), {
-			registryFile,
-		});
-		const missing = await installRelayExtension(home.join("deleted"), {
-			registryFile,
-		});
+		const installed = await install("present");
+		const missing = await install("deleted");
 		await writeRelayExtension(installed, OLD);
 		await fs.rm(missing, { recursive: true });
 
@@ -158,26 +181,15 @@ async function connectExtension(
 
 describe("outdated extension reload", () => {
 	it("publishes every registered stale install before reloading a registered folder's extension, without downgrading newer files", async () => {
-		const first = await installRelayExtension(home.join("work install"), {
-			registryFile,
-		});
-		const second = await installRelayExtension(home.join("home install"), {
-			registryFile,
-		});
-		const newer = await installRelayExtension(home.join("newer install"), {
-			registryFile,
-		});
+		const first = await install("work install");
+		const second = await install("home install");
+		const newer = await install("newer install");
 		await Promise.all([
 			writeRelayExtension(first, OLD),
 			writeRelayExtension(second, OLD),
 			writeRelayExtension(newer, NEWER),
 		]);
-		const port = await findFreeCdpPort();
-		relay = startRelayServer({
-			port,
-			group: false,
-			installRegistryFile: registryFile,
-		});
+		const { port } = await startRelay();
 
 		const { reloaded } = await connectExtension(port, extensionIdForPath(second));
 		await reloaded;
@@ -187,21 +199,13 @@ describe("outdated extension reload", () => {
 	});
 
 	it("rewrites nothing and stays connected for an extension whose ID is no registered folder's", async () => {
-		const dir = await installRelayExtension(home.join("registered"), {
-			registryFile,
-		});
+		const dir = await install("registered");
 		await writeRelayExtension(dir, OLD);
-		const port = await findFreeCdpPort();
 		const stopped = Promise.withResolvers<void>();
 		const logs: string[] = [];
-		relay = startRelayServer({
-			port,
-			group: false,
-			installRegistryFile: registryFile,
-			log(message) {
-				logs.push(message);
-				if (message === "extension update stopped") stopped.resolve();
-			},
+		const { port, relay } = await startRelay(message => {
+			logs.push(message);
+			if (message === "extension update stopped") stopped.resolve();
 		});
 
 		await connectExtension(port, extensionIdForPath(home.join("someone else's folder")));
@@ -212,16 +216,9 @@ describe("outdated extension reload", () => {
 	});
 
 	it("reloads a registered extension running another build than its folder holds, without rewriting the folder", async () => {
-		const dir = await installRelayExtension(home.join("checkout install"), {
-			registryFile,
-		});
+		const dir = await install("checkout install");
 		const script = await Bun.file(path.join(dir, "background.js")).text();
-		const port = await findFreeCdpPort();
-		relay = startRelayServer({
-			port,
-			group: false,
-			installRegistryFile: registryFile,
-		});
+		const { port } = await startRelay();
 
 		const { reloaded } = await connectExtension(port, extensionIdForPath(dir), {
 			ompVersion: VERSION,

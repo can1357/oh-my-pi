@@ -9,7 +9,7 @@
  * timeout.
  */
 import * as path from "node:path";
-import { $env, $flag, isBunTestRuntime, logger, Snowflake } from "@oh-my-pi/pi-utils";
+import { $env, $flag, getSafeProjectCwd, isBunTestRuntime, isRecord, logger, Snowflake } from "@oh-my-pi/pi-utils";
 import { Settings } from "../../config/settings";
 import { registerOnBoard } from "../../daemon/client";
 import {
@@ -21,7 +21,7 @@ import {
 } from "../kernel-base";
 import { type BackendProbeOptions, probeCandidates } from "../probe";
 import { stageRunnerScript } from "../runner-cache";
-import type { ShadowPlan } from "../speculation/types";
+import { indexPreludeSnippets, samePreludeSnippet } from "../prelude-sync";
 import { PYTHON_PRELUDE } from "./prelude";
 import RUNNER_SCRIPT from "./runner.py" with { type: "text" };
 import {
@@ -55,6 +55,9 @@ const STARTUP_TIMEOUT_MS = 10_000;
 const INTERRUPT_ESCALATION_MS = 5_000;
 /** Bounds interrupt escalation plus the three shutdown grace windows before ACP abandons a session. */
 export const PYTHON_KERNEL_CANCEL_BUDGET_MS = INTERRUPT_ESCALATION_MS + 3 * SHUTDOWN_GRACE_MS;
+/** Why {@link PythonKernel.invokeTool} refuses a tool request behind a running cell on Windows. */
+const WINDOWS_BUSY_KERNEL_TOOL_ERROR =
+	"Python kernel-defined tools cannot be served while a Python cell is running on Windows: the kernel reads requests only between cells. Pass `tools` from the model-facing `task` tool instead of from a cell, and do not `wait()` in a cell on subagents that call Python kernel tools.";
 
 const PYTHON_RESERVED_PRELUDE_EXPORTS: Record<string, true> = {
 	__omp_tools__: true,
@@ -94,21 +97,6 @@ export interface PythonPreludeSource {
 	name: string;
 	exports: string[];
 	source: string;
-}
-
-export interface PythonShadowSnapshot {
-	revision: number;
-	values: Readonly<Record<string, unknown>>;
-	digest: string;
-}
-
-export interface PythonShadowPlan extends ShadowPlan {
-	snapshot: PythonShadowSnapshot;
-}
-
-interface PythonKernelExecuteOptions extends KernelExecuteOptions {
-	expectedShadowRevision?: number;
-	expectedShadowDigest?: string;
 }
 
 // Retain definitive results for synchronous capability advertisement. Execution
@@ -190,7 +178,10 @@ async function probePythonKernelAvailability(
 				label: runtime.pythonPath,
 				describeExit: describePythonProbeExit,
 			})),
-			{ cwd, signal: probeOpts?.signal, timeoutMs: probeOpts?.timeoutMs },
+			// A removed session cwd makes posix_spawn fail with ENOENT; spawn from a
+			// directory that still exists. runner.py keeps it when the per-request
+			// chdir into the session cwd fails.
+			{ cwd: getSafeProjectCwd(cwd), signal: probeOpts?.signal, timeoutMs: probeOpts?.timeoutMs },
 		);
 		if (result.ok) {
 			const runtime = runtimes[result.index];
@@ -215,14 +206,35 @@ async function probePythonKernelAvailability(
 	}
 }
 
+/** What {@link PythonKernel.memory} measured. */
+export interface PythonKernelMemory {
+	/** Bytes the runner holds in RAM, compressed or swapped out: macOS physical footprint, Linux resident plus swap, Windows private bytes. */
+	footprintBytes: number;
+	/** Set when the runner released memory first: caches it cleared, and its footprint afterwards. */
+	released?: { caches: number; footprintBytes: number };
+}
+
+function parseMemoryReply(reply: unknown): PythonKernelMemory | undefined {
+	if (!isRecord(reply) || typeof reply.footprint !== "number") return undefined;
+	const memory: PythonKernelMemory = { footprintBytes: reply.footprint };
+	const released = reply.released;
+	if (isRecord(released) && typeof released.caches === "number" && typeof released.footprint === "number") {
+		memory.released = { caches: released.caches, footprintBytes: released.footprint };
+	}
+	return memory;
+}
+
 /** {@link PythonKernel.start} options. */
 export interface PythonKernelStartOptions extends KernelStartOptions {
 	/** Agent session the kernel process is listed under on the daemon board. */
 	sessionId?: string;
 }
 
-export class PythonKernel extends BaseKernel<PythonKernelExecuteOptions> {
+export class PythonKernel extends BaseKernel {
 	#installedPreludes = new Map<string, PythonPreludeSource>();
+	#uses = 0;
+	/** Cells submitted via {@link execute} that have not settled; see {@link invokeTool} for why Windows needs it. */
+	#runningCells = 0;
 
 	/** @param pythonPath Interpreter executable this kernel runs on; reported as the runtime in eval state. */
 	private constructor(
@@ -245,14 +257,44 @@ export class PythonKernel extends BaseKernel<PythonKernelExecuteOptions> {
 					env: opts?.env,
 					silent: opts?.silent ?? false,
 					storeHistory: opts?.storeHistory ?? !(opts?.silent ?? false),
-					expectedShadowRevision: opts?.expectedShadowRevision,
-					expectedShadowDigest: opts?.expectedShadowDigest,
 				}),
 		});
 	}
 
-	/** Describe or invoke a tool defined in this retained Python kernel; cancelling it cancels an async tool's coroutine. */
+	/** Cells and kernel-tool calls submitted so far; a change between two reads means the kernel was used. */
+	get uses(): number {
+		return this.#uses;
+	}
+
+	override async execute(code: string, options?: KernelExecuteOptions): Promise<KernelExecuteResult> {
+		this.#uses++;
+		this.#runningCells++;
+		try {
+			return await super.execute(code, options);
+		} finally {
+			this.#runningCells--;
+		}
+	}
+
+	/**
+	 * Describe or invoke a tool defined in this retained Python kernel; cancelling it cancels an async tool's coroutine.
+	 *
+	 * On Windows the runner reads its control channel only between requests (`_serve_windows` in runner.py), so a
+	 * tool request written behind a running cell is not read until that cell settles. When the cell is itself waiting
+	 * on the request — `task`/`agent()`/`workpool()` with `tools` resolving names, or `wait()` on a subagent calling a
+	 * kernel tool — it never settles. Such requests fail immediately instead of deadlocking.
+	 */
 	async invokeTool(request: PythonToolRequest, options?: KernelExecuteOptions): Promise<KernelExecuteResult> {
+		this.#uses++;
+		if (process.platform === "win32" && this.#runningCells > 0) {
+			return {
+				status: "error",
+				error: { name: "PythonKernelBusyError", value: WINDOWS_BUSY_KERNEL_TOOL_ERROR, traceback: [] },
+				cancelled: false,
+				timedOut: false,
+				stdinRequested: false,
+			};
+		}
 		const id = options?.id ?? Snowflake.next();
 		return await this.submitRequest(
 			id,
@@ -262,51 +304,41 @@ export class PythonKernel extends BaseKernel<PythonKernelExecuteOptions> {
 		);
 	}
 
+	/**
+	 * Measure the runner's memory without counting as a use. With `releaseAboveBytes`, a runner above that
+	 * footprint with no cell or tool call in flight first clears the `functools` caches of functions defined in
+	 * cells, collects garbage and trims the heap. Resolves `undefined` when the platform reports no footprint, or
+	 * the runner fails or misses `timeoutMs`; throws when the kernel is not running.
+	 */
+	async memory(options: { releaseAboveBytes?: number; timeoutMs: number }): Promise<PythonKernelMemory | undefined> {
+		const id = Snowflake.next();
+		const result = await this.submitRequest(
+			id,
+			JSON.stringify({ type: "memory", id, releaseAbove: options.releaseAboveBytes }),
+			{ timeoutMs: options.timeoutMs },
+		);
+		if (result.status !== "ok" || result.cancelled) return undefined;
+		return parseMemoryReply(result.reply);
+	}
+
 	/** Synchronize enabled capability snippets before the next user cell. */
 	async syncPreludes(
 		preludes: readonly PythonPreludeSource[],
 		signal: AbortSignal | undefined,
 		timeoutMs: number,
 	): Promise<void> {
-		const desired = new Map<string, PythonPreludeSource>();
-		const exportOwners = new Map<string, string>();
-		for (const prelude of preludes) {
-			if (desired.has(prelude.name)) throw new Error(`Duplicate eval prelude name: ${prelude.name}`);
-			for (const name of prelude.exports) {
-				if (Object.hasOwn(PYTHON_RESERVED_PRELUDE_EXPORTS, name)) {
-					throw new Error(`Eval prelude ${prelude.name} cannot replace reserved global ${name}`);
-				}
-				const owner = exportOwners.get(name);
-				if (owner) throw new Error(`Eval preludes ${owner} and ${prelude.name} both export ${name}`);
-				exportOwners.set(name, prelude.name);
-			}
-			desired.set(prelude.name, prelude);
-		}
+		const desired = indexPreludeSnippets(preludes, name => Object.hasOwn(PYTHON_RESERVED_PRELUDE_EXPORTS, name));
 
 		const removedExports: string[] = [];
 		const changed: PythonPreludeSource[] = [];
 		for (const [name, installed] of this.#installedPreludes) {
 			const next = desired.get(name);
-			if (
-				next &&
-				next.source === installed.source &&
-				next.exports.length === installed.exports.length &&
-				next.exports.every((value, index) => value === installed.exports[index])
-			) {
-				continue;
-			}
+			if (next && samePreludeSnippet(next, installed)) continue;
 			removedExports.push(...installed.exports);
 		}
 		for (const [name, prelude] of desired) {
 			const installed = this.#installedPreludes.get(name);
-			if (
-				installed &&
-				prelude.source === installed.source &&
-				prelude.exports.length === installed.exports.length &&
-				prelude.exports.every((value, index) => value === installed.exports[index])
-			) {
-				continue;
-			}
+			if (installed && samePreludeSnippet(prelude, installed)) continue;
 			changed.push(prelude);
 		}
 		if (removedExports.length === 0 && changed.length === 0) return;
@@ -361,12 +393,16 @@ export class PythonKernel extends BaseKernel<PythonKernelExecuteOptions> {
 		// UTF-8 mode: text-mode subprocess pipes otherwise decode with the ANSI code page on
 		// Windows, and a decode error in CPython's pipe reader thread yields `stdout=None`.
 		spawnEnv.PYTHONUTF8 = "1";
+		// macOS malloc keeps freed large blocks dirty in its large cache, so neither `del` nor a
+		// memory release would shrink the footprint; an explicit setting in the environment wins.
+		if (process.platform === "darwin") spawnEnv.MallocLargeCache ??= "0";
 
 		const scriptPath = await stageRunnerScript("omp-python-runner", "py", RUNNER_SCRIPT);
 		const kernel = new PythonKernel(Snowflake.next(), runtime.pythonPath);
 
 		const proc = Bun.spawn([runtime.pythonPath, "-u", scriptPath], {
-			cwd: options.cwd,
+			// See probePythonKernelAvailability: survive a removed session cwd.
+			cwd: getSafeProjectCwd(options.cwd),
 			detached: shouldDetachKernel(process.platform),
 			env: spawnEnv,
 			stdin: "pipe",
@@ -402,59 +438,6 @@ export class PythonKernel extends BaseKernel<PythonKernelExecuteOptions> {
 			throw err;
 		}
 	}
-
-	/**
-	 * Captures the runner's JSON-safe user namespace only when no Python cell is
-	 * executing. Ineligible or malformed responses deliberately fall back.
-	 */
-	async snapshotUserNamespace(timeoutMs?: number): Promise<PythonShadowSnapshot | null> {
-		const id = Snowflake.next();
-		const frame = await this.requestControl(JSON.stringify({ type: "shadow_snapshot", id }), id, timeoutMs);
-		if (
-			frame.type !== "shadow_snapshot" ||
-			frame.eligible !== true ||
-			typeof frame.revision !== "number" ||
-			typeof frame.digest !== "string"
-		) {
-			return null;
-		}
-		return { revision: frame.revision, digest: frame.digest, values: Object.freeze(frame.values ?? {}) };
-	}
-
-	/** Projects a candidate against an already-running, idle Python kernel. */
-	async shadowPlan(code: string, timeoutMs?: number): Promise<PythonShadowPlan | null> {
-		const id = Snowflake.next();
-		const frame = await this.requestControl(JSON.stringify({ type: "shadow_plan", id, code }), id, timeoutMs);
-		if (
-			frame.type !== "shadow_plan" ||
-			frame.eligible !== true ||
-			typeof frame.revision !== "number" ||
-			typeof frame.digest !== "string" ||
-			!Array.isArray(frame.operations)
-		) {
-			return null;
-		}
-		return {
-			snapshot: { revision: frame.revision, digest: frame.digest, values: Object.freeze(frame.values ?? {}) },
-			operations: frame.operations,
-			...(frame.controls && frame.controls.length > 0 ? { controls: frame.controls } : {}),
-			...(frame.barrier ? { barrier: frame.barrier } : {}),
-		};
-	}
-
-	/** Atomically starts a cell only if its retained shadow snapshot is still current. */
-	async executeIfSnapshotMatches(
-		code: string,
-		snapshot: Pick<PythonShadowSnapshot, "revision" | "digest">,
-		options?: KernelExecuteOptions,
-	): Promise<KernelExecuteResult | null> {
-		const result = await this.execute(code, {
-			...options,
-			expectedShadowRevision: snapshot.revision,
-			expectedShadowDigest: snapshot.digest,
-		});
-		return result.admissionRejected ? null : result;
-	}
 }
 
 function buildInitScript(cwd: string, env?: Record<string, string | undefined>): string {
@@ -463,7 +446,6 @@ function buildInitScript(cwd: string, env?: Record<string, string | undefined>):
 	return [
 		"import os, sys",
 		`__omp_cwd = ${JSON.stringify(cwd)}`,
-		"os.chdir(__omp_cwd)",
 		`__omp_env = ${JSON.stringify(envPayload)}`,
 		"for __omp_key, __omp_val in __omp_env.items():\n    os.environ[__omp_key] = __omp_val",
 		"if __omp_cwd not in sys.path:\n    sys.path.insert(0, __omp_cwd)",

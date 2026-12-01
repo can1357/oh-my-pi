@@ -1,15 +1,3 @@
-/**
- * Repeated `wait` calls must not stack "waiting on N jobs" frames in the
- * transcript: a wait whose watched jobs are all still running stays
- * displaceable and the next `wait` call replaces it — one persistent wait.
- *
- * Contracts under test:
- *  - displaceableBy: a waiting-poll result (and a successful todo snapshot) is
- *    displaceable until sealed; anything else is not.
- *  - EventController: a follow-up `wait` call removes the tracked waiting
- *    poll from the transcript; any other tool seals it in place.
- *  - UiHelpers.renderSessionContext: replay collapses the same runs.
- */
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { resetSettingsForTest, Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -18,8 +6,13 @@ import { cfgDisplayShowTokenUsage } from "@oh-my-pi/pi-coding-agent/modes/settin
 import type { InteractiveModeContext, PendingTool } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { displaceableBy } from "@oh-my-pi/pi-coding-agent/modes/utils/displaceable";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
+import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { SessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { isSettled } from "@oh-my-pi/pi-tui";
+import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
+import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
+import { PLAIN_THEME } from "@oh-my-pi/pi-tui/theme/plain";
+import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { createInteractiveModeContext, renderTranscript } from "./helpers/interactive-mode-context";
 
 type JobStatus = "running" | "completed" | "failed" | "cancelled";
@@ -42,7 +35,8 @@ function pollResult(statuses: JobStatus[], extra: { cancelled?: boolean; isError
 	};
 }
 
-function todoResult(items = ["investigate", "fix"]) {
+/** A one-phase todo snapshot; `completed` tasks are done by this update (its card strikes them through). */
+function todoResult(items = ["investigate", "fix"], completed: readonly string[] = []) {
 	return {
 		content: [{ type: "text" as const, text: "" }],
 		details: {
@@ -51,11 +45,18 @@ function todoResult(items = ["investigate", "fix"]) {
 					name: "Workflow",
 					tasks: items.map((content, index) => ({
 						content,
-						status: index === 0 ? ("in_progress" as const) : ("pending" as const),
+						status: completed.includes(content)
+							? ("completed" as const)
+							: index === 0
+								? ("in_progress" as const)
+								: ("pending" as const),
 					})),
 				},
 			],
 			storage: "memory" as const,
+			...(completed.length > 0
+				? { completedTasks: completed.map(content => ({ phase: "Workflow", content })) }
+				: {}),
 		},
 	};
 }
@@ -121,6 +122,51 @@ async function run(
 
 const shown = (fixture: Fixture, tool: PendingTool) => fixture.ctx.shell.transcript.blocks().includes(tool.block);
 
+/** The plain theme with struck text marked `~text~` (the plain one draws it unstyled). */
+const STRIKE_THEME: Theme = {
+	...PLAIN_THEME,
+	style: (tokens, text) => (tokens?.split(" ").includes("strike") ? `~${text}~` : PLAIN_THEME.style(tokens, text)),
+};
+
+/** A 12-row terminal drawing the fixture's transcript; `replays` counts scrollback rewrites. */
+function attachTerminal(fixture: Fixture) {
+	const transcript = fixture.ctx.shell.transcript;
+	const term = createTestTerminal(() => ({ main: transcript.nodes }), {
+		columns: 80,
+		rows: 12,
+		theme: STRIKE_THEME,
+		separator: transcript.separator,
+	});
+	let replays = 0;
+	transcript.attach({
+		retired: node => term.backend.retired(node),
+		contentInHistory: node => term.backend.contentInHistory(node),
+		replayHistory: () => replays++,
+		redescribe: () => {},
+	});
+	return {
+		term,
+		replays: () => replays,
+		[Symbol.dispose]() {
+			transcript.attach(undefined);
+			term.dispose();
+		},
+	};
+}
+
+/** Run `count` bash calls printing `out-<i>`: more than the 12-row terminal holds. */
+async function runOutputs(fixture: Fixture, count: number): Promise<void> {
+	for (let i = 0; i < count; i++) {
+		await run(
+			fixture,
+			`bash-${i}`,
+			"bash",
+			{ command: `echo ${i}` },
+			{ content: [{ type: "text", text: `out-${i}` }] },
+		);
+	}
+}
+
 describe("wait and todo displacement", () => {
 	let fixture: Fixture;
 
@@ -134,6 +180,7 @@ describe("wait and todo displacement", () => {
 	afterEach(() => {
 		// Seal everything so displaceable cards' spinners never leak into later files.
 		for (const tool of fixture.created.splice(0)) tool.seal();
+		vi.useRealTimers();
 		vi.restoreAllMocks();
 		resetSettingsForTest();
 	});
@@ -148,18 +195,11 @@ describe("wait and todo displacement", () => {
 		expect(renderTranscript(fixture.ctx).join("\n")).toContain("waiting on 2 jobs");
 	});
 
-	it("does not make a poll that observed a settled job displaceable", async () => {
-		const poll = await run(fixture, "t1", "wait", {}, pollResult(["completed", "running"]));
-		expect(displaceableBy(poll)).toBeUndefined();
-	});
-
-	it("does not make a poll that carried cancel outcomes or an error displaceable", async () => {
-		const cancelled = await run(fixture, "t1", "wait", {}, pollResult(["running"], { cancelled: true }));
-		expect(displaceableBy(cancelled)).toBeUndefined();
-
-		const errored = await run(fixture, "t2", "wait", {}, pollResult(["running"], { isError: true }));
-		expect(displaceableBy(errored)).toBeUndefined();
-	});
+	it.each([{ cancelled: true }, { isError: true }])("wait outcome %p is never displaceable", extra =>
+		run(fixture, "t1", "wait", {}, pollResult(["running"], extra)).then(tool =>
+			expect(displaceableBy(tool)).toBeUndefined(),
+		),
+	);
 
 	it("keeps a successful todo snapshot displaceable until sealed", async () => {
 		const todo = await run(fixture, "todo-1", "todo", { op: "view" }, todoResult());
@@ -214,21 +254,7 @@ describe("wait and todo displacement", () => {
 		expect(isSettled(poll.block.node)).toBe(true);
 	});
 
-	it("removes the previous todo snapshot when a later todo update lands in the same turn", async () => {
-		const first = await run(fixture, "todo-1", "todo", { op: "view" }, todoResult(["plan", "read"]));
-		const bash = await start(fixture, "bash-1", "bash", { command: "true" });
-		expect(shown(fixture, first)).toBe(true);
-		expect(shown(fixture, bash)).toBe(true);
-
-		const second = await run(fixture, "todo-2", "todo", { op: "view" }, todoResult(["fix", "test"]));
-
-		expect(shown(fixture, first)).toBe(false);
-		expect(shown(fixture, bash)).toBe(true);
-		expect(shown(fixture, second)).toBe(true);
-		expect(displaceableBy(first)).toBeUndefined();
-	});
-
-	it("displaces a prior todo snapshot only once a streamed second todo lands a successful result", async () => {
+	it.each([true, false])("displaces the prior snapshot only if the streamed follow-up succeeds: %p", async success => {
 		const first = await start(fixture, "todo-1", "todo", { op: "view" });
 		// The second call's card already streamed in before the first one finished.
 		const second = fixture.ctx.presentToolCall({
@@ -256,29 +282,130 @@ describe("wait and todo displacement", () => {
 		expect(shown(fixture, first)).toBe(true);
 		expect(displaceableBy(first)).toBe("todo");
 
-		await end(fixture, "todo-2", "todo", todoResult(["fix", "test"]));
+		await end(
+			fixture,
+			"todo-2",
+			"todo",
+			success
+				? todoResult(["fix", "test"])
+				: {
+						content: [{ type: "text", text: "Phase missing" }],
+						isError: true,
+					},
+		);
 
-		expect(shown(fixture, first)).toBe(false);
+		expect(shown(fixture, first)).toBe(!success);
+		expect(displaceableBy(first)).toBe(success ? undefined : "todo");
 		expect(shown(fixture, second)).toBe(true);
 		expect(shown(fixture, bash)).toBe(true);
 	});
 
-	it("keeps the prior todo snapshot when a follow-up todo errors", async () => {
+	it("keeps a todo snapshot already in scrollback when a later todo update lands", async () => {
+		using attached = attachTerminal(fixture);
+		const { term, replays } = attached;
 		const first = await run(fixture, "todo-1", "todo", { op: "view" }, todoResult(["plan", "read"]));
-		const errored = await run(
-			fixture,
-			"todo-2",
-			"todo",
-			{ op: "view" },
-			{
-				content: [{ type: "text", text: "Phase missing" }],
-				isError: true,
-			},
-		);
+		await runOutputs(fixture, 8);
+		term.render();
+		const second = await run(fixture, "todo-2", "todo", { op: "view" }, todoResult(["fix", "test"]));
+		term.render();
 
+		// Removing it would rewrite all of scrollback; it stays as history instead.
 		expect(shown(fixture, first)).toBe(true);
-		expect(shown(fixture, errored)).toBe(true);
-		expect(displaceableBy(first)).toBe("todo");
+		expect(shown(fixture, second)).toBe(true);
+		expect(replays()).toBe(0);
+		expect(term.history().map(stripEscapes).join("\n")).toContain("plan");
+		const rows = [...term.history().map(stripEscapes), ...term.screen()].join("\n");
+		for (let i = 0; i < 8; i++) expect(rows).toContain(`out-${i}`);
+	});
+
+	it.each([true, false])("retains the completed strike in scrollback, with live paint=%p", async painted => {
+		vi.useFakeTimers();
+		using attached = attachTerminal(fixture);
+		const { term } = attached;
+		const todo = await run(fixture, "todo-1", "todo", { op: "done" }, todoResult(["plan", "read"], ["plan"]));
+		if (painted) {
+			term.render();
+			expect(term.screen().find(line => line.includes("plan"))).not.toContain("~");
+			term.tick(2_000);
+			expect(term.screen().find(line => line.includes("plan"))).toContain("~plan~");
+			expect(isSettled(todo.block.node)).toBe(false);
+		}
+		await runOutputs(fixture, 8);
+		if (painted) {
+			term.render();
+			expect(term.backend.retired(todo.block.node)).toBe(false);
+		}
+		vi.advanceTimersByTime(2_000);
+		term.render();
+		expect(term.history().join("\n")).toContain("~plan~");
+	});
+
+	it("lets replies after a todo card hidden with tool activity reach scrollback at once", async () => {
+		vi.useFakeTimers();
+		fixture.ctx.toolActivity = "hidden";
+		using attached = attachTerminal(fixture);
+		const { term } = attached;
+		await run(fixture, "todo-1", "todo", { op: "done" }, todoResult(["plan", "read"], ["plan"]));
+		// The hidden card draws no strike: holding it live would keep every reply off scrollback.
+		for (let i = 0; i < 12; i++) {
+			const message = { ...assistantCalls([]), content: [{ type: "text", text: `reply-${i}` }] } as AgentMessage;
+			await fixture.controller.handleEvent({ type: "message_start", message });
+			await fixture.controller.handleEvent({ type: "message_end", message });
+		}
+		term.render();
+		expect(term.history().join("\n")).toContain("reply-0");
+	});
+
+	it("keeps a todo snapshot a later update left in scrollback across a transcript rebuild", async () => {
+		using attached = attachTerminal(fixture);
+		const { term } = attached;
+		const helpers = new UiHelpers(fixture.ctx);
+		fixture.ctx.addMessageToChat = helpers.addMessageToChat.bind(helpers);
+		fixture.ctx.eventController = fixture.controller;
+		// Displaced while still on screen: gone live, and gone after the rebuild.
+		await run(fixture, "todo-0", "todo", { op: "view" }, todoResult(["draft"]));
+		// Streamed before its id (the provider fills it in later): the card keeps the placeholder
+		// id it was created with, while the call completes, and persists, as `todo-1`.
+		const streamed = (id: string) => assistantCalls([todoCall(id)]);
+		await fixture.controller.handleEvent({ type: "message_start", message: assistantCalls([]) });
+		await fixture.controller.handleEvent({
+			type: "message_update",
+			message: streamed(""),
+			assistantMessageEvent: { type: "toolcall_start", contentIndex: 0, partial: streamed("") },
+		} as Extract<AgentSessionEvent, { type: "message_update" }>);
+		await fixture.controller.handleEvent({
+			type: "message_update",
+			message: streamed("todo-1"),
+			assistantMessageEvent: {
+				type: "toolcall_delta",
+				contentIndex: 0,
+				delta: "{}",
+				partial: streamed("todo-1"),
+			},
+		} as Extract<AgentSessionEvent, { type: "message_update" }>);
+		await run(fixture, "todo-1", "todo", { op: "view" }, todoResult(["plan", "read"]));
+		await runOutputs(fixture, 8);
+		term.render();
+		// In scrollback when the next update lands: it stays there.
+		await run(fixture, "todo-2", "todo", { op: "view" }, todoResult(["fix", "test"]));
+
+		// An in-place rebuild (`/shake`, a display setting) replays the session's messages.
+		fixture.ctx.shell.transcript.retain(new Set());
+		helpers.renderSessionContext({
+			messages: [
+				assistantCalls([todoCall("todo-0")]),
+				toolResult("todo-0", "todo", todoResult(["draft"])),
+				assistantCalls([todoCall("todo-1")]),
+				toolResult("todo-1", "todo", todoResult(["plan", "read"])),
+				assistantCalls([todoCall("todo-2")]),
+				toolResult("todo-2", "todo", todoResult(["fix", "test"])),
+			],
+		} as SessionContext);
+
+		const rows = renderTranscript(fixture.ctx).join("\n");
+		expect(rows).not.toContain("draft");
+		expect(rows).toContain("plan");
+		expect(rows).toContain("fix");
 	});
 
 	it("does not displace a poll that observed completions", async () => {
@@ -309,6 +436,8 @@ const assistantCalls = (calls: { id: string; name: string; arguments: unknown }[
 		usage: usage(input),
 		timestamp: Date.now(),
 	}) as AgentMessage;
+
+const todoCall = (id: string) => ({ id, name: "todo", arguments: { op: "view" } });
 
 const toolResult = (toolCallId: string, toolName: string, result: { content: unknown[]; details?: unknown }) =>
 	({
@@ -367,10 +496,7 @@ describe("UiHelpers.renderSessionContext collapses repeated todo snapshots", () 
 		const { ctx, helpers } = replayContext();
 		helpers.renderSessionContext({
 			messages: [
-				assistantCalls([
-					{ id: "todo-1", name: "todo", arguments: { op: "view" } },
-					{ id: "todo-2", name: "todo", arguments: { op: "view" } },
-				]),
+				assistantCalls([todoCall("todo-1"), todoCall("todo-2")]),
 				toolResult("todo-1", "todo", todoResult(["plan", "read"])),
 				toolResult("todo-2", "todo", todoResult(["fix", "test"])),
 			],
@@ -391,10 +517,7 @@ describe("UiHelpers.renderSessionContext collapses repeated todo snapshots", () 
 		const inherit = vi.spyOn(eventController, "inheritDisplaceableTodo");
 
 		helpers.renderSessionContext({
-			messages: [
-				assistantCalls([{ id: "todo-1", name: "todo", arguments: { op: "view" } }]),
-				toolResult("todo-1", "todo", todoResult(["plan", "read"])),
-			],
+			messages: [assistantCalls([todoCall("todo-1")]), toolResult("todo-1", "todo", todoResult(["plan", "read"]))],
 		} as SessionContext);
 
 		// Mid-turn rebuild hands the live tail back so a follow-up `todo` event

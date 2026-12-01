@@ -28,8 +28,10 @@ import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { type Accessor, computed, type Signal, signal } from "@oh-my-pi/pi-tui";
 import { getActiveProfile, getProjectDir } from "@oh-my-pi/pi-utils";
 import type { AgentViewSession } from "../../session/agent-session-handle";
+import { type AiuTotals, sessionAiu } from "../../session/aiu-billing";
 import { latestJobWidget } from "../../tools/details/job-widget";
-import { BRAND_FADE_MS, type StatusFacts, type StatusLineSettings } from "../../ui/status/facts";
+import { BRAND_FADE_MS, type StatusFacts, type StatusLineSettings, statusModel } from "../../ui/status/facts";
+import { effectiveStatusSettings } from "../../ui/status/segments";
 import type { CollabStatus, StatusLineModel } from "../types";
 import { statusLineHost } from "../status-line-host";
 import type { LoopConditionConfig, LoopLimitRuntime } from "../view-model/status-line/loop";
@@ -103,6 +105,8 @@ export interface StatusModes {
 	recording?: boolean;
 	pinned?: boolean;
 	subagentTreeCost?: number;
+	/** AI credits of the subagent tree, from the same roll-up as {@link subagentTreeCost}. */
+	subagentTreeAiu?: AiuTotals;
 	vibeWorkerTokenRate?: () => number | null;
 }
 
@@ -162,6 +166,8 @@ export class SessionStatusLine implements StatusLineModel {
 	/** Pays an owed read once {@link VCS_READ_INTERVAL_MS} has passed. */
 	#vcsTimer: NodeJS.Timeout | undefined;
 	#vcsInFlight = false;
+	/** Whether the last git/jj read asked for the branch's pull request. */
+	#vcsReadWantsPr = false;
 	#vcsGeneration = 0;
 	/** The terminal reads and shows this session's checkout itself (Tern): no git/jj read and no `gh` here. */
 	#checkoutHomed = false;
@@ -183,8 +189,14 @@ export class SessionStatusLine implements StatusLineModel {
 	#onPullRequest: ((pr: { number: number; url: string } | undefined) => void) | undefined;
 	#lastPr: { number: number; url: string } | undefined;
 	#disposed = false;
+	readonly #live: Signal<boolean>;
 
 	readonly settings: Accessor<StatusLineSettings> = computed(() => ({ ...this.#saved(), ...this.#preview() }));
+	/** Segment ids the bar renders: a built-in preset's lists, not the stored custom ones (#20911). */
+	readonly #segments = computed(() => {
+		const { leftSegments, rightSegments } = effectiveStatusSettings(this.settings());
+		return [...leftSegments, ...rightSegments];
+	});
 
 	readonly #sessionFacts = computed(() => this.#buildSessionFacts());
 	readonly #context = computed((previous: StatusFacts["context"] | undefined) => this.#readContext(previous));
@@ -207,7 +219,7 @@ export class SessionStatusLine implements StatusLineModel {
 		this.#toolRevision();
 		const session = this.#session;
 		const model = session.state.model ?? session.model;
-		this.#syncUsage(model?.provider, model?.id);
+		if (this.#live()) this.#syncUsage(model?.provider, model?.id);
 		return session.getAnthropicSlowModeLabel();
 	});
 	readonly #speculation = computed(() => {
@@ -246,7 +258,6 @@ export class SessionStatusLine implements StatusLineModel {
 		const sessionFacts = this.#sessionFacts();
 		const context = this.#context();
 		const boundaries = this.#boundaries();
-		const settings = this.settings();
 		const slowModeLabel = this.#accountLabel();
 		return {
 			...sessionFacts,
@@ -256,16 +267,23 @@ export class SessionStatusLine implements StatusLineModel {
 			...(slowModeLabel ? { slowModeLabel } : {}),
 			speculation: this.#speculation(),
 			tokensPerSecond: this.#rate(),
-			...(settings.leftSegments?.includes("cache") || settings.rightSegments?.includes("cache")
+			...(this.#segments().includes("cache")
 				? { promptCache: this.#session.getPromptCacheStatus?.(sessionFacts.now, context.tokens) }
 				: {}),
 		};
 	});
 
-	constructor(session: AgentViewSession) {
+	constructor(session: AgentViewSession, options?: { deferStartupReads?: boolean }) {
 		this.#session = session;
+		this.#live = signal(!options?.deferStartupReads);
 		this.#saved = signal(statusLineHost.getSettings());
 		this.#attach(session);
+		this.#syncClock();
+	}
+
+	/** Start reading context, checkout and account usage once startup can spare the event loop. */
+	finishStartup(): void {
+		this.#live.set(true);
 	}
 
 	/** Called with the first PR the active branch resolves to (terminal title). */
@@ -444,11 +462,15 @@ export class SessionStatusLine implements StatusLineModel {
 		this.#autoCompact.set(enabled);
 	}
 
-	/** The cwd moved: drop VCS state for the old checkout. */
-	applyCwdChange(): void {
+	/** The cwd or child-repository policy changed: discard facts and reads for the old checkout. */
+	invalidateVcs(): void {
 		this.#vcsGeneration++;
 		this.#vcs.set(undefined);
 		this.#vcsStale = true;
+		if (this.#lastPr) {
+			this.#lastPr = undefined;
+			this.#onPullRequest?.(undefined);
+		}
 		this.refresh();
 	}
 
@@ -540,8 +562,7 @@ export class SessionStatusLine implements StatusLineModel {
 
 	/** Tick the wall clock once a second while a segment shows time or a turn's active window is open. */
 	#syncClock(): void {
-		const settings = this.settings();
-		const segments = [...(settings.leftSegments ?? []), ...(settings.rightSegments ?? [])];
+		const segments = this.#segments();
 		const needs =
 			segments.includes("time") ||
 			(segments.includes("time_spent") && this.#meter().since !== undefined) ||
@@ -561,11 +582,12 @@ export class SessionStatusLine implements StatusLineModel {
 		this.#streamRevision();
 		const session = this.#session;
 		const model = session.state.model ?? session.model;
-		const usage = session.getContextUsage();
+		const live = this.#live();
+		const usage = live ? session.getContextUsage() : undefined;
 		let contextWindow = usage?.contextWindow ?? model?.contextWindow ?? 0;
 		let tokens = usage?.tokens ?? 0;
 		let percent: number | null =
-			usage?.percent === null || contextWindow === 0 ? null : (tokens / contextWindow) * 100;
+			!live || usage?.percent === null || contextWindow === 0 ? null : (tokens / contextWindow) * 100;
 		const collab = this.#collab();
 		const override = collab?.stateOverride?.contextUsage;
 		if (override) {
@@ -573,19 +595,22 @@ export class SessionStatusLine implements StatusLineModel {
 			tokens = override.tokens ?? tokens;
 			percent = override.percent ?? percent;
 		}
-		return previous?.tokens === tokens && previous.window === contextWindow && previous.percent === percent
+		const compactions = session.sessionManager.getCompactionCount();
+		return previous?.tokens === tokens &&
+			previous.window === contextWindow &&
+			previous.percent === percent &&
+			(previous.compactions ?? 0) === compactions
 			? previous
-			: { tokens, window: contextWindow, percent };
+			: { tokens, window: contextWindow, percent, ...(compactions > 0 ? { compactions } : {}) };
 	}
 
 	#buildSessionFacts(): SessionFacts {
 		this.#revision();
 		const now = this.#clock();
 		const session = this.#session;
-		const settings = this.settings();
 		const modes = this.#modes();
 		const model = session.state.model ?? session.model;
-		const segments = [...(settings.leftSegments ?? []), ...(settings.rightSegments ?? [])];
+		const segments = this.#segments();
 		const stats = session.sessionManager.getUsageStatistics();
 		const collab = this.#collab();
 		const autoCompact = this.#autoCompact();
@@ -593,33 +618,35 @@ export class SessionStatusLine implements StatusLineModel {
 		const advisorOverview = session.getAdvisorStatusOverview?.();
 		const advisorStatuses = advisorOverview?.configured ? advisorOverview.advisors.map(a => a.status) : [];
 		const advisorCost = session.getAdvisorCost();
+		// Own calls plus the subagent tree, pushed with its dollars so the tree is summed once.
+		const aiu = sessionAiu(
+			{ nano: stats.aiuNano ?? 0, unknownCalls: stats.aiuUnknownCalls ?? 0 },
+			this.#focusedAgentId === undefined ? modes.subagentTreeAiu : undefined,
+		);
 		const vcsFacts = this.#vcsFacts(segments);
 		const goal = modes.goal ? session.getGoalModeState()?.goal : undefined;
 		const thinkingLevel = session.state.thinkingLevel;
 		const sessionManager = session.sessionManager;
+		const forkBaseline = sessionManager.getForkBaseline();
 		const subagents = this.#subagents();
 		const turnStartedAt = this.#meter().since;
 		const activeMs = this.activeMs(now);
 		this.#syncPricingTimer(segments.includes("cost") ? model?.cost : undefined, now);
+		const fastTier =
+			model && session.isFastModeActive()
+				? session.effectiveServiceTier(model) === "ultrafast"
+					? "ultrafast"
+					: "priority"
+				: undefined;
 
 		return {
-			...(model
-				? {
-						model: {
-							id: model.id,
-							...(model.name ? { name: model.name } : {}),
-							...(model.provider ? { provider: model.provider } : {}),
-							thinking: model.thinking !== undefined,
-							...(model.contextWindow ? { contextWindow: model.contextWindow } : {}),
-						},
-					}
-				: {}),
+			...(model ? { model: statusModel(model) } : {}),
 			...(thinkingLevel ? { thinkingLevel } : {}),
 			...(session.isAutoThinking ? { autoThinking: true } : {}),
 			...(session.isAutoThinking && session.autoResolvedThinkingLevel()
 				? { autoResolvedLevel: session.autoResolvedThinkingLevel() }
 				: {}),
-			...(session.isFastModeActive() ? { fastMode: true } : {}),
+			...(fastTier ? { fastTier } : {}),
 			...(advisorStatuses.length > 0
 				? {
 						advisor: {
@@ -649,11 +676,13 @@ export class SessionStatusLine implements StatusLineModel {
 				premiumRequests: stats.premiumRequests,
 				cost: stats.cost,
 				subagentCost: stats.subagentCost,
+				...(aiu ? { aiu } : {}),
 			},
 			usingSubscription: model ? session.modelRegistry.isUsingSubscription(model) : false,
 			...(this.#focusedAgentId === undefined && modes.subagentTreeCost
 				? { subagentTreeCost: modes.subagentTreeCost }
 				: {}),
+			...(this.#focusedAgentId === undefined && forkBaseline ? { forkBaseline } : {}),
 			...(advisorCost
 				? { advisorCost: { cost: advisorCost, usingSubscription: session.isAdvisorUsingSubscription() } }
 				: {}),
@@ -710,14 +739,20 @@ export class SessionStatusLine implements StatusLineModel {
 	/** Git facts for the bar when a git segment shows; starts a refresh when the cached ones are stale. */
 	#vcsFacts(segments: readonly string[]): Pick<StatusFacts, "git" | "worktree" | "activeRepoRoot"> {
 		// Tern reads and shows the checkout itself: nothing to read here.
-		if (this.#checkoutHomed) return {};
+		if (!this.#live() || this.#checkoutHomed) return {};
 		const wantsGit = segments.includes("git") || segments.includes("pr");
 		const wantsPath = segments.includes("path");
 		if (!statusLineHost.gitEnabled() || (!wantsGit && !wantsPath)) return {};
 		const snapshot = this.#vcs();
 		const cwd = getProjectDir();
+		const wantsPr = segments.includes("pr");
+		// A preset switch can newly show `pr`: the cached snapshot was read without it.
+		// Read again now — the rate-limited stale path would leave the segment empty for seconds.
+		if (snapshot && snapshot.cwd === cwd && wantsPr && !this.#vcsReadWantsPr && !this.#vcsInFlight) {
+			void this.#readVcs(cwd, true);
+		}
 		if (!this.#vcsInFlight && (this.#vcsStale || snapshot?.cwd !== cwd)) {
-			void this.#readVcs(cwd, segments.includes("pr"));
+			void this.#readVcs(cwd, wantsPr);
 		}
 		if (!snapshot || snapshot.cwd !== cwd) return {};
 		return {
@@ -753,6 +788,7 @@ export class SessionStatusLine implements StatusLineModel {
 		this.#vcsStale = false;
 		this.#vcsReadAt = Date.now();
 		this.#vcsOwed = false;
+		this.#vcsReadWantsPr = wantsPr;
 		clearTimeout(this.#vcsTimer);
 		this.#vcsTimer = undefined;
 		const generation = this.#vcsGeneration;

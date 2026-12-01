@@ -1,57 +1,35 @@
 import { describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { agentLoop } from "@oh-my-pi/pi-agent-core/agent-loop";
-import { SpeculativeOperationCoordinator } from "@oh-my-pi/pi-agent-core/speculative-execution";
-import type { AgentTool, AgentMessage, AgentContext, AgentLoopConfig } from "@oh-my-pi/pi-agent-core/types";
-import type { Message } from "@oh-my-pi/pi-ai";
+import type { AgentTool } from "@oh-my-pi/pi-agent-core/types";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { createAssistantMessage, createUserMessage } from "./helpers";
+import { llmMessages, speculativeCoordinator, speculativeReadTool } from "./helpers/uagent1";
 
-// Identity converter for tests - just passes through standard messages
-function identityConverter(messages: AgentMessage[]): Message[] {
-	return messages.filter(m => m.role === "user" || m.role === "assistant" || m.role === "toolResult") as Message[];
+/** A read tool recording the path each execution lane accessed. */
+function recordingRead(name: string) {
+	const speculativePaths: string[] = [];
+	const ordinaryPaths: string[] = [];
+	const tool = speculativeReadTool(
+		name,
+		path => {
+			speculativePaths.push(path);
+			return "speculative result";
+		},
+		path => {
+			ordinaryPaths.push(path);
+			return "ordinary result";
+		},
+	);
+	return { tool, speculativePaths, ordinaryPaths };
 }
 
 describe("speculative transform reuse", () => {
 	it("applies a stateful transform exactly once for an admitted direct read", async () => {
-		const schema = type({ path: "string" });
+		const { tool, speculativePaths, ordinaryPaths } = recordingRead("read_once");
 		let transformCalls = 0;
 		let hookCalls = 0;
-		const speculativePaths: string[] = [];
-		const ordinaryPaths: string[] = [];
-		const tool: AgentTool<typeof schema> = {
-			name: "read_once",
-			label: "ReadOnce",
-			description: "Records the path speculative execution accessed",
-			parameters: schema,
-			speculation: {
-				finalized: {
-					assess: ({ args }) =>
-						typeof args.path === "string"
-							? {
-									eligible: true,
-									effect: {
-										kind: "local_read",
-										resources: [{ scheme: "file", path: args.path, access: "read" }],
-									},
-								}
-							: { eligible: false, reason: "path must be a string" },
-					async execute({ args }) {
-						speculativePaths.push(String(args.path));
-						return {
-							kind: "result",
-							result: { content: [{ type: "text", text: "speculative result" }] },
-							isError: false,
-						};
-					},
-				},
-			},
-			async execute(_toolCallId, args) {
-				ordinaryPaths.push(args.path);
-				return { content: [{ type: "text", text: "ordinary result" }] };
-			},
-		};
 		const mock = createMockModel({
 			responses: [
 				{
@@ -68,7 +46,7 @@ describe("speculative transform reuse", () => {
 			{ systemPrompt: [""], messages: [], tools: [tool] },
 			{
 				model: mock.model,
-				convertToLlm: identityConverter,
+				convertToLlm: llmMessages,
 				transformToolCallArguments: args => ({ ...args, path: `${String(args.path)}#t${++transformCalls}` }),
 				beforeToolCall: async () => {
 					hookCalls++;
@@ -84,8 +62,7 @@ describe("speculative transform reuse", () => {
 
 		// The beforeToolCall gate still runs: reuse must not bypass hook policy.
 		expect(hookCalls).toBe(1);
-		// Admission ran the stateful transform once; reconciliation and dispatch
-		// must reuse that result instead of applying it again.
+		// Admission ran the stateful transform once; reconciliation and dispatch reuse it.
 		expect(transformCalls).toBe(1);
 		expect(speculativePaths).toEqual(["/tmp/spec-once#t1"]);
 		expect(ordinaryPaths).toEqual([]);
@@ -155,13 +132,10 @@ describe("speculative transform reuse", () => {
 			{ systemPrompt: [""], messages: [], tools: [write, read] },
 			{
 				model: mock.model,
-				convertToLlm: identityConverter,
+				convertToLlm: llmMessages,
 				speculativeToolExecution: {
 					enabled: true,
-					host: {
-						authorize: () => ({ allowed: true }),
-						validate: () => speculativeBytes === bytes,
-					},
+					host: { authorize: () => ({ allowed: true }), validate: () => speculativeBytes === bytes },
 				},
 			},
 			undefined,
@@ -180,58 +154,16 @@ describe("speculative transform reuse", () => {
 	});
 
 	it("discards the stale speculative result when beforeToolCall revises admitted args", async () => {
-		const schema = type({ path: "string" });
+		const { tool, speculativePaths, ordinaryPaths } = recordingRead("read_revise");
 		let transformCalls = 0;
-		const speculativePaths: string[] = [];
-		const ordinaryPaths: string[] = [];
-		const tool: AgentTool<typeof schema> = {
-			name: "read_revise",
-			label: "ReadRevise",
-			description: "Records the path each execution lane accessed",
-			parameters: schema,
-			speculation: {
-				finalized: {
-					assess: ({ args }) =>
-						typeof args.path === "string"
-							? {
-									eligible: true,
-									effect: {
-										kind: "local_read",
-										resources: [{ scheme: "file", path: args.path, access: "read" }],
-									},
-								}
-							: { eligible: false, reason: "path must be a string" },
-					async execute({ args }) {
-						speculativePaths.push(String(args.path));
-						return {
-							kind: "result",
-							result: { content: [{ type: "text", text: "speculative result" }] },
-							isError: false,
-						};
-					},
-				},
-			},
-			async execute(_toolCallId, args) {
-				ordinaryPaths.push(args.path);
-				return { content: [{ type: "text", text: "ordinary result" }] };
-			},
-		};
-		const transformToolCallArguments = (
-			args: Record<string, unknown>,
-			_toolName: string,
-		): Record<string, unknown> => ({
+		const transformToolCallArguments = (args: Record<string, unknown>): Record<string, unknown> => ({
 			...args,
 			path: `${String(args.path)}#t${++transformCalls}`,
 		});
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const loopConfig: AgentLoopConfig = {
-			model: createMockModel({ responses: [] }).model,
-			convertToLlm: identityConverter,
-			transformToolCallArguments,
-		};
-		const coordinator = new SpeculativeOperationCoordinator(
-			{ enabled: true, host: { authorize: () => ({ allowed: true }) } },
-			{ context, loopConfig },
+		const { context, loopConfig, coordinator } = speculativeCoordinator(
+			tool,
+			{ host: { authorize: () => ({ allowed: true }) } },
+			{ transformToolCallArguments },
 		);
 		const toolCall = {
 			type: "toolCall" as const,
@@ -242,18 +174,15 @@ describe("speculative transform reuse", () => {
 
 		coordinator.admitFinalized(context, toolCall, loopConfig, undefined);
 		await coordinator.settleAdmissions();
-
 		// Admission transformed the original path exactly once and speculated on it.
 		expect(transformCalls).toBe(1);
 		expect(speculativePaths).toEqual(["/tmp/spec-original#t1"]);
 
-		// `prepareToolCallDispatch()` mutates the aliased finalized block in place
-		// when `beforeToolCall` returns replacement arguments.
+		// `prepareToolCallDispatch()` mutates the aliased finalized block in place when
+		// `beforeToolCall` returns replacement arguments; that must force a fresh transform.
 		toolCall.arguments = { path: "/tmp/spec-replacement" };
-
-		// The revision must force a fresh transform, never reuse of stale admission args.
 		expect(coordinator.directExecutionArgsFor(toolCall.id, toolCall.arguments)).toBeUndefined();
-		const freshArgs = transformToolCallArguments(toolCall.arguments, toolCall.name);
+		const freshArgs = transformToolCallArguments(toolCall.arguments);
 		expect(transformCalls).toBe(2);
 
 		// Reconciliation drops the stale candidate, so its result can never commit.

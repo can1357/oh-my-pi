@@ -1,21 +1,17 @@
 import { describe, expect, it } from "bun:test";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import type { Context } from "@oh-my-pi/pi-ai/types";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { modelFixture, userContext } from "./helpers/uai9";
 
 // Captured v4 format; its header deliberately has no serving-model field.
 const SIGNATURE = "CAQStgYKEAgRGAI4AUIIdGhpbmtpbmcSDCgdRY6PL4pRWmAaPxoMkEErP6SIhmUZXydSIjDBUTSM41Hv";
-const model = buildModel({
+const model = modelFixture({
 	id: "signature-model",
 	name: "Signature model",
 	provider: "signature-provider",
 	api: "anthropic-messages",
 	baseUrl: "http://localhost/anthropic",
 	reasoning: true,
-	input: ["text"],
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-	contextWindow: 200_000,
-	maxTokens: 8_192,
 });
 
 function thinkingResponse(startSignature: string, signatureDeltas: readonly string[]): Response {
@@ -66,7 +62,7 @@ describe("Anthropic thinking signatures", () => {
 		{ name: "a block-start signature with no deltas", startSignature: SIGNATURE, deltas: [] },
 		{ name: "native deltas over a block-start signature", startSignature: "discarded", deltas: [SIGNATURE] },
 	])("keeps the signature from $name", async ({ startSignature, deltas }) => {
-		const context: Context = { messages: [{ role: "user", content: "Think and reply.", timestamp: 0 }] };
+		const context: Context = userContext("Think and reply.");
 		const message = await streamAnthropic(model, context, {
 			apiKey: "local-test-key",
 			thinkingEnabled: true,

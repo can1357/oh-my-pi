@@ -16,6 +16,7 @@ import {
 	seedApiKeyResolver,
 	streamSimple,
 	stripSchemaDescriptions,
+	type Tool,
 	type ToolCallProviderMetadata,
 	type ToolChoice,
 	type ToolResultMessage,
@@ -76,6 +77,7 @@ import {
 	startExecuteToolSpan,
 	startInvokeAgentSpan,
 } from "./telemetry";
+import type { InheritedToolDescriptions } from "./inherited-tool-descriptions";
 import { validateAgentToolArguments } from "./tool-arguments";
 import {
 	createAdditionalContextMessage,
@@ -600,6 +602,8 @@ function coerceToolResult(raw: unknown): { result: AgentToolResult<unknown>; mal
 	// Tools may flag the result contextually useless (zero matches, elapsed
 	// wait) so compaction can elide it once consumed. Errors are never useless.
 	const useless = Boolean(rawObj && "useless" in rawObj && rawObj.useless);
+	// A poll with nothing to wait for; the loop guard counts it even for exempt tools.
+	const noop = Boolean(rawObj && "noop" in rawObj && rawObj.noop);
 
 	if (!Array.isArray(rawContent)) {
 		return {
@@ -656,6 +660,7 @@ function coerceToolResult(raw: unknown): { result: AgentToolResult<unknown>; mal
 			providerMetadata,
 			...(isError ? { isError: true } : {}),
 			...(useless && !isError ? { useless: true } : {}),
+			...(noop && !isError ? { noop: true } : {}),
 		},
 		malformed: invalidBlocks > 0 || providerMetadataResult.malformed,
 	};
@@ -1091,6 +1096,8 @@ export interface NormalizeToolsOptions {
 	intentDescription?: string;
 	/** Strip descriptions from the wire specs when the catalog rides in the system prompt. */
 	pruneDescriptions?: boolean;
+	/** A fork's owner-worded descriptions; see {@link InheritedToolDescriptions}. */
+	inheritedDescriptions?: InheritedToolDescriptions;
 }
 
 export function normalizeTools(tools: AgentContext["tools"], options: NormalizeToolsOptions): Context["tools"] {
@@ -1112,7 +1119,7 @@ export function normalizeTools(tools: AgentContext["tools"], options: NormalizeT
 			const parameters = (
 				doInjectIntent ? memoizedInjectIntentIntoSchema(stripped, intentMode, undefined) : stripped
 			) as TSchema;
-			return { ...t, parameters, description: "" };
+			return toolSpec(t, parameters, "");
 		}
 		const wire = toolWireSchema(t);
 		const parameters = (
@@ -1121,8 +1128,29 @@ export function normalizeTools(tools: AgentContext["tools"], options: NormalizeT
 		const description = t.description ?? "";
 		const examplesBlock = renderToolExamples({ ...t, parameters }, doInjectIntent ? INTENT_FIELD : undefined);
 		const finalDescription = examplesBlock ? `${description}\n\n${examplesBlock}` : description;
-		return { ...t, parameters, description: finalDescription };
+		return toolSpec(
+			t,
+			parameters,
+			options.inheritedDescriptions?.resolve(t.name, finalDescription) ?? finalDescription,
+		);
 	});
+}
+
+/**
+ * The provider-bound spec of `t`: its {@link Tool} fields and nothing else.
+ * Tool instances carry host state (a tool's `session`, renderers, caches) that a
+ * spread would copy into the context, where transports serializing it whole
+ * (`pi-native`, proxy) ship it with every request.
+ */
+function toolSpec(t: AgentTool, parameters: TSchema, description: string): Tool {
+	const spec: Tool = { name: t.name, description, parameters };
+	if (t.strict !== undefined) spec.strict = t.strict;
+	if (t.deferLoading !== undefined) spec.deferLoading = t.deferLoading;
+	if (t.customFormat !== undefined) spec.customFormat = t.customFormat;
+	if (t.customWireName !== undefined) spec.customWireName = t.customWireName;
+	if (t.native !== undefined) spec.native = t.native;
+	if (t.examples !== undefined) spec.examples = t.examples;
+	return spec;
 }
 
 function resolveIntentMode(intent: AgentTool["intent"]): "require" | "optional" | "omit" {
@@ -1396,6 +1424,7 @@ async function runLoopBody(
 			);
 			await emitTurnEnd(stream, currentContext, resumeTail, executionResult.toolResults, config, signal, {
 				willContinue: !isDeadlineExceeded(config.deadline),
+				unresolvedToolCallIds: executionResult.unresolvedToolCallIds,
 				...(resumeContextMessage ? { additionalMessages: [resumeContextMessage] } : {}),
 			});
 			turnOpen = false;
@@ -1757,6 +1786,7 @@ async function runLoopBody(
 
 				const toolResults: ToolResultMessage[] = [];
 				const additionalMessages: AgentMessage[] = [];
+				let unresolvedToolCallIds: string[] | undefined;
 				if (softNonCompliant && softRequiredTool !== undefined) {
 					SpeculativeOperationCoordinator.discardForMessage(message, "soft tool requirement deferred execution");
 					// A soft-required tool is pending but the model called something else
@@ -1811,6 +1841,7 @@ async function runLoopBody(
 						[...liveAccepted, ...liveDeferred],
 					);
 					toolResults.push(...executionResult.toolResults);
+					unresolvedToolCallIds = executionResult.unresolvedToolCallIds;
 
 					for (const result of toolResults) {
 						currentContext.messages.push(result);
@@ -1895,6 +1926,7 @@ async function runLoopBody(
 				await emitTurnEnd(stream, currentContext, message, toolResults, config, signal, {
 					additionalMessages,
 					willContinue: hasMoreToolCalls && !isDeadlineExceeded(config.deadline),
+					unresolvedToolCallIds,
 				});
 				turnOpen = false;
 
@@ -2104,6 +2136,7 @@ async function prepareProviderCall(
 		injectIntent: !!config.intentTracing,
 		intentDescription: config.intentDescription,
 		pruneDescriptions: !!config.pruneToolDescriptions && !ownedDialect,
+		inheritedDescriptions: config.inheritedToolDescriptions,
 	};
 	let llmContext: Context;
 	if (config.appendOnlyContext) {
@@ -2112,6 +2145,7 @@ async function prepareProviderCall(
 			intentTracing: toolOptions.injectIntent,
 			intentDescription: toolOptions.intentDescription,
 			pruneToolDescriptions: toolOptions.pruneDescriptions,
+			inheritedToolDescriptions: toolOptions.inheritedDescriptions,
 		});
 	} else {
 		llmContext = {
@@ -3425,7 +3459,7 @@ async function executeToolCalls(
 	// Steering the provider took off the queue during the response that emitted
 	// this batch; it injects at this batch's boundary like queued steering.
 	liveSteering: readonly AgentMessage[],
-): Promise<{ toolResults: ToolResultMessage[]; additionalContext?: string }> {
+): Promise<{ toolResults: ToolResultMessage[]; additionalContext?: string; unresolvedToolCallIds: string[] }> {
 	const tools = currentContext.tools;
 	const {
 		hasSteeringMessages,
@@ -3659,6 +3693,7 @@ async function executeToolCalls(
 			providerMetadata: result.providerMetadata,
 			isError,
 			...(result.useless && !isError ? { useless: true } : {}),
+			...(result.noop && !isError ? { noop: true } : {}),
 			timestamp: Date.now(),
 		};
 		record.result = result;
@@ -3885,6 +3920,7 @@ async function executeToolCalls(
 							isError: after.isError ?? result.isError,
 							providerMetadata: after.providerMetadata ?? result.providerMetadata,
 							useless: after.useless ?? result.useless,
+							noop: result.noop,
 						});
 						result = coerced.result;
 						isError = coerced.malformed || (after.isError ?? isError);
@@ -4068,7 +4104,7 @@ async function executeToolCalls(
 			const approval = record.tool?.approval;
 			let decision: ToolApprovalDecision | undefined;
 			try {
-				decision = typeof approval === "function" ? approval(record.args) : approval;
+				decision = typeof approval === "function" ? approval(record.args, undefined, { prompts: false }) : approval;
 			} catch {
 				decision = undefined;
 			}
@@ -4116,6 +4152,7 @@ async function executeToolCalls(
 	return {
 		toolResults: emittedToolResults,
 		...(additionalContext !== undefined ? { additionalContext } : {}),
+		unresolvedToolCallIds: records.filter(record => record.tool === undefined).map(record => record.toolCall.id),
 	};
 }
 
