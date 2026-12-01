@@ -362,8 +362,17 @@ describe("ImageDescriptions", () => {
 	it("describes the newest images first, so a history backlog cannot delay the current prompt's", async () => {
 		const stub = makeCompleteStub("A pixel.");
 		const current = image(Buffer.from("current prompt").toString("base64"));
+		// Requests hold until four are in flight, so the first four asked are the four started first,
+		// however long saving each image to disk takes.
+		let inFlight = 0;
+		const full = Promise.withResolvers<void>();
+		const gated = (async (...args: CompleteArgs) => {
+			if (++inFlight === 4) full.resolve();
+			await full.promise;
+			return stub.fn(...args);
+		}) as typeof completeSimple;
 
-		await transformer(() => [textModel, visionModel], stub.fn)(
+		await transformer(() => [textModel, visionModel], gated)(
 			{
 				systemPrompt: [],
 				messages: [
