@@ -141,6 +141,7 @@
 ### Fixed
 
 - Resuming a session shows its last composer prediction again, including in sessions that used eval: it is read from the session file, so no model request is sent and an unsent draft is kept ([#20992](https://github.com/can1357/oh-my-pi/pull/20992) by [@shryu1994](https://github.com/shryu1994))
+- Sessions created in the Windows temp directory no longer split between `-tmp` and `-AppData-Local-Temp` when `%TEMP%` still uses an 8.3 short name ([#18305](https://github.com/can1357/oh-my-pi/issues/18305), [#21127](https://github.com/can1357/oh-my-pi/pull/21127) by [@koeria](https://github.com/koeria)).
 - Chrome panel sessions now act in the tab you sent the prompt from instead of opening a background tab, unless you ask for a new one
 - Auto-QA reports no longer carry a configured secret that the model quoted by its placeholder
 - A Claude `Refusal (reasoning_extraction)` caused by other models' reasoning is now retried once without it even when Claude is served under an id omp does not recognize (such as Databricks' `databricks-claude-*`), instead of ending the turn ([#21172](https://github.com/can1357/oh-my-pi/issues/21172))
