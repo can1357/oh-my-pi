@@ -73,7 +73,7 @@ describe("omp config get bash.patterns reports the rules the bash tool enforces"
 	it("project allow: the printed list still names the operator deny the bash tool enforces", async () => {
 		const printed = await configGetBashPatterns([PROJECT_ALLOW]);
 		expect(await bashToolDecision()).toEqual(DENIED);
-		expect(printed).toContainEqual(OPERATOR_RULE);
+		expect(printed).toEqual([PROJECT_ALLOW, OPERATOR_RULE]);
 	});
 
 	it("project empty list: the printed list still carries the operator deny the bash tool enforces", async () => {
