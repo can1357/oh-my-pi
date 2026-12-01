@@ -147,6 +147,7 @@
 - A Claude `Refusal (reasoning_extraction)` caused by other models' reasoning is now retried once without it even when Claude is served under an id omp does not recognize (such as Databricks' `databricks-claude-*`), instead of ending the turn ([#21172](https://github.com/can1357/oh-my-pi/issues/21172))
 - A long advisor review no longer grows past the advisor model's context window: earlier reviews are summarized mid-review, and the review stops at the window when they cannot be
 - The memories recalled at a session's start now show the part of a long memory that matches the task, not only its first 500 characters, and a resumed session no longer reports such a memory as changed when it is not ([#21203](https://github.com/can1357/oh-my-pi/pull/21203) by [@itskaism](https://github.com/itskaism))
+- A JS eval cell whose raw backtick ends a template literal early now names the escaping rule and the backtick's line and column in its syntax error, instead of only the parser's position ([#14275](https://github.com/can1357/oh-my-pi/issues/14275), [#21106](https://github.com/can1357/oh-my-pi/pull/21106) by [@JamieJ5926](https://github.com/JamieJ5926))
 
 ## [19.4.0] - 2026-11-30
 
