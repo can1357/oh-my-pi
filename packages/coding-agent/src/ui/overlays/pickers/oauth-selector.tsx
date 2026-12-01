@@ -3,10 +3,12 @@
  * The provider picker for `/login` and `/logout` (and the setup wizard's
  * "Connect a provider" sheet).
  *
- * Login lists every OAuth provider not disabled; logout lists those with
- * stored credentials. Each row tells whether the provider is signed in and
- * where its credential comes from; the host may validate stored credentials
- * and report each provider's state (`checking`, `valid`, `invalid`).
+ * Login lists every OAuth provider not disabled, a login group's members
+ * behind one row that opens their menu; logout lists those with stored
+ * credentials. Each row tells whether the provider is signed in and where its
+ * credential comes from (a group row: its first configured member's); the host
+ * may validate stored credentials and report each provider's state
+ * (`checking`, `valid`, `invalid`).
  * Activating an unavailable provider explains why instead of picking it.
  * With more providers than visible rows the list filters as you type.
  */
@@ -249,7 +251,13 @@ export function OAuthSelector(props: OAuthSelectorProps): JSXNode {
 		return true;
 	};
 
-	const item = (provider: OAuthProviderInfo): TspPickerItem => {
+	/** The member a group row reports: the first with a credential or a check, else the first. */
+	const lead = (group: LoginGroup): OAuthProviderInfo =>
+		group.members.find(member => state(member.id) !== undefined || hasAuth(member.id)) ?? group.members[0]!;
+	/** A row: a provider, or a group showing its first member's logo and its lead's credential. */
+	const item = (entry: Entry): TspPickerItem => {
+		const provider = isGroup(entry) ? lead(entry) : entry;
+		const logo = isGroup(entry) ? entry.members[0]! : entry;
 		const origin = auth.keys.source(provider.id);
 		const check = state(provider.id);
 		const dot: TspTone =
@@ -267,19 +275,17 @@ export function OAuthSelector(props: OAuthSelectorProps): JSXNode {
 				? `Signed in · ${source}`
 				: `API key · ${source}`;
 		return {
-			id: provider.id,
-			label: nameOf(provider),
+			id: entry.id,
+			label: isGroup(entry) ? entry.label : nameOf(entry),
 			detail,
-			mark: providerMark(provider.storeCredentialsAs ?? provider.id),
+			mark: providerMark(logo.storeCredentialsAs ?? logo.id),
 			dot,
-			...(provider.available ? {} : { disabled: "Provider unavailable in this environment" }),
+			...(isGroup(entry) || entry.available ? {} : { disabled: "Provider unavailable in this environment" }),
 		};
 	};
 	const items = computed(() => {
 		revision();
-		return entries().map(entry =>
-			isGroup(entry) ? { id: entry.id, label: entry.label, mark: providerMark(entry.members[0]!.id) } : item(entry),
-		);
+		return entries().map(item);
 	});
 	const actions = (): TspPickerAction[] => {
 		const sheet = read(props.sheet);
@@ -302,8 +308,8 @@ export function OAuthSelector(props: OAuthSelectorProps): JSXNode {
 		const statuses: Record<string, OAuthRowStatus> = {};
 		const sources: Record<string, string> = {};
 		const unavailable: string[] = [];
-		for (const provider of visible()) {
-			if (isGroup(provider)) continue;
+		for (const entry of visible()) {
+			const provider = isGroup(entry) ? lead(entry) : entry;
 			const check = state(provider.id);
 			const status: OAuthRowStatus =
 				check === "checking"
@@ -313,10 +319,10 @@ export function OAuthSelector(props: OAuthSelectorProps): JSXNode {
 						: check === "valid" || hasAuth(provider.id)
 							? "valid"
 							: "none";
-			statuses[provider.id] = status;
+			statuses[entry.id] = status;
 			const source = sourceLabel(provider.id);
-			if (source) sources[provider.id] = source;
-			if (!provider.available) unavailable.push(provider.id);
+			if (source) sources[entry.id] = source;
+			if (!isGroup(entry) && !entry.available) unavailable.push(entry.id);
 		}
 		const query = search();
 		const empty =

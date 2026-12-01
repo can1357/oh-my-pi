@@ -44,6 +44,11 @@ export function providerConnectedName(provider: string): string | undefined {
 	return byId[provider]?.connectedName;
 }
 
+/** The provider whose brand logo `provider` shows (`logo "<id>"`), if it borrows one. */
+export function providerLogo(provider: string): string | undefined {
+	return byId[provider]?.logo;
+}
+
 /** The transcript line shown when a session starts using a `provider` model (`active-notice "<text>"`), if declared. */
 export function providerActiveNotice(provider: string): string | undefined {
 	return byId[provider]?.activeNotice;
