@@ -13,6 +13,7 @@ import {
 } from "@oh-my-pi/pi-ai";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import { GOAL_USAGE_ENTRY_TYPE, mergeGoalUsage } from "../goals/state";
 import {
 	createBranchSummaryMessage,
 	createCompactionSummaryMessage,
@@ -398,6 +399,8 @@ export function buildSessionContext(
 		} else if (entry.type === "mode_change") {
 			mode = entry.mode;
 			modeData = entry.data;
+		} else if (entry.type === "custom" && entry.customType === GOAL_USAGE_ENTRY_TYPE) {
+			modeData = mergeGoalUsage(modeData, entry.data);
 		}
 		previous = entry;
 	}
