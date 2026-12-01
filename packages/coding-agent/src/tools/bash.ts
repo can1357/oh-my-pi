@@ -304,25 +304,37 @@ function isTrailerOption(word: string): boolean {
 	return option.length > 2 && "--trailer".startsWith(option);
 }
 
-/** A recursive or forced rm whose first operand is an absolute path, the shape isCriticalRmCall judges. */
-const RM_ABSOLUTE_TARGET_TEXT = /\brm\s+(?:-\S+\s+)*(?:-[a-z]*[rRfF][a-z]*|--recursive|--force)\s+(?:-\S+\s+)*\//i;
+/**
+ * A recursive or forced rm with an absolute-path operand anywhere after its options. isCriticalRmCall reads a
+ * standalone rm by its protected roots; a trailer value is judged by this wider rule.
+ */
+const RM_ABSOLUTE_TARGET_TEXT = /\brm\s+(?:-\S+\s+)*(?:-[a-z]*[rRfF][a-z]*|--recursive|--force)\s+(?:\S+\s+)*\//i;
+
+/** git options whose next word is literal message or file text, not an option or a trailer. */
+const GIT_COMMIT_TEXT_OPTIONS = new Set(["-m", "-F", "--message", "--file"]);
 
 /**
  * Whether a git commit passes a trailer value that runs a critical rm. git runs each trailer value through
- * trailer.<key>.command as a shell line, so the value is judged as one: an absolute-path recursive or forced rm
- * is critical there. Other arguments, such as the -m message, are literal data and are not judged.
+ * trailer.<key>.command as a shell line, so the value is judged as one, with its quoting removed. Other
+ * arguments, such as the -m message, are literal data and are not judged. A git prefix (`git -C dir`, `env X=1 git`)
+ * counts as a git command.
  */
 function isCommitTrailerRm(words: readonly string[]): boolean {
-	if (words[0] !== "git" || words[1] !== "commit") return false;
-	for (const [index, word] of words.entries()) {
+	if (!words.includes("commit") || !words.some(word => word.split("/").pop()?.toLowerCase() === "git")) return false;
+	for (let index = 0; index < words.length; index++) {
+		const word = words[index]!;
+		if (GIT_COMMIT_TEXT_OPTIONS.has(word)) {
+			index++;
+			continue;
+		}
 		if (!isTrailerOption(word)) continue;
 		const eq = word.indexOf("=");
-		const value = eq === -1 ? (words[index + 1] ?? "") : word.slice(eq + 1);
-		if (
-			RM_ABSOLUTE_TARGET_TEXT.test(value) ||
-			CRITICAL_RM_TEXT_PATTERNS.some(pattern => pattern.test(value))
-		)
+		if (eq === -1) index++;
+		const raw = eq === -1 ? (words[index] ?? "") : word.slice(eq + 1);
+		const value = raw.replace(/["'\\]/g, "");
+		if (RM_ABSOLUTE_TARGET_TEXT.test(value) || CRITICAL_RM_TEXT_PATTERNS.some(pattern => pattern.test(value))) {
 			return true;
+		}
 	}
 	return false;
 }
