@@ -42,6 +42,7 @@ mod metadata;
 mod native;
 mod options;
 mod path;
+mod pool;
 mod provider;
 mod runtime;
 mod types;
