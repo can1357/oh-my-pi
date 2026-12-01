@@ -409,7 +409,7 @@ export interface RoutingHintRequest {
 	readonly description: string;
 	/** Hint shown until the model answer is cached, and remembered for a model whose answer is unusable. */
 	readonly placeholder: string;
-	/** Download-HUD row that counts this hint while the model condenses it (`Optimizing skills`); none when omitted. */
+	/** Download-HUD row that counts this hint while the model condenses it (MCP namespaces show `Optimizing MCP: …`); none when omitted. */
 	readonly activity?: string;
 	/** The model request; rendered only when compression runs. */
 	render(): string;
@@ -439,8 +439,8 @@ export interface RoutingHintCatalogOptions {
 /**
  * One prompt/session snapshot of model-condensed routing hints. A hint is frozen the first time the
  * catalog renders it, so completing a background job never mutates a prompt this catalog already
- * built; the answer reaches the next catalog through the store. Skills
- * ({@link SkillDescriptionCatalog}) and MCP eval namespaces (`mcp/eval-namespaces.ts`) use it.
+ * built; the answer reaches the next catalog through the store. MCP eval namespaces
+ * (`mcp/eval-namespaces.ts`) use it.
  */
 export class RoutingHintCatalog {
 	readonly #store: SkillDescriptionStore | undefined;
@@ -529,7 +529,7 @@ export class RoutingHintCatalog {
 /**
  * Skill descriptions as the system prompt lists them: the authored text, whitespace collapsed to one
  * line. Never cut and never model-condensed, so the trigger words a description carries reach the
- * model (issue #15598).
+ * model.
  */
 export class SkillDescriptionCatalog {
 	snapshot(skills: readonly Skill[]): Array<Skill & { description: string }> {

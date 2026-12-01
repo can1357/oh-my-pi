@@ -280,9 +280,9 @@ export interface AgentSessionConfig {
 	evalToolSession?: ToolSession;
 	/** Loaded skills already discovered by the SDK. */
 	skills?: Skill[];
-	/** Frozen routing hints shared with the system prompt and later skillful notices. */
+	/** Skill description rendering shared with the system prompt and later skillful notices. */
 	skillDescriptions?: SkillDescriptionCatalog;
-	/** MCP eval namespace hints; {@link AgentSession.startHintCompression} starts them with the skill hints. */
+	/** MCP eval namespace hints; {@link AgentSession.startHintCompression} starts them. */
 	mcpNamespaces?: MCPEvalNamespaceCatalog;
 	/** Skill loading warnings already captured by the SDK. */
 	skillWarnings?: SkillWarning[];
