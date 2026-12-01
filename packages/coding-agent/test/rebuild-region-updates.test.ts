@@ -350,7 +350,7 @@ describe("in-place transcript rebuild", () => {
 					isStreaming: true,
 					buildTranscriptSessionContext: () => ({ messages: [] }),
 					getToolByName: () => undefined,
-					sessionManager: { getCwd: () => tempDir.path() },
+					sessionManager: { getCwd: () => tempDir.path(), getEntries: () => [] },
 					retryAttempt: undefined,
 					agent: { state: {} },
 				}),

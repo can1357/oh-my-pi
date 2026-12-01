@@ -4,11 +4,6 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 
 const cliEntry = path.resolve(import.meta.dir, "../src/cli.ts");
 
-interface ChatMessage {
-	role: string;
-	content: unknown;
-}
-
 /**
  * Runs `omp -p` against a scripted OpenAI-compatible server: the first request answers with one
  * foreground `bash` call that outlives the auto-background threshold, every later one with text.
@@ -26,7 +21,7 @@ async function runSlowBashCall(
 		hostname: "127.0.0.1",
 		port: 0,
 		async fetch(request) {
-			const { messages } = (await request.json()) as { messages: ChatMessage[] };
+			const { messages } = (await request.json()) as { messages: Array<{ role: string; content: unknown }> };
 			const tool = messages.find(message => message.role === "tool");
 			let body: string;
 			if (tool) {
@@ -103,19 +98,21 @@ describe("print mode bash auto-background", () => {
 		expect(toolResult).not.toContain("backgrounded");
 	}, 60_000);
 
-	test("auto-backgrounds by default, since print mode waits for the job result", async () => {
-		const { exitCode, toolResult } = await runSlowBashCall({}, ["--max-time", "30s"]);
-		expect(exitCode).toBe(0);
-		expect(toolResult).toContain("[backgrounded as bg_1");
-	}, 60_000);
-
-	test("--wait-async overrides async.printWake: false", async () => {
-		const { exitCode, toolResult } = await runSlowBashCall({ async: { printWake: false } }, [
-			"--wait-async",
-			"--max-time",
-			"30s",
-		]);
-		expect(exitCode).toBe(0);
-		expect(toolResult).toContain("[backgrounded as bg_1");
-	}, 60_000);
+	// Print mode waits for the job result, so it backgrounds by default; --wait-async overrides printWake: false.
+	test.each([
+		{ name: "by default", settings: {}, extraArgs: [] },
+		{
+			name: "with --wait-async over async.printWake: false",
+			settings: { async: { printWake: false } },
+			extraArgs: ["--wait-async"],
+		},
+	])(
+		"auto-backgrounds $name",
+		async ({ settings, extraArgs }) => {
+			const { exitCode, toolResult } = await runSlowBashCall(settings, [...extraArgs, "--max-time", "30s"]);
+			expect(exitCode).toBe(0);
+			expect(toolResult).toContain("[backgrounded as bg_1");
+		},
+		60_000,
+	);
 });

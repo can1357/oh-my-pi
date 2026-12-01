@@ -44,6 +44,8 @@ describe("AgentSession Gemini header-runaway interrupt", () => {
 
 	/** Prompts a session on an openrouter model whose every reply is a header runaway ending in "Answer." prose. */
 	async function run(options: { settings?: Record<string, unknown>; modelId?: string } = {}) {
+		// The shared harness only holds an anthropic key; prompt preflight needs one for openrouter.
+		harness.authStorage.keys.setRuntime("openrouter", "test-key");
 		const mock = createMockModel({ provider: "openrouter", id: options.modelId ?? "google/gemini-3.5-flash" });
 		const contexts: Message[][] = [];
 		const { session, settings } = harness.create({

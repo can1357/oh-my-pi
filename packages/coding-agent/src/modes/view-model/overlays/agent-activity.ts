@@ -139,7 +139,7 @@ export function activityRowsFromProgress(progress: AgentProgress, lastUpdate = D
 		timestamp: lastUpdate,
 		kind: "lifecycle",
 		title: progress.status ?? "running",
-		summary: progress.task ?? progress.description ?? "Agent activity",
+		summary: progress.assignment ?? progress.task ?? progress.description ?? "Agent activity",
 		status:
 			progress.status === "completed"
 				? "success"

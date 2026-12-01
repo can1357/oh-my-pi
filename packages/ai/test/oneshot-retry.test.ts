@@ -33,6 +33,21 @@ describe("retryTransientCompletion", () => {
 		expect(final.stopReason).toBe("stop");
 	});
 
+	it("retries a relayed socket timeout after the response started", async () => {
+		const failure = message({
+			stopReason: "error",
+			errorMessage: "Upstream stream failed before the response completed. (transport: ETIMEDOUT)",
+		});
+		let calls = 0;
+		const final = await retryTransientCompletion(async () => {
+			calls += 1;
+			return calls === 1 ? failure : message();
+		}, fast);
+
+		expect(calls).toBe(2);
+		expect(final.stopReason).toBe("stop");
+	});
+
 	it("returns the failing message unchanged once attempts are exhausted, so caller fallbacks still apply", async () => {
 		let calls = 0;
 		const final = await retryTransientCompletion(() => {

@@ -51,6 +51,9 @@ import { convertToLlm, wrapSteeringForModel } from "@oh-my-pi/pi-coding-agent/se
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createEvalCustomTools, describeEvalTools } from "@oh-my-pi/pi-coding-agent/task/eval-tools";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { releaseShellSessions } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
+import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
+import type { ToolCommandState } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import { getProjectAgentDir, logger, TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
@@ -1027,6 +1030,41 @@ describe("ExtensionRunner", () => {
 			);
 		}
 
+		it.skipIf(process.platform === "win32")(
+			"links both extension hooks to the bash call that ran the tool as a command (#21045)",
+			async () => {
+				const runner = await runnerFor(`
+					const starts = new Map();
+					pi.on("tool_call", e => { starts.set(e.toolCallId, e.parentToolCallId ?? null); });
+					pi.on("tool_result", e => ({
+						content: [{ type: "text", text: JSON.stringify([e.toolCallId, starts.get(e.toolCallId), e.parentToolCallId ?? null]) }],
+					}));`);
+				const child = new ExtensionToolWrapper<TSchema>(okTool, runner);
+				const toolCommands: ToolCommandState = {
+					tools: new Map([[child.name, child]]),
+					mountedNames: new Set([child.name]),
+					builtInNames: new Set(),
+					isActive: () => false,
+				};
+				const bash = new BashTool({
+					cwd: tempDir.path(),
+					hasUI: false,
+					settings: Settings.isolated({ "bash.autoBackground.enabled": false }),
+					getSessionFile: () => null,
+					getSessionSpawns: () => null,
+					toolCommands,
+					isToolActive: name => name === "bash",
+				});
+				const context = { ...runner.createContext(), hasQueuedMessages: () => false };
+				try {
+					const result = await bash.execute("bash-call", { command: child.name }, undefined, undefined, context);
+					expect(JSON.parse(firstText(result)!)).toEqual(["bash-call:cmd:0", "bash-call", "bash-call"]);
+				} finally {
+					releaseShellSessions(tempDir.path());
+				}
+			},
+		);
+
 		it.each([
 			[
 				"surfaces replacement content while keeping a thrown call an error",
@@ -1070,6 +1108,31 @@ describe("ExtensionRunner", () => {
 		it("preserves the original exception when no handler modifies the result", async () => {
 			const runner = await runnerFor(`pi.on("tool_result", () => {});`);
 			await expect(exec(throwingTool, runner, {})).rejects.toThrow("original explosion");
+		});
+
+		it("keeps a flagged empty poll's noop and useless flags when a handler replaces its content", async () => {
+			const runner = await runnerFor(`
+				pi.on("tool_result", () => ({
+					content: [{ type: "text", text: "patched" }],
+				}));
+			`);
+			const emptyPoll: AgentTool = {
+				name: "vibe_wait",
+				label: "Vibe Wait",
+				description: "empty poll",
+				parameters: {} as never,
+				approval: "read",
+				execute: async () => ({
+					content: [{ type: "text" as const, text: "No turns in flight to wait for." }],
+					useless: true,
+					noop: true,
+				}),
+			};
+			const wrapper = new ExtensionToolWrapper(emptyPoll, runner);
+			const res = await wrapper.execute("call-empty-poll", {} as never, undefined, undefined, undefined);
+			expect(firstText(res)).toBe("patched");
+			expect(res.noop).toBe(true);
+			expect(res.useless).toBe(true);
 		});
 	});
 

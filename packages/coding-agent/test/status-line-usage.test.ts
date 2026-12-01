@@ -97,6 +97,18 @@ describe("usage status-line segment", () => {
 		expect(quotaText({ fiveHour: { percent: 80 } })).not.toContain("7d");
 	});
 
+	it("hides only the saved-reset badge when showResetCredits is off", () => {
+		const resetCredits = { bankedCount: 2, redeemableCount: 2, expiryHours: 293 };
+		const quota: StatusQuota = { sevenDay: { percent: 98, resetHours: 80 }, resetCredits };
+		const hidden = { preset: "custom" as const, segmentOptions: { usage: { showResetCredits: false } } };
+		expect(segmentText("usage", statusFacts({ quota }))).toContain("✦ 2 exp 12d 5h");
+		const content = segmentText("usage", statusFacts({ quota }), hidden);
+		expect(content).toContain("7d 98% (3d 8h)");
+		expect(content).not.toContain("✦");
+		expect(content).not.toContain("exp");
+		expect(segmentText("usage", statusFacts({ quota: { resetCredits } }), hidden)).toBeNull();
+	});
+
 	it("hides null usage and usage without visible windows", () => {
 		expect(quotaText()).toBeNull();
 		expect(quotaText({})).toBeNull();
@@ -375,5 +387,16 @@ describe("usage status-line segment", () => {
 			const sparkContent = await settle(line);
 			for (const part of ["spark", "5h", "42%"]) expect(sparkContent).toContain(part);
 		});
+	});
+});
+
+describe("cost segment after a fork", () => {
+	const usage = (cost: number) => ({ ...statusFacts().usage, cost });
+	const forkBaseline = { own: 4, subagents: 1 };
+	it.each([
+		["right after the fork", 4, 1, "$0.00 [$5.00]"],
+		["after more spend", 4.5, 1.5, "$0.50 (+0.50) [$5.00]"],
+	])("counts from zero above what it held %s", (_, cost, subagentTreeCost, text) => {
+		expect(segmentText("cost", statusFacts({ usage: usage(cost), subagentTreeCost, forkBaseline }))).toBe(text);
 	});
 });

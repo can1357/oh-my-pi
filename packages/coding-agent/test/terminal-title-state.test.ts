@@ -23,11 +23,12 @@ const LABEL = "my-project";
 // Plain π: window titles render in the OS UI font, so nerd-font glyphs are unusable.
 const BRAND = "π";
 const WSL = { WSL_DISTRO_NAME: "Ubuntu" };
+const VSCODE = { TERM_PROGRAM: "vscode" };
 
 describe("buildTerminalTitleWithState", () => {
 	type Platform = NodeJS.Platform | undefined;
 	type Style = TerminalTitleSpinnerStyle | undefined;
-	// [label, state, frame, enabled, platform, style, env, expected]; `{}` env hides host WSL markers.
+	// [label, state, frame, enabled, platform, style, env, expected]; `{}` env hides host WSL and VS Code markers.
 	it.each<
 		[
 			string | undefined,
@@ -46,8 +47,8 @@ describe("buildTerminalTitleWithState", () => {
 		// Working animates spinner frames in the separator slot.
 		[LABEL, "working", 0, true, "linux", "braille", {}, `${BRAND} ⠋ ${LABEL}`],
 		[LABEL, "working", 1, true, "linux", "braille", {}, `${BRAND} ⠙ ${LABEL}`],
-		[LABEL, "working", 0, true, "win32", undefined, undefined, `${BRAND} ⠙ ${LABEL}`],
-		[LABEL, "working", 1, true, "win32", undefined, undefined, `${BRAND} ⠸ ${LABEL}`],
+		[LABEL, "working", 0, true, "win32", undefined, {}, `${BRAND} ⠙ ${LABEL}`],
+		[LABEL, "working", 1, true, "win32", undefined, {}, `${BRAND} ⠸ ${LABEL}`],
 		[LABEL, "working", 0, true, "linux", "dots", {}, `${BRAND} ⠁ ${LABEL}`],
 		[LABEL, "working", 1, true, "linux", "dots", {}, `${BRAND} ⠂ ${LABEL}`],
 		[LABEL, "working", 0, true, "linux", "line", {}, `${BRAND} - ${LABEL}`],
@@ -55,14 +56,14 @@ describe("buildTerminalTitleWithState", () => {
 		[LABEL, "working", 0, true, "linux", "pulse", {}, `${BRAND} ○ ${LABEL}`],
 		[LABEL, "working", 4, true, "linux", "pulse", {}, `${BRAND} ● ${LABEL}`],
 		[LABEL, "working", 8, true, "linux", "pulse", {}, `${BRAND} ○ ${LABEL}`],
-		[LABEL, "working", 0, true, "win32", "dots", undefined, `${BRAND} ⠁ ${LABEL}`],
-		[LABEL, "working", 0, true, "win32", "pulse", undefined, `${BRAND} ○ ${LABEL}`],
-		[LABEL, "working", 0, true, "win32", "line", undefined, `${BRAND} - ${LABEL}`],
+		[LABEL, "working", 0, true, "win32", "dots", {}, `${BRAND} ⠁ ${LABEL}`],
+		[LABEL, "working", 0, true, "win32", "pulse", {}, `${BRAND} ○ ${LABEL}`],
+		[LABEL, "working", 0, true, "win32", "line", {}, `${BRAND} - ${LABEL}`],
 		// Without a label the state stays visible as a trailing separator.
 		[undefined, "idle", 0, true, undefined, undefined, undefined, `${BRAND} >`],
 		[undefined, "attention", 0, true, undefined, undefined, undefined, `${BRAND} !`],
 		[undefined, "working", 0, true, "linux", "braille", {}, `${BRAND} ⠋`],
-		[undefined, "working", 1, true, "win32", undefined, undefined, `${BRAND} ⠸`],
+		[undefined, "working", 1, true, "win32", undefined, {}, `${BRAND} ⠸`],
 		// Disabled: the pre-state `π: label` layout regardless of state.
 		[LABEL, "working", 3, false, undefined, undefined, undefined, `${BRAND}: ${LABEL}`],
 		[LABEL, "idle", 0, false, undefined, undefined, undefined, `${BRAND}: ${LABEL}`],
@@ -72,6 +73,10 @@ describe("buildTerminalTitleWithState", () => {
 		[LABEL, "working", 0, true, "linux", "braille", WSL, `${BRAND} : ${LABEL}`],
 		[LABEL, "working", 1, true, "linux", "dots", WSL, `${BRAND} : ${LABEL}`],
 		[undefined, "working", 1, true, "linux", "line", WSL, `${BRAND} :`],
+		// VS Code keeps a static colon too.
+		[LABEL, "working", 1, true, "linux", "braille", VSCODE, `${BRAND} : ${LABEL}`],
+		[LABEL, "working", 1, true, "win32", undefined, VSCODE, `${BRAND} : ${LABEL}`],
+		[LABEL, "attention", 0, true, "linux", undefined, VSCODE, `${BRAND} ! ${LABEL}`],
 	])("(%p, %s, frame %d, enabled %p, %s, %s) → %#", (label, state, frame, enabled, platform, style, env, expected) => {
 		expect(buildTerminalTitleWithState(label, state, frame, enabled, platform, style, env)).toBe(expected);
 	});
@@ -92,8 +97,8 @@ describe("disposeTerminalTitleState", () => {
 	let prevHeadless = false;
 	let ttyDescriptor: PropertyDescriptor | undefined;
 	let windowsTitleMock: WindowsConsoleTitleMock;
-	// Under WSL the working title is a static `:` by design; hide the host's WSL markers so the spinner ticks.
-	const wslEnvKeys = ["WSL_DISTRO_NAME", "WSL_INTEROP"] as const;
+	// WSL and VS Code keep the working title static; hide the host's markers so the spinner ticks.
+	const wslEnvKeys = ["WSL_DISTRO_NAME", "WSL_INTEROP", "TERM_PROGRAM", "VSCODE_PID"] as const;
 	let savedWslEnv: Record<string, string | undefined> = {};
 
 	/** Titles observed through either sink (OSC writes plus the native title mock). */

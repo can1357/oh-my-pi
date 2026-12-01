@@ -119,9 +119,11 @@ interface AsyncResultJob {
 
 /**
  * Toast text for an `async-result` delivery whose jobs are all background
- * task spawns, or undefined when it is anything else (bash jobs keep their
- * transcript rows). Native rendering only: the task call's agent nodes carry
- * the outcome, so the delivery needs no transcript block of its own.
+ * task spawns, or undefined when it is anything else (other jobs keep their
+ * receipts in the transcript). Native rendering only: the task call's agent nodes carry
+ * the outcome, so the delivery needs no transcript block of its own; where
+ * the tray draws, each agent left a receipt when it settled
+ * (`omp.fleet.receipt`) and the delivery draws nothing at all.
  */
 function nativeTaskJobToast(message: { role: string; customType?: string; details?: unknown }): string | undefined {
 	if (message.role !== "custom" || message.customType !== "async-result" || !isRecord(message.details)) return;
@@ -587,6 +589,19 @@ export class EventController {
 		}
 		this.#ircExpiryTimers.clear();
 		this.#liveIrcCards.clear();
+	}
+
+	/** Forget the current turn's tool-call bookkeeping: timeline cards, streamed-call routing, and reply blocks. */
+	#clearTurnToolCalls(): void {
+		this.#toolTimelineComponents.clear();
+		this.#streamedToolCallIdByIndex.clear();
+		this.#pendingStreamPreviews.clear();
+		this.#retractedToolCallIds.clear();
+		this.#executionStartedCallIds.clear();
+		this.#syntheticFailureCards.clear();
+		this.#orphanedToolCompletions.clear();
+		this.#postToolAssistantComponents.clear();
+		this.#toolReplyBlocks.clear();
 	}
 
 	/** Close the open read group to new reads; it settles once no read in it is pending. */
@@ -1059,6 +1074,8 @@ export class EventController {
 			tool,
 			id: toolCallId,
 			cwd: this.ctx.sessionManager.getCwd(),
+			// The making message's time, as a resume replays it; a call executing before its message streams uses now.
+			...(this.ctx.streamingMessage ? { timestamp: this.ctx.streamingMessage.timestamp } : {}),
 		});
 		this.#trackPreview(toolCallId, name, tool);
 		this.#applyPendingStreamPreview(toolCallId, card);
@@ -1283,15 +1300,7 @@ export class EventController {
 		this.#lastVisibleBlockCount = 0;
 		this.#renderedCustomMessages.clear();
 		this.#resetToolIntents();
-		this.#toolTimelineComponents.clear();
-		this.#streamedToolCallIdByIndex.clear();
-		this.#pendingStreamPreviews.clear();
-		this.#retractedToolCallIds.clear();
-		this.#executionStartedCallIds.clear();
-		this.#syntheticFailureCards.clear();
-		this.#orphanedToolCompletions.clear();
-		this.#postToolAssistantComponents.clear();
-		this.#toolReplyBlocks.clear();
+		this.#clearTurnToolCalls();
 		this.#backgroundCallIds.clear();
 		this.#settledBeforeReturn.clear();
 		this.#readToolCallArgs.clear();
@@ -1512,9 +1521,9 @@ export class EventController {
 				this.ctx.reconcileOptimisticSkillMessage(event.message);
 			} else if (taskJobToast) {
 				// Native: the task call's `agent` nodes already settled in place
-				// (its terminal async update); a toast replaces the appended
-				// "Background job completed" rows.
-				this.ctx.showStatus(taskJobToast);
+				// (its terminal async update); the agent's receipt (with the tray), else
+				// a toast, stands in for the delivery, which draws no task job natively.
+				if (!this.ctx.drawsFleetReceipts()) this.ctx.showStatus(taskJobToast);
 			} else {
 				this.ctx.addMessageToChat(event.message);
 			}
@@ -1921,7 +1930,7 @@ export class EventController {
 							this.#resolveDisplaceablePoll(renderToolName);
 							this.#trackReadToolCall(content.id, content.arguments);
 							const group = this.#getReadGroup();
-							group.updateArgs(content.arguments, content.id);
+							group.updateArgs(content.arguments, content.id, this.ctx.streamingMessage.timestamp);
 							this.ctx.pendingTools.set(content.id, group);
 							this.#toolTimelineComponents.set(content.id, group);
 							this.#settleHeldCompletionIfPresent(content.id, group);
@@ -2271,7 +2280,7 @@ export class EventController {
 			if (renderToolName === "read" && readArgsCollapseIntoGroup(event.args)) {
 				this.#trackReadToolCall(event.toolCallId, event.args);
 				const group = this.#getReadGroup();
-				group.updateArgs(event.args, event.toolCallId);
+				group.updateArgs(event.args, event.toolCallId, this.ctx.streamingMessage?.timestamp);
 				this.ctx.pendingTools.set(event.toolCallId, group);
 				this.#toolTimelineComponents.set(event.toolCallId, group);
 				this.#settleHeldCompletionIfPresent(event.toolCallId, group);
@@ -2709,16 +2718,8 @@ export class EventController {
 		this.#readToolCallArgs.clear();
 		this.#readToolCallAssistantComponents.clear();
 		this.#priorTurnToolComponents = new Map(this.#toolTimelineComponents);
-		this.#toolTimelineComponents.clear();
-		this.#streamedToolCallIdByIndex.clear();
-		this.#pendingStreamPreviews.clear();
-		this.#retractedToolCallIds.clear();
-		this.#executionStartedCallIds.clear();
+		this.#clearTurnToolCalls();
 		this.#resetToolIntents();
-		this.#syntheticFailureCards.clear();
-		this.#orphanedToolCompletions.clear();
-		this.#postToolAssistantComponents.clear();
-		this.#toolReplyBlocks.clear();
 		this.#resetReadGroup();
 		// The turn is over: nothing else lands this turn, so the waiting poll is
 		// final history — seal it instead of letting its spinner tick while idle.

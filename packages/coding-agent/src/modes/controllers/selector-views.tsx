@@ -102,14 +102,3 @@ export function layerDock(root: UiNode): UiNode {
 export function layerContent(root: UiNode): UiNode {
 	return root.children()[0] ?? root;
 }
-
-/** Whether `node` sits under `root` (a node inside a dialog's tree). */
-export function isWithin(node: UiNode, root: UiNode): boolean {
-	const stack = [...root.children()];
-	while (stack.length > 0) {
-		const next = stack.pop()!;
-		if (next === node) return true;
-		stack.push(...next.children());
-	}
-	return false;
-}
