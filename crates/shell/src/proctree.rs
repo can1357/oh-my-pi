@@ -29,12 +29,23 @@ mod platform {
 
 	use super::ProcessStatus;
 
-	/// Stable Linux process reference backed by a pidfd.
+	/// Stable Linux process reference: a pidfd, or where the system gives none
+	/// ([`sys::Pidfd::Unavailable`]), the start time alone, read at the pin and
+	/// checked again before each signal.
 	#[derive(Clone)]
 	pub struct Process {
 		pid:        i32,
-		pidfd:      Arc<OwnedFd>,
+		pidfd:      Option<Arc<OwnedFd>>,
 		start_time: u64,
+	}
+
+	/// `pidfd_open(pid)` ([`sys::open_pidfd`]).
+	fn open_pidfd(pid: i32) -> Option<sys::Pidfd> {
+		#[cfg(test)]
+		if let Some(errno) = crate::sys::proc::pidfd_open_failure() {
+			return sys::sort_pidfd_open(Err(std::io::Error::from_raw_os_error(errno)));
+		}
+		sys::open_pidfd(pid)
 	}
 
 	impl Process {
@@ -42,7 +53,10 @@ mod platform {
 			if pid <= 0 {
 				return None;
 			}
-			let pidfd = Arc::new(sys::open_pidfd(pid)?);
+			let pidfd = match open_pidfd(pid)? {
+				sys::Pidfd::Open(pidfd) => Some(Arc::new(pidfd)),
+				sys::Pidfd::Unavailable => None,
+			};
 			let start_time = sys::start_time(pid)?;
 			Some(Self { pid, pidfd, start_time })
 		}
@@ -157,8 +171,16 @@ mod platform {
 			Some(path.file_name()?.to_str()?.to_owned())
 		}
 
+		/// Sends `signal` through the pidfd, which can never reach a recycled
+		/// pid; without one, by pid once the start time shows that the pid
+		/// still names this process (the window between that read and the
+		/// signal is the one `crate::sys::proc::signal_pinned` leaves there).
 		pub fn kill(&self, signal: i32) -> bool {
-			sys::pidfd_send_signal(self.pidfd.as_fd(), signal)
+			match &self.pidfd {
+				Some(pidfd) => sys::pidfd_send_signal(pidfd.as_fd(), signal),
+				// SAFETY: plain syscall without pointer arguments.
+				None => self.same_start() && unsafe { libc::kill(self.pid, signal) } == 0,
+			}
 		}
 
 		pub fn group_id(&self) -> Option<i32> {
@@ -166,17 +188,27 @@ mod platform {
 				return None;
 			}
 
-			// SAFETY: `self.pid` names the process currently referenced by
-			// `self.pidfd` unless it exits concurrently. If it exits, `getpgid`
-			// reports failure rather than dereferencing caller-owned memory.
+			// SAFETY: `self.pid` names the pinned process (its pidfd holds it, or
+			// `status` just matched its start time) unless it exits concurrently.
+			// If it exits, `getpgid` reports failure rather than dereferencing
+			// caller-owned memory.
 			let pgid = unsafe { libc::getpgid(self.pid) };
 			if pgid > 0 { Some(pgid) } else { None }
 		}
 
 		pub fn status(&self) -> ProcessStatus {
+			let Some(pidfd) = &self.pidfd else {
+				// Without a pidfd it runs while the pid names a process of its
+				// start time that is no zombie (a pidfd reads a zombie as exited).
+				return if sys::runs(self.pid, self.start_time) {
+					ProcessStatus::Running
+				} else {
+					ProcessStatus::Exited
+				};
+			};
 			loop {
 				let mut pollfd =
-					libc::pollfd { fd: self.pidfd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+					libc::pollfd { fd: pidfd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
 				// SAFETY: `pollfd` points to one initialized `pollfd` element, and
 				// the pidfd remains open for the duration of the call. Timeout
 				// zero makes this a non-blocking readiness probe.
@@ -205,12 +237,17 @@ mod platform {
 		}
 
 		/// Resolves once the process exits: its pidfd becomes readable then.
+		/// Without a pidfd there is no exit to await: `Unsupported`, and the
+		/// caller polls [`Self::status`] instead.
 		pub async fn exited(&self) -> std::io::Result<()> {
+			let Some(pidfd) = &self.pidfd else {
+				return Err(std::io::ErrorKind::Unsupported.into());
+			};
 			// SAFETY: the cloned `OwnedFd` keeps its descriptor open and
 			// unchanged for the `AsyncFd`'s lifetime.
 			let pidfd = unsafe {
 				tokio::io::unix::AsyncFd::register_with_interest(
-					self.pidfd.try_clone()?,
+					pidfd.try_clone()?,
 					tokio::io::Interest::READABLE,
 				)
 			}?;
@@ -238,8 +275,12 @@ mod platform {
 		}
 
 		fn live_identity(&self) -> bool {
-			self.status() == ProcessStatus::Running
-				&& sys::start_time(self.pid) == Some(self.start_time)
+			self.status() == ProcessStatus::Running && self.same_start()
+		}
+
+		/// Whether the pid still names this process, by its start time.
+		fn same_start(&self) -> bool {
+			sys::start_time(self.pid) == Some(self.start_time)
 		}
 	}
 
@@ -254,6 +295,45 @@ mod platform {
 			.filter(|&pid| executable_path(pid).is_some_and(|resolved| resolved.as_os_str() == target))
 			.filter_map(Process::from_pid)
 			.collect()
+	}
+
+	#[cfg(test)]
+	mod tests {
+		use std::process::Command;
+
+		use super::{Process, ProcessStatus};
+
+		/// Without a pidfd a pin is the pid and the start time alone: once the
+		/// pid names a process of another start time (the pinned one was
+		/// reaped and its pid reused), the pin reads as exited, and neither it
+		/// nor a kill of its tree signals the process now holding the pid.
+		#[test]
+		fn without_a_pidfd_a_reused_pid_is_not_signalled() {
+			for errno in [libc::ENOSYS, libc::EPERM] {
+				let _no_pidfd = crate::sys::proc::fail_pidfd_opens(errno);
+				let mut child = Command::new("sleep")
+					.arg("30")
+					.spawn()
+					.expect("spawn sleep");
+				let Some(mut reused) = Process::from_pid(i32::try_from(child.id()).unwrap()) else {
+					let _ = child.kill();
+					let _ = child.wait();
+					panic!("errno {errno}: a running process is pinned without a pidfd");
+				};
+				reused.start_time += 1;
+				let signalled = reused.kill(libc::SIGKILL);
+				let tree = crate::proctree::Process::from_inner(reused.clone());
+				let tree_signalled = tree.kill_tree(None);
+				let status = reused.status();
+				let survived = child.try_wait().unwrap().is_none();
+				let _ = child.kill();
+				let _ = child.wait();
+				assert!(!signalled, "errno {errno}: the reused pid is not signalled");
+				assert_eq!(tree_signalled, 0, "errno {errno}: a kill of its tree signals nothing");
+				assert_eq!(status, ProcessStatus::Exited, "errno {errno}: the pin reads as exited");
+				assert!(survived, "errno {errno}: the process holding the pid runs on");
+			}
+		}
 	}
 }
 
@@ -1531,5 +1611,93 @@ mod tests {
 			.expect("wait result");
 		assert!(exited, "exit resolves the wait");
 		let _ = child.wait();
+	}
+
+	/// Where the system gives no pidfd (`pidfd_open` fails with `ENOSYS`
+	/// before Linux 5.3, or with `EPERM` under a seccomp or LSM filter), a
+	/// process is pinned by its start time instead of not at all: it opens,
+	/// `kill_tree` finds its child and kills both, and the reaped root then
+	/// reads as exited, as with a pidfd.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn without_a_pidfd_a_process_is_pinned_by_its_start_time() {
+		use std::{
+			io::{BufRead as _, BufReader},
+			os::unix::process::ExitStatusExt as _,
+			process::{Command, Stdio},
+			thread,
+			time::Instant,
+		};
+
+		for errno in [libc::ENOSYS, libc::EPERM] {
+			let _no_pidfd = crate::sys::proc::fail_pidfd_opens(errno);
+			// The root `exec`s a second sleep once its child is gone: when the
+			// KILL to the child lands first, the root does not leave `wait` and
+			// exit by itself before its own KILL arrives, so only that KILL
+			// ends it.
+			let mut root = Command::new("sh")
+				.args(["-c", "sleep 30 & echo $!; wait; exec sleep 30"])
+				.stdout(Stdio::piped())
+				.spawn()
+				.expect("spawn sh");
+			let mut line = String::new();
+			BufReader::new(root.stdout.take().unwrap())
+				.read_line(&mut line)
+				.unwrap();
+			let sleep_pid: i32 = line.trim().parse().unwrap();
+			let pinned = Process::from_pid(i32::try_from(root.id()).unwrap());
+			let sleep = Process::from_pid(sleep_pid);
+			let (Some(pinned), Some(sleep)) = (pinned, sleep) else {
+				let _ = root.kill();
+				let _ = root.wait();
+				panic!("errno {errno}: a running process is pinned without a pidfd");
+			};
+			let killed = pinned.kill_tree(Some(KILL_SIGNAL));
+			let status = root.wait().unwrap();
+			let deadline = Instant::now() + Duration::from_secs(5);
+			while sleep.status() == ProcessStatus::Running && Instant::now() < deadline {
+				thread::sleep(Duration::from_millis(10));
+			}
+			assert!(killed >= 2, "errno {errno}: the root and its sleep are signalled: {killed}");
+			assert_eq!(status.signal(), Some(KILL_SIGNAL), "errno {errno}: the root was killed");
+			assert_eq!(
+				pinned.status(),
+				ProcessStatus::Exited,
+				"errno {errno}: the reaped root reads as exited"
+			);
+			assert_eq!(sleep.status(), ProcessStatus::Exited, "errno {errno}: the sleep was killed");
+		}
+	}
+
+	/// Without a pidfd there is no exit notification to await:
+	/// `wait_for_exit` polls the pinned start time instead, timing out on a
+	/// running process and resolving once it exits.
+	#[cfg(target_os = "linux")]
+	#[tokio::test]
+	async fn without_a_pidfd_wait_for_exit_polls_the_start_time() {
+		for errno in [libc::ENOSYS, libc::EPERM] {
+			let _no_pidfd = crate::sys::proc::fail_pidfd_opens(errno);
+			let mut child = std::process::Command::new("sleep")
+				.arg("30")
+				.spawn()
+				.expect("spawn sleep");
+			let Some(process) = Process::from_pid(i32::try_from(child.id()).unwrap()) else {
+				let _ = child.kill();
+				let _ = child.wait();
+				panic!("errno {errno}: a running process is pinned without a pidfd");
+			};
+			let exited_early = process
+				.wait_for_exit(Some(Duration::from_millis(100)), CancelToken::default())
+				.await
+				.expect("bounded wait");
+			child.kill().expect("kill child");
+			let _ = child.wait();
+			let exited = process
+				.wait_for_exit(Some(Duration::from_secs(5)), CancelToken::default())
+				.await
+				.expect("bounded wait");
+			assert!(!exited_early, "errno {errno}: a running process times out");
+			assert!(exited, "errno {errno}: the exit resolves the wait");
+		}
 	}
 }

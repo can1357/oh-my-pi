@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `Process.fromPid` returning `null` for a running process, and `Process.killTree`, `Process.terminate`, `Process.children`, the shell's cleanup of cancelled commands and `pkill` passing over every process, where Linux gives no pidfd (`pidfd_open` fails with `ENOSYS` before Linux 5.3, or with `EPERM` under a seccomp or LSM filter). Such a process is now pinned by its start time, read again before each signal, so a pid that names another process by then is still never signalled.
+
 ## [19.4.1] - 2026-12-01
 
 ### Breaking Changes

@@ -175,7 +175,7 @@ fn procargs2_strings(buffer: &[u8]) -> Option<(usize, impl Iterator<Item = &[u8]
 #[cfg(target_os = "linux")]
 pub mod sys {
 	use std::{
-		fs,
+		fs, io,
 		os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
 		str::{FromStr, SplitWhitespace},
 	};
@@ -189,15 +189,65 @@ pub mod sys {
 			.filter_map(|entry| entry.file_name().to_str()?.parse().ok())
 	}
 
-	/// Opens a pidfd on whichever process holds `pid` now; callers pin identity
-	/// by re-checking [`start_time`] after the open.
-	pub fn open_pidfd(pid: i32) -> Option<OwnedFd> {
+	/// What [`open_pidfd`] gave.
+	pub enum Pidfd {
+		/// A pidfd of whichever process held the pid at the open; callers pin
+		/// identity by re-checking [`start_time`] after it.
+		Open(OwnedFd),
+		/// This system gives no pidfd: `ENOSYS` (kernels before 5.3) or
+		/// `EPERM` (a seccomp or LSM filter that refuses the call; `pidfd_open`
+		/// itself checks no permission). Callers pin the process by its
+		/// [`start_time`] alone, read at the pin and again before each signal.
+		Unavailable,
+	}
+
+	#[cfg(test)]
+	thread_local! {
+		/// The errno this thread's [`open_pidfd`] calls fail with; 0 for none.
+		static PIDFD_OPEN_ERRNO: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+	}
+
+	/// Makes this thread's [`open_pidfd`] calls fail with `errno` until the
+	/// guard is dropped, as on a system that gives no pidfd.
+	#[cfg(test)]
+	pub(crate) fn fail_pidfd_opens(errno: i32) -> impl Drop {
+		struct Restore;
+		impl Drop for Restore {
+			fn drop(&mut self) {
+				PIDFD_OPEN_ERRNO.set(0);
+			}
+		}
+		PIDFD_OPEN_ERRNO.set(errno);
+		Restore
+	}
+
+	/// `pidfd_open(pid, 0)`, sorted by [`sort_pidfd_open`]: `None` when it
+	/// failed for another reason than the system giving no pidfd (`ESRCH`: no
+	/// process has the pid).
+	pub fn open_pidfd(pid: i32) -> Option<Pidfd> {
+		#[cfg(test)]
+		if let errno @ 1.. = PIDFD_OPEN_ERRNO.get() {
+			return sort_pidfd_open(Err(io::Error::from_raw_os_error(errno)));
+		}
 		// SAFETY: pidfd_open takes scalar arguments and returns a new owned fd.
 		let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
-		(fd >= 0).then(|| {
+		sort_pidfd_open(if fd < 0 {
+			Err(io::Error::last_os_error())
+		} else {
 			// SAFETY: a successful pidfd_open returned a uniquely owned descriptor.
-			unsafe { OwnedFd::from_raw_fd(fd as i32) }
+			Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
 		})
+	}
+
+	/// What the result `opened` of a `pidfd_open` leaves to pin a process by:
+	/// [`Pidfd::Unavailable`] for `ENOSYS` and `EPERM`, `None` for any other
+	/// failure.
+	pub fn sort_pidfd_open(opened: io::Result<OwnedFd>) -> Option<Pidfd> {
+		match opened {
+			Ok(fd) => Some(Pidfd::Open(fd)),
+			Err(error) => matches!(error.raw_os_error(), Some(libc::ENOSYS | libc::EPERM))
+				.then_some(Pidfd::Unavailable),
+		}
 	}
 
 	/// Sends `signal` through `pidfd`, which can never reach a recycled pid.
@@ -233,6 +283,20 @@ pub mod sys {
 	/// with the pid it identifies a process across pid reuse.
 	pub fn start_time(pid: i32) -> Option<u64> {
 		stat_field(pid, 19)
+	}
+
+	/// Whether `pid` still names the process that started at `start_time`
+	/// (see [`start_time`]), and it has not exited: a zombie has, as a pidfd
+	/// reads it. The line is read as bytes, so a process name that is no
+	/// UTF-8 hides none of the fields after it.
+	pub fn runs(pid: i32, start_time: u64) -> bool {
+		let Ok(stat) = fs::read(format!("/proc/{pid}/stat")) else {
+			return false;
+		};
+		stat_fields(&String::from_utf8_lossy(&stat)).is_some_and(|mut fields| {
+			fields.next() != Some("Z")
+				&& fields.nth(18).and_then(|field| field.parse::<u64>().ok()) == Some(start_time)
+		})
 	}
 
 	/// The recorded parent pid (`ppid`, field 4).
@@ -453,8 +517,13 @@ mod proc_snapshot {
 			if signal == 0 {
 				return alive();
 			}
-			let Some(pidfd) = sys::open_pidfd(self.pid) else {
-				return false;
+			// An open pidfd keeps the pid from naming another process while
+			// `alive` checks it; where the system gives none, that check alone
+			// pins the process.
+			let pidfd = match sys::open_pidfd(self.pid) {
+				Some(sys::Pidfd::Open(pidfd)) => Some(pidfd),
+				Some(sys::Pidfd::Unavailable) => None,
+				None => return false,
 			};
 			if !alive() {
 				return false;
@@ -468,7 +537,11 @@ mod proc_snapshot {
 					return libc::sigqueue(self.pid, signal, value_arg) == 0;
 				}
 			}
-			sys::pidfd_send_signal(pidfd.as_fd(), signal)
+			match pidfd {
+				Some(pidfd) => sys::pidfd_send_signal(pidfd.as_fd(), signal),
+				// SAFETY: plain syscall without pointer arguments.
+				None => unsafe { libc::kill(self.pid, signal) == 0 },
+			}
 		}
 
 		pub fn cpu_times(&self) -> Option<CpuTimes> {
@@ -600,6 +673,41 @@ mod proc_snapshot {
 		u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
 			.ok()
 			.filter(|v| *v > 0)
+	}
+
+	#[cfg(test)]
+	mod tests {
+		use std::{os::unix::process::ExitStatusExt as _, process::Command};
+
+		use super::{ProcInfo, sys};
+
+		/// Where the system gives no pidfd (`pidfd_open` fails with `ENOSYS`
+		/// before Linux 5.3, or with `EPERM` under a seccomp or LSM filter), a
+		/// listed process is still signalled: by its pid, once its start time
+		/// shows that the pid still names it. A listing whose start time the
+		/// pid no longer has (the pid was reused) is not signalled.
+		#[test]
+		fn without_a_pidfd_a_process_is_signalled_by_its_start_time() {
+			for errno in [libc::ENOSYS, libc::EPERM] {
+				let _no_pidfd = sys::fail_pidfd_opens(errno);
+				let mut child = Command::new("sleep").arg("30").spawn().expect("spawn sleep");
+				let listed = ProcInfo::from_pid(child.id() as i32).expect("the sleep is listed");
+				let mut reused = listed.clone();
+				reused.stat.start_time += 1;
+				assert!(
+					!reused.signal(libc::SIGKILL, None),
+					"errno {errno}: a reused pid is not signalled"
+				);
+				assert!(child.try_wait().unwrap().is_none(), "errno {errno}: the sleep still runs");
+				let signalled = listed.signal(libc::SIGKILL, None);
+				if !signalled {
+					let _ = child.kill();
+				}
+				let status = child.wait().unwrap();
+				assert!(signalled, "errno {errno}: the listed process is signalled without a pidfd");
+				assert_eq!(status.signal(), Some(libc::SIGKILL), "errno {errno}: killed by the signal");
+			}
+		}
 	}
 }
 

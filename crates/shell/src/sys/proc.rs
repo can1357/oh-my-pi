@@ -120,6 +120,34 @@ pub fn signal_pinned(p: &ProcInfo, sig: Signal) -> io::Result<bool> {
 	sys::signal_pinned(p, i32::from(sig.number(Platform::current())))
 }
 
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+	/// The errno this thread's `pidfd_open` calls fail with; 0 for none.
+	static PIDFD_OPEN_ERRNO: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+}
+
+/// Makes this thread's `pidfd_open` calls, here and in [`crate::proctree`],
+/// fail with `errno` until the guard is dropped, as on a system that gives
+/// no pidfd.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn fail_pidfd_opens(errno: i32) -> impl Drop {
+	struct Restore;
+	impl Drop for Restore {
+		fn drop(&mut self) {
+			PIDFD_OPEN_ERRNO.set(0);
+		}
+	}
+	PIDFD_OPEN_ERRNO.set(errno);
+	Restore
+}
+
+/// The errno [`fail_pidfd_opens`] makes this thread's `pidfd_open` calls
+/// fail with, if any.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn pidfd_open_failure() -> Option<i32> {
+	Some(PIDFD_OPEN_ERRNO.get()).filter(|&errno| errno != 0)
+}
+
 /// `roots` and every process descended from them in `table`, a snapshot of
 /// the process table.
 ///
@@ -307,6 +335,10 @@ mod sys {
 	}
 
 	fn pidfd_open(pid: i32) -> io::Result<OwnedFd> {
+		#[cfg(test)]
+		if let Some(errno) = super::pidfd_open_failure() {
+			return Err(io::Error::from_raw_os_error(errno));
+		}
 		// SAFETY: pidfd_open takes scalar arguments and returns a new fd.
 		let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
 		if fd < 0 {
@@ -320,8 +352,9 @@ mod sys {
 		let pidfd = match pidfd_open(p.pid) {
 			Ok(fd) => Some(fd),
 			Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return Ok(false),
-			// Kernels before 5.3: fall back to a start-time recheck.
-			Err(e) if e.raw_os_error() == Some(libc::ENOSYS) => None,
+			// No pidfd from this system (kernels before 5.3: `ENOSYS`; a seccomp
+			// or LSM filter: `EPERM`): fall back to a start-time recheck.
+			Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) => None,
 			Err(e) => return Err(e),
 		};
 		// With the pidfd open the pid cannot be reused for another process
@@ -522,5 +555,35 @@ mod tests {
 		assert!(signal_pinned(&p, Signal::Kill).unwrap());
 		let status = child.wait().unwrap();
 		assert!(!status.success());
+	}
+
+	/// Where the system gives no pidfd (`pidfd_open` fails with `ENOSYS`
+	/// before Linux 5.3, or with `EPERM` under a seccomp or LSM filter), a
+	/// pinned signal rests on the start-time recheck alone: an impostor
+	/// identity is still not signalled, and the scanned process is.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_pinned_signal_without_a_pidfd_rechecks_the_start_time() {
+		for errno in [libc::ENOSYS, libc::EPERM] {
+			let _no_pidfd = fail_pidfd_opens(errno);
+			let mut child = std::process::Command::new("/bin/sleep")
+				.arg("5")
+				.spawn()
+				.unwrap();
+			let mut p = info(child.id() as i32).unwrap();
+			p.start = p.start.wrapping_add(1);
+			let impostor = signal_pinned(&p, Signal::Kill);
+			let survived = child.try_wait().unwrap().is_none();
+			p.start = p.start.wrapping_sub(1);
+			let pinned = signal_pinned(&p, Signal::Kill);
+			if !matches!(pinned, Ok(true)) {
+				let _ = child.kill();
+			}
+			let status = child.wait().unwrap();
+			assert!(matches!(impostor, Ok(false)), "errno {errno}: impostor identity: {impostor:?}");
+			assert!(survived, "errno {errno}: the impostor signal reached the process");
+			assert!(matches!(pinned, Ok(true)), "errno {errno}: scanned process: {pinned:?}");
+			assert!(!status.success());
+		}
 	}
 }
