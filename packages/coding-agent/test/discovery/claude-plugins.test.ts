@@ -300,7 +300,10 @@ describe("listClaudePluginRoots", () => {
 		// A dangling link: the target is created right after the containment check resolves it as missing.
 		await fs.symlink(outsidePath, linkPath);
 		await Promise.all([
-			fs.writeFile(path.join(pluginPath, ".claude-plugin", "plugin.json"), JSON.stringify({ mcpServers: "./mcp.json" })),
+			fs.writeFile(
+				path.join(pluginPath, ".claude-plugin", "plugin.json"),
+				JSON.stringify({ mcpServers: "./mcp.json" }),
+			),
 			fs.writeFile(
 				registryPath,
 				JSON.stringify({
@@ -359,9 +362,9 @@ describe("listClaudePluginRoots", () => {
 		const result = await loadCapability<Skill>("skills", { cwd: ctx.home });
 
 		expect(result.all.find(skill => skill.name === "escaped")).toBeUndefined();
-		expect(
-			result.warnings.some(warning => warning.includes("Ignoring skills directory outside plugin root")),
-		).toBe(true);
+		expect(result.warnings.some(warning => warning.includes("Ignoring skills directory outside plugin root"))).toBe(
+			true,
+		);
 	});
 
 	test("a symlink inside a plugin's skills directory that points at a skill outside the plugin root does not load", async () => {
