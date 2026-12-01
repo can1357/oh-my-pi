@@ -4242,6 +4242,57 @@ mod testing {
 
 			assert_eq!(collector.join().unwrap(), payload);
 		}
+
+		/// Sets `O_NONBLOCK` on the read end of a pipe and wraps it as fd 0.
+		fn nonblocking_stdin(reader: std::io::PipeReader) -> OpenFile {
+			use nix::fcntl::{FcntlArg, OFlag, fcntl};
+
+			fcntl(&reader, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).unwrap();
+			OpenFile::from(reader)
+		}
+
+		/// Contract: a nonblocking pipe that is empty while its writer is open
+		/// is waited for, as a blocking one is. The first read must not fail
+		/// with `WouldBlock`; it returns what the writer sends later.
+		#[test]
+		fn a_nonblocking_pipe_with_a_later_writer_is_waited_for() {
+			let (mut host, _capture) = Host::for_test("reader", "", "/");
+			let (reader, mut writer) = std::io::pipe().unwrap();
+			host.set_test_stdin(nonblocking_stdin(reader));
+			let producer = std::thread::spawn(move || {
+				std::thread::sleep(std::time::Duration::from_millis(300));
+				writer.write_all(b"later").unwrap();
+			});
+
+			let mut bytes = Vec::new();
+			let read = host.stdin.read_to_end(&mut bytes).map_err(|error| error.kind());
+			producer.join().unwrap();
+			assert_eq!(read, Ok(5), "the read failed instead of waiting for the writer");
+			assert_eq!(bytes, b"later");
+		}
+
+		/// Contract: the wait for a nonblocking pipe watches for a cancel. With
+		/// the writer open and silent, the read ends with the cancel error once
+		/// the flag is raised, and not with `WouldBlock` at once.
+		#[test]
+		fn a_cancel_ends_the_wait_for_a_nonblocking_pipe_with_a_silent_writer() {
+			let (mut host, _capture) = Host::for_test("reader", "", "/");
+			let (reader, writer) = std::io::pipe().unwrap();
+			host.set_test_stdin(nonblocking_stdin(reader));
+			let cancel = host.cancel_flag_for_test();
+			let canceller = std::thread::spawn(move || {
+				std::thread::sleep(std::time::Duration::from_millis(300));
+				cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+			});
+
+			let read = host.stdin.read(&mut [0; 8]);
+			canceller.join().unwrap();
+			drop(writer);
+			assert!(
+				read.as_ref().is_err_and(omp_vfs::is_cancelled),
+				"expected the cancel error after the flag was raised, got {read:?}"
+			);
+		}
 	}
 
 	mod async_stdio {

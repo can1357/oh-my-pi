@@ -11997,4 +11997,139 @@ mod tests {
 		assert_eq!(std::fs::read_to_string(dir.path().join("out")).unwrap(), "");
 		assert_eq!(code, crate::host::INTERRUPTED_EXIT_CODE);
 	}
+
+	/// Serves the sibling files `sed -i` creates through a provider handle
+	/// until the first one is closed. Closing it raises the cancel, as a cancel
+	/// that lands during the last write would. The handle is done with the file
+	/// by then, so its path goes back to the host, whose `rename` does not look
+	/// at the cancel: only a check made by `sed` itself can keep the input.
+	#[cfg(unix)]
+	#[derive(Debug)]
+	struct CancelWhenTheEditIsClosed {
+		input:  std::path::PathBuf,
+		closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+		cancel: tokio_util::sync::CancellationToken,
+	}
+
+	#[cfg(unix)]
+	#[derive(Debug)]
+	struct EditHandle {
+		file:   std::fs::File,
+		closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+		cancel: tokio_util::sync::CancellationToken,
+	}
+
+	#[cfg(unix)]
+	#[async_trait::async_trait]
+	impl omp_vfs::FileHandle for EditHandle {
+		async fn read(&self, _: &mut [u8]) -> std::io::Result<usize> {
+			Err(std::io::ErrorKind::Unsupported.into())
+		}
+
+		async fn write(&self, buf: &[u8]) -> std::io::Result<usize> {
+			std::io::Write::write(&mut &self.file, buf)
+		}
+
+		async fn seek(&self, _: std::io::SeekFrom) -> std::io::Result<u64> {
+			Err(std::io::ErrorKind::Unsupported.into())
+		}
+
+		async fn metadata(&self) -> std::io::Result<omp_vfs::Metadata> {
+			Err(std::io::ErrorKind::Unsupported.into())
+		}
+
+		async fn close(&self) -> std::io::Result<()> {
+			self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+			self.cancel.cancel();
+			Ok(())
+		}
+	}
+
+	#[cfg(unix)]
+	#[async_trait::async_trait]
+	impl omp_vfs::FileSystem for CancelWhenTheEditIsClosed {
+		fn is_native_local(&self, path: &std::path::Path) -> bool {
+			let sibling = path != self.input && path.parent() == self.input.parent();
+			!sibling || self.closed.load(std::sync::atomic::Ordering::SeqCst)
+		}
+
+		async fn open(
+			&self,
+			path: &std::path::Path,
+			_: &omp_vfs::OpenOptions,
+		) -> std::io::Result<omp_vfs::File> {
+			use std::os::unix::fs::OpenOptionsExt as _;
+
+			let file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
+			Ok(omp_vfs::File::from_handle(EditHandle {
+				file,
+				closed: std::sync::Arc::clone(&self.closed),
+				cancel: self.cancel.clone(),
+			}))
+		}
+
+		async fn metadata(&self, _: &std::path::Path) -> std::io::Result<omp_vfs::Metadata> {
+			Err(std::io::ErrorKind::Unsupported.into())
+		}
+
+		async fn read_dir(&self, _: &std::path::Path) -> std::io::Result<omp_vfs::ReadDir> {
+			Err(std::io::ErrorKind::Unsupported.into())
+		}
+
+		async fn set_permissions(
+			&self,
+			path: &std::path::Path,
+			permissions: omp_vfs::Permissions,
+		) -> std::io::Result<()> {
+			use std::os::unix::fs::PermissionsExt as _;
+
+			std::fs::set_permissions(path, std::fs::Permissions::from_mode(permissions.mode()))
+		}
+	}
+
+	/// Runs `sed` with `args` over `f`, whose edit raises the cancel as its
+	/// temporary file is closed: after the final write, before the first
+	/// rename of the original. The input must keep its bytes, with no backup
+	/// and no temporary file beside it.
+	#[cfg(unix)]
+	async fn assert_cancel_during_the_final_write_keeps_the_input(args: &[&str]) {
+		let dir = tempfile::tempdir().unwrap();
+		let input = dir.path().join("f");
+		std::fs::write(&input, "x\ny\nz\n").unwrap();
+		let cancel = tokio_util::sync::CancellationToken::new();
+		let fs = omp_vfs::Fs::new(std::sync::Arc::new(CancelWhenTheEditIsClosed {
+			input,
+			closed: std::sync::Arc::default(),
+			cancel: cancel.clone(),
+		}));
+		let mut invocation = crate::extras::Invocation::new(
+			args.iter().map(ToString::to_string).collect(),
+			dir.path().to_path_buf(),
+			fs,
+		);
+		invocation.cancel = Some(cancel);
+		let code = crate::extras::run(invocation).await;
+		assert_eq!(
+			std::fs::read_to_string(dir.path().join("f")).unwrap(),
+			"x\ny\nz\n",
+			"sed replaced its input after the cancel"
+		);
+		assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "a backup or temporary file is left behind");
+		assert_eq!(code, crate::host::INTERRUPTED_EXIT_CODE);
+	}
+
+	/// A cancel during the final write of `sed -i` must not replace the input.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn sed_i_keeps_its_file_when_cancelled_during_the_final_write() {
+		assert_cancel_during_the_final_write_keeps_the_input(&["sed", "-i", "s/x/X/", "f"]).await;
+	}
+
+	/// With a backup suffix the first rename moves the original aside; a
+	/// cancel during the final write must stop `sed` before it.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn sed_i_with_a_backup_keeps_its_file_when_cancelled_during_the_final_write() {
+		assert_cancel_during_the_final_write_keeps_the_input(&["sed", "-i.bak", "s/x/X/", "f"]).await;
+	}
 }
