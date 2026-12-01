@@ -109,7 +109,7 @@ test("streams reasoning, text, and tool calls in order with usage from token met
 	);
 	expect(result.stopReason).toBe("toolUse");
 	expect(result.content).toEqual([
-		{ type: "thinking", thinking: "thinking", thinkingSignature: "sig-1" },
+		{ type: "thinking", thinking: "thinking", thinkingSignature: "sig-1", duration: expect.any(Number) },
 		{ type: "text", text: "before tool" },
 		{ type: "toolCall", id: "a", name: "first", arguments: { x: 1 } },
 		{ type: "toolCall", id: "b", name: "second", arguments: { value: 2 } },
