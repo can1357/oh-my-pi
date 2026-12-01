@@ -10374,8 +10374,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			laps.lap("messagesMs");
 			if (!overrideIsCurrent()) continue;
 			logger.debug("Agent start prepared", { origin, attempts: attempt + 1, ...laps.record() });
+			const override = result?.systemPrompt;
 			return {
-				baseToolCommandCatalogDelivered: result?.systemPrompt === undefined,
+				// An override that keeps every base block verbatim (appending blocks or text) still
+				// delivers the base tool-command catalog, so mount and roster notices need not repeat it.
+				baseToolCommandCatalogDelivered:
+					override === undefined ||
+					basePreparation.systemPrompt.every(block => override.some(part => part.includes(block))),
 				commit: () => {
 					// No await may separate ownership validation from publishing memory and policy.
 					if (!isCurrent() || !overrideIsCurrent()) return undefined;
