@@ -29,6 +29,7 @@ import {
 	errorMessage,
 	formatDuration,
 	formatNumber,
+	getActiveProfile,
 	getProjectDir,
 	isEnoent,
 	logger,
@@ -46,6 +47,7 @@ import {
 	formatModelStringWithRouting,
 	type ResolvedModelRoleValue,
 	resolveExactModelIdentity,
+	resolveModelRoleValue,
 } from "../config/model-resolver";
 import { notifyTerminal } from "@oh-my-pi/pi-tui/driver/session";
 import { isSettingsInitialized, Settings, settings } from "../config/settings";
@@ -121,7 +123,7 @@ import type { CompactMode } from "../session/compact-modes";
 import type { ForeignSessionSource } from "../session/foreign-session-store";
 import { HistoryStorage } from "../session/history-storage";
 import { syncTextPrediction, textPredictionBackend } from "../predict/client";
-import { type CustomMessage, USER_INTERRUPT_LABEL } from "../session/messages";
+import { USER_INTERRUPT_LABEL } from "../session/messages";
 import type { ToolCall } from "../ui/transcript/tool-block";
 import { resolveMarkdownLinkHrefs } from "../internal-urls/hyperlink-targets";
 import type { ResolveContext } from "../internal-urls/index";
@@ -144,7 +146,12 @@ import { formatCoarseDuration } from "./view-model/chrome/format";
 import { type DictationTarget, MicCursor, type SttCallbacks, STTController, type SttState } from "../stt";
 import type { SpaceHoldHandler } from "../config/keybindings/space-hold";
 
-import { parseConfiguredThinkingLevel } from "../thinking/levels";
+import {
+	AUTO_THINKING,
+	newSessionThinkingLevel,
+	parseConfiguredThinkingLevel,
+	resolveConfiguredThinkingLevel,
+} from "../thinking/levels";
 
 import { isMCPToolName } from "../tools/builtin-names";
 import type { LspStartupServerInfo } from "../tools";
@@ -379,6 +386,7 @@ import {
 import { cfgTaskShowResolvedModelBadge, cfgWorktreeOnExit, cfgWorktreeOnStart } from "../task/settings";
 import { cfgMcpRenderMarkdownResults } from "../mcp/settings";
 import {
+	cfgDefaultThinkingLevel,
 	cfgExpandThinkingBlocks,
 	cfgHideThinkingBlock,
 	cfgProseOnlyThinking,
@@ -461,6 +469,7 @@ import {
 } from "../ui/shell";
 import { AnsiText } from "../ui/transcript/ansi-text";
 import type { ExecRun } from "../ui/transcript/exec-run";
+import { NoticeLine } from "../ui/transcript/messages/notices";
 import { applyFileLinkSetting } from "../utils/file-links";
 import { openPath } from "../utils/open";
 import { AppFrame } from "./interactive/frame";
@@ -475,7 +484,8 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 
 import { composerBorderColor } from "./interactive/border-color";
 import { sharedStartupCache } from "./interactive/startup-cache";
-import { predictStatus } from "./interactive/status-prediction";
+import { statusLineHost } from "./status-line-host";
+import { statusModel } from "../ui/status/facts";
 import { bold } from "@oh-my-pi/pi-tui/theme/theme";
 
 /** Settings with live UI side effects; one coalesced listener applies them so a bulk reload rebuilds once. */
@@ -961,26 +971,39 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	/**
-	 * Draw a fleet row at the end of the main transcript now (when it is shown) and record it in the
-	 * session as a display-only message: mid-run the session saves it at the turn's end, where the
-	 * live row stands in for it until a rebuild draws the record.
+	 * Draw a fleet row at the end of the main transcript now (when it is shown) and save it in the
+	 * session there, a display-only message: it emits no message events (this draws it) and, never
+	 * in context, needs no turn boundary, so a row landing mid-run is saved where it showed.
 	 */
 	#recordFleetRow(row: FleetRow): void {
-		const payload = { customType: row.customType, content: row.content, display: true, details: row.details };
+		const timestamp = Date.now();
 		if (this.focusedAgentId === undefined) {
-			const message: CustomMessage = { role: "custom", ...payload, excludeFromContext: true, timestamp: Date.now() };
-			const block = this.#presenter.presentMessage(message);
-			if (block) this.#fleetRows.set(row.details.fleetId, block);
+			this.#presenter.presentMessage({
+				role: "custom",
+				customType: row.customType,
+				content: row.content,
+				display: true,
+				details: row.details,
+				excludeFromContext: true,
+				timestamp,
+			});
 		}
-		this.session
-			.sendCustomMessage({ ...payload, excludeFromContext: true })
-			.catch((error: unknown) => logger.warn("Fleet row not recorded", { error: String(error) }));
+		this.session.sessionManager.appendCustomMessageEntry(
+			row.customType,
+			row.content,
+			true,
+			row.details,
+			"agent",
+			timestamp,
+			true,
+		);
 	}
 
 	/**
 	 * A fleet button's act on its item: tray acts (`tray.thread`, `tray.stop`, `tray.retry`, …) and
-	 * a mention's `fleet.thread` go to the tray feed; `agent.steer` addresses the draft to the
-	 * agent; `agent.fold` folds its thread. A terminal sends `act=value` in one string.
+	 * `fleet.open` (a wait card's agent; a mention chip sends it as `fleet.thread`) go to the tray
+	 * feed; `agent.steer` addresses the draft to the agent; `agent.fold` folds its thread. A terminal
+	 * sends `act=value` in one string.
 	 */
 	#onFleetAction(act: string, value: string | undefined): void {
 		const split = value === undefined ? act.indexOf("=") : -1;
@@ -989,7 +1012,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (!ref) return;
 		switch (name) {
 			case "fleet.thread":
-				this.#tray.act("tray.thread", ref);
+			case "fleet.open":
+				this.#tray.act("fleet.open", ref);
 				return;
 			case "agent.steer":
 				this.#steerAgent(ref);
@@ -1433,18 +1457,12 @@ export class InteractiveMode implements InteractiveModeContext {
 		// A parked agent revives, as a message sent to it does; the view stays where it is.
 		const live = await AgentLifecycleManager.global().ensureLive(id);
 		if (!isAgentViewSession(live)) throw new Error(`Agent ${id} is homed on another thread: open it to message it.`);
-		const sent: FleetSentDetails = { fleetId: `sent:${id}:${Date.now().toString(36)}`, ref: id, text };
+		const sent: FleetSentDetails = { ref: id, text };
 		this.#recordFleetRow({ customType: FLEET_SENT_MESSAGE_TYPE, content: `You → ${id}: ${text}`, details: sent });
 		// Its turn runs on its own: the composer is free at once, as for any send to a peer.
 		live
 			.prompt(text, { streamingBehavior: "steer", ...(images && images.length > 0 ? { images: [...images] } : {}) })
 			.catch((error: unknown) => this.showError(error instanceof Error ? error.message : String(error)));
-	}
-	fleetRowShown(fleetId: string): boolean {
-		const block = this.#fleetRows.get(fleetId);
-		if (!block) return false;
-		this.#fleetRows.delete(fleetId);
-		return this.shell.transcript.blocks().includes(block);
 	}
 	drawsFleetReceipts(): boolean {
 		return this.#trayShown() && this.collabGuest === undefined;
@@ -1503,8 +1521,6 @@ export class InteractiveMode implements InteractiveModeContext {
 	readonly #tray: TrayFeed;
 	/** The fleet's threads in the transcript: unfolded agents and job cards, mention states, receipts. */
 	readonly #fleet: FleetThreads;
-	/** Fleet rows (receipts, sent rows) drawn the moment they happened, by id, until the session records them. */
-	readonly #fleetRows = new Map<string, TranscriptBlock>();
 	/** Agents being opened for viewing; see `TrayInput.reviving`. */
 	readonly #trayReviving = new Set<string>();
 	readonly #trayMain = new TrayMainActivity(false);
@@ -1860,23 +1876,68 @@ export class InteractiveMode implements InteractiveModeContext {
 		});
 	}
 
-	/** Keep the startup cache's status prediction current for the next launch's first frame. */
+	/**
+	 * Cache the status bar a fresh session here starts with, for the next launch's first frame. Written once per
+	 * launch from persisted config: prepaint runs only for launches without model flags, so `--model` overrides,
+	 * session-only switches and a focused agent's facts stay out of it.
+	 */
 	#predictStatusForNextLaunch(): void {
 		const cache = sharedStartupCache();
 		if (!cache) return;
-		const project = getProjectDir();
-		let freshContext = cache.read(project).status?.facts.context;
-		this.#effect(() => {
-			const facts = this.statusLine.facts();
-			const settings = this.statusLine.settings();
-			if (this.focusedAgentId !== undefined) return;
-			if (untrack(() => this.viewSession.messages.length) === 0) freshContext = facts.context;
-			if (!freshContext) return;
-			// A fresh session runs at the configured tier, not this one's selected tier.
-			const model = untrack(() => this.session.model);
-			const fastTier = model && this.session.configuredFastTier(model);
-			cache.writeStatus(project, predictStatus(facts, settings, { context: freshContext, fastTier }));
+		const roles = {
+			getModelRole: (role: string) =>
+				this.settings.getProjectModelRole(role) ?? this.settings.getGlobalModelRole(role),
+		};
+		const role = resolveModelRoleValue(roles.getModelRole("default"), this.session.modelRegistry.getAvailable(), {
+			settings: this.settings,
+			roleLookup: roles,
 		});
+		const model = role.model;
+		// Without a resolvable default the next launch picks a fallback: keep the previous prediction.
+		if (!model) return;
+		const project = getProjectDir();
+		// A fresh session's occupancy (system prompt and tools); a resumed one keeps the last fresh reading.
+		const tokens =
+			this.session.messages.length === 0
+				? this.session.getContextUsage()?.tokens
+				: cache.read(project).status?.facts.context.tokens;
+		if (tokens === undefined) return;
+		const contextWindow = model.contextWindow ?? 0;
+		const thinking = newSessionThinkingLevel(
+			model,
+			role.explicitThinkingLevel ? role.thinkingLevel : undefined,
+			parseConfiguredThinkingLevel(cfgDefaultThinkingLevel.get(this.settings)),
+		);
+		const thinkingLevel = resolveConfiguredThinkingLevel(model, thinking);
+		const fastTier = this.session.configuredFastTier(model);
+		const autoCompact = this.session.autoCompactionEnabled;
+		const compaction = autoCompact
+			? statusLineHost.computeCompactionBoundaries(this.session, contextWindow, model)
+			: null;
+		const profile = getActiveProfile();
+		cache.writeStatus(
+			project,
+			{
+				settings: statusLineHost.getSettings(),
+				facts: {
+					model: statusModel(model),
+					...(thinkingLevel ? { thinkingLevel } : {}),
+					...(thinking === AUTO_THINKING ? { autoThinking: true } : {}),
+					...(fastTier ? { fastTier } : {}),
+					...(compaction ? { compaction } : {}),
+					...(profile ? { profile } : {}),
+					usingSubscription: this.session.modelRegistry.isUsingSubscription(model),
+					autoCompact,
+					context: {
+						tokens,
+						window: contextWindow,
+						percent: contextWindow > 0 ? (tokens / contextWindow) * 100 : null,
+					},
+				},
+			},
+			// A project-scoped default must not become every other folder's first frame.
+			{ local: this.settings.getProjectModelRole("default") !== undefined },
+		);
 	}
 
 	/** Run `fn` as an effect owned by this mode (disposed at stop). */
@@ -3758,7 +3819,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		});
 	}
 
-	/** Tern's empty-composer text: `/btw`, the ask above, the focused subagent, else the quoted session title. */
+	/** Tern's empty-composer text: `/btw`, the ask above, the focused subagent, else the session title in italics. */
 	#nativeComposerPlaceholder(): TspText | undefined {
 		this.#composerHintRevision();
 		if (this.isBtwFocused) return "Ask about this…";
@@ -3766,7 +3827,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		const agent = this.focusedAgentId;
 		if (agent !== undefined) return `Message ${agent}`;
 		const title = this.sessionManager.getSessionName();
-		return title ? [{ t: `“${title}”`, s: "em" }] : undefined;
+		return title ? [{ t: title, s: "em" }] : undefined;
 	}
 
 	rebuildChatFromMessages(): void {
@@ -6697,13 +6758,16 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.showWarning(`LSP startup failed for ${names}${detail}. It will retry lazily on write.`);
 	}
 
-	/** Redraw the header under the welcome card: config warnings (#10048), then the startup changelog. */
+	/**
+	 * Redraw the header under the welcome card: config warnings (#10048) as warning notices, then the
+	 * startup changelog. Natively a notice keeps an empty chat's floating composer (it shows under it).
+	 */
 	#syncHeaderExtras(): void {
 		const transcript = this.shell.transcript;
 		for (const block of this.#headerBlocks) transcript.remove(block);
 		this.#headerBlocks = [];
 		const factories: (() => JSXNode)[] = this.session.configWarnings.map(
-			warning => () => jsx(AnsiText, { text: `${currentTheme().fg("warning", `Warning: ${warning}`)}\n`, padX: 1 }),
+			warning => () => jsx(NoticeLine, { tone: "warning", message: warning }),
 		);
 		if (this.#headerAfter) factories.push(this.#headerAfter);
 		if (factories.length === 0) return;

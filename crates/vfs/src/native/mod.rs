@@ -15,16 +15,17 @@ use std::{
 
 #[cfg(unix)]
 pub(crate) use self::unix::{
-	access, allocated_size, chown, close, file_id, file_id_of, file_is_locked, file_metadata,
+	Stamp, access, allocated_size, chown, close, file_id, file_id_of, file_is_locked, file_metadata,
 	file_set_permissions, file_set_times, fstat_fs, get_xattr, link_count, list_xattr, make_node,
-	remove_xattr, set_dir_mode, set_permissions, set_times, set_xattr, stat_fs, symlink,
+	read_at, regular_stamp, remove_xattr, set_dir_mode, set_permissions, set_times, set_xattr,
+	stamp, stat_fs, symlink, write_at,
 };
 #[cfg(windows)]
 pub(crate) use self::windows::{
-	HandleInfo, access, allocated_size, chown, close, file_id, file_id_of, file_is_locked,
+	HandleInfo, Stamp, access, allocated_size, chown, close, file_id, file_id_of, file_is_locked,
 	file_metadata, file_set_permissions, file_set_times, fstat_fs, get_xattr, link_count,
-	list_xattr, make_node, remove_xattr, set_dir_mode, set_permissions, set_times, set_xattr,
-	stat_fs, symlink,
+	list_xattr, make_node, read_at, regular_stamp, remove_xattr, set_dir_mode, set_permissions,
+	set_times, set_xattr, stamp, stat_fs, symlink, write_at,
 };
 use crate::{
 	canonicalize::{Resolver, canonicalize},
