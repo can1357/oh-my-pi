@@ -7905,7 +7905,7 @@ pub mod named_writer {
 use std::{
 	cell::RefCell,
 	io::{self, Write},
-	path::PathBuf,
+	path::{Path, PathBuf},
 	rc::Rc,
 };
 
@@ -8051,6 +8051,11 @@ impl NamedWriter {
 			return Ok(writer);
 		}
 
+		let open_error =
+			|e: &io::Error| SedError::new(4, format!("couldn't open file {}: {}", path.display(), strip_errno(e)));
+		if let Some(error) = descriptor_directory_error(&path, paths) {
+			return Err(open_error(&error));
+		}
 		let target = match DescriptorPath::parse(&path) {
 			Some(DescriptorPath::Fd(STDOUT_FD)) => Target::Stdout,
 			Some(DescriptorPath::Fd(STDERR_FD)) => Target::Stderr,
@@ -8061,9 +8066,7 @@ impl NamedWriter {
 						paths.resolve(&path),
 						OpenOptions::new().create(true).write(true).truncate(true),
 					)
-					.map_err(|e| {
-						SedError::new(4, format!("couldn't open file {}: {}", path.display(), strip_errno(&e)))
-					})?;
+					.map_err(|e| open_error(&e))?;
 				Target::File(BlockWriter::new(file))
 			},
 		};
@@ -8148,6 +8151,49 @@ impl Drop for NamedWriter {
 	fn drop(&mut self) {
 		if let Target::File(writer) = &mut self.target {
 			let _ = writer.write_buffer();
+		}
+	}
+}
+
+/// Why `w` cannot open `path` when it ends in `/` or `/.` and resolving drops
+/// that tail, which for a local Unix path happens only for one of the shell's
+/// descriptors (`/dev/stdout/`, `/dev/fd/3/.`): as GNU's open does, it refuses
+/// to create a name ending in `/`, and `.` needs the descriptor's file to be a
+/// directory. `/dev/tty` is a file in every process, though the shell resolves
+/// it only when its stdin is a terminal, so `.` after it asks `/dev/tty`
+/// itself.
+fn descriptor_directory_error(path: &Path, paths: &ShellPaths) -> Option<io::Error> {
+	let dot = directory_tail(path)?;
+	let resolved = paths.resolve(path);
+	if directory_tail(&resolved).is_some() {
+		return None;
+	}
+	let is_directory = || io::Error::new(io::ErrorKind::IsADirectory, "Is a directory");
+	if !dot {
+		return Some(is_directory());
+	}
+	let file = match DescriptorPath::parse(&paths.resolve_link(path)) {
+		Some(DescriptorPath::Terminal) => Path::new("/dev/tty"),
+		_ => resolved.as_path(),
+	};
+	Some(match paths.fs().metadata(file) {
+		Ok(metadata) if metadata.is_dir() => is_directory(),
+		Ok(_) => io::Error::new(io::ErrorKind::NotADirectory, "Not a directory"),
+		Err(error) => error,
+	})
+}
+
+/// Whether `path` ends in `/` or `/.` names (`d/`, `d/./`), and if so whether
+/// a `.` is among them.
+fn directory_tail(path: &Path) -> Option<bool> {
+	let name = path.as_os_str().as_encoded_bytes();
+	let is_separator = |byte: &u8| std::path::is_separator(char::from(*byte));
+	let (mut end, mut dot) = (name.len(), false);
+	loop {
+		match &name[..end] {
+			[.., last] if is_separator(last) => end -= 1,
+			[.., separator, b'.'] if is_separator(separator) => (end, dot) = (end - 2, true),
+			_ => return (end < name.len()).then_some(dot),
 		}
 	}
 }
@@ -11555,6 +11601,33 @@ mod tests {
 			assert_eq!((code, capture.err().as_str()), (0, ""), "{second}");
 			let file = std::fs::read_to_string(dir.path().join("d/o")).unwrap();
 			assert_eq!(file, written, "{second}");
+		}
+	}
+
+	/// GNU sed 4.9 cannot open `w /dev/stdout/` or another descriptor's name
+	/// followed by `/` or `/.`, which asks for its file as a directory, and
+	/// stops before any output; such a name never writes to the descriptor.
+	/// Input `a b`; GNU's status and message. Unix only: there `/.` reaches the
+	/// open descriptor's file, which is no directory, and `/dev/tty/.` reaches
+	/// the device `/dev/tty`, though the stdin here is no terminal.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn w_cannot_open_a_descriptor_named_as_a_directory() {
+		let dir = tempfile::tempdir().unwrap();
+		for (script, error) in [
+			(&["-e", "w /dev/stdout/"][..], "/dev/stdout/: Is a directory"),
+			(&["-e", "w /dev/stderr", "-e", "w /dev/stderr/"], "/dev/stderr/: Is a directory"),
+			(&["-e", "s/a/X/w /dev/stdout/"], "/dev/stdout/: Is a directory"),
+			(&["-e", "w /dev/fd/7/"], "/dev/fd/7/: Is a directory"),
+			(&["-e", "w /dev/stdout/."], "/dev/stdout/.: Not a directory"),
+			(&["-e", "w /dev/stdout/./"], "/dev/stdout/./: Not a directory"),
+			(&["-e", "w /dev/fd/7/."], "/dev/fd/7/.: No such file or directory"),
+			(&["-e", "w /dev/tty/."], "/dev/tty/.: Not a directory"),
+		] {
+			let argv = [&["sed", "-n"][..], script].concat();
+			let (code, out, err) = crate::host::run_extra(&argv, "a\nb\n", dir.path(), &[]).await;
+			let expected = format!("sed: couldn't open file {error}\n");
+			assert_eq!((code, out.as_str(), err.as_str()), (4, "", expected.as_str()), "{script:?}");
 		}
 	}
 }

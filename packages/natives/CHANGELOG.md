@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed the `sed` builtin writing `w d/o` and `w d/./o` (or `w d//o`) through one stream: two `w` commands now open a file once only when they spell its name the same way, as GNU sed 4.9 does; `d/./o` and `d//o` open `d/o` again.
+- Fixed the `sed` builtin writing `w d/o` and `w d/./o` (or `w d//o`) through one stream, and `w /dev/stdout/` writing to standard output: two `w` commands now open a file once only when they spell its name the same way, and a descriptor's name followed by `/` fails to open (`Is a directory`), as GNU sed 4.9 does ([#20939](https://github.com/can1357/oh-my-pi/pull/20939) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.1] - 2026-12-01
 
