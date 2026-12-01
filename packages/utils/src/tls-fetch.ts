@@ -14,6 +14,11 @@
  * always seeds `tls.getCACertificates("default")` (bundled, system when
  * `NODE_USE_SYSTEM_CA=1`, and extra roots) when the caller has not already
  * curated their own CA list.
+ *
+ * {@link readPemValue} is the one reader of PEM material, inline or from a
+ * file, for every TLS option (`NODE_EXTRA_CA_CERTS` and Foundry's client
+ * certificate and key), and {@link wrapFetchForClientCertificate} presents a
+ * client certificate and key for mutual TLS, merged into `RequestInit.tls`.
  */
 import * as fs from "node:fs";
 import * as tls from "node:tls";
@@ -28,18 +33,6 @@ import { isEnoent } from "./fs-error";
 export type FetchImpl = ((input: string | URL | Request, init?: RequestInit) => Promise<Response>) & {
 	preconnect?: typeof globalThis.fetch.preconnect;
 };
-
-/**
- * `NODE_EXTRA_CA_CERTS` was set but unusable (path does not exist). This is
- * a config/contract error, not a transient transport fault — it is never
- * retried.
- */
-export class ExtraCaError extends Error {
-	constructor(message: string, options?: { cause?: unknown }) {
-		super(message, options?.cause === undefined ? undefined : { cause: options.cause });
-		this.name = "ExtraCaError";
-	}
-}
 
 /** Bun extension to `RequestInit` for the TLS options we touch. */
 type BunTlsOptions = {
@@ -57,62 +50,16 @@ const EXTRA_CA_FETCH_MARKER = Symbol("omp.extraCaFetch");
 type ExtraCaFetch = FetchImpl & { [EXTRA_CA_FETCH_MARKER]?: true };
 
 /**
- * Cached resolution of `NODE_EXTRA_CA_CERTS`. Keyed on the env value plus
- * the file mtime for path values so on-disk cert rotation (short-lived
- * corporate bundles) invalidates the cache instead of pinning the first
- * read forever.
- */
-let cacheKey: string | undefined;
-let cacheValue: string | undefined;
-
-/**
- * Returns the PEM bytes referenced by `NODE_EXTRA_CA_CERTS`, or `undefined`
- * when the env var is unset/empty.
- *
- * Accepts the same shapes Node accepts plus an inline-PEM escape hatch:
- * - Inline PEM (`-----BEGIN CERTIFICATE-----...`). Literal `\n` escapes in
- *   the env value are expanded so callers can ship single-line PEMs through
- *   shell exports.
- * - File path. Anything that does not contain a PEM header is treated as a
- *   path, matching Node's "extensionless filename is still a path" contract.
- *   `ENOENT` becomes {@link ExtraCaError}; other I/O errors bubble.
+ * The PEM text of `NODE_EXTRA_CA_CERTS`, or `undefined` when it is unset or
+ * blank, read by {@link readPemValue}.
  */
 export function resolveExtraCa(): string | undefined {
-	const raw = $env.NODE_EXTRA_CA_CERTS?.trim();
-	if (!raw) return undefined;
-
-	let key: string;
-	if (raw.includes("-----BEGIN")) {
-		key = raw;
-	} else {
-		try {
-			key = `${raw}@${fs.statSync(raw).mtimeMs}`;
-		} catch {
-			key = raw;
-		}
-	}
-	if (key === cacheKey) return cacheValue;
-
-	if (raw.includes("-----BEGIN")) {
-		cacheValue = raw.replace(/\\n/g, "\n");
-	} else {
-		try {
-			cacheValue = fs.readFileSync(raw, "utf8");
-		} catch (error) {
-			if (isEnoent(error)) {
-				throw new ExtraCaError(`NODE_EXTRA_CA_CERTS path does not exist: ${raw}`);
-			}
-			throw error;
-		}
-	}
-	cacheKey = key;
-	return cacheValue;
+	return readPemValue($env.NODE_EXTRA_CA_CERTS, "NODE_EXTRA_CA_CERTS");
 }
 
-/** Test seam: drop the cached PEM so a follow-up call re-reads the env. */
+/** Test seam: drop the cached PEM text so a follow-up read re-reads the variables. */
 export function __resetExtraCaCache(): void {
-	cacheKey = undefined;
-	cacheValue = undefined;
+	pemCache.clear();
 }
 
 /**
@@ -162,4 +109,93 @@ export function wrapFetchForExtraCa(fetchImpl: FetchImpl): FetchImpl {
 		{ [EXTRA_CA_FETCH_MARKER]: true as const },
 	);
 	return wrapped;
+}
+
+/**
+ * A PEM-valued variable names a file that does not exist. This is a config
+ * error, not a transient transport fault — it is never retried.
+ */
+export class PemPathError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "PemPathError";
+	}
+}
+
+/**
+ * PEM text read from each variable value, with the {@link pemValueCacheKey}
+ * it was read under. One entry per value, so a file rotated on disk replaces
+ * its entry instead of adding one.
+ */
+const pemCache = new Map<string, { key: string; text: string }>();
+
+/**
+ * Cache key for a value {@link readPemValue} reads: inline PEM is its own key;
+ * a path gets the file's modification time folded in, so a file rotated on
+ * disk (short-lived corporate bundles and mTLS certificates) misses the cache
+ * instead of pinning the first read forever. `undefined` when unset or blank.
+ */
+export function pemValueCacheKey(value: string | undefined): string | undefined {
+	const trimmed = value?.trim();
+	if (!trimmed) return undefined;
+	if (trimmed.includes("-----BEGIN")) return trimmed;
+	try {
+		return `${trimmed}@${fs.statSync(trimmed).mtimeMs}`;
+	} catch {
+		return trimmed;
+	}
+}
+
+/**
+ * PEM text of the variable `name`, or `undefined` when its `value` is unset or
+ * blank. Accepts:
+ * - Inline PEM (`-----BEGIN ...`). Literal `\n` escapes are expanded so a
+ *   single-line PEM can travel through a shell export.
+ * - A file path. A value without a PEM header is read as a file, so an
+ *   extensionless filename is still a path, as Node reads
+ *   `NODE_EXTRA_CA_CERTS`. When no such file exists, it throws
+ *   {@link PemPathError}. Other I/O errors bubble.
+ */
+export function readPemValue(value: string | undefined, name: string): string | undefined {
+	const key = pemValueCacheKey(value);
+	if (key === undefined) return undefined;
+	const trimmed = (value as string).trim();
+	const cached = pemCache.get(trimmed);
+	if (cached?.key === key) return cached.text;
+
+	let text: string;
+	if (trimmed.includes("-----BEGIN")) {
+		text = trimmed.replace(/\\n/g, "\n");
+	} else {
+		try {
+			text = fs.readFileSync(trimmed, "utf8");
+		} catch (error) {
+			if (!isEnoent(error)) throw error;
+			throw new PemPathError(`${name} path does not exist: ${trimmed}`);
+		}
+	}
+	pemCache.set(trimmed, { key, text });
+	return text;
+}
+
+/** A TLS client certificate and its private key, both PEM text. */
+export interface ClientCertificate {
+	cert: string;
+	key: string;
+}
+
+/**
+ * Wrap `fetchImpl` so every call presents `certificate` for mutual TLS: its
+ * `cert` and `key` merge into the call's `init.tls`, as
+ * {@link withExtraCaInit} merges `tls.ca`.
+ */
+export function wrapFetchForClientCertificate(fetchImpl: FetchImpl, certificate: ClientCertificate): FetchImpl {
+	return Object.assign(
+		(input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+			const existingTls = (init as BunTlsRequestInit | undefined)?.tls;
+			const tlsInit = { ...init, tls: { ...existingTls, cert: certificate.cert, key: certificate.key } };
+			return fetchImpl(input, tlsInit as RequestInit);
+		},
+		fetchImpl.preconnect ? { preconnect: fetchImpl.preconnect } : {},
+	);
 }

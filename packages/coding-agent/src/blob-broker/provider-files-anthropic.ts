@@ -1,5 +1,6 @@
 import type { Model } from "@oh-my-pi/pi-ai";
 import { resolveAnthropicApiVersion } from "@oh-my-pi/pi-catalog/compat/anthropic";
+import { resolveAnthropicVendorBaseUrl } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import { isAnthropicOAuthToken } from "@oh-my-pi/pi-catalog/utils";
 import type { ProviderFileClient, ProviderFileHandle, ProviderFileUploadRequest } from "./provider-file-types";
 import type { FetchImpl } from "./uploader-runtime";
@@ -98,7 +99,7 @@ export function createAnthropicFileClient(
 	if (
 		model.provider !== "anthropic" ||
 		model.api !== "anthropic-messages" ||
-		!isOfficialAnthropicBaseUrl(model.baseUrl)
+		!isOfficialAnthropicBaseUrl(resolveAnthropicVendorBaseUrl(model.provider, model.baseUrl))
 	) {
 		return null;
 	}

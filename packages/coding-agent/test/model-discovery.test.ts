@@ -39,6 +39,9 @@ import { resetSettingsForTest } from "@oh-my-pi/pi-coding-agent/config/settings"
 import { resolveDialect } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import { withOfficialVendorEndpoints } from "./helpers/anthropic-endpoint";
+
+withOfficialVendorEndpoints();
 
 type Json = Record<string, unknown>;
 interface FetchCall {

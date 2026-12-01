@@ -210,7 +210,12 @@ Request bodies of 1 KiB or more are compressed when sent to a provider's own end
 
 When `CLAUDE_CODE_USE_FOUNDRY` is enabled, Anthropic requests switch to Foundry mode:
 
-- Base URL resolves from `FOUNDRY_BASE_URL` (fallback remains model/default base URL if unset).
+- Base URL resolves from `FOUNDRY_BASE_URL` for chat, model discovery and web
+  search of provider `anthropic`. It wins over `ANTHROPIC_BASE_URL` and over a
+  provider-file `baseUrl`, and these requests send the client certificate of
+  `CLAUDE_CODE_CLIENT_CERT` and `CLAUDE_CODE_CLIENT_KEY`. If `FOUNDRY_BASE_URL`
+  is not set, the address resolves as outside Foundry mode. File upload stays
+  off while `FOUNDRY_BASE_URL` routes the requests.
 - API key resolution for provider `anthropic` becomes:
   `ANTHROPIC_FOUNDRY_API_KEY` → `ANTHROPIC_OAUTH_TOKEN` → `ANTHROPIC_API_KEY`.
 - `ANTHROPIC_CUSTOM_HEADERS` is parsed as comma/newline-separated `key: value`
@@ -338,7 +343,8 @@ An invalid `KIRO_API_REGION` is an error rather than a silent fallback. `/login 
 
 | Variable                            | Default / behavior                                                                                                                                                                                                                            |
 | ----------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `OPENAI_BASE_URL`                   | Base URL fallback for OpenAI-compatible requests when the model/provider supplies a default                                                                                                                                                   |
+| `OPENAI_BASE_URL`                   | Replaces `https://api.openai.com/v1` on each request of a built-in `openai` model (chat, compaction, model discovery, web search, embeddings, transcription, image generation, judgments). The request is the same as the request for a provider-file `baseUrl` with this value. A provider-file `baseUrl` that is not `https://api.openai.com/v1` wins. The paths that work only with OpenAI's own service stay off: file upload, and stateful Responses chaining by default. Also the fallback address of an OpenAI-compatible model that has no address. `openai-codex` keeps its own address |
+| `ANTHROPIC_BASE_URL`                | Replaces `https://api.anthropic.com` on each request of a built-in `anthropic` model: chat, model discovery and web search. Model discovery and web search send the request that a provider-file `baseUrl` with this value gets. Chat changes only the address. A provider-file `baseUrl` that is not `https://api.anthropic.com` wins. File upload stays off. In Foundry mode, `FOUNDRY_BASE_URL` wins |
 | `MOONSHOT_BASE_URL`                 | Moonshot chat and model-discovery endpoint override                                                                                                                                                                                           |
 | `XAI_BASE_URL`                      | xAI endpoint override for `xai`/`xai-oauth` chat, image generation, and web search; applies only when the model uses the bundled `https://api.x.ai/v1` endpoint, so a models.yml `baseUrl` wins; never receives `xai-oauth` OAuth credentials |
 | `SAKANA_BASE_URL` / `FUGU_BASE_URL` | Sakana/Fugu endpoint override (`SAKANA_BASE_URL` wins)                                                                                                                                                                                        |

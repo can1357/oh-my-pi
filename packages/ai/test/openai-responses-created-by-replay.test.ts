@@ -17,7 +17,10 @@ import { createOpenAIResponsesHistoryPayload } from "@oh-my-pi/pi-ai/utils";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import * as piUtils from "@oh-my-pi/pi-utils";
 import { endpoint, type ResponsesWireEvent, send, sse, textEvents } from "./fixtures/openai-responses-server";
+import { withOfficialVendorEndpoints } from "./helpers";
 import { assistantMessage, captureRequest, responsesModel, toolResult, type WireItem } from "./helpers/tai4";
+
+withOfficialVendorEndpoints();
 
 // The Responses API sets `created_by` on output items (and on each entry of a
 // `shell_call_output` item's `output`) and refuses a request whose input item

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- Removed `ExtraCaError`. `NODE_EXTRA_CA_CERTS` is now read by `readPemValue`, the one reader of PEM values: a value with no PEM header is a path, and a missing file throws `PemPathError` ([#21244](https://github.com/can1357/oh-my-pi/pull/21244) by [@sjawhar](https://github.com/sjawhar))
+
 ### Fixed
 
 - Fixed HTTP retry hint parsing so `Retry-After` HTTP-date values and delimited numeric values in response bodies are recognized, and timezone-less `asctime` headers are no longer misread as local time ([#21184](https://github.com/can1357/oh-my-pi/pull/21184) by [@b0r1sOm4g0](https://github.com/b0r1sOm4g0)).

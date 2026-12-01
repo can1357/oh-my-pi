@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as tls from "node:tls";
-import { __resetExtraCaCache, ExtraCaError, type FetchImpl, wrapFetchForExtraCa } from "@oh-my-pi/pi-utils/tls-fetch";
+import { __resetExtraCaCache, type FetchImpl, PemPathError, wrapFetchForExtraCa } from "@oh-my-pi/pi-utils/tls-fetch";
 
 const SAMPLE_PEM =
 	"-----BEGIN CERTIFICATE-----\nMIIBkTCCATegAwIBAgIUF/sample/extra/ca/for/tests/1234567=\n-----END CERTIFICATE-----\n";
@@ -84,8 +84,14 @@ describe("wrapFetchForExtraCa", () => {
 		expect(ca).not.toContain(SAMPLE_PEM);
 	});
 
-	it("reports a missing configured bundle as ExtraCaError", async () => {
+	it("reports a missing configured bundle as PemPathError", async () => {
 		Bun.env.NODE_EXTRA_CA_CERTS = path.join(tmpDir, "missing.pem");
-		await expect(recordingFetch().call()).rejects.toBeInstanceOf(ExtraCaError);
+		await expect(recordingFetch().call()).rejects.toBeInstanceOf(PemPathError);
+	});
+
+	it("reports a missing extensionless bundle name as PemPathError", async () => {
+		// Node reads a value with no PEM header as a path, extension or not.
+		Bun.env.NODE_EXTRA_CA_CERTS = "corp-ca-bundle";
+		await expect(recordingFetch().call()).rejects.toBeInstanceOf(PemPathError);
 	});
 });

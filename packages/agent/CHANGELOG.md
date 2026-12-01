@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Remote compaction of a built-in `openai` model now sends to `OPENAI_BASE_URL` when it is set, instead of `api.openai.com` ([#21244](https://github.com/can1357/oh-my-pi/pull/21244) by [@sjawhar](https://github.com/sjawhar))
+
 ### Fixed
 
 - Codex V2 remote compaction now replays message and tool-call statuses like a normal turn, so GPT-6.2 keeps earlier reasoning and the request keeps the turn's prompt cache ([#20995](https://github.com/can1357/oh-my-pi/issues/20995), [#21228](https://github.com/can1357/oh-my-pi/pull/21228) by [@alphastorm](https://github.com/alphastorm))

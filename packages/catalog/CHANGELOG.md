@@ -13,6 +13,7 @@
 ### Changed
 
 - Gemini 4 Neon is now the default model for Google, Google Vertex and Google AI Ultra.
+- Model discovery for built-in `openai` models now follows `OPENAI_BASE_URL`. Discovered models keep OpenAI's own address, so the model cache stays valid after the variable is unset ([#21244](https://github.com/can1357/oh-my-pi/pull/21244) by [@sjawhar](https://github.com/sjawhar))
 
 ### Fixed
 
@@ -20,6 +21,7 @@
 - Vercel AI Gateway model discovery now falls back to the default gateway URL when the configured base URL is empty or contains only whitespace. Before, it returned no models ([#21125](https://github.com/can1357/oh-my-pi/pull/21125) by [@JamieJ5926](https://github.com/JamieJ5926)).
 - Fixed Devin SWE-2.1 session cost estimates reading $0. They now use Devin's published $0.50 input / $2.50 output per million tokens through January 30, 2027, then its list price ([#21190](https://github.com/can1357/oh-my-pi/pull/21190) by [@will-bogusz](https://github.com/will-bogusz))
 - Removed Modular Cloud's retired `deepseek/deepseek-v4.1-flash` and `minimax/minimax-m3`, which returned 404 when picked. DeepSeek V4.1 Flash is served as `deepseek/deepseek-v4.1-flash-1017` ([#21193](https://github.com/can1357/oh-my-pi/pull/21193) by [@tommyjtl](https://github.com/tommyjtl)).
+- Model discovery for built-in `anthropic` models now follows `ANTHROPIC_BASE_URL`, and in Foundry mode `FOUNDRY_BASE_URL` with the client certificate ([#21244](https://github.com/can1357/oh-my-pi/pull/21244) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.0] - 2026-11-30
 

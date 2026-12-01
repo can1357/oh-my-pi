@@ -22,6 +22,9 @@ import { createGeminiProviderFileClient } from "@oh-my-pi/pi-coding-agent/blob-b
 import { createOpenAIFileClient } from "@oh-my-pi/pi-coding-agent/blob-broker/provider-files-openai";
 import type { FetchImpl } from "@oh-my-pi/pi-coding-agent/blob-broker/uploader-runtime";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { withOfficialVendorEndpoints } from "./helpers/anthropic-endpoint";
+
+withOfficialVendorEndpoints();
 
 interface RecordedRequest {
 	readonly url: string;

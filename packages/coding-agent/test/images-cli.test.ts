@@ -18,6 +18,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/cli/images-cli";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { FetchImpl } from "@oh-my-pi/pi-utils";
+import { withOfficialVendorEndpoints } from "./helpers/anthropic-endpoint";
 
 let root: string;
 let requests: Array<{ pathname: string; body: unknown }>;
@@ -77,6 +78,8 @@ afterEach(async () => {
 	process.exitCode = originalExitCode;
 	await fs.rm(root, { recursive: true, force: true });
 });
+
+withOfficialVendorEndpoints();
 
 /** The daemon: a JSON round-trip through `routes`; unrouted calls answer like an unreachable daemon. */
 async function daemon<T>(pathname: string, body?: unknown): Promise<T | null> {

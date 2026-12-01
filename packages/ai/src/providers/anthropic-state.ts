@@ -1,9 +1,12 @@
 import { isOfficialAnthropicApiUrl } from "@oh-my-pi/pi-catalog/compat/anthropic";
 import { isCatalogEndpointUrl } from "@oh-my-pi/pi-catalog/compat/catalog-endpoint";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
-import { $env } from "@oh-my-pi/pi-utils";
+import {
+	ANTHROPIC_VENDOR_BASE_URL,
+	reachesOpenAIVendor,
+	resolveAnthropicVendorBaseUrl,
+} from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import type { Api, Model, ProviderSessionState } from "../types";
-import { isFoundryEnabled } from "../utils/foundry";
 
 /** Root key for Anthropic's per-session provider state. */
 export const ANTHROPIC_PROVIDER_SESSION_STATE_KEY = "anthropic-messages";
@@ -20,23 +23,22 @@ export function normalizeAnthropicBaseUrl(baseUrl?: string): string | undefined 
 
 /** Resolve the endpoint for a first-party Anthropic model without loading its provider implementation. */
 export function resolveDirectAnthropicBaseUrl(model: Model<Api>): string {
-	if (isFoundryEnabled()) {
-		const foundryBaseUrl = normalizeAnthropicBaseUrl($env.FOUNDRY_BASE_URL);
-		if (foundryBaseUrl) return foundryBaseUrl;
-	}
 	const configured = normalizeAnthropicBaseUrl(model.baseUrl);
-	if (configured && !isOfficialAnthropicApiUrl(configured)) return configured;
-	return normalizeAnthropicBaseUrl($env.ANTHROPIC_BASE_URL) ?? configured ?? "https://api.anthropic.com";
+	return (
+		normalizeAnthropicBaseUrl(resolveAnthropicVendorBaseUrl("anthropic", configured)) ?? ANTHROPIC_VENDOR_BASE_URL
+	);
 }
 
 /**
  * Whether a request to `model` reaches the official endpoint its compat was built for. `compat.officialEndpoint`
- * classifies the configured `baseUrl`, but a first-party Anthropic model is rerouted at request time by
- * `ANTHROPIC_BASE_URL` or Foundry's `FOUNDRY_BASE_URL` without rebuilding compat.
+ * classifies the configured `baseUrl`, but a first-party model is rerouted at request time without rebuilding
+ * compat: an `openai` model by `OPENAI_BASE_URL`, an Anthropic one by `ANTHROPIC_BASE_URL` or Foundry's
+ * `FOUNDRY_BASE_URL`.
  */
 export function reachesOfficialEndpoint(model: Model<Api>): boolean {
 	const compat = model.compat;
 	if (!compat || !("officialEndpoint" in compat) || !compat.officialEndpoint) return false;
+	if (model.provider === "openai") return reachesOpenAIVendor(model.provider, model.baseUrl);
 	if (model.provider !== "anthropic" || model.api !== "anthropic-messages") return true;
 	return isOfficialAnthropicApiUrl(resolveDirectAnthropicBaseUrl(model));
 }

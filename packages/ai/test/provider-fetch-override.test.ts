@@ -3,8 +3,11 @@ import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-comple
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ResponsesWebSocketConnection } from "../src/providers/responses-websocket-connection";
+import { withOfficialVendorEndpoints } from "./helpers";
 import { chatSse, recordingFetch, responsesSse } from "./helpers/tai12";
 import { userMessage } from "./helpers/uai7";
+
+withOfficialVendorEndpoints();
 
 const context = { messages: [userMessage("Say hello")] };
 const apiKey = "test-key";

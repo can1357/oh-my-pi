@@ -6,7 +6,10 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import type { SearchParams } from "@oh-my-pi/pi-coding-agent/web/search/providers/base";
 import { searchAnthropic } from "@oh-my-pi/pi-coding-agent/web/search/providers/anthropic";
 import { createInMemoryAuthStorage } from "../../helpers/agent-session-setup";
+import { withOfficialVendorEndpoints } from "../../helpers/anthropic-endpoint";
 import { rejectionOf } from "../../helpers/rejection";
+
+withOfficialVendorEndpoints();
 
 const SELECTED_BASE_URL = "https://anthropic-grounding.example.test/v1";
 const OFFICIAL_BASE_URL = "https://api.anthropic.com";

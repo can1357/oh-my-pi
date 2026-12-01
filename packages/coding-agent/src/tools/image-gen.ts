@@ -320,7 +320,7 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 					const started = performance.now();
 					const result = await generateImage(withRegistryHeaders(model, registry), request, {
 						apiKey: registry.resolver(carrier ?? model, sessionId),
-						fetch: ctx.fetch ?? fetch,
+						fetch: ctx.fetch,
 						signal: requestSignal,
 						carrier: carrier && withRegistryHeaders(carrier, registry),
 						sessionId,

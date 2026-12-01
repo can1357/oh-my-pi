@@ -1,4 +1,4 @@
-import { afterEach } from "bun:test";
+import { afterEach, beforeEach } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -93,5 +93,33 @@ export function restoreEnvAfterEach(...names: string[]): void {
 			if (value === undefined) delete Bun.env[name];
 			else Bun.env[name] = value;
 		}
+	});
+}
+
+const VENDOR_ENDPOINT_VARIABLES = [
+	"OPENAI_BASE_URL",
+	"ANTHROPIC_BASE_URL",
+	"CLAUDE_CODE_USE_FOUNDRY",
+	"FOUNDRY_BASE_URL",
+	"CLAUDE_CODE_CLIENT_CERT",
+	"CLAUDE_CODE_CLIENT_KEY",
+] as const;
+
+/**
+ * Neutralize the vendor address variables for the calling test file:
+ * `OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`, `CLAUDE_CODE_USE_FOUNDRY`,
+ * `FOUNDRY_BASE_URL`, `CLAUDE_CODE_CLIENT_CERT` and `CLAUDE_CODE_CLIENT_KEY`.
+ *
+ * They move every request for a built-in OpenAI or Anthropic model, model
+ * discovery's included, off its vendor's own address. A contributor running a
+ * gateway, or running the suite from inside another agent, otherwise sees
+ * tests that assert the vendors' own addresses fail on a clean checkout. Each
+ * test starts with the variables deleted, and {@link restoreEnvAfterEach}
+ * puts back the values they had when this was called.
+ */
+export function withOfficialVendorEndpoints(): void {
+	restoreEnvAfterEach(...VENDOR_ENDPOINT_VARIABLES);
+	beforeEach(() => {
+		for (const name of VENDOR_ENDPOINT_VARIABLES) delete Bun.env[name];
 	});
 }
