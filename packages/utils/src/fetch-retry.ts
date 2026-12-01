@@ -32,20 +32,23 @@ const RESET_AT_PATTERNS: readonly RegExp[] = [WILL_RESET_AT_PATTERN, CN_RESET_AT
 const RETRY_AFTER_MS_BODY_PATTERN = /\bretry-after-ms\s*[:=]\s*([0-9]+)\b/i;
 // "retry-after: <value>", "retry-after=<value>", or JSON `"retry-after": "<value>"`
 const RETRY_AFTER_BODY_LABEL_PATTERN = /\bretry-after['"]?[ \t]*[:=][ \t]*['"]?/gi;
-// RFC 9110 §5.6.7 HTTP-date formats: IMF-fixdate, obsolete RFC 850, and asctime.
-const IMF_FIXDATE_PATTERN =
-	/^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun),[ \t]+\d{1,2}[ \t]+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[ \t]+\d{4}[ \t]+\d{2}:\d{2}:\d{2}[ \t]+(?:GMT|UTC|[+-]\d{4})\b/i;
-const RFC850_DATE_PATTERN =
-	/^(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday),[ \t]+\d{1,2}-(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-\d{2,4}[ \t]+\d{2}:\d{2}:\d{2}[ \t]+(?:GMT|UTC)\b/i;
+// Value patterns below are sticky: they match at `lastIndex`, right after a label, without slicing the body.
+// RFC 9110 §5.6.7 HTTP-date formats: IMF-fixdate, obsolete RFC 850, and asctime (zoneless, always GMT).
+const HTTP_DATE_PATTERN =
+	/(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun),[ \t]+\d{1,2}[ \t]+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[ \t]+\d{4}[ \t]+\d{2}:\d{2}:\d{2}[ \t]+(?:GMT|UTC|[+-]\d{4})\b|(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday),[ \t]+\d{1,2}-(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-\d{2,4}[ \t]+\d{2}:\d{2}:\d{2}[ \t]+(?:GMT|UTC)\b/iy;
 const ASCTIME_DATE_PATTERN =
-	/^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[ \t]+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[ \t]+\d{1,2}[ \t]+\d{2}:\d{2}:\d{2}[ \t]+\d{4}\b/i;
-const ASCTIME_FULL_PATTERN =
-	/^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[ \t]+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[ \t]+\d{1,2}[ \t]+\d{2}:\d{2}:\d{2}[ \t]+\d{4}$/i;
+	/(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[ \t]+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[ \t]+\d{1,2}[ \t]+\d{2}:\d{2}:\d{2}[ \t]+\d{4}\b/iy;
 // ISO-8601 timestamp (date-only, or date + time with `T`/space and optional offset).
 const ISO_RETRY_DATE_PATTERN =
-	/^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?(?=$|[\s,;"')\]}]|\.(?:\s|$))/i;
+	/\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(Z|[+-]\d{2}:?\d{2})?)?(?=$|[\s,;"')\]}]|\.(?:\s|$))/iy;
 // Plain delay-seconds value (integer or decimal, optionally negative for elapsed clamping).
-const RETRY_AFTER_SECONDS_PATTERN = /^-?(?:\d+(?:\.\d+)?|\.\d+)(?=$|[\s,;"')\]}]|\.(?:\s|$))/;
+const RETRY_AFTER_SECONDS_PATTERN = /-?(?:\d+(?:\.\d+)?|\.\d+)(?=$|[\s,;"')\]}]|\.(?:\s|$))/y;
+
+/** `pattern` (sticky) matched at `at` in `text`. */
+function stickyMatch(pattern: RegExp, text: string, at: number): RegExpExecArray | null {
+	pattern.lastIndex = at;
+	return pattern.exec(text);
+}
 
 // A timezone-naive `reset at` stamp (no `Z`/offset) is the provider's
 // wall clock in an unknown zone: it cannot be converted to a delay without
@@ -248,8 +251,7 @@ export function extractRetryHint(
 	// non-positive readings (explicit zero, elapsed epoch/date) are the
 	// clamped retry-now signals above.
 	for (const match of body.matchAll(RETRY_AFTER_BODY_LABEL_PATTERN)) {
-		const rest = body.slice(match.index + match[0].length);
-		const parsed = parseRetryAfterBodyValue(rest, options);
+		const parsed = parseRetryAfterBodyValue(body, match.index + match[0].length, options);
 		if (!parsed) continue;
 		if (parsed.naive) considerNaive(parsed.delayMs);
 		else considerClamped(parsed.delayMs);
@@ -278,43 +280,36 @@ export function extractRetryHint(
 function parseHttpDateMs(value: string): number {
 	const trimmed = value.trim();
 	// RFC 9110 §5.6.7: obsolete asctime dates omit the zone and always mean GMT.
-	return ASCTIME_FULL_PATTERN.test(trimmed) ? Date.parse(`${trimmed} GMT`) : Date.parse(trimmed);
+	const asctime = stickyMatch(ASCTIME_DATE_PATTERN, trimmed, 0);
+	return asctime?.[0].length === trimmed.length ? Date.parse(`${trimmed} GMT`) : Date.parse(trimmed);
 }
 
+/** The `retry-after` value starting at `at` in `body`, as a delay; `naive` for a zoneless ISO stamp. */
 function parseRetryAfterBodyValue(
-	rest: string,
+	body: string,
+	at: number,
 	options?: RetryHintOptions,
 ): { delayMs: number; naive: boolean } | undefined {
-	const httpDate = IMF_FIXDATE_PATTERN.exec(rest) ?? RFC850_DATE_PATTERN.exec(rest);
+	let dateMs: number;
+	let naive = false;
+	const httpDate = stickyMatch(HTTP_DATE_PATTERN, body, at);
+	const asctime = httpDate ? null : stickyMatch(ASCTIME_DATE_PATTERN, body, at);
+	const iso = httpDate || asctime ? null : stickyMatch(ISO_RETRY_DATE_PATTERN, body, at);
 	if (httpDate) {
-		const dateMs = Date.parse(httpDate[0]);
-		return Number.isNaN(dateMs) ? undefined : { delayMs: dateMs - Date.now(), naive: false };
-	}
-
-	const asctime = ASCTIME_DATE_PATTERN.exec(rest);
-	if (asctime) {
-		const dateMs = Date.parse(`${asctime[0]} GMT`);
-		return Number.isNaN(dateMs) ? undefined : { delayMs: dateMs - Date.now(), naive: false };
-	}
-
-	const iso = ISO_RETRY_DATE_PATTERN.exec(rest);
-	if (iso) {
+		dateMs = Date.parse(httpDate[0]);
+	} else if (asctime) {
+		dateMs = Date.parse(`${asctime[0]} GMT`);
+	} else if (iso) {
 		const normalized = iso[0].replace(" ", "T");
-		const hasTime = normalized.includes("T");
-		const hasOffset = /(?:Z|[+-][0-9]{2}:?[0-9]{2})$/i.test(normalized);
+		const zoneless = normalized.includes("T") && iso[1] === undefined;
 		const configuredOffset = options?.naiveResetTimezoneOffset;
-		const naive = hasTime && !hasOffset && configuredOffset === undefined;
-		const dateMs = Date.parse(hasTime && !hasOffset ? `${normalized}${configuredOffset ?? "Z"}` : normalized);
-		return Number.isNaN(dateMs) ? undefined : { delayMs: dateMs - Date.now(), naive };
+		naive = zoneless && configuredOffset === undefined;
+		dateMs = Date.parse(zoneless ? `${normalized}${configuredOffset ?? "Z"}` : normalized);
+	} else {
+		const seconds = Number(stickyMatch(RETRY_AFTER_SECONDS_PATTERN, body, at)?.[0] ?? Number.NaN);
+		return Number.isFinite(seconds) ? { delayMs: seconds * 1000, naive: false } : undefined;
 	}
-
-	const secondsMatch = RETRY_AFTER_SECONDS_PATTERN.exec(rest);
-	if (secondsMatch) {
-		const seconds = Number(secondsMatch[0]);
-		if (Number.isFinite(seconds)) return { delayMs: seconds * 1000, naive: false };
-	}
-
-	return undefined;
+	return Number.isNaN(dateMs) ? undefined : { delayMs: dateMs - Date.now(), naive };
 }
 
 function unitToMs(unit: string): number | undefined {
