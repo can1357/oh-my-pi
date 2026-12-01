@@ -1279,6 +1279,15 @@ export interface OAuthApi {
  */
 export type SessionRestrictionLease = symbol;
 
+/** What a {@link SessionsApi.restrict} call enforces beyond its account list. */
+export interface SessionRestrictionOptions {
+	/**
+	 * Remaining share (0–100) of an account's usage window this session may
+	 * never draw down; account reserve becomes a hard stop for it.
+	 */
+	readonly reservePct?: number;
+}
+
 /** Session credential affinity operations. */
 export interface SessionsApi {
 	/**
@@ -1322,8 +1331,20 @@ export interface SessionsApi {
 	 * copy restrictions. Restrictions are never evicted, because that would
 	 * widen a live session; the owner passes the returned lease to
 	 * {@link unrestrict} when the session ends.
+	 *
+	 * `options.reservePct` makes account reserve a hard stop for the session:
+	 * an account serves it only while measured above the larger of that value
+	 * and the account's own reserve (its `reservePct` policy, else the default),
+	 * on the windows ranking reads for the requested model. An account whose
+	 * remaining quota cannot be measured does not serve it, and when none
+	 * qualifies key resolution throws `UsageReserveError`.
 	 */
-	restrict(provider: string, sessionId: string, identityKeys: readonly string[]): SessionRestrictionLease;
+	restrict(
+		provider: string,
+		sessionId: string,
+		identityKeys: readonly string[],
+		options?: SessionRestrictionOptions,
+	): SessionRestrictionLease;
 	/**
 	 * Lift the restriction that `lease` installed. Once a later {@link restrict}
 	 * call has replaced it for the same provider and session, this does nothing,

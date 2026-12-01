@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- `AuthGatewayClientTable` takes the storage's usage API, to check that a client's `reservePct` can be measured: `new AuthGatewayClientTable(sessions, gatewayTokens)` -> `new AuthGatewayClientTable(sessions, usage, gatewayTokens)` ([#21223](https://github.com/can1357/oh-my-pi/pull/21223) by [@will-bogusz](https://github.com/will-bogusz))
+
+### Added
+
+- `sessions.restrict` takes `{ reservePct }`, making account reserve a hard stop for that session: key resolution throws `UsageReserveError` once no allowed account is measured above it, and auth-gateway client entries accept the same `reservePct` ([#21223](https://github.com/can1357/oh-my-pi/pull/21223) by [@will-bogusz](https://github.com/will-bogusz))
+
 ### Fixed
 
 - auth-gateway forwards structured `response_format` (`json_schema`/`json_object`) to Chat Completions upstreams and returns 400 for upstreams that cannot honor it, instead of silently returning free text ([#20815](https://github.com/can1357/oh-my-pi/issues/20815))

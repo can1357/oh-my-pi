@@ -31,6 +31,7 @@ import {
 	type UsageRankingResult,
 } from "./rank";
 import { mergeRefreshedCredential, type OAuthRefresher, oauthRefreshSkewMs } from "./refresh";
+import { resolveCredentialIdentityKey } from "./sqlite-credential-store";
 import type { AuthCredentialStore } from "./store";
 import {
 	type ApiKeyCredential,
@@ -45,6 +46,7 @@ import {
 	isUsageLimitReached,
 	normalizeUsageFraction,
 	remainingUsageFraction,
+	reserveResetAtMs,
 	scopedUsageLimits,
 	usageResetAtMs,
 	windowRequiredDrain,
@@ -464,7 +466,14 @@ export class CredentialSelector {
 	 * usage report there is nothing to gate on.
 	 */
 	#gateOnUsage(
-		scope: { provider: string; providerKey: string; rankingContext: CredentialRankingContext; blockScope?: string },
+		scope: {
+			provider: string;
+			providerKey: string;
+			rankingContext: CredentialRankingContext;
+			blockScope?: string;
+			/** False measures without writing usage blocks. */
+			recordBlocks?: boolean;
+		},
 		result: { selection: { index: number }; usage: UsageReport | null; blockedUntil: number | undefined },
 		strategy: CredentialRankingStrategy | undefined,
 		nowMs: number,
@@ -473,15 +482,16 @@ export class CredentialSelector {
 		const scopedLimits = usage && strategy ? scopedUsageLimits(strategy, usage, scope.rankingContext) : undefined;
 		const blockedUntil =
 			result.blockedUntil ??
-			(scopedLimits &&
-				this.#blockIfUsageExhausted(
-					scope.provider,
-					scope.providerKey,
-					result.selection.index,
-					scopedLimits,
-					scope.blockScope,
-					nowMs,
-				));
+			(scope.recordBlocks !== false && scopedLimits
+				? this.#blockIfUsageExhausted(
+						scope.provider,
+						scope.providerKey,
+						result.selection.index,
+						scopedLimits,
+						scope.blockScope,
+						nowMs,
+					)
+				: undefined);
 		const windows = usage && strategy ? strategy.findWindowLimits(usage, scope.rankingContext) : undefined;
 		return { blockedUntil, primary: windows?.primary, secondary: windows?.secondary };
 	}
@@ -585,6 +595,14 @@ export class CredentialSelector {
 		options?: AuthApiKeyOptions;
 		strategy?: CredentialRankingStrategy;
 		defaultReservePct?: number;
+		/**
+		 * The session's hard reserve (`sessions.restrict` `reservePct`): an account
+		 * not measured above the larger of it and its own reserve is dropped, and
+		 * {@link AIError.UsageReserveError} is thrown when none is left.
+		 */
+		hardReservePct?: number;
+		/** False when ranking runs only for the hard reserve: measuring then writes no usage blocks. */
+		recordBlocks: boolean;
 		rankingContext: CredentialRankingContext;
 		blockScope?: string;
 		/** Scopes a block may live under for this request; reads honour all of them. */
@@ -593,6 +611,9 @@ export class CredentialSelector {
 		const nowMs = Date.now();
 		const { strategy } = args;
 		const ranked: RankedOAuthCandidate[] = [];
+		// Earliest reset of a window holding a candidate inside the hard reserve, by its report,
+		// or the lift of a block on a candidate that could not be measured.
+		let heldUntil: number | undefined;
 		// Pre-fetch usage reports in parallel for non-blocked credentials.
 		const usagePromise = Promise.all(
 			args.order.map(idx => {
@@ -623,11 +644,32 @@ export class CredentialSelector {
 				strategy === undefined ? remainingFraction !== undefined : primary !== undefined || secondary !== undefined;
 			const primaryUncapped = primary === undefined && secondary !== undefined;
 			const policy = this.#deps.policies.forCredential(args.provider, selection.credential);
-			const reservePct = policy?.reservePct ?? args.defaultReservePct;
+			const accountReservePct = policy?.reservePct ?? args.defaultReservePct;
+			const reservePct =
+				args.hardReservePct === undefined
+					? accountReservePct
+					: Math.max(args.hardReservePct, accountReservePct ?? 0);
 			const reserveFraction =
 				reservePct === undefined || !Number.isFinite(reservePct)
 					? undefined
 					: Math.max(0, Math.min(1, reservePct / 100));
+			if (
+				args.hardReservePct !== undefined &&
+				(reserveFraction === undefined ||
+					remainingFraction === undefined ||
+					!Number.isFinite(remainingFraction) ||
+					isWithinUsageReserve(remainingFraction, reserveFraction))
+			) {
+				// Nothing above a 100% reserve can ever be measured, so no reset releases it.
+				const resetAtMs =
+					usage && reserveFraction !== undefined && reserveFraction < 1
+						? reserveResetAtMs(strategy, usage, args.rankingContext, reserveFraction, nowMs)
+						: undefined;
+				// A blocked account is never measured; it can serve again once its block lifts.
+				const releaseAtMs = resetAtMs ?? (usage === null ? blockedUntil : undefined);
+				if (releaseAtMs !== undefined) heldUntil = Math.min(heldUntil ?? releaseAtMs, releaseAtMs);
+				continue;
+			}
 			const serviceTierOffered = args.tier
 				? this.#offersServiceTier(args.provider, args.providerKey, selection, usage, args.tier)
 				: undefined;
@@ -661,6 +703,9 @@ export class CredentialSelector {
 					strategy === undefined ? 0 : windowRequiredDrain(primary, nowMs, strategy.windowDefaults.primaryMs),
 				orderPos,
 			});
+		}
+		if (args.hardReservePct !== undefined && ranked.length === 0) {
+			throw new AIError.UsageReserveError(args.provider, args.hardReservePct, heldUntil);
 		}
 		return orderUsageRankedCandidates(ranked, args.planGate !== undefined);
 	}
@@ -744,6 +789,8 @@ export class CredentialSelector {
 			strategy,
 			hasPlanRequirement || tier?.gate !== undefined,
 		);
+		// A hard reserve measures every account on every resolve, pins and a lone account included.
+		const hardReservePct = this.#deps.affinity.reservePct(provider, sessionId);
 		const sessionCredential = this.#deps.affinity.get(provider, sessionId);
 		const sessionPreferredIndex = sessionCredential?.type === "oauth" ? sessionCredential.index : undefined;
 		const sessionPreferredCredential =
@@ -787,10 +834,11 @@ export class CredentialSelector {
 					})
 				: undefined;
 		const shouldRank =
-			checkUsage &&
-			(rankDespitePin ||
-				(sessionPreferredUsage !== undefined &&
-					remainingUsageFraction(strategy, sessionPreferredUsage, rankingContext, Date.now()) === 0));
+			hardReservePct !== undefined ||
+			(checkUsage &&
+				(rankDespitePin ||
+					(sessionPreferredUsage !== undefined &&
+						remainingUsageFraction(strategy, sessionPreferredUsage, rankingContext, Date.now()) === 0)));
 		// When ranking, seed the pinned credential first in the evaluation order so it wins genuine
 		// ties (the ranked comparator falls back to `orderPos`) without overriding a strictly-better
 		// sibling — this respects the residual value of a same-account shared static prefix that other
@@ -826,7 +874,12 @@ export class CredentialSelector {
 					credentials,
 					options,
 					strategy,
-					defaultReservePct: policyReserveEnabled ? this.#deps.policies.defaultReservePct : undefined,
+					defaultReservePct:
+						policyReserveEnabled || hardReservePct !== undefined
+							? this.#deps.policies.defaultReservePct
+							: undefined,
+					hardReservePct,
+					recordBlocks: checkUsage,
 					rankingContext,
 					blockScope,
 					blockScopes,
@@ -851,6 +904,17 @@ export class CredentialSelector {
 			? candidates.find(candidate => candidate.selection.index === sessionPreferredIndex)
 			: undefined;
 		const preflightFailures = new Set<OAuthCandidate>();
+		// Preflight may rebind or refresh a candidate's row; under a hard reserve only the
+		// identity whose usage was measured may serve.
+		const measuredIdentity =
+			hardReservePct === undefined
+				? undefined
+				: new Map(
+						candidates.map(candidate => [
+							candidate,
+							resolveCredentialIdentityKey(provider, candidate.selection.credential),
+						]),
+					);
 		// The last retryable refresh error (network, timeout, 5xx) that removed a candidate.
 		// When no candidate resolves, it is rethrown so callers retry instead of reporting
 		// a missing key. Refresher outcomes after a dead grant (row disabled, CAS lost) are
@@ -1125,6 +1189,12 @@ export class CredentialSelector {
 			}
 			for (const candidate of pass.allowBlocked ? lastResortCandidates : candidates) {
 				if (preflightFailures.has(candidate)) continue;
+				if (
+					measuredIdentity !== undefined &&
+					resolveCredentialIdentityKey(provider, candidate.selection.credential) !==
+						measuredIdentity.get(candidate)
+				)
+					continue;
 				const candidateAccountKey = oauthAccountKey(candidate.selection.credential);
 				if (pass.enforceAccounts && (candidateAccountKey === undefined || !accountIds?.has(candidateAccountKey)))
 					continue;

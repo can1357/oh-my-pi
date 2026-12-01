@@ -35,6 +35,7 @@ import {
 	OAuthError,
 	OAuthRefreshUnavailableError,
 	OnPromptRequiredError,
+	UsageReserveError,
 } from "@oh-my-pi/pi-ai/error";
 import { logger } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../../config/model-registry";
@@ -253,12 +254,12 @@ function serveAuthStorage(state: PeerAuthState): RpcServe<AuthStorage, AuthStora
 				target,
 				table ? (provider, explicit) => table[provider]?.[explicit ? 1 : 0] ?? false : undefined,
 			),
-		"sessions.restrict": (storage, provider, sessionId, identityKeys) =>
+		"sessions.restrict": (storage, provider, sessionId, identityKeys, options) =>
 			state.hold({
 				storage,
 				provider,
 				sessionId,
-				lease: storage.sessions.restrict(provider, sessionId, identityKeys),
+				lease: storage.sessions.restrict(provider, sessionId, identityKeys, options),
 			}),
 		"sessions.unrestrict": (storage, provider, sessionId, id) => {
 			const held = state.leases.get(id);
@@ -431,6 +432,12 @@ function registerAuthErrors(): void {
 	registerRpcError("MissingApiKeyError", message => new MissingApiKeyError(undefined, message));
 	registerRpcError("OAuthRefreshUnavailableError", message => {
 		const error = new OAuthRefreshUnavailableError("", undefined);
+		error.message = message;
+		return error;
+	});
+	// Its provider, reserve and retry time travel as fields and are restored onto the rebuilt error.
+	registerRpcError("UsageReserveError", message => {
+		const error = new UsageReserveError("", 0, undefined);
 		error.message = message;
 		return error;
 	});

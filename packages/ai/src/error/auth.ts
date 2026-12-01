@@ -50,6 +50,33 @@ export class OAuthRefreshUnavailableError extends Error {
 	}
 }
 
+/**
+ * Every account a session restricted with a hard `reservePct` may use is
+ * inside its reserve or cannot be measured, so none may serve it. Carries
+ * HTTP status 429; `retryAtMs` is the earliest reset of a window holding one
+ * of them, when their usage reports give one, or else when a blocked one's
+ * block lifts.
+ */
+export class UsageReserveError extends Error {
+	readonly status = 429;
+	readonly provider: string;
+	readonly reservePct: number;
+	readonly retryAtMs: number | undefined;
+
+	constructor(provider: string, reservePct: number, retryAtMs: number | undefined) {
+		super(
+			`No ${provider} account this session may use is measured above its usage reserve (${reservePct}%, or the account's own reserve if larger)` +
+				(retryAtMs === undefined
+					? ""
+					: `; the earliest held window resets at ${new Date(retryAtMs).toISOString()}`),
+		);
+		this.name = "UsageReserveError";
+		this.provider = provider;
+		this.reservePct = reservePct;
+		this.retryAtMs = retryAtMs;
+	}
+}
+
 /** A user-facing login flow required an `onPrompt` callback that was not supplied. */
 export class OnPromptRequiredError extends Error {
 	constructor(providerLabel: string) {

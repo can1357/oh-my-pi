@@ -38,6 +38,7 @@ import type {
 	ResetCreditRedeemOutcome,
 	ResetsApi,
 	SessionRestrictionLease,
+	SessionRestrictionOptions,
 	SessionsApi,
 	StoredOAuthRefreshOptions,
 	StoredOAuthRefreshResult,
@@ -370,8 +371,13 @@ class RemoteSessions
 		}
 		return this.#remote.callSync("sessions.inherit", sourceSessionId, targetSessionId, table);
 	}
-	restrict(provider: string, sessionId: string, identityKeys: readonly string[]): SessionRestrictionLease {
-		const id = this.#remote.callSync("sessions.restrict", provider, sessionId, identityKeys);
+	restrict(
+		provider: string,
+		sessionId: string,
+		identityKeys: readonly string[],
+		options?: SessionRestrictionOptions,
+	): SessionRestrictionLease {
+		const id = this.#remote.callSync("sessions.restrict", provider, sessionId, identityKeys, options);
 		const lease: SessionRestrictionLease = Symbol(`restrict:${provider}:${sessionId}`);
 		this.#leases.set(lease, { id, provider, sessionId });
 		return lease;

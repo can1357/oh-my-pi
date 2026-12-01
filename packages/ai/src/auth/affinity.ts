@@ -1,7 +1,13 @@
 import { logger } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { getEnvApiKey } from "../env-api-key";
-import type { AuthCredential, OAuthCredential, SessionRestrictionLease, SessionsApi } from "./types";
+import type {
+	AuthCredential,
+	OAuthCredential,
+	SessionRestrictionLease,
+	SessionRestrictionOptions,
+	SessionsApi,
+} from "./types";
 import type { AuthCredentialStore } from "./store";
 import type { CredentialPool } from "./pool";
 import type { KeyOverrides } from "./cascade";
@@ -43,8 +49,12 @@ export type SessionCredential = {
 	readonly pinGeneration?: string;
 };
 
-/** One installed restriction: the allowed OAuth identity keys and the lease that lifts it. */
-type SessionRestriction = { readonly allowed: ReadonlySet<string>; readonly lease: SessionRestrictionLease };
+/** One installed restriction: the allowed OAuth identity keys, its hard reserve, and the lease that lifts it. */
+type SessionRestriction = {
+	readonly allowed: ReadonlySet<string>;
+	readonly reservePct: number | undefined;
+	readonly lease: SessionRestrictionLease;
+};
 
 /**
  * Provider → session id → installed restriction. Owned by `AuthStorage` so
@@ -76,11 +86,20 @@ export class SessionAffinity implements SessionsApi {
 		this.#restrictions = restrictions;
 	}
 
-	restrict(provider: string, sessionId: string, identityKeys: readonly string[]): SessionRestrictionLease {
+	restrict(
+		provider: string,
+		sessionId: string,
+		identityKeys: readonly string[],
+		options?: SessionRestrictionOptions,
+	): SessionRestrictionLease {
 		if (!provider || !sessionId) throw new Error("sessions.restrict requires a provider and a session id");
+		const reservePct = options?.reservePct;
+		if (reservePct !== undefined && !(Number.isFinite(reservePct) && reservePct >= 0 && reservePct <= 100)) {
+			throw new Error("sessions.restrict reservePct must be a number from 0 to 100");
+		}
 		const lease = Symbol("sessions.restrict");
 		const sessions = this.#restrictions.get(provider) ?? new Map<string, SessionRestriction>();
-		sessions.set(sessionId, { allowed: new Set(identityKeys), lease });
+		sessions.set(sessionId, { allowed: new Set(identityKeys), reservePct, lease });
 		this.#restrictions.set(provider, sessions);
 		return lease;
 	}
@@ -95,6 +114,11 @@ export class SessionAffinity implements SessionsApi {
 	/** True when {@link restrict} limits `sessionId` for `provider`. */
 	isRestricted(provider: string, sessionId: string | undefined): boolean {
 		return sessionId !== undefined && this.#restrictions.get(provider)?.has(sessionId) === true;
+	}
+
+	/** The hard reserve {@link restrict} installed for `sessionId`, if any. */
+	reservePct(provider: string, sessionId: string | undefined): number | undefined {
+		return sessionId === undefined ? undefined : this.#restrictions.get(provider)?.get(sessionId)?.reservePct;
 	}
 
 	/**

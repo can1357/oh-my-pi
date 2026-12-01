@@ -14,13 +14,19 @@
  *   a sibling account or an API key; an empty list allows no account. When
  *   present, it is also a provider allow-list: a provider it omits is refused,
  *   so a binding can never be bypassed through another provider's accounts.
+ * - `reservePct`: the share (0–100) of each bound account's usage window the
+ *   client may never draw down, measured as account selection measures
+ *   reserve. An account serves the client only while its remaining share is
+ *   above the larger of this and the account's own reserve; once none is, the
+ *   client is refused with a 429. Needs `accounts`, on providers that report
+ *   usage.
  *
  * Chat routes drop a client's attribution, billing and transport options,
  * upstream headers included (the `gateway` tier in `caller-options.ts`). The
  * unscoped gateway token keeps them.
  *
  * Account binding reuses `AuthStorage.sessions.restrict`. Each admitted
- * version of a client (its token, models and accounts) resolves a bound
+ * version of a client (its token, models, accounts and reserve) resolves a bound
  * provider's credentials under a session id of its own, restricted before the
  * token is admitted. A reload that changes any of them admits a new version
  * under a new session; requests the old version admitted keep resolving under
@@ -28,7 +34,7 @@
  * version's requests share that session's account pin.
  */
 import { isRecord } from "@oh-my-pi/pi-utils";
-import type { SessionRestrictionLease, SessionsApi } from "../auth/types";
+import type { SessionRestrictionLease, SessionsApi, UsageApi } from "../auth/types";
 import type { Api, Model } from "../types";
 
 /** One scoped client. */
@@ -41,6 +47,8 @@ export interface AuthGatewayClient {
 	models?: readonly string[];
 	/** Provider id → OAuth identity keys the client's requests to that provider may use. */
 	accounts?: Readonly<Record<string, readonly string[]>>;
+	/** Remaining share (0–100) of each bound account's usage window the client may never draw down. */
+	reservePct?: number;
 }
 
 /** An admitted scoped client, as the gateway's routes see it. */
@@ -74,7 +82,7 @@ export interface AuthGatewayClientScope {
 	retain(): () => void;
 }
 
-const CLIENT_FIELDS: Record<string, true> = { tokenSha256: true, models: true, accounts: true };
+const CLIENT_FIELDS: Record<string, true> = { tokenSha256: true, models: true, accounts: true, reservePct: true };
 const SHA256_HEX = /^[0-9a-f]{64}$/i;
 // C0 controls and DEL: a name is logged verbatim.
 const CONTROL_CHARACTER = /[\u0000-\u001f\u007f]/;
@@ -85,7 +93,7 @@ function invalid(where: string, problem: string): Error {
 
 /**
  * Parse a clients file: a JSON object mapping each client name to
- * `{ tokenSha256, models?, accounts? }`. Any malformed entry or unknown field
+ * `{ tokenSha256, models?, accounts?, reservePct? }`. Any malformed entry or unknown field
  * rejects the whole file, since a misspelled `models` would otherwise allow
  * every model. Errors name the offending field, never its value.
  */
@@ -105,7 +113,7 @@ export function parseAuthGatewayClients(text: string): AuthGatewayClient[] {
 		for (const field of Object.keys(entry)) {
 			if (!Object.hasOwn(CLIENT_FIELDS, field)) throw invalid(name, `unknown field "${field}"`);
 		}
-		const { tokenSha256, models, accounts } = entry;
+		const { tokenSha256, models, accounts, reservePct } = entry;
 		if (typeof tokenSha256 !== "string") throw invalid(`${name}.tokenSha256`, "expected a hex SHA-256 digest");
 		const client: AuthGatewayClient = { name, tokenSha256 };
 		if (models !== undefined) {
@@ -126,6 +134,10 @@ export function parseAuthGatewayClients(text: string): AuthGatewayClient[] {
 				pools[provider] = keys;
 			}
 			client.accounts = pools;
+		}
+		if (reservePct !== undefined) {
+			if (typeof reservePct !== "number") throw invalid(`${name}.reservePct`, "expected a number from 0 to 100");
+			client.reservePct = reservePct;
 		}
 		clients.push(client);
 	}
@@ -157,6 +169,8 @@ class ClientScope implements AuthGatewayClientScope {
 	readonly #grantsModels: boolean;
 	/** Whether `accounts` was given, which makes it a provider allow-list too. */
 	readonly #bindsAccounts: boolean;
+	/** The client's hard usage reserve on every bound account. */
+	readonly reservePct: number | undefined;
 	readonly #sessionId = crypto.randomUUID();
 	#leases: Array<[provider: string, lease: SessionRestrictionLease]> = [];
 	#sessions: RestrictionSessions | undefined;
@@ -175,6 +189,17 @@ class ClientScope implements AuthGatewayClientScope {
 		this.#grantsModels = client.models !== undefined;
 		this.#bindsAccounts = client.accounts !== undefined;
 		this.limitsModels = this.#grantsModels || this.#bindsAccounts;
+		const { reservePct } = client;
+		if (reservePct !== undefined) {
+			if (!(Number.isFinite(reservePct) && reservePct >= 0 && reservePct <= 100)) {
+				throw invalid(`${name}.reservePct`, "expected a number from 0 to 100");
+			}
+			// Reserve is measured per bound account; with no account listed it would hold nothing.
+			if (!Object.values(client.accounts ?? {}).some(keys => keys.length > 0)) {
+				throw invalid(`${name}.reservePct`, 'needs "accounts" to name the accounts it holds');
+			}
+		}
+		this.reservePct = reservePct;
 		for (const grant of client.models ?? []) {
 			const slash = grant.indexOf("/");
 			const provider = grant.slice(0, slash);
@@ -209,7 +234,13 @@ class ClientScope implements AuthGatewayClientScope {
 				throw invalid(`${name}.models`, `grants provider "${unbound}", which "accounts" does not list`);
 			}
 		}
-		this.policy = JSON.stringify([name, this.tokenSha256, client.models ?? null, client.accounts ?? null]);
+		this.policy = JSON.stringify([
+			name,
+			this.tokenSha256,
+			client.models ?? null,
+			client.accounts ?? null,
+			reservePct ?? null,
+		]);
 	}
 
 	allows(model: Model<Api>): boolean {
@@ -243,11 +274,17 @@ class ClientScope implements AuthGatewayClientScope {
 		};
 	}
 
-	/** Restrict this scope's session to its accounts. */
+	/** Providers whose credentials this scope restricts to its accounts. */
+	boundProviders(): Iterable<string> {
+		return this.#accounts.keys();
+	}
+
+	/** Restrict this scope's session to its accounts, under its reserve. */
 	restrict(sessions: RestrictionSessions): void {
 		this.#sessions = sessions;
+		const options = this.reservePct === undefined ? undefined : { reservePct: this.reservePct };
 		for (const [provider, keys] of this.#accounts) {
-			this.#leases.push([provider, sessions.restrict(provider, this.#sessionId, keys)]);
+			this.#leases.push([provider, sessions.restrict(provider, this.#sessionId, keys, options)]);
 		}
 	}
 
@@ -285,13 +322,15 @@ function compileClients(clients: readonly AuthGatewayClient[]): Map<string, Clie
  */
 export class AuthGatewayClientTable {
 	readonly #sessions: RestrictionSessions;
+	readonly #usage: Pick<UsageApi, "providerFor">;
 	/** Digests of the gateway's own tokens, which no client may claim. */
 	readonly #reserved: ReadonlySet<string>;
 	#byDigest = new Map<string, ClientScope>();
 	#closed = false;
 
-	constructor(sessions: RestrictionSessions, gatewayTokens: Iterable<string>) {
+	constructor(sessions: RestrictionSessions, usage: Pick<UsageApi, "providerFor">, gatewayTokens: Iterable<string>) {
 		this.#sessions = sessions;
+		this.#usage = usage;
 		this.#reserved = new Set(Array.from(gatewayTokens, hashAuthGatewayToken));
 	}
 
@@ -307,6 +346,16 @@ export class AuthGatewayClientTable {
 		for (const scope of next.values()) {
 			if (this.#reserved.has(scope.tokenSha256)) {
 				throw invalid(scope.name, "tokenSha256 is the gateway token's digest; give the client its own token");
+			}
+			if (scope.reservePct === undefined) continue;
+			for (const provider of scope.boundProviders()) {
+				// A reserve that cannot be measured would never hold.
+				if (this.#usage.providerFor(provider) === undefined) {
+					throw invalid(
+						`${scope.name}.reservePct`,
+						`provider "${provider}" reports no usage to measure it against`,
+					);
+				}
 			}
 		}
 		for (const [digest, scope] of next) {
