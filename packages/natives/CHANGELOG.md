@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `classifyShellOutput(command)`, which returns the highlighting class omp-shell's output-format model gives a literal pipeline it has not run, and whether that command's exit status 1 still means success ([#21299](https://github.com/can1357/oh-my-pi/pull/21299))
+- Shell run traces now report each command's output format in `formats` and mark stderr merged into stdout with `origin_fd` ([#21066](https://github.com/can1357/oh-my-pi/pull/21066) by [@JustasMasiulis](https://github.com/JustasMasiulis), [#21299](https://github.com/can1357/oh-my-pi/pull/21299))
+
 ## [19.4.1] - 2026-12-01
 
 ### Breaking Changes

@@ -1223,9 +1223,188 @@ pub fn analyze_approval(command: &str, dialect: ApprovalDialect) -> BashApproval
 	}
 }
 
+/// A source command's output format, for a run with no trace to name its
+/// writers ([`crate::bash::trace::format::classify`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceFormat {
+	/// The format, as a trace names it (`file:ts`, `diff`, `paths`, ...).
+	pub fmt:         String,
+	/// The last stage, whose status is the run's, still printed its format
+	/// when it exits 1 ([`crate::bash::trace::format::exit_one_ok`]).
+	pub exit_one_ok: bool,
+}
+
+/// [`crate::bash::trace::format::classify`] on `command`'s text, without
+/// running it.
+///
+/// Only one pipeline of simple commands whose words need no expansion and
+/// whose redirections name literal targets qualifies, optionally after
+/// `cd <explicit path> &&` steps ([`silent_cd`]). Anything else may print
+/// differently than its text reads, and has no format.
+#[must_use]
+pub fn classify_source(command: &str) -> Option<SourceFormat> {
+	use bstr::BString;
+
+	use crate::bash::{
+		event::{RedirInfo, RedirKind},
+		syntax::RedirOp,
+		trace::format,
+	};
+
+	let program = parse_all(command.as_bytes(), Features::NONE).ok()?;
+	let [complete] = program.commands.as_slice() else {
+		return None;
+	};
+	let item = complete.list().items().one()?;
+	if !matches!(item.sep(), Sep::None | Sep::Newline) {
+		return None;
+	}
+	let and_or = item.and_or();
+	// Only `&&`: a failed `cd` stops the chain, and a failed run is plain
+	// anyway.
+	if and_or.rest().any(|(op, _)| op != AndOrOp::And) {
+		return None;
+	}
+	let pipelines = and_or.pipelines();
+	let pipeline = pipelines.last()?;
+	if !pipelines
+		.iter()
+		.take(pipelines.len() - 1)
+		.all(|p| silent_cd(p, command))
+	{
+		return None;
+	}
+	if pipeline.bang() || pipeline.time().is_some() {
+		return None;
+	}
+	let mut stages: Vec<(Vec<BString>, Vec<RedirInfo>)> = Vec::new();
+	for cmd in pipeline.stages() {
+		let CommandKind::Simple(simple) = cmd.kind() else {
+			return None;
+		};
+		let parsed = analyze_simple_parts(pipeline.span(), simple, command);
+		// An unquoted glob expands to files only a run knows (`head -5 *.md`
+		// prints banners).
+		if !parsed.expansion_free || parsed.argv.is_empty() || !parsed.glob_word_indices.is_empty() {
+			return None;
+		}
+		// `|&` is `2>&1` applied before the stage's own redirections.
+		let mut redirs = if cmd.pipe_stderr() {
+			vec![RedirInfo { fd: 2, op: RedirKind::DupOut, target: "1".into() }]
+		} else {
+			Vec::new()
+		};
+		for r in cmd.redirs() {
+			let op = match r.op() {
+				RedirOp::In => RedirKind::In,
+				RedirOp::Out => RedirKind::Out,
+				RedirOp::Append | RedirOp::AppendClobber => RedirKind::Append,
+				RedirOp::Clobber => RedirKind::Clobber,
+				RedirOp::ReadWrite => RedirKind::ReadWrite,
+				RedirOp::DupIn => RedirKind::DupIn,
+				RedirOp::DupOut => RedirKind::DupOut,
+				RedirOp::OutErr | RedirOp::OutErrClobber => RedirKind::OutErr,
+				RedirOp::AppendErr | RedirOp::AppendErrClobber => RedirKind::AppendErr,
+				RedirOp::HereDoc { .. } => RedirKind::HereDoc,
+				RedirOp::HereString => RedirKind::HereString,
+			};
+			let fd = match r.fd() {
+				Some(RedirFd::Num(n)) => i32::try_from(n).ok()?,
+				Some(RedirFd::Var(_)) => return None,
+				None if matches!(op, RedirKind::In | RedirKind::ReadWrite | RedirKind::DupIn) => 0,
+				None if matches!(op, RedirKind::HereDoc | RedirKind::HereString) => 0,
+				None => 1,
+			};
+			let target = match r.target() {
+				RedirTarget::Word(word) => {
+					let decoded = WordDecoder::decode(word, command, false);
+					if !decoded.expansion_free {
+						return None;
+					}
+					BString::from(decoded.text)
+				},
+				RedirTarget::HereDoc(_) => BString::default(),
+			};
+			redirs.push(RedirInfo { fd, op, target });
+		}
+		stages.push((parsed.argv.into_iter().map(BString::from).collect(), redirs));
+	}
+	let view: Vec<format::Stage<'_>> = stages
+		.iter()
+		.map(|(argv, redirs)| format::Stage { argv, redirs })
+		.collect();
+	let exit_one_ok = stages
+		.last()
+		.is_some_and(|(argv, _)| format::exit_one_ok(argv));
+	Some(SourceFormat { fmt: format::classify(&view)?, exit_one_ok })
+}
+
+/// `cd <path>` that prints nothing when it succeeds: one literal operand that
+/// names its directory explicitly (absolute, drive-rooted, `.` or `..`
+/// relative), so neither `$CDPATH` nor `cd -` makes it print the directory.
+fn silent_cd(pipeline: Pipeline<'_>, src: &str) -> bool {
+	if pipeline.bang() || pipeline.time().is_some() {
+		return false;
+	}
+	let Some(cmd) = pipeline.stages().one() else {
+		return false;
+	};
+	let CommandKind::Simple(simple) = cmd.kind() else {
+		return false;
+	};
+	if !cmd.redirs().is_empty() {
+		return false;
+	}
+	let parsed = analyze_simple_parts(pipeline.span(), simple, src);
+	if !parsed.strictly_literal || !parsed.assign_names.is_empty() {
+		return false;
+	}
+	let [name, path] = parsed.argv.as_slice() else {
+		return false;
+	};
+	let bytes = path.as_bytes();
+	let drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+	name == "cd"
+		&& (path.starts_with(['/', '\\'])
+			|| drive
+			|| path == "."
+			|| path == ".."
+			|| path.starts_with("./")
+			|| path.starts_with("../"))
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn a_leading_silent_cd_leaves_the_last_pipeline_as_the_writer() {
+		let fmt = |c: &str| classify_source(c).map(|f| f.fmt);
+		assert_eq!(fmt("cd O:/repo && git log --oneline -3").as_deref(), Some("summary"));
+		assert_eq!(fmt("cd ./src && cd ../lib && cat a.ts").as_deref(), Some("file:ts"));
+		assert_eq!(fmt("cd - && cat a.ts"), None); // prints the directory
+		assert_eq!(fmt("cd src && cat a.ts"), None); // `$CDPATH` may print it
+		assert_eq!(fmt("cd /repo; cat a.ts"), None); // runs even when cd fails
+		assert_eq!(fmt("cd /repo || cat a.ts"), None);
+		assert_eq!(fmt("cd \"$dir\" && cat a.ts"), None);
+		assert_eq!(fmt("cat a.ts && cat b.ts"), None);
+	}
+
+	#[test]
+	fn source_formats_need_a_literal_pipeline() {
+		let fmt = |c: &str| classify_source(c).map(|f| (f.fmt, f.exit_one_ok));
+		assert_eq!(fmt("sed -n 1,20p 'src/a b.ts' | head"), Some(("file:ts".into(), false)));
+		assert_eq!(fmt("/usr/bin/diff -u old new"), Some(("diff".into(), true)));
+		assert_eq!(fmt("git log --oneline -5"), Some(("summary".into(), false)));
+		assert_eq!(fmt("cat a.ts > out.txt"), None); // stdout goes to the file
+		assert_eq!(fmt("cat a.ts 2>&1"), None);
+		assert_eq!(fmt("cat a.ts |& head"), None);
+		assert_eq!(fmt("cat \"$f\""), None); // only a run knows what it expands to
+		assert_eq!(fmt("cat a.ts; cat b.ts"), None);
+		assert_eq!(fmt("for f in a.ts; do cat $f; done"), None);
+		assert_eq!(fmt("head -5 *.md"), None); // an unexpanded glob
+		assert_eq!(fmt("rg foo -g '*.ts' src").map(|(f, _)| f).as_deref(), Some("matches"));
+	}
 
 	#[test]
 	fn simple_commands_and_quoted_metachars() {

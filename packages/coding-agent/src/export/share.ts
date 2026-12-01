@@ -470,6 +470,8 @@ function redactShareMessage(
 				command: o.obfuscate(message.command, sharedRegexSecretValues),
 				output: o.obfuscate(message.output, sharedRegexSecretValues),
 				meta: redactShareOutputMeta(o, message.meta, sharedRegexSecretValues),
+				// Like tool `details`: the trace repeats argv and output that redaction does not walk.
+				trace: undefined,
 			};
 		case "pythonExecution":
 			return {

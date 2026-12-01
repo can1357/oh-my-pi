@@ -7,15 +7,17 @@
  * service state, exit code. A call still waiting is tinted and accent-ruled;
  * a settled run is ruled by its outcome.
  *
- * Reads the run box (`code#input`, `ansi#output`) and {@link BashTerm}.
+ * Reads the run box (input and output by key) and {@link BashTerm}.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { ansiLines } from "@oh-my-pi/pi-tui/term/painters/ansi";
-import { highlightCode } from "@oh-my-pi/pi-tui/text/highlight";
+import { highlightCode, renderSpans } from "@oh-my-pi/pi-tui/text/highlight";
+import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
-import type { ShellVizPresentation } from "@oh-my-pi/pi-wire";
+import type { ShellVizPresentation, TspCodeProps } from "@oh-my-pi/pi-wire";
 import { BASH_CHANGE_KEY, type BashStat, type BashTerm } from "../../tools/bash";
+import type { BashOutputTerm } from "../../tools/bash-output/output";
 import { resultPictures, withoutDrawnPlaceholders } from "./file-common";
 import {
 	bracketed,
@@ -46,6 +48,28 @@ export function findChild(node: UiNode, key: string): UiNode | undefined {
 /** The text prop of a node. */
 export function nodeText(node: UiNode | undefined): string {
 	return ((node?.props() as { text?: string } | undefined)?.text ?? "") as string;
+}
+
+/** Color the run's own output node; each frame painter supplies its own plain-output treatment. */
+export function styledBashRows(output: UiNode | undefined, theme: Theme, tail?: number): string[] | undefined {
+	// Each painter can request just the retained tail; the grammar still sees the entire file.
+	if (output?.kind === "code") {
+		const { text = "", lang } = output.props() as TspCodeProps;
+		// Tabs are syntax in some grammars (a Makefile recipe): expand them after tokenizing.
+		const lines = highlightCode(text.replaceAll("\r\n", "\n"), lang, theme);
+		return (tail === undefined ? lines : lines.slice(Math.max(0, lines.length - tail))).map(replaceTabs);
+	}
+	if (output?.kind !== "text") return undefined;
+	// The styled rows are terminal-only metadata, outside the native text wire schema.
+	const { term } = output.props() as { term?: BashOutputTerm };
+	const rows = term?.rows;
+	if (!rows) return undefined;
+	const lines: string[] = [];
+	for (let i = tail === undefined ? 0 : Math.max(0, rows.length - tail); i < rows.length; i++) {
+		const row = rows[i]!;
+		lines.push(replaceTabs(typeof row === "string" ? row : renderSpans(row, theme)));
+	}
+	return lines;
 }
 
 /** `1.5s`, `4s`: a clock reading (whole seconds above a second). */
@@ -142,10 +166,22 @@ function paintBash(node: UiNode, cx: PaintContext): Block {
 		(child.key()?.startsWith(BASH_CHANGE_KEY) ? changes : cards).push(...rows);
 	}
 	// Images the block draws as pictures under the card leave their placeholders out of the output.
-	const printed = nodeText(findChild(node, "output"));
-	const output = withoutDrawnPlaceholders(printed, props.term?.imageLinks, resultPictures(node, cx).length);
-	const outputLines = output.trim().length > 0 ? ansiLines(output).map(line => theme.fg("toolOutput", line)) : [];
-	const limit = Math.min(term.previewLines ?? PREVIEW_WINDOW_ROWS, PREVIEW_WINDOW_ROWS);
+	const outputNode = run?.children().find(child => child.key() === "output");
+	const printed = nodeText(outputNode);
+	const drawn = resultPictures(node, cx).length;
+	const output = withoutDrawnPlaceholders(printed, props.term?.imageLinks, drawn);
+	const limit = Math.max(0, Math.min(term.previewLines ?? PREVIEW_WINDOW_ROWS, PREVIEW_WINDOW_ROWS));
+	let outputLines: string[] = [];
+	if (output.trim().length > 0) {
+		const styled = output === printed ? styledBashRows(outputNode, theme, expanded ? undefined : limit) : undefined;
+		if (!expanded && styled?.length === limit) {
+			// Hidden rows only supply the wrapped-line count; don't render their syntax spans to ANSI.
+			outputLines = output.split(/\r?\n/);
+			for (let i = 0; i < styled.length; i++) outputLines[outputLines.length - styled.length + i] = styled[i]!;
+		} else {
+			outputLines = styled ?? ansiLines(output).map(line => theme.fg("toolOutput", line));
+		}
+	}
 	const shown = expanded ? outputLines : tailRows(theme, outputLines, limit, frameInner(width));
 	if (term.warning) shown.push(theme.fg("warning", bracketed(theme, term.warning)));
 	const stats = (term.stats ?? []).map(stat => statText(theme, stat));
