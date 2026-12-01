@@ -76,6 +76,14 @@ export interface AdvisorRuntimeHost {
 	 */
 	maintainContext?(incoming: AgentMessage, signal: AbortSignal): Promise<boolean>;
 	/**
+	 * Bound an outgoing raw delta batch to fit the advisor model's context window
+	 * before image description preparation and final rendering. Called after
+	 * `maintainContext` so full-transcript replays and oversized deltas fit the
+	 * advisor window locally instead of failing with a provider 400. `tightening`
+	 * is `true` when retrying an `overflowRecovery` batch after a provider 400.
+	 */
+	fitBatchToWindow?(messages: AgentMessage[], tightening: boolean): AgentMessage[];
+	/**
 	 * Called immediately before each `agent.prompt(batch)` cycle. Lets the host
 	 * clear per-update advisor state and apply the in-progress delivery policy.
 	 * The host owns these gates because it routes `advise()` results back to the
@@ -1215,6 +1223,7 @@ export class AdvisorRuntime {
 		// returned to #drain so the retry-requeue path preserves it on failed turns.
 		let wip = initial.at(-1)?.wip ?? false;
 
+		let resetContext = false;
 		for (let round = 0; round < MAX_COALESCE_ROUNDS; round++) {
 			if (this.#sessionTransitionPaused) break;
 			if (this.host.maintainContext) {
@@ -1270,21 +1279,8 @@ export class AdvisorRuntime {
 					// A maintenance re-prime is not a recovery: the batch keeps its strikes, or a batch that
 					// keeps failing and keeps triggering maintenance is retried without end instead of dropped.
 					this.#clearAdvisorContextAtCurrentCursor();
-					if (
-						this.host.prepareImageDescriptions &&
-						!(await this.#prepareImageDescriptions(rawMessages, epoch, signal))
-					) {
-						return null;
-					}
-					const preparedMessages = this.#prepareBatch(rawMessages);
-					return {
-						batchText,
-						rawMessages,
-						preparedMessages,
-						finalTurns: turns,
-						wip,
-						resetContext: true,
-					};
+					resetContext = true;
+					break;
 				}
 			}
 
@@ -1309,8 +1305,19 @@ export class AdvisorRuntime {
 			wip = late.at(-1)!.wip;
 		}
 
-		// Prepare the deduped view AFTER coalescing (rawMessages is complete by
-		// now): filters advisor custom messages and collapses re-injected
+		// Bound oversized batches (full-transcript replays or oversized deltas)
+		// to the advisor model's context window before image-description prep and
+		// final rendering so no dropped prefix incurs extra vision/format work.
+		if (this.host.fitBatchToWindow) {
+			const bounded = this.host.fitBatchToWindow(rawMessages, recoveringOverflow);
+			if (bounded !== rawMessages) {
+				rawMessages = bounded;
+				batchText = this.#formatRawDelta(rawMessages, wip, false) ?? "";
+			}
+		}
+
+		// Prepare the deduped view AFTER coalescing and bounding (rawMessages is complete
+		// by now): filters advisor custom messages and collapses re-injected
 		// primary-context to "(unchanged…)". BOTH the single-block text and the
 		// multi-message split derive from this exact list so they never diverge.
 		if (this.host.prepareImageDescriptions && !(await this.#prepareImageDescriptions(rawMessages, epoch, signal))) {
@@ -1323,7 +1330,7 @@ export class AdvisorRuntime {
 			preparedMessages,
 			finalTurns: turns,
 			wip,
-			resetContext: false,
+			resetContext,
 		};
 	}
 

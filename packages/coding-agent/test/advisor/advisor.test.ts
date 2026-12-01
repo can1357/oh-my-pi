@@ -21,9 +21,11 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import {
 	AdviseTool,
+	type AdvisorAgent,
 	AdvisorEmissionGuard,
 	type AdvisorNote,
 	AdvisorOutputQuarantinedError,
+	AdvisorRuntime,
 	type AdvisorRuntimeHost,
 	advisorTranscriptFilename,
 	buildAdvisorQuarantineSourceText,
@@ -2174,6 +2176,62 @@ describe("advisor", () => {
 			});
 		});
 
+		it("bounds oversized batches via fitBatchToWindow before image prep and tightens on overflowRecovery", async () => {
+			const promptInputs: Array<string | AgentMessage[]> = [];
+			const imagePrepCalls: number[] = [];
+			const fitCalls: boolean[] = [];
+			const state: { messages: AgentMessage[]; error?: string } = {
+				messages: [{ role: "user", content: "prior-context", timestamp: 1 } as AgentMessage],
+			};
+			let attempts = 0;
+			const agent: AdvisorAgent = {
+				prompt: async input => {
+					attempts++;
+					promptInputs.push(input);
+					state.error = attempts === 1 ? "context_length_exceeded: input exceeds window" : undefined;
+				},
+				abort: () => {},
+				reset: () => {
+					state.messages.length = 0;
+					state.error = undefined;
+				},
+				state,
+			};
+			const messages: AgentMessage[] = [
+				{ role: "user", content: "old-prefix-1", timestamp: 1 } as AgentMessage,
+				{ role: "user", content: "old-prefix-2", timestamp: 2 } as AgentMessage,
+				{ role: "user", content: "recent-tail", timestamp: 3 } as AgentMessage,
+			];
+			const host: AdvisorRuntimeHost = {
+				snapshotMessages: () => messages,
+				fitBatchToWindow: (batch, tightening) => {
+					fitCalls.push(tightening);
+					return tightening ? batch.slice(-1) : batch.slice(-2);
+				},
+				prepareImageDescriptions: async batch => {
+					imagePrepCalls.push(batch.length);
+				},
+			};
+			const runtime = new AdvisorRuntime(agent, host, 0);
+
+			runtime.onTurnEnd(messages);
+			await settleUntil(() => promptInputs.length >= 2 && runtime.backlog === 0);
+
+			expect(fitCalls).toEqual([false, true]);
+			// prepareImageDescriptions saw only the bounded messages (2 then 1), never all 3.
+			expect(imagePrepCalls).toEqual([2, 1]);
+			expect(promptText(promptInputs[0])).not.toContain("old-prefix-1");
+			expect(promptText(promptInputs[0])).toContain("old-prefix-2");
+			expect(promptText(promptInputs[1])).not.toContain("old-prefix-2");
+			expect(promptText(promptInputs[1])).toContain("recent-tail");
+
+			// Cursor stayed at messages.length=3, so the next turn sends only turn 4.
+			messages.push({ role: "user", content: "incremental-turn-4", timestamp: 4 } as AgentMessage);
+			runtime.onTurnEnd(messages);
+			await settleUntil(() => promptInputs.length >= 3 && runtime.backlog === 0);
+			expect(promptText(promptInputs[2])).toContain("incremental-turn-4");
+			expect(promptText(promptInputs[2])).not.toContain("recent-tail");
+		});
 		it("tracks backlog and blocks until caught up", async () => {
 			const started = Promise.withResolvers<void>();
 			const finish = Promise.withResolvers<void>();

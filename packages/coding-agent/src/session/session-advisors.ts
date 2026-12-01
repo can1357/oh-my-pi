@@ -6,10 +6,14 @@ import {
 	type AgentToolContext,
 	AppendOnlyContextManager,
 	type CompactionSummaryMessage,
+	MESSAGE_FRAMING_TOKENS,
+	MIN_FITTED_OUTPUT_TOKENS,
+	OUTPUT_FIT_HEADWAY_TOKENS,
 	resolveTelemetry,
 	type StreamFn,
 	TERMINAL_TOOL_RESULT_ABORT_REASON,
 	ThinkingLevel,
+	type Tokenizer,
 	type ToolCallContext,
 } from "@oh-my-pi/pi-agent-core";
 import {
@@ -23,6 +27,7 @@ import {
 	isOpenAiRemoteCompactionApi,
 	NativeCompactionError,
 	prepareCompaction,
+	promptBudgetTokens,
 	type SessionMessageEntry,
 	shouldCompact,
 	shouldUseProviderNativeCompaction,
@@ -30,29 +35,21 @@ import {
 import type {
 	AssistantMessage,
 	CodexCompactionContext,
-	Judge,
 	Context,
+	Judge,
 	Message,
 	Model,
 	ProviderSessionState,
 	ServiceTier,
 	SimpleStreamOptions,
+	TextContent,
+	ToolResultMessage,
 } from "@oh-my-pi/pi-ai";
 import { completeSimple, isUsageLimitOutcome, resolveModelServiceTier, streamSimple } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { extractHttpStatusFromError, logger, prompt } from "@oh-my-pi/pi-utils";
-import type { AdvisorConfig } from "../advisor/advisor-config-types";
-import {
-	ADVISOR_SYNC_BACKLOG_MODES,
-	type AdvisorReviewMode,
-	type AdvisorRuntimeStatus,
-	type AdvisorSyncBacklog,
-	discoverAdvisorConfigs,
-	getOrCreateAdvisorProviderSessionId,
-	slugifyAdvisorName,
-} from "../advisor/config";
 import {
 	ADVISOR_DEFAULT_TOOL_NAMES,
 	AdviseTool,
@@ -65,6 +62,23 @@ import {
 	meetsAdvisorSeverity,
 	resolveAdvisorDeliveryChannel,
 } from "../advisor/advise-tool";
+import type { AdvisorConfig } from "../advisor/advisor-config-types";
+import {
+	ADVISOR_SYNC_BACKLOG_MODES,
+	type AdvisorReviewMode,
+	type AdvisorRuntimeStatus,
+	type AdvisorSyncBacklog,
+	discoverAdvisorConfigs,
+	getOrCreateAdvisorProviderSessionId,
+	slugifyAdvisorName,
+} from "../advisor/config";
+import { ADVISOR_RENDER_OPTIONS } from "../advisor/delta-split";
+import {
+	ADVISOR_DEFAULT_BUDGET_PER_UPDATE,
+	ADVISOR_MAX_BUDGET_PER_UPDATE,
+	AdvisorEmissionGuard,
+} from "../advisor/emission-guard";
+import { AdvisorLoopGuard } from "../advisor/loop-guard";
 import {
 	type AdvisorAgent,
 	type AdvisorHeldUpdates,
@@ -74,15 +88,9 @@ import {
 	isClassifierRefusal,
 	quarantineAdvisorUnsafeOutput,
 } from "../advisor/runtime";
-import {
-	ADVISOR_DEFAULT_BUDGET_PER_UPDATE,
-	ADVISOR_MAX_BUDGET_PER_UPDATE,
-	AdvisorEmissionGuard,
-} from "../advisor/emission-guard";
-import { AdvisorLoopGuard } from "../advisor/loop-guard";
+import { evictStaleToolResults, lastAssistantTurnStart } from "../advisor/tool-result-eviction";
 import { advisorTranscriptFilename } from "../advisor/transcript-names";
 import type * as Recorder from "../advisor/transcript-recorder";
-import { evictStaleToolResults } from "../advisor/tool-result-eviction";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
 import {
@@ -103,12 +111,13 @@ import type { SecretObfuscator } from "../secrets/obfuscator";
 import type { ImageDescriptions } from "../utils/image-vision-fallback";
 import {
 	AUTO_THINKING,
+	automaticThinkingLevel,
 	concreteThinkingLevel,
 	resolveThinkingLevelForModel,
 	shouldDisableReasoning,
 	toReasoningEffort,
-	automaticThinkingLevel,
 } from "../thinking/levels";
+import { truncateMiddle } from "../tools/streaming-output";
 import type { AgentSessionEvent } from "./agent-session-events";
 import type { ClientBridge } from "./client-bridge";
 import { resolveCompactionMethodOrder, resolveMethodSettings } from "./compaction-methods";
@@ -132,7 +141,7 @@ import {
 import { getOpenAiRemoteCompactionPayload } from "./session-context";
 import { formatSessionDumpText } from "./session-dump-format";
 import type { CompactionEntry, SessionEntry } from "./session-entries";
-import { formatSessionHistoryMarkdown } from "./session-history-format";
+import { formatSessionHistoryMarkdown, PRIMARY_CONTEXT_CUSTOM_TYPES } from "./session-history-format";
 import type { SessionManager } from "./session-manager";
 import { buildSessionMetadata } from "./session-metadata";
 import type { YieldQueue } from "./yield-queue";
@@ -392,6 +401,17 @@ interface ActiveAdvisor {
 	 * own budget. Reset with {@link providerWaitRetries}.
 	 */
 	credentialSwitches: { provider: string; count: number } | undefined;
+	includeReasoning: boolean;
+	fixedOverheadCache?: {
+		model: Model;
+		systemPrompt: readonly string[];
+		systemPromptLength: number;
+		tools: readonly AgentTool[];
+		toolsLength: number;
+		settingsRevision: number;
+		pruneDescriptions: boolean;
+		tokens: number;
+	};
 	signature: string;
 }
 /** First index whose provider usage may anchor the advisor's context estimate. */
@@ -405,6 +425,209 @@ function advisorAnchorSearchStart(messages: readonly AgentMessage[]): number {
 		return (message as AdvisorCompactionSummaryMessage).advisorUsageAnchorStartIndex ?? messages.length;
 	}
 	return 0;
+}
+
+/** Add the 10% local tokenizer-error margin matching `PROMPT_ESTIMATE_MARGIN_DIVISOR` in `output-budget.ts`. */
+function withTokenizerMargin(tokens: number): number {
+	return tokens + Math.ceil(tokens / 10);
+}
+
+const SESSION_BATCH_WRAPPER_SAMPLE = "### Session update\n\n\n\n---\n\n[in progress — more steps follow]";
+const ADVISOR_HISTORY_BOUNDED_TYPE = "advisor-history-bounded";
+
+interface BoundedHistoryDetails {
+	omittedCount: number;
+	omittedTokens: number;
+}
+
+/** Fast O(text) character count for a batch message so well-under-budget batches skip markdown rendering. */
+function estimateRoughBatchTokens(messages: readonly AgentMessage[]): number {
+	let chars = 0;
+	for (const msg of messages) {
+		chars += 128;
+		if ("content" in msg) {
+			if (typeof msg.content === "string") {
+				chars += msg.content.length;
+			} else if (Array.isArray(msg.content)) {
+				for (const block of msg.content) {
+					if (block.type === "text") chars += block.text.length;
+					else if (block.type === "thinking") chars += block.thinking.length;
+					else if (block.type === "toolCall")
+						chars += block.name.length + (JSON.stringify(block.arguments)?.length ?? 0);
+					else if (block.type === "image") chars += 256;
+				}
+			}
+		}
+		if (msg.role === "toolResult" && typeof msg.details === "object" && msg.details !== null) {
+			const diff = (msg.details as { diff?: unknown }).diff;
+			if (typeof diff === "string") chars += diff.length;
+		}
+		if (msg.role === "bashExecution") {
+			chars += (msg.command?.length ?? 0) + (msg.output?.length ?? 0);
+		} else if (msg.role === "pythonExecution") {
+			chars += (msg.code?.length ?? 0) + (msg.output?.length ?? 0);
+		}
+	}
+	return chars;
+}
+
+/** Obfuscate secrets first so middle-truncation cannot leave partial secret fragments. */
+function truncateTextToTokenBudget(
+	text: string,
+	maxTokens: number,
+	tokenizer: Tokenizer,
+	obfuscator?: SecretObfuscator,
+): string {
+	const safeSource = obfuscator?.hasSecrets() ? obfuscator.obfuscate(text) : text;
+	if (maxTokens <= 0) return "";
+	let maxBytes = Math.max(256, Math.floor(maxTokens * 3));
+	let result = truncateMiddle(safeSource, { maxBytes, maxLines: Number.MAX_SAFE_INTEGER }).content;
+	// Dense code or CJK text can exceed 1 token per 3 bytes; shrink conservatively in bounded passes.
+	for (let attempt = 0; attempt < 5; attempt++) {
+		if (withTokenizerMargin(tokenizer.countTokens(result)) <= maxTokens || maxBytes <= 128) break;
+		maxBytes = Math.max(128, Math.floor(maxBytes * 0.6));
+		result = truncateMiddle(safeSource, { maxBytes, maxLines: Number.MAX_SAFE_INTEGER }).content;
+	}
+	return result;
+}
+
+function truncateTextArrayContent<T extends { type: string }>(
+	content: readonly T[],
+	maxTokens: number,
+	tokenizer: Tokenizer,
+	obfuscator?: SecretObfuscator,
+): T[] | undefined {
+	let textCount = 0;
+	for (const block of content) {
+		if (block.type === "text") textCount++;
+	}
+	if (textCount === 0) return undefined;
+	const perBlockBudget = Math.max(64, Math.floor(maxTokens / textCount));
+	return content.map(block => {
+		if (block.type !== "text") return block;
+		const textBlock = block as unknown as TextContent;
+		return {
+			...textBlock,
+			text: truncateTextToTokenBudget(textBlock.text, perBlockBudget, tokenizer, obfuscator),
+		} as unknown as T;
+	});
+}
+
+/** Clone and middle-truncate oversized text blocks on a single message to fit `maxTokens`. */
+function truncateMessageToTokenBudget(
+	message: AgentMessage,
+	maxTokens: number,
+	tokenizer: Tokenizer,
+	includeThinking: boolean,
+	obfuscator?: SecretObfuscator,
+): AgentMessage {
+	if (message.role === "user" || message.role === "developer") {
+		if (typeof message.content === "string") {
+			return { ...message, content: truncateTextToTokenBudget(message.content, maxTokens, tokenizer, obfuscator) };
+		}
+		if (Array.isArray(message.content)) {
+			const content = truncateTextArrayContent(message.content, maxTokens, tokenizer, obfuscator);
+			return content ? { ...message, content } : message;
+		}
+		return message;
+	}
+	if (message.role === "toolResult") {
+		const rawDetails = message.details;
+		const hasDiff =
+			typeof rawDetails === "object" &&
+			rawDetails !== null &&
+			typeof (rawDetails as { diff?: unknown }).diff === "string";
+		const partBudget = hasDiff ? Math.max(64, Math.floor(maxTokens / 2)) : maxTokens;
+		const truncatedContent = Array.isArray(message.content)
+			? truncateTextArrayContent(message.content, partBudget, tokenizer, obfuscator)
+			: undefined;
+		const nextDetails = hasDiff
+			? {
+					...(rawDetails as Record<string, unknown>),
+					diff: truncateTextToTokenBudget(
+						(rawDetails as { diff: string }).diff,
+						partBudget,
+						tokenizer,
+						obfuscator,
+					),
+				}
+			: rawDetails;
+		if (!truncatedContent && !hasDiff) return message;
+		return {
+			...message,
+			content: truncatedContent ?? message.content,
+			...(hasDiff ? { details: nextDetails } : {}),
+		};
+	}
+	if (message.role === "assistant") {
+		const textBlocks = message.content.filter(
+			block =>
+				block.type === "text" ||
+				(includeThinking && block.type === "thinking") ||
+				(block.type === "toolCall" &&
+					block.name === "ask" &&
+					typeof (block.arguments as { html?: unknown } | undefined)?.html === "string"),
+		);
+		if (textBlocks.length === 0) return message;
+		const perBlockBudget = Math.max(64, Math.floor(maxTokens / textBlocks.length));
+		const content = message.content.map(block => {
+			if (block.type === "text") {
+				return { ...block, text: truncateTextToTokenBudget(block.text, perBlockBudget, tokenizer, obfuscator) };
+			}
+			if (includeThinking && block.type === "thinking") {
+				return {
+					...block,
+					thinking: truncateTextToTokenBudget(block.thinking, perBlockBudget, tokenizer, obfuscator),
+					thinkingSignature: undefined,
+				};
+			}
+			if (block.type === "toolCall" && block.name === "ask" && typeof block.arguments?.html === "string") {
+				return {
+					...block,
+					arguments: {
+						...block.arguments,
+						html: truncateTextToTokenBudget(block.arguments.html, perBlockBudget, tokenizer, obfuscator),
+					},
+				};
+			}
+			return block;
+		});
+		return { ...message, content };
+	}
+	if (message.role === "custom" && typeof message.content === "string") {
+		return { ...message, content: truncateTextToTokenBudget(message.content, maxTokens, tokenizer, obfuscator) };
+	}
+	return message;
+}
+
+/** Group `messages` into turn-aligned blocks so assistant toolCalls and matching toolResults stay paired. */
+function groupTurnAlignedBlocks(messages: readonly AgentMessage[]): { startIndex: number; messages: AgentMessage[] }[] {
+	const callSiteById = new Map<string, number>();
+	const spanEnd = Array.from({ length: messages.length }, (_, i) => i);
+	for (let i = 0; i < messages.length; i++) {
+		const msg = messages[i]!;
+		if (msg.role === "assistant") {
+			for (const block of msg.content) {
+				if (block.type === "toolCall") callSiteById.set(block.id, i);
+			}
+		} else if (msg.role === "toolResult") {
+			const callSite = callSiteById.get(msg.toolCallId);
+			if (callSite !== undefined && i > spanEnd[callSite]!) {
+				spanEnd[callSite] = i;
+			}
+		}
+	}
+	const blocks: { startIndex: number; messages: AgentMessage[] }[] = [];
+	for (let i = 0; i < messages.length; i++) {
+		const startIndex = i;
+		let end = spanEnd[i]!;
+		for (let j = i + 1; j <= end; j++) {
+			if (spanEnd[j]! > end) end = spanEnd[j]!;
+		}
+		blocks.push({ startIndex, messages: messages.slice(startIndex, end + 1) });
+		i = end;
+	}
+	return blocks;
 }
 interface AdvisorCompactionSummaryMessage extends CompactionSummaryMessage {
 	firstKeptEntryId?: string;
@@ -1732,6 +1955,7 @@ export class SessionAdvisors {
 			const runtime = new AdvisorRuntime(advisorAgentFacade, {
 				snapshotMessages: () => this.#host.agent.state.messages,
 				maintainContext: (incoming, signal) => this.#maintainAdvisorContext(advisorRef, incoming, signal),
+				fitBatchToWindow: (messages, tightening) => this.#fitAdvisorBatchToWindow(advisorRef, messages, tightening),
 				obfuscator: this.#host.obfuscator(),
 				// The advisor reads the transcript as text, where an image is only `[image]`: any description is
 				// better, so made ones always stand in, and new ones are made when the advisor or the primary
@@ -1842,6 +2066,7 @@ export class SessionAdvisors {
 				retryFallbackPendingSuccess: false,
 				providerWaitRetries: 0,
 				credentialSwitches: undefined,
+				includeReasoning: descriptor.config.includeReasoning !== false,
 				signature,
 			};
 			this.#refreshAdvisorProviderIdentity(advisorRef);
@@ -2537,6 +2762,270 @@ export class SessionAdvisors {
 		}
 	}
 
+	#resolveAdvisorCompactionSettings(model: Model) {
+		const configuredCompaction = cfgCompaction.get(this.#host.settings);
+		const methods = resolveCompactionMethodOrder(configuredCompaction.methodOrder);
+		const method = methods.includes("remote") ? ("remote" as const) : ("soft" as const);
+		return {
+			configuredCompaction,
+			methods,
+			compactionMethod: method,
+			compactionSettings: resolveMethodSettings(resolveModelCompactionSettings(this.#host.settings, model), method),
+		};
+	}
+
+	#advisorToolSchemaTokens(advisor: ActiveAdvisor, model: Model): number {
+		const agent = advisor.agent;
+		return estimateContextToolSchemaTokens(agent.state.tools, agent.tokenizer, model, {
+			sourceRevision: this.#host.settings.revision,
+			pruneDescriptions: agent.prunesToolDescriptions(model),
+		});
+	}
+
+	#advisorFixedOverheadTokens(advisor: ActiveAdvisor, model: Model): number {
+		const agent = advisor.agent;
+		const pruneDescriptions = agent.prunesToolDescriptions(model);
+		const cached = advisor.fixedOverheadCache;
+		if (
+			cached &&
+			cached.model === model &&
+			cached.systemPrompt === agent.state.systemPrompt &&
+			cached.systemPromptLength === agent.state.systemPrompt.length &&
+			cached.tools === agent.state.tools &&
+			cached.toolsLength === agent.state.tools.length &&
+			cached.settingsRevision === this.#host.settings.revision &&
+			cached.pruneDescriptions === pruneDescriptions
+		) {
+			return cached.tokens;
+		}
+		const tokens =
+			agent.tokenizer.countTokens(agent.state.systemPrompt) + this.#advisorToolSchemaTokens(advisor, model);
+		advisor.fixedOverheadCache = {
+			model,
+			systemPrompt: agent.state.systemPrompt,
+			systemPromptLength: agent.state.systemPrompt.length,
+			tools: agent.state.tools,
+			toolsLength: agent.state.tools.length,
+			settingsRevision: this.#host.settings.revision,
+			pruneDescriptions,
+			tokens,
+		};
+		return tokens;
+	}
+
+	#fitAdvisorBatchToWindow(advisor: ActiveAdvisor, rawMessages: AgentMessage[], tightening: boolean): AgentMessage[] {
+		if (rawMessages.length === 0) return rawMessages;
+		const agent = advisor.agent;
+		const model = agent.state.model;
+		const contextWindow = model.contextWindow ?? 0;
+		if (contextWindow <= 0) return rawMessages;
+
+		const { compactionSettings } = this.#resolveAdvisorCompactionSettings(model);
+		const promptBudget = promptBudgetTokens(contextWindow, compactionSettings);
+		const hardCeiling = contextWindow - OUTPUT_FIT_HEADWAY_TOKENS - MIN_FITTED_OUTPUT_TOKENS;
+		const targetCeiling = Math.min(promptBudget, hardCeiling);
+		const existingMessages = agent.state.messages;
+		const existingEstimate =
+			existingMessages.length > 0 ? this.#estimateAdvisorContextTokens(advisor, existingMessages) : 0;
+		const fixedOverhead = this.#advisorFixedOverheadTokens(advisor, model);
+		const sessionHeadingOverhead = withTokenizerMargin(agent.tokenizer.countTokens(SESSION_BATCH_WRAPPER_SAMPLE));
+
+		// Fast path: when not tightening after a 400 and the provider-anchored context
+		// plus a conservative character upper bound is well under budget, skip
+		// re-counting stored history and block-by-block markdown formatting.
+		if (!tightening) {
+			const roughBatch =
+				withTokenizerMargin(estimateRoughBatchTokens(rawMessages)) + rawMessages.length * MESSAGE_FRAMING_TOKENS;
+			const roughExisting = existingEstimate + existingMessages.length * MESSAGE_FRAMING_TOKENS;
+			if (fixedOverhead + roughExisting + roughBatch + sessionHeadingOverhead <= Math.floor(targetCeiling * 0.85)) {
+				return rawMessages;
+			}
+		}
+
+		let priorOmittedCount = 0;
+		let priorOmittedTokens = 0;
+		const candidateMessages: AgentMessage[] = [];
+		for (const msg of rawMessages) {
+			if (msg.role === "custom" && msg.customType === "advisor") continue;
+			if (msg.role === "custom" && msg.customType === ADVISOR_HISTORY_BOUNDED_TYPE) {
+				const details = (msg as { details?: unknown }).details as Partial<BoundedHistoryDetails> | undefined;
+				if (typeof details?.omittedCount === "number") priorOmittedCount += details.omittedCount;
+				if (typeof details?.omittedTokens === "number") priorOmittedTokens += details.omittedTokens;
+				continue;
+			}
+			candidateMessages.push(msg);
+		}
+		if (candidateMessages.length === 0) return rawMessages;
+
+		const existingStored =
+			existingMessages.length > 0
+				? withTokenizerMargin(
+						agent.tokenizer.countMessages(existingMessages, { excludeEncryptedReasoning: true }),
+					) +
+					existingMessages.length * MESSAGE_FRAMING_TOKENS
+				: 0;
+		const existingTokens = existingMessages.length > 0 ? Math.max(existingEstimate, existingStored) : 0;
+		const retryMargin = tightening ? Math.max(1024, Math.floor(contextWindow * 0.1)) : 0;
+		const remainingBudget = Math.max(
+			0,
+			targetCeiling - fixedOverhead - existingTokens - retryMargin - sessionHeadingOverhead,
+		);
+
+		const blocks = groupTurnAlignedBlocks(candidateMessages);
+		if (blocks.length === 0) return rawMessages;
+
+		const resultsByCallId = new Map<string, ToolResultMessage>();
+		for (const msg of candidateMessages) {
+			if (msg.role === "toolResult") resultsByCallId.set(msg.toolCallId, msg);
+		}
+		const withDesc = (msg: AgentMessage): AgentMessage => this.#host.imageDescriptions?.withDescriptions(msg) ?? msg;
+		const measureBlock = (msgs: readonly AgentMessage[], resultIndex = resultsByCallId): number => {
+			const rendered = formatSessionHistoryMarkdown(msgs.map(withDesc), {
+				...ADVISOR_RENDER_OPTIONS,
+				includeThinking: advisor.includeReasoning,
+				toolResultIndex: resultIndex,
+			});
+			if (!rendered.trim()) return 0;
+			return withTokenizerMargin(agent.tokenizer.countTokens(rendered)) + msgs.length * MESSAGE_FRAMING_TOKENS;
+		};
+
+		const blockTokens = blocks.map(block => measureBlock(block.messages));
+		const totalTokens = blockTokens.reduce((sum, tokens) => sum + tokens, 0);
+		if (totalTokens <= remainingBudget && remainingBudget > 0) {
+			return rawMessages;
+		}
+
+		// Preserve the newest copy of each active primary-context constraint (plan rules, approved plan).
+		const latestPrimaryContextByType = new Map<
+			string,
+			{ startIndex: number; message: AgentMessage; tokens: number }
+		>();
+		for (let i = 0; i < blocks.length; i++) {
+			const msg = blocks[i]!.messages[0];
+			if (
+				blocks[i]!.messages.length === 1 &&
+				msg?.role === "custom" &&
+				PRIMARY_CONTEXT_CUSTOM_TYPES.has(msg.customType)
+			) {
+				latestPrimaryContextByType.set(msg.customType, {
+					startIndex: blocks[i]!.startIndex,
+					message: msg,
+					tokens: blockTokens[i]!,
+				});
+			}
+		}
+
+		const windowLabel = `${Math.round(contextWindow / 1000)}k`;
+		const sampleMarkerRendered = formatSessionHistoryMarkdown(
+			[
+				{
+					role: "custom",
+					customType: ADVISOR_HISTORY_BOUNDED_TYPE,
+					content: `9999 earlier messages (~999k tokens) omitted to fit ${windowLabel} advisor window`,
+					display: true,
+					timestamp: 0,
+				} satisfies CustomMessage,
+			],
+			{ ...ADVISOR_RENDER_OPTIONS, includeThinking: advisor.includeReasoning },
+		);
+		const omissionMarkerReserve =
+			withTokenizerMargin(agent.tokenizer.countTokens(sampleMarkerRendered)) + MESSAGE_FRAMING_TOKENS;
+		let keptTokens = 0;
+		let keepFromBlock = blocks.length;
+		const preservedPrefixTokens = (cutoffMessageIndex: number): number => {
+			let extra = 0;
+			for (const entry of latestPrimaryContextByType.values()) {
+				if (entry.startIndex < cutoffMessageIndex) extra += entry.tokens;
+			}
+			return extra;
+		};
+
+		for (let i = blocks.length - 1; i >= 0; i--) {
+			const candidateTokens = keptTokens + blockTokens[i]!;
+			const cutoffIndex = blocks[i]!.startIndex;
+			const hasOmittedBefore = i > 0 || priorOmittedCount > 0;
+			const needed =
+				candidateTokens + (hasOmittedBefore ? omissionMarkerReserve + preservedPrefixTokens(cutoffIndex) : 0);
+			if (needed > remainingBudget) break;
+			keptTokens = candidateTokens;
+			keepFromBlock = i;
+		}
+
+		const obfuscator = this.#host.obfuscator();
+		const keptTailBlocks = blocks.slice(keepFromBlock);
+		let truncatedSingleBlock = false;
+		if (keptTailBlocks.length === 0) {
+			truncatedSingleBlock = true;
+			// Even the newest block alone exceeds the remaining budget: drop older primary
+			// context reservations so the newest work can still be truncated to fit cleanly.
+			const newest = blocks[blocks.length - 1]!;
+			const singleBlockBudget = Math.max(
+				128,
+				remainingBudget - (blocks.length > 1 || priorOmittedCount > 0 ? omissionMarkerReserve : 0),
+			);
+			const perMessageBudget = Math.max(64, Math.floor(singleBlockBudget / newest.messages.length));
+			const truncatedMsgs = newest.messages.map(msg =>
+				truncateMessageToTokenBudget(
+					withDesc(msg),
+					perMessageBudget,
+					agent.tokenizer,
+					advisor.includeReasoning,
+					obfuscator,
+				),
+			);
+			keptTailBlocks.push({ startIndex: newest.startIndex, messages: truncatedMsgs });
+			keepFromBlock = blocks.length - 1;
+		}
+
+		const tailStartIndex = keptTailBlocks[0]!.startIndex;
+		const omittedBlocks = blocks.slice(0, keepFromBlock);
+		let omittedCount = priorOmittedCount;
+		let omittedTokens = priorOmittedTokens;
+		const preservedPrimaryContext: AgentMessage[] = [];
+		const preservedIndices = new Set<number>();
+		if (!truncatedSingleBlock) {
+			let availablePrefixBudget = Math.max(0, remainingBudget - omissionMarkerReserve - keptTokens);
+			for (const entry of latestPrimaryContextByType.values()) {
+				if (entry.startIndex >= tailStartIndex) continue;
+				if (entry.tokens <= availablePrefixBudget) {
+					preservedPrimaryContext.push(entry.message);
+					preservedIndices.add(entry.startIndex);
+					availablePrefixBudget -= entry.tokens;
+				}
+			}
+		}
+		for (let i = 0; i < omittedBlocks.length; i++) {
+			const block = omittedBlocks[i]!;
+			if (block.messages.length === 1 && preservedIndices.has(block.startIndex)) continue;
+			omittedCount += block.messages.length;
+			omittedTokens += blockTokens[i]!;
+		}
+
+		const bounded: AgentMessage[] = [];
+		if (omittedCount > 0) {
+			const omittedLabel = omittedTokens >= 1000 ? ` (~${Math.round(omittedTokens / 1000)}k tokens)` : "";
+			// Kept under 120 chars so customOneLiner() in session-history-format.ts never clips it.
+			const markerText = `${omittedCount} earlier messages${omittedLabel} omitted to fit ${windowLabel} advisor window`;
+			bounded.push({
+				role: "custom",
+				customType: ADVISOR_HISTORY_BOUNDED_TYPE,
+				content: markerText,
+				details: { omittedCount, omittedTokens } satisfies BoundedHistoryDetails,
+				display: true,
+				timestamp: Date.now(),
+			} satisfies CustomMessage<BoundedHistoryDetails>);
+		}
+		bounded.push(...preservedPrimaryContext, ...keptTailBlocks.flatMap(block => block.messages));
+		logger.debug("advisor batch bounded to context window", {
+			advisor: advisor.name,
+			originalMessages: rawMessages.length,
+			keptMessages: bounded.length,
+			omittedCount,
+			remainingBudget,
+		});
+		return bounded;
+	}
+
 	async #maintainAdvisorContext(
 		advisor: ActiveAdvisor,
 		incoming: AgentMessage,
@@ -2570,14 +3059,15 @@ export class SessionAdvisors {
 	}
 
 	/**
-	 * Bound a review that is still running, at a continuing turn end. Compacts
-	 * past the threshold and swaps the result into the loop's `live` history.
+	 * Bound a review that is still running, at a continuing turn end. Evicts
+	 * stale tool results from prior assistant turns, compacts earlier reviews
+	 * past the threshold, and swaps the result into the loop's `live` history.
 	 * Only earlier reviews are summarized; this one, from `reviewStart`, stays
 	 * verbatim so a failed review still rolls back to its start.
 	 * Returns the review's start in the rewritten history, whether compaction
 	 * was attempted, and whether the review must stop because its context still
-	 * fills the advisor's window: compaction is off, failed, or wants a
-	 * re-prime, which only the next drain can do.
+	 * fills the advisor's window: compaction is off, failed, or cannot shrink
+	 * a single oversized review further.
 	 */
 	async #maintainAdvisorContextMidRun(
 		advisor: ActiveAdvisor,
@@ -2595,8 +3085,21 @@ export class SessionAdvisors {
 		if (stored.length !== live.length || stored.at(-1) !== live.at(-1)) {
 			return { reviewStart, attempted: false, stop: false };
 		}
+		if (cfgAdvisorEvictStaleResults.get(this.#host.settings)) {
+			const eviction = evictStaleToolResults(stored, agent.tokenizer, {
+				protectFrom: lastAssistantTurnStart(stored),
+			});
+			if (eviction.evicted > 0) {
+				replaceLiveMessages(live, stored);
+				logger.debug("advisor evicted stale tool results mid-run", {
+					advisor: advisor.name,
+					evicted: eviction.evicted,
+					tokensSaved: eviction.tokensSaved,
+				});
+			}
+		}
 		let attempted = false;
-		if (compact) {
+		if (compact && reviewStart > 0) {
 			try {
 				attempted = await this.#compactAdvisorContext(advisor, 0, reviewStart, "mid_turn", signal);
 			} catch (error) {
@@ -2630,21 +3133,17 @@ export class SessionAdvisors {
 		signal: AbortSignal,
 	): Promise<boolean> {
 		const agent = advisor.agent;
-		const configuredCompaction = cfgCompaction.get(this.#host.settings);
-		const methods = resolveCompactionMethodOrder(configuredCompaction.methodOrder);
+		const messages = agent.state.messages;
+		const resolvedCompaction = this.#resolveAdvisorCompactionSettings(agent.state.model);
+		const { configuredCompaction, methods } = resolvedCompaction;
+		let { compactionSettings } = resolvedCompaction;
 		if (!configuredCompaction.enabled || methods.length === 0) {
 			return false;
 		}
-		const compactionMethod = methods.includes("remote") ? "remote" : "soft";
 		let advisorModel = agent.state.model;
-		let compactionSettings = resolveMethodSettings(
-			resolveModelCompactionSettings(this.#host.settings, advisorModel),
-			compactionMethod,
-		);
 		const contextWindow = advisorModel.contextWindow ?? 0;
 		if (contextWindow <= 0) return false;
 
-		const messages = agent.state.messages;
 		const storedConversationTokens = agent.tokenizer.countMessages(messages, { excludeEncryptedReasoning: true });
 		// Provider usage (including cache reads and generated output) is the
 		// trustworthy anchor for accumulated context. Add only the trailing incoming
@@ -2653,18 +3152,11 @@ export class SessionAdvisors {
 		// under-reporting or payload transforms cannot suppress maintenance.
 		// Schema overhead depends on the model, so promotion re-evaluates the
 		// local arm against the promoted model's schema policy.
-		const providerContextTokens = this.#estimateAdvisorContextTokens(advisor) + incomingTokens;
-		const fixedPromptTokens = agent.tokenizer.countTokens(agent.state.systemPrompt);
+		const providerContextTokens = this.#estimateAdvisorContextTokens(advisor, messages) + incomingTokens;
 		const contextTokensFor = (model: Model): number =>
 			compactionContextTokens(
 				providerContextTokens,
-				fixedPromptTokens +
-					estimateContextToolSchemaTokens(agent.state.tools, agent.tokenizer, model, {
-						sourceRevision: this.#host.settings.revision,
-						pruneDescriptions: agent.prunesToolDescriptions(model),
-					}) +
-					storedConversationTokens +
-					incomingTokens,
+				this.#advisorFixedOverheadTokens(advisor, model) + storedConversationTokens + incomingTokens,
 			);
 		const contextTokens = contextTokensFor(advisorModel);
 
@@ -2676,10 +3168,7 @@ export class SessionAdvisors {
 		if (await this.#promoteAdvisorContextModel(advisor, advisorModel, signal)) {
 			// Promotion succeeded, check if new model has enough space under its own compaction point
 			const newModel = agent.state.model;
-			compactionSettings = resolveMethodSettings(
-				resolveModelCompactionSettings(this.#host.settings, newModel),
-				compactionMethod,
-			);
+			compactionSettings = this.#resolveAdvisorCompactionSettings(newModel).compactionSettings;
 			const newWindow = newModel.contextWindow ?? 0;
 			if (newWindow > 0) {
 				const stillNeedsCompaction = shouldCompact(contextTokensFor(newModel), newWindow, compactionSettings);
@@ -3369,8 +3858,7 @@ export class SessionAdvisors {
 	 * maintenance on the newly compacted context.
 	 * Usage reported before the newest tool-result eviction is stale the same way.
 	 */
-	#estimateAdvisorContextTokens(advisor: ActiveAdvisor): number {
-		const messages = advisor.agent.state.messages;
+	#estimateAdvisorContextTokens(advisor: ActiveAdvisor, messages = advisor.agent.state.messages): number {
 		return estimateTranscriptTokens(messages, advisor.agent.tokenizer, {
 			anchorFromIndex: advisorAnchorSearchStart(messages),
 			// Evicted tool results were rewritten in place; usage reported before
