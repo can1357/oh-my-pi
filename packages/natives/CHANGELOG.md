@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed builtin `sed` substitutions to step one byte after an empty match inside a multibyte character, as GNU sed does, for most patterns; a pattern with an alternation, a repeated group, a back-reference, `\p`, `\P`, a buffer anchor, a character outside ASCII or an equivalence class still steps a whole character ([#20961](https://github.com/can1357/oh-my-pi/pull/20961) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.1] - 2026-12-01
 
 ### Breaking Changes
