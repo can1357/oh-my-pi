@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `omp update` on a Homebrew install tells brew not to ask for confirmation when it upgrades the formula ([#12489](https://github.com/can1357/oh-my-pi/issues/12489), [#20423](https://github.com/can1357/oh-my-pi/pull/20423) by [@JamieJ5926](https://github.com/JamieJ5926))
+
 ## [19.4.1] - 2026-12-01
 
 ### Added
@@ -77,8 +81,6 @@
 - Session search and `/resume` rank title matches higher and open large histories faster
 - Prompts sent through ACP/RPC/SDK while the agent is busy now queue instead of failing
 - The first frame of a new launch shows your configured default model and thinking level again
-- `omp update` on a Homebrew install tells brew not to ask for confirmation when it upgrades the formula ([#12489](https://github.com/can1357/oh-my-pi/issues/12489), [#20423](https://github.com/can1357/oh-my-pi/pull/20423) by [@JamieJ5926](https://github.com/JamieJ5926))
-- Tern fixes: messages and receipts are saved where they appeared; resumed sessions keep tool and thought durations; SVG figures keep their streamed colors; config warnings appear under the composer; All agents opens on phones; Copy message includes images
 - Tern fixes: messages and receipts are saved where they appeared, resumed sessions keep durations, SVG figures keep their colors, config warnings appear under the composer, All agents opens on phones, and Copy message includes images
 - Running `/tan` agents show their current call instead of "Thinking"
 - Fixed spacing when typing punctuation after a Tab word completion
