@@ -615,6 +615,9 @@ import {
 import { type AnthropicSlowModeLane, anthropicSlowModeLanes, formatUsageLimitLabel } from "./anthropic-slow-mode";
 import type { UsageLimitState } from "./usage-limit";
 import { limitMatchesActiveAccount, sessionActiveAccount } from "../slash-commands/helpers/active-oauth-account";
+import { lookupBuiltinSlashCommand } from "../slash-commands/builtin-registry";
+import { parseSlashCommand } from "../slash-commands/helpers/parse";
+import { resolveSubagentCommand, SUBAGENT_COMMAND_OUTPUT_TYPE } from "../slash-commands/subagent-commands";
 import {
 	PromptScheduler,
 	resolveRateLimitResetAt,
@@ -1402,6 +1405,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#usageReports: UsageReport[] | undefined;
 	#usageFallbackConfirmer: UsageFallbackConfirmer | undefined;
 	#usagePreflightAbortControllers = new Set<AbortController>();
+	/** Custom and MCP prompt commands still running; abort() cancels them. */
+	#commandAbortControllers = new Set<AbortController>();
 	#queuedMessageDrainBlocked = false;
 	#queueDrainPauseDepth = 0;
 	#usagePreflightReadyForNextModelCall = false;
@@ -9701,6 +9706,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					options?.onPromptAdmitted?.();
 				}
 			: options?.onPromptAdmitted;
+		// A subagent owns a local command surface: a user-authored slash command runs
+		// against its own session (output lands in its transcript) instead of being
+		// sent to the model. Agent-attributed prompts (the task executor's assignment
+		// and yield reminders), synthetic turns, and `runCommands: false` callers are
+		// excluded — none of them are the subagent's own command.
+		if (
+			expandPromptTemplates &&
+			text.startsWith("/") &&
+			this.#agentKind === "sub" &&
+			options?.runCommands !== false &&
+			!options?.synthetic &&
+			options?.attribution !== "agent" &&
+			(await this.#tryExecuteSubagentBuiltinCommand(text))
+		) {
+			followUps?.release();
+			return false;
+		}
+
 		// Handle extension commands first (execute immediately, even during streaming)
 		if (expandPromptTemplates && text.startsWith("/")) {
 			if (options?.runCommands !== false) {
@@ -10702,6 +10725,40 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * Run a built-in slash command this subagent owns, appending its output to the
+	 * subagent's transcript (shown to the operator, never sent to the model).
+	 *
+	 * Returns `true` when a command consumed `text`. Commands resolve through the
+	 * shared subagent table ({@link resolveSubagentCommand}), so the set matches
+	 * what a focused subagent view runs; TUI-only commands (no text `handle`) are
+	 * skipped here.
+	 */
+	async #tryExecuteSubagentBuiltinCommand(text: string): Promise<boolean> {
+		const parsed = parseSlashCommand(text);
+		if (!parsed) return false;
+		const command = lookupBuiltinSlashCommand(parsed.name);
+		if (!command?.handle) return false;
+		if (!resolveSubagentCommand(command.name, parsed.args)) return false;
+		await command.handle(parsed, {
+			session: this,
+			sessionManager: this.sessionManager,
+			settings: this.settings,
+			cwd: this.sessionManager.getCwd(),
+			output: async output => {
+				await this.sendCustomMessage({
+					customType: SUBAGENT_COMMAND_OUTPUT_TYPE,
+					content: output,
+					display: true,
+					excludeFromContext: true,
+				});
+			},
+			refreshCommands: () => {},
+			reloadPlugins: async () => {},
+		});
+		return true;
+	}
+
+	/**
 	 * Try to execute an extension command: undefined when no command matches, else whether its handler ran or threw.
 	 * `onRouted` fires once the command is found, before its handler runs.
 	 */
@@ -10841,9 +10898,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		// Get command context from extension runner (includes session control methods)
 		const baseCtx = this.#createCommandContext();
+		const controller = new AbortController();
+		this.#commandAbortControllers.add(controller);
 		const ctx = {
 			...baseCtx,
 			hasQueuedMessages: baseCtx.hasPendingMessages,
+			signal: controller.signal,
 		} as unknown as CustomCommandContext;
 
 		try {
@@ -10855,6 +10915,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// If void/undefined, command handled everything
 			return result ?? "";
 		} catch (err) {
+			// The command's own abort ends it without an error; anything else it throws is still reported.
+			const aborted =
+				controller.signal.aborted &&
+				(err === controller.signal.reason || (err instanceof Error && err.name === "AbortError"));
+			if (aborted) return "";
 			// Emit error via extension runner
 			if (this.#extensionRunner) {
 				this.#extensionRunner.emitError({
@@ -10867,6 +10932,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				logger.error("Custom command failed", { commandName, error: message });
 			}
 			return ""; // Command was handled (with error)
+		} finally {
+			this.#commandAbortControllers.delete(controller);
 		}
 	}
 
@@ -13239,6 +13306,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (!this.#isDisposed) this.#titleGenerationAbortController = new AbortController();
 			this.#abortAutolearnCapture();
 			for (const controller of this.#usagePreflightAbortControllers) controller.abort();
+			for (const controller of this.#commandAbortControllers) controller.abort(options?.reason);
 			this.abortRetry();
 			this.#promptGeneration++;
 			// Cancel any awaited pre-dispatch setup (e.g. Hindsight auto-recall) so the
