@@ -65,15 +65,16 @@ export const KNOWN_HOSTS = {
 	nvidia: { providers: ["nvidia"], urlMarkers: ["integrate.api.nvidia.com"] },
 	/** Venice AI (`api.venice.ai`). OpenAI-compatible; drives reasoning via top-level `reasoning_effort` (and `venice_parameters.disable_thinking`), and rejects DashScope's top-level `enable_thinking` with a 400 (`additionalProperties: false` request schema). */
 	venice: { providers: ["venice"], urlMarkers: ["api.venice.ai"] },
-	moonshotNative: { providers: ["moonshot", "kimi-code"], urlMarkers: ["api.moonshot.ai", "api.kimi.com"] },
+	moonshotNative: {
+		providers: ["moonshot", "kimi-code", "kimi-code-global"],
+		urlMarkers: ["api.moonshot.ai", "api.kimi.com", "api.kimi.ai"],
+	},
 	/** Google AI Studio's OpenAI-compatible shim (`/v1beta/openai`) — a subset of chat-completions; rejects `store` with a 400. Native Gemini uses `google-generative-ai` api instead. */
 	googleAistudio: { providers: [], urlMarkers: ["generativelanguage.googleapis.com"] },
 	opencode: { providers: ["opencode-go", "opencode-zen"], urlMarkers: ["opencode.ai"] },
 	/** ZenMux's Anthropic-compatible proxy (`zenmux.ai/api/anthropic`) forwards to signature-enforcing Anthropic. */
 	zenmux: { providers: ["zenmux"], urlMarkers: ["zenmux.ai"] },
 	chutes: { urlMarkers: ["chutes.ai"] },
-	/** Morph (`api.morphllm.com`). Reached only through custom providers, so the URL is its sole identity. */
-	morph: { urlMarkers: ["api.morphllm.com"] },
 } as const satisfies Record<string, HostClassSpec>;
 
 export type KnownHost = keyof typeof KNOWN_HOSTS;
@@ -109,20 +110,42 @@ export function hostMatchesUrl(baseUrl: string | undefined, host: KnownHost): bo
 	return false;
 }
 
-/** Provider-or-URL host check — the canonical `provider === id || baseUrl.includes(marker)` idiom. */
-export function modelMatchesHost(model: { provider: string; baseUrl: string }, host: KnownHost): boolean {
-	const spec: HostClassSpec = KNOWN_HOSTS[host];
+function matchesProvider(id: string, spec: HostClassSpec): boolean {
 	if (spec.providers) {
 		for (const provider of spec.providers) {
-			if (model.provider === provider) return true;
+			if (id === provider) return true;
 		}
 	}
 	if (spec.providerPrefixes) {
 		for (const prefix of spec.providerPrefixes) {
-			if (model.provider.startsWith(prefix)) return true;
+			if (id.startsWith(prefix)) return true;
 		}
 	}
-	return hostMatchesUrl(model.baseUrl, host);
+	return false;
+}
+
+/** Provider-or-URL host check — the canonical `provider === id || baseUrl.includes(marker)` idiom. */
+export function modelMatchesHost(model: { provider: string; baseUrl: string }, host: KnownHost): boolean {
+	return matchesProvider(model.provider, KNOWN_HOSTS[host]) || hostMatchesUrl(model.baseUrl, host);
+}
+
+function classifyHostClasses<K extends KnownHost>(
+	classes: Record<K, HostClassSpec>,
+	provider: string,
+	baseUrl: string,
+) {
+	const url: Record<K, boolean> = Object.create(null);
+	const model: Record<K, boolean> = Object.create(null);
+	for (const host in classes) {
+		url[host] = hostMatchesUrl(baseUrl, host);
+		model[host] = url[host] || matchesProvider(provider, classes[host]);
+	}
+	return { url, model };
+}
+
+/** Resolve both forms of host classification together when building a provider's compatibility baseline. */
+export function classifyEndpointHosts(provider: string, baseUrl: string) {
+	return classifyHostClasses(KNOWN_HOSTS, provider, baseUrl);
 }
 
 function includesAsciiCaseInsensitive(value: string, lowerNeedle: string): boolean {
@@ -174,11 +197,6 @@ export function isVertexRawPredictUrl(baseUrl: string): boolean {
  */
 export function isVertexAnthropicRawPredictUrl(baseUrl: string): boolean {
 	return baseUrl.includes("/publishers/anthropic/") && isVertexRawPredictUrl(baseUrl);
-}
-
-/** Azure OpenAI deployment-scoped path (`…/deployments/<name>/…`). */
-export function isAzureDeploymentsUrl(baseUrl: string): boolean {
-	return baseUrl.includes("/deployments/");
 }
 
 // Bedrock inference endpoints, per AWS's endpoint and PrivateLink docs:
@@ -237,4 +255,39 @@ export function isDashscopeCompatibleModeUrl(baseUrl: string): boolean {
 	return (
 		normalized.includes("dashscope") && normalized.includes("aliyuncs.com") && normalized.includes("/compatible-mode")
 	);
+}
+
+/**
+ * True when `baseUrl` resolves to a loopback, RFC1918 or `.local` host — local/LAN servers
+ * (llama.cpp, vLLM, sglang) registered under any provider id. Hostname only; ports, paths and
+ * unparseable URLs do not count.
+ */
+export function hasLocalLoopbackBaseUrl(
+	baseUrl: string | undefined,
+	options?: { stripTrailingDot?: boolean },
+): boolean {
+	if (!baseUrl) return false;
+	let hostname: string;
+	try {
+		hostname = new URL(baseUrl).hostname.toLowerCase();
+		if (options?.stripTrailingDot !== false && hostname.endsWith(".")) hostname = hostname.slice(0, -1);
+	} catch {
+		return false;
+	}
+	if (
+		hostname === "localhost" ||
+		hostname === "127.0.0.1" ||
+		hostname === "0.0.0.0" ||
+		hostname === "::1" ||
+		hostname === "[::1]"
+	) {
+		return true;
+	}
+	// RFC1918 private IPv4 ranges.
+	if (hostname.startsWith("10.")) return true;
+	if (hostname.startsWith("192.168.")) return true;
+	if (/^172\.(1[6-9]|2[0-9]|3[01])\./.test(hostname)) return true;
+	// Common ".local" mDNS hostnames used for home-LAN boxes.
+	if (hostname.endsWith(".local")) return true;
+	return false;
 }

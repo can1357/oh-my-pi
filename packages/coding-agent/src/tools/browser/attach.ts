@@ -1,13 +1,14 @@
 import * as fs from "node:fs/promises";
 import * as net from "node:net";
+import * as os from "node:os";
 import * as path from "node:path";
 import { Process, ProcessStatus } from "@oh-my-pi/pi-natives";
 import { getBrowserProfilesDir, isRecord, untilAborted } from "@oh-my-pi/pi-utils";
 import type { Socket } from "bun";
 import type { Browser, Page, Target } from "puppeteer-core";
 import { throwIfAborted } from "../tool-errors";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
-import { isPuppeteerTimeout } from "./launch";
+import { ToolError } from "../tool-errors";
+import { isPuppeteerTimeout, privateTargetId } from "./launch";
 
 const ATTACH_TARGET_SKIP_PATTERN =
 	/request[\s_-]?handler|devtools|background[\s_-]?(?:page|host)|service[\s_-]?worker/i;
@@ -237,56 +238,49 @@ export function isChromiumBrowserExecutable(exe: string): boolean {
 	return CHROMIUM_BROWSER_BASENAME.test(base) || Object.hasOwn(CHROMIUM_FLATPAK_IDS, base);
 }
 
-/**
- * Launch argv for a spawned executable. Chrome 136+ silently ignores
- * `--remote-debugging-port` when the default user-data-dir is in use: the
- * browser opens as usual, nothing listens, and attach waits out its timeout.
- * Chromium-family browsers therefore get a stable omp-owned profile under
- * `~/.omp/browser-profiles/<exe slug>` unless the caller already picked one.
- * That profile is also what lets a second instance start beside the user's
- * running default-profile browser instead of handing off to it. Electron apps
- * are left untouched: `--user-data-dir` would relocate their app data.
- *
- * An omp-owned profile also bypasses the OS keystore (`--use-mock-keychain`,
- * `--password-store=basic`, the same pair puppeteer's launcher sets): Chromium
- * otherwise derives its cookie-encryption key from the login keychain and
- * macOS blocks on a "wants to use your confidential information" dialog for
- * every fresh binary. A caller-supplied profile keeps the real keystore; its
- * existing cookies are encrypted with that key and a mock one would corrupt them.
- */
-export function resolveSpawnArgs(exe: string, appArgs: string[] | undefined, cwd = process.cwd()): string[] {
+/** Canonicalize the caller's Chromium profile switch for both reuse and launch, without adding launch defaults. */
+export function normalizeAppArgs(exe: string, appArgs: string[] | undefined, cwd = process.cwd()): string[] {
 	const args = appArgs ?? [];
 	if (!isChromiumBrowserExecutable(exe)) return args;
-	const requestedProfile = findUserDataDirInArgs(args);
-	if (requestedProfile !== null) {
-		// Chromium accepts switch values as --name=value, not a separate argv
-		// item. Canonicalize both spellings so reuse and process launch agree.
-		const launchArgs: string[] = [];
-		for (let index = 0; index < args.length; index++) {
-			const arg = args[index]!;
-			if (arg === "--user-data-dir") {
-				if (args[index + 1] && !args[index + 1]!.startsWith("--")) index++;
-			} else if (!arg.startsWith("--user-data-dir=")) {
-				launchArgs.push(arg);
-			}
+	const profile = findUserDataDirInArgs(args);
+	if (profile === null) return args;
+	// Chromium accepts switch values as --name=value, not a separate argv item.
+	const normalized: string[] = [];
+	for (let index = 0; index < args.length; index++) {
+		const arg = args[index]!;
+		if (arg === "--user-data-dir") {
+			if (args[index + 1] && !args[index + 1]!.startsWith("--")) index++;
+		} else if (!arg.startsWith("--user-data-dir=")) {
+			normalized.push(arg);
 		}
-		launchArgs.push(`--user-data-dir=${path.resolve(cwd, requestedProfile)}`);
-		return launchArgs;
 	}
+	normalized.push(`--user-data-dir=${path.resolve(cwd, profile)}`);
+	return normalized;
+}
+
+/** Chrome 136+ ignores the debugging port on its default profile. Reuse and launch must pick the same isolated profile. */
+function defaultChromiumProfile(exe: string): string {
 	const slug = path
 		.basename(exe)
 		.replace(/\.exe$/i, "")
 		.toLowerCase()
 		.replace(/[^a-z0-9]+/g, "-");
 	const hash = Bun.hash.wyhash(exe).toString(16).padStart(16, "0");
-	const launchArgs = [...args];
-	// A fresh profile otherwise opens the welcome tour and default-browser
-	// prompt as extra page targets, which attach may adopt instead of ours.
+	return path.join(getBrowserProfilesDir(), `${slug}-${hash}`);
+}
+
+/** Switches for a new process only. A running app need not have these defaults to be driven over CDP. */
+export function buildSpawnArgs(exe: string, appArgs: string[]): string[] {
+	const launchArgs = [...appArgs];
+	if (!appArgs.includes("--allow-file-access-from-files")) launchArgs.push("--allow-file-access-from-files");
+	if (!isChromiumBrowserExecutable(exe) || findUserDataDirInArgs(appArgs) !== null) return launchArgs;
+	// Skip first-run tabs and keychain prompts on omp's profile. A caller-supplied profile keeps the
+	// real keystore: its existing cookies are encrypted with that key.
 	for (const flag of ["--no-first-run", "--no-default-browser-check", "--use-mock-keychain"]) {
-		if (!args.includes(flag)) launchArgs.push(flag);
+		if (!appArgs.includes(flag)) launchArgs.push(flag);
 	}
-	if (!args.some(arg => arg.startsWith("--password-store"))) launchArgs.push("--password-store=basic");
-	launchArgs.push(`--user-data-dir=${path.join(getBrowserProfilesDir(), `${slug}-${hash}`)}`);
+	if (!appArgs.some(arg => arg.startsWith("--password-store"))) launchArgs.push("--password-store=basic");
+	launchArgs.push(`--user-data-dir=${defaultChromiumProfile(exe)}`);
 	return launchArgs;
 }
 
@@ -371,6 +365,35 @@ function normalizeCandidateArgs(args: string[]): string[] {
 }
 
 /**
+ * The live Chromium-family browser holding a profile, whatever executable it
+ * runs: a compiled launcher (Arch's /usr/bin/chromium) execs a binary whose
+ * path neither realpath nor {@link resolveWrapperTarget} can derive. POSIX
+ * Chromium links `<profile>/SingletonLock` to `<hostname>-<pid>`; the owner must
+ * still name the profile in its argv, so a stale lock whose pid was recycled is ignored.
+ */
+async function findProfileLockOwner(
+	normalizedUserDataDir: string,
+): Promise<{ owner: Process; executable: string } | null> {
+	const lock = await fs.readlink(path.join(normalizedUserDataDir, "SingletonLock")).catch(() => null);
+	const match = lock ? /^(.+)-(\d+)$/.exec(lock) : null;
+	if (!match || match[1] !== os.hostname()) return null;
+	const owner = Process.fromPid(Number(match[2]));
+	if (!owner || owner.status() !== ProcessStatus.Running) return null;
+	let args: string[];
+	try {
+		args = normalizeCandidateArgs(owner.args());
+	} catch {
+		return null;
+	}
+	const executable = args[0];
+	if (!executable || !isChromiumBrowserExecutable(executable)) return null;
+	const profile = findUserDataDirInArgs(args);
+	return profile !== null && path.isAbsolute(profile) && normalizeUserDataDir(profile) === normalizedUserDataDir
+		? { owner, executable }
+		: null;
+}
+
+/**
  * Return a reusable CDP endpoint for `exe`, or null when no instance is
  * running. Refuse to replace an occupied instance unless the caller can
  * launch an isolated profile.
@@ -379,7 +402,9 @@ export async function findReusableCdp(
 	exe: string,
 	options: { signal?: AbortSignal; appArgs?: string[] } = {},
 ): Promise<{ cdpUrl: string; pid: number } | null> {
-	const requestedUserDataDir = findUserDataDirInArgs(options.appArgs);
+	const isChromium = isChromiumBrowserExecutable(exe);
+	const requestedUserDataDir =
+		findUserDataDirInArgs(options.appArgs) ?? (isChromium ? defaultChromiumProfile(exe) : null);
 	const normalizedRequestedUserDataDir =
 		requestedUserDataDir !== null && path.isAbsolute(requestedUserDataDir)
 			? normalizeUserDataDir(requestedUserDataDir)
@@ -388,11 +413,26 @@ export async function findReusableCdp(
 	// wrapper script defeats realpath, so resolve through the wrapper exec target
 	// for Chromium-family browsers on Linux.
 	const executablePath = await fs.realpath(exe).catch(() => exe);
-	const isChromium = isChromiumBrowserExecutable(exe);
 	const wrapperTarget = process.platform === "linux" && isChromium ? await resolveWrapperTarget(executablePath) : null;
 	const candidates = Process.fromPath(wrapperTarget ?? executablePath).filter(
 		candidate => candidate.status() === ProcessStatus.Running,
 	);
+	if (isChromium && normalizedRequestedUserDataDir !== null) {
+		const holder = await findProfileLockOwner(normalizedRequestedUserDataDir);
+		if (holder && !candidates.some(candidate => candidate.pid === holder.owner.pid)) {
+			// Adopt only the requested browser under another path; a different browser
+			// on this profile is not what the caller asked for.
+			const [holderName, ...names] = [holder.executable, exe, executablePath, wrapperTarget ?? exe].map(file =>
+				path.basename(file).replace(/\.exe$/i, ""),
+			);
+			if (!names.includes(holderName!)) {
+				throw new ToolError(
+					`Cannot launch ${path.basename(exe)} because its profile ${requestedUserDataDir} is held by another browser, ${holder.executable} (pid ${holder.owner.pid}). Close that browser, choose another --user-data-dir, or pass its CDP endpoint URL as app.`,
+				);
+			}
+			candidates.push(holder.owner);
+		}
+	}
 	const candidateArgs: string[][] = [];
 	let hasUnreadableCandidate = false;
 	for (const process of candidates) {
@@ -417,6 +457,17 @@ export async function findReusableCdp(
 		const port = findCdpPortInArgs(args);
 		if (port === null) continue;
 		if (await probeCdpAt(port, options.signal)) {
+			const running = new Set(args.slice(1));
+			const missing = (options.appArgs ?? []).filter(
+				arg =>
+					!running.has(arg) && !arg.startsWith("--user-data-dir") && !arg.startsWith("--remote-debugging-port"),
+			);
+			if (missing.length > 0) {
+				const name = path.basename(exe);
+				throw new ToolError(
+					`${name} (pid ${process.pid}) is already running on this profile without the requested args ${missing.join(" ")}; Chromium cannot apply new args to a running process. Quit it and open again, or pass a different --user-data-dir.`,
+				);
+			}
 			return { cdpUrl: `http://127.0.0.1:${port}`, pid: process.pid };
 		}
 	}
@@ -442,8 +493,7 @@ export async function findReusableCdp(
 
 export interface PickTargetOptions {
 	matcher?: string;
-	preferVisible?: boolean;
-	/** Relay /json endpoint (e.g. http://127.0.0.1:9224); enables metadata-first target selection. */
+	/** Relay /json endpoint; enables metadata-first target selection. */
 	relayJson?: string;
 	signal?: AbortSignal;
 }
@@ -452,7 +502,6 @@ const PAGE_ATTACH_TIMEOUT_MS = 10_000;
 const FRAME_READY_TIMEOUT_MS = 8_000;
 const FRAME_READY_POLL_MS = 120;
 const RELAY_JSON_TIMEOUT_MS = 3_000;
-const RELAY_VISIBILITY_TIMEOUT_MS = 1_000;
 // A tab opened outside omp reaches the relay's /json, and gets its URL, a few ms after Chrome reports it created.
 const RELAY_MATCH_SETTLE_MS = 2_000;
 const RELAY_MATCH_POLL_MS = 100;
@@ -557,19 +606,21 @@ function isAdoptableRelayEntry(entry: RelayJsonEntry): boolean {
 	);
 }
 
-/** One of the user's Chrome tabs as `browser.targets()` lists it: its `target` (the URL) adopts it. */
-export interface RelayTarget {
+/** A page of a CDP browser (the relay's Chrome, an attached endpoint) as `browser.targets()` lists it: its `target` (the URL) adopts it. */
+export interface CdpTarget {
 	/** The page URL, as `target` takes it (a URL/title substring). */
 	target: string;
 	title: string;
 	url: string;
-	/** Whether it is the active tab of its Chrome window. */
-	shown: boolean;
+	/** Whether it is the active tab of its Chrome window; only the relay reports it. */
+	shown?: boolean;
+	/** The relay listing the page, when several run: one per Chrome profile with the omp extension. */
+	relay?: string;
 }
 
-/** The adoptable pages among relay `/json` entries; malformed, discarded, and internal entries are skipped. */
-export function relayTargets(entries: readonly unknown[]): RelayTarget[] {
-	const targets: RelayTarget[] = [];
+/** The adoptable pages among CDP `/json` entries; malformed, discarded, and internal entries are skipped. */
+export function cdpTargets(entries: readonly unknown[]): CdpTarget[] {
+	const targets: CdpTarget[] = [];
 	for (const raw of entries) {
 		if (!isRecord(raw) || raw.type !== "page" || typeof raw.url !== "string") continue;
 		const entry: RelayJsonEntry = {
@@ -581,25 +632,47 @@ export function relayTargets(entries: readonly unknown[]): RelayTarget[] {
 			discarded: typeof raw.discarded === "string" ? raw.discarded : undefined,
 		};
 		if (!isAdoptableRelayEntry(entry)) continue;
-		targets.push({ target: entry.url, title: entry.title, url: entry.url, shown: entry.active === "true" });
+		const target: CdpTarget = { target: entry.url, title: entry.title, url: entry.url };
+		if (entry.active !== undefined) target.shown = entry.active === "true";
+		targets.push(target);
 	}
 	return targets;
 }
 
-/** The `browser.targets()` listing of relay pages: `- "Title" https://… (active)`. */
-export function describeRelayTargets(targets: readonly RelayTarget[]): string {
-	if (targets.length === 0) return "The relay lists no Chrome pages to adopt.";
+/** The `browser.targets()` listing: `<source> (adopt one …):` then `- "Title" https://… (active)`. */
+export function describeCdpTargets(targets: readonly CdpTarget[], source: string): string {
+	if (targets.length === 0) return `${source}: none to adopt.`;
 	const list = targets
 		.map(entry => `- ${JSON.stringify(entry.title)} ${entry.url}${entry.shown ? " (active)" : ""}`)
 		.join("\n");
-	return `Chrome pages via the relay (adopt one with target set to its URL or a title substring):\n${list}`;
+	return `${source} (adopt one with target set to its URL or a title substring):\n${list}`;
 }
 
-/** The pages of the user's Chrome the relay at `relayJson` can adopt. */
-export async function listRelayTargets(relayJson: string, signal?: AbortSignal): Promise<RelayTarget[]> {
-	const entries = await fetchRelayEntries(relayJson, signal);
-	if (!entries) throw new ToolError(`omp browser relay at ${relayJson} did not list its pages (GET /json failed).`);
-	return relayTargets(entries);
+/** The pages of the CDP browser at `cdpUrl` (its HTTP discovery endpoint, the relay's included) `target` can adopt. */
+export async function listCdpTargets(cdpUrl: string, signal?: AbortSignal): Promise<CdpTarget[]> {
+	const entries = await fetchRelayEntries(cdpUrl, signal);
+	if (!entries) throw new ToolError(`The browser at ${cdpUrl} did not list its pages (GET /json failed).`);
+	return cdpTargets(entries);
+}
+
+/**
+ * The first relay in `cdpUrls` whose Chrome has an adoptable page matching `matcher` (a target id, a URL or a title
+ * substring, as `target` takes one), or null when none lists one. Discarded and internal pages do not count: the
+ * listing hides them, and a match there would send the open to a relay that then refuses the page. A relay that
+ * does not answer is passed over.
+ */
+export async function findRelayForTarget(
+	cdpUrls: readonly string[],
+	matcher: string,
+	signal?: AbortSignal,
+): Promise<string | null> {
+	const listings = await Promise.all(cdpUrls.map(cdpUrl => fetchRelayEntries(cdpUrl, signal)));
+	const index = listings.findIndex(entries =>
+		entries?.some(
+			entry => entry.type === "page" && isAdoptableRelayEntry(entry) && relayEntryMatches(entry, matcher),
+		),
+	);
+	return index < 0 ? null : (cdpUrls[index] ?? null);
 }
 
 function relayEntryMatches(entry: RelayJsonEntry, matcher: string): boolean {
@@ -633,17 +706,24 @@ function selectRelayEntry(entries: RelayJsonEntry[], options: PickTargetOptions)
 /** Select relay pages from /json metadata before probing pages; enumerate targets when metadata offers no selection. */
 export async function pickElectronTarget(browser: Browser, options: PickTargetOptions = {}): Promise<Page> {
 	throwIfAborted(options.signal);
+	let relayHasNoEligibleTabs = false;
 	if (options.relayJson) {
 		let entries = await fetchRelayEntries(options.relayJson, options.signal);
 		const matcher = options.matcher;
 		const settleDeadline = Date.now() + RELAY_MATCH_SETTLE_MS;
-		// Without page metadata, target enumeration below decides at once, as before.
 		while (
 			matcher &&
-			entries?.some(e => e.type === "page") &&
+			entries &&
 			!entries.some(e => e.type === "page" && relayEntryMatches(e, matcher)) &&
 			Date.now() < settleDeadline
 		) {
+			// If /json has no pages yet, Puppeteer can already know the tab. When neither lists
+			// a page, give an explicit target the same short grace as any other just-opened tab.
+			if (!entries.some(e => e.type === "page")) {
+				if (browser.targets().some(target => String(target.type()) === "page")) break;
+				const pages = await abortable(options.signal, () => browser.pages());
+				if (pages.length > 0) return pickPageFromList(pages, options);
+			}
 			await abortable(options.signal, () => Bun.sleep(Math.min(RELAY_MATCH_POLL_MS, settleDeadline - Date.now())));
 			const polled = await fetchRelayEntries(
 				options.relayJson,
@@ -655,37 +735,9 @@ export async function pickElectronTarget(browser: Browser, options: PickTargetOp
 		}
 		if (entries) {
 			const pageEntries = entries.filter(e => e.type === "page");
+			relayHasNoEligibleTabs = !pageEntries.some(isAdoptableRelayEntry);
 			const selected = pageEntries.length > 0 ? selectRelayEntry(pageEntries, options) : null;
 			const targets = browser.targets();
-			if (options.preferVisible && !options.matcher) {
-				const active = pageEntries.filter(e => e.active === "true" && isAdoptableRelayEntry(e));
-				if (active.length > 1) {
-					let firstPage: Page | null = null;
-					let unreadableActive = false;
-					for (const entry of active) {
-						const target = targets.find(t => (t as Target & { _targetId?: string })._targetId === entry.id);
-						if (!target) {
-							unreadableActive = true;
-							continue;
-						}
-						const page = await attachPageWithTimeout(target, PAGE_ATTACH_TIMEOUT_MS, options.signal);
-						if (!page || !(await waitForMainFrame(page, FRAME_READY_TIMEOUT_MS, options.signal))) {
-							unreadableActive = true;
-							continue;
-						}
-						firstPage ??= page;
-						const visible = await abortable(options.signal, () =>
-							Promise.race([
-								page.evaluate(() => document.visibilityState === "visible").catch(() => false),
-								Bun.sleep(RELAY_VISIBILITY_TIMEOUT_MS).then(() => false),
-							]),
-						);
-						if (visible) return page;
-					}
-					if (unreadableActive) throw new ToolError("An active tab is not ready; retry after it loads");
-					if (firstPage) return firstPage;
-				}
-			}
 			if (selected) {
 				const isSelected = (t: Target) => (t as Target & { _targetId?: string })._targetId === selected.id;
 				const attachDeadline = Date.now() + PAGE_ATTACH_TIMEOUT_MS;
@@ -718,6 +770,12 @@ export async function pickElectronTarget(browser: Browser, options: PickTargetOp
 	if (!targets.some(target => String(target.type()) === "page")) {
 		const pages = await abortable(options.signal, () => browser.pages());
 		if (pages.length > 0) return pickPageFromList(pages, options);
+		// An explicit matcher has had its discovery grace; an untargeted open need not wait at all.
+		if (relayHasNoEligibleTabs) {
+			throw new ToolError(
+				"The browser relay is connected but has no eligible tabs to adopt. Open a normal web page in the connected browser (internal pages such as chrome:// or edge://newtab cannot be adopted), then retry.",
+			);
+		}
 		// CDP discovery can start answering before Chromium or Electron has
 		// created its first window. Wait for the page, never create a tab in a
 		// borrowed browser or mistake endpoint readiness for page readiness.
@@ -737,25 +795,29 @@ export async function pickElectronTarget(browser: Browser, options: PickTargetOp
 		}
 		targets = browser.targets();
 	}
-	let hasUnreadablePage = false;
+	// A matcher names a tab by an id, URL or title that Chromium reports without attaching. Attach only the tabs it names,
+	// so an unrelated tab whose page never resolves can neither delay nor veto them. With no named tab, attach every page.
+	const matcher = options.matcher;
+	const pages = targets.filter(target => String(target.type()) === "page");
+	const exact = matcher ? pages.filter(target => privateTargetId(target) === matcher) : [];
+	const named = exact.length > 0 ? exact : matcher ? pages.filter(target => targetNamedBy(target, matcher)) : [];
+	const unreadableUrls: string[] = [];
 	const discoveredPages = await Promise.all(
-		targets.map(async target => {
+		(named.length > 0 ? named : targets).map(async target => {
 			if (String(target.type()) !== "page") return null;
 			const page = await attachPageWithTimeout(target, PAGE_ATTACH_TIMEOUT_MS, options.signal);
 			if (!page || !(await waitForMainFrame(page, FRAME_READY_TIMEOUT_MS, options.signal))) {
-				hasUnreadablePage = true;
+				unreadableUrls.push(target.url());
 				return null;
 			}
 			return page;
 		}),
 	);
 	const usablePages = discoveredPages.filter((page): page is Page => page !== null);
-	if (hasUnreadablePage && (options.preferVisible || options.matcher)) {
-		if (options.preferVisible && !options.matcher) {
-			const visible = await firstVisiblePage(usablePages, options.signal);
-			if (visible) return visible;
-		}
-		throw new ToolError("A browser tab is not ready; retry after it loads to avoid selecting a different tab");
+	if (unreadableUrls.length > 0 && matcher) {
+		throw new ToolError(
+			`A browser tab is not ready; retry after it loads to avoid selecting a different tab: ${unreadableUrls.join(", ")}`,
+		);
 	}
 	if (usablePages.length > 0) return pickPageFromList(usablePages, options);
 
@@ -764,6 +826,14 @@ export async function pickElectronTarget(browser: Browser, options: PickTargetOp
 		throw new ToolError("No page targets available on the attached browser");
 	}
 	return pickPageFromList(fallbackPages, options);
+}
+
+/** Whether `matcher` names a page by the id, URL or title Chromium reports for its target, without attaching to the page. */
+function targetNamedBy(target: Target, matcher: string): boolean {
+	// Puppeteer keeps the CDP target info private; without it, a title match needs the attached page.
+	const info = (target as Target & { _getTargetInfo?(): { title?: string } })._getTargetInfo?.();
+	const entry = { id: privateTargetId(target) ?? "", type: "page", title: info?.title ?? "", url: target.url() };
+	return relayEntryMatches(entry, matcher);
 }
 
 async function enrichPages(
@@ -786,22 +856,6 @@ async function enrichPages(
 	);
 }
 
-async function firstVisiblePage(pages: Page[], signal?: AbortSignal): Promise<Page | null> {
-	const visibility = await Promise.all(
-		pages.map(
-			async page =>
-				await abortable(signal, () =>
-					Promise.race([
-						page.evaluate(() => document.visibilityState === "visible").catch(() => false),
-						Bun.sleep(RELAY_VISIBILITY_TIMEOUT_MS).then(() => false),
-					]),
-				),
-		),
-	);
-	const foreground = visibility.indexOf(true);
-	return foreground >= 0 ? pages[foreground]! : null;
-}
-
 async function pickPageFromList(pages: Page[], options: PickTargetOptions): Promise<Page> {
 	const enriched = await enrichPages(pages, options.signal);
 	if (options.matcher) {
@@ -816,13 +870,6 @@ async function pickPageFromList(pages: Page[], options: PickTargetOptions): Prom
 	const usable = enriched.filter(
 		p => !ATTACH_TARGET_SKIP_PATTERN.test(p.url) && !ATTACH_TARGET_SKIP_PATTERN.test(p.title),
 	);
-	if (options.preferVisible && usable.length > 1) {
-		const foreground = await firstVisiblePage(
-			usable.map(entry => entry.page),
-			options.signal,
-		);
-		if (foreground) return foreground;
-	}
 	return usable[0]?.page ?? enriched[0]!.page;
 }
 
@@ -834,4 +881,11 @@ export async function gracefulKillTreeOnce(pid: number, gracePeriodMs = 2000): P
 	const process = Process.fromPid(pid);
 	if (!process) return;
 	await process.terminate({ gracefulMs: gracePeriodMs, timeoutMs: 500 });
+}
+
+/** SIGKILL the process tree at once, for our own child whose graceful shutdown has nothing worth keeping. */
+export async function killTreeOnce(pid: number): Promise<void> {
+	const process = Process.fromPid(pid);
+	if (!process) return;
+	await process.terminate({ gracefulMs: -1, timeoutMs: 500 });
 }

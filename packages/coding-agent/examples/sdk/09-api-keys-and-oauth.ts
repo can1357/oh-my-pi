@@ -45,9 +45,11 @@ console.log("Session with runtime API key override");
 
 // Ignore the local models.yml — only bundled models
 const simpleRegistry = new ModelRegistry(authStorage, undefined, { ignoreLocalModelConfig: true });
+// Ignore local models.yml configuration
+const isolatedRegistry = new ModelRegistry(authStorage, undefined, { ignoreLocalModelConfig: true });
 await createAgentSession({
 	sessionManager: SessionManager.inMemory(),
 	authStorage,
-	modelRegistry: simpleRegistry,
+	modelRegistry: isolatedRegistry,
 });
-console.log("Session with only built-in models");
+console.log("Session without local model configuration");

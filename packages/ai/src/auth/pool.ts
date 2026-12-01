@@ -29,6 +29,16 @@ const MAX_PENDING_DISABLED_EVENTS = 32;
 function fingerprintOAuthBearer(bearer: string): string {
 	return Bun.SHA256.hash(bearer, "base64url");
 }
+/**
+ * Strip broker-invisible secrets before a credential crosses the wire: the
+ * refresh token becomes the sentinel and the Kiro OIDC client secret and DPoP
+ * key are dropped. Every broker-bound path (snapshot, upsert, refresh reply) uses this.
+ */
+export function redactCredentialForWire(credential: AuthCredential): SnapshotCredential {
+	if (credential.type === "api_key") return credential;
+	const { kiroClientSecret: _kiroClientSecret, dpopKey: _dpopKey, ...withoutSecrets } = credential;
+	return { ...withoutSecrets, refresh: REMOTE_REFRESH_SENTINEL };
+}
 
 /** One stored credential row as cached in memory. */
 export type StoredCredential = { id: number; credential: AuthCredential };
@@ -235,9 +245,9 @@ export class CredentialPool implements CredentialsApi {
 		};
 	}
 
-	bump(reason: string): void {
+	bump(reason: string, localMutation = true): void {
 		this.#generation += 1;
-		this.#store.acknowledgeLocalChanges?.();
+		if (localMutation) this.#store.acknowledgeLocalChanges?.();
 		for (const listener of Array.from(this.#generationListeners)) {
 			try {
 				listener(this.#generation);
@@ -306,7 +316,7 @@ export class CredentialPool implements CredentialsApi {
 
 		const dedupedGrouped = new Map<string, StoredCredential[]>();
 		for (const [provider, entries] of grouped.entries()) {
-			const deduped = await this.pruneDuplicates(provider, entries);
+			const deduped = entries.length > 1 ? await this.pruneDuplicates(provider, entries) : entries;
 			this.#options.policies.validateFor(
 				provider,
 				deduped.map(entry => entry.credential),
@@ -316,13 +326,14 @@ export class CredentialPool implements CredentialsApi {
 			}
 		}
 
+		// Reload only adopts persisted rows. pruneDuplicates acknowledges its own deletes.
 		const removedProviders = new Set(this.#loaded.keys());
 		for (const [provider, entries] of dedupedGrouped) {
-			this.replace(provider, entries);
+			this.replace(provider, entries, false);
 			removedProviders.delete(provider);
 		}
 		for (const provider of removedProviders) {
-			this.replace(provider, []);
+			this.replace(provider, [], false);
 		}
 	}
 
@@ -346,13 +357,13 @@ export class CredentialPool implements CredentialsApi {
 	 * @param provider - Provider name (e.g., "anthropic", "openai")
 	 * @param stored - Array of stored credentials to cache
 	 */
-	replace(provider: string, stored: StoredCredential[]): void {
+	replace(provider: string, stored: StoredCredential[], localMutation = true): void {
 		if (stored.length === 0) {
 			this.#loaded.delete(provider);
 		} else {
 			this.#loaded.set(provider, stored);
 		}
-		this.#cache(provider, stored);
+		this.#cache(provider, stored, localMutation);
 	}
 
 	/**
@@ -368,7 +379,7 @@ export class CredentialPool implements CredentialsApi {
 	}
 
 	/** Caches `stored` for `provider` unless it is paused, bumping the generation on change. */
-	#cache(provider: string, stored: StoredCredential[]): void {
+	#cache(provider: string, stored: StoredCredential[], localMutation = true): void {
 		const credentials = providerPauseReason(provider) === undefined ? stored : [];
 		const current = this.#data.get(provider) ?? [];
 		if (storedCredentialArraysEqual(current, credentials)) return;
@@ -387,7 +398,7 @@ export class CredentialPool implements CredentialsApi {
 		} else {
 			this.#data.set(provider, credentials);
 		}
-		this.bump("credentials");
+		this.bump("credentials", localMutation);
 	}
 
 	noteBearer(provider: string, bearer: string, credentialId: number | undefined): void {
@@ -438,6 +449,7 @@ export class CredentialPool implements CredentialsApi {
 	}
 
 	async pruneDuplicates(provider: string, entries: StoredCredential[]): Promise<StoredCredential[]> {
+		if (entries.length < 2) return entries;
 		const seen = new Set<string>();
 		const kept: StoredCredential[] = [];
 		const removed: StoredCredential[] = [];
@@ -464,6 +476,7 @@ export class CredentialPool implements CredentialsApi {
 			for (const entry of removed) {
 				await this.#store.deleteAuthCredential(entry.id, "deduplicated duplicate credential");
 			}
+			this.#store.acknowledgeLocalChanges?.();
 			this.reset(provider);
 		}
 		return kept.reverse();
@@ -645,7 +658,8 @@ export class CredentialPool implements CredentialsApi {
 		return rows;
 	}
 
-	async upsertOAuth(provider: string, credential: OAuthCredential): Promise<void> {
+	/** Store an interactively logged-in OAuth credential; resolves with the row id now holding it. */
+	async upsertOAuth(provider: string, credential: OAuthCredential): Promise<number | undefined> {
 		const prospectiveCredentials = this.dedupe(provider, [
 			...this.#store.listAuthCredentials(provider).map(entry => entry.credential),
 			credential,
@@ -661,6 +675,8 @@ export class CredentialPool implements CredentialsApi {
 			stored.map(entry => ({ id: entry.id, credential: entry.credential })),
 		);
 		this.reset(provider);
+		return stored.find(entry => entry.credential.type === "oauth" && entry.credential.access === credential.access)
+			?.id;
 	}
 
 	/**
@@ -751,8 +767,7 @@ export class CredentialPool implements CredentialsApi {
 		for (const [provider, stored] of this.#data) {
 			for (const entry of stored) {
 				const credential = entry.credential;
-				const redacted: SnapshotCredential =
-					credential.type === "api_key" ? credential : { ...credential, refresh: REMOTE_REFRESH_SENTINEL };
+				const redacted = redactCredentialForWire(credential);
 				entries.push({
 					id: entry.id,
 					provider,
@@ -828,8 +843,7 @@ export class CredentialPool implements CredentialsApi {
 		this.reset(provider);
 		return stored.map(entry => {
 			const persisted = entry.credential;
-			const redacted: SnapshotCredential =
-				persisted.type === "api_key" ? persisted : { ...persisted, refresh: REMOTE_REFRESH_SENTINEL };
+			const redacted = redactCredentialForWire(persisted);
 			return {
 				id: entry.id,
 				provider: entry.provider,

@@ -22,6 +22,7 @@ import * as AIError from "../error";
 import type {
 	AssistantMessage,
 	AssistantMessageEventStream,
+	AssistantMessagePhase,
 	ComputerAction,
 	ComputerSafetyCheck,
 	ComputerScreenshotRef,
@@ -49,7 +50,12 @@ import {
 	type OpenAIResponsesTool,
 	openaiResponsesRequestSchema,
 } from "./openai-responses-server-schema";
-import { coerceNullMessageContentInPlace, encodeTextSignatureV1, parseTextSignature } from "./openai-shared";
+import {
+	coerceNullMessageContentInPlace,
+	encodeTextSignatureV1,
+	parseAssistantMessagePhase,
+	parseTextSignature,
+} from "./openai-shared";
 
 export type { ParsedRequest };
 
@@ -78,13 +84,14 @@ function hasUnsupportedExplicitPromptCacheFields(body: unknown): boolean {
 	if ("prompt_cache_options" in body || "prompt_cache_breakpoint" in body) return true;
 	if (!Array.isArray(body.input)) return false;
 
-	return body.input.some(item => {
-		if (!isRecord(item)) return false;
-		if ("prompt_cache_breakpoint" in item) return true;
-		return (
-			Array.isArray(item.content) && item.content.some(part => isRecord(part) && "prompt_cache_breakpoint" in part)
-		);
-	});
+	const containsMarker = (value: unknown): boolean => {
+		if (Array.isArray(value)) return value.some(containsMarker);
+		if (!isRecord(value)) return false;
+		if ("prompt_cache_breakpoint" in value) return true;
+		return containsMarker(value.content) || containsMarker(value.output);
+	};
+
+	return body.input.some(containsMarker);
 }
 
 function rejectUnsupportedExplicitPromptCacheFields(body: unknown): void {
@@ -97,11 +104,11 @@ function asString(v: unknown): string | undefined {
 	return typeof v === "string" ? v : undefined;
 }
 
-type AssistantItemPhase = "commentary" | "final_answer";
+type AssistantItemPhase = AssistantMessagePhase;
 type MessageSignature = { id: string; phase?: AssistantItemPhase };
 
 function parseAssistantItemPhase(value: unknown): AssistantItemPhase | undefined {
-	return value === "commentary" || value === "final_answer" ? value : undefined;
+	return parseAssistantMessagePhase(value);
 }
 
 function messageTextSignature(id: unknown, phase: unknown): string | undefined {

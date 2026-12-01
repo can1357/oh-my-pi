@@ -13,8 +13,9 @@ import { readSessionHeaderIdSync, sessionIdFromContent } from "./session-header-
  * two cannot drift apart again.
  *
  * Best-effort: purge failures are swallowed so a session delete never fails
- * because a dashboard store was busy or missing. Callers invoke this BEFORE
- * removing the transcript so the session id is read from the live header.
+ * because a dashboard store was busy or missing. Callers that remove the
+ * transcript first must pass `sessionId` or `content`; the live header is
+ * read only when neither was supplied.
  */
 
 const SESSION_SUFFIX = ".jsonl";
@@ -24,25 +25,31 @@ interface SqliteRunResult {
 	changes?: number | bigint;
 }
 
-function sqliteNumber(value: number | bigint | null | undefined): number {
+/** Coerces a SQLite numeric cell (or run-result count) to a number; null/missing reads as 0. */
+export function sqliteNumber(value: number | bigint | null | undefined): number {
 	if (typeof value === "bigint") return Number(value);
 	if (typeof value === "number") return value;
 	return 0;
 }
 
-function tableExists(db: Database, table: string): boolean {
+// Statements are scoped with `using`: an unfinalized statement keeps the SQLite connection (and its
+// db/-wal/-shm files) open after close() until GC, and Windows refuses to delete or replace an open file.
+/** Whether `table` exists as a table or view; gc and the purge paths probe optional dashboard schemas. */
+export function tableExists(db: Database, table: string): boolean {
 	using stmt = db.prepare("SELECT 1 AS present FROM sqlite_master WHERE type IN ('table','view') AND name = ?");
 	const row = stmt.get(table) as { present?: number } | null;
 	return row?.present === 1;
 }
 
-function tableHasColumn(db: Database, table: string, column: string): boolean {
+/** Whether `table` has `column`, for stores whose schema predates the column. */
+export function tableHasColumn(db: Database, table: string, column: string): boolean {
 	using stmt = db.prepare(`PRAGMA table_info(${table})`);
 	const rows = stmt.all() as Array<{ name?: string | null }>;
 	return rows.some(row => row.name === column);
 }
 
-function sessionArtifactsPath(sessionPath: string): string {
+/** A session transcript's artifacts directory: its path minus `.jsonl` / `.jsonl.gz`. */
+export function sessionArtifactsPath(sessionPath: string): string {
 	if (sessionPath.endsWith(COMPRESSED_SESSION_SUFFIX)) {
 		return sessionPath.slice(0, -COMPRESSED_SESSION_SUFFIX.length);
 	}
@@ -53,6 +60,7 @@ const STATS_SESSION_TABLES = [
 	"messages",
 	"user_messages",
 	"tool_calls",
+	"tool_approvals",
 	"file_offsets",
 	"session_rollup",
 	"session_dirty",
@@ -156,8 +164,10 @@ export interface PurgeDeletedSessionRowsOptions {
 
 /**
  * Purge `history.db` / `stats.db` rows for the session at `sessionPath`.
- * Reads the session id from the transcript, so it MUST run before the
- * transcript is unlinked. Never throws: a missing file, an unreadable store,
+ * Resolves the session id from `options.sessionId`, else `options.content`,
+ * else a live transcript read. Callers that have already unlinked the
+ * transcript must pass `sessionId` or `content` — a read of a deleted file
+ * cannot recover the id. Never throws: a missing file, an unreadable store,
  * or a busy/locked db leaves the rows behind like before.
  *
  * Under the test runner the stores resolve to the real user files, so the

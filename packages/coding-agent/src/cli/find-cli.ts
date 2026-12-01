@@ -2,7 +2,7 @@
  * `omp find`: run the semantic `find` tool's cascade from the shell. Same
  * search as the tool, printed as a ranked, colored digest (or JSON).
  */
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "../tools/tool-errors";
 import { formatBytes, formatDuration, formatNumber } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { cfgNoJudge, cfgNoSpotlight, cfgOffline } from "../config/auxiliary-model-policy";
@@ -70,6 +70,12 @@ function printReport(cmd: FindCommandArgs, rel: string, result: CascadeResult, e
 			}
 		}
 	}
+	if (coverage === "unavailable" && result.lexicalFallback.length > 0) {
+		console.log(chalk.dim("unranked literal keyword matches (not semantically judged):"));
+		for (const match of result.lexicalFallback) {
+			console.log(`  ${chalk.cyan(`${match.rel}:${match.line}`)}  ${match.snippet}`);
+		}
+	}
 	if (coverage === "partial") {
 		console.log(chalk.yellow(`partial: ${stats.failed} of ${stats.requests} judge requests failed`));
 	}
@@ -132,6 +138,10 @@ export async function runFindCommand(cmd: FindCommandArgs): Promise<void> {
 			hits: raw.hits.map(hit => ({
 				...hit,
 				rel: formatPathRelativeToCwd(resolveSearchResultPath(root.path, hit.rel), cwd),
+			})),
+			lexicalFallback: raw.lexicalFallback.map(match => ({
+				...match,
+				rel: formatPathRelativeToCwd(resolveSearchResultPath(root.path, match.rel), cwd),
 			})),
 		};
 		const elapsedMs = performance.now() - started;

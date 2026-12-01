@@ -15,7 +15,15 @@
 
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { getSessionsDir, isRecord } from "@oh-my-pi/pi-utils";
+import {
+	getSessionsDir,
+	isEnoent,
+	isRecord,
+	parseSpillUrl,
+	spillFileName,
+	spillUrl,
+	spillUrlIds,
+} from "@oh-my-pi/pi-utils";
 
 /**
  * Whether a custom entry marks its session as a Spotlight experiment session: pi's `spotlight:session` entry, which
@@ -46,6 +54,8 @@ export interface SpotlightOpenRead {
 	at?: number;
 	/** `original.url`: the session artifact holding the original text. */
 	url: string | null;
+	/** Opened by a reset fork's copied entry: the parent's read, whose needs this transcript never files. */
+	inherited?: true;
 }
 
 /** Spotlight state a tail parse needs from earlier bytes of the same transcript. */
@@ -110,7 +120,10 @@ export interface SpotlightShapeRow {
 	gated: boolean;
 	/** `details.spotlight.original` (present only when shaping changed the text). */
 	original: SpotlightOriginalFacts | null;
-	/** Artifact ids the result names (its text's `artifact://N` plus `original.url`); null before the result lands. */
+	/**
+	 * Artifact ids the result names (its text's spill URLs, `local://N.log` or legacy `artifact://N`, plus
+	 * `original.url`); null before the result lands.
+	 */
 	artifacts: number[] | null;
 	/**
 	 * Spotlight's own usage, from the shape entry; null before it lands. `failureCauses` counts failed calls by cause
@@ -245,13 +258,16 @@ function finite(value: unknown): number {
 	return typeof value === "number" && Number.isFinite(value) ? value : 0;
 }
 
-const ARTIFACT_RE = /artifact:\/\/(\d+)/g;
+/** Legacy `artifact://N`, the spill URL before spills moved to the `local://` root. */
+const LEGACY_ARTIFACT_RE = /artifact:\/\/(\d+)/g;
+const LEGACY_ARTIFACT_URL_RE = /^artifact:\/\/(\d+)$/;
 
-/** Distinct `artifact://N` ids a text names, ascending. */
+/** Distinct spill ids a text names (`local://N.log`, or `artifact://N` in older transcripts), ascending. */
 export function artifactIds(text: string): number[] {
-	if (!text.includes("artifact://")) return [];
-	const ids = new Set<number>();
-	for (const match of text.matchAll(ARTIFACT_RE)) ids.add(Number(match[1]));
+	const spills = spillUrlIds(text);
+	if (!text.includes("artifact://")) return spills;
+	const ids = new Set<number>(spills);
+	for (const match of text.matchAll(LEGACY_ARTIFACT_RE)) ids.add(Number(match[1]));
 	return [...ids].sort((a, b) => a - b);
 }
 
@@ -352,8 +368,8 @@ function filePaths(values: readonly unknown[]): string[] {
 
 /**
  * Files a call changes: an `edit`'s patch headers (or its `path`), a `write`'s `path`, an `ast_edit`'s `paths`
- * (globs kept as written), also when `ast_edit` runs through `write xd://ast_edit`. Null when the call is no file
- * edit (other tools, or a write to an internal URL such as `proc://…/kill`).
+ * (globs kept as written). Null when the call is no file edit (other tools, or a write to an internal URL such as
+ * `proc://…/kill`).
  */
 export function editedPaths(toolName: string, args: unknown): string[] | null {
 	if (!isRecord(args)) return null;
@@ -367,13 +383,6 @@ export function editedPaths(toolName: string, args: unknown): string[] | null {
 	} else if (toolName === "ast_edit") {
 		paths = filePaths(Array.isArray(args.paths) ? args.paths : [args.path]);
 	} else if (toolName === "write") {
-		if (args.path === "xd://ast_edit" && typeof args.content === "string") {
-			try {
-				return editedPaths("ast_edit", JSON.parse(args.content));
-			} catch {
-				return null;
-			}
-		}
 		paths = filePaths([args.path]);
 	} else {
 		return null;
@@ -717,8 +726,8 @@ export function shapeFromDetails(
 }
 
 /**
- * Directories a session's artifacts can live in: its own (`<session>/`), else, for a subagent transcript
- * (`<parent>/<name>.jsonl`), its parent's and further ancestors' up to the project folder.
+ * Directories a session's artifacts can live in: its own (`<session>/`, spills under its `local/`), else, for a
+ * subagent transcript (`<parent>/<name>.jsonl`), its parent's and further ancestors' up to the project folder.
  */
 function artifactDirs(sessionFile: string): string[] {
 	const dirs = [sessionFile.replace(/\.jsonl$/, "")];
@@ -732,13 +741,29 @@ function artifactDirs(sessionFile: string): string[] {
 	return dirs;
 }
 
-/** The lines of artifact `url` (`artifact://N`, file `N.*`) of a session; null when it cannot be found or read. */
+/**
+ * The lines of spill `url` of a session: `local://N.log` (file `local/N.log`) or, in older transcripts,
+ * `artifact://N` (file `N.*`); null when it cannot be found or read.
+ */
 async function readArtifactLines(
 	sessionFile: string,
 	url: string,
 	listings: Map<string, Promise<string[]>>,
 ): Promise<string[] | null> {
-	const id = /^artifact:\/\/(\d+)$/.exec(url)?.[1];
+	const spill = parseSpillUrl(url);
+	if (spill !== undefined) {
+		// A bare URL only: an original names its whole spill, never a selector into it.
+		if (url !== spillUrl(spill)) return null;
+		for (const dir of artifactDirs(sessionFile)) {
+			try {
+				return (await Bun.file(path.join(dir, "local", spillFileName(spill))).text()).split("\n");
+			} catch (err) {
+				if (!isEnoent(err)) return null;
+			}
+		}
+		return null;
+	}
+	const id = LEGACY_ARTIFACT_URL_RE.exec(url)?.[1];
 	if (id === undefined) return null;
 	for (const dir of artifactDirs(sessionFile)) {
 		let listing = listings.get(dir);
@@ -778,7 +803,8 @@ function joinedText(content: unknown): string {
 /**
  * Reduces one transcript's entries to {@link SpotlightParseRows}, carrying {@link SpotlightParserState} across tail
  * parses. With `record` false it only advances the state (a prefix scan that rebuilds the state of a cursor without
- * one).
+ * one). An entry visited as `inherited` (a reset fork's copy of its parent's entry) advances the state the same way
+ * but emits none of the rows keyed by the copied entry or its calls, which belong to the parent's transcript.
  *
  * Needed lines: once a shaped read's result lands (applied, held out or score-free: any read with
  * `details.spotlight.original`), later calls of the session, all from later requests, add to its needs: a `read` of the
@@ -793,6 +819,8 @@ export class SpotlightCollector {
 	readonly #sessionFile: string;
 	readonly #folder: string;
 	readonly #record: boolean;
+	/** The entry being visited is a reset fork's copy; see {@link visit}. */
+	#inherited = false;
 	/** Rows of this parse by call id, so a shape entry and its result details merge before the upsert. */
 	readonly #shapes = new Map<string, SpotlightShapeRow>();
 	/** Need rows of this parse by call id (the changes this parse makes; the upsert merges them). */
@@ -838,6 +866,16 @@ export class SpotlightCollector {
 		this.#locates.length = 0;
 	}
 
+	/** Whether rows keyed by the visited entry or its calls are emitted. */
+	get #emits(): boolean {
+		return this.#record && !this.#inherited;
+	}
+
+	/** Whether this transcript files `read`'s need row: never for a read its parent opened. */
+	#owns(read: SpotlightOpenRead): boolean {
+		return this.#emits && read.inherited !== true;
+	}
+
 	#need(read: SpotlightOpenRead): SpotlightNeedRow {
 		let row = this.#needs.get(read.toolCallId);
 		if (!row) {
@@ -859,7 +897,7 @@ export class SpotlightCollector {
 		const open = (this.state.open ?? []).filter(other => other !== read);
 		this.state.open = open;
 		// A list read collects until none of its windows does.
-		if (this.#record) this.#need(read).open = open.some(other => other.toolCallId === read.toolCallId);
+		if (this.#owns(read)) this.#need(read).open = open.some(other => other.toolCallId === read.toolCallId);
 	}
 
 	/**
@@ -884,9 +922,10 @@ export class SpotlightCollector {
 				lines: window.lines,
 				at: window.at,
 				url: original.url,
+				...(this.#inherited && { inherited: true as const }),
 			};
 			this.state.open = [...(this.state.open ?? []), read];
-			if (this.#record) this.#need(read);
+			if (this.#emits) this.#need(read);
 		}
 	}
 
@@ -904,7 +943,7 @@ export class SpotlightCollector {
 					this.#close(read);
 					continue;
 				}
-				if (!this.#record) continue;
+				if (!this.#owns(read)) continue;
 				// Positions in the whole original: the window's own, past the windows before it.
 				const at = read.at ?? 0;
 				const end = read.start + read.lines - 1;
@@ -936,7 +975,7 @@ export class SpotlightCollector {
 		const fallback = typeof args.path === "string" ? args.path : null;
 		for (const read of open) {
 			if (!exact.has(read.file) && !globs.some(glob => glob.match(read.file))) continue;
-			if (this.#record) {
+			if (this.#owns(read)) {
 				const own = blocks.filter(block => {
 					const file = block.file ?? fallback;
 					return file !== null && resolveReadPath(file, this.state.cwd) === read.file;
@@ -947,7 +986,16 @@ export class SpotlightCollector {
 		}
 	}
 
-	visit(entry: unknown): void {
+	visit(entry: unknown, inherited = false): void {
+		this.#inherited = inherited;
+		try {
+			this.#visit(entry);
+		} finally {
+			this.#inherited = false;
+		}
+	}
+
+	#visit(entry: unknown): void {
 		if (!isRecord(entry)) return;
 		const state = this.state;
 		switch (entry.type) {
@@ -986,7 +1034,7 @@ export class SpotlightCollector {
 				cwd: this.state.cwd,
 				title: this.state.title,
 			});
-		} else if (entry.customType === "spotlight:shape" && this.state.experiment && this.#record) {
+		} else if (entry.customType === "spotlight:shape" && this.state.experiment && this.#emits) {
 			const row = shapeFromEntry(this.#sessionFile, entry.data, timestamp);
 			if (row) this.#addShape(row);
 		}
@@ -999,7 +1047,7 @@ export class SpotlightCollector {
 			const details = message.details;
 			// Traces count only from the session's Spotlight marker on.
 			const traced = state.experiment && isRecord(details) && isRecord(details.spotlight);
-			if (!this.#record) {
+			if (!this.#emits) {
 				// A prefix scan only rebuilds the open reads.
 				if (traced) {
 					const row = shapeFromDetails(this.#sessionFile, message.toolCallId, details, "", 0);
@@ -1027,7 +1075,7 @@ export class SpotlightCollector {
 		}
 		if (message.role !== "assistant" || !state.experiment || typeof entry.id !== "string") return;
 		const timestamp = entryTime(message.timestamp, entry.timestamp);
-		if (this.#record) this.rows.requests.push({ sessionFile: this.#sessionFile, entryId: entry.id, timestamp });
+		if (this.#emits) this.rows.requests.push({ sessionFile: this.#sessionFile, entryId: entry.id, timestamp });
 		if (!Array.isArray(message.content)) return;
 		const blocks = message.content.filter(
 			(block): block is Record<string, unknown> =>
@@ -1040,7 +1088,7 @@ export class SpotlightCollector {
 			const seq = state.seq++;
 			const toolName = String(block.name).trim();
 			this.#noteCall(toolName, block.arguments);
-			if (!this.#record) continue;
+			if (!this.#emits) continue;
 			this.rows.calls.push({
 				sessionFile: this.#sessionFile,
 				toolCallId: String(block.id),

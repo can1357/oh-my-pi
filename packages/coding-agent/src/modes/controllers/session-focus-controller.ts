@@ -76,6 +76,8 @@ export class SessionFocusController {
 	#attachGeneration = 0;
 	/** Monotonic focus-request id: a request that resolves after a newer one drops instead of clobbering the view. */
 	#focusRequestSeq = 0;
+	/** Agent last reported through `agent_view_changed`; undefined for the main session. */
+	#shownAgentId: string | undefined;
 
 	constructor(
 		private ctx: InteractiveModeContext,
@@ -272,7 +274,7 @@ export class SessionFocusController {
 			if (generation !== this.#attachGeneration) return;
 			this.ctx.updatePendingMessagesDisplay();
 			this.ctx.updateEditorBorderColor();
-			this.ctx.ui.requestRender();
+			this.#reportViewChange(target);
 		} catch (error) {
 			if (generation === this.#attachGeneration) {
 				this.#focusedAgentId = undefined;
@@ -291,6 +293,20 @@ export class SessionFocusController {
 			}
 			throw error;
 		}
+	}
+
+	/** Tell the main session's extensions which agent the view now shows, once per actual change. */
+	#reportViewChange(target: AgentViewSession): void {
+		const agentId = this.#focusedAgentId;
+		const previousAgentId = this.#shownAgentId;
+		if (agentId === previousAgentId) return;
+		this.#shownAgentId = agentId;
+		void this.ctx.session.extensionRunner?.emit({
+			type: "agent_view_changed",
+			agentId,
+			previousAgentId,
+			sessionId: target.sessionManager.getSessionId(),
+		});
 	}
 
 	/**
@@ -312,10 +328,13 @@ export class SessionFocusController {
 		this.ctx.statusLine.setSession(target, this.#focusedAgentId);
 		// Reset run bookkeeping before replay populates pending tool handles.
 		const statusRead = arrivals();
-		if (target.isStreaming) await this.ctx.eventController.handleEvent({ type: "agent_start" });
-		else {
+		// A run paused between loops (awaiting jobs, child agents or queued input) is
+		// still active: program status stays `working`, not idle because nothing streams.
+		if (target.isStreaming || target.runStartedAt !== undefined) {
+			await this.ctx.eventController.handleEvent({ type: "agent_start" });
+			if (!target.isStreaming) this.ctx.eventController.showAsyncWait();
+		} else {
 			setRunStatus({ state: "idle" });
-			this.ctx.eventController.markViewIdle();
 		}
 		if (generation !== this.#attachGeneration) return undefined;
 		const replayed = new Map<unknown, AgentMessage[]>();

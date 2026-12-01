@@ -2,11 +2,13 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent, TextContent } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { raceWithSignal } from "@oh-my-pi/pi-ai/utils/abort";
+import { dropReasoningDetailsEnvelopes } from "@oh-my-pi/pi-ai/utils/reasoning-source";
 import { extractRetryHint, logger } from "@oh-my-pi/pi-utils";
 import { isEvalStateContext } from "../eval/state";
 import {
 	collectNativeReplayRegexSecretValues,
 	obfuscateNativeReplay,
+	obfuscateTextBlocks,
 	obfuscateToolArguments,
 } from "../secrets/message-transform";
 import type { SecretObfuscator } from "../secrets/obfuscator";
@@ -39,6 +41,12 @@ export interface AdvisorAgent {
 	 * turn `Agent.#runLoop` records on its internal state.
 	 */
 	rollbackTo?(count: number): void;
+	/**
+	 * Index in `state.messages` where the latest `prompt()`'s messages begin,
+	 * when maintenance inside the prompt can rewrite the history before it.
+	 * Defaults to the message count taken before the prompt.
+	 */
+	reviewStart?(): number;
 	readonly state: { messages: AgentMessage[]; error?: string };
 }
 
@@ -47,6 +55,13 @@ export interface AdvisorRuntimeHost {
 	snapshotMessages(): AgentMessage[];
 	/** Redact primary transcript bytes before they reach the advisor model. */
 	obfuscator?: SecretObfuscator;
+	/**
+	 * Describe the images of `messages` when the advisor model cannot see them, for
+	 * {@link withImageDescriptions}. Best effort: never rejects.
+	 */
+	prepareImageDescriptions?(messages: AgentMessage[], signal: AbortSignal): Promise<void>;
+	/** `message` with each image the advisor model cannot see replaced by its description. */
+	withImageDescriptions?(message: AgentMessage): AgentMessage;
 	/**
 	 * Pre-prompt context maintenance for the advisor's own append-only context.
 	 * Promotes the advisor model to a larger sibling when its context nears the
@@ -961,7 +976,8 @@ export class AdvisorRuntime {
 			.filter(message => !(message.role === "custom" && message.customType === "advisor"))
 			.map(message =>
 				updateSeenContext ? this.#dedupContextMessage(message) : this.#dedupContextMessageReadOnly(message),
-			);
+			)
+			.map(message => this.host.withImageDescriptions?.(message) ?? message);
 		return this.#renderPreparedDelta(delta, wip);
 	}
 
@@ -1254,6 +1270,12 @@ export class AdvisorRuntime {
 					// A maintenance re-prime is not a recovery: the batch keeps its strikes, or a batch that
 					// keeps failing and keeps triggering maintenance is retried without end instead of dropped.
 					this.#clearAdvisorContextAtCurrentCursor();
+					if (
+						this.host.prepareImageDescriptions &&
+						!(await this.#prepareImageDescriptions(rawMessages, epoch, signal))
+					) {
+						return null;
+					}
 					const preparedMessages = this.#prepareBatch(rawMessages);
 					return {
 						batchText,
@@ -1291,6 +1313,9 @@ export class AdvisorRuntime {
 		// now): filters advisor custom messages and collapses re-injected
 		// primary-context to "(unchanged…)". BOTH the single-block text and the
 		// multi-message split derive from this exact list so they never diverge.
+		if (this.host.prepareImageDescriptions && !(await this.#prepareImageDescriptions(rawMessages, epoch, signal))) {
+			return null;
+		}
 		const preparedMessages = this.#prepareBatch(rawMessages);
 		return {
 			batchText,
@@ -1300,6 +1325,16 @@ export class AdvisorRuntime {
 			wip,
 			resetContext: false,
 		};
+	}
+
+	/**
+	 * The advisor reads history as text: describe the images its model cannot see before the batch is
+	 * rendered. Resolves false when a reset or dispose during the wait invalidated the batch. Without the
+	 * host hook there is nothing to wait for, so the drain keeps its synchronous timing.
+	 */
+	async #prepareImageDescriptions(rawMessages: AgentMessage[], epoch: number, signal: AbortSignal): Promise<boolean> {
+		await this.host.prepareImageDescriptions?.(rawMessages, signal);
+		return this.#epoch === epoch;
 	}
 
 	/**
@@ -1321,7 +1356,8 @@ export class AdvisorRuntime {
 		this.#seenContextInFlight ??= [...this.#seenContext];
 		return rawMessages
 			.filter(message => !(message.role === "custom" && message.customType === "advisor"))
-			.map(message => this.#dedupContextMessage(message));
+			.map(message => this.#dedupContextMessage(message))
+			.map(message => this.host.withImageDescriptions?.(message) ?? message);
 	}
 
 	#terminalAssistantFailure(snapshot: number): AssistantMessage | undefined {
@@ -1431,6 +1467,10 @@ export class AdvisorRuntime {
 				// orphan failures into the next successful run's context.
 				const messageSnapshot = this.agent.state.messages.length;
 				const contextWasFresh = resetContext || recoveringOverflow || messageSnapshot === 0;
+				// Maintenance inside the prompt can rewrite the history before the
+				// review; the agent then reports where the review now begins.
+				let prompted = false;
+				const reviewStart = (): number => (prompted ? this.agent.reviewStart?.() : undefined) ?? messageSnapshot;
 				try {
 					this.host.beginAdvisorUpdate?.(wip);
 					// Candidate 4 (multi-message split): deliver the Session update as
@@ -1444,6 +1484,7 @@ export class AdvisorRuntime {
 					const splitMessages = this.#formatRawDeltaMessageChunks(preparedMessages, wip, batchIncludeThinking);
 					const promptInput: string | AgentMessage[] = splitMessages ?? batch();
 					const prompt = this.agent.prompt(promptInput);
+					prompted = true;
 					this.#promptInFlight = prompt;
 					try {
 						await prompt;
@@ -1461,7 +1502,7 @@ export class AdvisorRuntime {
 					// completes the turn. Sessions can legitimately have nothing to advise
 					// on for any number of consecutive turns, so silence is never warned
 					// about (#5216 did, spamming "Advisor unavailable" at quiet models).
-					const turnError = getAdvisorTurnError(this.agent.state.messages.slice(messageSnapshot));
+					const turnError = getAdvisorTurnError(this.agent.state.messages.slice(reviewStart()));
 					if (turnError) throw turnError;
 					success = true;
 					this.#seenContextInFlight = undefined;
@@ -1481,12 +1522,12 @@ export class AdvisorRuntime {
 					}
 				} catch (err) {
 					if (this.#sessionTransitionPaused) {
-						this.#rollbackFailedTurn(messageSnapshot);
+						this.#rollbackFailedTurn(reviewStart());
 						this.#pending.unshift(...popped);
 						continue;
 					}
 					if (this.#superseded) {
-						this.#rollbackFailedTurn(messageSnapshot);
+						this.#rollbackFailedTurn(reviewStart());
 						this.#holdSuperseded(batchText, rawMessages, finalTurns, wip);
 						continue;
 					}
@@ -1501,8 +1542,9 @@ export class AdvisorRuntime {
 					// the fallback switch below.
 					this.#failing = true;
 					this.#releaseFailureWaiters();
-					const failedMessages = this.agent.state.messages.slice(messageSnapshot);
-					const terminalFailure = this.#terminalAssistantFailure(messageSnapshot);
+					const failedStart = reviewStart();
+					const failedMessages = this.agent.state.messages.slice(failedStart);
+					const terminalFailure = this.#terminalAssistantFailure(failedStart);
 					const rawErrorId = AIError.classify(err);
 					const terminalFailureId =
 						terminalFailure === undefined ? undefined : AIError.classifyMessage(terminalFailure);
@@ -1521,7 +1563,7 @@ export class AdvisorRuntime {
 						terminalFailureId === undefined ||
 						AIError.retriable(terminalFailureId) ||
 						AIError.is(terminalFailureId, AIError.Flag.ContextOverflow);
-					this.#rollbackFailedTurn(messageSnapshot);
+					this.#rollbackFailedTurn(failedStart);
 					logger.debug("advisor turn failed", { err: String(err) });
 					if (classifierRefusal) {
 						// Stripping only recovers when it changes what was sent: a batch
@@ -1810,15 +1852,7 @@ function obfuscateTextualContent(
 	sharedRegexSecretValues: ReadonlySet<string>,
 ): TextualContent {
 	if (typeof content === "string") return obfuscator.obfuscate(content, sharedRegexSecretValues);
-	let changed = false;
-	const result = content.map((block): TextContent | ImageContent => {
-		if (block.type !== "text") return block;
-		const text = obfuscator.obfuscate(block.text, sharedRegexSecretValues);
-		if (text === block.text) return block;
-		changed = true;
-		return { ...block, text };
-	});
-	return changed ? result : content;
+	return obfuscateTextBlocks(obfuscator, content, sharedRegexSecretValues);
 }
 
 function obfuscateAssistantMessage(
@@ -1827,6 +1861,9 @@ function obfuscateAssistantMessage(
 	sharedRegexSecretValues: ReadonlySet<string>,
 ): AssistantMessage {
 	let changed = false;
+	// A rewritten thinking block or argument also voids the turn's chat-completions
+	// `reasoning_details` envelope, which holds the raw text and call signatures.
+	let replayStateChanged = false;
 	const content = message.content.map((block): AssistantMessage["content"][number] => {
 		if (block.type === "text") {
 			const text = obfuscator.obfuscate(block.text, sharedRegexSecretValues);
@@ -1838,17 +1875,20 @@ function obfuscateAssistantMessage(
 			const thinking = obfuscator.obfuscate(block.thinking, sharedRegexSecretValues);
 			if (thinking === block.thinking) return block;
 			changed = true;
+			replayStateChanged = true;
 			return { ...block, thinking, thinkingSignature: undefined };
 		}
 		if (block.type === "toolCall") {
 			const args = obfuscateToolArguments(obfuscator, block.arguments, sharedRegexSecretValues);
 			if (args === block.arguments) return block;
 			changed = true;
+			replayStateChanged = true;
 			return { ...block, arguments: args, thoughtSignature: undefined };
 		}
 		return block;
 	});
-	return changed ? { ...message, content } : message;
+	if (!changed) return message;
+	return { ...message, content: replayStateChanged ? dropReasoningDetailsEnvelopes(content) : content };
 }
 
 function obfuscateDetails(

@@ -239,13 +239,16 @@ it("recalls and searches only text prompts when a row decodes as a BLOB", async 
 	await HistoryStorage.open(dbPath).add("readable prompt", "/project", "session");
 	HistoryStorage.close();
 	const raw = new Database(dbPath);
-	raw.run("INSERT INTO history (prompt, created_at) VALUES (x'72656164', 4102444800)");
-	raw.run("INSERT INTO history (prompt, created_at, use_count) VALUES ('readable counter', 4102444800, x'01')");
+	raw.run("INSERT INTO history (prompt, created_at, session_id) VALUES (x'72656164', 4102444800, 'bad-prompt')");
+	raw.run(
+		"INSERT INTO history (prompt, created_at, use_count, session_id) VALUES ('readable counter', 4102444800, x'01', 'bad-count')",
+	);
 	raw.close();
 
 	const storage = HistoryStorage.open(dbPath);
 	expect(storage.getRecent(10).map(entry => entry.prompt)).toEqual(["readable prompt"]);
 	expect(storage.search("read", 10).map(entry => entry.prompt)).toEqual(["readable prompt"]);
+	expect([...storage.matchingSessionExcerpts("read")]).toEqual([["session", "readable prompt"]]);
 	// An intact store with odd values is filtered, not quarantined.
 	expect(fs.readdirSync(tempDir.path()).filter(name => name.includes(".corrupt-"))).toEqual([]);
 });

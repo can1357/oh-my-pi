@@ -25,13 +25,10 @@ let savedEnv: Record<string, string | undefined> = {};
 let root: string;
 
 function restoreEnvValue(key: string, value: string | undefined): void {
-	if (value === undefined) {
-		delete process.env[key];
-		delete Bun.env[key];
-		return;
+	for (const env of [process.env, Bun.env]) {
+		if (value === undefined) delete env[key];
+		else env[key] = value;
 	}
-	process.env[key] = value;
-	Bun.env[key] = value;
 }
 
 beforeEach(async () => {
@@ -111,7 +108,7 @@ it.each([
 				modelRegistry,
 				settings,
 				costGate: gate,
-				structured,
+				outputSchema: structured ? {} : undefined,
 				enableLsp: false,
 				enableMCP: false,
 				enableIrc: false,

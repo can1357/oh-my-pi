@@ -17,9 +17,10 @@ import {
 	type LiveServerEvent,
 } from "./protocol";
 import { OUTPUT_ACTIVE_LEVEL, OutputActivity } from "./output-activity";
-import { CodexLiveTransport } from "./transport";
-import type { LivePhase } from "@oh-my-pi/pi-tui/apps/live-visualizer";
+import { type LiveEndpoint, LiveTransport, resolveLiveEndpoint } from "./transport";
+import type { LivePhase } from "../modes/view-model/apps/live-visualizer";
 import { DEFAULT_LIVE_VOICE } from "./voices";
+import { rmsLevel } from "../stt/wav";
 
 const MIN_BARGE_IN_LEVEL = 0.04;
 const OUTPUT_ECHO_RATIO = 0.65;
@@ -56,7 +57,7 @@ export interface LiveSessionControllerOptions {
 	/** Realtime output voice, defaulting to sol. */
 	voice?: string;
 	/**
-	 * Handlebars template replacing the bundled live instructions; rendered with
+	 * Template replacing the bundled live instructions; rendered with
 	 * `{ username, firstName }` like the bundled prompt.
 	 */
 	instructions?: string;
@@ -74,16 +75,6 @@ export interface LiveSessionControllerOptions {
 function clampLevel(level: number): number {
 	if (!Number.isFinite(level) || level <= 0) return 0;
 	return Math.min(1, level);
-}
-
-function microphoneLevel(samples: Float32Array): number {
-	if (samples.length === 0) return 0;
-	let sumSquares = 0;
-	for (let index = 0; index < samples.length; index += 1) {
-		const sample = samples[index] ?? 0;
-		sumSquares += sample * sample;
-	}
-	return clampLevel(Math.sqrt(sumSquares / samples.length));
 }
 
 function currentUser(): { username: string; firstName: string } {
@@ -107,8 +98,11 @@ export class LiveSessionController {
 	readonly #instructionsTemplate: string;
 	readonly #sdpOffer: string | undefined;
 
-	#transport: CodexLiveTransport | undefined;
+	#transport: LiveTransport | undefined;
+	/** The custom server set by `live.endpoint`, resolved at start; unset uses Codex. */
+	#endpoint: LiveEndpoint | undefined;
 	readonly #transportAbort = new AbortController();
+	readonly #callId = Symbol("live voice call");
 	#recorder: AudioCapture | undefined;
 	#unsubscribeSession: (() => void) | undefined;
 	#sendChain: Promise<void> = Promise.resolve();
@@ -181,14 +175,19 @@ export class LiveSessionController {
 		}
 
 		try {
+			this.#endpoint = await resolveLiveEndpoint(this.#session.settings);
+			if (this.#stopped) {
+				throw this.#failure ?? new Error("The live session stopped while starting.");
+			}
 			this.#assertProviderAllowed();
 			this.#unsubscribeSession = this.#session.subscribe(event =>
 				this.#guardEvent(() => this.#handleSessionEvent(event)),
 			);
 			const user = currentUser();
 			const instructions = prompt.render(this.#instructionsTemplate, user);
-			const transport = new CodexLiveTransport({
+			const transport = new LiveTransport({
 				authStorage: this.#session.modelRegistry.authStorage,
+				endpoint: this.#endpoint,
 				sessionId: this.#session.sessionId,
 				instructions,
 				voice: this.#voice,
@@ -262,6 +261,7 @@ export class LiveSessionController {
 
 	async #stop(): Promise<void> {
 		this.#stopped = true;
+		if (this.#session.activeVoiceCall === this.#callId) this.#session.activeVoiceCall = undefined;
 		if (
 			this.#phase === "connecting" ||
 			(cfgOffline.get(this.#session.settings) && this.#session.model?.provider !== "openai-codex")
@@ -354,8 +354,11 @@ export class LiveSessionController {
 		}
 		request = request.trim();
 		if (!request) return;
+		this.#session.activeVoiceCall = this.#callId;
 		this.#activeDelegationId = event.item.id;
 		this.#refreshAudioPhase();
+		// No end-of-call message follows: the model sees the call's end before the next typed prompt,
+		// derived from the transcript at LLM conversion (`convertToLlm`), so it survives a crash or switch.
 		void this.#session
 			.sendCustomMessage(
 				{
@@ -369,9 +372,11 @@ export class LiveSessionController {
 			.catch(cause => this.#reportFailure(toError(cause)));
 	}
 
+	/** Offline mode reaches only the session's provider, unless `live.endpoint` names the voice server. */
 	#assertProviderAllowed(): void {
-		if (cfgOffline.get(this.#session.settings) && this.#session.model?.provider !== "openai-codex") {
-			throw new Error("Live audio requires the openai-codex session provider in offline mode.");
+		if (this.#endpoint || !cfgOffline.get(this.#session.settings)) return;
+		if (this.#session.model?.provider !== "openai-codex") {
+			throw new Error("Live audio requires the openai-codex session provider or live.endpoint in offline mode.");
 		}
 	}
 
@@ -381,8 +386,11 @@ export class LiveSessionController {
 			if (event.message.stopReason === "toolUse") this.#appendProgress(event.message);
 			return;
 		}
-		if (event.type !== "agent_end" || event.isTerminal === false) return;
-		this.#appendFinalResponse(event.messages);
+		// A run held open by background work (a subagent, an async job) pauses once the model has
+		// answered; its `agent_end` may come much later, so the voice takes the answer at the pause.
+		if (event.type === "agent_end" || (event.type === "agent_pause" && event.yielded)) {
+			this.#appendFinalResponse(event.messages);
+		}
 	}
 
 	#appendProgress(message: AssistantMessage): void {
@@ -429,7 +437,7 @@ export class LiveSessionController {
 			return;
 		}
 		if (this.#muted) return;
-		this.#inputLevel = microphoneLevel(samples);
+		this.#inputLevel = rmsLevel(samples);
 		this.#emitLevels();
 		const outputActive = this.#outputLevel > OUTPUT_ACTIVE_LEVEL;
 		const echoThreshold = Math.max(MIN_BARGE_IN_LEVEL, this.#outputLevel * OUTPUT_ECHO_RATIO);

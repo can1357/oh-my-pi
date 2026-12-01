@@ -1,6 +1,6 @@
 import { untilAborted, withTimeout } from "@oh-my-pi/pi-utils";
 import { MCPManager, type MCPManagerApi } from "../mcp/manager";
-import type { MCPResourceReadResult } from "../mcp/types";
+import type { MCPElicitHandler, MCPResourceReadResult } from "../mcp/types";
 import mcpDoc from "../prompts/internal-urls/mcp.md" with { type: "text" };
 import type { InternalResource, InternalUrl, ProtocolHandler, ResolveContext, SchemeSpec } from "./types";
 
@@ -13,6 +13,8 @@ export interface McpResourceReadOptions {
 	 */
 	waitMs?: number;
 	signal?: AbortSignal;
+	/** Puts the server's elicitations to the user; without it the read declares none. */
+	elicit?: MCPElicitHandler;
 }
 
 function getUriTemplateMatchScore(
@@ -135,8 +137,8 @@ export async function readMcpResource(
 	mcpManager: MCPManagerApi,
 	url: InternalUrl,
 	options?: McpResourceReadOptions,
-): Promise<InternalResource | undefined> {
-	const { exact = false, waitMs, signal } = options ?? {};
+): Promise<InternalResource<string | Buffer> | undefined> {
+	const { exact = false, waitMs, signal, elicit } = options ?? {};
 	const uri = extractResourceUri(url);
 	let targetServer = resolveTargetServer(mcpManager, uri, exact);
 	if (!targetServer) {
@@ -155,7 +157,7 @@ export async function readMcpResource(
 
 	let result: MCPResourceReadResult | undefined;
 	try {
-		result = await mcpManager.readServerResource(targetServer, uri, { signal });
+		result = await mcpManager.readServerResource(targetServer, uri, { signal, elicit });
 	} catch (error) {
 		if (signal?.aborted) throw error;
 		const message = error instanceof Error ? error.message : String(error);
@@ -166,6 +168,18 @@ export async function readMcpResource(
 		throw new Error(`Server "${targetServer}" returned no content for "${uri}".`);
 	}
 
+	// A lone binary part is the resource's bytes, typed by the server's MIME type.
+	const [only] = result.contents;
+	if (result.contents.length === 1 && (only.text === undefined || only.text === null) && only.blob) {
+		const bytes = Buffer.from(only.blob, "base64");
+		return {
+			url: url.href,
+			content: bytes,
+			contentType: only.mimeType ?? "application/octet-stream",
+			size: bytes.length,
+			notes: [`MCP server: ${targetServer}`],
+		};
+	}
 	const textParts: string[] = [];
 	for (const item of result.contents) {
 		if (item.text !== undefined && item.text !== null) {
@@ -213,12 +227,12 @@ export class McpProtocolHandler implements ProtocolHandler {
 		return mcpDoc.trim();
 	}
 
-	async resolve(url: InternalUrl, context?: ResolveContext): Promise<InternalResource> {
+	async resolve(url: InternalUrl, context?: ResolveContext): Promise<InternalResource<string | Buffer>> {
 		const mcpManager = await MCPManager.load();
 		if (!mcpManager) {
 			throw new Error("No MCP manager available. MCP servers may not be configured.");
 		}
-		const resource = await readMcpResource(mcpManager, url, { signal: context?.signal });
+		const resource = await readMcpResource(mcpManager, url, { signal: context?.signal, elicit: context?.elicit });
 		if (resource) return resource;
 		throw new McpResourceNotFoundError(
 			`No MCP server has resource "${extractResourceUri(url)}".\n\nAvailable resources:\n${formatAvailableResources(mcpManager)}`,

@@ -1,5 +1,9 @@
 import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import type { ImageTokenization } from "@oh-my-pi/pi-catalog/compat/image-tokenization";
+import { ToolError } from "../tool-errors";
+import type { Viewport } from "puppeteer-core";
+import type { FrontTabSource } from "./native-windows";
+import type { HiddenFrame } from "./relay/protocol";
 
 export type Transferable = Bun.Transferable;
 
@@ -13,18 +17,13 @@ export interface ObservationEntry {
 	states: string[];
 }
 
+type PageViewport = { width: number; height: number; deviceScaleFactor?: number };
+
 export interface Observation {
 	url: string;
 	title?: string;
-	viewport: { width: number; height: number; deviceScaleFactor?: number };
-	scroll: {
-		x: number;
-		y: number;
-		width: number;
-		height: number;
-		scrollWidth: number;
-		scrollHeight: number;
-	};
+	viewport: PageViewport;
+	scroll: { x: number; y: number; width: number; height: number; scrollWidth: number; scrollHeight: number };
 	elements: ObservationEntry[];
 }
 
@@ -36,20 +35,41 @@ export interface ScreenshotResult {
 	height: number;
 }
 
+/**
+ * What rescales an image between the tool and the session's model: the vendor's own resize and the edge the
+ * host passes. A screenshot is sized to pass both untouched, so positions on it stay positions on the page.
+ */
+export interface ScreenshotLimits {
+	/** The model's resize rule; unset when the catalog names none. */
+	tokenization?: ImageTokenization;
+	/** Longest edge the host passes to the model; unset when it keeps the image's size. */
+	maxEdge?: number;
+	/**
+	 * Set where the model's wire sends a screenshot's `detail: "original"` tag as it is. Elsewhere the wire
+	 * drops it and the provider's default level sizes the image.
+	 */
+	detail?: "original";
+}
+
 export interface SessionSnapshot {
 	cwd: string;
 	browserScreenshotDir?: string;
 	/** Force non-WebP screenshot encoding (e.g. for Ollama). Unset honors `OMP_NO_WEBP`. */
 	excludeWebP?: boolean;
+	/** Image limits of the session's active model; unset without one. */
+	screenshotLimits?: ScreenshotLimits;
 }
 
 /**
  * The page an attach worker drives. `create`: open and own a background tab in a
- * spawned browser or relay; `nearTargetId` selects the relay browser when given.
- * `owned`: an omp tab adopted after recycle. `borrowed`: a user's page, never closed,
- * and focus-emulated only in a browser the user drives (see `userDriven`).
+ * spawned browser, relay or CDP endpoint; `nearTargetId` selects the relay browser when given,
+ * and `reload` loads a URL once the page is set up (a recycle re-creating a page that closed with
+ * its old worker's connection). `owned`: an omp tab adopted after recycle. `borrowed`: a user's
+ * page, never closed, and focus-emulated only in a browser the user drives (see `userDriven`).
  */
-export type AttachPage = { kind: "create"; nearTargetId?: string } | { kind: "owned" | "borrowed"; targetId: string };
+export type AttachPage =
+	| { kind: "create"; nearTargetId?: string; reload?: { url: string; timeoutMs: number } }
+	| { kind: "owned" | "borrowed"; targetId: string };
 
 /** omp created the payload's page: closing the tab closes the page. */
 export function ownsPage(payload: WorkerInitPayload): boolean {
@@ -57,7 +77,7 @@ export function ownsPage(payload: WorkerInitPayload): boolean {
 }
 
 /** Globals every page has and omp's Bun runtime lacks: run code that cannot find one was written for the page. */
-const PAGE_ONLY_GLOBAL_RE =
+export const PAGE_ONLY_GLOBAL_RE =
 	/^(document|window|location|history|localStorage|sessionStorage|customElements|getComputedStyle|CSS|HTML\w*Element|Element|Node) is not defined$/;
 
 /**
@@ -73,47 +93,43 @@ export function isMissingPageGlobal(error: unknown): boolean {
 	return Array.isArray(rejections) && rejections.some(isMissingPageGlobal);
 }
 
+/** Init fields every worker mode takes. */
+interface WorkerInitCommon {
+	browserWSEndpoint: string;
+	safeDir: string;
+	/** The tab's upload staging folder, which outlives a recycled worker; see `UploadStaging`. */
+	uploadDir: string;
+	viewport?: Viewport;
+	dialogs?: "accept" | "dismiss";
+	/** Hostname patterns allowed for every page request. */
+	allowedDomains?: string[];
+	/** Document-start JavaScript sources registered before navigation. */
+	initScripts?: string[];
+	/** Absolute directory enabled for completed downloads. */
+	downloadsPath?: string;
+	/** Explicit tab user agent applied during worker initialization. */
+	userAgent?: string;
+	/** Ignore invalid HTTPS certificates for this page. */
+	insecure?: boolean;
+	/**
+	 * The browser draws its windows on the user's screen, so a call can raise native ones, and this tab list says
+	 * whether the call's tab is the one in front of its window. Unset for a headless browser (whose recycled tabs
+	 * attach too) and for a browser whose tab list cannot say.
+	 */
+	frontTab?: FrontTabSource;
+	/** Known local browser process, used to reject another app at the same screen frame. */
+	browserPid?: number;
+}
+
 export type WorkerInitPayload =
-	| {
+	| (WorkerInitCommon & {
 			mode: "headless";
-			browserWSEndpoint: string;
-			safeDir: string;
-			/** The tab's upload staging folder, which outlives a recycled worker; see `UploadStaging`. */
-			uploadDir: string;
 			/** Keep the page tied to an OMP-owned worker without pinning a visible window's layout viewport. */
 			emulateViewport?: boolean;
-			viewport?: { width: number; height: number; deviceScaleFactor?: number };
-			dialogs?: "accept" | "dismiss";
-			/** Hostname patterns allowed for every page request. */
-			allowedDomains?: string[];
-			/** Document-start JavaScript sources registered before navigation. */
-			initScripts?: string[];
-			/** Absolute directory enabled for completed downloads. */
-			downloadsPath?: string;
-			/** Explicit tab user agent applied during worker initialization. */
-			userAgent?: string;
-			/** Ignore invalid HTTPS certificates for this page. */
-			insecure?: boolean;
-	  }
-	| {
+	  })
+	| (WorkerInitCommon & {
 			mode: "attach";
-			browserWSEndpoint: string;
-			safeDir: string;
-			/** The tab's upload staging folder, which outlives a recycled worker; see `UploadStaging`. */
-			uploadDir: string;
 			page: AttachPage;
-			viewport?: { width: number; height: number; deviceScaleFactor?: number };
-			dialogs?: "accept" | "dismiss";
-			/** Hostname patterns allowed for every page request. */
-			allowedDomains?: string[];
-			/** Document-start JavaScript sources registered before navigation. */
-			initScripts?: string[];
-			/** Absolute directory enabled for completed downloads. */
-			downloadsPath?: string;
-			/** Explicit tab user agent applied during worker initialization. */
-			userAgent?: string;
-			/** Ignore invalid HTTPS certificates for this page. */
-			insecure?: boolean;
 			/**
 			 * Post-timeout recycle: before adopting the page, dismiss any open JS dialog and
 			 * stop a pending navigation so a blocked target cannot stall worker init (which
@@ -130,7 +146,12 @@ export type WorkerInitPayload =
 			userDriven?: boolean;
 			/** The browser is the omp relay: downloads arrive as page events, and the relay names where Chrome saved them. */
 			relay?: boolean;
-	  };
+			/**
+			 * The adopted tab was opened in front of its window, so it has been shown: a recycled managed browser tab,
+			 * which a headless-mode worker opened that way.
+			 */
+			openedInFront?: boolean;
+	  });
 
 /** Result of one host tool requested by browser-run JavaScript. */
 export type ToolReply = { ok: true; value: unknown } | { ok: false; error: RunErrorPayload };
@@ -146,8 +167,10 @@ export type WorkerInbound =
 export interface ReadyInfo {
 	url: string;
 	title?: string;
-	viewport: { width: number; height: number; deviceScaleFactor?: number };
+	viewport: PageViewport;
 	targetId: string;
+	/** Other extensions' frames the omp relay hid in the tab before this worker adopted it. */
+	hiddenFrames?: HiddenFrame[];
 }
 
 export interface RunResultOk {
@@ -157,6 +180,14 @@ export interface RunResultOk {
 	/** The run finished but tab-scoped browser state was not restored; the tab must be recycled. */
 	recoverTab?: boolean;
 }
+
+/**
+ * How a run ended, with the other extensions' frames the omp relay hid in the tab while it or an earlier run went on,
+ * which the supervisor holds for the tab whether the run succeeded or not.
+ */
+export type RunOutcome = ({ ok: true; payload: RunResultOk } | { ok: false; error: RunErrorPayload }) & {
+	hiddenFrames?: HiddenFrame[];
+};
 
 export interface RunErrorPayload {
 	name: string;
@@ -178,29 +209,34 @@ export interface RunErrorPayload {
 	 * (`target_closed`, `canceled_by_user`): after a user cancel the relay hides the tab, otherwise it is re-adopted.
 	 */
 	debuggerDetached?: { when: "during" | "before"; reason: string };
+	/**
+	 * The page's Puppeteer session went stale (main frame detached, CDP session closed) `during` this run, after its
+	 * code started, or `before` it, so nothing ran; the supervisor reattaches the target on a new worker. `closed`:
+	 * the page itself closed, which a reattach cannot undo.
+	 */
+	pageLost?: { when: "during" | "before"; closed: boolean };
 }
 
 export type WorkerOutbound =
-	| {
-			/**
-			 * Puppeteer loaded, browser connected. Sent before page acquisition so the supervisor's cold-start budget
-			 * bounds only the realm setup (cold import + connect); page creation runs under the ready wait.
-			 */
-			type: "setup";
-	  }
-	| {
-			/**
-			 * The headless page was created (before the potentially slow post-creation CDP work such as stealth and
-			 * viewport). Lets the supervisor close exactly this target if it kills the worker during init — a killed
-			 * worker can't clean up after itself.
-			 */
-			type: "page-created";
-			targetId: string;
-	  }
+	/**
+	 * Puppeteer loaded, browser connected. Sent before page acquisition so the supervisor's cold-start budget
+	 * bounds only the realm setup (cold import + connect); page creation runs under the ready wait.
+	 */
+	| { type: "setup" }
+	/**
+	 * The headless page was created (before the potentially slow post-creation CDP work such as stealth and
+	 * viewport). Lets the supervisor close exactly this target if it kills the worker during init — a killed
+	 * worker can't clean up after itself.
+	 */
+	| { type: "page-created"; targetId: string }
+	/**
+	 * The page closed while omp was not closing it. Not sent once the worker stops; a supervisor that cannot
+	 * see the page in the browser's target list (a connection-scoped page) releases the tab on it.
+	 */
+	| { type: "page-closed" }
 	| { type: "ready"; info: ReadyInfo }
 	| { type: "init-failed"; error: RunErrorPayload }
-	| { type: "result"; id: string; ok: true; payload: RunResultOk }
-	| { type: "result"; id: string; ok: false; error: RunErrorPayload }
+	| ({ type: "result"; id: string } & RunOutcome)
 	| { type: "tool-call"; id: string; runId: string; name: string; args: unknown }
 	| { type: "log"; level: "debug" | "warn" | "error"; msg: string; meta?: Record<string, unknown> }
 	| { type: "closed" };

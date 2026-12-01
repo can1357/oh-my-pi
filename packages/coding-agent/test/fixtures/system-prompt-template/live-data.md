@@ -1,4 +1,4 @@
-TOOLS={{#list tools join=","}}{{this}}{{/list}}
-DEVICES={{#list xdevTools join=","}}{{name}}={{summary}}{{/list}}
-DOCS={{xdevDocs}}
-{{#if computerEnabled}}COMPUTER=enabled{{else}}COMPUTER=disabled{{/if}}
+TOOLS={{ tools | join(",") }}
+COMMANDS={% for command in mountedCommands %}{{ "," if not loop.first }}{{ command.name }}={{ command.summary }}{% endfor %}
+DOCS={{ toolCommandDocs }}
+{% if computerEnabled %}COMPUTER=enabled{% else %}COMPUTER=disabled{% endif %}

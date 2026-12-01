@@ -3,9 +3,12 @@
  *
  * {@link createDraft} reads every changed path of the repository (HEAD vs worktree), attributes
  * its change lines to agents from the session's {@link ChangeJournal}, and preselects the lines
- * of the agents in scope. The calling agent reviews what the journal could not decide, adjusts
- * the selection with {@link Draft.take}/{@link Draft.drop}/{@link Draft.only}, and hands
- * {@link Draft.selection} to `apply.ts`, which commits exactly that content.
+ * of the agents in scope. Only writes of the edit tools and of the shell's own builtins and
+ * redirections are journaled: whatever a spawned program (a script, a formatter) or the user
+ * changed is unrecorded and never preselected. The calling agent adds the unrecorded
+ * changes that belong to its work and settles what the journal could not decide with
+ * {@link Draft.take}/{@link Draft.drop}/{@link Draft.only}, and hands {@link Draft.selection} to
+ * `apply.ts`, which commits exactly that content.
  *
  * Scope: by default the calling agent plus its subagents; `"self"` for the caller alone, `"*"`
  * for every agent of the session, or agent ids (each with its own subagents).
@@ -27,26 +30,32 @@ import {
 	GAP,
 	type Hunk,
 	historySteps,
+	isPseudoActor,
 	PRE,
 	type RecordedEdit,
+	REORDERED,
 	type ReviewReason,
 	TAIL,
 	toLines,
 	UNRECORDED,
 } from "./attribution";
-import type { CallRecord, ChangeJournal, ChangeRecord } from "./journal";
+import type { ChangeJournal, ChangeRecord } from "./journal";
 import { formatTextPatch } from "./patch";
 
 /** Files above this size are selected whole, without line attribution. */
 const MAX_TEXT_BYTES = 4 * 1024 * 1024;
 /** Git mode of a symlink. */
 const SYMLINK_MODE = "120000";
-/** Tolerance when matching a file's mtime to a tool call window (event and fs clock skew). */
-const WINDOW_SLACK_MS = 1500;
 /** Concurrent file reads while building a draft. */
 const READ_CONCURRENCY = 16;
+/** First-parent commits walked back from HEAD to find where it was when recording began. */
+const RECENT_COMMIT_LIMIT = 256;
+/** Author dates have whole seconds; a commit in the same second as a record counts as after it. */
+const COMMIT_DATE_SLACK_MS = 1000;
 /** Display cap for one change line. */
 const LINE_DISPLAY_CHARS = 160;
+/** Paths the summary names per unselected category; the rest are counted. */
+const UNSELECTED_LIST_LIMIT = 12;
 
 /** Scope selector: `undefined` → caller + subagents; `"self"`; `"*"`; agent id(s), each with its subagents. */
 export type ScopeSpec = string | readonly string[] | undefined;
@@ -70,18 +79,24 @@ export interface FileState {
 	mode: string;
 }
 
+/** A blob and its git mode on one side of a whole-file change. */
+export interface WholeFileState {
+	id: string;
+	mode: string;
+}
+
 /** Content to commit for one path; produced by {@link Draft.selection}. */
 export type SelectedChange =
 	/** HEAD's state (`null`: absent) → the selected state (`null`: deleted). */
 	| { kind: "text"; path: string; before: FileState | null; after: FileState | null }
-	/** Committed as its current worktree state; `added` when HEAD lacks the path. */
-	| { kind: "whole"; path: string; added: boolean };
+	/** Frozen blobs captured at draft time (`null`: absent). */
+	| { kind: "whole"; path: string; before: WholeFileState | null; after: WholeFileState | null };
 
 /**
  * Why a file has no line attribution and is committed whole: binary, non-UTF-8, or oversized
  * content; a symlink on either side; or a mode change with identical content.
  */
-type WholeReason = "content" | "symlink" | "mode";
+type WholeReason = "content" | "symlink" | "mode" | "gitlink";
 
 /** What to select or deselect: a path (exact, glob, or unique suffix), hunk/unit ids, and/or a regex over change lines. */
 export interface SelectionTarget {
@@ -91,7 +106,7 @@ export interface SelectionTarget {
 	grep?: string;
 }
 
-interface FileChange {
+interface FileChangeBase {
 	path: string;
 	head: string | null;
 	work: string | null;
@@ -99,26 +114,51 @@ interface FileChange {
 	headMode: string | null;
 	/** Git mode in the worktree; `null` when the file is deleted. */
 	mode: string | null;
-	/** Set exactly when `attribution` is absent: the file selects whole. */
-	whole?: WholeReason;
-	/** Line attribution of the content change. */
-	attribution?: Attribution;
-	classification?: Classification;
+	/** Line counts of every change op; zero for a whole-file change. */
+	counts: Counts;
 	selected: Set<number>;
 	wholeSelected: boolean;
 	/** Agents with recorded edits of this path. */
 	editors: string[];
-	/** Call window covering the last modification of a file no usable record explains. */
-	hint?: CallRecord;
 }
 
-/** Content of `bytes` as text, or `undefined` when it must be handled as an opaque whole file. */
+interface TextFileChange extends FileChangeBase {
+	/**
+	 * Line attribution of the content change, kept only when recorded edits shaped it. A file no
+	 * usable record explains is one unrecorded step from `head` to `work`, which
+	 * {@link lineAttribution} rebuilds on use: kept for every untracked file of a worktree, its
+	 * per-line objects cost tens of times the files' size.
+	 */
+	attribution?: Attribution;
+	classification?: Classification;
+	whole?: never;
+}
+
+interface WholeFileChange extends FileChangeBase {
+	head: null;
+	work: null;
+	/** Set exactly for a whole-file change: frozen object ids and the display reason. */
+	whole: {
+		reason: WholeReason;
+		before: WholeFileState | null;
+		after: WholeFileState | null;
+	};
+	attribution?: never;
+	classification?: never;
+}
+
+type FileChange = TextFileChange | WholeFileChange;
+
+/**
+ * Content of `bytes` as text, or `undefined` when it must be handled as an opaque whole file.
+ * A leading UTF-8 BOM is kept: the text is rendered back into the committed blob.
+ */
 function decodeText(bytes: Uint8Array): string | undefined {
 	if (bytes.byteLength > MAX_TEXT_BYTES || isProbablyBinaryHeader(bytes.subarray(0, BINARY_SNIFF_BYTES))) {
 		return undefined;
 	}
 	try {
-		return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+		return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
 	} catch {
 		return undefined;
 	}
@@ -131,25 +171,21 @@ function actorName(actor: string): string {
 		case GAP:
 		case TAIL:
 		case UNRECORDED:
+		case REORDERED:
 			return "unrecorded";
 		default:
 			return actor;
 	}
 }
 
-function clock(ms: number): string {
-	const date = new Date(ms);
-	return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
-}
-
-function describeCall(call: CallRecord): string {
-	return `${call.agent}'s ${call.tool} \`${call.label}\` (${clock(call.end)})`;
-}
-
 function describeReason(reason: ReviewReason): string {
 	switch (reason.kind) {
+		case "reordered":
+			return "replayed edits disagree with the HEAD-to-worktree diff after a reorder; review the net change";
 		case "entangled":
 			return `edits lines added by ${reason.with.map(actorName).join(", ")} that were never committed`;
+		case "placement":
+			return `placement depends on an uncommitted replacement by ${reason.with.map(actorName).join(", ")}`;
 		case "rewritten":
 			return reason.by === GAP || reason.by === TAIL
 				? `in-scope lines rewritten afterwards by an unrecorded change${reason.by === GAP ? " before a later edit" : ""}`
@@ -215,37 +251,40 @@ function resolveScope(spec: ScopeSpec, caller: string, parents: Map<string, stri
 	return subtree(ids, children);
 }
 
-/** Recorded edit history of one file, as consecutive content snapshots; `undefined` when unusable. */
-async function loadEdits(
-	journal: ChangeJournal,
-	records: readonly ChangeRecord[],
-	windowAgent: (ms: number | undefined) => string | undefined,
-): Promise<RecordedEdit[] | undefined> {
-	const edits: RecordedEdit[] = [];
-	for (const record of records) {
-		if (record.before === undefined || record.after === undefined) return undefined;
-		const before = record.before === null ? null : await journal.blob(record.before);
-		const after = record.after === null ? null : await journal.blob(record.after);
-		if (before === undefined || after === undefined) return undefined;
-		edits.push({
-			actor: record.agent,
-			before: toLines(before),
-			after: toLines(after),
-			gapHint: edits.length > 0 ? windowAgent(record.beforeMtimeMs) : undefined,
-		});
+/**
+ * A changed text-or-binary file whose worktree bytes and recorded snapshots still need converting to
+ * their git form (EOL attributes, `core.autocrlf`, clean filters such as Git LFS), as `git add` would.
+ */
+interface PendingFile {
+	/** Contents to convert, all under the file's path. */
+	inputs: Array<{ path: string; data: Uint8Array }>;
+	/** The change once `cleaned` holds `inputs` in their git form, in order; `undefined` when nothing changed. */
+	finish(cleaned: readonly Uint8Array[]): Promise<FileChange | undefined>;
+}
+
+/**
+ * Refuse a Git checkout colocated with Jujutsu: advancing Git HEAD directly leaves jj's snapshotted
+ * working-copy change behind as a duplicate head.
+ */
+export async function assertNotColocatedJj(gitRoot: string): Promise<void> {
+	const jjRoot = vcs.jj(gitRoot)?.root();
+	if (jjRoot && (await fs.realpath(jjRoot)) === (await fs.realpath(gitRoot))) {
+		throw new Error(
+			"Selective commits would leave a duplicate of Jujutsu's working-copy change in this colocated workspace; commit with `jj` instead (`jj commit`, `jj split`).",
+		);
 	}
-	return edits;
 }
 
 /**
  * Build a draft of the repository's current changes for the agents in scope.
- * @throws when `cwd` is not inside a git checkout or the scope names an unknown agent.
+ * @throws when `cwd` is not inside a git checkout, is a Jujutsu workspace, or the scope names an unknown agent.
  */
 export async function createDraft(source: DraftSource): Promise<Draft> {
 	if (vcs.isPureJj(source.cwd)) throw new Error("Selective commits need git; this is a Jujutsu workspace.");
 	const repo = vcs.git(source.cwd);
 	if (!repo) throw new Error(`Not inside a git repository: ${source.cwd}`);
 	const root = repo.info().repoRoot;
+	await assertNotColocatedJj(root);
 	const [headSha, branch] = await Promise.all([repo.headSha(source.signal), repo.currentBranch(source.signal)]);
 	const head = headSha ?? null;
 
@@ -255,15 +294,6 @@ export async function createDraft(source: DraftSource): Promise<Draft> {
 		if (!parents.has(record.agent) || record.parent !== undefined) parents.set(record.agent, record.parent);
 	}
 	const scope = resolveScope(source.agents, source.caller, parents);
-	const calls = records.filter((record): record is CallRecord => record.type === "call");
-	/** The single in-scope agent whose call window covers `ms`; none when out-of-scope calls overlap too. */
-	const windowCall = (ms: number | undefined): CallRecord | undefined => {
-		if (ms === undefined) return undefined;
-		const covering = calls.filter(call => call.start - WINDOW_SLACK_MS <= ms && ms <= call.end + WINDOW_SLACK_MS);
-		if (covering.length === 0 || covering.some(call => !scope.has(call.agent))) return undefined;
-		return covering[covering.length - 1];
-	};
-
 	const realRoot = await fs.realpath(root).catch(() => root);
 	// Journaled paths keep the spelling the agent used, which may run through a symlinked
 	// directory (`~/.agent` → `~/.dotfiles/agent`). Resolve the directory, not the file: the
@@ -300,27 +330,44 @@ export async function createDraft(source: DraftSource): Promise<Draft> {
 			? (await repo.lsTree(head, tracked, source.signal)).map(entry => [entry.path, entry.mode])
 			: [],
 	);
+	const recent = head && byPath.size > 0 ? await recentCommits(repo, head, byPath, source.signal) : [];
 	const files: FileChange[] = [];
 	const skipped: string[] = [];
-	const load = async (entry: { path: string }) => {
-		const result = await loadFile(
+	const load = (entry: { path: string }) =>
+		loadFile(
 			repo,
 			root,
-			{ sha: head, mode: headModes.get(entry.path) ?? null },
+			{ sha: head, mode: headModes.get(entry.path) ?? null, recent },
 			entry.path,
 			byPath.get(entry.path) ?? [],
 			source.journal,
-			windowCall,
+			source.signal,
 		);
-		if (result === "skip") skipped.push(entry.path);
-		else if (result) files.push(result);
-	};
-	for (let start = 0; start < dirty.length; start += READ_CONCURRENCY) {
+	for (const chunk of await readChunks(root, dirty)) {
 		source.signal?.throwIfAborted();
-		await Promise.all(dirty.slice(start, start + READ_CONCURRENCY).map(load));
+		const results = await Promise.all(chunk.map(load));
+		// One conversion per chunk: each call loads the index and attributes afresh.
+		const pending = results.filter(
+			(result): result is PendingFile => typeof result === "object" && "finish" in result,
+		);
+		const inputs = pending.flatMap(file => file.inputs);
+		const cleaned = inputs.length > 0 ? await repo.worktreeToGit(inputs, source.signal) : [];
+		let offset = 0;
+		const finished = await Promise.all(
+			results.map(result =>
+				result && typeof result === "object" && "finish" in result
+					? result.finish(cleaned.slice(offset, (offset += result.inputs.length)))
+					: result,
+			),
+		);
+		finished.forEach((result, index) => {
+			if (result === "skip") skipped.push(chunk[index].path);
+			else if (result) files.push(result);
+		});
 	}
 	files.sort((a, b) => a.path.localeCompare(b.path));
 	for (const file of files) {
+		// A file without kept attribution has only unrecorded lines, all `other`: nothing to select.
 		if (file.attribution) {
 			file.classification = classify(file.attribution, scope);
 			for (const op of file.attribution.ops) {
@@ -344,31 +391,136 @@ export async function createDraft(source: DraftSource): Promise<Draft> {
 		files,
 		staged,
 		skipped,
+		journaled: source.journal !== null,
 	});
 }
 
 /**
+ * Splits `entries` into the chunks a draft reads and converts together: at most READ_CONCURRENCY files
+ * and at most MAX_TEXT_BYTES of content, so one conversion never holds several large files at once. A
+ * file larger than that is a chunk of its own. Sizes are lstat sizes, taken before any file is read.
+ */
+async function readChunks<T extends { path: string }>(root: string, entries: readonly T[]): Promise<T[][]> {
+	const sizes = await Promise.all(
+		entries.map(entry =>
+			fs.lstat(path.join(root, entry.path)).then(
+				stat => stat.size,
+				() => 0,
+			),
+		),
+	);
+	const chunks: T[][] = [];
+	let chunk: T[] = [];
+	let bytes = 0;
+	entries.forEach((entry, index) => {
+		const size = sizes[index];
+		if (chunk.length > 0 && (chunk.length === READ_CONCURRENCY || bytes + size > MAX_TEXT_BYTES)) {
+			chunks.push(chunk);
+			chunk = [];
+			bytes = 0;
+		}
+		chunk.push(entry);
+		bytes += size;
+	});
+	if (chunk.length > 0) chunks.push(chunk);
+	return chunks;
+}
+
+/** A first-parent commit on HEAD and its parent (`undefined` for a root commit). */
+interface RecentCommit {
+	time: number;
+	parent: string | undefined;
+}
+
+/** First-parent commits on `head` made since the earliest recorded edit, newest first. */
+async function recentCommits(
+	repo: VcsGitRepo,
+	head: string,
+	byPath: ReadonlyMap<string, readonly ChangeRecord[]>,
+	signal: AbortSignal | undefined,
+): Promise<RecentCommit[]> {
+	let since = Number.POSITIVE_INFINITY;
+	for (const list of byPath.values()) since = Math.min(since, list[0].at);
+	const commits: RecentCommit[] = [];
+	for (let rev: string | undefined = head; rev !== undefined && commits.length < RECENT_COMMIT_LIMIT;) {
+		const details = await repo.commitDetails(rev, signal);
+		const time = Date.parse(details.author.date ?? "");
+		if (!(time + COMMIT_DATE_SLACK_MS > since)) break;
+		rev = details.parents[0];
+		commits.push({ time, parent: rev });
+	}
+	return commits;
+}
+
+/**
+ * Whether a commit changed `file` after its first recorded edit at `since`: its blob at HEAD
+ * differs from the one in the commit HEAD was on then. Author dates can predate a rebase or a
+ * pull, so a miss leaves attribution as plain replay.
+ */
+async function headMovedSince(
+	repo: VcsGitRepo,
+	head: string,
+	file: string,
+	since: number,
+	recent: readonly RecentCommit[],
+): Promise<boolean> {
+	const after = recent.filter(commit => commit.time + COMMIT_DATE_SLACK_MS > since);
+	if (after.length === 0) return false;
+	const base = after[after.length - 1].parent;
+	const [now, then] = await Promise.all([
+		repo.resolveRef(`${head}:${file}`),
+		base === undefined ? undefined : repo.resolveRef(`${base}:${file}`),
+	]);
+	return (now ?? null) !== (then ?? null);
+}
+
+/**
  * One changed path of the worktree against `head` (`sha: null` on an unborn HEAD; `mode: null`
- * when HEAD lacks the path). `"skip"` for submodules and other directories.
+ * when HEAD lacks the path). `"skip"` for submodules and other directories; a {@link PendingFile}
+ * for content compared in its git form.
  */
 async function loadFile(
 	repo: VcsGitRepo,
 	root: string,
-	head: { sha: string | null; mode: string | null },
+	head: { sha: string | null; mode: string | null; recent: readonly RecentCommit[] },
 	file: string,
 	records: readonly ChangeRecord[],
 	journal: ChangeJournal | null,
-	windowCall: (ms: number | undefined) => CallRecord | undefined,
-): Promise<FileChange | "skip" | undefined> {
+	signal?: AbortSignal,
+): Promise<FileChange | PendingFile | "skip" | undefined> {
 	const absolute = path.join(root, file);
+	if (head.mode === "160000") {
+		const stat = await fs.lstat(absolute).catch(error => {
+			if (!isEnoent(error)) throw error;
+			return undefined;
+		});
+		if (!stat?.isDirectory()) return "skip";
+		const module = vcs.git(absolute);
+		if (!module || (await fs.realpath(module.info().repoRoot)) !== (await fs.realpath(absolute))) return "skip";
+		const [before, after] = await Promise.all([repo.resolveRef(`${head.sha}:${file}`), module.headSha()]);
+		if (!before || !after) return "skip";
+		if (before === after) return undefined;
+		return {
+			path: file,
+			head: null,
+			work: null,
+			headMode: "160000",
+			mode: "160000",
+			whole: { reason: "gitlink", before: { id: before, mode: "160000" }, after: { id: after, mode: "160000" } },
+			selected: new Set<number>(),
+			wholeSelected: false,
+			editors: [],
+			counts: { added: 0, removed: 0 },
+		};
+	}
 	let workBytes: Uint8Array | null = null;
-	let mtimeMs: number | undefined;
 	let mode: string | null = null;
 	try {
 		const stat = await fs.lstat(absolute);
-		mtimeMs = stat.mtimeMs;
-		if (stat.isSymbolicLink()) mode = SYMLINK_MODE;
-		else if (!stat.isFile()) return "skip";
+		if (stat.isSymbolicLink()) {
+			mode = SYMLINK_MODE;
+			workBytes = await fs.readlink(absolute, { encoding: "buffer" });
+		} else if (!stat.isFile()) return "skip";
 		else {
 			mode = stat.mode & 0o111 ? "100755" : "100644";
 			workBytes = await fs.readFile(absolute);
@@ -384,32 +536,75 @@ async function loadFile(
 		selected: new Set<number>(),
 		wholeSelected: false,
 		editors: [...new Set(records.map(record => record.agent))],
+		counts: { added: 0, removed: 0 },
 	};
-	const whole = (reason: WholeReason): FileChange => ({
-		...base,
-		head: null,
-		work: null,
-		whole: reason,
-		hint: records.length === 0 ? windowCall(mtimeMs) : undefined,
-	});
+	// Freeze the captured bytes, not a rendered patch: drafts retain only a blob id,
+	// and selected paths render from the object database when the commit is built.
+	// Regular files are stored in their git form (`stored`, as `git add` would store
+	// them), and the worktree file is not read again. Symlink targets stay literal.
+	const whole = async (reason: WholeReason, stored: Uint8Array | null): Promise<WholeFileChange> => {
+		let before: WholeFileState | null = null;
+		if (head.sha !== null && head.mode !== null) {
+			const id = await repo.resolveRef(`${head.sha}:${file}`, signal);
+			if (!id) throw new Error(`Could not resolve ${file} at draft HEAD ${head.sha}.`);
+			before = { id, mode: head.mode };
+		}
+		let after: WholeFileState | null = null;
+		if (mode !== null) {
+			if (stored === null) throw new Error(`Could not capture ${file} for the draft.`);
+			after = { id: await repo.writeBlob(stored, signal), mode };
+		}
+		return { ...base, head: null, work: null, whole: { reason, before, after } };
+	};
 	// Symlinks commit as their link target, whole; this also covers a file replaced by a link and back.
-	if (head.mode === SYMLINK_MODE || mode === SYMLINK_MODE) return whole("symlink");
-	const headBytes = head.sha && head.mode ? (await repo.showBlob(`${head.sha}:${file}`)).data : null;
-	const headText = headBytes === null ? null : decodeText(headBytes);
-	const workText = workBytes === null ? null : decodeText(workBytes);
-	if (headText === undefined || workText === undefined) return whole("content");
-	if (headText === workText) return head.mode === mode ? undefined : whole("mode");
-	const headLines = toLines(headText);
-	const workLines = toLines(workText);
-	const windowAgent = (ms: number | undefined) => windowCall(ms)?.agent;
-	const edits = journal && records.length > 0 ? await loadEdits(journal, records, windowAgent) : undefined;
-	const steps = historySteps(headLines, edits ?? [], workLines, windowAgent(mtimeMs));
+	// The link target stays literal; a regular file that replaced a link is stored in its git form.
+	if (head.mode === SYMLINK_MODE || mode === SYMLINK_MODE) {
+		const stored =
+			mode === SYMLINK_MODE || workBytes === null
+				? workBytes
+				: (await repo.worktreeToGit([{ path: file, data: workBytes }], signal))[0];
+		return whole("symlink", stored);
+	}
+	// Capped: decodeText rejects anything longer than MAX_TEXT_BYTES, so a larger HEAD blob is never needed whole.
+	const headBytes =
+		head.sha && head.mode ? (await repo.showBlob(`${head.sha}:${file}`, MAX_TEXT_BYTES + 1, signal)).data : null;
+	const [snapshots, headMoved] = await Promise.all([
+		journal && records.length > 0 ? journal.snapshots(records) : undefined,
+		head.sha && head.mode && records.length > 0
+			? headMovedSince(repo, head.sha, file, records[0].at, head.recent)
+			: false,
+	]);
+	const encoder = new TextEncoder();
+	const recorded = (snapshots ?? []).flatMap(snapshot => [snapshot.before, snapshot.after]);
+	const inputs = [
+		...(workBytes === null ? [] : [workBytes]),
+		...recorded.flatMap(text => (text === null ? [] : [encoder.encode(text)])),
+	].map(data => ({ path: file, data }));
 	return {
-		...base,
-		head: headText,
-		work: workText,
-		attribution: attribute(headLines, steps, workLines),
-		hint: edits === undefined ? windowCall(mtimeMs) : undefined,
+		inputs,
+		async finish(cleaned) {
+			let next = 0;
+			const gitForm = workBytes === null ? null : cleaned[next++];
+			const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
+			const snapshotLines = (text: string | null) => toLines(text === null ? null : decoder.decode(cleaned[next++]));
+			const headText = headBytes === null ? null : decodeText(headBytes);
+			const workText = gitForm === null ? null : decodeText(gitForm);
+			if (headText === undefined || workText === undefined) return whole("content", gitForm);
+			if (headText === workText) return head.mode === mode ? undefined : whole("mode", gitForm);
+			const headLines = toLines(headText);
+			const workLines = toLines(workText);
+			const edits = snapshots?.map((snapshot): RecordedEdit => ({
+				actor: snapshot.agent,
+				before: snapshotLines(snapshot.before),
+				after: snapshotLines(snapshot.after),
+			}));
+			const steps = historySteps(headLines, edits ?? [], workLines);
+			const attribution = attribute(headLines, steps, workLines, headMoved);
+			const change: TextFileChange = { ...base, head: headText, work: workText };
+			change.counts = countOps(change, attribution);
+			if (edits !== undefined) change.attribution = attribution;
+			return change;
+		},
 	};
 }
 
@@ -423,6 +618,7 @@ interface DraftInit {
 	files: FileChange[];
 	staged: readonly string[];
 	skipped: readonly string[];
+	journaled: boolean;
 }
 
 /** Line counts of a set of change ops. */
@@ -432,11 +628,11 @@ interface Counts {
 }
 
 /**
- * Line counts of `file`'s ops (all of them, or `ops`). A created or deleted file's final newline
- * is an op of its own (an empty last line, see `toLines`) and is not counted as a line.
+ * Line counts of `attribution`'s ops in `file` (all of them, or `ops`). A created or deleted file's
+ * final newline is an op of its own (an empty last line, see `toLines`) and is not counted as a line.
  */
-function countOps(file: FileChange, ops: Iterable<ChangeOp> = file.attribution?.ops ?? []): Counts {
-	const last = file.attribution?.ops.at(-1);
+function countOps(file: FileChange, attribution: Attribution, ops: Iterable<ChangeOp> = attribution.ops): Counts {
+	const last = attribution.ops.at(-1);
 	const newline = (file.head === null || file.work === null) && last?.text === "" ? last : undefined;
 	const counts = { added: 0, removed: 0 };
 	for (const op of ops) {
@@ -447,14 +643,24 @@ function countOps(file: FileChange, ops: Iterable<ChangeOp> = file.attribution?.
 	return counts;
 }
 
+/** Line attribution of a file that is not whole, rebuilt when not kept (see {@link FileChange.attribution}). */
+function lineAttribution(file: FileChange): Attribution {
+	if (file.attribution) return file.attribution;
+	const head = toLines(file.head);
+	const work = toLines(file.work);
+	return attribute(head, historySteps(head, [], work), work);
+}
+
 /** ` mode 100644 → 100755` when a file that exists on both sides changes mode; empty otherwise. */
 function modeChange(file: FileChange): string {
 	return file.headMode && file.mode && file.headMode !== file.mode ? ` mode ${file.headMode} → ${file.mode}` : "";
 }
 
 /** What a whole-file change is, for the summary and `show()`. */
-function wholeLabel(file: FileChange): string {
-	switch (file.whole) {
+function wholeLabel(file: WholeFileChange): string {
+	switch (file.whole.reason) {
+		case "gitlink":
+			return `gitlink ${file.whole.before?.id} → ${file.whole.after?.id}`;
 		case "symlink":
 			return "symlink";
 		case "mode":
@@ -485,6 +691,8 @@ export class Draft {
 	readonly staged: readonly string[];
 	/** Paths the draft cannot handle (submodules, nested repositories). */
 	readonly skipped: readonly string[];
+	/** Whether the session keeps a change journal; without one nothing is attributed. */
+	readonly journaled: boolean;
 	#files: FileChange[];
 
 	constructor(init: DraftInit) {
@@ -496,6 +704,7 @@ export class Draft {
 		this.agents = init.agents;
 		this.staged = init.staged;
 		this.skipped = init.skipped;
+		this.journaled = init.journaled;
 		this.#files = init.files;
 	}
 
@@ -508,12 +717,24 @@ export class Draft {
 	selection(): SelectedChange[] {
 		const changes: SelectedChange[] = [];
 		for (const file of this.#files) {
-			if (!file.attribution) {
-				if (file.wholeSelected) changes.push({ kind: "whole", path: file.path, added: file.headMode === null });
+			if (file.whole) {
+				if (!file.wholeSelected) continue;
+				const { reason, before, after } = file.whole;
+				if (reason === "gitlink") {
+					// Gitlink ids name submodule commits, not blobs: commit the pointer as git renders it.
+					changes.push({
+						kind: "text",
+						path: file.path,
+						before: before && { text: `Subproject commit ${before.id}\n`, mode: before.mode },
+						after: after && { text: `Subproject commit ${after.id}\n`, mode: after.mode },
+					});
+				} else {
+					changes.push({ kind: "whole", path: file.path, before, after });
+				}
 				continue;
 			}
 			if (file.selected.size === 0) continue;
-			const content = fromLines(buildContent(file.attribution, file.selected));
+			const content = fromLines(buildContent(lineAttribution(file), file.selected));
 			// A partly reverted deletion keeps the file, with its HEAD mode.
 			const mode = file.mode ?? file.headMode;
 			const before = file.head === null || file.headMode === null ? null : { text: file.head, mode: file.headMode };
@@ -534,10 +755,22 @@ export class Draft {
 		return this.#select(target, false);
 	}
 
-	/** Deselect every path matching none of `globs` (exact paths, globs, or unique suffixes). */
+	/**
+	 * Deselect every path matching none of `globs` (exact paths, globs, or unique suffixes).
+	 * Report unmatched targets. @throws if none match, leaving the selection unchanged.
+	 */
 	only(globs: readonly string[]): string {
 		if (globs.length === 0) throw new Error("Name at least one path or glob to keep.");
-		const keep = new Set(globs.flatMap(glob => this.#match(glob)));
+		const keep = new Set<FileChange>();
+		const unmatched: string[] = [];
+		for (const glob of globs) {
+			const matched = this.#resolve(glob);
+			if (matched.length === 0) unmatched.push(glob);
+			for (const file of matched) keep.add(file);
+		}
+		if (keep.size === 0) {
+			throw new Error(`No changed path matches any keep target: ${unmatched.join(", ")}.`);
+		}
 		let dropped = 0;
 		for (const file of this.#files) {
 			if (keep.has(file) || (file.selected.size === 0 && !file.wholeSelected)) continue;
@@ -545,7 +778,8 @@ export class Draft {
 			file.wholeSelected = false;
 			dropped++;
 		}
-		return `Deselected ${dropped} path(s) outside ${globs.join(", ")}.`;
+		const report = `Deselected ${dropped} path(s) outside ${globs.join(", ")}.`;
+		return unmatched.length > 0 ? `${report} Unmatched: ${unmatched.join(", ")}.` : report;
 	}
 
 	#select(target: SelectionTarget, take: boolean): string {
@@ -555,9 +789,28 @@ export class Draft {
 		if (target.units?.length && target.path === undefined) throw new Error("Units need a path.");
 		const files = target.path === undefined ? this.#files : this.#match(target.path);
 		const pattern = target.grep === undefined ? undefined : new RegExp(target.grep);
+		// Plan every file before changing any: a unit missing from one file rejects the whole request.
+		const plans = files.map(file => ({ file, ops: this.#targetOps(file, target.units, pattern) }));
+		// A bare path selects every unit of the file, so refuse when that adds lines of no agent in scope.
+		if (
+			take &&
+			target.path !== undefined &&
+			!target.units?.length &&
+			pattern === undefined &&
+			!this.#isGlob(target.path)
+		) {
+			for (const { file, ops } of plans) {
+				if (ops === "whole") continue;
+				const foreign = this.#foreignUnits(file);
+				if (foreign.length > 0) {
+					throw new Error(
+						`${file.path}: take() without units would add lines that are not yours: ${foreign.join(", ")}. Check them with show("${file.path}"), then name the units you mean to take.`,
+					);
+				}
+			}
+		}
 		let touched = 0;
-		for (const file of files) {
-			const ops = this.#targetOps(file, target.units, pattern);
+		for (const { file, ops } of plans) {
 			if (ops === "whole") {
 				if (file.wholeSelected !== take) touched++;
 				file.wholeSelected = take;
@@ -570,10 +823,25 @@ export class Draft {
 				touched++;
 			}
 		}
-		if (pattern && touched === 0 && !files.some(file => this.#targetOps(file, target.units, pattern) !== "whole")) {
+		if (pattern && touched === 0 && !plans.some(plan => plan.ops !== "whole")) {
 			throw new Error(`No change line matches /${target.grep}/.`);
 		}
 		return `${take ? "Selected" : "Deselected"} ${touched} change line(s).`;
+	}
+
+	/** Units of `file` that hold lines of no agent in scope (pre-existing or another agent's) and are not yet selected. */
+	#foreignUnits(file: FileChange): string[] {
+		const { hunks } = lineAttribution(file);
+		const names: string[] = [];
+		hunks.forEach((hunk, hunkIndex) => {
+			[...hunkUnits(hunk).values()].forEach((unitOps, unitIndex) => {
+				const actor = unitOps[0].by;
+				const foreign = actor === PRE || (!isPseudoActor(actor) && !this.scope.has(actor));
+				if (!foreign || unitOps.every(op => file.selected.has(op.id))) return;
+				names.push(`${hunkIndex + 1}${unitLetter(unitIndex)} (${actorName(actor)})`);
+			});
+		});
+		return names;
 	}
 
 	/** Ops a target covers in `file`; `"whole"` for files without line attribution. */
@@ -582,19 +850,22 @@ export class Draft {
 		units: readonly string[] | undefined,
 		pattern: RegExp | undefined,
 	): ChangeOp[] | "whole" {
-		if (!file.attribution) {
+		if (file.whole) {
 			if (units?.length && !units.every(unit => unit === "1" || unit === "1a")) {
 				throw new Error(`${file.path} is a whole-file change; it has only unit 1.`);
 			}
 			return "whole";
 		}
-		const { hunks } = file.attribution;
+		const { hunks } = lineAttribution(file);
 		const ops: ChangeOp[] = [];
 		const wanted = units?.length ? units : undefined;
+		const known = new Set<string>();
 		hunks.forEach((hunk, hunkIndex) => {
+			known.add(String(hunkIndex + 1));
 			const units = [...hunkUnits(hunk).values()];
 			units.forEach((unitOps, unitIndex) => {
 				const id = `${hunkIndex + 1}${unitLetter(unitIndex)}`;
+				known.add(id);
 				if (wanted && !wanted.includes(String(hunkIndex + 1)) && !wanted.includes(id)) return;
 				if (pattern && !unitOps.some(op => pattern.test(op.text))) return;
 				ops.push(...unitOps);
@@ -602,9 +873,7 @@ export class Draft {
 		});
 		if (wanted) {
 			for (const unit of wanted) {
-				const match = /^(\d+)([a-z]*)$/.exec(unit);
-				const hunk = match ? hunks[Number(match[1]) - 1] : undefined;
-				if (!hunk || (match?.[2] && !hunkUnits(hunk).size)) {
+				if (!known.has(unit)) {
 					throw new Error(`${file.path} has no unit "${unit}" (hunks 1-${hunks.length}).`);
 				}
 			}
@@ -612,22 +881,34 @@ export class Draft {
 		return ops;
 	}
 
-	/** Files a path argument names: exact path, glob, or unique path suffix. @throws when none or several suffix matches. */
+	/** Files a path argument names; unmatched paths and ambiguous suffixes throw. */
 	#match(target: string): FileChange[] {
+		const matched = this.#resolve(target);
+		if (matched.length === 0) {
+			const label = /[*?[{]/.test(target) ? target : `"${target}"`;
+			throw new Error(`No changed path matches ${label}.`);
+		}
+		return matched;
+	}
+
+	/** A path argument is a glob unless it names one changed file exactly. */
+	#isGlob(target: string): boolean {
+		return /[*?[{]/.test(target) && !this.#files.some(file => file.path === target);
+	}
+
+	/** Resolve an exact path, glob, or unique path suffix. Only ambiguous suffixes throw. */
+	#resolve(target: string): FileChange[] {
 		const exact = this.#files.find(file => file.path === target);
 		if (exact) return [exact];
-		if (/[*?[{]/.test(target)) {
+		if (this.#isGlob(target)) {
 			const glob = new Bun.Glob(target);
-			const matched = this.#files.filter(file => glob.match(file.path));
-			if (matched.length === 0) throw new Error(`No changed path matches ${target}.`);
-			return matched;
+			return this.#files.filter(file => glob.match(file.path));
 		}
 		const suffix = this.#files.filter(file => file.path.endsWith(`/${target}`));
-		if (suffix.length === 1) return suffix;
 		if (suffix.length > 1) {
 			throw new Error(`"${target}" is ambiguous: ${suffix.map(file => file.path).join(", ")}`);
 		}
-		throw new Error(`No changed path matches "${target}".`);
+		return suffix;
 	}
 
 	/** Summary of the selection, review items, and what stays out; shown on draft creation and in `/commit`. */
@@ -638,19 +919,48 @@ export class Draft {
 			`HEAD ${this.head?.slice(0, 10) ?? "(no commits yet)"}${this.branch ? ` on ${this.branch}` : ""} · scope: ${scopeNames}` +
 				(running.length > 0 ? ` (still running: ${running.join(", ")})` : ""),
 		];
+		if (!this.journaled) {
+			lines.push(
+				"No change journal: this session keeps no artifacts, so nothing is attributed; select with take().",
+			);
+		}
 		const selected: string[] = [];
 		const review: string[] = [];
+		let firstReviewPath: string | undefined;
 		const otherAgents = new Map<string, number>();
-		let notYours = 0;
+		type PathList = { count: number; rows: string[] };
+		const leftOut: PathList = { count: 0, rows: [] };
+		let mixedLeftOut = 0;
+		const unrecorded: PathList = { count: 0, rows: [] };
+		const addPath = (list: PathList, file: FileChange, details?: string) => {
+			list.count++;
+			if (list.rows.length >= UNSELECTED_LIST_LIMIT) return;
+			const size =
+				details ?? (file.whole ? `whole ${wholeLabel(file)}` : `${formatCounts(file.counts)}${modeChange(file)}`);
+			list.rows.push(`  · ${file.path}  ${size}`);
+		};
 		for (const file of this.#files) {
 			const counted = this.#describeFile(file);
 			if (counted.selected) selected.push(counted.selected);
 			review.push(...counted.review);
+			if (counted.review.length > 0) firstReviewPath ??= file.path;
 			for (const agent of counted.outOfScopeAgents) otherAgents.set(agent, (otherAgents.get(agent) ?? 0) + 1);
-			if (!counted.selected && counted.review.length === 0 && counted.outOfScopeAgents.size === 0) notYours++;
+			if (counted.leftOut) {
+				addPath(leftOut, file, counted.leftOut.details);
+				if (counted.leftOut.mixed) mixedLeftOut++;
+			} else if (!counted.selected && counted.review.length === 0 && counted.outOfScopeAgents.size === 0) {
+				addPath(unrecorded, file);
+			}
 		}
 		lines.push(selected.length > 0 ? "Selected:" : "Selected: nothing", ...selected);
-		if (review.length > 0) lines.push("Review:", ...review);
+		if (firstReviewPath !== undefined) {
+			const target = JSON.stringify(firstReviewPath);
+			lines.push(
+				"Review:",
+				...review,
+				`  → show(${target}) lists unit ids; take(${target}, units) only the units your edits or commands (formatter, generator) produced.`,
+			);
+		}
 		if (otherAgents.size > 0) {
 			const parts = [...otherAgents].map(([agent, count]) => {
 				const running = this.agents.find(candidate => candidate.id === agent)?.running ? ", running" : "";
@@ -658,30 +968,48 @@ export class Draft {
 			});
 			lines.push(`Other agents of this session, not in scope: ${parts.join(", ")}`);
 		}
-		const tail = [`Not yours: ${notYours} path(s).`];
+		const appendPaths = (list: PathList, header: string) => {
+			if (list.count === 0) return;
+			lines.push(header, ...list.rows);
+			if (list.count > list.rows.length) lines.push(`  … ${list.count - list.rows.length} more`);
+		};
+		let leftOutHint = "take(path) to select";
+		if (mixedLeftOut > 0) {
+			const mixedHint = "for mixed paths, show(path) then take(path, units)";
+			leftOutHint =
+				mixedLeftOut === leftOut.count ? mixedHint : `take(path) for paths without other edits; ${mixedHint}`;
+		}
+		appendPaths(leftOut, `Left out: ${leftOut.count} path(s) with deselected agent edits; ${leftOutHint}.`);
+		appendPaths(
+			unrecorded,
+			`Unrecorded: ${unrecorded.count} path(s) changed by other programs or by hand; take(path) the ones your commands produced, or show(path) then take(path, units) for part of a file.`,
+		);
+		const tail: string[] = [];
 		if (this.staged.length > 0) tail.push(`Staged by others: ${this.staged.length} path(s), left staged.`);
 		if (this.skipped.length > 0) tail.push(`Skipped: ${this.skipped.join(", ")} (submodule or nested repository).`);
-		lines.push(tail.join(" "));
+		if (tail.length > 0) lines.push(tail.join(" "));
 		return lines.join("\n");
 	}
 
-	#describeFile(file: FileChange): { selected?: string; review: string[]; outOfScopeAgents: Set<string> } {
+	#describeFile(file: FileChange): {
+		selected?: string;
+		review: string[];
+		outOfScopeAgents: Set<string>;
+		leftOut?: { details: string; mixed: boolean };
+	} {
 		const outOfScopeAgents = new Set(file.editors.filter(agent => !this.scope.has(agent)));
-		if (!file.attribution) {
+		if (file.whole) {
 			const label = wholeLabel(file);
 			if (file.wholeSelected) return { selected: `  ✓ ${file.path}  whole ${label}`, review: [], outOfScopeAgents };
-			const reason = file.hint
-				? `modified during ${describeCall(file.hint)}`
-				: file.editors.some(agent => this.scope.has(agent))
-					? `edited by ${file.editors.join(", ")}`
-					: undefined;
+			const reason = this.#wholeReviewReason(file);
 			return { review: reason ? [`  ? ${file.path}  whole ${label}; ${reason}`] : [], outOfScopeAgents };
 		}
-		const { ops, hunks } = file.attribution;
+		// Unkept attribution has no review or out-of-scope lines (see createDraft): rebuild it only for a selection.
+		const selected = file.selected.size > 0;
+		const attribution = file.attribution ?? (selected ? lineAttribution(file) : undefined);
 		const status = file.classification?.status ?? [];
-		const chosen = ops.filter(op => file.selected.has(op.id));
 		const review: string[] = [];
-		hunks.forEach((hunk, index) => {
+		attribution?.hunks.forEach((hunk, index) => {
 			const reviewOps = hunk.ops.filter(op => status[op.id] === "review" && !file.selected.has(op.id));
 			if (reviewOps.length === 0) return;
 			const reasons = new Set(
@@ -692,24 +1020,39 @@ export class Draft {
 			);
 			review.push(`  ? ${file.path}  hunk ${index + 1}: ${[...reasons].join("; ") || "needs review"}`);
 		});
-		if (chosen.length === 0 && file.hint && review.length === 0) {
+		// Edits the journal cannot replay leave every line unrecorded: the agent picks its own.
+		if (!file.attribution && !selected && file.editors.some(agent => this.scope.has(agent))) {
 			review.push(
-				`  ? ${file.path}  ${formatCounts(countOps(file))}${modeChange(file)}; no edit record; modified during ${describeCall(file.hint)}`,
+				`  ? ${file.path}  ${formatCounts(file.counts)}${modeChange(file)}; edited by ${file.editors.join(", ")}, but the edit record cannot be replayed`,
 			);
 		}
+		if (!attribution) return { review, outOfScopeAgents };
+		const { ops } = attribution;
+		// Use surviving owned edits: editors can include writes already committed or canceled out.
+		const inRow = (op: ChangeOp) =>
+			selected ? file.selected.has(op.id) : status[op.id] === "own" && !isPseudoActor(op.by);
+		let rowOps: ChangeOp[] | undefined;
 		for (const op of ops) {
-			if (status[op.id] === "other" && !op.by.startsWith("~") && !this.scope.has(op.by)) outOfScopeAgents.add(op.by);
+			if (status[op.id] === "other" && !isPseudoActor(op.by) && !this.scope.has(op.by)) outOfScopeAgents.add(op.by);
+			if (inRow(op)) (rowOps ??= []).push(op);
 		}
-		if (chosen.length === 0) return { review, outOfScopeAgents };
-		const leftOut = ops.filter(op => !file.selected.has(op.id));
-		const owners = [...new Set(chosen.map(op => (op.by.startsWith("~") && op.hint ? op.hint : op.by)))];
-		const mark = leftOut.length === 0 ? "✓" : "◐";
-		let line = `  ${mark} ${file.path}  ${formatCounts(countOps(file, chosen))}${modeChange(file)}`;
-		if (leftOut.length > 0) {
-			const others = [...new Set(leftOut.map(op => actorName(op.by)))];
-			line += ` of ${formatCounts(countOps(file))}; left out: ${others.join(", ")}`;
+		if (!rowOps) return { review, outOfScopeAgents };
+		let details = `${formatCounts(countOps(file, attribution, rowOps))}${modeChange(file)}`;
+		const mixed = rowOps.length < ops.length;
+		if (mixed) {
+			const others = new Set<string>();
+			for (const op of ops) {
+				if (inRow(op)) continue;
+				const actor = actorName(op.by);
+				others.add(!selected && status[op.id] === "review" ? `${actor} (review)` : actor);
+			}
+			details += ` of ${formatCounts(file.counts)}; ${selected ? "left out" : "also"}: ${[...others].join(", ")}`;
 		}
-		return { selected: `${line}  [${owners.map(actorName).join(", ")}]`, review, outOfScopeAgents };
+		const owners = new Set<string>();
+		for (const op of rowOps) owners.add(op.by);
+		details += `  [${[...owners].map(actorName).join(", ")}]`;
+		if (!selected) return { review, outOfScopeAgents, leftOut: { details, mixed } };
+		return { selected: `  ${mixed ? "◐" : "✓"} ${file.path}  ${details}`, review, outOfScopeAgents };
 	}
 
 	/**
@@ -722,25 +1065,32 @@ export class Draft {
 		return files.map(file => this.#renderFile(file)).join("\n\n");
 	}
 
+	/** Partially selected, or listed under Review in {@link summary}. */
 	#needsAttention(file: FileChange): boolean {
-		if (!file.attribution) return file.hint !== undefined && !file.wholeSelected;
-		const status = file.classification?.status ?? [];
 		const selected = file.selected.size;
-		if (selected > 0 && selected < file.attribution.ops.length) return true;
-		return file.attribution.ops.some(op => status[op.id] === "review" && !file.selected.has(op.id));
+		if (selected > 0 && !file.whole && selected < lineAttribution(file).ops.length) return true;
+		return this.#describeFile(file).review.length > 0;
+	}
+
+	/** Why an unselected whole-file change needs review; `undefined` when it is simply not in scope. */
+	#wholeReviewReason(file: FileChange): string | undefined {
+		if (file.editors.some(agent => this.scope.has(agent))) return `edited by ${file.editors.join(", ")}`;
+		if (file.whole?.reason === "gitlink") return "select explicitly to update the submodule pointer";
+		return undefined;
 	}
 
 	#renderFile(file: FileChange): string {
-		if (!file.attribution) {
-			const mark = file.wholeSelected ? "✓" : file.hint ? "?" : "·";
-			const hint = file.hint ? `; modified during ${describeCall(file.hint)}` : "";
-			return `${file.path}  whole-file change (${wholeLabel(file)})${hint}\n  1 ${mark} whole file`;
+		if (file.whole) {
+			const reason = file.wholeSelected ? undefined : this.#wholeReviewReason(file);
+			const mark = file.wholeSelected ? "✓" : reason ? "?" : "·";
+			return `${file.path}  whole-file change (${wholeLabel(file)})${reason ? `; ${reason}` : ""}\n  1 ${mark} whole file`;
 		}
-		const { ops, hunks } = file.attribution;
+		const attribution = lineAttribution(file);
+		const { ops, hunks } = attribution;
 		const status = file.classification?.status ?? [];
 		const chosen = ops.filter(op => file.selected.has(op.id));
 		const lines = [
-			`${file.path}  ${formatCounts(countOps(file, chosen))} of ${formatCounts(countOps(file))} selected${modeChange(file)}`,
+			`${file.path}  ${formatCounts(countOps(file, attribution, chosen))} of ${formatCounts(file.counts)} selected${modeChange(file)}`,
 		];
 		hunks.forEach((hunk, hunkIndex) => {
 			const headRange = `${hunk.headStart + (hunk.headCount > 0 ? 1 : 0)},${hunk.headCount}`;
@@ -751,13 +1101,16 @@ export class Draft {
 			units.forEach(([, unitOps], unitIndex) => {
 				for (const op of unitOps) unitOf.set(op.id, `${hunkIndex + 1}${unitLetter(unitIndex)}`);
 			});
+			// Consecutive lines sharing unit, mark, and owner print under one header.
+			let header: string | undefined;
 			for (const op of hunk.ops) {
 				const mark = file.selected.has(op.id) ? "✓" : status[op.id] === "review" ? "?" : "·";
-				const owner =
-					op.by.startsWith("~") && op.hint && file.classification?.likely.has(op.id)
-						? `${actorName(op.by)}, during ${op.hint}'s call`
-						: actorName(op.by);
-				lines.push(`  ${unitOf.get(op.id)} ${mark} ${op.kind}${displayLine(op.text)}    ← ${owner}`);
+				const next = `  ${unitOf.get(op.id)} ${mark} ${actorName(op.by)}`;
+				if (next !== header) {
+					header = next;
+					lines.push(header);
+				}
+				lines.push(`    ${op.kind}${displayLine(op.text)}`);
 			}
 			const reasons = new Set(
 				hunk.ops.flatMap(op => {
@@ -775,7 +1128,7 @@ export class Draft {
 		const parts = this.selection().map(change =>
 			change.kind === "text"
 				? formatTextPatch(change.path, change.before, change.after)
-				: `diff --git a/${change.path} b/${change.path}\n(whole-file change committed as in the worktree)\n`,
+				: `diff --git a/${change.path} b/${change.path}\n(whole-file change; content captured at draft time)\n`,
 		);
 		return parts.join("") || "Nothing selected.";
 	}

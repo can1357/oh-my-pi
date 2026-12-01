@@ -1,8 +1,14 @@
 import { readUInt16LE, readUInt32LE } from "./bytes";
 import { crc32 } from "./checksums";
 import { ArchiveError } from "./error";
-import { assertArchiveMemberSize, assertEntryCount, assertIndexSize, assertInMemorySize } from "./limits";
-import { assertArchivePathBytes, normalizeArchiveEntryPath } from "./paths";
+import {
+	assertArchiveMemberSize,
+	assertArchiveMemberSizeField,
+	assertEntryCount,
+	assertIndexSize,
+	assertInMemorySize,
+} from "./limits";
+import { assertArchivePathBytes, canonicalLinkTarget, normalizeArchiveEntryPath } from "./paths";
 import { Rar4Decoder } from "./rar/rar4-decoder";
 import { Rar5Decoder } from "./rar/rar5-decoder";
 import type { ByteSource } from "./source";
@@ -209,6 +215,15 @@ async function indexRarMetadata(
 	let metadataSize = probe.byteLength;
 	assertIndexSize(metadataSize, options.limits, "RAR metadata");
 	let offset = marker.offset + (marker.version === 5 ? RAR5_MARKER.byteLength : RAR4_MARKER.byteLength);
+	// Read the header at `offset` up to `headerEnd` within the metadata budget and keep it as a segment.
+	const readHeaderSegment = async (headerEnd: number): Promise<Uint8Array> => {
+		assertIndexSize(metadataSize + headerEnd - offset, options.limits, "RAR metadata");
+		const header = await source.read(offset, headerEnd);
+		segments.push({ start: offset, bytes: header });
+		metadataSize += header.byteLength;
+		assertIndexSize(metadataSize, options.limits, "RAR metadata");
+		return header;
+	};
 	while (offset < source.size) {
 		if (marker.version === 5) {
 			if (offset + 5 > source.size) corrupt("truncated RAR5 header");
@@ -217,11 +232,7 @@ async function indexRarMetadata(
 			const headerSize = readVint(prefix, sizeCursor, prefix.byteLength, "header size");
 			if (headerSize > 2 * 1024 * 1024) corrupt("RAR5 header exceeds format limit");
 			const headerEnd = checkedEnd(offset, sizeCursor.offset + headerSize, source.size, "RAR5 header");
-			assertIndexSize(metadataSize + headerEnd - offset, options.limits, "RAR metadata");
-			const header = await source.read(offset, headerEnd);
-			segments.push({ start: offset, bytes: header });
-			metadataSize += header.byteLength;
-			assertIndexSize(metadataSize, options.limits, "RAR metadata");
+			const header = await readHeaderSegment(headerEnd);
 			const cursor = { offset: sizeCursor.offset };
 			const type = readVint(header, cursor, header.byteLength, "header type");
 			const flags = readVint(header, cursor, header.byteLength, "header flags");
@@ -237,11 +248,7 @@ async function indexRarMetadata(
 			const headerSize = readUInt16LE(prefix, 5);
 			if (headerSize < 7) corrupt("invalid RAR4 header size");
 			const headerEnd = checkedEnd(offset, headerSize, source.size, "RAR4 header");
-			assertIndexSize(metadataSize + headerEnd - offset, options.limits, "RAR metadata");
-			const header = await source.read(offset, headerEnd);
-			segments.push({ start: offset, bytes: header });
-			metadataSize += header.byteLength;
-			assertIndexSize(metadataSize, options.limits, "RAR metadata");
+			const header = await readHeaderSegment(headerEnd);
 			const dataSize = (flags & 0x8000) !== 0 ? readUInt32LE(header, 7) : 0;
 			const dataEnd = checkedEnd(headerEnd, dataSize, source.size, "RAR4 data area");
 			if (type === 0x74 && dataSize <= options.limits.maxPathBytes) {
@@ -406,13 +413,13 @@ function parseRar5(bytes: Uint8Array, marker: number, options: FormatReadOptions
 				}
 			}
 			if (type === 2) {
-				assertArchiveMemberSize(unpackedSize, rawPath, options.limits);
+				assertArchiveMemberSizeField(unpackedSize, rawPath);
 				const path = normalizeArchiveEntryPath(rawPath);
 				if (path) {
 					let linkResolveTarget: boolean | undefined;
 					if (linkTarget !== undefined) {
 						const canonical = canonicalLinkTarget(path, linkTarget);
-						linkTarget = canonical.target;
+						linkTarget = canonical.targetPath;
 						linkResolveTarget = canonical.resolveTarget;
 					}
 					const isDirectory = (fileFlags & 1) !== 0;
@@ -542,7 +549,7 @@ function parseRar4(bytes: Uint8Array, marker: number, options: FormatReadOptions
 					if (timeIndex === 0) mtimeMs = preciseMs;
 				}
 			}
-			assertArchiveMemberSize(unpackedSize, rawPath, options.limits);
+			assertArchiveMemberSizeField(unpackedSize, rawPath);
 			const path = normalizeArchiveEntryPath(rawPath);
 			if (path) {
 				const directory = ((flags >>> 5) & 7) === 7;
@@ -554,7 +561,7 @@ function parseRar4(bytes: Uint8Array, marker: number, options: FormatReadOptions
 						throw new ArchiveError(`Unsupported compressed RAR4 symlink '${path}'`);
 					assertArchivePathBytes(packedSize, "link target", options.limits.maxPathBytes);
 					const canonical = canonicalLinkTarget(path, LATIN1.decode(bytes.subarray(dataStart, dataEnd)));
-					linkTarget = canonical.target;
+					linkTarget = canonical.targetPath;
 					linkResolveTarget = canonical.resolveTarget;
 				}
 				records.push({
@@ -681,22 +688,6 @@ function decodeRar4UnicodeName(bytes: Uint8Array): string {
 		flagBits -= 2;
 	}
 	return output;
-}
-function canonicalLinkTarget(recordPath: string, rawTarget: string): { target: string; resolveTarget: boolean } {
-	const portable = rawTarget.replace(/\\/g, "/");
-	if (portable.startsWith("/")) return { target: portable, resolveTarget: false };
-	const parts = recordPath.split("/");
-	parts.pop();
-	for (const part of portable.split("/")) {
-		if (!part || part === ".") continue;
-		if (part === "..") {
-			if (parts.length === 0) return { target: portable, resolveTarget: false };
-			parts.pop();
-		} else {
-			parts.push(part);
-		}
-	}
-	return { target: parts.join("/"), resolveTarget: true };
 }
 
 function rar4Dictionary(flags: number): number {
