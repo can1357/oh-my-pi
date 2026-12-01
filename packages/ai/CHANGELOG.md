@@ -2,10 +2,15 @@
 
 ## [Unreleased]
 
+### Added
+
+- `AuthAccountPolicy` takes `autoRedeem5h`, `autoRedeemWeekly` and `autoRedeemFable` (`yes` or `no`), and auth-broker gateway configs accept them ([#19701](https://github.com/can1357/oh-my-pi/pull/19701) by [@will-bogusz](https://github.com/will-bogusz))
+
 ### Fixed
 
 - auth-gateway forwards structured `response_format` (`json_schema`/`json_object`) to Chat Completions upstreams and returns 400 for upstreams that cannot honor it, instead of silently returning free text ([#20815](https://github.com/can1357/oh-my-pi/issues/20815))
 - After a `reasoning_extraction` refusal, Claude's retry now also leaves out reasoning another model opened its reply with as `<think>…</think>` (as GPT on the Codex endpoint sometimes does), instead of resending it ([#21112](https://github.com/can1357/oh-my-pi/pull/21112) by [@Mannan-Goyal](https://github.com/Mannan-Goyal)).
+- A saved-reset spend planned for one account no longer lands on another account that a replaced credential store keeps under the same row id ([#19701](https://github.com/can1357/oh-my-pi/pull/19701) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.4.0] - 2026-11-30
 

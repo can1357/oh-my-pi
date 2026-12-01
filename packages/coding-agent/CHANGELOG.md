@@ -22,6 +22,7 @@
 - New session-title prompt that gives more reliable titles with small local models ([#17386](https://github.com/can1357/oh-my-pi/issues/17386))
 - The "Could not restore model" warning now says to log in again with `/login <provider>` or set an API key when credentials are missing ([#12024](https://github.com/can1357/oh-my-pi/issues/12024))
 - The browser tool description notes that `requests()`/`request()` show credential header values as `[redacted]` ([#19582](https://github.com/can1357/oh-my-pi/issues/19582))
+- `auth.accountPolicies` entries take `autoRedeem5h`, `autoRedeemWeekly` and `autoRedeemFable` (`yes` or `no`), deciding that one account's saved-reset spending over `codexResets.*`/`claudeResets.*`; `omp usage` shows them on the account's policy line and in the expiring-reset banner ([#19701](https://github.com/can1357/oh-my-pi/pull/19701) by [@will-bogusz](https://github.com/will-bogusz))
 
 ### Fixed
 
