@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `Process.killTree`, `Process.terminate` and `Process.children` missing the children of a multi-threaded process under gVisor (GKE Sandbox) once its main thread had exited, so a kill left them running: gVisor takes `/proc/<pid>/task` away then, while the process runs on until its last thread exits. They also missed, on any Linux, the children of a thread that exited during the walk. The walk now finds such children by their parent PID.
+
 ## [19.4.1] - 2026-12-01
 
 ### Breaking Changes
