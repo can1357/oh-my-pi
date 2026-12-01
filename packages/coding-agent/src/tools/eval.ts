@@ -61,6 +61,11 @@ const EVAL_LANGUAGES: Record<EvalLanguageToken, { runtime: string; name: string 
 	js: { runtime: '"js": Bun', name: "JavaScript" },
 };
 
+/** Whether a cell of the call read the session archive: the `archive` prelude leaves a status event per call. */
+function readsArchive(details: EvalToolDetails | undefined): boolean {
+	return details?.cells?.some(cell => cell.statusEvents?.some(event => event.op === "archive")) ?? false;
+}
+
 /** Join names as an English "or" list: ["A"]→"A", ["A","B"]→"A or B", 3+→"A, B, or C". */
 function joinWithOr(items: readonly string[]): string {
 	if (items.length <= 1) return items[0] ?? "";
@@ -347,7 +352,13 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		return shapeToolResult(
 			this.session,
 			toolCallId,
-			{ tool: "eval", command: params.code, source: params.code, exitCode: result.isError ? 1 : 0 },
+			{
+				tool: "eval",
+				command: params.code,
+				source: params.code,
+				exitCode: result.isError ? 1 : 0,
+				archive: readsArchive(result.details),
+			},
 			result,
 			signal,
 			{ dropTruncation: true },

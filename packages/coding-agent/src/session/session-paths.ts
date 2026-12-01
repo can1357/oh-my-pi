@@ -1,7 +1,6 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { expandWindowsLongPath } from "@oh-my-pi/pi-natives/path";
 import { getTerminalId } from "../utils/ttyid";
 import {
 	getCustomSessionFilesDir,
@@ -137,13 +136,11 @@ interface DefaultSessionDirNames {
 function getDefaultSessionDirName(cwd: string): DefaultSessionDirNames {
 	const resolvedCwd = path.resolve(cwd);
 	const canonicalCwd = resolveEquivalentPath(resolvedCwd);
-	// `realpathSync` keeps Windows 8.3 aliases (`%TEMP%` is often `C:\Users\ADMINI~1\...`)
-	// while terminals launch with the long cwd: expand every side before comparing roots.
-	const comparableCwd = expandWindowsLongPath(canonicalCwd);
-	const canonicalHome = expandWindowsLongPath(resolveEquivalentPath(os.homedir()));
-	const canonicalTempRoot = expandWindowsLongPath(resolveEquivalentPath(os.tmpdir()));
-	const homeRelative = path.relative(canonicalHome, comparableCwd);
-	const tempRelative = path.relative(canonicalTempRoot, comparableCwd);
+	// `resolveEquivalentPath` expands Windows 8.3 aliases, so a short `%TEMP%` and a long cwd compare equal.
+	const canonicalHome = resolveEquivalentPath(os.homedir());
+	const canonicalTempRoot = resolveEquivalentPath(os.tmpdir());
+	const homeRelative = path.relative(canonicalHome, canonicalCwd);
+	const tempRelative = path.relative(canonicalTempRoot, canonicalCwd);
 	const inHome = isRelativeWithin(homeRelative);
 	let encodedDirName: string;
 	let shadowedHomeDirName: string | undefined;
