@@ -292,6 +292,30 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 		}
 	});
 
+	it("holds a line that runs a program beside the proposal in the foreground while the user decides", async () => {
+		const manager = new AsyncJobManager({});
+		const verdict = Promise.withResolvers<void>();
+		const tool = new BashTool(
+			bashSession([], {
+				settings: Settings.isolated({ "bash.autoBackground.thresholdMs": 50 }),
+				asyncJobManager: manager,
+				peekPlanProposalHandler: () => async title => {
+					await verdict.promise;
+					return { content: [{ type: "text", text: `approved ${title}` }] };
+				},
+			}),
+		);
+		try {
+			const pending = run(tool, "propose my-plan && echo decided");
+			setTimeout(() => verdict.resolve(), 300);
+			const { result, text } = await pending;
+			expect(result.details?.async).toBeUndefined();
+			expect(text).toContain("decided");
+		} finally {
+			await manager.dispose();
+		}
+	});
+
 	it("still auto-backgrounds a line that runs a program beside the proposal", async () => {
 		const manager = new AsyncJobManager({});
 		const tool = new BashTool(
