@@ -519,6 +519,7 @@ describe("openai-completions compatibility", () => {
 			thinking: "inspect",
 			thinkingSignature: "reasoning_text",
 			summary: false,
+			duration: expect.any(Number),
 		});
 
 		const messages = convertMessages(
@@ -598,7 +599,13 @@ it("emits a thinking block for reasoning_content deltas paired with content:null
 		{ reasoning: "high" },
 	);
 	expect(result.content).toEqual([
-		{ type: "thinking", thinking: "分析步骤", thinkingSignature: "reasoning_content", summary: false },
+		{
+			type: "thinking",
+			thinking: "分析步骤",
+			thinkingSignature: "reasoning_content",
+			summary: false,
+			duration: expect.any(Number),
+		},
 		{ type: "text", text: "2" },
 	]);
 });
