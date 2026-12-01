@@ -83,6 +83,17 @@ pub struct PushSearch<'s, M, S> {
 unsafe impl<'s, M: Send, S: Send> Send for PushSearch<'s, M, S> {}
 
 impl<'s, M: Matcher, S: Sink> PushSearch<'s, M, S> {
+    /// Borrows the sink between calls to `push`.
+    ///
+    /// A multi-line search reports nothing to its sink before `finish`, so
+    /// this borrow shows no calls from the chunks already pushed.
+    pub fn sink_mut(&mut self) -> &mut S {
+        match &mut self.engine {
+            Engine::Lines(lines) => &mut lines.core.sink,
+            Engine::Multi(multi) => &mut multi.sink,
+        }
+    }
+
     /// Searches the lines `chunk` completes; `Ok(false)` once the search is
     /// over (sink stopped, binary quit): feed nothing more and call `finish`.
     ///
