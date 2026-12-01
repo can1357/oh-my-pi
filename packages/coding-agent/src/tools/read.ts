@@ -75,7 +75,7 @@ import {
 	askVideoQuestion,
 	type ResolvedVideoQuestionModel,
 	resolveVideoQuestionModel,
-	splitYouTubeQuestionTarget,
+	splitVideoUrlQuestionTarget,
 	type VideoQuestionSource,
 } from "../utils/video-question";
 import { CONVERTIBLE_EXTENSIONS, convertFileWithMarkit } from "../utils/markit";
@@ -2071,14 +2071,14 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		readPath = imageQuestion.path;
 		const question = imageQuestion.question;
 
-		// `watch?v=ID&q=...` / `youtu.be/ID?q=...`: a video question, not a page fetch.
-		const youTubeQuestion = splitYouTubeQuestionTarget(readPath);
-		if (youTubeQuestion) {
+		// `watch?v=ID&q=...` / `youtu.be/ID?q=...`, or an X, TikTok or Reddit post: a video question, not a page fetch.
+		const videoUrlQuestion = splitVideoUrlQuestionTarget(readPath);
+		if (videoUrlQuestion) {
 			if (!cfgFetchEnabled.get(this.session.settings)) {
 				throw new ToolError("URL reads are disabled by settings.");
 			}
 			const resolved = resolveVideoQuestionModel(this.session);
-			return this.#videoQuestionResult(resolved, youTubeQuestion.source, youTubeQuestion.question, {}, signal);
+			return this.#videoQuestionResult(resolved, videoUrlQuestion.source, videoUrlQuestion.question, {}, signal);
 		}
 
 		const parsedUrlTarget = parseReadUrlTarget(readPath);

@@ -1089,7 +1089,7 @@ export const cfgReadVideoQuestionTimeoutMs = register({
 		group: "Execution",
 		label: "Video Question Timeout",
 		description:
-			"Per-request timeout for read's ?q= video questions (local clips and YouTube links), in milliseconds, covering upload processing and long agentic runs. Set to 0 to disable the timeout.",
+			"Per-request timeout for read's ?q= video questions (local clips, YouTube links and social posts), in milliseconds, covering post downloads, upload processing and long agentic runs. Set to 0 to disable the timeout.",
 		options: [
 			{ value: "0", label: "Disabled" },
 			{ value: "300000", label: "5 minutes" },

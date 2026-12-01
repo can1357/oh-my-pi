@@ -8,6 +8,7 @@
  * a Gemini model asked about a video it never received answers confidently
  * from the question alone.
  */
+import * as fs from "node:fs/promises";
 import { instrumentedCompleteSimple, resolveTelemetry } from "@oh-my-pi/pi-agent-core";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import { type Api, type AssistantMessage, completeSimple, type Model, type Usage } from "@oh-my-pi/pi-ai";
@@ -16,6 +17,7 @@ import { mapGoogleUsage } from "@oh-my-pi/pi-ai/providers/google-shared";
 import { calculateCost, getEffectiveTokenCost, getModelPricingStatus } from "@oh-my-pi/pi-catalog/models";
 import { type } from "@oh-my-pi/omptype";
 import { isRecord, prompt, sleepLong } from "@oh-my-pi/pi-utils";
+import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { createGeminiProviderFileClient, isOfficialGeminiModel } from "../blob-broker/provider-files-gemini";
 import type { FetchImpl } from "../blob-broker/uploader-runtime";
 import { extractTextContent } from "../commit/utils";
@@ -34,12 +36,18 @@ import { concreteThinkingLevel, resolveThinkingLevelForModel, toReasoningEffort 
 import type { ToolSession } from "../tools";
 import { cfgReadVideoQuestionTimeoutMs } from "../tools/settings";
 import { ToolError } from "../tools/tool-errors";
-import { formatVideoTimestamp, transcodeVideoForInline, type VideoClipRange, VideoError } from "./video";
+import { formatVideoTimestamp, probeVideo, transcodeVideoForInline, type VideoClipRange, VideoError } from "./video";
+import {
+	resolveSocialVideo,
+	type SocialVideoDeps,
+	type SocialVideoPost,
+	splitSocialVideoQuestionTarget,
+} from "./video-social";
 
 /** Raw bytes sent inline; base64 keeps the request under Gemini's 20 MB inline ceiling. */
 export const INLINE_VIDEO_MAX_BYTES = 14 * 1024 * 1024;
 /** Files API per-file ceiling on the free tier. */
-const FILES_API_MAX_BYTES = 2 * 1024 * 1024 * 1024;
+export const FILES_API_MAX_BYTES = 2 * 1024 * 1024 * 1024;
 /**
  * Unclipped local videos at least this long take agentic processing when an AI Studio key can
  * serve it; unclipped YouTube links always do. A local length ffprobe cannot read counts as long
@@ -65,9 +73,11 @@ const GEMINI_VIDEO_MIME_BY_EXT: Record<string, string> = {
 	".flv": "video/x-flv",
 };
 
-/** What the question is about: a public YouTube video or a local file. */
+/** What the question is about: a public YouTube video, a social-media post's video, or a local file. */
 export type VideoQuestionSource =
 	| { kind: "youtube"; url: string; videoId: string; range?: VideoClipRange }
+	/** Downloaded to a temp file first, then asked like a local file. */
+	| { kind: "social"; post: SocialVideoPost }
 	| {
 			kind: "file";
 			absolutePath: string;
@@ -76,6 +86,9 @@ export type VideoQuestionSource =
 			durationSec: number | undefined;
 			range?: VideoClipRange;
 	  };
+
+/** A source whose video Gemini can receive as is. */
+type AttachableSource = Exclude<VideoQuestionSource, { kind: "social" }>;
 
 /** Video-capable model selected for an explicit video question. */
 export interface ResolvedVideoQuestionModel {
@@ -100,6 +113,8 @@ export interface VideoQuestionDeps {
 	filePollIntervalMs?: number;
 	/** Interaction status poll interval. */
 	interactionPollMs?: number;
+	/** Social post resolution transports. */
+	social?: SocialVideoDeps;
 }
 
 const YOUTUBE_ID_RE = /^[A-Za-z0-9_-]{11}$/;
@@ -158,6 +173,19 @@ export function splitYouTubeQuestionTarget(
 		question,
 		source: { kind: "youtube", url: `https://www.youtube.com/watch?v=${videoId}`, videoId, ...(range && { range }) },
 	};
+}
+
+/**
+ * Peel `q=<question>` from a YouTube link or an X, TikTok or Reddit post URL.
+ * Social posts take no clip window: their time parameters are ignored.
+ */
+export function splitVideoUrlQuestionTarget(
+	readPath: string,
+): { source: Extract<VideoQuestionSource, { kind: "youtube" | "social" }>; question: string } | null {
+	const youTube = splitYouTubeQuestionTarget(readPath);
+	if (youTube) return youTube;
+	const social = splitSocialVideoQuestionTarget(readPath);
+	return social && { source: { kind: "social", post: social.post }, question: social.question };
 }
 
 /**
@@ -262,7 +290,7 @@ function offset(seconds: number): string {
  */
 async function staticVideoPart(
 	model: Model<Api>,
-	source: VideoQuestionSource,
+	source: AttachableSource,
 	credential: string,
 	deps: VideoQuestionDeps,
 	cleanup: (() => Promise<void>)[],
@@ -319,7 +347,7 @@ async function staticVideoPart(
  * A local clip is cut before upload, so the model's clock restarts at 0:00; tell it where the
  * clip sits so its timestamps can be mapped back onto the full video.
  */
-function withClipOffsetNote(source: VideoQuestionSource, question: string): string {
+function withClipOffsetNote(source: AttachableSource, question: string): string {
 	if (source.kind !== "file" || !source.range || source.range.start === 0) return question;
 	const { start, end } = source.range;
 	return prompt.render(videoQuestionClipTemplate, {
@@ -338,6 +366,32 @@ function userTurnParts(payload: unknown): unknown[] | undefined {
 }
 
 /**
+ * The source as Gemini can receive it: a social post's video is downloaded to a
+ * temp file (removed through `cleanup`) and probed like a local video.
+ */
+async function attachableSource(
+	source: VideoQuestionSource,
+	cleanup: (() => Promise<void>)[],
+	signal: AbortSignal | undefined,
+	deps: VideoQuestionDeps,
+): Promise<AttachableSource> {
+	if (source.kind !== "social") return source;
+	const dir = await TempDir.create("@omp-video-social-");
+	cleanup.push(() => dir.remove());
+	const absolutePath = await resolveSocialVideo(source.post, dir.path(), FILES_API_MAX_BYTES, signal, deps.social);
+	const { size } = await fs.stat(absolutePath);
+	// Duration only steers long videos to agentic processing; a missing ffprobe just keeps them static.
+	const durationSec = await probeVideo(absolutePath, signal).then(
+		meta => meta.durationSec,
+		error => {
+			if (error instanceof VideoError) return undefined;
+			throw error;
+		},
+	);
+	return { kind: "file", absolutePath, sizeBytes: size, durationSec };
+}
+
+/**
  * Ask a video question and return the model's text answer. Long unclipped
  * videos go agentic on the Interactions API when an AI Studio key can serve
  * them; everything else is one static generateContent call on the resolved
@@ -346,7 +400,7 @@ function userTurnParts(payload: unknown): unknown[] | undefined {
 export async function askVideoQuestion(
 	session: ToolSession,
 	resolved: ResolvedVideoQuestionModel,
-	source: VideoQuestionSource,
+	requested: VideoQuestionSource,
 	question: string,
 	signal: AbortSignal | undefined,
 	deps: VideoQuestionDeps = {},
@@ -374,6 +428,7 @@ export async function askVideoQuestion(
 
 	const cleanup: (() => Promise<void>)[] = [];
 	try {
+		const source = await attachableSource(requested, cleanup, effectiveSignal, deps);
 		if (!source.range) {
 			const agenticModel = resolveAgenticModel(session, model, selectedPattern !== undefined);
 			if (agenticModel) {
@@ -482,7 +537,7 @@ type InteractionResource = typeof InteractionResourceSchema.infer;
 async function askAgentic(
 	session: ToolSession,
 	model: Model<Api>,
-	source: VideoQuestionSource,
+	source: AttachableSource,
 	question: string,
 	reasoning: string | undefined,
 	signal: AbortSignal | undefined,

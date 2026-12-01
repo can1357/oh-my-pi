@@ -61,6 +61,9 @@ async function writeResponseBody(
 	}
 }
 
+/** Thrown by {@link downloadFile} when the payload exceeds `maxBytes`; the partial file is already removed. */
+export class DownloadTooLargeError extends Error {}
+
 /** Options for {@link downloadFile}. */
 export interface DownloadFileOptions {
 	signal?: AbortSignal;
@@ -68,6 +71,10 @@ export interface DownloadFileOptions {
 	timeoutMs?: number;
 	/** Bytes written so far and the `Content-Length` total (undefined when the server omits it). */
 	onProgress?: (loaded: number, total: number | undefined) => void;
+	/** Refuse payloads larger than this, before the body when `Content-Length` announces it, else mid-stream. */
+	maxBytes?: number;
+	/** Request implementation; defaults to the global `fetch`. */
+	fetch?: (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 }
 
 /**
@@ -75,11 +82,11 @@ export interface DownloadFileOptions {
  * Transient failures (5xx, 408, 429, network errors) are retried within `timeoutMs`.
  */
 export async function downloadFile(url: string, dest: string, options: DownloadFileOptions = {}): Promise<void> {
-	const { signal, timeoutMs = TOOL_DOWNLOAD_TIMEOUT_MS, onProgress } = options;
+	const { signal, timeoutMs = TOOL_DOWNLOAD_TIMEOUT_MS, onProgress, maxBytes, fetch } = options;
 	const downloadSignal = ptree.combineSignals(signal, timeoutMs);
 	let response: Response;
 	try {
-		response = await fetchWithRetry(url, { signal: downloadSignal, maxAttempts: 4, maxDelayMs: 8_000 });
+		response = await fetchWithRetry(url, { signal: downloadSignal, maxAttempts: 4, maxDelayMs: 8_000, fetch });
 		if (!response.ok) {
 			throw new Error(`Failed to download: ${response.status}`);
 		} else if (!response.body) {
@@ -87,16 +94,23 @@ export async function downloadFile(url: string, dest: string, options: DownloadF
 		}
 		const length = Number(response.headers.get("content-length"));
 		const total = Number.isFinite(length) && length > 0 ? length : undefined;
+		const tooLarge = () => new DownloadTooLargeError(`Download exceeds ${maxBytes} bytes: ${url}`);
+		if (maxBytes !== undefined && total !== undefined && total > maxBytes) {
+			await response.body.cancel().catch(() => {});
+			throw tooLarge();
+		}
 		let loaded = 0;
 		await writeResponseBody(
 			dest,
 			response.body,
 			downloadSignal,
-			onProgress &&
-				(bytes => {
-					loaded += bytes;
-					onProgress(loaded, total);
-				}),
+			onProgress || maxBytes !== undefined
+				? bytes => {
+						loaded += bytes;
+						if (maxBytes !== undefined && loaded > maxBytes) throw tooLarge();
+						onProgress?.(loaded, total);
+					}
+				: undefined,
 		);
 	} catch (err) {
 		if (isAbortLikeError(err) || downloadSignal?.aborted) {

@@ -385,6 +385,25 @@ export async function runFfmpeg(args: string[], signal?: AbortSignal): Promise<v
 	if (exitCode !== 0) throw new VideoError(`ffmpeg failed (exit ${exitCode}): ${stderr.trim().slice(-300)}`);
 }
 
+let ytDlpBinary: string | null | undefined;
+
+/** The yt-dlp binary, looked up once per process; null when it is not installed. */
+export function findYtDlp(): string | null {
+	if (ytDlpBinary === undefined) {
+		ytDlpBinary = $which("yt-dlp") ?? $which("yt-dlp", { PATH: mediaBinaryFallbackPath() });
+	}
+	return ytDlpBinary;
+}
+
+/** Run yt-dlp with abort-aware process cleanup; resolves its stdout, throws a `VideoError` on failure. */
+export async function runYtDlp(binary: string, args: string[], signal?: AbortSignal): Promise<string> {
+	if (signal?.aborted) throw new VideoError("Video operation aborted.");
+	const child = Bun.spawn([binary, ...args], { stdout: "pipe", stderr: "pipe" });
+	const [stdout, stderr, exitCode] = await waitForMediaProcess(child, signal);
+	if (exitCode !== 0) throw new VideoError(`yt-dlp failed (exit ${exitCode}): ${stderr.trim().slice(-300)}`);
+	return stdout;
+}
+
 /**
  * Output heights tried, largest first, when a video must shrink to ride inline.
  * Gemini samples 1 frame/s at low media resolution by default, so a 1 fps

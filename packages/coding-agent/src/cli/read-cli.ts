@@ -21,7 +21,7 @@ import type { ToolSession } from "../tools";
 import { parseReadUrlTarget } from "../tools/fetch";
 import { wrapToolWithMetaNotice } from "../tools/output-meta";
 import { ReadTool, splitImageQuestionTarget } from "../tools/read";
-import { splitYouTubeQuestionTarget } from "../utils/video-question";
+import { splitVideoUrlQuestionTarget } from "../utils/video-question";
 import { renderError } from "../tools/tool-errors";
 import { parseXUrl } from "../web/x";
 
@@ -102,7 +102,7 @@ export async function runReadCommand(cmd: ReadCommandArgs): Promise<void> {
 		const urlTarget = parseReadUrlTarget(cmd.path);
 		if (
 			splitImageQuestionTarget(cmd.path).question ||
-			splitYouTubeQuestionTarget(cmd.path) ||
+			splitVideoUrlQuestionTarget(cmd.path) ||
 			(urlTarget && parseXUrl(urlTarget.path))
 		) {
 			authStorage ??= await discoverAuthStorage(undefined, { settings });
