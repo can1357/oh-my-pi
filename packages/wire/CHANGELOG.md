@@ -2,14 +2,15 @@
 
 ## [Unreleased]
 
-## [19.4.1] - 2026-12-01
-
 ### Added
 
 - Added `ShellTrace.formats`: the highlighting class of each command's output (`file:<ext>`, `diff`, `json`, `paths`, …), and `exitOneOk` for commands whose exit status 1 is not a failure ([#21299](https://github.com/can1357/oh-my-pi/pull/21299))
 - Added `origin_fd` on shell trace output events: the descriptor the bytes were written to before a merge such as `2>&1` ([#21066](https://github.com/can1357/oh-my-pi/pull/21066) by [@JustasMasiulis](https://github.com/JustasMasiulis))
-- Added an `interrupted` flag on `omp.assistant` blocks. It is set when a reply stops early, such as when it is aborted. Hosts can use it to treat the reply as unanswered and keep the preceding work open. An Esc interrupt does not show a label.
-- Added a `tool` field on `omp.tape.span` rows. It holds the raw name of the tool the span records, such as `read` or `bash`. Spans for results and job lifetimes don't include it.
+
+## [19.4.1] - 2026-12-01
+
+### Added
+
 - Added an `interrupted` flag on `omp.assistant` blocks. It's set when a reply stops early, for example when it's aborted. Hosts can use it to treat the reply as unanswered and keep the earlier work open. An Esc interrupt doesn't show a label.
 - Added a `tool` field on `omp.tape.span` rows. It holds the raw name of the tool the span records, such as `read` or `bash`. Spans for tool results and job lifetimes don't include it.
 
