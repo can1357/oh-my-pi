@@ -343,31 +343,56 @@ async fn wrappers_quote_names_as_coreutils_in_the_locale() {
 /// not (`xx_YY.UTF-8` exists nowhere): GNU's `setlocale(LC_ALL, "")` fails
 /// as a whole and leaves the C locale, so `env` and `timeout` quote as in
 /// C, as coreutils 9.7 does (measured). `LC_ALL` is empty, so each category
-/// is read from its own variable, then `LANG`; the last case names the
-/// missing locale in `LANG`, for every category left unnamed, and the first
-/// one, where every category loads, gets UTF-8 quotes. Failure mode: UTF-8
-/// quotes decided by `LC_CTYPE` alone.
+/// is read from its own variable, then `LANG`. Each case names every
+/// category itself, so none comes from the environment running the test (a
+/// missing `LC_TIME` there): the first case names `C.UTF-8` for all of them
+/// and gets UTF-8 quotes, the next two one missing category among them, and
+/// the last names only `LC_CTYPE`, empties the rest, and names the missing
+/// locale in `LANG`, which then stands for every other category. Failure
+/// mode: UTF-8 quotes decided by `LC_CTYPE` alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wrappers_quote_in_c_when_a_category_does_not_load() {
 	const MISSING: &str = "xx_YY.UTF-8";
+	/// The categories `setlocale(LC_ALL, "")` loads: POSIX's six and glibc's
+	/// six more.
+	const CATEGORIES: [&str; 12] = [
+		"LC_CTYPE",
+		"LC_NUMERIC",
+		"LC_TIME",
+		"LC_COLLATE",
+		"LC_MONETARY",
+		"LC_MESSAGES",
+		"LC_PAPER",
+		"LC_NAME",
+		"LC_ADDRESS",
+		"LC_TELEPHONE",
+		"LC_MEASUREMENT",
+		"LC_IDENTIFICATION",
+	];
 	if !locale_loads("C.UTF-8") || locale_loads(MISSING) {
 		eprintln!("skipping: needs C.UTF-8 and a C library that refuses {MISSING}");
 		return;
 	}
 	let dir = tempfile::tempdir().unwrap();
-	for (vars, quoted) in [
-		([("LC_CTYPE", "C.UTF-8"), ("LANG", "C")], "‘é’"),
-		([("LC_CTYPE", "C.UTF-8"), ("LC_TIME", MISSING)], "'\\303\\251'"),
-		([("LC_CTYPE", "C.UTF-8"), ("LC_MESSAGES", MISSING)], "'\\303\\251'"),
-		([("LC_CTYPE", "C.UTF-8"), ("LANG", MISSING)], "'\\303\\251'"),
+	// Every category's value but `LC_CTYPE`'s; `LANG`; then the case's own.
+	for (others, lang, own, quoted) in [
+		("C.UTF-8", "", None, "‘é’"),
+		("C.UTF-8", "", Some(("LC_TIME", MISSING)), "'\\303\\251'"),
+		("C.UTF-8", "", Some(("LC_MESSAGES", MISSING)), "'\\303\\251'"),
+		("", MISSING, None, "'\\303\\251'"),
 	] {
-		let mut s = session_in(dir.path(), &[("LC_ALL", ""), ("P", "é"), vars[0], vars[1]]);
+		let mut vars = vec![("LC_ALL", ""), ("P", "é"), ("LANG", lang)];
+		vars.extend(CATEGORIES.map(|category| (category, others)));
+		vars.push(("LC_CTYPE", "C.UTF-8"));
+		vars.extend(own);
+		let mut s = session_in(dir.path(), &vars);
 		for (command, status, said) in [
 			("env \"$P\"", 127, format!("env: {quoted}: No such file or directory\n")),
 			("timeout \"$P\" true", 125, format!("timeout: invalid time interval {quoted}\n")),
 		] {
 			let ran = run(&mut s, command).await;
-			assert_eq!((ran.status, ran.stderr), (status, said), "{vars:?} {command}");
+			let case = format!("other categories {others:?}, LANG={lang:?}, {own:?}: {command}");
+			assert_eq!((ran.status, ran.stderr), (status, said), "{case}");
 		}
 	}
 }
