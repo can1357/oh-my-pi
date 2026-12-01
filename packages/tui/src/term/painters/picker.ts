@@ -356,7 +356,7 @@ export function actionHint(actions: readonly TspPickerAction[] | undefined): str
 
 /** Draw keycaps in the theme's symbol preset, preserving chords and alternative keys. */
 export function keyCapsFor(theme: Theme, keys: readonly string[]): string {
-	return formatKeyCaps(keys, { preset: theme.symbols.preset, platform: keyHintPlatform() });
+	return formatKeyCaps(keys, { preset: theme.symbols.preset, platform: keyHintPlatform(), symbols: theme.symbols });
 }
 
 /** Draw enabled picker action hints with keycaps in the theme's symbol preset. */

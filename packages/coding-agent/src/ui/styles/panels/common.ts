@@ -10,8 +10,8 @@ import { padTo, truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import type { TspKbdProps, TspSpan, TspText, TspTextProps } from "@oh-my-pi/pi-wire";
 import type { Keybinding } from "../../../config/keybindings/app-keybindings";
 import { canonicalKeyId } from "../../../config/keybindings/key-id";
-import { formatKeys, keyHintPlatform } from "@oh-my-pi/pi-tui/theme/keys";
-import { formatKeyHint, formatTooltipKey, keyLabel } from "../../keys/hints";
+import { formatKeys } from "@oh-my-pi/pi-tui/theme/keys";
+import { formatKeyHint, formatTooltipKey, keyLabel, themeKeyStyle } from "../../keys/hints";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
 
 /** The terminal-only facts (`term` prop) of `node`. */
@@ -77,7 +77,7 @@ export function selectNavGlyphs(theme?: Theme): string {
 
 /** Preset keycaps for fixed alternative keys, slash-separated. */
 export function keyLabels(theme: Theme, keys: readonly string[]): string {
-	return formatKeys(keys, { preset: theme.symbols.preset, platform: keyHintPlatform() });
+	return formatKeys(keys, themeKeyStyle(theme));
 }
 
 /** The glyphs of a `kbd`'s keys (`["alt", "i"]` → `⌥I`). */

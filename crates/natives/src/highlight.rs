@@ -175,12 +175,15 @@ pub struct HighlightColors {
 	pub deleted:     Option<Color>,
 }
 
-/// Language alias mappings: (aliases, target syntax name).
-/// Used for languages not in syntect's default set or with non-standard names.
+/// Language alias mappings: (aliases, target syntax name), checked before the
+/// grammars' own names and extensions: they pick a grammar where several claim
+/// the same name or extension, and name grammars whose names differ.
 const LANG_ALIASES: &[(&[&str], &str)] = &[
 	(&["ts", "mts", "cts", "typescript"], "TypeScript"),
 	(&["tsx"], "TypeScriptReact"),
-	(&["js", "jsx", "javascript", "mjs", "cjs"], "JavaScript"),
+	// bat's set keeps syntect's old `JavaScript` beside `JavaScript (Babel)`;
+	// the old one never returns on deeply nested code (#21133).
+	(&["js", "jsx", "javascript", "mjs", "cjs"], "JavaScript (Babel)"),
 	(&["py", "python"], "Python"),
 	(&["rb", "ruby"], "Ruby"),
 	(&["jl", "julia"], "Julia"),
@@ -198,14 +201,14 @@ const LANG_ALIASES: &[(&[&str], &str)] = &[
 	(&["php"], "PHP"),
 	(&["sh", "bash", "zsh", "shell"], "Bash"),
 	(&["ps1", "powershell", "pwsh"], "PowerShell"),
-	(&["html", "htm", "vue", "svelte"], "HTML"),
+	(&["html", "htm"], "HTML"),
+	(&["vue"], "Vue Component"),
+	(&["svelte"], "Svelte"),
 	(&["astro"], "Astro"),
 	(&["css"], "CSS"),
 	(&["scss"], "SCSS"),
 	(&["sass"], "Sass"),
-	// No licensed Less grammar loads in syntect (the maintained one uses
-	// `extends`); SCSS shares its nesting, `//` comments and most syntax.
-	(&["less"], "SCSS"),
+	(&["less"], "Less"),
 	(&["json"], "JSON"),
 	(&["yaml", "yml"], "YAML"),
 	(&["toml"], "TOML"),
@@ -230,7 +233,8 @@ const LANG_ALIASES: &[(&[&str], &str)] = &[
 	(&["cmake", "cmakelists"], "CMake"),
 	(&["ini", "cfg", "conf", "config"], "INI"),
 	(&["diff", "patch"], "Diff"),
-	(&["gitignore", "gitattributes", "gitmodules"], "Git Ignore"),
+	(&["gitignore", "gitmodules"], "Git Ignore"),
+	(&["gitattributes"], "Git Attributes"),
 ];
 
 /// Find syntax name from alias table using case-insensitive comparison.
@@ -352,21 +356,14 @@ fn scope_to_color_index(scope: &ScopeStack) -> usize {
 
 /// Find the appropriate syntax for a language name.
 fn find_syntax<'a>(ss: &'a SyntaxSet, lang: &str) -> Option<&'a SyntaxReference> {
-	// Direct name/token match (syntect APIs are case-insensitive)
-	if let Some(syn) = ss.find_syntax_by_token(lang) {
-		return Some(syn);
+	if let Some(alias) = find_alias(lang) {
+		return ss
+			.find_syntax_by_name(alias)
+			.or_else(|| ss.find_syntax_by_token(alias));
 	}
-
-	// Extension-based match
-	if let Some(syn) = ss.find_syntax_by_extension(lang) {
-		return Some(syn);
-	}
-
-	// Alias lookup for languages not in syntect's default set
-	let alias = find_alias(lang)?;
-
-	ss.find_syntax_by_name(alias)
-		.or_else(|| ss.find_syntax_by_token(alias))
+	// Name or extension (syntect's token lookup is case-insensitive).
+	ss.find_syntax_by_token(lang)
+		.or_else(|| ss.find_syntax_by_extension(lang))
 }
 
 /// Highlight code and return ANSI-colored lines.
@@ -668,21 +665,29 @@ impl HighlightStream {
 	/// Highlight the next chunk and advance parser state.
 	#[napi]
 	pub fn push(&mut self, chunk: JsString) -> Result<String> {
-		let chunk = js::utf8(chunk)?;
-		let Some((parse_state, scope_stack)) = self.state.as_mut() else {
-			return Ok(chunk.to_owned());
-		};
-		let mut result = String::with_capacity(chunk.len() * 2);
-		highlight_into(
-			&chunk,
-			&SYNTAX_SET,
-			parse_state,
-			scope_stack,
-			&palette(&self.colors),
-			&mut result,
-		);
-		Ok(result)
+		Ok(highlight_chunk(&js::utf8(chunk)?, &mut self.state, &self.colors))
 	}
+
+	/// Highlight a provisional tail without consuming it. The next push still
+	/// starts at the last committed line, even if the provisional line opened a
+	/// string or comment.
+	#[napi]
+	pub fn preview(&self, chunk: JsString) -> Result<String> {
+		Ok(highlight_chunk(&js::utf8(chunk)?, &mut self.state.clone(), &self.colors))
+	}
+}
+
+fn highlight_chunk(
+	chunk: &str,
+	state: &mut Option<(ParseState, ScopeStack)>,
+	colors: &HighlightColors,
+) -> String {
+	let Some((parse_state, scope_stack)) = state else {
+		return chunk.to_owned();
+	};
+	let mut result = String::with_capacity(chunk.len() * 2);
+	highlight_into(chunk, &SYNTAX_SET, parse_state, scope_stack, &palette(colors), &mut result);
+	result
 }
 
 /// Check if a language resolves to a grammar (by name, extension or alias),
@@ -852,6 +857,27 @@ mod tests {
 		}
 	}
 
+	/// Regression (#21133): unclosed `test('…', async () => {` lines nested
+	/// syntect's old JavaScript grammar past its stack cap, where it grew the
+	/// stack without consuming input and `highlightCode` never returned.
+	#[test]
+	fn deeply_nested_javascript_returns() {
+		let code = ["test('example', async () => {"; 20].join("\n");
+		let input = code.clone();
+		let (tx, rx) = std::sync::mpsc::channel();
+		std::thread::spawn(move || {
+			let _ = tx.send(highlight_code_impl(&input, Some("javascript"), &test_colors()));
+		});
+		let out = rx
+			.recv_timeout(std::time::Duration::from_secs(10))
+			.expect("highlighting nested JavaScript did not return");
+		let first = out.lines().next().unwrap();
+		assert!(first.contains("<s>"), "shallow lines lost highlighting: {first}");
+		let plain = ["<c>", "<k>", "<f>", "<v>", "<s>", "<n>", "<t>", "<o>", "<p>", "\x1b[39m"]
+			.iter()
+			.fold(out, |text, marker| text.replace(marker, ""));
+		assert_eq!(plain, code);
+	}
 	/// Regression: code inside a Python f-string's `{…}` painted as string.
 	/// The grammar clears the `string` scope there (a `Clear` op, which was
 	/// dropped) and keeps `meta.string` around the whole literal (which counted
