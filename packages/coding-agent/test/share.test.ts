@@ -164,7 +164,18 @@ describe("buildShareSnapshot", () => {
 		const entries = [
 			entry("bookmark", { type: "label", targetId: "file", label: `bookmark ${secret}` }),
 			message("file", { role: "fileMention", files: [{ path: `/home/${secret}/.env`, content: `KEY=${secret}` }] }),
-			messageEntry("user", "file", `the token is ${secret}, keep safe`),
+			message(
+				"user",
+				{
+					role: "user",
+					content: `ask <model agent="m1" name="helper"/>: the token is ${secret}`,
+					modelMentionInput: {
+						draft: `ask ^a/x: the token is ${secret}`,
+						mentions: [{ agent: "m1", name: "helper", selector: "a/x" }],
+					},
+				},
+				"file",
+			),
 		];
 		const header = { cwd: `/home/${secret}/proj`, previousSessionFiles: [`/home/${secret}/old/session.jsonl`] };
 		const source = JSON.stringify({ entries, header });

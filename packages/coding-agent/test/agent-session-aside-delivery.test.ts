@@ -914,7 +914,7 @@ describe("AgentSession aside delivery", () => {
 		async method => {
 			const { mock } = await queueWhileBusy(async session => {
 				await queueMentionVia[method](session, "delegate to ^openai/gpt-test");
-				expect(session.getSessionAgents().map(agentDef => agentDef.name)).toContain("m1");
+				expect(session.getSessionAgents().map(agentDef => agentDef.name)).not.toContain("m1");
 			});
 			expectAnnouncedMention(mock.calls, "delegate to");
 		},
@@ -998,7 +998,7 @@ describe("AgentSession aside delivery", () => {
 		const run = session.prompt("go", { streamingBehavior: "followUp", followUps: ["delegate to ^openai/gpt-test"] });
 		try {
 			await started.promise;
-			expect(session.getSessionAgents().map(agentDef => agentDef.name)).toContain("m1");
+			expect(session.getSessionAgents().map(agentDef => agentDef.name)).not.toContain("m1");
 		} finally {
 			release.resolve();
 		}

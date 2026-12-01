@@ -258,6 +258,22 @@ describe("session exit diagnostics", () => {
 		expect(describePendingToolCalls(sm.getBranch())).toBeUndefined();
 	});
 
+	it("does not restore a pending tool call from before /clear", () => {
+		const sm = turn();
+		sm.appendCustomEntry(TOOL_EXECUTION_START_CUSTOM_TYPE, PENDING);
+		sm.appendResetBoundary();
+		appendExit(sm);
+
+		const cleared = sm.getBranch();
+		expect(hasRestorableTurn(cleared)).toBe(false);
+		expect(describePendingToolCalls(cleared)).toBeUndefined();
+		expect(createInterruptedToolResults(cleared, "fork")).toEqual([]);
+		expect(createInterruptedTurnAbortMessage(cleared)).toBeUndefined();
+
+		sm.appendMessage({ role: "user", content: "new request", timestamp: Date.now() });
+		expect(hasRestorableTurn(sm.getBranch())).toBe(true);
+	});
+
 	it("reconstructs an abnormal process-exit tail as one terminal aborted assistant message", () => {
 		const sm = turn();
 		sm.appendMessage(toolResult("toolu_repro", "bash", "partial result stays in history"));

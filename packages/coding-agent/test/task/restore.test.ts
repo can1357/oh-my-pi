@@ -31,6 +31,9 @@ const cutOff: Message[] = [
 		stopReason: "toolUse",
 	}),
 ];
+const spawn = (id: string) =>
+	assistant({ content: [{ type: "toolCall", id, name: "task", arguments: {} }], stopReason: "toolUse" });
+
 /** A turn that ended on the model's own answer. */
 const finished: Message[] = [{ role: "user", content: "work", timestamp: Date.now() }, assistant({})];
 
@@ -138,6 +141,7 @@ describe("restoreSession (omp --restore)", () => {
 		await writeSubagent(mainFile, cwd, "Cut", cutOff, "scout");
 		await writeSubagent(mainFile, cwd, "Done", finished);
 		const killed = await writeSubagent(mainFile, cwd, "Killed", cutOff);
+		await writeSubagent(killed, cwd, "Kid", cutOff);
 		await Bun.write(getAgentTombstonePath(killed), "");
 		recordSessionActivation(main);
 		await main.ensureOnDisk();
@@ -266,6 +270,66 @@ describe("restoreSession (omp --restore)", () => {
 		await active.close();
 	});
 
+	/** Restore a real journal with only the child model work replaced. */
+	async function restoreFresh(main: SessionManager) {
+		manager = new AsyncJobManager({});
+		const run = vi
+			.spyOn(executorModule, "runSubagentFollowUpTurn")
+			.mockImplementation(async ({ id }) => taskResult(id, id, { task: `${id} task`, output: "restored" }));
+		try {
+			const session = {
+				sessionManager: main,
+				asyncJobManager: manager,
+				settings: Settings.isolated(),
+				restoreInterruptedTurn: async () => false,
+			} as unknown as AgentSession;
+			expect((await restoreSession(session)).subagents).toEqual(["Fresh"]);
+			await manager.getJob("Fresh")!.promise;
+			expect(run.mock.calls.map(([options]) => options.id)).toEqual(["Fresh"]);
+		} finally {
+			await main.close();
+		}
+	}
+
+	it.each(["sibling", "clear"])("does not revive work from a discarded %s, including its children", async cut => {
+		tempDir = TempDir.createSync("@pi-restore-cut-");
+		const cwd = tempDir.path();
+		setSystemTime(new Date("2026-10-09T00:00:00Z"));
+		const main = SessionManager.create(cwd, path.join(cwd, "sessions"));
+		recordSessionActivation(main);
+		const rootFile = main.getSessionFile()!;
+		setSystemTime(new Date("2026-10-09T00:01:00Z"));
+		const pivot = main.appendMessage(cutOff[0]!);
+		main.appendMessage(spawn("removed"));
+		const removed = await writeSubagent(rootFile, cwd, "Cut", cutOff, undefined, "removed");
+		await writeSubagent(removed, cwd, "Kid", cutOff);
+		if (cut === "clear") main.appendResetBoundary();
+		else main.branch(pivot);
+		main.appendMessage(spawn("retained"));
+		await writeSubagent(rootFile, cwd, "Fresh", cutOff, undefined, "retained");
+
+		recordSessionActivation(main);
+		await restoreFresh(main);
+	});
+
+	it("checks a finished parent's selected leaf before restoring its still-interrupted children", async () => {
+		tempDir = TempDir.createSync("@pi-restore-child-leaf-");
+		const cwd = tempDir.path();
+		setSystemTime(new Date("2026-10-09T00:00:00Z"));
+		const main = SessionManager.create(cwd, path.join(cwd, "sessions"));
+		recordSessionActivation(main);
+		const rootFile = main.getSessionFile()!;
+		setSystemTime(new Date("2026-10-09T00:01:00Z"));
+		const parent = await writeSubagent(rootFile, cwd, "Done", [cutOff[0]!, spawn("kept"), assistant({})]);
+		const done = await SessionManager.open(parent);
+		done.appendMessageToBranch(spawn("discarded"), done.getLeafId());
+		await done.close();
+		await writeSubagent(parent, cwd, "Kid", cutOff, undefined, "discarded");
+		await writeSubagent(parent, cwd, "Fresh", cutOff, undefined, "kept");
+		recordSessionActivation(main);
+		await restoreFresh(main);
+	});
+
 	it("recovers a revived subagent when another process exits before its turn is written", async () => {
 		tempDir = TempDir.createSync("@pi-restore-revival-crash-");
 		const cwd = tempDir.path();
@@ -378,15 +442,18 @@ describe("restoreSession (omp --restore)", () => {
 		if (!mainFile) throw new Error("Expected a persisted session file");
 		await writeSubagent(mainFile, cwd, "Cut", cutOff);
 		recordSessionActivation(main);
-		await main.close();
 
 		manager = new AsyncJobManager({});
 		const session = {
-			sessionManager: { getSessionFile: () => mainFile, getEntries: () => main.getEntries() },
+			sessionManager: main,
 			asyncJobManager: manager,
 			restoreInterruptedTurn: async () => true,
 		} as unknown as AgentSession;
 
-		expect(await restoreSession(session)).toEqual({ turn: true, subagents: [] });
+		try {
+			expect(await restoreSession(session)).toEqual({ turn: true, subagents: [] });
+		} finally {
+			await main.close();
+		}
 	});
 });

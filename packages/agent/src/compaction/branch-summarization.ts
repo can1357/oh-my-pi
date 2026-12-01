@@ -119,12 +119,15 @@ export interface GenerateBranchSummaryOptions {
 export function collectEntriesForBranchSummary(
 	session: ReadonlySessionManager,
 	oldLeafId: string | null,
-	targetId: string,
+	targetId: string | null,
 ): CollectEntriesResult {
 	// If no old position, nothing to summarize
 	if (!oldLeafId) {
 		return { entries: [], commonAncestorId: null };
 	}
+
+	// Rewinding before the first request abandons the entire active path.
+	if (targetId === null) return { entries: session.getBranch(oldLeafId), commonAncestorId: null };
 
 	// Find common ancestor (deepest node that's on both paths)
 	const oldPath = new Set(session.getBranch(oldLeafId).map(e => e.id));

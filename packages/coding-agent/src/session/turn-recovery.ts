@@ -3758,7 +3758,13 @@ export class TurnRecovery {
 		// A restored session omits the failed turn (and its synthetic results)
 		// from provider context, so — mirroring retry() — the persisted display
 		// transcript decides whether a retryable tool-call tail exists.
-		return abortedToolCallTail(this.#host.sessionManager.buildSessionContext({ transcript: true }).messages);
+		return abortedToolCallTail(this.#retryTranscript());
+	}
+
+	/** A failed turn may be absent from provider context, but one before /clear is not retryable. */
+	#retryTranscript(): AgentMessage[] {
+		return this.#host.sessionManager.buildSessionContext({ transcript: true, collapseCompactedHistory: true })
+			.messages;
 	}
 	/**
 	 * Manually retry the last failed assistant turn.
@@ -3814,8 +3820,7 @@ export class TurnRecovery {
 			// A restored session already dropped the failed assistant turn (and its
 			// paired synthetic tool results) from provider context, so the persisted
 			// display transcript is the source of truth for a retryable failed tail.
-			const transcriptMessages = this.#host.sessionManager.buildSessionContext({ transcript: true }).messages;
-			if (retryableAssistantTurnEnd(transcriptMessages) === undefined) return false;
+			if (retryableAssistantTurnEnd(this.#retryTranscript()) === undefined) return false;
 			// The boundary is already gone from active context; when the intact
 			// failed batch is still the tail, replay the tools directly.
 			const replayStart = replayTools ? toolReplayStart(messages) : undefined;

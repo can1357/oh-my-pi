@@ -99,13 +99,28 @@ const tag = (agent: string, name: string) => `<model agent="${agent}" name="${na
 const isCustom = (type: string) => (message: AgentMessage) => message.role === "custom" && message.customType === type;
 const isNotice = isCustom("session-agent-notice");
 
+/** Simulate an expanded user request reaching the transcript, as opposed to merely reserving its name. */
+function record(text: string): string {
+	const expanded = mentions.expandMentions(text);
+	const message = {
+		role: "user" as const,
+		content: expanded.text,
+		timestamp: Date.now(),
+		modelMentionInput: expanded.modelMentionInput,
+	};
+	session.appendMessage(message);
+	mentions.record(message);
+	return expanded.text;
+}
+
 describe("model mentions", () => {
 	// Inherited parent agents stay available and reserve their pseudonyms (m1), so the new mention is m2.
 	test("only user prompts authorize model agents, announced once via a hidden notice", async () => {
-		const { agent, agentSession } = createSession(["Synthetic done", "User done", "Continued"], {
+		const { agent, agentSession } = createSession(["Synthetic done", "Agent done", "User done", "Continued"], {
 			inheritedSessionAgents: [{ ...getBundledAgent("task")!, name: "m1", model: ["a/x"] }],
 		});
 		await agentSession.prompt("ask ^b/y", { synthetic: true });
+		await agentSession.prompt("agent asks ^c/w", { attribution: "agent" });
 		expect(agentSession.modelMentions).toEqual([]);
 		await agentSession.prompt("ask ^b/y");
 		expect(agentSession.modelMentions).toEqual([{ agent: "m2", selector: "b/y", name: "Y" }]);
@@ -132,19 +147,51 @@ describe("model mentions", () => {
 	])("user-invoked skill arguments authorize model agents $mode", async ({ queueOnly }) => {
 		const { agent, agentSession } = createSession(["Done"]);
 		const built = await agentSession.buildUserSkillPrompt(await createTaggedSkill(), { args: "ask ^b/y to help" });
+		expect(agentSession.getSessionAgents()).toEqual([]);
 		const image = { type: "image" as const, mimeType: "image/png", data: "aGVsbG8=" };
 		const content = queueOnly ? [{ type: "text" as const, text: built.message }, image] : built.message;
 		await agentSession.promptCustomMessage(
 			{ customType: SKILL_PROMPT_MESSAGE_TYPE, content, display: true, details: built.details, attribution: "user" },
 			queueOnly ? { streamingBehavior: "steer", queueOnly } : undefined,
 		);
-		expect(readModelMentions(session.getBranch())).toEqual([{ agent: "m1", selector: "b/y", name: "Y" }]);
+		if (queueOnly) expect(readModelMentions(session.getBranch())).toEqual([]);
 		expect(built.message).toContain(`User: ask ${tag("m1", "Y")} to help`);
 		expect(built.message).toContain("Skill body: ^c/w");
 		const messages = queueOnly ? agent.peekSteeringQueue() : agent.state.messages;
 		const skill = messages.find(isCustom(SKILL_PROMPT_MESSAGE_TYPE));
 		expect(skill?.role === "custom" && skill.content).toEqual(content);
 		expect(messages.some(isNotice)).toBe(true);
+		await agentSession.waitForIdle();
+		expect(readModelMentions(session.getBranch())).toEqual([{ agent: "m1", selector: "b/y", name: "Y" }]);
+	});
+
+	test("withdrawing shared and unshared queued mentions grants only the one a retained request delivers", async () => {
+		const { agentSession } = createSession(["Done"]);
+		await agentSession.withQueueDrainPaused(async () => {
+			await agentSession.followUp("first ^a/x");
+			await agentSession.followUp("keep ^a/x");
+			await agentSession.followUp("remove ^b/y");
+			expect(agentSession.takeQueuedMessage("first ^a/x", "followUp")?.text).toBe("first ^a/x");
+			expect(agentSession.removeQueuedMessage("remove ^b/y", "followUp")).toBe(true);
+			expect(agentSession.modelMentions).toEqual([]);
+			expect(readModelMentions(session.getBranch())).toEqual([]);
+		});
+		await agentSession.waitForIdle();
+		expect(agentSession.modelMentions.map(mention => mention.selector)).toEqual(["a/x"]);
+		expect(agentSession.modelMentions).toEqual(readModelMentions(session.getBranch()));
+	});
+
+	test("rewinding a tagged request revokes the grant and restores its original effort spelling for retry", async () => {
+		const { agentSession } = createSession(["Tagged", "Retried"]);
+		const text = "ask ^d/r:hi, please";
+		await agentSession.prompt(text);
+		const entry = agentSession.getUserMessagesForBranching().at(-1)!;
+		const { selectedText } = await agentSession.branch(entry.entryId);
+		expect(selectedText).toBe(text);
+		expect(agentSession.getSessionAgents()).toEqual([]);
+		expect(readModelMentions(session.getBranch())).toEqual([]);
+		await agentSession.prompt(selectedText);
+		expect(agentSession.modelMentions.map(mention => mention.selector)).toEqual(["d/r:high"]);
 	});
 
 	test("a canceled RPC skill never authorizes its tagged model", async () => {
@@ -166,14 +213,36 @@ describe("model mentions", () => {
 		expect(readModelMentions(session.getBranch())).toEqual([]);
 	});
 
+	test("a legacy definition requires a retained user reference, not agent or skill body text", () => {
+		const mention = { agent: "m1", selector: "b/y", name: "Y" };
+		const body = `Delegate to ${tag("m1", "Y")}`;
+		session.appendCustomEntry(MODEL_MENTION_ENTRY_TYPE, mention);
+		session.appendMessage({ role: "user", attribution: "agent", content: body, timestamp: 1 });
+		session.appendCustomMessageEntry(
+			SKILL_PROMPT_MESSAGE_TYPE,
+			body,
+			true,
+			{ name: "review", args: "check this" },
+			"user",
+		);
+		expect(readModelMentions(session.getBranch())).toEqual([]);
+		session.appendCustomMessageEntry(
+			SKILL_PROMPT_MESSAGE_TYPE,
+			body,
+			true,
+			{ name: "review", args: "ask ^b/y." },
+			"user",
+		);
+		expect(readModelMentions(session.getBranch())).toEqual([mention]);
+	});
+
 	test("registers only exact in-scope selectors, keeps punctuation outside, and reuses pseudonyms", () => {
 		const scoped = mentionRegistry(SessionManager.inMemory(), () => [models[1]]);
-		expect(scoped.expandMentions("^a/x ^b/y a^b/y")).toBe(`^a/x ${tag("m1", "Y")} a^b/y`);
-		expect(mentions.expandMentions("ask ^a/x, then ^b/y. ignore ^nope/z")).toBe(
+		expect(scoped.expandMentions("^a/x ^b/y a^b/y").text).toBe(`^a/x ${tag("m1", "Y")} a^b/y`);
+		expect(record("ask ^a/x, then ^b/y. ignore ^nope/z")).toBe(
 			`ask ${tag("m1", "X One")}, then ${tag("m2", "Y")}. ignore ^nope/z`,
 		);
-		expect(mentions.expandMentions("^a/x")).toBe(tag("m1", "X One"));
-		expect(session.getBranch()).toHaveLength(2);
+		expect(record("^a/x")).toBe(tag("m1", "X One"));
 		expect(mentions.sessionAgents()[1].model).toEqual(["b/y"]);
 		expect(mentions.sessionAgents()[0].systemPrompt).toBe(getBundledAgent("task")!.systemPrompt);
 		const selectorOf = (agent: string) => mentions.mentions.find(mention => mention.agent === agent)?.selector;
@@ -185,8 +254,8 @@ describe("model mentions", () => {
 	test("registers a tagged effort once canonically, leaving levels a model cannot run literal; exact ids win", () => {
 		vi.spyOn(registry, "getAvailable").mockReturnValue([...models, model("a", "x,", "Comma")]);
 		const [high, base] = [tag("m1", "R One · high"), tag("m2", "R One")];
-		expect(mentions.expandMentions("^d/r:hi ^d/r ^d/r:auto ^d/r:high")).toBe(`${high} ${base} ${base} ${high}`);
-		expect(mentions.expandMentions("^d/r:minimal ^d/r:off ^a/x:high ^d/r:ma ^d/r:max ^a/x, ^a/x,,")).toBe(
+		expect(record("^d/r:hi ^d/r ^d/r:auto ^d/r:high")).toBe(`${high} ${base} ${base} ${high}`);
+		expect(record("^d/r:minimal ^d/r:off ^a/x:high ^d/r:ma ^d/r:max ^a/x, ^a/x,,")).toBe(
 			`^d/r:minimal ^d/r:off ^a/x:high ^d/r:ma ${tag("m3", "R Max")} ${tag("m4", "Comma")} ${tag("m4", "Comma")},`,
 		);
 		const [persisted] = readModelMentions(session.getBranch());
@@ -197,7 +266,8 @@ describe("model mentions", () => {
 	// Invalid entries: bad shapes, taken numbers/selectors, non-canonical levels, levels not matching the selector.
 	test("replays first valid entries, including tagged levels, and frees discarded branch numbers", () => {
 		const append = (data: unknown) => session.appendCustomEntry(MODEL_MENTION_ENTRY_TYPE, data);
-		const first = append({ agent: "m1", selector: "a/x", name: "X One" });
+		append({ agent: "m1", selector: "a/x", name: "X One" });
+		const first = session.appendMessage({ role: "user", content: tag("m1", "X One"), timestamp: 1 });
 		for (const data of [
 			null,
 			{ agent: "wrong", selector: "b/y", name: "Y" },
@@ -209,14 +279,15 @@ describe("model mentions", () => {
 			{ agent: "m2", selector: "d/r:high", name: "R One · high", thinkingLevel: "high" },
 		])
 			append(data);
+		session.appendMessage({ role: "user", content: tag("m2", "R One · high"), timestamp: 2 });
 		mentions.syncFromBranch();
-		expect(mentions.expandMentions("^d/r:hi ^c/w")).toBe(`${tag("m2", "R One · high")} ${tag("m3", "W Three")}`);
+		expect(record("^d/r:hi ^c/w")).toBe(`${tag("m2", "R One · high")} ${tag("m3", "W Three")}`);
 		expect(mentions.mentions.map(mention => mention.thinkingLevel)).toEqual([undefined, Effort.High, undefined]);
 		session.branch(first);
 		mentions.syncFromBranch();
-		expect(mentions.expandMentions("^c/w")).toBe(tag("m2", "W Three"));
+		expect(record("^c/w")).toBe(tag("m2", "W Three"));
 		session.resetLeaf();
 		mentions.syncFromBranch();
-		expect(mentions.expandMentions("^b/y")).toBe(tag("m1", "Y"));
+		expect(record("^b/y")).toBe(tag("m1", "Y"));
 	});
 });

@@ -180,6 +180,37 @@ describe("AgentSession.fork(entryId)", () => {
 		},
 	);
 
+	it.each(["original answer", "unanswered"])(
+		"keeps the active %s when the batch has a later sibling answer",
+		async state => {
+			const { session } = await createSeededSession();
+			const manager = session.sessionManager;
+			const batch = manager.appendMessage({
+				...assistantMsg("asking"),
+				content: [{ type: "toolCall", id: "question", name: "ask", arguments: {} }],
+				stopReason: "toolUse",
+			});
+			const answer = (text: string) =>
+				manager.appendMessage({
+					role: "toolResult",
+					toolCallId: "question",
+					toolName: "ask",
+					content: [{ type: "text", text }],
+					isError: false,
+					timestamp: Date.now(),
+				});
+			const original = answer("original answer");
+			manager.branch(batch);
+			const abandoned = answer("abandoned answer");
+			manager.branch(state === "unanswered" ? batch : original);
+
+			expect(await session.fork(batch)).toBe(true);
+
+			expect(manager.getEntry(abandoned)).toBeUndefined();
+			expect(manager.getEntry(original) !== undefined).toBe(state !== "unanswered");
+		},
+	);
+
 	it.each([
 		["the assistant tool-call message", "batch"],
 		["a mid-batch tool result", "firstResult"],

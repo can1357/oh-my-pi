@@ -709,7 +709,8 @@ describe("persisted subagent revival", () => {
 			scopedModels: () => models,
 		});
 		mentions.syncFromBranch();
-		mentions.expandMentions("^mock/mentioned");
+		const expanded = mentions.expandMentions("^mock/mentioned");
+		mentions.record({ role: "user", content: expanded.text, timestamp: 1, ...expanded });
 		return mentions.sessionAgents();
 	}
 

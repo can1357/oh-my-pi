@@ -33,9 +33,9 @@ import {
 	hasRestorableTurn,
 	SESSION_ACTIVATION_CUSTOM_TYPE,
 } from "../session/exit-diagnostics";
-import type { PersistedSessionInit, SessionEntry } from "../session/session-entries";
-import { extractSessionInit } from "../session/session-manager";
-import { collectSubSessions } from "../session/sub-sessions";
+import type { PersistedSessionInit, SessionEntry, SessionHeader } from "../session/session-entries";
+import { extractSessionInit, SessionEntryIndex } from "../session/session-manager";
+import { collectSubSessions, type SubSession } from "../session/sub-sessions";
 import type { EventBus } from "../utils/event-bus";
 import { runSubagentFollowUpTurn, softRequestBudgetFor } from "./executor";
 import { persistedAgentDefinition, persistedAgentName } from "./persisted-revive";
@@ -45,7 +45,10 @@ import { cfgTaskMaxRuntimeMs } from "./settings";
 
 const SUBAGENT_REACTIVATION_CUSTOM_TYPE = "subagent_reactivation";
 
-function previousActivation(entries: readonly SessionEntry[]): { start: number; reactivated: Set<string> } | undefined {
+function previousActivation(
+	entries: readonly SessionEntry[],
+	branch: readonly SessionEntry[],
+): { start: number; reactivated: Set<string> } | undefined {
 	let current = false;
 	const reactivated = new Set<string>();
 	for (let index = entries.length - 1; index >= 0; index--) {
@@ -59,7 +62,13 @@ function previousActivation(entries: readonly SessionEntry[]): { start: number; 
 			const start = Date.parse(entry.timestamp);
 			return Number.isFinite(start) ? { start, reactivated } : undefined;
 		}
-		if (current && entry.customType === SUBAGENT_REACTIVATION_CUSTOM_TYPE && typeof entry.data === "string") {
+		if (
+			current &&
+			entry.customType === SUBAGENT_REACTIVATION_CUSTOM_TYPE &&
+			typeof entry.data === "string" &&
+			branch.includes(entry)
+		) {
+			// A reactivation on a discarded branch does not carry work into this one.
 			reactivated.add(entry.data);
 		}
 	}
@@ -127,6 +136,62 @@ function continuingOf(ownerId: string, revivals: readonly Revival[]): Continuing
 	return calls;
 }
 
+/** Resolve the child's journal exactly as its live session does, without opening a writer. */
+function activeChildBranch(sub: SubSession): readonly SessionEntry[] {
+	const { entries, leafId } = sub;
+	if (leafId === null) return [];
+	if (entries.at(-1)?.id === leafId && entries.every((entry, i) => entry.parentId === (entries[i - 1]?.id ?? null))) {
+		return entries;
+	}
+	const index = new SessionEntryIndex();
+	index.rebuild(entries);
+	return index.branchView();
+}
+
+type OwnsSpawn = (init: PersistedSessionInit, origin: string | undefined) => boolean;
+
+/** Which child spawns this owner's current conversation can still account for. */
+function spawnScope(
+	entries: readonly SessionEntry[],
+	branch: readonly SessionEntry[],
+	file: string,
+	header: SessionHeader | null,
+): OwnsSpawn {
+	const calls = new Set<string>();
+	const start = branch.findLastIndex(entry => entry.type === "reset_boundary") + 1;
+	let messages = 0;
+	for (let i = start; i < branch.length; i++) {
+		const entry = branch[i]!;
+		if (entry.type !== "message") continue;
+		messages++;
+		if (entry.message.role !== "assistant") continue;
+		for (const block of entry.message.content) if (block.type === "toolCall") calls.add(block.id);
+	}
+	// Legacy or speculative spawns can lack a persisted call. On a linear,
+	// uncut owner they still belong here; once history diverges, do not guess.
+	const uncut =
+		start === 0 &&
+		(entries.length === branch.length || entries.reduce((n, e) => n + Number(e.type === "message"), 0) === messages);
+	if (!uncut && calls.size > 0) {
+		// Some providers reuse call ids. An id present on both sides of the cut
+		// cannot prove which invocation spawned this child.
+		const kept = new Set<string>();
+		for (let i = start; i < branch.length; i++) kept.add(branch[i]!.id);
+		for (const entry of entries) {
+			if (entry.type !== "message" || entry.message.role !== "assistant" || kept.has(entry.id)) continue;
+			for (const block of entry.message.content) if (block.type === "toolCall") calls.delete(block.id);
+		}
+	}
+	return (init, origin) => {
+		if (init.parentToolCallId && calls.has(init.parentToolCallId)) return true;
+		if (!uncut) return false;
+		// A targeted fork also copies child artifacts from *after* its cut.
+		// A child without a matching call must actually originate in this file.
+		if (!origin) return !header?.parentSession;
+		return origin === header?.id || origin === file || header?.previousSessionFiles?.includes(origin) === true;
+	};
+}
+
 /**
  * Every subagent of `session` that its last process left mid-turn and that can go on
  * (see the module docs), parents before their children. None for a session without a file.
@@ -134,7 +199,9 @@ function continuingOf(ownerId: string, revivals: readonly Revival[]): Continuing
 async function findRevivals(session: AgentSession): Promise<Revival[]> {
 	const sessionFile = session.sessionManager.getSessionFile();
 	if (!sessionFile) return [];
-	const previous = previousActivation(session.sessionManager.getEntries());
+	const entries = session.sessionManager.getEntriesView();
+	const branch = session.sessionManager.getBranchView();
+	const previous = previousActivation(entries, branch);
 	if (previous === undefined) {
 		logger.debug("Previous session activation unknown; subagents not restored");
 		return [];
@@ -147,21 +214,35 @@ async function findRevivals(session: AgentSession): Promise<Revival[]> {
 	// Parents first: a child's result is delivered to its parent's session.
 	const keys = Object.keys(subSessions).sort((a, b) => a.split("/").length - b.split("/").length);
 	const revivals: Revival[] = [];
+	const owners = new Map<string | null, OwnsSpawn>();
+	owners.set(null, spawnScope(entries, branch, sessionFile, session.sessionManager.getHeader()));
+	const artifacts = sessionFile.slice(0, -".jsonl".length);
 	for (const key of keys) {
 		const sub = subSessions[key]!;
-		if (sub.aborted || !hasRestorableTurn(sub.entries)) continue;
-		const lastMessage = lastMessageTime(sub.entries);
-		if (lastMessage === undefined || (lastMessage <= previous.start && !previous.reactivated.has(sub.agentId))) {
-			continue;
-		}
+		const owner = owners.get(sub.parent);
+		if (!owner || sub.aborted) continue;
+		const active = activeChildBranch(sub);
 		const id = sub.agentId;
 		const ref = registry.get(id);
-		const init = extractSessionInit(sub.entries);
-		if (!ref?.sessionFile || ref.kind !== "sub" || !init || init.isolated) {
+		const init = extractSessionInit(active);
+		if (
+			!ref?.sessionFile ||
+			ref.kind !== "sub" ||
+			path.resolve(ref.sessionFile) !== path.resolve(artifacts, `${key}.jsonl`) ||
+			!init ||
+			init.isolated ||
+			!owner(init, sub.header?.parentSession)
+		) {
 			logger.debug("Interrupted subagent cannot be revived; not restored", { id });
 			continue;
 		}
-		revivals.push({ id, ref, sessionFile: ref.sessionFile, init, entries: sub.entries });
+		// A reachable, finished parent may still own an interrupted background
+		// child. A killed, isolated, missing or discarded parent cannot.
+		owners.set(key, spawnScope(sub.entries, active, ref.sessionFile, sub.header));
+		if (!hasRestorableTurn(active)) continue;
+		const lastMessage = lastMessageTime(active);
+		if (lastMessage === undefined || (lastMessage <= previous.start && !previous.reactivated.has(id))) continue;
+		revivals.push({ id, ref, sessionFile: ref.sessionFile, init, entries: active });
 	}
 	return revivals;
 }

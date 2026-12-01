@@ -88,6 +88,14 @@ describe("AgentSession eager task prelude", () => {
 		expect(texts.filter(text => text.includes(PROMPT))).toEqual([PROMPT]);
 	});
 
+	it("does not carry delegation instructions into a question replacing the first task", async () => {
+		const { session, mock } = create();
+		await session.prompt(PROMPT);
+		await session.branch(session.getUserMessagesForBranching()[0]!.entryId);
+		await session.prompt("what does the parser do?");
+		expect(request(mock, 1).texts).toEqual(["what does the parser do?"]);
+	});
+
 	it.each([
 		["a prompt ending with ?", "should I refactor the parser?", {}, {}],
 		["a prompt ending with !", "refactor the parser now!", {}, {}],

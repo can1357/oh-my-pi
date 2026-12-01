@@ -443,6 +443,28 @@ describe("AgentSession checkpoint rewind branch context", () => {
 		);
 	});
 
+	it.each(["pending", "completed"])("does not revive a %s checkpoint from before /clear on resume", async state => {
+		const { session, reload } = await createHarness(cycle());
+		await session.prompt("investigate with a checkpoint");
+		if (state === "pending") {
+			const checkpointEntry = session.sessionManager
+				.getBranch()
+				.find(
+					entry =>
+						entry.type === "message" &&
+						entry.message.role === "toolResult" &&
+						entry.message.toolName === "checkpoint",
+				);
+			session.sessionManager.branch(checkpointEntry!.id);
+		}
+		await session.resetSessionContext();
+
+		const resumed = await reload();
+		await expect(rewindToolFor(resumed).execute("after_clear", { report: "new findings" })).rejects.toThrow(
+			"No active checkpoint. Create a checkpoint before calling rewind.",
+		);
+	});
+
 	it.each([
 		["starting a new session", (session: AgentSession) => session.newSession()],
 		[

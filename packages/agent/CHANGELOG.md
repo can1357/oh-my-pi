@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Replacing a prompt can no longer reuse the discarded prompt in append-only context when the two messages have colliding hashes.
+
 ## [19.4.0] - 2026-11-30
 
 ### Changed

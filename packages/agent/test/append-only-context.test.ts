@@ -31,7 +31,7 @@ function makeTool(
 
 const OPTS = { intentTracing: false } as const;
 
-/** Partial message literal: syncMessages digests structural fields only. */
+/** Minimal provider message for exercising history rewrites. */
 const msg = (role: string, content: unknown, extra: Record<string, unknown> = {}) =>
 	({ role, content, ...extra }) as unknown as Message;
 
@@ -151,6 +151,13 @@ describe("StablePrefix", () => {
 		prompt.splice(0, 2, "Stable\u0000 appended in place");
 		expect(p.build(ctx, OPTS)).toBe(true);
 		expect(p.toContext().systemPrompt).toEqual(["Stable\u0000 appended in place"]);
+	});
+
+	it("replaces a system prompt even when its fingerprint collides", () => {
+		const prefix = new StablePrefix();
+		prefix.build(makeContext({ systemPrompt: ["Aa"] }), OPTS);
+		prefix.build(makeContext({ systemPrompt: ["BB"] }), OPTS);
+		expect(prefix.toContext().systemPrompt).toEqual(["BB"]);
 	});
 });
 
@@ -307,6 +314,7 @@ describe("message sync", () => {
 			1,
 		],
 		["a rewritten first message", [msg("user", "hello")], [msg("user", "world")], 0],
+		["a colliding replacement request", [msg("user", "read Aa.png")], [msg("user", "read BB.png")], 0],
 	])("keeps the byte-stable prefix across %s", (_name, original, rewritten, stable) => {
 		const mgr = syncedManager();
 		mgr.syncMessages(original);

@@ -1823,17 +1823,14 @@ export class SelectorController {
 				currentLeafId: realLeafId,
 				terminalHeight: untrack(this.ctx.shell.size).rows,
 				onSelect: async (entryId, options) => {
-					// Selecting the current leaf is normally a no-op (already there) —
-					// unless it's an `ask` toolResult, in which case the re-answer flow
-					// must still be allowed to reopen the picker even though the leaf
-					// doesn't move (chatgpt-codex review on #5895).
+					// A current user request still rewinds into the editor; a current ask can be re-answered.
 					if (entryId === realLeafId) {
 						const currentEntry = this.ctx.sessionManager.getEntry(entryId);
 						const currentIsAskResult =
 							currentEntry?.type === "message" &&
 							currentEntry.message.role === "toolResult" &&
 							currentEntry.message.toolName === "ask";
-						if (!currentIsAskResult) {
+						if (!currentIsAskResult && !(currentEntry && isUserRequestEntry(currentEntry))) {
 							done();
 							this.ctx.showStatus("Already at this point");
 							return;
@@ -1947,7 +1944,7 @@ export class SelectorController {
 							await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
 						}
 						await this.ctx.reloadTodos();
-						if (result.editorText && !this.ctx.composer.text().trim()) {
+						if (result.editorText !== undefined && !this.ctx.composer.text().trim()) {
 							this.ctx.composer.setDraft(result.editorText, result.editorImages);
 						}
 						this.ctx.showStatus("Navigated to selected point");
@@ -2008,6 +2005,8 @@ export class SelectorController {
 		// A root rewind (expected leaf null) empties the transcript but may leave
 		// components rendered before the first message stale — take the
 		// destructive replay instead.
+		// A prompt with earlier preludes lands farther back. Let the leaf check select a full
+		// replay in that case: a rendered row before the prompt may have been removed too.
 		const expectedLeafId = rewindsPastTarget ? target.parentId : targetId;
 		if (expectedLeafId === null) return undefined;
 		return {

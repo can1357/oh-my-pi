@@ -391,7 +391,7 @@ The original bare `/fork` uses `AgentSession.fork()`:
 - Like the whole-session fork, it is rejected while vibe mode is active.
 - `entryId` must be a `message` entry (user, assistant, or any other message role); anything else throws `Invalid entry ID for forking`.
 - It throws `SessionBusyError` while `AgentSession.isBusyForSnapshot` is true (a response is streaming, or user bash/eval, compaction, handoff, or retry work is running). The check runs before `session_before_branch`, again after it, and once more after pending bash output and session writes flush. That last check comes before anything of the old session is discarded (pending next-turn messages, async jobs, the auto-learn capture), so a refused fork leaves the session as it was. A prompt admitted during the remaining drain awaits is dropped by the prompt-generation bump at the cut, as for `branch()`. `/btw` branches use the same predicate.
-- When `entryId` sits inside an assistant tool-call batch (the assistant message, or a tool result answering it), the cut extends through the batch's recorded tool results, following the tree from `entryId` and stepping over lone non-message entries between results. A fork therefore never ends on tool calls whose results exist in the source session; calls that never got a result stay as they are.
+- When `entryId` sits inside an assistant tool-call batch, the fork keeps the batch's recorded results on the active branch, never a sibling answer or a result beyond the current leaf. For an entry outside the active branch, the fork follows only an unambiguous continuation. Selecting a particular result explicitly keeps that result.
 - The transition is the one `AgentSession.branch()` uses, cut at the resolved entry rather than before it: `session_before_branch` with reason `"fork"` (cancellable; `entryId` is the last kept entry, not a dropped one as for `branch()`), `SessionManager.createBranchedSession(leafId, { copyArtifacts: true })`, rebuilt agent messages, then `session_branch` with reason `"fork"`.
 - The new file keeps the root-to-entry path including the resolved entry, carries labels for kept entries, keeps the title, and sets `parentSession` to the previous session file. The whole artifact directory is copied in the background (including artifacts only cited by dropped entries), and the new session's artifact manager waits for the copy before allocating ids or resolving spills, so kept `local://N.log` references still resolve and new spills get fresh ids. As for the whole-session fork, the provider prompt-cache key is inherited from the previous header (or the previous session id) unless an explicit key is pinned; the same holds for `branch()`. A Task sibling cache candidate is not carried over.
 - Works in non-persistent mode (in-memory replacement), unlike the whole-session fork.
@@ -495,6 +495,10 @@ lifecycle teardown does for a revived agent's turn.
    rebuilds it from its transcript, the turn goes on as below, and the parent
    receives the result as the job's ordinary `async-result`, so a parent waiting on
    that job finds it again.
+   Restoration follows each parent's selected branch. It skips children spawned by
+   discarded turns and does not restore unfinished work from before `/clear`. Older
+   jobs without a recorded spawning call can still resume when their original
+   parent's conversation has not been cut.
 2. **Then the session's own turn** (`AgentSession.restoreInterruptedTurn`). A turn
    cut off without a `session_exit` record (a crash, SIGKILL or power loss records
    none) is first closed the way exit recovery closes one whose exit was recorded:

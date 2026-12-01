@@ -845,6 +845,10 @@ describe("queued user delivery policy", () => {
 			await held.started.promise;
 			expect([...agent.peekSteeringQueue(), ...agent.peekFollowUpQueue()]).toEqual([]);
 			await enqueue("queued after");
+			// Editing another pending message must not release the run's ownership of its
+			// dequeued input or of the context the extension prepared from that input.
+			await enqueue("edit me");
+			expect(session.removeQueuedMessage("edit me", queue)).toBe(true);
 
 			const restored = session.clearQueue({ forInterrupt: true });
 			const abort = session.abort();

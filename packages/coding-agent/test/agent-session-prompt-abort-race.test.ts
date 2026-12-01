@@ -95,6 +95,28 @@ describe("AgentSession prompt admission racing abort", () => {
 		expect(handled()).toBe(streaming ? 1 : 0);
 	});
 
+	it("keeps pending input and a still-normalizing image steer out of a new branch", async () => {
+		const { session, mock } = create([{ content: ["original answer"] }, { content: ["replacement answer"] }]);
+		await session.prompt("original");
+		const [{ entryId }] = session.getUserMessagesForBranching();
+		const normalization = holdImageNormalization();
+		await session.withQueueDrainPaused(async () => {
+			await session.followUp("abandoned follow-up");
+			const steer = session.steer("abandoned image", [IMAGE]);
+			await normalization.reached;
+			try {
+				expect((await session.branch(entryId)).cancelled).toBe(false);
+			} finally {
+				normalization.release();
+			}
+			await steer;
+		});
+		await session.prompt("replacement");
+		await session.waitForIdle();
+		expect(mock.calls).toHaveLength(2);
+		expect(JSON.stringify(mock.calls[1]!.context.messages)).not.toMatch(/abandoned|original/);
+	});
+
 	it("keeps the next prompt busy when an interrupted setup unwinds late", async () => {
 		const { session, modelRegistry } = create([{ content: ["done"] }]);
 		const setups = [hold(), hold()];

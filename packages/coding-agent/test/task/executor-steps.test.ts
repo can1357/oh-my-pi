@@ -129,6 +129,15 @@ describe("runSubprocess stepped spawns", () => {
 		expect(harness.prompts).toEqual([PROMPTS[0]]);
 		expect(`${result.output}\n${result.stderr}\n${result.error ?? ""}`).toContain("blocked: schema file missing");
 		expect(readStepProgress(harness.entries)?.sent).toBe(1);
+		// Clearing the child cancels the remaining steps too; a restarted child
+		// must not send STEP-TWO for a job it no longer has in context.
+		harness.entries.push({
+			type: "reset_boundary",
+			id: "clear",
+			parentId: null,
+			timestamp: new Date().toISOString(),
+		});
+		expect(readStepProgress(harness.entries)).toBeUndefined();
 	});
 
 	it("without yield, sends the next step after each final message and reports it to the spawner", async () => {

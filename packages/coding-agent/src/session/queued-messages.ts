@@ -3,6 +3,8 @@ import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
 import { MAGIC_KEYWORDS } from "../modes/magic-keywords";
 import type { RestoredQueuedMessage } from "./agent-session-types";
 import { type CustomMessage, readQueueChipText } from "./messages";
+import { modelMentionInput } from "./model-mentions";
+import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
 
 function queuedTextContent(message: AgentMessage): string | undefined {
 	if (!("content" in message)) return undefined;
@@ -101,7 +103,12 @@ export const SESSION_AGENT_NOTICE_TYPE = "session-agent-notice";
 
 /** Whether a hidden queued message is a companion of an adjacent user prompt. */
 export function isHiddenUserCompanion(message: AgentMessage): boolean {
-	if (message.role !== "custom" || message.display !== false) return false;
+	return message.role === "custom" && isUserCompanionNotice(message);
+}
+
+/** Shared by the pending queue and its on-disk representation. Visibility alone isn't ownership. */
+export function isUserCompanionNotice(message: Pick<CustomMessage, "customType" | "display" | "attribution">): boolean {
+	if (message.display !== false) return false;
 	if (message.customType === SESSION_AGENT_NOTICE_TYPE) return true;
 	return (
 		message.attribution === "user" &&
@@ -124,5 +131,11 @@ export function queueChipText(message: AgentMessage): string {
 
 /** Converts a queued user message to editor-restorable content. */
 export function toRestoredQueuedMessage(message: AgentMessage): RestoredQueuedMessage {
-	return { text: queueChipText(message), images: queuedImageContent(message) };
+	const draft =
+		message.role === "user"
+			? modelMentionInput(message)?.draft
+			: message.role === "custom"
+				? (readQueueChipText(message.details) ?? titleTextFromSkillPrompt(message))
+				: undefined;
+	return { text: draft ?? queueChipText(message), images: queuedImageContent(message) };
 }

@@ -168,6 +168,26 @@ describe("history:// protocol", () => {
 		);
 	});
 
+	it("shows an attachment's path only in the turn that supplied the image", async () => {
+		registerLive("HubAgent", [
+			userMessage("first ask"),
+			{
+				role: "custom",
+				customType: "image-attachment",
+				content: "attachment",
+				details: { path: "second.png", index: 1 },
+				display: false,
+				attribution: "user",
+				timestamp: 2,
+			},
+			{ role: "custom", customType: "tool-roster", content: "catalog", display: false, timestamp: 2 },
+			userMessage("second ask", 3),
+		]);
+		const router = InternalUrlRouter.instance();
+		expect((await router.resolve("history://HubAgent?turns=1")).content).not.toContain("second.png");
+		expect((await router.resolve("history://HubAgent?turns=2")).content).toContain("Image #1: second.png");
+	});
+
 	it("preserves the existing bare history://current named-agent route", async () => {
 		registerLive("current", [userMessage("named current transcript")]);
 

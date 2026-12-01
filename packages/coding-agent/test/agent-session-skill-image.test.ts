@@ -62,7 +62,7 @@ it("describes a pasted image in an idle user-invoked skill for the text-only mod
 	expect(session.messages.at(0)).toMatchObject({ role: "custom", content: [{ type: "text" }, { type: "image" }] });
 });
 
-it("drops an image-bearing skill when aborted while its image is normalized", async () => {
+it.each([false, true])("drops an image-bearing skill aborted during normalization (queued: %p)", async queueOnly => {
 	const { session, mock, visionCalls } = setup();
 	const started = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
@@ -73,11 +73,11 @@ it("drops an image-bearing skill when aborted while its image is normalized", as
 		return images;
 	});
 
-	const dispatched = session.promptCustomMessage(skill);
+	const dispatched = session.promptCustomMessage(skill, { queueOnly, streamingBehavior: "followUp" });
 	await started.promise;
 	await session.abort();
 	release.resolve();
-	await dispatched;
+	expect(await dispatched).toBe(false);
 	await session.waitForIdle();
 
 	expect(mock.calls).toHaveLength(0);

@@ -412,6 +412,21 @@ describe("AgentSession queued steer delivery", () => {
 		expect(hasQueuedAfterClear).toBe(false);
 	});
 
+	it("keeps only the retained agent handoff's image path on editor restore", async () => {
+		const { session, mock } = createSession(["initial", "handoff answer"]);
+		const handoffPath = "/tmp/handoff.png";
+		const restored = await runWithYield(session, async () => {
+			await session.followUp("removed screenshot", [PATH_PASTED_IMAGE]);
+			await session.followUp("agent handoff", [tagImageAttachmentSource(IMAGE, handoffPath, "image")], {
+				attribution: "agent",
+			});
+			return session.clearQueue();
+		});
+		expect(restored.followUp.map(message => message.text)).toEqual(["removed screenshot"]);
+		expect(sent(mock, 1)).toContain(handoffPath);
+		expect(sent(mock, 1)).not.toContain(IMAGE_SOURCE_PATH);
+	});
+
 	const imageDeliveries: Array<[string, (session: AgentSession) => Promise<unknown>]> = [
 		["a queued one-at-a-time follow-up", s => s.followUp(IMAGE_PROMPT, [PATH_PASTED_IMAGE])],
 		[

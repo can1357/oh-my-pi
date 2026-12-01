@@ -405,6 +405,8 @@ function redactShareMessage(
 			return {
 				...message,
 				providerPayload: undefined,
+				// The editable ^model draft can repeat secrets removed from the visible content.
+				modelMentionInput: undefined,
 				content: redactShareContent(o, message.content, sharedRegexSecretValues),
 			} as AgentMessage;
 		case "custom":

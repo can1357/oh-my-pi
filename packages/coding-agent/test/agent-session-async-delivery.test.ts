@@ -266,6 +266,22 @@ describe("AgentSession owner-routed async delivery", () => {
 		expect(contextText(mock)).toContain("QUEUED RESULT");
 	});
 
+	it("does not deliver a job from an abandoned tree branch to the replacement prompt", async () => {
+		const { mock, manager, sessionManager } = await startSession({ agentId: MAIN_AGENT_ID });
+		const id = sessionManager.appendMessage({ role: "user", content: "discard", timestamp: 1 });
+		const result = Promise.withResolvers<string>();
+		manager.register("bash", "discarded job", () => result.promise, { ownerId: MAIN_AGENT_ID });
+		try {
+			await session.navigateTree(id);
+		} finally {
+			result.resolve("DISCARDED_JOB_OUTPUT");
+		}
+		await settleOwnedJobs(manager);
+		await session.prompt("replacement");
+		expect(contextText(mock)).toContain("replacement");
+		expect(contextText(mock)).not.toContain("DISCARDED_JOB_OUTPUT");
+	});
+
 	it("records a finished /tan for the next prompt without waking the owner or relaying its report", async () => {
 		const { mock, manager } = await startSession({ agentId: MAIN_AGENT_ID });
 		manager.register("task", "/tan fix the flaky retry test", async () => "Fixed it. Next, run the migration.", {

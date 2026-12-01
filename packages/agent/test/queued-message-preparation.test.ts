@@ -631,6 +631,29 @@ describe("queued message preparation", () => {
 		expect(await deliverUnprepared(agent, mock)).toEqual(["retry failed commit"]);
 	});
 
+	it("does not strand a recorded companion when an interrupt lands between a batch's input events", async () => {
+		const { agent } = readySetup({ followUpMode: "all" });
+		const path = user("source: /private/screenshot.png");
+		const request = user("describe the screenshot");
+		const extra = user("prepared context");
+		agent.prepareQueuedMessages = () => ({ commit: () => [extra] });
+		let restored: AgentMessage[] | undefined;
+		agent.subscribe(event => {
+			if (event.type !== "message_end" || event.message !== path) return;
+			restored = agent.withdrawUndeliveredQueuedMessages().followUp;
+			agent.abort();
+		});
+		agent.followUp(path);
+		agent.followUp(request);
+		await agent.continue();
+		expect(restored).toEqual([]);
+		expect(userTexts(agent.state.messages)).toEqual([
+			"source: /private/screenshot.png",
+			"describe the screenshot",
+			"prepared context",
+		]);
+	});
+
 	it("withdrawn batches stay out of the aborted run but a later run records them", async () => {
 		// Esc between dequeue and the next model call: the aborted run records neither the withdrawn
 		// input nor its prepared context (in the transcript or in agent_end), yet the same message

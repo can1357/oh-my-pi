@@ -1280,6 +1280,11 @@ function convertOne(m: AgentMessage, interruptedNext: boolean): Message[] {
 			// Core roles share one transformer with agent-core —
 			// duplicating them here is how snapcompact frames once
 			// silently fell off the provider request.
+			if (m.role === "user" && "modelMentionInput" in m) {
+				// The original draft and delegation receipt are local transcript metadata.
+				const { modelMentionInput: _input, ...user } = m;
+				m = user;
+			}
 			const converted = convertMessageToLlm(m);
 			return converted ? [converted] : [];
 		}

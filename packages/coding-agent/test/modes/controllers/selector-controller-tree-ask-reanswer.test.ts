@@ -35,7 +35,7 @@ async function pick(message: object, entryId: string, navigateTreeResult: object
 	});
 	const order: string[] = [];
 	const ctx = {
-		composer: { text: () => "", setText: vi.fn() },
+		composer: { text: () => "", setDraft: vi.fn() },
 		showEditorAreaDialog: vi.fn((factory: () => unknown) => {
 			createRoot(factory);
 			return { node: {}, closed: false, close: vi.fn() };
@@ -61,10 +61,20 @@ async function pick(message: object, entryId: string, navigateTreeResult: object
 }
 
 describe("SelectorController.showTreeSelector re-answering the active ask leaf", () => {
-	it("keeps the plain no-op for a non-ask current leaf", async () => {
-		const { ctx, navigateTree } = await pick(USER_MESSAGE, "leaf", { cancelled: false });
+	it("keeps the plain no-op for a non-ask tool result at the current leaf", async () => {
+		const { ctx, navigateTree } = await pick({ ...ASK_RESULT, toolName: "read" }, "leaf", { cancelled: false });
 		expect(ctx.showStatus).toHaveBeenCalledWith("Already at this point");
 		expect(navigateTree).not.toHaveBeenCalled();
+	});
+
+	it("restores an image-only draft when the selected request is the current leaf", async () => {
+		const image = { type: "image", mimeType: "image/png", data: "YQ==" };
+		const { ctx } = await pick({ ...USER_MESSAGE, content: [image] }, "leaf", {
+			cancelled: false,
+			editorText: "",
+			editorImages: [image],
+		});
+		expect(ctx.composer.setDraft).toHaveBeenCalledWith("", [image]);
 	});
 
 	it("falls through to navigateTree with allowAskReopen when the active leaf is an ask toolResult", async () => {
