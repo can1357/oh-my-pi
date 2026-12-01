@@ -74,7 +74,6 @@ import { isWarpCliAgentProtocolActive } from "../warp-events";
 import { ComposerPredictionController } from "./composer-prediction-controller";
 import { recapBlock, usageRowBlock } from "./event-blocks";
 import { StreamingRevealController } from "./streaming-reveal";
-import { fleetRowId } from "../../ui/fleet/types";
 import { streamingStringKeysForTool, ToolArgsRevealController } from "./tool-args-reveal";
 
 type AgentSessionEventKind = AgentSessionEvent["type"];
@@ -120,8 +119,8 @@ interface AsyncResultJob {
 
 /**
  * Toast text for an `async-result` delivery whose jobs are all background
- * task spawns, or undefined when it is anything else (bash jobs keep their
- * transcript rows). Native rendering only: the task call's agent nodes carry
+ * task spawns, or undefined when it is anything else (other jobs keep their
+ * receipts in the transcript). Native rendering only: the task call's agent nodes carry
  * the outcome, so the delivery needs no transcript block of its own; where
  * the tray draws, each agent left a receipt when it settled
  * (`omp.fleet.receipt`) and the delivery draws nothing at all.
@@ -1088,6 +1087,8 @@ export class EventController {
 			tool,
 			id: toolCallId,
 			cwd: this.ctx.sessionManager.getCwd(),
+			// The making message's time, as a resume replays it; a call executing before its message streams uses now.
+			...(this.ctx.streamingMessage ? { timestamp: this.ctx.streamingMessage.timestamp } : {}),
 		});
 		this.#trackPreview(toolCallId, name, tool);
 		this.#applyPendingStreamPreview(toolCallId, card);
@@ -1522,8 +1523,6 @@ export class EventController {
 				this.#turnUsage.reset();
 			}
 			const taskJobToast = this.ctx.shell.native() ? nativeTaskJobToast(event.message) : undefined;
-			// A receipt or sent row drawn the moment it happened: the session's record of it draws nothing more.
-			const fleetRow = event.message.role === "custom" ? fleetRowId(event.message.details) : undefined;
 			if (
 				event.message.role === "custom" &&
 				this.ctx.optimisticSkillMessagePending &&
@@ -1532,12 +1531,10 @@ export class EventController {
 				// The optimistic `/skill:` row painted at submit time (issue #8895):
 				// swap it for the canonical message instead of appending a duplicate.
 				this.ctx.reconcileOptimisticSkillMessage(event.message);
-			} else if (fleetRow !== undefined && this.ctx.fleetRowShown(fleetRow)) {
-				// Drawn already.
 			} else if (taskJobToast) {
 				// Native: the task call's `agent` nodes already settled in place
 				// (its terminal async update); the agent's receipt (with the tray), else
-				// a toast, replaces the appended "Background job completed" rows.
+				// a toast, stands in for the delivery, which draws no task job natively.
 				if (!this.ctx.drawsFleetReceipts()) this.ctx.showStatus(taskJobToast);
 			} else {
 				this.ctx.addMessageToChat(event.message);
@@ -1945,7 +1942,7 @@ export class EventController {
 							this.#resolveDisplaceablePoll(renderToolName);
 							this.#trackReadToolCall(content.id, content.arguments);
 							const group = this.#getReadGroup();
-							group.updateArgs(content.arguments, content.id);
+							group.updateArgs(content.arguments, content.id, this.ctx.streamingMessage.timestamp);
 							this.ctx.pendingTools.set(content.id, group);
 							this.#toolTimelineComponents.set(content.id, group);
 							this.#settleHeldCompletionIfPresent(content.id, group);
@@ -2295,7 +2292,7 @@ export class EventController {
 			if (renderToolName === "read" && readArgsCollapseIntoGroup(event.args)) {
 				this.#trackReadToolCall(event.toolCallId, event.args);
 				const group = this.#getReadGroup();
-				group.updateArgs(event.args, event.toolCallId);
+				group.updateArgs(event.args, event.toolCallId, this.ctx.streamingMessage?.timestamp);
 				this.ctx.pendingTools.set(event.toolCallId, group);
 				this.#toolTimelineComponents.set(event.toolCallId, group);
 				this.#settleHeldCompletionIfPresent(event.toolCallId, group);

@@ -20,13 +20,16 @@ export interface SubagentProgressPayload {
 	detached?: boolean;
 }
 
+/** How a subagent run ended, as its settled lifecycle frame reports it. */
+export type SubagentRunEnd = "completed" | "failed" | "aborted";
+
 /** Payload emitted on TASK_SUBAGENT_LIFECYCLE_CHANNEL */
 export interface SubagentLifecyclePayload {
 	id: string;
 	agent: string;
 	agentSource: AgentSource;
 	description?: string;
-	status: "started" | "completed" | "failed" | "aborted";
+	status: "started" | SubagentRunEnd;
 	sessionFile?: string;
 	parentToolCallId?: string;
 	index: number;
