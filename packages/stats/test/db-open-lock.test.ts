@@ -120,4 +120,48 @@ describe("opening the stats database", () => {
 	it("reads no activity before any database exists", () => {
 		expect(db.readDailyActivity()).toBeNull();
 	});
+
+	it("does not publish an unmigrated db singleton when initDb fails on a transient write lock and completes migrations on retry", async () => {
+		await db.initDb();
+		const ts = Date.now() - 60_000;
+		db.insertMessageStats([request("lock-retry", ts)]);
+		db.closeDb();
+
+		// Put the database in a pending-migration state so initDb must write during initialization.
+		const raw = new Database(getStatsDbPath());
+		raw.run("UPDATE messages SET cost_no_cache_input = NULL WHERE entry_id = 'lock-retry'");
+		raw.run("DELETE FROM meta WHERE key IN ('cost_no_cache_input_v1', 'rollup_version')");
+		raw.close();
+
+		const prevTimeout = process.env[db.STATS_BUSY_TIMEOUT_MS_ENV];
+		process.env[db.STATS_BUSY_TIMEOUT_MS_ENV] = "25";
+		try {
+			await expect(whileLocked(() => db.initDb())).rejects.toThrow(/locked|busy/i);
+			// Failed init must close its handle and leave the singleton unset so retry re-runs migrations.
+			expect(db.currentDb()).toBeNull();
+
+			// Retry after the transient lock clears: migrations and backfills must run to completion.
+			await db.initDb();
+			const opened = db.currentDb();
+			expect(opened).not.toBeNull();
+			const row = opened!
+				.query<{ cost_no_cache_input: number | null }, []>(
+					"SELECT cost_no_cache_input FROM messages WHERE entry_id = 'lock-retry'",
+				)
+				.get();
+			expect(row?.cost_no_cache_input).not.toBeNull();
+			const backfillSentinel = opened!
+				.query<{ value: string }, []>("SELECT value FROM meta WHERE key = 'cost_no_cache_input_v1'")
+				.get();
+			expect(backfillSentinel?.value).toBe("complete");
+			const rollupSentinel = opened!
+				.query<{ value: string }, []>("SELECT value FROM meta WHERE key = 'rollup_version'")
+				.get();
+			expect(rollupSentinel?.value).toBeTruthy();
+			await refreshRollups();
+		} finally {
+			if (prevTimeout === undefined) delete process.env[db.STATS_BUSY_TIMEOUT_MS_ENV];
+			else process.env[db.STATS_BUSY_TIMEOUT_MS_ENV] = prevTimeout;
+		}
+	}, 20_000);
 });
