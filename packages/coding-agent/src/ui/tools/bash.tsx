@@ -6,14 +6,30 @@
  *
  * Terminal look: `bash` (`src/ui/styles/tools/bash.ts`), fed by {@link BashTerm}.
  */
-import { INTENT_FIELD, toolIntentLabel } from "@oh-my-pi/pi-wire";
+import {
+	INTENT_FIELD,
+	isShellTrace,
+	type ShellTrace,
+	type ShellVizPresentation,
+	toolIntentLabel,
+} from "@oh-my-pi/pi-wire";
 import { sanitizeText, spillUrl } from "@oh-my-pi/pi-utils";
 import type { JSXNode, UiEvent } from "@oh-my-pi/pi-tui";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
-import type { ShellVizPresentation } from "@oh-my-pi/pi-wire";
 import type { OutputMeta } from "../../tools/output-meta-format";
 import { stripOutputNotice, stripTrailingNotice } from "../../tools/output-meta-format";
-import { type BashAccess, formatExitCodeNotice, formatWallTimeNotice } from "../../tools/details/bash";
+import {
+	type BashAccess,
+	EMPTY_SUCCESS_OUTPUT,
+	formatExitCodeNotice,
+	formatWallTimeNotice,
+} from "../../tools/details/bash";
+import { spotlightDetails } from "../../tools/details/spotlight";
+import { extractFlatShellCommandSegments, extractLeadingCdTarget } from "../../tools/shell-tokenize";
+import { BashRunOutput } from "./bash-output/output";
+import { bashOutputFormat } from "./bash-output/source";
+import { plainShellOutput } from "./bash-output/style";
+import { type BashDisplayFormat, tracedBashOutput } from "./bash-output/trace";
 import { resultText } from "./default";
 import type { ToolHead, ToolPresenter, ToolResult, ToolView, ToolViewState } from "./contract";
 import { registerToolPresenter } from "./registry";
@@ -27,7 +43,6 @@ import {
 	RunFoot,
 	RunInput,
 	RUN_INPUT_PREVIEW_LINES,
-	RunOutput,
 	type RunState,
 	shellLineText,
 	stripRawOutputNotice,
@@ -35,6 +50,8 @@ import {
 
 /** Shell result details the presenter reads. */
 export interface BashDetails {
+	/** Untrusted persisted snapshot; validate with `isShellTrace` before use. */
+	readonly trace?: unknown;
 	readonly meta?: OutputMeta;
 	readonly timeoutSeconds?: number;
 	readonly requestedTimeoutSeconds?: number;
@@ -62,9 +79,9 @@ export interface BashDetails {
 
 /** The transcript's shell viewport context (`state.renderContext`). */
 export interface BashRenderContext {
+	/** Latest validated snapshot; some completion frames carry only the output. */
+	readonly shellTrace?: ShellTrace;
 	readonly output?: string;
-	readonly isFullOutput?: boolean;
-	readonly expanded?: boolean;
 	readonly previewLines?: number;
 	/** The call's timeout in seconds (0 disables it). */
 	readonly timeout?: number;
@@ -99,6 +116,16 @@ function isSoleInvocation(command: string | undefined, tool: string): boolean {
 		else if (COMPOUND_CHARS.has(ch)) return false;
 	}
 	return true;
+}
+
+/** Only direct LSP calls own the combined stdout; dispatch records can also come from pipelines or mixed scripts. */
+function isLspBatch(command: string | undefined, dispatches: readonly ToolCommandDispatch[]): boolean {
+	if (!command || !dispatches.every(d => d.tool === "lsp" && d.mode === "execute" && d.exitCode === 0)) return false;
+	const segments = extractFlatShellCommandSegments(command);
+	return (
+		segments.length === dispatches.length &&
+		segments.every(segment => !segment.pipedStdin && isSoleInvocation(segment.text, "lsp"))
+	);
 }
 
 /** A footer fact of the terminal look: an icon (symbol key) and text, dim unless `color`. */
@@ -392,6 +419,44 @@ export interface ShellRanIn {
 	readonly cdSeparator?: ";";
 }
 
+/** Only discard a leading `cd` when the executor stamped the directory and separator it actually hoisted. */
+function executedReader(command: string | undefined, details: BashDetails | undefined): string | undefined {
+	if (command === undefined || details?.cwd === undefined) return command;
+	const cd = extractLeadingCdTarget(command);
+	return cd && cd.separator === (details.cdSeparator ?? "&&") ? cd.rest : command;
+}
+
+/** The last attribution per trace snapshot. A settled card re-renders on every expand toggle and shell-view action. */
+const tracedFormats = new WeakMap<
+	ShellTrace,
+	{
+		readonly output: string;
+		readonly differencesOnly: boolean;
+		readonly columnCut: boolean;
+		readonly format: BashDisplayFormat | undefined;
+	}
+>();
+
+/** {@link tracedBashOutput}, once per snapshot and output: validated snapshots are never mutated. */
+function tracedFormat(
+	trace: ShellTrace,
+	output: string,
+	differencesOnly: boolean,
+	columnCut: boolean,
+): BashDisplayFormat | undefined {
+	const cached = tracedFormats.get(trace);
+	if (
+		cached &&
+		cached.output === output &&
+		cached.differencesOnly === differencesOnly &&
+		cached.columnCut === columnCut
+	)
+		return cached.format;
+	const format = tracedBashOutput(trace, output, differencesOnly, columnCut);
+	tracedFormats.set(trace, { output, differencesOnly, columnCut, format });
+	return format;
+}
+
 /** The shell engine's presentation the transcript threads in (`bash` with shell visualization). */
 interface ShellContext {
 	readonly shellPresentation?: ShellVizPresentation;
@@ -496,8 +561,7 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 			const raw = context?.output ?? resultText(result);
 			const stripped = stripNotices(raw, details);
 			const output = stripped.text.trimEnd();
-			const expanded = context?.expanded ?? state.expanded;
-			const showingFull = expanded && context?.isFullOutput === true;
+			const { expanded } = state;
 			const cmd = line(args);
 			const previewLines = context?.previewLines ?? DEFAULT_PREVIEW_LINES;
 			const shell = state.renderContext as ShellContext | undefined;
@@ -534,6 +598,35 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 					/>
 				);
 			});
+			const differencesOnly = runStateValue === "failed" && details?.exitCode === 1;
+			const columnCut = meta?.limits?.columnTruncated !== undefined;
+			const lspBatch = dispatches.length > 1 && isLspBatch(config.command(args), dispatches);
+			const canHighlight =
+				((!isError && (runStateValue === "done" || runStateValue === "running")) || differencesOnly) &&
+				!details?.service &&
+				!details?.async &&
+				!meta?.minimized &&
+				!meta?.artifactError &&
+				!meta?.truncation &&
+				!spotlightDetails(details)?.original &&
+				(dispatches.length === 0 || lspBatch) &&
+				!result.content.some(block => block.type === "image") &&
+				output.length > 0 &&
+				output !== EMPTY_SUCCESS_OUTPUT &&
+				plainShellOutput(raw);
+			let outputFormat: BashDisplayFormat | undefined;
+			if (canHighlight && lspBatch) {
+				outputFormat = { kind: "lsp" };
+			} else if (canHighlight) {
+				const recorded = details?.trace;
+				const trace = context?.shellTrace ?? (isShellTrace(recorded) ? recorded : undefined);
+				if (trace) outputFormat = tracedFormat(trace, output, differencesOnly, columnCut);
+				// A running frame shows the sink's preview, which may elide or clip rows; only a trace can match it.
+				else if (recorded === undefined && runStateValue !== "running") {
+					const command = executedReader(config.command(args), details);
+					outputFormat = bashOutputFormat(command, differencesOnly);
+				}
+			}
 			// The files the run changed, each as the edit or write tool's own card, under the output.
 			const changeNodes = (details?.changes ?? []).map((dispatch, index) => (
 				<ToolCommandNode
@@ -555,8 +648,16 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 						<RunInput source={cmd.text} role="omp.tool.bash.command" lang="bash" wrap />
 					)}
 					{commandNodes}
-					{!sole && output.trim().length > 0 && (
-						<RunOutput output={output} role="omp.tool.bash.output" previewLines={previewLines} />
+					{!sole && output.length > 0 && (
+						<BashRunOutput
+							output={output}
+							role="omp.tool.bash.output"
+							previewLines={previewLines}
+							format={outputFormat}
+							detectJson={canHighlight && !differencesOnly}
+							expanded={expanded}
+							columnCut={columnCut}
+						/>
 					)}
 					{changeNodes}
 					<RunFoot
@@ -564,14 +665,12 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 						exitCode={details?.exitCode}
 						elapsedMs={elapsedMs}
 						facts={footFacts(details, stripped.artifactId)}
-						meta={meta ? { ...meta, truncation: showingFull ? undefined : meta.truncation } : undefined}
+						meta={meta}
 					/>
 				</RunBox>
 			);
 			const timedOut = details?.timedOut === true;
-			const warning = outputNotices(
-				meta ? { ...meta, truncation: showingFull ? undefined : meta.truncation } : undefined,
-			).join(". ");
+			const warning = outputNotices(meta).join(". ");
 			return {
 				head: shellHead(config.title(args), cmd.text, callIntent(args), details, !isPartial),
 				body,

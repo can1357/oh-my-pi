@@ -41,6 +41,8 @@ export interface BashExecuteOptions {
 	excludeFromContext?: boolean;
 	useUserShell?: boolean;
 	pty?: BashPtyOptions;
+	/** Record the embedded shell's run trace (`BashExecutionMessage.trace`); a PTY run has none. */
+	trace?: boolean;
 	/** Receives the `bashExecution` message the run is recorded as, once it is persisted or queued for a mid-turn flush. */
 	onRecorded?: (message: BashExecutionMessage) => void;
 }
@@ -146,6 +148,8 @@ export class BashRunner {
 					},
 					useUserShell: options?.useUserShell,
 					pty: options?.pty,
+					// Only the final snapshot is kept (`BashResult.trace`).
+					trace: options?.trace,
 				});
 			} finally {
 				this.#abortControllers.delete(abortController);
@@ -324,6 +328,8 @@ export class BashRunner {
 			truncated: result.truncated,
 			images: result.images,
 			meta,
+			// Kept only when a reload can render from it (`tracedBashOutput`).
+			trace: result.trace?.formats?.length && !result.trace.historyTruncated ? result.trace : undefined,
 			timestamp: Date.now(),
 			excludeFromContext: options?.excludeFromContext,
 		};

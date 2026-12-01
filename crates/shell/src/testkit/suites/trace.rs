@@ -3,13 +3,13 @@
 
 use std::sync::Arc;
 
-use bstr::BString;
+use bstr::{BString, ByteSlice};
 
 use crate::{
 	bash::{
 		Budget, Cx, EventSink, Script, Step,
 		event::{NodeKind, ResolvedKind},
-		trace::{Node, RunTrace, Snapshot, State},
+		trace::{Node, RunTrace, Snapshot, State, history::HistoryData},
 	},
 	testkit::{FakeHost, Fault, Rig, fault::skeleton_init},
 };
@@ -129,6 +129,91 @@ fn pipeline_stages_report_their_own_states() {
 	assert_eq!(node(&snap, 0, NodeKind::Simple, "true").state, State::Ok);
 	let last = node(&snap, 0, NodeKind::Simple, "false");
 	assert_eq!((last.state, last.st), (State::Fail, Some(1)));
+}
+
+#[test]
+fn each_pipeline_invocation_gets_the_format_of_its_own_argv() {
+	let (snap, ..) = traced("for f in a.rs b.md; do cat $f | head -n1; done; cat c.ts");
+	let mut formats: Vec<(String, &str)> = snap
+		.history
+		.iter()
+		.filter_map(|event| {
+			let HistoryData::CmdExpanded { argv, .. } = &event.data else {
+				return None;
+			};
+			let fmt = snap
+				.formats
+				.iter()
+				.find(|f| Some(f.command) == event.command)?;
+			Some((bstr::join(" ", argv).to_str_lossy().into_owned(), fmt.fmt.as_str()))
+		})
+		.collect();
+	formats.sort();
+	assert_eq!(formats, [
+		("cat a.rs".into(), "file:rs"),
+		("cat b.md".into(), "file:md"),
+		("cat c.ts".into(), "file:ts"),
+		("head -n1".into(), "file:md"),
+		("head -n1".into(), "file:rs"),
+	]);
+}
+
+#[test]
+fn a_compound_redirecting_stdout_or_stderr_leaves_its_commands_unformatted() {
+	let src =
+		"for f in a.ts; do cat $f; done 2>&1; { cat b.ts; } 2>/dev/null; { cat c.ts | head; } >out";
+	let (snap, ..) = traced(src);
+	let formatted: Vec<String> = snap
+		.history
+		.iter()
+		.filter_map(|event| {
+			let HistoryData::CmdExpanded { argv, .. } = &event.data else {
+				return None;
+			};
+			snap
+				.formats
+				.iter()
+				.any(|f| Some(f.command) == event.command)
+				.then(|| bstr::join(" ", argv).to_str_lossy().into_owned())
+		})
+		.collect();
+	assert_eq!(formatted, ["cat b.ts"]);
+}
+
+#[test]
+fn a_redirected_call_leaves_everything_it_runs_unformatted() {
+	let src = concat!(
+		"f() { cat a.ts; cat b.rs | head; }; f 2>&1; f\n",
+		"eval 'cat c.ts' >log; eval 'cat c.ts'\n",
+		"cat d.ts | while read l; do :; done; cat e.ts >log; diff -u x y\n",
+		"cat g.ts |& head; { f; } 2>&1; ( f ) >log; sh -c 'cat h.ts' 2>&1\n",
+	);
+	let (snap, ..) = traced(src);
+	let mut formatted: Vec<(String, bool)> = snap
+		.history
+		.iter()
+		.filter_map(|event| {
+			let HistoryData::CmdExpanded { argv, .. } = &event.data else {
+				return None;
+			};
+			let f = snap
+				.formats
+				.iter()
+				.find(|f| Some(f.command) == event.command)?;
+			Some((bstr::join(" ", argv).to_str_lossy().into_owned(), f.exit_one_ok))
+		})
+		.collect();
+	formatted.sort();
+	// Only the unredirected call and eval, and the plain `diff`; never the
+	// pipeline whose stage is a loop, a command printing to a file, a `|&`
+	// pipeline, or anything run inside a redirected block, subshell or `sh -c`.
+	assert_eq!(formatted, [
+		("cat a.ts".to_owned(), false),
+		("cat b.rs".to_owned(), false),
+		("cat c.ts".to_owned(), false),
+		("diff -u x y".to_owned(), true),
+		("head".to_owned(), false),
+	]);
 }
 
 #[test]

@@ -356,15 +356,17 @@ export class UiHelpers {
 					source: message.role === "bashExecution" ? message.command : message.code,
 					excluded: message.excludeFromContext === true,
 				});
-				if (message.output) run.appendOutput(message.output);
 				run.setComplete(message.exitCode, message.cancelled, {
+					output: message.output,
 					truncation: message.meta?.truncation,
+					columnTruncated: message.meta?.limits?.columnTruncated !== undefined,
 					artifactError: message.meta?.artifactError,
 					...(message.role === "bashExecution"
 						? {
 								minimized: message.meta?.minimized,
 								images: message.images,
 								showImages: cfgTerminalShowImages.get(settings),
+								trace: message.trace,
 							}
 						: {}),
 				});

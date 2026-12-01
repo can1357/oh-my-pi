@@ -12,6 +12,7 @@ import type { ToolHead, ToolPresenter, ToolView } from "./contract";
 import { resultText } from "./default";
 import { registerToolPresenter } from "./registry";
 import { fileHref } from "./file-common";
+import { LSP_CONTEXT, LSP_LOCATION } from "./lsp-output";
 import { countText, FileRow, inlineErrorView } from "./search-common";
 
 /** The args lsp shows; models may send `null` for an unused optional arg. */
@@ -65,16 +66,13 @@ export type LspLocationFile = {
 	readonly locations: readonly LspLocation[];
 };
 
-const LOCATION = /^ {2}(.+):(\d+):(\d+)$/;
-const CONTEXT = /^ {4}(\d+): ?(.*)$/;
-
 /** Locations of a `Found N reference(s):` answer, by file in answer order, each with its own line's text. */
 function locationFiles(lines: readonly string[]): LspLocationFile[] {
 	const files = new Map<string, LspLocation[]>();
 	let current: { line: number; column: number; text: string } | undefined;
 	let list: LspLocation[] | undefined;
 	for (const raw of lines) {
-		const location = LOCATION.exec(raw);
+		const location = LSP_LOCATION.exec(raw);
 		if (location) {
 			current = { line: Number(location[2]), column: Number(location[3]), text: "" };
 			list = files.get(location[1]!);
@@ -82,7 +80,7 @@ function locationFiles(lines: readonly string[]): LspLocationFile[] {
 			list.push(current);
 			continue;
 		}
-		const context = CONTEXT.exec(raw);
+		const context = LSP_CONTEXT.exec(raw);
 		if (context && current && Number(context[1]) === current.line) current.text = context[2]!;
 	}
 	return [...files].map(([path, locations]) => ({ path, locations }));

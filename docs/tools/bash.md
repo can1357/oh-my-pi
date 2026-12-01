@@ -91,7 +91,7 @@ A usage error exits `2`; the tool's own failure exits `1`. Each invocation is re
 The tool returns a `text` content block plus optional `details` and image blocks decoded from terminal graphics.
 
 - Success, foreground:
-  - `content[0].text`: command output, or `(no output)` when the command produced nothing.
+  - `content[0].text`: command output, or `(no output, exit code 0)` when the command produced nothing (`(no output)` after a non-zero exit).
   - `details.timeoutSeconds`: effective positive timeout after global/per-tool clamping, or `details.timeoutDisabled: true` when `timeout: 0` and no positive `tools.maxTimeout` is set.
   - `details.requestedTimeoutSeconds`: present when the requested/default timeout differs from the effective timeout, including `0` when the deadline is disabled.
   - `details.wallTimeMs`: elapsed wall-clock milliseconds for completed local/client-terminal runs.
@@ -123,6 +123,16 @@ The tool returns a `text` content block plus optional `details` and image blocks
   - cancellation, missing exit status, validation failures, and intercepted commands throw `ToolError` / `ToolAbortError`; timeouts return an error result.
 
 Stdout and stderr are merged before the model sees them. Definite non-zero exit codes are appended to the returned error result text as `[exit code <n>]`.
+
+### Transcript display
+
+The transcript highlights file contents printed by `cat`, `head`, `tail`, print-only `sed`, and whole-line `grep`/`rg`. Adjacent rows (a file, one line range) are highlighted as one block, so a comment or string that spans lines keeps its color. Rows a selection or clip may have cut from their neighbors (plain and inverted `grep`/`rg` matches, `sed -n` with a pattern address or several print commands, `cut -c1-N`) are each colored alone, so a comment whose closing line was dropped or clipped cannot color the rows after it. Numbered searches color the source after each path and line number. Rows whose numbers show they are adjacent lines of one file, such as a match and its `-A`/`-B`/`-C` context, form one block; a clipped row, a lone match, and context no match vouches for stand alone or stay plain. Tokens that depend on an enclosing declaration can therefore look different from the full file. For example, `rg -n -C2 'export' src | grep -v generated | cut -c1-100 | head -20` keeps colors on the visible source.
+
+In a traced batch the transcript uses the expanded arguments of the execution that wrote each row. A multi-file `cat` needs one common language. A row shared by two writers, or stderr a builtin or native reader writes into merged output, does not inherit the command’s format. An external program's stderr shares its stdout pipe, so the trace cannot tell the two apart.
+
+Otherwise unclassified, plain Bash output can supply its own JSON syntax: a complete single-line object or array at the start of a row is highlighted, regardless of the command that printed it. Leading spaces and tabs are allowed; text after the container is left alone. Incomplete records, scalar values, and JSON embedded in prose stay plain.
+
+Path listings, labeled counts and sizes, Git summaries and unified patches use semantic colors instead. Paths in listings, diffstat rows (`--stat`, `--compact-summary`) and short `git status` rows read like the transcript's file rows, the directory dim and the name in the file color; a rename shows both paths, and a `--compact-summary` note such as `(new)` stays plain. Patches draw like the edit tool's diff: changed rows in the diff colors, with the differing words of a one-line replacement marked, and context rows in the grammar of the file the `+++` header names, highlighted together with the added rows around them. Rows a filter keeps from a patch (`git diff | grep '^[-+]'`, `cut -c1-N`) keep their diff colors one by one; there a `---` or `+++` row stays plain, as it may be a file header. A standalone `diff -u` keeps its patch colors on exit 1 (“files differ”) without changing the reported status. `jq` objects and arrays, whatever `jq` read, and JSONL records must parse before they get syntax colors. An `rg` operand may name a directory: rows under its path stay plain, and so does a single-operand `rg -I`, whose rows cannot show which file they came from. `git show REV:PATH` stays plain when Git lists a tree. Output with terminal controls keeps its terminal rendering. A row the column cap cut short (it ends in `…`) stays plain too, and the rows after it are highlighted as if it ended a block, so a delimiter it opened cannot color them; the rest of the output keeps its colors. Styling never changes command output, redirected files, model results, or saved artifacts.
 
 ## Command policy and dedicated-tool routing
 
@@ -236,7 +246,7 @@ Choose the setting by the desired outcome:
 12. `executeBash()` loads shell settings, optional shell snapshot, and shell minimizer settings, then runs via a persistent native `Shell` session or one-shot `executeShell()`. `docs/bash-tool-runtime.md` covers that path in detail.
 13. `runInteractiveBashPty()` creates a `PtySession`, overlays an xterm-backed console UI, forwards user key input into the PTY, captures output through `OutputSink`, and kills the PTY on dismiss/dispose.
 14. Client-terminal bridge mode calls `session.getClientBridge().createTerminal(...)`, emits `terminalId` updates, polls output until exit/timeout/abort, maps a signal exit to `128` plus the signal's number (SIGTERM gives `143`) only when the exit code is absent (a supplied exit code is kept, and a signal name the OS table does not contain gives `128` alone), and releases the handle in `finally`.
-15. On completion, `#buildCompletedResult()` formats `(no output)` when needed, attaches truncation metadata from the output summary, appends wall-time/timeout/exit notices, and re-checks unfinished status before returning.
+15. On completion, `#buildCompletedResult()` formats `(no output, exit code 0)` or `(no output)` when needed, attaches truncation metadata from the output summary, appends wall-time/timeout/exit notices, and re-checks unfinished status before returning.
 16. Local, PTY, and client-terminal timeout outcomes become `isError` results with `details.timedOut`. Client-terminal allocation/polling races the deadline; on timeout, late allocations are cleaned up or the live terminal is killed before a bounded final output read. Cancellation and missing exit status still throw.
 
 ## Modes / Variants
