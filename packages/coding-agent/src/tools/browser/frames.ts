@@ -275,7 +275,7 @@ export function createFrameApi(frame: Frame, hooks: FrameApiHooks): BrowserFrame
 							: undefined,
 				},
 			)
-			.catch(rethrowSelectorWaitError);
+			.catch(error => rethrowSelectorWaitError(selector, error));
 	};
 	return {
 		click: (selector, options) => {

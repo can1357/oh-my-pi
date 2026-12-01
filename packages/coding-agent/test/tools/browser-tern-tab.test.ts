@@ -606,6 +606,18 @@ describe("TernTab", () => {
 		},
 	);
 
+	it.each([
+		"text/Browser selector must be a string; got a function (to wait for a page condition, call page.waitForFunction(fn) inside tab.run)",
+	])("preserves main's timeout text for a hint-like string selector (%s)", async selector => {
+		const fake = await startPage({ kit: { read: () => false, count: () => 0 } });
+		const tab = await openTab(fake);
+		for (const method of ["waitFor", "waitForSelector"] as const) {
+			await expect(tab[method](selector, { timeout: 50 })).rejects.toThrow(
+				`tab.${method}(${JSON.stringify(selector)}) timed out after 50ms`,
+			);
+		}
+	});
+
 	it("says what replaces page.setExtraHTTPHeaders and accepts clearing them", async () => {
 		const tab = new TernTab({
 			client: new TernSocketClient({ socketPath: "/nonexistent" }),

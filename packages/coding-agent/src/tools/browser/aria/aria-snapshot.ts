@@ -111,8 +111,12 @@ export function assertSelectorString(selector: unknown): asserts selector is str
 }
 
 /** Give selector waits their predicate alternative without changing the shared selector diagnostics. */
-export function rethrowSelectorWaitError(error: unknown): never {
-	if (error instanceof Error && error.message.includes("Browser selector must be a string; got a function ")) {
+export function rethrowSelectorWaitError(selector: unknown, error: unknown): never {
+	if (
+		typeof selector === "function" &&
+		error instanceof Error &&
+		error.message.includes("Browser selector must be a string; got a function ")
+	) {
 		error.message = error.message.replace("page.waitForFunction(fn) inside tab.run", "tab.waitForFunction(fn)");
 	}
 	throw error;

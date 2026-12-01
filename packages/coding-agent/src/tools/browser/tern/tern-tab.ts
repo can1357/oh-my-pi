@@ -2790,7 +2790,7 @@ export class TernTab implements InProcessRunTab {
 
 	/** Wait for a visible matching element and return its handle. */
 	async waitFor(selector: string, opts?: { timeout?: number }): Promise<TernElementHandle> {
-		return await this.waitForIn(selector, opts, null).catch(rethrowSelectorWaitError);
+		return await this.waitForIn(selector, opts, null).catch(error => rethrowSelectorWaitError(selector, error));
 	}
 
 	/** {@link waitFor} inside `frame`. */
@@ -2817,7 +2817,9 @@ export class TernTab implements InProcessRunTab {
 		selector: string,
 		opts?: { timeout?: number; visible?: boolean; hidden?: boolean },
 	): Promise<TernElementHandle | null> {
-		return await this.waitForSelectorIn(selector, opts, null).catch(rethrowSelectorWaitError);
+		return await this.waitForSelectorIn(selector, opts, null).catch(error =>
+			rethrowSelectorWaitError(selector, error),
+		);
 	}
 
 	/** {@link waitForSelector} inside `frame`. */
@@ -4361,7 +4363,9 @@ export class TernFrame {
 
 	/** Wait for a visible element; reports whether it appeared. */
 	async waitFor(selector: string, options?: { timeout?: number }): Promise<boolean> {
-		await this.#tab.waitForIn(selector, options, this.#path).catch(rethrowSelectorWaitError);
+		await this.#tab
+			.waitForIn(selector, options, this.#path)
+			.catch(error => rethrowSelectorWaitError(selector, error));
 		return true;
 	}
 
@@ -4371,7 +4375,9 @@ export class TernFrame {
 		options?: { timeout?: number; visible?: boolean; hidden?: boolean },
 	): Promise<boolean> {
 		return (
-			(await this.#tab.waitForSelectorIn(selector, options, this.#path).catch(rethrowSelectorWaitError)) !== null
+			(await this.#tab
+				.waitForSelectorIn(selector, options, this.#path)
+				.catch(error => rethrowSelectorWaitError(selector, error))) !== null
 		);
 	}
 

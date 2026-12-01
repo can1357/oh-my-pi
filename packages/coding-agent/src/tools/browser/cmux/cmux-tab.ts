@@ -1059,13 +1059,13 @@ export class CmuxTab implements InProcessRunTab {
 
 	async waitFor(selector: string, opts?: { timeout?: number }): Promise<CmuxElementHandle> {
 		const timeoutMs = opts?.timeout ?? this.#runContext?.timeoutMs ?? 30_000;
-		await this.#waitForSelector(selector, timeoutMs).catch(rethrowSelectorWaitError);
+		await this.#waitForSelector(selector, timeoutMs).catch(error => rethrowSelectorWaitError(selector, error));
 		return new CmuxElementHandle(this, selector);
 	}
 
 	async waitForSelector(selector: string, opts?: { timeout?: number }): Promise<CmuxElementHandle> {
 		const timeoutMs = opts?.timeout ?? this.#runContext?.timeoutMs ?? 30_000;
-		await this.#waitForSelector(selector, timeoutMs).catch(rethrowSelectorWaitError);
+		await this.#waitForSelector(selector, timeoutMs).catch(error => rethrowSelectorWaitError(selector, error));
 		return new CmuxElementHandle(this, selector);
 	}
 

@@ -3292,7 +3292,7 @@ export class WorkerCore {
 					w,
 					async sig => enrich(await this.#resolveActionHandle(selector, w, sig)),
 					{ selector, zeroMatchAfterMs: opts?.timeout === undefined ? ZERO_MATCH_FAIL_FAST_MS : undefined },
-				).catch(rethrowSelectorWaitError);
+				).catch(error => rethrowSelectorWaitError(selector, error));
 			},
 			waitForSelector: async (selector, opts) => {
 				opts = selectorWaitOptions(opts);
@@ -3328,7 +3328,7 @@ export class WorkerCore {
 								? ZERO_MATCH_FAIL_FAST_MS
 								: undefined,
 					},
-				).catch(rethrowSelectorWaitError);
+				).catch(error => rethrowSelectorWaitError(selector, error));
 			},
 			waitForNavigation: opts => {
 				const w = waitMs(opts?.timeout);
