@@ -2153,6 +2153,40 @@ describe("AgentSession retry fallback", () => {
 			expect(lastAssistant(run.session).content).toEqual([{ type: "text", text: answer }]);
 		});
 
+		it("recovers a gateway Claude id the catalog does not recognize, and only for that model (#21172)", async () => {
+			// A gateway alias for Claude the taxonomy cannot place: no catalog identity, same classifier.
+			const gatewayClaude = buildModel({
+				id: "corp-frontier-large",
+				name: "Claude Opus 5.5",
+				api: "anthropic-messages",
+				provider: "corp-gateway",
+				baseUrl: "http://localhost:4000",
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				maxTokens: 8192,
+				contextWindow: 200_000,
+				reasoning: true,
+			});
+			vi.spyOn(h.registry, "getApiKey").mockResolvedValue("sk-test");
+			const omits: string[] = [];
+			const run: FallbackRun = h.fallback({
+				model: gatewayClaude,
+				respond: (model, { attempt }) => {
+					omits.push(`${sel(model)} omit=${run.session.omitsDemotedReasoning(model)}`);
+					return attempt === 0 ? reasoningRefusal(1) : { content: ["Claude answer"] };
+				},
+			});
+			const gateway = sel(gatewayClaude);
+
+			await turn(run.session, "Prompt");
+			await turn(run.session, "Next prompt");
+
+			expect(omits).toEqual([`${gateway} omit=false`, `${gateway} omit=true`, `${gateway} omit=true`]);
+			expect(lastAssistant(run.session).content).toEqual([{ type: "text", text: "Claude answer" }]);
+			// A model that neither refused nor runs the classifier keeps getting the reasoning.
+			expect(run.session.omitsDemotedReasoning(bundled(MINI))).toBe(false);
+		});
+
 		it("keeps the reasoning out after a restart of a session that recorded the refusal", async () => {
 			const dir = path.join(h.tempDir.path(), "omit-restart");
 			// Keep the transcript registration out of the real custom-session-files registry.
