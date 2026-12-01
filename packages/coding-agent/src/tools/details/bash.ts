@@ -5,14 +5,11 @@ import type { SpotlightDetails } from "./spotlight";
 import { type ToolCommandRenderDispatch } from "./tool-commands";
 
 /**
- * LLM-facing footer appended when a tool call becomes a background job. It states the job's kill
- * deadline (`timeoutSec`, `undefined` when disabled) so the model knows the job will die at it before
- * it waits on the result. The deadline counts the job's whole run time, not time left from now: an
- * auto-backgrounded call has already spent its foreground wait. `reason` names why a call left the
- * foreground before its threshold (`incoming message`).
+ * Reports the effective timeout for a newly backgrounded call (`undefined` when disabled),
+ * not time remaining or an exit status. `reason` explains an early handoff from the foreground.
  */
 export function formatBackgroundNotice(jobId: string, timeoutSec: number | undefined, reason?: string): string {
-	const deadline = timeoutSec === undefined ? "no deadline" : `killed at ${timeoutSec}s total`;
+	const deadline = timeoutSec === undefined ? "no deadline" : `deadline ${timeoutSec}s total`;
 	const why = reason ? ` (${reason})` : "";
 	return `[backgrounded as ${jobId}${why}, ${deadline}; result arrives as follow-up; never poll]`;
 }
