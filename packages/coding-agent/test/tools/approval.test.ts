@@ -470,6 +470,14 @@ describe("bash critical patterns", () => {
 	it("reads the word after -- as an operand, not as an option", () => {
 		expect(bashApproval("rm -- '--no-preserve-root'")).toBe("exec");
 		expect(bashApproval("rm -- -rf /")).toBe("exec");
+		expect(bashApproval("nice rm -- '--no-preserve-root'")).toBe("exec");
+		expect(bashApproval("rm -- --no-preserve-root ./build $(true)")).toBe("exec");
+		expect(bashApproval("rm -- -rf / ; echo $(true)")).toBe("exec");
+		expect(bashApproval("rm -rf -- / ; echo $(true)")).toEqual({
+			tier: "exec",
+			override: true,
+			reason: "Critical pattern detected",
+		});
 		expect(bashApproval("rm -rf -- /")).toEqual({
 			tier: "exec",
 			override: true,
