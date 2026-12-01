@@ -33,6 +33,12 @@ for i in $(seq 1 "$max_slots"); do
     /usr/sbin/usermod -g "$slot_group" -a -G omp "$user"
 done
 
+# Robomp runs its own git in the pool as `omp-git` (robomp.git_ops.POOL_GIT_UID
+# and POOL_GIT_GID), never as root: in `omp` like the slots, owning nothing else.
+/usr/sbin/groupadd -f -g 1999 omp-git
+id -u omp-git >/dev/null 2>&1 || /usr/sbin/useradd -u 1999 -g omp-git -G omp -M -N -s /usr/sbin/nologin omp-git
+/usr/sbin/usermod -g omp-git -a -G omp omp-git
+
 if [ "$is_proxy_role" -eq 1 ]; then
     exec "$@"
 fi

@@ -428,6 +428,7 @@ async def handle_release_ci(
             rev_parse_head,
             workspace.repo_dir,
             safe_directory=workspace.repo_dir,
+            slot_uid=slot_uid,
         )
         if workspace_head != head_sha:
             db.set_release_state(key, "failed", error="main moved past release sha; human intervention")
