@@ -1016,6 +1016,13 @@ export interface ThinkingContent {
 	 * replay; user-facing surfaces present it as answer text.
 	 */
 	narration?: boolean;
+	/**
+	 * How long the model spent on this block (ms), from its `thinking_start` to its
+	 * `thinking_end` on the stream ({@link AssistantMessageEventStream} stamps it), so a
+	 * transcript replayed from history still reads the time. Unset for a block cut off
+	 * before it ended, or recorded before it was measured. Never sent to a provider.
+	 */
+	duration?: number;
 }
 
 export interface RedactedThinkingContent {

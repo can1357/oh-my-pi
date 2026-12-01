@@ -2,11 +2,25 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- Session headers are no longer inferred from the provider base URL. Morph (`api.morphllm.com`) now receives the generic `x-session-id` header with the conversation ID. Custom providers pointing at `api.x.ai` send `x-grok-conv-id` only when they set `providerType: xai` or `compat.promptCacheSessionHeader`.
+
+### Added
+
+- `promptCacheSessionHeader` and `sessionHeader` (KDL `prompt-cache-session-header` and `session-header`) now accept any header name.
+
+### Changed
+
+- Gemini 4 Neon is now the default model for Google, Google Vertex and Google AI Ultra.
+
 ### Fixed
 
 - Databricks Claude serving endpoints (`databricks-claude-*`) are now recognized as Claude and get the same model settings as Claude on other hosts ([#21172](https://github.com/can1357/oh-my-pi/issues/21172))
 - Vercel AI Gateway model discovery now uses the default gateway URL when the configured base URL is empty or whitespace, instead of fetching nothing ([#21125](https://github.com/can1357/oh-my-pi/pull/21125) by [@JamieJ5926](https://github.com/JamieJ5926)).
 - GPT-5.6 Luna no longer requires a paid Codex plan, so Free accounts are routed for it like other models ([#13273](https://github.com/can1357/oh-my-pi/issues/13273), [#20420](https://github.com/can1357/oh-my-pi/pull/20420) by [@JamieJ5926](https://github.com/JamieJ5926))
+- Databricks Claude serving endpoints (`databricks-claude-*`) are now recognized as Claude models and get the same model settings as Claude on other hosts ([#21172](https://github.com/can1357/oh-my-pi/issues/21172)).
+- Vercel AI Gateway model discovery now falls back to the default gateway URL when the configured base URL is empty or contains only whitespace. Before, it returned no models ([#21125](https://github.com/can1357/oh-my-pi/pull/21125) by [@JamieJ5926](https://github.com/JamieJ5926)).
 
 ## [19.4.0] - 2026-11-30
 

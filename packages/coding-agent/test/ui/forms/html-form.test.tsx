@@ -252,6 +252,23 @@ test("terminal: wrapping and detached labels with for each appear once", () => {
 	expect(text.match(/Anything to add\?|Who owns this\?/g)).toEqual(["Anything to add?", "Who owns this?"]);
 });
 
+test.each([
+	["a text input", `<input name="when">`],
+	["a dropdown", `<select name="when"><option>Tonight</option><option>Weekend</option></select>`],
+])("terminal: the open field's long label wraps in full instead of ending in … (%s)", (_label, control) => {
+	const question =
+		"The migration rewrites every row of the ledger table, which takes about forty minutes on production and locks writes for the whole run. Should it run tonight or wait for the weekend window?";
+	const painted = rows(`<form><label>${question} ${control}</label></form>`, 60).map(row => stripEscapes(row));
+	const text = painted.join("\n");
+	expect(text).not.toContain("…");
+	expect(
+		painted
+			.map(row => row.replace(/^│\s*(❯\s)?|\s*│$/g, "").trim())
+			.filter(row => row !== "")
+			.join(" "),
+	).toContain(question);
+});
+
 test("terminal: a multi-line textarea placeholder paints on one row", () => {
 	const painted = rows(
 		`<form><label>Copy<textarea name="copy" placeholder="A2 → one&#10;A5 → two&#10;A8 → three"></textarea></label></form>`,
