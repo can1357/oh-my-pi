@@ -30,6 +30,7 @@ import {
 	type UsageRankingResult,
 } from "./rank";
 import { mergeRefreshedCredential, type OAuthRefresher, oauthRefreshSkewMs } from "./refresh";
+import { resolveCredentialIdentityKey } from "./sqlite-credential-store";
 import type { AuthCredentialStore } from "./store";
 import {
 	type ApiKeyCredential,
@@ -44,7 +45,7 @@ import {
 	isUsageLimitReached,
 	normalizeUsageFraction,
 	remainingUsageFraction,
-	reserveReleaseAtMs,
+	reserveResetAtMs,
 	scopedUsageLimits,
 	usageResetAtMs,
 	windowRequiredDrain,
@@ -459,7 +460,14 @@ export class CredentialSelector {
 	 * usage report there is nothing to gate on.
 	 */
 	#gateOnUsage(
-		scope: { provider: string; providerKey: string; rankingContext: CredentialRankingContext; blockScope?: string },
+		scope: {
+			provider: string;
+			providerKey: string;
+			rankingContext: CredentialRankingContext;
+			blockScope?: string;
+			/** False measures without writing usage blocks. */
+			recordBlocks?: boolean;
+		},
 		result: { selection: { index: number }; usage: UsageReport | null; blockedUntil: number | undefined },
 		strategy: CredentialRankingStrategy | undefined,
 		nowMs: number,
@@ -469,15 +477,16 @@ export class CredentialSelector {
 		const scopedLimits = usage && strategy ? scopedUsageLimits(strategy, usage, scope.rankingContext) : undefined;
 		const blockedUntil =
 			result.blockedUntil ??
-			(scopedLimits &&
-				this.#blockIfUsageExhausted(
-					scope.provider,
-					scope.providerKey,
-					credentialIndex,
-					scopedLimits,
-					scope.blockScope,
-					nowMs,
-				));
+			(scope.recordBlocks !== false && scopedLimits
+				? this.#blockIfUsageExhausted(
+						scope.provider,
+						scope.providerKey,
+						credentialIndex,
+						scopedLimits,
+						scope.blockScope,
+						nowMs,
+					)
+				: undefined);
 		const windows = usage && strategy ? strategy.findWindowLimits(usage, scope.rankingContext) : undefined;
 		return { blockedUntil, primary: windows?.primary, secondary: windows?.secondary };
 	}
@@ -619,6 +628,8 @@ export class CredentialSelector {
 		 * {@link AIError.UsageReserveError} is thrown when none is left.
 		 */
 		hardReservePct?: number;
+		/** False when ranking runs only for the hard reserve: measuring then writes no usage blocks. */
+		recordBlocks: boolean;
 		rankingContext: CredentialRankingContext;
 		blockScope?: string;
 		/** Scopes a block may live under for this request; reads honour all of them. */
@@ -627,7 +638,7 @@ export class CredentialSelector {
 		const nowMs = Date.now();
 		const { strategy } = args;
 		const ranked: RankedOAuthCandidate[] = [];
-		// Earliest time a candidate held by the hard reserve leaves it, by its report.
+		// Earliest reset of a window holding a candidate inside the hard reserve, by its report.
 		let heldUntil: number | undefined;
 		const usageResults = await Promise.all(
 			args.order.map(idx => {
@@ -721,13 +732,15 @@ export class CredentialSelector {
 				args.hardReservePct !== undefined &&
 				(reserveFraction === undefined ||
 					remainingFraction === undefined ||
+					!Number.isFinite(remainingFraction) ||
 					isWithinUsageReserve(remainingFraction, reserveFraction))
 			) {
-				const releaseAtMs =
-					usage && reserveFraction !== undefined
-						? reserveReleaseAtMs(strategy, usage, args.rankingContext, reserveFraction, nowMs)
+				// Nothing above a 100% reserve can ever be measured, so no reset releases it.
+				const resetAtMs =
+					usage && reserveFraction !== undefined && reserveFraction < 1
+						? reserveResetAtMs(strategy, usage, args.rankingContext, reserveFraction, nowMs)
 						: undefined;
-				if (releaseAtMs !== undefined) heldUntil = Math.min(heldUntil ?? releaseAtMs, releaseAtMs);
+				if (resetAtMs !== undefined) heldUntil = Math.min(heldUntil ?? resetAtMs, resetAtMs);
 				continue;
 			}
 			const serviceTierOffered = args.tier
@@ -844,16 +857,14 @@ export class CredentialSelector {
 		const hasPriorityPolicy = credentials.some(
 			({ credential }) => this.#deps.policies.forCredential(provider, credential)?.priority !== undefined,
 		);
-		const usagePolicy = this.#oauthUsagePolicy(
+		const { policyReserveEnabled, checkUsage } = this.#oauthUsagePolicy(
 			provider,
 			credentials,
 			strategy,
 			hasPlanRequirement || tier?.gate !== undefined,
 		);
-		const { policyReserveEnabled } = usagePolicy;
 		// A hard reserve measures every account on every resolve, pins and a lone account included.
 		const hardReservePct = this.#deps.affinity.reservePct(provider, sessionId);
-		const checkUsage = usagePolicy.checkUsage || hardReservePct !== undefined;
 		const sessionCredential = this.#deps.affinity.get(provider, sessionId);
 		const sessionPreferredIndex = sessionCredential?.type === "oauth" ? sessionCredential.index : undefined;
 		const sessionPreferredCredential =
@@ -881,8 +892,7 @@ export class CredentialSelector {
 			!sessionPreferredIsAvailable ||
 			!sessionPreferredIsWarm ||
 			hasPlanRequirement ||
-			((policyReserveEnabled || tierDiscriminates) && !sessionPinIsExplicit) ||
-			hardReservePct !== undefined;
+			((policyReserveEnabled || tierDiscriminates) && !sessionPinIsExplicit);
 		// A warm automatic pin whose allowance is spent keeps serving on paid overage
 		// (Codex credits) and is never blocked, so check it and rank when spent: a
 		// sibling with renewable allowance left must take over (#13889). tryOAuth
@@ -892,10 +902,11 @@ export class CredentialSelector {
 				? await this.#deps.usage.known(provider, sessionPreferredCredential, options)
 				: undefined;
 		const shouldRank =
-			checkUsage &&
-			(rankDespitePin ||
-				(sessionPreferredUsage !== undefined &&
-					remainingUsageFraction(strategy, sessionPreferredUsage, rankingContext, Date.now()) === 0));
+			hardReservePct !== undefined ||
+			(checkUsage &&
+				(rankDespitePin ||
+					(sessionPreferredUsage !== undefined &&
+						remainingUsageFraction(strategy, sessionPreferredUsage, rankingContext, Date.now()) === 0)));
 		// When ranking, seed the pinned credential first in the evaluation order so it wins genuine
 		// ties (the ranked comparator falls back to `orderPos`) without overriding a strictly-better
 		// sibling — this respects the residual value of a same-account shared static prefix that other
@@ -938,6 +949,7 @@ export class CredentialSelector {
 							? this.#deps.policies.defaultReservePct
 							: undefined,
 					hardReservePct,
+					recordBlocks: checkUsage,
 					rankingContext,
 					blockScope,
 					blockScopes,
@@ -964,6 +976,17 @@ export class CredentialSelector {
 			? candidates.find(candidate => candidate.selection.index === sessionPreferredIndex)
 			: undefined;
 		const preflightFailures = new Set<OAuthCandidate>();
+		// Preflight may rebind or refresh a candidate's row; under a hard reserve only the
+		// identity whose usage was measured may serve.
+		const measuredIdentity =
+			hardReservePct === undefined
+				? undefined
+				: new Map(
+						candidates.map(candidate => [
+							candidate,
+							resolveCredentialIdentityKey(provider, candidate.selection.credential),
+						]),
+					);
 		// The last retryable refresh error (network, timeout, 5xx) that removed a candidate.
 		// When no candidate resolves, it is rethrown so callers retry instead of reporting
 		// a missing key. Refresher outcomes after a dead grant (row disabled, CAS lost) are
@@ -1240,6 +1263,12 @@ export class CredentialSelector {
 			}
 			for (const candidate of pass.allowBlocked ? lastResortCandidates : candidates) {
 				if (preflightFailures.has(candidate)) continue;
+				if (
+					measuredIdentity !== undefined &&
+					resolveCredentialIdentityKey(provider, candidate.selection.credential) !==
+						measuredIdentity.get(candidate)
+				)
+					continue;
 				const candidateAccountKey = oauthAccountKey(candidate.selection.credential);
 				if (pass.enforceAccounts && (candidateAccountKey === undefined || !accountIds?.has(candidateAccountKey)))
 					continue;
