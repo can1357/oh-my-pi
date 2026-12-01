@@ -83,10 +83,17 @@ const STATUS_MAP: Record<string, ObservableSession["status"]> = {
 
 /**
  * The progress a row keeps once its run has ended: a copy without the executor's `extractedToolData` (every `yield`
- * payload and nested `task` result of the run) and `currentToolArgs`, which no reader of an ended row shows.
+ * payload and nested `task` result of the run), `currentToolArgs`, and `inflightTaskDetails`, the live snapshot of a
+ * nested `task` call (its subagents' progress and results), which stays set when the call's end never reaches the
+ * run monitor, as when a run's abort cleanup outruns its grace. No reader of an ended row shows any of them.
  */
 function endedProgress(progress: AgentProgress): AgentProgress {
-	const { extractedToolData: _extractedToolData, currentToolArgs: _currentToolArgs, ...kept } = progress;
+	const {
+		extractedToolData: _extractedToolData,
+		currentToolArgs: _currentToolArgs,
+		inflightTaskDetails: _inflightTaskDetails,
+		...kept
+	} = progress;
 	return kept;
 }
 
