@@ -1052,16 +1052,6 @@ export class UiHelpers {
 			this.#lastStatus = undefined;
 			committed = true;
 			options.onCommit?.(context);
-
-			// Show compaction info if session was compacted.
-			let compactionCount = 0;
-			for (const entry of ctx.viewSession.sessionManager.getEntries()) {
-				if (entry.type === "compaction") compactionCount++;
-			}
-			if (compactionCount > 0) {
-				const times = compactionCount === 1 ? "1 time" : `${compactionCount} times`;
-				ctx.showStatus(`Session compacted ${times}`);
-			}
 		} finally {
 			if (!committed) {
 				transcript.abort();
