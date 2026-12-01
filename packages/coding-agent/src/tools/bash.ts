@@ -103,6 +103,7 @@ import { ToolAbortError } from "./tool-errors";
 import { ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
 import { clampTimeout, TOOL_TIMEOUTS } from "./tool-timeouts";
+import { PROPOSE_COMMAND_NAME } from "./details/resolve";
 import type { ToolCommandDispatch } from "./tool-commands";
 
 import { cfgAsyncEnabled, cfgLaunchEnabled, cfgToolsMaxTimeout } from "./settings";
@@ -811,6 +812,9 @@ function isToolCommandLine(command: string, names: ReadonlySet<string>): boolean
 	}
 	return commands > 0;
 }
+
+/** Commands that wait on the user's verdict on the plan; see `planVerdict` in {@link BashTool}. */
+const PLAN_VERDICT_COMMANDS: ReadonlySet<string> = new Set([PROPOSE_COMMAND_NAME]);
 
 /** Tool command dispatches of one bash run, in invocation order. */
 class ToolCommandRecorder {
@@ -2015,6 +2019,11 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				`\`${invokedCommand}\` is a session tool command and cannot run in a PTY; run it without \`pty\`.`,
 			);
 		}
+		// A line running only tool commands, `propose` among them, waits on the user's verdict on the plan,
+		// which plan mode needs as this call's own result: backgrounding it or cutting it at the default
+		// deadline ends the turn undecided, and the agent proposes again (#21296).
+		const planVerdict =
+			isToolCommandLine(command, toolCommands) && invokedToolCommand(command, PLAN_VERDICT_COMMANDS) !== undefined;
 		// Models trained on Codex call the apply_patch tool as a shell command; omp ships no such
 		// program, so a patch given that way goes to the tool (through its own approval).
 		const shellPatch = applyPatchShellInput(command);
@@ -2153,7 +2162,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// A timeout of 0 is an explicit long-running-command contract: the user
 		// must still cancel the call or job, but OMP does not impose a deadline.
 		// A positive `tools.maxTimeout` caps it like any other value (#21164).
-		const requestedTimeoutSec = rawTimeout ?? 300;
+		const requestedTimeoutSec = rawTimeout ?? (planVerdict ? 0 : 300);
 		const maxTimeout = cfgToolsMaxTimeout.get(this.session.settings);
 		const timeoutDisabled = requestedTimeoutSec === 0 && !(maxTimeout > 0);
 		const timeoutSec = timeoutDisabled
@@ -2210,6 +2219,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// At the running-job cap, fall through to direct foreground execution
 		// instead of failing every bash call until a slot frees up.
 		if (
+			!planVerdict &&
 			cfgBashAutoBackgroundEnabled.get(this.session.settings) &&
 			!pty &&
 			!bridgeTerminalAvailable &&
