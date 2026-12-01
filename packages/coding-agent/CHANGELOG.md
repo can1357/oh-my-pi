@@ -25,7 +25,6 @@
 
 ### Fixed
 
-- Fixed `:max` on a Bedrock inference-profile ARN being sent to Bedrock as part of the model id (HTTP 400); `:max` and `:auto` on those ARNs now set the thinking level, as they do on other models ([#16568](https://github.com/can1357/oh-my-pi/issues/16568), [#19954](https://github.com/can1357/oh-my-pi/pull/19954) by [@JamieJ5926](https://github.com/JamieJ5926))
 - The localhost-run image backend publishes the tunnel's own URL (e.g. `https://<id>.app.lhr.life`) instead of `https://admin.localhost.run` ([#21147](https://github.com/can1357/oh-my-pi/issues/21147))
 - Key hints such as the interrupt key next to "Working…" honor the theme's `symbols.overrides` for `key.*` glyphs ([#20926](https://github.com/can1357/oh-my-pi/issues/20926))
 - A positive `tools.maxTimeout` now caps bash and eval calls that pass `timeout: 0`, and the watcher hint gives watchers a deadline ([#21164](https://github.com/can1357/oh-my-pi/issues/21164))
@@ -34,6 +33,7 @@
 - `issue://` and `pr://` list URLs reject unsupported query parameters such as `page`/`offset` and say when a list was truncated at its limit ([#17536](https://github.com/can1357/oh-my-pi/issues/17536))
 - Sessions started in the Windows temp folder no longer split between `-tmp` and `-AppData-Local-Temp` folders when `%TEMP%` uses an 8.3 short name ([#18305](https://github.com/can1357/oh-my-pi/issues/18305))
 - `browser.open` no longer prints a URL's query, fragment or credentials in its summary or status line ([#17724](https://github.com/can1357/oh-my-pi/issues/17724))
+- Fixed `:max` on a Bedrock inference-profile ARN being sent to Bedrock as part of the model id (HTTP 400); `:max` and `:auto` on those ARNs now set the thinking level, as they do on other models ([#16568](https://github.com/can1357/oh-my-pi/issues/16568), [#19954](https://github.com/can1357/oh-my-pi/pull/19954) by [@JamieJ5926](https://github.com/JamieJ5926))
 - Wide tables in `ask` forms wrap each cell within its column instead of cutting rows off with `…` ([#21176](https://github.com/can1357/oh-my-pi/issues/21176))
 - Removed the documented `PI_TUI_TSP_RECORD` variable, which no longer records anything ([#21095](https://github.com/can1357/oh-my-pi/issues/21095))
 - Chrome panel sessions now act in the tab you sent the prompt from instead of opening a background tab, unless you ask for a new one
