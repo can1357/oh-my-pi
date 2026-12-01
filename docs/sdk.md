@@ -261,6 +261,7 @@ Behavior:
 1. optional command/template expansion (`/` commands, custom commands, file slash commands, prompt templates)
 2. if currently streaming:
    - `streamingBehavior: "steer" | "followUp"` chooses how `prompt()` queues
+   - without it, a turn the agent started on its own (an IRC wake, a background-job delivery, a scheduled continuation) is waited out and the prompt runs next; it is rejected while another client prompt is in flight
    - extension `sendUserMessage(content)` defaults to steer when `deliverAs` is omitted
    - queued messages are preserved instead of throwing work away
 3. if idle:

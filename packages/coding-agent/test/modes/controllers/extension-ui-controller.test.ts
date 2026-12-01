@@ -115,6 +115,23 @@ describe("ExtensionUiController form dialog", () => {
 		expect(h.composerFocused()).toBe(true);
 	});
 
+	it("offers Decline beside Cancel on a declinable form and resolves the button pressed", async () => {
+		const harness = makeHarness();
+		const declined = harness.controller.showDeclinableFormDialog(formHtml);
+		harness.term.press("tab"); // the Submit row
+		expect(harness.screen()).toMatch(/Submit\s+Decline\s+Cancel/);
+		harness.term.press("right"); // Decline
+		harness.term.press("enter");
+		expect(await declined).toBe("decline");
+		expect(harness.composerFocused()).toBe(true);
+
+		const cancelled = harness.controller.showDeclinableFormDialog(formHtml);
+		harness.term.press("tab");
+		harness.term.press("left"); // wraps back to Cancel
+		harness.term.press("enter");
+		expect(await cancelled).toBe("cancel");
+	});
+
 	it("gives the form's text boxes the app's Vim mode: Esc leaves Insert before handing the keys back", async () => {
 		const h = makeHarness();
 		Object.assign(h.ctx, { dialogVim: () => ({}) });
