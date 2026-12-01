@@ -2095,21 +2095,31 @@ impl Shell {
 	/// A background job's lone command was a host callout
 	/// ([`proc::BangStage::Callout`]) the host has seen: unless it handed
 	/// the job to a subshell meanwhile
-	/// ([`ShellApi::exec_subshell_in`]), the job keeps its virtual pid.
-	/// Called when the host steps the shell again.
+	/// ([`ShellApi::exec_subshell_in`], which a utility that runs its
+	/// command on a later turn does), the job keeps its virtual pid. Called
+	/// when the host steps the shell again; a call the calling vproc still
+	/// awaits, and that has not been answered, keeps its decision open.
 	fn settle_callouts(&mut self) {
+		let k = &self.k;
+		let seen: Vec<Vpid> = self
+			.procs
+			.iter()
+			.flat_map(|p| {
+				p.frames.iter().filter_map(move |f| {
+					f.scratch.as_ref()?.exec.as_ref().and_then(|e| match &e.waiting {
+						Some(proc::Awaited::Call(id)) if !k.results.contains_key(id) => {
+							Some(p.vpid)
+						},
+						_ => None,
+					})
+				})
+			})
+			.collect();
 		let seen: Vec<Vpid> = self
 			.k
 			.bangs
 			.iter()
-			.filter(|b| {
-				b.stage == proc::BangStage::Callout
-					&& !self
-						.k
-						.calls_out
-						.iter()
-						.any(|(_, call)| call.vpid == b.vproc)
-			})
+			.filter(|b| b.stage == proc::BangStage::Callout && !seen.contains(&b.vproc))
 			.map(|b| b.vproc)
 			.collect();
 		for vproc in seen {
