@@ -56,6 +56,7 @@ import {
 	pruneToolOutputs,
 	readToolSupersedeKey,
 } from "@oh-my-pi/pi-agent-core/compaction/pruning";
+import { V2_RETAINED_MESSAGE_TOKEN_BUDGET } from "@oh-my-pi/pi-agent-core/compaction/compaction-v2-streaming";
 import type { ProtectedToolMatcher } from "@oh-my-pi/pi-agent-core/compaction/tool-protection";
 import type {
 	AssistantMessage,
@@ -86,7 +87,7 @@ import type { CompactOptions, ContextUsage } from "../extensibility/extensions/t
 import type { GoalModeState } from "../goals/state";
 import { resolveMemoryBackend } from "../memory-backend/resolve";
 import type { MemoryBackendOperationContext } from "../memory-backend/types";
-import { customMessageEntryMessage } from "./transcript/transcript-entry";
+import { customMessageEntryMessage, transcriptEntryMessage } from "./transcript/transcript-entry";
 import { computeNonMessageTokens, type NonMessageTokenSource } from "./context-usage";
 import { createPlanReadMatcher } from "../plan-mode/plan-protection";
 import { isCompleteReadResult } from "../tools/read-supersede";
@@ -126,6 +127,7 @@ import {
 	getOpenAiRemoteCompactionPayload,
 	getReadableCompactionEntry,
 	isTranscriptEntry,
+	retainedPromptBlock,
 	retainedPromptBlocks,
 } from "./session-context";
 import type { CompactionEntry, SessionEntry } from "./session-entries";
@@ -4432,7 +4434,8 @@ export class SessionMaintenance {
 		const edgeCap = snapcompact.geometry(shape).capacity;
 		const textEdgeTokens = Math.ceil((2 * edgeCap * 1.15) / 4);
 		const SUMMARY_TEMPLATE_TOKENS = 2000;
-		const capReserve = textEdgeTokens + SUMMARY_TEMPLATE_TOKENS;
+		const retainedTokens = this.#retainedPromptTokens(preparation.messagesToSummarize.concat(preparation.turnPrefixMessages));
+		const capReserve = textEdgeTokens + SUMMARY_TEMPLATE_TOKENS + retainedTokens;
 		const thresholdTokens = resolveThresholdTokens(ctxWindow, settings);
 		// The trigger counts kept turns without opaque reasoning replay bytes and
 		// sees the pending prompt too; the window fit keeps the full count.
@@ -4497,6 +4500,12 @@ export class SessionMaintenance {
 			this.#tokenizer.countMessage(createCompactionSummaryMessage("", 0, timestamp, { blocks })) -
 			this.#tokenizer.countMessage(createCompactionSummaryMessage("", 0, timestamp))
 		);
+	}
+
+	/** Tokens the retained-prompt block charges the rebuilt summary for `messages` (see buildSessionContext). */
+	#retainedPromptTokens(messages: readonly AgentMessage[]): number {
+		const block = retainedPromptBlock(messages, V2_RETAINED_MESSAGE_TOKEN_BUDGET);
+		return block ? this.#tokenizer.countTokens(block.text) : 0;
 	}
 
 	/** Tokens the live model's window leaves after the compaction reserve; unbounded when the window is unknown. */
@@ -5104,7 +5113,11 @@ export class SessionMaintenance {
 	 * Returns 0 when not even one frame fits that budget — the rebuild could
 	 * never create headroom, so the caller must not append it.
 	 */
-	#computeSnapcompactRescueMaxFrames(settings: EngineCompactionSettings, keptTailTokens: number): number {
+	#computeSnapcompactRescueMaxFrames(
+		settings: EngineCompactionSettings,
+		keptTailTokens: number,
+		retainedTokens: number,
+	): number {
 		const ctxWindow = this.#model?.contextWindow ?? 0;
 		const shape = snapcompact.resolveShape(this.#model, cfgSnapcompactShape.get(this.#host.settings));
 		if (ctxWindow <= 0) return this.#snapcompactFrameHardCap(shape);
@@ -5118,7 +5131,8 @@ export class SessionMaintenance {
 		const edgeCap = snapcompact.geometry(shape).capacity;
 		const textEdgeTokens = Math.ceil((2 * edgeCap * 1.15) / 4);
 		const SUMMARY_TEMPLATE_TOKENS = 2000;
-		const frameBudget = recoveryBandTokens - baseTokens - keptTailTokens - textEdgeTokens - SUMMARY_TEMPLATE_TOKENS;
+		const frameBudget =
+			recoveryBandTokens - baseTokens - keptTailTokens - textEdgeTokens - SUMMARY_TEMPLATE_TOKENS - retainedTokens;
 		const frameCost = snapcompact.plannedFrameTokens(shape);
 		if (frameBudget < frameCost) return 0;
 		// Same hard caps as #computeSnapcompactMaxFrames: a threshold-derived
@@ -5173,6 +5187,7 @@ export class SessionMaintenance {
 		// shrinks the real culprit. Bail and let the elide/image tiers handle
 		// that tail instead.
 		let keptTailTokens = 0;
+		const retainedMessages: AgentMessage[] = [];
 		let inKeptRegion = false;
 		for (const entry of branchEntries) {
 			if (entry.id === staleEntry.firstKeptEntryId) inKeptRegion = true;
@@ -5181,14 +5196,23 @@ export class SessionMaintenance {
 				inKeptRegion = true;
 				continue;
 			}
-			if (!inKeptRegion) continue;
+			// Summarized entries before the kept region: the rebuild's retained prompts come from these.
+			if (!inKeptRegion) {
+				const retained = transcriptEntryMessage(entry);
+				if (retained) retainedMessages.push(retained);
+				continue;
+			}
 			const message = (entry as { message?: AgentMessage }).message;
 			if (message) keptTailTokens += this.#tokenizer.countMessage(message);
 		}
 		const archive = snapcompact.getPreservedArchive(staleEntry.preserveData);
 		if (!archive || archive.frames.length <= 1) return undefined;
 		if (!snapcompact.archiveSourceText(archive)) return undefined;
-		const maxFrames = this.#computeSnapcompactRescueMaxFrames(settings, keptTailTokens);
+		const maxFrames = this.#computeSnapcompactRescueMaxFrames(
+			settings,
+			keptTailTokens,
+			this.#retainedPromptTokens(retainedMessages),
+		);
 		if (maxFrames < 1 || maxFrames >= archive.frames.length) return undefined;
 
 		let result: snapcompact.CompactionResult;
