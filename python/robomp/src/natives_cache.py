@@ -165,14 +165,37 @@ def _repo_slug(repo: str) -> str:
     return repo.replace("/", "__")
 
 
+def _open_directory_at(name: str, *, dir_fd: int) -> int:
+    """Open directory ``name`` in ``dir_fd``; raise if it is a symbolic link or not a directory.
+
+    ``O_NOFOLLOW`` goes without ``O_DIRECTORY``: gVisor follows a final
+    symbolic link when both flags are set, so the type check runs on the open
+    descriptor instead. ``O_NONBLOCK`` keeps a FIFO at ``name`` from blocking.
+    """
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    if not stat.S_ISDIR(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), name)
+    return fd
+
+
 @contextmanager
-def _directory(path: Path, *, create: bool = False, owner: tuple[int, int] | None = None) -> Generator[int]:
-    """Pin every directory component without following symbolic links."""
-    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+def _directory(path: Path, *, root: Path, create: bool = False, owner: tuple[int, int] | None = None) -> Generator[int]:
+    """Pin directory ``path``, which is ``root`` or below it, and yield a descriptor for it.
+
+    ``root`` is opened by its path, following links: the caller vouches that
+    no slot can change ``root`` or a directory above it. Each component of
+    ``path`` below ``root`` is then opened without following a link, so a
+    link planted there raises instead of leading elsewhere. With ``create``,
+    a missing component is made with mode 0700 and handed to ``owner`` if
+    given. Raises ``ValueError`` when ``path`` is not ``root`` or below it.
+    """
+    rel = Path(os.path.abspath(path)).relative_to(os.path.abspath(root))
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        for part in path.absolute().parts[1:]:
+        for part in rel.parts:
             try:
-                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                child = _open_directory_at(part, dir_fd=fd)
             except FileNotFoundError:
                 if not create:
                     raise
@@ -180,7 +203,7 @@ def _directory(path: Path, *, create: bool = False, owner: tuple[int, int] | Non
                     os.mkdir(part, 0o700, dir_fd=fd)
                 except FileExistsError:
                     pass
-                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                child = _open_directory_at(part, dir_fd=fd)
                 if owner is not None:
                     os.fchown(child, *owner)
             os.close(fd)
@@ -276,10 +299,12 @@ class NativesCache:
         max_entries_per_repo: int = 8,
         max_bytes: int = 4 * 1024**3,
     ) -> None:
-        self.root = root
+        root.mkdir(parents=True, exist_ok=True)
+        # Operator-configured, so resolved once; `_directory` pins the cache's
+        # entries from this root.
+        self.root = Path(os.path.realpath(root))
         self.max_entries_per_repo = max(1, max_entries_per_repo)
         self.max_bytes = max(0, max_bytes)
-        root.mkdir(parents=True, exist_ok=True)
 
     # ---- layout helpers ----
     def repo_root(self, repo: str) -> Path:
@@ -314,7 +339,7 @@ class NativesCache:
         try:
             lines = (seed_dir / "trees.txt").read_text(encoding="utf-8").splitlines()
             key = _key_from_lines(lines, target_triple())
-            return self.capture("_image-seed", key, seed_dir, expected_uid=os.geteuid())
+            return self.capture("_image-seed", key, seed_dir, trusted_root=seed_dir, expected_uid=os.geteuid())
         except (OSError, ValueError, RuntimeError):
             log.exception("natives_cache image seed import failed")
             return None
@@ -326,14 +351,22 @@ class NativesCache:
         key: str,
         native_dir: Path,
         *,
+        trusted_root: Path,
         owner: tuple[int, int] | None = None,
     ) -> CacheHit | None:
-        """Copy cached artifacts into independent workspace inodes."""
+        """Copy cached artifacts into independent workspace inodes.
+
+        ``native_dir`` lies below ``trusted_root``, a directory no slot can
+        change (the configured workspace root); see `_directory`.
+        """
         entry = self.lookup(repo, key)
         if entry is None:
             return None
         copied: list[Path] = []
-        with _directory(entry) as source, _directory(native_dir, create=True, owner=owner) as dest:
+        with (
+            _directory(entry, root=self.root) as source,
+            _directory(native_dir, root=trusted_root, create=True, owner=owner) as dest,
+        ):
             if owner is not None:
                 os.fchown(dest, *owner)
             names = sorted(name for name in os.listdir(source) if fnmatch.fnmatchcase(name, _CACHED_NODE_GLOB))
@@ -349,12 +382,16 @@ class NativesCache:
         key: str,
         native_dir: Path,
         *,
+        trusted_root: Path,
         source_workspace: str | None = None,
         commit: str | None = None,
         expected_uid: int | None = None,
     ) -> Path | None:
         """Atomically capture ``native_dir`` contents under ``key``.
 
+        ``native_dir`` lies below ``trusted_root``, a directory no slot can
+        change (the configured workspace root, or the image seed dir); see
+        `_directory`.
         Returns the final cache directory on store, ``None`` if there was
         nothing to capture or if another worker already populated the same
         key (idempotent under flock).
@@ -362,7 +399,7 @@ class NativesCache:
         if expected_uid is None:
             expected_uid = os.geteuid()
         try:
-            with _directory(native_dir) as source:
+            with _directory(native_dir, root=trusted_root) as source:
                 node_names = sorted(name for name in os.listdir(source) if fnmatch.fnmatchcase(name, _CACHED_NODE_GLOB))
                 if not node_names or any(name not in os.listdir(source) for name in _CACHED_COMPANION_FILES):
                     return None
@@ -379,7 +416,7 @@ class NativesCache:
                         shutil.rmtree(staging, ignore_errors=True)
                     staging.mkdir(parents=True)
                     try:
-                        with _directory(staging) as dest:
+                        with _directory(staging, root=self.root) as dest:
                             for name in (*node_names, *_CACHED_COMPANION_FILES):
                                 _copy_file(source, dest, name, expected_uid=expected_uid)
                         manifest = {

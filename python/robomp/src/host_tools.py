@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import subprocess
 import time
 from collections.abc import Callable, Mapping
@@ -28,6 +29,7 @@ from robomp.git_ops import GitCommandError, HeadDriftError
 from robomp.github_backend import GitHubBackend
 from robomp.github_client import GitHubError, IssueInfo, PullRequestFileInfo, RepoInfo
 from robomp.issue_index import entry_state, parse_search_query
+from robomp.natives_cache import _directory
 from robomp.sandbox import (
     GitTransport,
     Workspace,
@@ -1286,6 +1288,34 @@ def _build_push_branch(bindings: ToolBindings) -> HostTool[Any, Any]:
     )
 
 
+def _write_workspace_file(
+    workspace: Workspace, directory: Path, name: str, text: str, *, owner: tuple[int, int] | None
+) -> None:
+    """Write ``directory/name`` as a new file, handed to ``owner`` if given, through no link.
+
+    ``directory`` is in the slot-owned ``workspace``, which the slot can
+    change while root writes. Below the configured workspace root (the
+    parent of ``workspace.root``), each directory on the way is opened
+    without following a link, and the text goes into a new temporary file
+    that then replaces ``name``: a symlink or hard link the slot left at
+    ``name`` is replaced, never written through or handed over.
+    """
+    with _directory(directory, root=workspace.root.parent, create=True, owner=owner) as dir_fd:
+        tmp = f".{name}.{secrets.token_hex(12)}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o666, dir_fd=dir_fd)
+        try:
+            with open(fd, "w", encoding="utf-8") as handle:
+                if owner is not None:
+                    os.fchown(handle.fileno(), *owner)
+                handle.write(text)
+            os.replace(tmp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        finally:
+            try:
+                os.unlink(tmp, dir_fd=dir_fd)
+            except FileNotFoundError:
+                pass
+
+
 # ---------- gh_open_pr ----------
 def _build_open_pr(bindings: ToolBindings) -> HostTool[Any, Any]:
     def execute(args: dict[str, Any], _ctx: HostToolContext[Any]) -> str:
@@ -1344,19 +1374,19 @@ def _build_open_pr(bindings: ToolBindings) -> HostTool[Any, Any]:
         bindings.db.set_issue_pr(bindings.issue_key, pr.number)
         bindings.db.set_issue_state(bindings.issue_key, "opened")
         needs_info_label_cleared = _remove_needs_info_label(bindings) if was_needs_info else False
-        artifact = bindings.workspace.artifacts_dir / "pr.json"
-        artifact.write_text(
-            json.dumps(
-                {
-                    "repo": pr.repo,
-                    "number": pr.number,
-                    "url": pr.html_url,
-                    "head": pr.head_ref,
-                    "base": pr.base_ref,
-                },
-                indent=2,
-            ),
-            encoding="utf-8",
+        pr_record = {
+            "repo": pr.repo,
+            "number": pr.number,
+            "url": pr.html_url,
+            "head": pr.head_ref,
+            "base": pr.base_ref,
+        }
+        _write_workspace_file(
+            bindings.workspace,
+            bindings.workspace.artifacts_dir,
+            "pr.json",
+            json.dumps(pr_record, indent=2),
+            owner=None,
         )
         result: dict[str, Any] = {"pr_number": pr.number, "url": pr.html_url}
         if needs_info_label_cleared:
@@ -1458,23 +1488,27 @@ def _build_repro_record(bindings: ToolBindings) -> HostTool[Any, Any]:
             _raise_command("repro_record requires 'output' (may be empty string).")
         if not isinstance(exit_code, int):
             _raise_command("repro_record requires an integer 'exit_code'.")
-        bindings.workspace.repro_dir.mkdir(parents=True, exist_ok=True)
         slug = "".join(c if c.isalnum() else "-" for c in title.lower()).strip("-")[:48] or "repro"
         ts = int(time.time())
         target = bindings.workspace.repro_dir / f"{ts}-{slug}.md"
-        target.write_text(
-            f"# {title}\n\n"
-            f"- exit_code: {exit_code}\n"
-            f"- command:\n\n```\n{command}\n```\n\n"
-            f"## Output\n\n```\n{output}\n```\n",
-            encoding="utf-8",
-        )
         # Single-ownership invariant: workspace files belong to the active
-        # slot. The orchestrator (root) wrote this file directly, so hand it
-        # over before the audit row lands so the agent can edit/delete it.
-        if _slot_permissions_active(bindings.slot_uid):
-            assert bindings.slot_uid is not None
-            os.chown(target, bindings.slot_uid, bindings.slot_uid)
+        # slot. The orchestrator (root) writes this file, so it hands it over
+        # before the audit row lands and the agent can edit/delete it.
+        slot_uid = bindings.slot_uid
+        owner = (slot_uid, slot_uid) if _slot_permissions_active(slot_uid) and slot_uid is not None else None
+        try:
+            _write_workspace_file(
+                bindings.workspace,
+                target.parent,
+                target.name,
+                f"# {title}\n\n"
+                f"- exit_code: {exit_code}\n"
+                f"- command:\n\n```\n{command}\n```\n\n"
+                f"## Output\n\n```\n{output}\n```\n",
+                owner=owner,
+            )
+        except OSError as exc:
+            _raise_command(f"repro_record could not write {target.relative_to(bindings.workspace.root)}: {exc}")
         result: dict[str, Any] = {"path": str(target.relative_to(bindings.workspace.root))}
         if _advance_needs_info(bindings, "reproducing"):
             result["cleared_needs_info"] = True

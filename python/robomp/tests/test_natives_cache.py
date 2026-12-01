@@ -180,7 +180,7 @@ def test_populate_workspace_miss_is_noop(tmp_path: Path) -> None:
     repo_dir = _seed_repo(tmp_path / "ws" / "repo")
     native_dir = repo_dir / "packages" / "natives" / "native"
     before = sorted(p.name for p in native_dir.iterdir())
-    hit = cache.populate_workspace(REPO, "deadbeef" * 8, native_dir)
+    hit = cache.populate_workspace(REPO, "deadbeef" * 8, native_dir, trusted_root=tmp_path)
     after = sorted(p.name for p in native_dir.iterdir())
     assert hit is None
     assert before == after
@@ -191,7 +191,7 @@ def test_capture_then_populate_copies_artifacts(tmp_path: Path) -> None:
     src_repo = _seed_repo(tmp_path / "src" / "repo")
     native_dir = _populate_built_artifacts(src_repo)
     key = compute_key(src_repo, target="linux-arm64")
-    stored = cache.capture(REPO, key, native_dir, source_workspace="src__001")
+    stored = cache.capture(REPO, key, native_dir, trusted_root=tmp_path, source_workspace="src__001")
     assert stored is not None
     manifest = json.loads((stored / "manifest.json").read_text())
     assert manifest["key"] == key
@@ -203,7 +203,7 @@ def test_capture_then_populate_copies_artifacts(tmp_path: Path) -> None:
     _git(["clone", str(src_repo), str(dst_repo)], cwd=dst_repo.parent)
     dst_native = dst_repo / "packages" / "natives" / "native"
     dst_native.mkdir(parents=True, exist_ok=True)
-    hit = cache.populate_workspace(REPO, key, dst_native)
+    hit = cache.populate_workspace(REPO, key, dst_native, trusted_root=tmp_path)
     assert hit is not None
     assert {p.name for p in hit.files} >= {
         "pi_natives.linux-arm64.node",
@@ -236,7 +236,7 @@ def test_capture_rejects_symlink_sources(tmp_path: Path, name: str) -> None:
     (native / name).unlink()
     (native / name).symlink_to(secret)
     with pytest.raises(OSError):
-        cache.capture(REPO, "key", native, expected_uid=os.geteuid())
+        cache.capture(REPO, "key", native, trusted_root=tmp_path, expected_uid=os.geteuid())
     assert cache.lookup(REPO, "key") is None
 
 
@@ -255,7 +255,7 @@ def test_capture_rejects_source_replaced_during_capture(tmp_path: Path, monkeypa
 
     monkeypatch.setattr(natives_cache, "_copy_file", replace_then_copy)
     with pytest.raises(OSError):
-        cache.capture(REPO, "key", native, expected_uid=os.geteuid())
+        cache.capture(REPO, "key", native, trusted_root=tmp_path, expected_uid=os.geteuid())
     assert cache.lookup(REPO, "key") is None
 
 
@@ -275,35 +275,86 @@ def test_image_seed_serves_matching_source_key_across_repositories(tmp_path: Pat
     assert cache.import_image_seed(native) is not None
     key = compute_key(repo)
     dest = tmp_path / "consumer" / "native"
-    assert cache.populate_workspace("another/repo", key, dest) is not None
+    assert cache.populate_workspace("another/repo", key, dest, trusted_root=tmp_path) is not None
     assert (dest / "index.js").read_text() == "export const X = 1;\n"
-    assert cache.populate_workspace(REPO, "different-key", tmp_path / "miss") is None
+    assert cache.populate_workspace(REPO, "different-key", tmp_path / "miss", trusted_root=tmp_path) is None
 
 
 def test_populate_rejects_symlinked_destination(tmp_path: Path) -> None:
     cache = _cache(tmp_path)
     native = _populate_built_artifacts(_seed_repo(tmp_path / "repo"))
-    cache.capture(REPO, "key", native, expected_uid=os.geteuid())
+    cache.capture(REPO, "key", native, trusted_root=tmp_path, expected_uid=os.geteuid())
     victim = tmp_path / "victim"
     victim.mkdir()
     link = tmp_path / "link"
     link.symlink_to(victim, target_is_directory=True)
     with pytest.raises(OSError):
-        cache.populate_workspace(REPO, "key", link)
+        cache.populate_workspace(REPO, "key", link, trusted_root=tmp_path)
     assert list(victim.iterdir()) == []
+
+
+def test_populate_hands_nothing_over_through_a_planted_workspace_link(tmp_path: Path) -> None:
+    # The slot is the test user itself, so the real fchown succeeds unprivileged.
+    # Root takes the same path with the slot's uid: artifacts appearing in
+    # `outside` are files root wrote there, in a directory it handed to the slot.
+    cache = _cache(tmp_path)
+    native = _populate_built_artifacts(_seed_repo(tmp_path / "repo"))
+    cache.capture(REPO, "key", native, trusted_root=tmp_path, expected_uid=os.geteuid())
+    checkout = tmp_path / "workspaces" / "octo__widget__7" / "repo"
+    (checkout / "packages").mkdir(parents=True)
+    outside = tmp_path / "outside"
+    (outside / "native").mkdir(parents=True)
+    (checkout / "packages" / "natives").symlink_to(outside, target_is_directory=True)
+    refused = False
+    try:
+        cache.populate_workspace(
+            REPO,
+            "key",
+            checkout / "packages" / "natives" / "native",
+            trusted_root=tmp_path / "workspaces",
+            owner=(os.getuid(), os.getgid()),
+        )
+    except OSError:
+        refused = True
+
+    assert list((outside / "native").iterdir()) == []
+    assert refused
+
+
+def test_populate_works_under_a_symlinked_workspace_root_and_refuses_links_below(tmp_path: Path) -> None:
+    # A symlinked parent above the configured workspace root is the operator's
+    # (macOS `/tmp`, a linked `/home`); a link below it is the slot's.
+    cache = _cache(tmp_path)
+    native = _populate_built_artifacts(_seed_repo(tmp_path / "repo"))
+    cache.capture(REPO, "key", native, trusted_root=tmp_path, expected_uid=os.geteuid())
+    (tmp_path / "real" / "workspaces").mkdir(parents=True)
+    (tmp_path / "linked").symlink_to(tmp_path / "real", target_is_directory=True)
+    workspaces = tmp_path / "linked" / "workspaces"
+    native_dir = workspaces / "octo__widget__7" / "repo" / "packages" / "natives" / "native"
+
+    hit = cache.populate_workspace(REPO, "key", native_dir, trusted_root=workspaces)
+
+    assert hit is not None
+    assert (native_dir / "index.js").read_text() == "export const X = 1;\n"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (native_dir.parent / "linked-native").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(OSError):
+        cache.populate_workspace(REPO, "key", native_dir.parent / "linked-native", trusted_root=workspaces)
+    assert list(outside.iterdir()) == []
 
 
 def test_populate_rejects_symlinked_cache_artifact(tmp_path: Path) -> None:
     cache = _cache(tmp_path)
     native = _populate_built_artifacts(_seed_repo(tmp_path / "repo"))
-    entry = cache.capture(REPO, "key", native, expected_uid=os.geteuid())
+    entry = cache.capture(REPO, "key", native, trusted_root=tmp_path, expected_uid=os.geteuid())
     assert entry is not None
     secret = tmp_path / "secret"
     secret.write_text("private marker")
     (entry / "index.js").unlink()
     (entry / "index.js").symlink_to(secret)
     with pytest.raises(OSError):
-        cache.populate_workspace(REPO, "key", tmp_path / "workspace" / "native")
+        cache.populate_workspace(REPO, "key", tmp_path / "workspace" / "native", trusted_root=tmp_path)
     assert not (tmp_path / "workspace" / "native" / "index.js").exists()
 
 
@@ -311,7 +362,7 @@ def test_capture_rejects_foreign_owned_file(tmp_path: Path) -> None:
     cache = _cache(tmp_path)
     native = _populate_built_artifacts(_seed_repo(tmp_path / "repo"))
     with pytest.raises(PermissionError):
-        cache.capture(REPO, "key", native, expected_uid=os.geteuid() + 1)
+        cache.capture(REPO, "key", native, trusted_root=tmp_path, expected_uid=os.geteuid() + 1)
     assert cache.lookup(REPO, "key") is None
 
 
@@ -321,7 +372,7 @@ def test_capture_skips_when_artifacts_incomplete(tmp_path: Path) -> None:
     native_dir = repo / "packages" / "natives" / "native"
     # Only the .node — missing companions → capture refuses.
     (native_dir / "pi_natives.linux-arm64.node").write_bytes(b"x")
-    assert cache.capture(REPO, "k", native_dir) is None
+    assert cache.capture(REPO, "k", native_dir, trusted_root=tmp_path) is None
     # And no entry was created.
     assert not cache.entry_dir(REPO, "k").exists()
 
@@ -339,7 +390,7 @@ def test_capture_is_idempotent_under_lock(tmp_path: Path) -> None:
 
     def run() -> None:
         barrier.wait()
-        results.append(cache.capture(REPO, key, native_dir))
+        results.append(cache.capture(REPO, key, native_dir, trusted_root=tmp_path))
 
     threads = [threading.Thread(target=run) for _ in range(2)]
     for t in threads:
@@ -360,14 +411,14 @@ def test_populate_replaces_existing_file_atomically(tmp_path: Path) -> None:
     src_repo = _seed_repo(tmp_path / "src" / "repo")
     _populate_built_artifacts(src_repo, body=b"\x7fELF.A")
     key = compute_key(src_repo, target="linux-arm64")
-    cache.capture(REPO, key, src_repo / "packages" / "natives" / "native")
+    cache.capture(REPO, key, src_repo / "packages" / "natives" / "native", trusted_root=tmp_path)
 
     dst_native = tmp_path / "dst" / "packages" / "natives" / "native"
     dst_native.mkdir(parents=True)
     # Pre-existing stub bytes — populate must replace, not append/error.
     target = dst_native / "pi_natives.linux-arm64.node"
     target.write_bytes(b"old-stub")
-    hit = cache.populate_workspace(REPO, key, dst_native)
+    hit = cache.populate_workspace(REPO, key, dst_native, trusted_root=tmp_path)
     assert hit is not None
     assert target.read_bytes() == b"\x7fELF.A"
 
@@ -421,7 +472,7 @@ def test_gc_preserves_populated_workspace(tmp_path: Path) -> None:
     entry = _stamp_entry(cache, REPO, "k1", now - 500)
     _stamp_entry(cache, REPO, "k2", now - 100)
     workspace = tmp_path / "ws"
-    assert cache.populate_workspace(REPO, "k1", workspace) is not None
+    assert cache.populate_workspace(REPO, "k1", workspace, trusted_root=tmp_path) is not None
     cache.gc(REPO)
     assert not entry.exists()
     assert (workspace / "pi_natives.linux-arm64.node").read_bytes() == b"x" * 1024
