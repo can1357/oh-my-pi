@@ -1,6 +1,6 @@
 import type { ShellTrace, ShellTraceHistoryEvent } from "@oh-my-pi/pi-wire";
 import { COLUMN_ELLIPSIS } from "../../../tools/streaming-output";
-import type { BashOutputFormat } from "./classify";
+import type { BashOutputFormat } from "./format";
 import { bashTraceProducers } from "./producers";
 
 interface SourceLines {

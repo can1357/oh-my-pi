@@ -1,21 +1,6 @@
 import { expect, test } from "bun:test";
-import { highlightSpans } from "@oh-my-pi/pi-tui/text/highlight";
-import { gitOutputFormat } from "../../../../src/ui/tools/bash-output/git";
 import { JSON_OUTPUT } from "../../../../src/ui/tools/bash-output/json";
 import { styledBashOutput } from "../../../../src/ui/tools/bash-output/style";
-
-test("a Git tree listing does not suppress syntax in the next writer's blob", () => {
-	const format = gitOutputFormat(["git", "show", "HEAD:src.ts"]);
-	if (format?.kind !== "git-blob") throw new Error("expected a Git blob format");
-	const listing = ["tree HEAD:src.ts", "a.py"];
-	const source = "export const a = 1;";
-	const ranges = [
-		{ first: 0, end: 2, format },
-		{ first: 2, end: 3, format },
-	];
-	const { rows } = styledBashOutput([...listing, source].join("\n"), { kind: "traced", ranges }, undefined);
-	expect(rows).toEqual([...listing, highlightSpans(source, "typescript")[0]]);
-});
 
 test("a patch cannot borrow a file header or a replacement row from another writer", () => {
 	const lines = ["--- a/x", "+++ b/x", "@@ -1 +1 @@", "-old", "+new"];

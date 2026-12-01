@@ -365,6 +365,7 @@ export class UiHelpers {
 								minimized: message.meta?.minimized,
 								images: message.images,
 								showImages: cfgTerminalShowImages.get(settings),
+								trace: message.trace,
 							}
 						: {}),
 				});
