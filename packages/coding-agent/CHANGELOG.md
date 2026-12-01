@@ -4,7 +4,7 @@
 
 ### Added
 
-- Added `contextFiles.nested`, which loads the `AGENTS.md` and `CLAUDE.md` files of a directory below cwd the first time `read`, `write`, `edit` or `ast_edit` touches a path in it, and loads them again if compaction drops them
+- Added `contextFiles.nested`, which loads the `AGENTS.md` and `CLAUDE.md` files of a directory below cwd the first time `read`, `write`, `edit` or `ast_edit` touches a path in it, and loads them again if compaction drops them ([#21294](https://github.com/can1357/oh-my-pi/pull/21294) by [@ryan-bert](https://github.com/ryan-bert))
 - With `task.crossInstance`, typing in a session gives the omp instances it messaged in the last 10 minutes a fresh 20-message budget, so human-in-the-loop exchanges between sessions are no longer refused ([#21241](https://github.com/can1357/oh-my-pi/issues/21241))
 - RPC-mode sessions (`--mode rpc`) now join cross-instance agent messaging like the TUI does, and prompts sent by the RPC client also refresh that budget ([#21241](https://github.com/can1357/oh-my-pi/issues/21241))
 - Transcript blocks for aborted replies now flag the interruption, including an Esc interrupt; a silent abort still ends the reply as done
