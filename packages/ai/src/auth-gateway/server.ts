@@ -70,6 +70,7 @@ import {
 	json,
 	noStoreErrorResponse,
 	readBearerToken,
+	refusalResponse,
 	resolveClientIdentity,
 	withCors,
 } from "./http";
@@ -596,7 +597,7 @@ async function handleFormatEndpoint(
 		parsed.options.serviceTier,
 	);
 	if (controller.signal.aborted) return clientClosedResponse(route);
-	if ("status" in apiKey) return route.module.formatError(apiKey.status, apiKey.type, apiKey.message);
+	if ("status" in apiKey) return refusalResponse(apiKey, route.module.formatError);
 
 	const streamOpts = buildStreamOptions(parsed, model, controller.signal);
 	// Only the upstream-bound options: `encodeStream` reads the caller's parsed
@@ -711,7 +712,7 @@ async function handlePiNative(
 		parsed.options.serviceTier,
 	);
 	if (controller.signal.aborted) return aborted();
-	if ("status" in apiKey) return noStoreErrorResponse(apiKey.status, apiKey.type, apiKey.message);
+	if ("status" in apiKey) return refusalResponse(apiKey, noStoreErrorResponse);
 
 	// Per-session provider learning, owned by this gateway instance. The map is
 	// non-serializable, so `parseRequest` cannot accept one from the wire and
@@ -1080,7 +1081,7 @@ export function createAuthGatewayRouter(hostOpts: AuthGatewayRouteOptions): Auth
 export function startAuthGateway(opts: AuthGatewayBootOptions): AuthGatewayServerHandle {
 	const bind = parseBind(opts.bind ?? DEFAULT_AUTH_GATEWAY_BIND);
 	const tokens = new Set<string>(opts.bearerTokens);
-	const clients = new AuthGatewayClientTable(opts.storage.sessions, tokens);
+	const clients = new AuthGatewayClientTable(opts.storage.sessions, opts.storage.usage, tokens);
 	if (opts.clients) clients.set(opts.clients);
 	// A client table, even an empty one, keeps bearer auth on without a gateway token.
 	let requireBearer = tokens.size > 0 || opts.clients !== undefined;

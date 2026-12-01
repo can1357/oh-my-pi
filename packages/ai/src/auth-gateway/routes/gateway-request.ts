@@ -8,7 +8,7 @@ import { classifyGatewayError } from "../../error/gateway";
 import type { Api, Model } from "../../types";
 import { deterministicUuid } from "../../utils/deterministic-id";
 import { type AuthGatewayRouteOptions, gatewayRequestLogFields, resolveGatewayApiKey } from "../dispatch";
-import { codedErrorResponse } from "../http";
+import { codedErrorResponse, refusalResponse } from "../http";
 
 /** 499 answer for a request whose client went away. */
 export function abortedResponse(): Response {
@@ -29,7 +29,7 @@ export async function resolveRouteCredential(
 	const sessionId = deterministicUuid(`${namespace}\u0000${model.provider}/${model.id}`);
 	const apiKey = await resolveGatewayApiKey(bootOpts, model, sessionId, signal, peer);
 	if (signal.aborted) return abortedResponse();
-	if ("status" in apiKey) return codedErrorResponse(apiKey.status, apiKey.type, apiKey.message);
+	if ("status" in apiKey) return refusalResponse(apiKey, codedErrorResponse);
 	return { sessionId, apiKey };
 }
 

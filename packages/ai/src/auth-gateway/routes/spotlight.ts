@@ -18,7 +18,7 @@ import {
 import { deterministicUuid } from "../../utils/deterministic-id";
 import { readBoundedRequestBody } from "../../utils/request-body";
 import { type AuthGatewayRouteOptions, gatewayRequestLogFields, resolveGatewayProviderKey } from "../dispatch";
-import { json, mirrorRequestAbort } from "../http";
+import { json, mirrorRequestAbort, refusalResponse } from "../http";
 
 /** Allow ranking a cold start; the access check only needs Cloud itself. */
 const RANK_TIMEOUT_MS = 120_000;
@@ -80,7 +80,7 @@ export async function handleSpotlight(
 		{ signal: controller.signal },
 	);
 	if (controller.signal.aborted) return aborted();
-	if ("status" in apiKey) return spotlightError(apiKey.status, apiKey.type, apiKey.message);
+	if ("status" in apiKey) return refusalResponse(apiKey, spotlightError);
 	logger.info("auth-gateway request", {
 		requestId,
 		format: ranking ? "spotlight" : "spotlight-access",

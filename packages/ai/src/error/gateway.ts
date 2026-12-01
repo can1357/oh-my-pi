@@ -5,6 +5,8 @@ export interface GatewayErrorClassification {
 	status: number;
 	type: string;
 	message: string;
+	/** Seconds the caller should wait before retrying, sent as `Retry-After`. */
+	retryAfterSeconds?: number;
 }
 
 /**

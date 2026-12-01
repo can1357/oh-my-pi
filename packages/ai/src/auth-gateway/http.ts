@@ -9,6 +9,7 @@ import * as os from "node:os";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getInstallId } from "@oh-my-pi/pi-utils";
 import { extractClaudeMetadataSessionId } from "../providers/anthropic-identity";
+import type { GatewayErrorClassification } from "../error/gateway";
 import type { Api, Model, ServiceTier } from "../types";
 import type { ClientUsageIdentity } from "../usage";
 
@@ -40,6 +41,18 @@ export function codedErrorResponse(status: number, type: string, message: string
 /** Error body of the pi-native and SystemOne routes: `{ error: { type, message } }`. */
 export function noStoreErrorResponse(status: number, type: string, message: string): Response {
 	return new Response(JSON.stringify({ error: { type, message } }), { status, headers: NO_STORE_JSON_HEADERS });
+}
+
+/** A route's `errorResponse` for a refused credential lookup, with the `Retry-After` the refusal carries. */
+export function refusalResponse(
+	refusal: GatewayErrorClassification,
+	errorResponse: (status: number, type: string, message: string) => Response,
+): Response {
+	const response = errorResponse(refusal.status, refusal.type, refusal.message);
+	if (refusal.retryAfterSeconds !== undefined) {
+		response.headers.set("Retry-After", String(refusal.retryAfterSeconds));
+	}
+	return response;
 }
 
 /**
