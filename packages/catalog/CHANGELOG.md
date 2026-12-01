@@ -4,7 +4,7 @@
 
 ### Added
 
-- Added the keyless `web/papers` search engine model for scholarly literature
+- Added the keyless `web/papers` search engine model for scholarly literature ([#21341](https://github.com/can1357/oh-my-pi/pull/21341) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.4.1] - 2026-12-01
 

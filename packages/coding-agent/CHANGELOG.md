@@ -4,7 +4,7 @@
 
 ### Added
 
-- Added the keyless Academic Papers search engine (`web/papers`) over OpenAlex, Semantic Scholar, Europe PMC and Crossref, configured via `papers.sources` and `papers.email`
+- Added the keyless Academic Papers search engine (`web/papers`) over OpenAlex, Semantic Scholar, Europe PMC and Crossref, configured via `papers.sources` and `papers.email` ([#21341](https://github.com/can1357/oh-my-pi/pull/21341) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.4.1] - 2026-12-01
 
