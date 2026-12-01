@@ -4,6 +4,7 @@
 
 ### Added
 
+- The ask dialog's "Other" answer box, hook editors, and the advisor instructions editor now get macOS spelling assistance (typo undercurls, Tab completions, on-space autocorrect) under the same `spelling.*` settings as the prompt editor, read when they open; open hook editors also update live when those settings change ([#12517](https://github.com/can1357/oh-my-pi/pull/12517) by [@aleister1102](https://github.com/aleister1102))
 - Transcript blocks for aborted replies now flag the interruption, including an Esc interrupt; a silent abort still ends the reply as done
 - Signing in with `/login` or the setup wizard now re-discovers the provider's models and selects a default model when the session had none, preferring the provider you just signed into, so the status line no longer shows `no-model`
 - Added `toolInterceptor.enabled` and `toolInterceptor.rules`, which catch matching tool calls before approval using regex patterns and/or batched `judge`-model questions, then redirect the agent with custom guidance ([#19642](https://github.com/can1357/oh-my-pi/pull/19642) by [@asuffield](https://github.com/asuffield))

@@ -3435,6 +3435,9 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.composer.setAutocompleteMaxVisible(cfgAutocompleteMaxVisible.get(this.settings));
 		if (any("composer.shape")) this.syncComposerShape();
 		if (any("spelling.autocomplete")) this.#wordCompletion.setMethod(cfgSpellingAutocomplete.get(this.settings));
+		if (any("spelling.typoDetection", "spelling.autocomplete", "spelling.autocorrect")) {
+			this.#extensionUiController.updateHookEditorSpelling();
+		}
 		if (anyPrefixed("tui.vim")) this.#applyVimModeSetting();
 		if (any("display.pinnedAgents")) this.applyPinnedAgentsSetting();
 		if (any("display.subagentLivePreview")) this.#renderSubagentList();
