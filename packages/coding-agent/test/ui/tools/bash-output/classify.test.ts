@@ -51,7 +51,7 @@ test("an argv path is literal even when it contains shell syntax", () => {
 });
 
 test("a traced reader may expand arguments but not execute substitutions or redirect its input", () => {
-	const source = 'rg -n "$pattern" "${files[@]}" 2>/dev/null';
+	const source = `rg -n "$pattern" "\${files[@]}" 2>/dev/null`;
 	expect(isBashReaderCommandSource(source)).toBe(true);
 	expect(bashOutputFormat(source)).toBeUndefined();
 	expect(isBashReaderCommandSource('cat "$(echo "$file")"')).toBe(false);
