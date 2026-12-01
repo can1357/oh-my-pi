@@ -4,6 +4,7 @@
 
 ### Added
 
+- `ShellFilesystem.onAccess` reports how a shell run escalates its work: `read` (files read, directories listed), `write` (entries created, changed or removed), `execute` (a program launched), each at most once
 - `HighlightStream.preview()` highlights an unfinished line without advancing the stream ([#21202](https://github.com/can1357/oh-my-pi/pull/21202) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
 
 ### Changed
