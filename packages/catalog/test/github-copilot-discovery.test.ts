@@ -177,6 +177,85 @@ it("routes unreviewed Copilot models from supported_endpoints and derives reason
 	expect(byId.get("copilot-search-x")?.thinking).toBeUndefined();
 });
 
+it("keeps reviewed KDL routes, Claude 4.5 thinking modes, and bundled reasoning flags over live endpoint/support omissions", async () => {
+	const specs = await host(
+		{
+			id: "claude-sonnet-5",
+			name: "Claude Sonnet 5",
+			supported_endpoints: ["/chat/completions"],
+			capabilities: {
+				type: "chat",
+				limits: { max_context_window_tokens: 1_000_000, max_prompt_tokens: 936_000, max_output_tokens: 64_000 },
+				supports: { vision: true, streaming: true, tool_calls: true, adaptive_thinking: true },
+			},
+		},
+		{
+			id: "gemini-4-neon",
+			name: "Gemini 4 Neon",
+			supported_endpoints: ["/chat/completions", "/responses"],
+			capabilities: {
+				type: "chat",
+				limits: { max_context_window_tokens: 1_048_576, max_prompt_tokens: 983_040, max_output_tokens: 65_536 },
+				supports: {
+					vision: true,
+					streaming: true,
+					tool_calls: true,
+					reasoning_effort: ["low", "medium", "high", "xhigh"],
+				},
+			},
+		},
+		{
+			id: "claude-opus-4.5",
+			name: "Claude Opus 4.5",
+			supported_endpoints: ["/v1/messages", "/chat/completions"],
+			capabilities: {
+				type: "chat",
+				limits: { max_context_window_tokens: 200_000, max_prompt_tokens: 168_000, max_output_tokens: 32_000 },
+				supports: { vision: true, streaming: true, tool_calls: true, reasoning_effort: ["low", "medium", "high"] },
+			},
+		},
+		{
+			id: "claude-sonnet-4.5",
+			name: "Claude Sonnet 4.5",
+			supported_endpoints: ["/v1/messages", "/chat/completions"],
+			capabilities: {
+				type: "chat",
+				limits: { max_context_window_tokens: 200_000, max_prompt_tokens: 168_000, max_output_tokens: 32_000 },
+				supports: { vision: true, streaming: true, tool_calls: true, reasoning_effort: ["low", "medium", "high"] },
+			},
+		},
+		{
+			id: "grok-code-fast-1",
+			name: "Grok Code Fast 1",
+			supported_endpoints: ["/chat/completions"],
+			capabilities: {
+				type: "chat",
+				limits: { max_context_window_tokens: 192_000, max_prompt_tokens: 128_000, max_output_tokens: 64_000 },
+				supports: { streaming: true, tool_calls: true },
+			},
+		},
+	).fetchDynamicModels?.();
+
+	const byId = new Map(specs?.map(spec => [spec.id, buildModel(spec)]));
+	expect(byId.get("claude-sonnet-5")?.api).toBe("anthropic-messages");
+	expect(byId.get("gemini-4-neon")?.api).toBe("openai-completions");
+	expect(byId.get("claude-opus-4.5")).toMatchObject({
+		api: "anthropic-messages",
+		reasoning: true,
+		thinking: { mode: "anthropic-budget-effort", efforts: [Effort.Low, Effort.Medium, Effort.High] },
+	});
+	expect(byId.get("claude-sonnet-4.5")).toMatchObject({
+		api: "anthropic-messages",
+		reasoning: true,
+		thinking: { mode: "budget", efforts: [Effort.Low, Effort.Medium, Effort.High] },
+	});
+	expect(byId.get("grok-code-fast-1")).toMatchObject({
+		api: "openai-completions",
+		reasoning: true,
+	});
+	expect(byId.get("grok-code-fast-1")?.thinking).toBeDefined();
+});
+
 it("bundles tiered Copilot -1m siblings with wire ids and caps base rows at default tier thresholds", () => {
 	for (const [baseId, defaultWindow, fullWindow, longCost] of [
 		["gpt-5.6-luna", 200_000, 1_050_000, { input: 0.4, output: 1.8, cacheRead: 0.04, cacheWrite: 0.5 }],

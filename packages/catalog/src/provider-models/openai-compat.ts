@@ -4650,7 +4650,9 @@ function mapCopilotModel(
 		toPositiveNumber(limits.max_non_streaming_output_tokens, reference?.maxTokens ?? defaults.maxTokens);
 	const name =
 		typeof entry.name === "string" && entry.name.trim().length > 0 ? entry.name : (reference?.name ?? defaults.name);
-	const routedApi = copilotEndpointApi(entry) ?? apiRouteFor("github-copilot", defaults.id)?.api;
+	// Reviewed KDL routes own known Copilot model families; live `supported_endpoints` applies only when no explicit route matched.
+	const route = apiRouteFor("github-copilot", defaults.id);
+	const routedApi = route && !route.isDefault ? route.api : (copilotEndpointApi(entry) ?? route?.api);
 	const api: Api =
 		routedApi === "anthropic-messages" || routedApi === "openai-responses" ? routedApi : "openai-completions";
 	const supportsVision = toBoolean(supports.vision);
@@ -4668,13 +4670,9 @@ function mapCopilotModel(
 		(maxThinkingBudget !== undefined && maxThinkingBudget > 0) ||
 		discoveredEfforts.length > 0;
 	// Real Copilot `/models` rows always include `streaming` or `tool_calls` in `capabilities.supports`;
-	// minimal payloads that omit capability flags leave reasoning undecided so reference/rule fallbacks apply.
+	// only unreferenced rows without reasoning flags are marked non-reasoning so reviewed/bundled reasoning
+	// models never lose their KDL thinking ladders when an account omits capability flags.
 	const advertisesCapabilities = supports.streaming !== undefined || supports.tool_calls !== undefined;
-	const discoveredReasoning = advertisesReasoning ? true : advertisesCapabilities ? false : undefined;
-	const discoveredThinking: ThinkingConfig | undefined =
-		discoveredEfforts.length > 0
-			? { mode: adaptiveThinking === true ? "anthropic-adaptive" : "effort", efforts: discoveredEfforts }
-			: undefined;
 	// Cap the base row to the default price tier (the long tier is the `-1m` sibling); on
 	// tiered legacy rows max_prompt_tokens may be tighter than the billed default (#13912).
 	const billing = isRecord(entry.billing) ? entry.billing : undefined;
@@ -4733,12 +4731,18 @@ function mapCopilotModel(
 					}),
 				...(completionsCompat && { compat: completionsCompat }),
 			};
-	if (discoveredReasoning !== undefined) {
-		base.reasoning = discoveredReasoning;
-		if (!discoveredReasoning) delete base.thinking;
+	if (advertisesReasoning) {
+		base.reasoning = true;
+	} else if (advertisesCapabilities && reference === undefined) {
+		base.reasoning = false;
 	}
-	if (discoveredThinking !== undefined) {
-		base.thinking = discoveredThinking;
+	if (discoveredEfforts.length > 0) {
+		const reviewedMode =
+			reference?.provider === "github-copilot"
+				? base.thinking?.mode
+				: resolveModelPolicy({ ...base, thinking: undefined }).thinking?.mode;
+		const mode = adaptiveThinking === true ? "anthropic-adaptive" : (reviewedMode ?? "effort");
+		base.thinking = { mode, efforts: discoveredEfforts };
 	}
 	// Cross-provider references carry wire routing (`requestModelId`, effort routing) that
 	// must not transfer; clone `thinking` so the shared reference keeps its routing.
@@ -4785,8 +4789,6 @@ export function githubCopilotModelManagerOptions(config?: ProviderConfig): Model
 		dynamicModelsAuthoritative: providerEntry("github-copilot")?.dynamicModelsAuthoritative === true,
 		// Discovery pre-applies the image fallback for omitted `supports.vision`.
 		dynamicInputAuthoritative: true,
-		// Discovery marks non-reasoning rows explicitly from `capabilities.supports`.
-		dynamicReasoningAuthoritative: true,
 		dropCachedModelIdsOnStaticMismatch: COPILOT_CACHE_INVALIDATED_MODEL_IDS,
 		// Wire identity constants, not credentials: lets the cache restore headers for unbundled ids.
 		restorableHeaderFallback: { ...COPILOT_API_HEADERS },
