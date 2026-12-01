@@ -193,6 +193,10 @@ export const stateDefs = {
 			"The command ended in another directory than it started in; the next command starts in its own cwd.",
 		),
 		"errexit?": doc("boolean", "The command ended with `set -e` on; the next command starts with it off."),
+		"exited?": doc(
+			"boolean",
+			"The command ended through `exit` or `set -e`: the termination path, not a claim about what was left; a trailing `exit` sets it too.",
+		),
 		"images?": "ImageContent[]",
 		"trace?": doc(
 			JSON_OBJECT,

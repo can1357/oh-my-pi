@@ -41,9 +41,10 @@ function convertToTypeScript(schema: unknown, inline: boolean): string {
 			[schema.properties, ""],
 			[schema.optionalProperties, "?"],
 		] as const) {
-			for (const key in fields) {
+			if (!fields) continue;
+			for (const [key, field] of Object.entries(fields)) {
 				const safeName = /^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(key) ? key : `"${key}"`;
-				props.push(`${safeName}${mark}: ${convertToTypeScript(fields[key], true)};`);
+				props.push(`${safeName}${mark}: ${convertToTypeScript(field, true)};`);
 			}
 		}
 		// Small inline objects collapse onto one line.
@@ -52,8 +53,8 @@ function convertToTypeScript(schema: unknown, inline: boolean): string {
 	}
 	if (isJTDDiscriminator(schema)) {
 		const variants: string[] = [];
-		for (const tag in schema.mapping) {
-			const propsType = convertToTypeScript(schema.mapping[tag], true);
+		for (const [tag, variant] of Object.entries(schema.mapping)) {
+			const propsType = convertToTypeScript(variant, true);
 			// Merge the discriminator into the variant's properties.
 			const inner = propsType === "{}" ? "" : `; ${propsType.slice(1, -1).trim()}`;
 			variants.push(`{ ${schema.discriminator}: "${tag}"${inner} }`);

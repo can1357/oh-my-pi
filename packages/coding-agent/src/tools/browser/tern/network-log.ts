@@ -11,12 +11,13 @@
  */
 import { ToolError } from "../../tool-errors";
 import {
+	assertHarStartable,
 	buildHarEntry,
 	buildHarLog,
-	cloneRouteOptions,
+	describeRoute,
 	globToRegExp,
 	type HarContentPolicy,
-	matchesRequest,
+	listRequests,
 	type NetworkPattern,
 	type NetworkRequestDetail,
 	type NetworkRequestRecord,
@@ -24,7 +25,6 @@ import {
 	type NetworkResponseBody,
 	type NetworkRouteDescription,
 	type NetworkRouteOptions,
-	normalizeLimit,
 	normalizeRouteOptions,
 	REQUEST_LOG_LIMIT,
 	routeFulfills,
@@ -368,10 +368,7 @@ export class TernNetworkLog {
 
 	/** Query the log like `BrowserNetworkManager.requests`. */
 	requests(options: NetworkRequestsOptions = {}): NetworkRequestRecord[] {
-		const limit = normalizeLimit(options.limit);
-		let records = this.#records.filter(record => matchesRequest(record, options));
-		if (limit !== undefined) records = records.slice(-limit);
-		const result = records.map(record => toPublicRecord(record, true));
+		const result = listRequests(this.#records, options);
 		if (options.clear) this.clear();
 		return result;
 	}
@@ -401,10 +398,7 @@ export class TernNetworkLog {
 
 	/** Begin a HAR recording of subsequent records. */
 	harStart(content: HarContentPolicy = "none"): void {
-		if (content !== "none" && content !== "text" && content !== "all") {
-			throw new ToolError('tab.harStart() content must be "text", "all", or "none"');
-		}
-		if (this.#har) throw new ToolError("A HAR recording is already active on this tab");
+		assertHarStartable(content, this.#har !== undefined);
 		this.#har = { content, startSeq: this.#nextSeq };
 	}
 
@@ -459,13 +453,7 @@ export class TernNetworkLog {
 
 	/** JSON-safe route descriptions. */
 	routes(): NetworkRouteDescription[] {
-		return this.#routes.map(route => ({
-			pattern:
-				typeof route.pattern === "string"
-					? route.pattern
-					: { source: route.pattern.source, flags: route.pattern.flags },
-			options: cloneRouteOptions(route.options),
-		}));
+		return this.#routes.map(describeRoute);
 	}
 
 	/** Routes as the capture script applies them. */

@@ -26,8 +26,7 @@ function answerRows(theme: Theme, answer: AskTermAnswer, width: number, expanded
 		rows.push(...capMoreLines(theme, lines, limit, indent));
 	}
 	const notes: string[] = [];
-	for (const note of answer.notes)
-		notes.push(...hangingWrap("   ", "   ", `\x1b[3m${theme.fg("muted", note)}\x1b[23m`, width));
+	for (const note of answer.notes) notes.push(...hangingWrap("   ", "   ", theme.style("muted em", note), width));
 	rows.push(...capMoreLines(theme, notes, limit, "   "));
 	return rows;
 }

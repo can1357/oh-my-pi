@@ -27,7 +27,7 @@ members = [
 resolver = "3"
 
 [workspace.package]
-version = "19.3.0"
+version = "19.4.0"
 edition = "2024"
 rust-version = "1.101"
 license = "MIT"
@@ -418,14 +418,16 @@ zune-jpeg = { version = "0.5", default-features = false, features = ["log"] }
 png = "0.18"
 # Oniguruma, not fancy-regex: onig is already linked (omp-builtins), and its
 # compiled grammar regexes are ~5x smaller and faster (TS+TSX warm: 29 vs 149 MB
-# RSS; a 16.8k-line .d.ts highlights in 226 vs 1166 ms). When upgrading, re-sync
-# crates/natives/src/syntaxes/Markdown.sublime-syntax and preserve its fixes.
+# RSS; a 16.8k-line .d.ts highlights in 226 vs 1166 ms). The grammars come from
+# bat's curated set (two-face) plus crates/natives/src/syntaxes, shared with
+# Stencil's highlighter.
 syntect = { version = "5.3", default-features = false, features = [
    "default-syntaxes",
    "default-themes",
    "regex-onig",
    "yaml-load",
 ] }
+two-face = { version = "0.5.2", default-features = false, features = ["syntect-onig"] }
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Markup Conversion
@@ -435,10 +437,13 @@ html5ever = "0.40.1"
 # ──────────────────────────────────────────────────────────────────────────────
 # Tokenization
 # ──────────────────────────────────────────────────────────────────────────────
+aho-corasick = "1.1"
+prost = "0.14"
 xutf = "2.4"
 zstd = "0.14"
 fancy-regex = "0.19"
 tiktoken-rs = "0.12"
+tokenizers = { version = "=0.23.2", default-features = false, features = ["fancy-regex"] }
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Version Control (in-process git + jujutsu)

@@ -16,7 +16,7 @@
  * fallbacks cover unmatched targets.
  */
 import { Effort, THINKING_EFFORTS } from "../effort";
-import { classifyEndpointHosts, modelMatchesHost } from "../hosts";
+import { classifyEndpointHosts, hasLocalLoopbackBaseUrl, modelMatchesHost } from "../hosts";
 import type {
 	Api,
 	CatalogPolicyInputs,
@@ -278,30 +278,6 @@ const LOCAL_OPENAI_COMPAT_PROVIDERS: Record<string, true> = {
 	ollama: true,
 };
 const PROXY_OPENAI_COMPAT_PROVIDERS: Record<string, true> = { litellm: true, bifrost: true };
-function hasLocalLoopbackBaseUrl(baseUrl: string | undefined): boolean {
-	if (!baseUrl) return false;
-	let hostname: string;
-	try {
-		hostname = new URL(baseUrl).hostname.toLowerCase();
-		if (hostname.endsWith(".")) hostname = hostname.slice(0, -1);
-	} catch {
-		return false;
-	}
-	if (
-		hostname === "localhost" ||
-		hostname === "127.0.0.1" ||
-		hostname === "0.0.0.0" ||
-		hostname === "::1" ||
-		hostname === "[::1]"
-	) {
-		return true;
-	}
-	if (hostname.startsWith("10.")) return true;
-	if (hostname.startsWith("192.168.")) return true;
-	if (/^172\.(1[6-9]|2[0-9]|3[01])\./.test(hostname)) return true;
-	if (hostname.endsWith(".local")) return true;
-	return false;
-}
 
 function resolveReasoningDisableMode(
 	thinkingFormat: ResolvedOpenAISharedCompat["thinkingFormat"],
@@ -638,7 +614,9 @@ function detectOpenAICompat(
 		reasoningDeltasMayBeCumulative: false,
 		emptyLengthFinishIsContextError: false,
 		usesOpenAIToolCallIdLimit: false,
-		promptCacheSessionHeader: detectPromptCacheSessionHeader(endpoint),
+		// Present as keys so models.yml `compat` can set them; unset unless a rule assigns them.
+		promptCacheSessionHeader: undefined,
+		sessionHeader: undefined,
 		dropThinkingWhenReasoningEffort: false,
 		nativeKimiK3Reasoning: false,
 		zaiReasoningEffortDialect: false,
@@ -648,15 +626,6 @@ function detectOpenAICompat(
 		retryWithoutStrictOnGrammarError: false,
 		supportsPromptCacheKey: false,
 	};
-}
-
-/** Worker-affinity header a host routes on to keep a conversation on its cached prefix. */
-function detectPromptCacheSessionHeader(
-	endpoint: OpenAIEndpoint,
-): ResolvedOpenAISharedCompat["promptCacheSessionHeader"] {
-	if (endpoint.hosts.url.xai) return "x-grok-conv-id";
-	if (endpoint.hosts.url.morph) return "x-session-id";
-	return undefined;
 }
 
 /**
@@ -866,7 +835,9 @@ function resolveOpenAIResponsesPolicy(
 		reasoningDeltasMayBeCumulative: false,
 		emptyLengthFinishIsContextError: false,
 		usesOpenAIToolCallIdLimit: false,
-		promptCacheSessionHeader: detectPromptCacheSessionHeader(endpoint),
+		// Present as keys so models.yml `compat` can set them; unset unless a rule assigns them.
+		promptCacheSessionHeader: undefined,
+		sessionHeader: undefined,
 		streamFirstEventTimeoutMs: isLocalServingBackend ? 0 : spec.compat?.streamFirstEventTimeoutMs,
 		streamIdleTimeoutMs: isLocalServingBackend
 			? LOCAL_OPENAI_COMPAT_STREAM_IDLE_TIMEOUT_MS

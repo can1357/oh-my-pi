@@ -21,6 +21,7 @@ import {
 } from "../kernel-base";
 import { type BackendProbeOptions, probeCandidates } from "../probe";
 import { stageRunnerScript } from "../runner-cache";
+import { indexPreludeSnippets, samePreludeSnippet } from "../prelude-sync";
 import { PYTHON_PRELUDE } from "./prelude";
 import RUNNER_SCRIPT from "./runner.py" with { type: "text" };
 import {
@@ -326,45 +327,18 @@ export class PythonKernel extends BaseKernel {
 		signal: AbortSignal | undefined,
 		timeoutMs: number,
 	): Promise<void> {
-		const desired = new Map<string, PythonPreludeSource>();
-		const exportOwners = new Map<string, string>();
-		for (const prelude of preludes) {
-			if (desired.has(prelude.name)) throw new Error(`Duplicate eval prelude name: ${prelude.name}`);
-			for (const name of prelude.exports) {
-				if (Object.hasOwn(PYTHON_RESERVED_PRELUDE_EXPORTS, name)) {
-					throw new Error(`Eval prelude ${prelude.name} cannot replace reserved global ${name}`);
-				}
-				const owner = exportOwners.get(name);
-				if (owner) throw new Error(`Eval preludes ${owner} and ${prelude.name} both export ${name}`);
-				exportOwners.set(name, prelude.name);
-			}
-			desired.set(prelude.name, prelude);
-		}
+		const desired = indexPreludeSnippets(preludes, name => Object.hasOwn(PYTHON_RESERVED_PRELUDE_EXPORTS, name));
 
 		const removedExports: string[] = [];
 		const changed: PythonPreludeSource[] = [];
 		for (const [name, installed] of this.#installedPreludes) {
 			const next = desired.get(name);
-			if (
-				next &&
-				next.source === installed.source &&
-				next.exports.length === installed.exports.length &&
-				next.exports.every((value, index) => value === installed.exports[index])
-			) {
-				continue;
-			}
+			if (next && samePreludeSnippet(next, installed)) continue;
 			removedExports.push(...installed.exports);
 		}
 		for (const [name, prelude] of desired) {
 			const installed = this.#installedPreludes.get(name);
-			if (
-				installed &&
-				prelude.source === installed.source &&
-				prelude.exports.length === installed.exports.length &&
-				prelude.exports.every((value, index) => value === installed.exports[index])
-			) {
-				continue;
-			}
+			if (installed && samePreludeSnippet(prelude, installed)) continue;
 			changed.push(prelude);
 		}
 		if (removedExports.length === 0 && changed.length === 0) return;

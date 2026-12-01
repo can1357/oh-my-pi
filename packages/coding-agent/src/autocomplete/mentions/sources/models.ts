@@ -29,6 +29,7 @@ import { modelMentionDisplayName, modelMentionName } from "../../../session/mode
 import { AUTO_THINKING } from "../../../thinking/levels";
 import type { DiscoveryRetryRegistry } from "../../model-mention";
 import {
+	bestMatchTier,
 	MATCH_TIER,
 	type MatchTier,
 	type MentionItem,
@@ -305,10 +306,7 @@ export class ModelsMentionSource implements MentionSource {
 					...literalItems,
 					...levelItems.filter(item => !literalValues.has(item.value) && !available.has(item.value)),
 				].slice(0, MAX_MODEL_ITEMS);
-				const bestTier = combined.reduce<MatchTier>(
-					(best, item) => (item.tier < best ? item.tier : best),
-					MATCH_TIER.None,
-				);
+				const bestTier = bestMatchTier(combined);
 				return {
 					category: "models",
 					items: combined,
@@ -363,7 +361,7 @@ export class ModelsMentionSource implements MentionSource {
 			items.push(buildModelItem(candidate, tier, scope.roles, this.#host.source));
 		}
 
-		const bestTier = items.reduce<MatchTier>((best, item) => (item.tier < best ? item.tier : best), MATCH_TIER.None);
+		const bestTier = bestMatchTier(items);
 		return {
 			category: "models",
 			items,

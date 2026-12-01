@@ -140,6 +140,20 @@ describe("Parallel REST", () => {
 		},
 	);
 
+	it("keeps in-scope results ahead of the result limit when the domain policy cannot carry a path", async () => {
+		const results = ["news/a", "news/b", "index/codex"].map(path => ({
+			title: path,
+			url: `https://openai.com/${path}`,
+			excerpts: ["excerpt"],
+		}));
+		const f = fixture(() => Response.json({ search_id: "search-1", results }));
+		const response = await searchParallel(
+			{ query: "codex site:openai.com/index", num_results: 2, fetch: f.fetch },
+			restKey(),
+		);
+		expect(response.sources.map(s => s.url)).toEqual(["https://openai.com/index/codex", "https://openai.com/news/a"]);
+	});
+
 	it.each([
 		[503, "upstream unavailable", { status: 503, message: "Parallel API error (503): upstream unavailable" }],
 		[200, "{not-json", { message: expect.stringContaining("Parallel search returned invalid JSON:") }],

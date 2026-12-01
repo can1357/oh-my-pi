@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { openAnnotationDraft } from "@oh-my-pi/pi-coding-agent/extensibility/custom-commands/bundled/annotate/draft-store";
+import { recordSessionActivation } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { AnnotationReviewModel } from "@oh-my-pi/pi-coding-agent/ui/overlays/panels/annotation-review-model";
@@ -40,6 +41,8 @@ describe("SessionManager close() drops empty metadata-only sessions", () => {
 			s => s.appendModeChange("plan", { planFilePath: "local://PLAN.md" }),
 			false,
 		],
+		// #16868: every process start records an activation for `--restore`; it is not conversation either.
+		["drops when only a session activation precedes", s => recordSessionActivation(s), false],
 		["keeps a file with a malformed record", (_s, file) => fs.appendFileSync(file, "{partially-written\n"), true],
 		["keeps a real user message", s => s.appendMessage({ role: "user", content: "hello", timestamp: 1 }), true],
 		[

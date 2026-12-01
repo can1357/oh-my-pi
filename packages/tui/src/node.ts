@@ -195,9 +195,11 @@ export class UiNode<K extends UiKind = UiKind> {
 		for (const name in attributes) {
 			if (NODE_FIELDS[name]) continue;
 			if (HANDLER_NAMES[name]) handlers[name] = attributes[name];
-			// JSX reserves `key` (node identity) and `ref` (node callback); `propKey`/`propRef` set those wire props.
+			// JSX reserves `key` (node identity), `ref` (node callback) and `reveal` (the reveal op);
+			// `propKey`/`propRef`/`propReveal` set those wire props.
 			else if (name === "propKey") raw.key = attributes[name];
 			else if (name === "propRef") raw.ref = attributes[name];
+			else if (name === "propReveal") raw.reveal = attributes[name];
 			else raw[name] = attributes[name];
 		}
 		this.handlers = handlers;

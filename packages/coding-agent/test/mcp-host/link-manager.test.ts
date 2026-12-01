@@ -375,6 +375,48 @@ describe("MCPManager on a scripted host", () => {
 		expect(manager.getConnectionStatus(SERVER)).toBe("disconnected");
 	});
 
+	it("refreshes once when an optional catalog listing is forbidden on fresh credentials too", async () => {
+		answers["server/discover"] = () => ({
+			result: { resultType: "complete", capabilities: { tools: {}, resources: {} } },
+		});
+		answers["resources/list"] = () => ({ result: { resources: [] } });
+		// A gateway forbids this one method whatever token it is shown; the test decides when it says so.
+		const held: { message: Message; tunnel: FakeTunnel }[] = [];
+		answers["resources/templates/list"] = (message, tunnel) => {
+			held.push({ message, tunnel });
+			return undefined;
+		};
+		const forbid = async (): Promise<void> => {
+			for (const { message, tunnel } of held.splice(0)) {
+				tunnel.push({ id: message.id, error: encodeHostError(unauthorized(403)) });
+			}
+			await settled();
+		};
+		const first = await connect(minted());
+		let refreshes = 0;
+		const refresh = link().onAuthError;
+		link().onAuthError = () => {
+			refreshes++;
+			return refresh?.() ?? Promise.resolve(null);
+		};
+		const reloaded = nextStatus("connected");
+
+		await first.next("resources/templates/list");
+		await forbid();
+		const second = await host.attached(2);
+		await reloaded;
+		// Tools are reloaded on the fresh credentials; the catalog listing they started is refused too.
+		await second.next("resources/templates/list");
+		await settled();
+		await forbid();
+
+		expect(refreshes).toBe(1);
+		expect(host.tunnels).toHaveLength(2);
+		expect(link().reattaching).toBe(false);
+		expect(manager.getConnectionStatus(SERVER)).toBe("connected");
+		expect((await ping()).content[0]).toEqual({ type: "text", text: "pong" });
+	});
+
 	it("watches the new identity's resources after a credential refresh, none of the old one's", async () => {
 		answers["server/discover"] = () => ({
 			result: { resultType: "complete", capabilities: { tools: {}, resources: { subscribe: true } } },

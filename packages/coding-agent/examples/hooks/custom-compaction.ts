@@ -14,6 +14,7 @@
  */
 import { serializeConversation } from "@oh-my-pi/pi-agent-core/compaction";
 import { complete } from "@oh-my-pi/pi-ai";
+import { joinTextContent } from "@oh-my-pi/pi-ai/utils/text-content";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent";
 import type { HookAPI } from "@oh-my-pi/pi-coding-agent/extensibility/hooks";
 
@@ -87,10 +88,7 @@ ${conversationText}
 			// Pass signal to honor abort requests (e.g., user cancels compaction)
 			const response = await complete(model, { messages: summaryMessages }, { apiKey, maxTokens: 8192, signal });
 
-			const summary = response.content
-				.filter((c): c is { type: "text"; text: string } => c.type === "text")
-				.map(c => c.text)
-				.join("\n");
+			const summary = joinTextContent(response.content);
 
 			if (!summary.trim()) {
 				if (!signal.aborted) ctx.ui.notify("Compaction summary was empty, using default compaction", "warning");

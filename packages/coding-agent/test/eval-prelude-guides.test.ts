@@ -164,7 +164,10 @@ describe("Eval first-call guide messages", () => {
 
 	it("recognizes a whole guide after Markdown rendering changes its formatting", async () => {
 		const { session, definition } = await open();
-		definition.firstCallDocumentation = "| Helper | Action |\n|---|---|\n| tabs | List |\n\na\n\n\nb";
+		// The browser definition exposes the guide through a getter; shadow it with a fixed value.
+		Object.defineProperty(definition, "firstCallDocumentation", {
+			value: "| Helper | Action |\n|---|---|\n| tabs | List |\n\na\n\n\nb",
+		});
 		await drive(session, ["await browser.tabs()", "await browser.tabs()"]);
 		expect(guides(session)).toHaveLength(1);
 	});

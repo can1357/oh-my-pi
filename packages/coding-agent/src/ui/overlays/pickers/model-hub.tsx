@@ -34,7 +34,7 @@ import type {
 } from "../../../modes/view-model/overlays/model-hub";
 import { getConfiguredThinkingLevelMetadata } from "../../../thinking/levels";
 import "../../styles/pickers/model-hub";
-import { compactionNotice, type ModelHubTerm } from "../../styles/pickers/model-hub";
+import { compactionNotice, type ModelHubTerm, nameNotice } from "../../styles/pickers/model-hub";
 import { modelPreview } from "./model-browser";
 import {
 	compactionConfirmPending,
@@ -177,6 +177,7 @@ function pickerActions(hub: ModelHubState): TspPickerAction[] {
 	const refresh =
 		entry.kind === "provider" && !entry.locked ? pickerAction("refresh", "Refresh provider", "f5") : undefined;
 	const manage = hub.manageUrl() ? pickerAction("manage", "Manage access", "f6") : undefined;
+	const icon = hub.iconProviderId() ? pickerAction("icon", "Set icon", "f7") : undefined;
 	const assigning = hub.assigning;
 	if (assigning !== null) {
 		const label =
@@ -243,9 +244,11 @@ function pickerActions(hub: ModelHubState): TspPickerAction[] {
 		return present([...actions, closeAction()]);
 	}
 	if (hub.lockedView())
-		return entry.oauth
-			? [pickerAction("login", "Log in", confirmKbd(), { primary: true }), closeAction()]
-			: [closeAction()];
+		return present([
+			entry.oauth ? pickerAction("login", "Log in", confirmKbd(), { primary: true }) : undefined,
+			icon,
+			closeAction(),
+		]);
 	return present([
 		pickerAction(
 			"assign",
@@ -255,6 +258,7 @@ function pickerActions(hub: ModelHubState): TspPickerAction[] {
 		),
 		refresh,
 		manage,
+		icon,
 		closeAction(hub.browser.query.length > 0 ? "Clear search" : undefined),
 	]);
 }
@@ -275,11 +279,13 @@ function pickerStrip(hub: ModelHubState, strip: StripState): NonNullable<TspPick
 				items: [],
 			};
 		}
+		const notice = nameNotice(strip);
 		return {
 			label: [
 				{ s: "muted", t: strip.purpose === "preset" ? "Preset name " : "New role name " },
 				{ s: "mono", t: strip.field.text },
 				{ s: "accent", t: "▏" },
+				{ s: notice.style, t: `  ${notice.text}` },
 			],
 			items: [],
 		};
