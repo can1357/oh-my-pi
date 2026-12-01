@@ -1444,17 +1444,21 @@ describe("AgentSession queued steer delivery", () => {
 			cancelGoalContinuation: () => {},
 		});
 		const run = session.prompt(pending.text, { submittedAt: pending.submittedAt });
-		await started.promise;
+		await withTimeout(started.promise, 2_000, "original request did not start");
 		await session.steer("abandoned steer");
 		await session.followUp("abandoned follow-up");
 
-		await new SelectorController(ctx).runTurnAction("edit", { role: "user", at: pending.submittedAt }, pending);
-		await run;
+		await withTimeout(
+			new SelectorController(ctx).runTurnAction("edit", { role: "user", at: pending.submittedAt }, pending),
+			2_000,
+			"rewind did not finish",
+		);
+		await withTimeout(run, 2_000, "original prompt did not settle");
 		expect(ctx.composer.text()).toBe("original");
 		expect(sessionManager.getBranch().filter(e => e.type === "message" && e.message.role === "user")).toEqual([]);
 		expect(mock.calls).toHaveLength(1);
 
-		await session.prompt("replacement");
+		await withTimeout(session.prompt("replacement"), 2_000, "replacement prompt did not finish");
 		expect(mock.calls).toHaveLength(2);
 		expect(mock.calls[1].context.messages.filter(m => m.role === "user").map(m => m.content)).toEqual(
 			texts("replacement"),
