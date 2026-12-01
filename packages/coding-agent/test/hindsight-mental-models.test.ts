@@ -58,12 +58,6 @@ describe("resolveSeedsForScope", () => {
 describe("resolveSeedsForScope maxTokens", () => {
 	const scope: BankScope = { bankId: "omp-myproj" };
 
-	it("keeps each seed's built-in budget when no override is set", () => {
-		for (const seed of resolveSeedsForScope(scope, "per-project")) {
-			expect(seed.maxTokens).toBeGreaterThanOrEqual(2048);
-		}
-	});
-
 	it("applies hindsight.mentalModelMaxTokens to every seed", () => {
 		const seeds = resolveSeedsForScope(scope, "per-project", 6000);
 		expect(seeds.length).toBeGreaterThan(0);

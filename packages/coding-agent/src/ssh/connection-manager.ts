@@ -737,7 +737,7 @@ export async function ensureConnection(host: SSHConnectionTarget): Promise<void>
 	) {
 		// The socket directory can be replaced after verification; never hand
 		// OpenSSH an untrusted ControlPath.
-		ensureSshControlDir();
+		if (host.multiplexing !== false) ensureSshControlDir();
 		return;
 	}
 	const pending = pendingConnections.get(key);
@@ -748,7 +748,7 @@ export async function ensureConnection(host: SSHConnectionTarget): Promise<void>
 
 	const promise = (async () => {
 		ensureSshBinary();
-		ensureSshControlDir();
+		if (host.multiplexing !== false) ensureSshControlDir();
 		await validateKeyPermissions(host.keyPath);
 
 		if (!registered) {
@@ -761,6 +761,9 @@ export async function ensureConnection(host: SSHConnectionTarget): Promise<void>
 		const target = buildSshTarget(host.username, host.host);
 		const owner = await resolveControlPathOwner(host);
 		if (owner === "none") {
+			// Multiplexing turned off mid-session: stop the master omp started for the previous target.
+			const previous = activeHosts.get(key);
+			if (previous && previous.multiplexing !== false) await closeConnectionInternal(previous);
 			activeHosts.set(key, host);
 			if (!hostInfoCache.has(key) && !(await loadHostInfoFromDisk(host))) {
 				await probeHostInfo(host);
