@@ -15,6 +15,7 @@ import type { ImageDescriptions } from "../utils/image-vision-fallback";
 import { imageAttachmentSource } from "../utils/image-source";
 import { blobExtensionForImageMimeType } from "../utils/image-format";
 import { convertToLlm } from "./messages";
+import { cfgCompactionV2RetainedMessageBudget } from "./context-settings";
 import {
 	getReadableCompactionEntry,
 	type SessionContext,
@@ -116,6 +117,7 @@ export class SessionProviderBoundary {
 				inFlightToolCallIds: this.#inFlightToolCallIds(),
 				maxFrameDataBytes: snapcompact.frameDataBytesBudget(model),
 				model,
+				retainedMessageTokenBudget: cfgCompactionV2RetainedMessageBudget.get(this.#host.settings),
 			}),
 			this.#host.obfuscator(),
 		);
@@ -165,6 +167,7 @@ export class SessionProviderBoundary {
 				transcript: true,
 				collapseCompactedHistory: options?.collapseCompactedHistory,
 				inFlightToolCallIds: keepLive ? this.#host.runToolCallIds() : undefined,
+				retainedMessageTokenBudget: cfgCompactionV2RetainedMessageBudget.get(this.#host.settings),
 			}),
 			this.#host.obfuscator(),
 		);
