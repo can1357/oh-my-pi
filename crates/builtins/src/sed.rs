@@ -5424,6 +5424,7 @@ use std::{
 use memchr::memchr;
 use omp_vfs::BlockingFs;
 use crate::host::Host;
+use crate::openfile::OpenFile;
 use crate::sed::error_handling::{SedResult, read_error};
 
 // Define two cursors for iterating over lines:
@@ -5703,10 +5704,12 @@ fn line_reader_slice_input(mut file: impl Read, separator: u8) -> io::Result<Lin
 
 impl<'a> LineReader<'a> {
 	/// Open the specified file for line input.
-	// Use "-" to read from the standard input.
+	///
+	/// Streamed operands, including `-`, use the same cancel-aware reads
+	/// as fd 0. A cancelled read stops `sed` without flushing its `w` files.
 	pub fn open_with_host(path: &PathBuf, host: &Host, separator: u8, unbuffered: bool) -> io::Result<Self> {
 		if path.as_os_str() == "-" {
-			return Ok(line_reader_read_input(host.stdin.file().clone(), separator, unbuffered));
+			return Ok(line_reader_read_input(host.stdin.try_clone()?, separator, unbuffered));
 		}
 
 		// input file operands resolve
@@ -5725,7 +5728,7 @@ impl<'a> LineReader<'a> {
 			return line_reader_slice_input(file, separator);
 		}
 
-		Ok(line_reader_read_input(file, separator, unbuffered))
+		Ok(line_reader_read_input(host.stdin.reader_for(OpenFile::from(file)), separator, unbuffered))
 	}
 
 	/// Opens a file directly for unit tests.
@@ -8205,9 +8208,9 @@ pub fn flush_all() -> SedResult<()> {
 	})
 }
 
-/// Close the files without writing what they buffered, as SIGPIPE kills
-/// GNU sed before it writes them. The registry is drained, so no later drop
-/// writes those bytes either.
+/// Close the files without writing what they buffered, as SIGPIPE or a
+/// cancel kills GNU sed before it writes them. The registry is drained, so
+/// no later drop writes those bytes either.
 pub fn discard() {
 	FLUSH_LIST.with(|cell| {
 		for handle in cell.borrow_mut().drain(..) {
@@ -8789,11 +8792,11 @@ fn process_file(
 
 	// Loop over the input lines as pattern space.
 	'lines: while let Some(mut pattern) = reader.get_line().map_err(|e| read_error(&context.input_name, &e))? {
-		// snapshot-backed input never
-		// touches the (cancel-aware) stdin reader, so poll the host cancel
-		// flag here to keep long file runs abortable.
+		// A file read whole has no read for a cancel to fail, and a line
+		// already buffered can still follow one. Check only the flag on
+		// each line to avoid checking the token on this hot path.
 		if host.is_cancelled() {
-			break;
+			return Err(read_error(&context.input_name, &omp_vfs::cancelled()));
 		}
 		context.line_number += 1;
 		context.substitution_made = false;
@@ -9208,6 +9211,11 @@ pub fn process_all_files(
 		context.input_name.clone_from(path);
 		context.looked_past_input = false;
 		process_file(commands.clone(), &mut reader, output, context, host)?;
+		// No later line or read may see a cancel during the last line or
+		// at EOF. Check before committing the edit or flushing `w` files.
+		if host.stdin.is_cancelled() {
+			return Err(read_error(&context.input_name, &omp_vfs::cancelled()));
+		}
 		// A pending `N` at the end of a file read ahead into the next one.
 		context.looked_past_input |= context.input_action.is_some();
 
@@ -9231,6 +9239,12 @@ pub fn process_all_files(
 		if !lookahead {
 			(directories, next) = open_next_input(&mut paths, host, context);
 		}
+	}
+
+	// Opening the next operand (for example a FIFO with no writer) can
+	// see the cancel and leave no input for the per-file check to run on.
+	if host.stdin.is_cancelled() {
+		return Err(read_error(&context.input_name, &omp_vfs::cancelled()));
 	}
 
 	// Flush all output files
@@ -10104,9 +10118,9 @@ impl Utility for Sed {
 		match sed_main(&self.matches, host) {
 			Ok(()) => host.exit_code(),
 			Err(error) => {
-				// GNU writes its `w` files when it exits on an error too, but a
-				// closed reader kills it with SIGPIPE before it writes them.
-				if host.sigpipe_hit() {
+				// GNU writes its `w` files when it exits on an error, unless
+				// a closed reader or a cancel kills it first.
+				if host.sigpipe_hit() || host.stdin.is_cancelled() {
 					named_writer::discard();
 				} else {
 					let _ = named_writer::flush_all();
@@ -11535,5 +11549,452 @@ mod tests {
 		assert_eq!(std::fs::read_to_string(dir.path().join("out")).unwrap(), "");
 		crate::host::run_util::<Sed>(&["p"], "x\n", dir.path());
 		assert_eq!(std::fs::read_to_string(dir.path().join("out")).unwrap(), "");
+	}
+
+	/// Returns `input`, then raises the cancel flag. The next read fails
+	/// unless `after` supplies data or EOF from a reader that ignores cancel.
+	struct CancelAfterInput {
+		input:  &'static [u8],
+		after:  Option<&'static [u8]>,
+		cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+	}
+
+	impl std::io::Read for CancelAfterInput {
+		fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+			if self.input.is_empty() {
+				if self.cancel.swap(true, std::sync::atomic::Ordering::Relaxed) {
+					return Ok(0);
+				}
+				self.input = self.after.take().ok_or_else(omp_vfs::cancelled)?;
+			}
+			let n = self.input.len().min(buf.len());
+			buf[..n].copy_from_slice(&self.input[..n]);
+			self.input = &self.input[n..];
+			Ok(n)
+		}
+	}
+
+	impl std::io::Write for CancelAfterInput {
+		fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+			Err(std::io::ErrorKind::Unsupported.into())
+		}
+
+		fn flush(&mut self) -> std::io::Result<()> {
+			Ok(())
+		}
+	}
+
+	impl crate::openfile::Stream for CancelAfterInput {}
+
+	/// Like a cancelled read of a named pipe operand, a read error after
+	/// cancellation must leave the `w` file empty.
+	#[test]
+	fn w_files_stay_unwritten_when_sed_is_cancelled() {
+		assert_cancel_discards_w_file(None);
+	}
+
+	/// A read still hands out `def\n` after raising the cancel. The next
+	/// line check must stop sed without flushing the `w` file.
+	#[test]
+	fn w_files_stay_unwritten_when_sed_is_cancelled_between_lines() {
+		assert_cancel_discards_w_file(Some(b"def\n"));
+	}
+
+	/// The read that raises the cancel returns EOF. No later read or line
+	/// can stop sed, but the `w` file must still stay empty.
+	#[test]
+	fn w_files_stay_unwritten_when_sed_is_cancelled_after_its_last_line() {
+		assert_cancel_discards_w_file(Some(b""));
+	}
+
+	fn assert_cancel_discards_w_file(after: Option<&'static [u8]>) {
+		use crate::openfile::OpenFile;
+
+		let dir = tempfile::tempdir().unwrap();
+		let (mut host, _capture) = crate::host::Host::for_test("sed", "", dir.path());
+		let cancel = host.cancel_flag();
+		let stdin = CancelAfterInput { input: b"abc\n", after, cancel };
+		host.set_test_stdin(OpenFile::stream(Box::new(stdin)));
+		let parsed = <Sed as clap::Parser>::try_parse_from(["sed", "-n", "w out"]).unwrap();
+		let code = crate::host::run_caught::<Sed>(parsed, &mut host);
+		drop(host);
+		assert_eq!(std::fs::read_to_string(dir.path().join("out")).unwrap(), "");
+		assert_ne!(code, 0);
+	}
+
+	/// `R` on the second line raises the cancel. `sed -i` must leave the
+	/// original file unchanged when it meets the cancel at the third line.
+	#[test]
+	fn sed_i_leaves_its_file_when_cancelled_at_a_line() {
+		use crate::openfile::OpenFile;
+
+		let dir = tempfile::tempdir().unwrap();
+		std::fs::write(dir.path().join("f"), "x\ny\nz\n").unwrap();
+		let (mut host, _capture) = crate::host::Host::for_test("sed", "", dir.path());
+		let cancel = host.cancel_flag();
+		let stdin = CancelAfterInput { input: b"a\n", after: Some(b"b\n"), cancel };
+		host.set_test_stdin(OpenFile::stream(Box::new(stdin)));
+		let parsed = <Sed as clap::Parser>::try_parse_from(["sed", "-i", "R /dev/stdin", "f"]).unwrap();
+		let code = crate::host::run_caught::<Sed>(parsed, &mut host);
+		drop(host);
+		assert_eq!(std::fs::read_to_string(dir.path().join("f")).unwrap(), "x\ny\nz\n");
+		assert_ne!(code, 0);
+		assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "temporary file left behind");
+	}
+
+	/// An edit committed before a cancel stays committed. Only the active
+	/// edit is discarded, together with its temporary file.
+	#[test]
+	fn sed_i_keeps_the_committed_edit_when_the_next_file_is_cancelled() {
+		use crate::openfile::OpenFile;
+
+		let dir = tempfile::tempdir().unwrap();
+		std::fs::write(dir.path().join("first"), "old\n").unwrap();
+		std::fs::write(dir.path().join("second"), "x\ny\nz\n").unwrap();
+		let (mut host, _capture) = crate::host::Host::for_test("sed", "", dir.path());
+		let stdin = CancelAfterInput { input: b"a\n", after: Some(b"b\n"), cancel: host.cancel_flag() };
+		host.set_test_stdin(OpenFile::stream(Box::new(stdin)));
+		let parsed = <Sed as clap::Parser>::try_parse_from([
+			"sed",
+			"-i",
+			"-e",
+			"s/old/fixed/",
+			"-e",
+			"R /dev/stdin",
+			"first",
+			"second",
+		])
+		.unwrap();
+		let code = crate::host::run_caught::<Sed>(parsed, &mut host);
+		drop(host);
+		assert_eq!(std::fs::read_to_string(dir.path().join("first")).unwrap(), "fixed\na\n");
+		assert_eq!(std::fs::read_to_string(dir.path().join("second")).unwrap(), "x\ny\nz\n");
+		assert_ne!(code, 0);
+		assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2, "temporary file left behind");
+	}
+
+	#[cfg(unix)]
+	struct SignalFirstPrint(Option<std::sync::mpsc::Sender<()>>);
+
+	#[cfg(unix)]
+	impl std::io::Read for SignalFirstPrint {
+		fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+			Err(std::io::ErrorKind::Unsupported.into())
+		}
+	}
+
+	#[cfg(unix)]
+	impl std::io::Write for SignalFirstPrint {
+		fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+			if let Some(signal) = self.0.take() {
+				let _ = signal.send(());
+			}
+			Ok(buf.len())
+		}
+
+		fn flush(&mut self) -> std::io::Result<()> {
+			Ok(())
+		}
+	}
+
+	#[cfg(unix)]
+	impl crate::openfile::Stream for SignalFirstPrint {}
+
+	/// When stdin holds `abc\n` and then stalls, cancel must fail the read
+	/// before the pipe writer closes. The `w` file must stay empty.
+	#[cfg(unix)]
+	#[test]
+	fn w_files_stay_unwritten_when_a_cancel_meets_sed_waiting_for_stdin() {
+		use std::io::Write as _;
+		use std::time::Duration;
+
+		use crate::openfile::OpenFile;
+
+		let dir = tempfile::tempdir().unwrap();
+		let (mut host, _capture) = crate::host::Host::for_test("sed", "", dir.path());
+		let (reader, mut writer) = std::io::pipe().unwrap();
+		writer.write_all(b"abc\n").unwrap();
+		host.set_test_stdin(OpenFile::from(reader));
+		// `p` prints only after `w` has queued the first line.
+		let (signal, printed) = std::sync::mpsc::channel();
+		host.set_test_stdout(OpenFile::stream(Box::new(SignalFirstPrint(Some(signal)))));
+		let cancel = host.cancel_flag();
+		let (ended, run_end) = std::sync::mpsc::channel::<()>();
+		let canceller = std::thread::spawn(move || {
+			let queued = printed.recv_timeout(Duration::from_secs(5)).is_ok();
+			cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+			let stopped = run_end.recv_timeout(Duration::from_secs(5)).is_ok();
+			drop(writer);
+			(queued, stopped)
+		});
+		let parsed = <Sed as clap::Parser>::try_parse_from(["sed", "-n", "-e", "w out", "-e", "p"]).unwrap();
+		let code = crate::host::run_caught::<Sed>(parsed, &mut host);
+		let _ = ended.send(());
+		let (queued, stopped) = canceller.join().unwrap();
+		drop(host);
+		assert!(queued, "sed did not print the first line after queuing its w output");
+		assert_eq!(std::fs::read_to_string(dir.path().join("out")).unwrap(), "");
+		assert_ne!(code, 0);
+		assert!(stopped, "sed waited for the stdin writer to close");
+	}
+
+	/// Like the pipe of `<(printf 'abc\n'; sleep 5)`, this provider
+	/// descriptor returns a line and then stalls. Raise the cancel when the
+	/// stalled read starts, and record whether that read reached EOF.
+	#[derive(Debug)]
+	struct StalledSubstitution {
+		read_line: std::sync::atomic::AtomicBool,
+		eof:       std::sync::Arc<std::sync::atomic::AtomicBool>,
+		cancel:    tokio_util::sync::CancellationToken,
+	}
+
+	#[async_trait::async_trait]
+	impl omp_vfs::FileHandle for StalledSubstitution {
+		async fn read(&self, buf: &mut [u8]) -> std::io::Result<usize> {
+			use std::sync::atomic::Ordering;
+
+			if !self.read_line.swap(true, Ordering::Relaxed) {
+				buf[..4].copy_from_slice(b"abc\n");
+				return Ok(4);
+			}
+			self.cancel.cancel();
+			tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+			self.eof.store(true, Ordering::Relaxed);
+			Ok(0)
+		}
+
+		async fn write(&self, _: &[u8]) -> std::io::Result<usize> {
+			Err(std::io::ErrorKind::Unsupported.into())
+		}
+
+		async fn seek(&self, _: std::io::SeekFrom) -> std::io::Result<u64> {
+			Err(std::io::ErrorKind::Unsupported.into())
+		}
+
+		async fn metadata(&self) -> std::io::Result<omp_vfs::Metadata> {
+			Err(std::io::ErrorKind::Unsupported.into())
+		}
+	}
+
+	/// Cancel interrupts a stalled read of the descriptor passed by the
+	/// shell for `<(…)`. The `w` file must stay empty.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn w_files_stay_unwritten_when_a_cancel_meets_sed_waiting_for_a_substitution() {
+		use std::sync::{
+			Arc,
+			atomic::{AtomicBool, Ordering},
+		};
+
+		let dir = tempfile::tempdir().unwrap();
+		let mut invocation = crate::extras::Invocation::new(
+			["sed", "-n", "w out", "/dev/fd/63"].map(String::from).to_vec(),
+			dir.path().to_path_buf(),
+			omp_vfs::Fs::native(),
+		);
+		let eof = Arc::new(AtomicBool::new(false));
+		let cancel = tokio_util::sync::CancellationToken::new();
+		let substitution = omp_vfs::File::from_handle(StalledSubstitution {
+			read_line: AtomicBool::new(false),
+			eof: Arc::clone(&eof),
+			cancel: cancel.clone(),
+		});
+		invocation.fds = vec![(63, crate::extras::Fd::Vfs(substitution))];
+		invocation.cancel = Some(cancel);
+		let code = crate::extras::run(invocation).await;
+		assert_eq!(std::fs::read_to_string(dir.path().join("out")).unwrap(), "");
+		assert_eq!(code, crate::host::INTERRUPTED_EXIT_CODE);
+		assert!(!eof.load(Ordering::Relaxed), "sed waited for the substitution to end");
+	}
+
+	/// Runs `sed -n 'w out' -` on a FIFO that has no writer and was opened
+	/// `O_NONBLOCK`, left in that mode or switched to blocking mode. Linux
+	/// never polls such a FIFO readable, yet a read of it returns EOF at
+	/// once, so `sed` must read EOF and exit 0 rather than wait for the cancel.
+	#[cfg(target_os = "linux")]
+	async fn assert_writerless_fifo_stdin_reaches_eof(nonblocking: bool) {
+		use std::{os::unix::fs::OpenOptionsExt as _, time::Duration};
+
+		let dir = tempfile::tempdir().unwrap();
+		let fifo = dir.path().join("fifo");
+		nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+		let reader = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(fifo).unwrap();
+		if !nonblocking {
+			nix::fcntl::fcntl(&reader, nix::fcntl::FcntlArg::F_SETFL(nix::fcntl::OFlag::empty())).unwrap();
+		}
+		let mut invocation = crate::extras::Invocation::new(
+			["sed", "-n", "w out", "-"].map(String::from).to_vec(),
+			dir.path().to_path_buf(),
+			omp_vfs::Fs::native(),
+		);
+		let cancel = tokio_util::sync::CancellationToken::new();
+		invocation.cancel = Some(cancel.clone());
+		invocation.stdio[0] = crate::extras::Fd::from(reader);
+		let run = crate::extras::run(invocation);
+		tokio::pin!(run);
+		let code = match tokio::time::timeout(Duration::from_secs(1), &mut run).await {
+			Ok(code) => code,
+			Err(_) => {
+				cancel.cancel();
+				run.await
+			},
+		};
+		assert_eq!(code, 0, "sed waited for readiness instead of reading EOF");
+		assert_eq!(std::fs::read_to_string(dir.path().join("out")).unwrap(), "");
+	}
+
+	/// On Linux a nonblocking FIFO with no writer returns EOF even though
+	/// polling it for readability reports no event.
+	#[cfg(target_os = "linux")]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn nonblocking_fifo_stdin_without_a_writer_reaches_eof() {
+		assert_writerless_fifo_stdin_reaches_eof(true).await;
+	}
+
+	/// The shell of a host process switches fd 0 to blocking mode. The FIFO
+	/// still never polls readable, and a read of it still returns EOF.
+	#[cfg(target_os = "linux")]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn blocking_fifo_stdin_without_a_writer_reaches_eof() {
+		assert_writerless_fifo_stdin_reaches_eof(false).await;
+	}
+
+	/// A FIFO whose writer is open and silent keeps a read blocked. The
+	/// cancel must still end `sed` while the writer is open.
+	#[cfg(target_os = "linux")]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn cancel_reaches_sed_reading_a_fifo_with_a_silent_writer() {
+		use std::{os::unix::fs::OpenOptionsExt as _, time::Duration};
+
+		let dir = tempfile::tempdir().unwrap();
+		let fifo = dir.path().join("fifo");
+		nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+		let reader = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&fifo).unwrap();
+		let writer = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
+		nix::fcntl::fcntl(&reader, nix::fcntl::FcntlArg::F_SETFL(nix::fcntl::OFlag::empty())).unwrap();
+		let mut invocation = crate::extras::Invocation::new(
+			["sed", "-n", "w out", "-"].map(String::from).to_vec(),
+			dir.path().to_path_buf(),
+			omp_vfs::Fs::native(),
+		);
+		let cancel = tokio_util::sync::CancellationToken::new();
+		invocation.cancel = Some(cancel.clone());
+		invocation.stdio[0] = crate::extras::Fd::from(reader);
+		let run = crate::extras::run(invocation);
+		tokio::pin!(run);
+		if let Ok(code) = tokio::time::timeout(Duration::from_millis(300), &mut run).await {
+			panic!("sed ended with status {code} while the writer was open");
+		}
+		cancel.cancel();
+		let code = tokio::time::timeout(Duration::from_secs(5), &mut run).await.expect("sed ignored the cancel");
+		drop(writer);
+		assert_eq!(code, crate::host::INTERRUPTED_EXIT_CODE);
+		assert_eq!(std::fs::read_to_string(dir.path().join("out")).unwrap(), "");
+	}
+
+	/// Fd 0 is the write end of a FIFO that another reader holds open. A read
+	/// of it fails at once, for GNU sed and for `main`. `sed` must not open a
+	/// reader of its own that takes the bytes meant for the other one, and it
+	/// must not wait for the cancel either.
+	#[cfg(target_os = "linux")]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn write_only_fifo_stdin_fails_and_leaves_its_bytes_to_the_other_reader() {
+		use std::{
+			io::{ErrorKind, Read as _, Write as _},
+			os::unix::fs::OpenOptionsExt as _,
+			time::Duration,
+		};
+
+		let dir = tempfile::tempdir().unwrap();
+		let fifo = dir.path().join("fifo");
+		nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+		let mut other = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&fifo).unwrap();
+		let writer = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
+		(&writer).write_all(b"abc\n").unwrap();
+		let mut invocation = crate::extras::Invocation::new(
+			["sed", "-n", "w out", "-"].map(String::from).to_vec(),
+			dir.path().to_path_buf(),
+			omp_vfs::Fs::native(),
+		);
+		let cancel = tokio_util::sync::CancellationToken::new();
+		invocation.cancel = Some(cancel.clone());
+		invocation.stdio[0] = crate::extras::Fd::from(writer);
+		let run = crate::extras::run(invocation);
+		tokio::pin!(run);
+		let code = match tokio::time::timeout(Duration::from_secs(5), &mut run).await {
+			Ok(code) => code,
+			Err(_) => {
+				cancel.cancel();
+				run.await
+			},
+		};
+		let mut taken = Vec::new();
+		let mut chunk = [0; 16];
+		loop {
+			match other.read(&mut chunk) {
+				Ok(0) => break,
+				Ok(n) => taken.extend_from_slice(&chunk[..n]),
+				Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+				Err(error) => panic!("the other reader failed: {error}"),
+			}
+		}
+		assert_eq!(taken, b"abc\n", "sed took bytes meant for the other reader");
+		assert_eq!(std::fs::read(dir.path().join("out")).unwrap_or_default(), b"");
+		assert_ne!(code, 0);
+		assert_ne!(code, crate::host::INTERRUPTED_EXIT_CODE, "sed waited for the cancel instead of failing");
+	}
+
+	/// Model the cancelled open of a FIFO with no writer. Leave the first
+	/// input and output file native so the test observes real buffered bytes.
+	#[derive(Debug)]
+	struct CancelOnInputOpen {
+		fifo:   std::path::PathBuf,
+		cancel: tokio_util::sync::CancellationToken,
+	}
+
+	#[async_trait::async_trait]
+	impl omp_vfs::FileSystem for CancelOnInputOpen {
+		fn is_native_local(&self, path: &std::path::Path) -> bool {
+			path != self.fifo && !self.fifo.starts_with(path)
+		}
+
+		async fn open(
+			&self,
+			path: &std::path::Path,
+			_: &omp_vfs::OpenOptions,
+		) -> std::io::Result<omp_vfs::File> {
+			assert_eq!(path, self.fifo);
+			self.cancel.cancel();
+			Err(omp_vfs::cancelled())
+		}
+
+		async fn metadata(&self, _: &std::path::Path) -> std::io::Result<omp_vfs::Metadata> {
+			Err(std::io::ErrorKind::Unsupported.into())
+		}
+
+		async fn read_dir(&self, _: &std::path::Path) -> std::io::Result<omp_vfs::ReadDir> {
+			Err(std::io::ErrorKind::Unsupported.into())
+		}
+	}
+
+	/// With per-file processing, cancelling the next open must discard one
+	/// line already queued by the first file, not flush it on the way out.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn w_files_stay_unwritten_when_cancelled_opening_the_next_operand() {
+		let dir = tempfile::tempdir().unwrap();
+		std::fs::write(dir.path().join("first"), b"abc\n").unwrap();
+		let cancel = tokio_util::sync::CancellationToken::new();
+		let fs = omp_vfs::Fs::new(std::sync::Arc::new(CancelOnInputOpen {
+			fifo: dir.path().join("fifo"),
+			cancel: cancel.clone(),
+		}));
+		let mut invocation = crate::extras::Invocation::new(
+			["sed", "-s", "-n", "w out", "first", "fifo"].map(String::from).to_vec(),
+			dir.path().to_path_buf(),
+			fs,
+		);
+		invocation.cancel = Some(cancel);
+		let code = crate::extras::run(invocation).await;
+		assert_eq!(std::fs::read_to_string(dir.path().join("out")).unwrap(), "");
+		assert_eq!(code, crate::host::INTERRUPTED_EXIT_CODE);
 	}
 }

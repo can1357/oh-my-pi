@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The built-in `sed -i` now preserves the file being edited when it detects cancellation before replacing the file. If `sed` detects cancellation before flushing its buffered `w` output, it discards those bytes.
+
 ## [19.4.1] - 2026-12-01
 
 ### Breaking Changes
