@@ -147,13 +147,14 @@ describe("pruneSupersededToolResults — tail case", () => {
 		expect(result.tokensSaved).toBeGreaterThan(0);
 		expect(SUPERSEDED_NOTICE).toBe("[Superseded by a newer read of this file]");
 		expect(texts(results)).toEqual([S, F]);
-		expect(resultMessage(results[0]!).prunedAt).toBeDefined();
+		const { prunedAt } = resultMessage(results[0]!);
+		if (prunedAt === undefined) throw new Error("Expected a prune timestamp on the older result");
 		expect(resultMessage(results[1]!).prunedAt).toBeUndefined();
 		expect(result.pruned).toEqual([
 			{
 				entryId: results[0]!.id,
 				content: [{ type: "text", text: S }],
-				prunedAt: resultMessage(results[0]!).prunedAt,
+				prunedAt,
 			},
 		]);
 	});
@@ -314,11 +315,13 @@ describe("pruneToolOutputs — supersede priority fold", () => {
 		const { entries, results } = reads("src/foo.ts", "src/foo.ts");
 		const result = overflowPass(entries, { supersedeKey: readToolSupersedeKey });
 		expect(result.prunedCount).toBe(1);
+		const { prunedAt } = resultMessage(results[0]!);
+		if (prunedAt === undefined) throw new Error("Expected a prune timestamp on the older result");
 		expect(result.pruned).toEqual([
 			{
 				entryId: results[0]!.id,
 				content: [{ type: "text", text: S }],
-				prunedAt: resultMessage(results[0]!).prunedAt,
+				prunedAt,
 			},
 		]);
 		expect(texts(results)).toEqual([S, F]);
