@@ -126,7 +126,6 @@ import {
 	getOpenAiRemoteCompactionPayload,
 	getReadableCompactionEntry,
 	isTranscriptEntry,
-	retainedPromptBlocks,
 } from "./session-context";
 import type { CompactionEntry, SessionEntry } from "./session-entries";
 import type { HandoffGenerationOptions } from "./session-handoff";
@@ -4711,7 +4710,8 @@ export class SessionMaintenance {
 				continue;
 			}
 			const hasFrames =
-				message.role === "compactionSummary" && (message.blocks !== undefined || message.images !== undefined);
+				message.role === "compactionSummary" &&
+				(message.blocks !== undefined || message.retainedPrompts !== undefined || message.images !== undefined);
 			(hasFrames ? archives : rest).push(message);
 		}
 		return (
@@ -5500,9 +5500,8 @@ export class SessionMaintenance {
 		}
 		const cached = cache.get(reader.key);
 		if (cached?.view === view) return cached.message;
-		// The rebuild puts the retained prompts before the archive blocks; the view replaces only the archive.
-		const retained = (message.blocks ?? []).filter(block => block.type === "text" && retainedPromptBlocks.has(block));
-		const blocks = [...retained, ...this.#host.sessionManager.snapcompactHistoryBlocks(view.archive)];
+		// The view replaces only the archive; the retained prompts travel in `retainedPrompts`, untouched.
+		const blocks = this.#host.sessionManager.snapcompactHistoryBlocks(view.archive);
 		const images = blocks.filter(block => block.type === "image");
 		const readerMessage: CompactionSummaryMessage = {
 			...message,

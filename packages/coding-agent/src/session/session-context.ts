@@ -247,12 +247,6 @@ function snapcompactHistoryBlocksForContext(
 }
 
 /**
- * The retained prompt blocks {@link buildSessionContext} puts beside a snapcompact archive. A reader without image
- * input swaps the archive for its text view, and keeps these blocks.
- */
-export const retainedPromptBlocks = new WeakSet<TextContent>();
-
-/**
  * User-written text from the summarized span `[start, end)`, kept as plain text
  * beside a snapcompact archive. The archive's frames can drop chronological middle
  * content, so these messages are read back from the session path, newest first,
@@ -302,7 +296,6 @@ function retainedUserTextBlocks(
 		type: "text",
 		text: prompt.render(retainedPromptsTemplate, { prompts: kept.reverse(), truncated }),
 	};
-	retainedPromptBlocks.add(block);
 	return [block];
 }
 
@@ -722,7 +715,8 @@ export function buildSessionContext(
 			{
 				shortSummary: compaction.shortSummary,
 				providerPayload,
-				blocks: userBlocks.length > 0 ? [...userBlocks, ...(snapcompactBlocks ?? [])] : snapcompactBlocks,
+				blocks: snapcompactBlocks,
+				retainedPrompts: userBlocks.length > 0 ? userBlocks : undefined,
 				warning: compaction.warning,
 				method: compaction.method,
 				tokensAfter: compaction.tokensAfter,
