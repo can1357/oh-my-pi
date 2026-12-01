@@ -229,9 +229,12 @@ impl Fs {
 
 	/// The layer that serves `root` and everything below it on `fs`:
 	/// [`Self::Native`] when `fs.is_native_local(root)`, else
-	/// [`Self::Provider`].
+	/// [`Self::Provider`]. A walk or search reads below `root`: a host
+	/// layer bypasses `fs`, so `fs`'s sink hears of the read here
+	/// ([`omp_vfs::Fs::note_access`]); a provider layer reads through `fs`.
 	pub fn new(fs: &omp_vfs::Fs, root: &Path) -> Self {
 		if fs.is_native_local(root) {
+			fs.note_access(omp_vfs::FileAccess::Read, Some(root));
 			Self::Native
 		} else {
 			Self::Provider(fs.clone())
