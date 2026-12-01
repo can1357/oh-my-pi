@@ -462,6 +462,11 @@ describe("bash critical patterns", () => {
 		});
 	});
 
+	it("does not join a quoted rm pattern with the operand of a read-only command", () => {
+		expect(bashApproval("rg 'rm -rf' /etc")).toBe("exec");
+		expect(bashApproval("rg 'rm -rf' /")).toBe("exec");
+	});
+
 	it("reads the word after -- as an operand, not as an option", () => {
 		expect(bashApproval("rm -- '--no-preserve-root'")).toBe("exec");
 		expect(bashApproval("rm -- -rf /")).toBe("exec");

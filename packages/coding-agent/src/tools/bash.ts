@@ -1137,9 +1137,12 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			};
 		}
 		const singleArgvLine = analysis?.valid && analysis.single ? analysis.single.argv.join(" ") : undefined;
+		// The joined argv feeds only CRITICAL_BASH_PATTERNS. An rm is judged on the raw command, where its words stay
+		// separate: joining them would read `rg 'rm -rf' /etc` as a delete.
 		const criticalCommand =
 			command !== "" &&
-			(isCriticalCommand(command) || (singleArgvLine !== undefined && isCriticalCommand(singleArgvLine)));
+			(isCriticalCommand(command) ||
+				(singleArgvLine !== undefined && CRITICAL_BASH_PATTERNS.some(pattern => pattern.test(singleArgvLine))));
 		if (!compoundSegments && criticalCommand) {
 			return { tier: "exec", override: true, reason: "Critical pattern detected" };
 		}
