@@ -1,61 +1,25 @@
-import { afterEach, describe, expect, test, vi } from "bun:test";
-import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry/registry";
-import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
+import { expect, it } from "bun:test";
+import { withEnv } from "./helpers";
+import { expectBearerProbe, loginAttempt } from "./helpers/uai9";
 
-const loginModal = getProviderDefinition("modal")!.login!;
+const endpoint = "https://ep-foo.us-west.modal.direct";
 
-const ORIGINAL_MODAL_BASE_URL = Bun.env.MODAL_BASE_URL;
-
-afterEach(() => {
-	if (ORIGINAL_MODAL_BASE_URL === undefined) delete Bun.env.MODAL_BASE_URL;
-	else Bun.env.MODAL_BASE_URL = ORIGINAL_MODAL_BASE_URL;
+it.each([
+	[`${endpoint}/`, endpoint],
+	[`${endpoint}/v1`, endpoint],
+	[undefined, "https://inference.us-west.modal.direct"],
+])("uses the correct /v1/models endpoint for MODAL_BASE_URL=%s", async (base, expected) => {
+	await withEnv({ MODAL_BASE_URL: base }, async () => {
+		const { login, requests } = loginAttempt("modal", " wk-test.ws-secret ", () => Response.json({ data: [] }));
+		expect(await login()).toBe("wk-test.ws-secret");
+		expectBearerProbe(requests, `${expected}/v1/models`, "wk-test.ws-secret");
+	});
 });
 
-function probe(expectedUrl: string, status: number, expectedKey = "wk-test.ws-secret"): FetchImpl {
-	return vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
-		const url = typeof input === "string" ? input : input.toString();
-		expect(url).toBe(expectedUrl);
-		expect(init?.method ?? "GET").toBe("GET");
-		expect(new Headers(init?.headers).get("authorization")).toBe(`Bearer ${expectedKey}`);
-		return new Response(JSON.stringify({ data: [] }), { status });
-	});
-}
-
-describe("Modal login with MODAL_BASE_URL", () => {
-	// Dedicated endpoints serve `/v1/models`, so a bare endpoint origin must gain
-	// `/v1` before `/models` is appended.
-	test("validates against <base>/v1/models for a bare endpoint origin", async () => {
-		Bun.env.MODAL_BASE_URL = "https://ep-foo.us-west.modal.direct/";
-		const fetchMock = probe("https://ep-foo.us-west.modal.direct/v1/models", 200);
-
-		const apiKey = await loginModal({ onPrompt: async () => " wk-test.ws-secret ", fetch: fetchMock });
-
-		expect(apiKey).toBe("wk-test.ws-secret");
-		expect(fetchMock).toHaveBeenCalledTimes(1);
-	});
-
-	test("does not double /v1 when the base already ends in it", async () => {
-		Bun.env.MODAL_BASE_URL = "https://ep-foo.us-west.modal.direct/v1";
-		const fetchMock = probe("https://ep-foo.us-west.modal.direct/v1/models", 200);
-
-		expect(await loginModal({ onPrompt: async () => "wk-test.ws-secret", fetch: fetchMock })).toBe(
-			"wk-test.ws-secret",
-		);
-	});
-
-	test("rejects a token the configured endpoint refuses", async () => {
-		Bun.env.MODAL_BASE_URL = "https://ep-foo.us-west.modal.direct";
-		const fetchMock = probe("https://ep-foo.us-west.modal.direct/v1/models", 401, "wk-bad.ws-x");
-
-		await expect(loginModal({ onPrompt: async () => "wk-bad.ws-x", fetch: fetchMock })).rejects.toThrow("401");
-	});
-
-	test("uses the shared gateway when MODAL_BASE_URL is unset", async () => {
-		delete Bun.env.MODAL_BASE_URL;
-		const fetchMock = probe("https://inference.us-west.modal.direct/v1/models", 200);
-
-		expect(await loginModal({ onPrompt: async () => "wk-test.ws-secret", fetch: fetchMock })).toBe(
-			"wk-test.ws-secret",
-		);
+it("rejects keys refused by the configured modal endpoint", async () => {
+	await withEnv({ MODAL_BASE_URL: endpoint }, async () => {
+		const { login, requests } = loginAttempt("modal", "wk-test.ws-secret", () => new Response(null, { status: 401 }));
+		await expect(login()).rejects.toThrow("401");
+		expectBearerProbe(requests, `${endpoint}/v1/models`, "wk-test.ws-secret");
 	});
 });

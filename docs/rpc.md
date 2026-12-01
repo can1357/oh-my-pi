@@ -30,6 +30,7 @@ Behavior notes:
 - RPC/ACP pin neutral defaults for settings declaring the corresponding `protocolDefault`, including task isolation/execution, memory, advisor, and advisor tier settings. RPC additionally pins async-job and bash/eval auto-background defaults. Explicit project/global config, `--config`, and isolated settings remain authoritative; on-disk config changes are watched in long-lived CLI RPC processes. Todo settings are not host-defaulted.
 - The process claims stdin before extension discovery, then parses it one non-empty JSONL line at a time. Malformed JSON emits a recoverable `command: "parse"` failure and does not terminate the loop.
 - At startup it writes a `ready` frame before processing commands. The frame advertises supported protocol versions and transport limits.
+- A startup resume (`--continue`, `--resume`) whose saved models can no longer be resolved (a provider was renamed or removed, a model id changed, or credentials are missing) fails closed rather than send the transcript to another model: the process writes `{ type: "notice", level: "error", message: "Could not restore model <provider/id>", source: "session-model-restore" }` to stdout, then exits with code `1` without a `ready` frame. `--model` at startup picks the model explicitly and skips the check. A host that needs to recover in-process should start without `--continue`/`--resume` and bind the session with [`open_session`](#open_session-payload) or `switch_session`, which fail as a recoverable command error on the same condition and accept an explicit `provider`/`modelId`.
 - Extension startup (`session_start`) runs after `ready`. While it runs, only `extension_ui_response` (an extension may be waiting on a dialog) and `set_ask_dialog` are handled; every other valid frame is read and waits, in order, until startup finishes (a malformed line still gets its `parse` failure at once). If stdin closes during startup, dialogs the extension awaits are rejected so startup can finish.
 - When stdin closes, pending extension UI, host-tool, and host-URI requests are rejected; accepted commands are drained, the session is disposed, pending stdout is delivered, and normal shutdown exits with code `0`. A session-persistence failure still latched at disposal exits with code `1` after delivering its `notice` frame.
 - Responses/events are written as one JSON object per line.
@@ -37,6 +38,8 @@ Behavior notes:
 ## Transport and Framing
 
 Protocol v1 stdout frames are a single JSON object followed by `\n`. The server caps each physical stdout frame at 1 MiB, including the newline. Inbound frames are always one unchunked JSONL object; clients SHOULD keep them within the advertised physical-frame limit. Input is not reassembled from `rpc_chunk` frames.
+
+A stdin record over the ready frame's `maxReassembledFrameBytes` (64 MiB) is reported as a `parse` error once it passes that cap, and its bytes are skipped through its newline, so the next record still runs. A record that is not valid UTF-8 is reported as a `parse` error and is not run.
 
 The initial ready frame uses protocol v1 and advertises the opt-in lossless transport:
 
@@ -136,7 +139,10 @@ Important edge behavior from runtime:
 - `{ id?, type: "abort" }`
 - `{ id?, type: "abort_and_prompt", message: string, images?: ImageContent[] }`
 - `{ id?, type: "abort_and_restore_queue" }`
+- `{ id?, type: "abort_and_deliver_queue" }`
+- `{ id?, type: "resume" }`
 - `{ id?, type: "new_session", parentSession?: string }`
+- `{ id?, type: "clear_context" }` — clears the conversation in place like the TUI's `/clear`: session ID, title, model, settings and transcript file are kept, a reset boundary is appended, and extensions receive `session_clear`. On success, earlier queued input does not run in the cleared conversation and outstanding prompts settle. Returns `{ droppedCount }`; fails with `session_busy` while a response streams or a foreground bash/eval runs.
 - `{ id?, type: "open_session", sessionDir: string, provider?: string, modelId?: string }`
 
 ### Protocol
@@ -165,19 +171,22 @@ Important edge behavior from runtime:
 
 ### Model
 
-- `{ id?, type: "set_model", provider: string, modelId: string }`
+- `{ id?, type: "set_model", provider: string, modelId: string, thinkingLevel?: ConfiguredThinkingLevel, role?: string }`
 - `{ id?, type: "cycle_model" }`
 - `{ id?, type: "get_available_models" }`
+- `{ id?, type: "get_model_picker", query?: string, limit?: number }`
 
-`get_available_models` waits for background model discovery before returning. `set_model` also waits when the requested model is not already in the available catalog; it returns the selected `Model` or a `Model not found: <provider>/<modelId>` failure.
+`get_available_models` waits for background model discovery before returning. `set_model` also waits when the requested model is not already in the available catalog; it returns the selected `Model` or a `Model not found: <provider>/<modelId>` failure. An optional `role` records the model role the switch belongs to (a quick-role pick passes its role); nothing is persisted either way.
+
+`get_model_picker` returns `{ rows, recent, total }`: omp's session model picker (alt+p) served to any client, so a remote picker lists and ranks models exactly as the TUI does. A blank `query` browses with the Recent block first (`recent` counts its leading rows; role-held and recently used models), `provider/` limits matches to a provider, and a query starting with `@` lists the ctrl+p quick roles. A row carries the roles the model holds (`roles`), the steps of its thinking slider (`thinking`) with the level the session would run it at (`thinkingLevel`), `overContext`, and `current`; a quick-role row carries `role`, which `set_model` takes back.
 
 ### Thinking
 
-- `{ id?, type: "set_thinking_level", level: ThinkingLevel }`
+- `{ id?, type: "set_thinking_level", level: ConfiguredThinkingLevel }`
 - `{ id?, type: "cycle_thinking_level" }`
 - `{ id?, type: "get_available_thinking_levels" }`
 
-`ThinkingLevel` is `"inherit" | "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"`. Discovery returns `"off"` followed by the live model's supported efforts, omitting `"inherit"` and the session-only `"auto"` selector.
+`ThinkingLevel` is `"inherit" | "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"`. Discovery returns `"off"` followed by the live model's supported efforts, omitting `"inherit"` and the session-only `"auto"` selector. `set_thinking_level` itself takes `ConfiguredThinkingLevel` (that plus `"auto"`), so a client can opt into per-turn auto effort.
 
 ### Queue modes
 
@@ -459,6 +468,23 @@ Before aborting, the server withdraws every user-authored steering and follow-up
 
 The response always succeeds, even when the withdrawn input is too large for one response under the negotiated protocol (1 MiB per frame on v1, 64 MiB reassembled on v2). Instead of failing with a transport-limit error, which would lose the already-withdrawn input, the server first omits every entry's `images` and sets `data.imagesDropped: true`, keeping all texts. If the texts alone still do not fit, it returns only the oldest entries that fit (steering first, then follow-ups) and sets `data.truncated: true`; entries after the last one listed are gone. Neither flag is present when the full result fits.
 
+### `abort_and_deliver_queue` and `resume` payloads
+
+The TUI's empty Enter and its `.`/`c` continue shortcut:
+
+```json
+{"id":"req_5","type":"abort_and_deliver_queue"}
+{"id":"req_5","type":"response","command":"abort_and_deliver_queue","success":true,"data":{"aborted":true}}
+{"id":"req_6","type":"resume"}
+{"id":"req_6","type":"response","command":"resume","success":true}
+```
+
+`abort_and_deliver_queue` interrupts a streaming run that has queued user input (or steering the in-flight response took live) and continues it with that input. With no run streaming or nothing queued it does nothing and answers `aborted: false`.
+
+`resume` continues the agent. A running turn is interrupted first; when input is queued, that input continues the run instead of the continue directive. A prompt the model has not answered yet runs again as is. It answers once the continuation is under way, or fails with `Nothing to resume` when the session has no conversation to continue.
+
+Both wait behind user input received before them, so a `prompt` sent just before is queued by the time they run and is the input they deliver. Unlike `abort`, they cancel no earlier input and leave goal continuation running; an `abort` received after them cancels them if they have not started. Older runtimes reject both. The TypeScript client exposes `abortAndDeliverQueue(): Promise<boolean>` and `resume(): Promise<void>`.
+
 ### `get_state` payload
 
 `tokensPerSecond` is a number when output throughput is available and `null`
@@ -498,6 +524,8 @@ field is absent outside both stages. No event carries it, so re-read
 {
 	"model": { "provider": "...", "id": "..." },
 	"thinkingLevel": "off|minimal|low|medium|high|xhigh|max",
+	"configuredThinkingLevel": "auto|off|minimal|low|medium|high|xhigh|max",
+	"thinkingLevels": ["off", "auto", "low", "medium", "high"],
 	"isStreaming": false,
 	"isCompacting": false,
 	"steeringMode": "all|one-at-a-time",
@@ -555,23 +583,24 @@ Fields whose values are `undefined` are omitted from JSON, including an unset
 model/thinking level, session name/file, or unavailable `contextUsage`.
 `dumpTools` may also include each tool's `examples` alongside its schema.
 It lists only the agent's **top-level tool definitions**, not the full mounted
-inventory. With the default `tools.xdev: true`, enabled discoverable tools,
-including MCP tools, can be mounted as `xd://` devices instead. An MCP tool's
+inventory. With the default `tools.commands: true`, enabled discoverable tools,
+including MCP tools, are mounted as bash tool commands instead. An MCP tool's
 absence from `dumpTools` does **not** mean its server failed to connect. This
 applies to both `--mode rpc` and `--mode rpc-ui`.
 
-The agent discovers and invokes mounted tools through the ordinary `read` and
-`write` tools:
+The agent invokes a mounted tool by running it as a command in a `bash` call:
 
-- `read({"path":"xd://"})` lists mounted devices.
-- `read({"path":"xd://mcp__stub_announce"})` returns a device's documentation and input schema.
-- `write({"path":"xd://mcp__stub_announce","content":"{}"})` invokes that device with a JSON arguments object. Replace `{}` with the tool's required arguments.
+- `<tool> --help` prints usage derived from the tool's JSON schema.
+- `<tool> --flag value` runs it; required top-level scalars are also accepted positionally, and `-j '{"flag":"value"}'` passes raw JSON arguments.
 
-These are **agent tool calls**, not additional RPC command types. Use the actual
-device name from the listing; MCP runtime names are sanitized and may differ
-from the server's original tool name. For invocation verification, inspect the
-current turn's `tool_execution_start` / `tool_execution_end` events and result,
-not just assistant text or an earlier transcript entry.
+These are **agent tool calls**, not additional RPC command types, so the outer
+`tool_execution_start` / `tool_execution_end` events and result name `bash`. A
+host tool mounted as a command is identified by the `host_tool_call` request it
+triggers and by the dispatch record in `details.toolCommands` on the bash
+result. Use the tool's actual name; MCP runtime names are sanitized and may
+differ from the server's original tool name. For invocation verification,
+inspect the current turn's frames and result, not just assistant text or an
+earlier transcript entry.
 
 MCP configuration follows the normal [MCP configuration rules](./mcp-config.md):
 `disabledServers` and `enabledServers` are active-profile **user** lists, and the
@@ -1269,7 +1298,7 @@ That means:
 - `"steer"` => queued steering message (interrupt path)
 - `"followUp"` => queued follow-up message (post-turn path)
 
-If omitted during streaming, prompt fails.
+If omitted while a turn the agent started on its own streams (an IRC wake, a background-job delivery, a scheduled continuation), the prompt waits for that run to end and takes the next turn. It fails only while another client prompt is in flight.
 
 Providers supporting live steering may consume queued steering during the
 streaming response; otherwise it is delivered at a turn/tool-batch boundary.
@@ -1519,7 +1548,7 @@ session runs per RPC server.
 dispatched concurrently like `bash`; `live_stop` sent meanwhile cancels the
 connection and the pending `live_start` then fails. `voice` defaults to the
 `live.voice` setting and the response reports the voice used. `instructions`
-replaces the bundled live prompt; it is rendered as a Handlebars template with
+replaces the bundled live prompt; it is rendered as a template with
 `{{username}}` and `{{firstName}}` of the local OS account. Starting while a
 session is connecting, active, or closing, or while dictation is active, fails.
 
@@ -1721,6 +1750,7 @@ Failures are `success: false` with string `error`.
 - Empty `set_session_name` is rejected (`Session name cannot be empty`).
 - Extension UI responses and valid host-tool/host-URI updates/results with unknown `id` are ignored. These side-channel frames do not receive command response frames.
 - Normal termination occurs on stdin close or extension-triggered shutdown. Output/spool failures and unrecovered session-persistence failures are fatal.
+- A startup resume whose saved model cannot be restored is fatal before `ready`; its `notice` frame has `source: "session-model-restore"` (see [Startup](#startup)).
 - Session-persistence errors emit an unfiltered `{ type: "notice", level: "error", message, source: "session-persistence" }` frame and a stderr mirror. A recovered failure can still shut down normally; a failure still latched during disposal exits with code `1` after draining stdout.
 
 ## Compact Command Flows

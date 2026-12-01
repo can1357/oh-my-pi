@@ -2,18 +2,50 @@
 
 ## [Unreleased]
 
-### Breaking Changes
-
-- The omp extension has a pinned Chrome ID. Remove the old unpinned extension and use _Load unpacked_ to install it again once.
-- The omp extension reaches the browser relay through its native host instead of a websocket, so the relay is up whenever Chrome runs. Its options page (relay port and token) is gone.
+## [19.4.0] - 2026-11-30
 
 ### Added
 
-- The omp extension adds a Chrome side panel, page overlays, image and element picks, Teach, scheduled shortcuts, and GIF export.
+- Added a session switcher to the side panel that lists your previous chats so you can pick one and continue it.
+
+### Fixed
+
+- Fixed starting a new chat showing "omp is working in another tab" for the chat you just left. The new chat now takes over the tab, and a tab already in use by another chat offers both "New chat here" and "Open chat".
+- Fixed the side panel repeating a running step's label in the working row below it.
+
+## [19.2.0] - 2026-11-25
+
+### Fixed
+
+- Fixed relay sessions leaving an unwanted “omp” tab group in Chrome’s bookmarks bar after closing relay tabs.
+
+## [19.1.1] - 2026-11-23
+
+### Fixed
+
+- The side panel’s Connection settings now show the browser’s specific reason when it refuses the native host (for example, because native messaging is blocked by enterprise policy), instead of incorrectly suggesting that the host may be missing.
+
+## [19.1.0] - 2026-11-21
+
+### Breaking Changes
+
+- The omp extension now uses a pinned Chrome extension ID and connects to the browser relay through its native host. Reinstall the extension using Chrome’s “Load unpacked” flow; the relay port and token options have been removed.
+
+### Added
+
+- Added an omp Chrome side panel with session model selection, role shortcuts, thinking controls, input shortcuts, message queuing, and run interruption controls.
+- Added browser interaction features including page overlays, image and element picking, Teach, scheduled shortcuts, and GIF export.
 
 ### Changed
 
-- The omp extension now keeps registered installations current across omp upgrades and reloads when idle.
+- The Chrome side panel shows brief labels for tool steps with structured intents.
+- The extension now keeps registered installations up to date across omp upgrades and reloads when idle.
+- Browser relay ports are assigned automatically and discovered locally by terminal clients, while sidebar chats continue using their existing connection.
+- Side panel sessions now control the connected Chrome browser directly instead of opening a separate headless browser.
+
+### Fixed
+
+- Improved relay recovery so Chrome reconnects automatically when the native host is unavailable or a stale connection drops.
 
 ## [19.0.1] - 2026-11-19
 

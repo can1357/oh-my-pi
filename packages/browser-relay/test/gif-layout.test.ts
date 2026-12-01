@@ -6,25 +6,24 @@ const frame: GifFrame = {
 	image: { type: "image", mimeType: "image/png", data: "" },
 	viewport: { width: 400, height: 280 },
 };
-const canvas = { width: 1000, height: 700 };
+const canvas = { width: 1000, height: 750 };
 
 it("scales decorations by canvas-to-viewport width and puts progress along the actual bottom", () => {
 	const layout = frameLayout(canvas, frame, 1, 4);
 	expect(layout.scale).toBe(2.5);
-	expect(layout.mark).toEqual({ x: 364, y: 240, size: 28 });
+	expect(layout.mark).toEqual({ x: 364, y: 260, size: 28 });
 	expect(layout.progress.width * layout.scale).toBe(canvas.width / 2);
 	expect((layout.progress.y + layout.progress.height) * layout.scale).toBe(canvas.height);
 	expect(frameLayout(canvas, frame, 3, 4).progress.width).toBe(frame.viewport.width);
 });
 
-it("preserves pauses for clicks and drags and extends the final frame after either default or custom timing", () => {
-	const click: GifFrame = { ...frame, action: { kind: "click", x: 10, y: 20 } };
-	const drag: GifFrame = { ...frame, action: { kind: "drag", from: { x: 10, y: 20 }, to: { x: 40, y: 50 } } };
-	const scroll: GifFrame = { ...frame, action: { kind: "scroll", x: 0, y: 50 }, delayMs: 1100 };
-	expect(frameLayout(canvas, click, 0, 2).delay).toBe(1500);
-	expect(frameLayout(canvas, drag, 1, 2).delay).toBe(3500);
-	expect(frameLayout(canvas, frame, 0, 2).delay).toBe(800);
-	expect(frameLayout(canvas, scroll, 0, 1).delay).toBe(3100);
+it.each<[GifFrame["action"], number | undefined, number, number]>([
+	[undefined, undefined, 0, 800],
+	[{ kind: "click", x: 10, y: 20 }, undefined, 0, 1500],
+	[{ kind: "drag", from: { x: 10, y: 20 }, to: { x: 40, y: 50 } }, undefined, 1, 3500],
+	[{ kind: "scroll", x: 0, y: 50 }, 1100, 1, 3100],
+])("times action %j with override %s at frame %d", (action, delayMs, index, expected) => {
+	expect(frameLayout(canvas, { ...frame, action, delayMs }, index, 2).delay).toBe(expected);
 });
 
 it("places a pill beside the action, flipping and clamping for markers at the viewport edge", () => {
@@ -36,10 +35,14 @@ it("places a pill beside the action, flipping and clamping for markers at the vi
 it("keeps a drag arrow clear of its endpoint disks and does not invent a heading for tiny drags", () => {
 	const anchor = { x: 20, y: 10 };
 	expect(dragHead(anchor, { x: 120, y: 10 })).toEqual({
-		tip: { x: 114, y: 10 }, left: { x: 100, y: 17 }, right: { x: 100, y: 3 },
+		tip: { x: 114, y: 10 },
+		left: { x: 100, y: 17 },
+		right: { x: 100, y: 3 },
 	});
 	expect(dragHead(anchor, { x: 20, y: 30 })).toEqual({
-		tip: { x: 20, y: 24 }, left: { x: 16, y: 16 }, right: { x: 24, y: 16 },
+		tip: { x: 20, y: 24 },
+		left: { x: 16, y: 16 },
+		right: { x: 24, y: 16 },
 	});
 	expect(dragHead(anchor, { x: 20, y: 12 })).toBeUndefined();
 });

@@ -23,7 +23,12 @@
 			// Embedded HTML asset shipped as a static template, not a code module.
 			"packages/coding-agent/src/export/html/template.js",
 			// Generated/owned upstream — see packages/catalog/scripts/generate-models.ts.
-			"packages/catalog/src/models.json"
+			"packages/catalog/src/models.json",
+			// Generated from the RPC wire schema.
+			"packages/coding-agent/src/modes/rpc/wire/rpc-wire.generated.ts",
+			// Vendored from openai-node; kept byte-close to upstream.
+			"packages/ai/src/providers/openai-responses-wire.ts",
+			"packages/ai/src/providers/openai-chat-wire.ts"
 		],
 		"ignoreImports": true
 	},

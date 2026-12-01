@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { getAutoresearchDbPath, getAutoresearchProjectDir, logger } from "@oh-my-pi/pi-utils";
-import type { ASIData, ExperimentStatus, MetricDirection, NumericMetricMap } from "@oh-my-pi/pi-tui/tools/autoresearch";
+import type { ASIData, ExperimentStatus, MetricDirection, NumericMetricMap } from "./tool-details";
 
 /**
  * Encode an absolute project path into a single filesystem-safe segment.
@@ -569,6 +569,20 @@ export async function openAutoresearchStorageIfExists(cwd: string): Promise<Auto
 	const storage = new AutoresearchStorage(dbPath, projectDir);
 	storageCache.set(dbPath, storage);
 	return storage;
+}
+
+/** What the experiment tools report when the current branch has no active session. */
+export const NO_ACTIVE_SESSION_ERROR =
+	"Error: no active autoresearch session for the current branch. Call init_experiment first.";
+
+/** The storage and the current branch's active session for `cwd`; null when either does not exist. */
+export async function openActiveSession(
+	cwd: string,
+): Promise<{ storage: AutoresearchStorage; session: SessionRow } | null> {
+	const storage = await openAutoresearchStorageIfExists(cwd);
+	const currentBranch = (await vcs.git(cwd)?.currentBranch()) ?? null;
+	const session = storage?.getActiveSessionForBranch(currentBranch) ?? null;
+	return storage && session ? { storage, session } : null;
 }
 
 async function resolveAutoresearchPaths(cwd: string): Promise<{ dbPath: string; projectDir: string }> {

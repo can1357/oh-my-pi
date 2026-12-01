@@ -10,8 +10,9 @@ import {
 	postmortem,
 	readSalvageableRows,
 } from "@oh-my-pi/pi-utils";
-import { type WordQuery, wordQuery } from "./search-query";
+import { matchingExcerpt, type WordQuery, wordQuery } from "./search-query";
 import { closeSessionIndex, salvageSessionIndex } from "./session-index";
+import { inWindow, type TimeWindow } from "./time-window";
 
 /** A unique prompt with provenance from its most recent submission. */
 export interface HistoryEntry {
@@ -35,6 +36,8 @@ export interface HistoryFilter {
 	cwd?: string;
 	/** Exact session id of the prompt's latest submission. */
 	sessionId?: string;
+	/** Window holding the prompt's latest submission. */
+	window?: TimeWindow;
 }
 
 type HistoryRow = {
@@ -72,9 +75,23 @@ const SQLITE_NOW_EPOCH = "CAST(strftime('%s','now') AS INTEGER)";
  * `table` qualifies the columns (`"h."`) when the statement joins.
  */
 function historyFilterClause(table: string, first: number): string {
-	const session = first + 1;
-	return `(?${first} IS NULL OR ${table}cwd = ?${first}) AND (?${session} IS NULL OR ${table}session_id = ?${session})`;
+	const [session, since, until] = [first + 1, first + 2, first + 3];
+	return `(?${first} IS NULL OR ${table}cwd = ?${first}) AND (?${session} IS NULL OR ${table}session_id = ?${session}) AND (?${since} IS NULL OR ${table}created_at >= ?${since}) AND (?${until} IS NULL OR ${table}created_at < ?${until})`;
 }
+
+/** Bindings for the parameters {@link historyFilterClause} reads, in order; window bounds become Unix seconds. */
+function historyFilterParams(filter: HistoryFilter): SQLQueryBindings[] {
+	const { since, until } = filter.window ?? {};
+	return [
+		filter.cwd ?? null,
+		filter.sessionId ?? null,
+		since === undefined ? null : since / 1000,
+		until === undefined ? null : until / 1000,
+	];
+}
+
+/** Parameters {@link historyFilterClause} reads. */
+const HISTORY_FILTER_PARAMS = 4;
 
 /**
  * Rows a reader may hand to callers. A damaged page cross-linked into
@@ -157,6 +174,7 @@ export class HistoryStorage {
 	#upsertRowStmt: Statement;
 	#recentStmt: Statement;
 	#searchStmt: Statement;
+	#sessionMatchesStmt: Statement<{ id: number; session_id: string; created_at: number }, [string]>;
 	// Cache substring-fallback prepared statements keyed by token count.
 	#substringStmts = new Map<number, Statement>();
 
@@ -197,11 +215,18 @@ END;
 		}
 		this.#assertRecentWindowReadable();
 		this.#recentStmt = this.#db.prepare(
-			`SELECT id, prompt, created_at, cwd, session_id, use_count FROM history WHERE ${readableRowClause("")} AND ${historyFilterClause("", 1)} ORDER BY created_at DESC, id DESC LIMIT ?3`,
+			`SELECT id, prompt, created_at, cwd, session_id, use_count FROM history WHERE ${readableRowClause("")} AND ${historyFilterClause("", 1)} ORDER BY created_at DESC, id DESC LIMIT ?${HISTORY_FILTER_PARAMS + 1}`,
 		);
 		this.#searchStmt = this.#db.prepare(
-			`SELECT h.id, h.prompt, h.created_at, h.cwd, h.session_id, h.use_count FROM history_fts f JOIN history h ON h.id = f.rowid WHERE history_fts MATCH ?1 AND ${readableRowClause("h.")} AND ${historyFilterClause("h.", 2)} ORDER BY h.created_at DESC, h.id DESC LIMIT ?4`,
+			`SELECT h.id, h.prompt, h.created_at, h.cwd, h.session_id, h.use_count FROM history_fts f JOIN history h ON h.id = f.rowid WHERE history_fts MATCH ?1 AND ${readableRowClause("h.")} AND ${historyFilterClause("h.", 2)} ORDER BY h.created_at DESC, h.id DESC LIMIT ?${HISTORY_FILTER_PARAMS + 2}`,
 		);
+		this.#sessionMatchesStmt = this.#db.prepare(`
+			SELECT h.id, h.session_id, h.created_at
+			FROM history_fts JOIN history h ON h.id = history_fts.rowid
+			WHERE history_fts MATCH ?1 AND ${readableRowClause("h.")}
+				AND typeof(h.session_id) = 'text' AND h.session_id != ''
+			ORDER BY h.created_at DESC, h.id DESC
+		`);
 		this.#upsertRowStmt = this.#db.prepare(`
 INSERT INTO history (prompt, created_at, cwd, session_id)
 VALUES (?, ?, ?, ?)
@@ -270,6 +295,7 @@ ON CONFLICT(prompt) DO UPDATE SET
 		this.#upsertRowStmt.finalize();
 		this.#recentStmt.finalize();
 		this.#searchStmt.finalize();
+		this.#sessionMatchesStmt.finalize();
 		this.#db.close();
 	}
 
@@ -374,11 +400,7 @@ ON CONFLICT(prompt) DO UPDATE SET
 		try {
 			const queued = this.#queuedEntries();
 			// Each queued prompt can displace its own stored row, so read that many more.
-			const rows = this.#recentStmt.all(
-				filter.cwd ?? null,
-				filter.sessionId ?? null,
-				safeLimit + queued.length,
-			) as HistoryRow[];
+			const rows = this.#recentStmt.all(...historyFilterParams(filter), safeLimit + queued.length) as HistoryRow[];
 			return this.#withQueued(queued, rows, filter, safeLimit);
 		} catch (error) {
 			logger.error("HistoryStorage getRecent failed", { error: String(error) });
@@ -447,7 +469,7 @@ ON CONFLICT(prompt) DO UPDATE SET
 	/** Stored rows matching `words` in the full-text index, newest first; a failed query yields none. */
 	#ftsRows(words: WordQuery, limit: number, filter: HistoryFilter): HistoryRow[] {
 		try {
-			return this.#searchStmt.all(words.match, filter.cwd ?? null, filter.sessionId ?? null, limit) as HistoryRow[];
+			return this.#searchStmt.all(words.match, ...historyFilterParams(filter), limit) as HistoryRow[];
 		} catch (error) {
 			logger.debug("HistoryStorage FTS query failed", { error: String(error) });
 			return [];
@@ -519,7 +541,8 @@ ON CONFLICT(prompt) DO UPDATE SET
 			// The JS form of historyFilterClause: an omitted field matches every prompt.
 			if (
 				(filter.cwd === undefined || entry.cwd === filter.cwd) &&
-				(filter.sessionId === undefined || entry.sessionId === filter.sessionId)
+				(filter.sessionId === undefined || entry.sessionId === filter.sessionId) &&
+				inWindow(entry.created_at * 1000, filter.window)
 			) {
 				entries.push(entry);
 			}
@@ -532,20 +555,77 @@ ON CONFLICT(prompt) DO UPDATE SET
 	}
 
 	/**
-	 * IDs of the sessions whose stored prompts match `query`, ordered by prompt
-	 * recency and de-duplicated. Used to augment session ranking in the resume
-	 * picker with prompts that the 4KB session-list prefix never sees.
+	 * The newest distinct sessions with a prompt holding every query term as words.
+	 * Uses the FTS5 prefix index (never {@link search}'s infix scan), optionally
+	 * limited to `sessionIds` so folder-scoped pickers never read prompts from
+	 * other projects, then fetches only the winning rows by primary key.
 	 */
-	matchingSessionIds(query: string, limit = 500): string[] {
-		const seen = new Set<string>();
-		const ids: string[] = [];
-		for (const entry of this.search(query, limit)) {
-			const id = entry.sessionId;
-			if (!id || seen.has(id)) continue;
-			seen.add(id);
-			ids.push(id);
+	matchingSessionExcerpts(query: string, limit = 500, sessionIds?: ReadonlySet<string>): Map<string, string> {
+		const excerpts = new Map<string, string>();
+		const safeLimit = this.#normalizeLimit(limit);
+		if (!safeLimit || sessionIds?.size === 0) return excerpts;
+		const words = wordQuery(query);
+		if (!words) return excerpts;
+
+		const queued = this.#queued.length
+			? this.#queuedEntries()
+					.filter(
+						entry =>
+							(!sessionIds || (entry.sessionId !== undefined && sessionIds.has(entry.sessionId))) &&
+							words.test(entry.prompt),
+					)
+					.sort((a, b) => b.created_at - a.created_at)
+			: [];
+		const overridden = queued.length ? new Set(queued.map(entry => entry.id)) : undefined;
+		// A queued passage or the rowid of the newest matching stored prompt, in rank order.
+		const winners = new Map<string, number | string>();
+		const stored: number[] = [];
+		let next = 0;
+		// Equal timestamps favor pending submissions, in reverse submission order.
+		const takeQueuedSince = (since: number) => {
+			while (next < queued.length && queued[next].created_at >= since && winners.size < safeLimit) {
+				const { sessionId, prompt } = queued[next++];
+				if (sessionId && !winners.has(sessionId)) winners.set(sessionId, matchingExcerpt(prompt, words));
+			}
+		};
+		try {
+			for (const row of this.#sessionMatchesStmt.iterate(words.match)) {
+				takeQueuedSince(row.created_at);
+				if (
+					winners.size < safeLimit &&
+					(!sessionIds || sessionIds.has(row.session_id)) &&
+					!overridden?.has(row.id) &&
+					!winners.has(row.session_id)
+				) {
+					winners.set(row.session_id, row.id);
+					stored.push(row.id);
+				}
+				if (winners.size === safeLimit) break;
+			}
+		} catch (error) {
+			logger.debug("HistoryStorage matching session lookup failed", { error: String(error) });
 		}
-		return ids;
+		takeQueuedSince(-Infinity);
+		const snippets = new Map<number, string>();
+		if (stored.length) {
+			try {
+				// Look up winning rows by primary key; FTS5 `snippet()` with a subquery
+				// `rowid IN (...)` cannot seek and rescans/retokenizes every FTS match.
+				const stmt = this.#db.query<{ id: number; prompt: string }, [string]>(
+					"SELECT id, prompt FROM history WHERE id IN (SELECT value FROM json_each(?1))",
+				);
+				for (const row of stmt.iterate(JSON.stringify(stored))) {
+					snippets.set(row.id, matchingExcerpt(row.prompt, words));
+				}
+			} catch (error) {
+				logger.debug("HistoryStorage matching passage lookup failed", { error: String(error) });
+			}
+		}
+		for (const [sessionId, winner] of winners) {
+			const text = typeof winner === "string" ? winner : snippets.get(winner);
+			if (text !== undefined) excerpts.set(sessionId, text);
+		}
+		return excerpts;
 	}
 
 	#historySchemaHasColumn(column: string): boolean {
@@ -729,7 +809,7 @@ ON CONFLICT(prompt) DO UPDATE SET
 	#searchSubstring(terms: string[], limit: number, filter: HistoryFilter): HistoryRow[] {
 		const stmt = this.#getSubstringStmt(terms.length);
 		const params: SQLQueryBindings[] = terms.map(term => `%${escapeLikePattern(term)}%`);
-		params.push(filter.cwd ?? null, filter.sessionId ?? null, limit);
+		params.push(...historyFilterParams(filter), limit);
 		return stmt.all(...params) as HistoryRow[];
 	}
 
@@ -742,7 +822,7 @@ ON CONFLICT(prompt) DO UPDATE SET
 		);
 		const whereClause = [...tokenClauses, historyFilterClause("", tokenCount + 1)].join(" AND ");
 		stmt = this.#db.prepare(
-			`SELECT id, prompt, created_at, cwd, session_id, use_count FROM history WHERE ${readableRowClause("")} AND ${whereClause} ORDER BY created_at DESC, id DESC LIMIT ?${tokenCount + 3}`,
+			`SELECT id, prompt, created_at, cwd, session_id, use_count FROM history WHERE ${readableRowClause("")} AND ${whereClause} ORDER BY created_at DESC, id DESC LIMIT ?${tokenCount + HISTORY_FILTER_PARAMS + 1}`,
 		);
 		this.#substringStmts.set(tokenCount, stmt);
 		return stmt;

@@ -682,6 +682,9 @@ pub struct Usage {
 	pub cttl: Option<Map<String, Value>>,
 	pub server: Option<Map<String, Value>>,
 	pub credits: Option<Map<String, Value>>,
+	pub aiu: Option<Map<String, Value>>,
+	/// The model reports AI credits and this call's billing frame never arrived.
+	pub aiu_missing: Option<bool>,
 	/// Every key not decoded into a declared field.
 	pub extra: Map<String, Value>,
 }
@@ -728,6 +731,12 @@ impl Serialize for Usage {
 		if let Some(value) = &self.credits {
 			map.serialize_entry("credits", value)?;
 		}
+		if let Some(value) = &self.aiu {
+			map.serialize_entry("aiu", value)?;
+		}
+		if let Some(value) = &self.aiu_missing {
+			map.serialize_entry("aiuMissing", value)?;
+		}
 		for (key, value) in &self.extra {
 			match key.as_str() {
 				"input" if self.input.is_some() => continue,
@@ -743,6 +752,8 @@ impl Serialize for Usage {
 				"cttl" if self.cttl.is_some() => continue,
 				"server" if self.server.is_some() => continue,
 				"credits" if self.credits.is_some() => continue,
+				"aiu" if self.aiu.is_some() => continue,
+				"aiuMissing" if self.aiu_missing.is_some() => continue,
 				_ => {}
 			}
 			map.serialize_entry(key, value)?;
@@ -768,6 +779,8 @@ impl<'de> Deserialize<'de> for Usage {
 			cttl: take(&mut extra, "cttl"),
 			server: take(&mut extra, "server"),
 			credits: take(&mut extra, "credits"),
+			aiu: take(&mut extra, "aiu"),
+			aiu_missing: take(&mut extra, "aiuMissing"),
 			extra,
 		})
 	}
@@ -1125,6 +1138,7 @@ pub struct ToolResultMessage {
 	pub attribution: Option<Attribution>,
 	pub pruned_at: Option<f64>,
 	pub useless: Option<bool>,
+	pub noop: Option<bool>,
 	/// Every key not decoded into a declared field.
 	pub extra: Map<String, Value>,
 }
@@ -1162,6 +1176,9 @@ impl Serialize for ToolResultMessage {
 		if let Some(value) = &self.useless {
 			map.serialize_entry("useless", value)?;
 		}
+		if let Some(value) = &self.noop {
+			map.serialize_entry("noop", value)?;
+		}
 		for (key, value) in &self.extra {
 			match key.as_str() {
 				"role" if self.role.is_some() => continue,
@@ -1174,6 +1191,7 @@ impl Serialize for ToolResultMessage {
 				"attribution" if self.attribution.is_some() => continue,
 				"prunedAt" if self.pruned_at.is_some() => continue,
 				"useless" if self.useless.is_some() => continue,
+				"noop" if self.noop.is_some() => continue,
 				_ => {}
 			}
 			map.serialize_entry(key, value)?;
@@ -1196,6 +1214,7 @@ impl<'de> Deserialize<'de> for ToolResultMessage {
 			attribution: take(&mut extra, "attribution"),
 			pruned_at: take(&mut extra, "prunedAt"),
 			useless: take(&mut extra, "useless"),
+			noop: take(&mut extra, "noop"),
 			extra,
 		})
 	}
@@ -2959,13 +2978,13 @@ pub struct ContextUsage {
 	pub percent: f64,
 }
 
-/// Displayable queue-chip text for pending user-authored messages; accepted verbatim by `remove_queued_message`.
+/// Displayable queue-chip text for pending user-authored messages; accepted verbatim by `remove_queued_message`. Input the agent already took leads its list until the transcript records it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QueuedMessagesState {
 	pub steering: Vec<String>,
 	#[serde(rename = "followUp")]
 	pub follow_up: Vec<String>,
-	/// Leading `steering` entries are live steering already sent into the streaming response; `remove_queued_message` cannot reach them.
+	/// Leading `steering` entries the agent already took (live steering inside the streaming response, or steering on its way into the next request); `remove_queued_message` cannot reach them.
 	#[serde(rename = "liveSteered", default = "default_queued_messages_state_live_steered")]
 	pub live_steered: i64,
 }
@@ -3104,6 +3123,12 @@ pub struct SessionState {
 	pub model: Option<ModelInfo>,
 	#[serde(rename = "thinkingLevel", default, skip_serializing_if = "Option::is_none")]
 	pub thinking_level: Option<ThinkingLevel>,
+	/// The user's thinking selector: `auto` while auto mode picks the effort, else `thinkingLevel`.
+	#[serde(rename = "configuredThinkingLevel", default, skip_serializing_if = "Option::is_none")]
+	pub configured_thinking_level: Option<ConfiguredThinkingLevel>,
+	/// Selectors the active model accepts, as omp's thinking selector lists them: `off`, `auto`, then its efforts.
+	#[serde(rename = "thinkingLevels", default, skip_serializing_if = "Option::is_none")]
+	pub thinking_levels: Option<Vec<ConfiguredThinkingLevel>>,
 	#[serde(rename = "isStreaming", default = "default_session_state_is_streaming")]
 	pub is_streaming: bool,
 	#[serde(rename = "isCompacting", default = "default_session_state_is_compacting")]
@@ -3209,6 +3234,15 @@ pub struct BashResult {
 	pub minimized: Option<Map<String, Value>>,
 	#[serde(rename = "workingDir", default, skip_serializing_if = "Option::is_none")]
 	pub working_dir: Option<String>,
+	/// The command ended in another directory than it started in; the next command starts in its own cwd.
+	#[serde(rename = "movedCwd", default, skip_serializing_if = "Option::is_none")]
+	pub moved_cwd: Option<bool>,
+	/// The command ended with `set -e` on; the next command starts with it off.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub errexit: Option<bool>,
+	/// The command ended through `exit` or `set -e`: the termination path, not a claim about what was left; a trailing `exit` sets it too.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub exited: Option<bool>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub images: Option<Vec<ImageContent>>,
 	/// The embedded shell's final `ShellTrace` of the run; only when the caller asked for one.
@@ -3254,6 +3288,52 @@ pub struct CompactionResult {
 	pub preserve_data: Option<Map<String, Value>>,
 	#[serde(rename = "providerReplayThroughEntryId", default, skip_serializing_if = "Option::is_none")]
 	pub provider_replay_through_entry_id: Option<String>,
+}
+
+/// A role a model holds, as picker rows chip it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelPickerRole {
+	pub role: String,
+	/// The role's display tag.
+	pub label: String,
+	/// Auto-selected: the role has no configured model.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub auto: Option<bool>,
+}
+
+/// One row of omp's session model picker.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelPickerRow {
+	pub provider: String,
+	pub id: String,
+	pub name: String,
+	/// The quick role this row applies (`@` search); pass it to `set_model`.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub role: Option<String>,
+	/// Visible roles the model holds, built-in order first.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub roles: Option<Vec<ModelPickerRole>>,
+	/// Steps of the model's thinking slider, low to high: `auto`, `off`, then its efforts. Absent when it has no effort to pick.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub thinking: Option<Vec<ConfiguredThinkingLevel>>,
+	/// Model rows: the session's level as this model would run it (the untouched slider). Quick-role rows: the role's explicit level, which `set_model` should carry.
+	#[serde(rename = "thinkingLevel", default, skip_serializing_if = "Option::is_none")]
+	pub thinking_level: Option<ConfiguredThinkingLevel>,
+	/// The session's context exceeds the model's window.
+	#[serde(rename = "overContext", default, skip_serializing_if = "Option::is_none")]
+	pub over_context: Option<bool>,
+	/// The session runs this row: its model, or under `@` its active quick role.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub current: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelPickerResult {
+	pub rows: Vec<ModelPickerRow>,
+	/// Leading rows that are recently used or role-held (the picker's Recent block); 0 when there is no such split.
+	pub recent: i64,
+	/// Matching rows before `limit`.
+	pub total: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3371,6 +3451,15 @@ pub struct SessionCredits {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionAiu {
+	/// Reported charge in nano-AIU (1e9 = 1 AI credit).
+	pub nano: f64,
+	/// Calls whose billing frame never arrived; positive makes `nano` a lower bound.
+	#[serde(rename = "unknownCalls")]
+	pub unknown_calls: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionStats {
 	#[serde(rename = "sessionId")]
 	pub session_id: String,
@@ -3392,6 +3481,9 @@ pub struct SessionStats {
 	pub session_file: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub credits: Option<SessionCredits>,
+	/// Server-reported AI credits of the session and its subagent tree.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub aiu: Option<SessionAiu>,
 	#[serde(rename = "routedModels", default, skip_serializing_if = "Option::is_none")]
 	pub routed_models: Option<BTreeMap<String, f64>>,
 	/// Failed edits by the engine's `errorKind`.
@@ -3582,6 +3674,25 @@ pub struct LogoutAccount {
 	pub detail: String,
 	pub r#type: LogoutAccountType,
 	pub active: bool,
+	/// Present when signing out can also disconnect the account at the provider.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub connection: Option<LogoutAccountConnection>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LogoutAccountConnection {
+	/// Label for the action that disconnects the account at the provider.
+	#[serde(rename = "disconnectLabel")]
+	pub disconnect_label: String,
+	/// Provider page where the connection can be managed.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub manage: Option<LogoutAccountLink>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LogoutAccountLink {
+	pub label: String,
+	pub url: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4018,7 +4129,7 @@ pub struct QueueUpdateEvent {
 	pub steering: Vec<String>,
 	#[serde(rename = "followUp")]
 	pub follow_up: Vec<String>,
-	/// Leading `steering` entries are live steering already sent into the streaming response; `remove_queued_message` cannot reach them.
+	/// Leading `steering` entries the agent already took (live steering inside the streaming response, or steering on its way into the next request); `remove_queued_message` cannot reach them.
 	#[serde(rename = "liveSteered", default = "default_queue_update_event_live_steered")]
 	pub live_steered: i64,
 }
@@ -4808,7 +4919,7 @@ pub struct AnswersUiResponse {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DataUiResponse {
 	pub id: String,
-	/// Submitted values by control `name`: a string, a number, or a string array.
+	/// Submitted values by control `name`: a string, a number, a string array, or a `<booldeck>` card's boolean (skipped cards omitted).
 	pub data: Map<String, Value>,
 }
 
@@ -4894,6 +5005,8 @@ pub struct HostToolResultPayload {
 	pub is_error: Option<bool>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub useless: Option<bool>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub noop: Option<bool>,
 	#[serde(rename = "providerMetadata", default, skip_serializing_if = "Option::is_none")]
 	pub provider_metadata: Option<Map<String, Value>>,
 }
@@ -5342,9 +5455,20 @@ pub struct AbortAndPromptParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AbortAndDeliverQueueResult {
+	pub aborted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NewSessionParams {
 	#[serde(rename = "parentSession", default, skip_serializing_if = "Option::is_none")]
 	pub parent_session: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClearContextResult {
+	#[serde(rename = "droppedCount")]
+	pub dropped_count: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5550,6 +5674,12 @@ pub struct SetModelParams {
 	pub provider: String,
 	#[serde(rename = "modelId")]
 	pub model_id: String,
+	/// Thinking level to run the model at, clamped to it; omitted re-applies the session's level.
+	#[serde(rename = "thinkingLevel", default, skip_serializing_if = "Option::is_none")]
+	pub thinking_level: Option<ConfiguredThinkingLevel>,
+	/// Model role the switch records (a quick-role pick passes its role); default `default`. Nothing is persisted.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub role: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5558,8 +5688,19 @@ pub struct GetAvailableModelsResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GetModelPickerParams {
+	/// Search text; blank browses every model, `provider/` limits matches to a provider.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub query: Option<String>,
+	/// Most rows to return; default 100.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub limit: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SetThinkingLevelParams {
-	pub level: ThinkingLevel,
+	/// `auto` lets omp pick the effort per turn.
+	pub level: ConfiguredThinkingLevel,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5755,6 +5896,8 @@ pub struct LogoutParams {
 pub struct LogoutResult {
 	#[serde(rename = "remainingSource", default, skip_serializing_if = "Option::is_none")]
 	pub remaining_source: Option<String>,
+	#[serde(rename = "signOutError", default, skip_serializing_if = "Option::is_none")]
+	pub sign_out_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6416,6 +6559,35 @@ impl Command for AbortAndRestoreQueueCommand {
 	}
 }
 
+/// Abort the current run and continue it with the queued user input (the TUI's empty Enter); `aborted` is false when no run was streaming with queued input.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct AbortAndDeliverQueueCommand {}
+
+impl Command for AbortAndDeliverQueueCommand {
+	const NAME: &'static str = "abort_and_deliver_queue";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = AbortAndDeliverQueueResult;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<AbortAndDeliverQueueResult>(data.unwrap_or_else(|| Value::Object(Map::new())))
+	}
+}
+
+/// Continue the agent (the TUI's `.`/`c` shortcut), interrupting a running turn first; queued input continues the run in place of the continue directive. Acknowledged once the continuation is under way.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ResumeCommand {}
+
+impl Command for ResumeCommand {
+	const NAME: &'static str = "resume";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = ();
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		let _ = data;
+		Ok(())
+	}
+}
+
 /// Start a new session.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct NewSessionCommand {
@@ -6430,6 +6602,20 @@ impl Command for NewSessionCommand {
 
 	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
 		serde_json::from_value::<CancellationResult>(data.unwrap_or_else(|| Value::Object(Map::new())))
+	}
+}
+
+/// Clear the conversation in place, as the TUI's `/clear` does: the session id, title, model, settings and transcript file survive. Fails with `session_busy` while a response streams or a foreground bash/eval runs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ClearContextCommand {}
+
+impl Command for ClearContextCommand {
+	const NAME: &'static str = "clear_context";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = ClearContextResult;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<ClearContextResult>(data.unwrap_or_else(|| Value::Object(Map::new())))
 	}
 }
 
@@ -6843,6 +7029,12 @@ pub struct SetModelCommand {
 	pub provider: String,
 	#[serde(rename = "modelId")]
 	pub model_id: String,
+	/// Thinking level to run the model at, clamped to it; omitted re-applies the session's level.
+	#[serde(rename = "thinkingLevel", default, skip_serializing_if = "Option::is_none")]
+	pub thinking_level: Option<ConfiguredThinkingLevel>,
+	/// Model role the switch records (a quick-role pick passes its role); default `default`. Nothing is persisted.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub role: Option<String>,
 }
 
 impl Command for SetModelCommand {
@@ -6886,10 +7078,32 @@ impl Command for GetAvailableModelsCommand {
 	}
 }
 
+/// Model picker rows ordered and ranked as omp's session model picker shows them; a query starting with `@` lists quick roles.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct GetModelPickerCommand {
+	/// Search text; blank browses every model, `provider/` limits matches to a provider.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub query: Option<String>,
+	/// Most rows to return; default 100.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub limit: Option<i64>,
+}
+
+impl Command for GetModelPickerCommand {
+	const NAME: &'static str = "get_model_picker";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = ModelPickerResult;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<ModelPickerResult>(data.unwrap_or_else(|| Value::Object(Map::new())))
+	}
+}
+
 /// Set the thinking level.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SetThinkingLevelCommand {
-	pub level: ThinkingLevel,
+	/// `auto` lets omp pick the effort per turn.
+	pub level: ConfiguredThinkingLevel,
 }
 
 impl Command for SetThinkingLevelCommand {
@@ -7407,7 +7621,7 @@ impl Command for GetLogoutAccountsCommand {
 	}
 }
 
-/// Remove one stored credential; fails when it is no longer stored. `remainingSource` names auth that still applies.
+/// Remove one stored credential, revoking it at the provider when one supports it; fails when it is no longer stored. `remainingSource` names auth that still applies; `signOutError` says why the provider's sign-out failed (the credential is removed regardless).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LogoutCommand {
 	#[serde(rename = "providerId")]

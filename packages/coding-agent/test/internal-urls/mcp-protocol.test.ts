@@ -2,7 +2,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { loadSkillsFromDir } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
@@ -13,17 +12,21 @@ import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import type { MCPResource, MCPResourceReadResult, MCPResourceTemplate } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
-import type { ReadToolDetails } from "@oh-my-pi/pi-tui/tools/read";
 import { withTimeout } from "@oh-my-pi/pi-utils";
+import { readText } from "../helpers/ucodingagen8";
 
-function createMockManager(opts: {
+type Catalog = { resources: MCPResource[]; templates: MCPResourceTemplate[] };
+
+interface ManagerOptions {
 	servers?: string[];
-	resources?: Map<string, { resources: MCPResource[]; templates: MCPResourceTemplate[] }>;
+	resources?: Map<string, Catalog>;
 	readResult?: MCPResourceReadResult | undefined;
 	readError?: Error;
 	ensureResources?: (name: string) => Promise<void>;
 	waitForPendingConnections?: () => Promise<void>;
-}) {
+}
+
+function createMockManager(opts: ManagerOptions): MCPManager {
 	return {
 		getConnectedServers: () => opts.servers ?? [],
 		waitForPendingConnections: async () => opts.waitForPendingConnections?.(),
@@ -36,6 +39,27 @@ function createMockManager(opts: {
 	} as unknown as MCPManager;
 }
 
+function catalog(uris: string[] = [], templates: string[] = []): Catalog {
+	return {
+		resources: uris.map(uri => ({ uri, name: uri })),
+		templates: templates.map(uriTemplate => ({ uriTemplate, name: uriTemplate })),
+	};
+}
+
+function serve(catalogs: Record<string, Catalog>, opts: ManagerOptions = {}) {
+	const manager = createMockManager({
+		servers: Object.keys(catalogs),
+		resources: new Map(Object.entries(catalogs)),
+		...opts,
+	});
+	MCPManager.setInstance(manager);
+	return manager;
+}
+
+function serveText(server: string, uri: string, text: string) {
+	serve({ [server]: catalog([uri]) }, { readResult: { contents: [{ uri, text }] } });
+}
+
 function createToolSession(): ToolSession {
 	return {
 		cwd: os.tmpdir(),
@@ -44,6 +68,10 @@ function createToolSession(): ToolSession {
 		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
 	};
+}
+
+function read(path: string) {
+	return new ReadTool(createToolSession()).execute("mcp-read", { path });
 }
 
 describe("McpProtocolHandler", () => {
@@ -70,13 +98,7 @@ describe("McpProtocolHandler", () => {
 	});
 
 	it("returns error listing available resources when no server matches", async () => {
-		const resources = new Map<string, { resources: MCPResource[]; templates: MCPResourceTemplate[] }>();
-		resources.set("server-a", {
-			resources: [{ uri: "file://known", name: "known-resource" }],
-			templates: [],
-		});
-		const manager = createMockManager({ servers: ["server-a"], resources });
-		MCPManager.setInstance(manager);
+		serve({ "server-a": catalog(["file://known"]) });
 		const router = InternalUrlRouter.instance();
 
 		await expect(router.resolve("mcp://test://missing")).rejects.toThrow("No MCP server has resource");
@@ -85,13 +107,7 @@ describe("McpProtocolHandler", () => {
 	});
 
 	it("lists resource templates alongside concrete resources when no server matches", async () => {
-		const resources = new Map<string, { resources: MCPResource[]; templates: MCPResourceTemplate[] }>();
-		resources.set("server-a", {
-			resources: [{ uri: "example://items/open", name: "open-item" }],
-			templates: [{ uriTemplate: "example://items/{id}", name: "item-template" }],
-		});
-		const manager = createMockManager({ servers: ["server-a"], resources });
-		MCPManager.setInstance(manager);
+		serve({ "server-a": catalog(["example://items/open"], ["example://items/{id}"]) });
 		const router = InternalUrlRouter.instance();
 
 		await expect(router.resolve("mcp://example://missing")).rejects.toThrow("example://items/open");
@@ -99,17 +115,7 @@ describe("McpProtocolHandler", () => {
 	});
 
 	it("reads resource by exact URI match", async () => {
-		const resources = new Map<string, { resources: MCPResource[]; templates: MCPResourceTemplate[] }>();
-		resources.set("my-server", {
-			resources: [{ uri: "test://doc", name: "doc" }],
-			templates: [],
-		});
-		const manager = createMockManager({
-			servers: ["my-server"],
-			resources,
-			readResult: { contents: [{ uri: "test://doc", text: "hello world" }] },
-		});
-		MCPManager.setInstance(manager);
+		serveText("my-server", "test://doc", "hello world");
 		const router = InternalUrlRouter.instance();
 
 		const resource = await router.resolve("mcp://test://doc");
@@ -118,8 +124,8 @@ describe("McpProtocolHandler", () => {
 	});
 
 	it("cancels a resource read the server never answers", async () => {
-		const resources = new Map<string, { resources: MCPResource[]; templates: MCPResourceTemplate[] }>();
-		resources.set("slow", { resources: [{ uri: "test://slow", name: "slow" }], templates: [] });
+		const resources = new Map<string, Catalog>();
+		resources.set("slow", catalog(["test://slow"]));
 		const readStarted = Promise.withResolvers<void>();
 		const manager = createMockManager({ servers: ["slow"], resources });
 		// Like a transport request: pending until the server answers or the caller's signal aborts it.
@@ -143,66 +149,38 @@ describe("McpProtocolHandler", () => {
 
 	it("preserves a literal semicolon in an exact MCP resource URI", async () => {
 		const uri = "catalog://items;active";
-		const resources = new Map<string, { resources: MCPResource[]; templates: MCPResourceTemplate[] }>();
-		resources.set("catalog", {
-			resources: [{ uri, name: "active-items" }],
-			templates: [],
-		});
-		const manager = createMockManager({
-			servers: ["catalog"],
-			resources,
-			readResult: { contents: [{ uri, text: "active items" }] },
-		});
-		MCPManager.setInstance(manager);
+		serveText("catalog", uri, "active items");
 
-		const result = await new ReadTool(createToolSession()).execute("read-semicolon-resource", {
-			path: `mcp://${uri}`,
-		});
-		const output = result.content.find(block => block.type === "text");
-
-		expect(output?.type).toBe("text");
-		if (output?.type !== "text") throw new Error("Expected text output");
-		expect(output.text).toContain("active items");
-		expect(output.text).not.toContain("interpreted as");
+		const result = await read(`mcp://${uri}`);
+		const output = readText(result);
+		expect(output).toContain("active items");
+		expect(output).not.toContain("interpreted as");
 	});
 
 	it("lets read consume a native URI advertised by an MCP server", async () => {
-		const resources = new Map<string, { resources: MCPResource[]; templates: MCPResourceTemplate[] }>();
-		resources.set("ags", {
-			resources: [{ uri: "ags://capabilities/current-host", name: "current-host" }],
-			templates: [],
-		});
-		const manager = createMockManager({
-			servers: ["ags"],
-			resources,
-			readResult: {
-				contents: [{ uri: "ags://capabilities/current-host", text: "host capabilities" }],
+		serve(
+			{ ags: catalog(["ags://capabilities/current-host"]) },
+			{
+				readResult: {
+					contents: [{ uri: "ags://capabilities/current-host", text: "host capabilities" }],
+				},
 			},
-		});
-		MCPManager.setInstance(manager);
+		);
 
-		const result = await new ReadTool(createToolSession()).execute("read-ags-resource", {
-			path: "ags://capabilities/current-host",
-		});
-		const output = result.content.find(block => block.type === "text");
-
-		expect(output?.type).toBe("text");
-		if (output?.type !== "text") throw new Error("Expected text output");
-		expect(output.text).toContain("host capabilities");
+		const result = await read("ags://capabilities/current-host");
+		const output = readText(result);
+		expect(output).toContain("host capabilities");
 	});
 
 	it("waits for the MCP resource catalog before rejecting a native URI", async () => {
-		const resources = new Map<string, { resources: MCPResource[]; templates: MCPResourceTemplate[] }>();
+		const resources = new Map<string, Catalog>();
 		let ensureCalls = 0;
 		const manager = createMockManager({
 			servers: ["ags"],
 			resources,
 			ensureResources: async name => {
 				ensureCalls += 1;
-				resources.set(name, {
-					resources: [{ uri: "ags://capabilities/current-host", name: "current-host" }],
-					templates: [],
-				});
+				resources.set(name, catalog(["ags://capabilities/current-host"]));
 			},
 			readResult: {
 				contents: [{ uri: "ags://capabilities/current-host", text: "loaded after discovery" }],
@@ -210,29 +188,14 @@ describe("McpProtocolHandler", () => {
 		});
 		MCPManager.setInstance(manager);
 
-		const result = await new ReadTool(createToolSession()).execute("read-delayed-ags-resource", {
-			path: "ags://capabilities/current-host",
-		});
-		const output = result.content.find(block => block.type === "text");
-
+		const result = await read("ags://capabilities/current-host");
+		const output = readText(result);
 		expect(ensureCalls).toBe(1);
-		expect(output?.type).toBe("text");
-		if (output?.type !== "text") throw new Error("Expected text output");
-		expect(output.text).toContain("loaded after discovery");
+		expect(output).toContain("loaded after discovery");
 	});
 
 	it("resolves a native URI whose path is exactly a trailing slash", async () => {
-		const resources = new Map<string, { resources: MCPResource[]; templates: MCPResourceTemplate[] }>();
-		resources.set("catalog", {
-			resources: [{ uri: "catalog://root/", name: "root" }],
-			templates: [],
-		});
-		const manager = createMockManager({
-			servers: ["catalog"],
-			resources,
-			readResult: { contents: [{ uri: "catalog://root/", text: "catalog root" }] },
-		});
-		MCPManager.setInstance(manager);
+		serveText("catalog", "catalog://root/", "catalog root");
 		const router = InternalUrlRouter.instance();
 
 		const resource = await router.resolve("catalog://root/");
@@ -241,26 +204,11 @@ describe("McpProtocolHandler", () => {
 	});
 
 	it("resolves an opaque resource URI advertised by an MCP server", async () => {
-		const resources = new Map<string, { resources: MCPResource[]; templates: MCPResourceTemplate[] }>();
-		resources.set("registry", {
-			resources: [{ uri: "urn:example:document", name: "document" }],
-			templates: [],
-		});
-		const manager = createMockManager({
-			servers: ["registry"],
-			resources,
-			readResult: { contents: [{ uri: "urn:example:document", text: "opaque payload" }] },
-		});
-		MCPManager.setInstance(manager);
+		serveText("registry", "urn:example:document", "opaque payload");
 
-		const result = await new ReadTool(createToolSession()).execute("read-opaque-resource", {
-			path: "urn:example:document",
-		});
-		const output = result.content.find(block => block.type === "text");
-
-		expect(output?.type).toBe("text");
-		if (output?.type !== "text") throw new Error("Expected text output");
-		expect(output.text).toContain("opaque payload");
+		const result = await read("urn:example:document");
+		const output = readText(result);
+		expect(output).toContain("opaque payload");
 	});
 
 	it("recognizes opaque URIs in canResolve without swallowing path-like inputs", () => {
@@ -277,17 +225,7 @@ describe("McpProtocolHandler", () => {
 	});
 
 	it("preserves query parameters in MCP resource URI", async () => {
-		const resources = new Map<string, { resources: MCPResource[]; templates: MCPResourceTemplate[] }>();
-		resources.set("query-server", {
-			resources: [{ uri: "test://doc?q=1", name: "doc" }],
-			templates: [],
-		});
-		const manager = createMockManager({
-			servers: ["query-server"],
-			resources,
-			readResult: { contents: [{ uri: "test://doc?q=1", text: "query resource" }] },
-		});
-		MCPManager.setInstance(manager);
+		serveText("query-server", "test://doc?q=1", "query resource");
 		const router = InternalUrlRouter.instance();
 
 		const resource = await router.resolve("mcp://test://doc?q=1");
@@ -295,17 +233,12 @@ describe("McpProtocolHandler", () => {
 	});
 
 	it("matches URI templates when no exact URI exists", async () => {
-		const resources = new Map<string, { resources: MCPResource[]; templates: MCPResourceTemplate[] }>();
-		resources.set("tmpl-server", {
-			resources: [],
-			templates: [{ uriTemplate: "test://docs/{id}/raw", name: "doc-template" }],
-		});
-		const manager = createMockManager({
-			servers: ["tmpl-server"],
-			resources,
-			readResult: { contents: [{ uri: "test://docs/foo/raw", text: "from template" }] },
-		});
-		MCPManager.setInstance(manager);
+		serve(
+			{ "tmpl-server": catalog([], ["test://docs/{id}/raw"]) },
+			{
+				readResult: { contents: [{ uri: "test://docs/foo/raw", text: "from template" }] },
+			},
+		);
 		const router = InternalUrlRouter.instance();
 
 		const resource = await router.resolve("mcp://test://docs/foo/raw");
@@ -313,17 +246,12 @@ describe("McpProtocolHandler", () => {
 	});
 
 	it("matches templates when an expression expands to an empty string", async () => {
-		const resources = new Map<string, { resources: MCPResource[]; templates: MCPResourceTemplate[] }>();
-		resources.set("query-template-server", {
-			resources: [],
-			templates: [{ uriTemplate: "test://docs{?cursor}", name: "query-template" }],
-		});
-		const manager = createMockManager({
-			servers: ["query-template-server"],
-			resources,
-			readResult: { contents: [{ uri: "test://docs", text: "empty expansion" }] },
-		});
-		MCPManager.setInstance(manager);
+		serve(
+			{ "query-template-server": catalog([], ["test://docs{?cursor}"]) },
+			{
+				readResult: { contents: [{ uri: "test://docs", text: "empty expansion" }] },
+			},
+		);
 		const router = InternalUrlRouter.instance();
 
 		const resource = await router.resolve("mcp://test://docs");
@@ -331,21 +259,12 @@ describe("McpProtocolHandler", () => {
 	});
 
 	it("picks the most specific matching template across overlapping schemes", async () => {
-		const resources = new Map<string, { resources: MCPResource[]; templates: MCPResourceTemplate[] }>();
-		resources.set("broad-server", {
-			resources: [],
-			templates: [{ uriTemplate: "test://{path}", name: "broad" }],
-		});
-		resources.set("specific-server", {
-			resources: [],
-			templates: [{ uriTemplate: "test://foo/{id}", name: "specific" }],
-		});
-		const manager = createMockManager({
-			servers: ["broad-server", "specific-server"],
-			resources,
-			readResult: { contents: [{ uri: "test://foo/123", text: "from specific" }] },
-		});
-		MCPManager.setInstance(manager);
+		serve(
+			{ "broad-server": catalog([], ["test://{path}"]), "specific-server": catalog([], ["test://foo/{id}"]) },
+			{
+				readResult: { contents: [{ uri: "test://foo/123", text: "from specific" }] },
+			},
+		);
 		const router = InternalUrlRouter.instance();
 
 		const resource = await router.resolve("mcp://test://foo/123");
@@ -353,21 +272,12 @@ describe("McpProtocolHandler", () => {
 	});
 
 	it("uses connected server order when matching templates are equally specific", async () => {
-		const resources = new Map<string, { resources: MCPResource[]; templates: MCPResourceTemplate[] }>();
-		resources.set("first", {
-			resources: [],
-			templates: [{ uriTemplate: "test://{id}", name: "first-template" }],
-		});
-		resources.set("second", {
-			resources: [],
-			templates: [{ uriTemplate: "test://{id}", name: "second-template" }],
-		});
-		const manager = createMockManager({
-			servers: ["first", "second"],
-			resources,
-			readResult: { contents: [{ uri: "test://foo", text: "from first" }] },
-		});
-		MCPManager.setInstance(manager);
+		serve(
+			{ first: catalog([], ["test://{id}"]), second: catalog([], ["test://{id}"]) },
+			{
+				readResult: { contents: [{ uri: "test://foo", text: "from first" }] },
+			},
+		);
 		const router = InternalUrlRouter.instance();
 
 		const resource = await router.resolve("mcp://test://foo");
@@ -375,30 +285,19 @@ describe("McpProtocolHandler", () => {
 	});
 
 	it("does not match template with different scheme prefix", async () => {
-		const resources = new Map<string, { resources: MCPResource[]; templates: MCPResourceTemplate[] }>();
-		resources.set("tmpl-server", {
-			resources: [],
-			templates: [{ uriTemplate: "testing://{id}", name: "testing-template" }],
-		});
-		const manager = createMockManager({ servers: ["tmpl-server"], resources });
-		MCPManager.setInstance(manager);
+		serve({ "tmpl-server": catalog([], ["testing://{id}"]) });
 		const router = InternalUrlRouter.instance();
 
 		await expect(router.resolve("mcp://test://foo")).rejects.toThrow("No MCP server has resource");
 	});
 
 	it("returns error when readServerResource returns undefined", async () => {
-		const resources = new Map<string, { resources: MCPResource[]; templates: MCPResourceTemplate[] }>();
-		resources.set("null-server", {
-			resources: [{ uri: "test://empty", name: "empty" }],
-			templates: [],
-		});
-		const manager = createMockManager({
-			servers: ["null-server"],
-			resources,
-			readResult: undefined,
-		});
-		MCPManager.setInstance(manager);
+		serve(
+			{ "null-server": catalog(["test://empty"]) },
+			{
+				readResult: undefined,
+			},
+		);
 		const router = InternalUrlRouter.instance();
 
 		await expect(router.resolve("mcp://test://empty")).rejects.toThrow("returned no content");
@@ -409,8 +308,8 @@ describe("McpProtocolHandler", () => {
 		/** A 1×1 PNG. */
 		const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 		const serveBlob = (uri: string, blob: string, mimeType: string) => {
-			const resources = new Map<string, { resources: MCPResource[]; templates: MCPResourceTemplate[] }>();
-			resources.set("bin-server", { resources: [{ uri, name: "blob" }], templates: [] });
+			const resources = new Map<string, Catalog>();
+			resources.set("bin-server", catalog([uri]));
 			MCPManager.setInstance(
 				createMockManager({
 					servers: ["bin-server"],
@@ -437,9 +336,7 @@ describe("McpProtocolHandler", () => {
 
 		it("reads an image blob as an image, like an image file", async () => {
 			serveBlob("test://image", PNG, "image/png");
-			const result = await new ReadTool(createToolSession()).execute("read-blob-image", {
-				path: "mcp://test://image",
-			});
+			const result = await read("mcp://test://image");
 			expect(result.content.some(block => block.type === "image")).toBe(true);
 		});
 
@@ -449,31 +346,24 @@ describe("McpProtocolHandler", () => {
 				Buffer.from([0, 1, 2, 0xff, 0, 0x7f, 0, 3]).toString("base64"),
 				"application/octet-stream",
 			);
-			const result = await new ReadTool(createToolSession()).execute("read-blob-binary", {
-				path: "mcp://test://bytes",
-			});
-			const text = result.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
+			const result = await read("mcp://test://bytes");
+			const text = readText(result);
 			expect(text).toContain("Cannot read binary file 'mcp://test://bytes'");
 		});
 	});
 
 	it("joins mixed text and binary content with --- separator", async () => {
-		const resources = new Map<string, { resources: MCPResource[]; templates: MCPResourceTemplate[] }>();
-		resources.set("mix-server", {
-			resources: [{ uri: "test://mixed", name: "mixed" }],
-			templates: [],
-		});
-		const manager = createMockManager({
-			servers: ["mix-server"],
-			resources,
-			readResult: {
-				contents: [
-					{ uri: "test://mixed", text: "part one" },
-					{ uri: "test://mixed", blob: "AAAA", mimeType: "application/octet-stream" },
-				],
+		serve(
+			{ "mix-server": catalog(["test://mixed"]) },
+			{
+				readResult: {
+					contents: [
+						{ uri: "test://mixed", text: "part one" },
+						{ uri: "test://mixed", blob: "AAAA", mimeType: "application/octet-stream" },
+					],
+				},
 			},
-		});
-		MCPManager.setInstance(manager);
+		);
 		const router = InternalUrlRouter.instance();
 
 		const resource = await router.resolve("mcp://test://mixed");
@@ -483,19 +373,14 @@ describe("McpProtocolHandler", () => {
 	});
 
 	it("returns (empty resource) when content items have neither text nor blob", async () => {
-		const resources = new Map<string, { resources: MCPResource[]; templates: MCPResourceTemplate[] }>();
-		resources.set("empty-server", {
-			resources: [{ uri: "test://blank", name: "blank" }],
-			templates: [],
-		});
-		const manager = createMockManager({
-			servers: ["empty-server"],
-			resources,
-			readResult: {
-				contents: [{ uri: "test://blank" }],
+		serve(
+			{ "empty-server": catalog(["test://blank"]) },
+			{
+				readResult: {
+					contents: [{ uri: "test://blank" }],
+				},
 			},
-		});
-		MCPManager.setInstance(manager);
+		);
 		const router = InternalUrlRouter.instance();
 
 		const resource = await router.resolve("mcp://test://blank");
@@ -503,17 +388,12 @@ describe("McpProtocolHandler", () => {
 	});
 
 	it("returns error with message when readServerResource throws", async () => {
-		const resources = new Map<string, { resources: MCPResource[]; templates: MCPResourceTemplate[] }>();
-		resources.set("err-server", {
-			resources: [{ uri: "test://fail", name: "fail" }],
-			templates: [],
-		});
-		const manager = createMockManager({
-			servers: ["err-server"],
-			resources,
-			readError: new Error("connection refused"),
-		});
-		MCPManager.setInstance(manager);
+		serve(
+			{ "err-server": catalog(["test://fail"]) },
+			{
+				readError: new Error("connection refused"),
+			},
+		);
 		const router = InternalUrlRouter.instance();
 
 		await expect(router.resolve("mcp://test://fail")).rejects.toThrow("MCP resource read error:");
@@ -521,21 +401,12 @@ describe("McpProtocolHandler", () => {
 	});
 
 	it("picks the first server with a matching resource", async () => {
-		const resources = new Map<string, { resources: MCPResource[]; templates: MCPResourceTemplate[] }>();
-		resources.set("first", {
-			resources: [{ uri: "test://shared", name: "shared" }],
-			templates: [],
-		});
-		resources.set("second", {
-			resources: [{ uri: "test://shared", name: "shared" }],
-			templates: [],
-		});
-		const manager = createMockManager({
-			servers: ["first", "second"],
-			resources,
-			readResult: { contents: [{ uri: "test://shared", text: "from first" }] },
-		});
-		MCPManager.setInstance(manager);
+		serve(
+			{ first: catalog(["test://shared"]), second: catalog(["test://shared"]) },
+			{
+				readResult: { contents: [{ uri: "test://shared", text: "from first" }] },
+			},
+		);
 		const router = InternalUrlRouter.instance();
 
 		const resource = await router.resolve("mcp://test://shared");
@@ -570,11 +441,8 @@ describe("skill:// falls back to an MCP resource with the same URI", () => {
 	});
 
 	function figmaManager(text = mcpText) {
-		const resources = new Map<string, { resources: MCPResource[]; templates: MCPResourceTemplate[] }>();
-		resources.set("figma", {
-			resources: [{ uri: skillUri, name: "figma-use" }],
-			templates: [],
-		});
+		const resources = new Map<string, Catalog>();
+		resources.set("figma", catalog([skillUri]));
 		return createMockManager({
 			servers: ["figma"],
 			resources,
@@ -582,16 +450,10 @@ describe("skill:// falls back to an MCP resource with the same URI", () => {
 		});
 	}
 
-	function textOf(result: AgentToolResult<ReadToolDetails>): string {
-		return result.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
-	}
-
 	it("applies line/raw selectors to MCP skill text through ReadTool", async () => {
 		MCPManager.setInstance(figmaManager("L1\nL2\nL3\nL4"));
-		const result = await new ReadTool(createToolSession()).execute("read-skill-range", {
-			path: `${skillUri}:2-3:raw`,
-		});
-		const text = textOf(result);
+		const result = await read(`${skillUri}:2-3:raw`);
+		const text = readText(result);
 		expect(text).toContain("L2\nL3");
 		expect(text).not.toContain("L1");
 		expect(text).not.toContain("L4");
@@ -599,7 +461,7 @@ describe("skill:// falls back to an MCP resource with the same URI", () => {
 
 	it("reads a skill resource while its only MCP server is still connecting", async () => {
 		const servers: string[] = [];
-		const resources = new Map<string, { resources: MCPResource[]; templates: MCPResourceTemplate[] }>();
+		const resources = new Map<string, Catalog>();
 		MCPManager.setInstance(
 			createMockManager({
 				servers,
@@ -608,28 +470,26 @@ describe("skill:// falls back to an MCP resource with the same URI", () => {
 					servers.push("figma");
 				},
 				ensureResources: async () => {
-					resources.set("figma", { resources: [{ uri: skillUri, name: "figma-use" }], templates: [] });
+					resources.set("figma", catalog([skillUri]));
 				},
 				readResult: { contents: [{ uri: skillUri, text: "L1\nL2\nL3\nL4" }] },
 			}),
 		);
-		const result = await new ReadTool(createToolSession()).execute("read-connecting-skill", {
-			path: `${skillUri}:2-3:raw`,
-		});
-		const text = textOf(result);
+		const result = await read(`${skillUri}:2-3:raw`);
+		const text = readText(result);
 		expect(text).toContain("L2\nL3");
 		expect(text).not.toContain("L1");
 		expect(text).not.toContain("L4");
 	});
 
 	it("reads an unloaded connected catalog despite another server's stalled connection", async () => {
-		const resources = new Map<string, { resources: MCPResource[]; templates: MCPResourceTemplate[] }>();
+		const resources = new Map<string, Catalog>();
 		MCPManager.setInstance(
 			createMockManager({
 				servers: ["figma"],
 				resources,
 				ensureResources: async name => {
-					resources.set(name, { resources: [{ uri: skillUri, name: "figma-use" }], templates: [] });
+					resources.set(name, catalog([skillUri]));
 				},
 				waitForPendingConnections: () => Promise.withResolvers<void>().promise,
 				readResult: { contents: [{ uri: skillUri, text: mcpText }] },
@@ -643,11 +503,8 @@ describe("skill:// falls back to an MCP resource with the same URI", () => {
 	});
 
 	it("requires explicit MCP routing for skill URI templates", async () => {
-		const resources = new Map<string, { resources: MCPResource[]; templates: MCPResourceTemplate[] }>();
-		resources.set("figma", {
-			resources: [],
-			templates: [{ uriTemplate: "skill://{+path}", name: "all-skills" }],
-		});
+		const resources = new Map<string, Catalog>();
+		resources.set("figma", catalog([], ["skill://{+path}"]));
 		MCPManager.setInstance(
 			createMockManager({
 				servers: ["figma"],
@@ -658,12 +515,12 @@ describe("skill:// falls back to an MCP resource with the same URI", () => {
 		const read = new ReadTool(createToolSession());
 		await expect(read.execute("read-template-skill", { path: skillUri })).rejects.toThrow("Unknown skill: figma");
 		const result = await read.execute("read-explicit-template", { path: `mcp://${skillUri}` });
-		expect(textOf(result)).toContain("template instruction");
+		expect(readText(result)).toContain("template instruction");
 	});
 
 	it("keeps Unknown skill when neither local nor MCP advertises the URI", async () => {
-		const resources = new Map<string, { resources: MCPResource[]; templates: MCPResourceTemplate[] }>();
-		resources.set("figma", { resources: [], templates: [] });
+		const resources = new Map<string, Catalog>();
+		resources.set("figma", catalog());
 		MCPManager.setInstance(createMockManager({ servers: ["figma"], resources }));
 		const router = InternalUrlRouter.instance();
 
@@ -699,8 +556,8 @@ describe("skill:// falls back to an MCP resource with the same URI", () => {
 	});
 
 	it("reports Unknown skill to local-file actions without contacting MCP", async () => {
-		const resources = new Map<string, { resources: MCPResource[]; templates: MCPResourceTemplate[] }>();
-		resources.set("figma", { resources: [{ uri: skillUri, name: "figma-use" }], templates: [] });
+		const resources = new Map<string, Catalog>();
+		resources.set("figma", catalog([skillUri]));
 		let contacted = false;
 		MCPManager.setInstance(
 			createMockManager({
@@ -723,17 +580,15 @@ describe("skill:// falls back to an MCP resource with the same URI", () => {
 	it("keeps read result limits for MCP skill text, unlike local skill instructions", async () => {
 		const lines = Array.from({ length: 20_000 }, (_, index) => `L${index + 1}`);
 		MCPManager.setInstance(figmaManager(lines.join("\n")));
-		const result = await new ReadTool(createToolSession()).execute("read-skill-limits", { path: skillUri });
-		const text = textOf(result);
+		const result = await read(skillUri);
+		const text = readText(result);
 		expect(text).toContain("L1\n");
 		expect(text).not.toContain("L20000");
 	});
 
 	it("reports Unknown skill for an :img read instead of the selector error", async () => {
 		MCPManager.setInstance(figmaManager());
-		await expect(
-			new ReadTool(createToolSession()).execute("read-skill-img", { path: "skill://nope/x.svg:img" }),
-		).rejects.toThrow("Unknown skill: nope");
+		await expect(read("skill://nope/x.svg:img")).rejects.toThrow("Unknown skill: nope");
 	});
 
 	it("keeps Unknown skill when deferred MCP startup fails", async () => {

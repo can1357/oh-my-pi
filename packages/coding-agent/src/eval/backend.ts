@@ -1,10 +1,9 @@
 import { buildEvalUrlRoots, LocalProtocolHandler } from "../internal-urls";
 import { contextLocalProtocolOptions } from "../internal-urls/context";
-import type { OutputArtifactError } from "@oh-my-pi/pi-tui/tools/streaming-output";
 import type { ToolSession } from "../tools";
 import type { BackendProbeOptions } from "./probe";
-import type { EvalLanguage, EvalStatusEvent } from "@oh-my-pi/pi-tui/tools/eval";
-import type { EvalDisplayOutput } from "./types";
+import type { EvalLanguage, EvalStatusEvent } from "../tools/details/eval";
+import type { EvalCellResult } from "./executor-base";
 
 /** Per-cell execute() options. */
 export interface ExecutorBackendExecOptions {
@@ -47,22 +46,11 @@ export interface ExecutorBackendExecOptions {
 	onReply?: (text: string) => void;
 }
 
-/** Result returned by a backend's execute(). */
-export interface ExecutorBackendResult {
-	output: string;
-	exitCode: number | undefined;
-	cancelled: boolean;
-	truncated: boolean;
-	artifactId: string | undefined;
-	/** Bytes the artifact cap dropped from the saved file's middle (the artifact is a head/tail sample). */
-	artifactElidedBytes?: number;
-	artifactError?: OutputArtifactError;
-	totalLines: number;
-	totalBytes: number;
-	outputLines: number;
-	outputBytes: number;
-	displayOutputs: EvalDisplayOutput[];
-}
+/**
+ * Result returned by a backend's execute(): one eval cell's output. Named for the backend contract;
+ * `tools/details/eval` already uses `EvalCellResult` for transcript cells.
+ */
+export type ExecutorBackendResult = EvalCellResult;
 
 /** Outcome of {@link ExecutorBackend.checkAvailability}. */
 export interface BackendAvailability {

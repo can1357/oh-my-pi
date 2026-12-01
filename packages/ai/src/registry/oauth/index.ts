@@ -7,13 +7,7 @@ import type { OAuthRefreshReason } from "../../auth/types";
 import * as AIError from "../../error";
 import { jwtExpiryMs, NEVER_EXPIRES } from "../engine/common";
 import { getProviderDefinition, PROVIDER_REGISTRY } from "../registry";
-import type {
-	OAuthCredentials,
-	OAuthProvider,
-	OAuthProviderId,
-	OAuthProviderInfo,
-	OAuthProviderInterface,
-} from "./types";
+import type { OAuthCredentials, OAuthProviderId, OAuthProviderInfo, OAuthProviderInterface } from "./types";
 
 export * from "./anthropic";
 export * from "./device-code";
@@ -24,12 +18,16 @@ export type * from "./types";
 // since the end user may opt back in (see setUnpausedProviders).
 const builtInOAuthProviders: OAuthProviderInfo[] = PROVIDER_REGISTRY.filter(
 	provider => provider.login && provider.showInLoginList !== false,
-).map(provider => ({
-	id: provider.id,
-	name: providerLoginWarning(provider.id) === undefined ? provider.name : `${provider.name} (at your own risk)`,
-	available: provider.available ?? true,
-	storeCredentialsAs: provider.storeCredentialsAs,
-}));
+).map(provider => {
+	const policy = authPolicyFor(provider.id);
+	return {
+		id: provider.id,
+		name: policy?.loginWarning === undefined ? provider.name : `${provider.name} (at your own risk)`,
+		available: provider.available ?? true,
+		storeCredentialsAs: provider.storeCredentialsAs,
+		...(policy?.loginGroup ? { loginGroup: policy.loginGroup } : {}),
+	};
+});
 
 const customOAuthProviders = new Map<string, OAuthProviderInterface>();
 
@@ -130,7 +128,7 @@ export function unregisterOAuthProviders(sourceId: string): void {
  * Refresh a built-in OAuth grant, cancelling provider work when refresh ownership ends.
  */
 export async function refreshOAuthToken(
-	provider: OAuthProvider,
+	provider: OAuthProviderId,
 	credentials: OAuthCredentials,
 	signal?: AbortSignal,
 	reason?: OAuthRefreshReason,
@@ -153,6 +151,28 @@ export async function refreshOAuthToken(
 	// Providers without a real refresher (static bearer tokens / API keys that
 	// don't expire) return the credentials unchanged.
 	return def.refreshToken ? def.refreshToken(credentials, signal, reason) : credentials;
+}
+
+/**
+ * Refresh `credentials` through the login that owns `provider`: an extension's registered
+ * OAuth provider, else the built-in one ({@link refreshOAuthToken}). This is the local token
+ * exchange AuthStorage runs when no store or caller refresh hook owns the credential.
+ */
+export async function refreshProviderOAuthToken(
+	provider: OAuthProviderId,
+	credentials: OAuthCredentials,
+	signal?: AbortSignal,
+	reason?: OAuthRefreshReason,
+): Promise<OAuthCredentials> {
+	const custom = customOAuthProviders.get(provider);
+	if (!custom) return refreshOAuthToken(provider, credentials, signal, reason);
+	if (!custom.refreshToken) {
+		throw new AIError.OAuthError(`OAuth provider "${provider}" does not support token refresh`, {
+			kind: "configuration",
+			provider,
+		});
+	}
+	return custom.refreshToken(credentials, signal, reason);
 }
 const JWT_EXPIRY_SKEW_MS = 5 * 60_000;
 export function normalizeOAuthCredentialExpiry<T extends OAuthCredentials>(provider: string, credentials: T): T {
@@ -181,7 +201,7 @@ export function normalizeOAuthCredentialExpiry<T extends OAuthCredentials>(provi
  * @throws Error if the credential is expired and must be refreshed upstream
  */
 export async function getOAuthApiKey(
-	provider: OAuthProvider,
+	provider: OAuthProviderId,
 	credentials: Record<string, OAuthCredentials>,
 ): Promise<{ newCredentials: OAuthCredentials; apiKey: string } | null> {
 	let creds = credentials[provider];
@@ -220,6 +240,7 @@ export async function getOAuthApiKey(
 					expiresAt: creds.expires,
 					email: creds.email,
 					accountId: creds.accountId,
+					tokenBasedBilling: creds.tokenBasedBilling,
 				})
 			: creds.access;
 	return { newCredentials: creds, apiKey };

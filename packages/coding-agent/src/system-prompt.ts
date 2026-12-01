@@ -38,9 +38,8 @@ import pragmaticPersonality from "./prompts/system/personalities/pragmatic.md" w
 import projectPromptTemplate from "./prompts/system/project-prompt.md" with { type: "text" };
 import systemPromptTemplate from "./prompts/system/system-prompt.md" with { type: "text" };
 import userAppendPromptTemplate from "./prompts/system/user-append.md" with { type: "text" };
-import type { SystemPromptSource, SystemPromptSources } from "@oh-my-pi/pi-tui/status-line/context-usage";
-import type { ActiveRepoContext } from "@oh-my-pi/pi-tui/status-line/host";
-import { XD_URL_PREFIX } from "@oh-my-pi/pi-tui/tools/xd-url";
+import type { SystemPromptSource, SystemPromptSources } from "./session/context-usage";
+import type { ActiveRepoContext } from "./modes/view-model/status-line/host";
 import { resolveActiveRepoContext } from "./utils/active-repo-context";
 import { normalizePromptPath } from "./utils/prompt-path";
 import { quotePosixArgument } from "./utils/shell-quote";
@@ -74,8 +73,8 @@ import {
 	cfgAsyncEnabled,
 	cfgOutEnabled,
 	cfgToolsIntentTracing,
-	cfgToolsXdevDocs,
-	cfgToolsXdevInlineDevices,
+	cfgToolsCommandDocs,
+	cfgToolsCommandInline,
 	cfgVaultEnabled,
 } from "./tools/settings";
 
@@ -93,8 +92,8 @@ export const cfgSystemPromptInputs = combine({
 	inlineToolDescriptors: cfgInlineToolDescriptors,
 	toolsFormat: cfgToolsFormat,
 	intentTracing: cfgToolsIntentTracing,
-	xdevDocs: cfgToolsXdevDocs,
-	xdevInlineDevices: cfgToolsXdevInlineDevices,
+	toolCommandDocs: cfgToolsCommandDocs,
+	toolCommandInline: cfgToolsCommandInline,
 	vaultEnabled: cfgVaultEnabled,
 	outEnabled: cfgOutEnabled,
 	crossInstanceAgents: cfgTaskCrossInstance,
@@ -529,7 +528,7 @@ export interface BuildSystemPromptOptions {
 	customPrompt?: string;
 	/** Already-loaded custom system prompt text; bypasses path resolution. */
 	resolvedCustomPrompt?: string;
-	/** Raw Handlebars template rendered with the default prompt's live context. */
+	/** Raw template rendered with the default prompt's live context. */
 	systemPromptTemplate?: string;
 	/**
 	 * Compiled `systemPromptTemplates` setting, matched against `model`. The selected file replaces
@@ -635,16 +634,14 @@ export interface BuildSystemPromptOptions {
 	encourageEdits?: boolean;
 	/** Pre-resolved nested active repo context. Undefined resolves from cwd. */
 	activeRepoContext?: ActiveRepoContext | null;
-	/** Tools mounted under `xd://`; renders the protocol section when non-empty. `dynamic` marks external devices whose summary is third-party metadata. */
-	xdevTools?: Array<{ name: string; summary: string; dynamic?: boolean }>;
-	/** Full docs + JSON schema for every `xd://`-mounted tool, inlined into the protocol section so no discovery `read` is needed. */
-	xdevDocs?: string;
-	/** Whether Auto-QA grievance reporting is enabled; renders the `xd://report_issue` note. */
+	/** Tools mounted as commands; renders the Tool Commands section when non-empty. `dynamic` marks external commands whose summary is third-party metadata. */
+	mountedCommands?: Array<{ name: string; summary: string; dynamic?: boolean }>;
+	/** Inlined `--help` sections and the one-line catalog for mounted commands. */
+	toolCommandDocs?: string;
+	/** Whether Auto-QA grievance reporting is enabled; renders the `report_issue` note. */
 	autoQaEnabled?: boolean;
 	/** ovnfs command when its binary is found (`ovnfsCommand`); renders the separate-checkout guidance. */
 	ovnfs?: string;
-	/** Whether active `write` is restricted to xd:// dispatch and the plan artifact sandbox. */
-	writeTransportOnly?: boolean;
 	/**
 	 * Whether this prompt is for a subagent session. Replaces the Verify workflow with a hand-off:
 	 * the main agent verifies once after all subagents land, so parallel children don't storm the CPU.
@@ -659,17 +656,14 @@ export interface BuildSystemPromptResult {
 	/** Context files and skills located in `systemPrompt`; absent for prompts not built from templates. */
 	sources?: SystemPromptSources;
 	/**
-	 * Names of `xd://` devices whose catalog/protocol section this prompt renders.
-	 * Empty/undefined when no catalog was emitted (no mounted devices, or a custom
-	 * prompt template that omits the section). Lets the session fold these devices
+	 * Names of mounted commands whose catalog section this prompt renders.
+	 * Empty/undefined when no catalog was emitted (no mounted commands, or a custom
+	 * prompt template that omits the section). Lets the session fold these commands
 	 * into its announced-mount baseline so a same-turn mount notice does not re-list
 	 * a catalog the prompt already carries (issue #7139).
 	 */
-	xdevCatalogNames?: readonly string[];
+	toolCommandCatalogNames?: readonly string[];
 }
-
-/** Static wrapper; compiled (not rendered) so user-authored Markdown passes through byte-for-byte. */
-const renderUserAppend = prompt.compile(userAppendPromptTemplate.trimEnd());
 
 type SourceIdentity = Pick<SystemPromptSource, "id" | "kind" | "label" | "path">;
 
@@ -706,19 +700,17 @@ function trackedSources(
 }
 
 /**
- * Join generated append blocks (memory, auto-learn, `xd://` routes, MCP server
+ * Join generated append blocks (memory, auto-learn, tool-command routes, MCP server
  * instructions) with the user's append prompt. Keep the user text in its own
  * section so it is not misclassified as MCP server-controlled instructions.
  */
 export function composeAppendPrompt(appendParts: readonly string[], appendSystemPrompt?: string): string | undefined {
-	const generated = appendParts.length > 0 ? appendParts.join("\n\n") : undefined;
-	if (!appendSystemPrompt || appendSystemPrompt.trim().length === 0) {
-		return generated;
-	}
-	if (!generated) {
-		return appendSystemPrompt;
-	}
-	return renderUserAppend({ generatedAppend: generated, userAppend: appendSystemPrompt });
+	if (!appendSystemPrompt?.trim()) return appendParts.join("\n\n") || undefined;
+	if (!appendParts.length) return appendSystemPrompt;
+	const document = prompt.doc(userAppendPromptTemplate, { userAppend: appendSystemPrompt });
+	const generated = document.block("generated");
+	for (const part of appendParts) generated.append(part);
+	return document.render();
 }
 
 /** Build the system prompt with tools, guidelines, and context */
@@ -772,17 +764,17 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		autoGraph = false,
 		reactions = false,
 		encourageEdits = true,
-		xdevTools = [],
-		xdevDocs = "",
+		mountedCommands = [],
+		toolCommandDocs = "",
 		autoQaEnabled = false,
 		ovnfs,
-		writeTransportOnly = false,
 		subagent = false,
 		activeRepoContext: providedActiveRepoContext,
 	} = options;
 	const inlineToolDescriptors = providedInlineToolDescriptors ?? false;
 	const resolvedCwd = cwd ?? getProjectDir();
 	let resolvedSystemPromptTemplate = options.systemPromptTemplate;
+	let templateFile: string | undefined;
 	let resolvedCustomPromptInput = providedResolvedCustomPrompt;
 	const hasExplicitCustomPrompt = customPrompt !== undefined || providedResolvedCustomPrompt !== undefined;
 	if (resolvedSystemPromptTemplate !== undefined && hasExplicitCustomPrompt) {
@@ -792,6 +784,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		const override = await discoverSystemPromptOverride(resolvedCwd);
 		if (override?.kind === "template" && override.content !== undefined) {
 			resolvedSystemPromptTemplate = override.content;
+			templateFile = override.path;
 		} else if (override?.content !== undefined) {
 			resolvedCustomPromptInput = override.content;
 		}
@@ -813,7 +806,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 			? matchModelPattern(options.modelSystemPromptTemplates ?? [], model)
 			: undefined;
 	if (modelTemplatePath !== undefined) {
-		const templateFile = expandTilde(modelTemplatePath);
+		templateFile = expandTilde(modelTemplatePath);
 		try {
 			const content = await Bun.file(templateFile).text();
 			if (content.trim()) resolvedSystemPromptTemplate = content;
@@ -1021,18 +1014,20 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 	const toolListMode = !inlineToolDescriptors && nativeTools;
 	// Build tool descriptions for system prompt rendering.
 	const toolPromptNames = new Map<string, string>(toolNames.map(name => [name, tools?.get(name)?.wireName ?? name]));
-	// xd://-mounted tools count as present for prompt gates ({{#has tools "lsp"}})
-	// and resolve to their `xd://<name>` URL, the only way to reach them. The
-	// Tool Inventory list stays limited to real defs.
-	for (const mounted of xdevTools) {
-		if (!toolPromptNames.has(mounted.name)) toolPromptNames.set(mounted.name, `${XD_URL_PREFIX}${mounted.name}`);
+	// Mounted tool commands count as present for prompt gates ({% if "lsp" in tools %})
+	// and are referred to by their bare name, which is also the command to run.
+	// The Tool Inventory list stays limited to tools with a top-level definition.
+	for (const mounted of mountedCommands) {
+		if (!toolPromptNames.has(mounted.name)) toolPromptNames.set(mounted.name, mounted.name);
 	}
 	const toolRefs = Object.fromEntries(toolPromptNames.entries());
-	const xdevToolNames = new Set(xdevTools.map(mounted => mounted.name));
-	// A direct custom tool can share a name with a retained built-in device.
+	const mountedCommandNames = new Set(mountedCommands.map(mounted => mounted.name));
+	// A direct custom tool can share a name with a mounted tool command.
 	// Presence in both toolNames and tools proves it still has a top-level definition.
 	const inventoryToolNames =
-		xdevToolNames.size === 0 ? toolNames : toolNames.filter(name => tools?.has(name) || !xdevToolNames.has(name));
+		mountedCommandNames.size === 0
+			? toolNames
+			: toolNames.filter(name => tools?.has(name) || !mountedCommandNames.has(name));
 	const toolInfo = inventoryToolNames.map(name => ({
 		name: toolPromptNames.get(name) ?? name,
 		internalName: name,
@@ -1055,13 +1050,13 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 	// Filter skills for the rendered system prompt:
 	// - require an active tool that declares `skill://` read capability (any tool
 	//   name, not just `read`, so custom resolvers count once projected; mounted
-	//   xd:// tools count too when their metadata is projected);
+	//   tool commands count too when their metadata is projected);
 	// - drop skills with frontmatter `hide: true` (still loadable via skill:// and /skill:<name>).
 	const hasSkillReader =
 		tools === undefined
 			? toolNames.includes("read")
 			: toolNames.some(name => toolReadsSkillUris(tools.get(name))) ||
-				xdevTools.some(entry => toolReadsSkillUris(tools.get(entry.name)));
+				mountedCommands.some(entry => toolReadsSkillUris(tools.get(entry.name)));
 	const hasSkillUriAccess = hasSkillReader && skills.length > 0;
 	const schemeHost: SchemeHost = {
 		skillUriAccess: hasSkillUriAccess,
@@ -1091,8 +1086,11 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 	const injectedAlwaysApplyRules = dedupeAlwaysApplyRules(alwaysApplyRules, promptSources);
 
 	// A fence a file leaves open is closed at its end, so it never leaves the rest of the prompt unformatted.
-	const promptContextFiles = contextFiles.map(file => ({ ...file, content: prompt.closeCodeFence(file.content) }));
-	// Each `{{#each}}` iteration over a context file or skill records where that source landed.
+	const promptContextFiles = contextFiles.map(file => ({
+		...file,
+		content: prompt.format(prompt.closeCodeFence(file.content)),
+	}));
+	// Each `{% for %}` iteration over a context file or skill records where that source landed.
 	const sourceItems = [...promptContextFiles, ...filteredSkills];
 	const sourceIdentities: SourceIdentity[] = [
 		...promptContextFiles.map((file, index) => ({
@@ -1115,7 +1113,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		systemPromptCustomization: effectiveSystemPromptCustomization,
 		customPrompt: resolvedCustomPrompt,
 		appendPrompt: resolvedAppendPrompt ?? "",
-		tools: [...new Set([...toolNames, ...xdevTools.map(mounted => mounted.name)])],
+		tools: [...new Set([...toolNames, ...mountedCommands.map(mounted => mounted.name)])],
 		toolInfo,
 		toolInventory,
 		inlineToolDescriptors,
@@ -1156,24 +1154,28 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		autoGraph,
 		reactions,
 		encourageEdits,
-		xdevTools,
-		hasDynamicXdevTools: xdevTools.some(mounted => mounted.dynamic === true),
-		xdevDocs,
+		mountedCommands,
+		hasDynamicToolCommands: mountedCommands.some(mounted => mounted.dynamic === true),
+		toolCommandDocs,
 		autoQaEnabled,
 		// The guidance pastes it into shell commands: always single-quoted, so no path character splits or expands it.
 		ovnfs: ovnfs && quotePosixArgument(ovnfs),
-		writeTransportOnly,
 		subagent,
 	};
 	let rendered: prompt.TrackedRender;
 	try {
-		rendered = prompt.renderTracked(selectedTemplate, data, sourceItems);
+		// A user-authored template renders missing values as nothing; bundled ones are strict.
+		rendered = prompt.renderTracked(selectedTemplate, data, sourceItems, {
+			lenient: !resolvedCustomPrompt && resolvedSystemPromptTemplate !== undefined,
+			name: templateFile,
+		});
 	} catch (error) {
 		if (resolvedSystemPromptTemplate === undefined) throw error;
 		if (options.systemPromptTemplate !== undefined) {
 			throw new Error(`Invalid system prompt template: ${String(error)}`, { cause: error });
 		}
 		logger.warn("Ignoring invalid system prompt template file; using the bundled prompt", {
+			path: templateFile,
 			error: String(error),
 		});
 		resolvedSystemPromptTemplate = undefined;
@@ -1190,20 +1192,20 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 	// `<project-context>` block after every static block, so sessions in
 	// different directories share the static prefix and the Anthropic head
 	// cache breakpoint lands right before this block.
-	const projectPrompt = trimTracked(
-		prompt.renderTracked(projectPromptTemplate, { ...data, activeRepoContext: activeRepoContextPrompt }, sourceItems),
-	);
+	const project = prompt.doc(projectPromptTemplate, { ...data, activeRepoContext: activeRepoContextPrompt });
+	if (resolvedAppendPrompt) project.block("append").append(resolvedAppendPrompt);
+	const projectPrompt = trimTracked(prompt.renderDocumentTracked(project, sourceItems));
 	if (projectPrompt.text) {
 		sources.push(...trackedSources(projectPrompt, systemPrompt.length, sourceIdentities));
 		systemPrompt.push(projectPrompt.text);
 	}
 
-	// Claim delivery only when the rendered block 0 actually carries the xd://
-	// section, so a template that references {{xdevDocs}} keeps mount-notice
+	// Claim delivery only when the rendered block 0 actually carries the tool-command
+	// catalog, so a template that references {{toolCommandDocs}} keeps mount-notice
 	// dedupe while one that omits it stays honest.
-	const xdevCatalogNames =
-		!resolvedCustomPrompt && xdevTools.length > 0 && rendered.text.includes("xd://")
-			? xdevTools.map(mounted => mounted.name)
+	const toolCommandCatalogNames =
+		!resolvedCustomPrompt && toolCommandDocs.length > 0 && rendered.text.includes(toolCommandDocs)
+			? mountedCommands.map(mounted => mounted.name)
 			: undefined;
-	return { systemPrompt, xdevCatalogNames, sources: { blocks: systemPrompt.slice(), sources } };
+	return { systemPrompt, toolCommandCatalogNames, sources: { blocks: systemPrompt.slice(), sources } };
 }

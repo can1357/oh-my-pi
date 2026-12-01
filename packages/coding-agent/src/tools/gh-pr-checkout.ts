@@ -2,7 +2,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
-import type { IsoBackendKind, VcsGitRepo } from "@oh-my-pi/pi-natives";
+import type { IsoBackendKind, VcsGitRepo, VcsWorktreeEntry } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { getWorktreeDir, hashPath, logger, slugify } from "@oh-my-pi/pi-utils";
 import { github } from "../utils/github";
@@ -10,26 +10,30 @@ import { formatIsolationBackend, parseIsolationBackend } from "../task/worktree"
 import { resolveAvailableWorktreePath } from "../worktree/paths";
 import { withRepoLock } from "../utils/repo-lock";
 import type { ToolSession } from ".";
-import type { GhPrCheckoutSummary, GhToolDetails } from "@oh-my-pi/pi-tui/tools/github";
+import type { GhPrCheckoutSummary, GhToolDetails } from "./details/github";
 import {
 	appendRepoFlag,
 	buildTextResult,
 	formatAuthor,
 	formatLabels,
 	formatRepoRef,
+	githubRepoSlugEquals,
 	normalizeOptionalString,
 	normalizePrIdentifierList,
+	parsePositiveDecimalInt,
 	parsePullRequestUrl,
 	parseRepoRef,
 	requireCurrentGitBranch,
 	requireNonEmpty,
+	resolveOriginRepo,
+	tryResolveCurrentRepoFresh,
 } from "./gh-common";
-import { pushLine } from "@oh-my-pi/pi-tui/tools/gh-format";
-import { formatShortSha } from "@oh-my-pi/pi-tui/tools/gh-format";
+import { pushLine } from "./gh-format";
+import { formatShortSha } from "./gh-format";
 import type { GhPrViewData, GhRepoViewData, GithubInput } from "./gh-types";
 import { invalidateAllForNumber } from "./github-cache";
 import { throwIfAborted } from "./tool-errors";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "./tool-errors";
 
 import { cfgIsolationBackend, cfgWorktreeClone } from "../task/settings";
 
@@ -149,33 +153,52 @@ async function ensurePrRemoteWithRepo(
 		throw new ToolError(`Could not determine a clone URL for ${headRepository}.`);
 	}
 
-	const remotes = new Map<string, string>();
-	for (const remoteName of await repository.remoteList(signal)) {
-		const url = await repository.remoteUrl(remoteName, signal);
-		if (url) remotes.set(remoteName, url);
-	}
+	const remotes = await listRemoteUrls(repository, signal);
 	for (const [remoteName, url] of remotes) {
 		if (url === remoteUrl) {
 			return { name: remoteName, url };
 		}
 	}
 
-	const preferredRemoteName = sanitizeRemoteName(
+	return addForkRemote(
+		repository,
+		remotes,
 		data.headRepositoryOwner?.login ?? headRepository.split("/")[0] ?? "fork",
+		remoteUrl,
+		signal,
 	);
+}
+
+/** Every configured remote of `repository` with its fetch URL, by remote name. */
+export async function listRemoteUrls(
+	repository: VcsGitRepo,
+	signal: AbortSignal | undefined,
+): Promise<Map<string, string>> {
+	const remotes = new Map<string, string>();
+	for (const remoteName of await repository.remoteList(signal)) {
+		const url = await repository.remoteUrl(remoteName, signal);
+		if (url) remotes.set(remoteName, url);
+	}
+	return remotes;
+}
+
+/** Add `remoteUrl` as a remote named after `owner`, suffixed `-2`, `-3`, … past names `remotes` already holds. */
+export async function addForkRemote(
+	repository: VcsGitRepo,
+	remotes: Map<string, string>,
+	owner: string,
+	remoteUrl: string,
+	signal: AbortSignal | undefined,
+): Promise<{ name: string; url: string }> {
+	const preferredRemoteName = sanitizeRemoteName(owner);
 	let remoteName = preferredRemoteName;
 	let suffix = 2;
 	while (remotes.has(remoteName)) {
 		remoteName = `${preferredRemoteName}-${suffix}`;
 		suffix += 1;
 	}
-
 	await repository.remoteAdd(remoteName, remoteUrl, signal);
-
-	return {
-		name: remoteName,
-		url: remoteUrl,
-	};
+	return { name: remoteName, url: remoteUrl };
 }
 
 export async function resolvePrBranchPushTarget(
@@ -241,11 +264,7 @@ export function formatPrCheckoutResult(options: {
 	pushLine(lines, "Base", data.baseRefName);
 	pushLine(lines, "Head", data.headRefName);
 	pushLine(lines, "Local branch", localBranch);
-	pushLine(
-		lines,
-		"Worktree",
-		clonedWith != null ? `${worktreePath} (cloned via ${formatIsolationBackend(clonedWith)})` : worktreePath,
-	);
+	pushLine(lines, "Worktree", formatWorktreeLocation(worktreePath, clonedWith));
 	pushLine(lines, "Remote", remoteName);
 	pushLine(lines, "Remote URL", remoteUrl);
 	pushLine(lines, "Cross repository", data.isCrossRepository);
@@ -279,6 +298,129 @@ export function formatPrPushResult(options: {
 	return lines.join("\n").trim();
 }
 
+/** The worktree row of a checkout summary: its path, plus the isolation backend when it was cloned. */
+export function formatWorktreeLocation(worktreePath: string, clonedWith: IsoBackendKind | undefined): string {
+	return clonedWith != null ? `${worktreePath} (cloned via ${formatIsolationBackend(clonedWith)})` : worktreePath;
+}
+
+/**
+ * Point the checkout's `localBranch` at `startRef`, creating it when missing. An existing branch at a
+ * commit other than `expectedOid` is reset only with `force`, so local work is never silently dropped.
+ */
+export async function syncCheckoutBranch(
+	repository: VcsGitRepo,
+	localBranch: string,
+	startRef: string,
+	expectedOid: string | undefined,
+	force: boolean,
+	signal: AbortSignal | undefined,
+): Promise<void> {
+	const localBranchRef = toLocalBranchRef(localBranch);
+	if (!(await repository.refExists(localBranchRef, signal))) {
+		await repository.createBranch(localBranch, startRef, false, signal);
+		return;
+	}
+	const existingOid = await repository.resolveRef(localBranchRef, signal);
+	if (existingOid === expectedOid) return;
+	if (!force) {
+		throw new ToolError(
+			`local branch ${localBranch} already exists at ${formatShortSha(existingOid ?? undefined) ?? existingOid ?? "unknown commit"}; pass force=true to reset it`,
+		);
+	}
+	await repository.createBranch(localBranch, startRef, true, signal);
+}
+
+/**
+ * Reuse the checkout's existing worktree, or add one for `localBranch` at a free path near
+ * `worktreePath` (cloned when settings allow). Returns its real path and the clone backend used.
+ */
+export async function ensureCheckoutWorktree(
+	session: ToolSession,
+	repository: VcsGitRepo,
+	localBranch: string,
+	worktreePath: string,
+	existingWorktrees: VcsWorktreeEntry[],
+	existingWorktree: VcsWorktreeEntry | undefined,
+	signal: AbortSignal | undefined,
+): Promise<{ resolvedWorktreePath: string; clonedWith: IsoBackendKind | undefined }> {
+	if (existingWorktree) {
+		return { resolvedWorktreePath: await fs.realpath(existingWorktree.path), clonedWith: undefined };
+	}
+	const finalWorktreePath = await resolveAvailableWorktreePath(worktreePath, existingWorktrees);
+	await fs.mkdir(path.dirname(finalWorktreePath), { recursive: true });
+	const result = await repository.worktreeAdd(
+		finalWorktreePath,
+		localBranch,
+		{
+			detach: false,
+			clone: cfgWorktreeClone.get(session.settings),
+			backend: parseIsolationBackend(cfgIsolationBackend.get(session.settings)),
+		},
+		signal,
+	);
+	if (result.cloneError) {
+		logger.warn("worktree clone fell back to plain checkout", {
+			path: finalWorktreePath,
+			error: result.cloneError,
+		});
+	}
+	return { resolvedWorktreePath: await fs.realpath(finalWorktreePath), clonedWith: result.clonedWith ?? undefined };
+}
+
+/**
+ * Split a batch of settled checkouts into the outcomes and one failure line per failed ref.
+ * When every checkout failed, rethrows the lone failure or throws one error listing them all.
+ */
+export function partitionCheckouts<T>(
+	settled: PromiseSettledResult<T>[],
+	refs: readonly (string | undefined)[],
+	noun: "PR" | "MR",
+	signal: AbortSignal | undefined,
+): { outcomes: T[]; failureLines: string[] } {
+	const outcomes: T[] = [];
+	const failures: Array<{ ref: string | undefined; reason: unknown }> = [];
+	for (let i = 0; i < settled.length; i++) {
+		const entry = settled[i]!;
+		if (entry.status === "fulfilled") outcomes.push(entry.value);
+		else failures.push({ ref: refs[i], reason: entry.reason });
+	}
+	if (failures.length === 0) return { outcomes, failureLines: [] };
+	throwIfAborted(signal);
+	const failureLines = failures.map(
+		f => `- ${f.ref ?? "(current branch)"}: ${f.reason instanceof Error ? f.reason.message : String(f.reason)}`,
+	);
+	if (outcomes.length === 0) {
+		if (failures.length === 1) throw failures[0]!.reason;
+		throw new ToolError(`all ${failures.length} ${noun} checkouts failed:\n${failureLines.join("\n")}`);
+	}
+	return { outcomes, failureLines };
+}
+
+/**
+ * Text of a multi-checkout result: a count header over each outcome's section, then any failures.
+ * `total` is how many checkouts were attempted.
+ */
+export function formatCheckoutBatch<T extends { reused: boolean }>(
+	title: "Pull Request" | "Merge Request",
+	outcomes: readonly T[],
+	formatOutcome: (outcome: T) => string,
+	total: number,
+	failureLines: readonly string[],
+): string {
+	const sections = outcomes.map(formatOutcome);
+	if (failureLines.length > 0) {
+		const header = `# ${outcomes.length}/${total} ${title} Worktrees checked out (${failureLines.length} failed)`;
+		return [header, "", ...joinSections(sections), "", "## Failed", ...failureLines].join("\n").trim();
+	}
+	const reusedCount = outcomes.reduce((acc, o) => acc + (o.reused ? 1 : 0), 0);
+	const newCount = outcomes.length - reusedCount;
+	const headerParts: string[] = [];
+	if (newCount > 0) headerParts.push(`${newCount} checked out`);
+	if (reusedCount > 0) headerParts.push(`${reusedCount} reused`);
+	const header = `# ${outcomes.length} ${title} Worktrees (${headerParts.join(", ")})`;
+	return [header, "", ...joinSections(sections)].join("\n").trim();
+}
+
 export function joinSections(sections: string[]): string[] {
 	return sections.flatMap((section, idx) => (idx === 0 ? [section] : ["", "---", "", section]));
 }
@@ -297,27 +439,11 @@ export async function executePrCheckout(
 	const settled = await Promise.allSettled(
 		prRefs.map(prRef => checkoutPullRequest(session, signal, { prRef, repo, force })),
 	);
-	const outcomes: PrCheckoutOutcome[] = [];
-	const failures: Array<{ prRef: string | undefined; reason: unknown }> = [];
-	for (let i = 0; i < settled.length; i++) {
-		const entry = settled[i];
-		if (entry.status === "fulfilled") outcomes.push(entry.value);
-		else failures.push({ prRef: prRefs[i], reason: entry.reason });
-	}
-	if (failures.length > 0) {
-		throwIfAborted(signal);
-		const failureLines = failures.map(
-			f => `- ${f.prRef ?? "(current branch)"}: ${f.reason instanceof Error ? f.reason.message : String(f.reason)}`,
-		);
-		if (outcomes.length === 0) {
-			if (failures.length === 1) throw failures[0].reason;
-			throw new ToolError(`all ${failures.length} PR checkouts failed:\n${failureLines.join("\n")}`);
-		}
+	const { outcomes, failureLines } = partitionCheckouts(settled, prRefs, "PR", signal);
+	if (failureLines.length > 0) {
 		// Partial success: report the worktrees that did get created alongside
 		// the failures so the agent does not lose track of them.
-		const sections = outcomes.map(formatPrCheckoutResult);
-		const header = `# ${outcomes.length}/${settled.length} Pull Request Worktrees checked out (${failures.length} failed)`;
-		const text = [header, "", ...joinSections(sections), "", "## Failed", ...failureLines].join("\n").trim();
+		const text = formatCheckoutBatch("Pull Request", outcomes, formatPrCheckoutResult, settled.length, failureLines);
 		return buildTextResult(text, undefined, {
 			repo,
 			checkouts: outcomes.map(outcomeToSummary),
@@ -336,15 +462,7 @@ export async function executePrCheckout(
 		});
 	}
 
-	const sections = outcomes.map(formatPrCheckoutResult);
-	const reusedCount = outcomes.reduce((acc, o) => acc + (o.reused ? 1 : 0), 0);
-	const newCount = outcomes.length - reusedCount;
-	const headerParts: string[] = [];
-	if (newCount > 0) headerParts.push(`${newCount} checked out`);
-	if (reusedCount > 0) headerParts.push(`${reusedCount} reused`);
-	const header = `# ${outcomes.length} Pull Request Worktrees (${headerParts.join(", ")})`;
-	const text = [header, "", ...joinSections(sections)].join("\n").trim();
-
+	const text = formatCheckoutBatch("Pull Request", outcomes, formatPrCheckoutResult, settled.length, []);
 	return buildTextResult(text, undefined, {
 		repo,
 		checkouts: outcomes.map(outcomeToSummary),
@@ -422,27 +540,14 @@ export async function checkoutPullRequest(
 			);
 
 			if (!existingWorktree) {
-				const localBranchRef = toLocalBranchRef(localBranch);
-				const localBranchExists = await repository.refExists(localBranchRef, signal);
-				if (localBranchExists) {
-					const existingOid = await repository.resolveRef(localBranchRef, signal);
-					if (existingOid !== headRefOid) {
-						if (!force) {
-							throw new ToolError(
-								`local branch ${localBranch} already exists at ${formatShortSha(existingOid ?? undefined) ?? existingOid ?? "unknown commit"}; pass force=true to reset it`,
-							);
-						}
-
-						await repository.createBranch(
-							localBranch,
-							`refs/remotes/${remote.name}/${headRefName}`,
-							true,
-							signal,
-						);
-					}
-				} else {
-					await repository.createBranch(localBranch, `refs/remotes/${remote.name}/${headRefName}`, false, signal);
-				}
+				await syncCheckoutBranch(
+					repository,
+					localBranch,
+					`refs/remotes/${remote.name}/${headRefName}`,
+					headRefOid,
+					force,
+					signal,
+				);
 			}
 
 			const configPrefix = `branch.${localBranch}.`;
@@ -462,30 +567,15 @@ export async function checkoutPullRequest(
 				signal,
 			);
 
-			let finalWorktreePath = existingWorktree?.path ?? worktreePath;
-			let clonedWith: IsoBackendKind | undefined;
-			if (!existingWorktree) {
-				finalWorktreePath = await resolveAvailableWorktreePath(worktreePath, existingWorktrees);
-				await fs.mkdir(path.dirname(finalWorktreePath), { recursive: true });
-				const result = await repository.worktreeAdd(
-					finalWorktreePath,
-					localBranch,
-					{
-						detach: false,
-						clone: cfgWorktreeClone.get(session.settings),
-						backend: parseIsolationBackend(cfgIsolationBackend.get(session.settings)),
-					},
-					signal,
-				);
-				clonedWith = result.clonedWith ?? undefined;
-				if (result.cloneError) {
-					logger.warn("worktree clone fell back to plain checkout", {
-						path: finalWorktreePath,
-						error: result.cloneError,
-					});
-				}
-			}
-			const resolvedWorktreePath = await fs.realpath(finalWorktreePath);
+			const { resolvedWorktreePath, clonedWith } = await ensureCheckoutWorktree(
+				session,
+				repository,
+				localBranch,
+				worktreePath,
+				existingWorktrees,
+				existingWorktree,
+				signal,
+			);
 
 			return {
 				data,
@@ -628,9 +718,25 @@ export async function executePrCreate(
 			}
 		}
 
-		const output = await github.text(session.cwd, args, signal, {
-			repoProvided: Boolean(repo),
-		});
+		let output: string;
+		try {
+			output = await github.text(session.cwd, args, signal, {
+				repoProvided: Boolean(repo),
+			});
+		} catch (error) {
+			if (
+				error instanceof ToolError &&
+				head &&
+				!head.includes(":") &&
+				/Head ref must be a branch|Head sha can't be blank/i.test(error.message)
+			) {
+				const originHint = await buildCrossForkHeadHint(session.cwd, repo, head, signal);
+				if (originHint) {
+					throw new ToolError(`${error.message}\n${originHint}`, error.context);
+				}
+			}
+			throw error;
+		}
 		const url =
 			output
 				.split("\n")
@@ -696,4 +802,170 @@ export function formatPrCreateResult(options: {
 	pushLine(lines, "Labels", formatLabels(options.data?.labels));
 
 	return lines.join("\n").trim();
+}
+
+/** A `head="<owner>:<branch>"` retry hint when `origin` is not the PR's target repository, else undefined. */
+async function buildCrossForkHeadHint(
+	cwd: string,
+	targetRepo: string | undefined,
+	head: string,
+	signal: AbortSignal | undefined,
+): Promise<string | undefined> {
+	const origin = await resolveOriginRepo(cwd, signal).catch(() => undefined);
+	if (!origin) return undefined;
+	const target = targetRepo ?? (await tryResolveCurrentRepoFresh(cwd, signal));
+	if (target && githubRepoSlugEquals(target, origin.repo)) return undefined;
+	const { slug } = parseRepoRef(origin.repo);
+	const owner = slug.split("/")[0];
+	return `Hint: 'origin' points to '${slug}'; if '${head}' was pushed to a user-owned fork, retry with head="${owner}:${head}".`;
+}
+
+function requireSinglePrIdentifier(value: string | string[] | undefined, op: string): string {
+	if (Array.isArray(value)) {
+		throw new ToolError(`${op} accepts a single PR identifier, not an array`);
+	}
+	const pr = requireNonEmpty(value, "pr");
+	if (pr.startsWith("-")) {
+		throw new ToolError(`${op} pr identifier must not start with '-'`);
+	}
+	return pr;
+}
+
+export async function executePrUpdate(
+	session: ToolSession,
+	params: GithubInput,
+	signal: AbortSignal | undefined,
+): Promise<AgentToolResult<GhToolDetails>> {
+	const pr = requireSinglePrIdentifier(params.pr, "pr_update");
+	const repo = normalizeOptionalString(params.repo);
+	// Blank optional fields are ignored like omitted ones, so an empty `body` never wipes the description.
+	const title = normalizeOptionalString(params.title);
+	const body = normalizeOptionalString(params.body) ? params.body : undefined;
+	const base = normalizeOptionalString(params.base);
+	const draft = params.draft;
+	const state = params.state;
+	const reviewers = normalizePrIdentifierList(params.reviewer);
+	const assignees = normalizePrIdentifierList(params.assignee);
+	const labels = normalizePrIdentifierList(params.label);
+
+	const hasEdit = Boolean(title || body || base || reviewers.length > 0 || assignees.length > 0 || labels.length > 0);
+	if (!hasEdit && draft === undefined && state === undefined) {
+		throw new ToolError("pr_update requires at least one field to update");
+	}
+
+	const parsedUrl = parsePullRequestUrl(pr);
+	if (parsedUrl.repo && repo && !githubRepoSlugEquals(repo, parsedUrl.repo)) {
+		throw new ToolError("pr URL repository does not match the provided repo");
+	}
+	const strippedPr = pr.startsWith("#") ? pr.slice(1) : pr;
+	const prNumberArg = parsePositiveDecimalInt(strippedPr);
+	let targetNumber = prNumberArg ?? parsedUrl.prNumber;
+	let resolvedRepo = parsedUrl.repo ?? repo ?? (await tryResolveCurrentRepoFresh(session.cwd, signal));
+	let targetPr = prNumberArg !== undefined ? String(prNumberArg) : pr;
+
+	// Resolve branch identifiers to a canonical PR number before any write so all
+	// steps, cache invalidation, and summary lookup target the exact same PR.
+	if (targetNumber === undefined) {
+		const resolveArgs = ["pr", "view", pr];
+		appendRepoFlag(resolveArgs, resolvedRepo, pr);
+		resolveArgs.push("--json", "number,url");
+		const resolved = await github.json<{ number?: number; url?: string }>(session.cwd, resolveArgs, signal, {
+			repoProvided: Boolean(resolvedRepo),
+		});
+		if (resolved.number === undefined) {
+			throw new ToolError(`Could not resolve pull request identifier '${pr}' to a PR number`);
+		}
+		targetNumber = resolved.number;
+		resolvedRepo = parsePullRequestUrl(resolved.url).repo ?? resolvedRepo;
+		targetPr = resolved.url ?? String(resolved.number);
+	}
+
+	let bodyDir: string | undefined;
+	let attemptedWrite = false;
+	const completedSteps: string[] = [];
+	const runStep = async (label: string, stepArgs: string[]) => {
+		attemptedWrite = true;
+		try {
+			await github.text(session.cwd, stepArgs, signal, { repoProvided: Boolean(resolvedRepo) });
+			completedSteps.push(label);
+		} catch (error) {
+			if (error instanceof ToolError && completedSteps.length > 0) {
+				throw new ToolError(`${error.message} (already applied: ${completedSteps.join(", ")})`, error.context);
+			}
+			throw error;
+		}
+	};
+
+	try {
+		// Prepare body file before any remote mutation so local I/O errors fail cleanly.
+		let bodyFile: string | undefined;
+		if (body) {
+			bodyDir = await fs.mkdtemp(path.join(os.tmpdir(), "gh-pr-body-"));
+			bodyFile = path.join(bodyDir, "body.md");
+			await Bun.write(bodyFile, body);
+		}
+
+		// Reopen before edits/ready because `gh pr ready` rejects closed PRs.
+		if (state === "open") {
+			const reopenArgs = ["pr", "reopen", targetPr];
+			appendRepoFlag(reopenArgs, resolvedRepo, targetPr);
+			await runStep("reopen", reopenArgs);
+		}
+
+		if (hasEdit) {
+			const editArgs = ["pr", "edit", targetPr];
+			appendRepoFlag(editArgs, resolvedRepo, targetPr);
+			if (title) editArgs.push("--title", title);
+			if (base) editArgs.push("--base", base);
+			if (bodyFile) editArgs.push("--body-file", bodyFile);
+			for (const reviewer of reviewers) editArgs.push("--add-reviewer", reviewer);
+			for (const assignee of assignees) editArgs.push("--add-assignee", assignee);
+			for (const label of labels) editArgs.push("--add-label", label);
+			await runStep("edit", editArgs);
+		}
+
+		if (draft !== undefined) {
+			const readyArgs = ["pr", "ready", targetPr];
+			if (draft) readyArgs.push("--undo");
+			appendRepoFlag(readyArgs, resolvedRepo, targetPr);
+			await runStep(draft ? "draft" : "ready", readyArgs);
+		}
+
+		if (state === "closed") {
+			const closeArgs = ["pr", "close", targetPr];
+			appendRepoFlag(closeArgs, resolvedRepo, targetPr);
+			await runStep("close", closeArgs);
+		}
+	} finally {
+		if (bodyDir) {
+			await fs.rm(bodyDir, { recursive: true, force: true }).catch(() => {});
+		}
+		if (attemptedWrite) {
+			invalidateAllForNumber(targetNumber, resolvedRepo);
+		}
+	}
+
+	let prView: GhPrViewData | undefined;
+	try {
+		const viewArgs = ["pr", "view", targetPr];
+		appendRepoFlag(viewArgs, resolvedRepo, targetPr);
+		viewArgs.push("--json", GH_PR_CREATE_FIELDS.join(","));
+		prView = await github.json<GhPrViewData>(session.cwd, viewArgs, signal, {
+			repoProvided: Boolean(resolvedRepo),
+		});
+	} catch {
+		// Best-effort summary; PR update already succeeded.
+	}
+
+	const prNumber = prView?.number ?? targetNumber;
+	const headerTitle = prView?.title ?? title ?? pr;
+	const header = `# Updated Pull Request #${prNumber}: ${headerTitle}`;
+	const lines: string[] = [header, ""];
+	pushLine(lines, "URL", prView?.url);
+	pushLine(lines, "State", prView?.state ?? state?.toUpperCase());
+	pushLine(lines, "Draft", prView?.isDraft ?? draft);
+	pushLine(lines, "Base", prView?.baseRefName ?? base);
+	pushLine(lines, "Head", prView?.headRefName);
+	pushLine(lines, "Labels", formatLabels(prView?.labels));
+	return buildTextResult(lines.join("\n").trim(), prView?.url);
 }

@@ -110,13 +110,26 @@ export function validateServerName(name: string): string | undefined {
  * @throws Error if server name already exists or validation fails
  */
 export async function addMCPServer(filePath: string, name: string, config: MCPServerConfig): Promise<void> {
-	// Validate server name
+	await putMCPServer(filePath, name, config, false);
+}
+
+/**
+ * Update an existing MCP server in a config file.
+ * If the server doesn't exist, this will add it.
+ *
+ * @throws Error if validation fails
+ */
+export async function updateMCPServer(filePath: string, name: string, config: MCPServerConfig): Promise<void> {
+	await putMCPServer(filePath, name, config, true);
+}
+
+/** Validates `name` and `config`, then writes the entry; `replace: false` rejects a name the file already holds. */
+async function putMCPServer(filePath: string, name: string, config: MCPServerConfig, replace: boolean): Promise<void> {
 	const nameError = validateServerName(name);
 	if (nameError) {
 		throw new Error(nameError);
 	}
 
-	// Validate the config
 	const errors = validateServerConfig(name, config);
 	if (errors.length > 0) {
 		throw new Error(`Invalid server config: ${errors.join("; ")}`);
@@ -127,45 +140,9 @@ export async function addMCPServer(filePath: string, name: string, config: MCPSe
 	// against cross-process writers sharing the same config file.
 	await withConfigLock(filePath, async () => {
 		const existing = await readMCPConfigFile(filePath);
-
-		// Check for duplicate name
-		if (existing.mcpServers?.[name]) {
+		if (!replace && existing.mcpServers?.[name]) {
 			throw new Error(`Server "${name}" already exists in ${filePath}`);
 		}
-
-		const updated: MCPConfigFile = {
-			...existing,
-			mcpServers: {
-				...existing.mcpServers,
-				[name]: config,
-			},
-		};
-		await writeMCPConfigFile(filePath, updated);
-	});
-}
-
-/**
- * Update an existing MCP server in a config file.
- * If the server doesn't exist, this will add it.
- *
- * @throws Error if validation fails
- */
-export async function updateMCPServer(filePath: string, name: string, config: MCPServerConfig): Promise<void> {
-	// Validate server name
-	const nameError = validateServerName(name);
-	if (nameError) {
-		throw new Error(nameError);
-	}
-
-	// Validate the config
-	const errors = validateServerConfig(name, config);
-	if (errors.length > 0) {
-		throw new Error(`Invalid server config: ${errors.join("; ")}`);
-	}
-
-	// Serialize the read-modify-write (see addMCPServer).
-	await withConfigLock(filePath, async () => {
-		const existing = await readMCPConfigFile(filePath);
 
 		const updated: MCPConfigFile = {
 			...existing,
@@ -296,7 +273,8 @@ export async function setServerForceEnabled(filePath: string, name: string, forc
 /** Paths and target state for toggling one MCP server across known config files. */
 export interface SetMcpServerEnabledOptions {
 	userPath: string;
-	projectPath: string;
+	/** Omit when project MCP config is disabled so an ignored project file is never written. */
+	projectPath?: string;
 	/**
 	 * Absolute path to the loaded row's source mcp.json. Provide ONLY for
 	 * formats this codebase owns (native `.omp/mcp.json` and `mcp-json`
