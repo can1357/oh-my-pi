@@ -59,6 +59,7 @@ type Identity = (libc::dev_t, libc::ino_t);
 
 /// Removes the directory `path` and everything below it, as
 /// `std::fs::remove_dir_all` does; a symbolic link `path` is removed itself.
+/// As there, an entry another process removes meanwhile counts as removed.
 pub(crate) fn remove_dir_all(path: &Path) -> io::Result<()> {
 	let (Some(name), parent) = (path.file_name(), path.parent()) else {
 		// `/`, `..` or an empty path: no name in a parent stands for it.
@@ -81,7 +82,7 @@ pub(crate) fn remove_dir_all(path: &Path) -> io::Result<()> {
 		return unlinkat(&parent, &name, 0);
 	};
 	empty(top)?;
-	unlinkat(&parent, &name, libc::AT_REMOVEDIR)
+	remove_entry(&parent, &name, libc::AT_REMOVEDIR)
 }
 
 /// What a test runs while a subdirectory is entered, with its name.
@@ -133,7 +134,7 @@ fn empty(top: OwnedFd) -> io::Result<()> {
 					pending = list_and_unlink_files(&current)?;
 				},
 				// Replaced by a symbolic link or a file since it was listed.
-				Ok(None) => unlink_entry(&current, &child)?,
+				Ok(None) => remove_entry(&current, &child, 0)?,
 				Err(err) if err.raw_os_error() == Some(libc::ENOENT) => {},
 				Err(err) => return Err(err),
 			}
@@ -150,7 +151,7 @@ fn empty(top: OwnedFd) -> io::Result<()> {
 			));
 		}
 		drop(current);
-		unlinkat(&up, &level.name, libc::AT_REMOVEDIR)?;
+		remove_entry(&up, &level.name, libc::AT_REMOVEDIR)?;
 		current = up;
 		pending = level.parent_pending;
 	}
@@ -185,10 +186,10 @@ fn enter(dir: &OwnedFd, name: &CStr) -> io::Result<Option<OwnedFd>> {
 	Ok(Some(entered))
 }
 
-/// Removes the entry `name` of `dir`, which is no directory; one already gone
-/// is removed.
-fn unlink_entry(dir: &OwnedFd, name: &CStr) -> io::Result<()> {
-	match unlinkat(dir, name, 0) {
+/// Removes the entry `name` of `dir` with `unlinkat` and `flags`; one already
+/// gone, as another remover may have taken it, counts as removed.
+fn remove_entry(dir: &OwnedFd, name: &CStr, flags: libc::c_int) -> io::Result<()> {
+	match unlinkat(dir, name, flags) {
 		Err(err) if err.raw_os_error() != Some(libc::ENOENT) => Err(err),
 		_ => Ok(()),
 	}
@@ -226,7 +227,7 @@ fn list_and_unlink_files(dir: &OwnedFd) -> io::Result<Vec<CString>> {
 		if is_dir {
 			subdirs.push(name);
 		} else {
-			unlink_entry(dir, &name)?;
+			remove_entry(dir, &name, 0)?;
 		}
 	}
 	Ok(subdirs)
@@ -249,23 +250,59 @@ fn read_all(stream: *mut libc::DIR, entries: &mut Vec<(CString, u8)>) -> io::Res
 			};
 		}
 		// SAFETY: `readdir` returned a valid entry whose name is NUL-terminated.
-		let (name, d_type) = unsafe { (CStr::from_ptr((*entry).d_name.as_ptr()), (*entry).d_type) };
+		let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
 		if name.to_bytes() != b"." && name.to_bytes() != b".." {
-			entries.push((name.to_owned(), d_type));
+			entries.push((name.to_owned(), d_type(entry)));
 		}
 	}
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+/// The `d_type` of `entry`, which `readdir` just returned.
+#[cfg(not(any(target_os = "illumos", target_os = "solaris", target_os = "haiku")))]
+const fn d_type(entry: *const libc::dirent) -> u8 {
+	// SAFETY: `entry` stays valid until its stream is read again.
+	unsafe { (*entry).d_type }
+}
+
+/// `DT_UNKNOWN`: the `dirent` of these systems has no `d_type`, so every
+/// entry is looked up.
+#[cfg(any(target_os = "illumos", target_os = "solaris", target_os = "haiku"))]
+const fn d_type(_: *const libc::dirent) -> u8 {
+	libc::DT_UNKNOWN
+}
+
+// This thread's errno location, under the name the `libc` crate declares for
+// each system. On a Unix system missing here the build fails until its name
+// is added.
+
+#[cfg(any(target_os = "linux", target_os = "dragonfly"))]
 fn errno() -> *mut libc::c_int {
 	// SAFETY: returns this thread's errno location.
 	unsafe { libc::__errno_location() }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(any(target_os = "android", target_os = "netbsd", target_os = "openbsd"))]
+fn errno() -> *mut libc::c_int {
+	// SAFETY: returns this thread's errno location.
+	unsafe { libc::__errno() }
+}
+
+#[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
 fn errno() -> *mut libc::c_int {
 	// SAFETY: returns this thread's errno location.
 	unsafe { libc::__error() }
+}
+
+#[cfg(any(target_os = "illumos", target_os = "solaris"))]
+fn errno() -> *mut libc::c_int {
+	// SAFETY: returns this thread's errno location.
+	unsafe { libc::___errno() }
+}
+
+#[cfg(target_os = "haiku")]
+fn errno() -> *mut libc::c_int {
+	// SAFETY: returns this thread's errno location.
+	unsafe { libc::_errnop() }
 }
 
 fn unlinkat(dir: &OwnedFd, name: &CStr, flags: libc::c_int) -> io::Result<()> {
@@ -435,6 +472,49 @@ mod tests {
 		remove_dir_all(&base).unwrap();
 	}
 
+	/// Another remover on the same tree, such as a second `rm -rf` or a
+	/// cleanup of the same directory, takes a directory this removal has
+	/// entered and emptied before this removal removes it. As with
+	/// `std::fs::remove_dir_all`, the removal succeeds; it used to fail with
+	/// `NotFound` once the tree was gone.
+	#[test]
+	fn a_directory_another_remover_takes_counts_as_removed() {
+		let base = scratch("raced-dir");
+		let top = base.join("top");
+		fs::create_dir_all(top.join("a/b")).unwrap();
+		let a = top.join("a");
+		BEFORE_ENTER.set(Some(Box::new(move |name| {
+			if name.to_bytes() == b"b" {
+				fs::remove_dir_all(&a).unwrap();
+			}
+		})));
+		let removed = remove_dir_all(&top);
+		BEFORE_ENTER.set(None);
+		removed.unwrap();
+		assert!(!top.exists());
+		remove_dir_all(&base).unwrap();
+	}
+
+	/// The same for the top: another remover takes the whole tree once this
+	/// removal has listed the top, and the removal succeeds.
+	#[test]
+	fn a_top_another_remover_takes_counts_as_removed() {
+		let base = scratch("raced-top");
+		let top = base.join("top");
+		fs::create_dir_all(top.join("a")).unwrap();
+		let whole = top.clone();
+		BEFORE_ENTER.set(Some(Box::new(move |name| {
+			if name.to_bytes() == b"a" {
+				fs::remove_dir_all(&whole).unwrap();
+			}
+		})));
+		let removed = remove_dir_all(&top);
+		BEFORE_ENTER.set(None);
+		removed.unwrap();
+		assert!(!top.exists());
+		remove_dir_all(&base).unwrap();
+	}
+
 	/// The variable that names the one test a process [`unprivileged`]
 	/// started is to run.
 	#[cfg(target_os = "linux")]
@@ -446,6 +526,10 @@ mod tests {
 	/// one runs as root (root reads a directory whatever its mode), waits for
 	/// it, fails unless it ran that test and the test passed, and returns
 	/// `false`. The test is named by its libtest thread.
+	///
+	/// This is omp-builtins' `own_process`
+	/// (`crates/builtins/src/own_process.rs`) with the uid and gid dropped; a
+	/// change to one belongs in both.
 	#[cfg(target_os = "linux")]
 	fn unprivileged() -> bool {
 		use std::os::unix::process::CommandExt as _;

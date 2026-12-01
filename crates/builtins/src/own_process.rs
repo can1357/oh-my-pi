@@ -22,6 +22,10 @@ const OWN_PROCESS: &str = "OMP_BUILTINS_TEST_OWN_PROCESS";
 /// The test is named by its thread: libtest runs each test on a thread named
 /// after the test's whole path (`locale::tests::name`). Call this first, on
 /// that thread.
+///
+/// omp-vfs's `remove_tree` tests hold a copy that also drops the uid and gid
+/// (`unprivileged` in `crates/vfs/src/native/remove_tree.rs`); a change to
+/// one belongs in both.
 pub(crate) fn own_process() -> bool {
 	let current = std::thread::current();
 	let test = current

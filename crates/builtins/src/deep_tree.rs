@@ -144,7 +144,7 @@ pub(crate) fn limit_descriptors(limit: libc::rlim_t) {
 
 #[cfg(unix)]
 mod tests {
-	use std::{fs, path::Path};
+	use std::path::Path;
 
 	/// A chain of `depth` directories `d` below `root/deep`, a file at each
 	/// level.
@@ -153,30 +153,20 @@ mod tests {
 	}
 
 	/// Under an open-file limit of 32 the host filesystem removes a chain of
-	/// 100 levels, where `std::fs::remove_dir_all` runs out of descriptors
-	/// and leaves the chain behind. It runs in a process of its own, since the
-	/// limit belongs to the whole process.
+	/// 100 levels, which a walk that holds one descriptor per level cannot:
+	/// such a removal would fail with "Too many open files" and leave the
+	/// chain behind. It runs in a process of its own, since the limit belongs
+	/// to the whole process.
 	#[test]
 	fn removes_a_chain_deeper_than_the_descriptor_limit() {
 		if !crate::own_process::own_process() {
 			return;
 		}
-		let ours = super::tempdir();
-		chain(ours.path(), 100);
-		let stds = super::tempdir();
-		chain(stds.path(), 100);
-		let limit = libc::rlimit { rlim_cur: 32, rlim_max: 32 };
-		// SAFETY: a plain setrlimit of this process, which no other test shares.
-		assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) }, 0);
-
-		let std_removal = fs::remove_dir_all(stds.path().join("deep"));
-		assert_eq!(std_removal.map_err(|e| e.raw_os_error()), Err(Some(libc::EMFILE)), "the premise");
-		assert!(stds.path().join("deep").exists());
-
-		let host = omp_vfs::BlockingFs::native();
-		host.remove_dir_all(ours.path().join("deep")).unwrap();
-		assert!(!ours.path().join("deep").exists());
-		host.remove_dir_all(stds.path().join("deep")).unwrap();
-		assert!(!stds.path().join("deep").exists());
+		let dir = super::tempdir();
+		chain(dir.path(), 100);
+		super::limit_descriptors(32);
+		let deep = dir.path().join("deep");
+		omp_vfs::BlockingFs::native().remove_dir_all(&deep).unwrap();
+		assert!(!deep.exists());
 	}
 }
