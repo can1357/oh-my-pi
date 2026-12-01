@@ -123,8 +123,14 @@ function startSession(sessionManager: SessionManager, model: Model): harness.Tes
 	return harness.createTestSession({ model, sessionManager, registry, mock, agent: { convertToLlm } });
 }
 
-/** Seeds a GPT-rendered archive (`summary` replaces its summary, as an extension may) and starts `model` on it. */
-async function setup(model: Model, summary?: string, sessionManager = SessionManager.inMemory()): Promise<Reader> {
+/** Seeds an archive rendered under `archiveModel` (`summary` replaces its summary, as an extension may) and starts
+ *  `model` on it. */
+async function setup(
+	model: Model,
+	summary?: string,
+	sessionManager = SessionManager.inMemory(),
+	archiveModel = gpt,
+): Promise<Reader> {
 	const keptId = sessionManager.appendMessage({ role: "user", content: "Kept turn.", timestamp: Date.now() });
 	const filler = "the quick brown fox jumps over the lazy dog. ".repeat(20);
 	const messagesToSummarize = Array.from({ length: 40 }, (_, i): Message[] => [
@@ -137,7 +143,7 @@ async function setup(model: Model, summary?: string, sessionManager = SessionMan
 	const fileOps = snapcompact.createFileOps();
 	const rendered = await snapcompact.compact(
 		{ firstKeptEntryId: keptId, messagesToSummarize, turnPrefixMessages: [], tokensBefore: 100_000, fileOps },
-		{ model: gpt },
+		{ model: archiveModel },
 	);
 	const archive = snapcompact.getPreservedArchive(rendered.preserveData)!;
 	expect(archive.frames.length).toBeGreaterThan(0);
@@ -258,43 +264,90 @@ describe("snapcompact archive read by another model", () => {
 	});
 
 	it.each([
-		["a model that reads another frame shape best", gemini],
+		["a model that reads another frame shape best", gpt, gemini],
+		// Equal 192x192 grids at another edge, read after a cached scan by the same model id configured differently.
 		[
 			"the same model configured to read another frame shape",
-			{ ...gpt, snapcompactShape: { variant: "8on22-bw", frameSize: 1024 } },
+			{ ...gpt, snapcompactShape: { variant: "6x6u-bw", frameSize: 1152 } },
+			{ ...gpt, snapcompactShape: { variant: "8x8u-bw", frameSize: 1536 } },
 		],
-	] as const)("re-renders the archive for %s, and sends the original frames after a switch back", async (_, model) => {
+	] as const)(
+		"re-renders the archive for %s, and sends the original frames after a switch back",
+		async (_, archiveModel, model) => {
+			const reader = await setup(archiveModel, undefined, undefined, archiveModel);
+			const edge = snapcompact.resolveShape(model).frameSize;
+			expect(edge).not.toBe(snapcompact.resolveShape(archiveModel).frameSize);
+			// PNG IHDR width: the frame edge (a frame's height stops at its last grid row).
+			const expectEdge = (images: string[]) => {
+				expect(images.length).toBeGreaterThan(0);
+				expect(images.map(data => Buffer.from(data, "base64").readUInt32BE(16))).toEqual(images.map(() => edge));
+			};
+			// The compacting model's own scan of the live context is cached first.
+			await turn(reader, undefined, { contains: [REASONING], frames: "original" });
+
+			// The switch itself swaps the re-rendered frames into the live context, before any call.
+			await reader.session.setModel(model);
+			expectEdge(requestContent(convertToLlm(reader.session.agent.state.messages)).images);
+			await reader.session.prompt("Continue.");
+			const { text, images } = requestContent(reader.mock.calls.at(-1)?.context.messages);
+			expectText(text, ["¶think:", REASONING]);
+			expectEdge(images);
+			expectOriginalIntact(reader);
+
+			await turn(reader, archiveModel, { contains: [REASONING], frames: "original" });
+		},
+	);
+
+	it("keeps reasoning from an alias that newly points at Claude after a side request warmed it under GPT", async () => {
 		const reader = await setup(gpt);
-		const edge = snapcompact.resolveShape(model).frameSize;
-		expect(edge).not.toBe(snapcompact.resolveShape(gpt).frameSize);
-		// PNG IHDR width: the frame edge (a frame's height stops at its last grid row).
-		const expectEdge = (images: string[]) => {
-			expect(images.length).toBeGreaterThan(0);
-			expect(images.map(data => Buffer.from(data, "base64").readUInt32BE(16))).toEqual(images.map(() => edge));
+		const alias: Model = {
+			...getBundledModel("openrouter", "anthropic/claude-opus-4.6")!,
+			id: "alias",
+			snapcompactShape: { variant: "8on22-bw", frameSize: 1024 },
 		};
-		// GPT's own scan of the live context is cached first.
-		await turn(reader, undefined, { contains: [REASONING], frames: "original" });
 
-		// The switch itself swaps the re-rendered frames into the live context, before any call.
-		await reader.session.setModel(model);
-		expectEdge(requestContent(convertToLlm(reader.session.agent.state.messages)).images);
-		await reader.session.prompt("Continue.");
-		const { text, images } = requestContent(reader.mock.calls.at(-1)?.context.messages);
-		expectText(text, ["¶think:", REASONING]);
-		expectEdge(images);
-		expectOriginalIntact(reader);
-
-		await turn(reader, gpt, { contains: [REASONING], frames: "original" });
+		expect(await sideRequestText(reader.session, { ...alias, requestModelId: "openai/gpt-5.4" })).toContain(
+			REASONING,
+		);
+		const forClaude = await sideRequestText(reader.session, {
+			...alias,
+			requestModelId: "anthropic/claude-opus-4.6",
+		});
+		expectText(forClaude, [], NO_REASONING);
 	});
 
-	it("sends a model that reads another frame shape the frames it has when no installed font covers the archive", async () => {
-		const reader = await setup(gpt);
-		vi.spyOn(snapcompact, "scanRenderability").mockReturnValue({ isSafe: false, unrenderableRatio: 1 });
-		const render = vi.spyOn(snapcompact, "compact");
+	it.each([
+		["no installed font covers it", (capacity: number) => "abcd0123\u0378".repeat(4 * capacity)],
+		[
+			"its frames would hold the glyphs no font covers",
+			(capacity: number) =>
+				`${"abcd0123".repeat((35 * capacity) / 8)}${"\u0378".repeat(capacity / 2)}${"abcd0123".repeat(capacity / 8)}`,
+		],
+	])(
+		"sends a model that reads another frame shape the archive as text within its window share when %s",
+		async (_, source) => {
+			const reader = await setup(gpt);
+			// Two frames of this shape fit the window's archive share (0.6 of the compaction threshold, less the text edges).
+			const model: Model = {
+				...gemini,
+				snapcompactShape: { variant: "8on22-bw", frameSize: 1024 },
+				contextWindow: 50_000,
+			};
+			// The source as kept where an installed font covered it, so the frames were drawn there.
+			const text = source(snapcompact.geometry(snapcompact.resolveShape(model)).capacity);
+			const entry = reader.sessionManager.getBranch().findLast(entry => entry.type === "compaction");
+			if (entry?.type !== "compaction") throw new Error("Expected a compaction entry");
+			(entry.preserveData![snapcompact.PRESERVE_KEY] as snapcompact.Archive).text = text;
 
-		await turn(reader, gemini, { contains: [REASONING], frames: "original" });
-		expect(render).not.toHaveBeenCalled();
-	});
+			const { text: sent, images } = requestContent(
+				await reader.session.convertMessagesToLlm(reader.session.messages, undefined, model),
+			);
+			expect(images).toEqual([]);
+			expect(sent).toContain(OMITTED);
+			expect(reader.session.agent.tokenizer.countTokens(sent)).toBeLessThan(50_000 * 0.6);
+			expect(storedArchive(reader.sessionManager).archive.text).toBe(text);
+		},
+	);
 
 	it("keeps both ends of an archive's text that would crowd a small window, and all of it in a large one", async () => {
 		const reader = await setup({ ...deepseek, contextWindow: 20_000 });

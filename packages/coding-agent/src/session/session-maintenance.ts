@@ -5761,23 +5761,25 @@ export class SessionMaintenance {
 		return { summary: snapcompact.viewSummary(entry.summary, result.summary, !includeThinking), archive: rendered };
 	}
 
-	/** What decides `model`'s re-shaped views: its wire, identity, configured shape, the shape setting and its budgets. */
+	/** What decides `model`'s re-shaped views: its wire, identity, reasoning policy, configured shape, the shape
+	 *  setting and its budgets. */
 	#shapedViewKey(model: Model): string {
 		const shapeSetting = cfgSnapcompactShape.get(this.#host.settings);
-		return `reader|${model.api}|${model.provider}/${model.id}|${JSON.stringify(model.snapcompactShape ?? null)}|${shapeSetting}|${this.#archiveTextBudget(model)}|${snapcompact.frameDataBytesBudget(model)}|${snapcompact.providerFrameBudget(model)}`;
+		return `reader|${model.api}|${model.provider}/${model.id}|${snapcompact.readerIncludesThinking(model)}|${JSON.stringify(model.snapcompactShape ?? null)}|${shapeSetting}|${this.#archiveTextBudget(model)}|${snapcompact.frameDataBytesBudget(model)}|${snapcompact.providerFrameBudget(model)}`;
 	}
 
 	/**
-	 * `entry`'s archive re-rendered from its kept source in the frame shape
-	 * `model` reads best ({@link snapcompact.resolveShapeForText}), at most the
-	 * frames its budgets and its archive share of the window hold, when the
-	 * frames it would otherwise read (`shown`, else the original) are drawn in
-	 * another shape. `undefined` when they are not, when the archive keeps no
-	 * whole source (none, or one older persistence cut short: re-rendering it
-	 * would drop history the frames hold), when not one frame fits the window
-	 * share (the frames stay, as for a reader of their shape), or when
-	 * {@link #renderViewInShape} draws nothing. Rendered once per shape, frame
-	 * cap and reasoning policy; decided once per {@link #shapedViewKey}.
+	 * `entry`'s archive as `model` reads it after re-rendering it from its kept
+	 * source in the frame shape it reads best ({@link snapcompact.resolveShapeForText}),
+	 * at most the frames its budgets and its archive share of the window hold,
+	 * when the frames it would otherwise read (`shown`, else the original) are
+	 * drawn in another shape ({@link #renderViewInShape}). `undefined` when they
+	 * are not, when the archive keeps no whole source (none, or one older
+	 * persistence cut short: re-rendering it would drop history the frames
+	 * hold), when not one frame fits the window share (the frames stay, as for
+	 * a reader of their shape), or when the render fails. Rendered once per
+	 * shape, frame cap and reasoning policy; decided once per
+	 * {@link #shapedViewKey}.
 	 */
 	async #viewInShape(
 		entry: CompactionEntry,
@@ -5793,17 +5795,24 @@ export class SessionMaintenance {
 		let view = views.get(readerKey);
 		if (!view) {
 			const archive = snapcompact.getPreservedArchive(entry.preserveData)!;
-			// A source older persistence cut short lost its newest end, which the frames still hold.
-			const archiveText =
+			// The legend declares reasoning scopes only when the reader keeps them and the archive has them.
+			const includeThinking =
+				snapcompact.readerIncludesThinking(model) && snapcompact.archiveIncludesThinking(entry.summary, archive);
+			// What the re-render draws, as compaction builds it for this reader. A source older persistence cut
+			// short lost its newest end, which the frames still hold.
+			const source =
 				archive.text && !isPersistenceTruncatedString(archive.text)
-					? snapcompact.archiveSourceText(archive)
+					? snapcompact.renderabilityProbeText("", entry.preserveData, entry.summary, includeThinking)
 					: undefined;
-			const shape = archiveText
-				? snapcompact.resolveShapeForText(archiveText, model, cfgSnapcompactShape.get(this.#host.settings))
+			const shape = source
+				? snapcompact.resolveShapeForText(source, model, cfgSnapcompactShape.get(this.#host.settings))
 				: undefined;
 			const textBudget = this.#archiveTextBudget(model);
 			const maxFrames =
-				shape && !snapcompact.archiveInShape(shown ?? archive, shape, model)
+				shape &&
+				!snapcompact.archiveInShape(shown ?? archive, shape, model, data =>
+					this.#host.sessionManager.resolveFrameData(data),
+				)
 					? Math.min(
 							this.#snapcompactFrameHardCap(shape, model),
 							textBudget === undefined
@@ -5814,16 +5823,13 @@ export class SessionMaintenance {
 									),
 						)
 					: 0;
-			if (!archiveText || !shape || maxFrames < 1) {
+			if (!source || !shape || maxFrames < 1) {
 				view = Promise.resolve(null);
 			} else {
-				// The legend declares reasoning scopes only when the reader keeps them and the archive has them.
-				const includeThinking =
-					snapcompact.readerIncludesThinking(model) && snapcompact.archiveIncludesThinking(entry.summary, archive);
 				const renderKey = `render|${includeThinking}|${maxFrames}|${JSON.stringify(shape)}`;
 				view = views.get(renderKey);
 				if (!view) {
-					view = this.#renderViewInShape(entry, archiveText, model, maxFrames, includeThinking);
+					view = this.#renderViewInShape(entry, source, model, maxFrames, includeThinking);
 					views.set(renderKey, view);
 				}
 			}
@@ -5841,20 +5847,26 @@ export class SessionMaintenance {
 	}
 
 	/**
-	 * {@link #rerenderedView} for {@link #viewInShape}, or `null`, which leaves
-	 * the reader the frames it has, when no installed font covers `archiveText`
-	 * (compaction would not draw it either) or the render fails.
+	 * {@link #rerenderedView} for {@link #viewInShape}. Compaction draws no
+	 * frames of a `source` no installed font covers, and a render whose
+	 * planned frames fail their font fit comes back without frames: either way
+	 * the reader reads the archive as text within its budget
+	 * ({@link #viewWithoutFrames}). `null`, leaving the reader the frames it
+	 * has, when the render fails.
 	 */
 	async #renderViewInShape(
 		entry: CompactionEntry,
-		archiveText: string,
+		source: string,
 		model: Model,
 		maxFrames: number,
 		includeThinking: boolean,
 	): Promise<snapcompact.ArchiveView | null> {
 		try {
-			if (!snapcompact.scanRenderability(archiveText).isSafe) return null;
-			return await this.#rerenderedView(entry, model, maxFrames, includeThinking);
+			const view = snapcompact.scanRenderability(source).isSafe
+				? await this.#rerenderedView(entry, model, maxFrames, includeThinking)
+				: undefined;
+			if (view && view.archive.frames.length > 0) return view;
+			return this.#viewWithoutFrames(entry, archiveReader(model), model) ?? null;
 		} catch (error) {
 			logger.warn("Snapcompact archive render in the reader's frame shape failed; sending the frames it has", {
 				error: error instanceof Error ? error.message : String(error),
