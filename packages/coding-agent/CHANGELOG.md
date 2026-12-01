@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Bash `pgrep -f`, `pkill -f` and `pidwait -f` match a process with no command line, such as a zombie, by its name as the system tools do, and `pgrep -a` prints that name ([#21335](https://github.com/can1357/oh-my-pi/pull/21335) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.1] - 2026-12-01
 
 ### Added
