@@ -890,10 +890,12 @@ const KILL_CAP: usize = 32;
 ///
 /// `targets` counts the selected processes it may signal, `spared` the
 /// unselected ones; omp's own process chain counts as neither, since `pkill`
-/// never signals it. Refused: more than [`KILL_CAP`] targets, or more than one
-/// target and none spared. That selection is every process this shell may
-/// signal, which no criteria mean (`pkill -f 'a||b'` on glibc, `pkill -f .`,
-/// `pkill -u $USER`); the `kill` builtin refuses `kill -1` the same way.
+/// never signals it, and neither does a zombie or, under `-f`, a process
+/// without a command line ([`guard_counts`]). Refused: more than
+/// [`KILL_CAP`] targets, or more than one target and none spared. That
+/// selection is every process this shell may signal, which no criteria mean
+/// (`pkill -f 'a||b'` on glibc, `pkill -f .`, `pkill -u $USER`); the `kill`
+/// builtin refuses `kill -1` the same way.
 fn kill_refusal(targets: usize, spared: usize) -> Option<String> {
 	if targets > KILL_CAP {
 		return Some(format!(
@@ -907,6 +909,18 @@ fn kill_refusal(targets: usize, spared: usize) -> Option<String> {
 			 or signal exact PIDs"
 		)
 	})
+}
+
+/// Whether [`kill_refusal`] counts a process this shell may signal, from
+/// whether it is a zombie, whether `-f` is given, and whether it has any
+/// arguments.
+///
+/// A zombie has exited, so no signal has an effect on it. Under `-f` a process
+/// without arguments (a zombie, a process in the middle of `exec` or of its
+/// exit, a Linux kernel thread) is one the pattern cannot be checked against,
+/// so `-f` not matching it says nothing of what the criteria spare.
+fn guard_counts(zombie: bool, full: bool, has_args: bool) -> bool {
+	!zombie && (!full || has_args)
 }
 
 /// Selects the processes matching `options`, and resolves the host chain from the
@@ -980,11 +994,13 @@ fn select_processes(
 		if forbidden.contains(&process.pid()) {
 			continue;
 		}
+		// Read once under `-f`: the patterns match its arguments joined, and the
+		// guard asks whether it has any ([`guard_counts`]).
+		let args = (options.full && (guard || !patterns.is_empty())).then(|| process.args());
 		let pattern_matches = patterns.is_empty() || {
-			let subject = if options.full {
-				process.args().join(" ")
-			} else {
-				process.match_name()
+			let subject = match &args {
+				Some(args) => args.join(" "),
+				None => process.match_name(),
 			};
 			patterns.iter().any(|pattern| pattern.is_match(&subject))
 		};
@@ -1019,28 +1035,30 @@ fn select_processes(
 				.is_none_or(|age| process.age().is_some_and(|process_age| process_age >= age))
 			&& (options.states.is_empty() || options.states.contains(&process.state()));
 		let matches = pattern_matches && selectors_match;
+		let has_args = args.is_some_and(|args| !args.is_empty());
+		let counted = guard
+			&& !host.blocks(process.pid())
+			&& may_signal(&process)
+			&& guard_counts(process.is_zombie(), options.full, has_args);
 		if matches != options.invert {
-			selected.push(process);
-		} else if guard && !host.blocks(process.pid()) && may_signal(&process) {
+			selected.push((process, counted));
+		} else if counted {
 			spared += 1;
 		}
 	}
-	selected.sort_by_key(|process| (process.start_time(), process.pid()));
+	selected.sort_by_key(|(process, _)| (process.start_time(), process.pid()));
 	if options.newest {
 		selected = selected.into_iter().next_back().into_iter().collect();
 	} else if options.oldest {
 		selected.truncate(1);
 	}
 	if guard {
-		let targets = selected
-			.iter()
-			.filter(|process| !host.blocks(process.pid()) && may_signal(process))
-			.count();
+		let targets = selected.iter().filter(|(_, counted)| *counted).count();
 		if let Some(refusal) = kill_refusal(targets, spared) {
 			return Err(refusal);
 		}
 	}
-	Ok((selected, host))
+	Ok((selected.into_iter().map(|(process, _)| process).collect(), host))
 }
 
 fn parse_states(value: &str, target: &mut HashSet<char>) -> std::result::Result<(), (u8, String)> {
@@ -1099,6 +1117,21 @@ mod tests {
 		// A lone process is not "every process", even with none spared.
 		assert_eq!(kill_refusal(1, 0), None);
 		assert_eq!(kill_refusal(2, 1), None);
+	}
+
+	#[test]
+	fn the_guard_counts_neither_a_zombie_nor_an_unread_command_line() {
+		// (zombie, -f, has arguments). A zombie has exited: no signal reaches it,
+		// `-f` or not, with arguments or without.
+		assert!(!guard_counts(true, false, true));
+		assert!(!guard_counts(true, true, false));
+		assert!(!guard_counts(true, true, true));
+		// A live process without arguments (in the middle of `exec` or of its
+		// exit, or a kernel thread): `-f` cannot check it, its name can.
+		assert!(!guard_counts(false, true, false));
+		assert!(guard_counts(false, false, false));
+		// A live process with arguments, which `-f` checks.
+		assert!(guard_counts(false, true, true));
 	}
 
 	#[cfg(windows)]
