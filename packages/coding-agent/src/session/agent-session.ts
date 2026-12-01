@@ -1605,6 +1605,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#admittedSubmissionsSettled: PromiseWithResolvers<void> | undefined;
 	/** Steers accepted but still being prepared (mentions, images) before they reach the agent queue. */
 	readonly #preparingSteers = new Set<Promise<void>>();
+	/** Ordinary prompts that can take idle deliveries before dispatch. Unlike general admission,
+	 *  this excludes local commands, which may be waiting for a delivery's receipt. */
+	readonly #idleDeliveryPromptClaims = new Set<Promise<void>>();
 	#promptGeneration = 0;
 	// abort() can finish in a message_end listener before queued settle work runs.
 	#activeAgentPromptGeneration = this.#promptGeneration;
@@ -2082,15 +2085,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Closes the idle delivery window: held IRC wakes start a turn that takes the queued yield
 	 * deliveries along; without any, or when the wake starts no turn, the yield queue's idle
-	 * flush starts it, under `signal`, the window task's. Input admitted meanwhile goes first instead: its prompt takes
+	 * flush starts it, under `signal`, the window task's. A prompt admitted meanwhile goes first instead: it takes
 	 * everything along ({@link #foldIdleDeliveriesIntoPrompt}), and what it leaves is delivered once it settles.
 	 */
 	async #closeIdleDeliveryWindow(signal: AbortSignal): Promise<void> {
 		const flushYield = this.#idleYieldFlush;
 		this.#idleYieldFlush = undefined;
-		if (this.hasAdmittedSubmission) {
+		if (this.#idleDeliveryPromptClaims.size > 0) {
 			if (flushYield) this.yieldQueue.cancelIdleFlushScheduling();
-			void this.waitForAdmittedSubmissions().then(() => {
+			void Promise.all(this.#idleDeliveryPromptClaims).then(() => {
 				this.#resumeStrandedIrcAsides();
 				this.yieldQueue.requestIdleFlush();
 			});
@@ -2186,11 +2189,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						discardRecordReceipts(wakeRecords, new Error(RECORDS_LEFT_WITH_DISPOSED_SESSION));
 						return;
 					}
-					if (this.hasAdmittedSubmission) {
-						// Input admitted during the compaction goes first. Prompt setup folds pending IRC
+					if (this.#idleDeliveryPromptClaims.size > 0) {
+						// An ordinary prompt admitted during compaction goes first. Its setup folds pending IRC
 						// into its turn; whatever is still pending once it settles wakes as usual.
 						this.#irc.queueAside(wakeRecords);
-						await this.waitForAdmittedSubmissions();
+						await Promise.all(this.#idleDeliveryPromptClaims);
 						this.#resumeStrandedIrcAsides();
 						return;
 					}
@@ -2312,7 +2315,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 				// An admitted prompt takes these wakes and the queued background deliveries. Release the bracket
 				// without waiting for that prompt: it may be waiting for the bracket to drain.
-				if (this.hasAdmittedSubmission) {
+				if (this.#idleDeliveryPromptClaims.size > 0) {
 					this.#irc.queueIdleWake(records);
 					cededToSubmission = true;
 					return;
@@ -3112,7 +3115,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					}
 					if (
 						this.#sessionGeneration === sessionGeneration &&
-						(this.agent.state.isStreaming || this.hasAdmittedSubmission)
+						(this.agent.state.isStreaming || this.#idleDeliveryPromptClaims.size > 0)
 					) {
 						this.#irc.queueAside(messages);
 						return "deferred";
@@ -10015,6 +10018,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const claimEpoch = this.#inFlightEpoch;
 		this.#clientPromptInFlightCount++;
 		const followUps = this.#createPromptFollowUps(options?.followUps);
+		let idleDeliveryClaim: PromiseWithResolvers<void> | undefined;
+		const claimIdleDeliveries = () => {
+			// A streaming submission can queue behind the preparation rather than dispatch its own turn.
+			if (options?.synthetic || options?.attribution === "agent" || options?.streamingBehavior) return;
+			idleDeliveryClaim = Promise.withResolvers<void>();
+			this.#idleDeliveryPromptClaims.add(idleDeliveryClaim.promise);
+		};
 		try {
 			this.#rejectQueuedExtensionCommands(options?.followUps);
 			if (followUps) await this.#preparePromptFollowUps(followUps);
@@ -10024,17 +10034,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Locally handled commands and failed dispatches release that claim.
 			const release = await this.#maintenance.waitForMaintenanceCleanup();
 			const outcome: PromptDispatchOutcome = { sessionClaimed: false };
-			if (!release) return await this.#dispatchPrompt(text, options, submittedAt, outcome, followUps);
 			try {
-				return await this.#dispatchPrompt(text, options, submittedAt, outcome, followUps);
+				return await this.#dispatchPrompt(text, options, submittedAt, outcome, followUps, claimIdleDeliveries);
 			} finally {
-				release(outcome.sessionClaimed);
+				release?.(outcome.sessionClaimed);
 			}
 		} catch (error) {
 			// Setup threw before the prompt went live: its follow-ups go back with it.
 			if (followUps?.held) this.#reportDroppedPrompt(text, options, followUps);
 			throw error;
 		} finally {
+			if (idleDeliveryClaim) {
+				this.#idleDeliveryPromptClaims.delete(idleDeliveryClaim.promise);
+				idleDeliveryClaim.resolve();
+			}
 			if (claimEpoch === this.#inFlightEpoch) {
 				this.#clientPromptInFlightCount = Math.max(0, this.#clientPromptInFlightCount - 1);
 				// Dropped after the settle wake inside #endInFlight (this
@@ -10132,6 +10145,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		submittedAt: number,
 		outcome: PromptDispatchOutcome,
 		followUps: PromptFollowUps | undefined,
+		claimIdleDeliveries: () => void,
 	): Promise<boolean> {
 		const expandPromptTemplates = options?.expandPromptTemplates ?? true;
 		// Slash/custom-command handling below rewrites `text`; keep the original
@@ -10191,6 +10205,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				text = expandSlashCommand(text, this.#slashCommands);
 			}
 		}
+
+		// Local commands have returned above. A prompt on the direct path can take the
+		// records in #foldIdleDeliveriesIntoPrompt, after the delivery lets it through.
+		claimIdleDeliveries();
 
 		// Expand file-based prompt templates if requested
 		const templated = expandPromptTemplates ? expandPromptTemplate(text, [...this.#promptTemplates]) : text;
