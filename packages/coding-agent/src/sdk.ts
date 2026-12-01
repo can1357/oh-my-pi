@@ -390,7 +390,7 @@ import { ttsTool } from "./tools/tts";
 import { resolveActiveRepoContext } from "./utils/active-repo-context";
 import { EventBus } from "./utils/event-bus";
 import { normalizeProviderContextImagesForModel } from "./utils/image-loading";
-import { ImageDescriptions } from "./utils/image-vision-fallback";
+import { ImageDescriptions, shouldDescribeImagesForTextModel } from "./utils/image-vision-fallback";
 import { formatLocalCalendarDate } from "./utils/local-date";
 import { normalizePromptPath } from "./utils/prompt-path";
 import { buildNamedToolChoice } from "./utils/tool-choice";
@@ -4964,7 +4964,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				return replaceLlmImagesWithText(converted, "Image reading is disabled.");
 			}
 			const activeModel = agent?.state.model ?? model;
-			if (activeModel && !sendsImageInputOnWire(activeModel)) {
+			// Leave images in place when `images.describeForTextModels` will replace them in
+			// `transformProviderContext`. Stripping first leaves only the omitted placeholder,
+			// so this turn (and later ones) never see the vision description.
+			if (
+				activeModel &&
+				!sendsImageInputOnWire(activeModel) &&
+				!shouldDescribeImagesForTextModel(activeModel, settings)
+			) {
 				return replaceLlmImagesWithText(
 					converted,
 					"[image omitted: the active model does not support image input]",
