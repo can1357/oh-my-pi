@@ -1233,7 +1233,6 @@ pub struct BashExecutionMessage {
 	pub exit_code: Option<i64>,
 	pub images: Option<Vec<ImageContent>>,
 	pub meta: Option<Map<String, Value>>,
-	pub trace: Option<Value>,
 	pub exclude_from_context: Option<bool>,
 	/// Every key not decoded into a declared field.
 	pub extra: Map<String, Value>,
@@ -1266,9 +1265,6 @@ impl Serialize for BashExecutionMessage {
 		if let Some(value) = &self.meta {
 			map.serialize_entry("meta", value)?;
 		}
-		if let Some(value) = &self.trace {
-			map.serialize_entry("trace", value)?;
-		}
 		if let Some(value) = &self.exclude_from_context {
 			map.serialize_entry("excludeFromContext", value)?;
 		}
@@ -1282,7 +1278,6 @@ impl Serialize for BashExecutionMessage {
 				"exitCode" if self.exit_code.is_some() => continue,
 				"images" if self.images.is_some() => continue,
 				"meta" if self.meta.is_some() => continue,
-				"trace" if self.trace.is_some() => continue,
 				"excludeFromContext" if self.exclude_from_context.is_some() => continue,
 				_ => {}
 			}
@@ -1304,7 +1299,6 @@ impl<'de> Deserialize<'de> for BashExecutionMessage {
 			exit_code: take(&mut extra, "exitCode"),
 			images: take(&mut extra, "images"),
 			meta: take(&mut extra, "meta"),
-			trace: take(&mut extra, "trace"),
 			exclude_from_context: take(&mut extra, "excludeFromContext"),
 			extra,
 		})

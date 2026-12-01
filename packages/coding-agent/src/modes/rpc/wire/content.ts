@@ -153,7 +153,6 @@ export const messageDefs = {
 		truncated: "boolean",
 		"images?": "ImageContent[]",
 		"meta?": JSON_OBJECT,
-		"trace?": "unknown",
 		timestamp: "number",
 		"excludeFromContext?": "boolean",
 	},

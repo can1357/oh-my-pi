@@ -15,13 +15,11 @@ use crate::bash::{
 };
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct OutputOrigin {
-	segment:   Option<u32>,
-	command:   Option<CmdTag>,
-	u:         Option<u32>,
-	n:         Option<u32>,
-	t_ns:      u64,
-	/// Writer's stream when capture merged it into another `fd`.
-	origin_fd: Option<i32>,
+	segment: Option<u32>,
+	command: Option<CmdTag>,
+	u:       Option<u32>,
+	n:       Option<u32>,
+	t_ns:    u64,
 }
 
 impl OutputOrigin {
@@ -30,7 +28,6 @@ impl OutputOrigin {
 			&& self.command == other.command
 			&& self.u == other.u
 			&& self.n == other.n
-			&& self.origin_fd == other.origin_fd
 	}
 }
 
@@ -105,24 +102,21 @@ pub struct HistoryEvent {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OutputContributor {
 	/// Original callback timestamp, relative to the root `RunStart`.
-	pub t_ns:      u64,
+	pub t_ns:    u64,
 	/// Actual byte fragment (at most four bytes across all contributors).
-	pub bytes:     Vec<u8>,
+	pub bytes:   Vec<u8>,
 	/// Actual execution identity, absent only for shell-level output.
 	#[serde(skip_serializing_if = "Option::is_none")]
-	pub command:   Option<CmdTag>,
+	pub command: Option<CmdTag>,
 	/// Producer vproc, if known.
 	#[serde(skip_serializing_if = "Option::is_none")]
-	pub vpid:      Option<Vpid>,
+	pub vpid:    Option<Vpid>,
 	/// Snapshot unit index, if known.
 	#[serde(skip_serializing_if = "Option::is_none")]
-	pub u:         Option<u32>,
+	pub u:       Option<u32>,
 	/// Producer node, if known.
 	#[serde(skip_serializing_if = "Option::is_none")]
-	pub n:         Option<u32>,
-	/// Writer's stream when capture merged it into the entry's `fd`.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub origin_fd: Option<i32>,
+	pub n:       Option<u32>,
 }
 
 /// Owned, bounded copies of semantic event payloads.
@@ -189,10 +183,6 @@ pub enum HistoryData {
 		#[serde(serialize_with = "text::bytes")]
 		text:         BString,
 		fd:           i32,
-		/// Writer's stream when capture merged it into `fd` (merged stderr:
-		/// `fd` 1, `origin_fd` 2); absent when they are the same.
-		#[serde(default, skip_serializing_if = "Option::is_none")]
-		origin_fd:    Option<i32>,
 		#[serde(default, skip_serializing_if = "Vec::is_empty")]
 		contributors: Vec<OutputContributor>,
 	},
@@ -357,7 +347,6 @@ impl Journal {
 		t_ns: u64,
 		tag: Option<CmdTag>,
 		fd: i32,
-		origin_fd: Option<i32>,
 		mut bytes: &[u8],
 		segment: Option<u32>,
 	) {
@@ -368,7 +357,6 @@ impl Journal {
 			u: producer.map(|p| p.0),
 			n: producer.map(|p| p.1),
 			t_ns,
-			origin_fd,
 		};
 		let mut pending = self.pending_text.remove(&fd).unwrap_or_default();
 		if !pending.scalar.is_empty() {
@@ -456,37 +444,23 @@ impl Journal {
 				&& last.u == origin.u
 				&& last.n == origin.n
 				&& last.t_ns == origin.t_ns
-				&& last.origin_fd == origin.origin_fd
 			{
 				last.bytes.push(byte);
 			} else {
 				contributors.push(OutputContributor {
-					t_ns:      origin.t_ns,
-					bytes:     vec![byte],
-					command:   origin.command,
-					vpid:      origin.command.map(|command| command.vpid),
-					u:         origin.u,
-					n:         origin.n,
-					origin_fd: origin.origin_fd,
+					t_ns:    origin.t_ns,
+					bytes:   vec![byte],
+					command: origin.command,
+					vpid:    origin.command.map(|command| command.vpid),
+					u:       origin.u,
+					n:       origin.n,
 				});
 			}
 		}
 		self.output_text(
 			seq,
 			t_ns,
-			OutputOrigin {
-				segment: first.segment,
-				// The entry names one origin only when every contributor shares it.
-				origin_fd: if origins
-					.iter()
-					.all(|origin| origin.origin_fd == first.origin_fd)
-				{
-					first.origin_fd
-				} else {
-					None
-				},
-				..OutputOrigin::default()
-			},
+			OutputOrigin { segment: first.segment, ..OutputOrigin::default() },
 			fd,
 			text,
 			contributors,
@@ -514,12 +488,7 @@ impl Journal {
 				n: None,
 				command: None,
 				vpid: None,
-				data: HistoryData::Output {
-					text: bytes.into(),
-					fd,
-					origin_fd: origin.origin_fd,
-					contributors,
-				},
+				data: HistoryData::Output { text: bytes.into(), fd, contributors },
 			});
 			return;
 		}
@@ -530,15 +499,9 @@ impl Journal {
 				&& last.command == origin.command
 				&& last.u == origin.u
 				&& last.n == origin.n
-				&& let HistoryData::Output {
-					text,
-					fd: previous_fd,
-					origin_fd: previous_origin_fd,
-					contributors,
-				} = &mut last.data
+				&& let HistoryData::Output { text, fd: previous_fd, contributors } = &mut last.data
 				&& contributors.is_empty()
 				&& *previous_fd == fd
-				&& *previous_origin_fd == origin.origin_fd
 				&& text.len() < OUTPUT_CHUNK
 			{
 				let mut count = bytes.len().min(OUTPUT_CHUNK - text.len());
@@ -573,12 +536,7 @@ impl Journal {
 				n: origin.n,
 				command: origin.command,
 				vpid: origin.command.map(|command| command.vpid),
-				data: HistoryData::Output {
-					text: bytes[..count].into(),
-					fd,
-					origin_fd: origin.origin_fd,
-					contributors: Vec::new(),
-				},
+				data: HistoryData::Output { text: bytes[..count].into(), fd, contributors: Vec::new() },
 			});
 			bytes = &bytes[count..];
 		}

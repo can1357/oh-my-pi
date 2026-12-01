@@ -1295,37 +1295,6 @@ mod tests {
 	}
 
 	#[tokio::test(flavor = "multi_thread")]
-	async fn trace_merged_capture_keeps_the_writer_stream_of_stderr() {
-		use crate::bash::trace::history::HistoryData;
-		let mut session = session();
-		// `type` writes the name it found to stdout, then the missing one to
-		// stderr; text capture merges both into fd 1. A script's `2>&1` makes
-		// fd 2 stdout's own file instead, so that write is stdout's.
-		let (captured, trace) =
-			trace_capture(&mut session, "type echo missing-command; { echo dup >&2; } 2>&1").await;
-		let snapshot = trace.snapshot();
-		assert_eq!(trace_output(&snapshot), captured.stdout);
-		let writes = |prefix: &[u8]| {
-			snapshot
-				.history
-				.iter()
-				.filter_map(|event| match &event.data {
-					HistoryData::Output { text, fd: 1, origin_fd, .. }
-						if producer_source(&snapshot, event).starts_with(prefix) =>
-					{
-						Some((*origin_fd, String::from_utf8_lossy(text).into_owned()))
-					},
-					_ => None,
-				})
-				.collect::<Vec<_>>()
-		};
-		let typed = writes(b"type");
-		assert_eq!(typed.iter().map(|(origin, _)| *origin).collect::<Vec<_>>(), [None, Some(2)]);
-		assert!(typed[1].1.contains("missing-command"), "{typed:?}");
-		assert_eq!(writes(b"echo dup"), [(None, "dup\n".to_owned())]);
-	}
-
-	#[tokio::test(flavor = "multi_thread")]
 	async fn trace_pipeline_and_background_children_keep_their_real_engine_tags() {
 		use crate::bash::trace::history::HistoryData;
 		let mut session = session();

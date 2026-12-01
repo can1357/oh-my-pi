@@ -2,19 +2,6 @@
 
 ## [Unreleased]
 
-### Added
-
-- Bash transcripts highlight file contents, search results, patches, JSON, Markdown and recognizable path, count, listing and Git output without changing the command's bytes. Each command run, including every iteration of a loop and each part of a compound `!` command, is highlighted by what it actually ran ([#21067](https://github.com/can1357/oh-my-pi/pull/21067), [#21068](https://github.com/can1357/oh-my-pi/pull/21068) by [@JustasMasiulis](https://github.com/JustasMasiulis), [#21299](https://github.com/can1357/oh-my-pi/pull/21299))
-- Bash transcripts also highlight `cat -n` listings, plain `diff` output without `-u`, `cargo fmt --check` and `rustfmt --check` diffs, awk filters that keep whole rows, patches fetched with `gh api -H 'Accept: …diff'` or read from `pr://…/diff` ([#21299](https://github.com/can1357/oh-my-pi/pull/21299))
-- Bash transcripts also highlight single-line JSON objects and arrays at the start of otherwise unrecognized output rows, leaving any trailing text plain ([#21068](https://github.com/can1357/oh-my-pi/pull/21068) by [@JustasMasiulis](https://github.com/JustasMasiulis))
-- Batched LSP calls in Bash highlight code excerpts and hover signatures without coloring line numbers or notices ([#21068](https://github.com/can1357/oh-my-pi/pull/21068) by [@JustasMasiulis](https://github.com/JustasMasiulis))
-- `!` commands run by the embedded shell keep a trace of which command wrote which output in the session, used only to highlight it after a reload ([#21299](https://github.com/can1357/oh-my-pi/pull/21299))
-
-### Fixed
-
-- Reopening a session keeps the full saved output of manual Bash and Python commands available when expanded ([#21067](https://github.com/can1357/oh-my-pi/pull/21067) by [@JustasMasiulis](https://github.com/JustasMasiulis))
-- Expanding an individual Bash or eval card now reveals its folded content even when the rest of the transcript stays collapsed ([#21068](https://github.com/can1357/oh-my-pi/pull/21068) by [@JustasMasiulis](https://github.com/JustasMasiulis))
-
 ## [19.4.1] - 2026-12-01
 
 ### Added

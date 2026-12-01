@@ -245,10 +245,8 @@ impl File for StreamFile {
 			&& let Some(events) = &self.events
 		{
 			let t_ns = u64::try_from(self.start.elapsed().as_nanos()).unwrap_or(u64::MAX);
-			let origin = self.index as i32;
-			let fd = if self.merged { 1 } else { origin };
-			let origin_fd = (origin != fd).then_some(origin);
-			events.output(tag, t_ns, fd, origin_fd, &bytes[..*n]);
+			let fd = if self.merged { 1 } else { self.index as i32 };
+			events.output(tag, t_ns, fd, &bytes[..*n]);
 		}
 		result
 	}
