@@ -886,7 +886,7 @@ read:
 | `read.summarize.prose`    | boolean | `false`    | Summarize prose files too.                                                                                        |
 | `read.toolResultPreview`  | boolean | `false`    | Inline preview of tool results.                                                                                   |
 | `read.renderMarkdown`     | boolean | `false`    | Render Markdown document reads in the TUI.                                                                        |
-| `read.videoQuestionTimeoutMs` | number | `600000` | Timeout for a `read <video>?q=` question (local clip or YouTube link), uploads and agentic runs included; `0` disables. |
+| `read.videoQuestionTimeoutMs` | number | `600000` | Timeout for a `read <video>?q=` question (local clip, YouTube link or social post), downloads, uploads and agentic runs included; `0` disables. |
 | `readLineNumbers`         | boolean | `false`    | Show plain line numbers.                                                                                          |
 
 ### Context, compaction, and memory
