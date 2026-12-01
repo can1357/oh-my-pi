@@ -3,7 +3,7 @@
  * rounded box (optionally split by a sidebar), the scrolled body with its
  * scrollbar, note callouts, the note editor and key hints.
  */
-import { padTo, replaceTabs, truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
+import { padTo, replaceTabs, truncate, visibleWidth, wrapChars } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import type { Keybinding } from "../../../config/keybindings/app-keybindings";
@@ -70,8 +70,8 @@ export function editorRows(
 		const pieces = line === "" ? [] : wrapLine(line, room);
 		let consumed = 0;
 		for (const piece of pieces.length > 0 ? pieces : [""]) {
-			const found = line.indexOf(piece, consumed);
-			const start = offset + (found < 0 ? consumed : found);
+			// Character wrapping consumes consecutive slices; word wrapping can skip whitespace.
+			const start = offset + (wrapLine === wrapChars ? consumed : line.indexOf(piece, consumed));
 			const end = start + piece.length;
 			out.push({ line: piece, caret: cursor >= start && cursor <= end ? cursor - start : -1 });
 			consumed = end - offset;

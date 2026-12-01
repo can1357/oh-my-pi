@@ -94,6 +94,15 @@ function resolveCloudCodec(model: Model, requested: TtsCodec): TtsCodec | undefi
 	return speechModelSupportsFormat(model, other) ? other : undefined;
 }
 
+function readLocalVoice(settingsInstance: Settings): string {
+	try {
+		const voice = cfgTtsLocalVoice.get(settingsInstance);
+		return typeof voice === "string" && voice ? voice : DEFAULT_TTS_VOICE;
+	} catch {
+		return DEFAULT_TTS_VOICE;
+	}
+}
+
 function textResult(text: string, details?: TtsToolDetails): TtsResult {
 	return details
 		? { content: [{ type: "text", text }], details }
@@ -124,7 +133,7 @@ export const ttsTool: CustomTool<typeof ttsSchema, TtsToolDetails> = {
 		const settingsInstance = ctx.settings ?? settings;
 
 		const synthesizeLocal = async (model: Model): Promise<TtsResult> => {
-			const voice = cfgTtsLocalVoice.get(settingsInstance) || DEFAULT_TTS_VOICE;
+			const voice = readLocalVoice(settingsInstance);
 			const speed = cfgTtsLocalSpeed.get(settingsInstance);
 			const audio = await ttsClient.synthesize(model.id, params.text, { voice, speed, signal });
 			if (!audio) {

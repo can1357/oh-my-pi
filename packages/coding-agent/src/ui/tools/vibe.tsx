@@ -12,62 +12,13 @@
 import type { TspCardStatus, TspSpan, TspTone } from "@oh-my-pi/pi-wire";
 import { toolIntentLabel } from "@oh-my-pi/pi-wire";
 import type { JSXNode } from "@oh-my-pi/pi-tui";
+import type { VibeCli, VibeOp, VibeScreenSnapshot, VibeSessionState, VibeToolDetails } from "../../tools/details/vibe";
 import type { ToolPresenter, ToolResult, ToolView } from "./contract";
 import { cleanText, ErrorText, NoteText, oneLine } from "./agent-common";
 import { resultText } from "./default";
 import { registerToolPresenter } from "./registry";
 
-export type VibeOp = "spawn" | "send" | "wait" | "kill" | "list";
-export type VibeCli = "fast" | "good";
-export type VibeSessionState = "starting" | "running" | "idle" | "dead";
 type SettledStatus = "completed" | "failed" | "cancelled";
-
-/** One worker session as the wall shows it. */
-export interface VibeScreen {
-	readonly id: string;
-	readonly cli: VibeCli;
-	readonly state: VibeSessionState;
-	readonly killed?: boolean;
-	readonly model?: string;
-	readonly turns: number;
-	readonly queued: number;
-	readonly turnStartedAt?: number;
-	readonly turnMessage?: string;
-	readonly currentTool?: string;
-	readonly currentToolArgs?: string;
-	readonly lastIntent?: string;
-	readonly trace: readonly string[];
-	readonly outputTail: readonly string[];
-	readonly lastActivity?: string;
-	readonly lastActivityAt: number;
-}
-
-export interface VibeDetails {
-	readonly op: VibeOp;
-	readonly screens: readonly VibeScreen[];
-	readonly hiddenKilled?: readonly string[];
-	readonly spawned?: {
-		readonly id: string;
-		readonly cli: VibeCli;
-		readonly jobId: string;
-	};
-	readonly send?: {
-		readonly id: string;
-		readonly mode: "turn" | "steered" | "queued";
-		readonly jobId?: string;
-	};
-	readonly wait?: {
-		readonly settled: readonly {
-			readonly id: string;
-			readonly jobId: string;
-			readonly status: SettledStatus;
-		}[];
-		readonly stillRunning: readonly string[];
-		readonly timedOut: boolean;
-		readonly waiting?: boolean;
-	};
-	readonly killed?: { readonly id: string; readonly cancelledTurn: boolean };
-}
 
 export interface VibeArgs {
 	readonly cli?: VibeCli;
@@ -134,7 +85,7 @@ function Composer(props: { readonly message: string }): JSXNode {
 	);
 }
 
-function screenStatus(screen: VibeScreen, settled: SettledStatus | undefined): [TspCardStatus, TspTone] {
+function screenStatus(screen: VibeScreenSnapshot, settled: SettledStatus | undefined): [TspCardStatus, TspTone] {
 	if (settled === "failed") return ["error", "error"];
 	if (settled === "cancelled") return ["cancelled", "warning"];
 	if (settled === "completed") return ["done", "success"];
@@ -162,17 +113,23 @@ const STATE_COLOR: Record<VibeSessionState, string> = {
 	dead: "muted",
 };
 
-/** One worker's "TV": identity head, cli badge and turn age, then its live trace or last activity. */
+/**
+ * One worker's "TV": identity head, cli badge and turn age, then its live trace or last activity.
+ * `frozen`: the snapshot of a final result; a working worker keeps its trace but nothing animates
+ * (a finished card that still moved would rewrite whatever terminal scrollback holds its rows).
+ */
 function ScreenCard(props: {
-	readonly screen: VibeScreen;
+	readonly screen: VibeScreenSnapshot;
 	readonly settled?: SettledStatus;
 	readonly now: number;
+	readonly frozen: boolean;
 }): JSXNode {
 	const { screen, settled } = props;
-	const live = screen.state === "running" || screen.state === "starting";
+	const working = screen.state === "running" || screen.state === "starting";
+	const live = working && !props.frozen;
 	const [status, tone] = screenStatus(screen, settled);
 	const head: TspSpan[] = [
-		live ? { t: screen.id, s: "accent", fx: "shimmer" } : { t: screen.id, s: "toolOutput" },
+		live ? { t: screen.id, s: "accent", fx: "shimmer" } : { t: screen.id, s: working ? "accent" : "toolOutput" },
 		{ s: "dim", t: ` ${settled ?? screen.state}` },
 		{
 			s: "muted",
@@ -188,7 +145,7 @@ function ScreenCard(props: {
 		</row>,
 	];
 	const line = (spans: TspSpan[], part: string): JSXNode => <text spans={spans} truncate="end" term={{ part }} />;
-	if (live) {
+	if (working) {
 		const intent = screen.lastIntent ? toolIntentLabel(screen.lastIntent) : undefined;
 		if (screen.turnMessage)
 			body.push(
@@ -204,17 +161,18 @@ function ScreenCard(props: {
 			body.push(line([{ s: "dim", t: cleanText(entry) }], "trace"));
 		const detail = intent ?? screen.currentToolArgs;
 		if (screen.currentTool) {
+			const spans: TspSpan[] = [
+				{
+					s: "muted",
+					t: cleanText(`${screen.currentTool}${detail ? `: ${detail}` : ""}`),
+				},
+			];
 			body.push(
-				<shimmer
-					mode="classic"
-					palette={{ low: "dim", mid: "muted", high: "accent" }}
-					spans={[
-						{
-							s: "muted",
-							t: cleanText(`${screen.currentTool}${detail ? `: ${detail}` : ""}`),
-						},
-					]}
-				/>,
+				live ? (
+					<shimmer mode="classic" palette={{ low: "dim", mid: "muted", high: "accent" }} spans={spans} />
+				) : (
+					line(spans, "intent")
+				),
 			);
 		} else if (intent) body.push(line([{ s: "muted", t: cleanText(intent) }], "intent"));
 		for (const entry of screen.outputTail.slice(-OUTPUT_LINES)) {
@@ -260,7 +218,12 @@ function callView(op: VibeOp, args: VibeArgs): ToolView {
 	};
 }
 
-function resultView(op: VibeOp, result: ToolResult<VibeDetails>, args: VibeArgs | undefined): ToolView {
+function resultView(
+	op: VibeOp,
+	result: ToolResult<VibeToolDetails>,
+	args: VibeArgs | undefined,
+	frozen: boolean,
+): ToolView {
 	const details = result.details;
 	const label = callLabel(op, args, false);
 	const line = `vibe ${callLabel(op, args, true)}`;
@@ -360,18 +323,20 @@ function resultView(op: VibeOp, result: ToolResult<VibeDetails>, args: VibeArgs 
 	return {
 		label: head,
 		tone: details.wait?.timedOut ? "warning" : undefined,
-		body: screens.map(screen => <ScreenCard screen={screen} settled={settledById.get(screen.id)} now={now} />),
+		body: screens.map(screen => (
+			<ScreenCard screen={screen} settled={settledById.get(screen.id)} now={now} frozen={frozen} />
+		)),
 		preview: "auto",
 		term: { look: "vibe", frame: "wall", line: `vibe ${title}`, running },
 	};
 }
 
-function vibePresenter(op: VibeOp): ToolPresenter<VibeArgs, VibeDetails> {
+function vibePresenter(op: VibeOp): ToolPresenter<VibeArgs, VibeToolDetails> {
 	return {
 		inline: true,
 		merge: true,
 		call: args => callView(op, args),
-		result: (result, _state, args) => resultView(op, result, args),
+		result: (result, state, args) => resultView(op, result, args, !state.isPartial),
 	};
 }
 

@@ -236,6 +236,7 @@ const agent: TrayAgentItem = {
 	ref: "Anna",
 	name: "Anna",
 	status: "running",
+	why: "",
 	aria: "Anna, running",
 	look: true,
 	acted: NOW - 100,
@@ -267,6 +268,7 @@ const job: TrayJobItem = {
 	view: undefined,
 	output: "a\nb\nc",
 	command: "bun test --watch",
+	why: "exit 1",
 };
 const done: TrayDoneItem = {
 	item: "done",

@@ -116,6 +116,22 @@ export function shouldDisableReasoning(level: ThinkingLevel | undefined): boolea
 }
 
 /**
+ * Whether `model` takes effort per message, so changing it mid-conversation keeps the cached prefix:
+ * Anthropic per-message `output_config`, or OpenAI `configuration_update` items (standard reasoning mode only).
+ * Only these models honor a request's `minimizeEffort`.
+ */
+export function takesPerMessageEffort(model: Model): boolean {
+	const { compat } = model;
+	if (compat === undefined) return false;
+	if ("supportsPerMessageEffort" in compat && compat.supportsPerMessageEffort === true) return true;
+	return (
+		"supportsConfigurationUpdate" in compat &&
+		compat.supportsConfigurationUpdate === true &&
+		model.reasoningMode !== "pro"
+	);
+}
+
+/**
  * Resolves a selector against the current model while preserving explicit "off".
  */
 export function resolveThinkingLevelForModel(

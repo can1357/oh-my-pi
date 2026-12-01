@@ -1,6 +1,12 @@
 import { beamState, owned } from "./helpers/Umnemopi1";
 import { describe, expect, it, spyOn } from "bun:test";
-import { factRecall, formatContext, recall, recallEnhanced } from "@oh-my-pi/pi-mnemopi/core/beam/recall";
+import {
+	clipRecallContent,
+	factRecall,
+	formatContext,
+	recall,
+	recallEnhanced,
+} from "@oh-my-pi/pi-mnemopi/core/beam/recall";
 import { currentEmbeddingModel } from "@oh-my-pi/pi-mnemopi/core/embeddings";
 import { invalidate } from "@oh-my-pi/pi-mnemopi/core/beam/store";
 import type { BeamMemoryState } from "@oh-my-pi/pi-mnemopi/core/beam/types";
@@ -451,6 +457,65 @@ describe("beam recall free functions", () => {
 			truncated: length !== undefined,
 			full_length: content.length,
 		});
+	});
+
+	it("previews the part of a long row that matches the query, not its head", async () => {
+		using beam = makeBeam();
+		const row = `[role: user] ${"Next on billing: reconcile the invoices. ".repeat(50)}The QA sign-in file is /srv/qa/accounts.env, used by the e2e login step. ${"Then the release notes. ".repeat(40)}`;
+		insertWorking(beam, "long-row", row);
+		const query = "where is the QA sign-in file";
+		const [linear] = await recall(beam, query, 1);
+		const [enhanced] = await recallEnhanced(beam, query, 1, { useCache: false });
+		for (const hit of [linear, enhanced]) {
+			expect(hit).toMatchObject({ id: "long-row", truncated: true, full_length: row.length });
+			expect(hit?.content).toContain("The QA sign-in file is /srv/qa/accounts.env");
+			expect(hit?.content).toHaveLength(500);
+			expect(hit?.content.startsWith("…")).toBe(true);
+			expect(hit?.content.endsWith("…")).toBe(true);
+		}
+	});
+
+	it("clips around the stretch that matches more of the query, keeping the head on a tie", () => {
+		const filler = "Rollout detail. ".repeat(40);
+		const tail = `${filler}The deploy host is alpha-7.`;
+		expect(clipRecallContent(tail, 100, "deploy host").content).toBe(`…${tail.slice(-99)}`);
+		const head = `The deploy host is alpha-7. ${filler}`;
+		expect(clipRecallContent(head, 100, "deploy host").content).toBe(`${head.slice(0, 99)}…`);
+		const middle = `Deploy notes. ${filler}The deploy host is alpha-7. ${filler}`;
+		const clip = clipRecallContent(middle, 100, "deploy host");
+		expect(clip).toMatchObject({ truncated: true, fullLength: middle.length });
+		expect(clip.content).toHaveLength(100);
+		expect(clip.content).toMatch(/^….*The deploy host is alpha-7\..*…$/s);
+		expect(clipRecallContent(middle, 100).content).toBe(`${middle.slice(0, 99)}…`);
+		const plain = "Steady detail. ".repeat(40);
+		const tie = `Deploy notes. ${plain}The host is alpha-7. ${plain}`;
+		expect(clipRecallContent(tie, 100, "deploy host").content).toBe(`${tie.slice(0, 99)}…`);
+	});
+
+	it("keeps query previews within tiny caps and keeps the head for a blank query", () => {
+		const row = `${"Steady detail. ".repeat(10)}The deploy host is alpha-7. ${"Steady detail. ".repeat(10)}`;
+		for (const limit of [1, 2, 3]) {
+			expect(clipRecallContent(row, limit, "deploy host").content.length).toBeLessThanOrEqual(limit);
+		}
+		expect(clipRecallContent(row, 60, "   ").content).toBe(`${row.slice(0, 59)}…`);
+	});
+
+	it("matches the parts of an identifier in other word forms", () => {
+		const row = `${"Steady detail. ".repeat(10)}The deploy_hosts are listed here. ${"Steady detail. ".repeat(10)}`;
+		expect(clipRecallContent(row, 60, "host").content).toContain("deploy_hosts");
+	});
+
+	it("never cuts a preview window inside a surrogate pair", () => {
+		const tail = clipRecallContent(`${"😀".repeat(40)}the deploy host`, 21, "deploy host").content;
+		expect(tail).toEndWith("the deploy host");
+		expect(tail.charCodeAt(1) & 0xfc00).not.toBe(0xdc00);
+		const middle = clipRecallContent(
+			`${"😀".repeat(40)}the deploy host${"😀".repeat(40)}`,
+			22,
+			"deploy host",
+		).content;
+		expect(middle).toContain("the deploy host");
+		expect(middle.charCodeAt(middle.length - 2) & 0xfc00).not.toBe(0xd800);
 	});
 });
 

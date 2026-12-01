@@ -2,7 +2,9 @@
  * Decompression structure adapted from unrar5j by Stephane Bury
  * (Copyright 2025, Apache License 2.0).
  */
+import { readInt32LE, writeUInt32LE } from "../bytes";
 import { ArchiveError } from "../error";
+import { RarBits } from "./bit-reader";
 
 const MAIN_SIZE = 306;
 const DIST_SIZE = 80;
@@ -16,35 +18,12 @@ const LEN_PLUS = [
 const MAX_MATCH = 0x1004;
 const MAX_FILTER_SIZE = 1 << 22;
 
-class Bits {
-	readonly bytes: Uint8Array;
-	pos = 0;
-	bit = 0;
+class Bits extends RarBits {
 	blockEnd = 0;
 	blockEndBit = 0;
 
 	constructor(bytes: Uint8Array) {
-		this.bytes = new Uint8Array(bytes.byteLength + 16);
-		this.bytes.set(bytes);
-		this.bytes.fill(0xff, bytes.byteLength);
-	}
-
-	read(n: number): number {
-		if (n === 0) return 0;
-		if (n < 0 || n > 31) fail("invalid bit count");
-		let value = 0;
-		for (let left = n; left > 0;) {
-			if (this.pos >= this.bytes.byteLength - 16) fail("truncated compressed data");
-			const take = Math.min(left, 8 - this.bit);
-			value = value * 2 ** take + ((this.bytes[this.pos]! >>> (8 - this.bit - take)) & (2 ** take - 1));
-			this.bit += take;
-			left -= take;
-			if (this.bit === 8) {
-				this.bit = 0;
-				this.pos++;
-			}
-		}
-		return value;
+		super(bytes, 16, 0xff, "RAR5");
 	}
 
 	peek15(): number {
@@ -56,16 +35,9 @@ class Bits {
 		return value;
 	}
 
-	align(): void {
-		if (this.bit !== 0) {
-			this.pos++;
-			this.bit = 0;
-		}
-	}
-
 	byte(): number {
 		if (this.bit !== 0) fail("unaligned compressed data");
-		if (this.pos >= this.bytes.byteLength - 16) fail("truncated compressed data");
+		if (this.pos >= this.end) fail("truncated compressed data");
 		return this.bytes[this.pos++]!;
 	}
 
@@ -362,37 +334,26 @@ function applyFilters(output: Uint8Array, filters: Filter[]): void {
 				const opcode = data[pos++]!;
 				if (opcode !== 0xe8 && (filter.type === 1 || opcode !== 0xe9)) continue;
 				const offset = (filter.start + pos) & (fileSize - 1);
-				let address = readI32(data, pos);
+				let address = readInt32LE(data, pos);
 				if (address >>> 0 < fileSize) address -= offset;
 				else if (address >>> 0 >= -offset >>> 0) address += fileSize;
 				else {
 					pos += 4;
 					continue;
 				}
-				writeI32(data, pos, address);
+				writeUInt32LE(data, pos, address);
 				pos += 4;
 			}
 		} else {
 			for (let pos = 0; pos + 3 < data.byteLength; pos += 4) {
 				if (data[pos + 3] !== 0xeb) continue;
-				const instruction = readI32(data, pos);
+				const instruction = readInt32LE(data, pos);
 				const address =
 					((instruction & 0xff000000) | ((instruction - ((filter.start + pos) >> 2)) & 0xffffff)) >>> 0;
-				writeI32(data, pos, address);
+				writeUInt32LE(data, pos, address);
 			}
 		}
 	}
-}
-
-function readI32(bytes: Uint8Array, offset: number): number {
-	return bytes[offset]! | (bytes[offset + 1]! << 8) | (bytes[offset + 2]! << 16) | (bytes[offset + 3]! << 24);
-}
-
-function writeI32(bytes: Uint8Array, offset: number, value: number): void {
-	bytes[offset] = value;
-	bytes[offset + 1] = value >>> 8;
-	bytes[offset + 2] = value >>> 16;
-	bytes[offset + 3] = value >>> 24;
 }
 
 function fail(reason: string): never {

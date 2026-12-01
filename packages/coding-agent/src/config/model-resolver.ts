@@ -3061,7 +3061,9 @@ export async function restoreModelFromSession(
 	}
 
 	// Model not found or no API key - fall back
-	const reason = !restoredModel ? "model no longer exists" : "no API key available";
+	const reason = !restoredModel
+		? "model no longer exists"
+		: `no credentials available; log in again with /login ${savedProvider} or set its API key`;
 
 	if (shouldPrintMessages) {
 		console.error(chalk.yellow(`Warning: Could not restore model ${savedProvider}/${savedModelId} (${reason}).`));
@@ -3111,6 +3113,20 @@ export async function findSmolModel(
 	modelRegistry: ModelLookupRegistry,
 	savedModel?: string,
 ): Promise<Model<Api> | undefined> {
+	return findRoleChainModel(modelRegistry, savedModel, roleDefaultModels().smol, true);
+}
+
+/**
+ * Pick from the available models for one role's default chain: the saved model, then for each pattern a
+ * `provider/id` match (with `matchProviderPrefix`), an exact match, and an id substring match; else the first
+ * available model.
+ */
+function findRoleChainModel(
+	modelRegistry: ModelLookupRegistry,
+	savedModel: string | undefined,
+	patterns: readonly string[],
+	matchProviderPrefix: boolean,
+): Model<Api> | undefined {
 	const availableModels = modelRegistry.getAvailable();
 	if (availableModels.length === 0) return undefined;
 
@@ -3121,17 +3137,17 @@ export async function findSmolModel(
 	}
 
 	// 2. Try priority chain
-	for (const pattern of roleDefaultModels().smol) {
-		// Try exact match with provider prefix
-		const providerMatch = availableModels.find(m => `${m.provider}/${m.id}`.toLowerCase() === pattern);
-		if (providerMatch) return providerMatch;
+	for (const pattern of patterns) {
+		if (matchProviderPrefix) {
+			const providerMatch = availableModels.find(m => `${m.provider}/${m.id}`.toLowerCase() === pattern);
+			if (providerMatch) return providerMatch;
+		}
 
-		// Try exact match first
 		const exactMatch = parseModelPattern(pattern, availableModels, undefined).model;
 		if (exactMatch) return exactMatch;
 
 		// Try fuzzy match (substring)
-		const fuzzyMatch = availableModels.find(m => m.id.toLowerCase().includes(pattern));
+		const fuzzyMatch = availableModels.find(m => m.id.toLowerCase().includes(pattern.toLowerCase()));
 		if (fuzzyMatch) return fuzzyMatch;
 	}
 
@@ -3151,26 +3167,5 @@ export async function findSlowModel(
 	modelRegistry: ModelLookupRegistry,
 	savedModel?: string,
 ): Promise<Model<Api> | undefined> {
-	const availableModels = modelRegistry.getAvailable();
-	if (availableModels.length === 0) return undefined;
-
-	// 1. Try saved model from settings
-	if (savedModel) {
-		const match = resolveModelFromString(savedModel, availableModels, undefined);
-		if (match) return match;
-	}
-
-	// 2. Try priority chain
-	for (const pattern of roleDefaultModels().slow) {
-		// Try exact match first
-		const exactMatch = parseModelPattern(pattern, availableModels, undefined).model;
-		if (exactMatch) return exactMatch;
-
-		// Try fuzzy match (substring)
-		const fuzzyMatch = availableModels.find(m => m.id.toLowerCase().includes(pattern.toLowerCase()));
-		if (fuzzyMatch) return fuzzyMatch;
-	}
-
-	// 3. Fallback to first available (same as default)
-	return availableModels[0];
+	return findRoleChainModel(modelRegistry, savedModel, roleDefaultModels().slow, false);
 }

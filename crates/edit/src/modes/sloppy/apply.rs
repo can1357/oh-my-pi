@@ -9,9 +9,10 @@ use std::{
 	cell::OnceCell,
 	collections::{BTreeMap, BTreeSet, HashMap, HashSet},
 	iter,
+	path::Path,
 };
 
-use omp_ast::block::standalone_block_at;
+use omp_ast::{SupportLang, block::standalone_block_at};
 
 use super::{
 	parse::{
@@ -1076,13 +1077,6 @@ fn display_fragment(text: &str) -> String {
 	serde_json::to_string(&compact).expect("string serializes")
 }
 
-fn first_literal(pattern: &ParsedPattern) -> Option<(&str, &str)> {
-	pattern.tokens.iter().find_map(|token| match token {
-		PatternToken::Literal { text, normalized } => Some((text.as_str(), normalized.as_str())),
-		PatternToken::Gap { .. } => None,
-	})
-}
-
 fn no_match_error(
 	haystack: &Haystack<'_>,
 	pattern: &ParsedPattern,
@@ -1092,15 +1086,77 @@ fn no_match_error(
 ) -> EditError {
 	let content = haystack.content;
 	let normalized = haystack.normalized();
-	let (literal, needle) =
-		first_literal(pattern).unwrap_or((&operation.pattern_text, &operation.pattern_text));
-	let occurrences = exact_occurrences(&normalized.text, needle);
-	let failed = if occurrences.is_empty() {
-		"has 0 occurrences"
+	let mut literals = pattern
+		.tokens
+		.iter()
+		.filter_map(|token| match token {
+			PatternToken::Literal { text, normalized } => Some((text.as_str(), normalized.as_str())),
+			PatternToken::Gap { .. } => None,
+		})
+		.collect::<Vec<_>>();
+	if literals.is_empty() {
+		literals.push((&operation.pattern_text, &operation.pattern_text));
+	}
+	// A fragment keeps the newline joining it to a `…`; never show it.
+	let shown = |text: &str| display_fragment(text.trim_matches(['\n', '\r']));
+	let found = literals
+		.iter()
+		.map(|(_, needle)| exact_occurrences(&normalized.text, needle))
+		.collect::<Vec<_>>();
+	// Name the fragment that fails: the first one the file lacks, else the
+	// first one that never follows the fragment before it, else the last one,
+	// which the matcher would not take as the span's end.
+	let (index, failed) = if let Some(missing) = found.iter().position(Vec::is_empty) {
+		(missing, "has 0 occurrences".to_owned())
 	} else {
-		"could not align"
+		let mut floor = 0;
+		let stuck = found.iter().position(|occurrences| {
+			let next = occurrences
+				.iter()
+				.find(|occurrence| occurrence.start >= floor);
+			if let Some(next) = next {
+				floor = next.end;
+			}
+			next.is_none()
+		});
+		let last = literals.len() - 1;
+		match stuck {
+			Some(index) => (index, format!("never follows {}", shown(literals[index - 1].0))),
+			None if literals.len() == 1 => (0, "could not align".to_owned()),
+			None
+				if pattern
+					.tokens
+					.iter()
+					.any(|token| matches!(token, PatternToken::Gap { block: Some(_), .. })) =>
+			{
+				let repeats = match found[last].len() {
+					1 => String::new(),
+					count => format!(", and its {count} occurrences leave the range's end open"),
+				};
+				(
+					last,
+					format!(
+						"could not align: after {}, it is never the whole line closing the block that \
+						 line opens{repeats}",
+						shown(literals[0].0)
+					),
+				)
+			},
+			None => (
+				last,
+				"could not align: every fragment occurs in order, but not as one span this Find \
+				 describes (a … inside a line never crosses lines)"
+					.to_owned(),
+			),
+		}
 	};
-	let reason = format!("Failed fragment: {} {failed}.", display_fragment(literal));
+	let (literal, needle) = literals[index];
+	let occurrences = if found[index].is_empty() {
+		&found[index]
+	} else {
+		&found[0]
+	};
+	let reason = format!("Failed fragment: {} {failed}.", shown(literal));
 	let first = if operation.all {
 		format!("Operation {operation_number} (all) found 0 matches in {path}. {reason}")
 	} else {
@@ -1308,7 +1364,11 @@ pub(crate) fn locate(
 		.any(|token| matches!(token, PatternToken::Gap { block: Some(_), .. }));
 	let mut result = CandidateResult { candidates: Vec::new(), overflow: false };
 	// A three-line range names its closing line. Never turn it back into
-	// an unrestricted gap after the closing-line checks reject every match.
+	// an unrestricted gap after the closing-line checks reject every match,
+	// unless that line is distinctive text the file holds once: then no nested
+	// or continued closer can stand in for it, wherever in its line the Find
+	// quoted it. A bare `}` never qualifies, even when `} else {` is its only
+	// occurrence.
 	let short_block = has_block
 		&& !marker_op
 		&& pattern.selection_pairs.is_empty()
@@ -1317,6 +1377,14 @@ pub(crate) fn locate(
 			[PatternToken::Literal { text: first, .. }, PatternToken::Gap { .. }, PatternToken::Literal { text: last, .. }]
 				if !pattern.edge_gaps.leading && !pattern.edge_gaps.trailing
 					&& !first.trim().contains('\n') && !last.trim().contains('\n')
+		);
+	let unique_closer = short_block
+		&& matches!(
+			pattern.tokens.last(),
+			Some(PatternToken::Literal { normalized: closer, .. })
+				if closer.len() >= 8
+					&& visible_identifier(closer)
+					&& exact_occurrences(&normalized.text, closer).len() == 1
 		);
 	for strict_blocks in [true, false] {
 		if strict_blocks && !has_block {
@@ -1392,7 +1460,7 @@ pub(crate) fn locate(
 		if result.overflow {
 			return Err(too_broad());
 		}
-		if short_block || !result.candidates.is_empty() {
+		if (short_block && !unique_closer) || !result.candidates.is_empty() {
 			break;
 		}
 	}
@@ -2330,6 +2398,27 @@ fn trailing_all_flag(operation: &Operation, number: usize) -> Option<Operation> 
 	Some(every)
 }
 
+/// Rows of `content` a block `selector` opens on: its first line prefixes
+/// the row's text, and each line after it is the trimmed text of the next
+/// row in turn (the last one may be a prefix).
+pub(crate) fn opener_rows(content: &str, selector: &str) -> Vec<usize> {
+	let mut wanted = selector.lines().map(str::trim);
+	let prefix = wanted.next().unwrap_or_default();
+	let continued = wanted.collect::<Vec<_>>();
+	let lines = content.lines().collect::<Vec<_>>();
+	(0..lines.len())
+		.filter(|&row| {
+			lines[row].trim_start().starts_with(prefix)
+				&& continued.iter().enumerate().all(|(offset, wanted)| {
+					lines.get(row + 1 + offset).is_some_and(|line| {
+						let line = line.trim();
+						line == *wanted || offset + 1 == continued.len() && line.starts_with(wanted)
+					})
+				})
+		})
+		.collect()
+}
+
 /// A Block opener is literal, case-sensitive and line-local. It never takes
 /// the whitespace/fuzzy Find ladder: a near miss could move an entire member.
 fn locate_block(
@@ -2338,11 +2427,14 @@ fn locate_block(
 	operation: &Operation,
 	number: usize,
 ) -> Result<Candidate, EditError> {
+	if SupportLang::from_path(Path::new(path)).is_none() {
+		return Err(EditError::matched(format!(
+			"Operation {number}: block operations need a syntax grammar, and {path} has none. Use \
+			 *** Find with the block's first line, …, and its last line."
+		)));
+	}
 	let prefix = operation.pattern_text.trim();
-	let mut matches = content
-		.lines()
-		.enumerate()
-		.filter(|(_, line)| line.trim_start().starts_with(prefix));
+	let mut matches = opener_rows(content, &operation.pattern_text).into_iter();
 	let missing = || {
 		EditError::matched(format!(
 			"Operation {number}: no line starts with {prefix:?} in {path}. Use *** Find for a text \
@@ -2360,11 +2452,11 @@ fn locate_block(
 				))
 			})
 	};
-	let (first, _) = matches.next().ok_or_else(missing)?;
+	let first = matches.next().ok_or_else(missing)?;
 	let span = span_at(first)?;
 	let delete =
 		matches!(&operation.rewrite, OperationRewrite::Explicit { text } if text.is_empty());
-	let (start, end) = if let Some((next, _)) = matches.next() {
+	let (start, end) = if let Some(next) = matches.next() {
 		let ambiguous = || {
 			EditError::matched(format!(
 				"Operation {number}: more than one line in {path} starts with {prefix:?}. Use a \
@@ -2776,6 +2868,51 @@ struct Plan {
 	last_match: usize,
 	/// Failures of the operations that did not plan, by operation number.
 	rejected:   Vec<(usize, EditError)>,
+	/// Operations the file already shows applied, with the line saying so.
+	applied:    Vec<(usize, String)>,
+}
+
+/// Why the file already shows `operation`'s edit: its Find is gone and its
+/// Replace occurs once, the way a re-sent edit that landed before leaves it.
+/// `None` when the Replace is too short or generic to tell, or merely part of
+/// a stale Find.
+fn already_applied(
+	haystack: &Haystack<'_>,
+	operation: &Operation,
+	number: usize,
+	path: &str,
+) -> Option<String> {
+	let OperationRewrite::Explicit { text } = &operation.rewrite else {
+		return None;
+	};
+	if operation.block
+		|| operation.all
+		|| operation.desired_state
+		|| has_marker_lines(&operation.source_pattern_text)
+		|| [GAP, SELECT_OPEN, SELECT_DIVIDER, SELECT_CLOSE]
+			.iter()
+			.any(|marker| text.contains(marker) || operation.pattern_text.contains(marker))
+	{
+		return None;
+	}
+	let normalized = haystack.normalized();
+	let replacement = normalize_text(text).text;
+	let find = normalize_text(&operation.pattern_text).text;
+	if replacement.len() < 12
+		|| !visible_identifier(&replacement)
+		|| find.contains(&replacement)
+		|| !exact_occurrences(&normalized.text, &find).is_empty()
+	{
+		return None;
+	}
+	let [only] = exact_occurrences(&normalized.text, &replacement)[..] else {
+		return None;
+	};
+	let line = line_number_at(haystack.content, source_start(normalized, only.start, 0));
+	Some(format!(
+		"Operation {number} is already applied: its *** Find text is not in {path}, and its *** \
+		 Replace text is, at line {line}. Nothing changed for it."
+	))
 }
 
 /// Locate the operations at `indices` against `content` and plan their edits.
@@ -2827,7 +2964,10 @@ fn plan_operations(
 					continue;
 				},
 				Err(error) => {
-					plan.rejected.push((number, error));
+					match already_applied(&haystack, &operations[index], number, path) {
+						Some(message) => plan.applied.push((number, message)),
+						None => plan.rejected.push((number, error)),
+					}
 					continue;
 				},
 			};
@@ -3398,6 +3538,9 @@ fn apply_operations(
 	let mut notes = Vec::new();
 	let mut deletions = BTreeMap::new();
 	let mut rejected = unparsed.into_iter().collect::<BTreeMap<_, _>>();
+	// Operations the file already shows applied: notes beside other edits,
+	// the failure when nothing else changes.
+	let mut already = BTreeMap::new();
 	// A Replace that restates its Find byte for byte changes nothing wherever
 	// it lands: reject it before locating anything.
 	for (index, operation) in operations.iter().enumerate() {
@@ -3433,6 +3576,7 @@ fn apply_operations(
 			};
 			rejected.insert(number, error);
 		}
+		already.extend(plan.applied.drain(..));
 		last_match.get_or_insert(plan.last_match);
 		plan.edits.sort_by_key(|edit| (edit.start, edit.end));
 		let mut deferred = BTreeMap::new();
@@ -3465,6 +3609,9 @@ fn apply_operations(
 		overlapped = deferred;
 	}
 	if text == content {
+		for (number, message) in already {
+			rejected.insert(number, EditError::rejected(Rejection::NoChange, message));
+		}
 		let error = join_failures(rejected.into_values()).unwrap_or_else(|| {
 			no_op_error(
 				context.path,
@@ -3499,6 +3646,11 @@ fn apply_operations(
 		.notes
 		.extend(notes.into_iter().map(|(_, note)| note));
 	context.notes.extend(deletions.into_values());
+	context.notes.extend(
+		already
+			.into_values()
+			.map(|message| format!("Note: {}", message.replacen("Operation", "operation", 1))),
+	);
 	Ok(Applied::Changed { text, rejected })
 }
 
@@ -3514,4 +3666,11 @@ pub fn apply_sloppy(
 ) -> Result<Applied, EditError> {
 	apply_operations(content, input, &mut context)
 		.map_err(|error| remessage(error, |message| format!("{PARSE_FAILURE_NOTICE}\n{message}")))
+}
+
+/// [`apply_sloppy`] for one file of a multi-file payload: a section that does
+/// not parse is rejected like a file whose every operation failed, so the
+/// payload's other files still apply.
+pub(super) fn apply_section(content: &str, input: &str, mut context: ApplyContext<'_>) -> Applied {
+	apply_operations(content, input, &mut context).unwrap_or_else(Applied::Unchanged)
 }

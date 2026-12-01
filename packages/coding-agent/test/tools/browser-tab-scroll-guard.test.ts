@@ -11,18 +11,16 @@ let client: TernSocketClient | undefined;
 
 afterEach(async () => {
 	client?.close();
-	client = undefined;
 	await daemon?.close();
-	daemon = undefined;
 });
 
-/** A tab on a fake Tern daemon that answers every op, so only argument handling can fail a call. */
-async function openTab(): Promise<{ tab: TernTab; fake: FakeDaemon }> {
+/** A tab on a fake Tern daemon that answers every op, so only argument handling can fail a call; returns its wheel steps. */
+async function openTab(): Promise<{ tab: TernTab; wheels: () => Array<Record<string, unknown>> }> {
 	const fake = await startFakeDaemon(op => {
-		if (op.op !== "eval") return { ok: {} };
-		const args = Array.isArray(op.args) ? op.args : [];
 		// The viewport centre a page scroll wheels over comes from the kit's `geometry` read.
-		if (args[0] === "geometry") return { ok: { value: { value: { innerWidth: 800, innerHeight: 600 } } } };
+		if (op.op === "eval" && Array.isArray(op.args) && op.args[0] === "geometry") {
+			return { ok: { value: { value: { innerWidth: 800, innerHeight: 600 } } } };
+		}
 		return { ok: {} };
 	});
 	daemon = fake;
@@ -41,51 +39,35 @@ async function openTab(): Promise<{ tab: TernTab; fake: FakeDaemon }> {
 		output: new RunOutput(),
 		screenshots: [],
 	});
-	return { tab, fake };
-}
-
-/** The wheel steps the tab sent to the daemon. */
-function wheels(fake: FakeDaemon): Array<Record<string, unknown>> {
-	return fake.requests.flatMap(request => {
-		const events: unknown = request.op.events;
-		if (!Array.isArray(events)) return [];
-		return events.filter((event): event is Record<string, unknown> => isRecord(event) && event.type === "wheel");
-	});
+	const wheels = () =>
+		fake.requests.flatMap(({ op }) =>
+			Array.isArray(op.events)
+				? op.events.filter((event): event is Record<string, unknown> => isRecord(event) && event.type === "wheel")
+				: [],
+		);
+	return { tab, wheels };
 }
 
 describe("tab.scroll() argument guard", () => {
-	// Issue #19161: `{direction, amount}` carries no delta key, so it used to read as (0, 0) and
-	// scroll nothing without telling the caller its call shape was wrong.
-	it("rejects an object that names no delta, and names the call that does what it meant", async () => {
-		const { tab, fake } = await openTab();
-
-		const failure = await tab.scroll({ direction: "down", amount: 600 }).catch((error: unknown) => error);
-
-		expect(String(failure)).toContain("tab.scroll() takes pixel deltas as numbers: (dx, dy) or ({x, y})");
-		expect(String(failure)).toContain("tab.scroll(0, 600)");
-		expect(wheels(fake)).toEqual([]);
-	});
-
+	// Issue #19161: `{direction, amount}` carries no delta key, so it read as (0, 0) and silently scrolled nothing.
 	it.each([
-		["up", -600],
-		["left", -600],
-		["right", 600],
-	])("names the %s call for the direction/amount shape", async (direction, signed) => {
-		const { tab } = await openTab();
-
-		const failure = await tab.scroll({ direction, amount: 600 }).catch((error: unknown) => error);
-
-		const expected = direction === "up" ? `tab.scroll(0, ${signed})` : `tab.scroll(${signed}, 0)`;
-		expect(String(failure)).toContain(expected);
+		["down", "tab.scroll(0, 600)"],
+		["up", "tab.scroll(0, -600)"],
+		["left", "tab.scroll(-600, 0)"],
+		["right", "tab.scroll(600, 0)"],
+	])("rejects {direction: %p, amount} and names %p", async (direction, suggestion) => {
+		const { tab, wheels } = await openTab();
+		const failure = String(await tab.scroll({ direction, amount: 600 }).catch((error: unknown) => error));
+		expect(failure).toContain("tab.scroll() takes pixel deltas as numbers: (dx, dy) or ({x, y})");
+		expect(failure).toContain(suggestion);
+		expect(wheels()).toEqual([]);
 	});
 
 	it("keeps scrolling for the documented delta shapes", async () => {
-		const { tab, fake } = await openTab();
-
+		const { tab, wheels } = await openTab();
 		await tab.scroll(0, 600);
 		await tab.scroll({ y: 300 });
-
-		expect(wheels(fake).map(wheel => [wheel.dx, wheel.dy])).toEqual([
+		expect(wheels().map(wheel => [wheel.dx, wheel.dy])).toEqual([
 			[0, 600],
 			[0, 300],
 		]);

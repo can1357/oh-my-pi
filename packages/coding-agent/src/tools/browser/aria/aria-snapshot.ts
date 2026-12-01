@@ -77,9 +77,9 @@ export async function resolveAriaRefHandle(page: Page | Frame, ref: string): Pro
 
 /**
  * Playwright-only selector engines/pseudos no backend can parse; matched to fail fast instead of
- * waiting out the action timeout. Callers skip it for query-handler prefixes (`text/`, `aria/`, …).
+ * waiting out the action timeout. Skipped for query-handler prefixes ({@link SELECTOR_ENGINE_PREFIXES}).
  */
-export const PLAYWRIGHT_ONLY_SELECTOR_RE =
+const PLAYWRIGHT_ONLY_SELECTOR_RE =
 	/:has-text\(|:text\(|:text-is\(|:text-matches\(|:visible\b|:hidden\b|:nth-match\(|:near\(|:above\(|:below\(|:right-of\(|:left-of\(/;
 
 function describeNonString(selector: unknown): string {
@@ -108,6 +108,50 @@ export function assertSelectorString(selector: unknown): asserts selector is str
 			"tab.click/type/fill/waitFor take string selectors only — " +
 			'call the element\'s own method instead (tab.id(n).click()) or pass a string like "aria-ref=eN".',
 	);
+}
+
+/** Query-handler and legacy prefixes whose selectors are never Playwright syntax. */
+const SELECTOR_ENGINE_PREFIXES = [
+	"aria/",
+	"text/",
+	"xpath/",
+	"pierce/",
+	"label/",
+	"placeholder/",
+	"testid/",
+	"alt/",
+	"title/",
+	"role/",
+	"aria-ref=",
+	"aria-ref/",
+	"ariaref/",
+	"p-",
+] as const;
+
+/** The retired `p-<engine>/` query-handler prefixes still accepted. */
+const LEGACY_SELECTOR_PREFIXES = ["p-aria/", "p-text/", "p-xpath/", "p-pierce/"] as const;
+
+/**
+ * Reject a selector no backend parses: a non-string, Playwright-only syntax outside a query-handler
+ * prefix, or an unknown `p-<engine>/` prefix. The puppeteer and Tern parsers share it so both refuse the same input.
+ */
+export function assertSupportedSelector(selector: unknown): asserts selector is string {
+	assertSelectorString(selector);
+	if (
+		!SELECTOR_ENGINE_PREFIXES.some(prefix => selector.startsWith(prefix)) &&
+		PLAYWRIGHT_ONLY_SELECTOR_RE.test(selector)
+	) {
+		throw new ToolError(
+			`Playwright-only selector ${JSON.stringify(selector)} is not supported by the browser tool. ` +
+				`Use a puppeteer text selector ("text/Allow all"), an aria selector ("aria/Name"), CSS, or "xpath/...".`,
+		);
+	}
+	// Only an engine-shaped `p-<name>/` prefix is a retired query handler; `p-button` is a custom element (PrimeNG).
+	if (/^p-[a-z]+\//.test(selector) && !LEGACY_SELECTOR_PREFIXES.some(prefix => selector.startsWith(prefix))) {
+		throw new ToolError(
+			`Unsupported selector prefix. Use CSS or puppeteer query handlers (aria/, text/, xpath/, pierce/). Got: ${selector}`,
+		);
+	}
 }
 
 /**

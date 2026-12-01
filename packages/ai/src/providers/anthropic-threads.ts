@@ -456,25 +456,12 @@ function continueBreakpoints(appended: MessageParam[]): MessageParam[] {
 		}
 	}
 	if (!template || !first) return appended;
-	const marked = (m: number, b: number) =>
-		(m === first[0] && b === first[1]) || (newest !== undefined && m === newest[0] && b === newest[1]);
-	return appended.map((message, m) => {
-		if (m !== first[0] && typeof message.content === "string") return message;
-		const content: ContentBlockParam[] =
-			typeof message.content === "string" ? [{ type: "text", text: message.content }] : message.content;
-		let changed = typeof message.content === "string";
-		const next = content.map((block, b) => {
-			if (!marked(m, b)) {
-				const stripped = withoutCacheControl(block);
-				changed ||= stripped !== block;
-				return stripped;
-			}
-			if (!isCacheable(block) || block.cache_control) return block;
-			changed = true;
-			return { ...block, cache_control: { ...template } };
-		});
-		return changed ? { ...message, content: next } : message;
-	});
+	return placeBreakpoints(
+		appended,
+		first[0],
+		template,
+		(m, b) => (m === first[0] && b === first[1]) || (newest !== undefined && m === newest[0] && b === newest[1]),
+	);
 }
 
 /** Cache breakpoints Anthropic counts per request, system and tools included. */
@@ -487,6 +474,36 @@ function headBreakpoints(params: MessageCreateParamsStreaming): number {
 	}
 	for (const tool of params.tools ?? []) if ("cache_control" in tool && tool.cache_control) count++;
 	return count;
+}
+
+/**
+ * Rewrites cache breakpoints so exactly the blocks `isMarked` accepts carry one: unmarked blocks lose theirs,
+ * marked cacheable blocks without one get a copy of `template`. String content is expanded to a text block
+ * only in `firstMessage`; unchanged messages keep their identity.
+ */
+function placeBreakpoints(
+	messages: MessageParam[],
+	firstMessage: number,
+	template: CacheControlEphemeral,
+	isMarked: (m: number, b: number) => boolean,
+): MessageParam[] {
+	return messages.map((message, m) => {
+		if (m !== firstMessage && typeof message.content === "string") return message;
+		const content: ContentBlockParam[] =
+			typeof message.content === "string" ? [{ type: "text", text: message.content }] : message.content;
+		let changed = typeof message.content === "string";
+		const next = content.map((block, b) => {
+			if (!isMarked(m, b)) {
+				const stripped = withoutCacheControl(block);
+				changed ||= stripped !== block;
+				return stripped;
+			}
+			if (!isCacheable(block) || block.cache_control) return block;
+			changed = true;
+			return { ...block, cache_control: { ...template } };
+		});
+		return changed ? { ...message, content: next } : message;
+	});
 }
 
 /**
@@ -525,21 +542,5 @@ function bridgeBreakpoints(params: MessageCreateParamsStreaming, storedLength: n
 	if (marks.some(([m, b]) => m === fm && b === fb)) return messages;
 	const keep = new Set<string>([`${fm}:${fb}`]);
 	for (let i = marks.length - 1; i >= 0 && keep.size < budget; i--) keep.add(`${marks[i][0]}:${marks[i][1]}`);
-	return messages.map((message, m) => {
-		if (m !== fm && typeof message.content === "string") return message;
-		const content: ContentBlockParam[] =
-			typeof message.content === "string" ? [{ type: "text", text: message.content }] : message.content;
-		let changed = typeof message.content === "string";
-		const next = content.map((block, b) => {
-			if (!keep.has(`${m}:${b}`)) {
-				const stripped = withoutCacheControl(block);
-				changed ||= stripped !== block;
-				return stripped;
-			}
-			if (!isCacheable(block) || block.cache_control) return block;
-			changed = true;
-			return { ...block, cache_control: { ...template } };
-		});
-		return changed ? { ...message, content: next } : message;
-	});
+	return placeBreakpoints(messages, fm, template, (m, b) => keep.has(`${m}:${b}`));
 }

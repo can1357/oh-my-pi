@@ -45,6 +45,8 @@ import type { InteractiveModeContext } from "../../modes/types";
 import { continuesConversation } from "../utils/conversation-position";
 import { computeSessionContextBreakdown } from "../../session/context-usage-runtime";
 import { buildSessionContextView } from "../../session/context-view";
+import { USER_INTERRUPT_LABEL } from "../../session/messages";
+import { announceSessionMove } from "../../session/session-move-notice";
 import { sessionModeRows } from "../../slash-commands/helpers/session-modes";
 import { buildToolsMarkdown } from "../../slash-commands/helpers/tools-markdown";
 import type { AsyncJobSnapshotItem } from "../../session/agent-session";
@@ -1347,6 +1349,7 @@ export class CommandController {
 					recallTagsMatch: state.recallTagsMatch,
 				},
 				config.scoping,
+				config.mentalModelMaxTokens,
 			);
 			if (seeds.length === 0) {
 				this.ctx.showStatus(`No built-in seeds apply to scoping=${config.scoping}.`);
@@ -1719,13 +1722,10 @@ export class CommandController {
 	 * If the target directory does not exist, the user is asked whether to create
 	 * it. The active session file and artifacts are moved into the target
 	 * directory's session bucket so `/resume` from that directory can find it.
+	 * A running turn is interrupted first (see `#relocateSession`), and the move
+	 * leaves a notice in the transcript for the model.
 	 */
 	async handleMoveCommand(targetPath?: string): Promise<void> {
-		if (this.ctx.session.isStreaming) {
-			this.ctx.showWarning("Wait for the current response to finish or abort it before moving.");
-			return;
-		}
-
 		let input: string | undefined = targetPath?.trim() || undefined;
 
 		// No argument in TUI mode: open the path autocomplete overlay.
@@ -1783,10 +1783,17 @@ export class CommandController {
 					return false;
 				}
 			}
+			// A turn still running would keep issuing tool calls against the directory
+			// being left, so stop it first; the paused drain keeps its withdrawn
+			// messages from restarting a turn in the old cwd while the move lands.
+			if (this.ctx.session.isStreaming) {
+				await this.ctx.session.withQueueDrainPaused(() => this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL }));
+			}
 			return this.#relocateSession(resolvedPath);
 		});
 		if (moved) {
 			this.ctx.present(() => successLineView(`Moved to ${resolvedPath}`));
+			await announceSessionMove(this.ctx.session, { fromCwd: cwd, cwd: resolvedPath });
 		}
 	}
 
@@ -1795,20 +1802,25 @@ export class CommandController {
 	 * checkout when ovnfs is found, else a linked git worktree) on
 	 * `branch` (default `wt/<timestamp>`), carrying uncommitted changes along
 	 * unless `keepChanges` is false, then relocate the session there like `/move`.
-	 * Returns the worktree only when the session now lives in it.
+	 * A running turn is interrupted first — creating the worktree and cleaning the
+	 * source checkout rewrite the directory it is working in — and the move leaves
+	 * a notice in the transcript. Returns the worktree only when the session now
+	 * lives in it.
 	 */
 	async handleWorktreeCommand(
 		branch?: string,
 		options: { keepChanges?: boolean } = {},
 	): Promise<SessionWorktree | undefined> {
-		if (this.ctx.session.isStreaming) {
-			this.ctx.showWarning("Wait for the current response to finish or abort it before creating a worktree.");
-			return undefined;
-		}
 		let created: SessionWorktree | undefined;
 		await this.#withSessionMove(async () => {
 			const branchName = branch?.trim() || defaultSessionWorktreeBranch();
 			const cwd = this.ctx.sessionManager.getCwd();
+			// Creating the worktree and cleaning the source checkout rewrite the directory a
+			// running turn works in, so stop it first; the paused drain keeps its withdrawn
+			// messages from restarting a turn in the source checkout while the move lands.
+			if (this.ctx.session.isStreaming) {
+				await this.ctx.session.withQueueDrainPaused(() => this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL }));
+			}
 			this.ctx.showWorking("maintenance", { label: `Creating worktree on ${branchName}…`, startedAt: Date.now() });
 			let worktree: SessionWorktree;
 			try {
@@ -1839,6 +1851,7 @@ export class CommandController {
 			this.ctx.present(() => successLineView(formatSessionWorktreeSummary(worktree, cleanup.cleaned)));
 			return true;
 		});
+		if (created) await announceSessionMove(this.ctx.session, { fromCwd: created.sourceCwd, cwd: created.path });
 		return created;
 	}
 

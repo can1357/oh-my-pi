@@ -5,7 +5,7 @@ import { lzmaAloneDecompress } from "./codecs/lzma";
 import { isXz, xzDecompress } from "./codecs/xz";
 import { isZstd, zstdDecompress } from "./codecs/zstd";
 import { readCpioEntriesFromBuffer, sniffCpio } from "./cpio";
-import { ArchiveError } from "./error";
+import { ArchiveError, toArchiveError } from "./error";
 import { assertEntryCount, assertIndexSize, assertInMemorySize } from "./limits";
 import type { ByteSource } from "./source";
 import type { ArchiveIndexEntry, FormatReader, FormatReadOptions } from "./types";
@@ -309,8 +309,7 @@ export const readRpm: FormatReader = async (source, options) => {
 	try {
 		return await readRpmArchive(source, options);
 	} catch (error) {
-		if (error instanceof ArchiveError) throw error;
-		throw new ArchiveError(error instanceof Error ? error.message : String(error));
+		throw toArchiveError(error);
 	}
 };
 

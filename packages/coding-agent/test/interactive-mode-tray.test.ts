@@ -353,8 +353,9 @@ describe("InteractiveMode tray", () => {
 		});
 		expect([scan, widgetJob, bareJob].map(outline)).toEqual([
 			"card(head(dot name time tools(text icon)) doing(call) meta(model stats))",
-			"card(head(dot name id time) glance(omp.hud.glance omp.hud.spark stage))",
-			"card(head(dot name id time) out)",
+			// A running job offers its output.
+			"card(head(dot name id time) glance(omp.hud.glance omp.hud.spark stage) acts(button))",
+			"card(head(dot name id time) out acts(button))",
 		]);
 		const [head, doing, meta] = children(scan);
 		// Its own name, not its type; the tool count beside the clock.
@@ -522,6 +523,29 @@ describe("InteractiveMode tray", () => {
 		expect(dockNode("omp.composer.focus")).toBeUndefined();
 	});
 
+	it("opens the Tape for /hub and moves the keys into the glance for /jobs, only on a tray host", async () => {
+		const mode = await open();
+		await seed();
+		expect(mode.openFleetTape()).toBe(true);
+		const sheet = mode.shell.overlays.top();
+		const tape = sheet && nodes(describeTree(sheet.node, staticEnvironment(currentTheme())) as NativeNode);
+		expect(tape?.[0]?.p).toMatchObject({ role: "omp.overlay.tape", size: "full" });
+		const lanes = tape?.filter(node => role(node) === "omp.tape.lane").map(node => node.p?.ref);
+		expect(lanes).toContain("TrayScan");
+		// Esc on the Tape (Tern sends `fleet.tape=off` on its node) takes the sheet down.
+		const tapeNode = nodesOf(sheet!.node).find(node => (node.props() as { role?: string }).role === "omp.tape")!;
+		hostAction(tapeNode, "fleet.tape", "off");
+		expect(mode.shell.overlays.top()).toBeUndefined();
+
+		expect(mode.focusFleet()).toBe(true);
+		expect(trayOf().p).toMatchObject({ focus: 1 });
+
+		native.set(false);
+		await traySynced();
+		expect(mode.openFleetTape()).toBe(false);
+		expect(mode.focusFleet()).toBe(false);
+	});
+
 	it("sends no tray cards and keeps the pill and the hub off a native tray host; on one, the hub key focuses the tray", async () => {
 		const mode = await open();
 		native.set(false);
@@ -568,7 +592,7 @@ describe("InteractiveMode tray", () => {
 		registry.setStatus("TrayScan", "idle");
 		await traySynced();
 		const quiet = trayOf();
-		expect(quiet.p).toEqual({ role: "omp.tray", quiet: true, main: "idle" });
+		expect(quiet.p).toEqual({ role: "omp.tray", hub: true, quiet: true, main: "idle" });
 		// Nothing grouped: each finished agent is its own card, in spawn order, no done card.
 		const cards = children(quiet);
 		expect(cards.map(card => `${card.p?.item}:${card.p?.ref}`)).toEqual(["agent:TrayScan", "agent:TrayOld"]);

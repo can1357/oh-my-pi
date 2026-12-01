@@ -121,10 +121,13 @@ pub fn determine_path(graph: &mut AsciiGraph, edge: EdgeId) {
 
 	let preferred_from = from.offset(preferred);
 	let preferred_to = to.offset(preferred_end);
-	let alternative_from = from.offset(alternative);
-	let alternative_to = to.offset(alternative_end);
 	let preferred_path = get_path(&graph.grid, preferred_from, preferred_to).map(merge_path);
-	let alternative_path = get_path(&graph.grid, alternative_from, alternative_to).map(merge_path);
+	// Equal ports find the same route, and ties go to the preferred one.
+	let alternative_path = if (alternative, alternative_end) == (preferred, preferred_end) {
+		None
+	} else {
+		get_path(&graph.grid, from.offset(alternative), to.offset(alternative_end)).map(merge_path)
+	};
 
 	let (mut start_dir, mut end_dir, mut path) = match (preferred_path, alternative_path) {
 		(Some(preferred_path), Some(alternative_path)) => {
@@ -152,7 +155,7 @@ pub fn determine_path(graph: &mut AsciiGraph, edge: EdgeId) {
 			LayoutDirection::LR => (Dir::Down, Dir::Up),
 			LayoutDirection::TD => (Dir::Right, Dir::Left),
 		};
-		let rerouted = [
+		let pairs = [
 			(preferred, preferred_end),
 			(preferred, alternative_end),
 			(alternative, preferred_end),
@@ -161,9 +164,13 @@ pub fn determine_path(graph: &mut AsciiGraph, edge: EdgeId) {
 			(side_b, side_b),
 			(side_a, side_b),
 			(side_b, side_a),
-		]
-		.into_iter()
-		.filter_map(|(start, end)| {
+		];
+		let candidates = (0..).zip(pairs).filter_map(|(index, (start, end))| {
+			// A repeated pair finds the same route with the same rank, and
+			// `min_by_key` keeps the first of equal ranks.
+			if pairs[..index].contains(&(start, end)) {
+				return None;
+			}
 			let candidate =
 				get_path_avoiding(&graph.grid, from.offset(start), to.offset(end), &all_taken)
 					.map(merge_path)?;
@@ -208,9 +215,8 @@ pub fn determine_path(graph: &mut AsciiGraph, edge: EdgeId) {
 				end,
 				candidate,
 			))
-		})
-		.min_by_key(|(rank, ..)| *rank);
-		if let Some((_, start, end, candidate)) = rerouted {
+		});
+		if let Some((_, start, end, candidate)) = candidates.min_by_key(|(rank, ..)| *rank) {
 			(start_dir, end_dir, path) = (start, end, candidate);
 		}
 	}
@@ -368,10 +374,10 @@ pub fn determine_label_line(graph: &mut AsciiGraph, edge: EdgeId) {
 	}
 }
 
-/// When [`label_column`] shifts a label off a node border onto one of the
-/// segment's endpoint columns (`min_x` or `max_x`), only half of that column
-/// lies inside `[center(min_x), center(max_x)]`; size the endpoint column so
-/// its interior half still covers `target_span`.
+/// When the label's column is one of the segment's endpoint columns (`min_x`
+/// or `max_x`), only half of that column lies inside
+/// `[center(min_x), center(max_x)]`; size the endpoint column so its interior
+/// half still covers `target_span`.
 fn required_column_width(
 	graph: &AsciiGraph,
 	min_x: i32,
@@ -379,8 +385,7 @@ fn required_column_width(
 	column: i32,
 	target_span: i32,
 ) -> i32 {
-	let middle = min_x + (max_x - min_x).div_euclid(2);
-	if min_x < max_x && column != middle && (column == min_x || column == max_x) {
+	if min_x < max_x && (column == min_x || column == max_x) {
 		let other_end = if column == min_x { max_x } else { min_x };
 		let other_end_half = graph
 			.column_width
