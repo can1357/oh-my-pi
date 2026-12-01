@@ -1254,7 +1254,7 @@ describe("ACP agent", () => {
 
 	it("adds background subagent spend to usage_update cost (#19102)", async () => {
 		const { harness, sessionId, session } = await openSession();
-		session.getContextUsage = () => ({ contextWindow: 1000, tokens: 10 });
+		session.getContextUsage = () => ({ contextWindow: 1000, tokens: 10, percent: 1 });
 		session.sessionManager.appendMessage(costing(1));
 		// A blocking `task` result carries its child's $0.30; a background spawn's carries nothing.
 		session.sessionManager.appendMessage(toolResult("blocking", "task", "done", { usage: costing(0.3).usage }));
@@ -1346,7 +1346,7 @@ describe("ACP agent", () => {
 		const { harness, sessionId, session } = await openSession();
 		// The window reported is the model's at the moment the update is built.
 		const turnModel = session.model!;
-		session.getContextUsage = () => ({ tokens: 10, contextWindow: turnModel.contextWindow, percent: 0 });
+		session.getContextUsage = () => ({ tokens: 10, contextWindow: turnModel.contextWindow ?? 0, percent: 0 });
 		cfgCompactionThresholdPercent.set(Settings.instance, 50);
 		// The model switches to a 1M window while the end-of-turn update is being prepared.
 		session.hydratePersistedSubagents = () => session.setModel({ ...TEST_MODELS[1], contextWindow: 1_000_000 });
@@ -1377,7 +1377,7 @@ describe("ACP agent", () => {
 
 		try {
 			await loadSession(harness, stored.sessionId);
-			harness.sessions.at(-1)!.getContextUsage = () => ({ contextWindow: 1000, tokens: 10 });
+			harness.sessions.at(-1)!.getContextUsage = () => ({ contextWindow: 1000, tokens: 10, percent: 1 });
 			await promptText(harness, stored.sessionId, "ping");
 			expect(lastCost(harness, stored.sessionId)).toBeCloseTo(1.2, 10);
 		} finally {
