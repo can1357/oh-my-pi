@@ -8,6 +8,7 @@ import type { RankingStrategyResolver } from "../usage/registry";
 import type { SessionAffinity, SessionCredential } from "./affinity";
 import { raceSignal } from "./abort";
 import {
+	AUTH_BLOCK_SCOPE,
 	credentialBlockScopesForRequest,
 	DEFAULT_BLOCK_MS,
 	OAUTH_ORG_POLICY_BLOCK_SCOPE,
@@ -31,8 +32,10 @@ import {
 	type UsageRankingResult,
 } from "./rank";
 import { mergeRefreshedCredential, type OAuthRefresher, oauthRefreshSkewMs } from "./refresh";
+import { resolveCredentialIdentityKey } from "./sqlite-credential-store";
 import type { AuthCredentialStore } from "./store";
 import {
+	type AccountSwitchReason,
 	type ApiKeyCredential,
 	type AuthApiKeyOptions,
 	type AuthCredential,
@@ -873,7 +876,20 @@ export class CredentialSelector {
 		// allowance left), and opt-in reclaim (the sibling ranking picks next has
 		// higher priority and is measured at or above its `reclaimAbovePct`). The
 		// tier outranks the rest: a pin confirmed to offer it holds against siblings
-		// that are not, since only it can serve what the request asked for.
+		// that are not, since only it can serve what the request asked for. Routing
+		// and the switch reason both read the rules below, so a reported reason is
+		// the rule that fired.
+		const evictionRules = {
+			reclaim: (pinned: OAuthCandidate, sibling: OAuthCandidate): boolean =>
+				sibling.reclaimReady === true && (sibling.accountPriority ?? 0) > (pinned.accountPriority ?? 0),
+			reserve: (pinned: OAuthCandidate, sibling: OAuthCandidate): boolean =>
+				pinned.inReserve === true && sibling.reserveMeasured === true && sibling.inReserve === false,
+			"allowance-spent": (pinned: OAuthCandidate, sibling: OAuthCandidate): boolean =>
+				pinned.allowanceSpent === true &&
+				sibling.usage !== null &&
+				sibling.allowanceSpent === false &&
+				!this.#deps.blocks.isBlocked(provider, providerKey, sibling.selection.index, blockScopes),
+		};
 		const automaticPinWouldBeEvicted = (excludePreflightFailures: boolean): boolean => {
 			if (sessionPinIsExplicit || preferredCandidate === undefined) return false;
 			const rankedWinner = candidates.find(
@@ -884,8 +900,8 @@ export class CredentialSelector {
 			);
 			const pinOffersTier = preferredCandidate.serviceTierOffered === true;
 			if (
-				rankedWinner?.reclaimReady === true &&
-				(rankedWinner.accountPriority ?? 0) > (preferredCandidate.accountPriority ?? 0) &&
+				rankedWinner !== undefined &&
+				evictionRules.reclaim(preferredCandidate, rankedWinner) &&
 				!(pinOffersTier && rankedWinner.serviceTierOffered !== true)
 			) {
 				return true;
@@ -901,18 +917,9 @@ export class CredentialSelector {
 				) {
 					return true;
 				}
-				if (
-					preferredCandidate.inReserve === true &&
-					candidate.reserveMeasured === true &&
-					candidate.inReserve === false
-				) {
-					return true;
-				}
 				return (
-					preferredCandidate.allowanceSpent === true &&
-					candidate.usage !== null &&
-					candidate.allowanceSpent === false &&
-					!this.#deps.blocks.isBlocked(provider, providerKey, candidate.selection.index, blockScopes)
+					evictionRules.reserve(preferredCandidate, candidate) ||
+					evictionRules["allowance-spent"](preferredCandidate, candidate)
 				);
 			});
 		};
@@ -1110,6 +1117,50 @@ export class CredentialSelector {
 		const lastResortCandidates = explicitPin
 			? [explicitPin, ...candidates.filter(candidate => candidate !== explicitPin)]
 			: candidates;
+		// Why the session left its pin for the `served` account. Runs only on a
+		// switch, so steady-state requests pay one id comparison.
+		const pinnedCredentialId = sessionCredential?.type === "oauth" ? sessionCredential.credentialId : undefined;
+		const explainSwitch = (served: OAuthCredential): AccountSwitchReason | undefined => {
+			// A dead grant inside tryOAuth disables its row and fails over recursively,
+			// leaving candidate indices stale: find the pin by row id and both
+			// candidates by account identity.
+			const entries = this.#deps.pool.entries(provider);
+			const pinnedIndex = entries.findIndex(entry => entry.id === pinnedCredentialId);
+			const candidateFor = (credential: AuthCredential | undefined): OAuthCandidate | undefined => {
+				const key = credential && resolveCredentialIdentityKey(provider, credential);
+				return key
+					? candidates.find(
+							candidate => resolveCredentialIdentityKey(provider, candidate.selection.credential) === key,
+						)
+					: undefined;
+			};
+			const pinned = candidateFor(entries[pinnedIndex]?.credential);
+			if (
+				pinnedIndex === -1 ||
+				pinned === undefined ||
+				!sessionPreferredCanRefreshOrUse ||
+				preflightFailures.has(pinned) ||
+				this.#deps.blocks.isScopeBlocked(provider, providerKey, pinnedIndex, AUTH_BLOCK_SCOPE) ||
+				this.#deps.blocks.isScopeBlocked(provider, providerKey, pinnedIndex, OAUTH_REFRESH_FAILURE_BLOCK_SCOPE)
+			) {
+				return "unavailable";
+			}
+			if (this.#deps.blocks.isBlocked(provider, providerKey, pinnedIndex, blockScopes)) return "blocked";
+			const pinnedAccountKey = oauthAccountKey(pinned.selection.credential);
+			if (
+				(enforcePlanRequirement && planGate?.(pinned.usage) !== true) ||
+				(enforceAccounts && (pinnedAccountKey === undefined || !accountIds?.has(pinnedAccountKey)))
+			) {
+				return "plan";
+			}
+			if (!sessionPreferredIsWarm) return "cold";
+			const servedCandidate = candidateFor(served);
+			if (servedCandidate === undefined) return undefined;
+			if (evictionRules.reclaim(pinned, servedCandidate)) return "reclaim";
+			if (evictionRules.reserve(pinned, servedCandidate)) return "reserve";
+			if (evictionRules["allowance-spent"](pinned, servedCandidate)) return "allowance-spent";
+			return undefined;
+		};
 
 		let checkPoolExhaustion = this.#deps.affinity.isRestricted(provider, sessionId);
 		for (const pass of passes) {
@@ -1143,6 +1194,15 @@ export class CredentialSelector {
 					sessionBasis: sessionCredential,
 				});
 				if (!resolved) continue;
+				if (
+					sessionId &&
+					pinnedCredentialId !== undefined &&
+					resolved.credentialId !== undefined &&
+					resolved.credentialId !== pinnedCredentialId
+				) {
+					const reason = explainSwitch(resolved.credential);
+					if (reason) this.#deps.affinity.noteSwitch(provider, sessionId, resolved.credentialId, reason);
+				}
 				// A dead grant makes `tryOAuth` re-resolve onto a sibling, whose own
 				// verdict that inner pass already attached.
 				const servedByCandidate =

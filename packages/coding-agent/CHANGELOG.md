@@ -22,6 +22,7 @@
 - New session-title prompt that gives more reliable titles with small local models ([#17386](https://github.com/can1357/oh-my-pi/issues/17386))
 - The "Could not restore model" warning now says to log in again with `/login <provider>` or set an API key when credentials are missing ([#12024](https://github.com/can1357/oh-my-pi/issues/12024))
 - The browser tool description notes that `requests()`/`request()` show credential header values as `[redacted]` ([#19582](https://github.com/can1357/oh-my-pi/issues/19582))
+- When a session's OAuth account changes, the TUI shows the old and new account and the rule that moved it (reserve, reclaim, blocked, cold pin and so on), the log records it at info level by credential id, and RPC clients receive an `account_switched` event ([#19623](https://github.com/can1357/oh-my-pi/pull/19623) by [@will-bogusz](https://github.com/will-bogusz))
 
 ### Fixed
 

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `AuthStorage.sessions.takeSwitchReason()` returns, once, which rule moved the session off its previous OAuth account (`unavailable`, `blocked`, `plan`, `cold`, `reserve`, `allowance-spent`, `reclaim`, `released` or `pinned`) ([#19623](https://github.com/can1357/oh-my-pi/pull/19623) by [@will-bogusz](https://github.com/will-bogusz))
+
 ### Fixed
 
 - auth-gateway forwards structured `response_format` (`json_schema`/`json_object`) to Chat Completions upstreams and returns 400 for upstreams that cannot honor it, instead of silently returning free text ([#20815](https://github.com/can1357/oh-my-pi/issues/20815))
