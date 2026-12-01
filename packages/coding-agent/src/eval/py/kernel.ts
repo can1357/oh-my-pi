@@ -3,12 +3,13 @@
  *
  * Speaks NDJSON with `runner.py` over stdin/stdout. One subprocess per kernel
  * instance; sessions reuse a single subprocess across executions. Cancellation
- * writes `{"type":"interrupt","id":…}` naming the execution, then sends
- * `kill("SIGINT")`, which interrupts that cell with a `KeyboardInterrupt`.
- * Shutdown writes `{"type":"exit"}` and escalates to SIGTERM/SIGKILL on
- * timeout.
+ * writes `{"type":"interrupt","id":…}` naming the execution, then interrupts
+ * that cell with a `KeyboardInterrupt`: `kill("SIGINT")` on POSIX, a named
+ * event on Windows (see `windows-interrupt.ts`). Shutdown writes
+ * `{"type":"exit"}` and escalates to SIGTERM/SIGKILL on timeout.
  */
 import * as path from "node:path";
+import type { Subprocess } from "bun";
 import { $env, $flag, isBunTestRuntime, logger, Snowflake } from "@oh-my-pi/pi-utils";
 import { Settings } from "../../config/settings";
 import { registerOnBoard } from "../../daemon/client";
@@ -33,6 +34,7 @@ import {
 } from "./runtime";
 import { hostHasInheritableConsole, shouldDetachKernel, shouldHideKernelWindow } from "./spawn-options";
 import type { PythonToolRequest } from "./executor";
+import { PYTHON_INTERRUPT_EVENT_ENV, WindowsInterruptEvent } from "./windows-interrupt";
 
 export type {
 	KernelExecuteOptions,
@@ -223,6 +225,7 @@ export interface PythonKernelStartOptions extends KernelStartOptions {
 
 export class PythonKernel extends BaseKernel<PythonKernelExecuteOptions> {
 	#installedPreludes = new Map<string, PythonPreludeSource>();
+	#interruptEvent: WindowsInterruptEvent | null = null;
 
 	/** @param pythonPath Interpreter executable this kernel runs on; reported as the runtime in eval state. */
 	private constructor(
@@ -260,6 +263,15 @@ export class PythonKernel extends BaseKernel<PythonKernelExecuteOptions> {
 			options,
 			JSON.stringify({ type: "tool_cancel", id }),
 		);
+	}
+
+	/**
+	 * On Windows, sets the runner's interrupt event: `kill("SIGINT")` terminates the process there.
+	 * Without the event the interrupt is skipped, and the caller's escalation ends the kernel.
+	 */
+	override async interrupt(): Promise<void> {
+		if (process.platform !== "win32") return await super.interrupt();
+		if (this.isAlive()) this.#interruptEvent?.set();
 	}
 
 	/** Synchronize enabled capability snippets before the next user cell. */
@@ -364,19 +376,31 @@ export class PythonKernel extends BaseKernel<PythonKernelExecuteOptions> {
 
 		const scriptPath = await stageRunnerScript("omp-python-runner", "py", RUNNER_SCRIPT);
 		const kernel = new PythonKernel(Snowflake.next(), runtime.pythonPath);
+		const interruptEvent =
+			process.platform === "win32"
+				? WindowsInterruptEvent.create(`Local\\omp-python-interrupt-${process.pid}-${kernel.id}`)
+				: null;
+		if (interruptEvent) spawnEnv[PYTHON_INTERRUPT_EVENT_ENV] = interruptEvent.name;
+		kernel.#interruptEvent = interruptEvent;
 
-		const proc = Bun.spawn([runtime.pythonPath, "-u", scriptPath], {
-			cwd: options.cwd,
-			detached: shouldDetachKernel(process.platform),
-			env: spawnEnv,
-			stdin: "pipe",
-			stdout: "pipe",
-			stderr: "pipe",
-			windowsHide: shouldHideKernelWindow({
-				platform: process.platform,
-				hostHasInheritableConsole: hostHasInheritableConsole(),
-			}),
-		});
+		let proc: Subprocess<"pipe", "pipe", "pipe">;
+		try {
+			proc = Bun.spawn([runtime.pythonPath, "-u", scriptPath], {
+				cwd: options.cwd,
+				detached: shouldDetachKernel(process.platform),
+				env: spawnEnv,
+				stdin: "pipe",
+				stdout: "pipe",
+				stderr: "pipe",
+				windowsHide: shouldHideKernelWindow({
+					platform: process.platform,
+					hostHasInheritableConsole: hostHasInheritableConsole(),
+				}),
+			});
+		} catch (err) {
+			interruptEvent?.close();
+			throw err;
+		}
 
 		kernel.setProcess(proc);
 		const board = registerOnBoard({
@@ -387,7 +411,10 @@ export class PythonKernel extends BaseKernel<PythonKernelExecuteOptions> {
 			pid: proc.pid,
 		});
 		// Exit covers every teardown path: shutdown, kill, and crashes.
-		void proc.exited.finally(() => board.dispose());
+		void proc.exited.finally(() => {
+			board.dispose();
+			interruptEvent?.close();
+		});
 
 		const startup = { signal: options.signal, deadlineMs: options.deadlineMs };
 		const startupBudget = Math.min(getRemainingTimeMs(startup.deadlineMs) ?? STARTUP_TIMEOUT_MS, STARTUP_TIMEOUT_MS);
