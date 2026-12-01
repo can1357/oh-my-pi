@@ -7,9 +7,11 @@ import { assistantMessage, testModel } from "./helpers/uai2";
 /**
  * Cross-provider switches cannot replay a prior turn's `thinking` natively, so
  * `transformMessages` demotes it to `text`, usually in the TARGET model's
- * canonical thinking dialect. Claude targets get bare prose instead: Anthropic's
- * `reasoning_extraction` classifier flags thinking tags in prior history.
- * Same-model continuations keep the native block.
+ * canonical thinking dialect. Claude is the exception: its `reasoning_extraction`
+ * classifier refuses another model's reasoning in prior history whether it is
+ * wrapped in thinking tags or written as bare prose, so every Claude target gets
+ * the turn's reply without its thinking. Same-model continuations keep the
+ * native block.
  */
 const REASONING = "The user wants the Paris weather; I will call get_weather with city=Paris.";
 const REPLY = { type: "text", text: "Checking the forecast." } as const;
@@ -61,24 +63,38 @@ describe("transformMessages cross-provider thinking demotion → canonical diale
 		// Bedrock cross-region inference profiles exercise dotted-prefix identity classification.
 		"us.anthropic.claude-haiku-4-5-20251001-v1:0",
 		"global.anthropic.claude-opus-4-8",
-	])("renders demoted foreign reasoning as bare prose for Claude target %s", id => {
+	])("drops another model's reasoning for every Claude target and keeps its reply (%s)", id => {
 		const turn = geminiTurn([{ type: "thinking", thinking: REASONING, thinkingSignature: "google-sig" }, REPLY]);
-		expect(renderDemotedThinking(id, REASONING)).toBe(REASONING);
-		expect(transformedContent(turn, claude(id))).toMatchObject([{ type: "text", text: REASONING }, REPLY]);
+		expect(transformedContent(turn, claude(id))).toEqual([REPLY]);
 	});
 
-	it.each([
-		["a demoted block that becomes final after empty thinking blocks drop", [`${REASONING}\n`, " \n\t"], REASONING],
-		["whitespace already trailing bare demoted thinking", ["The plan is complete.\n \t"], "The plan is complete."],
-	])("trims %s", (_, thoughts, expected) => {
-		const turn = geminiTurn(
-			thoughts.map((thinking, i) => ({
-				type: "thinking",
-				thinking,
-				thinkingSignature: i === 0 ? "google-sig" : "",
-			})),
-		);
-		expect(transformedContent(turn, claude())).toMatchObject([{ type: "text", text: expected }]);
+	it("leaves a Claude target no text from a turn that held only another model's thinking", () => {
+		// Anthropic rejects a final assistant text that ends with whitespace;
+		// these turns' reasoning ends with whitespace, and a Claude target gets
+		// no text from them at all.
+		for (const thoughts of [[`${REASONING}\n`, " \n\t"], ["The plan is complete.\n \t"]]) {
+			const turn = geminiTurn(
+				thoughts.map((thinking, i) => ({
+					type: "thinking",
+					thinking,
+					thinkingSignature: i === 0 ? "google-sig" : "",
+				})),
+			);
+			expect(transformedContent(turn, claude())).toEqual([]);
+		}
+	});
+
+	it("trims a demoted <think> span another model wrote as the final block", () => {
+		// A Claude target reads a foreign turn's leading `<think>` text as demoted
+		// reasoning, so a demoted block can again be the last block sent, and
+		// Anthropic rejects a final assistant text that ends with whitespace.
+		const turn = assistantMessage([{ type: "text", text: "<think>\ncodex inline plan\n</think>\n" }], {
+			api: "openai-codex-responses",
+			provider: "openai-codex",
+			model: "gpt-5.5",
+			stopReason: "stop",
+		});
+		expect(transformedContent(turn, claude())).toMatchObject([{ type: "text", text: "\ncodex inline plan" }]);
 	});
 
 	it("keeps the native thinking block for a same-provider/same-model continuation", () => {

@@ -10,11 +10,16 @@ import {
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import {
 	dropsForeignReasoningPayload,
+	type ForeignThinkingReader,
 	isSameModelTurn,
 	shouldDropTruncatedThinkingOnlyAssistant,
+	thinkingDropsByAuthor,
 } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { replaysSignedReasoningText } from "@oh-my-pi/pi-ai/utils/reasoning-source";
+import { apiRouteFor } from "@oh-my-pi/pi-catalog/compat/behavior";
+import { resolveFactoryDroidPolicy } from "@oh-my-pi/pi-catalog/compat/factory-droid";
 import { resolveThinkingReplayTokens, type ThinkingReplayTokens } from "@oh-my-pi/pi-catalog/compat/thinking-replay";
+import { resolveGitLabDuoModelIdentity } from "@oh-my-pi/pi-catalog/provider-models";
 import type { ModelTokenizer } from "@oh-my-pi/pi-catalog/types";
 import * as natives from "@oh-my-pi/pi-natives";
 import { isRecord, materializeString, stringifyJson } from "@oh-my-pi/pi-utils";
@@ -56,6 +61,7 @@ type TokenizerModel = Pick<Model, "tokenizer"> &
 		thinking?: Model["thinking"];
 		reasoning?: boolean;
 		requestModelId?: string;
+		providerType?: string;
 	};
 
 /** The api/provider/model a {@link Tokenizer} counts for. */
@@ -127,6 +133,57 @@ function reasoningReplayReader(model: TokenizerModel | null | undefined): ModelI
 export function reasoningReplayKey(model: TokenizerModel | null | undefined): string {
 	const reader = reasoningReplayReader(model);
 	return reader ? `${reader.api}\0${reader.provider}\0${reader.id}` : "";
+}
+
+/**
+ * The model a request's history is transformed for: the model itself, or the
+ * inner wire model an agent proxy encodes against. Factory Droid rebuilds the
+ * model for its routed API, and GitLab Duo for its alias's upstream id, before
+ * `transformMessages` runs, so their foreign-thinking rule is the inner
+ * model's, and GitLab Duo's own turns record that upstream id.
+ */
+function foreignThinkingReader(model: TokenizerModel | null | undefined): ForeignThinkingReader | undefined {
+	if (!model?.api || !model.provider || !model.id) return undefined;
+	const reader: ForeignThinkingReader = {
+		api: model.api,
+		provider: model.provider,
+		id: model.id,
+		reasoning: model.reasoning === true,
+		requestModelId: model.requestModelId,
+		providerType: model.providerType,
+		thinking: model.thinking,
+		compat: model.compat,
+	};
+	if (model.api === "factory-droid-agent") {
+		const wire = resolveFactoryDroidPolicy({ id: model.id, requestModelId: model.requestModelId })?.wire;
+		const api = wire ?? "openai-completions";
+		return api === "google-generate" ? reader : { ...reader, api, compat: undefined };
+	}
+	if (model.provider === "gitlab-duo") {
+		const api = apiRouteFor("gitlab-duo", model.id)?.api;
+		const id = resolveGitLabDuoModelIdentity(model.id)?.upstreamModelId;
+		if (id && (api === "anthropic-messages" || api === "openai-responses" || api === "openai-completions")) {
+			return { ...reader, api, id, compat: undefined };
+		}
+	}
+	return reader;
+}
+
+/** Every input of a {@link ForeignThinkingReader} that changes what it drops; equal keys drop alike. */
+function foreignThinkingKey(reader: ForeignThinkingReader | undefined): string {
+	if (reader === undefined) return "";
+	const compat = reader.compat;
+	const modelRouter = compat !== undefined && "modelRouter" in compat && compat.modelRouter === true;
+	return [
+		reader.api,
+		reader.provider,
+		reader.id,
+		reader.requestModelId ?? "",
+		reader.providerType ?? "",
+		reader.reasoning ? 1 : 0,
+		modelRouter ? 1 : 0,
+		JSON.stringify(reader.thinking ?? null),
+	].join("\0");
 }
 
 /** Request state a {@link Tokenizer} counts for, beyond its model. */
@@ -327,6 +384,9 @@ export class Tokenizer {
 	readonly #frameBilling: snapcompact.FrameBilling;
 	readonly frameBillingKey: string;
 	readonly #reasoningReader: ModelIdentity | undefined;
+	/** The reader {@link thinkingDropsByAuthor} judges another model's thinking for. */
+	readonly #thinkingReader: ForeignThinkingReader | undefined;
+	readonly #foreignThinkingKey: string;
 	/** The counted model's identity, set even when filtering leaves no reasoning reader. */
 	readonly #model: ModelIdentity | undefined;
 	/** Whether the reader strips native reasoning items out of its Responses requests. */
@@ -381,6 +441,8 @@ export class Tokenizer {
 		this.#frameBilling = snapcompact.frameBilling(model ?? undefined);
 		this.frameBillingKey = snapcompact.frameBillingKey(this.#frameBilling);
 		this.#reasoningReader = reasoningReplayReader(model);
+		this.#thinkingReader = foreignThinkingReader(model);
+		this.#foreignThinkingKey = foreignThinkingKey(this.#thinkingReader);
 		this.#model = modelIdentity(model);
 		this.#filtersReasoningHistory = filtersReasoningHistory(model);
 		this.#rebuiltThinkingTurns = rebuiltThinkingTurns(model);
@@ -539,7 +601,23 @@ export class Tokenizer {
 
 	#measureMessage(message: AgentMessage, excludeEncryptedReasoning: boolean, latestTurn: boolean): number {
 		if (message.role !== "assistant") return this.#counter.count(message);
-		return this.#counter.count(message, this.#replayPlan(message, excludeEncryptedReasoning, latestTurn));
+		const plan = this.#replayPlan(message, excludeEncryptedReasoning, latestTurn);
+		return this.#counter.count(this.#withoutForeignThinking(message), plan);
+	}
+
+	/**
+	 * `message` without the thinking and redacted-thinking blocks
+	 * `transformMessages` drops because another model wrote them
+	 * ({@link thinkingDropsByAuthor}): the request carries neither their text
+	 * nor their signed reasoning.
+	 */
+	#withoutForeignThinking(message: AssistantMessage): AssistantMessage {
+		const drops = this.#thinkingReader && thinkingDropsByAuthor(message, this.#thinkingReader);
+		if (!drops) return message;
+		const content = message.content.filter(
+			(block, index) => (block.type !== "thinking" && block.type !== "redactedThinking") || !drops(index),
+		);
+		return content.length === message.content.length ? message : { ...message, content };
 	}
 
 	/**
@@ -662,7 +740,8 @@ export class Tokenizer {
 			resolveThinkingReplayTokens(model ?? {}) === this.thinkingReplayTokens &&
 			ollamaChatDropsOwnThinking(model) === this.#dropsOllamaThinking &&
 			completionsDropsOwnThinking(model) === this.#dropsCompletionsThinking &&
-			(options?.nativeHistoryReplay ?? true) === this.nativeHistoryReplay
+			(options?.nativeHistoryReplay ?? true) === this.nativeHistoryReplay &&
+			foreignThinkingKey(foreignThinkingReader(model)) === this.#foreignThinkingKey
 		);
 	}
 }

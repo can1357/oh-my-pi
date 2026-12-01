@@ -494,14 +494,6 @@ describe("countMessage replayed thinking", () => {
 		["on Bedrock", bedrockOpus, bedrockOpus, VISIBLE, "toolUse"],
 		// Omitted display: no visible thinking, the same reasoning billed.
 		["with its thinking omitted", opus, opus, "", "toolUse"],
-		// The Claude API keeps another model's signature from the same deployment.
-		[
-			"from another Claude model on the same deployment",
-			opus,
-			bundled("anthropic", "claude-opus-5"),
-			VISIBLE,
-			"toolUse",
-		],
 		// The thinking finished, signed, before max_tokens or an abort cut the text short.
 		["that stopped on length", opus, opus, VISIBLE, "length"],
 		["aborted after its thinking", opus, opus, VISIBLE, "aborted"],
@@ -515,14 +507,16 @@ describe("countMessage replayed thinking", () => {
 	test.each([
 		// A signature is bound to the deployment that minted it.
 		["a turn from another host", bedrockOpus, opus],
-		// Bedrock binds it to the model too: another model's turn replays as text.
+		// Claude receives no other model's thinking, other Claude models included.
+		["another Claude model's turn on the same deployment", opus, bundled("anthropic", "claude-opus-5")],
+		// Bedrock binds it to the model too: a foreign Claude turn's thinking drops.
 		[
 			"another Claude model's turn on Bedrock",
 			bedrockOpus,
 			bundled("amazon-bedrock", "global.anthropic.claude-opus-5"),
 		],
-	] as const)("charges only the visible blocks for %s, never the signature", (_case, model, from) => {
-		expect(new Tokenizer(model).countMessage(signedTurn(from, VISIBLE))).toBe(VISIBLE_TOKENS);
+	] as const)("charges only the answer and tool blocks for %s", (_case, model, from) => {
+		expect(new Tokenizer(model).countMessage(signedTurn(from, VISIBLE))).toBe(2);
 	});
 
 	test("charges nothing for a filtered reader's own thinking, which its request never sends", () => {

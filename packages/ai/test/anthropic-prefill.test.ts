@@ -66,7 +66,7 @@ it("replays signed and redacted thinking only when the serving credential matche
 	expect(replayBlocks(2, assistant)).toEqual(full);
 });
 
-it("preserves latest Anthropic thinking blocks even when model id changes", () => {
+it("drops latest Anthropic thinking blocks when the model id changes", () => {
 	const switchedModel = testModel("anthropic-messages", "anthropic", "claude-opus-4-6-20251201", {
 		baseUrl: "https://api.anthropic.com",
 	});
@@ -77,7 +77,8 @@ it("preserves latest Anthropic thinking blocks even when model id changes", () =
 	const assistant = reply([...thinking, { type: "text", text: "Answer" }], { model: "claude-sonnet-4-6-20251201" });
 	const transformed = transformMessages([user("continue"), assistant], switchedModel);
 	const content = transformed.find((m): m is AssistantMessage => m.role === "assistant")?.content;
-	expect(content?.slice(0, 2)).toEqual(thinking);
+	// Claude receives no other model's thinking, other Claude models included.
+	expect(content).toEqual([{ type: "text", text: "Answer" }]);
 });
 
 it("preserves a completed thinking signature on an aborted turn interrupted during later output", () => {
