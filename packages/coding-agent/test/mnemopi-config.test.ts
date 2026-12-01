@@ -54,7 +54,7 @@ const agentDir = "/tmp/mnemopi-blank-db-path-test";
 it.each([
 	[" \t ", path.join(getMemoriesDir(agentDir), "mnemopi", "mnemopi.db")],
 	["  ~/custom.db  ", path.join(os.homedir(), "custom.db")],
-	["/tmp/link/../db.sqlite3", "/tmp/link/../db.sqlite3".replaceAll("/", path.sep)],
+	["/tmp/link/../db.sqlite3", "/tmp/link/../db.sqlite3"],
 ] as const)("resolves dbPath %s", (dbPath, expected) => {
 	expect(config({ "mnemopi.dbPath": dbPath }, agentDir).dbPath).toBe(expected);
 });
