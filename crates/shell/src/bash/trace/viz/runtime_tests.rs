@@ -369,7 +369,7 @@ fn bare_test_bracket_without_operands_renders_instead_of_panicking() {
 	for (script, expected) in [
 		("[", &[""][..]),
 		("a && [", &["a", "&& "]),
-		("! [", &["not "]),
+		("! [", &["!"]),
 		("x=$(a); [", &["x = ⟨a⟩", ""]),
 		("test", &[""]),
 	] {
@@ -377,6 +377,17 @@ fn bare_test_bracket_without_operands_renders_instead_of_panicking() {
 		let texts: Vec<String> = rows(&p).into_iter().map(|(text, _)| text).collect();
 		assert_eq!(texts, expected, "{script:?}");
 	}
+}
+
+#[test]
+fn until_loops_are_drawn_as_until_not_the_while_read_idiom() {
+	let head = |script: &str| {
+		let p = present(&RunTrace::new(script), &Options::default());
+		rows(&p).into_iter().next().unwrap().0
+	};
+	assert_eq!(head("while read x; do a; done"), "for x in lines:");
+	let until = head("until read x; do a; done");
+	assert!(until.starts_with("until read"), "{until:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
