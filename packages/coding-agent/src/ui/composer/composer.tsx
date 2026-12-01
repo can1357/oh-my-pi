@@ -76,6 +76,7 @@ import type { MentionPopupTerm, PopupItemTerm, PopupTerm } from "../styles/compo
 import { type ComposerStatus, caretOverflow, composerShape } from "../styles/composer/shapes";
 import {
 	type Atom,
+	type AttachmentLoad,
 	atomRanges,
 	type ChipKind,
 	chipColor,
@@ -418,6 +419,17 @@ export class Composer {
 	/** Each pending image's source link (a file path or URL), parallel to {@link pendingImages}. */
 	readonly pendingImageLinks: (string | undefined)[] = [];
 	/**
+	 * Placeholders of attachments still loading ({@link beginAttachment}), each holding its chip's
+	 * place among {@link pendingImages}, with how far along it is (0–1, undefined while unknown).
+	 */
+	readonly #loads = new Map<DraftImage, Signal<number | undefined>>();
+	/** Bumped when an attachment starts or stops loading. */
+	readonly #loadsRevision = signal(0);
+	/** Work held until the draft's attachments are in ({@link afterAttachments}), in order. */
+	readonly #afterLoads: (() => void)[] = [];
+	/** Settles once nothing waits for the draft's attachments ({@link whenAttached}). */
+	#attached: PromiseWithResolvers<void> | undefined;
+	/**
 	 * Receives each submission (after atoms are expanded and the submit transform ran); replaces
 	 * the `onSubmit` option. The app's input loop sets it.
 	 */
@@ -654,6 +666,133 @@ export class Composer {
 		}
 		this.#registerAtom(label, expansion, options);
 		this.#insert(`${label} `);
+	}
+
+	/**
+	 * Insert chip `label` for an attachment of `kind` still loading, expanding to `expansion` (its
+	 * marker, no pixel size yet) on submit. It takes its place among {@link pendingImages} at once,
+	 * as a placeholder the returned load fills in; its card shows the load's progress, and a
+	 * submission waits for it ({@link afterAttachments}).
+	 */
+	beginAttachment(label: string, expansion: string, kind: "image" | "video"): AttachmentLoad {
+		const placeholder: DraftImage = { type: "image", data: "", mimeType: "" };
+		const progress = signal<number | undefined>(undefined);
+		this.#loads.set(placeholder, progress);
+		this.#loadsRevision.set(this.#loadsRevision.peek() + 1);
+		this.insertAtom(label, expansion, { kind, image: placeholder });
+		return {
+			progress: fraction => {
+				if (this.#loads.get(placeholder) === progress) progress.set(fraction);
+			},
+			land: (image, size, link) => {
+				if (!this.#loads.delete(placeholder)) return;
+				this.#fill(placeholder, image, size, link);
+				this.#settled();
+			},
+			fail: () => {
+				if (!this.#loads.delete(placeholder)) return;
+				this.#drop(placeholder);
+				this.#settled();
+			},
+		};
+	}
+
+	/** Make `placeholder` the image that loaded for it (`size` pixels, its file `link`); its chip states the size. */
+	#fill(placeholder: DraftImage, image: DraftImage, size: PixelSize | undefined, link: string | undefined): void {
+		// Copies of the draft taken while it loaded (history, a stashed draft) hold the placeholder
+		// too: filling it in place gives them the image.
+		Object.assign(placeholder, image);
+		const at = this.pendingImages.indexOf(placeholder);
+		if (at !== -1) this.pendingImageLinks[at] = link;
+		const atoms = this.#atoms.peek();
+		const index = atoms.findIndex(atom => atom.image === placeholder);
+		if (index !== -1) {
+			const atom = atoms[index]!;
+			const expansion =
+				size && atom.expansion !== undefined ? withMarkerPixelSize(atom.expansion, size) : atom.expansion;
+			// A new atom: its card is drawn anew, with the picture.
+			this.#atoms.set(atoms.with(index, { ...atom, expansion }));
+		}
+		this.relinkImages();
+	}
+
+	/** Take the chip of `placeholder`, whose attachment never loaded, out of the draft. */
+	#drop(placeholder: DraftImage): void {
+		// The last image's place goes with it. An earlier one keeps it, as the markers after it count
+		// places; unreferenced, it is dropped on submit.
+		if (this.pendingImages.at(-1) === placeholder) {
+			this.pendingImages.pop();
+			this.pendingImageLinks.pop();
+			this.#linksRevision.set(this.#linksRevision.peek() + 1);
+		}
+		const atoms = this.#atoms.peek();
+		const atom = atoms.find(candidate => candidate.image === placeholder);
+		if (!atom) return;
+		this.#atoms.set(atoms.filter(candidate => candidate !== atom));
+		this.#removeLabel(atom.label);
+	}
+
+	/** Remove every occurrence of chip `label` from the draft, with the space after each. */
+	#removeLabel(label: string): void {
+		const text = this.#text();
+		const cursor = this.#cursor();
+		let next = "";
+		let at = 0;
+		let shift = 0;
+		for (let from = text.indexOf(label); from !== -1; from = text.indexOf(label, at)) {
+			const to = from + label.length + (text[from + label.length] === " " ? 1 : 0);
+			if (cursor > from) shift += Math.min(cursor, to) - from;
+			next += text.slice(at, from);
+			at = to;
+		}
+		if (at === 0) return;
+		this.#change(0, text.length, next + text.slice(at), cursor - shift, "edit");
+	}
+
+	/** An attachment stopped loading: once none of the draft's loads, the work held for them runs. */
+	#settled(): void {
+		this.#loadsRevision.set(this.#loadsRevision.peek() + 1);
+		if (!this.pendingImages.some(image => this.#loads.has(image))) this.#releaseHeld(true);
+	}
+
+	/** End the wait for the draft's attachments: the held work runs (`run`) or is dropped (a new draft). */
+	#releaseHeld(run: boolean): void {
+		const held = this.#afterLoads.splice(0);
+		if (run) for (const work of held) work();
+		this.#attached?.resolve();
+		this.#attached = undefined;
+	}
+
+	/**
+	 * Hold `run` (a submission) until the draft's attachments still loading are in or gone. False
+	 * when none loads: the caller goes ahead now. A new draft drops what is held.
+	 */
+	afterAttachments(run: () => void): boolean {
+		if (!this.pendingImages.some(image => this.#loads.has(image))) return false;
+		this.#afterLoads.push(run);
+		return true;
+	}
+
+	/** Whether work waits for the draft's attachments ({@link afterAttachments}): input typed meanwhile comes after it. */
+	waitingForAttachments(): boolean {
+		return this.#afterLoads.length > 0;
+	}
+
+	/** Settles once no work waits for the draft's attachments: at once when none does. */
+	whenAttached(): Promise<void> {
+		if (this.#afterLoads.length === 0) return Promise.resolve();
+		this.#attached ??= Promise.withResolvers<void>();
+		return this.#attached.promise;
+	}
+
+	/**
+	 * How far along chip `atom`'s attachment is while it loads ({@link beginAttachment}): 0–1, `null`
+	 * while unknown (reactive). Undefined once it is in.
+	 */
+	attachmentProgress(atom: Atom): number | null | undefined {
+		this.#loadsRevision();
+		const progress = atom.image && this.#loads.get(atom.image);
+		return progress ? (progress() ?? null) : undefined;
 	}
 
 	/** Remember `label` as an atom of the draft without inserting it (the text already holds it). */
@@ -1199,7 +1338,10 @@ export class Composer {
 	relinkImages(): void {
 		this.#linksRevision.set(this.#linksRevision.peek() + 1);
 		const resolver = this.#linkResolver;
-		const missing = this.pendingImages.filter((_, i) => this.pendingImageLinks[i] === undefined);
+		// A loading attachment's placeholder gets its link as it lands.
+		const missing = this.pendingImages.filter(
+			(image, i) => this.pendingImageLinks[i] === undefined && !this.#loads.has(image),
+		);
 		if (!resolver || missing.length === 0) return;
 		void resolver(missing).then(
 			links => {
@@ -1270,6 +1412,7 @@ export class Composer {
 		for (const kind of ["paste", "image", "video"] as const) this.#counts[kind] = 0;
 		this.pendingImages.length = 0;
 		this.pendingImageLinks.length = 0;
+		this.#releaseHeld(false);
 		this.#linksRevision.set(this.#linksRevision.peek() + 1);
 		batch(() => {
 			this.#text.set("");
@@ -1952,6 +2095,8 @@ export class Composer {
 	/** Send the draft: atoms expanded, the submit transform applied, then the draft cleared into history. */
 	submit(): void {
 		if (this.#disableSubmit()) return;
+		// Sent with its attachments: one still loading holds the submission until it is in.
+		if (this.afterAttachments(() => this.submit())) return;
 		const raw = this.#text();
 		if (raw.trim() === "" && !this.onSubmit) return;
 		let text = expandAtoms(raw, this.#atoms());
@@ -2145,8 +2290,9 @@ export class Composer {
 				return sigil > 0 ? [{ from: 0, to: sigil, s: "hide" }] : undefined;
 			}
 			const { ranges, extra } = decorations();
+			// A loading image has no picture yet: registering its placeholder would pin an empty blob.
 			const out: TspEditorDecoration[] = ranges.map(({ from, to, atom }) =>
-				atom.kind === "image" && atom.image
+				atom.kind === "image" && atom.image && !this.#loads.has(atom.image)
 					? { from, to, s: "accent strong", blob: draftImageBlob(atom.image) }
 					: { from, to, s: (atom.kind === "token" && atom.s) || "accent strong" },
 			);
