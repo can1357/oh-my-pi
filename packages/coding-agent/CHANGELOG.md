@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added SpecStream as a web search engine (`web/specstream`), using `SPECSTREAM_API_KEY` or a stored `specstream` credential ([#20345](https://github.com/can1357/oh-my-pi/pull/20345) by [@Specstreamai](https://github.com/Specstreamai))
 - With `task.crossInstance`, typing in a session gives the omp instances it messaged in the last 10 minutes a fresh 20-message budget, so human-in-the-loop exchanges between sessions are no longer refused ([#21241](https://github.com/can1357/oh-my-pi/issues/21241))
 - RPC-mode sessions (`--mode rpc`) now join cross-instance agent messaging like the TUI does, and prompts sent by the RPC client also refresh that budget ([#21241](https://github.com/can1357/oh-my-pi/issues/21241))
 - Transcript blocks for aborted replies now flag the interruption, including an Esc interrupt; a silent abort still ends the reply as done
