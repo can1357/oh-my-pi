@@ -27,6 +27,7 @@ import {
 	resolveModelFromString,
 } from "../config/model-resolver";
 import { acceptsVideoChat } from "../config/model-roles";
+import videoQuestionClipTemplate from "../prompts/tools/video-question-clip.md" with { type: "text" };
 import videoQuestionSystemPromptTemplate from "../prompts/tools/video-question-system.md" with { type: "text" };
 import { journalCompletion } from "../session/model-usage-journal";
 import { concreteThinkingLevel, resolveThinkingLevelForModel, toReasoningEffort } from "../thinking/levels";
@@ -336,11 +337,11 @@ async function staticVideoPart(
 function withClipOffsetNote(source: VideoQuestionSource, question: string): string {
 	if (source.kind !== "file" || !source.range || source.range.start === 0) return question;
 	const { start, end } = source.range;
-	const span =
-		end === undefined
-			? `from ${formatVideoTimestamp(start)} to the end`
-			: `from ${formatVideoTimestamp(start)} to ${formatVideoTimestamp(end)}`;
-	return `${question}\n\n(The attached video is the clip ${span} of a longer video and its clock starts at 0:00; add ${formatVideoTimestamp(start)} to its timestamps for positions in the full video.)`;
+	return prompt.render(videoQuestionClipTemplate, {
+		question,
+		start: formatVideoTimestamp(start),
+		...(end !== undefined && { end: formatVideoTimestamp(end) }),
+	});
 }
 
 /** The single user turn of a built generateContent payload (AI Studio, Vertex). */
