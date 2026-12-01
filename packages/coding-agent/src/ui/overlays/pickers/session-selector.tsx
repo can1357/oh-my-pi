@@ -79,6 +79,11 @@ export interface SessionSelectorProps {
 	readonly fillHeight?: boolean;
 	/** The picker is the whole program (`omp --resume`): Tern draws it filling the screen, not as a sheet. */
 	readonly standalone?: boolean;
+	/**
+	 * The terminal lays out a `window` of the list and asks for the rest (Tern's `window` feature): Tern gets a
+	 * slice around what is in sight instead of a prefix that grows to the selection.
+	 */
+	readonly windowed?: () => boolean;
 	/** Host lock while a picked session resumes (input is ignored). */
 	readonly locked?: () => boolean;
 	/** Clock of ages (default `Date.now`). */
@@ -95,10 +100,16 @@ const HISTORY_MERGE_DEBOUNCE_MS = 150;
 const HISTORY_MERGE_MIN_QUERY = 2;
 /** Leave most of a frame free for input and painting, even on an all-projects search. */
 const FUZZY_SLICE_MS = 4;
-/** Initial native row window: keeps wire frames under one 64KB APC chunk even over 100k sessions. */
+/** Rows per native window: keeps wire frames under one 64KB APC chunk even over 100k sessions. */
 const NATIVE_WINDOW_STEP = 200;
-/** Expand the native window before keyboard navigation reaches its tail. */
+/** Move (or grow) the native window before keyboard navigation reaches its edge. */
 const NATIVE_WINDOW_LOOKAHEAD = 40;
+
+/** The rows of the list sent to a native picker: `at … at + count - 1`. */
+interface NativeWindow {
+	at: number;
+	count: number;
+}
 /** Avoid exploding every row into 2 lines on a lone ASCII letter while typing a word. */
 const SINGLE_ASCII = /^[\x00-\x7f]$/;
 
@@ -230,18 +241,47 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		const late = fuzzy();
 		return pinnedFirst(plan.rank(Array.from(promptExcerpts()?.keys() ?? []), late?.search === plan ? late.rows : []));
 	});
-	const nativeLimit = signal(NATIVE_WINDOW_STEP);
+	const windowed = (): boolean => props.windowed?.() === true;
+	/** A terminal without the `window` feature shows `order` as the whole list: its window stays a prefix. */
+	const nativeWindow = signal<NativeWindow>(
+		{ at: 0, count: NATIVE_WINDOW_STEP },
+		{ equals: (a, b) => a.at === b.at && a.count === b.count },
+	);
+	/** The window centred on rows `from … to - 1`, holding all of them. */
+	const windowAround = (from: number, to: number): NativeWindow => {
+		const count = Math.max(NATIVE_WINDOW_STEP, to - from);
+		const at = Math.floor((from + to - count) / 2);
+		return { at: Math.max(0, Math.min(visible().length - count, at)), count };
+	};
+	/** A fresh window holding row `index`. */
+	const resetWindow = (index: number): void =>
+		nativeWindow.set(
+			windowed()
+				? windowAround(index, index + 1)
+				: { at: 0, count: Math.max(NATIVE_WINDOW_STEP, index + NATIVE_WINDOW_LOOKAHEAD + 1) },
+		);
+	/** Keeps row `index` (the selection) clear of the window's edges, unless an edge is the list's. */
 	const ensureWindow = (index: number): void => {
-		if (index >= nativeLimit.peek() - NATIVE_WINDOW_LOOKAHEAD) {
-			nativeLimit.set(Math.max(nativeLimit.peek() + NATIVE_WINDOW_STEP, index + NATIVE_WINDOW_LOOKAHEAD + 1));
+		const { at, count } = nativeWindow.peek();
+		if (!windowed()) {
+			if (index >= count - NATIVE_WINDOW_LOOKAHEAD) {
+				nativeWindow.set({
+					at: 0,
+					count: Math.max(count + NATIVE_WINDOW_STEP, index + NATIVE_WINDOW_LOOKAHEAD + 1),
+				});
+			}
+			return;
 		}
+		const nearTop = at > 0 && index < at + NATIVE_WINDOW_LOOKAHEAD;
+		const nearEnd = at + count < visible().length && index >= at + count - NATIVE_WINDOW_LOOKAHEAD;
+		if (nearTop || nearEnd) nativeWindow.set(windowAround(index, index + 1));
 	};
 	const selectedPath = signal<string | null>(null);
 	const pickCurrent = (): void => {
 		const list = visible();
 		const at = props.currentSessionPath ? list.findIndex(s => s.path === props.currentSessionPath) : -1;
 		const index = at >= 0 ? at : 0;
-		nativeLimit.set(Math.max(NATIVE_WINDOW_STEP, index + NATIVE_WINDOW_LOOKAHEAD + 1));
+		resetWindow(index);
 		selectedPath.set(list[index]?.path ?? null);
 	};
 	pickCurrent();
@@ -271,7 +311,8 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 			}
 		}
 		// Fuzzy matches always rank after literal and history matches; skip when the window is already full.
-		const needFuzzy = !immediateHistory && plan.literalCount + (nextHistory?.excerpts.size ?? 0) < nativeLimit.peek();
+		const { at, count } = nativeWindow.peek();
+		const needFuzzy = !immediateHistory && plan.literalCount + (nextHistory?.excerpts.size ?? 0) < at + count;
 		if (!needFuzzy) {
 			if (nextHistory) history.set(nextHistory);
 			return;
@@ -339,7 +380,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 			search.set(line);
 			if (!changed) return;
 			fuzzy.set(undefined);
-			nativeLimit.set(NATIVE_WINDOW_STEP);
+			resetWindow(0);
 			scheduleSettle(line.text);
 			// Follow the best result as more matches arrive, unless the user picks a row.
 			if (line.text.trim()) selectedPath.set(null);
@@ -422,15 +463,15 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		batch(() => {
 			scope.set(next);
 			fuzzy.set(undefined);
-			nativeLimit.set(NATIVE_WINDOW_STEP);
 			const activeQuery = query();
 			if (activeQuery && next === "all") runSettle(activeQuery, true);
 			const list = visible();
 			const at = prevSelected ? list.findIndex(row => row.path === prevSelected) : -1;
 			if (at >= 0) {
-				ensureWindow(at);
+				resetWindow(at);
 				selectedPath.set(prevSelected!);
 			} else if (activeQuery) {
+				resetWindow(0);
 				selectedPath.set(null);
 			} else {
 				pickCurrent();
@@ -528,9 +569,9 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 				return true;
 			// The query keeps Ctrl+A / Ctrl+E for its caret; Home and End move through the results.
 			case "home":
-				// Back at the top, drop the rows an End or long scroll sent to the terminal.
+				// Back at the top, a fresh window: drop the rows an End or a long scroll grew it to.
 				batch(() => {
-					nativeLimit.set(NATIVE_WINDOW_STEP);
+					resetWindow(0);
 					selectAt(0);
 				});
 				return true;
@@ -625,7 +666,14 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 			return passage;
 		};
 	});
-	const nativeRows = structural(() => visible().slice(0, nativeLimit()));
+	/** The window over the list as it is now: a list that shrank under it (deletes) slides it back. */
+	const slice = structural(() => {
+		const list = visible();
+		const { at, count } = nativeWindow();
+		const from = Math.min(at, Math.max(0, list.length - count));
+		return { at: from, rows: list.slice(from, from + count) };
+	});
+	const nativeRows = structural(() => slice().rows);
 	const items = structural<TspPickerItem[]>(() => {
 		const at = now();
 		const withFolder = showFolder();
@@ -869,6 +917,8 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 				hits={hits}
 				selected={() => selected()?.path ?? null}
 				total={() => all().length}
+				window={() => (windowed() ? { at: slice().at, size: visible().length } : undefined)}
+				onRange={(from, to) => nativeWindow.set(windowAround(from, to))}
 				actions={actions}
 				state={state}
 				message={() => (state() !== "ready" ? message()?.text : undefined)}

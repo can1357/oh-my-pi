@@ -176,6 +176,39 @@ test("Tab keeps the highlighted search results in rank order, each naming its fo
 	}
 });
 
+test("a windowed picker sends the rows around the selection and those Tern asks for", async () => {
+	await using ui = await nativeShell();
+	const many = Array.from({ length: 1000 }, (_, i) => mk(i + 1, `Session ${i}`, `prompt ${i}`));
+	ui.shell.overlays.show(
+		() =>
+			fullscreenMenuView(
+				"sessions",
+				<SessionSelector sessions={many} windowed={() => true} onSelect={noop} onCancel={noop} />,
+			),
+		{ focus: sessionSelectorFocus },
+	);
+	const shown = (): TspPickerProps => ui.node("picker").p;
+	const paths = (from: number, to: number): string[] => many.slice(from, to).map(session => session.path);
+	expect(shown().window).toEqual({ at: 0, size: 1000 });
+	expect(shown().order).toEqual(paths(0, 200));
+	ui.type("\x1b[F");
+	expect(shown().window).toEqual({ at: 800, size: 1000 });
+	expect(shown().order).toEqual(paths(800, 1000));
+	expect(shown().selected).toBe(many[999]!.path);
+	// Scrolled away from the selection, Tern asks for the rows in sight; the selection stays.
+	ui.send({ ev: "range", sf: ui.sf, id: ui.node("picker").id, from: 500, to: 530 });
+	expect(shown().window).toEqual({ at: 415, size: 1000 });
+	expect(shown().order).toEqual(paths(415, 615));
+	expect(shown().selected).toBe(many[999]!.path);
+	// Moving the selection brings the window back to it.
+	ui.type("\x1b[A");
+	expect(shown().window).toEqual({ at: 800, size: 1000 });
+	expect(shown().selected).toBe(many[998]!.path);
+	ui.type("\x1b[H");
+	expect(shown().window).toEqual({ at: 0, size: 1000 });
+	expect(shown().selected).toBe(many[0]!.path);
+});
+
 pickerSuite({
 	dir: "overlays/session-selector",
 	mount(caseName) {
