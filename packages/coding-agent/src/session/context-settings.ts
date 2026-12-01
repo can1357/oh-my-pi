@@ -66,6 +66,20 @@ export const cfgContextFilesExtra = register({
 	},
 });
 
+/** Load context files from directories below cwd the first time a file tool touches them. */
+export const cfgContextFilesNested = register({
+	id: "contextFiles.nested",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "context",
+		group: "General",
+		label: "Nested Context Files",
+		description:
+			"Load AGENTS.md and CLAUDE.md from a directory below cwd the first time read, write, edit or ast_edit touches a path in it",
+	},
+});
+
 // ────────────────────────────────────────────────────────────────────────
 // Context
 // ────────────────────────────────────────────────────────────────────────

@@ -581,6 +581,7 @@ import { AutoParallelCoordinator } from "./auto-parallel";
 import { LeftoverProcessTracker } from "./leftover-processes";
 import { EAGER_TODO_PRELUDE_MESSAGE_TYPE, TodoTracker, type TodoTrackerHost } from "./todo-tracker";
 import { TtsrCoordinator, type TtsrCoordinatorHost } from "./ttsr-coordinator";
+import { NestedContextFiles } from "./nested-context-files";
 
 import { cfgAdvisorEnabled, cfgAdvisorMaxNotesPerUpdate } from "../advisor/settings";
 import { cfgDisasmBackend } from "../disasm/active";
@@ -1433,6 +1434,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#projectScopeRefresh: Promise<void> = Promise.resolve();
 
 	readonly #ttsr: TtsrCoordinator;
+	readonly #nestedContext: NestedContextFiles;
 	readonly #stats: SessionStatsTracker;
 
 	/** One-shot flag for expected internal plan-mode aborts. Approval actions may
@@ -2972,6 +2974,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			});
 			// A guide follows work, or rides an actual delivery; a stale queued entry cannot extend the turn.
 			thunks.push(() => (boundary === "work" || hasDelivery ? (this.#tools.takeEvalPreludeGuide() ?? null) : null));
+			// Context files below cwd that this step's file tools touched, before the next model call.
+			thunks.push(() => (boundary === "work" || hasDelivery ? (this.#nestedContext.take() ?? null) : null));
 			thunks.push(() => (boundary === "work" || hasDelivery ? (this.#pythonMemory.takeNotice() ?? null) : null));
 			// Mid-run todo reconciliation — evaluated at injection time so a turn
 			// that flips a todo just before this poll suppresses the nudge.
@@ -3061,6 +3065,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			sessionGeneration: () => this.#sessionGeneration,
 		};
 		this.#ttsr = new TtsrCoordinator(ttsrHost, config.ttsrManager);
+		this.#nestedContext = new NestedContextFiles(
+			{
+				settings: this.settings,
+				cwd: () => this.sessionManager.getCwd(),
+				messages: () => this.agent.state.messages,
+			},
+			{ noContextFiles: config.noContextFiles, excludeAgentsMd: config.excludeAgentsMd },
+		);
 		this.#extensionRunner?.setToolCallPreflight?.({
 			before: (toolCallId, tool, args) => this.#ttsr.beforeBridgedToolCall(toolCallId, tool, args),
 			after: (toolCallId, result, context) => this.#ttsr.afterBridgedToolCall(toolCallId, result, context),
@@ -6448,7 +6460,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	#afterToolCall(ctx: AfterToolCallContext): AfterToolCallResult | undefined {
+	async #afterToolCall(ctx: AfterToolCallContext): Promise<AfterToolCallResult | undefined> {
 		if (
 			this.#isTerminalYieldToolResult({
 				toolName: ctx.toolCall.name,
@@ -6461,6 +6473,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#synchronouslyTerminatedYieldToolCallIds.add(ctx.toolCall.id);
 			this.agent.abort(TERMINAL_TOOL_RESULT_ABORT_REASON);
 		}
+		await this.#nestedContext.noteToolResult(ctx);
 		return this.#ttsr.afterToolCall(ctx);
 	}
 	/**
@@ -9145,6 +9158,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#tools.clearAcpPermissionDecisions();
 		this.#tools.resetAnnouncedMounts();
 		this.#tools.clearEvalPreludeCalls();
+		this.#nestedContext.clear();
 		// A `/new`, session switch, or tree navigation reuses tool-call ids, so a
 		// still-cached background-task snapshot from the old conversation must not
 		// survive to be replayed by a focus rebuild in the reset session (#10447).

@@ -399,6 +399,10 @@ export interface AgentSessionConfig {
 	setMcpServerInstructionsSource?: (source: (() => Map<string, string> | undefined) | undefined) => void;
 	/** Time-traveling stream-rule manager. */
 	ttsrManager?: TtsrManager;
+	/** Discover no context files, nested ones included (`CreateAgentSessionOptions.noContextFiles`). */
+	noContextFiles?: boolean;
+	/** Drop `AGENTS.md` from nested context files too (`CreateAgentSessionOptions.excludeAgentsMd`). */
+	excludeAgentsMd?: boolean;
 	/** Secret obfuscator for provider and edit content. */
 	obfuscator?: SecretObfuscator;
 	/** Logical owner for retained eval kernels created by this session. */

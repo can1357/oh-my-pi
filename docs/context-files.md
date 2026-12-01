@@ -166,6 +166,35 @@ When workspace-tree scanning is enabled (`includeWorkspaceTree`), deeper-directo
 
 The workspace scan behind `<workspace-tree>` and `<dir-context>` is a snapshot: it is taken at startup and retaken when the session's directory changes (`/move`, or resuming a session from another project) or a fresh conversation starts (`/clear`, `/new`). It does not follow file edits or branch checkouts within a conversation, and resuming a session in the same directory keeps it, so an existing conversation's prompt prefix stays cacheable.
 
+## Subdirectory context files
+
+Startup discovery reads only the working directory and its ancestors, so a package's own `AGENTS.md` stays unloaded when a session starts at the repository root. Set `contextFiles.nested` to load those files when the agent first works in their directory:
+
+```yaml
+# ~/.omp/agent/config.yml
+contextFiles:
+   nested: true
+```
+
+When a successful `read`, `write`, `edit`, or `ast_edit` call touches a path below the working directory, `omp` loads the context files of every directory between the working directory and that path. Each directory is discovered as if a session had started there (same providers, shadowing, `disabledExtensions`, and `@` imports), keeping only that directory's own files. They reach the model before its next request as one hidden message, shallowest directory first, so the nearest file is the most prominent:
+
+```xml
+<system-notice id="nested-context">
+Context files for directories below the working directory, loaded because a tool touched a path in them. ...
+<file path="/abs/path/to/repo/packages/api/AGENTS.md">
+...package content...
+</file>
+</system-notice>
+```
+
+- A file loads once while its message stays whole in the conversation. If compaction, a rewind, or `/shake` removes or shortens the message, the next touch loads the file again; resuming a session does not repeat it.
+- Files at or above the working directory are never loaded this way; they are already in `<repo-rules>`.
+- `node_modules`, hidden directories (`.git`, `.venv`, ...), and everything below them are skipped.
+- `--no-context-files` turns nested loading off too. Task subagents skip nested `AGENTS.md` files, as they do at startup, and still load `CLAUDE.md`.
+- `bash`, `grep`, and `find` calls do not trigger loading, and neither do tool calls made from inside `eval`.
+- The files arrive after the call that touched the directory, so the first edit there is made without them.
+- A context file created or changed after its directory was first loaded is picked up only after `/new` or `/clear`.
+
 ## `@` imports
 
 Inside any context file, an `@path` token expands inline to the referenced file's content before injection:

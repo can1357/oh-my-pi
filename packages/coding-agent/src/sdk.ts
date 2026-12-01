@@ -901,9 +901,9 @@ export interface CreateAgentSessionOptions {
 	rules?: Rule[];
 	/** Context files (AGENTS.md content). Default: discovered walking up from cwd */
 	contextFiles?: Array<{ path: string; content: string }>;
-	/** Discover no context files: not from cwd (on start or a cwd change), not for additional workspace roots, and no nested AGENTS.md list. Explicit `contextFiles` still load. Inherited by subagents. */
+	/** Discover no context files: not from cwd (on start or a cwd change), not for additional workspace roots, not below cwd (`contextFiles.nested`), and no nested AGENTS.md list. Explicit `contextFiles` still load. Inherited by subagents. */
 	noContextFiles?: boolean;
-	/** Drop every context file named `AGENTS.md`: from `contextFiles`, cwd discovery, and additional workspace roots. Set for task subagents. */
+	/** Drop every context file named `AGENTS.md`: from `contextFiles`, cwd discovery, additional workspace roots, and `contextFiles.nested` loads. Set for task subagents. */
 	excludeAgentsMd?: boolean;
 	/** Pre-built workspace tree (skips re-scanning; passed by parents to subagents). */
 	workspaceTree?: WorkspaceTree;
@@ -5724,6 +5724,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			disconnectOwnedMcpManager: ownedMcpManager ? () => ownedMcpManager.disconnectAll() : undefined,
 			reloadOwnedMcpServers,
 			ttsrManager,
+			noContextFiles: options.noContextFiles,
+			excludeAgentsMd,
 			obfuscator,
 			agentId: resolvedAgentId,
 			agentKind,
