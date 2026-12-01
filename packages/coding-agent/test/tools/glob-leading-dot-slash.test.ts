@@ -41,12 +41,18 @@ describe("glob patterns with a leading ./", () => {
 	it("finds the same files with a leading ./ as without it", async () => {
 		expect(await matches("src/*.ts")).toEqual(["src/a.ts"]);
 		expect(await matches("./src/*.ts")).toEqual(["src/a.ts"]);
-		expect(await matches("././src/*.ts")).toEqual(["src/a.ts"]);
+		expect(await matches("././*.json")).toEqual(["package.json", "src/data.json"]);
 		expect(await matches("src/**/*.ts")).toEqual(["src/a.ts", "src/nested/b.ts"]);
 		expect(await matches("./src/**/*.ts")).toEqual(["src/a.ts", "src/nested/b.ts"]);
 		// A bare "*.json" matches at any depth; a leading ./ must not narrow it to the root.
 		expect(await matches("*.json")).toEqual(["package.json", "src/data.json"]);
 		expect(await matches("./*.json")).toEqual(["package.json", "src/data.json"]);
+	});
+
+	it("treats any number of leading ./ before a glob like the bare glob", async () => {
+		const bare = await matches("*.json");
+		expect(bare).toEqual(["package.json", "src/data.json"]);
+		expect(await matches("./././*.json")).toEqual(bare);
 	});
 
 	it("keeps a leading ./ before a literal directory name that starts with ~", async () => {
