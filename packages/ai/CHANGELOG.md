@@ -4,6 +4,17 @@
 
 ### Fixed
 
+- auth-gateway forwards structured `response_format` (`json_schema`/`json_object`) to Chat Completions upstreams and returns 400 for upstreams that cannot honor it, instead of silently returning free text ([#20815](https://github.com/can1357/oh-my-pi/issues/20815))
+- After a `reasoning_extraction` refusal, Claude's retry now also leaves out reasoning another model opened its reply with as `<think>…</think>` (as GPT on the Codex endpoint sometimes does), instead of resending it ([#21112](https://github.com/can1357/oh-my-pi/pull/21112) by [@Mannan-Goyal](https://github.com/Mannan-Goyal)).
+
+## [19.4.0] - 2026-11-30
+
+### Added
+
+- Added `POST /v1/spotlight` to `omp auth-gateway`, forwarding Stencil Spotlight ranking to Stencil Cloud under the gateway's stencil.so credential so credential-free omp can rank through it. Scoped clients need `stencil/*` in `models` to call it.
+
+### Fixed
+
 - Compaction and other one-shot requests now retry transient network failures such as `ETIMEDOUT` instead of stopping ([#21111](https://github.com/can1357/oh-my-pi/pull/21111) by [@Maziar123](https://github.com/Maziar123)).
 - A Devin per-model rate limit now blocks only that model until its stated reset, instead of marking every Devin model as out of usage while the account still has quota ([#21057](https://github.com/can1357/oh-my-pi/pull/21057) by [@Xytronix](https://github.com/Xytronix)).
 - Devin sessions now switch to another stored login when the current one has used up its weekly quota and has no on-demand balance ([#20524](https://github.com/can1357/oh-my-pi/pull/20524) by [@will-bogusz](https://github.com/will-bogusz)).

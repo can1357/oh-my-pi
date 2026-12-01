@@ -4,6 +4,25 @@
 
 ### Added
 
+- `HighlightStream.preview()` highlights an unfinished line without advancing the stream ([#21202](https://github.com/can1357/oh-my-pi/pull/21202) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
+
+### Changed
+
+- x64 platforms now ship a single native addon for x86-64-v2 CPUs, named `pi_natives.<platform>-x64.node` like the arm64 addons. The separate AVX2 build is gone, which halves the linux-x64 package.
+- `highlightCode` now uses bat's set of about 220 grammars plus Stencil's (adding Vue, Svelte, Less, Git Attributes, Blade, Gleam, CUDA, HLSL, Metal, WGSL, PTX, LLVM IR, and x86 and ARM64 assembly, among others).
+
+### Removed
+
+- Removed the `PI_NATIVE_VARIANT` environment variable, which chose between the AVX2 and baseline x64 addons.
+
+### Fixed
+
+- Fixed `highlightCode` never returning on deeply nested JavaScript, which froze the JavaScript thread ([#21133](https://github.com/can1357/oh-my-pi/issues/21133)).
+
+## [19.4.0] - 2026-11-30
+
+### Added
+
 - Added `MessageCounter`, which counts an agent message's tokens directly from its JavaScript object, counting tool-call arguments as their `JSON.stringify` text.
 - `countTokens` and `MessageCounter` can count tokens offline for more models: Gemma 3 and Gemma 4 E4B, Qwen 2–3.0 / Xiaomi MiMo (`Encoding.Qwen2`), MiniMax Text-01 through M3.x (`Encoding.MiniMax`), and Llama 4 / Meta Muse (`Encoding.Llama4`). `Encoding.Gemini4` gives approximate, count-only results for Gemini 4 Argon, Hydrogen, Carbon and Neon.
 - Added `EditStore.close()`, which clears the store and ignores any writes made after it ([#20981](https://github.com/can1357/oh-my-pi/pull/20981) by [@sjawhar](https://github.com/sjawhar)).

@@ -4,6 +4,13 @@
 
 ### Fixed
 
+- Fixed recall previews of long memories showing only their first 500 characters, which hid the passage a memory was recalled for when it lay further in. A preview now shows the part of the memory that matches more of the query, and keeps the head when no later part matches more ([#21203](https://github.com/can1357/oh-my-pi/pull/21203) by [@itskaism](https://github.com/itskaism)).
+- Sleep consolidation now preserves transcripts and other free-form text, including commands and punctuation, and no longer cuts Unicode characters in half when limiting episode size ([#21142](https://github.com/can1357/oh-my-pi/pull/21142) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
+
+## [19.4.0] - 2026-11-30
+
+### Fixed
+
 - Fixed hosted embedding rebuilds looping forever when the server rejects an input as too long. The input is now clipped again and the rest of the batch still gets embedded. Over-limit errors are no longer retried, and large batches get a longer timeout ([#20450](https://github.com/can1357/oh-my-pi/issues/20450)).
 - Fixed memory stores failing to open, and embedding rebuilds stopping after a model change, when a memory has non-text content or no text ID. These memories are now skipped with a warning ([#20613](https://github.com/can1357/oh-my-pi/pull/20613) by [@sjawhar](https://github.com/sjawhar)).
 - Fixed interrupted embedding rebuilds failing to resume when a stored embedding is missing its memory ID ([#20613](https://github.com/can1357/oh-my-pi/pull/20613) by [@sjawhar](https://github.com/sjawhar)).
