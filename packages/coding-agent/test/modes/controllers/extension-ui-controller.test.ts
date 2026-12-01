@@ -115,41 +115,21 @@ describe("ExtensionUiController form dialog", () => {
 		expect(h.composerFocused()).toBe(true);
 	});
 
-	it("offers Decline and Cancel beside Submit to a caller that tells them apart, and reports the one pressed", async () => {
+	it("offers Decline beside Cancel on a declinable form and resolves the button pressed", async () => {
 		const harness = makeHarness();
-		const dismissed: string[] = [];
-		const pending = harness.controller.showFormDialog(formHtml, { onDismiss: action => dismissed.push(action) });
+		const declined = harness.controller.showDeclinableFormDialog(formHtml);
 		harness.term.press("tab"); // the Submit row
 		expect(harness.screen()).toMatch(/Submit\s+Decline\s+Cancel/);
-
 		harness.term.press("right"); // Decline
 		harness.term.press("enter");
-
-		expect(await pending).toBeUndefined();
-		expect(dismissed).toEqual(["decline"]);
-		expect(harness.askSlot()).toBe(false);
+		expect(await declined).toBe("decline");
 		expect(harness.composerFocused()).toBe(true);
 
-		// The form's own Cancel reports a cancel to the same caller.
-		const again = harness.controller.showFormDialog(formHtml, { onDismiss: action => dismissed.push(action) });
+		const cancelled = harness.controller.showDeclinableFormDialog(formHtml);
 		harness.term.press("tab");
 		harness.term.press("left"); // wraps back to Cancel
 		harness.term.press("enter");
-		expect(await again).toBeUndefined();
-		expect(dismissed).toEqual(["decline", "cancel"]);
-
-		// A caller whose report throws still gets the dialog closed and the composer back.
-		const throwing = harness.controller.showFormDialog(formHtml, {
-			onDismiss: () => {
-				throw new Error("caller broke");
-			},
-		});
-		harness.term.press("tab");
-		harness.term.press("right"); // Decline
-		harness.term.press("enter");
-		expect(await throwing).toBeUndefined();
-		expect(harness.askSlot()).toBe(false);
-		expect(harness.composerFocused()).toBe(true);
+		expect(await cancelled).toBe("cancel");
 	});
 
 	it("gives the form's text boxes the app's Vim mode: Esc leaves Insert before handing the keys back", async () => {

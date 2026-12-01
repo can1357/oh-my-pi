@@ -66,38 +66,22 @@ describe("html form model", () => {
 			return { model, press, onAction, onCancel, onSubmit };
 		}
 
-		it("presses Decline once, without valid answers and without submitting, however often Enter repeats", () => {
-			const { press, onAction, onCancel, onSubmit } = onSubmitRow();
-			press("right", "enter", "enter");
-			expect(onAction).toHaveBeenCalledTimes(1);
-			expect(onAction).toHaveBeenCalledWith("decline");
-			press("right", "enter"); // Cancel, after the form already ended
-			expect(onCancel).not.toHaveBeenCalled();
-			expect(onSubmit).not.toHaveBeenCalled();
-		});
+		it("ends once however it ends: a repeated Enter or a later Cancel reports nothing more", () => {
+			const declined = onSubmitRow();
+			declined.press("right", "enter", "enter", "right", "enter"); // Decline twice, then Cancel
+			expect(declined.onAction.mock.calls).toEqual([["decline"]]);
+			expect(declined.onCancel).not.toHaveBeenCalled();
 
-		it("reaches the form's own Cancel with ← past Submit, and a click presses an action", () => {
-			const keys = onSubmitRow();
-			keys.press("left", "enter", "enter"); // wraps to Cancel
-			expect(keys.onCancel).toHaveBeenCalledTimes(1);
-
-			const click = onSubmitRow();
-			click.model.action("action:decline", "actions/action:decline");
-			expect(click.onAction).toHaveBeenCalledWith("decline");
-		});
-
-		it("ends once however it ends: a click on Cancel after Submit reports nothing more", () => {
-			const { model, press, onCancel, onSubmit } = onSubmitRow();
-			press("enter"); // Submit, the required name flagged but not blocking
-			model.action("cancel", "actions/cancel");
-			expect(onSubmit).toHaveBeenCalledTimes(1);
-			expect(onCancel).not.toHaveBeenCalled();
+			const submitted = onSubmitRow();
+			submitted.press("enter");
+			submitted.model.action("cancel", "actions/cancel");
+			expect(submitted.onSubmit).toHaveBeenCalledTimes(1);
+			expect(submitted.onCancel).not.toHaveBeenCalled();
 		});
 
 		it("forgets the pick when focus leaves the Submit row, so Enter there submits again", () => {
 			const { press, onAction, onSubmit } = onSubmitRow();
-			press("right", "shift+tab"); // Decline, then back to the name field
-			press(..."ada", "tab", "enter");
+			press("right", "shift+tab", ..."ada", "tab", "enter");
 			expect(onSubmit).toHaveBeenCalledWith({ name: "ada" }, []);
 			expect(onAction).not.toHaveBeenCalled();
 		});

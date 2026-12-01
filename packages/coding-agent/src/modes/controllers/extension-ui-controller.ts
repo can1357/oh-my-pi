@@ -4,7 +4,7 @@ import { bubblePaste, pathTo } from "@oh-my-pi/pi-tui/dispatch";
 import { decodeInput } from "@oh-my-pi/pi-tui/driver/input/decoder";
 import { widgetContext, widgetFor } from "@oh-my-pi/pi-tui/term/widgets";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import { errorMessage, logger } from "@oh-my-pi/pi-utils";
+import { errorMessage } from "@oh-my-pi/pi-utils";
 import type { CollabUiRequestDraft, CollabUiSelectItem } from "@oh-my-pi/pi-wire";
 import type { CollabHost } from "../../collab/host";
 import type {
@@ -21,6 +21,7 @@ import type {
 	ExtensionCustomOptions,
 	ExtensionError,
 	ExtensionFormDialogResult,
+	ExtensionFormDismissal,
 	ExtensionUIContext,
 	ExtensionUIDialogOptions,
 	ExtensionUISelectItem,
@@ -59,7 +60,14 @@ import {
 	type TextField,
 } from "../../tools/html-form/parse";
 import { extensionOutput, extensionTheme, singleNode } from "../../ui/extensions/render-output";
-import { formMedia, type HtmlFormAction, HtmlFormDialog, HtmlFormModel, SwipeDeckDialog, SwipeDeckModel } from "../../ui/forms/html-form";
+import {
+	formMedia,
+	type HtmlFormAction,
+	HtmlFormDialog,
+	HtmlFormModel,
+	SwipeDeckDialog,
+	SwipeDeckModel,
+} from "../../ui/forms/html-form";
 import { htmlFormKeyHints } from "../../ui/styles/forms/html-form";
 import { swipeDeckKeyHints } from "../../ui/styles/forms/swipe-deck";
 import { formatKeyHint, formatKeyHints } from "../../ui/keys/hints";
@@ -175,7 +183,7 @@ function givenFormAnswers(
 	return changed ? withNotes(data, notes) : undefined;
 }
 
-/** The Decline button of a caller that tells declining from cancelling; see `ExtensionUIDialogOptions.onDismiss`. */
+/** The Decline button of a declinable form; see `ExtensionUIContext.declinableFormDialog`. */
 const DECLINE_ACTIONS: readonly HtmlFormAction[] = [{ id: "decline", label: "Decline" }];
 
 export class ExtensionUiController {
@@ -247,6 +255,7 @@ export class ExtensionUiController {
 			input: (title, placeholder, dialogOptions) => this.showHookInput(title, placeholder, dialogOptions),
 			askDialog: (questions, dialogOptions) => this.showAskDialog(questions, dialogOptions),
 			formDialog: (html, dialogOptions) => this.showFormDialog(html, dialogOptions),
+			declinableFormDialog: (html, dialogOptions) => this.showDeclinableFormDialog(html, dialogOptions),
 			approve: (prompt, dialogOptions) => this.showCollabAwareApproval(prompt, dialogOptions),
 			notify: (message, type) => this.showHookNotify(message, type),
 			onTerminalInput: handler => this.addExtensionTerminalInputListener(handler),
@@ -683,13 +692,30 @@ export class ExtensionUiController {
 		html: string,
 		dialogOptions?: ExtensionUIDialogOptions,
 	): Promise<ExtensionFormDialogResult | undefined> {
+		const answer = await this.#formDialog(html, dialogOptions, false);
+		return typeof answer === "string" ? undefined : answer;
+	}
+
+	/** {@link showFormDialog} with Decline beside Cancel: see `ExtensionUIContext.declinableFormDialog`. */
+	async showDeclinableFormDialog(
+		html: string,
+		dialogOptions?: ExtensionUIDialogOptions,
+	): Promise<ExtensionFormDialogResult | ExtensionFormDismissal> {
+		return (await this.#formDialog(html, dialogOptions, true)) ?? "cancel";
+	}
+
+	#formDialog(
+		html: string,
+		dialogOptions: ExtensionUIDialogOptions | undefined,
+		declinable: boolean,
+	): Promise<ExtensionFormDialogResult | ExtensionFormDismissal | undefined> {
 		const form = parseHtmlForm(html);
-		return this.#raceGuest(
+		return this.#raceGuest<ExtensionFormDialogResult | ExtensionFormDismissal>(
 			dialogOptions?.signal,
 			signal =>
 				form.cards.length > 0
 					? this.#showLocalSwipeDeck(form, signal, dialogOptions)
-					: this.#showLocalFormDialog(form, signal, dialogOptions),
+					: this.#showLocalFormDialog(form, signal, dialogOptions, declinable),
 			(host, signal) => this.#runGuestForm(host, form, signal),
 		);
 	}
@@ -834,29 +860,20 @@ export class ExtensionUiController {
 		form: HtmlForm,
 		signal: AbortSignal | undefined,
 		dialogOptions: ExtensionUIDialogOptions = {},
-	): Promise<ExtensionFormDialogResult | undefined> {
+		declinable: boolean,
+	): Promise<ExtensionFormDialogResult | ExtensionFormDismissal | undefined> {
 		const first = form.fields.find(field => field.name);
 		const prompt = {
 			kind: "question",
 			msg: first && fieldQuestions(form).get(first),
 		} as const;
-		const onDismiss = dialogOptions.onDismiss;
-		return this.#presentDialog<ExtensionFormDialogResult>(prompt, signal, settle => {
-			// Tell a caller that tells declining from cancelling how the form ended; the dialog closes whatever it does.
-			const dismiss = (action: "decline" | "cancel" | undefined): void => {
-				try {
-					if (action) onDismiss?.(action);
-				} catch (error) {
-					logger.warn("Form dialog onDismiss threw", { action, error: String(error) });
-				}
-				settle(undefined);
-			};
+		return this.#presentDialog<ExtensionFormDialogResult | ExtensionFormDismissal>(prompt, signal, settle => {
 			const model = new HtmlFormModel(
 				form,
 				{
 					onSubmit: (data, notes) => settle(withNotes(data, notes)),
-					onCancel: () => dismiss("cancel"),
-					onAction: id => dismiss(id === "decline" ? "decline" : undefined),
+					onCancel: () => settle(undefined),
+					onAction: id => settle(id === "decline" ? "decline" : undefined),
 					onTimeout: (data, notes) => {
 						dialogOptions.onTimeout?.();
 						settle({ ...withNotes(data, notes), timedOut: true });
@@ -876,8 +893,7 @@ export class ExtensionUiController {
 					focused: false,
 					vim: this.ctx.dialogVim(),
 					native: () => this.ctx.shell.native(),
-					// A caller that tells declining from cancelling (an MCP elicitation) also gets Decline beside Cancel.
-					actions: onDismiss ? DECLINE_ACTIONS : undefined,
+					actions: declinable ? DECLINE_ACTIONS : undefined,
 				},
 			);
 			const media = formMedia(form, this.ctx.sessionManager.getCwd());

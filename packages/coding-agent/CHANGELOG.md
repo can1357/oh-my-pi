@@ -49,7 +49,7 @@
 - Added the `clear_context` RPC command (`RpcClient.clearContext()`) ([#16686](https://github.com/can1357/oh-my-pi/issues/16686))
 - `task` results include `model` and `fallback` attributes ([#16017](https://github.com/can1357/oh-my-pi/issues/16017))
 - Added a terminal notification when a plan is ready for approval (controlled by `completion.notify`) ([#7724](https://github.com/can1357/oh-my-pi/issues/7724))
-- MCP servers can ask you questions while running a tool, reading an `mcp://` resource or building a prompt command (form-mode elicitation): the TUI, `rpc-ui`, ACP clients with forms and, for prompt commands, plain `--mode rpc` show the question as a form you can submit, decline or cancel; a server that refuses because a request lacks a capability (`-32021`) now says which one ([#20270](https://github.com/can1357/oh-my-pi/pull/20270) by [@ilayu-blip](https://github.com/ilayu-blip))
+- MCP servers can ask you questions mid-tool-call, during `mcp://` reads and in prompt commands, shown as a form you can submit, decline or cancel ([#20270](https://github.com/can1357/oh-my-pi/pull/20270) by [@ilayu-blip](https://github.com/ilayu-blip))
 
 ### Changed
 

@@ -9,6 +9,7 @@
  */
 import * as path from "node:path";
 import * as url from "node:url";
+import { type } from "@oh-my-pi/omptype";
 import { getProjectDir, isRecord, logger, untilAborted, withTimeout } from "@oh-my-pi/pi-utils";
 import { workerEnvFromParent } from "../subprocess/worker-client";
 import { MCPTransportError } from "./errors";
@@ -24,9 +25,9 @@ import { HostLink, type HostLinkReattach } from "./link";
 import {
 	MCP_SUBSCRIPTION_ACKNOWLEDGED,
 	type MCPDiscoverResult,
-	MCP_ELICITING_CLIENT_CAPABILITIES,
-	type MCPElicitFieldSchema,
-	type MCPElicitRequest,
+	MCP_ASK_CAPABILITIES,
+	type MCPAskMethod,
+	MCPElicitRequest,
 	MCPErrorCode,
 	type MCPInputRequiredResult,
 	MCPMeta,
@@ -41,7 +42,7 @@ import type {
 	MCPInputRequestOptions,
 	MCPPrompt,
 	MCPPromptsListResult,
-	MCPRequestOptions,
+	MCPClientCapabilities,
 	MCPResource,
 	MCPResourceReadResult,
 	MCPResourcesListResult,
@@ -542,11 +543,29 @@ async function listAll<R extends { nextCursor?: string }, T>(
 	return all;
 }
 
+/** Answers one `input_required` ask from its params. */
+type AskResolver = (params: unknown) => unknown;
+
+/** The asks a request can answer, by method: roots always, form elicitations only when `options.elicit` can ask the user. */
+function askResolvers(
+	connection: MCPServerConnection,
+	method: string,
+	options: MCPInputRequestOptions | undefined,
+): Partial<Record<MCPAskMethod, AskResolver>> {
+	const roots: AskResolver = () => ({ roots: connection.roots?.() ?? projectRoots(getProjectDir()) });
+	const elicit = options?.elicit;
+	if (!elicit) return { "roots/list": roots };
+	return {
+		"roots/list": roots,
+		"elicitation/create": params =>
+			elicit(connection.name, elicitRequestOf(connection, method, params), options?.signal),
+	};
+}
+
 /**
- * Send a request a server may answer with `input_required`, supplying the
- * input and retrying until the result is complete. Roots are always supplied;
- * form-mode elicitations only when `options.elicit` can ask the user, which is
- * also the only case the request declares them.
+ * Send a request a server may answer with `input_required`, answering its
+ * asks and retrying until the result is complete. The request declares the
+ * capabilities of exactly the asks it can answer (see {@link askResolvers}).
  *
  * @throws when the server asks for anything else, sends an empty or malformed ask, or keeps asking past {@link MCP_MAX_ROUND_TRIPS} round trips; the abort reason when `options.signal` aborts while the user is asked.
  */
@@ -556,10 +575,10 @@ async function requestWithInput<T>(
 	params: Record<string, unknown>,
 	options: MCPInputRequestOptions | undefined,
 ): Promise<T> {
-	const elicit = options?.elicit;
-	const requestOptions: MCPRequestOptions | undefined = elicit
-		? { ...options, capabilities: MCP_ELICITING_CLIENT_CAPABILITIES }
-		: options;
+	const resolvers = askResolvers(connection, method, options);
+	const capabilities: MCPClientCapabilities = {};
+	for (const ask of Object.keys(resolvers) as MCPAskMethod[]) Object.assign(capabilities, MCP_ASK_CAPABILITIES[ask]);
+	const requestOptions = { ...options, capabilities };
 	let attempt = params;
 	for (let round = 0; round < MCP_MAX_ROUND_TRIPS; round++) {
 		const result = await connection.transport.request<T | MCPInputRequiredResult>(method, attempt, requestOptions);
@@ -578,16 +597,14 @@ async function requestWithInput<T>(
 		for (const key in inputRequests) {
 			const ask: unknown = inputRequests[key];
 			const asked = isRecord(ask) ? ask.method : undefined;
-			if (asked === "roots/list") {
-				inputResponses[key] = { roots: connection.roots?.() ?? projectRoots(getProjectDir()) };
-			} else if (asked === "elicitation/create" && elicit) {
-				const request = elicitRequestOf(connection, method, isRecord(ask) ? ask.params : undefined);
-				inputResponses[key] = await elicit(connection.name, request, options?.signal);
-			} else {
+			const resolve =
+				typeof asked === "string" && Object.hasOwn(resolvers, asked) ? resolvers[asked as MCPAskMethod] : undefined;
+			if (!resolve) {
 				throw new Error(
 					`MCP server "${connection.name}" asked for unsupported input "${String(asked)}" on ${method}`,
 				);
 			}
+			inputResponses[key] = await resolve(isRecord(ask) ? ask.params : undefined);
 		}
 		attempt.inputResponses = inputResponses;
 	}
@@ -598,118 +615,27 @@ async function requestWithInput<T>(
 
 /**
  * Decode the params of an `elicitation/create` ask into a form-mode request.
- * Every field is rebuilt from the keys form mode defines, each checked for
- * its type, so nothing else a server sends reaches the form.
  *
- * @throws when the ask is URL mode (never declared), lacks a message, or has a schema or field form mode does not allow.
+ * @throws when the ask is URL mode (never declared), lacks a message, has a field form mode does not allow, or requires a field it does not define.
  */
 function elicitRequestOf(connection: MCPServerConnection, method: string, params: unknown): MCPElicitRequest {
 	const fail = (why: string): never => {
-		throw new Error(`MCP server "${connection.name}" sent an elicitation on ${method} ${why}`);
+		throw new Error(`MCP server "${connection.name}" sent a malformed elicitation on ${method}: ${why}`);
 	};
-	if (!isRecord(params)) return fail("without params");
-	if (params.mode !== undefined && params.mode !== "form") return fail(`in undeclared mode "${String(params.mode)}"`);
-	if (typeof params.message !== "string") return fail("without a message");
-	const schema = params.requestedSchema;
-	if (!isRecord(schema) || schema.type !== "object" || !isRecord(schema.properties)) {
-		return fail("without an object schema");
-	}
-	if (schema.required !== undefined && !isStringArray(schema.required)) return fail("with a malformed required list");
+	const request = MCPElicitRequest(params);
+	if (request instanceof type.errors) return fail(request.summary);
+	const { properties, required } = request.requestedSchema;
 	// A required field the form never shows could never be answered.
-	const fields = schema.properties;
-	const missing = schema.required?.find(name => !Object.hasOwn(fields, name));
-	if (missing !== undefined) return fail(`requiring a field it does not define "${missing}"`);
-	// No prototype: a field may be named `__proto__`.
-	const properties: Record<string, MCPElicitFieldSchema> = Object.create(null);
-	for (const name of Object.keys(fields)) {
-		properties[name] = elicitFieldOf(fields[name]) ?? fail(`with an unsupported field "${name}"`);
-	}
-	return {
-		message: params.message,
-		requestedSchema: { type: "object", properties, required: schema.required },
-	};
-}
-
-/** A form-mode field schema rebuilt from `value`, or undefined when `value` is not one. */
-function elicitFieldOf(value: unknown): MCPElicitFieldSchema | undefined {
-	if (!isRecord(value)) return undefined;
-	const text = (key: string) => (typeof value[key] === "string" ? value[key] : undefined);
-	const count = (key: string) =>
-		typeof value[key] === "number" && Number.isFinite(value[key]) ? value[key] : undefined;
-	const common = { title: text("title"), description: text("description") };
-	switch (value.type) {
-		case "boolean":
-			return intact(value, {
-				type: "boolean",
-				...common,
-				default: typeof value.default === "boolean" ? value.default : undefined,
-			});
-		case "number":
-		case "integer":
-			return intact(value, {
-				type: value.type,
-				...common,
-				minimum: count("minimum"),
-				maximum: count("maximum"),
-				default: count("default"),
-			});
-		case "string":
-			return intact(value, {
-				type: "string",
-				...common,
-				minLength: count("minLength"),
-				maxLength: count("maxLength"),
-				format: ELICIT_FORMATS.find(known => known === value.format),
-				default: text("default"),
-				enum: stringsOf(value.enum),
-				oneOf: choicesOf(value.oneOf),
-			});
-		case "array": {
-			if (!isRecord(value.items)) return undefined;
-			const items = intact(value.items, { enum: stringsOf(value.items.enum), anyOf: choicesOf(value.items.anyOf) });
-			if (!items || (items.enum === undefined && items.anyOf === undefined)) return undefined;
-			return intact(value, {
-				type: "array",
-				...common,
-				minItems: count("minItems"),
-				maxItems: count("maxItems"),
-				items,
-				default: stringsOf(value.default),
-			});
+	const missing = required?.find(name => !Object.hasOwn(properties, name));
+	if (missing !== undefined) return fail(`it requires "${missing}", a field it does not define`);
+	// `oneOf` matches exactly one entry: a repeated choice could never be picked.
+	for (const name of Object.keys(properties)) {
+		const field = properties[name];
+		if (field.type === "string" && field.oneOf && new Set(field.oneOf.map(c => c.const)).size < field.oneOf.length) {
+			return fail(`its field "${name}" repeats a choice`);
 		}
-		default:
-			return undefined;
 	}
-}
-
-/** `rebuilt`, unless a key `source` sent did not survive rebuilding: a value of the wrong type. */
-function intact<F extends object>(source: Record<string, unknown>, rebuilt: F): F | undefined {
-	for (const [key, value] of Object.entries(rebuilt)) {
-		if (value === undefined && source[key] !== undefined) return undefined;
-	}
-	return rebuilt;
-}
-
-function stringsOf(value: unknown): string[] | undefined {
-	return isStringArray(value) ? value : undefined;
-}
-
-const ELICIT_FORMATS = ["email", "uri", "date", "date-time"] as const;
-
-/** Titled choices (`oneOf`/`anyOf` entries of `const` and optional `title`), or undefined when `value` is not a list of them. */
-function choicesOf(value: unknown): { const: string; title?: string }[] | undefined {
-	if (!Array.isArray(value)) return undefined;
-	const choices: { const: string; title?: string }[] = [];
-	for (const entry of value) {
-		if (!isRecord(entry) || typeof entry.const !== "string") return undefined;
-		if (entry.title !== undefined && typeof entry.title !== "string") return undefined;
-		choices.push({ const: entry.const, title: entry.title });
-	}
-	return choices;
-}
-
-function isStringArray(value: unknown): value is string[] {
-	return Array.isArray(value) && value.every(item => typeof item === "string");
+	return request;
 }
 
 /**
