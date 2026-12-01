@@ -36,6 +36,10 @@ test("a normal-format diff colors the rows its hunk headers count and marks a on
 	expect([rows[0], rows[2], rows[4], rows[9]]).toEqual([lines[0], lines[2], lines[4], lines[9]]);
 });
 
+test("a normal-format diff counts a deleted blank row, printed as a bare <", () => {
+	expect(styled("diff", ["41d40", "<"])[1]).toEqual([{ t: "<", s: "toolDiffRemoved" }]);
+});
+
 test("a formatter check's blocks take the grammar of the file each names", () => {
 	const lines = [
 		"Diff in \\\\?\\F:\\repo\\src\\a.rs:66:",

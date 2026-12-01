@@ -220,11 +220,13 @@ function styleNormalHunk(
 	let newLeft = kind === "d" ? 0 : span(header[4]!, header[5]);
 	const removed: number[] = [];
 	const added: number[] = [];
+	// A blank row is a bare `<` / `>`.
+	const row = (line: string, mark: string) => line === mark || line.startsWith(`${mark} `);
 	let i = at + 1;
-	for (; i < end && oldLeft && lines[i]!.startsWith("< "); i++, oldLeft--) removed.push(i);
+	for (; i < end && oldLeft && row(lines[i]!, "<"); i++, oldLeft--) removed.push(i);
 	if (kind === "c" && !oldLeft && lines[i] === "---") i++;
 	if (kind !== "c" || !oldLeft) {
-		for (; i < end && newLeft && lines[i]!.startsWith("> "); i++, newLeft--) added.push(i);
+		for (; i < end && newLeft && row(lines[i]!, ">"); i++, newLeft--) added.push(i);
 	}
 	if (!removed.length && !added.length) return -1;
 	const cut = (k: number) => columnCut && lines[k]!.endsWith(COLUMN_ELLIPSIS);
