@@ -17,6 +17,7 @@ import { runEvalShell } from "@oh-my-pi/pi-coding-agent/eval/shell-bridge";
 import { releaseShellSessions } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import type { ClientBridge, ClientBridgeTerminalHandle } from "@oh-my-pi/pi-coding-agent/session/client-bridge";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { Tool, ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { resolveToolCommand, type ToolCommandState } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
@@ -74,8 +75,33 @@ function bashSession(tools: readonly Tool[], overrides: Partial<ToolSession> = {
 	};
 }
 
-async function run(tool: BashTool, command: string) {
-	const result = await tool.execute("bash-tool-commands", { command });
+/** The context the agent loop hands a tool call; tool commands reach the run's hooks through it. */
+function agentContext(): AgentToolContext {
+	return {
+		sessionManager: SessionManager.inMemory(),
+		modelRegistry: {} as AgentToolContext["modelRegistry"],
+		model: undefined,
+		isIdle: () => false,
+		hasQueuedMessages: () => false,
+		abort: () => {},
+	};
+}
+
+/** Auto-background threshold of the verdict-hold tests: long enough for the shell to reach `propose`. */
+const HOLD_THRESHOLD_MS = 500;
+
+/**
+ * Resolve `verdict` once the proposal was asked and the auto-background threshold has passed. Real time:
+ * the native shell runs the line on the platform clock, which fake timers do not drive.
+ */
+async function answerPastThreshold(asked: Promise<void>, verdict: PromiseWithResolvers<void>): Promise<void> {
+	await asked;
+	await Bun.sleep(HOLD_THRESHOLD_MS + 300);
+	verdict.resolve();
+}
+
+async function run(tool: BashTool, command: string, context?: AgentToolContext) {
+	const result = await tool.execute("bash-tool-commands", { command }, undefined, undefined, context);
 	const text = result.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
 	return { result, text };
 }
@@ -267,22 +293,24 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 	it("waits on a plan proposal's verdict in the foreground past the auto-background threshold (#21296)", async () => {
 		const manager = new AsyncJobManager({});
 		const verdict = Promise.withResolvers<void>();
+		const asked = Promise.withResolvers<void>();
 		let proposals = 0;
 		const tool = new BashTool(
 			bashSession([], {
-				settings: Settings.isolated({ "bash.autoBackground.thresholdMs": 50 }),
+				settings: Settings.isolated({ "bash.autoBackground.thresholdMs": HOLD_THRESHOLD_MS }),
 				asyncJobManager: manager,
 				peekPlanProposalHandler: () => async title => {
 					proposals++;
+					asked.resolve();
 					await verdict.promise;
 					return { content: [{ type: "text", text: `approved ${title}` }] };
 				},
 			}),
 		);
 		try {
-			const pending = run(tool, "propose my-plan");
+			const pending = run(tool, "propose my-plan", agentContext());
 			// The user answers well after the threshold; real time, since the native shell runs the line.
-			setTimeout(() => verdict.resolve(), 300);
+			await answerPastThreshold(asked.promise, verdict);
 			const { result, text } = await pending;
 			expect(result.details?.async).toBeUndefined();
 			expect(text).toContain("approved my-plan");
@@ -295,25 +323,52 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 	it("holds a line that runs a program beside the proposal in the foreground while the user decides", async () => {
 		const manager = new AsyncJobManager({});
 		const verdict = Promise.withResolvers<void>();
+		const asked = Promise.withResolvers<void>();
 		const tool = new BashTool(
 			bashSession([], {
-				settings: Settings.isolated({ "bash.autoBackground.thresholdMs": 50 }),
+				settings: Settings.isolated({ "bash.autoBackground.thresholdMs": HOLD_THRESHOLD_MS }),
 				asyncJobManager: manager,
 				peekPlanProposalHandler: () => async title => {
+					asked.resolve();
 					await verdict.promise;
 					return { content: [{ type: "text", text: `approved ${title}` }] };
 				},
 			}),
 		);
 		try {
-			const pending = run(tool, "propose my-plan && echo decided");
-			setTimeout(() => verdict.resolve(), 300);
+			const pending = run(tool, "propose my-plan && echo decided", agentContext());
+			await answerPastThreshold(asked.promise, verdict);
 			const { result, text } = await pending;
 			expect(result.details?.async).toBeUndefined();
 			expect(text).toContain("decided");
 		} finally {
 			await manager.dispose();
 		}
+	});
+
+	it("does not count the time the user takes on a proposal against the call's deadline", async () => {
+		const verdict = Promise.withResolvers<void>();
+		const tool = new BashTool(
+			bashSession([], {
+				peekPlanProposalHandler: () => async title => {
+					await verdict.promise;
+					return { content: [{ type: "text", text: `approved ${title}` }] };
+				},
+			}),
+		);
+		// A 1 s deadline; the user answers after 2 s, then the line goes on.
+		const pending = tool.execute(
+			"bash-tool-commands",
+			{ command: "propose my-plan && echo decided", timeout: 1 },
+			undefined,
+			undefined,
+			agentContext(),
+		);
+		setTimeout(() => verdict.resolve(), 2_000);
+		const result = await pending;
+		const text = result.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
+		expect(text).toContain("approved my-plan");
+		expect(text).toContain("decided");
 	});
 
 	it("still auto-backgrounds a line that runs a program beside the proposal", async () => {
@@ -326,7 +381,7 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 			}),
 		);
 		try {
-			const { result } = await run(tool, "propose my-plan && sleep 1");
+			const { result } = await run(tool, "propose my-plan && sleep 1", agentContext());
 			expect(result.details?.async?.state).toBe("running");
 			await manager.waitForAll();
 		} finally {
