@@ -343,9 +343,9 @@ describe("tray", () => {
 		model.peek.set(undefined);
 		model.main.set("working");
 		model.quiet.set(false);
-		expect(described(tray).p).toEqual({ main: "working", role: "omp.tray" });
+		expect(described(tray).p).toEqual({ hub: true, main: "working", role: "omp.tray" });
 		model.items.set([]);
-		expect(described(tray).p).toEqual({ hidden: true, role: "omp.tray" });
+		expect(described(tray).p).toEqual({ hidden: true, hub: true, role: "omp.tray" });
 	});
 });
 
