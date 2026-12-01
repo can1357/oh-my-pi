@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Replacing a prompt can no longer reuse the discarded prompt in append-only context when the two messages have colliding hashes.
+- Replacing a prompt can no longer reuse the discarded prompt in append-only context when the two messages have colliding hashes ([#21253](https://github.com/can1357/oh-my-pi/pull/21253) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
 
 ## [19.4.0] - 2026-11-30
 
