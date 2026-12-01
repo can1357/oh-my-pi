@@ -787,6 +787,25 @@ describe("TrayFeed", () => {
 		expect(host.showJobsSheet).toHaveBeenCalledTimes(2);
 	});
 
+	it("opens a mentioned agent's chat; a mentioned job or agent with no chat unfolds its thread", () => {
+		const f = seeded();
+		f.refs.push({ ...ref("Advisor", "idle", 1), kind: "advisor" });
+		f.unopenable.add("Advisor");
+		const { host, tray } = setup(f);
+		tray.describe();
+
+		tray.act("tray.peek", "Scout");
+		tray.act("fleet.open", "Scout");
+		expect(host.focusAgent.mock.calls).toEqual([["Scout"]]);
+		expect(host.openThread).not.toHaveBeenCalled();
+		expect(prop(tray.describe(), "peek")).toBeUndefined();
+
+		tray.act("fleet.open", "bg_1");
+		tray.act("fleet.open", "Advisor");
+		expect(host.openThread.mock.calls.map(call => call[0])).toEqual(["bg_1", "Advisor"]);
+		expect(host.focusAgent).toHaveBeenCalledTimes(1);
+	});
+
 	it("drops the closer look when its card goes, and ignores a peek at no card", () => {
 		const f = seeded();
 		const { tray } = setup(f);
@@ -1164,12 +1183,12 @@ describe("fleet", () => {
 			["job", "bg_1", "running"],
 		]);
 		expect(open.lanes[0]!.spans).toEqual([
-			{ t0: 11_000, t1: 15_000, state: "ok", label: "Read a.ts", target: { kind: "file", value: "src/a.ts" } },
-			{ t0: 16_000, t1: 22_000, state: "err", label: "Edit a.ts", target: { kind: "file", value: "src/a.ts" } },
-			{ t0: 24_000, t1: undefined, state: "run", label: "Bash rm -rf build", target: undefined },
+			{ t0: 11_000, t1: 15_000, state: "ok", label: "Read a.ts", target: { kind: "file", value: "src/a.ts" }, tool: "read" },
+			{ t0: 16_000, t1: 22_000, state: "err", label: "Edit a.ts", target: { kind: "file", value: "src/a.ts" }, tool: "edit" },
+			{ t0: 24_000, t1: undefined, state: "run", label: "Bash rm -rf build", target: undefined, tool: "bash" },
 		]);
 		expect(open.lanes[1]!.spans).toEqual([
-			{ t0: 12_000, t1: undefined, state: "run", label: "cargo build", target: undefined },
+			{ t0: 12_000, t1: undefined, state: "run", label: "cargo build", target: undefined, tool: undefined },
 		]);
 
 		// Done: the call ends, and the result closes the lane.
@@ -1193,8 +1212,8 @@ describe("fleet", () => {
 		// Done, it moves after what still runs.
 		expect(later.lanes.map(lane => lane.ref)).toEqual(["bg_1", "Scout"]);
 		expect(later.lanes[1]!.spans.slice(2)).toEqual([
-			{ t0: 24_000, t1: 36_000, state: "ok", label: "Bash rm -rf build", target: undefined },
-			{ t0: 36_000, t1: 40_000, state: "ok", label: "Done: Cleaned the build", target: undefined },
+			{ t0: 24_000, t1: 36_000, state: "ok", label: "Bash rm -rf build", target: undefined, tool: "bash" },
+			{ t0: 36_000, t1: 40_000, state: "ok", label: "Done: Cleaned the build", target: undefined, tool: undefined },
 		]);
 
 		tray.act("fleet.tape", "off");

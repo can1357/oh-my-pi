@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- `ShellFilesystem.onAccess` reports how a shell run escalates its work: `read` (files read, directories listed), `write` (entries created, changed or removed), `execute` (a program launched), each at most once
+- `HighlightStream.preview()` highlights an unfinished line without advancing the stream ([#21202](https://github.com/can1357/oh-my-pi/pull/21202) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
+
 ### Changed
 
 - x64 platforms now ship a single native addon for x86-64-v2 CPUs, named `pi_natives.<platform>-x64.node` like the arm64 addons. The separate AVX2 build is gone, which halves the linux-x64 package.

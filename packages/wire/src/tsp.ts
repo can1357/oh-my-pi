@@ -53,6 +53,7 @@ export const TSP_KINDS = [
 	"image",
 	"media",
 	"web",
+	"attachment",
 	"kv",
 	"table",
 	"tree",
@@ -243,6 +244,8 @@ export interface TspColProps {
 	 * while the keys are elsewhere in the document (a question above it).
 	 */
 	folded?: boolean;
+	/** On a transcript block (`omp.assistant`, a read group's `omp.tool.read`): when it began, in the program's own ms clock. */
+	at?: number;
 	/** On `omp.tray`: a counter the program bumps to move keyboard focus into the tray (acted on a change, never on first sight). */
 	focus?: number;
 	/** On `omp.tray`: the `ref` of the card its `omp.tray.peek` child belongs to. */
@@ -338,6 +341,8 @@ export interface TspRowProps {
 	label?: string;
 	/** On `omp.tape.span`: what it acted on. */
 	target?: TspFleetTarget;
+	/** On `omp.tape.span`: the tool the call ran (`read`, `bash`); absent on a result or a job's life. */
+	tool?: string;
 }
 export interface TspCardProps {
 	/** Header content, inline. */
@@ -545,6 +550,45 @@ export interface TspWebProps {
 	w?: string;
 	/** Height as a CSS length; default: a 16:10 box of the width. */
 	h?: string;
+}
+/** One action icon of an `attachment`: a click sends `action` with `act`. */
+export interface TspAttachmentAction {
+	act: string;
+	/** Icon name. Default: `act`. */
+	icon?: string;
+	/** Tooltip and accessible name. Default: `act` capitalized. */
+	title?: string;
+}
+/**
+ * A file named rather than shown: a chip with a type tile (an image's `blob` as its thumbnail), the name over a
+ * meta line ("PNG · 147 KB") and action icons. A click elsewhere on it opens `href`, else `path`. Programs check
+ * `cx.supports("attachment")` first.
+ */
+export interface TspAttachmentProps {
+	name: string;
+	/** Look: `chip` (default), `tile` (a 68px thumbnail) or `pill` (a composer tray capsule). */
+	variant?: "chip" | "tile" | "pill";
+	/** Extension shown and used for the file family. Default: from `name`, else `mime`. */
+	ext?: string;
+	mime?: string;
+	/** Size in bytes, shown in the default meta line. */
+	size?: number;
+	/** The meta line at rest, in place of "EXT · size". */
+	meta?: string;
+	/** Content address of an image blob: the thumbnail of an image file. */
+	blob?: string;
+	/** A file a click opens when there is no `href`. */
+	path?: string;
+	/** Upload state: busy states shimmer the name over a progress line, `error` rings it red. Default: `idle`. */
+	state?: "idle" | "uploading" | "processing" | "error" | "done";
+	/** 0–1 while busy; without it the line sweeps. */
+	progress?: number;
+	/** The meta line in the `error` state. */
+	error?: string;
+	/** Adds a × that sends `remove`. */
+	removable?: boolean;
+	/** Action icons in order: on an attachment a list, not the common pointer table. */
+	actions?: readonly TspAttachmentAction[];
 }
 export interface TspKvProps {
 	items: readonly { k: TspText; v: TspText }[];
@@ -1122,12 +1166,20 @@ export interface TspToolProps {
 	/** Running: ms already elapsed when sent. Done: total duration. */
 	age?: number;
 	took?: number;
+	/** When the call began, in the program's own ms clock (the same live and when rebuilt from history). */
+	at?: number;
 	/** Non-zero exit renders as an error chip `exit 1`. */
 	exit?: number | null;
 	/** A one-word state note: "timed out", "cancelled", "partial". */
 	note?: TspText;
 	/** The model's intent line (`i` arg): shown in the working row while running, as the head's tooltip after. */
 	intent?: string;
+	/**
+	 * The most consequential work a shell call did through its filesystem: `read` (read files or listed
+	 * directories), `write` (created, changed or removed entries), `execute` (ran a program outside the
+	 * shell). Absent when it touched nothing, or when the run was not observed (a PTY or service command).
+	 */
+	access?: "read" | "write" | "execute";
 	/** `card`: one frame. `inline`: no ring, a head line plus a disclosed body. */
 	frame?: "card" | "inline";
 	collapsible?: boolean;
@@ -1374,6 +1426,7 @@ export interface TspPropsByKind {
 	image: TspImageProps;
 	media: TspMediaProps;
 	web: TspWebProps;
+	attachment: TspAttachmentProps;
 	kv: TspKvProps;
 	table: TspTableProps;
 	tree: TspTreeProps;

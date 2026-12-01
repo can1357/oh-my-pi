@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Databricks Claude serving endpoints (`databricks-claude-*`) are now recognized as Claude and get the same model settings as Claude on other hosts ([#21172](https://github.com/can1357/oh-my-pi/issues/21172))
+- Vercel AI Gateway model discovery now uses the default gateway URL when the configured base URL is empty or whitespace, instead of fetching nothing ([#21125](https://github.com/can1357/oh-my-pi/pull/21125) by [@JamieJ5926](https://github.com/JamieJ5926)).
+### Added
+
+- `promptCacheSessionHeader` and `sessionHeader` (KDL `prompt-cache-session-header`, `session-header`) accept any header name
+
+
+### Removed
+
+- Session headers are no longer chosen from the base URL: Morph (`api.morphllm.com`) now gets the generic `x-session-id` with the conversation id, and a custom provider pointing at `api.x.ai` sends `x-grok-conv-id` only with `providerType: xai` or `compat.promptCacheSessionHeader`
+
 ## [19.4.0] - 2026-11-30
 
 ### Added
