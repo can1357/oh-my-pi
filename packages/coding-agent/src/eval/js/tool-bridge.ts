@@ -36,6 +36,7 @@ import {
 } from "../handle-bridge";
 import { isEvalBridgeToolCallable, withEvalBridgeToolCall } from "../tool-bridge-policy";
 import { EVAL_WORKPOOL_BRIDGE_NAME, type EvalWorkpoolResult, runEvalWorkpool } from "../workpool-bridge";
+import { EVAL_WRITE_BRIDGE_NAME, runEvalWrite } from "../write-bridge";
 import {
 	EVAL_MCP_BRIDGE_NAME,
 	isEvalNamespaceTool,
@@ -261,6 +262,9 @@ async function dispatchSessionTool(name: string, args: unknown, options: ToolBri
 	}
 	if (name === EVAL_SHELL_BRIDGE_NAME) {
 		return await runEvalShell(args, options);
+	}
+	if (name === EVAL_WRITE_BRIDGE_NAME) {
+		return await runEvalWrite(args, options);
 	}
 	if (name === EVAL_WAIT_BRIDGE_NAME) {
 		return await runEvalWait(args, options);
