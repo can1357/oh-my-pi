@@ -41,6 +41,18 @@ test("service results paint the preset's compact PID marker in the footer", () =
 	expect(plainToolRows(call, env).findLast(Boolean)).toContain("51234");
 });
 
+test("folded output counts wrapped and blank rows above its visible tail", () => {
+	const env = staticEnvironment(loadThemeSync("dark"));
+	const call = new ToolCall({ id: "fold", name: "bash", presenter: bashPresenter, args: { command: "my-report" } });
+	const tail = Array.from({ length: 10 }, (_, i) => `visible row ${i}`);
+	const text = ["界".repeat(80), "", ...tail].join("\n");
+	call.updateResult({ content: [{ type: "text", text }] }, false);
+	const rows = plainToolRows(call, env, 100).join("\n");
+	expect(rows).toContain("3 earlier lines, showing 10 of 13");
+	expect(rows).toContain(tail[0]!);
+	expect(rows).not.toContain("界");
+});
+
 test.each(["local://7.log", "local://7.log:raw"])("moves a persisted %s spill notice into the footer", url => {
 	const env = staticEnvironment(loadThemeSync("dark", { symbolPreset: "nerd" }));
 	const call = new ToolCall({ id: "bash-1", name: "bash", presenter: bashPresenter, args: { command: "ls" } });
