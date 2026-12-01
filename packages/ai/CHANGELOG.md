@@ -136,9 +136,13 @@
 - OpenAI GPT-5.6+ requests cache the tools and static system prompt as one head that every session, subagent and fork reads, and no longer send a per-session `prompt_cache_key`, which kept sessions from reading each other's cached prompt.
 - `cacheRetention: "long"` on OpenAI GPT-5.6+ now keeps only that system-prompt head for 12 hours. Conversation writes stay at the 30-minute rate instead of the 12-hour rate, which costs twice as much.
 
+### Breaking Changes
+
+- `AuthGatewayClientTable` takes the storage's usage API, to check that a client's `reservePct` can be measured: `new AuthGatewayClientTable(sessions, gatewayTokens)` -> `new AuthGatewayClientTable(sessions, usage, gatewayTokens)`
+
 ### Added
 
-- Auth-gateway client tokens take a `reservePct`: once every account a client may use has no more than that share of its usage window left, the client gets a `429` with `Retry-After` until the window resets, while the gateway token is still served
+- `sessions.restrict` takes `{ reservePct }`, making account reserve a hard stop for that session: key resolution throws `UsageReserveError` once no allowed account is measured above it, and auth-gateway client entries accept the same `reservePct`
 
 ### Fixed
 
