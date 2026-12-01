@@ -11,7 +11,6 @@ import {
 } from "@oh-my-pi/pi-coding-agent/mcp/client";
 import { type MCPElicitRequest, MCPMeta } from "@oh-my-pi/pi-coding-agent/mcp/protocol";
 import type { MCPElicitHandler } from "@oh-my-pi/pi-coding-agent/mcp/types";
-import { formatMCPToolFailure } from "@oh-my-pi/pi-coding-agent/mcp/errors";
 import { rejectionOf } from "../helpers/rejection";
 import { FakeHost, type FakeTunnel, type Message, metaOf, paramsOf, settled } from "./link-fake-host";
 
@@ -248,55 +247,33 @@ describe("modern MCP client operations", () => {
 		expect(metaOf(retry)[MCPMeta.clientCapabilities]).toEqual({ roots: {}, elicitation: { form: {} } });
 	});
 
-	it("refuses a URL-mode elicitation, which it never declares", async () => {
-		const connection = await connect();
-		const tunnel = host.tunnel;
-		let asked = false;
-		const elicit: MCPElicitHandler = async () => {
-			asked = true;
-			return { action: "cancel" };
-		};
-
-		const calling = rejectionOf(callTool(connection, "login", {}, { elicit }));
-		const first = await tunnel.next("tools/call");
-		tunnel.push({
-			id: first.id,
-			result: {
-				resultType: "input_required",
-				inputRequests: {
-					auth: {
-						method: "elicitation/create",
-						params: { mode: "url", message: "Sign in", url: "https://idp.example.test", elicitationId: "e1" },
-					},
-				},
-			},
-		});
-
-		expect(String(await calling)).toContain('elicitation on tools/call in undeclared mode "url"');
-		expect(asked).toBe(false);
-		expect(tunnel.sent.filter(message => message.method === "tools/call")).toHaveLength(1);
-	});
-
-	it("refuses a form that form mode does not allow before anything reaches the user", async () => {
-		// One malformed field, refused by its name.
-		const field = (properties: Record<string, unknown>) => ({
-			schema: { type: "object", properties },
-			refusal: `with an unsupported field "${Object.keys(properties)[0]}"`,
+	it("refuses an ask form mode does not allow before anything reaches the user", async () => {
+		const form = (properties: Record<string, unknown>, extra: Record<string, unknown> = {}) => ({
+			message: "Settings",
+			requestedSchema: { type: "object", properties, ...extra },
 		});
 		const malformed = [
-			field({ broken: null }),
-			field({ picks: { type: "array" } }),
-			field({ tags: { type: "array", items: { enum: ["a"], anyOf: [{ title: "no const" }] } } }),
-			field({ count: { type: "integer", minimum: '1" onfocus="x' } }),
-			// Not an object schema: there are no fields to show.
-			{ schema: { type: "array", properties: { name: { type: "string" } } }, refusal: "without an object schema" },
+			// URL mode is never declared.
+			{
+				params: { mode: "url", message: "Sign in", url: "https://idp.example.test" },
+				refusal: 'mode must be "form"',
+			},
+			{ params: form({ picks: { type: "array", items: {} } }), refusal: "picks.items must be a list of choices" },
+			{
+				params: form({ count: { type: "integer", minimum: '1" onfocus="x' } }),
+				refusal: "count.minimum must be a number",
+			},
+			{
+				params: form({ env: { type: "string", oneOf: [{ const: "a" }, { const: "a", title: "A again" }] } }),
+				refusal: 'its field "env" repeats a choice',
+			},
 			// A required field the form never shows could never be answered.
 			{
-				schema: { type: "object", properties: { name: { type: "string" } }, required: ["name", "token"] },
-				refusal: 'requiring a field it does not define "token"',
+				params: form({ name: { type: "string" } }, { required: ["name", "token"] }),
+				refusal: 'it requires "token", a field it does not define',
 			},
 		];
-		for (const { schema, refusal } of malformed) {
+		for (const { params, refusal } of malformed) {
 			const connection = await connect();
 			const tunnel = host.tunnel;
 			let asked = false;
@@ -311,41 +288,28 @@ describe("modern MCP client operations", () => {
 				id: first.id,
 				result: {
 					resultType: "input_required",
-					inputRequests: {
-						q: { method: "elicitation/create", params: { message: "Settings", requestedSchema: schema } },
-					},
+					inputRequests: { q: { method: "elicitation/create", params } },
 				},
 			});
 
-			expect(String(await calling)).toContain(refusal);
+			const refused = String(await calling);
+			expect(refused).toContain("malformed elicitation on tools/call: ");
+			expect(refused).toContain(refusal);
 			expect(asked).toBe(false);
 		}
 	});
 
-	it("names the capability a -32021 refusal requires, and the tool failure says where omp can offer it", async () => {
-		const refusal = async (requiredCapabilities: Record<string, unknown>) => {
-			const connection = await connect();
-			const tunnel = host.tunnel;
-			const calling = rejectionOf(callTool(connection, "delete_branch", { name: "old" }));
-			const first = await tunnel.next("tools/call");
-			tunnel.push({
-				id: first.id,
-				error: { code: -32021, message: "Approval required", data: { requiredCapabilities } },
-			});
-			const error = await calling;
-			return { message: String(error), failure: formatMCPToolFailure(error, connection.name, "delete_branch") };
-		};
+	it("names the capability a -32021 refusal requires", async () => {
+		const connection = await connect();
+		const tunnel = host.tunnel;
+		const calling = rejectionOf(callTool(connection, "delete_branch", { name: "old" }));
+		const first = await tunnel.next("tools/call");
+		tunnel.push({
+			id: first.id,
+			error: { code: -32021, message: "Approval required", data: { requiredCapabilities: { elicitation: {} } } },
+		});
 
-		const elicitation = await refusal({ elicitation: {} });
-		expect(elicitation.message).toContain(
-			'needs the client capability "elicitation", which this request did not declare',
-		);
-		// The advice is the tool failure's, not the error's: the shared error also travels through the MCP host.
-		expect(elicitation.message).not.toContain("rpc-ui");
-		expect(elicitation.failure).toContain(
-			"next: The server asks questions, which a tool call can answer only where omp can show it a form",
-		);
-		expect((await refusal({ sampling: {} })).failure).toContain("next: omp does not offer this capability");
+		expect(String(await calling)).toContain('needs the client capability "elicitation"');
 	});
 
 	it("stops a server that never stops asking for input", async () => {

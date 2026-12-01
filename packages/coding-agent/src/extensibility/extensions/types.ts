@@ -206,6 +206,9 @@ export interface ExtensionFormDialogResult {
 	timedOut?: boolean;
 }
 
+/** How a {@link ExtensionUIContext.declinableFormDialog} ended without a submit: refused, or closed without a choice. */
+export type ExtensionFormDismissal = "decline" | "cancel";
+
 export function getExtensionUISelectOptionLabel(option: ExtensionUISelectItem): string {
 	return typeof option === "string" ? option : option.label;
 }
@@ -248,14 +251,6 @@ export interface ExtensionUIDialogOptions {
 	 * instead), with the answers the user changed from the form's defaults and their option notes.
 	 */
 	onAbandon?: (given: ExtensionFormDialogResult) => void;
-	/**
-	 * Form dialogs: the caller tells declining from cancelling. The interactive
-	 * TUI then shows Decline and Cancel beside Submit, and ACP reports its
-	 * client's explicit decline or cancel; either invokes this with the action
-	 * before the dialog resolves undefined. Hosts that only see the form closed
-	 * never invoke it.
-	 */
-	onDismiss?: (action: "decline" | "cancel") => void;
 	/**
 	 * Host hint to mask entered characters in `input` dialogs.
 	 * Enforced by the interactive TUI (masked as bullets), forwarded on RPC `input`
@@ -429,6 +424,16 @@ export interface ExtensionUIContext {
 	 * cannot draw a form; callers then fall back to field-by-field `select`/`input`/`editor`.
 	 */
 	formDialog?(html: string, dialogOptions?: ExtensionUIDialogOptions): Promise<ExtensionFormDialogResult | undefined>;
+
+	/**
+	 * {@link formDialog} for a caller that tells refusing from not answering (an MCP elicitation): the
+	 * form also offers Decline, which resolves `"decline"`; closing it resolves `"cancel"`. Absent on
+	 * hosts that only see a form closed; callers then use {@link formDialog} and read `undefined` as `"cancel"`.
+	 */
+	declinableFormDialog?(
+		html: string,
+		dialogOptions?: ExtensionUIDialogOptions,
+	): Promise<ExtensionFormDialogResult | ExtensionFormDismissal>;
 
 	/**
 	 * Show a tool-approval prompt; anything but an explicit approval is `deny`, `session` only when

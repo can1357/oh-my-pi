@@ -66,16 +66,14 @@ const INVALID_REQUEST = -32600;
 /** Params key of a request without parameters: the first page of a list. */
 const FIRST_PAGE = cacheParamsKey(undefined);
 
-/** Whether a request declares elicitation, so the server may ask the user before answering it. */
+/**
+ * Whether a request declares elicitation, so the server may ask its user before answering. Such a
+ * request never joins another's fetch: the answer it waits on is its own user's.
+ */
 function mayAskUser(params: Record<string, unknown>): boolean {
 	const meta = isRecord(params._meta) ? params._meta : undefined;
 	const capabilities = meta?.[MCPMeta.clientCapabilities];
 	return isRecord(capabilities) && capabilities.elicitation !== undefined;
-}
-
-/** Store key of a request that may ask the user: the server may answer it differently from one that may not. */
-function askingKey(key: string): string {
-	return `${key}\nelicitation`;
 }
 
 /** Failed starts and unexpected exits within {@link CRASH_WINDOW_MS} that open the crash guard. */
@@ -765,10 +763,7 @@ export class McpEndpoint implements ModuleUnit {
 				throw error;
 			}
 		}
-		// A request that lets the server ask the user is stored apart from one that does not, and never
-		// joins another's fetch: an `input_required` answer carries a single-use `requestState`.
-		const asks = mayAskUser(params);
-		const key = asks ? askingKey(cacheParamsKey(params)) : cacheParamsKey(params);
+		const key = cacheParamsKey(params);
 		const entry = this.#stored(method, key);
 		if (entry && isFresh(entry)) return entry.result;
 		if (entry && hint === MCP_STALE_OK) {
@@ -781,7 +776,7 @@ export class McpEndpoint implements ModuleUnit {
 			return { ...entry.result, _meta: { ...stored, [OmpMeta.stale]: true } };
 		}
 		this.#served = link;
-		return await this.#join(this.#flight(method, params, key, !asks), signal, onProgress);
+		return await this.#join(this.#flight(method, params, key, !mayAskUser(params)), signal, onProgress);
 	}
 
 	/** A `tools/call` rejected as invalid while a tools list is stored suggests the list is out of date. */
@@ -978,11 +973,13 @@ export class McpEndpoint implements ModuleUnit {
 	 * Forget what the store holds for `methods` under both identities. Fetches
 	 * of them still in flight are superseded: they leave the lookup at once, so
 	 * the next request fetches anew, and their results are not stored. `key`
-	 * (a `cacheParamsKey`) limits both to the request with those parameters.
+	 * (a `cacheParamsKey` of params alone) limits both to requests with those
+	 * parameters, whatever capabilities they declared.
 	 */
 	#invalidate(methods: readonly string[], key?: string): void {
 		for (const [id, flight] of this.#flights) {
-			if (!methods.includes(flight.method) || (key !== undefined && flight.key !== key)) continue;
+			if (!methods.includes(flight.method)) continue;
+			if (key !== undefined && flight.key !== key && !flight.key.startsWith(`${key}\n`)) continue;
 			flight.superseded = true;
 			this.#flights.delete(id);
 		}
@@ -1330,9 +1327,7 @@ export class McpEndpoint implements ModuleUnit {
 	/** Forget stored reads now that `uri` changed, and keep a read of it still in flight out of the store. */
 	#resourceUpdated(uri: unknown): void {
 		if (typeof uri !== "string") return;
-		const key = cacheParamsKey({ uri });
-		this.#invalidate([RESOURCE_READ_METHOD], key);
-		this.#invalidate([RESOURCE_READ_METHOD], askingKey(key));
+		this.#invalidate([RESOURCE_READ_METHOD], cacheParamsKey({ uri }));
 	}
 
 	/**

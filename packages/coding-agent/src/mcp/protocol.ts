@@ -8,6 +8,7 @@
  * and server-to-client asks arrive as `input_required` results instead of
  * JSON-RPC requests.
  */
+import { type } from "@oh-my-pi/omptype";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { MCPClientCapabilities, MCPImplementation, MCPServerCapabilities } from "./types";
 
@@ -55,19 +56,19 @@ export function isModernErrorCode(code: unknown): boolean {
 export const MCP_CLIENT_INFO: MCPImplementation = { name: "omp-coding-agent", version: "1.0.0" };
 
 /**
- * Capabilities omp declares on a request by default. Roots are the only server
- * ask it answers, so `roots/list` is the only input request a server may return.
+ * The client capability that allows each `input_required` ask. A request
+ * declares exactly the capabilities of the asks its caller can answer.
  */
-export const MCP_CLIENT_CAPABILITIES: MCPClientCapabilities = { roots: {} };
+export const MCP_ASK_CAPABILITIES = {
+	"roots/list": { roots: {} },
+	"elicitation/create": { elicitation: { form: {} } },
+} as const satisfies Record<string, MCPClientCapabilities>;
 
-/**
- * Capabilities of a request whose caller can put a question to the user: a
- * server may also return form-mode `elicitation/create` asks.
- */
-export const MCP_ELICITING_CLIENT_CAPABILITIES: MCPClientCapabilities = {
-	...MCP_CLIENT_CAPABILITIES,
-	elicitation: { form: {} },
-};
+/** An ask method omp can answer. */
+export type MCPAskMethod = keyof typeof MCP_ASK_CAPABILITIES;
+
+/** Capabilities of a request that answers only roots, which every caller can. */
+export const MCP_CLIENT_CAPABILITIES: MCPClientCapabilities = MCP_ASK_CAPABILITIES["roots/list"];
 
 const CACHEABLE_METHODS: Record<string, true> = {
 	"server/discover": true,
@@ -126,67 +127,68 @@ export interface MCPInputRequiredResult extends MCPResult {
 	requestState?: string;
 }
 
-/** A string field of an elicitation form; `enum`/`oneOf` make it a single choice. */
-export interface MCPElicitStringSchema {
-	type: "string";
-	title?: string;
-	description?: string;
-	minLength?: number;
-	maxLength?: number;
-	format?: "email" | "uri" | "date" | "date-time";
-	default?: string;
-	/** Untitled single choice. */
-	enum?: string[];
-	/** Titled single choice. */
-	oneOf?: { const: string; title?: string }[];
-}
+/** A titled choice: an entry of a field's `oneOf` or `items.anyOf`. */
+const ElicitChoice = type({ "+": "delete", const: "string", "title?": "string" });
+const ELICIT_FIELD_COMMON = { "+": "delete", "title?": "string", "description?": "string" } as const;
+const ELICIT_NUMBER_FIELD = {
+	...ELICIT_FIELD_COMMON,
+	"minimum?": "number",
+	"maximum?": "number",
+	"default?": "number",
+} as const;
 
-/** A numeric field of an elicitation form. */
-export interface MCPElicitNumberSchema {
-	type: "number" | "integer";
-	title?: string;
-	description?: string;
-	minimum?: number;
-	maximum?: number;
-	default?: number;
-}
-
-/** A yes/no field of an elicitation form. */
-export interface MCPElicitBooleanSchema {
-	type: "boolean";
-	title?: string;
-	description?: string;
-	default?: boolean;
-}
-
-/** A multiple-choice field of an elicitation form: untitled (`items.enum`) or titled (`items.anyOf`). */
-export interface MCPElicitArraySchema {
-	type: "array";
-	title?: string;
-	description?: string;
-	minItems?: number;
-	maxItems?: number;
-	items: { type?: "string"; enum?: string[]; anyOf?: { const: string; title?: string }[] };
-	default?: string[];
-}
-
-/** One field of an elicitation form: the flat primitive schemas form mode allows. */
-export type MCPElicitFieldSchema =
-	| MCPElicitStringSchema
-	| MCPElicitNumberSchema
-	| MCPElicitBooleanSchema
-	| MCPElicitArraySchema;
-
-/** Params of a form-mode `elicitation/create` ask. */
-export interface MCPElicitRequest {
+/**
+ * Params of a form-mode `elicitation/create` ask: the flat primitive fields
+ * form mode allows. Decoding drops every key form mode does not define and
+ * rejects a value of the wrong type, so nothing else a server sends reaches the form.
+ */
+export const MCPElicitRequest = type({
+	"+": "delete",
+	"mode?": "'form'",
 	/** What the server asks and why, shown to the user. */
-	message: string;
+	message: "string",
 	requestedSchema: {
-		type: "object";
-		properties: Record<string, MCPElicitFieldSchema>;
-		required?: string[];
-	};
-}
+		"+": "delete",
+		type: "'object'",
+		properties: {
+			"[string]": type({
+				...ELICIT_FIELD_COMMON,
+				type: "'string'",
+				"minLength?": "number",
+				"maxLength?": "number",
+				"format?": "'email' | 'uri' | 'date' | 'date-time'",
+				"default?": "string",
+				"enum?": "string[]",
+				"oneOf?": ElicitChoice.array(),
+			})
+				// One literal `type` per branch, so a bad key reports that branch's problem alone.
+				.or({ ...ELICIT_NUMBER_FIELD, type: "'number'" })
+				.or({ ...ELICIT_NUMBER_FIELD, type: "'integer'" })
+				.or({ ...ELICIT_FIELD_COMMON, type: "'boolean'", "default?": "boolean" })
+				.or({
+					...ELICIT_FIELD_COMMON,
+					type: "'array'",
+					"minItems?": "number",
+					"maxItems?": "number",
+					items: type({
+						"+": "delete",
+						"type?": "'string'",
+						"enum?": "string[]",
+						"anyOf?": ElicitChoice.array(),
+					}).narrow(
+						(items, ctx) =>
+							items.enum !== undefined || items.anyOf !== undefined || ctx.mustBe("a list of choices"),
+					),
+					"default?": "string[]",
+				}),
+		},
+		"required?": "string[]",
+	},
+});
+export type MCPElicitRequest = typeof MCPElicitRequest.infer;
+
+/** One field of an elicitation form. */
+export type MCPElicitFieldSchema = MCPElicitRequest["requestedSchema"]["properties"][string];
 
 /** A value of an accepted elicitation's `content`. */
 export type MCPElicitValue = string | number | boolean | string[];
