@@ -7454,6 +7454,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#extensionUiController.focusAsk();
 	}
 
+	cancelAsk(): boolean {
+		return this.#extensionUiController.cancelAsk();
+	}
+
 	get isBtwFocused(): boolean {
 		return this.#btwController.isFocused();
 	}
