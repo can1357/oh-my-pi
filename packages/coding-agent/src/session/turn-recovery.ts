@@ -2082,6 +2082,9 @@ export class TurnRecovery {
 	 */
 	noteExplicitThinkingLevel(level: ConfiguredThinkingLevel | undefined): void {
 		if (this.#activeRetryFallback) this.#activeRetryFallback.originalThinkingLevel = level;
+	}
+
+	/**
 	 * The primary model an active retry fallback stands in for: the model the
 	 * session normally goes back to (on resume, which starts on the role's own
 	 * model unless it is usage-limited, and under the default `cooldown-expiry`

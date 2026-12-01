@@ -256,8 +256,6 @@ describe("SessionAnonymizer", () => {
 		expect(JSON.stringify(result)).not.toContain("acme");
 	});
 
-	test("keeps a session_init's mounted-device list beside its tool list", () => {
-		const anonymizer = new SessionAnonymizer();
 	test("keeps a session_init's mounted tool-command list beside its tool list", () => {
 		const result = anonymizer.entry({
 			type: "session_init",

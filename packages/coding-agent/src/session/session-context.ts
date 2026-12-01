@@ -12,7 +12,8 @@ import {
 	type ServiceTierByFamily,
 } from "@oh-my-pi/pi-ai";
 import * as snapcompact from "@oh-my-pi/snapcompact";
-import { type ConfiguredThinkingLevel, newSessionThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
+import { newSessionThinkingLevel } from "../thinking/levels";
+import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import {
 	createBranchSummaryMessage,

@@ -1073,6 +1073,9 @@ function explicitDefaultRoleThinking(
 		matchPreferences: getModelMatchPreferences(settings),
 	});
 	return role.explicitThinkingLevel ? role.thinkingLevel : undefined;
+}
+
+/**
  * Whether a dispose for `reason` ends the process under a running turn (an exit, the
  * host's SIGTERM or SIGHUP, a crash) rather than the user stopping it (a quit, Ctrl+C,
  * manual cleanup); see {@link AgentSessionDisposeOptions.reason}.
@@ -13771,15 +13774,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Advances through the thinking selectors supported by the active model. */
 	cycleThinkingLevel(): ConfiguredThinkingLevel | undefined {
-		this.#prewalk.releaseHandoff();
-		const next = this.#models.cycleThinkingLevel();
-		if (next !== undefined) this.#recovery.noteExplicitThinkingLevel(this.configuredThinkingLevel());
-		return next;
 		// Ownership transfers only when a level is selected; the level is applied synchronously, before any
 		// in-flight prewalk switch can resume and read the epoch.
-		const level = this.#models.cycleThinkingLevel();
-		if (level !== undefined) this.#prewalk.releaseHandoff();
-		return level;
+		const next = this.#models.cycleThinkingLevel();
+		if (next !== undefined) {
+			this.#prewalk.releaseHandoff();
+			this.#recovery.noteExplicitThinkingLevel(this.configuredThinkingLevel());
+		}
+		return next;
 	}
 
 	/** Lists all selectable effort selectors for the active model. */
@@ -15286,6 +15288,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const previousThinkingLevel = this.thinkingLevel;
 		const previousAutoThinking = this.isAutoThinking;
 		const previousAutoResolvedLevel = this.autoResolvedThinkingLevel();
+		const previousAutoThinkingFromRetryFallback = this.#models.isAutoThinkingFromRetryFallback;
 		const previousServiceTierByFamily = this.serviceTierByFamily;
 		const previousTools = [...this.agent.state.tools];
 		const previousBaseSystemPrompt = this.#tools.baseSystemPrompt;
@@ -15474,8 +15477,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					targetModelStrings.length > 0
 						? resolveSessionModelSelector(this.#modelRegistry, targetModelStrings[0])?.model
 						: undefined;
-				if (explicitModel && !(savedModel && modelsAreEqual(savedModel, targetModel))) {
-					this.sessionManager.appendModelChange(`${targetModel.provider}/${targetModel.id}`);
+				if (explicitModel && !routedModelsAreEqual(savedModel, targetModel)) {
+					this.sessionManager.appendModelChange(formatModelStringWithRouting(targetModel));
 					// A genuine pre-fallback choice must survive the explicit model entry.
 					// Fallback-only history stays unsaved and continues to follow the default.
 					const adoptedThinking = resolveSessionThinking(this.sessionManager.getBranch());
@@ -15483,8 +15486,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						restoredThinkingLevel !== undefined &&
 						(adoptedThinking.thinkingLevel !== sessionContext.thinkingLevel ||
 							adoptedThinking.configuredThinkingLevel !== sessionContext.configuredThinkingLevel);
-				if (explicitModel && !routedModelsAreEqual(savedModel, targetModel)) {
-					this.sessionManager.appendModelChange(formatModelStringWithRouting(targetModel));
 				}
 			}
 
@@ -15505,11 +15506,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const hasServiceTierEntry = this.sessionManager
 				.getBranch()
 				.some(entry => entry.type === "service_tier_change");
-			const configuredServiceTierByFamily = buildServiceTierByFamily(
-				cfgTierOpenai.get(this.settings),
-				cfgTierAnthropic.get(this.settings),
-				cfgTierGoogle.get(this.settings),
-			);
+			const configuredServiceTierByFamily = cfgTiers.get(this.settings);
 			// Thinking was decided before the explicit model entry above. Each saved
 			// change persists the configured selector (`auto` or a concrete level), so
 			// an `auto` session resumes in auto mode instead of freezing at the last
@@ -15517,22 +15514,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// fall back to the concrete level. With no saved choice, startup's policy
 			// applies: the restored selector's suffix, then the default role's explicit
 			// suffix, then the model's default level, then the global default.
-			const defaultThinkingLevel = parseConfiguredThinkingLevel(cfgDefaultThinkingLevel.get(this.settings));
-			const configuredServiceTierByFamily = cfgTiers.get(this.settings);
-			// Restore the thinking selector. Each change persists the configured
-			// selector (`auto` or a concrete level), so prefer it: an `auto` session
-			// resumes in auto mode (reclassifying the next turn) instead of freezing at
-			// the last resolved level. Entries written before the `configured` field
-			// existed fall back to the concrete level (legacy pin-on-resume behavior).
-			// With no thinking entry, fall back to the global default so fresh sessions
-			// still classify their first turn.
-			const restoredConfigured = sessionContext.configuredThinkingLevel;
-			const restoredThinkingLevel: ConfiguredThinkingLevel | undefined =
-				hasThinkingEntry || (defaultThinkingLevel === AUTO_THINKING && sessionContext.thinkingLevel !== "off")
-					? restoredConfigured === AUTO_THINKING
-						? AUTO_THINKING
-						: (sessionContext.thinkingLevel as ThinkingLevel | undefined)
-					: defaultThinkingLevel;
 			this.#models.restoreThinkingLevel(restoredThinkingLevel);
 			if (persistRestoredThinking) {
 				// Keep the raw level concrete for transcript readers; `configured` alone
@@ -15650,7 +15631,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.agent.setModel(previousModel);
 				modelRolledBack = !routedModelsAreEqual(rolledBackModel, previousModel);
 			}
-			this.#models.restoreThinkingSnapshot(previousThinkingLevel, previousAutoThinking, previousAutoResolvedLevel);
+			this.#models.restoreThinkingSnapshot(
+				previousThinkingLevel,
+				previousAutoThinking,
+				previousAutoResolvedLevel,
+				previousAutoThinkingFromRetryFallback,
+			);
 			this.#models.restoreServiceTiers(previousServiceTierByFamily);
 			if (modelRolledBack) {
 				this.#emit({ type: "model_changed" });

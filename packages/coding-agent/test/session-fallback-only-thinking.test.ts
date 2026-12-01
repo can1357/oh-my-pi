@@ -1,10 +1,9 @@
 import { afterEach, describe, expect, test, vi } from "bun:test";
-import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import * as autoThinkingClassifier from "@oh-my-pi/pi-coding-agent/auto-thinking/classifier";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
@@ -14,13 +13,15 @@ import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { EPHEMERAL_MODEL_CHANGE_ROLE } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { AUTO_THINKING } from "@oh-my-pi/pi-tui/thinking";
-import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
+import { Snowflake, TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 const PRIMARY = "anthropic/claude-sonnet-4-5";
+const FALLBACK = { fallback: { from: PRIMARY, trigger: "request-error" as const } };
 
 describe("fallback-only thinking entries", () => {
+	let tempDirHandle: TempDir | undefined;
 	let tempDir: string;
 	const authStoragesToClose: AuthStorage[] = [];
 
@@ -29,12 +30,14 @@ describe("fallback-only thinking entries", () => {
 		authStoragesToClose.length = 0;
 		resetSettingsForTest();
 		AgentStorage.close();
-		if (tempDir && fs.existsSync(tempDir)) removeSyncWithRetries(tempDir);
+		tempDirHandle?.removeSync();
+		tempDirHandle = undefined;
 	});
 
 	function freshDir(): void {
-		tempDir = path.join(os.tmpdir(), `pi-fallback-thinking-${Snowflake.next()}`);
-		fs.mkdirSync(tempDir, { recursive: true });
+		tempDirHandle?.removeSync();
+		tempDirHandle = TempDir.createSync("@pi-fallback-thinking-");
+		tempDir = tempDirHandle.path();
 	}
 
 	function autoSettings(): Settings {
@@ -78,11 +81,11 @@ describe("fallback-only thinking entries", () => {
 	}): SessionManager {
 		const sessionManager = SessionManager.inMemory(tempDir);
 		sessionManager.appendModelChange(PRIMARY);
-		sessionManager.appendModelChange("openai-codex/gpt-5.6-sol", EPHEMERAL_MODEL_CHANGE_ROLE, true);
+		sessionManager.appendModelChange("openai-codex/gpt-5.6-sol", EPHEMERAL_MODEL_CHANGE_ROLE, FALLBACK);
 		sessionManager.appendThinkingLevelChange(Effort.XHigh, Effort.XHigh);
 		if (options?.userPick) sessionManager.appendThinkingLevelChange(options.userPick, options.userPick);
 		if (options?.secondHop) {
-			sessionManager.appendModelChange("openai/gpt-4o-mini", EPHEMERAL_MODEL_CHANGE_ROLE, true);
+			sessionManager.appendModelChange("openai/gpt-4o-mini", EPHEMERAL_MODEL_CHANGE_ROLE, FALLBACK);
 			sessionManager.appendThinkingLevelChange(Effort.Max, Effort.Max);
 		}
 		sessionManager.appendMessage({ role: "user", content: "continue", timestamp: Date.now() });
@@ -152,7 +155,7 @@ describe("fallback-only thinking entries", () => {
 		const sessionManager = SessionManager.inMemory(tempDir);
 		sessionManager.appendModelChange(PRIMARY);
 		// A bare fallback can retain the current effort and write no thinking entry.
-		sessionManager.appendModelChange("openai-codex/gpt-5.6-sol", EPHEMERAL_MODEL_CHANGE_ROLE, true);
+		sessionManager.appendModelChange("openai-codex/gpt-5.6-sol", EPHEMERAL_MODEL_CHANGE_ROLE, FALLBACK);
 		const { session } = await createAgentSession(sessionOptions(sessionManager));
 		try {
 			session.setThinkingLevel(Effort.Low);
@@ -169,7 +172,7 @@ describe("fallback-only thinking entries", () => {
 		const sessionManager = SessionManager.inMemory(tempDir);
 		sessionManager.appendModelChange(PRIMARY);
 		sessionManager.appendThinkingLevelChange(Effort.High, Effort.High);
-		sessionManager.appendModelChange("openai-codex/gpt-5.6-sol", EPHEMERAL_MODEL_CHANGE_ROLE, true);
+		sessionManager.appendModelChange("openai-codex/gpt-5.6-sol", EPHEMERAL_MODEL_CHANGE_ROLE, FALLBACK);
 		sessionManager.appendThinkingLevelChange(Effort.XHigh, Effort.XHigh);
 		sessionManager.appendMessage({ role: "user", content: "continue", timestamp: Date.now() });
 		expect(sessionManager.buildSessionContext().configuredThinkingLevel).toBe(Effort.High);
@@ -204,11 +207,11 @@ describe("fallback-only thinking entries", () => {
 		const sessionManager = SessionManager.inMemory(tempDir);
 		sessionManager.appendModelChange(PRIMARY);
 		sessionManager.appendThinkingLevelChange(Effort.Low, Effort.Low);
-		sessionManager.appendModelChange("openai-codex/gpt-5.6-sol", EPHEMERAL_MODEL_CHANGE_ROLE, true);
+		sessionManager.appendModelChange("openai-codex/gpt-5.6-sol", EPHEMERAL_MODEL_CHANGE_ROLE, FALLBACK);
 		sessionManager.appendThinkingLevelChange(Effort.High, Effort.High);
 		// The switch keeps high. The level did not change, so no thinking entry is written.
 		sessionManager.appendModelChange(PRIMARY);
-		sessionManager.appendModelChange("openai/gpt-4o-mini", EPHEMERAL_MODEL_CHANGE_ROLE, true);
+		sessionManager.appendModelChange("openai/gpt-4o-mini", EPHEMERAL_MODEL_CHANGE_ROLE, FALLBACK);
 		sessionManager.appendThinkingLevelChange(Effort.XHigh, Effort.XHigh);
 		sessionManager.appendMessage({ role: "user", content: "continue", timestamp: Date.now() });
 		const context = sessionManager.buildSessionContext();
@@ -474,7 +477,7 @@ describe("fallback-only thinking entries", () => {
 		const sessionManager = SessionManager.inMemory(tempDir);
 		sessionManager.appendModelChange(PRIMARY);
 		sessionManager.appendThinkingLevelChange(Effort.Medium, AUTO_THINKING);
-		sessionManager.appendModelChange("openai-codex/gpt-5.6-sol", EPHEMERAL_MODEL_CHANGE_ROLE, true);
+		sessionManager.appendModelChange("openai-codex/gpt-5.6-sol", EPHEMERAL_MODEL_CHANGE_ROLE, FALLBACK);
 		sessionManager.appendThinkingLevelChange(Effort.XHigh, Effort.XHigh);
 		sessionManager.appendMessage({ role: "user", content: "continue", timestamp: Date.now() });
 		const target = await writeTranscript(sessionManager);
@@ -501,7 +504,7 @@ describe("fallback-only thinking entries", () => {
 		const sessionManager = SessionManager.inMemory(tempDir);
 		sessionManager.appendModelChange(PRIMARY);
 		sessionManager.appendThinkingLevelChange(Effort.High, Effort.High);
-		sessionManager.appendModelChange("openai-codex/gpt-5.6-sol", EPHEMERAL_MODEL_CHANGE_ROLE, true);
+		sessionManager.appendModelChange("openai-codex/gpt-5.6-sol", EPHEMERAL_MODEL_CHANGE_ROLE, FALLBACK);
 		sessionManager.appendThinkingLevelChange(Effort.XHigh, Effort.XHigh);
 		sessionManager.appendMessage({ role: "user", content: "continue", timestamp: Date.now() });
 		const target = await writeTranscript(sessionManager);
@@ -588,11 +591,11 @@ describe("fallback-only thinking entries", () => {
 		const sessionManager = SessionManager.inMemory(tempDir);
 		sessionManager.appendModelChange(PRIMARY);
 		sessionManager.appendThinkingLevelChange(Effort.Low, Effort.Low);
-		sessionManager.appendModelChange("openai-codex/gpt-5.6-sol", EPHEMERAL_MODEL_CHANGE_ROLE, true);
+		sessionManager.appendModelChange("openai-codex/gpt-5.6-sol", EPHEMERAL_MODEL_CHANGE_ROLE, FALLBACK);
 		sessionManager.appendThinkingLevelChange(Effort.High, Effort.High, { retryFallback: true });
 		// High is already in effect, but the receipt marks it as a saved choice.
 		sessionManager.appendThinkingLevelChange(Effort.High, Effort.High, { retryFallback: false });
-		sessionManager.appendModelChange("openai/gpt-4o-mini", EPHEMERAL_MODEL_CHANGE_ROLE, true);
+		sessionManager.appendModelChange("openai/gpt-4o-mini", EPHEMERAL_MODEL_CHANGE_ROLE, FALLBACK);
 		sessionManager.appendThinkingLevelChange(Effort.XHigh, Effort.XHigh, { retryFallback: true });
 		sessionManager.appendMessage({ role: "user", content: "continue", timestamp: Date.now() });
 		const context = sessionManager.buildSessionContext();
@@ -636,6 +639,120 @@ describe("fallback-only thinking entries", () => {
 			expect(session.configuredThinkingLevel()).toBe(Effort.Low);
 		} finally {
 			await session.dispose();
+		}
+	});
+
+	test("preserves an explicit effort suffix on a deferred modelPattern for a fresh SDK session", async () => {
+		freshDir();
+		const settings = Settings.isolated({
+			defaultThinkingLevel: Effort.Low,
+			modelRoles: { default: `${PRIMARY}:low` },
+		});
+		const { session } = await createAgentSession({
+			...sessionOptions(SessionManager.inMemory(tempDir), settings),
+			modelPattern: `${PRIMARY}:high`,
+		});
+		try {
+			expect(session.model?.id).toBe("claude-sonnet-4-5");
+			expect(session.configuredThinkingLevel()).toBe(Effort.High);
+		} finally {
+			await session.dispose();
+		}
+	});
+
+	test("retains fallback provenance when automatic classification resolves effort on a fallback :auto hop", async () => {
+		freshDir();
+		const sessionManager = SessionManager.inMemory(tempDir);
+		sessionManager.appendModelChange(PRIMARY);
+		sessionManager.appendThinkingLevelChange(Effort.Low, Effort.Low);
+		const settings = Settings.isolated({
+			defaultThinkingLevel: Effort.Medium,
+			modelRoles: { default: PRIMARY },
+			"compaction.enabled": false,
+			"retry.baseDelayMs": 5,
+		});
+		const options = sessionOptions(sessionManager, settings);
+		const primary = options.modelRegistry.find("anthropic", "claude-sonnet-4-5");
+		const fallback = options.modelRegistry.find("openai-codex", "gpt-5.6-sol");
+		const secondFallback = options.modelRegistry.find("anthropic", "claude-sonnet-4-6");
+		if (!primary || !fallback || !secondFallback) throw new Error("Expected bundled fallback test models");
+		options.authStorage.keys.setRuntime("openai-codex", "test-key");
+		settings.setModelRole("default", PRIMARY);
+		cfgRetryFallbackChains.set(settings, {
+			default: [`${fallback.provider}/${fallback.id}:auto`, `${secondFallback.provider}/${secondFallback.id}:xhigh`],
+		});
+		vi.spyOn(autoThinkingClassifier, "classifyDifficulty").mockResolvedValue(Effort.High);
+
+		const mock = createMockModel();
+		let primaryAttempts = 0;
+		let fallbackAttempts = 0;
+		const agent = new Agent({
+			getApiKey: model => `${model.provider}-test-key`,
+			initialState: {
+				model: primary,
+				systemPrompt: ["Test"],
+				tools: [],
+				messages: [],
+				thinkingLevel: Effort.Low,
+			},
+			streamFn: (model, context, streamOptions) => {
+				if (model.provider === primary.provider && model.id === primary.id && primaryAttempts === 0) {
+					primaryAttempts += 1;
+					mock.push({ throw: "rate limit exceeded retry-after-ms=60000" });
+				} else if (model.provider === fallback.provider && model.id === fallback.id && fallbackAttempts === 2) {
+					fallbackAttempts += 1;
+					mock.push({ throw: "rate limit exceeded retry-after-ms=60000" });
+				} else {
+					if (model.provider === fallback.provider && model.id === fallback.id) fallbackAttempts += 1;
+					mock.push({ content: [`ok:${model.provider}/${model.id}`] });
+				}
+				return mock.stream(model, context, streamOptions);
+			},
+		});
+		const live = new AgentSession({
+			agent,
+			sessionManager,
+			settings,
+			modelRegistry: options.modelRegistry,
+			thinkingLevel: Effort.Low,
+		});
+		let target: string;
+		try {
+			await live.prompt("Trigger fallback to :auto");
+			await live.waitForIdle();
+			expect(live.model?.id).toBe(fallback.id);
+			expect(live.configuredThinkingLevel()).toBe(AUTO_THINKING);
+
+			// Automatic classification changes concrete effort while still on the fallback :auto hop.
+			await live.prompt("Classify effort on fallback :auto");
+			await live.waitForIdle();
+			const autoEntry = sessionManager
+				.getBranch()
+				.filter(entry => entry.type === "thinking_level_change")
+				.at(-1);
+			expect(autoEntry?.configured).toBe(AUTO_THINKING);
+			expect(autoEntry?.thinkingLevel).toBe(Effort.High);
+			expect(autoEntry?.retryFallback).toBe(true);
+			expect(sessionManager.buildSessionContext().configuredThinkingLevel).toBe(Effort.Low);
+
+			// A second fallback hop must still leave the pre-fallback saved `low` intact.
+			await live.prompt("Trigger second fallback hop");
+			await live.waitForIdle();
+			expect(live.model?.id).toBe(secondFallback.id);
+			expect(sessionManager.buildSessionContext().configuredThinkingLevel).toBe(Effort.Low);
+			target = await writeTranscript(sessionManager);
+		} finally {
+			vi.restoreAllMocks();
+			await live.dispose();
+		}
+
+		const reopenedManager = await SessionManager.open(target, path.join(tempDir, "reopen-auto-fallback"));
+		expect(reopenedManager.buildSessionContext().configuredThinkingLevel).toBe(Effort.Low);
+		const { session: reopened } = await createAgentSession(sessionOptions(reopenedManager, settings));
+		try {
+			expect(reopened.configuredThinkingLevel()).toBe(Effort.Low);
+		} finally {
+			await reopened.dispose();
 		}
 	});
 });

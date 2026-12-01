@@ -268,7 +268,6 @@ import {
 	resolveSessionThinking,
 	thinkingLevelWithoutSavedChoice,
 } from "./session/session-context";
-import { getReadableCompactionEntry, getRestorableSessionModels } from "./session/session-context";
 import { completionRecord, journalCompletion } from "./session/model-usage-journal";
 import { SessionManager } from "./session/session-manager";
 import { cfgOffline } from "./config/auxiliary-model-policy";
@@ -2454,7 +2453,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				: undefined;
 		return thinkingLevelWithoutSavedChoice(
 			selectedModel,
-			!hasExplicitModel && !hasThinkingEntry ? restoredSessionThinkingLevel : undefined,
+			!hasThinkingEntry ? restoredSessionThinkingLevel : undefined,
 			roleLevel,
 			parseConfiguredThinkingLevel(cfgDefaultThinkingLevel.get(settings)),
 		);
