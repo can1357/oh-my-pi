@@ -70,7 +70,7 @@
 - Enabled kitty Unicode placeholder image rendering by default in Rex ([#19830](https://github.com/can1357/oh-my-pi/issues/19830))
 - Inline images inside tmux on terminals without Kitty Unicode placeholders (e.g. WezTerm) are no longer drawn at tmux's cursor; they use SIXEL when tmux renders it, else are skipped ([#19396](https://github.com/can1357/oh-my-pi/issues/19396))
 - Catppuccin, Rosé Pine, GitHub Dark and Celestial themes now draw composer and message text in their palette text color instead of the generic default ([#16374](https://github.com/can1357/oh-my-pi/issues/16374))
-- A reactive value or effect that was disposed while it was mid-refresh (for example, when a `For`/`Index` list entry is removed) no longer runs its function or refreshes its remaining sources ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+- A reactive value or effect that was disposed while it was mid-refresh (for example, when a `For`/`Index` list entry is removed) no longer runs its function or refreshes its remaining sources ([#21248](https://github.com/can1357/oh-my-pi/pull/21248) by [@eggpeat](https://github.com/eggpeat))
 
 ## [19.2.1] - 2026-11-25
 
