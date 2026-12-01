@@ -21,6 +21,7 @@ import {
 	cfgTopP,
 } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { cfgTaskMaxConcurrency } from "@oh-my-pi/pi-coding-agent/task/settings";
+import { cfgToolInterceptorRules, DEFAULT_TOOL_INTERCEPTOR_RULES } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { cfgSearxngBasicPassword, cfgSearxngEndpoint } from "@oh-my-pi/pi-coding-agent/web/settings";
 import { logger } from "@oh-my-pi/pi-utils";
 import { useSettingsSandbox, writeYaml } from "../helpers/tcodingagen35-settings";
@@ -331,13 +332,14 @@ describe("settings registry", () => {
 		expect(cfgModelRoles.get(Settings.isolated({ modelRoles: { smol: "a/b" } }))).toEqual({ smol: "a/b" });
 	});
 
-	it("resolves path-scoped bash.patterns and bashInterceptor.patterns entries for the current cwd", async () => {
+	it("resolves path-scoped bash.patterns, bashInterceptor.patterns, and toolInterceptor.rules entries for the current cwd", async () => {
 		const repoA = box.path("repo-a");
 		const prod = path.join(repoA, "prod");
 		const repoB = box.path("repo-b");
 		const other = box.path("other");
 		for (const dir of [prod, repoB, other]) fs.mkdirSync(dir, { recursive: true });
 		const repoATool = { pattern: "^\\s*repo-a-tool\\b", tool: "read", message: "Use read in repo-a." };
+		const repoAEval = { tools: ["eval"], pattern: "\\brepoAHelper\\s*\\(", message: "Use read in repo-a." };
 		await writeYaml(box.configPath, {
 			bash: {
 				patterns: [
@@ -352,6 +354,7 @@ describe("settings registry", () => {
 				],
 			},
 			bashInterceptor: { patterns: [{ pathPrefix: repoA, patterns: [repoATool] }] },
+			toolInterceptor: { rules: [{ pathPrefix: repoA, rules: [repoAEval] }] },
 		});
 		const curl = rule("curl *", "prompt");
 		const repoARules = [rule("rm -rf *", "deny"), rule("make*", "allow")];
@@ -359,13 +362,31 @@ describe("settings registry", () => {
 		const settings = await Settings.loadIsolated({ cwd: prod, agentDir: box.agentDir });
 		expect(cfgBashPatterns.get(settings)).toMatchObject([...repoARules, rule("terraform apply*", "deny"), curl]);
 		expect(cfgBashInterceptorPatterns.get(settings)).toEqual([repoATool, ...DEFAULT_BASH_INTERCEPTOR_RULES]);
+		expect(cfgToolInterceptorRules.get(settings)).toEqual([repoAEval, ...DEFAULT_TOOL_INTERCEPTOR_RULES]);
 		await settings.reloadForCwd(repoA);
 		expect(cfgBashPatterns.get(settings)).toMatchObject([...repoARules, curl]);
 		await settings.reloadForCwd(repoB);
 		expect(cfgBashPatterns.get(settings)).toMatchObject([rule("cargo test*", "allow"), curl]);
 		expect(cfgBashInterceptorPatterns.get(settings)).toEqual(DEFAULT_BASH_INTERCEPTOR_RULES);
+		expect(cfgToolInterceptorRules.get(settings)).toEqual(DEFAULT_TOOL_INTERCEPTOR_RULES);
 		await settings.reloadForCwd(other);
 		expect(cfgBashPatterns.get(settings)).toMatchObject([curl]);
+	});
+
+	it("rejects malformed scoped toolInterceptor.rules containers on config file load", async () => {
+		await writeYaml(box.configPath, {
+			toolInterceptor: {
+				rules: [
+					{
+						pathPrefix: box.cwd,
+						rules: { tools: ["eval"], pattern: "foo", message: "mapping instead of sequence" },
+					},
+				],
+			},
+		});
+		await expect(Settings.loadIsolated({ cwd: box.cwd, agentDir: box.agentDir })).rejects.toThrow(
+			/scoped 'rules' must be an array/,
+		);
 	});
 
 	it("prepends overlay and project list rules onto global ones; an empty list resets and a null is unset", async () => {
@@ -376,9 +397,11 @@ describe("settings registry", () => {
 			// Only path-scoped global entries: the built-in interceptor rules must survive the merge.
 			bashInterceptor: { patterns: [{ path: box.cwd, patterns: [scopedRule] }] },
 		});
+		const projectEvalRule = { tools: ["eval"], pattern: "\\bcustomEval\\s*\\(", message: "Use read." };
 		await writeYaml(path.join(box.cwd, ".omp", "config.yml"), {
 			bash: { patterns: [rule("make build*", "allow")] },
 			bashInterceptor: { patterns: [projectRule] },
+			toolInterceptor: { rules: [projectEvalRule] },
 		});
 		let overlays = 0;
 		const load = async (overlay: object, agentDir = box.agentDir) => {
@@ -395,6 +418,7 @@ describe("settings registry", () => {
 			scopedRule,
 			...DEFAULT_BASH_INTERCEPTOR_RULES,
 		]);
+		expect(cfgToolInterceptorRules.get(settings)).toEqual([projectEvalRule, ...DEFAULT_TOOL_INTERCEPTOR_RULES]);
 		// Runtime overrides replace the effective list wholesale until cleared.
 		cfgBashPatterns.override(settings, [rule("echo *", "allow")]);
 		expect(cfgBashPatterns.get(settings)).toEqual([rule("echo *", "allow")]);

@@ -192,6 +192,44 @@ test("undo: typing is one step per word and its blanks; ctrl+- undoes it", () =>
 	expect(composer.text()).toBe("");
 });
 
+describe("the space a Tab word accept adds", () => {
+	/** Tab-accept `er` after `The weath`, then type `keys`; `setup` runs on the composer first. */
+	const accept = (keys: string[], setup?: (composer: Composer) => void): Composer => {
+		const { composer, type } = make();
+		setup?.(composer);
+		composer.setWordCompletion({
+			revision: () => 0,
+			getWordCompletion: (lines, line, col) => ((lines[line] ?? "").slice(0, col).endsWith("weath") ? "er" : null),
+			wordCompletionFeedback: () => {},
+		});
+		composer.setText("The weath");
+		type("\t", ...keys);
+		return composer;
+	};
+
+	test.each([
+		[["?"], "The weather?"],
+		[["\n"], "The weather\n"],
+		[[" ", " "], "The weather  "],
+		[["i"], "The weather i"],
+		[['"'], 'The weather "'],
+		[["\x1b[D", "\x1b[C", "?"], "The weather ?"],
+	])("settles against the next keystroke: %j", (keys, text) => {
+		expect(accept(keys).text()).toBe(text);
+	});
+
+	test("undo after punctuation took its place restores the word and the space", () => {
+		expect(accept(["?", "\x1f"]).text()).toBe("The weather ");
+	});
+
+	test("a space typed through push-to-talk's key is dropped too", () => {
+		const composer = accept([" ", "i"], composer =>
+			composer.setSpaceHold(["space"], { enabled: () => true, onStart() {}, onEnd() {} }),
+		);
+		expect(composer.text()).toBe("The weather i");
+	});
+});
+
 describe("vim", () => {
 	const vim = (text: string, keys: string): Composer => {
 		const { composer, type } = make({ vim: true, text });
