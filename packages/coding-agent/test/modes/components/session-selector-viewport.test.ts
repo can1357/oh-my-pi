@@ -66,6 +66,23 @@ describe("session selector viewport", () => {
 		}
 	});
 
+	it("jumps to the first and last result on Home and End, a typed query included", () => {
+		const picker = makeSelector(24);
+		try {
+			picker.press("end");
+			expect(picker.enter()?.id).toBe("id-49");
+			picker.press("home");
+			expect(picker.enter()?.id).toBe("id-0");
+			picker.press(..."TITLE_4");
+			picker.press("end");
+			expect(picker.enter()?.id).toBe("id-49");
+			picker.press("home");
+			expect(picker.enter()?.id).toBe("id-4");
+		} finally {
+			picker.term.dispose();
+		}
+	});
+
 	it("opens with a pre-selected current session in the window, with its neighbours", () => {
 		const picker = makeSelector(24, "/work/TITLE_10.jsonl");
 		try {
