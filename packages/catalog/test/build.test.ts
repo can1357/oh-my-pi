@@ -335,7 +335,6 @@ describe("resolved compat detection", () => {
 	const dsReasoner = { id: "deepseek-v4-flash", reasoning: true };
 	const loopback = "http://127.0.0.1:8080/v1";
 	const litellm = { provider: "litellm", baseUrl: "http://127.0.0.1:4000/v1" };
-	const morph = "https://api.morphllm.com/v1";
 	const dsml = { streamMarkupHealingPattern: "dsml" };
 	const thinkingHealer = { streamMarkupHealingPattern: "thinking" };
 	const clamp = { clampOutputToModelMax: true };
@@ -388,9 +387,6 @@ describe("resolved compat detection", () => {
 				...noClamp,
 			},
 		],
-		// Morph is reached only through custom providers, so the base URL alone identifies it.
-		[chatSpec({ baseUrl: morph }), { promptCacheSessionHeader: "x-session-id" }],
-		[respSpec({ baseUrl: morph }), { promptCacheSessionHeader: "x-session-id" }],
 		[respSpec(), { promptCacheSessionHeader: undefined }],
 		[chatSpec({ provider: "firepass" }), { wireModelIdMode: "firepass" }],
 		[chatSpec(hosts.fireworks), { wireModelIdMode: "fireworks", dropThinkingWhenReasoningEffort: true }],

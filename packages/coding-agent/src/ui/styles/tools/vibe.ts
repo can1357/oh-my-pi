@@ -139,14 +139,14 @@ function paintComposer(node: UiNode, props: ToolProps, term: VibeTerm, cx: Paint
 	return cutRows(railRows(theme, head, body, foot), cx.width);
 }
 
-/** The status glyph of a wall card. */
-function cardMark(cx: PaintContext, status: string | undefined): string {
+/** The status glyph of a wall card; only a `live` card (one whose id sweeps) spins. */
+function cardMark(cx: PaintContext, status: string | undefined, live: boolean): string {
 	const theme = cx.theme;
 	switch (status) {
 		case "running":
-			return cx.spinnerInterval === 0
-				? theme.fg("accent", theme.symbols.symbol("status.running"))
-				: spinnerGlyph(cx);
+			return live && cx.spinnerInterval !== 0
+				? spinnerGlyph(cx)
+				: theme.fg("accent", theme.symbols.symbol("status.running"));
 		case "pending":
 			return theme.fg("muted", theme.symbols.symbol("status.pending"));
 		case "error":
@@ -169,7 +169,7 @@ function paintCard(card: UiNode, cx: PaintContext, expanded: boolean): string[] 
 	const head = props.head ?? [];
 	const idSpan = head[0];
 	const live = idSpan?.fx === "shimmer";
-	const parts = [cardMark(cx, props.status)];
+	const parts = [cardMark(cx, props.status, live)];
 	const children = card.children();
 	const meta = children[0];
 	const badge = meta?.children().find(child => child.kind === "badge");

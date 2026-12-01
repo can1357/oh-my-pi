@@ -15,13 +15,14 @@
  */
 import { type Accessor, computed, For, type JSXNode, Show } from "@oh-my-pi/pi-tui";
 import { formatNumber } from "@oh-my-pi/pi-utils";
-import type { TspMeterMark, TspPropNode, TspSpan, TspTone } from "@oh-my-pi/pi-wire";
+import type { TspMeterMark, TspPropNode, TspSpan, TspText, TspTone } from "@oh-my-pi/pi-wire";
 import type { StatusLineSegmentId } from "../../config/status-line-schema";
 import { sanitizeStatusText } from "../../modes/view-model/chrome/shared";
 import type { PromptCacheStatus } from "../../modes/view-model/status-line/host";
 import { promptCacheBrief } from "../../modes/view-model/status-line/prompt-cache";
 import type { StatusLineSettings } from "../../modes/view-model/status-line/types";
 import type { StatusFacts } from "./facts";
+import { compactionMark } from "./format";
 import { keyedItems } from "./keyed-items";
 import {
 	effectiveStatusSettings,
@@ -181,12 +182,16 @@ export function composerFacts(props: {
 
 	const meter = computed(() => {
 		const state = props.facts();
-		const { percent, window, tokens } = state.context;
+		const { percent, window, tokens, compactions } = state.context;
 		const boundaries = state.autoCompact ? state.compaction : undefined;
 		const lines = [
 			percent === null ? "Context usage unknown" : `Context ${Math.round(percent)}% used`,
 			window > 0 ? `${formatNumber(tokens)} of ${formatNumber(window)} tokens` : "No context window",
 		];
+		if (compactions) lines.push(`Compacted ${compactions === 1 ? "once" : `${compactions} times`}`);
+		// The compaction mark is a dim span: hosts set it smaller than the window it follows.
+		const mark = compactionMark(state.context);
+		const total: TspText = mark ? [{ t: formatNumber(window) }, { t: mark, s: "dim" }] : formatNumber(window);
 		if (boundaries) lines.push(`Auto-compact at ${Math.round(boundaries.thresholdPercent)}%`);
 		if (state.speculation === "running") lines.push("Compaction summary in progress");
 		else if (state.speculation === "armed") lines.push("Compaction summary ready");
@@ -218,7 +223,7 @@ export function composerFacts(props: {
 					: undefined,
 			marks: marks.length > 0 ? marks : undefined,
 			label: percent === null ? undefined : `${Math.round(percent)}%`,
-			total: window > 0 ? formatNumber(window) : undefined,
+			total: window > 0 ? total : undefined,
 			title: lines.join("\n"),
 		};
 	});
