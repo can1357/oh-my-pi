@@ -1,6 +1,7 @@
 // A snapcompact archive rendered under GPT keeps its `¶think:` reasoning, which Claude refuses to replay
 // (`reasoning_extraction`): a switch, resume, or side request bringing Claude to it must send its no-reasoning view.
-// A model without image input must get the archive's kept text in place of frames. The original stays intact.
+// A model without image input must get the archive's kept text in place of frames, and a model that reads another
+// frame shape best the archive re-rendered in its own. The original stays intact.
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { AssistantMessage, Message, Model } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -24,6 +25,7 @@ const EXTENSION_SUMMARY = `Earlier work, summarized by an extension: ${EXTENSION
 const gpt = getBundledModel("openai", "gpt-5.4")!;
 const claude = getBundledModel("anthropic", "claude-opus-5-5")!;
 const deepseek = getBundledModel("fireworks", "deepseek-v4-flash")!; // No image input.
+const gemini = getBundledModel("google", "gemini-3.5-flash")!;
 const textOnlyClaude: Model = { ...claude, input: ["text"] };
 
 interface Reader extends Pick<harness.TestSession, "session" | "mock" | "sessionManager"> {
@@ -116,7 +118,7 @@ async function turn(reader: Reader, model: Model | undefined, expected: Expected
 
 function startSession(sessionManager: SessionManager, model: Model): harness.TestSession {
 	const registry = harness.createTestRegistry();
-	for (const provider of ["openai", "fireworks"]) registry.authStorage.keys.setRuntime(provider, "test-key");
+	for (const provider of ["openai", "fireworks", "google"]) registry.authStorage.keys.setRuntime(provider, "test-key");
 	const mock = { handler: { content: ["ok"] } };
 	return harness.createTestSession({ model, sessionManager, registry, mock, agent: { convertToLlm } });
 }
@@ -253,6 +255,45 @@ describe("snapcompact archive read by another model", () => {
 		expect(checksAtCall).toHaveLength(4);
 		// The swap replaces the message list once, which the next call checks in full; then only appended turns are.
 		expect(checksAtCall[3]).toBe(checksAtCall[2]);
+	});
+
+	it.each([
+		["a model that reads another frame shape best", gemini],
+		[
+			"the same model configured to read another frame shape",
+			{ ...gpt, snapcompactShape: { variant: "8on22-bw", frameSize: 1024 } },
+		],
+	] as const)("re-renders the archive for %s, and sends the original frames after a switch back", async (_, model) => {
+		const reader = await setup(gpt);
+		const edge = snapcompact.resolveShape(model).frameSize;
+		expect(edge).not.toBe(snapcompact.resolveShape(gpt).frameSize);
+		// PNG IHDR width: the frame edge (a frame's height stops at its last grid row).
+		const expectEdge = (images: string[]) => {
+			expect(images.length).toBeGreaterThan(0);
+			expect(images.map(data => Buffer.from(data, "base64").readUInt32BE(16))).toEqual(images.map(() => edge));
+		};
+		// GPT's own scan of the live context is cached first.
+		await turn(reader, undefined, { contains: [REASONING], frames: "original" });
+
+		// The switch itself swaps the re-rendered frames into the live context, before any call.
+		await reader.session.setModel(model);
+		expectEdge(requestContent(convertToLlm(reader.session.agent.state.messages)).images);
+		await reader.session.prompt("Continue.");
+		const { text, images } = requestContent(reader.mock.calls.at(-1)?.context.messages);
+		expectText(text, ["¶think:", REASONING]);
+		expectEdge(images);
+		expectOriginalIntact(reader);
+
+		await turn(reader, gpt, { contains: [REASONING], frames: "original" });
+	});
+
+	it("sends a model that reads another frame shape the frames it has when no installed font covers the archive", async () => {
+		const reader = await setup(gpt);
+		vi.spyOn(snapcompact, "scanRenderability").mockReturnValue({ isSafe: false, unrenderableRatio: 1 });
+		const render = vi.spyOn(snapcompact, "compact");
+
+		await turn(reader, gemini, { contains: [REASONING], frames: "original" });
+		expect(render).not.toHaveBeenCalled();
 	});
 
 	it("keeps both ends of an archive's text that would crowd a small window, and all of it in a large one", async () => {
