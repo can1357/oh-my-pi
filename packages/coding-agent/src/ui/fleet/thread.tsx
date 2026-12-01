@@ -124,7 +124,7 @@ export function receiptText(details: Receipt): string {
 }
 
 /**
- * A finished background agent's or job's receipt: Goto (an agent's chat, a job's tool card) and,
+ * A finished background agent's or job's receipt: Show (an agent's chat, a job's tool card) and,
  * once it failed, Retry (Re-run for a job).
  */
 export function FleetReceipt(props: { readonly details: Receipt }): JSXNode {
@@ -132,7 +132,7 @@ export function FleetReceipt(props: { readonly details: Receipt }): JSXNode {
 	const meta = receiptMeta(details);
 	const job = details.kind === "job";
 	const buttons: FleetButton[] = [
-		{ key: "goto", text: "Goto", act: `${job ? "tray.thread" : "tray.open"}=${details.ref}` },
+		{ key: "show", text: "Show", act: `${job ? "tray.thread" : "tray.open"}=${details.ref}` },
 	];
 	if (details.status === "failed") {
 		const text = job ? "Re-run" : "Retry";
