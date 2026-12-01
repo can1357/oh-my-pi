@@ -29,6 +29,7 @@ import {
 	PipeStreams,
 	repairHeredocContinuations,
 	type ShellCommands,
+	ShellDeadline,
 	shellBuiltins,
 } from "@oh-my-pi/pi-natives";
 import { $which, isEnoent, logger, prompt, spillUrl } from "@oh-my-pi/pi-utils";
@@ -103,7 +104,6 @@ import { ToolAbortError } from "./tool-errors";
 import { ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
 import { clampTimeout, TOOL_TIMEOUTS } from "./tool-timeouts";
-import { PROPOSE_COMMAND_NAME } from "./details/resolve";
 import type { ToolCommandDispatch } from "./tool-commands";
 
 import { cfgAsyncEnabled, cfgLaunchEnabled, cfgToolsMaxTimeout } from "./settings";
@@ -813,8 +813,22 @@ function isToolCommandLine(command: string, names: ReadonlySet<string>): boolean
 	return commands > 0;
 }
 
-/** Commands that wait on the user's verdict on the plan; see `planVerdict` in {@link BashTool}. */
-const PLAN_VERDICT_COMMANDS: ReadonlySet<string> = new Set([PROPOSE_COMMAND_NAME]);
+/**
+ * The release of one {@link AgentToolContext.awaitingVerdict} wait: `deadline` (the run's) pauses, since
+ * the user's time is not the run's, and `hold` (the waiting call's foreground hold) is taken, until the
+ * returned release runs once.
+ */
+function verdictWait(deadline: ShellDeadline | undefined, hold?: () => () => void): () => void {
+	deadline?.pause();
+	const release = hold?.();
+	let open = true;
+	return () => {
+		if (!open) return;
+		open = false;
+		release?.();
+		deadline?.resume();
+	};
+}
 
 /**
  * Tool commands of one run waiting on a user's verdict the call must return
@@ -1713,23 +1727,19 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				details: withReplies(latestProgressDetails ?? {}),
 			});
 		};
-		// A prompt only promotes, and a verdict wait only holds, the run while the call still waits on it;
-		// once backgrounded the run just waits for the user.
+		// A verdict wait pauses the run's deadline. A prompt only promotes, and a verdict wait only holds, the
+		// run while the call still waits on it; once backgrounded the run just waits for the user.
+		const deadline = options.timeoutMs ? new ShellDeadline(options.timeoutMs) : undefined;
 		const { onApprovalPrompt, onAwaitingVerdict } = options;
-		const toolContext: AgentToolContext | undefined =
-			options.context && (onApprovalPrompt || onAwaitingVerdict)
-				? {
-						...options.context,
-						...(onApprovalPrompt && {
-							onApprovalPrompt: () => {
-								if (!backgrounded) onApprovalPrompt();
-							},
-						}),
-						...(onAwaitingVerdict && {
-							awaitingVerdict: () => (backgrounded ? () => {} : onAwaitingVerdict()),
-						}),
-					}
-				: options.context;
+		const toolContext: AgentToolContext | undefined = options.context && {
+			...options.context,
+			...(onApprovalPrompt && {
+				onApprovalPrompt: () => {
+					if (!backgrounded) onApprovalPrompt();
+				},
+			}),
+			awaitingVerdict: () => verdictWait(deadline, backgrounded ? undefined : onAwaitingVerdict),
+		};
 
 		const jobId = manager.register(
 			"bash",
@@ -1782,6 +1792,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						seedSessionKey: options.foreground ? undefined : (options.sessionId ?? ""),
 						isSessionCurrent: () => (this.session.getSessionId?.() ?? undefined) === options.sessionId,
 						timeout: options.timeoutMs ?? 0,
+						deadline,
 						signal: runSignal,
 						gitGuard: cfgBashGitGuard.get(this.session.settings),
 						ovnfs: ovnfsCommand(this.session.settings),
@@ -2058,12 +2069,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				`\`${invokedCommand}\` is a session tool command and cannot run in a PTY; run it without \`pty\`.`,
 			);
 		}
-		// A line running only tool commands, `propose` among them, waits on the user's verdict on the plan,
-		// which plan mode needs as this call's own result: cutting it at the default deadline ends the turn
-		// undecided, and the agent proposes again (#21296). The deadline is the native run's, so it is
-		// settled up front; the auto-background wait is held at run time ({@link VerdictHold}).
-		const planVerdict =
-			isToolCommandLine(command, toolCommands) && invokedToolCommand(command, PLAN_VERDICT_COMMANDS) !== undefined;
 		// Models trained on Codex call the apply_patch tool as a shell command; omp ships no such
 		// program, so a patch given that way goes to the tool (through its own approval).
 		const shellPatch = applyPatchShellInput(command);
@@ -2202,7 +2207,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// A timeout of 0 is an explicit long-running-command contract: the user
 		// must still cancel the call or job, but OMP does not impose a deadline.
 		// A positive `tools.maxTimeout` caps it like any other value (#21164).
-		const requestedTimeoutSec = rawTimeout ?? (planVerdict ? 0 : 300);
+		const requestedTimeoutSec = rawTimeout ?? 300;
 		const maxTimeout = cfgToolsMaxTimeout.get(this.session.settings);
 		const timeoutDisabled = requestedTimeoutSec === 0 && !(maxTimeout > 0);
 		const timeoutSec = timeoutDisabled
@@ -2308,13 +2313,10 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			let waitResult = await raceJobSettlement(settlement, autoBackgroundWaitMs, signal, steeringSignal);
 			// The threshold counts the run's own time: while a tool command waits on the user's verdict the
 			// wait holds, and once the verdict is in a fresh window starts.
+			// A queued message waits for the verdict too: backgrounding the run mid-decision is what
+			// ends the turn undecided.
 			while (waitResult.kind === "running" && verdictHold.held) {
-				const held = await raceJobSettlement(
-					Promise.race([settlement, verdictHold.released]),
-					undefined,
-					signal,
-					steeringSignal,
-				);
+				const held = await raceJobSettlement(Promise.race([settlement, verdictHold.released]), undefined, signal);
 				waitResult =
 					held.kind === "released"
 						? await raceJobSettlement(settlement, autoBackgroundWaitMs, signal, steeringSignal)
@@ -2679,6 +2681,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			pendingNotices.push("[pty unavailable; ran without]");
 		}
 		const wallTimeStart = performance.now();
+		// The call is the run here: a verdict wait needs no foreground hold, only the deadline paused.
+		const deadline = timeoutMs && !interactiveUi ? new ShellDeadline(timeoutMs) : undefined;
 		// Each frame of the card repeats the latest preview with the replies so far; the transcript draws the new ones.
 		const replies: string[] = [];
 		const toolCommandRecorder = new ToolCommandRecorder();
@@ -2717,6 +2721,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					minimize: !nativeShapingOff(this.session),
 					isSessionCurrent: () => (this.session.getSessionId?.() ?? undefined) === sessionId,
 					timeout: timeoutMs ?? 0,
+					deadline,
 					signal,
 					gitGuard: cfgBashGitGuard.get(this.session.settings),
 					ovnfs: ovnfsCommand(this.session.settings),
@@ -2738,7 +2743,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					commands: this.#shellCommands(toolCommandNameList, {
 						toolCallId,
 						signal,
-						context: ctx,
+						context: ctx && { ...ctx, awaitingVerdict: () => verdictWait(deadline) },
 						recorder: toolCommandRecorder,
 						onChange: emitFrame,
 					}),
