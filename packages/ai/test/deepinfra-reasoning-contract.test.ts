@@ -43,6 +43,7 @@ it("joins reasoning_content deltas into a thinking block ahead of the answer", a
 			thinking: '1. The user asks "What is 2+2?" Trivial arithmetic.',
 			thinkingSignature: "reasoning_content",
 			summary: false,
+			duration: expect.any(Number),
 		},
 		{ type: "text", text: "4" },
 	]);

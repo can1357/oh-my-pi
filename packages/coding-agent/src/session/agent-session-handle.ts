@@ -195,6 +195,8 @@ export interface AgentViewSessionManager extends AgentSessionManagerHandle {
 	getBranch(fromId?: string): SessionEntry[];
 	/** Id of the current leaf entry. */
 	getLeafId(): string | null;
+	/** How many times the active branch's context was compacted. */
+	getCompactionCount(): number;
 	/** The newest entry that moves the conversation, when the active branch ends at it (`conversationTip`). */
 	getConversationTip(): SessionEntry | undefined;
 	/** Append a custom entry (a worker-homed session appends on its home thread). */

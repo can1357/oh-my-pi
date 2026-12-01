@@ -413,13 +413,21 @@ describe("anthropic stream envelope handling", () => {
 		[
 			"unwraps literal thinking tags and drops the unsigned block on replay",
 			`<thinking>\n<thinking>${signedThinking}</thinking></thinking>`,
-			[{ type: "thinking", thinking: signedThinking.trim() }],
+			[{ type: "thinking", thinking: signedThinking.trim(), duration: expect.any(Number) }],
 			[],
 		],
 		[
 			"preserves signed thinking bytes when no literal thinking envelope is present",
 			signedThinking,
-			[{ type: "thinking", thinking: signedThinking, thinkingSignature: "sig_thinking" }],
+			[
+				{
+					type: "thinking",
+					thinking: signedThinking,
+					thinkingSignature: "sig_thinking",
+					duration: expect.any(Number),
+				},
+			],
+			// The measured duration stays home: the replayed wire block is exactly what Anthropic signed.
 			[[{ type: "thinking", thinking: signedThinking, signature: "sig_thinking" }]],
 		],
 	])("%s", async (_case, streamed, content, replayedAssistants) => {
