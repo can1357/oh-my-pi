@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The empty-stop error after the retry cap names the stop reason and the text, tool-call and reasoning blocks that arrived ([#18286](https://github.com/can1357/oh-my-pi/issues/18286), [#19978](https://github.com/can1357/oh-my-pi/pull/19978) by [@JamieJ5926](https://github.com/JamieJ5926))
+
 ## [19.4.1] - 2026-12-01
 
 ### Added
@@ -93,8 +97,6 @@
 - `edit` is more robust with deletions, blank lines, multi-file parse failures, empty Replace Block bodies and slightly malformed edits, and gives clearer errors
 - Bash `pgrep`/`pkill`/`pidwait` use POSIX extended regex, and `pkill` refuses overly broad signals
 - `--restore` and `/restart` no longer re-run interrupted tool calls, and only restart subagents from the last run ([#16868](https://github.com/can1357/oh-my-pi/issues/16868))
-- Claude `reasoning_extraction` refusals are retried for unrecognized Claude model ids, and the fix carries over to resumed sessions ([#21172](https://github.com/can1357/oh-my-pi/issues/21172), [#21113](https://github.com/can1357/oh-my-pi/pull/21113) by [@Mannan-Goyal](https://github.com/Mannan-Goyal))
-- The empty-stop error after the retry cap names the stop reason and the text, tool-call and reasoning blocks that arrived ([#18286](https://github.com/can1357/oh-my-pi/issues/18286), [#19978](https://github.com/can1357/oh-my-pi/pull/19978) by [@JamieJ5926](https://github.com/JamieJ5926))
 - Claude `reasoning_extraction` refusals are retried for unrecognized Claude model ids, including in resumed sessions ([#21172](https://github.com/can1357/oh-my-pi/issues/21172), [#21113](https://github.com/can1357/oh-my-pi/pull/21113) by [@Mannan-Goyal](https://github.com/Mannan-Goyal))
 - Long advisor reviews stay within the advisor model's context window
 - Recalled memories show the part that matches the task ([#21203](https://github.com/can1357/oh-my-pi/pull/21203) by [@itskaism](https://github.com/itskaism))
