@@ -2916,10 +2916,11 @@ fn interrupt_wait(p: &mut Vproc, status: i32) {
 /// rather than of `p` itself, as when bash `exec`s a subshell's last
 /// command: `Some(true)` when `p` is a subshell vproc (no `EXIT` trap of its
 /// own) whose one frame awaits the external that is its last command (`cmd
-/// &`, a pipeline stage, `( cmd )`) or one it `exec`s; `Some(false)` when it
-/// only waits for the stages of its pipeline or its `( … )` before it exits
-/// (the job vproc of `a | b &`), and the signal reaches those too
-/// (`children`: a job, label or broadcast target); `None` otherwise.
+/// &`, a pipeline stage, `( cmd )`, a callout's operand) or one it `exec`s;
+/// `Some(false)` when it only waits for the stages of its pipeline or its
+/// `( … )` before it exits (the job vproc of `a | b &`), and the signal
+/// reaches those too (`children`: a job, label or broadcast target); `None`
+/// otherwise.
 fn transparent(p: &Vproc, children: bool) -> Option<bool> {
 	if !p.transient || p.own_traps.has(crate::bash::store::TrapKey::Exit) {
 		return None;
@@ -2934,7 +2935,8 @@ fn transparent(p: &Vproc, children: bool) -> Option<bool> {
 	match (&sc.live, op.code) {
 		(Live::Ext(_), ir::Opcode::Exec) => {
 			let exec = sc.exec.as_ref().is_some_and(|e| e.exec_as.is_some());
-			(exec || code_at(frame.pc + 1) == Some(ir::Opcode::SubExit)).then_some(true)
+			let last = matches!(code_at(frame.pc + 1), Some(ir::Opcode::SubExit | ir::Opcode::End));
+			(exec || last).then_some(true)
 		},
 		(_, ir::Opcode::Spawn) if children && !sc.children.is_empty() => {
 			let spawn = unit.spawns.get(op.a as usize)?;

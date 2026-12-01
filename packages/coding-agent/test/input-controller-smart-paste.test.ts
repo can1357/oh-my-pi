@@ -113,6 +113,29 @@ describe("InputController.handleImagePaste smart-paste fallback", () => {
 	});
 });
 
+describe("InputController.handleImagePaste after a sent draft", () => {
+	beforeEach(withImageSettings);
+
+	// #21267: the follow-up key cleared the draft but left its chips registered, so the next paste's
+	// `📷 #1` showed beside the sent one's and expanded to the sent image's marker.
+	it("gives the next paste its own chip once a mid-turn follow-up took the draft", async () => {
+		let image = ICON;
+		const t = createContext({ readImage: async () => image, readText: async () => "" });
+		t.session.isStreaming = true;
+		await t.controller.handleImagePaste();
+		t.editor.insertText("sent");
+		await t.controller.handleFollowUp();
+		expect(t.session.prompt).toHaveBeenCalledWith("[Image #1, 2x2] sent", expect.anything());
+
+		image = { data: ONE_PX_PNG, mimeType: "image/png" };
+		await t.controller.handleImagePaste();
+		expect(t.editor.chips().map(chip => [chip.label, chip.expansion])).toEqual([
+			[chipLabel("image", 1), "[Image #1, 1x1]"],
+		]);
+		expect(t.editor.expandedText()).toBe("[Image #1, 1x1] ");
+	});
+});
+
 describe("InputController.handleClipboardTextRawPaste", () => {
 	it("inserts clipboard text verbatim, and reports an empty clipboard", async () => {
 		const full = createContext({ readImage: async () => null, readText: async () => "raw $TEXT" });
