@@ -830,6 +830,40 @@ it("publishes one terminal end when usage preflight throws for the stop-hook con
 	expectRefusedStopContinuation(f);
 });
 
+for (const [description, queueOtherMessage] of [
+	["drops only the refused stop-hook continuation before the next prompt", false],
+	["preserves other hidden context after a refused stop-hook continuation", true],
+] as const) {
+	it(description, async () => {
+		const otherContext = "Context queued by an extension for the next turn.";
+		const f: Fixture = await setupWithUsageRefusal([
+			async () => {
+				if (queueOtherMessage) {
+					await f.session.sendCustomMessage(
+						{ customType: "extension-context", content: otherContext, display: false },
+						{ deliverAs: "nextTurn" },
+					);
+				}
+				return reply(TARGET);
+			},
+			reply(NEXT),
+		]);
+		await prompt(f);
+		expectRefusedStopContinuation(f);
+
+		const newPrompt = "Answer a new user request.";
+		await prompt(f, newPrompt);
+
+		expect(f.mock.calls).toHaveLength(2);
+		expect(requestContains(f, 1, newPrompt)).toBe(true);
+		if (queueOtherMessage) expect(requestContains(f, 1, otherContext)).toBe(true);
+		expect(requestContains(f, 1, HIDDEN)).toBe(false);
+		expect(f.session.messages).not.toContainEqual(
+			expect.objectContaining({ role: "custom", customType: "session-stop-continuation" }),
+		);
+	});
+}
+
 it("publishes one terminal end when the cost cap refuses the stop-hook continuation", async () => {
 	const f = await setup([reply(TARGET), reply(FOLLOW_UP)], "continue", {
 		settings: { "session.maxCost": 1 },

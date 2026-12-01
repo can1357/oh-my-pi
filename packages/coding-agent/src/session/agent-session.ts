@@ -6562,6 +6562,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#trackPostPromptTask(task);
 			return;
 		}
+		// A failed hidden turn can requeue its stop-hook context. Once the run ends,
+		// that context must not ride the next prompt.
+		this.#clearPendingSessionStopContinuations();
 		this.#closeRun();
 		void this.#emitSessionEvent(end.event).catch(error =>
 			logger.warn("agent_end session event emission failed", { error: String(error) }),
@@ -11478,7 +11481,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				try {
 					await this.#promptQueuedHiddenNextTurnMessages();
 				} catch {
-					// Leave the hidden next-turn messages queued for the next explicit prompt.
+					// Leave queued context for the next prompt; the run's terminal end
+					// removes any leftover stop-hook continuation.
 				}
 			},
 			{
