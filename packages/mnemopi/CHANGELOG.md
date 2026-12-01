@@ -6,6 +6,9 @@
 
 - Fixed recall previews of long memories showing only the first 500 characters. Previews now show the part of the memory that best matches the query and fall back to the beginning when no later part matches better ([#21203](https://github.com/can1357/oh-my-pi/pull/21203) by [@itskaism](https://github.com/itskaism)).
 - Fixed sleep consolidation altering transcripts and other free-form text. Commands and punctuation are now kept, and Unicode characters are no longer split when episode size is limited ([#21142](https://github.com/can1357/oh-my-pi/pull/21142) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
+### Added
+
+- `Mnemopi.embedQuery()` returns the query embedding that `recallEnhanced()` would compute. Pass it as `queryEmbedding` to bound how long recall waits for embeddings ([#21173](https://github.com/can1357/oh-my-pi/issues/21173))
 
 ## [19.4.0] - 2026-11-30
 
