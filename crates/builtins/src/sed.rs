@@ -7690,7 +7690,12 @@ impl InPlace {
 	}
 
 	/// Finish (potentially in-place) editing.
-	pub fn end(&mut self) -> SedResult<()> {
+	///
+	/// `before_replacing` runs once the output is flushed and the temporary
+	/// file closed, just before the first rename or removal of the original,
+	/// and may fail to stop the edit. A cancel can arrive during that final
+	/// write, so it is the last point where the original is still untouched.
+	pub fn end(&mut self, before_replacing: impl FnOnce() -> SedResult<()>) -> SedResult<()> {
 		self.output.flush()?;
 
 		if !self.in_place {
@@ -7710,6 +7715,7 @@ impl InPlace {
 		);
 		temp.close()
 			.map_err_context(|| format!("error writing temporary file {}", temp.path.quote()))?;
+		before_replacing()?;
 
 		// Backup original if suffix is provided
 		if let Some(suffix) = &self.in_place_suffix {
@@ -7808,7 +7814,7 @@ mod tests {
 		let mut inplace = InPlace::new(ctx);
 		let buf = inplace.begin(file.path(), file.path()).unwrap();
 		writeln!(buf, "updated").unwrap();
-		inplace.end().unwrap();
+		inplace.end(|| Ok(())).unwrap();
 
 		assert_eq!(read_file(file.path()), "updated\n");
 	}
@@ -7827,7 +7833,7 @@ mod tests {
 		let mut inplace = InPlace::new(ctx);
 		let buf = inplace.begin(file.path(), file.path()).unwrap();
 		writeln!(buf, "new content").unwrap();
-		inplace.end().unwrap();
+		inplace.end(|| Ok(())).unwrap();
 
 		assert_eq!(read_file(file.path()), "new content\n");
 		assert_eq!(read_file(backup.path()), "original\n");
@@ -7850,7 +7856,7 @@ mod tests {
 		let mut inplace = InPlace::new(ctx);
 		let buf = inplace.begin(link.path(), link.path()).unwrap();
 		writeln!(buf, "changed").unwrap();
-		inplace.end().unwrap();
+		inplace.end(|| Ok(())).unwrap();
 
 		assert_eq!(read_file(real.path()), "changed\n");
 		assert!(link.path().exists()); // Symlink still exists
@@ -7873,7 +7879,7 @@ mod tests {
 		let mut inplace = InPlace::new(ctx);
 		let buf = inplace.begin(link.path(), link.path()).unwrap();
 		writeln!(buf, "linked").unwrap();
-		inplace.end().unwrap();
+		inplace.end(|| Ok(())).unwrap();
 
 		// real file should remain untouched
 		assert_eq!(read_file(real.path()), "real\n");
@@ -7890,7 +7896,7 @@ mod tests {
 
 		let mut inplace = InPlace::new(ctx);
 		let _buf = inplace.begin(Path::new("fake.txt"), Path::new("fake.txt")).unwrap();
-		assert!(inplace.end().is_ok());
+		assert!(inplace.end(|| Ok(())).is_ok());
 	}
 }
 }
@@ -9161,6 +9167,15 @@ fn check_directories(
 	}
 }
 
+/// Fails with the cancel error, as a read of the current input would, once the
+/// command is cancelled.
+fn fail_if_cancelled(host: &Host, context: &ProcessingContext) -> SedResult<()> {
+	if host.stdin.is_cancelled() {
+		return Err(read_error(&context.input_name, &omp_vfs::cancelled()));
+	}
+	Ok(())
+}
+
 /// Process all input files
 pub fn process_all_files(
 	commands: Option<Rc<RefCell<Command>>>,
@@ -9211,11 +9226,6 @@ pub fn process_all_files(
 		context.input_name.clone_from(path);
 		context.looked_past_input = false;
 		process_file(commands.clone(), &mut reader, output, context, host)?;
-		// No later line or read may see a cancel during the last line or
-		// at EOF. Check before committing the edit or flushing `w` files.
-		if host.stdin.is_cancelled() {
-			return Err(read_error(&context.input_name, &omp_vfs::cancelled()));
-		}
 		// A pending `N` at the end of a file read ahead into the next one.
 		context.looked_past_input |= context.input_action.is_some();
 
@@ -9231,7 +9241,10 @@ pub fn process_all_files(
 			finish_pending_input(output, context)?;
 		}
 
-		in_place.end()?;
+		// A cancel during the last line, at EOF, or while the edit is written
+		// is seen by no later line or read: check before the edit replaces
+		// its file.
+		in_place.end(|| fail_if_cancelled(host, context))?;
 
 		if context.stop_processing {
 			break;
@@ -9242,10 +9255,9 @@ pub fn process_all_files(
 	}
 
 	// Opening the next operand (for example a FIFO with no writer) can
-	// see the cancel and leave no input for the per-file check to run on.
-	if host.stdin.is_cancelled() {
-		return Err(read_error(&context.input_name, &omp_vfs::cancelled()));
-	}
+	// see the cancel and leave no input for the check before an edit's
+	// replacement to run on. No `w` file is flushed after a cancel.
+	fail_if_cancelled(host, context)?;
 
 	// Flush all output files
 	named_writer::flush_all()?;
@@ -11810,14 +11822,24 @@ mod tests {
 	/// `O_NONBLOCK`, left in that mode or switched to blocking mode. Linux
 	/// never polls such a FIFO readable, yet a read of it returns EOF at
 	/// once, so `sed` must read EOF and exit 0 rather than wait for the cancel.
+	/// With `unreadable`, the FIFO loses its permissions once it is open, so a
+	/// reopen through `/proc/self/fd` is refused to a user without the
+	/// capability to override them, and the second description that
+	/// `read_fifo_that_never_polls` reads through is not there.
 	#[cfg(target_os = "linux")]
-	async fn assert_writerless_fifo_stdin_reaches_eof(nonblocking: bool) {
-		use std::{os::unix::fs::OpenOptionsExt as _, time::Duration};
+	async fn assert_writerless_fifo_stdin_reaches_eof(nonblocking: bool, unreadable: bool) {
+		use std::{
+			os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _},
+			time::Duration,
+		};
 
 		let dir = tempfile::tempdir().unwrap();
 		let fifo = dir.path().join("fifo");
 		nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
-		let reader = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(fifo).unwrap();
+		let reader = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&fifo).unwrap();
+		if unreadable {
+			std::fs::set_permissions(&fifo, std::fs::Permissions::from_mode(0)).unwrap();
+		}
 		if !nonblocking {
 			nix::fcntl::fcntl(&reader, nix::fcntl::FcntlArg::F_SETFL(nix::fcntl::OFlag::empty())).unwrap();
 		}
@@ -11847,7 +11869,18 @@ mod tests {
 	#[cfg(target_os = "linux")]
 	#[tokio::test(flavor = "multi_thread")]
 	async fn nonblocking_fifo_stdin_without_a_writer_reaches_eof() {
-		assert_writerless_fifo_stdin_reaches_eof(true).await;
+		assert_writerless_fifo_stdin_reaches_eof(true, false).await;
+	}
+
+	/// The same FIFO when nothing can read it a second time (a `/proc` that
+	/// refuses the reopen, or none): the descriptor's own read, which is
+	/// nonblocking, reports EOF, and `sed` does not wait for readiness that
+	/// never comes. The row cannot show it to a user who overrides file
+	/// permissions, where the reopen works and the answer is the same.
+	#[cfg(target_os = "linux")]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn nonblocking_fifo_stdin_without_a_writer_reaches_eof_where_it_cannot_be_reopened() {
+		assert_writerless_fifo_stdin_reaches_eof(true, true).await;
 	}
 
 	/// The shell of a host process switches fd 0 to blocking mode. The FIFO
@@ -11855,7 +11888,7 @@ mod tests {
 	#[cfg(target_os = "linux")]
 	#[tokio::test(flavor = "multi_thread")]
 	async fn blocking_fifo_stdin_without_a_writer_reaches_eof() {
-		assert_writerless_fifo_stdin_reaches_eof(false).await;
+		assert_writerless_fifo_stdin_reaches_eof(false, false).await;
 	}
 
 	/// A FIFO whose writer is open and silent keeps a read blocked. The
