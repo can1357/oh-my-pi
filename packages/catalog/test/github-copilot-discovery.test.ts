@@ -1,8 +1,10 @@
 import { expect, it } from "bun:test";
 import * as path from "node:path";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { resolveMaxContextWindow } from "@oh-my-pi/pi-catalog/compat/context-window";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { githubCopilotModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import { withTempDir } from "./helpers/ucatalog1";
 
@@ -104,4 +106,88 @@ it("restores the generated 1M sibling's wire id and trusted API headers offline"
 		expect(variant).toMatchObject({ requestModelId: opus, contextWindow: 1_000_000 });
 		for (const model of [base, variant]) expect(model?.headers?.["X-GitHub-Api-Version"]).toBe("2026-08-01");
 	});
+});
+
+it("routes unreviewed Copilot models from supported_endpoints and derives reasoning/efforts from supports", async () => {
+	const specs = await host(
+		{
+			id: "acme-responses-next",
+			name: "Acme Responses Next",
+			supported_endpoints: ["/responses", "ws:/responses"],
+			capabilities: {
+				type: "chat",
+				limits: { max_context_window_tokens: 400_000, max_prompt_tokens: 272_000, max_output_tokens: 128_000 },
+				supports: {
+					vision: true,
+					streaming: true,
+					tool_calls: true,
+					reasoning_effort: ["none", "low", "medium", "high", "xhigh", "max"],
+				},
+			},
+		},
+		{
+			id: "acme-messages-next",
+			name: "Acme Messages Next",
+			supported_endpoints: ["/chat/completions", "/v1/messages"],
+			capabilities: {
+				type: "chat",
+				limits: { max_context_window_tokens: 1_000_000, max_prompt_tokens: 900_000, max_output_tokens: 64_000 },
+				supports: {
+					vision: true,
+					streaming: true,
+					tool_calls: true,
+					adaptive_thinking: true,
+					reasoning_effort: ["low", "medium", "high", "xhigh", "max"],
+				},
+			},
+		},
+		{
+			id: "copilot-search-x",
+			name: "Copilot Search X",
+			supported_endpoints: ["/chat/completions"],
+			capabilities: {
+				type: "chat",
+				limits: { max_context_window_tokens: 260_000, max_prompt_tokens: 244_000, max_output_tokens: 16_000 },
+				supports: { streaming: true, tool_calls: true },
+			},
+		},
+	).fetchDynamicModels?.();
+
+	const byId = new Map(specs?.map(spec => [spec.id, buildModel(spec)]));
+	expect(byId.get("acme-responses-next")).toMatchObject({
+		api: "openai-responses",
+		reasoning: true,
+		thinking: {
+			mode: "effort",
+			efforts: [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max],
+		},
+	});
+	expect(byId.get("acme-messages-next")).toMatchObject({
+		api: "anthropic-messages",
+		reasoning: true,
+		thinking: {
+			mode: "anthropic-adaptive",
+			efforts: [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max],
+		},
+	});
+	expect(byId.get("copilot-search-x")).toMatchObject({
+		api: "openai-completions",
+		reasoning: false,
+	});
+	expect(byId.get("copilot-search-x")?.thinking).toBeUndefined();
+});
+
+it("bundles tiered Copilot -1m siblings with wire ids and caps base rows at default tier thresholds", () => {
+	for (const [baseId, defaultWindow, fullWindow, longCost] of [
+		["gpt-5.6-luna", 200_000, 1_050_000, { input: 0.4, output: 1.8, cacheRead: 0.04, cacheWrite: 0.5 }],
+		["gpt-6.2-sol", 272_000, 1_050_000, { input: 4, output: 15, cacheRead: 0.2, cacheWrite: 5 }],
+		["claude-haiku-5.5", 100_000, 1_000_000, { input: 0.5, output: 2.5, cacheRead: 0.05, cacheWrite: 0.625 }],
+		["grok-4.7", 200_000, 500_000, { input: 4, output: 12, cacheRead: 1, cacheWrite: 0 }],
+	] as const) {
+		const base = getBundledModel("github-copilot", baseId);
+		const long = getBundledModel("github-copilot", `${baseId}-1m`);
+		expect(base?.contextWindow).toBe(defaultWindow);
+		expect(base && resolveMaxContextWindow(base)).toBe(fullWindow);
+		expect(long).toMatchObject({ requestModelId: baseId, contextWindow: fullWindow, cost: longCost });
+	}
 });

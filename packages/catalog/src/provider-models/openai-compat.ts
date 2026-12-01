@@ -31,6 +31,7 @@ import { bareModelId } from "../identity/id";
 import { resolveModelReference } from "../identity/reference";
 import type { ModelManagerOptions, ModelsDevFallback } from "../model-manager";
 import { type GeneratedProvider, getBundledModel, getBundledModels, getBundledProviders } from "../models";
+import { datedCost } from "../pricing";
 import {
 	KIND_API_KINDS,
 	MODEL_KINDS,
@@ -4506,28 +4507,82 @@ function isCopilotSelectableModel(entry: OpenAICompatibleModelRecord): boolean {
 	return typeof type !== "string" || type === "chat";
 }
 
+/** Round per-1M token USD costs to 9 decimal places to avoid binary-float drift and `-0`. */
+function roundCopilotCost(value: number): number {
+	return Math.round(value * 1e9) / 1e9 || 0;
+}
+
+/** Convert a Copilot `token_prices` figure (cents per `batch_size` tokens, default 1M) to USD per 1M tokens. */
+function copilotPriceToPerMillion(price: number, batchSize: number | undefined): number {
+	const raw =
+		batchSize === undefined || batchSize === 1_000_000 ? price / 100 : (price * 1_000_000) / (batchSize * 100);
+	return roundCopilotCost(raw);
+}
+
 /**
- * Price a Copilot tier (hundredths of a dollar per 1M tokens). Omitted cache legs are unknown, not free:
- * they carry over from `inherited`, scaled by the input-price ratio under `tier-cache-follows-input`.
+ * Price a Copilot tier (hundredths of a dollar per `batch_size` tokens, default 1M).
+ * `batch_size <= 0` marks an unpriced sentinel row (e.g. `gpt-5.4-nano`, legacy `gpt-4o`) and
+ * returns `undefined` so the bundled/reference price survives. Omitted cache legs are unknown,
+ * not free: they carry over from `inherited`, scaled by the input-price ratio under `tier-cache-follows-input`.
  */
 function copilotTierCost(
 	tier: unknown,
 	inherited: ModelSpec<Api>["cost"],
 	scaleCacheWithInput: boolean,
-): ModelSpec<Api>["cost"] | undefined {
+	batchSize: number | undefined,
+): TokenCost | undefined {
+	if (batchSize !== undefined && batchSize <= 0) return undefined;
 	if (!isRecord(tier)) return undefined;
 	const inputPrice = toNumber(tier.input_price);
 	const outputPrice = toNumber(tier.output_price);
-	const cachePrice = toNumber(tier.cache_price);
+	const cacheReadPrice = toNumber(tier.cache_read_price) ?? toNumber(tier.cache_price);
+	const cacheWritePrice = toNumber(tier.cache_write_price);
 	if (inputPrice === undefined || outputPrice === undefined) return undefined;
-	const input = inputPrice / 100;
+	const input = copilotPriceToPerMillion(inputPrice, batchSize);
 	const ratio = scaleCacheWithInput && inherited.input > 0 ? input / inherited.input : 1;
 	return {
 		input,
-		output: outputPrice / 100,
-		cacheRead: cachePrice !== undefined ? cachePrice / 100 : inherited.cacheRead * ratio,
-		cacheWrite: inherited.cacheWrite * ratio,
+		output: copilotPriceToPerMillion(outputPrice, batchSize),
+		cacheRead:
+			cacheReadPrice !== undefined
+				? copilotPriceToPerMillion(cacheReadPrice, batchSize)
+				: roundCopilotCost(inherited.cacheRead * ratio),
+		cacheWrite:
+			cacheWritePrice !== undefined
+				? copilotPriceToPerMillion(cacheWritePrice, batchSize)
+				: roundCopilotCost(inherited.cacheWrite * ratio),
 	};
+}
+
+/**
+ * Wrap a Copilot list-price card with its `billing.promo` discount and expiry timestamp so
+ * active sessions bill the promo rate now and automatically revert to list price after `ends_at`.
+ */
+function applyCopilotPromo(cost: TokenCost, promo: unknown): ModelSpec<Api>["cost"] {
+	if (!isRecord(promo)) return cost;
+	const discountPercent = toNumber(promo.discount_percent);
+	if (discountPercent === undefined || discountPercent <= 0 || discountPercent > 100) return cost;
+	const endsAt = typeof promo.ends_at === "string" ? Date.parse(promo.ends_at) : Number.NaN;
+	if (!Number.isFinite(endsAt)) return cost;
+	const factor = (100 - discountPercent) / 100;
+	const discounted: TokenCost = {
+		input: roundCopilotCost(cost.input * factor),
+		output: roundCopilotCost(cost.output * factor),
+		cacheRead: roundCopilotCost(cost.cacheRead * factor),
+		cacheWrite: roundCopilotCost(cost.cacheWrite * factor),
+	};
+	return datedCost(discounted, [{ effectiveFrom: endsAt, ...cost }]);
+}
+
+/** Preferred request API advertised by Copilot's `supported_endpoints` array, if present. */
+function copilotEndpointApi(entry: OpenAICompatibleModelRecord): Api | undefined {
+	const endpoints = Array.isArray(entry.supported_endpoints) ? entry.supported_endpoints : undefined;
+	if (!endpoints || endpoints.length === 0) return undefined;
+	const supported = new Set(endpoints.filter((ep): ep is string => typeof ep === "string"));
+	if (supported.has("/v1/messages")) return "anthropic-messages";
+	if (supported.has("/responses")) return "openai-responses";
+	if (supported.has("/chat/completions")) return "openai-completions";
+	return undefined;
 }
 
 /**
@@ -4539,6 +4594,7 @@ function createCopilotLongContextVariant(
 	fullContextWindow: number | null,
 	maxTokens: number | null,
 	longContext: unknown,
+	batchSize: number | undefined,
 ): ModelSpec<Api> | undefined {
 	const longContextMax = copilotTierContextMax(longContext);
 	if (longContextMax === undefined || longContextMax <= 0 || fullContextWindow === null || maxTokens === null) {
@@ -4566,7 +4622,7 @@ function createCopilotLongContextVariant(
 		});
 		return undefined;
 	}
-	const longCost = copilotTierCost(longContext, base.cost, scaleCache);
+	const longCost = copilotTierCost(longContext, base.cost, scaleCache, batchSize);
 	if (longCost) variant.cost = longCost;
 	return variant;
 }
@@ -4581,6 +4637,7 @@ function mapCopilotModel(
 	variants: ModelSpec<Api>[],
 ): ModelSpec<Api> {
 	const limits = nestedRecord(entry, "capabilities", "limits");
+	const supports = nestedRecord(entry, "capabilities", "supports");
 	const maxPromptTokens = toNumber(limits.max_prompt_tokens);
 	// The total window wins; max_prompt_tokens is only Copilot's prompt budget.
 	const contextWindow =
@@ -4593,19 +4650,38 @@ function mapCopilotModel(
 		toPositiveNumber(limits.max_non_streaming_output_tokens, reference?.maxTokens ?? defaults.maxTokens);
 	const name =
 		typeof entry.name === "string" && entry.name.trim().length > 0 ? entry.name : (reference?.name ?? defaults.name);
-	const routedApi = apiRouteFor("github-copilot", defaults.id)?.api;
+	const routedApi = copilotEndpointApi(entry) ?? apiRouteFor("github-copilot", defaults.id)?.api;
 	const api: Api =
 		routedApi === "anthropic-messages" || routedApi === "openai-responses" ? routedApi : "openai-completions";
-	const supportsVision = toBoolean(nestedRecord(entry, "capabilities", "supports").vision);
+	const supportsVision = toBoolean(supports.vision);
 	const input: ModelSpec<Api>["input"] =
 		supportsVision === true
 			? ["text", "image"]
 			: supportsVision === false || !isPersonalGitHubCopilotBaseUrl(requestBaseUrl)
 				? ["text"]
 				: (reference?.input ?? defaults.input);
+	const adaptiveThinking = toBoolean(supports.adaptive_thinking);
+	const maxThinkingBudget = toNumber(supports.max_thinking_budget);
+	const discoveredEfforts = parseWireEfforts(supports.reasoning_effort);
+	const advertisesReasoning =
+		adaptiveThinking === true ||
+		(maxThinkingBudget !== undefined && maxThinkingBudget > 0) ||
+		discoveredEfforts.length > 0;
+	// Real Copilot `/models` rows always include `streaming` or `tool_calls` in `capabilities.supports`;
+	// minimal payloads that omit capability flags leave reasoning undecided so reference/rule fallbacks apply.
+	const advertisesCapabilities = supports.streaming !== undefined || supports.tool_calls !== undefined;
+	const discoveredReasoning = advertisesReasoning ? true : advertisesCapabilities ? false : undefined;
+	const discoveredThinking: ThinkingConfig | undefined =
+		discoveredEfforts.length > 0
+			? { mode: adaptiveThinking === true ? "anthropic-adaptive" : "effort", efforts: discoveredEfforts }
+			: undefined;
 	// Cap the base row to the default price tier (the long tier is the `-1m` sibling); on
 	// tiered legacy rows max_prompt_tokens may be tighter than the billed default (#13912).
-	const { default: defaultTier, long_context: longContext } = nestedRecord(entry, "billing", "token_prices");
+	const billing = isRecord(entry.billing) ? entry.billing : undefined;
+	const tokenPrices = nestedRecord(entry, "billing", "token_prices");
+	const batchSize = toNumber(tokenPrices.batch_size);
+	const { default: defaultTier, long_context: longContext } = tokenPrices;
+	const multiplier = billing ? toNumber(billing.multiplier) : undefined;
 	const billedDefaultMax = copilotTierContextMax(defaultTier);
 	const tieredPromptBudget = (copilotTierContextMax(longContext) ?? 0) > 0 ? (maxPromptTokens ?? 0) : 0;
 	const defaultContextMax =
@@ -4621,7 +4697,17 @@ function mapCopilotModel(
 		api === "openai-completions"
 			? { supportsStore: false, supportsDeveloperRole: false, supportsReasoningEffort: false }
 			: undefined;
-	const served = { api, baseUrl: requestBaseUrl, name, input, contextWindow: defaultTierWindow, maxTokens };
+	const served = {
+		api,
+		baseUrl: requestBaseUrl,
+		name,
+		input,
+		contextWindow: defaultTierWindow,
+		maxTokens,
+		// Re-derived only if the synthesized `-1m` sibling resolves below.
+		contextPromotionTarget: undefined,
+		...(multiplier !== undefined && multiplier >= 0 && { premiumMultiplier: multiplier }),
+	};
 	const unreferencedIdentity =
 		reference === undefined && api === "anthropic-messages"
 			? classifyModel("github-copilot", defaults.id, { lenient: true })
@@ -4647,6 +4733,13 @@ function mapCopilotModel(
 					}),
 				...(completionsCompat && { compat: completionsCompat }),
 			};
+	if (discoveredReasoning !== undefined) {
+		base.reasoning = discoveredReasoning;
+		if (!discoveredReasoning) delete base.thinking;
+	}
+	if (discoveredThinking !== undefined) {
+		base.thinking = discoveredThinking;
+	}
 	// Cross-provider references carry wire routing (`requestModelId`, effort routing) that
 	// must not transfer; clone `thinking` so the shared reference keeps its routing.
 	if (reference && reference.provider !== "github-copilot") {
@@ -4656,12 +4749,18 @@ function mapCopilotModel(
 			delete base.thinking.effortRouting;
 		}
 	}
-	const defaultCost = copilotTierCost(defaultTier, base.cost, false);
+	// Price both tiers from undiscounted list prices first so inherited cache legs are never discounted twice.
+	const defaultCost = copilotTierCost(defaultTier, base.cost, false, batchSize);
 	if (defaultCost) base.cost = defaultCost;
-	const variant = createCopilotLongContextVariant(base, contextWindow, maxTokens, longContext);
+	const variant = createCopilotLongContextVariant(base, contextWindow, maxTokens, longContext, batchSize);
+	const promo = billing?.promo;
+	if (defaultCost && promo) {
+		base.cost = applyCopilotPromo(defaultCost, promo);
+	}
 	if (variant) {
+		if (promo) variant.cost = applyCopilotPromo(variant.cost, promo);
 		variants.push(variant);
-		base.contextPromotionTarget ??= `github-copilot/${variant.id}`;
+		base.contextPromotionTarget = `github-copilot/${variant.id}`;
 	}
 	return base;
 }
@@ -4686,6 +4785,8 @@ export function githubCopilotModelManagerOptions(config?: ProviderConfig): Model
 		dynamicModelsAuthoritative: providerEntry("github-copilot")?.dynamicModelsAuthoritative === true,
 		// Discovery pre-applies the image fallback for omitted `supports.vision`.
 		dynamicInputAuthoritative: true,
+		// Discovery marks non-reasoning rows explicitly from `capabilities.supports`.
+		dynamicReasoningAuthoritative: true,
 		dropCachedModelIdsOnStaticMismatch: COPILOT_CACHE_INVALIDATED_MODEL_IDS,
 		// Wire identity constants, not credentials: lets the cache restore headers for unbundled ids.
 		restorableHeaderFallback: { ...COPILOT_API_HEADERS },
