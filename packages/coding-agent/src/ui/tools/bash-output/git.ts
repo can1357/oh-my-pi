@@ -31,6 +31,11 @@ const STAT_ROW = /^ (\S(?:.*\S)?)( +\| +(?:\d+(?: (?=[+-]))?|Bin(?: \d+ -> \d+ b
 /** The note `--compact-summary` appends to a created, deleted or re-moded path. */
 const COMPACT_NOTE = / \((?:new(?: \+[lx])?|gone|mode [+-][lx])\)$/;
 const HUNK_HEADER = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@(?: |$)/;
+/** A normal-format `diff` hunk: `3c3`, `5,7d4`, `9a10,12`. */
+const NORMAL_HUNK = /^(\d+)(?:,(\d+))?([acd])(\d+)(?:,(\d+))?$/;
+/** `rustfmt --check` / `cargo fmt --check`: `Diff in PATH:LINE:` (newer: `Diff in PATH at line LINE:`), then context and changed rows. */
+const FORMAT_CHECK_HEADER = /^Diff in (.+?)(?::\d+| at line \d+):$/;
+const FORMAT_CHECK_ROW = /^[ +-]/;
 
 /** Two paths around the 4-character rename arrow at `arrow` (` -> ` in status, ` => ` in a diffstat); one path at -1. */
 function renameSpans(path: string, arrow: number): TspSpan[] {
@@ -191,6 +196,49 @@ function styleHunk(
 	}
 }
 
+/** Rows a hunk spans: `start,end`, or one row at `start`. */
+function span(start: string, end: string | undefined): number {
+	return end === undefined ? 1 : Number(end) - Number(start) + 1;
+}
+
+/**
+ * A normal-format hunk at `at`: its `<` removed rows, then (`c`) a `---` row and its `>` added rows. Rows past
+ * a cut (`| head`) end it early. Returns where the hunk ends, or -1 when no row bears the header out.
+ */
+function styleNormalHunk(
+	lines: readonly string[],
+	rows: TspText[],
+	at: number,
+	end: number,
+	firstStyled: number,
+	columnCut: boolean,
+): number {
+	const header = NORMAL_HUNK.exec(lines[at]!);
+	if (!header) return -1;
+	const kind = header[3];
+	let oldLeft = kind === "a" ? 0 : span(header[1]!, header[2]);
+	let newLeft = kind === "d" ? 0 : span(header[4]!, header[5]);
+	const removed: number[] = [];
+	const added: number[] = [];
+	let i = at + 1;
+	for (; i < end && oldLeft && lines[i]!.startsWith("< "); i++, oldLeft--) removed.push(i);
+	if (kind === "c" && !oldLeft && lines[i] === "---") i++;
+	if (kind !== "c" || !oldLeft) {
+		for (; i < end && newLeft && lines[i]!.startsWith("> "); i++, newLeft--) added.push(i);
+	}
+	if (!removed.length && !added.length) return -1;
+	const cut = (k: number) => columnCut && lines[k]!.endsWith(COLUMN_ELLIPSIS);
+	if (removed.length === 1 && added.length === 1 && !cut(removed[0]!) && !cut(added[0]!)) {
+		const runs = changedWordRuns(lines[removed[0]!]!.slice(2), lines[added[0]!]!.slice(2));
+		if (removed[0]! >= firstStyled) rows[removed[0]!] = markedRow("< ", runs.removed, "toolDiffRemoved");
+		if (added[0]! >= firstStyled) rows[added[0]!] = markedRow("> ", runs.added, "toolDiffAdded");
+		return i;
+	}
+	for (const k of removed) if (k >= firstStyled) rows[k] = [{ t: lines[k]!, s: "toolDiffRemoved" }];
+	for (const k of added) if (k >= firstStyled) rows[k] = [{ t: lines[k]!, s: "toolDiffAdded" }];
+	return i;
+}
+
 /** `columnCut`: the column cap cut rows, which end in the ellipsis. */
 export function styleGitRows(
 	lines: readonly string[],
@@ -230,6 +278,25 @@ export function styleGitRows(
 		if (body.length) {
 			styleHunk(lines, rows, body, firstStyled, language, columnCut);
 			body.length = 0;
+		}
+		const normalEnd = styleNormalHunk(lines, rows, i, end, firstStyled, columnCut);
+		if (normalEnd >= 0) {
+			oldHeader = file = false;
+			i = normalEnd - 1;
+			continue;
+		}
+		const check = FORMAT_CHECK_HEADER.exec(line);
+		if (check) {
+			// Context and changed rows to the next header or any other row; no lengths bound them.
+			let k = i + 1;
+			while (k < end && FORMAT_CHECK_ROW.test(lines[k]!)) body.push(k++);
+			if (body.length) {
+				styleHunk(lines, rows, body, firstStyled, fileLanguage(check[1]!), columnCut);
+				body.length = 0;
+			}
+			oldHeader = file = false;
+			i = k - 1;
+			continue;
 		}
 		const hunk = file && HUNK_HEADER.exec(line);
 		if (hunk) {
