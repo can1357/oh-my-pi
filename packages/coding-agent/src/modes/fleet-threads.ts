@@ -26,7 +26,8 @@ import { jobThreadButtons, receiptLine, receiptText } from "../ui/fleet/thread";
 import {
 	type AgentThread,
 	FLEET_RECEIPT_MESSAGE_TYPE,
-	type FleetReceiptDetails,
+	type FleetSentDetails,
+	type Receipt,
 	type FleetView,
 	type JobRun,
 } from "../ui/fleet/types";
@@ -48,7 +49,7 @@ interface Known {
 export interface FleetRow {
 	readonly customType: string;
 	readonly content: string;
-	readonly details: { readonly fleetId: string };
+	readonly details: Receipt | FleetSentDetails;
 }
 
 /** What the fleet's threads need from the interactive mode. */
@@ -83,7 +84,7 @@ function sameKnown(a: ReadonlyMap<string, Known>, b: ReadonlyMap<string, Known>)
 }
 
 /** How a settled job ended, as a receipt says it. */
-function settledStatus(job: AsyncJob): FleetReceiptDetails["status"] {
+function settledStatus(job: AsyncJob): Receipt["status"] {
 	return job.status === "completed" ? "done" : job.status === "failed" ? "failed" : "stopped";
 }
 
@@ -177,7 +178,6 @@ export class FleetThreads implements FleetView {
 	readonly #running = new Set<string>();
 	readonly #edits = new Map<string, EditTally>();
 	readonly #disposers: (() => void)[] = [];
-	#seq = 0;
 
 	constructor(host: FleetThreadsHost) {
 		this.#host = host;
@@ -424,8 +424,7 @@ export class FleetThreads implements FleetView {
 			status === "failed"
 				? why || summaryLine(envelope(text, ["error"])) || summaryLine(report) || summaryLine(text.split("\n"))
 				: summaryLine(report) || plainLine(session?.progress?.recentOutput ?? []) || summaryLine(text.split("\n"));
-		const details: FleetReceiptDetails = {
-			fleetId: `receipt:${job.id}:${++this.#seq}`,
+		const details: Receipt = {
 			ref: agent,
 			kind: "agent",
 			name: agent,

@@ -428,7 +428,6 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		approvalOwnsComposer: false,
 		isAddressable: vi.fn(() => false),
 		sendToAgent: vi.fn(async () => {}),
-		fleetRowShown: vi.fn(() => false),
 		drawsFleetReceipts: vi.fn(() => false),
 		todoPhases: [],
 		init: vi.fn(async () => {}),

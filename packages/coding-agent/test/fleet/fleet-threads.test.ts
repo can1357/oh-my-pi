@@ -5,7 +5,15 @@
  * receipt; a draft that starts with an agent's mention addresses that agent.
  */
 import { describe, expect, it, vi } from "bun:test";
-import { computed, createRoot, isUiNode, type JSXNode, signal, type UiNode } from "@oh-my-pi/pi-tui";
+import {
+	computed,
+	createRoot,
+	isUiNode,
+	type JSXNode,
+	setNativeRenderingForTest,
+	signal,
+	type UiNode,
+} from "@oh-my-pi/pi-tui";
 import type { AsyncJob, AsyncJobManagerApi } from "../../src/async/job-manager";
 import { InputController } from "../../src/modes/controllers/input-controller";
 import { type FleetRow, FleetThreads, type FleetThreadsHost, fleetMarks } from "../../src/modes/fleet-threads";
@@ -17,9 +25,10 @@ import { addressTo, draftAddress } from "../../src/ui/composer/address";
 import { Composer } from "../../src/ui/composer/composer";
 import type { TrayAgentItem, TrayItem } from "../../src/ui/dock/tray";
 import { FleetReceipt } from "../../src/ui/fleet/thread";
-import type { FleetReceiptDetails, FleetView } from "../../src/ui/fleet/types";
+import type { FleetView, Receipt } from "../../src/ui/fleet/types";
 import "../../src/ui/tools/task";
 import "../../src/ui/tools/wait";
+import { AsyncResult, type AsyncResultJob } from "../../src/ui/transcript/messages/async-cards";
 import { ToolCall } from "../../src/ui/transcript/tool-block";
 
 /** Every node under `value` (accessors read, lists flattened), depth first. */
@@ -393,8 +402,7 @@ describe("receipts", () => {
 			job("bg_9", "completed", { ownerId: "Worker", endTime: 2_000 }),
 			job("task-1", "completed", { type: "task", agentId: "UxSettings", endTime: 721_000 }),
 		]);
-		const receipts = rows.map(row => row.details as FleetReceiptDetails);
-		expect(receipts.map(({ fleetId: _, ...rest }) => rest)).toEqual([
+		expect(rows.map(row => row.details)).toEqual([
 			{
 				ref: "UxSettings",
 				kind: "agent",
@@ -439,7 +447,7 @@ describe("receipts", () => {
 		sessions.set("UxMenus", session([...tools, { tool: "edit", args: "b.rs", added: 3, removed: 1, endMs: 2 }]));
 		jobs.set([run("task-2", "running")]);
 		jobs.set([run("task-2", "completed", { resultText: report("Done: the menus golden is green.") })]);
-		const receipts = rows.map(row => row.details as FleetReceiptDetails);
+		const receipts = rows.map(row => row.details as Receipt);
 		expect(receipts.map(({ summary, added, removed }) => ({ summary, added, removed }))).toEqual([
 			{ summary: "Gave git menus visible row actions (menus.rs).", added: 10, removed: 2 },
 			{ summary: "Done: the menus golden is green.", added: 3, removed: 1 },
@@ -453,9 +461,8 @@ describe("receipts", () => {
 		expect(rows).toEqual([]);
 	});
 
-	it("offer Goto (the agent's chat), and Retry for a failure", () => {
-		const details: FleetReceiptDetails = {
-			fleetId: "r1",
+	it("offer Show (the agent's chat), and Retry for a failure", () => {
+		const details: Receipt = {
 			ref: "UxCharts",
 			kind: "agent",
 			name: "UxCharts",
@@ -472,6 +479,33 @@ describe("receipts", () => {
 			expect(clicks(receipt)).toEqual(["tray.open=UxCharts", "tray.retry=UxCharts"]);
 			dispose();
 		});
+	});
+
+	it("draw a delivery's jobs natively, leaving its task jobs to their agents' receipts", () => {
+		const delivery = (...jobs: AsyncResultJob[]) => ({ customType: "async-result", content: "", details: { jobs } });
+		const task: AsyncResultJob = { jobId: "UxCharts", type: "task", status: "completed" };
+		const bash: AsyncResultJob = {
+			jobId: "bg_4",
+			type: "bash",
+			status: "failed",
+			intent: "Clippy: lint",
+			exitCode: 101,
+		};
+		setNativeRenderingForTest(true);
+		try {
+			createRoot(dispose => {
+				const mixed = AsyncResult({ message: delivery(task, bash), expanded: false, visible: true });
+				expect(byRole(mixed, "omp.fleet.receipt").map(node => propsOf(node).ref)).toEqual(["bg_4"]);
+				expect(byRole(mixed, "omp.fleet.receipt.line").map(node => propsOf(node).text)).toEqual(["Clippy"]);
+				// Show unfolds the job's tool card; a failed job is re-run.
+				expect(clicks(mixed)).toEqual(["tray.thread=bg_4", "tray.retry=bg_4"]);
+				const tasks = AsyncResult({ message: delivery(task), expanded: false, visible: true });
+				expect(byRole(tasks, "omp.activity").map(node => propsOf(node).hidden)).toEqual([true]);
+				dispose();
+			});
+		} finally {
+			setNativeRenderingForTest(false);
+		}
 	});
 });
 
