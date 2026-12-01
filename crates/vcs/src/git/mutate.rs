@@ -535,7 +535,7 @@ impl GitRepo {
 	pub fn checkout(&self, rev: &str) -> Result<()> {
 		let repo = self.gix()?;
 		let (target, symbolic) = resolve_checkout_target(&repo, rev)?;
-		checkout_tree(self, &repo, target, false)?;
+		checkout_tree(self, &repo, target, false, false)?;
 		write_head(self.info().head_path.as_path(), symbolic.as_deref(), target)?;
 		Ok(())
 	}
@@ -671,7 +671,7 @@ impl GitRepo {
 		let repo = self.gix()?;
 		let id = resolve_commit(&repo, target.unwrap_or("HEAD"))?;
 		if mode == ResetMode::Hard {
-			checkout_tree(self, &repo, id, true)?;
+			checkout_tree(self, &repo, id, true, false)?;
 		} else if mode == ResetMode::Mixed {
 			self.read_tree(&id.to_hex().to_string(), None)?;
 		}
@@ -923,7 +923,7 @@ impl GitRepo {
 		let admin = register_worktree(path, &self.info().common_dir, &head)?;
 		let linked = Self::require(path)?;
 		let linked_repo = linked.gix()?;
-		checkout_tree(&linked, &linked_repo, id, true)?;
+		checkout_tree(&linked, &linked_repo, id, true, true)?;
 		if options.keep_changes {
 			self.seed_worktree_changes(path, &admin, id)?;
 		}
@@ -2009,11 +2009,15 @@ fn resolve_checkout_target(
 	Ok((resolve_commit(repo, branch.as_deref().unwrap_or(rev))?, branch))
 }
 
+/// `creating` is true only for a new worktree: there the executable bits are
+/// forced from the index. Checkout and reset keep gix's core.filemode handling,
+/// so a file git ignores under core.filemode=false keeps its disk mode.
 fn checkout_tree(
 	owner: &GitRepo,
 	repo: &gix::Repository,
 	commit: gix::hash::ObjectId,
 	overwrite: bool,
+	creating: bool,
 ) -> Result<()> {
 	let tree = commit_tree(repo, &commit)?;
 	let mut target = repo
@@ -2040,7 +2044,9 @@ fn checkout_tree(
 	// executable bit after writing its content, so a failure there would leave
 	// the checkout half done.
 	#[cfg(unix)]
-	set_index_executable_bits(owner.root(), &target, |_| false)?;
+	if creating {
+		set_index_executable_bits(owner.root(), &target, |_| false)?;
+	}
 	let target_paths: BTreeSet<String> = target
 		.entries()
 		.iter()
@@ -2059,11 +2065,11 @@ fn checkout_tree(
 		.checkout_options(gix::worktree::stack::state::attributes::Source::IdMapping)
 		.map_err(|e| Error::backend("git checkout", e))?;
 	opts.overwrite_existing = true;
-	// Git writes each entry's executable bit on checkout whatever core.filemode
+	// A new worktree gets each entry's executable bit whatever core.filemode
 	// says; gix takes its capability from core.filemode and drops the bit when
-	// off.
+	// off. Forcing it on an existing worktree makes gix fchmod files git ignores.
 	#[cfg(unix)]
-	{
+	if creating {
 		opts.fs.executable_bit = true;
 	}
 	let progress = gix::progress::Discard;
@@ -4160,6 +4166,30 @@ mod tests {
 		assert_eq!(mode_of("a") & 0o111, 0, "a is 100644 in the index");
 		assert_eq!(mode_of("run.sh") & 0o111, 0o111, "run.sh is 100755 in the index");
 		let _ = repo.worktree_remove(&linked, true);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn reset_hard_leaves_exec_bits_alone_when_filemode_is_off() {
+		use std::os::unix::fs::PermissionsExt;
+
+		let (temp, repo) = fixture();
+		fs::write(temp.path().join("run.sh"), "#!/bin/sh\necho ok\n").unwrap();
+		fs::set_permissions(temp.path().join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+		git(temp.path(), &["add", "run.sh"]);
+		git(temp.path(), &["commit", "-qm", "run"]);
+		// Git ignores exec-bit edits with core.filemode off, so this edit is
+		// invisible to git and reset --hard must leave the disk mode alone.
+		git(temp.path(), &["config", "core.filemode", "false"]);
+		fs::set_permissions(temp.path().join("run.sh"), fs::Permissions::from_mode(0o644)).unwrap();
+
+		repo.reset(ResetMode::Hard, Some("HEAD")).unwrap();
+
+		assert_eq!(
+			fs::metadata(temp.path().join("run.sh")).unwrap().permissions().mode() & 0o777,
+			0o644,
+			"reset --hard changed the disk mode of a file git ignores under core.filemode=false"
+		);
 	}
 
 	#[cfg(unix)]
