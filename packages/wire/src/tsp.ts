@@ -53,6 +53,7 @@ export const TSP_KINDS = [
 	"image",
 	"media",
 	"web",
+	"attachment",
 	"kv",
 	"table",
 	"tree",
@@ -547,6 +548,45 @@ export interface TspWebProps {
 	w?: string;
 	/** Height as a CSS length; default: a 16:10 box of the width. */
 	h?: string;
+}
+/** One action icon of an `attachment`: a click sends `action` with `act`. */
+export interface TspAttachmentAction {
+	act: string;
+	/** Icon name. Default: `act`. */
+	icon?: string;
+	/** Tooltip and accessible name. Default: `act` capitalized. */
+	title?: string;
+}
+/**
+ * A file named rather than shown: a chip with a type tile (an image's `blob` as its thumbnail), the name over a
+ * meta line ("PNG · 147 KB") and action icons. A click elsewhere on it opens `href`, else `path`. Programs check
+ * `cx.supports("attachment")` first.
+ */
+export interface TspAttachmentProps {
+	name: string;
+	/** Look: `chip` (default), `tile` (a 68px thumbnail) or `pill` (a composer tray capsule). */
+	variant?: "chip" | "tile" | "pill";
+	/** Extension shown and used for the file family. Default: from `name`, else `mime`. */
+	ext?: string;
+	mime?: string;
+	/** Size in bytes, shown in the default meta line. */
+	size?: number;
+	/** The meta line at rest, in place of "EXT · size". */
+	meta?: string;
+	/** Content address of an image blob: the thumbnail of an image file. */
+	blob?: string;
+	/** A file a click opens when there is no `href`. */
+	path?: string;
+	/** Upload state: busy states shimmer the name over a progress line, `error` rings it red. Default: `idle`. */
+	state?: "idle" | "uploading" | "processing" | "error" | "done";
+	/** 0–1 while busy; without it the line sweeps. */
+	progress?: number;
+	/** The meta line in the `error` state. */
+	error?: string;
+	/** Adds a × that sends `remove`. */
+	removable?: boolean;
+	/** Action icons in order: on an attachment a list, not the common pointer table. */
+	actions?: readonly TspAttachmentAction[];
 }
 export interface TspKvProps {
 	items: readonly { k: TspText; v: TspText }[];
@@ -1384,6 +1424,7 @@ export interface TspPropsByKind {
 	image: TspImageProps;
 	media: TspMediaProps;
 	web: TspWebProps;
+	attachment: TspAttachmentProps;
 	kv: TspKvProps;
 	table: TspTableProps;
 	tree: TspTreeProps;

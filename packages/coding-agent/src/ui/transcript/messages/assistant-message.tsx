@@ -29,7 +29,6 @@ import {
 	For,
 	type JSXNode,
 	nativeRendering,
-	nativeSupports,
 	onCleanup,
 	type Reactive,
 	read,
@@ -59,7 +58,8 @@ import type { FigureCell } from "../figures/svg";
 import { ChartFigure } from "../figures/table-chart";
 import "../../styles/figures/figure";
 import { settledRevision } from "../../shell/transcript";
-import { ImageNode, InlineMedia } from "./image";
+import { ImageNode } from "./image";
+import { ReadGallery } from "./read-gallery";
 import { rewriteLinkDestinations } from "./links";
 import { CacheMissMarker, ServedModelMarker } from "./markers";
 import { turnHoldEntries } from "./turn-actions";
@@ -205,7 +205,7 @@ type Part =
 			text: string;
 	  }
 	| { kind: "image"; image: ImageContent; tool: boolean; path?: string }
-	| { kind: "media"; path: string }
+	| { kind: "reads"; media: ReadonlyMap<string, ToolResultMedia> }
 	| { kind: "error"; error: ErrorPart };
 
 /** The turn-ending error part. */
@@ -501,24 +501,16 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 				out.set(`i${i}`, { kind: "image", image: content, tool: false });
 			}
 		}
+		// What the turn's reads showed the agent: a gallery on a native host, the images inline on a terminal.
 		const toolMedia = read(model.toolResultMedia);
 		if (toolMedia?.size && showImages && flag(model.showToolResultImages, true)) {
-			const showByPath = nativeSupports("media");
-			const shown = showByPath ? new Set<string>() : undefined;
-			if (shown) {
-				for (const [id, { mediaPath }] of toolMedia) {
-					if (!mediaPath || shown.has(mediaPath)) continue;
-					shown.add(mediaPath);
-					out.set(`r${id}`, { kind: "media", path: mediaPath });
-				}
-			}
-			for (const [id, { images, mediaPath }] of toolMedia) {
-				if (mediaPath && showByPath) continue;
-				images.forEach((image, n) => {
-					if (image.data && image.mimeType)
-						out.set(`r${id}:${n}`, { kind: "image", image, tool: true, path: mediaPath });
-				});
-			}
+			if (nativeRendering()) out.set("reads", { kind: "reads", media: toolMedia });
+			else
+				for (const [id, { images, mediaPath }] of toolMedia)
+					images.forEach((image, n) => {
+						if (image.data && image.mimeType)
+							out.set(`r${id}:${n}`, { kind: "image", image, tool: true, path: mediaPath });
+					});
 		}
 		const error = errorPart(displayed, model);
 		if (error) out.set("error", { kind: "error", error });
@@ -836,13 +828,13 @@ function ReplyPart(props: {
 			</col>
 		);
 	}
-	if (initial?.kind === "media") {
+	if (initial?.kind === "reads") {
 		return (
-			<InlineMedia
+			<ReadGallery
 				nodeKey={slot}
-				path={() => {
+				media={() => {
 					const part = props.part();
-					return part?.kind === "media" ? part.path : initial.path;
+					return part?.kind === "reads" ? part.media : initial.media;
 				}}
 			/>
 		);
