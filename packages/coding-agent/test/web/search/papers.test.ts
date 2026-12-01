@@ -189,6 +189,20 @@ describe("papers search provider", () => {
 		expect(response.answer).toContain("Europe PMC failed");
 	});
 
+	it("keeps an index's results when an abstract carries an out-of-range numeric entity", async () => {
+		const [item] = crossref.message.items;
+		const response = await search(
+			"retrieval",
+			indexes({
+				crossref: json({ message: { items: [{ ...item, abstract: "Bad &#1114112; and &#x7FFFFFFF; &#233;" }] } }),
+			}),
+			{ sources: ["crossref"] },
+		);
+		expect(response.sources.map(source => source.snippet)).toEqual([
+			"Crossref · 5000 citations\nBad &#1114112; and &#x7FFFFFFF; é",
+		]);
+	});
+
 	it("fails with 503 when no index answers", async () => {
 		const error = await search(
 			"retrieval",

@@ -93,7 +93,7 @@ export function cleanText(value: unknown, max = 1_000): string | undefined {
 		.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (entity, name: string) => {
 			if (name[0] !== "#") return ENTITIES[name.toLowerCase()] ?? entity;
 			const code = name[1] === "x" || name[1] === "X" ? Number.parseInt(name.slice(2), 16) : Number(name.slice(1));
-			return Number.isFinite(code) ? String.fromCodePoint(code) : entity;
+			return Number.isInteger(code) && code <= 0x10ffff ? String.fromCodePoint(code) : entity;
 		})
 		.replace(/\s+/g, " ")
 		.trim();
