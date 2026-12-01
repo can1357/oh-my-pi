@@ -35,7 +35,18 @@ function gemini(provider: string, api: Api, baseUrl: string, extra: Partial<Mode
 
 const vertex = gemini("google-vertex", "google-vertex", "https://aiplatform.googleapis.com");
 const aiStudio = gemini("google", "google-generative-ai", "https://generativelanguage.googleapis.com/v1beta");
-const claudeOnVertex: Model<Api> = { ...vertex, id: "claude-opus-5-5", name: "Claude Opus 5.5" };
+const claudeOnVertex = buildModel({
+	id: "claude-opus-5-5",
+	name: "Claude Opus 5.5",
+	api: "google-vertex",
+	provider: "google-vertex",
+	baseUrl: "https://aiplatform.googleapis.com",
+	reasoning: true,
+	input: ["text", "image"],
+	cost: { input: 5, output: 25, cacheRead: 0, cacheWrite: 0 },
+	contextWindow: 1_000_000,
+	maxTokens: 128_000,
+});
 const geminiOnOpenRouter = gemini("openrouter", "openai-completions", "https://openrouter.ai/api/v1");
 
 function session(models: Model<Api>[], roles: Record<string, string> = {}): ToolSession {

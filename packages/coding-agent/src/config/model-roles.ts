@@ -43,20 +43,12 @@ function acceptsTinyOrChat(model: Model): boolean {
 	return kind === "tiny" || kind === "chat";
 }
 
-/** Gemini generateContent wires whose `Part` carries video (`fileData`/`inlineData` plus `videoMetadata`). */
-const VIDEO_PART_APIS: Partial<Record<string, true>> = { "google-generative-ai": true, "google-vertex": true };
-
 /**
- * Chat models a video part reaches on their wire: a vision-capable Gemini SKU
- * on a Gemini generateContent wire ("all Gemini models can process video data").
+ * Chat models a video part reaches on their wire: vision-capable models whose
+ * catalog rules declare `video-input` (Gemini on its generateContent adapters).
  */
 export function acceptsVideoChat(model: Model): boolean {
-	return (
-		modelKind(model) === "chat" &&
-		VIDEO_PART_APIS[model.api] === true &&
-		model.input.includes("image") &&
-		/^(?:models\/)?gemini-/i.test(model.requestModelId ?? model.id)
-	);
+	return modelKind(model) === "chat" && model.input.includes("image") && model.videoInput === true;
 }
 
 function acceptsWeb(model: Model): boolean {

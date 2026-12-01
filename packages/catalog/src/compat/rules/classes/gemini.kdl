@@ -223,3 +223,12 @@ class "gemini" {
 		}
 	}
 }
+
+// Every Gemini model accepts video input; the generateContent `Part` carries it
+// (`fileData`/`inlineData` plus `videoMetadata`) on the native Google adapters.
+// https://ai.google.dev/gemini-api/docs/video-understanding
+class "gemini" {
+	on-api "google-generative-ai" "google-vertex" {
+		video-input #true
+	}
+}
