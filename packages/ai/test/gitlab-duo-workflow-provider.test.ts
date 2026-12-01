@@ -1321,7 +1321,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 		]);
 		await run;
 		expect(output.content).toEqual([
-			{ type: "thinking", thinking: "I will inspect first." },
+			{ type: "thinking", thinking: "I will inspect first.", duration: expect.any(Number) },
 			{ type: "text", text: "Found the target. Reading it now." },
 			{ type: "text", text: "Final answer." },
 		]);
