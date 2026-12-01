@@ -25,6 +25,7 @@
 - Fixed `omp worktree clear` deleting Git worktree registrations that could still be in use, such as a locked one or one whose relative `gitdir` names a checkout that exists ([#21191](https://github.com/can1357/oh-my-pi/pull/21191) by [@sjawhar](https://github.com/sjawhar))
 - Shell reads now keep at most 256 MiB. `x=$(</dev/zero)`, `. /dev/stdin`, `mapfile` and bash `read` on input that never ends fail with `input exceeds 256 MiB, the most a read keeps` instead of filling memory until the command is cancelled ([#21136](https://github.com/can1357/oh-my-pi/pull/21136) by [@itskaism](https://github.com/itskaism)).
 - Fixed shell commands such as `cp -R` failing with an internal error when a path inside a git work tree is spelled with a doubled `/` (e.g. `${TMPDIR}/x` on macOS) ([#21255](https://github.com/can1357/oh-my-pi/issues/21255))
+- Fixed the bash tool's built-in `lsof` on overlayfs, such as a Docker container's file system: a regular file, such as one under `/tmp`, no longer selects every open file of its file system instead of its holders, and a mount root such as `/` now lists the files held open under it. On Linux the kernel now says which operand is a mount root, and a file-system operand also selects the descriptors open through its mount.
 
 ## [19.4.0] - 2026-11-30
 
