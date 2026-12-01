@@ -23,6 +23,8 @@ export interface TapeSpan {
 	/** A short sentence: "Edit dialog.css". */
 	readonly label: string;
 	readonly target: TspFleetTarget | undefined;
+	/** The tool the call ran (`read`, `bash`); undefined for a result or a job's life. */
+	readonly tool: string | undefined;
 }
 
 /** One fleet item over time. */
@@ -85,6 +87,7 @@ export function Tape(props: {
 								state={span.state}
 								label={span.label}
 								{...(span.target ? { target: span.target } : {})}
+								{...(span.tool ? { tool: span.tool } : {})}
 							/>
 						))}
 					</col>
