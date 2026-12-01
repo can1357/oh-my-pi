@@ -4,12 +4,12 @@
 
 ### Added
 
-- Bundled GitHub Copilot's tiered long-context (`-1m`) models with their published per-token pricing and capped their base models to Copilot's default-tier prompt thresholds.
+- Bundled GitHub Copilot's tiered long-context (`-1m`) models with their published per-token pricing and capped their base models to Copilot's default-tier prompt thresholds ([#21320](https://github.com/can1357/oh-my-pi/pull/21320) by [@eggpeat](https://github.com/eggpeat)).
 
 ### Fixed
 
-- Fixed GitHub Copilot model discovery ignoring `cache_read_price`, `cache_write_price`, `batch_size`, time-limited `billing.promo` discounts, `supported_endpoints` API routing, and `capabilities.supports` reasoning/effort metadata.
-- Backfilled missing API token costs and corrected output limits and effort ladders for bundled GitHub Copilot models (including `kimi-k3`, `mai-code-1.1-flash`, `mai-code-2`, and Gemini 4).
+- Fixed GitHub Copilot model discovery ignoring `cache_read_price`, `cache_write_price`, `batch_size`, time-limited `billing.promo` discounts, `supported_endpoints` API routing, and `capabilities.supports` reasoning/effort metadata ([#21320](https://github.com/can1357/oh-my-pi/pull/21320) by [@eggpeat](https://github.com/eggpeat)).
+- Backfilled missing API token costs and corrected output limits and effort ladders for bundled GitHub Copilot models (including `kimi-k3`, `mai-code-1.1-flash`, `mai-code-2`, and Gemini 4) ([#21320](https://github.com/can1357/oh-my-pi/pull/21320) by [@eggpeat](https://github.com/eggpeat)).
 
 ## [19.4.1] - 2026-12-01
 
