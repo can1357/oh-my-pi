@@ -20,7 +20,7 @@ export function configuredFirecrawlBaseUrl(): string | undefined {
  * `FIRECRAWL_API_URL` alias) self-hosting override when set. A configured base
  * keeps an explicit `/v1` or `/v2` suffix and is otherwise defaulted to `/v2`.
  */
-export function resolveFirecrawlUrl(endpoint: "/search" | "/scrape"): string {
+export function resolveFirecrawlUrl(endpoint: "/search" | "/search/developer" | "/scrape"): string {
 	const configured = configuredFirecrawlBaseUrl();
 	if (!configured) return `${FIRECRAWL_DEFAULT_BASE_URL}${endpoint}`;
 	let url: URL;

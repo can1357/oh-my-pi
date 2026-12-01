@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the keyless `web/firecrawl-dev` search engine model for Firecrawl's Developer Index
+
 ## [19.4.1] - 2026-12-01
 
 ### Breaking Changes

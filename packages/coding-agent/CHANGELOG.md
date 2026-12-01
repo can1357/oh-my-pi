@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the Firecrawl Developer Index search engine (`web/firecrawl-dev`), which searches GitHub issues, merged pull requests, READMEs and curated documentation sites and returns the matched passages, for error messages and library questions. It works without an API key; a Firecrawl key raises the rate limit. `site:github.com/<owner>/<repo>` limits the search to that repository. Select it in `modelRoles.web`, in `retry.fallbackChains.web`, or with `omp q --model web/firecrawl-dev`; it is not part of the default `web` chain.
+
 ## [19.4.1] - 2026-12-01
 
 ### Added

@@ -26,6 +26,7 @@ const PROVIDER_LOADERS: ProviderRegistry<SearchEngineId> = {
 	kagi: () => import("./providers/kagi").then(m => new m.KagiProvider()),
 	tavily: () => import("./providers/tavily").then(m => new m.TavilyProvider()),
 	firecrawl: () => import("./providers/firecrawl").then(m => new m.FirecrawlProvider()),
+	"firecrawl-dev": () => import("./providers/firecrawl").then(m => new m.FirecrawlDeveloperProvider()),
 	brave: () => import("./providers/brave").then(m => new m.BraveProvider()),
 	deepseek: () => import("./providers/deepseek").then(m => new m.DeepSeekProvider()),
 	kimi: () => import("./providers/kimi").then(m => new m.KimiProvider()),

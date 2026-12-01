@@ -1,14 +1,14 @@
 /**
- * Firecrawl Web Search Provider
+ * Firecrawl Web Search Providers
  *
- * Calls Firecrawl's search API and maps web results into the unified
- * SearchResponse shape used by the web search tool.
+ * Calls Firecrawl's web search API and its Developer Index, mapping results
+ * into the unified SearchResponse shape used by the web search tool.
  */
 import { type AuthStorage, type FetchImpl, resolveApiKeyOnce, seedApiKeyResolver, withAuth } from "@oh-my-pi/pi-ai";
 import type { SearchResponse, SearchSource } from "../types";
 import { SearchProviderError } from "../../../web/search/types";
 import { configuredFirecrawlBaseUrl, resolveFirecrawlUrl } from "../../firecrawl";
-import { formatQuery, GOOGLE_QUERY_SYNTAX, parseSearchQuery, type StructuredQuery } from "../query";
+import { formatQuery, GOOGLE_QUERY_SYNTAX, parseSearchQuery, type QuerySyntax, type StructuredQuery } from "../query";
 import { clampNumResults } from "../utils";
 import type { SearchParams } from "./base";
 import { SearchProvider } from "./base";
@@ -220,5 +220,141 @@ export class FirecrawlProvider extends SearchProvider {
 
 	search(params: SearchParams): Promise<SearchResponse> {
 		return searchFirecrawl(params);
+	}
+}
+
+// Developer Index: GitHub issues, merged pull requests, READMEs and curated docs.
+
+const DEVELOPER_PASSAGES = 2;
+const DEVELOPER_SNIPPET_CHARS = 2_000;
+/** Repository result types; `repos` cannot scope the documentation half, so a repo-scoped search drops it. */
+const DEVELOPER_REPO_TYPES = "issue,pull_request,readme";
+/** The index takes a natural-language question: quoted phrases pass through, other operators are stripped. */
+const DEVELOPER_QUERY_SYNTAX: QuerySyntax = { phrases: true };
+
+interface FirecrawlDeveloperResult {
+	url?: string | null;
+	title?: string | null;
+	passages?: Array<{ text?: string | null }> | null;
+}
+
+interface FirecrawlDeveloperResponse {
+	success?: boolean;
+	error?: string | null;
+	results?: FirecrawlDeveloperResult[] | null;
+}
+
+/** `owner/repo` slugs named by `site:github.com/<owner>/<repo>` directives. */
+function githubRepos(sites: readonly string[]): string[] {
+	const repos = new Set<string>();
+	for (const site of sites) {
+		const [host, owner, repo] = site.split("/");
+		if ((host === "github.com" || host === "www.github.com") && owner && repo) repos.add(`${owner}/${repo}`);
+	}
+	return [...repos];
+}
+
+async function callFirecrawlDeveloper(
+	apiKey: string | undefined,
+	query: URLSearchParams,
+	params: SearchParams,
+): Promise<FirecrawlDeveloperResponse> {
+	const response = await (params.fetch ?? fetch)(`${resolveFirecrawlUrl("/search/developer")}?${query}`, {
+		headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : {},
+		signal: withHardTimeout(params.signal, params.timeoutMs),
+	});
+	if (!response.ok) {
+		const errorText = await response.text();
+		const classified = classifyProviderHttpError("firecrawl-dev", response.status, errorText);
+		if (classified) throw classified;
+		throw new SearchProviderError(
+			"firecrawl-dev",
+			`Firecrawl Developer Index error (${response.status}): ${errorText}`,
+			response.status,
+		);
+	}
+	const data = (await response.json()) as FirecrawlDeveloperResponse;
+	if (data.success === false) {
+		throw new SearchProviderError("firecrawl-dev", data.error?.trim() || "Firecrawl Developer Index request failed");
+	}
+	return data;
+}
+
+/**
+ * Search Firecrawl's Developer Index (`GET /v2/search/developer`): ranked
+ * GitHub issues, merged pull requests, READMEs and curated documentation with
+ * their matched passages in Markdown. Works keyless; a Firecrawl credential
+ * raises the rate limit. `site:github.com/<owner>/<repo>` scopes the search to
+ * that repository. The index has no date filter, so `recency` is ignored.
+ */
+export async function searchFirecrawlDeveloper(params: SearchParams): Promise<SearchResponse> {
+	const parsed = params.parsedQuery ?? parseSearchQuery(params.query);
+	const numResults = clampNumResults(params.numSearchResults ?? params.limit, DEFAULT_NUM_RESULTS, MAX_NUM_RESULTS);
+	const query = new URLSearchParams({
+		query: parsed.hasDirectives ? formatQuery(parsed, DEVELOPER_QUERY_SYNTAX) : params.query,
+		k: String(numResults),
+		passages: String(DEVELOPER_PASSAGES),
+	});
+	const repos = githubRepos(parsed.sites);
+	if (repos.length > 0) {
+		query.set("repos", repos.join(","));
+		query.set("types", DEVELOPER_REPO_TYPES);
+	}
+
+	const keyResolver = params.authStorage.keys.resolver("firecrawl", { sessionId: params.sessionId });
+	const resolvedKey = await resolveApiKeyOnce(keyResolver, params.signal);
+	let data: FirecrawlDeveloperResponse;
+	if (resolvedKey) {
+		data = await withAuth(
+			seedApiKeyResolver(resolvedKey, keyResolver),
+			key => callFirecrawlDeveloper(key, query, params),
+			{ signal: params.signal },
+		);
+	} else if (params.authStorage.keys.source("firecrawl") !== undefined && configuredFirecrawlBaseUrl() === undefined) {
+		// A failed credential lookup must not downgrade a configured user to hosted keyless mode.
+		throw new SearchProviderError(
+			"firecrawl-dev",
+			"Firecrawl credentials could not be resolved. Check your configured API key or credential helper.",
+		);
+	} else {
+		data = await callFirecrawlDeveloper(undefined, query, params);
+	}
+
+	const sources: SearchSource[] = [];
+	for (const result of data.results ?? []) {
+		if (!result.url) continue;
+		const passages = (result.passages ?? [])
+			.map(passage => passage.text?.trim())
+			.filter(Boolean)
+			.join("\n\n");
+		sources.push({
+			title: result.title?.trim() || result.url,
+			url: result.url,
+			snippet: passages.slice(0, DEVELOPER_SNIPPET_CHARS) || undefined,
+		});
+	}
+	return {
+		provider: "firecrawl-dev",
+		sources: sources.slice(0, numResults),
+		authMode: resolvedKey ? "api_key" : "keyless",
+	};
+}
+
+/** Search provider for Firecrawl's Developer Index, a vertical engine for coding questions. */
+export class FirecrawlDeveloperProvider extends SearchProvider {
+	readonly id = "firecrawl-dev";
+	readonly label = "Firecrawl Developer Index";
+
+	isAvailable(_authStorage: AuthStorage): boolean {
+		return true;
+	}
+
+	/** Keyless unless a credential or a self-hosted endpoint is configured. */
+	override isKeyless(authStorage: AuthStorage): boolean {
+		return authStorage.keys.source("firecrawl") === undefined && configuredFirecrawlBaseUrl() === undefined;
+	}
+
+	search(params: SearchParams): Promise<SearchResponse> {
+		return searchFirecrawlDeveloper(params);
 	}
 }
