@@ -23,7 +23,7 @@ import type { AgentMessage, AgentState } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent, TextContent } from "@oh-my-pi/pi-ai";
 import { dropToolCallReasoningDetail } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { dropReasoningDetailsEnvelopes } from "@oh-my-pi/pi-ai/utils/reasoning-source";
-import { $which, logger } from "@oh-my-pi/pi-utils";
+import { $which, isRecord, logger } from "@oh-my-pi/pi-utils";
 import { DEFAULT_SHARE_URL } from "@oh-my-pi/pi-wire";
 import { $ } from "bun";
 import { obfuscateToolArguments } from "../secrets/message-transform";
@@ -31,7 +31,7 @@ import type { SecretObfuscator } from "../secrets/obfuscator";
 import { SecretValueSet } from "../secrets/placeholder";
 import { type SessionEntry, type SessionHeader, TITLE_CHANGE_ENTRY_TYPE } from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
-import type { OutputMeta } from "@oh-my-pi/pi-tui/tools/output-meta";
+import type { OutputMeta } from "../tools/output-meta-format";
 import type { SubSession } from "../session/sub-sessions";
 import { buildSessionData, type SessionData } from "./html";
 
@@ -584,10 +584,6 @@ async function sealSessionData(key: CryptoKey, data: SessionData): Promise<Uint8
 	out.set(iv, 0);
 	out.set(ciphertext, IV_LENGTH);
 	return out;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null;
 }
 
 /** Replace inline image payloads (image blocks + data: URLs) with tiny placeholders, in place. */

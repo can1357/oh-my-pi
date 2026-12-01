@@ -43,6 +43,8 @@ export const ANONYMIZED_REVIEW_NOTE =
  * - `runtime`: the build stamp; version and commit kept, branch/diff/label tokenized.
  * - `judgment`: a journaled judge query; probabilities and counts kept, the state hash,
  *   question ids, and choice labels tokenized.
+ * - `fallback`: a retry fallback's cause; `from` keeps its identity like `model`, `trigger` is an
+ *   enum, and `reason` is redacted like an error.
  * - `opaque`: replaced whole by a marker.
  */
 type Rule =
@@ -70,7 +72,10 @@ type Rule =
 	| "transforms"
 	| "sessionPath"
 	| "runtime"
-	| "judgment";
+	| "judgment"
+	| "fallback";
+
+const FALLBACK_CAUSE_RULES: Record<string, Rule> = { from: "identity", trigger: "enum", reason: "error" };
 
 function fields(rule: Rule, keys: readonly string[]): Record<string, Rule> {
 	return Object.fromEntries(keys.map(key => [key, rule]));
@@ -91,6 +96,7 @@ const FIELD_RULES: Record<string, Rule> = {
 		"credentialId",
 		"isError",
 		"useless",
+		"noop",
 		"prunedAt",
 		"exitCode",
 		"cancelled",
@@ -107,6 +113,7 @@ const FIELD_RULES: Record<string, Rule> = {
 		"errorStatus",
 		"errorId",
 		"requestBodyReadTimeoutFullReplay",
+		"errorFromAgentLoop",
 		"duration",
 		"ttft",
 		"dt",
@@ -277,6 +284,7 @@ const FIELD_RULES: Record<string, Rule> = {
 		"responseId",
 		"firstKeptEntryId",
 		"providerReplayThroughEntryId",
+		"inheritedThroughEntryId",
 		"fromId",
 		"targetId",
 		"sourceEntryId",
@@ -351,6 +359,7 @@ const FIELD_RULES: Record<string, Rule> = {
 	previousSessionFiles: "sessionPath",
 	runtime: "runtime",
 	judgment: "judgment",
+	fallback: "fallback",
 	content: "content",
 	...fields("struct", [
 		"message",
@@ -422,7 +431,7 @@ const FIELD_RULES: Record<string, Rule> = {
 		// Eval cell pretty views: printed tables/JSON/Markdown of user data.
 		"views",
 		"structured",
-		"xdev",
+		"toolCommands",
 		"response",
 		"results",
 		"projectAgentsDir",
@@ -1138,7 +1147,6 @@ const KNOWN_SCHEMES = new Set([
 	"security",
 	"skill",
 	"vault",
-	"xd",
 ]);
 
 /** File extensions kept on mock names; `.test`/`.spec`/`.d` qualify a known final extension. */
@@ -1512,6 +1520,17 @@ export class SessionAnonymizer {
 		return out;
 	}
 
+	/** A retry fallback's cause: the model it left is named like `model`, and its reason can echo a provider error. */
+	#fallbackCause(cause: JsonObject, fromTool: boolean): JsonObject {
+		const out: JsonObject = {};
+		for (const key in cause) {
+			const rule = Object.hasOwn(FALLBACK_CAUSE_RULES, key) ? FALLBACK_CAUSE_RULES[key] : undefined;
+			if (rule === undefined) out[this.placeholder(key)] = this.#opaque(cause[key]);
+			else out[key] = this.#field(rule, cause[key], cause, key, fromTool);
+		}
+		return out;
+	}
+
 	#field(rule: Rule, value: unknown, parent: JsonObject, key: string, fromTool: boolean): unknown {
 		// Payload scopes come first: a primitive inside an untrusted payload is still untrusted.
 		switch (rule) {
@@ -1537,6 +1556,8 @@ export class SessionAnonymizer {
 				return isObject(value) ? this.#runtimeStamp(value) : this.#opaque(value);
 			case "judgment":
 				return isObject(value) ? this.#judgmentRecord(value) : this.#opaque(value);
+			case "fallback":
+				return isObject(value) ? this.#fallbackCause(value, fromTool) : this.#opaque(value);
 			case "name":
 				return this.#field(
 					TOOL_CALL_TYPES[String(parent.type)] === true ? "tool" : "label",

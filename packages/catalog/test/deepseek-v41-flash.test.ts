@@ -1,14 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { resolveCascade } from "../src/compat/cascade";
 import { Effort } from "../src/effort";
-import { getBundledModels } from "../src/models";
-import type { Model } from "../src/types";
+import { getBundledModel } from "../src/models";
 
-function bundled(provider: Parameters<typeof getBundledModels>[0], id: string): Model<"openai-completions"> {
-	const model = getBundledModels(provider).find(candidate => candidate.id === id);
-	if (!model) throw new Error(`${provider}/${id} is not bundled`);
-	return model as Model<"openai-completions">;
-}
+const bundled = (provider: "deepseek" | "fireworks", id: string) => getBundledModel<"openai-completions">(provider, id);
 
 /**
  * DeepSeek V4.1 Flash is natively multimodal (vision encoder + projector,

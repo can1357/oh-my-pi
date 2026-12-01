@@ -17,6 +17,7 @@
 	},
 	"scripts": {
 		"build": "bun scripts/build-extension.ts",
+		"gen:embedded": "bun scripts/build-extension.ts --embedded",
 		"test": "bun test",
 		"check": "oxlint . && oxfmt --check --no-error-on-unmatched-pattern 'src/**/*.{ts,tsx}' '{test,bench,examples,scripts}/**/*.ts' '*.ts' && bun run check:types",
 		"check:types": "bun check --no-script -p tsconfig.json",
@@ -26,7 +27,6 @@
 	},
 	"dependencies": {
 		"@oh-my-pi/collab-web": "workspace:*",
-		"@oh-my-pi/pi-tui": "catalog:",
 		"@oh-my-pi/pi-utils": "catalog:",
 		"@oh-my-pi/pi-wire": "catalog:",
 		"gifenc": "1.0.3",
@@ -36,7 +36,7 @@
 	},
 	"devDependencies": {
 		"@types/bun": "catalog:",
-		"@types/chrome": "0.3.7",
+		"@types/chrome": "0.3.8",
 		"@types/react": "catalog:",
 		"@types/react-dom": "catalog:",
 		"puppeteer-core": "catalog:"

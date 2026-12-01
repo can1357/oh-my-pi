@@ -24,45 +24,17 @@ import { TERN_KIT_SOURCE } from "@oh-my-pi/pi-coding-agent/tools/browser/tern/pa
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import { rejectionOf } from "../helpers/rejection";
 import { chromiumAvailable } from "./chromium-probe";
-import type { ElementHandle } from "puppeteer-core";
+import type { ElementHandle, Page } from "puppeteer-core";
 
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
-const TAB_NAME = `interactions-${crypto.randomUUID()}`;
-const STARVED_TAB_NAME = `starved-${crypto.randomUUID()}`;
-const SELECT_TAB_NAME = `select-${crypto.randomUUID()}`;
-const COMBO_TAB_NAME = `combos-${crypto.randomUUID()}`;
 // The platform's editing modifier; on macOS its shortcuts only edit when the key-down names the command.
 const SHORTCUT = process.platform === "darwin" ? "Meta" : "Control";
 const comboHtml = `<!doctype html><textarea id="area">hello world</textarea><input id="field"><input id="paste">
 <iframe id="inner" srcdoc='<!doctype html><textarea id="deep">nested text</textarea>'></iframe>`;
-const TEXT_TAB_NAME = `text-click-${crypto.randomUUID()}`;
+// Page code that installs the Tern page kit, which is plain page script, so its aim points are checked on the page.
+const INSTALL_TERN_KIT = `await tab.evaluate(${JSON.stringify(`(function () {\n${TERN_KIT_SOURCE}\n})()`)});`;
 let tempDir = "";
 let uploadPath = "";
-
-const html = `<!doctype html>
-<style>
-body { margin: 0; font: 16px sans-serif; }
-#covered { position: absolute; left: 20px; top: 20px; width: 140px; height: 48px; }
-#overlay { position: fixed; left: 20px; top: 20px; width: 140px; height: 48px; z-index: 10; }
-#point { position: absolute; left: 300px; top: 20px; width: 100px; height: 50px; }
-#drop, #highlight { margin-top: 100px; width: 180px; height: 50px; border: 1px solid black; }
-</style>
-<button id="covered">Covered target</button><div id="overlay"></div>
-<label><input id="check" type="checkbox"> Toggle</label>
-<button id="double">Double</button><input id="keys">
-<button id="point">Point</button><div id="drop">Drop zone</div><div id="highlight">Highlight</div>
-<script>
-window.results = { covered: 0, doubles: 0, keys: [], point: 0, dropped: "" };
-document.querySelector("#covered").addEventListener("click", () => results.covered++);
-document.querySelector("#double").addEventListener("dblclick", () => results.doubles++);
-document.querySelector("#keys").addEventListener("keydown", event => results.keys.push(event.key + ":" + event.shiftKey));
-document.querySelector("#point").addEventListener("click", () => results.point++);
-document.querySelector("#drop").addEventListener("dragover", event => event.preventDefault());
-document.querySelector("#drop").addEventListener("drop", event => {
-  event.preventDefault();
-  results.dropped = event.dataTransfer.files[0]?.name || "";
-});
-</script>`;
 
 function valueFrom<T>(result: { details?: unknown }): T {
 	const details = result.details;
@@ -88,6 +60,58 @@ function makeSession(): ToolSession {
 	};
 }
 
+interface OpenTab {
+	/** Runs page code in the tab and returns its value. */
+	run<T = unknown>(code: string, timeout?: number): Promise<T>;
+	/** Invokes the browser prelude on this tab. */
+	invoke(parameters: Record<string, unknown>): Promise<{ details?: unknown }>;
+}
+
+/** Opens `page` (HTML, or `{ url }`) in a fresh managed tab for `body`, closing the tab after. */
+async function withTab<T>(page: string | { url: string }, body: (tab: OpenTab) => Promise<T>): Promise<T> {
+	const session = makeSession();
+	const prelude = createBrowserPrelude(session);
+	const context = { session, toolCallId: `browser-${crypto.randomUUID()}` };
+	const name = `tab-${crypto.randomUUID()}`;
+	const invoke = (parameters: Record<string, unknown>) => prelude.invoke({ name, ...parameters }, context);
+	const url = typeof page === "string" ? `data:text/html,${encodeURIComponent(page)}` : page.url;
+	await invoke({ action: "open", url });
+	try {
+		return await body({
+			invoke,
+			run: async (code, timeout = 20) => valueFrom(await invoke({ action: "run", code, timeout })),
+		});
+	} finally {
+		await invoke({ action: "close", kill: true }).catch(() => undefined);
+	}
+}
+
+const runInTab = <T = unknown>(page: string | { url: string }, code: string, timeout?: number) =>
+	withTab(page, tab => tab.run<T>(code, timeout));
+
+/** Runs `body` against a raw Puppeteer page of a dedicated headless browser. */
+async function withPage(body: (page: Page) => Promise<void>): Promise<void> {
+	const browserHandle = await acquireBrowser({ kind: "headless", headless: true }, { cwd: process.cwd() });
+	if (!("browser" in browserHandle)) throw new Error("Expected a Puppeteer browser");
+	const page = await browserHandle.browser.newPage();
+	try {
+		await body(page);
+	} finally {
+		await page.close().catch(() => undefined);
+		if (browserHandle.browser.connected) await releaseBrowser(browserHandle, { kill: true });
+	}
+}
+
+/** The id of the element the text-click resolver picks among `selector`'s matches. */
+async function resolvedWinner(page: Page, selector: string): Promise<string | undefined> {
+	const handles = await page.$$(selector);
+	const winner = await resolveActionableQueryHandlerClickTarget(handles);
+	// Puppeteer's page callback type cannot name DOM globals in this test environment.
+	const id = await winner?.evaluate(el => (el as unknown as { id: string }).id);
+	await Promise.all([winner, ...handles].map(handle => handle?.dispose()));
+	return id;
+}
+
 beforeAll(async () => {
 	tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-browser-interactions-"));
 	uploadPath = path.join(tempDir, "drop-fixture.txt");
@@ -100,12 +124,9 @@ afterAll(async () => {
 	if (tempDir) await fs.rm(tempDir, { recursive: true, force: true });
 });
 
-describe.skipIf(!CHROMIUM_AVAILABLE)("browser click timeouts", () => {
+describe.skipIf(!CHROMIUM_AVAILABLE)("browser aborts", () => {
 	test("rejects promptly when a text-click candidate evaluation is aborted", async () => {
-		const browserHandle = await acquireBrowser({ kind: "headless", headless: true }, { cwd: process.cwd() });
-		if (!("browser" in browserHandle)) throw new Error("Expected a Puppeteer browser");
-		const page = await browserHandle.browser.newPage();
-		try {
+		await withPage(async page => {
 			await page.setContent('<button id="abort-candidate">Abort candidate</button>');
 			const [candidate] = await page.$$("text/Abort candidate");
 			if (!candidate) throw new Error("Expected a text-query candidate");
@@ -113,9 +134,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser click timeouts", () => {
 				Object.defineProperty(element, "closest", {
 					configurable: true,
 					value: () => {
-						// Puppeteer's page callback type cannot name DOM globals in this test environment.
-						const target = element as unknown as { dataset: { closestEntered?: string } };
-						target.dataset.closestEntered = "1";
+						(element as unknown as { dataset: { closestEntered?: string } }).dataset.closestEntered = "1";
 						return Promise.withResolvers<never>().promise;
 					},
 				});
@@ -123,46 +142,27 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser click timeouts", () => {
 
 			const controller = new AbortController();
 			const reason = new Error("candidate lookup aborted");
-			const settled = clickQueryHandlerText(
-				page,
-				"text/Abort candidate",
-				'tab.click("text/Abort candidate")',
-				5_000,
-				controller.signal,
-			).then(
-				() => ({ status: "resolved" as const }),
-				error => ({ status: "rejected" as const, error }),
+			const settled = rejectionOf(
+				clickQueryHandlerText(
+					page,
+					"text/Abort candidate",
+					'tab.click("text/Abort candidate")',
+					5_000,
+					controller.signal,
+				),
 			);
-			await page.waitForFunction(
-				() => {
-					const page = globalThis as unknown as {
-						document: { querySelector(selector: string): { dataset: { closestEntered?: string } } | null };
-					};
-					return page.document.querySelector("#abort-candidate")?.dataset.closestEntered === "1";
-				},
-				{ timeout: 1_000 },
-			);
+			await page.waitForSelector("#abort-candidate[data-closest-entered='1']", { timeout: 1_000 });
 
 			controller.abort(reason);
 			// The abort, not the lookup's 5 s deadline, ends it: only the abort carries `reason` as its cause.
-			const outcome = await settled;
-			if (outcome.status !== "rejected") throw new Error("Text-click candidate lookup resolved after abort");
-			if (!(outcome.error instanceof Error)) throw new Error("Expected candidate lookup to reject with an Error");
-			expect(outcome.error.name).toBe("AbortError");
-			expect(outcome.error.cause).toBe(reason);
-		} finally {
-			await page.close().catch(() => undefined);
-			if (browserHandle.browser.connected) await releaseBrowser(browserHandle, { kill: true });
-		}
+			const error = await settled;
+			expect(error).toBeInstanceOf(Error);
+			expect(error).toMatchObject({ name: "AbortError", cause: reason });
+		});
 	}, 30_000);
-});
 
-describe.skipIf(!CHROMIUM_AVAILABLE)("browser fill aborts", () => {
 	test("reports a rich-text replacement that was already sent when the fill is aborted", async () => {
-		const browserHandle = await acquireBrowser({ kind: "headless", headless: true }, { cwd: process.cwd() });
-		if (!("browser" in browserHandle)) throw new Error("Expected a Puppeteer browser");
-		const page = await browserHandle.browser.newPage();
-		try {
+		await withPage(async page => {
 			await page.setContent('<div id="editor" contenteditable>old text</div>');
 			const editor = await page.$("#editor");
 			if (!editor) throw new Error("Expected the editor");
@@ -182,20 +182,17 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser fill aborts", () => {
 			expect(error.progress).toContain("replacement text was already sent");
 			expect(error.cause).toBe(reason);
 			expect(await editor.evaluate(el => el.textContent)).toBe("new text");
-		} finally {
-			await page.close().catch(() => undefined);
-			if (browserHandle.browser.connected) await releaseBrowser(browserHandle, { kill: true });
-		}
+		});
 	}, 30_000);
 });
 
 describe.skipIf(!CHROMIUM_AVAILABLE)("browser input cut off mid-gesture", () => {
 	// `blockNow(ms)` blocks the page's main thread in its own script right after the current call answers; with
 	// `blockMs` set, the next mousedown or keydown handler blocks instead. Either way omp's input waits on the page
-	// for BLOCK_MS, past the 2 s per-op ceiling of a BLOCKED_CELL_S cell (`resolveOpTimeouts`: the budget less 1 s),
+	// for BLOCK_MS, past the 1 s per-op ceiling of a BLOCKED_CELL_S cell (`resolveOpTimeouts`: the budget less 1 s),
 	// and the cell's cleanup returns once the page answers, inside that budget.
-	const BLOCKED_CELL_S = 3;
-	const BLOCK_MS = 2_500;
+	const BLOCKED_CELL_S = 2;
+	const BLOCK_MS = 1_500;
 	const gestureHtml = `<!doctype html>
 <button id="target" style="position:absolute;left:20px;top:20px;width:120px;height:40px">Target</button>
 <div id="from" style="position:absolute;left:20px;top:100px;width:60px;height:60px"></div>
@@ -214,59 +211,43 @@ addEventListener("keyup", event => log.push("keyup:" + event.key), true);
 	// Input a cut-off call would still have sent arrives within a few round trips of the page answering; the
 	// page's log is read after that, as the user's next look at the page would be.
 	const readLog = "await wait(500); return await tab.evaluate(() => window.log);";
+	const blockNextInput = `await tab.evaluate(() => { window.blockMs = ${BLOCK_MS}; });`;
+	const attempt = (call: string) =>
+		`try { await ${call}; return "done"; } catch (error) { return error instanceof Error ? error.message : String(error); }`;
+	const withGestureTab = (body: (run: OpenTab["run"]) => Promise<void>) => withTab(gestureHtml, tab => body(tab.run));
 
 	// A tab held open for the whole describe keeps its browser alive, so closing each test's tab does not shut
 	// Chromium down for the next test to relaunch.
-	const keeperTab = `gesture-keeper-${crypto.randomUUID()}`;
-	let closeKeeper = async (): Promise<unknown> => undefined;
+	const keeper = Promise.withResolvers<void>();
+	let keeperClosed: Promise<unknown> = Promise.resolve();
 	beforeAll(async () => {
-		const session = makeSession();
-		const prelude = createBrowserPrelude(session);
-		const context = { session, toolCallId: "gesture-keeper" };
-		await prelude.invoke({ action: "open", name: keeperTab, url: "about:blank" }, context);
-		closeKeeper = () => prelude.invoke({ action: "close", name: keeperTab, kill: true }, context);
+		const opened = Promise.withResolvers<void>();
+		keeperClosed = withTab("", async () => {
+			opened.resolve();
+			await keeper.promise;
+		}).catch(() => undefined);
+		await opened.promise;
 	});
 	afterAll(async () => {
-		await closeKeeper().catch(() => undefined);
+		keeper.resolve();
+		await keeperClosed;
 	});
 
-	async function withGestureTab(
-		toolCallId: string,
-		body: (run: (code: string, timeout?: number) => Promise<unknown>) => Promise<void>,
-	): Promise<void> {
-		const session = makeSession();
-		const prelude = createBrowserPrelude(session);
-		const context = { session, toolCallId };
-		const tabName = `${toolCallId}-${crypto.randomUUID()}`;
-		await prelude.invoke(
-			{ action: "open", name: tabName, url: `data:text/html,${encodeURIComponent(gestureHtml)}` },
-			context,
-		);
-		try {
-			await body(async (code, timeout = 10) =>
-				valueFrom<unknown>(await prelude.invoke({ action: "run", name: tabName, code, timeout }, context)),
-			);
-		} finally {
-			await prelude.invoke({ action: "close", name: tabName, kill: true }, context).catch(() => undefined);
-		}
-	}
-	const attempt = (call: string) =>
-		`try { await ${call}; return "done"; } catch (error) { return error instanceof Error ? error.message : String(error); }`;
-
 	test("a click that timed out on a page busy in its own script does not click its target once the page answers", async () => {
-		await withGestureTab("late-click", async run => {
-			const outcome = await run(
-				`await tab.evaluate(() => blockNow(${BLOCK_MS})); ${attempt("tab.clickAt(80, 40)")}`,
-				BLOCKED_CELL_S,
-			);
-			expect(outcome).toMatch(/^tab\.clickAt\(\) timed out after \d+ms/);
+		await withGestureTab(async run => {
+			expect(
+				await run(
+					`await tab.evaluate(() => blockNow(${BLOCK_MS})); ${attempt("tab.clickAt(80, 40)")}`,
+					BLOCKED_CELL_S,
+				),
+			).toMatch(/^tab\.clickAt\(\) timed out after \d+ms/);
 			// The press was already on its way; it is released off the target, so the button never sees a click.
 			expect(await run(readLog)).toEqual(["down", "up"]);
 		});
 	}, 40_000);
 
 	test("an already-dispatched release can click after timeout, but no later click in the sequence is sent", async () => {
-		await withGestureTab("cut-release", async run => {
+		await withGestureTab(async run => {
 			await run(`await tab.evaluate(() => { window.blockUpMs = ${BLOCK_MS}; });`);
 			expect(await run(attempt("tab.clickAt(80, 40, { count: 2 })"), BLOCKED_CELL_S)).toMatch(
 				/^tab\.clickAt\(\) timed out after \d+ms/,
@@ -277,16 +258,31 @@ addEventListener("keyup", event => log.push("keyup:" + event.key), true);
 		});
 	}, 40_000);
 
-	test("a drag cut off with the button down releases it off the page, so the next click works", async () => {
-		await withGestureTab("cut-drag", async run => {
-			await run(`await tab.evaluate(() => { window.blockMs = ${BLOCK_MS}; });`);
-			expect(await run(attempt(`tab.drag("#from", "#to")`), BLOCKED_CELL_S)).toMatch(
-				/^tab\.drag\(\) timed out after \d+ms/,
-			);
-			expect(await run(readLog)).toEqual(["down", "up"]);
-			expect(await run(attempt(`tab.click("#target")`))).toBe("done");
-		});
-	}, 40_000);
+	test.each([
+		[
+			"a drag cut off with the button down",
+			attempt(`tab.drag("#from", "#to")`),
+			/^tab\.drag\(\) timed out after \d+ms/,
+			`tab.click("#target")`,
+		],
+		[
+			"a tab.mouseDown whose own deadline passed, caught by the code,",
+			`await tab.mouseMove(80, 40); ${attempt("tab.mouseDown()")}`,
+			/^tab\.mouseDown\(\) timed out after \d+ms/,
+			"tab.mouseDown()",
+		],
+	])(
+		"%s releases the button, so the next press works",
+		async (_label, code, timedOut, next) => {
+			await withGestureTab(async run => {
+				await run(blockNextInput);
+				expect(await run(code, BLOCKED_CELL_S)).toMatch(timedOut);
+				expect(await run(readLog)).toEqual(["down", "up"]);
+				expect(await run(attempt(next))).toBe("done");
+			});
+		},
+		40_000,
+	);
 
 	test.each([
 		["tab.press", `tab.press("Shift+a")`, "Shift"],
@@ -295,8 +291,8 @@ addEventListener("keyup", event => log.push("keyup:" + event.key), true);
 	])(
 		"a key combo through %s cut off with its modifier down sends no further key and releases the modifier",
 		async (_label, call, modifier) => {
-			await withGestureTab("cut-press", async run => {
-				await run(`await tab.evaluate(() => { window.blockMs = ${BLOCK_MS}; });`);
+			await withGestureTab(async run => {
+				await run(blockNextInput);
 				expect(await run(attempt(call), BLOCKED_CELL_S)).toMatch(/ timed out after \d+ms/);
 				expect(await run(readLog)).toEqual([`keydown:${modifier}`, `keyup:${modifier}`]);
 			});
@@ -304,19 +300,10 @@ addEventListener("keyup", event => log.push("keyup:" + event.key), true);
 		40_000,
 	);
 
-	test("a tab.mouseDown whose own deadline passed, caught by the code, still releases the button", async () => {
-		await withGestureTab("caught-down", async run => {
-			await run(`await tab.evaluate(() => { window.blockMs = ${BLOCK_MS}; });`);
-			expect(await run(`await tab.mouseMove(80, 40); ${attempt("tab.mouseDown()")}`, BLOCKED_CELL_S)).toMatch(
-				/^tab\.mouseDown\(\) timed out after \d+ms/,
-			);
-			expect(await run(readLog)).toEqual(["down", "up"]);
-			expect(await run(attempt("tab.mouseDown()"))).toBe("done");
-		});
-	}, 40_000);
-
-	test("a drag refused because the button is already held leaves that hold alone", async () => {
-		await withGestureTab("held-drag", async run => {
+	test("refuses a drag while the button is held (leaving the hold alone) and a click count below one", async () => {
+		await withGestureTab(async run => {
+			expect(await run(attempt("tab.clickAt(80, 40, { count: 0 })"))).toContain("positive number of times");
+			expect(await run(readLog)).toEqual([]);
 			await run("await tab.mouseMove(80, 40); await tab.mouseDown();");
 			expect(await run(attempt(`tab.drag("#from", "#to")`))).toContain("'left' is already pressed");
 			expect(await run(readLog)).toEqual(["down"]);
@@ -324,15 +311,8 @@ addEventListener("keyup", event => log.push("keyup:" + event.key), true);
 		});
 	}, 40_000);
 
-	test("a click count below one is refused before anything is sent", async () => {
-		await withGestureTab("zero-clicks", async run => {
-			expect(await run(attempt("tab.clickAt(80, 40, { count: 0 })"))).toContain("positive number of times");
-			expect(await run(readLog)).toEqual([]);
-		});
-	}, 40_000);
-
 	test("a run that times out holding tab.mouseDown releases the button off its target", async () => {
-		await withGestureTab("held-timeout", async run => {
+		await withGestureTab(async run => {
 			const timedOut = await run(
 				"await tab.mouseMove(80, 40); await tab.mouseDown(); await new Promise(() => {});",
 				2,
@@ -345,27 +325,14 @@ addEventListener("keyup", event => log.push("keyup:" + event.key), true);
 		});
 	}, 40_000);
 });
+
 describe.skipIf(!CHROMIUM_AVAILABLE)("browser interaction parity", () => {
 	test("clicks and drags a wrapped link on its visible fragment, not its paragraph, on puppeteer and Tern", async () => {
-		const session = makeSession();
-		const prelude = createBrowserPrelude(session);
-		const context = { session, toolCallId: "browser-wrapped-link" };
-		const tabName = `wrapped-${crypto.randomUUID()}`;
 		const wrappedHtml = `<!doctype html><p id="para" style="width:33ch;font:16px/20px monospace;margin:0">aaaaaaaaaaaaaaaaaaaaaaa <a id="link" href="#">wrapped link</a> bbbbbbbbbbbbbbbbbbbbbbbbbbbb</p>
 <script>window.clicked = []; document.addEventListener("click", event => { clicked.push(event.target.id); event.preventDefault(); });</script>`;
-		await prelude.invoke(
-			{ action: "open", name: tabName, url: `data:text/html,${encodeURIComponent(wrappedHtml)}` },
-			context,
-		);
-		try {
-			const result = await prelude.invoke(
-				{
-					action: "run",
-					name: tabName,
-					// The Tern page kit is plain page script, so its aim point is checked on this page.
-					code: `const fragments = await tab.evaluate(() => document.querySelector("#link").getClientRects().length);
+		const code = `const fragments = await tab.evaluate(() => document.querySelector("#link").getClientRects().length);
 await tab.click("#link");
-await tab.evaluate(${JSON.stringify(`(function () {\n${TERN_KIT_SOURCE}\n})()`)});
+${INSTALL_TERN_KIT}
 const ternHit = await tab.evaluate(async () => {
 	const target = await globalThis.__ompTernKit.target({ engine: "css", query: "#link" }, "click");
 	return target.ok ? document.elementFromPoint(target.x, target.y)?.id : target.reason;
@@ -376,26 +343,16 @@ await tab.evaluate(() => {
 	document.addEventListener("mousedown", event => window.dragStarts.push(event.target.id), true);
 });
 await tab.drag("#link", { x: 200, y: 100, css: true });
-return { fragments, clicked, ternHit, dragStarts: await tab.evaluate(() => window.dragStarts) };`,
-					timeout: 15,
-				},
-				context,
-			);
-			expect(valueFrom<unknown>(result)).toEqual({
-				fragments: 2,
-				clicked: ["link"],
-				ternHit: "link",
-				dragStarts: ["link"],
-			});
-		} finally {
-			await prelude.invoke({ action: "close", name: tabName, kill: true }, context).catch(() => undefined);
-		}
+return { fragments, clicked, ternHit, dragStarts: await tab.evaluate(() => window.dragStarts) };`;
+		expect(await runInTab(wrappedHtml, code)).toEqual({
+			fragments: 2,
+			clicked: ["link"],
+			ternHit: "link",
+			dragStarts: ["link"],
+		});
 	}, 30_000);
+
 	test("clicks a shadow button through its own slotted content, still refusing a real overlay, on puppeteer and Tern", async () => {
-		const session = makeSession();
-		const prelude = createBrowserPrelude(session);
-		const context = { session, toolCallId: "browser-slotted-button" };
-		const tabName = `slotted-${crypto.randomUUID()}`;
 		// The slotted icon fills the button's centre, so the hit test lands on light-DOM content the button renders.
 		const slottedHtml = `<!doctype html><slot-button id="open"><span style="display:inline-flex;width:40px;height:40px">x</span></slot-button>
 <slot-button id="covered"><span style="display:inline-flex;width:40px;height:40px">x</span></slot-button>
@@ -410,18 +367,9 @@ customElements.define("slot-button", class extends HTMLElement {
 window.clicked = [];
 document.addEventListener("click", event => clicked.push(event.composedPath().find(node => node.localName === "button")?.id));
 </script>`;
-		await prelude.invoke(
-			{ action: "open", name: tabName, url: `data:text/html,${encodeURIComponent(slottedHtml)}` },
-			context,
-		);
-		try {
-			const result = await prelude.invoke(
-				{
-					action: "run",
-					name: tabName,
-					code: `const open = await tab.click("pierce/#open-inner").then(() => "clicked", error => error.message);
+		const code = `const open = await tab.click("pierce/#open-inner").then(() => "clicked", error => error.message);
 const covered = await tab.click("pierce/#covered-inner").then(() => "clicked", error => error.message);
-await tab.evaluate(${JSON.stringify(`(function () {\n${TERN_KIT_SOURCE}\n})()`)});
+${INSTALL_TERN_KIT}
 const tern = await tab.evaluate(async () => {
 	const aim = async query => {
 		const target = await globalThis.__ompTernKit.target({ engine: "pierce", query }, "click");
@@ -429,46 +377,20 @@ const tern = await tab.evaluate(async () => {
 	};
 	return { open: await aim("#open-inner"), covered: await aim("#covered-inner") };
 });
-return { open, covered, clicked: await tab.evaluate(() => window.clicked), tern };`,
-					timeout: 15,
-				},
-				context,
-			);
-			expect(valueFrom<unknown>(result)).toEqual({
-				open: "clicked",
-				covered: 'tab.click("pierce/#covered-inner") blocked: covered by <div#overlay>',
-				clicked: ["open-inner"],
-				tern: { open: "ok", covered: "<div#overlay>" },
-			});
-		} finally {
-			await prelude.invoke({ action: "close", name: tabName, kill: true }, context).catch(() => undefined);
-		}
+return { open, covered, clicked: await tab.evaluate(() => window.clicked), tern };`;
+		expect(await runInTab(slottedHtml, code)).toEqual({
+			open: "clicked",
+			covered: 'tab.click("pierce/#covered-inner") blocked: covered by <div#overlay>',
+			clicked: ["open-inner"],
+			tern: { open: "ok", covered: "<div#overlay>" },
+		});
 	}, 30_000);
+
 	test("refuses to fill or type into a disabled or read-only field", async () => {
-		const session = makeSession();
-		const prelude = createBrowserPrelude(session);
-		const tabName = `locked-${crypto.randomUUID()}`;
 		const lockedHtml = `<!doctype html><input id="locked" disabled value="kept"><input id="fixed" readonly value="kept">
 <input id="locksOnFocus" value="kept" onfocus="this.readOnly = true"><input id="disablesOnFocus" onfocus="this.disabled = true">
 <input id="other">`;
-		const context = { session, toolCallId: "browser-locked" };
-		await prelude.invoke(
-			{ action: "open", name: tabName, url: `data:text/html,${encodeURIComponent(lockedHtml)}` },
-			context,
-		);
-		try {
-			const result = await prelude.invoke(
-				{
-					action: "run",
-					name: tabName,
-					code: `const attempt = async action => {
-	try {
-		await action();
-		return "ok";
-	} catch (error) {
-		return error instanceof Error ? error.message : String(error);
-	}
-};
+		const code = `const attempt = action => action().then(() => "ok", error => error.message);
 await tab.focus("#other");
 return {
 	fillDisabled: await attempt(() => tab.fill("#locked", "typed")),
@@ -480,31 +402,21 @@ return {
 	fixed: await tab.value("#fixed"),
 	lockedOnFocus: await tab.value("#locksOnFocus"),
 	other: await tab.value("#other"),
-};`,
-					timeout: 25,
-				},
-				context,
-			);
-			expect(valueFrom<Record<string, string>>(result)).toEqual({
-				fillDisabled: "Cannot fill a disabled element",
-				fillReadOnly: "Cannot fill a read-only element",
-				typeDisabled: "Cannot type into a disabled element",
-				fillLockedOnFocus: "Cannot fill a read-only element",
-				typeDisabledOnFocus: "Cannot type into a disabled element",
-				locked: "kept",
-				fixed: "kept",
-				lockedOnFocus: "kept",
-				other: "",
-			});
-		} finally {
-			await prelude.invoke({ action: "close", name: tabName, kill: true }, context).catch(() => undefined);
-		}
+};`;
+		expect(await runInTab(lockedHtml, code, 25)).toEqual({
+			fillDisabled: "Cannot fill a disabled element",
+			fillReadOnly: "Cannot fill a read-only element",
+			typeDisabled: "Cannot type into a disabled element",
+			fillLockedOnFocus: "Cannot fill a read-only element",
+			typeDisabledOnFocus: "Cannot type into a disabled element",
+			locked: "kept",
+			fixed: "kept",
+			lockedOnFocus: "kept",
+			other: "",
+		});
 	}, 40_000);
 
 	test("refuses keys and drags aimed at a control a modal dialog covers, on puppeteer and Tern", async () => {
-		const session = makeSession();
-		const prelude = createBrowserPrelude(session);
-		const tabName = `modal-${crypto.randomUUID()}`;
 		// The dialog's button takes focus when it opens; a key meant for the field behind it activated that button.
 		// Without a modal dialog keys keep going where focus goes: a field under a banner, a board under a HUD, a
 		// field whose focus handler opens a picker over it. A drag to an element off screen does not scroll its start away.
@@ -521,18 +433,8 @@ window.received = [];
 for (const type of ["keydown", "click", "input", "mousedown", "dragstart"]) document.addEventListener(type, event => received.push(type + ":" + event.target.id), true);
 document.querySelector("#date").addEventListener("focus", () => { document.querySelector("#pop").hidden = false; document.querySelector("#popin").focus(); });
 </script>`;
-		const context = { session, toolCallId: "browser-modal-cover" };
-		await prelude.invoke(
-			{ action: "open", name: tabName, url: `data:text/html,${encodeURIComponent(modalHtml)}` },
-			context,
-		);
-		try {
-			const result = await prelude.invoke(
-				{
-					action: "run",
-					name: tabName,
-					code: `const attempt = action => action().then(() => "sent", error => error.message);
-await tab.evaluate(${JSON.stringify(`(function () {\n${TERN_KIT_SOURCE}\n})()`)});
+		const code = `const attempt = action => action().then(() => "sent", error => error.message);
+${INSTALL_TERN_KIT}
 const aim = (query, actions) => tab.evaluate(async (query, actions) => {
 	const aims = {};
 	for (const action of actions) {
@@ -580,120 +482,105 @@ const refused = {
 	drag: await attempt(() => tab.drag("#src", "#dst")),
 };
 const tern = await aim("#name", ["fill", "type", "press"]);
-return { ...refused, received: await tab.evaluate(() => window.received), name: await tab.value("#name"), tern };`,
-					timeout: 30,
-				},
-				context,
-			);
-			expect(valueFrom<unknown>(result)).toEqual({
-				disabledPress: 'tab.press("Enter", { selector: "#off" }) blocked: the element is disabled',
-				banner: {
-					fill: "sent",
-					press: "sent",
-					value: "kept",
-					board: "sent",
-					picker: "sent",
-					picked: "abc",
-					tern: { under: { fill: "ok", press: "ok" }, board: { press: "ok" }, date: { type: "ok" } },
-				},
-				offscreenPressScrolled: false,
-				farDrag: "sent",
-				farDragMisses: [],
-				fill: 'tab.fill("#name") blocked: covered by <dialog#modal>',
-				type: 'tab.type("#name") blocked: covered by <dialog#modal>',
-				press: 'tab.press("Enter", { selector: "#name" }) blocked: covered by <dialog#modal>',
-				handleFill: "handle.fill() blocked: covered by <dialog#modal>",
-				handleType: "handle.type() blocked: covered by <dialog#modal>",
-				handlePress: "handle.press() blocked: covered by <dialog#modal>",
-				frameFill: 'frame.fill("#deep") blocked: covered by <dialog#framed>',
-				framePress: 'frame.press("Enter", { selector: "#deep" }) blocked: covered by <dialog#framed>',
-				drag: 'tab.drag() from "#src" blocked: covered by <dialog#modal>',
-				received: [],
-				name: "",
-				tern: { fill: "<dialog#modal>", type: "<dialog#modal>", press: "<dialog#modal>" },
-			});
-		} finally {
-			await prelude.invoke({ action: "close", name: tabName, kill: true }, context).catch(() => undefined);
-		}
+return { ...refused, received: await tab.evaluate(() => window.received), name: await tab.value("#name"), tern };`;
+		expect(await runInTab(modalHtml, code, 30)).toEqual({
+			disabledPress: 'tab.press("Enter", { selector: "#off" }) blocked: the element is disabled',
+			banner: {
+				fill: "sent",
+				press: "sent",
+				value: "kept",
+				board: "sent",
+				picker: "sent",
+				picked: "abc",
+				tern: { under: { fill: "ok", press: "ok" }, board: { press: "ok" }, date: { type: "ok" } },
+			},
+			offscreenPressScrolled: false,
+			farDrag: "sent",
+			farDragMisses: [],
+			fill: 'tab.fill("#name") blocked: covered by <dialog#modal>',
+			type: 'tab.type("#name") blocked: covered by <dialog#modal>',
+			press: 'tab.press("Enter", { selector: "#name" }) blocked: covered by <dialog#modal>',
+			handleFill: "handle.fill() blocked: covered by <dialog#modal>",
+			handleType: "handle.type() blocked: covered by <dialog#modal>",
+			handlePress: "handle.press() blocked: covered by <dialog#modal>",
+			frameFill: 'frame.fill("#deep") blocked: covered by <dialog#framed>',
+			framePress: 'frame.press("Enter", { selector: "#deep" }) blocked: covered by <dialog#framed>',
+			drag: 'tab.drag() from "#src" blocked: covered by <dialog#modal>',
+			received: [],
+			name: "",
+			tern: { fill: "<dialog#modal>", type: "<dialog#modal>", press: "<dialog#modal>" },
+		});
 	});
 
 	test("guards covered clicks and drives keyboard, pointer, drop-zone, checked-state, and highlight interactions", async () => {
-		const session = makeSession();
-		const prelude = createBrowserPrelude(session);
-		const invoke = (parameters: unknown) =>
-			prelude.invoke(parameters, { session, toolCallId: "browser-interactions" });
-		const call = async (method: string, args: unknown[] = []): Promise<unknown> => {
-			const result = await invoke({ action: "call", name: TAB_NAME, chain: [{ method, args }] });
-			return valueFrom<unknown>(result);
-		};
+		const html = `<!doctype html>
+<style>
+body { margin: 0; font: 16px sans-serif; }
+#covered { position: absolute; left: 20px; top: 20px; width: 140px; height: 48px; }
+#overlay { position: fixed; left: 20px; top: 20px; width: 140px; height: 48px; z-index: 10; }
+#point { position: absolute; left: 300px; top: 20px; width: 100px; height: 50px; }
+#drop, #highlight { margin-top: 100px; width: 180px; height: 50px; border: 1px solid black; }
+</style>
+<button id="covered">Covered target</button><div id="overlay"></div>
+<label><input id="check" type="checkbox"> Toggle</label>
+<button id="double">Double</button><input id="keys">
+<button id="point">Point</button><div id="drop">Drop zone</div><div id="highlight">Highlight</div>
+<script>
+window.results = { covered: 0, doubles: 0, keys: [], point: 0, dropped: "" };
+document.querySelector("#covered").addEventListener("click", () => results.covered++);
+document.querySelector("#double").addEventListener("dblclick", () => results.doubles++);
+document.querySelector("#keys").addEventListener("keydown", event => results.keys.push(event.key + ":" + event.shiftKey));
+document.querySelector("#point").addEventListener("click", () => results.point++);
+document.querySelector("#drop").addEventListener("dragover", event => event.preventDefault());
+document.querySelector("#drop").addEventListener("drop", event => {
+  event.preventDefault();
+  results.dropped = event.dataTransfer.files[0]?.name || "";
+});
+</script>`;
+		await withTab(html, async ({ run, invoke }) => {
+			const call = async (method: string, ...args: unknown[]) =>
+				valueFrom<unknown>(await invoke({ action: "call", chain: [{ method, args }] }));
+			expect(await run(`return await tab.click("#covered").then(() => "clicked", error => error.message);`)).toBe(
+				'tab.click("#covered") blocked: covered by <div#overlay>',
+			);
+			await call("evaluate", "document.querySelector('#overlay').remove()");
+			await call("click", "#covered");
 
-		await invoke({
-			action: "open",
-			name: TAB_NAME,
-			url: `data:text/html,${encodeURIComponent(html)}`,
-		});
-		try {
-			const blocked = await invoke({
-				action: "run",
-				name: TAB_NAME,
-				code: `try {
-	await tab.click("#covered");
-	return "clicked";
-} catch (error) {
-	return error instanceof Error ? error.message : String(error);
-}`,
-				timeout: 10,
-			});
-			expect(valueFrom<string>(blocked)).toBe('tab.click("#covered") blocked: covered by <div#overlay>');
-			await call("evaluate", ["document.querySelector('#overlay').remove()"]);
-			await call("click", ["#covered"]);
+			await call("check", "#check");
+			await call("check", "#check");
+			expect(await call("evaluate", "document.querySelector('#check').checked")).toBe(true);
+			await call("uncheck", "#check");
+			await call("uncheck", "#check");
+			expect(await call("evaluate", "document.querySelector('#check').checked")).toBe(false);
 
-			await call("check", ["#check"]);
-			await call("check", ["#check"]);
-			expect(await call("evaluate", ["document.querySelector('#check').checked"])).toBe(true);
-			await call("uncheck", ["#check"]);
-			await call("uncheck", ["#check"]);
-			expect(await call("evaluate", ["document.querySelector('#check').checked"])).toBe(false);
+			await call("dblclick", "#double");
+			await call("focus", "#keys");
+			await call("keyDown", "Shift");
+			await call("press", "a");
+			await call("keyUp", "Shift");
+			await call("clickAt", 350, 45);
+			await call("uploadFile", "#drop", uploadPath);
 
-			await call("dblclick", ["#double"]);
-			await call("focus", ["#keys"]);
-			await call("keyDown", ["Shift"]);
-			await call("press", ["a"]);
-			await call("keyUp", ["Shift"]);
-			await call("clickAt", [350, 45]);
-			await call("uploadFile", ["#drop", uploadPath]);
-
-			const highlight = await invoke({
-				action: "run",
-				name: TAB_NAME,
-				code: `const pending = tab.highlight("#highlight", { duration: 1000 });
-// The overlay is injected asynchronously and removed once the helper's
-// host-side hold elapses, so wait for the node instead of sampling the count.
+			// The overlay is injected asynchronously and removed once the helper's host-side hold elapses, so wait for
+			// the node instead of sampling the count.
+			const highlight = await run(`const pending = tab.highlight("#highlight", { duration: 1000 });
 await tab.waitForSelector("[data-omp-highlight-overlay]", { timeout: 5000 });
 const during = await tab.evaluate(() => document.querySelectorAll("[data-omp-highlight-overlay]").length);
 await pending;
 const after = await tab.evaluate(() => document.querySelectorAll("[data-omp-highlight-overlay]").length);
-return { during, after };`,
-			});
-			expect(valueFrom<{ during: number; after: number }>(highlight)).toEqual({ during: 1, after: 0 });
-
-			const results = await call("evaluate", ["window.results"]);
-			expect(results).toMatchObject({
+return { during, after };`);
+			expect(highlight).toEqual({ during: 1, after: 0 });
+			expect(await call("evaluate", "window.results")).toMatchObject({
 				covered: 1,
 				doubles: 1,
 				keys: ["Shift:true", "a:true"],
 				point: 1,
 				dropped: "drop-fixture.txt",
 			});
-		} finally {
-			await invoke({ action: "close", name: TAB_NAME, kill: true }).catch(() => undefined);
-		}
+		});
 	}, 30_000);
 
 	test("selects options by explicit label, value, or index while preserving string matching and failed selections", async () => {
-		const session = makeSession();
-		const prelude = createBrowserPrelude(session);
-		const context = { session, toolCallId: "browser-select" };
 		const selectHtml = `<!doctype html>
 <select id="country"><option value="">Choose…</option><option value="us">United States</option><option value="ca">Canada</option></select>
 <select id="size"><option value="m">Large</option><option value="Large">Extra large</option></select>
@@ -709,16 +596,7 @@ window.resetSwap = () => { document.querySelector("#swap").innerHTML = '<option 
 resetSwap();
 document.querySelector("#swap").addEventListener("change", event => { event.target.innerHTML = '<option value="z" selected>Z</option>'; });
 </script>`;
-		await prelude.invoke(
-			{ action: "open", name: SELECT_TAB_NAME, url: `data:text/html,${encodeURIComponent(selectHtml)}` },
-			context,
-		);
-		try {
-			const result = await prelude.invoke(
-				{
-					action: "run",
-					name: SELECT_TAB_NAME,
-					code: `const byLabel = await tab.select("#country", "United States");
+		const code = `const byLabel = await tab.select("#country", "United States");
 const afterLabel = await tab.value("#country");
 const byValue = await tab.select("#country", "ca");
 const handle = await tab.waitFor("#country");
@@ -740,7 +618,7 @@ const afterReset = await tab.value("#jump");
 await tab.evaluate(() => resetSwap());
 const swapped = await tab.select("#swap", { value: "b" });
 await tab.evaluate(() => resetSwap());
-await tab.evaluate(${JSON.stringify(`(function () {\n${TERN_KIT_SOURCE}\n})()`)});
+${INSTALL_TERN_KIT}
 const ternSwapped = await tab.evaluate(() => globalThis.__ompTernKit.select({ engine: "css", query: "#swap" }, [{ value: "b" }]));
 const explicitLabel = await tab.select("#size", { label: "Large" });
 const explicitValue = await tab.select("#size", { value: "Large" });
@@ -761,12 +639,10 @@ return {
 	explicitLabel, explicitValue, firstIndex, laterIndex, mixed, fullLabel, invalid, valueDoesNotMatchLabel, missingIndex, invalidOnMissing,
 	afterInvalid: await tab.value("#country"), afterInvalidValue: await tab.value("#size"),
 	eventsBefore, eventsAfter: await tab.evaluate(() => window.selectEvents),
-};`,
-					timeout: 20,
-				},
-				context,
-			);
-			expect(valueFrom<Record<string, unknown>>(result)).toEqual({
+};`;
+		await withTab(selectHtml, async ({ run, invoke }) => {
+			const selection = await run<Record<string, unknown> & { eventsBefore: string[]; eventsAfter: string[] }>(code);
+			expect(selection).toEqual({
 				byLabel: ["us"],
 				afterLabel: "us",
 				byValue: ["ca"],
@@ -803,49 +679,24 @@ return {
 				eventsBefore: expect.any(Array),
 				eventsAfter: expect.any(Array),
 			});
-			const selection = valueFrom<{ eventsBefore: string[]; eventsAfter: string[] }>(result);
 			expect(selection.eventsAfter).toEqual(selection.eventsBefore);
-			expect(selection.eventsBefore).toEqual(
-				[
-					"country",
-					"country",
-					"country",
-					"size",
-					"size",
-					"country",
-					"country",
-					"extras",
-					"jump",
-					"jump",
-					"swap",
-					"swap",
-					"size",
-					"size",
-					"country",
-					"country",
-					"extras",
-					"extras",
-				].flatMap(id => [`input:${id}`, `change:${id}`]),
-			);
+			const changed =
+				"country country country size size country country extras jump jump swap swap size size country country extras extras";
+			expect(selection.eventsBefore).toEqual(changed.split(" ").flatMap(id => [`input:${id}`, `change:${id}`]));
 
 			// cmux tabs run the same rules in their injected page script; replay it in this page.
+			const evaluate = async (script: unknown) =>
+				valueFrom<unknown>(await invoke({ action: "call", chain: [{ method: "evaluate", args: [script] }] }));
 			const cmux = new CmuxTab({
 				client: {
 					request: async (method: string, params: { script?: string }) => {
 						expect(method).toBe("browser.eval");
-						const evaluated = await prelude.invoke(
-							{ action: "call", name: SELECT_TAB_NAME, chain: [{ method: "evaluate", args: [params.script] }] },
-							context,
-						);
-						return { value: valueFrom<unknown>(evaluated) };
+						return { value: await evaluate(params.script) };
 					},
 				} as never,
 				surfaceId: "select",
 			});
-			await prelude.invoke(
-				{ action: "call", name: SELECT_TAB_NAME, chain: [{ method: "evaluate", args: ["resetSwap()"] }] },
-				context,
-			);
+			await evaluate("resetSwap()");
 			expect({
 				byLabel: await cmux.elementHandle("#size").select({ label: "Large" }),
 				stringLabel: await cmux.select("#country", "United States"),
@@ -869,166 +720,97 @@ return {
 				swapped: ["z"],
 				primitives: ["2", "true"],
 			});
-			const beforeRefusal = await cmux.evaluate<string, []>("JSON.stringify(window.selectEvents)");
+			const events = () => cmux.evaluate<string, []>("JSON.stringify(window.selectEvents)");
+			const beforeRefusal = await events();
 			const noMatch = await cmux
 				.select("#country", { value: "us" }, { label: "Mexico" })
 				.catch((error: Error) => error.message);
 			expect(noMatch).toContain('No <select> option matches {"label":"Mexico"}');
 			expect(await cmux.value("#country")).toBe("ca");
-			expect(await cmux.evaluate<string, []>("JSON.stringify(window.selectEvents)")).toBe(beforeRefusal);
+			expect(await events()).toBe(beforeRefusal);
 
-			const ternCases = [
-				{ selector: "#size", options: [{ label: "Large" }], expected: ["m"] },
-				{ selector: "#size", options: [{ value: "Large" }], expected: ["Large"] },
-				{ selector: "#country", options: [{ index: 0 }], expected: [""] },
-				{ selector: "#country", options: [{ index: 2 }], expected: ["ca"] },
-				{
-					selector: "#extras",
-					options: ["Cheese", { value: "ham" }, { index: 2 }],
-					expected: ["cheese", "ham", "olives"],
-				},
-				{ selector: "#extras", options: [{ label: "Priority boarding + $15" }], expected: ["priority"] },
-				{ selector: "#extras", options: [2, true], expected: ["2", "true"] },
-			];
+			const ternSelect = (selector: string, options: unknown[], coercePrimitives = false) =>
+				cmux.evaluate<string[], []>(
+					`globalThis.__ompTernKit.select(${JSON.stringify({ engine: "css", query: selector })}, ${JSON.stringify(normalizeSelectOptions(options, { coercePrimitives }))})`,
+				);
 			await cmux.evaluate(`(function () {\n${TERN_KIT_SOURCE}\n})()`);
-			for (const { selector, options, expected } of ternCases) {
-				const choices = normalizeSelectOptions(options, { coercePrimitives: true });
-				expect(
-					await cmux.evaluate<string[], []>(
-						`globalThis.__ompTernKit.select(${JSON.stringify({ engine: "css", query: selector })}, ${JSON.stringify(choices)})`,
-					),
-				).toEqual(expected);
+			for (const [selector, options, expected] of [
+				["#size", [{ label: "Large" }], ["m"]],
+				["#size", [{ value: "Large" }], ["Large"]],
+				["#country", [{ index: 0 }], [""]],
+				["#country", [{ index: 2 }], ["ca"]],
+				["#extras", ["Cheese", { value: "ham" }, { index: 2 }], ["cheese", "ham", "olives"]],
+				["#extras", [{ label: "Priority boarding + $15" }], ["priority"]],
+				["#extras", [2, true], ["2", "true"]],
+			] as const) {
+				expect(await ternSelect(selector, [...options], true)).toEqual([...expected]);
 			}
-			const ternBefore = await cmux.evaluate<string, []>("JSON.stringify(window.selectEvents)");
-			const ternMissing = normalizeSelectOptions([{ value: "us" }, { value: "Canada" }]);
-			const ternRefusal = await cmux
-				.evaluate(
-					`globalThis.__ompTernKit.select({ engine: "css", query: "#country" }, ${JSON.stringify(ternMissing)})`,
-				)
-				.catch((error: Error) => error.message);
+			const ternBefore = await events();
+			const ternRefusal = await ternSelect("#country", [{ value: "us" }, { value: "Canada" }]).catch(
+				(error: Error) => error.message,
+			);
 			expect(ternRefusal).toContain("Canada");
 			expect(await cmux.value("#country")).toBe("ca");
-			expect(await cmux.evaluate<string, []>("JSON.stringify(window.selectEvents)")).toBe(ternBefore);
-		} finally {
-			await prelude.invoke({ action: "close", name: SELECT_TAB_NAME, kill: true }, context).catch(() => undefined);
-		}
+			expect(await events()).toBe(ternBefore);
+		});
 	}, 30_000);
 
 	test("presses key combos on the tab, an element and a frame", async () => {
-		const session = makeSession();
-		const prelude = createBrowserPrelude(session);
-		const context = { session, toolCallId: "browser-combos" };
-		await prelude.invoke(
-			{ action: "open", name: COMBO_TAB_NAME, url: `data:text/html,${encodeURIComponent(comboHtml)}` },
-			context,
-		);
-		try {
-			const result = await prelude.invoke(
-				{
-					action: "run",
-					name: COMBO_TAB_NAME,
-					code: `await tab.press("${SHORTCUT}+a", { selector: "#area" });
-const page = await tab.evaluate(() => { const t = document.querySelector("#area"); return [t.selectionStart, t.selectionEnd]; });
+		const code = `const selection = async (frame, selector) => frame.evaluate(selector => { const t = document.querySelector(selector); return [t.selectionStart, t.selectionEnd]; }, selector);
+await tab.press("${SHORTCUT}+a", { selector: "#area" });
+const page = await selection(tab, "#area");
 await tab.evaluate(() => document.querySelector("#area").setSelectionRange(0, 0));
 await tab.press("${SHORTCUT}Left+KeyA", { selector: "#area" });
-const spelled = await tab.evaluate(() => { const t = document.querySelector("#area"); return [t.selectionStart, t.selectionEnd]; });
+const spelled = await selection(tab, "#area");
 const field = await tab.waitFor("#field");
 await field.type("abc");
 await field.press("Shift+ArrowLeft");
-const shifted = await tab.evaluate(() => { const t = document.querySelector("#field"); return [t.selectionStart, t.selectionEnd]; });
+const shifted = await selection(tab, "#field");
 await field.press("${SHORTCUT}+a");
 await field.type("x");
 await (await tab.waitFor("#paste")).press("a", { text: "é" });
 const inner = await tab.frame("#inner");
 await inner.press("${SHORTCUT}+a", { selector: "#deep" });
-const frame = await inner.evaluate(() => { const t = document.querySelector("#deep"); return [t.selectionStart, t.selectionEnd]; });
-return { page, spelled, shifted, replaced: await tab.value("#field"), frame, optioned: await tab.value("#paste") };`,
-					timeout: 20,
-				},
-				context,
-			);
-			expect(valueFrom<unknown>(result)).toEqual({
-				page: [0, 11],
-				spelled: [0, 11],
-				shifted: [2, 3],
-				replaced: "x",
-				frame: [0, 11],
-				optioned: "é",
-			});
-		} finally {
-			await prelude.invoke({ action: "close", name: COMBO_TAB_NAME, kill: true }, context).catch(() => undefined);
-		}
+const frame = await selection(inner, "#deep");
+return { page, spelled, shifted, replaced: await tab.value("#field"), frame, optioned: await tab.value("#paste") };`;
+		expect(await runInTab(comboHtml, code)).toEqual({
+			page: [0, 11],
+			spelled: [0, 11],
+			shifted: [2, 3],
+			replaced: "x",
+			frame: [0, 11],
+			optioned: "é",
+		});
 	}, 30_000);
 
 	// CI runs Linux, where Control+C/V already edit; this is the macOS contract.
 	test.skipIf(process.platform !== "darwin")(
 		"copies and pastes the selection with the clipboard helpers on macOS",
 		async () => {
-			const session = makeSession();
-			const prelude = createBrowserPrelude(session);
-			const context = { session, toolCallId: "browser-clipboard-keys" };
-			await prelude.invoke(
-				{ action: "open", name: COMBO_TAB_NAME, url: `data:text/html,${encodeURIComponent(comboHtml)}` },
-				context,
-			);
-			try {
-				const result = await prelude.invoke(
-					{
-						action: "run",
-						name: COMBO_TAB_NAME,
-						code: `await tab.evaluate(() => { const t = document.querySelector("#area"); t.focus(); t.select(); });
+			const code = `await tab.evaluate(() => { const t = document.querySelector("#area"); t.focus(); t.select(); });
 await tab.clipboardCopy();
 await tab.focus("#paste");
 await tab.clipboardPaste();
-return await tab.value("#paste");`,
-						timeout: 20,
-					},
-					context,
-				);
-				expect(valueFrom<string>(result)).toBe("hello world");
-			} finally {
-				await prelude.invoke({ action: "close", name: COMBO_TAB_NAME, kill: true }, context).catch(() => undefined);
-			}
+return await tab.value("#paste");`;
+			expect(await runInTab(comboHtml, code)).toBe("hello world");
 		},
 		30_000,
 	);
 
-	test("fill puts a multiline value in a textarea without pressing Enter", async () => {
-		const session = makeSession();
-		const prelude = createBrowserPrelude(session);
-		const tabName = `fill-multiline-${crypto.randomUUID()}`;
-		const html = `<!doctype html><textarea id="msg">old</textarea>
+	test("a multi-line fill of a textarea or contenteditable inserts its line breaks without pressing Enter", async () => {
+		// Like a chat composer, Enter sends what the field holds.
+		const html = `<!doctype html><textarea id="msg">old</textarea><div id="composer" contenteditable style="white-space: pre-wrap">draft</div>
 <script>
 window.sent = [];
-const box = document.querySelector("#msg");
-box.addEventListener("keydown", event => { if (event.key === "Enter") window.sent.push(box.value); });
+for (const box of [msg, composer]) box.addEventListener("keydown", event => { if (event.key === "Enter") sent.push(box.value ?? box.innerText); });
 </script>`;
-		const context = { session, toolCallId: "browser-fill-multiline" };
-		await prelude.invoke(
-			{ action: "open", name: tabName, url: `data:text/html,${encodeURIComponent(html)}` },
-			context,
-		);
-		try {
-			const result = await prelude.invoke(
-				{
-					action: "run",
-					name: tabName,
-					code: `await tab.fill("#msg", "a\\nb");
-return { value: await tab.value("#msg"), sent: await tab.evaluate(() => window.sent) };`,
-					timeout: 25,
-				},
-				context,
-			);
-			expect(valueFrom<unknown>(result)).toEqual({ value: "a\nb", sent: [] });
-		} finally {
-			await prelude.invoke({ action: "close", name: tabName, kill: true }, context).catch(() => undefined);
-		}
+		const code = `await tab.fill("#msg", "a\\nb");
+await tab.fill("#composer", "line one\\nline two");
+return { value: await tab.value("#msg"), text: await tab.text("#composer"), sent: await tab.evaluate(() => window.sent) };`;
+		expect(await runInTab(html, code, 25)).toEqual({ value: "a\nb", text: "line one\nline two", sent: [] });
 	}, 40_000);
 
 	test("fill ends with key events on the field for pages that search on them, typing nothing twice", async () => {
-		const session = makeSession();
-		const prelude = createBrowserPrelude(session);
-		const tabName = `fill-keyup-${crypto.randomUUID()}`;
 		// `#q` searches only on `keyup`, as CyberChef's operation search does, and its input spends the page's user
 		// activation on a popup; input in `#opens` and a keydown in `#hops` move focus to a button; a keydown in `#flip`
 		// makes it a checkbox; `#box` is a MathML element named like a text field.
@@ -1045,55 +827,35 @@ opens.addEventListener("input", () => ok.focus());
 hops.addEventListener("keydown", () => ok.focus());
 flip.addEventListener("keydown", () => { flip.type = "checkbox"; });
 </script>`;
-		const context = { session, toolCallId: "browser-fill-keyup" };
-		await prelude.invoke(
-			{ action: "open", name: tabName, url: `data:text/html,${encodeURIComponent(html)}` },
-			context,
-		);
-		try {
-			const result = await prelude.invoke(
-				{
-					action: "run",
-					name: tabName,
-					code: `await tab.fill("#box", "x");
+		const code = `await tab.fill("#box", "x");
 const boxKeys = await tab.evaluate(() => window.events.splice(0).filter(event => event.startsWith("key")));
 await tab.fill("#q", "to base64");
 const results = await tab.text("#results");
 await tab.fill("#opens", " ");
 await tab.fill("#hops", "x");
 await tab.fill("#flip", "x");
-return { boxKeys, results, events: await tab.evaluate(() => window.events) };`,
-					timeout: 25,
-				},
-				context,
-			);
-			expect(valueFrom<unknown>(result)).toEqual({
-				results: "to base64 active:false",
-				events: [
-					"beforeinput:q::",
-					"input:q::to base64",
-					"keydown:q:4:to base64",
-					"keyup:q:4:to base64",
-					"beforeinput:opens::",
-					"input:opens:: ",
-					"beforeinput:hops::",
-					"input:hops::x",
-					"keydown:hops:x:x",
-					"beforeinput:flip::",
-					"input:flip::x",
-					"keydown:flip:x:x",
-				],
-				boxKeys: [],
-			});
-		} finally {
-			await prelude.invoke({ action: "close", name: tabName, kill: true }, context).catch(() => undefined);
-		}
+return { boxKeys, results, events: await tab.evaluate(() => window.events) };`;
+		expect(await runInTab(html, code, 25)).toEqual({
+			results: "to base64 active:false",
+			events: [
+				"beforeinput:q::",
+				"input:q::to base64",
+				"keydown:q:4:to base64",
+				"keyup:q:4:to base64",
+				"beforeinput:opens::",
+				"input:opens:: ",
+				"beforeinput:hops::",
+				"input:hops::x",
+				"keydown:hops:x:x",
+				"beforeinput:flip::",
+				"input:flip::x",
+				"keydown:flip:x:x",
+			],
+			boxKeys: [],
+		});
 	}, 40_000);
 
 	test("clearing a field with an empty fill reports the change to the page", async () => {
-		const session = makeSession();
-		const prelude = createBrowserPrelude(session);
-		const tabName = `cleared-${crypto.randomUUID()}`;
 		// The input listener mirrors a framework value tracker (React's): it records
 		// programmatic assignments and reports only input whose value differs from them.
 		const clearedHtml = `<!doctype html><input id="q" value="stale">
@@ -1114,37 +876,14 @@ field.addEventListener("input", () => {
 });
 field.addEventListener("change", () => reported.push("change:" + field.value));
 </script>`;
-		const context = { session, toolCallId: "browser-cleared" };
-		await prelude.invoke(
-			{ action: "open", name: tabName, url: `data:text/html,${encodeURIComponent(clearedHtml)}` },
-			context,
-		);
-		try {
-			const result = await prelude.invoke(
-				{
-					action: "run",
-					name: tabName,
-					code: `await tab.fill("#q", "");
+		const code = `await tab.fill("#q", "");
 // A field that is already empty has nothing to report.
 await tab.fill("#q", "");
-return { value: await tab.value("#q"), reported: await tab.evaluate(() => window.reported) };`,
-					timeout: 25,
-				},
-				context,
-			);
-			expect(valueFrom<{ value: string; reported: string[] }>(result)).toEqual({
-				value: "",
-				reported: ["input:", "change:"],
-			});
-		} finally {
-			await prelude.invoke({ action: "close", name: tabName, kill: true }, context).catch(() => undefined);
-		}
+return { value: await tab.value("#q"), reported: await tab.evaluate(() => window.reported) };`;
+		expect(await runInTab(clearedHtml, code, 25)).toEqual({ value: "", reported: ["input:", "change:"] });
 	}, 40_000);
 
 	test("fills and clears a rich-text editor that keeps its own model", async () => {
-		const session = makeSession();
-		const prelude = createBrowserPrelude(session);
-		const tabName = `rich-editor-${crypto.randomUUID()}`;
 		// Like Slate and Lexical, the editor applies input to its own model through beforeinput, renders
 		// from that model, and undoes any DOM write it did not make itself.
 		const editorHtml = `<!doctype html><div id="editor" contenteditable></div>
@@ -1170,34 +909,14 @@ editor.addEventListener("beforeinput", event => {
 });
 render();
 </script>`;
-		const context = { session, toolCallId: "browser-rich-editor" };
-		await prelude.invoke(
-			{ action: "open", name: tabName, url: `data:text/html,${encodeURIComponent(editorHtml)}` },
-			context,
-		);
-		try {
-			const result = await prelude.invoke(
-				{
-					action: "run",
-					name: tabName,
-					code: `await tab.fill("#editor", "new query");
+		const code = `await tab.fill("#editor", "new query");
 const filled = await tab.evaluate(() => window.model);
 await tab.fill("#editor", "");
-return { filled, cleared: await tab.evaluate(() => window.model) };`,
-					timeout: 25,
-				},
-				context,
-			);
-			expect(valueFrom<{ filled: string; cleared: string }>(result)).toEqual({ filled: "new query", cleared: "" });
-		} finally {
-			await prelude.invoke({ action: "close", name: tabName, kill: true }, context).catch(() => undefined);
-		}
+return { filled, cleared: await tab.evaluate(() => window.model) };`;
+		expect(await runInTab(editorHtml, code, 25)).toEqual({ filled: "new query", cleared: "" });
 	}, 40_000);
 
 	test("fills an editor that applies input at the selection it read once after focus", async () => {
-		const session = makeSession();
-		const prelude = createBrowserPrelude(session);
-		const tabName = `editor-synced-${crypto.randomUUID()}`;
 		// Like Slate while its render lags behind, the editor reads the page's selection once after focus and
 		// applies the next input there, whatever the page's selection has become since.
 		const syncedHtml = `<!doctype html><div id="editor" contenteditable>old query</div>
@@ -1221,218 +940,71 @@ editor.addEventListener("beforeinput", event => {
   editor.textContent = model;
 });
 </script>`;
-		const context = { session, toolCallId: "browser-editor-synced" };
-		await prelude.invoke(
-			{ action: "open", name: tabName, url: `data:text/html,${encodeURIComponent(syncedHtml)}` },
-			context,
-		);
-		try {
-			const result = await prelude.invoke(
-				{
-					action: "run",
-					name: tabName,
-					code: `await tab.fill("#editor", "new query");
-return await tab.evaluate(() => window.model);`,
-					timeout: 25,
-				},
-				context,
-			);
-			expect(valueFrom<string>(result)).toBe("new query");
-		} finally {
-			await prelude.invoke({ action: "close", name: tabName, kill: true }, context).catch(() => undefined);
-		}
+		const code = `await tab.fill("#editor", "new query");
+return await tab.evaluate(() => window.model);`;
+		expect(await runInTab(syncedHtml, code, 25)).toBe("new query");
 	}, 40_000);
 
 	test("an empty fill deletes every content of an editing host and nothing outside an element inside one", async () => {
-		const session = makeSession();
-		const prelude = createBrowserPrelude(session);
-		const tabName = `editable-clear-${crypto.randomUUID()}`;
 		// The blank span holds only an empty text node: its selected contents show nothing, so a Backspace there
 		// would delete the "p" before it.
 		const clearHtml = `<!doctype html><div id="pictured" contenteditable><img alt="pic" width="20" height="20"
 src="data:image/gif;base64,R0lGODlhAQABAAAAACw="></div><div id="hidden" contenteditable><span style="display:none">old</span></div>
 <div id="host" contenteditable>keep<span id="blank"></span>this</div>
 <script>document.querySelector("#blank").append("");</script>`;
-		const context = { session, toolCallId: "browser-editable-clear" };
-		await prelude.invoke(
-			{ action: "open", name: tabName, url: `data:text/html,${encodeURIComponent(clearHtml)}` },
-			context,
-		);
-		try {
-			const result = await prelude.invoke(
-				{
-					action: "run",
-					name: tabName,
-					code: `await tab.fill("#pictured", "");
+		const code = `await tab.fill("#pictured", "");
 await tab.fill("#hidden", "");
 await tab.fill("#blank", "");
 return {
 	images: await tab.count("#pictured img"),
 	hidden: await tab.evaluate(() => document.querySelector("#hidden").textContent),
 	host: await tab.text("#host"),
-};`,
-					timeout: 25,
-				},
-				context,
-			);
-			expect(valueFrom<{ images: number; hidden: string; host: string }>(result)).toEqual({
-				images: 0,
-				hidden: "",
-				host: "keepthis",
-			});
-		} finally {
-			await prelude.invoke({ action: "close", name: tabName, kill: true }, context).catch(() => undefined);
-		}
+};`;
+		expect(await runInTab(clearHtml, code, 25)).toEqual({ images: 0, hidden: "", host: "keepthis" });
 	}, 40_000);
 
-	test("refuses to fill a contenteditable whose focus handler moves focus off it", async () => {
-		const session = makeSession();
-		const prelude = createBrowserPrelude(session);
-		const tabName = `editable-focus-${crypto.randomUUID()}`;
-		// One editor sends focus to another control, the other to a focusable wrapper around it.
+	test("refuses to fill a contenteditable whose focus handler moves focus off it, but follows a host handing focus inside", async () => {
+		// One editor sends focus to another control, one to a focusable wrapper around it; a host hands focus to its child.
 		const focusHtml = `<!doctype html><input id="other" value="keep"><div id="editor" contenteditable>old</div>
 <div id="wrapper" tabindex="-1"><div id="wrapped" contenteditable>old</div></div>
+<div id="host" contenteditable>keep<span id="target" tabindex="0">old</span>end</div>
 <script>
 document.querySelector("#editor").addEventListener("focus", () => document.querySelector("#other").focus());
 document.querySelector("#wrapped").addEventListener("focus", () => document.querySelector("#wrapper").focus());
+document.querySelector("#host").addEventListener("focus", () => document.querySelector("#target").focus());
 </script>`;
-		const context = { session, toolCallId: "browser-editable-focus" };
-		await prelude.invoke(
-			{ action: "open", name: tabName, url: `data:text/html,${encodeURIComponent(focusHtml)}` },
-			context,
-		);
-		try {
-			const result = await prelude.invoke(
-				{
-					action: "run",
-					name: tabName,
-					code: `const refusal = async selector => {
-  try { await tab.fill(selector, "new"); } catch (error) { return error.message; }
-  return "";
-};
+		const code = `const refusal = selector => tab.fill(selector, "new").then(() => "", error => error.message);
+const refused = [await refusal("#editor"), await refusal("#wrapped")];
+await tab.fill("#target", "new");
 return {
-	refused: [await refusal("#editor"), await refusal("#wrapped")],
+	refused,
 	other: await tab.value("#other"),
 	editor: await tab.text("#editor"),
 	wrapped: await tab.text("#wrapped"),
-};`,
-					timeout: 25,
-				},
-				context,
-			);
-			const outcome = valueFrom<{ refused: string[]; other: string; editor: string; wrapped: string }>(result);
-			for (const refused of outcome.refused) expect(refused).toContain("does not keep focus");
-			expect(outcome).toMatchObject({ other: "keep", editor: "old", wrapped: "old" });
-		} finally {
-			await prelude.invoke({ action: "close", name: tabName, kill: true }, context).catch(() => undefined);
-		}
-	}, 40_000);
-
-	test("fills an element inside an editing host whose host hands focus to it", async () => {
-		const session = makeSession();
-		const prelude = createBrowserPrelude(session);
-		const tabName = `editable-inner-focus-${crypto.randomUUID()}`;
-		const innerHtml = `<!doctype html><div id="host" contenteditable>keep<span id="target" tabindex="0">old</span>end</div>
-<script>
-document.querySelector("#host").addEventListener("focus", () => document.querySelector("#target").focus());
-</script>`;
-		const context = { session, toolCallId: "browser-editable-inner-focus" };
-		await prelude.invoke(
-			{ action: "open", name: tabName, url: `data:text/html,${encodeURIComponent(innerHtml)}` },
-			context,
-		);
-		try {
-			const result = await prelude.invoke(
-				{
-					action: "run",
-					name: tabName,
-					code: `await tab.fill("#target", "new");
-return await tab.text("#host");`,
-					timeout: 25,
-				},
-				context,
-			);
-			expect(valueFrom<string>(result)).toBe("keepnewend");
-		} finally {
-			await prelude.invoke({ action: "close", name: tabName, kill: true }, context).catch(() => undefined);
-		}
+	host: await tab.text("#host"),
+};`;
+		const outcome = await runInTab<{ refused: string[] }>(focusHtml, code, 25);
+		for (const refused of outcome.refused) expect(refused).toContain("does not keep focus");
+		expect(outcome).toMatchObject({ other: "keep", editor: "old", wrapped: "old", host: "keepnewend" });
 	}, 40_000);
 
 	test("fills and clears a contenteditable inside a closed shadow root through its observed handle", async () => {
-		const session = makeSession();
-		const prelude = createBrowserPrelude(session);
-		const tabName = `editable-closed-${crypto.randomUUID()}`;
 		const closedHtml = `<!doctype html><div id="host"></div>
 <script>
 const root = document.querySelector("#host").attachShadow({ mode: "closed" });
 root.innerHTML = '<div contenteditable role="textbox" aria-label="Closed editor">old</div>';
 window.closedEditor = root.firstChild;
 </script>`;
-		const context = { session, toolCallId: "browser-editable-closed" };
-		await prelude.invoke(
-			{ action: "open", name: tabName, url: `data:text/html,${encodeURIComponent(closedHtml)}` },
-			context,
-		);
-		try {
-			const result = await prelude.invoke(
-				{
-					action: "run",
-					name: tabName,
-					code: `const { elements } = await tab.observe();
+		const code = `const { elements } = await tab.observe();
 const editor = await tab.id(elements.find(element => element.name === "Closed editor").id);
 await editor.fill("new");
 const filled = await tab.evaluate(() => window.closedEditor.textContent);
 await editor.fill("");
-return { filled, cleared: await tab.evaluate(() => window.closedEditor.textContent) };`,
-					timeout: 25,
-				},
-				context,
-			);
-			expect(valueFrom<{ filled: string; cleared: string }>(result)).toEqual({ filled: "new", cleared: "" });
-		} finally {
-			await prelude.invoke({ action: "close", name: tabName, kill: true }, context).catch(() => undefined);
-		}
-	}, 40_000);
-
-	test("a multi-line fill of a contenteditable inserts its line breaks without pressing Enter", async () => {
-		const session = makeSession();
-		const prelude = createBrowserPrelude(session);
-		const tabName = `editable-lines-${crypto.randomUUID()}`;
-		// Like a chat composer, Enter sends what the editor holds.
-		const linesHtml = `<!doctype html><div id="composer" contenteditable style="white-space: pre-wrap">draft</div>
-<script>
-window.sent = [];
-const composer = document.querySelector("#composer");
-composer.addEventListener("keydown", event => {
-  if (event.key === "Enter") sent.push(composer.innerText);
-});
-</script>`;
-		const context = { session, toolCallId: "browser-editable-lines" };
-		await prelude.invoke(
-			{ action: "open", name: tabName, url: `data:text/html,${encodeURIComponent(linesHtml)}` },
-			context,
-		);
-		try {
-			const result = await prelude.invoke(
-				{
-					action: "run",
-					name: tabName,
-					code: `await tab.fill("#composer", "line one\\nline two");
-return { text: await tab.text("#composer"), sent: await tab.evaluate(() => window.sent) };`,
-					timeout: 25,
-				},
-				context,
-			);
-			expect(valueFrom<{ text: string; sent: string[] }>(result)).toEqual({ text: "line one\nline two", sent: [] });
-		} finally {
-			await prelude.invoke({ action: "close", name: tabName, kill: true }, context).catch(() => undefined);
-		}
+return { filled, cleared: await tab.evaluate(() => window.closedEditor.textContent) };`;
+		expect(await runInTab(closedHtml, code, 25)).toEqual({ filled: "new", cleared: "" });
 	}, 40_000);
 
 	test("fills colour, date, time and range inputs with their value instead of typing into them", async () => {
-		const session = makeSession();
-		const prelude = createBrowserPrelude(session);
-		const tabName = `pickers-${crypto.randomUUID()}`;
 		const pickersHtml = `<!doctype html><input id="color" type="color"><input id="date" type="date">
 <input id="time" type="time"><input id="datetime-local" type="datetime-local"><input id="month" type="month">
 <input id="week" type="week"><input id="range" type="range" min="0" max="10"><div id="host"></div>
@@ -1450,19 +1022,9 @@ for (const type of ["input", "change"]) {
   });
 }
 </script>`;
-		const context = { session, toolCallId: "browser-pickers" };
-		await prelude.invoke(
-			{ action: "open", name: tabName, url: `data:text/html,${encodeURIComponent(pickersHtml)}` },
-			context,
-		);
-		try {
-			// Typing left the colour at #000000, turned the date into 61012-02-02, the range at 5, and a
-			// second time fill emptied the field.
-			const result = await prelude.invoke(
-				{
-					action: "run",
-					name: tabName,
-					code: `const filled = {
+		// Typing left the colour at #000000, turned the date into 61012-02-02, the range at 5, and a
+		// second time fill emptied the field.
+		const code = `const filled = {
   color: "#FF8800",
   date: "2026-10-12",
   time: "14:30",
@@ -1489,176 +1051,107 @@ for (const [id, value] of [["date", "12/10/2026"], ["color", "nonsense"], ["colo
 }
 // An exponent spelling of the current value is accepted and changes nothing.
 await tab.fill("#range", "7e0");
-return { values, reported: await tab.evaluate(() => window.reported), refused, after: await read() };`,
-					timeout: 25,
-				},
-				context,
-			);
-			const value = valueFrom<{
-				values: Record<string, string>;
-				reported: string[];
-				refused: string[];
-				after: Record<string, string>;
-			}>(result);
-			expect(value.values).toEqual({
-				color: "#ff8800",
-				date: "2026-10-12",
-				time: "16:45",
-				"datetime-local": "2026-10-12T14:30",
-				month: "",
-				week: "2026-W41",
-				range: "7",
-			});
-			// Each fill reports its value once, the way a pick in the native picker does; a refused one reports nothing.
-			expect(value.reported).toEqual([
-				...[
-					["color", "#ff8800"],
-					["date", "2026-10-12"],
-					["time", "14:30"],
-					["datetime-local", "2026-10-12T14:30"],
-					["month", "2026-10"],
-					["week", "2026-W41"],
-					["range", "7"],
-					["time", "16:45"],
-					["month", ""],
-				].flatMap(([id, filled]) => [`input:${id}=${filled}`, `change:${id}=${filled}`]),
-				// Like Chrome's own events, input leaves a shadow root and change stays inside it.
-				"input:host=2026-10-12",
-			]);
-			expect(value.refused).toEqual([
-				expect.stringContaining('<input type=date> does not accept "12/10/2026"'),
-				expect.stringContaining('<input type=color> does not accept "nonsense"'),
-				expect.stringContaining('<input type=color> does not accept ""'),
-				expect.stringContaining('<input type=range> does not accept "11"'),
-				expect.stringContaining('<input type=range> does not accept ""'),
-				expect.stringContaining('<input type=range> does not accept "0x5"'),
-			]);
-			// A refused fill leaves the value it found.
-			expect(value.after).toEqual(value.values);
-		} finally {
-			await prelude.invoke({ action: "close", name: tabName, kill: true }, context).catch(() => undefined);
-		}
+return { values, reported: await tab.evaluate(() => window.reported), refused, after: await read() };`;
+		const value = await runInTab<{
+			values: Record<string, string>;
+			reported: string[];
+			refused: string[];
+			after: Record<string, string>;
+		}>(pickersHtml, code, 25);
+		expect(value.values).toEqual({
+			color: "#ff8800",
+			date: "2026-10-12",
+			time: "16:45",
+			"datetime-local": "2026-10-12T14:30",
+			month: "",
+			week: "2026-W41",
+			range: "7",
+		});
+		// Each fill reports its value once, the way a pick in the native picker does; a refused one reports nothing.
+		expect(value.reported).toEqual([
+			...[
+				["color", "#ff8800"],
+				["date", "2026-10-12"],
+				["time", "14:30"],
+				["datetime-local", "2026-10-12T14:30"],
+				["month", "2026-10"],
+				["week", "2026-W41"],
+				["range", "7"],
+				["time", "16:45"],
+				["month", ""],
+			].flatMap(([id, filled]) => [`input:${id}=${filled}`, `change:${id}=${filled}`]),
+			// Like Chrome's own events, input leaves a shadow root and change stays inside it.
+			"input:host=2026-10-12",
+		]);
+		expect(value.refused).toEqual(
+			[
+				["date", "12/10/2026"],
+				["color", "nonsense"],
+				["color", ""],
+				["range", "11"],
+				["range", ""],
+				["range", "0x5"],
+			].map(([type, refused]) => expect.stringContaining(`<input type=${type}> does not accept "${refused}"`)),
+		);
+		// A refused fill leaves the value it found.
+		expect(value.after).toEqual(value.values);
 	}, 40_000);
 
 	test("fills a colour by any CSS name and leaves a refused picker following its value attribute", async () => {
-		const session = makeSession();
-		const prelude = createBrowserPrelude(session);
-		const tabName = `picker-css-${crypto.randomUUID()}`;
 		const html = `<!doctype html><input id="color" type="color" value="#123456"><input id="date" type="date" value="2026-10-12">`;
-		const context = { session, toolCallId: "browser-picker-css" };
-		await prelude.invoke(
-			{ action: "open", name: tabName, url: `data:text/html,${encodeURIComponent(html)}` },
-			context,
-		);
-		try {
-			const result = await prelude.invoke(
-				{
-					action: "run",
-					name: tabName,
-					code: `const colors = [];
+		const code = `const colors = [];
 // A colour the input stores as #000000 is taken only if it draws black, so the last three leave red in place.
 for (const value of ["red", "oklab(0.5 0.1 0.1)", "rgb(0 0 0)", "oklab(0 0 0)", "color(srgb 0 0 0)", "currentcolor", "red", "var(--missing)", "light-dark(red, blue)", "rgb(from red r g b)"]) {
-  try {
-    await tab.fill("#color", value);
-    colors.push(await tab.value("#color"));
-  } catch (error) {
-    colors.push(error.message);
-  }
+  colors.push(await tab.fill("#color", value).then(() => tab.value("#color"), error => error.message));
 }
-let refused = "";
-try { await tab.fill("#date", "12/10/2026"); } catch (error) { refused = error.message; }
+const refused = await tab.fill("#date", "12/10/2026").then(() => "", error => error.message);
 // An input nothing has written to still takes its value from the attribute.
 await tab.evaluate(() => document.querySelector("#date").setAttribute("value", "2020-01-01"));
-return { colors, color: await tab.value("#color"), refused, date: await tab.value("#date") };`,
-					timeout: 20,
-				},
-				context,
-			);
-			expect(valueFrom<{ colors: string[]; color: string; refused: string; date: string }>(result)).toEqual({
-				colors: [
-					"#ff0000",
-					"#a14203",
-					"#000000",
-					"#000000",
-					"#000000",
-					"#000000",
-					"#ff0000",
-					expect.stringContaining('<input type=color> does not accept "var(--missing)"'),
-					expect.stringContaining('<input type=color> does not accept "light-dark(red, blue)"'),
-					expect.stringContaining('<input type=color> does not accept "rgb(from red r g b)"'),
-				],
-				color: "#ff0000",
-				refused: expect.stringContaining('<input type=date> does not accept "12/10/2026"'),
-				date: "2020-01-01",
-			});
-		} finally {
-			await prelude.invoke({ action: "close", name: tabName, kill: true }, context).catch(() => undefined);
-		}
+return { colors, color: await tab.value("#color"), refused, date: await tab.value("#date") };`;
+		expect(await runInTab(html, code)).toEqual({
+			colors: [
+				"#ff0000",
+				"#a14203",
+				"#000000",
+				"#000000",
+				"#000000",
+				"#000000",
+				"#ff0000",
+				...["var(--missing)", "light-dark(red, blue)", "rgb(from red r g b)"].map(refused =>
+					expect.stringContaining(`<input type=color> does not accept "${refused}"`),
+				),
+			],
+			color: "#ff0000",
+			refused: expect.stringContaining('<input type=date> does not accept "12/10/2026"'),
+			date: "2020-01-01",
+		});
 	}, 30_000);
 
-	test("fills picker inputs on an XHTML page with their value", async () => {
-		const session = makeSession();
-		const prelude = createBrowserPrelude(session);
-		const tabName = `picker-xhtml-${crypto.randomUUID()}`;
-		const xhtml = `<html xmlns="http://www.w3.org/1999/xhtml"><body><input id="date" type="date"/></body></html>`;
-		const context = { session, toolCallId: "browser-picker-xhtml" };
-		await prelude.invoke(
-			{ action: "open", name: tabName, url: `data:application/xhtml+xml,${encodeURIComponent(xhtml)}` },
-			context,
-		);
-		try {
-			const result = await prelude.invoke(
-				{
-					action: "run",
-					name: tabName,
-					code: `await tab.fill("#date", "2026-10-12");
-return { tag: await tab.evaluate(() => document.querySelector("#date").tagName), date: await tab.value("#date") };`,
-					timeout: 20,
-				},
-				context,
-			);
-			expect(valueFrom<{ tag: string; date: string }>(result)).toEqual({ tag: "input", date: "2026-10-12" });
-		} finally {
-			await prelude.invoke({ action: "close", name: tabName, kill: true }, context).catch(() => undefined);
-		}
-	}, 30_000);
-
-	test("refuses a value a picker input rejects on an XML page", async () => {
-		const session = makeSession();
-		const prelude = createBrowserPrelude(session);
-		const tabName = `picker-xml-${crypto.randomUUID()}`;
+	test.each([
+		[
+			"fills a picker input on an XHTML page with its value",
+			`data:application/xhtml+xml,${encodeURIComponent(`<html xmlns="http://www.w3.org/1999/xhtml"><body><input id="date" type="date"/></body></html>`)}`,
+			"2026-10-12",
+			{ refused: "", date: "2026-10-12" },
+		],
 		// An XML document's createElement makes a generic element that keeps any value, not an input.
-		const xml = `<root><input xmlns="http://www.w3.org/1999/xhtml" id="date" type="date" value="2026-10-12"/></root>`;
-		const context = { session, toolCallId: "browser-picker-xml" };
-		await prelude.invoke(
-			{ action: "open", name: tabName, url: `data:application/xml,${encodeURIComponent(xml)}` },
-			context,
-		);
-		try {
-			const result = await prelude.invoke(
-				{
-					action: "run",
-					name: tabName,
-					code: `let refused = "";
-try { await tab.fill("#date", "12/10/2026"); } catch (error) { refused = error.message; }
-return { refused, date: await tab.value("#date") };`,
-					timeout: 20,
-				},
-				context,
-			);
-			expect(valueFrom<{ refused: string; date: string }>(result)).toEqual({
-				refused: expect.stringContaining('<input type=date> does not accept "12/10/2026"'),
-				date: "2026-10-12",
-			});
-		} finally {
-			await prelude.invoke({ action: "close", name: tabName, kill: true }, context).catch(() => undefined);
-		}
-	}, 30_000);
+		[
+			"refuses a value a picker input rejects on an XML page",
+			`data:application/xml,${encodeURIComponent(`<root><input xmlns="http://www.w3.org/1999/xhtml" id="date" type="date" value="2026-10-12"/></root>`)}`,
+			"12/10/2026",
+			{ refused: expect.stringContaining('<input type=date> does not accept "12/10/2026"'), date: "2026-10-12" },
+		],
+	])(
+		"%s",
+		async (_label, url, value, expected) => {
+			const code = `const refused = await tab.fill("#date", ${JSON.stringify(value)}).then(() => "", error => error.message);
+return { refused, date: await tab.value("#date") };`;
+			expect(await runInTab({ url }, code)).toEqual(expected);
+		},
+		30_000,
+	);
 
 	test("fills a customized built-in picker past a value tracker on the element", async () => {
-		const session = makeSession();
-		const prelude = createBrowserPrelude(session);
-		const tabName = `picker-tracker-${crypto.randomUUID()}`;
 		// Like React's value tracker: an own `value` on the element that records each write through it, so an
 		// input event whose value it already recorded reads as no change. The element is a customized built-in, whose
 		// own prototype does not hold `value`; both an observed element's handle and `tab.fill` must still reach the
@@ -1680,38 +1173,15 @@ field.addEventListener("input", () => {
   tracked = field.value;
 });
 </script>`;
-		const context = { session, toolCallId: "browser-picker-tracker" };
-		await prelude.invoke(
-			{ action: "open", name: tabName, url: `data:text/html,${encodeURIComponent(trackerHtml)}` },
-			context,
-		);
-		try {
-			const result = await prelude.invoke(
-				{
-					action: "run",
-					name: tabName,
-					code: `const { elements } = await tab.observe();
+		const code = `const { elements } = await tab.observe();
 const main = await tab.id(elements.find(element => element.name === "Volume").id);
 await main.fill("7");
 await tab.fill("#volume", "3");
-return await tab.evaluate(() => ({ customized: Object.getPrototypeOf(document.querySelector("#volume")) !== HTMLInputElement.prototype, seen: window.seen }));`,
-					timeout: 15,
-				},
-				context,
-			);
-			expect(valueFrom<{ customized: boolean; seen: string[] }>(result)).toEqual({
-				customized: true,
-				seen: ["7", "3"],
-			});
-		} finally {
-			await prelude.invoke({ action: "close", name: tabName, kill: true }, context).catch(() => undefined);
-		}
+return await tab.evaluate(() => ({ customized: Object.getPrototypeOf(document.querySelector("#volume")) !== HTMLInputElement.prototype, seen: window.seen }));`;
+		expect(await runInTab(trackerHtml, code)).toEqual({ customized: true, seen: ["7", "3"] });
 	}, 30_000);
 
 	test("fills a customized built-in picker without running the page class's own constructor or value accessor", async () => {
-		const session = makeSession();
-		const prelude = createBrowserPrelude(session);
-		const tabName = `picker-accessor-${crypto.randomUUID()}`;
 		// The page's class counts its instances and overrides `value` to log each write. Fill validates on a plain
 		// input and reaches the native setter, so it makes no instance and the accessor never runs.
 		const accessorHtml = `<!doctype html><script>
@@ -1723,17 +1193,7 @@ customElements.define("x-range", class extends HTMLInputElement {
   set value(next) { calls.push(next); super.value = next; }
 }, { extends: "input" });
 </script><input id="volume" is="x-range" type="range" min="0" max="10" aria-label="Volume">`;
-		const context = { session, toolCallId: "browser-picker-accessor" };
-		await prelude.invoke(
-			{ action: "open", name: tabName, url: `data:text/html,${encodeURIComponent(accessorHtml)}` },
-			context,
-		);
-		try {
-			const result = await prelude.invoke(
-				{
-					action: "run",
-					name: tabName,
-					code: `await tab.fill("#volume", "3");
+		const code = `await tab.fill("#volume", "3");
 const filled = await tab.value("#volume");
 const { elements } = await tab.observe();
 await (await tab.id(elements.find(element => element.name === "Volume").id)).fill("7");
@@ -1742,42 +1202,17 @@ return {
   values: [filled, await tab.value("#volume")],
   calls: await tab.evaluate(() => window.calls),
   made: await tab.evaluate(() => window.made),
-};`,
-					timeout: 15,
-				},
-				context,
-			);
-			expect(valueFrom<{ customized: boolean; values: string[]; calls: string[]; made: number }>(result)).toEqual({
-				customized: true,
-				values: ["3", "7"],
-				calls: [],
-				made: 1,
-			});
-		} finally {
-			await prelude.invoke({ action: "close", name: tabName, kill: true }, context).catch(() => undefined);
-		}
+};`;
+		expect(await runInTab(accessorHtml, code)).toEqual({ customized: true, values: ["3", "7"], calls: [], made: 1 });
 	}, 30_000);
 
-	// Backgrounded headless tabs deliver no animation frames, which stalls every
-	// Puppeteer `Locator` precondition (viewport/stability/enabled) forever.
-	// Virtual time pinned at "pause" reproduces that state deterministically.
+	// Backgrounded headless tabs deliver no animation frames, which stalls every Puppeteer `Locator` precondition
+	// (viewport/stability/enabled) forever. Virtual time pinned at "pause" reproduces that state deterministically.
 	test("fills page and frame selectors on a tab that produces no animation frames", async () => {
-		const session = makeSession();
-		const prelude = createBrowserPrelude(session);
 		const starvedHtml = `<!doctype html><input id="q" value="stale"><div id="editable" contenteditable>stale</div>
 <button id="top" onclick="this.dataset.clicked=1">Top level</button>
 <iframe id="inner" srcdoc='<!doctype html><input id="deep" value="stale"><button id="go" onclick="this.dataset.clicked=1">Go</button>'></iframe>`;
-		const context = { session, toolCallId: "browser-starved" };
-		await prelude.invoke(
-			{ action: "open", name: STARVED_TAB_NAME, url: `data:text/html,${encodeURIComponent(starvedHtml)}` },
-			context,
-		);
-		try {
-			const result = await prelude.invoke(
-				{
-					action: "run",
-					name: STARVED_TAB_NAME,
-					code: `await tab.waitFor("#inner");
+		const code = `await tab.waitFor("#inner");
 const cdp = await page.createCDPSession();
 await cdp.send("Emulation.setVirtualTimePolicy", { policy: "pause" });
 await tab.fill("#q", "typed");
@@ -1792,30 +1227,17 @@ return {
 	editable: await tab.text("#editable"),
 	clicked: await inner.attr("#go", "data-clicked"),
 	textClicked: await tab.attr("#top", "data-clicked"),
-};`,
-					timeout: 25,
-				},
-				context,
-			);
-			expect(
-				valueFrom<{ page: string; frame: string; editable: string; clicked: string; textClicked: string }>(result),
-			).toEqual({
-				page: "typed",
-				frame: "nested",
-				editable: "replaced",
-				clicked: "1",
-				textClicked: "1",
-			});
-		} finally {
-			await prelude.invoke({ action: "close", name: STARVED_TAB_NAME, kill: true }, context).catch(() => undefined);
-		}
+};`;
+		expect(await runInTab(starvedHtml, code, 25)).toEqual({
+			page: "typed",
+			frame: "nested",
+			editable: "replaced",
+			clicked: "1",
+			textClicked: "1",
+		});
 	}, 40_000);
 
 	test("checks custom-styled checkboxes where their drawn box is, for the left button only", async () => {
-		const session = makeSession();
-		const prelude = createBrowserPrelude(session);
-		const context = { session, toolCallId: "browser-custom-checkbox" };
-		const tabName = `custom-checkbox-${crypto.randomUUID()}`;
 		// #terms, #nested and #shadowed hold a link or button inside the label, which no click may follow.
 		const customHtml = `<!doctype html><style>label { position: relative; display: block; padding: 4px 24px } input { position: absolute; left: 4px; top: 4px; margin: 0 } .box { position: absolute; left: 2px; top: 2px; width: 18px; height: 18px; background: #fff; border: 1px solid #333 }</style>
 <label><input id="faded" type="checkbox" style="opacity:0"><span style="position:absolute;left:4px;top:4px;width:14px;height:14px;border:1px solid #333"></span>Faded option</label>
@@ -1830,28 +1252,12 @@ window.links = 0;
 document.addEventListener("change", event => { if (event.isTrusted) changes++; });
 document.addEventListener("click", event => { if (event.target.closest("a")) { links++; event.preventDefault(); } });
 </script>`;
-		await prelude.invoke(
-			{ action: "open", name: tabName, url: `data:text/html,${encodeURIComponent(customHtml)}` },
-			context,
-		);
-		try {
-			const result = await prelude.invoke(
-				{
-					action: "run",
-					name: tabName,
-					code: `await tab.check("#faded");
+		const code = `await tab.check("#faded");
 await tab.check("#covered");
 await tab.uncheck("#covered");
 await tab.click("#covered");
 await tab.check("#terms");
-const refusal = async click => {
-	try {
-		await click();
-		return "pressed";
-	} catch (error) {
-		return error instanceof Error ? error.message : String(error);
-	}
-};
+const refusal = click => click().then(() => "pressed", error => error.message);
 const nested = await refusal(() => tab.click("#nested"));
 const shadowed = await refusal(() => tab.click("#shadowed"));
 const { elements } = await tab.observe();
@@ -1864,33 +1270,21 @@ const state = await tab.evaluate(() => ({
 	changes: window.changes,
 	links: window.links,
 }));
-return { ...state, nested, shadowed, rightClick };`,
-					timeout: 15,
-				},
-				context,
-			);
-			const value = valueFrom<Record<string, unknown>>(result);
-			expect(value).toMatchObject({
-				faded: true,
-				covered: true,
-				terms: true,
-				// One trusted change per call: a state forced through the DOM fires an untrusted one.
-				changes: 5,
-				links: 0,
-			});
-			expect(value.nested).toContain("covered by <button.box>");
-			expect(value.shadowed).toContain("covered by");
-			expect(value.rightClick).toContain("covered by <span.box>");
-		} finally {
-			await prelude.invoke({ action: "close", name: tabName, kill: true }, context).catch(() => undefined);
-		}
+return { ...state, nested, shadowed, rightClick };`;
+		expect(await runInTab(customHtml, code)).toEqual({
+			faded: true,
+			covered: true,
+			terms: true,
+			// One trusted change per call: a state forced through the DOM fires an untrusted one.
+			changes: 5,
+			links: 0,
+			nested: expect.stringContaining("covered by <button.box>"),
+			shadowed: expect.stringContaining("covered by"),
+			rightClick: expect.stringContaining("covered by <span.box>"),
+		});
 	}, 30_000);
 
 	test("clicks a radio or checkbox whose real input is transparent, by id, ref and selector", async () => {
-		const session = makeSession();
-		const prelude = createBrowserPrelude(session);
-		const context = { session, toolCallId: "browser-transparent-radio" };
-		const tabName = `transparent-radio-${crypto.randomUUID()}`;
 		// GOV.UK radios: the opacity:0 input sits on top of the circle its label draws. #agree's label draws over its input.
 		const radiosHtml = `<!doctype html><style>
 .item { display: flex; position: relative; margin-bottom: 10px }
@@ -1903,16 +1297,7 @@ return { ...state, nested, shadowed, rightClick };`,
 <div class="item"><input class="radio" id="paternity" name="leave" type="radio"><label for="paternity">Paternity</label></div>
 <div class="item"><input id="agree" type="checkbox"><label for="agree">I agree</label></div>
 <script>window.changes = 0; document.addEventListener("change", event => { if (event.isTrusted) changes++; });</script>`;
-		await prelude.invoke(
-			{ action: "open", name: tabName, url: `data:text/html,${encodeURIComponent(radiosHtml)}` },
-			context,
-		);
-		try {
-			const result = await prelude.invoke(
-				{
-					action: "run",
-					name: tabName,
-					code: `const { elements } = await tab.observe();
+		const code = `const { elements } = await tab.observe();
 await (await tab.id(elements.find(element => element.name === "Maternity").id)).click();
 const ref = (await tab.ariaSnapshot()).match(/radio "Paternity".*\\[ref=(e\\d+)\\]/)[1];
 await (await tab.ref(ref)).click();
@@ -1921,22 +1306,12 @@ return await tab.evaluate(() => ({
 	leave: document.querySelector("input[name=leave]:checked")?.id,
 	agree: document.querySelector("#agree").checked,
 	changes: window.changes,
-}));`,
-					timeout: 15,
-				},
-				context,
-			);
-			// One trusted change per click: each one really reached its input.
-			expect(valueFrom<Record<string, unknown>>(result)).toEqual({ leave: "paternity", agree: true, changes: 3 });
-		} finally {
-			await prelude.invoke({ action: "close", name: tabName, kill: true }, context).catch(() => undefined);
-		}
+}));`;
+		// One trusted change per click: each one really reached its input.
+		expect(await runInTab(radiosHtml, code)).toEqual({ leave: "paternity", agree: true, changes: 3 });
 	}, 30_000);
 
 	test("scrolls below-the-fold text matches into view and clicks shadow-DOM buttons", async () => {
-		const session = makeSession();
-		const prelude = createBrowserPrelude(session);
-		const context = { session, toolCallId: "browser-text-click" };
 		const textHtml = `<!doctype html>
 <style>
 #covered-wrap { position: relative; width: max-content }
@@ -1959,21 +1334,7 @@ customElements.define("s-button", class extends HTMLElement {
   }
 });
 </script>`;
-		await prelude.invoke(
-			{ action: "open", name: TEXT_TAB_NAME, url: `data:text/html,${encodeURIComponent(textHtml)}` },
-			context,
-		);
-		try {
-			const result = await prelude.invoke(
-				{
-					action: "run",
-					name: TEXT_TAB_NAME,
-					code: `let blocked;
-try {
-	await tab.click("text/Covered match");
-} catch (error) {
-	blocked = error instanceof Error ? error.message : String(error);
-}
+		const code = `const blocked = await tab.click("text/Covered match").then(() => undefined, error => error.message);
 await tab.click("text/Sliver match");
 await tab.evaluate(() => window.scrollTo(0, 0));
 await tab.click("text/View Snippets");
@@ -1982,60 +1343,21 @@ await tab.evaluate(() => window.scrollTo(0, 0));
 await tab.click("text/Save");
 await tab.evaluate(() => window.scrollTo(0, 0));
 await tab.click("pierce/#inner-save");
-return { blocked, afterSnippets, final: await tab.evaluate(() => window.clicks) };`,
-					timeout: 30,
-				},
-				context,
-			);
-			const { blocked, ...clicks } = valueFrom<{ blocked: string }>(result);
-			expect(blocked).toContain("covered by <div#text-overlay>");
-			expect(clicks).toEqual({
-				afterSnippets: { sliver: 1, snippets: 1, save: 0 },
-				final: { sliver: 1, snippets: 1, save: 2 },
-			});
-		} finally {
-			await prelude.invoke({ action: "close", name: TEXT_TAB_NAME, kill: true }, context).catch(() => undefined);
-		}
+return { blocked, afterSnippets, final: await tab.evaluate(() => window.clicks) };`;
+		expect(await runInTab(textHtml, code, 30)).toEqual({
+			blocked: expect.stringContaining("covered by <div#text-overlay>"),
+			afterSnippets: { sliver: 1, snippets: 1, save: 0 },
+			final: { sliver: 1, snippets: 1, save: 2 },
+		});
 	}, 40_000);
 
-	test("prefers an on-screen text match over one clipped by a scroll container", async () => {
-		const session = makeSession();
-		const prelude = createBrowserPrelude(session);
-		const context = { session, toolCallId: "browser-text-click-clipped" };
-		const tabName = `text-click-clipped-${crypto.randomUUID()}`;
-		const clippedHtml = `<!doctype html>
-<div id="panel" style="width: 100px; overflow: auto; white-space: nowrap"><span style="display: inline-block; width: 400px"></span><button onclick="window.picks.push('clipped')">Pick</button></div>
-<button onclick="window.picks.push('visible')">Pick</button>
-<script>window.picks = [];</script>`;
-		await prelude.invoke(
-			{ action: "open", name: tabName, url: `data:text/html,${encodeURIComponent(clippedHtml)}` },
-			context,
-		);
-		try {
-			const result = await prelude.invoke(
-				{
-					action: "run",
-					name: tabName,
-					code: `await tab.click("text/Pick");
-return { picks: await tab.evaluate(() => window.picks), panelScroll: await tab.evaluate(() => document.querySelector("#panel").scrollLeft) };`,
-					timeout: 20,
-				},
-				context,
-			);
-			expect(valueFrom<unknown>(result)).toEqual({ picks: ["visible"], panelScroll: 0 });
-		} finally {
-			await prelude.invoke({ action: "close", name: tabName, kill: true }, context).catch(() => undefined);
-		}
-	}, 30_000);
-
-	test("clicks the first text match a scroll container shows a strip of, not one an overlay leaves an edge of", async () => {
-		const session = makeSession();
-		const prelude = createBrowserPrelude(session);
-		const context = { session, toolCallId: "browser-text-click-strip" };
-		const tabName = `text-click-strip-${crypto.randomUUID()}`;
-		// Each first button shows only its edge: 1px of 120px at a scroll panel's edge, 2px beside a fixed overlay,
-		// or 2px beside its wrapper's ::after, which hit testing reports as the wrapper, an ancestor.
+	test("clicks the first text match a scroll container shows a strip of, not one clipped or left an edge by an overlay", async () => {
+		// `clipped` hides its first match entirely in a scroll panel, which must not scroll to it. Each other first
+		// button shows only its edge: 1px of 120px at a scroll panel's edge, 2px beside a fixed overlay, or 2px beside
+		// its wrapper's ::after, which hit testing reports as the wrapper, an ancestor.
 		const fixtures = {
+			clipped: `<div id="panel" style="width: 100px; overflow: auto; white-space: nowrap"><span style="display: inline-block; width: 400px"></span><button onclick="window.picks.push('clipped')">Pick</button></div>
+<button onclick="window.picks.push('visible:' + document.querySelector('#panel').scrollLeft)">Pick</button>`,
 			strip: `<div style="width: 100px; overflow: auto; white-space: nowrap"><span style="display: inline-block; width: 99px"></span><button style="width: 120px" onclick="window.picks.push('strip')">Pick</button></div>
 <button onclick="window.picks.push('later')">Pick</button>`,
 			covered: `<button style="position: absolute; left: 10px; top: 10px; width: 120px" onclick="window.picks.push('covered')">Pick</button>
@@ -2044,13 +1366,7 @@ return { picks: await tab.evaluate(() => window.picks), panelScroll: await tab.e
 <div id="wrap"><button style="width: 120px" onclick="window.picks.push('pseudo')">Pick</button></div>
 <button onclick="window.picks.push('later')">Pick</button>`,
 		};
-		await prelude.invoke({ action: "open", name: tabName, url: "about:blank" }, context);
-		try {
-			const result = await prelude.invoke(
-				{
-					action: "run",
-					name: tabName,
-					code: `const picks = {};
+		const code = `const picks = {};
 for (const [name, html] of Object.entries(${JSON.stringify(fixtures)})) {
 	await tab.evaluate(html => {
 		document.body.innerHTML = html;
@@ -2058,40 +1374,35 @@ for (const [name, html] of Object.entries(${JSON.stringify(fixtures)})) {
 	}, html);
 	picks[name] = await tab.click("text/Pick").then(() => tab.evaluate(() => window.picks), error => String(error));
 }
-return picks;`,
-					timeout: 20,
-				},
-				context,
-			);
-			expect(valueFrom<unknown>(result)).toEqual({ strip: ["strip"], covered: ["overlay"], pseudo: ["later"] });
-		} finally {
-			await prelude.invoke({ action: "close", name: tabName, kill: true }, context).catch(() => undefined);
-		}
+return picks;`;
+		expect(await runInTab({ url: "about:blank" }, code)).toEqual({
+			clipped: ["visible:0"],
+			strip: ["strip"],
+			covered: ["overlay"],
+			pseudo: ["later"],
+		});
 	}, 30_000);
 
 	test("fails a click the browser does not deliver and completes the rest", async () => {
-		const browserHandle = await acquireBrowser({ kind: "headless", headless: true }, { cwd: process.cwd() });
-		if (!("browser" in browserHandle)) throw new Error("Expected a Puppeteer browser");
-		const page = await browserHandle.browser.newPage();
-		const outcomes = async (ids: string[]): Promise<Record<string, string>> => {
-			const result: Record<string, string> = {};
-			for (const id of ids) {
-				const handle = await page.$(`#${id}`);
-				if (!handle) throw new Error(`Expected #${id}`);
-				result[id] = await clickElement(handle, `click #${id}`).then(
-					() => "clicked",
-					error =>
-						String(error).includes("could not confirm the click reached")
-							? "refused"
-							: String(error).includes("covered by")
-								? "covered"
-								: String(error),
-				);
-				await handle.dispose();
-			}
-			return result;
-		};
-		try {
+		await withPage(async page => {
+			const outcomes = async (ids: string[]): Promise<Record<string, string>> => {
+				const result: Record<string, string> = {};
+				for (const id of ids) {
+					const handle = await page.$(`#${id}`);
+					if (!handle) throw new Error(`Expected #${id}`);
+					result[id] = await clickElement(handle, `click #${id}`).then(
+						() => "clicked",
+						error =>
+							String(error).includes("could not confirm the click reached")
+								? "refused"
+								: String(error).includes("covered by")
+									? "covered"
+									: String(error),
+					);
+					await handle.dispose();
+				}
+				return result;
+			};
 			// Shadow roots hold a disabled button around the host's content, or around an alternate slot only.
 			await page.setContent(`<button id="enabled">Enabled</button>
 <button id="disabled" disabled>Disabled</button>
@@ -2115,18 +1426,7 @@ document.getElementById("rerender").addEventListener("pointerdown", () => {
 	document.getElementById("rerender-host").innerHTML = "<button>Rerendered</button>";
 });
 </script>`);
-			expect(
-				await outcomes([
-					"enabled",
-					"disabled",
-					"inert",
-					"styled-inert",
-					"shadowed",
-					"actions",
-					"menu-item",
-					"rerender",
-				]),
-			).toEqual({
+			const expected = {
 				enabled: "clicked",
 				disabled: "refused",
 				inert: "refused",
@@ -2135,7 +1435,8 @@ document.getElementById("rerender").addEventListener("pointerdown", () => {
 				actions: "clicked",
 				"menu-item": "clicked",
 				rerender: "clicked",
-			});
+			};
+			expect(await outcomes(Object.keys(expected))).toEqual(expected);
 			// A modal dialog escapes the inert shell it sits in; the shell lies under its backdrop.
 			await page.setContent(`<div inert><button id="shell">Shell</button><dialog id="dlg"><button id="ok">OK</button></dialog></div>
 <script>document.getElementById("dlg").showModal();</script>`);
@@ -2152,20 +1453,15 @@ document.getElementById("rerender").addEventListener("pointerdown", () => {
 			await page.evaluate("document.querySelector('dialog').close()");
 			expect(await clickElement(closedButton, "click closed").then(() => "clicked")).toBe("clicked");
 			await closed.dispose();
-		} finally {
-			await page.close().catch(() => undefined);
-			if (browserHandle.browser.connected) await releaseBrowser(browserHandle, { kill: true });
-		}
+		});
 	}, 30_000);
 
 	test("keeps a click on an inert target undelivered while the relay's overlay host comes, changes and goes", async () => {
-		const browserHandle = await acquireBrowser({ kind: "headless", headless: true }, { cwd: process.cwd() });
-		if (!("browser" in browserHandle)) throw new Error("Expected a Puppeteer browser");
-		const page = await browserHandle.browser.newPage();
-		// On the press, the overlay host mounted before the click is replaced by a new one, which is then restyled;
-		// `pageToo` also changes the page itself, which still confirms the click.
-		const outcome = async (pageToo: boolean): Promise<string> => {
-			await page.setContent(`<div inert><button id="inert">Inert</button></div><p id="clock">0</p>
+		await withPage(async page => {
+			// On the press, the overlay host mounted before the click is replaced by a new one, which is then restyled;
+			// `pageToo` also changes the page itself, which still confirms the click.
+			const outcome = async (pageToo: boolean): Promise<string> => {
+				await page.setContent(`<div inert><button id="inert">Inert</button></div><p id="clock">0</p>
 <omp-overlay></omp-overlay>
 <script>
 addEventListener("pointerdown", () => {
@@ -2178,70 +1474,57 @@ addEventListener("pointerdown", () => {
 	${pageToo ? 'document.getElementById("clock").textContent = "1";' : ""}
 }, true);
 </script>`);
-			const handle = await page.$("#inert");
-			if (!handle) throw new Error("Expected #inert");
-			const result = await clickElement(handle, "click #inert").then(
-				() => "clicked",
-				error => (String(error).includes("could not confirm the click reached") ? "refused" : String(error)),
-			);
-			await handle.dispose();
-			// The host changed while the click was watched.
-			expect(await page.evaluate(`document.querySelector("omp-overlay").dataset.state`)).toBe("pressed");
-			return result;
-		};
-		try {
+				const handle = await page.$("#inert");
+				if (!handle) throw new Error("Expected #inert");
+				const result = await clickElement(handle, "click #inert").then(
+					() => "clicked",
+					error => (String(error).includes("could not confirm the click reached") ? "refused" : String(error)),
+				);
+				await handle.dispose();
+				// The host changed while the click was watched.
+				expect(await page.evaluate(`document.querySelector("omp-overlay").dataset.state`)).toBe("pressed");
+				return result;
+			};
 			expect(await outcome(false)).toBe("refused");
 			expect(await outcome(true)).toBe("clicked");
-		} finally {
-			await page.close().catch(() => undefined);
-			if (browserHandle.browser.connected) await releaseBrowser(browserHandle, { kill: true });
-		}
+		});
 	}, 30_000);
 
 	test("fails a click whose frame the page removes while the first press is down, and keeps one it removes on a click", async () => {
-		const browserHandle = await acquireBrowser({ kind: "headless", headless: true }, { cwd: process.cwd() });
-		if (!("browser" in browserHandle)) throw new Error("Expected a Puppeteer browser");
-		const page = await browserHandle.browser.newPage();
-		// Each frame counts its button's clicks on the top document, and removes itself on the `removeOn` event.
-		const frameClick = async (removeOn: string, clickCount = 1): Promise<{ outcome: string; clicks: string }> => {
-			const script = `const button = document.querySelector("button");
+		await withPage(async page => {
+			// Each frame counts its button's clicks on the top document, and removes itself on the `removeOn` event.
+			const frameClick = async (removeOn: string, clickCount = 1): Promise<{ outcome: string; clicks: string }> => {
+				const script = `const button = document.querySelector("button");
 button.addEventListener("click", () => { top.document.body.dataset.clicks = String(Number(top.document.body.dataset.clicks || 0) + 1); });
 button.addEventListener("${removeOn}", () => frameElement.remove());`;
-			const srcdoc = `<button>Bump</button><script>${script}</script>`
-				.replaceAll("&", "&amp;")
-				.replaceAll('"', "&quot;");
-			await page.setContent(
-				`<button style="position:absolute;inset:0;width:100%;height:100%" onclick="document.body.dataset.stray='1'">Behind</button><iframe style="position:relative" name="inner" srcdoc="${srcdoc}"></iframe>`,
-			);
-			const frame = await page.waitForFrame(candidate => candidate.name() === "inner");
-			const handle = await frame.waitForSelector("button");
-			if (!handle) throw new Error("Expected the frame's button");
-			const outcome = await clickElement(handle, "click bump", undefined, { count: clickCount }).then(
-				() => "clicked",
-				error => (String(error).includes("could not confirm the click") ? "unconfirmed" : String(error)),
-			);
-			await handle.dispose().catch(() => undefined);
-			if (removeOn !== "click") expect(await page.evaluate("document.body.dataset.stray || '0'")).toBe("0");
-			return { outcome, clicks: String(await page.evaluate("document.body.dataset.clicks || '0'")) };
-		};
-		try {
+				const srcdoc = `<button>Bump</button><script>${script}</script>`
+					.replaceAll("&", "&amp;")
+					.replaceAll('"', "&quot;");
+				await page.setContent(
+					`<button style="position:absolute;inset:0;width:100%;height:100%" onclick="document.body.dataset.stray='1'">Behind</button><iframe style="position:relative" name="inner" srcdoc="${srcdoc}"></iframe>`,
+				);
+				const frame = await page.waitForFrame(candidate => candidate.name() === "inner");
+				const handle = await frame.waitForSelector("button");
+				if (!handle) throw new Error("Expected the frame's button");
+				const outcome = await clickElement(handle, "click bump", undefined, { count: clickCount }).then(
+					() => "clicked",
+					error => (String(error).includes("could not confirm the click") ? "unconfirmed" : String(error)),
+				);
+				await handle.dispose().catch(() => undefined);
+				if (removeOn !== "click") expect(await page.evaluate("document.body.dataset.stray || '0'")).toBe("0");
+				return { outcome, clicks: String(await page.evaluate("document.body.dataset.clicks || '0'")) };
+			};
 			expect(await frameClick("pointerdown")).toEqual({ outcome: "unconfirmed", clicks: "0" });
 			expect(await frameClick("mousedown")).toEqual({ outcome: "unconfirmed", clicks: "0" });
 			expect(await frameClick("pointerdown", 2)).toEqual({ outcome: "unconfirmed", clicks: "0" });
 			// The page acts on the click and removes the frame after it, as a consent or sign-in frame closing does.
 			expect(await frameClick("click")).toEqual({ outcome: "clicked", clicks: "1" });
 			expect(await frameClick("click", 2)).toEqual({ outcome: "clicked", clicks: "1" });
-		} finally {
-			await page.close().catch(() => undefined);
-			if (browserHandle.browser.connected) await releaseBrowser(browserHandle, { kill: true });
-		}
+		});
 	}, 30_000);
 
 	test("keeps a child-frame click delivered when the first press navigates its frame", async () => {
-		const browserHandle = await acquireBrowser({ kind: "headless", headless: true }, { cwd: process.cwd() });
-		if (!("browser" in browserHandle)) throw new Error("Expected a Puppeteer browser");
-		const page = await browserHandle.browser.newPage();
-		try {
+		await withPage(async page => {
 			await page.setContent(
 				`<iframe name="inner" srcdoc="<button onpointerdown='location.replace(&quot;about:blank&quot;)'>Go</button>"></iframe>`,
 			);
@@ -2254,71 +1537,31 @@ button.addEventListener("${removeOn}", () => frameElement.remove());`;
 			expect(frame.detached).toBe(false);
 			expect(frame.url()).toBe("about:blank");
 			await handle.dispose().catch(() => undefined);
-		} finally {
-			await page.close().catch(() => undefined);
-			if (browserHandle.browser.connected) await releaseBrowser(browserHandle, { kill: true });
-		}
+		});
 	});
 
-	test("skips an off-screen text match that stays clipped once scrolled to", async () => {
-		const browserHandle = await acquireBrowser({ kind: "headless", headless: true }, { cwd: process.cwd() });
-		if (!("browser" in browserHandle)) throw new Error("Expected a Puppeteer browser");
-		const page = await browserHandle.browser.newPage();
-		try {
-			await page.setContent(`<div style="height: 3000px"></div><div style="overflow: hidden; height: 0"><button id="clipped">Far</button></div>
-<div style="height: 3000px"></div><button id="enabled">Far</button>`);
-			const handles = await page.$$("text/Far");
-			const winner = await resolveActionableQueryHandlerClickTarget(handles);
-			const winnerId = await winner?.evaluate(el => {
-				// Puppeteer's page callback type cannot name DOM globals in this test environment.
-				const element = el as unknown as { id: string };
-				return element.id;
-			});
-			expect(winnerId).toBe("enabled");
-			await Promise.all([winner, ...handles].map(handle => handle?.dispose()));
-		} finally {
-			await page.close().catch(() => undefined);
-			if (browserHandle.browser.connected) await releaseBrowser(browserHandle, { kill: true });
-		}
-	}, 30_000);
-
 	test("scrolls off-screen text matches only until the first reachable one", async () => {
-		const browserHandle = await acquireBrowser({ kind: "headless", headless: true }, { cwd: process.cwd() });
-		if (!("browser" in browserHandle)) throw new Error("Expected a Puppeteer browser");
-		const page = await browserHandle.browser.newPage();
-		try {
+		await withPage(async page => {
 			await page.setContent(`<div style="height: 3000px"></div><button id="near">Far</button>
 <div style="height: 3000px"></div><button id="farther">Far</button>`);
-			const handles = await page.$$("text/Far");
-			const winner = await resolveActionableQueryHandlerClickTarget(handles);
+			expect(await resolvedWinner(page, "text/Far")).toBe("near");
 			// The page stays where the last probe scrolled it, so the farther match must not have been probed.
 			const probe = await page.evaluate(() => {
-				// Puppeteer's page callback type cannot name DOM globals in this test environment.
 				const page = globalThis as unknown as {
 					scrollY: number;
 					innerHeight: number;
 					document: { querySelector(selector: string): { offsetTop: number } };
 				};
-				const nearTop = page.document.querySelector("#near").offsetTop;
-				return { scrollY: page.scrollY, nearBottomScroll: nearTop + page.innerHeight };
+				return {
+					scrollY: page.scrollY,
+					nearBottomScroll: page.document.querySelector("#near").offsetTop + page.innerHeight,
+				};
 			});
-			const winnerId = await winner?.evaluate(el => {
-				const element = el as unknown as { id: string };
-				return element.id;
-			});
-			expect(winnerId).toBe("near");
 			expect(probe.scrollY).toBeLessThan(probe.nearBottomScroll);
-			await Promise.all([winner, ...handles].map(handle => handle?.dispose()));
-		} finally {
-			await page.close().catch(() => undefined);
-			if (browserHandle.browser.connected) await releaseBrowser(browserHandle, { kill: true });
-		}
+		});
 	}, 30_000);
 
 	test("clips query matches only by overflow boxes holding their containing block, through slots", async () => {
-		const browserHandle = await acquireBrowser({ kind: "headless", headless: true }, { cwd: process.cwd() });
-		if (!("browser" in browserHandle)) throw new Error("Expected a Puppeteer browser");
-		const page = await browserHandle.browser.newPage();
 		const later = `<button id="later" style="position: absolute; top: 200px; left: 10px">Pick</button>`;
 		const shadow = (id: string, html: string) =>
 			`document.getElementById(${JSON.stringify(id)}).attachShadow({ mode: "open" }).innerHTML = ${JSON.stringify(html)};`;
@@ -2326,6 +1569,10 @@ button.addEventListener("${removeOn}", () => frameElement.remove());`;
 		// Puppeteer's text handler yields a shadow host rather than its slotted children, so slotted
 		// fixtures pass CSS-selected handles straight to the resolver.
 		const fixtures: Record<string, { html: string; winner: string; selector?: string }> = {
+			"off-screen and still clipped once scrolled to": {
+				html: `<div style="height: 3000px"></div><div style="overflow: hidden; height: 0"><button id="clipped">Pick</button></div><div style="height: 3000px"></div><button id="enabled">Pick</button>`,
+				winner: "enabled",
+			},
 			// The static overflow box is not the absolute button's containing block, so it does not clip it.
 			"absolute escaping a static clip": {
 				html: `<div style="overflow: hidden; height: 0"><button id="escaped" style="position: absolute; top: 10px; left: 10px">Pick</button></div>${later}`,
@@ -2375,98 +1622,35 @@ document.getElementById("outer").shadowRoot.getElementById("inner").attachShadow
 				winner: "later",
 			},
 		};
-		try {
+		await withPage(async page => {
 			const winners: Record<string, string | undefined> = {};
-			for (const [name, fixture] of Object.entries(fixtures)) {
+			for (const name in fixtures) {
+				const fixture = fixtures[name]!;
 				await page.setContent(`<!doctype html><body style="margin: 0">${fixture.html}</body>`);
-				const handles = await page.$$(fixture.selector ?? "text/Pick");
-				const winner = await resolveActionableQueryHandlerClickTarget(handles);
-				winners[name] = await winner?.evaluate(el => {
-					// Puppeteer's page callback type cannot name DOM globals in this test environment.
-					const element = el as unknown as { id: string };
-					return element.id;
-				});
-				await Promise.all([winner, ...handles].map(handle => handle?.dispose()));
+				winners[name] = await resolvedWinner(page, fixture.selector ?? "text/Pick");
 			}
 			expect(winners).toEqual(Object.fromEntries(Object.entries(fixtures).map(([name, f]) => [name, f.winner])));
-		} finally {
-			await page.close().catch(() => undefined);
-			if (browserHandle.browser.connected) await releaseBrowser(browserHandle, { kill: true });
-		}
+		});
 	}, 30_000);
 });
 
 describe.skipIf(!CHROMIUM_AVAILABLE)("browser element handle clicks", () => {
-	test("presses the requested button and click count through an element handle", async () => {
-		const session = makeSession();
-		const prelude = createBrowserPrelude(session);
-		const context = { session, toolCallId: "browser-element-click" };
-		const tabName = `element-click-${crypto.randomUUID()}`;
-		const menuHtml = `<!doctype html><button id="menu">Menu</button>
-<script>window.presses = []; for (const type of ["mousedown", "dblclick", "contextmenu"]) document.querySelector("#menu").addEventListener(type, event => { presses.push(type + ":" + event.button); event.preventDefault(); });</script>`;
-		await prelude.invoke(
-			{ action: "open", name: tabName, url: `data:text/html,${encodeURIComponent(menuHtml)}` },
-			context,
-		);
-		try {
-			const result = await prelude.invoke(
-				{
-					action: "run",
-					name: tabName,
-					code: `const { elements } = await tab.observe();
+	test("presses the requested button and click count through an element handle, tab.click and frame.click", async () => {
+		const record = `window.presses = []; for (const type of ["mousedown", "dblclick", "contextmenu"]) document.querySelector("#menu").addEventListener(type, event => { presses.push(type + ":" + event.button); event.preventDefault(); });`;
+		const menuHtml = `<!doctype html><button id="menu">Menu</button><script>${record}</script><iframe name="inner" srcdoc="<button id='menu'>Menu</button>"></iframe>`;
+		const code = `const { elements } = await tab.observe();
 const menu = await tab.id(elements.find(element => element.name === "Menu").id);
 await menu.click({ button: "right" });
 await menu.click({ count: 2 });
-return await tab.evaluate(() => window.presses);`,
-					timeout: 15,
-				},
-				context,
-			);
-			expect(valueFrom<string[]>(result)).toEqual([
-				"mousedown:2",
-				"contextmenu:2",
-				"mousedown:0",
-				"mousedown:0",
-				"dblclick:0",
-			]);
-		} finally {
-			await prelude.invoke({ action: "close", name: tabName, kill: true }, context).catch(() => undefined);
-		}
-	}, 30_000);
-
-	test("presses the requested button and click count through tab.click and frame.click", async () => {
-		const session = makeSession();
-		const prelude = createBrowserPrelude(session);
-		const context = { session, toolCallId: "browser-tab-click" };
-		const tabName = `tab-click-${crypto.randomUUID()}`;
-		const record = `window.presses = []; for (const type of ["mousedown", "dblclick", "contextmenu"]) document.querySelector("#menu").addEventListener(type, event => { presses.push(type + ":" + event.button); event.preventDefault(); });`;
-		const menuHtml = `<!doctype html><button id="menu">Menu</button><script>${record}</script><iframe name="inner" srcdoc="<button id='menu'>Menu</button>"></iframe>`;
-		await prelude.invoke(
-			{ action: "open", name: tabName, url: `data:text/html,${encodeURIComponent(menuHtml)}` },
-			context,
-		);
-		try {
-			const result = await prelude.invoke(
-				{
-					action: "run",
-					name: tabName,
-					code: `await tab.click("#menu", { button: "right" });
+const handle = await tab.evaluate(() => window.presses.splice(0));
+await tab.click("#menu", { button: "right" });
 await tab.click("text/Menu", { count: 2 });
 const inner = await tab.frame("inner");
 await inner.evaluate(${JSON.stringify(record)});
 await inner.click("#menu", { button: "right" });
-return [await tab.evaluate(() => window.presses), await inner.evaluate(() => window.presses)];`,
-					timeout: 15,
-				},
-				context,
-			);
-			expect(valueFrom<string[][]>(result)).toEqual([
-				["mousedown:2", "contextmenu:2", "mousedown:0", "mousedown:0", "dblclick:0"],
-				["mousedown:2", "contextmenu:2"],
-			]);
-		} finally {
-			await prelude.invoke({ action: "close", name: tabName, kill: true }, context).catch(() => undefined);
-		}
+return [handle, await tab.evaluate(() => window.presses), await inner.evaluate(() => window.presses)];`;
+		const sequence = ["mousedown:2", "contextmenu:2", "mousedown:0", "mousedown:0", "dblclick:0"];
+		expect(await runInTab(menuHtml, code)).toEqual([sequence, sequence, ["mousedown:2", "contextmenu:2"]]);
 	}, 30_000);
 
 	// A trapped button takes no clicks, and the page rebuilds the list once a click scrolls the button to the middle
@@ -2479,27 +1663,9 @@ return [await tab.evaluate(() => window.presses), await inner.evaluate(() => win
 addEventListener("scroll", () => { const vol = document.querySelector("#vol"); if (scrollY > 0 && vol?.style.pointerEvents === "none") ${rebuild}; }); render(${trapped});</script>`;
 
 	test("looks a selector up again when the page replaces its element before the click, and fails a replaced handle at once", async () => {
-		const session = makeSession();
-		const prelude = createBrowserPrelude(session);
-		const context = { session, toolCallId: "browser-replaced-click" };
-		const tabName = `replaced-click-${crypto.randomUUID()}`;
-		const listHtml = replacingList("render(false)");
 		const frameHtml = replacingList("render(false)", true);
 		const frameScript = `const inner = document.createElement("iframe"); inner.name = "inner"; inner.style = "position: absolute; top: 0; left: 300px; width: 900px; height: 700px; border: 0"; inner.srcdoc = ${JSON.stringify(frameHtml).replaceAll("</", "<\\/")}; document.body.append(inner);`;
-		await prelude.invoke(
-			{
-				action: "open",
-				name: tabName,
-				url: `data:text/html,${encodeURIComponent(`${listHtml}<script>${frameScript}</script>`)}`,
-			},
-			context,
-		);
-		try {
-			const result = await prelude.invoke(
-				{
-					action: "run",
-					name: tabName,
-					code: `await tab.evaluate(() => window.render(true));
+		const code = `await tab.evaluate(() => window.render(true));
 await tab.click("#vol");
 await tab.evaluate(() => window.render(true));
 await tab.click("text/pgdata-2");
@@ -2508,31 +1674,20 @@ await inner.click("#vol");
 const { elements } = await tab.observe();
 const vol = await tab.id(elements.find(element => element.name === "pgdata-2").id);
 await tab.evaluate(() => window.render(false));
-let error = "";
-try { await vol.click(); } catch (caught) { error = String(caught?.message ?? caught); }
+const error = await vol.click().then(() => "", caught => String(caught?.message ?? caught));
 const clicks = () => document.body.dataset.clicks;
-return { clicks: await tab.evaluate(clicks), frameClicks: await inner.evaluate(clicks), error };`,
-					timeout: 20,
-				},
-				context,
-			);
-			const { clicks, frameClicks, error } = valueFrom<{ clicks: string; frameClicks: string; error: string }>(
-				result,
-			);
-			expect(clicks).toBe("vol vol ");
-			expect(frameClicks).toBe("vol ");
-			expect(error).toContain("is detached from the document");
-			expect(error).not.toContain("timed out");
-		} finally {
-			await prelude.invoke({ action: "close", name: tabName, kill: true }, context).catch(() => undefined);
-		}
+return { clicks: await tab.evaluate(clicks), frameClicks: await inner.evaluate(clicks), error };`;
+		const { error, ...clicks } = await runInTab<{ error: string }>(
+			`${replacingList("render(false)")}<script>${frameScript}</script>`,
+			code,
+		);
+		expect(clicks).toEqual({ clicks: "vol vol ", frameClicks: "vol " });
+		expect(error).toContain("is detached from the document");
+		expect(error).not.toContain("timed out");
 	}, 30_000);
 
 	test("looks replaced checkboxes up before returning their state and replaced radios up before unchecking", async () => {
-		const browserHandle = await acquireBrowser({ kind: "headless", headless: true }, { cwd: process.cwd() });
-		if (!("browser" in browserHandle)) throw new Error("Expected a Puppeteer browser");
-		const page = await browserHandle.browser.newPage();
-		try {
+		await withPage(async page => {
 			await page.setContent(
 				'<input id="check" type="checkbox"><input id="uncheck" type="checkbox" checked><input id="radio" type="radio" checked>',
 			);
@@ -2578,48 +1733,45 @@ return { clicks: await tab.evaluate(clicks), frameClicks: await inner.evaluate(c
 				);
 			}
 			expect(await page.$$eval("input", inputs => inputs.map(input => input.checked))).toEqual([true, false, false]);
-		} finally {
-			await page.close().catch(() => undefined);
-			if (browserHandle.browser.connected) await releaseBrowser(browserHandle, { kill: true });
-		}
+		});
 	});
 
-	test("a click whose element the page removed after replacing it reports the selector matching nothing", async () => {
-		const session = makeSession();
-		const prelude = createBrowserPrelude(session);
-		const context = { session, toolCallId: "browser-removed-click" };
-		const tabName = `removed-click-${crypto.randomUUID()}`;
-		const listHtml = replacingList('document.querySelector("#list").innerHTML = ""');
-		await prelude.invoke(
-			{ action: "open", name: tabName, url: `data:text/html,${encodeURIComponent(listHtml)}` },
-			context,
-		);
-		try {
-			const result = await prelude.invoke(
-				{
-					action: "run",
-					name: tabName,
-					code: `await tab.evaluate(() => window.render(true));
-try { await tab.click("#vol"); return "clicked"; } catch (caught) { return String(caught?.message ?? caught); }`,
-					timeout: 4,
-				},
-				context,
+	test.each([
+		[
+			"a click whose element the page removed after replacing it reports the selector matching nothing",
+			replacingList('document.querySelector("#list").innerHTML = ""'),
+			`await tab.evaluate(() => window.render(true)); await tab.click("#vol");`,
+			2,
+			["timed out", "selector currently matches no elements"],
+			"detached",
+		],
+		[
+			"an action on a selector the page cannot parse fails at once, naming a prefix inside a CSS list",
+			"<input name=projectName>",
+			`await tab.fill('input[name="projectName"], label/Project name', "omp");`,
+			20,
+			["is not a valid selector", "a label/ prefix applies to the whole selector and cannot join a CSS list"],
+			"timed out",
+		],
+	])(
+		"%s",
+		async (_label, html, action, timeout, contains, absent) => {
+			const error = await runInTab<string>(
+				html,
+				`try { ${action} return "done"; } catch (caught) { return String(caught?.message ?? caught); }`,
+				timeout,
 			);
-			const error = valueFrom<string>(result);
-			expect(error).toContain("timed out");
-			expect(error).toContain("selector currently matches no elements");
-			expect(error).not.toContain("detached");
-		} finally {
-			await prelude.invoke({ action: "close", name: tabName, kill: true }, context).catch(() => undefined);
-		}
-	}, 30_000);
+			for (const part of contains) expect(error).toContain(part);
+			expect(error).not.toContain(absent);
+		},
+		30_000,
+	);
 });
 
 describe("looking a replaced element up again", () => {
-	// Stands in for the handles `resolve` returns; `act` decides what happens to each.
-	const handle = {} as ElementHandle;
-
 	test("looks the element up again after each replacement, and reports a wait that runs out clicking as replaced", async () => {
+		// Stands in for the handles `resolve` returns; `act` decides what happens to each.
+		const handle = {} as ElementHandle;
 		const controller = new AbortController();
 		let lookups = 0;
 		const error = await rejectionOf(

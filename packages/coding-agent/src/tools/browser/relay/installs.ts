@@ -1,6 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import {
+	errorMessage,
 	getBrowserRelayInstallRegistryFile,
 	isEnoent,
 	isRecord,
@@ -12,19 +13,14 @@ import { writeFileAtomically } from "../../../utils/atomic-file";
 import {
 	defaultRelayExtensionDir,
 	extensionIdForPath,
-	RELAY_EXTENSION_BUILD,
+	loadRelayExtension,
+	type RelayExtensionBundle,
 	writeRelayExtension,
 } from "./extension-files";
-import { DEFAULT_RELAY_URL } from "./kind";
+import { discoverRelayEndpoints } from "./discovery";
+import { embeddedRelayExtensionBuild } from "./embedded-extension";
 import { refreshRelayNativeHost } from "./native-host-manifest";
-import {
-	isOlderOmpVersion,
-	type PanelInstall,
-	RELAY_RECHECK_PATH,
-} from "./protocol";
-
-/** The files this omp writes: its version and extension build. A source checkout changes the build, not the version. */
-const INSTALL_STAMP = `${VERSION}+${RELAY_EXTENSION_BUILD}`;
+import { isOlderOmpVersion, type PanelInstall, RELAY_RECHECK_PATH } from "./protocol";
 
 /** Managed extension directory and the last asset version omp wrote there. */
 export interface RelayInstall {
@@ -62,9 +58,11 @@ function installKey(dir: string): string {
 	return process.platform === "win32" ? dir.toLowerCase() : dir;
 }
 
-function resolveLocations(
-	options: RelayInstallLocations,
-): Required<RelayInstallLocations> {
+function findInstall(registry: RelayInstallRegistry, dir: string): RelayInstall | undefined {
+	return registry.installs.find(row => installKey(row.dir) === installKey(dir));
+}
+
+function resolveLocations(options: RelayInstallLocations) {
 	return {
 		registryFile: options.registryFile ?? getBrowserRelayInstallRegistryFile(),
 		defaultDir:
@@ -72,13 +70,23 @@ function resolveLocations(
 			(options.registryFile
 				? path.join(path.dirname(options.registryFile), "extension")
 				: defaultRelayExtensionDir()),
-		relayUrl:
-			options.relayUrl !== undefined
-				? options.relayUrl
-				: options.registryFile
-					? null
-					: DEFAULT_RELAY_URL,
 	};
+}
+
+/** Runs `fn` on a fresh read of the registry while holding its file lock. */
+async function withRegistry<T>(registryFile: string, fn: (registry: RelayInstallRegistry) => Promise<T>): Promise<T> {
+	await fs.mkdir(path.dirname(registryFile), { recursive: true });
+	return withFileLock(registryFile, async () => fn(await readRelayInstallRegistry(registryFile)));
+}
+
+function saveRegistry(registryFile: string, registry: RelayInstallRegistry): Promise<void> {
+	return writeFileAtomically(registryFile, `${JSON.stringify(registry, null, 2)}\n`);
+}
+
+/** Records that this omp just wrote `row`'s folder. */
+function markWritten(row: RelayInstall): void {
+	row.ompVersion = VERSION;
+	row.writtenAt = Date.now();
 }
 
 /**
@@ -86,8 +94,10 @@ function resolveLocations(
  * (see `RelayBridge.recheckExtensions`). No relay listening, or one too old for the endpoint, is fine: the next
  * extension hello runs the same check.
  */
-async function recheckRelay(relayUrl: string | null): Promise<void> {
-	if (relayUrl === null) return;
+async function recheckRelay(options: RelayInstallLocations): Promise<void> {
+	let { relayUrl } = options;
+	if (relayUrl === undefined && !options.registryFile) relayUrl = (await discoverRelayEndpoints())[0];
+	if (relayUrl == null) return;
 	await fetch(`${relayUrl.replace(/\/+$/, "")}${RELAY_RECHECK_PATH}`, {
 		method: "POST",
 		signal: AbortSignal.timeout(1_000),
@@ -122,17 +132,12 @@ export async function readRelayInstallRegistry(
 		const key = installKey(dir);
 		const existing = installs.get(key);
 		if (!existing || row.writtenAt >= existing.writtenAt) {
-			installs.set(key, {
-				dir,
-				ompVersion: row.ompVersion,
-				writtenAt: row.writtenAt,
-			});
+			installs.set(key, { dir, ompVersion: row.ompVersion, writtenAt: row.writtenAt });
 		}
 	}
 	return {
 		installs: [...installs.values()],
-		lastSynced:
-			typeof data.lastSynced === "string" ? data.lastSynced : undefined,
+		lastSynced: typeof data.lastSynced === "string" ? data.lastSynced : undefined,
 	};
 }
 
@@ -140,8 +145,7 @@ export async function readRelayInstallRegistry(
 async function readManifestVersion(file: string): Promise<string | null> {
 	try {
 		const data: unknown = await Bun.file(file).json();
-		if (isRecord(data) && typeof data.version_name === "string")
-			return data.version_name;
+		if (isRecord(data) && typeof data.version_name === "string") return data.version_name;
 	} catch (error) {
 		if (isEnoent(error)) return null;
 		if (!(error instanceof SyntaxError)) throw error;
@@ -149,23 +153,14 @@ async function readManifestVersion(file: string): Promise<string | null> {
 	return "";
 }
 
-async function adoptDefaultInstall(
-	registry: RelayInstallRegistry,
-	defaultDir: string,
-): Promise<boolean> {
+/** Adds the default folder to `registry` once it holds an install; returns whether it was added. */
+async function adoptDefaultInstall(registry: RelayInstallRegistry, defaultDir: string): Promise<boolean> {
 	try {
 		const dir = await fs.realpath(defaultDir);
-		if (
-			registry.installs.some((row) => installKey(row.dir) === installKey(dir))
-		)
-			return false;
+		if (findInstall(registry, dir)) return false;
 		const manifest = await fs.stat(path.join(dir, "manifest.json"));
 		if (!manifest.isFile()) return false;
-		registry.installs.push({
-			dir,
-			ompVersion: null,
-			writtenAt: manifest.mtimeMs,
-		});
+		registry.installs.push({ dir, ompVersion: null, writtenAt: manifest.mtimeMs });
 		return true;
 	} catch (error) {
 		if (isEnoent(error)) return false;
@@ -173,15 +168,18 @@ async function adoptDefaultInstall(
 	}
 }
 
-/** Report known install folders and their recorded versions for the panel diagnostics. */
-export async function readRelayInstalls(
-	options: RelayInstallLocations = {},
-): Promise<PanelInstall[]> {
+/** Every install record, the default folder included once it exists. */
+async function knownInstalls(options: RelayInstallLocations): Promise<RelayInstall[]> {
 	const { registryFile, defaultDir } = resolveLocations(options);
 	const registry = await readRelayInstallRegistry(registryFile);
 	await adoptDefaultInstall(registry, defaultDir);
+	return registry.installs;
+}
+
+/** Report known install folders and their recorded versions for the panel diagnostics. */
+export async function readRelayInstalls(options: RelayInstallLocations = {}): Promise<PanelInstall[]> {
 	return Promise.all(
-		registry.installs.map(async ({ dir, ompVersion }) => ({
+		(await knownInstalls(options)).map(async ({ dir, ompVersion }) => ({
 			dir,
 			version: ompVersion,
 			missing: !(await Bun.file(path.join(dir, "manifest.json")).exists()),
@@ -194,51 +192,30 @@ export async function readRelayInstalls(
  * messaging host admits and the extensions a relay may rewrite and reload. Registry dirs are canonical, so each id is
  * the one Chrome derived when the folder was loaded unpacked.
  */
-export async function registeredRelayExtensionIds(
-	options: RelayInstallLocations = {},
-): Promise<string[]> {
-	const { registryFile, defaultDir } = resolveLocations(options);
-	const registry = await readRelayInstallRegistry(registryFile);
-	await adoptDefaultInstall(registry, defaultDir);
-	return registry.installs.map((row) => extensionIdForPath(row.dir));
+export async function registeredRelayExtensionIds(options: RelayInstallLocations = {}): Promise<string[]> {
+	return (await knownInstalls(options)).map(row => extensionIdForPath(row.dir));
 }
 
 /** Install the requested copy, recording its real directory and preserving any existing default installation. */
-export async function installRelayExtension(
-	dir: string,
-	options: RelayInstallLocations = {},
-): Promise<string> {
-	const { registryFile, defaultDir, relayUrl } = resolveLocations(options);
-	await fs.mkdir(path.dirname(registryFile), { recursive: true });
+export async function installRelayExtension(dir: string, options: RelayInstallLocations = {}): Promise<string> {
+	const { registryFile, defaultDir } = resolveLocations(options);
 	let written = false;
-	const canonical = await withFileLock(registryFile, async () => {
-		const registry = await readRelayInstallRegistry(registryFile);
+	const canonical = await withRegistry(registryFile, async registry => {
 		await fs.mkdir(dir, { recursive: true });
 		const canonical = await fs.realpath(dir);
 		written = await writeRelayExtension(canonical, VERSION);
-		const current = registry.installs.find(
-			(row) => installKey(row.dir) === installKey(canonical),
-		);
+		let current = findInstall(registry, canonical);
 		const updated = !current || written || current.ompVersion !== VERSION;
 		if (!current) {
-			registry.installs.push({
-				dir: canonical,
-				ompVersion: VERSION,
-				writtenAt: Date.now(),
-			});
-		} else if (updated) {
-			current.ompVersion = VERSION;
-			current.writtenAt = Date.now();
+			current = { dir: canonical, ompVersion: VERSION, writtenAt: 0 };
+			registry.installs.push(current);
 		}
+		if (updated) markWritten(current);
 		const adopted = await adoptDefaultInstall(registry, defaultDir);
-		if (updated || adopted)
-			await writeFileAtomically(
-				registryFile,
-				`${JSON.stringify(registry, null, 2)}\n`,
-			);
+		if (updated || adopted) await saveRegistry(registryFile, registry);
 		return canonical;
 	});
-	if (written) await recheckRelay(relayUrl);
+	if (written) await recheckRelay(options);
 	return canonical;
 }
 
@@ -247,114 +224,86 @@ export interface RelayInstallSyncOptions extends RelayInstallLocations {
 	mode?: "explicit" | "startup" | "relay";
 }
 
+/** Brings one install folder up to this omp's assets; returns whether the registry row changed. */
+async function syncInstall(
+	row: RelayInstall,
+	mode: RelayInstallSyncOptions["mode"],
+	load: () => Promise<RelayExtensionBundle>,
+	results: RelayInstallSyncResult[],
+): Promise<boolean> {
+	const { dir } = row;
+	try {
+		if (!(await fs.lstat(dir)).isDirectory()) {
+			results.push({ dir, status: "missing" });
+			return false;
+		}
+		const installed = await readManifestVersion(path.join(dir, "manifest.json"));
+		if (mode === "relay" && installed !== null && isOlderOmpVersion(VERSION, installed)) {
+			results.push({ dir, status: "up to date", ompVersion: installed });
+			return false;
+		}
+		const written = await writeRelayExtension(dir, VERSION, load());
+		results.push({ dir, status: written ? "written" : "up to date", ompVersion: VERSION });
+		if (!written && row.ompVersion === VERSION) return false;
+		markWritten(row);
+		return true;
+	} catch (error) {
+		results.push(
+			isEnoent(error) ? { dir, status: "missing" } : { dir, status: "failed", error: errorMessage(error) },
+		);
+		return false;
+	}
+}
+
 /** Reconcile every known install with this omp's assets without recreating missing directories. */
-export async function syncRelayInstalls(
-	options: RelayInstallSyncOptions = {},
-): Promise<RelayInstallSyncResult[]> {
-	const { registryFile, defaultDir, relayUrl } = resolveLocations(options);
+export async function syncRelayInstalls(options: RelayInstallSyncOptions = {}): Promise<RelayInstallSyncResult[]> {
+	const { mode } = options;
+	const { registryFile, defaultDir } = resolveLocations(options);
 	const initial = await readRelayInstallRegistry(registryFile);
-	if (options.mode === "startup" && initial.lastSynced === INSTALL_STAMP)
-		return [];
-	if (
-		initial.installs.length === 0 &&
-		!(await Bun.file(path.join(defaultDir, "manifest.json")).exists())
-	)
-		return [];
-	await fs.mkdir(path.dirname(registryFile), { recursive: true });
-	const synced = await withFileLock(registryFile, async () => {
-		const registry = await readRelayInstallRegistry(registryFile);
-		if (options.mode === "startup" && registry.lastSynced === INSTALL_STAMP)
-			return [];
+	if (initial.installs.length === 0 && !(await Bun.file(path.join(defaultDir, "manifest.json")).exists())) return [];
+	// Loaded at most once per sync, on the first folder written, and released when the sync returns.
+	let bundle: Promise<RelayExtensionBundle> | undefined;
+	const load = (): Promise<RelayExtensionBundle> => (bundle ??= loadRelayExtension());
+	// The files this omp writes: a source checkout changes the build, not the version. Builds carry the build id
+	// beside the embedded asset, so only a source checkout loads here; one that never generated it fails here.
+	const stamp = `${VERSION}+${embeddedRelayExtensionBuild ?? (await load()).build}`;
+	if (mode === "startup" && initial.lastSynced === stamp) return [];
+	const synced = await withRegistry(registryFile, async registry => {
+		if (mode === "startup" && registry.lastSynced === stamp) return [];
 		let changed = await adoptDefaultInstall(registry, defaultDir);
 		const results: RelayInstallSyncResult[] = [];
 		for (const row of registry.installs) {
-			const { dir } = row;
-			try {
-				if (!(await fs.lstat(dir)).isDirectory()) {
-					results.push({ dir, status: "missing" });
-					continue;
-				}
-				const installed = await readManifestVersion(
-					path.join(dir, "manifest.json"),
-				);
-				if (
-					options.mode === "relay" &&
-					installed !== null &&
-					isOlderOmpVersion(VERSION, installed)
-				) {
-					results.push({ dir, status: "up to date", ompVersion: installed });
-					continue;
-				}
-				const written = await writeRelayExtension(dir, VERSION);
-				if (written || row.ompVersion !== VERSION) {
-					row.ompVersion = VERSION;
-					row.writtenAt = Date.now();
-					changed = true;
-				}
-				results.push({
-					dir,
-					status: written ? "written" : "up to date",
-					ompVersion: VERSION,
-				});
-			} catch (error) {
-				results.push(
-					isEnoent(error)
-						? { dir, status: "missing" }
-						: {
-								dir,
-								status: "failed",
-								error: error instanceof Error ? error.message : String(error),
-							},
-				);
-			}
+			if (await syncInstall(row, mode, load, results)) changed = true;
 		}
-		if (options.mode !== "relay") {
+		if (mode !== "relay") {
 			try {
 				await refreshRelayNativeHost(
-					registry.installs.map((row) => extensionIdForPath(row.dir)),
+					registry.installs.map(row => extensionIdForPath(row.dir)),
 					{ dir: path.dirname(registryFile) },
 				);
-				if (
-					registry.lastSynced !== INSTALL_STAMP &&
-					!results.some((result) => result.status === "failed")
-				) {
-					registry.lastSynced = INSTALL_STAMP;
+				if (registry.lastSynced !== stamp && !results.some(result => result.status === "failed")) {
+					registry.lastSynced = stamp;
 					changed = true;
 				}
 			} catch (error) {
-				logger.warn("browser relay native host refresh failed", {
-					error: String(error),
-				});
+				logger.warn("browser relay native host refresh failed", { error: String(error) });
 			}
 		}
-		if (changed)
-			await writeFileAtomically(
-				registryFile,
-				`${JSON.stringify(registry, null, 2)}\n`,
-			);
+		if (changed) await saveRegistry(registryFile, registry);
 		return results;
 	});
 	// The relay's own sync already reloads the extension it ran for.
-	if (
-		options.mode !== "relay" &&
-		synced.some((result) => result.status === "written")
-	)
-		await recheckRelay(relayUrl);
+	if (mode !== "relay" && synced.some(result => result.status === "written")) await recheckRelay(options);
 	return synced;
 }
 
 /** Catch up installs on a normal startup after a version change without delaying the session. */
 export function syncRelayInstallsOnStartup(): void {
 	void syncRelayInstalls({ mode: "startup" })
-		.then((results) => {
+		.then(results => {
 			for (const result of results) {
-				if (result.status === "failed")
-					logger.warn("browser relay install sync failed", result);
+				if (result.status === "failed") logger.warn("browser relay install sync failed", result);
 			}
 		})
-		.catch((error) =>
-			logger.warn("browser relay install sync failed", {
-				error: String(error),
-			}),
-		);
+		.catch(error => logger.warn("browser relay install sync failed", { error: String(error) }));
 }

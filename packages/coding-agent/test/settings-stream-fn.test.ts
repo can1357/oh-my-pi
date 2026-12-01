@@ -1,12 +1,3 @@
-/**
- * Contract: `createSettingsAwareStreamFn` layers session provider settings
- * (`providers.openrouterVariant`, `providers.antigravityEndpoint`,
- * `providers.stream*TimeoutSeconds`, `providers.maxInFlightRequests`,
- * `model.loopGuard.*`, `textVerbosity` for Responses-family requests)
- * options win — the same wiring the main agent and the advisor agent share so
- * OpenRouter sticky-routing / response caching behaves the same on advisor turns
- * (can1357/oh-my-pi#3639).
- */
 import { describe, expect, it } from "bun:test";
 import type { StreamFn } from "@oh-my-pi/pi-agent-core";
 import { type Context, type Model, type SimpleStreamOptions, streamSimple } from "@oh-my-pi/pi-ai";
@@ -42,6 +33,15 @@ const stubModel = {} as unknown as Model;
 const stubCodexModel = { api: "openai-codex-responses" } as unknown as Model;
 const stubResponsesModel = { api: "openai-responses" } as unknown as Model;
 const stubContext = { messages: [], tools: [], systemPrompt: [] } as unknown as Context;
+
+function captureOptions(initial: Readonly<Record<string, unknown>> = {}, disableServerSideFallback = false) {
+	const { fn, calls } = captureBase();
+	const wrapped = createSettingsAwareStreamFn(Settings.isolated(initial), fn, { disableServerSideFallback });
+	return (options?: SimpleStreamOptions, model = stubModel, context = stubContext) => {
+		wrapped(model, context, options);
+		return calls.at(-1)?.options;
+	};
+}
 
 /** Base64 PNG whose IHDR declares `width`x`height`; the pixel data is irrelevant to sizing. */
 function pngWithSize(width: number, height: number): string {
@@ -119,144 +119,60 @@ describe("createSettingsAwareStreamFn", () => {
 		expect(resolveWebsocketPreference(enabled, stubResponsesModel)).toBe(true);
 	});
 
-	it("applies provider settings to the forwarded options when caller omits them", () => {
-		const settings = Settings.isolated({
+	it("adds session transport defaults and merges caller overrides", () => {
+		const send = captureOptions({
 			"providers.openrouterVariant": "floor",
-			"providers.antigravityEndpoint": "sandbox",
 			"providers.maxInFlightRequests": { openrouter: 4 },
 			"model.loopGuard.enabled": true,
 			"model.loopGuard.checkAssistantContent": true,
-		});
-		const { fn: base, calls } = captureBase();
-		const wrapped = createSettingsAwareStreamFn(settings, base);
-
-		wrapped(stubModel, stubContext, { apiKey: "k" });
-
-		const options = calls[0]?.options;
-		expect(options?.openrouterVariant).toBe("floor");
-		expect(options?.antigravityEndpointMode).toBe("sandbox");
-		expect(options?.maxInFlightRequests).toEqual({ openrouter: 4 });
-		expect(options?.loopGuard).toEqual({ enabled: true, checkAssistantContent: true });
-		// caller's own option is preserved
-		expect(options?.apiKey).toBe("k");
-	});
-
-	it("forwards configured hidden thinking summaries", () => {
-		const settings = Settings.isolated({ omitThinking: true });
-		const { fn: base, calls } = captureBase();
-		const wrapped = createSettingsAwareStreamFn(settings, base);
-
-		wrapped(stubModel, stubContext, undefined);
-
-		expect(calls[0]?.options?.hideThinkingSummary).toBe(true);
-	});
-
-	it("sends low text verbosity to Codex and Responses unless the setting or caller overrides it", () => {
-		const { fn: defaultBase, calls: defaultCalls } = captureBase();
-		const defaultWrapped = createSettingsAwareStreamFn(Settings.isolated({}), defaultBase);
-
-		defaultWrapped(stubCodexModel, stubContext, undefined);
-		defaultWrapped(stubResponsesModel, stubContext, undefined);
-
-		expect(defaultCalls[0]?.options?.textVerbosity).toBe("low");
-		expect(defaultCalls[1]?.options?.textVerbosity).toBe("low");
-
-		const { fn: base, calls } = captureBase();
-		const wrapped = createSettingsAwareStreamFn(Settings.isolated({ textVerbosity: "medium" }), base);
-
-		wrapped(stubCodexModel, stubContext, undefined);
-		wrapped(stubCodexModel, stubContext, { textVerbosity: "high" });
-
-		expect(calls[0]?.options?.textVerbosity).toBe("medium");
-		expect(calls[1]?.options?.textVerbosity).toBe("high");
-	});
-
-	it("forwards configured stream watchdog budgets while preserving caller overrides", () => {
-		const settings = Settings.isolated({
 			"providers.streamFirstEventTimeoutSeconds": 600,
 			"providers.streamIdleTimeoutSeconds": 300,
+			"retry.maxDelayMs": 300_000,
+			"providers.cacheRetention": "long",
+			omitThinking: true,
 		});
-		const { fn: base, calls } = captureBase();
-		const wrapped = createSettingsAwareStreamFn(settings, base);
-
-		wrapped(stubModel, stubContext, undefined);
-		wrapped(stubModel, stubContext, {
-			streamFirstEventTimeoutMs: 15_000,
-			streamIdleTimeoutMs: 10_000,
+		expect(send({ apiKey: "k" })).toMatchObject({
+			apiKey: "k",
+			openrouterVariant: "floor",
+			maxInFlightRequests: { openrouter: 4 },
+			loopGuard: { enabled: true, checkAssistantContent: true },
+			streamFirstEventTimeoutMs: 600_000,
+			streamIdleTimeoutMs: 300_000,
+			maxRetryDelayMs: 300_000,
+			cacheRetention: "long",
+			hideThinkingSummary: true,
 		});
-
-		expect(calls[0]?.options?.streamFirstEventTimeoutMs).toBe(600_000);
-		expect(calls[0]?.options?.streamIdleTimeoutMs).toBe(300_000);
-		expect(calls[1]?.options?.streamFirstEventTimeoutMs).toBe(15_000);
-		expect(calls[1]?.options?.streamIdleTimeoutMs).toBe(10_000);
-	});
-
-	it("forwards retry.maxDelayMs while preserving caller overrides", () => {
-		const settings = Settings.isolated({ "retry.maxDelayMs": 300_000 });
-		const { fn: base, calls } = captureBase();
-		const wrapped = createSettingsAwareStreamFn(settings, base);
-
-		wrapped(stubModel, stubContext, undefined);
-		wrapped(stubModel, stubContext, { maxRetryDelayMs: 5_000 });
-
-		expect(calls[0]?.options?.maxRetryDelayMs).toBe(300_000);
-		expect(calls[1]?.options?.maxRetryDelayMs).toBe(5_000);
-	});
-
-	it("treats the default openrouterVariant as absent so the base call carries no variant", () => {
-		const settings = Settings.isolated({ "providers.openrouterVariant": "default" });
-		const { fn: base, calls } = captureBase();
-		const wrapped = createSettingsAwareStreamFn(settings, base);
-
-		wrapped(stubModel, stubContext, undefined);
-
-		expect(calls[0]?.options?.openrouterVariant).toBeUndefined();
-	});
-
-	it("forwards configured cache retention, leaves auto unset, and lets callers override", () => {
-		const auto = captureBase();
-		createSettingsAwareStreamFn(Settings.isolated({}), auto.fn)(stubModel, stubContext, undefined);
-		// auto must stay unset so provider defaults and PI_CACHE_RETENTION apply
-		expect(auto.calls[0]?.options?.cacheRetention).toBeUndefined();
-
-		const long = captureBase();
-		const settings = Settings.isolated({ "providers.cacheRetention": "long" });
-		const wrapped = createSettingsAwareStreamFn(settings, long.fn);
-		wrapped(stubModel, stubContext, undefined);
-		expect(long.calls[0]?.options?.cacheRetention).toBe("long");
-
-		wrapped(stubModel, stubContext, { cacheRetention: "none" });
-		expect(long.calls[1]?.options?.cacheRetention).toBe("none");
-	});
-
-	it("lets caller-supplied options override the session settings", () => {
-		const settings = Settings.isolated({
-			"providers.openrouterVariant": "floor",
-			"providers.antigravityEndpoint": "sandbox",
-			"providers.maxInFlightRequests": { openrouter: 4 },
-			"model.loopGuard.enabled": true,
-		});
-		const { fn: base, calls } = captureBase();
-		const wrapped = createSettingsAwareStreamFn(settings, base);
-
-		wrapped(stubModel, stubContext, {
+		const overrides: SimpleStreamOptions = {
 			openrouterVariant: "nitro",
-			antigravityEndpointMode: "production",
 			maxInFlightRequests: { openrouter: 1 },
 			loopGuard: { enabled: false },
+			streamFirstEventTimeoutMs: 15_000,
+			streamIdleTimeoutMs: 10_000,
+			maxRetryDelayMs: 5_000,
+			cacheRetention: "none",
 			hideThinkingSummary: false,
+		};
+		expect(send(overrides)).toMatchObject({
+			...overrides,
+			loopGuard: { enabled: false, checkAssistantContent: true },
 		});
-
-		const options = calls[0]?.options;
-		expect(options?.openrouterVariant).toBe("nitro");
-		expect(options?.antigravityEndpointMode).toBe("production");
-		expect(options?.maxInFlightRequests).toEqual({ openrouter: 1 });
-		// Loop guard merges per-field: caller wins on `enabled`, settings fill
-		// the rest (the inline closure the main agent used has the same shape).
-		expect(options?.loopGuard?.enabled).toBe(false);
-		expect(options?.loopGuard?.checkAssistantContent).toBe(true);
-		expect(options?.hideThinkingSummary).toBe(false);
 	});
+
+	it("leaves automatic cache retention and routing to the provider", () => {
+		const options = captureOptions({ "providers.openrouterVariant": "default" })();
+		expect(options?.openrouterVariant).toBeUndefined();
+		expect(options?.cacheRetention).toBeUndefined();
+	});
+
+	it.each([stubCodexModel, stubResponsesModel])(
+		"sets text verbosity for $api with caller and session precedence",
+		model => {
+			expect(captureOptions()(undefined, model)?.textVerbosity).toBe("low");
+			const send = captureOptions({ textVerbosity: "medium" });
+			expect(send(undefined, model)?.textVerbosity).toBe("medium");
+			expect(send({ textVerbosity: "high" }, model)?.textVerbosity).toBe("high");
+		},
+	);
 
 	it("lowers the output cap so prompt plus output fits the model's context window", () => {
 		// The reported DeepSeek /btw 400: a 666k-token prompt plus the model's
@@ -370,102 +286,27 @@ describe("createSettingsAwareStreamFn", () => {
 		expect(calls[2]?.options?.maxTokens).toBeLessThan(9_000);
 	});
 
-	describe("providers.anthropic.serverSideFallback (opt-in)", () => {
-		const stubFableModel = {
-			api: "anthropic-messages",
-			provider: "anthropic",
-			id: "claude-fable-5",
-		} as unknown as Model;
-		const stubOpusModel = {
-			api: "anthropic-messages",
-			provider: "anthropic",
-			id: "claude-opus-4-8",
-		} as unknown as Model;
-		const stubFable51Model = {
-			api: "anthropic-messages",
-			provider: "anthropic",
-			id: "claude-fable-5-1",
-		} as unknown as Model;
-		const stubMythosModel = {
-			api: "anthropic-messages",
-			provider: "anthropic",
-			id: "claude-mythos-5-1",
-		} as unknown as Model;
-		const stubBedrockFableModel = {
-			api: "bedrock-converse-stream",
-			provider: "amazon-bedrock",
-			id: "anthropic.claude-fable-5-1",
-		} as unknown as Model;
-
-		it("stays off by default: no fallbacks injected on any model", () => {
-			const settings = Settings.isolated({});
-			const { fn: base, calls } = captureBase();
-			const wrapped = createSettingsAwareStreamFn(settings, base);
-
-			wrapped(stubFableModel, stubContext, { apiKey: "k" });
-
-			expect(calls[0]?.options?.fallbacks).toBeUndefined();
-		});
-
-		// Targets must be in the model's `allowed_fallback_models`; Fable 5 / 5.1
-		// publish ["claude-opus-4-8", "claude-opus-5"] and reject claude-opus-5-5
-		// with a 400 (#13059).
-		it.each([
-			["Fable 5", stubFableModel],
-			["Fable 5.1", stubFable51Model],
-			["Mythos 5.1", stubMythosModel],
-		])("injects an allowed Opus 5 fallback for %s when the setting is on", (_label, model) => {
-			const settings = Settings.isolated({ "providers.anthropic.serverSideFallback": true });
-			const { fn: base, calls } = captureBase();
-			const wrapped = createSettingsAwareStreamFn(settings, base);
-
-			wrapped(model, stubContext, { apiKey: "k" });
-
-			expect(calls[0]?.options?.fallbacks).toEqual([{ model: "claude-opus-5" }]);
-		});
-
-		it("does NOT inject fallbacks for Fable off first-party Anthropic even when the setting is on", () => {
-			const settings = Settings.isolated({ "providers.anthropic.serverSideFallback": true });
-			const { fn: base, calls } = captureBase();
-			const wrapped = createSettingsAwareStreamFn(settings, base);
-
-			wrapped(stubBedrockFableModel, stubContext, { apiKey: "k" });
-
-			expect(calls[0]?.options?.fallbacks).toBeUndefined();
-		});
-
-		it("does NOT inject fallbacks on non-Fable/Mythos Anthropic models even when the setting is on", () => {
-			const settings = Settings.isolated({ "providers.anthropic.serverSideFallback": true });
-			const { fn: base, calls } = captureBase();
-			const wrapped = createSettingsAwareStreamFn(settings, base);
-
-			wrapped(stubOpusModel, stubContext, { apiKey: "k" });
-
-			expect(calls[0]?.options?.fallbacks).toBeUndefined();
-		});
-
-		it("never injects fallbacks for a session that disables server-side fallback", () => {
-			const settings = Settings.isolated({ "providers.anthropic.serverSideFallback": true });
-			const { fn: base, calls } = captureBase();
-			const wrapped = createSettingsAwareStreamFn(settings, base, { disableServerSideFallback: true });
-
-			wrapped(stubFableModel, stubContext, { apiKey: "k" });
-
-			expect(calls[0]?.options?.fallbacks).toBeUndefined();
-		});
-
-		it("caller-supplied fallbacks always win over the settings default", () => {
-			const settings = Settings.isolated({ "providers.anthropic.serverSideFallback": true });
-			const { fn: base, calls } = captureBase();
-			const wrapped = createSettingsAwareStreamFn(settings, base);
-
-			wrapped(stubFableModel, stubContext, {
-				apiKey: "k",
-				fallbacks: [{ model: "claude-sonnet-5" }],
-			});
-
-			expect(calls[0]?.options?.fallbacks).toEqual([{ model: "claude-sonnet-5" }]);
-		});
+	// #13059: fallback targets must be among the model's allowed_fallback_models.
+	it.each([
+		["claude-fable-5", true, false, undefined, "claude-opus-5"],
+		["claude-fable-5-1", true, false, undefined, "claude-opus-5"],
+		["claude-mythos-5-1", true, false, undefined, "claude-opus-5"],
+		["claude-opus-4-8", true, false, undefined, undefined],
+		["anthropic.claude-fable-5-1", true, false, undefined, undefined],
+		["claude-fable-5", false, false, undefined, undefined],
+		["claude-fable-5", true, true, undefined, undefined],
+		["claude-fable-5", true, false, "claude-sonnet-5", "claude-sonnet-5"],
+		["claude-fable-5", true, true, "claude-sonnet-5", undefined],
+	] as const)("fallback: %s, enabled=%p, worker=%p, caller=%p", (id, enabled, disabled, caller, expected) => {
+		const bedrock = id.startsWith("anthropic.");
+		const model = {
+			id,
+			api: bedrock ? "bedrock-converse-stream" : "anthropic-messages",
+			provider: bedrock ? "amazon-bedrock" : "anthropic",
+		} as Model;
+		const send = captureOptions(enabled ? { "providers.anthropic.serverSideFallback": true } : {}, disabled);
+		const options = send({ apiKey: "k", ...(caller ? { fallbacks: [{ model: caller }] } : {}) }, model);
+		expect(options?.fallbacks).toEqual(expected ? [{ model: expected }] : undefined);
 	});
 
 	describe("providers.muse-code.storeResponses (opt-in)", () => {
@@ -612,18 +453,5 @@ describe("createSettingsAwareStreamFn", () => {
 				release();
 			}
 		});
-	});
-});
-
-// The Factory opt-out end to end is covered by agent-session-factory-server-side-fallback.test.ts.
-describe("per-call server-side fallback switch", () => {
-	it.each([false, true])("drops a caller-supplied fallback chain only for a per-call worker: %p", disabled => {
-		const base = captureBase();
-		createSettingsAwareStreamFn(Settings.isolated({}), base.fn, { disableServerSideFallback: disabled })(
-			{ api: "anthropic-messages", provider: "anthropic", id: "claude-fable-5" } as unknown as Model,
-			stubContext,
-			{ apiKey: "k", fallbacks: [{ model: "claude-opus-5" }] },
-		);
-		expect(base.calls[0]!.options?.fallbacks).toEqual(disabled ? undefined : [{ model: "claude-opus-5" }]);
 	});
 });

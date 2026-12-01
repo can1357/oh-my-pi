@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { type AgentMessage, Tokenizer } from "@oh-my-pi/pi-agent-core";
-import type { SessionEntry, SessionMessageEntry, ShakeConfig } from "@oh-my-pi/pi-agent-core/compaction";
+import type { ShakeConfig } from "@oh-my-pi/pi-agent-core/compaction";
 import {
 	AGGRESSIVE_SHAKE_CONFIG,
 	applyShakeRegion,
@@ -8,77 +8,109 @@ import {
 	collectShakeRegions,
 	RESCUE_SHAKE_CONFIG,
 } from "@oh-my-pi/pi-agent-core/compaction";
-import type { AssistantMessage, ImageContent, TextContent, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ImageContent, TextContent } from "@oh-my-pi/pi-ai";
 import { convertMessageToLlm } from "../src/compaction/messages";
+import { createAssistantMessage } from "./helpers";
+import { messageEntry, toolResult } from "./helpers/uagent2";
 
 const tokenizer = new Tokenizer();
 
-let idCounter = 0;
-function nextId(): string {
-	return `entry-${idCounter++}`;
-}
+const assistantText = (text: string) => createAssistantMessage([{ type: "text", text }]);
 
-function messageEntry(message: AgentMessage): SessionMessageEntry {
-	return { type: "message", id: nextId(), parentId: null, timestamp: new Date().toISOString(), message };
+/** Repeat a representative line in a wrapper enough to clear ~`approxTokens` tokens. */
+function repeatedBlock(approxTokens: number, line: string, open: string, close: string): string {
+	return `${open}\n${Array(Math.ceil((approxTokens * 4) / line.length))
+		.fill(line)
+		.join("\n")}\n${close}`;
 }
-
-function toolResultMessage(toolName: string, text: string, extra?: Partial<ToolResultMessage>): ToolResultMessage {
-	return {
-		role: "toolResult",
-		toolCallId: `call-${idCounter++}`,
-		toolName,
-		content: [{ type: "text", text }],
-		isError: false,
-		timestamp: Date.now(),
-		...extra,
-	};
-}
-
-function assistantMessage(content: AssistantMessage["content"]): AssistantMessage {
-	return {
-		role: "assistant",
-		content,
-		timestamp: Date.now(),
-		provider: "mock",
-		model: "mock",
-		api: "mock",
-		usage: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
-		stopReason: "stop",
-	};
-}
-
-/** Repeat a representative code line enough to clear ~`approxTokens` tokens. */
-function fencedBlock(approxTokens: number, lang = "ts"): string {
-	const line = "const value = computeSomething(alpha, beta, gamma, delta, epsilon);";
-	const count = Math.ceil((approxTokens * 4) / line.length);
-	return `\`\`\`${lang}\n${Array(count).fill(line).join("\n")}\n\`\`\``;
-}
-
-function xmlBlock(approxTokens: number, tag = "example"): string {
-	const line = "  payload row with identifiers alpha beta gamma delta epsilon zeta;";
-	const count = Math.ceil((approxTokens * 4) / line.length);
-	return `<${tag}>\n${Array(count).fill(line).join("\n")}\n</${tag}>`;
-}
+const fencedBlock = (approxTokens: number, lang = "ts") =>
+	repeatedBlock(
+		approxTokens,
+		"const value = computeSomething(alpha, beta, gamma, delta, epsilon);",
+		`\`\`\`${lang}`,
+		"```",
+	);
 
 function cfg(over: Partial<ShakeConfig> = {}): ShakeConfig {
 	return { protectTokens: 0, minSavings: 0, protectedTools: [], fenceMinTokens: 50, ...over };
 }
 
-describe("collectShakeRegions — tool results", () => {
-	test("collects unprotected tool results and applyShakeRegion sets prunedAt", () => {
-		const tr = toolResultMessage("bash", "x".repeat(400));
-		const entry = messageEntry(tr);
-		const regions = collectShakeRegions([entry], tokenizer, cfg());
+/** Collects regions over one entry per message; returns the regions and the entries' indices they target. */
+function collect(messages: AgentMessage[], config: ShakeConfig = cfg()) {
+	const entries = messages.map(messageEntry);
+	const regions = collectShakeRegions(entries, tokenizer, config);
+	return { entries, regions, indices: regions.map(region => entries.findIndex(entry => entry === region.entry)) };
+}
 
-		expect(regions).toHaveLength(1);
-		const region = regions[0];
+const wordy = "word ".repeat(160);
+const perWordyEntry = tokenizer.countMessage(toolResult("bash", wordy));
+const gated = toolResult("bash", "q".repeat(800));
+const uselessText = "No matches found in any scanned file.\n".repeat(20);
+
+describe("collectShakeRegions eligibility", () => {
+	test.each([
+		["protected tools", [toolResult("skill", "y".repeat(800))], cfg({ protectedTools: ["skill"] }), []],
+		["already-pruned results", [toolResult("bash", "z".repeat(800), { prunedAt: Date.now() })], cfg(), []],
+		[
+			"results no larger than the recovery placeholder",
+			[toolResult("bash", "ok"), toolResult("bash", "x".repeat(400))],
+			cfg(),
+			[1],
+		],
+		[
+			"the protect-recent window (~1.5 entries protects the newest two)",
+			[toolResult("bash", wordy), toolResult("bash", wordy), toolResult("bash", wordy)],
+			cfg({ protectTokens: Math.floor(perWordyEntry * 1.5) }),
+			[0],
+		],
+		["a batch under minSavings", [gated], cfg({ minSavings: tokenizer.countMessage(gated) * 10 }), []],
+		[
+			"fenced blocks below fenceMinTokens",
+			[assistantText("intro\n```ts\nconst a = 1;\n```\noutro")],
+			cfg({ fenceMinTokens: 400 }),
+			[],
+		],
+		["unterminated fences", [assistantText(`intro\n\`\`\`ts\n${"const a = 1;\n".repeat(60)}`)], cfg(), []],
+		[
+			"large blocks in separate messages, never crossing the boundary",
+			[assistantText(`a\n${fencedBlock(120)}\na`), assistantText(`b\n${fencedBlock(120, "py")}\nb`)],
+			cfg(),
+			[0, 1],
+		],
+		[
+			"the manual preset's preserved recent tail",
+			[toolResult("bash", "old-result ".repeat(300)), toolResult("bash", "recent-result ".repeat(3000))],
+			AGGRESSIVE_SHAKE_CONFIG,
+			[0],
+		],
+		[
+			"the rescue preset's newest result",
+			[toolResult("bash", "oversized-result ".repeat(2000))],
+			RESCUE_SHAKE_CONFIG,
+			[0],
+		],
+		[
+			"a useless result inside the protect window, not its plain twin",
+			[toolResult("search", uselessText, { useless: true }), toolResult("search", uselessText)],
+			cfg({ protectTokens: 1_000_000 }),
+			[0],
+		],
+		[
+			"a useless error result inside the protect window",
+			[toolResult("search", "boom\n".repeat(50), { useless: true, isError: true })],
+			cfg({ protectTokens: 1_000_000 }),
+			[],
+		],
+		["an empty branch", [], AGGRESSIVE_SHAKE_CONFIG, []],
+	] as [string, AgentMessage[], ShakeConfig, number[]][])("%s", (_case, messages, config, expected) => {
+		expect(collect(messages, config).indices).toEqual(expected);
+	});
+});
+
+describe("collectShakeRegions + applyShakeRegion", () => {
+	test("elides a tool result in place and stamps prunedAt", () => {
+		const tr = toolResult("bash", "x".repeat(400));
+		const [region] = collect([tr]).regions;
 		expect(region.kind).toBe("toolResult");
 		expect(region.tokens).toBeGreaterThan(0);
 
@@ -88,183 +120,63 @@ describe("collectShakeRegions — tool results", () => {
 	});
 
 	test("keeps images in the provider view of an elided mixed tool result", () => {
-		const image: ImageContent = {
-			type: "image",
-			data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB",
-			mimeType: "image/png",
-		};
-		const tr = toolResultMessage("bash", "[shaken]", {
-			content: [{ type: "text", text: "[shaken]" }, image],
-			prunedAt: Date.now(),
-		});
-
-		const converted = convertMessageToLlm(tr);
-
-		expect(converted?.content).toEqual([{ type: "text", text: "[shaken]" }, image]);
-		expect(Array.isArray(converted?.content) ? converted.content[1] : undefined).toBe(image);
+		const image: ImageContent = { type: "image", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB", mimeType: "image/png" };
+		const tr = toolResult("bash", "", { content: [{ type: "text", text: "[shaken]" }, image], prunedAt: Date.now() });
+		const content = convertMessageToLlm(tr)?.content;
+		expect(content).toEqual([{ type: "text", text: "[shaken]" }, image]);
+		expect(Array.isArray(content) ? content[1] : undefined).toBe(image);
 	});
 
-	test("never collects protected tools", () => {
-		const entry = messageEntry(toolResultMessage("skill", "y".repeat(800)));
-		const regions = collectShakeRegions([entry], tokenizer, cfg({ protectedTools: ["skill"] }));
-		expect(regions).toHaveLength(0);
-	});
-
-	test("never collects already-pruned tool results", () => {
-		const entry = messageEntry(toolResultMessage("bash", "z".repeat(800), { prunedAt: Date.now() }));
-		const regions = collectShakeRegions([entry], tokenizer, cfg());
-		expect(regions).toHaveLength(0);
-	});
-
-	test("honors the protect-recent token window", () => {
-		const text = "word ".repeat(160); // ~ deterministic token block
-		const older = messageEntry(toolResultMessage("bash", text));
-		const middle = messageEntry(toolResultMessage("bash", text));
-		const recent = messageEntry(toolResultMessage("bash", text));
-		const perEntry = tokenizer.countMessage(older.message);
-		// Window covers the most recent ~1.5 entries → middle & recent protected, older eligible.
-		const regions = collectShakeRegions(
-			[older, middle, recent],
-			tokenizer,
-			cfg({ protectTokens: Math.floor(perEntry * 1.5) }),
-		);
-
+	test.each([
+		["a fenced", fencedBlock(120)],
+		[
+			"a top-level XML",
+			repeatedBlock(
+				120,
+				"  payload row with identifiers alpha beta gamma delta epsilon zeta;",
+				"<example>",
+				"</example>",
+			),
+		],
+	])("splices %s block out of its text", (_kind, block) => {
+		const text = `intro line\n${block}\noutro line`;
+		const { regions, entries } = collect([assistantText(text)]);
 		expect(regions).toHaveLength(1);
-		expect(regions[0].entry).toBe(older);
-	});
-
-	test("minSavings gates the whole batch", () => {
-		const entry = messageEntry(toolResultMessage("bash", "q".repeat(800)));
-		const tokens = tokenizer.countMessage(entry.message);
-		expect(collectShakeRegions([entry], tokenizer, cfg({ minSavings: tokens * 10 }))).toHaveLength(0);
-		expect(collectShakeRegions([entry], tokenizer, cfg({ minSavings: 0 }))).toHaveLength(1);
-	});
-});
-
-describe("collectShakeRegions — fenced / XML blocks", () => {
-	test("detects a large fenced block and applyShakeRegion splices it out", () => {
-		const fence = fencedBlock(120);
-		const text = `intro line\n${fence}\noutro line`;
-		const entry = messageEntry(assistantMessage([{ type: "text", text }]));
-		const regions = collectShakeRegions([entry], tokenizer, cfg());
-
-		expect(regions).toHaveLength(1);
-		const region = regions[0];
-		expect(region.kind).toBe("block");
+		const [region] = regions;
 		if (region.kind !== "block") throw new Error("expected block region");
-		expect(text.slice(region.start, region.end)).toBe(fence);
+		expect(text.slice(region.start, region.end)).toBe(block);
 
 		applyShakeRegion(region, "[shaken]", tokenizer.countTokens("[shaken]"));
-		const block = (entry.message as AssistantMessage).content[0] as TextContent;
-		expect(block.text).toBe("intro line\n[shaken]\noutro line");
-	});
-
-	test("ignores fenced blocks below fenceMinTokens", () => {
-		const text = "intro\n```ts\nconst a = 1;\n```\noutro";
-		const entry = messageEntry(assistantMessage([{ type: "text", text }]));
-		expect(collectShakeRegions([entry], tokenizer, cfg({ fenceMinTokens: 400 }))).toHaveLength(0);
-	});
-
-	test("detects a top-level XML block", () => {
-		const xml = xmlBlock(120);
-		const text = `before\n${xml}\nafter`;
-		const entry = messageEntry(assistantMessage([{ type: "text", text }]));
-		const regions = collectShakeRegions([entry], tokenizer, cfg());
-
-		expect(regions).toHaveLength(1);
-		const region = regions[0];
-		if (region.kind !== "block") throw new Error("expected block region");
-		expect(text.slice(region.start, region.end)).toBe(xml);
+		expect(((entries[0].message as AssistantMessage).content[0] as TextContent).text).toBe(
+			"intro line\n[shaken]\noutro line",
+		);
 	});
 
 	test("never targets toolCall blocks and points blockIndex at the text block", () => {
-		const fence = fencedBlock(120);
-		const toolCall: ToolCall = { type: "toolCall", id: "tc-1", name: "read", arguments: { path: "x" } };
-		const entry = messageEntry(
-			assistantMessage([{ type: "text", text: "tiny" }, toolCall, { type: "text", text: `pre\n${fence}\npost` }]),
-		);
-		const regions = collectShakeRegions([entry], tokenizer, cfg());
-
+		const { regions } = collect([
+			createAssistantMessage([
+				{ type: "text", text: "tiny" },
+				{ type: "toolCall", id: "tc-1", name: "read", arguments: { path: "x" } },
+				{ type: "text", text: `pre\n${fencedBlock(120)}\npost` },
+			]),
+		]);
 		expect(regions).toHaveLength(1);
-		const region = regions[0];
+		const [region] = regions;
 		if (region.kind !== "block") throw new Error("expected block region");
 		expect(region.blockIndex).toBe(2);
 	});
 
-	test("does not cross message boundaries — each large block stays in its own entry", () => {
-		const a = messageEntry(assistantMessage([{ type: "text", text: `a\n${fencedBlock(120)}\na` }]));
-		const b = messageEntry(assistantMessage([{ type: "text", text: `b\n${fencedBlock(120, "py")}\nb` }]));
-		const regions = collectShakeRegions([a, b], tokenizer, cfg());
-
-		expect(regions).toHaveLength(2);
-		expect(regions[0].entry).toBe(a);
-		expect(regions[1].entry).toBe(b);
-	});
-
-	test("ignores unterminated fences (conservative)", () => {
-		const text = `intro\n\`\`\`ts\n${"const a = 1;\n".repeat(60)}`; // never closes
-		const entry = messageEntry(assistantMessage([{ type: "text", text }]));
-		expect(collectShakeRegions([entry], tokenizer, cfg())).toHaveLength(0);
-	});
-});
-
-describe("applyShakeRegions — multi-region ordering", () => {
-	test("splices two blocks in one text block correctly (highest-start-first)", () => {
-		const first = fencedBlock(80);
-		const second = fencedBlock(80, "py");
-		const text = `head\n${first}\nmiddle\n${second}\ntail`;
-		const entry = messageEntry(assistantMessage([{ type: "text", text }]));
-		const regions = collectShakeRegions([entry], tokenizer, cfg());
+	test("applyShakeRegions splices two blocks in one text block (highest-start-first)", () => {
+		const message = assistantText(`head\n${fencedBlock(80)}\nmiddle\n${fencedBlock(80, "py")}\ntail`);
+		const { regions } = collect([message]);
 		expect(regions).toHaveLength(2);
 
 		applyShakeRegions([
 			{ region: regions[0], replacement: "[A]", replacementTokens: 1 },
 			{ region: regions[1], replacement: "[B]", replacementTokens: 1 },
 		]);
-		const block = (entry.message as AssistantMessage).content[0] as TextContent;
-		expect(block.text).toBe("head\n[A]\nmiddle\n[B]\ntail");
+		expect((message.content[0] as TextContent).text).toBe("head\n[A]\nmiddle\n[B]\ntail");
 		// The turn's usage still bills both blocks; the tally records what left.
-		expect((entry.message as AssistantMessage).elidedOutputTokens).toBe(regions[0].tokens + regions[1].tokens - 2);
-	});
-});
-
-describe("shake config presets", () => {
-	test("manual shake preserves the recent tool-result tail instead of stripping everything", () => {
-		const older = messageEntry(toolResultMessage("bash", "old-result ".repeat(300)));
-		const recent = messageEntry(toolResultMessage("bash", "recent-result ".repeat(3000)));
-		const regions = collectShakeRegions([older, recent], tokenizer, AGGRESSIVE_SHAKE_CONFIG);
-
-		// The recent result sits inside the preserved tail; the older one is
-		// still shaken aggressively.
-		expect(regions).toHaveLength(1);
-		expect(regions[0].entry).toBe(older);
-	});
-
-	test("rescue preset overrides the manual tail so it can elide the newest result", () => {
-		const recent = messageEntry(toolResultMessage("bash", "oversized-result ".repeat(2000)));
-		const regions = collectShakeRegions([recent], tokenizer, RESCUE_SHAKE_CONFIG);
-		expect(regions).toHaveLength(1);
-		expect(regions[0].entry).toBe(recent);
-	});
-
-	test("empty branch yields no regions", () => {
-		expect(collectShakeRegions([] as SessionEntry[], tokenizer, AGGRESSIVE_SHAKE_CONFIG)).toHaveLength(0);
-	});
-});
-
-describe("collectShakeRegions — useless results", () => {
-	test("useless tool result inside the protect window yields a region; identical plain result does not", () => {
-		const text = "No matches found in any scanned file.\n".repeat(20);
-		const flagged = messageEntry(toolResultMessage("search", text, { useless: true }));
-		const plain = messageEntry(toolResultMessage("search", text));
-		// Window far larger than the whole branch: only the flagged result bypasses it.
-		const regions = collectShakeRegions([flagged, plain], tokenizer, cfg({ protectTokens: 1_000_000 }));
-		expect(regions).toHaveLength(1);
-		expect(regions[0].entry).toBe(flagged);
-	});
-
-	test("an error result never bypasses the window even when flagged", () => {
-		const entry = messageEntry(toolResultMessage("search", "boom\n".repeat(50), { useless: true, isError: true }));
-		expect(collectShakeRegions([entry], tokenizer, cfg({ protectTokens: 1_000_000 }))).toHaveLength(0);
+		expect(message.elidedOutputTokens).toBe(regions[0].tokens + regions[1].tokens - 2);
 	});
 });

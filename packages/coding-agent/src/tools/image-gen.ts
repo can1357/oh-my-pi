@@ -1,30 +1,19 @@
 import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import {
 	type GeneratedImage,
 	generateImage,
+	type ImageContent,
 	type ImageGenerationRequest,
 	type ImageGenerationResult,
 	isImageGenerationApi,
 	type Model,
-	parseAntigravityCredentials,
 } from "@oh-my-pi/pi-ai";
 import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "./tool-errors";
 import { getEffectiveTokenCost } from "@oh-my-pi/pi-catalog/models";
-import {
-	isEnoent,
-	logger,
-	parseImageMetadata,
-	prompt,
-	ptree,
-	Snowflake,
-	truncate,
-	untilAborted,
-} from "@oh-my-pi/pi-utils";
+import { isEnoent, logger, parseImageMetadata, prompt, ptree, truncate, untilAborted } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import { type RoleChainCandidate, resolveModelRoleValue, resolveRoleChain } from "../config/model-resolver";
 import { roleCandidatePool } from "../config/model-roles";
@@ -34,6 +23,7 @@ import type { CustomTool } from "../extensibility/custom-tools/types";
 import imageGenDescription from "../prompts/tools/image-gen.md" with { type: "text" };
 import { journalCompletion } from "../session/model-usage-journal";
 import { resolveConfiguredModelTarget } from "../session/role-models";
+import { saveImagesToTemp } from "../utils/image-temp";
 import { resolveReadPath, specialFileKind } from "./path-utils";
 
 const IMAGE_TIMEOUT = 3 * 60 * 1000;
@@ -70,23 +60,17 @@ interface ImageGenToolDetails {
 	model: string;
 	imageCount: number;
 	imagePaths: string[];
-	images: GeneratedImage[];
 	responseText?: string;
 	usage?: ImageGenerationResult["usage"];
 }
 
-interface ImageInput {
-	path?: string;
-	data?: string;
-	mime_type?: string;
-}
+type ImageInput = NonNullable<ImageGenParams["input"]>[number];
 
 function assemblePrompt(params: ImageGenParams): string {
-	const parts: string[] = [];
-	const subjectParts = [params.subject];
-	if (params.action) subjectParts.push(params.action);
-	if (params.scene) subjectParts.push(params.scene);
-	parts.push(subjectParts.join(", "));
+	const subject = [params.subject];
+	if (params.action) subject.push(params.action);
+	if (params.scene) subject.push(params.scene);
+	const parts = [subject.join(", ")];
 	if (params.composition) parts.push(params.composition);
 	if (params.lighting) parts.push(params.lighting);
 	if (params.style) parts.push(params.style);
@@ -96,14 +80,8 @@ function assemblePrompt(params: ImageGenParams): string {
 	return result;
 }
 
-function normalizeDataUrl(data: string): { data: string; mimeType?: string } {
-	const match = data.match(/^data:([^;]+);base64,(.+)$/);
-	if (!match) return { data };
-	return { data: match[2] ?? "", mimeType: match[1] };
-}
-
 async function loadImageFromPath(imagePath: string, cwd: string): Promise<{ data: string; mimeType: string }> {
-	const resolved = resolveReadPath(imagePath, cwd);
+	const resolved = await resolveReadPath(imagePath, cwd);
 	try {
 		const stat = await fs.stat(resolved);
 		const kind = specialFileKind(stat);
@@ -122,34 +100,14 @@ async function loadImageFromPath(imagePath: string, cwd: string): Promise<{ data
 
 async function resolveInputImage(input: ImageInput, cwd: string): Promise<{ data: string; mimeType: string }> {
 	if (input.path) return loadImageFromPath(input.path, cwd);
-	if (input.data) {
-		const normalized = normalizeDataUrl(input.data.trim());
-		const mimeType = normalized.mimeType ?? input.mime_type;
-		if (!mimeType) throw new Error("mime_type is required when providing raw base64 data.");
-		if (!normalized.data) throw new Error("Image data is empty.");
-		return { data: normalized.data, mimeType };
-	}
-	throw new Error("input entries must include either path or data.");
-}
-
-function imageExtension(mimeType: string): string {
-	const extensions: Record<string, string> = {
-		"image/png": "png",
-		"image/jpeg": "jpg",
-		"image/gif": "gif",
-		"image/webp": "webp",
-	};
-	return extensions[mimeType] ?? "png";
-}
-
-async function saveImagesToTemp(images: ImageGenerationResult["images"]): Promise<string[]> {
-	return Promise.all(
-		images.map(async image => {
-			const filepath = path.join(os.tmpdir(), `omp-image-${Snowflake.next()}.${imageExtension(image.mimeType)}`);
-			await Bun.write(filepath, Buffer.from(image.data, "base64"));
-			return filepath;
-		}),
-	);
+	if (!input.data) throw new Error("input entries must include either path or data.");
+	const raw = input.data.trim();
+	const dataUrl = raw.match(/^data:([^;]+);base64,(.+)$/);
+	const data = dataUrl ? (dataUrl[2] ?? "") : raw;
+	const mimeType = dataUrl?.[1] ?? input.mime_type;
+	if (!mimeType) throw new Error("mime_type is required when providing raw base64 data.");
+	if (!data) throw new Error("Image data is empty.");
+	return { data, mimeType };
 }
 
 /**
@@ -238,7 +196,7 @@ async function buildToolResult(
 	}
 	const result = {
 		...generated,
-		images: await Promise.all(generated.images.map(image => atRequestedSize(image, requestedSize))),
+		images: await Promise.all(generated.images.map(i => atRequestedSize(i, requestedSize))),
 	};
 	const imagePaths = await saveImagesToTemp(result.images);
 	const modelLine =
@@ -250,18 +208,23 @@ async function buildToolResult(
 		lines.push(meta ? `  ${imagePath} (${meta})` : `  ${imagePath}`);
 	}
 	if (result.text) lines.push("", result.text.trim());
+	const images = result.images.map(({ data, mimeType }): ImageContent => ({ type: "image", data, mimeType }));
 	return {
-		content: [{ type: "text", text: lines.join("\n") }],
+		content: [{ type: "text", text: lines.join("\n") }, ...images],
 		details: {
 			provider: model.provider,
 			model: ranModel,
 			imageCount: result.images.length,
 			imagePaths,
-			images: result.images,
 			responseText: result.text,
 			usage: result.usage,
 		},
 	};
+}
+
+/** `model` with headers resolved through the registry at request time. */
+function withRegistryHeaders(model: Model, registry: ModelRegistry): Model {
+	return { ...model, resolveHeaders: (signal?: AbortSignal) => registry.resolveModelHeaders(model, signal) };
 }
 
 export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails> = {
@@ -276,7 +239,8 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 			const sessionId = ctx.sessionManager.getSessionId();
 			const requestSignal = ptree.combineSignals(signal, IMAGE_TIMEOUT);
 			const effectiveSettings = ctx.settings ?? settings;
-			const pool = roleCandidatePool("image", effectiveSettings, ctx.modelRegistry);
+			const registry = ctx.modelRegistry;
+			const pool = roleCandidatePool("image", effectiveSettings, registry);
 			let candidates: Model[];
 			if (params.model) {
 				const selected = resolveModelRoleValue(params.model, pool, { settings: effectiveSettings }).model;
@@ -291,10 +255,13 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 			const skipped: string[] = [];
 			const offline = cfgOffline.get(effectiveSettings);
 			const activeProvider = ctx.model?.provider;
+			const authenticated = async (model: Model) =>
+				isAuthenticated(await registry.getApiKey(model, sessionId, { signal: requestSignal }));
 			let inputImages: ImageGenerationRequest["inputImages"];
 			for (const model of candidates) {
+				const label = `${model.provider}/${model.id}`;
 				if (offline && (!activeProvider || model.provider !== activeProvider)) {
-					skipped.push(`${model.provider}/${model.id} (offline provider restriction)`);
+					skipped.push(`${label} (offline provider restriction)`);
 					continue;
 				}
 				if (!isImageGenerationApi(model.api)) {
@@ -303,38 +270,29 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 						model: model.id,
 						api: model.api,
 					});
-					skipped.push(`${model.provider}/${model.id} (unsupported ${model.api})`);
+					skipped.push(`${label} (unsupported ${model.api})`);
 					continue;
 				}
-
-				const initialKey = await ctx.modelRegistry.getApiKey(model, sessionId, { signal: requestSignal });
-				if (!isAuthenticated(initialKey)) {
-					skipped.push(`${model.provider}/${model.id} (credentials unavailable)`);
-					continue;
-				}
-				if (model.api === "google-gemini-cli" && !parseAntigravityCredentials(initialKey)) {
-					skipped.push(`${model.provider}/${model.id} (invalid credentials)`);
+				if (!(await authenticated(model))) {
+					skipped.push(`${label} (credentials unavailable)`);
 					continue;
 				}
 
 				let carrier: Model | undefined;
-				let apiKey = ctx.modelRegistry.resolver(model, sessionId);
 				if (model.api === "openai-responses" || model.api === "openai-codex-responses") {
-					carrier = model.hostedImage ? model : resolveHostedImageCarrier(ctx.modelRegistry, model, ctx.model);
+					carrier = model.hostedImage ? model : resolveHostedImageCarrier(registry, model, ctx.model);
 					if (!carrier) {
-						skipped.push(`${model.provider}/${model.id} (hosted chat carrier unavailable)`);
+						skipped.push(`${label} (hosted chat carrier unavailable)`);
 						continue;
 					}
 					if (offline && carrier.provider !== activeProvider) {
 						skipped.push(`${carrier.provider}/${carrier.id} (offline provider restriction)`);
 						continue;
 					}
-					const carrierKey = await ctx.modelRegistry.getApiKey(carrier, sessionId, { signal: requestSignal });
-					if (!isAuthenticated(carrierKey)) {
-						skipped.push(`${model.provider}/${model.id} (carrier credentials unavailable)`);
+					if (!(await authenticated(carrier))) {
+						skipped.push(`${label} (carrier credentials unavailable)`);
 						continue;
 					}
-					apiKey = ctx.modelRegistry.resolver(carrier, sessionId);
 				}
 
 				if (!inputImages) {
@@ -350,18 +308,6 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 					imageSize: params.image_size,
 					count: 1,
 				};
-				const resolvedModel = {
-					...model,
-					resolveHeaders: (headerSignal?: AbortSignal) =>
-						ctx.modelRegistry.resolveModelHeaders(model, headerSignal),
-				};
-				const resolvedCarrier = carrier
-					? {
-							...carrier,
-							resolveHeaders: (headerSignal?: AbortSignal) =>
-								ctx.modelRegistry.resolveModelHeaders(carrier, headerSignal),
-						}
-					: undefined;
 				// The tool result's `details.usage` is display-only: session totals never sum it, so the request is
 				// journaled here. Usage only: the result already names the images. The context types its manager
 				// read-only; the session manager behind it journals, a worker child's snapshot view is skipped.
@@ -372,11 +318,11 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 				});
 				try {
 					const started = performance.now();
-					const result = await generateImage(resolvedModel, request, {
-						apiKey,
+					const result = await generateImage(withRegistryHeaders(model, registry), request, {
+						apiKey: registry.resolver(carrier ?? model, sessionId),
 						fetch: ctx.fetch ?? fetch,
 						signal: requestSignal,
-						carrier: resolvedCarrier,
+						carrier: carrier && withRegistryHeaders(carrier, registry),
 						sessionId,
 					});
 					journal?.({
@@ -399,21 +345,14 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 
 			const attempted = candidates.map(model => `${model.provider}/${model.id}`).join(", ");
 			// 压平空白并截断每条 provider 错误；去掉句末句号，避免与统一补的标点叠成 `..`。
-			const reasons =
-				failures.length > 0
-					? ` Failures: ${failures
-							.map(error =>
-								truncate(error.message.replace(/\s+/g, " ").trim(), MAX_FAILURE_REASON_CHARS).replace(
-									/\.$/,
-									"",
-								),
-							)
-							.join("; ")}.`
-					: "";
+			const reasons = failures.map(error =>
+				truncate(error.message.replace(/\s+/g, " ").trim(), MAX_FAILURE_REASON_CHARS).replace(/\.$/, ""),
+			);
+			const failed = failures.length > 0 ? ` Failures: ${reasons.join("; ")}.` : "";
 			const suffix = skipped.length > 0 ? ` Skipped: ${skipped.join(", ")}.` : "";
 			throw new AggregateError(
 				failures,
-				`Image generation exhausted the resolved image chain${attempted ? `: ${attempted}` : ""}.${reasons}${suffix}`,
+				`Image generation exhausted the resolved image chain${attempted ? `: ${attempted}` : ""}.${failed}${suffix}`,
 			);
 		});
 	},
@@ -426,9 +365,7 @@ export async function getImageGenTools(
 	return [imageGenTool];
 }
 
-export async function getImageGenToolsWithRegistry(
-	_modelRegistry: ModelRegistry,
-	_activeModel?: Model,
-): Promise<Array<CustomTool<typeof imageGenSchema, ImageGenToolDetails>>> {
-	return [imageGenTool];
-}
+export const getImageGenToolsWithRegistry: (
+	modelRegistry: ModelRegistry,
+	activeModel?: Model,
+) => Promise<Array<CustomTool<typeof imageGenSchema, ImageGenToolDetails>>> = getImageGenTools;
