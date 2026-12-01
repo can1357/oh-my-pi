@@ -84,7 +84,7 @@ describe("bracketed paste over its byte cap", () => {
 
 	it("routes a terminal message that arrives after the cap out of the drop", () => {
 		const { log, tokenizer } = setup(16);
-		const ack = "\x1b_tsp;e;{\"ev\":\"ack\"}\x1b\\";
+		const ack = '\x1b_tsp;e;{"ev":"ack"}\x1b\\';
 		tokenizer.process("\x1b[200~");
 		tokenizer.process("A".repeat(17));
 		tokenizer.process(ack);
@@ -99,7 +99,7 @@ describe("bracketed paste over its byte cap", () => {
 			{ sequence: seq => log.push(seq), paste: text => log.push(`<paste:${text}>`) },
 			{ clock, pasteByteLimit: 16, pasteTimeout: 500 },
 		);
-		const ack = "\x1b_tsp;e;{\"ev\":\"ack\"}\x1b\\";
+		const ack = '\x1b_tsp;e;{"ev":"ack"}\x1b\\';
 		tokenizer.process("\x1b[200~");
 		tokenizer.process("A".repeat(17));
 		clock.advance(200);
@@ -113,13 +113,12 @@ describe("bracketed paste over its byte cap", () => {
 
 	it("keeps keys typed after the cap when the paste sink clears the tokenizer", () => {
 		const log: string[] = [];
-		let tokenizer: InputTokenizer | undefined;
-		tokenizer = new InputTokenizer(
+		const tokenizer: InputTokenizer = new InputTokenizer(
 			{
 				sequence: seq => log.push(seq),
 				paste: text => {
 					log.push(`<paste:${text}>`);
-					tokenizer?.clear();
+					tokenizer.clear();
 				},
 			},
 			{ clock: new FakeClock(), pasteByteLimit: 16 },
