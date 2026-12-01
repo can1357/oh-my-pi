@@ -165,4 +165,26 @@ describe("resolveEquivalentPath", () => {
 			fs.rmSync(temp, { recursive: true, force: true });
 		}
 	});
+
+	it("expands Windows 8.3 aliases after realpath so short and long spellings match", () => {
+		const shortTemp = path.join("/Users", "ADMINI~1", "AppData", "Local", "Temp");
+		const longTemp = path.join("/Users", "Administrator", "AppData", "Local", "Temp");
+		const missingShort = path.join(shortTemp, "sub", "new.ts");
+		const platform = Object.getOwnPropertyDescriptor(process, "platform");
+		Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+		spyOn(nativePath, "expandWindowsLongPath").mockImplementation(input =>
+			input.replaceAll("ADMINI~1", "Administrator"),
+		);
+		try {
+			expect(resolveEquivalentPath(shortTemp)).toBe(longTemp);
+			expect(resolveEquivalentPath(longTemp)).toBe(longTemp);
+			expect(resolveEquivalentPath(missingShort)).toBe(path.join(longTemp, "sub", "new.ts"));
+			expect(resolveEquivalentPath(missingShort, { throughMissing: true })).toBe(
+				path.join(longTemp, "sub", "new.ts"),
+			);
+		} finally {
+			if (platform) Object.defineProperty(process, "platform", platform);
+			else Reflect.deleteProperty(process, "platform");
+		}
+	});
 });
