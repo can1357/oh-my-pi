@@ -30,7 +30,7 @@ import { getActiveProfile, getProjectDir } from "@oh-my-pi/pi-utils";
 import type { AgentViewSession } from "../../session/agent-session-handle";
 import { type AiuTotals, sessionAiu } from "../../session/aiu-billing";
 import { latestJobWidget } from "../../tools/details/job-widget";
-import { BRAND_FADE_MS, type StatusFacts, type StatusLineSettings } from "../../ui/status/facts";
+import { BRAND_FADE_MS, type StatusFacts, type StatusLineSettings, statusModel } from "../../ui/status/facts";
 import { effectiveStatusSettings } from "../../ui/status/segments";
 import type { CollabStatus, StatusLineModel } from "../types";
 import { statusLineHost } from "../status-line-host";
@@ -640,17 +640,7 @@ export class SessionStatusLine implements StatusLineModel {
 				: undefined;
 
 		return {
-			...(model
-				? {
-						model: {
-							id: model.id,
-							...(model.name ? { name: model.name } : {}),
-							...(model.provider ? { provider: model.provider } : {}),
-							thinking: model.thinking !== undefined,
-							...(model.contextWindow ? { contextWindow: model.contextWindow } : {}),
-						},
-					}
-				: {}),
+			...(model ? { model: statusModel(model) } : {}),
 			...(thinkingLevel ? { thinkingLevel } : {}),
 			...(session.isAutoThinking ? { autoThinking: true } : {}),
 			...(session.isAutoThinking && session.autoResolvedThinkingLevel()
