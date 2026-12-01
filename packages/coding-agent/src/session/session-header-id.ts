@@ -7,7 +7,8 @@ const SESSION_HEADER_READ_LIMIT = 1024 * 1024;
 const SESSION_HEADER_FIRST_READ = 16 * 1024;
 const HEADER_INCOMPLETE = Symbol("header-incomplete");
 
-function isValidSessionHeader(entry: FileEntry | undefined): entry is SessionHeader {
+/** Whether `entry` is a session header: a `session` record with a string id. */
+export function isValidSessionHeader(entry: FileEntry | undefined): entry is SessionHeader {
 	return entry?.type === "session" && typeof entry.id === "string";
 }
 

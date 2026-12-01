@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `omp session pack` no longer holds the session's transcript, artifacts and blobs in memory, and `omp session unpack` no longer reads the whole archive into memory ([#20833](https://github.com/can1357/oh-my-pi/pull/20833) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.0] - 2026-11-30
 
 ### Breaking Changes

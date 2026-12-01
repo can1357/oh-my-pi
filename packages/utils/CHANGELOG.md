@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `writeTarArchive`, `writeChunksToFile` and `ArchiveReader.readFileChunks` to `@oh-my-pi/pi-utils/ar`, to write a plain tar or a file from chunks and to read a plain tar's members at most 1 MiB at a time ([#20833](https://github.com/can1357/oh-my-pi/pull/20833) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.0] - 2026-11-30
 
 ### Breaking Changes

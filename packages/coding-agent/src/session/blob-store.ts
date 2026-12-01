@@ -8,7 +8,7 @@ import {
 	isBlobRef,
 	parseBlobRef as parseCanonicalBlobRef,
 } from "@oh-my-pi/pi-ai/utils/blob-ref";
-import { isEexist, isEnoent, logger, Snowflake } from "@oh-my-pi/pi-utils";
+import { isEexist, isEnoent, isEnotdir, logger, Snowflake } from "@oh-my-pi/pi-utils";
 import type { LazyFrameData } from "@oh-my-pi/snapcompact";
 
 export { BLOB_HASH_RE, isBlobRef };
@@ -280,6 +280,25 @@ export class BlobStore {
 			if (isEnoent(err)) return null;
 			throw err;
 		}
+	}
+
+	/**
+	 * Stored byte length without reading the blob; null when it is absent
+	 * (ENOENT or ENOTDIR). Any other error, such as a store it may not read,
+	 * is thrown.
+	 */
+	async size(hash: string): Promise<number | null> {
+		try {
+			return (await fsp.stat(path.join(this.dir, hash))).size;
+		} catch (err) {
+			if (isEnoent(err) || isEnotdir(err)) return null;
+			throw err;
+		}
+	}
+
+	/** The blob `hash` as a file to stream from, whether or not it exists. */
+	file(hash: string): Bun.BunFile {
+		return Bun.file(path.join(this.dir, hash));
 	}
 
 	/** Check if a blob exists. */
