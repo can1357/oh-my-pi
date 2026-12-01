@@ -188,6 +188,7 @@
 - Agent Hub's terminal view and the Agent Activity line show subagent assignments as written, or the overall brief for multi-step tasks, and a finished subagent's row no longer keeps its task text twice ([#21155](https://github.com/can1357/oh-my-pi/pull/21155) by [@sjawhar](https://github.com/sjawhar))
 - Fixed the tray keeping a finished subagent's yields and task results in memory after a session switch, with `display.pinnedAgents: off`, or after the tray was hidden while the subagent ran ([#21152](https://github.com/can1357/oh-my-pi/pull/21152) by [@sjawhar](https://github.com/sjawhar))
 - Fixed the Tape not reopening from `/hub` after the tray was hidden with the Tape open ([#21152](https://github.com/can1357/oh-my-pi/pull/21152) by [@sjawhar](https://github.com/sjawhar))
+- Mnemopi first-turn auto-recall no longer holds the first prompt while the embedder is busy (for example during an embedding rebuild); after 10 seconds it recalls by keyword instead ([#21173](https://github.com/can1357/oh-my-pi/issues/21173))
 
 ## [19.4.0] - 2026-11-30
 
