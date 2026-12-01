@@ -83,7 +83,12 @@ function aligned(text: string, width: number, align: Align): string {
 }
 
 /** Shrink columns to `available` cells: proportional to their longest word, then to what they can still grow. */
-export function fitColumns(natural: readonly number[], words: readonly number[], available: number, floor = 1): number[] {
+export function fitColumns(
+	natural: readonly number[],
+	words: readonly number[],
+	available: number,
+	floor = 1,
+): number[] {
 	const count = natural.length;
 	let min = [...words];
 	let minTotal = min.reduce((a, b) => a + b, 0);

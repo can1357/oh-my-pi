@@ -15,6 +15,8 @@
 - Custom themes without the `btwMode` color load again; it now falls back to `accent` ([#21185](https://github.com/can1357/oh-my-pi/pull/21185) by [@ahashim](https://github.com/ahashim)).
 - JPEG, WebP and other non-PNG images in a block written to scrollback on Kitty with in-place resize (Herdr, `PI_TUI_RESIZE_IN_PLACE`) now draw instead of leaving blank rows ([#21150](https://github.com/can1357/oh-my-pi/issues/21150)).
 - Italic text (such as thinking blocks) no longer renders as reverse-video standout under `screen*` terminfo sessions such as byobu or GNU screen ([#21043](https://github.com/can1357/oh-my-pi/pull/21043) by [@Shra1V32](https://github.com/Shra1V32)).
+- Markdown lists use the symbol preset's bullet, and H3–H6 use indentation instead of showing the heading syntax ([#20727](https://github.com/can1357/oh-my-pi/pull/20727) by [@paulodearaujo](https://github.com/paulodearaujo)).
+- Markdown tables drop cell padding in narrow terminals before falling back to raw source ([#20727](https://github.com/can1357/oh-my-pi/pull/20727) by [@paulodearaujo](https://github.com/paulodearaujo)).
 
 ## [19.4.0] - 2026-11-30
 
@@ -68,14 +70,6 @@
 - SIXEL and iTerm2 images no longer overflow their rows, scroll the terminal unexpectedly, lose their bottom row in terminals such as xterm.js, or overlap the transcript and dock as they scroll offscreen ([#20752](https://github.com/can1357/oh-my-pi/issues/20752), [#20915](https://github.com/can1357/oh-my-pi/pull/20915) by [@eggpeat](https://github.com/eggpeat)).
 - Fast Vietnamese Telex typing on Windows no longer drops or duplicates characters.
 - Streaming code blocks enter terminal scrollback as their lines move offscreen, without waiting for the block to finish.
-- Markdown lists use the symbol preset's bullet, and H3–H6 use indentation instead of showing the heading syntax.
-- Markdown lists use the symbol preset's bullet, and H3–H6 use indentation instead of showing the heading syntax. ([#20727](https://github.com/can1357/oh-my-pi/pull/20727) by [@paulodearaujo](https://github.com/paulodearaujo))
-- Markdown tables drop cell padding in narrow terminals before falling back to raw source. ([#20727](https://github.com/can1357/oh-my-pi/pull/20727) by [@paulodearaujo](https://github.com/paulodearaujo))
-- Improved performance when editing large documents and updating or closing views with many reactive values.
-- Fixed pane resizing in Herdr to avoid repeated redraw loops.
-- Fixed SIXEL and iTerm2 images overflowing rows, scrolling the terminal unexpectedly, or rendering incorrectly when they extend beyond the visible screen.
-- Fixed fast Vietnamese Telex input on Windows so characters are no longer dropped or duplicated.
-- Streaming code blocks now enter terminal scrollback as they move off screen, rather than waiting until the block is complete.
 - Reduced idle CPU usage on Windows after `/restart`.
 - Tern recovers more reliably when a surface is lost or a TSP response is malformed.
 - Tern keeps typing responsive while the agent streams and dismisses submitted forms immediately, even when the terminal is slow to acknowledge frames.

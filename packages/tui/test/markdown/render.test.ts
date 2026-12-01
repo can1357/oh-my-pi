@@ -41,20 +41,20 @@ const PLAIN: [source: string, width: number, rows: string[], options?: Partial<M
 	[`see ${"x".repeat(25)} end`, 10, ["see", "xxxxxxxxxx", "xxxxxxxxxx", "xxxxx end"]],
 	["a\tb", 20, ["a   b"]],
 	// Lists
-	["- Alpha beta gamma delta epsilon", 16, ["- Alpha beta", "  gamma delta", "  epsilon"]],
+	["- Alpha beta gamma delta epsilon", 16, ["• Alpha beta", "  gamma delta", "  epsilon"]],
 	["10. Alpha beta gamma delta", 16, ["10. Alpha beta", "    gamma delta"]],
 	[
 		"- [x] Ship the fix today\n- [ ] Add a regression test",
 		20,
-		["- [x] Ship the fix", "      today", "- [ ] Add a", "      regression", "      test"],
+		["• [x] Ship the fix", "      today", "• [ ] Add a", "      regression", "      test"],
 	],
-	["1. one\n2. two\n   - sub\n     1. deep\n3. three", 40, ["1. one", "2. two", "  - sub", "    1. deep", "3. three"]],
+	["1. one\n2. two\n   - sub\n     1. deep\n3. three", 40, ["1. one", "2. two", "  • sub", "    1. deep", "3. three"]],
 	["7. seven\n8. eight", 40, ["7. seven", "8. eight"]],
-	["Plan:\n- **one**\n- `two`\n\nNext", 40, ["Plan:", "- one", "- two", "", "Next"]],
-	["Plan:\n\n- one", 40, ["Plan:", "", "- one"]],
-	["* one\n\n* two\n\n  more", 40, ["- one", "- two", "  more"]],
+	["Plan:\n- **one**\n- `two`\n\nNext", 40, ["Plan:", "• one", "• two", "", "Next"]],
+	["Plan:\n\n- one", 40, ["Plan:", "", "• one"]],
+	["* one\n\n* two\n\n  more", 40, ["• one", "• two", "  more"]],
 	// Quotes and tables
-	["> one two three four\n>\n> - item", 14, ["▏ one two", "▏ three four", "▏", "▏ - item"]],
+	["> one two three four\n>\n> - item", 14, ["▏ one two", "▏ three four", "▏", "▏ • item"]],
 	[
 		table,
 		80,
@@ -166,6 +166,12 @@ describe("layout", () => {
 			"",
 			">> Markdown",
 		]);
+	});
+
+	it("drops a task's text to its own row when the marker and checkbox fill the row", () => {
+		const wide = createTheme({ ...loadThemeJsonSync("dark"), symbols: { overrides: { "md.bullet": ">>" } } });
+		expect(plain("- [x] ab", 7, { theme: wide })).toEqual([">> [x]", "ab"]);
+		expect(plain("- [x] ab", 9, { theme: wide })).toEqual([">> [x] ab"]);
 	});
 
 	it("keeps numbering across lists split by unindented code blocks", () => {

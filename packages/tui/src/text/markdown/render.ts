@@ -518,14 +518,15 @@ function renderListItem(r: Renderer, item: Tokens.ListItem, marker: string, widt
 	let markerWidth = visibleWidth(marker);
 	const out: Row[] = [];
 	let lead = r.styles.bullet(marker);
-	if (markerWidth >= width) {
-		// The marker alone fills the row: it gets a row of its own and the content goes under it.
-		out.push(truncate(lead, width, ""));
+	let checkbox = item.task ? `[${item.checked ? "x" : " "}] ` : "";
+	if (markerWidth + checkbox.length >= width) {
+		// The marker fills the row, checkbox included: it gets a row of its own and the content goes under it.
+		out.push(truncate(lead + checkbox, width, ""));
 		lead = "";
+		checkbox = "";
 		markerWidth = 0;
 	}
 	const indent = spaces(markerWidth);
-	const checkbox = item.task ? `[${item.checked ? "x" : " "}] ` : "";
 	let first = true;
 	for (const child of item.tokens) {
 		if (isBlank(child)) continue;
