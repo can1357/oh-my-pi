@@ -297,10 +297,14 @@ provider "github-copilot" {
 		}
 		max-context-window 500000
 	}
-	// Both GitHub's official rate card and live `/models` `token_prices.long_context`
-	// confirm every tiered OpenAI and Grok long-context sibling scales cache read
-	// and write by the tier's input multiple (2x), so omitted cache legs on older
-	// or enterprise `/models` payloads scale cleanly instead of underbilling.
+	// Widened from the four billing-frame rows in `f1f85ea98f` to the 12 active
+	// OpenAI and Grok `-1m` siblings verified by both GitHub's official
+	// `models-and-pricing` rate card and live `/models` `token_prices.long_context`
+	// (2x across input, cache read, and cache write), so omitted cache legs on
+	// older or enterprise payloads scale cleanly. `gpt-5.6-terra-1m` remains
+	// excluded (and unseeded) because `gpt-5.6-terra` is absent from both the
+	// current rate card and live `/models`, so its long-tier cache scaling is
+	// unverified while its existing 272K/1.05M base cap above is retained.
 	models "gpt-5.6-luna-1m" "gpt-5.6-sol-1m" "gpt-6-astra-1m" "gpt-6-luna-1m" "gpt-6-sol-1m" \
 		"gpt-6.1-sol-1m" "gpt-6.1-terra-1m" "gpt-6.2-astra-1m" "gpt-6.2-sol-1m" \
 		"grok-4.5-1m" "grok-4.6-1m" "grok-4.7-1m" {
