@@ -55,8 +55,6 @@ type RecallOptionsInternal = RecallOptions & {
 	ignoreSessionScope?: boolean;
 	currentSensitive?: boolean;
 	updateRecallCounts?: boolean;
-	/** Internal flag used when a wrapper applies batch previewing after fusing facts/voices. */
-	skipBatchPreview?: boolean;
 };
 
 type CandidateSignals = {
@@ -866,13 +864,10 @@ function scoreCandidate(
 		score *= degradationTier === 1 ? tier1 : degradationTier === 2 ? tier2 : tier3;
 	}
 	score *= veracityWeight * currentContentAdjustment(searchableContent, options.currentSensitive === true);
-	const preview = options.skipBatchPreview
-		? { content, truncated: false, fullLength: content.length }
-		: clipToQueryGroups(content, options.contentPreviewChars ?? RECALL_CONTENT_PREVIEW_CHARS, queryGroups);
 	const result: RecallResult = {
 		...candidate.row,
 		id: asString(candidate.row.id),
-		content: preview.content,
+		content,
 		source: asNullableString(candidate.row.source),
 		timestamp: asNullableString(candidate.row.timestamp),
 		importance,
@@ -898,8 +893,6 @@ function scoreCandidate(
 			recency_decay: round4(decay),
 			temporal: round4(temporalScore),
 		},
-		truncated: preview.truncated,
-		full_length: preview.fullLength,
 	};
 	return result;
 }
@@ -1056,6 +1049,16 @@ export async function recall(
 	topK = 40,
 	options: RecallOptionsInternal = {},
 ): Promise<RecallResult[]> {
+	return recallRanked(beam, query, topK, options);
+}
+
+async function recallRanked(
+	beam: BeamMemoryState,
+	query: string,
+	topK: number,
+	options: RecallOptionsInternal,
+	deferredPreviews?: Map<RecallResult, string>,
+): Promise<RecallResult[]> {
 	if (topK <= 0) return [];
 	const temporalOptions = inferTemporalOptions(query, options);
 	if (queryAsksCurrent(query)) {
@@ -1087,29 +1090,38 @@ export async function recall(
 		const candidates = collectMemoryCandidates(beam, query, topK, temporalOptions);
 		const trust = resolveTrustWeights();
 		const scored: RecallResult[] = [];
-		const fullContentByResult = temporalOptions.skipBatchPreview ? undefined : new Map<RecallResult, string>();
+		const previewChars = options.contentPreviewChars ?? RECALL_CONTENT_PREVIEW_CHARS;
 		for (const candidate of candidates) {
 			const result = scoreCandidate(candidate, tokens, tokenGroups, weights, trust, temporalOptions);
-			if (result !== null) {
-				scored.push(result);
-				fullContentByResult?.set(result, asString(candidate.row.content));
-			}
+			if (result !== null) scored.push(result);
 		}
 		scored.sort((left, right) => (right.score ?? 0) - (left.score ?? 0));
 		let finalResults = dedupCrossTierSummaryLinks(beam, dedupeResults(scored));
-		if (query.length > 0 && tokens.length >= 4 && finalResults.length > topK)
-			finalResults = diversifyByCoverage(finalResults, tokens, topK);
-		if (options.useMmr === true && finalResults.length > 1) {
+		const diversify = query.length > 0 && tokens.length >= 4 && finalResults.length > topK;
+		const useMmr = options.useMmr === true && finalResults.length > 1;
+		let fullContent = deferredPreviews;
+		if (previewChars > 0 && (deferredPreviews || diversify || useMmr)) {
+			for (const result of finalResults) {
+				if (result.content.length <= previewChars) continue;
+				const preview = clipToQueryGroups(result.content, previewChars, tokenGroups);
+				(fullContent ??= new Map()).set(result, result.content);
+				result.content = preview.content;
+				result.truncated = preview.truncated;
+				result.full_length = preview.fullLength;
+			}
+		}
+		if (diversify) finalResults = diversifyByCoverage(finalResults, tokens, topK);
+		if (useMmr && finalResults.length > 1) {
 			finalResults = rerankRecallResults(finalResults, options.mmrLambda ?? 0.7, topK);
 		} else {
 			finalResults = finalResults.slice(0, topK);
 		}
-		if (fullContentByResult) {
+		if (!deferredPreviews) {
 			finalResults = applyBatchQueryPreviews(
 				query,
-				finalResults.map(item => ({ item, fullContent: fullContentByResult.get(item) ?? item.content })),
+				finalResults.map(item => ({ item, fullContent: fullContent?.get(item) ?? item.content })),
 				{
-					limit: temporalOptions.contentPreviewChars ?? RECALL_CONTENT_PREVIEW_CHARS,
+					limit: previewChars,
 					maxWindows: temporalOptions.contentPreviewWindows,
 					minWindowCoverage: temporalOptions.minWindowCoverage,
 				},
@@ -1245,6 +1257,7 @@ async function linearRecallEnhanced(
 	query: string,
 	topK: number,
 	options: RecallEnhancedOptions & RecallOptionsInternal,
+	deferredPreviews?: Map<RecallResult, string>,
 ): Promise<RecallResult[]> {
 	const useSynonyms = options.useSynonyms !== false;
 	const enhancedOptions: RecallOptionsInternal = {
@@ -1253,13 +1266,14 @@ async function linearRecallEnhanced(
 		useIntent: options.useIntent !== false,
 		useMmr: options.useMmr !== false,
 	};
-	const results = await recall(beam, query, Math.max(topK * 2, topK), {
-		...enhancedOptions,
-		contentPreviewChars: 0,
-		minWindowCoverage: 0,
-		skipBatchPreview: true,
-		updateRecallCounts: false,
-	});
+	const fullContent = deferredPreviews ?? new Map<RecallResult, string>();
+	const results = await recallRanked(
+		beam,
+		query,
+		Math.max(topK * 2, topK),
+		{ ...enhancedOptions, updateRecallCounts: false },
+		fullContent,
+	);
 	return withLoopPhase("mnemopi.recall", () => {
 		if (options.includeFacts === true) {
 			const facts = factRecall(beam, query, factRecallLimit(topK));
@@ -1267,10 +1281,10 @@ async function linearRecallEnhanced(
 		}
 		results.sort((left, right) => (right.score ?? 0) - (left.score ?? 0));
 		let finalResults = rerankRecallResults(results, options.mmrLambda ?? 0.7, topK);
-		if (!options.skipBatchPreview) {
+		if (!deferredPreviews) {
 			finalResults = applyBatchQueryPreviews(
 				query,
-				finalResults.map(item => ({ item, fullContent: item.content })),
+				finalResults.map(item => ({ item, fullContent: fullContent.get(item) ?? item.content })),
 				{
 					limit: options.contentPreviewChars ?? RECALL_CONTENT_PREVIEW_CHARS,
 					maxWindows: options.contentPreviewWindows,
@@ -1298,13 +1312,16 @@ async function polyphonicRecallEnhanced(
 	if (topK <= 0) return [];
 	// A wider pool than requested so filters applied below still leave `topK` rows.
 	const pool = Math.max(topK * 2, topK);
-	const baseline = await linearRecallEnhanced(beam, query, pool, {
-		...options,
-		contentPreviewChars: 0,
-		minWindowCoverage: 0,
-		skipBatchPreview: true,
-		updateRecallCounts: false,
-	});
+	const fullContent = new Map<RecallResult, string>();
+	const baseline = await linearRecallEnhanced(
+		beam,
+		query,
+		pool,
+		{ ...options, updateRecallCounts: false },
+		fullContent,
+	);
+	const baselineById = new Map<string, RecallResult>();
+	for (const result of baseline) if (!baselineById.has(result.id)) baselineById.set(result.id, result);
 	const fused = await orchestrateRecall(beam, query, pool, {
 		...options,
 		includeFacts: options.includeFacts === true,
@@ -1326,7 +1343,10 @@ async function polyphonicRecallEnhanced(
 	}
 	return applyBatchQueryPreviews(
 		query,
-		results.map(item => ({ item, fullContent: item.content })),
+		results.map(item => {
+			const original = baselineById.get(item.id);
+			return { item, fullContent: (original && fullContent.get(original)) ?? item.content };
+		}),
 		{
 			limit: previewChars,
 			maxWindows: options.contentPreviewWindows,
@@ -1405,7 +1425,7 @@ function enhancedRecallCacheScope(
 	const record = options as Record<string, unknown>;
 	for (const key of Object.keys(record).sort()) {
 		const value = record[key];
-		if (key === "useCache" || key === "queryEmbedding" || key === "skipBatchPreview" || value === undefined) continue;
+		if (key === "useCache" || key === "queryEmbedding" || value === undefined) continue;
 		scope[key] = value instanceof Date ? value.toISOString() : value;
 	}
 	// A caller-supplied embedding changes the ranking; a derived one is a function of the query.

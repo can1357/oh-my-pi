@@ -45,8 +45,11 @@ import { cfgMnemopiAutoRetain, cfgMnemopiInjectionTokenLimit, cfgMnemopiRecallRe
 interface RecallBlock {
 	text: string;
 	/** `cut` marks a memory the block shows only a prefix of. */
-	memories: Array<{ id: string; text: string; offset: number; cut?: boolean }>;
+	memories: Array<MnemopiRecalledMemory & { offset: number }>;
 }
+
+/** Detects unchanged store rows without reranking a different batch at resume time. */
+type MnemopiRecalledMemory = RecalledMemory & { contentHash?: string };
 
 /** A recall result, possibly cut to the prefix the injection budget leaves visible. */
 type RecallCandidate = RecallResult & { cut?: boolean };
@@ -724,11 +727,20 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		if (!results) return undefined;
 		if (results.length === 0) return { text: "", memories: [] };
 		const { text, offsets } = formatRecallBlock(results);
-		const memories = results.flatMap((result, index) =>
-			result.id && this.getScopedMemory(result.id)
-				? [{ id: result.id, text: recalledText(result.content), offset: offsets[index], cut: result.cut }]
-				: [],
-		);
+		const memories = results.flatMap((result, index): RecallBlock["memories"] => {
+			const hit = result.id && this.getScopedMemory(result.id);
+			if (!hit) return [];
+			const contentHash = budget ? Bun.hash(recalledStoreContent(hit)).toString(36) : undefined;
+			return [
+				{
+					id: result.id,
+					text: recalledText(result.content),
+					offset: offsets[index],
+					cut: result.cut ? true : undefined,
+					contentHash,
+				},
+			];
+		});
 		return { text, memories };
 	}
 
@@ -812,11 +824,11 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		return {
 			text: delivered,
 			query,
-			memories: recall.memories.flatMap(({ id, text, offset, cut }): RecalledMemory[] => {
+			memories: recall.memories.flatMap(({ id, text, offset, cut, contentHash }): MnemopiRecalledMemory[] => {
 				if (offset >= shown) return [];
 				const visible = shown - offset;
-				if (visible < text.length) return [{ id, text: text.slice(0, visible), cut: true }];
-				return [cut ? { id, text, cut: true } : { id, text }];
+				if (visible < text.length) return [{ id, text: text.slice(0, visible), cut: true, contentHash }];
+				return [{ id, text, cut, contentHash }];
 			}),
 		};
 	}
@@ -828,7 +840,7 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 	 * when nothing changed.
 	 */
 	#recallChanges(
-		memories: readonly RecalledMemory[],
+		memories: readonly MnemopiRecalledMemory[],
 		query: string | undefined,
 	): { content: string; memories: RecalledMemory[] } | undefined {
 		const { clipRecallContent } = requireMnemopi();
@@ -839,16 +851,28 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		const queries = fallback ? [query, fallback] : [query];
 		const removed: string[] = [];
 		const updated: Array<{ before: string; after: string }> = [];
-		const current: RecalledMemory[] = [];
+		const current: MnemopiRecalledMemory[] = [];
 		for (const memory of memories) {
 			const hit = this.getScopedMemory(memory.id);
 			if (!hit || hit.invalidated) {
 				removed.push(quoteMemoryText(memory.text));
 				continue;
 			}
-			// Compare what a fresh recall would show: a fact recalls as its object.
-			const content = hit.store === "fact" ? factRecallContent(hit.row.metadata) : hit.row.content;
-			const previews = queries.map(q => recalledText(clipRecallContent(content, undefined, q).content));
+			const content = recalledStoreContent(hit);
+			const contentHash = Bun.hash(content).toString(36);
+			if (memory.contentHash === contentHash) {
+				current.push(memory);
+				continue;
+			}
+			const previews = queries.map(q =>
+				recalledText(
+					clipRecallContent(
+						content,
+						undefined,
+						memory.contentHash === undefined ? q : { query: q, maxWindows: this.config.previewWindows },
+					).content,
+				),
+			);
 			// A cut memory changed only if the part the model saw did.
 			if (previews.some(text => (memory.cut ? text.startsWith(memory.text) : text === memory.text))) {
 				current.push(memory);
@@ -856,7 +880,7 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 			}
 			const text = previews[0];
 			// The block already carried this memory past the relevance gate, so its update is reported as is.
-			current.push({ id: memory.id, text });
+			current.push({ id: memory.id, text, contentHash });
 			updated.push({ before: quoteMemoryText(memory.text), after: quoteMemoryText(text) });
 		}
 		if (removed.length === 0 && updated.length === 0) return undefined;
@@ -1493,6 +1517,10 @@ function visibleCandidates(results: readonly RecallResult[], budget: (block: str
 /** A recalled memory's text as the recall block shows it. */
 function recalledText(content: string): string {
 	return stripRetentionProtocolMarkers(content) || content;
+}
+
+function recalledStoreContent(hit: MnemopiScopedMemoryHit): string {
+	return hit.store === "fact" ? factRecallContent(hit.row.metadata) : hit.row.content;
 }
 
 /** Neutralises markup in memory text quoted into a note, so it cannot close or forge the note's tags. */

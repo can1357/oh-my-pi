@@ -27,7 +27,6 @@ interface PreviewWindow {
 	start: number;
 	end: number;
 	text: string;
-	content: string;
 }
 
 interface WindowLexScore {
@@ -210,7 +209,7 @@ function headClip(content: string, limit: number): string {
 
 function buildPreviewWindows(content: string, limit: number): PreviewWindow[] {
 	if (limit <= 0 || content.length <= limit) {
-		return [{ start: 0, end: content.length, text: content, content }];
+		return [{ start: 0, end: content.length, text: content }];
 	}
 	const maxBody = Math.max(1, limit - 1);
 	const stride = Math.max(20, Math.min(100, Math.floor(limit / 5)));
@@ -238,9 +237,7 @@ function buildPreviewWindows(content: string, limit: number): PreviewWindow[] {
 			end = Math.min(content.length, start + Math.max(1, limit - (start > 0 ? 2 : 1)));
 		}
 		if (windows.some(win => win.start === start && win.end === end)) continue;
-		const body = content.slice(start, end);
-		const formatted = `${start > 0 ? "…" : ""}${body}${end < content.length ? "…" : ""}`;
-		windows.push({ start, end, text: body, content: formatted });
+		windows.push({ start, end, text: content.slice(start, end) });
 	}
 	return windows;
 }
@@ -250,13 +247,10 @@ function tokenizeWindow(text: string): string[] {
 	return foldPreviewText(cleaned).split(" ").filter(Boolean);
 }
 
-function scoreWindowSet(
+function createWindowScorer(
 	queryTokens: readonly string[],
 	perItemTokens: readonly (readonly (readonly string[])[])[],
-): WindowLexScore[][] {
-	if (queryTokens.length === 0) {
-		return perItemTokens.map(itemWindows => itemWindows.map(() => ({ score: 0, cov: 0 })));
-	}
+): (words: readonly string[]) => WindowLexScore {
 	let totalWindows = 0;
 	for (const itemWindows of perItemTokens) totalWindows += itemWindows.length;
 	const idfs = queryTokens.map(qTok => {
@@ -270,34 +264,29 @@ function scoreWindowSet(
 	});
 	const totalIdf = idfs.reduce((sum, value) => sum + value, 0);
 
-	return perItemTokens.map(itemWindows =>
-		itemWindows.map(words => {
-			let score = 0;
-			let matchedIdf = 0;
-			for (let qi = 0; qi < queryTokens.length; qi += 1) {
-				const qTok = queryTokens[qi];
-				const idf = idfs[qi] ?? 0;
-				if (qTok === undefined) continue;
-				let bestWeight = 0;
-				let tf = 0;
-				for (const word of words) {
-					const weight = tokenMatchWeight(qTok, word);
-					if (weight > 0) {
-						tf += 1;
-						if (weight > bestWeight) bestWeight = weight;
-					}
-				}
-				if (bestWeight > 0) {
-					score += idf * bestWeight * ((tf * 2.2) / (tf + 1.2));
-					matchedIdf += idf * bestWeight;
+	return words => {
+		let score = 0;
+		let matchedIdf = 0;
+		for (let qi = 0; qi < queryTokens.length; qi += 1) {
+			const qTok = queryTokens[qi];
+			const idf = idfs[qi] ?? 0;
+			if (qTok === undefined) continue;
+			let bestWeight = 0;
+			let tf = 0;
+			for (const word of words) {
+				const weight = tokenMatchWeight(qTok, word);
+				if (weight > 0) {
+					tf += 1;
+					if (weight > bestWeight) bestWeight = weight;
 				}
 			}
-			return {
-				score,
-				cov: totalIdf > 0 ? matchedIdf / totalIdf : 0,
-			};
-		}),
-	);
+			if (bestWeight > 0) {
+				score += idf * bestWeight * ((tf * 2.2) / (tf + 1.2));
+				matchedIdf += idf * bestWeight;
+			}
+		}
+		return { score, cov: totalIdf > 0 ? matchedIdf / totalIdf : 0 };
+	};
 }
 
 function selectWindowsForItem(
@@ -306,9 +295,10 @@ function selectWindowsForItem(
 	windows: readonly PreviewWindow[],
 	scores: readonly WindowLexScore[],
 	maxWindows: number,
+	scoreWindow: (words: readonly string[]) => WindowLexScore,
 ): RecallPreviewResult {
 	const fullLength = fullContent.length;
-	const bestSingleCov = scores.reduce((max, entry) => (entry.cov > max ? entry.cov : max), 0);
+	const bestSingleCov = scores[0]?.cov ?? 0;
 	if (limit <= 0 || fullLength <= limit) {
 		return {
 			content: fullContent,
@@ -318,15 +308,7 @@ function selectWindowsForItem(
 			windowCount: 1,
 		};
 	}
-	if (limit <= 2) {
-		return {
-			content: headClip(fullContent, limit),
-			truncated: true,
-			fullLength,
-			windowCoverage: round4(bestSingleCov),
-			windowCount: 1,
-		};
-	}
+	const scoreRendered = (text: string): number => round4(scoreWindow(tokenizeWindow(text)).cov);
 
 	const order = windows
 		.map((_, index) => index)
@@ -334,12 +316,13 @@ function selectWindowsForItem(
 	const bestIndex = order[0] ?? 0;
 	const bestScore = scores[bestIndex]?.score ?? 0;
 
-	if (bestScore <= 0) {
+	if (limit <= 2 || bestScore <= 0) {
+		const content = headClip(fullContent, limit);
 		return {
-			content: headClip(fullContent, limit),
+			content,
 			truncated: true,
 			fullLength,
-			windowCoverage: 0,
+			windowCoverage: scoreRendered(content),
 			windowCount: 1,
 		};
 	}
@@ -387,11 +370,12 @@ function selectWindowsForItem(
 		const only = spans[0];
 		if (only && only.start === 0 && picked.length === 1) {
 			// Preserve exact `limit` character head clipping when a single match starts at index 0.
+			const content = headClip(fullContent, limit);
 			return {
-				content: headClip(fullContent, limit),
+				content,
 				truncated: true,
 				fullLength,
-				windowCoverage: round4(selectedCov),
+				windowCoverage: scoreRendered(content),
 				windowCount: 1,
 			};
 		}
@@ -413,7 +397,10 @@ function selectWindowsForItem(
 				content: formatted,
 				truncated: only.start > 0 || only.end < fullLength,
 				fullLength,
-				windowCoverage: round4(selectedCov),
+				windowCoverage:
+					picked.length === 1 && (start !== only.start || end !== only.end)
+						? scoreRendered(formatted)
+						: round4(selectedCov),
 				windowCount: 1,
 			};
 		}
@@ -457,8 +444,15 @@ export function clipRecallContent(
 	const queryTokens = extractPreviewQueryTokens(query);
 	const windows = buildPreviewWindows(content, limit);
 	const windowTokens = windows.map(win => tokenizeWindow(win.text));
-	const scores = scoreWindowSet(queryTokens, [windowTokens])[0] ?? [];
-	return selectWindowsForItem(content, limit, windows, scores, clampMaxWindows(options.maxWindows));
+	const scoreWindow = createWindowScorer(queryTokens, [windowTokens]);
+	return selectWindowsForItem(
+		content,
+		limit,
+		windows,
+		windowTokens.map(scoreWindow),
+		clampMaxWindows(options.maxWindows),
+		scoreWindow,
+	);
 }
 
 export interface BatchPreviewItem<T> {
@@ -500,15 +494,15 @@ export function applyBatchQueryPreviews<
 	const queryTokens = extractPreviewQueryTokens(trimmedQuery);
 	const allWindows = entries.map(({ fullContent }) => buildPreviewWindows(fullContent, limit));
 	const allTokens = allWindows.map(windows => windows.map(win => tokenizeWindow(win.text)));
-	const allScores = scoreWindowSet(queryTokens, allTokens);
+	const scoreWindow = createWindowScorer(queryTokens, allTokens);
 
 	const out: T[] = [];
 	for (let i = 0; i < entries.length; i += 1) {
 		const entry = entries[i];
 		if (!entry) continue;
 		const windows = allWindows[i] ?? [];
-		const scores = allScores[i] ?? [];
-		const preview = selectWindowsForItem(entry.fullContent, limit, windows, scores, maxWindows);
+		const scores = allTokens[i]?.map(scoreWindow) ?? [];
+		const preview = selectWindowsForItem(entry.fullContent, limit, windows, scores, maxWindows, scoreWindow);
 		const cov = preview.windowCoverage ?? 0;
 		if (minCoverage > 0 && queryTokens.length > 0 && cov < minCoverage) continue;
 		out.push({

@@ -155,6 +155,15 @@ describe("query-aware recall preview and abstention", () => {
 		expect(row.recall_count).toBe(0);
 	});
 
+	it("gates a single preview on the text it renders at the clipping boundary", () => {
+		const fullContent = `alpha beta gamma ${"padding ".repeat(8)}`;
+		const [preview] = applyBatchQueryPreviews("alpha beta gam", [{ item: { content: "" }, fullContent }], {
+			limit: 15,
+			minWindowCoverage: 1,
+		});
+		expect(preview).toMatchObject({ content: "alpha beta gam…", window_lex_cov: 1 });
+	});
+
 	it("uses cross-result IDF in applyBatchQueryPreviews to favor rare entity windows", () => {
 		const common = "proje karar notu ".repeat(60);
 		const res = applyBatchQueryPreviews(
