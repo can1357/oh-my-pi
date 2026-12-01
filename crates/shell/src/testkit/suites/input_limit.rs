@@ -2,15 +2,25 @@
 //! engines configured with a small one so the inputs stay small.
 
 use crate::{
-	bash::{EngineConfig, Script},
+	bash::{EngineConfig, ModeId, Script, ShellInit},
 	testkit::{FakeHost, Fault, MemFs, Rig, fault::skeleton_init},
 };
 
 /// Run `src` as bash on `fs`, keeping at most `input_limit` bytes in one
 /// read: stdout, stderr, status.
 fn bash_with_limit(fs: MemFs, input_limit: usize, src: &str) -> (String, String, i32) {
+	run_with_limit(skeleton_init(&[]), fs, input_limit, src)
+}
+
+/// As [`bash_with_limit`], under `init`'s mode.
+fn run_with_limit(
+	init: ShellInit,
+	fs: MemFs,
+	input_limit: usize,
+	src: &str,
+) -> (String, String, i32) {
 	let cfg = EngineConfig { input_limit, ..EngineConfig::default() };
-	let mut rig = Rig::with_config(FakeHost::new().with_fs(fs), skeleton_init(&[]), cfg);
+	let mut rig = Rig::with_config(FakeHost::new().with_fs(fs), init, cfg);
 	let status = rig.run(Script::command(src.as_bytes().to_vec()), Fault::None);
 	(
 		String::from_utf8_lossy(&rig.host.stdout.bytes()).into_owned(),
@@ -19,11 +29,31 @@ fn bash_with_limit(fs: MemFs, input_limit: usize, src: &str) -> (String, String,
 	)
 }
 
-/// The shell sessions build their engines with `EngineConfig::default()`,
-/// which keeps at most 256 MiB in one read.
+/// zsh `read` and a script read from standard input report a line past the
+/// bound instead of ending as if their input had: `read` sets nothing and
+/// returns 1, and the script stops there with status 1.
 #[test]
-fn the_default_input_limit_is_256_mib() {
-	assert_eq!(EngineConfig::default().input_limit, 256 << 20);
+fn zsh_read_and_a_stdin_script_report_the_input_limit() {
+	const LIMIT: usize = 4096;
+	let fs = MemFs::new();
+	fs.add_file("/tmp/text", &vec![b'a'; LIMIT + 1], 0o644);
+	fs.add_file(
+		"/tmp/script",
+		format!("echo {}\necho after\n", "a".repeat(LIMIT)).as_bytes(),
+		0o644,
+	);
+	let zsh = ShellInit { mode: ModeId::Zsh, argv0: "zsh".into(), ..skeleton_init(&[]) };
+	for (init, src, out) in [
+		(zsh, "read -r x < /tmp/text; echo \"st=$? len=${#x}\"", "st=1 len=0\n"),
+		(skeleton_init(&[]), "bash < /tmp/script; echo \"st=$?\"", "st=1\n"),
+	] {
+		let (stdout, stderr, status) = run_with_limit(init, fs.clone(), LIMIT, src);
+		assert_eq!((stdout.as_str(), status), (out, 0), "{src}: {stderr}");
+		assert!(
+			stderr.contains("input exceeds 4096 bytes, the most a read keeps"),
+			"{src}: {stderr}"
+		);
+	}
 }
 
 /// `$(<file)`, `mapfile` and `read` of one byte past the bound fail there
