@@ -1,6 +1,5 @@
 /** JSON GET transport shared by the scholarly index adapters. */
-import { scheduler } from "node:timers/promises";
-import { extractRetryHint, tryParseJson, USER_AGENT } from "@oh-my-pi/pi-utils";
+import { fetchWithRetry, tryParseJson, USER_AGENT } from "@oh-my-pi/pi-utils";
 import { SearchProviderError } from "../../types";
 import { readLimitedText } from "../utils";
 import type { SourceContext } from "./types";
@@ -27,37 +26,36 @@ const DEFAULT_RETRY_WAIT_MS = 1_000;
  */
 export async function getJson<T>(label: string, url: string, context: SourceContext): Promise<T | undefined> {
 	const headers = { Accept: "application/json", "User-Agent": userAgent(context.email) };
-	for (let attempt = 0; ; attempt++) {
-		const response = await context.fetch(url, { headers, signal: context.signal });
-		if (response.ok) {
-			const data = tryParseJson<T>(await readLimitedText(response, "papers", MAX_RESPONSE_BYTES));
-			if (data === undefined || data === null) {
-				throw new SearchProviderError("papers", `${label} returned invalid JSON`, 502);
-			}
-			return data;
+	const response = await fetchWithRetry(url, {
+		headers,
+		signal: context.signal,
+		fetch: context.fetch,
+		maxAttempts: 2,
+		maxDelayMs: MAX_RETRY_WAIT_MS,
+		defaultDelayMs: DEFAULT_RETRY_WAIT_MS,
+		shouldRetryResponse: r => r.status === 429,
+	});
+	if (response.ok) {
+		const data = tryParseJson<T>(await readLimitedText(response, "papers", MAX_RESPONSE_BYTES));
+		if (data === undefined || data === null) {
+			throw new SearchProviderError("papers", `${label} returned invalid JSON`, 502);
 		}
-		const body = await readLimitedText(response, "papers", MAX_ERROR_BYTES, true);
-		if (response.status === 404) return undefined;
-		if (response.status === 429 && attempt === 0) {
-			const wait = extractRetryHint(response, body) ?? DEFAULT_RETRY_WAIT_MS;
-			if (wait <= MAX_RETRY_WAIT_MS) {
-				await scheduler.wait(wait, { signal: context.signal });
-				continue;
-			}
-		}
-		// JSON error bodies (`{"message": …}`, `{"error": …}`) reduce to their message.
-		const error = tryParseJson<{ message?: unknown; error?: unknown }>(body);
-		const message = typeof error?.message === "string" ? error.message : error?.error;
-		const detail = (typeof message === "string" ? message : body)
-			.replace(/\s+/g, " ")
-			.trim()
-			.slice(0, MAX_ERROR_CHARS);
-		throw new SearchProviderError(
-			"papers",
-			`${label} HTTP ${response.status}${detail ? `: ${detail}` : ""}`,
-			response.status,
-		);
+		return data;
 	}
+	if (response.status === 404) return undefined;
+	const body = await readLimitedText(response, "papers", MAX_ERROR_BYTES, true);
+	// JSON error bodies (`{"message": …}`, `{"error": …}`) reduce to their message.
+	const error = tryParseJson<{ message?: unknown; error?: unknown }>(body);
+	const message = typeof error?.message === "string" ? error.message : error?.error;
+	const detail = (typeof message === "string" ? message : body)
+		.replace(/\s+/g, " ")
+		.trim()
+		.slice(0, MAX_ERROR_CHARS);
+	throw new SearchProviderError(
+		"papers",
+		`${label} HTTP ${response.status}${detail ? `: ${detail}` : ""}`,
+		response.status,
+	);
 }
 
 /**

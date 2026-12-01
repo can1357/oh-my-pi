@@ -86,11 +86,17 @@ function selectSources(ids: readonly string[]): PaperSource[] {
 
 function toSource({ paper, sources }: MergedPaper): SearchSource | undefined {
 	// Canonical link: DOI page, then arXiv abstract, then the index's landing page.
-	const url = paper.doi
-		? `https://doi.org/${paper.doi}`
-		: paper.arxiv
-			? `https://arxiv.org/abs/${paper.arxiv}`
-			: paper.url;
+	// An arXiv-minted DOI (10.48550/arxiv.*) only redirects to the arXiv abstract
+	// page, so link there directly: the redirect is certain, and `site:arxiv.org`
+	// scoping keeps the paper instead of filtering out every DOI link.
+	const mintedArxiv = paper.doi?.match(/^10\.48550\/arxiv\.(.+)$/i)?.[1];
+	const url = mintedArxiv
+		? `https://arxiv.org/abs/${mintedArxiv}`
+		: paper.doi
+			? `https://doi.org/${paper.doi}`
+			: paper.arxiv
+				? `https://arxiv.org/abs/${paper.arxiv}`
+				: paper.url;
 	if (!url) return undefined;
 	const meta = [
 		sources.map(id => SOURCES[id].label).join(" + "),

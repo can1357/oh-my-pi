@@ -138,7 +138,7 @@ describe("papers search provider", () => {
 		expect(response.provider).toBe("papers");
 		expect(response.sources.map(source => source.url)).toEqual([
 			`https://doi.org/${DPR_DOI}`,
-			"https://doi.org/10.48550/arxiv.2005.11401",
+			"https://arxiv.org/abs/2005.11401",
 			"https://www.semanticscholar.org/p/1",
 		]);
 		const [dpr, rag] = response.sources;
@@ -170,7 +170,7 @@ describe("papers search provider", () => {
 
 		expect(response.sources.map(source => source.url)).toEqual([
 			`https://doi.org/${DPR_DOI}`,
-			"https://doi.org/10.48550/arxiv.2005.11401",
+			"https://arxiv.org/abs/2005.11401",
 		]);
 		expect(response.answer).toContain("Semantic Scholar failed: Semantic Scholar HTTP 429: Too Many Requests");
 		expect(response.answer).toMatch(/Europe PMC timed out after/);
@@ -293,5 +293,17 @@ describe("papers search provider", () => {
 		expect(result.details.response.provider).toBe("papers");
 		expect(result.details.response.sources.map(source => source.url)).toEqual([`https://doi.org/${DPR_DOI}`]);
 		expect(registry.find("web", "papers")).toBeDefined();
+	});
+
+	it("does not fetch a papers host when no selector names web/papers", async () => {
+		const settings = await Settings.init({ inMemory: true });
+		cfgRetryFallbackChains.set(settings, { web: [] });
+		const registry = new ModelRegistry(authStorage, undefined, { settings });
+		const calls: { url: URL; init?: RequestInit }[] = [];
+		vi.spyOn(globalThis, "fetch").mockImplementation(asGlobalFetch(indexes(allAnswering, calls)));
+
+		await runSearchQuery({ query: "retrieval" }, { modelRegistry: registry, settings }).catch(() => undefined);
+
+		expect(calls.filter(({ url }) => HOSTS[url.hostname] !== undefined)).toEqual([]);
 	});
 });

@@ -116,6 +116,6 @@ export const cfgPapersEmail = register({
 		group: "Services",
 		label: "Paper Search Contact Email",
 		description:
-			"Contact address sent to Crossref, OpenAlex and Europe PMC, which route identified callers to their polite pools",
+			"Contact address sent with every paper search request in the User-Agent; Crossref and Europe PMC also route identified callers to their polite pools",
 	},
 });
