@@ -282,6 +282,7 @@ function isCriticalRemoval(command: string): boolean {
 	return (
 		CRITICAL_RM_TEXT_PATTERNS.some(pattern => pattern.test(command)) ||
 		simple.some(words => {
+			if (isCommitTrailerRm(words)) return true;
 			const name = (words[0] ?? "").toLowerCase().replace(/^.*\//, "");
 			if (SHELL_LINE_COMMANDS.has(name))
 				return CRITICAL_RM_TEXT_PATTERNS.some(pattern => pattern.test(words.join(" ")));
@@ -301,6 +302,29 @@ function isCriticalRemoval(command: string): boolean {
 function isTrailerOption(word: string): boolean {
 	const [option = ""] = word.split("=", 1);
 	return option.length > 2 && "--trailer".startsWith(option);
+}
+
+/** A recursive or forced rm whose first operand is an absolute path, the shape isCriticalRmCall judges. */
+const RM_ABSOLUTE_TARGET_TEXT = /\brm\s+(?:-\S+\s+)*(?:-[a-z]*[rRfF][a-z]*|--recursive|--force)\s+(?:-\S+\s+)*\//i;
+
+/**
+ * Whether a git commit passes a trailer value that runs a critical rm. git runs each trailer value through
+ * trailer.<key>.command as a shell line, so the value is judged as one: an absolute-path recursive or forced rm
+ * is critical there. Other arguments, such as the -m message, are literal data and are not judged.
+ */
+function isCommitTrailerRm(words: readonly string[]): boolean {
+	if (words[0] !== "git" || words[1] !== "commit") return false;
+	for (const [index, word] of words.entries()) {
+		if (!isTrailerOption(word)) continue;
+		const eq = word.indexOf("=");
+		const value = eq === -1 ? (words[index + 1] ?? "") : word.slice(eq + 1);
+		if (
+			RM_ABSOLUTE_TARGET_TEXT.test(value) ||
+			CRITICAL_RM_TEXT_PATTERNS.some(pattern => pattern.test(value))
+		)
+			return true;
+	}
+	return false;
 }
 
 /**

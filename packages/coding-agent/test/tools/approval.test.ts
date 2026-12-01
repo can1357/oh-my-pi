@@ -442,6 +442,15 @@ describe("bash critical patterns", () => {
 		expect(bashApproval("git commit -m 'drop the rm -rf / rule'")).toBe("exec");
 	});
 
+	it("refuses an absolute-path rm passed as a git commit trailer value, not as the -m message", () => {
+		expect(bashApproval("git commit --trailer 'k=rm -rf /abs/project/dist' -m m")).toEqual({
+			tier: "exec",
+			override: true,
+			reason: "Critical pattern detected",
+		});
+		expect(bashApproval("git commit -m 'rm -rf /abs/project/dist' --trailer 'k=ok' -m m")).toBe("exec");
+	});
+
 	it("does not flatten the arguments of an unrelated command into an rm line", () => {
 		expect(bashApproval("rg 'rm -rf' /tmp/docs")).toBe("exec");
 		expect(bashApproval("tar --exclude='*.rm' -cf /tmp/out.tar .")).toBe("exec");
