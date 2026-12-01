@@ -73,6 +73,30 @@ describe("wrapFetchForOriginLockedHeaders", () => {
 		]);
 	});
 
+	it("drops locked headers from a Request input or a non-follow redirect mode bound for another origin", async () => {
+		const arrivals: Arrival[] = [];
+		const elsewhere = serve(arrivals, () => undefined);
+		const lockedFetch = wrapFetchForOriginLockedHeaders(fetch, {
+			origin: "https://locked.example",
+			names: ["X-Partner-ID"],
+		});
+		const headers = { "x-partner-id": "part_test", Authorization: "Bearer key" };
+
+		await lockedFetch(new Request(new URL("/request", elsewhere.url).href, { headers }));
+		await lockedFetch(new URL("/request-init", elsewhere.url).href, { headers });
+		await lockedFetch(new Request(new URL("/request-with-init", elsewhere.url).href), { headers });
+		await lockedFetch(new URL("/manual", elsewhere.url), { headers, redirect: "manual" });
+		await lockedFetch(new URL("/error", elsewhere.url), { headers: new Headers(headers), redirect: "error" });
+
+		expect(arrivals.map(({ path, partner, authorization }) => ({ path, partner, authorization }))).toEqual([
+			{ path: "/request", partner: null, authorization: "Bearer key" },
+			{ path: "/request-init", partner: null, authorization: "Bearer key" },
+			{ path: "/request-with-init", partner: null, authorization: "Bearer key" },
+			{ path: "/manual", partner: null, authorization: "Bearer key" },
+			{ path: "/error", partner: null, authorization: "Bearer key" },
+		]);
+	});
+
 	it("returns a redirect that would turn a POST into a GET instead of following it", async () => {
 		// The platform would resend it as a body-less GET; the caller has to see
 		// the redirect as an HTTP error instead.

@@ -65,12 +65,20 @@ export function wrapFetchForOriginLockedHeaders(base: FetchImpl, lock: OriginLoc
 	const locked = new Set(lock.names.map(name => name.toLowerCase()));
 	const wrapped: FetchImpl = async (input, init) => {
 		const mode = init?.redirect ?? "follow";
-		if (input instanceof Request) return base(input, { ...init, redirect: mode === "follow" ? "manual" : mode });
-		if (mode !== "follow") return base(input, init);
+		const first = new URL(input instanceof Request ? input.url : input);
+		const offOrigin = first.origin !== lock.origin;
+		const initHeaders = offOrigin ? withoutHeaders(init?.headers, locked) : init?.headers;
+		if (input instanceof Request) {
+			const request = offOrigin ? new Request(input, { headers: withoutHeaders(input.headers, locked) }) : input;
+			const requestInit: RequestInit = { ...init, redirect: mode === "follow" ? "manual" : mode };
+			if (init?.headers) requestInit.headers = initHeaders;
+			return base(request, requestInit);
+		}
+		if (mode !== "follow") return base(input, init?.headers ? { ...init, headers: initHeaders } : init);
 
 		const method = (init?.method ?? "GET").toUpperCase();
-		let url = new URL(input);
-		let headers = init?.headers;
+		let url = first;
+		let headers = initHeaders;
 		for (let hop = 0; ; hop++) {
 			if (url.origin !== lock.origin) headers = withoutHeaders(headers, locked);
 			const response = await base(url.href, { ...init, headers, redirect: "manual" });
