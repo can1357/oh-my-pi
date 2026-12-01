@@ -27,6 +27,9 @@
 ### Fixed
 
 - Fixed the embedded shell keeping a closed FIFO, pipe or socket open while waiting on it, which could lose a FIFO writer's output and hang the next reader ([#21224](https://github.com/can1357/oh-my-pi/pull/21224) by [@sjawhar](https://github.com/sjawhar))
+### Fixed
+
+- Fixed `omp worktree clear` deleting Git worktree registrations that could still be in use, such as a locked one or one whose relative `gitdir` names a checkout that exists ([#21191](https://github.com/can1357/oh-my-pi/pull/21191) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.0] - 2026-11-30
 
