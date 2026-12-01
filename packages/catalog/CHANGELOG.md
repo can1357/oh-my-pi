@@ -4,7 +4,7 @@
 
 ### Added
 
-- Added the keyless `web/firecrawl-dev` search engine model for Firecrawl's Developer Index
+- Added the keyless `web/firecrawl-dev` search engine model for Firecrawl's Developer Index ([#21342](https://github.com/can1357/oh-my-pi/pull/21342) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.4.1] - 2026-12-01
 
