@@ -15,6 +15,8 @@
 - Custom themes without the `btwMode` color load again; it now falls back to `accent` ([#21185](https://github.com/can1357/oh-my-pi/pull/21185) by [@ahashim](https://github.com/ahashim)).
 - JPEG, WebP and other non-PNG images in a block written to scrollback on Kitty with in-place resize (Herdr, `PI_TUI_RESIZE_IN_PLACE`) now draw instead of leaving blank rows ([#21150](https://github.com/can1357/oh-my-pi/issues/21150)).
 - Italic text (such as thinking blocks) no longer renders as reverse-video standout under `screen*` terminfo sessions such as byobu or GNU screen ([#21043](https://github.com/can1357/oh-my-pi/pull/21043) by [@Shra1V32](https://github.com/Shra1V32)).
+- Markdown lists use the symbol preset's bullet, and H3–H6 use indentation instead of showing the heading syntax ([#20727](https://github.com/can1357/oh-my-pi/pull/20727) by [@paulodearaujo](https://github.com/paulodearaujo)).
+- Markdown tables drop cell padding in narrow terminals before falling back to raw source ([#20727](https://github.com/can1357/oh-my-pi/pull/20727) by [@paulodearaujo](https://github.com/paulodearaujo)).
 
 ## [19.4.0] - 2026-11-30
 
