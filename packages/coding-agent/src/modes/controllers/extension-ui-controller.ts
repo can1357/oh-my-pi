@@ -829,9 +829,15 @@ export class ExtensionUiController {
 		signal: AbortSignal | undefined,
 		local: (signal: AbortSignal | undefined) => Promise<string | undefined>,
 	): Promise<string | undefined> {
-		return this.#raceGuest(signal, local, (host, remoteSignal) =>
-			host.requestGuestUi(request, remoteSignal, { retainOnReconnect: true }),
-		);
+		return this.#raceGuest(signal, local, (host, remoteSignal) => {
+			const remote = host.requestGuestUi(request, remoteSignal, { retainOnReconnect: true });
+			return remote?.then(result => {
+				if (result.kind !== "answered") return { kind: "unavailable" as const };
+				if (typeof result.value === "string" || result.value === undefined)
+					return { kind: "answered" as const, value: result.value };
+				return { kind: "cancelled" as const };
+			}) ?? null;
+		});
 	}
 
 	/**
@@ -1099,11 +1105,7 @@ export class ExtensionUiController {
 		});
 	}
 
-	/**
-	 * A guest's run through the form's named fields: choice groups as selects (defaults preselected),
-	 * text fields as prefilled editors, then named cards as selects of their two sides and Skip; re-asked
-	 * with the reason when an answer breaks a rule.
-	 */
+	/** Race whole-form and field-by-field guest presentations. */
 	async #runGuestForm(
 		host: CollabHost,
 		form: HtmlForm,
@@ -1168,15 +1170,25 @@ export class ExtensionUiController {
 			: { kind: "answered", value: { data: validateFormData(form, result.value) } };
 	}
 
+	/**
+	 * A guest's run through the form's named fields: choice groups as selects (defaults preselected),
+	 * text fields as prefilled editors, then named cards as selects of their two sides and Skip; re-asked
+	 * with the reason when an answer breaks a rule.
+	 */
 	async #runGuestLegacyForm(
 		host: CollabHost,
 		form: HtmlForm,
 		signal: AbortSignal,
 		fallback: { all: boolean },
 	): Promise<GuestResult<ExtensionFormDialogResult>> {
-		if (!form.cards.some(card => card.name) && !form.fields.some(
-			field => field.name && (field.kind !== "choice" || field.other || field.options.some(option => !option.disabled)),
-		)) return { kind: "unavailable" };
+		if (
+			!form.cards.some(card => card.name) &&
+			!form.fields.some(
+				field =>
+					field.name && (field.kind !== "choice" || field.other || field.options.some(option => !option.disabled)),
+			)
+		)
+			return { kind: "unavailable" };
 		const questions = fieldQuestions(form);
 		const data: HtmlFormData = Object.fromEntries(form.hidden);
 		for (const field of form.fields) {
@@ -1191,7 +1203,13 @@ export class ExtensionUiController {
 		}
 		for (const card of form.cards) {
 			if (!card.name) continue;
-			const result = await this.#runGuestCard(host, card, sanitizeCarriageReturns(cardQuestion(card)), signal, fallback);
+			const result = await this.#runGuestCard(
+				host,
+				card,
+				sanitizeCarriageReturns(cardQuestion(card)),
+				signal,
+				fallback,
+			);
 			if (result.kind !== "answered") return result;
 			if (result.value !== undefined) data[card.name] = result.value;
 		}
@@ -1285,7 +1303,7 @@ export class ExtensionUiController {
 					continue;
 				}
 				// A free-text answer on one line.
-			const typed = await this.#requestGuestAsk(host, { kind: "editor", title: question }, signal, fallback.all ? undefined : "legacy");
+				const typed = await this.#requestGuestAsk(host, { kind: "editor", title: question }, signal, fallback.all ? undefined : "legacy");
 				if (typed.kind === "unavailable") return typed;
 				const text = typed.kind === "answered" ? typed.value.replace(/[\r\n]+/g, " ") : undefined;
 				// A cancelled or blank Other answer re-shows a radio group's options, leaves a checkbox's Other unchecked.
@@ -1591,7 +1609,7 @@ export class ExtensionUiController {
 		});
 		if (!remote) return { kind: "unavailable" };
 		const result = await remote;
-		if (result.kind === "unavailable") return result;
+		if (result.kind !== "answered") return { kind: "unavailable" };
 		return typeof result.value === "string" ? { kind: "answered", value: result.value } : { kind: "cancelled" };
 	}
 
