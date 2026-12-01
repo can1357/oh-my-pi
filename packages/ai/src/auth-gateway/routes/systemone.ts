@@ -101,7 +101,7 @@ export async function handleSystemOne(
 			// A split judgment that fails still billed the chunks that succeeded.
 			onPartialUsage: usage => {
 				if (usage.cost.total === 0) calculateCost(model, usage);
-				recordGatewayUsage(bootOpts.storage, model, client, usage);
+				recordGatewayUsage(bootOpts.storage, model, client, usage, undefined, bootOpts.client);
 			},
 		});
 		// Encode before pricing: the body's `cost` means "upstream billed this"
@@ -109,7 +109,7 @@ export async function handleSystemOne(
 		// when the upstream reported tokens only (TypeSafe).
 		const body = systemOne.encodeResponse(result);
 		if (result.usage.cost.total === 0) calculateCost(model, result.usage);
-		recordGatewayUsage(bootOpts.storage, model, client, result.usage);
+		recordGatewayUsage(bootOpts.storage, model, client, result.usage, undefined, bootOpts.client);
 		return json(200, body, gatewayResponseHeaders(model, { requestId, costUsd: result.usage.cost.total, startedAt }));
 	} catch (error) {
 		if (controller.signal.aborted) return aborted();

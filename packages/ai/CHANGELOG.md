@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Auth-gateway client tokens can carry dollar spend budgets per rolling window; once one is used up the client gets `429` with `Retry-After`, and `GET /v1/budgets` shows each budget's spend and when it frees.
+
 ### Fixed
 
 - auth-gateway forwards structured `response_format` (`json_schema`/`json_object`) to Chat Completions upstreams and returns 400 for upstreams that cannot honor it, instead of silently returning free text ([#20815](https://github.com/can1357/oh-my-pi/issues/20815))

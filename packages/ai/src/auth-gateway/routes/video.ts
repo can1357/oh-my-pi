@@ -106,6 +106,14 @@ export async function handleVideoSubmit(
 	const requestId = crypto.randomUUID();
 	const controller = mirrorRequestAbort(req);
 	if (controller.signal.aborted) return abortedResponse();
+	// A job's cost settles after this request, when someone polls it, so no budget could count it.
+	if (bootOpts.client?.budgeted) {
+		return codedErrorResponse(
+			403,
+			"permission_error",
+			`Client ${bootOpts.client.name} has a spend budget, which video jobs cannot be counted against`,
+		);
+	}
 	let parsed: videoServer.VideoParsedRequest;
 	try {
 		parsed = videoServer.parseRequest(await req.json());

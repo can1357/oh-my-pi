@@ -2,7 +2,8 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import { decodeGatewayJobId, encodeGatewayJobId } from "@oh-my-pi/pi-ai/providers/video-server";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { Api, Model, ModelSpec } from "@oh-my-pi/pi-catalog/types";
-import { type Gateway, startGateway, type UpstreamCall } from "./helpers/tai7";
+import { hashAuthGatewayToken } from "@oh-my-pi/pi-ai/auth-gateway";
+import { type Gateway, type GatewayOptions, startGateway, type UpstreamCall } from "./helpers/tai7";
 
 const VIDEO_BYTES = new Uint8Array([0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70]);
 const UPSTREAM_JOB = "https://openrouter.ai/api/v1/videos/job-upstream-123";
@@ -63,7 +64,7 @@ describe("auth-gateway asynchronous video generation", () => {
 		await gw?.close();
 		gw = undefined;
 	});
-	const boot = async () => {
+	const boot = async (options: GatewayOptions = {}) => {
 		gw = await startGateway({
 			keys: { openrouter: "openrouter-secret" },
 			models: [
@@ -71,6 +72,7 @@ describe("auth-gateway asynchronous video generation", () => {
 				videoModel("openrouter/auto", "openrouter"),
 			],
 			upstream: answer,
+			...options,
 		});
 		return gw;
 	};
@@ -124,6 +126,21 @@ describe("auth-gateway asynchronous video generation", () => {
 			auth: "Bearer openrouter-secret",
 		});
 		expect(observed).toMatchObject([{ provider: "openrouter", model: "google/veo-3.1", costUsd: 0.4 }]);
+	});
+
+	it("refuses a video job from a client with a budget, before any upstream call", async () => {
+		const harness = await boot({
+			clients: [
+				{ name: "guest", tokenSha256: hashAuthGatewayToken("guest-token"), budgets: [{ usd: 5, window: "1h" }] },
+			],
+		});
+		const refused = await harness.post(
+			"/v1/videos",
+			{ model: "openrouter/google/veo-3.1", ...SUBMISSION },
+			{ Authorization: "Bearer guest-token" },
+		);
+		expect(refused.status).toBe(403);
+		expect(harness.calls).toHaveLength(0);
 	});
 
 	it("streams content bytes and the upstream media type", async () => {

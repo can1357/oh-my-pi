@@ -61,6 +61,7 @@ import {
 } from "./dispatch";
 import {
 	beginGatewayJsonRequest,
+	codedErrorResponse,
 	corsHeaders,
 	gatewayResponseHeaders,
 	hasMisplacedBearer,
@@ -75,7 +76,7 @@ import { handleEmbeddings } from "./routes/embeddings";
 import { handleImageEdits, handleImageGenerations } from "./routes/images";
 import { handleRerank } from "./routes/rerank";
 import { handleSpeech } from "./routes/speech";
-import { handleSpotlight } from "./routes/spotlight";
+import { handleSpotlight, spotlightError } from "./routes/spotlight";
 import { handleSystemOne } from "./routes/systemone";
 import { handleTranscriptions } from "./routes/transcriptions";
 import { handleVideoContent, handleVideoPoll, handleVideoSubmit } from "./routes/video";
@@ -395,7 +396,14 @@ async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
 		try {
 			if (controller.signal.aborted) return aborted();
 			const message = await completeSimple(model, context, streamOpts);
-			recordGatewayUsage(bootOpts.storage, model, client, message.usage, message.timestamp || undefined);
+			recordGatewayUsage(
+				bootOpts.storage,
+				model,
+				client,
+				message.usage,
+				message.timestamp || undefined,
+				bootOpts.client,
+			);
 			if (message.stopReason === "aborted" || message.stopReason === "error") {
 				const errorMessage =
 					message.errorMessage ??
@@ -453,7 +461,14 @@ async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
 		void events
 			.result()
 			.then(message =>
-				recordGatewayUsage(bootOpts.storage, model, client, message.usage, message.timestamp || undefined),
+				recordGatewayUsage(
+					bootOpts.storage,
+					model,
+					client,
+					message.usage,
+					message.timestamp || undefined,
+					bootOpts.client,
+				),
 			)
 			.catch(() => {})
 			.finally(settle);
@@ -938,6 +953,18 @@ export function createAuthGatewayRouter(hostOpts: AuthGatewayRouteOptions): Auth
 		const pathname = new URL(req.url).pathname;
 		const opts = client ? scopeRouteOptions(hostOpts, client) : hostOpts;
 		try {
+			// Every route that can spend is a POST; once a client's budget is used up, none starts.
+			const refusal = req.method === "POST" ? client?.budgetRefusal?.() : undefined;
+			if (refusal) {
+				const respond =
+					pathname === "/v1/spotlight"
+						? spotlightError
+						: (FORMAT_ROUTES[pathname]?.module.formatError ?? codedErrorResponse);
+				const refused = respond(429, "rate_limit_error", refusal.message);
+				refused.headers.set("Retry-After", String(refusal.retryAfterSeconds));
+				return refused;
+			}
+
 			// Aggregated usage — backed by AuthStorage's 5-min per-credential cache.
 			// Same shape as the broker's `/v1/usage`, so widget/llm-git speak to either with the
 			// same client struct.
@@ -1048,7 +1075,7 @@ export function createAuthGatewayRouter(hostOpts: AuthGatewayRouteOptions): Auth
 export function startAuthGateway(opts: AuthGatewayBootOptions): AuthGatewayServerHandle {
 	const bind = parseBind(opts.bind ?? DEFAULT_AUTH_GATEWAY_BIND);
 	const tokens = new Set<string>(opts.bearerTokens);
-	const clients = new AuthGatewayClientTable(opts.storage.sessions, tokens);
+	const clients = new AuthGatewayClientTable(opts.storage.sessions, tokens, opts.spendLedger);
 	if (opts.clients) clients.set(opts.clients);
 	// A client table, even an empty one, keeps bearer auth on without a gateway token.
 	let requireBearer = tokens.size > 0 || opts.clients !== undefined;
@@ -1091,6 +1118,11 @@ export function startAuthGateway(opts: AuthGatewayBootOptions): AuthGatewayServe
 				return withCors(json(400, { error: "gateway bearer token outside Authorization" }), req);
 			}
 			const peer = resolvePeer(req, socketPeer, opts.trustProxyHeaders);
+			// Budget state: a client token reads its own, the gateway token every client's.
+			if (req.method === "GET" && pathname === "/v1/budgets") {
+				const states = clients.budgetStates(client?.name);
+				return withCors(json(200, { clients: states }, { "Cache-Control": "no-store" }), req);
+			}
 			if (!client) return withCors(await router.route(req, peer), req);
 			// Taken in the tick `authenticate` ran, so a reload cannot lift the restriction first.
 			const release = client.retain();

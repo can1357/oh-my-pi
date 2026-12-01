@@ -325,9 +325,11 @@ function gatewayCredentialSessionId(opts: AuthGatewayCredentialOptions, provider
 /**
  * Attribute one settled upstream request to the originating client via the
  * broker's observed-usage channel (`AuthStorage.usage.observe`, batched
- * by the remote store). Error/aborted turns still record — the provider
- * billed whatever tokens the partial turn consumed; zero-usage results
- * (pre-flight failures) are skipped. `at` defaults to now.
+ * by the remote store), and count its cost against the budgets of `scope`,
+ * the scoped client that sent it. Error/aborted turns still record — the
+ * provider billed whatever tokens the partial turn consumed; zero-usage
+ * results (pre-flight failures) are skipped, though a cost reported without
+ * tokens (a priced image) still counts. `at` defaults to now.
  */
 export function recordGatewayUsage(
 	storage: AuthStorage,
@@ -335,7 +337,9 @@ export function recordGatewayUsage(
 	client: ClientUsageIdentity,
 	usage: Usage,
 	at?: number,
+	scope?: AuthGatewayClientScope,
 ): void {
+	scope?.recordSpend?.(usage.cost.total);
 	if (usage.input + usage.output + usage.cacheRead + usage.cacheWrite === 0) return;
 	storage.usage.observe({
 		provider: model.provider,

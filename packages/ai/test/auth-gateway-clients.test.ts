@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as path from "node:path";
+import { afterEach, beforeEach, describe, expect, it, setSystemTime, vi } from "bun:test";
 import { clearCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { type AuthGatewayClient, hashAuthGatewayToken, parseAuthGatewayClients } from "@oh-my-pi/pi-ai/auth-gateway";
 import { AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
@@ -8,6 +9,7 @@ import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock
 import * as oauthUtils from "@oh-my-pi/pi-ai/registry/oauth";
 import type { Api, FetchImpl, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { anthropicChunks, completionsChunks } from "./helpers/factory-droid";
 import { type Gateway, startGateway } from "./helpers/tai7";
 
@@ -84,7 +86,11 @@ describe("auth-gateway scoped clients", () => {
 	async function boot(
 		models: Model<Api>[],
 		clients: readonly AuthGatewayClient[] | undefined,
-		{ bearerTokens = [GATEWAY_TOKEN], fetch }: { bearerTokens?: string[]; fetch?: FetchImpl } = {},
+		{
+			bearerTokens = [GATEWAY_TOKEN],
+			fetch,
+			spendLedger,
+		}: { bearerTokens?: string[]; fetch?: FetchImpl; spendLedger?: string } = {},
 	): Promise<Gateway> {
 		const byKey = new Map<string, Model<Api>>(models.map(model => [`${model.provider}/${model.id}`, model]));
 		gateway = await startGateway({
@@ -99,6 +105,7 @@ describe("auth-gateway scoped clients", () => {
 			listModels: () => byKey.values(),
 			clients,
 			fetch,
+			spendLedger,
 		});
 		return gateway;
 	}
@@ -436,6 +443,94 @@ describe("auth-gateway scoped clients", () => {
 		expect(new Set(states).size).toBe(3);
 		expect(states[3]).toBe(states[0]);
 	});
+
+	describe("budgets", () => {
+		const GUEST_TOKEN = "guest-token";
+		const T0 = Date.parse("2026-11-30T12:00:00Z");
+		const HOUR = 60 * 60 * 1000;
+		const guest = (usd: number, token = GUEST_TOKEN): AuthGatewayClient => ({
+			name: "guest",
+			tokenSha256: hashAuthGatewayToken(token),
+			budgets: [{ usd, window: "1h" }],
+		});
+		/** A served model each of whose answers costs a cent. */
+		const centModel = () =>
+			createMockModel({
+				provider: "mock",
+				id: "granted",
+				handler: { content: ["ok"], usage: { input: 10, output: 5, cost: { total: 0.01 } } },
+			});
+		const budgetStates = async (token: string) =>
+			((await (await get(token, "/v1/budgets")).json()) as { clients: Record<string, unknown> }).clients;
+
+		beforeEach(() => setSystemTime(new Date(T0)));
+		afterEach(() => setSystemTime());
+
+		it("refuses a client's paid requests once its budget is spent, until the spend ages out", async () => {
+			const granted = centModel();
+			await boot([granted], [guest(0.1), { name: "ops", tokenSha256: hashAuthGatewayToken("ops-token") }]);
+			// Ten cents add up to 0.09999999999999999 as floats; the ledger counts them exactly.
+			for (let i = 0; i < 10; i++) expect((await chat(GUEST_TOKEN, "mock/granted")).status).toBe(200);
+
+			const lookups = vi.spyOn(storage.keys, "getWithCredential");
+			for (const route of ["/v1/chat/completions", "/v1/messages", "/v1/responses", "/v1/pi/stream"]) {
+				const body =
+					route === "/v1/pi/stream"
+						? { modelId: "mock/granted", context: { messages: [{ role: "user", content: "hi", timestamp: 1 }] } }
+						: {
+								model: "mock/granted",
+								messages: [{ role: "user", content: "hi" }],
+								input: "hi",
+								max_tokens: 128,
+							};
+				const refused = await send(GUEST_TOKEN, route, body);
+				expect(refused.status).toBe(429);
+				expect(refused.headers.get("retry-after")).toBe("3600");
+				expect(await refused.text()).toContain("rate_limit_error");
+			}
+			expect(lookups).not.toHaveBeenCalled();
+			expect(granted.calls).toHaveLength(10);
+			// Reads spend nothing and stay open.
+			expect(await listed(GUEST_TOKEN)).toEqual(["mock/granted"]);
+			expect(await budgetStates(GUEST_TOKEN)).toEqual({
+				guest: [{ usd: 0.1, window: "1h", spentUsd: 0.1, freesAt: new Date(T0 + HOUR).toISOString() }],
+			});
+			// The gateway token and an unbudgeted client are served as before; only the gateway token sees every budget.
+			expect((await chat(GATEWAY_TOKEN, "mock/granted")).status).toBe(200);
+			expect((await chat("ops-token", "mock/granted")).status).toBe(200);
+			expect(Object.keys(await budgetStates(GATEWAY_TOKEN))).toEqual(["guest", "ops"]);
+			expect(await budgetStates("ops-token")).toEqual({ ops: [] });
+
+			setSystemTime(new Date(T0 + HOUR + 1));
+			expect((await chat(GUEST_TOKEN, "mock/granted")).status).toBe(200);
+		});
+
+		it("keeps a client's spend across a token rotation, a restart and a raised limit", async () => {
+			const temp = await TempDir.create("@pi-ai-gateway-budgets-");
+			try {
+				const spendLedger = path.join(temp.path(), "clients.json.spend.db");
+				const granted = centModel();
+				const { handle } = await boot([granted], [guest(0.01)], { spendLedger });
+				expect((await chat(GUEST_TOKEN, "mock/granted")).status).toBe(200);
+				handle.setClients([guest(0.01, "rotated-token")]);
+				expect((await chat(GUEST_TOKEN, "mock/granted")).status).toBe(401);
+				expect((await chat("rotated-token", "mock/granted")).status).toBe(429);
+
+				await handle.close();
+				const restarted = await boot([granted], [guest(0.01, "rotated-token")], { spendLedger });
+				expect((await chat("rotated-token", "mock/granted")).status).toBe(429);
+
+				restarted.handle.setClients([guest(0.015, "rotated-token")]);
+				expect((await chat("rotated-token", "mock/granted")).status).toBe(200);
+				expect((await chat("rotated-token", "mock/granted")).status).toBe(429);
+				expect(granted.calls).toHaveLength(2);
+			} finally {
+				// Close the ledger before its directory goes.
+				await gateway?.close();
+				await temp.remove();
+			}
+		});
+	});
 });
 
 describe("parseAuthGatewayClients", () => {
@@ -466,6 +561,23 @@ describe("parseAuthGatewayClients", () => {
 			"two clients with one token",
 			{ ci: { tokenSha256: digest }, ops: { tokenSha256: digest.toUpperCase() } },
 			"same",
+		],
+		["budgets that are not a list", { ci: { tokenSha256: digest, budgets: { usd: 5, window: "5h" } } }, "ci.budgets"],
+		["a budget of no dollars", { ci: { tokenSha256: digest, budgets: [{ usd: 0, window: "5h" }] } }, "ci.budgets"],
+		[
+			"a budget window with no unit",
+			{ ci: { tokenSha256: digest, budgets: [{ usd: 5, window: "5" }] } },
+			"ci.budgets",
+		],
+		[
+			"a budget window past 31 days",
+			{ ci: { tokenSha256: digest, budgets: [{ usd: 5, window: "32d" }] } },
+			"ci.budgets",
+		],
+		[
+			"a misspelled budget field",
+			{ ci: { tokenSha256: digest, budgets: [{ usd: 5, windows: "5h" }] } },
+			"ci.budgets",
 		],
 	])("rejects a whole file with %s", (_label, file, message) => {
 		expect(() => parseAuthGatewayClients(typeof file === "string" ? file : JSON.stringify(file))).toThrow(message);

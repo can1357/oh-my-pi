@@ -450,6 +450,8 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 		listModels: () => index.qualified.values(),
 		excludeProviders: new Set(cfgDisabledProviders.get(settings)),
 		clients,
+		// Beside the clients file, whose names it keys spend by.
+		spendLedger: clientsPath && `${clientsPath}.spend.db`,
 	});
 	process.stdout.write(`auth-gateway listening on ${handle.url}\n`);
 	if (gatewayToken) {

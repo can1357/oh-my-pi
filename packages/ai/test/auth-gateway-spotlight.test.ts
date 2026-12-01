@@ -116,4 +116,15 @@ describe("auth-gateway POST /v1/spotlight", () => {
 		expect(await refused.json()).toEqual({ error: "forbidden", message: "Client ci may not use Spotlight" });
 		expect(limited.calls).toHaveLength(0);
 	});
+
+	it("counts Cloud's reported cost against a client's budget and refuses the client once it is spent", async () => {
+		const harness = await boot({ clients: [{ ...client(), budgets: [{ usd: 0.001, window: "1h" }] }] });
+		expect((await asClient(harness, CLIENT_TOKEN)).status).toBe(200);
+		expect((await asClient(harness, CLIENT_TOKEN)).status).toBe(200);
+		const refused = await asClient(harness, CLIENT_TOKEN);
+		expect(refused.status).toBe(429);
+		expect(refused.headers.get("retry-after")).not.toBeNull();
+		expect(await refused.json()).toMatchObject({ error: "rate_limit_error" });
+		expect(harness.calls).toHaveLength(2);
+	});
 });

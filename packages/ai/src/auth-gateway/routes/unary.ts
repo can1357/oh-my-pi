@@ -75,7 +75,7 @@ export async function handleUnaryGatewayRoute<Parsed extends { modelId: string }
 			fetch: bootOpts.fetch,
 			signal: controller.signal,
 		});
-		recordGatewayUsage(bootOpts.storage, model, client, result.usage);
+		recordGatewayUsage(bootOpts.storage, model, client, result.usage, undefined, bootOpts.client);
 		return json(
 			200,
 			route.encode(result, parsed),

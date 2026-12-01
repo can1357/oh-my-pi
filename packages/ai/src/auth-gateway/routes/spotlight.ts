@@ -29,7 +29,8 @@ const RELAYED_HEADERS = [
 	"x-ratelimit-reset-ms",
 ] as const;
 
-function spotlightError(status: number, code: string, message: string): Response {
+/** Spotlight's own error body, `{ error: code, message }`, which its client parses. */
+export function spotlightError(status: number, code: string, message: string): Response {
 	return json(status, { error: code, message }, { "Cache-Control": "no-store" });
 }
 
@@ -97,6 +98,8 @@ export async function handleSpotlight(
 			: spotlightError(502, "bad_gateway", "Stencil Cloud is unreachable");
 	}
 
+	// Stencil Cloud bills the ranking itself and reports what it charged.
+	bootOpts.client?.recordSpend?.(Number(upstream.headers.get("stencil-cost-usd")));
 	const headers = new Headers({ "cache-control": "no-store", "x-request-id": requestId });
 	for (const name of RELAYED_HEADERS) {
 		const value = upstream.headers.get(name);

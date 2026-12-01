@@ -152,11 +152,13 @@ export interface AuthGatewayServerOptions {
 	/** Accept any of these bearer tokens. Empty allows unauthenticated calls unless `clients` is set. */
 	bearerTokens: string[];
 	/**
-	 * Scoped clients, each admitted by its own bearer and limited to its models
-	 * and accounts (see `clients.ts`). Any table, even an empty one, requires a
-	 * bearer on every request. Throws at startup when invalid.
+	 * Scoped clients, each admitted by its own bearer and limited to its models,
+	 * accounts and spend budgets (see `clients.ts`). Any table, even an empty
+	 * one, requires a bearer on every request. Throws at startup when invalid.
 	 */
 	clients?: readonly AuthGatewayClient[];
+	/** SQLite file that keeps budgeted clients' spend across restarts; default `:memory:`. */
+	spendLedger?: string;
 	/** Honor forwarded peer headers only when the connecting proxy is trusted. Default false. */
 	trustProxyHeaders?: boolean;
 	/** Version surfaced on `/healthz`. */
