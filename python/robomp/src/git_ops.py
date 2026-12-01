@@ -15,12 +15,16 @@ Used by:
 from __future__ import annotations
 
 import base64
+import errno
 import logging
 import os
 import platform
 import re
+import shutil
+import stat
 import subprocess
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -316,6 +320,59 @@ def _resolve_alternate_path(objects_dir: Path, raw: str) -> Path:
     return (objects_dir / path).resolve()
 
 
+def _open_child_dir(parent: int, name: str) -> int:
+    """Open directory ``name`` in directory fd ``parent``, refusing a link.
+
+    ``name`` is checked with `lstat`, opened, and must be the directory
+    checked (`shutil.rmtree`'s own guard). A link is refused with `ELOOP`
+    right after `lstat` rather than relying on `open`: on Linux
+    `open(<link>, O_DIRECTORY|O_NOFOLLOW)` fails with `ENOTDIR` (which
+    callers like `_open_dir_if_there` read as absence), while gVisor opens
+    the link's target. A non-directory swapped in between `lstat` and `open`
+    is refused with `ELOOP` as well. The caller closes the returned fd.
+    """
+    checked = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    if stat.S_ISLNK(checked.st_mode):
+        raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), name)
+    if not stat.S_ISDIR(checked.st_mode):
+        raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), name)
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    except NotADirectoryError:
+        raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), name) from None
+    if not os.path.samestat(checked, os.fstat(fd)):
+        os.close(fd)
+        raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), name)
+    return fd
+
+
+def _open_dir_without_links(top: Path, path: Path) -> int:
+    """Open ``path``, a directory at or under the trusted root ``top``, refusing a link at any part below ``top``.
+
+    robomp runs as root on paths a slot can change: a link left, or swapped
+    in, at one of those parts would take a root-run rename, write or delete
+    into whatever the link names. ``top`` is robomp's own directory, resolved
+    by the caller with `os.path.realpath`, and is opened by its path, so the
+    directories above it need search permission only. Each part of ``path``
+    below it is opened from the one above it (`_open_child_dir`). ``path``
+    must be ``top`` or a path under it, as text, with no `..` part: anything
+    else raises ValueError. The caller closes the returned fd.
+    """
+    parts = path.relative_to(top).parts
+    if ".." in parts:
+        raise ValueError(f"{path} has a '..' part")
+    fd = os.open(top, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in parts:
+            child = _open_child_dir(fd, part)
+            os.close(fd)
+            fd = child
+    except OSError:
+        os.close(fd)
+        raise
+    return fd
+
+
 def _prune_missing_alternates(repo_dir: Path) -> bool:
     """Drop object alternates that point at directories no longer mounted.
 
@@ -324,39 +381,56 @@ def _prune_missing_alternates(repo_dir: Path) -> bool:
     fetch emits warnings and refs whose objects lived only there become
     unreadable. Removing the dead alternate lets the repair path below delete
     those broken refs and recover the pool without recloning it.
+
+    With slot isolation on, a slot can write `objects/`, so `objects/info` is
+    opened from the resolved pool directory without following a link below
+    it, and `alternates` is read, rewritten in place and deleted through that
+    directory's fd. A link or a second hard link at `alternates` is left as it
+    is: root would write through it into a file that can be outside the pool.
+    A git directory outside the pool is left alone too.
     """
-    git_dir = _git_dir(repo_dir)
+    root = Path(os.path.realpath(repo_dir))
+    git_dir = _git_dir(root)
     if git_dir is None:
         return False
     objects_dir = git_dir / "objects"
-    alternates = objects_dir / "info" / "alternates"
-    try:
-        lines = alternates.read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeDecodeError):
-        return False
+    with ExitStack() as stack:
+        try:
+            info = _open_dir_without_links(root, objects_dir / "info")
+            stack.callback(os.close, info)
+            fd = os.open("alternates", os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=info)
+            stack.callback(os.close, fd)
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                return False
+            with open(fd, "rb", closefd=False) as alternates:
+                lines = alternates.read().decode("utf-8").splitlines()
+        except (OSError, ValueError):
+            return False
 
-    kept: list[str] = []
-    changed = False
-    for line in lines:
-        raw = line.strip()
-        if not raw:
-            changed = True
-            continue
-        if _resolve_alternate_path(objects_dir, raw).is_dir():
-            kept.append(line)
-        else:
-            changed = True
+        kept: list[str] = []
+        changed = False
+        for line in lines:
+            raw = line.strip()
+            if not raw:
+                changed = True
+                continue
+            if _resolve_alternate_path(objects_dir, raw).is_dir():
+                kept.append(line)
+            else:
+                changed = True
 
-    if not changed:
-        return False
-    try:
-        if kept:
-            alternates.write_text("\n".join(kept) + "\n", encoding="utf-8")
-        else:
-            alternates.unlink()
-    except OSError as exc:
-        log.warning("failed to prune missing git alternates", extra={"repo_dir": str(repo_dir), "error": str(exc)})
-        return False
+        if not changed:
+            return False
+        try:
+            if kept:
+                os.ftruncate(fd, 0)
+                os.pwrite(fd, ("\n".join(kept) + "\n").encode("utf-8"), 0)
+            else:
+                os.unlink("alternates", dir_fd=info)
+        except OSError as exc:
+            log.warning("failed to prune missing git alternates", extra={"repo_dir": str(repo_dir), "error": str(exc)})
+            return False
     log.warning("pruned missing git alternates", extra={"repo_dir": str(repo_dir)})
     return True
 
@@ -382,57 +456,410 @@ def _bad_refs_from_fetch_output(output: str) -> tuple[str, ...]:
 
 
 def _worktrees_holding_refs(repo_dir: Path, refs: tuple[str, ...]) -> dict[str, list[str]]:
-    """Map each ref in ``refs`` to the worktree paths whose ``HEAD`` is on it.
+    """Map each ref in ``refs`` to the linked worktrees whose ``HEAD`` is on it.
 
     A worktree that has the soon-to-be-deleted branch checked out keeps a
-    stale ``HEAD`` pointer after ``update-ref -d`` succeeds in the shared
-    refs store. The next ``git fetch`` then re-reports the same "bad object"
-    error because git inspects every worktree's ``HEAD`` for connectivity.
-    Removing the offending worktree (or running ``git worktree remove
-    --force`` on it) clears that pointer so the fetch can recover.
+    stale ``HEAD`` pointer after the ref is deleted from the shared refs
+    store (`_delete_ref`). The next ``git fetch`` then re-reports the same
+    "bad object" error because git inspects every worktree's ``HEAD`` for
+    connectivity. Dropping the offending worktree's registration clears that
+    pointer so the fetch can recover.
+
+    Each `worktrees/<id>` entry's `HEAD` is read as `_registered_worktrees`
+    reads it, with no listing parsed, so one oddly named entry cannot stop the
+    repair; the pool's own (main) worktree is never one of them. A path is
+    the worktree's resolved path.
     """
     if not refs:
         return {}
-    proc = _run_git(["worktree", "list", "--porcelain"], cwd=repo_dir, token=None)
-    if proc.returncode != 0:
-        return {}
     refs_set = set(refs)
     by_ref: dict[str, list[str]] = {}
-    current: dict[str, str] = {}
-
-    def _flush() -> None:
-        branch = current.get("branch")
-        path = current.get("worktree")
-        if branch in refs_set and path:
-            by_ref.setdefault(branch, []).append(path)
-
-    for line in proc.stdout.splitlines():
-        if not line.strip():
-            _flush()
-            current.clear()
-            continue
-        key, _, val = line.partition(" ")
-        if key and val:
-            current[key] = val
-    _flush()
+    for registration in _registered_worktrees(repo_dir):
+        if registration.head in refs_set:
+            by_ref.setdefault(registration.head, []).append(registration.worktree)
     return by_ref
 
 
-def _remove_worktrees(repo_dir: Path, paths: list[str]) -> None:
-    for path in paths:
-        proc = _run_git(["worktree", "remove", "--force", path], cwd=repo_dir, token=None)
-        if proc.returncode != 0:
+def _real_path(path: str | Path) -> str:
+    """``path`` made absolute, its parents resolved as the kernel walks them, its last part kept as is.
+
+    `os.path.abspath` would drop `<link>/..` as text before resolving the
+    link; the kernel and git resolve `<link>` first and go up from its target.
+    """
+    head, tail = os.path.split(os.path.join(os.getcwd(), path))
+    return os.path.join(os.path.realpath(head), tail)
+
+
+# `gitdir` holds one path and `HEAD` one ref: read at most this much of either.
+_ADMIN_FILE_MAX_BYTES = 65536
+
+
+def _read_admin_file(entry: int, name: str) -> bytes | None:
+    """The bytes of the regular file ``name`` in directory fd ``entry``, or None.
+
+    ``name`` is opened without following a link and with `O_NONBLOCK`, so a
+    FIFO there cannot block the open, and it must be a regular file once
+    open, so nothing reads from a FIFO or a device. A link, a FIFO, any other
+    file that is not a regular one, or one that cannot be opened reads as
+    None.
+    """
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=entry)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        return os.read(fd, _ADMIN_FILE_MAX_BYTES)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+@dataclass(frozen=True)
+class _Registration:
+    """A `worktrees/<id>` entry as `_registered_worktrees` read it."""
+
+    entry: str
+    """The entry's path."""
+    worktree: str
+    """The resolved path of the worktree its `gitdir` registers."""
+    head: str | None
+    """The ref its `HEAD` is on; None when detached or unreadable."""
+    locked: bool
+    """A `locked` file is there, or its absence cannot be confirmed."""
+
+
+def _registered_worktrees(pool: Path) -> list[_Registration]:
+    """Each `worktrees/<id>` entry of ``pool``, with the worktree it registers, its `HEAD` ref and its lock.
+
+    Each entry's `gitdir` (`<worktree>/.git`, as git writes it) is read as
+    bytes and its worktree resolved as git and the kernel resolve it. No
+    listing is parsed and git does not run, so one unreadable, locked or oddly
+    named entry cannot stop the others. The pool directory is resolved first,
+    and `worktrees` is listed through a directory opened from it without
+    following a link below it. With slot isolation on, a slot can write the
+    git directory: a `worktrees` that is a link lists nothing, as it could
+    name another pool's registrations, and neither does a git directory
+    outside the pool.
+
+    A slot can write every entry too, so each one is opened from that pinned
+    `worktrees` directory without following a link, and its `gitdir` and
+    `HEAD` are read through it with `_read_admin_file`: a link there is not
+    followed to a file of the slot's choosing, and a FIFO there cannot block
+    root. An entry that is a link, or whose `gitdir` cannot be read that way
+    or is relative (git 2.48's `worktree.useRelativePaths`), is left out:
+    robomp cannot tell which worktree it registers, so nothing that works from
+    this list deletes it. A `HEAD` that cannot be read that way is on no ref,
+    so the fetch repair never takes the entry for one that holds the bad ref.
+    `locked` is checked with `lstat` through the entry's directory, and
+    anything but its confirmed absence counts as locked.
+    """
+    root = Path(os.path.realpath(pool))
+    git_dir = _git_dir(root)
+    if git_dir is None:
+        return []
+    worktrees = git_dir / "worktrees"
+    try:
+        fd = _open_dir_without_links(root, worktrees)
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+    except ValueError:
+        log.warning("left the worktree registrations outside the pool", extra={"worktrees": str(worktrees)})
+        return []
+    except OSError as exc:
+        if exc.errno != errno.ELOOP:
+            raise
+        log.warning("left the worktree registrations behind a link", extra={"worktrees": str(worktrees)})
+        return []
+    registered: list[_Registration] = []
+    try:
+        names = [entry.name for entry in os.scandir(fd) if entry.is_dir(follow_symlinks=False)]
+        for name in names:
+            try:
+                entry_fd = _open_child_dir(fd, name)
+            except OSError:
+                continue
+            try:
+                back = _read_admin_file(entry_fd, "gitdir")
+                head = _read_admin_file(entry_fd, "HEAD")
+                try:
+                    os.stat("locked", dir_fd=entry_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    locked = False
+                except OSError:
+                    locked = True
+                else:
+                    locked = True
+            finally:
+                os.close(entry_fd)
+            if back is None:
+                continue
+            path = os.fsdecode(back.rstrip(b"\r\n"))
+            if not path.endswith("/.git") or not os.path.isabs(path):
+                continue
+            ref = os.fsdecode(head).strip() if head is not None else ""
+            registered.append(
+                _Registration(
+                    entry=os.path.join(worktrees, name),
+                    worktree=_real_path(path.removesuffix("/.git")),
+                    head=ref.removeprefix("ref: ") if ref.startswith("ref: ") else None,
+                    locked=locked,
+                )
+            )
+    finally:
+        os.close(fd)
+    return registered
+
+
+def _dead_registrations(pool: Path, matches: Callable[[str], bool]) -> list[str]:
+    """The `worktrees/<id>` entries of ``pool`` whose worktree is gone and whose resolved path ``matches``."""
+    return [
+        registration.entry
+        for registration in _registered_worktrees(pool)
+        if not os.path.lexists(registration.worktree) and matches(registration.worktree)
+    ]
+
+
+def _drop_worktree_registration(checkout: Path, pool: Path, *, under: bool = False) -> None:
+    """Delete ``pool``'s registrations of ``checkout`` once it is gone; with ``under``, of everything below it too.
+
+    A failed remove or add leaves a registration behind, and it keeps holding
+    its branch: the next add at that path, or of that branch, fails. Every dead
+    entry whose worktree resolves to ``checkout`` is deleted, locked or not (a
+    `git` wrapper on PATH may lock every `git worktree add`), and every live
+    one, and every other dead one, is left alone. Nothing is deleted while
+    anything is left at a registered path, and git never runs: it would follow
+    a link left there into another worktree. Each entry is deleted through
+    its parent, opened from the resolved pool without following a link below
+    it (`_delete_registration`).
+    Raises GitCommandError when an entry cannot be deleted; the others are
+    deleted first.
+    """
+    target = _real_path(checkout)
+    if not under and os.path.lexists(target):
+        return
+    prefix = target + os.sep
+    failed: list[str] = []
+    for admin in _dead_registrations(pool, lambda wt: wt == target or (under and wt.startswith(prefix))):
+        try:
+            _delete_registration(pool, admin)
+        except (OSError, ValueError) as exc:
+            failed.append(f"{admin}: {exc}")
+    if failed:
+        raise GitCommandError(["git", "worktree", "remove", str(checkout)], 1, "", "; ".join(failed))
+
+
+def _delete_registration(pool: Path, entry: str) -> None:
+    """Delete ``pool``'s `worktrees/<id>` entry ``entry`` through its parent, opened from the resolved pool.
+
+    With slot isolation on, a slot can write the pool's git directory, so
+    `shutil.rmtree` by path would follow a link swapped in for `worktrees`
+    into whatever it names: no link below the pool directory is followed. An
+    entry outside the pool raises ValueError.
+    """
+    head, name = os.path.split(entry)
+    fd = _open_dir_without_links(Path(os.path.realpath(pool)), Path(head))
+    try:
+        shutil.rmtree(name, dir_fd=fd)
+    finally:
+        os.close(fd)
+
+
+def _drop_holding_registrations(repo_dir: Path, paths: list[str], ref: str) -> None:
+    """Drop the registrations of the linked worktrees at ``paths`` that hold ``ref``; delete no checkout.
+
+    Dropping a registration clears the HEAD that blocks the fetch. No
+    checkout is deleted: with slot isolation on, every slot can write every
+    registration's `HEAD` and put it on a ref it planted as a bad object, so
+    a checkout on the bad ref can be another workspace's, uncommitted work
+    included. Whatever is at a path is left as it is. Once nothing is there,
+    every dead registration at or under the path goes, locked or not
+    (`_drop_worktree_registration`). While something is there, its holding
+    registrations go, unless a registration of the path is locked: then all
+    of them are kept. Git does not run: `git worktree remove` deletes the
+    checkout. A registration that cannot be deleted raises GitCommandError,
+    after the other paths are done: a registration left behind keeps holding
+    the ref, and the next fetch fails the same way.
+    """
+    registered = _registered_worktrees(repo_dir)
+    failed: list[str] = []
+    for path in dict.fromkeys(paths):
+        target = _real_path(path)
+        entries = [registration for registration in registered if registration.worktree == target]
+        holders = [registration.entry for registration in entries if registration.head == ref]
+        if not holders:
             log.warning(
-                "failed to remove worktree during fetch repair",
-                extra={"repo_dir": str(repo_dir), "worktree": path, "stderr": proc.stderr[:500]},
+                "left a path no linked worktree on the bad ref registers during fetch repair",
+                extra={"repo_dir": str(repo_dir), "worktree": target},
             )
             continue
+        present = os.path.lexists(target)
+        if present and any(registration.locked for registration in entries):
+            log.warning(
+                "kept the locked registrations of a worktree on the bad ref during fetch repair",
+                extra={"repo_dir": str(repo_dir), "worktree": target},
+            )
+            continue
+        try:
+            if present:
+                for holder in holders:
+                    _delete_registration(repo_dir, holder)
+            else:
+                _drop_worktree_registration(Path(target), repo_dir, under=True)
+        except GitCommandError as exc:
+            failed.append(exc.stderr)
+            continue
+        except (OSError, ValueError) as exc:
+            failed.append(f"{target}: {exc}")
+            continue
         log.warning(
-            "removed worktree during fetch repair",
-            extra={"repo_dir": str(repo_dir), "worktree": path},
+            "dropped the registration of a worktree on the bad ref during fetch repair",
+            extra={"repo_dir": str(repo_dir), "worktree": target},
         )
-    if paths:
-        _run_git(["worktree", "prune"], cwd=repo_dir, token=None)
+    if failed:
+        raise GitCommandError(["git", "worktree", "remove", *paths], 1, "", "; ".join(failed))
+
+
+def _open_dir_if_there(top: Path, path: Path) -> int | None:
+    """`_open_dir_without_links(top, path)`, or None when ``path``, or a directory on the way to it, is not there."""
+    try:
+        return _open_dir_without_links(top, path)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+
+
+def _read_packed_refs(git_fd: int) -> tuple[bytes, int] | None:
+    """The bytes and mode of `packed-refs` in directory fd ``git_fd``, or None when there is none.
+
+    It is opened without following a link and must be a regular file:
+    anything else raises OSError.
+    """
+    try:
+        fd = os.open("packed-refs", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=git_fd)
+    except FileNotFoundError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, "packed-refs is not a regular file")
+        with open(fd, "rb", closefd=False) as packed:
+            return packed.read(), stat.S_IMODE(st.st_mode)
+    finally:
+        os.close(fd)
+
+
+def _without_packed_ref(packed: bytes, ref: str) -> bytes | None:
+    """``packed`` (a `packed-refs` file) without ``ref``'s line and the `^` peeled line after it; None when ``ref`` is not in it."""
+    name = os.fsencode(ref)
+    kept: list[bytes] = []
+    found = dropping = False
+    for line in packed.splitlines(keepends=True):
+        if dropping and line.startswith(b"^"):
+            continue
+        dropping = not line.startswith((b"#", b"^")) and line.rstrip(b"\r\n").partition(b" ")[2] == name
+        if dropping:
+            found = True
+        else:
+            kept.append(line)
+    return b"".join(kept) if found else None
+
+
+def _write_packed_refs(git_fd: int, data: bytes, mode: int) -> None:
+    """Put ``data`` in place as `packed-refs` in directory fd ``git_fd``, with mode ``mode``, as git does under its lock.
+
+    ``data`` goes to a new `packed-refs.new` (`O_EXCL`: anything already at
+    that name, a link included, refuses the write) that is then renamed over
+    `packed-refs`, so a link swapped in at `packed-refs` after it was read is
+    replaced, never written through.
+    """
+    fd = os.open("packed-refs.new", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=git_fd)
+    try:
+        os.fchmod(fd, mode)
+        with open(fd, "wb", closefd=False) as out:
+            out.write(data)
+        os.rename("packed-refs.new", "packed-refs", src_dir_fd=git_fd, dst_dir_fd=git_fd)
+    except BaseException:
+        try:
+            os.unlink("packed-refs.new", dir_fd=git_fd)
+        except FileNotFoundError:
+            pass
+        raise
+    finally:
+        os.close(fd)
+
+
+def _release_packed_refs_lock(git_fd: int) -> None:
+    try:
+        os.unlink("packed-refs.lock", dir_fd=git_fd)
+    except FileNotFoundError:
+        pass
+
+
+def _delete_ref(repo_dir: Path, ref: str) -> bool:
+    """Delete ``ref``, then its reflog, from ``repo_dir``'s git directory without following a link below it; True if ``ref`` was there.
+
+    With slot isolation on, a slot can write the pool's `refs`, `logs` and
+    `packed-refs`, and `git update-ref -d` follows a link a slot leaves at a
+    ref directory into whatever it names, another pool's branches included.
+    So each step goes through a directory opened from the resolved pool
+    without following a link: the ref's directory is opened,
+    `packed-refs.lock` is taken (`O_EXCL`: a lock another git holds, or
+    anything a slot left at that name, refuses it), `packed-refs` is read (a
+    link or anything but a regular file there is refused), the packed entry
+    is dropped (`_write_packed_refs`), the loose ref is unlinked (a link at
+    the ref itself is unlinked, never what it names), then its reflog, and
+    the lock is released last. As in git's own deletion, the lock is taken
+    before anything is deleted, and the packed entry goes before the loose
+    ref, so the ref never reads as an older packed value. Each refusal up to
+    the packed rewrite raises OSError and leaves the ref, its packed entry
+    and its reflog as they were. Once the ref is gone, a reflog behind a
+    link, or one that cannot be unlinked, is left with a warning. ``ref`` is
+    a name `_is_safe_ref_name` accepts.
+    """
+    root = Path(os.path.realpath(repo_dir))
+    git_dir = _git_dir(root)
+    if git_dir is None:
+        return False
+    parent, name = os.path.split(ref)
+    with ExitStack() as stack:
+        git_fd = _open_dir_without_links(root, git_dir)
+        stack.callback(os.close, git_fd)
+        ref_fd = _open_dir_if_there(root, git_dir / parent)
+        loose = False
+        if ref_fd is not None:
+            stack.callback(os.close, ref_fd)
+            try:
+                loose = not stat.S_ISDIR(os.stat(name, dir_fd=ref_fd, follow_symlinks=False).st_mode)
+            except FileNotFoundError:
+                pass
+        lock_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+        os.close(os.open("packed-refs.lock", lock_flags, 0o600, dir_fd=git_fd))
+        stack.callback(_release_packed_refs_lock, git_fd)
+        packed = _read_packed_refs(git_fd)
+        rewritten = None if packed is None else _without_packed_ref(packed[0], ref)
+        if packed is not None and rewritten is not None:
+            _write_packed_refs(git_fd, rewritten, packed[1])
+        if ref_fd is not None and loose:
+            os.unlink(name, dir_fd=ref_fd)
+        if rewritten is None and not loose:
+            return False
+        try:
+            log_fd = _open_dir_if_there(root, git_dir / "logs" / parent)
+            if log_fd is not None:
+                try:
+                    os.unlink(name, dir_fd=log_fd)
+                except FileNotFoundError:
+                    pass
+                finally:
+                    os.close(log_fd)
+        except (OSError, ValueError) as exc:
+            log.warning(
+                "left the reflog of a deleted git ref during fetch repair",
+                extra={"repo_dir": str(repo_dir), "git_ref": ref, "error": str(exc)},
+            )
+    return True
 
 
 def _delete_bad_refs(repo_dir: Path, output: str) -> bool:
@@ -444,20 +871,22 @@ def _delete_bad_refs(repo_dir: Path, output: str) -> bool:
     for ref in bad_refs:
         worktrees = holding.get(ref) or []
         if worktrees:
-            _remove_worktrees(repo_dir, worktrees)
+            _drop_holding_registrations(repo_dir, worktrees, ref)
             changed = True
-        proc = _run_git(["update-ref", "-d", ref], cwd=repo_dir, token=None)
-        if proc.returncode == 0:
+        try:
+            deleted = _delete_ref(repo_dir, ref)
+        except (OSError, ValueError) as exc:
+            log.warning(
+                "failed to delete invalid git ref during fetch repair",
+                extra={"repo_dir": str(repo_dir), "git_ref": ref, "error": str(exc)},
+            )
+            continue
+        if deleted:
             changed = True
             log.warning(
                 "deleted invalid git ref during fetch repair",
                 extra={"repo_dir": str(repo_dir), "git_ref": ref},
             )
-            continue
-        log.warning(
-            "failed to delete invalid git ref during fetch repair",
-            extra={"repo_dir": str(repo_dir), "git_ref": ref, "stderr": proc.stderr[:500]},
-        )
     return changed
 
 
