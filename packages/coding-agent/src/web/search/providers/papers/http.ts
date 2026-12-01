@@ -47,10 +47,7 @@ export async function getJson<T>(label: string, url: string, context: SourceCont
 	// JSON error bodies (`{"message": …}`, `{"error": …}`) reduce to their message.
 	const error = tryParseJson<{ message?: unknown; error?: unknown }>(body);
 	const message = typeof error?.message === "string" ? error.message : error?.error;
-	const detail = (typeof message === "string" ? message : body)
-		.replace(/\s+/g, " ")
-		.trim()
-		.slice(0, MAX_ERROR_CHARS);
+	const detail = (typeof message === "string" ? message : body).replace(/\s+/g, " ").trim().slice(0, MAX_ERROR_CHARS);
 	throw new SearchProviderError(
 		"papers",
 		`${label} HTTP ${response.status}${detail ? `: ${detail}` : ""}`,
