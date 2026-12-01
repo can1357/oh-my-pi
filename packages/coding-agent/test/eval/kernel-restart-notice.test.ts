@@ -8,9 +8,19 @@ import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 
 type Language = "py" | "js";
 
-const NOTICE: Record<Language, string> = {
-	py: "Kernel restarted: the previous Python kernel is dead; state is unavailable. Re-run needed setup",
-	js: "Kernel restarted: the previous JS worker is dead; state is unavailable. Re-run needed setup",
+const CELLS: Record<Language, { notice: string; pid: string; set: string; read: string }> = {
+	py: {
+		notice: "[Python kernel restarted; earlier state gone]",
+		pid: "import os\nprint('pid', os.getpid())",
+		set: "restart_probe = 41",
+		read: "print(restart_probe + 1)",
+	},
+	js: {
+		notice: "[JS worker restarted; earlier state gone]",
+		pid: "print('pid', process.pid)",
+		set: "var restartProbe = 41;",
+		read: "print(restartProbe + 1)",
+	},
 };
 
 function makeSession(evalSessionId: string): ToolSession {
@@ -50,11 +60,6 @@ async function run(
 	return { text, isError: result.details?.isError === true };
 }
 
-const PID_CELL: Record<Language, string> = {
-	py: "import os\nprint('pid', os.getpid())",
-	js: "print('pid', process.pid)",
-};
-
 function pidOf(cell: Cell): number {
 	const match = /pid (\d+)/.exec(cell.text);
 	if (!match) throw new Error(`no pid in cell output: ${cell.text}`);
@@ -81,24 +86,10 @@ async function killRuntime(session: ToolSession, language: Language, pid: number
 	throw new Error(`host never saw ${runtime} runtime ${pid} die`);
 }
 
-function expectNotice(cell: Cell, language: Language): void {
-	expect(cell.text.trimStart().startsWith(NOTICE[language])).toBe(true);
-	expect(cell.text).toContain("variables, imports and definitions from earlier cells are gone");
+function expectNotice(cell: Cell, language: Language | null): void {
+	if (language) expect(cell.text.trimStart().startsWith(CELLS[language].notice)).toBe(true);
+	else expect(cell.text).not.toContain("restarted; earlier state gone");
 }
-
-function expectNoNotice(cell: Cell): void {
-	expect(cell.text).not.toContain("Kernel restarted:");
-}
-
-const SET_VALUE: Record<Language, string> = {
-	py: "restart_probe = 41",
-	js: "var restartProbe = 41;",
-};
-
-const READ_VALUE: Record<Language, string> = {
-	py: "print(restart_probe + 1)",
-	js: "print(restartProbe + 1)",
-};
 
 describe("eval kernel restart notice", () => {
 	afterEach(async () => {
@@ -110,21 +101,21 @@ describe("eval kernel restart notice", () => {
 			const session = makeSession(`restart-notice-kill-${language}-${crypto.randomUUID()}`);
 			const tool = new EvalTool(session);
 
-			const first = await run(tool, language, `${SET_VALUE[language]}\n${PID_CELL[language]}`);
-			expectNoNotice(first);
-			const survived = await run(tool, language, READ_VALUE[language]);
-			expectNoNotice(survived);
+			const cells = CELLS[language];
+			const first = await run(tool, language, `${cells.set}\n${cells.pid}`);
+			expectNotice(first, null);
+			const survived = await run(tool, language, cells.read);
+			expectNotice(survived, null);
 			expect(survived.text).toContain("42");
 
 			await killRuntime(session, language, pidOf(first));
 
-			const afterKill = await run(tool, language, READ_VALUE[language]);
+			const afterKill = await run(tool, language, cells.read);
 			expectNotice(afterKill, language);
 			expect(afterKill.isError).toBe(true);
 			expect(afterKill.text).toMatch(language === "py" ? /NameError/ : /restartProbe/);
 
-			const next = await run(tool, language, PID_CELL[language]);
-			expectNoNotice(next);
+			expectNotice(await run(tool, language, cells.pid), null);
 		}, 120_000);
 	}
 
@@ -132,7 +123,7 @@ describe("eval kernel restart notice", () => {
 		const session = makeSession(`restart-notice-cancel-js-${crypto.randomUUID()}`);
 		const tool = new EvalTool(session);
 
-		await run(tool, "js", SET_VALUE.js);
+		await run(tool, "js", CELLS.js.set);
 		const controller = new AbortController();
 		const started = Promise.withResolvers<void>();
 		const cancelled = run(tool, "js", "print('waiting'); await new Promise(() => {});", {
@@ -145,9 +136,7 @@ describe("eval kernel restart notice", () => {
 		controller.abort(new DOMException("user cancelled", "AbortError"));
 		await cancelled.catch(() => undefined);
 
-		const next = await run(tool, "js", READ_VALUE.js);
-		expectNotice(next, "js");
-		const after = await run(tool, "js", "print('after')");
-		expectNoNotice(after);
+		expectNotice(await run(tool, "js", CELLS.js.read), "js");
+		expectNotice(await run(tool, "js", "print('after')"), null);
 	}, 120_000);
 });

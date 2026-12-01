@@ -10,6 +10,7 @@ import { errorMessage, logger } from "@oh-my-pi/pi-utils";
 import type { TerminalCapabilities } from "../driver/contract";
 import { type Accessor, signal } from "../reactive";
 import { type ColorDepth, depthOf } from "./color";
+import { CONSERVATIVE_EMOJI, type EmojiSupport } from "./contract";
 import DARK from "./data/dark.json" with { type: "json" };
 import { customThemePath, loadTheme, loadThemeSync } from "./loader";
 import type { SymbolPreset, ThemeJson } from "./schema";
@@ -24,6 +25,12 @@ export const currentTheme: Accessor<ResolvedTheme> = active;
 export function setCurrentTheme(theme: ResolvedTheme): void {
 	active.set(theme);
 }
+
+/** Terminal capabilities the theme follows: color support, the background's appearance, emoji and underline drawing. */
+export type ThemeCapabilities = Pick<
+	TerminalCapabilities,
+	"truecolor" | "colors" | "dark" | "emoji" | "styledUnderlines" | "italics"
+>;
 
 /** Theme settings the controller reads. */
 export interface ThemeSettings {
@@ -52,6 +59,12 @@ export interface ThemeResult {
 	readonly error?: string;
 }
 
+/** A configured theme that failed to load, with the error, while the `dark` fallback stands in for it. */
+export interface ThemeLoadError {
+	readonly name: string;
+	readonly error: string;
+}
+
 /** Built-in theme a failed explicit switch falls back to. */
 const FALLBACK_THEME = "dark";
 /** Delay after the last change to a watched theme file before reloading it. */
@@ -71,12 +84,16 @@ export class ThemeController {
 	#colorBlindMode: boolean;
 	#depth: ColorDepth = "truecolor";
 	#appearance: "dark" | "light" = "dark";
+	#emoji: EmojiSupport = CONSERVATIVE_EMOJI;
+	#styledUnderlines = false;
+	#italics = true;
 	#auto = true;
 	#name: string;
 	#request = 0;
 	#stopPoll: (() => void) | undefined;
 	#reloadTimer: NodeJS.Timeout | undefined;
 	#watching = false;
+	#loadError: ThemeLoadError | undefined;
 	readonly #publish: (theme: ResolvedTheme, cause: ThemeChangeCause) => void;
 
 	constructor(
@@ -96,6 +113,11 @@ export class ThemeController {
 		return this.#name;
 	}
 
+	/** Theme that failed to load and is currently replaced by the `dark` fallback; cleared by the next successful load. */
+	get loadError(): ThemeLoadError | undefined {
+		return this.#loadError;
+	}
+
 	get auto(): boolean {
 		return this.#auto;
 	}
@@ -109,7 +131,14 @@ export class ThemeController {
 	}
 
 	get options(): ThemeOptions {
-		return { depth: this.#depth, symbolPreset: this.#symbolPreset, colorBlindMode: this.#colorBlindMode };
+		return {
+			depth: this.#depth,
+			symbolPreset: this.#symbolPreset,
+			colorBlindMode: this.#colorBlindMode,
+			emoji: this.#emoji,
+			styledUnderlines: this.#styledUnderlines,
+			italics: this.#italics,
+		};
 	}
 
 	#autoName(): string {
@@ -117,32 +146,46 @@ export class ThemeController {
 	}
 
 	/** Load the starting theme synchronously (first paint); falls back to `dark` when it cannot load. */
-	initSync(capabilities?: Pick<TerminalCapabilities, "truecolor" | "colors" | "dark">): void {
+	initSync(capabilities?: ThemeCapabilities): void {
 		if (capabilities) this.#absorb(capabilities);
 		const name = this.#auto ? this.#autoName() : this.#name;
 		try {
 			this.#apply(name, loadThemeSync(name, this.options), "switch");
 		} catch (error) {
-			logger.debug("Theme loading failed, falling back to dark theme", { name, error: errorMessage(error) });
-			this.#apply(FALLBACK_THEME, loadThemeSync(FALLBACK_THEME, this.options), "switch");
+			logger.warn("Theme loading failed, falling back to dark theme", { name, error: errorMessage(error) });
+			this.#apply(FALLBACK_THEME, loadThemeSync(FALLBACK_THEME, this.options), "switch", {
+				name,
+				error: errorMessage(error),
+			});
 		}
 	}
 
 	/**
 	 * Follow the terminal: depth from its color support, the auto slot from its
-	 * appearance. Reloads only when either changed.
+	 * appearance, emoji glyph forms from its emoji support, the typo mark from its
+	 * underline styles. Reloads only when one changed.
 	 */
-	async applyCapabilities(capabilities: Pick<TerminalCapabilities, "truecolor" | "colors" | "dark">): Promise<void> {
+	async applyCapabilities(capabilities: ThemeCapabilities): Promise<void> {
 		if (!this.#absorb(capabilities)) return;
 		await this.#reload("terminal");
 	}
 
-	#absorb(capabilities: Pick<TerminalCapabilities, "truecolor" | "colors" | "dark">): boolean {
+	#absorb(capabilities: ThemeCapabilities): boolean {
 		const depth = depthOf(capabilities);
 		const appearance = capabilities.dark ? "dark" : "light";
-		const changed = depth !== this.#depth || (this.#auto && appearance !== this.#appearance);
+		const { emoji, styledUnderlines, italics } = capabilities;
+		const changed =
+			depth !== this.#depth ||
+			(this.#auto && appearance !== this.#appearance) ||
+			emoji.vs16Wide !== this.#emoji.vs16Wide ||
+			emoji.bareFits !== this.#emoji.bareFits ||
+			styledUnderlines !== this.#styledUnderlines ||
+			italics !== this.#italics;
 		this.#depth = depth;
 		this.#appearance = appearance;
+		this.#emoji = emoji;
+		this.#styledUnderlines = styledUnderlines;
+		this.#italics = italics;
 		return changed;
 	}
 
@@ -226,16 +269,19 @@ export class ThemeController {
 			const theme = await loadTheme(name, this.options);
 			if (request === this.#request) this.#apply(name, theme, cause);
 		} catch (error) {
-			logger.debug("Theme reload failed", { name, error: errorMessage(error) });
+			logger.warn("Theme reload failed", { name, error: errorMessage(error) });
 			if (request !== this.#request || !this.#auto) return;
 			const fallback = await loadTheme(FALLBACK_THEME, this.options);
-			if (request === this.#request) this.#apply(FALLBACK_THEME, fallback, cause);
+			if (request === this.#request)
+				this.#apply(FALLBACK_THEME, fallback, cause, { name, error: errorMessage(error) });
 		}
 	}
 
-	#apply(name: string, theme: ResolvedTheme, cause: ThemeChangeCause): void {
+	/** Publish `theme`; `loadError` names the theme it stands in for, so change listeners can report it. */
+	#apply(name: string, theme: ResolvedTheme, cause: ThemeChangeCause, loadError?: ThemeLoadError): void {
 		const renamed = name !== this.#name;
 		this.#name = name;
+		this.#loadError = loadError;
 		this.#publish(theme, cause);
 		if (renamed && this.#watching) this.#rewatch();
 	}

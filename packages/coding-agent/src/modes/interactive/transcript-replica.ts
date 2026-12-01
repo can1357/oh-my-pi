@@ -10,7 +10,7 @@
  * stays with the turn it measures. Entries that draw nothing have no turn.
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { type Signal, signal, type UiNode } from "@oh-my-pi/pi-tui";
+import { type Signal, signal } from "@oh-my-pi/pi-tui";
 import { getAssistantMessageLinkTargets } from "../../session/transcript/link-targets";
 import { ServedModelTracker } from "../../session/transcript/served-model-marker";
 import {
@@ -18,7 +18,7 @@ import {
 	type TranscriptEntryLike,
 	transcriptEntryMessage,
 } from "../../session/transcript/transcript-entry";
-import { type Shell, Transcript, type TranscriptBlock, ViewList } from "../../ui/shell";
+import { type Shell, showsAnything, Transcript, type TranscriptBlock, ViewList } from "../../ui/shell";
 import type { ReplayContext, ReplayTarget } from "../utils/ui-helpers";
 import type { MessageFaceEnv } from "./messages";
 import { type DisplayFlags, TranscriptPresenter } from "./transcript";
@@ -59,12 +59,6 @@ interface MutableTurn {
 	blocks: TranscriptBlock[];
 }
 
-/** Whether `node` shows something: a layout `col`/`row` only through a child that does. */
-function shows(node: UiNode): boolean {
-	if (node.kind !== "col" && node.kind !== "row") return true;
-	return node.children().some(shows);
-}
-
 /** See the module docs. */
 export class TranscriptReplica {
 	/** Tool output and thinking expanded, for this replica only. */
@@ -73,7 +67,8 @@ export class TranscriptReplica {
 	readonly turns: readonly ReplicaTurn[];
 	readonly #transcript = new Transcript();
 
-	constructor(host: ReplicaHost, entries: readonly TranscriptEntryLike[]) {
+	/** `clipped`: the entries are a later part of the session, so the run they open in may have started above them. */
+	constructor(host: ReplicaHost, entries: readonly TranscriptEntryLike[], clipped: boolean) {
 		const mode = host.mode;
 		const transcript = this.#transcript;
 		const presenter = new TranscriptPresenter({
@@ -106,8 +101,8 @@ export class TranscriptReplica {
 			statusLine: mode.statusLine,
 			updateEditorBorderColor: () => mode.updateEditorBorderColor(),
 			settings: mode.settings,
-			get hideToolActivity() {
-				return mode.hideToolActivity;
+			get toolActivity() {
+				return mode.toolActivity;
 			},
 			transcriptBlocks: new WeakMap<AgentMessage, TranscriptBlock>(),
 			present: (factory, options) => {
@@ -130,7 +125,7 @@ export class TranscriptReplica {
 			const message = transcriptEntryMessage(entry);
 			if (message) replayed.push({ entry, message });
 		}
-		const steps = host.replaySteps(target, { messages: replayed.map(item => item.message) });
+		const steps = host.replaySteps(target, { messages: replayed.map(item => item.message), clipped });
 		const turns: MutableTurn[] = [];
 		const seen = new Set<TranscriptBlock>();
 		for (const { entry, message } of replayed) {
@@ -175,7 +170,7 @@ export class TranscriptReplica {
 
 	/** Whether `turn` shows anything (reactive): an interrupted turn with no output does not. */
 	visible(turn: ReplicaTurn): boolean {
-		return turn.blocks.some(block => block.native().some(shows));
+		return turn.blocks.some(block => block.native().some(showsAnything));
 	}
 
 	/** Retire every block. */

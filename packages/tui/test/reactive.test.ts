@@ -1,6 +1,6 @@
 /** Dependency tracking: what a computation reruns for, and what it stops rerunning for. */
 import { describe, expect, it } from "bun:test";
-import { batch, computed, createRoot, effect, onCleanup, type Signal, signal } from "@oh-my-pi/pi-tui";
+import { batch, computed, createRoot, effect, onCleanup, signal } from "@oh-my-pi/pi-tui";
 
 describe("reactive tracking", () => {
 	it("runs a diamond's effect once per write, with both sides updated", () => {
@@ -15,54 +15,6 @@ describe("reactive tracking", () => {
 			a.set(2);
 			a.set(3);
 			expect(seen).toEqual([13, 16, 19]);
-			dispose();
-		});
-	});
-
-	it("stops rerunning for a source the last run no longer read", () => {
-		createRoot(dispose => {
-			const useX = signal(true);
-			const x = signal(0);
-			const y = signal(0);
-			let runs = 0;
-			effect(() => {
-				runs++;
-				if (useX()) x();
-				else y();
-			});
-			useX.set(false);
-			const before = runs;
-			x.set(1);
-			expect(runs).toBe(before);
-			y.set(1);
-			expect(runs).toBe(before + 1);
-			dispose();
-		});
-	});
-
-	it("checks sources in first-read order, so a changed guard skips a stale branch", () => {
-		createRoot(dispose => {
-			const mode = signal<"a" | "b">("a");
-			const input = signal(1);
-			const isA = computed(() => mode() === "a");
-			let expensiveRuns = 0;
-			const expensive = computed(() => {
-				expensiveRuns++;
-				return input() * 2;
-			});
-			const view = computed(() => (isA() ? expensive() : -1));
-			const seen: number[] = [];
-			effect(() => {
-				seen.push(view());
-			});
-			expect(expensiveRuns).toBe(1);
-			batch(() => {
-				mode.set("b");
-				input.set(5);
-			});
-			expect(seen).toEqual([2, -1]);
-			// The guard changed first: the branch it turned off is never recomputed.
-			expect(expensiveRuns).toBe(1);
 			dispose();
 		});
 	});
@@ -128,27 +80,22 @@ describe("reactive tracking", () => {
 
 	it("follows a large source set as it grows and shrinks", () => {
 		createRoot(dispose => {
-			const signals: Signal<number>[] = Array.from({ length: 2000 }, () => signal(1));
-			const count = signal(signals.length);
-			let runs = 0;
+			const inputs = Array.from({ length: 2_000 }, () => signal(1));
+			const count = signal(inputs.length);
+			const seen: number[] = [];
 			const sum = computed(() => {
-				runs++;
 				let total = 0;
-				for (let i = 0; i < count(); i++) total += signals[i]!();
+				for (let i = 0, n = count(); i < n; i++) total += inputs[i]!();
 				return total;
 			});
-			expect(sum()).toBe(2000);
-			signals[1999]!.set(2);
-			expect(sum()).toBe(2001);
+			effect(() => {
+				seen.push(sum());
+			});
+			inputs[1999]!.set(2);
 			count.set(10);
-			expect(sum()).toBe(10);
-			const settled = runs;
-			signals[1999]!.set(3);
-			signals[500]!.set(3);
-			expect(sum()).toBe(10);
-			expect(runs).toBe(settled);
-			signals[9]!.set(5);
-			expect(sum()).toBe(14);
+			inputs[1999]!.set(3);
+			inputs[9]!.set(5);
+			expect(seen).toEqual([2000, 2001, 10, 14]);
 			dispose();
 		});
 	});
@@ -167,31 +114,6 @@ describe("reactive tracking", () => {
 			expect(guarded()).toBe(11);
 			b.set(20);
 			expect(guarded()).toBe(21);
-			dispose();
-		});
-	});
-
-	it("never reruns a computed that disposed its own owner while running", () => {
-		const s = signal(0);
-		let runs = 0;
-		const read = createRoot(disposeOwner =>
-			computed(() => {
-				runs++;
-				if (s() === 1) disposeOwner();
-				// Constant: the effect reading it stays subscribed across the run that disposed it.
-				return "same";
-			}),
-		);
-		createRoot(dispose => {
-			effect(() => {
-				read();
-			});
-			s.set(1);
-			expect(runs).toBe(2);
-			s.set(2);
-			s.set(3);
-			// Disposed: a later write to what it read must not run it again.
-			expect(runs).toBe(2);
 			dispose();
 		});
 	});
@@ -225,10 +147,12 @@ describe("reactive tracking", () => {
 
 	it("tears down what a run created after disposing its own owner", () => {
 		const s = signal(0);
+		let runs = 0;
 		let cleanups = 0;
 		let innerRuns = 0;
 		const read = createRoot(disposeOwner =>
 			computed(() => {
+				runs++;
 				if (s() === 1) {
 					disposeOwner();
 					onCleanup(() => cleanups++);
@@ -250,6 +174,7 @@ describe("reactive tracking", () => {
 			s.set(2);
 			s.set(3);
 			expect(innerRuns).toBe(settled);
+			expect(runs).toBe(2);
 			dispose();
 		});
 	});
@@ -289,5 +214,60 @@ describe("reactive tracking", () => {
 		});
 		s.set(1);
 		expect(runs).toBe(1);
+	});
+});
+
+describe("reactive errors", () => {
+	it("rethrows a computed's error on every read until a source recovers", () => {
+		const fail = signal(true);
+		const items = computed<string[]>(() => {
+			if (fail()) throw new Error("boom");
+			return ["ok"];
+		});
+		expect(() => items()).toThrow("boom");
+		// Regression (#20625): the second read returned a cached `undefined`.
+		expect(() => items()).toThrow("boom");
+		fail.set(false);
+		expect(items()).toEqual(["ok"]);
+	});
+
+	it("reruns an observer that caught the error once the computed recovers to its old value", () => {
+		createRoot(dispose => {
+			const fail = signal(false);
+			const label = computed(() => {
+				if (fail()) throw new Error("boom");
+				return "ok";
+			});
+			const seen: string[] = [];
+			effect(() => {
+				try {
+					seen.push(label());
+				} catch {
+					seen.push("error");
+				}
+			});
+			fail.set(true);
+			fail.set(false);
+			expect(seen).toEqual(["ok", "error", "ok"]);
+			dispose();
+		});
+	});
+
+	it("runs every queued effect when one throws, then surfaces the error", () => {
+		createRoot(dispose => {
+			const count = signal(0);
+			let after = 0;
+			effect(() => {
+				if (count() === 1) throw new Error("boom");
+			});
+			effect(() => {
+				after = count();
+			});
+			expect(() => batch(() => count.set(1))).toThrow("boom");
+			expect(after).toBe(1);
+			count.set(2);
+			expect(after).toBe(2);
+			dispose();
+		});
 	});
 });

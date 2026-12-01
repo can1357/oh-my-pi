@@ -18,6 +18,7 @@ import { cfgCycleOrder } from "../../config/model-settings";
 import { isSettingsInitialized, settings } from "../../config/settings";
 import { parseFileSlashInvocation, renderFileSlashCommand } from "../../extensibility/slash-commands";
 import { InternalUrlRouter, resolveLocalRoot } from "../../internal-urls";
+import { agentMesh } from "../../irc/mesh";
 import { invokeSkillCommandFromText, isKnownSkillCommand } from "../../modes/skill-command";
 import type { InteractiveModeContext, SubmittedUserInput } from "../../modes/types";
 import type { DequeuedMessage, RestoredQueuedMessage } from "../../session/agent-session-types";
@@ -31,10 +32,12 @@ import { isTinyLocalModelKey } from "../../tiny/models";
 import { tinyTitleClient } from "../../tiny/title-client";
 import { resolveReadPath } from "../../tools/path-utils";
 import { vocalizer } from "../../tts/vocalizer";
-import { collapsesPaste } from "../../ui/composer/attachments";
+import { type AttachmentLoad, collapsesPaste } from "../../ui/composer/attachments";
 import { enabledMagicKeywords, magicKeywordDecorator } from "../../ui/composer/magic-keywords";
 import { attachQueueShorthand } from "../../ui/composer/queue-shorthand";
+import { draftAddress } from "../../ui/composer/address";
 import { combineAtomizers, FOCUS_ACTION } from "../../ui/composer/composer";
+import { mentionChipAtomizer } from "../../ui/composer/mention-chips";
 import { modelMentionAtomizer } from "../../ui/composer/model-mention-chips";
 import { skillAtomizer } from "../../ui/composer/skill-chips";
 import { getSkillSlashCommandName } from "../../extensibility/skills";
@@ -58,6 +61,7 @@ import { resizeImage } from "../../utils/image-resize";
 import { type ImageAttachmentSource, tagImageAttachmentSource } from "../../utils/image-source";
 import { shortenPath, TRUNCATE_LENGTHS } from "../../utils/render-utils";
 import { resendProgramStatus } from "../../utils/run-status";
+import { resendProgramResume } from "../../utils/program-resume";
 import { truncateToWidth } from "../../utils/text-width";
 import { commandUsage, hintUsage } from "../../utils/usage-counter";
 import { buildVideoContactSheetPng, probeVideo, VideoError } from "../../utils/video";
@@ -67,7 +71,7 @@ import { createModelBrowserSource } from "../model-browser-source";
 import {
 	cfgBareExitOnEmptySession,
 	cfgBareSlashCommands,
-	cfgDisplayHideToolActivity,
+	cfgDisplayToolActivity,
 	cfgDoubleEscapeAction,
 	cfgEmojiAutocomplete,
 	cfgImagesAutoResize,
@@ -75,6 +79,7 @@ import {
 	cfgPasteLargeMenuThreshold,
 	cfgSpellingAutocorrect,
 	cfgSpellingTypoDetection,
+	TOOL_ACTIVITY_MODES,
 } from "../settings";
 import { type ConversationPosition, continuesConversation, conversationPosition } from "../utils/conversation-position";
 import { materializeImageChipLinks } from "../utils/ui-helpers";
@@ -126,10 +131,24 @@ type PromptPasteTarget = NonNullable<InteractiveModeContext["promptPasteTarget"]
 
 /** Where a pasted image lands: the main editor's attachments, or a prompt that opted into images. */
 interface ImagePasteSink {
-	attach(image: ImageContent, unsupportedMessage: string, sourcePath?: string): Promise<boolean>;
+	/**
+	 * Attach `image`, or the image a read still in progress yields (`null`: none came). Resolves once
+	 * it is attached; false when it is not (unsupported, unreadable).
+	 */
+	attach(
+		image: ImageContent | Promise<ImageContent | null>,
+		unsupportedMessage: string,
+		sourcePath?: string,
+	): Promise<boolean>;
 	pasteText(text: string): void;
 	/** Main editor only; without it a video path lands as text. */
 	attachVideo?(path: string): Promise<void>;
+}
+
+/** An image paste's hold on later input, until the paste is in the draft (`InputController#trackImagePaste`). */
+interface PasteHold {
+	/** Let input through before the paste settles: its chip is in the draft. */
+	release(): void;
 }
 
 /** One paste into an image-accepting prompt; `finish` delivers what it collected, in order. */
@@ -160,6 +179,7 @@ const FOCUSED_VIEW_COMMANDS: Record<string, (args: string) => boolean> = {
 		return !verb || (verb === "full" && !rest);
 	},
 	model: () => true,
+	retry: () => true,
 	switch: () => true,
 	usage: args => {
 		const { verb, rest } = parseSubcommand(args);
@@ -320,22 +340,33 @@ export class InputController {
 	// submission disarms it; a session switch invalidates it, so a word armed in
 	// one session can never run on a single Enter in another.
 	#armedBareCommand: { text: string; sessionId: string } | undefined;
-	/** Image pastes still landing (clipboard reads, path loads); input meanwhile waits in {@link #heldInput}. */
+	/** Image pastes not yet in the draft (clipboard reads, path loads); input meanwhile waits in {@link #heldInput}. */
 	#imagePastes = 0;
-	/** Keys and pastes that arrived while an image paste was landing, replayed in order once it settles. */
+	/**
+	 * Keys and pastes that arrived while an image paste was not yet in the draft, or while a
+	 * submission waits for the draft's attachments, replayed in order once they are.
+	 */
 	readonly #heldInput: InputEvent[] = [];
 	/**
 	 * A large paste whose menu waits for the rest of its stdin read: a submit key sent with the
 	 * paste stages it instead (nobody could answer the menu before that submit).
 	 */
 	#pendingLargePaste: { readonly text: string; readonly lineCount: number } | undefined;
-	/** Main-editor destination: images become pending attachments. */
-	readonly #editorImageSink: ImagePasteSink = {
-		attach: (image, unsupportedMessage, sourcePath) =>
-			this.#normalizeAndInsertPastedImage(image, unsupportedMessage, sourcePath),
-		pasteText: text => this.#pasteIntoComposer(text),
-		attachVideo: path => this.#insertPendingVideoPreview(path),
-	};
+	/**
+	 * Main-editor destination of one paste: each image becomes an attachment whose chip shows at
+	 * once, loading, which ends the paste's `hold` on later input.
+	 */
+	#editorImageSink(hold: PasteHold): ImagePasteSink {
+		return {
+			attach: (image, unsupportedMessage, sourcePath) => {
+				const load = this.#beginComposerAttachment("image");
+				hold.release();
+				return this.#loadPastedImage(load, image, unsupportedMessage, sourcePath);
+			},
+			pasteText: text => this.#pasteIntoComposer(text),
+			attachVideo: path => this.#attachPastedVideo(path, hold),
+		};
+	}
 
 	#abortStreamingTurn(): void {
 		void this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL });
@@ -365,6 +396,58 @@ export class InputController {
 			...(links ?? images.map(() => undefined)),
 		);
 		composer.relinkImages();
+	}
+
+	/**
+	 * Hands a failed submission back to the editor (images first, then the collapsed text so
+	 * chip tokens survive) and reports the error, so the user can retry the draft.
+	 */
+	#restoreFailedSubmission(
+		text: string,
+		images: readonly ImageContent[] | undefined,
+		imageLinks: readonly (string | undefined)[] | undefined,
+		error: unknown,
+	): void {
+		if (images && images.length > 0) {
+			this.#setPendingImages([...images], imageLinks ? [...imageLinks] : images.map(() => undefined));
+		}
+		this.ctx.composer.setCollapsedText(text);
+		this.ctx.showError(error instanceof Error ? error.message : String(error));
+	}
+
+	/**
+	 * Dispatches `text` as a steering prompt (queued behind a running turn, sent directly when idle).
+	 * The forwarding callback shares the draft recovery path with dispatch.
+	 */
+	async #promptSteer(
+		text: string,
+		images: ImageContent[] | undefined,
+		imageLinks: readonly (string | undefined)[] | undefined,
+		onForwarded: (forwarded: boolean) => void,
+		onError?: () => void,
+	): Promise<void> {
+		try {
+			const forwarded = await this.ctx.withLocalSubmission(
+				text,
+				() => this.ctx.session.prompt(text, { streamingBehavior: "steer", images }),
+				{ imageCount: images?.length ?? 0 },
+			);
+			onForwarded(forwarded);
+		} catch (error) {
+			this.#restoreFailedSubmission(text, images, imageLinks, error);
+			onError?.();
+		}
+	}
+
+	/**
+	 * Records a handled builtin slash command in history. Returns the prompt text to continue
+	 * with (the input itself when unhandled, the remainder a command returned), or `undefined`
+	 * when the command consumed the input.
+	 */
+	#settleSlashCommand(text: string, result: string | boolean): string | undefined {
+		if (result === false) return text;
+		if (!shouldSkipHistory(text)) this.ctx.composer.addToHistory(text);
+		return result === true ? undefined : result;
 	}
 
 	/** Whether the composer's field holds keyboard focus. */
@@ -436,8 +519,9 @@ export class InputController {
 				modelMentionAtomizer({
 					resolve: selector => this.ctx.session.resolveModelMention(selector),
 					selectorOf: agent => this.ctx.session.modelMentions.find(mention => mention.agent === agent)?.selector,
-					icon: () => currentTheme().symbols.symbol("icon.model"),
+					icon: () => currentTheme().symbols.symbol("mention.model"),
 				}),
+				mentionChipAtomizer(),
 			),
 		);
 		this.#keyHooks.push(() => composer.setAtomizer(undefined));
@@ -515,14 +599,15 @@ export class InputController {
 			void this.cycleRoleModel("forward");
 			return true;
 		}
-		if (km.matches(key, "app.thinking.cycle")) {
+		if (km.matches(key, "app.thinking.cycle") && !this.ctx.composer.completing()) {
 			this.cycleThinkingFromComposer();
 			return true;
 		}
 		// An open completion popup takes Esc first (#1655), and Vim takes it to leave Insert or
 		// Visual mode; only then is Esc the interrupt.
 		if (km.matches(key, "app.interrupt") && !this.ctx.composer.completing() && !this.#vimHoldsEscape()) {
-			this.handleInterrupt();
+			// A draft addressed to an agent drops its address first; the next Esc interrupts.
+			if (!this.ctx.composer.clearAddress()) this.handleInterrupt();
 			return true;
 		}
 		if (km.matches(key, "app.clear")) {
@@ -565,8 +650,8 @@ export class InputController {
 		const actions: [Keybinding, () => void][] = [
 			["app.plan.toggle", () => void this.ctx.handlePlanModeCommand()],
 			["app.session.new", () => void this.ctx.handleNewCommand()],
-			["app.session.tree", () => this.ctx.showTreeSelector()],
-			["app.session.fork", () => this.ctx.showUserMessageSelector()],
+			["app.session.tree", () => void this.ctx.showTreeSelector()],
+			["app.session.fork", () => void this.ctx.showUserMessageSelector()],
 			["app.session.resume", () => this.ctx.showSessionSelector()],
 			["app.message.followUp", () => void this.handleFollowUp()],
 			["app.stt.toggle", () => void this.ctx.handleSTTToggle()],
@@ -658,7 +743,7 @@ export class InputController {
 			return true;
 		}
 		if (km.matches(key, "app.tools.toggleVisibility")) {
-			this.toggleToolActivityVisibility();
+			this.cycleToolActivity();
 			return true;
 		}
 		if (km.matches(key, "app.display.reset")) {
@@ -710,11 +795,9 @@ export class InputController {
 		}
 		const paths = extractImagePastePathsFromText(content);
 		if (paths) {
-			void this.#trackImagePaste(
-				(async () => {
-					for (const path of paths) await this.handleImagePathPaste(path);
-				})(),
-			);
+			void (async () => {
+				for (const path of paths) await this.handleImagePathPaste(path);
+			})();
 			return true;
 		}
 		const text = content.replace(/\r\n?/g, "\n");
@@ -731,29 +814,53 @@ export class InputController {
 		return true;
 	}
 
-	/** Holds key and paste input while an image paste lands (see {@link #trackImagePaste}). */
+	/**
+	 * Holds key and paste input while an image paste is not yet in the draft (see
+	 * {@link #trackImagePaste}), and while a submission waits for the draft's attachments.
+	 */
 	readonly #holdInput = (event: InputEvent): boolean => {
-		if (this.#imagePastes === 0 || (event.type !== "key" && event.type !== "paste")) return false;
+		if (event.type !== "key" && event.type !== "paste") return false;
+		const composer = this.ctx.composer;
+		if (this.#imagePastes === 0 && !composer.waitingForAttachments()) return false;
 		this.#heldInput.push(event);
+		if (this.#imagePastes === 0 && this.#heldInput.length === 1) {
+			void composer.whenAttached().then(() => this.#replayHeldInput());
+		}
 		return true;
 	};
 
 	/**
-	 * Track an image paste: keys and pastes arriving before it settles are held and replayed in
-	 * order afterwards, so an Enter typed right after the paste submits with the image attached.
+	 * Track an image paste: keys and pastes arriving before it settles, or before it releases its
+	 * hold (its chip is in the draft), are held and replayed in order afterwards, so an Enter typed
+	 * right after the paste submits with the image attached.
 	 */
-	#trackImagePaste<T>(paste: Promise<T>): Promise<T> {
+	#trackImagePaste<T>(paste: (hold: PasteHold) => Promise<T>): Promise<T> {
 		this.#imagePastes++;
-		const settle = (): void => {
-			if (--this.#imagePastes === 0) this.#replayHeldInput();
+		let holding = true;
+		const hold: PasteHold = {
+			release: () => {
+				if (!holding) return;
+				holding = false;
+				// Replayed after the rest of the paste lands in the draft (an HTML paste's text).
+				if (--this.#imagePastes === 0) queueMicrotask(() => this.#replayHeldInput());
+			},
 		};
-		paste.then(settle, settle);
-		return paste;
+		const pasted = paste(hold);
+		pasted.then(hold.release, hold.release);
+		return pasted;
 	}
 
-	/** Replay held input through the hooks after the hold, then the focus path; a new image paste holds the rest again. */
+	/**
+	 * Replay held input through the hooks after the hold, then the focus path; a new image paste
+	 * holds the rest again, as does a submission that waits for the draft's attachments.
+	 */
 	#replayHeldInput(): void {
+		const composer = this.ctx.composer;
 		while (this.#imagePastes === 0 && this.#heldInput.length > 0) {
+			if (composer.waitingForAttachments()) {
+				void composer.whenAttached().then(() => this.#replayHeldInput());
+				return;
+			}
 			this.ctx.shell.input(this.#heldInput.shift()!, { after: this.#holdInput });
 		}
 	}
@@ -797,6 +904,10 @@ export class InputController {
 			return;
 		}
 		if (this.ctx.dismissCommandReport()) {
+			return;
+		}
+		// Command output queued mid-turn is hidden, not dropped: it still enters the transcript at the settle.
+		if (this.ctx.dismissDeferredCommandOutput()) {
 			return;
 		}
 
@@ -888,6 +999,9 @@ export class InputController {
 			void this.ctx.eventController.stopAwaitingAsyncWork();
 		} else if (this.ctx.session.isStreaming) {
 			this.#abortStreamingTurn();
+		} else if (this.ctx.cancelAsk()) {
+			// No turn whose interrupt would cancel it (an extension command's or `agent_end` handler's ask).
+			this.ctx.lastEscapeTime = 0;
 		} else if (this.ctx.composer.text().trim()) {
 			// Esc must not destroy an in-progress draft.
 			this.ctx.lastEscapeTime = 0;
@@ -899,9 +1013,9 @@ export class InputController {
 				const now = Date.now();
 				if (now - this.ctx.lastEscapeTime < 500) {
 					if (doubleEscapeAction === "tree") {
-						this.ctx.showTreeSelector();
+						void this.ctx.showTreeSelector();
 					} else {
-						this.ctx.showUserMessageSelector();
+						void this.ctx.showUserMessageSelector();
 					}
 					this.ctx.lastEscapeTime = 0;
 				} else {
@@ -1044,10 +1158,8 @@ export class InputController {
 			this.#enhancedPaste = new EnhancedPasteController({
 				write: data => this.ctx.shell.host?.driver.writeRaw(data),
 				pasteText: text => this.#pasteTextIntoFocus(text),
-				pasteImage: image =>
-					this.#pasteImageIntoFocus(sink =>
-						sink.attach(image, `Unsupported pasted image format: ${image.mimeType}`),
-					),
+				pasteImage: (image, mimeType) =>
+					this.#pasteImageIntoFocus(sink => sink.attach(image, `Unsupported pasted image format: ${mimeType}`)),
 				// Styled text goes where images do: the composer, or a prompt that takes them.
 				acceptsHtml: () => this.#composerTakesPaste() || this.#focusedPromptPasteTarget() !== undefined,
 				pasteHtml: html => this.#pasteHtml(html),
@@ -1138,6 +1250,8 @@ export class InputController {
 				armed && armed.sessionId === this.ctx.sessionManager.getSessionId() ? armed.text : undefined;
 			text = this.#compactDraftImages(text.trim());
 			const hasPendingImages = this.ctx.composer.pendingImages.length > 0;
+			// The user is at the keyboard: peers this instance is talking to get a fresh wake budget.
+			if (text || hasPendingImages) agentMesh()?.noteUserInput();
 			if ((!isSettingsInitialized() || cfgEmojiAutocomplete.get(settings)) && text) text = expandEmoticons(text);
 			// `? <question>` is the `/btw` shortcut: it runs as the slash command it stands for.
 			const btwQuestion = parseBtwShortcutInput(text);
@@ -1152,6 +1266,28 @@ export class InputController {
 				parsePythonCommandInput(text) === undefined
 			) {
 				if (text) await this.#submitBtwFollowUp(text);
+				return;
+			}
+
+			// A draft that starts with an agent's mention goes to that agent as the user's message,
+			// without moving the view (a parked agent revives).
+			const address = draftAddress(text);
+			if (address && !this.ctx.approvalOwnsComposer && this.ctx.isAddressable(address.id)) {
+				const body = text.slice(address.bodyFrom).trim();
+				// A bare address sends nothing: keep it for the message to come.
+				if (!body && !hasPendingImages) {
+					this.ctx.composer.addressTo(address.id);
+					return;
+				}
+				const images = hasPendingImages ? [...this.ctx.composer.pendingImages] : undefined;
+				this.#clearDraft(text);
+				try {
+					await this.ctx.sendToAgent(address.id, body, images);
+				} catch (error) {
+					if (images) this.#setPendingImages(images);
+					this.ctx.composer.setCollapsedText(text);
+					this.ctx.showError(error instanceof Error ? error.message : String(error));
+				}
 				return;
 			}
 
@@ -1282,17 +1418,11 @@ export class InputController {
 					this.ctx.showError(error instanceof Error ? error.message : String(error));
 					return;
 				}
-				if (slashResult === true) {
-					if (!shouldSkipHistory(text)) this.ctx.composer.addToHistory(text);
-					return;
-				}
-				if (typeof slashResult === "string") {
-					// Command handled but returned remaining text to use as prompt.
-					// Record the original slash command text so Up Arrow recalls
-					// "/loop 10 fix bug" rather than just "fix bug".
-					if (!shouldSkipHistory(text)) this.ctx.composer.addToHistory(text);
-					text = slashResult;
-				}
+				// A returned string is the remaining prompt; history keeps the original
+				// slash command so Up Arrow recalls "/loop 10 fix bug", not "fix bug".
+				const remaining = this.#settleSlashCommand(text, slashResult);
+				if (remaining === undefined) return;
+				text = remaining;
 			}
 
 			// Collab guest: prompts execute on the host; local slash/skill/bash/
@@ -1448,30 +1578,9 @@ export class InputController {
 				// (a user-role `message_start` event) leaves any draft the user has
 				// typed since queuing intact. Same protection as #783, applied to
 				// the streaming/queue path.
-				try {
-					const forwarded = await this.ctx.withLocalSubmission(
-						text,
-						() => this.ctx.session.prompt(text, { streamingBehavior: "steer", images }),
-						{ imageCount: images?.length ?? 0 },
-					);
-					// An inline `/loop` body arms the loop only after dispatch
-					// confirms it was forwarded: arming before the await would
-					// retain a body whose dispatch rejects, resubmitting a failed
-					// prompt after every yield. A rejection leaves prior loop
-					// state untouched, so the previous body (if any) survives.
+				await this.#promptSteer(text, images, inputImageLinks, forwarded => {
 					if (submittedMode === "loop" && forwarded) this.ctx.setLoopPrompt(text);
-				} catch (error) {
-					// Don't lose the queued steer draft: restore images then the collapsed
-					// text so chip tokens survive the retry.
-					if (images && images.length > 0) {
-						this.#setPendingImages(
-							[...images],
-							inputImageLinks ? [...inputImageLinks] : images.map(() => undefined),
-						);
-					}
-					this.ctx.composer.setCollapsedText(text);
-					this.ctx.showError(error instanceof Error ? error.message : String(error));
-				}
+				});
 				this.ctx.updatePendingMessagesDisplay();
 				return;
 			}
@@ -1514,32 +1623,18 @@ export class InputController {
 				// semantics instead of throwing AgentBusyError.
 				const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
 				this.#setPendingImages([]);
-				try {
-					const forwarded = await this.ctx.withLocalSubmission(
-						text,
-						() => this.ctx.session.prompt(text, { streamingBehavior: "steer", images }),
-						{ imageCount: images?.length ?? 0 },
-					);
-					// The idle block above already armed this body synchronously.
-					// A locally-consumed dispatch starts no turn: park the armed
-					// loop instead of resubmitting a local action on next idle.
-					if (!forwarded && this.ctx.loopPrompt === text) this.ctx.pauseLoop();
-				} catch (error) {
-					// Don't lose the message: hand images then collapsed text back to the
-					// editor so the user can retry (e.g. prompt dispatch rejecting an
-					// extension command).
-					if (images && images.length > 0) {
-						this.#setPendingImages(
-							[...images],
-							inputImageLinks ? [...inputImageLinks] : images.map(() => undefined),
-						);
-					}
-					this.ctx.composer.setCollapsedText(text);
-					this.ctx.showError(error instanceof Error ? error.message : String(error));
-					// Dispatch rejected after the body was armed: park it so the
-					// failed prompt is not resubmitted on next idle.
+				const parkLoop = () => {
 					if (this.ctx.loopPrompt === text) this.ctx.pauseLoop();
-				}
+				};
+				await this.#promptSteer(
+					text,
+					images,
+					inputImageLinks,
+					forwarded => {
+						if (!forwarded) parkLoop();
+					},
+					parkLoop,
+				);
 				this.ctx.updatePendingMessagesDisplay();
 			}
 			this.ctx.composer.addToHistory(text);
@@ -1715,7 +1810,8 @@ export class InputController {
 				// Viewer-scoped commands: /btw asks about the focused transcript, /copy picks
 				// from it, /export writes it (with its own subagents), /jobs lists the focused
 				// agent's jobs without a way to cancel them, /usage reports account-wide limits,
-				// and /model, /switch, /effort change the focused agent's model and thinking.
+				// /model, /switch, /effort change the focused agent's model and thinking, and
+				// /retry retries the focused agent's last failed turn.
 				this.#recordSlashCommandUsage(text);
 				const input = images ? { images, imageLinks } : undefined;
 				if ((await executeBuiltinSlashCommand(text, { ctx: this.ctx, input })) === true) {
@@ -1755,13 +1851,7 @@ export class InputController {
 				});
 			}
 		} catch (error) {
-			// Hand the message back, mirroring the main submit error path: restore
-			// pasted images so the user can retry an image-only or text+image draft.
-			if (images && images.length > 0) {
-				this.#setPendingImages([...images], imageLinks ? [...imageLinks] : images.map(() => undefined));
-			}
-			this.ctx.composer.setCollapsedText(text);
-			this.ctx.showError(error instanceof Error ? error.message : String(error));
+			this.#restoreFailedSubmission(text, images, imageLinks, error);
 		}
 		this.ctx.updatePendingMessagesDisplay();
 	}
@@ -1888,6 +1978,7 @@ export class InputController {
 			.then(
 				() => {
 					resendProgramStatus();
+					resendProgramResume();
 				},
 				(err: unknown) => {
 					const reason = err instanceof Error ? err.message : String(err);
@@ -2170,6 +2261,8 @@ export class InputController {
 
 	/** Send editor text as a follow-up message (queued behind current stream). */
 	async handleFollowUp(): Promise<void> {
+		// Sent with its attachments: one still loading holds the follow-up until it is in.
+		if (this.ctx.composer.afterAttachments(() => void this.handleFollowUp())) return;
 		let text = this.#compactDraftImages(this.ctx.composer.expandedText().trim());
 		let images = this.ctx.composer.pendingImages.length > 0 ? [...this.ctx.composer.pendingImages] : undefined;
 		let imageLinks =
@@ -2270,16 +2363,9 @@ export class InputController {
 					draftDetached: true,
 					followUp: origin,
 				});
-				if (slashResult === true) {
-					if (!shouldSkipHistory(text)) this.ctx.composer.addToHistory(text);
-					return;
-				}
-				if (typeof slashResult === "string") {
-					// Command handled but returned remaining text to use as prompt.
-					// Record the original slash command text so Up Arrow recalls it.
-					if (!shouldSkipHistory(text)) this.ctx.composer.addToHistory(text);
-					text = slashResult;
-				}
+				const remaining = this.#settleSlashCommand(text, slashResult);
+				if (remaining === undefined) return;
+				text = remaining;
 			} catch (error) {
 				restoreDetachedDraft(this.ctx.composer, text, images, imageLinks);
 				this.ctx.showError(error instanceof Error ? error.message : String(error));
@@ -2485,24 +2571,61 @@ export class InputController {
 		return entries.length;
 	}
 
-	async #insertPendingImage(imageData: ImageContent, source?: ImageAttachmentSource): Promise<void> {
+	/**
+	 * Insert the chip of an image or video attachment still loading, numbered after the draft's
+	 * images. The buffer holds the compact chip token; the atom table expands it to the bracketed
+	 * marker (the wire/transcript format) on submit, its pixel size stated once it lands.
+	 */
+	#beginComposerAttachment(kind: "image" | "video"): AttachmentLoad {
+		const composer = this.ctx.composer;
+		const n = composer.pendingImages.length + 1;
+		return composer.beginAttachment(composer.chipLabel(kind, n), formatVisionMarker(kind, n), kind);
+	}
+
+	/**
+	 * Load a pasted image (or the image a read in progress yields) into chip `load`: normalized,
+	 * auto-resized and committed as {@link #preparePastedImage} does, then landed. False, the chip
+	 * gone, when there is no supported image.
+	 */
+	async #loadPastedImage(
+		load: AttachmentLoad,
+		pending: ImageContent | Promise<ImageContent | null>,
+		unsupportedMessage: string,
+		sourcePath?: string,
+	): Promise<boolean> {
+		try {
+			const image = await pending;
+			if (!image) {
+				load.fail();
+				return false;
+			}
+			load.progress(0.1);
+			const prepared = await this.#preparePastedImage(image, unsupportedMessage, sourcePath, fraction =>
+				load.progress(fraction),
+			);
+			if (!prepared) {
+				load.fail();
+				return false;
+			}
+			await this.#landAttachment(load, prepared.image, prepared.source);
+			return true;
+		} catch (error) {
+			load.fail();
+			throw error;
+		}
+	}
+
+	/** Land `imageData` in chip `load`, tagged with its `source` file, with its chip link and pixel size. */
+	async #landAttachment(load: AttachmentLoad, imageData: ImageContent, source?: ImageAttachmentSource): Promise<void> {
 		const image: ImageContent = source
 			? tagImageAttachmentSource(imageData, source.path, source.kind)
 			: { type: "image", data: imageData.data, mimeType: imageData.mimeType };
 		// The source URL stays on the image for the model; the chip opens the file itself,
 		// or a stable blob copy of the original bytes behind an internal URL (else the payload).
 		const [imageLink] = await materializeImageChipLinks([image], this.ctx.sessionManager);
+		load.progress(0.95);
 		const dims = await this.#imageDimensions(imageData);
-		const imageNum = this.ctx.composer.pendingImages.length + 1;
-		const kind = source?.kind ?? "image";
-		// The buffer holds the compact chip token; the atom table expands it to the bracketed
-		// marker (the wire/transcript format) on submit.
-		const composer = this.ctx.composer;
-		composer.insertAtom(composer.chipLabel(kind, imageNum), formatVisionMarker(kind, imageNum, dims), {
-			kind,
-			image,
-			link: imageLink,
-		});
+		load.land(image, dims && { w: dims.width, h: dims.height }, imageLink);
 	}
 
 	/** Probe pixel dimensions for the marker label (`[Image #N, WxH]`). Returns undefined when the
@@ -2540,12 +2663,18 @@ export class InputController {
 		return true;
 	}
 
-	async #normalizePastedImage(image: ImageContent, unsupportedMessage: string): Promise<ImageContent | null> {
+	/** Convert `image` to a supported format and auto-resize it; `progress` hears each step done (0–1). */
+	async #normalizePastedImage(
+		image: ImageContent,
+		unsupportedMessage: string,
+		progress?: (fraction: number) => void,
+	): Promise<ImageContent | null> {
 		let imageData = await ensureSupportedImageInput(image);
 		if (!imageData) {
 			this.ctx.showStatus(unsupportedMessage);
 			return null;
 		}
+		progress?.(0.3);
 		if (cfgImagesAutoResize.get(settings)) {
 			try {
 				const resized = await resizeImage({ type: "image", data: imageData.data, mimeType: imageData.mimeType });
@@ -2554,6 +2683,7 @@ export class InputController {
 				// Keep the normalized image when resize fails.
 			}
 		}
+		progress?.(0.75);
 		return imageData;
 	}
 
@@ -2567,28 +2697,19 @@ export class InputController {
 		image: ImageContent,
 		unsupportedMessage: string,
 		sourcePath?: string,
+		progress?: (fraction: number) => void,
 	): Promise<{
 		image: ImageContent;
 		source: ImageAttachmentSource | undefined;
 	} | null> {
-		const normalized = await this.#normalizePastedImage(image, unsupportedMessage);
+		const normalized = await this.#normalizePastedImage(image, unsupportedMessage, progress);
 		if (!normalized) return null;
 		const path = sourcePath ?? (await this.#persistPastedImage(image));
+		progress?.(0.85);
 		return {
 			image: normalized,
 			source: path ? { path, kind: "image" } : undefined,
 		};
-	}
-
-	async #normalizeAndInsertPastedImage(
-		image: ImageContent,
-		unsupportedMessage: string,
-		sourcePath?: string,
-	): Promise<boolean> {
-		const prepared = await this.#preparePastedImage(image, unsupportedMessage, sourcePath);
-		if (!prepared) return false;
-		await this.#insertPendingImage(prepared.image, prepared.source);
-		return true;
 	}
 
 	/**
@@ -2636,21 +2757,31 @@ export class InputController {
 	 */
 	/**
 	 * Attach a pasted video path as a contact-sheet preview grid through the
-	 * image pipeline. A missing ffmpeg (or probe failure) degrades to a text
-	 * paste with an actionable status; ENOENT propagates to the caller's
-	 * clipboard-fallback handling.
+	 * image pipeline: its chip shows (ending the paste's `hold`) once the path
+	 * resolves, loading while the sheet is built. A missing ffmpeg (or probe
+	 * failure) degrades to a text paste with an actionable status; ENOENT
+	 * propagates to the caller's clipboard-fallback handling.
 	 */
-	async #insertPendingVideoPreview(pastedPath: string): Promise<void> {
+	async #attachPastedVideo(pastedPath: string, hold: PasteHold): Promise<void> {
+		const absolutePath = await resolveReadPath(pastedPath, this.ctx.sessionManager.getCwd());
+		const load = this.#beginComposerAttachment("video");
+		hold.release();
 		try {
-			const absolutePath = resolveReadPath(pastedPath, this.ctx.sessionManager.getCwd());
 			const meta = await probeVideo(absolutePath);
+			load.progress(0.2);
 			const sheet = await buildVideoContactSheetPng(absolutePath, meta);
+			load.progress(0.6);
 			const preview = await this.#normalizePastedImage(
 				{ type: "image", data: sheet.png.data, mimeType: sheet.png.mimeType },
 				"Unsupported pasted video preview format",
 			);
-			if (preview) await this.#insertPendingImage(preview, { path: absolutePath, kind: "video" });
+			if (!preview) {
+				load.fail();
+				return;
+			}
+			await this.#landAttachment(load, preview, { path: absolutePath, kind: "video" });
 		} catch (error) {
+			load.fail();
 			if (error instanceof VideoError) {
 				this.ctx.composer.insertText(pastedPath);
 				this.ctx.showStatus(error.message);
@@ -2685,11 +2816,14 @@ export class InputController {
 			this.#pasteTextIntoFocus(parts.join(""));
 			return;
 		}
-		await this.#pasteImageIntoFocus(async sink => {
+		await this.#pasteImageIntoFocus(sink => {
+			// Every part takes its place at once (an image as its loading chip), in order.
+			const attached: Promise<boolean>[] = [];
 			for (const part of parts) {
 				if (typeof part === "string") sink.pasteText(part);
-				else await sink.attach(part, `Unsupported pasted image format: ${part.mimeType}`);
+				else attached.push(sink.attach(part, `Unsupported pasted image format: ${part.mimeType}`));
 			}
+			return Promise.all(attached);
 		});
 	}
 
@@ -2710,12 +2844,12 @@ export class InputController {
 
 	/** Route an image paste to the focused destination; a dialog that can't take the image refuses it (#6057). */
 	#pasteImageIntoFocus(paste: (sink: ImagePasteSink) => Promise<unknown>): Promise<void> {
-		return this.#trackImagePaste(this.#routeImagePaste(paste));
+		return this.#trackImagePaste(hold => this.#routeImagePaste(paste, hold));
 	}
 
-	async #routeImagePaste(paste: (sink: ImagePasteSink) => Promise<unknown>): Promise<void> {
+	async #routeImagePaste(paste: (sink: ImagePasteSink) => Promise<unknown>, hold: PasteHold): Promise<void> {
 		if (this.#composerTakesPaste()) {
-			await paste(this.#editorImageSink);
+			await paste(this.#editorImageSink(hold));
 			return;
 		}
 		const target = this.#focusedPromptPasteTarget();
@@ -2734,10 +2868,18 @@ export class InputController {
 	/** Start one paste into an image-accepting prompt; `finish` delivers the collected text once. */
 	#beginPromptImagePaste(target: PromptPasteTarget): PromptImagePaste {
 		const pasted: string[] = [];
+		// Images attach one after another, in the order the paste hands them over.
+		let attaching: Promise<unknown> = Promise.resolve();
 		return {
 			sink: {
-				attach: (image, unsupportedMessage, sourcePath) =>
-					this.#attachPromptImage(target, image, unsupportedMessage, sourcePath),
+				attach: (pending, unsupportedMessage, sourcePath) => {
+					const attached = attaching.then(async () => {
+						const image = await pending;
+						return image ? this.#attachPromptImage(target, image, unsupportedMessage, sourcePath) : false;
+					});
+					attaching = attached.catch(() => {});
+					return attached;
+				},
 				pasteText: text => {
 					pasted.push(text);
 				},
@@ -2842,12 +2984,15 @@ export class InputController {
 		}
 	}
 
-	/** Paste the clipboard's image (or its text) into the focused destination; later input waits for it. */
+	/**
+	 * Paste the clipboard's image (or its text) into the focused destination; later input waits
+	 * for it to be in the draft (an image's chip, loading). Settles once it is attached.
+	 */
 	handleImagePaste(): Promise<boolean> {
-		return this.#trackImagePaste(this.#pasteClipboard());
+		return this.#trackImagePaste(hold => this.#pasteClipboard(hold));
 	}
 
-	async #pasteClipboard(): Promise<boolean> {
+	async #pasteClipboard(hold: PasteHold): Promise<boolean> {
 		if (!this.#clipboardIsTerminalLocal()) {
 			this.ctx.showStatus(REMOTE_CLIPBOARD_STATUS);
 			return false;
@@ -2863,7 +3008,7 @@ export class InputController {
 			const promptTarget = modalFocus ? this.#focusedPromptPasteTarget() : undefined;
 			if (promptTarget) promptPaste = this.#beginPromptImagePaste(promptTarget);
 			const textOnlyFocus = modalFocus !== null && promptPaste === undefined;
-			const sink = promptPaste?.sink ?? this.#editorImageSink;
+			const sink = promptPaste?.sink ?? this.#editorImageSink(hold);
 			// #8769: On macOS, Finder `Cmd+C` on an image file puts BOTH a
 			// `public.file-url` representation and a generated 1024x1024
 			// file-icon bitmap on the pasteboard. `arboard::get_image()`
@@ -2988,13 +3133,16 @@ export class InputController {
 	/**
 	 * Present the large-paste menu and apply the chosen action: wrap in `<attachment>` tags (a text
 	 * chip that expands to the wrapped block on submit), save the text to a file and reference its
-	 * path so the agent can `read` it on demand, or paste inline (a text chip). Cancelling (Esc)
-	 * falls back to the inline chip, so the pasted content is never lost.
+	 * path so the agent can `read` it on demand, paste inline (a text chip), or insert the raw text
+	 * into the editor as ordinary editable text (useful when the clipboard lives on a remote client
+	 * and the host-clipboard raw-paste shortcut cannot reach it). Cancelling (Esc) falls back to the
+	 * inline chip, so the pasted content is never lost.
 	 */
 	async presentLargePasteMenu(text: string, lineCount: number): Promise<void> {
 		const WRAPPED_BLOCK = "Attach as a wrapped block";
 		const LOCAL_FILE = "Attach as local file";
 		const INLINE = "Paste inline";
+		const EDITABLE_TEXT = "Insert as editable text";
 
 		let choice: string | undefined;
 		try {
@@ -3007,6 +3155,7 @@ export class InputController {
 						description: "Save the text to a local://paste file",
 					},
 					{ label: INLINE, description: "Collapse the text to an inline chip" },
+					{ label: EDITABLE_TEXT, description: "Insert the raw text into the editor, uncollapsed" },
 				],
 				{
 					helpText: `${actionKey("tui.select.cancel", this.ctx.keybindings)} to paste inline`,
@@ -3026,6 +3175,9 @@ export class InputController {
 				break;
 			case INLINE:
 				this.ctx.composer.insertTextAttachment(text);
+				break;
+			case EDITABLE_TEXT:
+				this.ctx.composer.insertText(text);
 				break;
 			default:
 				// Esc / cancel: keep the original behavior — stage as a text-attachment chip.
@@ -3088,16 +3240,18 @@ export class InputController {
 
 	createAutocompleteProvider(commands: SlashCommand[], basePath: string): AutocompleteProvider {
 		void commandUsage.load();
+		const modelHost = {
+			source: createModelBrowserSource(this.ctx.settings, model => this.ctx.session.effectiveServiceTier(model)),
+			registry: this.ctx.session.modelRegistry,
+			scopedModels: () => this.ctx.session.scopedModels.map(s => s.model),
+		};
 		return createPromptActionAutocompleteProvider({
 			commands,
 			basePath,
 			commandUsage: name => commandUsage.get(name),
 			emojiAutocomplete: () => cfgEmojiAutocomplete.get(this.ctx.settings),
-			modelMentions: createModelMentionSource({
-				source: createModelBrowserSource(this.ctx.settings, model => this.ctx.session.effectiveServiceTier(model)),
-				registry: this.ctx.session.modelRegistry,
-				scopedModels: () => this.ctx.session.scopedModels.map(s => s.model),
-			}),
+			modelMentions: createModelMentionSource(modelHost),
+			mentionModels: modelHost,
 			// The interactive host uses the default registry; the receiving session can change with focus.
 			internalUrlCaller: () => {
 				const manager = this.ctx.viewSession.sessionManager;
@@ -3126,24 +3280,16 @@ export class InputController {
 
 	/** Copy the current editor line to the system clipboard. */
 	handleCopyCurrentLine(): void {
-		const { text } = this.#caretLine();
-		if (!text) {
-			this.ctx.showStatus("Nothing to copy");
-			return;
-		}
-		try {
-			copyToClipboard(text);
-			const sanitized = sanitizeText(text);
-			const preview = sanitized.length > 30 ? `${sanitized.slice(0, 30)}...` : sanitized;
-			this.ctx.showStatus(`Copied line: ${preview}`);
-		} catch {
-			this.ctx.showWarning("Failed to copy to clipboard");
-		}
+		this.#copyWithPreview(this.#caretLine().text, "Copied line");
 	}
 
 	/** Copy current prompt text to system clipboard. */
 	handleCopyPrompt(): void {
-		const text = this.ctx.composer.text();
+		this.#copyWithPreview(this.ctx.composer.text(), "Copied");
+	}
+
+	/** Copies `text` to the system clipboard and reports it as `<label>: <30-char preview>`. */
+	#copyWithPreview(text: string, label: string): void {
 		if (!text) {
 			this.ctx.showStatus("Nothing to copy");
 			return;
@@ -3152,7 +3298,7 @@ export class InputController {
 			copyToClipboard(text);
 			const sanitized = sanitizeText(text);
 			const preview = sanitized.length > 30 ? `${sanitized.slice(0, 30)}...` : sanitized;
-			this.ctx.showStatus(`Copied: ${preview}`);
+			this.ctx.showStatus(`${label}: ${preview}`);
 		} catch {
 			this.ctx.showWarning("Failed to copy to clipboard");
 		}
@@ -3194,7 +3340,7 @@ export class InputController {
 	}
 
 	toggleToolOutputExpansion(): void {
-		if (this.ctx.hideToolActivity) {
+		if (this.ctx.toolActivity === "hidden") {
 			const visibilityKey = actionKey("app.tools.toggleVisibility", this.ctx.keybindings);
 			const visibilityHint = visibilityKey ? `${visibilityKey} or /settings` : "/settings";
 			this.ctx.showStatus(`Tool activity is hidden — show it with ${visibilityHint} before expanding`);
@@ -3204,14 +3350,18 @@ export class InputController {
 		this.ctx.showStatus(`Tool output expansion: ${this.ctx.toolOutputExpanded ? "enabled" : "disabled"}`);
 	}
 
-	toggleToolActivityVisibility(): void {
-		this.ctx.hideToolActivity = !this.ctx.hideToolActivity;
-		cfgDisplayHideToolActivity.set(this.ctx.settings, this.ctx.hideToolActivity);
-		if (!this.ctx.hideToolActivity) this.ctx.toolOutputExpanded = false;
-		// Live blocks follow the flag; tool rows already retired to terminal history change only
+	/** `app.tools.toggleVisibility`: tool activity detailed → concise → hidden → detailed. */
+	cycleToolActivity(): void {
+		const next =
+			TOOL_ACTIVITY_MODES[(TOOL_ACTIVITY_MODES.indexOf(this.ctx.toolActivity) + 1) % TOOL_ACTIVITY_MODES.length]!;
+		this.ctx.toolActivity = next;
+		cfgDisplayToolActivity.set(this.ctx.settings, next);
+		// A new mode starts folded: Ctrl+O left on would draw every concise row as its full card.
+		this.ctx.toolOutputExpanded = false;
+		// Live blocks follow the mode; tool rows already retired to terminal history change only
 		// when the scrollback is rebuilt.
 		this.ctx.shell.host?.replayHistory();
-		this.ctx.showStatus(`Tool activity: ${this.ctx.hideToolActivity ? "hidden" : "visible"}`);
+		this.ctx.showStatus(`Tool activity: ${next}`);
 	}
 
 	setToolsExpanded(expanded: boolean): void {
@@ -3276,7 +3426,7 @@ export class InputController {
 			this.#extensionShortcuts.set(id, () => {
 				// Bound once at startup; a live `disabledExtensions` edit may have suspended the owner since.
 				if (!runner.isExtensionActive(shortcut.extensionPath)) return;
-				const ctx = runner.createCommandContext();
+				const ctx = runner.createCommandContext(shortcut.extensionPath);
 				try {
 					runner.runScoped(() => shortcut.handler(ctx));
 				} catch (err) {

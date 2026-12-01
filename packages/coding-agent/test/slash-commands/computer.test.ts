@@ -1,103 +1,67 @@
-import { describe, expect, it, vi } from "bun:test";
+import { describe, expect, it } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
 import { cfgComputerEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
+import { acpSlash } from "../helpers/codingagen-29";
 
-function acpRuntime(
-	options: {
-		enabled?: boolean;
-		available?: boolean;
-		display?: string;
-		maxWidth?: number;
-		maxHeight?: number;
-		takeover?: "fallback" | "foreground" | "always" | "refuse";
-	} = {},
-) {
-	const settings = Settings.isolated({
-		"computer.enabled": options.enabled ?? false,
-		"computer.display": options.display ?? "active",
-		"computer.maxWidth": options.maxWidth ?? 1920,
-		"computer.maxHeight": options.maxHeight ?? 1200,
-		...(options.takeover ? { "computer.takeover": options.takeover } : {}),
+function computer(enabled = false, available = true, extra: Record<string, unknown> = {}) {
+	const settings = Settings.isolated({ "computer.enabled": enabled, ...extra });
+	const h = acpSlash({
+		settings,
+		getEvalPreludes: () => (cfgComputerEnabled.get(settings) && available ? [{ name: "computer" }] : []),
+		isFastModeEnabled: () => false,
+		isUltrafastModeEnabled: () => false,
 	});
-	const getEvalPreludes = vi.fn(() =>
-		cfgComputerEnabled.get(settings) && options.available !== false ? [{ name: "computer" }] : [],
-	);
-	const output = vi.fn();
-	const runtime = {
-		session: {
-			settings,
-			getEvalPreludes,
-		},
-		output,
-	};
-	return { output, runtime, settings };
+	return { ...h, enabled: () => cfgComputerEnabled.get(settings), settings };
 }
 
-const enabledStatus =
-	"Computer use: enabled · prelude: active · configured: display=active, maxWidth=1920, maxHeight=1200, takeover=fallback";
-
 describe("/computer slash command", () => {
-	it("toggles a disabled session on without persisting", async () => {
-		const h = acpRuntime({ enabled: false });
-		expect(await Reflect.apply(executeAcpBuiltinSlashCommand, undefined, ["/computer", h.runtime])).toEqual({
-			consumed: true,
-		});
-		expect(cfgComputerEnabled.get(h.settings)).toBe(true);
+	it.each([
+		[false, true, "Computer use enabled for this session."],
+		[true, false, "Computer use disabled for this session."],
+	])("toggles a session from %p to %p without persisting", async (from, to, message) => {
+		const h = computer(from);
+		expect(await h.run("/computer")).toEqual({ consumed: true });
+		expect(h.enabled()).toBe(to);
 		expect(h.settings.getGlobalSettings()).toEqual({});
-		expect(h.output).toHaveBeenCalledWith(`Computer use enabled for this session. ${enabledStatus}`);
+		expect(h.output).toHaveBeenCalledWith(message);
 	});
 
-	it("toggles an enabled session off", async () => {
-		const h = acpRuntime({ enabled: true });
-		await Reflect.apply(executeAcpBuiltinSlashCommand, undefined, ["/computer", h.runtime]);
-		expect(cfgComputerEnabled.get(h.settings)).toBe(false);
-		expect(h.output).toHaveBeenCalledWith("Computer use disabled for this session.");
-	});
-
-	it("honors explicit on and off regardless of current state", async () => {
-		const on = acpRuntime({ enabled: true });
-		await Reflect.apply(executeAcpBuiltinSlashCommand, undefined, ["/computer on", on.runtime]);
-		expect(cfgComputerEnabled.get(on.settings)).toBe(true);
-
-		const off = acpRuntime({ enabled: false });
-		await Reflect.apply(executeAcpBuiltinSlashCommand, undefined, ["/computer off", off.runtime]);
-		expect(cfgComputerEnabled.get(off.settings)).toBe(false);
-	});
-
-	it("reports status without changing settings", async () => {
-		const h = acpRuntime({ enabled: true });
-		await Reflect.apply(executeAcpBuiltinSlashCommand, undefined, ["/computer status", h.runtime]);
-		expect(cfgComputerEnabled.get(h.settings)).toBe(true);
-		expect(h.output).toHaveBeenCalledWith(enabledStatus);
-	});
-
-	it("reports configured values", async () => {
-		const h = acpRuntime({
-			enabled: true,
-			display: "display-2",
-			maxWidth: 1600,
-			maxHeight: 900,
-			takeover: "refuse",
+	it("reports effective computer use and settings in /session info without changing them", async () => {
+		const h = computer(true, true, {
+			"computer.display": "display-2",
+			"computer.maxWidth": 1600,
+			"computer.maxHeight": 900,
+			"computer.takeover": "refuse",
 		});
-		await Reflect.apply(executeAcpBuiltinSlashCommand, undefined, ["/computer status", h.runtime]);
-		expect(h.output).toHaveBeenCalledWith(
-			"Computer use: enabled · prelude: active · configured: display=display-2, maxWidth=1600, maxHeight=900, takeover=refuse",
-		);
+		await h.run("/session info");
+		expect(h.enabled()).toBe(true);
+		expect(h.printed()).toContain("Computer use: enabled\nComputer prelude: active");
+		expect(h.printed()).toContain("display=display-2, maxWidth=1600, maxHeight=900, takeover=refuse");
 	});
 
 	it("rolls back when the session has no computer prelude", async () => {
-		const h = acpRuntime({ enabled: false, available: false });
-		await Reflect.apply(executeAcpBuiltinSlashCommand, undefined, ["/computer on", h.runtime]);
-		expect(cfgComputerEnabled.get(h.settings)).toBe(false);
+		const h = computer(false, false);
+		await h.run("/computer");
+		expect(h.enabled()).toBe(false);
 		expect(h.settings.getGlobalSettings()).toEqual({});
 		expect(h.output).toHaveBeenCalledWith("Computer use is unavailable in this session.");
 	});
 
-	it("rejects unknown arguments with usage", async () => {
-		const h = acpRuntime();
-		await Reflect.apply(executeAcpBuiltinSlashCommand, undefined, ["/computer bogus", h.runtime]);
-		expect(cfgComputerEnabled.get(h.settings)).toBe(false);
-		expect(h.output).toHaveBeenCalledWith("Usage: /computer [on|off|status]");
+	it("sets computer use explicitly instead of toggling when on or off is repeated", async () => {
+		const h = computer();
+		for (const [arg, enabled] of [
+			["on", true],
+			["off", false],
+		] as const) {
+			await h.run(`/computer ${arg}`);
+			await h.run(`/computer ${arg}`);
+			expect(h.enabled()).toBe(enabled);
+		}
+	});
+
+	it("rejects the old status argument without toggling", async () => {
+		const h = computer();
+		expect(await h.run("/computer status")).toEqual({ consumed: true, failed: true });
+		expect(h.enabled()).toBe(false);
 	});
 });
