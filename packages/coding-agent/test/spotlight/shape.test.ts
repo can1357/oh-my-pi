@@ -404,28 +404,29 @@ describe("spotlight shaping", () => {
 		expect(trace.pairs).toEqual(hiddenRuns(trace.kept));
 	});
 
-	it("shows a source read of at most 12k characters whole, however many lines, and outlines a longer one", async () => {
-		// Twelve functions of 20 body lines each: 276 lines, under 12k characters until the body lines are padded.
-		const source = (pad: string) => {
+	it("shows a source read of at most ~3k characters whole and outlines a longer one", async () => {
+		// Functions of 20 body lines each: two stay under 3k characters, twelve reach about 7k.
+		const source = (count: number) => {
 			const lines: string[] = [];
-			for (let k = 0; k < 12; k++) {
+			for (let k = 0; k < count; k++) {
 				lines.push(`function handler${k}(a) {`);
-				for (let j = 0; j < 19; j++) lines.push(`  const v${j} = a * ${j} + ${k};${pad}`);
+				for (let j = 0; j < 19; j++) lines.push(`  const v${j} = a * ${j} + ${k};`);
 				lines.push("  return a;", "}", "");
 			}
 			return readOf("src/handlers.ts", lines);
 		};
 		const rank = scorer(() => 0.3);
-		const short = source("");
-		expect(short.text.length).toBeLessThan(12_000);
+		const short = source(2);
+		expect(short.text.length).toBeLessThan(3_000);
 		const whole = await shape(short, { rank });
 		expect(whole.text).toBe(short.text);
 		expect(whole.steps).toEqual(["none"]);
 		// Nothing was ranked: a read shown whole costs no Spotlight request.
 		expect(rank.calls).toBe(0);
 
-		const long = source(" // retry backoff, jittered per attempt");
-		expect(long.text.length).toBeGreaterThan(12_000);
+		const long = source(12);
+		expect(long.text.length).toBeGreaterThan(3_000);
+		expect(long.text.length).toBeLessThan(12_000);
 		const outlined = await shape(long, { rank });
 		expect(outlined.steps).toEqual(["outline"]);
 		expect(outlined.text.length).toBeLessThan(long.text.length / 2);
@@ -763,6 +764,29 @@ describe("spotlight shaping", () => {
 		expect((await run(bash(agentRun, report(200)))).text).not.toBe(report(200));
 	});
 
+	it("shows an eval cell that read the session archive whole up to 12k characters, and cuts it past it", async () => {
+		const transcript = (n: number) =>
+			Array.from(
+				{ length: n },
+				(_, i) => `[${i + 1}] assistant: the retry at line ${i * 7} drops Retry-After; the follow-up kept it.`,
+			).join("\n");
+		const cell = (text: string, archive: boolean): ShapeInput => ({
+			tool: "eval",
+			command: 'print(await archive.transcript("01a2", budget=30000))',
+			text,
+			cwd: "/nonexistent",
+			archive,
+		});
+		const run = (input: ShapeInput) => shape(input, { rank: 0.2 });
+
+		// Past the size an eval cell's output is cut at (~7.8k), under the ~12k a report stays whole up to.
+		expect(transcript(110).length).toBeGreaterThan(7_800);
+		expect(transcript(110).length).toBeLessThan(12_000);
+		expect((await run(cell(transcript(110), true))).text).toBe(transcript(110));
+		expect((await run(cell(transcript(110), false))).steps).toContain("window");
+		expect((await run(cell(transcript(200), true))).steps).toContain("window");
+	});
+
 	it("shows a pull request or issue thread whole up to 12k characters, but cuts a listing and a longer thread", async () => {
 		const thread = (n: number) =>
 			Array.from(
@@ -903,16 +927,20 @@ describe("spotlight shaping", () => {
 		expect(cutGaps(out.text).gaps.length).toBeGreaterThan(0);
 	});
 
-	it("leaves a source read and an ASCII picture whole, but cuts command output of the same size", async () => {
+	it("leaves a whole-file source read and an ASCII picture whole, but cuts a picked range and command output of the same size", async () => {
 		const code = Array.from(
 			{ length: 120 },
 			(_, i) => `    total_${i} = compute_partial(rows[${i}], weights, offset=${i})  # step ${i}`,
 		);
-		const read = readOf("pkg/agg.py", code, { selected: true });
+		const read = readOf("pkg/agg.py", code);
 		const rank = scorer(() => 0.3);
 		const whole = await shape(read, { rank });
 		expect(whole.text).toBe(read.text);
 		expect(whole.steps).toEqual(["none"]);
+		// A range the agent picked is whole only up to ~3k characters: past it, the call's intent picks the lines.
+		const picked = await shape(readOf("pkg/agg.py", code, { selected: true }), { rank });
+		expect(picked.steps).toContain("window");
+		expect(picked.text.length).toBeLessThan(read.text.length / 2);
 		// A kernel source is code too: cut by rank, half of such reads were read back at once.
 		const kernel: ShapeInput = {
 			...read,

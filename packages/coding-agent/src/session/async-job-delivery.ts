@@ -61,6 +61,10 @@ type AsyncResultJobDetails = {
 	status?: AsyncJob["status"];
 	agentId?: string;
 	label?: string;
+	/** What the job was for, in the model's words ({@link AsyncJob.intent}); its receipt's line. */
+	intent?: string;
+	/** A command's exit code. */
+	exitCode?: number;
 	durationMs?: number;
 	/** Source capture metadata belongs to this job, not to the enclosing delivery report. */
 	meta?: OutputMeta;
@@ -196,6 +200,7 @@ export function buildAsyncResultBatchMessage(entries: AsyncResultEntry[]): Custo
 		// that share a prefix would otherwise read the same in the notice that delivers them.
 		const command = entry.job?.type === "bash" ? entry.job.process?.command : undefined;
 		const headerLabel = command === undefined ? entry.job?.label : commandIdentity(command);
+		const exitCode = entry.job?.latestDetails?.exitCode;
 		return {
 			jobId: entry.jobId,
 			agentUrlId,
@@ -206,6 +211,8 @@ export function buildAsyncResultBatchMessage(entries: AsyncResultEntry[]): Custo
 			status: entry.job?.status,
 			agentId: entry.job?.agentId,
 			label: entry.job?.label,
+			intent: entry.job?.intent,
+			exitCode: typeof exitCode === "number" ? exitCode : undefined,
 			headerLabel: headerLabel ? escapeHarnessTags(headerLabel) : undefined,
 			namedByCommand: command !== undefined,
 			durationMs: entry.durationMs,
@@ -227,6 +234,8 @@ export function buildAsyncResultBatchMessage(entries: AsyncResultEntry[]): Custo
 			status: job.status,
 			agentId: job.agentId,
 			label: job.label,
+			...(job.intent ? { intent: job.intent } : {}),
+			...(job.exitCode !== undefined ? { exitCode: job.exitCode } : {}),
 			durationMs: job.durationMs,
 			...(job.meta ? { meta: job.meta } : {}),
 			...(job.structured ? { schema: job.structured } : {}),

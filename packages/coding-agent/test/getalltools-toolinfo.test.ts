@@ -29,20 +29,20 @@ describe("AgentSession.getAllToolInfos", () => {
 		const authStorage = createInMemoryAuthStorage();
 		const sourcePath = tempDir.join("tools", "git.ts");
 		const read = createTool("read");
+		let descriptionReads = 0;
+		const custom = Object.defineProperty(createTool("custom"), "description", {
+			get() {
+				descriptionReads++;
+				return "rendered on read";
+			},
+		});
 		const mcp = (name: string, mcpReadOnlyHint?: boolean) =>
 			Object.assign(createTool(`mcp__mail_${name}`), {
 				mcpServerName: "mail",
 				mcpToolName: name,
 				mcpReadOnlyHint,
 			});
-		const tools = [
-			read,
-			createTool("custom"),
-			createTool("git"),
-			mcp("search", true),
-			mcp("send", false),
-			mcp("archive"),
-		];
+		const tools = [read, custom, createTool("git"), mcp("search", true), mcp("send", false), mcp("archive")];
 		const session = new AgentSession({
 			agent: new Agent({
 				initialState: { model: getBundledModel("openai", "gpt-4o-mini"), systemPrompt: ["test"], tools: [read] },
@@ -65,7 +65,14 @@ describe("AgentSession.getAllToolInfos", () => {
 			} as never,
 		});
 		try {
+			descriptionReads = 0;
 			const byName = new Map(session.getAllToolInfos().map(tool => [tool.name, tool]));
+			// Listing must not render descriptions (eval re-renders its doc on every read).
+			expect(descriptionReads).toBe(0);
+			const customInfo = byName.get("custom")!;
+			expect(customInfo.description).toBe("rendered on read");
+			customInfo.description = "rewritten by an extension";
+			expect(customInfo.description).toBe("rewritten by an extension");
 			expect(byName.get("read")?.sourceInfo.source).toBe("builtin");
 			expect(byName.get("read")).not.toHaveProperty("mcpServerName");
 			expect(byName.get("read")).not.toHaveProperty("mcpReadOnlyHint");

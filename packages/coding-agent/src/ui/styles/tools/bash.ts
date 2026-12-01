@@ -16,7 +16,7 @@ import { highlightCode, renderSpans } from "@oh-my-pi/pi-tui/text/highlight";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import type { ShellVizPresentation, TspCodeProps } from "@oh-my-pi/pi-wire";
-import type { BashStat, BashTerm } from "../../tools/bash";
+import { BASH_CHANGE_KEY, type BashStat, type BashTerm } from "../../tools/bash";
 import type { BashOutputTerm } from "../../tools/bash-output/output";
 import { resultPictures, withoutDrawnPlaceholders } from "./file-common";
 import {
@@ -157,10 +157,13 @@ function paintBash(node: UiNode, cx: PaintContext): Block {
 	}
 
 	const run = node.children()[0];
+	// Tool commands the run invoked lead the output; the files it changed follow it.
 	const cards: string[] = [];
+	const changes: string[] = [];
 	for (const child of run?.children() ?? []) {
 		if ((child.props() as { role?: string }).role !== "omp.tool.bash.command-tool") continue;
-		cards.push(...toolCommandRows(child, cx, frameInner(width), expanded));
+		const rows = toolCommandRows(child, cx, frameInner(width), expanded);
+		(child.key()?.startsWith(BASH_CHANGE_KEY) ? changes : cards).push(...rows);
 	}
 	// Images the block draws as pictures under the card leave their placeholders out of the output.
 	const outputNode = run?.children().find(child => child.key() === "output");
@@ -201,6 +204,7 @@ function paintBash(node: UiNode, cx: PaintContext): Block {
 					...((term.sole || printed.trim().length > 0) && shown.length === 0
 						? []
 						: [{ label: theme.fg("toolTitle", "Output"), lines: shown }]),
+					...(changes.length > 0 ? [{ lines: changes }] : []),
 				],
 				foot: stats.length > 0 ? stats.join(theme.fg("dim", theme.symbols.symbol("sep.dot"))) : undefined,
 				border,

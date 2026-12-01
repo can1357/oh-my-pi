@@ -285,6 +285,11 @@ export const ProcessStatus = {
 	Running: "running",
 	Exited: "exited",
 };
+export const ShellAccess = {
+	Read: "read",
+	Write: "write",
+	Execute: "execute",
+};
 export const ShellFsFileType = {
 	File: "file",
 	Dir: "dir",
