@@ -17,6 +17,7 @@
 
 ### Changed
 
+- In Tern, clicking an agent's name in the conversation opens its chat, with the tray's Main bar to go back, instead of unfolding it at its task card far up the transcript
 - A pasted or dropped image or video shows its chip at once, with a spinner and a progress bar while it loads, instead of holding your typing until it is ready; Enter waits for it and sends it attached
 - The linux-x64 standalone binary is smaller: it embeds one native addon instead of separate AVX2 and baseline builds.
 - Auto-QA reports now strip emails, UUIDs, tokens, URL credentials, IP and MAC addresses, long opaque IDs, and `local://` names before they are stored or sent

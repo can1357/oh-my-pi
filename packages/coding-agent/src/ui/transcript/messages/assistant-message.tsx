@@ -565,8 +565,8 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 			term={() => ({ thinkingDots: thinkingDots() })}
 			onAction={(act, event) => {
 				if (act === "fleet.thread") {
-					// A mention chip in the prose: open that item's thread.
-					if (event.value) model.fleet?.openThread(event.value);
+					// A mention chip in the prose: open that item.
+					if (event.value) model.fleet?.openMention(event.value);
 				} else if (act === "copy-error") {
 					const part = parts().get("error");
 					if (part?.kind === "error" && part.error.kind === "failed") model.onAction?.(act, part.error.text);

@@ -991,7 +991,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (!ref) return;
 		switch (name) {
 			case "fleet.thread":
-				this.#tray.act("tray.thread", ref);
+				this.#tray.act("fleet.thread", ref);
 				return;
 			case "agent.steer":
 				this.#steerAgent(ref);

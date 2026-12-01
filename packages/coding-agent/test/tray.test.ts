@@ -787,6 +787,25 @@ describe("TrayFeed", () => {
 		expect(host.showJobsSheet).toHaveBeenCalledTimes(2);
 	});
 
+	it("opens a mentioned agent's chat; a mentioned job or agent with no chat unfolds its thread", () => {
+		const f = seeded();
+		f.refs.push({ ...ref("Advisor", "idle", 1), kind: "advisor" });
+		f.unopenable.add("Advisor");
+		const { host, tray } = setup(f);
+		tray.describe();
+
+		tray.act("tray.peek", "Scout");
+		tray.act("fleet.thread", "Scout");
+		expect(host.focusAgent.mock.calls).toEqual([["Scout"]]);
+		expect(host.openThread).not.toHaveBeenCalled();
+		expect(prop(tray.describe(), "peek")).toBeUndefined();
+
+		tray.act("fleet.thread", "bg_1");
+		tray.act("fleet.thread", "Advisor");
+		expect(host.openThread.mock.calls.map(call => call[0])).toEqual(["bg_1", "Advisor"]);
+		expect(host.focusAgent).toHaveBeenCalledTimes(1);
+	});
+
 	it("drops the closer look when its card goes, and ignores a peek at no card", () => {
 		const f = seeded();
 		const { tray } = setup(f);
