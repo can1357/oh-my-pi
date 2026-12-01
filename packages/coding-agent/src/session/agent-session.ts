@@ -457,7 +457,13 @@ import {
 	type ToolExecutionStartData,
 } from "./exit-diagnostics";
 import { IdleMaintenance, type IdleMaintenanceOptions } from "./idle-maintenance";
-import { IrcBridge, type IrcBridgeHost } from "./irc-bridge";
+import {
+	commitRecordReceipts,
+	discardRecordReceipts,
+	IrcBridge,
+	type IrcBridgeHost,
+	type PendingIrc,
+} from "./irc-bridge";
 import {
 	buildLaunchCompletionBatchMessage,
 	isLaunchCompletionOwner,
@@ -719,6 +725,8 @@ const POST_PROMPT_DRAIN_TIMEOUT_MS = 5_000;
  */
 const IDLE_DELIVERY_WINDOW_MS = 1_000;
 const AGENT_START_POLICY_MAX_ATTEMPTS = 3;
+/** Why a background delivery's receipt is discarded when a session transition drops its record unwritten. */
+const RECORDS_LEFT_WITH_SESSION = "The session the record was sent to was replaced before it reached the transcript";
 /**
  * How long the first turn waits for deferred UI/RPC MCP startup (the sdk's startup barrier
  * uses it too): covers the 250ms startup window, config load, and servers that connect soon
@@ -1478,9 +1486,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#commandAbortControllers = new Set<AbortController>();
 	#queuedMessageDrainBlocked = false;
 	/**
-	 * The system prompt override the latest {@link #prepareAgentStart} committed (undefined when it committed none),
-	 * unset until this process prepared a run: a batch of agent messages continues that run while the agent still sends
-	 * what it committed.
+	 * The system prompt override the latest {@link #prepareAgentStart} committed (undefined when it committed none), for
+	 * the run in progress: a batch of agent messages continues that run while the agent still sends what it committed.
+	 * A run's end and a session transition unset it, so a batch that starts a later run is prepared for that run.
 	 */
 	#preparedRun: { systemPrompt: string[] | undefined } | undefined;
 	#queueDrainPauseDepth = 0;
@@ -1945,12 +1953,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  context and notifies event listeners — #persistMessageEnd handles custom-role persistence
 	 *  (sessionManager.appendCustomMessageEntry) from that event, and a displayable custom aside that
 	 *  went stranded mid-stream gets the message_end its sender's rebuild-skip decision expects
-	 *  (extension-ui-controller's #applyCustomMessageDisplay), matching IrcBridge.flushPending(). */
+	 *  (extension-ui-controller's #applyCustomMessageDisplay), matching IrcBridge.flushPending(). A
+	 *  background delivery's receipt settles here, where its record reaches the transcript. */
 	#recordWithoutTurn(records: readonly AgentMessage[]): void {
 		for (const record of records) {
 			this.agent.emitExternalEvent({ type: "message_start", message: record });
 			this.agent.emitExternalEvent({ type: "message_end", message: record });
+			commitRecordReceipts([record]);
 		}
+	}
+
+	/** Discards the receipt of a background delivery among the IRC records a committed session transition dropped:
+	 *  they never reach the transcript. */
+	#discardIrcReceipts(dropped: PendingIrc): void {
+		discardRecordReceipts(
+			[...dropped.interrupts, ...dropped.asides, ...dropped.deferredWakes, ...dropped.idleWakes],
+			new Error(RECORDS_LEFT_WITH_SESSION),
+		);
 	}
 
 	/** Draw and save the rows kept out of context that a live run queued (see {@link #pendingExcludedRows}). */
@@ -2150,9 +2169,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						this.#sessionGeneration !== sessionGeneration &&
 						(await this.#sessionGenerationChanged(sessionGeneration))
 					) {
+						discardRecordReceipts(wakeRecords, new Error(RECORDS_LEFT_WITH_SESSION));
 						return;
 					}
-					if (this.#isDisposed) return;
+					if (this.#isDisposed) {
+						discardRecordReceipts(wakeRecords, new Error("Session disposed before the records reached it"));
+						return;
+					}
 					if (this.hasAdmittedSubmission) {
 						// Input admitted during the compaction goes first. Prompt setup folds pending IRC
 						// into its turn; whatever is still pending once it settles wakes as usual.
@@ -2247,6 +2270,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					(await this.#sessionGenerationChanged(sessionGeneration))
 				) {
 					logger.debug("IRC wake turn dropped with its session");
+					discardRecordReceipts(records, new Error(RECORDS_LEFT_WITH_SESSION));
 					return;
 				}
 				// Synchronous ownership check, atomic with the dispatch below:
@@ -2306,6 +2330,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 				turnError = error;
 				logger.warn("IRC wake turn failed", { error: String(error) });
+				// A record the failed turn never wrote to the transcript is discarded; one it wrote settled there.
+				discardRecordReceipts(records, toError(error));
 			})
 			.finally(async () => {
 				this.#setupAbortControllers.delete(setupAbort);
@@ -3042,8 +3068,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// The turn applies the extensions' system prompt, as every run start does. The flush's signal ends the
 					// preparation when abort() cancels the flush, which it waits for. A run that started during the
 					// preparation keeps its own system prompt and takes the deliveries as asides, as it does an IRC
-					// wake's records, so a delivery with no receipt is not lost. An abort during the preparation folds
-					// them into context as the interrupt above does, unless the transcript they were sent to was replaced.
+					// wake's records, so a delivery with no receipt is not lost; a receipt settles where the aside reaches
+					// the transcript, or is discarded with it by a transition that clears it first. An abort during the
+					// preparation folds them into context as the interrupt above does, unless the transcript they were
+					// sent to was replaced.
 					const sessionGeneration = this.#sessionGeneration;
 					const preparation = await this.#prepareAgentStart(
 						first,
@@ -3056,10 +3084,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					);
 					if (this.#sessionGeneration === sessionGeneration && this.agent.state.isStreaming) {
 						this.#irc.queueAside(messages);
-						return;
+						return "deferred";
 					}
 					if (preparation.commit() === undefined) {
-						if (!(await this.#sessionGenerationChanged(sessionGeneration))) this.#recordWithoutTurn(messages);
+						if (await this.#sessionGenerationChanged(sessionGeneration)) {
+							discardRecordReceipts(messages, new Error(RECORDS_LEFT_WITH_SESSION));
+						} else {
+							this.#recordWithoutTurn(messages);
+						}
 						return;
 					}
 					prepared = true;
@@ -5463,8 +5495,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const eventPromptGeneration = this.#promptGeneration;
 		// Snapshot before any await: a loop end routed after a newer loop started is folded into the run.
 		const loopEpoch = this.#runEpoch;
-		if (event.type === "agent_end" && this.#activeAgentContinue) {
-			this.#activeAgentContinue.turnEnded = true;
+		if (event.type === "agent_end") {
+			if (this.#activeAgentContinue) this.#activeAgentContinue.turnEnded = true;
+			// What the run's preparation committed ends with it: a batch of agent messages that starts a later run is
+			// prepared for that run, with the handlers' answer of that moment.
+			this.#preparedRun = undefined;
 		}
 		// A fresh run supersedes the previously settled (and pruned) refusal
 		// turn: state-based lookups take over again.
@@ -8133,7 +8168,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// The cleared context is a new transcript: an aside or held message captured for the old one drops
 		// its record instead of landing here (mirrors newSession()).
 		this.#sessionGeneration++;
-		this.#irc.drainIdleWakes();
+		// An IRC wake held for the delivery window was sent to the old transcript: it never reaches it.
+		discardRecordReceipts(this.#irc.drainIdleWakes(), new Error(RECORDS_LEFT_WITH_SESSION));
+		// Nothing a run prepared for the old transcript carries over into the cleared one.
+		this.#preparedRun = undefined;
 		this.#pendingNextTurnMessages = [];
 		this.#pendingExcludedRows = [];
 		this.#experimentalContextNotesReminder = undefined;
@@ -10525,8 +10563,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Queue ownership belongs to Agent; only actual user deliveries refresh submission policy. Agent messages alone
-	 * continue a run already prepared, under what its preparation committed; a batch of them that would start a run under
-	 * any other system prompt (no run prepared yet in this process, or the base rebuilt since) is prepared as a wake.
+	 * continue the run in progress under what its preparation committed. A batch of them is prepared as a wake when no
+	 * preparation set up the run it lands in (a batch that starts a run, since a run's end clears {@link #preparedRun}),
+	 * or when a base prompt replaced that run's override since.
 	 */
 	#prepareQueuedUserMessages = (
 		messages: readonly AgentMessage[],
@@ -13765,7 +13804,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Abort can put claimed input back on the queues. Drop it after settlement,
 			// while nothing can start a continuation, and invalidate deliveries still in preparation.
 			this.#sessionGeneration++;
-			this.#irc.clearPending();
+			this.#discardIrcReceipts(this.#irc.clearPending());
 			this.#pendingNextTurnMessages = [];
 			this.#scheduledHiddenNextTurnGeneration = undefined;
 			this.#releaseQueuedTtsrReservations();
@@ -14020,8 +14059,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// the first ordinary prompt's IrcBridge.flushPending(). Bump #sessionGeneration in
 			// the same breath so an aside-queueing call still awaiting normalization for the
 			// outgoing session also drops its record instead of landing in this new one.
-			this.#irc.clearPending();
+			this.#discardIrcReceipts(this.#irc.clearPending());
 			this.#sessionGeneration++;
+			// The run the abort above ended did so while the agent was disconnected, so its end left what it
+			// prepared behind: a batch of agent messages in the new session gets a preparation of its own.
+			this.#preparedRun = undefined;
 			this.#scheduledHiddenNextTurnGeneration = undefined;
 			this.#queuedMessageDrainBlocked = false;
 			this.#usagePreflightReadyForNextModelCall = false;
@@ -15898,6 +15940,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const previousSessionGenerationSettled = this.#sessionGenerationSettled;
 		this.#sessionGenerationSettled = generationSettled.promise;
 		this.#pendingNextTurnMessages = [];
+		// As in newSession: the run the abort above ended left what it prepared behind, and a rollback restores no run.
+		this.#preparedRun = undefined;
 		this.#pendingExcludedRows = [];
 		this.#scheduledHiddenNextTurnGeneration = undefined;
 		this.#queuedMessageDrainBlocked = false;
@@ -16125,6 +16169,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			generationSettled.resolve();
 			this.#sessionGenerationSettled = previousSessionGenerationSettled;
+			// Past the rollback window: the records this switch cleared are not coming back, so discard the receipt
+			// of a background delivery among them, as newSession does. Before this point a rollback restores them.
+			this.#discardIrcReceipts(previousIrcPending);
 			if (modelFallbackWarning) {
 				if (options?.onModelFallback) options.onModelFallback(modelFallbackWarning);
 				else this.emitNotice("warning", modelFallbackWarning);

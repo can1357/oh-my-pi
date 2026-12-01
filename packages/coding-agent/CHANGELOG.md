@@ -8,7 +8,7 @@
 
 ### Changed
 
-- `before_agent_start` also fires, with `reason: "wake"` and an empty `prompt`, before a run that a message starts rather than a prompt: an agent-attributed custom message sent with `triggerTurn`, an IRC wake, a background result such as an async job's, or a batch of agent messages that starts a run under a system prompt no preparation committed (none ran yet in the process, or the base prompt was rebuilt since). Its `systemPrompt` applies to that run and its `message` is ignored; an interrupt stops waiting for handlers still pending ([#21222](https://github.com/can1357/oh-my-pi/pull/21222) by [@sjawhar](https://github.com/sjawhar))
+- `before_agent_start` also fires, with `reason: "wake"` and an empty `prompt`, before a run that a message starts rather than a prompt: an agent-attributed custom message sent with `triggerTurn`, an IRC wake, a background result such as an async job's, or a batch of agent messages that starts a run (a run's preparation ends with that run and with `/new`, so such a batch never reuses an earlier run's answer). Its `systemPrompt` applies to that run and its `message` is ignored; an interrupt stops waiting for handlers still pending ([#21222](https://github.com/can1357/oh-my-pi/pull/21222) by [@sjawhar](https://github.com/sjawhar))
 
 ### Fixed
 

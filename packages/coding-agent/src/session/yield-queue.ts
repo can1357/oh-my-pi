@@ -18,8 +18,12 @@ export interface YieldDispatcher<P> {
 export interface YieldQueueOptions {
 	isStreaming: () => boolean;
 	injectStreaming?(msg: AgentMessage): void;
-	/** `signal` is the idle flush's: it cancels work the injection awaits before its turn starts. */
-	injectIdle(messages: AgentMessage[], signal?: AbortSignal): Promise<void>;
+	/**
+	 * Delivers `messages` while no run streams; `signal` is the idle flush's: it cancels work the injection awaits before
+	 * its turn starts. Their receipts settle when it returns, unless it returns `"deferred"`: it then handed them to a
+	 * path that writes them to the transcript later, and each one's commit or discard hook settles its receipt there.
+	 */
+	injectIdle(messages: AgentMessage[], signal?: AbortSignal): Promise<void | "deferred">;
 	/** `run` takes the signal of the task the host runs it in. */
 	scheduleIdleFlush(run: (signal?: AbortSignal) => Promise<void>): void;
 }
@@ -154,8 +158,8 @@ export class YieldQueue {
 			const delivery = this.takeIdle();
 			if (delivery.messages.length === 0) return;
 			try {
-				await this.#options.injectIdle(delivery.messages, signal);
-				delivery.commit();
+				const injection = await this.#options.injectIdle(delivery.messages, signal);
+				if (injection !== "deferred") delivery.commit();
 			} catch (error) {
 				delivery.discard(toError(error));
 				logger.warn("Yield queue idle dispatch failed", { error: errorMessage(error) });
