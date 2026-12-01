@@ -918,8 +918,8 @@ fn kill_refusal(targets: usize, spared: usize) -> Option<String> {
 /// A zombie has exited, so no signal has an effect on it. Under `-f` a process
 /// with no argument that is not empty (a zombie, a process in the middle of
 /// `exec` or of its exit, a Linux kernel thread, a Windows process whose
-/// command line reads as empty) is one the pattern cannot be checked against,
-/// so `-f` not matching it says nothing of what the criteria spare.
+/// command line reads as empty) has no command line for the pattern to check,
+/// so whether `-f` selects it says nothing of what the criteria spare.
 fn guard_counts(zombie: bool, args: Option<&[String]>) -> bool {
 	!zombie && args.is_none_or(|args| args.iter().any(|arg| !arg.is_empty()))
 }
@@ -995,8 +995,8 @@ fn select_processes(
 		if forbidden.contains(&process.pid()) {
 			continue;
 		}
-		// Read once under `-f`: the patterns match its arguments joined, and the
-		// guard asks whether any of them is not empty ([`guard_counts`]).
+		// Read once under `-f`: both the subject the patterns match and the guard
+		// ([`guard_counts`]) read these arguments.
 		let args = (options.full && (guard || !patterns.is_empty())).then(|| process.args());
 		let pattern_matches = patterns.is_empty() || {
 			let subject = match &args {
@@ -1127,11 +1127,12 @@ mod tests {
 		assert!(!guard_counts(true, Some(&[])));
 		assert!(!guard_counts(true, Some(&["sleep 5".to_owned()])));
 		// A live process without arguments (in the middle of `exec` or of its
-		// exit, or a kernel thread): `-f` cannot check it, its name can.
+		// exit, or a kernel thread): under `-f` it has no command line to check;
+		// without `-f` it is counted.
 		assert!(!guard_counts(false, Some(&[])));
 		assert!(guard_counts(false, None));
 		// A live process whose command line reads as empty, as Windows can
-		// report: `-f` cannot check it either.
+		// report: it has no command line for `-f` to check either.
 		assert!(!guard_counts(false, Some(&[String::new()])));
 		// A live process with arguments, which `-f` checks.
 		assert!(guard_counts(false, Some(&["sleep".to_owned(), "5".to_owned()])));
