@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `cmd > fifo` in the embedded shell hanging under gVisor before release-20261116.0 (such as GKE Sandbox) when a reader opened the FIFO at the same moment: the reader got end of file, and the writer waited for a reader forever.
+
 ## [19.4.1] - 2026-12-01
 
 ### Breaking Changes
