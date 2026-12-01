@@ -1,15 +1,7 @@
 import { expect, test } from "bun:test";
 import { highlightSpans } from "@oh-my-pi/pi-tui/text/highlight";
-import { bashArgvOutputFormat } from "../../../../src/ui/tools/bash-output/classify";
 import { JSON_LINES_OUTPUT, JSON_OUTPUT } from "../../../../src/ui/tools/bash-output/json";
 import { styledBashOutput } from "../../../../src/ui/tools/bash-output/style";
-
-test("jq treats a raw-output flag as data only inside an argument or after --", () => {
-	expect(bashArgvOutputFormat(["jq", "--arg", "v", "-r", "."])).toEqual(JSON_OUTPUT);
-	expect(bashArgvOutputFormat(["jq", ".", "--", "-r"])).toEqual(JSON_OUTPUT);
-	expect(bashArgvOutputFormat(["jq", "-cr", "."])).toBeUndefined();
-	expect(bashArgvOutputFormat(["jq", ".", "--arg", "v"])).toBeUndefined();
-});
 
 test("JSONL styles complete container records but leaves malformed and scalar records plain", () => {
 	const valid = '\t{"":["]", ""]} ';

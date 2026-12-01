@@ -35,6 +35,7 @@ function journal(chunks: (string | { stderr: string })[], settled = false): Shel
 			},
 		],
 		history,
+		formats: [{ command: visit.command, fmt: "file:ts" }],
 		...(settled ? { status: 0 } : {}),
 	};
 }
@@ -81,6 +82,7 @@ test("two visits writing the same language on stdout do not share ownership of a
 		trace.t_ns = seq;
 		trace.history!.push({ ...event, seq, t_ns: seq, command: { ...event.command!, seq: 2 } });
 	}
+	trace.formats!.push({ command: { run: 0, vpid: 2, seq: 2 }, fmt: "file:ts" });
 	expect(tracedBashOutput(trace, "a\nmixed\nz")).toEqual({
 		kind: "traced",
 		ranges: [

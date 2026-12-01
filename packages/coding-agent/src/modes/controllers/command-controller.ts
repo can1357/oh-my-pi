@@ -98,7 +98,7 @@ import { formatAiuCredits } from "../../session/aiu-billing";
 import { formatRemainingOnlyTotal, isUsedOnlyAbsoluteAmount } from "../../slash-commands/helpers/usage-amounts";
 import type { UnavailableUsageAccount } from "../view-model/overlays/usage-dashboard";
 
-import { cfgTerminalShowImages } from "../settings";
+import { cfgDisplayShellVisualization, cfgTerminalShowImages } from "../settings";
 import { cfgProviderAppendOnlyContext } from "../../session/settings";
 import { cfgShareRedactSecrets, cfgShareServerUrl, cfgShareStore } from "../../commands/settings";
 import { flagConsumesValue, restartArgv } from "../../cli/flag-tables";
@@ -1987,6 +1987,7 @@ export class CommandController {
 				excludeFromContext,
 				onRecorded: message => presentation.record(message),
 				useUserShell: true,
+				trace: cfgDisplayShellVisualization.get(this.ctx.settings),
 				// User-shell zsh/fish `!` commands run on a headless PTY; raw
 				// bytes render through the run's vterm replay (color-safe).
 				pty: {
@@ -2011,6 +2012,7 @@ export class CommandController {
 				minimized: result.minimized,
 				images: result.images,
 				showImages: cfgTerminalShowImages.get(this.ctx.settings),
+				trace: result.trace,
 			});
 			try {
 				if (shouldPersistCwd) return await this.#applyBashResultCwd(result);

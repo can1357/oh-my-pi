@@ -1474,6 +1474,7 @@
 					"properties": {},
 					"additionalProperties": {}
 				},
+				"trace": {},
 				"excludeFromContext": {
 					"type": "boolean"
 				}

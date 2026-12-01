@@ -106,6 +106,14 @@ export interface ShellTraceNode {
 	end_seq?: number;
 }
 
+/** The highlighter for what one command prints, decided by the shell from the expanded argv of every
+ * stage in the pipeline invocation it ran in: `diff`, `json`, `markdown`, `file:<ext>`, `numbered` or
+ * `numbered:<ext>`. */
+export interface ShellTraceCommandFormat {
+	command: ShellTraceCommandTag;
+	fmt: string;
+}
+
 /** One compiled unit (a top-level command, or an eval/function body). */
 export interface ShellTraceUnit {
 	/** Byte offset of the unit inside `script`; absent when the unit is not part of the script. */
@@ -237,6 +245,8 @@ export interface ShellTrace {
 	history?: ShellTraceHistoryEvent[];
 	/** True when any replay record or output byte was evicted. */
 	historyTruncated?: boolean;
+	/** Output formats of the commands whose pipeline invocation fully expanded; absent means plain. */
+	formats?: ShellTraceCommandFormat[];
 	/** The last ≤ 8 diagnostics. */
 	diags?: ShellTraceDiag[];
 }
@@ -472,6 +482,13 @@ export function isShellTrace(value: unknown): value is ShellTrace {
 				items.every((item: unknown) => record(item) && string(item.code) && bytes(item.message)),
 		) &&
 		optional(value, "history", items => Array.isArray(items) && items.every(historyEntry)) &&
-		optional(value, "historyTruncated", boolean)
+		optional(value, "historyTruncated", boolean) &&
+		optional(
+			value,
+			"formats",
+			items =>
+				Array.isArray(items) &&
+				items.every((item: unknown) => record(item) && commandTag(item.command) && string(item.fmt)),
+		)
 	);
 }

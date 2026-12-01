@@ -2,10 +2,10 @@ import { highlightSpans } from "@oh-my-pi/pi-tui/text/highlight";
 import type { TspSpan, TspText } from "@oh-my-pi/pi-wire";
 import { COLUMN_ELLIPSIS } from "../../../tools/streaming-output";
 import { styleLspRows } from "../lsp-output";
-import { gitBlobFormat, styleGitRows } from "./git";
+import { styleGitRows } from "./git";
 import { leadingJsonSpans, styleJsonRows } from "./json";
-import { bashListRow } from "./list";
-import { searchedDirectory, styleSearchRows } from "./search";
+import { styleListRows } from "./list";
+import { styleSearchRows } from "./search";
 import type { BashDisplayFormat, BashRowFormat } from "./trace";
 
 const TERMINAL_CONTROL = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]|\r(?!\n)/;
@@ -46,7 +46,6 @@ function styleBashRows(
 		} else if (source.kind === "lsp") {
 			styleLspRows(lines, rows, first, end, start);
 		} else if (source.kind === "lines") {
-			if (source.operand && searchedDirectory(lines, first, end, source.operand)) return;
 			for (let i = start; i < end; i++) rows[i] = highlightSpans(lines[i]!, source.language)[0]!;
 		} else if (source.kind === "git") {
 			styleGitRows(lines, rows, first, end, start, source, columnCut);
@@ -54,17 +53,11 @@ function styleBashRows(
 			styleJsonRows(lines, rows, first, end, start, source);
 		} else if (source.kind === "numbered") {
 			styleSearchRows(lines, rows, first, end, start, source);
-		} else if (source.kind !== "git-blob") {
-			for (let i = start; i < end; i++) rows[i] = bashListRow(lines[i]!, source);
+		} else {
+			styleListRows(lines, rows, first, end, start, source);
 		}
 	};
 	const styleRange = (first: number, end: number, source: BashRowFormat) => {
-		// A blob's tree heading is the range's first row, cut or not.
-		if (typeof source === "object" && source.kind === "git-blob") {
-			const blob = gitBlobFormat(source, lines[first]!);
-			if (!blob) return;
-			source = blob;
-		}
 		let start = first;
 		// A patch counts a cut row toward its hunk and handles it there.
 		if (columnCut && !(typeof source === "object" && source.kind === "git" && source.view === "patch")) {

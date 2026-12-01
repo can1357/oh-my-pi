@@ -7,6 +7,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { afterAll, describe, expect, test } from "bun:test";
+import { RunTrace, Shell } from "@oh-my-pi/pi-natives";
 import { createRoot, isUiNode } from "@oh-my-pi/pi-tui";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { cellRow, firstCellDiff } from "@oh-my-pi/pi-tui/testing/cells";
@@ -22,6 +23,8 @@ import {
 import { highlightSpans } from "@oh-my-pi/pi-tui/text/highlight";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { isShellTrace } from "@oh-my-pi/pi-wire";
 import type { BashOutputTerm } from "../../../src/ui/tools/bash-output/output";
 import "../../../src/ui/styles/transcript/exec-run";
 import { type ExecCompletion, ExecRun, ExecRunBlock } from "../../../src/ui/transcript/exec-run";
@@ -184,6 +187,28 @@ if (!Bun.env.PI_UI_SCREEN_RUNNER) {
 		expect(cellRow(red)[Bun.stripANSI(red).indexOf("[false]")]?.fg).toBe("p1");
 	});
 
+	test("a traced compound command colors each part by its own writer", async () => {
+		await using dir = await TempDir.create("@omp-exec-trace-");
+		await Bun.write(dir.join("a.ts"), "const answer = 1;\n");
+		await Bun.write(dir.join("b.py"), "def answer():\n");
+		const command = `cd ${JSON.stringify(dir.path())} && echo notice; for f in a.ts b.py; do cat $f; done`;
+		const trace = new RunTrace(command);
+		let output = "";
+		await new Shell().run({ command, cwd: dir.path(), trace }, (_err, chunk) => {
+			output += chunk;
+		});
+		const snapshot: unknown = JSON.parse(trace.snapshot());
+		if (!isShellTrace(snapshot)) throw new Error("invalid native trace");
+		const run = new ExecRun({ kind: "bash", source: command });
+		run.setComplete(0, false, { output, trace: snapshot });
+		const theme = loadThemeSync("dark");
+		const rows = paintNode(staticEnvironment(theme), runView(run).tree, 80).rows;
+		const row = (text: string) => rows.find(line => Bun.stripANSI(line).includes(text)) ?? "";
+		expect(row("const answer")).toContain(theme.fgSgr("syntaxKeyword"));
+		expect(row("def answer")).toContain(theme.fgSgr("syntaxKeyword"));
+		expect(row("notice")).not.toContain(theme.fgSgr("syntaxKeyword"));
+	});
+
 	test("a user search keeps only source colored after filtering and clipping numbered matches", () => {
 		const run = new ExecRun({
 			kind: "bash",
@@ -198,17 +223,6 @@ if (!Bun.env.PI_UI_SCREEN_RUNNER) {
 		if (!match) throw new Error("missing search result");
 		expect(match).toContain(theme.fgSgr("syntaxKeyword"));
 		expect(match.indexOf("17:")).toBeLessThan(match.indexOf(theme.fgSgr("syntaxKeyword")));
-	});
-
-	test("a git show of a tree prints its listing plain; a blob draws as code", () => {
-		for (const [output, kind] of [
-			["tree HEAD:src.ts\n\na.py\nlib/", "ansi"],
-			["export const a = 1;", "code"],
-		] as const) {
-			const run = new ExecRun({ kind: "bash", source: "git show HEAD:src.ts" });
-			run.setComplete(0, false, { output });
-			expect(runView(run).output()?.kind, output).toBe(kind);
-		}
 	});
 
 	test("controls are detected before sanitation; only plain PTY replay can be highlighted", async () => {

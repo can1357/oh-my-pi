@@ -107,8 +107,6 @@ test("a native batch colors each reader’s source, not mixed rows or output fro
 		'for file in redirected.ts; do cat "$file"; done 2>&1',
 		"grep -n -A1 '^def' beta.py | head -2",
 		"sed -n '1p' beta.py | grep -nv SKIP | cut -c1-12 | tail -1 | cat",
-		"grep -l '^def' alpha.ts beta.py | head -1",
-		"grep -Hc '^def' beta.py",
 	].join("; ");
 	const { text, snapshot } = await run(command, dir);
 	const displayed = text.replaceAll("\r\n", "\n");
@@ -126,8 +124,6 @@ test("a native batch colors each reader’s source, not mixed rows or output fro
 		expect(colors(rows, `1:${py}`)[2]).toBe(keyword);
 		expect(colors(rows, "2-    pass")[6]).toBe(keyword);
 		expect(colors(rows, "1:def answer")[2]).toBe(keyword);
-		expect(colors(rows, "beta.py")[0]).toBe(tokenColor("customMessageLabel"));
-		expect(colors(rows, "beta.py:1")[8]).toBe(tokenColor("accent"));
 
 		call.updateResult({ content: [{ type: "text", text: displayed.replace("café", "cafe") }] }, false);
 		expect(findChild(tree, "output")?.kind).toBe("ansi");
