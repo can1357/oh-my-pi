@@ -567,6 +567,24 @@ describe("AsyncJobManager", () => {
 		expect(manager.hasPendingDeliveries()).toBe(false);
 	});
 
+	test("filters evicted jobs by an explicitly undefined owner", () => {
+		const manager = new AsyncJobManager({});
+		manager.publishCompleted("task", "unowned", { text: "done" }, { id: "unowned" });
+		manager.publishCompleted("task", "owned", { text: "done" }, { id: "owned", ownerId: "Main" });
+		manager.evictCompletedJobs();
+
+		expect(manager.getEvictedJob("unowned", { ownerId: undefined })?.id).toBe("unowned");
+		expect(manager.getEvictedJob("owned", { ownerId: undefined })).toBeUndefined();
+		expect(manager.getEvictedJobs({ ownerId: undefined }).map(record => record.id)).toEqual(["unowned"]);
+		expect(manager.getEvictedJob("owned", { ownerId: "Main" })?.id).toBe("owned");
+		expect(
+			manager
+				.getEvictedJobs()
+				.map(record => record.id)
+				.sort(),
+		).toEqual(["owned", "unowned"]);
+	});
+
 	test("starts queued deliveries while an earlier sink receipt is pending", async () => {
 		const releaseDeliveries = Promise.withResolvers<void>();
 		const started: string[] = [];
