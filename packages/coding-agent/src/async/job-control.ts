@@ -17,6 +17,7 @@ import {
 
 import { renderStructuredJson, structuredStatusLabel, taskAgentHandles } from "../session/async-job-delivery";
 import { AGENT_KILL_LABEL, type InterruptReason } from "../session/messages";
+import { getLiveExternalAgent } from "../task/runtime/live-handles";
 import type { StructuredSubagentOutput } from "../task/task-details";
 import { parseConfiguredThinkingLevel } from "../thinking/levels";
 
@@ -650,6 +651,23 @@ export async function cancelAgentRegistration(
 	}
 	if (ref.parentId !== ownerId) {
 		return { id, status: "not_found", message: `Agent ${id} was not spawned by you and cannot be cancelled.` };
+	}
+	const external = getLiveExternalAgent(id);
+	if (external) {
+		try {
+			await external.dispose(reason);
+		} catch (error) {
+			return {
+				id,
+				status: "already_completed",
+				message: `External agent ${id} could not be fully cancelled: ${error instanceof Error ? error.message : String(error)}.`,
+			};
+		}
+		return {
+			id,
+			status: "cancelled",
+			message: `Killed external agent ${id}; its transcript stays at history://${id}.`,
+		};
 	}
 	const lifecycle = session.agentLifecycle?.();
 	try {

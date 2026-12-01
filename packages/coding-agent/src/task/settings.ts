@@ -747,3 +747,153 @@ export const cfgTaskShowResolvedModelBadge = register({
 	},
 });
 effect(cfgTaskShowResolvedModelBadge, setFeedModelBadgeEnabled);
+
+// ═══════════════════════════════════════════════════════════════════════════
+// External task runtimes
+// ═══════════════════════════════════════════════════════════════════════════
+
+/** One `task.runtimes` entry: a registered runtime id plus its opaque options. */
+export interface TaskRuntimeProfileConfig {
+	/** Registered runtime id (`omp` built-in or an extension-registered external id). */
+	type: string;
+	/** Default opaque remote model selector; never resolved through OMP's ModelRegistry. */
+	defaultModel?: string;
+	/** Runtime-specific configuration, passed through untouched. */
+	options?: Record<string, unknown>;
+}
+
+/** `task.agentRuntimeOverrides` entry: a profile/runtime name, or an explicit pair. */
+export type TaskAgentRuntimeOverride = string | { runtime: string; model?: string };
+
+const PROFILE_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const PROFILE_FIELDS = new Set(["type", "defaultModel", "options"]);
+
+/**
+ * Validate and normalize `task.runtimes`.
+ *
+ * Unknown keys are rejected instead of ignored: a typo in a profile must not
+ * silently fall back to another runtime. Executable configuration belongs in
+ * `options`, owned by the registered runtime.
+ */
+export function normalizeTaskRuntimeProfiles(value: unknown): Record<string, TaskRuntimeProfileConfig> {
+	const profiles: Record<string, TaskRuntimeProfileConfig> = {};
+	if (value === undefined || value === null) return profiles;
+	if (typeof value !== "object" || Array.isArray(value)) {
+		throw new Error(
+			`Invalid task.runtimes: expected a map of profile name to { type, defaultModel?, options? }, got ${Array.isArray(value) ? "an array" : `a ${typeof value}`}.`,
+		);
+	}
+	for (const [name, raw] of Object.entries(value as Record<string, unknown>)) {
+		if (!PROFILE_NAME_PATTERN.test(name)) {
+			throw new Error(
+				`Invalid task.runtimes profile name "${name}": use letters, digits, ".", "_" or "-" starting with a letter or digit.`,
+			);
+		}
+		if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+			throw new Error(`Invalid task.runtimes.${name}: expected an object with a "type" field.`);
+		}
+		for (const key of Object.keys(raw)) {
+			if (!PROFILE_FIELDS.has(key)) {
+				throw new Error(
+					`Invalid task.runtimes.${name}.${key}: unknown field. Use type/defaultModel/options; runtime-specific configuration belongs under options.`,
+				);
+			}
+		}
+		const type = (raw as Record<string, unknown>).type;
+		if (typeof type !== "string" || type.trim().length === 0) {
+			throw new Error(`Invalid task.runtimes.${name}.type: expected a registered runtime id.`);
+		}
+		const defaultModel = (raw as Record<string, unknown>).defaultModel;
+		if (defaultModel !== undefined && (typeof defaultModel !== "string" || defaultModel.trim().length === 0)) {
+			throw new Error(`Invalid task.runtimes.${name}.defaultModel: expected a non-empty string.`);
+		}
+		const options = (raw as Record<string, unknown>).options;
+		if (options !== undefined && (typeof options !== "object" || options === null || Array.isArray(options))) {
+			throw new Error(`Invalid task.runtimes.${name}.options: expected an object.`);
+		}
+		profiles[name] = {
+			type: type.trim(),
+			...(typeof defaultModel === "string" ? { defaultModel: defaultModel.trim() } : {}),
+			...(options ? { options: options as Record<string, unknown> } : {}),
+		};
+	}
+	return profiles;
+}
+
+/** Validate and normalize `task.agentRuntimeOverrides`. */
+export function normalizeAgentRuntimeOverrides(value: unknown): Record<string, TaskAgentRuntimeOverride> {
+	const overrides: Record<string, TaskAgentRuntimeOverride> = {};
+	if (value === undefined || value === null) return overrides;
+	if (typeof value !== "object" || Array.isArray(value)) {
+		throw new Error(
+			`Invalid task.agentRuntimeOverrides: expected a map of agent name to profile name or { runtime, model? }.`,
+		);
+	}
+	for (const [agentName, raw] of Object.entries(value as Record<string, unknown>)) {
+		if (typeof raw === "string") {
+			if (raw.trim().length === 0) {
+				throw new Error(
+					`Invalid task.agentRuntimeOverrides.${agentName}: expected a non-empty runtime or profile name.`,
+				);
+			}
+			overrides[agentName] = raw.trim();
+			continue;
+		}
+		if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+			throw new Error(
+				`Invalid task.agentRuntimeOverrides.${agentName}: expected a profile/runtime name or { runtime, model? }.`,
+			);
+		}
+		const record = raw as Record<string, unknown>;
+		for (const key of Object.keys(record)) {
+			if (key !== "runtime" && key !== "model") {
+				throw new Error(
+					`Invalid task.agentRuntimeOverrides.${agentName}.${key}: unknown field. Use runtime/model.`,
+				);
+			}
+		}
+		const runtime = record.runtime;
+		if (typeof runtime !== "string" || runtime.trim().length === 0) {
+			throw new Error(`Invalid task.agentRuntimeOverrides.${agentName}.runtime: expected a non-empty name.`);
+		}
+		const model = record.model;
+		if (model !== undefined && (typeof model !== "string" || model.trim().length === 0)) {
+			throw new Error(`Invalid task.agentRuntimeOverrides.${agentName}.model: expected a non-empty string.`);
+		}
+		overrides[agentName] = {
+			runtime: runtime.trim(),
+			...(typeof model === "string" ? { model: model.trim() } : {}),
+		};
+	}
+	return overrides;
+}
+
+export const cfgTaskRuntimes = register({
+	id: "task.runtimes",
+	protocolDefault: ["rpc", "acp"],
+	type: "record",
+	default: {} as Record<string, TaskRuntimeProfileConfig>,
+	validate: normalizeTaskRuntimeProfiles,
+});
+
+export const cfgTaskAgentRuntimeOverrides = register({
+	id: "task.agentRuntimeOverrides",
+	protocolDefault: ["rpc", "acp"],
+	type: "record",
+	default: {} as Record<string, TaskAgentRuntimeOverride>,
+	validate: normalizeAgentRuntimeOverrides,
+});
+
+export const cfgTaskExternalAllowInPlanMode = register({
+	id: "task.external.allowInPlanMode",
+	protocolDefault: ["rpc", "acp"],
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "tasks",
+		group: "Subagents",
+		label: "Allow External Agents in Plan Mode",
+		description:
+			'Allow spawning an external task runtime while plan mode is active. Only runtimes that declare readOnlyEnforcement "runtime-mode" are eligible; core cannot strip a remote agent\'s write or shell tools.',
+	},
+});

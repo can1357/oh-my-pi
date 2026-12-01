@@ -15,6 +15,7 @@ import { type AgentLifecycleApi, AgentLifecycleManager } from "../registry/agent
 import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
 import type { CustomMessage } from "../session/messages";
 import { agentMesh } from "./mesh";
+import { getLiveExternalAgent } from "../task/runtime/live-handles";
 import { parsePeerAddress } from "./mesh-protocol";
 
 interface IrcWaiter {
@@ -349,6 +350,32 @@ export class IrcBus implements IrcBusApi {
 			return { to: message.to, outcome: revived ? "revived" : "injected" };
 		}
 
+		// External task runtimes have no AgentSession; their live handle is the
+		// delivery surface for `write agent://<id>` while it exists.
+		const external = getLiveExternalAgent(message.to);
+		if (external) {
+			try {
+				const delivery = await external.deliver(
+					{ from: message.from, body: message.body, replyTo: message.replyTo, progress: message.progress },
+					ref.status === "idle" ? "followUp" : "aside",
+				);
+				if (delivery.outcome === "rejected") {
+					return {
+						to: message.to,
+						outcome: "failed",
+						error: delivery.error ?? "External agent rejected the message.",
+					};
+				}
+				this.#relayToMainUi(message);
+				return { to: message.to, outcome: revived ? "revived" : "injected" };
+			} catch (error) {
+				return {
+					to: message.to,
+					outcome: "failed",
+					error: error instanceof Error ? error.message : String(error),
+				};
+			}
+		}
 		const session = this.#registry.get(message.to)?.session;
 		if (!session) {
 			return { to: message.to, outcome: "failed", error: `Agent "${message.to}" has no live session.` };

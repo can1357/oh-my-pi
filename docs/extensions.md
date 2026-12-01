@@ -135,6 +135,7 @@ Core methods:
 - `setModel`, `getThinkingLevel`, `setThinkingLevel` (`getThinkingLevel()` returns `undefined` when no concrete effort applies, e.g. a model limited to off/auto with `auto` selected — not only before the session is initialized)
 - `getServiceTiers`, `setServiceTier`
 - `registerProvider`, `unregisterProvider`
+- `registerTaskRuntime`, `unregisterTaskRuntime` (see [Task runtimes](./task-runtimes.md))
 - `registerFileWriteFallback`, `registerFileDeleteFallback`
 - `registerTodoBackend`
 - `events` (shared event bus)

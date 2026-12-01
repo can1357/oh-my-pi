@@ -100,6 +100,7 @@ import type { BashResult } from "../../exec/bash-executor";
 import type { LiveTranscript } from "../../live/controller";
 import type { ExecOptions, ExecResult } from "../../exec/exec";
 import type * as PiCodingAgent from "../../index";
+import type { TaskRuntime } from "../../task/runtime/types";
 import type { LocalProtocolOptions } from "../../internal-urls/local-protocol";
 import type { LoopLimitConfig } from "../../modes/loop-limit";
 import type { MemoryRuntimeContext } from "../../memory-backend";
@@ -2370,6 +2371,33 @@ export interface ExtensionAPI {
 	 */
 	unregisterProvider(name: string): void;
 
+	/**
+	 * Register a task runtime that the `task` tool can select by id or through
+	 * `task.agentRuntimeOverrides` / agent frontmatter `runtime`.
+	 *
+	 * Only `kind: "external"` runtimes are accepted from extensions (the
+	 * built-in `"omp"` id is reserved). External runtimes must declare
+	 * `promptOwnership: "remote"`, a non-`omp-registry` `modelSelection`, and
+	 * `nativeRevival`/`focusableSession` false; registration throws otherwise.
+	 * The runtime owns its prompt, tools, model, and remote session. Core
+	 * passes only the exact task prompt plus the scoped {@link TaskRuntimeHost}
+	 * callbacks — never OMP's system prompt, history, skills, MCP servers, or
+	 * coding tools.
+	 *
+	 * @example
+	 * pi.registerTaskRuntime({
+	 *   id: "my-runner",
+	 *   label: "My external runner",
+	 *   kind: "external",
+	 *   capabilities: { ...EXTERNAL_TASK_RUNTIME_DEFAULTS, cancellation: true },
+	 *   async spawn(request) { ... },
+	 * });
+	 */
+	registerTaskRuntime(runtime: TaskRuntime): void;
+
+	/** Remove a task runtime this extension registered. Built-in ids cannot be removed. */
+	unregisterTaskRuntime(id: string): void;
+
 	/** Shared event bus for extension communication. */
 	events: EventBus;
 }
@@ -2561,6 +2589,12 @@ export interface ExtensionRuntimeState {
 	registerProvider(name: string, config: ProviderConfig, sourceId: string): void;
 	/** Remove a queued or initialized provider registration. */
 	unregisterProvider(name: string, sourceId: string): void;
+	/** Task-runtime registrations made during extension loading, for failure rollback. */
+	taskRuntimeRegistrations: Array<{ runtime: TaskRuntime; sourceId: string }>;
+	/** Register an external task runtime into the process-wide registry. */
+	registerTaskRuntime(runtime: TaskRuntime, sourceId: string): void;
+	/** Remove a task-runtime registration owned by `sourceId`. */
+	unregisterTaskRuntime(id: string, sourceId: string): void;
 	/** What holds `shortcut` for the extension at `extensionPath`; answered by the runner once it exists. */
 	getShortcutConflict(shortcut: KeyId, extensionPath: string): ShortcutConflict | undefined;
 }

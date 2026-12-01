@@ -182,6 +182,10 @@ function renderDescription(options: TaskDescriptionOptions): string {
 		blocking: agent.blocking === true,
 		// Marked only while `task.structured` is off; with it on, every agent's result is structured.
 		structured: !options.structured && agent.structured === true,
+		// External runtimes own their prompt/tools/model; the caller must not
+		// assume OMP read-only badges, tool allowlists, or structured `yield`.
+		external: agent.runtime !== undefined && agent.runtime.trim() !== "" && agent.runtime.trim() !== "omp",
+		runtime: agent.runtime,
 	}));
 	const scoutAvailable = isScoutSpawnable(options.disabledAgents, options.parentSpawns);
 	return prompt.render(taskDescriptionTemplate, {

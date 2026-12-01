@@ -7,7 +7,7 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import path from "node:path";
-import { prompt, Snowflake } from "@oh-my-pi/pi-utils";
+import { logger, prompt, Snowflake } from "@oh-my-pi/pi-utils";
 import { shortenPath } from "../utils/render-utils";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import {
@@ -90,10 +90,15 @@ import {
 	cfgTaskIsolationApply,
 	cfgTaskIsolationEnabled,
 	cfgTaskIsolationMerge,
+	cfgTaskMaxRuntimeMs,
 	cfgTaskPerCallModel,
 	ovnfsCommand,
 	perCallModelEnabled,
 } from "./settings";
+import { createExternalAgentControl } from "./runtime/agent-control";
+import { assertExternalFeatureSupport, runExternalSubagent } from "./runtime/external-runner";
+import { allowExternalPlanMode, resolveTaskRuntimeModel, resolveTaskRuntimeSelection } from "./runtime/selection";
+import { type TaskRuntimeCapabilities, type TaskRuntimeProfile, TaskRuntimeError } from "./runtime/types";
 import {
 	assertPerCallModelApproved,
 	parentModelGrantPattern,
@@ -239,6 +244,15 @@ export interface EffectiveSubagentPolicy {
 	enableIrc: boolean;
 	/** Caller `effort` hint to apply; dropped when the agent's level comes from the user's `^model:level` tag. */
 	effort?: TaskEffort;
+	/** Selected runtime id; `"omp"` for every native agent. */
+	runtimeId: string;
+	/** `task.runtimes` profile backing the selected runtime, if the selection named one. */
+	runtimeProfile?: TaskRuntimeProfile;
+	/** Opaque remote model selector, resolved without the OMP ModelRegistry. */
+	runtimeModel?: string;
+	runtimeCapabilities: TaskRuntimeCapabilities;
+	/** True when the selected runtime is an extension-provided external runtime. */
+	external: boolean;
 }
 
 /** Settled child execution plus data needed by the frontends' own rendering. */
@@ -563,43 +577,62 @@ export async function resolveEffectiveSubagentPolicy(
 		: undefined;
 	const agentAccountPools = validateAgentAccountPools(cfgTaskAgentAccountPools.get(request.session.settings));
 	const oauthAccountPools = Object.hasOwn(agentAccountPools, agentName) ? agentAccountPools[agentName] : undefined;
-	const perCallSelector: unknown = request.perCallModel;
-	const parentActiveModel = request.session.getActiveModel?.();
 	const userTaggedEffort =
 		sessionAgents.includes(agent) &&
 		agent.thinkingLevel !== undefined &&
 		agent.thinkingLevel !== AUTO_THINKING &&
 		agent.model?.[0]?.endsWith(`:${agent.thinkingLevel}`) === true;
-	const perCallModelGrants =
-		perCallSelector === undefined
-			? undefined
-			: preflightPerCallModel(
-					request,
-					perCallSelector,
-					agent,
-					Object.hasOwn(agentModelOverrides, agentName),
-					userTaggedEffort,
-					// A multi-upstream or otherwise richer parent route cannot grant a simpler selector.
-					parentActiveModel
-						? parentModelGrantPattern(parentActiveModel)
-						: request.session.getActiveModelString?.(),
-				);
-	const parentActiveModelPattern = perCallModelGrants ? undefined : request.session.getActiveModelString?.();
-	const modelResolution = {
-		requestModel: request.model,
-		settingsOverride: agentModelOverrides[agentName],
-		agentModel: effectiveAgent.model,
-		settings: request.session.settings,
-		activeModelPattern: parentActiveModelPattern,
-		fallbackModelPattern: request.session.getModelString?.(),
-	};
-	// Role identity and patterns come from one call so they cannot be derived
-	// from different sources: the expansion below discards the alias, and the
-	// child's inherited retry-fallback chain is keyed off the role. A per-call
-	// model is already one exact selector and stays literal, never a role alias.
-	const { patterns: modelOverride, role: modelRole } = perCallModelGrants
-		? { patterns: [(perCallSelector as string).trim()], role: undefined }
-		: resolveAgentModelSelection(modelResolution);
+	const selection = resolveTaskRuntimeSelection(request.session.settings, effectiveAgent);
+	const external = selection.external;
+	const perCallSelector: unknown = request.perCallModel;
+	let perCallModelGrants: PerCallModelGrants | undefined;
+	let parentActiveModelPattern: string | undefined;
+	let modelOverride: string[] | undefined;
+	let modelRole: string | undefined;
+	let runtimeModel: string | undefined;
+	if (external) {
+		// Never resolve a remote selector through OMP's registry or role aliases.
+		modelOverride = undefined;
+		modelRole = undefined;
+		parentActiveModelPattern = undefined;
+		runtimeModel = resolveTaskRuntimeModel({
+			selection,
+			agent: effectiveAgent,
+			explicitModel: request.perCallModel ?? request.model,
+		});
+	} else {
+		const parentActiveModel = request.session.getActiveModel?.();
+		perCallModelGrants =
+			perCallSelector === undefined
+				? undefined
+				: preflightPerCallModel(
+						request,
+						perCallSelector,
+						agent,
+						Object.hasOwn(agentModelOverrides, agentName),
+						userTaggedEffort,
+						// A multi-upstream or otherwise richer parent route cannot grant a simpler selector.
+						parentActiveModel
+							? parentModelGrantPattern(parentActiveModel)
+							: request.session.getActiveModelString?.(),
+					);
+		parentActiveModelPattern = perCallModelGrants ? undefined : request.session.getActiveModelString?.();
+		const modelResolution = {
+			requestModel: request.model,
+			settingsOverride: agentModelOverrides[agentName],
+			agentModel: effectiveAgent.model,
+			settings: request.session.settings,
+			activeModelPattern: parentActiveModelPattern,
+			fallbackModelPattern: request.session.getModelString?.(),
+		};
+		// Role identity and patterns come from one call so they cannot be derived
+		// from different sources: the expansion below discards the alias, and the
+		// child's inherited retry-fallback chain is keyed off the role. A per-call
+		// model is already one exact selector and stays literal, never a role alias.
+		({ patterns: modelOverride, role: modelRole } = perCallModelGrants
+			? { patterns: [(perCallSelector as string).trim()], role: undefined }
+			: resolveAgentModelSelection(modelResolution));
+	}
 	const isolationEnabled = cfgTaskIsolationEnabled.get(request.session.settings);
 	const isIsolated = request.isolation?.requested === true;
 	if (isIsolated && !isolationEnabled) {
@@ -608,7 +641,7 @@ export async function resolveEffectiveSubagentPolicy(
 			"Subagent isolated execution requires task.isolation.enabled; it is currently false.",
 		);
 	}
-	return {
+	const policy: EffectiveSubagentPolicy = {
 		discovery,
 		agentName,
 		agent,
@@ -620,7 +653,7 @@ export async function resolveEffectiveSubagentPolicy(
 		oauthAccountPools,
 		parentActiveModelPattern,
 		perCallModelGrants,
-		structured,
+		structured: external ? false : structured,
 		schema,
 		planMode,
 		isIsolated,
@@ -628,14 +661,38 @@ export async function resolveEffectiveSubagentPolicy(
 		applyChanges:
 			request.isolation?.apply ??
 			(request.invocationKind === "task" ? cfgTaskIsolationApply.get(request.session.settings) : true),
-		enableLsp: !planMode && (request.enableLsp ?? request.session.enableLsp ?? true),
-		enableIrc:
-			!planMode &&
-			(request.enableIrc ??
-				(request.session.enableIrc !== false &&
-					isIrcEnabled(request.session.settings, request.session.taskDepth ?? 0))),
+		enableLsp: !external && !planMode && (request.enableLsp ?? request.session.enableLsp ?? true),
+		enableIrc: external
+			? false
+			: !planMode &&
+				(request.enableIrc ??
+					(request.session.enableIrc !== false &&
+						isIrcEnabled(request.session.settings, request.session.taskDepth ?? 0))),
 		effort: userTaggedEffort ? undefined : request.effort,
+		runtimeId: selection.runtimeId,
+		runtimeProfile: selection.profile,
+		runtimeModel,
+		runtimeCapabilities: selection.capabilities,
+		external,
 	};
+	if (external) {
+		assertExternalFeatureSupport(
+			request,
+			policy,
+			request.perCallModel ?? request.model,
+			allowExternalPlanMode(request.session.settings, policy.runtimeCapabilities),
+		);
+		await selection.runtime.preflight?.({
+			agentName,
+			cwd: request.session.cwd,
+			profile: selection.profile,
+			runtimeModel,
+			planMode: policy.planMode,
+			isolated: policy.isIsolated,
+			maxRuntimeMs: request.maxRuntimeMs ?? 0,
+		});
+	}
+	return policy;
 }
 
 /**
@@ -1019,12 +1076,12 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 			...request.identity,
 			label: request.identity?.label ?? (request.invocationKind === "eval" ? "EvalAgent" : undefined),
 		});
-		await refreshSkillsForAutoload(request.session, policy.agent);
+		if (!policy.external) await refreshSkillsForAutoload(request.session, policy.agent);
 		const baseOptions = buildExecutorOptions(request, policy, lease, id);
 		baseOptions.onCleanupDeferred = completion => {
 			deferredCleanup = completion;
 		};
-		baseOptions.planReference = await loadPlanReference(request, policy);
+		if (!policy.external) baseOptions.planReference = await loadPlanReference(request, policy);
 		let isolationContext: IsolationContext | null = null;
 		if (policy.isIsolated) {
 			try {
@@ -1050,7 +1107,70 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 				: undefined;
 		let result: SingleResult;
 		try {
-			if (!isolationContext) {
+			if (policy.external) {
+				const agentControl = createExternalAgentControl({
+					session: request.session,
+					selfId: id,
+					parentAgentId: baseOptions.parentAgentId ?? MAIN_AGENT_ID,
+					runtimeId: policy.runtimeId,
+					signal: request.signal ?? new AbortController().signal,
+					spawnNativeAgent: async spawn => {
+						const discovery = await discoverAgentsShared(
+							request.session.cwd,
+							request.session.effectiveExtensionRoots?.(),
+						);
+						const target = getAgent(
+							[...discovery.agents, ...(request.session.getSessionAgents?.() ?? [])],
+							spawn.agent,
+						);
+						if (!target) {
+							throw new TaskRuntimeError(
+								"preflight",
+								`Unknown agent "${spawn.agent}"; agent_task may start only native OMP agents in this task tree.`,
+							);
+						}
+						const targetSelection = resolveTaskRuntimeSelection(request.session.settings, target);
+						if (targetSelection.external) {
+							throw new TaskRuntimeError(
+								"unsupported",
+								`agent_task cannot start external runtime "${targetSelection.runtimeId}" from an external runtime; use a native OMP agent (cycle guard).`,
+							);
+						}
+						const childId = await reserveStructuredSubagentId(request.session, { label: spawn.name });
+						void runStructuredSubagent({
+							session: request.session,
+							invocationKind: "task",
+							assignment: spawn.task,
+							context: spawn.context?.trim() || undefined,
+							agent: target.name,
+							identity: { id: childId, label: spawn.name },
+							detached: true,
+							keepAlive: true,
+							signal: request.signal,
+						}).catch(error => {
+							logger.warn("Agent-control spawn failed", {
+								parent: id,
+								childId,
+								agent: target.name,
+								error: error instanceof Error ? error.message : String(error),
+							});
+						});
+						return { id: childId, agent: target.name };
+					},
+				});
+				result = await runExternalSubagent({
+					request,
+					policy,
+					id,
+					artifactsDir: lease.artifactsDir,
+					agentControl,
+					maxRuntimeMs: Math.max(
+						0,
+						Math.trunc(Number(request.maxRuntimeMs ?? cfgTaskMaxRuntimeMs.get(request.session.settings)) || 0),
+					),
+				});
+				onSubprocessResult?.(result);
+			} else if (!isolationContext) {
 				result = await runSubprocess(baseOptions);
 				onSubprocessResult?.(result);
 			} else {

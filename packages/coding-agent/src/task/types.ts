@@ -303,6 +303,10 @@ export interface AgentDefinition {
 	prewalk?: boolean | string;
 	/** Advisor for spawned sessions of this agent: `true` = advise with the default advisor-role model, string = advise with that model pattern (optional `:level` suffix). Absent/`false` = no advisor. */
 	advisor?: boolean | string;
+	/** Registered task runtime id or `task.runtimes` profile name; absent = the native `"omp"` runtime. */
+	runtime?: string;
+	/** Opaque remote model selector for an external runtime; never resolved through OMP's ModelRegistry. */
+	runtimeModel?: string;
 	source: AgentSource;
 	filePath?: string;
 }

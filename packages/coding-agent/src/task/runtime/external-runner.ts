@@ -1,0 +1,658 @@
+/**
+ * Core-side driver for an external {@link TaskRuntime}.
+ *
+ * Native agents never enter this module: they stay on the in-process executor.
+ * The driver owns the fail-closed preflight hand-off, bounded progress
+ * translation, cancellation/timeout, the `<id>.md` artifact, and the
+ * {@link SingleResult} mapping. It writes no `<id>.jsonl`: an external
+ * transcript is a read-only projection, never a native revival source.
+ */
+import * as path from "node:path";
+import type { Usage } from "@oh-my-pi/pi-ai";
+import { logger } from "@oh-my-pi/pi-utils";
+import { AgentRegistry, MAIN_AGENT_ID, type AgentRef } from "../../registry/agent-registry";
+import { writeArtifact } from "../../session/artifacts";
+import { buildOutputValidator, summarizeValidationFailure } from "../../tools/output-schema-validator";
+import { truncateTail } from "../../tools/streaming-output";
+import type { AgentProgress, SingleResult, StructuredSubagentOutput } from "../task-details";
+import { oneLineLabel } from "../task-details";
+import type { EffectiveSubagentPolicy, StructuredSubagentRequest } from "../structured-subagent";
+import { MAX_OUTPUT_BYTES, MAX_OUTPUT_LINES } from "../types";
+import { cfgTaskAgentIdleTtlMs } from "../settings";
+import { registerLiveExternalAgent } from "./live-handles";
+import { TaskRuntimeRegistry } from "./registry";
+import {
+	type TaskRuntimeAgentControl,
+	type TaskRuntimeEvent,
+	type TaskRuntimeHandle,
+	type TaskRuntimeHost,
+	type TaskRuntimeSpawnRequest,
+	type TaskRuntimeTurnResult,
+	type TaskRuntimeUsageReport,
+	TaskRuntimeError,
+} from "./types";
+
+/** Grace period between cooperative cancel and terminal disposal. */
+const EXTERNAL_CANCEL_GRACE_MS = 10_000;
+/** Per-event text cap: a misbehaving runtime cannot grow core's progress buffer unboundedly. */
+const EVENT_TEXT_MAX_BYTES = 64 * 1024;
+const RECENT_OUTPUT_MAX_BYTES = 8 * 1024;
+const RECENT_OUTPUT_MAX_LINES = 8;
+const RECENT_TOOLS_MAX = 20;
+
+export interface ExternalRuntimeRunOptions {
+	readonly request: StructuredSubagentRequest;
+	readonly policy: EffectiveSubagentPolicy;
+	readonly id: string;
+	readonly artifactsDir: string;
+	readonly maxRuntimeMs: number;
+	readonly agentControl: TaskRuntimeAgentControl;
+}
+
+function toUsage(report: TaskRuntimeUsageReport | undefined): Usage | undefined {
+	if (!report) return undefined;
+	const input = Math.max(0, Math.trunc(report.inputTokens ?? 0));
+	const output = Math.max(0, Math.trunc(report.outputTokens ?? 0));
+	const cacheRead = Math.max(0, Math.trunc(report.cacheReadTokens ?? 0));
+	const cacheWrite = Math.max(0, Math.trunc(report.cacheWriteTokens ?? 0));
+	const totalTokens = Math.max(0, Math.trunc(report.totalTokens ?? input + output + cacheRead + cacheWrite));
+	const cost = Math.max(0, report.costUsd ?? 0);
+	return {
+		input,
+		output,
+		cacheRead,
+		cacheWrite,
+		totalTokens,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: cost },
+	};
+}
+
+/**
+ * Build the one prompt an external runtime receives.
+ *
+ * Batch `context` is caller text, so it rides in the prompt as plain text.
+ * Nothing is wrapped in OMP's subagent prompt template.
+ */
+function externalPrompt(request: StructuredSubagentRequest): string {
+	const task =
+		request.steps?.length === 1 ? request.steps[0].trim() : request.assignment.trim().replace(/\r\n?/g, "\n");
+	const context = request.context?.trim();
+	return context ? `Context:\n${context}\n\nTask:\n${task}` : task;
+}
+
+/** Fail-closed gate for features core cannot honestly support on an external runtime. */
+export function assertExternalFeatureSupport(
+	request: StructuredSubagentRequest,
+	policy: EffectiveSubagentPolicy,
+	externalModelRequested: unknown,
+	allowPlanMode = false,
+): void {
+	const fail = (message: string): never => {
+		throw new TaskRuntimeError("unsupported", message);
+	};
+	const runtime = policy.runtimeId;
+	if (policy.isIsolated) {
+		fail(
+			`Runtime "${runtime}" does not support isolated worktrees in this version; spawn without \`isolated: true\` or use a native agent.`,
+		);
+	}
+	if (policy.planMode && !allowPlanMode) {
+		fail(
+			`Runtime "${runtime}" cannot run in plan mode: core cannot strip a remote agent's write or shell tools. Enable task.external.allowInPlanMode with a runtime that declares readOnlyEnforcement "runtime-mode", or use a native agent.`,
+		);
+	}
+	if (request.customTools?.length) {
+		fail(
+			`Runtime "${runtime}" cannot receive eval-defined kernel tools; OMP tools are never injected into an external runtime.`,
+		);
+	}
+	if (policy.agent.tools?.length) {
+		fail(
+			`Agent "${policy.agent.name}" declares OMP tools, which runtime "${runtime}" cannot enforce. Remove the agent's \`tools\` frontmatter; a remote runtime owns its own tool set.`,
+		);
+	}
+	if (policy.agent.model?.length) {
+		fail(
+			`Agent "${policy.agent.name}" declares an OMP \`model\`; external runtimes select a remote model with \`runtimeModel\` (never through OMP's registry).`,
+		);
+	}
+	if (policy.agent.thinkingLevel !== undefined) {
+		fail(
+			`Agent "${policy.agent.name}" declares an OMP \`thinkingLevel\`; configure the remote model's reasoning in the runtime profile instead.`,
+		);
+	}
+	if (policy.agent.prewalk !== undefined) {
+		fail(`Agent "${policy.agent.name}" declares \`prewalk\`, which only applies to OMP's native model routing.`);
+	}
+	if (policy.agent.advisor !== undefined) {
+		fail(`Agent "${policy.agent.name}" declares \`advisor\`, which only applies to OMP's native sessions.`);
+	}
+	if (request.workPoolYieldItems?.length) {
+		fail(`Runtime "${runtime}" cannot accept workpool items: external runtimes have no OMP \`yield\` tool.`);
+	}
+	if ((request.steps?.length ?? 0) > 1) {
+		fail(`Runtime "${runtime}" does not support stepped spawns in this version; send one prompt per spawn.`);
+	}
+	if (externalModelRequested !== undefined && externalModelRequested !== null) {
+		if (Array.isArray(externalModelRequested)) {
+			fail(`Runtime "${runtime}" accepts one opaque remote model selector, not an array.`);
+		}
+	}
+	if (policy.schema.source !== "none" && policy.runtimeCapabilities.structuredOutput === "none") {
+		fail(
+			`Runtime "${runtime}" cannot honor an output schema: it declares structuredOutput "none". Remove \`outputSchema\`/\`schemaMode\` or use a runtime with "post-hoc-parse".`,
+		);
+	}
+	if (policy.effort !== undefined) {
+		fail(
+			`Runtime "${runtime}" does not accept OMP \`effort\`; configure the remote model's reasoning level in the runtime itself.`,
+		);
+	}
+}
+
+/** Post-hoc JSON validation for runtimes that cannot expose OMP's `yield` tool. */
+function postHocStructuredOutput(
+	policy: EffectiveSubagentPolicy,
+	output: string,
+	exitCode: number,
+	error: string | undefined,
+): StructuredSubagentOutput | undefined {
+	if (policy.schema.source === "none") return undefined;
+	if (policy.runtimeCapabilities.structuredOutput !== "post-hoc-parse") return undefined;
+	const metadata = (status: StructuredSubagentOutput["status"], data?: unknown, message?: string) =>
+		({
+			source: policy.schema.source,
+			mode: policy.schema.mode,
+			status,
+			...(data === undefined ? {} : { data }),
+			...(message ? { error: message } : {}),
+		}) satisfies StructuredSubagentOutput;
+	if (exitCode !== 0) return metadata("unavailable", undefined, error);
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(output) as unknown;
+	} catch {
+		return metadata("invalid", undefined, "final output is not valid JSON");
+	}
+	const { validator, error: schemaError } = buildOutputValidator(policy.schema.schema);
+	if (schemaError) return metadata("unavailable", undefined, schemaError);
+	if (!validator) return metadata("valid", parsed);
+	const validation = validator.validate(parsed);
+	if (validation.success) return metadata("valid", parsed);
+	const summary = summarizeValidationFailure(validation, parsed, validator.requiredFields).message;
+	if (policy.schema.mode === "strict") return metadata("invalid", parsed, summary);
+	return metadata("valid", parsed, summary);
+}
+
+/**
+ * Run one external-runtime spawn and settle it as a {@link SingleResult}.
+ *
+ * The caller has already passed {@link assertExternalFeatureSupport}.
+ */
+export async function runExternalSubagent(options: ExternalRuntimeRunOptions): Promise<SingleResult> {
+	const { request, policy, id, artifactsDir } = options;
+	const runtime = TaskRuntimeRegistry.global().require(policy.runtimeId);
+	const startedAt = Date.now();
+	const prompt = externalPrompt(request);
+	const assignment = request.assignment.trim();
+	const caps = policy.runtimeCapabilities;
+	const controller = new AbortController();
+	let abortReason: string | undefined;
+	const abort = (reason: string) => {
+		abortReason ??= reason;
+		if (!controller.signal.aborted) controller.abort();
+	};
+	const onParentAbort = () => abort("Cancelled by parent");
+	if (request.signal) {
+		if (request.signal.aborted) abort("Cancelled before start");
+		else request.signal.addEventListener("abort", onParentAbort, { once: true });
+	}
+	const timer =
+		options.maxRuntimeMs > 0
+			? setTimeout(
+					() => abort(`Subagent runtime limit exceeded (task.maxRuntimeMs=${options.maxRuntimeMs})`),
+					options.maxRuntimeMs,
+				)
+			: undefined;
+
+	const parentAgentId = request.session.getAgentId?.() ?? MAIN_AGENT_ID;
+	const taskDepth = request.session.taskDepth ?? 0;
+
+	const keepAlive = request.keepAlive !== false;
+	let idleTimer: ReturnType<typeof setTimeout> | undefined;
+	let releaseLive: (() => void) | undefined;
+	let disposed = false;
+	let handle: TaskRuntimeHandle | undefined;
+	let ref: AgentRef | undefined;
+	const disposeExternal = async (reason?: string): Promise<void> => {
+		if (disposed) return;
+		disposed = true;
+		clearTimeout(idleTimer);
+		releaseLive?.();
+		if (handle) {
+			try {
+				await handle.cancel(reason);
+			} catch (error) {
+				logger.debug("External runtime cancel failed", {
+					agentId: id,
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+			try {
+				await handle.dispose();
+			} catch (error) {
+				logger.debug("External runtime dispose failed", {
+					agentId: id,
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		}
+		if (ref) AgentRegistry.global().unregister(id, ref);
+	};
+	let outputBuffer = "";
+	let outputBytes = 0;
+	let outputTruncatedForEvents = false;
+	let recentTailText = "";
+	const recentTail: string[] = [];
+	const activeTools = new Map<string, { title: string; args: string }>();
+	const progress: AgentProgress = {
+		index: request.index ?? 0,
+		id,
+		agent: policy.agent.name,
+		agentSource: policy.agent.source,
+		status: "running",
+		task: prompt,
+		assignment,
+		description: request.identity?.label,
+		lastIntent: undefined,
+		recentTools: [],
+		recentOutput: [],
+		toolCount: 0,
+		requests: 0,
+		tokens: 0,
+		cost: 0,
+		durationMs: 0,
+		...(policy.runtimeModel
+			? {
+					resolvedModel: policy.runtimeModel,
+					resolvedModelIdentity: `${policy.runtimeId}:${policy.runtimeModel}`,
+				}
+			: {}),
+	};
+	let usage: Usage | undefined;
+
+	const publish = () => {
+		progress.durationMs = Date.now() - startedAt;
+		recentTail.splice(0, recentTail.length, ...recentTailText.split("\n").slice(-RECENT_OUTPUT_MAX_LINES));
+		progress.recentOutput = recentTail.slice();
+		progress.recentTools = progress.recentTools.slice();
+		request.onProgress?.({
+			...progress,
+			recentOutput: progress.recentOutput.slice(),
+			recentTools: progress.recentTools,
+		});
+	};
+
+	const applyUsage = (report: TaskRuntimeUsageReport) => {
+		if (caps.usageReporting === "none") return;
+		usage = toUsage(report);
+		if (usage) progress.tokens = usage.input + usage.output + usage.cacheWrite;
+		if (usage) progress.cost = usage.cost.total;
+	};
+
+	const onModel = (display: string, identity?: string) => {
+		progress.resolvedModel = display;
+		progress.resolvedModelIdentity = identity ?? `${policy.runtimeId}:${display}`;
+	};
+
+	const onToolEnd = (event: Extract<TaskRuntimeEvent, { type: "tool_end" }>) => {
+		const active = activeTools.get(event.toolCallId);
+		activeTools.delete(event.toolCallId);
+		const title = oneLineLabel(event.title ?? active?.title ?? "tool", 80);
+		progress.toolCount += 1;
+		progress.currentTool = undefined;
+		progress.currentToolArgs = undefined;
+		progress.currentToolStartMs = undefined;
+		progress.recentTools.push({
+			tool: title,
+			args: active?.args ?? "",
+			...(event.isError ? { isError: true } : {}),
+			endMs: Date.now(),
+		});
+		if (progress.recentTools.length > RECENT_TOOLS_MAX) progress.recentTools.shift();
+		try {
+			request.onToolResult?.({
+				tool: title,
+				text: oneLineLabel(event.output ?? "", 4_000),
+				isError: event.isError === true || event.status === "failed",
+			});
+		} catch (error) {
+			logger.debug("External runtime tool-result sink failed", {
+				agentId: id,
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
+	};
+
+	const emit = (event: TaskRuntimeEvent) => {
+		switch (event.type) {
+			case "text": {
+				if (outputTruncatedForEvents) break;
+				const text = event.text.slice(0, EVENT_TEXT_MAX_BYTES);
+				outputBuffer += text;
+				outputBytes += Buffer.byteLength(text);
+				if (outputBytes > MAX_OUTPUT_BYTES) {
+					outputBuffer = outputBuffer.slice(0, MAX_OUTPUT_BYTES);
+					outputTruncatedForEvents = true;
+				}
+				recentTailText = (recentTailText + text).slice(-RECENT_OUTPUT_MAX_BYTES);
+				break;
+			}
+			case "thinking":
+				progress.lastIntent = oneLineLabel(event.text, 200);
+				break;
+			case "tool_start": {
+				const title = oneLineLabel(event.title ?? event.kind ?? "tool", 80);
+				const args = oneLineLabel(event.input ?? "", 200);
+				activeTools.set(event.toolCallId, { title, args });
+				progress.currentTool = title;
+				progress.currentToolArgs = args;
+				progress.currentToolStartMs = Date.now();
+				break;
+			}
+			case "tool_update": {
+				const active = activeTools.get(event.toolCallId);
+				if (event.title) {
+					activeTools.set(event.toolCallId, { title: oneLineLabel(event.title, 80), args: active?.args ?? "" });
+				}
+				break;
+			}
+			case "tool_end":
+				onToolEnd(event);
+				break;
+			case "stage":
+				progress.stage = oneLineLabel(event.label, 80);
+				break;
+			case "usage":
+				applyUsage(event.usage);
+				break;
+			case "model":
+				onModel(event.display, event.identity);
+				break;
+			case "status":
+				break;
+		}
+		publish();
+	};
+
+	const host: TaskRuntimeHost = {
+		agentId: id,
+		agentName: policy.agent.name,
+		cwd: request.session.cwd,
+		artifactsDir,
+		parentAgentId,
+		taskDepth,
+		runtimeId: policy.runtimeId,
+		profileId: policy.runtimeProfile?.id,
+		signal: controller.signal,
+		emit,
+		requestCancel: (reason?: string) => abort(reason ?? "Cancelled by runtime request"),
+		agents: options.agentControl,
+	};
+
+	try {
+		ref = AgentRegistry.global().register({
+			id,
+			displayName: oneLineLabel(request.identity?.label ?? id, 60),
+			kind: "sub",
+			parentId: parentAgentId,
+			session: null,
+			status: "running",
+			activity: oneLineLabel(assignment, 120),
+		});
+	} catch (error) {
+		logger.debug("External runtime could not register its agent ref", {
+			agentId: id,
+			error: error instanceof Error ? error.message : String(error),
+		});
+	}
+
+	let turn: TaskRuntimeTurnResult | undefined;
+	let failure: string | undefined;
+	try {
+		if (controller.signal.aborted) throw new TaskRuntimeError("cancelled", abortReason ?? "Cancelled before start");
+		const runtimeModel = policy.runtimeModel;
+		const spawnRequest: TaskRuntimeSpawnRequest = {
+			agentId: id,
+			agentName: policy.agent.name,
+			cwd: request.session.cwd,
+			profileId: policy.runtimeProfile?.id,
+			options: policy.runtimeProfile?.options ?? {},
+			runtimeModel,
+			prompt,
+			signal: controller.signal,
+			host,
+		};
+		handle = await runtime.spawn(spawnRequest);
+		publish();
+		releaseLive = registerLiveExternalAgent({
+			agentId: id,
+			runtimeId: policy.runtimeId,
+			parentAgentId,
+			handle,
+			deliver: async (message, mode) => {
+				if (!handle?.deliverMessage) {
+					return {
+						outcome: "rejected",
+						error: `Runtime "${policy.runtimeId}" does not implement deliverMessage.`,
+					};
+				}
+				const delivery = await handle.deliverMessage(message, mode);
+				if (delivery.outcome !== "rejected" && ref) {
+					AgentRegistry.global().setStatus(id, "running", ref);
+				}
+				return delivery;
+			},
+			dispose: reason => disposeExternal(reason),
+		});
+		const turnPromise = handle.runTurn({ prompt, turn: "initial", signal: controller.signal });
+		turn = await (controller.signal.aborted
+			? Promise.race([
+					turnPromise,
+					Bun.sleep(EXTERNAL_CANCEL_GRACE_MS).then((): TaskRuntimeTurnResult => ({
+						outcome: "cancelled",
+						output: "",
+						error: abortReason ?? "Cancelled",
+					})),
+				])
+			: turnPromise);
+	} catch (error) {
+		failure = error instanceof Error ? error.message : String(error);
+		if (controller.signal.aborted && turn === undefined) {
+			turn = { outcome: "cancelled", output: "", error: abortReason ?? failure };
+		}
+	} finally {
+		clearTimeout(timer);
+		request.signal?.removeEventListener("abort", onParentAbort);
+	}
+
+	const outcome = turn?.outcome ?? (controller.signal.aborted ? "cancelled" : "failed");
+	const aborted = outcome === "cancelled" || (controller.signal.aborted && outcome !== "completed");
+	if (!usage && turn?.usage && caps.usageReporting !== "none") {
+		usage = toUsage(turn.usage);
+		progress.tokens = usage ? usage.input + usage.output + usage.cacheWrite : progress.tokens;
+		progress.cost = usage?.cost.total ?? progress.cost;
+	}
+	if (turn?.resolvedModel) {
+		progress.resolvedModel = turn.resolvedModel;
+		progress.resolvedModelIdentity = turn.resolvedModelIdentity ?? `${policy.runtimeId}:${turn.resolvedModel}`;
+	}
+	const keepLive = keepAlive && !aborted && outcome === "completed" && handle !== undefined;
+	if (keepLive) {
+		if (ref) AgentRegistry.global().setStatus(id, "idle", ref);
+		const idleTtlMs = Math.trunc(Number(cfgTaskAgentIdleTtlMs.get(request.session.settings)) || 0);
+		if (idleTtlMs > 0) {
+			idleTimer = setTimeout(() => void disposeExternal("Idle TTL elapsed"), idleTtlMs);
+			(idleTimer as { unref?: () => void }).unref?.();
+		}
+	} else {
+		await disposeExternal(aborted ? (turn?.error ?? abortReason) : undefined);
+	}
+
+	const rawOutput = turn?.output ?? outputBuffer;
+	const fullOutput = rawOutput.length > 0 ? rawOutput : outputBuffer;
+	const exitCode = aborted ? 1 : outcome === "failed" ? 1 : 0;
+	const error =
+		outcome === "failed"
+			? (turn?.error ?? failure ?? turn?.stopReason ?? `Runtime "${policy.runtimeId}" failed`)
+			: aborted
+				? (turn?.error ?? abortReason ?? "Cancelled")
+				: undefined;
+	const { content: truncatedOutput, truncated: wasTruncated } = truncateTail(fullOutput, {
+		maxBytes: MAX_OUTPUT_BYTES,
+		maxLines: MAX_OUTPUT_LINES,
+	});
+	const truncated = wasTruncated === true;
+
+	let outputPath: string | undefined;
+	let outputMeta: { lineCount: number; charCount: number } | undefined;
+	if (fullOutput.trim().length > 0) {
+		const candidatePath = path.join(artifactsDir, `${id}.md`);
+		try {
+			await writeArtifact(candidatePath, fullOutput);
+			outputPath = candidatePath;
+			outputMeta = { lineCount: fullOutput.split("\n").length, charCount: fullOutput.length };
+		} catch (writeError) {
+			logger.warn("Failed to persist external subagent output artifact", {
+				agentId: id,
+				path: candidatePath,
+				error: writeError instanceof Error ? writeError.message : String(writeError),
+			});
+		}
+	}
+
+	const structuredOutput = postHocStructuredOutput(policy, fullOutput, exitCode, error);
+	if (structuredOutput?.status === "invalid" && policy.schema.mode === "strict" && exitCode === 0) {
+		// A strict schema failure is a failed turn, exactly as a rejected yield would be.
+		await disposeExternal("Structured output validation failed");
+		return finalizeResult({
+			...options,
+			id,
+			prompt,
+			assignment,
+			progress,
+			usage,
+			exitCode: 1,
+			error: structuredOutput.error ?? "Structured output validation failed",
+			aborted,
+			abortReason: undefined,
+			output: truncatedOutput,
+			truncated,
+			structuredOutput,
+			outputPath,
+			outputMeta,
+			ref,
+			handle,
+			keepLive: false,
+			contextTokens: turn?.contextTokens,
+			contextWindow: turn?.contextWindow,
+			requests: turn?.requests,
+			startedAt,
+		});
+	}
+
+	return finalizeResult({
+		...options,
+		id,
+		prompt,
+		assignment,
+		progress,
+		usage,
+		exitCode,
+		error,
+		aborted,
+		abortReason: aborted ? (turn?.error ?? abortReason) : undefined,
+		output: truncatedOutput,
+		truncated,
+		structuredOutput,
+		outputPath,
+		outputMeta,
+		ref,
+		handle,
+		keepLive,
+		contextTokens: turn?.contextTokens,
+		contextWindow: turn?.contextWindow,
+		requests: turn?.requests,
+		startedAt,
+	});
+}
+
+interface FinalizeExternalArgs extends ExternalRuntimeRunOptions {
+	readonly id: string;
+	readonly prompt: string;
+	readonly assignment: string;
+	readonly progress: AgentProgress;
+	readonly usage?: Usage;
+	readonly exitCode: number;
+	readonly error?: string;
+	readonly aborted: boolean;
+	readonly abortReason?: string;
+	readonly output: string;
+	readonly truncated: boolean;
+	readonly structuredOutput?: StructuredSubagentOutput;
+	readonly outputPath?: string;
+	readonly outputMeta?: { lineCount: number; charCount: number };
+	readonly ref?: AgentRef;
+	readonly handle?: TaskRuntimeHandle;
+	readonly keepLive: boolean;
+	readonly contextTokens?: number;
+	readonly contextWindow?: number;
+	readonly requests?: number;
+	readonly startedAt: number;
+}
+
+function finalizeResult(args: FinalizeExternalArgs): SingleResult {
+	const { policy, progress } = args;
+	progress.status = args.aborted ? "aborted" : args.exitCode === 0 ? "completed" : "failed";
+	progress.durationMs = Date.now() - args.startedAt;
+	args.request.onProgress?.({
+		...progress,
+		recentOutput: progress.recentOutput.slice(),
+		recentTools: progress.recentTools.slice(),
+	});
+	if (!args.keepLive && args.ref) {
+		// One-shot external runs are not parked, revived, or messageable afterwards.
+		AgentRegistry.global().unregister(args.id, args.ref);
+	}
+	const resolvedModel = args.handle?.getResolvedModel?.()?.display ?? progress.resolvedModel ?? policy.runtimeModel;
+	const resolvedModelIdentity = args.handle?.getResolvedModel?.()?.identity ?? progress.resolvedModelIdentity;
+	const tokens = args.usage ? args.usage.input + args.usage.output + args.usage.cacheWrite : 0;
+	return {
+		index: args.request.index ?? 0,
+		id: args.id,
+		agent: policy.agent.name,
+		agentSource: policy.agent.source,
+		task: args.prompt,
+		assignment: args.assignment,
+		description: args.request.identity?.label,
+		lastIntent: progress.lastIntent,
+		exitCode: args.exitCode,
+		output: args.output,
+		stderr: args.error ?? "",
+		truncated: args.truncated,
+		...(args.structuredOutput ? { structuredOutput: args.structuredOutput } : {}),
+		durationMs: progress.durationMs,
+		tokens,
+		requests: args.requests ?? progress.requests,
+		...(args.contextTokens !== undefined ? { contextTokens: args.contextTokens } : {}),
+		...(args.contextWindow !== undefined ? { contextWindow: args.contextWindow } : {}),
+		...(resolvedModel ? { resolvedModel } : {}),
+		...(resolvedModelIdentity ? { resolvedModelIdentity } : {}),
+		error: args.exitCode !== 0 ? args.error : undefined,
+		aborted: args.aborted,
+		...(args.abortReason ? { abortReason: args.abortReason } : {}),
+		...(args.usage ? { usage: args.usage } : {}),
+		...(args.outputPath ? { outputPath: args.outputPath } : {}),
+		...(args.outputMeta ? { outputMeta: args.outputMeta } : {}),
+	};
+}

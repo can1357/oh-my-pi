@@ -224,6 +224,10 @@ export interface ParsedAgentFields {
 	prewalk?: boolean | string;
 	/** `true` = advise with the default advisor-role model; string = advise with that model pattern. */
 	advisor?: boolean | string;
+	/** Registered task runtime id or `task.runtimes` profile name; absent = the native `"omp"` runtime. */
+	runtime?: string;
+	/** Opaque remote model selector for an external runtime; never resolved through OMP's ModelRegistry. */
+	runtimeModel?: string;
 }
 
 /**
@@ -308,6 +312,9 @@ export function parseAgentFields(frontmatter: Record<string, unknown>): ParsedAg
 	const autoloadSkills = parseArrayOrCSV(frontmatter.autoloadSkills)
 		?.map(s => s.trim())
 		.filter(Boolean);
+	const runtime = typeof frontmatter.runtime === "string" ? frontmatter.runtime.trim() || undefined : undefined;
+	const runtimeModel =
+		typeof frontmatter.runtimeModel === "string" ? frontmatter.runtimeModel.trim() || undefined : undefined;
 	return {
 		name,
 		description,
@@ -322,6 +329,8 @@ export function parseAgentFields(frontmatter: Record<string, unknown>): ParsedAg
 		readSummarize,
 		prewalk,
 		advisor,
+		...(runtime ? { runtime } : {}),
+		...(runtimeModel ? { runtimeModel } : {}),
 	};
 }
 

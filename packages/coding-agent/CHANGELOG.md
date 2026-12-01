@@ -26,6 +26,10 @@
 - Bash `pgrep`/`pkill`/`pidwait` read unquoted pattern words as one phrase: `pkill -f bun test` matches `bun test`, no longer every process mentioning `bun` or `test`
 - `/login` group rows show whether one of their sign-in methods is connected, like single-provider rows
 
+### Added
+
+- Added a generic external task-runtime API so extensions can register a runtime with `pi.registerTaskRuntime` and agents can select it with `runtime` frontmatter or `task.agentRuntimeOverrides`. External runtimes receive only the exact task prompt plus scoped progress/cancel/agent-control callbacks: no OMP system prompt, tools, history, skills, MCP servers, or ModelRegistry routing. See [Task runtimes](../../docs/task-runtimes.md)
+
 ## [19.4.1] - 2026-12-01
 
 ### Added

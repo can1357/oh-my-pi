@@ -39,6 +39,8 @@ import { installLegacyPiSpecifierShim, loadLegacyPiModule } from "../plugins/leg
 import { getEnabledPlugins, resolvePluginExtensionPaths } from "../plugins/loader";
 
 import { resolvePath, withHostGuard } from "../utils";
+import { TaskRuntimeRegistry } from "../../task/runtime/registry";
+import type { TaskRuntime } from "../../task/runtime/types";
 import { type ComposerShape, isBuiltinComposerShape } from "../../ui/styles/composer/shapes";
 import { sanitizeDisplayLine } from "../inventory/display-text";
 import { notifyTranscriptPresentersChanged } from "../../session/transcript/transcript-presentation";
@@ -128,6 +130,7 @@ export class ExtensionRuntimeNotInitializedError extends Error {
 export class ExtensionRuntime implements IExtensionRuntime {
 	flagValues = new Map<string, boolean | string>();
 	pendingProviderRegistrations: Array<{ name: string; config: ProviderConfig; sourceId: string }> = [];
+	taskRuntimeRegistrations: Array<{ runtime: TaskRuntime; sourceId: string }> = [];
 
 	registerProvider(name: string, config: ProviderConfig, sourceId: string): void {
 		this.pendingProviderRegistrations.push({ name, config, sourceId });
@@ -136,6 +139,19 @@ export class ExtensionRuntime implements IExtensionRuntime {
 	unregisterProvider(name: string): void {
 		const remaining = this.pendingProviderRegistrations.filter(registration => registration.name !== name);
 		this.pendingProviderRegistrations.splice(0, this.pendingProviderRegistrations.length, ...remaining);
+	}
+
+	registerTaskRuntime(runtime: TaskRuntime, sourceId: string): void {
+		TaskRuntimeRegistry.global().register(runtime, sourceId);
+		this.taskRuntimeRegistrations.push({ runtime, sourceId });
+	}
+
+	unregisterTaskRuntime(id: string, sourceId: string): void {
+		TaskRuntimeRegistry.global().unregister(id, sourceId);
+		const remaining = this.taskRuntimeRegistrations.filter(
+			registration => registration.runtime.id !== id || registration.sourceId !== sourceId,
+		);
+		this.taskRuntimeRegistrations.splice(0, this.taskRuntimeRegistrations.length, ...remaining);
 	}
 
 	getShortcutConflict(): ShortcutConflict | undefined {
@@ -219,6 +235,7 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 		config: ProviderConfig;
 		sourceId: string;
 	}> = [];
+	readonly taskRuntimeRegistrations: Array<{ runtime: TaskRuntime; sourceId: string }> = [];
 
 	get pi() {
 		return getCodingAgentApi();
@@ -481,6 +498,14 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 	unregisterProvider(name: string): void {
 		this.runtime.unregisterProvider(name, this.extension.path);
 	}
+
+	registerTaskRuntime(runtime: TaskRuntime): void {
+		this.runtime.registerTaskRuntime(runtime, this.extension.path);
+	}
+
+	unregisterTaskRuntime(id: string): void {
+		this.runtime.unregisterTaskRuntime(id, this.extension.path);
+	}
 }
 
 /**
@@ -518,6 +543,7 @@ async function runExtensionFactory(
 	runtime: IExtensionRuntime,
 ): Promise<void> {
 	const providerRegistrationCheckpoint = [...runtime.pendingProviderRegistrations];
+	const taskRuntimeCheckpoint = [...runtime.taskRuntimeRegistrations];
 
 	try {
 		await factory(api);
@@ -527,6 +553,15 @@ async function runExtensionFactory(
 			runtime.pendingProviderRegistrations.length,
 			...providerRegistrationCheckpoint,
 		);
+		// A failed factory must not leave half its runtimes selectable, and a
+		// replaced earlier registration must come back.
+		for (const added of runtime.taskRuntimeRegistrations.slice(taskRuntimeCheckpoint.length)) {
+			runtime.unregisterTaskRuntime(added.runtime.id, added.sourceId);
+		}
+		for (const kept of taskRuntimeCheckpoint) {
+			runtime.registerTaskRuntime(kept.runtime, kept.sourceId);
+		}
+		runtime.taskRuntimeRegistrations.splice(0, runtime.taskRuntimeRegistrations.length, ...taskRuntimeCheckpoint);
 		throw error;
 	}
 }
