@@ -1,7 +1,8 @@
 /**
- * Contract: a transcript rebuild times a replayed tool card's run from history, its persisted
- * `tool_execution_start` to its result's time, as the live card was timed (Tern's work fold reads
- * that `took` as the step's and the run's time), and plays none of the live result's effects.
+ * Contract: a transcript rebuild times what ran from history, as live: a tool card from its
+ * persisted `tool_execution_start` to its result's time (playing none of the live result's
+ * effects), a thought by the duration the stream stamped on its block. Tern's work fold reads
+ * those times as its steps' and runs'.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
@@ -10,7 +11,7 @@ import type { PendingTool } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import { TOOL_EXECUTION_START_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import type { SessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
-import { isSettled } from "@oh-my-pi/pi-tui";
+import { isSettled, type UiNode } from "@oh-my-pi/pi-tui";
 import { ZERO_USAGE } from "../../helpers/agent-session-9";
 import { createInteractiveModeContext } from "../../helpers/interactive-mode-context";
 
@@ -81,5 +82,40 @@ describe("replayed tool cards", () => {
 		const todo = replay(turn("todo", { ops: [] }, details), true);
 		expect(todo.call?.state().elapsedMs).toBe(1_500);
 		expect(isSettled(todo.block.node)).toBe(true);
+	});
+});
+
+describe("replayed thoughts", () => {
+	it("read the time the stream stamped on them, and none without a stamp", () => {
+		const reply = (duration?: number): AgentMessage => ({
+			role: "assistant",
+			content: [
+				{ type: "thinking", thinking: "Weighing the options.", ...(duration === undefined ? {} : { duration }) },
+				{ type: "text", text: "Done." },
+			],
+			api: "anthropic-messages",
+			provider: "anthropic",
+			model: "claude-sonnet",
+			usage: ZERO_USAGE,
+			stopReason: "stop",
+			timestamp: STARTED,
+		});
+		/** The `took` the replayed thought's section sends Tern. */
+		const took = (message: AgentMessage): unknown => {
+			const ctx = createInteractiveModeContext();
+			new UiHelpers(ctx).renderSessionContext({ messages: [message] } as SessionContext);
+			const find = (node: UiNode): UiNode | undefined => {
+				const props = node.props();
+				if ("role" in props && props.role === "omp.thinking") return node;
+				return node.children().reduce<UiNode | undefined>((found, child) => found ?? find(child), undefined);
+			};
+			for (const block of ctx.shell.transcript.blocks()) {
+				const props = find(block.node)?.props();
+				if (props) return "took" in props ? props.took : undefined;
+			}
+			throw new Error("The rebuild drew no thought");
+		};
+		expect(took(reply(12_400))).toBe(12_400);
+		expect(took(reply())).toBeUndefined();
 	});
 });
