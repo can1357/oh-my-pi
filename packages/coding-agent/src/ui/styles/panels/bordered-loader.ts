@@ -3,7 +3,8 @@ import { type Block, defineRolePainter } from "@oh-my-pi/pi-tui/term/paint";
 import { wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { TspTextProps } from "@oh-my-pi/pi-wire";
 import { terminalPaddingX } from "../terminal-padding";
-import { activityFrame, findNode, hintText, plainText, propsOf, roleOf, rule } from "./common";
+import { activityFrame, hintText, plainText, propsOf, roleOf, rule } from "./common";
+import { findNode } from "../../node-tree";
 
 defineRolePainter("card", "omp.hook.loader", (node, cx): Block => {
 	const theme = cx.theme;

@@ -182,6 +182,20 @@ describe("copy selector", () => {
 		expect(sources).toEqual([{ entry: entries[1] }, { entry: entries[0] }]);
 	});
 
+	it("lists no row for an assistant turn with nothing to copy, such as a cancelled reply with only thinking", () => {
+		const prompt = "refactor the parser";
+		const entries = [
+			...bashTurn(),
+			entry("u2", "t-call-1", { role: "user", content: prompt, timestamp: 4 }),
+			entry("a2", "u2", reply([{ type: "thinking", thinking: "let me look at the parser first" }], "aborted")),
+		];
+		const { picks } = pickWith(entries, ["enter", "up", "enter"]);
+		expect(picks).toEqual([
+			{ content: prompt, label: "user message" },
+			{ content: ASSISTANT_TEXT, label: "assistant message" },
+		]);
+	});
+
 	it("keeps block content and metadata exact while retaining each block's source entry", () => {
 		const quote = "quoted first line\nquoted second line";
 		const entries = bashTurn([text(`${ASSISTANT_TEXT}\n> ${quote.replace("\n", "\n> ")}`)]);

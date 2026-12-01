@@ -15,6 +15,8 @@ use crate::proctree;
 mod builtins;
 mod direnv;
 mod env_cwd;
+#[cfg(unix)]
+mod output_drain;
 mod process_control;
 mod redirections;
 mod session;
@@ -123,6 +125,7 @@ async fn default_session() -> ShellSessionCore {
 		minimizer:     None,
 		filesystem:    Fs::native(),
 		seed:          None,
+		extras:        None,
 	};
 	create_session(&config).await.expect("create_session")
 }

@@ -31,7 +31,7 @@ import {
 } from "../auth-storage";
 import type { CredentialEncryption } from "../auth/sqlite-credential-store";
 import * as AIError from "../error";
-import { AuthBrokerClient, AuthBrokerError, type FetchSnapshotResult } from "./client";
+import { AuthBrokerClient, type FetchSnapshotResult } from "./client";
 import { HybridAuthCredentialStore } from "./hybrid-store";
 import { type AuthBrokerAccountPool, type AuthBrokerProviderPool, RemoteAuthCredentialStore } from "./remote-store";
 import { readAuthBrokerSnapshotCache, scheduleAuthBrokerSnapshotCacheWrite } from "./snapshot-cache";
@@ -84,7 +84,7 @@ export interface DiscoverAuthStorageOptions extends ResolveAuthBrokerConfigOptio
 /** A failed attempt at the initial snapshot that startup retries. */
 export interface AuthBrokerStartupRetry {
 	url: string;
-	error: AuthBrokerError;
+	error: AIError.AuthBrokerError;
 	/** Wait before the next attempt. */
 	delayMs: number;
 	/** How long startup retries in total before failing. */
@@ -427,8 +427,8 @@ const INITIAL_SNAPSHOT_RETRY_INITIAL_DELAY_MS = 500;
 const INITIAL_SNAPSHOT_RETRY_MAX_DELAY_MS = 8_000;
 
 /** No HTTP answer, or one a restarting broker or its proxy gives (5xx, 408, 429). */
-function isTransientAuthBrokerError(error: unknown): error is AuthBrokerError {
-	return error instanceof AuthBrokerError && (error.status === undefined || isRetryableStatus(error.status));
+function isTransientAuthBrokerError(error: unknown): error is AIError.AuthBrokerError {
+	return error instanceof AIError.AuthBrokerError && (error.status === undefined || isRetryableStatus(error.status));
 }
 
 interface InitialSnapshotOptions {
@@ -450,7 +450,7 @@ async function fetchInitialSnapshot(
 ): Promise<SnapshotResponse> {
 	const budget = retry ? AbortSignal.timeout(INITIAL_SNAPSHOT_RETRY_BUDGET_MS) : undefined;
 	let delayMs = INITIAL_SNAPSHOT_RETRY_INITIAL_DELAY_MS;
-	let lastError: AuthBrokerError | undefined;
+	let lastError: AIError.AuthBrokerError | undefined;
 	for (;;) {
 		let result: FetchSnapshotResult;
 		try {
@@ -458,7 +458,7 @@ async function fetchInitialSnapshot(
 		} catch (error) {
 			// The deadline cancelled this request: give up without reporting another retry.
 			const cause = budget?.aborted ? (lastError ?? error) : undefined;
-			if (cause instanceof AuthBrokerError) throw initialSnapshotRetriesSpent(cause);
+			if (cause instanceof AIError.AuthBrokerError) throw initialSnapshotRetriesSpent(cause);
 			if (!budget || !isTransientAuthBrokerError(error)) throw error;
 			lastError = error;
 			logger.warn("auth-broker initial snapshot failed; retrying", { error: error.message, delayMs });
@@ -472,13 +472,13 @@ async function fetchInitialSnapshot(
 			continue;
 		}
 		if (result.status !== 200)
-			throw new AuthBrokerError("Auth broker returned no initial snapshot", { status: result.status });
+			throw new AIError.AuthBrokerError("Auth broker returned no initial snapshot", { status: result.status });
 		return result.snapshot;
 	}
 }
 
-function initialSnapshotRetriesSpent(lastError: AuthBrokerError): AuthBrokerError {
-	return new AuthBrokerError(
+function initialSnapshotRetriesSpent(lastError: AIError.AuthBrokerError): AIError.AuthBrokerError {
+	return new AIError.AuthBrokerError(
 		`Auth broker gave no initial snapshot after retrying for ${INITIAL_SNAPSHOT_RETRY_BUDGET_MS / 1000}s: ${lastError.message}`,
 		{ status: lastError.status, body: lastError.body, cause: lastError },
 	);
@@ -615,7 +615,7 @@ async function openCredentialStore(
 					onRetry: options.onBrokerRetry,
 				});
 			} catch (error) {
-				if (!(error instanceof AuthBrokerError)) throw error;
+				if (!(error instanceof AIError.AuthBrokerError)) throw error;
 				throw new AuthBrokerStartupError(brokerConfig.url, error);
 			}
 			persist?.(initialSnapshot);
@@ -644,10 +644,10 @@ async function openCredentialStore(
 }
 
 /** Names the broker actually contacted, without resolving its configuration again on failure. */
-export class AuthBrokerStartupError extends AuthBrokerError {
+export class AuthBrokerStartupError extends AIError.AuthBrokerError {
 	constructor(
 		readonly url: string,
-		cause: AuthBrokerError,
+		cause: AIError.AuthBrokerError,
 	) {
 		super(cause.message, { status: cause.status, body: cause.body, cause });
 	}

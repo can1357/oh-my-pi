@@ -532,8 +532,8 @@ export class UnitTable {
 		return caps;
 	}
 
-	/** Initialize modules, then rebuild the table from the store. */
-	async start(): Promise<void> {
+	/** Initialize every module; a module whose init throws is logged and left serving without it. */
+	async #initModules(): Promise<void> {
 		for (const module of this.#modules.values()) {
 			try {
 				await module.init?.(this.#context(module));
@@ -541,6 +541,11 @@ export class UnitTable {
 				logger.error("Daemon module init failed", { kind: module.kind, error: errorMessage(error) });
 			}
 		}
+	}
+
+	/** Initialize modules, then rebuild the table from the store. */
+	async start(): Promise<void> {
+		await this.#initModules();
 		if (this.#resumed) {
 			this.#holdIdleUntil = Date.now() + this.#leaseGraceMs;
 			// The daemon's own idle exit is held too; look again once the grace ends.
@@ -710,10 +715,7 @@ export class UnitTable {
 		const proc = entry.proc;
 		if (!entry.procRuntime) throw new Error(`Unit ${entry.snapshot.key} is not a supervised process`);
 		await this.#refreshDetached(entry);
-		this.#assertNotDetached(entry);
-		if (isTerminal(entry.snapshot.state) || entry.snapshot.state === "stopping") {
-			throw new Error(`Unit ${entry.snapshot.key} is ${entry.snapshot.state}`);
-		}
+		this.#assertLive(entry);
 		const policy = entry.snapshot.policy;
 		if (operation.mode === "detached") {
 			if (policy.survive === "detached") {
@@ -846,10 +848,7 @@ export class UnitTable {
 		const runtime = entry.procRuntime;
 		if (!runtime) throw new Error(`Unit ${entry.snapshot.key} accepts no input`);
 		await this.#refreshDetached(entry);
-		this.#assertNotDetached(entry);
-		if (isTerminal(entry.snapshot.state) || entry.snapshot.state === "stopping") {
-			throw new Error(`Unit ${entry.snapshot.key} is ${entry.snapshot.state}`);
-		}
+		this.#assertLive(entry);
 		if (operation.data === undefined && operation.signal === undefined) {
 			throw new Error("send requires data or signal");
 		}
@@ -1088,13 +1087,7 @@ export class UnitTable {
 		this.#shuttingDown = true;
 		// Deleting the current Map entry while iterating is safe.
 		for (const entry of this.#units.values()) {
-			clearTimeout(entry.idleTimer);
-			entry.idleTimer = undefined;
-			entry.snapshot.idleAt = undefined;
-			if (entry.externalConnection !== undefined) {
-				this.#removeEntry(entry);
-				continue;
-			}
+			if (this.#releaseForExit(entry)) continue;
 			if (isTerminal(entry.snapshot.state)) continue;
 			const survive = entry.snapshot.policy.survive;
 			if (entry.moduleRuntime) {
@@ -1183,13 +1176,7 @@ export class UnitTable {
 	async abortReexec(): Promise<void> {
 		this.#store.setMeta(INHERITED_FDS_META, "[]");
 		this.#shuttingDown = false;
-		for (const module of this.#modules.values()) {
-			try {
-				await module.init?.(this.#context(module));
-			} catch (error) {
-				logger.error("Daemon module init failed", { kind: module.kind, error: errorMessage(error) });
-			}
-		}
+		await this.#initModules();
 		for (const entry of this.#units.values()) {
 			entry.childFds = undefined;
 			const runtime = entry.procRuntime;
@@ -1222,13 +1209,7 @@ export class UnitTable {
 		this.#shuttingDown = true;
 		// Deleting the current Map entry while iterating is safe.
 		for (const entry of this.#units.values()) {
-			clearTimeout(entry.idleTimer);
-			entry.idleTimer = undefined;
-			entry.snapshot.idleAt = undefined;
-			if (entry.externalConnection !== undefined) {
-				this.#removeEntry(entry);
-				continue;
-			}
+			if (this.#releaseForExit(entry)) continue;
 			const runtime = entry.procRuntime;
 			if (entry.moduleRuntime) {
 				if (isTerminal(entry.snapshot.state)) continue;
@@ -1295,6 +1276,66 @@ export class UnitTable {
 	}
 
 	// ── creation ───────────────────────────────────────────────────────────
+
+	/** Throw unless the refreshed unit is attached and neither stopping nor terminal. */
+	#assertLive(entry: UnitEntry): void {
+		this.#assertNotDetached(entry);
+		if (isTerminal(entry.snapshot.state) || entry.snapshot.state === "stopping") {
+			throw new Error(`Unit ${entry.snapshot.key} is ${entry.snapshot.state}`);
+		}
+	}
+
+	/** Cancel `entry`'s idle countdown as the daemon exits, dropping it when it is an external connection; true when dropped. */
+	#releaseForExit(entry: UnitEntry): boolean {
+		clearTimeout(entry.idleTimer);
+		entry.idleTimer = undefined;
+		entry.snapshot.idleAt = undefined;
+		if (entry.externalConnection === undefined) return false;
+		this.#removeEntry(entry);
+		return true;
+	}
+
+	/** Completion delivery for a unit owned by `owner`: capable while that owner holds a subscription. */
+	#completionFor(owner: string | undefined): UnitEntry["completion"] {
+		return {
+			capable: owner !== undefined && this.#subscriptions.has(owner),
+			subscriptionId: owner === undefined ? undefined : this.#subscriptions.get(owner),
+		};
+	}
+
+	/**
+	 * A new `proc` unit entry after the scope's cap admits it: supervised when it runs `proc`, unsupervised when it
+	 * adopts a running process (no `proc`).
+	 */
+	async #newProcEntry(request: OpenRequest, policy: UnitPolicy, proc: ProcSpec | undefined): Promise<UnitEntry> {
+		await this.#enforceCap("proc", request.scope, policy.cap);
+		return this.#newEntry({
+			id: crypto.randomUUID(),
+			kind: "proc",
+			scope: request.scope,
+			key: request.key,
+			label: request.label ?? request.key,
+			policy,
+			now: Date.now(),
+			owner: request.owner,
+			supervised: proc !== undefined,
+			proc,
+		});
+	}
+
+	/**
+	 * Retire `existing` in favor of the new proc `entry` (closing its log, handing over its undelivered completions
+	 * when `inheritCompletions`), then arm `entry`'s completion delivery for its owner.
+	 */
+	async #supersedeProc(entry: UnitEntry, existing: UnitEntry | undefined, inheritCompletions: boolean): Promise<void> {
+		if (existing) {
+			await existing.procRuntime?.log?.close();
+			if (inheritCompletions) entry.pendingCompletions = existing.pendingCompletions;
+			existing.pendingCompletions = [];
+			this.#removeEntry(existing);
+		}
+		entry.completion = this.#completionFor(entry.snapshot.owner);
+	}
 
 	#newEntry(init: {
 		id: string;
@@ -1494,31 +1535,8 @@ export class UnitTable {
 				);
 			}
 		}
-		await this.#enforceCap("proc", request.scope, policy.cap);
-		const now = Date.now();
-		const entry = this.#newEntry({
-			id: crypto.randomUUID(),
-			kind: "proc",
-			scope: request.scope,
-			key: request.key,
-			label: request.label ?? request.key,
-			policy,
-			now,
-			owner: request.owner,
-			supervised: true,
-			proc,
-		});
-		if (existing) {
-			await existing.procRuntime?.log?.close();
-			if (request.replace) entry.pendingCompletions = existing.pendingCompletions;
-			existing.pendingCompletions = [];
-			this.#removeEntry(existing);
-		}
-		const owner = request.owner;
-		entry.completion = {
-			capable: owner !== undefined && this.#subscriptions.has(owner),
-			subscriptionId: owner === undefined ? undefined : this.#subscriptions.get(owner),
-		};
+		const entry = await this.#newProcEntry(request, policy, proc);
+		await this.#supersedeProc(entry, existing, Boolean(request.replace));
 		entry.procRuntime = {
 			launch: 0,
 			log: await UnitLog.open(unitLogDir(entry.snapshot.id), true),
@@ -1571,26 +1589,14 @@ export class UnitTable {
 			restart: "no",
 			survive: "detached",
 		};
-		await this.#enforceCap("proc", request.scope, policy.cap);
-		const now = Date.now();
-		const entry = this.#newEntry({
-			id: crypto.randomUUID(),
-			kind: "proc",
-			scope: request.scope,
-			key: request.key,
-			label: request.label ?? request.key,
-			policy,
-			now,
-			owner: request.owner,
-			supervised: false,
-		});
+		const entry = await this.#newProcEntry(request, policy, undefined);
 		const snapshot = entry.snapshot;
 		snapshot.adopted = true;
 		snapshot.command = target.args().join(" ") || undefined;
 		snapshot.state = "running";
 		snapshot.pids = [pid];
 		entry.pidStartedAt = target.startTime() ?? undefined;
-		snapshot.startedAt = entry.pidStartedAt ?? now;
+		snapshot.startedAt = entry.pidStartedAt ?? snapshot.createdAt;
 		const files = processOutputFiles(pid);
 		const output = files.stdout ?? files.stderr;
 		const dir = unitLogDir(snapshot.id);
@@ -1607,17 +1613,7 @@ export class UnitTable {
 				throw error;
 			}
 		}
-		if (existing) {
-			await existing.procRuntime?.log?.close();
-			entry.pendingCompletions = existing.pendingCompletions;
-			existing.pendingCompletions = [];
-			this.#removeEntry(existing);
-		}
-		const owner = request.owner;
-		entry.completion = {
-			capable: owner !== undefined && this.#subscriptions.has(owner),
-			subscriptionId: owner === undefined ? undefined : this.#subscriptions.get(owner),
-		};
+		await this.#supersedeProc(entry, existing, true);
 		entry.procRuntime = {
 			launch: 1,
 			stopRequested: false,
@@ -2384,11 +2380,7 @@ export class UnitTable {
 				? undefined
 				: await UnitLog.open(unitLogDir(entry.snapshot.id), false);
 		runtime.stopRequested = false;
-		const owner = entry.snapshot.owner;
-		entry.completion = {
-			capable: owner !== undefined && this.#subscriptions.has(owner),
-			subscriptionId: owner === undefined ? undefined : this.#subscriptions.get(owner),
-		};
+		entry.completion = this.#completionFor(entry.snapshot.owner);
 		// A restarted unit is live again under its identity.
 		this.#byIdentity.set(identity(entry.snapshot.kind, entry.snapshot.scope, entry.snapshot.key), entry);
 		await this.#launch(entry);

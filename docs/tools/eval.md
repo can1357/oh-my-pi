@@ -26,7 +26,7 @@ The params object is one cell. There is no `cells` array, header parser, languag
 | `language` | `"py" \| "js"` | Yes      | Explicit backend token. Normally the live schema includes only enabled runtimes.                                                                                                                                                                                                                                                                                                                                                                                      |
 | `code`     | `string`       | Yes      | Inline code, or one standalone `%load` / `%pip install` (py) / `%bun add` / `%environment` (js) command.                                                                                                                                                                                                                                                                                                                                                              |
 | `title`    | `string`       | No       | Short transcript label.                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| `timeout`  | `number`       | No       | Active-runtime timeout window in seconds. Default 30; `0` disables it. Nonzero values are clamped by the tool timeout policy (`TOOL_TIMEOUTS.eval`: 1–3600 s) and `tools.maxTimeout`. A supplied value that changes is disclosed as requested → effective at admission, in progress, and in the final result and `details.notice`. The `timeout` field schema includes the configured ceiling. Paused host waits resume with a fresh window, not the unused remainder. |
+| `timeout`  | `number`       | No       | Active-runtime timeout window in seconds. Default 30; `0` disables it unless a positive `tools.maxTimeout` caps it. Nonzero values are clamped by the tool timeout policy (`TOOL_TIMEOUTS.eval`: 1–3600 s) and `tools.maxTimeout`. A supplied value that changes is disclosed as requested → effective at admission, in progress, and in the final result and `details.notice`. The `timeout` field schema includes the configured ceiling. Paused host waits resume with a fresh window, not the unused remainder. |
 | `reset`    | `boolean`      | No       | Recreate this language's retained runtime before execution. Other language runtimes are untouched. Default `false`.                                                                                                                                                                                                                                                                                                                                                   |
 
 Example across three calls:
@@ -102,6 +102,23 @@ A requested unavailable runtime raises `ToolError` with the bounded, sanitized p
 
 The renderer merges call and result inline, syntax-highlights from the declared language, renders cell views as tables, JSON trees, and Markdown in place of their text, and shows timeout/truncation metadata. `session.allocateOutputArtifact?.("eval")` backs spilled output; a `local://N.log` URL in `meta` reaches the full capture.
 
+## Dedicated-tool routing (`toolInterceptor`)
+
+`toolInterceptor` is an opt-in routing layer (`toolInterceptor.enabled` defaults to `false`). When enabled, `ExtensionToolWrapper` checks `toolInterceptor.rules` before prompting for approval and before executing the cell. Matching cells are refused with a guidance message redirecting the model to the appropriate tool.
+
+```yaml
+toolInterceptor:
+  enabled: true
+  rules:
+    - tools: [eval]
+      suggestedTool: read
+      pattern: '\bjson\s*\.\s*loads?\s*\(|\bJSON\s*\.\s*parse\s*\('
+      question: "Is this code primarily parsing or filtering JSON that could be queried with the read tool's ?q= selector?"
+      message: "Do not use eval to parse JSON; use the read tool with a jq selector."
+```
+
+Each rule accepts `tools` (target tool name or `*` wildcard, or all tools when omitted), optional `suggestedTool` (replacement tool that must be active in the session), optional `whenPolicy` (`"prompt"` to run only when prompting, or `"allow"` to run only when already permitted without prompting), `pattern` (JavaScript regular expression, used as a standalone match or as a 0ms prefilter when paired with `question`), optional `flags`, `question` (natural-language yes/no question evaluated by the session `judge` model role), optional `threshold` (default `0.7`), and `message`. Like `bashInterceptor.patterns`, `toolInterceptor.rules` supports [path-scoped entries](../settings.md#path-scoped-arrays) and prepends project and `--config` overlay rules ahead of global rules (or the built-in `eval` rules when global rules are unset). Judge-backed rules fail open; see [Tool interceptor rules](../settings.md#tool-interceptor-rules).
+
 ## Execution flow
 
 1. `EvalTool` builds a session-specific schema from enabled languages. It is essential, strict, `approval="exec"`, and `concurrency="exclusive"` within one agent session.
@@ -155,7 +172,7 @@ All enabled runtimes expose equivalent helpers where the language permits:
 - `agent(...)`, `workpool(...)` when spawning is allowed
 - `log(message)`, `phase(title)`, `budget`
 
-JS helpers are asynchronous; Python file helpers are synchronous while `tool.<name>()` is a coroutine. `read()` delegates non-`local://` schemes to the registered read tool, resolves `local://` through injected roots, and reads regular paths relative to cwd. `read("local://N.log")` reads a spill like any other `local://` file, through the injected `local` root, with `offset`/`limit` selecting lines; there is no artifact special case. `write()` accepts regular and `local://` paths but rejects other protocol URLs.
+JS helpers are asynchronous; Python file helpers are synchronous while `tool.<name>()` is a coroutine. `read()` delegates non-`local://` schemes to the registered read tool, resolves `local://` through injected roots, and reads regular paths relative to cwd. `read("local://N.log")` reads a spill like any other `local://` file, through the injected `local` root, with `offset`/`limit` selecting lines; there is no artifact special case. `write()` accepts regular and `local://` paths but rejects other protocol URLs. Text writes go through the host, which journals them as `eval` writes so `commit.draft()` attributes them to the agent; JS binary data is written in place, unjournaled.
 
 The prelude lists accepted session tool names, including unambiguous wire aliases such as `tool.apply_patch({ input: "..." })` for an enabled `edit` tool in apply-patch mode. Exact registered names shadow aliases; ambiguous aliases are unavailable. Both canonical and wire calls check the resolved tool's enablement and use its ordinary approval/ACP gate.
 
@@ -260,7 +277,7 @@ With `eval.tools.enabled` on (default off), a cell can turn a function into a to
 
 ## Limits and errors
 
-- Default timeout: 30 seconds; `0` disables. Nonzero timeouts are clamped through `clampTimeout("eval", ..., tools.maxTimeout)`.
+- Default timeout: 30 seconds; `0` disables unless a positive `tools.maxTimeout` caps it. Nonzero timeouts are clamped through `clampTimeout("eval", ..., tools.maxTimeout)`.
 - Output sink default window: 50 KiB (`DEFAULT_MAX_BYTES`); live tail: 100 KiB; truncation helpers cap at 3000 lines.
 - Each cell keeps at most 16 views, each at most 32 KiB of JSON; larger or excess views show as their printed text.
 - Transcript preview defaults to 10 lines.

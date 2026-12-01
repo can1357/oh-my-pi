@@ -5,7 +5,8 @@
  *   {@link RemoteMCPManager}. Tools come back as plain views ({@link toWorkerCustomTool}), re-sent
  *   only when main's tool views changed since the worker's last read for that view, whose
  *   `execute` runs the main-side MCP tool (streaming `onUpdate` and abort signals cross), tool and
- *   notification subscriptions are held on main per worker and dropped when it exits, and the
+ *   notification subscriptions are held on main per worker and dropped when it exits, the tool views
+ *   it opens are closed when it exits (their grants kept on their agents' records), and the
  *   worker's `MCPManager.instance()/load()/available()` answer from main's process global. A worker
  *   never connects MCP servers itself (`createAgentSession` skips discovery off the main thread).
  * - **Tool contexts** (`"custom-tool-context"`, see `./tool-context`): main-thread tools called from a
@@ -30,7 +31,14 @@ import type { CustomTool } from "../../extensibility/custom-tools/types";
 import { importExtensionModule } from "../../extensibility/extensions/loader";
 import type { ExtensionFactory, PreparedExtension } from "../../extensibility/extensions/types";
 import type { LocalProtocolOptions } from "../../internal-urls/local-protocol";
-import { MCPManager, type MCPManagerApi, type MCPManagerGlobal, type MCPToolScope } from "../../mcp/manager";
+import {
+	MCPManager,
+	type MCPManagerApi,
+	type MCPManagerGlobal,
+	type MCPToolGrant,
+	type MCPToolScope,
+} from "../../mcp/manager";
+import { AgentRegistry } from "../../registry/agent-registry";
 import type { ExecutorOptions } from "../../task/executor";
 import { isMainThread } from "../identity";
 import type { MainThreadLink, WorkerThreadLink } from "../protocol";
@@ -290,13 +298,49 @@ const preparedExtensionCodec: RpcCodec<PreparedExtension> = {
 // MCP manager (main side)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/** Main-side subscriptions one worker holds, dropped when it exits. */
+/** An MCP tool view a worker opened on main and has not closed. */
+interface WorkerToolScope {
+	readonly manager: MCPManager;
+	/** Registry id of the agent whose session the view serves, once that session opened on main. */
+	owner?: string;
+}
+
+/** Main-side subscriptions and MCP tool views one worker holds, ended when it exits. */
 class PeerIntegrationState {
 	readonly subscriptions = new Set<() => void>();
+	readonly #toolScopes = new Map<MCPToolScope, WorkerToolScope>();
 
+	/** Open `scope` for the worker; only a view this open opened is the worker's to close when it exits. */
+	openToolScope(manager: MCPManager, scope: MCPToolScope, seed: MCPToolScope | null | undefined): boolean {
+		const opened = manager.openToolScope(scope, seed);
+		if (opened) this.#toolScopes.set(scope, { manager });
+		return opened;
+	}
+
+	closeToolScope(manager: MCPManager, scope: MCPToolScope): MCPToolGrant[] {
+		const grants = manager.closeToolScope(scope);
+		if (this.#toolScopes.get(scope)?.manager === manager) this.#toolScopes.delete(scope);
+		return grants;
+	}
+
+	/** `agentId` owns the open view `scope`, if the worker opened one. */
+	ownToolScope(scope: MCPToolScope, agentId: string): void {
+		const open = this.#toolScopes.get(scope);
+		if (open) open.owner = agentId;
+	}
+
+	/**
+	 * The worker exited: end its subscriptions, and close each view it left open (its subagent's dispose never
+	 * reached main), keeping the grants on the owner's record as that dispose would have.
+	 */
 	release(): void {
 		// Each unsubscribe deletes its own (already visited) entry, which Set iteration tolerates.
 		for (const unsubscribe of this.subscriptions) unsubscribe();
+		for (const [scope, { manager, owner }] of this.#toolScopes) {
+			const grants = manager.closeToolScope(scope);
+			if (owner !== undefined) AgentRegistry.global().setHistory(owner, { mcpToolGrants: grants });
+		}
+		this.#toolScopes.clear();
 	}
 }
 
@@ -308,6 +352,15 @@ function peerState(link: MainThreadLink): PeerIntegrationState {
 	const state = new PeerIntegrationState();
 	Reflect.set(link, kPeerIntegrations, state);
 	return state;
+}
+
+/**
+ * Main side: the worker on `link` opened the session of agent `agentId`, whose MCP tool view is `scope`. If that
+ * worker opened the view, its exit keeps the view's grants on the agent's record.
+ */
+export function ownWorkerToolScope(link: MainThreadLink, scope: MCPToolScope, agentId: string): void {
+	const state: unknown = Reflect.get(link, kPeerIntegrations);
+	if (state instanceof PeerIntegrationState) state.ownToolScope(scope, agentId);
 }
 
 /** Swallow a rejection from a worker callback (its link may be closing). */
@@ -327,8 +380,8 @@ function toolsReply(manager: MCPManager, knownVersion: number, scope: MCPToolSco
 function serveMcpManager(state: PeerIntegrationState): RpcServe<MCPManager, McpManagerProtocol> {
 	return {
 		tools: toolsReply,
-		openToolScope: (manager, scope, seed) => manager.openToolScope(scope, seed),
-		closeToolScope: (manager, scope) => manager.closeToolScope(scope),
+		openToolScope: (manager, scope, seed) => state.openToolScope(manager, scope, seed),
+		closeToolScope: (manager, scope) => state.closeToolScope(manager, scope),
 		grantToolScope: (manager, scope, tools) => manager.grantToolScope(scope, tools),
 		trackToolCall: (manager, scope, toolCallId) =>
 			trackWorkerSubscription(state.subscriptions, manager.trackToolCall(scope, toolCallId)),
@@ -351,6 +404,11 @@ function serveMcpManager(state: PeerIntegrationState): RpcServe<MCPManager, McpM
 		readServerResource: (manager, name, uri, options) => manager.readServerResource(name, uri, options),
 		serverInstructions: manager => manager.getServerInstructions(),
 		reconcileBrowserFilter: (manager, enabled) => manager.reconcileBrowserFilter(enabled),
+		mountServer: (manager, name, config, options) => manager.mountServer(name, config, options),
+		unmountServer: (manager, name) => manager.unmountServer(name),
+		restartServer: (manager, name) => manager.restartServer(name),
+		listServers: manager => manager.listServers(),
+		describeServer: (manager, name) => manager.describeServer(name),
 	};
 }
 

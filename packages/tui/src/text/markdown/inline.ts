@@ -3,7 +3,8 @@
  * soft line breaks; the block renderer wraps it).
  */
 import type { TspSpan } from "@oh-my-pi/pi-wire";
-import { latexToUnicode } from "../latex";
+import { type LatexOptions, latexToUnicode } from "../latex";
+import { visibleWidth } from "../width";
 import type { MathToken, Token, Tokens } from "./lexer";
 import { extensionLinkMarker } from "./links";
 import type { MarkdownStyles } from "./styles";
@@ -32,6 +33,8 @@ export interface InlineEnvironment {
 	readonly extensionLink?: (href: string) => boolean;
 	/** Literal runs drawn as these spans wherever they occur in prose. */
 	readonly marks?: readonly TspSpan[];
+	/** Options forwarded to inline LaTeX rendering (color depth, italics support). */
+	readonly latex?: LatexOptions;
 }
 
 const ENTITY: Readonly<Record<string, string>> = {
@@ -166,7 +169,10 @@ function renderLink(env: InlineEnvironment, ctx: InlineContext, token: Tokens.Li
 	const target = env.linkTarget?.(href) ?? href;
 	const bare = token.text === href || href === `mailto:${token.text}`;
 	let out = env.hyperlinks ? osc8(target, label) : label;
-	if (!bare && env.linkUrls !== false) {
+	// A label with nothing visible to click (empty, whitespace, an alt-less image)
+	// keeps the suffix even with linkUrls off, or the link would vanish.
+	const unlabeled = token.text.trim() === "" || visibleWidth(label) === 0;
+	if (!bare && (env.linkUrls !== false || unlabeled)) {
 		const url = styles.linkUrl(`(${href})`);
 		out += ` ${env.hyperlinks ? osc8(target, url) : url}`;
 	}
@@ -317,7 +323,7 @@ export function renderInline(env: InlineEnvironment, tokens: readonly Token[], c
 				lineBreak();
 				break;
 			case "math":
-				out += ctx.text(latexToUnicode((token as unknown as MathToken).text));
+				out += ctx.text(latexToUnicode((token as unknown as MathToken).text, env.latex));
 				break;
 			case "checkbox":
 				break;

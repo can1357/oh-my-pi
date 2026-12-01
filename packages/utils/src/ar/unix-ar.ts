@@ -191,47 +191,84 @@ function readSignatureFromBuffer(bytes: Uint8Array): void {
 	if (!sniffUnixAr(bytes)) throw new ArchiveError("Invalid ar archive signature");
 }
 
-/** Parse a fully materialized Unix ar archive for composition by formats such as deb. */
-export function readUnixArEntriesFromBuffer(bytes: Uint8Array, options: FormatReadOptions): ArchiveIndexEntry[] {
-	readSignatureFromBuffer(bytes);
+/** A byte range the member scan needs next; `what` names it in truncation errors. */
+interface ArRangeRequest {
+	readonly start: number;
+	readonly end: number;
+	readonly what: string;
+}
+
+/** Members and GNU long-name table collected by {@link scanArMembers}. */
+interface ArMemberScan {
+	records: RawArMember[];
+	longNames: Uint8Array | undefined;
+}
+
+/**
+ * Walk the members of an ar archive of `size` bytes, yielding each byte range it must read and resuming
+ * with those bytes, so the in-memory and streamed readers share one parser.
+ */
+function* scanArMembers(size: number, options: FormatReadOptions): Generator<ArRangeRequest, ArMemberScan, Uint8Array> {
 	const records: RawArMember[] = [];
 	let longNames: Uint8Array | undefined;
 	let metadataSize = 0;
-	for (let position = SIGNATURE.length; position < bytes.byteLength;) {
-		if (bytes.byteLength - position < HEADER_SIZE)
-			throw new ArchiveError("Invalid ar archive: truncated member header");
-		const header = parseHeader(readMemoryRange(bytes, position, position + HEADER_SIZE));
+	for (let position = SIGNATURE.length; position < size;) {
+		const header = parseHeader(yield { start: position, end: position + HEADER_SIZE, what: "member header" });
 		metadataSize += HEADER_SIZE;
 		assertIndexSize(metadataSize, options.limits, "index");
 		const payloadOffset = position + HEADER_SIZE;
 		const payloadEnd = payloadOffset + header.physicalSize;
-		if (!Number.isSafeInteger(payloadEnd) || payloadEnd > bytes.byteLength) {
+		if (!Number.isSafeInteger(payloadEnd) || payloadEnd > size) {
 			throw new ArchiveError("Invalid ar archive: truncated member data");
 		}
 		let name = header.rawName;
 		let nameByteLength = Buffer.byteLength(name, "utf-8");
 		let dataOffset = payloadOffset;
-		let size = header.physicalSize;
+		let memberSize = header.physicalSize;
 		if (header.bsdNameLength !== undefined) {
 			metadataSize += header.bsdNameLength;
 			assertIndexSize(metadataSize, options.limits, "index");
-			const nameBytes = readMemoryRange(bytes, payloadOffset, payloadOffset + header.bsdNameLength);
+			const nameBytes = yield {
+				start: payloadOffset,
+				end: payloadOffset + header.bsdNameLength,
+				what: "BSD member name",
+			};
 			const decoded = decodeBsdName(nameBytes, options.limits);
 			name = decoded.name;
 			nameByteLength = decoded.byteLength;
 			dataOffset += header.bsdNameLength;
-			size -= header.bsdNameLength;
+			memberSize -= header.bsdNameLength;
 		} else if (header.rawName === "//") {
 			metadataSize += header.physicalSize;
 			assertIndexSize(metadataSize, options.limits, "index");
-			longNames = readMemoryRange(bytes, payloadOffset, payloadEnd);
+			longNames = yield { start: payloadOffset, end: payloadEnd, what: "long-name table" };
 		}
-		records.push({ name, nameByteLength, dataOffset, size, mtimeSeconds: header.mtimeSeconds, mode: header.mode });
+		records.push({
+			name,
+			nameByteLength,
+			dataOffset,
+			size: memberSize,
+			mtimeSeconds: header.mtimeSeconds,
+			mode: header.mode,
+		});
 		assertEntryCount(records.length, options.limits);
 		position = payloadEnd + (header.physicalSize & 1);
-		if (position > bytes.byteLength) throw new ArchiveError("Invalid ar archive: missing alignment byte");
+		if (position > size) throw new ArchiveError("Invalid ar archive: missing alignment byte");
 	}
-	return materializeEntries(records, longNames, memoryByteSource(bytes), options);
+	return { records, longNames };
+}
+
+/** Parse a fully materialized Unix ar archive for composition by formats such as deb. */
+export function readUnixArEntriesFromBuffer(bytes: Uint8Array, options: FormatReadOptions): ArchiveIndexEntry[] {
+	readSignatureFromBuffer(bytes);
+	const scan = scanArMembers(bytes.byteLength, options);
+	let step = scan.next();
+	while (!step.done) {
+		const { start, end, what } = step.value;
+		if (end > bytes.byteLength) throw new ArchiveError(`Invalid ar archive: truncated ${what}`);
+		step = scan.next(readMemoryRange(bytes, start, end));
+	}
+	return materializeEntries(step.value.records, step.value.longNames, memoryByteSource(bytes), options);
 }
 
 async function readExact(source: ByteSource, start: number, end: number, what: string): Promise<Uint8Array> {
@@ -252,48 +289,13 @@ async function readUnixArImpl(source: ByteSource, options: FormatReadOptions): P
 	if (!Number.isSafeInteger(source.size) || source.size < SIGNATURE.length)
 		throw new ArchiveError("Invalid ar archive signature");
 	readSignatureFromBuffer(await readExact(source, 0, SIGNATURE.length, "signature"));
-	const records: RawArMember[] = [];
-	let longNames: Uint8Array | undefined;
-	let metadataSize = 0;
-	for (let position = SIGNATURE.length; position < source.size;) {
-		const headerBytes = await readExact(source, position, position + HEADER_SIZE, "member header");
-		const header = parseHeader(headerBytes);
-		metadataSize += HEADER_SIZE;
-		assertIndexSize(metadataSize, options.limits, "index");
-		const payloadOffset = position + HEADER_SIZE;
-		const payloadEnd = payloadOffset + header.physicalSize;
-		if (!Number.isSafeInteger(payloadEnd) || payloadEnd > source.size) {
-			throw new ArchiveError("Invalid ar archive: truncated member data");
-		}
-		let name = header.rawName;
-		let nameByteLength = Buffer.byteLength(name, "utf-8");
-		let dataOffset = payloadOffset;
-		let size = header.physicalSize;
-		if (header.bsdNameLength !== undefined) {
-			metadataSize += header.bsdNameLength;
-			assertIndexSize(metadataSize, options.limits, "index");
-			const nameBytes = await readExact(
-				source,
-				payloadOffset,
-				payloadOffset + header.bsdNameLength,
-				"BSD member name",
-			);
-			const decoded = decodeBsdName(nameBytes, options.limits);
-			name = decoded.name;
-			nameByteLength = decoded.byteLength;
-			dataOffset += header.bsdNameLength;
-			size -= header.bsdNameLength;
-		} else if (header.rawName === "//") {
-			metadataSize += header.physicalSize;
-			assertIndexSize(metadataSize, options.limits, "index");
-			longNames = await readExact(source, payloadOffset, payloadEnd, "long-name table");
-		}
-		records.push({ name, nameByteLength, dataOffset, size, mtimeSeconds: header.mtimeSeconds, mode: header.mode });
-		assertEntryCount(records.length, options.limits);
-		position = payloadEnd + (header.physicalSize & 1);
-		if (position > source.size) throw new ArchiveError("Invalid ar archive: missing alignment byte");
+	const scan = scanArMembers(source.size, options);
+	let step = scan.next();
+	while (!step.done) {
+		const { start, end, what } = step.value;
+		step = scan.next(await readExact(source, start, end, what));
 	}
-	return materializeEntries(records, longNames, source, options);
+	return materializeEntries(step.value.records, step.value.longNames, source, options);
 }
 
 /** Read a Unix ar, static-library, or COFF import-library container. */
