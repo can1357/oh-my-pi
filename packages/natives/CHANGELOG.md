@@ -18,6 +18,7 @@
 ### Fixed
 
 - Fixed `highlightCode` hanging on deeply nested JavaScript, which froze the JavaScript thread ([#21133](https://github.com/can1357/oh-my-pi/issues/21133)).
+- Fixed shell commands such as `cp -R` failing with an internal error when a path inside a git work tree is spelled with a doubled `/` (e.g. `${TMPDIR}/x` on macOS) ([#21255](https://github.com/can1357/oh-my-pi/issues/21255))
 
 ## [19.4.0] - 2026-11-30
 
