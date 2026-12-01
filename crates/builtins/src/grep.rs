@@ -732,9 +732,19 @@ fn resolve_max_count(cli: &GrepArgs) -> Option<u64> {
 	cli.max_count.and_then(|count| u64::try_from(count).ok())
 }
 
+/// Whether the argument after `arg` is an option's value: `arg` is a long
+/// option that takes one, or a short option or cluster of them, such as `-m`
+/// or `-nm`, whose first option that takes a value is its last letter.
 fn option_takes_next_value(arg: &str) -> bool {
-	matches!(arg, "-e" | "-f" | "-m" | "-A" | "-B" | "-C" | "-D" | "-d"
-		| "--regexp" | "--file" | "--max-count" | "--after-context" | "--before-context"
+	if let Some(cluster) = arg.strip_prefix('-')
+		&& !cluster.starts_with('-')
+	{
+		return cluster
+			.bytes()
+			.position(|short| b"efmABCDd".contains(&short))
+			.is_some_and(|at| at + 1 == cluster.len());
+	}
+	matches!(arg, "--regexp" | "--file" | "--max-count" | "--after-context" | "--before-context"
 		| "--context" | "--label" | "--group-separator" | "--binary-files" | "--devices"
 		| "--directories" | "--include" | "--exclude" | "--exclude-from" | "--exclude-dir"
 		| "--include-dir")
@@ -1218,17 +1228,20 @@ impl<M: Matcher, W: Write> GrepSink<'_, M, W> {
 		self.flush_record()
 	}
 
+	/// Prints each nonempty match of `line` as a record of its own, after a
+	/// prefix that ends in `separator`.
 	fn print_only_matching(
 		&mut self,
 		line: &[u8],
 		line_number: Option<u64>,
 		line_offset: u64,
+		separator: u8,
 	) -> io::Result<()> {
 		// Match the line without its terminator, as GNU grep does, so `$`
 		// anchors at its end.
 		let line = line.strip_suffix(&[self.opts.record.terminator]).unwrap_or(line);
 		for_each_nonempty_match(self.matcher, line, line_offset, |found, match_offset| {
-			self.write_prefix(line_number, match_offset, b':')?;
+			self.write_prefix(line_number, match_offset, separator)?;
 			self.write_record(&line[found.start()..found.end()])
 		})
 	}
@@ -1370,8 +1383,15 @@ impl<M: Matcher, W: Write> GrepSink<'_, M, W> {
 			let Some((number, offset, len)) = self.unselected.lines.pop_front() else {
 				break;
 			};
-			self.write_prefix(number, offset, b'-')?;
-			self.write_record(&text.make_contiguous()[..len])?;
+			let line = &text.make_contiguous()[..len];
+			if self.opts.only_matching {
+				// Under `-o` GNU prints only the parts of such a line that
+				// match, each after a context prefix.
+				self.print_only_matching(line, number, offset, b'-')?;
+			} else {
+				self.write_prefix(number, offset, b'-')?;
+				self.write_record(line)?;
+			}
 			text.drain(..len);
 			self.unselected.printed = true;
 		}
@@ -1410,7 +1430,7 @@ impl<M: Matcher, W: Write> Sink for GrepSink<'_, M, W> {
 			self.write_group_separator()?;
 		}
 		if self.opts.only_matching {
-			self.print_only_matching(mat.bytes(), mat.line_number(), start)?;
+			self.print_only_matching(mat.bytes(), mat.line_number(), start, b':')?;
 		} else {
 			self.write_prefix(mat.line_number(), start, b':')?;
 			self.write_record(mat.bytes())?;
@@ -2615,8 +2635,15 @@ impl AsyncUtility for Grep {
 	let selects_no_record = (zero_patterns && !cli.invert) || inverted_empty_pattern;
 	patterns.clear();
 
-	let suppress_context =
-		cli.count || files_with_matches || files_without_match || cli.quiet || cli.only_matching;
+	// With no pattern GNU drops `-v` and matches every line.
+	let select_none = cli.invert && cli.max_count.is_some_and(|count| count < 0) && !zero_patterns;
+	// `-o` prints no context, save in a search that selects no line, which
+	// prints the parts of its context lines that match (see [`Unselected`]).
+	let suppress_context = cli.count
+		|| files_with_matches
+		|| files_without_match
+		|| cli.quiet
+		|| (cli.only_matching && !select_none);
 	let context = resolve_context(&cli, &matches);
 	let (before, after) = if suppress_context { (0, 0) } else { context.unwrap_or_default() };
 	// `-o` zeroes the searcher's context, so only a context the user gave as
@@ -2665,8 +2692,7 @@ impl AsyncUtility for Grep {
 		line_buffered: cli.line_buffered,
 		binary_files: resolve_binary_files(&cli, &matches),
 		refuse_output_file,
-		// With no pattern GNU drops `-v` and matches every line.
-		select_none: cli.invert && cli.max_count.is_some_and(|count| count < 0) && !zero_patterns,
+		select_none,
 		cap_output_file: cli.max_count.is_some_and(|count| count < 0),
 	};
 	let follow_links = resolve_follow_links(&cli, &matches);
@@ -2942,11 +2968,13 @@ mod tests {
 	/// group separators its output state leaves, and reads its input to the
 	/// end. It prints that context read by read, and a last line that lacks
 	/// its newline in a pass of its own; its group separators run from one
-	/// input to the next. With no pattern at all `-v` matches every line,
+	/// input to the next. Under `-o` it prints only the parts of those context
+	/// lines that match. With no pattern at all `-v` matches every line,
 	/// which then counts without a limit. `-m 0` runs no matcher; it compiles
 	/// the pattern only under `-L` without `-q`, where an invalid one exits 2.
-	/// Regressed: a negative count other than -1 was refused with exit 2, and
-	/// `-v -m -1` selected every other line.
+	/// Regressed: a negative count other than -1 was refused with exit 2,
+	/// `-v -m -1` selected every other line, and under `-o` none of that
+	/// context was printed.
 	#[tokio::test(flavor = "multi_thread")]
 	async fn a_negative_or_zero_max_count_answers_as_gnu() {
 		let tree = tempfile::tempdir().unwrap();
@@ -2972,6 +3000,11 @@ mod tests {
 			(&["-v", "-m", "-1", "-B1", "b"], "b\na\nc", (1, "b\na\n", "")),
 			(&["-v", "-m", "-1", "-B1", "b"], "a\na", (1, "--\na\n", "")),
 			(&["-v", "-m", "-1", "-A5", "b"], "b\nb\na", (1, "a\n", "")),
+			(&["-n", "-v", "-m", "-2", "-o", "-A1", "b", "abc"], "", (1, "--\n2-b\n", "")),
+			(&["-v", "-m", "-1", "-o", "-C1", "b", "abc"], "", (1, "b\n", "")),
+			(&["-v", "-m", "-1", "-o", "-A1", "b", "abc", "abc"], "", (1, "--\nabc-b\n--\n--\nabc-b\n", "")),
+			(&["-n", "-v", "-m", "-1", "-o", "-A1", "b"], "a\nbxb\nc\n", (1, "--\n2-b\n2-b\n", "")),
+			(&["-n", "-v", "-m", "-1", "-o", "-C1", "b"], "a\nb\nc\nd\nbb\nbab\ne\n", (1, "2-b\n--\n6-b\n6-b\n", "")),
 		] {
 			let (code, capture) = run_async_util::<Grep>(args, stdin, tree.path()).await;
 			assert_eq!((code, capture.out().as_str(), capture.err().as_str()), expected, "grep {args:?}");
@@ -3050,6 +3083,27 @@ mod tests {
 				.await
 				.unwrap_or_else(|_| panic!("grep {args:?} read back what it appended"));
 			assert_eq!((code, std::fs::read_to_string(&output).unwrap().as_str()), (0, expected), "grep {args:?}: {err}");
+		}
+	}
+
+	/// In GNU grep 3.11 a cluster of short options whose last letter takes a
+	/// value, as `-nm`, takes the next argument as that value, also when it
+	/// looks like `-NUM`. A cluster that holds its value, as `-ex`, takes no
+	/// next argument, so a `-NUM` after it is still a context count.
+	/// Regressed: the argument after a cluster such as `-nm` was read as
+	/// `--context`, so the cluster lacked its value.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_short_option_cluster_takes_the_next_argument_as_its_value() {
+		let tree = tempfile::tempdir().unwrap();
+		std::fs::write(tree.path().join("in"), "-5\n-1\nx\nzz\nb\n").unwrap();
+		for (args, expected) in [
+			(&["-nm", "-2", "x", "in"][..], (0, "3:x\n", "")),
+			(&["-ex", "-2", "in"], (0, "-5\n-1\nx\nzz\nb\n", "")),
+			(&["-ne", "-1", "in"], (0, "2:-1\n", "")),
+			(&["-nm", "1", "-2", "x", "in"], (0, "1--5\n2--1\n3:x\n4-zz\n5-b\n", "")),
+		] {
+			let (code, capture) = run_async_util::<Grep>(args, "", tree.path()).await;
+			assert_eq!((code, capture.out().as_str(), capture.err().as_str()), expected, "grep {args:?}");
 		}
 	}
 
