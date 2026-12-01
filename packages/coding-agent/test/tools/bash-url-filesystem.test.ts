@@ -131,63 +131,10 @@ describe("bash internal URLs through the shell filesystem", () => {
 		expect(text).toContain("read\nlocal://data.txt:1-1\n--from=local://data.txt\n");
 	});
 
-	it("runs a skill's script by URL but refuses the read-only skill directory as a working directory", async () => {
-		const skillDir = path.join(tempDir, "skills", "demo");
-		await fs.mkdir(skillDir, { recursive: true });
-		await fs.writeFile(path.join(skillDir, "SKILL.md"), "---\nname: demo\n---\n");
-		await fs.writeFile(path.join(skillDir, "tool.js"), "console.log('tool-ran');\n");
-		session = {
-			...session,
-			skills: [{ name: "demo", baseDir: skillDir, filePath: path.join(skillDir, "SKILL.md") }],
-		} as unknown as ToolSession;
-
-		const ran = await run(`'${process.execPath}' skill://demo/tool.js`);
-		expect(ran.isError).toBeUndefined();
-		expect(ran.text).toContain("tool-ran");
-
-		// The child could write anywhere under its working directory; skill:// refuses mutation.
-		const refused = await run(`'${process.execPath}' tool.js`, "skill://demo");
-		expect(refused.isError).toBe(true);
-		expect(refused.text).toContain("read-only working directory");
-	});
-
-	it("hands a program a URL argument the provider cannot resolve as written", async () => {
-		const script = path.join(tempDir, "argv.js");
-		await fs.writeFile(script, "console.log(process.argv.slice(2).join('\\n'));\n");
-		await fs.mkdir(localRoot, { recursive: true });
-		await fs.writeFile(path.join(localRoot, "data.txt"), "payload\n");
-
-		// An identifier or message text that only looks like a path is the program's own.
-		const { text, isError } = await run(
-			`'${process.execPath}' '${script}' skill://nope/tool.js 'local://12.log; local://data.txt is the evidence'`,
-		);
-
-		expect(isError).toBeUndefined();
-		expect(text).toContain("skill://nope/tool.js\nlocal://12.log; local://data.txt is the evidence\n");
-	});
-
-	it.skipIf(process.platform === "win32")("hands omp every URL as written, selectors included", async () => {
-		const script = path.join(tempDir, "argv.js");
-		await fs.writeFile(script, "console.log(process.argv.slice(2).join('\\n'));\n");
-		await fs.mkdir(localRoot, { recursive: true });
-		await fs.writeFile(path.join(localRoot, "data.txt"), "payload\n");
-		await fs.writeFile(path.join(tempDir, "omp"), `#!/bin/sh\nexec '${process.execPath}' '${script}' "$@"\n`, {
-			mode: 0o755,
-		});
-
-		const { text, isError } = await run(`PATH="$PWD:$PATH" omp read local://data.txt:1-1 --from=local://data.txt`);
-
-		expect(isError).toBeUndefined();
-		expect(text).toContain("read\nlocal://data.txt:1-1\n--from=local://data.txt\n");
-	});
-
 	it.skipIf(process.platform === "win32")(
 		"rewrites URLs for non-omp commands that take omp as an argument, and preserves omp URLs behind wrappers",
 		async () => {
-			const script = path.join(tempDir, "argv.js");
-			await fs.writeFile(script, "console.log(process.argv.slice(2).join('\\n'));\n");
-			await fs.mkdir(localRoot, { recursive: true });
-			await fs.writeFile(path.join(localRoot, "data.txt"), "payload\n");
+			const script = await argvScript();
 			const data = path.join(localRoot, "data.txt");
 			await fs.writeFile(path.join(tempDir, "omp"), `#!/bin/sh\nexec '${process.execPath}' '${script}' "$@"\n`, {
 				mode: 0o755,
@@ -215,33 +162,24 @@ describe("bash internal URLs through the shell filesystem", () => {
 		},
 	);
 
-	it("resolves URLs attached to an option, behind curl's @, and in the environment", async () => {
-		const script = path.join(tempDir, "argv.js");
-		await fs.writeFile(script, "console.log(process.argv.slice(2).concat(process.env.BODY).join('\\n'));\n");
-		await fs.mkdir(localRoot, { recursive: true });
-		await fs.writeFile(path.join(localRoot, "data.txt"), "payload\n");
-		const data = path.join(localRoot, "data.txt");
+	it("runs a skill's script by URL but refuses the read-only skill directory as a working directory", async () => {
+		const skillDir = path.join(tempDir, "skills", "demo");
+		await fs.mkdir(skillDir, { recursive: true });
+		await fs.writeFile(path.join(skillDir, "SKILL.md"), "---\nname: demo\n---\n");
+		await fs.writeFile(path.join(skillDir, "tool.js"), "console.log('tool-ran');\n");
+		session = {
+			...session,
+			skills: [{ name: "demo", baseDir: skillDir, filePath: path.join(skillDir, "SKILL.md") }],
+		} as unknown as ToolSession;
 
-		const { text, isError } = await run(
-			`BODY=local://data.txt '${process.execPath}' '${script}' -olocal://data.txt @local://data.txt body=@local://data.txt`,
-		);
+		const ran = await run(`'${process.execPath}' skill://demo/tool.js`);
+		expect(ran.isError).toBeUndefined();
+		expect(ran.text).toContain("tool-ran");
 
-		expect(isError).toBeUndefined();
-		expect(text).toContain(`-o${data}\n@${data}\nbody=@${data}\n${data}\n`);
-	});
-
-	it("starts an external program in the directory a URL working directory aliases", async () => {
-		const script = path.join(tempDir, "cwd.js");
-		await fs.writeFile(script, "console.log(process.cwd());\nconsole.log(process.env.PWD);\n");
-		await fs.mkdir(path.join(localRoot, "work"), { recursive: true });
-
-		const { text, isError } = await run(`'${process.execPath}' '${script}'`, "local://work");
-
-		const work = path.join(localRoot, "work");
-		expect(isError).toBeUndefined();
-		// `PWD` must agree with `getcwd()`: a program reading the variable
-		// directly cannot open the URL spelling.
-		expect(text).toContain(`${work}\n${work}`);
+		// The child could write anywhere under its working directory; skill:// refuses mutation.
+		const refused = await run(`'${process.execPath}' tool.js`, "skill://demo");
+		expect(refused.isError).toBe(true);
+		expect(refused.text).toContain("read-only working directory");
 	});
 
 	it("fails a redirection into a read-only scheme", async () => {

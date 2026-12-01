@@ -230,7 +230,7 @@ export async function hostCommandUrls(command: string, backing: UrlBacking, shel
 	/** Command text without here-document bodies, word by word. */
 	async function code(text: string): Promise<string> {
 		if (!text.includes("://")) return text;
-		const tokens = lexShellCommand(text, { joinContinuations: !this.#cmd });
+		const tokens = lexShellCommand(text, { joinContinuations: !cmd });
 		let out = "";
 		let start = 0;
 		while (start < tokens.length) {
@@ -248,15 +248,15 @@ export async function hostCommandUrls(command: string, backing: UrlBacking, shel
 			// `omp` resolves the URLs it is given itself (`omp read skill://x:1-20`): exempt only
 			// `omp`'s own command words (and direct leading assignments), while still rewriting
 			// wrapper options, redirections, and nested `$(…)` substitutions.
-			const literal = ompLiteralTokens(tokens, start, end, this.#cmd);
+			const literal = ompLiteralTokens(tokens, start, end, cmd);
 			for (let i = start; i < end; i++) {
 				const token = tokens[i];
 				if (token.kind === "separator" || !token.value.includes("://")) {
 					out += token.raw;
 				} else if (literal.has(i)) {
-					out += token.raw.includes("$(") ? await this.#substitutions(token.raw) : token.raw;
+					out += token.raw.includes("$(") ? await substitutions(token.raw) : token.raw;
 				} else {
-					out += await this.#word(token.raw, token.value);
+					out += await word(token.raw, token.value);
 				}
 			}
 			if (end < tokens.length) {
@@ -264,14 +264,6 @@ export async function hostCommandUrls(command: string, backing: UrlBacking, shel
 				end++;
 			}
 			start = end;
-				out += token.raw;
-			} else if (!token.value.includes("://")) {
-				omp ||= !sawUrl && isOmp(token.value);
-				out += token.raw;
-			} else {
-				sawUrl = true;
-				out += omp ? token.raw : await word(token.raw, token.value);
-			}
 		}
 		return out;
 	}

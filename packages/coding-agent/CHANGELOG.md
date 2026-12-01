@@ -176,6 +176,9 @@
 - Fixed the Tape not reopening from `/hub` after the tray was hidden with the Tape open ([#21152](https://github.com/can1357/oh-my-pi/pull/21152) by [@sjawhar](https://github.com/sjawhar))
 - Mnemopi first-turn auto-recall no longer holds the first prompt while the embedder is busy (for example during an embedding rebuild); after 10 seconds it recalls by keyword instead ([#21173](https://github.com/can1357/oh-my-pi/issues/21173))
 - `timeout` in the bash tool now waits for a command that handles its signal instead of killing it 1 s later; `KILL` comes only with `-k`, as with GNU `timeout` ([#21166](https://github.com/can1357/oh-my-pi/issues/21166))
+- Fixed shell commands like `grep omp local://out.txt` skipping URL rewriting when `omp` appears as an argument or option value instead of the invoked program ([#20640](https://github.com/can1357/oh-my-pi/pull/20640) by [@eggpeat](https://github.com/eggpeat))
+- Fixed commands that run omp from a path containing spaces, and commands that continue omp onto the next line, so the URLs omp reads stay as written instead of being rewritten to host paths ([#20640](https://github.com/can1357/oh-my-pi/pull/20640) by [@eggpeat](https://github.com/eggpeat))
+- Fixed commands that run omp after an env option or `env -S` command line, uv's global or `run` options, `bun x`, npx's `--script-shell`, an `exec -a` name, or as a coprocess, so the URLs omp reads stay as written ([#20640](https://github.com/can1357/oh-my-pi/pull/20640) by [@eggpeat](https://github.com/eggpeat))
 
 ## [19.4.0] - 2026-11-30
 
@@ -214,55 +217,6 @@
 
 ### Fixed
 
-- Fixed shell commands like `grep omp local://out.txt` skipping URL rewriting when `omp` appears as an argument or option value instead of the invoked program ([#20640](https://github.com/can1357/oh-my-pi/pull/20640) by [@eggpeat](https://github.com/eggpeat))
-- Fixed commands that run omp from a path containing spaces, and commands that continue omp onto the next line, so the URLs omp reads stay as written instead of being rewritten to host paths ([#20640](https://github.com/can1357/oh-my-pi/pull/20640) by [@eggpeat](https://github.com/eggpeat))
-- Fixed commands that run omp after an env option, a uv run option, an empty `exec -a` name, or as a coprocess, so the URLs omp reads stay as written ([#20640](https://github.com/can1357/oh-my-pi/pull/20640) by [@eggpeat](https://github.com/eggpeat))
-- Images reach each request as the receiving model needs them: after switching to a text-only model, queued and earlier images are described by the vision model (once per image, reused across turns and resumes); after switching to a vision model, they are sent as images again with no stale description. Compaction and branch summaries and advisor reviews carry the descriptions whenever their model or the session's cannot see images, and a failed description is retried instead of sticking ([#20369](https://github.com/can1357/oh-my-pi/pull/20369) by [@taibenvenuti](https://github.com/taibenvenuti))
-- Edit cards in hashline, sloppy and magic modes name their target file again instead of `…`: while a call streams, and in the Agent Hub transcript of a subagent
-- In Tern, viewing a subagent shows the composer's `Viewing` header again, so the tray marks that agent's card (amber, with an eye) and its MAIN bar leads back to the main session
-- Attachment chips show the symbol preset's icon again instead of an emoji (a Nerd Font glyph in Tern): in the draft, on the chip's card and in sent prompts; skill and model chips of sent prompts follow the preset too
-- Image and video attachment cards show the picture and its pixel size again: in Tern, and as a thumbnail in terminals that draw Kitty Unicode placeholders
-- In Tern, a draft that would skip a pending question shows the composer's `skips ask` chip and its `Skip & send` button again
-- In Tern, hovering the prompt-cache indicator shows its card again: whether the next message reads the cache and until when, or why not and what it re-sends
-- Web search results without a synthesized answer show each source's excerpt again (one line collapsed, up to three expanded; under the source in Tern) instead of a warning with the raw source listing
-- The background jobs panel shows a subagent's name as a heading above its jobs again
-- Expand hints on tool cards, notices, summaries, error banners, approvals and the rewind and copy pickers name the key bound to `app.tools.expand` in the active symbol preset (`Ctrl+O` off macOS) instead of a fixed `⌃O`
-- Key hints in terminal dialogs, pickers and full-screen views (model and agent hubs, session tree, history search, plan save, pause, plugin settings, log viewer, raw SSE, git help, autoresearch, live, ps) follow the symbol preset and your key bindings again instead of fixed Unicode keycaps
-- Glyphs follow the symbol preset again where they had become fixed Unicode ones: bullets and tree guides in argument trees, memory lists and the session tree, IRC arrows, accept and reject marks, badge brackets, the service PID icon, selection cursors, radio and checkbox marks, and the status marks of `/btw`, `/cleanse`, `/omfg`, the agent hubs and plugin settings (in Tern too)
-- The status line's cost segment follows the ASCII preset and the classic footer follows every preset; the session-tree segment shows its icon again, `pi.showProfile: false` hides the profile tag again, and the autocomplete popup marks its selection with the preset's cursor
-- Failed `find`, `glob` and memory calls no longer read `Error: Error: …`
-- `tui.maxInlineImageColumns` and `tui.maxInlineImageRows` limit transcript pictures again, and a change applies to the pictures already on screen
-- Terminals that draw images show the picture of an image `read` and of a user-run command's output again instead of only its placeholder
-- In Tern, reading a media file (image, PDF, video, audio, 3D model) opens it in the media viewer again, capped at the inline image height, for single and grouped reads
-- Tight Layout (`tui.tight`) works again and applies at once: assistant prose, notices, command output, Read and search rows and the dock's rows give up their one-cell side padding, so they share one left edge; user bubbles and framed tool cards keep theirs
-- `omp gallery` draws aliased tool samples with their real tool's look, and its path and status segment samples match the status line
-- Extensions importing `@oh-my-pi/omptype` resolve to the host's copy, so they load offline and after Bun prunes the package's cached registry manifest; the bare import used to fall back to the install cache and fail the extension load
-- `--no-extensions` no longer imports custom tool modules from `.omp/tools`, `.claude/tools`, `.codex/tools`, or installed plugins; tools from explicitly passed `-e`/`--hook` packages still load
-- Fixed `/fast off` and bare `/fast` claiming "Fast mode disabled." on a model with no service-tier control; they now report that fast mode is unavailable for the current model ([#20284](https://github.com/can1357/oh-my-pi/pull/20284) by [@adammekki](https://github.com/adammekki))
-
-- Blob-broker tunnels no longer flash console windows on Windows, including when a tunnel fails to start and is retried ([#20599](https://github.com/can1357/oh-my-pi/issues/20599)).
-- `/restart` keeps the session open if its working directory was deleted and suggests using `/move` before retrying ([#20594](https://github.com/can1357/oh-my-pi/issues/20594)).
-- `http` MCP servers that answer `server/discover` with a plain HTTP 415 (rmcp 0.2, e.g. `elastic/mcp-server-elasticsearch`) now connect through the `initialize` handshake instead of failing ([#20588](https://github.com/can1357/oh-my-pi/issues/20588)).
-- `/usage` shows OpenCode Go quota windows again instead of `API key — usage unavailable` after the model catalog refreshes ([#20581](https://github.com/can1357/oh-my-pi/issues/20581)).
-- Terminal images at the edges of assistant replies no longer disappear or draw above their allotted rows ([#20569](https://github.com/can1357/oh-my-pi/issues/20569)).
-- `/prewalk`, `/prewalk restart`, and `/switch` now accept `^provider/id[:level]` model references inserted by `^` completion ([#20564](https://github.com/can1357/oh-my-pi/issues/20564)).
-- Resuming or rewinding a session with an aborted task result no longer throws while the transcript renders; the card shows the cancellation text ([#20533](https://github.com/can1357/oh-my-pi/pull/20533) by [@g0spel](https://github.com/g0spel))
-- Save in Plan Review now accepts a custom path and shows where the plan was saved without requiring you to dismiss the review ([#20539](https://github.com/can1357/oh-my-pi/issues/20539)).
-- The focused diff in Tern's native `/git` preview now scrolls with the arrow keys, Page Up/Page Down, and Home/End ([#20537](https://github.com/can1357/oh-my-pi/issues/20537)).
-- The Bash interceptor no longer redirects read-only Perl commands mentioning `-i` to `edit`, and now recognizes clustered in-place switches such as `perl -lpi` ([#20558](https://github.com/can1357/oh-my-pi/issues/20558)).
-- In a compiled omp with no `bun` on PATH, `bun` in a JS eval cell now reports that bun is not installed instead of starting a headless omp ([#19241](https://github.com/can1357/oh-my-pi/pull/19241) by [@mccraigmccraig](https://github.com/mccraigmccraig))
-- In Tern, the agent tray no longer keeps showing the previous session's agents after `/resume` switches to another session.
-- In Tern, finishing an annotation of a pasted image now updates its attachment, and the prompt sends the annotated image instead of the original.
-- The Gemini planning-header loop guard interrupts at most once until the model calls a tool, so long reasoning on hard or tool-free tasks finishes instead of being interrupted and restarted repeatedly.
-- The `/agents` hub accepts keys again after opening a model pattern input, the model picker, or the New agent form; the terminal no longer stops responding ([#20552](https://github.com/can1357/oh-my-pi/issues/20552))
-- The external editor (Ctrl+G) opened from an extension `ctx.ui.editor` dialog, the ask prompt, or the advisor instructions editor no longer has omp drawing over it and taking its keys ([#20546](https://github.com/can1357/oh-my-pi/pull/20546) by [@rierek](https://github.com/rierek))
-- Fixed WebP tool results showing a text placeholder instead of the image, and enabled WebP and GIF image embeds in the terminal ([#20521](https://github.com/can1357/oh-my-pi/pull/20521) by [@shgew](https://github.com/shgew))
-- Extension transcript presenters' compact tool-call and read rows draw their `TspSpan` theme styles again, and consecutive compact tool, read, `!`/`$` run and message blocks pack without blank rows between them ([#20512](https://github.com/can1357/oh-my-pi/issues/20512)).
-- Restored `tui.imeSafeCursor`, which moves the prompt's bottom border to its own row so macOS IME preedit cannot displace it ([#20503](https://github.com/can1357/oh-my-pi/pull/20503) by [@SenCha930511](https://github.com/SenCha930511))
-- Re-enabling advisors reloads `WATCHDOG.yml` and its imported rules from disk ([#20541](https://github.com/can1357/oh-my-pi/issues/20541)).
-- Renaming a session from `/resume` accepts keyboard input again and returns focus to the picker after saving or cancelling ([#20548](https://github.com/can1357/oh-my-pi/issues/20548)).
-- Custom composer shapes can add blank rows above the input and keep the caret on the text row ([#20532](https://github.com/can1357/oh-my-pi/issues/20532)).
-- Fixed ACP and RPC `/mcp` commands to respect project-server precedence, enable/disable overrides, and the session working directory. ([#20499](https://github.com/can1357/oh-my-pi/pull/20499) by [@eggpeat](https://github.com/eggpeat))
 - An HTTP MCP server that answers `resources/templates/list` (or another resource/prompt listing) with 401/403 no longer puts omp into an endless OAuth refresh and re-attach loop; after one refresh the listing is logged and skipped, and the server stays connected ([#21130](https://github.com/can1357/oh-my-pi/issues/21130)).
 - `/copy` no longer lists empty assistant turns, such as a cancelled reply, that had nothing to copy ([#20869](https://github.com/can1357/oh-my-pi/issues/20869))
 - Fixed mouse input in `/settings` and other fullscreen screens when `tui.mouse` is off.

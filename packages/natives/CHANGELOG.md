@@ -6,11 +6,6 @@
 
 - x64 platforms now ship a single native addon built for x86-64-v2 CPUs, named `pi_natives.<platform>-x64.node` to match the arm64 addons. The separate AVX2 build and the `PI_NATIVE_VARIANT` environment variable that chose between builds have been removed. This cuts the linux-x64 package size in half.
 
-- Fixed shell commands like `grep omp local://out.txt` skipping URL rewriting when `omp` appears as an argument or option value instead of the invoked program ([#20640](https://github.com/can1357/oh-my-pi/pull/20640) by [@eggpeat](https://github.com/eggpeat))
-- Fixed open PTY sessions and `reapChild()` waits each holding a native blocking-pool thread, which stalled new PTY starts and other native blocking work once 8 terminals were open on Windows (512 elsewhere) ([#20283](https://github.com/can1357/oh-my-pi/pull/20283) by [@iliaal](https://github.com/iliaal))
-- Fixed the shell's `open` command on Linux starting a private D-Bus thread pool, one thread per CPU, the first time it reached the session bus ([#20278](https://github.com/can1357/oh-my-pi/pull/20278) by [@iliaal](https://github.com/iliaal))
-- Fixed Windows captures and accessibility trees of a fully covered Chromium or Electron window passing as current when the cover is a popup, tool or click-through window, under which a paused page can stay paused; they now report `covered` there too ([#19849](https://github.com/can1357/oh-my-pi/pull/19849) by [@will-bogusz](https://github.com/will-bogusz))
-- Fixed standalone binaries failing to start when the natives directory is read-only (or owned by another user) even though it already holds this build's extracted addon ([#20266](https://github.com/can1357/oh-my-pi/issues/20266))
 ### Added
 
 - Added `ShellFilesystem.onAccess`, which reports how a shell run escalates its access: `read` (files read or directories listed), `write` (entries created, changed or removed) and `execute` (a program launched). Each kind is reported at most once.
@@ -30,6 +25,7 @@
 - Fixed `omp worktree clear` deleting Git worktree registrations that could still be in use, such as a locked one or one whose relative `gitdir` names a checkout that exists ([#21191](https://github.com/can1357/oh-my-pi/pull/21191) by [@sjawhar](https://github.com/sjawhar))
 - Shell reads now keep at most 256 MiB. `x=$(</dev/zero)`, `. /dev/stdin`, `mapfile` and bash `read` on input that never ends fail with `input exceeds 256 MiB, the most a read keeps` instead of filling memory until the command is cancelled ([#21136](https://github.com/can1357/oh-my-pi/pull/21136) by [@itskaism](https://github.com/itskaism)).
 - Fixed shell commands such as `cp -R` failing with an internal error when a path inside a git work tree is spelled with a doubled `/` (e.g. `${TMPDIR}/x` on macOS) ([#21255](https://github.com/can1357/oh-my-pi/issues/21255))
+- Fixed shell commands like `grep omp local://out.txt` skipping URL rewriting when `omp` appears as an argument or option value instead of the invoked program ([#20640](https://github.com/can1357/oh-my-pi/pull/20640) by [@eggpeat](https://github.com/eggpeat))
 
 ## [19.4.0] - 2026-11-30
 

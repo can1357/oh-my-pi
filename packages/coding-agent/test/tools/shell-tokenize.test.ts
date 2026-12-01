@@ -1,45 +1,6 @@
 import { expect, it } from "bun:test";
 import { extractLeadingCdTarget, lexShellCommand, readShellWord } from "@oh-my-pi/pi-coding-agent/tools/shell-tokenize";
 
-describe("lexShellCommand", () => {
-	it("splits words from separators, keeping verbatim spelling beside the quote-removed value", () => {
-		const command = `git -C "my repo" log && echo 'a b' 2>&1`;
-		const tokens = lexShellCommand(command);
-		// Rewriters reassemble commands from `raw`, so the pieces must reproduce the input exactly.
-		expect(tokens.map(token => token.raw).join("")).toBe(command);
-		expect(tokens.filter(token => token.kind === "word").map(token => token.value)).toEqual([
-			"git",
-			"-C",
-			"my repo",
-			"log",
-			"echo",
-			"a b",
-			"2>",
-			"1",
-		]);
-	});
-
-	it("drops a backslash-newline from the word value only when asked, and keeps the raw spelling", () => {
-		const command = "nice \\\nomp";
-		expect(
-			lexShellCommand(command)
-				.filter(token => token.kind === "word")
-				.map(token => token.value),
-		).toEqual(["nice", "\nomp"]);
-		const joined = lexShellCommand(command, { joinContinuations: true });
-		expect(joined.map(token => token.raw).join("")).toBe(command);
-		expect(joined.filter(token => token.kind === "word").map(token => token.value)).toEqual(["nice", "omp"]);
-		expect(
-			lexShellCommand('echo "a\\\nb"', { joinContinuations: true })
-				.filter(token => token.kind === "word")
-				.map(token => token.value),
-		).toEqual(["echo", "ab"]);
-		expect(
-			lexShellCommand("echo 'a\\\nb'", { joinContinuations: true })
-				.filter(token => token.kind === "word")
-				.map(token => token.value),
-		).toEqual(["echo", "a\\\nb"]);
-	});
 it("preserves shell token spelling for reassembly and yields unquoted word values", () => {
 	const command = `git -C "my repo" log && echo 'a b' 2>&1`;
 	const tokens = lexShellCommand(command);
@@ -54,6 +15,28 @@ it("preserves shell token spelling for reassembly and yields unquoted word value
 		"2>",
 		"1",
 	]);
+});
+
+it("drops a backslash-newline from the word value only when asked, and keeps the raw spelling", () => {
+	const command = "nice \\\nomp";
+	expect(
+		lexShellCommand(command)
+			.filter(token => token.kind === "word")
+			.map(token => token.value),
+	).toEqual(["nice", "\nomp"]);
+	const joined = lexShellCommand(command, { joinContinuations: true });
+	expect(joined.map(token => token.raw).join("")).toBe(command);
+	expect(joined.filter(token => token.kind === "word").map(token => token.value)).toEqual(["nice", "omp"]);
+	expect(
+		lexShellCommand('echo "a\\\nb"', { joinContinuations: true })
+			.filter(token => token.kind === "word")
+			.map(token => token.value),
+	).toEqual(["echo", "ab"]);
+	expect(
+		lexShellCommand("echo 'a\\\nb'", { joinContinuations: true })
+			.filter(token => token.kind === "word")
+			.map(token => token.value),
+	).toEqual(["echo", "a\\\nb"]);
 });
 
 it.each([

@@ -11,38 +11,32 @@
 
 /// A command line past its launchers (`env`, `timeout`, `sudo`, `uv run`,
 /// `ssh host`, …).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Launch {
 	/// Index of the word naming the program; for `ssh`, of its first remote
 	/// word, if any (none: the remote login shell runs stdin).
 	pub at:     usize,
 	/// The program runs on an `ssh` host.
 	pub remote: bool,
-	/// Byte offset in the word at `at` where the program's name starts: past
-	/// an option carrying it (`env -S=omp`, `env --split-string=omp`).
-	pub offset: usize,
-	/// The word at `at`, from `offset`, is an `env -S`/`--split-string`
-	/// command line: only its first word is the program. An ordinary path
-	/// keeps its spaces.
+	/// The program's name when the word at `at` holds an `env -S`/
+	/// `--split-string` command line rather than the name itself
+	/// (`env -S "nice omp read"`, `env -Somp`).
+	pub split:  Option<Vec<u8>>,
+	/// The word at `at` is that command line, split into other words than
+	/// itself: none of it names a file on its own. An ordinary path keeps
+	/// its spaces.
 	pub packed: bool,
 }
 
 impl Launch {
-	/// The program the command line runs: the word at `at` past `offset`.
-	/// A packed `env -S` command line (`env -S "omp read x"`) yields its
-	/// first word; an ordinary path keeps its spaces (`/opt/My Tools/omp`).
-	pub fn program<'a, W: AsRef<[u8]>>(&self, words: &'a [W]) -> Option<&'a str> {
-		let word = words.get(self.at)?.as_ref();
-		let word = word.get(self.offset..).unwrap_or(word);
-		let end = if self.packed {
-			word
-				.iter()
-				.position(|b| b.is_ascii_whitespace())
-				.unwrap_or(word.len())
-		} else {
-			word.len()
+	/// The program the command line runs: its name in a split command line,
+	/// else the word at `at`.
+	pub fn program<'a, W: AsRef<[u8]>>(&'a self, words: &'a [W]) -> Option<&'a str> {
+		let name = match &self.split {
+			Some(name) => name.as_slice(),
+			None => words.get(self.at)?.as_ref(),
 		};
-		std::str::from_utf8(&word[..end]).ok()
+		std::str::from_utf8(name).ok()
 	}
 }
 
@@ -54,18 +48,77 @@ pub fn launch<W: AsRef<[u8]>>(words: &[W]) -> Launch {
 /// Walk past launchers at the start of `words`, stripping `\` path prefixes and
 /// `.exe` suffixes when `windows` is `true`.
 pub fn launch_with<W: AsRef<[u8]>>(words: &[W], windows: bool) -> Launch {
-	let mut launch = Launch { at: 0, remote: false, offset: 0, packed: false };
-	while let Some((skip, remote, offset, packed)) = launcher(&words[launch.at..], windows) {
-		launch.at = (launch.at + skip).min(words.len());
-		launch.remote |= remote;
-		launch.offset = offset;
-		launch.packed = packed;
-		// The rest of a packed command line is inside this word, not later words.
-		if packed {
-			break;
+	let mut launch = Launch::default();
+	while let Some(step) = launcher(&words[launch.at..], windows) {
+		match step {
+			Step::Skip(skip, remote) => {
+				launch.at = (launch.at + skip).min(words.len());
+				launch.remote |= remote;
+			},
+			Step::Split(split) => return split_launch(words, launch, &split, windows),
 		}
 	}
 	launch
+}
+
+/// The launch behind the `env` at `env.at` that `split` splits a command line
+/// for. `env` puts the split words in the option's place among its own
+/// arguments and scans them again, so the walk goes on from `env` through
+/// them and the words after them (`env -S "-i nice -n 5" omp`). A line known
+/// only once `env` runs (`${VARNAME}`) names its first word.
+fn split_launch<W: AsRef<[u8]>>(
+	words: &[W],
+	env: Launch,
+	split: &omp_builtins::EnvSplit,
+	windows: bool,
+) -> Launch {
+	let line_at = env.at + split.line_at();
+	let Some(value) = words.get(line_at).map(AsRef::as_ref) else {
+		return Launch { at: words.len(), ..env };
+	};
+	let line = value.get(split.value_offset..).unwrap_or(value);
+	let Some(parts) = omp_builtins::split_command_line(line) else {
+		let end = line.iter().position(u8::is_ascii_whitespace);
+		return Launch {
+			at:     line_at,
+			remote: env.remote,
+			split:  Some(line[..end.unwrap_or(line.len())].to_vec()),
+			packed: end.is_some(),
+		};
+	};
+	let option = env.at + split.option_at;
+	let rest = line_at + 1;
+	let mut rescan: Vec<&[u8]> = Vec::with_capacity(words.len() - env.at + parts.len());
+	rescan.extend(words[env.at..option].iter().map(AsRef::as_ref));
+	if split.prefix_len > 0 {
+		rescan.push(&words[option].as_ref()[..split.prefix_len]);
+	}
+	let first = rescan.len();
+	rescan.extend(parts.iter().map(Vec::as_slice));
+	let after = rescan.len();
+	rescan.extend(words[rest..].iter().map(AsRef::as_ref));
+
+	let inner = launch_with(&rescan, windows);
+	let remote = env.remote | inner.remote;
+	if inner.at < first {
+		return Launch { at: env.at + inner.at, remote, ..inner };
+	}
+	if inner.at >= after {
+		return Launch { at: rest + (inner.at - after), remote, ..inner };
+	}
+	// The program is one of the split words.
+	let packed = inner.split.is_some() || parts.len() > 1 || parts[0] != line;
+	let name = inner.split.unwrap_or_else(|| rescan[inner.at].to_vec());
+	Launch { at: line_at, remote, split: Some(name), packed }
+}
+
+/// What a launcher at the start of the words takes before its command.
+enum Step {
+	/// Words before the command it runs, and whether that command runs on an
+	/// `ssh` host.
+	Skip(usize, bool),
+	/// `env -S`/`--split-string`: the command is in the line it splits.
+	Split(omp_builtins::EnvSplit),
 }
 
 /// `NAME=VALUE` (or `NAME+=VALUE`), as `sudo`, `doas`, `time`, and `env`
@@ -147,11 +200,10 @@ fn skip_options<W: AsRef<[u8]>>(
 	Some(i.min(words.len()))
 }
 
-/// Words a launcher at the start of `words` takes before the command it runs
-/// (`timeout 5 cmd` → 2), whether that command runs on an `ssh` host, the
-/// byte offset where the program's name starts, and whether that word is an
-/// `env -S` command line to split on whitespace.
-fn launcher<W: AsRef<[u8]>>(words: &[W], windows: bool) -> Option<(usize, bool, usize, bool)> {
+/// What a launcher at the start of `words` takes before the command it runs
+/// (`timeout 5 cmd` → 2 words), or `None` when `words` starts with no
+/// launcher.
+fn launcher<W: AsRef<[u8]>>(words: &[W], windows: bool) -> Option<Step> {
 	let skip = match command_name(words.first()?.as_ref(), windows)? {
 		"env" => {
 			// `env`'s own option walk finds what it runs: the `-S`/
@@ -159,18 +211,8 @@ fn launcher<W: AsRef<[u8]>>(words: &[W], windows: bool) -> Option<(usize, bool, 
 			// `-` and `NAME=VALUE` operands. An option's separate value
 			// (`--chdir /tmp`, an unambiguous `--un FOO`) is not the command.
 			return match omp_builtins::env_command(words) {
-				omp_builtins::EnvCommand::Split(at, offset) => {
-					let packed = words.get(at).is_some_and(|word| {
-						let bytes = word.as_ref();
-						bytes
-							.get(offset..)
-							.unwrap_or(bytes)
-							.iter()
-							.any(u8::is_ascii_whitespace)
-					});
-					Some((at, false, offset, packed))
-				},
-				omp_builtins::EnvCommand::Command(at) => Some((at, false, 0, false)),
+				omp_builtins::EnvCommand::Split(split) => Some(Step::Split(split)),
+				omp_builtins::EnvCommand::Command(at) => Some(Step::Skip(at, false)),
 				omp_builtins::EnvCommand::None => None,
 			};
 		},
@@ -244,85 +286,115 @@ fn launcher<W: AsRef<[u8]>>(words: &[W], windows: bool) -> Option<(usize, bool, 
 				"--loglevel",
 				"--workspace",
 				"--shell",
+				"--script-shell",
 				"--registry",
 				"--node-options",
 			],
 			b"c",
 			&["--call"],
 		)?,
-		"bunx" => skip_options(
-			words,
-			1,
-			b"pc",
-			&["--package", "--shell", "--registry", "--minimum-release-age", "--cwd", "--config"],
-			b"c",
-			&[],
-		)?,
-		// Value-taking options from `uv run --help`. A missing one hides the
-		// command behind its value (`uv run --color never omp`). `-s` is
-		// `--script`: no positional command runs.
-		"uv" if words.get(1).is_some_and(|w| w.as_ref() == b"run") => skip_options(
-			words,
-			2,
-			b"CPwpifm",
-			&[
-				"--with",
-				"--with-editable",
-				"--with-requirements",
-				"--python",
-				"--package",
-				"--project",
-				"--directory",
-				"--env-file",
-				"--extra",
-				"--group",
-				"--only-group",
-				"--no-group",
-				"--index",
-				"--default-index",
-				"--index-url",
-				"--extra-index-url",
-				"--find-links",
-				"--config-file",
-				"--cache-dir",
-				"--module",
-				"--script",
-				"--gui-script",
-				"--no-extra",
-				"--no-editable-package",
-				"--python-platform",
-				"--index-strategy",
-				"--keyring-provider",
-				"--upgrade-package",
-				"--upgrade-group",
-				"--resolution",
-				"--prerelease",
-				"--prerelease-package",
-				"--fork-strategy",
-				"--exclude-newer",
-				"--exclude-newer-package",
-				"--no-sources-package",
-				"--reinstall-package",
-				"--link-mode",
-				"--config-setting",
-				"--config-settings-package",
-				"--no-build-isolation-package",
-				"--no-build-package",
-				"--no-binary-package",
-				"--refresh-package",
-				"--color",
-				"--allow-insecure-host",
-			],
-			b"ms",
-			&["--module", "--script", "--gui-script"],
-		)?,
+		"bunx" => bunx_command(words, 1)?,
+		// `bun x` runs a package binary as `bunx` does.
+		"bun" if words.get(1).is_some_and(|w| w.as_ref() == b"x") => bunx_command(words, 2)?,
+		// `uv [global options] run [options] command`. Value-taking options
+		// from `uv --help` and `uv run --help`. A missing one hides the command
+		// behind its value (`uv run --color never omp`). `-s` is `--script`:
+		// no positional command runs.
+		"uv" => {
+			let run = skip_options(
+				words,
+				1,
+				b"",
+				&[
+					"--cache-dir",
+					"--color",
+					"--allow-insecure-host",
+					"--directory",
+					"--project",
+					"--config-file",
+				],
+				b"",
+				&[],
+			)?;
+			if words.get(run)?.as_ref() != b"run" {
+				return None;
+			}
+			skip_options(
+				words,
+				run + 1,
+				b"CPwpifm",
+				&[
+					"--with",
+					"--with-editable",
+					"--with-requirements",
+					"--python",
+					"--package",
+					"--project",
+					"--directory",
+					"--env-file",
+					"--extra",
+					"--group",
+					"--only-group",
+					"--no-group",
+					"--index",
+					"--default-index",
+					"--index-url",
+					"--extra-index-url",
+					"--find-links",
+					"--config-file",
+					"--cache-dir",
+					"--module",
+					"--script",
+					"--gui-script",
+					"--no-extra",
+					"--no-editable-package",
+					"--python-platform",
+					"--index-strategy",
+					"--keyring-provider",
+					"--upgrade-package",
+					"--upgrade-group",
+					"--resolution",
+					"--prerelease",
+					"--prerelease-package",
+					"--fork-strategy",
+					"--exclude-newer",
+					"--exclude-newer-package",
+					"--no-sources-package",
+					"--reinstall-package",
+					"--link-mode",
+					"--config-setting",
+					"--config-settings-package",
+					"--no-build-isolation-package",
+					"--no-build-package",
+					"--no-binary-package",
+					"--refresh-package",
+					"--color",
+					"--allow-insecure-host",
+				],
+				b"ms",
+				&["--module", "--script", "--gui-script"],
+			)?
+		},
 		"ssh" => {
 			let host = skip_options(words, 1, b"BbcDEeFIiJLlmOopQRSWw", &[], b"", &[])?;
-			return (host < words.len()).then_some((host + 1, true, 0, false));
+			return (host < words.len()).then_some(Step::Skip(host + 1, true));
 		},
 		_ => return None,
 	};
-	Some((skip, false, 0, false))
+	Some(Step::Skip(skip, false))
+}
+
+/// Index of the command `bunx` (or `bun x`) runs, past its options from
+/// `from` on.
+fn bunx_command<W: AsRef<[u8]>>(words: &[W], from: usize) -> Option<usize> {
+	skip_options(
+		words,
+		from,
+		b"pc",
+		&["--package", "--shell", "--registry", "--minimum-release-age", "--cwd", "--config"],
+		b"c",
+		&[],
+	)
 }
 
 #[cfg(test)]
@@ -358,6 +430,34 @@ mod tests {
 	}
 
 	#[test]
+	fn env_split_lines_are_walked_as_env_rescans_them() {
+		// The line's launchers run the command after it.
+		let after = ["/usr/bin/env", "-S", "nice -n 5", "omp", "read", "x"];
+		let found = launch(&after);
+		assert_eq!((found.at, found.program(&after), found.packed), (3, Some("omp"), false));
+
+		// The command inside the line, behind its launchers.
+		let inside = ["env", "-S", "nice -n 5 omp read", "x"];
+		let found = launch(&inside);
+		assert_eq!((found.at, found.program(&inside), found.packed), (2, Some("omp"), true));
+
+		// Options and assignments in the line are `env`'s own (`-S "-i omp"`).
+		let options = ["env", "-S", "-i FOO=1 omp", "read"];
+		assert_eq!(launch(&options).program(&options), Some("omp"));
+
+		// Quotes split as `env` splits them.
+		let quoted = ["env", "--split-string='/opt/My Tools/omp' read", "x"];
+		assert_eq!(launch(&quoted).program(&quoted), Some("/opt/My Tools/omp"));
+
+		let other = ["env", "-S", "grep omp", "x"];
+		assert_eq!(launch(&other).program(&other), Some("grep"));
+
+		// Known only once `env` runs: the line's first word.
+		let unknown = ["env", "-S", "${TOOL} omp", "x"];
+		assert_eq!(launch(&unknown).program(&unknown), Some("${TOOL}"));
+	}
+
+	#[test]
 	fn uv_run_value_options_do_not_hide_the_command() {
 		let color = ["uv", "run", "--no-project", "--color", "never", "omp", "read", "x"];
 		assert_eq!(launch(&color).at, 5);
@@ -371,5 +471,12 @@ mod tests {
 
 		let other = ["uv", "run", "--color", "never", "grep", "omp"];
 		assert_eq!(launch(&other).program(&other), Some("grep"));
+
+		// Global options, and their values, come before `run`.
+		let global = ["uv", "--offline", "--directory", "/tmp", "run", "--no-project", "omp", "read"];
+		assert_eq!(launch(&global).at, 6);
+
+		let pip = ["uv", "--color", "never", "pip", "install", "omp"];
+		assert_eq!(launch(&pip).at, 0);
 	}
 }

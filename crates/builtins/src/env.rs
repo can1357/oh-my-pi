@@ -341,19 +341,28 @@ enum EnvScan {
 	Command(usize),
 }
 
-/// A `-S` among the options, in the form both the builtin and the shell's
-/// launcher walk need.
-struct EnvSplit {
+/// A `-S`/`--split-string` among `env`'s options. `env` splits its command
+/// line into words that take the option's place among its own arguments
+/// (after the `prefix_len` bytes of options clustered before `-S`), then
+/// scans them again.
+pub struct EnvSplit {
 	/// Word index of the option carrying `-S`.
-	option_at:    usize,
+	pub option_at:    usize,
 	/// 1 if the value is in that word, 2 if it is the next word.
-	words:        usize,
+	pub words:        usize,
 	/// Byte length of the short-option prefix before `-S` (`-v` of `-vS…`).
-	prefix_len:   usize,
-	/// Byte offset of the command line in the value word. The value word is
-	/// `option_at` when `words == 1`, otherwise `option_at + 1`.
-	value_offset: usize,
-	debug:        bool,
+	pub prefix_len:   usize,
+	/// Byte offset of the command line in its word, [`Self::line_at`].
+	pub value_offset: usize,
+	debug:            bool,
+}
+
+impl EnvSplit {
+	/// Word index of the command line: the option's own word when the value
+	/// is attached (`-Somp`, `--split-string=omp`), else the next one.
+	pub const fn line_at(&self) -> usize {
+		self.option_at + self.words - 1
+	}
 }
 
 /// Walks the options of `words` (they end at the first operand) for the first
@@ -430,10 +439,9 @@ fn scan_env_options<W: AsRef<[u8]>>(words: &[W]) -> EnvScan {
 /// The command an `env` invocation runs, once its options, `-` and
 /// `NAME=VALUE` operands are past.
 pub enum EnvCommand {
-	/// First word and byte offset of the `-S`/`--split-string` command line.
-	/// A separate value (`-S omp`) is offset 0 in the next word; an attached
-	/// one (`-Somp`, `--split-string=omp`) starts past the option.
-	Split(usize, usize),
+	/// A `-S`/`--split-string` command line, which `env` splits and scans
+	/// again before it finds the command.
+	Split(EnvSplit),
 	/// Word index of the ordinary command.
 	Command(usize),
 	/// The invocation runs no command (options only, or `env` rejects it).
@@ -447,10 +455,7 @@ pub enum EnvCommand {
 /// command line, nor is `-` or a `NAME=VALUE` operand.
 pub fn env_command<W: AsRef<[u8]>>(words: &[W]) -> EnvCommand {
 	match scan_env_options(words) {
-		EnvScan::Split(split) => EnvCommand::Split(
-			if split.words == 2 { split.option_at + 1 } else { split.option_at },
-			if split.words == 2 { 0 } else { split.value_offset },
-		),
+		EnvScan::Split(split) => EnvCommand::Split(split),
 		EnvScan::Space(_) => EnvCommand::None,
 		EnvScan::Command(at) => {
 			let mut at = at.min(words.len());
@@ -490,6 +495,118 @@ fn scan_options(argv: &[OsString]) -> Option<Found> {
 		EnvScan::Space(c) => Some(Found::Space(c)),
 		EnvScan::Command(_) => None,
 	}
+}
+
+/// The words `env -S` splits `line` into, when they are known before `env`
+/// runs: `None` when the line expands `${VARNAME}` or `env` rejects it.
+pub fn split_command_line(line: &[u8]) -> Option<Vec<Vec<u8>>> {
+	let mut expands = false;
+	let words = split_string(line, |_| {
+		expands = true;
+		None
+	})
+	.ok()?;
+	(!expands).then_some(words)
+}
+
+/// Splits a `-S` string into arguments: quotes, backslash escapes, `#`
+/// comments, and `${VARNAME}`, whose value `var` gives (`None`: unset,
+/// replaced with nothing). The error is `env`'s diagnostic.
+///
+/// uutils' splitter also expands `$VAR` and `${VAR:-default}` and reports
+/// positions; GNU accepts neither form, so this follows GNU.
+fn split_string(
+	string: &[u8],
+	mut var: impl FnMut(&str) -> Option<String>,
+) -> Result<Vec<Vec<u8>>, String> {
+	fn start_arg<'a>(args: &'a mut Vec<Vec<u8>>, sep: &mut bool) -> &'a mut Vec<u8> {
+		if *sep {
+			*sep = false;
+			return args.push_mut(Vec::new());
+		}
+		args.last_mut().expect("started")
+	}
+
+	let mut args: Vec<Vec<u8>> = Vec::new();
+	let (mut dq, mut sq, mut sep) = (false, false, true);
+	let mut i = 0;
+	while i < string.len() {
+		let mut newc = string[i];
+		match newc {
+			b'\'' if !dq => {
+				sq = !sq;
+				start_arg(&mut args, &mut sep);
+				i += 1;
+				continue;
+			},
+			b'"' if !sq => {
+				dq = !dq;
+				start_arg(&mut args, &mut sep);
+				i += 1;
+				continue;
+			},
+			c if C_ISSPACE_CHARS.contains(&c) && !(sq || dq) => {
+				sep = true;
+				while string.get(i).is_some_and(|c| C_ISSPACE_CHARS.contains(c)) {
+					i += 1;
+				}
+				continue;
+			},
+			// '#' starting an argument comments out the rest.
+			b'#' if sep => return Ok(args),
+			b'\\' if !(sq && !matches!(string.get(i + 1), Some(b'\\' | b'\''))) => {
+				i += 1;
+				let Some(&escaped) = string.get(i) else {
+					return Err("invalid backslash at end of string in -S".to_owned());
+				};
+				newc = match escaped {
+					b'"' | b'#' | b'$' | b'\'' | b'\\' => escaped,
+					b'_' if !dq => {
+						i += 1;
+						sep = true;
+						continue;
+					},
+					b'_' => b' ',
+					b'c' if dq => {
+						return Err("'\\c' must not appear in double-quoted -S string".to_owned());
+					},
+					b'c' => return Ok(args),
+					b'f' => b'\x0c',
+					b'n' => b'\n',
+					b'r' => b'\r',
+					b't' => b'\t',
+					b'v' => b'\x0b',
+					other => {
+						return Err(format!(
+							"invalid sequence '\\{}' in -S",
+							String::from_utf8_lossy(&[other])
+						));
+					},
+				};
+			},
+			b'$' if !sq => {
+				let Some(name) = scan_varname(&string[i..]) else {
+					return Err(format!(
+						"only ${{VARNAME}} expansion is supported, error at: {}",
+						String::from_utf8_lossy(&string[i..])
+					));
+				};
+				if let Some(value) = var(&String::from_utf8_lossy(name)) {
+					start_arg(&mut args, &mut sep).extend(value.as_bytes());
+				}
+				// Past "${", the name, and "}".
+				i += name.len() + 3;
+				continue;
+			},
+			_ => {},
+		}
+		start_arg(&mut args, &mut sep).push(newc);
+		i += 1;
+	}
+	if dq || sq {
+		return Err("no terminating quote in -S string".to_owned());
+	}
+	Ok(args)
 }
 
 /// The exit status `env` stops with; the diagnostic is already written.
@@ -773,106 +890,20 @@ impl Run<'_> {
 		Ok(0)
 	}
 
-	/// Splits a `-S` string into arguments: quotes, backslash escapes, `#`
-	/// comments, and `${VARNAME}` from the environment `env` started with.
-	///
-	/// uutils' splitter also expands `$VAR` and `${VAR:-default}` and reports
-	/// positions; GNU accepts neither form, so this follows GNU.
+	/// Splits a `-S` string as [`split_string`] does, `${VARNAME}` from the
+	/// environment `env` started with.
 	fn build_argv(&mut self, string: &[u8]) -> Result<Vec<Vec<u8>>, Exit> {
-		fn start_arg<'a>(args: &'a mut Vec<Vec<u8>>, sep: &mut bool) -> &'a mut Vec<u8> {
-			if *sep {
-				*sep = false;
-				return args.push_mut(Vec::new());
+		split_string(string, |name| {
+			let value = self.host.var(name).map(str::to_owned);
+			match &value {
+				Some(value) => {
+					self.vmsg(&format!("expanding ${{{name}}} into {}\n", value.quote()));
+				},
+				None => self.vmsg(&format!("replacing ${{{name}}} with empty string\n")),
 			}
-			args.last_mut().expect("started")
-		}
-
-		let mut args: Vec<Vec<u8>> = Vec::new();
-		let (mut dq, mut sq, mut sep) = (false, false, true);
-		let mut i = 0;
-		while i < string.len() {
-			let mut newc = string[i];
-			match newc {
-				b'\'' if !dq => {
-					sq = !sq;
-					start_arg(&mut args, &mut sep);
-					i += 1;
-					continue;
-				},
-				b'"' if !sq => {
-					dq = !dq;
-					start_arg(&mut args, &mut sep);
-					i += 1;
-					continue;
-				},
-				c if C_ISSPACE_CHARS.contains(&c) && !(sq || dq) => {
-					sep = true;
-					while string.get(i).is_some_and(|c| C_ISSPACE_CHARS.contains(c)) {
-						i += 1;
-					}
-					continue;
-				},
-				// '#' starting an argument comments out the rest.
-				b'#' if sep => return Ok(args),
-				b'\\' if !(sq && !matches!(string.get(i + 1), Some(b'\\' | b'\''))) => {
-					i += 1;
-					let Some(&escaped) = string.get(i) else {
-						return Err(self.die("invalid backslash at end of string in -S"));
-					};
-					newc = match escaped {
-						b'"' | b'#' | b'$' | b'\'' | b'\\' => escaped,
-						b'_' if !dq => {
-							i += 1;
-							sep = true;
-							continue;
-						},
-						b'_' => b' ',
-						b'c' if dq => {
-							return Err(self.die("'\\c' must not appear in double-quoted -S string"));
-						},
-						b'c' => return Ok(args),
-						b'f' => b'\x0c',
-						b'n' => b'\n',
-						b'r' => b'\r',
-						b't' => b'\t',
-						b'v' => b'\x0b',
-						other => {
-							let message =
-								format!("invalid sequence '\\{}' in -S", String::from_utf8_lossy(&[other]));
-							return Err(self.die(&message));
-						},
-					};
-				},
-				b'$' if !sq => {
-					let Some(name) = scan_varname(&string[i..]) else {
-						let message = format!(
-							"only ${{VARNAME}} expansion is supported, error at: {}",
-							String::from_utf8_lossy(&string[i..])
-						);
-						return Err(self.die(&message));
-					};
-					let name = String::from_utf8_lossy(name).into_owned();
-					match self.host.var(&name).map(str::to_owned) {
-						Some(value) => {
-							let arg = start_arg(&mut args, &mut sep);
-							self.vmsg(&format!("expanding ${{{name}}} into {}\n", value.quote()));
-							arg.extend(value.as_bytes());
-						},
-						None => self.vmsg(&format!("replacing ${{{name}}} with empty string\n")),
-					}
-					// Past "${", the name, and "}".
-					i += name.len() + 3;
-					continue;
-				},
-				_ => {},
-			}
-			start_arg(&mut args, &mut sep).push(newc);
-			i += 1;
-		}
-		if dq || sq {
-			return Err(self.die("no terminating quote in -S string"));
-		}
-		Ok(args)
+			value
+		})
+		.map_err(|message| self.die(&message))
 	}
 
 	/// Reads `--env0-from` entries: NUL-terminated, from a file or `-`
@@ -1942,11 +1973,21 @@ mod tests {
 
 		assert!(matches!(
 			super::env_command(&["/usr/bin/env", "--ch", "/tmp", "-S", "omp"]),
-			super::EnvCommand::Split(4, 0)
+			super::EnvCommand::Split(super::EnvSplit {
+				option_at: 3,
+				words: 2,
+				value_offset: 0,
+				..
+			})
 		));
 		assert!(matches!(
 			super::env_command(&["env", "--split-string=omp", "read"]),
-			super::EnvCommand::Split(1, 15)
+			super::EnvCommand::Split(super::EnvSplit {
+				option_at: 1,
+				words: 1,
+				value_offset: 15,
+				..
+			})
 		));
 		// The command past the options, `-` and `NAME=VALUE` operands; an
 		// unambiguous long option's value is not the command.

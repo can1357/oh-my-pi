@@ -225,6 +225,8 @@ pub fn shell_launch(words: Vec<String>, windows: Option<bool>) -> Option<ShellLa
 	}
 	let program = launch.program(&words)?.to_string();
 	Some(ShellLaunch { index: u32::try_from(launch.at).ok()?, program })
+}
+
 #[napi(object)]
 #[derive(Debug, Clone)]
 pub struct ApprovalSimpleCommand {

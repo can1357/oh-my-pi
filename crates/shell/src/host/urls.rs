@@ -115,25 +115,24 @@ pub(super) fn names_url(spec: &SpawnSpec<'_>) -> bool {
 		|| (omp_at != Some(0) && spec.env.iter().any(|(name, value)| env_url(name, value)))
 }
 
-/// The launch of `omp` in `argv` when `path`/`argv` invokes it locally: `at`
-/// is `0` when `omp` is the spawned program itself, or the target index behind
+/// The launch of `omp` when `path` with `argv` invokes it locally: `at` is
+/// `0` when `omp` is the spawned program itself, or the target index behind
 /// known wrappers (`nice`, `nohup`, `npx`, `bunx`, `sudo`, `env`, `time`,
 /// `xargs`, `uv run`, …) and their options. `None` for non-`omp` commands and
-/// remote (`ssh`) launches.
+/// remote (`ssh`) launches. The first launcher is the file `path` names:
+/// `argv[0]` is only the name it is given (`exec -a NAME`, `exec -l`).
 fn omp_command(path: &[u8], argv: &[BString]) -> Option<crate::bash::launch::Launch> {
 	if is_omp(path) {
-		return Some(crate::bash::launch::Launch {
-			at:     0,
-			remote: false,
-			offset: 0,
-			packed: false,
-		});
+		return Some(crate::bash::launch::Launch::default());
 	}
-	let launch = crate::bash::launch::launch(argv);
-	if launch.remote || launch.at >= argv.len() {
+	let words: Vec<&[u8]> = std::iter::once(path)
+		.chain(argv.iter().skip(1).map(|arg| arg.as_bytes()))
+		.collect();
+	let launch = crate::bash::launch::launch(&words);
+	if launch.remote || launch.at >= words.len() {
 		return None;
 	}
-	let program = launch.program(argv)?;
+	let program = launch.program(&words)?;
 	is_omp(program.as_bytes()).then_some(launch)
 }
 
@@ -264,12 +263,15 @@ pub(super) async fn resolve(fs: &omp_vfs::Fs, names: &Names) -> io::Result<Names
 		_ => names.path.clone(),
 	};
 	let command = omp_command(&names.path, &names.argv);
-	let omp_at = command.map(|launch| launch.at);
+	let omp_at = command.as_ref().map(|launch| launch.at);
 	let mut argv = Vec::with_capacity(names.argv.len());
 	for (i, arg) in names.argv.iter().enumerate() {
 		let host = if i == 0 || omp_at.is_some_and(|at| i > at) {
 			None
-		} else if command.is_some_and(|launch| launch.packed && launch.at == i) {
+		} else if command
+			.as_ref()
+			.is_some_and(|launch| launch.packed && launch.at == i)
+		{
 			// A command line split into words (`env -S "omp read x"`): its
 			// words are the program's own and cannot be resolved apart.
 			// Spaces in an ordinary path are not that line.
@@ -444,6 +446,8 @@ mod tests {
 			(&["/usr/bin/env", "--unset", "FOO", "-i", "omp", "read", "local://out.txt"][..], 4),
 			(&["npx", "--loglevel", "warn", "omp", "read", "local://out.txt"][..], 3),
 			(&["bunx", "--minimum-release-age", "86400", "omp", "read", "local://out.txt"][..], 3),
+			(&["bun", "x", "--bun", "omp", "read", "local://out.txt"][..], 3),
+			(&["npx", "--script-shell", "/bin/bash", "omp", "read", "local://out.txt"][..], 3),
 			(&["timeout", "-k", "5", "30", "omp", "read", "local://out.txt"][..], 4),
 			(&["nohup", "omp", "read", "local://out.txt"][..], 1),
 			(&["setsid", "omp", "read", "local://out.txt"][..], 1),
@@ -468,5 +472,17 @@ mod tests {
 				"expected Some({expected_at}) for {omp_cmd:?}"
 			);
 		}
+	}
+
+	#[test]
+	fn omp_argv_index_walks_from_the_file_that_runs_not_its_argv0() {
+		// `exec -a display-name /usr/bin/env omp …`, `exec -l env omp …`.
+		for argv0 in ["display-name", "-env"] {
+			let args = bvec(&[argv0, "omp", "read", "skill://tdd"]);
+			assert_eq!(omp_argv_index(b"/usr/bin/env", &args), Some(1), "{argv0}");
+		}
+		// `exec -a env grep omp …` runs `grep`.
+		let args = bvec(&["env", "omp", "read", "local://out.txt"]);
+		assert_eq!(omp_argv_index(b"/usr/bin/grep", &args), None);
 	}
 }
