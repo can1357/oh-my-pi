@@ -45,6 +45,7 @@ cmd=diff            diff         1.4   # unified or normal (`3c3`, `<`, `>`) for
 cmdflag=diff:-c|-C|--context|-y|--side-by-side|-e|--ed|-n|--rcs|-s|--brief|--report-identical-files diff        -3.0   # context, side-by-side, ed and summary formats
 next=diff           diff         6.0   # `... | diff - file`: the last writer prints the patch
 next=diff           plain       -5.0
+nextflag=diff:-q|--brief|-s|--report-identical-files|-c|-C|--context|-y|--side-by-side|-e|--ed|-n|--rcs diff        -9.0   # ...unless it prints a summary or another format
 cmdflag=diff:-u     diff         1.0
 cmdflag=diff:-q     diff        -4.0
 
