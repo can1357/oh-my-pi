@@ -101,6 +101,7 @@
 - Removed the documented `PI_TUI_TSP_RECORD` variable, which no longer did anything ([#21095](https://github.com/can1357/oh-my-pi/issues/21095))
 - `edit` is more robust: consecutive deletions, trailing blank-line changes, multi-file parse failures, empty Replace Block bodies and a stray last Find are handled correctly; more slightly malformed edits apply; errors are clearer
 - Bash `pgrep`/`pkill`/`pidwait` use POSIX extended regex, and `pkill` refuses overly broad signals
+- Bash `pkill -f .` is refused also while a zombie or a process with an empty command line is in view, instead of signalling every other process ([#21318](https://github.com/can1357/oh-my-pi/pull/21318) by [@sjawhar](https://github.com/sjawhar))
 - `--restore` and `/restart` no longer re-run interrupted tool calls, and only restart subagents from the last run ([#16868](https://github.com/can1357/oh-my-pi/issues/16868))
 - Claude `reasoning_extraction` refusals are retried for unrecognized Claude model ids, and the fix carries over to resumed sessions ([#21172](https://github.com/can1357/oh-my-pi/issues/21172), [#21113](https://github.com/can1357/oh-my-pi/pull/21113) by [@Mannan-Goyal](https://github.com/Mannan-Goyal))
 - Long advisor reviews stay within the advisor model's context window
