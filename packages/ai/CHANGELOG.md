@@ -2,9 +2,13 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- `AuthGatewayClientTable` takes the storage's usage API, to check that a client's `reservePct` can be measured: `new AuthGatewayClientTable(sessions, gatewayTokens)` -> `new AuthGatewayClientTable(sessions, usage, gatewayTokens)`
+
 ### Added
 
-- Auth-gateway client tokens take a `reservePct`: once every account a client may use has no more than that share of its usage window left, the client gets a `429` with `Retry-After` until the window resets, while the gateway token is still served
+- `sessions.restrict` takes `{ reservePct }`, making account reserve a hard stop for that session: key resolution throws `UsageReserveError` once no allowed account is measured above it, and auth-gateway client entries accept the same `reservePct`
 
 ### Fixed
 
