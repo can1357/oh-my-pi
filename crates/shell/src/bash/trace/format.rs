@@ -11,15 +11,14 @@
 //! program, git's `REV:path`); what any token says about the output lives
 //! only in `format.weights`.
 
-use std::{
-	collections::{HashMap, HashSet},
-	sync::LazyLock,
-};
+use std::{borrow::Cow, fmt::Write as _, sync::LazyLock};
 
 use bstr::{BString, ByteSlice};
 use regex::Regex;
 
 use crate::bash::event::{RedirInfo, RedirKind};
+
+const N: usize = FORMATS.len();
 
 /// Scored formats, in tie-break order. `file` and `rows` carry the operands'
 /// extension; the row-shape classes after them name a renderer that checks
@@ -133,8 +132,8 @@ const READER_FORMATS: &[&str] = &["file", "rows", "diff", "patch-rows", "json"];
 const SUBCOMMANDS: &[&str] = &["git", "gh", "npm", "cargo", "bun", "docker", "kubectl"];
 
 /// Token → per-format weight, in [`FORMATS`] order.
-static WEIGHTS: LazyLock<HashMap<String, [f32; FORMATS.len()]>> = LazyLock::new(|| {
-	let mut rows: HashMap<String, [f32; FORMATS.len()]> = HashMap::new();
+static WEIGHTS: LazyLock<Weights> = LazyLock::new(|| {
+	let mut w = Weights { index: hashbrown::HashMap::new(), rows: Vec::new(), reads: Vec::new() };
 	for line in include_str!("format.weights").lines() {
 		let line = line.split('#').next().unwrap_or("").trim();
 		let mut parts = line.split_whitespace();
@@ -151,10 +150,43 @@ static WEIGHTS: LazyLock<HashMap<String, [f32; FORMATS.len()]>> = LazyLock::new(
 			.position(|f| *f == fmt)
 			.unwrap_or_else(|| panic!("format.weights: unknown format `{fmt}` in `{line}`"));
 		let val: f32 = val.parse().expect("format.weights: numeric weight");
-		rows.entry(tok.to_owned()).or_default()[index] += val;
+		// `a|b` after the last `:` (else the `=`) lists spellings of one weight.
+		let split = tok
+			.rfind(':')
+			.or_else(|| tok.find('='))
+			.map_or(0, |i| i + 1);
+		let (prefix, spellings) = tok.split_at(split);
+		for spelling in spellings.split('|') {
+			let key = format!("{prefix}{spelling}").into_boxed_str();
+			let next = u16::try_from(w.rows.len()).expect("format.weights: under 65536 tokens");
+			let row = *w.index.entry(key).or_insert(next);
+			if row == next {
+				w.rows.push([0.0; N]);
+			}
+			w.rows[row as usize][index] += val;
+		}
 	}
-	rows
+	let readers: Vec<usize> = READER_FORMATS
+		.iter()
+		.map(|f| FORMATS.iter().position(|x| x == f).expect("reader format"))
+		.collect();
+	w.reads = w
+		.rows
+		.iter()
+		.map(|row| readers.iter().any(|&i| row[i] > 0.0))
+		.collect();
+	w
 });
+
+/// The weights, interned: token → row of per-format weights, in [`FORMATS`]
+/// order.
+struct Weights {
+	index: hashbrown::HashMap<Box<str>, u16>,
+	rows:  Vec<[f32; N]>,
+	/// The row weighs for a format that prints a file's content
+	/// ([`READER_FORMATS`]).
+	reads: Vec<bool>,
+}
 
 /// `-c1-90`, `-c-200`: a range that keeps each row's start.
 static FROM_START: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^1?-\d+$").unwrap());
@@ -198,26 +230,63 @@ static JQ_SCALAR: LazyLock<Regex> = LazyLock::new(|| {
 	Regex::new(r"^(?:length|tostring|tojson|type|add|has\(.*\)|test\(.*\)|.*\|\s*length)$").unwrap()
 });
 
-/// Token counts: a stage contributes each token once; tokens of several stages
-/// add up.
-#[derive(Default)]
-struct Bag {
-	counts: HashMap<String, u32>,
-	stage:  HashSet<String>,
-	/// The first stage's tokens.
-	first:  HashSet<String>,
+/// Scores a pipeline as its tokens stream in: a stage adds each token's row
+/// once; tokens of several stages add up. Tokens are looked up as they are
+/// written into one reused buffer, never stored.
+struct Scorer {
+	w:           &'static Weights,
+	score:       [f32; N],
+	/// Rows this stage already added.
+	stage:       Vec<u16>,
+	/// Tokens now come from the first stage.
+	first:       bool,
+	/// A first-stage token weighs for a format that prints a file's content.
+	first_reads: bool,
+	buf:         String,
 }
 
-impl Bag {
-	fn add(&mut self, tok: impl Into<String>) {
-		let tok: String = tok
-			.into()
-			.chars()
-			.map(|c| if c.is_whitespace() { '_' } else { c })
-			.collect();
-		if self.stage.insert(tok.clone()) {
-			*self.counts.entry(tok).or_default() += 1;
+impl Scorer {
+	fn new() -> Self {
+		let w = &*WEIGHTS;
+		let score = w
+			.index
+			.get("bias")
+			.map_or([0.0; N], |&row| w.rows[row as usize]);
+		Self { w, score, stage: Vec::new(), first: false, first_reads: false, buf: String::new() }
+	}
+
+	fn add(&mut self, tok: &str) {
+		if tok.contains(char::is_whitespace) {
+			let tok: String = tok
+				.chars()
+				.map(|c| if c.is_whitespace() { '_' } else { c })
+				.collect();
+			self.hit(&tok);
+		} else {
+			self.hit(tok);
 		}
+	}
+
+	fn add_fmt(&mut self, args: std::fmt::Arguments<'_>) {
+		let mut buf = std::mem::take(&mut self.buf);
+		buf.clear();
+		let _ = buf.write_fmt(args);
+		self.add(&buf);
+		self.buf = buf;
+	}
+
+	fn hit(&mut self, tok: &str) {
+		let Some(&row) = self.w.index.get(tok) else {
+			return;
+		};
+		if self.stage.contains(&row) {
+			return;
+		}
+		self.stage.push(row);
+		for (s, w) in self.score.iter_mut().zip(&self.w.rows[row as usize]) {
+			*s += w;
+		}
+		self.first_reads |= self.first && self.w.reads[row as usize];
 	}
 
 	fn next_stage(&mut self) {
@@ -308,10 +377,10 @@ enum Arg<'a> {
 	Operand(&'a str, bool),
 }
 
-fn parse_args(args: &[String]) -> Vec<Arg<'_>> {
+fn parse_args<'a>(args: &'a [Cow<'a, str>]) -> Vec<Arg<'a>> {
 	let (mut out, mut ended, mut short) = (Vec::new(), false, false);
 	for a in args {
-		let a = a.as_str();
+		let a = a.as_ref();
 		if ended || a == "-" || !a.starts_with('-') {
 			out.push(Arg::Operand(a, short && COUNT_VALUE.is_match(a)));
 			short = false;
@@ -410,8 +479,8 @@ fn jq_shape(expr: &str) -> Option<&'static str> {
 
 /// Tokens of a pipeline, and the extension its first stage's operands name (one
 /// language only).
-fn tokens(stages: &[Stage<'_>]) -> (Bag, Option<String>) {
-	let mut toks = Bag::default();
+fn tokens(stages: &[Stage<'_>]) -> (Scorer, Option<String>) {
+	let mut toks = Scorer::new();
 	for stage in stages {
 		for r in stage.redirs {
 			match r.op {
@@ -426,20 +495,17 @@ fn tokens(stages: &[Stage<'_>]) -> (Bag, Option<String>) {
 		}
 	}
 	// language group → one extension of it, as written
-	let mut langs: HashMap<String, String> = HashMap::new();
+	let mut langs: Vec<(&'static str, String)> = Vec::new();
 	for (idx, stage) in stages.iter().enumerate() {
 		toks.next_stage();
-		let argv: Vec<String> = stage
-			.argv
-			.iter()
-			.map(|a| a.to_str_lossy().into_owned())
-			.collect();
+		toks.first = idx == 0;
+		let argv: Vec<Cow<'_, str>> = stage.argv.iter().map(|a| a.to_str_lossy()).collect();
 		let Some(first) = argv.first() else {
 			continue;
 		};
 		let cmd = command_name(first);
 		let role = if idx == 0 { "cmd" } else { "next" };
-		toks.add(format!("{role}={cmd}"));
+		toks.add_fmt(format_args!("{role}={cmd}"));
 		if idx > 0 {
 			toks.add("next=*"); // any downstream stage; row-keeping filters cancel it
 		}
@@ -448,19 +514,19 @@ fn tokens(stages: &[Stage<'_>]) -> (Bag, Option<String>) {
 		if idx == 0 && has_sub && SUBCOMMANDS.contains(&cmd.as_str()) {
 			let mut rest = args;
 			while let Some(head) = rest.first() {
-				match head.as_str() {
+				match head.as_ref() {
 					"-C" | "-c" | "-R" | "--repo" => rest = rest.get(2..).unwrap_or(&[]),
 					"--no-pager" => rest = &rest[1..],
 					_ => break,
 				}
 			}
-			let words: Vec<&String> = rest.iter().filter(|a| !a.starts_with('-')).collect();
-			if let Some(w0) = words.first() {
-				toks.add(format!("sub={cmd}:{w0}"));
+			let mut words = rest.iter().filter(|a| !a.starts_with('-'));
+			if let Some(w0) = words.next() {
+				toks.add_fmt(format_args!("sub={cmd}:{w0}"));
 				if matches!(cmd.as_str(), "gh" | "git")
-					&& let Some(w1) = words.get(1)
+					&& let Some(w1) = words.next()
 				{
-					toks.add(format!("sub={cmd}:{w0}:{w1}"));
+					toks.add_fmt(format_args!("sub={cmd}:{w0}:{w1}"));
 				}
 			}
 		}
@@ -470,20 +536,20 @@ fn tokens(stages: &[Stage<'_>]) -> (Bag, Option<String>) {
 			.filter(|p| matches!(p, Arg::Operand(_, false)))
 			.count();
 		if operands == 0 {
-			toks.add(format!("{role}nargs={cmd}:0"));
+			toks.add_fmt(format_args!("{role}nargs={cmd}:0"));
 		}
 		if operands > 1 {
-			toks.add(format!("{role}nargs={cmd}:many"));
+			toks.add_fmt(format_args!("{role}nargs={cmd}:many"));
 		}
 		if operands > 2 {
-			toks.add(format!("{role}nargs={cmd}:3+"));
+			toks.add_fmt(format_args!("{role}nargs={cmd}:3+"));
 		}
 		// The pattern operand of a search names no file.
 		let pattern_flag = parsed.iter().any(|p| match p {
 			Arg::Flag(name, _) => PATTERN_FLAGS.contains(name),
 			Arg::Cluster(c) => c[1..]
 				.chars()
-				.any(|l| PATTERN_FLAGS.contains(&format!("-{l}").as_str())),
+				.any(|l| PATTERN_FLAGS.iter().any(|f| f.len() == 2 && f.ends_with(l))),
 			Arg::Operand(..) => false,
 		});
 		let pattern = (PATTERN_FIRST.contains(&cmd.as_str()) && !pattern_flag)
@@ -499,7 +565,7 @@ fn tokens(stages: &[Stage<'_>]) -> (Bag, Option<String>) {
 				&& let Some(flag) = prev_flag
 				&& FROM_START.is_match(a)
 			{
-				toks.add(format!("{role}flag={cmd}:{flag}=from-start")); // `-c 1-90`
+				toks.add_fmt(format_args!("{role}flag={cmd}:{flag}=from-start")); // `-c 1-90`
 			}
 			prev_flag = match *arg {
 				Arg::Flag(name, None) if name.chars().count() == 2 => Some(name),
@@ -507,41 +573,41 @@ fn tokens(stages: &[Stage<'_>]) -> (Bag, Option<String>) {
 			};
 			let (a, flag_value) = match *arg {
 				Arg::Cluster(name) => {
-					toks.add(format!("{role}flag={cmd}:{name}"));
+					toks.add_fmt(format_args!("{role}flag={cmd}:{name}"));
 					for letter in name[1..].chars() {
-						toks.add(format!("{role}flag={cmd}:-{letter}"));
+						toks.add_fmt(format_args!("{role}flag={cmd}:-{letter}"));
 					}
 					continue;
 				},
 				Arg::Flag(name, value) => {
-					toks.add(format!("{role}flag={cmd}:{name}"));
+					toks.add_fmt(format_args!("{role}flag={cmd}:{name}"));
 					if value.is_some_and(|v| FROM_START.is_match(v)) {
-						toks.add(format!("{role}flag={cmd}:{name}=from-start"));
+						toks.add_fmt(format_args!("{role}flag={cmd}:{name}=from-start"));
 					}
 					if value.is_some_and(|v| HASH_FORMAT.is_match(v)) {
-						toks.add(format!("{role}flag={cmd}:{name}=hash")); // rows lead with the hash
+						toks.add_fmt(format_args!("{role}flag={cmd}:{name}=hash")); // rows lead with the hash
 					}
 					continue;
 				},
 				Arg::Operand(a, flag_value) => (a, flag_value),
 			};
 			if SED_RANGE.is_match(a) {
-				toks.add(format!("{role}arg={cmd}:range"));
+				toks.add_fmt(format_args!("{role}arg={cmd}:range"));
 			}
 			if cmd == "jq" || cmd == "gh" {
 				if a == ".body" {
-					toks.add(format!("{role}arg={cmd}:jq-body"));
+					toks.add_fmt(format_args!("{role}arg={cmd}:jq-body"));
 				} else if (a.starts_with(['.', '[', '{']) || a.contains('|') || JQ_WORD.is_match(a))
 					&& let Some(shape) = jq_shape(a)
 				{
-					toks.add(format!("{role}arg={cmd}:jq-{shape}"));
+					toks.add_fmt(format_args!("{role}arg={cmd}:jq-{shape}"));
 				}
 			}
 			if cmd == "awk" && AWK_ROWS.is_match(a.trim()) {
-				toks.add(format!("{role}arg=awk:rows"));
+				toks.add_fmt(format_args!("{role}arg=awk:rows"));
 			}
 			if cmd == "sed" && SED_PRINTS_VALUES.is_match(a) {
-				toks.add(format!("{role}arg=sed:subst"));
+				toks.add_fmt(format_args!("{role}arg=sed:subst"));
 			}
 			if idx == 0 && cmd == "git" && REV_PATH.is_match(a) {
 				toks.add("arg=git:rev-path");
@@ -551,24 +617,24 @@ fn tokens(stages: &[Stage<'_>]) -> (Bag, Option<String>) {
 				&& !flag_value
 				&& let Some(ext) = operand_extension(a)
 			{
-				toks.add(format!("ext={ext}"));
+				toks.add_fmt(format_args!("ext={ext}"));
 				// An unknown extension (`.txt`, or `vi.fn` inside a pattern) names
 				// no grammar.
 				if let Some(group) = lang_of(&ext) {
-					langs.entry(group.to_owned()).or_insert(ext);
+					if !langs.iter().any(|(g, _)| *g == group) {
+						langs.push((group, ext));
+					}
 					toks.add("lang=known");
 				}
 			}
 		}
-		if idx == 0 {
-			toks.first.clone_from(&toks.stage);
-		}
 	}
+	toks.first = false;
 	if langs.len() > 1 {
 		toks.add("ext=mixed");
 	}
 	let ext = if langs.len() == 1 {
-		langs.into_values().next()
+		langs.pop().map(|(_, e)| e)
 	} else {
 		None
 	};
@@ -589,14 +655,7 @@ pub fn classify(stages: &[Stage<'_>]) -> Option<String> {
 	}
 	let (toks, ext) = tokens(stages);
 	let patch = ext.as_deref().is_some_and(|e| lang_of(e) == Some("diff"));
-	let mut score = WEIGHTS.get("bias").copied().unwrap_or_default();
-	for (tok, &count) in &toks.counts {
-		if let Some(row) = WEIGHTS.get(tok) {
-			for (s, w) in score.iter_mut().zip(row) {
-				*s += w * count as f32;
-			}
-		}
-	}
+	let score = toks.score;
 	let mut best = 0;
 	for (i, s) in score.iter().enumerate() {
 		if *s > score[best] {
@@ -610,22 +669,10 @@ pub fn classify(stages: &[Stage<'_>]) -> Option<String> {
 		"rows" => ext.map(|e| format!("rows:{e}")),
 		// Bare `N:` rows are the first stage's file only when that stage prints a
 		// file's content (`bun test x.ts | rg -n err` does not).
-		"numbered" => {
-			let reads = toks.first.iter().any(|tok| {
-				WEIGHTS.get(tok).is_some_and(|row| {
-					READER_FORMATS.iter().any(|f| {
-						FORMATS
-							.iter()
-							.position(|x| x == f)
-							.is_some_and(|i| row[i] > 0.0)
-					})
-				})
-			});
-			Some(match ext {
-				Some(e) if reads && !patch => format!("numbered:{e}"),
-				_ => "numbered".to_owned(),
-			})
-		},
+		"numbered" => Some(match ext {
+			Some(e) if toks.first_reads && !patch => format!("numbered:{e}"),
+			_ => "numbered".to_owned(),
+		}),
 		other => Some(other.to_owned()),
 	}
 }
@@ -745,7 +792,14 @@ mod tests {
 	#[test]
 	fn every_weight_row_names_a_format() {
 		// The loader panics on a mistyped format; forcing it is the test.
-		assert!(WEIGHTS.contains_key("bias"));
+		assert!(WEIGHTS.index.contains_key("bias"));
+		// `a|b` spellings: one row each.
+		assert!(
+			WEIGHTS
+				.index
+				.contains_key("cmdflag=rg:--files-with-matches")
+		);
+		assert!(WEIGHTS.index.contains_key("cmdflag=rg:-l"));
 		assert!(exit_one_ok(&[BString::from("/usr/bin/diff"), BString::from("-u")]));
 		assert!(!exit_one_ok(&[BString::from("git"), BString::from("diff")]));
 	}
