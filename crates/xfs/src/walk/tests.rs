@@ -1733,19 +1733,20 @@ async fn a_batch_file_open_refuses_a_file_swapped_for_a_symlink() {
 	assert!(!escaped(read.iter().map(String::as_str)), "read through the swapped link: {read:?}");
 }
 
-/// Case A for a walk whose root listing comes from the cache: `sub` (changed
-/// since, so listed afresh) opens without its parent's handle after it is
+/// Case A for a walk at its handle cap, whose root listing comes from the
+/// cache: no listing hands its handle on, so `sub` (changed since, so listed
+/// afresh) is stated and then opened below the root's handle, after it is
 /// swapped for a symlink to a directory outside the root. The walk does not
 /// descend into the link. Where the cache keeps no listings, the root is
-/// listed afresh and `sub` opens relative to it, which refuses the link too.
+/// listed afresh and `sub` opens below the root's handle too.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
-async fn a_walk_below_a_cached_listing_refuses_a_swapped_directory() {
+async fn a_walk_at_its_handle_cap_below_a_cached_listing_refuses_a_swapped_directory() {
 	let tree = SwapTree::new("walk-cached-a", 0, Outside::OtherName);
 	let cache = leaked_cache(1 << 20);
 	let opts = Options { hidden: true, ..Options::default() };
 	let filter = |_: &mut Worker<'_>, _: &mut Entry<'_>| Action::Continue;
-	let cached = listings_cached(&tree.root).await;
+	listings_cached(&tree.root).await;
 	settle();
 	let filled = collect_in(&Fs::native(), &tree.root, &opts, true, filter, Some(cache))
 		.await
@@ -1753,19 +1754,106 @@ async fn a_walk_below_a_cached_listing_refuses_a_swapped_directory() {
 	assert_eq!(filled.len(), 2, "sub and its file");
 	std::fs::write(tree.sub.join("changed.txt"), "").expect("sub changes");
 	tree.swap_dir_before_open(&tree.sub_name);
+	parallel::seam::at_handle_cap(&tree.root);
 	let got = collect_in(&Fs::native(), &tree.root, &opts, true, filter, Some(cache))
 		.await
 		.expect("cached");
 	let paths: Vec<String> = got.iter().map(|entry| lossy(&entry)).collect();
-	let swapped = tree.swapped();
-	assert!(swapped.is_some(), "the swap did not run");
-	if cached {
-		assert_ne!(swapped, Some(Open::At), "the root was not cached");
-	}
+	assert_eq!(tree.swapped(), Some(Open::Beneath), "sub did not open below the root");
 	assert!(
 		!paths.iter().any(|path| path.contains("secret")),
 		"descended into the swapped link: {paths:?}"
 	);
+}
+
+/// Case A for a cached directory whose subdirectories the walk descends: a
+/// walk that does not follow symlinks opens it at the cache lookup, relative
+/// to its parent's handle (here the root's, which the cached root listing
+/// hands on), so that they are stated relative to it. `sub`, swapped for a
+/// symlink to a directory outside the root just before that open, is
+/// refused there and not descended. Where the cache keeps no listings, `sub`
+/// is listed afresh, and that open refuses the link too.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cached_directory_swapped_for_a_symlink_before_its_lookup_open_is_not_walked() {
+	let tree = SwapTree::new("walk-cached-open", 0, Outside::OtherName);
+	std::fs::create_dir(tree.sub.join("inner")).expect("sub has a subdirectory");
+	let cache = leaked_cache(1 << 20);
+	let opts = Options { hidden: true, ..Options::default() };
+	let filter = |_: &mut Worker<'_>, _: &mut Entry<'_>| Action::Continue;
+	listings_cached(&tree.root).await;
+	settle();
+	let filled = collect_in(&Fs::native(), &tree.root, &opts, true, filter, Some(cache))
+		.await
+		.expect("fill");
+	assert_eq!(filled.len(), 3, "sub, its file and inner");
+	tree.swap_dir_before_open(&tree.sub_name);
+	let got = collect_in(&Fs::native(), &tree.root, &opts, true, filter, Some(cache))
+		.await
+		.expect("cached");
+	let paths: Vec<String> = got.iter().map(|entry| lossy(&entry)).collect();
+	assert_eq!(tree.swapped(), Some(Open::At), "sub did not open relative to the root");
+	assert!(
+		!paths.iter().any(|path| path.contains("secret")),
+		"descended into the swapped link: {paths:?}"
+	);
+}
+
+/// A warm walk that does not follow symlinks opens a cached directory only
+/// to descend into its subdirectories, relative to its parent's handle, and
+/// states every other one relative to its parent's handle without an open:
+/// `p` (holding `c`) is opened and not stated, `c` and `l` (holding a file
+/// each) are stated and not opened. Where the cache keeps no listings, every
+/// directory is listed afresh, and only what the walk lists is checked.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_warm_walk_opens_a_cached_directory_only_for_its_subdirectories() {
+	let tmp = make_tree("warm-opens", &[]);
+	// Names no other test's hooks name.
+	let tag = tmp
+		.path()
+		.file_name()
+		.expect("named")
+		.to_string_lossy()
+		.into_owned();
+	let (p, c, l) = (format!("p-{tag}"), format!("c-{tag}"), format!("l-{tag}"));
+	for file in [format!("{p}/{c}/f"), format!("{l}/f")] {
+		let path = tmp.path().join(file);
+		std::fs::create_dir_all(path.parent().expect("a parent")).expect("parent is created");
+		std::fs::write(&path, "").expect("file is written");
+	}
+	let cache = leaked_cache(1 << 20);
+	let opts = Options { hidden: true, ..Options::default() };
+	let filter = |_: &mut Worker<'_>, _: &mut Entry<'_>| Action::Continue;
+	let cached = listings_cached(tmp.path()).await;
+	settle();
+	let filled = collect_in(&Fs::native(), tmp.path(), &opts, true, filter, Some(cache))
+		.await
+		.expect("fill");
+	assert_eq!(filled.len(), 5, "p, c, l and their files");
+	let calls = Arc::new(parking_lot::Mutex::new(Vec::<(String, Open)>::new()));
+	for name in [&p, &c, &l] {
+		for stat in [false, true] {
+			let (calls, named) = (Arc::clone(&calls), name.clone());
+			let record = move |call: Open| calls.lock().push((named, call));
+			if stat {
+				crate::fs::seam::before_stat(name, record);
+			} else {
+				crate::fs::seam::before_open(name, record);
+			}
+		}
+	}
+	let warm = collect_in(&Fs::native(), tmp.path(), &opts, true, filter, Some(cache))
+		.await
+		.expect("warm");
+	assert_eq!(warm.len(), 5, "the warm walk lists what the fill listed");
+	if cached {
+		let calls = calls.lock();
+		assert_eq!(calls.len(), 3, "{calls:?}");
+		for call in [(p, Open::At), (c, Open::Stat), (l, Open::Stat)] {
+			assert!(calls.contains(&call), "no {call:?} in {calls:?}");
+		}
+	}
 }
 
 /// Case A for the ordered traversal below the depth past which it stops
@@ -1807,6 +1895,43 @@ async fn a_symlinked_gitignore_is_read_only_by_a_walk_that_follows_links() {
 	assert_eq!(tree_paths(tmp.path(), &always).await, [".gitignore", "b.txt", "rules"]);
 }
 
+/// A `.git/info/exclude` that is a symlink is read by every walk, one that
+/// does not follow symlinks included, as git reads it: a cloned tree cannot
+/// put a file inside `.git`. The ordered traversal reads it alike.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_symlinked_git_exclude_is_read_by_a_walk_that_does_not_follow_links() {
+	let tmp = make_tree("linked-exclude", &[".git/info/rules=*.log\n", "a.log", "b.txt"]);
+	symlink("rules", &tmp.path().join(".git/info/exclude"));
+	let plain = Options { hidden: true, gitignore: true, skip_git: true, ..Options::default() };
+	assert_eq!(paths(tmp.path(), &plain).await, ["b.txt"]);
+	let following = Options { follow_links: true, ..plain };
+	assert_eq!(paths(tmp.path(), &following).await, ["b.txt"]);
+	let roots = TreeOptions { gitignore: true, skip_git: true, ..TreeOptions::default() };
+	assert_eq!(tree_paths(tmp.path(), &roots).await, ["b.txt"]);
+	let always = TreeOptions { follow: Follow::Always, ..roots };
+	assert_eq!(tree_paths(tmp.path(), &always).await, ["b.txt"]);
+}
+
+/// The paths a walk reports, sorted, and how many of its listings came from
+/// the cache (a batch with no directory, in a tree this small).
+#[cfg(unix)]
+async fn walk_counting_cached(root: &Path, opts: &Options) -> (Vec<String>, usize) {
+	let mut walked = walk(&Fs::native(), root, opts, |_, entry, out: &mut Vec<String>| {
+		out.push(lossy(entry));
+		Action::Continue
+	})
+	.await
+	.expect("walk");
+	let (mut paths, mut cached) = (Vec::new(), 0);
+	while let Some(batch) = walked.next().await {
+		cached += usize::from(batch.dir.is_none());
+		paths.extend(batch.items);
+	}
+	paths.sort();
+	(paths, cached)
+}
+
 /// Listings whose `.gitignore` is a symlink, the root's included, are served
 /// from the cache to a walk that does not follow symlinks: the cache stamps
 /// that source as such a walk reads it (not at all). A walk that follows
@@ -1816,24 +1941,6 @@ async fn a_symlinked_gitignore_is_read_only_by_a_walk_that_follows_links() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn listings_with_a_symlinked_gitignore_are_served_from_the_cache() {
-	/// The paths a walk reports, sorted, and how many of its listings came
-	/// from the cache (a batch with no directory, in a tree this small).
-	async fn walk_counting_cached(root: &Path, opts: &Options) -> (Vec<String>, usize) {
-		let mut walked = walk(&Fs::native(), root, opts, |_, entry, out: &mut Vec<String>| {
-			out.push(lossy(entry));
-			Action::Continue
-		})
-		.await
-		.expect("walk");
-		let (mut paths, mut cached) = (Vec::new(), 0);
-		while let Some(batch) = walked.next().await {
-			cached += usize::from(batch.dir.is_none());
-			paths.extend(batch.items);
-		}
-		paths.sort();
-		(paths, cached)
-	}
-
 	let tmp = make_tree("cached-linked-gitignore", &[
 		"rules=*.log\n",
 		"a.log",
@@ -1857,6 +1964,27 @@ async fn listings_with_a_symlinked_gitignore_are_served_from_the_cache() {
 	let (paths, cached) = walk_counting_cached(tmp.path(), &following).await;
 	assert_eq!(cached, 0, "a following walk was served a listing cached with other rules");
 	assert_eq!(paths, [".gitignore", "rules", "sub", "sub/.gitignore", "sub/rules"]);
+}
+
+/// A listing whose `.git/info/exclude` is a symlink is served from the cache
+/// to a walk that does not follow symlinks: the cache stamps that source
+/// through the link, as the walk reads it. Where the cache keeps no listings,
+/// only what the walk reads is checked.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listing_with_a_symlinked_git_exclude_is_served_from_the_cache() {
+	let tmp = make_tree("cached-linked-exclude", &[".git/info/rules=*.log\n", "a.log", "b.txt"]);
+	symlink("rules", &tmp.path().join(".git/info/exclude"));
+	let plain = Options { gitignore: true, cache: true, ..Options::default() };
+	let kept = listings_cached(tmp.path()).await;
+	settle();
+	let (filled, _) = walk_counting_cached(tmp.path(), &plain).await;
+	let (served, cached) = walk_counting_cached(tmp.path(), &plain).await;
+	assert_eq!(filled, ["b.txt"], "the symlinked exclude was not read");
+	assert_eq!(served, filled);
+	if kept {
+		assert_eq!(cached, 1, "the listing with a symlinked exclude was listed again");
+	}
 }
 
 /// A walk that follows links caches the listing of a linked directory under

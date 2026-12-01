@@ -15,10 +15,12 @@
 //!   `ChangeTime` as a handle's query does, so the listing cache compares like
 //!   with like. A file that refuses them falls back to `std::fs`.
 //!
-//! Reparse points (symlinks, junctions, mount points, cloud placeholders) are
-//! reported as symlinks and never descended. Opens that do not follow them
-//! (a child directory, a listed file, a path below a walk root) open one
-//! component at a time relative to the directory before it with
+//! Reparse points (symlinks, junctions, mount points, cloud placeholders,
+//! dedup and WOF files), whatever their tag, are reported as symlinks by
+//! listings and by stats that do not follow them alike
+//! ([`super::attributes_type`]), and never descended. Opens that do not
+//! follow them (a child directory, a listed file, a path below a walk root)
+//! open one component at a time relative to the directory before it with
 //! `FILE_OPEN_REPARSE_POINT`, which opens a reparse point itself instead of
 //! its target; file opens and opens below a walk root then refuse a reparse
 //! point they reached.
@@ -60,7 +62,7 @@ use windows_sys::{
 	},
 };
 
-use super::{aligned_buf, le32, le64};
+use super::{aligned_buf, attributes_type, le32, le64};
 use crate::fs::{
 	Detail, FileId, FileInfo, FileType, Listing, Stamp, not_regular,
 	wtf8::{push_wide, push_wtf8},
@@ -89,6 +91,13 @@ const UNIX_EPOCH_TICKS: i64 = 116_444_736_000_000_000;
 const MAX_NAME_UNITS: usize = 0x7fff;
 
 const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+
+// The bits `attributes_type` reads, which its test checks on every platform.
+const _: () = assert!(
+	super::FILE_ATTRIBUTE_DIRECTORY == FILE_ATTRIBUTE_DIRECTORY
+		&& super::FILE_ATTRIBUTE_REPARSE_POINT == FILE_ATTRIBUTE_REPARSE_POINT
+);
+
 /// Lists entries and reads attributes (for stamps).
 const DIR_ACCESS: u32 = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
 const FILE_ACCESS: u32 = FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
@@ -335,14 +344,8 @@ pub(crate) fn list(
 			}
 			let wname = &rec[FDI_FILE_NAME..FDI_FILE_NAME + name_len];
 			if name_len > 0 && !is_dot_or_dot_dot_utf16(wname) {
-				let attrs = le32(rec, FDI_FILE_ATTRIBUTES);
-				let (file_type, size) = if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-					(FileType::Symlink, None)
-				} else if attrs & FILE_ATTRIBUTE_DIRECTORY != 0 {
-					(FileType::Dir, None)
-				} else {
-					(FileType::File, Some(le64(rec, FDI_END_OF_FILE)))
-				};
+				let file_type = attributes_type(le32(rec, FDI_FILE_ATTRIBUTES));
+				let size = (file_type == FileType::File).then(|| le64(rec, FDI_END_OF_FILE));
 				let mtime = filetime_nanos(le64(rec, FDI_LAST_WRITE_TIME) as i64);
 				out.push_with(
 					|names| {
@@ -495,11 +498,12 @@ pub(crate) fn handle_metadata(h: &Handle) -> io::Result<omp_vfs::Metadata> {
 
 /// Describes the file at `path`. An absolute path is answered by
 /// [`full_attributes`], which describes a reparse point itself: without
-/// `follow` one is reported as [`FileType::Symlink`]; with `follow` its
-/// target is described through a handle opened by path ([`stat_target`]).
-/// Those stamps have `ChangeTime` as their `ctime`, as the stamps taken from
-/// handles ([`stat_dir`], [`open_file_at`]) have it, which the listing cache
-/// compares them with. A file that refuses those queries
+/// `follow` one is reported as [`FileType::Symlink`] whatever its tag, as
+/// listings and [`stat_win32`] report it ([`attributes_type`]); with
+/// `follow` its target is described through a handle opened by path
+/// ([`stat_target`]). Those stamps have `ChangeTime` as their `ctime`, as the
+/// stamps taken from handles ([`stat_dir`], [`open_file_at`]) have it, which
+/// the listing cache compares them with. A file that refuses those queries
 /// ([`refuses_queries`]; `C:\hiberfil.sys`, for one) and a relative path are
 /// described through `std::fs` instead ([`stat_win32`]), whose stamp has the
 /// last write time as its `ctime`.
@@ -615,14 +619,7 @@ fn stat_win32(path: &Path, follow: bool) -> io::Result<FileInfo> {
 	} else {
 		std::fs::symlink_metadata(path)?
 	};
-	let attrs = meta.file_attributes();
-	let file_type = if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-		FileType::Symlink
-	} else if attrs & FILE_ATTRIBUTE_DIRECTORY != 0 {
-		FileType::Dir
-	} else {
-		FileType::File
-	};
+	let file_type = attributes_type(meta.file_attributes());
 	let mtime = filetime_nanos(meta.last_write_time() as i64);
 	Ok(FileInfo {
 		file_type: Some(file_type),

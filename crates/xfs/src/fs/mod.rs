@@ -550,21 +550,18 @@ pub fn is_not_regular(err: &io::Error) -> bool {
 	err.get_ref().is_some_and(|inner| inner.is::<NotRegular>())
 }
 
-/// Marker error behind a provider's refusal of a final symlink.
-#[derive(Debug)]
-struct SymlinkRefused;
-
-impl std::fmt::Display for SymlinkRefused {
-	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		f.write_str("refusing to follow a symbolic link")
-	}
+/// The error for an open that does not follow a symlink it found: the one a
+/// native open refuses a symlink with, `ELOOP`.
+#[cfg(unix)]
+pub(crate) fn symlink_refused() -> io::Error {
+	io::Error::from_raw_os_error(libc::ELOOP)
 }
 
-impl std::error::Error for SymlinkRefused {}
-
-/// The error for an open that does not follow a symlink it found.
+/// The error for an open that does not follow a symlink it found: the one a
+/// native open refuses a reparse point with, `ERROR_STOPPED_ON_SYMLINK`.
+#[cfg(windows)]
 pub(crate) fn symlink_refused() -> io::Error {
-	io::Error::new(io::ErrorKind::InvalidInput, SymlinkRefused)
+	io::Error::from_raw_os_error(windows_sys::Win32::Foundation::ERROR_STOPPED_ON_SYMLINK as i32)
 }
 
 /// Per-thread filesystem operations. Slices returned by a method stay valid
@@ -719,9 +716,11 @@ impl Session {
 	///
 	/// # Errors
 	///
-	/// [`io::ErrorKind::InvalidInput`] for a `rel` that is not walk-relative,
-	/// the refusal of a symlink, [`is_not_regular`] for directories and
-	/// special files, and the open's own errors.
+	/// [`io::ErrorKind::InvalidInput`] for a `rel` that is not walk-relative;
+	/// the refusal of a symlink, which a provider reports as a native open
+	/// does (`ELOOP` on Unix, [`io::ErrorKind::FilesystemLoop`] elsewhere);
+	/// [`is_not_regular`] for directories and special files; and the open's
+	/// own errors.
 	pub async fn open_file_beneath(
 		&mut self,
 		root: &Dir,
@@ -1007,9 +1006,12 @@ pub(crate) mod seam {
 
 	type Hook = Box<dyn FnOnce(Open) + Send>;
 
-	/// Hooks by entry name, and the call they wait for: an open (`None`), or
-	/// a stat or a checked open.
-	static HOOKS: Mutex<Vec<(Vec<u8>, Option<Open>, Hook)>> = Mutex::new(Vec::new());
+	/// A hook with the entry name it is for, and the call it waits for: an
+	/// open (`None`), or a stat or a checked open.
+	type Hooked = (Vec<u8>, Option<Open>, Hook);
+
+	/// Hooks not yet run.
+	static HOOKS: Mutex<Vec<Hooked>> = Mutex::new(Vec::new());
 
 	/// Runs `hook` just before the first open of an entry named `name`.
 	#[cfg_attr(not(unix), expect(dead_code, reason = "only the Unix swap tests register hooks"))]

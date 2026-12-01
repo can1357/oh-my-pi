@@ -19,16 +19,18 @@
 //! - Within one file the last matching rule wins; `dir/` rules match only
 //!   directories; `!` rules re-include.
 //! - A directory's own sources open relative to its handle (`.git` and `info`
-//!   as child directories that are not symlinks, or `.git` as a file). Here a
-//!   walk that does not follow symlinks departs from the `ignore` crate, which
-//!   follows a symlinked source: it reads no source that is a symlink, since
-//!   each lies inside the walk root and a symlink can name any file. For
-//!   `.gitignore` that is git's own rule (git 2.32 and later reads no symlinked
-//!   `.gitignore` in the working tree); git does follow a symlinked
-//!   `.git/info/exclude`, which such a walk does not. A walk that follows
-//!   symlinks follows them. Git's global excludes file, the exclude file a
-//!   `.git` file names, and the ancestors' sources open by path, following
-//!   symlinks: they name files outside the walk root on purpose.
+//!   as child directories that are not symlinks, or `.git` as a file). A walk
+//!   that does not follow symlinks reads no `.ignore`, `.gitignore` or custom
+//!   file that is a symlink, departing from the `ignore` crate, which follows
+//!   one: each lies inside the walk root, where a cloned tree can hold a
+//!   symlink to any file. For `.gitignore` that is git's own rule (git 2.32 and
+//!   later reads no symlinked `.gitignore` in the working tree). It does read a
+//!   symlinked `.git/info/exclude`, as git does: a cloned tree cannot put a
+//!   file inside `.git`. A `.git` listed as a symlink no walk reads, as a
+//!   directory or as a file. A walk that follows symlinks follows the other
+//!   sources' links. Git's global excludes file, the exclude file a `.git` file
+//!   names, and the ancestors' sources open by path, following symlinks: they
+//!   name files outside the walk root on purpose.
 //!
 //! [`Rules`] is public for tools that load extra rule files themselves
 //! (`rg --ignore-file`, `fd --ignore-file`, `.fdignore`). The chain types are
@@ -386,16 +388,17 @@ fn non_empty(rules: Rules) -> Option<Arc<Rules>> {
 	(!rules.is_empty()).then(|| Arc::new(rules))
 }
 
-/// Opens `.git/info/exclude` below `dir`, following a symlinked `exclude`
-/// only when `follow`.
+/// Opens `.git/info/exclude` below `dir`, following a symlinked `exclude` as
+/// git does, whatever the walk's policy: a cloned tree cannot put a file
+/// inside `.git`, which opens with `info` as child directories that are not
+/// symlinks.
 async fn open_exclude(
 	session: &mut Session,
 	dir: &Dir,
-	follow: bool,
 ) -> io::Result<(crate::fs::File, crate::fs::FileInfo)> {
 	let git = session.open_child(dir, b".git").await?;
 	let info = session.open_child(&git, b"info").await?;
-	session.open_file_at(&info, b"exclude", follow).await
+	session.open_file_at(&info, b"exclude", true).await
 }
 
 /// The exclude file git reads for the worktree at `root`, whose `.git` is a
@@ -434,8 +437,10 @@ fn pointer_path(data: &[u8], prefix: &[u8], base: &Path) -> Option<PathBuf> {
 
 impl DirIgnores {
 	/// Reads the `sources` that `names` calls for, relative to the open `dir`
-	/// at absolute `abs`, following a source that is a symlink only when
-	/// `follow` (the walk's own policy); `stamped` also records their stamps.
+	/// at absolute `abs`, following a `.ignore`, `.gitignore`, custom file or
+	/// `.git` file that is a symlink only when `follow` (the walk's own
+	/// policy) and a symlinked `.git/info/exclude` always ([`open_exclude`]);
+	/// `stamped` also records their stamps.
 	pub(crate) async fn load(
 		session: &mut Session,
 		dir: &Dir,
@@ -461,7 +466,7 @@ impl DirIgnores {
 				out.linked_exclude = Some(path);
 				opened
 			} else {
-				open_exclude(session, dir, follow).await
+				open_exclude(session, dir).await
 			};
 			let Ok(stamp) = read_opened(opened, &mut buf).await else {
 				continue;

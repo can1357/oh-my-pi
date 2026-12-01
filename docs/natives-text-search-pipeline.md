@@ -92,7 +92,7 @@ Terminology follows `docs/natives-architecture.md`:
    - `filesWithMatches` emits one path-only entry per matched file (`lineNumber=0`, `line=""`, `matchCount` omitted).
    - `offset` and `maxCount` are applied during aggregation across sorted file results; `maxCountPerFile` can additionally prevent one hot file consuming the content-mode budget.
    - Directory execution model (`omp_xfs::grep::grep`):
-      - Without a match budget, each walker worker lists a directory and scans its selected files itself, reusing its filesystem session, scanner, and read buffer. Files open relative to the live directory handle, or by absolute path for cached listings. Only completed search results cross the bounded output channel; there is no second search pool or candidate handoff. Per-file results are put in path order afterwards.
+      - Without a match budget, each walker worker lists a directory and scans its selected files itself, reusing its filesystem session, scanner, and read buffer. Files open relative to the live directory handle, or for cached listings below the walk root's handle (by absolute path when following symlinks). Only completed search results cross the bounded output channel; there is no second search pool or candidate handoff. Per-file results are put in path order afterwards.
       - With a match budget (`maxCount`), a `walk::Tree` (`Order::Paths`, a serial async cursor) feeds `exec::ordered`: a fixed pool with worker-local sessions and scanners. Candidates are grouped in batches of up to 16 and at most `parallelism*16` candidates are in flight. Results are consumed strictly in path order; settling the budget drops the stream and stops the producer and workers. Path-ordered first pages are deterministic.
       - `maxCountPerFile` (content mode) caps matches collected per file so one hot file cannot exhaust the global `maxCount` budget before other files are reached.
       - Files over 4 MiB are ordered after all other files and searched over their first 4 MiB only.
@@ -196,7 +196,7 @@ Walk parallelism: omp-xfs has no runtime of its own. Each walk starts `walk::Opt
 1. **Disabled / ineligible**
    - the directory is listed fresh without reading or updating the cache.
 2. **Hit**
-   - the directory's stamp (dev/ino/mtime/ctime) and its ignore files' stamps are unchanged: the cached listing is reused at the cost of one metadata call.
+   - the directory's stamp (dev/ino/mtime/ctime) and its ignore files' stamps are unchanged: the cached listing is reused at the cost of one metadata call, or three for a directory with subdirectories in a walk that does not follow symlinks (see `fs-scan-cache-architecture.md`).
 3. **Miss / changed**
    - the directory is listed again; the listing is stored only if its stamp is older than the 50 ms racy window. The cache holds about 64 MiB across 64 shards, dropping whole shards when full.
 

@@ -617,7 +617,10 @@ pub(super) async fn start<K: Sink>(
 		// A walk that does not follow symlinks keeps the root open for opens
 		// below it, counted as one retained handle.
 		let root_kept = (!opts.follow_links).then(|| Arc::clone(&root_dir));
-		let retained = Arc::new(AtomicUsize::new(usize::from(root_kept.is_some())));
+		let held = usize::from(root_kept.is_some());
+		#[cfg(test)]
+		let held = held + seam::held_before(&abs_root);
+		let retained = Arc::new(AtomicUsize::new(held));
 		let ctx = Arc::new(Ctx {
 			fs,
 			root: abs_root,
@@ -883,6 +886,28 @@ impl<K: Sink> Ctx<K> {
 		}
 	}
 
+	/// Opens the directory of a job at `rel` (final component `name`) that
+	/// was not opened for it: relative to its parent's handle, else (a parent
+	/// past the handle cap, or a cached one that was not opened) below the
+	/// root's, or by path in a walk that follows symlinks (also for a linked
+	/// directory, whose job carries no parent).
+	async fn open_job_dir(
+		&self,
+		st: &mut Scratch<K::State>,
+		parent: Option<&Held>,
+		rel: &[u8],
+		name: &[u8],
+	) -> io::Result<Dir> {
+		match (parent, &self.root_dir) {
+			(Some(parent), _) => st.session.open_child(&parent.dir, name).await,
+			(None, Some(root)) => st.session.open_dir_beneath(root, rel).await,
+			(None, None) => {
+				join_into(&self.fs, &self.root, rel, &mut st.abs);
+				st.session.open_dir(&st.abs).await
+			},
+		}
+	}
+
 	/// Lists the directory of `job` (already `opened` for the root) and emits
 	/// it. Errors are open and listing failures.
 	async fn list_dir(
@@ -898,55 +923,66 @@ impl<K: Sink> Ctx<K> {
 		#[cfg(test)]
 		seam::listing(rel_bytes);
 		let dir_job = DirJob { rel: rel_bytes, depth, out };
+		let name = &rel[rel.len() - name_len..];
+		let mut opened = opened;
 		if let Some(cache) = self.cache {
 			join_into(&self.fs, &self.root, rel, &mut st.abs);
-			let (with_ignores, follow) = (self.ignorer.is_some(), self.opts.follow_links);
-			// The directory is stated as it opens below on a miss.
-			let reach = match (&opened, &parent, &self.root_dir) {
-				(Some(dir), ..) => Reach::Opened(dir),
-				(None, Some(parent), Some(_)) => {
-					Reach::Beneath(&parent.dir, &rel[rel.len() - name_len..])
-				},
-				(None, None, Some(root)) => Reach::Beneath(root, rel),
-				(None, _, None) => Reach::Path,
-			};
-			if let Some(cached) = cache
-				.lookup(&mut st.session, &st.abs, with_ignores, follow, reach, &mut st.probe)
-				.await
-			{
-				drop(parent);
-				drop(opened);
-				let frame = match &cached.ignores {
-					Some(ignores) if self.ignorer.is_some() => {
-						ignores.frame(frame.as_ref(), cached.names, rel)
-					},
-					_ => frame,
+			if let Some(cached) = cache.cached(&st.abs) {
+				// A walk that does not follow symlinks hands a cached
+				// directory's handle on while it may keep handles, so that its
+				// subdirectories are stated relative to it: one whose
+				// subdirectories it descends opens now, as on a miss, and is
+				// stamped through its handle.
+				let hand =
+					self.root_dir.is_some() && self.retained.load(Ordering::Relaxed) < MAX_RETAINED_DIRS;
+				if hand
+					&& opened.is_none()
+					&& cached.subdirs
+					&& self.opts.max_depth.is_none_or(|max| depth + 1 < max)
+				{
+					match self.open_job_dir(st, parent.as_deref(), rel, name).await {
+						Ok(dir) => opened = Some(Arc::new(dir)),
+						Err(error) => {
+							cache.forget(&st.abs);
+							return Err(error);
+						},
+					}
+				}
+				// The directory is stated as it opens below on a miss.
+				let reach = match (&opened, &parent, &self.root_dir) {
+					(Some(dir), ..) => Reach::Opened(dir),
+					(None, Some(parent), Some(_)) => Reach::Beneath(&parent.dir, name),
+					(None, None, Some(root)) => Reach::Beneath(root, rel),
+					(None, _, None) => Reach::Path,
 				};
-				let items = self
-					.emit(st, dir_job, &cached.listing, frame.as_ref(), None)
-					.await;
-				return Ok(Listed { dir: None, share: false, items });
+				let (with_ignores, follow) = (self.ignorer.is_some(), self.opts.follow_links);
+				if cache
+					.check(&mut st.session, &st.abs, &cached, with_ignores, follow, reach, &mut st.probe)
+					.await
+				{
+					drop(parent);
+					let frame = match &cached.ignores {
+						Some(ignores) if self.ignorer.is_some() => {
+							ignores.frame(frame.as_ref(), cached.names, rel)
+						},
+						_ => frame,
+					};
+					let handed = opened.as_ref().filter(|_| hand);
+					let items = self
+						.emit(st, dir_job, &cached.listing, frame.as_ref(), handed)
+						.await;
+					return Ok(Listed { dir: None, share: false, items });
+				}
 			}
 		}
 
-		let dir = match (opened, parent) {
-			(Some(dir), _) => dir,
-			(None, Some(parent)) => {
-				let opened = st
-					.session
-					.open_child(&parent.dir, &rel[rel.len() - name_len..])
-					.await;
-				drop(parent);
-				Arc::new(opened?)
-			},
-			// A cached or over-cap parent: below the root, or by path when
-			// following symlinks (also for a linked directory).
-			(None, None) => Arc::new(if let Some(root) = &self.root_dir {
-				st.session.open_dir_beneath(root, rel).await?
-			} else {
-				join_into(&self.fs, &self.root, rel, &mut st.abs);
-				st.session.open_dir(&st.abs).await?
-			}),
+		// A cached directory that is not current was opened above, if at all.
+		let dir = if let Some(dir) = opened {
+			dir
+		} else {
+			let opened = self.open_job_dir(st, parent.as_deref(), rel, name).await;
+			drop(parent);
+			Arc::new(opened?)
 		};
 		if depth > 0
 			&& let Some(root_dev) = self.root_dev
@@ -1008,9 +1044,10 @@ impl<K: Sink> Ctx<K> {
 
 	/// Filters and delivers one directory's listing and queues its
 	/// subdirectories; the output its visits produced. With `dir` (passed
-	/// while the walk may keep handles open), children open relative to it;
-	/// cached and over-cap listings pass `None` and children open below the
-	/// root's handle ([`Self::list_dir`]).
+	/// while the walk may keep handles open, also for a cached listing whose
+	/// directory a walk that does not follow symlinks holds), children open
+	/// relative to it; other cached and over-cap listings pass `None` and
+	/// children open below the root's handle ([`Self::list_dir`]).
 	async fn emit(
 		&self,
 		st: &mut Scratch<K::State>,
@@ -1284,7 +1321,8 @@ async fn follow(
 
 /// Test seams for the start of a walk: hold the seed worker's task before
 /// its first poll, and run a hook when a worker is about to list a job, so a
-/// test can drop the walk exactly between the two.
+/// test can drop the walk exactly between the two; or start a walk at its
+/// handle cap.
 #[cfg(test)]
 pub(super) mod seam {
 	use std::{
@@ -1314,6 +1352,29 @@ pub(super) mod seam {
 	static HELD: Mutex<Vec<(PathBuf, mpsc::Sender<()>)>> = Mutex::new(Vec::new());
 	/// Hooks by the final component of the job a worker lists next.
 	static LISTING: Mutex<Vec<(Vec<u8>, Hook)>> = Mutex::new(Vec::new());
+	/// Walk roots whose next walk starts at its handle cap.
+	static CAPPED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+	/// Starts the next walk of `root` holding, besides the root's handle, as
+	/// many as it may keep ([`super::MAX_RETAINED_DIRS`]): no listing hands
+	/// its handle on, so every directory below the root opens below the
+	/// root's handle.
+	pub(crate) fn at_handle_cap(root: &Path) {
+		CAPPED.lock().push(root.to_path_buf());
+	}
+
+	/// The handles a walk of `root` starts holding besides the root's: all
+	/// it may keep when [`at_handle_cap`] asked for that walk, else none.
+	pub(super) fn held_before(root: &Path) -> usize {
+		let mut capped = CAPPED.lock();
+		match capped.iter().position(|capped| capped == root) {
+			Some(index) => {
+				capped.swap_remove(index);
+				super::MAX_RETAINED_DIRS
+			},
+			None => 0,
+		}
+	}
 
 	/// Holds the next worker spawned for a walk of `root` (the seed) before
 	/// its first poll, for good; the receiver disconnects once the held task

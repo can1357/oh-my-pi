@@ -6,7 +6,7 @@ This document defines the shared directory-listing cache implemented by `crates/
 
 The cache lives in `crates/xfs/src/walk/cache.rs` (`omp_xfs::walk::cache`). It is process-wide and stores **per-directory listings**: the entries of one directory as read from the filesystem, plus the stamps of that directory's ignore files. It does not store per-root entry lists, walk results, or final glob, fuzzy, grep, or AST results. The walker (`omp_xfs::walk::walk` / `walk::collect`) consults the cache for each directory it visits and still applies hidden/ignore policy, pruning, filters, ordering, and limits on every walk, so differently configured walks share the same listings.
 
-A directory that has not changed costs one metadata call instead of open + list + close.
+A directory that has not changed costs one or three metadata calls instead of open + list + close. A walk that follows symlinks stats it by path. A walk that does not stats it relative to its parent's handle (`fstatat`) when its cached listing holds no subdirectory, and otherwise opens it relative to that handle and stamps it through its own (open, `fstat`, close), so its subdirectories are stated relative to it in turn; past the walk's handle cap it is stated below the root's handle.
 
 Current native consumers:
 

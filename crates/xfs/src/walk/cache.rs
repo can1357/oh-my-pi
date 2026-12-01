@@ -1,18 +1,23 @@
 //! Process-wide directory-listing cache for [`super::Options::cache`] walks.
 //!
-//! A directory that has not changed costs one metadata call instead of open +
-//! list + close. In a walk that does not follow symlinks that call is made
-//! relative to a handle the walk holds, the parent's or the root's; a
-//! directory deeper than the root's children whose parent's listing came from
-//! the cache first opens that parent below the root, so it costs an open, the
-//! stat and a close. Validity rests on the kernel's own change tracking:
-//! adding, removing, or renaming an entry moves the directory's mtime and
-//! ctime, and replacing it changes its inode. A cached listing is reused only
-//! while the directory's [`crate::fs::Stamp`] is unchanged, and its ignore
-//! files are revalidated the same way. To rule out a change landing in the
-//! same timestamp tick as the listing, a listing is cached only once its
-//! stamp is older than a racy window (git's "racily clean" rule); younger
-//! directories are listed again.
+//! A directory that has not changed is served without a listing, for one
+//! metadata call or three instead of open + list + close. A walk that follows
+//! symlinks stats it by path. A walk that does not follow them stats it
+//! relative to its parent's handle (one `fstatat`) when its cached listing
+//! holds no subdirectory. One that holds subdirectories it opens relative to
+//! that handle, as it would to list it, and stamps through its own handle
+//! (open, `fstat`, close); the subdirectories are then stated relative to
+//! that handle in turn. The root is stamped through its handle. Past the
+//! walk's cap on held handles a directory is stated below the root's handle
+//! instead (an open of its parent, the stat, a close).
+//!
+//! Validity rests on the kernel's own change tracking: adding, removing, or
+//! renaming an entry moves the directory's mtime and ctime, and replacing it
+//! changes its inode. A cached listing is reused only while the directory's
+//! [`crate::fs::Stamp`] is unchanged, and its ignore files are revalidated
+//! the same way. To rule out a change landing in the same timestamp tick as
+//! the listing, a listing is cached only once its stamp is older than a racy
+//! window (git's "racily clean" rule); younger directories are listed again.
 //!
 //! Only filesystems whose sessions report [`crate::fs::Session::stable_stamps`]
 //! take part; providers, network, FUSE, and overlay mounts are always listed.
@@ -73,14 +78,20 @@ pub(crate) struct CachedDir {
 	pub(crate) names:   Names,
 	/// Set when the filling walk honoured ignore files.
 	pub(crate) ignores: Option<DirIgnores>,
+	/// The listing holds a directory, which a walk that does not follow
+	/// symlinks descends: it opens this directory on a hit, so that the
+	/// lookups of its subdirectories stat relative to its handle.
+	pub(crate) subdirs: bool,
 	size:               i64,
 }
 
-/// How [`Cache::lookup`] stats the directory it looks up: the way the walk
+/// How [`Cache::check`] stamps the directory it checks: the way the walk
 /// opens that directory on a miss, so a hit serves the listing of the
 /// directory the walk would have listed.
 pub(crate) enum Reach<'a> {
-	/// Through the open directory itself (the walk root, opened by path).
+	/// Through the open directory itself: the walk root, opened by path, or
+	/// a directory that a walk that does not follow symlinks opened for the
+	/// lookup as it opens one to list it.
 	Opened(&'a Dir),
 	/// By absolute path through symlinks, in a walk that follows them.
 	Path,
@@ -153,31 +164,46 @@ impl Cache {
 		}
 	}
 
-	/// The cached listing of the directory at `abs` if it is still current,
-	/// revalidating its ignore sources when `with_ignores` is set. `follow`
-	/// is the walk's symlink policy, and the directory is stated as `reach`
-	/// says, the way the walk opens it on a miss. A walk that does not follow
-	/// symlinks stats it relative to a handle it holds (its parent's, else
-	/// the root's) with no symlink followed on the way: it gets no listing
-	/// for a directory below the root that is now a symlink, nor for the one
-	/// a symlink swapped in for an ancestor leads to. The sources are stamped
-	/// as [`DirIgnores::load`] reads them under `follow` ([`source_stamp`]),
-	/// the root's included, by path: through a swapped ancestor they reach
-	/// other files, whose stamps (inodes included) do not match. `scratch` is
+	/// The listing cached for the directory at `abs`, not yet checked
+	/// ([`Self::check`]).
+	pub(crate) fn cached(&self, abs: &Path) -> Option<Arc<CachedDir>> {
+		self.get(abs.as_os_str().as_encoded_bytes())
+	}
+
+	/// Drops the listing cached for the directory at `abs`, which the walk
+	/// could not open.
+	pub(crate) fn forget(&self, abs: &Path) {
+		self.drop_key(abs.as_os_str().as_encoded_bytes());
+	}
+
+	/// Whether `dir`, the listing [`Self::cached`] returned for the directory
+	/// at `abs`, is still current, revalidating its ignore sources when
+	/// `with_ignores` is set; a listing whose directory's stamp moved is
+	/// dropped. `follow` is the walk's symlink policy, and the directory is
+	/// stamped as `reach` says, the way the walk opens it on a miss. A walk
+	/// that does not follow symlinks stamps it through a handle it opened
+	/// without following one, or relative to a handle it holds (its parent's,
+	/// else the root's) with no symlink followed on the way: it gets no
+	/// listing for a directory below the root that is now a symlink, nor for
+	/// the one a symlink swapped in for an ancestor leads to. The sources are
+	/// stamped as [`DirIgnores::load`] reads them ([`source_stamp`]), the
+	/// root's included, by path: through a swapped ancestor they reach other
+	/// files, whose stamps (inodes included) do not match. `scratch` is
 	/// per-worker path scratch.
-	pub(crate) async fn lookup(
+	#[expect(clippy::too_many_arguments, reason = "everything one lookup checks")]
+	pub(crate) async fn check(
 		&self,
 		session: &mut Session,
 		abs: &Path,
+		dir: &CachedDir,
 		with_ignores: bool,
 		follow: bool,
 		reach: Reach<'_>,
 		scratch: &mut Vec<u8>,
-	) -> Option<Arc<CachedDir>> {
+	) -> bool {
 		let key = abs.as_os_str().as_encoded_bytes();
-		let dir = self.get(key)?;
 		let ignores = match (&dir.ignores, with_ignores) {
-			(None, true) => return None,
+			(None, true) => return false,
 			(ignores, true) => ignores.as_ref(),
 			(_, false) => None,
 		};
@@ -192,7 +218,7 @@ impl Cache {
 			Ok(stamp) if stamp == dir.stamp => {},
 			_ => {
 				self.drop_key(key);
-				return None;
+				return false;
 			},
 		}
 		if let Some(ignores) = ignores {
@@ -217,15 +243,18 @@ impl Cache {
 								*byte = super::SEP;
 							}
 						}
-						source_stamp(session, scratch, start, follow).await
+						// `.git/info/exclude` is read through a final symlink,
+						// as git reads it; the others through one only under
+						// `follow`.
+						source_stamp(session, scratch, start, follow || index == EXCLUDE).await
 					},
 				};
 				if stamp != ignores.stamps[index] {
-					return None;
+					return false;
 				}
 			}
 		}
-		Some(dir)
+		true
 	}
 
 	/// Caches `listing`, just read from `dir` (stamped `stamp` before the
@@ -250,16 +279,18 @@ impl Cache {
 			return;
 		}
 		let mut listing = listing.clone();
+		let mut subdirs = false;
 		for record in &mut listing.records {
 			record.size = None;
 			record.mtime = None;
 			record.children = 0;
+			subdirs |= record.file_type == FileType::Dir;
 		}
 		let key = abs.as_os_str().as_encoded_bytes();
 		let size = i64::try_from(key.len() + listing.heap_size())
 			.unwrap_or(i64::MAX - ENTRY_OVERHEAD)
 			+ ENTRY_OVERHEAD;
-		self.put(key, CachedDir { stamp, listing, names, ignores: ignores.cloned(), size });
+		self.put(key, CachedDir { stamp, listing, names, ignores: ignores.cloned(), subdirs, size });
 	}
 }
 
@@ -271,11 +302,12 @@ fn now_nanos() -> i64 {
 
 /// The stamp [`DirIgnores::load`] records for the ignore source at `path`
 /// (the directory's path, then from `start` the source's): the source's own
-/// when it is a regular file the load opens, following a final symlink only
-/// when `follow`, and the default the load records for a source it does not
-/// read otherwise. A directory on the way (`.git`, `info`) must be a
-/// directory and no symlink, since the load opens it as a child directory
-/// whatever `follow` says.
+/// when it is a regular file the load opens, through a final symlink when
+/// `follow` (always for `.git/info/exclude`, else under the walk's policy),
+/// and the default the load records for a source it does not read otherwise.
+/// A directory on the way (`.git`, `info`) must be a directory and no
+/// symlink, since the load opens it as a child directory whatever `follow`
+/// says.
 async fn source_stamp(session: &mut Session, path: &[u8], start: usize, follow: bool) -> Stamp {
 	for at in start..path.len() {
 		if is_separator(path[at])
@@ -294,7 +326,7 @@ async fn source_stamp(session: &mut Session, path: &[u8], start: usize, follow: 
 
 /// `bytes` as a path.
 fn as_path(bytes: &[u8]) -> &Path {
-	// SAFETY: callers pass the source path `lookup` joins (an encoded path,
+	// SAFETY: callers pass the source path `check` joins (an encoded path,
 	// ASCII separators, and an ASCII name), whole or cut before one of its
 	// ASCII separators, which is valid encoded `OsStr` data.
 	Path::new(unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(bytes) })

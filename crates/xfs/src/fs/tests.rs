@@ -617,13 +617,17 @@ async fn open_file_at_follows_a_symlink_only_when_asked() {
 	assert_eq!(info.size, 2);
 }
 
-/// Whether `err` is a provider's refusal of a final symlink.
-fn provider_refused(err: &io::Error) -> bool {
-	err.get_ref().is_some_and(|e| e.is::<SymlinkRefused>())
-}
+/// The OS error a native open that does not follow symlinks refuses one with.
+#[cfg(unix)]
+const SYMLINK_REFUSED: i32 = libc::ELOOP;
+/// The OS error a native open that does not follow symlinks refuses one with.
+#[cfg(windows)]
+const SYMLINK_REFUSED: i32 = windows_sys::Win32::Foundation::ERROR_STOPPED_ON_SYMLINK as i32;
 
 /// Provider opens below a root, and of a listed name, refuse a final symlink
-/// unless asked to follow it, and join raw names as URL segments.
+/// unless asked to follow it, with the OS error a native open refuses one
+/// with (`ELOOP`, `ERROR_STOPPED_ON_SYMLINK`), and join raw names as URL
+/// segments.
 #[tokio::test(flavor = "multi_thread")]
 async fn provider_opens_refuse_a_final_symlink() {
 	let (mem, vfs) = MemFs::with_files(&[("mem://root/dir/c%20d.txt", "hello")]);
@@ -640,7 +644,8 @@ async fn provider_opens_refuse_a_final_symlink() {
 			.size,
 		5
 	);
-	assert!(provider_refused(&s.open_file_beneath(&root, b"dir/flink").await.unwrap_err()));
+	let refused = s.open_file_beneath(&root, b"dir/flink").await.unwrap_err();
+	assert_eq!(refused.raw_os_error(), Some(SYMLINK_REFUSED), "{refused:?}");
 	let missing = s.open_file_beneath(&root, b"dir/none").await.unwrap_err();
 	assert_eq!(missing.kind(), io::ErrorKind::NotFound, "{missing:?}");
 	assert!(s.open_dir_beneath(&root, b"dir").await.is_ok());
@@ -651,7 +656,8 @@ async fn provider_opens_refuse_a_final_symlink() {
 		.unwrap_err();
 	assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
 	let dir = s.open_child(&root, b"dir").await.unwrap();
-	assert!(s.open_file_at(&dir, b"flink", false).await.is_err());
+	let refused = s.open_file_at(&dir, b"flink", false).await.unwrap_err();
+	assert_eq!(refused.raw_os_error(), Some(SYMLINK_REFUSED), "{refused:?}");
 	assert_eq!(s.open_file_at(&dir, b"flink", true).await.unwrap().1.size, 5);
 }
 

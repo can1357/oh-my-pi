@@ -318,7 +318,8 @@ struct ListSpec {
 	device:   Option<FileId>,
 	/// Identify the directory, for loop detection.
 	identify: bool,
-	/// Read an ignore file that is a symlink ([`Follow::Always`]).
+	/// Read an ignore file that is a symlink ([`Follow::Always`]); a
+	/// symlinked `.git/info/exclude` is read either way.
 	follow:   bool,
 }
 

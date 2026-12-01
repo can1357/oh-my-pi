@@ -4,7 +4,7 @@
 
 ### Changed
 
-- A directory walk that does not follow symlinks no longer reads a `.gitignore`, `.ignore`, `.git/info/exclude` or linked-worktree `.git` file inside the walked directory that is a symbolic link, as git reads no symlinked `.gitignore`. Git does follow a symlinked `.git/info/exclude`, so there the walk now differs from git.
+- A directory walk that does not follow symlinks no longer reads a `.gitignore` or `.ignore` file inside the walked directory that is a symbolic link, as git 2.32 and later read no symlinked `.gitignore`. A symlinked `.git/info/exclude` is still read, as git reads it.
 
 ### Fixed
 

@@ -26,9 +26,10 @@
 //! does not follow symlinks opens nothing through one: where a listing
 //! carries no handle (a cached listing, or past the walk's handle limit),
 //! entries open below the walk root's handle with no symlink followed on the
-//! way ([`Session::open_file_beneath`]). Entry paths are carved from pooled
-//! arenas, so steady-state walking allocates a few objects per directory, not
-//! per entry.
+//! way ([`Session::open_file_beneath`]), but for the subdirectories of a
+//! cached directory it opened for them ([`cache`]), which open relative to
+//! its handle. Entry paths are carved from pooled arenas, so steady-state
+//! walking allocates a few objects per directory, not per entry.
 //!
 //! ```ignore
 //! let mut walk = walk::walk(&fs, root, &opts, |_, entry, out: &mut Vec<usize>| {
@@ -171,8 +172,9 @@ pub struct Options {
 	/// to a directory enclosing them (which would loop) are left out. The
 	/// root itself is always resolved through symlinks. Without it, the walk
 	/// opens no directory and no ignore file inside the root through a
-	/// symlink, also one swapped in after the listing, and [`Batch`]
-	/// consumers open a listed file the same way with
+	/// symlink, also one swapped in after the listing, but for a symlinked
+	/// `.git/info/exclude`, which it reads as git does ([`crate::ignore`]).
+	/// [`Batch`] consumers open a listed file the same way with
 	/// [`Session::open_file_at`] without `follow`.
 	pub follow_links:        bool,
 	/// Listing metadata; [`Detail::Full`] is needed for sizes and mtimes.

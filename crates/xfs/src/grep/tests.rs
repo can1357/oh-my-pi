@@ -1335,28 +1335,24 @@ async fn unbounded_search_of_a_cached_listing_refuses_a_file_below_a_swapped_dir
 	assert!(!escaped(texts(&result)), "read through the swapped link: {:?}", texts(&result));
 }
 
-/// Case A in the unbounded pass: the root's listing comes from the cache, so
-/// `sub` (changed since, so listed afresh) opens without its parent's handle
-/// after it is swapped for a symlink. The walk does not descend into the link.
-/// Where the cache keeps no listings, `sub` opens relative to the root, which
-/// refuses the link too.
+/// Case A in the unbounded pass: the root's listing comes from the cache and
+/// hands the root's handle on, so `sub` (changed since, so listed afresh)
+/// opens relative to it after it is swapped for a symlink, and that open
+/// refuses the link. The walk does not descend into it. Where the cache keeps
+/// no listings, `sub` opens relative to the root as well.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn unbounded_search_below_a_cached_listing_refuses_a_swapped_directory() {
 	let tree = SwapTree::new("grep-cached-a", 0, Outside::OtherName);
 	let mut opts = options(&needle());
 	opts.walk.cache = true;
-	let cached = listings_cached(&tree.root).await;
+	listings_cached(&tree.root).await;
 	settle();
 	let filled = run(&tree.root, &opts).await;
 	assert_eq!(texts(&filled), ["needle inside"]);
 	fs::write(tree.sub.join("changed.txt"), "").expect("sub changes");
 	tree.swap_dir_before_open(&tree.sub_name);
 	let result = run(&tree.root, &opts).await;
-	let swapped = tree.swapped();
-	assert!(swapped.is_some(), "the swap did not run");
-	if cached {
-		assert_ne!(swapped, Some(Open::At), "the root was not cached");
-	}
+	assert_eq!(tree.swapped(), Some(Open::At), "sub did not open relative to the root");
 	assert!(!escaped(texts(&result)), "descended into the swapped link: {:?}", texts(&result));
 }
