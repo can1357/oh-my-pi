@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `getPrivateTempDir(prefix, uid)`, which returns an account's own directory `<tmpdir>/<prefix>-<uid>` under the OS temp directory ([#20735](https://github.com/can1357/oh-my-pi/pull/20735) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.0] - 2026-11-30
 
 ### Breaking Changes

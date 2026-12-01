@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- Indexed session storage backends can implement `writeFullStream` to receive a rewrite as a stream instead of one string, `appendBatch` to store queued transcript lines in one write, and `readChunks` so line scans and read-back checks read a session in chunks ([#20735](https://github.com/can1357/oh-my-pi/pull/20735) by [@sjawhar](https://github.com/sjawhar))
+
+### Changed
+
+- On SQL, Redis and SDK indexed session storage, a turn pauses before its next model request or tool result while its store has over 64 MiB of appends queued, and custom storages can opt in with `waitForAppendAdmission` ([#20735](https://github.com/can1357/oh-my-pi/pull/20735) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.0] - 2026-11-30
 
 ### Breaking Changes

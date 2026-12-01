@@ -364,13 +364,14 @@ for (const { adapter, url } of BACKENDS) {
 				const secondWriteStarted = Promise.withResolvers<void>();
 				const sealed = Promise.withResolvers<void>();
 				let fullWrites = 0;
-				const writeTextAtomic = s.storage.writeTextAtomic.bind(s.storage);
-				s.storage.writeTextAtomic = async (requested, content, options) => {
+				// The rewrite publishes through writeLinesAtomic, which the store defines, never writeTextAtomic.
+				const writeLinesAtomic = s.storage.writeLinesAtomic.bind(s.storage);
+				s.storage.writeLinesAtomic = async (requested, lines, options) => {
 					if (requested === s.sessionFile && ++fullWrites === 2) {
 						secondWriteStarted.resolve();
 						await sealed.promise;
 					}
-					return writeTextAtomic(requested, content, options);
+					return writeLinesAtomic(requested, lines, options);
 				};
 				const { rewrite } = await s.holdRewriteWithWaitingEntry();
 				// Handled here: a rejection left unhandled until the awaits below would fail whichever test runs then.
