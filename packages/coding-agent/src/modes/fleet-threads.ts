@@ -1,10 +1,11 @@
 /**
  * The fleet's threads in the transcript (see `ui/fleet`):
  *
- * - **Unfold.** {@link FleetThreads.open} (the tray feed's `tray.thread`, a mention's
- *   `fleet.thread`) unfolds an agent at the row of the task card that spawned it (`open`,
- *   `reveal` and the thread children), or a background job's own tool card with its Cancel /
- *   Re-run; false when this transcript has neither, so the tray falls back to its peek.
+ * - **Unfold.** {@link FleetThreads.open} (the tray feed's `tray.thread`, and a mention's
+ *   `fleet.thread` when its item has no chat to open) unfolds an agent at the row of the task
+ *   card that spawned it (`open`, `reveal` and the thread children), or a background job's own
+ *   tool card with its Cancel / Re-run; false when this transcript has neither, so the tray falls
+ *   back to its peek.
  * - **States.** What the tray knows of every agent and job it showed, remembered once its card
  *   goes: prose mentions become chips ({@link FleetThreads.marks}), the
  *   composer's address shows the addressee's state.
@@ -229,8 +230,8 @@ export class FleetThreads implements FleetView {
 		return fleetMarks(text, this.#known());
 	}
 
-	openThread(ref: string): void {
-		this.#host.act("tray.thread", ref);
+	openMention(ref: string): void {
+		this.#host.act("fleet.thread", ref);
 	}
 
 	/**
