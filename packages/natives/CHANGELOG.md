@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed the embedded shell losing the last output of a command on a busy system. Once the command ended, the shell stopped reading after 250 ms without new output (2 s at most) and dropped what it had not read yet. On Linux and macOS, everything the command wrote before then is now kept; only output a background job writes later is still cut.
+- Fixed the embedded shell sometimes dropping the last output of a command on a busy system ([#21230](https://github.com/can1357/oh-my-pi/pull/21230) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.0] - 2026-11-30
 
