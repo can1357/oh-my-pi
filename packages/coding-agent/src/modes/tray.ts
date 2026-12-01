@@ -1225,7 +1225,14 @@ export function buildTape(input: TrayInput, memory: TrayMemory, items: readonly 
 		const log = memory.tape.get(`agent:${ref}`);
 		const spans: TapeSpan[] = log ? [...log.spans] : [];
 		if (log?.call)
-			spans.push({ t0: log.call.t0, t1: undefined, state: "run", label: log.call.label, target: log.call.target, tool: log.call.tool });
+			spans.push({
+				t0: log.call.t0,
+				t1: undefined,
+				state: "run",
+				label: log.call.label,
+				target: log.call.target,
+				tool: log.call.tool,
+			});
 		spans.sort((a, b) => a.t0 - b.t0);
 		if (spans[0]) start = Math.min(start, spans[0].t0);
 		lanes.push({ ref, name, kind: "agent", status, meta, spans });
