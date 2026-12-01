@@ -1083,6 +1083,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		this.hud.status.traySeat.set(false);
 		this.hud.status.trayCaption.set(undefined);
+		this.#tray.release();
 	}
 	/** Follow the registered live agents' sessions: a model or thinking switch rebuilds their cards. */
 	#watchTraySessions(): void {
