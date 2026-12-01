@@ -7,7 +7,7 @@
 import { type AuthStorage, type FetchImpl, resolveApiKeyOnce, seedApiKeyResolver, withAuth } from "@oh-my-pi/pi-ai";
 import type { SearchResponse, SearchSource } from "../types";
 import { SearchProviderError } from "../../../web/search/types";
-import { configuredFirecrawlBaseUrl, resolveFirecrawlUrl } from "../../firecrawl";
+import { configuredFirecrawlBaseUrl, FIRECRAWL_DEFAULT_BASE_URL, resolveFirecrawlUrl } from "../../firecrawl";
 import { formatQuery, GOOGLE_QUERY_SYNTAX, parseSearchQuery, type QuerySyntax, type StructuredQuery } from "../query";
 import { clampNumResults } from "../utils";
 import type { SearchParams } from "./base";
@@ -139,6 +139,38 @@ function getWebResults(data: FirecrawlSearchResponse): FirecrawlWebResult[] {
 	if (data.data && Array.isArray(data.data.web)) return data.data.web;
 	return data.results ?? [];
 }
+/**
+ * Resolve the Firecrawl credential once and run `call` with it, or keyless when
+ * no credential is configured. A configured credential that cannot be read
+ * fails the search rather than silently downgrading to hosted keyless mode,
+ * unless a self-hosted endpoint makes the search credential-free anyway
+ * (`selfHostedKeyless`; false for the hosted-only Developer Index).
+ */
+async function withFirecrawlKey<T>(
+	params: SearchParams,
+	provider: "firecrawl" | "firecrawl-dev",
+	call: (apiKey: string | undefined) => Promise<T>,
+	{ selfHostedKeyless }: { selfHostedKeyless: boolean },
+): Promise<{ data: T; apiKey: string | undefined }> {
+	const keyResolver = params.authStorage.keys.resolver("firecrawl", { sessionId: params.sessionId });
+	const apiKey = await resolveApiKeyOnce(keyResolver, params.signal);
+	if (apiKey) {
+		// Reuse the preflight credential for the initial authenticated attempt.
+		const data = await withAuth(seedApiKeyResolver(apiKey, keyResolver), key => call(key), { signal: params.signal });
+		return { data, apiKey };
+	}
+	if (
+		params.authStorage.keys.source("firecrawl") !== undefined &&
+		!(selfHostedKeyless && configuredFirecrawlBaseUrl() !== undefined)
+	) {
+		throw new SearchProviderError(
+			provider,
+			"Firecrawl credentials could not be resolved. Check your configured API key or credential helper.",
+		);
+	}
+	return { data: await call(undefined), apiKey: undefined };
+}
+
 /** Execute Firecrawl web search. */
 export async function searchFirecrawl(params: SearchParams): Promise<SearchResponse> {
 	const parsed = params.parsedQuery ?? parseSearchQuery(params.query);
@@ -160,29 +192,14 @@ export async function searchFirecrawl(params: SearchParams): Promise<SearchRespo
 		timeoutMs: params.timeoutMs,
 		fetch: params.fetch,
 	};
-	const keyResolver = params.authStorage.keys.resolver("firecrawl", {
-		sessionId: params.sessionId,
-	});
 	const numResults = clampNumResults(firecrawlParams.num_results, DEFAULT_NUM_RESULTS, MAX_NUM_RESULTS);
 
-	const resolvedKey = await resolveApiKeyOnce(keyResolver, params.signal);
-	let data: FirecrawlSearchResponse;
-	if (resolvedKey) {
-		// Reuse the preflight credential for the initial authenticated attempt.
-		const seededResolver = seedApiKeyResolver(resolvedKey, keyResolver);
-		data = await withAuth(seededResolver, key => callFirecrawlSearch(key, firecrawlParams), {
-			signal: params.signal,
-		});
-	} else if (params.authStorage.keys.source("firecrawl") !== undefined && configuredFirecrawlBaseUrl() === undefined) {
-		// A failed credential lookup must not downgrade a configured user to hosted keyless mode.
-		throw new SearchProviderError(
-			"firecrawl",
-			"Firecrawl credentials could not be resolved. Check your configured API key or credential helper.",
-		);
-	} else {
-		// Keyless mode — omit Authorization header
-		data = await callFirecrawlSearch(undefined, firecrawlParams);
-	}
+	const { data, apiKey: resolvedKey } = await withFirecrawlKey(
+		params,
+		"firecrawl",
+		key => callFirecrawlSearch(key, firecrawlParams),
+		{ selfHostedKeyless: true },
+	);
 
 	const sources: SearchSource[] = [];
 
@@ -259,7 +276,8 @@ async function callFirecrawlDeveloper(
 	query: URLSearchParams,
 	params: SearchParams,
 ): Promise<FirecrawlDeveloperResponse> {
-	const response = await (params.fetch ?? fetch)(`${resolveFirecrawlUrl("/search/developer")}?${query}`, {
+	// The Developer Index is hosted-only: a curated content index self-hosted Firecrawl does not serve, so FIRECRAWL_BASE_URL must not redirect it.
+	const response = await (params.fetch ?? fetch)(`${FIRECRAWL_DEFAULT_BASE_URL}/search/developer?${query}`, {
 		headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : {},
 		signal: withHardTimeout(params.signal, params.timeoutMs),
 	});
@@ -301,24 +319,12 @@ export async function searchFirecrawlDeveloper(params: SearchParams): Promise<Se
 		query.set("types", DEVELOPER_REPO_TYPES);
 	}
 
-	const keyResolver = params.authStorage.keys.resolver("firecrawl", { sessionId: params.sessionId });
-	const resolvedKey = await resolveApiKeyOnce(keyResolver, params.signal);
-	let data: FirecrawlDeveloperResponse;
-	if (resolvedKey) {
-		data = await withAuth(
-			seedApiKeyResolver(resolvedKey, keyResolver),
-			key => callFirecrawlDeveloper(key, query, params),
-			{ signal: params.signal },
-		);
-	} else if (params.authStorage.keys.source("firecrawl") !== undefined && configuredFirecrawlBaseUrl() === undefined) {
-		// A failed credential lookup must not downgrade a configured user to hosted keyless mode.
-		throw new SearchProviderError(
-			"firecrawl-dev",
-			"Firecrawl credentials could not be resolved. Check your configured API key or credential helper.",
-		);
-	} else {
-		data = await callFirecrawlDeveloper(undefined, query, params);
-	}
+	const { data, apiKey: resolvedKey } = await withFirecrawlKey(
+		params,
+		"firecrawl-dev",
+		key => callFirecrawlDeveloper(key, query, params),
+		{ selfHostedKeyless: false },
+	);
 
 	const sources: SearchSource[] = [];
 	for (const result of data.results ?? []) {
@@ -349,9 +355,9 @@ export class FirecrawlDeveloperProvider extends SearchProvider {
 		return true;
 	}
 
-	/** Keyless unless a credential or a self-hosted endpoint is configured. */
+	/** Keyless unless a Firecrawl credential is configured; the index is hosted-only, so a self-hosted endpoint makes no difference. */
 	override isKeyless(authStorage: AuthStorage): boolean {
-		return authStorage.keys.source("firecrawl") === undefined && configuredFirecrawlBaseUrl() === undefined;
+		return authStorage.keys.source("firecrawl") === undefined;
 	}
 
 	search(params: SearchParams): Promise<SearchResponse> {

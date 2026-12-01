@@ -275,12 +275,12 @@ describe("Firecrawl Developer Index provider", () => {
 		expect(response.sources[0].snippet).toBe(`${"a".repeat(1500)}\n\n${"b".repeat(498)}`);
 	});
 
-	it("uses a self-hosted endpoint's version prefix", async () => {
+	it("ignores a self-hosted endpoint: the Developer Index is hosted-only", async () => {
 		const { fetch, requests } = recordingFetch(() => ({ results: [] }));
 		await withEnv({ FIRECRAWL_BASE_URL: "http://localhost:3002/v1/" }, () =>
 			searchFirecrawlDeveloper({ ...devParams("self hosted", keylessAuthStorage), fetch }),
 		);
-		expect(`${requests[0].url.origin}${requests[0].url.pathname}`).toBe("http://localhost:3002/v1/search/developer");
+		expect(`${requests[0].url.origin}${requests[0].url.pathname}`).toBe(DEV_URL);
 	});
 
 	it.each([
@@ -337,14 +337,14 @@ describe("Firecrawl Developer Index provider", () => {
 		expect(requests).toHaveLength(0);
 	});
 
-	it("is keyless only without a Firecrawl credential or self-hosted endpoint", async () => {
+	it("is keyless unless a Firecrawl credential is configured, even with a self-hosted endpoint", async () => {
 		await withEnv(NO_FIRECRAWL_ENV, () => {
 			const provider = new FirecrawlDeveloperProvider();
 			expect(provider.isAvailable(keylessAuthStorage)).toBe(true);
 			expect(provider.isKeyless(keylessAuthStorage)).toBe(true);
 			expect(provider.isKeyless(providerAuthStorage)).toBe(false);
 			process.env.FIRECRAWL_BASE_URL = "http://localhost:3002";
-			expect(provider.isKeyless(keylessAuthStorage)).toBe(false);
+			expect(provider.isKeyless(keylessAuthStorage)).toBe(true);
 		});
 	});
 });
