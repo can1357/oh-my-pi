@@ -16,7 +16,7 @@ async function packageWith(files: Record<string, string>, packageDir = tempDir("
 
 describe("generated native npm leaf packages", () => {
 	it.each([
-		["linux-x64", "linux", "x64", ["pi_natives.linux-x64-baseline.node", "pi_natives.linux-x64-modern.node"]],
+		["linux-x64", "linux", "x64", ["pi_natives.linux-x64.node"]],
 		["darwin-arm64", "darwin", "arm64", ["pi_natives.darwin-arm64.node"]],
 	])("builds the %s leaf manifest exposing its addon files without package exports", (tag, os, cpu, files) => {
 		const manifest = buildLeafManifest({ tag, os, cpu, files, version: "15.5.15" });
@@ -36,12 +36,11 @@ describe("generated native npm leaf packages", () => {
 
 	it("generates every leaf package by copying present addon files", async () => {
 		const addons = [
-			"pi_natives.linux-x64-baseline.node",
-			"pi_natives.linux-x64-modern.node",
+			"pi_natives.linux-x64.node",
 			"pi_natives.linux-arm64.node",
-			"pi_natives.darwin-x64-baseline.node",
+			"pi_natives.darwin-x64.node",
 			"pi_natives.darwin-arm64.node",
-			"pi_natives.win32-x64-baseline.node",
+			"pi_natives.win32-x64.node",
 			"pi_natives.win32-arm64.node",
 		];
 		const files: Record<string, string> = { LICENSE: "MIT payload\n", "THIRD-PARTY-NOTICES.txt": "Notice payload\n" };
@@ -52,10 +51,10 @@ describe("generated native npm leaf packages", () => {
 		const leaves = await generateNpmPackages({ packageDir });
 
 		expect(leaves.map(leaf => leaf.tag)).toEqual(ALL_TAGS);
-		expect(leaves.find(leaf => leaf.tag === "linux-x64")?.files).toEqual(addons.slice(0, 2));
-		expect(await leafFile("pi_natives.linux-x64-modern.node").text()).toBe("pi_natives.linux-x64-modern.node");
+		expect(leaves.find(leaf => leaf.tag === "linux-x64")?.files).toEqual(addons.slice(0, 1));
+		expect(await leafFile("pi_natives.linux-x64.node").text()).toBe("pi_natives.linux-x64.node");
 		const manifest = await leafFile("package.json").json();
-		expect(manifest).toMatchObject({ main: "./pi_natives.linux-x64-baseline.node", files: LEAF_FILES });
+		expect(manifest).toMatchObject({ main: "./pi_natives.linux-x64.node", files: LEAF_FILES });
 		expect("exports" in manifest).toBe(false);
 		expect(await leafFile("LICENSE").text()).toBe("MIT payload\n");
 		expect(await leafFile("THIRD-PARTY-NOTICES.txt").text()).toBe("Notice payload\n");
