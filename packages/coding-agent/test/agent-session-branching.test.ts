@@ -75,6 +75,7 @@ describe("AgentSession branching", () => {
 		);
 		sessionManager.appendCustomMessageEntry("ultrathink-notice", "think harder", false, undefined, "user", 2);
 		sessionManager.appendCustomMessageEntry("tool-roster-notice", "roster changed", false);
+		sessionManager.appendCustomMessageEntry("fleet", "status", true, undefined, "agent", 2, true);
 		const id = sessionManager.appendMessage({ role: "user", content: [IMAGE], timestamp: 2 });
 
 		const { editorImages } = await session.navigateTree(id);

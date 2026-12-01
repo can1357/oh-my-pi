@@ -137,6 +137,12 @@ export interface EvictedJob {
 	reason: "expired" | "cleared";
 }
 
+/** Leaf at registration, including its incarnation if the owner revisits a previously abandoned leaf. */
+export interface AsyncJobOrigin {
+	entryId: string | null;
+	revision: number;
+}
+
 export interface AsyncJob {
 	id: string;
 	type: AsyncJobType;
@@ -179,6 +185,7 @@ export interface AsyncJob {
 	 * supply an id (e.g. legacy tests, SDK consumers without an agent context).
 	 */
 	ownerId?: string;
+	origin?: AsyncJobOrigin;
 	/**
 	 * Registry id of the subagent this job runs (task/tan/vibe jobs). Lets
 	 * job-view code link a job row to its AgentRegistry ref even when the job
@@ -293,6 +300,8 @@ interface AsyncJobDelivery {
 	nextAttemptAt: number;
 	lastError?: string;
 	ownerId?: string;
+	/** A tree move invalidated this delivery, independent of any subsequent reuse of its job id. */
+	discarded?: boolean;
 	promise?: Promise<void>;
 	/**
 	 * Job-body metadata a sink needs to render the delivered result,
@@ -310,6 +319,7 @@ interface AsyncJobDelivery {
 		| "endTime"
 		| "label"
 		| "intent"
+		| "origin"
 		| "structured"
 		| "agentId"
 		| "agentOutputPublished"
@@ -330,12 +340,15 @@ export interface AsyncJobReapResult {
 	completion: Promise<void>;
 }
 
-export interface AsyncJobRegisterOptions {
+export interface AsyncJobIdentity {
 	id?: string;
-	/** Registry id of the agent that owns this job; used to scope cancelAll. */
 	ownerId?: string;
-	/** Registry id of the subagent this job runs; see {@link AsyncJob.agentId}. */
 	agentId?: string;
+	/** Supplied by the worker when the owner and its root manager run on different threads. */
+	origin?: AsyncJobOrigin;
+}
+
+export interface AsyncJobRegisterOptions extends AsyncJobIdentity {
 	onProgress?: (text: string, details?: AsyncJobDetails) => void | Promise<void>;
 	/** Register the job in queued state; see {@link AsyncJob.queued}. */
 	queued?: boolean;
@@ -395,19 +408,9 @@ export interface AsyncJobManagerApi {
 	/** Start tracking `run` as a job; returns its id. */
 	register(type: AsyncJobType, label: string, run: AsyncJobRun, options?: AsyncJobRegisterOptions): string;
 	/** Deliver an already-completed result without consuming a running-job slot. */
-	publishCompleted(
-		type: AsyncJobType,
-		label: string,
-		result: AsyncJobRunResult,
-		options: { id?: string; ownerId?: string; agentId?: string },
-	): string;
+	publishCompleted(type: AsyncJobType, label: string, result: AsyncJobRunResult, options: AsyncJobIdentity): string;
 	/** Deliver an already-failed result without consuming a running-job slot. */
-	publishFailed(
-		type: AsyncJobType,
-		label: string,
-		errorText: string,
-		options: { id?: string; ownerId?: string; agentId?: string },
-	): string;
+	publishFailed(type: AsyncJobType, label: string, errorText: string, options: AsyncJobIdentity): string;
 	/** Cancel one running job; a filter whose owner does not match reads as not-found. */
 	cancel(id: string, filter?: AsyncJobFilter): boolean;
 	getJob(id: string): AsyncJob | undefined;
@@ -435,13 +438,19 @@ export interface AsyncJobManagerApi {
 	cancelAll(filter?: AsyncJobFilter, reason?: unknown): void;
 	/** Evict settled jobs matching the filter now; returns how many. */
 	evictCompletedJobs(filter?: AsyncJobFilter): number;
+	/** Cancel jobs and withdraw pending deliveries from these leaves of the owner's abandoned branch. */
+	discardJobOrigins(ownerId: string, entryIds: string[]): void;
 	/** The record an evicted job left behind; undefined for live or unknown ids, or a filter whose owner does not match. */
 	getEvictedJob(id: string, filter?: AsyncJobFilter): EvictedJob | undefined;
 	/** Records of evicted jobs matching the filter, most recently evicted first. */
 	getEvictedJobs(filter?: AsyncJobFilter): EvictedJob[];
 	waitForAll(): Promise<void>;
-	/** Route completions of jobs owned by `ownerId` to `sink`; returns the unregister. */
-	registerDeliverySink(ownerId: string, sink: AsyncJobDeliverySink): () => void;
+	/** Route owned completions to `sink`. `getOrigin` stamps jobs registered on this owner's thread. */
+	registerDeliverySink(
+		ownerId: string,
+		sink: AsyncJobDeliverySink,
+		getOrigin?: () => AsyncJobOrigin | undefined,
+	): () => void;
 	/** Wait until every job owned by `ownerId` settled; false when `timeoutMs` elapses first. */
 	waitForOwnerJobs(ownerId: string, options?: { timeoutMs?: number; excludeSuppressed?: boolean }): Promise<boolean>;
 	/** Cancel every job owned by `ownerId`, then wait until `deadlineAt`. */
@@ -495,7 +504,10 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	readonly #evicted = new Map<string, EvictedJob>();
 	readonly #releasedForegroundJobs = new Set<string>();
 	#nextAutoId = 1;
-	readonly #deliverySinks = new Map<string, AsyncJobDeliverySink>();
+	readonly #deliverySinks = new Map<
+		string,
+		{ sink: AsyncJobDeliverySink; getOrigin?: () => AsyncJobOrigin | undefined }
+	>();
 	readonly #onJobComplete: AsyncJobManagerOptions["onJobComplete"];
 	readonly #maxRunningJobsOption: AsyncJobManagerOptions["maxRunningJobs"];
 	readonly #retentionMs: number;
@@ -629,6 +641,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			abortController,
 			promise: Promise.resolve(),
 			ownerId: options?.ownerId,
+			origin: this.#registrationOrigin(options),
 			agentId: options?.agentId,
 			process: options?.process,
 			widgetInputs: options?.widgetInputs,
@@ -713,12 +726,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 * Deliver an already-completed result through the normal owner-scoped job
 	 * queue without consuming a running-job slot.
 	 */
-	publishCompleted(
-		type: AsyncJobType,
-		label: string,
-		result: AsyncJobRunResult,
-		options: { id?: string; ownerId?: string; agentId?: string },
-	): string {
+	publishCompleted(type: AsyncJobType, label: string, result: AsyncJobRunResult, options: AsyncJobIdentity): string {
 		if (this.#disposed) throw new Error("Async job manager is disposed");
 		return this.#publishSettled(
 			type,
@@ -738,12 +746,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 * Deliver an already-failed result through the normal owner-scoped job
 	 * queue without consuming a running-job slot.
 	 */
-	publishFailed(
-		type: AsyncJobType,
-		label: string,
-		errorText: string,
-		options: { id?: string; ownerId?: string; agentId?: string },
-	): string {
+	publishFailed(type: AsyncJobType, label: string, errorText: string, options: AsyncJobIdentity): string {
 		return this.#publishSettled(type, label, options, { status: "failed", errorText }, errorText);
 	}
 
@@ -751,7 +754,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	#publishSettled(
 		type: AsyncJobType,
 		label: string,
-		options: { id?: string; ownerId?: string; agentId?: string },
+		options: AsyncJobIdentity,
 		settled: Pick<AsyncJob, "status" | "resultText" | "errorText" | "structured" | "agentOutputPublished">,
 		deliveryText: string,
 	): string {
@@ -766,6 +769,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			abortController: new AbortController(),
 			promise: Promise.resolve(),
 			ownerId: options.ownerId,
+			origin: this.#registrationOrigin(options),
 			agentId: options.agentId,
 			...settled,
 		};
@@ -997,6 +1001,25 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		return evicted;
 	}
 
+	discardJobOrigins(ownerId: string, entryIds: string[]): void {
+		const abandoned = new Set(entryIds);
+		const matches = (owner: string | undefined, origin: AsyncJobOrigin | undefined) =>
+			owner === ownerId && origin?.entryId != null && abandoned.has(origin.entryId);
+		for (let i = this.#deliveries.length - 1; i >= 0; i--) {
+			const delivery = this.#deliveries[i]!;
+			if (matches(delivery.ownerId, delivery.jobSnapshot?.origin)) this.#deliveries.splice(i, 1);
+		}
+		for (const delivery of this.#inFlightDeliveries) {
+			if (matches(delivery.ownerId, delivery.jobSnapshot?.origin)) delivery.discarded = true;
+		}
+		for (const job of this.#jobs.values()) {
+			if (!matches(job.ownerId, job.origin)) continue;
+			if (job.status === "running") this.cancel(job.id);
+			else if (job.status !== "cancelled") this.#evictJob(job.id, "cleared");
+		}
+		this.#notifyDeliveryQueueChanged();
+	}
+
 	getEvictedJob(id: string, filter?: AsyncJobFilter): EvictedJob | undefined {
 		const record = this.#evicted.get(id);
 		if (!record || (filter?.ownerId !== undefined && record.ownerId !== filter.ownerId)) return undefined;
@@ -1022,11 +1045,22 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 * mapping only while it still points at `sink`, so a revived session's fresh
 	 * registration survives its parked predecessor's late cleanup.
 	 */
-	registerDeliverySink(ownerId: string, sink: AsyncJobDeliverySink): () => void {
-		this.#deliverySinks.set(ownerId, sink);
+	registerDeliverySink(
+		ownerId: string,
+		sink: AsyncJobDeliverySink,
+		getOrigin?: () => AsyncJobOrigin | undefined,
+	): () => void {
+		const registration = { sink, getOrigin };
+		this.#deliverySinks.set(ownerId, registration);
 		return () => {
-			if (this.#deliverySinks.get(ownerId) === sink) this.#deliverySinks.delete(ownerId);
+			if (this.#deliverySinks.get(ownerId) === registration) this.#deliverySinks.delete(ownerId);
 		};
+	}
+
+	#registrationOrigin(options?: AsyncJobIdentity): AsyncJobOrigin | undefined {
+		return (
+			options?.origin ?? (options?.ownerId ? this.#deliverySinks.get(options.ownerId)?.getOrigin?.() : undefined)
+		);
 	}
 
 	/**
@@ -1433,7 +1467,10 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 
 	#filterInFlightDeliveries(filter?: AsyncJobFilter): AsyncJobDelivery[] {
 		return this.#inFlightDeliveries.filter(
-			delivery => (!filter || delivery.ownerId === filter.ownerId) && !this.isDeliverySuppressed(delivery.jobId),
+			delivery =>
+				!delivery.discarded &&
+				(!filter || delivery.ownerId === filter.ownerId) &&
+				!this.isDeliverySuppressed(delivery.jobId),
 		);
 	}
 
@@ -1487,7 +1524,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	isDeliveryPending(jobId: string): boolean {
 		return (
 			this.#deliveries.some(delivery => delivery.jobId === jobId) ||
-			this.#inFlightDeliveries.some(delivery => delivery.jobId === jobId)
+			this.#inFlightDeliveries.some(delivery => !delivery.discarded && delivery.jobId === jobId)
 		);
 	}
 
@@ -1523,6 +1560,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 						endTime: job.endTime,
 						label: job.label,
 						intent: job.intent,
+						origin: job.origin,
 						structured: job.structured,
 						agentId: job.agentId,
 						agentOutputPublished: job.agentOutputPublished,
@@ -1584,7 +1622,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 * picks up the retry.
 	 */
 	#resolveDeliverySink(ownerId: string | undefined): AsyncJobDeliverySink | undefined {
-		if (ownerId !== undefined) return this.#deliverySinks.get(ownerId);
+		if (ownerId !== undefined) return this.#deliverySinks.get(ownerId)?.sink;
 		return this.#onJobComplete;
 	}
 
@@ -1611,6 +1649,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 					delivery.text,
 					this.#jobs.get(delivery.jobId) ?? this.#reconstructEvictedJob(delivery),
 				);
+				if (delivery.discarded) return;
 				delivered = true;
 				// A foreground snapshot may have consumed this result while the
 				// sink receipt was parked. The receipt has now settled, so the
@@ -1619,6 +1658,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 					this.#scheduleEviction(delivery.jobId, this.#consumedResultEvictionMs);
 				}
 			} catch (error) {
+				if (delivery.discarded) return;
 				delivery.attempt += 1;
 				delivery.lastError = error instanceof Error ? error.message : String(error);
 				delivery.nextAttemptAt = Date.now() + this.#getRetryDelay(delivery.attempt);
@@ -1672,6 +1712,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			endTime: snapshot.endTime,
 			label: snapshot.label,
 			intent: snapshot.intent,
+			origin: snapshot.origin,
 			abortController: new AbortController(),
 			promise: Promise.resolve(),
 			resultText: delivery.text,

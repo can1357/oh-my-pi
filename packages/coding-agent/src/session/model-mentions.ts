@@ -50,29 +50,49 @@ function isMention(value: unknown): value is ModelMention {
 	);
 }
 
-/** A user can spell a canonical selector with punctuation, `:auto`, or an abbreviated effort. */
-function namesSelector(token: string, mention: Pick<ModelMention, "selector" | "thinkingLevel">): boolean {
-	return (
-		resolveModelMentionToken(token, candidate => {
-			if (candidate === mention.selector || (!mention.thinkingLevel && candidate === `${mention.selector}:auto`))
-				return true;
-			const colon = candidate.lastIndexOf(":");
-			if (
-				colon >= 0 &&
-				mention.thinkingLevel &&
-				parseEffort(candidate.slice(colon + 1)) === mention.thinkingLevel &&
-				`${candidate.slice(0, colon)}:${mention.thinkingLevel}` === mention.selector
-			)
-				return true;
-			return undefined;
-		}) !== undefined
-	);
+/** Index the user's tokens once. A selector can end at any point in the token's trailing punctuation. */
+function draftNames(draft: string): (mention: ModelMention) => boolean {
+	const stem = (word: string) => {
+		let end = word.length;
+		while (end > 0 && ".,;:!?".includes(word[end - 1]!)) end--;
+		return word.slice(0, end);
+	};
+	const tokens = new Map<string, string[]>();
+	for (const match of draft.matchAll(MODEL_MENTION_RE)) {
+		const word = match[2]!;
+		const key = stem(word);
+		const group = tokens.get(key);
+		if (group) group.push(word);
+		else tokens.set(key, [word]);
+	}
+	for (const group of tokens.values()) if (group.length > 1) group.sort();
+	const named = (spelling: string) => {
+		const group = tokens.get(stem(spelling));
+		if (!group) return false;
+		// Only tokens with the same non-punctuation stem can corroborate the spelling.
+		let low = 0;
+		let high = group.length;
+		while (low < high) {
+			const mid = Math.floor((low + high) / 2);
+			if (group[mid]! < spelling) low = mid + 1;
+			else high = mid;
+		}
+		return group[low]?.startsWith(spelling) === true;
+	};
+	return ({ selector, thinkingLevel }) => {
+		if (named(selector)) return true;
+		if (!thinkingLevel) return named(`${selector}:auto`);
+		const base = selector.slice(0, -thinkingLevel.length);
+		for (let end = 2; end < thinkingLevel.length; end++) {
+			const prefix = thinkingLevel.slice(0, end);
+			if (parseEffort(prefix) === thinkingLevel && named(base + prefix)) return true;
+		}
+		return false;
+	};
 }
 
-function userNamed(draft: string, mention: ModelMention): boolean {
-	for (const match of draft.matchAll(MODEL_MENTION_RE)) if (namesSelector(match[2]!, mention)) return true;
-	return false;
-}
+// Queues publish fresh views over the same immutable messages. Do not rescan a draft on each publication.
+const validatedInputs = new WeakMap<AgentMessage, ModelMentionInput | undefined>();
 
 /** Only the user's own input can carry delegation grants; never inspect agent/skill body text for new selectors. */
 export function modelMentionInput(message: AgentMessage): ModelMentionInput | undefined {
@@ -85,17 +105,32 @@ export function modelMentionInput(message: AgentMessage): ModelMentionInput | un
 			? !message.synthetic && message
 			: message.attribution === "user" &&
 				message.customType === "skill-prompt" &&
-				message.display &&
 				isRecord(message.details) &&
 				message.details;
 	if (!owner || !("modelMentionInput" in owner) || !isRecord(owner.modelMentionInput)) return undefined;
-	const { draft, mentions } = owner.modelMentionInput;
+	if (validatedInputs.has(message)) return validatedInputs.get(message);
+	const input = validateReceipt(
+		message.content,
+		owner.modelMentionInput,
+		message.role === "custom" ? owner : undefined,
+	);
+	validatedInputs.set(message, input);
+	return input;
+}
+
+function validateReceipt(
+	content: Extract<AgentMessage, { role: "user" | "custom" }>["content"],
+	receipt: Record<string, unknown>,
+	skillDetails: object | undefined,
+): ModelMentionInput | undefined {
+	const { draft, mentions } = receipt;
 	if (typeof draft !== "string" || !Array.isArray(mentions) || !mentions.every(isMention)) return undefined;
-	if (message.role === "custom" && (!("args" in owner) || owner.args !== draft)) return undefined;
+	if (skillDetails && (!("args" in skillDetails) || skillDetails.args !== draft)) return undefined;
 	if (mentions.length > 0) {
-		const body = textContent(message.content);
-		if (!mentions.every(mention => body.includes(modelMentionTag(mention)) && userNamed(draft, mention)))
-			return undefined;
+		const tags = new Set<string>();
+		for (const match of textContent(content).matchAll(MODEL_MENTION_TAG_RE)) tags.add(match[0]);
+		const named = draftNames(draft);
+		if (!mentions.every(mention => tags.has(modelMentionTag(mention)) && named(mention))) return undefined;
 	}
 	return { draft, mentions };
 }
@@ -105,20 +140,29 @@ export function readModelMentions(entries: readonly SessionEntry[]): ModelMentio
 	const mentions: ModelMention[] = [];
 	const agents = new Set<string>();
 	const selectors = new Set<string>();
-	let legacy: Map<string, ModelMention> | undefined;
+	let legacy: Map<string, { mention: ModelMention; epoch: number }> | undefined;
 	const retain = (mention: ModelMention) => {
 		if (agents.has(mention.agent) || selectors.has(mention.selector)) return;
 		agents.add(mention.agent);
 		selectors.add(mention.selector);
 		mentions.push(mention);
 	};
-	for (let i = entries.findLastIndex(entry => entry.type === "reset_boundary") + 1; i < entries.length; i++) {
+	const boundary = entries.findLastIndex(entry => entry.type === "reset_boundary");
+	let epoch = -1;
+	for (let i = 0; i < entries.length; i++) {
 		const entry = entries[i]!;
-		if (entry.type === "custom" && entry.customType === MODEL_MENTION_ENTRY_TYPE && isMention(entry.data)) {
-			legacy ??= new Map();
-			if (!legacy.has(entry.data.agent)) legacy.set(entry.data.agent, entry.data);
+		if (entry.type === "reset_boundary") {
+			epoch = i;
 			continue;
 		}
+		if (entry.type === "custom" && entry.customType === MODEL_MENTION_ENTRY_TYPE && isMention(entry.data)) {
+			legacy ??= new Map();
+			if (legacy.get(entry.data.agent)?.epoch !== epoch)
+				legacy.set(entry.data.agent, { mention: entry.data, epoch });
+			continue;
+		}
+		// Old definitions are a lookup table, never a grant from a pre-clear message.
+		if (i < boundary) continue;
 		if (entry.type !== "message" && entry.type !== "custom_message") continue;
 		if (entry.type === "custom_message" && (entry.customType !== "skill-prompt" || entry.attribution !== "user"))
 			continue;
@@ -133,16 +177,14 @@ export function readModelMentions(entries: readonly SessionEntry[]): ModelMentio
 				(message.role === "custom" && message.customType === "skill-prompt" && message.attribution === "user"))
 		) {
 			const text = textContent(message.content);
+			const named =
+				message.role === "custom" && isRecord(message.details) && typeof message.details.args === "string"
+					? draftNames(message.details.args)
+					: undefined;
 			for (const tag of text.matchAll(MODEL_MENTION_TAG_RE)) {
-				const mention = legacy.get(tag[1]!);
+				const mention = legacy.get(tag[1]!)?.mention;
 				if (!mention || tag[0] !== modelMentionTag(mention)) continue;
-				if (
-					message.role === "custom" &&
-					(!isRecord(message.details) ||
-						typeof message.details.args !== "string" ||
-						!userNamed(message.details.args, mention))
-				)
-					continue;
+				if (message.role === "custom" && !named?.(mention)) continue;
 				retain(mention);
 			}
 		}
@@ -162,8 +204,9 @@ export function restoreModelMentionDraft(session: SessionManager, entry: Transcr
 		return draft;
 	const input = modelMentionInput(entry.message);
 	if (input) return input.draft;
-	const mentions = readModelMentions(session.getBranch(entry.id));
-	return expandModelMentionTags(draft, agent => mentions.find(mention => mention.agent === agent)?.selector);
+	const selectors = new Map<string, string>();
+	for (const mention of readModelMentions(session.getBranch(entry.id))) selectors.set(mention.agent, mention.selector);
+	return expandModelMentionTags(draft, agent => selectors.get(agent));
 }
 
 /** A `^` selector resolved within the session picker's model scope. */
@@ -183,7 +226,7 @@ export class ModelMentionRegistry {
 	readonly #host: ModelMentionHost;
 	readonly #inheritedAgents: readonly AgentDefinition[];
 	#mentions: ModelMention[] = [];
-	readonly #bySelector = new Map<string, ModelMention>();
+	#bySelector = new Map<string, ModelMention>();
 	readonly #agents = new Set<string>();
 
 	constructor(host: ModelMentionHost) {
@@ -191,19 +234,24 @@ export class ModelMentionRegistry {
 		this.#inheritedAgents = host.inheritedAgents ?? [];
 	}
 
+	/** Keep this branch's reservations if its undelivered prompts will also be restored. */
+	get reservations(): Iterable<ModelMention> {
+		return this.#bySelector.values();
+	}
+
 	/** Rebuild pseudonyms after resume, rewind, or a session switch. */
-	syncFromBranch(preserveReservations = false): void {
+	syncFromBranch(reservations?: Iterable<ModelMention>): void {
 		this.#mentions = readModelMentions(this.#host.sessionManager.getBranch());
-		if (!preserveReservations) {
-			this.#bySelector.clear();
-			this.#agents.clear();
-		}
+		this.#bySelector = new Map();
+		this.#agents.clear();
 		for (const agent of this.#inheritedAgents) {
 			this.#agents.add(agent.name);
 		}
-		for (const mention of this.#mentions) {
-			this.#bySelector.set(mention.selector, mention);
-			this.#agents.add(mention.agent);
+		for (const source of [reservations ?? [], this.#mentions]) {
+			for (const mention of source) {
+				this.#bySelector.set(mention.selector, mention);
+				this.#agents.add(mention.agent);
+			}
 		}
 	}
 

@@ -23,6 +23,7 @@ import {
 	type AsyncJobDeliveryState,
 	type AsyncJobDetails,
 	type AsyncJobFilter,
+	type AsyncJobIdentity,
 	type AsyncJobReapResult,
 	type AsyncJobRunResult,
 	type AsyncJobType,
@@ -50,6 +51,7 @@ export interface AsyncJobWire {
 	readonly progressText?: string;
 	readonly latestDetails?: AsyncJobDetails;
 	readonly ownerId?: string;
+	readonly origin?: AsyncJob["origin"];
 	readonly agentId?: string;
 	readonly agentOutputPublished?: boolean;
 	readonly queued?: boolean;
@@ -87,10 +89,7 @@ export interface WireJobFeed {
 }
 
 /** Registration options as they cross: live inputs replaced by {@link WireJobFeed}. */
-export interface WireRegisterOptions {
-	readonly id?: string;
-	readonly ownerId?: string;
-	readonly agentId?: string;
+export interface WireRegisterOptions extends Readonly<AsyncJobIdentity> {
 	readonly onProgress?: (text: string, details?: AsyncJobDetails) => void | Promise<void>;
 	readonly queued?: boolean;
 	readonly foreground?: boolean;
@@ -126,23 +125,10 @@ export type AsyncJobManagerProtocol = {
 		string
 	>;
 	publishCompleted: RpcMethod<
-		[
-			type: AsyncJobType,
-			label: string,
-			result: AsyncJobRunResult,
-			options: { id?: string; ownerId?: string; agentId?: string },
-		],
+		[type: AsyncJobType, label: string, result: AsyncJobRunResult, options: AsyncJobIdentity],
 		string
 	>;
-	publishFailed: RpcMethod<
-		[
-			type: AsyncJobType,
-			label: string,
-			errorText: string,
-			options: { id?: string; ownerId?: string; agentId?: string },
-		],
-		string
-	>;
+	publishFailed: RpcMethod<[type: AsyncJobType, label: string, errorText: string, options: AsyncJobIdentity], string>;
 	cancel: RpcMethod<[id: string, filter: AsyncJobFilter | undefined], boolean>;
 	getJob: RpcMethod<[id: string], AsyncJobWire | undefined>;
 	getRunningJobs: RpcMethod<[filter: AsyncJobFilter | undefined], AsyncJobWire[]>;
@@ -159,6 +145,7 @@ export type AsyncJobManagerProtocol = {
 	isJobResultConsumed: RpcMethod<[jobId: string], boolean>;
 	cancelAll: RpcMethod<[filter: AsyncJobFilter | undefined, reason: unknown], void>;
 	evictCompletedJobs: RpcMethod<[filter: AsyncJobFilter | undefined], number>;
+	discardJobOrigins: RpcMethod<[ownerId: string, entryIds: string[]], void>;
 	getEvictedJob: RpcMethod<[id: string, filter: AsyncJobFilter | undefined], EvictedJob | undefined>;
 	getEvictedJobs: RpcMethod<[filter: AsyncJobFilter | undefined], EvictedJob[]>;
 	waitForAll: RpcMethod<[], void>;

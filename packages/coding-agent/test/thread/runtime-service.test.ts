@@ -112,6 +112,25 @@ describe("runtime thread services: async jobs", () => {
 		expect(await probe("deliveries")).toEqual([{ jobId: id, text: "all done", status: "completed", isRow: true }]);
 	});
 
+	it("withdraws only abandoned worker jobs and delivers the surviving job to its worker owner", async () => {
+		const manager = newManager();
+		const probe = await startWorker();
+		await probe("sink", manager, "Worker", "A");
+		const retained = await jobId(probe, manager, "Worker");
+		await probe("sink", manager, "Worker", "B");
+		const discarded = await jobId(probe, manager, "Worker");
+		await probe("discardOrigin", manager, "Worker", "B");
+		await probe("finish", discarded, "abandoned output");
+		await manager.getJob(discarded)?.promise;
+		expect(manager.getJob(discarded)?.status).toBe("cancelled");
+		await probe("finish", retained, "retained output");
+		await manager.getJob(retained)?.promise;
+		await manager.drainDeliveries({ timeoutMs: 1_000 });
+		expect(await probe("deliveries")).toEqual([
+			expect.objectContaining({ jobId: retained, text: "retained output", entryId: "A" }),
+		]);
+	});
+
 	it("returns and consumes a job settled during a worker-homed eval wait", async () => {
 		const manager = newManager();
 		const probe = await startWorker();

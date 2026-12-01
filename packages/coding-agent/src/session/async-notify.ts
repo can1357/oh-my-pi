@@ -11,6 +11,7 @@
  * injections into one message.
  */
 import { prompt } from "@oh-my-pi/pi-utils";
+import type { AsyncJobOrigin } from "../async/job-manager";
 import { ASYNC_NOTIFY_MESSAGE_TYPE, type AsyncNotifyDetails, type AsyncNotifyReport } from "./transcript/messages";
 import { NOTIFY_MAX_LINES, type NotifyBatch } from "../async/notify";
 import asyncNotifyTemplate from "../prompts/tools/async-notify.md" with { type: "text" };
@@ -39,6 +40,8 @@ export interface AsyncNotifyEntry extends AsyncNotifySource, NotifyBatch {
 	 * transcript it started in.
 	 */
 	owner?: string;
+	/** Registration leaf of a job channel; supervised services are session-scoped instead. */
+	origin?: AsyncJobOrigin;
 }
 
 /**

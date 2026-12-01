@@ -173,10 +173,25 @@ const probe: RuntimeProbe = async (op, ...args) => {
 		case "cancelAllShutdown":
 			manager(args[0]).cancelAll(undefined, ASYNC_JOB_MANAGER_SHUTDOWN_REASON);
 			return true;
-		case "sink":
-			manager(args[0]).registerDeliverySink(String(args[1]), (jobId, text, job) => {
-				deliveries.push({ jobId, text, status: job?.status, isRow: job instanceof RemoteAsyncJob });
-			});
+		case "sink": {
+			const entryId = typeof args[2] === "string" ? args[2] : undefined;
+			manager(args[0]).registerDeliverySink(
+				String(args[1]),
+				(jobId, text, job) => {
+					deliveries.push({
+						jobId,
+						text,
+						status: job?.status,
+						isRow: job instanceof RemoteAsyncJob,
+						...job?.origin,
+					});
+				},
+				entryId ? () => ({ entryId, revision: 1 }) : undefined,
+			);
+			return true;
+		}
+		case "discardOrigin":
+			manager(args[0]).discardJobOrigins(String(args[1]), [String(args[2])]);
 			return true;
 		case "deliveries":
 			return deliveries.splice(0);

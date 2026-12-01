@@ -397,10 +397,14 @@ interface SkillNoticeDetails {
 	removed: string[];
 }
 
-/** Agent pseudonyms added/removed by one hidden {@link SESSION_AGENT_NOTICE_TYPE} message. */
+/** Bind each announced pseudonym to its dispatch target; old notices carried only its name. */
 interface SessionAgentNoticeDetails {
-	added: string[];
+	added: Array<{ name: string; binding: string }>;
 	removed: string[];
+}
+
+function sessionAgentBinding(agent: AgentDefinition): string {
+	return JSON.stringify([agent.model, agent.thinkingLevel]);
 }
 
 /**
@@ -2323,19 +2327,28 @@ export class SessionTools {
 		only?: ReadonlySet<string>,
 		live = this.#host.sessionAgents(),
 	): CustomMessage<SessionAgentNoticeDetails> | undefined {
-		const known = new Set(this.#promptSurface.sessionAgents.map(agent => agent.name));
+		const known = new Map<string, string | undefined>(
+			this.#promptSurface.sessionAgents.map(agent => [agent.name, sessionAgentBinding(agent)]),
+		);
 		for (const messages of [this.#host.agent.state.messages, ahead]) {
 			for (const message of messages) {
 				if (message.role !== "custom" || message.customType !== SESSION_AGENT_NOTICE_TYPE) continue;
 				const details = message.details;
 				if (!isRecord(details) || !Array.isArray(details.added) || !Array.isArray(details.removed)) continue;
-				for (const name of details.added) if (typeof name === "string") known.add(name);
+				for (const item of details.added) {
+					// A legacy announcement may describe a different binding for this name.
+					if (typeof item === "string") known.set(item, undefined);
+					else if (isRecord(item) && typeof item.name === "string" && typeof item.binding === "string")
+						known.set(item.name, item.binding);
+				}
 				for (const name of details.removed) if (typeof name === "string") known.delete(name);
 			}
 		}
 		const liveNames = new Set(live.map(agent => agent.name));
-		const added = live.filter(agent => !known.has(agent.name) && (!only || only.has(agent.name)));
-		const removed = only ? [] : [...known].filter(name => !liveNames.has(name));
+		const added = live.filter(
+			agent => (!only || only.has(agent.name)) && known.get(agent.name) !== sessionAgentBinding(agent),
+		);
+		const removed = only ? [] : [...known.keys()].filter(name => !liveNames.has(name));
 		if (added.length === 0 && removed.length === 0) return undefined;
 		return {
 			role: "custom",
@@ -2344,7 +2357,7 @@ export class SessionTools {
 				added: added.map(agent => ({ name: agent.name, description: agent.description })),
 				removed,
 			}),
-			details: { added: added.map(agent => agent.name), removed },
+			details: { added: added.map(agent => ({ name: agent.name, binding: sessionAgentBinding(agent) })), removed },
 			attribution: "agent",
 			display: false,
 			timestamp: Date.now(),

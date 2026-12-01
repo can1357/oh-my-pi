@@ -21,6 +21,7 @@ import {
 	ModelMentionRegistry,
 	readModelMentions,
 } from "@oh-my-pi/pi-coding-agent/session/model-mentions";
+import { toRestoredQueuedMessage } from "@oh-my-pi/pi-coding-agent/session/queued-messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { getBundledAgent } from "@oh-my-pi/pi-coding-agent/task/agents";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -142,16 +143,18 @@ describe("model mentions", () => {
 	});
 
 	test.each([
-		{ mode: "in the same turn", queueOnly: false },
-		{ mode: "when queued with an image", queueOnly: true },
-	])("user-invoked skill arguments authorize model agents $mode", async ({ queueOnly }) => {
+		{ mode: "in the same turn", queueOnly: false, display: true },
+		{ mode: "when queued with an image", queueOnly: true, display: true },
+		{ mode: "when hidden", queueOnly: false, display: false },
+		{ mode: "when hidden and queued", queueOnly: true, display: false },
+	])("user-invoked skill arguments authorize model agents $mode", async ({ queueOnly, display }) => {
 		const { agent, agentSession } = createSession(["Done"]);
 		const built = await agentSession.buildUserSkillPrompt(await createTaggedSkill(), { args: "ask ^b/y to help" });
 		expect(agentSession.getSessionAgents()).toEqual([]);
 		const image = { type: "image" as const, mimeType: "image/png", data: "aGVsbG8=" };
 		const content = queueOnly ? [{ type: "text" as const, text: built.message }, image] : built.message;
 		await agentSession.promptCustomMessage(
-			{ customType: SKILL_PROMPT_MESSAGE_TYPE, content, display: true, details: built.details, attribution: "user" },
+			{ customType: SKILL_PROMPT_MESSAGE_TYPE, content, display, details: built.details, attribution: "user" },
 			queueOnly ? { streamingBehavior: "steer", queueOnly } : undefined,
 		);
 		if (queueOnly) expect(readModelMentions(session.getBranch())).toEqual([]);
@@ -163,6 +166,7 @@ describe("model mentions", () => {
 		expect(messages.some(isNotice)).toBe(true);
 		await agentSession.waitForIdle();
 		expect(readModelMentions(session.getBranch())).toEqual([{ agent: "m1", selector: "b/y", name: "Y" }]);
+		expect(agentSession.modelMentions).toEqual(readModelMentions(session.getBranch()));
 	});
 
 	test("withdrawing shared and unshared queued mentions grants only the one a retained request delivers", async () => {
@@ -192,6 +196,81 @@ describe("model mentions", () => {
 		expect(readModelMentions(session.getBranch())).toEqual([]);
 		await agentSession.prompt(selectedText);
 		expect(agentSession.modelMentions.map(mention => mention.selector)).toEqual(["d/r:high"]);
+	});
+
+	test("corrects a frozen base and stale notices when a branch reuses m1", async () => {
+		const { agent, agentSession } = createSession(["Low", "High", "Replayed", "Legacy", "Done"], {
+			rebuildSystemPrompt: async () => ({ systemPrompt: ["Test"] }),
+		});
+		await agentSession.prompt("ask ^d/r:lo");
+		const oldNotice = agent.state.messages.find(isNotice);
+		if (oldNotice?.role !== "custom") throw new Error("Missing original announcement");
+		await agentSession.refreshBaseSystemPrompt();
+		await agentSession.branch(agentSession.getUserMessagesForBranching().at(-1)!.entryId);
+		expect(agentSession.getAdvertisedSessionAgents().map(alias => alias.model)).toEqual([["d/r:low"]]);
+
+		await agentSession.withQueueDrainPaused(async () => {
+			await agentSession.followUp("withdraw ^d/r:hi");
+			await agentSession.followUp("keep ^d/r:hi");
+			expect(agent.peekFollowUpQueue().filter(isNotice)).toHaveLength(1);
+			expect(agentSession.removeQueuedMessage("withdraw ^d/r:hi", "followUp")).toBe(true);
+		});
+		await agentSession.waitForIdle();
+		const corrections = () =>
+			agent.state.messages.filter(m => isNotice(m) && "content" in m && String(m.content).includes("d/r:high"));
+		expect(corrections()).toHaveLength(1);
+		expect(agentSession.getSessionAgents()[0]).toMatchObject({ model: ["d/r:high"], thinkingLevel: Effort.High });
+
+		// The last notice in model context wins, even if a previous correction was accurate.
+		agent.appendMessage(oldNotice);
+		await agentSession.prompt("continue");
+		expect(corrections()).toHaveLength(2);
+		agent.appendMessage({ ...oldNotice, details: { added: ["m1"], removed: [] } });
+		await agentSession.prompt("continue");
+		await agentSession.prompt("continue");
+		expect(corrections()).toHaveLength(3);
+	});
+
+	test("a failed session switch restores the reservations of the returned queue", async () => {
+		const { agentSession } = createSession(["First", "Second"]);
+		await agentSession.withQueueDrainPaused(async () => {
+			await agentSession.followUp("first ^b/y");
+			vi.spyOn(session, "setSessionFile").mockRejectedValueOnce(new Error("switch failed"));
+			await expect(agentSession.switchSession("target.jsonl")).rejects.toThrow("switch failed");
+			expect(agentSession.modelMentions).toEqual([]);
+			await agentSession.followUp("second ^a/x");
+		});
+		await agentSession.waitForIdle();
+		expect(agentSession.modelMentions).toEqual([
+			{ agent: "m1", selector: "b/y", name: "Y" },
+			{ agent: "m2", selector: "a/x", name: "X One" },
+		]);
+		expect(agentSession.modelMentions).toEqual(readModelMentions(session.getBranch()));
+	});
+
+	test("repeated queue projections validate an immutable receipt once, not its edited replacement", () => {
+		const draft = `ask ^d/r:hi, ^b/y ${"long prose ".repeat(1000)}`;
+		const expanded = mentions.expandMentions(draft);
+		let reads = 0;
+		const message = {
+			role: "user" as const,
+			timestamp: 1,
+			content: expanded.text,
+			modelMentionInput: {
+				mentions: expanded.modelMentionInput!.mentions,
+				get draft() {
+					reads++;
+					return draft;
+				},
+			},
+		};
+		for (let i = 0; i < 4; i++) expect(toRestoredQueuedMessage(message).text).toBe(draft);
+		expect(reads).toBe(1);
+		const edited = {
+			...message,
+			modelMentionInput: { ...expanded.modelMentionInput!, draft: "ask ^d/r:highly ^b/y" },
+		};
+		expect(toRestoredQueuedMessage(edited).text).toBe(expanded.text);
 	});
 
 	test("a canceled RPC skill never authorizes its tagged model", async () => {
@@ -234,6 +313,20 @@ describe("model mentions", () => {
 			"user",
 		);
 		expect(readModelMentions(session.getBranch())).toEqual([mention]);
+	});
+
+	test("pre-clear definitions resolve only aliases referenced by a post-clear user", () => {
+		const x = { agent: "m1", selector: "a/x", name: "X One" };
+		const y = { agent: "m2", selector: "b/y", name: "Y" };
+		session.appendCustomEntry(MODEL_MENTION_ENTRY_TYPE, x);
+		session.appendCustomEntry(MODEL_MENTION_ENTRY_TYPE, y);
+		const text = `${tag("m1", "X One")} ${tag("m2", "Y")}`;
+		session.appendMessage({ role: "user", content: text, timestamp: 1 });
+		session.appendResetBoundary();
+		session.appendMessage({ role: "user", attribution: "agent", content: text, timestamp: 2 });
+		expect(readModelMentions(session.getBranch())).toEqual([]);
+		session.appendMessage({ role: "user", content: tag("m2", "Y"), timestamp: 3 });
+		expect(readModelMentions(session.getBranch())).toEqual([y]);
 	});
 
 	test("registers only exact in-scope selectors, keeps punctuation outside, and reuses pseudonyms", () => {

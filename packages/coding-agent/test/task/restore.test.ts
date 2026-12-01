@@ -7,6 +7,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { runEvalAgent } from "@oh-my-pi/pi-coding-agent/eval/agent-bridge";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { getAgentTombstonePath } from "@oh-my-pi/pi-coding-agent/registry/agent-tombstone";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -17,7 +18,14 @@ import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { restoreSession } from "@oh-my-pi/pi-coding-agent/task/restore";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
-import { taskResult } from "../helpers/Ucodingagen10";
+import {
+	bundledModel,
+	fakeModelRegistry,
+	fakeSession,
+	mockCreateAgentSession,
+	yieldEnd,
+} from "../helpers/ucodingagen9";
+import { mockDiscovery, taskResult, taskSession, testAgent } from "../helpers/Ucodingagen10";
 
 function assistant(fields: Partial<AssistantMessage>): AssistantMessage {
 	return { ...createAssistantMessage("all done"), model: "claude-sonnet-4-5", ...fields };
@@ -31,8 +39,8 @@ const cutOff: Message[] = [
 		stopReason: "toolUse",
 	}),
 ];
-const spawn = (id: string) =>
-	assistant({ content: [{ type: "toolCall", id, name: "task", arguments: {} }], stopReason: "toolUse" });
+const spawn = (id: string, name = "task") =>
+	assistant({ content: [{ type: "toolCall", id, name, arguments: {} }], stopReason: "toolUse" });
 
 /** A turn that ended on the model's own answer. */
 const finished: Message[] = [{ role: "user", content: "work", timestamp: Date.now() }, assistant({})];
@@ -305,9 +313,89 @@ describe("restoreSession (omp --restore)", () => {
 		await writeSubagent(removed, cwd, "Kid", cutOff);
 		if (cut === "clear") main.appendResetBoundary();
 		else main.branch(pivot);
-		main.appendMessage(spawn("retained"));
-		await writeSubagent(rootFile, cwd, "Fresh", cutOff, undefined, "retained");
+		main.appendMessage(spawn("retained", "eval"));
+		// A later cell is already the leaf when this cell's agent() reaches the host.
+		main.appendMessage(spawn("other_cell", "eval"));
+		const jobs = new AsyncJobManager({});
+		let child: SessionManager | undefined;
+		try {
+			mockDiscovery([testAgent()]);
+			mockCreateAgentSession(options => {
+				child = options.sessionManager!;
+				return fakeSession({
+					extra: { sessionManager: child },
+					onPrompt: fake => {
+						// Leave the on-disk turn mid-call while letting the test executor finish.
+						for (const message of cutOff) fake.session.sessionManager.appendMessage(message);
+						fake.emit(yieldEnd());
+					},
+				}).session;
+			});
+			const session = taskSession(
+				{ "task.isolation.enabled": false },
+				{
+					cwd,
+					sessionManager: main,
+					asyncJobManager: jobs,
+					getSessionFile: () => rootFile,
+					enableMCP: false,
+					modelRegistry: fakeModelRegistry(bundledModel("anthropic", "claude-sonnet-4-5")),
+				},
+			);
+			const handle = await runEvalAgent(
+				{ prompt: "work", label: "Fresh" },
+				{ session, parentToolCallId: "retained" },
+			);
+			const job = jobs.getJob(handle.id)!;
+			await job.promise;
+			expect(job).toMatchObject({ status: "completed" });
+			expect(child?.getEntriesView().find(entry => entry.type === "session_init")).toMatchObject({
+				parentToolCallId: "retained",
+			});
+		} finally {
+			await jobs.dispose();
+			await child?.close();
+		}
 
+		// --restore runs in a fresh process, not against the spawning executor's cached roster.
+		vi.spyOn(AgentRegistry, "global").mockReturnValue(new AgentRegistry());
+		recordSessionActivation(main);
+		await restoreFresh(main);
+	});
+
+	it("revives only the child named by a copied rewind sibling's task result", async () => {
+		tempDir = TempDir.createSync("@pi-restore-rewind-sibling-");
+		const cwd = tempDir.path();
+		setSystemTime(new Date("2026-10-09T00:00:00Z"));
+		const main = SessionManager.create(cwd, path.join(cwd, "sessions"));
+		recordSessionActivation(main);
+		const rootFile = main.getSessionFile()!;
+		setSystemTime(new Date("2026-10-09T00:01:00Z"));
+		const checkpoint = main.appendMessage(cutOff[0]!);
+		const call = spawn("reused");
+		const result = (id: string): Message => ({
+			role: "toolResult",
+			toolName: "task",
+			toolCallId: "reused",
+			isError: false,
+			content: [],
+			details: { results: [], progress: [{ id }] },
+			timestamp: Date.now(),
+		});
+		main.appendMessage(call);
+		main.appendMessage(result("Cut"));
+		await writeSubagent(rootFile, cwd, "Cut", cutOff, undefined, "reused");
+		await writeSubagent(rootFile, cwd, "Fresh", cutOff, undefined, "reused");
+		const rewindBatch = assistant({
+			content: [...call.content, { type: "toolCall", name: "rewind", id: "rewind", arguments: {} }],
+			stopReason: "toolUse",
+		});
+		const retained = result("Fresh");
+		main.appendMessage(rewindBatch);
+		main.appendMessage(retained);
+		main.branchWithSummary(checkpoint, "Retained the detached sibling");
+		main.appendMessage(call);
+		main.appendMessage(retained);
 		recordSessionActivation(main);
 		await restoreFresh(main);
 	});

@@ -231,7 +231,7 @@ export function renderTranscriptMessages(
 			let end = i + 1;
 			while (end < messages.length) {
 				const next = messages[end]!;
-				if (next.role !== "custom" || next.display !== false) break;
+				if (next.role !== "custom" || (next.display !== false && !next.excludeFromContext)) break;
 				end++;
 			}
 			const next = messages[end];

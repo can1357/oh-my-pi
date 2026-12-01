@@ -401,14 +401,16 @@ function redactShareMessage(
 ): AgentMessage {
 	switch (message.role) {
 		case "user":
-		case "developer":
-			return {
+		case "developer": {
+			const redacted = {
 				...message,
 				providerPayload: undefined,
-				// The editable ^model draft can repeat secrets removed from the visible content.
-				modelMentionInput: undefined,
 				content: redactShareContent(o, message.content, sharedRegexSecretValues),
-			} as AgentMessage;
+			};
+			// The editable ^model draft can repeat secrets removed from the visible content.
+			if ("modelMentionInput" in redacted) delete redacted.modelMentionInput;
+			return redacted;
+		}
 		case "custom":
 		case "hookMessage":
 			return {

@@ -181,6 +181,14 @@ describe("history:// protocol", () => {
 				timestamp: 2,
 			},
 			{ role: "custom", customType: "tool-roster", content: "catalog", display: false, timestamp: 2 },
+			{
+				role: "custom",
+				customType: "fleet",
+				content: "status",
+				display: true,
+				excludeFromContext: true,
+				timestamp: 2,
+			},
 			userMessage("second ask", 3),
 		]);
 		const router = InternalUrlRouter.instance();

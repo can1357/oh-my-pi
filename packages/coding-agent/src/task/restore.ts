@@ -42,6 +42,7 @@ import { persistedAgentDefinition, persistedAgentName } from "./persisted-revive
 import { readStepProgress } from "./steps";
 import { formatTaskResultSummary } from "./result-summary";
 import { cfgTaskMaxRuntimeMs } from "./settings";
+import { isTaskToolDetails } from "./task-details";
 
 const SUBAGENT_REACTIVATION_CUSTOM_TYPE = "subagent_reactivation";
 
@@ -50,6 +51,7 @@ function previousActivation(
 	branch: readonly SessionEntry[],
 ): { start: number; reactivated: Set<string> } | undefined {
 	let current = false;
+	let retained: Set<SessionEntry> | undefined;
 	const reactivated = new Set<string>();
 	for (let index = entries.length - 1; index >= 0; index--) {
 		const entry = entries[index]!;
@@ -66,7 +68,7 @@ function previousActivation(
 			current &&
 			entry.customType === SUBAGENT_REACTIVATION_CUSTOM_TYPE &&
 			typeof entry.data === "string" &&
-			branch.includes(entry)
+			(retained ??= new Set(branch)).has(entry)
 		) {
 			// A reactivation on a discarded branch does not carry work into this one.
 			reactivated.add(entry.data);
@@ -148,7 +150,7 @@ function activeChildBranch(sub: SubSession): readonly SessionEntry[] {
 	return index.branchView();
 }
 
-type OwnsSpawn = (init: PersistedSessionInit, origin: string | undefined) => boolean;
+type OwnsSpawn = (id: string, init: PersistedSessionInit, origin: string | undefined) => boolean;
 
 /** Which child spawns this owner's current conversation can still account for. */
 function spawnScope(
@@ -172,6 +174,7 @@ function spawnScope(
 	const uncut =
 		start === 0 &&
 		(entries.length === branch.length || entries.reduce((n, e) => n + Number(e.type === "message"), 0) === messages);
+	let ambiguous: Map<string, Set<string>> | undefined;
 	if (!uncut && calls.size > 0) {
 		// Some providers reuse call ids. An id present on both sides of the cut
 		// cannot prove which invocation spawned this child.
@@ -179,11 +182,32 @@ function spawnScope(
 		for (let i = start; i < branch.length; i++) kept.add(branch[i]!.id);
 		for (const entry of entries) {
 			if (entry.type !== "message" || entry.message.role !== "assistant" || kept.has(entry.id)) continue;
-			for (const block of entry.message.content) if (block.type === "toolCall") calls.delete(block.id);
+			for (const block of entry.message.content) {
+				if (block.type === "toolCall" && calls.delete(block.id)) {
+					(ambiguous ??= new Map()).set(block.id, new Set());
+				}
+			}
 		}
 	}
-	return (init, origin) => {
-		if (init.parentToolCallId && calls.has(init.parentToolCallId)) return true;
+	if (ambiguous) {
+		// Checkpoint rewind copies sibling calls *and their results*. For a reused
+		// call id, only the child ids named by the retained task result are evidence.
+		for (let i = start; i < branch.length; i++) {
+			const entry = branch[i]!;
+			if (entry.type !== "message" || entry.message.role !== "toolResult") continue;
+			const { toolName, toolCallId, details } = entry.message;
+			if (toolName !== "task") continue;
+			const children = ambiguous.get(toolCallId);
+			if (!children || !isTaskToolDetails(details)) continue;
+			for (const row of details.results) if (row?.id) children.add(row.id);
+			if (Array.isArray(details.progress)) {
+				for (const row of details.progress) if (row?.id) children.add(row.id);
+			}
+		}
+	}
+	return (id, init, origin) => {
+		const call = init.parentToolCallId;
+		if (call && (calls.has(call) || ambiguous?.get(call)?.has(id))) return true;
 		if (!uncut) return false;
 		// A targeted fork also copies child artifacts from *after* its cut.
 		// A child without a matching call must actually originate in this file.
@@ -231,7 +255,7 @@ async function findRevivals(session: AgentSession): Promise<Revival[]> {
 			path.resolve(ref.sessionFile) !== path.resolve(artifacts, `${key}.jsonl`) ||
 			!init ||
 			init.isolated ||
-			!owner(init, sub.header?.parentSession)
+			!owner(id, init, sub.header?.parentSession)
 		) {
 			logger.debug("Interrupted subagent cannot be revived; not restored", { id });
 			continue;

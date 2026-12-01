@@ -44,6 +44,8 @@ export interface AsyncResultEntry {
 	jobId: string;
 	result: string;
 	job: AsyncJob | undefined;
+	/** Registration origin or, for a result published elsewhere on the owner's behalf, its receipt origin. */
+	origin?: AsyncJob["origin"];
 	durationMs: number | undefined;
 	/**
 	 * Owning session's async-delivery generation at enqueue time. A session

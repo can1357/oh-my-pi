@@ -1,7 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import { isEexist, isEnoent, isFsError, isRecord, logger } from "@oh-my-pi/pi-utils";
+import { isFsError, isRecord, logger } from "@oh-my-pi/pi-utils";
 import { type LocalProtocolOptions, resolveLocalUrlToPath } from "../internal-urls/local-protocol";
 import { imageAttachmentSource, tagImageAttachmentSource } from "../utils/image-source";
 import { restoreModelMentionDraft } from "./model-mentions";
@@ -36,7 +36,7 @@ export function userTurnForRewind(session: SessionManager, entry: TranscriptEntr
 			row.type === "branch_summary"
 		)
 			break;
-		if (row.type !== "custom_message") continue;
+		if (row.type !== "custom_message" || row.excludeFromContext) continue;
 		if (row.display || row.promptPrelude === false || (row.attribution === "user" && isUserRequestEntry(row))) break;
 		// Queued requests and older transcripts have typed companions. Other hidden rows
 		// (e.g. catalog notices between an attachment and its user) do not move the cut alone.
@@ -83,10 +83,10 @@ export async function carryDraftImageFiles(
 			await fs.mkdir(path.dirname(to), { recursive: true });
 			await fs.copyFile(from, to, fs.constants.COPYFILE_EXCL);
 		} catch (error) {
-			if (isEexist(error)) continue;
 			if (!isFsError(error)) throw error;
+			if (error.code === "EEXIST") continue;
 			// The branch already switched. A missing or unreadable original must not cost the user the draft.
-			if (!isEnoent(error))
+			if (error.code !== "ENOENT")
 				logger.warn("Could not carry the rewound attachment's source file", { url, code: error.code });
 			images[index] = { type: "image", data: image.data, mimeType: image.mimeType };
 		}

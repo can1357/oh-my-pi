@@ -404,7 +404,8 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		const source = await prepareEvalSource(params, session, signal);
 		const sessionAbortController = new AbortController();
 		const cell: ResolvedEvalCell = {
-			toolCallId,
+			// A bridged eval has a synthetic local id; its children belong to the journaled outer call.
+			toolCallId: ctx?.parentToolCallId ?? toolCallId,
 			title: params.title,
 			...source,
 			displayCode: params.code,

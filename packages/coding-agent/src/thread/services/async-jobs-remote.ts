@@ -25,10 +25,12 @@ import type {
 	AsyncJobDeliverySink,
 	AsyncJobDetails,
 	AsyncJobFilter,
+	AsyncJobIdentity,
 	AsyncJobManagerApi,
 	AsyncJobProcess,
 	AsyncJobRegisterOptions,
 	AsyncJobRun,
+	AsyncJobRunResult,
 	AsyncJobType,
 } from "../../async/job-manager";
 import type { JobTextSource, JobWidgetInputs, JobWidgetRegistry } from "../../job-widgets/types";
@@ -115,6 +117,7 @@ export class RemoteAsyncJob implements AsyncJob {
 	readonly progressText?: string;
 	readonly latestDetails?: AsyncJobDetails;
 	readonly ownerId?: string;
+	readonly origin?: AsyncJob["origin"];
 	readonly agentId?: string;
 	readonly agentOutputPublished?: boolean;
 	readonly queued?: boolean;
@@ -139,6 +142,7 @@ export class RemoteAsyncJob implements AsyncJob {
 		this.progressText = wire.progressText;
 		this.latestDetails = wire.latestDetails;
 		this.ownerId = wire.ownerId;
+		this.origin = wire.origin;
 		this.agentId = wire.agentId;
 		this.agentOutputPublished = wire.agentOutputPublished;
 		this.queued = wire.queued;
@@ -207,8 +211,6 @@ class RemoteJobWidgets
 export class RemoteAsyncJobManager
 	extends remoteClass<AsyncJobManagerProtocol>()({
 		atCapacity: "get",
-		publishCompleted: "callSync",
-		publishFailed: "callSync",
 		cancel: "callSync",
 		backgroundJob: "callSync",
 		/** A notification: nothing to wait for, and every later call reaches main after it. */
@@ -221,6 +223,7 @@ export class RemoteAsyncJobManager
 		consumeJobResults: "callSync",
 		isJobResultConsumed: "callSync",
 		evictCompletedJobs: "callSync",
+		discardJobOrigins: "callSync",
 		getEvictedJob: "callSync",
 		getEvictedJobs: "callSync",
 		waitForAll: "call",
@@ -239,6 +242,7 @@ export class RemoteAsyncJobManager
 	readonly #local = new Map<string, LocalInputs>();
 	readonly #settled = new Map<string, Promise<void>>();
 	readonly #controllers = new Map<string, AbortController>();
+	readonly #origins = new Map<string, () => AsyncJob["origin"]>();
 	#widgets: RemoteJobWidgets | null | undefined;
 
 	constructor(remote: RemoteObject<AsyncJobManagerProtocol>) {
@@ -284,6 +288,7 @@ export class RemoteAsyncJobManager
 		const wireOptions: WireRegisterOptions = {
 			id: options?.id,
 			ownerId: options?.ownerId,
+			origin: this.#registrationOrigin(options),
 			agentId: options?.agentId,
 			onProgress: options?.onProgress,
 			queued: options?.queued,
@@ -294,6 +299,20 @@ export class RemoteAsyncJobManager
 		const id = this.#remote.callSync("register", type, label, wired, wireOptions);
 		if (local) this.#local.set(id, local);
 		return id;
+	}
+
+	#registrationOrigin(options?: AsyncJobIdentity): AsyncJob["origin"] {
+		return options?.origin ?? (options?.ownerId ? this.#origins.get(options.ownerId)?.() : undefined);
+	}
+
+	publishCompleted(type: AsyncJobType, label: string, result: AsyncJobRunResult, options: AsyncJobIdentity): string {
+		const origin = this.#registrationOrigin(options);
+		return this.#remote.callSync("publishCompleted", type, label, result, origin ? { ...options, origin } : options);
+	}
+
+	publishFailed(type: AsyncJobType, label: string, errorText: string, options: AsyncJobIdentity): string {
+		const origin = this.#registrationOrigin(options);
+		return this.#remote.callSync("publishFailed", type, label, errorText, origin ? { ...options, origin } : options);
 	}
 
 	getJob(id: string): AsyncJob | undefined {
@@ -321,12 +340,19 @@ export class RemoteAsyncJobManager
 		this.#remote.callSync("cancelAll", filter, toWireReason(reason));
 	}
 
-	registerDeliverySink(ownerId: string, sink: AsyncJobDeliverySink): () => void {
-		return localUnsubscribe(
+	registerDeliverySink(ownerId: string, sink: AsyncJobDeliverySink, getOrigin?: () => AsyncJob["origin"]): () => void {
+		const unregister = localUnsubscribe(
 			this.#remote.callSync("registerDeliverySink", ownerId, (jobId, text, job) =>
 				sink(jobId, text, job ? this.#row(job) : undefined),
 			),
 		);
+		// Capture on this thread at registration, never a synchronous RPC back into the blocked worker.
+		if (getOrigin) this.#origins.set(ownerId, getOrigin);
+		else this.#origins.delete(ownerId);
+		return () => {
+			if (this.#origins.get(ownerId) === getOrigin) this.#origins.delete(ownerId);
+			unregister();
+		};
 	}
 
 	/** One main `whenSettled` call per job id while it is pending; resolves (never rejects) on settle or link loss. */

@@ -130,6 +130,7 @@ import {
 	type AsyncJob,
 	AsyncJobManager,
 	type AsyncJobManagerApi,
+	type AsyncJobOrigin,
 	type NotifyBatch,
 } from "../async";
 import { planParallel } from "../auto-parallel/planner";
@@ -1328,6 +1329,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * across a `/new` or `/resume` is dropped regardless of job-id reuse.
 	 */
 	#asyncDeliveryEpoch = 0;
+	/** Only leaves that have started a job or opened a notification channel have an origin. */
+	readonly #asyncJobOrigins = new Map<string, AsyncJobOrigin>();
+	#nextAsyncJobRevision = 0;
 
 	readonly #irc: IrcBridge;
 	#ircWakeTurnObserver:
@@ -2436,7 +2440,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#reseedTokenRate();
 		this.agent.setQueuedMessageGrouping(
 			(previous, next) =>
-				isHiddenUserCompanion(previous) && (isHiddenUserCompanion(next) || isUserQueuedMessage(next)),
+				isHiddenUserCompanion(previous) &&
+				(isHiddenUserCompanion(next) ||
+					isUserQueuedMessage(next) ||
+					(next.role === "custom" && isUserInvokedSkillPrompt(next))),
 		);
 		this.sessionManager = config.sessionManager;
 		// Only a recorded approval may turn a draft file into an execution reference.
@@ -2931,6 +2938,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.yieldQueue.register<AsyncNotifyEntry>(ASYNC_NOTIFY_MESSAGE_TYPE, {
 			isStale: entry =>
 				this.#isDisposed ||
+				this.#isDiscardedJobOrigin(entry.origin) ||
 				(entry.owner !== undefined && !isLaunchCompletionOwner(entry.owner, this.sessionManager.getSessionId())),
 			build: buildAsyncNotifyBatchMessage,
 		});
@@ -3154,13 +3162,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const manager = this.#asyncJobManager;
 			// A delivery that resolves without starting a turn (stale, suppressed, folded) may leave
 			// the paused run with nothing to wait on.
-			this.#unregisterAsyncDeliverySink = manager.registerDeliverySink(this.#agentId, (jobId, text, job) =>
-				this.#inLogContext(() => this.#deliverAsyncJobResult(manager, jobId, text, job)).finally(() =>
-					this.#scheduleRunCheck(),
-				),
+			this.#unregisterAsyncDeliverySink = manager.registerDeliverySink(
+				this.#agentId,
+				(jobId, text, job) =>
+					this.#inLogContext(() => this.#deliverAsyncJobResult(manager, jobId, text, job)).finally(() =>
+						this.#scheduleRunCheck(),
+					),
+				() => this.#captureJobOrigin(),
 			);
 			this.yieldQueue.register<AsyncResultEntry>("async-result", {
-				isStale: entry => entry.epoch !== this.#asyncDeliveryEpoch || manager.isDeliverySuppressed(entry.jobId),
+				isStale: entry =>
+					entry.epoch !== this.#asyncDeliveryEpoch ||
+					this.#isDiscardedJobOrigin(entry.origin) ||
+					manager.isDeliverySuppressed(entry.jobId),
 				build: buildAsyncResultBatchMessage,
 			});
 		}
@@ -3424,7 +3438,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			},
 			syncTodoPhasesFromBranch: () => {
 				this.#todo.syncFromBranch();
-				this.#modelMentions.syncFromBranch(true); // Compaction retains the pending queues and their reserved aliases.
+				this.#modelMentions.syncFromBranch(this.#modelMentions.reservations); // Compaction retains pending queues.
 			},
 			resetAdvisorRuntimes: (reason, options) => this.#advisors.resetAllRuntimes(reason, options),
 			rebaseAdvisorPrefix: reason => this.#advisors.rebaseDeliveredPrefixes(reason),
@@ -4038,6 +4052,32 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return manager !== undefined && cancelOwnedAsyncJob(manager, this.#agentId, id);
 	}
 
+	#captureJobOrigin(): AsyncJobOrigin {
+		const entryId = this.sessionManager.getLeafId();
+		if (entryId === null) return { entryId, revision: 0 }; // Shared by every branch.
+		let origin = this.#asyncJobOrigins.get(entryId);
+		if (!origin) {
+			origin = { entryId, revision: ++this.#nextAsyncJobRevision };
+			this.#asyncJobOrigins.set(entryId, origin);
+		}
+		return origin;
+	}
+
+	#isDiscardedJobOrigin(origin?: AsyncJobOrigin): boolean {
+		return origin?.entryId != null && this.#asyncJobOrigins.get(origin.entryId)?.revision !== origin.revision;
+	}
+
+	#discardOffBranchJobs(): void {
+		if (this.#asyncJobOrigins.size === 0) return;
+		const abandoned = new Set(this.#asyncJobOrigins.keys());
+		// Compare with the committed branch: hooks and summarization may have admitted jobs
+		// after the summary's snapshot. A later visit to an abandoned leaf gets a fresh revision.
+		for (const entry of this.sessionManager.getBranchView()) abandoned.delete(entry.id);
+		if (abandoned.size === 0) return;
+		for (const id of abandoned) this.#asyncJobOrigins.delete(id);
+		if (this.#agentId) this.#asyncJobManager?.discardJobOrigins(this.#agentId, [...abandoned]);
+	}
+
 	/**
 	 * Cancel async jobs registered by *this* agent only. Used by lifecycle
 	 * transitions (newSession, switchSession, handoff, dispose) so a subagent
@@ -4059,6 +4099,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#cancelOwnAsyncJobs(reason?: unknown): void {
 		if (this.#runActive) this.#closeRun();
+		this.#asyncJobOrigins.clear();
 		if (!this.#agentId) return;
 		releaseCompletionHandles(this.#agentId);
 		releaseJudgmentBatches(this.#agentId);
@@ -4307,10 +4348,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		job?: AsyncJob,
 	): Promise<void> {
 		if (this.#isDisposed) return;
-		if (manager.isDeliverySuppressed(jobId)) return;
+		// A different worker can publish on this owner's behalf, without access to its leaf.
+		// Bind that delivery here, before formatting can yield to navigation.
+		const origin = job?.origin ?? this.#captureJobOrigin();
+		if (this.#isDiscardedJobOrigin(origin) || manager.isDeliverySuppressed(jobId)) return;
 		const tanRequest = job?.request;
 		if (job && tanRequest !== undefined) {
-			await this.#deliverTanResult(jobId, job, tanRequest);
+			await this.#deliverTanResult(jobId, job, tanRequest, origin);
 			return;
 		}
 		// Snapshot the generation before the async format step: a `/new` during it
@@ -4321,15 +4365,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const formatted = await this.#formatAsyncResultForFollowUp(text, job?.latestDetails?.meta);
 		if (this.#isDisposed) return;
 		if (epoch !== this.#asyncDeliveryEpoch) return;
-		if (manager.isDeliverySuppressed(jobId)) return;
+		if (this.#isDiscardedJobOrigin(origin) || manager.isDeliverySuppressed(jobId)) return;
 		const durationMs = job ? Math.max(0, (job.endTime ?? Date.now()) - job.startTime) : undefined;
-		await this.yieldQueue.enqueueWithReceipt<AsyncResultEntry>("async-result", {
-			jobId,
-			result: formatted,
-			job,
-			durationMs,
-			epoch,
-		});
+		try {
+			await this.yieldQueue.enqueueWithReceipt<AsyncResultEntry>("async-result", {
+				jobId,
+				result: formatted,
+				job,
+				origin,
+				durationMs,
+				epoch,
+			});
+		} catch (error) {
+			// A receipt-only origin isn't on the manager's row. Don't retry its discarded result
+			// as a fresh delivery on the replacement leaf.
+			if (epoch !== this.#asyncDeliveryEpoch || !this.#isDiscardedJobOrigin(origin)) throw error;
+		}
 	}
 
 	/**
@@ -4338,9 +4389,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * hidden record linking the clone's output, appended now when idle, else with
 	 * the next prompt (see {@link buildTanResultMessages}).
 	 */
-	async #deliverTanResult(jobId: string, job: AsyncJob, request: string): Promise<void> {
+	async #deliverTanResult(jobId: string, job: AsyncJob, request: string, origin: AsyncJobOrigin): Promise<void> {
+		const epoch = this.#asyncDeliveryEpoch;
 		const { breadcrumb, record } = buildTanResultMessages(jobId, job, request);
 		await this.sendCustomMessage(breadcrumb);
+		if (epoch !== this.#asyncDeliveryEpoch || this.#isDiscardedJobOrigin(origin)) return;
 		await this.sendCustomMessage(record, { deliverAs: "nextTurn" });
 	}
 
@@ -10151,7 +10204,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		signal: AbortSignal,
 		queue: QueuedMessageQueue,
 	): Promise<QueuedMessagePreparation> | undefined => {
-		const userMessages = messages.filter(isUserAuthoredQueuedMessage);
+		const userMessages = messages.filter(
+			message =>
+				isUserAuthoredQueuedMessage(message) || (message.role === "custom" && isUserInvokedSkillPrompt(message)),
+		);
 		const first = userMessages[0];
 		if (!first) return undefined;
 		const text: string[] = [];
@@ -10642,7 +10698,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const mcpInstructionsNotice = isUserQueuedMessage(message)
 				? this.#tools.takeMcpInstructionsNotice()
 				: undefined;
-			const sessionAgentNotice = isUserQueuedMessage(message)
+			const announceSessionAgents = isUserTurn || isUserQueuedMessage(message);
+			const sessionAgentNotice = announceSessionAgents
 				? this.#tools.takeSessionAgentNotice(
 						[],
 						undefined,
@@ -10695,7 +10752,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (planReferenceMessage) {
 				this.#planReferenceSent = true;
 			}
-			if (isUserQueuedMessage(message)) {
+			if (announceSessionAgents) {
 				for (const prelude of messages) {
 					if (prelude === message) break;
 					this.#promptPreludes.set(prelude, true);
@@ -11584,9 +11641,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	openAsyncNotify(job: AsyncNotifySource): (batch: NotifyBatch) => void {
 		const epoch = this.#asyncDeliveryEpoch;
+		// A worker's job body may start after registration. Prefer that job's original
+		// leaf; a synchronous local body opens its channel before the row is inserted.
+		const origin = this.#asyncJobManager?.getJob(job.id)?.origin ?? this.#captureJobOrigin();
 		return batch => {
-			if (this.#isDisposed || epoch !== this.#asyncDeliveryEpoch) return;
-			this.yieldQueue.enqueue<AsyncNotifyEntry>(ASYNC_NOTIFY_MESSAGE_TYPE, { ...job, ...batch });
+			if (this.#isDisposed || epoch !== this.#asyncDeliveryEpoch || this.#isDiscardedJobOrigin(origin)) return;
+			this.yieldQueue.enqueue<AsyncNotifyEntry>(ASYNC_NOTIFY_MESSAGE_TYPE, { ...job, ...batch, origin });
 		};
 	}
 
@@ -13672,11 +13732,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Bookkeeping entries are kept only when a later matching result follows them.
 	 */
 	#resolveForkLeaf(entryId: string): string {
+		function isBatchBoundary(entry: SessionEntry): boolean {
+			return (
+				entry.type === "reset_boundary" ||
+				entry.type === "compaction" ||
+				entry.type === "branch_summary" ||
+				(entry.type === "custom_message" && !entry.excludeFromContext)
+			);
+		}
 		const answered = new Set<string>();
 		let batch: AssistantMessage | undefined;
 		const path = this.sessionManager.getBranch(entryId);
 		for (let index = path.length - 1; index >= 0; index--) {
 			const entry = path[index];
+			if (isBatchBoundary(entry)) break;
 			if (entry.type !== "message") continue;
 			if (entry.message.role === "toolResult") {
 				answered.add(entry.message.toolCallId);
@@ -13709,7 +13778,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (next.type === "message") {
 				if (next.message.role !== "toolResult" || !pending.delete(next.message.toolCallId)) break;
 				leafId = next.id;
-			} else if (next.type === "reset_boundary" || next.type === "compaction" || isTranscriptEntry(next)) break;
+			} else if (isBatchBoundary(next)) break;
 			cursor = next.id;
 		}
 		return leafId;
@@ -15308,6 +15377,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const previousAgentMessages = [...this.agent.state.messages];
 		const previousSteeringMessages = [...this.agent.peekSteeringQueue()];
 		const previousFollowUpMessages = [...this.agent.peekFollowUpQueue()];
+		const previousModelReservations = this.#modelMentions.reservations;
 		const previousPendingNextTurnMessages = [...this.#pendingNextTurnMessages];
 		const previousScheduledHiddenNextTurnGeneration = this.#scheduledHiddenNextTurnGeneration;
 		const previousQueuedMessageDrainBlocked = this.#queuedMessageDrainBlocked;
@@ -15634,7 +15704,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			this.#todo.syncFromBranch();
 			this.#scheduledPrompts.reload();
-			this.#modelMentions.syncFromBranch();
+			this.#modelMentions.syncFromBranch(previousModelReservations);
 			this.#advisors.resetAllRuntimes();
 			this.#advisors.reattachRecorderFeeds();
 			this.#reconnectToAgent();
@@ -16228,7 +16298,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// admitted on the abandoned branch before committing any tree changes.
 		this.#promptGeneration++;
 		this.#discardRewoundInput();
-		if (entriesToSummarize.length) this.#cancelOwnAsyncJobs();
+		if (entriesToSummarize.length && this.#runActive) this.#closeRun();
 
 		// Determine the new leaf position based on target type
 		let newLeafId: string | null;
@@ -16313,6 +16383,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		} finally {
 			this.#bash.finishSessionTransition(bashTransition, branchTransitioned);
 		}
+		this.#discardOffBranchJobs();
 
 		// Update agent state — build display context to populate agent messages.
 		const stateContext = this.sessionManager.buildSessionContext({

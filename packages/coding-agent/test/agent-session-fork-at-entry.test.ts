@@ -238,6 +238,7 @@ describe("AgentSession.fork(entryId)", () => {
 			firstResult: manager.appendMessage(toolResult("call-a")),
 		};
 		// A label between results is a non-message entry the cut steps over.
+		manager.appendCustomMessageEntry("progress", "Still reading", true, undefined, "agent", undefined, true);
 		manager.appendLabelChange(ids.firstResult, "checked");
 		const lastResult = manager.appendMessage(toolResult("call-b"));
 		manager.appendMessage({ role: "user", content: "after the batch", timestamp: Date.now() });
@@ -249,5 +250,37 @@ describe("AgentSession.fork(entryId)", () => {
 		expect(kept.at(-1)?.id).toBe(lastResult);
 		expect(session.messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "call-b" });
 		expect(emit).toHaveBeenCalledWith({ type: "session_before_branch", reason: "fork", entryId: lastResult });
+	});
+
+	it.each(["before", "after"])("does not join results across a context notice when cut %s it", async side => {
+		const { session } = await createSeededSession();
+		const manager = session.sessionManager;
+		const batch = manager.appendMessage({
+			...assistantMsg("reading"),
+			content: [
+				{ type: "toolCall", id: "a", name: "read", arguments: {} },
+				{ type: "toolCall", id: "b", name: "read", arguments: {} },
+			],
+			stopReason: "toolUse",
+		});
+		manager.appendCustomMessageEntry("context", "New instructions", false);
+		const result = (toolCallId: string) =>
+			manager.appendMessage({
+				role: "toolResult",
+				toolCallId,
+				toolName: "read",
+				content: [{ type: "text", text: toolCallId }],
+				isError: false,
+				timestamp: Date.now(),
+			});
+		const first = result("a");
+		result("b");
+		const cut = side === "before" ? batch : first;
+
+		expect(await session.fork(cut)).toBe(true);
+		const lastTranscriptRow = manager
+			.getBranch()
+			.findLast(row => row.type === "message" || row.type === "custom_message");
+		expect(lastTranscriptRow?.id).toBe(cut);
 	});
 });

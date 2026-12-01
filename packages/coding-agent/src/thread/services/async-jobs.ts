@@ -149,6 +149,7 @@ export function toJobWire(job: AsyncJob): AsyncJobWire {
 		progressText: job.progressText,
 		latestDetails: job.latestDetails,
 		ownerId: job.ownerId,
+		origin: job.origin,
 		agentId: job.agentId,
 		agentOutputPublished: job.agentOutputPublished,
 		queued: job.queued,
@@ -179,6 +180,7 @@ function mainRegisterOptions(options: WireRegisterOptions | undefined, feed: Job
 	const result: AsyncJobRegisterOptions = {
 		id: options?.id,
 		ownerId: options?.ownerId,
+		origin: options?.origin,
 		agentId: options?.agentId,
 		onProgress: options?.onProgress,
 		queued: options?.queued,
@@ -251,6 +253,7 @@ function serveManager(
 		isJobResultConsumed: (manager, jobId) => manager.isJobResultConsumed(jobId),
 		cancelAll: (manager, filter, reason) => manager.cancelAll(filter, fromWireReason(reason)),
 		evictCompletedJobs: (manager, filter) => manager.evictCompletedJobs(filter),
+		discardJobOrigins: (manager, ownerId, entryIds) => manager.discardJobOrigins(ownerId, entryIds),
 		getEvictedJob: (manager, id, filter) => manager.getEvictedJob(id, filter),
 		getEvictedJobs: (manager, filter) => manager.getEvictedJobs(filter),
 		waitForAll: manager => manager.waitForAll(),

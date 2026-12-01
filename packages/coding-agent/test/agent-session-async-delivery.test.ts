@@ -15,6 +15,7 @@ import type { AsyncJob } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { DaemonCompletionEvent } from "@oh-my-pi/pi-coding-agent/daemon/protocol";
+import { getCompletionHandle, retainCompletionHandle } from "@oh-my-pi/pi-coding-agent/eval/completion-bridge";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
@@ -266,20 +267,70 @@ describe("AgentSession owner-routed async delivery", () => {
 		expect(contextText(mock)).toContain("QUEUED RESULT");
 	});
 
-	it("does not deliver a job from an abandoned tree branch to the replacement prompt", async () => {
-		const { mock, manager, sessionManager } = await startSession({ agentId: MAIN_AGENT_ID });
-		const id = sessionManager.appendMessage({ role: "user", content: "discard", timestamp: 1 });
-		const result = Promise.withResolvers<string>();
-		manager.register("bash", "discarded job", () => result.promise, { ownerId: MAIN_AGENT_ID });
+	it("rewinds only jobs from the removed turn, retaining earlier work and its completion handles", async () => {
+		const { mock, manager, sessionManager, settings } = await startSession({ agentId: MAIN_AGENT_ID });
+		using temp = TempDir.createSync("rewind-job-handle");
+		const owner = { ownerId: MAIN_AGENT_ID };
+		sessionManager.appendMessage({ role: "user", content: "keep", timestamp: 1 });
+		const retained = gatedJob("RETAINED_JOB_OUTPUT");
+		const first = manager.register("bash", "retained job", retained.run, owner);
+		const handle = retainCompletionHandle(
+			"completion",
+			{ session: toolSession(temp, settings, { getAgentId: () => MAIN_AGENT_ID }) },
+			async () => ({ text: "RETAINED_HANDLE", details: { model: "test", structured: false } }),
+		);
+		const id = sessionManager.appendMessage({ role: "user", content: "discard", timestamp: 2 });
+		const discarded = gatedJob("DISCARDED_JOB_OUTPUT");
+		const second = manager.register("bash", "discarded job", discarded.run, owner);
+		const unowned = manager.register("eval", "independent", retained.run);
 		try {
 			await session.navigateTree(id);
+			expect(manager.getJob(first)?.status).toBe("running");
+			expect(manager.getJob(second)?.abortController.signal.aborted).toBe(true);
+			expect(manager.getJob(unowned)?.status).toBe("running");
+			await getCompletionHandle(handle.id)?.promise;
+			expect(getCompletionHandle(handle.id)?.result?.text).toBe("RETAINED_HANDLE");
 		} finally {
-			result.resolve("DISCARDED_JOB_OUTPUT");
+			retained.gate.resolve();
+			discarded.gate.resolve();
 		}
 		await settleOwnedJobs(manager);
 		await session.prompt("replacement");
 		expect(contextText(mock)).toContain("replacement");
+		expect(contextText(mock)).toContain("RETAINED_JOB_OUTPUT");
 		expect(contextText(mock)).not.toContain("DISCARDED_JOB_OUTPUT");
+	});
+
+	it("keeps only retained result receipts and notify channels, even when a removed job id is reused", async () => {
+		const ownerId = MAIN_AGENT_ID;
+		const { mock, manager, sessionManager } = await startSession({ agentId: ownerId });
+		const openNotify = (id: string) =>
+			session.openAsyncNotify({ id, type: "bash", command: `run ${id}`, pattern: ".", running: () => true });
+		const batch = (line: string) => ({ lines: [line], omitted: 0, stopped: false });
+		sessionManager.appendMessage({ role: "user", content: "keep", timestamp: 1 });
+		const kept = openNotify("retained");
+		kept(batch("KEPT_QUEUED_NOTICE"));
+		manager.publishCompleted("task", "retained", { text: "KEPT_PENDING_RESULT" }, { ownerId });
+
+		const target = sessionManager.appendMessage({ role: "user", content: "remove", timestamp: 2 });
+		const removed = openNotify("replaceable");
+		removed(batch("REMOVED_QUEUED_NOTICE"));
+		const jobId = manager.publishFailed("eval", "removed", "REMOVED_PENDING_RESULT", { ownerId, id: "replaceable" });
+		await session.navigateTree(target);
+		kept(batch("KEPT_LATE_NOTICE"));
+		removed(batch("REMOVED_LATE_NOTICE"));
+		expect(manager.publishCompleted("eval", "new", { text: "REPLACEMENT_RESULT" }, { ownerId, id: jobId })).toBe(
+			jobId,
+		);
+		await settleOwnedJobs(manager);
+		const seen = contextText(mock);
+		expect(seen).toContain("KEPT_PENDING_RESULT");
+		expect(seen).toContain("KEPT_QUEUED_NOTICE");
+		expect(seen).toContain("KEPT_LATE_NOTICE");
+		expect(seen).toContain("REPLACEMENT_RESULT");
+		expect(seen).not.toContain("REMOVED_PENDING_RESULT");
+		expect(seen).not.toContain("REMOVED_QUEUED_NOTICE");
+		expect(seen).not.toContain("REMOVED_LATE_NOTICE");
 	});
 
 	it("records a finished /tan for the next prompt without waking the owner or relaying its report", async () => {
