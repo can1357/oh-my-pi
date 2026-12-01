@@ -1,10 +1,10 @@
 //! Behavior tests, largely ported from GoAWK's `interp/interp_test.go` table
 //! (MIT).
 
-use std::path::Path;
+use std::{ffi::OsString, path::Path};
 
 use super::Awk;
-use crate::host::run_util;
+use crate::host::{Host, Utility, run_caught, run_util};
 
 /// Runs `awk args` in `cwd` with `stdin`: (status, stdout, stderr).
 fn awk_in(cwd: &Path, args: &[&str], stdin: &str) -> (i32, String, String) {
@@ -324,6 +324,141 @@ fn version_flag() {
 fn non_ascii_input_counts_characters() {
 	let out = run("{ print length($0), toupper($0) }", "a\u{fffd}b\n");
 	assert_eq!(out, "3 A\u{fffd}B\n");
+}
+
+/// Runs `awk program in` with `LC_ALL` set to `locale`, where the file `in`
+/// holds `input`: (status, stdout's bytes, stderr).
+fn awk_on_bytes(locale: &str, program: &str, input: &[u8]) -> (i32, Vec<u8>, String) {
+	let dir = tempfile::tempdir().unwrap();
+	std::fs::write(dir.path().join("in"), input).unwrap();
+	let (mut host, capture) = Host::for_test("awk", "", dir.path());
+	host.set_test_var("LC_ALL", locale);
+	let argv = Awk::rewrite_argv(["awk", program, "in"].map(OsString::from).to_vec()).unwrap();
+	let code = run_caught(<Awk as clap::Parser>::try_parse_from(argv).unwrap(), &mut host);
+	(code, capture.stdout(), capture.err())
+}
+
+/// Failure mode: awk counted only the bytes of a line that are not UTF-8
+/// continuation bytes, so the stray byte 0xB0 after `café` was no character:
+/// `length` gave 4, and `FS = ""` took the stray byte with the `é`. GNU awk
+/// 5.3.2 in C.UTF-8 counts each byte that is not part of a character as one
+/// character and `é` as one, so the line has 5, and `.` does not match the
+/// stray byte. A line read by bytes, as in the C locale, has 6 characters
+/// and splits `é` in two, so this row also tells the two readings apart.
+#[test]
+fn awk_counts_a_byte_that_is_not_utf8_as_one_character() {
+	if !c_utf8_loadable() {
+		return;
+	}
+	let program = r#"BEGIN { FS = "" } { print length($0), NF, index($0, "\260"), match($0, /é./), RLENGTH
+		for (i = 1; i <= NF; i++) printf "%s%s", $i, i < NF ? "|" : "\n" }"#;
+	assert_rows(&[("C.UTF-8", program, b"caf\xc3\xa9\xb0\n", b"5 5 5 0 -1\nc|a|f|\xc3\xa9|\xb0\n")]);
+}
+
+/// Whether the system can load the `C.UTF-8` locale; prints why a test
+/// skips where it cannot, as the locale tests of `grep` and `sed` do.
+fn c_utf8_loadable() -> bool {
+	let (mut probe, _) = Host::for_test("awk", "", "/");
+	probe.set_test_var("LC_ALL", "C.UTF-8");
+	let loadable = crate::locale::ctype_is_utf8(&probe);
+	if !loadable {
+		eprintln!("skipping: the C.UTF-8 locale is not installed");
+	}
+	loadable
+}
+
+/// Runs each row, (locale, program, input, stdout), expecting status 0 and
+/// nothing on stderr.
+fn assert_rows(rows: &[(&str, &str, &[u8], &[u8])]) {
+	for &(locale, program, input, out) in rows {
+		let ran = awk_on_bytes(locale, program, input);
+		assert_eq!(ran, (0, out.to_vec(), String::new()), "LC_ALL={locale} {program}");
+	}
+}
+
+/// Failure mode: `substr`, `printf`'s `%c`, precision and width, and the
+/// step of `gsub` past an empty match took a stray continuation byte with
+/// the character before or after it, or counted it as no character. Each
+/// row is GNU awk 5.3.2's answer. The `gsub` row runs in the C locale: in
+/// C.UTF-8 gawk 5.3.2 aborts on that line.
+#[test]
+fn awk_slices_and_formats_a_byte_that_is_not_utf8_as_one_character() {
+	assert_rows(&[
+		("C.UTF-8", r#"{printf "[%s][%s]\n", substr($0, 2, 1), substr($0, 3)}"#, b"\x80a\x80b\n", b"[a][\x80b]\n"),
+		("C.UTF-8", r#"{printf "[%c]\n", $0}"#, b"\xb0x\n", b"[\xb0]\n"),
+		("C.UTF-8", r#"{printf "[%.2s][%5s]\n", $0, $0}"#, b"\xa9\xa9\xa9\n", b"[\xa9\xa9][  \xa9\xa9\xa9]\n"),
+		("C", r#"{gsub(/x*/, "-"); print}"#, b"x\x80x\n", b"-\x80-\n"),
+	]);
+}
+
+/// Failure mode: `substr` on a line that is not UTF-8 rounded its start and
+/// counted a start below 1 as POSIX does, where GNU awk 5.3.2 drops the
+/// fraction and counts the length from 1; in the C locale it also counts
+/// bytes. A start that is not a number, such as `log(-1)`, counts as 1 too:
+/// the line, or its first characters with a length, where `main` gave the
+/// empty string. Valid text keeps POSIX's answer, which
+/// `substr_follows_posix_rounding_and_clipping` pins.
+#[test]
+fn awk_substr_reads_a_line_that_is_not_utf8_as_gawk_does() {
+	assert_rows(&[
+		("C.UTF-8", r#"{print "[" substr($0, 0, 2) "]"}"#, b"\x80ab\n", b"[\x80a]\n"),
+		("C.UTF-8", r#"{print "[" substr($0, 2.6, 2) "]"}"#, b"\x80abc\n", b"[ab]\n"),
+		("C", r#"{print "[" substr($0, 2, 1) "]"}"#, b"\xc3\xa9\xff\n", b"[\xa9]\n"),
+		("C.UTF-8", r#"{print "[" substr($0, log(-1)) "]"}"#, b"ab\x80c\n", b"[ab\x80c]\n"),
+		("C.UTF-8", r#"{print "[" substr($0, log(-1), 2) "]"}"#, b"ab\x80c\n", b"[ab]\n"),
+		("C", r#"{print "[" substr($0, log(-1), 2) "]"}"#, b"ab\x80c\n", b"[ab]\n"),
+		("C.UTF-8", r#"{print "[" substr($0, 1, log(-1)) "]"}"#, b"ab\x80c\n", b"[]\n"),
+	]);
+}
+
+/// Failure mode: `index` found a byte that is not part of a character only
+/// as that same byte, and counted its position in lead bytes. GNU awk 5.3.2
+/// in C.UTF-8 takes every such byte, and U+FFFD, as one same character,
+/// finds no needle longer than the line, and gives 1 for a line that starts
+/// with the needle's bytes; in the C locale it finds the needle's bytes and
+/// counts bytes.
+#[test]
+fn awk_index_reads_a_line_that_is_not_utf8_as_gawk_does() {
+	if !c_utf8_loadable() {
+		return;
+	}
+	assert_rows(&[
+		("C.UTF-8", r#"{print index($0, "\377")}"#, b"a\x80b\n", b"2\n"),
+		("C", r#"{print index($0, "\377")}"#, b"a\x80b\n", b"0\n"),
+		("C.UTF-8", r#"{print index($0, "\357\277\275")}"#, b"a\x80b\n", b"2\n"),
+		("C.UTF-8", r#"{print index($0, "\357\277\275")}"#, b"\x80\n", b"0\n"),
+		("C.UTF-8", r#"{print index($0, "\303")}"#, "\u{e9}\n".as_bytes(), b"1\n"),
+		("C", r#"{print index($0, "x")}"#, b"\xc3\xa9\xffx\n", b"4\n"),
+	]);
+}
+
+/// Failure mode: `RSTART` and `RLENGTH` counted lead bytes. GNU awk 5.3.2
+/// counts a match inside a character of a line that is not UTF-8 from the
+/// character that holds it in C.UTF-8, and counts bytes in the C locale.
+#[test]
+fn awk_match_counts_a_line_that_is_not_utf8_as_gawk_does() {
+	if !c_utf8_loadable() {
+		return;
+	}
+	assert_rows(&[
+		("C.UTF-8", r"{print match($0, /\251/), RLENGTH}", b"\xbf\xc3\xa9\n", b"2 1\n"),
+		("C", r"{print match($0, /x/), RLENGTH}", b"\xc3\xa9\xffx\n", b"4 1\n"),
+	]);
+}
+
+/// Failure mode: in the C locale awk counted a line that is not UTF-8 by its
+/// lead bytes, so `\303\251\377` held 2 characters. GNU awk 5.3.2 in the C
+/// locale reads such a line a byte to a character, in `length`, `split`,
+/// `printf`'s `%c`, precision and width, and the step of `gsub`.
+#[test]
+fn awk_reads_a_line_that_is_not_utf8_by_bytes_in_the_c_locale() {
+	let line: &[u8] = b"\xc3\xa9\xff\n";
+	assert_rows(&[
+		("C", "{print length($0)}", line, b"3\n"),
+		("C", r#"{print split($0, a, "")}"#, line, b"3\n"),
+		("C", r#"{printf "[%c][%.1s][%4s]\n", $0, $0, $0}"#, line, b"[\xc3][\xc3][ \xc3\xa9\xff]\n"),
+		("C", r#"{gsub(/x*/, "-"); print}"#, line, b"-\xc3-\xa9-\xff-\n"),
+	]);
 }
 
 #[test]
