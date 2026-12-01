@@ -631,6 +631,37 @@ async function joinRawGuest(
 	return { socket, nextFrame };
 }
 	for (const earlyGuest of [false, true]) {
+		it(`sends booldeck cards as legacy prompts to a capable guest ${earlyGuest ? "already in the room" : "joining later"}`, async () => {
+			const ctx = makeAskHostContext();
+			const host = await startHost(ctx);
+			const controller = new ExtensionUiController(ctx);
+			let guest = earlyGuest ? await joinRawGuest(host.link, COLLAB_PROTO, ["form-v2"]) : undefined;
+			if (guest && (await guest.nextFrame()).t !== "welcome") throw new Error("expected welcome");
+			const result = controller.showFormDialog(`<form>
+				<input type="hidden" name="plan" value="v2">
+				<booldeck yes="Fix" no="Ignore">
+					<card name="first"><p>First?</p></card>
+					<card name="second"><p>Second?</p></card>
+					<card name="third"><p>Third?</p></card>
+				</booldeck>
+			</form>`);
+			if (!guest) {
+				guest = await joinRawGuest(host.link, COLLAB_PROTO, ["form-v2"]);
+				if ((await guest.nextFrame()).t !== "welcome") throw new Error("expected welcome");
+			}
+			for (const [question, value] of [["First?", "Fix"], ["Second?", "Ignore"], ["Third?", "Skip"]] as const) {
+				const { request } = await nextUiRequest(guest);
+				expect(request.kind).toBe("select");
+				if (request.kind !== "select") throw new Error(`expected select, got ${request.kind}`);
+				expect(request.title).toContain(question);
+				expect(request.options).toEqual(["Fix", "Ignore", "Skip"]);
+				guest.socket.send({ t: "ui-response", reqId: request.reqId, value });
+			}
+			expect(await result).toEqual({ data: { plan: "v2", first: true, second: false } });
+		});
+	}
+
+	for (const earlyGuest of [false, true]) {
 		it(`keeps a disabled-choice form open ${earlyGuest ? "with a capable guest" : "before a guest joins"}`, async () => {
 			const ctx = makeAskHostContext();
 			const host = new CollabHost(ctx);
