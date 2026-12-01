@@ -29,7 +29,9 @@ describe("eval timeout admission contract", () => {
 		{ label: "fractional deadline", timeout: 1.25, effective: 1.25 },
 		{ label: "omitted deadline", effective: 30 },
 		{ label: "capped default", cap: 4, effective: 4 },
-		{ label: "disabled deadline", timeout: 0, cap: 5, effective: 0 },
+		{ label: "disabled deadline", timeout: 0, effective: 0 },
+		// #21164: a positive tools.maxTimeout bounds `timeout: 0` too.
+		{ label: "zero under a configured ceiling", timeout: 0, cap: 5, effective: 5 },
 	]) {
 		it(`discloses a changed supplied deadline before execution (${label})`, async () => {
 			const settings = Settings.isolated(cap === undefined ? {} : { "tools.maxTimeout": cap });

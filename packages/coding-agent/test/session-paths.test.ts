@@ -20,6 +20,7 @@ import {
 	hashPath,
 	setAgentDir,
 } from "@oh-my-pi/pi-utils";
+import * as nativePath from "@oh-my-pi/pi-natives/path";
 import { resolveEquivalentPath } from "@oh-my-pi/pi-utils/dirs";
 
 const cleanup: string[] = [];
@@ -149,6 +150,28 @@ describe("legacy session directory migration", () => {
 		const storage = new FileSessionStorage();
 		expect(computeDefaultSessionDir(homeCwd, storage, sessionsRoot)).toBe(path.join(sessionsRoot, "-project"));
 		expect(computeDefaultSessionDir(tempCwd, storage, sessionsRoot)).toBe(path.join(sessionsRoot, "-tmp-project"));
+	});
+
+	test("maps a Windows 8.3 temp root alias and its long form to the same bucket", () => {
+		const root = fs.realpathSync(makeTempDir("omp-session-short-temp-"));
+		const home = path.join(root, "home");
+		const longTemp = path.join(home, "AppData", "Local", "Temp");
+		const shortTemp = path.join(home, "APPDAT~1", "Local", "Temp");
+		const cwd = path.join(longTemp, "project");
+		const sessionsRoot = path.join(root, "sessions");
+		fs.mkdirSync(cwd, { recursive: true });
+		// A real `%TEMP%` alias exists; only an existing path's 8.3 spelling can be expanded.
+		fs.mkdirSync(shortTemp, { recursive: true });
+		const expand = nativePath.expandWindowsLongPath;
+		vi.spyOn(nativePath, "expandWindowsLongPath").mockImplementation(p =>
+			p.startsWith(shortTemp) ? longTemp + p.slice(shortTemp.length) : expand(p),
+		);
+		const storage = new FileSessionStorage();
+		const expected = path.join(sessionsRoot, "-tmp-project");
+		for (const tempRoot of [shortTemp, longTemp]) {
+			mockHomeAndTemp(home, tempRoot);
+			expect(computeDefaultSessionDir(cwd, storage, sessionsRoot)).toBe(expected);
+		}
 	});
 
 	test("keeps a colliding live legacy session reachable through its path", () => {

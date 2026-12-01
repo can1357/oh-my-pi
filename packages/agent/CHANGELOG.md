@@ -6,6 +6,12 @@
 
 - Added `CustomMessage.tag`, a caller correlation id that stays with the message ([#18359](https://github.com/can1357/oh-my-pi/pull/18359) by [@sjawhar](https://github.com/sjawhar))
 
+## [19.4.1] - 2026-12-01
+
+### Fixed
+
+- Fixed Codex remote compaction dropping earlier reasoning context for GPT-6.2 and missing the prompt cache. Compacted turns now keep both, the same as a normal turn ([#20995](https://github.com/can1357/oh-my-pi/issues/20995), [#21228](https://github.com/can1357/oh-my-pi/pull/21228) by [@alphastorm](https://github.com/alphastorm)).
+
 ## [19.4.0] - 2026-11-30
 
 ### Changed

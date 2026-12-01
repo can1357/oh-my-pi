@@ -358,7 +358,7 @@ describe("pi.sendUserMessage with expand", () => {
 		await expect(invoking[0]).rejects.toThrow("send did not invoke the agent");
 	});
 
-	it("sends a built-in's name to the model where the host lends no runner, as print mode and subagents do", async () => {
+	it("sends a built-in's name to the model where the host lends no runner, as print mode does", async () => {
 		const { api, session, started, commandOutput } = await start({ builtins: false });
 
 		expect(await api.sendUserMessage("/jobs", { expand: true })).toEqual({ handled: "prompt" });

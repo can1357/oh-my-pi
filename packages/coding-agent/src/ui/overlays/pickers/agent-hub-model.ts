@@ -49,9 +49,9 @@ export function taskSummary(task: string): string {
 	return sanitizeDisplaySingleLine(task.replace(ASSIGNMENT_PREFIX, ""));
 }
 
-/** What a row's agent is working on: the observer's description, its progress task, else its own activity line. */
+/** What a row's agent is working on: the observer's description, its assignment or task, else its own activity line. */
 export function agentTask(ref: AgentRecordLike, observed: ObservableSession | undefined): string | undefined {
-	return observed?.description ?? observed?.progress?.task ?? ref.activity;
+	return observed?.description ?? observed?.progress?.assignment ?? observed?.progress?.task ?? ref.activity;
 }
 
 /** What the agent does right now: its current tool (and args), its last intent, else its activity line. */

@@ -1136,6 +1136,16 @@ export function invalidateConvertToLlmArrayCache(messages: AgentMessage[]): void
 	convertArrayCache.delete(messages);
 }
 
+/**
+ * Swap a running loop's live history for `replacement` in place. The loop reads
+ * this array (not `Agent.state.messages`) before its next model call, so a
+ * mid-run rewrite of the agent state alone would still send the old history.
+ */
+export function replaceLiveMessages(live: AgentMessage[], replacement: AgentMessage[]): void {
+	live.splice(0, live.length, ...replacement);
+	invalidateConvertToLlmArrayCache(live);
+}
+
 registerMessageCacheInvalidator(message => {
 	steeringWrapperCache.delete(message);
 	convertCache.delete(message);
