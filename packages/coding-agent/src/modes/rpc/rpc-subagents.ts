@@ -211,6 +211,8 @@ export class RpcSubagentRegistry {
 			task: existing?.task,
 			assignment: existing?.assignment,
 			sessionFile,
+			sessionId: payload.sessionId ?? existing?.sessionId ?? "",
+			model: payload.model ?? existing?.model,
 			parentToolCallId: payload.parentToolCallId ?? existing?.parentToolCallId,
 			lastUpdate: Date.now(),
 			progress: existing?.progress,
@@ -244,6 +246,8 @@ export class RpcSubagentRegistry {
 			task: payload.task,
 			assignment: payload.assignment,
 			sessionFile,
+			sessionId: existing.sessionId,
+			model: existing.model,
 			lastUpdate: Date.now(),
 			parentToolCallId: payload.parentToolCallId ?? existing?.parentToolCallId,
 			progress,
@@ -257,6 +261,16 @@ export class RpcSubagentRegistry {
 		if (this.#staleSubagentIds.has(payload.id)) return;
 		if (this.#subscriptionLevel !== "events") return;
 		this.#output({ type: "subagent_event", payload } satisfies RpcSubagentEventFrame);
+	}
+
+	/**
+	 * The transcript file this session's roster recorded for `subagentId`, kept
+	 * after the subagent finishes (bounded to the latest
+	 * {@link MAX_RETAINED_TRANSCRIPT_REFERENCES}); `undefined` for an id this
+	 * session never reported or one dropped by {@link clear}.
+	 */
+	getTranscriptSessionFile(subagentId: string): string | undefined {
+		return this.#subagents.get(subagentId)?.sessionFile ?? this.#transcriptSessionFilesBySubagentId.get(subagentId);
 	}
 
 	resolveSessionFile(selector: RpcSubagentTranscriptSelector): string {
@@ -309,4 +323,27 @@ export function resolveOwnedLiveSubagent(
 		return undefined;
 	}
 	return { ref, session: ref.session };
+}
+
+/**
+ * Resolve a subagent id to its finished, resumable registry ref, or
+ * `undefined` when the host must not wake it (unknown, still running, aborted,
+ * or another session's agent).
+ *
+ * Ownership mirrors {@link resolveOwnedLiveSubagent}: agent ids are unique only
+ * within one parent session's artifacts scope while the process-global registry
+ * keeps the latest ref per id, so the ref must carry the transcript file this
+ * session's roster recorded for the id, which outlives the subagent's terminal
+ * frame. A ref that is `idle` (result accepted, session still live) or `parked`
+ * (session disposed, transcript on disk) is the one a message resumes.
+ */
+export function resolveOwnedResumableSubagent(
+	subagentRegistry: Pick<RpcSubagentRegistry, "getTranscriptSessionFile">,
+	subagentId: string,
+): AgentRef | undefined {
+	const sessionFile = subagentRegistry.getTranscriptSessionFile(subagentId);
+	if (!sessionFile) return undefined;
+	const ref = AgentRegistry.global().get(subagentId);
+	if (ref?.kind !== "sub" || (ref.status !== "idle" && ref.status !== "parked")) return undefined;
+	return ref.sessionFile === sessionFile ? ref : undefined;
 }

@@ -743,6 +743,17 @@ export class PromptDroppedError extends Error {
 }
 
 /**
+ * A prompt carrying {@link PromptOptions.onlyIfStreaming} found the session
+ * between turns: it was refused before any turn started.
+ */
+export class PromptNotStreamingError extends Error {
+	constructor() {
+		super("Session is not streaming; no turn was started.");
+		this.name = "PromptNotStreamingError";
+	}
+}
+
+/**
  * A transcript snapshot ({@link AgentSession.fork} at an entry, a /btw branch) was
  * refused because a turn, user command, or maintenance pass could still write into
  * the transcript. RPC maps it to the `session_busy` error code.
@@ -9763,6 +9774,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// agent-initiated turns never trigger them.
 		const keywordNotices = options?.synthetic ? [] : this.#createMagicKeywordNotices(expandedText);
 
+		// `onlyIfStreaming` never starts a turn: an idle session is refused here, before the
+		// notice below is taken (an idle take would consume it) and before the idle path. The
+		// check shares its synchronous step with the `isStreaming` branch below, so the
+		// session is streaming exactly when that branch queues; a run that settles during the
+		// queue's own awaits is refused by `requireActiveRun`.
+		if (options?.onlyIfStreaming && !this.isStreaming) throw new PromptNotStreamingError();
+
 		// Captured before the awaits below (waiting out an agent-started run, image normalization)
 		// so an abort() landing during them can be told apart from a fresh submission — see the
 		// drop check after them.
@@ -9809,9 +9827,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				onPromptQueued: options?.onPromptQueued,
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				promptGeneration: queueGeneration,
+				// Joining the live turn only: never an idle drain, and a run that settled while
+				// the message was prepared is not admitted.
+				...(options?.onlyIfStreaming ? { requireActiveRun: true, skipIdleDrain: true } : {}),
 			});
 			outcome.sessionClaimed = queued;
 			if (!queued) this.#reportDroppedPrompt(typedText, options, followUps);
+			if (!queued && options?.onlyIfStreaming && !this.isStreaming) throw new PromptNotStreamingError();
 			if (!queued && options?.throwOnDrop) throw new PromptDroppedError();
 			return true;
 		}

@@ -489,6 +489,14 @@ export interface PromptOptions {
 	 * reaching the agent, instead of resolving `true` (default: false).
 	 */
 	throwOnDrop?: boolean;
+	/**
+	 * Deliver only into a turn already in flight: when the session is not
+	 * streaming where the prompt would start its own turn, reject with
+	 * `PromptNotStreamingError` and start nothing. Decided inside the session, so
+	 * it holds when the caller's view of `isStreaming` is stale (a mirrored
+	 * session across the worker-thread bridge). Pair with `streamingBehavior`.
+	 */
+	onlyIfStreaming?: boolean;
 	/** Image attachments. */
 	images?: ImageContent[];
 	/** Queue behavior while streaming. `"aside"` is non-interrupting — it does not steer/follow-up

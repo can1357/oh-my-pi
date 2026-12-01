@@ -471,6 +471,12 @@ export function collectIrcPeerRoster(
 	return { peers, parkedCount, omittedCount };
 }
 
+/** The child's own session id and `provider/modelId`, carried on its lifecycle start so hosts can address it. */
+function subagentIdentity(session: Pick<AgentSession, "sessionId" | "model">): { sessionId: string; model?: string } {
+	const model = session.model;
+	return { sessionId: session.sessionId, ...(model ? { model: `${model.provider}/${model.id}` } : {}) };
+}
+
 /** Options for subagent execution */
 export interface ExecutorOptions {
 	cwd: string;
@@ -694,6 +700,8 @@ export interface ExecutorOptions {
 	 * and the agent's transcript places it.
 	 */
 	rootSessionId?: string;
+	/** Id of the spawning session, forwarded to the child as `PI_PARENT_SESSION_ID`. */
+	parentSessionId?: string;
 	/** Same-type siblings share a cache route without sharing conversation state. */
 	parentPromptCacheKey?: string;
 	/**
@@ -3808,7 +3816,13 @@ function emitSubagentStarted(
 		description?: string;
 	},
 	agent: Pick<AgentDefinition, "name" | "source">,
-	start: { id: string; detached?: boolean; sessionFile?: string; index: number },
+	start: {
+		id: string;
+		detached?: boolean;
+		sessionFile?: string;
+		index: number;
+		session: Pick<AgentSession, "sessionId" | "model">;
+	},
 ): SubagentLifecyclePayload {
 	const payload: SubagentLifecyclePayload = {
 		id: start.id,
@@ -3820,6 +3834,7 @@ function emitSubagentStarted(
 		status: "started",
 		sessionFile: start.sessionFile,
 		index: start.index,
+		...subagentIdentity(start.session),
 	};
 	emitSubagentFrame(options.eventBus, options.subagentEventBus, TASK_SUBAGENT_LIFECYCLE_CHANNEL, payload);
 	return payload;
@@ -3868,7 +3883,7 @@ export function observeSubagentRun(session: AgentSession, options: ObserveSubage
 		maxRuntimeMs: 0,
 		completionProbe: false,
 	});
-	emitSubagentStarted(options, agent, { id, detached: true, sessionFile, index: 0 });
+	emitSubagentStarted(options, agent, { id, detached: true, sessionFile, index: 0, session });
 	monitor.setActiveSession(session);
 	const detach = monitor.attach(session);
 	return {
@@ -4014,7 +4029,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			onYieldAccepted: registerWakeJob,
 		});
 
-		emitSubagentStarted(options, agent, { id, detached: true, sessionFile, index });
+		emitSubagentStarted(options, agent, { id, detached: true, sessionFile, index, session });
 
 		turnMonitor.setActiveSession(session);
 		const unsubscribeTurn = turnMonitor.attach(session);
@@ -4517,7 +4532,7 @@ async function driveFollowUpTurn(
 		completionProbe: options.completionProbe ?? false,
 	});
 
-	const startedPayload = emitSubagentStarted(options, agent, { id, detached: true, sessionFile, index });
+	const startedPayload = emitSubagentStarted(options, agent, { id, detached: true, sessionFile, index, session });
 
 	monitor.setActiveSession(session);
 	// The batch monitor attaches per attempt; the hook below detaches before each
@@ -5619,6 +5634,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					parentSessionKey: options.parentSessionKey,
 					// The child's own spawns join the same main session's tree; a warm revive builds from this spec too.
 					rootSessionId: options.rootSessionId,
+					parentSessionId: options.parentSessionId,
 					agentId: id,
 					agentDisplayName: agent.name,
 					agentName: agent.name,
@@ -5794,6 +5810,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				detached: options.detached,
 				sessionFile: subtaskSessionFile,
 				index,
+				session,
 			});
 
 			const subagentToolNames = session.getEnabledToolNames();

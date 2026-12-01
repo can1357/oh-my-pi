@@ -31,6 +31,10 @@ export interface SubagentLifecyclePayload {
 	description?: string;
 	status: "started" | SubagentRunEnd;
 	sessionFile?: string;
+	/** The child's own session id (its `PI_SESSION_ID`). */
+	sessionId?: string;
+	/** The child's model as `provider/modelId`. */
+	model?: string;
 	parentToolCallId?: string;
 	index: number;
 	/**

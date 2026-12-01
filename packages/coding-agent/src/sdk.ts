@@ -1028,6 +1028,8 @@ export interface CreateAgentSessionOptions {
 	 * (`ToolSession.getRootSessionId`). Undefined for a main session, and for a subagent spawned under none.
 	 */
 	rootSessionId?: string;
+	/** Id of the spawning session, exposed to its commands as `PI_PARENT_SESSION_ID`. */
+	parentSessionId?: string;
 
 	/** Session manager. Default: session stored under the configured agentDir sessions root */
 	sessionManager?: SessionManager;
@@ -2808,6 +2810,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				session ? session.trackEvalExecution(execution, abortController) : execution,
 			getSessionId: () => sessionManager.getSessionId?.() ?? null,
 			getRootSessionId: () => options.rootSessionId,
+			parentSessionId: options.parentSessionId,
 			isDisposed: () => session?.isDisposed ?? false,
 			getHindsightSessionState: () => session?.getHindsightSessionState(),
 			getMnemopiSessionState: () => session?.getMnemopiSessionState(),

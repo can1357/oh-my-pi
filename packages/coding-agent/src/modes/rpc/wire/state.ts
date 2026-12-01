@@ -372,6 +372,8 @@ export const stateDefs = {
 		"task?": "string",
 		"assignment?": "string",
 		"sessionFile?": "string",
+		sessionId: doc("string", "The child's own session id (its `PI_SESSION_ID`)."),
+		"model?": doc("string", "The child's model as `provider/modelId`."),
 		lastUpdate: "number.integer",
 		"progress?": doc(JSON_OBJECT, "Raw `AgentProgress` record."),
 		"parentToolCallId?": "string",

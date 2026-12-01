@@ -68,6 +68,8 @@ export const frameDefs = {
 		"description?": "string",
 		status: "SubagentLifecycleStatus",
 		"sessionFile?": "string",
+		"sessionId?": doc("string", "The child's own session id (its `PI_SESSION_ID`); set on start."),
+		"model?": doc("string", "The child's model as `provider/modelId`; set on start."),
 		"parentToolCallId?": "string",
 		index: "number.integer",
 		"detached?": doc("boolean", "The subagent runs as a detached background job."),

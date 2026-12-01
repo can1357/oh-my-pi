@@ -107,7 +107,11 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 				};
 	const result = await executeBash(command, {
 		cwd: session.cwd,
-		env: sessionShellEnv({ id: owningSessionId(session), file: session.getSessionFile() }),
+		env: sessionShellEnv({
+			id: owningSessionId(session),
+			file: session.getSessionFile(),
+			parentId: session.parentSessionId,
+		}),
 		// 0 disables the executor deadline: the cell's own deadline governs.
 		timeout: timeout === undefined ? 0 : timeout * 1000,
 		signal,

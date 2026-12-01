@@ -316,3 +316,37 @@ describe("RpcClient subagent frames", () => {
 		}
 	});
 });
+
+describe("subagent session linkage", () => {
+	test("snapshot carries the child's sessionId and model through progress", () => {
+		const { registry, lifecycle, progress } = tracked();
+		lifecycle({ sessionId: "child-session", model: "anthropic/claude-sonnet-5-5" });
+		progress();
+		expect(registry.getSubagents()[0]).toMatchObject({
+			sessionId: "child-session",
+			model: "anthropic/claude-sonnet-5-5",
+		});
+	});
+
+	test("two parents reusing a child agent id keep separate snapshots", () => {
+		const parentA = new EventBus();
+		const parentB = new EventBus();
+		const registryA = new RpcSubagentRegistry(parentA, () => {});
+		const registryB = new RpcSubagentRegistry(parentB, () => {});
+		for (const [bus, sessionId] of [
+			[parentA, "child-of-a"],
+			[parentB, "child-of-b"],
+		] as const) {
+			bus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, {
+				id: "SubagentA",
+				index: 0,
+				agent: "task",
+				agentSource: "bundled",
+				status: "started",
+				sessionId,
+			} satisfies SubagentLifecyclePayload);
+		}
+		expect(registryA.getSubagents()[0]?.sessionId).toBe("child-of-a");
+		expect(registryB.getSubagents()[0]?.sessionId).toBe("child-of-b");
+	});
+});

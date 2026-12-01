@@ -1216,7 +1216,11 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 	#sessionEnv(toolCallId: string): Record<string, string> {
 		const sessionId = owningSessionId(this.session) ?? "";
 		return {
-			...sessionShellEnv({ id: sessionId, file: this.session.getSessionFile() }),
+			...sessionShellEnv({
+				id: sessionId,
+				file: this.session.getSessionFile(),
+				parentId: this.session.parentSessionId,
+			}),
 			// Membership tag for processes the call leaves running, scoped to this omp process
 			// (session-processes.ts).
 			[BASH_SESSION_ENV]: bashSessionTag(sessionId),

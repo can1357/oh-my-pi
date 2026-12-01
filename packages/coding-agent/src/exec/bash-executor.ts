@@ -56,13 +56,20 @@ import {
  * `commit` helper), so programs such as
  * `ovnfs new` can tie what they create to the session. Both keys are always
  * set: an empty value replaces a stale one inherited from a parent omp
- * process, since an env overlay cannot unset.
+ * process, since an env overlay cannot unset. `PI_PARENT_SESSION_ID` names the
+ * direct parent session of a subagent (`parentId`) and is likewise always set,
+ * empty for a top-level session.
  */
-export function sessionShellEnv(session: { id?: string | null; file?: string | null }): {
+export function sessionShellEnv(session: { id?: string | null; file?: string | null; parentId?: string | null }): {
 	PI_SESSION_ID: string;
 	PI_SESSION_FILE: string;
+	PI_PARENT_SESSION_ID: string;
 } {
-	return { PI_SESSION_ID: session.id ?? "", PI_SESSION_FILE: session.file ?? "" };
+	return {
+		PI_SESSION_ID: session.id ?? "",
+		PI_SESSION_FILE: session.file ?? "",
+		PI_PARENT_SESSION_ID: session.parentId ?? "",
+	};
 }
 
 export interface BashExecutorOptions {

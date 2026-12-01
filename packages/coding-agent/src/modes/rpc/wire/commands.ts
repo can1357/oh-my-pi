@@ -195,7 +195,12 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	},
 	{
 		name: "steer_subagent",
-		doc: "Send a message to a running subagent as its user.",
+		doc: "Send a message to a running subagent as its user. With `onlyIfStreaming`, refuse (`not_streaming`) instead of starting a turn on a subagent that is not mid-turn.",
+		params: { subagentId: "string", message: "string", "onlyIfStreaming?": "boolean" },
+	},
+	{
+		name: "message_subagent",
+		doc: "Send a message to one of this session's subagents in any state: steer a running one, revive a finished (idle or parked) one.",
 		params: { subagentId: "string", message: "string" },
 	},
 	{

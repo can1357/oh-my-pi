@@ -343,8 +343,19 @@
 			},
 			{
 				"name": "steer_subagent",
-				"doc": "Send a message to a running subagent as its user.",
+				"doc": "Send a message to a running subagent as its user. With `onlyIfStreaming`, refuse (`not_streaming`) instead of starting a turn on a subagent that is not mid-turn.",
 				"params": "SteerSubagentParams",
+				"result": null,
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
+				"name": "message_subagent",
+				"doc": "Send a message to one of this session's subagents in any state: steer a running one, revive a finished (idle or parked) one.",
+				"params": "MessageSubagentParams",
 				"result": null,
 				"nullable": false,
 				"unwrap": null,
@@ -3611,6 +3622,10 @@
 				"status": {
 					"$ref": "#/$defs/SubagentStatus"
 				},
+				"sessionId": {
+					"type": "string",
+					"description": "The child's own session id (its `PI_SESSION_ID`)."
+				},
 				"lastUpdate": {
 					"type": "integer"
 				},
@@ -3625,6 +3640,10 @@
 				},
 				"sessionFile": {
 					"type": "string"
+				},
+				"model": {
+					"type": "string",
+					"description": "The child's model as `provider/modelId`."
 				},
 				"progress": {
 					"type": "object",
@@ -3642,6 +3661,7 @@
 				"agent",
 				"agentSource",
 				"status",
+				"sessionId",
 				"lastUpdate"
 			]
 		},
@@ -4980,6 +5000,14 @@
 				},
 				"sessionFile": {
 					"type": "string"
+				},
+				"sessionId": {
+					"type": "string",
+					"description": "The child's own session id (its `PI_SESSION_ID`); set on start."
+				},
+				"model": {
+					"type": "string",
+					"description": "The child's model as `provider/modelId`; set on start."
 				},
 				"parentToolCallId": {
 					"type": "string"
@@ -6935,6 +6963,24 @@
 			]
 		},
 		"SteerSubagentParams": {
+			"type": "object",
+			"properties": {
+				"subagentId": {
+					"type": "string"
+				},
+				"message": {
+					"type": "string"
+				},
+				"onlyIfStreaming": {
+					"type": "boolean"
+				}
+			},
+			"required": [
+				"subagentId",
+				"message"
+			]
+		},
+		"MessageSubagentParams": {
 			"type": "object",
 			"properties": {
 				"subagentId": {
