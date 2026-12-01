@@ -12,6 +12,7 @@
 - `statusLine.segmentOptions.usage.showResetCredits: false` hides the saved-reset `✦ … exp …` badge while keeping the quota windows ([#12915](https://github.com/can1357/oh-my-pi/issues/12915))
 - **GitHub:** Edit a PR's title, body, base, reviewers, assignees, labels, draft status, or open/closed state with `github` `pr_update`. `file_read` lists directories and reads `:start-end`, `:start-`, or `:-N` line ranges; `search_code` shows the line that matched; `pr_create` suggests `head="<owner>:<branch>"` when a fork branch is not found ([#20968](https://github.com/can1357/oh-my-pi/pull/20968) by [@asuffield](https://github.com/asuffield))
 - The shell's `rg` refuses grep-style `-rn`/`-nr` with a usage error explaining that `-r` is `--replace` and rg already recurses, instead of printing every match as `n`
+- models.yml `compat.promptCacheSessionHeader` and `compat.sessionHeader` name the request header that carries the session id, e.g. `x-fal-runner-hint` so KV-cache-aware fal apps keep a conversation on one runner
 
 ### Changed
 
