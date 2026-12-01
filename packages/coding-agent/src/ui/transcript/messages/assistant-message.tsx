@@ -549,6 +549,7 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 	return (
 		<col
 			role={() => (rewound() ? "omp.assistant.rewound" : "omp.assistant")}
+			at={() => reply()?.answer.timestamp}
 			actions={() => {
 				const at = reply()?.answer.timestamp;
 				return usage() && answered() && at !== undefined && !rewound() && actions()
