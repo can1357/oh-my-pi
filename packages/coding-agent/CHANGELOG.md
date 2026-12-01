@@ -73,24 +73,6 @@
 
 ### Fixed
 
-- The localhost-run image backend publishes the tunnel's own URL (e.g. `https://<id>.app.lhr.life`) instead of `https://admin.localhost.run` ([#21147](https://github.com/can1357/oh-my-pi/issues/21147))
-- Key hints such as the interrupt key next to "Working…" honor the theme's `symbols.overrides` for `key.*` glyphs, and a key a theme blanks draws nothing ([#20926](https://github.com/can1357/oh-my-pi/issues/20926), [#21128](https://github.com/can1357/oh-my-pi/pull/21128) by [@JamieJ5926](https://github.com/JamieJ5926))
-- A positive `tools.maxTimeout` now caps bash and eval calls that pass `timeout: 0`, and the watcher hint gives watchers a deadline ([#21164](https://github.com/can1357/oh-my-pi/issues/21164))
-- Text written with the eval `write()` helper is attributed to the agent by `commit.draft()` instead of listed under Unrecorded ([#21165](https://github.com/can1357/oh-my-pi/issues/21165))
-- `read` directory listings show sockets, FIFOs and character/block devices with their type instead of omitting them ([#16014](https://github.com/can1357/oh-my-pi/issues/16014))
-- `issue://` and `pr://` list URLs reject unsupported query parameters such as `page`/`offset` and say when a list was truncated at its limit ([#17536](https://github.com/can1357/oh-my-pi/issues/17536))
-- Sessions started in the Windows temp folder no longer split between `-tmp` and `-AppData-Local-Temp` folders when `%TEMP%` uses an 8.3 short name ([#18305](https://github.com/can1357/oh-my-pi/issues/18305), [#21127](https://github.com/can1357/oh-my-pi/pull/21127) by [@koeria](https://github.com/koeria))
-- `browser.open` no longer prints a URL's query, fragment or credentials in its summary or status line ([#17724](https://github.com/can1357/oh-my-pi/issues/17724))
-- Wide tables in `ask` forms wrap each cell within its column instead of cutting rows off with `…` ([#21176](https://github.com/can1357/oh-my-pi/issues/21176))
-- Removed the documented `PI_TUI_TSP_RECORD` variable, which no longer records anything ([#21095](https://github.com/can1357/oh-my-pi/issues/21095))
-- Chrome panel sessions now act in the tab you sent the prompt from instead of opening a background tab, unless you ask for a new one
-- Auto-QA reports no longer carry a configured secret that the model quoted by its placeholder
-- A Claude `Refusal (reasoning_extraction)` caused by other models' reasoning is now retried once without it even when Claude is served under an id omp does not recognize (such as Databricks' `databricks-claude-*`), instead of ending the turn ([#21172](https://github.com/can1357/oh-my-pi/issues/21172))
-- A long advisor review no longer grows past the advisor model's context window: earlier reviews are summarized mid-review, and the review stops at the window when they cannot be
-- Fixed waking a parked subagent that cannot be resumed (such as an isolated run after a restart) reporting "no reviver registered"; the error now states the reason ([#16448](https://github.com/can1357/oh-my-pi/issues/16448), [#19967](https://github.com/can1357/oh-my-pi/pull/19967) by [@JamieJ5926](https://github.com/JamieJ5926))
-- The memories recalled at a session's start now show the part of a long memory that matches the task, not only its first 500 characters, and a resumed session no longer reports such a memory as changed when it is not ([#21203](https://github.com/can1357/oh-my-pi/pull/21203) by [@itskaism](https://github.com/itskaism))
-- A JS eval cell whose raw backtick ends a template literal early now names the escaping rule and the backtick's line and column in its syntax error, instead of only the parser's position ([#14275](https://github.com/can1357/oh-my-pi/issues/14275), [#21106](https://github.com/can1357/oh-my-pi/pull/21106) by [@JamieJ5926](https://github.com/JamieJ5926))
-- Fixed IME text in `ask` forms composing at the terminal's bottom-left corner instead of in the field, and long answers in one-line fields and "Other" boxes scrolling sideways out of view instead of wrapping ([#21129](https://github.com/can1357/oh-my-pi/pull/21129) by [@loishi](https://github.com/loishi)).
 - Session search and `/resume`: title matches rank above prompt-history matches, and large histories open and filter faster
 - Prompts sent through ACP/RPC/SDK while the agent is busy on its own now queue instead of failing with "Agent is already processing"
 - The first frame of a new launch shows your configured default model and thinking level again
@@ -144,6 +126,7 @@
 - Status line presets: time segments tick, `pr`/`cache`/`hostname` segments update ([#20911](https://github.com/can1357/oh-my-pi/issues/20911), [#21014](https://github.com/can1357/oh-my-pi/pull/21014) by [@hyeonggyu](https://github.com/hyeonggyu))
 - In-process shell utilities no longer stall other tools, and `fd | head` stops early ([#21050](https://github.com/can1357/oh-my-pi/issues/21050))
 - Tool command `--help` lists array item fields, array flags take multiple values, and relative or omitted paths after `cd` are rejected ([#21045](https://github.com/can1357/oh-my-pi/issues/21045), [#20271](https://github.com/can1357/oh-my-pi/issues/20271), [#20288](https://github.com/can1357/oh-my-pi/pull/20288) by [@koeria](https://github.com/koeria))
+- Fixed waking a parked subagent that cannot be resumed (such as an isolated run after a restart) reporting "no reviver registered"; the error now states the reason ([#16448](https://github.com/can1357/oh-my-pi/issues/16448), [#19967](https://github.com/can1357/oh-my-pi/pull/19967) by [@JamieJ5926](https://github.com/JamieJ5926))
 - `/skill:<name>` CLI prompts run the skill, and the session picker previews them correctly ([#16506](https://github.com/can1357/oh-my-pi/issues/16506), [#16502](https://github.com/can1357/oh-my-pi/issues/16502))
 - `/review` and diff views work with reftable repos, and cached PR/MR diffs are refreshed ([#16591](https://github.com/can1357/oh-my-pi/issues/16591), [#20905](https://github.com/can1357/oh-my-pi/pull/20905) by [@anatoli-tsinovoy](https://github.com/anatoli-tsinovoy))
 - Ollama models without tool capability use the text tool-call dialect; LiteLLM reasoning levels follow the deployment; llama.cpp decision models are available to `judge` ([#21041](https://github.com/can1357/oh-my-pi/issues/21041), [#11353](https://github.com/can1357/oh-my-pi/issues/11353), [#20997](https://github.com/can1357/oh-my-pi/issues/20997))
