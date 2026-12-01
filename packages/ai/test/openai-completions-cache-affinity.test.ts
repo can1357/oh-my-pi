@@ -4,7 +4,10 @@ import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import type { AssistantMessage, Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai/types";
 import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { withOfficialVendorEndpoints } from "./helpers";
 import { assistantMessage, deltaStream, recordingFetch, toolResult, userContext } from "./helpers/tai8";
+
+withOfficialVendorEndpoints();
 
 const responsesModel = getBundledModel<"openai-responses">("openai", "gpt-5.6");
 const { compat: _compat, remoteCompaction: _remote, ...spec } = responsesModel;

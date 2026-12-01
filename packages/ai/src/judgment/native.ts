@@ -28,6 +28,7 @@ import {
 	resolveJudgmentImageInput,
 } from "@oh-my-pi/pi-catalog/compat/judgment-images";
 import { resolveJudgmentQuestionsMax } from "@oh-my-pi/pi-catalog/compat/judgment-questions";
+import { vendorRequestFetch } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import { TYPESAFE_DEFAULT_BASE_URL } from "@oh-my-pi/pi-catalog/discovery";
 import type { Api, FetchImpl } from "@oh-my-pi/pi-catalog/types";
 import { $env, isRecord, parseImageMetadata, tryParseJson } from "@oh-my-pi/pi-utils";
@@ -35,6 +36,7 @@ import { type ApiKey, withAuth } from "../auth-retry";
 import * as AIError from "../error";
 import { validateImageInput } from "../images/shared";
 import { withInferenceUserAgent } from "../providers/inference-headers";
+import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "../providers/openai-vendor-model";
 import { redactSensitiveInObject } from "../providers/transform-messages";
 import type { ImageContent, Model, Usage } from "../types";
 import { getRetryAfterMsFromHeaders } from "../utils/retry-after";
@@ -221,6 +223,11 @@ export interface NativeJudgeOptions extends NativeJudgeConnection {
 	imageInput?: JudgmentImageInput;
 	/** Fields merged over every encoded request body (e.g. OpenRouter `provider` routing preferences). */
 	extraBody?: Record<string, unknown>;
+	/**
+	 * Whether a variable sent this judge's requests away from the vendor's own
+	 * address; such a judge, given no fetch, trusts the `NODE_EXTRA_CA_CERTS` CA.
+	 */
+	redirected?: boolean;
 }
 
 /** Per-call options for {@link NativeJudge.judge}. */
@@ -390,7 +397,7 @@ export class NativeJudge implements Judge {
 		this.baseUrl = (options.baseUrl ?? typesafeBaseUrl()).replace(/\/+$/, "");
 		this.model = options.model ?? typesafeModel();
 		this.#headers = options.headers;
-		this.#fetch = options.fetch ?? fetch;
+		this.#fetch = vendorRequestFetch(options.fetch, options.redirected ?? false);
 		this.#timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 		if (options.maxQuestions !== undefined && !(Number.isInteger(options.maxQuestions) && options.maxQuestions > 0)) {
 			throw new RangeError(`NativeJudge maxQuestions must be a positive integer, got ${options.maxQuestions}`);
@@ -608,6 +615,7 @@ export class NativeJudge implements Judge {
  * @throws ConfigurationError when the model's API is not a judgment API.
  */
 export function createNativeJudge(model: Model, connection: NativeJudgeConnection): NativeJudge {
+	model = withOpenAIVendorBaseUrl(model);
 	if (!isJudgmentApi(model.api)) {
 		throw new AIError.ConfigurationError(`${model.provider}/${model.id} does not answer native judgments`);
 	}
@@ -621,6 +629,7 @@ export function createNativeJudge(model: Model, connection: NativeJudgeConnectio
 		supportsImages: nativeJudgmentSupportsImages(model),
 		imageInput: resolveJudgmentImageInput(model),
 		extraBody: openRouterDecisionsBody(model),
+		redirected: isRedirectedOpenAIModel(model),
 	});
 }
 

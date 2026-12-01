@@ -1,3 +1,4 @@
+import { vendorRequestFetch } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import { type Api, type Model, modelKind } from "@oh-my-pi/pi-catalog/types";
 import {
 	applyCodexResidencyHeader,
@@ -11,6 +12,7 @@ import { prompt, readSseJson, USER_AGENT } from "@oh-my-pi/pi-utils";
 import { withAuth } from "../auth-retry";
 import * as AIError from "../error";
 import { applySessionHeader } from "../providers/inference-headers";
+import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "../providers/openai-vendor-model";
 import {
 	errorMessage,
 	ImageApiError,
@@ -166,7 +168,7 @@ export async function generateHostedImage(
 	request: ImageGenerationRequest,
 	options: ImageGenerationOptions,
 ): Promise<ImageGenerationResult> {
-	const carrier = options.carrier;
+	const carrier = options.carrier && withOpenAIVendorBaseUrl(options.carrier);
 	if (!carrier) throw new AIError.ValidationError("Hosted image generation requires an explicit carrier model");
 	if (carrier.api !== "openai-responses" && carrier.api !== "openai-codex-responses") {
 		throw new AIError.ValidationError(`Hosted image carrier API ${carrier.api} is unsupported`);
@@ -196,7 +198,7 @@ export async function generateHostedImage(
 		store: false,
 		...(stream ? { instructions: IMAGE_SYSTEM_INSTRUCTION, stream: true } : {}),
 	};
-	const fetchImpl = options.fetch ?? fetch;
+	const fetchImpl = vendorRequestFetch(options.fetch, isRedirectedOpenAIModel(carrier));
 	return withAuth(
 		options.apiKey,
 		async key => {

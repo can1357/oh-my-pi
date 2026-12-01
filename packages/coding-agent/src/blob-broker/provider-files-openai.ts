@@ -1,4 +1,5 @@
 import type { Model } from "@oh-my-pi/pi-ai";
+import { resolveOpenAIVendorBaseUrl } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import type { ProviderFileClient, ProviderFileHandle, ProviderFileUploadRequest } from "./provider-file-types";
 import type { FetchImpl } from "./uploader-runtime";
 
@@ -17,7 +18,7 @@ function isOfficialOpenAIResponsesModel(model: Model): boolean {
 	if (model.provider !== "openai" || model.api !== "openai-responses") return false;
 
 	try {
-		const baseUrl = new URL(model.baseUrl);
+		const baseUrl = new URL(resolveOpenAIVendorBaseUrl(model.provider, model.baseUrl));
 		const pathname = baseUrl.pathname.replace(/\/+$/, "");
 		return (
 			baseUrl.protocol === "https:" &&

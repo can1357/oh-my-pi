@@ -6,6 +6,10 @@
 
 - Thinking blocks in streamed replies now include a `duration` field with the time the model spent thinking, in milliseconds. Saved replies keep their thinking time.
 
+### Changed
+
+- `OPENAI_BASE_URL` now replaces `https://api.openai.com/v1` for built-in `openai` models on every request that sends the key: Responses (HTTP and WebSocket), Chat Completions, embeddings, transcription, hosted image generation and the judge. Before, it only set the address of a model that had none. A provider-file `baseUrl` other than OpenAI's own address still wins ([#21244](https://github.com/can1357/oh-my-pi/pull/21244) by [@sjawhar](https://github.com/sjawhar))
+
 ### Fixed
 
 - The auth-gateway now passes structured `response_format` (`json_schema`/`json_object`) through to Chat Completions upstreams. If an upstream can't honor it, the gateway returns a 400 error instead of silently returning free text ([#20815](https://github.com/can1357/oh-my-pi/issues/20815)).
@@ -13,6 +17,7 @@
 - When Claude retries after a `reasoning_extraction` refusal, it no longer resends `<think>…</think>` reasoning that another model placed at the start of its reply, as GPT sometimes does on the Codex endpoint ([#21112](https://github.com/can1357/oh-my-pi/pull/21112) by [@Mannan-Goyal](https://github.com/Mannan-Goyal)).
 - GPT-6.2 on `openai-codex` no longer loses its earlier reasoning and prompt cache on side requests (subagent completion probes, `/btw`, composer predictions) or on turns sent in full after a reconnect ([#20995](https://github.com/can1357/oh-my-pi/issues/20995), [#21228](https://github.com/can1357/oh-my-pi/pull/21228) by [@alphastorm](https://github.com/alphastorm))
 - Logging in again with an account that was blocked by its organization (`oauth_not_allowed_for_organization`) or by an auth/account-policy error now lifts that block right away, so a renewed account no longer waits out the seven-day block. If Anthropic still refuses the account, its next request blocks it again ([#21258](https://github.com/can1357/oh-my-pi/issues/21258)).
+- A request that `OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL` or Foundry mode sends away from the vendor's own address now trusts `NODE_EXTRA_CA_CERTS` when the caller passes no fetch, as chat does ([#21244](https://github.com/can1357/oh-my-pi/pull/21244) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.0] - 2026-11-30
 

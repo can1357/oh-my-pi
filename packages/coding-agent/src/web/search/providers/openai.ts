@@ -1,5 +1,7 @@
 import { type Api, type AuthStorage, type Model, withAuth } from "@oh-my-pi/pi-ai";
 import { applySessionHeader } from "@oh-my-pi/pi-ai/providers/inference-headers";
+import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "@oh-my-pi/pi-ai/providers/openai-vendor-model";
+import { vendorRequestFetch } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import { asRecord } from "@oh-my-pi/pi-utils";
 import {
 	type SearchCitation,
@@ -220,6 +222,7 @@ function readResponse(payload: unknown, modelId: string, resultLimit: number): S
 
 /** Execute API-billed web search through the selected OpenAI Responses model. */
 export async function searchOpenAIResponses(params: SearchParams): Promise<SearchResponse> {
+	params = { ...params, model: withOpenAIVendorBaseUrl(params.model) };
 	if (params.modelRegistry.authStorage.keys.source(params.model.provider)?.kind === "oauth") {
 		throw new SearchProviderError(
 			"openai",
@@ -238,7 +241,8 @@ export async function searchOpenAIResponses(params: SearchParams): Promise<Searc
 			headers.set("Authorization", `Bearer ${apiKey}`);
 			headers.set("Content-Type", "application/json");
 			applySessionHeader(headers, params.model.compat, params.sessionId);
-			const response = await (params.fetch ?? fetch)(responsesEndpoint(params.model.baseUrl), {
+			const fetchImpl = vendorRequestFetch(params.fetch, isRedirectedOpenAIModel(params.model));
+			const response = await fetchImpl(responsesEndpoint(params.model.baseUrl), {
 				method: "POST",
 				headers,
 				body: JSON.stringify(body),

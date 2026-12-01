@@ -2,7 +2,10 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { Api, Model, ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { logger } from "@oh-my-pi/pi-utils";
+import { withOfficialVendorEndpoints } from "./helpers";
 import { type Gateway, startGateway } from "./helpers/tai7";
+
+withOfficialVendorEndpoints();
 
 const embeddingModel = (provider: string, id: string, api: Api = "openai-embeddings"): Model<Api> =>
 	buildModel({

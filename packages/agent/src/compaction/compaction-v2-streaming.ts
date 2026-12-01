@@ -25,9 +25,11 @@ import {
 	parseAzureDeploymentNameMap,
 	resolveOpenAIRequestSetup,
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "@oh-my-pi/pi-ai/providers/openai-vendor-model";
 import { captureOpenAIHttpError } from "@oh-my-pi/pi-ai/utils/openai-http";
 import { withResolvedHeaders } from "@oh-my-pi/pi-ai/utils/model-headers";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
+import { vendorRequestFetch } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import { isBedrockOpenAIUrl } from "@oh-my-pi/pi-catalog/hosts";
 import {
 	applyCodexResidencyHeader,
@@ -286,8 +288,11 @@ export async function requestCompactionV2Streaming(
 		codexAccessPrograms?: boolean;
 	},
 ): Promise<CompactionV2Response> {
-	model = await withResolvedHeaders(model, signal);
-	let fetchImpl: FetchImpl = options?.fetch ?? globalThis.fetch;
+	const vendorModel = withOpenAIVendorBaseUrl(model);
+	// Read before the headers are resolved: that returns a copy, which no longer records the rebuild.
+	const redirected = isRedirectedOpenAIModel(vendorModel);
+	model = await withResolvedHeaders(vendorModel, signal);
+	let fetchImpl: FetchImpl = vendorRequestFetch(options?.fetch, redirected, globalThis.fetch);
 	if (isBedrockOpenAIUrl(model.baseUrl)) {
 		({
 			model,

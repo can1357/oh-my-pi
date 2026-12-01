@@ -5,6 +5,9 @@ import type { Api, Context, FetchImpl, Model, ModelSpec } from "@oh-my-pi/pi-ai/
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { USER_AGENT } from "@oh-my-pi/pi-utils";
 import { resolveOpenAIRequestSetup } from "../src/providers/openai-shared";
+import { withOfficialVendorEndpoints } from "./helpers";
+
+withOfficialVendorEndpoints();
 
 const context: Context = { messages: [{ role: "user", content: "ping", timestamp: 0 }] };
 

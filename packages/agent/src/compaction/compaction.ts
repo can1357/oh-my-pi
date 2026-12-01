@@ -34,6 +34,7 @@ import {
 	calculateOpenAIUsageAccounting,
 	resolveOpenAICompatPolicy,
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import { withOpenAIVendorBaseUrl } from "@oh-my-pi/pi-ai/providers/openai-vendor-model";
 import { isSurvivingAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import {
 	stripOpenAIResponsesInternalMetadataForReplay,
@@ -1865,6 +1866,7 @@ export async function compact(
 	signal?: AbortSignal,
 	options?: SummaryOptions,
 ): Promise<CompactionResult> {
+	model = withOpenAIVendorBaseUrl(model);
 	const {
 		firstKeptEntryId,
 		messagesToSummarize,

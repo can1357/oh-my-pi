@@ -18,6 +18,11 @@ import { compareRevision, parseRevision, revisionAtLeast } from "../compat/revis
 import { providerBaseUrl, providerEntries, providerEntry, seedModels } from "../compat/providers";
 import { AmbiguousIdentityError, billingVariantPlain, classifyModel, discoveryVocabulary } from "../compat/taxonomy";
 import {
+	resolveAnthropicVendorBaseUrl,
+	resolveOpenAIVendorBaseUrl,
+	withAnthropicVendorTls,
+} from "../compat/vendor-base-url";
+import {
 	DEFAULT_OPENAI_COMPATIBLE_DISCOVERY_TIMEOUT_MS,
 	fetchOpenAICompatibleModels,
 	type FetchOpenAICompatibleModelsOptions,
@@ -882,14 +887,20 @@ export function umansModelManagerOptions(config?: ProviderConfig): ModelManagerO
 const OPENAI_API_BASE_URL = "https://api.openai.com/v1";
 
 export function openaiModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<Api> {
+	// `OPENAI_BASE_URL` moves the request; the rows keep the provider's address.
+	const baseUrl = config?.baseUrl ?? OPENAI_API_BASE_URL;
+	const discoveryBaseUrl = resolveOpenAIVendorBaseUrl("openai", baseUrl);
 	const options = createOpenAICompatibleModelManagerOptions({
 		api: "openai-responses",
 		providerId: "openai",
 		defaultBaseUrl: OPENAI_API_BASE_URL,
-		config,
+		config: { ...config, baseUrl: discoveryBaseUrl },
 		requireApiKey: true,
 		filterModel: (_entry, model, references) => isLikelyOpenAIResponsesModelId(model.id, references),
-		mapModel: mapWithBundledReference,
+		mapModel:
+			discoveryBaseUrl === baseUrl
+				? mapWithBundledReference
+				: (entry, defaults, reference) => ({ ...mapWithBundledReference(entry, defaults, reference), baseUrl }),
 	});
 	const fetchDiscovered = options.fetchDynamicModels;
 	if (!fetchDiscovered) return options;
@@ -4736,8 +4747,10 @@ export function anthropicModelManagerOptions(config?: ProviderConfig): ModelMana
 	const apiKey = config?.apiKey;
 	// Bundled rows use both `https://api.anthropic.com` and `.../v1`: discovery always hits `/v1/models`
 	// while model rows keep the provider base (#6563).
+	// `ANTHROPIC_BASE_URL`, or Foundry's address, moves the request as it moves chat's.
 	const baseUrl = normalizeAnthropicBaseUrl(config?.baseUrl, ANTHROPIC_BASE_URL);
-	const discoveryBaseUrl = toAnthropicDiscoveryBaseUrl(baseUrl);
+	const requestBaseUrl = resolveAnthropicVendorBaseUrl("anthropic", baseUrl);
+	const discoveryBaseUrl = toAnthropicDiscoveryBaseUrl(requestBaseUrl);
 	return {
 		providerId: "anthropic",
 		modelsDev: {
@@ -4763,7 +4776,7 @@ export function anthropicModelManagerOptions(config?: ProviderConfig): ModelMana
 						provider: "anthropic",
 						baseUrl,
 					}),
-					fetch: config?.fetch,
+					fetch: withAnthropicVendorTls(discoveryFetch(config?.fetch), "anthropic", requestBaseUrl),
 				});
 			},
 		}),

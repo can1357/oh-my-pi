@@ -37,6 +37,12 @@ import {
 	isOfficialAnthropicApiUrl,
 	resolveAnthropicApiVersion,
 } from "@oh-my-pi/pi-catalog/compat/anthropic";
+import {
+	isAnthropicVendorRedirect,
+	resolveAnthropicVendorBaseUrl,
+	vendorRequestFetch,
+	withAnthropicVendorTls,
+} from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import { fallbackCreditTargets } from "@oh-my-pi/pi-catalog/compat/fallback-credit";
 import { parseGitHubCopilotApiKey } from "@oh-my-pi/pi-catalog/wire/github-copilot";
 import { $env } from "@oh-my-pi/pi-utils";
@@ -186,7 +192,10 @@ function resolveSearchEndpoint(
 		};
 	}
 
-	const auth = buildAnthropicAuthConfig(key, model.baseUrl, { isOAuth: model.isOAuth });
+	// Search goes where chat goes: `ANTHROPIC_BASE_URL`, or Foundry's address with its client certificate.
+	const vendorBaseUrl = resolveAnthropicVendorBaseUrl(model.provider, model.baseUrl);
+	const vendorFetch = withAnthropicVendorTls(fetchImpl, model.provider, vendorBaseUrl);
+	const auth = buildAnthropicAuthConfig(key, vendorBaseUrl, { isOAuth: model.isOAuth });
 	// Only Anthropic's own endpoint runs the fallback chain, and only models with
 	// a refusal classifier have targets to fall back to (Haiku 5.5 has none).
 	const serverSideFallback = isOfficialAnthropicApiUrl(auth.baseUrl) && fallbackCreditTargets(model).length > 0;
@@ -213,7 +222,7 @@ function resolveSearchEndpoint(
 		serverSideFallback,
 		// OAuth requests inject the CC billing header (buildSystemBlocks); patch its
 		// cch attestation like the streaming path instead of shipping `cch=00000`.
-		fetch: auth.isOAuth ? wrapFetchForCch(fetchImpl) : fetchImpl,
+		fetch: auth.isOAuth ? wrapFetchForCch(vendorFetch) : vendorFetch,
 	};
 }
 
@@ -458,6 +467,10 @@ export async function searchAnthropic(params: SearchParams): Promise<SearchRespo
 	const accountId = params.authStorage.oauth.identity(params.model.provider, params.sessionId)?.accountId;
 	const parsed = params.parsedQuery ?? parseSearchQuery(params.query);
 	const plan = planQuery(params.query, parsed);
+	const fetchImpl = vendorRequestFetch(
+		params.fetch,
+		isAnthropicVendorRedirect(params.model.provider, params.model.baseUrl),
+	);
 	const response = await withAuth(
 		keyOrResolver,
 		async key => {
@@ -468,7 +481,7 @@ export async function searchAnthropic(params: SearchParams): Promise<SearchRespo
 				configuredHeaders,
 				plan.query,
 				params.sessionId,
-				params.fetch ?? fetch,
+				fetchImpl,
 			);
 			// Mirror the main Messages path: OAuth requests need a Claude-Code-shaped
 			// metadata.user_id (`{session_id, account_uuid?, device_id}`) so the

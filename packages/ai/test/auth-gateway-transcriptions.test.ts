@@ -1,7 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { Api, Model, ModelSpec } from "@oh-my-pi/pi-catalog/types";
+import { withOfficialVendorEndpoints } from "./helpers";
 import { type Gateway, GW_TOKEN, startGateway } from "./helpers/tai7";
+
+withOfficialVendorEndpoints();
 
 const AUDIO = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x01, 0x02, 0x03, 0x04]);
 const UPSTREAM_RESULT = {
