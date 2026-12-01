@@ -178,6 +178,27 @@ describe("python prelude", () => {
 		}
 	});
 
+	it("reads a bridged tool result's fields as attributes and names the fields a missing one could be", async () => {
+		const { output } = await withBridge(
+			[
+				"r = await tool.grep({'pattern': 'x'})",
+				"print(r.text, r['text'], r.details['matchCount'], json.dumps(r, sort_keys=True))",
+				"try:",
+				"    r.hasErrors",
+				"except AttributeError as e:",
+				"    print(e)",
+			].join("\n"),
+			() => ({ text: "a.ts:1:x", details: { matchCount: 1 } }),
+		);
+		expect(output).toBe(
+			[
+				'a.ts:1:x a.ts:1:x 1 {"details": {"matchCount": 1}, "text": "a.ts:1:x"}',
+				"tool result has no 'hasErrors'; it has: text, details",
+				"",
+			].join("\n"),
+		);
+	});
+
 	it("forwards an exact workpool model selector and preserves omission through the real Python bridge", async () => {
 		const { output, requests } = await withBridge(
 			'_ = workpool("scout", model="p/chosen:high")\n_ = workpool("scout")',

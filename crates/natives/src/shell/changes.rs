@@ -73,6 +73,11 @@ impl Tracked {
 		if path.components().any(|part| part.as_os_str() == ".git") {
 			return false;
 		}
+		// Respelled without doubled separators or `.` parts, as the work tree
+		// root is: the ignore matchers strip their root by bytes and panic on
+		// a path they cannot strip it from (`T//repo` under `T/repo`).
+		let path: PathBuf = path.components().collect();
+		let path = path.as_path();
 		let Some(dir) = path.parent() else {
 			return false;
 		};
@@ -233,5 +238,25 @@ mod tests {
 
 		assert_eq!(held, [true, true, true, true, false, false, false, false, false]);
 		assert!(!tracked.holds(&outside.path().join("file.rs")));
+	}
+
+	#[test]
+	fn holds_paths_spelled_with_doubled_separators() {
+		let outside = tempfile::tempdir().expect("temp dir");
+		let root = outside.path().join("repo");
+		let write = |name: &str, content: &str| {
+			let path = root.join(name);
+			std::fs::create_dir_all(path.parent().expect("parent")).expect("directory");
+			std::fs::write(path, content).expect("write");
+		};
+		write(".git/HEAD", "ref: refs/heads/main\n");
+		write(".git/info/exclude", "scratch/\n");
+		// `${TMPDIR}/repo` where TMPDIR ends in `/`, as on macOS.
+		let spelled =
+			|name: &str| PathBuf::from(format!("{}//repo/{name}", outside.path().display()));
+
+		let mut tracked = Tracked::default();
+		assert!(tracked.holds(&spelled("dst/sub/a")));
+		assert!(!tracked.holds(&spelled("scratch/notes.md")));
 	}
 }
