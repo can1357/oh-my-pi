@@ -61,6 +61,11 @@ const EVAL_LANGUAGES: Record<EvalLanguageToken, { runtime: string; name: string 
 	js: { runtime: '"js": Bun', name: "JavaScript" },
 };
 
+/** Whether a cell of the call read the session archive: the `archive` prelude leaves a status event per call. */
+function readsArchive(details: EvalToolDetails | undefined): boolean {
+	return details?.cells?.some(cell => cell.statusEvents?.some(event => event.op === "archive")) ?? false;
+}
+
 /** Join names as an English "or" list: ["A"]→"A", ["A","B"]→"A or B", 3+→"A, B, or C". */
 function joinWithOr(items: readonly string[]): string {
 	if (items.length <= 1) return items[0] ?? "";
@@ -83,12 +88,12 @@ function evalTimeoutSchema(maxTimeout?: number) {
 	const { min, max } = TOOL_TIMEOUTS.eval;
 	// The deadline an omitted `timeout` resolves to, after any configured ceiling.
 	const defaultTimeout = clampTimeout("eval", undefined, maxTimeout);
-	const configured =
+	const disabled =
 		maxTimeout !== undefined && maxTimeout > 0
-			? ` Configured tools.maxTimeout: ${maxTimeout}s (effective ceiling ${clampTimeout("eval", max, maxTimeout)}s).`
-			: "";
+			? `0 means the ceiling. Configured tools.maxTimeout: ${maxTimeout}s (effective ceiling ${clampTimeout("eval", max, maxTimeout)}s).`
+			: "0 disables it.";
 	return type("number").describe(
-		`Cell deadline in seconds (default ${defaultTimeout}); nonzero values clamp to ${min}–${max}; 0 disables it.${configured}`,
+		`Cell deadline in seconds (default ${defaultTimeout}); nonzero values clamp to ${min}–${max}; ${disabled}`,
 	);
 }
 
@@ -347,7 +352,13 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		return shapeToolResult(
 			this.session,
 			toolCallId,
-			{ tool: "eval", command: params.code, source: params.code, exitCode: result.isError ? 1 : 0 },
+			{
+				tool: "eval",
+				command: params.code,
+				source: params.code,
+				exitCode: result.isError ? 1 : 0,
+				archive: readsArchive(result.details),
+			},
 			result,
 			signal,
 			{ dropTruncation: true },
@@ -373,8 +384,12 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		const excludeWebP = webpExclusionForModel(session.getActiveModel?.());
 		const language: EvalLanguage = params.language === "py" ? "python" : params.language;
 		// Bound backend discovery by the cell timeout too: a hung probe would otherwise wedge the turn (#9466).
+		// `timeout: 0` disables the deadline unless a positive `tools.maxTimeout` caps it (#21164).
+		const maxTimeout = cfgToolsMaxTimeout.get(session.settings);
 		const timeoutSec =
-			params.timeout === 0 ? 0 : clampTimeout("eval", params.timeout, cfgToolsMaxTimeout.get(session.settings));
+			params.timeout === 0 && !(maxTimeout > 0)
+				? 0
+				: clampTimeout("eval", params.timeout === 0 ? maxTimeout : params.timeout, maxTimeout);
 		const notice =
 			params.timeout !== undefined && params.timeout !== timeoutSec
 				? formatTimeoutClampNotice(params.timeout, timeoutSec)

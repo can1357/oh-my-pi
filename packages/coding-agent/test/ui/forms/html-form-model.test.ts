@@ -48,6 +48,45 @@ const textarea = `<form><label>Notes <textarea name="notes"></textarea></label><
 const twoFields = `<form><label>A <input name="a"></label><label>B <input name="b"></label></form>`;
 
 describe("html form model", () => {
+	describe("actions beside Cancel and Submit", () => {
+		/** A form with a required name and a Decline action, its keys on the Submit row. */
+		function onSubmitRow() {
+			const onAction = vi.fn();
+			const onCancel = vi.fn();
+			const onSubmit = vi.fn<(data: HtmlFormData, notes: OptionNote[]) => void>();
+			const model = new HtmlFormModel(
+				parseHtmlForm(`<form><label>Name <input name="name" required></label></form>`),
+				{ onSubmit, onCancel, onAction },
+				{ actions: [{ id: "decline", label: "Decline" }] },
+			);
+			const press = (...keys: string[]): void => {
+				for (const key of keys) model.key(keyEvent(key));
+			};
+			press("tab");
+			return { model, press, onAction, onCancel, onSubmit };
+		}
+
+		it("ends once however it ends: a repeated Enter or a later Cancel reports nothing more", () => {
+			const declined = onSubmitRow();
+			declined.press("right", "enter", "enter", "right", "enter"); // Decline twice, then Cancel
+			expect(declined.onAction.mock.calls).toEqual([["decline"]]);
+			expect(declined.onCancel).not.toHaveBeenCalled();
+
+			const submitted = onSubmitRow();
+			submitted.press("enter");
+			submitted.model.action("cancel", "actions/cancel");
+			expect(submitted.onSubmit).toHaveBeenCalledTimes(1);
+			expect(submitted.onCancel).not.toHaveBeenCalled();
+		});
+
+		it("forgets the pick when focus leaves the Submit row, so Enter there submits again", () => {
+			const { press, onAction, onSubmit } = onSubmitRow();
+			press("right", "shift+tab", ..."ada", "tab", "enter");
+			expect(onSubmit).toHaveBeenCalledWith({ name: "ada" }, []);
+			expect(onAction).not.toHaveBeenCalled();
+		});
+	});
+
 	it("flags rule breaks without blocking Submit, an empty required field once passed over", () => {
 		const { model, press, onSubmit } = dialog(`<form>
 <label>Name <input name="name" required></label>

@@ -42,6 +42,7 @@ import {
 	resolveAutoBackgroundWaitMs,
 } from "../async";
 import { shellChangeSnapshots } from "../commit/selective/journal";
+import { BashRunAccess } from "./bash-access";
 import { type BoardEntry, registerOnBoard } from "../daemon/client";
 import { applyDirenvPreflight, type BashResult, executeBash, sessionShellEnv } from "../exec/bash-executor";
 import { BASH_SESSION_ENV, bashSessionTag } from "../exec/session-processes";
@@ -527,7 +528,7 @@ function resolveBashPatternDecision(
 	return { kind: "unmatched" };
 }
 
-const BASH_TIMEOUT_DESCRIPTION = `timeout in seconds; 0 disables the command deadline; nonzero values are clamped to ${TOOL_TIMEOUTS.bash.min}-${TOOL_TIMEOUTS.bash.max}`;
+const BASH_TIMEOUT_DESCRIPTION = `timeout in seconds; 0 disables the command deadline unless tools.maxTimeout caps it; nonzero values are clamped to ${TOOL_TIMEOUTS.bash.min}-${TOOL_TIMEOUTS.bash.max}`;
 
 // Blank stays valid: some tool-call layers spell an unset field as "".
 const SERVICE_NAME = type(/^(?:\s*|[A-Za-z0-9][A-Za-z0-9._-]{0,47})$/).describe(
@@ -1139,15 +1140,23 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 	 */
 	#urlFilesystem(
 		signal: AbortSignal | undefined,
-		options: Omit<InternalUrlFilesystemOptions, "context">,
+		options: Omit<InternalUrlFilesystemOptions, "context" | "onFileChange" | "onAccess">,
+		access?: BashRunAccess,
 	): InternalUrlFilesystem {
+		const recordFileChange = this.session.recordFileChange;
 		return new InternalUrlFilesystem({
 			...options,
 			context: sessionResolveContext(this.session, { signal }),
-			// What the command's builtins and redirections write is journaled like an edit tool's write.
+			// What the command's builtins and redirections write is journaled like an edit tool's write,
+			// and shown on the run's card as one.
 			onFileChange:
-				this.session.recordFileChange &&
-				(change => this.session.recordFileChange?.({ tool: "bash", ...shellChangeSnapshots(change) })),
+				recordFileChange || access
+					? change => {
+							access?.change(change);
+							recordFileChange?.({ tool: "bash", ...shellChangeSnapshots(change) });
+						}
+					: undefined,
+			onAccess: access && (kind => access.note(kind)),
 		});
 	}
 
@@ -1380,6 +1389,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			toolCallId?: string;
 			/** Tool command dispatches of the run, in invocation order. */
 			toolCommands?: readonly ToolCommandDispatch[];
+			/** What the run did through the embedded shell's filesystem. */
+			access?: BashRunAccess;
 		},
 	): Promise<AgentToolResult<BashToolDetails>> {
 		const exitCode = result.exitCode;
@@ -1436,6 +1447,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		}
 		if (options.replies?.length) details.replies = [...options.replies];
 		if (options.toolCommands?.length) details.toolCommands = [...options.toolCommands];
+		if (options.access) Object.assign(details, options.access.details(options.toolCommands));
 		if (shaped?.spotlight) details.spotlight = shaped.spotlight;
 		// Native history is bounded; retain it whole so persisted calls remain replayable.
 		const trace = "trace" in result ? result.trace : undefined;
@@ -1638,6 +1650,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const notices = [...(options.notices ?? [])];
 		const replies: string[] = [];
 		const toolCommandRecorder = new ToolCommandRecorder();
+		const access = new BashRunAccess();
 		// The run's live trace; cleared once the result carries the final bounded snapshot.
 		let liveTrace: ShellTrace | undefined;
 		// While the call waits on the run, every frame of its card carries the replies so far and the
@@ -1645,7 +1658,11 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// Every frame of a live run carries its latest trace and its tool command dispatches so far.
 		const withReplies = (details: BashProgressDetails): BashProgressDetails => {
 			const withTrace = liveTrace && details.trace === undefined ? { ...details, trace: liveTrace } : details;
-			const withCommands = { ...withTrace, ...toolCommandRecorder.details() };
+			const withCommands = {
+				...withTrace,
+				...toolCommandRecorder.details(),
+				...(withTrace.access === undefined ? access.access(toolCommandRecorder.list()) : {}),
+			};
 			return !backgrounded && replies.length > 0 ? { ...withCommands, replies: [...replies] } : withCommands;
 		};
 		// Replies reach the user only while the call waits on the run: once it returns, nothing draws them.
@@ -1726,12 +1743,16 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						gitGuard: cfgBashGitGuard.get(this.session.settings),
 						ovnfs: ovnfsCommand(this.session.settings),
 						// Bound to the job's own signal: the job outlives the call that started it.
-						filesystem: this.#urlFilesystem(runSignal, {
-							tier: options.approvalTier,
-							onReply,
-							onWrite: noticeUrlWrites(notices),
-							toolCallId: options.toolCallId,
-						}).shellFilesystem(),
+						filesystem: this.#urlFilesystem(
+							runSignal,
+							{
+								tier: options.approvalTier,
+								onReply,
+								onWrite: noticeUrlWrites(notices),
+								toolCallId: options.toolCallId,
+							},
+							access,
+						).shellFilesystem(),
 						speech: sessionShellSpeech(this.session),
 						commands: this.#shellCommands(options.toolCommands, {
 							toolCallId: options.toolCallId,
@@ -1787,6 +1808,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						replies: backgrounded ? undefined : replies,
 						toolCallId: options.toolCallId,
 						toolCommands: toolCommandRecorder.list(),
+						access,
 					});
 					const finalText = this.#extractTextResult(finalResult);
 					latestText = finalText;
@@ -2130,10 +2152,13 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 
 		// A timeout of 0 is an explicit long-running-command contract: the user
 		// must still cancel the call or job, but OMP does not impose a deadline.
+		// A positive `tools.maxTimeout` caps it like any other value (#21164).
 		const requestedTimeoutSec = rawTimeout ?? 300;
-		const timeoutDisabled = requestedTimeoutSec === 0;
 		const maxTimeout = cfgToolsMaxTimeout.get(this.session.settings);
-		const timeoutSec = timeoutDisabled ? undefined : clampTimeout("bash", requestedTimeoutSec, maxTimeout);
+		const timeoutDisabled = requestedTimeoutSec === 0 && !(maxTimeout > 0);
+		const timeoutSec = timeoutDisabled
+			? undefined
+			: clampTimeout("bash", requestedTimeoutSec === 0 ? maxTimeout : requestedTimeoutSec, maxTimeout);
 		const timeoutMs = timeoutSec === undefined ? undefined : timeoutSec * 1000;
 		if (timeoutSec !== undefined && timeoutSec !== requestedTimeoutSec) {
 			pendingNotices.push(formatTimeoutClampNotice(requestedTimeoutSec, timeoutSec));
@@ -2595,6 +2620,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// Each frame of the card repeats the latest preview with the replies so far; the transcript draws the new ones.
 		const replies: string[] = [];
 		const toolCommandRecorder = new ToolCommandRecorder();
+		const access = new BashRunAccess();
 		let preview = "";
 		let trace: ShellTrace | undefined;
 		const emitFrame = onUpdate
@@ -2605,6 +2631,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							...(replies.length > 0 ? { replies: [...replies] } : {}),
 							...(trace ? { trace } : {}),
 							...toolCommandRecorder.details(),
+							...access.access(toolCommandRecorder.list()),
 						},
 					})
 			: undefined;
@@ -2631,15 +2658,19 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					signal,
 					gitGuard: cfgBashGitGuard.get(this.session.settings),
 					ovnfs: ovnfsCommand(this.session.settings),
-					filesystem: this.#urlFilesystem(signal, {
-						tier: approvalTier,
-						onReply: text => {
-							replies.push(text);
-							emitFrame?.();
+					filesystem: this.#urlFilesystem(
+						signal,
+						{
+							tier: approvalTier,
+							onReply: text => {
+								replies.push(text);
+								emitFrame?.();
+							},
+							onWrite: noticeUrlWrites(pendingNotices),
+							toolCallId,
 						},
-						onWrite: noticeUrlWrites(pendingNotices),
-						toolCallId,
-					}).shellFilesystem(),
+						access,
+					).shellFilesystem(),
 					speech: sessionShellSpeech(this.session),
 					// The call is the run here: a tool command's approval prompt blocks it until answered.
 					commands: this.#shellCommands(toolCommandNameList, {
@@ -2696,6 +2727,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			replies,
 			toolCommands: toolCommandRecorder.list(),
 			toolCallId,
+			access,
 		});
 	}
 }

@@ -5721,7 +5721,7 @@ impl<'a> LineReader<'a> {
 		// SIGBUS and kills the host. Provider files and non-regular host files
 		// (pipes, process substitution) stream.
 		#[cfg(unix)]
-		if !unbuffered && file.native().is_some() && file.metadata().is_ok_and(|meta| meta.is_file()) {
+		if !unbuffered && file.is_native() && file.metadata().is_ok_and(|meta| meta.is_file()) {
 			return line_reader_slice_input(file, separator);
 		}
 

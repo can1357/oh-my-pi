@@ -1,9 +1,10 @@
 use syntect::parsing::{SyntaxDefinition, SyntaxSet};
 
-/// Grammars shared with Stencil's highlighter (`stencil/crates/highlight/src/syntaxes`),
-/// added after bat's set. Each wins every lookup by name or extension it shares
-/// with one of bat's. The name is the fallback for a grammar without a `name:`
-/// key (`CMakeCommands`, which `CMake` links by scope).
+/// Grammars shared with Stencil's highlighter
+/// (`stencil/crates/highlight/src/syntaxes`), added after bat's set. Each wins
+/// every lookup by name or extension it shares with one of bat's. The name is
+/// the fallback for a grammar without a `name:` key (`CMakeCommands`, which
+/// `CMake` links by scope).
 const EXTRA_SYNTAXES: &[(&str, &str)] = &[
 	("ARM64 Assembly", include_str!("ARM64Assembly.sublime-syntax")),
 	("Astro", include_str!("Astro.sublime-syntax")),
