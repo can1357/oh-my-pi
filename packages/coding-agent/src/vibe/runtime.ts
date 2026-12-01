@@ -1297,6 +1297,7 @@ export class VibeSessionRegistry {
 			id: record.id,
 			taskDepth: session.taskDepth ?? 0,
 			detached: true,
+			disableAgySubagent: true,
 			modelOverride: record.modelOverride,
 			modelRole: record.modelRole,
 			parentActiveModelPattern: session.getActiveModelString?.(),
