@@ -256,6 +256,7 @@ function createHandlerUIContext(
 ): ExtensionUIContext {
 	const askDialog = ui.askDialog;
 	const formDialog = ui.formDialog;
+	const declinableFormDialog = ui.declinableFormDialog;
 	const approve = ui.approve;
 	const runDialog = async <T>(dialog: () => Promise<T>): Promise<T> => {
 		timeoutBudget?.pause();
@@ -279,6 +280,10 @@ function createHandlerUIContext(
 		formDialog: formDialog
 			? (html, dialogOptions) =>
 					runDialog(() => formDialog.call(ui, html, attachHandlerSignal(dialogOptions, handlerSignal)))
+			: undefined,
+		declinableFormDialog: declinableFormDialog
+			? (html, dialogOptions) =>
+					runDialog(() => declinableFormDialog.call(ui, html, attachHandlerSignal(dialogOptions, handlerSignal)))
 			: undefined,
 		approve: approve
 			? (prompt, dialogOptions) =>
@@ -311,7 +316,15 @@ function createHandlerUIContext(
 			runDialog(() => ui.editor(title, prefill, attachHandlerSignal(dialogOptions, handlerSignal), editorOptions)),
 	} satisfies Pick<
 		ExtensionUIContext,
-		"select" | "confirm" | "input" | "askDialog" | "formDialog" | "approve" | "custom" | "editor"
+		| "select"
+		| "confirm"
+		| "input"
+		| "askDialog"
+		| "formDialog"
+		| "declinableFormDialog"
+		| "approve"
+		| "custom"
+		| "editor"
 	>;
 	const delegatedMethods = new Map<PropertyKey, unknown>();
 
@@ -2196,6 +2209,11 @@ export class ExtensionRunner {
 			setTimeout: (callback, ms, ...args) => this.#managedTimers.setTimeout(callback, ms, ...args),
 			clearTimer: timer => this.#managedTimers.clear(timer),
 			addAdditionalContext: delegation?.context?.addAdditionalContext,
+			toolContext: delegation?.context && {
+				ui: delegation.context.ui,
+				hasUI: delegation.context.hasUI,
+				toolCall: delegation.context.toolCall,
+			},
 			invokeTool:
 				delegation !== undefined && this.hasNativeTool(delegation.toolName)
 					? (params, options) =>
