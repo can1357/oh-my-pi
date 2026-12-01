@@ -304,6 +304,19 @@ describe("ensureSharedBrowser", () => {
 		await endpoint.lease.release();
 	});
 
+	it("drops the daemon lease when the open is aborted while a fresh Chrome's endpoint stays silent", async () => {
+		stub.launch = () => ({ readyMatch: devtools(9170), pids: [9191] });
+		const controller = new AbortController();
+		spyOn(attach, "probeCdpStatus").mockImplementation(async () => {
+			controller.abort();
+			return null;
+		});
+
+		await expect(ensureSharedBrowser({ projectDir, headless: true, signal: controller.signal })).rejects.toThrow();
+
+		expect(stub.leases.size).toBe(0);
+	});
+
 	it("reports that Chrome exited, not that it was silent, when it dies after printing its DevTools endpoint", async () => {
 		stub.launch = () => ({ readyMatch: devtools(9160), pids: [8181] });
 		spyOn(attach, "probeCdpStatus").mockImplementation(async () => {

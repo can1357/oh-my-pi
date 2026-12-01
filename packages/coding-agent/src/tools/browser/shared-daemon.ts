@@ -204,7 +204,15 @@ async function openShared(
 	const lease = new UnitLease(client, request, opened);
 	const unit = lease.unit;
 	const wsEndpoint = wsEndpointOf(unit);
-	if (wsEndpoint && (await endpointAnswers(client, unit, wsEndpoint, opened.created, signal))) {
+	let answers: boolean;
+	try {
+		answers = wsEndpoint !== undefined && (await endpointAnswers(client, unit, wsEndpoint, opened.created, signal));
+	} catch (error) {
+		// An abort mid-wait must not leave the lease holding the shared Chrome past its idle policy.
+		await lease.release();
+		throw error;
+	}
+	if (wsEndpoint && answers) {
 		return { wsEndpoint, pid: unit.pids[0], daemonName: request.key, projectDir, lease };
 	}
 	await lease.release();
