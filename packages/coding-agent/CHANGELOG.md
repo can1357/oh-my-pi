@@ -2,9 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- MCP form elicitation labels an enum's choices with the `enumNames` a server pairs with its `enum` ("Allow once" instead of `ALLOW_ONCE`), and draws a server's Markdown `message` as emphasis and code instead of showing its `**` and backticks ([#21195](https://github.com/can1357/oh-my-pi/pull/21195) by [@akainth015](https://github.com/akainth015))
+
 ### Fixed
 
 - Sessions without an agent id no longer see other agents' evicted background-job records ([#21268](https://github.com/can1357/oh-my-pi/pull/21268) by [@eggpeat](https://github.com/eggpeat)).
+- Bash `pkill -f .` is refused also while a zombie or a process with an empty command line is in view, instead of signalling every other process ([#21318](https://github.com/can1357/oh-my-pi/pull/21318) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.1] - 2026-12-01
 
@@ -47,8 +52,6 @@
 - `task` results include `model` and `fallback` attributes ([#16017](https://github.com/can1357/oh-my-pi/issues/16017))
 - Added a terminal notification when a plan is ready for approval (controlled by `completion.notify`) ([#7724](https://github.com/can1357/oh-my-pi/issues/7724))
 - MCP servers can ask you questions during tool calls, `mcp://` reads and prompt commands, shown as a form you can submit, decline or cancel ([#20270](https://github.com/can1357/oh-my-pi/pull/20270) by [@ilayu-blip](https://github.com/ilayu-blip))
-- MCP form elicitation labels an enum's choices with the `enumNames` a server pairs with its `enum`, so the spec's legacy titled enums read "Allow once" instead of `ALLOW_ONCE`
-- MCP form elicitation draws a server's Markdown `message` as the form's emphasis and code, as Google's approval-dialog guidance asks, instead of showing its `**` and backticks
 - Session reports and toggles (such as `/tools`, `/context`, `/stats` and `/fast`) now run against a focused subagent instead of being refused. Sent to a headless subagent, they run against its session without using a model turn
 
 ### Changed
@@ -98,7 +101,6 @@
 - Documentation: removed the defunct `PI_TUI_TSP_RECORD` variable, corrected `browser.freezeOnTurnEnd`, and clarified that the checkpoint tool marks a conversation checkpoint, not a Git one ([#21095](https://github.com/can1357/oh-my-pi/issues/21095), [#21098](https://github.com/can1357/oh-my-pi/issues/21098), [#20230](https://github.com/can1357/oh-my-pi/issues/20230), [#20404](https://github.com/can1357/oh-my-pi/pull/20404) by [@JamieJ5926](https://github.com/JamieJ5926))
 - `edit` is more robust with deletions, blank lines, multi-file parse failures, empty Replace Block bodies and slightly malformed edits, and gives clearer errors
 - Bash `pgrep`/`pkill`/`pidwait` use POSIX extended regex, and `pkill` refuses overly broad signals
-- Bash `pkill -f .` is refused also while a zombie or a process with an empty command line is in view, instead of signalling every other process ([#21318](https://github.com/can1357/oh-my-pi/pull/21318) by [@sjawhar](https://github.com/sjawhar))
 - `--restore` and `/restart` no longer re-run interrupted tool calls, and only restart subagents from the last run ([#16868](https://github.com/can1357/oh-my-pi/issues/16868))
 - Claude `reasoning_extraction` refusals are retried for unrecognized Claude model ids, including in resumed sessions ([#21172](https://github.com/can1357/oh-my-pi/issues/21172), [#21113](https://github.com/can1357/oh-my-pi/pull/21113) by [@Mannan-Goyal](https://github.com/Mannan-Goyal))
 - Long advisor reviews stay within the advisor model's context window
