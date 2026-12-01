@@ -1120,16 +1120,17 @@ mod tests {
 	/// of `::foreign_owner::` selects them.
 	mod foreign_owner {
 		use super::*;
+		use crate::rsync::paths::test_support::{ANOTHER_USER, can_give_files_away};
 
 		/// As root, symlinks owned by another user are untrusted: one on the way to
 		/// the destination does not matter (upstream starts at the destination), one
 		/// inside the backup path is refused.
 		#[test]
 		fn relative_backup_dir_walk_refuses_another_users_symlink() {
-			if !crate::rsync::paths::can_give_files_away("relative_backup_dir_walk_refuses_another_users_symlink") {
+			if !can_give_files_away("relative_backup_dir_walk_refuses_another_users_symlink") {
 				return;
 			}
-			let another = Some(crate::rsync::paths::ANOTHER_USER);
+			let another = Some(ANOTHER_USER);
 			let base = tempfile::tempdir().unwrap();
 			let base = std::fs::canonicalize(base.path()).unwrap();
 			let dest = base.join("dest");
