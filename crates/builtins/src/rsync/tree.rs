@@ -853,7 +853,7 @@ impl Tree {
 						}
 						let path = self.inner.root.join(OsStr::from_bytes(at.name.as_bytes()));
 						sys::bind_socket_at(at.dir.fd(), &at.name, &path)?;
-						chmod_nofollow(at.dir.fd(), &at.name, perm, false)?;
+						chmod_nofollow(at.dir.fd(), &at.name, perm, SymlinkLeaf::Refuse)?;
 					}
 				},
 				NodeKind::CharDevice(rdev) => {
@@ -882,7 +882,7 @@ impl Tree {
 		let current = sys::st_mode(&st) & 0o7777;
 		let wanted = (current & 0o7000) | (mode & 0o777 & !mask);
 		if current != wanted {
-			let _ = chmod_nofollow(at.dir.fd(), &at.name, wanted, false);
+			let _ = chmod_nofollow(at.dir.fd(), &at.name, wanted, SymlinkLeaf::Refuse);
 		}
 	}
 
@@ -944,25 +944,28 @@ impl Tree {
 	/// its place (a `-K` directory symlink, or one swapped in) is refused with
 	/// `ELOOP` and never followed, as upstream's `do_chmod_atfd` refuses it.
 	pub(crate) fn chmod(&self, rel: &Path, mode: u32) -> io::Result<()> {
-		self.set_mode(rel, mode, false)
+		self.set_mode(rel, mode, SymlinkLeaf::Refuse)
 	}
 
 	/// Sets the permission bits of the symlink `rel` itself (upstream's
 	/// `lchmod`); `EOPNOTSUPP` where the platform cannot (Linux).
 	pub(crate) fn lchmod(&self, rel: &Path, mode: u32) -> io::Result<()> {
-		self.set_mode(rel, mode, true)
+		self.set_mode(rel, mode, SymlinkLeaf::Lchmod)
 	}
 
-	/// [`Self::chmod`], or [`Self::lchmod`] when `link`.
-	fn set_mode(&self, rel: &Path, mode: u32, link: bool) -> io::Result<()> {
+	/// [`Self::chmod`] or [`Self::lchmod`], as `leaf` says.
+	fn set_mode(&self, rel: &Path, mode: u32, leaf: SymlinkLeaf) -> io::Result<()> {
 		#[cfg(unix)]
 		if let Some(root) = self.native_root() {
 			let at = self.locate(root, rel)?;
-			return chmod_nofollow(at.dir.fd(), &at.name, mode & 0o7777, link);
+			return chmod_nofollow(at.dir.fd(), &at.name, mode & 0o7777, leaf);
 		}
 		let path = self.path_of(rel)?;
 		if self.inner.fs.symlink_metadata(&path)?.is_symlink() {
-			return Err(if link { err::unsupported() } else { err::looped() });
+			return Err(match leaf {
+				SymlinkLeaf::Refuse => err::looped(),
+				SymlinkLeaf::Lchmod => err::unsupported(),
+			});
 		}
 		self.inner.fs.set_permissions(&path, Permissions::from_mode(mode & 0o7777))
 	}
@@ -1218,8 +1221,17 @@ impl Tree {
 	}
 }
 
+/// What a mode change does with a symlink in the entry's place.
+#[derive(Clone, Copy)]
+enum SymlinkLeaf {
+	/// Refuses it with `ELOOP` (upstream's `do_chmod_atfd`).
+	Refuse,
+	/// Changes the symlink's own mode (upstream's `lchmod`).
+	Lchmod,
+}
+
 /// chmod of `dir/name` that never follows a final symlink. A symlink there is
-/// changed itself with `fchmodat(AT_SYMLINK_NOFOLLOW)` when `link` (lchmod;
+/// changed itself with `fchmodat(AT_SYMLINK_NOFOLLOW)` under `Lchmod` (lchmod;
 /// `EOPNOTSUPP` where the platform cannot) and refused with `ELOOP`
 /// otherwise, as upstream's `do_fchmodat_nofollow` refuses it. A regular
 /// file, directory, or (on Linux) FIFO is pinned with `O_NOFOLLOW` and
@@ -1227,13 +1239,13 @@ impl Tree {
 /// `fchmodat(AT_SYMLINK_NOFOLLOW)`. On macOS a FIFO is never opened (that
 /// would make us a reader); an ungrantable setgid is retried without it.
 #[cfg(unix)]
-fn chmod_nofollow(dir: BorrowedFd<'_>, name: &std::ffi::CStr, mode: u32, link: bool) -> io::Result<()> {
+fn chmod_nofollow(dir: BorrowedFd<'_>, name: &std::ffi::CStr, mode: u32, leaf: SymlinkLeaf) -> io::Result<()> {
 	let st = sys::fstatat(Some(dir), name, true)?;
 	if sys::is_lnk(&st) {
-		if !link {
-			return Err(err::looped());
-		}
-		return sys::fchmodat(Some(dir), name, mode, true);
+		return match leaf {
+			SymlinkLeaf::Refuse => Err(err::looped()),
+			SymlinkLeaf::Lchmod => sys::fchmodat(Some(dir), name, mode, true),
+		};
 	}
 	let fifo = sys::is_fifo(&st);
 	if sys::is_reg(&st) || sys::is_dir(&st) || fifo {
