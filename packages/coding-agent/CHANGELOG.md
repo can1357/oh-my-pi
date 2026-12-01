@@ -9,6 +9,7 @@
 - Bash transcripts also highlight single-line JSON objects and arrays at the start of otherwise unrecognized output rows, leaving any trailing text plain ([#21068](https://github.com/can1357/oh-my-pi/pull/21068) by [@JustasMasiulis](https://github.com/JustasMasiulis))
 - Batched LSP calls in Bash highlight code excerpts and hover signatures without coloring line numbers or notices ([#21068](https://github.com/can1357/oh-my-pi/pull/21068) by [@JustasMasiulis](https://github.com/JustasMasiulis))
 - `!` commands run by the embedded shell keep a trace of which command wrote which output in the session, used only to highlight it after a reload ([#21299](https://github.com/can1357/oh-my-pi/pull/21299))
+- Bash transcripts highlight more pipelines: byte cuts with `head -c`, PR and issue bodies printed through `jq` or `gh` filters, `egrep`/`fgrep` and long `grep` options, filtered patch files, and a later `grep` that reads its own file; a reshaping stage such as `awk` or `tr` no longer lends a file's language to numbered rows ([#21330](https://github.com/can1357/oh-my-pi/pull/21330))
 
 ### Fixed
 

@@ -126,68 +126,82 @@ const LANG: &[(&str, &str)] = &[
 /// [`PATTERN_FLAGS`] supplies it (or `rg --files` lists files).
 const PATTERN_FIRST: &[&str] = &["grep", "egrep", "fgrep", "rg"];
 const PATTERN_FLAGS: &[&str] = &["-e", "-f", "--regexp", "--file", "--files"];
-/// A first stage that prints a file's content (some token weighs for one of
-/// these) lends its language to numbered rows.
-const READER_FORMATS: &[&str] = &["file", "rows", "diff", "patch-rows", "json"];
+/// A search flag whose value is the next word: a pattern, a pattern file, a
+/// glob or a file type, never a file to read.
+const SEARCH_VALUE_FLAGS: &[&str] =
+	&["-e", "-f", "--regexp", "--file", "-g", "--glob", "-t", "--type", "-T", "--type-not"];
+/// Source formats that print a file's content: only these lend their language
+/// to numbered rows (`git diff -- a.ts | grep -n x` numbers patch rows).
+const READS: &[&str] = &["file", "rows", "numbered", "json", "markdown"];
+
+/// What a downstream stage does to the rows it receives, in tie-break order
+/// (`destroy` wins ties): pass them on, keep a subset, number them, keep each
+/// row's start, keep a patch's or numbered rows past group separators, print
+/// a format of its own, or reshape them (plain: the language goes too).
+const TRANSFORMS: [&str; 7] =
+	["destroy", "keep", "select", "number", "cutstart", "context", "source"];
+const T: usize = TRANSFORMS.len();
 
 /// Commands whose first word after global options is a subcommand.
-const SUBCOMMANDS: &[&str] = &["git", "gh", "npm", "cargo", "bun", "docker", "kubectl"];
+const SUBCOMMANDS: &[&str] = &["git", "gh", "cargo"];
 
 /// Token → per-format weight, in [`FORMATS`] order.
-static WEIGHTS: LazyLock<Weights> = LazyLock::new(|| {
-	let mut w = Weights { index: hashbrown::HashMap::new(), rows: Vec::new(), reads: Vec::new() };
-	for line in include_str!("format.weights").lines() {
-		let line = line.split('#').next().unwrap_or("").trim();
-		let mut parts = line.split_whitespace();
-		let (Some(tok), Some(fmt), Some(val)) = (parts.next(), parts.next(), parts.next()) else {
-			continue;
-		};
-		// `quiet` (prints nothing) is read by the whole-command reference model
-		// only; a pipeline that prints is never quiet.
-		if fmt == "quiet" {
-			continue;
-		}
-		let index = FORMATS
-			.iter()
-			.position(|f| *f == fmt)
-			.unwrap_or_else(|| panic!("format.weights: unknown format `{fmt}` in `{line}`"));
-		let val: f32 = val.parse().expect("format.weights: numeric weight");
-		// `a|b` after the last `:` (else the `=`) lists spellings of one weight.
-		let split = tok
-			.rfind(':')
-			.or_else(|| tok.find('='))
-			.map_or(0, |i| i + 1);
-		let (prefix, spellings) = tok.split_at(split);
-		for spelling in spellings.split('|') {
-			let key = format!("{prefix}{spelling}").into_boxed_str();
-			let next = u16::try_from(w.rows.len()).expect("format.weights: under 65536 tokens");
-			let row = *w.index.entry(key).or_insert(next);
-			if row == next {
-				w.rows.push([0.0; N]);
-			}
-			w.rows[row as usize][index] += val;
-		}
-	}
-	let readers: Vec<usize> = READER_FORMATS
-		.iter()
-		.map(|f| FORMATS.iter().position(|x| x == f).expect("reader format"))
-		.collect();
-	w.reads = w
-		.rows
-		.iter()
-		.map(|row| readers.iter().any(|&i| row[i] > 0.0))
-		.collect();
-	w
+static WEIGHTS: LazyLock<Weights<N>> =
+	LazyLock::new(|| Weights::load(include_str!("format.weights"), &FORMATS, "format.weights"));
+
+/// Token → per-transform weight of a downstream stage, in [`TRANSFORMS`] order.
+static TRANSFORM_WEIGHTS: LazyLock<Weights<T>> = LazyLock::new(|| {
+	Weights::load(include_str!("format.transforms"), &TRANSFORMS, "format.transforms")
 });
 
-/// The weights, interned: token → row of per-format weights, in [`FORMATS`]
+/// A weight table, interned: token → row of per-class weights, in `classes`
 /// order.
-struct Weights {
+struct Weights<const K: usize> {
 	index: hashbrown::HashMap<Box<str>, u16>,
-	rows:  Vec<[f32; N]>,
-	/// The row weighs for a format that prints a file's content
-	/// ([`READER_FORMATS`]).
-	reads: Vec<bool>,
+	rows:  Vec<[f32; K]>,
+}
+
+impl<const K: usize> Weights<K> {
+	/// `token class weight` rows; `a|b` after the token's last `:` (else its
+	/// `=`) lists spellings of one weight, and rows of one token add up.
+	fn load(text: &str, classes: &[&str; K], name: &str) -> Self {
+		let mut w = Self { index: hashbrown::HashMap::new(), rows: Vec::new() };
+		for line in text.lines() {
+			let line = line.split('#').next().unwrap_or("").trim();
+			let mut parts = line.split_whitespace();
+			let (Some(tok), Some(class), Some(val)) = (parts.next(), parts.next(), parts.next())
+			else {
+				continue;
+			};
+			// `quiet` (prints nothing) is read by the whole-command reference
+			// model only; a pipeline that prints is never quiet.
+			if class == "quiet" {
+				continue;
+			}
+			let index = classes
+				.iter()
+				.position(|c| *c == class)
+				.unwrap_or_else(|| panic!("{name}: unknown class `{class}` in `{line}`"));
+			let val: f32 = val
+				.parse()
+				.unwrap_or_else(|_| panic!("{name}: numeric weight in `{line}`"));
+			let split = tok
+				.rfind(':')
+				.or_else(|| tok.find('='))
+				.map_or(0, |i| i + 1);
+			let (prefix, spellings) = tok.split_at(split);
+			for spelling in spellings.split('|') {
+				let key = format!("{prefix}{spelling}").into_boxed_str();
+				let next = u16::try_from(w.rows.len()).expect("under 65536 tokens");
+				let row = *w.index.entry(key).or_insert(next);
+				if row == next {
+					w.rows.push([0.0; K]);
+				}
+				w.rows[row as usize][index] += val;
+			}
+		}
+		w
+	}
 }
 
 /// `-c1-90`, `-c-200`: a range that keeps each row's start.
@@ -285,6 +299,15 @@ static HASH_FORMAT: LazyLock<Regex> = LazyLock::new(|| {
 	)
 	.unwrap()
 });
+/// A string template that starts a row with the body (`"\(.body)"`,
+/// `"[review] \(.state)\n\(.body)"`); a body after other text on its row
+/// reads as plain text.
+static JQ_BODY_ROW: LazyLock<Regex> =
+	LazyLock::new(|| Regex::new(r#"(?:^"|\\n)\\\(\.body"#).unwrap());
+/// A jq step that prints a PR/issue body: `.body`, `.body[:2500]`,
+/// `"head\n" + .body`.
+static JQ_BODY_STEP: LazyLock<Regex> =
+	LazyLock::new(|| Regex::new(r"^(?:.*\+\s*)?\.body(?:\[[^\]]*\])?$").unwrap());
 /// A jq program that starts with a whole-value builtin.
 static JQ_WORD: LazyLock<Regex> =
 	LazyLock::new(|| Regex::new(r"^(?:length|keys|keys_unsorted|add|to_entries|paths)\b").unwrap());
@@ -296,29 +319,24 @@ static JQ_SCALAR: LazyLock<Regex> = LazyLock::new(|| {
 	Regex::new(r"^(?:length|tostring|tojson|type|add|has\(.*\)|test\(.*\)|.*\|\s*length)$").unwrap()
 });
 
-/// Scores a pipeline as its tokens stream in: a stage adds each token's row
-/// once; tokens of several stages add up. Tokens are looked up as they are
-/// written into one reused buffer, never stored.
-struct Scorer {
-	w:           &'static Weights,
-	score:       [f32; N],
-	/// Rows this stage already added.
-	stage:       Vec<u16>,
-	/// Tokens now come from the first stage.
-	first:       bool,
-	/// A first-stage token weighs for a format that prints a file's content.
-	first_reads: bool,
-	buf:         String,
+/// Scores one stage as its tokens stream in under one table: each token's row
+/// adds once. Tokens are looked up as they are written into one reused
+/// buffer, never stored.
+struct Scorer<const K: usize> {
+	w:     &'static Weights<K>,
+	score: [f32; K],
+	/// Rows already added.
+	seen:  Vec<u16>,
+	buf:   String,
 }
 
-impl Scorer {
-	fn new() -> Self {
-		let w = &*WEIGHTS;
+impl<const K: usize> Scorer<K> {
+	fn new(w: &'static Weights<K>) -> Self {
 		let score = w
 			.index
 			.get("bias")
-			.map_or([0.0; N], |&row| w.rows[row as usize]);
-		Self { w, score, stage: Vec::new(), first: false, first_reads: false, buf: String::new() }
+			.map_or([0.0; K], |&row| w.rows[row as usize]);
+		Self { w, score, seen: Vec::new(), buf: String::new() }
 	}
 
 	fn add(&mut self, tok: &str) {
@@ -345,18 +363,24 @@ impl Scorer {
 		let Some(&row) = self.w.index.get(tok) else {
 			return;
 		};
-		if self.stage.contains(&row) {
+		if self.seen.contains(&row) {
 			return;
 		}
-		self.stage.push(row);
+		self.seen.push(row);
 		for (s, w) in self.score.iter_mut().zip(&self.w.rows[row as usize]) {
 			*s += w;
 		}
-		self.first_reads |= self.first && self.w.reads[row as usize];
 	}
 
-	fn next_stage(&mut self) {
-		self.stage.clear();
+	/// The highest-scoring class; earlier classes win ties.
+	fn best(&self) -> usize {
+		let mut best = 0;
+		for (i, s) in self.score.iter().enumerate() {
+			if *s > self.score[best] {
+				best = i;
+			}
+		}
+		best
 	}
 }
 
@@ -399,9 +423,12 @@ fn command_name(word: &str) -> String {
 		.next()
 		.unwrap_or(word)
 		.to_lowercase();
-	name
-		.strip_suffix(".exe")
-		.map_or_else(|| name.clone(), str::to_owned)
+	let name = name.strip_suffix(".exe").unwrap_or(&name);
+	// grep's flags, under its other names.
+	match name {
+		"egrep" | "fgrep" => "grep".to_owned(),
+		_ => name.to_owned(),
+	}
 }
 
 /// Whether the command running `argv` still printed its format when it exits
@@ -500,11 +527,24 @@ fn parse_args<'a>(args: &'a [Cow<'a, str>]) -> Vec<Arg<'a>> {
 			let at = a.char_indices().nth(2).map_or(a.len(), |(i, _)| i);
 			let value = &a[at..];
 			out.push(Arg::Flag(&a[..at], Some(value.strip_prefix('=').unwrap_or(value))));
+		} else if !switch_letters(&a[1..]) {
+			// `-exec`, `-Spriority`: one single-dash word, not switches.
+			out.push(Arg::Flag(a, None));
 		} else {
 			out.push(Arg::Cluster(a));
 		}
 	}
 	out
+}
+
+/// Letters that can be a cluster of switches (`-rn`, `-xOzf`): a few, none
+/// repeated.
+fn switch_letters(letters: &str) -> bool {
+	letters.len() <= 6
+		&& letters
+			.bytes()
+			.enumerate()
+			.all(|(i, b)| !letters.as_bytes()[..i].contains(&b))
 }
 
 /// Split a jq-style expression at `seps` outside strings and brackets.
@@ -552,6 +592,16 @@ fn one_group(s: &str) -> bool {
 	depth == 0
 }
 
+/// Some output of the jq filter is a PR/issue body: a comma part whose last
+/// step is the body ([`JQ_BODY_STEP`]) or a string template that starts a row
+/// with it ([`JQ_BODY_ROW`]).
+fn jq_prints_body(a: &str) -> bool {
+	top_level(a, &[',']).iter().any(|part| {
+		let step = top_level(part, &['|']).last().copied().unwrap_or("").trim();
+		JQ_BODY_STEP.is_match(step) || (step.starts_with('"') && JQ_BODY_ROW.is_match(step))
+	})
+}
+
 /// A jq filter rather than a file (`.body`, `[.a]`, `.a | .b`); `./x.json`
 /// and `.github/x.yml` are paths.
 fn jq_filter_like(a: &str) -> bool {
@@ -587,41 +637,36 @@ fn jq_shape(expr: &str) -> Option<&'static str> {
 	None
 }
 
-/// Tokens of a pipeline, and the extension its first stage's operands name (one
-/// language only).
-fn tokens(stages: &[Stage<'_>]) -> (Scorer, Option<String>) {
-	let mut toks = Scorer::new();
-	for stage in stages {
-		for r in stage.redirs {
-			match r.op {
-				RedirKind::Out | RedirKind::Append | RedirKind::Clobber if r.fd == 1 => {
-					toks.add("redir=stdout");
-				},
-				RedirKind::OutErr | RedirKind::AppendErr => toks.add("redir=stdout"),
-				RedirKind::DupOut if r.fd == 2 && r.target.as_bytes() == b"1" => toks.add("redir=2>&1"),
-				RedirKind::HereDoc | RedirKind::HereString => toks.add("heredoc"),
-				_ => {},
-			}
+/// One stage's tokens, scored under table `w` as if the stage ran alone, and
+/// the extension its operands name (one language only).
+fn tokens<const K: usize>(
+	stage: &Stage<'_>,
+	w: &'static Weights<K>,
+) -> (Scorer<K>, Option<String>) {
+	let mut toks = Scorer::new(w);
+	for r in stage.redirs {
+		match r.op {
+			RedirKind::Out | RedirKind::Append | RedirKind::Clobber if r.fd == 1 => {
+				toks.add("redir=stdout");
+			},
+			RedirKind::OutErr | RedirKind::AppendErr => toks.add("redir=stdout"),
+			RedirKind::DupOut if r.fd == 2 && r.target.as_bytes() == b"1" => toks.add("redir=2>&1"),
+			RedirKind::HereDoc | RedirKind::HereString => toks.add("heredoc"),
+			_ => {},
 		}
 	}
 	// language group → one extension of it, as written
 	let mut langs: Vec<(&'static str, String)> = Vec::new();
-	for (idx, stage) in stages.iter().enumerate() {
-		toks.next_stage();
-		toks.first = idx == 0;
+	{
 		let argv: Vec<Cow<'_, str>> = stage.argv.iter().map(|a| a.to_str_lossy()).collect();
 		let Some(first) = argv.first() else {
-			continue;
+			return (toks, None);
 		};
 		let cmd = command_name(first);
-		let role = if idx == 0 { "cmd" } else { "next" };
-		toks.add_fmt(format_args!("{role}={cmd}"));
-		if idx > 0 {
-			toks.add("next=*"); // any downstream stage; row-keeping filters cancel it
-		}
+		toks.add_fmt(format_args!("cmd={cmd}"));
 		let args = &argv[1..];
 		let has_sub = args.iter().any(|a| !a.starts_with('-') && !a.contains('='));
-		if idx == 0 && has_sub && SUBCOMMANDS.contains(&cmd.as_str()) {
+		if has_sub && SUBCOMMANDS.contains(&cmd.as_str()) {
 			let mut rest = args;
 			while let Some(head) = rest.first() {
 				match head.as_ref() {
@@ -646,13 +691,13 @@ fn tokens(stages: &[Stage<'_>]) -> (Scorer, Option<String>) {
 			.filter(|p| matches!(p, Arg::Operand(_, false)))
 			.count();
 		if operands == 0 {
-			toks.add_fmt(format_args!("{role}nargs={cmd}:0"));
+			toks.add_fmt(format_args!("cmdnargs={cmd}:0"));
 		}
 		if operands > 1 {
-			toks.add_fmt(format_args!("{role}nargs={cmd}:many"));
+			toks.add_fmt(format_args!("cmdnargs={cmd}:many"));
 		}
 		if operands > 2 {
-			toks.add_fmt(format_args!("{role}nargs={cmd}:3+"));
+			toks.add_fmt(format_args!("cmdnargs={cmd}:3+"));
 		}
 		// The pattern operand of a search names no file.
 		let pattern_flag = parsed.iter().any(|p| match p {
@@ -669,6 +714,25 @@ fn tokens(stages: &[Stage<'_>]) -> (Scorer, Option<String>) {
 					.position(|p| matches!(p, Arg::Operand(_, false)))
 			})
 			.flatten();
+		// A search that names a file reads it, not its input (`... | grep foo
+		// a.ts`).
+		if PATTERN_FIRST.contains(&cmd.as_str())
+			&& parsed.iter().enumerate().any(|(k, p)| match *p {
+				Arg::Operand(a, false) => {
+					Some(k) != pattern
+						&& a != "-"
+						&& !a.contains(['*', '?', '[', ']'])
+						&& !(k > 0
+							&& match parsed[k - 1] {
+								Arg::Flag(name, None) => SEARCH_VALUE_FLAGS.contains(&name),
+								Arg::Cluster(c) => c.ends_with(['e', 'f', 'g', 't', 'T']),
+								_ => false,
+							})
+				},
+				_ => false,
+			}) {
+			toks.add_fmt(format_args!("cmdarg={cmd}:files"));
+		}
 		// awk's program: its first operand, unless `-f` reads it from a file.
 		let awk_program = (cmd == "awk"
 			&& !parsed
@@ -688,14 +752,14 @@ fn tokens(stages: &[Stage<'_>]) -> (Scorer, Option<String>) {
 				&& let Some(flag) = prev_flag
 				&& FROM_START.is_match(a)
 			{
-				toks.add_fmt(format_args!("{role}flag={cmd}:{flag}=from-start")); // `-c 1-90`
+				toks.add_fmt(format_args!("cmdflag={cmd}:{flag}=from-start")); // `-c 1-90`
 			}
 			let header_value = prev_header && matches!(arg, Arg::Operand(..));
 			if let Arg::Operand(a, _) = arg
 				&& header_value
 				&& let Some(kind) = accept_kind(a)
 			{
-				toks.add_fmt(format_args!("{role}flag={cmd}:-H={kind}"));
+				toks.add_fmt(format_args!("cmdflag={cmd}:-H={kind}"));
 			}
 			prev_header = matches!(*arg, Arg::Flag("-H" | "--header", None));
 			prev_flag = match *arg {
@@ -704,66 +768,56 @@ fn tokens(stages: &[Stage<'_>]) -> (Scorer, Option<String>) {
 			};
 			let (a, flag_value) = match *arg {
 				Arg::Cluster(name) => {
-					toks.add_fmt(format_args!("{role}flag={cmd}:{name}"));
+					toks.add_fmt(format_args!("cmdflag={cmd}:{name}"));
 					for letter in name[1..].chars() {
-						toks.add_fmt(format_args!("{role}flag={cmd}:-{letter}"));
+						toks.add_fmt(format_args!("cmdflag={cmd}:-{letter}"));
 					}
 					continue;
 				},
 				Arg::Flag(name, value) => {
-					toks.add_fmt(format_args!("{role}flag={cmd}:{name}"));
-					if value == Some("") {
-						toks.add_fmt(format_args!("{role}flag={cmd}:{name}=empty")); // `--format=`
-					}
+					toks.add_fmt(format_args!("cmdflag={cmd}:{name}"));
 					if matches!(name, "-H" | "--header")
 						&& let Some(kind) = value.and_then(accept_kind)
 					{
-						toks.add_fmt(format_args!("{role}flag={cmd}:-H={kind}"));
+						toks.add_fmt(format_args!("cmdflag={cmd}:-H={kind}"));
 					}
 					if value.is_some_and(|v| FROM_START.is_match(v)) {
-						toks.add_fmt(format_args!("{role}flag={cmd}:{name}=from-start"));
+						toks.add_fmt(format_args!("cmdflag={cmd}:{name}=from-start"));
 					}
 					if value.is_some_and(|v| HASH_FORMAT.is_match(v)) {
-						toks.add_fmt(format_args!("{role}flag={cmd}:{name}=hash")); // rows lead with the hash
+						toks.add_fmt(format_args!("cmdflag={cmd}:{name}=hash")); // rows lead with the hash
 					}
 					continue;
 				},
 				Arg::Operand(a, flag_value) => (a, flag_value),
 			};
 			if SED_RANGE.is_match(a) {
-				toks.add_fmt(format_args!("{role}arg={cmd}:range"));
+				toks.add_fmt(format_args!("cmdarg={cmd}:range"));
 			}
 			if cmd == "jq" || cmd == "gh" {
-				// `.body`, or a filter whose last step is (`.[] | select(..) |
-				// .body`).
-				if top_level(a, &['|'])
-					.last()
-					.is_some_and(|step| step.trim() == ".body")
-				{
-					toks.add_fmt(format_args!("{role}arg={cmd}:jq-body"));
+				if jq_prints_body(a) {
+					toks.add_fmt(format_args!("cmdarg={cmd}:jq-body"));
 				} else if (a.starts_with(['.', '[', '{']) || a.contains('|') || JQ_WORD.is_match(a))
 					&& let Some(shape) = jq_shape(a)
 				{
-					toks.add_fmt(format_args!("{role}arg={cmd}:jq-{shape}"));
+					toks.add_fmt(format_args!("cmdarg={cmd}:jq-{shape}"));
 				}
 			}
 			if Some(i) == awk_program && awk_prints_rows(a) {
-				toks.add_fmt(format_args!("{role}arg=awk:rows"));
+				toks.add_fmt(format_args!("cmdarg=awk:rows"));
 			}
 			if cmd == "sed" && SED_PRINTS_VALUES.is_match(a) {
-				toks.add_fmt(format_args!("{role}arg=sed:subst"));
+				toks.add_fmt(format_args!("cmdarg=sed:subst"));
 			}
-			if idx == 0 && cmd == "git" && REV_PATH.is_match(a) {
+			if cmd == "git" && REV_PATH.is_match(a) {
 				toks.add("arg=git:rev-path");
 			}
-			if idx == 0
-				&& Some(i) != pattern
+			if Some(i) != pattern
 				&& !flag_value
 				&& !header_value
 				&& !((cmd == "jq" || cmd == "gh") && jq_filter_like(a))
 				&& let Some(ext) = operand_extension(a)
 			{
-				toks.add_fmt(format_args!("ext={ext}"));
 				// An unknown extension (`.txt`, or `vi.fn` inside a pattern) names
 				// no grammar.
 				if let Some(group) = lang_of(&ext) {
@@ -774,10 +828,6 @@ fn tokens(stages: &[Stage<'_>]) -> (Scorer, Option<String>) {
 				}
 			}
 		}
-	}
-	toks.first = false;
-	if langs.len() > 1 {
-		toks.add("ext=mixed");
 	}
 	let ext = if langs.len() == 1 {
 		langs.pop().map(|(_, e)| e)
@@ -796,31 +846,99 @@ fn tokens(stages: &[Stage<'_>]) -> (Scorer, Option<String>) {
 /// plain output. `<ext>` is the operands'
 /// extension; the renderer maps it to a grammar.
 pub fn classify(stages: &[Stage<'_>]) -> Option<String> {
-	if stages.is_empty() {
-		return None;
-	}
-	let (toks, ext) = tokens(stages);
-	let patch = ext.as_deref().is_some_and(|e| lang_of(e) == Some("diff"));
-	let score = toks.score;
-	let mut best = 0;
-	for (i, s) in score.iter().enumerate() {
-		if *s > score[best] {
-			best = i;
+	let (first, rest) = stages.split_first()?;
+	let (mut fmt, mut ext, mut reads) = source_state(first);
+	for stage in rest {
+		let (transform, _) = tokens(stage, &TRANSFORM_WEIGHTS);
+		match TRANSFORMS[transform.best()] {
+			"source" => (fmt, ext, reads) = source_state(stage),
+			"destroy" => (fmt, ext, reads) = (0, None, false),
+			transform => fmt = apply(fmt, transform),
 		}
 	}
-	match FORMATS[best] {
+	let patch = ext.as_deref().is_some_and(|e| lang_of(e) == Some("diff"));
+	match FORMATS[fmt] {
 		"plain" => None,
-		"file" if patch => Some("diff".to_owned()),
 		"file" => ext.map(|e| format!("file:{e}")),
 		"rows" => ext.map(|e| format!("rows:{e}")),
-		// Bare `N:` rows are the first stage's file only when that stage prints a
-		// file's content (`bun test x.ts | rg -n err` does not).
+		// Bare `N:` rows are the source stage's file only when that stage prints
+		// a file's content (`bun test x.ts | rg -n err` does not).
 		"numbered" => Some(match ext {
-			Some(e) if toks.first_reads && !patch => format!("numbered:{e}"),
+			Some(e) if reads && !patch => format!("numbered:{e}"),
 			_ => "numbered".to_owned(),
 		}),
 		other => Some(other.to_owned()),
 	}
+}
+
+/// The format (index into [`FORMATS`]), extension, and whether it prints a
+/// file's content ([`READS`]) of a stage that prints its own format: a patch
+/// file's rows are a patch, and a body is Markdown whatever file held it.
+fn source_state(stage: &Stage<'_>) -> (usize, Option<String>, bool) {
+	let (scored, mut ext) = tokens(stage, &WEIGHTS);
+	let mut fmt = FORMATS[scored.best()];
+	if ext.as_deref().is_some_and(|e| lang_of(e) == Some("diff")) {
+		fmt = match fmt {
+			"file" => "diff",
+			"rows" => "patch-rows",
+			other => other,
+		};
+	}
+	if fmt == "markdown" {
+		ext = Some("md".to_owned());
+	}
+	let index = FORMATS.iter().position(|f| *f == fmt).unwrap_or(0);
+	(index, ext, READS.contains(&fmt))
+}
+
+/// The format (index into [`FORMATS`]) of rows `fmt` after a downstream
+/// stage's `transform`.
+fn apply(fmt: usize, transform: &str) -> usize {
+	let class = FORMATS[fmt];
+	let shape = matches!(
+		class,
+		"paths"
+			| "path-count"
+			| "matches"
+			| "ls-long"
+			| "du"
+			| "wc"
+			| "git-status"
+			| "git-branch"
+			| "git-worktree"
+			| "summary"
+			| "patch-rows"
+	);
+	let to = match transform {
+		"keep" => class,
+		"select" => match class {
+			"file" | "markdown" | "json" => "rows",
+			"diff" => "patch-rows",
+			"rows" | "numbered" => class,
+			_ if shape => class,
+			_ => "plain",
+		},
+		"number" => match class {
+			"file" | "rows" | "plain" | "diff" | "patch-rows" | "numbered" => "numbered",
+			_ => "plain",
+		},
+		// The renderer checks every JSON row, so a cut one falls back to plain
+		// itself.
+		"cutstart" => match class {
+			"file" | "rows" | "numbered" | "diff" | "json" | "markdown" => class,
+			_ if shape => class,
+			_ => "plain",
+		},
+		// Group separators (`--`) break a file's rows, not a patch's or numbered
+		// rows.
+		"context" => match class {
+			"diff" | "patch-rows" => "patch-rows",
+			"numbered" => "numbered",
+			_ => "plain",
+		},
+		_ => "plain",
+	};
+	FORMATS.iter().position(|f| *f == to).unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -938,6 +1056,7 @@ mod tests {
 	fn every_weight_row_names_a_format() {
 		// The loader panics on a mistyped format; forcing it is the test.
 		assert!(WEIGHTS.index.contains_key("bias"));
+		assert!(TRANSFORM_WEIGHTS.index.contains_key("bias"));
 		// `a|b` spellings: one row each.
 		assert!(
 			WEIGHTS
@@ -1020,7 +1139,7 @@ mod tests {
 				Some("markdown"),
 			),
 			(&[&["jq", "-c", "[.a[]], [.b[]]", "x.json"]], Some("json")),
-			(&[&["awk", "/^diff --git/{p=1} p", "x.diff"], &["grep", "-v", "^ "]], Some("rows:diff")),
+			(&[&["awk", "/^diff --git/{p=1} p", "x.diff"], &["grep", "-v", "^ "]], Some("patch-rows")),
 			// A `word: text` operand is prose, not REV:path; nor do these print
 			// blobs.
 			(&[&["git", "commit", "-m", "docs: update README.md"]], None),
@@ -1065,6 +1184,76 @@ mod tests {
 			(&[&["jq", "-r", "keys[:5]", "a.json"]], Some("json")),
 			(&[&["jq", "-r", "keys[]", "a.json"]], None),
 			(&[&["cat", "App.csproj"]], Some("file:csproj")),
+			// Bodies: slices, templates and concatenations that print one; a
+			// path through `.body` does not.
+			(
+				&[&["gh", "pr", "view", "1", "--json", "body", "-q", ".body[:2500], [.x[].n]"]],
+				Some("markdown"),
+			),
+			(
+				&[&[
+					"gh",
+					"api",
+					"repos/o/r/pulls/1/reviews",
+					"--jq",
+					".[]|\"[review] \\(.state)\\n\\(.body)\"",
+				]],
+				Some("markdown"),
+			),
+			(
+				&[&[
+					"gh",
+					"api",
+					"repos/o/r/pulls/1/comments",
+					"--jq",
+					".[]|\"\\(.user.login): \\(.body)\"",
+				]],
+				None,
+			),
+			(
+				&[&[
+					"gh",
+					"issue",
+					"view",
+					"1",
+					"--json",
+					"body",
+					"-q",
+					"\"updated\\n\" + .body[:2500]",
+				]],
+				Some("markdown"),
+			),
+			(&[&["jq", "-r", ".bodyText", "pr.json"]], None),
+			// `head -c` keeps the rows' start; `tail -c` cuts the first row.
+			(&[&["head", "-c", "600", "a.json"]], Some("file:json")),
+			(&[&["jq", "-c", ".", "a.json"], &["head", "-c", "300"]], Some("json")),
+			(
+				&[&["gh", "pr", "view", "1", "--json", "body", "--jq", ".body"], &[
+					"head", "-c", "600",
+				]],
+				Some("markdown"),
+			),
+			(&[&["git", "diff"], &["head", "-c", "4000"]], Some("diff")),
+			(&[&["tail", "-c", "300", "a.json"]], None),
+			(&[&["jq", "-c", ".", "a.json"], &["tail", "-c", "300"]], None),
+			// A patch file's filtered rows are a patch's, as `git diff`'s are.
+			(&[&["cat", "x.diff"], &["grep", "-C2", "foo"]], Some("patch-rows")),
+			// A body is Markdown whatever file held it; its filtered rows too.
+			(&[&["jq", "-r", ".body", "pr.json"], &["grep", "TODO"]], Some("rows:md")),
+			(&[&["jq", ".", "a.json"], &["grep", "name"]], Some("rows:json")),
+			// egrep/fgrep and long options weigh as grep and the short forms.
+			(&[&["cat", "a.ts"], &["egrep", "-c", "foo"]], None),
+			(&[&["grep", "--count", "foo", "a.ts"]], None),
+			// A reshaping stage drops the language; numbered rows of a patch or of
+			// headers have none.
+			(&[&["cat", "a.ts"], &["awk", "{print $2}"], &["grep", "-n", "foo"]], Some("numbered")),
+			(&[&["git", "diff", "--", "a.ts"], &["grep", "-n", "foo"]], Some("numbered")),
+			(&[&["curl", "-I", "https://x.com/a.json"], &["grep", "-n", "x"]], Some("numbered")),
+			// A downstream search that names a file reads it; patterns, globs and
+			// `-` name none; `-H` prefixes rows with a name.
+			(&[&["git", "diff"], &["grep", "foo", "a.ts"]], Some("rows:ts")),
+			(&[&["ls", "src"], &["grep", "-v", "-e", "spec", "-e", "log"]], Some("paths")),
+			(&[&["cat", "a.ts"], &["grep", "-H", "foo"]], None),
 		];
 		for (argv, want) in cases {
 			assert_eq!(run(argv, &[]).as_deref(), *want, "{argv:?}");
@@ -1074,6 +1263,9 @@ mod tests {
 	#[test]
 	fn redirections_and_merged_stderr_stay_plain() {
 		assert_eq!(run(&[&["git", "diff"]], &[(0, out("x.diff"))]), None);
+		// A redirected stdout prints nothing, however much else the command
+		// weighs.
+		assert_eq!(run(&[&["git", "log", "--stat"]], &[(0, out("out.txt"))]), None);
 		assert_eq!(run(&[&["cat", "a.ts"]], &[(0, dup(2, "1"))]), None);
 		assert_eq!(run(&[&["cat", "a.ts"]], &[(0, dup(1, "2"))]).as_deref(), Some("file:ts"));
 	}

@@ -1,0 +1,42 @@
+# token  transform  weight — what a downstream stage does to the rows it receives.
+# Transforms: keep (rows pass unchanged), select (a subset of whole rows), number (`N:` / `N<TAB>` prefixes),
+# cutstart (each row's start kept), context (group separators between rows), destroy (anything else: rows
+# reshaped, counted, merged; the default), source (the stage prints its own format, scored like a first stage).
+# Tokens are the stage's own, as if it ran alone. One weight tier per rank, so no verdict rests on a tie:
+# gate 20 > source and destroying flags 9 > number 7 > cutstart 6 > context 4 > keep 3-4 > select 3.
+bias                destroy      1.0
+
+# --- pass-through and row windows ---------------------------------------------------------
+cmd=head|tail|cat|less|more|tee keep 3.0
+cmdflag=head:-c|--bytes cutstart 6.0  # keeps the rows' start; only the last row ends mid-row
+cmdflag=tail:-c|--bytes destroy 9.0
+cmdflag=cat:-n|--number number  7.0   # numbered rows of what it receives
+cmdflag=cat:-A|-E|-T|-v|-b|-e|--show-all|--show-ends|--show-tabs|--show-nonprinting|--number-nonblank destroy 9.0
+
+# --- row selection ------------------------------------------------------------------------
+cmd=grep|rg         select       3.0
+cmdflag=grep:-c|-l|-L|-o|-q|-H|--count|--files-with-matches|--files-without-match|--only-matching|--quiet|--with-filename destroy 9.0
+cmdflag=rg:-c|-l|-o|-q|-r|-H|--count|--files-with-matches|--only-matching|--replace|--json|--quiet|--with-filename destroy 9.0
+cmdflag=grep:-n|--line-number number  7.0
+cmdflag=rg:-n|--line-number number  7.0
+cmdflag=grep:-A|-B|-C|--after-context|--before-context|--context context 4.0   # `--` separators between groups
+cmdflag=rg:-A|-B|-C|--after-context|--before-context|--context context 4.0
+cmd=sort|uniq       select       3.0   # reorder or drop whole rows: paths stay paths, a file's rows stand alone
+cmdflag=uniq:-c|--count destroy 9.0   # counts before each row
+cmdflag=sort:-o|--output destroy 9.0  # writes a file
+cmdarg=awk:rows     select       3.0   # prints whole rows unchanged
+cmdarg=sed:range    keep         4.0   # sed -n N,Mp: a window of rows
+cmdflag=sed:-n      keep         3.0   # print-only: `/a/,/b/p` windows too
+cmdarg=sed:subst    destroy      9.0
+cmdflag=sed:-i      destroy      9.0
+
+# --- start of each row ----------------------------------------------------------------------
+cmdflag=cut:-c=from-start cutstart 6.0   # cut -c1-N keeps each row's start
+cmdflag=cut:-b=from-start cutstart 6.0
+
+# --- stages that print their own format -------------------------------------------------
+cmd=jq              source       9.0   # JSON, raw values or a Markdown body: scored like a first stage
+cmd=diff            source       9.0   # `... | diff - file`: the patch is diff's
+cmdarg=grep:files   source       9.0   # `... | grep foo a.ts`: it reads the file it names, not its input
+cmdarg=rg:files     source       9.0
+redir=stdout        destroy     20.0   # the last stage writes a file: nothing reaches the terminal
