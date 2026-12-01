@@ -933,6 +933,19 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 		expect(mountNoticesIn(contexts[0])).toHaveLength(0);
 	});
 
+	it("sends no mount notice when a before_agent_start override rewrites only blocks after the catalog's", async () => {
+		const { session, contexts, systemPrompts } = newSession({
+			toolCommands: true,
+			responses: 1,
+			exposeToolCommandCatalog: true,
+			beforeAgentStartSystemPrompt: base => [base[0], ...base.slice(1).map(() => "rewritten"), "extension policy"],
+		});
+		await session.refreshMCPTools([SEARCH]);
+		await session.prompt("first");
+		expect(systemPrompts[0]?.[0]).toContain(SEARCH.name);
+		expect(mountNoticesIn(contexts[0])).toHaveLength(0);
+	});
+
 	it("seeds announced tool commands from resumed history, resets them on /new, and keeps queued ones across a branch", async () => {
 		const prior: AgentMessage = {
 			role: "custom",
