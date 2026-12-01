@@ -17,6 +17,7 @@
 
 ### Fixed
 
+- Sloppy-mode edit matcher digests no longer begin with an internal `\0HEADERS` marker when the edit uses `*** Find` headers, so rules that match an edit's content see only the edit text.
 - Fixed `highlightCode` hanging on deeply nested JavaScript, which froze the JavaScript thread ([#21133](https://github.com/can1357/oh-my-pi/issues/21133)).
 - Fixed the embedded shell sometimes dropping the last output of a command on a busy system ([#21230](https://github.com/can1357/oh-my-pi/pull/21230) by [@sjawhar](https://github.com/sjawhar))
 - Fixed the embedded shell's process substitution and large here-documents failing with "File exists" when an earlier process with the same PID left its temporary FIFO or file behind ([#21225](https://github.com/can1357/oh-my-pi/pull/21225) by [@sjawhar](https://github.com/sjawhar))
