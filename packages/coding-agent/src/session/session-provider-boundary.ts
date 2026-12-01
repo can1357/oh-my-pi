@@ -6,7 +6,6 @@ import type { AssistantMessage, ImageContent, Message, Model, SimpleStreamOption
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import type { Settings } from "../config/settings";
-import { cfgImagesAutoResize } from "../modes/settings";
 import { InternalUrlRouter, type LocalProtocolOptions } from "../internal-urls";
 import { deobfuscateSessionContext, obfuscateMessages } from "../secrets/message-transform";
 import type { SecretObfuscator } from "../secrets/obfuscator";
@@ -322,31 +321,35 @@ export class SessionProviderBoundary {
 		return preparedOptions;
 	}
 
-	/** Normalizes image payloads for the active model. */
-	normalizeImagesForModel(images: ImageContent[] | undefined): Promise<ImageContent[] | undefined> {
-		return normalizeModelContextImages(images, {
-			model: this.#host.model(),
-			autoResize: cfgImagesAutoResize.get(this.#host.settings),
-		});
+	/**
+	 * Normalizes image payloads for the active model. `autoResize` is `images.autoResize`; only
+	 * attached-file messages pass it, so every other caller keeps the default cap.
+	 */
+	normalizeImagesForModel(images: ImageContent[] | undefined, autoResize = true): Promise<ImageContent[] | undefined> {
+		return normalizeModelContextImages(images, { model: this.#host.model(), autoResize });
 	}
 
-	/** Normalizes every image embedded in an agent message. */
-	async normalizeAgentMessageImages<T extends AgentMessage>(message: T): Promise<T> {
+	/**
+	 * Normalizes every image embedded in an agent message. `autoResize` defaults to the cap; only
+	 * an attached-file message passes `images.autoResize`.
+	 */
+	async normalizeAgentMessageImages<T extends AgentMessage>(message: T, autoResize = true): Promise<T> {
 		if (!("content" in message)) return message;
 		const content = message.content;
 		if (typeof content !== "string" && !Array.isArray(content)) return message;
-		const normalized = await this.#normalizeMessageContentImages(content);
+		const normalized = await this.#normalizeMessageContentImages(content, autoResize);
 		if (normalized === content) return message;
 		return Object.assign({}, message, { content: normalized });
 	}
 
 	async #normalizeMessageContentImages(
 		content: string | NormalizableContentBlock[],
+		autoResize: boolean,
 	): Promise<string | NormalizableContentBlock[]> {
 		if (typeof content === "string") return content;
 		const images = content.filter((part): part is ImageContent => part.type === "image");
 		if (images.length === 0) return content;
-		const normalizedImages = await this.normalizeImagesForModel(images);
+		const normalizedImages = await this.normalizeImagesForModel(images, autoResize);
 		if (!normalizedImages) return content;
 		let imageIndex = 0;
 		return content.map(part => (part.type === "image" ? normalizedImages[imageIndex++]! : part));
