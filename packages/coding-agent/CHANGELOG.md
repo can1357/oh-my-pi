@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed omp crashing at startup with `no such column: frecency_at` when `agent.db` was upgraded by a pre-release 19.4.5 build
+- Pruning tool results no longer rebuilds the live conversation or drops empty error turns from it.
 
 ## [19.4.5] - 2026-12-05
 
