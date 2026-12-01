@@ -1,12 +1,4 @@
-/**
- * Dividers and turn markers (`rule` role `omp.divider`, `row`/`rule` roles
- * `omp.marker.*`): a blank row, then a short rule in the rule color and the
- * label in its color, then a blank row.
- *
- * The rule is at most `ruleWidth` cells (10) and gives way to the label;
- * when no cell of it is left, the label stands alone, truncated to the width
- * (or, with `truncateWhenNarrow: false`, as long as the width allows).
- */
+/** Dividers and turn markers (`omp.divider`, `omp.marker.*`): a short rule and the label between blank rows. */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";

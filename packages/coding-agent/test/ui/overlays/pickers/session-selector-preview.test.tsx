@@ -1,7 +1,6 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
- * The session picker's preview and search placeholder as Tern is sent them: the preview shows what
- * the complete listing knows once it replaces the preliminary rows, and the placeholder names the folder.
+ * The session picker's native and terminal surfaces, including late listing metadata.
  */
 import { describe, expect, test } from "bun:test";
 import type { UiNode } from "@oh-my-pi/pi-tui";
@@ -65,23 +64,18 @@ function mount(props: Partial<SessionSelectorProps>): { picker(): Described; dis
 }
 
 describe("session picker for Tern", () => {
-	test("the preview gains the folder and the conversation when the complete listing lands", async () => {
+	test("the compact row gains its real project tooltip when its listing completes", async () => {
 		const listing = Promise.withResolvers<readonly SessionSelectorEntry[]>();
 		const { picker, dispose } = mount({ completeSessions: listing.promise });
 		try {
-			const facts = (): string[] =>
-				((picker().c?.find(child => child.k === "kv")?.p?.items ?? []) as { k: { t: string }[] }[]).map(
-					item => item.k[0]!.t,
-				);
-			expect(facts()).toEqual(["Modified", "Size"]);
-			expect(picker().c?.some(child => child.k === "section")).toBe(false);
+			const tooltip = (): string | undefined => {
+				const items = picker().p?.items;
+				return Array.isArray(items) ? items[0]?.title : undefined;
+			};
+			expect(tooltip()).not.toContain("/w/a");
 			listing.resolve([complete]);
 			await listing.promise;
-			await Promise.resolve();
-			expect(facts()).toEqual(["Folder", "Modified", "Size"]);
-			const conversation = picker().c?.find(child => child.k === "section");
-			expect(conversation?.p?.head).toBe("Conversation");
-			expect(conversation?.c?.map(child => child.p?.text)).toEqual(["first prompt", "last answer"]);
+			expect(tooltip()).toContain("/w/a");
 		} finally {
 			dispose();
 		}
@@ -170,8 +164,7 @@ describe("session picker in the terminal", () => {
 			expect(rows[0]).toStartWith("╭─ Resume Session (current folder)");
 			expect(rows[17]).toContain("select · ");
 			expect(rows[19]).toStartWith("╰");
-			expect(rows.some(row => row.includes("just now"))).toBe(false);
-			expect(rows.some(row => row.includes("1 minute ago"))).toBe(true);
+			expect(rows.find(row => row.includes("Parity session"))).toMatch(/1m\s+1000B/);
 		} finally {
 			term.dispose();
 		}

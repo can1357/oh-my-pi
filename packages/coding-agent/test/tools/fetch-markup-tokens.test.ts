@@ -4,6 +4,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { mockFetch } from "../helpers/fetch-mock";
+import { toolSession } from "../helpers/ucodingagen7";
 
 const PROSE = "This guide explains how the renderer handles every input it receives in one pass. ".repeat(3);
 
@@ -20,7 +21,7 @@ const DOCS_PAGE = `<!doctype html><html><head>
 <meta property="og:title" content="Renderer guide > Example Docs">
 <meta property="og:image" content="https://example.com/images/social-card-renderer-guide.png">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="tracking: id" content="abcdefghijklmnopqrstuvwxyz0123456789">
+<meta name="x-private" content="PRIVATE_META_1">
 <meta name="google-site-verification" content="abcdefghijklmnopqrstuvwxyz0123456789">
 </head><body><main>
 <h1>Renderer guide</h1>
@@ -48,12 +49,9 @@ describe("read URL: local rendering keeps only the head metadata a reader uses",
 		const readerCalls: string[] = [];
 		const cwd = process.cwd();
 		const artifactsDir = path.join(cwd, ".fetch-markup-tokens-artifacts");
-		const session: ToolSession = {
-			cwd,
-			hasUI: false,
+		const session: ToolSession = toolSession(cwd, {
 			getSessionFile: () => path.join(cwd, "session.jsonl"),
 			getArtifactsDir: () => artifactsDir,
-			getSessionSpawns: () => null,
 			allocateOutputArtifact: async () => ({
 				id: "test",
 				path: path.join(artifactsDir, `test.log`),
@@ -70,7 +68,7 @@ describe("read URL: local rendering keeps only the head metadata a reader uses",
 				if (target.startsWith("https://r.jina.ai/") && jinaResponse) return jinaResponse();
 				return new Response(null, { status: 404 });
 			}),
-		};
+		});
 		const result = await new ReadTool(session).execute("call", { path: url });
 		return {
 			text: result.content.find(block => block.type === "text")?.text ?? "",
@@ -96,29 +94,12 @@ describe("read URL: local rendering keeps only the head metadata a reader uses",
 		expect(frontMatter).not.toContain("width=device-width");
 		expect(frontMatter).not.toContain("abcdefghijklmnopqrstuvwxyz0123456789");
 		expect(frontMatter).not.toContain("ENCODED_NAME");
+		expect(text).not.toContain("PRIVATE_META_");
 		expect(frontMatter).not.toContain("TAB_IN_NAME");
 		// Metadata-like body text and same-page links are still content.
 		expect(text).toContain("meta-og:title: BODY_FRONT_MATTER_LOOKALIKE");
 		expect(text).toMatch(/\[Setup\]\((?:https:\/\/example.com\/page)?#setup\)/);
 		expect(text).toContain("LAST_NEEDLE");
-	});
-
-	it("does not dump arbitrary metadata into rendered content", async () => {
-		const tags = Array.from({ length: 30 }, (_, i) => `<meta name="x-${i}" content="PRIVATE_META_${i}">`);
-		const { text } = await readPage(
-			`<!doctype html><html><head><title>Guide</title>${tags.join("")}</head><body><p>${PROSE}</p></body></html>`,
-		);
-
-		expect(text).toContain("This guide explains");
-		expect(text).not.toContain("PRIVATE_META_");
-	});
-
-	it("keeps a description on a page with no unrelated metadata", async () => {
-		const { text } = await readPage(
-			`<!doctype html><html><head><title>Guide</title><meta name="description" content="How it works"></head><body><p>${PROSE}</p></body></html>`,
-		);
-
-		expect(text).toMatch(/description: "?How it works"?\n/);
 	});
 
 	it("does not mistake an article mentioning JavaScript for a wall", async () => {

@@ -2,7 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { Effort, type FetchImpl } from "@oh-my-pi/pi-ai";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import type { Context, Model } from "@oh-my-pi/pi-ai/types";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { modelFixture, userContext } from "./helpers/uai9";
 
 interface CapturedPayload {
 	config?: {
@@ -13,11 +13,9 @@ interface CapturedPayload {
 	};
 }
 
-const context: Context = {
-	messages: [{ role: "user", content: "hello", timestamp: Date.now() }],
-};
+const context: Context = userContext("hello", Date.now());
 
-const model: Model<"google-generative-ai"> = buildModel({
+const model: Model<"google-generative-ai"> = modelFixture({
 	id: "gemini-2.5-flash",
 	name: "Gemini 2.5 Flash",
 	api: "google-generative-ai",
@@ -28,8 +26,6 @@ const model: Model<"google-generative-ai"> = buildModel({
 		mode: "budget",
 		efforts: [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High],
 	},
-	input: ["text"],
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 	contextWindow: 1_000_000,
 	maxTokens: 65_536,
 });

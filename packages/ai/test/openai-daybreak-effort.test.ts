@@ -1,9 +1,9 @@
-import { describe, expect, test } from "bun:test";
+import { expect, test } from "bun:test";
 import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
-import type { Context } from "@oh-my-pi/pi-ai/types";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import type { Model, OpenAICompat } from "@oh-my-pi/pi-ai/types";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { modelFixture, userContext } from "./helpers/uai9";
 
 const GPT_56_MODEL_IDS = [
 	"daybreak-blue-latest",
@@ -18,57 +18,52 @@ const GPT_56_MODEL_IDS = [
 	"gpt-5.6-terra-pro",
 ];
 const GPT_56_EFFORTS = [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max];
-const CONTEXT: Context = {
-	messages: [{ role: "user", content: "hello", timestamp: 0 }],
-};
 
-describe("OpenAI GPT-5.6 Responses reasoning payload", () => {
-	for (const id of GPT_56_MODEL_IDS) {
-		test(`${id} serializes off and every supported thinking level`, () => {
-			const model = getBundledModel<"openai-responses">("openai", id);
-			if (!model) throw new Error(`openai/${id} must be in bundled models.json`);
+const context = userContext("hello");
 
-			const mode = model.reasoningMode ? { mode: model.reasoningMode } : {};
-			const disabled = buildParams(model, CONTEXT, { disableReasoning: true }, undefined);
-			expect(disabled.params.reasoning).toEqual({ effort: "none", ...mode });
+function reasoning(model: Model<"openai-responses">, effort?: Effort) {
+	const options = effort === undefined ? { disableReasoning: true } : { reasoning: effort };
+	return buildParams(model, context, options, undefined).params.reasoning;
+}
 
-			for (const effort of GPT_56_EFFORTS) {
-				const enabled = buildParams(model, CONTEXT, { reasoning: effort }, undefined);
-				expect(enabled.params.reasoning).toEqual({ effort, summary: "auto", ...mode });
-			}
-		});
+test.each(GPT_56_MODEL_IDS)("%s serializes Off and every supported GPT-5.6 effort", id => {
+	const model = getBundledModel<"openai-responses">("openai", id);
+	const mode = model.reasoningMode ? { mode: model.reasoningMode } : {};
+	expect(reasoning(model)).toEqual({ effort: "none", ...mode });
+	for (const effort of GPT_56_EFFORTS) {
+		expect(reasoning(model, effort)).toEqual({ effort, summary: "auto", ...mode });
 	}
 });
 
-describe("OpenAI GPT-6.1 Responses reasoning payload", () => {
-	for (const [id, disabledEffort] of [
-		["gpt-6.1-terra", "none"],
-		["gpt-6.1-sol", "low"],
-	] as const) {
-		test(`${id} sends the expected disabled reasoning effort`, () => {
-			// Exercise rule resolution independently of the generated bundle, then
-			// prove the bundled consumer sends the same provider-visible payload.
-			const discovered = buildModel({
-				id,
-				name: id,
-				api: "openai-responses",
-				provider: "openai",
-				baseUrl: "https://api.openai.com/v1",
-				reasoning: true,
-				input: ["text", "image"],
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-				contextWindow: 1_050_000,
-				maxTokens: 128_000,
-			});
-			for (const model of [discovered, getBundledModel<"openai-responses">("openai", id)]) {
-				if (!model) throw new Error(`openai/${id} must be in bundled models.json`);
-				const disabled = buildParams(model, CONTEXT, { disableReasoning: true }, undefined);
-				expect(disabled.params.reasoning?.effort).toBe(disabledEffort);
-				for (const effort of GPT_56_EFFORTS) {
-					const enabled = buildParams(model, CONTEXT, { reasoning: effort }, undefined);
-					expect(enabled.params.reasoning?.effort).toBe(effort);
-				}
-			}
-		});
+test("uses a custom Responses model's configured xhigh mapping", () => {
+	const effortMap = { minimal: "low", xhigh: "max" };
+	const compat: OpenAICompat = { supportsReasoningEffort: true, reasoningEffortMap: effortMap };
+	const model = modelFixture({
+		id: "deepseek-v4-flash:cloud",
+		api: "openai-responses",
+		provider: "custom",
+		baseUrl: "http://127.0.0.1:11434/v1",
+		reasoning: true,
+		thinking: { mode: "effort", efforts: [Effort.Minimal, ...GPT_56_EFFORTS.slice(0, -1)], effortMap },
+		compat,
+	});
+	expect(reasoning(model, Effort.XHigh)).toEqual({ effort: "max", summary: "auto" });
+});
+
+test.each([
+	["gpt-6.1-terra", "none"],
+	["gpt-6.1-sol", "low"],
+] as const)("%s sends %s when reasoning is Off", (id, off) => {
+	const discovered = modelFixture({
+		id,
+		api: "openai-responses",
+		provider: "openai",
+		baseUrl: "https://api.openai.com/v1",
+		reasoning: true,
+	});
+	// Independently exercise rule resolution and the generated bundle.
+	for (const model of [discovered, getBundledModel<"openai-responses">("openai", id)]) {
+		expect(reasoning(model)?.effort).toBe(off);
+		for (const effort of GPT_56_EFFORTS) expect(reasoning(model, effort)?.effort).toBe(effort);
 	}
 });

@@ -88,40 +88,75 @@ describe("opening the stats database", () => {
 		expect(points?.reduce((sum, point) => sum + point.requests, 0)).toBe(2);
 	}, 20_000);
 
-	it("reads the raw rows when the stored rollup was built under another version", async () => {
-		await inUtc(async () => {
-			await db.initDb();
-			const timestamp = Date.now() - 60 * 60_000;
-			db.insertMessageStats([request("a", timestamp), request("b", timestamp + 1)]);
-			await refreshRollups();
-			db.closeDb();
-			// Another build's rollup: same columns, other fact definitions. Only a
-			// writable open rebuilds it, which the read-only paint never does.
-			const other = new Database(getStatsDbPath());
-			other.run("UPDATE message_rollup SET requests = requests * 10");
-			other.run("UPDATE meta SET value = 'other' WHERE key = 'rollup_version'");
-			other.close();
-			const points = db.readDailyActivity();
-			expect(points?.reduce((sum, point) => sum + point.requests, 0)).toBe(2);
-		});
-	}, 20_000);
-
-	it("reads the raw rows of a database written before the hourly rollup", async () => {
-		await inUtc(async () => {
-			await db.initDb();
-			db.insertMessageStats([request("a", Date.now() - 60 * 60_000)]);
-			db.closeDb();
-			const legacy = new Database(getStatsDbPath());
-			legacy.run("DROP TABLE message_rollup");
-			legacy.run("DROP TABLE rollup_dirty");
-			legacy.run("DELETE FROM meta WHERE key = 'rollup_version'");
-			legacy.close();
-			const points = db.readDailyActivity();
-			expect(points?.reduce((sum, point) => sum + point.requests, 0)).toBe(1);
-		});
-	}, 20_000);
+	it.each([
+		// Another build's rollup: same columns, other fact definitions. Only a writable open rebuilds it, which the
+		// read-only paint never does.
+		[
+			"the stored rollup was built under another version",
+			"UPDATE message_rollup SET requests = requests * 10; UPDATE meta SET value = 'other' WHERE key = 'rollup_version'",
+		],
+		[
+			"the database was written before the hourly rollup",
+			"DROP TABLE message_rollup; DROP TABLE rollup_dirty; DELETE FROM meta WHERE key = 'rollup_version'",
+		],
+	])(
+		"reads the raw rows when %s",
+		async (_, plant) => {
+			await inUtc(async () => {
+				await db.initDb();
+				const timestamp = Date.now() - 60 * 60_000;
+				db.insertMessageStats([request("a", timestamp), request("b", timestamp + 1)]);
+				await refreshRollups();
+				db.closeDb();
+				const raw = new Database(getStatsDbPath());
+				raw.exec(plant);
+				raw.close();
+				expect(db.readDailyActivity()?.reduce((sum, point) => sum + point.requests, 0)).toBe(2);
+			});
+		},
+		20_000,
+	);
 
 	it("reads no activity before any database exists", () => {
 		expect(db.readDailyActivity()).toBeNull();
 	});
+
+	it("does not publish an unmigrated db singleton when initDb fails on a transient write lock and completes migrations on retry", async () => {
+		await db.initDb();
+		const ts = Date.now() - 60_000;
+		db.insertMessageStats([request("lock-retry", ts)]);
+		db.closeDb();
+
+		// Put the database in a pending-migration state so initDb must write during initialization.
+		const raw = new Database(getStatsDbPath());
+		raw.run("UPDATE messages SET cost_no_cache_input = NULL WHERE entry_id = 'lock-retry'");
+		raw.run("DELETE FROM meta WHERE key = 'cost_no_cache_input_v1'");
+		raw.close();
+
+		const prevTimeout = process.env[db.STATS_BUSY_TIMEOUT_MS_ENV];
+		process.env[db.STATS_BUSY_TIMEOUT_MS_ENV] = "25";
+		try {
+			await expect(whileLocked(() => db.initDb())).rejects.toThrow(/locked|busy/i);
+			// Failed init must close its handle and leave the singleton unset so retry re-runs migrations.
+			expect(db.currentDb()).toBeNull();
+
+			// Retry after the transient lock clears: migrations and backfills must run to completion.
+			await db.initDb();
+			const opened = db.currentDb();
+			expect(opened).not.toBeNull();
+			const row = opened!
+				.query<{ cost_no_cache_input: number | null }, []>(
+					"SELECT cost_no_cache_input FROM messages WHERE entry_id = 'lock-retry'",
+				)
+				.get();
+			expect(row?.cost_no_cache_input).not.toBeNull();
+			const backfillSentinel = opened!
+				.query<{ value: string }, []>("SELECT value FROM meta WHERE key = 'cost_no_cache_input_v1'")
+				.get();
+			expect(backfillSentinel?.value).toBe("complete");
+		} finally {
+			if (prevTimeout === undefined) delete process.env[db.STATS_BUSY_TIMEOUT_MS_ENV];
+			else process.env[db.STATS_BUSY_TIMEOUT_MS_ENV] = prevTimeout;
+		}
+	}, 20_000);
 });

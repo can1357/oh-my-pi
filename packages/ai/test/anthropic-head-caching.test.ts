@@ -1,24 +1,18 @@
 /**
- * Unit test: the general (API-key, non-OAuth) Anthropic path must anchor a
- * cache breakpoint on the stable request head — the last system block and the
- * last tool definition — in addition to the moving message tail. Without the
- * head anchor, tail churn re-writes the whole tools+system prefix uncached,
- * which is the prompt-cache hit-rate regression this patch fixes.
- *
- * The canonical cache order is tools -> system -> messages and Anthropic allows
- * at most 4 breakpoints per request, so we also assert the total stays within
- * budget and that head caching is gated off when caching is disabled.
- *
- * No network: a capturing `fetch` records the serialized wire body and returns
- * a 400 so the request short-circuits.
+ * The general (API-key, non-OAuth) Anthropic path anchors a cache breakpoint on the
+ * stable request head (last system block, last tool) besides the moving message tail;
+ * without it, tail churn re-writes the whole tools+system prefix uncached. Cache order
+ * is tools -> system -> messages with at most 4 breakpoints, so every capture also
+ * asserts the budget. No network: a capturing fetch answers 400.
  */
 import { describe, expect, it } from "bun:test";
-import type { MessageCreateParams, TextBlockParam } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
-import type { AssistantMessage, CacheRetention, Context, Message, Model, ModelSpec } from "@oh-my-pi/pi-ai/types";
+import type { MessageCreateParams, TextBlockParam } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
+import type { AssistantMessage, CacheRetention, Context, Message, Model, ModelSpec, Tool } from "@oh-my-pi/pi-ai/types";
 import { markPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { assistantMessage, toolResult } from "./helpers/tai8";
 
 const MODEL_SPEC: ModelSpec<"anthropic-messages"> = {
 	id: "claude-sonnet-4-5",
@@ -32,63 +26,76 @@ const MODEL_SPEC: ModelSpec<"anthropic-messages"> = {
 	contextWindow: 200_000,
 	maxTokens: 8_192,
 };
+const MODEL = buildModel(MODEL_SPEC);
+const oauthModel = (id: string) => buildModel({ ...MODEL_SPEC, id, name: id });
 
-const MODEL: Model<"anthropic-messages"> = buildModel(MODEL_SPEC);
-const VISION_MODEL: Model<"anthropic-messages"> = buildModel({ ...MODEL_SPEC, input: ["text", "image"] });
-
+const tool = (name: string): Tool => ({
+	name,
+	description: name,
+	parameters: { type: "object", properties: {}, additionalProperties: false },
+});
 const CONTEXT: Context = {
 	systemPrompt: ["You are a precise assistant.", "Follow the house style guide."],
 	messages: [{ role: "user", content: "Use the tools", timestamp: 1 }],
-	tools: [
-		{
-			name: "lookup",
-			description: "Lookup a value",
-			parameters: { type: "object", properties: {}, additionalProperties: false },
-		},
-		{
-			name: "compute",
-			description: "Compute a value",
-			parameters: { type: "object", properties: {}, additionalProperties: false },
-		},
-	],
+	tools: [tool("lookup"), tool("compute")],
 };
 
-async function captureWireBody(
-	cacheRetention?: CacheRetention,
-	context: Context = CONTEXT,
+const anthropic = { api: "anthropic-messages", provider: "anthropic", model: "claude-sonnet-4-5" } as const;
+const reply = (text: string, extra?: Partial<AssistantMessage>) =>
+	assistantMessage([{ type: "text", text }], { ...anthropic, ...extra });
+const user = (content: string, extra?: object): Message => ({ role: "user", content, timestamp: 0, ...extra });
+const perCall = (content = "per-call context"): Message => {
+	const message: Message = { role: "developer", content, timestamp: 0 };
+	markPerCallContextMessage(message);
+	return message;
+};
+/** `user i` / `assistant i` pairs for turns `from..to`; `turn` overrides the per-turn messages. */
+const turns = (to: number, turn = (i: number): Message[] => [user(`user ${i}`), reply(`assistant ${i}`)], from = 1) =>
+	Array.from({ length: to - from + 1 }, (_, index) => turn(from + index)).flat();
+
+const hasCache = (block: unknown) => (block as { cache_control?: unknown }).cache_control != null;
+const countBreakpoints = (body: MessageCreateParams) =>
+	[
+		...textSystem(body),
+		...(body.tools ?? []),
+		...body.messages.flatMap(m => (Array.isArray(m.content) ? m.content : [])),
+	].filter(hasCache).length;
+const textSystem = (body: MessageCreateParams): TextBlockParam[] =>
+	Array.isArray(body.system) ? body.system.filter((block): block is TextBlockParam => typeof block !== "string") : [];
+const cachedSystem = (body: MessageCreateParams) =>
+	textSystem(body).flatMap((block, index) => (hasCache(block) ? [index] : []));
+const cachedMessages = (body: MessageCreateParams) =>
+	body.messages.flatMap((message, index) =>
+		Array.isArray(message.content) && message.content.some(hasCache) ? [index] : [],
+	);
+
+async function capture(
+	context: Partial<Context> = {},
 	model: Model<"anthropic-messages"> = MODEL,
+	cacheRetention?: CacheRetention,
 ): Promise<MessageCreateParams> {
 	let body: MessageCreateParams | undefined;
 	const fetchMock = (async (_input: string | URL | Request, init?: RequestInit) => {
 		body = JSON.parse(requestBodyText(init) ?? "{}") as MessageCreateParams;
-		return new Response(
-			JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "captured" } }),
-			{ status: 400, headers: { "Content-Type": "application/json" } },
+		return Response.json(
+			{ type: "error", error: { type: "invalid_request_error", message: "captured" } },
+			{ status: 400 },
 		);
 	}) as typeof fetch;
-
-	await streamAnthropic(model, context, {
-		apiKey: "sk-ant-api-test",
-		...(cacheRetention ? { cacheRetention } : {}),
-		fetch: fetchMock,
-	})
+	await streamAnthropic(
+		model,
+		{ ...CONTEXT, ...context },
+		{ apiKey: "sk-ant-api-test", cacheRetention, fetch: fetchMock },
+	)
 		.result()
 		.catch(() => undefined);
-
 	if (!body) throw new Error("wire body was not captured");
+	expect(countBreakpoints(body)).toBeLessThanOrEqual(4);
 	return body;
 }
 
-/**
- * Builds one OAuth request and aborts it once the payload is built. `message`
- * is the terminal message; its `requestControls` go on the reply appended for
- * the next turn.
- */
-async function captureTurn(
-	model: Model<"anthropic-messages">,
-	context: Context,
-	sessionId: string,
-): Promise<{ body: MessageCreateParams; message: AssistantMessage }> {
+/** One OAuth request aborted once built; `message.requestControls` go on the next turn's reply. */
+async function captureTurn(model: Model<"anthropic-messages">, context: Context, sessionId: string) {
 	const controller = new AbortController();
 	let body: MessageCreateParams | undefined;
 	const message = await streamAnthropic(model, context, {
@@ -102,690 +109,273 @@ async function captureTurn(
 		},
 	}).result();
 	if (!body) throw new Error("wire body was not captured");
+	expect(countBreakpoints(body)).toBeLessThanOrEqual(4);
 	return { body, message };
 }
 
-function countCacheBreakpoints(body: MessageCreateParams): number {
-	let count = 0;
-	for (const block of body.system ?? []) {
-		if (typeof block !== "string" && block.cache_control != null) count++;
-	}
-	for (const tool of body.tools ?? []) {
-		if ((tool as { cache_control?: unknown }).cache_control != null) count++;
-	}
-	for (const message of body.messages ?? []) {
-		if (Array.isArray(message.content)) {
-			for (const block of message.content) {
-				if ((block as { cache_control?: unknown }).cache_control != null) count++;
-			}
-		}
-	}
-	return count;
-}
-
-function textSystemBlocks(body: MessageCreateParams): TextBlockParam[] {
-	const system = body.system;
-	if (!Array.isArray(system)) return [];
-	return system.filter((block): block is TextBlockParam => typeof block !== "string");
-}
-
-function findCachedMessageIndices(body: MessageCreateParams): number[] {
-	const indices: number[] = [];
-	for (let idx = 0; idx < (body.messages?.length ?? 0); idx++) {
-		const msg = body.messages[idx];
-		if (
-			Array.isArray(msg?.content) &&
-			msg.content.some(b => typeof b === "object" && b != null && "cache_control" in b && b.cache_control != null)
-		) {
-			indices.push(idx);
-		}
-	}
-	return indices;
-}
-function assistantMessage(text: string, timestamp: number): AssistantMessage {
-	return {
-		role: "assistant",
-		content: [{ type: "text", text }],
-		api: "anthropic-messages",
-		provider: "anthropic",
-		model: "claude-sonnet-4-5",
-		usage: {
-			input: 1,
-			output: 1,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 2,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
-		stopReason: "stop",
-		timestamp,
-	};
-}
-
 describe("anthropic head caching (general API-key path)", () => {
-	it("anchors cache_control on the last system block", async () => {
-		const body = await captureWireBody();
-		const system = body.system;
-		if (!Array.isArray(system)) throw new Error("expected system blocks array");
-
-		const last = system[system.length - 1];
-		expect(typeof last === "string" ? undefined : last.cache_control?.type).toBe("ephemeral");
-
-		// Only the final system block is anchored, not every block.
-		const earlier = system[0];
-		expect(typeof earlier === "string" ? undefined : earlier.cache_control).toBeUndefined();
-	});
-
-	it("anchors cache_control on the last tool definition", async () => {
-		const body = await captureWireBody();
-		const tools = body.tools ?? [];
-		expect(tools.length).toBeGreaterThan(1);
-
-		const last = tools[tools.length - 1] as { cache_control?: { type?: string } };
-		expect(last.cache_control?.type).toBe("ephemeral");
-
-		// Only the final tool is anchored, not every tool.
-		const first = tools[0] as { cache_control?: unknown };
-		expect(first.cache_control).toBeUndefined();
-	});
-
-	it("preserves the moving message-tail breakpoint", async () => {
-		const body = await captureWireBody();
-		const trailing = body.messages[body.messages.length - 1];
-		expect(Array.isArray(trailing.content)).toBe(true);
-		if (!Array.isArray(trailing.content)) return;
-		const lastBlock = trailing.content[trailing.content.length - 1] as { cache_control?: { type?: string } };
-		expect(lastBlock.cache_control?.type).toBe("ephemeral");
-	});
-
-	it("keeps the rolling tail breakpoint advancing past interior per-call context", async () => {
-		const buildHistory = (turns: number): Message[] => {
-			const messages: Message[] = [
-				{ role: "user", content: "stable user", timestamp: 1 },
-				assistantMessage("stable assistant", 2),
-			];
-			const perCallMessage: Message = {
-				role: "developer",
-				content: "per-call context",
-				attribution: "agent",
-				timestamp: 3,
-			};
-			markPerCallContextMessage(perCallMessage);
-			messages.push(perCallMessage);
-			for (let turn = 1; turn <= turns; turn++) {
-				messages.push({ role: "user", content: `later user ${turn}`, timestamp: turn * 2 + 2 });
-				messages.push(assistantMessage(`later assistant ${turn}`, turn * 2 + 3));
-			}
-			return messages;
-		};
-		// The interior per-call mark truncates the reusable prefix at the mark
-		// but must not freeze the tail: across two successive histories the
-		// tail breakpoint index must advance with the new messages.
-		const tailBreakpoint = async (turns: number): Promise<number> => {
-			const body = await captureWireBody(undefined, { ...CONTEXT, messages: buildHistory(turns) });
-			expect(countCacheBreakpoints(body)).toBeLessThanOrEqual(4);
-			const cached = findCachedMessageIndices(body);
-			return Math.max(...cached);
-		};
-		const first = await tailBreakpoint(15);
-		const second = await tailBreakpoint(16);
-		expect(second).toBeGreaterThan(first);
-	});
-
-	it("pins checkpoints across an interior per-call mark in a long conversation", async () => {
-		// 32 conversational turns with a per-call context message inserted
-		// between turns 20 and 21. The mark splits the request into a stable
-		// prefix (turns 1-20) whose bytes repeat next turn and a rebuilt tail
-		// (turns 21-32 plus the current request) that does not, so placement
-		// across it is the case a single backward walk has to get right: the
-		// decimation checkpoint belongs to a turn BEHIND the mark, the
-		// sub-prefix anchor to the newest message before it, and the rolling
-		// tail anchor to the newest message of all — never to the mark itself.
-		const messages: Message[] = [];
-		for (let i = 1; i <= 32; i++) {
-			messages.push({ role: "user", content: `user ${i}`, timestamp: i * 2 });
-			messages.push(assistantMessage(`assistant ${i}`, i * 2 + 1));
-		}
-		const perCallMessage: Message = { role: "developer", content: "per-call context", timestamp: 99 };
-		markPerCallContextMessage(perCallMessage);
-		// Between assistant 20 (index 39) and user 21 (index 40): the mark takes
-		// wire index 40 and shifts every later turn by one.
-		messages.splice(40, 0, perCallMessage);
-
-		const body = await captureWireBody(undefined, { ...CONTEXT, tools: [], messages });
-		// 65 conversation messages plus the `Continue.` pad the converter appends
-		// behind the trailing assistant.
-		expect(body.messages).toHaveLength(66);
-		expect(countCacheBreakpoints(body)).toBeLessThanOrEqual(4);
-		// Turn i sits at wire index 2*(i-1) before the mark and 2*(i-1)+1 after:
-		// 39 = assistant 20, the newest message before the mark; 28 = user 15, the
-		// decimation checkpoint inside the stable prefix; 64 = assistant 32, the
-		// rolling tail anchor. Nothing lands on the mark at 40.
-		expect(findCachedMessageIndices(body)).toEqual([28, 39, 64]);
-
-		// With tools sent, the tool definition takes one of the four breakpoints
-		// and the budget runs out before the sub-prefix anchor.
-		const withTools = await captureWireBody(undefined, { ...CONTEXT, messages });
-		expect(findCachedMessageIndices(withTools)).toEqual([28, 64]);
-	});
-
-	it("shares the cached reply prefix between a side request and the next user turn", async () => {
-		const persisted: Message[] = [
-			{ role: "user", content: "Fix the issue", timestamp: 1 },
-			assistantMessage("Fixed.", 2),
-		];
-		const reminder: Message = { role: "developer", content: "No tools", timestamp: 3 };
-		const sidePrompt: Message = { role: "user", content: "Predict the next user message", timestamp: 4 };
-		markPerCallContextMessage(reminder);
-		markPerCallContextMessage(sidePrompt);
-		const side = await captureWireBody(undefined, { ...CONTEXT, messages: [...persisted, reminder, sidePrompt] });
-		const nextTurn = await captureWireBody(undefined, {
-			...CONTEXT,
-			messages: [...persisted, { role: "user", content: "Review the test", timestamp: 5 }],
-		});
-
-		expect(findCachedMessageIndices(side).filter(index => index >= 1)).toEqual([1]);
-		expect(findCachedMessageIndices(nextTurn)).toContain(1);
-		expect(side.messages[1]?.content).toEqual(nextTurn.messages[1]?.content);
-	});
-
-	it("bounds the stable prefix at the oldest of several per-call marks", async () => {
-		// 40 turns with per-call marks after turns 32 and 36. Only the prefix
-		// before the OLDEST mark repeats next request, so decimation counts and
-		// the sub-prefix anchor must both come from turns 1-32, not 1-36.
-		const messages: Message[] = [];
-		for (let i = 1; i <= 40; i++) {
-			messages.push({ role: "user", content: `user ${i}`, timestamp: i * 2 });
-			messages.push(assistantMessage(`assistant ${i}`, i * 2 + 1));
-		}
-		const mark = (timestamp: number): Message => {
-			const message: Message = { role: "developer", content: "per-call context", timestamp };
-			markPerCallContextMessage(message);
-			return message;
-		};
-		// After assistant 36 (index 71) first, so the earlier splice index holds.
-		messages.splice(72, 0, mark(98));
-		messages.splice(64, 0, mark(99));
-
-		const body = await captureWireBody(undefined, { ...CONTEXT, systemPrompt: [], tools: [], messages });
-		expect(countCacheBreakpoints(body)).toBeLessThanOrEqual(4);
-		// 28 = user 15 and 58 = user 30 (decimation inside turns 1-32); 63 =
-		// assistant 32, the newest message before the oldest mark; 81 = the
-		// rolling tail anchor.
-		expect(findCachedMessageIndices(body)).toEqual([28, 58, 63, 81]);
+	it("anchors only the last system block, the last tool, and the message tail", async () => {
+		const body = await capture();
+		expect(cachedSystem(body)).toEqual([1]);
+		expect((body.tools ?? []).map(hasCache)).toEqual([false, true]);
+		const tail = body.messages.at(-1)?.content;
+		expect(Array.isArray(tail) && hasCache(tail.at(-1))).toBe(true);
 	});
 
 	it("adds no breakpoints when caching is disabled", async () => {
-		const body = await captureWireBody("none");
-		expect(countCacheBreakpoints(body)).toBe(0);
+		expect(countBreakpoints(await capture({}, MODEL, "none"))).toBe(0);
 	});
 
-	it("anchors historical decimation checkpoints every 15 user turns in long conversations", async () => {
-		const messages: Message[] = [];
-		for (let i = 1; i <= 20; i++) {
-			messages.push({ role: "user", content: `user ${i}`, timestamp: i * 2 });
-			messages.push(assistantMessage(`assistant ${i}`, i * 2 + 1));
-		}
+	// The interior per-call mark truncates the reusable prefix but must not freeze the tail.
+	it("keeps the rolling tail breakpoint advancing past interior per-call context", async () => {
+		const tail = async (count: number) => {
+			const messages = [user("stable user"), reply("stable assistant"), perCall(), ...turns(count)];
+			return Math.max(...cachedMessages(await capture({ messages })));
+		};
+		expect(await tail(16)).toBeGreaterThan(await tail(15));
+	});
 
-		const body = await captureWireBody(undefined, {
-			...CONTEXT,
-			messages,
+	// The mark splits a stable prefix (turns 1-20) from a rebuilt tail: the decimation
+	// checkpoint (user 15 = 28) and sub-prefix anchor (assistant 20 = 39) sit behind it,
+	// the rolling tail (assistant 32 = 64) after it, and nothing lands on the mark at 40.
+	it("pins checkpoints across an interior per-call mark in a long conversation", async () => {
+		const messages = [...turns(20), perCall(), ...turns(32, undefined, 21)];
+		const body = await capture({ tools: [], messages });
+		// 65 conversation messages plus the `Continue.` pad behind the trailing assistant.
+		expect(body.messages).toHaveLength(66);
+		expect(cachedMessages(body)).toEqual([28, 39, 64]);
+		// A tool definition takes one breakpoint, so the sub-prefix anchor runs out of budget.
+		expect(cachedMessages(await capture({ messages }))).toEqual([28, 64]);
+	});
+
+	it("shares the cached reply prefix between a side request and the next user turn", async () => {
+		const persisted = [user("Fix the issue"), reply("Fixed.")];
+		const side = await capture({
+			messages: [...persisted, perCall("No tools"), perCall("Predict the next user message")],
 		});
+		const next = await capture({ messages: [...persisted, user("Review the test")] });
 
-		expect(countCacheBreakpoints(body)).toBeLessThanOrEqual(4);
-		const cached = findCachedMessageIndices(body);
-		// The 15th user turn is at index 28 (user 1 = 0, assistant 1 = 1 ... user 15 = 28).
-		expect(cached).toContain(28);
-		// The trailing assistant message (index 39) is also cached.
-		expect(cached).toContain(39);
-		expect(cached).toHaveLength(2);
+		expect(cachedMessages(side).filter(index => index >= 1)).toEqual([1]);
+		expect(cachedMessages(next)).toContain(1);
+		expect(side.messages[1]?.content).toEqual(next.messages[1]?.content);
 	});
 
-	it("keeps the same decimation checkpoint anchored across successive turns", async () => {
-		const messages16: Message[] = [];
-		for (let i = 1; i <= 16; i++) {
-			messages16.push({ role: "user", content: `user ${i}`, timestamp: i * 2 });
-			messages16.push(assistantMessage(`assistant ${i}`, i * 2 + 1));
-		}
-
-		const messages17: Message[] = [...messages16];
-		messages17.push({ role: "user", content: "user 17", timestamp: 35 });
-		messages17.push(assistantMessage("assistant 17", 36));
-
-		const body16 = await captureWireBody(undefined, { ...CONTEXT, messages: messages16 });
-		const body17 = await captureWireBody(undefined, { ...CONTEXT, messages: messages17 });
-
-		const cached16 = findCachedMessageIndices(body16);
-		const cached17 = findCachedMessageIndices(body17);
-
-		// Index 28 is the 15th user turn. Both turns 16 and 17 must keep index 28 anchored.
-		expect(cached16).toContain(28);
-		expect(cached17).toContain(28);
-
-		// The trailing message advances while the decimation anchor stays stable.
-		expect(cached16).toContain(31);
-		expect(cached17).toContain(33);
+	// Only the prefix before the OLDEST mark repeats next request: 28 / 58 decimation inside
+	// turns 1-32, 63 = assistant 32 before the oldest mark, 81 = rolling tail.
+	it("bounds the stable prefix at the oldest of several per-call marks", async () => {
+		const messages = [...turns(32), perCall(), ...turns(36, undefined, 33), perCall(), ...turns(40, undefined, 37)];
+		expect(cachedMessages(await capture({ systemPrompt: [], tools: [], messages }))).toEqual([28, 58, 63, 81]);
 	});
 
-	it("does not count tool_result messages toward decimation and anchors the 15th conversational turn", async () => {
-		const messages: Message[] = [];
-		for (let i = 1; i <= 15; i++) {
-			messages.push({ role: "user", content: `user ${i}`, timestamp: i * 10 });
-			messages.push({
-				role: "assistant",
-				content: [{ type: "toolCall", id: `call-${i}`, name: "lookup", arguments: {} }],
-				api: "anthropic-messages",
-				provider: "anthropic",
-				model: "claude-sonnet-4-5",
-				usage: {
-					input: 1,
-					output: 1,
-					cacheRead: 0,
-					cacheWrite: 0,
-					totalTokens: 2,
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-				},
-				stopReason: "toolUse",
-				timestamp: i * 10 + 1,
-			});
-			messages.push({
-				role: "toolResult",
-				toolCallId: `call-${i}`,
+	it.each<[string, Message[], Partial<Context>, number[]]>([
+		// Checkpoints land every 15 user turns (user 15 = 28) beside the tail.
+		["20 turns", turns(20), {}, [28, 39]],
+		["16 turns", turns(16), {}, [28, 31]],
+		// The decimation anchor stays put while the tail advances.
+		["17 turns", turns(17), {}, [28, 33]],
+		// With a budget of 2 the latest checkpoint (user 30) wins.
+		["35 turns", turns(35), {}, [58, 69]],
+		// Without head breakpoints the budget of 4 keeps both checkpoints and the last two messages.
+		["35 turns without head", turns(35), { systemPrompt: [], tools: [] }, [28, 58, 68, 69]],
+		// A trailing thinking-only assistant cannot take cache_control; user 16 (30) does.
+		[
+			"a thinking-only trailing assistant",
+			[
+				...turns(15),
+				user("user 16"),
+				assistantMessage([{ type: "thinking", thinking: "long", thinkingSignature: "sig-1" }], anthropic),
+			],
+			{},
+			[28, 30],
+		],
+	])("places decimation checkpoints for %s", async (_name, messages, context, expected) => {
+		expect(cachedMessages(await capture({ ...context, messages }))).toEqual(expected);
+	});
+
+	const toolTurn =
+		(isError: boolean) =>
+		(i: number): Message[] => [
+			user(`user ${i}`),
+			assistantMessage([{ type: "toolCall", id: `call-${i}`, name: "lookup", arguments: {} }], anthropic),
+			toolResult(`call-${i}`, `result ${i}`, {
 				toolName: "lookup",
-				isError: false,
-				content: [{ type: "text", text: `result ${i}` }],
-				timestamp: i * 10 + 2,
-			});
-		}
-
-		const body = await captureWireBody(undefined, { ...CONTEXT, messages });
-		expect(countCacheBreakpoints(body)).toBeLessThanOrEqual(4);
-
-		const cached = findCachedMessageIndices(body);
-		// Each turn adds 3 messages: user text (idx 3*(i-1)), toolCall (3*(i-1)+1), toolResult (3*(i-1)+2).
-		// The 15th conversational user message is at index 3 * 14 = 42.
-		// If wire user messages were counted, ordinal 15 would be user 8 at index 21.
-		expect(cached).toContain(42);
-		expect(cached).not.toContain(21);
-		// The trailing toolResult message (index 44) is also cached.
-		expect(cached).toContain(44);
-	});
-
-	it("treats an error tool result with hoisted images as a tool result, not a conversational turn", async () => {
-		const messages: Message[] = [];
-		for (let i = 1; i <= 15; i++) {
-			messages.push({ role: "user", content: `user ${i}`, timestamp: i * 10 });
-			messages.push({
-				role: "assistant",
-				content: [{ type: "toolCall", id: `call-${i}`, name: "lookup", arguments: {} }],
-				api: "anthropic-messages",
-				provider: "anthropic",
-				model: "claude-sonnet-4-5",
-				usage: {
-					input: 1,
-					output: 1,
-					cacheRead: 0,
-					cacheWrite: 0,
-					totalTokens: 2,
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-				},
-				stopReason: "toolUse",
-				timestamp: i * 10 + 1,
-			});
-			// Anthropic rejects images inside an error tool result, so buildToolResultBlock
-			// hoists them after the tool_result run, producing [tool_result, text, image] on
-			// the wire. Detecting tool results by `content[0]` keeps these out of the turn count.
-			messages.push({
-				role: "toolResult",
-				toolCallId: `call-${i}`,
-				toolName: "lookup",
-				isError: true,
-				content: [
-					{ type: "text", text: `failure ${i}` },
-					{ type: "image", data: "iVBORw0KGgo=", mimeType: "image/png" },
-				],
-				timestamp: i * 10 + 2,
-			});
-		}
-
-		const body = await captureWireBody(undefined, { ...CONTEXT, messages }, VISION_MODEL);
-		expect(countCacheBreakpoints(body)).toBeLessThanOrEqual(4);
-
-		// Confirm the hoisted shape actually reached the wire: tool_result followed by the
-		// "Attached image(s)" text and the image block.
-		const toolResultMessage = body.messages[2];
-		const blocks = Array.isArray(toolResultMessage?.content) ? toolResultMessage.content : [];
-		expect(blocks[0]?.type).toBe("tool_result");
-		expect(blocks.some(block => block.type === "image")).toBe(true);
-
-		const cached = findCachedMessageIndices(body);
-		// The 15th conversational user message is still at index 42; an `every(...)` check
-		// would misread these three-block messages as conversational turns and drift the anchor.
-		expect(cached).toContain(42);
-		expect(cached).not.toContain(21);
-	});
-
-	it("does not count a serialized developer message as a conversational turn", async () => {
-		// A persistent developer message is serialized as wire `role: "user"` on models
-		// without mid-conversation system support, so counting wire roles would treat it
-		// as turn 1 and shift every later checkpoint one message earlier.
-		const messages: Message[] = [{ role: "developer", content: "Session policy reminder.", timestamp: 1 }];
-		for (let i = 1; i <= 15; i++) {
-			messages.push({ role: "user", content: `user ${i}`, timestamp: i * 2 + 1 });
-			messages.push(assistantMessage(`assistant ${i}`, i * 2 + 2));
-		}
-
-		const body = await captureWireBody(undefined, { ...CONTEXT, messages });
-		expect(countCacheBreakpoints(body)).toBeLessThanOrEqual(4);
-
-		// The developer message occupies wire index 0, so user 1 is at index 1 and the
-		// 15th conversational turn is at index 29. Counting wire users would anchor
-		// index 27 (user 14) after only 14 real turns.
-		const developerWire = body.messages[0];
-		expect(developerWire?.role).toBe("user");
-		const cached = findCachedMessageIndices(body);
-		expect(cached).toContain(29);
-		expect(cached).not.toContain(27);
-	});
-
-	it("does not count interior Continue. pads as conversational turns", async () => {
-		// Two adjacent assistant messages force an interior `Continue.` pad, which
-		// enters the wire as `role: "user"` without being a real turn.
-		const messages: Message[] = [];
-		for (let i = 1; i <= 15; i++) {
-			messages.push({ role: "user", content: `user ${i}`, timestamp: i * 3 });
-			messages.push(assistantMessage(`assistant ${i}a`, i * 3 + 1));
-			messages.push(assistantMessage(`assistant ${i}b`, i * 3 + 2));
-		}
-
-		const body = await captureWireBody(undefined, { ...CONTEXT, messages });
-		expect(countCacheBreakpoints(body)).toBeLessThanOrEqual(4);
-
-		// Each turn emits user, assistant, pad, assistant, so the pads sit at indices
-		// 2, 6, 10, … and the 15th conversational turn lands at index 56.
-		const pad = body.messages[2];
-		expect(pad?.role).toBe("user");
-		expect(pad?.content).toBe("Continue.");
-		const cached = findCachedMessageIndices(body);
-		expect(cached).toContain(56);
-		expect(cached).not.toContain(28);
-	});
-
-	it("does not count synthesized stale-tool-result notes as conversational turns", async () => {
-		// An orphan toolResult (no matching toolCall, as after compaction) is rewritten by
-		// transformMessages into a `<stale-tool-result>` note carrying `role: "user"`, so it
-		// is indistinguishable from a real turn by role alone.
-		const messages: Message[] = [
-			{
-				role: "toolResult",
-				toolCallId: "orphan-1",
-				toolName: "lookup",
-				isError: false,
-				content: [{ type: "text", text: "output from a call that no longer exists" }],
-				timestamp: 1,
-			},
+				isError,
+				content: isError
+					? [
+							{ type: "text", text: `failure ${i}` },
+							{ type: "image", data: "iVBORw0KGgo=", mimeType: "image/png" },
+						]
+					: [{ type: "text", text: `result ${i}` }],
+			}),
 		];
-		for (let i = 1; i <= 15; i++) {
-			messages.push({ role: "user", content: `user ${i}`, timestamp: i * 2 + 1 });
-			messages.push(assistantMessage(`assistant ${i}`, i * 2 + 2));
-		}
 
-		const body = await captureWireBody(undefined, { ...CONTEXT, messages });
-		expect(countCacheBreakpoints(body)).toBeLessThanOrEqual(4);
-
-		// The note reaches the wire as a `user` message at index 0.
-		const note = body.messages[0];
-		expect(note?.role).toBe("user");
-		expect(String(note?.content)).toContain("<stale-tool-result");
-
-		// User 1 therefore sits at index 1 and the 15th conversational turn at index 29.
-		// Counting the note would anchor index 27 after only 14 real turns.
-		const cached = findCachedMessageIndices(body);
-		expect(cached).toContain(29);
-		expect(cached).not.toContain(27);
-	});
-
-	it("does not count agent-authored user messages as conversational turns", async () => {
-		// Compaction and branch summaries are emitted as `role: "user"` with
-		// `attribution: "agent"`, and auto-continue injections carry `synthetic: true`.
-		// Neither is a turn the user took.
-		const messages: Message[] = [
-			{
-				role: "user",
-				content: "<compaction-summary>earlier work</compaction-summary>",
-				attribution: "agent",
-				timestamp: 1,
+	// Only real conversational user turns count toward the 15-turn checkpoint; wire `user`
+	// messages that are not turns would shift the anchor (to `excluded`) if counted.
+	it.each<[string, Message[], number, number, Model<"anthropic-messages">, (body: MessageCreateParams) => void]>([
+		// Each turn is user, toolCall, toolResult: user 15 sits at 42, wire-user ordinal 15 at 21.
+		[
+			"tool_result messages",
+			turns(15, toolTurn(false)),
+			42,
+			21,
+			MODEL,
+			body => expect(cachedMessages(body)).toContain(44),
+		],
+		// Images in an error tool result are hoisted behind it ([tool_result, text, image]),
+		// so detection by `content[0]` must keep the message out of the count.
+		[
+			"error tool results with hoisted images",
+			turns(15, toolTurn(true)),
+			42,
+			21,
+			buildModel({ ...MODEL_SPEC, input: ["text", "image"] }),
+			body => {
+				const blocks = body.messages[2]?.content;
+				expect(Array.isArray(blocks) && blocks[0]?.type).toBe("tool_result");
+				expect(Array.isArray(blocks) && blocks.some(block => block.type === "image")).toBe(true);
 			},
-			{ role: "user", content: "auto-continue", synthetic: true, timestamp: 2 },
-		];
-		for (let i = 1; i <= 15; i++) {
-			messages.push({ role: "user", content: `user ${i}`, timestamp: i * 2 + 3 });
-			messages.push(assistantMessage(`assistant ${i}`, i * 2 + 4));
-		}
-
-		const body = await captureWireBody(undefined, { ...CONTEXT, messages });
-		expect(countCacheBreakpoints(body)).toBeLessThanOrEqual(4);
-
-		// Both land on the wire as `user`, occupying indices 0 and 1, so the 15th
-		// conversational turn is at index 30. Counting them would anchor index 26.
-		expect(body.messages[0]?.role).toBe("user");
-		expect(body.messages[1]?.role).toBe("user");
-		const cached = findCachedMessageIndices(body);
-		expect(cached).toContain(30);
-		expect(cached).not.toContain(26);
-	});
-
-	it("preserves the decimation anchor when the trailing assistant turn is thinking-only", async () => {
-		const messages: Message[] = [];
-		for (let i = 1; i <= 15; i++) {
-			messages.push({ role: "user", content: `user ${i}`, timestamp: i * 2 });
-			messages.push(assistantMessage(`assistant ${i}`, i * 2 + 1));
-		}
-		messages.push({ role: "user", content: "user 16", timestamp: 35 });
-		messages.push({
-			role: "assistant",
-			content: [{ type: "thinking", thinking: "long deliberation", thinkingSignature: "sig-1" }],
-			api: "anthropic-messages",
-			provider: "anthropic",
-			model: "claude-sonnet-4-5",
-			usage: {
-				input: 1,
-				output: 1,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 2,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			stopReason: "stop",
-			timestamp: 36,
-		});
-
-		const body = await captureWireBody(undefined, { ...CONTEXT, messages });
-		expect(countCacheBreakpoints(body)).toBeLessThanOrEqual(4);
-
-		const cached = findCachedMessageIndices(body);
-		// The 15th user turn is at index 28. It must still be anchored even though the trailing assistant
-		// cannot receive cache_control.
-		expect(cached).toContain(28);
-		// The trailing thinking assistant cannot accept cache_control, so the fallback user turn 16 (index 30) gets it.
-		expect(cached).toContain(30);
-	});
-	it("clamps total breakpoints to 4 even with multiple decimation checkpoints", async () => {
-		const messages: Message[] = [];
-		for (let i = 1; i <= 35; i++) {
-			messages.push({ role: "user", content: `user ${i}`, timestamp: i * 2 });
-			messages.push(assistantMessage(`assistant ${i}`, i * 2 + 1));
-		}
-
-		const body = await captureWireBody(undefined, {
-			...CONTEXT,
-			messages,
-		});
-
-		expect(countCacheBreakpoints(body)).toBeLessThanOrEqual(4);
-		const cached = findCachedMessageIndices(body);
-		// When budget is 2, the latest decimation checkpoint (user 30, index 58) is selected.
-		expect(cached).toContain(58);
-		expect(cached).toContain(69);
-		expect(cached).toHaveLength(2);
+		],
+		// Serialized as wire `user` on models without mid-conversation system support.
+		[
+			"a developer message",
+			[{ role: "developer", content: "Policy.", timestamp: 0 }, ...turns(15)],
+			29,
+			27,
+			MODEL,
+			body => expect(body.messages[0]?.role).toBe("user"),
+		],
+		// Adjacent assistants force interior pads at 2, 6, 10, …
+		[
+			"interior Continue. pads",
+			turns(15, i => [user(`user ${i}`), reply(`assistant ${i}a`), reply(`assistant ${i}b`)]),
+			56,
+			28,
+			MODEL,
+			body => expect(body.messages[2]).toMatchObject({ role: "user", content: "Continue." }),
+		],
+		// An orphan toolResult (after compaction) becomes a `<stale-tool-result>` user note.
+		[
+			"synthesized stale-tool-result notes",
+			[toolResult("orphan-1", "gone", { toolName: "lookup" }), ...turns(15)],
+			29,
+			27,
+			MODEL,
+			body => expect(String(body.messages[0]?.content)).toContain("<stale-tool-result"),
+		],
+		// Compaction summaries carry `attribution: "agent"`, auto-continue `synthetic: true`.
+		[
+			"agent-authored user messages",
+			[
+				user("<compaction-summary>earlier</compaction-summary>", { attribution: "agent" }),
+				user("auto-continue", { synthetic: true }),
+				...turns(15),
+			],
+			30,
+			26,
+			MODEL,
+			body => expect(body.messages.slice(0, 2).map(message => message.role)).toEqual(["user", "user"]),
+		],
+	])("does not count %s as conversational turns", async (_name, messages, anchored, excluded, model, checkWire) => {
+		const body = await capture({ messages }, model);
+		checkWire(body);
+		expect(cachedMessages(body)).toContain(anchored);
+		expect(cachedMessages(body)).not.toContain(excluded);
 	});
 
 	it("skips undecoratable trailing messages so tool-control turns keep a rolling tail breakpoint", async () => {
-		const oAuthModel = buildModel({ ...MODEL_SPEC, id: "claude-fable-5-1", name: "Claude Fable 5.1" });
-		const extra = {
-			name: "extra",
-			description: "Extra tool",
-			parameters: { type: "object", properties: {}, additionalProperties: false },
-		};
+		const model = oauthModel("claude-fable-5-1");
+		const extra = tool("extra");
 		// Withdrawn `extra` stays declared through `inactiveTools`, so every other turn sends a tool control.
-		const flap = (turn: number): Pick<Context, "tools" | "inactiveTools"> =>
-			turn % 2 === 0
-				? { tools: [...(CONTEXT.tools ?? []), extra] }
-				: { tools: CONTEXT.tools, inactiveTools: [extra] };
-		const captureFlap = (messages: Message[], tools: Pick<Context, "tools" | "inactiveTools">) =>
-			captureTurn(oAuthModel, { systemPrompt: ["You are helpful."], messages, ...tools }, "sess-1");
-		const history: Message[] = [
-			{ role: "user", content: "hello", timestamp: 1 },
-			{ role: "developer", content: "Session policy reminder.", timestamp: 2 },
-		];
-		let flapBody: MessageCreateParams | undefined;
+		const history: Message[] = [user("hello"), { role: "developer", content: "Policy.", timestamp: 0 }];
+		let body: MessageCreateParams | undefined;
 		for (let turn = 1; turn <= 32; turn++) {
-			const flapTurn = await captureFlap([...history], flap(turn));
-			flapBody = flapTurn.body;
-			history.push({
-				...assistantMessage(`answer ${turn}`, turn * 2 + 10),
-				requestControls: flapTurn.message.requestControls,
-			});
-			history.push({ role: "user", content: `question ${turn}`, timestamp: turn * 2 + 11 });
+			const tools =
+				turn % 2 === 0
+					? { tools: [...(CONTEXT.tools ?? []), extra] }
+					: { tools: CONTEXT.tools, inactiveTools: [extra] };
+			const captured = await captureTurn(
+				model,
+				{ systemPrompt: ["You are helpful."], messages: [...history], ...tools },
+				"sess-1",
+			);
+			body = captured.body;
+			history.push(
+				reply(`answer ${turn}`, { requestControls: captured.message.requestControls }),
+				user(`question ${turn}`),
+			);
 		}
-		if (!flapBody) throw new Error("wire body was not captured");
-		expect(countCacheBreakpoints(flapBody)).toBeLessThanOrEqual(4);
-		const flapCached = findCachedMessageIndices(flapBody);
-		const last = (flapBody.messages?.length ?? 0) - 1;
-		expect(flapCached).toContain(last - 1);
-		expect(flapCached).not.toContain(last);
+		if (!body) throw new Error("wire body was not captured");
+		const last = body.messages.length - 1;
+		expect(cachedMessages(body)).toContain(last - 1);
+		expect(cachedMessages(body)).not.toContain(last);
 	});
 
-	it("allocates additional decimation checkpoints when head breakpoints are absent", async () => {
-		const messages: Message[] = [];
-		for (let i = 1; i <= 35; i++) {
-			messages.push({ role: "user", content: `user ${i}`, timestamp: i * 2 });
-			messages.push(assistantMessage(`assistant ${i}`, i * 2 + 1));
-		}
-
-		const body = await captureWireBody(undefined, {
-			systemPrompt: [],
-			tools: [],
-			messages,
-		});
-
-		expect(countCacheBreakpoints(body)).toBeLessThanOrEqual(4);
-		const cached = findCachedMessageIndices(body);
-		// With 0 head breakpoints, budget is 4: keeps both turn 15 (idx 28) and turn 30 (idx 58)
-		// plus the trailing 2 messages (idx 68 and 69).
-		expect(cached).toContain(28);
-		expect(cached).toContain(58);
-		expect(cached).toContain(68);
-		expect(cached).toContain(69);
-		expect(cached).toHaveLength(4);
-	});
+	// 2 OAuth identity blocks + 2 stable blocks + 1 recall suffix: the anchor is the last
+	// stable block; the pre-decorated identity block loses its breakpoint so both rolling
+	// message breakpoints survive.
 	it("keeps the head breakpoint on the stable prefix when the recall suffix refreshes", async () => {
-		const oAuthModel = buildModel({ ...MODEL_SPEC, id: "claude-opus-5", name: "Claude Opus 5" });
-		const captureRecall = (recall: string, messages: Message[]) =>
+		const model = oauthModel("claude-opus-5");
+		const send = (recall: string, messages: Message[]) =>
 			captureTurn(
-				oAuthModel,
-				{ systemPrompt: ["You are helpful.", "Follow the house style.", recall], messages, tools: CONTEXT.tools },
+				model,
+				{ systemPrompt: ["You are helpful.", "House style.", recall], messages, tools: CONTEXT.tools },
 				"sess-recall",
 			);
-		const messages: Message[] = [{ role: "user", content: "hello", timestamp: 1 }];
-		const first = await captureRecall("<memories>\nrecall v1\n</memories>", messages);
-		const before = first.body;
-		const { body: after } = await captureRecall("<memories>\nrecall v2\n</memories>", [
-			...messages,
-			{ ...assistantMessage("hi there", 2), requestControls: first.message.requestControls },
-			{ role: "user", content: "again", timestamp: 3 },
+		const first = await send("<memories>\nv1\n</memories>", [user("hello")]);
+		const { body: after } = await send("<memories>\nv2\n</memories>", [
+			user("hello"),
+			reply("hi there", { requestControls: first.message.requestControls }),
+			user("again"),
 		]);
-		expect(countCacheBreakpoints(after)).toBeLessThanOrEqual(4);
-		// The boundary breakpoint sits on the last stable block: with 2 OAuth
-		// identity blocks + 2 stable prompt blocks + 1 recall suffix, the
-		// anchor is index 3. The pre-decorated identity block (index 1) loses
-		// its breakpoint so the head stays at tool + system and both rolling
-		// message breakpoints survive.
-		const systemAfter = textSystemBlocks(after);
-		const cachedSystem = systemAfter
-			.map((block, index) => ("cache_control" in block && block.cache_control != null ? index : -1))
-			.filter(index => index >= 0);
-		expect(cachedSystem).toEqual([systemAfter.length - 2]);
-		expect(findCachedMessageIndices(after)).toHaveLength(2);
-		expect(textSystemBlocks(before).length).toBe(systemAfter.length);
-		// Stable prefix bytes survive the recall refresh: strip the volatile
-		// suffix and the per-turn cache_control, then compare.
-		const stableText = (body: MessageCreateParams): string[] =>
-			textSystemBlocks(body)
-				.filter(block => !block.text.startsWith("<memories>"))
-				.map(block => block.text);
-		expect(stableText(after)).toEqual(stableText(before));
+
+		expect(cachedSystem(after)).toEqual([textSystem(after).length - 2]);
+		expect(cachedMessages(after)).toHaveLength(2);
+		const stable = (body: MessageCreateParams) =>
+			textSystem(body).flatMap(block => (block.text.startsWith("<memories>") ? [] : [block.text]));
+		expect(stable(after)).toEqual(stable(first.body));
 	});
 
+	// Coding-agent layout: static prompt, cwd-derived project context, per-spawn role, recall.
 	it("anchors before the first volatile segment so blocks appended behind it stay out of the cached head", async () => {
-		// Coding-agent layout: static prompt, cwd-derived `<project-context>`,
-		// per-spawn subagent role text, then per-turn recall.
-		const capture = (cwd: string, role: string) =>
-			captureWireBody(undefined, {
-				...CONTEXT,
-				systemPrompt: [
-					"Static agent prompt.",
-					`<project-context>\n<file path="${cwd}/AGENTS.md">rules</file>\n</project-context>`,
-					role,
-					"<memories>\nrecall\n</memories>",
-				],
-			});
-		const first = textSystemBlocks(await capture("/work/a", "Role: spawn 1"));
-		const second = textSystemBlocks(await capture("/work/b", "Role: spawn 2"));
-		for (const system of [first, second]) {
-			expect(system.flatMap((block, index) => (block.cache_control != null ? [index] : []))).toEqual([0]);
-		}
+		const system = async (cwd: string, role: string) =>
+			textSystem(
+				await capture({
+					systemPrompt: [
+						"Static agent prompt.",
+						`<project-context>\n<file path="${cwd}/AGENTS.md">rules</file>\n</project-context>`,
+						role,
+						"<memories>\nrecall\n</memories>",
+					],
+				}),
+			);
+		const first = await system("/work/a", "Role: spawn 1");
+		const second = await system("/work/b", "Role: spawn 2");
+		expect(first.flatMap((block, index) => (hasCache(block) ? [index] : []))).toEqual([0]);
+		expect(second.flatMap((block, index) => (hasCache(block) ? [index] : []))).toEqual([0]);
 		expect(second[0]).toEqual(first[0]);
 	});
 
+	// A message-prefix miss still reads tools + the whole system prompt from cache.
 	it("spends the OAuth system breakpoint on the last system block without taking one from the messages", async () => {
-		const oAuthModel = buildModel({ ...MODEL_SPEC, id: "claude-opus-5", name: "Claude Opus 5" });
 		const { body } = await captureTurn(
-			oAuthModel,
+			oauthModel("claude-opus-5"),
 			{
-				systemPrompt: ["You are helpful.", "Follow the house style."],
-				messages: [
-					{ role: "user", content: "hello", timestamp: 1 },
-					assistantMessage("hi there", 2),
-					{ role: "user", content: "again", timestamp: 3 },
-				],
+				systemPrompt: ["You are helpful.", "House style."],
+				messages: [user("hello"), reply("hi there"), user("again")],
 				tools: CONTEXT.tools,
 			},
 			"sess-oauth-anchor",
 		);
-		// 2 OAuth identity blocks + 2 caller prompt blocks. The only system
-		// breakpoint is on the last block, so a message-prefix miss still reads
-		// tools + the whole system prompt from cache.
-		const system = textSystemBlocks(body);
-		const cachedSystem = system
-			.map((block, index) => ("cache_control" in block && block.cache_control != null ? index : -1))
-			.filter(index => index >= 0);
-		expect(cachedSystem).toEqual([system.length - 1]);
-		// The move keeps the head at tool + system, so both rolling message
-		// breakpoints survive.
-		expect(findCachedMessageIndices(body)).toEqual([1, 2]);
+		expect(cachedSystem(body)).toEqual([textSystem(body).length - 1]);
+		expect(cachedMessages(body)).toEqual([1, 2]);
 	});
 
 	it("falls back to tail anchoring when every system block is volatile", async () => {
-		const body = await captureWireBody(undefined, {
+		const body = await capture({
 			systemPrompt: ["<memories>\nonly recall\n</memories>"],
 			tools: [],
-			messages: [{ role: "user", content: "hello", timestamp: 1 }],
+			messages: [user("hello")],
 		});
-		const systemAfter = textSystemBlocks(body);
-		const cachedSystem = systemAfter
-			.map((block, index) => ("cache_control" in block && block.cache_control != null ? index : -1))
-			.filter(index => index >= 0);
-		expect(cachedSystem).toContain(systemAfter.length - 1);
+		expect(cachedSystem(body)).toContain(textSystem(body).length - 1);
 	});
 });
