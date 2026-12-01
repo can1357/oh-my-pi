@@ -2,87 +2,30 @@ import { describe, expect, it } from "bun:test";
 import { parseArgs, reportUnrecognizedFlags } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { applyExtensionFlags } from "@oh-my-pi/pi-coding-agent/cli/extension-flags";
 
-// Regression coverage for issue #2459: `omp --list-models` (a stale flag) was
-// silently consumed as a prompt instead of failing fast — the agent started a
-// real session, connected to MCP, and hung waiting for the model. Any
-// `--`-prefixed token that does not match a built-in OR an extension-registered
-// flag must surface as a hard error before any session/MCP work happens.
 describe("parseArgs — unrecognized flag tracking (#2459)", () => {
-	it("records a bare unknown --flag instead of silently consuming it", () => {
-		const parsed = parseArgs(["--list-models"]);
-
-		expect(parsed.unrecognizedFlags).toEqual(["--list-models"]);
-		expect(parsed.messages).toEqual([]);
+	it.each([
+		["bare unknown flag", ["--list-models"], ["--list-models"], []],
+		["inline value must not leak", ["--list-models=verbose", "hello"], ["--list-models"], ["hello"]],
+		["unknown short flag", ["-x", "msg"], ["-x"], ["msg"]],
+		["stdin marker", ["-"], [], ["-"]],
+	] as const)("%s", (_name, argv, unrecognizedFlags, messages) => {
+		expect(parseArgs([...argv])).toMatchObject({ unrecognizedFlags, messages });
 	});
 
-	it("records the unknown flag without letting `--flag=value` leak `value` into messages", () => {
-		const parsed = parseArgs(["--list-models=verbose", "hello"]);
-
-		expect(parsed.unrecognizedFlags).toEqual(["--list-models"]);
-		// "verbose" was the spliced equals-value and gets dropped by the
-		// unconsumed-equals-value guard; only the real positional survives.
-		expect(parsed.messages).toEqual(["hello"]);
-	});
-
-	it("records a typo in a known flag name and stops the value from binding", () => {
+	it("does not bind a flag typo's value to a model", () => {
 		const parsed = parseArgs(["--modle", "opus", "hi"]);
-
-		expect(parsed.unrecognizedFlags).toEqual(["--modle"]);
+		expect(parsed).toMatchObject({ unrecognizedFlags: ["--modle"], messages: ["opus", "hi"] });
 		expect(parsed.model).toBeUndefined();
-		// `opus` still leaks into messages here (no way to tell from one token
-		// whether it was the flag's intended value); the caller exits on the
-		// non-empty unrecognizedFlags before the prompt is ever sent.
-		expect(parsed.messages).toEqual(["opus", "hi"]);
 	});
 
-	it("records an unknown short flag (`-x`)", () => {
-		const parsed = parseArgs(["-x", "msg"]);
-
-		expect(parsed.unrecognizedFlags).toEqual(["-x"]);
-		expect(parsed.messages).toEqual(["msg"]);
-	});
-
-	it("leaves built-in flags out of unrecognizedFlags", () => {
-		const parsed = parseArgs(["--print", "--model", "opus", "hi"]);
-
-		expect(parsed.unrecognizedFlags).toEqual([]);
-		expect(parsed.print).toBe(true);
-		expect(parsed.model).toBe("opus");
-		expect(parsed.messages).toEqual(["hi"]);
-	});
-
-	it("treats `-` (stdin marker) and `--` (POSIX separator) as non-flags, not unrecognized", () => {
-		// `-` is a stdin marker by convention and shows up in pipelines; `--`
-		// is the POSIX positional separator. Neither is a typo and neither
-		// should fire the unknown-flag error.
-		const dash = parseArgs(["-"]);
-		expect(dash.unrecognizedFlags).toEqual([]);
-		expect(dash.messages).toEqual(["-"]);
-
-		const ddash = parseArgs(["--", "hello"]);
-		expect(ddash.unrecognizedFlags).toEqual([]);
-		// `--` itself is dropped (it is a separator, not a message), `hello`
-		// is the positional.
-		expect(ddash.messages).toEqual(["hello"]);
-	});
-
-	it("treats every token after `--` as a positional, even flag-shaped ones (#2461 review)", () => {
-		// `omp -p -- --explain-this` must forward `--explain-this` as the
-		// prompt body. Without after-separator semantics the unknown-flag guard
-		// trips on it and the CLI exits before any session work.
-		const parsed = parseArgs(["-p", "--", "--explain-this", "-x", "plain"]);
-		expect(parsed.print).toBe(true);
-		expect(parsed.unrecognizedFlags).toEqual([]);
-		expect(parsed.messages).toEqual(["--explain-this", "-x", "plain"]);
-	});
-
-	it("does not expand `@foo` after `--` into a fileArg (POSIX positional semantics)", () => {
-		// After `--`, application-level conventions like `@file` no longer
-		// apply — the token is a literal positional. Lets users include `@`
-		// strings (e.g. emails, handles) in prompts without file lookup.
-		const parsed = parseArgs(["--", "@notes.md", "hello"]);
-		expect(parsed.fileArgs).toEqual([]);
-		expect(parsed.messages).toEqual(["@notes.md", "hello"]);
+	it("recognizes built-ins but treats tokens after -- as literal positionals (#2461)", () => {
+		expect(parseArgs(["-p", "--model", "opus", "--", "--explain-this", "-x", "@notes.md", "plain"])).toMatchObject({
+			print: true,
+			model: "opus",
+			unrecognizedFlags: [],
+			fileArgs: [],
+			messages: ["--explain-this", "-x", "@notes.md", "plain"],
+		});
 	});
 
 	it("clears extension-registered flags from unrecognizedFlags on the post-extension reparse", () => {
@@ -112,36 +55,20 @@ describe("parseArgs — unrecognized flag tracking (#2459)", () => {
 });
 
 describe("reportUnrecognizedFlags — stderr error surface", () => {
-	function capture(unrecognized: string[]): { wrote: string[]; reported: boolean } {
-		const wrote: string[] = [];
-		const reported = reportUnrecognizedFlags({ unrecognizedFlags: unrecognized }, text => {
-			wrote.push(text);
+	it.each([
+		[[], undefined],
+		[["--list-models"], "Error: unknown flag: --list-models"],
+		[["--foo", "--bar"], "Error: unknown flags: --foo, --bar"],
+	] as const)("reports %j", (flags, diagnostic) => {
+		let text = "";
+		const reported = reportUnrecognizedFlags({ unrecognizedFlags: [...flags] }, chunk => {
+			text += chunk;
 		});
-		return { wrote, reported };
-	}
-
-	it("returns false and writes nothing when there are no unrecognized flags", () => {
-		const { wrote, reported } = capture([]);
-
-		expect(reported).toBe(false);
-		expect(wrote).toEqual([]);
-	});
-
-	it("returns true and writes a singular `unknown flag` line for one entry", () => {
-		const { wrote, reported } = capture(["--list-models"]);
-
-		expect(reported).toBe(true);
-		const text = wrote.join("");
-		expect(text).toContain("Error: unknown flag: --list-models");
-		// `--help` hint guides the user toward the actual surface.
-		expect(text).toContain("--help");
-	});
-
-	it("uses the plural form and joins multiple flags when several are unrecognized", () => {
-		const { wrote, reported } = capture(["--foo", "--bar"]);
-
-		expect(reported).toBe(true);
-		const text = wrote.join("");
-		expect(text).toContain("Error: unknown flags: --foo, --bar");
+		expect(reported).toBe(diagnostic !== undefined);
+		if (diagnostic === undefined) expect(text).toBe("");
+		else {
+			expect(text).toContain(diagnostic);
+			expect(text).toContain("--help");
+		}
 	});
 });

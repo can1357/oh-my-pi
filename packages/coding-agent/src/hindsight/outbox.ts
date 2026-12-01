@@ -1,6 +1,12 @@
 import * as path from "node:path";
 import type { MemoryWriteScope } from "../memory-backend/global-scope";
-import { cleanOutboxText, MemoryOutbox, outboxEventId, sendFailure } from "../memory-backend/outbox";
+import {
+	cleanOutboxText,
+	MemoryOutbox,
+	type MemoryOutboxEvent,
+	outboxEventId,
+	sendFailure,
+} from "../memory-backend/outbox";
 import { type HindsightClientApi, HindsightError } from "./client";
 
 const BATCH_SIZE = 16;
@@ -11,11 +17,11 @@ export interface RetainInput {
 	scope?: MemoryWriteScope;
 }
 
-/** A Hindsight outbox event (`<agentDir>/hindsight-outbox/<destination>/omp-retain-*.json`). */
-export interface OutboxEvent {
-	version: 1;
-	/** Also the server `document_id`, so a resend replaces instead of duplicating. */
-	id: string;
+/**
+ * A Hindsight outbox event (`<agentDir>/hindsight-outbox/<destination>/omp-retain-*.json`); its `id` is
+ * also the server `document_id`, so a resend replaces instead of duplicating.
+ */
+export interface OutboxEvent extends MemoryOutboxEvent {
 	scope: MemoryWriteScope;
 	tags: string[];
 	timestamp: string;

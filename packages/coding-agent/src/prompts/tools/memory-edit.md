@@ -1,4 +1,4 @@
-{{#if supermemory}}
+{% if supermemory %}
 Edit Supermemory long-term memories by id. Only `(id: …)` values returned by `recall`, the `<supermemory_profile>` block, or `preview_forget`; `[document chunk]` results have no editable id.
 
 Operations:
@@ -11,7 +11,7 @@ Operations:
 Prefer `update` for a memory whose content changed; `forget` for memory that should no longer be recalled. Neither hard-deletes. Source documents and conversation windows stay: their old text can still come back from `recall` as `[document chunk]` results.
 
 `recall` shows full memory content; pass the complete merged text in `content`. `read memory://<id>` shows its versions and source.
-{{else}}
+{% else %}
 Edit Mnemopi long-term memories by id. Only ids returned by `recall`.
 
 Operations:
@@ -26,4 +26,4 @@ Fact ids — `recall` results marked `[facts]`: read-only. Inspect with `read me
 Prefer `invalidate` for stale memory whose history may still be useful. Use `forget` only for content requiring hard deletion.
 
 MUST read full memory before `update`. Recall previews clipped: trailing `…` marks truncation; `full_length` original size. `update` replaces content wholesale → updating a preview deletes its unseen tail. First `read memory://<id>`; pass merged content in `content`.
-{{/if}}
+{% endif %}

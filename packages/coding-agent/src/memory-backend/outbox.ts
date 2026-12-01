@@ -24,11 +24,18 @@ const REJECTED_PAYLOAD_STATUSES = new Set([400, 413, 422]);
 const FLUSH_INTERVAL_MS = 5_000;
 const RETRY_MAX_MS = 30 * 60 * 1000;
 
-/** Fields every published event carries. Never rewritten, so its file mtime is its enqueue time. */
+/** Fields every published event carries. Never rewritten: its file mtime is its enqueue time, which its TTL counts from. */
 export interface MemoryOutboxEvent {
 	version: 1;
 	/** Also the server-side document id, so a resend of the same event lands in the same server document instead of a new one. */
 	id: string;
+	/**
+	 * Its place in the destination's publication order: one past the highest pending event's when it
+	 * was published, under the queue lock. Delivery within a group follows it, never a file time:
+	 * events written in one tick of a filesystem's clock share an mtime, and a directory lists them in
+	 * an order of its own. An event an older release published has none.
+	 */
+	sequence?: number;
 }
 
 export type OutboxSendOutcome = "accepted" | "rejected" | { error: string };
@@ -67,7 +74,7 @@ export interface MemoryOutboxOptions<E extends MemoryOutboxEvent> {
 interface Pending<E> {
 	file: string;
 	event: E;
-	/** Publication time (mtime); delivery follows it. */
+	/** Publication time (mtime): the TTL counts from it, and it orders an older release's unsequenced events. */
 	published: number;
 }
 
@@ -89,6 +96,8 @@ export function sendFailure(error: unknown, status: number | undefined): OutboxS
 
 /**
  * A 2xx response deletes the event; it means server acceptance, not completed extraction.
+ * Each group's events go out in the order they were published, which each one's `sequence`
+ * records; groups go in the order of their first event.
  *
  * Concurrency: a per-destination queue lock serializes capacity checks and
  * publication, and the drainer takes it for the instant it lists and reads
@@ -121,16 +130,27 @@ export class MemoryOutbox<E extends MemoryOutboxEvent> {
 		const { label } = this.#options;
 		await fs.mkdir(this.#dir, { recursive: true, mode: 0o700 });
 		return withFileLock(path.join(this.#dir, "queue"), async () => {
-			const existing = new Set(await eventFiles(this.#dir));
+			const names = await eventFiles(this.#dir);
+			const existing = new Set(names);
 			const fresh = events.filter(event => !existing.has(eventFile(event.id)));
 			if (existing.size + fresh.length > MAX_EVENTS) {
 				throw new Error(`${label} outbox full (${existing.size} undelivered memories); memory NOT queued.`);
 			}
 			const written: string[] = [];
 			try {
+				// The queue lock serializes publication, so this call's events follow every pending one, in item order.
+				let sequence = fresh.length > 0 ? await nextSequence(this.#dir, names) : 0;
+				// Only a damaged event holds a sequence this high; once a drain sends it, the sequence starts over.
+				// The bound is checked without adding to `sequence`, which past 2^53 would round back into range.
+				if (
+					fresh.length > 0 &&
+					(!isSequence(sequence) || sequence > Number.MAX_SAFE_INTEGER - (fresh.length - 1))
+				) {
+					throw new Error("no safe integer sequence is left for this call's events");
+				}
 				for (const event of fresh) {
 					const file = path.join(this.#dir, eventFile(event.id));
-					await writeFileAtomically(file, JSON.stringify(event));
+					await writeFileAtomically(file, JSON.stringify({ ...event, sequence: sequence++ }));
 					written.push(file);
 				}
 				await syncDirectory(this.#dir);
@@ -207,7 +227,7 @@ export class MemoryOutbox<E extends MemoryOutboxEvent> {
 		}
 		const { groupKey, batchSize = 1 } = this.#options;
 		const groups = new Map<string, Pending<E>[]>();
-		for (const entry of pending.sort((a, b) => a.published - b.published)) {
+		for (const entry of pending.sort(byPublication)) {
 			const key = groupKey?.(entry.event) ?? "";
 			const group = groups.get(key);
 			if (group) group.push(entry);
@@ -307,7 +327,10 @@ export class MemoryOutbox<E extends MemoryOutboxEvent> {
 		try {
 			const event = (await Bun.file(file).json()) as E;
 			const valid =
-				event.version === 1 && eventFile(event.id) === path.basename(file) && this.#options.isEvent(event);
+				event.version === 1 &&
+				eventFile(event.id) === path.basename(file) &&
+				(event.sequence === undefined || isSequence(event.sequence)) &&
+				this.#options.isEvent(event);
 			return valid ? { file, event, published } : undefined;
 		} catch {
 			return undefined;
@@ -458,6 +481,50 @@ function eventFile(id: string): string {
 
 async function eventFiles(dir: string): Promise<string[]> {
 	return (await fs.readdir(dir)).filter(name => EVENT_FILE.test(name));
+}
+
+/**
+ * One past the highest sequence among the pending events `names` lists. A file that vanished was delivered
+ * or quarantined by a drain. One that is not JSON, or has no sequence (an older release's), adds nothing:
+ * a drain quarantines the first and sends the second before every sequenced event. Any other read failure
+ * is thrown, since skipping a pending event could place this call before it.
+ */
+async function nextSequence(dir: string, names: string[]): Promise<number> {
+	const sequences = await Promise.all(
+		names.map(async name => {
+			let text: string;
+			try {
+				text = await fs.readFile(path.join(dir, name), "utf8");
+			} catch (error) {
+				if (isEnoent(error)) return -1;
+				throw error;
+			}
+			try {
+				const sequence = (JSON.parse(text) as Partial<MemoryOutboxEvent> | null)?.sequence;
+				return isSequence(sequence) ? sequence : -1;
+			} catch {
+				return -1;
+			}
+		}),
+	);
+	let next = 0;
+	for (const sequence of sequences) if (sequence >= next) next = sequence + 1;
+	return next;
+}
+
+function isSequence(value: unknown): value is number {
+	return Number.isSafeInteger(value) && (value as number) >= 0;
+}
+
+/**
+ * Publication order, total whatever the directory listing or file times. An older release's events carry
+ * no sequence and go first, by mtime: they were published before any sequenced one unless that release
+ * still runs beside this one. The file name breaks the ties left.
+ */
+function byPublication<E extends MemoryOutboxEvent>(a: Pending<E>, b: Pending<E>): number {
+	const order = (a.event.sequence ?? -1) - (b.event.sequence ?? -1) || a.published - b.published;
+	if (order !== 0) return order;
+	return a.file < b.file ? -1 : a.file > b.file ? 1 : 0;
 }
 
 /** Credential-free: query, fragment, and userinfo never reach the directory name. */

@@ -27,8 +27,6 @@ import {
 	listProvidersWithEnvKey,
 	matchesReplacementCredential,
 	type OAuthCredential,
-	type OAuthProvider,
-	PROVIDER_REGISTRY,
 	SqliteAuthCredentialStore,
 } from "@oh-my-pi/pi-ai";
 import {
@@ -39,7 +37,8 @@ import {
 } from "@oh-my-pi/pi-ai/auth-broker";
 import { refreshOAuthToken } from "@oh-my-pi/pi-ai/oauth";
 import type { OAuthCredentials } from "@oh-my-pi/pi-ai/oauth/types";
-import { providerDeviceBound } from "@oh-my-pi/pi-catalog/compat/auth";
+import { BROKER_CALLBACK_PORT_ENV, resolveCallbackPort } from "@oh-my-pi/pi-ai/registry/engine/oauth-code";
+import { authPolicyFor, providerDeviceBound } from "@oh-my-pi/pi-catalog/compat/auth";
 import { $which, APP_NAME, getAgentDbPath, getConfigRootDir, logger, postmortem, VERSION } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { setTransports as setLoggerTransports } from "@oh-my-pi/pi-utils/logger";
@@ -52,7 +51,8 @@ import {
 	resolveEffectiveSettings,
 } from "../session/auth-broker-config";
 import { pickIndex, pickOAuthProvider, runTerminalOAuthLogin } from "./oauth-terminal";
-import { generateToken, readTokenFile, writeTokenFile } from "./token-file";
+import { untilShutdownSignal } from "./shutdown-signal";
+import { generateToken, printTokenFile, readTokenFile, writeTokenFile } from "./token-file";
 
 export type AuthBrokerAction = "serve" | "token" | "login" | "logout" | "status" | "import" | "migrate" | "list";
 
@@ -89,13 +89,6 @@ const ACTIONS: readonly AuthBrokerAction[] = [
 	"status",
 	"list",
 ];
-
-/** Callback ports baked from the per-provider OAuth flow modules. */
-const CALLBACK_PORTS: Record<string, number> = Object.fromEntries(
-	PROVIDER_REGISTRY.flatMap(provider =>
-		provider.callbackPort != null ? [[provider.id, provider.callbackPort] as [string, number]] : [],
-	),
-);
 
 function getTokenFilePath(): string {
 	return path.join(getConfigRootDir(), "auth-broker.token");
@@ -134,7 +127,7 @@ export function refreshBrokerOAuthCredential(
 	}
 	// Non-MCP rows: same per-provider path AuthStorage would take by default
 	// (the serve process registers no custom OAuth providers).
-	return refreshOAuthToken(provider as OAuthProvider, credential, signal);
+	return refreshOAuthToken(provider, credential, signal);
 }
 
 /** The `omp auth-broker serve` vault: tokens refresh in this process through {@link refreshBrokerOAuthCredential}. */
@@ -182,36 +175,7 @@ async function runServe(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 			.finally(() => storage.close())
 			.then(stopped.resolve, stopped.reject);
 	};
-	const onSigint = (): void => shutdown("SIGINT");
-	const onSigterm = (): void => shutdown("SIGTERM");
-	process.once("SIGINT", onSigint);
-	process.once("SIGTERM", onSigterm);
-
-	try {
-		await stopped.promise;
-	} finally {
-		process.off("SIGINT", onSigint);
-		process.off("SIGTERM", onSigterm);
-	}
-}
-
-async function runToken(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
-	if (flags.regenerate) {
-		const next = generateToken();
-		await writeTokenFile(getTokenFilePath(), next);
-		if (flags.json) {
-			process.stdout.write(`${JSON.stringify({ token: next, path: getTokenFilePath() })}\n`);
-		} else {
-			process.stdout.write(`${next}\n`);
-		}
-		return;
-	}
-	const token = await ensureToken();
-	if (flags.json) {
-		process.stdout.write(`${JSON.stringify({ token, path: getTokenFilePath() })}\n`);
-	} else {
-		process.stdout.write(`${token}\n`);
-	}
+	await untilShutdownSignal(shutdown, stopped.promise);
 }
 
 async function runLogin(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
@@ -258,21 +222,33 @@ async function runLocalLogin(rl: readline.Interface, provider: string): Promise<
 	}
 }
 
-async function runRemoteLogin(provider: string, via: string, dryRun: boolean): Promise<void> {
-	const port = CALLBACK_PORTS[provider];
-	if (port === undefined) {
+/** SSH must forward the same concrete port the remote OAuth flow advertises to the browser. */
+export function remoteLoginSshArgs(provider: string, via: string): string[] {
+	const policy = authPolicyFor(provider);
+	const callback = policy?.login?.kind === "oauth-code" ? policy.login.callback : undefined;
+	const configurable = callback?.portEnv;
+	const port = callback && configurable ? resolveCallbackPort(callback, provider) : policy?.callbackPort;
+	if (configurable && port === 0) {
+		throw new Error(`${configurable}=0 cannot be forwarded over SSH; choose a fixed port or unset it.`);
+	}
+	if (!port) {
 		throw new Error(
 			`No known OAuth callback port for '${provider}'. Use device-code flow on the broker host directly.`,
 		);
 	}
-	const sshArgs = [
+	const env = configurable ? `env ${BROKER_CALLBACK_PORT_ENV}=${port} ` : "";
+	return [
 		"-L",
 		`${port}:127.0.0.1:${port}`,
 		"-o",
 		"ExitOnForwardFailure=yes",
 		via,
-		`${APP_NAME} auth-broker login ${provider}`,
+		`${env}${APP_NAME} auth-broker login ${provider}`,
 	];
+}
+
+async function runRemoteLogin(provider: string, via: string, dryRun: boolean): Promise<void> {
+	const sshArgs = remoteLoginSshArgs(provider, via);
 	if (dryRun) {
 		process.stdout.write(`ssh ${sshArgs.map(a => (a.includes(" ") ? `'${a}'` : a)).join(" ")}\n`);
 		return;
@@ -790,7 +766,7 @@ export async function runAuthBrokerCommand(cmd: AuthBrokerCommandArgs): Promise<
 			await runServe(cmd.flags);
 			return;
 		case "token":
-			await runToken(cmd.flags);
+			await printTokenFile(getTokenFilePath(), ensureToken, cmd.flags);
 			return;
 		case "login":
 			await runLogin(cmd.flags);

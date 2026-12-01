@@ -3,12 +3,12 @@ import { prompt, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import memoryEditDescription from "../prompts/tools/memory-edit.md" with { type: "text" };
 import type { ToolSession } from ".";
-
 import { formatMemories } from "../hindsight/content";
 import { memoryNoticeErrorText } from "../memory-backend/messages";
 import { cfgMemoryBackend } from "../memory-backend/settings";
 import type { SupermemoryForgetResult } from "../supermemory/client";
 import { isSupermemoryConfigured, loadSupermemoryConfig } from "../supermemory/config";
+import { requireMnemopi, requireSupermemory } from "./memory-tool-support";
 
 /**
  * Whether memory `id` is forgotten after a forget: `already` when an earlier forget did it (a
@@ -72,31 +72,23 @@ export class MemoryEditTool implements AgentTool<typeof memoryEditSchema> {
 			);
 		}
 		if (!params.id) throw new Error(`memory_edit ${params.op} requires id.`);
-		const state = this.session.getMnemopiSessionState?.();
-		if (!state) {
-			throw new Error("Mnemopi backend is not initialised for this session.");
-		}
-		if (params.op === "update" && params.content === undefined && params.importance === undefined) {
+		const state = requireMnemopi(this.session);
+		const { op, id, content, importance } = params;
+		if (op === "update" && content === undefined && importance === undefined) {
 			throw new Error("memory_edit update requires content or importance.");
 		}
-
-		const importance = params.importance === undefined ? undefined : Math.max(0, Math.min(1, params.importance));
-		const result = state.editScopedMemory(params.op, params.id, {
-			content: params.content,
-			importance,
+		const result = state.editScopedMemory(op, id, {
+			content,
+			importance: importance === undefined ? undefined : Math.max(0, Math.min(1, importance)),
 			replacementId: params.replacement_id,
 		});
 		const location = result.bank ? ` in bank ${result.bank}${result.store ? ` (${result.store})` : ""}` : "";
-		const text =
-			result.status === "not_found"
-				? `Memory ${params.id} was not found${location}.`
-				: result.status === "not_editable"
-					? `Memory ${params.id} is a read-only fact${location}; it cannot be edited. Read it with memory://${params.id}.`
-					: `Memory ${params.id} ${result.status}${location}.`;
-		return {
-			content: [{ type: "text", text }],
-			details: result,
-		};
+		let text = `Memory ${id} ${result.status}${location}.`;
+		if (result.status === "not_found") text = `Memory ${id} was not found${location}.`;
+		else if (result.status === "not_editable") {
+			text = `Memory ${id} is a read-only fact${location}; it cannot be edited. Read it with memory://${id}.`;
+		}
+		return { content: [{ type: "text", text }], details: result };
 	}
 
 	/**
@@ -107,10 +99,7 @@ export class MemoryEditTool implements AgentTool<typeof memoryEditSchema> {
 	 * `preview_forget` only lists what a semantic forget would match; the model forgets reviewed ids.
 	 */
 	async #editSupermemory(params: MemoryEditParams, signal?: AbortSignal): Promise<AgentToolResult> {
-		const state = this.session.getSupermemorySessionState?.();
-		if (!state) {
-			throw new Error("Supermemory backend is not initialised for this session.");
-		}
+		const state = requireSupermemory(this.session);
 		const { namespace } = state;
 		const location = `in namespace ${namespace}`;
 		if (params.op === "preview_forget") {

@@ -55,6 +55,20 @@ export const cfgGitEnabled = register({
 	},
 });
 
+/** Whether a cwd outside any repository adopts its single direct-child checkout as the active repo. */
+export const cfgGitChildRepoDiscovery = register({
+	id: "git.childRepoDiscovery",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "interaction",
+		group: "Git",
+		label: "Discover Child Repository",
+		description:
+			"Outside a repository, scan direct child directories and adopt a single child checkout for the status line, git/PR lookup, and prompt context.",
+	},
+});
+
 // ────────────────────────────────────────────────────────────────────────
 // Appearance
 // ────────────────────────────────────────────────────────────────────────
@@ -62,6 +76,7 @@ export const cfgGitEnabled = register({
 // Theme
 export const cfgThemeDark = register({
 	id: "theme.dark",
+	prepaint: true,
 	type: "string",
 	default: "titanium",
 	ui: {
@@ -76,6 +91,7 @@ effect(cfgThemeDark, name => setThemeSlot("dark", name));
 
 export const cfgThemeLight = register({
 	id: "theme.light",
+	prepaint: true,
 	type: "string",
 	default: "light",
 	ui: {
@@ -90,6 +106,7 @@ effect(cfgThemeLight, name => setThemeSlot("light", name));
 
 export const cfgSymbolPreset = register({
 	id: "symbolPreset",
+	prepaint: true,
 	type: "enum",
 	values: ["unicode", "nerd", "ascii"] as const,
 	default: "unicode",
@@ -113,6 +130,7 @@ effect(cfgSymbolPreset, setSymbolPreset);
 
 export const cfgColorBlindMode = register({
 	id: "colorBlindMode",
+	prepaint: true,
 	type: "boolean",
 	default: false,
 	ui: {
@@ -127,6 +145,7 @@ effect(cfgColorBlindMode, setColorBlindMode);
 // Composer
 export const cfgComposerShape = register({
 	id: "composer.shape",
+	prepaint: true,
 	type: "string",
 	default: "band",
 	ui: {
@@ -148,6 +167,19 @@ export const cfgComposerTokenRate = register({
 		label: "Generation Rate",
 		description:
 			"Show a live generation tok/s readout: on the working row next to the session title, or in the native composer bar right after the thinking level, where the last reading stays between turns. Estimated from streamed deltas and corrected by the provider's billed output count as each message completes.",
+	},
+});
+
+export const cfgComposerProviderIcon = register({
+	id: "composer.providerIcon",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "appearance",
+		group: "Composer",
+		label: "Provider Icon",
+		description:
+			"In the native composer bar, lead the model name with the provider's icon: the one set in the /model hub (`providerIcons` in models.yml), else Tern's logo for it.",
 	},
 });
 
@@ -183,7 +215,8 @@ export const cfgStatusLineSeparator = register({
 		tab: "appearance",
 		group: "Status Line",
 		label: "Status Line Separator",
-		description: "Style of separators between segments",
+		description:
+			"Style of separators between segments. Plain layouts (bottom bar, rule chip) draw the powerline styles as a dot",
 		options: [
 			{ value: "powerline", label: "Powerline", description: "Solid arrows (Nerd Font)" },
 			{ value: "powerline-thin", label: "Thin chevron", description: "Thin arrows (Nerd Font)" },
@@ -363,6 +396,7 @@ export const cfgTuiMaxInlineImages = register({
 
 export const cfgTuiResizeScrollback = register({
 	id: "tui.resizeScrollback",
+	prepaint: true,
 	type: "enum",
 	values: ["append", "rebuild", "preserve"] as const,
 	default: "rebuild",
@@ -393,6 +427,7 @@ export const cfgTuiResizeScrollback = register({
 
 export const cfgTuiScreen = register({
 	id: "tui.screen",
+	prepaint: true,
 	type: "enum",
 	values: ["inline", "fullscreen"] as const,
 	default: "inline",
@@ -545,6 +580,19 @@ export const cfgTuiRenderMermaid = register({
 	},
 });
 
+export const cfgTuiCodeFrame = register({
+	id: "tui.codeFrame",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "appearance",
+		group: "Display",
+		label: "Frame Code Blocks",
+		description:
+			"Draw code blocks between a dashed hairline carrying the language and a bare one, instead of literal ``` rows (indented blocks included). Selecting the code rows copies the same text; selecting the whole block copies the hairlines, not ``` fences. Plain terminal only; the native view ignores it.",
+	},
+});
+
 export const cfgTuiRenderSvg = register({
 	id: "tui.renderSvg",
 	type: "boolean",
@@ -639,23 +687,28 @@ export const cfgTuiTitleState = register({
 		group: "Display",
 		label: "Terminal Title Run State",
 		description:
-			"Show the agent run state in the terminal title's separator — an animated spinner while working (a static ':' under WSL), '>' when it's your turn, '!' when the agent is waiting on you",
+			"Show the agent run state in the terminal title's separator — an animated spinner while working (a static ':' under WSL and VS Code), '>' when it's your turn, '!' when the agent is waiting on you",
 	},
 });
 
 export const cfgTuiTitleSpinner = register({
 	id: "tui.titleSpinner",
 	type: "enum",
-	values: ["braille", "pulse", "dots", "line"] as const,
-	default: "braille",
+	values: ["braille", "centered", "pulse", "dots", "line"] as const,
+	default: "centered",
 	ui: {
 		tab: "appearance",
 		group: "Display",
 		label: "Terminal Title Spinner",
 		description:
-			"Glyph set for the working-state spinner in the terminal title — braille sweep, filling moon, single-dot cycle, or ASCII-safe line",
+			"Glyph set for the working-state spinner in the terminal title — centered braille sweep, classic braille sweep, filling moon, single-dot cycle, or ASCII-safe line",
 		options: [
-			{ value: "braille", label: "Braille", description: "Classic ⠋⠙⠹ sweep (default)" },
+			{
+				value: "centered",
+				label: "Centered",
+				description: "Three-dot ⠙⠸⢰⣠ snake around the full cell, centered on the title (default)",
+			},
+			{ value: "braille", label: "Braille", description: "Classic ⠋⠙⠹ sweep, sitting high beside the title" },
 			{ value: "pulse", label: "Pulse", description: "Moon filling ○◑● then emptying" },
 			{ value: "dots", label: "Dots", description: "Single braille dots cycling" },
 			{ value: "line", label: "Line", description: "ASCII - \\ | / for fonts without braille coverage" },
@@ -799,11 +852,19 @@ export const cfgTuiMotion = register({
 		group: "Display",
 		label: "Motion",
 		description:
-			"One switch over spinners, shimmer, and decorative blink/fade. Streaming text is unaffected (see Max Frames Per Second). A spinner interval you set still wins",
+			"One switch over spinners, shimmer, decorative blink/fade, and the setup and startup splash. Streaming text is unaffected (see Max Frames Per Second). A spinner interval you set still wins",
 		options: [
 			{ value: "full", label: "Full", description: "Every animation at its own setting (default)" },
-			{ value: "reduced", label: "Reduced", description: "Spinners at 250 ms, no shimmer, no blink/fade" },
-			{ value: "none", label: "None", description: "Static spinners and title, no shimmer, no blink/fade" },
+			{
+				value: "reduced",
+				label: "Reduced",
+				description: "Spinners at 250 ms, no shimmer, no blink/fade, no setup splash or outro",
+			},
+			{
+				value: "none",
+				label: "None",
+				description: "Static spinners and title, no shimmer, no blink/fade, no setup splash or outro",
+			},
 		],
 	},
 });
@@ -1001,6 +1062,7 @@ export const cfgShowHardwareCursor = register({
 
 export const cfgTuiImeSafeCursor = register({
 	id: "tui.imeSafeCursor",
+	prepaint: true,
 	type: "boolean",
 	default: false,
 	ui: {
@@ -1071,6 +1133,7 @@ export const cfgBtwInject = register({
 
 export const cfgTuiVimMode = register({
 	id: "tui.vimMode",
+	prepaint: true,
 	type: "boolean",
 	default: false,
 	ui: {
@@ -1268,6 +1331,7 @@ export const cfgTreeFilterMode = register({
 
 export const cfgAutocompleteMaxVisible = register({
 	id: "autocompleteMaxVisible",
+	prepaint: true,
 	type: "number",
 	default: 10,
 	ui: {
@@ -1407,6 +1471,7 @@ export const cfgPasteLargeMenuThreshold = register({
 
 export const cfgStartupQuiet = register({
 	id: "startup.quiet",
+	prepaint: true,
 	type: "boolean",
 	default: false,
 	ui: {
@@ -1414,6 +1479,19 @@ export const cfgStartupQuiet = register({
 		group: "Startup & Updates",
 		label: "Quiet Startup",
 		description: "Skip welcome screen and startup status messages",
+	},
+});
+
+export const cfgStartupModelScopeNotice = register({
+	id: "startup.modelScopeNotice",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "interaction",
+		group: "Startup & Updates",
+		label: "Model Scope Notice",
+		description:
+			"On startup, list the models Ctrl+P cycles through when --models or enabledModels scopes them. Quiet Startup still suppresses it.",
 	},
 });
 
@@ -1426,7 +1504,7 @@ export const cfgStartupShowSplash = register({
 		group: "Startup & Updates",
 		label: "Show Startup Splash",
 		description:
-			"Show the full animated setup splash on normal interactive startup without rerunning setup. Quiet Startup still suppresses it.",
+			"Show the full animated setup splash on normal interactive startup without rerunning setup. Quiet Startup and reduced or no Motion still suppress it.",
 	},
 });
 
@@ -1572,7 +1650,7 @@ export const cfgCompletionNotify = register({
 		tab: "interaction",
 		group: "Notifications",
 		label: "Completion Notification",
-		description: "Notify when the agent finishes a turn",
+		description: "Notify when the agent finishes a turn or a plan is ready for approval",
 	},
 });
 

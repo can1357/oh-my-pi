@@ -14,7 +14,6 @@
  */
 import type { Model } from "@oh-my-pi/pi-ai";
 import { batch, computed, effect, type JSXNode, type KeyEvent, signal } from "@oh-my-pi/pi-tui";
-import { keyCaps } from "@oh-my-pi/pi-tui/term/painters/picker";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspPickerLevel, TspPickerScope } from "@oh-my-pi/pi-wire";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
@@ -25,11 +24,14 @@ import {
 	type ModelBrowserItem,
 	type ModelBrowserRegistry,
 	type ModelBrowserSource,
+	measuredPerf,
 	providerMark,
 	type SessionModelScope,
 	sessionModelScopeWork,
 	thinkingDotToken,
+	tieredPerf,
 } from "../../../modes/view-model/overlays/model-browser";
+import { frontierModels, frontierPointIds, frontierPoints } from "../../../modes/view-model/overlays/model-frontier";
 import {
 	type ModelPickerCallbacks,
 	type ModelPickerOptions,
@@ -44,7 +46,8 @@ import type { ModelPickerLookTerm } from "../../styles/pickers/model-picker";
 import { END_SLICE, runSlicedWork, type SlicedWork } from "../../../utils/sliced-work";
 import { ModelBrowserState } from "./model-browser-state";
 import { pickerAction } from "./select-sheet";
-import { actionKbd, cancelKbd, confirmKbd } from "../../keys/hints";
+import { formatKeyHint } from "../../keys/hints";
+import { bindingGlyph, keyGlyph, selectNavGlyphs } from "../../styles/panels/common";
 
 /** Catalog access the switcher needs: the browser's reads plus a refresh when stale. */
 export interface ModelPickerRegistry extends ModelBrowserRegistry {
@@ -168,7 +171,7 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 	const { source, registry, callbacks } = props;
 	const options = props.options ?? {};
 	const quickRoleKey = `@`;
-	const cycleKey = keyCaps(["ctrl", "p"]);
+	const cycleKey = formatKeyHint("ctrl+p");
 	const taskKey = callbacks.onPickTask ? options.taskModeKeys?.[0] : undefined;
 	const taskKeys = new Set<string>(callbacks.onPickTask ? (options.taskModeKeys ?? []) : []);
 	const currentQuickRole = options.currentQuickRole ? `${quickRoleKey}${options.currentQuickRole}` : undefined;
@@ -419,6 +422,27 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 		};
 	};
 
+	// The frontier card follows the rail's scope and the catalog, never the query or the highlight.
+	const frontier = computed(() => {
+		const all = modelItems();
+		const active = scope();
+		const provider = active.slice(PROVIDER_SCOPE.length);
+		const scoped = active === ALL_SCOPE ? all : all.filter(item => item.provider === provider);
+		const perf = source.modelPerf;
+		const tiers = tieredPerf(perf);
+		return frontierModels(scoped.length > 0 ? scoped : all, {
+			providerOrder: source.modelProviderOrder,
+			speedOf: item =>
+				measuredPerf(perf, item, source.serviceTierFor?.(item.model), tiers)?.perf.tps ??
+				item.model.tps ??
+				undefined,
+		});
+	});
+	const frontierChart = computed(() => {
+		const models = frontier();
+		return { points: frontierPoints(models), pointIds: frontierPointIds(models) };
+	});
+
 	const current = (): string | undefined =>
 		mode() === "role" ? currentQuickRole : mode() === "task" ? options.taskSelector : options.currentSelector;
 
@@ -434,10 +458,10 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 	});
 
 	const footer = (): string => {
-		const close = `${keyCaps(cancelKbd())} close`;
-		const nav = `${keyCaps(actionKbd("tui.select.up", "up"))}/${keyCaps(actionKbd("tui.select.down", "down"))}`;
-		const confirm = keyCaps(confirmKbd());
-		const provider = `${keyCaps(["tab"])} provider`;
+		const close = `${bindingGlyph("tui.select.cancel", "escape")} close`;
+		const nav = selectNavGlyphs();
+		const confirm = bindingGlyph("tui.select.confirm", "enter");
+		const provider = `${keyGlyph("tab")} provider`;
 		let hint: string;
 		switch (mode()) {
 			case "role":
@@ -447,12 +471,12 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 				hint = `${nav} models · ${confirm} use for Task subagents · ${provider} · type to search · ${close}`;
 				break;
 			default: {
-				const steps = options.thinkingLevelFor ? " · ←/→ thinking" : "";
+				const steps = options.thinkingLevelFor ? ` · ${keyGlyph("left")}/${keyGlyph("right")} thinking` : "";
 				hint = `${nav} models · ${confirm} use for this session · ${provider}${steps} · type to search · @ quick roles · ${close}`;
 			}
 		}
 		if (taskKey !== undefined && !roleMode())
-			hint += ` · ${keyCaps(taskKey.split("+"))} ${taskMode() ? "session model" : "task model"}`;
+			hint += ` · ${keyGlyph(taskKey)} ${taskMode() ? "session model" : "task model"}`;
 		return hint;
 	};
 
@@ -490,7 +514,7 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 			search="list"
 			density="snug"
 			layout="rows"
-			preview="none"
+			preview={() => (roleMode() ? "none" : "aside")}
 			placeholder={() => (mode() === "task" ? "Search Task models…" : "Search, @ for roles…")}
 			scopes={() => (mode() === "role" ? undefined : scopes())}
 			scope={() => (mode() === "role" ? undefined : scope())}
@@ -547,6 +571,29 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 						return;
 				}
 			}}
-		/>
+		>
+			{() =>
+				roleMode()
+					? null
+					: [
+							<text key="frontier-head" text="Frontier" role="omp.picker.title" />,
+							<chart
+								key="frontier"
+								kind="scatter"
+								frontier="up-left"
+								xLog
+								xUnit="$"
+								xLabel="$/M"
+								yLabel="Int"
+								points={() => frontierChart().points}
+								selected={() => {
+									const row = rows().selected;
+									return row ? frontierChart().pointIds.get(row) : undefined;
+								}}
+								onSelect={id => void browser.routePickerItem(id, false)}
+							/>,
+						]
+			}
+		</picker>
 	);
 }

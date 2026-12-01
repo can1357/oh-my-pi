@@ -110,6 +110,8 @@ export type DaemonOp =
 	| ({ op: "open" } & OpenRequest)
 	| { op: "release"; lease: string }
 	| { op: "stop"; unit: UnitRef; timeoutMs: number; generation?: string }
+	/** Remove an adopted `proc` unit from the board without signalling its process. */
+	| { op: "detach"; unit: UnitRef }
 	| { op: "restart"; unit: UnitRef }
 	| { op: "mode"; unit: UnitRef; mode: "persist" | "session" | "detached" }
 	| {
@@ -152,8 +154,12 @@ export type DaemonOp =
 	| { op: "shutdown" };
 
 export interface DaemonLogs {
+	/**
+	 * The output's lines in plain text, as a terminal shows them once replayed: a
+	 * redrawn line appears once, in its last state; `grep` filters these lines.
+	 */
 	text: string;
-	/** PTY output replayed into rendered terminal rows; empty for non-PTY units. */
+	/** PTY output replayed into styled terminal rows; empty for non-PTY units and `grep` reads. */
 	terminalOutput: string;
 	cursor: number;
 	unit: UnitSnapshot;
@@ -168,6 +174,8 @@ export interface DaemonResults {
 	open: OpenResult;
 	release: Record<string, never>;
 	stop: { unit: UnitSnapshot };
+	/** The removed unit's last snapshot, not a process exit. */
+	detach: { unit: UnitSnapshot };
 	restart: { unit: UnitSnapshot };
 	mode: { unit: UnitSnapshot };
 	logs: DaemonLogs;

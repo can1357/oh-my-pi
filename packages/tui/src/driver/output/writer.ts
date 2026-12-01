@@ -47,14 +47,11 @@ import {
 	position,
 	reflowHeight,
 	right,
-	SGR_RESET,
 	SYNC_BEGIN,
 	SYNC_END,
 	up,
 } from "./ansi";
 import { planShift } from "./shift";
-import { singleLine, stripControl } from "../../text/sanitize";
-import { truncate } from "../../text/width";
 
 /** Where frames go: the terminal's output stream. */
 export interface OutputSink {
@@ -128,7 +125,7 @@ export interface FrameWriterOptions {
 	 * replays history instead of trusting the damaged copy.
 	 */
 	readonly growsBeforeResize?: () => boolean;
-	/** Default `preserve`. */
+	/** Initial {@link FrameWriter.setResizeScrollback} policy. Default `preserve`. */
 	readonly resizeScrollback?: ResizeScrollback;
 	/** Quiet window ending a resize burst, in ms. Default 100. */
 	readonly settleMs?: number;
@@ -142,7 +139,7 @@ export interface FrameWriterOptions {
 	/** The frame source can answer `replay` invalidations (otherwise resizes never replay). */
 	readonly canReplay?: () => boolean;
 	/** Ask the frame source for a new frame. */
-	readonly onInvalidate?: (request: Invalidation) => void;
+	readonly onInvalidate?: (request: Invalidation, cause?: "resize-rebuild") => void;
 }
 
 function schedule(callback: () => void, ms: number): () => void {
@@ -188,12 +185,16 @@ interface Transaction {
 	readonly rows: number;
 	shrank: boolean;
 	grew: boolean;
-	/** Repaint in place; the release of a hold flips it so a held resize never replays history. */
-	inPlace: boolean;
+	readonly inPlace: boolean;
 	/** Frames wait for the settle (in place, or no borrow). */
 	readonly quiet: boolean;
 	/** The viewport reached the bottom row before the resize. */
 	readonly full: boolean;
+	/**
+	 * Screen row of the viewport top before the resize, when known and short of
+	 * the bottom: borrowed frames stay there. Undefined: bottom-anchored.
+	 */
+	readonly top: number | undefined;
 	cancel: (() => void) | undefined;
 }
 
@@ -272,16 +273,19 @@ export class FrameWriter {
 	#pushed: string[] = [];
 	/** Where the cursor report after that shrink must find the cursor for `#pushed` to hold; undefined once checked. */
 	#pushedCursor: number | undefined;
-	/** Output stopped by {@link setOutputHold}: no frame, resize write or anchor probe goes out. */
-	#held = false;
-	/** The hold notice is on the last screen row, outside the frame diff, until the release takes it down. */
-	#holdNotice = false;
+	#resizeScrollback: ResizeScrollback;
 
 	constructor(options: FrameWriterOptions) {
 		this.#options = options;
 		this.#sink = options.sink;
 		this.#columns = Math.max(1, options.columns);
 		this.#rows = Math.max(1, options.rows);
+		this.#resizeScrollback = options.resizeScrollback ?? "preserve";
+	}
+
+	/** Retained-history policy for resizes that settle from now on (`tui.resizeScrollback`, changeable live). */
+	setResizeScrollback(mode: ResizeScrollback): void {
+		this.#resizeScrollback = mode;
 	}
 
 	get columns(): number {
@@ -357,11 +361,6 @@ export class FrameWriter {
 	 */
 	present(frame: FramePlan): number | undefined {
 		if (!this.#started) return undefined;
-		if (this.#held) {
-			// Held: nothing is written, but the frame stays for stop() to flush.
-			if (!frame.fullscreen) this.#deferred = frame;
-			return undefined;
-		}
 		if (frame.fullscreen) {
 			this.#deferred = undefined;
 			if (!this.#anchoring) this.#paintAlternate(frame.fullscreen, frame.cursor, "", true);
@@ -401,48 +400,10 @@ export class FrameWriter {
 		if (this.#started) this.#deferred = frame.fullscreen ? undefined : frame;
 	}
 
-	/** Whether {@link setOutputHold} is holding the output. */
-	get outputHeld(): boolean {
-		return this.#held;
-	}
-
-	/**
-	 * Stop writing anything: frames, a resize borrow and its settle, and the
-	 * anchor probes it would start. The last frame is kept for {@link stop}, and
-	 * the frame source repaints on release, so nothing is lost — a user reading
-	 * native scrollback just stops losing their place to a streaming turn.
-	 *
-	 * A release settles a resize that arrived while held as an in-place repaint:
-	 * the terminal already reflowed the screen, and replaying history there is
-	 * the jump a hold exists to prevent. `notice` paints one hint row on the
-	 * last screen row without scrolling it.
-	 */
-	setOutputHold(hold: boolean, notice?: string): void {
-		if (this.#held === hold) return;
-		this.#held = hold;
-		const tx = this.#resize;
-		if (hold) {
-			// Everything queued now is exactly what the hold exists to stop.
-			tx?.cancel?.();
-			if (tx) tx.cancel = undefined;
-			// A borrowed alternate screen would hide the transcript for the whole hold.
-			if (this.#alt && !this.#fullscreen) this.#send(this.#leaveAlt());
-		} else if (this.#started && tx) {
-			// The terminal reflowed while held: recover the anchor, repaint in place, never replay.
-			// That repaint also covers the notice row.
-			this.#holdNotice = false;
-			tx.inPlace = true;
-			this.#settle();
-		} else if (this.#holdNotice) {
-			this.#clearHoldNotice();
-		}
-		if (hold && notice !== undefined && !this.#alt) this.#drawHoldNotice(notice);
-	}
-
 	/** Whether a settled width change replays history (the policy rebuilds or appends it, not in place). */
 	replaysOnWidthChange(): boolean {
 		if (this.#options.inPlaceResize?.() || !(this.#options.canReplay?.() ?? false)) return false;
-		return (this.#options.hostOwnsGrid?.() ?? false) || (this.#options.resizeScrollback ?? "preserve") !== "preserve";
+		return (this.#options.hostOwnsGrid?.() ?? false) || this.#resizeScrollback !== "preserve";
 	}
 
 	/** Write bytes that bypass frame diffing (protocol messages). */
@@ -493,6 +454,8 @@ export class FrameWriter {
 		this.#expectEcho = false;
 		if (!this.#resize) {
 			const inPlace = this.#options.inPlaceResize?.() ?? false;
+			const known = this.#topKnown();
+			const full = known && this.#shown.length > 0 && this.#topLo + this.#shown.length >= before.rows;
 			this.#resize = {
 				columns: before.columns,
 				rows: before.rows,
@@ -500,7 +463,8 @@ export class FrameWriter {
 				grew: false,
 				inPlace,
 				quiet: inPlace || (!this.#alt && (this.#options.resizeAvoidsAlternate?.() ?? false)),
-				full: this.#topKnown() && this.#shown.length > 0 && this.#topLo + this.#shown.length >= before.rows,
+				full,
+				top: known && !full ? this.#topLo : undefined,
 				cancel: undefined,
 			};
 		}
@@ -511,15 +475,12 @@ export class FrameWriter {
 		if (rows < before.rows) tx.shrank = true;
 		if (rows > before.rows) tx.grew = true;
 		if (!this.#pendingClear) this.#stale = true;
-		if (!this.#held && tx.inPlace && !this.#alt && !this.#options.multiplexer()) {
+		if (tx.inPlace && !this.#alt && !this.#options.multiplexer()) {
 			const erase = this.#preErase();
 			if (erase) this.#send(erase);
 		}
 		tx.cancel?.();
-		// Held: the release settles this transaction in place (see setOutputHold).
-		tx.cancel = this.#held
-			? undefined
-			: (this.#options.schedule ?? schedule)(() => this.#settle(), this.#options.settleMs ?? 100);
+		tx.cancel = (this.#options.schedule ?? schedule)(() => this.#settle(), this.#options.settleMs ?? 100);
 	}
 
 	/**
@@ -561,8 +522,6 @@ export class FrameWriter {
 	 */
 	stop(emergency = false): void {
 		if (!this.#started) return;
-		// The handoff must reach the terminal even from a held screen.
-		this.#held = false;
 		this.#epoch++;
 		this.#started = false;
 		this.#anchoring = false;
@@ -690,9 +649,16 @@ export class FrameWriter {
 		let skipped = 0;
 		if (this.#pushed.length > 0 && (this.#pendingClear || history?.kind === "replay")) this.#pushed = [];
 		if (this.#pushed.length > 0 && past.length > 0) {
-			// Rows a height shrink already pushed into scrollback are not written twice.
+			// Rows a height shrink already pushed into scrollback are not written twice. Compare the
+			// original identity of rows whose cut image was replaced, not the replacement's bytes.
 			let same = 0;
-			while (same < past.length && same < this.#pushed.length && past[same] === this.#pushed[same]) same++;
+			while (same < past.length && same < this.#pushed.length) {
+				// The pushed copy is the original row, or already the cut one when the viewport had cut it.
+				const pushed = this.#pushed[same];
+				const original = history?.originalRows?.[same];
+				if (past[same] !== pushed && (original === undefined || normalizeRow(original, width) !== pushed)) break;
+				same++;
+			}
 			this.#pushed = same === past.length ? this.#pushed.slice(same) : [];
 			skipped = same;
 			past = past.slice(skipped);
@@ -872,15 +838,19 @@ export class FrameWriter {
 		this.#write(body, park, show, lead);
 	}
 
-	/** The viewport tail, bottom-anchored on the borrowed alternate screen. */
+	/**
+	 * The viewport tail on the borrowed alternate screen: at the row it held
+	 * before the resize ({@link Transaction.top}) while it fits below it, else
+	 * bottom-anchored, so a short session does not jump to the bottom mid-drag.
+	 */
 	#paintBorrowed(frame: FramePlan, prefix = ""): void {
 		const height = this.#rows;
 		const tail = frame.viewport.slice(-height);
-		const pad = height - tail.length;
 		const cut = frame.viewport.length - tail.length;
-		const rows = [...Array.from({ length: pad }, () => ""), ...tail];
+		const top = Math.min(this.#resize?.top ?? height, height - tail.length);
+		const rows = [...Array.from({ length: top }, () => ""), ...tail];
 		const cursor =
-			frame.cursor && frame.cursor.row >= cut ? { row: frame.cursor.row - cut + pad, col: frame.cursor.col } : null;
+			frame.cursor && frame.cursor.row >= cut ? { row: frame.cursor.row - cut + top, col: frame.cursor.col } : null;
 		this.#paintAlternate(rows, cursor, prefix, false);
 	}
 
@@ -930,7 +900,7 @@ export class FrameWriter {
 		const widthChanged = tx.columns !== this.#columns;
 		const ownsGrid = this.#options.hostOwnsGrid?.() ?? false;
 		const canReplay = this.#options.canReplay?.() ?? false;
-		const mode = this.#options.resizeScrollback ?? "preserve";
+		const mode = this.#resizeScrollback;
 		if (this.#alt && this.#fullscreen && !this.#inlineWritten) {
 			// Only fullscreen frames so far: nothing of ours on the normal screen to rebuild or re-anchor.
 			// The first inline frame (the shutdown flush) starts wherever the cursor is.
@@ -952,7 +922,7 @@ export class FrameWriter {
 			this.#pendingClear = true;
 			this.#replayAppends = false;
 			this.#stale = false;
-			this.#options.onInvalidate?.(replay ? "replay" : "repaint");
+			this.#options.onInvalidate?.(replay ? "replay" : "repaint", tx.full ? "resize-rebuild" : undefined);
 			return;
 		}
 		this.#replayAppends = replay === "append";
@@ -1022,7 +992,7 @@ export class FrameWriter {
 			tx?.grew &&
 			tx.full &&
 			this.#topLo + stale < height &&
-			(this.#options.resizeScrollback ?? "preserve") === "rebuild" &&
+			this.#resizeScrollback === "rebuild" &&
 			(this.#options.canReplay?.() ?? false) &&
 			(this.#options.growsBeforeResize?.() ?? false)
 		) {
@@ -1030,7 +1000,7 @@ export class FrameWriter {
 			// coordinates: replay instead of trusting the pulled-down copy.
 			this.#pendingClear = true;
 			this.#replayAppends = false;
-			this.#options.onInvalidate?.("replay");
+			this.#options.onInvalidate?.("replay", "resize-rebuild");
 			return;
 		}
 		const replay = this.#replayAppends;
@@ -1038,37 +1008,6 @@ export class FrameWriter {
 	}
 
 	// ── output ────────────────────────────────────────────────────────────
-
-	/**
-	 * A one-line hint on the last screen row for a held screen: cursor
-	 * save/restore and no line terminator, so the hint never pushes a row into
-	 * scrollback. Sanitized because the text is a public parameter.
-	 */
-	#drawHoldNotice(notice: string): void {
-		const label = truncate(singleLine(stripControl(notice)), this.#columns);
-		const sync = this.#options.synchronizedOutput();
-		const out =
-			`${sync ? SYNC_BEGIN : ""}\x1b7${position(this.#rows - 1, 0)}${SGR_RESET}${ERASE_LINE}` +
-			`\x1b[2m${label}${SGR_RESET}\x1b8${sync ? SYNC_END : ""}`;
-		this.#send(out);
-		this.#holdNotice = true;
-	}
-
-	/**
-	 * Take the hold notice down. The frame diff never saw it, so a frame row
-	 * under it is marked unknown (the next frame redraws it); a row below the
-	 * frame is erased directly.
-	 */
-	#clearHoldNotice(): void {
-		this.#holdNotice = false;
-		if (!this.#started || this.#alt) return;
-		const row = this.#rows - 1 - this.#topLo;
-		if (this.#topKnown() && row >= 0 && row < this.#shown.length) {
-			this.#shown[row] = UNKNOWN_ROW;
-			return;
-		}
-		this.#send(`\x1b7${position(this.#rows - 1, 0)}${SGR_RESET}${ERASE_LINE}\x1b8`);
-	}
 
 	/**
 	 * One frame write: `lead` (a screen switch and erase), images, rows with

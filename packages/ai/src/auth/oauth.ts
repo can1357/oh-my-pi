@@ -1,9 +1,10 @@
+import { providerAccessOff } from "@oh-my-pi/pi-catalog/compat/auth";
 import { untilAborted } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import { getProviderDefinition, PASTE_CODE_LOGIN_PROVIDERS } from "../registry";
 import { assertProviderEnabled, getOAuthProvider, loginRiskWarning } from "../registry/oauth";
 import type { OAuthProviderId } from "../registry/oauth/types";
-import { providerTypeKey } from "./blocks";
+import { type CredentialBlocks, providerTypeKey } from "./blocks";
 import type { SessionAffinity } from "./affinity";
 import type { KeyOverrides } from "./cascade";
 import type { AccountPolicies } from "./policy";
@@ -38,6 +39,7 @@ type StoredOAuthSelection = {
 /** Dependencies used by the OAuth account operations. */
 export interface OAuthAccountsDeps {
 	pool: CredentialPool;
+	blocks: CredentialBlocks;
 	overrides: KeyOverrides;
 	policies: AccountPolicies;
 	selector: CredentialSelector;
@@ -122,9 +124,14 @@ export class OAuthAccounts implements OAuthApi {
 		// Use pool.upsertOAuth to upsert the new credential.
 		// Any legacy api_key rows from older versions will be cleaned up so they do not
 		// shadow the new OAuth row, while preserving other active OAuth credentials.
-		await this.#deps.pool.upsertOAuth(def.storeCredentialsAs ?? provider, newCredential);
+		const storedAs = def.storeCredentialsAs ?? provider;
+		const credentialId = await this.#deps.pool.upsertOAuth(storedAs, newCredential);
+		// Re-login is the recovery path once the account's entitlement changed:
+		// verdicts against the old authorization must not outlive it.
+		if (credentialId !== undefined) this.#deps.blocks.clearForLogin(storedAs, credentialId);
 		return {
 			type: "oauth",
+			...(providerAccessOff(storedAs, newCredential.scope) ? { accessOff: true } : {}),
 			email: newCredential.email,
 			accountId: newCredential.accountId,
 			orgId: newCredential.orgId,

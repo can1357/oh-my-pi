@@ -112,70 +112,53 @@ describe("history search", () => {
 });
 
 describe("history search debounce", () => {
-	it("searches once after the quiet period", () => {
-		const source = fakeSource([makeEntry(1, "deploy the needle rollback"), makeEntry(2, "routine status update")]);
+	/** A history picker over `prompts` whose debounce the test fires by hand. */
+	function debounced(prompts: string[], onSelect?: (prompt: string) => void) {
+		const source = fakeSource(prompts.map((prompt, i) => makeEntry(i + 1, prompt)));
 		const debounce = manualSchedule();
-		const term = mount(source, { schedule: debounce.schedule });
-		try {
-			const recent = source.searches.length;
-			term.type("needle");
-			expect(source.searches.slice(recent)).toEqual([]);
-			expect(screen(term)).toContain("routine status update");
+		const term = mount(source, { schedule: debounce.schedule, onSelect });
+		return { source, debounce, term, [Symbol.dispose]: () => term.dispose() };
+	}
 
-			debounce.fire();
-			expect(source.searches.slice(recent)).toEqual(["needle"]);
-			expect(screen(term)).not.toContain("routine status update");
-		} finally {
-			term.dispose();
-		}
+	it("searches once after the quiet period", () => {
+		using h = debounced(["deploy the needle rollback", "routine status update"]);
+		const recent = h.source.searches.length;
+		h.term.type("needle");
+		expect(h.source.searches.slice(recent)).toEqual([]);
+		expect(screen(h.term)).toContain("routine status update");
+		h.debounce.fire();
+		expect(h.source.searches.slice(recent)).toEqual(["needle"]);
+		expect(screen(h.term)).not.toContain("routine status update");
 	});
 
 	it("skips the search when only the cursor moves", () => {
-		const source = fakeSource([makeEntry(1, "deploy the needle rollback")]);
-		const debounce = manualSchedule();
-		const term = mount(source, { schedule: debounce.schedule });
-		try {
-			term.type("needle");
-			debounce.fire();
-			const searched = source.searches.length;
-			term.press("left");
-			term.press("right");
-			term.type(" ");
-			debounce.fire();
-			expect(source.searches.length).toBe(searched);
-		} finally {
-			term.dispose();
-		}
+		using h = debounced(["deploy the needle rollback"]);
+		h.term.type("needle");
+		h.debounce.fire();
+		const searched = h.source.searches.length;
+		h.term.press("left");
+		h.term.press("right");
+		h.term.type(" ");
+		h.debounce.fire();
+		expect(h.source.searches.length).toBe(searched);
 	});
 
 	it("uses fresh results when Enter arrives before the debounce fires", () => {
-		const source = fakeSource([makeEntry(1, "routine status update"), makeEntry(2, "needle in a haystack")]);
-		const debounce = manualSchedule();
 		const selected: string[] = [];
-		const term = mount(source, { schedule: debounce.schedule, onSelect: prompt => selected.push(prompt) });
-		try {
-			term.type("needle");
-			term.press("enter");
-			expect(selected).toEqual(["needle in a haystack"]);
-			// The pending search was dropped with the pick.
-			expect(debounce.pending()).toBe(false);
-		} finally {
-			term.dispose();
-		}
+		using h = debounced(["routine status update", "needle in a haystack"], prompt => selected.push(prompt));
+		h.term.type("needle");
+		h.term.press("enter");
+		expect(selected).toEqual(["needle in a haystack"]);
+		// The pending search was dropped with the pick.
+		expect(h.debounce.pending()).toBe(false);
 	});
 
 	it("shows recent history immediately when the query is cleared", () => {
-		const source = fakeSource([makeEntry(1, "routine status update"), makeEntry(2, "needle in a haystack")]);
-		const debounce = manualSchedule();
-		const term = mount(source, { schedule: debounce.schedule });
-		try {
-			term.type("h");
-			debounce.fire();
-			expect(screen(term)).not.toContain("routine status update");
-			term.press("backspace");
-			expect(screen(term)).toContain("routine status update");
-		} finally {
-			term.dispose();
-		}
+		using h = debounced(["routine status update", "needle in a haystack"]);
+		h.term.type("h");
+		h.debounce.fire();
+		expect(screen(h.term)).not.toContain("routine status update");
+		h.term.press("backspace");
+		expect(screen(h.term)).toContain("routine status update");
 	});
 });

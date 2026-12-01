@@ -53,7 +53,9 @@ function browserFixture() {
 	return { browser, page, readCookies, launch, launchBrowser, load };
 }
 
-async function expectProfilesRemoved() {
+/** The owned browser closed and its profile dirs are gone. */
+async function expectClosedAndRemoved(fixture: { browser: { connected: boolean } }) {
+	expect(fixture.browser.connected).toBe(false);
 	for (const profile of profiles) await expect(fs.stat(profile)).rejects.toMatchObject({ code: "ENOENT" });
 }
 
@@ -62,8 +64,7 @@ describe("browser session capture", () => {
 		const fixture = browserFixture();
 		await expect(captureBrowserSession(request)).resolves.toBe("secret-session");
 		expect(fixture.readCookies).toHaveBeenCalledWith("Network.getCookies", { urls: [request.url] });
-		expect(fixture.browser.connected).toBe(false);
-		await expectProfilesRemoved();
+		await expectClosedAndRemoved(fixture);
 	});
 
 	it("launches Chromium outside automation mode with sandbox and TLS checks intact", async () => {
@@ -83,30 +84,16 @@ describe("browser session capture", () => {
 		}
 	});
 
-	it("captures an unprefixed Perplexity session when the secure cookie is absent", async () => {
+	it.each([
+		["the secure cookie is absent", [{ name: "csrf", value: "other-cookie" }]],
+		["the preferred cookie is empty", [{ name: "__Secure-next-auth.session-token", value: "" }]],
+	])("captures the unprefixed Perplexity session when %s", async (_name, cookies) => {
 		const fixture = browserFixture();
 		fixture.readCookies.mockResolvedValue({
-			cookies: [
-				{ name: "csrf", value: "other-cookie" },
-				{ name: "next-auth.session-token", value: "alternate-session" },
-			],
+			cookies: [...cookies, { name: "next-auth.session-token", value: "alternate-session" }],
 		});
 		await expect(captureBrowserSession(request, AbortSignal.timeout(1_000))).resolves.toBe("alternate-session");
-		expect(fixture.browser.connected).toBe(false);
-		await expectProfilesRemoved();
-	});
-
-	it("ignores an empty preferred cookie when the alternate session is available", async () => {
-		const fixture = browserFixture();
-		fixture.readCookies.mockResolvedValue({
-			cookies: [
-				{ name: "__Secure-next-auth.session-token", value: "" },
-				{ name: "next-auth.session-token", value: "alternate-session" },
-			],
-		});
-		await expect(captureBrowserSession(request, AbortSignal.timeout(1_000))).resolves.toBe("alternate-session");
-		expect(fixture.browser.connected).toBe(false);
-		await expectProfilesRemoved();
+		await expectClosedAndRemoved(fixture);
 	});
 
 	it("does not launch a browser for an already cancelled login", async () => {
@@ -133,8 +120,7 @@ describe("browser session capture", () => {
 		controller.abort();
 		resume.resolve();
 		await expect(result).rejects.toBeInstanceOf(LoginCancelledError);
-		expect(fixture.browser.connected).toBe(false);
-		await expectProfilesRemoved();
+		await expectClosedAndRemoved(fixture);
 	});
 
 	it("cancels a pending navigation and closes the owned browser", async () => {
@@ -151,8 +137,7 @@ describe("browser session capture", () => {
 			await started.promise;
 			controller.abort();
 			await expect(result).rejects.toBeInstanceOf(LoginCancelledError);
-			expect(fixture.browser.connected).toBe(false);
-			await expectProfilesRemoved();
+			await expectClosedAndRemoved(fixture);
 		} finally {
 			navigation.resolve(null);
 		}
@@ -165,8 +150,7 @@ describe("browser session capture", () => {
 			return null;
 		});
 		await expect(captureBrowserSession(request)).rejects.toThrow(/window closed/i);
-		expect(fixture.browser.connected).toBe(false);
-		await expectProfilesRemoved();
+		await expectClosedAndRemoved(fixture);
 	});
 
 	it("surfaces cookie-read failures instead of silently retrying", async () => {
@@ -174,8 +158,7 @@ describe("browser session capture", () => {
 		const failure = new Error("CDP request failed");
 		fixture.readCookies.mockRejectedValue(failure);
 		await expect(captureBrowserSession(request)).rejects.toBe(failure);
-		expect(fixture.browser.connected).toBe(false);
-		await expectProfilesRemoved();
+		await expectClosedAndRemoved(fixture);
 	});
 
 	it("times out a login without a session and removes the browser state", async () => {
@@ -191,7 +174,6 @@ describe("browser session capture", () => {
 		await waiting.promise;
 		timeout.abort();
 		await expect(result).rejects.toThrow(/timed out/i);
-		expect(fixture.browser.connected).toBe(false);
-		await expectProfilesRemoved();
+		await expectClosedAndRemoved(fixture);
 	});
 });

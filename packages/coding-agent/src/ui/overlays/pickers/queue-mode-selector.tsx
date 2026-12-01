@@ -27,7 +27,6 @@ export function QueueModeSelector(props: QueueModeSelectorProps): JSXNode {
 				},
 				{ id: "all", label: "All at once", detail: "Queued messages are sent together in one turn" },
 			]}
-			initial={props.current}
 			current={[props.current]}
 			// The terminal list shows the setting's values; the sheet names them for people.
 			term={{

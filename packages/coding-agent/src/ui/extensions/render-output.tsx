@@ -18,21 +18,13 @@
  *   reported through `onError` (the mount point then shows its own default);
  *   rows that throw while painting draw one error row instead.
  */
-import {
-	type Accessor,
-	isUiNode,
-	type JSXNode,
-	type KeyEvent,
-	onCleanup,
-	type PasteEvent,
-	signal,
-	type UiNode,
-	untrack,
-} from "@oh-my-pi/pi-tui";
+import type { JSXNode, KeyEvent, PasteEvent } from "@oh-my-pi/pi-tui";
+import { isUiNode, type UiNode } from "@oh-my-pi/pi-tui/node";
+import { type Accessor, onCleanup, signal, untrack } from "@oh-my-pi/pi-tui/reactive";
 import { truncate } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import { bold, inverse, italic, strikethrough, underline } from "@oh-my-pi/pi-tui/theme/theme";
+import { bold, inverse, strikethrough, underline } from "@oh-my-pi/pi-tui/theme/theme";
 import type { ExtensionRows, ExtensionTheme } from "../../extensibility/extensions/render-types";
 
 /** How a mount point adapts extension output. */
@@ -50,7 +42,6 @@ const kExtensionTheme = Symbol("omp.extensionTheme");
 /** pi-tui theme helpers extensions call on their theme. */
 const THEME_HELPERS = new Map<PropertyKey, (text: string) => string>([
 	["bold", bold],
-	["italic", italic],
 	["underline", underline],
 	["strikethrough", strikethrough],
 	["inverse", inverse],
@@ -67,14 +58,16 @@ interface ThemeWithFacade extends Theme {
 export function extensionTheme(theme: ThemeWithFacade): ExtensionTheme {
 	let facade = theme[kExtensionTheme];
 	if (!facade) {
+		const italicHelper = (text: string): string => theme.style("em", text);
 		facade = new Proxy(theme, {
 			get(target, prop) {
+				if (prop === "italic") return italicHelper;
 				const helper = THEME_HELPERS.get(prop);
 				if (helper) return helper;
 				const value = Reflect.get(target, prop, target);
 				return typeof value === "function" ? value.bind(target) : value;
 			},
-			has: (target, prop) => THEME_HELPERS.has(prop) || Reflect.has(target, prop),
+			has: (target, prop) => prop === "italic" || THEME_HELPERS.has(prop) || Reflect.has(target, prop),
 		}) as ExtensionTheme;
 		theme[kExtensionTheme] = facade;
 	}

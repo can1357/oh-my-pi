@@ -6,7 +6,7 @@
 import type { Keybinding } from "../../config/keybindings/app-keybindings";
 import { canonicalKeyId } from "../../config/keybindings/key-id";
 import type { KeybindingsManager } from "../../config/keybindings/keybindings";
-import { keyHintPlatform } from "./format";
+import { keyHintPlatform } from "@oh-my-pi/pi-tui/theme/keys";
 import { formatKeyHint, formatKeyHints } from "./hints";
 
 /** One piece of a shortcut cell: key alternatives (ids like `ctrl+r`; none: unbound), a typed token (`#<number>`), or prose. */
@@ -87,7 +87,6 @@ export function hotkeyGroups(keybindings: KeybindingsManager): HotkeyGroup[] {
 				...exitRows,
 				{ keys: [act("app.suspend")], action: "Suspend to background" },
 				{ keys: [act("app.display.reset")], action: "Reset terminal display" },
-				{ keys: [act("app.display.hold")], action: "Hold output while you read back; any key resumes" },
 				{
 					keys: [act("app.transcript.pageUp"), { text: " / " }, act("app.transcript.pageDown")],
 					action: "Scroll the transcript a page (fullscreen screen)",

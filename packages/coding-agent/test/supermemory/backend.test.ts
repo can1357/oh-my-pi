@@ -644,12 +644,13 @@ describe("supermemoryBackend", () => {
 		await state?.flush();
 		const publication = Promise.withResolvers<void>();
 		const publish = MemoryOutbox.prototype.enqueue;
-		vi.spyOn(MemoryOutbox.prototype, "enqueue").mockImplementation(
-			async function (this: MemoryOutbox<MemoryOutboxEvent>, events) {
-				await publication.promise;
-				return publish.call(this, events);
-			},
-		);
+		vi.spyOn(MemoryOutbox.prototype, "enqueue").mockImplementation(async function (
+			this: MemoryOutbox<MemoryOutboxEvent>,
+			events,
+		) {
+			await publication.promise;
+			return publish.call(this, events);
+		});
 		// A background subagent's retain, still writing its event to disk.
 		const retaining = state?.enqueueRetain("call-1", [{ content: "queued fact", source: "t" }]);
 		let flushed = false;

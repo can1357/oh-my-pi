@@ -1,8 +1,8 @@
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import { parseEnv } from "node:util";
 import { getAgentDir, getConfigRootDir, getProjectDir, refreshDirsFromEnv, resolveEquivalentPath } from "./dirs";
+import { homeDir, launchProjectDir } from "./dotenv-pin";
 import { isBunTestRuntime } from "./test-runtime";
 
 export * from "./test-runtime";
@@ -286,11 +286,10 @@ export function parseEnvFile(filePath: string): Record<string, string> {
 	return result;
 }
 
-// Eagerly parse the user's $HOME/.env and the current project's .env (from cwd)
-const homeEnv = parseEnvFile(path.join(os.homedir(), ".env"));
+// Eagerly parse the user's $HOME/.env and the launch project's .env
+const homeEnv = parseEnvFile(path.join(homeDir, ".env"));
 const piEnv = parseEnvFile(path.join(getConfigRootDir(), ".env"));
 const agentEnv = parseEnvFile(path.join(getAgentDir(), ".env"));
-const launchProjectDir = getProjectDir();
 const projectEnv = parseEnvFile(path.join(launchProjectDir, ".env"));
 
 for (const key of Object.keys(Bun.env)) {
@@ -399,7 +398,7 @@ for (const file of [projectEnv, agentEnv, piEnv, homeEnv]) {
 // changes or the files are edited, and a filter that re-reads the files misses them.
 const launchDotenvValues: ReadonlyMap<string, { planted: string; trusted: string | undefined }> = (() => {
 	const values = new Map<string, { planted: string; trusted: string | undefined }>();
-	const home = resolveEquivalentPath(os.homedir());
+	const home = resolveEquivalentPath(homeDir);
 	const launchDirs = [...new Set([launchProjectDir, process.cwd()].map(dir => resolveEquivalentPath(dir)))].filter(
 		dir => dir !== home,
 	);
