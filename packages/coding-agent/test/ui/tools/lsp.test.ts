@@ -4,6 +4,7 @@ import { paintNode } from "@oh-my-pi/pi-tui/term/paint";
 import { CORPUS_NOW, corpusEnvironment } from "@oh-my-pi/pi-tui/testing/corpus";
 import "../../../src/ui/styles/tools/lsp";
 import { type LspArgs, lspPresenter } from "../../../src/ui/tools/lsp";
+import { toolText } from "../../helpers/tool-text";
 import { toolNode, toolScreenSuite } from "./presenter-corpus";
 
 toolScreenSuite("lsp", "lsp", lspPresenter);
@@ -27,4 +28,23 @@ test("null optional args paint like omitted ones", () => {
 	expect(paintCall({ action: "references", file: "a.ts", symbol: "foo", line: null, new_name: null })).toEqual(
 		omitted,
 	);
+});
+
+test("folded hover counts surrounding docs but previews the signature; expanded keeps their order", () => {
+	const hover = (text: string, expanded = false) =>
+		toolText({
+			name: "lsp",
+			args: { action: "hover", file: "test.ts" },
+			result: { content: [{ type: "text", text }] },
+			expanded,
+		});
+	const text = "Intro\n\nDetails\n```typescript\nconst first = 1;\nconst second = 2;\n```\nAfter\n";
+	const folded = hover(text);
+	expect(folded).toContain("const first = 1;");
+	expect(folded).toContain("5 more lines");
+	expect(folded).not.toMatch(/Intro|second|After/);
+	expect(hover(text, true)).toMatch(/Intro\s+Details\s+const first = 1;\s+const second = 2;\s+After/);
+	const unclosed = "Heading\n```typescript\nunclosed\n";
+	expect(hover(unclosed)).toMatch(/Heading\s+.*2 more lines/);
+	expect(hover(unclosed, true)).toMatch(/Heading\s+```typescript\s+unclosed/);
 });
