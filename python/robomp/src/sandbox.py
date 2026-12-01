@@ -698,8 +698,9 @@ def _provision_workspace_home(ws_root: Path) -> None:
     When anything is at `.omp-home`, root creates and changes nothing there,
     so a workspace keeps the model configuration copied when it was made;
     when a slot has deleted it, the next provisioning makes it again. A profile
-    omp refuses raises (`_omp_agent_dir`) before anything is made, so the next
-    provisioning after the fix copies the right files.
+    omp refuses raises (`_omp_agent_dir`) before `.omp-home` is made (after
+    `_provision_runtime_dirs` has made `.omp-tmp` and the `.omp-xdg` dirs), so
+    the next provisioning after the fix copies the right files.
     """
     if os.path.lexists(ws_root / _WORKSPACE_HOME_ROOT):
         return

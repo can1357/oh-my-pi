@@ -101,6 +101,9 @@ _LAUNCH_ENV_NAMES: tuple[str, ...] = (
     "GIT_SSL_CAINFO",
     "GIT_SSL_CAPATH",
     "GIT_PROXY_SSL_CAINFO",
+    # Where git stops searching for a repository above its working directory.
+    # It names no file git reads or program it runs.
+    "GIT_CEILING_DIRECTORIES",
     # bun's own install dir (the image's `/opt/bun`).
     "BUN_INSTALL",
     # The Rust toolchain and caches cargo uses under `bun check` and `bun run
@@ -312,7 +315,8 @@ def _launch_env(
     Of robomp's env a launch keeps `_LAUNCH_ENV_NAMES` and ``agent_env_names`` (the agent's model credentials,
     `ROBOMP_AGENT_ENV`); robomp sets the workspace's temp and XDG dirs, one HOME (`_agent_home()`, else
     `_workspace_home`) with none of the operator's git config files or programs, `safe.directory` as the only numbered
-    git config entry, and its git identity. The agent launch and the repo commands differ only in those credentials.
+    git config entry, and its git identity. Beyond this overlay the agent launch adds `OMP_APP_NAME` and the repo
+    commands `GIT_TERMINAL_PROMPT=0`; otherwise the two differ only in those credentials.
     """
     keep = set(agent_env_names)
     env: dict[str, str | None] = {name: None for name in os.environ if not (_passes_to_launches(name) or name in keep)}

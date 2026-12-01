@@ -861,9 +861,9 @@ def test_provision_runtime_dirs_refuses_a_profile_omp_refuses(
 ) -> None:
     # omp will not start with a profile name it cannot use (`normalizeProfileName`
     # in packages/utils/src/dirs.ts). Provisioning raises, naming the variable,
-    # before it makes anything: it copies no models file from a dir omp would
-    # not read, and once the variable is fixed the next provisioning copies
-    # the right one.
+    # before it makes the home (`.omp-tmp` and the `.omp-xdg` dirs come first):
+    # it copies no models file from a dir omp would not read, and once the
+    # variable is fixed the next provisioning copies the right one.
     monkeypatch.setenv(key, value)
     ws_root = tmp_path / "ws"
 

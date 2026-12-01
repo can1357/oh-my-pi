@@ -194,8 +194,12 @@ runs the unit suite.
   `internal: true` (no ingress, no egress); gh-proxy joins `default`
   only to reach `api.github.com`.
 - The agent and the repo commands get only the variables of robomp's env
-  that `host_tools._LAUNCH_ENV_NAMES` lists; the agent also gets the model
-  credentials `ROBOMP_AGENT_ENV` names.
+  that `host_tools._LAUNCH_ENV_NAMES` lists, with or without an agent home;
+  the agent also gets the variables `ROBOMP_AGENT_ENV` names. A run whose
+  model access reads robomp's env lists every variable that access reads:
+  the key and any base URL, region or header variable (`ANTHROPIC_API_KEY`
+  with its gateway's `ANTHROPIC_BASE_URL`). Only a variable set in robomp's
+  env passes.
 - Webhook signatures: bad sig → `401` (so GitHub stops retrying), never
   `5xx`.
 - `git` errors flow through `git_ops.GitCommandError` which redacts
@@ -256,7 +260,7 @@ runs the unit suite.
 | `bun check failed before PR creation`                         | Fix the reported failure and retry `gh_open_pr`.                                                                                                                                          |
 | `refusing to open PR: \`bun run test\` failed before open PR` | The repo suite is red at HEAD. Fix and commit, or `skip_checks=true` if the failure pre-exists on the default branch.                                                                     |
 | `Failed to load pi_natives`                                   | Wrong arch / missing native. `bun run pi:image` then `bun run robomp:build`.                                                                                                              |
-| `No API key found for <provider>`                             | `~/.omp/agent/models.container.yml` mount missing, provider id mismatch with `ROBOMP_MODEL`, or (host run) the provider's key is not listed in `ROBOMP_AGENT_ENV`.                        |
+| `No API key found for <provider>`                             | `~/.omp/agent/models.container.yml` mount missing, provider id mismatch with `ROBOMP_MODEL`, or the provider's key is not set in robomp's env and listed in `ROBOMP_AGENT_ENV` (with any base URL, region or header variable it needs). |
 
 ## Layout
 

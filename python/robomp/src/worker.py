@@ -585,9 +585,10 @@ def _run_rpc_blocking(
     # omp_rpc starts the agent with `{**os.environ, **rpc_env}`, less the
     # variables `rpc_env` maps to None; the repo commands get the same base
     # without the model credentials `ROBOMP_AGENT_ENV` names
-    # (`host_tools._repo_command_env`).
+    # (`host_tools._repo_command_env`). The agent's own additions go last, so a
+    # variable of robomp's env that `_launch_env` removes cannot remove them.
+    agent_additions = _build_extra_env(settings)
     rpc_env: dict[str, str | None] = {
-        **_build_extra_env(settings),
         **host_tools._launch_env(
             inputs.workspace,
             inputs.slot_uid,
@@ -595,6 +596,7 @@ def _run_rpc_blocking(
             settings.git_author_email,
             agent_env_names=settings.agent_env_names,
         ),
+        **agent_additions,
     }
     # Bare worktrees have no node_modules; install (idempotently) so the agent
     # can resolve workspace packages (@oh-my-pi/pi-*) and actually run tests.

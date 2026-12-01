@@ -887,6 +887,38 @@ async def test_only_the_agent_gets_the_variables_robomp_agent_env_names(
     assert key not in repo_env
 
 
+@pytest.mark.asyncio
+async def test_the_agent_keeps_robomps_usage_label_over_an_ambient_one(
+    tmp_path: Path, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The gateway attributes the agent's model calls by `OMP_APP_NAME`. One in
+    # robomp's own env is off the list, and its removal must not take the
+    # agent's `robomp` label with it.
+    monkeypatch.setenv("OMP_APP_NAME", "probe-operator-label")
+
+    agent_env, inputs = _agent_env(tmp_path, settings)
+    repo_env = host_tools._repo_command_env(_repo_bindings(inputs))  # type: ignore[arg-type]
+
+    assert agent_env["OMP_APP_NAME"] == "robomp"
+    assert "OMP_APP_NAME" not in repo_env
+
+
+@pytest.mark.asyncio
+async def test_both_launches_keep_where_git_stops_looking_for_a_repository(
+    tmp_path: Path, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # `GIT_CEILING_DIRECTORIES` keeps git from finding a repository above the
+    # one it works in, whose config would then apply; it names no file or
+    # program, so both launches get robomp's value.
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", "/probe/ceiling")
+
+    agent_env, inputs = _agent_env(tmp_path, settings)
+    repo_env = host_tools._repo_command_env(_repo_bindings(inputs))  # type: ignore[arg-type]
+
+    assert agent_env["GIT_CEILING_DIRECTORIES"] == "/probe/ceiling"
+    assert repo_env["GIT_CEILING_DIRECTORIES"] == "/probe/ceiling"
+
+
 # Made-up values for the operator's git programs, trace targets and repository
 # selectors, and what both launches get for each: git's own off value, or None
 # for no such variable.
@@ -937,9 +969,11 @@ async def test_both_launches_turn_off_the_operators_git_programs_and_repository_
     # Set in robomp's env, each makes git run a program of the operator's, skip
     # certificate checks, write a trace of its traffic (a curl trace holds the
     # request headers) where the operator chose, or work on another repository
-    # than the checkout. Git acts on most of them whatever their value, so both
-    # launches get git's own off value or no such variable.
+    # than the checkout. Off the launch list, a name is removed anyway; listed
+    # in `ROBOMP_AGENT_ENV`, as here, it would reach the agent but for robomp's
+    # git overlay, which still gives both git's own off value or no such variable.
     monkeypatch.setenv(key, value)
+    monkeypatch.setattr(settings, "agent_env_raw", f"{settings.agent_env_raw},{key}")
 
     agent_env, inputs = _agent_env(tmp_path, settings)
     repo_env = host_tools._repo_command_env(_repo_bindings(inputs))  # type: ignore[arg-type]

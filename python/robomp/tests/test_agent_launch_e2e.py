@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import socket
 import threading
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -90,10 +91,16 @@ class _ScriptedModel(BaseHTTPRequestHandler):
 
 @pytest.fixture
 def robomp_env(env: dict[str, str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[None]:
-    """robomp's env for a real launch with no agent home: the omp command, and the scripted model in its models.yml."""
+    """robomp's env for a real launch with no agent home: the omp command, and its models.yml.
+
+    The models file names the scripted model, and gives the `anthropic` provider a local port that is bound and not
+    listening, so a connection to it is refused: a made-up key that reached the agent goes to no real provider.
+    """
     server = ThreadingHTTPServer(("127.0.0.1", 0), _ScriptedModel)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
+    closed = socket.socket()
+    closed.bind(("127.0.0.1", 0))
     (Path(os.environ["PI_CODING_AGENT_DIR"]) / "models.yml").write_text(
         "providers:\n"
         "  fake:\n"
@@ -103,7 +110,9 @@ def robomp_env(env: dict[str, str], monkeypatch: pytest.MonkeyPatch, tmp_path: P
         "    models:\n"
         "      - id: fake-model\n"
         "        name: Fake Model\n"
-        "        reasoning: false\n",
+        "        reasoning: false\n"
+        "  anthropic:\n"
+        f"    baseUrl: http://127.0.0.1:{closed.getsockname()[1]}\n",
         encoding="utf-8",
     )
     monkeypatch.setenv("ROBOMP_OMP_COMMAND", _OMP_COMMAND)
@@ -120,6 +129,7 @@ def robomp_env(env: dict[str, str], monkeypatch: pytest.MonkeyPatch, tmp_path: P
     finally:
         server.shutdown()
         server.server_close()
+        closed.close()
 
 
 def _launch(tmp_path: Path, prompt: str) -> Path:
@@ -183,9 +193,10 @@ def test_an_unlisted_provider_key_fails_the_launch_naming_the_provider(
 ) -> None:
     # A host run whose model key is in robomp's env but not in
     # `ROBOMP_AGENT_ENV` must fail loudly with omp's own error, not run the
-    # task without a model. Every request goes to a closed proxy port (no
-    # proxy exceptions, no inherited provider base URL), so a key that did
-    # reach the agent could not reach a model endpoint either.
+    # task without a model. The models file sends `anthropic` to a refused
+    # local port, and the proxy variables name a closed port with no proxy
+    # exceptions and no inherited `ANTHROPIC_BASE_URL`, so a key that did reach
+    # the agent reaches no real provider.
     monkeypatch.setenv("ANTHROPIC_API_KEY", "made-up-anthropic-key")
     monkeypatch.setenv("ROBOMP_MODEL", "anthropic/claude-sonnet-4-6")
     for name in ("HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"):

@@ -219,16 +219,20 @@ _GIT_FILE_AND_PROGRAM_ENV_KEYS: tuple[str, ...] = (
 # does not run, `launch_specified_editor` in editor.c). Unset, git would fall
 # back to `$PAGER`, `$VISUAL` or `$EDITOR`.
 _GIT_OFF_ENV_VALUES: dict[str, str] = {"GIT_PAGER": "", "GIT_EDITOR": ":", "GIT_SEQUENCE_EDITOR": ":"}
-# Variables that only unsetting turns off, since git acts on any value they
-# have, an empty one included (git(1)): an external diff program, a template
-# dir whose hooks `git init` and `git clone` copy, certificate checks skipped
-# (`GIT_SSL_NO_VERIFY`, "to any value"), every trace git documents ("Unsetting
-# the variable ... disables trace messages"; a curl trace holds the request
-# headers), and the selectors that point git at another repository, work tree,
-# index, object store or namespace. omp removes the first six selectors from
-# its `bash` (`GIT_REPO_LOCATION_ENV_NAMES` in packages/utils/src/env.ts); the
-# repo commands robomp runs need it here. `GIT_CEILING_DIRECTORIES` only stops
-# git's search for a repository, so it passes unchanged.
+# Variables removed from both launches, even when `ROBOMP_AGENT_ENV` lists them.
+# git acts on any value of most of them, an empty one included (git(1)): an
+# external diff program (blank: "cannot run"), a template dir whose hooks `git
+# init` and `git clone` copy, certificate checks skipped (`GIT_SSL_NO_VERIFY`,
+# "to any value"), and the selectors that point git at another repository, work
+# tree, index, object store or namespace (blank `GIT_DIR`: "not a git
+# repository").
+# The traces git documents would also turn off with an empty, "0" or "false"
+# value (git(1)), but a blank `GIT_TRACE_REDACT` is a false boolean
+# (`git_parse_maybe_bool_text` in parse.c) that stops git redacting the
+# Authorization header in a curl trace (http.c), so removal, which leaves every
+# name at git's own default, is the one rule. omp removes the first six
+# selectors from its `bash` (`GIT_REPO_LOCATION_ENV_NAMES` in
+# packages/utils/src/env.ts); the repo commands robomp runs need it here.
 _GIT_UNSET_ENV_KEYS: tuple[str, ...] = (
     "GIT_EXTERNAL_DIFF",
     "GIT_TEMPLATE_DIR",
