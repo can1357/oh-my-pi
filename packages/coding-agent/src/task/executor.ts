@@ -149,6 +149,7 @@ import {
 	MAX_OUTPUT_LINES,
 	TASK_SUBAGENT_EVENT_CHANNEL,
 	type SubagentLifecyclePayload,
+	type SubagentRunEnd,
 	TASK_SUBAGENT_LIFECYCLE_CHANNEL,
 	TASK_SUBAGENT_PROGRESS_CHANNEL,
 } from "./types";
@@ -1479,7 +1480,7 @@ const MAX_YIELD_TOOL_ERRORS = 6;
 interface RunMonitorArgs {
 	index: number;
 	id: string;
-	agent: AgentDefinition;
+	agent: Pick<AgentDefinition, "name" | "source">;
 	task: string;
 	assignment?: string;
 	description?: string;
@@ -3541,7 +3542,7 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 			detached: args.detached,
 			agentSource: agent.source,
 			description: progress.description,
-			status: progress.status as "completed" | "failed" | "aborted",
+			status: progress.status as SubagentRunEnd,
 			sessionFile: args.sessionFile,
 			index,
 		};
@@ -3827,6 +3828,73 @@ function emitSubagentStarted(
 	};
 	emitSubagentFrame(options.eventBus, options.subagentEventBus, TASK_SUBAGENT_LIFECYCLE_CHANNEL, payload);
 	return payload;
+}
+
+/** Options for {@link observeSubagentRun}. */
+export interface ObserveSubagentRunOptions {
+	/** Registry id of the observed agent. */
+	id: string;
+	/** The name and source its frames carry. */
+	agent: Pick<AgentDefinition, "name" | "source">;
+	/** What it was asked to do: its frames' task and assignment. */
+	assignment: string;
+	eventBus?: EventBus;
+	subagentEventBus?: EventBus;
+	sessionFile?: string;
+}
+
+/** A run {@link observeSubagentRun} reports until {@link ObservedSubagentRun.end}. */
+export interface ObservedSubagentRun {
+	/** Publish the run's final progress and settled lifecycle frame, then stop reporting it. */
+	end(status: SubagentRunEnd): void;
+}
+
+/**
+ * Report an agent run the executor does not drive (a `/tan` fork's first run) as a spawned
+ * subagent's is reported: a `started` lifecycle frame, then progress frames and the
+ * registry's activity gist while it runs, so the tray, HUD and agent hub show what it does.
+ * Observation only: no budget, deadline or probe steers the run, and nothing delivers its
+ * result; the caller owns both.
+ */
+export function observeSubagentRun(session: AgentSession, options: ObserveSubagentRunOptions): ObservedSubagentRun {
+	const { id, agent, assignment, sessionFile } = options;
+	const monitor = createSubagentRunMonitor({
+		index: 0,
+		id,
+		agent,
+		task: assignment,
+		assignment,
+		eventBus: options.eventBus,
+		subagentEventBus: options.subagentEventBus,
+		detached: true,
+		sessionFile,
+		softRequestBudget: 0,
+		softRequestBudgetNotice: false,
+		maxRuntimeMs: 0,
+		completionProbe: false,
+	});
+	emitSubagentStarted(options, agent, { id, detached: true, sessionFile, index: 0 });
+	monitor.setActiveSession(session);
+	const detach = monitor.attach(session);
+	return {
+		end: status => {
+			detach();
+			monitor.takeActiveSession();
+			monitor.finish();
+			monitor.progress.status = status;
+			monitor.scheduleProgress(true);
+			const settled: SubagentLifecyclePayload = {
+				id,
+				agent: agent.name,
+				agentSource: agent.source,
+				detached: true,
+				status,
+				sessionFile,
+				index: 0,
+			};
+			emitSubagentFrame(options.eventBus, options.subagentEventBus, TASK_SUBAGENT_LIFECYCLE_CHANNEL, settled);
+		},
+	};
 }
 
 /**

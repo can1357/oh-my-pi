@@ -216,7 +216,7 @@ export const cfgStatusLineSeparator = register({
 		group: "Status Line",
 		label: "Status Line Separator",
 		description:
-			"Style of separators between segments (built-in box and band layouts, or top-border/top-band attachments)",
+			"Style of separators between segments. Plain layouts (bottom bar, rule chip) draw the powerline styles as a dot",
 		options: [
 			{ value: "powerline", label: "Powerline", description: "Solid arrows (Nerd Font)" },
 			{ value: "powerline-thin", label: "Thin chevron", description: "Thin arrows (Nerd Font)" },
@@ -687,7 +687,7 @@ export const cfgTuiTitleState = register({
 		group: "Display",
 		label: "Terminal Title Run State",
 		description:
-			"Show the agent run state in the terminal title's separator — an animated spinner while working (a static ':' under WSL), '>' when it's your turn, '!' when the agent is waiting on you",
+			"Show the agent run state in the terminal title's separator — an animated spinner while working (a static ':' under WSL and VS Code), '>' when it's your turn, '!' when the agent is waiting on you",
 	},
 });
 
@@ -852,11 +852,19 @@ export const cfgTuiMotion = register({
 		group: "Display",
 		label: "Motion",
 		description:
-			"One switch over spinners, shimmer, and decorative blink/fade. Streaming text is unaffected (see Max Frames Per Second). A spinner interval you set still wins",
+			"One switch over spinners, shimmer, decorative blink/fade, and the setup and startup splash. Streaming text is unaffected (see Max Frames Per Second). A spinner interval you set still wins",
 		options: [
 			{ value: "full", label: "Full", description: "Every animation at its own setting (default)" },
-			{ value: "reduced", label: "Reduced", description: "Spinners at 250 ms, no shimmer, no blink/fade" },
-			{ value: "none", label: "None", description: "Static spinners and title, no shimmer, no blink/fade" },
+			{
+				value: "reduced",
+				label: "Reduced",
+				description: "Spinners at 250 ms, no shimmer, no blink/fade, no setup splash or outro",
+			},
+			{
+				value: "none",
+				label: "None",
+				description: "Static spinners and title, no shimmer, no blink/fade, no setup splash or outro",
+			},
 		],
 	},
 });
@@ -1496,7 +1504,7 @@ export const cfgStartupShowSplash = register({
 		group: "Startup & Updates",
 		label: "Show Startup Splash",
 		description:
-			"Show the full animated setup splash on normal interactive startup without rerunning setup. Quiet Startup still suppresses it.",
+			"Show the full animated setup splash on normal interactive startup without rerunning setup. Quiet Startup and reduced or no Motion still suppress it.",
 	},
 });
 

@@ -20,6 +20,7 @@ import {
 	type ThemeCapabilities,
 	type ThemeChangeCause,
 	ThemeController,
+	type ThemeLoadError,
 	type ThemeResult,
 } from "@oh-my-pi/pi-tui/theme/runtime";
 export type { ThemeCapabilities } from "@oh-my-pi/pi-tui/theme/runtime";
@@ -114,6 +115,11 @@ export function ensureTheme(): void {
 /** Name of the active theme (the remembered one while a preview shows). */
 export function getCurrentThemeName(): string | undefined {
 	return controller?.name;
+}
+
+/** Theme that failed to load and is currently replaced by the `dark` fallback; cleared by the next successful load. */
+export function getThemeLoadError(): ThemeLoadError | undefined {
+	return controller?.loadError;
 }
 
 /** The preferences in effect (settings values and session overrides such as the Glyph Protocol `nerd` upgrade). */
