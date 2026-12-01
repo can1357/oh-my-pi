@@ -3558,6 +3558,20 @@ mod testing {
 		env: &[(&str, &str)],
 		cancel: Option<CancellationToken>,
 	) -> (i32, Vec<u8>, Vec<u8>) {
+		run_extra_with(argv, stdin, cwd, env, cancel, omp_vfs::Fs::native(), Vec::new()).await
+	}
+
+	/// [`run_extra_cancellable`] on the shell filesystem `fs`, with the
+	/// descriptors `fds` open besides stdio (reachable as `/dev/fd/N`).
+	pub(crate) async fn run_extra_with(
+		argv: &[&str],
+		stdin: &[u8],
+		cwd: &std::path::Path,
+		env: &[(&str, &str)],
+		cancel: Option<CancellationToken>,
+		fs: omp_vfs::Fs,
+		fds: Vec<(i32, crate::extras::Fd)>,
+	) -> (i32, Vec<u8>, Vec<u8>) {
 		use std::io::Seek;
 
 		let mut input = tempfile::tempfile().expect("stdin file");
@@ -3576,7 +3590,7 @@ mod testing {
 		let mut invocation = crate::extras::Invocation::new(
 			argv.iter().map(ToString::to_string).collect(),
 			cwd.to_path_buf(),
-			omp_vfs::Fs::native(),
+			fs,
 		);
 		invocation.env = vars;
 		invocation.stdio = [
@@ -3586,6 +3600,7 @@ mod testing {
 		];
 		invocation.commands = Some(Box::new(runner));
 		invocation.cancel = cancel;
+		invocation.fds = fds;
 		let code = crate::extras::run(invocation).await;
 
 		let read = |mut file: std::fs::File| {
@@ -4446,7 +4461,8 @@ mod testing {
 #[cfg(test)]
 #[allow(unused_imports, reason = "used by utility test modules, which are feature-gated")]
 pub(crate) use testing::{
-	Capture, TestRunner, run_async_util, run_extra, run_extra_bytes, run_extra_cancellable, run_proc, run_util,
+	Capture, TestRunner, run_async_util, run_extra, run_extra_bytes, run_extra_cancellable, run_extra_with, run_proc,
+	run_util,
 };
 #[cfg(all(test, unix, feature = "util.grep"))]
 pub(crate) use testing::tree_with_sparse_file;

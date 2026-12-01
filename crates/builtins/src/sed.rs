@@ -7905,7 +7905,7 @@ pub mod named_writer {
 use std::{
 	cell::RefCell,
 	io::{self, Write},
-	path::PathBuf,
+	path::{Path, PathBuf},
 	rc::Rc,
 };
 
@@ -8037,17 +8037,25 @@ pub struct NamedWriter {
 
 impl NamedWriter {
 	/// Return the writer for `path`: the one an earlier `w` or `W` opened for
-	/// the same name, as GNU shares them, or a new one that truncates the file
-	/// and is registered for flushing.
+	/// the same name as written, as GNU shares them, or a new one that
+	/// truncates the file and is registered for flushing. Names are compared
+	/// as written: `Path` equality would make `d/o`, `d/./o` and `d//o` one.
 	///
 	/// `paths` resolves `path` the way the shell would open it and supplies
 	/// the filesystem that opens it.
 	pub fn new(path: PathBuf, paths: &ShellPaths) -> SedResult<Rc<RefCell<Self>>> {
-		let shared = FLUSH_LIST.with(|list| list.borrow().iter().find(|writer| writer.borrow().path == path).cloned());
+		let name = path.as_os_str();
+		let shared = FLUSH_LIST
+			.with(|list| list.borrow().iter().find(|writer| writer.borrow().path.as_os_str() == name).cloned());
 		if let Some(writer) = shared {
 			return Ok(writer);
 		}
 
+		let open_error =
+			|e: &io::Error| SedError::new(4, format!("couldn't open file {}: {}", path.display(), strip_errno(e)));
+		if let Some(error) = dropped_tail_error(&path, paths) {
+			return Err(open_error(&error));
+		}
 		let target = match DescriptorPath::parse(&path) {
 			Some(DescriptorPath::Fd(STDOUT_FD)) => Target::Stdout,
 			Some(DescriptorPath::Fd(STDERR_FD)) => Target::Stderr,
@@ -8058,9 +8066,7 @@ impl NamedWriter {
 						paths.resolve(&path),
 						OpenOptions::new().create(true).write(true).truncate(true),
 					)
-					.map_err(|e| {
-						SedError::new(4, format!("couldn't open file {}: {}", path.display(), strip_errno(&e)))
-					})?;
+					.map_err(|e| open_error(&e))?;
 				Target::File(BlockWriter::new(file))
 			},
 		};
@@ -8145,6 +8151,91 @@ impl Drop for NamedWriter {
 	fn drop(&mut self) {
 		if let Target::File(writer) = &mut self.target {
 			let _ = writer.write_buffer();
+		}
+	}
+}
+
+/// Why `w` cannot open `path` when it ends in `/` or `/.` and resolving drops
+/// that tail. Resolving drops it from the name of a shell descriptor on every
+/// platform (`/dev/stdout/` and `/dev/fd/3/.` become the descriptor's own
+/// path), on Windows from a name under `/tmp`, which the shell maps to the
+/// temporary directory, and from a `/.` after a name when the working
+/// directory is a URL. Anywhere else the tail stays and the open answers for
+/// itself.
+///
+/// As GNU's open does, this refuses to create a name ending in `/` with `Is a
+/// directory`, but only once the name can be looked up in its parent: a parent
+/// whose lookup fails gives its own error (`No such file or directory`, `Not a
+/// directory`), and so does a lookup of the name in it that the parent refuses
+/// (`Permission denied`). `.` needs the name to be a directory, so it is the
+/// name that is looked up. `/dev/tty` is a file in every process, though the
+/// shell resolves it only when its stdin is a terminal, so `.` after it asks
+/// `/dev/tty` itself.
+///
+/// The parent of a descriptor's name (`/dev`, `/dev/fd`, `/proc/self/fd`) is
+/// the host's own directory on Unix, and a host without `/proc` answers
+/// `No such file or directory` for `/proc/self/fd/N/`. On Windows the shell
+/// never uses it: `/dev` resolves to `\dev` on the working directory's drive,
+/// so a host that has none says nothing about the name, and the descriptor
+/// keeps `Is a directory`.
+fn dropped_tail_error(path: &Path, paths: &ShellPaths) -> Option<io::Error> {
+	let dot = directory_tail(path)?;
+	let resolved = paths.resolve(path);
+	if directory_tail(&resolved).is_some() {
+		return None;
+	}
+	let is_directory = || io::Error::new(io::ErrorKind::IsADirectory, "Is a directory");
+	let not_a_directory = || io::Error::new(io::ErrorKind::NotADirectory, "Not a directory");
+	let fs = paths.fs();
+	if dot {
+		let file = match DescriptorPath::parse(&paths.resolve_link(path)) {
+			Some(DescriptorPath::Terminal) => PathBuf::from("/dev/tty"),
+			_ => resolved,
+		};
+		return Some(match fs.metadata(&file) {
+			Ok(metadata) if metadata.is_dir() => is_directory(),
+			Ok(_) => not_a_directory(),
+			Err(error) => error,
+		});
+	}
+
+	// The parent as written, resolved as the shell resolves any name: for
+	// `/dev/stdout/` it is `/dev`, not the descriptor's own path.
+	let mut names = path.components();
+	let name = names.next_back();
+	let parent = paths.resolve(names.as_path());
+	match fs.metadata(&parent) {
+		Ok(metadata) if metadata.is_dir() => {},
+		Ok(_) => return Some(not_a_directory()),
+		Err(error)
+			if cfg!(windows)
+				&& error.kind() == io::ErrorKind::NotFound
+				&& DescriptorPath::parse(path).is_some() =>
+		{
+			return Some(is_directory());
+		},
+		Err(error) => return Some(error),
+	}
+	// Then the name in its parent: only a refused lookup is an answer. Any
+	// other outcome, even that there is no such entry, leaves a name to create,
+	// which is refused as a directory.
+	let refused = name
+		.and_then(|name| fs.symlink_metadata(parent.join(name)).err())
+		.filter(|error| error.kind() == io::ErrorKind::PermissionDenied);
+	Some(refused.unwrap_or_else(is_directory))
+}
+
+/// Whether `path` ends in `/` or `/.` names (`d/`, `d/./`), and if so whether
+/// a `.` is among them.
+fn directory_tail(path: &Path) -> Option<bool> {
+	let name = path.as_os_str().as_encoded_bytes();
+	let is_separator = |byte: &u8| std::path::is_separator(char::from(*byte));
+	let (mut end, mut dot) = (name.len(), false);
+	loop {
+		match &name[..end] {
+			[.., last] if is_separator(last) => end -= 1,
+			[.., separator, b'.'] if is_separator(separator) => (end, dot) = (end - 2, true),
+			_ => return (end < name.len()).then_some(dot),
 		}
 	}
 }
@@ -11535,5 +11626,223 @@ mod tests {
 		assert_eq!(std::fs::read_to_string(dir.path().join("out")).unwrap(), "");
 		crate::host::run_util::<Sed>(&["p"], "x\n", dir.path());
 		assert_eq!(std::fs::read_to_string(dir.path().join("out")).unwrap(), "");
+	}
+
+	/// GNU sed 4.9 keeps one `w` file for each name as written: `w d/o`
+	/// twice writes one stream, while `d/./o` and `d//o` open the file again,
+	/// and each writes it from its start.
+	#[test]
+	fn w_files_are_one_for_each_name_as_written() {
+		for (second, written) in
+			[("w d/o", "1\n1\n2\n2\n3\n3\n"), ("w d/./o", "1\n2\n3\n"), ("w d//o", "1\n2\n3\n")]
+		{
+			let dir = tempfile::tempdir().unwrap();
+			std::fs::create_dir(dir.path().join("d")).unwrap();
+			let args = ["-n", "-e", "w d/o", "-e", second];
+			let (code, capture) = crate::host::run_util::<Sed>(&args, "1\n2\n3\n", dir.path());
+			assert_eq!((code, capture.err().as_str()), (0, ""), "{second}");
+			let file = std::fs::read_to_string(dir.path().join("d/o")).unwrap();
+			assert_eq!(file, written, "{second}");
+		}
+	}
+
+	/// GNU sed 4.9 cannot open `w /dev/stdout/` or another descriptor's name
+	/// followed by `/` or `/.`, which asks for its file as a directory, and
+	/// stops before any output; such a name never writes to the descriptor.
+	/// Input `a b`; GNU's status and message. Unix only: there `/.` reaches the
+	/// open descriptor's file, which is no directory, and `/dev/tty/.` reaches
+	/// the device `/dev/tty`, though the stdin here is no terminal.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn w_cannot_open_a_descriptor_named_as_a_directory() {
+		let dir = tempfile::tempdir().unwrap();
+		for (script, error) in [
+			(&["-e", "w /dev/stdout/"][..], "/dev/stdout/: Is a directory"),
+			(&["-e", "w /dev/stderr", "-e", "w /dev/stderr/"], "/dev/stderr/: Is a directory"),
+			(&["-e", "s/a/X/w /dev/stdout/"], "/dev/stdout/: Is a directory"),
+			(&["-e", "w /dev/fd/7/"], "/dev/fd/7/: Is a directory"),
+			(&["-e", "w /dev/stdout/."], "/dev/stdout/.: Not a directory"),
+			(&["-e", "w /dev/stdout/./"], "/dev/stdout/./: Not a directory"),
+			(&["-e", "w /dev/fd/7/."], "/dev/fd/7/.: No such file or directory"),
+			(&["-e", "w /dev/tty/."], "/dev/tty/.: Not a directory"),
+		] {
+			let argv = [&["sed", "-n"][..], script].concat();
+			let (code, out, err) = crate::host::run_extra(&argv, "a\nb\n", dir.path(), &[]).await;
+			let expected = format!("sed: couldn't open file {error}\n");
+			assert_eq!((code, out.as_str(), err.as_str()), (4, "", expected.as_str()), "{script:?}");
+		}
+	}
+
+	/// A provider file whose every call fails with `errno`.
+	#[cfg(unix)]
+	#[derive(Debug)]
+	struct Failing(i32);
+
+	#[cfg(unix)]
+	#[async_trait::async_trait]
+	impl omp_vfs::FileHandle for Failing {
+		async fn read(&self, _buf: &mut [u8]) -> std::io::Result<usize> {
+			Err(std::io::Error::from_raw_os_error(self.0))
+		}
+
+		async fn write(&self, _buf: &[u8]) -> std::io::Result<usize> {
+			Err(std::io::Error::from_raw_os_error(self.0))
+		}
+
+		async fn seek(&self, _pos: std::io::SeekFrom) -> std::io::Result<u64> {
+			Err(std::io::Error::from_raw_os_error(self.0))
+		}
+
+		async fn metadata(&self) -> std::io::Result<omp_vfs::Metadata> {
+			Err(std::io::Error::from_raw_os_error(self.0))
+		}
+	}
+
+	/// Runs `sed -n -e <script>` from `cwd` with `a b` on stdin, on the shell
+	/// filesystem `fs` and with `fds` open besides stdio: its status, stdout
+	/// and stderr.
+	#[cfg(unix)]
+	async fn run_sed_on(
+		fs: omp_vfs::Fs,
+		fds: Vec<(i32, crate::extras::Fd)>,
+		script: &str,
+		cwd: &std::path::Path,
+	) -> (i32, String, String) {
+		let argv = ["sed", "-n", "-e", script];
+		let (code, out, err) =
+			crate::host::run_extra_with(&argv, b"a\nb\n", cwd, &[], None, fs, fds).await;
+		(code, String::from_utf8_lossy_owned(out), String::from_utf8_lossy_owned(err))
+	}
+
+	/// GNU sed 4.9 cannot open `w name/`, which asks to create a name ending in
+	/// `/`, and says so with `Is a directory` only once the parent of `name`
+	/// resolves; until then its answer is the parent's own lookup error.
+	/// Measured as uid 1000 in the C and C.UTF-8 locales with input `a b`: each
+	/// ends with status 4 and `couldn't open file <name>/: <error>`, the error
+	/// being `No such file or directory` for `no-such-parent/out/` and for
+	/// `/tmp/<missing>/out/`, `Not a directory` for `file/out/`, `Permission
+	/// denied` for `unsearchable/out/` (mode 000), `Is a directory` for
+	/// `dir/out/`.
+	///
+	/// The shell resolves a descriptor's name to the descriptor and drops its
+	/// `/` (`/dev/stdout/` opens `/dev/fd/N`), so the rows for descriptors give
+	/// the shell a filesystem where the name's parent (`/dev`, `/dev/fd`) is a
+	/// file, or fails its lookup. The parent is the one the name spells, not
+	/// the descriptor's own: a descriptor the engine backs (`/dev/fd/7` from
+	/// `<(…)`) still has the parent `/dev/fd`.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn w_reports_the_parents_error_before_is_a_directory() {
+		let dir = tempfile::tempdir().unwrap();
+		std::fs::create_dir(dir.path().join("d")).unwrap();
+		std::fs::write(dir.path().join("f"), "").unwrap();
+		let file = || omp_vfs::File::from(tempfile::tempfile().unwrap());
+		let failing = |errno| omp_vfs::File::from_handle(Failing(errno));
+		// The name as written, what the shell's filesystem has at a path, and
+		// the error.
+		let rows = [
+			("no-such-parent/out/", None, "No such file or directory"),
+			("f/out/", None, "Not a directory"),
+			("d/out/", None, "Is a directory"),
+			("/dev/stdout/", Some(("/dev", file())), "Not a directory"),
+			("/dev/stderr/", Some(("/dev", failing(libc::ENOENT))), "No such file or directory"),
+			("/dev/fd/7/", Some(("/dev/fd", failing(libc::EACCES))), "Permission denied"),
+		];
+		for (name, mounted, error) in rows {
+			let fs = match mounted {
+				Some((path, file)) => omp_vfs::Fs::native().mount_file(path, file),
+				None => omp_vfs::Fs::native(),
+			};
+			let (code, out, err) = run_sed_on(fs, Vec::new(), &format!("w {name}"), dir.path()).await;
+			let expected = format!("sed: couldn't open file {name}: {error}\n");
+			assert_eq!((code, out.as_str(), err.as_str()), (4, "", expected.as_str()), "{name}");
+		}
+
+		let fds = vec![(7, crate::extras::Fd::Vfs(failing(libc::EIO)))];
+		let (code, out, err) = run_sed_on(omp_vfs::Fs::native(), fds, "w /dev/fd/7/", dir.path()).await;
+		let expected = "sed: couldn't open file /dev/fd/7/: Is a directory\n";
+		assert_eq!((code, out.as_str(), err.as_str()), (4, "", expected));
+	}
+
+	/// GNU sed 4.9 also fails on a name it cannot look up in a parent it
+	/// cannot search: `w unsearchable/out/` (mode 000), as uid 1000, ends with
+	/// status 4 and `couldn't open file unsearchable/out/: Permission denied`,
+	/// where `w dir/out/` says `Is a directory`. The system's open answers
+	/// that for a plain name, so that row is skipped for a user who can search
+	/// any directory. A descriptor's name loses its `/` before the open, so
+	/// the rows for descriptors give the shell a filesystem that refuses the
+	/// lookup of the name in its parent, which exists: `Permission denied` is
+	/// the answer, and a lookup that finds no such entry, or one that finds a
+	/// file, is not.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn w_reports_a_refused_lookup_of_the_name_before_is_a_directory() {
+		use std::os::unix::fs::PermissionsExt as _;
+
+		let dir = tempfile::tempdir().unwrap();
+		let locked = dir.path().join("unsearchable");
+		std::fs::create_dir(&locked).unwrap();
+		std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0)).unwrap();
+		if std::fs::read_dir(&locked).is_err() {
+			let argv = "w unsearchable/out/";
+			let (code, out, err) = run_sed_on(omp_vfs::Fs::native(), Vec::new(), argv, dir.path()).await;
+			let expected = "sed: couldn't open file unsearchable/out/: Permission denied\n";
+			assert_eq!((code, out.as_str(), err.as_str()), (4, "", expected));
+		}
+		std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+		let file = || omp_vfs::File::from(tempfile::tempfile().unwrap());
+		let failing = |errno| omp_vfs::File::from_handle(Failing(errno));
+		// The name as written, what the shell's filesystem has at the name
+		// itself, and the error.
+		let rows = [
+			("/dev/stdout/", "/dev/stdout", failing(libc::EACCES), "Permission denied"),
+			("/dev/stderr/", "/dev/stderr", failing(libc::ENOENT), "Is a directory"),
+			("/dev/fd/7/", "/dev/fd/7", file(), "Is a directory"),
+		];
+		for (name, mounted, file, error) in rows {
+			let fs = omp_vfs::Fs::native().mount_file(mounted, file);
+			let (code, out, err) = run_sed_on(fs, Vec::new(), &format!("w {name}"), dir.path()).await;
+			let expected = format!("sed: couldn't open file {name}: {error}\n");
+			assert_eq!((code, out.as_str(), err.as_str()), (4, "", expected.as_str()), "{name}");
+		}
+	}
+
+	/// The same answers for a name under `/tmp`, which on Windows the shell maps
+	/// to the temporary directory, dropping the `/`. GNU sed 4.9 answers the
+	/// equivalent names as in the Unix test above. Windows only.
+	#[cfg(windows)]
+	#[tokio::test]
+	async fn w_reports_the_parent_of_a_name_under_tmp() {
+		let tree = tempfile::tempdir_in(std::env::temp_dir()).unwrap();
+		std::fs::write(tree.path().join("f"), "").unwrap();
+		let under_tmp = tree.path().file_name().unwrap().to_str().unwrap().to_owned();
+		for (name, error) in [
+			(format!("/tmp/{under_tmp}/no-such-parent/out/"), "No such file or directory"),
+			(format!("/tmp/{under_tmp}/f/out/"), "Not a directory"),
+			(format!("/tmp/{under_tmp}/out/"), "Is a directory"),
+		] {
+			let argv = ["sed", "-n", "-e", &format!("w {name}")];
+			let (code, out, err) = crate::host::run_extra(&argv, "a\nb\n", tree.path(), &[]).await;
+			let expected = format!("sed: couldn't open file {name}: {error}\n");
+			assert_eq!((code, out.as_str(), err.as_str()), (4, "", expected.as_str()), "{name}");
+		}
+	}
+
+	/// The shell's `/dev`, `/dev/fd` and `/proc/self/fd` are no host
+	/// directories on Windows, where they resolve to `\dev` and the like on
+	/// the working directory's drive. A descriptor's name there keeps `Is a
+	/// directory` when the host has no such directory, as GNU sed 4.9 gives
+	/// for the names of the Unix test above. Windows only.
+	#[cfg(windows)]
+	#[tokio::test]
+	async fn w_keeps_is_a_directory_for_a_descriptor_where_the_host_has_no_dev() {
+		let dir = tempfile::tempdir().unwrap();
+		for name in ["/dev/stdout/", "/dev/stderr/", "/dev/fd/7/", "/proc/self/fd/3/"] {
+			let argv = ["sed", "-n", "-e", &format!("w {name}")];
+			let (code, out, err) = crate::host::run_extra(&argv, "a\nb\n", dir.path(), &[]).await;
+			let expected = format!("sed: couldn't open file {name}: Is a directory\n");
+			assert_eq!((code, out.as_str(), err.as_str()), (4, "", expected.as_str()), "{name}");
+		}
 	}
 }
