@@ -591,6 +591,155 @@ describe("AgentSession aside delivery", () => {
 		});
 	}, 15_000);
 
+	const heldResult = "HELD_BACKGROUND_RESULT";
+
+	async function holdIdleDelivery(awaitReceipt?: (receipt: Promise<void>) => Promise<void>) {
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const sessionManager = SessionManager.inMemory(tempDir.path());
+		const runtime = new ExtensionRuntime();
+		let held = false;
+		const extension = await loadExtensionFromFactory(
+			pi => {
+				pi.on("before_agent_start", async event => {
+					if (event.reason !== "wake" || held) return;
+					held = true;
+					entered.resolve();
+					await release.promise;
+				});
+				if (awaitReceipt) {
+					pi.registerCommand("await-result", { handler: () => awaitReceipt(receipt) });
+				}
+			},
+			tempDir.path(),
+			new EventBus(),
+			runtime,
+			"held-delivery",
+		);
+		const extensionRunner = new ExtensionRunner([extension], runtime, tempDir.path(), sessionManager, modelRegistry);
+		const { session, mock } = createSession({ config: { sessionManager, extensionRunner } });
+		session.yieldQueue.register<string>("held-result", {
+			build: ([content]) => ({
+				role: "custom",
+				customType: "held-result",
+				content,
+				display: true,
+				attribution: "agent",
+				timestamp: Date.now(),
+			}),
+		});
+		const receipt = session.yieldQueue.enqueueWithReceipt("held-result", heldResult);
+		await entered.promise;
+		return { session, mock, receipt, release: release.resolve };
+	}
+
+	it("a custom send with pending image normalization does not take an idle delivery's turn", async () => {
+		const { session, mock, receipt, release } = await holdIdleDelivery();
+		const normalize = holdNormalize();
+		const image: ImageContent = { type: "image", data: "aW1hZ2U=", mimeType: "image/png" };
+		const card = "AGENT_CARD";
+		const sending = session.sendCustomMessage(
+			{ ...extAside(card, true), content: [{ type: "text", text: card }, image] },
+			{ triggerTurn: true },
+		);
+		try {
+			await normalize.started.promise;
+			release();
+			await session.waitForIdle();
+		} finally {
+			release();
+			normalize.release.resolve();
+		}
+		expect(await sending).toBe(true);
+		await receipt;
+		await session.waitForIdle();
+
+		// The first request must carry the result, either on its own or with the card, not on a later turn.
+		const firstRequest = sent(mock, 0);
+		expect([heldResult, card].filter(body => firstRequest.includes(body))).toContain(heldResult);
+		expect(sent(mock, -1)).toContain(card);
+		expect(transcriptCount(session, heldResult)).toBe(1);
+	});
+
+	it("a local command that awaits a delivery's receipt does not stall the delivery's preparation", async () => {
+		const entered = Promise.withResolvers<void>();
+		const trace: string[] = [];
+		let settlements = 0;
+		const { session, mock, release } = await holdIdleDelivery(async receipt => {
+			trace.push("command entered");
+			entered.resolve();
+			await receipt.finally(() => settlements++);
+			trace.push("receipt delivered");
+		});
+		const command = session.prompt("/await-result").then(ranTurn => {
+			trace.push(`command returned ${ranTurn}`);
+		});
+		await entered.promise;
+		release();
+		// Wait out the original window and any replacement. If the replacement waits on admission,
+		// the session is now idle but neither the receipt nor the command has finished.
+		await session.waitForIdle();
+		await setImmediate();
+		expect({ trace, settlements, calls: mock.calls.length }).toEqual({
+			trace: ["command entered", "receipt delivered", "command returned false"],
+			settlements: 1,
+			calls: 1,
+		});
+		await command;
+		expect(sent(mock, 0)).toContain(heldResult);
+		expect(transcriptCount(session, heldResult)).toBe(1);
+	});
+
+	it("discards a cancelled idle delivery if disposal starts during generation revalidation", async () => {
+		const sessionManager = SessionManager.inMemory(tempDir.path());
+		const runner = new ExtensionRunner([], new ExtensionRuntime(), tempDir.path(), sessionManager, modelRegistry);
+		const { session, mock } = createSession({ config: { sessionManager, extensionRunner: runner } });
+		const controller = new AbortController();
+		let disposal: Promise<void> | undefined;
+		spyOn(runner, "emitBeforeAgentStart").mockImplementation(() => {
+			// Return an already-fulfilled hook result. This queues preparation's continuation behind the
+			// first microtask, which queues cancellation behind that continuation but ahead of injectIdle.
+			queueMicrotask(() => {
+				queueMicrotask(() => {
+					controller.abort();
+					// The cancelled commit makes injectIdle await generation validation. With no session
+					// switch that wait is one microtask, with this disposal queued just ahead of its resume.
+					queueMicrotask(() => {
+						disposal = session.dispose();
+					});
+				});
+			});
+			return Promise.resolve(undefined);
+		});
+		const body = "CANCELLED_RESULT";
+		session.yieldQueue.register<string>("cancelled-result", {
+			build: ([content]) => ({
+				role: "custom",
+				customType: "cancelled-result",
+				content,
+				display: true,
+				attribution: "agent",
+				timestamp: Date.now(),
+			}),
+		});
+		const outcome = session.yieldQueue.enqueueWithReceipt("cancelled-result", body).then(
+			() => "delivered",
+			(error: Error) => error.message,
+		);
+		await session.yieldQueue.flush("idle", controller.signal);
+		const recorded = transcriptCount(session, body);
+		await disposal;
+		const persisted = sessionManager
+			.getEntries()
+			.filter(entry => entry.type === "custom_message" && entry.customType === "cancelled-result").length;
+		expect({ outcome: await outcome, recorded, persisted, calls: mock.calls.length }).toEqual({
+			outcome: "Session disposed before the records reached it",
+			recorded: 0,
+			persisted: 0,
+			calls: 0,
+		});
+	});
+
 	it.each([
 		["newSession", (s: AgentSession, _target: string) => s.newSession()],
 		["switchSession", (s: AgentSession, target: string) => s.switchSession(target)],
