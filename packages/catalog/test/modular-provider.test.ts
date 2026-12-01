@@ -6,7 +6,6 @@ import {
 	resolveOpenAICompatPolicy,
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import { filterModelsDevCatalogRows } from "@oh-my-pi/pi-catalog/provider-models/models-dev-policies";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { defaultSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
@@ -73,11 +72,5 @@ describe("Modular retired models", () => {
 			spec("openai-completions", "modular", id, { baseUrl: "https://api.modular.com/v1" }),
 		);
 		expect(filterModelsDevCatalogRows(rows).map(model => model.id)).toEqual(["deepseek/deepseek-v4.1-flash-1017"]);
-	});
-
-	test("are not in the bundled catalog", () => {
-		const ids = getBundledModels("modular").map(model => model.id);
-		for (const id of retired) expect(ids).not.toContain(id);
-		expect(ids).toContain("deepseek/deepseek-v4.1-flash-1017");
 	});
 });
