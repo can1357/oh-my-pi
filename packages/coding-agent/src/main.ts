@@ -1,5 +1,6 @@
 import * as fsSync from "node:fs";
 import * as os from "node:os";
+import * as tty from "node:tty";
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { getModelPricingStatus, modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
@@ -114,7 +115,7 @@ import {
 	discoverSessionAuthStorage as discoverAuthStorage,
 } from "./session/auth-broker-config";
 import type { AuthStorage } from "./session/auth-storage";
-import { describePendingToolCalls } from "./session/exit-diagnostics";
+import { describePendingToolCalls, recordSessionActivation } from "./session/exit-diagnostics";
 import { SessionModelRestoreError } from "./session/model-restore-error";
 import { resolvePrewalkTarget } from "./session/prewalk-target";
 import type * as ForeignSessionImport from "./session/foreign-session-import";
@@ -131,6 +132,7 @@ import {
 import { ForkSourceNotFoundError, SessionManager, SessionMoveRefusedError } from "./session/session-manager";
 import { forkIfMovedAway } from "./session/session-transfer";
 import { shouldShowStartupSplash } from "./startup-splash";
+import { startParentWatchdog } from "./subprocess/parent-watchdog";
 import {
 	discoverSystemPromptOverride,
 	discoverTitleSystemPromptFile,
@@ -165,6 +167,7 @@ import {
 	cfgComposerShape,
 	cfgImagesAutoResize,
 	cfgMarketplaceAutoUpdate,
+	cfgMotionResolved,
 	cfgSetupVersion,
 	cfgStartupChangelogMode,
 	cfgStartupCheckUpdate,
@@ -663,6 +666,13 @@ function rebuildScopedModelsInBackground(
 	);
 }
 
+/**
+ * How long an orphaned interactive process may run its hangup teardown before
+ * its parent watchdog kills it: the cleanup pass waits 10 s, or up to 120 s
+ * for an isolated task's hold (`task/isolation-runner.ts`).
+ */
+const ORPHAN_HANGUP_GRACE_MS = 150_000;
+
 async function runInteractiveMode(
 	session: AgentSession,
 	version: string,
@@ -744,6 +754,23 @@ async function runInteractiveMode(
 			settings.getGlobalSettings(),
 			settings.getProjectSettings(),
 		]);
+
+		// The terminal going away ends the session. When this process has lost
+		// its parent (the shell or terminal host exited and it was reparented)
+		// and its terminal is gone (no hangup reached it, or its teardown never
+		// ended), the watchdog raises SIGHUP for the mode's hangup teardown and
+		// kills it if it still lives after the cleanup budget. A process whose
+		// terminal is still open keeps running: its user is there. The watchdog
+		// polls on its own thread, so a blocked main thread, or an exit held by a
+		// wedged native task, cannot leave an orphan that keeps running. It is
+		// armed here, once per process: `init` runs again after `stop`, and the
+		// modes that `omp render` and tests build are not the terminal's process.
+		const terminalFds = [0, 1, 2].filter(fd => tty.isatty(fd));
+		if (process.platform !== "win32" && process.ppid > 1 && terminalFds.length > 0) {
+			startParentWatchdog(process.ppid, {
+				terminal: { fds: terminalFds, hangupGraceMs: ORPHAN_HANGUP_GRACE_MS },
+			});
+		}
 
 		await logger.time("InteractiveMode.init", () =>
 			mode.init({
@@ -1078,10 +1105,11 @@ export async function resolveScopedModels(
 	const modelPatterns = parsed.models ?? cfgEnabledModels.get(activeSettings);
 	if (!modelPatterns || modelPatterns.length === 0) return [];
 	await hydrateModelCaches?.();
-	const scopedModels = await resolveScope(modelPatterns, modelRegistry, activeSettings);
+	const preferences = getModelMatchPreferences(activeSettings);
+	const scopedModels = await resolveModelScope(modelPatterns, modelRegistry, preferences, activeSettings);
 	if (scopedModels.length > 0 || modelRegistry.getDiscoverableProviders().length === 0) return scopedModels;
 	await modelRegistry.refresh("online-if-uncached");
-	return await resolveScope(modelPatterns, modelRegistry, activeSettings);
+	return await resolveModelScope(modelPatterns, modelRegistry, preferences, activeSettings);
 }
 
 function resolveScope(
@@ -1381,6 +1409,16 @@ function applyStartupScopedModels(
 	if (first) options.scopedModels = toSessionScopedModels(scopedModels, activeSettings);
 }
 
+/** Apply resolved CLI/discovered prompt files without bypassing system prompt templates. */
+export function applyResolvedSystemPromptInputs(
+	options: CreateAgentSessionOptions,
+	resolvedSystemPrompt: string | undefined,
+	resolvedAppendPrompt: string | undefined,
+): void {
+	if (resolvedSystemPrompt !== undefined) options.customSystemPrompt = resolvedSystemPrompt;
+	if (resolvedAppendPrompt) options.appendSystemPrompt = resolvedAppendPrompt;
+}
+
 /**
  * Builds startup session options from parsed CLI flags, scoped models, and resolved session lineage.
  * Non-fatal warnings go to `warn`, which an interactive launch points at its UI's startup notices.
@@ -1600,9 +1638,7 @@ export async function buildSessionOptions(
 
 	applyStartupScopedModels(options, parsed, scopedModels, activeSettings, restoringSession);
 
-	// Explicit prompt inputs never bypass system prompt templates.
-	if (resolvedSystemPrompt !== undefined) options.customSystemPrompt = resolvedSystemPrompt;
-	if (resolvedAppendPrompt) options.appendSystemPrompt = resolvedAppendPrompt;
+	applyResolvedSystemPromptInputs(options, resolvedSystemPrompt, resolvedAppendPrompt);
 	if (resolvedSystemPromptTemplate !== undefined) options.systemPromptTemplate = resolvedSystemPromptTemplate;
 	// First-input titling and replan-driven title refresh both read this one field.
 	if (titleSystemPrompt) options.titleSystemPrompt = titleSystemPrompt;
@@ -2033,16 +2069,18 @@ export async function runRootCommand(
 			await adoptResumedProject(manager, chosen.cwd || manager.getRecordedCwd() || manager.getCwd());
 		}
 
-		const startupNotice = (message: string): void => {
+		const startupNotice = (message: string, options?: { plainNewline?: boolean }): void => {
 			if (isInteractive) notifs.push({ kind: "warn", message });
-			else process.stderr.write(`${chalk.yellow(message)}\n`);
+			else process.stderr.write(options?.plainNewline ? `${chalk.yellow(message)}\n` : chalk.yellow(`${message}\n`));
 		};
 		// An interactive launch writes nothing before its UI: the first paint clears the screen.
 		const startupWarning = (warning: string): void => {
 			if (isInteractive) notifs.push({ kind: "warn", message: warning });
 			else writeStartupWarning(warning);
 		};
-		for (const continuation of resumedContinuations) startupNotice(formatSessionContinuationNotice(continuation));
+		for (const continuation of resumedContinuations) {
+			startupNotice(formatSessionContinuationNotice(continuation), { plainNewline: true });
+		}
 		const resuming = Boolean(parsedArgs.continue || parsedArgs.resume || parsedArgs.fork || foreignSource);
 		if (sessionManager && resuming) {
 			const pendingToolWarning = describePendingToolCalls(sessionManager.getBranch());
@@ -2253,6 +2291,7 @@ export async function runRootCommand(
 
 		const showStartupSplash = shouldShowStartupSplash({
 			configured: cfgStartupShowSplash.get(settingsInstance),
+			motion: cfgMotionResolved.get(settingsInstance).effects,
 			isInteractive,
 			resuming,
 			quiet: cfgStartupQuiet.get(settingsInstance),
@@ -2337,11 +2376,11 @@ export async function runRootCommand(
 			hydrateDeferredModelCaches,
 			startDeferredInteractiveWork,
 		} = createdSession;
-		if (isInteractive) {
+		// Long-lived hosts join the agent mesh; an RPC client (e.g. a web UI) stands in for the user.
+		if (isInteractive || isRpcMode(mode)) {
 			session.addDisposer(bindAgentMesh(sessionOptions.cwd ?? getProjectDir(), settingsInstance, session));
-		} else {
-			session.validateRetryFallbackChains();
 		}
+		if (!isInteractive) session.validateRetryFallbackChains();
 		// The preset's thinking level seeds only a fresh session; explicit levels already set `thinkingLevel`.
 		if (presetThinkingLevel !== undefined && !explicitSessionSelection && !autoResumed) {
 			applyPresetLaunchThinkingLevel(session, presetThinkingLevel, sessionOptions.thinkingLevel);
@@ -2370,6 +2409,7 @@ export async function runRootCommand(
 			}
 			throw error;
 		}
+		recordSessionActivation(session.sessionManager);
 		scheduleMarketplaceAutoUpdate(marketplaceAutoUpdateOptions);
 
 		// Cold revive: a `parked` subagent restored from disk has no in-memory reviver, so install one bound to

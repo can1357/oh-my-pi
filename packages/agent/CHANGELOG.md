@@ -4,8 +4,20 @@
 
 ### Fixed
 
-- Fixed OpenAI remote compaction failures when reusing conversation history containing images (V1 and V2 streaming) or results from an earlier compaction (V2 on OpenAI and Azure) ([#20903](https://github.com/can1357/oh-my-pi/issues/20903), [#20906](https://github.com/can1357/oh-my-pi/pull/20906) by [@koeria](https://github.com/koeria), [#20617](https://github.com/can1357/oh-my-pi/pull/20617) by [@sjawhar](https://github.com/sjawhar)).
-- Fixed Cursor counting tool results twice when sizing the next request, which could reduce the model’s output budget to its minimum ([#20510](https://github.com/can1357/oh-my-pi/issues/20510)).
+- Codex V2 remote compaction now replays message and tool-call statuses like a normal turn, so GPT-6.2 keeps earlier reasoning and the request keeps the turn's prompt cache ([#20995](https://github.com/can1357/oh-my-pi/issues/20995), [#21228](https://github.com/can1357/oh-my-pi/pull/21228) by [@alphastorm](https://github.com/alphastorm))
+
+## [19.4.0] - 2026-11-30
+
+### Changed
+
+- Improved context size estimates by using model-specific tokenizers instead of the OpenAI fallback for supported Gemini models, Gemini 4 Argon, Hydrogen, Carbon and Neon (with conservative hard budget checks), Xiaomi MiMo, MiniMax, Meta Muse and Llama 4.
+
+### Fixed
+
+- Fixed token counters for sessions and subagents staying in memory after the session ended ([#21089](https://github.com/can1357/oh-my-pi/pull/21089) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed OpenAI remote compaction failing when reused conversation history contained images or results from an earlier compaction, including on Azure ([#20903](https://github.com/can1357/oh-my-pi/issues/20903), [#20906](https://github.com/can1357/oh-my-pi/pull/20906) by [@koeria](https://github.com/koeria), [#20617](https://github.com/can1357/oh-my-pi/pull/20617) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed Cursor counting tool results twice when sizing requests, which could shrink the model's output budget to its minimum ([#20510](https://github.com/can1357/oh-my-pi/issues/20510)).
+- Fixed compaction dropping turns the model could still see when an earlier compaction had kept turns from before `/clear` ([#20993](https://github.com/can1357/oh-my-pi/pull/20993) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.3.0] - 2026-11-28
 

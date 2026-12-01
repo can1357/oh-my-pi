@@ -33,14 +33,15 @@ export class LspLinterClient implements LinterClient {
 
 	async format(filePath: string, content: string): Promise<string> {
 		const client = await this.#getClient();
+		const uri = fileToUri(filePath);
 		await syncContent(client, filePath, content);
 		if (!client.serverCapabilities?.documentFormattingProvider) return content;
 
 		const edits = (await sendRequest(client, "textDocument/formatting", {
-			textDocument: { uri: fileToUri(filePath) },
+			textDocument: { uri },
 			options: resolveFormatOptions(filePath, content),
 		})) as TextEdit[] | null;
-		return edits?.length ? applyTextEditsToString(content, edits) : content;
+		return !edits || edits.length === 0 ? content : applyTextEditsToString(content, edits);
 	}
 
 	async lint(filePath: string, signal?: AbortSignal): Promise<Diagnostic[]> {

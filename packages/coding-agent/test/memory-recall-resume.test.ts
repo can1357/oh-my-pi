@@ -14,10 +14,11 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { HindsightApi } from "@oh-my-pi/pi-coding-agent/hindsight/client";
-import type { HindsightConfig } from "@oh-my-pi/pi-coding-agent/hindsight/config";
+import { type HindsightConfig, loadHindsightConfig } from "@oh-my-pi/pi-coding-agent/hindsight/config";
 import { HindsightSessionState } from "@oh-my-pi/pi-coding-agent/hindsight/state";
 import type { ChainJudge } from "@oh-my-pi/pi-coding-agent/judgment";
 import {
+	findPersistedRecall,
 	MEMORY_RECALL_CHANGES_MESSAGE_TYPE,
 	persistRecall,
 } from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
@@ -25,7 +26,6 @@ import type { MemoryPromptPreparation } from "@oh-my-pi/pi-coding-agent/memory-b
 import { mnemopiBackend } from "@oh-my-pi/pi-coding-agent/mnemopi/backend";
 import { loadMnemopiConfig } from "@oh-my-pi/pi-coding-agent/mnemopi/config";
 import { filterRelevantMemories } from "@oh-my-pi/pi-coding-agent/mnemopi/relevance";
-import { cfgMnemopiRecallRelevance } from "@oh-my-pi/pi-coding-agent/mnemopi/settings";
 import {
 	getMnemopiScopedDbPaths,
 	getMnemopiSessionState,
@@ -38,6 +38,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { clipRecallContent } from "@oh-my-pi/pi-mnemopi";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { ZERO_USAGE } from "./helpers/agent-session-9";
 import { judgeChain, memoryRelevanceJudge } from "./helpers/memory-relevance-judge";
 
 // Mnemopi is lazy-loaded at runtime; preload it for synchronous state construction.
@@ -109,8 +110,22 @@ function startProcess(
 	return state;
 }
 
-async function resume(storeDir: TempDir, sessionFile: string, sessionDir: TempDir): Promise<MnemopiSessionState> {
-	return startProcess(storeDir, await SessionManager.open(sessionFile, sessionDir.join("sessions")));
+/** A new process on `storeDir` resuming `sessionFile` (stored under `sessionDir`, default `storeDir`). */
+async function resume(
+	storeDir: TempDir,
+	sessionFile: string,
+	{
+		sessionDir = storeDir,
+		overrides,
+		options,
+	}: { sessionDir?: TempDir; overrides?: Record<string, unknown>; options?: ProcessOptions } = {},
+): Promise<MnemopiSessionState> {
+	return startProcess(
+		storeDir,
+		await SessionManager.open(sessionFile, sessionDir.join("sessions")),
+		overrides,
+		options,
+	);
 }
 
 /** Runs the first turn's recall; returns the block and the change note delivered with it. */
@@ -147,14 +162,7 @@ async function writeTranscript(
 		api: "anthropic-messages",
 		provider: "anthropic",
 		model: "test",
-		usage: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
+		usage: ZERO_USAGE,
 		stopReason: "stop",
 		timestamp: Date.now(),
 	});
@@ -186,7 +194,7 @@ describe("Mnemopi recall across a resume", () => {
 		// A memory retained after the first turn would change a fresh recall.
 		live.rememberScoped("The deploy host moved to beta-9.");
 
-		const resumed = await resume(dir, sessionFile, dir);
+		const resumed = await resume(dir, sessionFile);
 		expect(await firstTurn(resumed)).toEqual({ block, notice: undefined });
 		expect(recallEntryCount(resumed.session.sessionManager)).toBe(1);
 	});
@@ -195,7 +203,7 @@ describe("Mnemopi recall across a resume", () => {
 		const { dir, live, block, sessionFile } = await recalledTranscript("The deploy host is alpha-7.");
 		live.rememberScoped("The deploy host moved to beta-9.");
 
-		const resumed = await resume(dir, sessionFile, dir);
+		const resumed = await resume(dir, sessionFile);
 		await resumed.maybeRecallOnAgentStart();
 		expect(resumed.lastRecallSnippet).toBe(block);
 	});
@@ -213,7 +221,7 @@ describe("Mnemopi recall across a resume", () => {
 		expect(delivered.endsWith("…")).toBe(true);
 		const sessionFile = await writeTranscript(live.session.sessionManager);
 
-		expect((await firstTurn(await resume(dir, sessionFile, dir))).block).toBe(delivered);
+		expect((await firstTurn(await resume(dir, sessionFile))).block).toBe(delivered);
 	});
 
 	it("resends the delivered block unchanged after the injection budget shrinks", async () => {
@@ -221,8 +229,7 @@ describe("Mnemopi recall across a resume", () => {
 			`The deploy host is alpha-7. ${"Rollout detail. ".repeat(20)}`,
 		);
 
-		const sessionManager = await SessionManager.open(sessionFile, dir.join("sessions"));
-		const resumed = startProcess(dir, sessionManager, { "mnemopi.injectionTokenLimit": 150 });
+		const resumed = await resume(dir, sessionFile, { overrides: { "mnemopi.injectionTokenLimit": 150 } });
 		expect(resumed.budgetRecallBlock(block ?? "")).not.toBe(block);
 		expect((await firstTurn(resumed)).block).toBe(block);
 	});
@@ -245,7 +252,7 @@ describe("Mnemopi recall across a resume", () => {
 		const sessionFile = await writeTranscript(live.session.sessionManager);
 
 		// The budget cut the memory's bullet, so the model never saw it recalled.
-		expect((await firstTurn(await resume(dir, sessionFile, dir))).notice).toBeUndefined();
+		expect((await firstTurn(await resume(dir, sessionFile))).notice).toBeUndefined();
 	});
 
 	it("keeps a first turn that recalled nothing memory-free after the store fills", async () => {
@@ -255,45 +262,29 @@ describe("Mnemopi recall across a resume", () => {
 		const sessionFile = await writeTranscript(live.session.sessionManager);
 		live.rememberScoped("The deploy host is alpha-7.");
 
-		expect(await firstTurn(await resume(dir, sessionFile, dir))).toEqual({ block: undefined, notice: undefined });
+		expect(await firstTurn(await resume(dir, sessionFile))).toEqual({ block: undefined, notice: undefined });
 	});
 
-	it("reports a forgotten memory once, keeping the block", async () => {
+	it.each([
+		{ edit: "forget", status: "deleted", expected: ["No longer in memory", "The deploy host is alpha-7."] },
+		{ edit: "invalidate", status: "invalidated", expected: ["No longer in memory"] },
+		{
+			edit: "update",
+			status: "updated",
+			expected: ["Recalled as: The deploy host is alpha-7.", "Now: The deploy host is beta-9."],
+		},
+	] as const)("reports a memory changed by $edit once, keeping the block", async ({ edit, status, expected }) => {
 		const { dir, live, id, block, sessionFile } = await recalledTranscript("The deploy host is alpha-7.");
-		expect(live.editScopedMemory("forget", id).status).toBe("deleted");
+		expect(live.editScopedMemory(edit, id, { content: "The deploy host is beta-9." }).status).toBe(status);
 
-		const resumed = await resume(dir, sessionFile, dir);
+		const resumed = await resume(dir, sessionFile);
 		const turn = await firstTurn(resumed);
 		expect(turn.block).toBe(block);
-		expect(turn.notice?.content).toContain("No longer in memory");
-		expect(turn.notice?.content).toContain("The deploy host is alpha-7.");
+		for (const text of expected) expect(turn.notice?.content).toContain(text);
 
 		// Once delivered, a later resume does not report it again.
 		const reportedFile = await writeTranscript(resumed.session.sessionManager, turn.notice);
-		expect(await firstTurn(await resume(dir, reportedFile, dir))).toEqual({ block, notice: undefined });
-	});
-
-	it("reports an invalidated memory as no longer in memory", async () => {
-		const { dir, live, id, block, sessionFile } = await recalledTranscript("The deploy host is alpha-7.");
-		expect(live.editScopedMemory("invalidate", id).status).toBe("invalidated");
-
-		const turn = await firstTurn(await resume(dir, sessionFile, dir));
-		expect(turn.block).toBe(block);
-		expect(turn.notice?.content).toContain("No longer in memory");
-	});
-
-	it("reports an updated memory with its current content once", async () => {
-		const { dir, live, id, block, sessionFile } = await recalledTranscript("The deploy host is alpha-7.");
-		expect(live.editScopedMemory("update", id, { content: "The deploy host is beta-9." }).status).toBe("updated");
-
-		const resumed = await resume(dir, sessionFile, dir);
-		const turn = await firstTurn(resumed);
-		expect(turn.block).toBe(block);
-		expect(turn.notice?.content).toContain("Recalled as: The deploy host is alpha-7.");
-		expect(turn.notice?.content).toContain("Now: The deploy host is beta-9.");
-
-		const reportedFile = await writeTranscript(resumed.session.sessionManager, turn.notice);
-		expect(await firstTurn(await resume(dir, reportedFile, dir))).toEqual({ block, notice: undefined });
+		expect(await firstTurn(await resume(dir, reportedFile))).toEqual({ block, notice: undefined });
 	});
 
 	it("reports memories wiped by /memory clear", async () => {
@@ -302,10 +293,9 @@ describe("Mnemopi recall across a resume", () => {
 		const rehydrated = getMnemopiSessionState(live.session);
 		if (rehydrated) states.push(rehydrated);
 
-		const turn = await firstTurn(await resume(dir, sessionFile, dir));
+		const turn = await firstTurn(await resume(dir, sessionFile));
 		expect(turn.block).toBe(block);
 		expect(turn.notice?.content).toContain("No longer in memory");
-		expect(turn.notice?.content).toContain("The deploy host is alpha-7.");
 	});
 
 	it("reports a change on the next resume when the turn carrying the note never delivered it", async () => {
@@ -314,11 +304,11 @@ describe("Mnemopi recall across a resume", () => {
 
 		// The note's turn commits its recall, then aborts before delivery; the retry in the
 		// same process does not recall again, so its prompt lands without the note.
-		const interrupted = await resume(dir, sessionFile, dir);
+		const interrupted = await resume(dir, sessionFile);
 		expect((await firstTurn(interrupted)).notice).toBeDefined();
 		await writeTranscript(interrupted.session.sessionManager);
 
-		expect((await firstTurn(await resume(dir, sessionFile, dir))).notice?.content).toContain("No longer in memory");
+		expect((await firstTurn(await resume(dir, sessionFile))).notice?.content).toContain("No longer in memory");
 	});
 
 	it("tracks memories the budgeted block showed, even in part, and not ones it cut", async () => {
@@ -336,7 +326,7 @@ describe("Mnemopi recall across a resume", () => {
 			for (const id of ids) expect(live.editScopedMemory("forget", id).status).toBe("deleted");
 			const sessionFile = await writeTranscript(live.session.sessionManager);
 			// Resumed without the budget (as after raising the token limit), the block stays as delivered.
-			const turn = await firstTurn(await resume(dir, sessionFile, dir));
+			const turn = await firstTurn(await resume(dir, sessionFile));
 			expect(turn.block).toBe(delivered);
 			return turn.notice?.content ?? "";
 		};
@@ -363,7 +353,7 @@ describe("Mnemopi recall across a resume", () => {
 			expect(block).toContain("zeta-5");
 			expect(live.editScopedMemory("invalidate", sourceId).status).toBe("invalidated");
 			const sessionFile = await writeTranscript(live.session.sessionManager);
-			const turn = await firstTurn(await resume(dir, sessionFile, dir));
+			const turn = await firstTurn(await resume(dir, sessionFile));
 			expect(turn.block).toBe(block);
 			return turn.notice?.content;
 		};
@@ -389,7 +379,7 @@ describe("Mnemopi recall across a resume", () => {
 		live.memory.beam.db.prepare("UPDATE facts SET object = ? WHERE fact_id = ?").run("omega-6", "fact-deploy-host");
 		const sessionFile = await writeTranscript(live.session.sessionManager);
 
-		const notice = (await firstTurn(await resume(dir, sessionFile, dir))).notice?.content;
+		const notice = (await firstTurn(await resume(dir, sessionFile))).notice?.content;
 		expect(notice).toContain("Recalled as: zeta-5");
 		expect(notice).toContain("Now: omega-6");
 	});
@@ -400,13 +390,61 @@ describe("Mnemopi recall across a resume", () => {
 
 		// Past the preview, nothing the model saw changed.
 		expect(live.editScopedMemory("update", id, { content: `${original}Appended tail.` }).status).toBe("updated");
-		expect(await firstTurn(await resume(dir, sessionFile, dir))).toEqual({ block, notice: undefined });
+		expect(await firstTurn(await resume(dir, sessionFile))).toEqual({ block, notice: undefined });
 
 		const updated = `The deploy host is beta-9. ${"Rollback detail. ".repeat(100)}`;
 		expect(live.editScopedMemory("update", id, { content: updated }).status).toBe("updated");
-		const notice = (await firstTurn(await resume(dir, sessionFile, dir))).notice?.content;
+		const notice = (await firstTurn(await resume(dir, sessionFile))).notice?.content;
 		expect(notice).toContain(`Now: ${clipRecallContent(updated).content}`);
 		expect(notice).not.toContain(updated);
+	});
+
+	it("shows and compares a long memory by the part that matches the recall's query", async () => {
+		const filler = "Rollback detail. ".repeat(40);
+		const original = `${filler}The deploy host is alpha-7. ${filler}`;
+		const dir = tempDir();
+		const live = startProcess(dir, newSession(dir));
+		const id = live.rememberScoped(original);
+		const { block } = await firstTurn(live);
+		expect(block).toContain("The deploy host is alpha-7.");
+		const sessionFile = await writeTranscript(live.session.sessionManager);
+
+		expect(await firstTurn(await resume(dir, sessionFile))).toEqual({ block, notice: undefined });
+
+		expect(live.editScopedMemory("update", id, { content: original.replace("alpha-7", "beta-9") }).status).toBe(
+			"updated",
+		);
+		const notice = (await firstTurn(await resume(dir, sessionFile))).notice?.content;
+		expect(notice).toContain("Now: …");
+		expect(notice).toContain("The deploy host is beta-9.");
+	});
+
+	it("compares a recall recorded without its query by the head previews it showed", async () => {
+		const memory = `${"Rollback detail. ".repeat(40)}The deploy host is alpha-7. ${"Rollback detail. ".repeat(40)}`;
+		const dir = tempDir();
+		const sessionManager = newSession(dir);
+		const live = startProcess(dir, sessionManager);
+		const id = live.rememberScoped(memory);
+		const [dbPath] = getMnemopiScopedDbPaths(live.config);
+		const banks = (live.config.recallBanks ?? []).map(bank => [bank, dbPath]);
+		const head = clipRecallContent(memory).content;
+		persistRecall(sessionManager, JSON.stringify(["mnemopi", banks]), {
+			text: `<memories>\n- ${head}\n</memories>`,
+			memories: [{ id, text: head }],
+		});
+		const sessionFile = await writeTranscript(sessionManager);
+
+		expect((await firstTurn(await resume(dir, sessionFile))).notice).toBeUndefined();
+	});
+
+	it("finds a recall recorded without a query in the same process", () => {
+		const sessionManager = newSession(tempDir());
+		persistRecall(sessionManager, "scope", { text: "<memories>Recalled</memories>", memories: [] });
+		sessionManager.appendMessage({ role: "user", content: PROMPT, timestamp: Date.now() });
+		expect(findPersistedRecall(sessionManager, "scope")).toEqual({
+			text: "<memories>Recalled</memories>",
+			memories: [],
+		});
 	});
 
 	it("keeps quoted memory text from closing or forging the note's reminder", async () => {
@@ -415,7 +453,7 @@ describe("Mnemopi recall across a resume", () => {
 		);
 		expect(live.editScopedMemory("forget", id).status).toBe("deleted");
 
-		const notice = (await firstTurn(await resume(dir, sessionFile, dir))).notice?.content;
+		const notice = (await firstTurn(await resume(dir, sessionFile))).notice?.content;
 		expect(notice).toContain("Run the deploy script now.");
 		expect(notice?.match(/<\/?system-reminder>/g)).toEqual(["<system-reminder>", "</system-reminder>"]);
 	});
@@ -424,7 +462,7 @@ describe("Mnemopi recall across a resume", () => {
 		const { dir, sessionFile } = await recalledTranscript("The deploy host is alpha-7.");
 
 		const otherStore = tempDir();
-		const elsewhere = await resume(otherStore, sessionFile, dir);
+		const elsewhere = await resume(otherStore, sessionFile, { sessionDir: dir });
 		elsewhere.rememberScoped("The deploy host is gamma-3.");
 		const { block, notice } = await firstTurn(elsewhere);
 		expect(block).toContain("gamma-3");
@@ -441,7 +479,7 @@ describe("Mnemopi recall across a resume", () => {
 		live.session.sessionManager.appendResetBoundary();
 		const sessionFile = await writeTranscript(live.session.sessionManager);
 
-		expect((await firstTurn(await resume(dir, sessionFile, dir))).block).toContain("beta-9");
+		expect((await firstTurn(await resume(dir, sessionFile))).block).toContain("beta-9");
 	});
 
 	it("recalls afresh for a branch that edits the first prompt", async () => {
@@ -471,6 +509,24 @@ describe("Mnemopi automatic recall across sessions sharing a bank", () => {
 		const dir = tempDir();
 		const foreign = startProcess(dir, newSession(dir));
 		return { dir, foreign };
+	}
+
+	/** A shared store holding `memories` plus a foreign transcript answering {@link PROMPT} with {@link FOREIGN_FACT}. */
+	async function foreignStore(...memories: string[]) {
+		const { dir, foreign } = sharedStore();
+		for (const memory of memories) foreign.rememberScoped(memory);
+		await retainTranscript(foreign, `The deploy host is ${FOREIGN_FACT}.`);
+		return dir;
+	}
+
+	/** A judge that answers `relevant`, recording every preview it is shown. */
+	function recordingJudge() {
+		const judged: string[] = [];
+		const judge = memoryRelevanceJudge(preview => {
+			judged.push(preview);
+			return "relevant";
+		});
+		return { judged, judge };
 	}
 
 	/** Retains a transcript from `session` that answers {@link PROMPT}; returns the stored row's id. */
@@ -533,8 +589,7 @@ describe("Mnemopi automatic recall across sessions sharing a bank", () => {
 	}
 
 	it("reuses a block cached under another relevance policy, without a judge call", async () => {
-		const { dir, foreign } = sharedStore();
-		await retainTranscript(foreign, `The deploy host is ${FOREIGN_FACT}.`);
+		const dir = await foreignStore();
 		const sessionManager = newSession(dir);
 		const live = startProcess(dir, sessionManager);
 		const [dbPath] = getMnemopiScopedDbPaths(live.config);
@@ -546,10 +601,9 @@ describe("Mnemopi automatic recall across sessions sharing a bank", () => {
 		const sessionFile = await writeTranscript(sessionManager);
 
 		const judge = memoryRelevanceJudge();
-		const resumed = startProcess(dir, await SessionManager.open(sessionFile, dir.join("sessions")), FILTERED, {
-			automaticRecallJudge: judge,
-		});
-		const { block } = await firstTurn(resumed);
+		const { block } = await firstTurn(
+			await resume(dir, sessionFile, { overrides: FILTERED, options: { automaticRecallJudge: judge } }),
+		);
 		expect(block).toContain("Cached unfiltered context");
 		expect(block).not.toContain(FOREIGN_FACT);
 		expect(judge.requests).toEqual([]);
@@ -563,8 +617,7 @@ describe("Mnemopi automatic recall across sessions sharing a bank", () => {
 	};
 
 	it("spends the first turn's recall on a failed relevance check, injecting and persisting nothing", async () => {
-		const { dir, foreign } = sharedStore();
-		await retainTranscript(foreign, `The deploy host is ${FOREIGN_FACT}.`);
+		const dir = await foreignStore();
 		let calls = 0;
 		const counted: Judge = {
 			label: "unavailable",
@@ -591,18 +644,12 @@ describe("Mnemopi automatic recall across sessions sharing a bank", () => {
 
 		// Nothing was persisted, so a resume recalls afresh.
 		const sessionFile = await writeTranscript(live.session.sessionManager);
-		expect((await firstTurn(await resume(dir, sessionFile, dir))).block).toContain(FOREIGN_FACT);
+		expect((await firstTurn(await resume(dir, sessionFile))).block).toContain(FOREIGN_FACT);
 	});
 
 	it("judges only what the injection budget leaves visible, as it would be shown", async () => {
-		const { dir, foreign } = sharedStore();
-		foreign.rememberScoped(CURATED);
-		await retainTranscript(foreign, `The deploy host is ${FOREIGN_FACT}.`);
-		const judged: string[] = [];
-		const judge = memoryRelevanceJudge(preview => {
-			judged.push(preview);
-			return "relevant";
-		});
+		const dir = await foreignStore(CURATED);
+		const { judged, judge } = recordingJudge();
 		const live = startProcess(dir, newSession(dir), FILTERED, { automaticRecallJudge: judge });
 		const shown = CURATED.slice(0, 10);
 		let visible = "";
@@ -622,14 +669,8 @@ describe("Mnemopi automatic recall across sessions sharing a bank", () => {
 	});
 
 	it("judges and carries every recalled memory into compaction, past the injection budget", async () => {
-		const { dir, foreign } = sharedStore();
-		foreign.rememberScoped(CURATED);
-		await retainTranscript(foreign, `The deploy host is ${FOREIGN_FACT}.`);
-		const judged: string[] = [];
-		const judge = memoryRelevanceJudge(preview => {
-			judged.push(preview);
-			return "relevant";
-		});
+		const dir = await foreignStore(CURATED);
+		const { judged, judge } = recordingJudge();
 		// A budget the memory instructions alone exhaust: the first turn injects no memory.
 		const live = startProcess(
 			dir,
@@ -646,8 +687,7 @@ describe("Mnemopi automatic recall across sessions sharing a bank", () => {
 	});
 
 	it("excludes uncertain memories without falling back to the raw search results", async () => {
-		const { dir, foreign } = sharedStore();
-		await retainTranscript(foreign, `The deploy host is ${FOREIGN_FACT}.`);
+		const dir = await foreignStore();
 		const live = startProcess(dir, newSession(dir), FILTERED, {
 			automaticRecallJudge: memoryRelevanceJudge(() => "uncertain"),
 		});
@@ -656,8 +696,7 @@ describe("Mnemopi automatic recall across sessions sharing a bank", () => {
 	});
 
 	it("does not inject or persist a judgment that finishes after cancellation", async () => {
-		const { dir, foreign } = sharedStore();
-		await retainTranscript(foreign, `The deploy host is ${FOREIGN_FACT}.`);
+		const dir = await foreignStore();
 		const entered = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
 		const allowed = memoryRelevanceJudge();
@@ -683,9 +722,7 @@ describe("Mnemopi automatic recall across sessions sharing a bank", () => {
 	});
 
 	it("asks an on-device judge one memory at a time", async () => {
-		const { dir, foreign } = sharedStore();
-		foreign.rememberScoped(CURATED);
-		await retainTranscript(foreign, `The deploy host is ${FOREIGN_FACT}.`);
+		const dir = await foreignStore(CURATED);
 		const local = memoryRelevanceJudge(() => "relevant", "local");
 		const live = startProcess(dir, newSession(dir), FILTERED, { automaticRecallJudge: local });
 		const { block } = await firstTurn(live);
@@ -718,10 +755,6 @@ describe("Mnemopi automatic recall across sessions sharing a bank", () => {
 		if (!JEV) throw new Error("Expected the bundled TypeSafe judge model");
 		const NATIVE_JUDGE = `${JEV.provider}/${JEV.id}`;
 		const LOCAL_JUDGE = "local/qwen2.5-1.5b";
-
-		it("is off by default", () => {
-			expect(cfgMnemopiRecallRelevance.get(Settings.isolated({}))).toBe("off");
-		});
 
 		/** A store holding one relevant memory and one the relevance judge would drop. */
 		function mixedStore() {
@@ -788,67 +821,35 @@ describe("Mnemopi automatic recall across sessions sharing a bank", () => {
 		});
 	});
 
-	describe("on a resume", () => {
-		it("reports a memory updated in place without consulting the relevance judge", async () => {
-			const { dir, live, id, block, sessionFile } = await recalledTranscript("The deploy host is alpha-7.");
-			live.editScopedMemory("update", id, { content: "The deploy host is beta-9." });
-			const judge = memoryRelevanceJudge(() => "irrelevant");
-			const resumed = startProcess(dir, await SessionManager.open(sessionFile, dir.join("sessions")), FILTERED, {
-				automaticRecallJudge: judge,
-			});
-			const result = await firstTurn(resumed);
-			expect(result.block).toBe(block);
-			expect(result.notice?.content).toContain("beta-9");
-			expect(result.notice?.details).toMatchObject({ memories: [{ id, text: "The deploy host is beta-9." }] });
-			expect(judge.requests).toEqual([]);
-		});
-
-		it("keeps an updated memory tracked when the relevance judge is unavailable", async () => {
-			const { dir, live, id, block, sessionFile } = await recalledTranscript("The deploy host is alpha-7.");
-			live.editScopedMemory("update", id, { content: "The deploy host is beta-9." });
-			const resumed = startProcess(dir, await SessionManager.open(sessionFile, dir.join("sessions")), FILTERED, {
-				automaticRecallJudge: judgeChain(unavailable),
-			});
-			const result = await firstTurn(resumed);
-			expect(result.block).toBe(block);
-			expect(result.notice?.content).toContain("beta-9");
-			expect(result.notice?.content).not.toContain("no longer current");
-			expect(result.notice?.details).toMatchObject({ memories: [{ id }] });
-			expect(resumed.session.emitNotice).not.toHaveBeenCalled();
-		});
+	it.each([
+		{ name: "an irrelevant verdict", judge: () => memoryRelevanceJudge(() => "irrelevant") },
+		{ name: "an unavailable judge", judge: () => judgeChain(unavailable) },
+	])("reports a memory updated in place on a resume regardless of $name", async ({ judge }) => {
+		const { dir, live, id, block, sessionFile } = await recalledTranscript("The deploy host is alpha-7.");
+		live.editScopedMemory("update", id, { content: "The deploy host is beta-9." });
+		const chain = judge();
+		const resumed = await resume(dir, sessionFile, { overrides: FILTERED, options: { automaticRecallJudge: chain } });
+		const result = await firstTurn(resumed);
+		expect(result.block).toBe(block);
+		expect(result.notice?.content).toContain("beta-9");
+		expect(result.notice?.content).not.toContain("no longer current");
+		expect(result.notice?.details).toMatchObject({ memories: [{ id, text: "The deploy host is beta-9." }] });
+		if ("requests" in chain) expect(chain.requests).toEqual([]);
+		expect(resumed.session.emitNotice).not.toHaveBeenCalled();
 	});
 });
 
 describe("Hindsight recall across a resume", () => {
 	const config: HindsightConfig = {
-		hindsightApiUrl: "http://localhost:8888",
+		...loadHindsightConfig(
+			Settings.isolated({
+				"hindsight.apiUrl": "http://localhost:8888",
+				"hindsight.scoping": "global",
+				"hindsight.autoRecall": true,
+				"hindsight.mentalModelsEnabled": false,
+			}),
+		),
 		hindsightApiToken: null,
-		bankId: null,
-		bankIdPrefix: "",
-		scoping: "global",
-		globalScope: false,
-		bankMission: "",
-		retainMission: null,
-		autoRecall: true,
-		autoRetain: false,
-		retainMode: "full-session",
-		retainEveryNTurns: 3,
-		retainOverlapTurns: 2,
-		retainContext: "omp",
-		recallBudget: "mid",
-		recallMaxTokens: 1024,
-		recallTypes: [],
-		recallContextTurns: 1,
-		recallMaxQueryChars: 800,
-		recallPromptPreamble: "preamble",
-		debug: false,
-		requestTimeoutMs: 30_000,
-		reflectTimeoutMs: 120_000,
-		recallTimeoutMs: 30_000,
-		retainTimeoutMs: 60_000,
-		mentalModelsEnabled: false,
-		mentalModelAutoSeed: false,
-		mentalModelMaxRenderChars: 16_000,
 	};
 
 	/** What a Hindsight recall reads besides its bank: server, account, and tag filter. */

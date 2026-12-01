@@ -15,6 +15,7 @@ import {
 	type MentionQuery,
 	type MentionSource,
 	type MentionSourceResult,
+	rankedSourceResult,
 } from "../types";
 
 const MAX_MCP_ITEMS = 25;
@@ -165,8 +166,6 @@ export class McpMentionSource implements MentionSource {
 			scored.push({ item: buildMcpItem(entry, tier), score });
 		}
 		scored.sort((a, b) => a.item.tier - b.item.tier || a.score - b.score);
-		const items = scored.slice(0, MAX_MCP_ITEMS).map(row => row.item);
-		const bestTier = items.reduce<MatchTier>((best, item) => (item.tier < best ? item.tier : best), MATCH_TIER.None);
-		return { category: "mcp", items, bestTier, total: scored.length, loading, available: true };
+		return rankedSourceResult("mcp", scored, MAX_MCP_ITEMS, { loading, available: true });
 	}
 }
