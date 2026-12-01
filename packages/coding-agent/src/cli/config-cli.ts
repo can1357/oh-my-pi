@@ -228,7 +228,7 @@ async function handleReset(key: string | undefined, json: boolean | undefined): 
 	await writeSetting(() => setting.unset(settings));
 
 	// The effective value may now come from another layer or the environment: never echo a credential.
-	const value = setting.get(settings);
+	const value = setting.readback(settings);
 	const redacted = isRedacted(setting, value);
 	if (json) {
 		console.log(JSON.stringify(redacted ? { key: setting.id, redacted: true } : { key: setting.id, value }));
