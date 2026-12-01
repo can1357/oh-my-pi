@@ -303,7 +303,7 @@ export class ExecRun {
 				!unstyled && (exitCode === 0 || exitCode === 1)
 					? tracedBashOutput(trace, settledOutput, exitCode === 1, completion?.columnTruncated === true)
 					: undefined;
-			this.#outputFormat.set(traced ?? (unstyled ? undefined : AUTO_JSON));
+			this.#outputFormat.set(traced ?? (unstyled || exitCode !== 0 ? undefined : AUTO_JSON));
 		} else if (format && ((exitCode !== 0 && !differences) || unstyled)) this.#outputFormat.set(undefined);
 		this.#exitCode.set(exitCode);
 		this.#status.set(cancelled ? "cancelled" : exitCode !== undefined && exitCode !== 0 ? "error" : "complete");

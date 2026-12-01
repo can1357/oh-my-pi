@@ -1288,7 +1288,12 @@ pub fn classify_source(command: &str) -> Option<SourceFormat> {
 		if !parsed.expansion_free || parsed.argv.is_empty() || !parsed.glob_word_indices.is_empty() {
 			return None;
 		}
-		let mut redirs = Vec::new();
+		// `|&` is `2>&1` applied before the stage's own redirections.
+		let mut redirs = if cmd.pipe_stderr() {
+			vec![RedirInfo { fd: 2, op: RedirKind::DupOut, target: "1".into() }]
+		} else {
+			Vec::new()
+		};
 		for r in cmd.redirs() {
 			let op = match r.op() {
 				RedirOp::In => RedirKind::In,
@@ -1393,6 +1398,7 @@ mod tests {
 		assert_eq!(fmt("git log --oneline -5"), Some(("summary".into(), false)));
 		assert_eq!(fmt("cat a.ts > out.txt"), None); // stdout goes to the file
 		assert_eq!(fmt("cat a.ts 2>&1"), None);
+		assert_eq!(fmt("cat a.ts |& head"), None);
 		assert_eq!(fmt("cat \"$f\""), None); // only a run knows what it expands to
 		assert_eq!(fmt("cat a.ts; cat b.ts"), None);
 		assert_eq!(fmt("for f in a.ts; do cat $f; done"), None);
