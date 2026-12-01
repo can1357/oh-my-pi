@@ -339,15 +339,20 @@ fn awk_on_bytes(locale: &str, program: &str, input: &[u8]) -> (i32, Vec<u8>, Str
 }
 
 /// Failure mode: awk counted only the bytes of a line that are not UTF-8
-/// continuation bytes, so the stray byte 0xB0 of `caf\xb0` was no
-/// character (`length` 3) and `split` kept it with the `f` before it. GNU
-/// awk 5.3.2 in C.UTF-8 counts each byte that is not part of a character
-/// as one character, and `.` does not match it.
+/// continuation bytes, so the stray byte 0xB0 after `café` was no character:
+/// `length` gave 4, and `FS = ""` took the stray byte with the `é`. GNU awk
+/// 5.3.2 in C.UTF-8 counts each byte that is not part of a character as one
+/// character and `é` as one, so the line has 5, and `.` does not match the
+/// stray byte. A line read by bytes, as in the C locale, has 6 characters
+/// and splits `é` in two, so this row also tells the two readings apart.
 #[test]
 fn awk_counts_a_byte_that_is_not_utf8_as_one_character() {
-	let program = r#"{print length($0), index($0, "f"), match($0, /f./), RLENGTH; print split($0, a, ""), a[4] == "\260"}"#;
-	let ran = awk_on_bytes("C.UTF-8", program, b"caf\xb0\n");
-	assert_eq!(ran, (0, b"4 3 0 -1\n4 1\n".to_vec(), String::new()));
+	if !c_utf8_loadable() {
+		return;
+	}
+	let program = r#"BEGIN { FS = "" } { print length($0), NF, index($0, "\260"), match($0, /é./), RLENGTH
+		for (i = 1; i <= NF; i++) printf "%s%s", $i, i < NF ? "|" : "\n" }"#;
+	assert_rows(&[("C.UTF-8", program, b"caf\xc3\xa9\xb0\n", b"5 5 5 0 -1\nc|a|f|\xc3\xa9|\xb0\n")]);
 }
 
 /// Whether the system can load the `C.UTF-8` locale; prints why a test
@@ -389,7 +394,9 @@ fn awk_slices_and_formats_a_byte_that_is_not_utf8_as_one_character() {
 /// Failure mode: `substr` on a line that is not UTF-8 rounded its start and
 /// counted a start below 1 as POSIX does, where GNU awk 5.3.2 drops the
 /// fraction and counts the length from 1; in the C locale it also counts
-/// bytes. Valid text keeps POSIX's answer, which
+/// bytes. A start that is not a number, such as `log(-1)`, counts as 1 too:
+/// the line, or its first characters with a length, where `main` gave the
+/// empty string. Valid text keeps POSIX's answer, which
 /// `substr_follows_posix_rounding_and_clipping` pins.
 #[test]
 fn awk_substr_reads_a_line_that_is_not_utf8_as_gawk_does() {
@@ -397,6 +404,10 @@ fn awk_substr_reads_a_line_that_is_not_utf8_as_gawk_does() {
 		("C.UTF-8", r#"{print "[" substr($0, 0, 2) "]"}"#, b"\x80ab\n", b"[\x80a]\n"),
 		("C.UTF-8", r#"{print "[" substr($0, 2.6, 2) "]"}"#, b"\x80abc\n", b"[ab]\n"),
 		("C", r#"{print "[" substr($0, 2, 1) "]"}"#, b"\xc3\xa9\xff\n", b"[\xa9]\n"),
+		("C.UTF-8", r#"{print "[" substr($0, log(-1)) "]"}"#, b"ab\x80c\n", b"[ab\x80c]\n"),
+		("C.UTF-8", r#"{print "[" substr($0, log(-1), 2) "]"}"#, b"ab\x80c\n", b"[ab]\n"),
+		("C", r#"{print "[" substr($0, log(-1), 2) "]"}"#, b"ab\x80c\n", b"[ab]\n"),
+		("C.UTF-8", r#"{print "[" substr($0, 1, log(-1)) "]"}"#, b"ab\x80c\n", b"[]\n"),
 	]);
 }
 

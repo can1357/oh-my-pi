@@ -24,7 +24,7 @@ use super::{
 		ArrayRef, ArraySlot, BinOp, Expr, GetlineSrc, Param, Pattern, Program, Redirect, ScalarRef, Slot, Special,
 		Stmt, UnOp,
 	},
-	format::{Reading, chars, sprintf},
+	format::{Reading, sprintf, strays_replaced},
 	io::{RecordReader, RecordSep},
 	lexer::Func,
 	regex::AwkRegex,
@@ -2056,18 +2056,19 @@ fn substr(s: &[u8], m: f64, n: Option<f64>) -> Vec<u8> {
 
 /// `substr(s, m[, n])` on a string that is not UTF-8, as GNU awk 5.3.2 reads
 /// one ([`Reading`]): a start below 1 counts as 1, the fraction of a start
-/// or a length is dropped, and a length below 1 gives the empty string.
+/// or a length is dropped, and a length below 1 gives the empty string. A
+/// start that is not a number also counts as 1, so `substr(s, log(-1))` is
+/// all of `s`, where [`substr`] gives the empty string for it; a length that
+/// is not a number gives the empty string.
 fn substr_not_utf8(s: &[u8], m: f64, n: Option<f64>, reading: Reading) -> Vec<u8> {
 	if n.is_some_and(|n| n.is_nan() || n < 1.0) {
 		return Vec::new();
 	}
 	let skip = if m >= 1.0 { (m - 1.0) as usize } else { 0 };
 	let take = n.map_or(usize::MAX, |n| n as usize);
-	if reading == Reading::Bytes {
-		s.iter().skip(skip).take(take).copied().collect()
-	} else {
-		chars(s).skip(skip).take(take).flatten().copied().collect()
-	}
+	let from = reading.prefix(s, skip);
+	let to = from + reading.prefix(&s[from..], take);
+	s[from..to].to_vec()
 }
 
 /// `index(s, t)`: the position of the first character of `s` where `t`
@@ -2076,9 +2077,11 @@ fn substr_not_utf8(s: &[u8], m: f64, n: Option<f64>, reading: Reading) -> Vec<u8
 /// reads them as GNU awk 5.3.2 does ([`Reading`]): outside a UTF-8
 /// `LC_CTYPE`, `t` is found by its bytes and its position counted in bytes.
 /// In one, it finds no `t` of more bytes than `s`, gives 1 when `s` starts
-/// with the bytes of `t`, and else compares the two a character at a time,
-/// where every byte that is not part of a character is the same character,
-/// and so is U+FFFD.
+/// with the bytes of `t`, and else finds the bytes of `t` in those of `s`,
+/// in time linear in both. A `t` of UTF-8 text without U+FFFD matches only
+/// its own bytes, which start at a character of any `s`; for any other `t`,
+/// each byte that is not part of a character is first U+FFFD, the same
+/// character as it, in both ([`strays_replaced`]).
 fn index(s: &[u8], t: &[u8], utf8: bool) -> usize {
 	let text = std::str::from_utf8(s).is_ok() && std::str::from_utf8(t).is_ok();
 	if text || !utf8 {
@@ -2091,18 +2094,11 @@ fn index(s: &[u8], t: &[u8], utf8: bool) -> usize {
 	if s.starts_with(t) {
 		return 1;
 	}
-	let stray = |c: &[u8]| c == "\u{fffd}".as_bytes() || matches!(c, [byte] if *byte >= 0x80);
-	let mut rest = s;
-	let mut at = 1;
-	while let Some(first) = chars(rest).next() {
-		let mut here = chars(rest);
-		if chars(t).all(|c| here.next().is_some_and(|h| h == c || (stray(h) && stray(c)))) {
-			return at;
-		}
-		rest = &rest[first.len()..];
-		at += 1;
+	if std::str::from_utf8(t).is_ok_and(|t| !t.contains('\u{fffd}')) {
+		return memchr::memmem::find(s, t).map_or(0, |at| Reading::Chars.count(&s[..at]) + 1);
 	}
-	0
+	let (s, t) = (strays_replaced(s), strays_replaced(t));
+	memchr::memmem::find(&s, &t).map_or(0, |at| Reading::Chars.count(&s[..at]) + 1)
 }
 
 /// `sub`/`gsub`: replaces the first (or every) leftmost-longest match of
@@ -2169,7 +2165,7 @@ fn substitute(regex: &AwkRegex, repl: &[u8], text: &[u8], global: bool, utf8: bo
 
 #[cfg(test)]
 mod tests {
-	use super::*;
+	use super::{super::format::chars, *};
 
 	#[test]
 	fn substr_follows_posix_rounding_and_clipping() {
@@ -2229,5 +2225,64 @@ mod tests {
 		let took = start.elapsed();
 		assert_eq!(found, (2 * RUN + 2, RUN + 1));
 		assert!(took < std::time::Duration::from_secs(1), "index took {took:?}");
+	}
+
+	/// Every string of up to `max` of the `pieces`, joined.
+	fn joined(pieces: &[&[u8]], max: usize) -> Vec<Vec<u8>> {
+		let mut all = vec![Vec::new()];
+		let mut from = 0;
+		for _ in 0..max {
+			let to = all.len();
+			for i in from..to {
+				for &piece in pieces {
+					all.push([&all[i][..], piece].concat());
+				}
+			}
+			from = to;
+		}
+		all
+	}
+
+	/// What `index` found, in a UTF-8 locale, before it searched for bytes:
+	/// the needle's characters against those from each character of the
+	/// string in turn, where a byte that is not part of a character and
+	/// U+FFFD are the same character.
+	fn index_by_characters(s: &[u8], t: &[u8]) -> usize {
+		if t.len() > s.len() {
+			return 0;
+		}
+		if s.starts_with(t) {
+			return 1;
+		}
+		let stray = |c: &[u8]| c == "\u{fffd}".as_bytes() || matches!(c, [byte] if *byte >= 0x80);
+		let mut rest = s;
+		let mut at = 1;
+		while let Some(first) = chars(rest).next() {
+			let mut here = chars(rest);
+			if chars(t).all(|c| here.next().is_some_and(|h| h == c || (stray(h) && stray(c)))) {
+				return at;
+			}
+			rest = &rest[first.len()..];
+			at += 1;
+		}
+		0
+	}
+
+	/// Failure mode: a search for bytes that starts inside a character, or
+	/// takes two different characters for the same, answers `index` otherwise
+	/// than a character at a time. Each string of up to 4 of these pieces,
+	/// searched for each of up to 3, is one where the answers must agree: a
+	/// character, a cut-off one (a piece can complete another's), a byte that
+	/// is not part of one, U+FFFD and a whole 4-byte form beyond Unicode.
+	#[test]
+	fn index_in_utf8_agrees_with_the_comparison_by_characters() {
+		let pieces: [&[u8]; 7] =
+			[b"a", "é".as_bytes(), b"\x80", b"\xc3", b"\xe2\x82", "\u{fffd}".as_bytes(), b"\xf4\x90\x80\x80"];
+		let needles = joined(&pieces, 3);
+		for s in joined(&pieces, 4) {
+			for t in &needles {
+				assert_eq!(index(&s, t, true), index_by_characters(&s, t), "index({s:x?}, {t:x?})");
+			}
+		}
 	}
 }

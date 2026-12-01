@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- The built-in `awk` now reads a string that is not valid UTF-8 as GNU awk does in the current locale: in a UTF-8 locale each byte that is not part of a character is one character, and in the C locale each byte is one. Valid text is read as before.
+- The built-in `awk` now reads a string that is not valid UTF-8 as GNU awk does in the current locale: in a UTF-8 locale each byte that is not part of a character is one character, and in the C locale each byte is one. Valid text is read as before ([#21024](https://github.com/can1357/oh-my-pi/pull/21024) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.4.1] - 2026-12-01
 

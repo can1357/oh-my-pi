@@ -5,7 +5,7 @@
 //! flags `-+ #0`, a width and a precision (either may be `*`). C length
 //! modifiers (`h`, `l`, `L`, …) are accepted and ignored.
 
-use std::fmt::Write as _;
+use std::{borrow::Cow, fmt::Write as _};
 
 use super::value::{Value, push_number};
 
@@ -144,6 +144,27 @@ fn runs(s: &[u8]) -> impl Iterator<Item = (&str, usize)> {
 		rest = &after[odd..];
 		Some((text, odd))
 	})
+}
+
+/// `s` with each byte that is not part of a character written as U+FFFD, the
+/// one character `index` takes such a byte for; the borrowed `s` when it is
+/// valid UTF-8. A form that [`runs`] reads as one character keeps its
+/// bytes. Every character of the result is then a whole UTF-8 sequence, so a
+/// search for the bytes of one such string in another can start only at a
+/// character, and two characters are the same where their bytes agree.
+pub(super) fn strays_replaced(s: &[u8]) -> Cow<'_, [u8]> {
+	if std::str::from_utf8(s).is_ok() {
+		return Cow::Borrowed(s);
+	}
+	let mut out = Vec::with_capacity(s.len());
+	let mut at = 0;
+	for (text, odd) in runs(s) {
+		out.extend_from_slice(text.as_bytes());
+		at += text.len();
+		out.extend_from_slice(if odd == 1 { "\u{fffd}".as_bytes() } else { &s[at..at + odd] });
+		at += odd;
+	}
+	Cow::Owned(out)
 }
 
 /// Length of the 4- to 6-byte form at the start of `s` that is not overlong
