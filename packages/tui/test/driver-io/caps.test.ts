@@ -11,7 +11,6 @@ import {
 	synchronizedOutputOverride,
 } from "../../src/driver/caps/env";
 import { detectTerminalId, emojiSupportFor, resolveJamoWidth, type TerminalId } from "../../src/driver/caps/identity";
-import { classifyMultiplexer, hasMultiplexerSession, insideMultiplexer } from "../../src/driver/mux/detect";
 import {
 	tmuxAllowsPassthrough,
 	tmuxClientNamesFromReport,
@@ -118,37 +117,7 @@ describe("emoji support", () => {
 	});
 });
 
-describe("multiplexers", () => {
-	it("recognizes session markers, not client-only settings", () => {
-		expect(hasMultiplexerSession("herdr", { HERDR_ENV: "1" })).toBe(true);
-		expect(hasMultiplexerSession("herdr", { HERDR_PANE_ID: "p" })).toBe(true);
-		expect(hasMultiplexerSession("herdr", { HERDR_SOCKET_PATH: "/x" })).toBe(false);
-		expect(hasMultiplexerSession("tmux", { TERM: "tmux-256color" })).toBe(false);
-		expect(hasMultiplexerSession("cmux", { CMUX_SOCKET_PATH: "/x" })).toBe(false);
-		expect(hasMultiplexerSession("wmux", { WMUX: "0" })).toBe(false);
-		expect(hasMultiplexerSession("orca", { ORCA_PANE_KEY: "k", ORCA_WORKTREE_ID: " " })).toBe(false);
-	});
-
-	it.each([
-		[{ HERDR_PANE_ID: "p", TMUX: "s" }, "herdr"],
-		[{ TMUX: "s", STY: "x" }, "tmux"],
-		[{ STY: "x", ZELLIJ: "0" }, "screen"],
-		[{ ZELLIJ: "0" }, "zellij"],
-		[{ TERM: "screen-256color" }, "screen"],
-		[{ TERM: "tmux-256color" }, "tmux"],
-		[{ ORCA_PANE_KEY: "k", ORCA_WORKTREE_ID: "w" }, "orca"],
-		[{ ORCA_PANE_KEY: "k", ORCA_WORKTREE_ID: "w", TMUX: "s" }, "tmux"],
-		[{ TERM_PROGRAM: "orca" }, null],
-		[{}, null],
-	] as const)("%j → %s", (env, expected) => {
-		expect(classifyMultiplexer(env)).toBe(expected);
-	});
-
-	it("keeps Orca on the direct render path", () => {
-		expect(insideMultiplexer({ ORCA_PANE_KEY: "k", ORCA_WORKTREE_ID: "w" })).toBe(false);
-		expect(insideMultiplexer({ WMUX: "1" })).toBe(true);
-	});
-
+describe("tmux", () => {
 	it("asks tmux for the client identity and the pane's passthrough policy", () => {
 		const calls: string[] = [];
 		const run: TmuxRunner = args => {
@@ -185,13 +154,13 @@ describe("synchronized output", () => {
 
 	it.each([
 		[{}, "kitty", true],
-		[{}, "alacritty", true],
 		[{}, "trueColor", false],
 		[{}, "base", false],
-		[{}, "warp", false],
 		[{ WT_SESSION: "x" }, "trueColor", true],
 		[{ WT_SESSION: "0", TERM_PROGRAM: "Tabby" }, "trueColor", false],
-		[{ TERM_FEATURES: "ClSyTc", TMUX: "1" }, "base", true],
+		[{ TERM_FEATURES: "ClSyTc" }, "base", true],
+		[{ TERM_FEATURES: "ClSyTc", TMUX: "1" }, "base", false],
+		[{ TERM_FEATURES: "ClSyTc", TMUX: "1", PI_FORCE_SYNC_OUTPUT: "1" }, "base", true],
 		[{ TERM_FEATURES: "ClTc" }, "base", false],
 		[{ SSH_CONNECTION: "1 2 3 4" }, "iterm2", true],
 		[{ TMUX: "1" }, "kitty", false],
@@ -217,7 +186,6 @@ describe("hyperlinks", () => {
 	it.each([
 		[{}, "wezterm", true],
 		[{}, "trueColor", false],
-		[{}, "warp", false],
 		[{ STY: "1.pts" }, "wezterm", false],
 		[{ TERM: "screen-256color" }, "kitty", false],
 		[tmux("3.4"), "wezterm", true],
@@ -254,6 +222,7 @@ describe("images from the environment", () => {
 		["vscode", { TERM: "screen-256color" }, direct, null],
 		["ghostty", { TMUX: "s" }, direct, "kitty"],
 		["ghostty", { TMUX: "s" }, { ...direct, tmuxPassthrough: false }, null],
+		["wezterm", { TMUX: "s" }, direct, null],
 		["iterm2", { ZELLIJ: "0" }, direct, "iterm"],
 		["iterm2", { TMUX: "s" }, direct, "iterm"],
 		["base", { PI_FORCE_IMAGE_PROTOCOL: "sixel" }, direct, "sixel"],

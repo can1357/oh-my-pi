@@ -11,7 +11,7 @@ use std::{
 	path::Path,
 	sync::{
 		Arc,
-		atomic::{AtomicBool, Ordering},
+		atomic::{AtomicBool, AtomicU64, Ordering},
 	},
 	time::Duration,
 };
@@ -70,20 +70,40 @@ impl ShellSessionCore {
 	}
 }
 
+/// The abort token of the run that holds the session, tagged with that run's
+/// id: a run's cleanup runs after it released the session, so by then a
+/// queued run may have published its own token, which the cleanup must keep.
 #[derive(Clone, Default)]
-struct ShellAbortState(Arc<TokioMutex<Option<AbortToken>>>);
+struct ShellAbortState {
+	next_run: Arc<AtomicU64>,
+	current:  Arc<TokioMutex<Option<(u64, AbortToken)>>>,
+}
 
 impl ShellAbortState {
-	async fn set(&self, abort_token: AbortToken) {
-		*self.0.lock().await = Some(abort_token);
+	/// A fresh id to publish and clear a run's token under.
+	fn next_run(&self) -> u64 {
+		self.next_run.fetch_add(1, Ordering::Relaxed)
 	}
 
-	async fn clear(&self) {
-		*self.0.lock().await = None;
+	async fn set(&self, run: u64, abort_token: AbortToken) {
+		*self.current.lock().await = Some((run, abort_token));
+	}
+
+	/// Drop `run`'s token, unless another run's has replaced it.
+	async fn clear(&self, run: u64) {
+		let mut current = self.current.lock().await;
+		if current.as_ref().is_some_and(|(owner, _)| *owner == run) {
+			*current = None;
+		}
 	}
 
 	async fn abort(&self) {
-		let abort_token = self.0.lock().await.clone();
+		let abort_token = self
+			.current
+			.lock()
+			.await
+			.as_ref()
+			.map(|(_, token)| token.clone());
 		if let Some(abort_token) = abort_token {
 			abort_token.abort(AbortReason::Signal);
 		}
@@ -159,6 +179,8 @@ struct ShellConfig {
 	/// The state a forked shell's session starts from ([`Shell::fork`]);
 	/// it replaces the env fallback and snapshot sourcing of a new session.
 	seed:          Option<Image>,
+	/// Runtime pi's in-process utilities run on ([`ShellOptions::extras`]).
+	extras:        Option<tokio::runtime::Handle>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -168,6 +190,11 @@ pub struct ShellOptions {
 	pub minimizer:     Option<minimizer::MinimizerOptions>,
 	/// Filesystem backing every run of the session (native by default).
 	pub filesystem:    Fs,
+	/// Runtime pi's in-process utilities (`fd`, `grep`, `cat`, …) run on,
+	/// with every task they spawn; `None` runs them on the runtime polling
+	/// the run. A host that shares its runtime with other work gives them
+	/// one of their own, so a long walk cannot hold every worker it has.
+	pub extras:        Option<tokio::runtime::Handle>,
 }
 
 struct ShellRunConfig {
@@ -227,6 +254,9 @@ pub struct ShellRunResult {
 	pub exit_code:   Option<i32>,
 	pub cancelled:   bool,
 	pub timed_out:   bool,
+	/// The command ended through `exit` or `set -e`: the termination path,
+	/// not a claim about what was left; a trailing `exit` sets it too.
+	pub exited:      bool,
 	pub minimized:   Option<MinimizerResult>,
 	pub working_dir: Option<String>,
 	/// The command ended in another directory than it started in (a `cd` in
@@ -248,6 +278,8 @@ pub struct ShellExecuteOptions {
 	pub minimizer:     Option<minimizer::MinimizerOptions>,
 	/// Filesystem backing the command (native by default).
 	pub filesystem:    Fs,
+	/// As for [`ShellOptions::extras`].
+	pub extras:        Option<tokio::runtime::Handle>,
 }
 
 pub type ShellExecuteResult = ShellRunResult;
@@ -291,6 +323,7 @@ impl Shell {
 				minimizer:     None,
 				filesystem:    Fs::native(),
 				seed:          None,
+				extras:        None,
 			},
 			Some(opt) => {
 				let minimizer = opt
@@ -303,6 +336,7 @@ impl Shell {
 					minimizer,
 					filesystem: opt.filesystem,
 					seed: None,
+					extras: opt.extras,
 				}
 			},
 		};
@@ -326,6 +360,7 @@ impl Shell {
 			minimizer:     None,
 			filesystem:    options.filesystem,
 			seed:          None,
+			extras:        options.extras,
 		});
 		shell.process = true;
 		shell
@@ -490,6 +525,7 @@ pub async fn execute_shell(
 		minimizer:     minimizer.clone(),
 		filesystem:    options.filesystem,
 		seed:          None,
+		extras:        options.extras,
 	};
 	let run_config = ShellRunConfig {
 		command: options.command,
@@ -533,6 +569,7 @@ pub async fn execute_shell_streams(
 		minimizer:     None,
 		filesystem:    options.filesystem,
 		seed:          None,
+		extras:        options.extras,
 	};
 	let run_config = ShellRunConfig {
 		command:    options.command,
@@ -577,6 +614,7 @@ const CANCEL_READER_GRACE: Duration = Duration::from_millis(1250);
 /// What a run reports when it ends normally.
 struct CommandResult {
 	status:      i32,
+	exited:      bool,
 	minimized:   Option<MinimizerResult>,
 	working_dir: String,
 	moved_cwd:   bool,
@@ -590,10 +628,12 @@ impl CommandResult {
 		session: &ShellSessionCore,
 		started_in: &[u8],
 		status: i32,
+		exited: bool,
 		minimized: Option<MinimizerResult>,
 	) -> Self {
 		Self {
 			status,
+			exited,
 			minimized,
 			working_dir: session.cwd.to_str_lossy().into_owned(),
 			moved_cwd: session.cwd != started_in,
@@ -606,6 +646,7 @@ impl CommandResult {
 			exit_code:   Some(self.status),
 			cancelled:   false,
 			timed_out:   false,
+			exited:      self.exited,
 			minimized:   self.minimized,
 			working_dir: Some(self.working_dir),
 			moved_cwd:   self.moved_cwd,
@@ -620,6 +661,7 @@ const fn cancelled_result(reason: AbortReason) -> ShellRunResult {
 		exit_code:   None,
 		cancelled:   matches!(reason, AbortReason::Signal),
 		timed_out:   matches!(reason, AbortReason::Timeout),
+		exited:      false,
 		minimized:   None,
 		working_dir: None,
 		moved_cwd:   false,
@@ -639,6 +681,7 @@ async fn run_shell_session(
 	ct: &mut CancelToken,
 ) -> Result<ShellRunResult> {
 	let tokio_cancel = CancellationToken::new();
+	let run = abort_state.next_run();
 	let mut run_task = tokio::spawn({
 		let session = session.clone();
 		let abort_state = abort_state.clone();
@@ -654,7 +697,7 @@ async fn run_shell_session(
 				*active.lock() = Some(SessionHandles::of(&core.session));
 				session_guard.insert(core)
 			};
-			abort_state.set(at).await;
+			abort_state.set(run, at).await;
 			if process {
 				run_process_command(core, &run_config, tokio_cancel).await
 			} else {
@@ -678,7 +721,7 @@ async fn run_shell_session(
 				run_task.abort();
 				let _ = run_task.await;
 			}
-			abort_state.clear().await;
+			abort_state.clear(run).await;
 			// Use try_lock to avoid deadlocking if another task holds the session.
 			// If we can't acquire the lock, the session will be cleaned up when the
 			// holding task finishes.
@@ -691,7 +734,7 @@ async fn run_shell_session(
 	};
 	let res =
 		res.unwrap_or_else(|err| Err(Error::msg(format!("Shell execution task failed: {err}"))));
-	abort_state.clear().await;
+	abort_state.clear(run).await;
 
 	// `exit`, errexit, or a stray top-level `return`/`break` ends this command,
 	// not the session: the next run keeps the variables, functions, and options
@@ -1039,6 +1082,7 @@ async fn create_session_as(
 		fs: Box::new(slot.clone()),
 		vfs: Some(slot.clone()),
 		runtime,
+		extras: config.extras.clone(),
 		output_decoding: None,
 	};
 	let session = match &config.seed {
@@ -1142,7 +1186,7 @@ async fn run_process_command(
 			report_close_failure(&mut stderr, &err, &mut result);
 		}
 		let outcome = result.map_err(|err| Error::msg(format!("Shell execution failed: {err}")))?;
-		Ok(CommandResult::ended(session, &started_in, outcome.status, None))
+		Ok(CommandResult::ended(session, &started_in, outcome.status, outcome.exited, None))
 	}
 	.await;
 	restore_session_filesystem(session);
@@ -1448,7 +1492,7 @@ async fn run_shell_command_in_filesystem(
 		minimizer::engine::MinimizerMode::None
 	};
 
-	let (status, minimized) = match minimizer_mode {
+	let (status, exited, minimized) = match minimizer_mode {
 		minimizer::engine::MinimizerMode::SegmentedChain => {
 			run_shell_command_segmented_chain(session, &scope, cwd, on_chunk).await?
 		},
@@ -1457,7 +1501,7 @@ async fn run_shell_command_in_filesystem(
 		},
 	};
 
-	Ok(CommandResult::ended(session, &started_in, status, minimized))
+	Ok(CommandResult::ended(session, &started_in, status, exited, minimized))
 }
 
 async fn run_shell_command_single(
@@ -1466,7 +1510,7 @@ async fn run_shell_command_single(
 	cwd: Option<BString>,
 	on_chunk: Option<Sender<String>>,
 	minimizer_mode: minimizer::engine::MinimizerMode,
-) -> Result<(i32, Option<MinimizerResult>)> {
+) -> Result<(i32, bool, Option<MinimizerResult>)> {
 	debug_assert!(!matches!(minimizer_mode, minimizer::engine::MinimizerMode::SegmentedChain));
 	let options = scope.options;
 
@@ -1492,6 +1536,7 @@ async fn run_shell_command_single(
 	)
 	.await?;
 	let status = command_run.outcome.status;
+	let exited = command_run.outcome.exited;
 
 	let mut minimized_out = None;
 	if let Some(buffered) = command_run.buffered
@@ -1535,7 +1580,7 @@ async fn run_shell_command_single(
 		}
 	}
 
-	Ok((status, minimized_out))
+	Ok((status, exited, minimized_out))
 }
 
 /// The source of a chain segment whose failure must not trip `set -e`: the
@@ -1551,7 +1596,7 @@ async fn run_shell_command_segmented_chain(
 	scope: &CommandScope<'_>,
 	cwd: Option<BString>,
 	on_chunk: Option<Sender<String>>,
-) -> Result<(i32, Option<MinimizerResult>)> {
+) -> Result<(i32, bool, Option<MinimizerResult>)> {
 	let options = scope.options;
 	let unsegmented = minimizer::engine::MinimizerMode::None;
 	let Some(config) = options.minimizer.as_ref() else {
@@ -1574,6 +1619,7 @@ async fn run_shell_command_segmented_chain(
 	let mut aggregate = Some(ChainCapture::new());
 	let mut previous_succeeded = true;
 	let mut last_status = None;
+	let mut ended_early = false;
 	let max_capture_bytes = config.max_capture_bytes as usize;
 	for segment in segments {
 		if segment.run_if_previous_succeeded && !previous_succeeded {
@@ -1612,6 +1658,7 @@ async fn run_shell_command_segmented_chain(
 		.await?;
 
 		let exit = command_run.outcome.status;
+		let exited = command_run.outcome.exited;
 		previous_succeeded = exit == 0;
 
 		if let Some(buffered) = command_run.buffered {
@@ -1643,8 +1690,11 @@ async fn run_shell_command_segmented_chain(
 		}
 
 		// `exit` and errexit end the command (the session itself stays usable).
-		let keep_running = !command_run.outcome.exited && !scope.cancel.is_cancelled();
+		let keep_running = !exited && !scope.cancel.is_cancelled();
 		last_status = Some(exit);
+		if exited {
+			ended_early = true;
+		}
 		if !keep_running {
 			break;
 		}
@@ -1682,7 +1732,7 @@ async fn run_shell_command_segmented_chain(
 	// not minimized — `minimized_out` stays `None`, matching the whole-command
 	// path and `apply_shell_minimizer`.
 
-	Ok((status, minimized_out))
+	Ok((status, ended_early, minimized_out))
 }
 
 /// Run `command` once on the session, its stdout and stderr merged into one
@@ -1963,7 +2013,7 @@ async fn run_shell_command_streams_in_filesystem(
 	let _ = cancel_bridge.await;
 
 	let outcome = result.map_err(|err| Error::msg(format!("Shell execution failed: {err}")))?;
-	Ok(CommandResult::ended(session, &started_in, outcome.status, None))
+	Ok(CommandResult::ended(session, &started_in, outcome.status, outcome.exited, None))
 }
 
 async fn read_output_bytes(
@@ -2244,7 +2294,9 @@ async fn read_output_buffered(
 #[cfg(unix)]
 fn register_nonblocking_pipe(reader: fs::File) -> io::Result<tokio::io::unix::AsyncFd<fs::File>> {
 	set_nonblocking(&reader)?;
-	tokio::io::unix::AsyncFd::new(reader)
+	// SAFETY: the `File` keeps its descriptor open and unchanged for the
+	// `AsyncFd`'s lifetime.
+	Ok(unsafe { tokio::io::unix::AsyncFd::register(reader) }?)
 }
 
 #[cfg(unix)]

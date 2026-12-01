@@ -1,12 +1,7 @@
 /**
- * `omp gallery` — render every built-in tool presenter across its lifecycle.
- *
- * For each tool with a registered presenter, the gallery drives the
- * transcript's real tool block ({@link ToolCall} + {@link ToolBlock}) through
- * four states — streaming arguments, arguments complete (in progress),
- * success, and failure — and prints the painted rows to stdout. It exists for
- * visual QA of tool views without having to provoke each state through a live
- * agent session.
+ * `omp gallery` — render every built-in tool presenter across its lifecycle
+ * (streaming arguments, in progress, success, failure), plus composer shapes and
+ * status-line segments, for visual QA without provoking each state live.
  */
 import { Settings } from "../config/settings";
 import "../ui/styles/tools";
@@ -44,16 +39,13 @@ export const GALLERY_STATE_LABELS: Record<GalleryState, string> = {
 	error: "failed",
 };
 
-const GALLERY_STATE_ALIASES: Record<string, GalleryState> = {
-	streaming: "streaming",
-	"streaming args": "streaming",
-	progress: "progress",
-	"in progress": "progress",
-	success: "success",
-	done: "success",
-	error: "error",
-	failed: "error",
-};
+/** Each state is addressable by its internal name and by its displayed label. */
+const GALLERY_STATE_ALIASES: Record<string, GalleryState> = Object.fromEntries(
+	GALLERY_STATES.flatMap(state => [
+		[state, state],
+		[GALLERY_STATE_LABELS[state], state],
+	]),
+);
 
 /** Accepted `--state` tokens, including legacy lifecycle names and displayed labels. */
 export const GALLERY_STATE_TOKENS = Object.keys(GALLERY_STATE_ALIASES);
@@ -66,49 +58,37 @@ export const GALLERY_SURFACE_TOKENS = [...GALLERY_SURFACES, "all"] as const;
 /** Expand user-provided surface tokens while preserving product order. */
 export function parseGallerySurfaces(surfaces: readonly string[] | undefined): GallerySurface[] | undefined {
 	if (!surfaces || surfaces.length === 0) return undefined;
-	const requested = new Set<GallerySurface>();
+	const requested = new Set<string>();
 	for (const raw of surfaces) {
 		const token = raw.trim().toLowerCase();
-		if (token === "all") {
-			for (const surface of GALLERY_SURFACES) requested.add(surface);
-			continue;
-		}
-		if (!GALLERY_SURFACES.includes(token as GallerySurface)) {
+		if (token !== "all" && !GALLERY_SURFACES.includes(token as GallerySurface)) {
 			throw new Error(`Invalid --surface '${raw}'. Valid values: ${GALLERY_SURFACE_TOKENS.join(", ")}`);
 		}
-		requested.add(token as GallerySurface);
+		requested.add(token);
 	}
-	return GALLERY_SURFACES.filter(surface => requested.has(surface));
+	return GALLERY_SURFACES.filter(surface => requested.has("all") || requested.has(surface));
 }
 
 /** Normalize user-provided `--state` tokens to the internal gallery lifecycle states. */
 export function parseGalleryStates(states: readonly string[] | undefined): GalleryState[] | undefined {
 	if (!states || states.length === 0) return undefined;
-	const parsed: GalleryState[] = [];
+	const parsed = new Set<GalleryState>();
 	for (const raw of states) {
 		const state = GALLERY_STATE_ALIASES[raw.trim().toLowerCase()];
-		if (!state) {
-			throw new Error(`Invalid --state '${raw}'. Valid values: ${GALLERY_STATE_TOKENS.join(", ")}`);
-		}
-		if (!parsed.includes(state)) parsed.push(state);
+		if (!state) throw new Error(`Invalid --state '${raw}'. Valid values: ${GALLERY_STATE_TOKENS.join(", ")}`);
+		parsed.add(state);
 	}
-	return parsed;
+	return [...parsed];
 }
 
 export interface GalleryCommandArgs {
 	/** Render width in columns (defaults to terminal width, clamped). */
 	width?: number;
-	/** Restrict rendering to selected surface types (defaults to all). */
 	surfaces?: GallerySurface[];
-	/** Restrict to a single tool name. */
 	tool?: string;
-	/** Restrict to a single composer shape. */
 	composer?: string;
-	/** Restrict to a single status-line segment. */
 	segment?: string;
-	/** Restrict to specific lifecycle states. */
 	states?: GalleryState[];
-	/** Render the expanded variant of each renderer. */
 	expanded?: boolean;
 	/** Strip ANSI styling from the output (useful when redirecting to a file). */
 	plain?: boolean;
@@ -122,7 +102,7 @@ export interface GalleryCommandArgs {
 	fontSize?: number;
 }
 
-/** One tool's rendered lifecycle, as ANSI lines: a leading blank, the section rule, then each state. */
+/** One rendered gallery entry, as ANSI lines: a leading blank, the section rule, then each variant. */
 export interface GallerySection {
 	heading: string;
 	lines: string[];
@@ -144,10 +124,7 @@ export function resolveFixture(name: string): GalleryFixture {
 	);
 }
 
-/**
- * Render a single tool/state pair to rows: a fresh tool call driven to the
- * requested state, painted once as the transcript's tool block.
- */
+/** Render a fresh tool call driven to `state`, painted once as the transcript's tool block. */
 export async function renderGalleryState(
 	name: string,
 	fixture: GalleryFixture,
@@ -155,9 +132,7 @@ export async function renderGalleryState(
 	width: number,
 	expanded = false,
 ): Promise<readonly string[]> {
-	if (fixture.renderState) {
-		return await fixture.renderState(state, width, expanded);
-	}
+	if (fixture.renderState) return await fixture.renderState(state, width, expanded);
 	const toolName = fixture.renderer ?? name;
 	const call = new ToolCall({
 		id: `gallery-${name}`,
@@ -184,77 +159,60 @@ function galleryToolNames(): string[] {
 	return Array.from(new Set([...toolPresenterNames(), ...Object.keys(galleryFixtures)])).sort();
 }
 
-function resolveWidth(requested: number | undefined): number {
-	const fallback = process.stdout.columns ?? 100;
-	const width = requested ?? fallback;
-	return Math.max(40, Math.min(200, width));
-}
-
-function sectionRule(label: string, width: number): string {
-	const prefix = `── ${label} `;
-	const fill = Math.max(0, width - prefix.length);
-	return currentTheme().fg("accent", bold(`${prefix}${"─".repeat(fill)}`));
-}
-
-/**
- * Render each requested tool's lifecycle into ANSI section blocks. The block
- * layout (leading blank, section rule, then a blank + dim label + body per
- * state) is shared by the stdout and screenshot paths so both stay identical.
- */
-async function renderGallerySections(
-	names: string[],
-	states: GalleryState[],
-	width: number,
-	expanded: boolean,
-): Promise<GallerySection[]> {
-	const sections: GallerySection[] = [];
-	for (const name of names) {
+/** Tools as preview entries: one variant per requested lifecycle state. */
+function toolGalleryEntries(states: readonly GalleryState[]): GalleryPreviewEntry[] {
+	return galleryToolNames().map(name => {
 		const fixture = resolveFixture(name);
-		const heading = fixture.label && fixture.label !== name ? `${name} — ${fixture.label}` : name;
-		const lines: string[] = ["", sectionRule(heading, width)];
-		for (const state of states) {
-			lines.push("", currentTheme().fg("dim", `  · ${GALLERY_STATE_LABELS[state]}`));
-			try {
-				for (const line of await renderGalleryState(name, fixture, state, width, expanded)) lines.push(line);
-			} catch (err) {
-				lines.push(currentTheme().fg("error", `  render failed: ${String(err)}`));
-			}
-		}
-		sections.push({ heading, lines });
-	}
-	return sections;
+		return {
+			id: name,
+			heading: fixture.label && fixture.label !== name ? `${name} — ${fixture.label}` : name,
+			variants: states.map(state => ({
+				label: GALLERY_STATE_LABELS[state],
+				render: (width: number, expanded: boolean) => renderGalleryState(name, fixture, state, width, expanded),
+			})),
+		};
+	});
 }
 
+/** Per-surface registry: known ids (for validation) and renderable entries. */
+const SURFACE_SOURCES: Record<
+	GallerySurface,
+	{ inventory(): readonly string[]; entries(states: readonly GalleryState[]): readonly GalleryPreviewEntry[] }
+> = {
+	tool: { inventory: galleryToolNames, entries: toolGalleryEntries },
+	composer: { inventory: getComposerGalleryInventory, entries: getComposerGalleryEntries },
+	segment: { inventory: getSegmentGalleryInventory, entries: getSegmentGalleryEntries },
+};
+
+function resolveWidth(requested: number | undefined): number {
+	return Math.max(40, Math.min(200, requested ?? process.stdout.columns ?? 100));
+}
+
+/** Explicit `--surface` values plus every surface implied by an entry filter; all when neither is given. */
 function resolveSurfaces(args: GalleryCommandArgs): GallerySurface[] {
-	const selected = new Set<GallerySurface>(args.surfaces ?? []);
-	if (!args.surfaces || args.surfaces.length === 0) {
-		if (!args.tool && !args.composer && !args.segment) return [...GALLERY_SURFACES];
-	}
-	if (args.tool) selected.add("tool");
-	if (args.composer) selected.add("composer");
-	if (args.segment) selected.add("segment");
+	const filtered = GALLERY_SURFACES.filter(surface => args[surface]);
+	if (!args.surfaces?.length && filtered.length === 0) return [...GALLERY_SURFACES];
+	const selected = new Set<GallerySurface>([...(args.surfaces ?? []), ...filtered]);
 	return GALLERY_SURFACES.filter(surface => selected.has(surface));
 }
 
-async function renderPreviewSections(
-	entries: readonly GalleryPreviewEntry[],
-	width: number,
-	expanded: boolean,
-): Promise<GallerySection[]> {
-	const sections: GallerySection[] = [];
-	for (const entry of entries) {
-		const lines = ["", sectionRule(entry.heading, width)];
-		for (const variant of entry.variants) {
-			lines.push("", currentTheme().fg("dim", `  · ${variant.label}`));
-			try {
-				for (const line of await variant.render(width, expanded)) lines.push(line);
-			} catch (err) {
-				lines.push(currentTheme().fg("error", `  render failed: ${String(err)}`));
-			}
+/**
+ * Shared block layout (leading blank, section rule, then a blank + dim label +
+ * body per variant) so the stdout and screenshot paths stay identical.
+ */
+async function renderSection(entry: GalleryPreviewEntry, width: number, expanded: boolean): Promise<GallerySection> {
+	const theme = currentTheme();
+	const prefix = `── ${entry.heading} `;
+	const lines = ["", theme.fg("accent", bold(`${prefix}${"─".repeat(Math.max(0, width - prefix.length))}`))];
+	for (const variant of entry.variants) {
+		lines.push("", theme.fg("dim", `  · ${variant.label}`));
+		try {
+			lines.push(...(await variant.render(width, expanded)));
+		} catch (err) {
+			lines.push(theme.fg("error", `  render failed: ${String(err)}`));
 		}
-		sections.push({ heading: entry.heading, lines });
 	}
-	return sections;
+	return { heading: entry.heading, lines };
 }
 
 /** Build requested sections in the fixed tool → composer → segment order. */
@@ -263,31 +221,18 @@ export async function renderGallerySurfaceSections(
 	width = resolveWidth(args.width),
 ): Promise<GallerySection[]> {
 	const expanded = args.expanded ?? false;
-	const states = args.states && args.states.length > 0 ? args.states : [...GALLERY_STATES];
-	const surfaces = resolveSurfaces(args);
+	const states = args.states && args.states.length > 0 ? args.states : GALLERY_STATES;
 	const sections: GallerySection[] = [];
-
-	if (surfaces.includes("tool")) {
-		const allNames = galleryToolNames();
-		const names = args.tool ? allNames.filter(name => name === args.tool) : allNames;
-		sections.push(...(await renderGallerySections(names, states, width, expanded)));
-	}
-	if (surfaces.includes("composer")) {
-		const entries = getComposerGalleryEntries().filter(entry => !args.composer || entry.id === args.composer);
-		sections.push(...(await renderPreviewSections(entries, width, expanded)));
-	}
-	if (surfaces.includes("segment")) {
-		const entries = getSegmentGalleryEntries().filter(entry => !args.segment || entry.id === args.segment);
-		sections.push(...(await renderPreviewSections(entries, width, expanded)));
+	for (const surface of resolveSurfaces(args)) {
+		const id = args[surface];
+		for (const entry of SURFACE_SOURCES[surface].entries(states)) {
+			if (!id || entry.id === id) sections.push(await renderSection(entry, width, expanded));
+		}
 	}
 	return sections;
 }
 
-/**
- * Render the gallery. Iterates the renderer registry (or a single tool),
- * printing each requested lifecycle state under a labeled section — or, with
- * `screenshot`, capturing the rendered output as PNG(s) via VHS.
- */
+/** Render the gallery to stdout, or with `screenshot` capture it as PNG(s) via VHS. */
 export async function runGalleryCommand(args: GalleryCommandArgs): Promise<void> {
 	const settingsInstance = await Settings.init();
 	// Screenshots must carry exact theme RGB regardless of how the invoking
@@ -302,29 +247,17 @@ export async function runGalleryCommand(args: GalleryCommandArgs): Promise<void>
 	});
 
 	const width = resolveWidth(args.width);
-	const surfaces = resolveSurfaces(args);
-	if (surfaces.includes("tool") && args.tool) {
-		const knownTools = galleryToolNames();
-		if (!knownTools.includes(args.tool)) {
-			process.stdout.write(`Unknown tool '${args.tool}'. Known tools: ${knownTools.join(", ")}\n`);
+	for (const surface of resolveSurfaces(args)) {
+		const id = args[surface];
+		if (!id) continue;
+		const known = SURFACE_SOURCES[surface].inventory();
+		if (!known.includes(id)) {
+			process.stdout.write(`Unknown ${surface} '${id}'. Known ${surface}s: ${known.join(", ")}\n`);
 			return;
 		}
 	}
-	if (surfaces.includes("composer") && args.composer && !getComposerGalleryInventory().includes(args.composer)) {
-		process.stdout.write(
-			`Unknown composer '${args.composer}'. Known composers: ${getComposerGalleryInventory().join(", ")}\n`,
-		);
-		return;
-	}
-	if (surfaces.includes("segment") && args.segment && !getSegmentGalleryInventory().some(id => id === args.segment)) {
-		process.stdout.write(
-			`Unknown segment '${args.segment}'. Known segments: ${getSegmentGalleryInventory().join(", ")}\n`,
-		);
-		return;
-	}
 
 	const sections = await renderGallerySurfaceSections(args, width);
-
 	if (args.screenshot) {
 		const paths = await captureGalleryScreenshots(sections, {
 			width,
@@ -335,9 +268,6 @@ export async function runGalleryCommand(args: GalleryCommandArgs): Promise<void>
 		process.stdout.write(`${paths.join("\n")}\n`);
 		return;
 	}
-
-	const lines = sections.flatMap(section => section.lines);
-	lines.push("");
-	const text = lines.map(line => (args.plain ? Bun.stripANSI(line) : line)).join("\n");
-	process.stdout.write(`${text}\n`);
+	const lines = [...sections.flatMap(section => section.lines), ""];
+	process.stdout.write(`${lines.map(line => (args.plain ? Bun.stripANSI(line) : line)).join("\n")}\n`);
 }

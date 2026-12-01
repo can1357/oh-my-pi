@@ -67,7 +67,28 @@ export const PREVIEW_LIMITS = {
 } as const;
 
 /** Match a Markdown fenced-code opener and capture its indentation and marker. */
-export const FENCE_RE = /^( {0,3})([`~]{3,})/;
+const FENCE_RE = /^( {0,3})([`~]{3,})/;
+
+/** The fence `line` opens (marker char and length), or `undefined`; a backtick fence's info string may not contain a backtick. */
+export function openingFence(line: string): { char: string; len: number } | undefined {
+	const open = FENCE_RE.exec(line);
+	if (!open) return undefined;
+	const marker = open[2]!;
+	const char = marker[0]!;
+	if (char === "`" && line.slice(open[1]!.length + marker.length).includes("`")) return undefined;
+	return { char, len: marker.length };
+}
+
+/** Whether `line` closes a fence opened with `char` × `len`: the same char, at least as long, with nothing else on the line. */
+export function closesFence(line: string, char: string, len: number): boolean {
+	const close = FENCE_RE.exec(line);
+	return (
+		close !== null &&
+		close[2]![0] === char &&
+		close[2]!.length >= len &&
+		line.slice(close[1]!.length + close[2]!.length).trim() === ""
+	);
+}
 
 /** Default display width reserved for a resolved model badge. */
 export const FEED_MODEL_BADGE_WIDTH = 30;
@@ -196,11 +217,20 @@ function defaultHomeDir(): string {
 interface HomePattern {
 	leading: RegExp;
 	embedded: RegExp;
+	/** Any spelling of home anywhere in a string: without one, no rewrite applies. */
+	present: RegExp;
+	/** Any spelling of home starting exactly at `lastIndex` (sticky). */
+	at: RegExp;
 }
 
 const homePatternCache = new Map<string, HomePattern>();
 
-function homePatternFor(homeDir: string, windowsStyle: boolean): HomePattern {
+/** The last home resolved, so repeated calls skip the style probe and key building. */
+let lastHomePattern: { home: string; pattern: HomePattern } | undefined;
+
+function homePatternFor(homeDir: string): HomePattern {
+	if (lastHomePattern?.home === homeDir) return lastHomePattern.pattern;
+	const windowsStyle = /^[A-Za-z]:[\\/]/.test(homeDir) || homeDir.startsWith("\\\\");
 	const key = `${windowsStyle ? 1 : 0} ${homeDir}`;
 	let pattern = homePatternCache.get(key);
 	if (pattern === undefined) {
@@ -238,11 +268,105 @@ function homePatternFor(homeDir: string, windowsStyle: boolean): HomePattern {
 					`|((?:^|\\s)[*_]{1,3})(${escapedHome})(?=$|${end}|[*_]{1,3}(?=$|[\\s.,;:!?)\\]}"'\\x60]))`,
 				windowsStyle ? "gi" : "g",
 			),
+			present: new RegExp(escapedHome, windowsStyle ? "i" : ""),
+			at: new RegExp(escapedHome, windowsStyle ? "iy" : "y"),
 		};
 		if (homePatternCache.size >= 16) homePatternCache.clear();
 		homePatternCache.set(key, pattern);
 	}
+	lastHomePattern = { home: homeDir, pattern };
 	return pattern;
+}
+
+/** `filePath` with a leading home replaced by `~` and its separators made `/`; unchanged without one. */
+function shortenLeadingHome(filePath: string, pattern: HomePattern): string {
+	const match = pattern.leading.exec(filePath);
+	if (!match) return filePath;
+	return `~${filePath.slice(match[0].length).replaceAll(path.win32.sep, path.posix.sep)}`;
+}
+
+/** Punctuation that may open a space-separated path segment (see {@link shortenSegment}). */
+const SEGMENT_OPENERS = "(\"'`[";
+
+/** One space-separated segment with its wrapping punctuation kept and a home-relative path made `~/…`. */
+function shortenSegment(segment: string, pattern: HomePattern): string {
+	const leading = segment.match(/^[("'`[]*/)?.[0] ?? "";
+	const trailing = segment.match(/[)"'`,.;:\]]*$/)?.[0] ?? "";
+	const end = segment.length - trailing.length;
+	if (leading.length >= end) return segment;
+	const shortened = shortenLeadingHome(segment.slice(leading.length, end), pattern);
+	const normalized = shortened.startsWith("~") ? shortened.replaceAll(path.win32.sep, path.posix.sep) : shortened;
+	return `${leading}${normalized}${trailing}`;
+}
+
+/**
+ * Rewrite the space-separated segments that start (after opening punctuation) with home or `~`; every other
+ * segment is left as is, so text without such a segment comes back unchanged without being split.
+ */
+function shortenSegments(text: string, pattern: HomePattern): string {
+	const at = pattern.at;
+	let out: string | undefined;
+	let copied = 0;
+	for (let start = 0; start <= text.length;) {
+		let stop = text.indexOf(" ", start);
+		if (stop < 0) stop = text.length;
+		let i = start;
+		while (i < stop && SEGMENT_OPENERS.includes(text[i]!)) i++;
+		if (i < stop) {
+			at.lastIndex = i;
+			if (text.charCodeAt(i) === 0x7e || at.test(text)) {
+				const segment = text.slice(start, stop);
+				const rewritten = shortenSegment(segment, pattern);
+				if (rewritten !== segment) {
+					out = `${out ?? ""}${text.slice(copied, start)}${rewritten}`;
+					copied = stop;
+				}
+			}
+		}
+		start = stop + 1;
+	}
+	return out === undefined ? text : out + text.slice(copied);
+}
+
+/** Entries, and characters of source and derived text, a {@link HomeTextMemo} keeps before it starts over. */
+const HOME_TEXT_MEMO_LIMIT = 4096;
+const HOME_TEXT_MEMO_CHARS = 1 << 22;
+
+/**
+ * A pure derivation of display text that shortens home paths (see {@link shortenEmbeddedPaths}), memoised
+ * by its source so text redrawn on every rebuild is derived once; forgotten when the home directory changes.
+ */
+export class HomeTextMemo {
+	readonly #derive: (source: string) => string;
+	readonly #entries = new Map<string, string>();
+	#chars = 0;
+	#home: string | undefined;
+
+	constructor(derive: (source: string) => string) {
+		this.#derive = derive;
+	}
+
+	/** The derived text for `source`. */
+	get(source: string): string {
+		const home = defaultHomeDir();
+		if (home !== this.#home) {
+			this.#entries.clear();
+			this.#chars = 0;
+			this.#home = home;
+		}
+		let text = this.#entries.get(source);
+		if (text === undefined) {
+			text = this.#derive(source);
+			const chars = source.length + text.length;
+			if (this.#entries.size >= HOME_TEXT_MEMO_LIMIT || this.#chars + chars > HOME_TEXT_MEMO_CHARS) {
+				this.#entries.clear();
+				this.#chars = 0;
+			}
+			this.#entries.set(source, text);
+			this.#chars += chars;
+		}
+		return text;
+	}
 }
 
 /** Replace a leading home directory with a portable tilde prefix. */
@@ -252,21 +376,16 @@ export function shortenPath(filePath: unknown, homeDir?: string): string {
 	}
 	const home = homeDir ?? defaultHomeDir();
 	if (!home) return filePath;
-	const windowsStyle = /^[A-Za-z]:[\\/]/.test(home) || home.startsWith("\\\\");
-	const match = homePatternFor(home, windowsStyle).leading.exec(filePath);
-	if (match) {
-		const suffix = filePath.slice(match[0].length);
-		return `~${suffix.replaceAll(path.win32.sep, path.posix.sep)}`;
-	}
-	return filePath;
+	return shortenLeadingHome(filePath, homePatternFor(home));
 }
 
 /** Shorten embedded home paths; normalize Windows separators unless the caller preserves native error text. */
 export function shortenEmbeddedPaths(text: string, homeDir?: string, preserveSeparators = false): string {
 	const resolvedHome = homeDir ?? defaultHomeDir();
 	if (!resolvedHome || resolvedHome.length <= 1) return text;
-	const windowsStyle = /^[A-Za-z]:[\\/]/.test(resolvedHome) || resolvedHome.startsWith("\\\\");
-	const homePattern = homePatternFor(resolvedHome, windowsStyle);
+	const homePattern = homePatternFor(resolvedHome);
+	// Without home in the text the embedded pass rewrites nothing (URLs it matches are kept verbatim).
+	if (!homePattern.present.test(text)) return preserveSeparators ? text : shortenSegments(text, homePattern);
 	const textWithShortenedHome = text.replace(
 		homePattern.embedded,
 		(
@@ -278,20 +397,7 @@ export function shortenEmbeddedPaths(text: string, homeDir?: string, preserveSep
 		) => (candidate !== undefined ? `${boundary}~` : emphasized !== undefined ? `${emphasis}~` : match),
 	);
 	if (preserveSeparators) return textWithShortenedHome;
-	return textWithShortenedHome
-		.split(" ")
-		.map(segment => {
-			const leading = segment.match(/^[("'`[]*/)?.[0] ?? "";
-			const trailing = segment.match(/[)"'`,.;:\]]*$/)?.[0] ?? "";
-			const end = segment.length - trailing.length;
-			if (leading.length >= end) return segment;
-			const shortened = shortenPath(segment.slice(leading.length, end), resolvedHome);
-			const normalized = shortened.startsWith("~")
-				? shortened.replaceAll(path.win32.sep, path.posix.sep)
-				: shortened;
-			return `${leading}${normalized}${trailing}`;
-		})
-		.join(" ");
+	return shortenSegments(textWithShortenedHome, homePattern);
 }
 
 /**
@@ -427,22 +533,20 @@ export type DelimitedPathSplitMode = "comma" | "semicolon" | "whitespace" | "mix
 
 const TOP_LEVEL_WHITESPACE_RE = /\s/;
 
-export function isDelimitedPathSeparator(ch: string, mode: DelimitedPathSplitMode): boolean {
+function isDelimitedPathSeparator(ch: string, mode: DelimitedPathSplitMode): boolean {
 	if (mode === "comma") return ch === ",";
 	if (mode === "semicolon") return ch === ";";
 	if (mode === "whitespace") return TOP_LEVEL_WHITESPACE_RE.test(ch);
 	return ch === "," || ch === ";" || TOP_LEVEL_WHITESPACE_RE.test(ch);
 }
 
-/**
- * Split a flattened path list at its `mode` separators outside `{…}` braces; a
- * backslash keeps the character after it. One part when nothing separates.
- */
-export function splitTopLevelDelimitedPath(entry: string, mode: DelimitedPathSplitMode): string[] {
-	const parts: string[] = [];
+/** Find the next unescaped separator outside braces, starting at a part boundary. */
+export function nextPathSeparator(entry: string, mode: DelimitedPathSplitMode, start = 0): number {
+	if ((mode === "semicolon" || mode === "comma") && entry.indexOf(mode === "semicolon" ? ";" : ",", start) < 0) {
+		return -1;
+	}
 	let braceDepth = 0;
-	let start = 0;
-	for (let i = 0; i < entry.length; i++) {
+	for (let i = start; i < entry.length; i++) {
 		const ch = entry[i];
 		if (ch === "\\" && i + 1 < entry.length) {
 			i++;
@@ -456,7 +560,16 @@ export function splitTopLevelDelimitedPath(entry: string, mode: DelimitedPathSpl
 			if (braceDepth > 0) braceDepth--;
 			continue;
 		}
-		if (braceDepth !== 0 || !isDelimitedPathSeparator(ch, mode)) continue;
+		if (braceDepth === 0 && isDelimitedPathSeparator(ch, mode)) return i;
+	}
+	return -1;
+}
+
+/** Split a flattened path list at its top-level separators. */
+export function splitTopLevelDelimitedPath(entry: string, mode: DelimitedPathSplitMode): string[] {
+	const parts: string[] = [];
+	let start = 0;
+	for (let i = nextPathSeparator(entry, mode); i >= 0; i = nextPathSeparator(entry, mode, start)) {
 		parts.push(entry.slice(start, i));
 		start = i + 1;
 	}

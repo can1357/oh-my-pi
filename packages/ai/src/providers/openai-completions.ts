@@ -5,14 +5,8 @@ import { resolveWireModelId } from "@oh-my-pi/pi-catalog/model-thinking";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import type { ResolvedOpenAICompat } from "@oh-my-pi/pi-catalog/types";
 import { clinePassClientHeaders } from "@oh-my-pi/pi-catalog/wire/cline-pass";
-import {
-	$env,
-	isRecord,
-	logger,
-	parseStreamingJson,
-	parseStreamingJsonThrottled,
-	type ServerSentEvent,
-} from "@oh-my-pi/pi-utils";
+import { $env, isRecord, logger, parseStreamingJson, parseStreamingJsonThrottled } from "@oh-my-pi/pi-utils";
+import { isUnresolvedBlobRef, UNRESOLVED_BLOB_IMAGE_PLACEHOLDER } from "../utils/blob-ref";
 import { renderDemotedThinking } from "../dialect/demotion";
 import * as AIError from "../error";
 import { parseToolCallArguments } from "../utils/tool-call-arguments";
@@ -117,15 +111,16 @@ import {
 	applyWireModelIdTransform,
 	calculateOpenAIUsageAccounting,
 	clearOpenAIStrictToolsState,
-	createInitialResponsesAssistantMessage,
 	createOpenAIStrictToolsState,
 	disableStrictToolsForScope,
 	getOpenAIPromptCacheKey,
 	getOpenAIStrictToolsScope,
 	isCompiledGrammarTooLargeStrictError,
 	isStrictToolsDisabledForScope,
+	markOpenAIPromptCacheBoundaries,
 	type OpenAICompatPolicy,
 	type OpenAICompletionsParams,
+	type OpenAIPromptCacheBoundary,
 	type OpenAIPromptCacheOptions,
 	type OpenAIRequestSetup,
 	type OpenAIStrictToolsState,
@@ -137,13 +132,17 @@ import {
 	resolveOpenAIRequestSetup,
 	shouldDropAutoToolChoiceForReasoning,
 	shouldRetryWithoutStrictTools,
+	withOpenAIPromptCacheBreakpoint,
+	openAIRawSseObserver,
+	withStainlessTimeout,
 } from "./openai-shared";
-import { completionsSendsOwnThinking, transformMessages } from "./transform-messages";
+import { collectDeclaredToolNames, completionsSendsOwnThinking, transformMessages } from "./transform-messages";
 import {
 	isOpenAICompletionsVisionSupported,
 	joinTextWithImagePlaceholder,
 	NON_VISION_IMAGE_PLACEHOLDER,
 } from "./vision-guard";
+import { createInitialAssistantMessage, failStream, finishStream } from "./assistant-stream";
 
 export { applyOpenRouterRoutingVariant } from "./openai-shared";
 
@@ -869,6 +868,57 @@ function stripDeepseekSpecialTokens(text: string): string {
 	return normalized;
 }
 
+// Outbound counterpart: the DeepSeek encoder parses `<｜…｜>` in message text as special
+// tokens, and V4.1's rejects its image placeholder outright, so a tool result quoting the
+// chat template fails every later request. A zero-width space breaks each token without
+// changing the visible text. Covers the fullwidth-pipe `<｜…｜>` tokens and the bare
+// `｜DSML｜` tool-call token; ASCII spellings (`<|EOT|>`, `<think>`) are common in ordinary
+// text and stay untouched.
+const DEEPSEEK_RESERVED_TOKEN_START_REGEX = /<(?=｜[A-Za-z0-9_.｜▁]{1,64}｜>)/g;
+const DEEPSEEK_DSML_TOKEN = "｜DSML｜";
+const DEEPSEEK_DSML_TOKEN_NEUTRALIZED = "｜\u200bDSML｜";
+// Reasoning can replay under the configured field or a signature-derived one.
+const DEEPSEEK_REASONING_FIELDS: readonly OpenAICompletionsReasoningField[] = [
+	"reasoning_content",
+	"reasoning",
+	"reasoning_text",
+];
+
+function neutralizeDeepseekSpecialTokens(text: string): string {
+	if (!text.includes("｜")) return text;
+	return text
+		.replace(DEEPSEEK_RESERVED_TOKEN_START_REGEX, "<\u200b")
+		.replaceAll(DEEPSEEK_DSML_TOKEN, DEEPSEEK_DSML_TOKEN_NEUTRALIZED);
+}
+
+/** Neutralize DeepSeek special tokens in every text field of the wire messages, in place. */
+function neutralizeDeepseekSpecialTokensInParams(params: ChatCompletionMessageParam[]): void {
+	for (const param of params) {
+		if (typeof param.content === "string") {
+			param.content = neutralizeDeepseekSpecialTokens(param.content);
+		} else if (Array.isArray(param.content)) {
+			for (const part of param.content) {
+				if (part.type === "text") {
+					part.text = neutralizeDeepseekSpecialTokens(part.text);
+				} else if (part.type === "thinking") {
+					for (const inner of part.thinking) inner.text = neutralizeDeepseekSpecialTokens(inner.text);
+				}
+			}
+		}
+		if (param.role !== "assistant") continue;
+		const assistant: OpenAICompletionsAssistantMessageParam = param;
+		for (const field of DEEPSEEK_REASONING_FIELDS) {
+			const reasoning = assistant[field];
+			if (reasoning !== undefined) assistant[field] = neutralizeDeepseekSpecialTokens(reasoning);
+		}
+		for (const toolCall of assistant.tool_calls ?? []) {
+			if (toolCall.type === "function") {
+				toolCall.function.arguments = neutralizeDeepseekSpecialTokens(toolCall.function.arguments);
+			}
+		}
+	}
+}
+
 // Find a trailing partial `<｜...` (or `<|...`) that has not yet been closed by a
 // matching `｜>`/`|>`, so it can be held back until the next chunk arrives. A solo
 // trailing `<` is also held in case it is the start of a new token.
@@ -949,7 +999,7 @@ const streamOpenAICompletionsOnce = (
 		const startTime = performance.now();
 		let firstTokenTime: number | undefined;
 
-		const output: AssistantMessage = createInitialResponsesAssistantMessage(model.api, model.provider, model.id);
+		const output: AssistantMessage = createInitialAssistantMessage(model.api, model.provider, model.id);
 		let rawRequestDump: RawHttpRequestDump | undefined;
 		const abortTracker = createAbortSourceTracker(options?.signal);
 		const firstEventTimeoutAbortError = new AIError.StreamTimeoutError(
@@ -963,26 +1013,7 @@ const streamOpenAICompletionsOnce = (
 		// It arrives through `onDoneSentinel`, so the diagnostic observer below
 		// stays unset (and raw wire-line capture off) when nobody listens.
 		let sawDoneSentinel = false;
-		const rawSseObserver = onSseEvent
-			? (event: ServerSentEvent) => {
-					if (!event.event && event.data && event.data !== "[DONE]") {
-						try {
-							const parsed = JSON.parse(event.data);
-							const resolvedEvent =
-								typeof parsed.type === "string"
-									? parsed.type
-									: typeof parsed.object === "string"
-										? parsed.object
-										: null;
-							if (resolvedEvent) {
-								event.event = resolvedEvent;
-								event.raw = [`event: ${resolvedEvent}`, ...event.raw];
-							}
-						} catch {}
-					}
-					onSseEvent({ event: event.event, data: event.data, raw: [...event.raw] }, model);
-				}
-			: undefined;
+		const rawSseObserver = openAIRawSseObserver(onSseEvent, model);
 		// Assigned once the block helpers exist (they are scoped to the `try`);
 		// the catch handler uses it to close open blocks before emitting the
 		// terminal error so both exit paths obey the same block lifecycle.
@@ -1077,10 +1108,10 @@ const streamOpenAICompletionsOnce = (
 					);
 				}
 				try {
-					const headersWithTimeout = { ...headers };
-					if (requestTimeoutMs !== undefined && !options?.omitStainlessTimeoutHeader) {
-						headersWithTimeout["X-Stainless-Timeout"] = Math.floor(requestTimeoutMs / 1000).toString();
-					}
+					const headersWithTimeout = withStainlessTimeout(
+						headers,
+						options?.omitStainlessTimeoutHeader ? undefined : requestTimeoutMs,
+					);
 					const { events, response, requestId } = await postOpenAIStream<ChatCompletionChunk>({
 						url: completionsUrl,
 						headers: headersWithTimeout,
@@ -2025,10 +2056,7 @@ const streamOpenAICompletionsOnce = (
 			}
 
 			output.errorMessage = undefined;
-			output.duration = performance.now() - startTime;
-			if (firstTokenTime) output.ttft = firstTokenTime - startTime;
-			stream.push({ type: "done", reason: output.stopReason, message: output });
-			stream.end();
+			finishStream(stream, output, output.stopReason, startTime, firstTokenTime);
 		} catch (error) {
 			// Close open blocks first so consumers tracking text_/thinking_/toolcall_
 			// lifecycles never see orphaned starts on the error path. Best-effort: a
@@ -2044,20 +2072,13 @@ const streamOpenAICompletionsOnce = (
 				rawRequestDump,
 				capturedErrorResponse,
 			});
-			output.stopReason = result.stopReason;
-			output.errorStatus = result.status;
 			if (error instanceof OpenAIHttpError && AIError.isTransientStatus(result.status)) {
 				transportExhaustedMessages.add(output);
 			}
-			output.errorId = result.id;
-			output.errorMessage = result.message;
 			// Some providers via OpenRouter include extra details here.
 			const rawMetadata = readOpenRouterRawMetadata(capturedErrorResponse);
-			if (rawMetadata) output.errorMessage += `\n${rawMetadata}`;
-			output.duration = performance.now() - startTime;
-			if (firstTokenTime) output.ttft = firstTokenTime - startTime;
-			stream.push({ type: "error", reason: output.stopReason, error: output });
-			stream.end();
+			const failure = rawMetadata ? { ...result, message: `${result.message}\n${rawMetadata}` } : result;
+			failStream(stream, output, failure, startTime, firstTokenTime);
 		}
 	})();
 
@@ -2177,50 +2198,42 @@ function isChatCompletionsPromptCacheableContentBlock(
 	return block.type === "text" || block.type === "image_url" || block.type === "input_audio" || block.type === "file";
 }
 
-function markLatestStableChatCompletionsCacheBreakpoint(messages: ChatCompletionMessageParam[]): boolean {
-	const markMessage = (message: ChatCompletionMessageParam): boolean => {
-		if (
-			message.role !== "user" &&
-			message.role !== "developer" &&
-			message.role !== "system" &&
-			message.role !== "assistant" &&
-			message.role !== "tool"
-		)
-			return false;
-		if (typeof message.content === "string") {
-			if (message.content.length === 0) return false;
-			Object.assign(message, {
-				content: [{ type: "text", text: message.content, prompt_cache_breakpoint: { mode: "explicit" } }],
-			});
-			return true;
-		}
-		if (!Array.isArray(message.content)) return false;
-		for (let j = message.content.length - 1; j >= 0; j--) {
-			const block = message.content[j];
-			if (!isChatCompletionsPromptCacheableContentBlock(block)) continue;
-			Object.assign(block, { prompt_cache_breakpoint: { mode: "explicit" } });
-			return true;
-		}
-		return false;
-	};
+function chatCompletionsPromptCacheBoundary(
+	message: ChatCompletionMessageParam,
+): OpenAIPromptCacheBoundary | undefined {
+	if (message.role === "system" || message.role === "developer") return "instructions";
+	if (message.role === "user") return "user";
+	return message.role === "tool" ? "output" : undefined;
+}
 
-	let latestInputMessage = -1;
-	for (let i = messages.length - 1; i >= 0; i--) {
-		const message = messages[i];
-		if (message.role === "user" || message.role === "developer") {
-			latestInputMessage = i;
-			break;
-		}
-	}
-	for (let i = messages.length - 1; i > latestInputMessage; i--) {
-		if (markMessage(messages[i]!)) return true;
-	}
-	if (latestInputMessage <= 0) return false;
+function markedChatCompletionsText(text: string): ChatCompletionContentPartText[] | undefined {
+	return text ? [{ type: "text", text, prompt_cache_breakpoint: { mode: "explicit" } }] : undefined;
+}
 
-	for (let i = latestInputMessage - 1; i >= 0; i--) {
-		if (markMessage(messages[i]!)) return true;
+/** A copy of `message` with its last cacheable block marked; undefined when nothing in it can carry a breakpoint. */
+function withChatCompletionsMessageBreakpoint(
+	message: ChatCompletionMessageParam,
+): ChatCompletionMessageParam | undefined {
+	switch (message.role) {
+		case "user": {
+			const content =
+				typeof message.content === "string"
+					? markedChatCompletionsText(message.content)
+					: withOpenAIPromptCacheBreakpoint(message.content, isChatCompletionsPromptCacheableContentBlock);
+			return content && { ...message, content };
+		}
+		case "system":
+		case "developer":
+		case "tool": {
+			const content =
+				typeof message.content === "string"
+					? markedChatCompletionsText(message.content)
+					: withOpenAIPromptCacheBreakpoint(message.content, isChatCompletionsPromptCacheableContentBlock);
+			return content && { ...message, content };
+		}
+		default:
+			return undefined;
 	}
-	return false;
 }
 
 function applyOpenAIChatCompletionsPromptCachePolicy(
@@ -2256,7 +2269,11 @@ function applyOpenAIChatCompletionsPromptCachePolicy(
 		ttl: promptCache.ttl ?? model.compat.promptCacheBreakpointTtl,
 	};
 	if (promptCache.mode === "explicit" && promptCache.breakpoint !== "none")
-		markLatestStableChatCompletionsCacheBreakpoint(params.messages);
+		markOpenAIPromptCacheBoundaries(
+			params.messages,
+			chatCompletionsPromptCacheBoundary,
+			withChatCompletionsMessageBreakpoint,
+		);
 }
 
 function buildParams(
@@ -2427,7 +2444,12 @@ function buildParams(
 		hasTools: Array.isArray(params.tools) && params.tools.length > 0,
 	});
 	const compat = finalPolicy.compat as ResolvedOpenAICompat;
-	const messages = convertMessages(model, context, compat);
+	const emittedTools = Array.isArray(params.tools)
+		? params.tools
+				.filter((tool): tool is Extract<ChatCompletionTool, { type: "function" }> => tool.type === "function")
+				.map(tool => tool.function)
+		: [];
+	const messages = convertMessages(model, context, compat, emittedTools);
 	maybeAddAnthropicCacheControl(compat, messages);
 	params.messages = messages;
 	const outputToken = resolveOpenAIOutputTokenParam({
@@ -2606,6 +2628,7 @@ export function convertMessages(
 	model: Model<"openai-completions">,
 	context: Context,
 	compat: ResolvedOpenAICompat,
+	declaredTools: readonly Pick<Tool, "name">[] | undefined = context.tools,
 ): ChatCompletionMessageParam[] {
 	const params: ChatCompletionMessageParam[] = [];
 
@@ -2635,13 +2658,17 @@ export function convertMessages(
 			return id.length > OPENAI_TOOL_CALL_ID_MAX_LENGTH ? id.slice(0, OPENAI_TOOL_CALL_ID_MAX_LENGTH) : id;
 		return id;
 	};
+	const declaredToolNames = collectDeclaredToolNames(declaredTools);
 	const transformedMessages = transformMessages(
 		context.messages,
 		model,
 		(id, _target, source) => normalizeCompletionsToolCallId(id, source),
-		maxNormalizedToolCallIdLength,
-		duplicateToolCallIdSuffixPrefix,
-		compat,
+		{
+			maxNormalizedToolCallIdLength,
+			duplicateToolCallIdSuffixPrefix,
+			targetCompat: compat,
+			declaredToolNames,
+		},
 	);
 
 	const remappedToolCallIds = new Map<string, string[]>();
@@ -2735,14 +2762,18 @@ export function convertMessages(
 							text,
 						} satisfies ChatCompletionContentPartText);
 					} else if (supportsImages) {
-						content.push({
-							type: "image_url",
-							image_url: {
-								url: item.url ?? `data:${item.mimeType};base64,${item.data}`,
-								// Chat Completions has no "original"; omit it (provider default).
-								...(item.detail && item.detail !== "original" ? { detail: item.detail } : {}),
-							},
-						} satisfies ChatCompletionContentPartImage);
+						if (isUnresolvedBlobRef(item.data) && !item.url) {
+							content.push({ type: "text", text: UNRESOLVED_BLOB_IMAGE_PLACEHOLDER });
+						} else {
+							content.push({
+								type: "image_url",
+								image_url: {
+									url: item.url ?? `data:${item.mimeType};base64,${item.data}`,
+									// Chat Completions has no "original"; omit it (provider default).
+									...(item.detail && item.detail !== "original" ? { detail: item.detail } : {}),
+								},
+							} satisfies ChatCompletionContentPartImage);
+						}
 					} else {
 						omittedImages = true;
 					}
@@ -3034,7 +3065,7 @@ export function convertMessages(
 			params.push(assistantMsg);
 		} else if (msg.role === "toolResult") {
 			// Batch consecutive tool results and collect all images
-			const imageBlocks: Array<{ type: "image_url"; image_url: { url: string } }> = [];
+			const imageBlocks: Array<ChatCompletionContentPartImage | ChatCompletionContentPartText> = [];
 			let j = i;
 
 			for (; j < transformedMessages.length && transformedMessages[j].role === "toolResult"; j++) {
@@ -3074,12 +3105,16 @@ export function convertMessages(
 				if (hasImages && supportsImages) {
 					for (const block of toolMsg.content) {
 						if (block.type === "image") {
-							imageBlocks.push({
-								type: "image_url",
-								image_url: {
-									url: block.url ?? `data:${block.mimeType};base64,${block.data}`,
-								},
-							});
+							if (isUnresolvedBlobRef(block.data) && !block.url) {
+								imageBlocks.push({ type: "text", text: UNRESOLVED_BLOB_IMAGE_PLACEHOLDER });
+							} else {
+								imageBlocks.push({
+									type: "image_url",
+									image_url: {
+										url: block.url ?? `data:${block.mimeType};base64,${block.data}`,
+									},
+								});
+							}
 						}
 					}
 				}
@@ -3119,6 +3154,10 @@ export function convertMessages(
 					? "developer"
 					: "system"
 				: msg.role;
+	}
+
+	if (compat.neutralizeDeepseekSpecialTokens) {
+		neutralizeDeepseekSpecialTokensInParams(params);
 	}
 
 	return params;

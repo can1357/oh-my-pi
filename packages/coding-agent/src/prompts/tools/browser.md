@@ -10,7 +10,7 @@ Drive real browser tabs; start with `const tab = await browser.open({ name, url 
 await browser.open({name, url, app, argv, target, viewport, wait_until, dialogs, allowed_domains, init_scripts, downloads, user_agent, insecure, headed, timeout, persist}) → BrowserTab
 browser.tab(name) → handle of an open tab
 await browser.tabs() → managed tabs
-await browser.targets({app?, timeout?}) → [{target, title, url, shown?, docked?, driven?, tab?}]
+await browser.targets({app?, timeout?}) → [{target, title, url, shown?, docked?, driven?, tab?, relay?}]
 await browser.close({name, all, kill, timeout})
 
 BrowserTab, every helper awaited:
@@ -19,6 +19,9 @@ inspection: observe({selector?, compact?, viewportOnly?, includeAll?}) ariaSnaps
 capture: screenshot({selector?, fullPage?, silent?, annotate?, format?, quality?, ifChanged?, threshold?}) diffScreenshot(baselinePath, {threshold?, output?}) pdf({path?, format?, landscape?, scale?, printBackground?, margin?, pageRanges?})
 interaction: click(selector, {button?, count?}) dblclick hover focus check uncheck type(selector, text) fill(selector, text) press(key, {selector?}) keyDown keyUp mouseMove(x, y, {steps?, css?}) mouseDown mouseUp clickAt(x, y, {button?, count?, css?}) wheel scroll(dx, dy) drag(from, to) highlight scrollIntoView select(selector, …values) uploadFile(selector, …paths)
 waiting: waitFor waitForSelector waitForUrl(urlPattern, {timeout?}) waitForText
+{% if act %}
+intent: act(intent, {fill?, select?, threshold?, dryRun?}) → {ref, probability, margin, acted, alternatives, …} expect(condition, {threshold?}) → boolean
+{% endif %}
 frames: frames() → frame tree; frame(selectorOrNameOrUrl) → handle with click fill type press text html value attr count isVisible ariaSnapshot evaluate waitFor waitForSelector screenshot
 dialogs: dialog handleDialog setDialogs
 emulation: emulate(options?) devices()
@@ -29,7 +32,7 @@ downloads: waitForDownload downloads
 diagnostics: console errors clearConsole traceStart traceStop profileStart profileStop metrics
 recording: recordStart(path, options?) recordStop recordRestart(path, options?) recording
 vitals, React: vitals reactEnable reactTree reactInspect reactRenders reactSuspense
-network: route(urlGlob, {abort?, status?, headers?, contentType?, body?, delay?, resourceType?}) unroute routes requests({filter?, type?, method?, status?, since?, limit?}) → metadata request(id) → with bodies clearRequests harStart harStop allowedDomains
+network: route(urlGlob, {abort?, status?, headers?, contentType?, body?, delay?, resourceType?}) unroute routes requests({filter?, type?, method?, status?, since?, limit?}) → metadata request(id) → with bodies (Authorization/Cookie-style header values read `[redacted]`) clearRequests harStart harStop allowedDomains
 WebMCP (experimental, Chromium only): webmcpList webmcpInvoke webmcpEvents
 execution: evaluate(fnOrExpression) run(fnOrCode, {args?, timeout?})
 elements: id(n) ref("e5") → BrowserElement with click dblclick check uncheck highlight type fill press hover focus select uploadFile scrollIntoView boundingBox isVisible isHidden text html value attr styles isEnabled isChecked evaluate
@@ -38,11 +41,11 @@ close()
 selectors: CSS, or Puppeteer aria/… text/… xpath/… pierce/… label/… placeholder/… testid/… alt/… title/… role/<role>[name="…"] (append " exact" inside the role name filter for exact matching)
 ```
 
-  - `console({level?, since?, limit?, clear?})` and `errors({since?, limit?, clear?})` return `{entries, nextSeq, dropped}`, not a list: read its `entries` field (`r.entries` in JavaScript, `r["entries"]` in Python), and pass `nextSeq` as `since` to read only later entries.
+  - `console({level?, since?, limit?, clear?})` and `errors({since?, limit?, clear?})` return `{entries, nextSeq, dropped}`, not a list: read its `entries` field (`r.entries` in JavaScript, `r["entries"]` in Python), and pass `nextSeq` as `since` to read only later entries. Local and dev pages (`localhost`, private IPs, `file:`, `data:`) record console messages and uncaught exceptions from load; public sites record them only after the tab's first `console()` or `errors()` call, so the page cannot detect automation, and results then carry `captureStartedAt` (Unix ms): nothing earlier was recorded.
 
 - `targets` resolves the browser like `open` (pass the same `app`, e.g. `"relay"`) and lists pages `target` can adopt:
   - a Tern window's browser blocks (`tab`: the omp tab holding one), or
-  - the relay's Chrome pages (`shown`: the active tab).
+  - the Chrome pages of every running relay, one per Chrome profile with the omp extension (`shown`: the active tab; `relay`: the relay listing the page).
   - Pass an entry's `target`; never guess.
 - `viewportOnly`: on-screen elements only (ignored on cmux). `includeAll`: non-interactive nodes too. `text()` and `html()` without a selector read `<body>`.
 - `click`: `button` presses another mouse button (`"right"` opens a context menu); `count` clicks more than once.
@@ -50,12 +53,21 @@ selectors: CSS, or Puppeteer aria/… text/… xpath/… pierce/… label/… pl
 - `clickAt`, `mouseMove`, `drag` `{x, y}` points: the position as read off the tab's latest screenshot.
   - That is viewport CSS pixels, unless the screenshot's line says it is scaled.
   - After a scaled screenshot, pass values measured on the page (`box`, `evaluate`) with `css: true` instead of scaling them: `clickAt(x, y, {css: true})`, `{x, y, css: true}`.
+{% if act %}
+- `act(intent)`: the judge picks the element `intent` describes (`"Order again on the Starbucks card"`, `"Venti size"`) among the page's actionable elements in a few hundred milliseconds, then clicks it, or fills it (`fill`) or chooses an option (`select`).
+  - Use it for tedious navigation through several known steps: a chain of links, menus, filters or wizard pages. Loop over the steps in one cell instead of an observe and a turn per step:
+    `for (const page of ["Italy", "Roman Empire"]) await tab.act("the link to " + page);`.
+  - Name the element and what sets it apart (its card, section or dialog); it reads the text around each element, but does not reason about positions ("the third card") or about which step to take next.
+  - Below `threshold` (default 0.85), or when look-alikes (same label) remain that `intent` does not tell apart, it does nothing and throws with the candidates and their refs: act on one with `tab.ref(ref).click()`. An unsure pick gets a second look with a screenshot of the viewport: when the judge boxes the same element there, it acts from 0.6 (`confirmed: true`), and tells look-alike pictures ("the photo of …") apart. `dryRun` only picks.
+  - A selector you can write without looking (`#checkout`) is faster still; holding a ref already, call `tab.ref(ref).click()`.
+- `expect(condition)`: the judge checks the page's URL, title and viewport screenshot; `true` when P(holds) ≥ `threshold` (default 0.5).
+{% endif %}
 - `waitFor*` resolve as soon as the condition holds: after a click or navigation wait for the expected text, URL, or selector, never a fixed sleep.
 - `waitFor`/`waitForSelector` take a selector, never milliseconds or a function: wait on a page condition with `page.waitForFunction(fn)` inside `tab.run`.
 - The cell's own `wait(handles)` waits for agents and completions, not time; `wait(ms | predicate)` sleeps or polls only inside `tab.run`.
 - URL patterns (`waitForUrl`, `waitForResponse`, `requests({filter})`): a string with `*` is a glob (`*` within a path segment, `**` across: `"**/cart.php"`), any other string a substring; or a RegExp. `route` strings are always globs.
 - `route` is declarative: matching requests are aborted or fulfilled from its options; it takes no handler.
-  - Watching traffic: `requests()` lists metadata; `request(id)` adds request and response bodies.
+  - Watching traffic: `requests()` lists metadata; `request(id)` adds request and response bodies. Credential header values (`Authorization`, `Cookie`, `Set-Cookie`, `Proxy-Authorization`) read `[redacted]` in both.
 - Navigation and re-renders invalidate observed ids and refs: re-observe, then act in the same cell. `pushState(url)`: SPA navigation without a document load.
 - No dialog policy: alerts and beforeunload prompts auto-accept; confirms and prompts stay pending for `handleDialog`, and page calls fail naming them until answered.
 - `emulate` merges device/viewport, geolocation, offline/network, media, headers/auth, UA, timezone/locale, and CPU overrides.
@@ -81,7 +93,6 @@ selectors: CSS, or Puppeteer aria/… text/… xpath/… pierce/… label/… pl
 - `allowed_domains`: exact hosts and `*.example.com` patterns (bare domain included); other navigation, subresource, fetch, and WebSocket requests abort.
 
 Browser choice:
-
 - No `app` → the first that applies:
   1. the user's Chrome through the relay (`browser.relay` setting; `PI_BROWSER_RELAY=1`/`=0` overrides it)
   2. `browser.cdpUrl`
@@ -95,7 +106,7 @@ Browser choice:
   - `"relay"` (the user's Chrome), `"tern"`, `"webkit"`, `"chromium"` (managed)
   - `"own"` (omp's own browser: WebKit when installed, else Chromium; skips the relay, `browser.cdpUrl`, Tern and cmux)
   - `"auto"` (the choice above without the relay)
-  - a CDP endpoint URL (`http://127.0.0.1:9222`) to attach to
+  - a CDP endpoint URL (`http://127.0.0.1:9222`) to attach to; when it is the URL of a running relay (`browser.targets()` lists them), that relay is driven instead
   - or an executable path to launch (Chromium-family browsers use an omp-owned profile unless `argv` supplies `--user-data-dir`)
 - `headed`: visible or hidden tab per open.
   - A WebKit tab gets its own window where the engine ships a viewer (macOS), and an open of a live WebKit tab shows or hides it at once.
@@ -103,7 +114,6 @@ Browser choice:
 - `file:` pages can always read other local files. `insecure` applies per tab.
 
 WebKit (open result: `omp's headless WebKit browser`, or `omp's WebKit browser (in a window)` when shown):
-
 - Off screen unless shown (there the user can click and type too); the page always sees a visible, focused window and no automation flag.
 - `target` names nothing there. Engine cannot start → Chromium.
 - `app: "chromium"`: managed Chromium for this open.
@@ -121,16 +131,15 @@ WebKit (open result: `omp's headless WebKit browser`, or `omp's WebKit browser (
   - whatever `evaluate` code leaves behind
 
 Relay (`app: "relay"`: the user's Chrome through the omp relay):
-
 - No `target`: a new name opens omp's own background tab, leaving the user's tab alone (an outdated relay extension selects it instead).
   - `url` navigates that tab.
 - `target` borrows an existing tab by URL/title substring. Reopening an open name keeps its tab.
+- With the extension in several Chrome profiles, a relay runs per profile: `targets()` lists the pages of each (only that relay's when `app` is a relay's URL), `target` adopts a page from whichever relay has it, and a new tab opens in the most recently started relay unless `app` is another relay's URL.
 - `app: "auto"` skips the relay however it is enabled; the next default applies.
 - It is the user's real logged-in browser: sites attribute actions to the user. NEVER navigate a borrowed tab without authorization.
-{{{x11Guidance}}}
+{{ x11Guidance ?? "" }}
 
 Tern:
-
 - Inside a Tern pane a tab opens as a browser picture-in-picture (PiP; native WKWebView, not Chromium) over your own pane,
   a passive corner card while the user looks at another Tern tab; it never takes focus or input.
 - When the open result says it is not on screen (the user hid PiPs), tell the user where it is.
@@ -144,7 +153,6 @@ Tern:
 - No Tern window can host a PiP → omp's own browser.
 
 Tern and WebKit tab limits:
-
 - Input is trusted native mouse/keyboard events at element centres; `evaluate` runs in the page world.
 - Frames inside CSS-scaled/rotated elements cannot be driven.
 - `console`, `requests`, HAR:
@@ -162,7 +170,6 @@ Tern and WebKit tab limits:
 - Raw `page`/`browser` in `tab.run` are a Puppeteer-like subset: goto, evaluate, content, $, $$, locator, waits, screenshot, keyboard, mouse, cookies; no event listeners (`page.on`): read `tab.requests()` or wait with `tab.waitForResponse`.
 
 Lifetime:
-
 - Closing releases the managed tab and closes pages omp opened, never borrowed pages or adopted Tern blocks.
 - `browser.close({ all: true })` releases the tabs you opened, not other agents'.
 - `kill: true` terminates only applications spawned by this process, never reused browser processes.

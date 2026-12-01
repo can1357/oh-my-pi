@@ -403,10 +403,42 @@ function activeRejection(
  * Judge-heavy features gate on it, e.g. the `find` tool under `find.enabled: auto`.
  */
 export function hasNativeJudge(settings: Settings, registry: ModelRegistry, sessionModel?: Model): boolean {
-	const primary = allowedJudgeCandidates(judgeRoleChain(settings, registry), settings, sessionModel).find(
+	const primary = primaryJudgeCandidate(settings, registry, sessionModel);
+	return primary !== undefined && kindOf(primary) === "native";
+}
+
+/**
+ * Whether the `judge` role's first usable candidate is a native judge that takes images and answers box questions
+ * (TypeSafe Jev 1.14+, OpenRouter Decisions). The act helpers send a screenshot only then.
+ */
+export function judgeAnswersBoxes(settings: Settings, registry: ModelRegistry, sessionModel?: Model): boolean {
+	const primary = primaryJudgeCandidate(settings, registry, sessionModel);
+	return primary !== undefined && kindOf(primary) === "native" && nativeJudgmentSupportsBoxes(primary.model);
+}
+
+/** The judge role's first candidate that no active rejection skips, as a judgment would try it. */
+function primaryJudgeCandidate(
+	settings: Settings,
+	registry: ModelRegistry,
+	sessionModel: Model | undefined,
+): RoleChainCandidate | undefined {
+	return allowedJudgeCandidates(judgeRoleChain(settings, registry), settings, sessionModel).find(
 		candidate => activeRejection(registry, candidate) === undefined,
 	);
-	return primary !== undefined && kindOf(primary) === "native";
+}
+
+/**
+ * Whether a judge-gated feature set to `mode` is on: `on` and `off` decide, and `auto` follows
+ * {@link hasNativeJudge}. Gates `find` (`find.enabled`) and the act helpers (`act.enabled`).
+ */
+export function judgeGateOpen(
+	mode: "auto" | "on" | "off",
+	settings: Settings,
+	registry: ModelRegistry | undefined,
+	sessionModel?: Model,
+): boolean {
+	if (mode !== "auto") return mode === "on";
+	return registry !== undefined && hasNativeJudge(settings, registry, sessionModel);
 }
 
 /**

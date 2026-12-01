@@ -7,13 +7,10 @@ import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "../helpers/settings-test-state";
 
-// Issue #13326: 18.3 removed `settings.override(path, value)`. Extensions reach the
-// replacement through the `@oh-my-pi/pi-coding-agent/config/registry` subpath
-// (documented in docs/extensions.md § Runtime setting overrides); the override only
-// lands if that import resolves to the host's registry, not a second copy.
+// Issue #13326: extensions override settings via the `config/registry` subpath (docs/extensions.md);
+// the override only lands if that import resolves to the host's registry, not a second copy.
 const EXTENSION_SOURCE = `
 import { lookup } from "@oh-my-pi/pi-coding-agent/config/registry";
-
 export default function (pi) {
 	const recap = lookup("recap.enabled");
 	if (!recap) throw new Error("recap.enabled is not registered");
@@ -23,7 +20,7 @@ export default function (pi) {
 
 describe("extension runtime setting overrides", () => {
 	let state: SettingsTestState | undefined;
-	let tempDir: TempDir | undefined;
+	let tempDir: TempDir;
 
 	beforeEach(() => {
 		state = beginSettingsTest();
@@ -32,38 +29,24 @@ describe("extension runtime setting overrides", () => {
 
 	afterEach(() => {
 		restoreSettingsTestState(state);
-		state = undefined;
 		// `Settings.init` opened `<agentDir>/agent.db`; Windows cannot delete it while open.
 		AgentStorage.close();
-		tempDir?.removeSync();
-		tempDir = undefined;
+		tempDir.removeSync();
 	});
 
-	async function loadOverrideExtension(globalConfig?: string): Promise<Settings> {
-		const cwd = tempDir!.path();
+	it.each([
+		["applies a runtime override the host session observes", undefined, false, "runtime"],
+		["sees the user's configured value and leaves it in place", "recap:\n  enabled: true\n", true, "global"],
+	] as const)("%s", async (_label, globalConfig, value, provenance) => {
+		const cwd = tempDir.path();
 		const agentDir = path.join(cwd, "agent");
-		const extensionPath = path.join(cwd, "extension.ts");
-		await Bun.write(extensionPath, EXTENSION_SOURCE);
+		await Bun.write(path.join(cwd, "extension.ts"), EXTENSION_SOURCE);
 		if (globalConfig) await Bun.write(path.join(agentDir, "config.yml"), globalConfig);
 		const settings = await Settings.init({ cwd, agentDir });
-		const result = await loadExtensions([extensionPath], cwd);
-		expect(result.errors).toEqual([]);
-		return settings;
-	}
+		expect((await loadExtensions([path.join(cwd, "extension.ts")], cwd)).errors).toEqual([]);
 
-	it("applies a runtime override the host session observes", async () => {
-		const settings = await loadOverrideExtension();
 		const recap = lookup("recap.enabled")!;
-
-		expect(recap.get(settings)).toBe(false);
-		expect(recap.provenance(settings)).toBe("runtime");
-	});
-
-	it("sees the user's configured value and leaves it in place", async () => {
-		const settings = await loadOverrideExtension("recap:\n  enabled: true\n");
-		const recap = lookup("recap.enabled")!;
-
-		expect(recap.get(settings)).toBe(true);
-		expect(recap.provenance(settings)).toBe("global");
+		expect(recap.get(settings)).toBe(value);
+		expect(recap.provenance(settings)).toBe(provenance);
 	});
 });

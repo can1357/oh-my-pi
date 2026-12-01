@@ -14,9 +14,8 @@ export function supportsExternalThinking(model: Model | null | undefined): boole
 	if (model.reasoning && (requiresThinking || (model.thinking?.requiresEffort && !model.thinking.suppressWhenOff))) {
 		return false;
 	}
-	// Transports that reject `reasoning.effort` (xAI Grok 4 and the other
-	// reasoning-only Responses models) cannot honour `forceReasoningOff`, so the
-	// scratchpad would run alongside native reasoning instead of replacing it.
+	// Transports rejecting `reasoning.effort` (xAI Grok 4, other reasoning-only Responses models) cannot honour
+	// `forceReasoningOff`, so the scratchpad would run alongside native reasoning instead of replacing it.
 	if (
 		model.reasoning &&
 		compat !== undefined &&
@@ -41,14 +40,8 @@ const thinkSchema = type({
 	"+": "reject",
 }).describe("private scratchpad; not shown to user");
 
-type ThinkParams = typeof thinkSchema.infer;
-
-interface ThinkToolDetails {
-	recorded: true;
-}
-
 /** Records private scratchpad thoughts while native model reasoning is disabled. */
-export class ThinkTool implements AgentTool<typeof thinkSchema, ThinkToolDetails> {
+export class ThinkTool implements AgentTool<typeof thinkSchema, { recorded: true }> {
 	readonly name = "think";
 	readonly approval = "read" as const;
 	readonly label = "Think";
@@ -58,15 +51,7 @@ export class ThinkTool implements AgentTool<typeof thinkSchema, ThinkToolDetails
 	readonly strict = true;
 	readonly intent = "omit" as const;
 
-	async execute(_toolCallId: string, _params: ThinkParams): Promise<AgentToolResult<ThinkToolDetails>> {
-		return {
-			content: [
-				{
-					type: "text",
-					text: "------",
-				},
-			],
-			details: { recorded: true },
-		};
+	async execute(): Promise<AgentToolResult<{ recorded: true }>> {
+		return { content: [{ type: "text", text: "------" }], details: { recorded: true } };
 	}
 }

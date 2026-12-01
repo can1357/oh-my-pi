@@ -1,9 +1,4 @@
-import {
-	type ArtifactAllocator,
-	DEFAULT_MAX_BYTES,
-	type OutputArtifactError,
-	OutputSink,
-} from "../../tools/streaming-output";
+import { type ArtifactAllocator, DEFAULT_MAX_BYTES, OutputSink } from "../../tools/streaming-output";
 import type { ToolSession } from "../../tools";
 import { formatTimeoutNotice } from "../../tools/details/bash";
 import { PAGE_ONLY_GLOBAL_RE } from "../../tools/browser/tab-protocol";
@@ -13,8 +8,7 @@ import {
 	resolveOutputSinkHeadBytes,
 } from "../../tools/output-meta";
 import { isEvalTimeoutControlEvent, withBridgeTimeoutPause } from "../bridge-timeout";
-import { DisplayOutputCollector } from "../executor-base";
-import type { EvalDisplayOutput } from "../types";
+import { DisplayOutputCollector, type EvalCellResult } from "../executor-base";
 import { executeInVmContext, hasLiveVmContext } from "./context-manager";
 import { formatCellError } from "./error-text";
 import { installJsPackages } from "./package-installer";
@@ -56,22 +50,6 @@ export interface JsExecutorOptions {
 	localRoots?: Record<string, string>;
 }
 
-export interface JsResult {
-	output: string;
-	exitCode: number | undefined;
-	cancelled: boolean;
-	truncated: boolean;
-	artifactId?: string;
-	/** Bytes the artifact cap dropped from the saved file's middle (the artifact is a head/tail sample). */
-	artifactElidedBytes?: number;
-	artifactError?: OutputArtifactError;
-	totalLines: number;
-	totalBytes: number;
-	outputLines: number;
-	outputBytes: number;
-	displayOutputs: EvalDisplayOutput[];
-}
-
 function getExecutionTimeoutMs(options: Pick<JsExecutorOptions, "deadlineMs" | "timeoutMs">): number | undefined {
 	if (options.deadlineMs !== undefined) {
 		return Math.max(1, options.deadlineMs - Date.now());
@@ -102,7 +80,7 @@ function formatPackageInstallTimeoutAnnotation(installDeadlineReached: boolean):
 	return `package install ${timing}; JS state kept`;
 }
 
-export async function executeJs(code: string, options: JsExecutorOptions): Promise<JsResult> {
+export async function executeJs(code: string, options: JsExecutorOptions): Promise<EvalCellResult> {
 	const display = new DisplayOutputCollector();
 	const displayOutputs = display.outputs;
 	const outputSink = new OutputSink({
