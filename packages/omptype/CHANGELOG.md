@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- JSON Schema emission collapses the literal members of a mixed union into one `enum` branch (`'a' | 'b' | number` emits `anyOf: [{ enum: ["a", "b"] }, { type: "number" }]`) instead of one `const` branch per literal
+
 ## [18.17.0] - 2026-11-06
 
 ### Breaking Changes
