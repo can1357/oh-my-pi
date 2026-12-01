@@ -57,6 +57,8 @@ export interface StatusContext {
 	readonly window: number;
 	/** Null while unknown (right after compaction). */
 	readonly percent: number | null;
+	/** Times the active branch's context was compacted; absent before the first. */
+	readonly compactions?: number;
 }
 
 /** Subscription quota windows of the active account (the `usage` segment). */
