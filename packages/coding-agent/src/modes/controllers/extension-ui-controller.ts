@@ -105,6 +105,8 @@ const ASK_SKIP_NOTICE = "Sending your message skips these questions";
 /** The local ask shown above the composer (`#mountAsk`). */
 interface MountedAsk {
 	readonly node: UiNode;
+	/** Settles the ask unanswered, as its Cancel does (the composer's Esc with no turn to interrupt). */
+	cancel(): void;
 	/** The view draws whether it holds the keys (the HTML form's faint state). */
 	setFocused?(focused: boolean): void;
 	/** Its keys on one line, for the composer under it to show while the ask holds them. */
@@ -761,6 +763,17 @@ export class ExtensionUiController {
 		return true;
 	}
 
+	/**
+	 * Cancels the ask waiting above the composer, as its Cancel does; false when none waits. The
+	 * composer's Esc calls it when no turn runs whose interrupt would cancel the ask (#21272).
+	 */
+	cancelAsk(): boolean {
+		const ask = this.#ask.peek();
+		if (!ask) return false;
+		ask.cancel();
+		return true;
+	}
+
 	/** Gives the keys to the composer (Tab past an ask's last stop, the ask closing). */
 	#focusComposer(): void {
 		this.#ask.peek()?.setFocused?.(false);
@@ -793,14 +806,20 @@ export class ExtensionUiController {
 
 	/**
 	 * Shows a local ask above the composer, which stays; the ask takes the keys unless the composer
-	 * holds a draft. Returns the unmount, which gives the composer its place and the keys back.
+	 * holds a draft. `cancel` settles it unanswered. Returns the unmount, which gives the composer its
+	 * place and the keys back.
 	 */
-	#mountAsk(view: () => JSXNode, setFocused?: (focused: boolean) => void, keyHints?: () => string): () => void {
+	#mountAsk(
+		view: () => JSXNode,
+		cancel: () => void,
+		setFocused?: (focused: boolean) => void,
+		keyHints?: () => string,
+	): () => void {
 		this.ctx.closeLinkBrowser();
 		const slot = this.ctx.shell.dock.slot("ask");
 		let node: UiNode | undefined;
 		slot.set(() => (node = singleNode(view())));
-		const ask: MountedAsk = { node: node!, setFocused, keyHints };
+		const ask: MountedAsk = { node: node!, cancel, setFocused, keyHints };
 		this.#ask.set(ask);
 		this.ctx.statusLine.setAwaitingAnswer(true);
 		if (this.ctx.composer.text().trim()) setFocused?.(false);
@@ -878,6 +897,7 @@ export class ExtensionUiController {
 						// The composer's caret mode (`showHardwareCursor`), live as the setting changes.
 						terminalCursor: () => this.ctx.composer.caret() === "terminal",
 					}),
+				() => settle(undefined),
 				focused => model.focused.set(focused),
 				() => htmlFormKeyHints(model),
 			);
@@ -950,6 +970,7 @@ export class ExtensionUiController {
 						terminalRows: () => this.ctx.shell.size().rows,
 						skipNotice: () => this.#skipNotice(),
 					}),
+				() => settle(undefined),
 				focused => model.focused.set(focused),
 				() => swipeDeckKeyHints(model),
 			);
@@ -1250,7 +1271,10 @@ export class ExtensionUiController {
 					terminalRows: () => this.ctx.shell.size().rows,
 				},
 			);
-			const unmount = this.#mountAsk(() => AskDialog({ model }));
+			const unmount = this.#mountAsk(
+				() => AskDialog({ model }),
+				() => settle(undefined),
+			);
 
 			return () => {
 				closed = true;
