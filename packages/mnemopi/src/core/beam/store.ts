@@ -3,7 +3,7 @@ import { logger, withLoopPhase } from "@oh-my-pi/pi-utils";
 import { transaction } from "../../db";
 import { toUtcIso } from "../../util/datetime";
 import { generateId } from "../../util/ids";
-import { currentEmbeddingModel, embed, embeddingsDisabled } from "../embeddings";
+import { currentEmbeddingModel, EMBEDDING_PROBE_TEXT, embed, embeddingsDisabled } from "../embeddings";
 import { EpisodicGraph } from "../episodic-graph";
 import { countExtractedFactCategories, extractFactCategoriesSafe } from "../extraction";
 import { getMnemopiRuntimeOptions, withMnemopiRuntimeOptions } from "../runtime-options";
@@ -12,6 +12,7 @@ import {
 	authorFilter,
 	type EmbedItem,
 	insertLiveEmbeddings,
+	recordRefusedEmbeddings,
 	type StagedEmbedding,
 	scheduleEmbedding,
 	vecAvailable,
@@ -448,8 +449,10 @@ function sqliteStorageClass(value: unknown): string {
  * it answers we embed the whole corpus under the new model in memory. Only when every
  * batch comes back do we replace the stored vectors (the `memory_embeddings` table, the
  * `episodic_memory.binary_vector` column, and the sqlite-vec `vec_episodes` index) in one
- * transaction, so a rejected batch leaves the old vectors in place. The work runs as a
- * tracked background task on `beam.pendingExtractions`, so `flushExtractions()` drains it.
+ * transaction, so a rejected batch leaves the old vectors in place. An input the provider
+ * refuses on its own does not hold the switch back: it stays unembedded under the new model. The
+ * work runs as a tracked background task on `beam.pendingExtractions`, so `flushExtractions()`
+ * drains it.
  *
  * Runs once per store open; a fresh store (no embeddings) or an already-current
  * store is a no-op. The destructive wipe is skipped whenever it could not be
@@ -481,8 +484,8 @@ export function reconcileEmbeddingModel(beam: BeamMemoryState): void {
 		// an unreachable endpoint, or a rejected batch keeps the stale vectors; the next open retries.
 		const migrate = async (): Promise<void> => {
 			try {
-				const probe = await embed(["mnemopi embedding probe"]);
-				if (probe === null || probe.length !== 1) {
+				const probe = await embed([EMBEDDING_PROBE_TEXT]);
+				if (probe?.length !== 1 || probe[0] === null) {
 					logger.warn("mnemopi: embedding provider did not answer; keeping stored embeddings", { to: active });
 					return;
 				}
@@ -506,6 +509,7 @@ export function reconcileEmbeddingModel(beam: BeamMemoryState): void {
 				// per-request cap; a rejected chunk abandons the rebuild and leaves the stored vectors alone.
 				const toEmbed = live.filter(item => item.content.trim() !== "");
 				const staged: StagedEmbedding[] = [];
+				const refused: EmbedItem[] = [];
 				for (let offset = 0; offset < toEmbed.length; offset += EMBED_REBUILD_BATCH) {
 					const chunk = toEmbed.slice(offset, offset + EMBED_REBUILD_BATCH);
 					const vectors = await embed(chunk.map(item => item.content));
@@ -519,7 +523,9 @@ export function reconcileEmbeddingModel(beam: BeamMemoryState): void {
 					}
 					chunk.forEach((item, index) => {
 						const vector = vectors[index];
-						if (vector !== undefined) {
+						if (vector === null) {
+							refused.push(item);
+						} else if (vector !== undefined) {
 							staged.push({
 								memoryId: item.memoryId,
 								content: item.content,
@@ -542,6 +548,7 @@ export function reconcileEmbeddingModel(beam: BeamMemoryState): void {
 						}
 					}
 					insertLiveEmbeddings(beam.db, staged, active);
+					recordRefusedEmbeddings(beam.db, refused, active);
 				});
 				beam.caches.queryCache?.invalidate();
 
@@ -549,6 +556,7 @@ export function reconcileEmbeddingModel(beam: BeamMemoryState): void {
 					from: staleModels.map(row => row.model ?? "(unstamped)"),
 					to: active,
 					count: staged.length,
+					refused: refused.length,
 				});
 			} catch (error) {
 				// A store closed during shutdown lands here; the next open resumes from the stamps.
@@ -571,6 +579,7 @@ export function reconcileEmbeddingModel(beam: BeamMemoryState): void {
 	// `x NOT IN (subquery)` is NULL, never true, when x is NULL and the subquery returns a row, or
 	// when the subquery returns a NULL. It would drop a row with no id before embeddableRows()
 	// reports it, and one active-model vector with no memory_id would hide every missing memory.
+	// A text the provider already refused under the active model is not re-sent on every open.
 	const missing = embeddableRows(
 		beam.db
 			.query(`
@@ -578,14 +587,22 @@ export function reconcileEmbeddingModel(beam: BeamMemoryState): void {
 					COALESCE(m.embed_text, m.content) AS content
 				FROM working_memory AS m
 				WHERE m.superseded_by IS NULL
-					AND NOT EXISTS (SELECT 1 FROM memory_embeddings AS e WHERE e.memory_id = m.id AND e.model = ?)
+					AND NOT EXISTS (SELECT 1 FROM memory_embeddings AS e WHERE e.memory_id = m.id AND e.model = ?1)
+					AND NOT EXISTS (
+						SELECT 1 FROM embedding_refusals AS r
+						WHERE r.memory_id = m.id AND r.model = ?1 AND r.content = COALESCE(m.embed_text, m.content)
+					)
 				UNION ALL
 				SELECT 'episodic_memory' AS tableName, CAST(m.rowid AS TEXT) AS rowid, m.id AS memoryId, m.content
 				FROM episodic_memory AS m
 				WHERE m.superseded_by IS NULL
-					AND NOT EXISTS (SELECT 1 FROM memory_embeddings AS e WHERE e.memory_id = m.id AND e.model = ?)
+					AND NOT EXISTS (SELECT 1 FROM memory_embeddings AS e WHERE e.memory_id = m.id AND e.model = ?1)
+					AND NOT EXISTS (
+						SELECT 1 FROM embedding_refusals AS r
+						WHERE r.memory_id = m.id AND r.model = ?1 AND r.content = m.content
+					)
 			`)
-			.all(active, active) as LiveMemoryRow[],
+			.all(active) as LiveMemoryRow[],
 	);
 	if (missing.length === 0) return;
 	logger.info("mnemopi: resuming interrupted embedding rebuild", { to: active, count: missing.length });
