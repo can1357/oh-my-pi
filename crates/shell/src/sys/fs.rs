@@ -229,12 +229,10 @@ impl StdFile {
 			Ok(false) => {},
 			Err(e) => return Poll::Ready(Err(e)),
 		}
-		// Replace any earlier watch of this direction, so only the latest
-		// waker is kept.
-		self.watch[slot] = None;
-		match ready::watch(fd, events, cx.waker()) {
-			Ok(w) => self.watch[slot] = Some(w),
-			Err(e) => return Poll::Ready(Err(e)),
+		// An earlier watch of this direction takes the new waker in place, so
+		// only the latest waker is kept and the re-poll waits for nothing.
+		if let Err(e) = ready::rewatch(&mut self.watch[slot], fd, events, cx.waker()) {
+			return Poll::Ready(Err(e));
 		}
 		// It may have become ready before the watch was registered; the
 		// poller would see that too, this only saves a round trip.
@@ -1391,6 +1389,59 @@ mod tests {
 		let missing = ready(fs.stat(b"/definitely/not/here".as_bstr(), true)).unwrap_err();
 		assert_eq!(missing.kind(), io::ErrorKind::NotFound);
 		assert!(ready(fs.chdir_check(dir_bytes.as_bstr())).is_ok());
+	}
+
+	/// A read polled again while its pipe stays empty keeps its readiness
+	/// watch, which takes the new waker in place. Dropping the watch instead
+	/// would wait, on every re-poll, for the readiness thread to leave its
+	/// wait on the pipe.
+	#[cfg(unix)]
+	#[test]
+	fn a_pending_read_polled_again_keeps_its_watch() {
+		use std::{
+			sync::{Arc, atomic::AtomicBool},
+			task::{Wake, Waker},
+			thread,
+			time::{Duration, Instant},
+		};
+
+		use crate::sys::ready::{forget_waits, in_wait};
+
+		struct Woken(AtomicBool, thread::Thread);
+
+		impl Wake for Woken {
+			fn wake(self: Arc<Self>) {
+				self.0.store(true, Ordering::SeqCst);
+				self.1.unpark();
+			}
+		}
+
+		let (r, mut w) = io::pipe().unwrap();
+		let mut file = StdFile::new(fs::File::from(std::os::fd::OwnedFd::from(r)));
+		let mut buf = [0; 4];
+		let woken = Arc::new(Woken(AtomicBool::new(false), thread::current()));
+		let latest = Waker::from(Arc::clone(&woken));
+		let waits = forget_waits();
+		for round in 0..20 {
+			let waker = if round == 19 { &latest } else { Waker::noop() };
+			let mut cx = Context::from_waker(waker);
+			assert!(file.poll_read(&mut cx, &mut buf).is_pending(), "the pipe is empty");
+			// The readiness thread waits on the pipe when the read is polled
+			// again.
+			let watch = file.watch[0]
+				.as_ref()
+				.expect("a pending read watches its pipe");
+			while !in_wait(watch) {
+				thread::yield_now();
+			}
+		}
+		assert_eq!(forget_waits(), waits, "a re-poll waited for the readiness thread");
+		w.write_all(b"x").unwrap();
+		let deadline = Instant::now() + Duration::from_secs(10);
+		while !woken.0.load(Ordering::SeqCst) {
+			assert!(Instant::now() < deadline, "the latest waker was not woken");
+			thread::park_timeout(Duration::from_millis(100));
+		}
 	}
 
 	#[cfg(unix)]

@@ -4,7 +4,7 @@
 //! same engine, so a `read(2)` or `write(2)` that waits in the kernel would
 //! deadlock the scheduler. [`StdFile`](crate::sys::StdFile) therefore asks
 //! [`now`] first and only does I/O that cannot wait; otherwise it registers
-//! the engine waker with [`watch`] and returns `Pending`.
+//! the engine waker with [`rewatch`] and returns `Pending`.
 //!
 //! The descriptor's flags are never changed: `O_NONBLOCK` lives on the open
 //! file description, which externals inherit and other processes may share.
@@ -13,7 +13,9 @@
 //! wakes each waker once its descriptor is ready (or failed, or hung up), and
 //! forgets it. A watch whose file is dropped first is removed with
 //! [`Watch`]'s `Drop`, which returns once that thread's wait no longer
-//! includes the descriptor, so the file closes when its owner closes it.
+//! includes the descriptor, so the file closes when its owner closes it. A
+//! future polled again while it waits keeps its watch, which takes the new
+//! waker in place ([`rewatch`]), so a re-poll waits for nothing.
 //!
 //! The wait is `poll(2)`, except on macOS: there neither `poll` nor `kqueue`
 //! reports a FIFO whose last writer closed (measured: `revents` 0, no
@@ -90,6 +92,23 @@ pub fn watch(fd: RawFd, events: i16, waker: &Waker) -> io::Result<Watch> {
 	POLLER.add(fd, events, waker)
 }
 
+/// Wake `waker` once `fd` is ready for `events`, through `slot`. A watch in
+/// `slot` still registered for the same `fd` and `events` keeps its place in
+/// the readiness thread's wait and takes `waker` in place; any other watch
+/// there is replaced. So a pending future polled again on a descriptor that
+/// stays open never drops its watch, which would wait for that thread
+/// ([`Watch`]'s `Drop`).
+pub fn rewatch(slot: &mut Option<Watch>, fd: RawFd, events: i16, waker: &Waker) -> io::Result<()> {
+	if let Some(w) = slot
+		&& POLLER.rearm(w.0, fd, events, waker)
+	{
+		return Ok(());
+	}
+	*slot = None;
+	*slot = Some(watch(fd, events, waker)?);
+	Ok(())
+}
+
 struct Entry {
 	id:     u64,
 	fd:     RawFd,
@@ -160,6 +179,23 @@ impl Poller {
 		Ok(Watch(id))
 	}
 
+	/// Gives watch `id` the waker `waker`, if it is still registered for
+	/// `fd` and `events`. The readiness thread's wait, which may include
+	/// it, stays valid, so nothing wakes that thread or waits for it; once
+	/// that thread finds `fd` ready it wakes `waker`. `false` when the
+	/// watch has already fired.
+	fn rearm(&self, id: u64, fd: RawFd, events: i16, waker: &Waker) -> bool {
+		let mut entries = self.entries.lock();
+		let Some(e) = entries
+			.iter_mut()
+			.find(|e| e.id == id && e.fd == fd && e.events == events)
+		else {
+			return false;
+		};
+		e.waker.clone_from(waker);
+		true
+	}
+
 	/// Forgets watch `id`. If the readiness thread's current wait includes
 	/// it, ends that wait and waits until it has ended: `poll(2)` holds each
 	/// polled file open until it returns (on Linux and under gVisor alike),
@@ -184,6 +220,8 @@ impl Poller {
 			let _ = (&*wake).write(&[1]);
 		}
 		let ended = polling.ended;
+		#[cfg(test)]
+		FORGET_WAITS.set(FORGET_WAITS.get() + 1);
 		while polling.ended == ended {
 			self.waited.wait(&mut polling);
 		}
@@ -225,6 +263,27 @@ fn count_if_closed(e: &Entry) {
 	if file_id(e.fd) != e.file {
 		FORGOTTEN_AFTER_CLOSE.fetch_add(1, Ordering::Relaxed);
 	}
+}
+
+#[cfg(test)]
+thread_local! {
+	/// How many times this thread's [`Poller::forget`] waited for the
+	/// readiness thread to leave a wait (tests only).
+	static FORGET_WAITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times this thread waited for the readiness thread to leave a
+/// wait while it forgot a watch (tests only).
+#[cfg(test)]
+pub(crate) fn forget_waits() -> u64 {
+	FORGET_WAITS.get()
+}
+
+/// Whether the readiness thread's current wait includes `watch` (tests
+/// only).
+#[cfg(test)]
+pub(crate) fn in_wait(watch: &Watch) -> bool {
+	POLLER.polling.lock().ids.contains(&watch.0)
 }
 
 thread_local! {

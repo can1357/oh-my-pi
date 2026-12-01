@@ -233,10 +233,8 @@ impl FsPending<Box<dyn File>> for Connecting {
 		match ready::now(fd, ready::WRITE) {
 			Ok(true) => {},
 			Ok(false) => {
-				self.watch = None;
-				match ready::watch(fd, ready::WRITE, cx.waker()) {
-					Ok(w) => self.watch = Some(w),
-					Err(e) => return Poll::Ready(Err(e)),
+				if let Err(e) = ready::rewatch(&mut self.watch, fd, ready::WRITE, cx.waker()) {
+					return Poll::Ready(Err(e));
 				}
 				if !matches!(ready::now(fd, ready::WRITE), Ok(true)) {
 					return Poll::Pending;
@@ -291,10 +289,8 @@ impl FsPending<Accepted> for Accepting {
 		match ready::now(fd, ready::READ) {
 			Ok(true) => {},
 			Ok(false) => {
-				self.watch = None;
-				match ready::watch(fd, ready::READ, cx.waker()) {
-					Ok(w) => self.watch = Some(w),
-					Err(e) => return Poll::Ready(Err(e)),
+				if let Err(e) = ready::rewatch(&mut self.watch, fd, ready::READ, cx.waker()) {
+					return Poll::Ready(Err(e));
 				}
 				if !matches!(ready::now(fd, ready::READ), Ok(true)) {
 					return Poll::Pending;

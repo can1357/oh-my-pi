@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- The embedded shell now closes a pipe, FIFO or socket at once even while it waits for the file to become ready. Before, the file stayed open until that wait ended, so a command that opened the FIFO for writing in between could connect to the reader the shell had closed: its output was lost, and the next reader waited for a writer forever.
+- Fixed the embedded shell keeping a closed FIFO, pipe or socket open while waiting on it, which could lose a FIFO writer's output and hang the next reader ([#21224](https://github.com/can1357/oh-my-pi/pull/21224) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.0] - 2026-11-30
 
