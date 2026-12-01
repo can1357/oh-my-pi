@@ -816,6 +816,37 @@ function isToolCommandLine(command: string, names: ReadonlySet<string>): boolean
 /** Commands that wait on the user's verdict on the plan; see `planVerdict` in {@link BashTool}. */
 const PLAN_VERDICT_COMMANDS: ReadonlySet<string> = new Set([PROPOSE_COMMAND_NAME]);
 
+/**
+ * Tool commands of one run waiting on a user's verdict the call must return
+ * ({@link AgentToolContext.awaitingVerdict}). Reference-counted: overlapping waits hold until the last
+ * releases.
+ */
+class VerdictHold {
+	#depth = 0;
+	#released = Promise.withResolvers<{ kind: "released" }>();
+
+	get held(): boolean {
+		return this.#depth > 0;
+	}
+
+	/** Settles when the current hold ends. */
+	get released(): Promise<{ kind: "released" }> {
+		return this.#released.promise;
+	}
+
+	acquire(): () => void {
+		this.#depth++;
+		let done = false;
+		return () => {
+			if (done) return;
+			done = true;
+			if (--this.#depth > 0) return;
+			this.#released.resolve({ kind: "released" });
+			this.#released = Promise.withResolvers();
+		};
+	}
+}
+
 /** Tool command dispatches of one bash run, in invocation order. */
 class ToolCommandRecorder {
 	#records: Array<ToolCommandDispatch | undefined> = [];
@@ -1630,6 +1661,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		context?: AgentToolContext;
 		/** A tool command is about to ask the user for approval while the call still waits on the run. */
 		onApprovalPrompt?: () => void;
+		/** A tool command waits on a user's verdict while the call still waits on the run; returns its release. */
+		onAwaitingVerdict?: () => () => void;
 	}): ManagedBashJobHandle {
 		const manager = this.session.asyncJobManager;
 		if (!manager) {
@@ -1680,15 +1713,21 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				details: withReplies(latestProgressDetails ?? {}),
 			});
 		};
-		// A prompt only promotes the run while the call still waits on it; once backgrounded it just waits for the user.
-		const { onApprovalPrompt } = options;
-		const toolContext =
-			options.context && onApprovalPrompt
+		// A prompt only promotes, and a verdict wait only holds, the run while the call still waits on it;
+		// once backgrounded the run just waits for the user.
+		const { onApprovalPrompt, onAwaitingVerdict } = options;
+		const toolContext: AgentToolContext | undefined =
+			options.context && (onApprovalPrompt || onAwaitingVerdict)
 				? {
 						...options.context,
-						onApprovalPrompt: () => {
-							if (!backgrounded) onApprovalPrompt();
-						},
+						...(onApprovalPrompt && {
+							onApprovalPrompt: () => {
+								if (!backgrounded) onApprovalPrompt();
+							},
+						}),
+						...(onAwaitingVerdict && {
+							awaitingVerdict: () => (backgrounded ? () => {} : onAwaitingVerdict()),
+						}),
 					}
 				: options.context;
 
@@ -2020,8 +2059,9 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			);
 		}
 		// A line running only tool commands, `propose` among them, waits on the user's verdict on the plan,
-		// which plan mode needs as this call's own result: backgrounding it or cutting it at the default
-		// deadline ends the turn undecided, and the agent proposes again (#21296).
+		// which plan mode needs as this call's own result: cutting it at the default deadline ends the turn
+		// undecided, and the agent proposes again (#21296). The deadline is the native run's, so it is
+		// settled up front; the auto-background wait is held at run time ({@link VerdictHold}).
 		const planVerdict =
 			isToolCommandLine(command, toolCommands) && invokedToolCommand(command, PLAN_VERDICT_COMMANDS) !== undefined;
 		// Models trained on Codex call the apply_patch tool as a shell command; omp ships no such
@@ -2219,7 +2259,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// At the running-job cap, fall through to direct foreground execution
 		// instead of failing every bash call until a slot frees up.
 		if (
-			!planVerdict &&
 			cfgBashAutoBackgroundEnabled.get(this.session.settings) &&
 			!pty &&
 			!bridgeTerminalAvailable &&
@@ -2233,6 +2272,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			const startBackgrounded = autoBackgroundWaitMs === 0;
 			// A tool command about to ask the user promotes the run to the background at once.
 			const approvalPrompt = Promise.withResolvers<{ kind: "approval" }>();
+			const verdictHold = new VerdictHold();
 			const job = this.#startManagedBashJob({
 				command,
 				commandCwd,
@@ -2250,6 +2290,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				toolCommands: toolCommandNameList,
 				context: ctx,
 				onApprovalPrompt: () => approvalPrompt.resolve({ kind: "approval" }),
+				onAwaitingVerdict: () => verdictHold.acquire(),
 			});
 			if (startBackgrounded) {
 				return this.#buildBackgroundStartResult(job.jobId, "", timeoutSec, {
@@ -2262,12 +2303,23 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			// The job was registered as foreground-backed: hidden from listings and
 			// delivery-suppressed until backgroundJob() promotes it, so a command
 			// finishing within the wait never surfaces as a background job.
-			const waitResult = await raceJobSettlement(
-				Promise.race([job.completion, approvalPrompt.promise]),
-				autoBackgroundWaitMs,
-				signal,
-				ctx?.toolCall?.steeringSignal,
-			);
+			const settlement = Promise.race([job.completion, approvalPrompt.promise]);
+			const steeringSignal = ctx?.toolCall?.steeringSignal;
+			let waitResult = await raceJobSettlement(settlement, autoBackgroundWaitMs, signal, steeringSignal);
+			// The threshold counts the run's own time: while a tool command waits on the user's verdict the
+			// wait holds, and once the verdict is in a fresh window starts.
+			while (waitResult.kind === "running" && verdictHold.held) {
+				const held = await raceJobSettlement(
+					Promise.race([settlement, verdictHold.released]),
+					undefined,
+					signal,
+					steeringSignal,
+				);
+				waitResult =
+					held.kind === "released"
+						? await raceJobSettlement(settlement, autoBackgroundWaitMs, signal, steeringSignal)
+						: held;
+			}
 			if (waitResult.kind === "completed") {
 				autoBgManager.releaseForegroundJob(job.jobId);
 				return waitResult.result;
