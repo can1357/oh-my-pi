@@ -23,6 +23,7 @@ import { MODEL_KINDS, type ModelKind, modelKind } from "@oh-my-pi/pi-catalog/typ
 import { batch, type KeyEvent, nativeRendering, signal } from "@oh-my-pi/pi-tui";
 import { errorMessage } from "@oh-my-pi/pi-utils";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
+import { isValidModelPresetName } from "../../../config/model-presets";
 import { formatModelSelectorValue, parseModelString, splitUpstreamRouting } from "../../../config/model-selector";
 import { configuredProviderIconValue, ternLogo } from "../../../config/provider-icons";
 import { providerAccessOff, providerManageUrl, providerRequiredScope } from "@oh-my-pi/pi-catalog/compat/auth";
@@ -176,7 +177,6 @@ export const MODEL_KIND_LABELS: Readonly<Record<"all" | ModelKind, string>> = {
 export const COMPACTION_INPUT_HINT = "400k base · f400k fixed · 80% · empty resets";
 /** Accepted role/preset names, shown beside the field. */
 export const NAME_INPUT_HINT = "letters, digits, - and _";
-const NAME_PATTERN = /^[a-zA-Z][\w-]*$/;
 const PROVIDER_REFRESH_DEBOUNCE_MS = 120;
 const RECENT_LIMIT = 15;
 /** Stable key of a Roles-view row (picker item id). */
@@ -2132,7 +2132,7 @@ export class ModelHubState {
 /** Why `name` can't be used for a new role or preset (`taken` lists names already in use), else `undefined`. */
 function nameError(name: string, taken: readonly string[]): string | undefined {
 	if (name.length === 0) return "Enter a name";
-	if (NAME_PATTERN.test(name)) return taken.includes(name) ? `Role "${name}" already exists` : undefined;
+	if (isValidModelPresetName(name)) return taken.includes(name) ? `Role "${name}" already exists` : undefined;
 	if (/\s/.test(name)) return "No spaces: use - or _ between words";
 	if (!/^[a-zA-Z]/.test(name)) return "Start with a letter";
 	return `Use only ${NAME_INPUT_HINT}`;

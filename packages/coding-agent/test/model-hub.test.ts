@@ -570,6 +570,9 @@ describe("ModelHub", () => {
 			const steps: [string[], string][] = [
 				[[..."Taste Advisor", ENTER], "No spaces"],
 				[[..."\x7f".repeat(13), ..."default", ENTER], 'Role "default" already exists'],
+				[[..."\x7f".repeat(7), ..."1abc", ENTER], "Start with a letter"],
+				[[..."\x7f".repeat(4), ..."a.b", ENTER], "Use only letters, digits, - and _"],
+				[[..."\x7f".repeat(3), ENTER], "Enter a name"],
 				[["x"], "letters, digits, - and _"],
 			];
 			for (const [keys, notice] of steps) {
