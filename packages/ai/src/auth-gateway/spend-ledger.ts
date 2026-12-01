@@ -38,8 +38,10 @@ export class ClientSpendLedger {
 	/** Record `nanos` spent by `client` at `at`. Ignored after `close`. */
 	record(client: string, nanos: number, at: number): void {
 		const db = this.open();
-		db?.query("INSERT INTO client_spend (client, nanos, at) VALUES (?, ?, ?)").run(client, nanos, at);
-		db?.query("DELETE FROM client_spend WHERE at <= ?").run(at - MAX_BUDGET_WINDOW_MS);
+		db?.transaction(() => {
+			db.query("INSERT INTO client_spend (client, nanos, at) VALUES (?, ?, ?)").run(client, nanos, at);
+			db.query("DELETE FROM client_spend WHERE at <= ?").run(at - MAX_BUDGET_WINDOW_MS);
+		})();
 	}
 
 	/** Nanodollars `client` spent after `since`. */

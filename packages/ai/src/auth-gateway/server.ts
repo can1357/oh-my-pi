@@ -921,6 +921,9 @@ export interface AuthGatewayRouter {
 /** Why a scoped client cannot read `/v1/usage` or `/v1/credentials/check`: both cover every account the gateway holds. */
 const GATEWAY_WIDE_ROUTE = "client tokens cannot read gateway-wide usage or credential health";
 
+/** Paid routes whose cost no budget can count: speech wires report none, a video job settles after its submit. */
+const UNMETERED_ROUTES: Record<string, true> = { "/v1/audio/speech": true, "/v1/videos": true };
+
 /**
  * Route options for a request from scoped `client`. Its models narrow
  * `resolveModel` and `listModels`, so every route refuses a model outside them
@@ -954,7 +957,14 @@ export function createAuthGatewayRouter(hostOpts: AuthGatewayRouteOptions): Auth
 		const opts = client ? scopeRouteOptions(hostOpts, client) : hostOpts;
 		try {
 			// Every route that can spend is a POST; once a client's budget is used up, none starts.
-			const refusal = req.method === "POST" ? client?.budgetRefusal?.() : undefined;
+			if (req.method === "POST" && client?.budgeted && Object.hasOwn(UNMETERED_ROUTES, pathname)) {
+				return codedErrorResponse(
+					403,
+					"permission_error",
+					`Client ${client.name} has a spend budget, which ${pathname} cannot be counted against`,
+				);
+			}
+			const refusal = req.method === "POST" ? client?.budgetRefusal() : undefined;
 			if (refusal) {
 				const respond =
 					pathname === "/v1/spotlight"

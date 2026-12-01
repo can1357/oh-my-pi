@@ -95,11 +95,11 @@ export interface AuthGatewayClientScope {
 	 */
 	retain(): () => void;
 	/** Whether the client has budgets, which work that settles outside a request cannot be counted against. */
-	readonly budgeted?: boolean;
+	readonly budgeted: boolean;
 	/** Why the client may not start paid work now, when a budget is used up. */
-	budgetRefusal?(): { message: string; retryAfterSeconds: number } | undefined;
+	budgetRefusal(): { message: string; retryAfterSeconds: number } | undefined;
 	/** Count `usd` a settled request cost against the client's budgets. */
-	recordSpend?(usd: number): void;
+	recordSpend(usd: number): void;
 }
 
 const CLIENT_FIELDS: Record<string, true> = { tokenSha256: true, models: true, accounts: true, budgets: true };
@@ -330,24 +330,23 @@ class ClientScope implements AuthGatewayClientScope {
 		const nanos = Math.round(usd * 1e9);
 		if (!this.#ledger || !(nanos > 0)) return;
 		const now = Date.now();
-		const wasUsedUp = this.#budgets.map(budget => this.#usage(budget, now).freesAt !== undefined);
+		// The answer already went out: a ledger failure must neither fail it nor stop its usage report, only show.
 		try {
+			const wasUsedUp = this.#budgets.map(budget => this.#usage(budget, now).freesAt !== undefined);
 			this.#ledger.record(this.name, nanos, now);
-		} catch (error) {
-			// The answer already went out; a debit that cannot be written must at least show.
-			logger.error("auth-gateway client spend not recorded", { client: this.name, usd, error: String(error) });
-			return;
-		}
-		this.#budgets.forEach((budget, index) => {
-			const { spent, freesAt } = this.#usage(budget, now);
-			if (wasUsedUp[index] || freesAt === undefined) return;
-			logger.warn("auth-gateway client budget used up", {
-				client: this.name,
-				budget: `$${budget.budget.usd} per ${budget.budget.window}`,
-				spentUsd: spent / 1e9,
-				freesAt: new Date(freesAt).toISOString(),
+			this.#budgets.forEach((budget, index) => {
+				const { spent, freesAt } = this.#usage(budget, now);
+				if (wasUsedUp[index] || freesAt === undefined) return;
+				logger.warn("auth-gateway client budget used up", {
+					client: this.name,
+					budget: `$${budget.budget.usd} per ${budget.budget.window}`,
+					spentUsd: spent / 1e9,
+					freesAt: new Date(freesAt).toISOString(),
+				});
 			});
-		});
+		} catch (error) {
+			logger.error("auth-gateway client spend not recorded", { client: this.name, usd, error: String(error) });
+		}
 	}
 
 	/** Each budget with its spend and, while used up, when it frees. */

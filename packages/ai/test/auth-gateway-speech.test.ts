@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { hashAuthGatewayToken } from "@oh-my-pi/pi-ai/auth-gateway";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { type Gateway, startGateway } from "./helpers/tai7";
 
@@ -66,6 +67,25 @@ describe("auth-gateway speech", () => {
 		expect(gw.calls).toHaveLength(1);
 		expect(gw.calls[0]).toMatchObject(upstream);
 		expect(gw.calls[0].json).toEqual(upstream.json);
+	});
+
+	it("refuses speech to a client with a budget, since no speech wire reports a cost", async () => {
+		await gw.close();
+		gw = await startGateway({
+			keys: { deepinfra: "deepinfra-secret" },
+			models: [openaiSpeech],
+			clients: [
+				{ name: "guest", tokenSha256: hashAuthGatewayToken("guest-token"), budgets: [{ usd: 5, window: "1h" }] },
+			],
+			upstream: () => new Response(AUDIO, { headers: { "Content-Type": "application/octet-stream" } }),
+		});
+		const refused = await gw.post(
+			"/v1/audio/speech",
+			{ model: openaiSpeech.id, input: "Free speech?", voice: "sky" },
+			{ Authorization: "Bearer guest-token" },
+		);
+		expect(refused.status).toBe(403);
+		expect(gw.calls).toHaveLength(0);
 	});
 
 	it.each([
