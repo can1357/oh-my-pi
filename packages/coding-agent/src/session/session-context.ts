@@ -16,6 +16,7 @@ import {
 } from "@oh-my-pi/pi-ai";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import * as prompt from "@oh-my-pi/pi-utils/prompt";
 import {
 	createBranchSummaryMessage,
 	createCompactionSummaryMessage,
@@ -30,6 +31,7 @@ import {
 	VIBE_MODE_CONTEXT_MESSAGE_TYPE,
 } from "./messages";
 import { CONTEXT_NOTES_ENTRY_TYPE, getContextNotes, renderContextNotes } from "./context-notes";
+import retainedPromptsTemplate from "../prompts/system/retained-prompts.md" with { type: "text" };
 import {
 	type CompactionEntry,
 	type CustomMessageEntry,
@@ -257,6 +259,7 @@ export const retainedPromptBlocks = new WeakSet<TextContent>();
  * under the V2 retained-message token budget (~4 characters per token). A prompt
  * that the archive's text edges also show verbatim can appear twice: matching it
  * against the serialized edges would need the serializer's exact section bounds.
+ * The prompts render through retained-prompts.md, which labels them as user instructions and marks a cut.
  */
 function retainedUserTextBlocks(
 	path: readonly SessionEntry[],
@@ -266,7 +269,8 @@ function retainedUserTextBlocks(
 ): TextContent[] {
 	const kept: string[] = [];
 	let remaining = maxTokens;
-	for (let i = end - 1; i >= start && remaining > 0; i--) {
+	let truncated = false;
+	for (let i = end - 1; i >= start; i--) {
 		const entry = path[i];
 		const message =
 			entry.type === "message"
@@ -276,6 +280,10 @@ function retainedUserTextBlocks(
 					: undefined;
 		const text = message ? userWrittenText(message)?.trim() : undefined;
 		if (!text) continue;
+		if (remaining <= 0) {
+			truncated = true;
+			break;
+		}
 		const tokens = Math.ceil(text.length / 4);
 		if (tokens <= remaining) {
 			kept.push(text);
@@ -287,9 +295,13 @@ function retainedUserTextBlocks(
 		const unit = text.charCodeAt(cut - 1);
 		kept.push(text.slice(0, unit >= 0xd800 && unit <= 0xdbff ? cut - 1 : cut));
 		remaining = 0;
+		truncated = true;
 	}
 	if (kept.length === 0) return [];
-	const block: TextContent = { type: "text", text: kept.reverse().join("\n\n") };
+	const block: TextContent = {
+		type: "text",
+		text: prompt.render(retainedPromptsTemplate, { prompts: kept.reverse(), truncated }),
+	};
 	retainedPromptBlocks.add(block);
 	return [block];
 }
