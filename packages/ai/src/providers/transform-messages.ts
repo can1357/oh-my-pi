@@ -2,8 +2,10 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { carriesReasoning } from "@oh-my-pi/pi-catalog/compat/reasoning-carry";
 import { classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
+import { preferredDialect } from "@oh-my-pi/pi-catalog/identity";
 import type { ResolvedOpenAICompat } from "@oh-my-pi/pi-catalog/types";
 import { renderDemotedThinking } from "../dialect/demotion";
+import { ThinkingInbandScanner } from "../dialect/thinking";
 import type {
 	Api,
 	AssistantMessage,
@@ -11,12 +13,14 @@ import type {
 	KnownApi,
 	Message,
 	Model,
+	TextContent,
 	Tool,
 	ToolCall,
 	ToolResultMessage,
 	UserMessage,
 } from "../types";
 import {
+	type DemotedThinkingCarrier,
 	isDemotedThinking,
 	kCarriedReasoning,
 	kDemotedThinking,
@@ -709,6 +713,65 @@ function targetReplaysPlaintextReasoning(model: Model, compat: Model["compat"]):
 	}
 }
 
+/** Every reasoning idiom {@link ThinkingInbandScanner} heals opens with one of these characters. */
+const LEADING_REASONING_OPENER = /^\s*[<`]/;
+
+/**
+ * The text block demoted reasoning becomes. One shape for every demotion site:
+ * `isDemotedThinking` counting, the final-block `trimEnd()` and the completions
+ * flatten separator all rely on it.
+ */
+function demotedThinkingBlock(model: Model, thinking: string): TextContent & DemotedThinkingCarrier {
+	return { type: "text", text: renderDemotedThinking(model.id, thinking), [kDemotedThinking]: thinking };
+}
+
+/**
+ * Split reasoning another model wrote into its visible text (`<think>…</think>`
+ * or another idiom {@link ThinkingInbandScanner} heals) into demoted-thinking
+ * blocks. Official OpenAI / Codex streams skip live healing, so such spans are
+ * stored as plain text. Replayed to an Anthropic-dialect target unsplit, they
+ * reach Claude's `reasoning_extraction` classifier and survive the
+ * `omitDemotedReasoning` retry; marked as demoted, they are counted and omitted
+ * like any other foreign reasoning.
+ *
+ * Only the leading run of reasoning spans is split, and only when it closes:
+ * a block that opens with prose, leaves a tag span open, or opens another span
+ * after its visible answer began stays as written (`undefined`). An unclosed
+ * ` ```thinking ` fence runs to the end of the block, as the live healer reads it.
+ */
+function splitInbandThinking(text: string, model: Model): (TextContent & DemotedThinkingCarrier)[] | undefined {
+	if (!LEADING_REASONING_OPENER.test(text)) return undefined;
+	const scanner = new ThinkingInbandScanner();
+	const blocks: (TextContent & DemotedThinkingCarrier)[] = [];
+	let visible = "";
+	let open = false;
+	let split = false;
+	let visibleSeen = false;
+	const pushVisible = (): void => {
+		if (visible.trim().length > 0) blocks.push({ type: "text", text: visible });
+		visible = "";
+	};
+	for (const event of [...scanner.feed(text), ...scanner.flush()]) {
+		if (event.type === "text") {
+			visibleSeen ||= event.text.trim().length > 0;
+			visible += event.text;
+		} else if (event.type === "thinkingStart") {
+			// Only the leading run of spans is reasoning; a span after visible text is quoted prose.
+			if (visibleSeen) return undefined;
+			open = true;
+		} else if (event.type === "thinkingEnd") {
+			open = false;
+			split = true;
+			pushVisible();
+			if (event.thinking.trim().length === 0) continue;
+			blocks.push(demotedThinkingBlock(model, event.thinking));
+		}
+	}
+	if (!split || open) return undefined;
+	pushVisible();
+	return blocks;
+}
+
 function fallbackAnthropicToolCallId(originalId: string): string {
 	return `toolu_${Bun.hash(originalId).toString(36)}`;
 }
@@ -1008,6 +1071,10 @@ export function transformMessages<TApi extends Api>(
 		}
 	}
 	const targetHasReasoningSlot = targetReplaysPlaintextReasoning(model, targetCompat);
+	// Claude reads another model's reasoning only as demoted text, which the
+	// `omitDemotedReasoning` retry can leave out; reasoning the other model wrote
+	// into its visible text must be marked the same way.
+	const splitsInbandThinking = preferredDialect(model.id) === "anthropic";
 	// Origin-scope sets, accumulated by the normalization map itself (below) so
 	// the scope needs no second transcript walk. Only read via `.has`, so
 	// iteration order is inert.
@@ -1293,11 +1360,7 @@ export function transformMessages<TApi extends Api>(
 					// stay byte-identical. A separator baked into the block text would
 					// leak to non-flattening targets: Anthropic/Bedrock reject a
 					// terminal assistant message whose text ends with whitespace.
-					return {
-						type: "text" as const,
-						text: renderDemotedThinking(model.id, sanitized.thinking),
-						[kDemotedThinking]: sanitized.thinking,
-					};
+					return demotedThinkingBlock(model, sanitized.thinking);
 				}
 
 				if (block.type === "redactedThinking") {
@@ -1354,6 +1417,10 @@ export function transformMessages<TApi extends Api>(
 
 				if (block.type === "text") {
 					if (isSameModel) return block;
+					if (splitsInbandThinking) {
+						const split = splitInbandThinking(block.text, model);
+						if (split) return split;
+					}
 					return {
 						type: "text" as const,
 						text: block.text,

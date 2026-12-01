@@ -165,4 +165,23 @@ describe("resolveEquivalentPath", () => {
 			fs.rmSync(temp, { recursive: true, force: true });
 		}
 	});
+
+	it("expands Windows 8.3 aliases of existing paths, including the ancestor of a missing one", () => {
+		const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "omp-dirs-83-")));
+		try {
+			const shortTemp = path.join(temp, "ADMINI~1", "Temp");
+			const longTemp = path.join(temp, "Administrator", "Temp");
+			fs.mkdirSync(shortTemp, { recursive: true });
+			// GetLongPathNameW stand-in: the alias exists on disk here, so realpath keeps its spelling.
+			spyOn(nativePath, "expandWindowsLongPath").mockImplementation(input =>
+				input.replaceAll("ADMINI~1", "Administrator"),
+			);
+			expect(resolveEquivalentPath(shortTemp)).toBe(longTemp);
+			expect(resolveEquivalentPath(path.join(shortTemp, "sub", "new.ts"), { throughMissing: true })).toBe(
+				path.join(longTemp, "sub", "new.ts"),
+			);
+		} finally {
+			fs.rmSync(temp, { recursive: true, force: true });
+		}
+	});
 });

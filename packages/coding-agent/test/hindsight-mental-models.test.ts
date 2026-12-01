@@ -55,6 +55,16 @@ describe("resolveSeedsForScope", () => {
 	});
 });
 
+describe("resolveSeedsForScope maxTokens", () => {
+	const scope: BankScope = { bankId: "omp-myproj" };
+
+	it("applies hindsight.mentalModelMaxTokens to every seed", () => {
+		const seeds = resolveSeedsForScope(scope, "per-project", 6000);
+		expect(seeds.length).toBeGreaterThan(0);
+		expect(seeds.every(seed => seed.maxTokens === 6000)).toBe(true);
+	});
+});
+
 describe("ensureMentalModels", () => {
 	it("creates missing seeds without replacing operator-edited models", async () => {
 		const existing = mental("user-preferences", "", { name: "Edited", source_query: "old query", tags: ["legacy"] });
