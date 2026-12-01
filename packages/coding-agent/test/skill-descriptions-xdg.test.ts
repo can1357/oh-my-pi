@@ -1,21 +1,28 @@
+import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import * as agentCore from "@oh-my-pi/pi-agent-core";
+import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { __resetProfileSnapshotForTests, getAgentDir, Snowflake, setAgentDir } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../src/config/auxiliary-model-policy";
 import { ModelRegistry } from "../src/config/model-registry";
 import { resolveRoleChain, resolveRoleSelection } from "../src/config/model-resolver";
 import { cfgDisabledProviders } from "../src/config/model-settings";
 import { Settings } from "../src/config/settings";
+import { type DownloadActivity, onDownloadActivity } from "../src/downloads/activity";
 import {
 	createSkillDescriptionCompressor,
 	previewSkillDescription,
+	RoutingHintCatalog,
+	type RoutingHintRequest,
 	SkillDescriptionStore,
+	type SkillDescriptionCompressor,
 } from "../src/extensibility/skill-descriptions";
 import type { AuthStorage } from "../src/session/auth-storage";
 import { CostCapError, type CostGateApi } from "../src/session/cost-gate";
-import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { createAssistantMessage, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 const ENV_KEYS = ["PI_CONFIG_DIR", "PI_CODING_AGENT_DIR", "XDG_DATA_HOME"] as const;
 
@@ -77,6 +84,311 @@ describe.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
 		});
 	},
 );
+
+describe("routing hint failure caching and shutdown", () => {
+	let tempDir: string;
+	const authStorages: AuthStorage[] = [];
+	const description =
+		"Use when planning or reviewing multi-step data migrations across services, checking rollout dependencies, preserving data consistency, and preparing safe rollback procedures.";
+	const compressed = "Use for planning and reviewing data migrations.";
+	const ACTIVITY = "Optimizing MCP: migrations";
+
+	beforeEach(async () => {
+		tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "omp-routing-hint-failures-"));
+	});
+
+	afterEach(async () => {
+		vi.restoreAllMocks();
+		for (const storage of authStorages.splice(0)) storage.close();
+		await fs.promises.rm(tempDir, { recursive: true, force: true });
+	});
+
+	function request(name = "migrations", text = description, activity?: string): RoutingHintRequest {
+		return {
+			key: `hint:${name}:${text}`,
+			name,
+			description: text,
+			placeholder: previewSkillDescription(text),
+			activity,
+			render: () => `Condense ${name}: ${text}`,
+		};
+	}
+
+	function storedDescriptions(dbPath: string): string[] {
+		using db = new Database(dbPath, { readonly: true });
+		return db
+			.query<{ description: string }, []>("SELECT description FROM skill_descriptions ORDER BY description")
+			.all()
+			.map(row => row.description);
+	}
+
+	function fast(
+		compress: SkillDescriptionCompressor["compress"],
+		model: string | undefined = "test/fast",
+	): SkillDescriptionCompressor {
+		return { modelKey: () => model, compress };
+	}
+
+	function modelCompressor(stopReason: AssistantMessage["stopReason"]): SkillDescriptionCompressor {
+		const authStorage = createInMemoryAuthStorage();
+		authStorages.push(authStorage);
+		authStorage.keys.setRuntime("anthropic", "test-key");
+		const settings = Settings.isolated({ modelRoles: { smol: "anthropic/claude-sonnet-4-5" } });
+		const registry = new ModelRegistry(authStorage, path.join(tempDir, "models.yml"), { settings });
+		vi.spyOn(agentCore, "instrumentedCompleteSimple").mockResolvedValue({
+			...createAssistantMessage(compressed),
+			stopReason,
+		});
+		const compressor = createSkillDescriptionCompressor(registry, settings);
+		vi.spyOn(compressor, "compress");
+		return compressor;
+	}
+
+	const openStore = () => SkillDescriptionStore.open(path.join(tempDir, "cache.db"));
+
+	async function hintsSettled(catalog: RoutingHintCatalog, requests: RoutingHintRequest[]) {
+		const hints = catalog.hints(requests);
+		await catalog.waitForPending();
+		return hints;
+	}
+
+	it.each([
+		["too long", () => fast(async () => "x".repeat(161)), undefined],
+		["multiple lines", () => fast(async () => "Bad\nanswer"), undefined],
+		["length stop", () => modelCompressor("length"), undefined],
+		["new model", () => fast(async () => "Bad\nanswer"), "model"],
+		["edited hint", () => fast(async () => "Bad\nanswer"), "skill"],
+	] as const)("caches unusable answers by hint and model (%s)", async (_label, invalid, changed) => {
+		using store = openStore();
+		const entry = request();
+		const compressor = invalid();
+		await hintsSettled(new RoutingHintCatalog({ store, compress: compressor }), [entry]);
+		const retry = vi.fn(async () => compressed);
+		const next = changed === "skill" ? request("migrations", `${description} Also inspect indexes.`) : entry;
+		const nextCompressor = {
+			modelKey: changed === "model" ? () => "test/new" : compressor.modelKey,
+			compress: retry,
+		};
+		const catalog = new RoutingHintCatalog({ store, compress: nextCompressor });
+		expect((await hintsSettled(catalog, [next]))[0]).toBe(next.placeholder);
+		expect(retry).toHaveBeenCalledTimes(changed ? 1 : 0);
+		expect(new RoutingHintCatalog({ store }).hints([next])[0]).toBe(
+			changed ? compressed : next.placeholder,
+		);
+	});
+
+	it("stores answers over the word target that fit the character budget", async () => {
+		using store = openStore();
+		const entry = request();
+		const answer =
+			"Use for planning, reviewing, or rolling back multi-service data migrations; not for schema-only changes.";
+		await hintsSettled(new RoutingHintCatalog({ store, compress: fast(async () => answer) }), [entry]);
+		expect(new RoutingHintCatalog({ store }).hints([entry])[0]).toBe(answer);
+	});
+
+	it.each(["transport", "error", "aborted"] as const)(
+		"leaves a %s failure uncached for the next session",
+		async reason => {
+			using store = openStore();
+			const entry = request();
+			const compressor =
+				reason === "transport"
+					? fast(async () => {
+							throw new Error("connection reset");
+						})
+					: modelCompressor(reason);
+			await hintsSettled(new RoutingHintCatalog({ store, compress: compressor }), [entry]);
+			expect(storedDescriptions(store.path)).toEqual([]);
+			const retry = vi.fn(async () => compressed);
+			await hintsSettled(
+				new RoutingHintCatalog({ store, compress: { modelKey: compressor.modelKey, compress: retry } }),
+				[entry],
+			);
+			expect(retry).toHaveBeenCalledTimes(1);
+			expect(storedDescriptions(store.path)).toEqual([compressed]);
+		},
+	);
+
+	it("resolves the compression model once for every hint a render leaves uncached", async () => {
+		using store = openStore();
+		const entries = Array.from({ length: 5 }, (_, index) => request(`migrations-${index}`));
+		const first = new RoutingHintCatalog({ store, compress: fast(async () => "Bad\nanswer") });
+		first.hints(entries);
+		await first.waitForPending();
+
+		const modelKey = vi.fn(() => "test/fast");
+		const retry = vi.fn(async () => compressed);
+		const second = new RoutingHintCatalog({ store, compress: { modelKey, compress: retry } });
+		second.hints(entries);
+		await second.waitForPending();
+		expect(modelKey).toHaveBeenCalledTimes(1);
+		expect(retry).toHaveBeenCalledTimes(0);
+	});
+
+	it("holds deferred compression until started, then compresses later renders immediately", async () => {
+		using store = openStore();
+		const held = request("held");
+		const later = request("later");
+		const modelKey = vi.fn(() => "test/fast");
+		const compress = vi.fn<SkillDescriptionCompressor["compress"]>(async () => compressed);
+		const catalog = new RoutingHintCatalog({ store, compress: { modelKey, compress }, deferCompression: true });
+		catalog.hints([held]);
+		await catalog.waitForPending();
+		expect(modelKey).toHaveBeenCalledTimes(0);
+		expect(compress).toHaveBeenCalledTimes(0);
+
+		catalog.startCompression();
+		await catalog.waitForPending();
+		catalog.hints([later]);
+		await catalog.waitForPending();
+		expect(compress.mock.calls.map(([name]) => name)).toEqual(["held", "later"]);
+		expect(storedDescriptions(store.path)).toEqual([compressed, compressed]);
+	});
+
+	it.each([
+		[1, false],
+		[5, false],
+		[1, true],
+	] as const)(
+		"closes with %i scheduled hints (in-flight reply hangs: %s)",
+		async (count, hangs) => {
+			const store = openStore();
+			const started = Promise.withResolvers<void>();
+			const reply = Promise.withResolvers<string>();
+			const called: string[] = [];
+			const active = Math.min(4, count);
+			const catalog = new RoutingHintCatalog({
+				store,
+				compress: fast(async name => {
+					called.push(name);
+					if (called.length === active) started.resolve();
+					return reply.promise;
+				}),
+			});
+			const entries = Array.from({ length: count }, (_, index) => request(`migrations-${index}`));
+			catalog.hints(entries);
+			await started.promise;
+			let closed = false;
+			const beforeClose = performance.now();
+			const closing = Promise.resolve(store.close()).then(() => {
+				closed = true;
+			});
+			await Promise.resolve();
+			expect(closed).toBe(false);
+			if (!hangs) reply.resolve(compressed);
+			await closing;
+			if (hangs) expect(performance.now() - beforeClose).toBeLessThan(5_000);
+			reply.resolve(compressed);
+			await catalog.waitForPending();
+			using reopened = SkillDescriptionStore.open(store.path);
+			expect(called).toEqual(entries.slice(0, active).map(entry => entry.name));
+			expect(storedDescriptions(reopened.path)).toEqual(hangs ? [] : Array(active).fill(compressed));
+		},
+		6_000,
+	);
+
+	it("counts only the hints it sends to the model in the Optimizing MCP activity", async () => {
+		using store = openStore();
+		const cached = request("cached");
+		const warm = new RoutingHintCatalog({ store, compress: fast(async () => compressed) });
+		warm.hints([cached]);
+		await warm.waitForPending();
+
+		const seen: DownloadActivity[] = [];
+		const stop = onDownloadActivity(activity => seen.push(activity));
+		try {
+			const modelless = new RoutingHintCatalog({
+				store,
+				compress: { modelKey: () => undefined, compress: async () => compressed },
+			});
+			modelless.hints([request("first", description, ACTIVITY)]);
+			await modelless.waitForPending();
+			expect(seen).toEqual([]);
+
+			const asked = Promise.withResolvers<void>();
+			const reply = Promise.withResolvers<string>();
+			let requests = 0;
+			const catalog = new RoutingHintCatalog({
+				store,
+				compress: fast(async () => {
+					if (++requests === 2) asked.resolve();
+					return reply.promise;
+				}),
+			});
+			catalog.hints([
+				request("cached", description, ACTIVITY),
+				request("first", description, ACTIVITY),
+				request("second", description, ACTIVITY),
+			]);
+			await asked.promise;
+			expect(seen.at(-1)).toMatchObject({
+				label: ACTIVITY,
+				unit: "steps",
+				loaded: 0,
+				total: 2,
+				state: "running",
+			});
+
+			reply.resolve(compressed);
+			await catalog.waitForPending();
+			expect(seen.at(-1)).toMatchObject({ label: ACTIVITY, state: "done" });
+		} finally {
+			stop();
+		}
+	});
+
+	it("does not ask the model for a hint another process stored while it waited for the lock", async () => {
+		using store = openStore();
+		const entry = request();
+		const elsewhere = "Use for migrations, as another process condensed it.";
+		let released = 0;
+		const compress = vi.fn<SkillDescriptionCompressor["compress"]>(async () => compressed);
+		const catalog = new RoutingHintCatalog({
+			store,
+			compress: fast(compress),
+			// The process that held the lock stored its answer before letting go.
+			lock: async job => {
+				store.put(job.slice(store.path.length + 1), elsewhere);
+				return () => {
+					released++;
+				};
+			},
+		});
+		catalog.hints([entry]);
+		await catalog.waitForPending();
+
+		expect(compress).toHaveBeenCalledTimes(0);
+		expect(released).toBe(1);
+		expect(new RoutingHintCatalog({ store }).hints([entry])[0]).toBe(elsewhere);
+	});
+
+	it("releases the lock and reports why the Optimizing MCP activity failed", async () => {
+		using store = openStore();
+		const seen: DownloadActivity[] = [];
+		const stop = onDownloadActivity(activity => seen.push(activity));
+		const release = vi.fn();
+		try {
+			const catalog = new RoutingHintCatalog({
+				store,
+				lock: async () => release,
+				compress: fast(async () => {
+					throw new Error("connection reset");
+				}),
+			});
+			catalog.hints([request("migrations", description, ACTIVITY)]);
+			await catalog.waitForPending();
+
+			expect(release).toHaveBeenCalledTimes(1);
+			expect(seen.at(-1)).toMatchObject({
+				label: ACTIVITY,
+				state: "failed",
+				error: "connection reset",
+			});
+		} finally {
+			stop();
+		}
+	});
+});
 
 describe("previewSkillDescription", () => {
 	it("keeps the budget for CJK text whose only space comes early (#17070)", () => {
