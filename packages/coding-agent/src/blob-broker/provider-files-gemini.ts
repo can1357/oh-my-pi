@@ -154,7 +154,7 @@ export function createGeminiProviderFileClient(
 	return {
 		provider: "google",
 		async upload(request: ProviderFileUploadRequest): Promise<ProviderFileHandle> {
-			const byteLength = request.bytes.byteLength;
+			const byteLength = request.bytes instanceof Blob ? request.bytes.size : request.bytes.byteLength;
 			let startResponse: Response;
 			try {
 				startResponse = await fetchImpl(GEMINI_FILES_UPLOAD_URL, {

@@ -301,7 +301,7 @@ async function staticVideoPart(
 			}
 			const bytes = reencode
 				? await transcodeVideoForInline(source.absolutePath, source.range, FILES_API_MAX_BYTES, signal)
-				: await Bun.file(source.absolutePath).bytes();
+				: Bun.file(source.absolutePath);
 			const mimeType = reencode ? "video/mp4" : nativeMime;
 			const handle = await files.upload({ bytes, mimeType, signal });
 			cleanup.push(() => files.delete(handle));
@@ -508,10 +508,10 @@ async function askAgentic(
 				"Video exceeds the 2 GB Files API limit. Ask about a clip range instead (e.g. clip.mp4:10m-15m?q=...).",
 			);
 		}
-		let bytes: Uint8Array;
+		let bytes: Uint8Array | Blob;
 		try {
 			bytes = nativeMime
-				? await Bun.file(source.absolutePath).bytes()
+				? Bun.file(source.absolutePath)
 				: await transcodeVideoForInline(source.absolutePath, undefined, FILES_API_MAX_BYTES, signal);
 		} catch (error) {
 			if (error instanceof VideoError) throw new ToolError(error.message);

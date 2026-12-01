@@ -10,8 +10,8 @@ export type ProviderFileProvider = "openai" | "anthropic" | "google";
 
 /** Immutable bytes supplied to a provider-native file client. */
 export interface ProviderFileUploadRequest {
-	/** Raw file bytes. */
-	readonly bytes: Uint8Array;
+	/** Raw file bytes, or a Blob (e.g. `Bun.file(path)`) streamed without buffering. */
+	readonly bytes: Uint8Array | Blob;
 	/** Internet media type sent with the upload. */
 	readonly mimeType: string;
 	/** Preferred provider-visible filename. */
