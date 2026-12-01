@@ -14,6 +14,7 @@ import {
 	ThemeController,
 	type ThemeLoadError,
 } from "@oh-my-pi/pi-tui/theme/index";
+import { detectTerminal } from "../../src/driver/caps/detect";
 
 const TRUECOLOR_DARK = {
 	truecolor: true,
@@ -89,6 +90,13 @@ describe("ThemeController", () => {
 		// Unchanged capabilities publish nothing.
 		await themes.applyCapabilities(PALETTE_DARK);
 		expect(published).toHaveLength(2);
+	});
+
+	it("renders typo marks with a colored curly underline in Rex", async () => {
+		const themes = controller();
+		const { capabilities } = detectTerminal({ TERM_PROGRAM: "rex" }, { platform: "darwin" });
+		await themes.applyCapabilities(capabilities);
+		expect(published.at(-1)!.style("typo", "x")).toMatch(/^\x1b\[4:3m\x1b\[58:2::/u);
 	});
 
 	it("re-resolves symbols when the terminal's emoji support changes", async () => {

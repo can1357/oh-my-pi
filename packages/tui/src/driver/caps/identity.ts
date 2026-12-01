@@ -126,7 +126,7 @@ export const TERMINAL_PROFILES: Readonly<Record<TerminalId, TerminalProfile>> = 
 	otty: profile("otty", "kitty", true, true, false, "osc99"),
 	// rio parses OSC 9/777, but Windows silently drops its unpackaged toast; BEL keeps the D-Bus fallback on Linux.
 	rio: profile("rio", "kitty", true, true, false, "bell", { emojiVs16: "wide" }),
-	rex: profile("rex", "kitty", true, true, false, "bell"),
+	rex: profile("rex", "kitty", true, true, false, "osc9", { styledUnderlines: true }),
 	tern: profile("tern", "kitty", true, true, true, "osc99"),
 	// Built on libghostty: wide jamo; clears OSC 9;4 progress after 15 s without an update.
 	monstar: profile("monstar", "kitty", true, true, true, "osc9", {
