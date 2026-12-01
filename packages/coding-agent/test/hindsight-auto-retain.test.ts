@@ -64,12 +64,14 @@ function makeHarness(overrides: Partial<HindsightConfig> = {}, aliasOf?: Hindsig
 	};
 	for (let i = 0; i < priorTurns; i++) addTurn();
 	const listeners = new Set<(event: AgentSessionEvent) => void>();
+	let owner: HindsightSessionState | undefined;
 	const session = {
 		sessionManager: { getEntries: () => entries },
 		subscribe(listener: (event: AgentSessionEvent) => void) {
 			listeners.add(listener);
 			return () => listeners.delete(listener);
 		},
+		getHindsightSessionState: () => owner,
 		emitNotice: () => {},
 	} as object as AgentSession;
 	const client = new GatedHindsightApi();
@@ -82,6 +84,7 @@ function makeHarness(overrides: Partial<HindsightConfig> = {}, aliasOf?: Hindsig
 		session,
 		banksSet: new Set<string>(),
 	});
+	owner = state;
 	const flush = vi.spyOn(state.retainQueue, "flush").mockResolvedValue();
 	state.attachSessionListeners();
 	return {
@@ -89,6 +92,11 @@ function makeHarness(overrides: Partial<HindsightConfig> = {}, aliasOf?: Hindsig
 		state,
 		flush,
 		addTurn,
+		/** What `AgentSession` dispose does before the run drains and it asks for the final retain. */
+		detach() {
+			owner = undefined;
+			state.dispose();
+		},
 		emit(event: AgentSessionEvent) {
 			for (const listener of listeners) listener(event);
 		},
@@ -195,6 +203,20 @@ describe("Hindsight retain at session end", () => {
 		// Nothing new since: a second request sends nothing.
 		await h.state.retainRemainingTurns();
 		expect(h.client.calls).toHaveLength(1);
+	});
+
+	it("still retains after the session detached and disposed the state", async () => {
+		// With N = 1 an attached listener would retain on agent_end; detached, only the final request does.
+		const h = makeHarness({ retainEveryNTurns: 1 });
+		h.addTurn();
+		h.detach();
+		h.emit(agentEnd);
+		await settle();
+		expect(h.client.calls).toHaveLength(0);
+
+		await h.state.retainRemainingTurns();
+		expect(h.client.calls).toHaveLength(1);
+		expect(h.client.calls[0].transcript).toContain("question 1");
 	});
 
 	it("retains the turns after the last auto-retain into the same document", async () => {
