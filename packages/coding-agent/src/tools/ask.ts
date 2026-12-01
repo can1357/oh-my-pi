@@ -638,6 +638,7 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails> {
 				prompt.render(askResultTemplate, {
 					interrupted: true,
 					json: JSON.stringify(given.data, null, 2),
+					cardDeck: cards.length > 0,
 					notes: notes?.length ? notes : undefined,
 				}),
 			);
@@ -706,6 +707,7 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails> {
 		const text = prompt.render(askResultTemplate, {
 			timedOut: answered.timedOut,
 			json: JSON.stringify(answered.data, null, 2),
+			cardDeck: cards.length > 0,
 			notes: notes && resultNotes.map(note => ({ ...note, text: note.text.replace(/\s+/g, " ").trim() })),
 		});
 		const imageBlocks = await this.#answerImageBlocks(answerImages, signal);

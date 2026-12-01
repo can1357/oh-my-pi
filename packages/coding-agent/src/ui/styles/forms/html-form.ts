@@ -227,7 +227,7 @@ function paintEditorRow(theme: Theme, text: string, row: EditorRow, caret: numbe
  * Add an editor, its caret drawn when `draw`; returns the row after its caret for viewport anchoring and the caret's
  * row and cell in `lines`.
  */
-function appendWrappedEditorRows(
+export function appendWrappedEditorRows(
 	lines: string[],
 	theme: Theme,
 	line: LineState,
@@ -737,7 +737,7 @@ function buildColumn(
 const NOTE_CONTROL = /[\r\t]/g;
 
 /** Prepare a caret-relative excerpt once per paint, without changing the draft or its offsets. */
-function noteDisplayLine({ text, cursor }: LineState): NoteDisplayLine {
+export function noteDisplayLine({ text, cursor }: LineState): NoteDisplayLine {
 	if (text.length <= NOTE_LAYOUT_LIMIT)
 		return { text: text.replace(NOTE_CONTROL, " "), cursor, omittedBefore: false, omittedAfter: false };
 

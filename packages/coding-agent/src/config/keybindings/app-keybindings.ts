@@ -150,7 +150,7 @@ export const KEYBINDINGS = {
 	"app.ask.note": {
 		// Dropdowns keep printable keys for type-ahead, so they take the first non-printable key.
 		defaultKeys: ["n", "alt+n"],
-		description: "Add or edit a note on the highlighted ask option",
+		description: "Add or edit a note on the highlighted ask option or swipe card",
 	},
 	"app.approval.approve": {
 		// A chord, not Enter: an Enter typed for the composer as the prompt appears must not approve.

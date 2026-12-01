@@ -194,11 +194,11 @@ export type {
 import type { HtmlFormData, OptionNote } from "../../tools/html-form/data";
 export type { HtmlFormData, HtmlFormValue, OptionNote } from "../../tools/html-form/data";
 
-/** A submitted {@link ExtensionUIContext.formDialog}: form values and optional notes on selected options. */
+/** A submitted {@link ExtensionUIContext.formDialog}: form values and optional notes. */
 export interface ExtensionFormDialogResult {
 	data: HtmlFormData;
 	/**
-	 * Notes on selected options, separate from `data`. Only the interactive form
+	 * Notes on selected options or swipe cards, separate from `data`. Only the interactive
 	 * dialog collects them; ACP elicitation and field-by-field hosts never do.
 	 */
 	notes?: OptionNote[];
@@ -244,7 +244,7 @@ export interface ExtensionUIDialogOptions {
 	onTimeoutReset?: () => void;
 	/**
 	 * Form dialogs: invoked when `signal` closes the form before a submit (a message the user sent
-	 * instead), with the answers the user changed from the form's defaults and their option notes.
+	 * instead), with the answers the user changed from the form's defaults and their saved notes.
 	 */
 	onAbandon?: (given: ExtensionFormDialogResult) => void;
 	/**

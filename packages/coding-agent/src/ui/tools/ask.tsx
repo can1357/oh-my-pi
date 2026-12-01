@@ -103,7 +103,7 @@ function detailsNotes(details: AskDetails | undefined): OptionNote[] {
 			typeof name === "string" &&
 			typeof question === "string" &&
 			typeof option === "string" &&
-			typeof value === "string" &&
+			(value === undefined || typeof value === "string" || typeof value === "boolean") &&
 			typeof text === "string"
 		)
 			notes.push({ name, question, option, value, text });

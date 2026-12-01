@@ -17,12 +17,12 @@ import { truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { hexToRgb } from "@oh-my-pi/pi-utils/color";
 import { type MediaState, pictureRowLimit } from "../../forms/html-form/media";
-import type { Decision, SwipeDeckModel, Verdict } from "../../forms/html-form/swipe-model";
+import { type Decision, deckNoteKeys, type SwipeDeckModel, type Verdict } from "../../forms/html-form/swipe-model";
 import { actionKey, formatKeyHint } from "../../keys/hints";
 import { defineAskCardLook } from "../panels/ask-dialog";
 import { boxRows, termOf } from "../panels/common";
 import { CardCanvas, type Face, type Pose, type Surface } from "./card-raster";
-import { blockLines, hiddenAskRow, styled } from "./html-form";
+import { appendWrappedEditorRows, blockLines, hiddenAskRow, noteDisplayLine, styled } from "./html-form";
 import {
 	type CardLayout,
 	cardFace,
@@ -48,6 +48,8 @@ export type SwipeDeckLook = {
 	readonly skipNotice?: string;
 	/** Countdown left (ms), when one runs. */
 	readonly remaining?: number;
+	/** Whether the terminal's cursor marks the note's caret. */
+	readonly terminalCursor?: boolean;
 };
 
 const HEIGHT_RATIO = 0.7;
@@ -74,13 +76,18 @@ const COLOR: Record<Verdict, string> = { yes: "success", no: "error", skip: "mut
 /** Glyph of each verdict, as its button shows it. */
 const GLYPH: Record<Verdict, string> = { yes: "♥", no: "✕", skip: "↑" };
 
+export const NOTE_EDIT_HINT = "Enter saves · blank removes · Esc discards changes";
+
 /** The keys deciding the top card (sending once every card is decided) and undoing the last verdict. */
 function deckKeys(model: SwipeDeckModel): string[] {
+	if (model.note()) return [NOTE_EDIT_HINT];
 	const top = model.cards[model.current()];
 	const keys = top
 		? [`${formatKeyHint("left")} ${top.no}`, `${formatKeyHint("right")} ${top.yes}`, `${formatKeyHint("up")} skip`]
 		: [`${formatKeyHint("enter")} send`];
 	if (model.current() > 0) keys.push(`${formatKeyHint("backspace")} undo`);
+	const [noteKey] = top ? deckNoteKeys() : [];
+	if (noteKey) keys.push(`${formatKeyHint(noteKey)} note`);
 	return keys;
 }
 
@@ -89,6 +96,7 @@ function deckKeys(model: SwipeDeckModel): string[] {
  * card (or sending), undo, the composer and hiding.
  */
 export function swipeDeckKeyHints(model: SwipeDeckModel): string {
+	if (model.note() && !model.hidden()) return NOTE_EDIT_HINT;
 	const hide = actionKey("app.ask.hide");
 	const composer = `${actionKey("tui.select.cancel")} composer${hide ? ` · ${hide} hide` : ""}`;
 	return [...deckKeys(model), composer].join(" · ");
@@ -338,13 +346,38 @@ function paintSwipeDeck(node: UiNode, cx: PaintContext): Block {
 	const limit = Math.max(1, Math.min(Math.floor(terminalRows * HEIGHT_RATIO), cx.height ?? Infinity) - CHROME_ROWS);
 	const pictureRows = pictureRowLimit(terminalRows);
 	const above = [lastVerdictRow(theme, model, inner)];
+	const draft = model.note();
+	const saved = model.noteOf(index);
+	const noteRows: string[] = [];
+	const focused = model.focused() && cx.focused(node);
+	let caret: { row: number; col: number } | undefined;
+	if (draft) {
+		const editor: string[] = [];
+		const { caret: position } = appendWrappedEditorRows(
+			editor,
+			theme,
+			noteDisplayLine(draft.line),
+			inner,
+			new Map(),
+			focused && !look.terminalCursor,
+		);
+		const count = Math.min(3, limit);
+		const start = Math.max(0, position.line - count + 1);
+		noteRows.push(...editor.slice(start, start + count));
+		if (focused) caret = { row: 1 + position.line - start, col: 2 + position.col };
+	} else if (saved !== undefined) {
+		noteRows.push(theme.fg("muted", truncate(`✎ ${flattenLine(saved)}`, inner, "…")));
+	}
 	const below = [
+		...noteRows,
 		pipRow(theme, model, inner),
 		center(theme.fg("dim", truncate(deckKeys(model).join(" · "), inner, "…")), inner),
 		...(look.skipNotice
 			? wrap(theme.fg("warning", `${theme.symbols.symbol("status.warning")} ${flattenLine(look.skipNotice)}`), inner)
 			: []),
 	];
+	if (draft && limit < above.length + below.length + ABOVE + BELOW + 1)
+		return { rows: boxRows(theme, head, noteRows, cx.width), cursor: caret };
 	const intro = introLines(cx, look, inner, pictureRows);
 	// A card as wide as the box allows, as tall as the tallest card's content needs (every card the same size, so
 	// the deck stays put), card-shaped at least while that leaves the form's text a few rows, and within the box.
@@ -374,7 +407,8 @@ function paintSwipeDeck(node: UiNode, cx: PaintContext): Block {
 			: intro.length < introRoom
 				? [...intro, ""]
 				: [...intro.slice(0, introRoom - 2), theme.fg("dim", "…"), ""];
-	return { rows: boxRows(theme, head, [...shown, ...above, ...deck, ...below], cx.width) };
+	if (caret) caret.row += shown.length + above.length + deck.length;
+	return { rows: boxRows(theme, head, [...shown, ...above, ...deck, ...below], cx.width), cursor: caret };
 }
 
 defineAskCardLook("omp.swipe-deck", paintSwipeDeck);

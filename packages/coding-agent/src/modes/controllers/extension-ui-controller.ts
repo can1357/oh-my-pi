@@ -938,11 +938,11 @@ export class ExtensionUiController {
 			const model = new SwipeDeckModel(
 				form,
 				{
-					onSubmit: data => settle({ data }),
+					onSubmit: (data, notes) => settle(withNotes(data, notes)),
 					onCancel: () => settle(undefined),
-					onTimeout: data => {
+					onTimeout: (data, notes) => {
 						dialogOptions.onTimeout?.();
-						settle({ data, timedOut: true });
+						settle({ ...withNotes(data, notes), timedOut: true });
 					},
 					claimKeys: () => this.focusAsk(),
 					releaseKeys: () => this.#focusComposer(),
@@ -960,14 +960,15 @@ export class ExtensionUiController {
 						timeout,
 						terminalRows: () => this.ctx.shell.size().rows,
 						skipNotice: () => this.#skipNotice(),
+						terminalCursor: () => this.ctx.composer.caret() === "terminal",
 					}),
 				focused => model.focused.set(focused),
 				() => swipeDeckKeyHints(model),
 			);
 			return () => {
-				// Closed by its signal (a message sent instead, the turn aborted): the cards swiped so far go along.
+				// Closed by its signal: the verdicts and saved notes so far go along.
 				if (signal?.aborted) {
-					const given = givenFormAnswers(form, model.data(), []);
+					const given = givenFormAnswers(form, model.data(), model.notes());
 					if (given) dialogOptions.onAbandon?.(given);
 				}
 				unmount();
