@@ -11,7 +11,7 @@
  * With more providers than visible rows the list filters as you type.
  */
 import type { CredentialsApi, KeysApi } from "@oh-my-pi/pi-ai";
-import { getOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
+import { getOAuthProviders, isLoginListed } from "@oh-my-pi/pi-ai/oauth";
 import type { OAuthProviderInfo } from "@oh-my-pi/pi-ai/oauth/types";
 import {
 	type Accessor,
@@ -125,7 +125,9 @@ export function OAuthSelector(props: OAuthSelectorProps): JSXNode {
 		// An alias login (`openai-codex-device` ⇒ `openai-codex`) hides with the provider it authenticates.
 		return catalogue.filter(
 			provider =>
-				!disabled.has(provider.id) && !(provider.storeCredentialsAs && disabled.has(provider.storeCredentialsAs)),
+				isLoginListed(provider, auth.credentials) &&
+				!disabled.has(provider.id) &&
+				!(provider.storeCredentialsAs && disabled.has(provider.storeCredentialsAs)),
 		);
 	});
 	const rootEntries = computed((): readonly Entry[] => {
@@ -149,7 +151,8 @@ export function OAuthSelector(props: OAuthSelectorProps): JSXNode {
 		for (const group of groups.values()) {
 			group.members.sort((a, b) => a.loginGroup!.order - b.loginGroup!.order);
 		}
-		return entries;
+		// A group down to one member (the rest hidden or not yet listed) is no menu: list the member itself.
+		return entries.map(entry => (isGroup(entry) && entry.members.length === 1 ? entry.members[0] : entry));
 	});
 	const openGroup = signal<string | null>(null);
 	const group = computed(() => {

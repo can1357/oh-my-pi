@@ -616,6 +616,11 @@ export interface CompiledAuthProvider {
 	nativeAuthApis?: string[];
 	available?: boolean;
 	showInLoginList?: boolean;
+	/**
+	 * Unix ms before which login pickers leave the provider out (a launch); it
+	 * stays reachable by id, and stored logins keep serving requests.
+	 */
+	listedFrom?: number;
 	/** Why the provider is turned off: no login, and no credential of any source reaches it. */
 	disabled?: string;
 	/** Optional menu shared by related sign-in methods. */

@@ -24,6 +24,11 @@ export function providerDisabledReason(provider: string): string | undefined {
 	return byId[provider]?.disabled;
 }
 
+/** When login pickers start offering `provider` (`listed-from "<instant>"`, Unix ms), if declared. */
+export function providerListedFrom(provider: string): number | undefined {
+	return byId[provider]?.listedFrom;
+}
+
 /** Whether `provider`'s logins hinge on a key only this machine holds (`device-bound #true`), so no auth broker stores them. */
 export function providerDeviceBound(provider: string): boolean {
 	return byId[provider]?.deviceBound === true;
