@@ -392,8 +392,12 @@ describe("shape resolution", () => {
 		// The standard tier bills under its 1,568-token cap on every host, even for a forced 2576px variant.
 		[compat("anthropic/claude-sonnet-4.6"), { frameTokenEstimate: 1521 }],
 		[bedrockHaiku, { frameTokenEstimate: 1521 }],
-		// A built model's identity wins over re-parsing its id.
+		// A built model's identity wins over re-parsing its id, for its shape as for its price.
 		[{ ...compat("house-vision-model"), identity: opus46 }, { frameTokenEstimate: 1521 }],
+		[
+			{ ...compat("house-vision-model"), identity: { class: "gemini", revision: "3.5.0" } },
+			{ cellHeight: 22, frameSize: 2048, frameTokenEstimate: 1120 },
+		],
 		// Unversioned Claude aliases price at the high-res tier: 56² for a 1568px frame.
 		[
 			{ api: "openrouter", provider: "openrouter", id: "~anthropic/claude-opus-latest" },
