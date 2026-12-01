@@ -25,11 +25,11 @@ permissions:
 
 jobs:
   release:
-    uses: zysys/github-workflows/.github/workflows/fork.yml@173b837cd36b66d4615f8e9a741db18a27731f21 # 173b837cd36b66d4615f8e9a741db18a27731f21
+    uses: zysys/github-workflows/.github/workflows/fork.yml@47f4be5125b4c92b82ed4d497d9df71c38a5763c # 47f4be5125b4c92b82ed4d497d9df71c38a5763c
     permissions:
       contents: write
     with:
-      scripts_ref: 173b837cd36b66d4615f8e9a741db18a27731f21
+      scripts_ref: 47f4be5125b4c92b82ed4d497d9df71c38a5763c
       mirror: main
       binary: omp
       check: 'bun install --frozen-lockfile && bun run check:ts'
