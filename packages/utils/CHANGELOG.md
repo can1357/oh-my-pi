@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed HTTP retry hint parsing so `Retry-After` HTTP-date values and delimited numeric values in response bodies are recognized, and timezone-less `asctime` headers are no longer misread as local time ([#21184](https://github.com/can1357/oh-my-pi/pull/21184) by [@b0r1sOm4g0](https://github.com/b0r1sOm4g0)).
+- Fixed bash commands on the main session thread receiving the launch directory's dotenv-only values after `omp --cwd`, a resume, or a `/move` before the first command; launches from the home directory behave as before ([#21059](https://github.com/can1357/oh-my-pi/pull/21059) by [@Dangerboi](https://github.com/Dangerboi)).
 - Fixed `resolveEquivalentPath` to expand Windows 8.3 short-name aliases, so short and long spellings of the same path are treated as the same path ([#18305](https://github.com/can1357/oh-my-pi/issues/18305), [#21127](https://github.com/can1357/oh-my-pi/pull/21127) by [@koeria](https://github.com/koeria)).
 
 ## [19.4.0] - 2026-11-30
@@ -22,8 +23,6 @@
 ### Fixed
 
 - Fixed recovery from a damaged store so that readable input history, session titles and recaps are kept, including records between two damaged regions ([#16144](https://github.com/can1357/oh-my-pi/pull/16144) by [@jchanghong023](https://github.com/jchanghong023)).
-- Fixed bash commands on the main session thread receiving the launch directory's dotenv-only values after `omp --cwd`, a resume, or a `/move` before the first command; launches from the home directory behave as before ([#21059](https://github.com/can1357/oh-my-pi/pull/21059) by [@Dangerboi](https://github.com/Dangerboi)).
-- Fixed `readSalvageableRows()` so recovery from a damaged store preserves readable input history, session titles, and recaps even when those records lie between two damaged regions ([#16144](https://github.com/can1357/oh-my-pi/pull/16144) by [@jchanghong023](https://github.com/jchanghong023)).
 
 ## [19.3.0] - 2026-11-28
 
