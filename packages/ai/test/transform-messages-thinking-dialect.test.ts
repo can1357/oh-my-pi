@@ -84,6 +84,19 @@ describe("transformMessages cross-provider thinking demotion → canonical diale
 		}
 	});
 
+	it("trims a demoted <think> span another model wrote as the final block", () => {
+		// A Claude target reads a foreign turn's leading `<think>` text as demoted
+		// reasoning, so a demoted block can again be the last block sent, and
+		// Anthropic rejects a final assistant text that ends with whitespace.
+		const turn = assistantMessage([{ type: "text", text: "<think>\ncodex inline plan\n</think>\n" }], {
+			api: "openai-codex-responses",
+			provider: "openai-codex",
+			model: "gpt-5.5",
+			stopReason: "stop",
+		});
+		expect(transformedContent(turn, claude())).toMatchObject([{ type: "text", text: "\ncodex inline plan" }]);
+	});
+
 	it("keeps the native thinking block for a same-provider/same-model continuation", () => {
 		const turn = geminiTurn([{ type: "thinking", thinking: REASONING, thinkingSignature: "g-sig" }]);
 		expect(transformedContent(turn, gemini)[0]).toMatchObject({ type: "thinking", thinking: REASONING });
