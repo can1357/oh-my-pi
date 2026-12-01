@@ -2,9 +2,14 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- `AuthGatewayClientTable` takes the storage's usage API, to check that a client's `reservePct` can be measured: `new AuthGatewayClientTable(sessions, gatewayTokens)` -> `new AuthGatewayClientTable(sessions, usage, gatewayTokens)` ([#21223](https://github.com/can1357/oh-my-pi/pull/21223) by [@will-bogusz](https://github.com/will-bogusz))
+
 ### Added
 
 - Audio and video reach Gemini (Generative AI, Vertex and Interactions), and video reaches Chat Completions models that take it, instead of a placeholder or preview ([#22567](https://github.com/can1357/oh-my-pi/pull/22567) by [@qt715](https://github.com/qt715))
+- `sessions.restrict` takes `{ reservePct }`, making account reserve a hard stop for that session: key resolution throws `UsageReserveError` once no allowed account is measured above it, and auth-gateway client entries accept the same `reservePct` ([#21223](https://github.com/can1357/oh-my-pi/pull/21223) by [@will-bogusz](https://github.com/will-bogusz))
 
 ### Fixed
 
@@ -135,14 +140,6 @@
 
 - OpenAI GPT-5.6+ requests cache the tools and static system prompt as one head that every session, subagent and fork reads, and no longer send a per-session `prompt_cache_key`, which kept sessions from reading each other's cached prompt.
 - `cacheRetention: "long"` on OpenAI GPT-5.6+ now keeps only that system-prompt head for 12 hours. Conversation writes stay at the 30-minute rate instead of the 12-hour rate, which costs twice as much.
-
-### Breaking Changes
-
-- `AuthGatewayClientTable` takes the storage's usage API, to check that a client's `reservePct` can be measured: `new AuthGatewayClientTable(sessions, gatewayTokens)` -> `new AuthGatewayClientTable(sessions, usage, gatewayTokens)`
-
-### Added
-
-- `sessions.restrict` takes `{ reservePct }`, making account reserve a hard stop for that session: key resolution throws `UsageReserveError` once no allowed account is measured above it, and auth-gateway client entries accept the same `reservePct`
 
 ### Fixed
 
