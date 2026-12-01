@@ -294,6 +294,13 @@ mod whoami;
 mod xargs;
 #[cfg(feature = "util.yes")]
 mod yes;
+/// Runs a test that changes or reads what the whole process shares in a
+/// process of its own.
+#[cfg(test)]
+mod own_process;
+/// Removes a test's deep directory tree without one descriptor per level.
+#[cfg(test)]
+mod deep_tree;
 
 pub use duration::parse_duration;
 pub use host::{panic_scope_active, rayon_global_pool_available, set_rayon_global_pool_available};

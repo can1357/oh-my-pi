@@ -2,6 +2,8 @@
 //! call it directly, without futures or boxing.
 
 #[cfg(unix)]
+mod remove_tree;
+#[cfg(unix)]
 mod unix;
 #[cfg(windows)]
 mod windows;
@@ -13,6 +15,8 @@ use std::{
 	path::{Path, PathBuf},
 };
 
+#[cfg(unix)]
+pub(crate) use self::remove_tree::remove_dir_all;
 #[cfg(unix)]
 pub(crate) use self::unix::{
 	Stamp, access, allocated_size, chown, close, file_id, file_id_of, file_is_locked, file_metadata,
@@ -66,6 +70,13 @@ pub(crate) fn symlink_metadata(path: &Path) -> io::Result<Metadata> {
 
 pub(crate) fn read_dir(path: &Path) -> io::Result<ReadDir> {
 	fs::read_dir(path).map(ReadDir::native)
+}
+
+/// Removes the directory `path` and everything below it (see
+/// `remove_tree` for Unix, which bounds its descriptors).
+#[cfg(not(unix))]
+pub(crate) fn remove_dir_all(path: &Path) -> io::Result<()> {
+	fs::remove_dir_all(path)
 }
 
 pub(crate) fn create_dir(path: &Path, mode: Option<u32>, recursive: bool) -> io::Result<()> {
