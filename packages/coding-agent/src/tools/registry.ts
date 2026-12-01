@@ -30,6 +30,7 @@ import { MEMORY_BACKEND_TOOL_NAMES } from "../memory-backend/tool-names";
 import type { MnemopiSessionState } from "../mnemopi/state";
 import type { PlanModeState } from "../plan-mode/state";
 import type { CallContext, SpotlightSession } from "../spotlight/types";
+import type { SupermemorySessionState } from "../supermemory/state";
 import type { AgentLifecycleApi } from "../registry/agent-lifecycle";
 import type { AgentRegistryApi } from "../registry/agent-registry";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
@@ -364,6 +365,8 @@ export interface ToolSession {
 	getHindsightSessionState?: () => HindsightSessionState | undefined;
 	/** Get Mnemopi runtime state for this agent session. */
 	getMnemopiSessionState?: () => MnemopiSessionState | undefined;
+	/** Get Supermemory runtime state for this agent session. */
+	getSupermemorySessionState?: () => SupermemorySessionState | undefined;
 	/** Agent identity used for IRC routing. Returns the registry id (e.g. "Main", "AuthLoader"). */
 	getAgentId?: () => string | null;
 	/** Owning session identity for operations that change a live agent's state. */
@@ -772,12 +775,13 @@ async function buildBuiltinToolPlan(
 		) {
 			requestedTools.push("ast_edit");
 		}
-		if (["hindsight", "mnemopi"].includes(cfgMemoryBackend.get(session.settings))) {
-			for (const name of ["recall", "retain", "reflect"]) {
+		const memoryBackend = cfgMemoryBackend.get(session.settings);
+		if (["hindsight", "mnemopi", "supermemory"].includes(memoryBackend)) {
+			for (const name of memoryBackend === "supermemory" ? ["recall", "retain"] : ["recall", "retain", "reflect"]) {
 				if (!requestedTools.includes(name)) requestedTools.push(name);
 			}
 		}
-		if (cfgMemoryBackend.get(session.settings) === "mnemopi" && !requestedTools.includes("memory_edit")) {
+		if (["mnemopi", "supermemory"].includes(memoryBackend) && !requestedTools.includes("memory_edit")) {
 			requestedTools.push("memory_edit");
 		}
 		if (externalThinkingActive && !requestedTools.includes("think")) {
@@ -792,7 +796,7 @@ async function buildBuiltinToolPlan(
 		if (cfgAutolearnEnabled.get(session.settings) && (session.taskDepth ?? 0) === 0) {
 			if (!requestedTools.includes("manage_skill")) requestedTools.push("manage_skill");
 			if (
-				["hindsight", "mnemopi", "local"].includes(cfgMemoryBackend.get(session.settings)) &&
+				["hindsight", "mnemopi", "supermemory", "local"].includes(cfgMemoryBackend.get(session.settings)) &&
 				!requestedTools.includes("learn")
 			) {
 				requestedTools.push("learn");
@@ -844,10 +848,11 @@ async function buildBuiltinToolPlan(
 				cfgLaunchEnabled.get(session.settings)
 			);
 		}
-		if (name === "retain" || name === "recall" || name === "reflect") {
-			return ["hindsight", "mnemopi"].includes(cfgMemoryBackend.get(session.settings));
+		if (name === "retain" || name === "recall") {
+			return ["hindsight", "mnemopi", "supermemory"].includes(cfgMemoryBackend.get(session.settings));
 		}
-		if (name === "memory_edit") return cfgMemoryBackend.get(session.settings) === "mnemopi";
+		if (name === "reflect") return ["hindsight", "mnemopi"].includes(cfgMemoryBackend.get(session.settings));
+		if (name === "memory_edit") return ["mnemopi", "supermemory"].includes(cfgMemoryBackend.get(session.settings));
 		if (name === "manage_skill")
 			return (
 				cfgAutolearnEnabled.get(session.settings) &&
@@ -857,7 +862,7 @@ async function buildBuiltinToolPlan(
 			return (
 				cfgAutolearnEnabled.get(session.settings) &&
 				((session.taskDepth ?? 0) === 0 || requestedTools !== undefined) &&
-				["hindsight", "mnemopi", "local"].includes(cfgMemoryBackend.get(session.settings))
+				["hindsight", "mnemopi", "supermemory", "local"].includes(cfgMemoryBackend.get(session.settings))
 			);
 		}
 		if (name === "task") return canUseTaskTool(session);

@@ -1,11 +1,18 @@
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
-import { pluralize, prompt, untilAborted } from "@oh-my-pi/pi-utils";
+import { pluralize, prompt, sanitizeText, untilAborted } from "@oh-my-pi/pi-utils";
 import { formatCurrentTime, formatMemories } from "../hindsight/content";
 import recallDescription from "../prompts/tools/recall.md" with { type: "text" };
 import type { ToolSession } from ".";
 import { cfgMemoryBackend } from "../memory-backend/settings";
-import { hasRecallBackend, logFailure, requireHindsight, requireMnemopi } from "./memory-tool-support";
+import { recallNote } from "../supermemory/state";
+import {
+	hasRecallBackend,
+	logFailure,
+	requireHindsight,
+	requireMnemopi,
+	requireSupermemory,
+} from "./memory-tool-support";
 
 const memoryRecallSchema = type({
 	query: type("string").describe("natural language search query"),
@@ -18,7 +25,9 @@ export class MemoryRecallTool implements AgentTool<typeof memoryRecallSchema> {
 	readonly approval = "read" as const;
 	readonly label = "Recall";
 	get description(): string {
-		return prompt.render(recallDescription);
+		return prompt.render(recallDescription, {
+			supermemory: cfgMemoryBackend.get(this.session.settings) === "supermemory",
+		});
 	}
 	readonly parameters = memoryRecallSchema;
 	readonly strict = true;
@@ -33,7 +42,7 @@ export class MemoryRecallTool implements AgentTool<typeof memoryRecallSchema> {
 
 	async execute(_id: string, params: MemoryRecallParams, signal?: AbortSignal): Promise<AgentToolResult> {
 		return untilAborted(signal, async () => {
-			const found = await this.#recall(params.query);
+			const found = await this.#recall(params.query, signal);
 			if (!found)
 				return { content: [{ type: "text", text: "No relevant memories found." }], details: {}, useless: true };
 			const text = `Found ${found.count} relevant ${pluralize("memory", found.count)} (as of ${formatCurrentTime()} UTC):\n\n${found.formatted}`;
@@ -42,8 +51,10 @@ export class MemoryRecallTool implements AgentTool<typeof memoryRecallSchema> {
 	}
 
 	/** The backend's matches, formatted; `undefined` when nothing matched. */
-	#recall(query: string): Promise<{ count: number; formatted: string } | undefined> {
-		if (cfgMemoryBackend.get(this.session.settings) === "mnemopi") {
+	#recall(query: string, signal?: AbortSignal): Promise<{ count: number; formatted: string } | undefined> {
+		const backend = cfgMemoryBackend.get(this.session.settings);
+		if (backend === "supermemory") return this.#recallSupermemory(query, signal);
+		if (backend === "mnemopi") {
 			const state = requireMnemopi(this.session);
 			return logFailure("recall", { backend: "mnemopi", bank: state.config.bank }, async () => {
 				const results = await state.recallResultsScoped(query);
@@ -64,5 +75,16 @@ export class MemoryRecallTool implements AgentTool<typeof memoryRecallSchema> {
 			if (results.length === 0) return undefined;
 			return { count: results.length, formatted: formatMemories(results) };
 		});
+	}
+
+	async #recallSupermemory(
+		query: string,
+		signal: AbortSignal | undefined,
+	): Promise<{ count: number; formatted: string } | undefined> {
+		const results = await requireSupermemory(this.session).search(query, undefined, signal);
+		if (results.length === 0) return undefined;
+		// Memory ids feed `memory_edit`; chunk ids address documents and are not editable.
+		const formatted = formatMemories(results.map(item => ({ text: sanitizeText(item.content + recallNote(item)) })));
+		return { count: results.length, formatted };
 	}
 }

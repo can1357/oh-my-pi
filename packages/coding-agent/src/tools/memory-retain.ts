@@ -6,7 +6,13 @@ import retainDescription from "../prompts/tools/retain.md" with { type: "text" }
 import type { ToolSession } from ".";
 import { isGlobalMemoryScopeAvailable } from "../memory-backend/global-scope";
 import { cfgMemoryBackend } from "../memory-backend/settings";
-import { hasRecallBackend, rememberToolFact, requireHindsight, requireMnemopi } from "./memory-tool-support";
+import {
+	hasRecallBackend,
+	rememberToolFact,
+	requireHindsight,
+	requireMnemopi,
+	requireSupermemory,
+} from "./memory-tool-support";
 
 const retainItem = {
 	content: type("string").describe("information to remember"),
@@ -59,7 +65,16 @@ export class MemoryRetainTool implements AgentTool<MemoryRetainSchema, MemoryRet
 		const { items } = params;
 		const count = items.length;
 		const anyGlobal = items.some(item => item.scope === "global");
-		if (cfgMemoryBackend.get(this.session.settings) === "mnemopi") {
+		const backend = cfgMemoryBackend.get(this.session.settings);
+		if (backend === "supermemory") {
+			// Acknowledge only once the whole call is on disk; delivery follows from the outbox.
+			await requireSupermemory(this.session).enqueueRetain(
+				toolCallId,
+				items.map(item => ({ content: item.content, context: item.context, source: "coding-agent-retain" })),
+			);
+			return { content: [{ type: "text", text: `${formatCount("memory", count)} queued.` }], details: { count } };
+		}
+		if (backend === "mnemopi") {
 			const state = requireMnemopi(this.session);
 			return withLoopPhase("mnemopi.retain", () => {
 				// Resolve the global bank first, so an unsupported scoping mode rejects the batch before any item is stored.

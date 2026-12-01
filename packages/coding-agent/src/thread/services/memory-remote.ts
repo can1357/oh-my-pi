@@ -1,17 +1,20 @@
 /**
  * Worker-side proxies of the main thread's memory objects. A subagent alias built on a
- * worker reads its parent through these, so retains, recalls, bank confirmations, and
- * Mnemopi writes land in main's live client, bank set, and SQLite banks.
+ * worker reads its parent through these, so retains, recalls, bank confirmations,
+ * Mnemopi writes, and Supermemory tool calls land in main's live client, bank set,
+ * SQLite banks, and Supermemory outbox.
  */
 import type { HindsightBankSet } from "../../hindsight/bank";
 import type { HindsightClientApi } from "../../hindsight/client";
 import type { HindsightSessionStateApi } from "../../hindsight/state";
 import type { MnemopiSessionStateApi } from "../../mnemopi/state";
+import type { SupermemorySessionStateApi } from "../../supermemory/state";
 import { type RemoteObject, remoteClass } from "../rpc";
 import type {
 	HindsightClientProtocol,
 	HindsightSessionStateProtocol,
 	MnemopiSessionStateProtocol,
+	SupermemorySessionStateProtocol,
 } from "./memory-protocol";
 
 /** Main's Hindsight client, as seen from a worker; every request runs on main. */
@@ -101,3 +104,17 @@ export class RemoteMnemopiSessionState
 		consolidate: "call",
 	})
 	implements MnemopiSessionStateApi {}
+
+/** A main-thread parent Supermemory state, as seen from a worker; every tool call runs on main's state. */
+export class RemoteSupermemorySessionState
+	extends remoteClass<SupermemorySessionStateProtocol>()({
+		namespace: "get",
+		aliasOf: "get",
+		search: "call",
+		enqueueRetain: "call",
+		save: "call",
+		forgetMemory: "call",
+		previewForget: "call",
+		getMemory: "call",
+	})
+	implements SupermemorySessionStateApi {}
