@@ -17,6 +17,7 @@
 
 ### Changed
 
+- `/move` and `/wt` no longer wait for a running turn: they interrupt it, move, and record the move in the transcript so the agent knows the new working directory
 - Shell command previews draw negation as `!` instead of `not` (`while !is_file("x") && !pgrep job`) and `until` loops as `until` instead of `while not`
 - In Tern, images the agent reads gather into a row of named cards instead of full-width previews: rest on one to see it larger, click to open the lightbox; other files it reads (PDFs, models) show as chips that open them
 - In Tern, clicking an agent's name in the conversation, or its tile or row in a wait card, opens its chat, with the tray's Main bar to go back, instead of unfolding it at its task card far up the transcript; clicking a command's tile in a wait card shows its output in a console under the tiles, live while it runs
