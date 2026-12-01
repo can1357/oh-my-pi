@@ -27,7 +27,9 @@ can be fed bytes as they come.
   and run the multi-line slice search at `finish`. `PushSearch` is `Send` (it
   holds the searcher's exclusive borrow), so it can live across `.await`s in
   spawned tasks. Its tests compare chunked pushes with `search_reader` through
-  a recording sink.
+  a recording sink. `PushSearch::sink_mut` borrows the sink between calls to
+  `push`, so a caller can act on what a chunk made the sink do before it
+  feeds the next chunk.
 - `src/line_buffer.rs`: `push_fill`/`push_eof` (the body of `LineBuffer::fill`
   split so that "no more bytes yet" is not EOF) and wider visibility
   (`pub(crate)`) for the `LineBuffer` methods the push search drives.
@@ -37,7 +39,8 @@ can be fed bytes as they come.
   NUL line terminator whatever the matcher reports. Upstream keyed that guard
   on the matcher's terminator, which grep-regex withholds for patterns with
   text anchors, so `grep -z 'x$'` searched the whole buffer and `$` never
-  matched before a NUL.
+  matched before a NUL. `Core::sink` is `pub(super)` (upstream: private) so
+  that `PushSearch::sink_mut` can reach it.
 - `Cargo.toml`: `publish = false`. The crates.io `Cargo.toml.orig`, `Cargo.lock`
   and VCS metadata are dropped; `BUILD.bazel` and `rustfmt.toml` are workspace
   wiring.

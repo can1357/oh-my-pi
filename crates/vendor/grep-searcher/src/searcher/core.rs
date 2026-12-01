@@ -22,7 +22,7 @@ pub(crate) struct Core<'s, M: 's, S> {
     config: &'s Config,
     matcher: M,
     searcher: &'s Searcher,
-    sink: S,
+    pub(super) sink: S,
     binary: bool,
     pos: usize,
     absolute_byte_offset: u64,

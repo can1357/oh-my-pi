@@ -510,8 +510,8 @@ struct Options {
 	/// Whether an input that is the file stdout lands in is refused; see
 	/// [`Grep::run`].
 	refuse_output_file:  bool,
-	/// `-v` with a negative `-m`: GNU grep selects no line, yet prints the
-	/// context its output state leaves; see [`Unselected`].
+	/// `-v` with a negative `-m`, without `-q`: GNU grep selects no line,
+	/// yet prints the context its output state leaves; see [`Unselected`].
 	select_none:         bool,
 	/// A negative `-m`, which GNU's guard against reading its own output lets
 	/// through: such a search reads the file stdout lands in only as far as
@@ -1132,9 +1132,7 @@ impl<W: Write> RecordDelivery<'_, W> {
 /// file GNU's first read is 96 KiB, and a later one is as long only while it
 /// carries little over from the read before (the `-B` lines and the start of
 /// a line the read cut); with more it is shorter by whole 4 KiB pages. The
-/// builtin's reads, [`FIRST_READ`] bytes each, stand for GNU's; the sink learns
-/// of a read's end at the next line or at the input's end (see
-/// [`GrepSink::end_read`]).
+/// builtin's reads, [`FIRST_READ`] bytes each, stand for GNU's.
 #[derive(Default)]
 struct Unselected {
 	/// The bytes of the lines after the last one printed, of the current
@@ -1146,8 +1144,7 @@ struct Unselected {
 	printed: bool,
 	/// Lines of trailing context still to print.
 	pending: usize,
-	/// Whether a run started an output group before, in this input or in an
-	/// earlier one.
+	/// Whether a run already started an output group in this input.
 	used:    bool,
 	/// Whether the last line was one the pattern misses.
 	in_run:  bool,
@@ -1175,9 +1172,6 @@ struct GrepSink<'a, M: Matcher, W: Write> {
 	display:     &'a [u8],
 	opts:        &'a Options,
 	binary:      &'a AtomicBool,
-	/// Raised at the end of each read of a search that selects none (see
-	/// [`Unselected`]).
-	read_end:    &'a AtomicBool,
 	result:      SearchResult,
 	after_left:  usize,
 	/// Until the input's first group of lines starts, whether an earlier
@@ -1313,23 +1307,11 @@ impl<M: Matcher, W: Write> GrepSink<'_, M, W> {
 		line: &[u8],
 		missed: bool,
 	) -> io::Result<bool> {
-		if self.opts.quiet {
-			// GNU's `-q` exits at the first line `-v` would select.
-			if missed {
-				self.result.count = 1;
-			}
-			return Ok(!missed);
-		}
 		// The list and count modes select nothing; without a context option
 		// nothing is printed at all. GNU still reads the input to its end.
 		let context = self.opts.before > 0 || self.opts.after > 0 || self.opts.zero_context_groups;
 		if self.normal_output_is_suppressed() || !context {
 			return Ok(true);
-		}
-		// A read that ended before a NUL was found still prints the context
-		// it left pending; GNU prints no line of a binary file after that.
-		if self.read_end.swap(false, Ordering::Relaxed) {
-			self.end_read()?;
 		}
 		if self.binary_summary() {
 			return Ok(true);
@@ -1341,7 +1323,9 @@ impl<M: Matcher, W: Write> GrepSink<'_, M, W> {
 			self.write_unselected(pending)?;
 			let kept = self.unselected.lines.len();
 			let leading = self.opts.before.min(kept);
-			if self.unselected.used && !(self.unselected.printed && leading == kept) {
+			if !self.unselected.used {
+				self.start_group()?;
+			} else if !(self.unselected.printed && leading == kept) {
 				self.write_group_separator()?;
 			}
 			if leading > 0 {
@@ -1691,9 +1675,7 @@ async fn scan<M: Matcher, W: Write>(
 	grouped: bool,
 ) -> (SearchResult, io::Result<()>) {
 	let binary = AtomicBool::new(false);
-	let read_end = AtomicBool::new(false);
 	let first_group = opts.separate_inputs.then_some(grouped);
-	let unselected = Unselected { used: grouped, ..Unselected::default() };
 	if opts.line_buffered {
 		let pending = parking_lot::Mutex::new(Records::default());
 		let mut writer = RecordWriter(&pending);
@@ -1703,11 +1685,10 @@ async fn scan<M: Matcher, W: Write>(
 			display,
 			opts,
 			binary: &binary,
-			read_end: &read_end,
 			result: SearchResult::default(),
 			after_left: opts.after,
 			first_group,
-			unselected,
+			unselected: Unselected::default(),
 		};
 		let delivery = Some(RecordDelivery { pending: &pending, out });
 		let scanned = scan_into(input, searcher, &mut sink, buf, delivery).await;
@@ -1719,11 +1700,10 @@ async fn scan<M: Matcher, W: Write>(
 			display,
 			opts,
 			binary: &binary,
-			read_end: &read_end,
 			result: SearchResult::default(),
 			after_left: opts.after,
 			first_group,
-			unselected,
+			unselected: Unselected::default(),
 		};
 		let scanned = scan_into::<_, _, W>(input, searcher, &mut sink, buf, None).await;
 		(sink.result, scanned)
@@ -1751,8 +1731,6 @@ async fn scan_into<M: Matcher, W: Write, D: Write>(
 	let mode = sink.opts.binary_files;
 	let detect = mode != BinaryFiles::Text && sink.opts.record.terminator != b'\0';
 	let select_none = sink.opts.select_none;
-	let read_end = sink.read_end;
-	let grouped = sink.unselected.used;
 	let mut search = searcher.search_push(sink.matcher, &mut *sink);
 	let mut run = 0;
 	loop {
@@ -1776,7 +1754,8 @@ async fn scan_into<M: Matcher, W: Write, D: Write>(
 		check_run(terminator, &mut run, chunk)?;
 		let more = search.push(chunk)?;
 		if select_none {
-			read_end.store(true, Ordering::Relaxed);
+			// Flush this read's context before another read can fail.
+			search.sink_mut().end_read()?;
 		}
 		deliver_scan_output(input.host(), delivery.as_mut()).await?;
 		if !more {
@@ -1784,7 +1763,6 @@ async fn scan_into<M: Matcher, W: Write, D: Write>(
 		}
 	}
 	search.finish()?;
-	sink.result.opened_group |= !grouped && sink.unselected.used;
 	deliver_scan_output(input.host(), delivery.as_mut()).await
 }
 
@@ -2635,8 +2613,9 @@ impl AsyncUtility for Grep {
 	let selects_no_record = (zero_patterns && !cli.invert) || inverted_empty_pattern;
 	patterns.clear();
 
-	// With no pattern GNU drops `-v` and matches every line.
-	let select_none = cli.invert && cli.max_count.is_some_and(|count| count < 0) && !zero_patterns;
+	// With no pattern GNU drops `-v` and matches every line. A quiet search
+	// keeps the ordinary inverted scan and read size.
+	let select_none = cli.invert && !cli.quiet && cli.max_count.is_some_and(|count| count < 0) && !zero_patterns;
 	// `-o` prints no context, save in a search that selects no line, which
 	// prints the parts of its context lines that match (see [`Unselected`]).
 	let suppress_context = cli.count
@@ -2961,6 +2940,18 @@ mod tests {
 				.expect("grep -L -m0 read /dev/zero past its first read");
 			assert_eq!((code, capture.out().as_str()), (1, "/dev/zero\n"), "{}", capture.err());
 		}
+	}
+
+	/// GNU grep 3.11 finds the `a` before the NUL with `-qIv -m -1`.
+	/// With a 96 KiB read the two bytes arrive together and `-I` skips them.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_quiet_inverted_search_finds_a_line_before_late_binary_data() {
+		let tree = tempfile::tempdir().unwrap();
+		let input = format!("{}{}\na\n{}\0\n", "b\n".repeat(23_552), "b".repeat(65_535), "b\n".repeat(23_039));
+		std::fs::write(tree.path().join("f"), input).unwrap();
+		let args = ["-qIv", "-m", "-1", "b", "f"];
+		let (code, capture) = run_async_util::<Grep>(&args, "", tree.path()).await;
+		assert_eq!((code, capture.out().as_str(), capture.err().as_str()), (0, "", ""), "grep {args:?}");
 	}
 
 	/// GNU grep 3.11 reads a negative `-m` that fits in 64 bits as no limit,
@@ -4350,21 +4341,18 @@ mod tests {
 		}
 	}
 
-	/// Reads as `b\n`, then fails with `Input/output error`, as a terminal does
-	/// once its other side is gone.
+	/// Returns one read of text, then fails with `Input/output error`.
 	#[cfg(unix)]
-	#[derive(Debug, Default)]
-	struct FailsAfterALine(Mutex<bool>);
+	#[derive(Debug)]
+	struct FailsAfterALine(Mutex<Option<&'static [u8]>>);
 
 	#[cfg(unix)]
 	#[async_trait::async_trait]
 	impl omp_vfs::FileHandle for FailsAfterALine {
 		async fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
-			if std::mem::replace(&mut *self.0.lock(), true) {
-				return Err(io::Error::from_raw_os_error(libc::EIO));
-			}
-			buf[..2].copy_from_slice(b"b\n");
-			Ok(2)
+			let line = self.0.lock().take().ok_or_else(|| io::Error::from_raw_os_error(libc::EIO))?;
+			buf[..line.len()].copy_from_slice(line);
+			Ok(line.len())
 		}
 
 		async fn write(&self, _buf: &[u8]) -> io::Result<usize> {
@@ -4424,7 +4412,7 @@ mod tests {
 			std::fs::create_dir_all(path.parent().unwrap()).unwrap();
 			std::fs::write(path, text).unwrap();
 		}
-		let failing = || omp_vfs::File::from_handle(FailsAfterALine::default());
+		let failing = || omp_vfs::File::from_handle(FailsAfterALine(Mutex::new(Some(b"b\n"))));
 		for (args, want, failed) in [
 			(&["-A0", "b", "bad", "abc"][..], "bad:b\n--\nabc:b\n", "bad"),
 			(&["--line-buffered", "-A0", "b", "bad", "abc"], "bad:b\n--\nabc:b\n", "bad"),
@@ -4450,6 +4438,40 @@ mod tests {
 				"{args:?}"
 			);
 		}
+	}
+
+	#[cfg(unix)]
+	async fn negative_count_context_before_a_read_error(context: &str, want: &str) {
+		let tree = tempfile::tempdir().unwrap();
+		let root = tree.path().canonicalize().unwrap();
+		let lines = b"a\nb\nc\n";
+		std::fs::write(root.join("next"), lines).unwrap();
+		let args = ["grep", "-h", "-v", "-m", "-1", context, "b", "-", "next"];
+		let mut invocation = Invocation::new(args.map(str::to_owned).into(), root, omp_vfs::Fs::native());
+		let (mut out, mut err) = (tempfile::tempfile().unwrap(), tempfile::tempfile().unwrap());
+		invocation.stdio = [
+			openfiles::Fd::Vfs(omp_vfs::File::from_handle(FailsAfterALine(Mutex::new(Some(lines))))),
+			openfiles::Fd::File(out.try_clone().unwrap()),
+			openfiles::Fd::File(err.try_clone().unwrap()),
+		];
+		let code = run_async_utility::<Grep>(invocation).await;
+		assert_eq!(
+			(code, written(&mut out).as_str(), written(&mut err).as_str()),
+			(2, want, "grep: (standard input): Input/output error\n"),
+			"{args:?}"
+		);
+	}
+
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_negative_count_keeps_pending_context_when_the_next_read_fails() {
+		negative_count_context_before_a_read_error("-A1", "a\n--\nb\n--\na\n--\nb\n").await;
+	}
+
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_negative_count_keeps_zero_context_separators_on_read_error() {
+		negative_count_context_before_a_read_error("-A0", "--\n--\n--\n").await;
 	}
 
 	/// Failure: a missing operand or `-f` file printed Rust's ` (os error 2)`
