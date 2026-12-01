@@ -5,6 +5,7 @@
 ### Fixed
 
 - auth-gateway forwards structured `response_format` (`json_schema`/`json_object`) to Chat Completions upstreams and returns 400 for upstreams that cannot honor it, instead of silently returning free text ([#20815](https://github.com/can1357/oh-my-pi/issues/20815))
+- auth-gateway `/v1/responses` forwards structured `text.format` and `/v1/chat/completions` `response_format` to both Chat Completions and Responses upstreams, converting between the two shapes; other upstreams get a 400 instead of silently returning free text ([#20815](https://github.com/can1357/oh-my-pi/issues/20815))
 
 ## [19.4.0] - 2026-11-30
 

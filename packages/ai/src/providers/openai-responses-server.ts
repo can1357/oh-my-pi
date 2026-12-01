@@ -17,6 +17,7 @@ import {
 	openAIErrorResponse,
 	resolvePromptCacheKey,
 } from "../auth-gateway/http";
+import { responseFormatFromTextFormat } from "../auth-gateway/response-format";
 import type { AuthGatewayStreamControl, AuthGatewayParsedRequest as ParsedRequest } from "../auth-gateway/types";
 import * as AIError from "../error";
 import type {
@@ -626,6 +627,9 @@ export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
 	if (data.previous_response_id !== undefined) options.previousResponseId = data.previous_response_id;
 	if (data.user !== undefined) options.user = data.user;
 	if (isRecord(data.metadata)) options.metadata = data.metadata;
+	if (isRecord(data.text) && data.text.format !== undefined) {
+		options.responseFormat = responseFormatFromTextFormat(data.text.format);
+	}
 	// `store` is a stateful-storage hint that omp's gateway doesn't honour;
 	// silently accepted by the schema. No typed slot — drop.
 
