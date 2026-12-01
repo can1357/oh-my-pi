@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added incremental ingestion of local Antigravity CLI (`agy`) session transcripts into `omp stats`, including live brain-directory watching ([#21240](https://github.com/can1357/oh-my-pi/pull/21240) by [@jerryfane](https://github.com/jerryfane))
+
 ## [19.3.0] - 2026-11-28
 
 ### Added
