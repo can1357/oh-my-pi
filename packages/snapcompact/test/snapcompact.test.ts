@@ -447,6 +447,11 @@ describe("shape resolution", () => {
 		// Kimi models resolve to 8on22-bw; GLM keeps 8on16-bw; unmeasured ids keep the API family default.
 		expect(resolveShape(compat("moonshotai/kimi-k2.6"))).toEqual(resolveShape(compat("x"), "8on22-bw"));
 		expect(resolveShape(compat("z-ai/glm-4.6v"))).toEqual(resolveShape(compat("x"), "8on16-bw"));
+		// A GLM row the taxonomy leaves unclassified, on Bedrock's Anthropic-family wire: the residue
+		// rule keeps GLM's grid instead of the wire's `11on16-bw`.
+		const bedrockGlm = getBundledModel("amazon-bedrock", "global.zai.glm-5.3");
+		expect(bedrockGlm.identity?.class).toBe("unknown");
+		expect(resolveShape(bedrockGlm)).toEqual(resolveShape(bedrockGlm, "8on16-bw"));
 		expect(resolveShape(compat("qwen/qwen3-vl"))).toEqual(SHAPES.openai);
 		expect(idealShapeVariant("qwen/qwen3-vl")).toBeUndefined();
 	});
