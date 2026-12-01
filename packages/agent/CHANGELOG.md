@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `QueuedMessagePreparation.onDelivered(signal?, batch?)` to apply staged effects after queued messages are recorded. The agent waits for delivery callbacks before the next model call and rechecks the model-call gate when a callback changes its configuration ([#17870](https://github.com/can1357/oh-my-pi/pull/17870) by [@andrewleech](https://github.com/andrewleech)).
+
 ## [19.4.0] - 2026-11-30
 
 ### Changed
