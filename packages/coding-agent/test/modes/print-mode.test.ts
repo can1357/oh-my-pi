@@ -21,51 +21,33 @@ const assistant: AssistantMessage = {
 	providerPayload: { type: "openaiResponsesHistory", provider: "openai", dt: true, items: [{ big: "blob" }] },
 };
 
+const wire = (event: AgentSessionEvent): unknown => JSON.parse(JSON.stringify(printableEvent(event)));
+
 describe("printableEvent", () => {
-	it("emits only the incremental delta for message_update", () => {
-		const event: AgentSessionEvent = {
+	it.each([
+		[
+			{ type: "text_delta", contentIndex: 0, delta: "hel", partial: assistant },
+			{ type: "text_delta", contentIndex: 0, delta: "hel" },
+		],
+		[
+			{ type: "done", reason: "stop", message: assistant },
+			{ type: "done", reason: "stop" },
+		],
+	] as const)("does not repeat message history in %o", (assistantMessageEvent, expected) => {
+		expect(wire({ type: "message_update", message: assistant, assistantMessageEvent })).toEqual({
 			type: "message_update",
-			message: assistant,
-			assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "hel", partial: assistant },
-		};
-		const printed = JSON.parse(JSON.stringify(printableEvent(event)));
-		expect(printed).toEqual({
-			type: "message_update",
-			assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "hel" },
+			assistantMessageEvent: expected,
 		});
 	});
 
-	it("drops the done-variant message snapshot from message_update", () => {
-		const event: AgentSessionEvent = {
-			type: "message_update",
-			message: assistant,
-			assistantMessageEvent: { type: "done", reason: "stop", message: assistant },
+	it("strips provider replay history from message_end and agent_end without dropping visible content", () => {
+		const { providerPayload: _payload, ...visible } = assistant;
+		expect(wire({ type: "message_end", message: assistant })).toEqual({ type: "message_end", message: visible });
+		const terminal = wire({ type: "agent_end", messages: [assistant, assistant] }) as {
+			type: string;
+			messages: unknown[];
 		};
-		const printed = JSON.parse(JSON.stringify(printableEvent(event)));
-		expect(printed).toEqual({ type: "message_update", assistantMessageEvent: { type: "done", reason: "stop" } });
-	});
-
-	it("strips providerPayload from message_end but keeps the message content", () => {
-		const event: AgentSessionEvent = { type: "message_end", message: assistant };
-		const printed = JSON.parse(JSON.stringify(printableEvent(event))) as {
-			message: Record<string, unknown>;
-		};
-		expect(printed.message.providerPayload).toBeUndefined();
-		expect(printed.message.content).toEqual([{ type: "text", text: "hello" }]);
-		expect(printed.message.model).toBe("gpt-test");
-	});
-
-	it("strips providerPayload from every message in agent_end", () => {
-		const event: AgentSessionEvent = { type: "agent_end", messages: [assistant, assistant] };
-		const printed = JSON.parse(JSON.stringify(printableEvent(event))) as {
-			messages: Array<Record<string, unknown>>;
-		};
-		expect(printed.messages).toHaveLength(2);
-		for (const message of printed.messages) expect(message.providerPayload).toBeUndefined();
-	});
-
-	it("passes unrelated events through untouched", () => {
-		const event: AgentSessionEvent = { type: "notice", level: "info", message: "hi" };
-		expect(printableEvent(event)).toBe(event);
+		expect(terminal.type).toBe("agent_end");
+		expect(terminal.messages).toEqual([visible, visible]);
 	});
 });

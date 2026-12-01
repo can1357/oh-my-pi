@@ -42,7 +42,7 @@ import {
 import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import { buildModelProviderPriorityRank } from "@oh-my-pi/pi-catalog/identity";
 import { type GeneratedProvider, getBundledModels, getEffectiveTokenCost } from "@oh-my-pi/pi-catalog/models";
-import { type ModelKind, modelKind } from "@oh-my-pi/pi-catalog/types";
+import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import { getConfigRootDir, logger, VERSION } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { ModelRegistry } from "../config/model-registry";
@@ -51,12 +51,14 @@ import { resolveProviderModelReference } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import {
 	type AuthBrokerClientConfig,
+	applyUnpausedProviders,
 	loadEffectiveAuthAccountPolicyConfig,
 	resolveAuthBrokerConfig,
 	resolveEffectiveSettings,
 } from "../session/auth-broker-config";
-import { runAuthGatewayStdio } from "./auth-gateway-stdio";
-import { generateToken, readTokenFile, writeTokenFile } from "./token-file";
+import { GATEWAY_MODEL_KINDS, runAuthGatewayStdio } from "./auth-gateway-stdio";
+import { untilShutdownSignal } from "./shutdown-signal";
+import { generateToken, printTokenFile, readTokenFile, writeTokenFile } from "./token-file";
 
 export type AuthGatewayAction = "serve" | "stdio" | "token" | "status" | "check";
 
@@ -143,6 +145,34 @@ async function fetchBrokerSnapshot(client: AuthBrokerClient): Promise<SnapshotRe
 }
 
 /**
+ * A broker-backed {@link AuthStorage} (same pattern as discoverAuthStorage() in sdk.ts; the gateway never touches
+ * local SQLite) with the effective settings it was configured from. Refresh and usage flow through the store's broker
+ * hooks (`RemoteAuthCredentialStore.refreshOAuthCredential` / `.fetchUsageReports`), which AuthStorage discovers on its
+ * own. Credentials are not loaded yet: the caller reloads them.
+ */
+async function openBrokerAuthStorage(
+	brokerConfig: AuthBrokerClientConfig,
+): Promise<{ storage: AuthStorage; settings: Settings }> {
+	const accountPool = await loadAuthBrokerAccountPool();
+	const settings = await resolveEffectiveSettings();
+	applyUnpausedProviders(settings);
+	const { accountPolicies, defaultReservePct } = await loadEffectiveAuthAccountPolicyConfig({ settings });
+	const client = createBrokerClient(brokerConfig);
+	const initialSnapshot = await fetchBrokerSnapshot(client);
+	const store = new RemoteAuthCredentialStore({
+		client,
+		initialSnapshot,
+		accountPool,
+	});
+	const storage = new AuthStorage(store, {
+		sourceLabel: `broker ${brokerConfig.url}`,
+		accountPolicies,
+		defaultReservePct,
+	});
+	return { storage, settings };
+}
+
+/**
  * How often a long-lived `serve` rebuilds its catalog from the registry so
  * models discovered after boot become routable without a restart. `refresh()`
  * reuses the `models.db` cache and only hits the network when a provider's
@@ -207,25 +237,6 @@ export function createAuthGatewayClientsReloader(
 		return inFlight;
 	};
 }
-
-/**
- * Catalog kinds the gateway has a route for: chat (`/v1/chat/completions`,
- * `/v1/messages`, `/v1/responses`, `/v1/pi/stream`), judge (`/v1/systemone`),
- * image (`/v1/images/*`), tts (`/v1/audio/speech`), stt
- * (`/v1/audio/transcriptions`), embedding (`/v1/embeddings`), rerank
- * (`/v1/rerank`), video (`/v1/videos/*`). Other kinds (tiny, search) have no
- * wire and stay off the served catalog so `/v1/models` never advertises them.
- */
-const GATEWAY_MODEL_KINDS: readonly ModelKind[] = [
-	"chat",
-	"judge",
-	"image",
-	"tts",
-	"stt",
-	"embedding",
-	"rerank",
-	"video",
-];
 
 /** Every registry model of a kind the gateway can route, bundled catalog order within each kind. */
 export function gatewayRoutableModels(registry: ModelRegistry): Model<Api>[] {
@@ -395,27 +406,7 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 		}
 	}
 
-	// Build a broker-backed AuthStorage — same pattern as discoverAuthStorage()
-	// in sdk.ts. The gateway never touches local SQLite.
-	const accountPool = await loadAuthBrokerAccountPool();
-	const settings = await resolveEffectiveSettings();
-	const { accountPolicies, defaultReservePct } = await loadEffectiveAuthAccountPolicyConfig({ settings });
-	const client = createBrokerClient(brokerConfig);
-	const initialSnapshot = await fetchBrokerSnapshot(client);
-	const store = new RemoteAuthCredentialStore({
-		client,
-		initialSnapshot,
-		accountPool,
-	});
-	// Refresh + usage both flow through the store's broker hooks automatically —
-	// `RemoteAuthCredentialStore.refreshOAuthCredential` and `.fetchUsageReports`.
-	// AuthStorage discovers them when no explicit option overrides them, so the
-	// gateway only needs to construct the store and pass it in.
-	const storage = new AuthStorage(store, {
-		sourceLabel: `broker ${brokerConfig.url}`,
-		accountPolicies,
-		defaultReservePct,
-	});
+	const { storage, settings } = await openBrokerAuthStorage(brokerConfig);
 	await storage.credentials.reload();
 
 	// Build the model resolver + catalog from the ModelRegistry — the same
@@ -538,40 +529,7 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 			stopped.resolve();
 		}
 	};
-	const onSigint = (): void => {
-		void stop("SIGINT");
-	};
-	const onSigterm = (): void => {
-		void stop("SIGTERM");
-	};
-	process.once("SIGINT", onSigint);
-	process.once("SIGTERM", onSigterm);
-
-	try {
-		await stopped.promise;
-	} finally {
-		process.off("SIGINT", onSigint);
-		process.off("SIGTERM", onSigterm);
-	}
-}
-
-async function runToken(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
-	if (flags.regenerate) {
-		const next = generateToken();
-		await writeTokenFile(getTokenFilePath(), next);
-		if (flags.json) {
-			process.stdout.write(`${JSON.stringify({ token: next, path: getTokenFilePath() })}\n`);
-		} else {
-			process.stdout.write(`${next}\n`);
-		}
-		return;
-	}
-	const token = await ensureToken();
-	if (flags.json) {
-		process.stdout.write(`${JSON.stringify({ token, path: getTokenFilePath() })}\n`);
-	} else {
-		process.stdout.write(`${token}\n`);
-	}
+	await untilShutdownSignal(signal => void stop(signal), stopped.promise);
 }
 
 async function runStatus(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
@@ -663,7 +621,7 @@ export async function runAuthGatewayCommand(cmd: AuthGatewayCommandArgs): Promis
 			await runAuthGatewayStdio();
 			return;
 		case "token":
-			await runToken(cmd.flags);
+			await printTokenFile(getTokenFilePath(), ensureToken, cmd.flags);
 			return;
 		case "status":
 			await runStatus(cmd.flags);
@@ -739,12 +697,13 @@ function pickProbeCandidates(provider: string): Model<Api>[] {
 
 /**
  * Compose the apiKey bytes a provider's chat endpoint expects, given a
- * post-refresh probe credential. Mirrors `getOAuthApiKey` for the providers
- * that require a structured blob; otherwise returns the raw access token /
- * API key.
+ * post-refresh probe credential. A key the provider's `getApiKey` hook built
+ * is sent as-is; otherwise mirrors `getOAuthApiKey` for the providers that
+ * require a structured blob, or returns the raw access token / API key.
  */
 function composeProbeApiKey(provider: string, credential: CompletionProbeInput["credential"]): string {
 	if (credential.type === "api_key") return credential.apiKey;
+	if (credential.apiKey !== undefined) return credential.apiKey;
 	// Structured providers expect a JSON credential blob (`{ token, projectId, … }`) rather than the raw token.
 	if (authPolicyFor(provider)?.apiKeyFormat !== "structured") return credential.accessToken;
 	return JSON.stringify({
@@ -814,6 +773,7 @@ export function createStrictCompletionProbe(): CompletionProbe {
 		const oauthIdentity =
 			input.credential.type === "oauth"
 				? {
+						accountId: input.credential.accountId,
 						orgId: input.credential.orgId,
 						region: input.credential.region,
 						inferenceRegion: input.credential.inferenceRegion,
@@ -873,21 +833,7 @@ async function runCheck(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 		);
 	}
 
-	const accountPool = await loadAuthBrokerAccountPool();
-	const settings = await resolveEffectiveSettings();
-	const { accountPolicies, defaultReservePct } = await loadEffectiveAuthAccountPolicyConfig({ settings });
-	const client = createBrokerClient(brokerConfig);
-	const initialSnapshot = await fetchBrokerSnapshot(client);
-	const store = new RemoteAuthCredentialStore({
-		client,
-		initialSnapshot,
-		accountPool,
-	});
-	const storage = new AuthStorage(store, {
-		sourceLabel: `broker ${brokerConfig.url}`,
-		accountPolicies,
-		defaultReservePct,
-	});
+	const { storage, settings } = await openBrokerAuthStorage(brokerConfig);
 	try {
 		await storage.credentials.reload();
 		const results = await storage.health.check({

@@ -6,6 +6,7 @@
  */
 
 import type { Api, ApiKey, AssistantMessage, Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
+import { joinTextContent } from "@oh-my-pi/pi-ai/utils/text-content";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { preferredDialect } from "@oh-my-pi/pi-catalog/identity";
 import { prompt } from "@oh-my-pi/pi-utils";
@@ -24,15 +25,12 @@ import {
 import branchSummaryPrompt from "./prompts/branch-summary.md" with { type: "text" };
 import branchSummaryPreamble from "./prompts/branch-summary-preamble.md" with { type: "text" };
 import {
-	computeFileLists,
-	createFileOps,
+	addSummaryFileOps,
 	extractFileOpsFromMessage,
-	type FileOperations,
+	incompleteOutputError,
 	SUMMARIZATION_SYSTEM_PROMPT,
 	serializeConversationForSummary,
-	stripReadSelector,
-	truncateToolResultForSummary,
-	upsertFileOperations,
+	toolResultSummaryText,
 } from "./utils";
 
 // ============================================================================
@@ -53,13 +51,11 @@ export interface BranchSummaryDetails {
 	modifiedFiles: string[];
 }
 
-export type { FileOperations } from "./utils";
-
 export interface BranchPreparation {
 	/** Messages extracted for summarization, in chronological order */
 	messages: AgentMessage[];
 	/** File operations extracted from tool calls */
-	fileOps: FileOperations;
+	fileOps: snapcompact.FileOperations;
 	/** Total estimated tokens in messages */
 	totalTokens: number;
 }
@@ -180,6 +176,8 @@ function getMessageFromEntry(entry: SessionEntry): AgentMessage | undefined {
 			return entry.message;
 
 		case "custom_message":
+			// A row kept out of context is not conversation: it must not use the summary's budget.
+			if (entry.excludeFromContext) return undefined;
 			return createCustomMessage(
 				entry.customType,
 				entry.content,
@@ -221,15 +219,9 @@ function estimateBranchSummaryTokens(message: AgentMessage, tokenizer: Tokenizer
 		return tokenizer.countMessage({ ...message, providerPayload: undefined }, { excludeEncryptedReasoning: true });
 	}
 	if (message.role !== "toolResult") return tokenizer.countMessage(message);
-	const text = message.content
-		.filter((c): c is { type: "text"; text: string } => c.type === "text")
-		.map(c => c.text)
-		.join("");
+	const text = toolResultSummaryText(message.content);
 	if (!text) return 0;
-	return tokenizer.countMessage({
-		...message,
-		content: [{ type: "text", text: truncateToolResultForSummary(text) }],
-	});
+	return tokenizer.countMessage({ ...message, content: [{ type: "text", text }] });
 }
 
 /**
@@ -251,7 +243,7 @@ export function prepareBranchEntries(
 	tokenBudget: number = 0,
 ): BranchPreparation {
 	const messages: AgentMessage[] = [];
-	const fileOps = createFileOps();
+	const fileOps = snapcompact.createFileOps();
 	let totalTokens = 0;
 
 	// First pass: collect file ops from ALL entries (even if they don't fit in token budget)
@@ -259,16 +251,7 @@ export function prepareBranchEntries(
 	// Only extract from pi-generated summaries (fromExtension !== true), not extension-generated ones
 	for (const entry of entries) {
 		if (entry.type === "branch_summary" && !entry.fromExtension && entry.details) {
-			const details = entry.details as BranchSummaryDetails;
-			if (Array.isArray(details.readFiles)) {
-				for (const f of details.readFiles) fileOps.read.add(stripReadSelector(f));
-			}
-			if (Array.isArray(details.modifiedFiles)) {
-				// Modified files go into both edited and written for proper deduplication
-				for (const f of details.modifiedFiles) {
-					fileOps.edited.add(f);
-				}
-			}
+			addSummaryFileOps(fileOps, entry.details as BranchSummaryDetails);
 		}
 	}
 
@@ -386,18 +369,16 @@ export async function generateBranchSummary(
 	if (response.stopReason === "error") {
 		return { error: response.errorMessage || "Summarization failed" };
 	}
-
-	let summary = response.content
-		.filter((c): c is { type: "text"; text: string } => c.type === "text")
-		.map(c => c.text)
-		.join("\n");
+	if (response.stopReason === "length") {
+		return { error: incompleteOutputError("Summarization failed") };
+	}
 
 	// Prepend preamble to provide context about the branch summary
-	summary = BRANCH_SUMMARY_PREAMBLE + summary;
+	let summary = BRANCH_SUMMARY_PREAMBLE + joinTextContent(response.content);
 
 	// Compute file lists and append to summary
-	const { readFiles, modifiedFiles } = computeFileLists(fileOps);
-	summary = upsertFileOperations(summary, readFiles, modifiedFiles, fileOps.read);
+	const { readFiles, modifiedFiles } = snapcompact.computeFileLists(fileOps);
+	summary = snapcompact.upsertFileOperations(summary, readFiles, modifiedFiles, fileOps.read);
 
 	return {
 		summary: summary || "No summary generated",

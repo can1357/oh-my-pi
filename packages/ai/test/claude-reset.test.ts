@@ -1,7 +1,11 @@
 import { describe, expect, it } from "bun:test";
-import { consumeClaudeResetCredit, listClaudeResetCredits, type UsageResetCredit } from "@oh-my-pi/pi-ai";
+import {
+	type ClaudeResetConsumeAuth,
+	consumeClaudeResetCredit,
+	listClaudeResetCredits,
+	type UsageResetCredit,
+} from "@oh-my-pi/pi-ai";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
-import type { UsageFetchContext } from "@oh-my-pi/pi-ai/usage";
 import { claudeUsageProvider } from "@oh-my-pi/pi-ai/usage/claude";
 
 interface CapturedCall {
@@ -11,10 +15,7 @@ interface CapturedCall {
 }
 
 function json(status: number, payload: unknown): Response {
-	return new Response(JSON.stringify(payload), {
-		status,
-		headers: { "content-type": "application/json" },
-	});
+	return new Response(JSON.stringify(payload), { status, headers: { "content-type": "application/json" } });
 }
 
 function recordingFetch(handler: (url: URL, init?: RequestInit) => Response): {
@@ -22,7 +23,7 @@ function recordingFetch(handler: (url: URL, init?: RequestInit) => Response): {
 	calls: CapturedCall[];
 } {
 	const calls: CapturedCall[] = [];
-	const fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+	const fetch: FetchImpl = async (input, init) => {
 		const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
 		calls.push({
 			url: rawUrl,
@@ -30,7 +31,7 @@ function recordingFetch(handler: (url: URL, init?: RequestInit) => Response): {
 			...(typeof init?.body === "string" ? { body: JSON.parse(init.body) as unknown } : {}),
 		});
 		return handler(new URL(rawUrl), init);
-	}) as FetchImpl;
+	};
 	return { fetch, calls };
 }
 
@@ -106,6 +107,14 @@ describe("listClaudeResetCredits", () => {
 			orgId: "org_1",
 			baseUrl: "https://api.anthropic.com/api/oauth",
 		});
+	});
+
+	it("maps a Fable launch grant onto the Fable weekly limit it clears", async () => {
+		const payload = cedarPayload();
+		payload.cedar_ember.grants[0].clears = ["five_hour", "seven_day_overage_included"];
+		const { fetch } = recordingFetch(() => json(200, payload));
+		const result = await listClaudeResetCredits({ accessToken: "token", orgId: "org_1", fetch });
+		expect(result?.credits[0]?.clears).toEqual(["anthropic:5h", "anthropic:7d:fable"]);
 	});
 
 	it("parses discovery quota evidence with the same normalized model windows as ordinary usage", async () => {
@@ -201,45 +210,45 @@ describe("listClaudeResetCredits", () => {
 	});
 });
 
+const consume = (fetch: FetchImpl, extra: Partial<ClaudeResetConsumeAuth> = {}) =>
+	consumeClaudeResetCredit({ accessToken: "token", orgId: "org_1", fetch, credit: CEDAR_CREDIT, ...extra });
+
+const SPEND = {
+	enabled: true,
+	used: { amount_minor: 1250, currency: "USD", exponent: 2 },
+	limit: { amount_minor: 5000, currency: "USD", exponent: 2 },
+};
+
+function fetchClaudeUsage(fetch: FetchImpl, orgId: string | undefined) {
+	return claudeUsageProvider.fetchUsage(
+		{
+			provider: "anthropic",
+			credential: { type: "oauth", accessToken: "token", accountId: "account_1", email: "user@example.com", orgId },
+		},
+		{ fetch },
+	);
+}
+
 describe("consumeClaudeResetCredit", () => {
 	it("resolves the organization UUID and sends the Cedar idempotency body once", async () => {
 		const { fetch, calls } = recordingFetch((url, init) => {
 			if (url.pathname.endsWith("/profile")) {
-				return json(200, {
-					account: { uuid: "account_not_the_org" },
-					organization: { uuid: "org_real" },
-				});
+				return json(200, { account: { uuid: "account_not_the_org" }, organization: { uuid: "org_real" } });
 			}
 			expect(init?.method).toBe("POST");
 			return json(200, { result: "reset", resets_left: 1 });
 		});
-		const result = await consumeClaudeResetCredit({
-			accessToken: "token",
-			fetch,
-			credit: CEDAR_CREDIT,
-			redeemRequestId: "request_123",
-		});
+		const result = await consume(fetch, { orgId: undefined, redeemRequestId: "request_123" });
 
 		expect(calls).toHaveLength(2);
 		expect(calls[1]?.url).toBe("https://api.anthropic.com/api/organizations/org_real/reset_rate_limits");
-		expect(calls[1]?.body).toEqual({
-			program: "cedar_ember",
-			grant_id: "grant_1",
-			request_id: "request_123",
-		});
-		expect(result).toMatchObject({
-			ok: true,
-			code: "reset",
-			cleared: ["anthropic:5h", "anthropic:7d:opus"],
-		});
+		expect(calls[1]?.body).toEqual({ program: "cedar_ember", grant_id: "grant_1", request_id: "request_123" });
+		expect(result).toMatchObject({ ok: true, code: "reset", cleared: ["anthropic:5h", "anthropic:7d:opus"] });
 	});
 
 	it("sends Juniper without an idempotency key and reports its 5h-only clear", async () => {
 		const { fetch, calls } = recordingFetch(() => json(200, { result: "reset" }));
-		const result = await consumeClaudeResetCredit({
-			accessToken: "token",
-			orgId: "org_1",
-			fetch,
+		const result = await consume(fetch, {
 			redeemRequestId: "must_not_be_sent",
 			credit: {
 				id: "juniper_tide",
@@ -255,54 +264,28 @@ describe("consumeClaudeResetCredit", () => {
 		expect(result).toMatchObject({ ok: true, code: "reset", cleared: ["anthropic:5h"] });
 	});
 
-	it("normalizes known business outcomes and preserves unknown future outcomes", async () => {
-		const outcomes = ["already_used", "not_limited", "future_outcome"];
-		const { fetch } = recordingFetch(() => json(200, { result: outcomes.shift(), reason: "server_reason" }));
-		const alreadyUsed = await consumeClaudeResetCredit({
-			accessToken: "token",
-			orgId: "org_1",
-			fetch,
-			credit: CEDAR_CREDIT,
-		});
-		const notLimited = await consumeClaudeResetCredit({
-			accessToken: "token",
-			orgId: "org_1",
-			fetch,
-			credit: CEDAR_CREDIT,
-		});
-		const future = await consumeClaudeResetCredit({
-			accessToken: "token",
-			orgId: "org_1",
-			fetch,
-			credit: CEDAR_CREDIT,
-		});
-
-		expect(alreadyUsed).toMatchObject({ ok: false, code: "already_redeemed", reason: "server_reason" });
-		expect(notLimited).toMatchObject({ ok: false, code: "nothing_to_reset", reason: "server_reason" });
-		expect(future).toMatchObject({ ok: false, code: "future_outcome", reason: "server_reason" });
+	it.each([
+		["already_used", "already_redeemed"],
+		["not_limited", "nothing_to_reset"],
+		["future_outcome", "future_outcome"],
+	])("maps business outcome %s to %s", async (outcome, code) => {
+		const { fetch } = recordingFetch(() => json(200, { result: outcome, reason: "server_reason" }));
+		expect(await consume(fetch)).toMatchObject({ ok: false, code, reason: "server_reason" });
 	});
 
 	it("never reports success for malformed or non-2xx claim responses", async () => {
-		const malformed = recordingFetch(() => json(200, {}));
-		expect(
-			await consumeClaudeResetCredit({
-				accessToken: "token",
-				orgId: "org_1",
-				fetch: malformed.fetch,
-				credit: CEDAR_CREDIT,
-			}),
-		).toMatchObject({ ok: false, code: "malformed_response", status: 200 });
+		expect(await consume(recordingFetch(() => json(200, {})).fetch)).toMatchObject({
+			ok: false,
+			code: "malformed_response",
+			status: 200,
+		});
 
 		const failed = recordingFetch(() => json(503, { result: "reset" }));
-		expect(
-			await consumeClaudeResetCredit({
-				accessToken: "token",
-				orgId: "org_1",
-				baseUrl: "https://mirror.example/claude/v1",
-				fetch: failed.fetch,
-				credit: CEDAR_CREDIT,
-			}),
-		).toMatchObject({ ok: false, code: "http_503", status: 503 });
+		expect(await consume(failed.fetch, { baseUrl: "https://mirror.example/claude/v1" })).toMatchObject({
+			ok: false,
+			code: "http_503",
+			status: 503,
+		});
 		expect(failed.calls.map(call => call.url)).toEqual([
 			"https://mirror.example/claude/api/organizations/org_1/reset_rate_limits",
 		]);
@@ -311,20 +294,7 @@ describe("consumeClaudeResetCredit", () => {
 
 describe("Claude usage reset integration", () => {
 	it("returns reset inventory even when Claude reports no usage limits", async () => {
-		const { fetch } = recordingFetch(() => json(200, cedarPayload()));
-		const report = await claudeUsageProvider.fetchUsage(
-			{
-				provider: "anthropic",
-				credential: {
-					type: "oauth",
-					accessToken: "token",
-					accountId: "account_1",
-					email: "user@example.com",
-					orgId: "org_1",
-				},
-			},
-			{ fetch },
-		);
+		const report = await fetchClaudeUsage(recordingFetch(() => json(200, cedarPayload())).fetch, "org_1");
 
 		expect(report?.limits).toEqual([]);
 		expect(report?.resetCredits).toMatchObject({ availableCount: 2, nextCreditId: "grant_1" });
@@ -342,31 +312,14 @@ describe("Claude usage reset integration", () => {
 						scope: { model: { display_name: "Fable" } },
 					},
 				],
-				spend: {
-					enabled: true,
-					used: { amount_minor: 1250, currency: "USD", exponent: 2 },
-					limit: { amount_minor: 5000, currency: "USD", exponent: 2 },
-				},
+				spend: SPEND,
 				cedar_ember: cedarPayload().cedar_ember,
 			}),
 		);
-		const context: UsageFetchContext = { fetch };
-		const report = await claudeUsageProvider.fetchUsage(
-			{
-				provider: "anthropic",
-				credential: {
-					type: "oauth",
-					accessToken: "token",
-					accountId: "account_1",
-					email: "user@example.com",
-					orgId: "org_1",
-				},
-			},
-			context,
-		);
+		const report = await fetchClaudeUsage(fetch, "org_1");
 
 		expect(report?.resetCredits).toMatchObject({ availableCount: 2, nextCreditId: "grant_1" });
-		expect(calls).toHaveLength(1);
+		expect(calls.filter(call => new URL(call.url).pathname.endsWith("/usage"))).toHaveLength(1);
 		expect(report?.limits.find(limit => limit.id === "anthropic:extra")?.amount.used).toBe(12.5);
 		expect(report?.limits.find(limit => limit.id === "anthropic:7d:fable")?.amount.usedFraction).toBe(0.61);
 	});
@@ -383,48 +336,24 @@ describe("Claude usage reset integration", () => {
 				? json(200, { ...unevaluated, cedar_ember: cedarPayload().cedar_ember })
 				: json(200, unevaluated),
 		);
-		const report = await claudeUsageProvider.fetchUsage(
-			{
-				provider: "anthropic",
-				credential: {
-					type: "oauth",
-					accessToken: "token",
-					accountId: "account_1",
-					email: "user@example.com",
-					orgId: "org_1",
-				},
-			},
-			{ fetch },
-		);
+		const report = await fetchClaudeUsage(fetch, "org_1");
 
-		expect(calls.map(call => new URL(call.url).search)).toEqual(["", "?cedar_ember=1&skip_spend=1"]);
+		expect(
+			calls
+				.map(call => new URL(call.url))
+				.filter(url => url.pathname.endsWith("/usage"))
+				.map(url => url.search),
+		).toEqual(["", "?cedar_ember=1&skip_spend=1"]);
 		expect(report?.resetCredits).toMatchObject({ availableCount: 2, nextCreditId: "grant_1" });
 	});
 
 	it("keeps the full usage report when reset discovery fails", async () => {
-		const { fetch } = recordingFetch(url => {
-			if (url.search !== "") return json(503, { error: "unavailable" });
-			return json(200, {
-				five_hour: { utilization: 25, resets_at: "2099-09-23T00:00:00Z" },
-				spend: {
-					enabled: true,
-					used: { amount_minor: 1250, currency: "USD", exponent: 2 },
-					limit: { amount_minor: 5000, currency: "USD", exponent: 2 },
-				},
-			});
-		});
-		const report = await claudeUsageProvider.fetchUsage(
-			{
-				provider: "anthropic",
-				credential: {
-					type: "oauth",
-					accessToken: "token",
-					accountId: "account_1",
-					email: "user@example.com",
-				},
-			},
-			{ fetch },
+		const { fetch } = recordingFetch(url =>
+			url.search !== ""
+				? json(503, { error: "unavailable" })
+				: json(200, { five_hour: { utilization: 25, resets_at: "2099-09-23T00:00:00Z" }, spend: SPEND }),
 		);
+		const report = await fetchClaudeUsage(fetch, undefined);
 
 		expect(report?.resetCredits).toBeUndefined();
 		expect(report?.limits.map(limit => limit.id)).toEqual(["anthropic:5h", "anthropic:extra"]);

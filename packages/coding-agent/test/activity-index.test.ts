@@ -1,6 +1,5 @@
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
-import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { AgentActivityIndex, activityRowsFromProgress } from "../src/activity";
 
@@ -8,28 +7,51 @@ function messageEntry(id: string, timestamp: number, message: Record<string, unk
 	return JSON.stringify({ type: "message", id, timestamp, message: { timestamp, ...message } });
 }
 
+function transcript(dir: TempDir, ...rows: string[]) {
+	const file = dir.join("worker.jsonl");
+	return Bun.write(file, rows.join("\n") + "\n").then(() => file);
+}
+
+function answer(id: string, at: number, content: string) {
+	return messageEntry(id, at, { role: "assistant", content });
+}
+
+function remoteTranscript(initial: string) {
+	let bytes = Buffer.from(initial);
+	const offsets: number[] = [];
+	const activity = new AgentActivityIndex({
+		remote: {
+			readTranscript: async (_agentId, fromByte) => {
+				offsets.push(fromByte);
+				return { text: bytes.subarray(fromByte).toString("utf-8"), newSize: bytes.byteLength };
+			},
+		},
+	});
+	return {
+		activity,
+		offsets,
+		replace: (text: string) => {
+			bytes = Buffer.from(text);
+		},
+	};
+}
+
 describe("AgentActivityIndex", () => {
 	it("normalizes transcript responses and paired tool calls without duplicating terminal rows", async () => {
 		using tempDir = TempDir.createSync("@activity-index-");
-		const sessionFile = path.join(tempDir.path(), "worker.jsonl");
-		await Bun.write(
-			sessionFile,
-			`${[
-				messageEntry("response-1", 1_000, {
-					role: "assistant",
-					content: [{ type: "text", text: "Reviewed the parser\nand found one issue." }],
-				}),
-				messageEntry("tool-call", 2_000, {
-					role: "assistant",
-					content: [{ type: "toolCall", id: "call-1", name: "read", arguments: { path: "src/a.ts" } }],
-				}),
-				messageEntry("tool-result", 3_000, {
-					role: "toolResult",
-					toolCallId: "call-1",
-					toolName: "read",
-					content: [{ type: "text", text: "file contents" }],
-				}),
-			].join("\n")}\n`,
+		const sessionFile = await transcript(
+			tempDir,
+			answer("response-1", 1_000, "Reviewed the parser\nand found one issue."),
+			messageEntry("tool-call", 2_000, {
+				role: "assistant",
+				content: [{ type: "toolCall", id: "call-1", name: "read", arguments: { path: "src/a.ts" } }],
+			}),
+			messageEntry("tool-result", 3_000, {
+				role: "toolResult",
+				toolCallId: "call-1",
+				toolName: "read",
+				content: "file contents",
+			}),
 		);
 		const activity = new AgentActivityIndex();
 		await activity.sync("Worker", sessionFile);
@@ -55,18 +77,15 @@ describe("AgentActivityIndex", () => {
 
 	it("tails appended JSONL incrementally and scopes rows by agent subtree", async () => {
 		using tempDir = TempDir.createSync("@activity-index-tail-");
-		const parentFile = path.join(tempDir.path(), "parent.jsonl");
-		const childFile = path.join(tempDir.path(), "child.jsonl");
-		await Bun.write(parentFile, `${messageEntry("p1", 1_000, { role: "assistant", content: "Parent result" })}\n`);
-		await Bun.write(childFile, `${messageEntry("c1", 2_000, { role: "assistant", content: "Child result" })}\n`);
+		const parentFile = tempDir.join("parent.jsonl");
+		const childFile = tempDir.join("child.jsonl");
+		await Bun.write(parentFile, `${answer("p1", 1_000, "Parent result")}\n`);
+		await Bun.write(childFile, `${answer("c1", 2_000, "Child result")}\n`);
 		const activity = new AgentActivityIndex();
 		await Promise.all([activity.sync("Parent", parentFile), activity.sync("Child", childFile)]);
 		expect(activity.query({ agentIds: new Set(["Parent"]) }).map(row => row.agentId)).toEqual(["Parent"]);
 
-		await fs.appendFile(
-			childFile,
-			`${messageEntry("c2", 3_000, { role: "assistant", content: "New child result" })}\n`,
-		);
+		await fs.appendFile(childFile, `${answer("c2", 3_000, "New child result")}\n`);
 		await Promise.all([activity.sync("Parent", parentFile), activity.sync("Child", childFile)]);
 		expect(activity.query({ agentIds: new Set(["Parent", "Child"]) }).map(row => row.entryId)).toEqual([
 			"p1",
@@ -96,7 +115,7 @@ describe("AgentActivityIndex", () => {
 
 	it("bounds retained rows and drops terminal tool mappings after eviction", async () => {
 		using tempDir = TempDir.createSync("@activity-index-bound-");
-		const sessionFile = path.join(tempDir.path(), "worker.jsonl");
+		const sessionFile = tempDir.join("worker.jsonl");
 		const lines: string[] = [];
 		for (let index = 0; index < 300; index++) {
 			const callId = `call-${index}`;
@@ -125,31 +144,22 @@ describe("AgentActivityIndex", () => {
 		expect(activity.retainedToolMappings("Worker")).toBe(0);
 	});
 
-	it("tails remote transcripts from a bounded offset and refetches after rotation", async () => {
-		let transcript = `${"x".repeat(300_000)}\n${messageEntry("recent", 2_000, {
-			role: "assistant",
-			content: "Recent remote result",
-		})}\n`;
-		const offsets: number[] = [];
-		const activity = new AgentActivityIndex({
-			remote: {
-				readTranscript: async (_agentId, fromByte) => {
-					offsets.push(fromByte);
-					const bytes = Buffer.from(transcript);
-					if (fromByte >= bytes.byteLength) return { text: "", newSize: bytes.byteLength };
-					return { text: bytes.subarray(fromByte).toString("utf-8"), newSize: bytes.byteLength };
-				},
-			},
-		});
-
+	it("tails remotely from a bounded offset and clears even after an empty rotation", async () => {
+		const initial = `${"x".repeat(300_000)}\n${answer("recent", 2_000, "Recent remote result")}\n`;
+		const { activity, offsets, replace } = remoteTranscript(initial);
 		await activity.sync("Guest");
-		expect(offsets[0]).toBe(Number.MAX_SAFE_INTEGER);
-		expect(offsets[1]).toBe(Buffer.byteLength(transcript) - 256 * 1024);
+		expect(offsets.slice(0, 2)).toEqual([Number.MAX_SAFE_INTEGER, Buffer.byteLength(initial) - 256 * 1024]);
 		expect(activity.query().map(row => row.summary)).toEqual(["Recent remote result"]);
 
-		transcript = `${messageEntry("rotated", 3_000, { role: "assistant", content: "After rotation" })}\n`;
+		replace(`${answer("rotated", 3_000, "After rotation")}\n`);
 		await activity.sync("Guest");
 		expect(activity.query().map(row => row.summary)).toEqual(["After rotation"]);
+		expect(activity.recent("Guest").map(row => row.summary)).toEqual(["After rotation"]);
+
+		replace("");
+		await activity.sync("Guest");
+		expect(activity.query()).toEqual([]);
+		expect(activity.recent("Guest")).toEqual([]);
 	});
 
 	it("swallows rejecting remote transcript reads without throwing", async () => {
@@ -164,44 +174,9 @@ describe("AgentActivityIndex", () => {
 		expect(activity.query()).toEqual([]);
 	});
 
-	it("drops a truncated remote transcript's rows even when the new tail has none", async () => {
-		let transcript = `${messageEntry("old", 1_000, { role: "assistant", content: "Old remote result" })}\n`;
-		const activity = new AgentActivityIndex({
-			remote: {
-				readTranscript: async (_agentId, fromByte) => {
-					const bytes = Buffer.from(transcript);
-					return {
-						text: bytes.subarray(Math.min(fromByte, bytes.byteLength)).toString("utf-8"),
-						newSize: bytes.byteLength,
-					};
-				},
-			},
-		});
-		await activity.sync("Guest");
-		expect(activity.query().map(row => row.summary)).toEqual(["Old remote result"]);
-		expect(activity.recent("Guest").map(row => row.summary)).toEqual(["Old remote result"]);
-
-		transcript = "";
-		await activity.sync("Guest");
-		expect(activity.query()).toEqual([]);
-		expect(activity.recent("Guest")).toEqual([]);
-	});
-
-	it("keeps a long response whose text follows a long run of leading whitespace", async () => {
-		using tempDir = TempDir.createSync("@activity-index-whitespace-");
-		const sessionFile = path.join(tempDir.path(), "worker.jsonl");
-		await Bun.write(
-			sessionFile,
-			`${messageEntry("r1", 1_000, { role: "assistant", content: `${" \n".repeat(5_000)}Visible answer` })}\n`,
-		);
-		const activity = new AgentActivityIndex();
-		await activity.sync("Worker", sessionFile);
-		expect(activity.query().map(row => row.summary)).toEqual(["Visible answer"]);
-	});
-
 	it("retains the newest rows when one sync ingests a large backlog", async () => {
 		using tempDir = TempDir.createSync("@activity-index-backlog-");
-		const sessionFile = path.join(tempDir.path(), "worker.jsonl");
+		const sessionFile = tempDir.join("worker.jsonl");
 		const lines = Array.from({ length: 1_000 }, (_, index) =>
 			messageEntry(`r${index}`, 1_000 + index, { role: "assistant", content: `answer ${index}` }),
 		);
@@ -212,5 +187,21 @@ describe("AgentActivityIndex", () => {
 		expect(rows).toHaveLength(256);
 		expect(rows[0]?.summary).toBe("answer 744");
 		expect(rows.at(-1)?.summary).toBe("answer 999");
+	});
+
+	it.each([false, true])("keeps the first appended answer after a user-only tail (remote=%s)", async remote => {
+		using tmp = TempDir.createSync("@omp-activity-tail-");
+		const user = messageEntry("u1", 1_000, { role: "user", content: "Do the task" });
+		const initial = `${user}\n`;
+		const appended = `${answer("a1", 2_000, `${" \n".repeat(5_000)}Visible answer`)}\n`;
+		const file = remote ? undefined : await transcript(tmp, user);
+		const adapter = remote ? remoteTranscript(initial) : undefined;
+		const activity = adapter?.activity ?? new AgentActivityIndex();
+		await activity.sync("Worker", file);
+		expect(activity.query()).toEqual([]);
+		if (adapter) adapter.replace(initial + appended);
+		else await fs.appendFile(file!, appended);
+		await activity.sync("Worker", file);
+		expect(activity.query().map(row => row.summary)).toEqual(["Visible answer"]);
 	});
 });

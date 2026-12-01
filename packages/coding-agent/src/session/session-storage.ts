@@ -1,23 +1,26 @@
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
-import * as os from "node:os";
 import * as path from "node:path";
 import { FileLock as NativeFileLock } from "@oh-my-pi/pi-natives";
-import { getSessionOwnersDir } from "@oh-my-pi/pi-utils/dirs";
+import { getSessionOwnersDir, getSessionsDir, getTestTempDir } from "@oh-my-pi/pi-utils/dirs";
 import { isBunTestRuntime } from "@oh-my-pi/pi-utils/env";
-import { type FileLockHandle, tryAcquireFileLock, withFileLockSync } from "@oh-my-pi/pi-utils/file-lock";
+import {
+	acquireFileLockSync,
+	type FileLockHandle,
+	isFileLockHeld,
+	tryAcquireFileLock,
+	withFileLockSync,
+} from "@oh-my-pi/pi-utils/file-lock";
 import { type FsError, hasFsCode, isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import * as logger from "@oh-my-pi/pi-utils/logger";
+import { popLoopPhase, pushLoopPhase, withLoopPhase } from "@oh-my-pi/pi-utils/loop-phase";
 import { peekFileEnds } from "@oh-my-pi/pi-utils/peek-file";
+import { isPidAlive } from "@oh-my-pi/pi-utils/pid";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
 import { toError } from "@oh-my-pi/pi-utils/type-guards";
-import { isAssistantMessageLine } from "./session-entries";
-import {
-	overlayTitleSlotContent,
-	parseTitleSlotFromContent,
-	type SessionTitleUpdate,
-	serializeTitleSlot,
-} from "./session-title-slot";
+import { readSessionHeaderIdSync } from "./session-header-id";
+import { overlayTitleSlotContent, type SessionTitleUpdate, serializeTitleSlot } from "./session-title-slot";
+import { purgeDeletedSessionRows } from "./session-db-purge";
 
 /** Shared base flags for the held transcript descriptor; callers add `O_APPEND` or `O_TRUNC`. */
 const SESSION_WRITE_FLAGS = fs.constants.O_WRONLY | fs.constants.O_CREAT;
@@ -206,20 +209,22 @@ export interface SessionStorage {
 	/** Read the requested UTF-8 byte windows from the head and tail of the file. */
 	readTextSlices(path: string, prefixBytes: number, suffixBytes: number): Promise<[string, string]>;
 	/**
-	 * True when any complete `message` record in the file carries an assistant
-	 * role. Scans line boundaries across the whole file (middle included) so a
-	 * >prefix assistant record before a fixed-size tail window still counts.
-	 * Optional: backends without cheap full scans omit it and callers fall back
-	 * to prefix/suffix marker evidence.
+	 * Feed each line of the file to `visit`, in order, until it returns true or
+	 * the file ends. Lets callers find records that fall between the bounded
+	 * {@link readTextSlices} windows. Optional: backends without cheap full scans
+	 * omit it and callers keep the window evidence.
 	 */
-	hasAssistantTurn?(path: string): Promise<boolean>;
+	scanLines?(path: string, visit: (line: string) => boolean): Promise<void>;
 	writeText(path: string, content: string): Promise<void>;
 	writeTextAtomic(path: string, content: string, options?: WriteTextAtomicOptions): Promise<void>;
 	/** Streaming {@link writeTextAtomic}, optional on the same terms as {@link writeLinesSync}. */
 	writeLinesAtomic?(path: string, lines: readonly string[], options?: WriteTextAtomicOptions): Promise<void>;
 	rename(path: string, nextPath: string): Promise<void>;
 	unlink(path: string): Promise<void>;
-	deleteSessionWithArtifacts(sessionPath: string): Promise<void>;
+	deleteSessionWithArtifacts(
+		sessionPath: string,
+		options?: { historyDbPath?: string; statsDbPath?: string },
+	): Promise<void>;
 	/**
 	 * Run a synchronous session mutation under the backend's cross-process
 	 * lock. Optional because only backends with a process-shared lock can
@@ -236,7 +241,19 @@ export interface SessionStorage {
 	 * Optional because only backends with a process-owned lock can tell that
 	 * another process writes a session.
 	 */
-	claimSession?(sessionId: string, sessionPath: string): (() => void) | null;
+	claimSession?(
+		sessionId: string,
+		sessionPath: string,
+		options?: { draftCwd?: string; draftDirectories?: readonly string[] },
+	): (() => void) | null;
+	/**
+	 * Whether another live process holds the claim (see `claimSession`) on the
+	 * session journaled at `sessionPath`, observed without taking it, so the
+	 * probe never makes the owner's own claim fail. `SessionManager.continueRecent`
+	 * starts a new session instead of resuming one a running process writes.
+	 * Optional for the same reason as `claimSession`.
+	 */
+	isSessionOwnedElsewhere?(sessionPath: string): boolean;
 	/**
 	 * Atomically delete a session and its artifacts only when `shouldDelete`
 	 * accepts the current session content. Optional because backends without a
@@ -293,6 +310,11 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 	#fd: number;
 	/** Identity of the file `#fd` is open on: fixed for the descriptor's lifetime, so read once per descriptor. */
 	#heldIdentity: { ino: bigint; dev: bigint } | undefined;
+	/**
+	 * By-name identity the session path reported when a descriptor-verified check
+	 * last found it naming `#fd`; reset whenever `#fd` changes.
+	 */
+	#pathIdentity: { ino: bigint; dev: bigint } | undefined;
 	#fpath: string;
 	#publishLock: ((append: () => void, landed: () => boolean) => void) | undefined;
 	#closed = false;
@@ -334,20 +356,43 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 	}
 
 	/**
+	 * Whether the session path still names `#fd`: `undefined` when the path is
+	 * missing. By-name and handle identity disagree on Windows FSLogix disks, so
+	 * the first check per descriptor compares through a descriptor and records
+	 * the path's by-name identity; later checks compare by name to that record,
+	 * since re-opening a just-written file costs milliseconds on Windows
+	 * (on-access scanning). The by-name read precedes the descriptor check, so a
+	 * replacement between the two is never recorded as ours.
+	 */
+	#pathNamesHeld(): boolean | undefined {
+		let named: fs.BigIntStats;
+		try {
+			named = fs.statSync(this.#fpath, { bigint: true });
+		} catch (err) {
+			if (isEnoent(err)) return undefined;
+			throw err;
+		}
+		const recorded = this.#pathIdentity;
+		if (recorded) return named.ino === recorded.ino && named.dev === recorded.dev;
+		const live = statPathByHandle(this.#fpath);
+		if (!live) return undefined;
+		const held = this.#heldFile();
+		if (live.ino !== held.ino || live.dev !== held.dev) return false;
+		this.#pathIdentity = { ino: named.ino, dev: named.dev };
+		return true;
+	}
+
+	/**
 	 * A publish that renamed a fresh file over the session path leaves this
 	 * writer's descriptor on the orphaned previous inode, where the append would
 	 * be silently lost. Under the publish lock no cooperating replacement can
 	 * interleave, so re-open the live path when its identity changed.
 	 *
-	 * Returns the size of the descriptor the next write appends to: while the
-	 * path still names the held file, the one path identity read serves both the
-	 * identity check and the append rollback point.
+	 * Returns the size of the descriptor the next write appends to (the append
+	 * rollback point).
 	 */
 	#reopenIfReplaced(): number {
-		const held = this.#heldFile();
-		const live = statPathByHandle(this.#fpath);
-		if (!live) return fs.fstatSync(this.#fd).size;
-		if (live.ino === held.ino && live.dev === held.dev) return Number(live.size);
+		if (this.#pathNamesHeld() !== false) return fs.fstatSync(this.#fd).size;
 		const nextFd = fs.openSync(this.#fpath, SESSION_WRITE_FLAGS | fs.constants.O_APPEND);
 		writerRegistry.unregister(this);
 		try {
@@ -357,6 +402,7 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		}
 		this.#fd = nextFd;
 		this.#heldIdentity = undefined;
+		this.#pathIdentity = undefined;
 		writerRegistry.register(this, nextFd, this);
 		const next = fs.fstatSync(nextFd, { bigint: true });
 		this.#heldIdentity = { ino: next.ino, dev: next.dev };
@@ -369,10 +415,7 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 	 * and `#reopenIfReplaced` would append to the same descriptor again.
 	 */
 	#holdsLivePath(): boolean {
-		const held = this.#heldFile();
-		const live = statPathByHandle(this.#fpath);
-		if (!live) return true;
-		return live.ino === held.ino && live.dev === held.dev;
+		return this.#pathNamesHeld() !== false;
 	}
 
 	#recordError(err: unknown): Error {
@@ -528,24 +571,13 @@ function publishLockPid(content: string): number | undefined {
 	return Number.isSafeInteger(pid) && pid > 0 ? pid : undefined;
 }
 
-function isPidAlive(pid: number): boolean {
-	try {
-		process.kill(pid, 0);
-		return true;
-	} catch (err) {
-		// ESRCH: no such process (dead). EPERM: alive without signal
-		// permission. Anything else: assume alive (fail closed).
-		return hasFsCode(err, "EPERM") || !hasFsCode(err, "ESRCH");
-	}
-}
-
 /**
  * This process's ownership leases by session id, shared by every
  * `FileSessionStorage` instance: managers in one process share one lease per
  * session and only ever contend with other processes. The OS reclaims a lease
  * when its process exits, so a crashed owner never blocks a later claim.
  */
-const sessionLeases = new Map<string, { lease: FileLockHandle; holders: number }>();
+const sessionLeases = new Map<string, { lease: FileLockHandle; holders: number; draftMarker?: string }>();
 
 const TEST_SESSION_OWNERS_DIR_ENV = "PI_TEST_SESSION_OWNERS_DIR";
 
@@ -560,8 +592,7 @@ const TEST_SESSION_OWNERS_DIR_ENV = "PI_TEST_SESSION_OWNERS_DIR";
 function testSessionOwnersDir(): string | undefined {
 	const exported = process.env[TEST_SESSION_OWNERS_DIR_ENV];
 	if (exported || !isBunTestRuntime()) return exported;
-	const uid = typeof process.getuid === "function" ? process.getuid() : os.userInfo().username;
-	const dir = path.join(os.tmpdir(), `omp-test-session-owners-${uid}`);
+	const dir = getTestTempDir("omp-test-session-owners");
 	process.env[TEST_SESSION_OWNERS_DIR_ENV] = dir;
 	return dir;
 }
@@ -571,105 +602,189 @@ function sessionOwnersDir(): string {
 	return testSessionOwnersDir() ?? getSessionOwnersDir();
 }
 
-/** Bytes read to find a header at claim time: the title slot plus a header line fit well inside. */
-const SESSION_HEADER_PREFIX_BYTES = 64 * 1024;
-
 /**
- * The session id in the header of the file at `sessionPath`, read
- * synchronously from a bounded prefix (past the title slot), or `undefined`
- * when there is no readable file or no header in that prefix.
+ * The lock path of a session's ownership lease, shared by every acquirer and
+ * prober so they cannot disagree on the name. Keyed by the session id from the
+ * journal's header, not by the file's path, so every process that reaches the
+ * journal (through a symlink, a hard link, or after a move) meets the same
+ * lease. Ids read from a file are untrusted: anything but a plain token is
+ * hashed so it cannot name a path outside the directory.
  */
-function readSessionHeaderIdSync(sessionPath: string): string | undefined {
-	let prefix: string;
-	try {
-		const fd = fs.openSync(sessionPath, "r");
-		try {
-			const buf = Buffer.alloc(SESSION_HEADER_PREFIX_BYTES);
-			prefix = buf.toString("utf8", 0, fs.readSync(fd, buf, 0, buf.length, 0));
-		} finally {
-			fs.closeSync(fd);
-		}
-	} catch {
-		return undefined;
-	}
-	if (parseTitleSlotFromContent(prefix)) prefix = prefix.slice(prefix.indexOf("\n") + 1);
-	const end = prefix.indexOf("\n");
-	if (end === -1) return undefined;
-	try {
-		const entry: unknown = JSON.parse(prefix.slice(0, end));
-		if (entry && typeof entry === "object" && "type" in entry && entry.type === "session" && "id" in entry) {
-			return typeof entry.id === "string" ? entry.id : undefined;
-		}
-	} catch {}
-	return undefined;
-}
-
-/**
- * Take a session's ownership lease without waiting, or `null` while another
- * process holds it. A process writing the session holds it (see
- * `FileSessionStorage.claimSession`) until it exits; `omp gc` probes it to tell
- * whether a session is live. Keyed by the session id from the journal's
- * header, not by the file's path, so every process that reaches the journal
- * (through a symlink, a hard link, or after a move) meets the same lease. Ids
- * read from a file are untrusted: anything but a plain token is hashed so it
- * cannot name a path outside the directory. Throws when the lock cannot be
- * probed.
- */
-export function tryAcquireSessionLease(sessionId: string): FileLockHandle | null {
+function sessionLeasePath(sessionId: string, createDir: boolean): string {
 	const name = /^[A-Za-z0-9_-]{1,128}$/.test(sessionId)
 		? sessionId
 		: `h-${Bun.hash.wyhash(sessionId).toString(16).padStart(16, "0")}`;
-	const lockPath = path.join(sessionOwnersDir(), name);
-	// Linux (abstract socket) and Windows (named mutex) locks never touch the
-	// filesystem; elsewhere the lock is a `flock` sidecar in that directory. The
-	// sidecars are empty and never removed: unlinking a flock file can split one
-	// lease between a holder of the old inode and a creator of a new one.
-	if (process.platform !== "linux" && process.platform !== "win32") {
-		const dir = path.dirname(lockPath);
-		fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+	const dir = sessionOwnersDir();
+	// Windows (named mutex) locks never touch the filesystem; elsewhere the lock
+	// is a sidecar in that directory. The sidecars are empty and never removed:
+	// unlinking a lock file can split one lease between a holder of the old inode
+	// and a creator of a new one.
+	if (process.platform !== "win32") {
+		if (createDir) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
 		// The test-run dir sits in the shared OS temp dir, where another local
 		// user could pre-create it or plant a symlink: refuse anything but a
-		// directory this user owns that nobody else can enter.
-		const st = fs.lstatSync(dir);
+		// directory this user owns that nobody else can enter. A probe of a
+		// directory nobody created yet still goes to the lock, which on Linux
+		// also sees a lease an older build holds as an abstract socket.
+		let st: fs.Stats;
+		try {
+			st = fs.lstatSync(dir);
+		} catch (err) {
+			if (!createDir && isEnoent(err)) return path.join(dir, name);
+			throw err;
+		}
 		const uid = process.getuid?.();
 		if (!st.isDirectory() || (uid !== undefined && st.uid !== uid) || (st.mode & 0o077) !== 0) {
 			throw new Error(`Session ownership lease directory ${dir} is not a private directory owned by this user`);
 		}
 	}
-	return tryAcquireFileLock(lockPath);
+	return path.join(dir, name);
+}
+
+/**
+ * Take a session's ownership lease without waiting, or `null` while another
+ * process holds it. A process writing the session holds it (see
+ * `FileSessionStorage.claimSession`) until it exits; `omp gc` takes it to
+ * delete a session no running process owns. Throws when the lock cannot be
+ * probed.
+ */
+export function tryAcquireSessionLease(sessionId: string): FileLockHandle | null {
+	return tryAcquireFileLock(sessionLeasePath(sessionId, true));
+}
+
+/**
+ * Whether a process, this one included, holds a session's ownership lease,
+ * observed without taking it, so it never makes a concurrent claim fork the
+ * session (see `isFileLockHeld`). `null` when
+ * the lease cannot be probed. Never throws.
+ */
+export function isSessionLeaseHeld(sessionId: string): boolean | null {
+	try {
+		return isFileLockHeld(sessionLeasePath(sessionId, false));
+	} catch {
+		return null;
+	}
+}
+
+/** Session ids whose lease is held, and those whose lease could not be probed; the rest are free. */
+export interface SessionLeaseReport {
+	held: string[];
+	unknown: string[];
+}
+
+/** `isSessionLeaseHeld` over many ids, for `omp session lease` and RPC `get_session_lease`. */
+export function probeSessionLeases(sessionIds: readonly string[]): SessionLeaseReport {
+	const report: SessionLeaseReport = { held: [], unknown: [] };
+	for (const id of sessionIds) {
+		const held = isSessionLeaseHeld(id);
+		if (held === null) report.unknown.push(id);
+		else if (held) report.held.push(id);
+	}
+	return report;
+}
+
+/** Serialize draft registration against project moves in this profile. */
+export function tryAcquireProjectMoveLock(): FileLockHandle | null {
+	return tryAcquireFileLock(projectMoveLockPath());
+}
+
+/**
+ * The project-move lock for registering a draft. Another session start holds it
+ * for milliseconds, so concurrent starts take turns; a project move holds it
+ * for its whole run, so a start during one fails.
+ */
+function acquireDraftMoveLock(): FileLockHandle {
+	const lockPath = projectMoveLockPath();
+	try {
+		return acquireFileLockSync(lockPath, { retries: 40, retryDelayMs: 25 });
+	} catch {
+		throw new Error("Cannot start an OMP session during a project move; retry shortly");
+	}
+}
+
+function projectMoveLockPath(): string {
+	const sessions = getSessionsDir();
+	fs.mkdirSync(sessions, { recursive: true });
+	return path.join(sessions, ".project-move");
+}
+
+/** Check draft ownership while the caller holds the project-move lock. */
+export function findActiveSessionDraft(affected: (cwd: string) => boolean): string | undefined {
+	const dir = sessionOwnersDir();
+	let names: string[];
+	try {
+		names = fs.readdirSync(dir);
+	} catch (error) {
+		if (isEnoent(error)) return undefined;
+		throw error;
+	}
+	for (const name of names) {
+		if (!name.endsWith(".draft.json")) continue;
+		const file = path.join(dir, name);
+		try {
+			const draft: { id?: unknown; cwd?: unknown; directories?: unknown } = JSON.parse(
+				fs.readFileSync(file, "utf-8"),
+			);
+			if (
+				typeof draft.id === "string" &&
+				((typeof draft.cwd === "string" && affected(draft.cwd)) ||
+					(Array.isArray(draft.directories) &&
+						draft.directories.some(dir => typeof dir === "string" && affected(dir)))) &&
+				isSessionLeaseHeld(draft.id) !== false
+			)
+				return draft.id;
+		} catch (error) {
+			if (!isEnoent(error)) throw error;
+		}
+	}
+	return undefined;
 }
 
 /** Approximate size (UTF-16 units synchronously, bytes through a sink) buffered per staging-file write when streaming a body. */
 const LINE_STREAM_CHUNK = 1 << 20;
 
-/** Write `lines` to a new file at `target` in bounded chunks, never holding their full concatenation. */
+/**
+ * Write `lines` to a new file at `target` in bounded chunks, never holding their full concatenation.
+ * Runs as the `session.rewrite` loop phase.
+ */
 function writeLinesToFileSync(target: string, lines: readonly string[]): void {
-	const fd = fs.openSync(target, "w");
-	try {
-		let chunk = "";
-		for (const line of lines) {
-			chunk += line;
-			if (chunk.length < LINE_STREAM_CHUNK) continue;
-			fs.writeFileSync(fd, chunk);
-			chunk = "";
+	withLoopPhase("session.rewrite", () => {
+		const fd = fs.openSync(target, "w");
+		try {
+			let chunk = "";
+			for (const line of lines) {
+				chunk += line;
+				if (chunk.length < LINE_STREAM_CHUNK) continue;
+				fs.writeFileSync(fd, chunk);
+				chunk = "";
+			}
+			if (chunk.length > 0) fs.writeFileSync(fd, chunk);
+		} finally {
+			fs.closeSync(fd);
 		}
-		if (chunk.length > 0) fs.writeFileSync(fd, chunk);
-	} finally {
-		fs.closeSync(fd);
-	}
+	});
 }
 
 /**
  * Async {@link writeLinesToFileSync} through a buffered Bun file sink.
  * `target` must be a fresh path: a sink does not truncate an existing file.
+ * A file sink flushes synchronously once its buffer fills, so each run of
+ * writes between backpressure waits is a `session.rewrite` loop phase.
  */
 async function writeLinesToFile(target: string, lines: readonly string[]): Promise<void> {
 	const sink = Bun.file(target).writer({ highWaterMark: LINE_STREAM_CHUNK });
 	try {
-		for (const line of lines) {
+		let next = 0;
+		while (next < lines.length) {
+			let written: number | Promise<number> = 0;
+			pushLoopPhase("session.rewrite");
+			try {
+				while (next < lines.length && typeof written === "number") written = sink.write(lines[next++]);
+			} finally {
+				popLoopPhase();
+			}
 			// Backpressured writes can reject after end() has otherwise completed.
 			// Do not publish a partial transcript before every write is confirmed.
-			const written = sink.write(line);
 			if (typeof written !== "number") await written;
 		}
 	} catch (err) {
@@ -987,6 +1102,11 @@ export class FileSessionStorage implements SessionStorage {
 		const target = sessionPublishTarget(fpath);
 		const dir = path.dirname(target);
 		this.ensureDirSync(dir);
+		// Check freshness before staging: when the file already diverged, the
+		// locked re-check below can only fail, so a staged temp would be written
+		// only to be discarded. Session sizes reach hundreds of MB, so a
+		// contested publish must not pay a full-body write on every attempt.
+		this.#assertExpectedSize(target, options?.expectedSize);
 		const tempPath = sessionStagingPath(target);
 		try {
 			stage(tempPath);
@@ -1075,13 +1195,12 @@ export class FileSessionStorage implements SessionStorage {
 		]);
 	}
 
-	async hasAssistantTurn(path: string): Promise<boolean> {
+	async scanLines(path: string, visit: (line: string) => boolean): Promise<void> {
 		const fileHandle = await fsp.open(path, "r");
 		try {
 			for await (const line of fileHandle.readLines()) {
-				if (isAssistantMessageLine(line)) return true;
+				if (visit(line)) return;
 			}
-			return false;
 		} finally {
 			await fileHandle.close();
 		}
@@ -1117,8 +1236,13 @@ export class FileSessionStorage implements SessionStorage {
 		// its referent, so the rename does not replace the link.
 		const target = sessionPublishTarget(fpath);
 		const dir = path.resolve(target, "..");
-		const tempPath = sessionStagingPath(target);
 		await fs.promises.mkdir(dir, { recursive: true });
+		// As {@link #publishSync}: check freshness before staging so a publish
+		// that is already doomed does not write a full-body temp only to
+		// discard it. A superseded rewrite skips staging for the same reason.
+		if (options?.commitGuard && !options.commitGuard()) return;
+		this.#assertExpectedSize(target, options?.expectedSize);
+		const tempPath = sessionStagingPath(target);
 		try {
 			await stage(tempPath);
 		} catch (err) {
@@ -1292,25 +1416,51 @@ export class FileSessionStorage implements SessionStorage {
 	}
 
 	/**
-	 * The lease is an OS lock (abstract socket, named mutex, or `flock` sidecar
-	 * under ~/.omp/run/session-owners), so the kernel drops a dead owner's claim.
+	 * The lease is an OS lock (named mutex on Windows, otherwise an OFD or
+	 * `flock` lock on a sidecar under ~/.omp/run/session-owners), so the kernel
+	 * drops a dead owner's claim.
 	 * Never throws: a lock that cannot be taken for another reason counts as
 	 * owned, so it never moves a session off its file.
 	 */
-	claimSession(sessionId: string, sessionPath: string): (() => void) | null {
+	claimSession(
+		sessionId: string,
+		sessionPath: string,
+		options?: { draftCwd?: string; draftDirectories?: readonly string[] },
+	): (() => void) | null {
 		const onDisk = readSessionHeaderIdSync(sessionPath);
 		if (onDisk !== undefined && onDisk !== sessionId) return null;
 		let held = sessionLeases.get(sessionId);
+		let draftMarker: string | undefined;
 		if (!held) {
 			let lease: FileLockHandle | null;
+			const draftCwd = onDisk === undefined ? options?.draftCwd : undefined;
+			const moveLock = draftCwd === undefined ? undefined : acquireDraftMoveLock();
 			try {
 				lease = tryAcquireSessionLease(sessionId);
+				if (lease && draftCwd !== undefined) {
+					const marker = `${sessionLeasePath(sessionId, true)}.draft.json`;
+					fs.mkdirSync(path.dirname(marker), { recursive: true, mode: 0o700 });
+					try {
+						fs.writeFileSync(
+							marker,
+							JSON.stringify({ id: sessionId, cwd: draftCwd, directories: options?.draftDirectories }),
+							{ mode: 0o600 },
+						);
+					} catch (error) {
+						lease.release();
+						throw error;
+					}
+					draftMarker = marker;
+				}
 			} catch (err) {
 				logger.debug("Session ownership lease unavailable", { sessionId, error: toError(err).message });
+				if (draftCwd !== undefined) throw err;
 				return () => {};
+			} finally {
+				moveLock?.release();
 			}
 			if (!lease) return null;
-			held = { lease, holders: 0 };
+			held = { lease, holders: 0, draftMarker };
 			sessionLeases.set(sessionId, held);
 		}
 		const claim = held;
@@ -1321,8 +1471,21 @@ export class FileSessionStorage implements SessionStorage {
 			released = true;
 			if (--claim.holders > 0) return;
 			sessionLeases.delete(sessionId);
-			claim.lease.release();
+			try {
+				if (claim.draftMarker) fs.rmSync(claim.draftMarker, { force: true });
+			} catch (error) {
+				logger.debug("Could not remove session draft marker", { sessionId, error: toError(error).message });
+			} finally {
+				claim.lease.release();
+			}
 		};
+	}
+
+	/** A session this process holds, or whose lease cannot be probed, is not owned elsewhere. */
+	isSessionOwnedElsewhere(sessionPath: string): boolean {
+		const sessionId = readSessionHeaderIdSync(sessionPath);
+		if (sessionId === undefined || sessionLeases.has(sessionId)) return false;
+		return isSessionLeaseHeld(sessionId) === true;
 	}
 
 	/**
@@ -1354,9 +1517,27 @@ export class FileSessionStorage implements SessionStorage {
 	 * Delete a session file and its artifacts directory.
 	 * Artifacts are stored in a sibling directory with the same name minus .jsonl extension.
 	 */
-	async deleteSessionWithArtifacts(sessionPath: string): Promise<void> {
-		// Delete the session file itself
-		await this.unlink(sessionPath);
+	async deleteSessionWithArtifacts(
+		sessionPath: string,
+		options?: { historyDbPath?: string; statsDbPath?: string },
+	): Promise<void> {
+		// Read the id while the transcript is still here. Rows are purged only
+		// once that transcript is gone, so a failed unlink does not drop
+		// history/stats for a session that is still on disk. A transcript that
+		// is already absent still purges (callers treat ENOENT as success) and
+		// then rethrows, so artifact cleanup does not run for a file this call
+		// did not remove.
+		const sessionId = readSessionHeaderIdSync(sessionPath);
+		let alreadyGone: unknown;
+		try {
+			await this.unlink(sessionPath);
+		} catch (err) {
+			if (!isEnoent(err)) throw err;
+			alreadyGone = err;
+		}
+		// Best-effort: a busy dashboard store never fails the delete itself.
+		purgeDeletedSessionRows(sessionPath, { ...options, sessionId });
+		if (alreadyGone) throw alreadyGone;
 
 		// Compute artifacts directory: /path/to/session.jsonl -> /path/to/session
 		const artifactsDir = sessionPath.slice(0, -6);
@@ -1700,13 +1881,12 @@ export class MemorySessionStorage implements SessionStorage {
 		return Promise.resolve([sliceChunksHead(entry, prefixBytes), sliceChunksTail(entry, suffixBytes)]);
 	}
 
-	async hasAssistantTurn(path: string): Promise<boolean> {
+	async scanLines(path: string, visit: (line: string) => boolean): Promise<void> {
 		const entry = this.#files.get(path);
 		if (!entry) throw memoryFileNotFound(path);
 		for (const line of materializeMemoryEntry(entry).split("\n")) {
-			if (isAssistantMessageLine(line)) return true;
+			if (visit(line)) return;
 		}
-		return false;
 	}
 
 	writeText(path: string, content: string): Promise<void> {
@@ -1732,7 +1912,10 @@ export class MemorySessionStorage implements SessionStorage {
 		this.#files.delete(path);
 		return Promise.resolve();
 	}
-	deleteSessionWithArtifacts(_sessionPath: string): Promise<void> {
+	deleteSessionWithArtifacts(
+		_sessionPath: string,
+		_options?: { historyDbPath?: string; statsDbPath?: string },
+	): Promise<void> {
 		return Promise.resolve();
 	}
 

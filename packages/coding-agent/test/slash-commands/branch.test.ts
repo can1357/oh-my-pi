@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
-import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
+import { tuiSlash } from "../helpers/codingagen-29";
 
 beforeEach(async () => {
 	resetSettingsForTest();
@@ -14,21 +13,10 @@ afterEach(() => {
 
 describe("/branch slash command", () => {
 	it("opens the branch selector even when double-Escape is disabled", async () => {
-		const showTreeSelector = vi.fn();
-		const showUserMessageSelector = vi.fn();
-		const setText = vi.fn();
-		const runtime = {
-			ctx: {
-				collabGuest: false,
-				showTreeSelector,
-				showUserMessageSelector,
-				editor: { setText },
-			} as unknown as InteractiveModeContext,
-		};
-
-		expect(await executeBuiltinSlashCommand("/branch", runtime)).toBe(true);
-		expect(showUserMessageSelector).toHaveBeenCalledTimes(1);
-		expect(showTreeSelector).not.toHaveBeenCalled();
-		expect(setText).toHaveBeenCalledWith("");
+		const h = tuiSlash({ collabGuest: false, showTreeSelector: vi.fn(), showUserMessageSelector: vi.fn() });
+		expect(await h.run("/branch")).toBe(true);
+		expect(h.showUserMessageSelector).toHaveBeenCalledTimes(1);
+		expect(h.showTreeSelector).not.toHaveBeenCalled();
+		expect(h.composer.setText).toHaveBeenCalledWith("");
 	});
 });

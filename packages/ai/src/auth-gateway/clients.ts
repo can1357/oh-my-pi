@@ -6,12 +6,18 @@
  * own bearer, configured only as a SHA-256 digest, and is limited to:
  *
  * - `models`: the served models it may call, as exact `provider/id` grants or
- *   `provider/*`. Absent allows every served model; `[]` allows none.
+ *   `provider/*`. Absent allows every served model; `[]` allows none. A route
+ *   that names no model (`/v1/spotlight`) needs the whole provider: `models`
+ *   absent or granting `provider/*`.
  * - `accounts`: per provider, the broker OAuth accounts (identity keys, as in
  *   account pools) its requests may use. A listed provider never falls back to
  *   a sibling account or an API key; an empty list allows no account. When
  *   present, it is also a provider allow-list: a provider it omits is refused,
  *   so a binding can never be bypassed through another provider's accounts.
+ *
+ * Chat routes drop a client's attribution, billing and transport options,
+ * upstream headers included (the `gateway` tier in `caller-options.ts`). The
+ * unscoped gateway token keeps them.
  *
  * Account binding reuses `AuthStorage.sessions.restrict`. Each admitted
  * version of a client (its token, models and accounts) resolves a bound
@@ -44,6 +50,12 @@ export interface AuthGatewayClientScope {
 	readonly limitsModels: boolean;
 	/** Whether the client may call `model`. */
 	allows(model: Model<Api>): boolean;
+	/**
+	 * Whether the client may use `provider` through a route that names no model:
+	 * every model of the provider is granted (`models` absent or `provider/*`)
+	 * and, when `accounts` is given, the provider is bound.
+	 */
+	allowsProvider(provider: string): boolean;
 	/**
 	 * Session id the client's credential lookups for `provider` resolve under:
 	 * its own restricted session when `accounts` lists the provider, otherwise
@@ -204,6 +216,11 @@ class ClientScope implements AuthGatewayClientScope {
 		if (this.#bindsAccounts && !this.#accounts.has(model.provider)) return false;
 		if (!this.#grantsModels) return true;
 		return this.#providers.has(model.provider) || this.#models.has(`${model.provider}/${model.id}`);
+	}
+
+	allowsProvider(provider: string): boolean {
+		if (this.#bindsAccounts && !this.#accounts.has(provider)) return false;
+		return !this.#grantsModels || this.#providers.has(provider);
 	}
 
 	credentialSessionId(provider: string, sessionId: string): string {

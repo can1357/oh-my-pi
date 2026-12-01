@@ -46,10 +46,20 @@ def _make_computer():
             return {}
         if not isinstance(response, dict):
             raise RuntimeError("computer returned an invalid response")
+        details = response.get("details")
+        error = details.get("error") if isinstance(details, dict) else None
+        if not isinstance(error, dict):
+            error = {}
         text = response.get("text")
         if isinstance(text, str) and text:
-            print(text)
-        details = response.get("details")
+            # The result ends with the failure's `name: message` line for direct calls; the raise below carries it here.
+            failure_line = f"{error.get('name')}: {error.get('message')}" if response.get("hasError") and error else None
+            if failure_line and text.endswith(failure_line):
+                text = text[: -len(failure_line)]
+            if text:
+                print(text)
+        if response.get("hasError"):
+            raise RuntimeError(error.get("message", text))
         return details if isinstance(details, dict) else {}
 
     async def _call(chain):
@@ -318,6 +328,30 @@ def _make_computer():
             """Live accessibility element by its `[ref=eN]` tag: await it, or call element methods on it."""
             return _ElementRef(ref)
 
+        async def act(self, intent, *, type=None, setValue=None, threshold=None, dryRun=None):
+            """Pick the element `intent` describes with the judge, then press it, type into it or set its value."""
+            if not isinstance(intent, str) or not intent.strip():
+                raise TypeError("win.act() expects a non-empty intent string")
+            details = await _invoke(
+                "act",
+                {
+                    "window": self.id,
+                    "intent": intent,
+                    "type": type,
+                    "setValue": setValue,
+                    "threshold": threshold,
+                    "dry_run": dryRun,
+                },
+            )
+            return details.get("value")
+
+        async def expect(self, condition, *, threshold=None):
+            """Judge whether the window shows `condition`; returns True or False."""
+            if not isinstance(condition, str) or not condition.strip():
+                raise TypeError("win.expect() expects a non-empty condition string")
+            details = await _invoke("expect", {"window": self.id, "condition": condition, "threshold": threshold})
+            return details.get("value")
+
     class _Clipboard:
         __slots__ = ()
 
@@ -387,7 +421,7 @@ def _make_computer():
             return details if "backend" in details else None
 
         async def close(self):
-            """End the persistent desktop session; later calls fail."""
+            """End the desktop session: handles, frames and refs reset; the next call opens a new one."""
             await _invoke("close", {})
 
     return _Computer()

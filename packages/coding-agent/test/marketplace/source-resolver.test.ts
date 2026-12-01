@@ -6,97 +6,98 @@ import type { MarketplacePluginEntry } from "@oh-my-pi/pi-coding-agent/extensibi
 import { resolvePluginSource, validatePluginSource } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/marketplace";
 import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
 
-// Fixture: a cloned marketplace with a single plugin at ./plugins/hello-plugin
 const FIXTURE_DIR = path.resolve(import.meta.dir, "fixtures/valid-marketplace");
+const HELLO_DIR = path.resolve(FIXTURE_DIR, "plugins/hello-plugin");
 
-// Helper — build a minimal MarketplacePluginEntry with the given source
 function makeEntry(source: MarketplacePluginEntry["source"]): MarketplacePluginEntry {
 	return { name: "hello-plugin", source };
 }
 
-describe("resolvePluginSource", () => {
+describe("resolvePluginSource / validatePluginSource", () => {
 	let tmpDir: string;
+	let root: string;
 
 	beforeEach(() => {
 		tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-src-res-test-"));
+		root = path.join(tmpDir, "marketplace");
 	});
 
 	afterEach(() => {
 		removeSyncWithRetries(tmpDir);
 	});
 
-	it("resolves relative source to absolute plugin directory", async () => {
-		const entry = makeEntry("./plugins/hello-plugin");
-		const resolved = await resolvePluginSource(entry, {
+	const resolveInFixture = (source: string, pluginRoot?: string) =>
+		resolvePluginSource(makeEntry(source), {
 			marketplaceClonePath: FIXTURE_DIR,
+			catalogMetadata: pluginRoot ? { pluginRoot } : undefined,
 			tmpDir,
 		});
-		expect(resolved.dir).toBe(path.resolve(FIXTURE_DIR, "plugins/hello-plugin"));
-		expect(resolved.tempCloneRoot).toBeUndefined();
-	});
 
-	it("validates relative sources without mutating or cloning", async () => {
+	const validateUnderPluginsRoot = (source: string, marketplaceClonePath = root) =>
+		validatePluginSource(makeEntry(source), { marketplaceClonePath, catalogMetadata: { pluginRoot: "plugins" } });
+
+	it("resolves relative sources to the plugin directory without cloning", async () => {
+		const resolved = await resolveInFixture("./plugins/hello-plugin");
+		expect(resolved.dir).toBe(HELLO_DIR);
+		expect(resolved.tempCloneRoot).toBeUndefined();
 		await expect(
 			validatePluginSource(makeEntry("./plugins/hello-plugin"), { marketplaceClonePath: FIXTURE_DIR }),
-		).resolves.toBe(path.resolve(FIXTURE_DIR, "plugins/hello-plugin"));
+		).resolves.toBe(HELLO_DIR);
 	});
 
-	it("rejects unsupported npm sources during validation", async () => {
+	it("resolves bare names under pluginRoot and ./ sources from the marketplace root", async () => {
+		expect((await resolveInFixture("hello-plugin", "./plugins")).dir).toBe(HELLO_DIR);
+		expect((await resolveInFixture("./plugins/hello-plugin", "./plugins")).dir).toBe(HELLO_DIR);
+		expect((await resolveInFixture("./hello-plugin", "plugins")).dir).toBe(HELLO_DIR);
+	});
+
+	it.each([
+		["../../escape", undefined],
+		["./../../escape", /outside marketplace root/],
+		["./plugins/nonexistent-plugin", /does not exist/],
+	])("rejects %p", async (source, error) => {
+		await expect(resolveInFixture(source)).rejects.toThrow(error);
+	});
+
+	it("requires marketplaceClonePath for relative sources", async () => {
+		await expect(resolvePluginSource(makeEntry("./plugins/hello-plugin"), { tmpDir })).rejects.toThrow(
+			/marketplaceClonePath/,
+		);
+	});
+
+	it("validates npm and git-subdir sources without cloning", async () => {
+		const gitSubdir = (subPath: string) =>
+			validatePluginSource(makeEntry({ source: "git-subdir", url: "owner/repo", path: subPath }), {});
 		await expect(validatePluginSource(makeEntry({ source: "npm", package: "hello-plugin" }), {})).rejects.toThrow(
 			/npm plugin sources are not yet supported/,
 		);
+		await expect(gitSubdir("../../escape")).rejects.toThrow(/escapes the cloned repository/);
+		await expect(gitSubdir("packages/../plugins/foo")).resolves.toBeUndefined();
 	});
 
-	it("rejects git-subdir traversal during validation", async () => {
-		await expect(
-			validatePluginSource(makeEntry({ source: "git-subdir", url: "owner/repo", path: "../../escape" }), {}),
-		).rejects.toThrow(/escapes the cloned repository/);
+	it("prefers a ./ source that exists from the marketplace root over the same path under pluginRoot", async () => {
+		fs.mkdirSync(path.join(root, "tools"), { recursive: true });
+		fs.mkdirSync(path.join(root, "plugins", "tools"), { recursive: true });
+		expect(await validateUnderPluginsRoot("./tools")).toBe(path.join(root, "tools"));
 	});
 
-	it("allows git-subdir parent segments that remain contained", async () => {
-		await expect(
-			validatePluginSource(
-				makeEntry({ source: "git-subdir", url: "owner/repo", path: "packages/../plugins/foo" }),
-				{},
-			),
-		).resolves.toBeUndefined();
+	it("falls back to pluginRoot when a file shadows the ./ path's first segment", async () => {
+		fs.mkdirSync(path.join(root, "plugins", "team", "plugin"), { recursive: true });
+		fs.writeFileSync(path.join(root, "team"), "");
+		expect(await validateUnderPluginsRoot("./team/plugin")).toBe(path.join(root, "plugins", "team", "plugin"));
 	});
 
-	it("throws when source string would escape marketplace root", async () => {
-		// "../../escape" does not start with "./" — hits the non-relative guard
-		const entry = makeEntry("../../escape");
-		await expect(resolvePluginSource(entry, { marketplaceClonePath: FIXTURE_DIR, tmpDir })).rejects.toThrow();
+	it("does not fall back to pluginRoot when the primary probe fails with a filesystem error", async () => {
+		fs.mkdirSync(path.join(root, "plugins", "loop"), { recursive: true });
+		fs.symlinkSync("loop", path.join(root, "loop"), "dir");
+		await expect(validateUnderPluginsRoot("./loop")).rejects.toMatchObject({ code: "ELOOP" });
 	});
 
-	it("throws when relative source would escape via path traversal (./../../escape)", async () => {
-		// Starts with "./" but resolves outside marketplace root
-		const entry = makeEntry("./../../escape");
-		await expect(resolvePluginSource(entry, { marketplaceClonePath: FIXTURE_DIR, tmpDir })).rejects.toThrow(
-			/outside marketplace root/,
-		);
-	});
-
-	it("throws when marketplaceClonePath is missing for relative source", async () => {
-		const entry = makeEntry("./plugins/hello-plugin");
-		await expect(resolvePluginSource(entry, { tmpDir })).rejects.toThrow(/marketplaceClonePath/);
-	});
-
-	it("prepends catalogMetadata.pluginRoot to the relative source path", async () => {
-		// pluginRoot "plugins" + source "./hello-plugin" → ./plugins/hello-plugin
-		const entry = makeEntry("./hello-plugin");
-		const resolved = await resolvePluginSource(entry, {
-			marketplaceClonePath: FIXTURE_DIR,
-			catalogMetadata: { pluginRoot: "plugins" },
-			tmpDir,
-		});
-		expect(resolved.dir).toBe(path.resolve(FIXTURE_DIR, "plugins/hello-plugin"));
-		expect(resolved.tempCloneRoot).toBeUndefined();
-	});
-
-	it("throws when resolved directory does not exist", async () => {
-		const entry = makeEntry("./plugins/nonexistent-plugin");
-		await expect(resolvePluginSource(entry, { marketplaceClonePath: FIXTURE_DIR, tmpDir })).rejects.toThrow(
-			/does not exist/,
-		);
+	it("falls back to pluginRoot when the marketplace is reached through a symlink", async () => {
+		const real = path.join(tmpDir, "real");
+		fs.mkdirSync(path.join(real, "plugins", "foo"), { recursive: true });
+		const link = path.join(tmpDir, "link");
+		fs.symlinkSync(real, link, "dir");
+		expect(await validateUnderPluginsRoot("./foo", link)).toBe(path.join(link, "plugins", "foo"));
 	});
 });

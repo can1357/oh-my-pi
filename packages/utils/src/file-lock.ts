@@ -1,8 +1,8 @@
 /**
  * Cross-process advisory lock for packages that serialize access to an
  * on-disk resource. The native handle is process-owned and automatically
- * released on exit: Linux uses abstract Unix sockets, Windows uses named
- * mutexes, and other Unix platforms use `flock(2)` on `${filePath}.lock`.
+ * released on exit: Windows uses named mutexes, Linux an open-file-description
+ * lock on `${filePath}.lock`, and other Unix platforms `flock(2)` on it.
  */
 import * as path from "node:path";
 import { scheduler } from "node:timers/promises";
@@ -44,6 +44,15 @@ export function tryAcquireFileLock(filePath: string): FileLockHandle | null {
 	return tryAcquireLock(getLockPath(filePath));
 }
 
+/**
+ * Whether any holder, including this process, owns the lease, observed without
+ * taking it, so a concurrent `tryAcquireFileLock` never meets the probe.
+ * Throws when the lock cannot be probed.
+ */
+export function isFileLockHeld(filePath: string): boolean {
+	return NativeFileLock.isHeld(getLockPath(filePath));
+}
+
 /** Acquire an exclusive lease; callers must release it when their operation ends. */
 export async function acquireFileLock(filePath: string, options: FileLockOptions = {}): Promise<FileLockHandle> {
 	const opts = { ...DEFAULT_OPTIONS, ...options };
@@ -59,7 +68,8 @@ export async function acquireFileLock(filePath: string, options: FileLockOptions
 	throw new Error(`Failed to acquire lock for ${filePath} after ${opts.retries} attempts`);
 }
 
-function acquireLockSync(filePath: string, options: FileLockOptions = {}): NativeFileLock {
+/** Acquire an exclusive lease, sleeping the thread between attempts; throws once `retries` attempts fail. */
+export function acquireFileLockSync(filePath: string, options: FileLockOptions = {}): FileLockHandle {
 	const opts = { ...DEFAULT_OPTIONS, ...options };
 	const lockPath = getLockPath(filePath);
 
@@ -89,7 +99,7 @@ export async function withFileLock<T>(
 
 /** Run synchronous `fn` while holding an OS-backed exclusive lock for `filePath`. */
 export function withFileLockSync<T>(filePath: string, fn: () => T, options: FileLockOptions = {}): T {
-	const lock = acquireLockSync(filePath, options);
+	const lock = acquireFileLockSync(filePath, options);
 	try {
 		return fn();
 	} finally {

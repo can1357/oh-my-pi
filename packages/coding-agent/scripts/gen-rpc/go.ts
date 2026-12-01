@@ -23,6 +23,7 @@ import {
 	unionLeaves,
 	unionMembers,
 	type WireDef,
+	WireReach,
 	type WireField,
 	type WireModel,
 	type WireType,
@@ -705,46 +706,23 @@ class GoEmitter {
 
 	/** Definitions with a Go counterpart: reachable from frames, inbound frames, results, and parameter fields. */
 	#reachable(): Set<string> {
-		const reached = new Set<string>();
-		const visitType = (type: WireType): void => {
-			switch (type.kind) {
-				case "ref":
-					visitDef(type.name);
-					break;
-				case "array":
-					visitType(type.items);
-					break;
-				case "record":
-					visitType(type.values);
-					break;
-				case "union":
-					for (const member of type.members) visitType(member);
-					break;
-			}
-		};
-		const visitDef = (name: string): void => {
-			if (reached.has(name)) return;
-			reached.add(name);
-			const def = this.#def(name);
-			if (def.kind === "object") for (const field of def.fields) visitType(field.type);
-			else visitType(def.type);
-		};
+		const reach = new WireReach(name => this.#def(name));
 		for (const root of [
 			this.#model.serverFrame,
 			this.#model.notification,
 			this.#model.sessionEvent,
 			this.#model.inbound,
 		]) {
-			visitDef(root);
+			reach.def(root);
 		}
 		for (const command of this.#model.commands) {
-			if (command.result) visitDef(command.result);
+			if (command.result) reach.def(command.result);
 			if (!command.params) continue;
 			const def = this.#def(command.params);
 			if (def.kind !== "object") continue;
-			for (const field of def.fields) if (!command.clientOmit.includes(field.key)) visitType(field.type);
+			for (const field of def.fields) if (!command.clientOmit.includes(field.key)) reach.type(field.type);
 		}
-		return reached;
+		return reach.reached;
 	}
 
 	emit(): string {

@@ -8,6 +8,7 @@ import { reconcileRegisteredConflicts } from "@oh-my-pi/pi-coding-agent/tools/co
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { toolSession } from "../helpers/ucodingagen7";
 
 const CONFLICT = "<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> topic\n";
 
@@ -27,14 +28,7 @@ describe("registered conflicts follow live marker blocks", () => {
 
 	beforeEach(async () => {
 		cwd = await fs.mkdtemp(path.join(os.tmpdir(), "conflict-live-registry-"));
-		session = {
-			cwd,
-			hasUI: false,
-			enableLsp: false,
-			getSessionFile: () => null,
-			getSessionSpawns: () => null,
-			settings: Settings.isolated(),
-		};
+		session = toolSession(cwd, { enableLsp: false });
 		read = new ReadTool(session);
 		write = new WriteTool(session);
 	});
@@ -66,7 +60,9 @@ describe("registered conflicts follow live marker blocks", () => {
 		await expect(write.execute("stale", { path: "conflict://1", content: "@ours" })).rejects.toThrow("not found");
 		expect(await Bun.file(file).text()).toBe(changed);
 		await read.execute("reregister", { path: "changed.ts:conflicts" });
-		expect(session.conflictHistory?.entries().map(entry => [entry.id, entry.oursLines])).toEqual([[2, ["new-ours"]]]);
+		expect(session.state?.conflictHistory?.entries().map(entry => [entry.id, entry.oursLines])).toEqual([
+			[2, ["new-ours"]],
+		]);
 	});
 
 	it("keeps an unchanged block's id when lines above it shift", async () => {
@@ -89,7 +85,7 @@ describe("registered conflicts follow live marker blocks", () => {
 		await expect(write.execute("bulk", { path: "conflict://*", content: "@ours" })).rejects.toThrow(
 			/nothing to resolve/,
 		);
-		expect(session.conflictHistory?.entries()).toEqual([]);
+		expect(session.state?.conflictHistory?.entries()).toEqual([]);
 	});
 
 	it("keeps and resolves a block registered past a capped :conflicts scan", async () => {
@@ -111,7 +107,8 @@ describe("registered conflicts follow live marker blocks", () => {
 		await read.execute("register", { path: "framing.ts:conflicts" });
 		await Bun.write(file, `\uFEFFshifted\r\n${[...lines, ">>>>>>> topic"].join("\r\n")}`);
 
-		const history = session.conflictHistory!;
+		const history = session.state?.conflictHistory;
+		if (!history) throw new Error("Expected a registered conflict history");
 		await reconcileRegisteredConflicts(history);
 
 		expect(history.entries().map(entry => [entry.id, entry.startLine, entry.endLine])).toEqual([[1, 2, 8]]);

@@ -12,7 +12,7 @@ import {
 	parseParallelJsonResponse,
 	parseParallelSearchPayload,
 } from "../../parallel";
-import { formatQuery, parseSearchQuery, type StructuredQuery } from "../query";
+import { formatQuery, parseSearchQuery, scopeConstraints, type StructuredQuery } from "../query";
 import { clampNumResults, recencyAfterDate } from "../utils";
 import type { SearchParams } from "./base";
 import { SearchProvider } from "./base";
@@ -69,6 +69,7 @@ function toSourcePolicy(parsed: StructuredQuery, recency?: SearchParams["recency
 	return policy.include_domains || policy.exclude_domains || policy.after_date ? policy : undefined;
 }
 
+/** Anonymous public MCP search. Sends only the query: no session or model identifiers. */
 async function searchWithPublicMcp(
 	objective: string,
 	queries: string[],
@@ -76,9 +77,7 @@ async function searchWithPublicMcp(
 		signal?: AbortSignal;
 		timeoutMs?: number;
 		fetch?: FetchImpl;
-		modelName?: string;
 	},
-	sessionId?: string,
 ): Promise<ParallelSearchResult> {
 	const mcpResponse = await callMCP(
 		PARALLEL_MCP_URL,
@@ -88,8 +87,6 @@ async function searchWithPublicMcp(
 			arguments: {
 				objective,
 				search_queries: queries,
-				...(sessionId && sessionId.length <= 100 && { session_id: sessionId }),
-				...(params.modelName && params.modelName.length <= 100 && { model_name: params.modelName }),
 			},
 		},
 		{
@@ -153,7 +150,6 @@ async function searchWithAuthStorage(
 		timeoutMs?: number;
 		fetch?: FetchImpl;
 		mcpQuery: string;
-		modelName?: string;
 	},
 	authStorage: AuthStorage,
 	sessionId?: string,
@@ -168,7 +164,7 @@ async function searchWithAuthStorage(
 				"Parallel credentials could not be resolved. Check your configured API key or credential helper.",
 			);
 		}
-		return searchWithPublicMcp(objective, [params.mcpQuery], params, sessionId);
+		return searchWithPublicMcp(objective, [params.mcpQuery], params);
 	}
 
 	// Drive the (already-present) credential through the central force-refresh /
@@ -219,7 +215,6 @@ export async function searchParallel(
 		timeoutMs?: number;
 		fetch?: FetchImpl;
 		parsedQuery?: StructuredQuery;
-		modelName?: string;
 	},
 	authStorage: AuthStorage,
 	sessionId?: string,
@@ -242,16 +237,22 @@ export async function searchParallel(
 				timeoutMs: params.timeoutMs,
 				fetch: params.fetch,
 				mcpQuery,
-				modelName: params.modelName,
 			},
 			authStorage,
 			sessionId,
 			sourcePolicy,
 		);
 
+		// `source_policy` takes bare domains and the request carries no result count, so the
+		// response can lead with results outside a `site:` path or `inurl:`. Keep in-scope results
+		// ahead of the cut; the central scope filter discards the rest regardless.
+		const scope = scopeConstraints(parsed);
+		const ranked = scope
+			? [...result.sources.filter(scope.matches), ...result.sources.filter(source => !scope.matches(source))]
+			: result.sources;
 		return {
 			provider: "parallel",
-			sources: toSearchSources(result.sources, numResults),
+			sources: toSearchSources(ranked, numResults),
 			requestId: result.requestId,
 		};
 	} catch (err) {
@@ -275,6 +276,10 @@ export class ParallelProvider extends SearchProvider {
 		return true;
 	}
 
+	override isKeyless(authStorage: AuthStorage): boolean {
+		return authStorage.keys.source("parallel") === undefined;
+	}
+
 	search(params: SearchParams): Promise<SearchResponse> {
 		return searchParallel(
 			{
@@ -285,7 +290,6 @@ export class ParallelProvider extends SearchProvider {
 				timeoutMs: params.timeoutMs,
 				fetch: params.fetch,
 				parsedQuery: params.parsedQuery,
-				modelName: params.model.id,
 			},
 			params.authStorage,
 			params.sessionId,

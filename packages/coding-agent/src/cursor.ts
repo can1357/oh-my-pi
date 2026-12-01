@@ -8,14 +8,17 @@ import {
 	type AgentToolResult,
 	type AgentToolUpdateCallback,
 	joinAdditionalContext,
+	resolveToolConcurrency,
 	TOOL_RESULT_ADDITIONAL_CONTEXT,
 	type ToolResultWithAdditionalContext,
 	validateAgentToolArguments,
 } from "@oh-my-pi/pi-agent-core";
 import type {
+	CursorExecFrameContext,
 	CursorMcpCall,
 	CursorMcpResource,
 	CursorMcpResourceContent,
+	Judge,
 	CursorShellStreamCallbacks,
 	CursorTodoSnapshot,
 	CursorExecHandlers as ICursorExecHandlers,
@@ -33,8 +36,13 @@ import {
 	piTimeout,
 	shellDeadlineSeconds,
 } from "@oh-my-pi/pi-ai/providers/cursor-pi-args";
-import { sanitizeText } from "@oh-my-pi/pi-utils";
-import { cursorMcpPrefersReplaceEdit, normalizeCursorReplaceArgs } from "./cursor-bridge-tools";
+import { editDiffString } from "@oh-my-pi/pi-natives";
+import { isEnoent, sanitizeText, untilAborted } from "@oh-my-pi/pi-utils";
+import { cfgJudgmentAttemptTimeoutMs } from "./config/model-settings";
+import type { Settings } from "./config/settings";
+import { cursorMcpPrefersReplaceEdit, normalizeCursorReplaceArgs } from "./cursor-replace-args";
+import { createCheckoutNotice } from "./edit/checkout-notice";
+import { normalizeToLF, stripBom } from "./edit/normalize";
 import type { MCPResourceReadResult } from "./mcp/types";
 import {
 	approvalRestrictions,
@@ -46,11 +54,14 @@ import { approvalTargetKey } from "./tools/approval-targets";
 import { getApprovalGrants } from "./tools/approval-cache";
 import {
 	confineToWorkspace,
-	resolveReadPathAsync,
+	resolveReadPath,
 	resolveToCwd,
 	splitPathAndSelPreferringLiteral,
 } from "./tools/path-utils";
-import type { TodoPhase, TodoStatus } from "@oh-my-pi/pi-tui/tools/todo";
+import { cfgToolInterceptorEnabled, cfgToolInterceptorRules } from "./tools/settings";
+import { checkToolInterception, formatInterceptionDenyReason } from "./tools/tool-interceptor";
+import type { EditToolDetails } from "./tools/details/edit";
+import type { TodoPhase, TodoStatus } from "./tools/details/todo";
 
 /** Phase used for Cursor-owned tasks with no local phase grouping. */
 const CURSOR_TODO_PHASE = "Tasks";
@@ -80,7 +91,7 @@ interface CursorExecBridgeOptions {
 	cwd: string;
 	getCwd?: () => string;
 	tools: Map<string, AgentTool>;
-	/** Resolves execution overrides (mounted-device permission wrappers) before the canonical map. */
+	/** Resolves execution overrides (mounted tool-command permission wrappers) before the canonical map. */
 	getExecutableTool?: (name: string) => AgentTool | undefined;
 	/**
 	 * The `replace`-mode `edit` instance `pi_edit` must run, when the session
@@ -95,6 +106,7 @@ interface CursorExecBridgeOptions {
 	 */
 	getEditReplaceTool?: () => CursorBridgeTool | undefined;
 	getToolContext?: () => AgentToolContext | undefined;
+	getJudge?: (purpose: string, settings?: Settings) => Judge | undefined;
 	emitEvent?: (event: AgentEvent) => void;
 	/**
 	 * Whether frames that mutate the filesystem WITHOUT running a registry tool
@@ -115,17 +127,13 @@ interface CursorExecBridgeOptions {
 	 */
 	allowDirectFileMutation?: boolean | (() => boolean);
 	/**
-	 * Mirror Cursor's server-owned todo list into local session state. Cursor
-	 * resolves `update_todos` / `read_todos` remotely, so without this bridge
-	 * the provider's list and the local `todo` state diverge silently.
+	 * Mirror Cursor's server-owned todo list into local session state and the
+	 * session branch. Cursor resolves `update_todos` / `read_todos` remotely and
+	 * emits no local `todo` toolResult, so without this bridge the provider's
+	 * list and the local `todo` state diverge silently and reloads lose it.
 	 */
-	setTodoPhases?: (phases: TodoPhase[]) => void;
+	commitTodoPhases?: (phases: TodoPhase[]) => void;
 	getTodoPhases?: () => TodoPhase[];
-	/**
-	 * Persist the mirrored list to the session branch so it survives reloads.
-	 * Cursor emits no local `todo` toolResult, so nothing else records it.
-	 */
-	persistTodoPhases?: (phases: TodoPhase[]) => void;
 	/**
 	 * Build a `grep` tool honoring a frame's own context width and match cap.
 	 *
@@ -285,6 +293,43 @@ function buildToolErrorResult(message: string): AgentToolResult<unknown> {
 	};
 }
 
+/**
+ * Validate `toolArgs` and run `tool` under the bridge context. A thrown error becomes an error result, and a result
+ * flagged `isError` counts as one.
+ */
+function runBridgedTool(
+	tool: CursorBridgeTool,
+	toolCallId: string,
+	toolName: string,
+	toolArgs: Record<string, unknown>,
+	onUpdate: AgentToolUpdateCallback<unknown> | undefined,
+	context: AgentToolContext | undefined,
+): BridgedToolResult | Promise<BridgedToolResult> {
+	try {
+		const validatedArgs = validateAgentToolArguments(tool, {
+			type: "toolCall",
+			id: toolCallId,
+			name: toolName,
+			arguments: toolArgs,
+		});
+		return Promise.resolve(tool.execute(toolCallId, validatedArgs, undefined, onUpdate, context)).then(
+			result => ({ result, isError: result.isError === true }),
+			bridgedToolFailure,
+		);
+	} catch (error) {
+		return bridgedToolFailure(error);
+	}
+}
+
+interface BridgedToolResult {
+	result: AgentToolResult<unknown>;
+	isError: boolean;
+}
+
+function bridgedToolFailure(error: unknown): BridgedToolResult {
+	return { result: buildToolErrorResult(error instanceof Error ? error.message : String(error)), isError: true };
+}
+
 function buildUnavailableToolResult(
 	options: CursorExecBridgeOptions,
 	toolCallId: string,
@@ -317,13 +362,10 @@ async function executeTool(
 
 	options.emitEvent?.({ type: "tool_execution_start", toolCallId, toolName, args: toolArgs });
 
-	let result: AgentToolResult<unknown>;
-	let isError = false;
-
 	const onUpdate: AgentToolUpdateCallback<unknown> | undefined = options.emitEvent
 		? partialResult => {
 				const sanitizedResult: AgentToolResult<unknown> = {
-					content: partialResult.content.map(c => (c.type === "text" ? { ...c, text: sanitizeText(c.text) } : c)),
+					content: sanitizedContent(partialResult.content),
 					details: partialResult.details,
 				};
 				options.emitEvent?.({
@@ -337,28 +379,87 @@ async function executeTool(
 		: undefined;
 
 	const bridgeContext = createBridgeToolContext(options);
-	try {
-		const validatedArgs = validateAgentToolArguments(tool, {
-			type: "toolCall",
-			id: toolCallId,
-			name: toolName,
-			arguments: toolArgs,
-		});
-		result = await tool.execute(toolCallId, validatedArgs, undefined, onUpdate, bridgeContext.context);
-	} catch (error) {
-		const message = error instanceof Error ? error.message : String(error);
-		result = buildToolErrorResult(message);
-		isError = true;
-	}
-	isError ||= result.isError === true;
+	const outcome = runBridgedTool(tool, toolCallId, toolName, toolArgs, onUpdate, bridgeContext.context);
+	const { result, isError } = outcome instanceof Promise ? await outcome : outcome;
 
 	const sanitizedFinalResult: AgentToolResult<unknown> = {
-		content: result.content.map(c => (c.type === "text" ? { ...c, text: sanitizeText(c.text) } : c)),
+		content: sanitizedContent(result.content),
 		details: result.details,
 	};
 	options.emitEvent?.({ type: "tool_execution_end", toolCallId, toolName, result: sanitizedFinalResult, isError });
 
 	return bridgeContext.attach(createToolResultMessage(toolCallId, toolName, result, isError));
+}
+
+/** Tool result content as `executeTool` emits it: text passed through `sanitizeText`. */
+function sanitizedContent(content: ToolResultMessage["content"]): ToolResultMessage["content"] {
+	return content.map(c => (c.type === "text" ? { ...c, text: sanitizeText(c.text) } : c));
+}
+
+/** Bridge options whose tool runs surface no call of their own. */
+function withoutEvents(options: CursorExecBridgeOptions): CursorExecBridgeOptions {
+	return { ...options, emitEvent: undefined };
+}
+
+/**
+ * Writes a native StrReplace or Write back as its `edit` card's result: the
+ * diff against the file as it was, not a `write` call of its own.
+ */
+async function materializeEdit(
+	options: CursorExecBridgeOptions,
+	toolCallId: string,
+	pathArg: string,
+	content: string,
+): Promise<ToolResultMessage> {
+	const cwd = options.getCwd?.() ?? options.cwd;
+	const absolutePath = resolveToCwd(pathArg, cwd);
+	let before: string | undefined;
+	try {
+		before = await fs.promises.readFile(absolutePath, "utf8");
+	} catch (error) {
+		if (isEnoent(error)) before = "";
+	}
+	const written = await executeTool(withoutEvents(options), "write", toolCallId, { path: pathArg, content });
+	const result: ToolResultMessage = { ...written, toolName: "edit" };
+	if (!written.isError) {
+		const writeDetails =
+			typeof written.details === "object" && written.details !== null ? written.details : undefined;
+		const resolvedPath =
+			writeDetails && "resolvedPath" in writeDetails && typeof writeDetails.resolvedPath === "string"
+				? writeDetails.resolvedPath
+				: absolutePath;
+		const checkoutNotice = createCheckoutNotice(cwd)?.({ path: resolvedPath, followSymlinks: true });
+		if (before !== undefined) {
+			// `write` restores the file's CRLF and BOM, so compare both sides as `edit` does.
+			const { diff, firstChangedLine } = editDiffString(
+				normalizeToLF(stripBom(before).text),
+				normalizeToLF(stripBom(content).text),
+				resolvedPath,
+			);
+			const details: EditToolDetails = {
+				...writeDetails,
+				diff,
+				firstChangedLine,
+				path: resolvedPath,
+				...(checkoutNotice ? { checkoutNotice } : {}),
+			};
+			result.details = details;
+		} else if (checkoutNotice) {
+			const details: EditToolDetails = { ...writeDetails, diff: "", path: resolvedPath, checkoutNotice };
+			result.details = details;
+		}
+		if (checkoutNotice) {
+			result.content = [...result.content, { type: "text", text: checkoutNotice }];
+		}
+	}
+	options.emitEvent?.({
+		type: "tool_execution_end",
+		toolCallId,
+		toolName: "edit",
+		result: { content: sanitizedContent(result.content), details: result.details },
+		isError: result.isError,
+	});
+	return result;
 }
 
 function allowsDirectFileMutation(options: CursorExecBridgeOptions): boolean {
@@ -374,7 +475,12 @@ function allowsDirectFileMutation(options: CursorExecBridgeOptions): boolean {
  * a file creation or removal belongs to. Returns `null` when the call may
  * proceed, or the refusal text to answer with.
  */
-function refuseByWritePolicy(options: CursorExecBridgeOptions, toolName: string, pathArg: string): string | null {
+async function refuseByWritePolicy(
+	options: CursorExecBridgeOptions,
+	toolName: string,
+	pathArg: string,
+	signal?: AbortSignal,
+): Promise<string | null> {
 	const context = options.getToolContext?.();
 	const { approvalMode, userPolicies } = resolveApprovalFromContext(context);
 	const approval = resolveApproval(
@@ -384,6 +490,7 @@ function refuseByWritePolicy(options: CursorExecBridgeOptions, toolName: string,
 		userPolicies,
 		getApprovalGrants(context?.settings?.getAgentDir(), context?.sessionManager?.getSessionId()),
 	);
+	let policy: "allow" | "prompt" = "prompt";
 	if (approval.policy === "allow") {
 		// The frame names its file only in `pathArg`, so the restriction check keys it here.
 		const cwd = options.getCwd?.() ?? options.cwd;
@@ -393,14 +500,41 @@ function refuseByWritePolicy(options: CursorExecBridgeOptions, toolName: string,
 			undefined,
 			approvalRestrictions(context?.settings, cwd),
 		);
-		if (restriction === undefined) return null;
+		if (restriction === undefined) policy = "allow";
+	} else if (approval.policy === "deny") {
+		return `Tool "${toolName}" is blocked by user policy.`;
 	}
-	return approval.policy === "deny"
-		? `Tool "${toolName}" is blocked by user policy.`
-		: `Tool "${toolName}" requires approval, which this channel cannot request.`;
+	const settings = context?.settings;
+	if (settings && cfgToolInterceptorEnabled.get(settings)) {
+		const interception = await untilAborted(signal, () =>
+			checkToolInterception(
+				toolName,
+				{ path: pathArg },
+				{
+					availableTools: context?.toolNames ?? [],
+					policy,
+					rules: cfgToolInterceptorRules.get(settings),
+					judge: () => options.getJudge?.("tool-interceptor", settings),
+					timeoutMs: cfgJudgmentAttemptTimeoutMs.get(settings),
+					warnScope: settings,
+					signal,
+				},
+			),
+		);
+		if (interception.block) {
+			return formatInterceptionDenyReason(interception) ?? `Tool "${toolName}" was intercepted.`;
+		}
+	}
+	if (policy === "allow") return null;
+	return `Tool "${toolName}" requires approval, which this channel cannot request.`;
 }
 
-async function executeDelete(options: CursorExecBridgeOptions, pathArg: string, toolCallId: string) {
+async function executeDelete(
+	options: CursorExecBridgeOptions,
+	pathArg: string,
+	toolCallId: string,
+	signal?: AbortSignal,
+) {
 	const toolName = "delete";
 
 	if (!allowsDirectFileMutation(options)) {
@@ -412,7 +546,7 @@ async function executeDelete(options: CursorExecBridgeOptions, pathArg: string, 
 	// `allowDirectFileMutation` answers "was a mutating tool granted", which is a
 	// different question from "does the user's policy allow this call" — without
 	// this, a configured `deny` or an `always-ask` session still lost the file.
-	const refusal = refuseByWritePolicy(options, toolName, pathArg);
+	const refusal = await refuseByWritePolicy(options, toolName, pathArg, signal);
 	if (refusal) {
 		return createToolResultMessage(toolCallId, toolName, buildToolErrorResult(refusal), true);
 	}
@@ -424,6 +558,9 @@ async function executeDelete(options: CursorExecBridgeOptions, pathArg: string, 
 	let result: AgentToolResult<unknown>;
 
 	try {
+		if (signal?.aborted) {
+			throw new Error("Delete operation cancelled");
+		}
 		let fileStat: fs.Stats | undefined;
 		try {
 			fileStat = fs.statSync(absolutePath);
@@ -433,9 +570,11 @@ async function executeDelete(options: CursorExecBridgeOptions, pathArg: string, 
 		if (!fileStat.isFile()) {
 			throw new Error(`Path is not a file: ${pathArg}`);
 		}
+		if (signal?.aborted) {
+			throw new Error("Delete operation cancelled");
+		}
 
 		fs.rmSync(absolutePath);
-
 		const sizeText = fileStat.size ? ` (${fileStat.size} bytes)` : "";
 		const message = `Deleted ${pathArg}${sizeText}`;
 		result = { content: [{ type: "text", text: message }], details: { fileSize: fileStat.size } };
@@ -458,7 +597,7 @@ async function resolveCursorReadOffset(
 	try {
 		const cwd = options.getCwd?.() ?? options.cwd;
 		const { path: filePath } = await splitPathAndSelPreferringLiteral(readPath, cwd);
-		const absolutePath = await resolveReadPathAsync(filePath, cwd);
+		const absolutePath = await resolveReadPath(filePath, cwd);
 		const handle = await fs.promises.open(absolutePath, "r");
 		try {
 			const stat = await handle.stat();
@@ -501,6 +640,33 @@ function decodeMcpArgs(rawArgs: Record<string, Uint8Array>): Record<string, unkn
 		}
 	}
 	return decoded;
+}
+
+/** The arguments an MCP call will execute with: the provider's decoded map, or the raw wire map decoded here. */
+function mcpCallArgs(call: CursorMcpCall): Record<string, unknown> {
+	return Object.keys(call.args ?? {}).length > 0 ? call.args : decodeMcpArgs(call.rawArgs ?? {});
+}
+
+/**
+ * The tool an MCP call will actually run.
+ *
+ * One resolution for execution, approval preflight, and exec ordering: a
+ * replace-shaped edit (an injected StrReplace name, or `edit` carrying
+ * replacement fields) runs the replace-mode instance, and every other call
+ * runs its execution override or registry tool. Classifying or approving by
+ * the frame's name instead would judge a different tool than the one that
+ * executes.
+ */
+function resolveMcpTool(
+	options: CursorExecBridgeOptions,
+	toolName: string,
+	args: Record<string, unknown>,
+): { tool: CursorBridgeTool | undefined; preferReplace: boolean } {
+	const preferReplace = cursorMcpPrefersReplaceEdit(toolName, args);
+	const tool = preferReplace
+		? options.getEditReplaceTool?.()
+		: (options.getExecutableTool?.(toolName) ?? options.tools.get(toolName));
+	return { tool, preferReplace };
 }
 
 function formatMcpToolErrorMessage(toolName: string, availableTools: string[]): string {
@@ -561,7 +727,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 	 * large file never advances. Composed with the same helper, so both frames
 	 * translate a range identically.
 	 */
-	async read(args: Parameters<NonNullable<ICursorExecHandlers["read"]>>[0]) {
+	async read(args: Parameters<NonNullable<ICursorExecHandlers["read"]>>[0], frame?: CursorExecFrameContext) {
 		const toolCallId = decodeToolCallId(args.toolCallId);
 		const composed = piReadPath(
 			args.path,
@@ -572,7 +738,8 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		if (composed === null) {
 			return createToolResultMessage(toolCallId, "read", { content: [{ type: "text", text: "" }] }, false);
 		}
-		return await executeTool(this.options, "read", toolCallId, { path: composed });
+		const options = frame?.editMaterialization ? withoutEvents(this.options) : this.options;
+		return await executeTool(options, "read", toolCallId, { path: composed });
 	}
 
 	async ls(args: Parameters<NonNullable<ICursorExecHandlers["ls"]>>[0]) {
@@ -610,9 +777,10 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		return toolResultMessage;
 	}
 
-	async write(args: Parameters<NonNullable<ICursorExecHandlers["write"]>>[0]) {
+	async write(args: Parameters<NonNullable<ICursorExecHandlers["write"]>>[0], frame?: CursorExecFrameContext) {
 		const toolCallId = decodeToolCallId(args.toolCallId);
 		const content = args.fileText ?? new TextDecoder().decode(args.fileBytes ?? new Uint8Array());
+		if (frame?.editMaterialization) return await materializeEdit(this.options, toolCallId, args.path, content);
 		const toolResultMessage = await executeTool(this.options, "write", toolCallId, {
 			path: args.path,
 			content,
@@ -620,9 +788,20 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		return toolResultMessage;
 	}
 
-	async delete(args: Parameters<NonNullable<ICursorExecHandlers["delete"]>>[0]) {
+	/** Ends the live card of a native StrReplace or Write the server completed without writing. */
+	editSettled(result: ToolResultMessage): void {
+		this.options.emitEvent?.({
+			type: "tool_execution_end",
+			toolCallId: result.toolCallId,
+			toolName: "edit",
+			result: { content: sanitizedContent(result.content), details: result.details },
+			isError: result.isError,
+		});
+	}
+
+	async delete(args: Parameters<NonNullable<ICursorExecHandlers["delete"]>>[0], frame?: CursorExecFrameContext) {
 		const toolCallId = decodeToolCallId(args.toolCallId);
-		const toolResultMessage = await executeDelete(this.options, args.path, toolCallId);
+		const toolResultMessage = await executeDelete(this.options, args.path, toolCallId, frame?.signal);
 		return toolResultMessage;
 	}
 
@@ -656,9 +835,6 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		});
 
 		this.options.emitEvent?.({ type: "tool_execution_start", toolCallId, toolName, args: toolArgs });
-
-		let result: AgentToolResult<unknown>;
-		let isError = false;
 
 		let rawText = "";
 		let sanitizedRawText = "";
@@ -700,20 +876,8 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		};
 
 		const bridgeContext = createBridgeToolContext(this.options);
-		try {
-			const validatedArgs = validateAgentToolArguments(tool, {
-				type: "toolCall",
-				id: toolCallId,
-				name: toolName,
-				arguments: toolArgs,
-			});
-			result = await tool.execute(toolCallId, validatedArgs, undefined, onUpdate, bridgeContext.context);
-		} catch (error) {
-			const message = error instanceof Error ? error.message : String(error);
-			result = buildToolErrorResult(message);
-			isError = true;
-		}
-		isError ||= result.isError === true;
+		const outcome = runBridgedTool(tool, toolCallId, toolName, toolArgs, onUpdate, bridgeContext.context);
+		const { result, isError } = outcome instanceof Promise ? await outcome : outcome;
 
 		// onUpdate may not fire for every chunk — flush any remaining output
 		// from the final result that wasn't already streamed.
@@ -731,7 +895,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		}
 
 		const sanitizedFinalResult: AgentToolResult<unknown> = {
-			content: result.content.map(c => (c.type === "text" ? { ...c, text: sanitizeText(c.text) } : c)),
+			content: sanitizedContent(result.content),
 			details: result.details,
 		};
 		this.options.emitEvent?.({
@@ -915,21 +1079,27 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 	 * tool, and on the user's `write`-tier policy. The gate runs before the read
 	 * so a refused download never fetches the resource either.
 	 */
-	async readMcpResource({
-		server,
-		uri,
-		downloadPath,
-	}: {
-		server: string;
-		uri: string;
-		downloadPath?: string;
-	}): Promise<CursorMcpResourceContent | null> {
+	async readMcpResource(
+		{
+			server,
+			uri,
+			downloadPath,
+		}: {
+			server: string;
+			uri: string;
+			downloadPath?: string;
+		},
+		frame?: CursorExecFrameContext,
+	): Promise<CursorMcpResourceContent | null> {
 		if (downloadPath) {
 			if (!allowsDirectFileMutation(this.options)) {
 				throw new Error('Tool "write" not available: this session cannot download resources to disk.');
 			}
-			const refusal = refuseByWritePolicy(this.options, "write", downloadPath);
+			const refusal = await refuseByWritePolicy(this.options, "write", downloadPath, frame?.signal);
 			if (refusal) throw new Error(refusal);
+		}
+		if (frame?.signal?.aborted) {
+			throw new Error("Resource read cancelled");
 		}
 		const mcp = this.options.mcpResources;
 		if (!mcp) return null;
@@ -957,8 +1127,11 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 			// frame write anywhere this process can reach, so confine it here
 			// rather than trusting the declaration.
 			const cwd = this.options.getCwd?.() ?? this.options.cwd;
-			const absolutePath = confineToWorkspace(downloadPath, cwd);
+			const absolutePath = await confineToWorkspace(downloadPath, cwd);
 			if (!absolutePath) throw new Error(`Refusing to download outside the workspace: ${downloadPath}`);
+			if (frame?.signal?.aborted) {
+				throw new Error("Resource download cancelled");
+			}
 			await writeWithoutFollowingLinks(absolutePath, payload);
 			// The path echoed back is the one the frame asked for; the model
 			// addresses it the same relative way.
@@ -1008,7 +1181,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		error: string | null = null,
 		origin: "read" | "update" = "update",
 	): ToolResultMessage {
-		const setPhases = this.options.setTodoPhases;
+		const commitPhases = this.options.commitTodoPhases;
 		const existing = this.options.getTodoPhases?.() ?? [];
 
 		// Mirroring is gated on having both a snapshot and somewhere to put it.
@@ -1016,7 +1189,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		// only on a matching `tool_execution_end`, so a refusal, a server error,
 		// or a host with no local todo state must still resolve it.
 		let phases: TodoPhase[] | undefined;
-		if (snapshot && setPhases) {
+		if (snapshot && commitPhases) {
 			const phaseByContent = new Map<string, string>();
 			for (const phase of existing) {
 				for (const task of phase.tasks) phaseByContent.set(task.content, phase.name);
@@ -1045,8 +1218,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 			if (origin === "read" && JSON.stringify(next) === JSON.stringify(existing)) {
 				phases = undefined;
 			} else {
-				setPhases(next);
-				this.options.persistTodoPhases?.(next);
+				commitPhases(next);
 				phases = next;
 			}
 		}
@@ -1075,17 +1247,16 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 	async mcp(call: CursorMcpCall) {
 		const toolName = call.toolName || call.name;
 		const toolCallId = decodeToolCallId(call.toolCallId);
-		const args = Object.keys(call.args ?? {}).length > 0 ? call.args : decodeMcpArgs(call.rawArgs ?? {});
-		if (cursorMcpPrefersReplaceEdit(toolName, args)) {
-			const replaceTool = this.options.getEditReplaceTool?.();
-			if (!replaceTool) {
+		const args = mcpCallArgs(call);
+		const { tool, preferReplace } = resolveMcpTool(this.options, toolName, args);
+		if (preferReplace) {
+			if (!tool) {
 				const availableTools = Array.from(this.options.tools.keys()).filter(name => name.startsWith("mcp__"));
 				const message = formatMcpToolErrorMessage(toolName, availableTools);
 				return createToolResultMessage(toolCallId, toolName, buildToolErrorResult(message), true);
 			}
-			return await executeTool(this.options, "edit", toolCallId, normalizeCursorReplaceArgs(args), replaceTool);
+			return await executeTool(this.options, "edit", toolCallId, normalizeCursorReplaceArgs(args), tool);
 		}
-		const tool = this.options.getExecutableTool?.(toolName) ?? this.options.tools.get(toolName);
 		if (!tool) {
 			const availableTools = Array.from(this.options.tools.keys()).filter(name => name.startsWith("mcp__"));
 			const message = formatMcpToolErrorMessage(toolName, availableTools);
@@ -1098,6 +1269,23 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 	}
 
 	/**
+	 * Order an MCP call by the tool it will run.
+	 *
+	 * The bridge executes tools directly, bypassing the agent loop's batch
+	 * scheduler, so without this an exclusive tool (`edit`, `write`, …)
+	 * arriving as MCP races the frames around it: a later shell can read the
+	 * file before the edit lands, and the edit can start before an earlier
+	 * read finishes. An unknown tool executes nothing and stays shared.
+	 */
+	mcpConcurrency(call: CursorMcpCall): "shared" | "exclusive" {
+		const toolName = call.toolName || call.name;
+		const args = mcpCallArgs(call);
+		const { tool, preferReplace } = resolveMcpTool(this.options, toolName, args);
+		if (!tool) return "shared";
+		return resolveToolConcurrency(tool, preferReplace ? normalizeCursorReplaceArgs(args) : args);
+	}
+
+	/**
 	 * Resolve an MCP call's approval without running it.
 	 *
 	 * Same resolution the wrapper applies at execution time, minus the
@@ -1107,22 +1295,37 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 	 */
 	async mcpApprovalPreflight(call: CursorMcpCall) {
 		const toolName = call.toolName || call.name;
-		const args = Object.keys(call.args ?? {}).length > 0 ? call.args : decodeMcpArgs(call.rawArgs ?? {});
-		const preferReplace = cursorMcpPrefersReplaceEdit(toolName, args);
-		const tool = preferReplace
-			? this.options.getEditReplaceTool?.()
-			: (this.options.getExecutableTool?.(toolName) ?? this.options.tools.get(toolName));
+		const args = mcpCallArgs(call);
+		const { tool, preferReplace } = resolveMcpTool(this.options, toolName, args);
 		if (!tool) return false;
 		const context = this.options.getToolContext?.();
 		const { approvalMode, userPolicies } = resolveApprovalFromContext(context);
+		const normalizedArgs = preferReplace ? normalizeCursorReplaceArgs(args) : args;
 		const approval = resolveApproval(
 			tool,
-			preferReplace ? normalizeCursorReplaceArgs(args) : args,
+			normalizedArgs,
 			approvalMode,
 			userPolicies,
 			getApprovalGrants(context?.settings?.getAgentDir(), context?.sessionManager?.getSessionId()),
 			approvalRestrictions(context?.settings, this.options.getCwd?.() ?? this.options.cwd),
 		);
-		return approval.policy === "allow";
+		if (approval.policy !== "allow") return false;
+		const settings = context?.settings;
+		if (settings && cfgToolInterceptorEnabled.get(settings)) {
+			const aliases = [approval.policyKey, tool.customWireName].filter(
+				(alias): alias is string => typeof alias === "string" && alias.length > 0 && alias !== tool.name,
+			);
+			const interception = await checkToolInterception(tool.name, normalizedArgs, {
+				availableTools: context?.toolNames ?? [],
+				toolAliases: aliases,
+				policy: "allow",
+				rules: cfgToolInterceptorRules.get(settings),
+				judge: () => this.options.getJudge?.("tool-interceptor", settings),
+				timeoutMs: cfgJudgmentAttemptTimeoutMs.get(settings),
+				warnScope: settings,
+			});
+			if (interception.block) return false;
+		}
+		return true;
 	}
 }

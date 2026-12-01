@@ -1,18 +1,32 @@
-import * as fs from "node:fs";
-import * as os from "node:os";
-import * as path from "node:path";
-
-import { Snowflake, untilAborted } from "@oh-my-pi/pi-utils";
+import { untilAborted } from "@oh-my-pi/pi-utils";
 import type { ElementHandle, ElementScreenshotOptions, Frame, Page } from "puppeteer-core";
-import { formatScreenshot, resizeImage } from "../../utils/image-resize";
-import { throwIfAborted } from "../tool-errors";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
-import { type AriaSnapshotOptions, buildAriaSnapshotScript } from "./aria/aria-snapshot";
-import { clickElement, fillViaHandle, pressKey, typeIntoElement } from "./interactions";
+import { markHandled } from "../run-scope";
+import { ToolError, throwIfAborted } from "../tool-errors";
+import {
+	type AriaSnapshotOptions,
+	assertSelectorString,
+	captureAriaSnapshot,
+	parseAriaRefSelector,
+	resolveAriaRefHandle,
+} from "./aria/aria-snapshot";
+import {
+	clickElement,
+	fillViaHandle,
+	focusKeyTarget,
+	pressKey,
+	typeIntoElement,
+	withLiveElement,
+} from "./interactions";
 import { readPageViewport } from "./launch";
-import { RunOutput } from "./run-output";
-import { whileDrawing } from "./screenshot";
-import type { ScreenshotResult, SessionSnapshot } from "./tab-protocol";
+import { emitScreenshot, type ScreenshotRun, whileDrawing } from "./screenshot";
+import { selectorWaitOptions, type SelectorWaitOptions, waitForDetached, waitForSelectorHandle } from "./selector-wait";
+import {
+	type AriaSnapshotBaseline,
+	type AriaSnapshotDiffResult,
+	ariaSnapshotBaselineKey,
+	diffAriaSnapshot,
+} from "./snapshot-plus";
+import { optionalSelectorArgs, pressArgs } from "./tab-arguments";
 
 /** JSON-safe metadata for one document frame. */
 export interface BrowserFrameInfo {
@@ -20,7 +34,6 @@ export interface BrowserFrameInfo {
 	id: string;
 	/** Frame name or element id. */
 	name: string;
-	/** Current frame URL. */
 	url: string;
 	/** Parent frame identifier, or null for the main frame. */
 	parentId: string | null;
@@ -28,54 +41,33 @@ export interface BrowserFrameInfo {
 	selector?: string;
 }
 
-/** Options accepted by frame-scoped keyboard input. */
-export interface FramePressOptions {
-	/** Focus this selector before pressing the key. */
-	selector?: string;
-}
-
-/** Options accepted by frame-scoped selector waits. */
-export interface FrameWaitOptions {
-	/** Maximum wait in milliseconds. */
-	timeout?: number;
-	/** Require a visible matching element. */
-	visible?: boolean;
-	/** Require the matching element to become hidden. */
-	hidden?: boolean;
-}
-
-/** A frame-scoped helper object exposed by `tab.frame()`. */
+/** A frame-scoped helper object exposed by `tab.frame()`; reads without a selector target the frame's `<body>`. */
 export interface BrowserFrameApi {
-	/** Click a matching element in this frame. */
-	click(selector: string): Promise<void>;
-	/** Replace a matching form control's value. */
+	click(
+		selector: string,
+		options?: { button?: "left" | "right" | "middle" | "back" | "forward"; count?: number },
+	): Promise<void>;
 	fill(selector: string, value: string): Promise<void>;
-	/** Type text into a matching element. */
 	type(selector: string, text: string): Promise<void>;
-	/** Press a keyboard key, optionally after focusing an element. */
-	press(key: string, options?: FramePressOptions): Promise<void>;
-	/** Return a matching element's text content; without a selector, the frame's `<body>`. */
+	/** Press a keyboard key, optionally after focusing `selector`. */
+	press(key: string, options?: { selector?: string } | string): Promise<void>;
 	text(selector?: string): Promise<string>;
-	/** Return a matching element's inner HTML; without a selector, the frame's `<body>`. */
 	html(selector?: string): Promise<string>;
-	/** Return a matching form control's value. */
 	value(selector: string): Promise<string>;
-	/** Return a matching element attribute. */
 	attr(selector: string, name: string): Promise<string | null>;
-	/** Count matching elements. */
 	count(selector: string): Promise<number>;
-	/** Report whether a matching element is visible. */
 	isVisible(selector: string): Promise<boolean>;
-	/** Capture a Playwright-format ARIA snapshot inside this frame. */
-	ariaSnapshot(selector?: string, options?: AriaSnapshotOptions): Promise<string>;
-	/** Evaluate a function or expression in this frame. */
+	/** Capture a Playwright-format ARIA snapshot inside this frame; `diff` returns a revisioned result. */
+	ariaSnapshot(
+		selector?: string | AriaSnapshotOptions,
+		options?: AriaSnapshotOptions,
+	): Promise<string | AriaSnapshotDiffResult>;
 	evaluate<R, TArgs extends unknown[]>(fn: string | ((...args: TArgs) => R | Promise<R>), ...args: TArgs): Promise<R>;
 	/** Wait for a selector and report whether it appeared. */
-	waitFor(selector: string, options?: FrameWaitOptions): Promise<boolean>;
-	/** Wait for a selector and report whether it appeared. */
-	waitForSelector(selector: string, options?: FrameWaitOptions): Promise<boolean>;
-	/** Capture a matching element inside this frame. */
-	screenshot(selector: string): Promise<string>;
+	waitFor(selector: string, options?: SelectorWaitOptions): Promise<boolean>;
+	waitForSelector(selector: string, options?: SelectorWaitOptions): Promise<boolean>;
+	/** Capture a matching element inside this frame; without a selector, the whole frame. */
+	screenshot(selector?: string): Promise<string>;
 }
 
 /** Per-operation guard supplied by the tab worker. */
@@ -88,27 +80,33 @@ export type FrameOperation = <T>(
 
 /** Worker hooks needed to build a frame-scoped helper without coupling it to WorkerCore. */
 export interface FrameApiHooks {
-	/** Quick read deadline. */
 	quickOpMs: number;
-	/** Interactive action deadline. */
 	actionOpMs: number;
 	/** Zero-match fast-fail deadline. */
 	zeroMatchAfterMs: number;
-	/** Normalize a public selector for Puppeteer. */
 	normalizeSelector(selector: string): string;
 	/** Resolve an explicit wait timeout against the active cell budget. */
 	waitMs(timeout?: number): number;
 	/** Run a named, abort-aware operation. */
 	op: FrameOperation;
-	/** Persist and report a frame element screenshot. */
-	captureScreenshot(frame: Frame, selector: string, signal: AbortSignal): Promise<string>;
+	/** Run an input action like {@link op}, so the tab's next look waits for its effects. */
+	act: FrameOperation;
+	captureScreenshot(frame: Frame, selector: string | undefined, signal: AbortSignal): Promise<string>;
+}
+
+/** Run `use` on `handle`, then dispose it whatever happened. */
+async function withHandle<T>(handle: ElementHandle, use: (handle: ElementHandle) => Promise<T>): Promise<T> {
+	try {
+		return await use(handle);
+	} finally {
+		await handle.dispose().catch(() => undefined);
+	}
 }
 
 /** A frame's DevTools identifier, the id CDP events name it by. */
 export function devtoolsFrameId(frame: Frame): string {
 	// Puppeteer keeps the DevTools id on an internal field its public types omit.
-	const internal = frame as unknown as { _id: string };
-	return internal._id;
+	return (frame as unknown as { _id: string })._id;
 }
 
 /** List the page's current main and child frames with stable DevTools identifiers. */
@@ -123,28 +121,26 @@ export async function listFrames(page: Page, signal?: AbortSignal): Promise<Brow
 			parentId: parent ? devtoolsFrameId(parent) : null,
 		};
 		if (parent) {
-			let element: ElementHandle | null = null;
 			try {
-				element = await untilAborted(signal, () => frame.frameElement());
-				const attributes = await untilAborted(signal, () =>
-					element!.evaluate(node => {
-						const frameElement = node as unknown as {
-							localName: string;
-							getAttribute(name: string): string | null;
-						};
-						return {
-							tag: frameElement.localName,
-							id: frameElement.getAttribute("id"),
-							name: frameElement.getAttribute("name"),
-						};
-					}),
-				);
-				if (attributes.id) info.selector = `${attributes.tag}[id=${JSON.stringify(attributes.id)}]`;
-				else if (attributes.name) info.selector = `${attributes.tag}[name=${JSON.stringify(attributes.name)}]`;
+				const element = await untilAborted(signal, () => frame.frameElement());
+				if (element) {
+					const { tag, id, name } = await withHandle(element, handle =>
+						untilAborted(signal, () =>
+							handle.evaluate(node => {
+								const frameElement = node as unknown as {
+									localName: string;
+									getAttribute(name: string): string | null;
+								};
+								const attr = (name: string) => frameElement.getAttribute(name);
+								return { tag: frameElement.localName, id: attr("id"), name: attr("name") };
+							}),
+						),
+					);
+					if (id) info.selector = `${tag}[id=${JSON.stringify(id)}]`;
+					else if (name) info.selector = `${tag}[name=${JSON.stringify(name)}]`;
+				}
 			} catch {
 				// Detached or cross-process frame elements may disappear while enumerating.
-			} finally {
-				await element?.dispose().catch(() => undefined);
 			}
 		}
 		result.push(info);
@@ -159,14 +155,14 @@ export async function resolveFrame(
 	normalizeSelector: (selector: string) => string,
 	signal?: AbortSignal,
 ): Promise<Frame> {
+	const quoted = JSON.stringify(selectorOrNameOrUrl);
 	let element: ElementHandle | null = null;
 	try {
 		const selector = normalizeSelector(selectorOrNameOrUrl);
 		element = await untilAborted(signal, () => page.$(selector));
 		if (element) {
 			const frame = await untilAborted(signal, () => element!.contentFrame());
-			if (!frame)
-				throw new ToolError(`tab.frame(${JSON.stringify(selectorOrNameOrUrl)}) matched an element without a frame`);
+			if (!frame) throw new ToolError(`tab.frame(${quoted}) matched an element without a frame`);
 			return frame;
 		}
 	} catch (error) {
@@ -179,175 +175,195 @@ export async function resolveFrame(
 	const frame = page
 		.frames()
 		.find(candidate => candidate.name() === selectorOrNameOrUrl || candidate.url() === selectorOrNameOrUrl);
-	if (!frame) throw new ToolError(`tab.frame(${JSON.stringify(selectorOrNameOrUrl)}) found no matching frame`);
+	if (!frame) throw new ToolError(`tab.frame(${quoted}) found no matching frame`);
 	return frame;
 }
 
+/** `frame.ariaSnapshot({ diff: true })` baselines, per frame for the frame's lifetime. */
+const frameAriaBaselines = new WeakMap<Frame, Map<string, AriaSnapshotBaseline>>();
+
 /** Build the scoped operations for one already-resolved Puppeteer frame. */
 export function createFrameApi(frame: Frame, hooks: FrameApiHooks): BrowserFrameApi {
-	const selectorOptions = (selector: string): { selector: string; zeroMatchAfterMs: number } => ({
-		selector,
-		zeroMatchAfterMs: hooks.zeroMatchAfterMs,
-	});
-	const waitForSelector = (selector: string, options?: FrameWaitOptions): Promise<boolean> => {
+	const call = (method: string, ...args: unknown[]): string =>
+		`frame.${method}(${args.map(arg => JSON.stringify(arg) ?? "undefined").join(", ")})`;
+	const matchOptions = (selector: string) => ({ selector, zeroMatchAfterMs: hooks.zeroMatchAfterMs });
+	const first = (selector: string, signal: AbortSignal) =>
+		untilAborted(signal, () => frame.$(hooks.normalizeSelector(selector)));
+	/** A quick read of the first match of `selector`, evaluated in the page with the supplied arguments. */
+	const evalFirst = <T>(
+		label: string,
+		selector: string,
+		read: (element: Element, ...args: string[]) => T,
+		...args: string[]
+	) =>
+		hooks.op(
+			label,
+			hooks.quickOpMs,
+			signal => untilAborted(signal, () => frame.$eval(hooks.normalizeSelector(selector), read, ...args)),
+			matchOptions(selector),
+		);
+	/** An input action on the handle `resolve` finds for `selector`, disposed afterwards. */
+	const actOn = (
+		label: string,
+		selector: string,
+		resolve: (signal: AbortSignal) => Promise<ElementHandle>,
+		run: (handle: ElementHandle, signal: AbortSignal) => Promise<void>,
+	) =>
+		hooks.act(
+			label,
+			hooks.actionOpMs,
+			async signal => await withHandle(await resolve(signal), handle => run(handle, signal)),
+			matchOptions(selector),
+		);
+	/**
+	 * Wait for an actionable match without Puppeteer's `Locator` preconditions: those wait on animation-frame and
+	 * IntersectionObserver callbacks a backgrounded headless tab never delivers (#12892).
+	 */
+	const actionHandle = async (label: string, selector: string, signal: AbortSignal): Promise<ElementHandle> => {
+		const handle = await untilAborted(signal, () =>
+			frame.waitForSelector(hooks.normalizeSelector(selector), { timeout: hooks.actionOpMs, visible: true, signal }),
+		);
+		if (!handle) throw new ToolError(`${label} matched no visible element`);
+		return handle;
+	};
+	const waitForSelector = (selector: string, options?: SelectorWaitOptions): Promise<boolean> => {
+		try {
+			options = selectorWaitOptions(options);
+		} catch (error) {
+			return markHandled(Promise.reject(error));
+		}
 		const deadline = hooks.waitMs(options?.timeout);
 		return hooks.op(
-			`frame.waitForSelector(${JSON.stringify(selector)})`,
+			call("waitForSelector", selector),
 			deadline,
 			async signal => {
-				const handle = await untilAborted(signal, () =>
-					frame.waitForSelector(hooks.normalizeSelector(selector), {
-						timeout: deadline,
-						visible: options?.visible,
-						hidden: options?.hidden,
-						signal,
-					}),
-				);
+				const ref = parseAriaRefSelector(selector);
+				let handle: ElementHandle | null;
+				if (ref !== null) {
+					handle = await waitForSelectorHandle(() => resolveAriaRefHandle(frame, ref), options, signal);
+				} else if (options?.state === "detached") {
+					const normalized = hooks.normalizeSelector(selector);
+					await waitForDetached(() => frame.$(normalized), signal);
+					return true;
+				} else {
+					handle = await untilAborted(signal, () =>
+						frame.waitForSelector(hooks.normalizeSelector(selector), {
+							timeout: deadline,
+							visible: options?.visible,
+							hidden: options?.hidden,
+							signal,
+						}),
+					);
+				}
 				await handle?.dispose().catch(() => undefined);
 				return true;
 			},
 			{
 				selector,
-				zeroMatchAfterMs: options?.timeout === undefined && !options?.hidden ? hooks.zeroMatchAfterMs : undefined,
+				zeroMatchAfterMs:
+					options?.timeout === undefined && !options?.hidden && options?.state !== "detached"
+						? hooks.zeroMatchAfterMs
+						: undefined,
 			},
 		);
 	};
-	/**
-	 * Wait for an actionable match without Puppeteer's `Locator` preconditions:
-	 * those wait on animation-frame and IntersectionObserver callbacks a
-	 * backgrounded headless tab never delivers (#12892).
-	 */
-	const actionHandle = async (label: string, selector: string, signal: AbortSignal): Promise<ElementHandle> => {
-		const handle = await untilAborted(signal, () =>
-			frame.waitForSelector(hooks.normalizeSelector(selector), {
-				timeout: hooks.actionOpMs,
-				visible: true,
-				signal,
-			}),
-		);
-		if (!handle) throw new ToolError(`${label} matched no visible element`);
-		return handle;
-	};
 	return {
-		click: selector =>
-			hooks.op(
-				`frame.click(${JSON.stringify(selector)})`,
+		click: (selector, options) => {
+			const label = call("click", selector);
+			return hooks.act(
+				label,
 				hooks.actionOpMs,
+				signal =>
+					withLiveElement(
+						() => actionHandle(label, selector, signal),
+						handle =>
+							withHandle(handle, live =>
+								clickElement(live, label, signal, { button: options?.button, count: options?.count }),
+							),
+						signal,
+					),
+				matchOptions(selector),
+			);
+		},
+		fill: (selector, value) => {
+			const label = call("fill", selector);
+			return actOn(
+				label,
+				selector,
+				signal => actionHandle(label, selector, signal),
+				(handle, signal) => fillViaHandle(handle, value, label, signal),
+			);
+		},
+		type: (selector, text) => {
+			const label = call("type", selector);
+			return actOn(
+				label,
+				selector,
 				async signal => {
-					const label = `frame.click(${JSON.stringify(selector)})`;
-					const handle = await actionHandle(label, selector, signal);
-					try {
-						await clickElement(handle, label, signal);
-					} finally {
-						await handle.dispose().catch(() => undefined);
-					}
+					const handle = await first(selector, signal);
+					if (!handle) throw new ToolError(`${label} matched no element`);
+					return handle;
 				},
-				selectorOptions(selector),
-			),
-		fill: (selector, value) =>
-			hooks.op(
-				`frame.fill(${JSON.stringify(selector)})`,
-				hooks.actionOpMs,
-				async signal => {
-					const handle = await actionHandle(`frame.fill(${JSON.stringify(selector)})`, selector, signal);
-					try {
-						await fillViaHandle(handle, value, signal);
-					} finally {
-						await handle.dispose().catch(() => undefined);
-					}
-				},
-				selectorOptions(selector),
-			),
-		type: (selector, text) =>
-			hooks.op(
-				`frame.type(${JSON.stringify(selector)})`,
-				hooks.actionOpMs,
-				async signal => {
-					const handle = await untilAborted(signal, () => frame.$(hooks.normalizeSelector(selector)));
-					if (!handle) throw new ToolError(`frame.type(${JSON.stringify(selector)}) matched no element`);
-					try {
-						await typeIntoElement(handle, text, signal);
-					} finally {
-						await handle.dispose().catch(() => undefined);
-					}
-				},
-				selectorOptions(selector),
-			),
-		press: (key, options) =>
-			hooks.op(`frame.press(${JSON.stringify(key)})`, hooks.actionOpMs, async signal => {
-				if (options?.selector)
-					await untilAborted(signal, () => frame.focus(hooks.normalizeSelector(options.selector!)));
-				await untilAborted(signal, () => pressKey(frame.page(), key));
-			}),
+				(handle, signal) => typeIntoElement(handle, text, label, signal),
+			);
+		},
+		press: (keyArg, optionsArg) => {
+			const { key, opts: options } = pressArgs(keyArg, optionsArg);
+			return hooks.act(call("press", key), hooks.actionOpMs, async signal => {
+				if (options?.selector) {
+					const selector = hooks.normalizeSelector(options.selector);
+					const handle = await untilAborted(signal, () => frame.$(selector));
+					if (!handle) throw new ToolError(`No element found for selector: ${selector}`);
+					const label = `frame.press(${JSON.stringify(key)}, { selector: ${JSON.stringify(options.selector)} })`;
+					await withHandle(handle, target => focusKeyTarget(target, label, signal));
+				}
+				await pressKey(frame.page(), key, undefined, signal);
+			});
+		},
 		// Without a selector, the frame's `<body>`; any value passed, `null` included, is still checked as a selector.
 		text: (selector = "body") =>
-			hooks.op(
-				`frame.text(${JSON.stringify(selector)})`,
-				hooks.quickOpMs,
-				signal =>
-					untilAborted(signal, () =>
-						frame.$eval(hooks.normalizeSelector(selector), element => {
-							const rendered = "innerText" in element ? element.innerText : undefined;
-							return (typeof rendered === "string" ? rendered : (element.textContent ?? "")).trim();
-						}),
-					),
-				selectorOptions(selector),
-			),
-		html: (selector = "body") =>
-			hooks.op(
-				`frame.html(${JSON.stringify(selector)})`,
-				hooks.quickOpMs,
-				signal =>
-					untilAborted(signal, () => frame.$eval(hooks.normalizeSelector(selector), element => element.innerHTML)),
-				selectorOptions(selector),
-			),
+			evalFirst(call("text", selector), selector, element => {
+				const rendered = "innerText" in element ? element.innerText : undefined;
+				return (typeof rendered === "string" ? rendered : (element.textContent ?? "")).trim();
+			}),
+		html: (selector = "body") => evalFirst(call("html", selector), selector, element => element.innerHTML),
 		value: selector =>
-			hooks.op(
-				`frame.value(${JSON.stringify(selector)})`,
-				hooks.quickOpMs,
-				signal =>
-					untilAborted(signal, () =>
-						frame.$eval(hooks.normalizeSelector(selector), element => {
-							const control = element as unknown as { value: string };
-							return control.value;
-						}),
-					),
-				selectorOptions(selector),
-			),
+			evalFirst(call("value", selector), selector, element => (element as unknown as { value: string }).value),
 		attr: (selector, name) =>
-			hooks.op(
-				`frame.attr(${JSON.stringify(selector)}, ${JSON.stringify(name)})`,
-				hooks.quickOpMs,
-				signal =>
-					untilAborted(signal, () =>
-						frame.$eval(
-							hooks.normalizeSelector(selector),
-							(element, attribute) => element.getAttribute(attribute),
-							name,
-						),
-					),
-				selectorOptions(selector),
+			evalFirst(
+				call("attr", selector, name),
+				selector,
+				(element, attribute) => element.getAttribute(attribute),
+				name,
 			),
 		count: selector =>
-			hooks.op(`frame.count(${JSON.stringify(selector)})`, hooks.quickOpMs, signal =>
+			hooks.op(call("count", selector), hooks.quickOpMs, signal =>
 				untilAborted(signal, () => frame.$$eval(hooks.normalizeSelector(selector), elements => elements.length)),
 			),
 		isVisible: selector =>
-			hooks.op(`frame.isVisible(${JSON.stringify(selector)})`, hooks.quickOpMs, async signal => {
-				const handle = await untilAborted(signal, () => frame.$(hooks.normalizeSelector(selector)));
-				if (!handle) return false;
-				try {
-					return await untilAborted(signal, () => handle.isVisible());
-				} finally {
-					await handle.dispose().catch(() => undefined);
+			hooks.op(call("isVisible", selector), hooks.quickOpMs, async signal => {
+				const handle = await first(selector, signal);
+				return handle ? await withHandle(handle, found => untilAborted(signal, () => found.isVisible())) : false;
+			}),
+		ariaSnapshot: (selectorArg, optionsArg) => {
+			const { selector, opts: options } = optionalSelectorArgs(selectorArg, optionsArg);
+			if (selector !== undefined) assertSelectorString(selector);
+			return hooks.op("frame.ariaSnapshot()", hooks.quickOpMs, async signal => {
+				let snapshot: string;
+				if (!selector) snapshot = await untilAborted(signal, () => captureAriaSnapshot(frame, null, options));
+				else {
+					const root = await first(selector, signal);
+					if (!root) throw new ToolError(`frame.ariaSnapshot: selector ${selector} matched no element`);
+					snapshot = await withHandle(root, found =>
+						untilAborted(signal, () => captureAriaSnapshot(frame, found, options)),
+					);
 				}
-			}),
-		ariaSnapshot: (selector, options) =>
-			hooks.op("frame.ariaSnapshot()", hooks.quickOpMs, async signal => {
-				return (await untilAborted(signal, () =>
-					frame.evaluate(buildAriaSnapshotScript(selector, options)),
-				)) as string;
-			}),
+				if (!options?.diff) return snapshot;
+				let baselines = frameAriaBaselines.get(frame);
+				if (!baselines) frameAriaBaselines.set(frame, (baselines = new Map()));
+				return diffAriaSnapshot(baselines, ariaSnapshotBaselineKey(selector, options), frame.url(), snapshot);
+			});
+		},
 		evaluate: ((fn: string | ((...args: unknown[]) => unknown), ...args: unknown[]) =>
 			hooks.op("frame.evaluate()", Number.POSITIVE_INFINITY, signal =>
 				untilAborted(signal, () => frame.evaluate(fn as never, ...args)),
@@ -356,79 +372,51 @@ export function createFrameApi(frame: Frame, hooks: FrameApiHooks): BrowserFrame
 		waitForSelector,
 		screenshot: selector =>
 			hooks.op(
-				`frame.screenshot(${JSON.stringify(selector)})`,
+				selector === undefined ? "frame.screenshot()" : call("screenshot", selector),
 				hooks.quickOpMs,
 				signal => hooks.captureScreenshot(frame, selector, signal),
-				selectorOptions(selector),
+				selector === undefined ? undefined : matchOptions(selector),
 			),
 	};
 }
 
-/** Persist a frame-scoped element screenshot and emit the normal Eval image output. */
+/**
+ * Persist a frame-scoped element screenshot and emit the normal Eval image output. Without a selector the frame's
+ * own `<iframe>` element is captured, which shows the whole frame.
+ */
 export async function captureFrameScreenshot(
 	frame: Frame,
-	selector: string,
+	selector: string | undefined,
 	signal: AbortSignal,
 	normalizeSelector: (selector: string) => string,
-	session: SessionSnapshot,
-	output: RunOutput,
-	screenshots: ScreenshotResult[],
+	run: ScreenshotRun,
 ): Promise<string> {
-	const handle = await untilAborted(signal, () => frame.$(normalizeSelector(selector)));
-	if (!handle) throw new ToolError(`frame.screenshot(${JSON.stringify(selector)}) matched no element`);
-	let buffer: Buffer;
-	let captureScale: number;
-	try {
+	const handle = await untilAborted(signal, () =>
+		selector === undefined ? frame.frameElement() : frame.$(normalizeSelector(selector)),
+	);
+	if (!handle) {
+		throw new ToolError(
+			selector === undefined
+				? "frame.screenshot(): the main frame has no frame element; use tab.screenshot()"
+				: `frame.screenshot(${JSON.stringify(selector)}) matched no element`,
+		);
+	}
+	const page = frame.page();
+	const { bytes, scale } = await withHandle(handle, async element => {
 		await untilAborted(signal, () =>
-			handle.evaluate(element => {
-				const target = element as unknown as {
+			element.evaluate(node => {
+				const target = node as unknown as {
 					scrollIntoView(options: { behavior: string; block: string; inline: string }): void;
 				};
 				target.scrollIntoView({ behavior: "instant", block: "center", inline: "center" });
 			}),
 		).catch(() => undefined);
-		captureScale = (await readPageViewport(frame.page(), signal)).deviceScaleFactor ?? 1;
-		const screenshotOptions: ElementScreenshotOptions = { type: "png", scrollIntoView: false };
-		buffer = (await whileDrawing(frame.page(), signal, () =>
-			untilAborted(signal, () => handle.screenshot(screenshotOptions)),
+		const scale = (await readPageViewport(page, signal)).deviceScaleFactor ?? 1;
+		const options: ElementScreenshotOptions = { type: "png", scrollIntoView: false };
+		const bytes = (await whileDrawing(page, signal, () =>
+			untilAborted(signal, () => element.screenshot(options)),
 		)) as Buffer;
-	} finally {
-		await handle.dispose().catch(() => undefined);
-	}
-	const resized = await resizeImage(
-		{ type: "image", data: buffer.toBase64(), mimeType: "image/png" },
-		{ maxWidth: 1024, maxHeight: 1024, maxBytes: 150 * 1024, jpegQuality: 70, excludeWebP: session.excludeWebP },
-	);
-	const saveFullRes = !!session.browserScreenshotDir;
-	const savedBuffer = saveFullRes ? buffer : resized.buffer;
-	const savedMimeType = saveFullRes ? ("image/png" as const) : resized.mimeType;
-	const ext = savedMimeType === "image/webp" ? "webp" : savedMimeType === "image/jpeg" ? "jpg" : "png";
-	const dest = session.browserScreenshotDir
-		? path.join(
-				session.browserScreenshotDir,
-				`frame-screenshot-${new Date().toISOString().replace(/[:.]/g, "-").slice(0, -1)}.${ext}`,
-			)
-		: path.join(os.tmpdir(), `omp-frame-sshots-${Snowflake.next()}.${ext}`);
-	await fs.promises.mkdir(path.dirname(dest), { recursive: true });
-	await Bun.write(dest, savedBuffer);
-	screenshots.push({
-		dest,
-		mimeType: savedMimeType,
-		bytes: savedBuffer.length,
-		width: resized.width,
-		height: resized.height,
+		return { bytes, scale };
 	});
-	output.push({
-		type: "text",
-		text: formatScreenshot({
-			saveFullRes,
-			savedMimeType,
-			savedByteLength: savedBuffer.length,
-			dest,
-			resized,
-			capture: { area: "element", scale: captureScale },
-		}).join("\n"),
-	});
-	output.push({ type: "image", data: resized.data, mimeType: resized.mimeType });
-	return dest;
+	return await emitScreenshot({ bytes, mimeType: "image/png", area: "element", scale, inFrame: true }, run, signal);
 }

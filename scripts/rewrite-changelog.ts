@@ -8,7 +8,7 @@
  * the final shipped behavior belongs in release notes.
  *
  * For every non-empty `[Unreleased]` section this script hands the whole section
- * to a small model (default `openai-codex/gpt-5.6-luna` via `@oh-my-pi/pi-ai`),
+ * to a model (default `openai-codex/gpt-6.2-sol` via `@oh-my-pi/pi-ai`),
  * and asks for a complete replacement grouped by changelog category. The model
  * returns structured sections/items; markdown is rendered locally so only the
  * Unreleased section changes and formatting stays deterministic.
@@ -25,16 +25,26 @@
  *   bun scripts/rewrite-changelog.ts --package coding-agent
  *   bun scripts/rewrite-changelog.ts --model google/gemini-3.5-flash
  *
- * Auth: resolves the provider API key through omp's auth storage
- * (~/.omp/agent/agent.db: stored key, OAuth, or env var fallback).
+ * Auth: requests go through an omp auth-storage key resolver (auth broker when
+ * configured, else ~/.omp/agent/agent.db, or env var fallback), so invalidated or
+ * exhausted credentials are refreshed, disabled, or rotated like in a session.
  */
 
 import * as path from "node:path";
 import { parseArgs } from "node:util";
 import { type } from "@oh-my-pi/omptype";
-import { type Api, completeSimple, Effort, type Model, type Tool, type ToolCall } from "@oh-my-pi/pi-ai";
+import {
+	type Api,
+	type ApiKey,
+	type AuthStorage,
+	completeSimple,
+	Effort,
+	type Model,
+	type Tool,
+	type ToolCall,
+} from "@oh-my-pi/pi-ai";
 import { discoverAuthStorage } from "@oh-my-pi/pi-ai/auth-broker";
-import { type GeneratedProvider, getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { resolveBundledModelSpec } from "@oh-my-pi/pi-catalog/models";
 import {
 	type ChangelogDocument,
 	changelogPaths,
@@ -46,9 +56,10 @@ import {
 	resolveRepoRoot,
 } from "./fix-changelogs";
 
-const DEFAULT_MODEL = "openai-codex/gpt-5.6-luna";
+const SOURCE_LABEL = "rewrite-changelog";
+const DEFAULT_MODEL = "openai-codex/gpt-6.2-sol";
 /** Tried in order after the primary model fails (quota exhaustion, auth, hard API errors). */
-const FALLBACK_MODELS = [];
+const FALLBACK_MODELS: string[] = [];
 
 // --------------------------------------------------------------------------
 // Prompts
@@ -84,39 +95,36 @@ Call the \`rewrite\` tool with the rewritten release note sections.
 - **Merge Related Bullets**: Instead of listing five technical bullets for different GitLab Duo Workflow features (OAuth callbacks, workspace project auto-discovery, namespace enablement), merge them into one:
   > Added GitLab Duo Workflow provider support including official OAuth callback verification, workspace project auto-discovery, and automatic login-time namespace Duo enablement.
 - **Be Concise and User-Facing**: Turn developer jargon (e.g., "replayed thinking blocks without context-management.keep") into description of the actual benefit (e.g., "Fixed preserving multi-turn thinking/reasoning context for Anthropic-compatible models").
-- **Remove Leading Symbols**: Write the item as a clean text string without prepending "- " or "* ". The harness will handle bullet formatting locally.`;
+- **Remove Leading Symbols**: Write the item as a clean text string without prepending "- " or "* ". The harness will handle bullet formatting locally.
+
+## 4. Sources and References
+
+- Input entries are numbered \`[n]\`. Give every item the \`sources\` it covers: the numbers of all input entries merged into it.
+- Write item text without issue/PR links or contributor credits. The harness appends the references of the item's sources, so an entry's credit survives only when its number is listed.`;
 
 // --------------------------------------------------------------------------
 // Model + auth
 
 interface RewriteModel {
 	model: Model<Api>;
-	apiKey: string;
+	apiKey: ApiKey;
 	spec: string;
 }
 
-async function openModel(modelSpec: string): Promise<RewriteModel> {
-	const slash = modelSpec.indexOf("/");
-	if (slash <= 0) throw new Error(`--model must be <provider>/<model-id>, got "${modelSpec}"`);
-	const provider = modelSpec.slice(0, slash);
-	const modelId = modelSpec.slice(slash + 1);
-	const model = getBundledModel(provider as GeneratedProvider, modelId);
-	if (!model) throw new Error(`unknown model "${modelSpec}" (not in bundled catalog)`);
-	const sourceLabel = "rewrite-changelog";
-	const storage = await discoverAuthStorage({ sourceLabel });
-	try {
-		const apiKey = await storage.keys.get(provider);
-		if (!apiKey) {
-			throw new Error(
-				`no credentials for provider "${provider}" via ${sourceLabel} (check broker or run \`omp login\`)`,
-			);
-		}
-		return { model, apiKey, spec: modelSpec };
-	} finally {
-		// Broker-backed storage runs a background SSE/long-poll loop that keeps
-		// the event loop alive; release it once the key is captured.
-		storage.close();
+/**
+ * Resolves `<provider>/<model-id>` against the bundled catalog and binds it to a
+ * `storage` key resolver. A resolver (not a captured bearer) lets
+ * `completeSimple` refresh, disable, and rotate a rejected credential, which
+ * also reports revoked tokens back to the auth broker.
+ */
+async function openModel(modelSpec: string, storage: AuthStorage): Promise<RewriteModel> {
+	const { provider, model } = resolveBundledModelSpec(modelSpec, "--model");
+	if (!(await storage.keys.get(provider))) {
+		throw new Error(
+			`no credentials for provider "${provider}" via ${SOURCE_LABEL} (check broker or run \`omp login\`)`,
+		);
 	}
+	return { model, apiKey: storage.keys.resolver(provider), spec: modelSpec };
 }
 
 // --------------------------------------------------------------------------
@@ -154,11 +162,36 @@ interface RewrittenSection {
 const REWRITE_RESPONSE = type({
 	sections: type({
 		category: "'Breaking Changes' | 'Added' | 'Changed' | 'Fixed' | 'Removed'",
-		items: "string[]",
+		items: type({ text: "string", sources: "number.integer[]" }).array(),
 	})
 		.array()
 		.default(() => []),
 });
+
+/** An issue or PR link, with the contributor credit that follows external PRs: `[#1](…/pull/1) by [@a](…)`. */
+const REFERENCE =
+	/\[#\d+\]\(https:\/\/github\.com\/[^)\s]+\/(?:issues|pull)\/\d+\)(?: by \[@[^\]]+\]\(https:\/\/github\.com\/[^)\s]+\))?/g;
+
+/** A parenthetical holding nothing but references: ` ([#1](…), [#2](…) by [@a](…))`. */
+const REFERENCE_GROUP = new RegExp(String.raw`\s*\((?:\s*,?\s*(?:${REFERENCE.source}))+\s*\)`, "g");
+
+/** References in `text`, in order of first appearance. */
+function references(text: string): string[] {
+	return [...new Set(text.match(REFERENCE) ?? [])];
+}
+
+/**
+ * `text` with its references replaced by those of its source entries, so consolidation never drops
+ * an issue link or contributor credit the model was told to leave to the harness.
+ */
+function withSourceReferences(text: string, sources: readonly number[], entries: readonly UnreleasedEntry[]): string {
+	const bare = text.replace(REFERENCE_GROUP, "").replace(REFERENCE, "").replace(/ {2,}/g, " ").trim();
+	const refs = [...new Set(sources.flatMap(n => references(entries.find(entry => entry.index === n)?.text ?? "")))];
+	if (refs.length === 0) return bare;
+	// `Fixed X ([#1](…)).`: the references close the sentence, inside its final period.
+	const period = bare.endsWith(".") ? "." : "";
+	return `${period ? bare.slice(0, -1) : bare} (${refs.join(", ")})${period}`;
+}
 
 const REWRITE_PARAMETERS = {
 	type: "object",
@@ -178,7 +211,19 @@ const REWRITE_PARAMETERS = {
 					items: {
 						type: "array",
 						description: "Consolidated, user-facing release note items for this category.",
-						items: { type: "string" },
+						items: {
+							type: "object",
+							additionalProperties: false,
+							properties: {
+								text: { type: "string", description: "Release note text, without links or credits." },
+								sources: {
+									type: "array",
+									description: "Numbers of every input entry this item covers.",
+									items: { type: "integer" },
+								},
+							},
+							required: ["text", "sources"],
+						},
 					},
 				},
 				required: ["category", "items"],
@@ -195,7 +240,7 @@ const REWRITE_TOOL: Tool = {
 	strict: false,
 };
 
-function validateRewrite(args: Record<string, unknown>): RewrittenSection[] {
+function validateRewrite(args: Record<string, unknown>, entries: readonly UnreleasedEntry[]): RewrittenSection[] {
 	const parsed = REWRITE_RESPONSE(args);
 	if (parsed instanceof type.errors) {
 		throw new Error(`invalid tool arguments: ${parsed.summary}`);
@@ -203,7 +248,9 @@ function validateRewrite(args: Record<string, unknown>): RewrittenSection[] {
 	return parsed.sections
 		.map(sec => ({
 			category: sec.category,
-			items: sec.items.map(item => item.trim()).filter(Boolean),
+			items: sec.items
+				.filter(item => item.text.trim())
+				.map(item => withSourceReferences(item.text, item.sources, entries)),
 		}))
 		.filter(sec => sec.items.length > 0);
 }
@@ -227,13 +274,14 @@ function normalizeRewriteItem(text: string): string[] {
 async function requestRewrite(
 	model: RewriteModel,
 	packageName: string,
-	unreleasedBody: string,
+	entries: readonly UnreleasedEntry[],
 ): Promise<RewrittenSection[]> {
+	const numbered = entries.map(entry => `[${entry.index}] (${entry.category}) ${entry.text}`).join("\n");
 	const userText = `Package: \`${packageName}\`
 
-Original \`[Unreleased]\` section body:
+Original \`[Unreleased]\` entries:
 \`\`\`markdown
-${unreleasedBody}
+${numbered}
 \`\`\`
 
 Consolidate and rewrite this content into user-visible release notes. Keep all public API/config/auth/billing behavior, but drop intermediate churn and implementation-only details. Return the structured sections using the \`rewrite\` tool.`;
@@ -263,7 +311,7 @@ Consolidate and rewrite this content into user-visible release notes. Keep all p
 			continue;
 		}
 		try {
-			return validateRewrite(call.arguments);
+			return validateRewrite(call.arguments, entries);
 		} catch (error) {
 			lastError = error instanceof Error ? error.message : String(error);
 		}
@@ -311,10 +359,14 @@ async function run(options: RunOptions): Promise<RunResult> {
 	);
 	const specs = [options.model, ...FALLBACK_MODELS.filter(spec => spec !== options.model)];
 	const opened = new Map<string, Promise<RewriteModel>>();
+	let auth: Promise<AuthStorage> | undefined;
 	// Once a model spec fails (all requestRewrite retries or open error), later
 	// files skip straight to the next spec instead of re-burning its retries.
 	let activeSpec = 0;
-	async function rewriteWithFallback(packageName: string, unreleasedBody: string): Promise<RewrittenSection[]> {
+	async function rewriteWithFallback(
+		packageName: string,
+		entries: readonly UnreleasedEntry[],
+	): Promise<RewrittenSection[]> {
 		let lastError: unknown;
 		for (let i = activeSpec; i < specs.length; i++) {
 			const spec = specs[i];
@@ -322,10 +374,11 @@ async function run(options: RunOptions): Promise<RunResult> {
 			try {
 				let model = opened.get(spec);
 				if (!model) {
-					model = openModel(spec);
+					auth ??= discoverAuthStorage({ sourceLabel: SOURCE_LABEL });
+					model = auth.then(storage => openModel(spec, storage));
 					opened.set(spec, model);
 				}
-				return await requestRewrite(await model, packageName, unreleasedBody);
+				return await requestRewrite(await model, packageName, entries);
 			} catch (error) {
 				lastError = error;
 				activeSpec = Math.max(activeSpec, i + 1);
@@ -354,14 +407,11 @@ async function run(options: RunOptions): Promise<RunResult> {
 			const section = unreleasedSection(document);
 			if (!section) continue;
 
-			const originalCount = section.subsections.reduce((sum, sub) => sum + parseItems(sub.lines).length, 0);
+			const entries = collectEntries(section);
+			const originalCount = entries.length;
 			if (originalCount === 0) continue;
 
-			const unreleasedBody = renderChangelog({ prefixLines: [], sections: [section] })
-				.replace(/^## \[Unreleased\]\n?/, "")
-				.trim();
-
-			const rewritten = await rewriteWithFallback(changelogPath, unreleasedBody);
+			const rewritten = await rewriteWithFallback(changelogPath, entries);
 			applyRewrite(section, rewritten);
 			const next = renderChangelog(document);
 			if (next === content) continue;
@@ -381,7 +431,16 @@ async function run(options: RunOptions): Promise<RunResult> {
 	}
 
 	const workers = Array.from({ length: Math.min(concurrency, paths.length) }, worker);
-	await Promise.all(workers);
+	try {
+		await Promise.all(workers);
+	} finally {
+		// Broker-backed storage runs a background SSE/long-poll loop that keeps
+		// the event loop alive; release it once requests are done.
+		await auth?.then(
+			storage => storage.close(),
+			() => {},
+		);
+	}
 
 	const changed: RewrittenFile[] = [];
 	for (const res of results) {
@@ -429,7 +488,7 @@ function usage(): string {
 	return [
 		"Usage: bun scripts/rewrite-changelog.ts [--dry-run|--check] [-m|--model <prov/id>] [--package <substr>] [--concurrency <n>]",
 		"",
-		"Hands each non-empty [Unreleased] changelog section to a small model and rewrites the entries",
+		"Hands each non-empty [Unreleased] changelog section to a model and rewrites the entries",
 		"into user-facing release notes, dropping intermediate developer churn and implementation-only details",
 		"while preserving public contract, exports, API, config, auth, and billing behavior.",
 		"",

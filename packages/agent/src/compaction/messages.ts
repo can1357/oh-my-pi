@@ -13,10 +13,6 @@ import branchSummaryContextPrompt from "./prompts/branch-summary-context.md" wit
 import compactionSummaryContextPrompt from "./prompts/compaction-summary-context.md" with { type: "text" };
 import handoffSummaryContextPrompt from "./prompts/handoff-summary-context.md" with { type: "text" };
 
-const COMPACTION_SUMMARY_TEMPLATE = compactionSummaryContextPrompt;
-const HANDOFF_SUMMARY_TEMPLATE = handoffSummaryContextPrompt;
-const BRANCH_SUMMARY_TEMPLATE = branchSummaryContextPrompt;
-
 export interface CustomMessage<T = unknown> {
 	role: "custom";
 	customType: string;
@@ -25,6 +21,8 @@ export interface CustomMessage<T = unknown> {
 	details?: T;
 	/** Who initiated this message for billing/attribution semantics. */
 	attribution?: MessageAttribution;
+	/** Rendered and saved, never sent to the model (like `!!` bash rows). */
+	excludeFromContext?: boolean;
 	timestamp: number;
 }
 
@@ -49,6 +47,8 @@ export interface BranchSummaryMessage {
 
 export interface CompactionSummaryMessage {
 	role: "compactionSummary";
+	/** Runtime replay state: a spoken delegation was still open at the retained-history boundary. */
+	liveVoiceOpen?: true;
 	summary: string;
 	shortSummary?: string;
 	tokensBefore: number;
@@ -106,11 +106,11 @@ function getPrunedToolResultContent(message: ToolResultMessage): (TextContent | 
 }
 
 export function renderBranchSummaryContext(summary: string): string {
-	return prompt.render(BRANCH_SUMMARY_TEMPLATE, { summary });
+	return prompt.render(branchSummaryContextPrompt, { summary });
 }
 
 export function renderCompactionSummaryContext(summary: string): string {
-	return prompt.render(COMPACTION_SUMMARY_TEMPLATE, { summary });
+	return prompt.render(compactionSummaryContextPrompt, { summary });
 }
 /**
  * Wrap a handoff document for injection into the successor context. Unlike the
@@ -120,7 +120,7 @@ export function renderCompactionSummaryContext(summary: string): string {
  * instructions (or tries to write the handoff again).
  */
 export function renderHandoffSummaryContext(summary: string): string {
-	return prompt.render(HANDOFF_SUMMARY_TEMPLATE, { summary });
+	return prompt.render(handoffSummaryContextPrompt, { summary });
 }
 
 export function createBranchSummaryMessage(summary: string, fromId: string, timestamp: string): BranchSummaryMessage {
@@ -180,6 +180,7 @@ export function createCustomMessage(
 	details: unknown | undefined,
 	timestamp: string,
 	attribution?: MessageAttribution,
+	excludeFromContext?: boolean,
 ): CustomMessage {
 	return {
 		role: "custom",
@@ -188,6 +189,7 @@ export function createCustomMessage(
 		display,
 		details,
 		attribution,
+		...(excludeFromContext ? { excludeFromContext: true } : {}),
 		timestamp: new Date(timestamp).getTime(),
 	};
 }
@@ -216,6 +218,7 @@ export function convertMessageToLlm(message: AgentMessage): Message | undefined 
 		switch (message.role) {
 			case "custom":
 			case "hookMessage": {
+				if (message.role === "custom" && message.excludeFromContext) return undefined;
 				const content =
 					typeof message.content === "string"
 						? [{ type: "text" as const, text: message.content }]
@@ -295,13 +298,14 @@ export function defaultConvertToLlm(messages: AgentMessage[]): Message[] {
 
 /**
  * The context message a session entry contributes, or `undefined` for entries
- * that don't reach the LLM (compaction markers, labels, model changes, ...).
+ * that don't reach the LLM (compaction markers, labels, model changes, rows
+ * kept out of context, ...).
  */
 export function getMessageFromEntry(entry: SessionEntry): AgentMessage | undefined {
 	if (entry.type === "message") {
 		return entry.message;
 	}
-	if (entry.type === "custom_message") {
+	if (entry.type === "custom_message" && !entry.excludeFromContext) {
 		return createCustomMessage(
 			entry.customType,
 			entry.content,

@@ -3,6 +3,7 @@ import { parseHTML } from "@oh-my-pi/pi-utils/dom";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { getSessionTrace } from "../src/client/api";
+import { LiveProvider } from "../src/client/data/live";
 import { type QueryResult, useQuery } from "../src/client/data/query";
 import { inflightRequest, loadQuery, releaseQuery } from "../src/client/data/query-store";
 import type { SessionTrace } from "../src/client/types";
@@ -35,10 +36,15 @@ function mount(): Root {
 }
 
 /** A unique key per test: the query cache is module-global. */
-function freshKey(): string {
-	keySeq++;
-	return `query-test-${keySeq}`;
-}
+const freshKey = () => `query-test-${++keySeq}`;
+
+/** A fetcher that never settles, recording each request's signal into `signals`. */
+const pendingFetcher =
+	(signals: AbortSignal[]) =>
+	({ signal }: { signal: AbortSignal }) => {
+		signals.push(signal);
+		return Promise.withResolvers<number>().promise;
+	};
 
 afterEach(async () => {
 	const activeRoot = root;
@@ -60,10 +66,7 @@ describe("query store shared requests", () => {
 	it("aborts a shared request only when its last waiter leaves", () => {
 		const key = JSON.stringify([freshKey()]);
 		const signals: AbortSignal[] = [];
-		const fetcher = ({ signal }: { signal: AbortSignal }) => {
-			signals.push(signal);
-			return Promise.withResolvers<number>().promise;
-		};
+		const fetcher = pendingFetcher(signals);
 		const first = loadQuery(key, 1, fetcher);
 		const second = loadQuery(key, 1, fetcher);
 		expect(second).toBe(first);
@@ -91,28 +94,9 @@ function Probe({ queryKey, enabled, fetcher }: ProbeProps) {
 }
 
 describe("useQuery request release", () => {
-	it("aborts the in-flight request when the query is disabled", async () => {
-		const signals: AbortSignal[] = [];
-		const fetcher = ({ signal }: { signal: AbortSignal }) => {
-			signals.push(signal);
-			return Promise.withResolvers<number>().promise;
-		};
-		const key = freshKey();
-		const view = mount();
-		await act(async () => view.render(<Probe queryKey={key} enabled fetcher={fetcher} />));
-		expect(signals).toHaveLength(1);
-		expect(signals[0].aborted).toBe(false);
-
-		await act(async () => view.render(<Probe queryKey={key} enabled={false} fetcher={fetcher} />));
-		expect(signals[0].aborted).toBe(true);
-	});
-
 	it("keeps a shared request alive until the last consumer is disabled", async () => {
 		const signals: AbortSignal[] = [];
-		const fetcher = ({ signal }: { signal: AbortSignal }) => {
-			signals.push(signal);
-			return Promise.withResolvers<number>().promise;
-		};
+		const fetcher = pendingFetcher(signals);
 		const key = freshKey();
 		const view = mount();
 		const render = (a: boolean, b: boolean) =>
@@ -152,6 +136,69 @@ describe("useQuery request release", () => {
 		await act(async () => view.render(<Probe queryKey={cachedKey} enabled fetcher={fetcher} />));
 		expect(signals).toHaveLength(2);
 		expect(signals[1].aborted).toBe(true);
+	});
+});
+
+describe("live query revalidation", () => {
+	it("catches up when the last ingest version overtakes an empty in-flight overview", async () => {
+		let receive: ((event: { data: string }) => void) | undefined;
+		class SyntheticEventSource {
+			set onmessage(listener: (event: { data: string }) => void) {
+				receive = listener;
+			}
+			close() {}
+		}
+		installGlobal("EventSource", SyntheticEventSource);
+		const pending = Promise.withResolvers<number>();
+		let requests = 0;
+		let now = 10_000;
+		vi.useFakeTimers();
+		vi.spyOn(Date, "now").mockImplementation(() => now);
+		const key = freshKey();
+		function Overview() {
+			const result = useQuery([key], () => {
+				requests++;
+				return requests === 1 ? pending.promise : Promise.resolve(16);
+			});
+			return <output>{result.data ?? "loading"}</output>;
+		}
+		try {
+			const view = mount();
+			await act(async () =>
+				view.render(
+					<LiveProvider>
+						<Overview />
+					</LiveProvider>,
+				),
+			);
+			for (const version of [1, 2]) {
+				await act(async () => {
+					if (!receive) throw new Error("Expected live listener");
+					receive({
+						data: JSON.stringify({
+							version,
+							indexingHours: 0,
+							sync: { phase: "idle", current: 0, total: 0, processed: 0, lastSyncedAt: null, error: null },
+						}),
+					});
+				});
+			}
+			await act(async () => pending.resolve(0));
+			expect(document.querySelector("output")?.textContent).toBe("0");
+			now += 1499;
+			await act(async () => {
+				vi.advanceTimersByTime(1499);
+			});
+			expect(requests).toBe(1);
+			now += 1;
+			await act(async () => {
+				vi.advanceTimersByTime(1);
+			});
+			expect(document.querySelector("output")?.textContent).toBe("16");
+			expect(requests).toBe(2);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 });
 

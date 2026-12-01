@@ -1,12 +1,12 @@
 #!/usr/bin/env bun
 /**
  * Build the hosted HTML export viewer, including shared React tool/trace views.
- * Local `bun run gen:export-viewer` updates the committed viewer.generated.json;
- * CI and `--check` verify it instead. Only the content-addressed JS is uploaded.
+ * Writes the content-addressed JS and its viewer.generated.json manifest, both
+ * ignored by git: install (root `prepare`), binary builds and npm packs regenerate
+ * them from the sources. Only the JS is uploaded.
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { isDeepStrictEqual } from "node:util";
 import { exportThemeStyles, webExportThemeVars } from "../../coding-agent/src/export/html/web-palette";
 
 const collabDir = path.join(import.meta.dir, "..");
@@ -20,20 +20,19 @@ export interface ExportViewerMetadata {
 	size: number;
 }
 
-/** Build output locations and metadata verification policy for CI or local generation. */
+/** Build output location. */
 export interface ExportViewerBuildOptions {
-	/** Defaults to coding-agent/export-assets. A custom directory also isolates metadata. */
+	/**
+	 * Defaults to coding-agent/export-assets, with the manifest in src/export/html
+	 * where exports import it. A custom directory receives the manifest too.
+	 */
 	outDir?: string;
-	/** Defaults to the committed source manifest, or outDir/viewer.generated.json for a custom outDir. */
-	metadataPath?: string;
-	/** Verify existing metadata without rewriting it; mismatches fail before writing output. */
-	check?: boolean;
 }
 
 /** Generate one exact-byte-hashed viewer asset and its small runtime manifest. */
 export async function buildExportViewer(options: ExportViewerBuildOptions = {}): Promise<ExportViewerMetadata> {
 	const outDir = options.outDir ?? path.join(agentDir, "export-assets");
-	const metadataPath = options.metadataPath ?? path.join(options.outDir ?? htmlDir, "viewer.generated.json");
+	const metadataPath = path.join(options.outDir ?? htmlDir, "viewer.generated.json");
 	const result = await Bun.build({
 		entrypoints: [path.join(collabDir, "src/export-standalone.ts")],
 		root: collabDir,
@@ -110,17 +109,9 @@ export async function buildExportViewer(options: ExportViewerBuildOptions = {}):
 		size: bytes.length,
 	};
 
-	if (options.check) {
-		const existing: unknown = await Bun.file(metadataPath).json();
-		if (!isDeepStrictEqual(existing, metadata)) {
-			throw new Error(
-				"Export viewer metadata is stale; run bun run gen:export-viewer locally and commit viewer.generated.json",
-			);
-		}
-	}
 	await fs.mkdir(outDir, { recursive: true });
 	await Bun.write(path.join(outDir, metadata.file), bytes);
-	if (!options.check) await Bun.write(metadataPath, `${JSON.stringify(metadata, null, "\t")}\n`);
+	await Bun.write(metadataPath, `${JSON.stringify(metadata, null, "\t")}\n`);
 	// Only discard our obsolete content-addressed files, never other build outputs.
 	for (const entry of await fs.readdir(outDir, { withFileTypes: true })) {
 		if (entry.isFile() && /^export-viewer-[a-f0-9]{64}\.js$/.test(entry.name) && entry.name !== metadata.file) {
@@ -131,6 +122,6 @@ export async function buildExportViewer(options: ExportViewerBuildOptions = {}):
 }
 
 if (import.meta.main) {
-	const metadata = await buildExportViewer({ check: process.argv.includes("--check") || process.env.CI === "true" });
+	const metadata = await buildExportViewer();
 	console.log(`Generated ${metadata.file} (${(metadata.size / 1024).toFixed(1)} KiB)`);
 }

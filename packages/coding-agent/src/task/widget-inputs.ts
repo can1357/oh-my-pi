@@ -4,8 +4,8 @@
  * source, every source of the jobs the subagent itself started re-exposed as
  * `<jobId>:<sourceId>`, and a brief read live from the job's progress.
  */
-import type { AgentProgress } from "@oh-my-pi/pi-tui/tools/task";
-import type { AsyncJobManager } from "../async/job-manager";
+import type { AgentProgress } from "./task-details";
+import type { AsyncJobManagerApi } from "../async/job-manager";
 import type { TextTap } from "../job-widgets/text-tap";
 import {
 	type JobTextChunk,
@@ -17,11 +17,11 @@ import {
 import type { SubagentToolResult } from "./executor";
 
 /** Label of the `tools` source (`TOOLS_SOURCE_ID` in `job-widgets/types`), for the widget author. */
-export const TOOLS_SOURCE_LABEL = `subagent tool calls: \`${TOOL_CALL_MARK}<tool> <intent>\` (omp's marker) then the result text`;
+export const TOOLS_SOURCE_LABEL = `subagent tool calls: \`${TOOL_CALL_MARK}<tool-name> <intent>\` (omp's marker) then the result text`;
 /** Most of one tool result kept in the tap: its last 64 Ki characters. */
 const MAX_TOOL_RESULT_CHARS = 64 * 1024;
 
-/** Append one finished subagent tool call to a task job's `tools` tap: `\n» <tool> <intent>\n<result>\n`. */
+/** Append one finished subagent tool call to a task job's `tools` tap: `\n» <tool-name> <intent>\n<result>\n`. */
 export function appendToolResult(tap: TextTap, result: SubagentToolResult): void {
 	const head = result.intent ? `${result.tool} ${result.intent}` : result.tool;
 	const text = result.text.length > MAX_TOOL_RESULT_CHARS ? result.text.slice(-MAX_TOOL_RESULT_CHARS) : result.text;
@@ -49,7 +49,7 @@ class ChildJobSource implements JobTextSource {
 /** Inputs for {@link createTaskWidgetInputs}. */
 export interface TaskWidgetInputsOptions {
 	/** The root's shared manager, where the subagent's own jobs are registered. */
-	manager: AsyncJobManager;
+	manager: AsyncJobManagerApi;
 	/** Registry id of the subagent: the `ownerId` of the jobs it starts. */
 	agentId: string;
 	/** The run's tool tap, once the run exists; a queued job has none yet. */

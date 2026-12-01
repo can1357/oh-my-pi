@@ -1,5 +1,6 @@
 import * as path from "node:path";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import { untilAborted } from "@oh-my-pi/pi-utils";
 import { validateAgentToolArguments } from "./tool-arguments";
 import type {
 	AgentContext,
@@ -397,8 +398,18 @@ export class SpeculativeOperationCoordinator {
 		reason: string,
 		descendants = true,
 	): Promise<void> {
-		if (candidate.state === "discarded" || candidate.claimed) return;
+		// Once execution completes with a usable result, #commitCandidate owns
+		// validation, commit, and rollback; discarding while claimed before
+		// completion must still proceed so pending claim()/commit() waiters unblock.
+		if (
+			candidate.state === "discarded" ||
+			candidate.committed ||
+			(candidate.claimed && candidate.state === "completed")
+		) {
+			return;
+		}
 		candidate.state = "discarded";
+		candidate.claimed = false;
 		candidate.controller.abort();
 		candidate.rejectOutcome(new Error(reason));
 		const context = this.#createContext(candidate);
@@ -414,14 +425,23 @@ export class SpeculativeOperationCoordinator {
 		}
 		this.#report(candidate, outcome, reason);
 		if (descendants) {
-			await Promise.all(
-				[...candidate.dependents]
-					.map(id => this.#candidates.get(id))
-					.filter((value): value is SpeculativeToolCandidate => value !== undefined)
-					.map(value => this.#discardCandidate(value, outcome, `dependency ${candidate.candidateId}: ${reason}`)),
-			);
+			await this.#discardDependents(candidate, outcome, `dependency ${candidate.candidateId}: ${reason}`);
 		}
 		this.#candidates.delete(candidate.candidateId);
+	}
+
+	/** Discard every still-tracked dependent of `candidate` concurrently with one shared outcome and reason. */
+	#discardDependents(
+		candidate: SpeculativeToolCandidate,
+		outcome: "discarded" | "fingerprint_mismatch" | "aborted",
+		reason: string,
+	): Promise<void[]> {
+		return Promise.all(
+			[...candidate.dependents]
+				.map(id => this.#candidates.get(id))
+				.filter((value): value is SpeculativeToolCandidate => value !== undefined)
+				.map(value => this.#discardCandidate(value, outcome, reason)),
+		);
 	}
 
 	async close(reason: string, outcome: "discarded" | "aborted" = "discarded"): Promise<void> {
@@ -547,16 +567,26 @@ export class SpeculativeOperationCoordinator {
 				.map(candidate => this.#discardCandidate(candidate, "discarded", reason)),
 		);
 	}
+	#isClaimable(candidate: SpeculativeToolCandidate): boolean {
+		return !this.#closed && !candidate.claimed && candidate.state !== "discarded";
+	}
+
 	async #commitCandidate(
 		candidate: SpeculativeToolCandidate,
 		tool: AgentTool | undefined,
 		toolCall: AgentToolCall,
 		args: Readonly<Record<string, unknown>>,
+		signal?: AbortSignal,
 	): Promise<SpeculativeRawOutcome | undefined> {
-		if (candidate.claimed || candidate.state === "discarded") return undefined;
+		if (!this.#isClaimable(candidate)) return undefined;
 		candidate.dispatchReachedAt = Date.now();
 
 		const fingerprintMatches = await candidateMatchesFingerprint(candidate, toolCall, args);
+		if (signal?.aborted) {
+			await this.#discardCandidate(candidate, "aborted", "speculative execution aborted");
+			signal.throwIfAborted();
+		}
+		if (!this.#isClaimable(candidate)) return undefined;
 		if (candidate.tool !== tool || !fingerprintMatches) {
 			await this.#discardCandidate(candidate, "fingerprint_mismatch", "final speculation fingerprint changed");
 			return undefined;
@@ -564,9 +594,13 @@ export class SpeculativeOperationCoordinator {
 		candidate.claimed = true;
 		let physicalOutcome: SpeculativePhysicalOutcome;
 		try {
-			physicalOutcome = await candidate.outcome;
-		} catch {
+			physicalOutcome = await (signal ? untilAborted(signal, candidate.outcome) : candidate.outcome);
+		} catch (error) {
 			candidate.claimed = false;
+			if (signal?.aborted) {
+				await this.#discardCandidate(candidate, "aborted", "speculative execution aborted");
+				throw error;
+			}
 			await this.#discardCandidate(candidate, "discarded", "speculative execution failed");
 			return undefined;
 		}
@@ -617,10 +651,16 @@ export class SpeculativeOperationCoordinator {
 		tool: AgentTool | undefined,
 		toolCall: AgentToolCall,
 		args: Record<string, unknown>,
+		earlierEffectsSettled?: Promise<void>,
+		signal?: AbortSignal,
 	): Promise<SpeculativeRawOutcome | undefined> {
 		const candidate = this.#candidates.get(toolCall.id);
 		if (candidate?.source !== "direct") return undefined;
-		return this.#commitCandidate(candidate, tool, toolCall, args);
+		// Final assistant order can differ from admission order. Validate only
+		// after the earlier shared writers have exposed their final effects.
+		if (earlierEffectsSettled) await untilAborted(signal, earlierEffectsSettled);
+		signal?.throwIfAborted();
+		return this.#commitCandidate(candidate, tool, toolCall, args, signal);
 	}
 
 	admitFinalized(
@@ -935,28 +975,14 @@ export class SpeculativeOperationCoordinator {
 				candidate.state = outcome.kind === "result" && outcome.isError ? "failed" : "completed";
 				candidate.resolveOutcome(outcome);
 				if (candidate.state === "failed") {
-					await Promise.all(
-						[...candidate.dependents]
-							.map(id => this.#candidates.get(id))
-							.filter((value): value is SpeculativeToolCandidate => value !== undefined)
-							.map(value =>
-								this.#discardCandidate(value, "discarded", `dependency ${candidate.candidateId} failed`),
-							),
-					);
+					await this.#discardDependents(candidate, "discarded", `dependency ${candidate.candidateId} failed`);
 				}
 			} catch (error) {
 				if (candidate.state !== "discarded") {
 					candidate.finishedAt = Date.now();
 					candidate.state = "failed";
 					candidate.rejectOutcome(error);
-					await Promise.all(
-						[...candidate.dependents]
-							.map(id => this.#candidates.get(id))
-							.filter((value): value is SpeculativeToolCandidate => value !== undefined)
-							.map(value =>
-								this.#discardCandidate(value, "discarded", `dependency ${candidate.candidateId} failed`),
-							),
-					);
+					await this.#discardDependents(candidate, "discarded", `dependency ${candidate.candidateId} failed`);
 				}
 			} finally {
 				this.#running--;

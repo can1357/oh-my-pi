@@ -5,59 +5,62 @@ import * as path from "node:path";
 import { buildNonInteractiveEnv, NON_INTERACTIVE_ENV } from "@oh-my-pi/pi-coding-agent/exec/non-interactive-env";
 
 describe("buildNonInteractiveEnv", () => {
-	it("defaults Windows child-process encoding to UTF-8 when inherited env is unset", () => {
-		const env = buildNonInteractiveEnv(undefined, {}, "win32");
+	const utf8 = { LANG: "C.UTF-8", LC_ALL: "C.UTF-8" };
+	const legacy = { LANG: "de_DE.UTF-8", LC_ALL: "de_DE.UTF-8", PYTHONUTF8: "0" };
 
-		expect(env.PYTHONIOENCODING).toBe("utf-8");
-		expect(env.PYTHONUTF8).toBe("1");
-		expect(env.LANG).toBe("C.UTF-8");
-		expect(env.LC_ALL).toBe("C.UTF-8");
+	it("pins Windows UTF-8 for a child process without an inherited locale", () => {
+		expect(buildNonInteractiveEnv(undefined, { baseEnv: {}, platform: "win32" })).toMatchObject({
+			...utf8,
+			PYTHONIOENCODING: "utf-8",
+			PYTHONUTF8: "1",
+		});
 	});
 
-	it("preserves inherited Windows encoding groups as user-owned", () => {
-		const env = buildNonInteractiveEnv(undefined, { PYTHONUTF8: "0", LANG: "de_DE.UTF-8" }, "win32");
-
+	it.each(["linux", "win32"] as const)("pins the agent locale over inherited values on %s", platform => {
+		const env = buildNonInteractiveEnv(undefined, { baseEnv: legacy, platform });
+		expect(env).toMatchObject(utf8);
 		expect(env.PYTHONIOENCODING).toBeUndefined();
 		expect(env.PYTHONUTF8).toBeUndefined();
-		expect(env.LANG).toBeUndefined();
-		expect(env.LC_ALL).toBeUndefined();
 	});
 
-	it("preserves per-command Windows encoding groups as user-owned", () => {
-		const env = buildNonInteractiveEnv({ PYTHONUTF8: "0", LC_ALL: "en_US.UTF-8" }, {}, "win32");
+	// macOS ships no `C.UTF-8`: `initdb` refused to start and `perl` warned on every run (#18540).
+	it("pins a locale macOS can load, C in every category but a UTF-8 LC_CTYPE", () => {
+		const baseEnv = { LANG: "de_DE.UTF-8", LC_ALL: "de_DE.UTF-8", LC_COLLATE: "de_DE.UTF-8", LC_NUMERIC: "de_DE" };
+		const env: Record<string, string> = {
+			...baseEnv,
+			...buildNonInteractiveEnv(undefined, { baseEnv, platform: "darwin" }),
+		};
+		// POSIX lookup: the first non-empty of LC_ALL, the category, then LANG.
+		const effective = (category: string) => [env.LC_ALL, env[category], env.LANG].find(value => value);
 
-		expect(env.PYTHONIOENCODING).toBeUndefined();
-		expect(env.PYTHONUTF8).toBe("0");
-		expect(env.LANG).toBeUndefined();
-		expect(env.LC_ALL).toBe("en_US.UTF-8");
+		for (const category of ["LC_COLLATE", "LC_MESSAGES", "LC_MONETARY", "LC_NUMERIC", "LC_TIME"]) {
+			expect(effective(category)).toBe("C");
+		}
+		expect(effective("LC_CTYPE")).toBe("en_US.UTF-8");
 	});
 
-	it("preserves inherited Windows LC category locales as user-owned", () => {
-		const env = buildNonInteractiveEnv(undefined, { LC_CTYPE: "en_US.UTF-8" }, "win32");
-
-		expect(env.LANG).toBeUndefined();
-		expect(env.LC_ALL).toBeUndefined();
+	it("gives the command's locale and encoding precedence", () => {
+		const overrides = { PYTHONUTF8: "0", LC_CTYPE: "en_US.UTF-8" };
+		const env = buildNonInteractiveEnv(overrides, { baseEnv: {}, platform: "win32" });
+		expect(env).toMatchObject(overrides);
+		for (const key of ["PYTHONIOENCODING", "LANG", "LC_ALL"]) expect(env).not.toHaveProperty(key);
 	});
 
-	it("does not force UTF-8 encoding defaults on non-Windows platforms", () => {
-		const env = buildNonInteractiveEnv(undefined, {}, "linux");
-
-		expect(env.PYTHONIOENCODING).toBeUndefined();
-		expect(env.PYTHONUTF8).toBeUndefined();
-		expect(env.LANG).toBeUndefined();
-		expect(env.LC_ALL).toBeUndefined();
+	it("preserves an inherited user-shell locale, defaulting only Windows to UTF-8", () => {
+		const windows = { baseEnv: {}, platform: "win32", inheritLocale: true } as const;
+		expect(buildNonInteractiveEnv(undefined, windows)).toMatchObject(utf8);
+		const inherited = buildNonInteractiveEnv(undefined, { ...windows, baseEnv: { LC_CTYPE: "en_US.UTF-8" } });
+		const posix = buildNonInteractiveEnv(undefined, { ...windows, platform: "darwin" });
+		for (const env of [inherited, posix]) {
+			expect(env).not.toHaveProperty("LANG");
+			expect(env).not.toHaveProperty("LC_ALL");
+		}
 	});
 
-	it("does not invent a bogus GPG_TTY", () => {
-		const env = buildNonInteractiveEnv(undefined, {}, "linux");
-
-		expect(env).not.toHaveProperty("GPG_TTY");
-	});
-
-	it("preserves per-command GPG_TTY overrides", () => {
-		const env = buildNonInteractiveEnv({ GPG_TTY: "/dev/pts/7" }, {}, "linux");
-
-		expect(env.GPG_TTY).toBe("/dev/pts/7");
+	it("does not invent GPG_TTY but honors a command override", () => {
+		const options = { baseEnv: {}, platform: "linux" } as const;
+		expect(buildNonInteractiveEnv(undefined, options)).not.toHaveProperty("GPG_TTY");
+		expect(buildNonInteractiveEnv({ GPG_TTY: "/dev/pts/7" }, options).GPG_TTY).toBe("/dev/pts/7");
 	});
 
 	it("uses an executable SSH askpass rejector on POSIX", async () => {
@@ -70,20 +73,21 @@ describe("buildNonInteractiveEnv", () => {
 		expect(await proc.exited).toBe(1);
 	});
 
-	it("injects clap-compatible CI=true by default", () => {
-		expect(buildNonInteractiveEnv(undefined, {}, "linux").CI).toBe("true");
-		expect(buildNonInteractiveEnv(undefined, {}, "win32").CI).toBe("true");
-	});
-
-	it("drops CI when PI_BASH_NO_CI or its legacy alias is set", () => {
-		expect(buildNonInteractiveEnv(undefined, { PI_BASH_NO_CI: "1" }, "linux")).not.toHaveProperty("CI");
-		expect(buildNonInteractiveEnv(undefined, { CLAUDE_BASH_NO_CI: "1" }, "linux")).not.toHaveProperty("CI");
-		expect(buildNonInteractiveEnv(undefined, { PI_BASH_NO_CI: "1" }, "win32")).not.toHaveProperty("CI");
-	});
-
-	it("lets a per-command CI override win over the opt-out", () => {
-		expect(buildNonInteractiveEnv({ CI: "0" }, { PI_BASH_NO_CI: "1" }, "linux").CI).toBe("0");
-	});
+	it.each([
+		["linux", {}, undefined, "true"],
+		["win32", {}, undefined, "true"],
+		["linux", { PI_BASH_NO_CI: "1" }, undefined, undefined],
+		["linux", { CLAUDE_BASH_NO_CI: "1" }, undefined, undefined],
+		["win32", { PI_BASH_NO_CI: "1" }, undefined, undefined],
+		["linux", { PI_BASH_NO_CI: "1" }, { CI: "0" }, "0"],
+	] as const)(
+		"sets CI on %s with inherited environment %j and override %j",
+		(platform, baseEnv, overrides, expected) => {
+			const { CI } = buildNonInteractiveEnv(overrides, { baseEnv, platform });
+			if (expected === undefined) expect(CI).toBeUndefined();
+			else expect(CI).toBe(expected);
+		},
+	);
 });
 
 it("filters expanded dotenv values while preserving matching and empty launcher values", async () => {
@@ -106,20 +110,22 @@ it("filters expanded dotenv values while preserving matching and empty launcher 
 			"CONVEX_DEPLOYMENT=anonymous:root-local\nCONVEX_URL=http://127.0.0.1:3210\n",
 		);
 		const procmgrPath = path.resolve(import.meta.dir, "../../utils/src/procmgr.ts");
-		const script = [
-			`import { getShellConfig } from ${JSON.stringify(procmgrPath)};`,
-			"const env = getShellConfig().env;",
-			"console.log(JSON.stringify({",
-			"	project: env.TEST_ENV_FROM_DOTENV ?? null,",
-			"	deployment: env.CONVEX_DEPLOYMENT ?? null,",
-			"	url: env.CONVEX_URL ?? null,",
-			"	inherited: env.OMP_TEST_INHERITED_MARKER ?? null,",
-			"	empty: env.EMPTY_PARENT_VAR ?? null,",
-			"	matching: env.NODE_ENV ?? null,",
-			"	exported: env.EXPORTED_SECRET ?? null,",
-			"	commented: env.COMMENTED_SECRET ?? null,",
-			"}));",
-		].join("\n");
+		const expected = {
+			TEST_ENV_FROM_DOTENV: null,
+			CONVEX_DEPLOYMENT: null,
+			CONVEX_URL: null,
+			OMP_TEST_INHERITED_MARKER: "keep-me",
+			EMPTY_PARENT_VAR: "",
+			NODE_ENV: "development",
+			EXPORTED_SECRET: null,
+			COMMENTED_SECRET: null,
+		};
+		const script = `
+			import { getShellConfig } from ${JSON.stringify(procmgrPath)};
+			const { env } = getShellConfig();
+			console.log(JSON.stringify(Object.fromEntries(${JSON.stringify(Object.keys(expected))}.map(key => [key, env[key] ?? null]))));
+		`;
+
 		const bunArgSets = process.platform === "linux" ? [[], ["--no-env-file"]] : [["--no-env-file"]];
 		for (const bunArgs of bunArgSets) {
 			const proc = Bun.spawn([process.execPath, ...bunArgs, "--no-install", "--eval", script], {
@@ -143,26 +149,7 @@ it("filters expanded dotenv values while preserving matching and empty launcher 
 
 			expect(stderr).toBe("");
 			expect(exitCode).toBe(0);
-			const payload: {
-				project: string | null;
-				deployment: string | null;
-				url: string | null;
-				inherited: string | null;
-				empty: string | null;
-				matching: string | null;
-				exported: string | null;
-				commented: string | null;
-			} = JSON.parse(stdout);
-			expect(payload).toEqual({
-				project: null,
-				deployment: null,
-				url: null,
-				inherited: "keep-me",
-				matching: "development",
-				empty: "",
-				exported: null,
-				commented: null,
-			});
+			expect(JSON.parse(stdout)).toEqual(expected);
 		}
 	} finally {
 		await fs.rm(tmp, { recursive: true, force: true });

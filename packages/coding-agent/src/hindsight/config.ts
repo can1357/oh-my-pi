@@ -15,8 +15,10 @@ import {
 	cfgHindsightBankIdPrefix,
 	cfgHindsightBankMission,
 	cfgHindsightDebug,
+	cfgHindsightGlobalScope,
 	cfgHindsightMentalModelAutoSeed,
 	cfgHindsightMentalModelMaxRenderChars,
+	cfgHindsightMentalModelMaxTokens,
 	cfgHindsightMentalModelsEnabled,
 	cfgHindsightRecallBudget,
 	cfgHindsightRecallContextTurns,
@@ -44,6 +46,8 @@ export interface HindsightConfig {
 	bankId: string | null;
 	bankIdPrefix: string;
 	scoping: HindsightScoping;
+	/** Whether `retain`/`learn` may store `scope: "global"` items untagged; opt-in through `hindsight.globalScope`. */
+	globalScope: boolean;
 	bankMission: string;
 	retainMission: string | null;
 
@@ -76,6 +80,8 @@ export interface HindsightConfig {
 	mentalModelsEnabled: boolean;
 	mentalModelAutoSeed: boolean;
 	mentalModelMaxRenderChars: number;
+	/** Completion budget for newly seeded mental models; unset keeps each seed's built-in `max_tokens`. */
+	mentalModelMaxTokens?: number;
 }
 
 const DEFAULT_PREAMBLE =
@@ -94,6 +100,7 @@ export function loadHindsightConfig(settings: Settings): HindsightConfig {
 		bankId: cfgHindsightBankId.get(settings) ?? null,
 		bankIdPrefix: cfgHindsightBankIdPrefix.get(settings) ?? "",
 		scoping: cfgHindsightScoping.get(settings),
+		globalScope: cfgHindsightGlobalScope.get(settings),
 		bankMission: cfgHindsightBankMission.get(settings) ?? "",
 		retainMission: cfgHindsightRetainMission.get(settings) ?? null,
 
@@ -122,6 +129,7 @@ export function loadHindsightConfig(settings: Settings): HindsightConfig {
 		mentalModelsEnabled: cfgHindsightMentalModelsEnabled.get(settings),
 		mentalModelAutoSeed: cfgHindsightMentalModelAutoSeed.get(settings),
 		mentalModelMaxRenderChars: cfgHindsightMentalModelMaxRenderChars.get(settings),
+		mentalModelMaxTokens: cfgHindsightMentalModelMaxTokens.get(settings),
 	};
 
 	return config;
