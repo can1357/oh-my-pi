@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed snapcompact dropping the latest user instruction from a text-only reader's context when its frame archive overflows ([#8792](https://github.com/can1357/oh-my-pi/issues/8792), [#21146](https://github.com/can1357/oh-my-pi/pull/21146) by [@JamieJ5926](https://github.com/JamieJ5926))
+
 ## [19.4.1] - 2026-12-01
 
 ### Added
@@ -66,15 +70,6 @@
 
 ### Fixed
 
-- In VS Code's integrated terminal, the terminal title no longer animates while omp works, so clicking another terminal's close button closes it on the first click ([#21270](https://github.com/can1357/oh-my-pi/pull/21270) by [@yusufgngor](https://github.com/yusufgngor))
-- Esc in the composer cancels an extension's `formDialog`/`askDialog` opened while no turn runs (from a slash command or `agent_end` handler), instead of leaving it open until its Cancel is clicked ([#21272](https://github.com/can1357/oh-my-pi/issues/21272))
-- An image pasted after sending a message with the follow-up key no longer shows up next to the sent message's image under the same `#N` chip ([#21267](https://github.com/can1357/oh-my-pi/issues/21267))
-- Fixed snapcompact dropping the latest user instruction from a text-only reader's context when its frame archive overflows ([#8792](https://github.com/can1357/oh-my-pi/issues/8792), [#21146](https://github.com/can1357/oh-my-pi/pull/21146) by [@JamieJ5926](https://github.com/JamieJ5926))
-- A repeated `vibe_wait` with no worker in flight now trips the tool-call loop guard instead of letting the model poll forever ([#19938](https://github.com/can1357/oh-my-pi/pull/19938) by [@JamieJ5926](https://github.com/JamieJ5926))
-- Extension and hook `tool_result` handlers that rewrite a result's content no longer clear its idle-poll flags, which had reset the tool-call loop guard ([#19938](https://github.com/can1357/oh-my-pi/pull/19938) by [@JamieJ5926](https://github.com/JamieJ5926))
-- MCP tool results that return resource links now give the model each link's MIME type, title and description, not only its URI ([#16561](https://github.com/can1357/oh-my-pi/pull/16561) by [@mottopanikeiku](https://github.com/mottopanikeiku))
-- Session search and `/resume`: title matches rank above prompt-history matches, and large histories open and filter faster
-- Prompts sent through ACP/RPC/SDK while the agent is busy on its own now queue instead of failing with "Agent is already processing"
 - `read` directory listings include sockets, FIFOs and device files, and show size, type and age for recently modified entries ([#16014](https://github.com/can1357/oh-my-pi/issues/16014))
 - Resuming a session that continued in another file reliably opens the newer copy
 - `/extensions` selection is no longer slow ([#21289](https://github.com/can1357/oh-my-pi/issues/21289), [#21101](https://github.com/can1357/oh-my-pi/issues/21101))
