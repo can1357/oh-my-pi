@@ -201,6 +201,7 @@ export async function initDb(): Promise<Database> {
 
 	// Ensure directory exists
 	await fs.mkdir(getConfigRootDir(), { recursive: true });
+	// Re-check after awaiting mkdir so a concurrent initDb() caller does not open and leak a second handle.
 	if (db) return db;
 
 	const database = new Database(getStatsDbPath());
