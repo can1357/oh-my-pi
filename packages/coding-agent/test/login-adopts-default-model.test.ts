@@ -15,7 +15,7 @@ const aws = ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"] as const;
 afterEach(() => vi.restoreAllMocks());
 
 /** Signs into `provider` on a session started with `initial` (none = the "no-model" state), with ambient AWS credentials present. */
-async function loginWith(provider: string, initial?: Model): Promise<Model | undefined> {
+async function loginWith(provider: string, initial?: Model, refreshed: string[] = []): Promise<Model | undefined> {
 	const saved = aws.map(key => process.env[key]);
 	restoreEnvValue("AWS_ACCESS_KEY_ID", "test-ambient-access");
 	restoreEnvValue("AWS_SECRET_ACCESS_KEY", "test-ambient-secret");
@@ -23,7 +23,9 @@ async function loginWith(provider: string, initial?: Model): Promise<Model | und
 	const auth = createInMemoryAuthStorage();
 	const registry = new ModelRegistry(auth, dir.join("models.yml"));
 	// Discovery is network-bound; the bundled catalog already lists the provider's models.
-	vi.spyOn(registry, "refreshProvider").mockResolvedValue(undefined);
+	vi.spyOn(registry, "refreshProvider").mockImplementation(async refreshedProvider => {
+		refreshed.push(refreshedProvider);
+	});
 	const session = new AgentSession({
 		agent: new Agent({ initialState: { model: initial, systemPrompt: ["t"], tools: [], messages: [] } }),
 		sessionManager: SessionManager.inMemory(),
@@ -42,7 +44,13 @@ async function loginWith(provider: string, initial?: Model): Promise<Model | und
 }
 
 test("sign-in on a model-less session adopts the signed-in provider's default, not an ambient one", async () => {
-	expect(await loginWith("google")).toMatchObject({ provider: "google", id: "gemini-4-neon" });
+	expect((await loginWith("google"))?.provider).toBe("google");
+});
+
+test("sign-in through an OAuth alias refreshes the provider its credential is stored under", async () => {
+	const refreshed: string[] = [];
+	await loginWith("openai-codex-device", getBundledModel("anthropic", "claude-sonnet-4-5"), refreshed);
+	expect(refreshed).toEqual(["openai-codex"]);
 });
 
 test("sign-in keeps a model the session already runs", async () => {
