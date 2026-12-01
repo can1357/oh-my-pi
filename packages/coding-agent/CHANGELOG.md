@@ -74,6 +74,12 @@
 ### Fixed
 
 - Fixed snapcompact dropping the latest user instruction from a text-only reader's context when its frame archive overflows ([#8792](https://github.com/can1357/oh-my-pi/issues/8792), [#21146](https://github.com/can1357/oh-my-pi/pull/21146) by [@JamieJ5926](https://github.com/JamieJ5926))
+- In VS Code's integrated terminal, the terminal title no longer animates while omp works, so clicking another terminal's close button closes it on the first click ([#21270](https://github.com/can1357/oh-my-pi/pull/21270) by [@yusufgngor](https://github.com/yusufgngor))
+- Esc in the composer cancels an extension's `formDialog`/`askDialog` opened while no turn runs (from a slash command or `agent_end` handler), instead of leaving it open until its Cancel is clicked ([#21272](https://github.com/can1357/oh-my-pi/issues/21272))
+- An image pasted after sending a message with the follow-up key no longer shows up next to the sent message's image under the same `#N` chip ([#21267](https://github.com/can1357/oh-my-pi/issues/21267))
+- A repeated `vibe_wait` with no worker in flight now trips the tool-call loop guard instead of letting the model poll forever ([#19938](https://github.com/can1357/oh-my-pi/pull/19938) by [@JamieJ5926](https://github.com/JamieJ5926))
+- Extension and hook `tool_result` handlers that rewrite a result's content no longer clear its idle-poll flags, which had reset the tool-call loop guard ([#19938](https://github.com/can1357/oh-my-pi/pull/19938) by [@JamieJ5926](https://github.com/JamieJ5926))
+- MCP tool results that return resource links now give the model each link's MIME type, title and description, not only its URI ([#16561](https://github.com/can1357/oh-my-pi/pull/16561) by [@mottopanikeiku](https://github.com/mottopanikeiku))
 - Session search and `/resume`: title matches rank above prompt-history matches, and large histories open and filter faster
 - Prompts sent through ACP/RPC/SDK while the agent is busy on its own now queue instead of failing with "Agent is already processing"
 - The first frame of a new launch shows your configured default model and thinking level again
@@ -159,6 +165,17 @@
 - Fixed startup failures when several omp processes start up on the same database ([#17968](https://github.com/can1357/oh-my-pi/pull/17968) by [@sjawhar](https://github.com/sjawhar))
 - The TUI no longer freezes on unresponsive filesystems or while streaming large edits under TTSR
 - Tall SVG figures fit on short SIXEL/iTerm2 terminals ([#20977](https://github.com/can1357/oh-my-pi/issues/20977))
+- Python eval `await tool.<name>(…)` results read as attributes as well as keys (`r.text`, `r.details`), so the common `result.text` no longer fails with `AttributeError: 'dict' object has no attribute 'text'`; a missing field names the ones the result has ([#21210](https://github.com/can1357/oh-my-pi/pull/21210) by [@aktanazat](https://github.com/aktanazat))
+- When your configured theme cannot load, omp now shows a warning with the reason instead of silently switching to the built-in `dark` theme ([#21185](https://github.com/can1357/oh-my-pi/pull/21185) by [@ahashim](https://github.com/ahashim))
+- An interactive session whose parent shell and terminal went away without the hangup ending it no longer stays alive as an orphan: once its parent has exited and its terminal is gone it runs its hangup teardown, and it is killed if that teardown has not ended 150 s later. A session whose terminal is still open keeps running after its parent exits ([#21135](https://github.com/can1357/oh-my-pi/pull/21135) by [@itskaism](https://github.com/itskaism)).
+- `compgen -G`, `-f` (`-A file`) and `-d` (`-A directory`) in the bash tool now list matching paths as bash does, instead of nothing with status 1, so a script that finds its files with `compgen` no longer reads them as missing. `compgen -X` now lets `*` match `/` and a leading `.`, and follows `nocasematch`, as bash's does ([#21237](https://github.com/can1357/oh-my-pi/pull/21237) by [@itskaism](https://github.com/itskaism)).
+- `/models` now says why a new role or preset name is refused (spaces, a leading non-letter, other characters, or a role that already exists) instead of silently ignoring Enter, and Tern shows the naming rule beside the field ([#21226](https://github.com/can1357/oh-my-pi/pull/21226) by [@peterrauscher](https://github.com/peterrauscher))
+- A subagent stopped inside its own `task` call no longer keeps that call's nested subagent progress in memory for the rest of the session when its cleanup ran past the abort grace period ([#21156](https://github.com/can1357/oh-my-pi/pull/21156) by [@sjawhar](https://github.com/sjawhar)).
+- Agent Hub's terminal view and the Agent Activity line show subagent assignments as written, or the overall brief for multi-step tasks, and a finished subagent's row no longer keeps its task text twice ([#21155](https://github.com/can1357/oh-my-pi/pull/21155) by [@sjawhar](https://github.com/sjawhar))
+- Fixed the tray keeping a finished subagent's yields and task results in memory after a session switch, with `display.pinnedAgents: off`, or after the tray was hidden while the subagent ran ([#21152](https://github.com/can1357/oh-my-pi/pull/21152) by [@sjawhar](https://github.com/sjawhar))
+- Fixed the Tape not reopening from `/hub` after the tray was hidden with the Tape open ([#21152](https://github.com/can1357/oh-my-pi/pull/21152) by [@sjawhar](https://github.com/sjawhar))
+- Mnemopi first-turn auto-recall no longer holds the first prompt while the embedder is busy (for example during an embedding rebuild); after 10 seconds it recalls by keyword instead ([#21173](https://github.com/can1357/oh-my-pi/issues/21173))
+- `timeout` in the bash tool now waits for a command that handles its signal instead of killing it 1 s later; `KILL` comes only with `-k`, as with GNU `timeout` ([#21166](https://github.com/can1357/oh-my-pi/issues/21166))
 
 ## [19.4.0] - 2026-11-30
 
