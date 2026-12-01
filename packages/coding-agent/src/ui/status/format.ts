@@ -57,10 +57,9 @@ export function formatContextUsage(percent: number | null, window: number, token
 	return `${percent === null ? "?" : `${percent.toFixed(1)}%`}/${formatNumber(window)}`;
 }
 
-/** The context window as the gauge and the `context_total` segment label it: `1M`, or `1M 2x` once compacted twice. */
-export function contextWindowLabel(context: StatusContext): string {
-	const window = formatNumber(context.window);
-	return context.compactions ? `${window} ${context.compactions}x` : window;
+/** ` ×2` after the context window (`1M ×2`): the active branch was compacted twice; empty before the first. */
+export function compactionMark(context: StatusContext): string {
+	return context.compactions ? ` ×${context.compactions}` : "";
 }
 
 /** What a billing summary covers. */

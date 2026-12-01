@@ -4245,7 +4245,7 @@ export class SessionManager {
 		return this.#index.treePosition();
 	}
 
-	/** How many times the active branch's context was compacted (the status line's `1M 2x`). */
+	/** How many times the active branch's context was compacted (the status line's `1M ×2`). */
 	getCompactionCount(): number {
 		return this.#index.compactionCount();
 	}
