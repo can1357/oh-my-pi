@@ -23,11 +23,11 @@ import { fitStatus } from "@oh-my-pi/pi-tui/term/painters/status";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { fgSgr } from "@oh-my-pi/pi-tui/theme/color";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
-import { adjustHsv } from "@oh-my-pi/pi-utils";
+import { adjustHsv, formatNumber } from "@oh-my-pi/pi-utils";
 import type { StatusLineSeparatorStyle } from "../../../config/status-line-schema";
 import { sessionAccentHex } from "../../status/accent";
 import type { StatusContext } from "../../status/facts";
-import { contextWindowLabel } from "../../status/format";
+import { compactionMark } from "../../status/format";
 import type { StatusTopLook } from "../../status/status-line";
 import { plainSeparator } from "./status-line";
 
@@ -77,10 +77,15 @@ function embeddedPercent(percent: number): string {
 	return `${percent > 0 && percent < 1 ? percent.toFixed(1) : Math.round(percent)}%`;
 }
 
+/** The gauge's window label: `1M`, `1M ×2` once compacted twice. */
+function windowLabelOf(context: StatusContext): string {
+	return formatNumber(context.window) + compactionMark(context);
+}
+
 /** Cells the embedded gauge needs for its labels (the window label alone while usage is unknown). */
 function embeddedWidth(context: StatusContext): number {
 	const { percent } = context;
-	return (percent === null ? 0 : embeddedPercent(percent).length + 2) + contextWindowLabel(context).length + 2;
+	return (percent === null ? 0 : embeddedPercent(percent).length + 2) + windowLabelOf(context).length + 2;
 }
 
 /** The gauge rule of `width` cells between the groups. */
@@ -102,7 +107,7 @@ function gauge(look: StatusTopLook, width: number, embedded: boolean, cx: PaintC
 	let scale = width;
 	if (embedded && width >= embeddedWidth(look.context)) {
 		percentLabel = percent === null ? "" : embeddedPercent(overflow ? percent : clamped);
-		windowLabel = contextWindowLabel(look.context);
+		windowLabel = windowLabelOf(look.context);
 		if (overflow) {
 			percentStart = width - percentLabel.length;
 			windowStart = percentStart - 1 - windowLabel.length;

@@ -17,7 +17,7 @@
 
 ### Changed
 
-- Opening a compacted session no longer pops a "Session compacted N times" notice; the context gauge shows the count next to the window size instead (`1M 2x`)
+- Opening a compacted session no longer pops a "Session compacted N times" notice; the context gauge shows the count next to the window size instead (`1M ×2`)
 - `/move` and `/wt` no longer wait for a running turn: they interrupt it, move, and record the move in the transcript so the agent knows the new working directory
 - Shell command previews draw negation as `!` instead of `not` (`while !is_file("x") && !pgrep job`) and `until` loops as `until` instead of `while not`
 - In Tern, images the agent reads gather into a row of named cards instead of full-width previews: rest on one to see it larger, click to open the lightbox; other files it reads (PDFs, models) show as chips that open them
