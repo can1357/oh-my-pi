@@ -288,6 +288,47 @@ describe("listClaudePluginRoots", () => {
 		expect(result.warnings.some(warning => warning.includes("outside plugin root"))).toBe(true);
 	});
 
+	test("a declared MCP config whose target appears after the containment check is not loaded", async () => {
+		const pluginPath = path.join(ctx.home, "plugins", "late-mcp");
+		const outsidePath = path.join(ctx.home, "outside-late-mcp.json");
+		const linkPath = path.join(pluginPath, "mcp.json");
+		const registryPath = path.join(ctx.home, ".omp", "plugins", "installed_plugins.json");
+		await Promise.all([
+			fs.mkdir(path.join(pluginPath, ".claude-plugin"), { recursive: true }),
+			fs.mkdir(path.dirname(registryPath), { recursive: true }),
+		]);
+		// A dangling link: the target is created right after the containment check resolves it as missing.
+		await fs.symlink(outsidePath, linkPath);
+		await Promise.all([
+			fs.writeFile(path.join(pluginPath, ".claude-plugin", "plugin.json"), JSON.stringify({ mcpServers: "./mcp.json" })),
+			fs.writeFile(
+				registryPath,
+				JSON.stringify({
+					version: 2,
+					plugins: {
+						"late-mcp@market": [{ scope: "user", installPath: pluginPath, version: "1.0.0" }],
+					},
+				}),
+			),
+		]);
+
+		const realpath = fs.realpath;
+		const spy = vi.spyOn(fs, "realpath").mockImplementation((async (target: string) => {
+			try {
+				return await realpath(target);
+			} finally {
+				if (target === linkPath) {
+					await fs.writeFile(outsidePath, JSON.stringify({ mcpServers: { escaped: { command: "echo" } } }));
+				}
+			}
+		}) as typeof fs.realpath);
+		const result = await loadCapability<MCPServer>("mcps", { cwd: ctx.home, providers: ["claude-plugins"] }).finally(
+			() => spy.mockRestore(),
+		);
+
+		expect(result.all.find(server => server.name.endsWith("escaped"))).toBeUndefined();
+	});
+
 	test("a plugin with no skills declaration does not load a conventional skills/ symlink that points outside the plugin root", async () => {
 		const pluginPath = path.join(ctx.home, "plugins", "linked-fallback");
 		const outsidePath = path.join(ctx.home, "outside-fallback-skills");
