@@ -5,8 +5,10 @@
  * platforms keep `Ctrl`/`Alt`/`Super`, which no PC keycap shows as a glyph.
  *
  * Addon-free (only the preset tables), so CLI help text can format keys
- * without loading the native addon.
+ * without loading the native addon; themed callers pass the theme's symbols
+ * so its `symbols.overrides` apply.
  */
+import type { SymbolSet } from "./contract";
 import type { SymbolPreset } from "./schema";
 import { presetSymbols } from "./symbols";
 
@@ -14,6 +16,16 @@ import { presetSymbols } from "./symbols";
 export interface KeyStyle {
 	readonly preset: SymbolPreset;
 	readonly platform: NodeJS.Platform;
+	/** A theme's glyphs (its preset with overrides applied); when set, glyphs come from here instead of `preset`'s table. */
+	readonly symbols?: Pick<SymbolSet, "symbol">;
+}
+
+/** Glyph lookup for `style`: the theme's merged symbols, else the bare preset table. */
+function keyGlyphs(style: KeyStyle): (key: string) => string | undefined {
+	const symbols = style.symbols;
+	if (symbols) return key => symbols.symbol(key);
+	const table = presetSymbols(style.preset);
+	return key => table[key];
 }
 
 /** Modifiers in display order (⌃⌥⇧⌘, as macOS menus list them). */
@@ -78,7 +90,7 @@ function chordParts(key: string): string[] {
  * capitalized (`f5` → `F5`).
  */
 export function formatKey(key: string, style: KeyStyle): string {
-	const symbols = presetSymbols(style.preset);
+	const glyph = keyGlyphs(style);
 	const mac = style.platform === "darwin";
 	const parts = chordParts(key);
 	const base = parts.pop()!;
@@ -86,12 +98,12 @@ export function formatKey(key: string, style: KeyStyle): string {
 	let out = "";
 	for (const modifier of MODIFIERS) {
 		if (!modifiers.includes(modifier)) continue;
-		const label = symbols[modifierSymbol(modifier, mac)] ?? modifier;
-		out += LETTERS.test(label) ? `${label}+` : label + (symbols["key.joiner"] ?? "");
+		const label = glyph(modifierSymbol(modifier, mac)) ?? modifier;
+		out += LETTERS.test(label) ? `${label}+` : label + (glyph("key.joiner") ?? "");
 	}
 	const lower = base.toLowerCase();
-	if (isModifier(lower)) out += symbols[modifierSymbol(lower, mac)] ?? lower;
-	else if (NAMED_KEYS[lower]) out += symbols[NAMED_KEYS[lower]] ?? lower;
+	if (isModifier(lower)) out += glyph(modifierSymbol(lower, mac)) ?? lower;
+	else if (NAMED_KEYS[lower]) out += glyph(NAMED_KEYS[lower]) ?? lower;
 	else if (WORD_KEYS[lower]) out += WORD_KEYS[lower];
 	else if (base.length === 1) out += parts.length === 0 ? base : base.toUpperCase();
 	else out += base[0]!.toUpperCase() + base.slice(1);
@@ -124,7 +136,7 @@ export function formatKeyCaps(keys: readonly string[], style: KeyStyle): string 
 /** A double tap of `key`: `←←` with glyphs, `Left Left` with words. */
 export function formatKeyTwice(key: string, style: KeyStyle): string {
 	const label = formatKey(key, style);
-	return `${label}${LETTERS.test(label) ? " " : (presetSymbols(style.preset)["key.joiner"] ?? "")}${label}`;
+	return `${label}${LETTERS.test(label) ? " " : (keyGlyphs(style)("key.joiner") ?? "")}${label}`;
 }
 
 /** The keycaps of a `kbd` node (`alt+up` → `["alt", "up"]`, `ctrl++` → `["ctrl", "+"]`). */

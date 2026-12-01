@@ -12,9 +12,11 @@ import {
 	formatTooltipDoubleTap,
 	formatTooltipKey,
 	keyHintSpans,
+	keyLabel,
 } from "@oh-my-pi/pi-coding-agent/ui/keys/hints";
 import type { SymbolPreset } from "@oh-my-pi/pi-tui/theme/schema";
-import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
+import { loadThemeJsonSync, loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
+import { createTheme } from "@oh-my-pi/pi-tui/theme/theme";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 
 const original = currentTheme();
@@ -122,6 +124,19 @@ describe("formatKeyHint with keycap glyphs", () => {
 		setKeyHintPlatform("darwin");
 		expect(formatKey("ctrl+c", { preset: "ascii", platform: "darwin" })).toBe("Ctrl+C");
 		expect(formatKey("alt+enter", { preset: "ascii", platform: "darwin" })).toBe("Option+Enter");
+	});
+
+	it("draws the theme's symbol overrides over the preset glyphs", () => {
+		setKeyHintPlatform("darwin");
+		const json = loadThemeJsonSync("dark");
+		const theme = createTheme(
+			{ ...json, symbols: { ...json.symbols, overrides: { "key.esc": "⎋ ", "key.ctrlMac": "^" } } },
+			{ symbolPreset: "nerd" },
+		);
+		expect(keyLabel(theme, "escape")).toBe("⎋ ");
+		setCurrentTheme(theme);
+		expect(formatKeyHint("esc")).toBe("⎋ ");
+		expect(formatKeyHint("ctrl+c")).toBe("^ C");
 	});
 
 	it("keeps tooltip keys as abutting keycap glyphs under the nerd preset, Escape as esc", () => {
