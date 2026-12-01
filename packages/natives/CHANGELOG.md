@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the built-in `rsync -K` (`--keep-dirlinks`) reporting `Operation not supported (95)` instead of rsync 3.5.1's `Too many levels of symbolic links (40)` when a directory's destination name is a symlink to a directory with another mode.
+
 ## [19.4.0] - 2026-11-30
 
 ### Added
