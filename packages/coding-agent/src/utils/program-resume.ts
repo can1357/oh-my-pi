@@ -21,7 +21,7 @@ import * as crypto from "node:crypto";
 import * as path from "node:path";
 import { writeTerminalSequence } from "@oh-my-pi/pi-tui/driver/session";
 import { getActiveProfile, isTerminalHeadless } from "@oh-my-pi/pi-utils";
-import { flagConsumesValue, restartArgv } from "../cli/flag-tables";
+import { restartArgv } from "../cli/flag-tables";
 import { resolveRestartCmd } from "../subprocess/worker-client";
 
 import {
@@ -75,25 +75,6 @@ const runtime: {
 	disposed: false,
 };
 
-function hasLaunchCwd(argv: readonly string[]): boolean {
-	let hasCwd = false;
-	for (let i = 0; i < argv.length; i++) {
-		const arg = argv[i]!;
-		if (arg === "--") break;
-		if (!arg.startsWith("-")) continue;
-		if (arg === "--cwd") {
-			hasCwd = Boolean(argv[++i]);
-			continue;
-		}
-		if (arg.startsWith("--cwd=")) {
-			hasCwd = arg.length > "--cwd=".length;
-			continue;
-		}
-		if (flagConsumesValue(arg, argv[i + 1])) i++;
-	}
-	return hasCwd;
-}
-
 /**
  * Build the argv to relaunch/resume omp with its current flags, active profile,
  * current working directory (when `--cwd` was supplied at launch), and optional
@@ -106,14 +87,20 @@ export function buildResumeArgv(
 ): string[] {
 	const launchArgs = options?.launchArgs ?? process.argv.slice(2);
 	const activeProfile = getActiveProfile();
+	const dropped = new Map<string, string>();
 	const cmd = [
 		...(options?.baseCmd ?? resolveRestartCmd()),
-		...restartArgv(launchArgs, sessionFile ? path.resolve(sessionFile) : undefined, {
-			"--cwd": true,
-			...(activeProfile ? { "--profile": true } : undefined),
-		}),
+		...restartArgv(
+			launchArgs,
+			sessionFile ? path.resolve(sessionFile) : undefined,
+			{
+				"--cwd": true,
+				...(activeProfile ? { "--profile": true } : undefined),
+			},
+			dropped,
+		),
 	];
-	if (hasLaunchCwd(launchArgs)) cmd.push("--cwd", path.resolve(cwd));
+	if (dropped.get("--cwd")) cmd.push("--cwd", path.resolve(cwd));
 	if (activeProfile) cmd.push("--profile", activeProfile);
 	return cmd;
 }

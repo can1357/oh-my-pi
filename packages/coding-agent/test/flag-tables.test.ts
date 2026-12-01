@@ -166,6 +166,29 @@ describe("restartArgv", () => {
 			...restored,
 		]);
 	});
+
+	it("records values for caller-dropped flags without matching consumed or post-separator tokens", () => {
+		const dropped = new Map<string, string>();
+		expect(
+			restartArgv(
+				["--cwd=first=dir", "--model", "opus", "--cwd", "second", "--cwd"],
+				undefined,
+				{ "--cwd": true },
+				dropped,
+			),
+		).toEqual(["--model", "opus"]);
+		expect(dropped.get("--cwd")).toBe("second");
+
+		const cleared = new Map<string, string>();
+		restartArgv(["--cwd", "first", "--cwd="], undefined, { "--cwd": true }, cleared);
+		expect(cleared.get("--cwd")).toBe("");
+
+		const ignored = new Map<string, string>();
+		expect(
+			restartArgv(["--system-prompt", "--cwd", "--", "--cwd", "after"], undefined, { "--cwd": true }, ignored),
+		).toEqual(["--system-prompt", "--cwd"]);
+		expect(ignored.has("--cwd")).toBe(false);
+	});
 });
 
 describe("--restore", () => {
