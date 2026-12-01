@@ -155,8 +155,9 @@ export interface VimEditorHost {
 	/** `:` on an empty prompt: start a slash command (type `/` so the command menu opens); without it `:` does nothing. */
 	commandLine?(): void;
 	/**
-	 * Every yank, and anything stored into `"+`/`"*` (`register`), for the system clipboard;
-	 * linewise text ends in a newline.
+	 * Every yank, every unnamed write (plain deletes, `c`/`s` changes, Visual `d`/`p`), and anything stored
+	 * into `"+`/`"*` (`register`), for the system clipboard; linewise text ends in a newline. The host decides
+	 * whether an unnamed write is copied.
 	 */
 	onYank?(text: string, register: string | undefined, payload?: ComposerClipboard): void;
 	readRichClipboard?(): Promise<ComposerClipboard | undefined>;
@@ -1252,8 +1253,8 @@ export class VimEditor {
 	/**
 	 * Store a yank or delete the way Vim does: `"x` into that register (`"X` appends), `"_` nowhere,
 	 * otherwise yanks into `"0` and deletes into `"1`–`"9` (whole lines or several) or `"-` (within a
-	 * line). The unnamed register always follows. Yanks, and anything stored into `"+`/`"*`, go to
-	 * the host's `onYank`.
+	 * line). The unnamed register always follows. Yanks, unnamed writes (plain deletes, `c`/`s`, Visual
+	 * `p`), and anything stored into `"+`/`"*` go to the host's `onYank`; named deletes do not.
 	 */
 	#writeRegister(
 		text: string,
@@ -1263,7 +1264,7 @@ export class VimEditor {
 		payload?: ComposerClipboard,
 	): void {
 		if (name === "_") return;
-		if (yank || name === "+" || name === "*") {
+		if (yank || name === undefined || name === "+" || name === "*") {
 			const plain = payload ? richTextToPlainCopy(payload.richText) : text;
 			this.#host.onYank?.(
 				linewise ? `${plain}\n` : plain,

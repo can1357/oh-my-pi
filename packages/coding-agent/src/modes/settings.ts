@@ -1179,9 +1179,9 @@ export const cfgTuiVimYankToClipboard = register({
 	ui: {
 		tab: "interaction",
 		group: "Input",
-		label: "Vim Yanks Copy to Clipboard",
+		label: "Vim Yanks and Deletes Copy to Clipboard",
 		description:
-			'Every Vim yank also copies to the system clipboard, as in Vim with clipboard=unnamed. Off: only "+y and "*y do',
+			'Every Vim yank and unnamed delete, change or Visual put also copies to the system clipboard, as in Vim with clipboard=unnamed. Off: only "+ and "* do',
 		condition: "vimModeEnabled",
 	},
 });
