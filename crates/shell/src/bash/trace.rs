@@ -428,10 +428,14 @@ struct Inner {
 	/// Each traced vproc's parent (pipeline stage, subshell, background job).
 	parent:          HashMap<Vpid, Vpid>,
 	/// Scopes running with stdout or stderr redirected, by the vproc that
-	/// opened them, and how many each vproc has open: nothing they run is
-	/// classified ([`Self::under_redirected_call`]).
-	open_scopes:     HashMap<Scope, Vpid>,
+	/// opened them and the event that did, and how many each vproc has open:
+	/// nothing they run is classified ([`Self::under_redirected_call`]).
+	open_scopes:     HashMap<Scope, (Vpid, u64)>,
 	scopes_on:       HashMap<Vpid, u32>,
+	/// Calls (function, `source`, `eval`, `sh -c`) still running, by the
+	/// vproc and event that started them: a `return` unwinds the blocks a call
+	/// opened without ending them, so its end closes them.
+	calls:           HashMap<CmdTag, (Vpid, u64)>,
 	/// A simple command's redirections by vproc, held from their `Redirect`
 	/// events until its `CmdExpanded` (unit, simple node).
 	simple_redirs:   HashMap<Vpid, ((u32, u32), Vec<RedirInfo>)>,
@@ -541,6 +545,7 @@ impl RunTrace {
 				parent:          HashMap::new(),
 				open_scopes:     HashMap::new(),
 				scopes_on:       HashMap::new(),
+				calls:           HashMap::new(),
 				simple_redirs:   HashMap::new(),
 				expanded_redirs: Vec::new(),
 				pending:         HashMap::new(),
@@ -785,21 +790,54 @@ impl Inner {
 					|| argv
 						.first()
 						.is_some_and(|a| matches!(a.as_slice(), b"source" | b"." | b"eval"));
-				if call
-					&& self.expanded_redirs.iter().any(rebinds_output)
-					&& let Some(tag) = ev.command_tag()
-				{
-					self.open_scope(Scope::Call(tag), ev.vpid);
+				if call && let Some(tag) = ev.command_tag() {
+					self.calls.insert(tag, (ev.vpid, ev.seq));
+					if self.expanded_redirs.iter().any(rebinds_output) {
+						self.open_scope(Scope::Call(tag), ev.vpid, ev.seq);
+					}
 				}
 			},
-			EventData::CmdEnd { .. } if !self.open_scopes.is_empty() => {
+			EventData::CmdEnd { .. } => {
+				let call = ev.command_tag().and_then(|tag| self.calls.remove(&tag));
+				if self.open_scopes.is_empty() {
+					return;
+				}
 				if let Some(tag) = ev.command_tag() {
 					self.close_scope(Scope::Call(tag));
 				}
+				// The node's blocks, including those `break`/`continue` left
+				// without ending them.
 				if let Some(node) = ev.node()
 					&& let Some(u) = self.unit_index(ev.vpid, node.unit)
 				{
-					self.close_scope(Scope::Block(ev.vpid, u, node.node.0));
+					let ended = node.node.0;
+					let inside: Vec<Scope> = self
+						.open_scopes
+						.keys()
+						.filter(|scope| {
+							matches!(**scope, Scope::Block(v, bu, id)
+								if v == ev.vpid && bu == u && self.within(u, id, ended))
+						})
+						.copied()
+						.collect();
+					for scope in inside {
+						self.close_scope(scope);
+					}
+				}
+				// The blocks a call opened, which `return` left without ending
+				// them.
+				if let Some((vpid, since)) = call {
+					let opened: Vec<Scope> = self
+						.open_scopes
+						.iter()
+						.filter(|&(scope, &(v, at))| {
+							matches!(scope, Scope::Block(..)) && v == vpid && at > since
+						})
+						.map(|(scope, _)| *scope)
+						.collect();
+					for scope in opened {
+						self.close_scope(scope);
+					}
 				}
 			},
 			// A subshell's `exit` ends whatever it had open.
@@ -808,14 +846,14 @@ impl Inner {
 		}
 	}
 
-	fn open_scope(&mut self, scope: Scope, vpid: Vpid) {
-		if self.open_scopes.insert(scope, vpid).is_none() {
+	fn open_scope(&mut self, scope: Scope, vpid: Vpid, seq: u64) {
+		if self.open_scopes.insert(scope, (vpid, seq)).is_none() {
 			*self.scopes_on.entry(vpid).or_default() += 1;
 		}
 	}
 
 	fn close_scope(&mut self, scope: Scope) {
-		if let Some(vpid) = self.open_scopes.remove(&scope)
+		if let Some((vpid, _)) = self.open_scopes.remove(&scope)
 			&& let Some(open) = self.scopes_on.get_mut(&vpid)
 		{
 			*open -= 1;
@@ -830,8 +868,27 @@ impl Inner {
 		self.stage_of.remove(&vpid);
 		self.simple_redirs.remove(&vpid);
 		if self.scopes_on.remove(&vpid).is_some() {
-			self.open_scopes.retain(|_, v| *v != vpid);
+			self.open_scopes.retain(|_, (v, _)| *v != vpid);
 		}
+		self.calls.retain(|_, (v, _)| *v != vpid);
+	}
+
+	/// Node `id` of unit `u` is `ancestor` or lies inside it.
+	fn within(&self, u: u32, mut id: u32, ancestor: u32) -> bool {
+		let Some(unit) = self.units.get(u as usize) else {
+			return false;
+		};
+		// The tree is acyclic; the bound only guards a corrupted one.
+		for _ in 0..4096 {
+			if id == ancestor {
+				return true;
+			}
+			match unit.nodes.get(id as usize).and_then(|node| node.p) {
+				Some(parent) => id = parent,
+				None => return false,
+			}
+		}
+		false
 	}
 
 	/// `vpid` or a vproc it descends from is inside a redirected scope.
@@ -1044,7 +1101,7 @@ impl Inner {
 		}
 		if rebinds_output(redir) {
 			self.redirected.insert((u, id));
-			self.open_scope(Scope::Block(ev.vpid, u, id), ev.vpid);
+			self.open_scope(Scope::Block(ev.vpid, u, id), ev.vpid, ev.seq);
 		}
 	}
 

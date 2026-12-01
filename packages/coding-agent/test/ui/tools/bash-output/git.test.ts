@@ -151,6 +151,14 @@ test("match rows color the text after the path in that path's grammar", () => {
 	]);
 });
 
+test("a match row under a Windows drive path takes that file's grammar", () => {
+	const code = "const x = 1;";
+	expect(styled("matches", [`C:/repo/src\\a.ts:${code}`])[0]).toEqual([
+		{ t: "C:/repo/src\\a.ts:" },
+		...highlightSpans(code, "typescript")[0]!,
+	]);
+});
+
 test("only bounded changes in a file hunk are styled, even when the header is above the fold", () => {
 	const lines = [
 		"@@ -1 +1 @@",

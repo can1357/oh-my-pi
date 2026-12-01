@@ -37,6 +37,5 @@ cmdflag=cut:-b=from-start cutstart 6.0
 # --- stages that print their own format -------------------------------------------------
 cmd=jq              source       9.0   # JSON, raw values or a Markdown body: scored like a first stage
 cmd=diff            source       9.0   # `... | diff - file`: the patch is diff's
-cmdarg=grep:files   source       9.0   # `... | grep foo a.ts`: it reads the file it names, not its input
-cmdarg=rg:files     source       9.0
+arg=files           source       9.0   # `... | grep foo a.ts`, `... | cat a.ts`: it reads the file it names, not its input
 redir=stdout        destroy     20.0   # the last stage writes a file: nothing reaches the terminal

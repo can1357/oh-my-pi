@@ -4,6 +4,7 @@ import type { TspSpan, TspText } from "@oh-my-pi/pi-wire";
 import { COLUMN_ELLIPSIS } from "../../../tools/streaming-output";
 import { fileLanguage, styleMatchBody } from "./file";
 import { filePathSpans } from "./list";
+import { PATH_PREFIX } from "./search";
 
 /**
  * Git's row layouts. `patch-rows`: rows a filter kept from a patch; without the hunk lengths, each row
@@ -16,7 +17,6 @@ export interface GitOutput {
 
 const WORKTREE_ROW = /^(.*\S)( +)([\da-f]{4,64})( +(?:\[\S+\]|\(detached HEAD\))(?: (?:locked|prunable))*)$/;
 const CURRENT_BRANCH_ROW = /^\* \S+$/;
-const GREP_PREFIX = /^([^:]+):/;
 /** Ignored `!!` rows need `--ignored`; long-form status rows stay plain. */
 const STATUS_ROW = /^(?:[ MADRCUT]{2}|\?\?) \S/;
 /** Both columns of an unmerged path together name its conflict. */
@@ -63,7 +63,7 @@ function gitRow(line: string, format: GitOutput): TspText {
 		return [{ t: "*", s: "success" }, { t: " " }, { t: line.slice(2), s: "accent" }];
 	}
 	if (format.view === "grep") {
-		const match = GREP_PREFIX.exec(line);
+		const match = PATH_PREFIX.exec(line);
 		return match ? styleMatchBody(line, match[0].length, fileLanguage(match[1]!)) : line;
 	}
 	if (format.view === "status" && STATUS_ROW.test(line) && !line.startsWith("  ")) {

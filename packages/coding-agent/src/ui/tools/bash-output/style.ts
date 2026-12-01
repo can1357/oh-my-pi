@@ -16,6 +16,32 @@ export function plainShellOutput(text: string): boolean {
 	return !TERMINAL_CONTROL.test(text);
 }
 
+/** What a settled run reports about its output; any of these, or cancellation, leaves it uncolored. */
+export interface SettledShellOutput {
+	readonly output?: string;
+	readonly truncation?: unknown;
+	readonly artifactError?: unknown;
+	readonly minimized?: unknown;
+	readonly images?: readonly unknown[];
+}
+
+/** The settled output is not what the command printed whole (cancelled, cut, rewritten, or with images or controls). */
+export function unstyledShellOutput(cancelled: boolean, settled: SettledShellOutput | undefined): boolean {
+	return (
+		cancelled ||
+		settled?.truncation !== undefined ||
+		settled?.artifactError !== undefined ||
+		settled?.minimized !== undefined ||
+		(settled?.images?.length ?? 0) > 0 ||
+		(settled?.output !== undefined && !plainShellOutput(settled.output))
+	);
+}
+
+/** A trace colors only a successful run, or one exiting 1 (`diff`, `grep` finding differences or nothing). */
+export function traceColorsExit(exitCode: number | undefined): boolean {
+	return exitCode === 0 || exitCode === 1;
+}
+
 /** The folded head of a tail-following output preview. */
 export function earlierLinesLabel(hidden: number): string {
 	return `… ${hidden} earlier ${hidden === 1 ? "line" : "lines"}`;

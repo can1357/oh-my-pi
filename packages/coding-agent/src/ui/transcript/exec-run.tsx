@@ -18,11 +18,10 @@ import { isShellTrace, type ShellTrace, type TspCardStatus, type TspTone } from 
 import type { MinimizedMeta, TruncationMeta } from "../../tools/output-meta-format";
 import { formatArtifactErrorNotice, formatTruncationMetaNotice } from "../../tools/output-meta-format";
 import { PREVIEW_WINDOW_ROWS } from "../styles/tools/frame";
-import type { BashOutputFormat } from "../tools/bash-output/format";
 import { detectJsonRows } from "../tools/bash-output/json";
 import { BashRunOutput } from "../tools/bash-output/output";
 import { bashOutputFormat } from "../tools/bash-output/source";
-import { plainShellOutput } from "../tools/bash-output/style";
+import { plainShellOutput, traceColorsExit, unstyledShellOutput } from "../tools/bash-output/style";
 import { type BashDisplayFormat, tracedBashOutput } from "../tools/bash-output/trace";
 import { formatMinimized, RunBox, RunFoot, RunInput, type RunState } from "../tools/run";
 import { imageBlob, inlineImageTerm } from "./messages/image";
@@ -101,7 +100,7 @@ const STREAMING_LINE_CAP = 100;
 const OUTPUT_PREVIEW_LINES = 10;
 /** An unclassified Bash run can still print self-describing JSON records. */
 const AUTO_JSON = Symbol("auto-json");
-type RunOutputFormat = BashOutputFormat | BashDisplayFormat | typeof AUTO_JSON;
+type RunOutputFormat = BashDisplayFormat | typeof AUTO_JSON;
 
 const RUN_STATE: Record<ExecStatus, RunState> = {
 	running: "running",
@@ -287,20 +286,14 @@ export class ExecRun {
 		const format = this.#outputFormat.peek();
 		// Only output the run printed whole is the file's content; a standalone `diff -u` exits 1 on differences.
 		const differences = exitCode === 1 && format !== undefined && bashOutputFormat(this.source, true) !== undefined;
-		const unstyled =
-			cancelled ||
-			completion?.truncation ||
-			completion?.artifactError !== undefined ||
-			completion?.minimized ||
-			completion?.images?.length ||
-			(completion?.output !== undefined && !plainShellOutput(completion.output));
+		const unstyled = unstyledShellOutput(cancelled, completion);
 		// A trace names each output's writer, so compound commands color part by part; it replaces the text's guess.
 		const recorded = completion?.trace;
 		const trace = this.kind === "bash" && isShellTrace(recorded) ? recorded : undefined;
 		if (trace) {
 			const settledOutput = completion?.output === undefined ? "" : sanitizeText(completion.output);
 			const traced =
-				!unstyled && (exitCode === 0 || exitCode === 1)
+				!unstyled && traceColorsExit(exitCode)
 					? tracedBashOutput(trace, settledOutput, exitCode === 1, completion?.columnTruncated === true)
 					: undefined;
 			this.#outputFormat.set(traced ?? (unstyled || exitCode !== 0 ? undefined : AUTO_JSON));

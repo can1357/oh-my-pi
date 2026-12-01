@@ -126,6 +126,8 @@ const LANG: &[(&str, &str)] = &[
 /// [`PATTERN_FLAGS`] supplies it (or `rg --files` lists files).
 const PATTERN_FIRST: &[&str] = &["grep", "egrep", "fgrep", "rg"];
 const PATTERN_FLAGS: &[&str] = &["-e", "-f", "--regexp", "--file", "--files"];
+/// Commands that print the files they name, else their input.
+const FILE_READERS: &[&str] = &["cat", "head", "tail", "less", "more"];
 /// grep flags whose value may be the next word (a pattern, count or glob),
 /// never the pattern or a file to read.
 const GREP_VALUE_FLAGS: &[&str] = &[
@@ -226,11 +228,6 @@ impl<const K: usize> Weights<K> {
 			else {
 				continue;
 			};
-			// `quiet` (prints nothing) is read by the whole-command reference
-			// model only; a pipeline that prints is never quiet.
-			if class == "quiet" {
-				continue;
-			}
 			let index = classes
 				.iter()
 				.position(|c| *c == class)
@@ -755,9 +752,21 @@ fn tokens<const K: usize>(
 			}
 		}
 		let parsed = parse_args(args);
+		let value_flags: &[&str] = if cmd == "rg" {
+			RG_VALUE_FLAGS
+		} else if PATTERN_FIRST.contains(&cmd.as_str()) {
+			GREP_VALUE_FLAGS
+		} else {
+			&[]
+		};
+		// A search flag's separate value (`-e foo`, `--max-count 5`) is no
+		// operand.
 		let operands = parsed
 			.iter()
-			.filter(|p| matches!(p, Arg::Operand(_, false)))
+			.enumerate()
+			.filter(|&(k, p)| {
+				matches!(p, Arg::Operand(_, false)) && !flag_value_at(&parsed, k, value_flags)
+			})
 			.count();
 		if operands == 0 {
 			toks.add_fmt(format_args!("cmdnargs={cmd}:0"));
@@ -768,11 +777,6 @@ fn tokens<const K: usize>(
 		if operands > 2 {
 			toks.add_fmt(format_args!("cmdnargs={cmd}:3+"));
 		}
-		let value_flags = if cmd == "rg" {
-			RG_VALUE_FLAGS
-		} else {
-			GREP_VALUE_FLAGS
-		};
 		// The pattern operand of a search names no file.
 		let pattern_flag = parsed.iter().any(|p| match p {
 			Arg::Flag(name, _) => PATTERN_FLAGS.contains(name),
@@ -788,9 +792,9 @@ fn tokens<const K: usize>(
 				})
 			})
 			.flatten();
-		// A search that names a file reads it, not its input (`... | grep foo
-		// a.ts`).
-		if PATTERN_FIRST.contains(&cmd.as_str())
+		// A search or reader that names a file reads it, not its input (`... |
+		// grep foo a.ts`, `... | cat a.ts`).
+		if (PATTERN_FIRST.contains(&cmd.as_str()) || FILE_READERS.contains(&cmd.as_str()))
 			&& parsed.iter().enumerate().any(|(k, p)| match *p {
 				Arg::Operand(a, false) => {
 					Some(k) != pattern
@@ -800,13 +804,13 @@ fn tokens<const K: usize>(
 				},
 				_ => false,
 			}) {
-			toks.add_fmt(format_args!("cmdarg={cmd}:files"));
+			toks.add("arg=files");
 		}
 		// awk's program: its first operand, unless `-f` reads it from a file.
 		let awk_program = (cmd == "awk"
 			&& !parsed
 				.iter()
-				.any(|p| matches!(p, Arg::Flag("-f", _) | Arg::Flag("--file", _))))
+				.any(|p| matches!(p, Arg::Flag("-f" | "--file", _))))
 		.then(|| {
 			parsed.iter().enumerate().position(|(k, p)| {
 				matches!(p, Arg::Operand(_, false))
@@ -1046,7 +1050,9 @@ mod tests {
 
 	/// Classify the pipelines in `$FORMAT_PARITY_IN` (JSONL
 	/// `{"stages":[{"argv":[..],"redirs":[..]}]}`) into `$FORMAT_PARITY_OUT`,
-	/// one verdict per line, to diff against the reference model.
+	/// one verdict per line. A manual harness: the weights are tuned against
+	/// a reference implementation kept outside the repo, and this dump is how
+	/// the two are diffed.
 	#[test]
 	#[ignore = "parity harness; needs FORMAT_PARITY_IN/OUT"]
 	fn parity_dump() {
@@ -1122,20 +1128,19 @@ mod tests {
 	}
 
 	#[test]
-	fn every_weight_row_names_a_format() {
-		// The loader panics on a mistyped format; forcing it is the test.
-		assert!(WEIGHTS.index.contains_key("bias"));
-		assert!(TRANSFORM_WEIGHTS.index.contains_key("bias"));
-		// `a|b` spellings: one row each.
-		assert!(
-			WEIGHTS
-				.index
-				.contains_key("cmdflag=rg:--files-with-matches")
-		);
-		assert!(WEIGHTS.index.contains_key("cmdflag=rg:-l"));
-		assert!(exit_one_ok(&[BString::from("/usr/bin/diff"), BString::from("-u")]));
-		assert!(!exit_one_ok(&[BString::from("git"), BString::from("diff")]));
+	fn weight_tables_load_and_spellings_weigh_alike() {
+		// The loaders panic on a mistyped class; classifying forces both tables.
+		assert_eq!(run(&[&["cat", "a.ts"], &["head"]], &[]).as_deref(), Some("file:ts"));
+		// `a|b` spellings share one weight.
+		assert_eq!(run(&[&["rg", "-l", "foo"]], &[]).as_deref(), Some("paths"));
+		assert_eq!(run(&[&["rg", "--files-with-matches", "foo"]], &[]).as_deref(), Some("paths"));
+	}
+
+	#[test]
+	fn exit_one_is_fine_only_for_diff_like_checks() {
 		let argv = |words: &[&str]| words.iter().map(|w| BString::from(*w)).collect::<Vec<_>>();
+		assert!(exit_one_ok(&argv(&["/usr/bin/diff", "-u"])));
+		assert!(!exit_one_ok(&argv(&["git", "diff"])));
 		assert!(exit_one_ok(&argv(&["cargo", "fmt", "-p", "x", "--", "--check"])));
 		assert!(!exit_one_ok(&argv(&["cargo", "fmt"])));
 		assert!(exit_one_ok(&argv(&["rustfmt", "--check", "a.rs"])));
@@ -1328,6 +1333,13 @@ mod tests {
 			(&[&["git", "diff"], &["grep", "--max-count", "5", "foo"]], Some("patch-rows")),
 			(&[&["cat", "a.ts"], &["rg", "-t", "ts", "foo"]], Some("rows:ts")),
 			(&[&["cat", "a.ts"], &["rg", "-g", "*.ts", "foo"]], Some("rows:ts")),
+			// ...nor an operand: one named file stays that file's rows.
+			(&[&["grep", "-e", "foo", "-e", "bar", "a.ts"]], Some("rows:ts")),
+			(&[&["grep", "--max-count", "5", "foo", "a.ts"]], Some("rows:ts")),
+			(&[&["rg", "-t", "ts", "foo", "src/a.ts"]], Some("rows:ts")),
+			// A downstream reader that names a file prints that file.
+			(&[&["git", "diff"], &["cat", "a.ts"]], Some("file:ts")),
+			(&[&["ls"], &["head", "-5", "a.ts"]], Some("file:ts")),
 		];
 		for (argv, want) in cases {
 			assert_eq!(run(argv, &[]).as_deref(), *want, "{argv:?}");

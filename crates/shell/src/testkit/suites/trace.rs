@@ -217,6 +217,33 @@ fn a_redirected_call_leaves_everything_it_runs_unformatted() {
 }
 
 #[test]
+fn a_redirected_block_left_early_hides_only_what_ran_inside_it() {
+	let src = concat!(
+		"for f in a b; do { cat q.ts; break; } >/dev/null; done; cat a.ts\n",
+		"g() { { cat r.ts; return 0; } 2>&1; }; g; cat b.rs\n",
+	);
+	let (snap, ..) = traced(src);
+	let mut formatted: Vec<String> = snap
+		.history
+		.iter()
+		.filter_map(|event| {
+			let HistoryData::CmdExpanded { argv, .. } = &event.data else {
+				return None;
+			};
+			snap
+				.formats
+				.iter()
+				.any(|f| Some(f.command) == event.command)
+				.then(|| bstr::join(" ", argv).to_str_lossy().into_owned())
+		})
+		.collect();
+	formatted.sort();
+	// `break` and `return` unwind the block without ending it; what runs after
+	// is not inside it.
+	assert_eq!(formatted, ["cat a.ts", "cat b.rs"]);
+}
+
+#[test]
 fn assignment_keeps_its_value_and_the_substitution_its_argv() {
 	let (snap, ..) = traced("x=$(echo 5)");
 	let assign = node(&snap, 0, NodeKind::Simple, "x=$(echo 5)");

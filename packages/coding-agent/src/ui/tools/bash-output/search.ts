@@ -12,7 +12,9 @@ export interface NumberedSearchOutput {
 const LINE_NUMBER_PREFIX = /^0*([1-9]\d*):/;
 /** `cat -n` pads the number to six columns and ends it with a tab. */
 const CAT_NUMBER_PREFIX = /^ *([1-9]\d*)\t/;
-const PATH_LINE_PREFIX = /^((?:[A-Za-z]:(?!\d+:))?[^:]+):0*([1-9]\d*):/;
+/** A leading `path:`; a Windows drive letter (`C:/…`) belongs to the path unless digits and a colon follow it. */
+export const PATH_PREFIX = /^((?:[A-Za-z]:(?!\d+:))?[^:]+):/;
+const PATH_LINE_PREFIX = new RegExp(`${PATH_PREFIX.source}0*([1-9]\\d*):`);
 /** `file.ts-2-other.py:7:...` may be a context row whose source looks like a match. */
 const CONTEXT_NAME = /(?:^|-)\d+-/;
 

@@ -1,6 +1,6 @@
 # token  format  weight   — written by reasoning, not trained. Plain wins unless evidence beats its bias.
 # Formats: plain, diff, json, markdown, file/rows (a file's rows, whole or selected), numbered, row shapes (paths,
-# path-count, matches, ls-long, du, wc, git-status, git-branch, git-worktree, summary, patch-rows), quiet.
+# path-count, matches, ls-long, du, wc, git-status, git-branch, git-worktree, summary, patch-rows).
 # `a|b` after a token's last `:` (or its `=` when it has none) lists spellings that weigh the same:
 # `cmdflag=rg:-n|--line-number` is two rows. Rows of one token add up.
 bias                plain        1.0
@@ -58,8 +58,6 @@ cmdarg=awk:rows     file         1.5   # awk ROWS FILE prints whole rows of the 
 redir=stdout        plain       30.0   # what still prints is diagnostics; outweighs any reachable sum
 redir=2>&1          plain        1.5   # stderr lands among the rows (a failed writer is caught by its exit status)
 heredoc             plain       10.0
-
-# --- statements that print nothing ------------------------------------------------------------
 
 # --- row shapes beyond source: each class names a renderer that validates every row --------------
 # Formats: rows (selected rows of a file, each alone), paths, path-count, matches (path:text), ls-long,

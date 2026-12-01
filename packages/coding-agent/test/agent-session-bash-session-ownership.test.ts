@@ -19,6 +19,7 @@ import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { $which, TempDir } from "@oh-my-pi/pi-utils";
+import type { ShellTrace } from "@oh-my-pi/pi-wire";
 import { createAssistantMessage, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 const bashResult = {
@@ -426,6 +427,34 @@ describe("AgentSession bash session ownership", () => {
 		expect(findBashEntry(oldSession.getBranch(), "large old-session command")).toMatchObject({
 			message: { output: expect.stringContaining(`local://${artifactId}.log`) },
 		});
+	});
+
+	it("persists a bash trace only for output a reload can color from it", async () => {
+		createSession();
+		const trace: ShellTrace = {
+			v: 1,
+			seq: 1,
+			t_ns: 0,
+			script: "cat a.ts",
+			units: [],
+			formats: [{ command: { run: 0, vpid: 1, seq: 1 }, fmt: "file:ts" }],
+		};
+		const results = {
+			clean: { ...bashResult, trace },
+			"over the sink cap": { ...bashResult, truncated: true, totalLines: 5000, trace },
+			"exit 2": { ...bashResult, exitCode: 2, trace },
+			cancelled: { ...bashResult, cancelled: true, trace },
+		};
+		vi.spyOn(bashExecutor, "executeBash").mockImplementation(
+			async command => results[command as keyof typeof results],
+		);
+		for (const command of Object.keys(results)) await session.executeBash(command);
+
+		const traces = Object.keys(results).map(command => {
+			const entry = findBashEntry(session.sessionManager.getBranch(), command);
+			return entry?.type === "message" && entry.message.role === "bashExecution" ? entry.message.trace : null;
+		});
+		expect(traces).toEqual([trace, undefined, undefined, undefined]);
 	});
 
 	it("does not recreate a dropped session for a late bash result or artifact", async () => {
