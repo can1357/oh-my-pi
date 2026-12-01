@@ -500,8 +500,10 @@ async function embedApiFitted(
 	const result = await embedApiBatch(texts, role);
 	if (result === null || Array.isArray(result)) return result;
 	if (!result.oversize && !endpointAnswers) {
-		if (!Array.isArray(await embedApiBatch([EMBEDDING_PROBE_TEXT], role))) {
-			reportRequestFailure(embeddingBaseUrl(), result.status, result.detail);
+		const probe = await embedApiBatch([EMBEDDING_PROBE_TEXT], role);
+		if (!Array.isArray(probe)) {
+			// A failed probe request (`null`) was reported where it failed; a refused one comes back unreported.
+			if (probe !== null) reportRequestFailure(embeddingBaseUrl(), result.status, result.detail);
 			return null;
 		}
 		endpointAnswers = true;
