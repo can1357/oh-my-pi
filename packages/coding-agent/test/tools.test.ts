@@ -1467,6 +1467,17 @@ describe("Coding Agent Tools", () => {
 			expect(result.details?.timeoutSeconds).toBeUndefined();
 		});
 
+		// #21164: `timeout: 0` bypassed `tools.maxTimeout`, so watchers ran unbounded under a cap.
+		it("caps a zero timeout at a positive tools.maxTimeout", async () => {
+			const cappedBash = toolWith(BashTool, { "tools.maxTimeout": 7 });
+			const result = await cappedBash.execute("bash", { command: "echo ok", timeout: 0 });
+
+			expect(getTextOutput(result)).toContain("ok");
+			expect(result.details?.timeoutDisabled).toBeUndefined();
+			expect(result.details?.timeoutSeconds).toBe(7);
+			expect(getTextOutput(result)).toContain("[timeout clamped: 0s → 7s]");
+		});
+
 		it("should respect timeout", async () => {
 			// The clamp seam shortens the real kill-on-timeout path. Timeouts settle as a flagged
 			// result (rendered as a warning) rather than a thrown error since #5546.
