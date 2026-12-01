@@ -31,7 +31,7 @@ use std::{
 	future::{self, Future},
 	panic::{AssertUnwindSafe, catch_unwind},
 	pin::pin,
-	sync::LazyLock,
+	sync::{Arc, LazyLock},
 };
 
 use futures::FutureExt;
@@ -80,7 +80,20 @@ pub fn signal_aborted(signal: &Unknown) -> bool {
 impl CancelToken {
 	/// Create a new cancel token from optional timeout and abort signal.
 	pub fn new(timeout_ms: Option<u32>, signal: Option<Unknown>) -> Self {
-		let mut result = Self { core: core_cancel::CancelToken::new(timeout_ms) };
+		Self::with_core(core_cancel::CancelToken::new(timeout_ms), signal)
+	}
+
+	/// A cancel token bounded by a deadline its owner may pause, and an optional
+	/// abort signal.
+	pub fn with_deadline(
+		deadline: Option<Arc<core_cancel::Deadline>>,
+		signal: Option<Unknown>,
+	) -> Self {
+		Self::with_core(core_cancel::CancelToken::with_deadline(deadline), signal)
+	}
+
+	fn with_core(core: core_cancel::CancelToken, signal: Option<Unknown>) -> Self {
+		let mut result = Self { core };
 		if let Some(raw_signal) = signal {
 			// `on_abort` only fires for a future JS `abort` event. Do not wrap an
 			// already-aborted signal: napi's wrapper replaces its `onabort`
