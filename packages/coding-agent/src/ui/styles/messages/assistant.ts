@@ -7,7 +7,7 @@
  *   `assistantMessageText` when the theme sets it.
  * - Thinking: italic Markdown in `thinkingText`, set off from what follows
  *   by a blank row. Hidden thinking draws nothing; while it streams, a
- *   pulsing `✻ Thinking` line (with tokens and speed when known) follows
+ *   spinning `⠋ Thinking` line (with tokens and speed when known) follows
  *   the reply.
  * - Images: drawn one cell in where the terminal draws images, else
  *   `[Image: mime]` in `toolOutput`; after a blank row (tool-result images
@@ -23,6 +23,7 @@
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, type Hit, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { paintImage } from "@oh-my-pi/pi-tui/term/painters/image";
+import { spinnerIndex } from "@oh-my-pi/pi-tui/term/painters/spinner";
 import { routedLinkSchemes } from "@oh-my-pi/pi-tui/term/painters/md";
 import {
 	type MarkdownLook,
@@ -38,10 +39,6 @@ import { expandKeyLabel } from "../../keys/hints";
 import { hexFg, paddedText, propsOf, termOf } from "./fill";
 import { imageLink } from "../tools/file-common";
 
-/** Facets of the hidden-thinking pulse. */
-const PULSE_FRAMES = ["✻", "✼", "❉", "❊", "✺", "✹", "✸", "✶"] as const;
-/** Mean dwell of a pulse frame (ms). */
-const PULSE_FRAME_MS = 150;
 /** Speed (tok/s) at which the speed badge reaches the full accent. */
 const SPEED_MAX = 200;
 
@@ -170,8 +167,10 @@ function markdownRows(child: MarkdownNode, cx: PaintContext, thinking: boolean):
 
 function pulseRow(cx: PaintContext, dots: { tokens: number; rate: number }): string {
 	const theme = cx.theme;
-	const frame = cx.reduceMotion ? 0 : Math.floor(cx.now() / PULSE_FRAME_MS) % PULSE_FRAMES.length;
-	let row = `${" ".repeat(terminalPaddingX())}${theme.fg("thinkingText", PULSE_FRAMES[frame]!)}${theme.fg("muted", " Thinking")}`;
+	// The status bar's own activity spinner, so the pulse shares its cadence and theme overrides.
+	const frames = theme.symbols.activityFrames;
+	const frame = cx.reduceMotion ? 0 : spinnerIndex(cx, frames.length);
+	let row = `${" ".repeat(terminalPaddingX())}${theme.fg("thinkingText", frames[frame] ?? "")}${theme.fg("muted", " Thinking")}`;
 	if (dots.rate >= 0.05) {
 		const rate = Math.min(SPEED_MAX, dots.rate);
 		if (dots.tokens > 0) row += theme.fg("dim", ` · ${formatNumber(dots.tokens)}`);

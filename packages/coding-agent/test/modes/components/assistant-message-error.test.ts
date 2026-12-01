@@ -83,8 +83,8 @@ it.each([
 });
 
 describe("assistant message block streaming thinking pulse", () => {
-	// First frame of the expanding/shrinking ✻ pulse; deterministic right after updateContent.
-	const PULSE = "✻";
+	// First frame of the status bar's braille activity spinner; deterministic right after updateContent.
+	const PULSE = "⠋";
 
 	/** A live (streaming) block on a terminal whose clock stays at 0. */
 	function liveBlock(hideThinking = true) {
@@ -127,13 +127,13 @@ describe("assistant message block streaming thinking pulse", () => {
 			expect(text.includes(`${PULSE} Thinking`)).toBe(pulse);
 			expect(text.includes("private reasoning")).toBe(!hide);
 			// Never a bare glyph on its own row.
-			expect(text.split("\n").some(line => /^[✻✼❉❊✺✹✸✶]$/.test(line.trim()))).toBe(false);
+			expect(text.split("\n").some(line => /^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]$/.test(line.trim()))).toBe(false);
 		} finally {
 			block.term.dispose();
 		}
 	});
 
-	it("holds the pulse on its first facet while motion is reduced (tui.motion: none)", () => {
+	it("holds the pulse on its first frame while motion is reduced (tui.motion: none)", () => {
 		const block = liveBlock();
 		try {
 			block.reduceMotion.set(true);
