@@ -235,7 +235,7 @@ async fn walk_with(fs: &Fs, root: &str, sources: Sources) -> Vec<String> {
 			for r in listing.records() {
 				names.record(listing.name(r), r.file_type, sources.custom);
 			}
-			let frame = DirIgnores::load(s, dir, abs, names, sources, false)
+			let frame = DirIgnores::load(s, dir, abs, names, sources, false, false)
 				.await
 				.frame(parent, names, rel);
 			let mut scratch = Vec::new();
@@ -509,4 +509,36 @@ async fn custom_ignore_file_precedence_scope_and_parents() {
 		"z.rs",
 		"z.top"
 	]);
+}
+
+/// A linked worktree's `.git` that the listing showed as a file but that is
+/// a symlink when the load opens it (one swapped in after the listing) is
+/// read only by a walk that follows links: it opens relative to its
+/// directory, as the directory's other sources do.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_git_file_that_is_a_symlink_is_read_only_when_following_links() {
+	let tmp = tempfile::tempdir().expect("temp dir");
+	let base = tmp.path().canonicalize().expect("canonical temp dir");
+	let git_dir = base.join("main/.git/worktrees/wt");
+	std::fs::create_dir_all(&git_dir).expect("git dir");
+	std::fs::create_dir_all(base.join("main/.git/info")).expect("info dir");
+	std::fs::write(base.join("main/.git/info/exclude"), "excluded.md\n").expect("exclude");
+	std::fs::write(git_dir.join("commondir"), "../..\n").expect("commondir");
+	let pointer = base.join("pointer");
+	std::fs::write(&pointer, format!("gitdir: {}\n", git_dir.display())).expect("pointer");
+	let wt = base.join("wt");
+	std::fs::create_dir(&wt).expect("worktree");
+	std::os::unix::fs::symlink(&pointer, wt.join(".git")).expect(".git link");
+	let fs = Fs::native();
+	let mut s = fs.session();
+	let dir = s.open_dir(&wt).await.expect("open the worktree");
+	let sources = Sources { vcs: true, custom: None, parents: true };
+	let mut names = Names::default();
+	names.record(b".git", FileType::File, None);
+	for follow in [false, true] {
+		let ignores = DirIgnores::load(&mut s, &dir, &wt, names, sources, false, follow).await;
+		assert_eq!(ignores.linked_exclude.is_some(), follow, "follow: {follow}");
+		assert_eq!(ignores.files[EXCLUDE].is_some(), follow, "follow: {follow}");
+	}
 }

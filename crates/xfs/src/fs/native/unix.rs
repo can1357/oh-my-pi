@@ -1,6 +1,8 @@
-//! Unix descriptors: relative `openat` opens, positional file reads, and the
-//! per-device stable-stamp verdicts. Listing and stat syscalls come from the
-//! platform's `sys` module.
+//! Unix descriptors: relative `openat` opens, confined opens and stats below
+//! a walk root, positional file reads, and the per-device stable-stamp
+//! verdicts. Listing and stat syscalls, the kernel's own confined open where
+//! it has one, and the one-name directory open of the portable walk below a
+//! root come from the platform's `sys` module.
 
 use std::{
 	ffi::{c_char, c_int},
@@ -23,7 +25,7 @@ pub(crate) type Handle = OwnedFd;
 /// See [`crate::fs::Fs::workers`].
 pub(crate) const WORKERS: usize = sys::WORKERS;
 
-const DIR_FLAGS: c_int = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+pub(super) const DIR_FLAGS: c_int = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
 /// `O_NONBLOCK`: a FIFO posing as a regular file must not block the open
 /// before `fstat` rejects it.
 const FILE_FLAGS: c_int = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NONBLOCK;
@@ -102,9 +104,12 @@ pub(crate) fn open_dir(s: &mut Scratch, path: &Path) -> io::Result<Handle> {
 	sys::openat(libc::AT_FDCWD, path, DIR_FLAGS)
 }
 
+/// Opens the subdirectory `name` of `parent` without following a symlink
+/// there, as [`open_dir_beneath`] opens a directory below a root: on Linux
+/// one `openat2` where the kernel has it, else the checked open of
+/// `sys::open_dir_unlinked`; elsewhere one `O_DIRECTORY | O_NOFOLLOW` open.
 pub(crate) fn open_child(s: &mut Scratch, parent: &Handle, name: &[u8]) -> io::Result<Handle> {
-	let name = s.cstr(name)?;
-	sys::openat(parent.as_raw_fd(), name, DIR_FLAGS | libc::O_NOFOLLOW)
+	open_dir_beneath(s, parent, name)
 }
 
 pub(crate) fn list(
@@ -117,21 +122,103 @@ pub(crate) fn list(
 	sys::list(s, dir.as_raw_fd(), detail, children, out)
 }
 
+/// Opens the regular file `name` (one component) in `dir`; without `follow`,
+/// `O_NOFOLLOW` refuses a symlink there (`ELOOP`).
 pub(crate) fn open_file_at(
 	s: &mut Scratch,
 	dir: &Handle,
 	name: &[u8],
+	follow: bool,
 ) -> io::Result<(Handle, FileInfo)> {
-	open_file_in(s, dir.as_raw_fd(), name)
+	let name = s.cstr(name)?;
+	let flags = if follow {
+		FILE_FLAGS
+	} else {
+		FILE_FLAGS | libc::O_NOFOLLOW
+	};
+	regular(sys::openat(dir.as_raw_fd(), name, flags)?)
 }
 
 pub(crate) fn open_file(s: &mut Scratch, path: &Path) -> io::Result<(Handle, FileInfo)> {
-	open_file_in(s, libc::AT_FDCWD, path.as_os_str().as_bytes())
+	let path = s.cstr(path.as_os_str().as_bytes())?;
+	regular(sys::openat(libc::AT_FDCWD, path, FILE_FLAGS)?)
 }
 
-fn open_file_in(s: &mut Scratch, dir: RawFd, name: &[u8]) -> io::Result<(Handle, FileInfo)> {
+/// Opens the regular file at the walk-relative `rel` below `root`, following
+/// no symlink on the way ([`sys::open_beneath`]).
+pub(crate) fn open_file_beneath(
+	s: &mut Scratch,
+	root: &Handle,
+	rel: &[u8],
+) -> io::Result<(Handle, FileInfo)> {
+	regular(sys::open_beneath(s, root.as_raw_fd(), rel, FILE_FLAGS | libc::O_NOFOLLOW)?)
+}
+
+/// Opens the directory at the walk-relative `rel` below `root`, following no
+/// symlink on the way ([`sys::open_beneath`]).
+pub(crate) fn open_dir_beneath(s: &mut Scratch, root: &Handle, rel: &[u8]) -> io::Result<Handle> {
+	sys::open_beneath(s, root.as_raw_fd(), rel, DIR_FLAGS | libc::O_NOFOLLOW)
+}
+
+/// Describes the entry at the walk-relative `rel` below `root` without
+/// following a symlink on the way or at the entry: the directory holding it
+/// opens as [`open_dir_beneath`] opens one (`root` itself for a single
+/// name), and the entry is stated relative to that directory.
+pub(crate) fn stat_beneath(s: &mut Scratch, root: &Handle, rel: &[u8]) -> io::Result<FileInfo> {
+	let (parent, name) = match memchr::memrchr(b'/', rel) {
+		Some(slash) => (Some(open_dir_beneath(s, root, &rel[..slash])?), &rel[slash + 1..]),
+		None => (None, rel),
+	};
+	let at = parent.as_ref().unwrap_or(root).as_raw_fd();
 	let name = s.cstr(name)?;
-	let fd = sys::openat(dir, name, FILE_FLAGS)?;
+	sys::stat_at(at, name, false)
+}
+
+/// [`open_file_beneath`] (`dir` false; the handle is not yet checked to be a
+/// regular file) or [`open_dir_beneath`] through the portable
+/// [`walk_beneath`] whatever the kernel offers, so tests cover both paths.
+#[cfg(test)]
+pub(crate) fn open_beneath_walking(
+	s: &mut Scratch,
+	root: &Handle,
+	rel: &[u8],
+	dir: bool,
+) -> io::Result<Handle> {
+	let flags = if dir { DIR_FLAGS } else { FILE_FLAGS };
+	walk_beneath(s, root.as_raw_fd(), rel, flags | libc::O_NOFOLLOW)
+}
+
+/// Opens `rel` (`/`-separated names, none empty, `.` or `..`) below `dir` one
+/// component at a time: each directory on the way through
+/// `sys::open_dir_unlinked` relative to the one before, then the last
+/// component with `flags`, which carry `O_NOFOLLOW` (through
+/// `sys::open_dir_unlinked` too when they carry `O_DIRECTORY`). A symlink
+/// anywhere fails the open (`ELOOP`, or `ENOTDIR` for a non-directory on the
+/// way). At most two descriptors are open at once, the directory reached and
+/// the next one.
+pub(super) fn walk_beneath(
+	s: &mut Scratch,
+	dir: RawFd,
+	rel: &[u8],
+	flags: c_int,
+) -> io::Result<OwnedFd> {
+	let mut reached: Option<OwnedFd> = None;
+	let mut rest = rel;
+	while let Some(slash) = memchr::memchr(b'/', rest) {
+		let at = reached.as_ref().map_or(dir, AsRawFd::as_raw_fd);
+		reached = Some(sys::open_dir_unlinked(s, at, &rest[..slash])?);
+		rest = &rest[slash + 1..];
+	}
+	let at = reached.as_ref().map_or(dir, AsRawFd::as_raw_fd);
+	if flags & libc::O_DIRECTORY != 0 {
+		return sys::open_dir_unlinked(s, at, rest);
+	}
+	let name = s.cstr(rest)?;
+	sys::openat(at, name, flags)
+}
+
+/// `fd` and its metadata when it is a regular file.
+fn regular(fd: OwnedFd) -> io::Result<(Handle, FileInfo)> {
 	let info = sys::stat_fd(fd.as_raw_fd())?;
 	if info.file_type != Some(FileType::File) {
 		return Err(not_regular());
@@ -172,7 +259,7 @@ pub(crate) fn handle_metadata(h: &Handle) -> io::Result<omp_vfs::Metadata> {
 
 pub(crate) fn stat(s: &mut Scratch, path: &Path, follow: bool) -> io::Result<FileInfo> {
 	let path = s.cstr(path.as_os_str().as_bytes())?;
-	sys::stat_path(path, follow)
+	sys::stat_at(libc::AT_FDCWD, path, follow)
 }
 
 pub(crate) fn stat_dir(h: &Handle) -> io::Result<Stamp> {

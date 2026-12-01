@@ -14,6 +14,15 @@
 //! ([`Session::open_file_at`], which also stats them) and then read into a
 //! reusable buffer ([`File::read_into`]) or streamed ([`File::read`]).
 //!
+//! A walk that does not follow symlinks opens nothing through one: child
+//! directories and listed files open relative to the listed directory's
+//! handle without following a symlink there ([`Session::open_child`],
+//! [`Session::open_file_at`] without `follow`), and an entry whose listing
+//! carries no handle opens below the walk root's handle with no symlink
+//! followed on the way ([`Session::open_file_beneath`],
+//! [`Session::open_dir_beneath`]). Only the root itself, and files named
+//! outside it (git's global excludes, ancestors' ignore files), open by path.
+//!
 //! ```ignore
 //! let fs = Fs::native();
 //! let mut s = fs.session();
@@ -354,8 +363,13 @@ impl File {
 	/// Replaces `buf`'s contents with up to `limit` leading bytes of the file.
 	/// Reads stop at the size reported at open time or at end of file: a read
 	/// that returns exactly the remaining size is taken as end of file (no
-	/// confirming zero-length read); files reporting size 0 (pseudo files)
-	/// and short reads keep reading until end of file or `limit`.
+	/// confirming zero-length read), and growth after the open is not read;
+	/// files reporting size 0 (pseudo files) and short reads keep reading
+	/// until end of file or `limit`. A size the allocator refuses (beyond the
+	/// address space, or above memory where overcommit is limited) fails with
+	/// [`io::ErrorKind::OutOfMemory`], as [`std::fs::read`] fails, instead of
+	/// aborting the process; a size it grants is read as `std::fs::read`
+	/// reads it.
 	pub async fn read_into(&mut self, buf: &mut Vec<u8>, limit: u64) -> io::Result<()> {
 		match &mut self.repr {
 			FileRepr::Native(handle) => {
@@ -366,8 +380,8 @@ impl File {
 					file.seek_async(io::SeekFrom::Start(0)).await?;
 					self.pos = 0;
 				}
-				let window = Fill::new(buf, self.size, limit);
-				while let Some(end) = window.next(buf) {
+				let window = Fill::new(buf, self.size, limit)?;
+				while let Some(end) = window.next(buf)? {
 					let len = buf.len();
 					buf.resize(end, 0);
 					let read = file.read_async(&mut buf[len..]).await;
@@ -393,7 +407,7 @@ impl Fill {
 	/// Clears `buf` and reserves for up to `limit` bytes of a file whose size
 	/// at open time was `size` (0: empty or a pseudo file, read to end of
 	/// file).
-	fn new(buf: &mut Vec<u8>, size: u64, limit: u64) -> Self {
+	fn new(buf: &mut Vec<u8>, size: u64, limit: u64) -> io::Result<Self> {
 		buf.clear();
 		let limit = usize::try_from(limit).unwrap_or(usize::MAX);
 		let bound = if size > 0 {
@@ -401,14 +415,14 @@ impl Fill {
 		} else {
 			limit
 		};
-		buf.reserve(if size > 0 { bound } else { bound.min(4096) });
-		Self { bound }
+		try_reserve(buf, if size > 0 { bound } else { bound.min(4096) })?;
+		Ok(Self { bound })
 	}
 
 	/// End of the next read window (growing `buf`), `None` once full.
-	fn next(&self, buf: &mut Vec<u8>) -> Option<usize> {
+	fn next(&self, buf: &mut Vec<u8>) -> io::Result<Option<usize>> {
 		if buf.len() >= self.bound {
-			return None;
+			return Ok(None);
 		}
 		if buf.len() == buf.capacity() {
 			let grown = buf
@@ -416,9 +430,9 @@ impl Fill {
 				.saturating_mul(2)
 				.saturating_add(4096)
 				.min(self.bound);
-			buf.reserve(grown - buf.len());
+			try_reserve(buf, grown - buf.len())?;
 		}
-		Some(buf.capacity().min(self.bound))
+		Ok(Some(buf.capacity().min(self.bound)))
 	}
 
 	/// Whether to keep reading after a read returned `read` (0 is end of
@@ -443,13 +457,21 @@ fn fill(
 	limit: u64,
 	mut read: impl FnMut(&mut Vec<u8>, usize) -> io::Result<usize>,
 ) -> io::Result<()> {
-	let window = Fill::new(buf, size, limit);
-	while let Some(end) = window.next(buf) {
+	let window = Fill::new(buf, size, limit)?;
+	while let Some(end) = window.next(buf)? {
 		if !Fill::more(read(buf, end))? {
 			break;
 		}
 	}
 	Ok(())
+}
+
+/// Reserves `additional` more bytes in `buf`, failing with
+/// [`io::ErrorKind::OutOfMemory`] when the allocator refuses, as
+/// [`std::fs::read`] does, rather than aborting.
+fn try_reserve(buf: &mut Vec<u8>, additional: usize) -> io::Result<()> {
+	buf.try_reserve(additional)
+		.map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))
 }
 
 /// Sequential reads of a native [`File`], executed inline (see
@@ -521,10 +543,28 @@ pub(crate) fn not_regular() -> io::Error {
 	io::Error::new(io::ErrorKind::InvalidInput, NotRegular)
 }
 
-/// Whether `err` is the error [`Session::open_file_at`] and
-/// [`Session::open_file`] return for directories and special files.
+/// Whether `err` is the error [`Session::open_file_at`],
+/// [`Session::open_file`], and [`Session::open_file_beneath`] return for
+/// directories and special files.
 pub fn is_not_regular(err: &io::Error) -> bool {
 	err.get_ref().is_some_and(|inner| inner.is::<NotRegular>())
+}
+
+/// Marker error behind a provider's refusal of a final symlink.
+#[derive(Debug)]
+struct SymlinkRefused;
+
+impl std::fmt::Display for SymlinkRefused {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str("refusing to follow a symbolic link")
+	}
+}
+
+impl std::error::Error for SymlinkRefused {}
+
+/// The error for an open that does not follow a symlink it found.
+pub(crate) fn symlink_refused() -> io::Error {
+	io::Error::new(io::ErrorKind::InvalidInput, SymlinkRefused)
 }
 
 /// Per-thread filesystem operations. Slices returned by a method stay valid
@@ -544,9 +584,34 @@ fn foreign_dir() -> io::Error {
 	io::Error::new(io::ErrorKind::InvalidInput, "directory belongs to another filesystem")
 }
 
+/// Refuses a path that is not walk-relative: empty, or with an empty, `.`, or
+/// `..` component, each of which would reach something other than an entry a
+/// walk listed below its root.
+fn check_relative(rel: &[u8]) -> io::Result<()> {
+	if rel
+		.split(|&b| is_rel_separator(b))
+		.any(|part| matches!(part, b"" | b"." | b".."))
+	{
+		return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a walk-relative path"));
+	}
+	Ok(())
+}
+
+/// Whether `byte` separates the components of a walk-relative path.
+///
+/// That is `/`, and on Windows also `\`, which no listed name contains there
+/// and which the NT namespace would otherwise resolve inside one component.
+/// A caller that splits a walk-relative path before passing its parts to a
+/// `beneath` open splits it here, so both agree on its components.
+pub(crate) const fn is_rel_separator(byte: u8) -> bool {
+	byte == b'/' || (cfg!(windows) && byte == b'\\')
+}
+
 impl Session {
 	/// Opens the directory at an absolute path, following symlinks.
 	pub async fn open_dir(&mut self, path: &Path) -> io::Result<Dir> {
+		#[cfg(test)]
+		seam::fire(seam::last(path), seam::Open::Path);
 		let repr = match &mut self.imp {
 			Imp::Native(s) => DirRepr::Native(native::open_dir(s, path)?),
 			Imp::Provider(fs) => DirRepr::Provider(provider::open_dir(fs, path).await?),
@@ -557,6 +622,8 @@ impl Session {
 	/// Opens the subdirectory `name` of `parent` without following a symlink
 	/// that replaced it since `parent` was listed.
 	pub async fn open_child(&mut self, parent: &Dir, name: &[u8]) -> io::Result<Dir> {
+		#[cfg(test)]
+		seam::fire(name, seam::Open::At);
 		let repr = match (&mut self.imp, &parent.repr) {
 			(Imp::Native(s), DirRepr::Native(h)) => DirRepr::Native(native::open_child(s, h, name)?),
 			(Imp::Provider(fs), DirRepr::Provider(path)) => {
@@ -592,17 +659,35 @@ impl Session {
 		list_with(&mut self.imp, dir, detail, children, out).await
 	}
 
-	/// Opens the regular file `name` (one component) in `dir`, following
-	/// symlinks, and describes it. Fails for directories and special files
-	/// (see [`is_not_regular`]); FIFOs never block the open.
-	pub async fn open_file_at(&mut self, dir: &Dir, name: &[u8]) -> io::Result<(File, FileInfo)> {
+	/// Opens the regular file `name` (one component) in `dir` and describes
+	/// it. With `follow`, a symlink there is followed, as an open by path
+	/// follows it. Without, a symlink there is refused (`ELOOP` on Unix,
+	/// `ERROR_STOPPED_ON_SYMLINK` for any reparse point on Windows): a walk
+	/// that does not follow symlinks reads the file it listed or nothing, also
+	/// when the name was replaced by a symlink since the listing. Fails for
+	/// directories and special files (see [`is_not_regular`]); FIFOs never
+	/// block the open. Providers check the name and then open it, see
+	/// [`Self::open_file_beneath`].
+	pub async fn open_file_at(
+		&mut self,
+		dir: &Dir,
+		name: &[u8],
+		follow: bool,
+	) -> io::Result<(File, FileInfo)> {
+		#[cfg(test)]
+		seam::fire(name, seam::Open::At);
 		let (repr, info) = match (&mut self.imp, &dir.repr) {
 			(Imp::Native(s), DirRepr::Native(h)) => {
-				let (handle, info) = native::open_file_at(s, h, name)?;
+				let (handle, info) = native::open_file_at(s, h, name, follow)?;
 				(FileRepr::Native(handle), info)
 			},
 			(Imp::Provider(fs), DirRepr::Provider(path)) => {
-				let (file, info) = provider::open_file(fs, &provider::child(path, name)).await?;
+				let path = provider::child(path, name);
+				let (file, info) = if follow {
+					provider::open_file(fs, &path).await?
+				} else {
+					provider::open_file_unlinked(fs, &path).await?
+				};
 				(FileRepr::Provider(file), info)
 			},
 			_ => return Err(foreign_dir()),
@@ -610,8 +695,87 @@ impl Session {
 		Ok((File { repr, size: info.size, pos: 0 }, info))
 	}
 
-	/// [`Self::open_file_at`] for an absolute path.
+	/// Opens the regular file at the walk-relative `rel` (`/`-separated raw
+	/// names, none of them empty, `.`, or `..`; on Windows `\` separates them
+	/// too) below the open directory `root`, following no symlink on the way:
+	/// neither the file nor any directory between `root` and it, also one
+	/// swapped in since the listing. This is how a walk that does not follow
+	/// symlinks opens a file whose listing carries no directory handle.
+	///
+	/// Native opens resolve below `root`'s handle, never by path: on Linux
+	/// one `openat2` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS` where the
+	/// kernel has it; elsewhere, and where it does not, one component at a
+	/// time relative to the directory before it (`O_NOFOLLOW`; on Windows
+	/// `FILE_OPEN_REPARSE_POINT`), holding at most two handles at once. A
+	/// symlink on the way fails the open (`ELOOP` or `ENOTDIR` on Unix,
+	/// `ERROR_STOPPED_ON_SYMLINK` for any reparse point on Windows).
+	///
+	/// Providers resolve paths themselves, so they cannot hold this against a
+	/// concurrent swap: the open checks the final component with
+	/// `symlink_metadata` and refuses a symlink, then opens the path, and the
+	/// provider resolves the directories on the way. A symlink swapped in
+	/// between the check and the open, or for one of those directories, is
+	/// followed.
+	///
+	/// # Errors
+	///
+	/// [`io::ErrorKind::InvalidInput`] for a `rel` that is not walk-relative,
+	/// the refusal of a symlink, [`is_not_regular`] for directories and
+	/// special files, and the open's own errors.
+	pub async fn open_file_beneath(
+		&mut self,
+		root: &Dir,
+		rel: &[u8],
+	) -> io::Result<(File, FileInfo)> {
+		check_relative(rel)?;
+		#[cfg(test)]
+		seam::fire(seam::last_of(rel), seam::Open::Beneath);
+		let (repr, info) = match (&mut self.imp, &root.repr) {
+			(Imp::Native(s), DirRepr::Native(h)) => {
+				let (handle, info) = native::open_file_beneath(s, h, rel)?;
+				(FileRepr::Native(handle), info)
+			},
+			(Imp::Provider(fs), DirRepr::Provider(path)) => {
+				let (file, info) =
+					provider::open_file_unlinked(fs, &provider::beneath(path, rel)).await?;
+				(FileRepr::Provider(file), info)
+			},
+			_ => return Err(foreign_dir()),
+		};
+		Ok((File { repr, size: info.size, pos: 0 }, info))
+	}
+
+	/// Opens the directory at the walk-relative `rel` below the open directory
+	/// `root`, following no symlink on the way, as [`Self::open_file_beneath`]
+	/// opens a file (with the same provider limits). This is how a walk that
+	/// does not follow symlinks opens a directory whose parent's listing
+	/// carries no handle.
+	///
+	/// # Errors
+	///
+	/// As for [`Self::open_file_beneath`]; a `rel` that is not a directory
+	/// fails like [`Self::open_child`].
+	pub async fn open_dir_beneath(&mut self, root: &Dir, rel: &[u8]) -> io::Result<Dir> {
+		check_relative(rel)?;
+		#[cfg(test)]
+		seam::fire(seam::last_of(rel), seam::Open::Beneath);
+		let repr = match (&mut self.imp, &root.repr) {
+			(Imp::Native(s), DirRepr::Native(h)) => {
+				DirRepr::Native(native::open_dir_beneath(s, h, rel)?)
+			},
+			(Imp::Provider(fs), DirRepr::Provider(path)) => {
+				DirRepr::Provider(provider::open_dir_unlinked(fs, provider::beneath(path, rel)).await?)
+			},
+			_ => return Err(foreign_dir()),
+		};
+		Ok(Dir { repr })
+	}
+
+	/// Opens the regular file at an absolute path, following symlinks, and
+	/// describes it; fails like [`Self::open_file_at`].
 	pub async fn open_file(&mut self, path: &Path) -> io::Result<(File, FileInfo)> {
+		#[cfg(test)]
+		seam::fire(seam::last(path), seam::Open::Path);
 		let (repr, info) = match &mut self.imp {
 			Imp::Native(s) => {
 				let (handle, info) = native::open_file(s, path)?;
@@ -628,9 +792,33 @@ impl Session {
 	/// Describes the file or directory at an absolute path, following a final
 	/// symlink only when `follow` is set.
 	pub async fn stat(&mut self, path: &Path, follow: bool) -> io::Result<FileInfo> {
+		#[cfg(test)]
+		seam::fire(seam::last(path), seam::Open::Stat);
 		match &mut self.imp {
 			Imp::Native(s) => native::stat(s, path, follow),
 			Imp::Provider(fs) => provider::stat(fs, path, follow).await,
+		}
+	}
+
+	/// Describes the entry at the walk-relative `rel` below the open directory
+	/// `root`, following no symlink on the way or at the entry: the directory
+	/// holding the entry opens as [`Self::open_dir_beneath`] opens one (`root`
+	/// itself for a single name), and the entry is stated relative to that
+	/// directory without following a final symlink (on Windows through the
+	/// entry opened itself with `FILE_OPEN_REPARSE_POINT`). This is how the
+	/// listing cache checks a directory for a walk that does not follow
+	/// symlinks. Providers stat by path, with the limits
+	/// [`Self::open_file_beneath`] describes.
+	pub(crate) async fn stat_beneath(&mut self, root: &Dir, rel: &[u8]) -> io::Result<FileInfo> {
+		check_relative(rel)?;
+		#[cfg(test)]
+		seam::fire(seam::last_of(rel), seam::Open::Stat);
+		match (&mut self.imp, &root.repr) {
+			(Imp::Native(s), DirRepr::Native(h)) => native::stat_beneath(s, h, rel),
+			(Imp::Provider(fs), DirRepr::Provider(path)) => {
+				provider::stat(fs, &provider::beneath(path, rel), false).await
+			},
+			_ => Err(foreign_dir()),
 		}
 	}
 
@@ -679,6 +867,10 @@ impl Session {
 
 /// Opens regular files by absolute path relative to their directory.
 ///
+/// It follows symlinks, as any open by path does, so it confines nothing: a
+/// walk that must not follow symlinks opens through
+/// [`Session::open_file_at`] or [`Session::open_file_beneath`] instead.
+///
 /// It keeps the directory open: consecutive files of one directory (a walk's
 /// output in path order) cost one single-component lookup each instead of a
 /// full path resolution.
@@ -715,7 +907,7 @@ impl FileOpener {
 		let dir = self.dir.as_ref().expect("opened above");
 		self
 			.session
-			.open_file_at(dir, name.as_encoded_bytes())
+			.open_file_at(dir, name.as_encoded_bytes(), true)
 			.await
 			.map(|(file, _)| file)
 	}
@@ -733,6 +925,149 @@ async fn list_with(
 		(Imp::Native(s), DirRepr::Native(h)) => native::list(s, h, detail, children, out),
 		(Imp::Provider(fs), DirRepr::Provider(path)) => provider::list(fs, path, detail, out).await,
 		_ => Err(foreign_dir()),
+	}
+}
+
+/// Test seam between a listing and the calls that follow it: a test registers
+/// a closure for an entry name, and the first open (or, registered for it,
+/// stat, or Linux checked directory open) of an entry by that name runs it
+/// just before the call, so the test can swap the entry exactly there, without
+/// a racing writer. A test can also bend a Linux checked directory open
+/// ([`Bend`]).
+#[cfg(test)]
+pub(crate) mod seam {
+	use std::path::Path;
+
+	use parking_lot::Mutex;
+
+	/// How the call that ran a hook reaches its entry.
+	#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+	pub(crate) enum Open {
+		/// An open by absolute path.
+		Path,
+		/// An open relative to the directory it was listed from.
+		At,
+		/// An open below the walk root, with no symlink followed on the way.
+		Beneath,
+		/// A stat by path or below the walk root; only [`before_stat`] hooks
+		/// run here.
+		Stat,
+		/// A Linux directory open of the component walk below a root, which a
+		/// look at the name after it checks; only [`before_checked_open`]
+		/// hooks run here.
+		#[cfg_attr(
+			not(target_os = "linux"),
+			allow(dead_code, reason = "only Linux checks a directory open")
+		)]
+		Checked,
+	}
+
+	/// How a test bends the next Linux checked directory open of a name, to
+	/// take a branch that the kernel running the test does not take itself.
+	#[cfg(target_os = "linux")]
+	#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+	pub(crate) enum Bend {
+		/// The open follows a symlink there, as gVisor's `O_DIRECTORY |
+		/// O_NOFOLLOW` open did before gvisor/gvisor#14786.
+		Follow,
+	}
+
+	/// Bends by entry name.
+	#[cfg(target_os = "linux")]
+	static BENDS: Mutex<Vec<(Vec<u8>, Bend)>> = Mutex::new(Vec::new());
+
+	/// Bends the next checked open of an entry named `name` so.
+	#[cfg(target_os = "linux")]
+	pub(crate) fn bend(name: &str, bend: Bend) {
+		BENDS.lock().push((name.as_bytes().to_vec(), bend));
+	}
+
+	/// Whether the checked open of `name` is bent so; takes the bend.
+	#[cfg(target_os = "linux")]
+	pub(crate) fn bent(name: &[u8], bend: Bend) -> bool {
+		let mut bends = BENDS.lock();
+		let found = bends
+			.iter()
+			.position(|(bent, how)| bent == name && *how == bend);
+		found.map(|index| bends.swap_remove(index)).is_some()
+	}
+
+	/// Whether a test hooked or bent the checked open of a name on the way of
+	/// the walk-relative `rel`: Linux then opens `rel` through the component
+	/// walk, as where `openat2` is missing, so that the hook or bend runs.
+	#[cfg(target_os = "linux")]
+	pub(crate) fn checks(rel: &[u8]) -> bool {
+		let on_the_way = |name: &[u8]| rel.split(|&b| b == b'/').any(|part| part == name);
+		let hooked = HOOKS
+			.lock()
+			.iter()
+			.any(|(name, waits, _)| *waits == Some(Open::Checked) && on_the_way(name));
+		hooked || BENDS.lock().iter().any(|(name, _)| on_the_way(name))
+	}
+
+	type Hook = Box<dyn FnOnce(Open) + Send>;
+
+	/// Hooks by entry name, and the call they wait for: an open (`None`), or
+	/// a stat or a checked open.
+	static HOOKS: Mutex<Vec<(Vec<u8>, Option<Open>, Hook)>> = Mutex::new(Vec::new());
+
+	/// Runs `hook` just before the first open of an entry named `name`.
+	#[cfg_attr(not(unix), expect(dead_code, reason = "only the Unix swap tests register hooks"))]
+	pub(crate) fn before_open(name: &str, hook: impl FnOnce(Open) + Send + 'static) {
+		HOOKS
+			.lock()
+			.push((name.as_bytes().to_vec(), None, Box::new(hook)));
+	}
+
+	/// Runs `hook` just before the first stat of an entry named `name`.
+	#[cfg_attr(not(unix), expect(dead_code, reason = "only the Unix swap tests register hooks"))]
+	pub(crate) fn before_stat(name: &str, hook: impl FnOnce(Open) + Send + 'static) {
+		HOOKS
+			.lock()
+			.push((name.as_bytes().to_vec(), Some(Open::Stat), Box::new(hook)));
+	}
+
+	/// Runs `hook` in the first Linux checked directory open of an entry
+	/// named `name`, just before the open itself.
+	#[cfg_attr(
+		not(target_os = "linux"),
+		expect(dead_code, reason = "only the Linux check tests register these hooks")
+	)]
+	pub(crate) fn before_checked_open(name: &str, hook: impl FnOnce(Open) + Send + 'static) {
+		HOOKS
+			.lock()
+			.push((name.as_bytes().to_vec(), Some(Open::Checked), Box::new(hook)));
+	}
+
+	/// Runs (once) the hook registered for `name` and this kind of call, if
+	/// any.
+	pub(crate) fn fire(name: &[u8], open: Open) {
+		let waits = match open {
+			Open::Stat | Open::Checked => Some(open),
+			Open::Path | Open::At | Open::Beneath => None,
+		};
+		let hook = {
+			let mut hooks = HOOKS.lock();
+			let found = hooks
+				.iter()
+				.position(|(hooked, waited, _)| hooked == name && *waited == waits);
+			found.map(|index| hooks.swap_remove(index).2)
+		};
+		if let Some(hook) = hook {
+			hook(open);
+		}
+	}
+
+	/// The final component of `path`.
+	pub(crate) fn last(path: &Path) -> &[u8] {
+		path.file_name().map_or(b"", |name| name.as_encoded_bytes())
+	}
+
+	/// The final component of the walk-relative `rel`.
+	pub(crate) fn last_of(rel: &[u8]) -> &[u8] {
+		rel.rsplit(|&b| super::is_rel_separator(b))
+			.next()
+			.unwrap_or(rel)
 	}
 }
 

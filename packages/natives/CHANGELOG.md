@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Changed
+
+- A directory walk that does not follow symlinks no longer reads a `.gitignore`, `.ignore`, `.git/info/exclude` or linked-worktree `.git` file inside the walked directory that is a symbolic link, as git reads no symlinked `.gitignore`. Git does follow a symlinked `.git/info/exclude`, so there the walk now differs from git.
+
+### Fixed
+
+- `grep()` over a host directory without following symlinks no longer reads a file through a symlink swapped in after the walk listed it: the file opens below the walk's own open root, and a swapped directory makes that file's read fail instead of reaching outside the tree.
+
 ## [19.4.0] - 2026-11-30
 
 ### Added

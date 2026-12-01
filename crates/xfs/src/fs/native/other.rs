@@ -11,7 +11,7 @@ use std::{
 
 use super::{
 	is_dot_or_dot_dot,
-	unix::{Scratch, nanos, openat_plain, type_of_mode},
+	unix::{DIR_FLAGS, Scratch, nanos, openat_plain, type_of_mode, walk_beneath},
 };
 use crate::fs::{Detail, FileInfo, FileType, Listing, Stamp};
 
@@ -19,6 +19,29 @@ pub(super) const WORKERS: usize = 4;
 
 pub(super) fn openat(dir: RawFd, path: *const c_char, flags: c_int) -> io::Result<OwnedFd> {
 	openat_plain(dir, path, flags)
+}
+
+/// Opens `rel` below `dir` following no symlink on the way: the portable
+/// [`walk_beneath`].
+pub(super) fn open_beneath(
+	s: &mut Scratch,
+	dir: RawFd,
+	rel: &[u8],
+	flags: c_int,
+) -> io::Result<OwnedFd> {
+	walk_beneath(s, dir, rel, flags)
+}
+
+/// Opens the directory `name` (one component) of `dir` without following a
+/// symlink there, for [`walk_beneath`]: one `O_DIRECTORY | O_NOFOLLOW` open,
+/// which the BSDs refuse for a symlink as they refuse one without
+/// `O_DIRECTORY`. Linux checks this open against a look at the entry after it
+/// for gVisor releases before the fix of gvisor/gvisor#14786 (2026-11-09),
+/// which opened a symlinked directory with these flags; gVisor runs only Linux
+/// programs, so these platforms pay no extra call.
+pub(super) fn open_dir_unlinked(s: &mut Scratch, dir: RawFd, name: &[u8]) -> io::Result<OwnedFd> {
+	let name = s.cstr(name)?;
+	openat(dir, name, DIR_FLAGS | libc::O_NOFOLLOW)
 }
 
 /// Reads every entry of `dir` into `out`. `readdir` cannot report errors
@@ -94,9 +117,11 @@ fn fstatat(dir: RawFd, path: *const c_char, flags: c_int) -> io::Result<libc::st
 	}
 }
 
-pub(super) fn stat_path(path: *const c_char, follow: bool) -> io::Result<FileInfo> {
+/// Describes `path`, relative to `dir` unless absolute, following a final
+/// symlink only when `follow`.
+pub(super) fn stat_at(dir: RawFd, path: *const c_char, follow: bool) -> io::Result<FileInfo> {
 	let flags = if follow { 0 } else { libc::AT_SYMLINK_NOFOLLOW };
-	fstatat(libc::AT_FDCWD, path, flags).map(|st| info_of(&st))
+	fstatat(dir, path, flags).map(|st| info_of(&st))
 }
 
 pub(super) fn stat_fd(fd: RawFd) -> io::Result<FileInfo> {

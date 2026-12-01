@@ -18,6 +18,17 @@
 //!   root, apply too, minus any rule that would ignore the walk root itself.
 //! - Within one file the last matching rule wins; `dir/` rules match only
 //!   directories; `!` rules re-include.
+//! - A directory's own sources open relative to its handle (`.git` and `info`
+//!   as child directories that are not symlinks, or `.git` as a file). Here a
+//!   walk that does not follow symlinks departs from the `ignore` crate, which
+//!   follows a symlinked source: it reads no source that is a symlink, since
+//!   each lies inside the walk root and a symlink can name any file. For
+//!   `.gitignore` that is git's own rule (git 2.32 and later reads no symlinked
+//!   `.gitignore` in the working tree); git does follow a symlinked
+//!   `.git/info/exclude`, which such a walk does not. A walk that follows
+//!   symlinks follows them. Git's global excludes file, the exclude file a
+//!   `.git` file names, and the ancestors' sources open by path, following
+//!   symlinks: they name files outside the walk root on purpose.
 //!
 //! [`Rules`] is public for tools that load extra rule files themselves
 //! (`rg --ignore-file`, `fd --ignore-file`, `.fdignore`). The chain types are
@@ -375,27 +386,31 @@ fn non_empty(rules: Rules) -> Option<Arc<Rules>> {
 	(!rules.is_empty()).then(|| Arc::new(rules))
 }
 
-/// Opens `.git/info/exclude` below `dir`.
+/// Opens `.git/info/exclude` below `dir`, following a symlinked `exclude`
+/// only when `follow`.
 async fn open_exclude(
 	session: &mut Session,
 	dir: &Dir,
+	follow: bool,
 ) -> io::Result<(crate::fs::File, crate::fs::FileInfo)> {
 	let git = session.open_child(dir, b".git").await?;
 	let info = session.open_child(&git, b"info").await?;
-	session.open_file_at(&info, b"exclude").await
+	session.open_file_at(&info, b"exclude", follow).await
 }
 
 /// The exclude file git reads for the worktree at `root`, whose `.git` is a
-/// file: its `gitdir: <path>` names the worktree's git dir (a linked
-/// worktree's or a submodule's), whose `commondir`, when present, names the
-/// repository's shared git dir. Relative paths resolve the way git resolves
-/// them, from `root` and from the git dir. `None` when `.git` names no git
-/// dir. `buf` is scratch.
-async fn linked_exclude(session: &mut Session, root: &Path, buf: &mut Vec<u8>) -> Option<PathBuf> {
-	let dot_git = omp_vfs::child_path(root, OsStr::new(".git"));
-	read_opened(session.open_file(&dot_git).await, buf)
-		.await
-		.ok()?;
+/// file, opened as `dot_git`: its `gitdir: <path>` names the worktree's git
+/// dir (a linked worktree's or a submodule's), whose `commondir`, when
+/// present, names the repository's shared git dir. Relative paths resolve the
+/// way git resolves them, from `root` and from the git dir. `None` when `.git`
+/// names no git dir. `buf` is scratch.
+async fn linked_exclude(
+	session: &mut Session,
+	dot_git: io::Result<(crate::fs::File, crate::fs::FileInfo)>,
+	root: &Path,
+	buf: &mut Vec<u8>,
+) -> Option<PathBuf> {
+	read_opened(dot_git, buf).await.ok()?;
 	let git_dir = pointer_path(buf, b"gitdir: ", root)?;
 	let commondir = omp_vfs::child_path(&git_dir, OsStr::new("commondir"));
 	let common_dir = match read_opened(session.open_file(&commondir).await, buf).await {
@@ -419,7 +434,8 @@ fn pointer_path(data: &[u8], prefix: &[u8], base: &Path) -> Option<PathBuf> {
 
 impl DirIgnores {
 	/// Reads the `sources` that `names` calls for, relative to the open `dir`
-	/// at absolute `abs`; `stamped` also records their stamps.
+	/// at absolute `abs`, following a source that is a symlink only when
+	/// `follow` (the walk's own policy); `stamped` also records their stamps.
 	pub(crate) async fn load(
 		session: &mut Session,
 		dir: &Dir,
@@ -427,21 +443,25 @@ impl DirIgnores {
 		names: Names,
 		sources: Sources,
 		stamped: bool,
+		follow: bool,
 	) -> Self {
 		let mut out = Self::default();
 		let mut buf = Vec::new();
 		for (k, name) in Self::source_names(names, sources) {
 			let opened = if k != EXCLUDE {
-				session.open_file_at(dir, name.as_bytes()).await
+				session.open_file_at(dir, name.as_bytes(), follow).await
 			} else if names.has(HAS_GIT_FILE) {
-				let Some(path) = linked_exclude(session, abs, &mut buf).await else {
+				// `.git` opens relative to `dir` as the other sources do; the
+				// exclude file it names lies outside the walk root on purpose.
+				let dot_git = session.open_file_at(dir, b".git", follow).await;
+				let Some(path) = linked_exclude(session, dot_git, abs, &mut buf).await else {
 					continue;
 				};
 				let opened = session.open_file(&path).await;
 				out.linked_exclude = Some(path);
 				opened
 			} else {
-				open_exclude(session, dir).await
+				open_exclude(session, dir, follow).await
 			};
 			let Ok(stamp) = read_opened(opened, &mut buf).await else {
 				continue;
@@ -789,7 +809,10 @@ async fn ancestor_frames(
 				continue;
 			}
 			let path = if k == EXCLUDE && linked {
-				let Some(path) = linked_exclude(session, dir, buf).await else {
+				let dot_git = session
+					.open_file(&omp_vfs::child_path(dir, OsStr::new(".git")))
+					.await;
+				let Some(path) = linked_exclude(session, dot_git, dir, buf).await else {
 					continue;
 				};
 				path

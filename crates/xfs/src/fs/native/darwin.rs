@@ -19,7 +19,7 @@ use std::{
 
 use super::{
 	aligned_buf, is_dot_or_dot_dot, le16, le32, le64,
-	unix::{Scratch, nanos, openat_plain, type_of_dt, type_of_mode},
+	unix::{DIR_FLAGS, Scratch, nanos, openat_plain, type_of_dt, type_of_mode, walk_beneath},
 };
 use crate::fs::{Detail, FileInfo, FileType, Listing, Stamp};
 
@@ -68,6 +68,30 @@ unsafe extern "C" {
 
 pub(super) fn openat(dir: RawFd, path: *const c_char, flags: c_int) -> io::Result<OwnedFd> {
 	openat_plain(dir, path, flags)
+}
+
+/// Opens `rel` below `dir` following no symlink on the way: the portable
+/// [`walk_beneath`], which needs nothing newer than `openat` and
+/// `O_NOFOLLOW`.
+pub(super) fn open_beneath(
+	s: &mut Scratch,
+	dir: RawFd,
+	rel: &[u8],
+	flags: c_int,
+) -> io::Result<OwnedFd> {
+	walk_beneath(s, dir, rel, flags)
+}
+
+/// Opens the directory `name` (one component) of `dir` without following a
+/// symlink there, for [`walk_beneath`]: one `O_DIRECTORY | O_NOFOLLOW` open,
+/// which macOS refuses for a symlink as it refuses one without
+/// `O_DIRECTORY`. Linux checks this open against a look at the entry after it
+/// for gVisor releases before the fix of gvisor/gvisor#14786 (2026-11-09),
+/// which opened a symlinked directory with these flags; gVisor runs only Linux
+/// programs, so macOS pays no extra call.
+pub(super) fn open_dir_unlinked(s: &mut Scratch, dir: RawFd, name: &[u8]) -> io::Result<OwnedFd> {
+	let name = s.cstr(name)?;
+	openat(dir, name, DIR_FLAGS | libc::O_NOFOLLOW)
 }
 
 fn eio() -> io::Error {
@@ -257,12 +281,14 @@ fn stat_type(dir: RawFd, cname: &mut Vec<u8>, name: &[u8]) -> Option<FileType> {
 	type_of_mode(unsafe { st.assume_init_ref() }.st_mode)
 }
 
-pub(super) fn stat_path(path: *const c_char, follow: bool) -> io::Result<FileInfo> {
+/// Describes `path`, relative to `dir` unless absolute, following a final
+/// symlink only when `follow`.
+pub(super) fn stat_at(dir: RawFd, path: *const c_char, follow: bool) -> io::Result<FileInfo> {
 	let flags = if follow { 0 } else { libc::AT_SYMLINK_NOFOLLOW };
 	let mut st = MaybeUninit::<libc::stat>::uninit();
 	loop {
 		// SAFETY: `path` is NUL-terminated and `st` is a valid out-pointer.
-		if unsafe { libc::fstatat(libc::AT_FDCWD, path, st.as_mut_ptr(), flags) } == 0 {
+		if unsafe { libc::fstatat(dir, path, st.as_mut_ptr(), flags) } == 0 {
 			// SAFETY: `fstatat` succeeded and filled `st`.
 			return Ok(info_of(unsafe { st.assume_init_ref() }));
 		}
