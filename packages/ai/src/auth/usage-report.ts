@@ -1,5 +1,5 @@
 import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
-import { resolveUsedFraction } from "../usage";
+import { isWithinUsageReserve, resolveUsedFraction } from "../usage";
 import type {
 	CredentialRankingContext,
 	CredentialRankingStrategy,
@@ -284,6 +284,23 @@ export function reserveUsageLimits(
 	});
 }
 
+/** The reserve windows of `report` that have not reset since it was fetched, each with its used fraction. */
+function currentReserveUsage(
+	strategy: CredentialRankingStrategy | undefined,
+	report: UsageReport,
+	rankingContext: CredentialRankingContext,
+	nowMs: number,
+): Array<{ limit: UsageLimit; usedFraction: number }> {
+	const current: Array<{ limit: UsageLimit; usedFraction: number }> = [];
+	for (const limit of reserveUsageLimits(strategy, report, rankingContext)) {
+		const resetsAt = limit.window?.resetsAt;
+		if (resetsAt !== undefined && resetsAt <= nowMs && report.fetchedAt < resetsAt) continue;
+		const usedFraction = resolveUsedFraction(limit);
+		if (usedFraction !== undefined) current.push({ limit, usedFraction });
+	}
+	return current;
+}
+
 /** Measure currently available quota outside expired windows. */
 export function remainingUsageFraction(
 	strategy: CredentialRankingStrategy | undefined,
@@ -292,14 +309,30 @@ export function remainingUsageFraction(
 	nowMs: number,
 ): number | undefined {
 	if (!report) return undefined;
-	const usedFractions = reserveUsageLimits(strategy, report, rankingContext)
-		.filter(limit => {
-			const resetsAt = limit.window?.resetsAt;
-			return resetsAt === undefined || resetsAt > nowMs || report.fetchedAt >= resetsAt;
-		})
-		.map(resolveUsedFraction)
-		.filter((fraction): fraction is number => fraction !== undefined);
-	return usedFractions.length === 0 ? undefined : Math.max(0, 1 - Math.max(...usedFractions));
+	const current = currentReserveUsage(strategy, report, rankingContext, nowMs);
+	return current.length === 0 ? undefined : Math.max(0, 1 - Math.max(...current.map(entry => entry.usedFraction)));
+}
+
+/**
+ * When an account `report` measures inside `reserveFraction` leaves it: the
+ * latest reset among its current windows within reserve. Undefined when one of
+ * them reports no reset.
+ */
+export function reserveReleaseAtMs(
+	strategy: CredentialRankingStrategy | undefined,
+	report: UsageReport,
+	rankingContext: CredentialRankingContext,
+	reserveFraction: number,
+	nowMs: number,
+): number | undefined {
+	let releaseAtMs: number | undefined;
+	for (const { limit, usedFraction } of currentReserveUsage(strategy, report, rankingContext, nowMs)) {
+		if (!isWithinUsageReserve(Math.max(0, 1 - usedFraction), reserveFraction)) continue;
+		const resetsAt = windowResetAt(limit.window);
+		if (resetsAt === undefined) return undefined;
+		releaseAtMs = Math.max(releaseAtMs ?? resetsAt, resetsAt);
+	}
+	return releaseAtMs;
 }
 
 /**

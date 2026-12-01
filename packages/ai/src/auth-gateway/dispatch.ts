@@ -17,6 +17,7 @@ import {
 	resolveAfterRotation,
 } from "../auth-retry";
 import type { AuthApiKeyOptions, AuthStorage } from "../auth-storage";
+import { UsageReserveError } from "../error/auth";
 import { classifyGatewayError, type GatewayErrorClassification } from "../error/gateway";
 import { getProviderDefinition } from "../registry";
 import {
@@ -161,6 +162,22 @@ export async function resolveGatewayProviderKey(
 			keyOptions,
 		);
 	} catch (error) {
+		if (error instanceof UsageReserveError) {
+			const retryAfterSeconds = error.retryAtMs === undefined ? 0 : Math.ceil((error.retryAtMs - Date.now()) / 1000);
+			logger.info("auth-gateway client held by its usage reserve", {
+				provider,
+				peer,
+				client: opts.client?.name,
+				reservePct: error.reservePct,
+				retryAfterSeconds,
+			});
+			return {
+				status: 429,
+				type: "rate_limit_error",
+				message: `auth-gateway client ${opts.client?.name}: ${error.message}`,
+				...(retryAfterSeconds > 0 ? { retryAfterSeconds } : {}),
+			};
+		}
 		const classified = classifyGatewayError(error);
 		logger.warn("auth-gateway getApiKey threw", { provider, peer, error: classified.message });
 		return classified;

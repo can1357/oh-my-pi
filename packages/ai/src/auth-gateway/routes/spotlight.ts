@@ -12,7 +12,7 @@ import { DEFAULT_SPOTLIGHT_URL, STREAM_AUTH_PROVIDER } from "@oh-my-pi/pi-wire";
 import { deterministicUuid } from "../../utils/deterministic-id";
 import { readBoundedRequestBody } from "../../utils/request-body";
 import { type AuthGatewayRouteOptions, gatewayRequestLogFields, resolveGatewayProviderKey } from "../dispatch";
-import { json, mirrorRequestAbort } from "../http";
+import { json, mirrorRequestAbort, refusalResponse } from "../http";
 
 /** Largest accepted body, as on the other JSON routes. */
 const MAX_SPOTLIGHT_BODY_BYTES = 8 * 1024 * 1024;
@@ -68,7 +68,7 @@ export async function handleSpotlight(
 		{ signal: controller.signal },
 	);
 	if (controller.signal.aborted) return aborted();
-	if ("status" in apiKey) return spotlightError(apiKey.status, apiKey.type, apiKey.message);
+	if ("status" in apiKey) return refusalResponse(apiKey, spotlightError);
 	logger.info("auth-gateway request", {
 		requestId,
 		format: "spotlight",

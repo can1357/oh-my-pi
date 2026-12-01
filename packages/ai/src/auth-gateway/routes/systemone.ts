@@ -30,6 +30,7 @@ import {
 	gatewayResponseHeaders,
 	json,
 	noStoreErrorResponse,
+	refusalResponse,
 	resolveClientIdentity,
 } from "../http";
 
@@ -76,7 +77,7 @@ export async function handleSystemOne(
 
 	const apiKey = await resolveGatewayApiKey(bootOpts, model, sessionId, controller.signal, peer);
 	if (controller.signal.aborted) return aborted();
-	if ("status" in apiKey) return noStoreErrorResponse(apiKey.status, apiKey.type, apiKey.message);
+	if ("status" in apiKey) return refusalResponse(apiKey, noStoreErrorResponse);
 
 	const judge = createNativeJudge(model, {
 		apiKey: buildGatewayApiKeyResolver(bootOpts, model, sessionId, apiKey, controller.signal, "systemone", peer),

@@ -45,6 +45,7 @@ import {
 	isUsageLimitReached,
 	normalizeUsageFraction,
 	remainingUsageFraction,
+	reserveReleaseAtMs,
 	scopedUsageLimits,
 	usageResetAtMs,
 	windowRequiredDrain,
@@ -585,6 +586,12 @@ export class CredentialSelector {
 		options?: AuthApiKeyOptions;
 		strategy?: CredentialRankingStrategy;
 		defaultReservePct?: number;
+		/**
+		 * The session's hard reserve (`sessions.restrict` `reservePct`): an account
+		 * not measured above the larger of it and its own reserve is dropped, and
+		 * {@link AIError.UsageReserveError} is thrown when none is left.
+		 */
+		hardReservePct?: number;
 		rankingContext: CredentialRankingContext;
 		blockScope?: string;
 		/** Scopes a block may live under for this request; reads honour all of them. */
@@ -593,6 +600,8 @@ export class CredentialSelector {
 		const nowMs = Date.now();
 		const { strategy } = args;
 		const ranked: RankedOAuthCandidate[] = [];
+		// Earliest time a candidate held by the hard reserve leaves it, by its report.
+		let heldUntil: number | undefined;
 		// Pre-fetch usage reports in parallel for non-blocked credentials.
 		const usagePromise = Promise.all(
 			args.order.map(idx => {
@@ -623,11 +632,28 @@ export class CredentialSelector {
 				strategy === undefined ? remainingFraction !== undefined : primary !== undefined || secondary !== undefined;
 			const primaryUncapped = primary === undefined && secondary !== undefined;
 			const policy = this.#deps.policies.forCredential(args.provider, selection.credential);
-			const reservePct = policy?.reservePct ?? args.defaultReservePct;
+			const accountReservePct = policy?.reservePct ?? args.defaultReservePct;
+			const reservePct =
+				args.hardReservePct === undefined
+					? accountReservePct
+					: Math.max(args.hardReservePct, accountReservePct ?? 0);
 			const reserveFraction =
 				reservePct === undefined || !Number.isFinite(reservePct)
 					? undefined
 					: Math.max(0, Math.min(1, reservePct / 100));
+			if (
+				args.hardReservePct !== undefined &&
+				(reserveFraction === undefined ||
+					remainingFraction === undefined ||
+					isWithinUsageReserve(remainingFraction, reserveFraction))
+			) {
+				const releaseAtMs =
+					usage && reserveFraction !== undefined
+						? reserveReleaseAtMs(strategy, usage, args.rankingContext, reserveFraction, nowMs)
+						: undefined;
+				if (releaseAtMs !== undefined) heldUntil = Math.min(heldUntil ?? releaseAtMs, releaseAtMs);
+				continue;
+			}
 			const serviceTierOffered = args.tier
 				? this.#offersServiceTier(args.provider, args.providerKey, selection, usage, args.tier)
 				: undefined;
@@ -661,6 +687,9 @@ export class CredentialSelector {
 					strategy === undefined ? 0 : windowRequiredDrain(primary, nowMs, strategy.windowDefaults.primaryMs),
 				orderPos,
 			});
+		}
+		if (args.hardReservePct !== undefined && ranked.length === 0) {
+			throw new AIError.UsageReserveError(args.provider, args.hardReservePct, heldUntil);
 		}
 		return orderUsageRankedCandidates(ranked, args.planGate !== undefined);
 	}
@@ -738,12 +767,16 @@ export class CredentialSelector {
 		const hasPriorityPolicy = credentials.some(
 			({ credential }) => this.#deps.policies.forCredential(provider, credential)?.priority !== undefined,
 		);
-		const { policyReserveEnabled, checkUsage } = this.#oauthUsagePolicy(
+		const usagePolicy = this.#oauthUsagePolicy(
 			provider,
 			credentials,
 			strategy,
 			hasPlanRequirement || tier?.gate !== undefined,
 		);
+		const { policyReserveEnabled } = usagePolicy;
+		// A hard reserve measures every account on every resolve, pins and a lone account included.
+		const hardReservePct = this.#deps.affinity.reservePct(provider, sessionId);
+		const checkUsage = usagePolicy.checkUsage || hardReservePct !== undefined;
 		const sessionCredential = this.#deps.affinity.get(provider, sessionId);
 		const sessionPreferredIndex = sessionCredential?.type === "oauth" ? sessionCredential.index : undefined;
 		const sessionPreferredCredential =
@@ -774,7 +807,8 @@ export class CredentialSelector {
 			!sessionPreferredIsAvailable ||
 			!sessionPreferredIsWarm ||
 			hasPlanRequirement ||
-			((policyReserveEnabled || tierDiscriminates) && !sessionPinIsExplicit);
+			((policyReserveEnabled || tierDiscriminates) && !sessionPinIsExplicit) ||
+			hardReservePct !== undefined;
 		// A warm automatic pin whose allowance is spent keeps serving on paid overage
 		// (Codex credits) and is never blocked, so check it and rank when spent: a
 		// sibling with renewable allowance left must take over (#13889). tryOAuth
@@ -826,7 +860,11 @@ export class CredentialSelector {
 					credentials,
 					options,
 					strategy,
-					defaultReservePct: policyReserveEnabled ? this.#deps.policies.defaultReservePct : undefined,
+					defaultReservePct:
+						policyReserveEnabled || hardReservePct !== undefined
+							? this.#deps.policies.defaultReservePct
+							: undefined,
+					hardReservePct,
 					rankingContext,
 					blockScope,
 					blockScopes,

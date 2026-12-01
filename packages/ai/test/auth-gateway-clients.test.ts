@@ -1,12 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { clearCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { type AuthGatewayClient, hashAuthGatewayToken, parseAuthGatewayClients } from "@oh-my-pi/pi-ai/auth-gateway";
-import { AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
+import { type AuthAccountPolicies, AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
 import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import { THINKING_BINDING_CONTROLS_BETA } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import * as oauthUtils from "@oh-my-pi/pi-ai/registry/oauth";
 import type { Api, FetchImpl, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai/types";
+import type { UsageProvider } from "@oh-my-pi/pi-ai/usage";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { anthropicChunks, completionsChunks } from "./helpers/factory-droid";
 import { type Gateway, startGateway } from "./helpers/tai7";
@@ -436,6 +437,107 @@ describe("auth-gateway scoped clients", () => {
 		expect(new Set(states).size).toBe(3);
 		expect(states[3]).toBe(states[0]);
 	});
+
+	describe("reservePct", () => {
+		const HOUR = 60 * 60_000;
+		const NOW = Date.now();
+		/** Used fraction and reset delay of each account's one usage window; an absent account reports nothing. */
+		const windows = new Map<string, { used: number; resetInMs: number }>();
+		const usageProvider: UsageProvider = {
+			id: "mock",
+			async fetchUsage({ credential }) {
+				const window = credential.accountId ? windows.get(credential.accountId) : undefined;
+				if (!window) return null;
+				return {
+					provider: "mock",
+					fetchedAt: NOW,
+					limits: [
+						{
+							id: "mock:7d",
+							label: "7d",
+							scope: { provider: "mock", windowId: "7d" },
+							window: { id: "7d", label: "7d", durationMs: 168 * HOUR, resetsAt: NOW + window.resetInMs },
+							amount: { unit: "percent", usedFraction: window.used },
+						},
+					],
+					metadata: { accountId: credential.accountId },
+				};
+			},
+		};
+		const BOTH: AuthGatewayClient = {
+			...CI_CLIENT,
+			accounts: { mock: ["account:acc-a", "account:acc-b"] },
+			reservePct: 30,
+		};
+		const servedBy = createMockModel({
+			provider: "mock",
+			id: "granted",
+			handler: (_context, options) => ({ content: [`served:${options?.apiKey}`] }),
+		});
+
+		/** Replace the suite's storage with one whose `mock` accounts report usage. */
+		async function reportingStorage(accountPolicies?: AuthAccountPolicies): Promise<void> {
+			storage.close();
+			storage = await AuthStorage.create(":memory:", {
+				accountPolicies,
+				usageProviderResolver: provider => (provider === "mock" ? usageProvider : undefined),
+			});
+			await storage.credentials.set("mock", [oauthAccount("a"), oauthAccount("b")]);
+		}
+
+		beforeEach(() => {
+			windows.clear();
+			servedBy.reset();
+			vi.spyOn(Date, "now").mockReturnValue(NOW);
+		});
+
+		it("serves a client from an account outside its reserve and refuses it with a Retry-After once none is", async () => {
+			await reportingStorage();
+			windows.set("acc-a", { used: 0.5, resetInMs: 2 * HOUR });
+			windows.set("acc-b", { used: 0.75, resetInMs: 3 * HOUR });
+			await boot([servedBy], [BOTH]);
+			expect(await answer(await chat(CI_TOKEN, "mock/granted"))).toBe("served:access-a");
+
+			// The pinned account drops into reserve while the other leaves it.
+			windows.set("acc-a", { used: 0.8, resetInMs: 2 * HOUR });
+			windows.set("acc-b", { used: 0.1, resetInMs: 3 * HOUR });
+			await storage.usage.invalidate("mock");
+			expect(await answer(await chat(CI_TOKEN, "mock/granted"))).toBe("served:access-b");
+
+			windows.set("acc-b", { used: 0.9, resetInMs: 3 * HOUR });
+			await storage.usage.invalidate("mock");
+			servedBy.reset();
+			const refused = await chat(CI_TOKEN, "mock/granted");
+			expect(refused.status).toBe(429);
+			// a's window resets first.
+			expect(refused.headers.get("retry-after")).toBe(String((2 * HOUR) / 1000));
+			const { error } = (await refused.json()) as { error: { type: string; message: string } };
+			expect(error.type).toBe("rate_limit_error");
+			expect(error.message).toContain("auth-gateway client ci");
+			expect(error.message).toContain("30%");
+			expect(servedBy.calls).toHaveLength(0);
+
+			// The gateway token is not held by a client's reserve.
+			expect((await chat(GATEWAY_TOKEN, "mock/granted")).status).toBe(200);
+		});
+
+		it("holds an account inside its own larger reserve and one whose usage cannot be measured", async () => {
+			await reportingStorage([{ provider: "mock", account: { accountId: "acc-a" }, reservePct: 60 }]);
+			// a has 50% left, above the client's 30% but inside its own 60%; b reports nothing.
+			windows.set("acc-a", { used: 0.5, resetInMs: 2 * HOUR });
+			await boot([servedBy], [BOTH]);
+			expect((await chat(CI_TOKEN, "mock/granted")).status).toBe(429);
+			expect(servedBy.calls).toHaveLength(0);
+		});
+
+		it("refuses a reserve on a provider that reports no usage when the table loads", async () => {
+			const error = await boot([], [{ ...CI_CLIENT, reservePct: 10 }]).then(
+				() => undefined,
+				(rejection: unknown) => rejection,
+			);
+			expect(String(error)).toContain('provider "mock" reports no usage');
+		});
+	});
 });
 
 describe("parseAuthGatewayClients", () => {
@@ -466,6 +568,12 @@ describe("parseAuthGatewayClients", () => {
 			"two clients with one token",
 			{ ci: { tokenSha256: digest }, ops: { tokenSha256: digest.toUpperCase() } },
 			"same",
+		],
+		["a reserve without accounts to hold it on", { ci: { tokenSha256: digest, reservePct: 20 } }, 'needs "accounts"'],
+		[
+			"a reserve outside 0-100",
+			{ ci: { tokenSha256: digest, accounts: { mock: ["account:acc-b"] }, reservePct: 120 } },
+			"0 to 100",
 		],
 	])("rejects a whole file with %s", (_label, file, message) => {
 		expect(() => parseAuthGatewayClients(typeof file === "string" ? file : JSON.stringify(file))).toThrow(message);
