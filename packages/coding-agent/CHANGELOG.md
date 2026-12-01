@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Gemini web search accepts `GOOGLE_CLOUD_API_KEY` when the `google` provider has no Developer API key, sending the search to the Vertex endpoint ([#12056](https://github.com/can1357/oh-my-pi/issues/12056), [#20412](https://github.com/can1357/oh-my-pi/pull/20412) by [@JamieJ5926](https://github.com/JamieJ5926))
+
 ## [19.4.1] - 2026-12-01
 
 ### Added
@@ -93,8 +97,6 @@
 - `edit` is more robust with deletions, blank lines, multi-file parse failures, empty Replace Block bodies and slightly malformed edits, and gives clearer errors
 - Bash `pgrep`/`pkill`/`pidwait` use POSIX extended regex, and `pkill` refuses overly broad signals
 - `--restore` and `/restart` no longer re-run interrupted tool calls, and only restart subagents from the last run ([#16868](https://github.com/can1357/oh-my-pi/issues/16868))
-- Gemini web search accepts `GOOGLE_CLOUD_API_KEY` when the `google` provider has no Developer API key, sending the search to the Vertex endpoint ([#12056](https://github.com/can1357/oh-my-pi/issues/12056), [#20412](https://github.com/can1357/oh-my-pi/pull/20412) by [@JamieJ5926](https://github.com/JamieJ5926))
-- Claude `reasoning_extraction` refusals are retried for unrecognized Claude model ids, and the fix carries over to resumed sessions ([#21172](https://github.com/can1357/oh-my-pi/issues/21172), [#21113](https://github.com/can1357/oh-my-pi/pull/21113) by [@Mannan-Goyal](https://github.com/Mannan-Goyal))
 - Claude `reasoning_extraction` refusals are retried for unrecognized Claude model ids, including in resumed sessions ([#21172](https://github.com/can1357/oh-my-pi/issues/21172), [#21113](https://github.com/can1357/oh-my-pi/pull/21113) by [@Mannan-Goyal](https://github.com/Mannan-Goyal))
 - Long advisor reviews stay within the advisor model's context window
 - Recalled memories show the part that matches the task ([#21203](https://github.com/can1357/oh-my-pi/pull/21203) by [@itskaism](https://github.com/itskaism))
