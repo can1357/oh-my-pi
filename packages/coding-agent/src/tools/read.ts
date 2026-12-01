@@ -1572,7 +1572,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 							throw error;
 						},
 					);
-			return this.#videoQuestionResult(
+			return await this.#videoQuestionResult(
 				resolved,
 				{ kind: "file", absolutePath, sizeBytes: fileSize, durationSec, ...(range && { range }) },
 				question,
