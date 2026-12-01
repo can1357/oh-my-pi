@@ -128,21 +128,30 @@ describe("Context usage consolidation", () => {
 	}
 
 	it("keeps branch-local anchors safe from sibling branches", () => {
-		const { session, sessionManager, append } = createSession();
+		const { session, sessionManager, agent, append } = createSession();
 		const parentId = append(user("hello", 1000), assistant(100, 2000));
 		append(assistant(500, 3000));
 		sessionManager.branch(parentId);
-		append(user("active branch hello", 4000), assistant(200, 5000));
-		expect(session.getContextBreakdown()).toMatchObject({ anchored: true, usedTokens: 200 });
+		const activeResponse = assistant(200, 5000);
+		append(user("active branch hello", 4000), activeResponse);
+		// The active anchor's prompt, and its answer, which the next request carries.
+		expect(session.getContextBreakdown()).toMatchObject({
+			anchored: true,
+			usedTokens: 200 + agent.tokenizer.countMessage(activeResponse),
+		});
 	});
 
 	it("recovers correct anchor after rollback", () => {
-		const { session, sessionManager, append, sync } = createSession();
-		const firstId = append(user("first", 1000), assistant(150, 2000));
+		const { session, sessionManager, agent, append, sync } = createSession();
+		const firstResponse = assistant(150, 2000);
+		const firstId = append(user("first", 1000), firstResponse);
 		append(user("second", 3000), assistant(300, 4000));
 		sessionManager.branch(firstId);
 		sync();
-		expect(session.getContextBreakdown()).toMatchObject({ anchored: true, usedTokens: 150 });
+		expect(session.getContextBreakdown()).toMatchObject({
+			anchored: true,
+			usedTokens: 150 + agent.tokenizer.countMessage(firstResponse),
+		});
 	});
 
 	it("uses speculative, always-numeric usage after compaction with no subsequent assistant snapshot", () => {
@@ -158,6 +167,7 @@ describe("Context usage consolidation", () => {
 
 	it("includes custom messages in the resolved active tail", () => {
 		const { session, agent, append } = createSession();
+		const anchorResponse = assistant(150, 2000);
 		const customMsg: AgentMessage = {
 			role: "custom",
 			customType: "test-custom",
@@ -165,10 +175,10 @@ describe("Context usage consolidation", () => {
 			display: true,
 			timestamp: 3000,
 		};
-		append(user("query", 1000), assistant(150, 2000), customMsg);
+		append(user("query", 1000), anchorResponse, customMsg);
 		expect(session.getContextBreakdown()).toMatchObject({
 			anchored: true,
-			usedTokens: 150 + agent.tokenizer.countMessage(customMsg),
+			usedTokens: 150 + agent.tokenizer.countMessage(anchorResponse) + agent.tokenizer.countMessage(customMsg),
 		});
 	});
 

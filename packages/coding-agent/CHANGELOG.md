@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The context figure in the status line and `/context` now includes the model's latest answer instead of reading low until the next response, so compaction before a prompt can start sooner, and retry fallback counts that answer too ([#20888](https://github.com/can1357/oh-my-pi/pull/20888) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.0] - 2026-11-30
 
 ### Breaking Changes

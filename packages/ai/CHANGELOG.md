@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `withoutUnreplayedBlocks` and `latestHistoryRewriteAt` to `providers/transform-messages`, to count an assistant turn as a request to a given model replays it, with credential-shaped tokens redacted under the active policy ([#20888](https://github.com/can1357/oh-my-pi/pull/20888) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.0] - 2026-11-30
 
 ### Added

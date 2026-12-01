@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `promptTokensOmitOutput` to `@oh-my-pi/pi-agent-core/compaction`, which tells whether `calculatePromptTokens` leaves out the turn's own output ([#20888](https://github.com/can1357/oh-my-pi/pull/20888) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.0] - 2026-11-30
 
 ### Changed
