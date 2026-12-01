@@ -121,9 +121,21 @@ mod tests {
 	#[cfg(unix)]
 	#[tokio::test]
 	async fn refuses_an_inverted_selection_but_still_probes() {
-		let (code, stderr) = cont(&["-v", NO_MATCH]).await;
+		// macOS `pkill` inverts with `-v`; elsewhere, as in procps-ng, only
+		// `--inverse` does.
+		let inverse = if cfg!(target_os = "macos") { "-v" } else { "--inverse" };
+		let (code, stderr) = cont(&[inverse, NO_MATCH]).await;
+		// A process the probe may signal even where every other one is an ancestor.
+		let child = sleeper("31337.5");
+		let probe = run_proc::<PkillCommand>(&["pkill", "-0", inverse, NO_MATCH], None).await.0;
+		reap([child]);
 		assert_eq!(code, 2, "{stderr}");
-		assert_eq!(run_proc::<PkillCommand>(&["pkill", "-0", "-v", NO_MATCH], None).await.0, 0);
+		assert!(stderr.contains("refusing -v"), "{stderr}");
+		assert_eq!(probe, 0);
+		if !cfg!(target_os = "macos") {
+			let rejected = cont(&["-v", NO_MATCH]).await;
+			assert_eq!(rejected, (2, "pkill: unrecognized option '-v'\n".to_owned()));
+		}
 	}
 
 	/// Held while `refuses_more_processes_than_the_cap` has its 34 sleepers in
