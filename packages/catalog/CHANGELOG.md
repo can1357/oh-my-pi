@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- ai& models are named by their upstream model name instead of their description; the description shows in model details
+
 ## [19.4.1] - 2026-12-01
 
 ### Breaking Changes
