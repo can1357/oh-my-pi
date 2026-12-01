@@ -4,7 +4,7 @@
 
 ### Added
 
-- Auth-gateway client tokens can carry dollar spend budgets per rolling window; once one is used up the client gets `429` with `Retry-After`, and `GET /v1/budgets` shows each budget's spend and when it frees.
+- Auth-gateway client tokens can carry dollar spend budgets per rolling window; once one is used up the client gets `429` with `Retry-After`, and `GET /v1/budgets` shows each budget's spend and when it frees ([#21211](https://github.com/can1357/oh-my-pi/pull/21211) by [@will-bogusz](https://github.com/will-bogusz))
 
 ### Fixed
 

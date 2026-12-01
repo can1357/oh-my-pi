@@ -10,7 +10,7 @@
 - The `full` and `nerd` status-line presets include the `usage` segment ([#9929](https://github.com/can1357/oh-my-pi/issues/9929))
 - `statusLine.segmentOptions.usage.showResetCredits: false` hides the saved-reset `✦ … exp …` badge while keeping the quota windows ([#12915](https://github.com/can1357/oh-my-pi/issues/12915))
 - **GitHub:** Edit a PR's title, body, base, reviewers, assignees, labels, draft status, or open/closed state with `github` `pr_update`. `file_read` lists directories and reads `:start-end`, `:start-`, or `:-N` line ranges; `search_code` shows the line that matched; `pr_create` suggests `head="<owner>:<branch>"` when a fork branch is not found ([#20968](https://github.com/can1357/oh-my-pi/pull/20968) by [@asuffield](https://github.com/asuffield))
-- `omp auth-gateway serve --clients` can give a client token spend budgets (`"budgets": [{"usd": 25, "window": "5h"}]`): once one is used up the gateway refuses that client's `POST` requests with `429` until the spend ages out, and a restart or token rotation never refills it.
+- `omp auth-gateway serve --clients` can give a client token spend budgets (`"budgets": [{"usd": 25, "window": "5h"}]`): once one is used up the gateway refuses that client's `POST` requests with `429` until the spend ages out, and a restart or token rotation never refills it ([#21211](https://github.com/can1357/oh-my-pi/pull/21211) by [@will-bogusz](https://github.com/will-bogusz))
 
 ### Changed
 
