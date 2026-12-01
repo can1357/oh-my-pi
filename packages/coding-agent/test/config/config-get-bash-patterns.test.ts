@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { runConfigCommand } from "@oh-my-pi/pi-coding-agent/cli/config-cli";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { getConfigRootDir, getProjectDir, setAgentDir, setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
@@ -57,7 +58,14 @@ async function configGetBashPatterns(projectPatterns: unknown[]): Promise<unknow
 /** What the bash tool decides for COMMAND under the same settings. */
 async function bashToolDecision(): Promise<unknown> {
 	const settings = await Settings.init();
-	const bash = new BashTool({ settings } as unknown as ConstructorParameters<typeof BashTool>[0]);
+	const session: ToolSession = {
+		cwd: getProjectDir(),
+		hasUI: false,
+		settings,
+		getSessionFile: () => null,
+		getSessionSpawns: () => "*",
+	};
+	const bash = new BashTool(session);
 	return bash.approval({ command: COMMAND });
 }
 
