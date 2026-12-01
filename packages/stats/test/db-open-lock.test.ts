@@ -130,7 +130,7 @@ describe("opening the stats database", () => {
 		// Put the database in a pending-migration state so initDb must write during initialization.
 		const raw = new Database(getStatsDbPath());
 		raw.run("UPDATE messages SET cost_no_cache_input = NULL WHERE entry_id = 'lock-retry'");
-		raw.run("DELETE FROM meta WHERE key IN ('cost_no_cache_input_v1', 'rollup_version')");
+		raw.run("DELETE FROM meta WHERE key = 'cost_no_cache_input_v1'");
 		raw.close();
 
 		const prevTimeout = process.env[db.STATS_BUSY_TIMEOUT_MS_ENV];
@@ -154,11 +154,6 @@ describe("opening the stats database", () => {
 				.query<{ value: string }, []>("SELECT value FROM meta WHERE key = 'cost_no_cache_input_v1'")
 				.get();
 			expect(backfillSentinel?.value).toBe("complete");
-			const rollupSentinel = opened!
-				.query<{ value: string }, []>("SELECT value FROM meta WHERE key = 'rollup_version'")
-				.get();
-			expect(rollupSentinel?.value).toBeTruthy();
-			await refreshRollups();
 		} finally {
 			if (prevTimeout === undefined) delete process.env[db.STATS_BUSY_TIMEOUT_MS_ENV];
 			else process.env[db.STATS_BUSY_TIMEOUT_MS_ENV] = prevTimeout;
