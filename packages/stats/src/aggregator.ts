@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { getAgentDbPath, getStatsDbPath, isRecord, logger, workerHostEntry } from "@oh-my-pi/pi-utils";
 import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
+import { needsAgySummaryReparse } from "./agy-parser";
 import {
 	applySessionParseResults,
 	completeSessionSync,
@@ -394,18 +395,19 @@ async function syncAllSessionsLocked(
 		const metadataIndex = index - metadataStart;
 		const { fileStats, stored } = (await metadata)[metadataIndex];
 		if (failed || !fileStats) return null;
+		const sessionFile = files[index];
 		const replayFile = replay || stored?.parserState?.replayPending === true;
 		if (
 			!replayFile &&
 			stored?.parserState &&
 			stored.lastModified === fileStats.mtimeMs &&
 			stored.parserState.size === fileStats.size &&
-			matchesSessionFile(stored.parserState, fileStats)
+			matchesSessionFile(stored.parserState, fileStats) &&
+			!(await needsAgySummaryReparse(sessionFile, stored.parserState))
 		) {
 			return null;
 		}
 
-		const sessionFile = files[index];
 		const unknownIdentity = stored !== undefined && !stored.parserState;
 		const fromOffset = unknownIdentity ? 0 : (stored?.offset ?? 0);
 		let result: ParseSessionResult;

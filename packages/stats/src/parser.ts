@@ -15,6 +15,20 @@ import {
 } from "@oh-my-pi/pi-ai";
 import { classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import { getSessionsDir, isEnoent, readLines } from "@oh-my-pi/pi-utils";
+import {
+	type AgyParserState,
+	getAgySessionEntry,
+	isAgyTranscriptPath,
+	listAgyTranscriptFiles,
+	parseAgyTranscriptFile,
+} from "./agy-parser";
+import {
+	emptySpotlightRows,
+	emptySpotlightState,
+	SpotlightCollector,
+	type SpotlightParseRows,
+	type SpotlightParserState,
+} from "./spotlight-ingest";
 import type {
 	AgentType,
 	MessageStatsInput,
@@ -30,13 +44,6 @@ import type {
 	UserMessageLink,
 	UserMessageStats,
 } from "./types";
-import {
-	emptySpotlightRows,
-	emptySpotlightState,
-	SpotlightCollector,
-	type SpotlightParseRows,
-	type SpotlightParserState,
-} from "./spotlight-ingest";
 import { computeUserMessageMetrics, judgeProse } from "./user-metrics";
 
 /** Basename of an advisor agent's transcript inside a session artifacts dir. */
@@ -789,6 +796,8 @@ export interface SessionParserState {
 	spotlight?: SpotlightParserState;
 	/** Absent in cursors persisted before replies were tracked; such a cursor is rebuilt from the transcript prefix. */
 	pendingReplies?: Record<string, string>;
+	/** Present only for `agy` conversation transcripts under `<agyAppDataDir>/brain`. */
+	agy?: AgyParserState;
 }
 
 export interface ParseSessionResult {
@@ -836,6 +845,9 @@ export async function parseSessionFile(
 	state?: SessionParserState,
 	replay = false,
 ): Promise<ParseSessionResult> {
+	if (isAgyTranscriptPath(sessionPath)) {
+		return parseAgyTranscriptFile(sessionPath, fromOffset, state, replay);
+	}
 	let bytes: Uint8Array;
 	let start = fromOffset;
 	let reset = false;
@@ -1073,17 +1085,21 @@ export async function listSessionFiles(folderPath: string): Promise<string[]> {
 }
 
 /**
- * List all session files across all folders.
+ * List all session files across all folders (OMP sessions plus `agy` conversation transcripts).
  */
 export async function listAllSessionFiles(): Promise<string[]> {
-	const folders = await listSessionFolders();
-	return (await Promise.all(folders.map(listSessionFiles))).flat();
+	const [folders, agyFiles] = await Promise.all([listSessionFolders(), listAgyTranscriptFiles()]);
+	const ompFiles = (await Promise.all(folders.map(listSessionFiles))).flat();
+	return [...ompFiles, ...agyFiles];
 }
 
 /**
  * Find a specific entry in a session file.
  */
 export async function getSessionEntry(sessionPath: string, entryId: string): Promise<SessionEntry | null> {
+	if (isAgyTranscriptPath(sessionPath)) {
+		return getAgySessionEntry(sessionPath, entryId);
+	}
 	try {
 		for await (const line of readLines(Bun.file(sessionPath).stream())) {
 			const entry = parseJsonLine(line, 0, line.length);
