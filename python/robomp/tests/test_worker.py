@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from robomp import host_tools, worker
+from robomp import git_ops, host_tools, worker
 from robomp.config import Settings
 from robomp.git_ops import DirtyState
 from robomp.sandbox import _provision_runtime_dirs
@@ -275,7 +275,7 @@ async def test_run_rpc_omits_continue_when_session_empty(
 ) -> None:
     agent_home = tmp_path / "agent-home"
     agent_home.mkdir()
-    monkeypatch.setattr(worker, "_AGENT_HOME", agent_home)
+    monkeypatch.setattr(git_ops, "_AGENT_HOME", agent_home)
 
     inputs, bindings = _make_inputs(tmp_path, settings, session_has_jsonl=False)
     loop = asyncio.new_event_loop()
@@ -292,10 +292,10 @@ async def test_run_rpc_omits_continue_when_session_empty(
     assert _FakeRpcClient.instances[0].kwargs["extra_args"] == ()
     client_kwargs = _FakeRpcClient.instances[0].kwargs
     assert client_kwargs["env"]["HOME"] == str(agent_home)
-    assert client_kwargs["env"]["GITHUB_TOKEN"] == ""
-    assert client_kwargs["env"]["GITHUB_WEBHOOK_SECRET"] == ""
-    assert client_kwargs["env"]["ROBOMP_REPLAY_TOKEN"] == ""
-    assert client_kwargs["env"]["ROBOMP_GH_PROXY_HMAC_KEY"] == ""
+    assert client_kwargs["env"]["GITHUB_TOKEN"] is None
+    assert client_kwargs["env"]["GITHUB_WEBHOOK_SECRET"] is None
+    assert client_kwargs["env"]["ROBOMP_REPLAY_TOKEN"] is None
+    assert client_kwargs["env"]["ROBOMP_GH_PROXY_HMAC_KEY"] is None
     assert client_kwargs["user"] is None
     assert client_kwargs["group"] is None
     assert client_kwargs["extra_groups"] is None
@@ -305,7 +305,7 @@ def test_build_extra_env_stages_agent_home(tmp_path: Path, settings: Settings, m
     stage_home = tmp_path / "agent-home-stage"
     agent_home = tmp_path / "agent-home"
     monkeypatch.setattr(worker, "_AGENT_HOME_STAGE", stage_home)
-    monkeypatch.setattr(worker, "_AGENT_HOME", agent_home)
+    monkeypatch.setattr(git_ops, "_AGENT_HOME", agent_home)
 
     agent_dir = stage_home / ".agent"
     agent_rules_dir = agent_dir / "rules"
@@ -316,9 +316,9 @@ def test_build_extra_env_stages_agent_home(tmp_path: Path, settings: Settings, m
     (agent_rules_dir / "rule.md").write_text("rule\n", encoding="utf-8")
     (omp_agent_dir / "models.yml").write_text("models: []\n", encoding="utf-8")
 
-    env = worker._build_extra_env(settings)
+    worker._build_extra_env(settings)
 
-    assert env["HOME"] == str(agent_home)
+    assert git_ops._agent_home() == agent_home
     assert (agent_home / ".agent" / "AGENTS.md").is_file()
     assert (agent_home / ".agent" / "rules" / "rule.md").is_file()
     assert (agent_home / ".omp" / "agent" / "models.yml").is_file()
@@ -389,8 +389,7 @@ async def test_run_rpc_gives_the_agent_a_home_of_its_own(
     agent_home = tmp_path / "agent-home"
     if has_agent_home:
         agent_home.mkdir()
-    monkeypatch.setattr(worker, "_AGENT_HOME", agent_home)
-    monkeypatch.setattr("robomp.sandbox._AGENT_HOME", agent_home)
+    monkeypatch.setattr(git_ops, "_AGENT_HOME", agent_home)
 
     agent_env, inputs = _agent_env(tmp_path, settings, before_launch=_provision_runtime_dirs)
 
@@ -433,11 +432,11 @@ async def test_run_rpc_gives_the_agent_the_models_config_of_robomps_profile(
     # gets that one's model configuration in its own `~/.omp/agent` and no
     # selector, so omp reads it there.
     monkeypatch.setenv(key, value)
-    monkeypatch.setattr(worker, "_AGENT_HOME", tmp_path / "missing-agent-home")
+    monkeypatch.setattr(git_ops, "_AGENT_HOME", tmp_path / "missing-agent-home")
 
     agent_env, inputs = _agent_env(tmp_path, settings, before_launch=_provision_runtime_dirs)
 
-    assert agent_env[key] == ""
+    assert key not in agent_env
     _, _, agent_dir = _omp_paths(agent_env)
     assert agent_dir == inputs.workspace.root / ".omp-home" / "agent" / ".omp" / "agent"
     assert os.listdir(agent_dir) == ["models.yml"]
@@ -446,51 +445,54 @@ async def test_run_rpc_gives_the_agent_the_models_config_of_robomps_profile(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("profile", [None, "x"], ids=["default-profile", "OMP_PROFILE"])
-async def test_run_rpc_keeps_gh_token_blank_through_omps_env_files(
+async def test_run_rpc_keeps_gh_token_out_through_omps_env_files(
     tmp_path: Path, settings: Settings, monkeypatch: pytest.MonkeyPatch, operator_omp: Path, profile: str | None
 ) -> None:
-    # At startup omp fills a blank variable from the `.env` files of its agent
-    # dir, config root and HOME (and the project's). The operator's, in the
-    # default profile and in `profiles/x`, each set a made-up `GH_TOKEN`; none
-    # is in the agent's home, so the token robomp blanked stays blank.
+    # At startup omp fills an unset or blank variable from the `.env` files of
+    # its agent dir, config root and HOME (and the project's). The operator's,
+    # in the default profile and in `profiles/x`, each set a made-up
+    # `GH_TOKEN`; none is in the agent's home, so the token robomp kept out
+    # stays unset.
     monkeypatch.setenv("GH_TOKEN", "probe-robomp-token")
     if profile is not None:
         monkeypatch.setenv("OMP_PROFILE", profile)
-    monkeypatch.setattr(worker, "_AGENT_HOME", tmp_path / "missing-agent-home")
+    monkeypatch.setattr(git_ops, "_AGENT_HOME", tmp_path / "missing-agent-home")
 
     agent_env, inputs = _agent_env(tmp_path, settings, before_launch=_provision_runtime_dirs)
 
-    assert agent_env["GH_TOKEN"] == ""
-    assert _omp_startup_env(agent_env, inputs.workspace.repo_dir)["GH_TOKEN"] == ""
+    assert "GH_TOKEN" not in agent_env
+    assert _omp_startup_env(agent_env, inputs.workspace.repo_dir).get("GH_TOKEN", "") == ""
+
+
+def _repo_bindings(inputs: worker.TaskInputs) -> SimpleNamespace:
+    """The bindings a repo command of ``inputs``' task runs with, as `tasks` builds them."""
+    settings = inputs.settings
+    return SimpleNamespace(
+        workspace=inputs.workspace,
+        slot_uid=inputs.slot_uid,
+        author_name=settings.resolved_author_name,
+        author_email=settings.git_author_email,
+    )
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("key", "value"),
-    [
-        ("OMP_AUTH_BROKER_TOKEN", "probe-broker-token"),
-        ("ANTHROPIC_API_KEY", "probe-anthropic-key"),
-        ("SOME_OTHER_SECRET", "probe-other-secret"),
-    ],
-)
-async def test_only_the_agent_gets_model_secrets_and_other_variables(
-    tmp_path: Path, settings: Settings, monkeypatch: pytest.MonkeyPatch, key: str, value: str
+async def test_provisioning_and_both_launches_follow_the_one_agent_home(
+    tmp_path: Path, settings: Settings, monkeypatch: pytest.MonkeyPatch, agent_home: Path
 ) -> None:
-    # The agent reaches its models with the auth broker token or provider key
-    # robomp's env gives it, and gets robomp's other variables. A repo command
-    # gets only `host_tools._REPO_COMMAND_ENV_NAMES` of robomp's env: none of
-    # these, whatever their name.
-    monkeypatch.setenv(key, value)
+    # Whether a workspace gets a home of its own and which HOME the agent and
+    # the repo commands start with are one decision (`git_ops._agent_home`):
+    # set in that one place, no launch gets a HOME that provisioning did not
+    # make or skipped.
+    monkeypatch.setattr(git_ops, "_AGENT_HOME", agent_home)
 
-    agent_env, inputs = _agent_env(tmp_path, settings)
-    repo_env = host_tools._repo_command_env(
-        SimpleNamespace(  # type: ignore[arg-type]
-            workspace=inputs.workspace, slot_uid=None, author_name="robomp-bot", author_email="bot@example.invalid"
-        )
-    )
+    agent_env, inputs = _agent_env(tmp_path, settings, before_launch=_provision_runtime_dirs)
+    repo_env = host_tools._repo_command_env(_repo_bindings(inputs))  # type: ignore[arg-type]
 
-    assert agent_env[key] == value
-    assert repo_env.get(key) is None
+    workspace_home = inputs.workspace.root / ".omp-home" / "agent"
+    expected_home = agent_home if agent_home.is_dir() else workspace_home
+    assert workspace_home.is_dir() is not agent_home.is_dir()
+    assert agent_env["HOME"] == str(expected_home)
+    assert repo_env["HOME"] == str(expected_home)
 
 
 @pytest.mark.asyncio
@@ -505,8 +507,7 @@ async def test_run_rpc_creates_nothing_in_the_workspace_homes(
     monkeypatch.setenv("HOME", str(tmp_path / "operator-home"))
     for name in ("PI_CODING_AGENT_DIR", "PI_CONFIG_DIR", "OMP_PROFILE", "PI_PROFILE"):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setattr(worker, "_AGENT_HOME", tmp_path / "missing-agent-home")
-    monkeypatch.setattr("robomp.sandbox._AGENT_HOME", tmp_path / "missing-agent-home")
+    monkeypatch.setattr(git_ops, "_AGENT_HOME", tmp_path / "missing-agent-home")
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
 
@@ -587,11 +588,16 @@ def _agent_env(
         )
     finally:
         loop.close()
-    # omp_rpc starts the agent with `{**os.environ, **env}`.
-    return {**os.environ, **_FakeRpcClient.instances[0].kwargs["env"]}, inputs
+    # omp_rpc starts the agent with `{**os.environ, **env}`, less the variables
+    # `env` maps to None.
+    merged = {**os.environ, **_FakeRpcClient.instances[0].kwargs["env"]}
+    return {name: value for name, value in merged.items() if value is not None}, inputs
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "inherited_git_config", [(3, ()), (1, (1, 4))], ids=["inherited-3", "inherited-1-stale-1-4"], indirect=True
+)
 async def test_run_rpc_replaces_inherited_git_config_with_safe_directory(
     tmp_path: Path,
     settings: Settings,
@@ -616,10 +622,10 @@ async def test_run_rpc_keeps_the_operator_credential_config_from_the_agent(
     agent_home: Path,
 ) -> None:
     # The agent runs code from the checkout. robomp's env names a credential
-    # helper and an Authorization header through each of seven channels; git,
+    # helper and an Authorization header through each of six channels; git,
     # run in the agent's env, must see neither, with or without an agent home.
     # With one it reads that home's own config.
-    monkeypatch.setattr(worker, "_AGENT_HOME", agent_home)
+    monkeypatch.setattr(git_ops, "_AGENT_HOME", agent_home)
 
     agent_env, inputs = _agent_env(tmp_path, settings)
 
@@ -644,7 +650,7 @@ async def test_run_rpc_gives_the_agent_its_own_xdg_config_home(
     # The agent's `XDG_CONFIG_HOME` is the agent home's `.config`, else the
     # workspace's own empty dir, so git in the agent's env still shows the file
     # the operator's ignore file hides.
-    monkeypatch.setattr(worker, "_AGENT_HOME", agent_home)
+    monkeypatch.setattr(git_ops, "_AGENT_HOME", agent_home)
 
     agent_env, inputs = _agent_env(tmp_path, settings)
 
@@ -654,16 +660,13 @@ async def test_run_rpc_gives_the_agent_its_own_xdg_config_home(
     assert agent_env["XDG_CONFIG_HOME"] == str(expected)
 
 
-# Made-up values for each variable the agent gets blank but those that select
+# Made-up values for credential variables robomp's env can carry, but the four
+# `test_run_rpc_omits_continue_when_session_empty` checks and those that select
 # a file (`_FILE_SELECTOR_ENV_KEYS`) or omp's config (the home tests above).
 _CREDENTIAL_ENV = {
-    "GITHUB_TOKEN": "probe-github-token",
     "GH_TOKEN": "probe-gh-token",
     "GH_ENTERPRISE_TOKEN": "probe-gh-enterprise-token",
     "GITHUB_ENTERPRISE_TOKEN": "probe-github-enterprise-token",
-    "GITHUB_WEBHOOK_SECRET": "probe-webhook-secret",
-    "ROBOMP_REPLAY_TOKEN": "probe-replay-token",
-    "ROBOMP_GH_PROXY_HMAC_KEY": "probe-hmac-key",
     "ROBOMP_GIT_HTTP_AUTH": "Authorization: Basic cHJvYmU6cHJvYmU=",
     "GIT_ASKPASS": "/probe/askpass",
     "SSH_ASKPASS": "/probe/ssh-askpass",
@@ -685,7 +688,7 @@ async def test_run_rpc_keeps_credential_variables_from_the_agent(
 
     agent_env, _ = _agent_env(tmp_path, settings)
 
-    assert agent_env[key] == ""
+    assert key not in agent_env
 
 
 # Made-up values for the variables that name a git config file or a program git
@@ -761,7 +764,7 @@ async def test_run_rpc_keeps_credential_file_selectors_from_the_agent(
 
     agent_env, _ = _agent_env(tmp_path, settings)
 
-    assert agent_env[key] == ""
+    assert agent_env.get(key, "") == ""
 
 
 @pytest.mark.asyncio
@@ -777,6 +780,172 @@ async def test_run_rpc_turns_system_git_config_off_for_the_agent(
 
     assert agent_env.get("GIT_CONFIG_NOSYSTEM") == "1"
     assert agent_env.get("GIT_CONFIG_SYSTEM") is None
+
+
+# Made-up values for variables of robomp's env: GitHub tokens and robomp's
+# secrets, a credential selector, git's config files and programs, robomp's
+# own git config, omp's selectors, model credentials, a secret of any other
+# name, and settings the repo's own tools read.
+_ROBOMP_ENV = {
+    **_CREDENTIAL_ENV,
+    "GITHUB_TOKEN": "probe-github-token",
+    "ROBOMP_GH_PROXY_HMAC_KEY": "probe-hmac-key",
+    "NETRC": "/probe/netrc",
+    **{key: value for key, (value, _) in _GIT_FILE_AND_PROGRAM_ENV.items()},
+    "GIT_SSL_CERT": "/probe/client.pem",
+    "GIT_CONFIG_PARAMETERS": "'credential.helper'='!probe-helper'",
+    "GIT_CONFIG_COUNT": "2",
+    "GIT_CONFIG_KEY_0": "include.path",
+    "GIT_CONFIG_VALUE_0": "/probe/operator.gitconfig",
+    "GIT_CONFIG_KEY_1": "credential.helper",
+    "GIT_CONFIG_VALUE_1": "!probe-helper",
+    "XDG_CONFIG_HOME": "/probe/xdg-config",
+    "OMP_PROFILE": "x",
+    "PI_CODING_AGENT_DIR": "/probe/omp-agent",
+    "OMP_AUTH_BROKER_TOKEN": "probe-broker-token",
+    "ANTHROPIC_API_KEY": "probe-anthropic-key",
+    "SOME_OTHER_SECRET": "probe-other-secret",
+    "TZ": "Pacific/Chatham",
+    "RUSTFLAGS": "-C probe",
+}
+
+
+@pytest.mark.asyncio
+async def test_repo_commands_get_the_agents_env_but_its_model_credentials(
+    tmp_path: Path, settings: Settings, monkeypatch: pytest.MonkeyPatch, agent_home: Path
+) -> None:
+    # The agent runs the repo's gates (`bun check`, `bun run test`) in its
+    # `bash`, whose env is the agent's; robomp runs the same gates itself before
+    # it pushes or opens a PR. Both start from one allowlisted env, with or
+    # without an agent home, so a gate the agent saw pass runs the same
+    # host-side. They differ in the model credentials `ROBOMP_AGENT_ENV` names
+    # (here its default, the broker's), the agent's usage label and the repo
+    # commands' `GIT_TERMINAL_PROMPT`.
+    for key, value in _ROBOMP_ENV.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(git_ops, "_AGENT_HOME", agent_home)
+
+    agent_env, inputs = _agent_env(tmp_path, settings)
+    repo_env = host_tools._repo_command_env(_repo_bindings(inputs))  # type: ignore[arg-type]
+
+    assert repo_env["TZ"] == "Pacific/Chatham"
+    credentials = {"OMP_APP_NAME": "robomp", "OMP_AUTH_BROKER_TOKEN": "probe-broker-token"}
+    assert {**agent_env, "GIT_TERMINAL_PROMPT": "0"} == {**repo_env, **credentials}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("NPM_TOKEN", "probe-npm-token"),
+        ("AWS_SECRET_ACCESS_KEY", "probe-aws-secret"),
+        ("SOME_OTHER_SECRET", "probe-other-secret"),
+    ],
+)
+async def test_neither_launch_gets_a_variable_off_the_list(
+    tmp_path: Path, settings: Settings, monkeypatch: pytest.MonkeyPatch, key: str, value: str
+) -> None:
+    # A registry token, a cloud key or a secret of any other name in robomp's
+    # env is on neither list, so code from the checkout reads it neither in the
+    # agent's `bash` nor in a repo command.
+    monkeypatch.setenv(key, value)
+
+    agent_env, inputs = _agent_env(tmp_path, settings)
+    repo_env = host_tools._repo_command_env(_repo_bindings(inputs))  # type: ignore[arg-type]
+
+    assert key not in agent_env
+    assert key not in repo_env
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("key", "agent_env_setting"),
+    [
+        ("ANTHROPIC_API_KEY", "OMP_AUTH_BROKER_URL,OMP_AUTH_BROKER_TOKEN,ANTHROPIC_API_KEY"),
+        ("OMP_AUTH_BROKER_TOKEN", None),
+    ],
+    ids=["listed", "default"],
+)
+async def test_only_the_agent_gets_the_variables_robomp_agent_env_names(
+    tmp_path: Path,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    key: str,
+    agent_env_setting: str | None,
+) -> None:
+    # The agent reaches its model with the provider key a host run lists in
+    # `ROBOMP_AGENT_ENV`, or the broker token its default names. A repo command
+    # runs code from the checkout, which needs no model key: it gets neither.
+    monkeypatch.setenv(key, "probe-model-credential")
+    if agent_env_setting is not None:
+        monkeypatch.setattr(settings, "agent_env_raw", agent_env_setting)
+
+    agent_env, inputs = _agent_env(tmp_path, settings)
+    repo_env = host_tools._repo_command_env(_repo_bindings(inputs))  # type: ignore[arg-type]
+
+    assert agent_env[key] == "probe-model-credential"
+    assert key not in repo_env
+
+
+# Made-up values for the operator's git programs, trace targets and repository
+# selectors, and what both launches get for each: git's own off value, or None
+# for no such variable.
+_GIT_OFF_ENV = {
+    "GIT_PAGER": ("/probe/pager", ""),
+    "GIT_EDITOR": ("/probe/editor", ":"),
+    "GIT_SEQUENCE_EDITOR": ("/probe/sequence-editor", ":"),
+    "GIT_EXTERNAL_DIFF": ("/probe/external-diff", None),
+    "GIT_TEMPLATE_DIR": ("/probe/templates", None),
+    "GIT_SSL_NO_VERIFY": ("", None),
+    **dict.fromkeys(
+        (
+            "GIT_TRACE",
+            "GIT_TRACE_FSMONITOR",
+            "GIT_TRACE_PACK_ACCESS",
+            "GIT_TRACE_PACKET",
+            "GIT_TRACE_PACKFILE",
+            "GIT_TRACE_PERFORMANCE",
+            "GIT_TRACE_REFS",
+            "GIT_TRACE_SETUP",
+            "GIT_TRACE_SHALLOW",
+            "GIT_TRACE_CURL",
+            "GIT_TRACE2",
+            "GIT_TRACE2_EVENT",
+            "GIT_TRACE2_PERF",
+        ),
+        ("/probe/trace", None),
+    ),
+    "GIT_TRACE_CURL_NO_DATA": ("0", None),
+    "GIT_TRACE_REDACT": ("0", None),
+    "GIT_DIR": ("/probe/operator-repo/.git", None),
+    "GIT_COMMON_DIR": ("/probe/operator-repo/.git", None),
+    "GIT_WORK_TREE": ("/probe/operator-repo", None),
+    "GIT_INDEX_FILE": ("/probe/operator-repo/.git/index", None),
+    "GIT_OBJECT_DIRECTORY": ("/probe/operator-repo/.git/objects", None),
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES": ("/probe/operator-repo/.git/objects", None),
+    "GIT_NAMESPACE": ("probe", None),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("key", "value", "off"), [(key, value, off) for key, (value, off) in _GIT_OFF_ENV.items()], ids=list(_GIT_OFF_ENV)
+)
+async def test_both_launches_turn_off_the_operators_git_programs_and_repository_selectors(
+    tmp_path: Path, settings: Settings, monkeypatch: pytest.MonkeyPatch, key: str, value: str, off: str | None
+) -> None:
+    # Set in robomp's env, each makes git run a program of the operator's, skip
+    # certificate checks, write a trace of its traffic (a curl trace holds the
+    # request headers) where the operator chose, or work on another repository
+    # than the checkout. Git acts on most of them whatever their value, so both
+    # launches get git's own off value or no such variable.
+    monkeypatch.setenv(key, value)
+
+    agent_env, inputs = _agent_env(tmp_path, settings)
+    repo_env = host_tools._repo_command_env(_repo_bindings(inputs))  # type: ignore[arg-type]
+
+    assert agent_env.get(key) == off
+    assert repo_env.get(key) == off
 
 
 @pytest.mark.asyncio

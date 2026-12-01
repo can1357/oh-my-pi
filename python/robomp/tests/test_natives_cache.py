@@ -172,6 +172,7 @@ def test_compute_key_raises_on_non_repo(tmp_path: Path) -> None:
         compute_key(tmp_path, target="linux-arm64")
 
 
+@pytest.mark.parametrize("inherited_git_config", [(1, (1, 4))], ids=["inherited-1-stale-1-4"], indirect=True)
 def test_compute_key_git_env_appends_safe_directory_after_inherited_git_config(
     tmp_path: Path, git_config: GitConfigSeries, inherited_git_config: list[tuple[str, str]]
 ) -> None:

@@ -32,18 +32,18 @@ from omp_rpc import (
     ToolExecutionEndEvent,
 )
 
-from robomp import host_tools, persona, pragmas
+from robomp import git_ops, host_tools, persona, pragmas
 from robomp.cancellation import register_cancel_hook, unregister_cancel_hook
 from robomp.config import Settings
 from robomp.db import Database, issue_key
-from robomp.git_ops import DirtyState, _operator_config_overlay, _safe_directory_overlay, inspect_dirty_state
+from robomp.git_ops import DirtyState, inspect_dirty_state
 from robomp.github_backend import GitHubBackend
 from robomp.github_client import CommentInfo, IssueInfo, PullRequestInfo, RepoInfo
-from robomp.host_tools import AbortController, ReleaseToolContext, ToolBindings, _git_identity_env
+from robomp.host_tools import AbortController, ReleaseToolContext, ToolBindings
 from robomp.issue_index import duplicate_candidates
 from robomp.natives_cache import NativesCache
 from robomp.natives_cache import compute_key as natives_compute_key
-from robomp.sandbox import GitTransport, Workspace, _prepare_slot_runtime_env, _workspace_home
+from robomp.sandbox import GitTransport, Workspace
 
 log = logging.getLogger(__name__)
 
@@ -127,49 +127,6 @@ def _resolve_pragma_overrides(
     return model_override, thinking_override
 
 
-_SCRUBBED_ENV_KEYS: tuple[str, ...] = (
-    # Blanked in the agent's env (an overlay cannot remove a key from it); a
-    # blank one holds no secret and names no program, socket, file, dir or
-    # profile. An agent with the `bash` tool could otherwise `printenv` them out
-    # of roboomp's env or have a program use them.
-    # GitHub tokens, as gh and omp's GitHub tools read them.
-    "GITHUB_TOKEN",
-    "GH_TOKEN",
-    "GH_ENTERPRISE_TOKEN",
-    "GITHUB_ENTERPRISE_TOKEN",
-    # robomp's own secrets, and the Authorization header robomp's own git sets
-    # for an authenticated fetch or push (an ambient copy would reach the agent).
-    "GITHUB_WEBHOOK_SECRET",
-    "ROBOMP_REPLAY_TOKEN",
-    "ROBOMP_GH_PROXY_HMAC_KEY",
-    "ROBOMP_GIT_HTTP_AUTH",
-    # Programs git and ssh run to ask for a credential.
-    "GIT_ASKPASS",
-    "SSH_ASKPASS",
-    # The operator's ssh agent socket: it holds no token, but gives access to an
-    # agent that signs with the operator's ssh keys.
-    "SSH_AUTH_SOCK",
-    # gh's config dir, where gh keeps its tokens (`hosts.yml`); blank, gh uses
-    # `$XDG_CONFIG_HOME/gh`.
-    "GH_CONFIG_DIR",
-    # A file of logins that tools such as the `go` command read in place of
-    # `~/.netrc`; blank, they read the agent's own HOME.
-    "NETRC",
-    # Which omp agent dir and config the agent reads: its config root
-    # (`PI_CONFIG_DIR`), profile (`OMP_PROFILE`, `PI_PROFILE`), agent dir
-    # (`PI_CODING_AGENT_DIR`) and extra config files (`PI_CONFIG_FILES`).
-    # Blank, omp reads `~/.omp/agent` under the agent's HOME: with no agent home,
-    # the one dir `sandbox._workspace_home` fills, with no `.env` from which omp
-    # would refill a variable blanked here. In that default profile omp keeps
-    # its data in the workspace's XDG dirs.
-    "PI_CONFIG_DIR",
-    "OMP_PROFILE",
-    "PI_PROFILE",
-    "PI_CODING_AGENT_DIR",
-    "PI_CONFIG_FILES",
-)
-
-_AGENT_HOME = Path("/srv/agent-home")
 _AGENT_HOME_STAGE = Path("/srv/agent-home-stage")
 
 
@@ -183,7 +140,7 @@ def _stage_agent_home() -> None:
         if not src.exists():
             continue
 
-        dst = _AGENT_HOME / rel
+        dst = git_ops._AGENT_HOME / rel
         try:
             if os.path.lexists(dst):
                 if dst.is_dir() and not dst.is_symlink():
@@ -195,13 +152,13 @@ def _stage_agent_home() -> None:
         except OSError as exc:
             log.warning("Failed to stage agent home path %s: %s", rel, exc)
 
-    if not _AGENT_HOME.exists():
+    if not git_ops._AGENT_HOME.exists():
         return
 
     chown_to_root = os.geteuid() == 0
-    for root, dirs, files in os.walk(_AGENT_HOME):
+    for root, dirs, files in os.walk(git_ops._AGENT_HOME):
         root_path = Path(root)
-        if root_path == _AGENT_HOME / ".omp":
+        if root_path == git_ops._AGENT_HOME / ".omp":
             # ~/.omp/run is slot-writable daemon presence state, not template
             # config; keep it out of the read-only normalization below.
             dirs[:] = [d for d in dirs if d != "run"]
@@ -242,7 +199,7 @@ def _ensure_agent_run_dir() -> None:
     """
     if os.geteuid() != 0:
         return
-    run_dir = _AGENT_HOME / ".omp" / "run"
+    run_dir = git_ops._AGENT_HOME / ".omp" / "run"
     try:
         gid = grp.getgrnam("omp").gr_gid
     except KeyError:
@@ -262,29 +219,14 @@ def _ensure_agent_run_dir() -> None:
 
 
 def _build_extra_env(settings: Settings) -> dict[str, str]:
-    """Build the env overlay passed to the omp subprocess.
-
-    `omp_rpc` merges this dict on top of `os.environ`, so overlaying empty
-    strings for the sensitive keys is what actually masks them in the
-    child — `del` on the parent's env would not help us here.
-    """
+    """Stage the agent home and return the agent's own additions to `host_tools._launch_env`."""
     del settings  # kept for future hooks (model-specific env, etc.)
     _stage_agent_home()
     _ensure_agent_run_dir()
-    env = dict.fromkeys(_SCRUBBED_ENV_KEYS, "")
     # Usage attribution: the pi-native gateway transport forwards this label
     # (x-omp-app) so broker-side per-client burn tracking shows `robomp`
     # instead of an anonymous gateway client.
-    env["OMP_APP_NAME"] = "robomp"
-    agent_home = _agent_home()
-    if agent_home is not None:
-        env["HOME"] = str(agent_home)
-    return env
-
-
-def _agent_home() -> Path | None:
-    """The agent's own HOME, when the image provides one."""
-    return _AGENT_HOME if _AGENT_HOME.is_dir() else None
+    return {"OMP_APP_NAME": "robomp"}
 
 
 _TERMINAL_TRIAGE_TOOLS: frozenset[str] = frozenset({"gh_open_pr", "mark_unable_to_reproduce", "abort_task"})
@@ -640,22 +582,20 @@ def _run_rpc_blocking(
         if isinstance(ev, dict) and ev.get("type") == "text_delta":
             log.debug("delta", extra={"issue": bindings.issue_key, "delta": str(ev.get("delta", ""))[:200]})
 
-    rpc_env = _build_extra_env(settings)
-    rpc_env.update(_prepare_slot_runtime_env(inputs.workspace, inputs.slot_uid))
-    # omp_rpc starts the agent with `{**os.environ, **rpc_env}`. Merged after
-    # the runtime env (whose XDG_CONFIG_HOME is the workspace's own empty dir),
-    # these give the agent the agent home, else its own home under the
-    # workspace (`_workspace_home`), keep robomp's operator's git config
-    # files and programs from it, and leave safe.directory as the only numbered
-    # git config entry it inherits.
-    # Proxy settings (`http_proxy`, `HTTPS_PROXY`, `ALL_PROXY`, `no_proxy`) pass
-    # through unchanged, credentials in a proxy URL included: where robomp
-    # reaches the network through a proxy, the agent needs it too.
-    agent_home = _agent_home()
-    home = agent_home if agent_home is not None else _workspace_home(inputs.workspace.root, "agent")
-    rpc_env.update(_operator_config_overlay(os.environ, home, agent_home=agent_home is not None))
-    rpc_env.update(_safe_directory_overlay(os.environ, bindings.workspace.repo_dir))
-    rpc_env.update(_git_identity_env(inputs.settings.resolved_author_name, inputs.settings.git_author_email))
+    # omp_rpc starts the agent with `{**os.environ, **rpc_env}`, less the
+    # variables `rpc_env` maps to None; the repo commands get the same base
+    # without the model credentials `ROBOMP_AGENT_ENV` names
+    # (`host_tools._repo_command_env`).
+    rpc_env: dict[str, str | None] = {
+        **_build_extra_env(settings),
+        **host_tools._launch_env(
+            inputs.workspace,
+            inputs.slot_uid,
+            settings.resolved_author_name,
+            settings.git_author_email,
+            agent_env_names=settings.agent_env_names,
+        ),
+    }
     # Bare worktrees have no node_modules; install (idempotently) so the agent
     # can resolve workspace packages (@oh-my-pi/pi-*) and actually run tests.
     host_tools.ensure_workspace_dependencies(bindings)

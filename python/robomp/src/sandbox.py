@@ -53,12 +53,12 @@ import threading
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, Protocol
+from typing import Any, Protocol
 
 from robomp.git_ops import (
-    _AGENT_HOME,
     GitCommandError,
     PushResult,
+    _agent_home,
     _append_safe_directory,
     redact_credentials,
 )
@@ -613,61 +613,47 @@ def _prepare_slot_runtime_env(workspace: Workspace, slot_uid: int | None) -> dic
     }
 
 
-_WORKSPACE_HOMES = ".omp-home"
+_WORKSPACE_HOME_ROOT = ".omp-home"
 _OPEN_DIR_NOFOLLOW = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 # The files omp reads its model configuration from in an agent dir
 # (`ConfigFile` in packages/coding-agent/src/config/config-file.ts):
 # `models.yml`, else `models.yaml`, and a `models.json` it migrates to
 # `models.yml`.
 _OMP_MODELS_CONFIG_FILES: tuple[str, ...] = ("models.yml", "models.yaml", "models.json")
-# omp's profile names (`normalizeProfileName` in packages/utils/src/dirs.ts).
+# The profile names omp accepts, and the Windows device names it refuses among
+# them (`PROFILE_NAME_RE`, `WINDOWS_RESERVED_BASENAME_RE` in packages/utils/src/dirs.ts).
 _OMP_PROFILE_NAME_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
+_OMP_RESERVED_PROFILE_RE = re.compile(r"(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])(?:\..*)?", re.IGNORECASE)
 
 
 def _omp_agent_dir() -> Path:
     """robomp's own omp agent dir, absolute, as omp resolves it from robomp's env.
 
-    The config root is `<HOME>/<PI_CONFIG_DIR, else .omp>`. A named profile
-    (`OMP_PROFILE`, else `PI_PROFILE`; blank or `default` names none) has the
-    agent dir `<root>/profiles/<name>/agent`; else it is `PI_CODING_AGENT_DIR`,
-    or `<root>/agent`.
+    Ports `getConfigDirName`, `resolveProfileEnv` and `normalizeProfileName` (`getAgentDir`) of
+    packages/utils/src/dirs.ts; change the two together. Raises ValueError where omp refuses to start: for a
+    profile variable that names no valid profile.
     """
     root = Path.home() / os.path.normpath((os.environ.get("PI_CONFIG_DIR") or ".omp").lstrip("/"))
-    profile = os.environ["OMP_PROFILE"] if "OMP_PROFILE" in os.environ else os.environ.get("PI_PROFILE", "")
-    profile = profile.strip()
-    if profile != "default" and _OMP_PROFILE_NAME_RE.fullmatch(profile) and not profile.endswith("."):
-        return Path(os.path.abspath(root / "profiles" / profile / "agent"))
-    return Path(os.path.abspath(os.environ.get("PI_CODING_AGENT_DIR") or root / "agent"))
+    name = "OMP_PROFILE" if "OMP_PROFILE" in os.environ else "PI_PROFILE"
+    profile = os.environ.get(name, "").strip()
+    if not profile or profile == "default":
+        return Path(os.path.abspath(os.environ.get("PI_CODING_AGENT_DIR") or root / "agent"))
+    if (
+        profile.endswith(".")
+        or not _OMP_PROFILE_NAME_RE.fullmatch(profile)
+        or _OMP_RESERVED_PROFILE_RE.fullmatch(profile)
+    ):
+        raise ValueError(f"{name}={profile!r} is not a valid omp profile name; omp refuses to start with it")
+    return Path(os.path.abspath(root / "profiles" / profile / "agent"))
 
 
-def _workspace_home(ws_root: Path, launch: Literal["agent", "repo"]) -> Path:
-    """The agent's or the repo commands' own HOME under the workspace, for when there is no agent home.
+def _workspace_home(ws_root: Path) -> Path:
+    """HOME of the agent and the repo commands when there is no agent home (`host_tools._launch_env`).
 
-    Neither holds the operator's `.netrc`, `.gitconfig`, gh config, ssh keys
-    or `.env`. The repo commands' home starts empty. The agent's home starts
-    with one dir, `.omp/agent`: the omp agent dir its env selects (it gets no
-    `PI_CONFIG_DIR`, profile or `PI_CODING_AGENT_DIR`; see
-    `worker._SCRUBBED_ENV_KEYS`). That dir holds copies of robomp's model
-    configuration files (`_OMP_MODELS_CONFIG_FILES` of `_omp_agent_dir()`)
-    and nothing else: no `.env`, from which omp would refill a blanked
-    variable at startup, no `config.yml`, no `agent.db` credential store, no
-    `auth-broker.token`. So the agent resolves its models from robomp's
-    `models.yml` and the model credentials robomp's env gives it, and omp
-    keeps its data (`agent.db` included) in the workspace's XDG dirs. A model
-    credential that robomp's operator keeps only in one of those stores does
-    not reach the agent, whose model call then fails with omp's missing-key
-    error naming the provider; that operator provides an agent home.
-
-    The copies are in the workspace, which the repo commands share, so they
-    can read them too. Without slot users (a host run), robomp and its
-    children run as the same user and can still read the operator's files by
-    absolute path; only separate slot users, as in the Docker image, keep
-    them apart.
-
-    `_provision_workspace_homes` makes both homes; a launch only names its
-    home here and creates nothing in it.
+    Its `.omp/agent`, omp's default agent dir there, holds copies of robomp's models files and nothing else of the
+    operator's (`_provision_workspace_home` makes it); a launch only names it.
     """
-    return ws_root / _WORKSPACE_HOMES / launch
+    return ws_root / _WORKSPACE_HOME_ROOT / "agent"
 
 
 def _make_dirs(dir_fd: int, path: Path) -> int:
@@ -700,42 +686,45 @@ def _copy_regular_file(source: Path, name: str, dir_fd: int) -> None:
         target_file.write(data)
 
 
-def _provision_workspace_homes(ws_root: Path) -> None:
-    """Make `.omp-home` with both `_workspace_home` homes, only when nothing is at that path.
+def _provision_workspace_home(ws_root: Path) -> None:
+    """Make `.omp-home` with `_workspace_home`, only when nothing is at that path.
 
     With slot users robomp runs as root, and once `_chown_workspace` has run
     the slot owns the workspace and can put a link anywhere in it. So root
     makes `.omp-home` only where nothing is (`mkdir` fails on anything there,
-    a link included), and makes the homes and the copies through file
+    a link included), and makes the home and the copies through file
     descriptors of the directories it has just made: until the chown the slot
     cannot write into them, and moving them does not move where root writes.
     When anything is at `.omp-home`, root creates and changes nothing there,
     so a workspace keeps the model configuration copied when it was made;
-    when a slot has deleted it, the next provisioning makes it again.
+    when a slot has deleted it, the next provisioning makes it again. A profile
+    omp refuses raises (`_omp_agent_dir`) before anything is made, so the next
+    provisioning after the fix copies the right files.
     """
+    if os.path.lexists(ws_root / _WORKSPACE_HOME_ROOT):
+        return
+    source = _omp_agent_dir()
     ws_fd = os.open(ws_root, os.O_RDONLY | os.O_DIRECTORY)
     try:
         try:
-            os.mkdir(_WORKSPACE_HOMES, 0o700, dir_fd=ws_fd)
+            os.mkdir(_WORKSPACE_HOME_ROOT, 0o700, dir_fd=ws_fd)
         except FileExistsError:
             return
-        homes_fd = os.open(_WORKSPACE_HOMES, _OPEN_DIR_NOFOLLOW, dir_fd=ws_fd)
+        root_fd = os.open(_WORKSPACE_HOME_ROOT, _OPEN_DIR_NOFOLLOW, dir_fd=ws_fd)
     finally:
         os.close(ws_fd)
     try:
-        if os.fstat(homes_fd).st_uid != os.geteuid():
+        if os.fstat(root_fd).st_uid != os.geteuid():
             # Not the directory just made: the slot put its own there.
             return
-        os.mkdir("repo", 0o700, dir_fd=homes_fd)
-        agent_dir_fd = _make_dirs(homes_fd, Path("agent", ".omp", "agent"))
+        agent_dir_fd = _make_dirs(root_fd, Path("agent", ".omp", "agent"))
         try:
-            source = _omp_agent_dir()
             for name in _OMP_MODELS_CONFIG_FILES:
                 _copy_regular_file(source / name, name, agent_dir_fd)
         finally:
             os.close(agent_dir_fd)
     finally:
-        os.close(homes_fd)
+        os.close(root_fd)
 
 
 def _provision_runtime_dirs(ws_root: Path) -> None:
@@ -743,12 +732,11 @@ def _provision_runtime_dirs(ws_root: Path) -> None:
 
     Runs immediately before ``_chown_workspace`` so the recursive chown sweep
     picks up ``.omp-tmp``, the per-workspace XDG tree and, when there is no
-    agent home, the agent's and the repo commands' own homes
-    (``_provision_workspace_homes``; nothing else makes them). Without this,
-    ``_prepare_slot_runtime_env`` would create the tmp and XDG dirs later from
-    the orchestrator process — leaving root-owned cache roots that
-    bun/biome/cargo cannot chmod/utime, the original source of the recurring
-    permission failures.
+    agent home, the workspace home (``_provision_workspace_home``; nothing
+    else makes it). Without this, ``_prepare_slot_runtime_env`` would create
+    the tmp and XDG dirs later from the orchestrator process — leaving
+    root-owned cache roots that bun/biome/cargo cannot chmod/utime, the
+    original source of the recurring permission failures.
 
     Symlink-safe on ``.omp-tmp`` (replaces a planted non-directory in place).
     """
@@ -769,8 +757,8 @@ def _provision_runtime_dirs(ws_root: Path) -> None:
         (base / "omp").mkdir(parents=True, exist_ok=True)
     (xdg_root / "config").mkdir(parents=True, exist_ok=True)
     (xdg_root / "cache" / "bun-install").mkdir(parents=True, exist_ok=True)
-    if not _AGENT_HOME.is_dir():
-        _provision_workspace_homes(ws_root)
+    if _agent_home() is None:
+        _provision_workspace_home(ws_root)
 
 
 def _grant_group_bits(path: Path, *, gid: int, bits: int) -> None:

@@ -166,7 +166,6 @@ def inherited_git_config(request: pytest.FixtureRequest, git_config: GitConfigSe
 
 @pytest.fixture(
     params=[
-        "series",
         "parameters",
         "home-gitconfig",
         "GIT_CONFIG_GLOBAL",
@@ -180,10 +179,11 @@ def operator_config_channel(request: pytest.FixtureRequest, monkeypatch: pytest.
 
     robomp runs with an operator's HOME and, as a deployed robomp does, no
     `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM` or `XDG_CONFIG_HOME` of its own;
-    each channel then adds the config where it puts it: `GIT_CONFIG_COUNT`/
-    `KEY_0`/`VALUE_0`, `GIT_CONFIG_PARAMETERS` (as `git -c` exports it),
-    `$HOME/.gitconfig`, a `GIT_CONFIG_GLOBAL` file, `$XDG_CONFIG_HOME/git/config`,
-    `$HOME/.config/git/config`, or a `GIT_CONFIG_SYSTEM` file.
+    each channel then adds the config where it puts it: `GIT_CONFIG_PARAMETERS`
+    (as `git -c` exports it), `$HOME/.gitconfig`, a `GIT_CONFIG_GLOBAL` file,
+    `$XDG_CONFIG_HOME/git/config`, `$HOME/.config/git/config`, or a
+    `GIT_CONFIG_SYSTEM` file. robomp's own `GIT_CONFIG_*` series is
+    `inherited_git_config`'s.
     """
     channel = request.param
     home = tmp_path / "operator-home"
@@ -198,11 +198,7 @@ def operator_config_channel(request: pytest.FixtureRequest, monkeypatch: pytest.
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(_CREDENTIAL_INCLUDE, encoding="utf-8")
 
-    if channel == "series":
-        monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
-        monkeypatch.setenv("GIT_CONFIG_KEY_0", "include.path")
-        monkeypatch.setenv("GIT_CONFIG_VALUE_0", str(credentials))
-    elif channel == "parameters":
+    if channel == "parameters":
         monkeypatch.setenv("GIT_CONFIG_PARAMETERS", f"'include.path'='{credentials}'")
     elif channel == "home-gitconfig":
         plant(home / ".gitconfig")
@@ -259,7 +255,7 @@ def operator_omp(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     do the config roots and HOME, with a broker token and a `.netrc`. A
     `.foo` config root holds a `models.yml` too. Returns the operator's HOME.
     """
-    monkeypatch.setattr("robomp.sandbox._AGENT_HOME", tmp_path / "missing-agent-home")
+    monkeypatch.setattr("robomp.git_ops._AGENT_HOME", tmp_path / "missing-agent-home")
     home = tmp_path / "operator-home"
     monkeypatch.setenv("HOME", str(home))
     for name in ("PI_CONFIG_DIR", "OMP_PROFILE", "PI_PROFILE", "PI_CODING_AGENT_DIR", "PI_CONFIG_FILES"):

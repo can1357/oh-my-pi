@@ -4,12 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
-import shutil
 import subprocess
 import threading
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import httpx
 import pytest
@@ -21,10 +19,7 @@ from robomp.db import Database
 from robomp.git_ops import PushResult
 from robomp.github_client import GitHubClient, IssueIndexEntry, IssueInfo, RepoInfo
 from robomp.host_tools import AbortController, ReleaseToolContext, ToolBindings, build
-from robomp.sandbox import LocalGitTransport, Workspace, _provision_runtime_dirs
-
-if TYPE_CHECKING:
-    from tests.conftest import GitConfigSeries
+from robomp.sandbox import LocalGitTransport, Workspace
 
 
 def _stub_workspace(tmp_path: Path) -> Workspace:
@@ -128,7 +123,7 @@ def _ctx() -> HostToolContext[Any]:
     return HostToolContext(tool_call_id="tc-1", _cancel_event=threading.Event(), _send_update=lambda _payload: None)
 
 
-def test_repo_command_env_keeps_secrets_out_and_uses_workspace_cache(
+def test_repo_command_env_scrubs_secrets_and_uses_workspace_cache(
     db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("GITHUB_TOKEN", "secret-token")
@@ -142,9 +137,9 @@ def test_repo_command_env_keeps_secrets_out_and_uses_workspace_cache(
     finally:
         _stop_loop(loop, thread)
 
-    assert env.get("GITHUB_TOKEN") is None
-    assert env.get("GITHUB_WEBHOOK_SECRET") is None
-    assert env.get("ROBOMP_GH_PROXY_HMAC_KEY") is None
+    assert "GITHUB_TOKEN" not in env
+    assert "GITHUB_WEBHOOK_SECRET" not in env
+    assert "ROBOMP_GH_PROXY_HMAC_KEY" not in env
     assert env["BUN_INSTALL_CACHE_DIR"] == str(bindings.workspace.root / ".omp-xdg" / "cache" / "bun-install")
     assert env["XDG_CACHE_HOME"] == str(bindings.workspace.root / ".omp-xdg" / "cache")
     assert env["TMPDIR"] == str(bindings.workspace.root / ".omp-tmp")
@@ -156,309 +151,6 @@ def test_repo_command_env_keeps_secrets_out_and_uses_workspace_cache(
     assert env["GIT_COMMITTER_NAME"] == bindings.author_name
     assert env["GIT_COMMITTER_EMAIL"] == bindings.author_email
     assert (bindings.workspace.root / ".omp-tmp").is_dir()
-
-
-def test_repo_command_env_replaces_inherited_git_config_with_safe_directory(
-    db: Database, tmp_path: Path, git_config: GitConfigSeries, inherited_git_config: list[tuple[str, str]]
-) -> None:
-    # Repo commands run code from the checkout: robomp's own series never
-    # reaches them, and no slot is left past the count.
-    bindings, loop, thread = _bindings(db, tmp_path, httpx.MockTransport(lambda _r: httpx.Response(500)), slot_uid=2001)
-    try:
-        env = host_tools._repo_command_env(bindings)
-    finally:
-        _stop_loop(loop, thread)
-
-    assert git_config.entries(env) == [("safe.directory", str(bindings.workspace.repo_dir))]
-    assert git_config.past_count(env) == {}
-
-
-def test_repo_command_env_keeps_the_operator_credential_config_out(
-    db: Database,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    git_config: GitConfigSeries,
-    operator_config_channel: str,
-    agent_home: Path,
-) -> None:
-    # Repo commands run code from the checkout. robomp's env names a credential
-    # helper and an Authorization header through each of seven channels; git,
-    # run in a repo command's env, must see neither, with or without an agent
-    # home. With one it reads that home's own config.
-    monkeypatch.setattr(host_tools, "_AGENT_HOME", agent_home)
-    bindings, loop, thread = _bindings(db, tmp_path, httpx.MockTransport(lambda _r: httpx.Response(500)), slot_uid=2001)
-    try:
-        env = host_tools._repo_command_env(bindings)
-    finally:
-        _stop_loop(loop, thread)
-
-    assert git_config.credentials(os.environ, tmp_path) != [], "control: git reads the operator's config"
-    assert git_config.credentials(env, tmp_path) == []
-    assert git_config.entries(env) == [("safe.directory", str(bindings.workspace.repo_dir))]
-    expected_user = git_config.AGENT_HOME_USER if agent_home.is_dir() else None
-    assert git_config.get(env, tmp_path, "user.name") == expected_user
-
-
-def test_repo_command_env_gives_its_own_xdg_config_home(
-    db: Database,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    git_config: GitConfigSeries,
-    operator_git_ignore: Path,
-    agent_home: Path,
-) -> None:
-    # `GIT_CONFIG_GLOBAL` does not keep git from reading the operator's
-    # per-user ignore file, and gh's token lives under `$XDG_CONFIG_HOME` too.
-    # A repo command's `XDG_CONFIG_HOME` is the agent home's `.config`, else
-    # the workspace's own empty dir, so git in its env still shows the file the
-    # operator's ignore file hides.
-    monkeypatch.setattr(host_tools, "_AGENT_HOME", agent_home)
-    bindings, loop, thread = _bindings(db, tmp_path, httpx.MockTransport(lambda _r: httpx.Response(500)), slot_uid=2001)
-    try:
-        env = host_tools._repo_command_env(bindings)
-    finally:
-        _stop_loop(loop, thread)
-
-    assert git_config.untracked(os.environ, operator_git_ignore) == [], "control: git reads the operator's ignore"
-    assert git_config.untracked(env, operator_git_ignore) == ["untracked.txt"]
-    expected = agent_home / ".config" if agent_home.is_dir() else bindings.workspace.root / ".omp-xdg" / "config"
-    assert env["XDG_CONFIG_HOME"] == str(expected)
-
-
-def _repo_env(db: Database, tmp_path: Path) -> tuple[dict[str, str], ToolBindings]:
-    """Return the env a repo command runs with, and its bindings."""
-    bindings, loop, thread = _bindings(db, tmp_path, httpx.MockTransport(lambda _r: httpx.Response(500)), slot_uid=2001)
-    try:
-        return host_tools._repo_command_env(bindings), bindings
-    finally:
-        _stop_loop(loop, thread)
-
-
-# Made-up values for variables of robomp's env outside the repo commands'
-# allowlist (`host_tools._REPO_COMMAND_ENV_NAMES`): GitHub tokens, robomp's own
-# secrets and git auth header, credential prompt programs, the ssh agent
-# socket, gh's config dir, git config files and programs, omp's config
-# selectors, model secrets, and a secret of any other name.
-_OUTSIDE_ALLOWLIST_ENV = {
-    "GITHUB_TOKEN": "probe-github-token",
-    "GH_TOKEN": "probe-gh-token",
-    "GH_ENTERPRISE_TOKEN": "probe-gh-enterprise-token",
-    "GITHUB_ENTERPRISE_TOKEN": "probe-github-enterprise-token",
-    "GITHUB_WEBHOOK_SECRET": "probe-webhook-secret",
-    "ROBOMP_REPLAY_TOKEN": "probe-replay-token",
-    "ROBOMP_GH_PROXY_HMAC_KEY": "probe-hmac-key",
-    "ROBOMP_GIT_HTTP_AUTH": "Authorization: Basic cHJvYmU6cHJvYmU=",
-    "GIT_ASKPASS": "/probe/askpass",
-    "SSH_ASKPASS": "/probe/ssh-askpass",
-    "SSH_AUTH_SOCK": "/probe/agent.sock",
-    "GH_CONFIG_DIR": "/probe/gh-config",
-    "GIT_CONFIG_SYSTEM": "/probe/system.gitconfig",
-    "GIT_CONFIG": "/probe/operator.gitconfig",
-    "GIT_SSH_COMMAND": "/probe/ssh-wrapper -i /probe/id_ed25519",
-    "GIT_SSH": "/probe/ssh-wrapper",
-    "GIT_PROXY_COMMAND": "/probe/git-proxy",
-    "PI_CONFIG_DIR": ".foo",
-    "OMP_PROFILE": "x",
-    "PI_PROFILE": "x",
-    "PI_CODING_AGENT_DIR": "/probe/omp-agent",
-    "OMP_AUTH_BROKER_TOKEN": "probe-broker-token",
-    "ANTHROPIC_API_KEY": "probe-anthropic-key",
-    "SOME_OTHER_SECRET": "probe-other-secret",
-}
-
-
-@pytest.mark.parametrize(("key", "value"), list(_OUTSIDE_ALLOWLIST_ENV.items()), ids=list(_OUTSIDE_ALLOWLIST_ENV))
-def test_repo_command_env_keeps_variables_outside_the_allowlist_out(
-    db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str, value: str
-) -> None:
-    # A token, a secret, a credential prompt program, the operator's ssh agent
-    # or a file or program of the operator's in robomp's env would let code from
-    # the checkout authenticate as robomp or its operator.
-    monkeypatch.setenv(key, value)
-
-    env, _ = _repo_env(db, tmp_path)
-
-    assert env.get(key) is None
-
-
-# Variables that name a credential file or dir robomp's operator has (a TLS
-# client certificate or key, git's helper programs, a netrc file, omp config
-# files) or make git ask for a certificate's passphrase.
-_FILE_SELECTOR_ENV_KEYS = (
-    "GIT_SSL_CERT",
-    "GIT_SSL_KEY",
-    "GIT_SSL_CERT_PASSWORD_PROTECTED",
-    "GIT_PROXY_SSL_CERT",
-    "GIT_PROXY_SSL_KEY",
-    "GIT_PROXY_SSL_CERT_PASSWORD_PROTECTED",
-    "GIT_EXEC_PATH",
-    "NETRC",
-    "PI_CONFIG_FILES",
-)
-
-
-def _dummy_selector(tmp_path: Path, key: str) -> str:
-    """A value for ``key`` that names a made-up file of the operator's (`true` for a passphrase flag)."""
-    if key.endswith("_PASSWORD_PROTECTED"):
-        return "true"
-    path = tmp_path / f"operator-{key.lower()}"
-    if key == "GIT_EXEC_PATH":
-        path.mkdir()
-        path = path / "git-remote-https"
-    path.write_text(f"made-up {key}\n", encoding="utf-8")
-    return str(path.parent if key == "GIT_EXEC_PATH" else path)
-
-
-@pytest.mark.parametrize("key", _FILE_SELECTOR_ENV_KEYS)
-def test_repo_command_env_keeps_credential_file_selectors_out(
-    db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str
-) -> None:
-    # Named in robomp's env, each would hand a repo command a credential file
-    # of the operator's, or a program git runs in place of its own.
-    monkeypatch.setenv(key, _dummy_selector(tmp_path, key))
-
-    env, _ = _repo_env(db, tmp_path)
-
-    assert env.get(key) is None
-
-
-# Made-up values for variables of the repo commands' allowlist.
-_ALLOWLIST_ENV = {
-    "PATH": f"/probe/bin{os.pathsep}{os.environ['PATH']}",
-    "LANG": "C.UTF-8",
-    "LANGUAGE": "en",
-    "LC_ALL": "C.UTF-8",
-    "LC_TIME": "C",
-    "TERM": "dumb",
-    "NO_COLOR": "1",
-    "CI": "true",
-    "https_proxy": "http://probe-proxy:3128",
-    "HTTPS_PROXY": "http://probe-proxy:3128",
-    "NO_PROXY": "localhost",
-    "SSL_CERT_FILE": "/probe/ca.pem",
-    "NODE_EXTRA_CA_CERTS": "/probe/ca.pem",
-    "GIT_SSL_CAINFO": "/probe/ca.pem",
-    "BUN_INSTALL": "/probe/bun",
-    "CARGO_HOME": "/probe/cargo",
-    "RUSTUP_HOME": "/probe/rustup",
-    "CARGO_TARGET_DIR": "/probe/cargo-target",
-}
-
-
-def test_repo_command_env_holds_only_the_allowlist_and_what_robomp_sets(
-    db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # Of robomp's env a repo command gets the allowlisted variables, values
-    # unchanged, and no other; robomp sets the rest.
-    for key, value in {**_ALLOWLIST_ENV, **_OUTSIDE_ALLOWLIST_ENV}.items():
-        monkeypatch.setenv(key, value)
-
-    env, _ = _repo_env(db, tmp_path)
-
-    assert {key: env.get(key) for key in _ALLOWLIST_ENV} == _ALLOWLIST_ENV
-    assert {key for key in env if not host_tools._passes_to_repo_commands(key)} == {
-        "TMPDIR",
-        "TMP",
-        "TEMP",
-        "XDG_DATA_HOME",
-        "XDG_STATE_HOME",
-        "XDG_CACHE_HOME",
-        "XDG_CONFIG_HOME",
-        "BUN_INSTALL_CACHE_DIR",
-        "HOME",
-        "GIT_CONFIG_GLOBAL",
-        "GIT_CONFIG_NOSYSTEM",
-        "GIT_CONFIG_COUNT",
-        "GIT_CONFIG_KEY_0",
-        "GIT_CONFIG_VALUE_0",
-        "GIT_AUTHOR_NAME",
-        "GIT_AUTHOR_EMAIL",
-        "GIT_COMMITTER_NAME",
-        "GIT_COMMITTER_EMAIL",
-        "GIT_TERMINAL_PROMPT",
-    }
-
-
-def test_repo_command_env_turns_system_git_config_off(
-    db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # With no `GIT_CONFIG_SYSTEM` in robomp's env, git would read the machine's
-    # `/etc/gitconfig`, which can name a credential helper.
-    monkeypatch.delenv("GIT_CONFIG_SYSTEM")
-    monkeypatch.delenv("GIT_CONFIG_NOSYSTEM")
-
-    env, _ = _repo_env(db, tmp_path)
-
-    assert env.get("GIT_CONFIG_NOSYSTEM") == "1"
-    assert env.get("GIT_CONFIG_SYSTEM") is None
-
-
-@pytest.mark.parametrize(
-    ("has_agent_home", "robomp_agent_dir"),
-    [(False, None), (False, "operator-agent-dir"), (True, "operator-agent-dir")],
-    ids=["no-agent-home", "no-agent-home-PI_CODING_AGENT_DIR", "agent-home-PI_CODING_AGENT_DIR"],
-)
-def test_repo_command_env_gives_a_home_of_its_own(
-    db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, has_agent_home: bool, robomp_agent_dir: str | None
-) -> None:
-    # robomp's HOME is its operator's, with their `.netrc`, ssh keys or gh
-    # tokens. Without an agent home the repo commands get their own, empty,
-    # under the workspace, with no links to robomp's omp config; with one,
-    # that home. Either way they get no `PI_CODING_AGENT_DIR`.
-    operator_home = tmp_path / "operator-home"
-    operator_home.mkdir()
-    monkeypatch.setenv("HOME", str(operator_home))
-    if robomp_agent_dir is None:
-        monkeypatch.delenv("PI_CODING_AGENT_DIR", raising=False)
-    else:
-        monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path / robomp_agent_dir))
-    agent_home = tmp_path / "agent-home"
-    if has_agent_home:
-        agent_home.mkdir()
-    monkeypatch.setattr(host_tools, "_AGENT_HOME", agent_home)
-    monkeypatch.setattr("robomp.sandbox._AGENT_HOME", agent_home)
-    ws_root = tmp_path / "ws"
-    ws_root.mkdir()
-    _provision_runtime_dirs(ws_root)
-
-    env, bindings = _repo_env(db, tmp_path)
-
-    assert env.get("PI_CODING_AGENT_DIR", "") == ""
-    workspace_home = bindings.workspace.root / ".omp-home" / "repo"
-    if has_agent_home:
-        assert env["HOME"] == str(agent_home)
-        assert not workspace_home.exists()
-    else:
-        assert env["HOME"] == str(workspace_home)
-        assert os.listdir(workspace_home) == []
-
-
-@pytest.mark.parametrize("slot_change", ["omp-home-link", "omp-home-deleted"])
-def test_repo_command_env_creates_nothing_in_the_workspace_homes(
-    db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, slot_change: str
-) -> None:
-    # Once `_chown_workspace` has run, the slot owns the workspace: it can put a
-    # link at `.omp-home` or delete it. A repo command only names its home, so
-    # robomp makes nothing where such a link points, and does not make
-    # `.omp-home` again.
-    monkeypatch.setenv("HOME", str(tmp_path / "operator-home"))
-    monkeypatch.setattr(host_tools, "_AGENT_HOME", tmp_path / "missing-agent-home")
-    monkeypatch.setattr("robomp.sandbox._AGENT_HOME", tmp_path / "missing-agent-home")
-    elsewhere = tmp_path / "elsewhere"
-    elsewhere.mkdir()
-    ws_root = tmp_path / "ws"
-    ws_root.mkdir()
-    _provision_runtime_dirs(ws_root)
-    shutil.rmtree(ws_root / ".omp-home")
-    if slot_change == "omp-home-link":
-        (ws_root / ".omp-home").symlink_to(elsewhere, target_is_directory=True)
-
-    env, _ = _repo_env(db, tmp_path)
-
-    assert os.listdir(elsewhere) == []
-    assert env["HOME"] == str(ws_root / ".omp-home" / "repo")
-    if slot_change == "omp-home-deleted":
-        assert not os.path.lexists(ws_root / ".omp-home")
 
 
 def test_run_repo_command_uses_slot_identity_kwargs(

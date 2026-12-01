@@ -27,8 +27,9 @@ from robomp.db import Database, IssueState, issue_key
 from robomp.git_ops import (
     GitCommandError,
     HeadDriftError,
-    _append_safe_directory,
+    _agent_home,
     _operator_config_overlay,
+    _safe_directory_overlay,
 )
 from robomp.github_backend import GitHubBackend
 from robomp.github_client import GitHubError, IssueInfo, PullRequestFileInfo, RepoInfo
@@ -52,16 +53,24 @@ _PRE_PR_CHECK_COMMAND = ("bun", "check")
 _PRE_PR_TEST_COMMAND = ("bun", "run", "test")
 _BUN_INSTALL_COMMAND = ("bun", "install", "--frozen-lockfile", "--ignore-scripts")
 _BUN_INSTALL_TIMEOUT_SECONDS = 300.0
-# The variables of robomp's env that a repo command (`bun install`, `bun run
-# fix`, `bun check`, `bun run test` and the formatters and cargo runs they
-# start, local git) gets; it gets no other, so no credential of robomp's or its
-# operator's, a model key included, reaches code from the checkout whatever its
-# name. A repo command that needs another variable needs it added here. An
-# entry ending in `*` takes every name it starts. `_repo_command_env` sets the
-# rest itself.
-_REPO_COMMAND_ENV_NAMES: tuple[str, ...] = (
-    # Where `bun`, `git`, `cargo` and the tools they start are found.
+_NEEDS_INFO_LABEL = "needs-info"
+# The variables of robomp's env that the agent and the repo commands (`bun
+# install`, `bun run fix`, `bun check`, `bun run test` and the formatters and
+# cargo runs they start, local git) get. `_launch_env` removes every other name
+# from both, so no credential of robomp's or its operator's reaches code from
+# the checkout whatever its name; the agent also gets the names
+# `ROBOMP_AGENT_ENV` lists, its model credentials. A launch that needs another
+# variable needs it added here. An entry ending in `*` takes every name it
+# starts.
+_LAUNCH_ENV_NAMES: tuple[str, ...] = (
+    # Where `omp`, `bun`, `git`, `cargo` and the tools they start are found.
     "PATH",
+    # The pi checkout the image's `omp` shim runs the coding agent from
+    # (`/usr/local/bin/omp` in the root Dockerfile).
+    "PI_ROOT",
+    # The shell tools start for a command line, and the time zone they print.
+    "SHELL",
+    "TZ",
     # How tools read and print text: the locale, the terminal, colour.
     "LANG",
     "LANGUAGE",
@@ -70,8 +79,9 @@ _REPO_COMMAND_ENV_NAMES: tuple[str, ...] = (
     "NO_COLOR",
     # CI mode, which test runners such as omp's `scripts/ci-test-ts.ts` read.
     "CI",
-    # The proxy robomp reaches the network through; `bun install` needs it
-    # too, credentials in a proxy URL included.
+    # The proxy robomp reaches the network through: the agent reaches its model
+    # and `bun install` its registry through it, credentials in a proxy URL
+    # included.
     "http_proxy",
     "https_proxy",
     "all_proxy",
@@ -99,8 +109,6 @@ _REPO_COMMAND_ENV_NAMES: tuple[str, ...] = (
     "RUSTUP_HOME",
     "CARGO_TARGET_DIR",
 )
-_NEEDS_INFO_LABEL = "needs-info"
-_AGENT_HOME = Path("/srv/agent-home")
 _PRE_PR_FIX_TIMEOUT_SECONDS = 600.0
 _PRE_PR_CHECK_TIMEOUT_SECONDS = 600.0
 _PRE_PR_CHECK_MAX_OUTPUT = 12_000
@@ -286,37 +294,45 @@ def _git_identity_env(author_name: str, author_email: str) -> dict[str, str]:
     }
 
 
-def _passes_to_repo_commands(name: str) -> bool:
-    """Whether `_REPO_COMMAND_ENV_NAMES` lets robomp's variable ``name`` reach a repo command."""
-    return any(
-        name.startswith(entry[:-1]) if entry.endswith("*") else name == entry for entry in _REPO_COMMAND_ENV_NAMES
-    )
+def _passes_to_launches(name: str) -> bool:
+    """Whether `_LAUNCH_ENV_NAMES` lets robomp's variable ``name`` reach the agent and the repo commands."""
+    return any(name.startswith(entry[:-1]) if entry.endswith("*") else name == entry for entry in _LAUNCH_ENV_NAMES)
+
+
+def _launch_env(
+    workspace: Workspace,
+    slot_uid: int | None,
+    author_name: str,
+    author_email: str,
+    *,
+    agent_env_names: tuple[str, ...] = (),
+) -> dict[str, str | None]:
+    """The overlay on robomp's env that a launch starts with; None removes a variable.
+
+    Of robomp's env a launch keeps `_LAUNCH_ENV_NAMES` and ``agent_env_names`` (the agent's model credentials,
+    `ROBOMP_AGENT_ENV`); robomp sets the workspace's temp and XDG dirs, one HOME (`_agent_home()`, else
+    `_workspace_home`) with none of the operator's git config files or programs, `safe.directory` as the only numbered
+    git config entry, and its git identity. The agent launch and the repo commands differ only in those credentials.
+    """
+    keep = set(agent_env_names)
+    env: dict[str, str | None] = {name: None for name in os.environ if not (_passes_to_launches(name) or name in keep)}
+    env.update(_prepare_slot_runtime_env(workspace, slot_uid))
+    agent_home = _agent_home()
+    home = agent_home if agent_home is not None else _workspace_home(workspace.root)
+    env.update(_operator_config_overlay(os.environ, home, agent_home=agent_home is not None))
+    env.update(_safe_directory_overlay(os.environ, workspace.repo_dir))
+    env.update(_git_identity_env(author_name, author_email))
+    return env
 
 
 def _repo_command_env(bindings: ToolBindings) -> dict[str, str]:
-    """Environment for repo-owned commands (`bun`, formatter, local git).
+    """Environment for repo-owned commands (`bun`, formatter, local git): `_launch_env` without model credentials.
 
-    These commands execute code from the checked-out repository, so they get
-    only the variables of robomp's env that `_REPO_COMMAND_ENV_NAMES` names,
-    and those robomp sets here:
-
-    - the agent's `TMPDIR`/`TMP`/`TEMP`, `XDG_*` dirs and bun install cache
-      (`_prepare_slot_runtime_env`), so host-side pre-publish gates validate
-      the machine the agent saw;
-    - the agent home as HOME, else their own empty home under the workspace
-      (`_workspace_home`, with none of the agent's model configuration), its
-      `.gitconfig` as git's global config, and no system config
-      (`_operator_config_overlay`);
-    - `safe.directory` for the repo as the only numbered git config entry,
-      robomp's git identity, and `GIT_TERMINAL_PROMPT=0`.
+    The agent runs the same commands in its `bash` with the same base, so host-side pre-publish gates validate the
+    machine the agent saw; code from the checkout needs no model key. Git gets no terminal prompt.
     """
-    env = {name: value for name, value in os.environ.items() if _passes_to_repo_commands(name)}
-    env.update(_prepare_slot_runtime_env(bindings.workspace, bindings.slot_uid))
-    agent_home = _AGENT_HOME if _AGENT_HOME.is_dir() else None
-    home = agent_home if agent_home is not None else _workspace_home(bindings.workspace.root, "repo")
-    env.update(_operator_config_overlay(env, home, agent_home=agent_home is not None))
-    _append_safe_directory(env, bindings.workspace.repo_dir)
-    env.update(_git_identity_env(bindings.author_name, bindings.author_email))
+    overlay = _launch_env(bindings.workspace, bindings.slot_uid, bindings.author_name, bindings.author_email)
+    env = {name: value for name, value in {**os.environ, **overlay}.items() if value is not None}
     env["GIT_TERMINAL_PROMPT"] = "0"
     return env
 
