@@ -73,6 +73,7 @@
 
 ### Fixed
 
+- Directory listings from `read` show the size, socket/FIFO type and age of entries modified in the last second, which previously appeared bare
 - In VS Code's integrated terminal, the terminal title no longer animates while omp works, so clicking another terminal's close button closes it on the first click ([#21270](https://github.com/can1357/oh-my-pi/pull/21270) by [@yusufgngor](https://github.com/yusufgngor))
 - Esc in the composer cancels an extension's `formDialog`/`askDialog` opened while no turn runs (from a slash command or `agent_end` handler), instead of leaving it open until its Cancel is clicked ([#21272](https://github.com/can1357/oh-my-pi/issues/21272))
 - An image pasted after sending a message with the follow-up key no longer shows up next to the sent message's image under the same `#N` chip ([#21267](https://github.com/can1357/oh-my-pi/issues/21267))
