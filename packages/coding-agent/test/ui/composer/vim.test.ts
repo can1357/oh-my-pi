@@ -416,13 +416,26 @@ describe("composer Vim mode", () => {
 		editor.onYank = text => yanked.push(text);
 		check(editor, ["dw", "beta"]);
 		expect(yanked).toEqual(["alfa "]);
+		const quoted = vimEditor("alfa beta");
+		quoted.onYank = text => yanked.push(text);
+		check(quoted, ['""dw', "beta"]);
+		expect(yanked).toEqual(["alfa ", "alfa "]);
 		const named = vimEditor("alfa beta");
 		named.onYank = text => yanked.push(text);
 		check(named, ['"adw', "beta"]);
 		const hole = vimEditor("alfa beta");
 		hole.onYank = text => yanked.push(text);
 		check(hole, ['"_dw', "beta"]);
-		expect(yanked).toEqual(["alfa "]);
+		expect(yanked).toEqual(["alfa ", "alfa "]);
+	});
+
+	it("reports yanks and unnamed writes to onYank with their kind", () => {
+		const kinds: string[] = [];
+		const editor = vimEditor("alfa beta");
+		editor.onYank = (_text, _register, _payload, kind) => kinds.push(kind);
+		check(editor, ["yw", "alfa beta"]);
+		check(editor, ["dw", "beta"]);
+		expect(kinds).toEqual(["yank", "delete"]);
 	});
 
 	describe("join and indent", () => {

@@ -473,10 +473,10 @@ export class Composer {
 	 */
 	onSubmit: ((text: string, richText: readonly RichTextPart[]) => void) | undefined;
 	/**
-	 * Receives every Vim yank, and anything stored into `"+`/`"*` (`register`), for the system
-	 * clipboard; linewise text ends in a newline.
+	 * Receives every Vim yank and unnamed delete, plus any write to `"+`/`"*`, for the system clipboard.
+	 * `kind` distinguishes yanks from deletes; linewise text ends in a newline.
 	 */
-	onYank: ((text: string, register: string | undefined, payload?: ComposerClipboard) => void) | undefined;
+	onYank: ((text: string, register: string | undefined, payload: ComposerClipboard | undefined, kind: "yank" | "delete") => void) | undefined;
 	/** Reads the system clipboard for Vim's `"+p`/`"*p`; without it they put the last `"+y`. */
 	readClipboard: (() => Promise<string>) | undefined;
 	readRichClipboard: (() => Promise<ComposerClipboard | undefined>) | undefined;
@@ -565,7 +565,7 @@ export class Composer {
 			get commandLine() {
 				return composer.#autocomplete ? () => composer.#typeCommandSlash() : undefined;
 			},
-			onYank: (text, register, payload) => this.onYank?.(text, register, payload),
+			onYank: (text, register, payload, kind) => this.onYank?.(text, register, payload, kind),
 			get readRichClipboard() {
 				return composer.readRichClipboard;
 			},

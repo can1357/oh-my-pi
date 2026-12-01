@@ -155,11 +155,11 @@ export interface VimEditorHost {
 	/** `:` on an empty prompt: start a slash command (type `/` so the command menu opens); without it `:` does nothing. */
 	commandLine?(): void;
 	/**
-	 * Every yank, every unnamed write (plain deletes, `c`/`s` changes, Visual `d`/`p`), and anything stored
-	 * into `"+`/`"*` (`register`), for the system clipboard; linewise text ends in a newline. The host decides
-	 * whether an unnamed write is copied.
+	 * Every yank and every unnamed write (plain deletes, `c`/`s` changes, Visual `d`/`p`), reported as `kind`,
+	 * and anything stored into `"+`/`"*` (`register`), for the system clipboard; linewise text ends in a newline.
+	 * The host decides which kinds are copied.
 	 */
-	onYank?(text: string, register: string | undefined, payload?: ComposerClipboard): void;
+	onYank?(text: string, register: string | undefined, payload: ComposerClipboard | undefined, kind: "yank" | "delete"): void;
 	readRichClipboard?(): Promise<ComposerClipboard | undefined>;
 	/** Reads the system clipboard for `"+p`/`"*p`; without it they put the last `"+y`. */
 	readClipboard?(): Promise<string>;
@@ -1253,8 +1253,9 @@ export class VimEditor {
 	/**
 	 * Store a yank or delete the way Vim does: `"x` into that register (`"X` appends), `"_` nowhere,
 	 * otherwise yanks into `"0` and deletes into `"1`–`"9` (whole lines or several) or `"-` (within a
-	 * line). The unnamed register always follows. Yanks, unnamed writes (plain deletes, `c`/`s`, Visual
-	 * `p`), and anything stored into `"+`/`"*` go to the host's `onYank`; named deletes do not.
+	 * line). The unnamed register (`""` or none) always follows. Yanks and unnamed writes (plain deletes, `c`/`s`,
+	 * Visual `p`) go to the host's `onYank` as `"yank"` or `"delete"`; anything stored into `"+`/`"*` goes too; named
+	 * deletes do not.
 	 */
 	#writeRegister(
 		text: string,
@@ -1264,12 +1265,13 @@ export class VimEditor {
 		payload?: ComposerClipboard,
 	): void {
 		if (name === "_") return;
-		if (yank || name === undefined || name === "+" || name === "*") {
+		if (yank || name === undefined || name === '"' || name === "+" || name === "*") {
 			const plain = payload ? richTextToPlainCopy(payload.richText) : text;
 			this.#host.onYank?.(
 				linewise ? `${plain}\n` : plain,
-				name,
+				name === '"' ? undefined : name,
 				payload && linewise ? { ...payload, richText: [...payload.richText, "\n"] } : payload,
+				yank ? "yank" : "delete",
 			);
 		}
 		let entry: Register = { text, linewise, payload };

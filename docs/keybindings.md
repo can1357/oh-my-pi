@@ -201,7 +201,7 @@ Yanks and deletes fill registers the way Vim's do. An unnamed `p` puts the lates
 
 Text killed in Insert mode (`Ctrl+K`, `Ctrl+W`) is what an unnamed `p` puts until Vim stores something newer, and Vim's yanks and deletes stay on the kill ring for `Ctrl+Y`.
 
-Only `"+y` and `"*y` copy to the system clipboard, as in Vim. Turn on **Vim Yanks and Deletes Copy to Clipboard** (`tui.vimYankToClipboard: true`) to make every yank copy there too, and to also copy every unnamed delete, change and Visual put, as in Vim with `clipboard=unnamed`. Named deletes (`"ad`) and the black hole (`"_`) never copy.
+Only `"+y` and `"*y` copy to the system clipboard, as in Vim. Turn on **Vim Yanks Copy to Clipboard** (`tui.vimYankToClipboard: true`) to make every yank copy there too. Turn on **Vim Deletes Copy to Clipboard** (`tui.vimDeleteToClipboard: true`) to also copy every unnamed delete, change and Visual put, as in Vim with `clipboard=unnamed`. Named deletes (`"ad`) and the black hole (`"_`) never copy.
 
 A selection that would cut through an attachment chip such as `📷 #1` or `📄 #2` takes the whole chip with it, so a delete can never leave a corrupt fragment behind.
 

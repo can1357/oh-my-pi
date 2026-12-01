@@ -374,6 +374,7 @@ import {
 	cfgTuiVimModeDisplay,
 	cfgTuiVimShowCommand,
 	cfgTuiVimStartMode,
+	cfgTuiVimDeleteToClipboard,
 	cfgTuiVimYankToClipboard,
 	cfgCompletionNotify,
 	type ToolActivityMode,
@@ -4896,8 +4897,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		const vim = this.dialogVim();
 		composer.onYank =
 			vim &&
-			((text, register, payload) => {
-				if (register !== "+" && register !== "*" && !cfgTuiVimYankToClipboard.get(settings)) return;
+			((text, register, payload, kind) => {
+				const copies =
+					kind === "yank" ? cfgTuiVimYankToClipboard.get(settings) : cfgTuiVimDeleteToClipboard.get(settings);
+				if (register !== "+" && register !== "*" && !copies) return;
 				void this.#inputController.copyRichText(payload?.richText ?? text, payload?.images).catch(error => {
 					logger.debug("Vim yank clipboard copy failed", { error: errorMessage(error) });
 				});
@@ -4923,11 +4926,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (!cfgTuiVimMode.get(settings)) return undefined;
 		return {
 			startMode: () => cfgTuiVimStartMode.get(settings),
-			onYank: (text, register) => {
-				if (register === "+" || register === "*" || cfgTuiVimYankToClipboard.get(settings))
-					void this.#copyYankToClipboard(text);
+			onYank: (text, register, _payload, kind) => {
+				const copies =
+					kind === "yank" ? cfgTuiVimYankToClipboard.get(settings) : cfgTuiVimDeleteToClipboard.get(settings);
+				if (register === "+" || register === "*" || copies) void this.#copyYankToClipboard(text);
 			},
-			readClipboard: readTextFromClipboard,
 		};
 	}
 
