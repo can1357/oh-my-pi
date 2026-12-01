@@ -1,3 +1,4 @@
+import { forgeFileContentResult } from "./forge-file-result";
 import type { GhToolDetails } from "./details/github";
 import type {
 	AgentTool,
@@ -6,18 +7,9 @@ import type {
 	ToolApprovalDecision,
 } from "@oh-my-pi/pi-agent-core";
 
-import {
-	BINARY_SNIFF_BYTES,
-	formatBytes,
-	isProbablyBinaryHeader,
-	parseImageMetadata,
-	prompt,
-	untilAborted,
-} from "@oh-my-pi/pi-utils";
+import { formatBytes, prompt, untilAborted } from "@oh-my-pi/pi-utils";
 import githubDescription from "../prompts/tools/github.md" with { type: "text" };
 import { github } from "../utils/github";
-import { loadImageAttachmentInput } from "../utils/image-loading";
-import { webpExclusionForModel } from "../utils/image-input";
 import type { ToolSession } from ".";
 import {
 	buildTextResult,
@@ -25,10 +17,10 @@ import {
 	ghApiHostArgs,
 	normalizeOptionalString,
 	parseRepoRef,
-	requireNonEmpty,
 	resolveGitHubRepo,
 } from "./gh-common";
-import { executePrCheckout, executePrCreate, executePrPush } from "./gh-pr-checkout";
+import { pushLine } from "./gh-format";
+import { executePrCheckout, executePrCreate, executePrPush, executePrUpdate } from "./gh-pr-checkout";
 import { executeRunWatch } from "./gh-run-watch";
 import {
 	executeSearchCode,
@@ -41,9 +33,6 @@ import { type GithubInput, githubSchema } from "./gh-types";
 import { executeRepoView } from "./gh-view";
 
 import { ToolError } from "./tool-errors";
-import { toolResult } from "./tool-result";
-
-import { cfgImagesAutoResize } from "../modes/settings";
 
 export { formatRepoRef, parsePositiveDecimalInt, resolveDefaultRepoMemoized } from "./gh-common";
 export {
@@ -77,6 +66,7 @@ const GITHUB_OPS: Record<GithubInput["op"], { readonly: boolean; run: GithubOpHa
 	repo_view: { readonly: true, run: executeRepoView },
 	file_read: { readonly: true, run: executeFileRead },
 	pr_create: { readonly: false, run: executePrCreate },
+	pr_update: { readonly: false, run: executePrUpdate },
 	pr_checkout: { readonly: false, run: executePrCheckout },
 	pr_push: { readonly: false, run: executePrPush },
 	search_issues: { readonly: true, run: executeSearchIssues },
@@ -90,12 +80,101 @@ const GITHUB_OPS: Record<GithubInput["op"], { readonly: boolean; run: GithubOpHa
 	},
 };
 
-interface GitHubContentsFile {
+interface GitHubContentsEntry {
+	name?: string;
+	path?: string;
 	type?: string;
 	encoding?: string;
 	size?: number;
 	content?: string;
 	html_url?: string | null;
+}
+
+/** 1-indexed inclusive line window: `start`/`end` for `:start-end` and `:start-`, `tail` for `:-N`. */
+interface FileLineRange {
+	start?: number;
+	end?: number;
+	tail?: number;
+}
+
+const FILE_LINE_RANGE_SUFFIX = /:(?:(\d+)-(\d*)|-(\d+))$/;
+
+/**
+ * Split `path` into the repository path and an optional `:start-end` / `:start-` / `:-N` suffix. A bare `:N` is
+ * not a range, so a literal name like `notes:80` stays whole; omitted or `.` names the root tree.
+ */
+function parseFileReadPath(rawPath: string | undefined): { filePath: string; lineRange?: FileLineRange } {
+	const trimmed = normalizeOptionalString(rawPath);
+	if (!trimmed || trimmed === ".") return { filePath: "" };
+	const match = FILE_LINE_RANGE_SUFFIX.exec(trimmed);
+	if (!match || match.index === 0) return { filePath: trimmed };
+	const filePath = trimmed.slice(0, match.index);
+	if (match[3] !== undefined) {
+		const tail = Number.parseInt(match[3], 10);
+		if (tail <= 0) throw new ToolError(`Invalid line range '${match[0]}': tail line count must be positive.`);
+		return { filePath, lineRange: { tail } };
+	}
+	const start = Number.parseInt(match[1]!, 10);
+	const end = match[2] ? Number.parseInt(match[2], 10) : undefined;
+	if (start <= 0 || (end !== undefined && end < start)) {
+		throw new ToolError(`Invalid line range '${match[0]}': expected 1-indexed start <= end.`);
+	}
+	return { filePath, lineRange: { start, end } };
+}
+
+/** Number the lines of `text` inside `range` (`N|line`), noting the window when it is not the whole file. */
+function sliceFileLines(text: string, range: FileLineRange): string {
+	if (text.length === 0) return "[File is empty.]";
+	const lines = (text.endsWith("\n") ? text.slice(0, -1) : text).split("\n");
+	const total = lines.length;
+	let startIdx: number;
+	if (range.tail !== undefined) {
+		startIdx = Math.max(0, total - range.tail);
+	} else {
+		const start = range.start ?? 1;
+		if (start > total) return `[Line ${start} is beyond end of file (${total} lines total).]`;
+		startIdx = start - 1;
+	}
+	const endIdx = range.end !== undefined ? Math.min(total, range.end) - 1 : total - 1;
+	const out: string[] = [];
+	for (let i = startIdx; i <= endIdx; i++) {
+		const line = lines[i]!;
+		out.push(`${i + 1}|${line.endsWith("\r") ? line.slice(0, -1) : line}`);
+	}
+	if (startIdx > 0 || endIdx < total - 1) out.push("", `[Showing lines ${startIdx + 1}-${endIdx + 1} of ${total}]`);
+	return out.join("\n");
+}
+
+/** The Contents API returns at most this many entries for one directory. */
+const GITHUB_CONTENTS_DIR_LIMIT = 1000;
+const GITHUB_ENTRY_KINDS: Record<string, true> = { dir: true, submodule: true, symlink: true };
+
+function formatDirectoryListing(
+	repo: string,
+	dirPath: string,
+	branch: string | undefined,
+	entries: readonly GitHubContentsEntry[],
+): string {
+	const truncated = entries.length >= GITHUB_CONTENTS_DIR_LIMIT;
+	const lines = [`# Directory ${dirPath ? `${dirPath}/` : "/"} in ${repo}`, ""];
+	pushLine(lines, "Branch", branch);
+	pushLine(lines, "Entries", truncated ? `${entries.length}+ (may be truncated)` : entries.length);
+	lines.push("");
+	if (entries.length === 0) {
+		lines.push("_Empty directory._");
+		return lines.join("\n").trim();
+	}
+	for (const entry of entries) {
+		const kind = entry.type && Object.hasOwn(GITHUB_ENTRY_KINDS, entry.type) ? entry.type : "file";
+		lines.push(`- [${kind}] ${entry.name ?? entry.path ?? "(unknown)"}${kind === "dir" ? "/" : ""}`);
+	}
+	if (truncated) {
+		lines.push(
+			"",
+			"_Directory listing may be incomplete (GitHub Contents API caps directory responses at 1,000 entries)._",
+		);
+	}
+	return lines.join("\n").trim();
 }
 
 export class GithubTool implements AgentTool<typeof githubSchema, GhToolDetails> {
@@ -138,42 +217,60 @@ async function executeFileRead(
 	signal: AbortSignal | undefined,
 ): Promise<AgentToolResult<GhToolDetails>> {
 	const repo = await resolveGitHubRepo(session.cwd, normalizeOptionalString(params.repo), undefined, signal);
-	const filePath = requireNonEmpty(normalizeOptionalString(params.path), "path");
-	if (filePath.startsWith("/")) throw new ToolError("path must be repository-relative");
+	const parsedPath = parseFileReadPath(params.path);
+	if (parsedPath.filePath.startsWith("/")) throw new ToolError("path must be repository-relative");
+	let filePath = parsedPath.filePath.replace(/\/+$/, "");
+	let lineRange = parsedPath.lineRange;
 	const branch = normalizeOptionalString(params.branch);
-	const endpointPath = filePath.split("/").map(encodeURIComponent).join("/");
 	const ref = parseRepoRef(repo);
-	const args = [
-		"api",
-		...ghApiHostArgs(ref),
-		`/repos/${ref.slug}/contents/${endpointPath}`,
-		"--method",
-		"GET",
-		"-H",
-		"Accept: application/vnd.github+json",
-		"-H",
-		"Accept-Encoding: identity",
-	];
-	if (branch) args.push("-f", `ref=${branch}`);
-	let response: GitHubContentsFile | GitHubContentsFile[];
+	const fetchContents = (contentsPath: string): Promise<GitHubContentsEntry | GitHubContentsEntry[]> => {
+		const encoded = contentsPath.split("/").map(encodeURIComponent).join("/");
+		const args = [
+			"api",
+			...ghApiHostArgs(ref),
+			encoded ? `/repos/${ref.slug}/contents/${encoded}` : `/repos/${ref.slug}/contents`,
+			"--method",
+			"GET",
+			"-H",
+			"Accept: application/vnd.github+json",
+			"-H",
+			"Accept-Encoding: identity",
+		];
+		if (branch) args.push("-f", `ref=${branch}`);
+		return github.json(session.cwd, args, signal, { repoProvided: true, trimOutput: false });
+	};
+	let response: GitHubContentsEntry | GitHubContentsEntry[];
 	try {
-		response = await github.json(session.cwd, args, signal, { repoProvided: true, trimOutput: false });
+		response = await fetchContents(filePath);
 	} catch (error) {
 		if (!(error instanceof ToolError)) throw error;
-		// Contents API 404s conflate repository, revision, path, and access failures; identify the request without guessing.
-		throw new ToolError(
-			`GitHub file read failed for '${repo}@${branch ?? "HEAD"}:${filePath}': ${error.message}`,
-			error.context,
-		);
+		// A range-shaped suffix may be part of a literal name (`reports/test:1-2`): retry the whole path once.
+		const literalPath = lineRange ? normalizeOptionalString(params.path)!.replace(/\/+$/, "") : undefined;
+		const literal = literalPath ? await fetchContents(literalPath).catch(() => undefined) : undefined;
+		if (!literal) {
+			// Contents API 404s conflate repository, revision, path, and access failures; identify the request without guessing.
+			throw new ToolError(
+				`GitHub file read failed for '${repo}@${branch ?? "HEAD"}:${filePath || "/"}': ${error.message}`,
+				error.context,
+			);
+		}
+		response = literal;
+		filePath = literalPath!;
+		lineRange = undefined;
 	}
-	if (Array.isArray(response) || response.type !== "file") {
-		throw new ToolError(`GitHub path '${filePath}' is not a file.`);
+	const endpointPath = filePath.split("/").map(encodeURIComponent).join("/");
+	const webHost = ref.host ?? defaultGhHost();
+	if (Array.isArray(response)) {
+		if (lineRange) throw new ToolError(`Line range is not supported for directory '${filePath || "/"}'.`);
+		const treeUrl = `https://${webHost}/${ref.slug}/tree/${encodeURIComponent(branch ?? "HEAD")}${endpointPath ? `/${endpointPath}` : ""}`;
+		return buildTextResult(formatDirectoryListing(repo, filePath, branch, response), treeUrl, { repo, branch });
 	}
+	if (response.type !== "file") throw new ToolError(`GitHub path '${filePath}' is not a file.`);
 
 	// A host-less ref went to gh's default host, so the link has to match it.
 	const sourceUrl =
 		response.html_url ||
-		`https://${ref.host ?? defaultGhHost()}/${ref.slug}/blob/${encodeURIComponent(branch ?? "HEAD")}/${endpointPath}`;
+		`https://${webHost}/${ref.slug}/blob/${encodeURIComponent(branch ?? "HEAD")}/${endpointPath}`;
 	const details: GhToolDetails = { repo, branch };
 	if (response.encoding !== "base64" || typeof response.content !== "string") {
 		const size =
@@ -185,43 +282,16 @@ async function executeFileRead(
 		);
 	}
 
-	const encoded = response.content.replaceAll(/\s/g, "");
-	const bytes = Buffer.from(encoded, "base64");
-	const imageMetadata = parseImageMetadata(bytes);
-	const image =
-		imageMetadata &&
-		(await loadImageAttachmentInput({
-			image: { type: "image", data: encoded, mimeType: imageMetadata.mimeType },
-			label: filePath,
-			uri: sourceUrl,
-			autoResize: cfgImagesAutoResize.get(session.settings),
-			excludeWebP: webpExclusionForModel(session.getActiveModel?.()),
-		}));
-	if (imageMetadata && image) {
-		const dimensions =
-			imageMetadata.width !== undefined && imageMetadata.height !== undefined
-				? `\nDimensions: ${imageMetadata.width}x${imageMetadata.height}`
-				: "";
-		return toolResult(details)
-			.content([
-				{
-					type: "text",
-					text: `Image file: ${filePath}\nMIME: ${image.mimeType}\nSize: ${formatBytes(bytes.byteLength)}${dimensions}`,
-				},
-				{ type: "image", data: image.data, mimeType: image.mimeType },
-			])
-			.sourceUrl(sourceUrl)
-			.done();
-	}
-
-	if (!isProbablyBinaryHeader(bytes.subarray(0, BINARY_SNIFF_BYTES))) {
-		try {
-			return buildTextResult(new TextDecoder("utf-8", { fatal: true }).decode(bytes), sourceUrl, details);
-		} catch {}
-	}
-	return buildTextResult(
-		`[Cannot read binary file '${filePath}' (${formatBytes(bytes.byteLength)}); not valid UTF-8 text. Open ${sourceUrl} to view it.]`,
-		sourceUrl,
+	const range = lineRange;
+	return forgeFileContentResult(
+		session,
+		{
+			filePath,
+			base64: response.content,
+			sourceUrl,
+			selectText: range ? text => sliceFileLines(text, range) : undefined,
+		},
 		details,
+		text => buildTextResult(text, sourceUrl, details),
 	);
 }

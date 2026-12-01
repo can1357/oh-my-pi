@@ -1,5 +1,6 @@
 import { logger } from "@oh-my-pi/pi-utils";
 import { VERSION } from "@oh-my-pi/pi-utils/dirs";
+import { DEFAULT_SPOTLIGHT_URL } from "@oh-my-pi/pi-wire";
 import { cfgNoSpotlight, cfgOffline } from "../config/auxiliary-model-policy";
 import type { Settings } from "../config/settings";
 import type { CustomEntry } from "../session/session-entries";
@@ -21,7 +22,6 @@ import { newShapeState, type ShapeState } from "./shape";
 import { ArtifactShapeSink, readArtifactText } from "./sink";
 import {
 	ALL_TOOLS,
-	DEFAULT_SPOTLIGHT_URL,
 	SPOTLIGHT_ENTRY,
 	type SpotlightEntryType,
 	type SpotlightSession,

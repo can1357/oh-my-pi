@@ -61,6 +61,7 @@ import { fuzzyHits, fuzzyRank } from "../../../utils/fuzzy";
 import type { ConfiguredThinkingLevel } from "../../../utils/render-utils";
 import { editLine, type LineState } from "../settings/line-edit";
 import { matchesSelectCancel, selectKeyId } from "../../../config/keybindings/matchers";
+import { providerIconsRevision } from "../../../config/provider-icons";
 
 /** The rule between the Recent block and the rest. */
 export const SEPARATOR = Object.freeze({ separator: true as const });
@@ -112,6 +113,8 @@ interface PickerRowKey {
 	readonly pickerProvider: boolean;
 	/** Whether rows over the session's context are flagged (the tokens they compare against are kept per row). */
 	readonly markOverContext: boolean;
+	/** {@link providerIconsRevision}: rows hold provider marks, which a configured icon changes. */
+	readonly icons: number;
 }
 
 /** Picker rows per item for one {@link PickerRowKey}, valid until a price falls due. */
@@ -138,6 +141,7 @@ function storeServes(store: PickerRowStore, key: PickerRowKey): boolean {
 		store.revision === key.revision &&
 		store.pickerProvider === key.pickerProvider &&
 		store.markOverContext === key.markOverContext &&
+		store.icons === key.icons &&
 		(store.until === Number.POSITIVE_INFINITY || Date.now() < store.until)
 	);
 }
@@ -768,6 +772,7 @@ export class ModelBrowserState {
 			revision: this.source.revision,
 			pickerProvider: this.#pickerProvider(),
 			markOverContext: this.#markOverContext(),
+			icons: providerIconsRevision(),
 		};
 		const current = this.#pickerRows;
 		if (current && current.perf === perf && storeServes(current.store, key)) return current.store;

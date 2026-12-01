@@ -1,7 +1,8 @@
 /** The plugin selector (`plugins`): a rounded frame around the plugin select list. */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
-import { definePickerLook, PICKER_HOVER, pickerState, pickerTerm } from "@oh-my-pi/pi-tui/term/painters/picker";
+import { definePickerLook, PICKER_HOVER, pickerTerm } from "@oh-my-pi/pi-tui/term/painters/picker";
+import { nodeState } from "@oh-my-pi/pi-tui/term/widgets";
 import { selectList } from "@oh-my-pi/pi-tui/term/painters/prefs";
 import { spaces, truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import type { TspPickerProps } from "@oh-my-pi/pi-wire";
@@ -15,7 +16,7 @@ function paint(node: UiNode, cx: PaintContext): Block {
 	const props = node.props() as TspPickerProps;
 	const labels = pickerTerm(node).labels ?? {};
 	const items = props.items ?? [];
-	const hoverId = pickerState<string | undefined>(node, PICKER_HOVER, () => undefined)();
+	const hoverId = nodeState<string | undefined>(node, PICKER_HOVER, () => undefined)();
 	const options = items.map(item => {
 		const look = labels[item.id];
 		return { label: look?.label ?? String(item.label), detail: look?.detail };
