@@ -638,7 +638,8 @@ export class CredentialSelector {
 		const nowMs = Date.now();
 		const { strategy } = args;
 		const ranked: RankedOAuthCandidate[] = [];
-		// Earliest reset of a window holding a candidate inside the hard reserve, by its report.
+		// Earliest reset of a window holding a candidate inside the hard reserve, by its report,
+		// or the lift of a block on a candidate that could not be measured.
 		let heldUntil: number | undefined;
 		const usageResults = await Promise.all(
 			args.order.map(idx => {
@@ -740,7 +741,9 @@ export class CredentialSelector {
 					usage && reserveFraction !== undefined && reserveFraction < 1
 						? reserveResetAtMs(strategy, usage, args.rankingContext, reserveFraction, nowMs)
 						: undefined;
-				if (resetAtMs !== undefined) heldUntil = Math.min(heldUntil ?? resetAtMs, resetAtMs);
+				// A blocked account is never measured; it can serve again once its block lifts.
+				const releaseAtMs = resetAtMs ?? (usage === null ? blockedUntil : undefined);
+				if (releaseAtMs !== undefined) heldUntil = Math.min(heldUntil ?? releaseAtMs, releaseAtMs);
 				continue;
 			}
 			const serviceTierOffered = args.tier
