@@ -256,16 +256,31 @@ export function capLines(theme: Theme, lines: readonly string[], max: number): s
  * rows kept below the hidden line count and the tool expansion hint.
  */
 export function tailRows(theme: Theme, lines: readonly string[], limit: number, width: number): string[] {
-	const rows: string[] = [];
-	for (const line of lines) {
-		const wrapped = wrap(line, Math.max(1, width));
-		rows.push(...(wrapped.length > 0 ? wrapped : [""]));
+	limit = Math.max(0, limit);
+	const columns = Math.max(1, width);
+	const shown: string[] = [];
+	let hidden = 0;
+	for (let i = lines.length - 1; i >= 0; i--) {
+		const line = lines[i]!;
+		const remaining = limit - shown.length;
+		if (!remaining && visibleWidth(line) <= columns) {
+			hidden++;
+			continue;
+		}
+
+		const wrapped = wrap(line, columns);
+		const first = Math.max(0, wrapped.length - remaining);
+		hidden += first;
+		for (let j = wrapped.length - 1; j >= first; j--) shown.push(wrapped[j]!);
 	}
-	if (rows.length <= limit) return rows;
-	const shown = limit <= 0 ? [] : rows.slice(rows.length - limit);
-	const hidden = rows.length - shown.length;
-	const marker = theme.fg("dim", `… (${hidden} earlier lines, showing ${shown.length} of ${rows.length})`);
-	return [`${marker} ${expandHint(theme)}`, ...shown];
+	if (hidden) {
+		const marker = theme.fg(
+			"dim",
+			`… (${hidden} earlier lines, showing ${shown.length} of ${hidden + shown.length})`,
+		);
+		shown.push(`${marker} ${expandHint(theme)}`);
+	}
+	return shown.reverse();
 }
 
 /** `⟦text⟧` with the theme's brackets. */
