@@ -1,6 +1,6 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import { describe, expect, test } from "bun:test";
-import { createRoot, createSurface, isUiNode, type JSXNode, signal, type UiNode } from "@oh-my-pi/pi-tui";
+import { createRoot, createSurface, isUiNode, type JSXNode, settle, signal, type UiNode } from "@oh-my-pi/pi-tui";
 import type { TerminalCapabilities } from "@oh-my-pi/pi-tui/driver/contract";
 import { RESERVED_ROW } from "@oh-my-pi/pi-tui/driver/images/anchor";
 import { kittyPlacementRows, kittyTransmit } from "@oh-my-pi/pi-tui/driver/images/kitty";
@@ -147,6 +147,40 @@ test("the backend paints images through its supplied image store", async () => {
 		term.output.length = 0;
 		backend.start();
 		expect(term.output.join("").match(/\x1b_Ga=p/g)).toHaveLength(2);
+	} finally {
+		backend.stop();
+		surface.dispose();
+		await term.driver.stop();
+	}
+});
+
+test("a settled block waits for its kitty PNG conversion before going to in-place history (#21150)", async () => {
+	const term = await startProcessDriver({
+		env: { PI_FORCE_IMAGE_PROTOCOL: "kitty", PI_KITTY_PLACEHOLDERS: "1" },
+		inPlaceResize: true,
+	});
+	const jpeg = registerBlob(await new Bun.Image(PNG_BYTES).jpeg().bytes(), "image/jpeg");
+	const tail = Array.from({ length: term.driver.rows + 1 }, (_, i) => `later row ${i}`);
+	const surface = createSurface(() => ({
+		main: [<image key="image" blob={jpeg} w={100} h={100} max={{ w: "4ch" }} />, <rows key="tail" lines={tail} />],
+	}));
+	for (const node of surface.main()) settle(node);
+	const backend = new TermBackend({
+		surface,
+		driver: term.driver,
+		theme: () => theme,
+		images: driverImages(term.driver.images, () => term.driver.capabilities),
+		frameInterval: 0,
+	});
+	try {
+		term.output.length = 0;
+		backend.start();
+		await term.driver.images.whenEncoded();
+		backend.renderNow();
+		const bytes = term.output.join("");
+		expect(bytes).toContain("later row 0");
+		expect(bytes).toMatch(/\x1b_Ga=p,U=1,/);
+		expect(bytes).toContain(String.fromCodePoint(0x10eeee));
 	} finally {
 		backend.stop();
 		surface.dispose();

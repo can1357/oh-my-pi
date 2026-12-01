@@ -3,7 +3,7 @@
  * soft line breaks; the block renderer wraps it).
  */
 import type { TspSpan } from "@oh-my-pi/pi-wire";
-import { latexToUnicode } from "../latex";
+import { type LatexOptions, latexToUnicode } from "../latex";
 import { visibleWidth } from "../width";
 import type { MathToken, Token, Tokens } from "./lexer";
 import { extensionLinkMarker } from "./links";
@@ -33,6 +33,8 @@ export interface InlineEnvironment {
 	readonly extensionLink?: (href: string) => boolean;
 	/** Literal runs drawn as these spans wherever they occur in prose. */
 	readonly marks?: readonly TspSpan[];
+	/** Options forwarded to inline LaTeX rendering (color depth, italics support). */
+	readonly latex?: LatexOptions;
 }
 
 const ENTITY: Readonly<Record<string, string>> = {
@@ -321,7 +323,7 @@ export function renderInline(env: InlineEnvironment, tokens: readonly Token[], c
 				lineBreak();
 				break;
 			case "math":
-				out += ctx.text(latexToUnicode((token as unknown as MathToken).text));
+				out += ctx.text(latexToUnicode((token as unknown as MathToken).text, env.latex));
 				break;
 			case "checkbox":
 				break;
