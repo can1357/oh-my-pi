@@ -15,6 +15,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { JsStatusEvent } from "@oh-my-pi/pi-coding-agent/eval/js/shared/types";
 import { runEvalShell } from "@oh-my-pi/pi-coding-agent/eval/shell-bridge";
 import { releaseShellSessions } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import type { ClientBridge, ClientBridgeTerminalHandle } from "@oh-my-pi/pi-coding-agent/session/client-bridge";
 import type { Tool, ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
@@ -261,6 +262,52 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 		const { text } = await run(tool, "fake --flag v");
 		expect(text).toContain("fake:v");
 		expect(createTerminal).toHaveBeenCalledTimes(1);
+	});
+
+	it("waits on a plan proposal's verdict in the foreground past the auto-background threshold (#21296)", async () => {
+		const manager = new AsyncJobManager({});
+		const verdict = Promise.withResolvers<void>();
+		let proposals = 0;
+		const tool = new BashTool(
+			bashSession([], {
+				settings: Settings.isolated({ "bash.autoBackground.thresholdMs": 50 }),
+				asyncJobManager: manager,
+				peekPlanProposalHandler: () => async title => {
+					proposals++;
+					await verdict.promise;
+					return { content: [{ type: "text", text: `approved ${title}` }] };
+				},
+			}),
+		);
+		try {
+			const pending = run(tool, "propose my-plan");
+			// The user answers well after the threshold; real time, since the native shell runs the line.
+			setTimeout(() => verdict.resolve(), 300);
+			const { result, text } = await pending;
+			expect(result.details?.async).toBeUndefined();
+			expect(text).toContain("approved my-plan");
+			expect(proposals).toBe(1);
+		} finally {
+			await manager.dispose();
+		}
+	});
+
+	it("still auto-backgrounds a line that runs a program beside the proposal", async () => {
+		const manager = new AsyncJobManager({});
+		const tool = new BashTool(
+			bashSession([], {
+				settings: Settings.isolated({ "bash.autoBackground.thresholdMs": 50 }),
+				asyncJobManager: manager,
+				peekPlanProposalHandler: () => async title => ({ content: [{ type: "text", text: `approved ${title}` }] }),
+			}),
+		);
+		try {
+			const { result } = await run(tool, "propose my-plan && sleep 1");
+			expect(result.details?.async?.state).toBe("running");
+			await manager.waitForAll();
+		} finally {
+			await manager.dispose();
+		}
 	});
 });
 
