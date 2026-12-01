@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- The hidden-thinking `Thinking` line now leads with the status line's braille activity spinner instead of a pulsing starburst, so it shares the status bar's cadence and any `symbols.spinnerFrames.activity` override ([#21340](https://github.com/can1357/oh-my-pi/pull/21340) by [@iacore](https://github.com/iacore))
+
 ## [19.4.1] - 2026-12-01
 
 ### Added
