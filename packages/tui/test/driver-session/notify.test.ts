@@ -295,6 +295,13 @@ describe("notifyTerminal", () => {
 		expect(term.driver.identity.richNotifications).toBe(false);
 	});
 
+	it("sends the notification message to Rex instead of ringing the bell", async () => {
+		const term = (active = await startProcessDriver({ env: { TERM_PROGRAM: "rex" } }));
+		term.output.length = 0;
+		notifyTerminal({ title: "Session", body: "Complete" });
+		expect(term.output).toEqual(["\x1b]9;Session: Complete\x1b\\"]);
+	});
+
 	// While a driver owns stdout a notification written around it could split a
 	// frame's escape sequence; every write site takes the driver's path.
 	it.each([
