@@ -6,8 +6,10 @@
 //! split, attached values shaped), file extensions, downstream stages,
 //! redirections, and the shape of a jq/awk program. Each format scores its
 //! bias plus the weight of every token present (once per pipeline stage);
-//! the highest score wins and `plain` wins ties. The weights hold all
-//! knowledge of what a tool prints; this module never names one.
+//! the highest score wins and `plain` wins ties. This module names the
+//! token shapes some tools need (a search's pattern operand, a jq/awk/sed
+//! program, git's `REV:path`); what any token says about the output lives
+//! only in `format.weights`.
 
 use std::{
 	collections::{HashMap, HashSet},
@@ -139,11 +141,15 @@ static WEIGHTS: LazyLock<HashMap<String, [f32; FORMATS.len()]>> = LazyLock::new(
 		let (Some(tok), Some(fmt), Some(val)) = (parts.next(), parts.next(), parts.next()) else {
 			continue;
 		};
-		// `quiet` only matters when splitting a whole command; pipelines never
-		// need it.
-		let Some(index) = FORMATS.iter().position(|f| *f == fmt) else {
+		// `quiet` (prints nothing) is read by the whole-command reference model
+		// only; a pipeline that prints is never quiet.
+		if fmt == "quiet" {
 			continue;
-		};
+		}
+		let index = FORMATS
+			.iter()
+			.position(|f| *f == fmt)
+			.unwrap_or_else(|| panic!("format.weights: unknown format `{fmt}` in `{line}`"));
 		let val: f32 = val.parse().expect("format.weights: numeric weight");
 		rows.entry(tok.to_owned()).or_default()[index] += val;
 	}
@@ -249,6 +255,26 @@ fn extension(word: &str) -> Option<String> {
 		}
 	}
 	None
+}
+
+/// A command word as tokens name it: its file name, lowercase, without `.exe`.
+fn command_name(word: &str) -> String {
+	let name = word
+		.rsplit(['/', '\\'])
+		.next()
+		.unwrap_or(word)
+		.to_lowercase();
+	name
+		.strip_suffix(".exe")
+		.map_or_else(|| name.clone(), str::to_owned)
+}
+
+/// Whether the command running `argv` still printed its format when it exits
+/// 1: `diff` exits 1 when its inputs differ.
+pub fn exit_one_ok(argv: &[BString]) -> bool {
+	argv
+		.first()
+		.is_some_and(|first| command_name(&first.to_str_lossy()) == "diff")
 }
 
 /// The extension of a file operand: not a glob (expanded argv keeps one only
@@ -411,12 +437,7 @@ fn tokens(stages: &[Stage<'_>]) -> (Bag, Option<String>) {
 		let Some(first) = argv.first() else {
 			continue;
 		};
-		let cmd = first
-			.rsplit(['/', '\\'])
-			.next()
-			.unwrap_or(first)
-			.to_lowercase();
-		let cmd = cmd.strip_suffix(".exe").unwrap_or(&cmd).to_owned();
+		let cmd = command_name(first);
 		let role = if idx == 0 { "cmd" } else { "next" };
 		toks.add(format!("{role}={cmd}"));
 		if idx > 0 {
@@ -719,6 +740,14 @@ mod tests {
 		assert_eq!(run(&[&["rg", "-n", "foo", "a.ts"]], &[]).as_deref(), Some("numbered:ts"));
 		assert_eq!(run(&[&["grep", "-rn", "foo", "src"]], &[]).as_deref(), Some("numbered"));
 		assert_eq!(run(&[&["rg", "-n", "foo", "src"], &["wc", "-l"]], &[]), None);
+	}
+
+	#[test]
+	fn every_weight_row_names_a_format() {
+		// The loader panics on a mistyped format; forcing it is the test.
+		assert!(WEIGHTS.contains_key("bias"));
+		assert!(exit_one_ok(&[BString::from("/usr/bin/diff"), BString::from("-u")]));
+		assert!(!exit_one_ok(&[BString::from("git"), BString::from("diff")]));
 	}
 
 	#[test]
