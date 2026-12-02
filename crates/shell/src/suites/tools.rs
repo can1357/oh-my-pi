@@ -13,12 +13,21 @@ use std::{
 use bstr::BString;
 use tokio_util::sync::CancellationToken;
 
-use crate::session::{RunOptions, RunStdio, Session, SessionConfig};
+use crate::{
+	session::{RunOptions, RunStdio, Session, SessionConfig},
+	testkit::wait::{FIXTURE_LIFETIME, until_some, within},
+};
 
 fn session() -> Session {
+	session_with(Vec::new())
+}
+
+/// A session whose environment is this process's, plus `extra`.
+fn session_with(extra: Vec<(BString, BString)>) -> Session {
 	let env = std::env::vars_os()
 		.filter(|(name, _)| name != "PI_DISABLE_NOHUP_BUILTIN")
 		.map(|(k, v)| (BString::from(k.as_bytes()), BString::from(v.as_bytes())))
+		.chain(extra)
 		.collect();
 	let cwd = std::env::current_dir().unwrap();
 	Session::new(SessionConfig {
@@ -33,13 +42,25 @@ fn session() -> Session {
 	.unwrap()
 }
 
-struct Ran {
-	status:  i32,
-	stdout:  String,
-	stderr:  String,
-	elapsed: Duration,
+/// A session whose `timeout` calls expire when `gate` is created rather than
+/// after their duration ([`crate::tools::TIMEOUT_GATE_VAR`]).
+fn session_gating_timeouts(gate: &Path) -> Session {
+	session_with(vec![(
+		BString::from(crate::tools::TIMEOUT_GATE_VAR),
+		BString::from(gate.as_os_str().as_bytes()),
+	)])
 }
 
+/// Creates `gate`, firing the deadline of the session's `timeout` calls.
+fn fire_timeouts(gate: &Path) {
+	std::fs::write(gate, b"").unwrap();
+}
+
+struct Ran {
+	status: i32,
+	stdout: String,
+	stderr: String,
+}
 fn read_back(mut file: std::fs::File) -> String {
 	file.rewind().unwrap();
 	let mut text = String::new();
@@ -54,19 +75,12 @@ async fn run_with(s: &mut Session, command: &str, cancel: CancellationToken) -> 
 		stdout: Some(out.try_clone().unwrap()),
 		stderr: Some(err.try_clone().unwrap()),
 	};
-	let started = Instant::now();
-	let outcome = s
-		.run_with(RunOptions::new(command), stdio, cancel)
-		.await
-		.unwrap();
-	Ran {
-		status:  outcome.status,
-		stdout:  read_back(out),
-		stderr:  read_back(err),
-		elapsed: started.elapsed(),
-	}
+	let outcome =
+		within(&format!("run `{command}`"), s.run_with(RunOptions::new(command), stdio, cancel))
+			.await
+			.unwrap();
+	Ran { status: outcome.status, stdout: read_back(out), stderr: read_back(err) }
 }
-
 async fn run(s: &mut Session, command: &str) -> Ran {
 	run_with(s, command, CancellationToken::new()).await
 }
@@ -76,44 +90,42 @@ fn alive(pid: i32) -> bool {
 	crate::sys::proc::info(pid).is_some_and(|p| p.state != crate::sys::proc::ProcState::Zombie)
 }
 
-/// Waits (bounded) for `pid` to be gone; whether it is.
-async fn gone(pid: i32, within: Duration) -> bool {
-	let start = Instant::now();
-	while alive(pid) && start.elapsed() < within {
-		tokio::time::sleep(Duration::from_millis(20)).await;
-	}
-	!alive(pid)
+/// Waits within `WAIT_BOUND` for `pid` to end.
+async fn wait_gone(what: &str, pid: i32) {
+	until_some(what, Duration::from_millis(20), || (!alive(pid)).then_some(())).await;
 }
 
 /// The pid an operand wrote to `file`, once it is there.
 async fn pid_in(file: &Path) -> i32 {
-	let start = Instant::now();
-	loop {
-		if let Some(pid) = std::fs::read_to_string(file)
+	until_some(&format!("no pid in {}", file.display()), Duration::from_millis(10), || {
+		std::fs::read_to_string(file)
 			.ok()
 			.and_then(|t| t.trim().parse().ok())
-		{
-			return pid;
-		}
-		assert!(start.elapsed() < Duration::from_secs(10), "no pid in {}", file.display());
-		tokio::time::sleep(Duration::from_millis(10)).await;
-	}
+	})
+	.await
 }
-
 #[tokio::test(flavor = "multi_thread")]
 async fn timeout_expires_with_124_and_leaves_no_process() {
-	let mut s = session();
-	let r = run(&mut s, "timeout 0.2 sleep 5").await;
-	assert_eq!(r.status, 124, "{}", r.stderr);
-	assert!(r.elapsed < Duration::from_secs(2), "took {:?}", r.elapsed);
-
+	let secs = FIXTURE_LIFETIME.as_secs();
 	let dir = tempfile::tempdir().unwrap();
-	let file = dir.path().join("pid");
-	let command = format!("timeout 0.2 /bin/sh -c 'echo $$ > {}; exec sleep 5'", file.display());
-	let r = run(&mut s, &command).await;
+	let gate = dir.path().join("gate");
+	let mut s = session_gating_timeouts(&gate);
+	fire_timeouts(&gate);
+	let r = run(&mut s, &format!("timeout 100 sleep {secs}")).await;
 	assert_eq!(r.status, 124, "{}", r.stderr);
-	let pid = pid_in(&file).await;
-	assert!(gone(pid, Duration::from_millis(500)).await, "sleep {pid} survived the timeout");
+
+	let fresh = tempfile::tempdir().unwrap();
+	let (gate, file) = (fresh.path().join("gate"), fresh.path().join("pid"));
+	let mut s = session_gating_timeouts(&gate);
+	let command =
+		format!("timeout 100 /bin/sh -c 'echo $$ > {}; exec sleep {secs}'", file.display());
+	let (r, pid) = tokio::join!(run(&mut s, &command), async {
+		let pid = pid_in(&file).await;
+		fire_timeouts(&gate);
+		pid
+	});
+	assert_eq!(r.status, 124, "{}", r.stderr);
+	wait_gone(&format!("sleep {pid} survived the timeout"), pid).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -132,27 +144,41 @@ async fn timeout_reports_the_status_of_a_command_that_finishes() {
 /// Functions and builtins run under `timeout`, as with pi's builtin.
 #[tokio::test(flavor = "multi_thread")]
 async fn timeout_runs_functions_and_builtins() {
-	let mut s = session();
-	let r = run(&mut s, "f(){ sleep 5; }; timeout 0.2 f").await;
+	let secs = FIXTURE_LIFETIME.as_secs();
+	let dir = tempfile::tempdir().unwrap();
+	let gate = dir.path().join("gate");
+	let mut s = session_gating_timeouts(&gate);
+	fire_timeouts(&gate);
+	let r = run(&mut s, &format!("f(){{ sleep {secs}; }}; timeout 100 f")).await;
 	assert_eq!(r.status, 124);
-	assert!(r.elapsed < Duration::from_secs(2), "took {:?}", r.elapsed);
+	let r = run(&mut s, "timeout 100 eval 'while :; do :; done'").await;
+	assert_eq!((r.status, r.stderr.as_str()), (124, ""));
+	// A command that finishes first: no deadline is reached.
+	let mut s = session();
 	let r = run(&mut s, "g(){ echo in-g \"$@\"; return 3; }; timeout 5 g x").await;
 	assert_eq!((r.status, r.stdout.as_str()), (3, "in-g x\n"));
-	let r = run(&mut s, "timeout 0.2 eval 'while :; do :; done'").await;
-	assert_eq!((r.status, r.stderr.as_str()), (124, ""));
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn timeout_signals_and_statuses_follow_gnu() {
-	let mut s = session();
-	assert_eq!(run(&mut s, "timeout -s KILL 0.2 sleep 5").await.status, 137);
+	let secs = FIXTURE_LIFETIME.as_secs();
+	let dir = tempfile::tempdir().unwrap();
+	let gate = dir.path().join("gate");
+	let mut s = session_gating_timeouts(&gate);
+	fire_timeouts(&gate);
 	assert_eq!(
-		run(&mut s, "timeout --preserve-status 0.1 sleep 5")
+		run(&mut s, &format!("timeout -s KILL 100 sleep {secs}"))
+			.await
+			.status,
+		137
+	);
+	assert_eq!(
+		run(&mut s, &format!("timeout --preserve-status 100 sleep {secs}"))
 			.await
 			.status,
 		143
 	);
-	let r = run(&mut s, "timeout -v 0.1 sleep 5").await;
+	let r = run(&mut s, &format!("timeout -v 100 sleep {secs}")).await;
 	assert_eq!(r.status, 124);
 	assert_eq!(r.stderr, "timeout: sending signal TERM to command 'sleep'\n");
 }
@@ -161,18 +187,25 @@ async fn timeout_signals_and_statuses_follow_gnu() {
 /// grandchildren included.
 #[tokio::test(flavor = "multi_thread")]
 async fn kill_after_ends_a_command_that_ignores_the_signal() {
-	let mut s = session();
+	let secs = FIXTURE_LIFETIME.as_secs();
 	let dir = tempfile::tempdir().unwrap();
-	let file = dir.path().join("pid");
+	let gate = dir.path().join("gate");
+	let mut s = session_gating_timeouts(&gate);
+	let (shell, file) = (dir.path().join("sh"), dir.path().join("pid"));
 	let command = format!(
-		"timeout -k 0.2 0.1 /bin/sh -c 'trap \"\" TERM; sleep 5 & echo $! > {}; wait'",
+		"timeout -k 0.2 100 /bin/sh -c 'trap \"\" TERM; echo $$ > {}; sleep {secs} & echo $! > {}; \
+		 wait'",
+		shell.display(),
 		file.display()
 	);
-	let r = run(&mut s, &command).await;
+	let (r, (shell_pid, sleep_pid)) = tokio::join!(run(&mut s, &command), async {
+		let pids = (pid_in(&shell).await, pid_in(&file).await);
+		fire_timeouts(&gate);
+		pids
+	});
 	assert_eq!(r.status, 137, "{}", r.stderr);
-	assert!(r.elapsed < Duration::from_secs(2), "took {:?}", r.elapsed);
-	let pid = pid_in(&file).await;
-	assert!(gone(pid, Duration::from_millis(500)).await, "sleep {pid} survived -k");
+	wait_gone(&format!("shell {shell_pid} survived -k"), shell_pid).await;
+	wait_gone(&format!("sleep {sleep_pid} survived -k"), sleep_pid).await;
 }
 
 /// After the signal, `timeout` waits for a command whose handler takes its
@@ -188,10 +221,12 @@ async fn timeout_waits_for_the_signal_handler() {
 			 wait'{suffix}",
 			file.display()
 		);
+		let started = Instant::now();
 		let r = run(&mut s, &command).await;
+		let elapsed = started.elapsed();
 		let status = if suffix.is_empty() { 124 } else { 0 };
 		assert_eq!(r.status, status, "{command}: {}", r.stderr);
-		assert!(r.elapsed >= Duration::from_millis(1600), "{command}: took {:?}", r.elapsed);
+		assert!(elapsed >= Duration::from_millis(1600), "{command}: took {elapsed:?}");
 		assert_eq!(std::fs::read_to_string(&file).unwrap_or_default(), "done\n", "{command}");
 	}
 }
@@ -217,10 +252,9 @@ async fn timeout_kills_what_its_command_leaves_running() {
 		assert_eq!(r.status, 0, "{command}: {}", r.stderr);
 		let pid = pid_in(&file).await;
 		let _reap = Reap(pid);
-		assert!(gone(pid, Duration::from_secs(2)).await, "{command}: sleep {pid} survived");
+		wait_gone(&format!("{command}: sleep {pid} survived"), pid).await;
 	}
 }
-
 /// `nohup`'s programs and, with `--foreground`, everything the command
 /// leaves outlive `timeout`.
 #[tokio::test(flavor = "multi_thread")]
@@ -265,7 +299,9 @@ async fn cancel_reaches_the_timed_command() {
 	let dir = tempfile::tempdir().unwrap();
 	let file = dir.path().join("pid");
 	let cancel = CancellationToken::new();
-	let command = format!("timeout 30 /bin/sh -c 'echo $$ > {}; exec sleep 30'", file.display());
+	let secs = FIXTURE_LIFETIME.as_secs();
+	let command =
+		format!("timeout {secs} /bin/sh -c 'echo $$ > {}; exec sleep {secs}'", file.display());
 	let trigger = cancel.clone();
 	let probe = async {
 		let pid = pid_in(&file).await;
@@ -274,7 +310,7 @@ async fn cancel_reaches_the_timed_command() {
 	};
 	let (r, pid) = tokio::join!(run_with(&mut s, &command, cancel), probe);
 	assert_eq!(r.status, 143);
-	assert!(gone(pid, Duration::from_secs(3)).await, "sleep {pid} survived the cancel");
+	wait_gone(&format!("sleep {pid} survived the cancel"), pid).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -304,9 +340,9 @@ async fn nohup_in_the_background_has_a_usable_pid() {
 	assert_eq!(r.status, 0);
 	let pid = r.stdout.trim().strip_prefix("pid=").expect("pid= line");
 	assert!(pid.parse::<i32>().is_ok_and(|pid| pid > 0), "{}", r.stdout);
-	let r = run(&mut s, "nohup sleep 30 & kill $!; wait $!; echo st=$?").await;
+	let secs = FIXTURE_LIFETIME.as_secs();
+	let r = run(&mut s, &format!("nohup sleep {secs} & kill $!; wait $!; echo st=$?")).await;
 	assert_eq!(r.stdout, "st=143\n");
-	assert!(r.elapsed < Duration::from_secs(5), "took {:?}", r.elapsed);
 }
 
 /// `nohup cmd &` outlives the cancel of the run that started it and the
@@ -317,8 +353,11 @@ async fn nohup_operand_survives_cancel_and_teardown() {
 	let dir = tempfile::tempdir().unwrap();
 	let file = dir.path().join("pid");
 	let cancel = CancellationToken::new();
-	let command =
-		format!("nohup sh -c 'echo $$ > {}; exec sleep 30' >/dev/null 2>&1 & wait", file.display());
+	let secs = FIXTURE_LIFETIME.as_secs();
+	let command = format!(
+		"nohup sh -c 'echo $$ > {}; exec sleep {secs}' >/dev/null 2>&1 & wait",
+		file.display()
+	);
 	let trigger = cancel.clone();
 	let probe = async {
 		let pid = pid_in(&file).await;
@@ -351,9 +390,9 @@ impl Drop for Reap {
 #[tokio::test(flavor = "multi_thread")]
 async fn kill_of_a_job_spec_ends_the_job() {
 	let mut s = session();
-	let r = run(&mut s, "sleep 30 & kill %1; wait %1; echo st=$?").await;
+	let secs = FIXTURE_LIFETIME.as_secs();
+	let r = run(&mut s, &format!("sleep {secs} & kill %1; wait %1; echo st=$?")).await;
 	assert_eq!(r.stdout, "st=143\n", "{}", r.stderr);
-	assert!(r.elapsed < Duration::from_secs(5), "took {:?}", r.elapsed);
 }
 
 /// The peak resident set size of `dd` reading one 64 MiB block, as `time

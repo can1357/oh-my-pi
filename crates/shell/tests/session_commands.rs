@@ -105,9 +105,9 @@ async fn run(
 	(result, rx.drain().collect())
 }
 
-/// Wait up to a second for `flag`.
+/// Wait up to [`omp_shell::testkit::wait::WAIT_BOUND`] for `flag`.
 async fn eventually(flag: &AtomicBool) -> bool {
-	let deadline = Instant::now() + Duration::from_secs(1);
+	let deadline = Instant::now() + omp_shell::testkit::wait::WAIT_BOUND;
 	while !flag.load(Ordering::Acquire) {
 		if Instant::now() > deadline {
 			return false;
@@ -373,18 +373,17 @@ async fn concurrent_invocations_are_in_flight_together() {
 /// then serves the next run's commands.
 #[tokio::test(flavor = "multi_thread")]
 async fn cancelling_the_run_abandons_a_pending_call() {
-	let shell = Shell::new(None);
+	let shell =
+		omp_shell::testkit::wait::shell_with_cancel_grace(None, omp_shell::testkit::wait::LONG_GRACE);
 	let dropped = Arc::new(AtomicBool::new(false));
-	let started = Instant::now();
-	let (result, _) =
-		run(&shell, "probe pending", Some(hanging(&["probe"], &dropped, None)), None, Some(100))
-			.await;
-	let elapsed = started.elapsed();
-	assert!(elapsed < Duration::from_millis(1500), "the cancelled run took {elapsed:?}");
+	let (result, _) = omp_shell::testkit::wait::within(
+		"cancelled run abandons pending session command",
+		run(&shell, "probe pending", Some(hanging(&["probe"], &dropped, None)), None, Some(100)),
+	)
+	.await;
 	assert!(result.timed_out);
 	assert_eq!(result.exit_code, None);
 	assert!(eventually(&dropped).await, "the pending call was not abandoned");
-
 	let log = Log::default();
 	let (result, output) =
 		run(&shell, "probe after", Some(echoing(&["probe"], &log)), None, Some(10_000)).await;

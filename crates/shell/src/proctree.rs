@@ -1524,9 +1524,8 @@ mod tests {
 		};
 		tokio::time::sleep(Duration::from_millis(50)).await;
 		child.kill().expect("kill child");
-		let exited = tokio::time::timeout(Duration::from_secs(5), waiter)
+		let exited = crate::testkit::wait::within("the wait ends promptly after exit", waiter)
 			.await
-			.expect("the wait ends promptly after exit")
 			.expect("waiter task")
 			.expect("wait result");
 		assert!(exited, "exit resolves the wait");

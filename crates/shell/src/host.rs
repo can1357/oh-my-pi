@@ -464,11 +464,22 @@ impl PiHost {
 		runtime: tokio::runtime::Handle,
 		sessions: Sessions,
 	) -> Self {
+		Self::with_sessions_and_grace(fs, runtime, sessions, TERM_GRACE)
+	}
+
+	/// [`Self::with_sessions`] with an explicit abandon `grace`, used by
+	/// [`crate::testkit::wait::shell_with_cancel_grace`].
+	pub(crate) fn with_sessions_and_grace(
+		fs: Box<dyn Fs + Send>,
+		runtime: tokio::runtime::Handle,
+		sessions: Sessions,
+		grace: Duration,
+	) -> Self {
 		Self {
 			fs,
 			launcher: Launcher {
 				spawner:  NativeSpawner::new(SpawnConfig {
-					grace: TERM_GRACE,
+					grace,
 					sessions,
 					// The session driver is an async task: exits wake its waker
 					// from waiter threads.

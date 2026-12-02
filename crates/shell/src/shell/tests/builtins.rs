@@ -882,10 +882,11 @@ async fn grep_line_buffered_delivers_before_more_input() {
 		let dir = tempfile::tempdir().expect("temp dir");
 		let cwd = quote_arg(dir.path().to_str().expect("utf8 path"));
 		let command = format!("cd {cwd}; {produce} {filter} | {consume}{finish}");
-		let (result, output) =
-			tokio::time::timeout(std::time::Duration::from_secs(5), execute_captured(command))
-				.await
-				.expect("the consumer must see the match before allowing the producer to exit");
+		let (result, output) = crate::testkit::wait::within(
+			"the consumer must see the match before allowing the producer to exit",
+			execute_captured(command),
+		)
+		.await;
 		assert_eq!(result.exit_code, Some(0), "{output}");
 		assert_eq!(output, "a\n");
 	}
@@ -1876,9 +1877,7 @@ async fn shebangless_background_script_with_fifo_stdin() {
 		quote_arg(dir.path().to_str().expect("utf8 path")),
 	);
 	let (result, output) =
-		tokio::time::timeout(std::time::Duration::from_secs(10), execute_captured(command))
-			.await
-			.expect("FIFO script must finish");
+		crate::testkit::wait::within("FIFO script must finish", execute_captured(command)).await;
 	assert_eq!(result.exit_code, Some(0), "{output}");
 	assert_eq!(output, "hi\ndata\nstatus=0\n");
 }
@@ -2080,16 +2079,14 @@ async fn uutils_head_stdin_read_is_cancellable() {
 		time::sleep(Duration::from_millis(150)).await;
 		token.cancel();
 	});
-	let result = time::timeout(
-		Duration::from_secs(5),
+	let result = crate::testkit::wait::within(
+		"head must return promptly after cancel, not hang on the open pipe",
 		session.run_test_with("head -n 1000000", &params, cancel),
 	)
 	.await;
 	let _ = canceller.await;
 
-	let exec = result
-		.expect("head must return promptly after cancel, not hang on the open pipe")
-		.expect("run");
+	let exec = result.expect("run");
 	// Core contract: prompt return (the 5s timeout did NOT fire) proves the
 	// read unblocked and the blocking task unwound cleanly — no hang, no
 	// detached thread. The session cancels a run with TERM to everything it
@@ -2254,12 +2251,11 @@ async fn say_speaks_through_the_speech_host_of_its_run() {
 #[tokio::test(flavor = "multi_thread")]
 async fn external_started_after_reader_exit_gets_sigpipe() {
 	let command = "seq 1 3000 | xargs -n1 /bin/echo | head -2; echo \"PS=${PIPESTATUS[1]}\"";
-	let (_, output) = tokio::time::timeout(
-		std::time::Duration::from_secs(20),
+	let (_, output) = crate::testkit::wait::within(
+		"xargs must stop once its output pipe is gone",
 		execute_captured(command.to_owned()),
 	)
-	.await
-	.expect("xargs must stop once its output pipe is gone");
+	.await;
 	assert_eq!(output, "1\n2\nxargs: /bin/echo: terminated by signal 13\nPS=125\n");
 }
 /// A builtin that `xargs` ran and the emulated SIGPIPE ended reached xargs as
@@ -2267,11 +2263,10 @@ async fn external_started_after_reader_exit_gets_sigpipe() {
 #[tokio::test(flavor = "multi_thread")]
 async fn xargs_reports_builtin_sigpipe_as_a_signal() {
 	let command = "yes | xargs -n1 echo | head -2; echo \"PS=${PIPESTATUS[1]}\"";
-	let (_, output) = tokio::time::timeout(
-		std::time::Duration::from_secs(20),
+	let (_, output) = crate::testkit::wait::within(
+		"xargs must stop once its output pipe is gone",
 		execute_captured(command.to_owned()),
 	)
-	.await
-	.expect("xargs must stop once its output pipe is gone");
+	.await;
 	assert_eq!(output, "y\ny\nxargs: echo: terminated by signal 13\nPS=125\n");
 }

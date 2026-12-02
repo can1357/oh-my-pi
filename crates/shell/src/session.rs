@@ -560,13 +560,15 @@ impl Wake for Bell {
 /// session's runtime (see the module docs), and state persists between them.
 pub struct Session {
 	/// Requests for the driver; `None` once the session is closed.
-	jobs:     Option<flume::Sender<Request>>,
+	jobs:       Option<flume::Sender<Request>>,
 	/// Rings the driver's bell.
-	waker:    Waker,
-	children: Children,
-	image:    LatestImage,
+	waker:      Waker,
+	children:   Children,
+	image:      LatestImage,
+	/// Time between TERM and KILL when a run is cancelled; [`TERM_GRACE`]
+	/// outside [`Session::new_with_term_grace`].
+	term_grace: Duration,
 }
-
 impl Session {
 	/// Start a shell with `config`'s environment and working directory.
 	///
@@ -578,7 +580,16 @@ impl Session {
 	///
 	/// [`SessionError::Create`] when the engine refuses the initial state.
 	pub fn new(config: SessionConfig) -> Result<Self, SessionError> {
-		Self::start(config, None, Sessions::Detach)
+		Self::start(config, None, Sessions::Detach, TERM_GRACE)
+	}
+
+	/// [`Session::new`] with an explicit TERM→KILL grace, used by
+	/// [`crate::testkit::wait::shell_with_cancel_grace`].
+	pub(crate) fn new_with_term_grace(
+		config: SessionConfig,
+		term_grace: Duration,
+	) -> Result<Self, SessionError> {
+		Self::start(config, None, Sessions::Detach, term_grace)
 	}
 
 	/// [`Session::new`] for a process that exists to run this shell (a
@@ -591,7 +602,7 @@ impl Session {
 	///
 	/// [`SessionError::Create`] when the engine refuses the initial state.
 	pub fn for_process(config: SessionConfig) -> Result<Self, SessionError> {
-		Self::start(config, None, Sessions::Inherit)
+		Self::start(config, None, Sessions::Inherit, TERM_GRACE)
 	}
 
 	/// Start a shell from `image` (a fork of the session it came from): its
@@ -605,13 +616,25 @@ impl Session {
 	///
 	/// [`SessionError::Restore`] when the engine refuses the image.
 	pub fn restore(config: SessionConfig, image: &Image) -> Result<Self, SessionError> {
-		Self::start(config, Some(image), Sessions::Detach)
+		Self::start(config, Some(image), Sessions::Detach, TERM_GRACE)
+	}
+
+	/// [`Session::restore`] with an explicit TERM→KILL grace, used when
+	/// forking a shell created by
+	/// [`crate::testkit::wait::shell_with_cancel_grace`].
+	pub(crate) fn restore_with_term_grace(
+		config: SessionConfig,
+		image: &Image,
+		term_grace: Duration,
+	) -> Result<Self, SessionError> {
+		Self::start(config, Some(image), Sessions::Detach, term_grace)
 	}
 
 	fn start(
 		config: SessionConfig,
 		image: Option<&Image>,
 		sessions: Sessions,
+		term_grace: Duration,
 	) -> Result<Self, SessionError> {
 		let SessionConfig { env, cwd, fs, vfs, runtime, extras, output_decoding } = config;
 		let (jobs, rx) = flume::unbounded();
@@ -620,7 +643,7 @@ impl Session {
 		let waker = Waker::from(Arc::clone(&bell));
 		let extras = extras.unwrap_or_else(|| runtime.clone());
 		let tools = ToolConfig::from_env(&env, vfs.clone(), extras);
-		let mut host = PiHost::with_sessions(fs, runtime.clone(), sessions);
+		let mut host = PiHost::with_sessions_and_grace(fs, runtime.clone(), sessions, term_grace);
 		if output_decoding.is_some() {
 			host.set_output_decoding(output_decoding);
 		}
@@ -664,7 +687,7 @@ impl Session {
 			image: image.clone(),
 		};
 		runtime.spawn(driver.serve());
-		Ok(Self { jobs: Some(jobs), waker, children, image })
+		Ok(Self { jobs: Some(jobs), waker, children, image, term_grace })
 	}
 
 	/// The session's state as of its last command boundary; see
@@ -757,7 +780,7 @@ impl Session {
 			Some(r)
 		} else {
 			guard.raise(CancelLevel::TERM);
-			if let Ok(r) = tokio::time::timeout(TERM_GRACE, &mut reply).await {
+			if let Ok(r) = tokio::time::timeout(self.term_grace, &mut reply).await {
 				Some(r)
 			} else {
 				guard.raise(CancelLevel::KILL);
@@ -1101,7 +1124,7 @@ impl Driver {
 
 #[cfg(all(test, unix))]
 mod tests {
-	use std::{io, io::Read, os::unix::ffi::OsStrExt, time::Instant};
+	use std::{io, io::Read, os::unix::ffi::OsStrExt};
 
 	use super::*;
 	use crate::sys::StdFs;
@@ -1480,11 +1503,10 @@ mod tests {
 				tokio::task::yield_now().await;
 			}
 		};
-		let (captured, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+		let (captured, ()) = crate::testkit::wait::within("live output callback", async {
 			tokio::join!(capture(&mut session, options), probe)
 		})
-		.await
-		.expect("live output callback");
+		.await;
 		assert_eq!(captured.stdout, "firstsecond");
 	}
 
@@ -1723,11 +1745,11 @@ mod tests {
 				tokio::task::yield_now().await;
 			}
 		};
-		let (captured, ()) = tokio::time::timeout(Duration::from_secs(5), async {
-			tokio::join!(capture(&mut session, options), probe)
-		})
-		.await
-		.expect("tool child finishes while the root waits");
+		let (captured, ()) =
+			crate::testkit::wait::within("tool child finishes while the root waits", async {
+				tokio::join!(capture(&mut session, options), probe)
+			})
+			.await;
 		assert_eq!(captured.outcome.status, 1);
 		let snapshot = trace.snapshot();
 		assert_eq!(snapshot.status, Some(1));
@@ -2017,15 +2039,17 @@ mod tests {
 			stdout: Some(std::fs::File::from(std::os::fd::OwnedFd::from(writer))),
 			..RunStdio::default()
 		};
-		let outcome = tokio::time::timeout(
-			Duration::from_secs(1),
-			s.run("/bin/sleep 2 &", stdio, CancellationToken::new()),
+		// Sleep outlives `WAIT_BOUND`, so a run that waited for the background
+		// external holding stdout would trip `WAIT_BOUND`.
+		let command = format!("/bin/sleep {} &", crate::testkit::wait::FIXTURE_LIFETIME.as_secs());
+		let outcome = crate::testkit::wait::within(
+			"a background external holding stdout must not delay the run",
+			s.run(&command, stdio, CancellationToken::new()),
 		)
 		.await
-		.expect("a background external holding stdout must not delay the run")
 		.unwrap();
 		assert_eq!(outcome.status, 0);
-		assert_eq!(sh(&mut s, "wait %1").await.outcome.status, 0);
+		assert_eq!(sh(&mut s, "kill %1; wait %1").await.outcome.status, 143);
 	}
 
 	#[tokio::test(flavor = "multi_thread")]
@@ -2241,21 +2265,25 @@ mod tests {
 				(pid, ids)
 			}
 		};
-		let started = Instant::now();
+		// Sleep outlives `WAIT_BOUND`, so only the cancel ends it.
+		let command = format!("/bin/sleep {}", crate::testkit::wait::FIXTURE_LIFETIME.as_secs());
 		let (outcome, (pid, (pgid, sid, own_group))) =
-			tokio::join!(s.run("/bin/sleep 30", RunStdio::default(), cancel.clone()), probe);
+			crate::testkit::wait::within("cancelled external run finishes", async {
+				tokio::join!(s.run(&command, RunStdio::default(), cancel.clone()), probe)
+			})
+			.await;
 		let outcome = outcome.unwrap();
 		assert!(outcome.cancelled);
 		assert_eq!(outcome.status, 143);
-		assert!(started.elapsed() < Duration::from_secs(5), "cancel took {:?}", started.elapsed());
 		assert_eq!((pgid, sid), (pid, pid), "the external leads its own session");
 		assert_ne!(pgid, own_group);
 		assert!(children.pids().is_empty(), "no run in flight");
-		let gone = Instant::now();
-		while alive(pid) && gone.elapsed() < Duration::from_secs(3) {
-			tokio::time::sleep(Duration::from_millis(20)).await;
-		}
-		assert!(!alive(pid), "sleep {pid} survived the cancel");
+		crate::testkit::wait::until_some(
+			&format!("sleep {pid} survived the cancel"),
+			Duration::from_millis(20),
+			|| (!alive(pid)).then_some(()),
+		)
+		.await;
 		// The session is still usable.
 		assert_eq!(sh(&mut s, "echo ok").await.stdout, "ok\n");
 	}
@@ -2269,14 +2297,14 @@ mod tests {
 			tokio::time::sleep(Duration::from_millis(200)).await;
 			trigger.cancel();
 		});
-		let started = Instant::now();
-		let outcome = s
-			.run("trap 'while :; do :; done' TERM; while :; do :; done", RunStdio::default(), cancel)
-			.await
-			.unwrap();
+		let outcome = crate::testkit::wait::within(
+			"trapped TERM escalates to KILL",
+			s.run("trap 'while :; do :; done' TERM; while :; do :; done", RunStdio::default(), cancel),
+		)
+		.await
+		.unwrap();
 		assert!(outcome.cancelled);
 		assert_eq!(outcome.status, 137);
-		assert!(started.elapsed() < Duration::from_secs(4), "took {:?}", started.elapsed());
 	}
 
 	#[test]

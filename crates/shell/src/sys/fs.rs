@@ -1492,7 +1492,7 @@ mod tests {
 		}
 		assert_eq!(forget_waits(), waits, "a re-poll waited for the readiness thread");
 		w.write_all(b"x").unwrap();
-		let deadline = Instant::now() + Duration::from_secs(10);
+		let deadline = Instant::now() + crate::testkit::wait::WAIT_BOUND;
 		while !woken.0.load(Ordering::SeqCst) {
 			assert!(Instant::now() < deadline, "the latest waker was not woken");
 			thread::park_timeout(Duration::from_millis(100));
@@ -1539,7 +1539,7 @@ mod tests {
 		fn finish(p: &mut Box<dyn crate::bash::FsPending<Box<dyn File>>>) -> Box<dyn File> {
 			let waker = Waker::from(Arc::new(Unpark(thread::current())));
 			let mut cx = Context::from_waker(&waker);
-			let deadline = Instant::now() + Duration::from_secs(10);
+			let deadline = Instant::now() + crate::testkit::wait::WAIT_BOUND;
 			loop {
 				if let Poll::Ready(r) = p.poll(&mut cx) {
 					return r.unwrap();
@@ -1744,7 +1744,7 @@ mod tests {
 
 		impl Flag {
 			fn wait(&self, what: &str) {
-				let deadline = Instant::now() + Duration::from_secs(10);
+				let deadline = Instant::now() + crate::testkit::wait::WAIT_BOUND;
 				while !self.0.swap(false, std::sync::atomic::Ordering::SeqCst) {
 					assert!(Instant::now() < deadline, "not woken: {what}");
 					thread::sleep(Duration::from_millis(5));
@@ -1760,7 +1760,7 @@ mod tests {
 			drop(p);
 			// Once the helper's read end is closed, no reader is left: a
 			// non-blocking write open fails with ENXIO.
-			let deadline = Instant::now() + Duration::from_secs(10);
+			let deadline = Instant::now() + crate::testkit::wait::WAIT_BOUND;
 			loop {
 				let r = fs::OpenOptions::new()
 					.write(true)

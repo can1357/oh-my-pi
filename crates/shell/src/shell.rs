@@ -49,19 +49,20 @@ use crate::{
 
 /// A live engine session and the filesystem it runs on.
 struct ShellSessionCore {
-	session:    Session,
+	session:      Session,
 	/// The engine's filesystem slot (shared with the session's host). Each run
 	/// installs a cancellation-scoped view of the session filesystem, or of
 	/// the run's own override, and restores the session filesystem after it.
-	slot:       VfsFs,
+	slot:         VfsFs,
 	/// Session filesystem.
-	filesystem: Fs,
+	filesystem:   Fs,
 	/// The shell's working directory after the last command.
-	cwd:        BString,
+	cwd:          BString,
 	/// `errexit` was on when the last run ended.
-	errexit:    bool,
+	errexit:      bool,
+	/// Delay before cancelling output readers after run cancellation.
+	reader_grace: Duration,
 }
-
 impl ShellSessionCore {
 	/// Record where a finished run left the shell.
 	fn track(&mut self, outcome: &RunOutcome) {
@@ -303,16 +304,18 @@ impl SessionHandles {
 }
 
 pub struct Shell {
-	session:     Arc<TokioMutex<Option<ShellSessionCore>>>,
-	abort_state: ShellAbortState,
-	config:      ShellConfig,
-	active:      ActiveSession,
+	session:      Arc<TokioMutex<Option<ShellSessionCore>>>,
+	abort_state:  ShellAbortState,
+	config:       ShellConfig,
+	active:       ActiveSession,
 	/// The shell is this process's own ([`Shell::for_process`]).
-	process:     bool,
+	process:      bool,
 	/// The URL mounts of the session (`urlmap`); a fork starts with a copy.
-	mounts:      Mounts,
+	mounts:       Mounts,
+	/// Per-shell cancel grace override for
+	/// [`crate::testkit::wait::shell_with_cancel_grace`].
+	cancel_grace: Option<Duration>,
 }
-
 impl Shell {
 	#[must_use]
 	pub fn new(options: Option<ShellOptions>) -> Self {
@@ -366,6 +369,15 @@ impl Shell {
 		shell
 	}
 
+	/// [`Shell::new`] with all cancel graces (`TERM_GRACE`,
+	/// `CANCEL_READER_GRACE`, `CANCEL_RUN_GRACE`) set to `grace` for this
+	/// shell alone.
+	pub(crate) fn with_cancel_grace(options: Option<ShellOptions>, grace: Duration) -> Self {
+		let mut shell = Self::new(options);
+		shell.cancel_grace = Some(grace);
+		shell
+	}
+
 	fn with_config(config: ShellConfig) -> Self {
 		Self {
 			session: Arc::new(TokioMutex::new(None)),
@@ -374,6 +386,7 @@ impl Shell {
 			active: ActiveSession::default(),
 			process: false,
 			mounts: Mounts::default(),
+			cancel_grace: None,
 		}
 	}
 
@@ -392,6 +405,7 @@ impl Shell {
 			..self.config.clone()
 		});
 		fork.mounts = self.mounts.snapshot();
+		fork.cancel_grace = self.cancel_grace;
 		fork
 	}
 
@@ -447,6 +461,7 @@ impl Shell {
 			self.config.clone(),
 			self.process,
 			self.mounts.clone(),
+			self.cancel_grace,
 			run_config,
 			on_chunk,
 			&mut cancel_token,
@@ -676,12 +691,14 @@ async fn run_shell_session(
 	config: ShellConfig,
 	process: bool,
 	mounts: Mounts,
+	cancel_grace: Option<Duration>,
 	run_config: ShellRunConfig,
 	on_chunk: Option<Sender<String>>,
 	ct: &mut CancelToken,
 ) -> Result<ShellRunResult> {
 	let tokio_cancel = CancellationToken::new();
 	let run = abort_state.next_run();
+	let run_grace = cancel_grace.unwrap_or(CANCEL_RUN_GRACE);
 	let mut run_task = tokio::spawn({
 		let session = session.clone();
 		let abort_state = abort_state.clone();
@@ -693,7 +710,9 @@ async fn run_shell_session(
 			let core = if let Some(core) = &mut *session_guard {
 				core
 			} else {
-				let core = create_session_as(&config, Some(&tokio_cancel), process, mounts).await?;
+				let core =
+					create_session_as(&config, Some(&tokio_cancel), process, mounts, cancel_grace)
+						.await?;
 				*active.lock() = Some(SessionHandles::of(&core.session));
 				session_guard.insert(core)
 			};
@@ -710,14 +729,13 @@ async fn run_shell_session(
 		res = &mut run_task => res,
 		reason = ct.wait() => {
 			tokio_cancel.cancel();
-			let graceful = time::timeout(CANCEL_RUN_GRACE, &mut run_task).await;
+			let graceful = time::timeout(run_grace, &mut run_task).await;
 			// A run that wound down by itself leaves the session usable, with
 			// the background jobs earlier commands left running (a cancel
 			// spares them). One that had to be dropped, or that failed, leaves
 			// the session in an unknown state: end it.
 			let usable = matches!(graceful, Ok(Ok(Ok(_))));
 			if graceful.is_err() {
-				// Dropping the run stops the command with `KILL`.
 				run_task.abort();
 				let _ = run_task.await;
 			}
@@ -1047,7 +1065,7 @@ async fn create_session_for_run(
 	config: &ShellConfig,
 	cancel_token: Option<&CancellationToken>,
 ) -> Result<ShellSessionCore> {
-	create_session_as(config, cancel_token, false, Mounts::default()).await
+	create_session_as(config, cancel_token, false, Mounts::default(), None).await
 }
 
 /// [`create_session_for_run`] with `mounts` in front of its filesystem; with
@@ -1057,6 +1075,7 @@ async fn create_session_as(
 	cancel_token: Option<&CancellationToken>,
 	process: bool,
 	mounts: Mounts,
+	cancel_grace: Option<Duration>,
 ) -> Result<ShellSessionCore> {
 	let cancel = cancel_token.cloned().unwrap_or_default();
 	let runtime = tokio::runtime::Handle::current();
@@ -1085,10 +1104,12 @@ async fn create_session_as(
 		extras: config.extras.clone(),
 		output_decoding: None,
 	};
-	let session = match &config.seed {
-		Some(image) => Session::restore(session_config, image),
-		None if process => Session::for_process(session_config),
-		None => Session::new(session_config),
+	let session = match (&config.seed, cancel_grace) {
+		(Some(image), Some(grace)) => Session::restore_with_term_grace(session_config, image, grace),
+		(Some(image), None) => Session::restore(session_config, image),
+		(None, _) if process => Session::for_process(session_config),
+		(None, Some(grace)) => Session::new_with_term_grace(session_config, grace),
+		(None, None) => Session::new(session_config),
 	}
 	.map_err(|err| Error::msg(format!("Failed to initialize shell: {err}")))?;
 	let mut core = ShellSessionCore {
@@ -1097,9 +1118,8 @@ async fn create_session_as(
 		filesystem: config.filesystem.clone(),
 		cwd,
 		errexit: false,
+		reader_grace: cancel_grace.unwrap_or(CANCEL_READER_GRACE),
 	};
-
-	// A seed already holds both.
 	if config.seed.is_none() {
 		if !has_env_var {
 			apply_env_fallback(&mut core, &cancel)
@@ -1786,12 +1806,13 @@ async fn run_shell_command_once(
 			}
 		}
 	});
+	let reader_grace = session.reader_grace;
 	let cancel_bridge = tokio::spawn({
 		let cancel_token = cancel_token.clone();
 		let reader_cancel = reader_cancel.clone();
 		async move {
 			cancel_token.cancelled().await;
-			time::sleep(CANCEL_READER_GRACE).await;
+			time::sleep(reader_grace).await;
 			reader_cancel.cancel();
 		}
 	});
@@ -1935,12 +1956,13 @@ async fn run_shell_command_streams_in_filesystem(
 		activity_tx,
 	)));
 
+	let reader_grace = session.reader_grace;
 	let cancel_bridge = tokio::spawn({
 		let cancel_token = cancel_token.clone();
 		let reader_cancel = reader_cancel.clone();
 		async move {
 			cancel_token.cancelled().await;
-			time::sleep(CANCEL_READER_GRACE).await;
+			time::sleep(reader_grace).await;
 			reader_cancel.cancel();
 		}
 	});

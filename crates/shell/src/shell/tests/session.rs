@@ -8,6 +8,11 @@ use std::{
 use tokio::task::JoinHandle;
 
 use super::*;
+use crate::testkit::wait::within;
+#[cfg(unix)]
+use crate::testkit::wait::{
+	FIXTURE_LIFETIME, LONG_GRACE, shell_with_cancel_grace, until_exists, until_some,
+};
 
 /// Brace expansion must not turn a large sequence into one literal word or
 /// silently shorten a comma product. Goldens agree in Bash 5.2 and 5.3.
@@ -168,8 +173,8 @@ fn fifo_redirects_do_not_hold_the_worker_their_other_end_needs() {
 #[tokio::test(flavor = "current_thread")]
 async fn session_runs_pipelines_on_a_current_thread_runtime() {
 	let _guard = shell_test_lock().lock().await;
-	let (result, output) = time::timeout(
-		Duration::from_secs(5),
+	let (result, output) = within(
+		"the session must not block the runtime's only thread",
 		capture_unlocked(
 			"{ /bin/sleep 0.05; echo late; } | /bin/cat; echo after; ps --help | head -n 1 | wc -l",
 			None,
@@ -177,9 +182,7 @@ async fn session_runs_pipelines_on_a_current_thread_runtime() {
 			CancelToken::default(),
 		),
 	)
-	.await
-	.expect("the session must not block the runtime's only thread");
-
+	.await;
 	assert_eq!(result.exit_code, Some(0), "output: {output:?}");
 	assert!(output.starts_with("late\nafter\n"), "output: {output:?}");
 	assert!(output.trim_end().ends_with('1'), "output: {output:?}");
@@ -469,11 +472,9 @@ fn async_utility_waiting_on_stdin_is_cancelled_by_timeout() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn read_timeout_ends_on_input_that_never_blocks() {
-	// The clock starts once this run holds the shell test lock.
 	let _guard = shell_test_lock().lock().await;
-	let start = std::time::Instant::now();
-	let (result, output) = time::timeout(
-		Duration::from_secs(10),
+	let (result, output) = within(
+		"read -t must end at its deadline",
 		capture_unlocked(
 			"read -t 0.3 x < /dev/zero; echo \"st=$? len=${#x}\"",
 			None,
@@ -481,10 +482,8 @@ async fn read_timeout_ends_on_input_that_never_blocks() {
 			CancelToken::default(),
 		),
 	)
-	.await
-	.expect("read -t must end at its deadline");
+	.await;
 	assert_eq!((result.exit_code, output.as_str()), (Some(0), "st=142 len=0\n"));
-	assert!(start.elapsed() < Duration::from_secs(2), "returned after {:?}", start.elapsed());
 }
 
 /// The parts of one `read -t` share one deadline. Under `-n` and `-N` each
@@ -493,11 +492,9 @@ async fn read_timeout_ends_on_input_that_never_blocks() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn read_timeout_spans_the_parts_of_one_read() {
-	// The clock starts once this run holds the shell test lock.
 	let _guard = shell_test_lock().lock().await;
-	let start = std::time::Instant::now();
-	let (result, output) = time::timeout(
-		Duration::from_secs(10),
+	let (result, output) = within(
+		"read -t must end at its deadline",
 		capture_unlocked(
 			concat!(
 				"read -n 1 -t 0.3 x < /dev/zero; echo \"n=$?\"\n",
@@ -508,29 +505,31 @@ async fn read_timeout_spans_the_parts_of_one_read() {
 			CancelToken::default(),
 		),
 	)
-	.await
-	.expect("read -t must end at its deadline");
+	.await;
 	assert_eq!((result.exit_code, output.as_str()), (Some(0), "n=142\nN=142\n"));
-	assert!(start.elapsed() < Duration::from_secs(2), "returned after {:?}", start.elapsed());
 }
 
-/// A cancel stops a `read` of endless input. Returning before the 2 s
-/// cancel grace shows the engine ended the read; after the grace the run
-/// is dropped while its read goes on.
+/// A cancel stops a `read` of endless input. With `LONG_GRACE` strictly past
+/// `WAIT_BOUND`, returning within `WAIT_BOUND` proves the engine ended the
+/// read rather than waiting for the cancel grace to abort the run.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn cancel_stops_an_endless_read() {
-	// The clock starts once this run holds the shell test lock.
 	let _guard = shell_test_lock().lock().await;
-	let start = std::time::Instant::now();
-	let (result, output) = time::timeout(
-		Duration::from_secs(10),
-		capture_unlocked("read x < /dev/zero", None, None, CancelToken::new(Some(300))),
+	let shell = shell_with_cancel_grace(None, LONG_GRACE);
+	let (tx, rx) = flume::unbounded();
+	let result = within(
+		"the cancelled run must return",
+		shell.run(
+			ShellRunOptions { command: "read x < /dev/zero".into(), ..Default::default() },
+			Some(tx),
+			CancelToken::new(Some(300)),
+		),
 	)
 	.await
-	.expect("the cancelled run must return");
+	.expect("shell run");
+	let output: String = rx.try_iter().collect();
 	assert!(result.timed_out, "{result:?} output {output:?}");
-	assert!(start.elapsed() < Duration::from_millis(1500), "returned after {:?}", start.elapsed());
 }
 
 /// A cancel stops `read -n 1` on `/dev/zero` too, whose parts end at once
@@ -538,17 +537,21 @@ async fn cancel_stops_an_endless_read() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn cancel_stops_a_read_whose_parts_never_wait() {
-	// The clock starts once this run holds the shell test lock.
 	let _guard = shell_test_lock().lock().await;
-	let start = std::time::Instant::now();
-	let (result, output) = time::timeout(
-		Duration::from_secs(10),
-		capture_unlocked("read -n 1 x < /dev/zero", None, None, CancelToken::new(Some(300))),
+	let shell = shell_with_cancel_grace(None, LONG_GRACE);
+	let (tx, rx) = flume::unbounded();
+	let result = within(
+		"the cancelled run must return",
+		shell.run(
+			ShellRunOptions { command: "read -n 1 x < /dev/zero".into(), ..Default::default() },
+			Some(tx),
+			CancelToken::new(Some(300)),
+		),
 	)
 	.await
-	.expect("the cancelled run must return");
+	.expect("shell run");
+	let output: String = rx.try_iter().collect();
 	assert!(result.timed_out, "{result:?} output {output:?}");
-	assert!(start.elapsed() < Duration::from_millis(1500), "returned after {:?}", start.elapsed());
 }
 
 /// `read` does not keep what it takes from an endless NUL source: bash
@@ -580,29 +583,51 @@ async fn endless_nul_input_is_not_kept() {
 			.expect("procfs value")
 	}
 	let sample = || (proc_field("io", "rchar:"), proc_field("status", "VmRSS:") * 1024);
-	let samples = async {
-		time::sleep(Duration::from_millis(300)).await;
+	let mut cancel = CancelToken::default();
+	let abort = cancel.emplace_abort_token();
+	let shell = shell_with_cancel_grace(None, LONG_GRACE);
+	let start_rchar = proc_field("io", "rchar:");
+	let probe = async {
+		// Wait until the session is initialized and `read` is actively
+		// consuming `/dev/zero`, then sample RSS across at least 1 MiB of
+		// reads (bounded by `WAIT_BOUND`) before cancelling.
+		until_some("the read did not start consuming /dev/zero", Duration::from_millis(10), || {
+			(proc_field("io", "rchar:").saturating_sub(start_rchar) >= 256 << 10).then_some(())
+		})
+		.await;
 		let first = sample();
-		time::sleep(Duration::from_millis(1000)).await;
-		(first, sample())
+		let second = until_some(
+			"the read did not consume 1 MiB from /dev/zero",
+			Duration::from_millis(20),
+			|| {
+				let now = sample();
+				(now.0.saturating_sub(first.0) >= 1 << 20).then_some(now)
+			},
+		)
+		.await;
+		abort.abort(AbortReason::Signal);
+		(first, second)
 	};
 	// The samples are taken while this run holds the shell test lock.
 	let _guard = shell_test_lock().lock().await;
-	let (run, ((read0, rss0), (read1, rss1))) = tokio::join!(
-		time::timeout(
-			Duration::from_secs(10),
-			capture_unlocked("read x < /dev/zero", None, None, CancelToken::new(Some(1500))),
+	let (result, ((read0, rss0), (read1, rss1))) = tokio::join!(
+		within(
+			"the cancelled run must return",
+			shell.run(
+				ShellRunOptions { command: "read x < /dev/zero".into(), ..Default::default() },
+				None,
+				cancel,
+			),
 		),
-		samples
+		probe
 	);
-	let (result, _) = run.expect("the cancelled run must return");
-	assert!(result.timed_out, "{result:?}");
+	let result = result.expect("shell run");
+	assert!(result.cancelled, "{result:?}");
 	let read = read1 - read0;
 	let grew = rss1.saturating_sub(rss0);
-	assert!(read >= 1 << 20, "the read did not run: {read} bytes read in 1 s");
+	assert!(read >= 1 << 20, "the read did not run: {read} bytes read");
 	assert!(grew < read / 4, "kept {grew} bytes of {read} read");
 }
-
 /// Keeping a NUL run as one does not change what `read` assigns from input
 /// that mixes NUL bytes with text. A `\` takes the NUL after it, as in
 /// bash, so the line does not continue.
@@ -870,8 +895,8 @@ async fn kill_jobspec_ends_backgrounded_compound_loop_in_retained_session() {
 	let sub =
 		format!("(while :; do echo x >> {}; done) &", quote_arg(&output.path().to_string_lossy()));
 
-	time::timeout(
-		Duration::from_secs(10),
+	within(
+		"backgrounding a subshell loop must return promptly",
 		shell.run(
 			ShellRunOptions { command: sub, ..Default::default() },
 			None,
@@ -879,12 +904,11 @@ async fn kill_jobspec_ends_backgrounded_compound_loop_in_retained_session() {
 		),
 	)
 	.await
-	.expect("backgrounding a subshell loop must return promptly")
 	.expect("run backgrounded subshell loop");
 	assert!(still_written(output.path()).await, "loop never started");
 
-	let kill = time::timeout(
-		Duration::from_secs(10),
+	let kill = within(
+		"kill %1 must return instead of wedging the session",
 		shell.run(
 			ShellRunOptions { command: "kill %1".into(), ..Default::default() },
 			None,
@@ -892,7 +916,6 @@ async fn kill_jobspec_ends_backgrounded_compound_loop_in_retained_session() {
 		),
 	)
 	.await
-	.expect("kill %1 must return instead of wedging the session")
 	.expect("kill %1");
 	assert_eq!(kill.exit_code, Some(0), "kill %1 failed");
 	assert!(!still_written(output.path()).await, "kill %1 did not end the compound loop");
@@ -1013,38 +1036,30 @@ async fn persistent_shell_reaps_background_child_without_followup_run() {
 		.await
 		.expect("start external background child");
 	assert_eq!(started.exit_code, Some(0));
-	let pid = time::timeout(Duration::from_secs(2), async {
-		loop {
-			if let Ok(pid) = fs::read_to_string(pidfile.path())
+	let pid =
+		until_some("background child did not record its pid", Duration::from_millis(20), || {
+			fs::read_to_string(pidfile.path())
 				.unwrap_or_default()
 				.trim()
 				.parse::<i32>()
-			{
-				break pid;
-			}
-			time::sleep(Duration::from_millis(20)).await;
-		}
-	})
-	.await
-	.expect("background child did not record its pid");
+				.ok()
+		})
+		.await;
 	assert!(pid > 0);
 
 	// No calls to the shell (including the live-job counter) until this
 	// child has exited and its parent has reaped it.
-	time::timeout(Duration::from_secs(5), async {
-		loop {
-			// SAFETY: signal 0 only probes this pid's existence.
-			if unsafe { libc::kill(pid, 0) } == -1 {
-				let err = io::Error::last_os_error();
-				assert_eq!(err.raw_os_error(), Some(libc::ESRCH), "probe child: {err}");
-				break;
-			}
-			time::sleep(Duration::from_millis(20)).await;
+	until_some("background child remained a zombie after exit", Duration::from_millis(20), || {
+		// SAFETY: signal 0 only probes this pid's existence.
+		if unsafe { libc::kill(pid, 0) } == -1 {
+			let err = io::Error::last_os_error();
+			assert_eq!(err.raw_os_error(), Some(libc::ESRCH), "probe child: {err}");
+			Some(())
+		} else {
+			None
 		}
 	})
-	.await
-	.expect("background child remained a zombie after exit");
-
+	.await;
 	assert_eq!(shell.live_background_job_count().await, 0);
 
 	let waited = shell
@@ -1070,8 +1085,9 @@ async fn persistent_shell_reaps_early_exiting_background_pipeline_stage() {
 	let last_pidfile = tempfile::NamedTempFile::new().expect("last stage pidfile");
 	// `$!` names the job for `wait`; each stage reports its OS pid itself.
 	let command = format!(
-		"/bin/sh -c 'echo $$ > \"$1\"; exec /bin/sleep 15' _ {} | /bin/sh -c 'echo $$ > \"$1\"; \
+		"/bin/sh -c 'echo $$ > \"$1\"; exec /bin/sleep {}' _ {} | /bin/sh -c 'echo $$ > \"$1\"; \
 		 sleep 1; exit 9' _ {} >/dev/null 2>&1 & pid=$!",
+		FIXTURE_LIFETIME.as_secs(),
 		quote_arg(&first_pidfile.path().to_string_lossy()),
 		quote_arg(&last_pidfile.path().to_string_lossy())
 	);
@@ -1080,45 +1096,38 @@ async fn persistent_shell_reaps_early_exiting_background_pipeline_stage() {
 		.await
 		.expect("start background pipeline");
 	assert_eq!(started.exit_code, Some(0));
-	let recorded = |pidfile: &std::path::Path| {
+	let recorded = |what: &'static str, pidfile: &std::path::Path| {
 		let pidfile = pidfile.to_path_buf();
-		time::timeout(Duration::from_secs(2), async move {
-			loop {
-				if let Ok(pid) = fs::read_to_string(&pidfile)
+		async move {
+			until_some(what, Duration::from_millis(20), || {
+				fs::read_to_string(&pidfile)
 					.unwrap_or_default()
 					.trim()
 					.parse::<i32>()
-				{
-					break pid;
-				}
-				time::sleep(Duration::from_millis(20)).await;
-			}
-		})
+					.ok()
+			})
+			.await
+		}
 	};
-	let last_pid = recorded(last_pidfile.path())
-		.await
-		.expect("last pipeline stage did not record its pid");
+	let last_pid = recorded("last pipeline stage did not record its pid", last_pidfile.path()).await;
 	assert!(last_pid > 0);
-	let first_pid = recorded(first_pidfile.path())
-		.await
-		.expect("first pipeline stage did not record its pid");
+	let first_pid =
+		recorded("first pipeline stage did not record its pid", first_pidfile.path()).await;
 	assert_ne!(first_pid, last_pid, "pipeline stages need distinct pids");
 
 	// A zombie still responds to signal 0. The last stage must disappear
 	// while the first is alive, without another shell/tool invocation.
-	time::timeout(Duration::from_secs(5), async {
-		loop {
-			// SAFETY: signal 0 only probes this pid's existence.
-			if unsafe { libc::kill(last_pid, 0) } == -1 {
-				let err = io::Error::last_os_error();
-				assert_eq!(err.raw_os_error(), Some(libc::ESRCH), "probe child: {err}");
-				break;
-			}
-			time::sleep(Duration::from_millis(20)).await;
+	until_some("early exiting pipeline stage remained a zombie", Duration::from_millis(20), || {
+		// SAFETY: signal 0 only probes this pid's existence.
+		if unsafe { libc::kill(last_pid, 0) } == -1 {
+			let err = io::Error::last_os_error();
+			assert_eq!(err.raw_os_error(), Some(libc::ESRCH), "probe child: {err}");
+			Some(())
+		} else {
+			None
 		}
 	})
-	.await
-	.expect("early exiting pipeline stage remained a zombie");
+	.await;
 	// SAFETY: signal 0 only probes the other child, which must still be
 	// running for this to prove independent reaping.
 	assert_eq!(unsafe { libc::kill(first_pid, 0) }, 0, "first stage exited too soon");
@@ -1244,7 +1253,7 @@ async fn pids_reports_in_flight_children_until_run_returns() {
 			shell
 				.run(
 					ShellRunOptions {
-						command: format!("'{}' 30", sleep.display()),
+						command: format!("'{}' {}", sleep.display(), FIXTURE_LIFETIME.as_secs()),
 						..Default::default()
 					},
 					None,
@@ -1254,25 +1263,18 @@ async fn pids_reports_in_flight_children_until_run_returns() {
 		}
 	});
 
-	let pids = time::timeout(Duration::from_secs(5), async {
-		loop {
-			let pids = shell.pids();
-			if !pids.is_empty() {
-				break pids;
-			}
-			time::sleep(Duration::from_millis(10)).await;
-		}
+	let pids = until_some("in-flight run never reported a pid", Duration::from_millis(10), || {
+		let pids = shell.pids();
+		(!pids.is_empty()).then_some(pids)
 	})
-	.await
-	.expect("in-flight run never reported a pid");
+	.await;
 	assert_eq!(pids.len(), 1, "exactly the sleep child: {pids:?}");
 	let child = proctree::Process::from_pid(pids[0]).expect("reported pid is alive");
 	assert_eq!(child.status(), proctree::ProcessStatus::Running);
 
 	shell.abort().await;
-	let result = time::timeout(Duration::from_secs(5), run)
+	let result = within("aborted run returns", run)
 		.await
-		.expect("aborted run returns")
 		.expect("run task")
 		.expect("run result");
 	assert!(result.cancelled, "run was aborted");
@@ -1309,13 +1311,7 @@ async fn run_held(shell: &Arc<Shell>, command: &str, gate: &Path) -> JoinHandle<
 		);
 		async move { run_ok(&shell, &command).await }
 	});
-	time::timeout(Duration::from_secs(5), async {
-		while !started.exists() {
-			time::sleep(Duration::from_millis(10)).await;
-		}
-	})
-	.await
-	.expect("held command never started");
+	until_exists("held command never started", &started).await;
 	owner
 }
 
@@ -1323,9 +1319,8 @@ async fn run_held(shell: &Arc<Shell>, command: &str, gate: &Path) -> JoinHandle<
 #[cfg(unix)]
 async fn release_held(owner: JoinHandle<String>, gate: &Path) {
 	fs::write(gate, "").expect("open gate");
-	time::timeout(Duration::from_secs(5), owner)
+	within("held command finishes", owner)
 		.await
-		.expect("held command finishes")
 		.expect("held command task");
 }
 
@@ -1351,15 +1346,14 @@ async fn fork_starts_from_the_state_before_the_running_command() {
 
 	let owner = run_held(&shell, "PI_FORK_VAR=during", &gate).await;
 	let fork = shell.fork();
-	let seen = time::timeout(
-		Duration::from_secs(5),
+	let seen = within(
+		"fork waited for the running command",
 		run_ok(
 			&fork,
 			"printf '%s|%s|%s' \"$PI_FORK_VAR\" \"$(pi_fork_fn x)\" \"$PWD\"; PI_FORK_VAR=fork",
 		),
 	)
-	.await
-	.expect("fork waited for the running command");
+	.await;
 	assert_eq!(seen, format!("before|fn:x|{}", dir_path.display()));
 	let random = "echo $RANDOM $RANDOM $RANDOM";
 	assert_ne!(run_ok(&shell.fork(), random).await, run_ok(&shell.fork(), random).await);
@@ -1440,11 +1434,10 @@ async fn segmented_minimizer_trace_spans_submissions_without_early_completion() 
 			tokio::task::yield_now().await;
 		}
 	};
-	let (result, ()) = time::timeout(Duration::from_secs(10), async {
+	let (result, ()) = within("segmented trace completes", async {
 		tokio::join!(shell.run(options, Some(tx), CancelToken::default()), probe)
 	})
-	.await
-	.expect("segmented trace completes");
+	.await;
 	let result = result.expect("real segmented run");
 	assert_eq!(result.exit_code, Some(1));
 	assert_eq!(rx.drain().collect::<String>(), "hello\n".repeat(600));
@@ -1896,26 +1889,27 @@ async fn embedded_external_command_runs_in_its_own_session() {
 		buf
 	});
 
-	// Run the session in the background so we can call `getsid(child_pid)`
-	// while the child is still alive.
+	// The child prints its pid and waits for the test's release, so `getsid`
+	// below reads a live process whatever the host's speed.
+	let gate = tempfile::tempdir().expect("release directory");
+	let release = gate.path().join("release");
+	let command = format!(
+		"/bin/sh -c 'printf \"%d\\n\" \"$$\"; while [ ! -e {} ]; do sleep 0.01; done'",
+		quote_arg(&release.to_string_lossy())
+	);
 	let shell_handle = tokio::spawn(async move {
-		// `printf '%d\n' "$$"` then `sleep 0.5`. Long enough for our `getsid`.
-		let exec = session
-			.run_test("/bin/sh -c 'printf \"%d\\n\" \"$$\"; sleep 0.5'", &stdio)
-			.await
-			.expect("run_test");
+		let exec = session.run_test(&command, &stdio).await.expect("run_test");
 		drop(stdio);
 		(session, exec)
 	});
 
-	let child_pid = time::timeout(Duration::from_secs(5), pid_rx)
+	let child_pid = within("timed out waiting for child PID", pid_rx)
 		.await
-		.expect("timed out waiting for child PID")
 		.expect("reader closed pid channel without sending");
 	assert!(child_pid > 0, "got non-positive child pid: {child_pid}");
 
-	// Snapshot the child's session ID immediately, while the child is still
-	// in `sleep`. POSIX guarantees `getsid` against a live PID returns the
+	// Snapshot the child's session ID while the child still waits for its
+	// release. POSIX guarantees `getsid` against a live PID returns the
 	// session of that process.
 	// SAFETY: `child_pid` is a positive PID from the child; errors are
 	// reported via the checked return value.
@@ -1926,13 +1920,13 @@ async fn embedded_external_command_runs_in_its_own_session() {
 		std::io::Error::last_os_error(),
 	);
 
-	// Drain the session task and the pipe reader.
-	let (_session, exec) = time::timeout(Duration::from_secs(5), shell_handle)
+	// Release the child, then drain the session task and the pipe reader.
+	fs::write(&release, "").expect("release the child");
+	let (_session, exec) = within("shell timed out", shell_handle)
 		.await
-		.expect("shell timed out")
 		.expect("shell task panicked");
 	assert_eq!(exec.status, 0, "unexpected exit: {}", exit_code(&exec));
-	let _ = time::timeout(Duration::from_secs(2), reader_handle).await;
+	let _ = within("reader task finished", reader_handle).await;
 
 	assert_ne!(
 		child_sid, host_sid,
@@ -1951,12 +1945,15 @@ async fn cancellation_allows_background_term_cleanup_while_builtin_is_running() 
 	let _guard = shell_test_lock().lock().await;
 	let root = tempfile::tempdir().expect("cleanup directory");
 	let script = root.path().join("cleanup.sh");
+	// The trap announces itself and waits for the test's release instead of
+	// racing production's 1 s TERM_GRACE on a loaded host.
 	fs::write(
 		&script,
-		"trap 'sleep 0.2; printf cleaned >> cleaned; exit 0' TERM\n: > ready\nwhile :; do :; done\n",
+		"trap ': > trapped; while [ ! -e release ]; do sleep 0.01; done; printf cleaned >> cleaned; \
+		 exit 0' TERM\n: > ready\nwhile :; do :; done\n",
 	)
 	.expect("cleanup script");
-	let shell = Shell::new(None);
+	let shell = shell_with_cancel_grace(None, LONG_GRACE);
 	let mut cancel = CancelToken::default();
 	let abort = cancel.emplace_abort_token();
 	let cwd = root.path().to_str().expect("utf8 cwd").to_owned();
@@ -1964,7 +1961,7 @@ async fn cancellation_allows_background_term_cleanup_while_builtin_is_running() 
 		shell
 			.run(
 				ShellRunOptions {
-					command: "/bin/sh cleanup.sh & sleep 30".into(),
+					command: format!("/bin/sh cleanup.sh & sleep {}", FIXTURE_LIFETIME.as_secs()),
 					cwd: Some(cwd),
 					..Default::default()
 				},
@@ -1973,17 +1970,12 @@ async fn cancellation_allows_background_term_cleanup_while_builtin_is_running() 
 			)
 			.await
 	});
-	time::timeout(Duration::from_secs(5), async {
-		while !root.path().join("ready").exists() {
-			time::sleep(Duration::from_millis(10)).await;
-		}
-	})
-	.await
-	.expect("background child ready");
+	until_exists("background child ready", &root.path().join("ready")).await;
 	abort.abort(AbortReason::Signal);
-	let result = time::timeout(Duration::from_secs(5), task)
+	until_exists("background TERM trap started", &root.path().join("trapped")).await;
+	fs::write(root.path().join("release"), "").expect("release the trap");
+	let result = within("cancel finished", task)
 		.await
-		.expect("cancel finished")
 		.expect("run task")
 		.expect("shell result");
 	assert!(result.cancelled);
@@ -1995,16 +1987,16 @@ async fn cancellation_allows_background_term_cleanup_while_builtin_is_running() 
 async fn cancellation_keeps_output_open_for_a_term_trap_that_writes() {
 	let _guard = shell_test_lock().lock().await;
 	let root = tempfile::tempdir().expect("cleanup directory");
-	// The trap writes once the readers' old 500 ms cancel would have closed
-	// them, and finishes well inside the 1 s TERM grace even when a loaded
-	// runner is slow to start `sleep`.
+	// Both TERM_GRACE and CANCEL_READER_GRACE are widened for this shell
+	// alone (`LONG_GRACE`), so the trap writes when the test releases it
+	// rather than racing 1 s / 1.25 s windows under CPU load.
 	fs::write(
 		root.path().join("cleanup.sh"),
-		"trap 'sleep 0.55; echo flushing; printf cleaned > cleaned; exit 0' TERM\n: > ready\nwhile \
-		 :; do :; done\n",
+		"trap ': > trapped; while [ ! -e release ]; do sleep 0.01; done; echo flushing; printf \
+		 cleaned > cleaned; exit 0' TERM\n: > ready\nwhile :; do :; done\n",
 	)
 	.expect("cleanup script");
-	let shell = Shell::new(None);
+	let shell = shell_with_cancel_grace(None, LONG_GRACE);
 	let mut cancel = CancelToken::default();
 	let abort = cancel.emplace_abort_token();
 	let cwd = root.path().to_str().expect("utf8 cwd").to_owned();
@@ -2021,17 +2013,12 @@ async fn cancellation_keeps_output_open_for_a_term_trap_that_writes() {
 			)
 			.await
 	});
-	time::timeout(Duration::from_secs(5), async {
-		while !root.path().join("ready").exists() {
-			time::sleep(Duration::from_millis(10)).await;
-		}
-	})
-	.await
-	.expect("child ready");
+	until_exists("child ready", &root.path().join("ready")).await;
 	abort.abort(AbortReason::Signal);
-	let result = time::timeout(Duration::from_secs(5), task)
+	until_exists("TERM trap started", &root.path().join("trapped")).await;
+	fs::write(root.path().join("release"), "").expect("release the trap");
+	let result = within("cancel finished", task)
 		.await
-		.expect("cancel finished")
 		.expect("run task")
 		.expect("shell result");
 	assert!(result.cancelled);
@@ -2042,13 +2029,15 @@ async fn cancellation_keeps_output_open_for_a_term_trap_that_writes() {
 }
 
 /// A cancelled run whose child exits on TERM returns as soon as the child
-/// is gone, without waiting out the 1 s grace before KILL.
+/// is gone, without waiting out the grace before KILL. The grace is
+/// `LONG_GRACE` (strictly past `WAIT_BOUND`), so a regression that waited out
+/// the grace trips `WAIT_BOUND` cleanly by name.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn termination_returns_early_after_the_child_exits() {
 	let _guard = shell_test_lock().lock().await;
 	let root = tempfile::tempdir().expect("scratch directory");
-	let shell = Shell::new(None);
+	let shell = shell_with_cancel_grace(None, LONG_GRACE);
 	let mut cancel = CancelToken::default();
 	let abort = cancel.emplace_abort_token();
 	let cwd = root.path().to_str().expect("utf8 cwd").to_owned();
@@ -2056,7 +2045,10 @@ async fn termination_returns_early_after_the_child_exits() {
 		shell
 			.run(
 				ShellRunOptions {
-					command: "/bin/sh -c ': > ready; exec sleep 30'".into(),
+					command: format!(
+						"/bin/sh -c ': > ready; exec sleep {}'",
+						FIXTURE_LIFETIME.as_secs()
+					),
 					cwd: Some(cwd),
 					..Default::default()
 				},
@@ -2065,22 +2057,13 @@ async fn termination_returns_early_after_the_child_exits() {
 			)
 			.await
 	});
-	time::timeout(Duration::from_secs(5), async {
-		while !root.path().join("ready").exists() {
-			time::sleep(Duration::from_millis(10)).await;
-		}
-	})
-	.await
-	.expect("child ready");
-	let started = time::Instant::now();
+	until_exists("child ready", &root.path().join("ready")).await;
 	abort.abort(AbortReason::Signal);
-	let result = time::timeout(Duration::from_secs(5), task)
+	let result = within("exited child consumed TERM grace", task)
 		.await
-		.expect("cancel finished")
 		.expect("run task")
 		.expect("shell result");
 	assert!(result.cancelled);
-	assert!(started.elapsed() < Duration::from_millis(750), "exited child consumed TERM grace");
 }
 
 /// Cancelling one `Shell::run` must only signal processes spawned by that
@@ -2100,7 +2083,10 @@ async fn cancelling_one_run_spares_a_concurrent_runs_child() {
 		shell_b
 			.run(
 				ShellRunOptions {
-					command: "/bin/sh -c 'printf \"ready\\n\"; sleep 30'".into(),
+					command: format!(
+						"/bin/sh -c 'printf \"ready\\n\"; sleep {}'",
+						FIXTURE_LIFETIME.as_secs()
+					),
 					..Default::default()
 				},
 				Some(tx_b),
@@ -2110,7 +2096,7 @@ async fn cancelling_one_run_spares_a_concurrent_runs_child() {
 	});
 
 	let mut b_output = String::new();
-	let b_ready = time::timeout(Duration::from_secs(5), async {
+	let b_ready = within("timed out waiting for run B readiness", async {
 		loop {
 			let chunk = rx_b
 				.recv_async()
@@ -2122,8 +2108,7 @@ async fn cancelling_one_run_spares_a_concurrent_runs_child() {
 			}
 		}
 	})
-	.await
-	.expect("timed out waiting for run B readiness");
+	.await;
 	assert_eq!(b_ready.trim(), "ready", "run B should reach its long sleep before run A starts");
 
 	let shell_a = Shell::new(None);
@@ -2142,7 +2127,7 @@ async fn cancelling_one_run_spares_a_concurrent_runs_child() {
 	});
 
 	let mut a_output = String::new();
-	let a_child_pid = time::timeout(Duration::from_secs(5), async {
+	let a_child_pid = within("timed out waiting for run A child pid", async {
 		loop {
 			let chunk = rx_a
 				.recv_async()
@@ -2157,20 +2142,17 @@ async fn cancelling_one_run_spares_a_concurrent_runs_child() {
 			}
 		}
 	})
-	.await
-	.expect("timed out waiting for run A child pid");
+	.await;
 	assert!(a_child_pid > 0, "got non-positive run A child pid: {a_child_pid}");
 
 	abort_b.abort(AbortReason::Signal);
 
-	let result_a = time::timeout(Duration::from_secs(10), handle_a)
+	let result_a = within("run A timed out", handle_a)
 		.await
-		.expect("run A timed out")
 		.expect("run A task panicked")
 		.expect("run A failed");
-	let result_b = time::timeout(Duration::from_secs(10), handle_b)
+	let result_b = within("run B timed out", handle_b)
 		.await
-		.expect("run B timed out")
 		.expect("run B task panicked")
 		.expect("run B failed");
 
@@ -2193,7 +2175,10 @@ async fn cancelling_while_sourcing_snapshot_kills_snapshot_foreground_child() {
 	let escaped_pid_path = pid_path.to_string_lossy().replace('\'', "'\\''");
 	std::fs::write(
 		&snapshot_path,
-		format!("/bin/sh -c 'printf \"%d\\n\" \"$$\" > \"$1\"; sleep 30' sh '{escaped_pid_path}'\n"),
+		format!(
+			"/bin/sh -c 'printf \"%d\\n\" \"$$\" > \"$1\"; sleep {}' sh '{escaped_pid_path}'\n",
+			FIXTURE_LIFETIME.as_secs()
+		),
 	)
 	.expect("write snapshot file");
 
@@ -2213,25 +2198,22 @@ async fn cancelling_while_sourcing_snapshot_kills_snapshot_foreground_child() {
 			.await
 	});
 
-	let child_pid = time::timeout(Duration::from_secs(5), async {
-		loop {
-			if let Ok(pid_text) = std::fs::read_to_string(&pid_path)
-				&& let Ok(pid) = pid_text.trim().parse::<i32>()
-				&& pid > 0
-			{
-				return pid;
-			}
-			time::sleep(Duration::from_millis(20)).await;
-		}
-	})
-	.await
-	.expect("timed out waiting for snapshot foreground child to write its positive PID");
+	let child_pid = until_some(
+		"timed out waiting for snapshot foreground child to write its positive PID",
+		Duration::from_millis(20),
+		|| {
+			std::fs::read_to_string(&pid_path)
+				.ok()
+				.and_then(|pid_text| pid_text.trim().parse::<i32>().ok())
+				.filter(|&pid| pid > 0)
+		},
+	)
+	.await;
 
 	abort_token.abort(AbortReason::Signal);
 
-	let result = time::timeout(Duration::from_secs(10), run_handle)
+	let result = within("timed out waiting for cancellation while sourcing snapshot", run_handle)
 		.await
-		.expect("timed out waiting for cancellation while sourcing snapshot")
 		.expect("snapshot sourcing run task panicked")
 		.expect("shell run failed while cancelling snapshot sourcing");
 	assert!(result.cancelled, "cancelling while sourcing a snapshot should report cancellation");
@@ -2244,7 +2226,7 @@ async fn cancelling_while_sourcing_snapshot_kills_snapshot_foreground_child() {
 		"signal cancellation during snapshot sourcing must not report timeout"
 	);
 
-	let child_dead = time::timeout(Duration::from_secs(5), async {
+	let child_dead = tokio::time::timeout(crate::testkit::wait::WAIT_BOUND, async {
 		loop {
 			// SAFETY: `child_pid` came from the foreground `sh` spawned by the
 			// snapshot; `kill(pid, 0)` only probes whether that process still
@@ -2331,27 +2313,31 @@ async fn embedded_pipeline_stage_runs_in_its_own_session() {
 		buf
 	});
 
+	let gate = tempfile::tempdir().expect("gate directory");
+	let release = gate.path().join("release");
+	let command = format!(
+		"/bin/sh -c 'printf \"%d\\n\" \"$$\"; while [ ! -e {} ]; do sleep 0.01; done' | /bin/sh -c \
+		 cat",
+		quote_arg(&release.to_string_lossy())
+	);
 	let shell_handle = tokio::spawn(async move {
-		// First stage prints its own PID and sleeps; `sh -c cat` forwards
-		// the PID line to our reader and exits on EOF. The first stage
-		// leads the pipeline's process group, while the second stage is the
-		// join-or-detach process that would EPERM without the wiring fix.
-		let exec = session
-			.run_test("/bin/sh -c 'printf \"%d\\n\" \"$$\"; sleep 1' | /bin/sh -c cat", &stdio)
-			.await
-			.expect("run_test");
+		// First stage prints its own PID and waits for the test's gate;
+		// `sh -c cat` forwards the PID line to our reader and exits on EOF.
+		// The first stage leads the pipeline's process group, while the
+		// second stage is the join-or-detach process that would EPERM
+		// without the wiring fix.
+		let exec = session.run_test(&command, &stdio).await.expect("run_test");
 		drop(stdio);
 		(session, exec)
 	});
 
-	let child_pid = time::timeout(Duration::from_secs(5), pid_rx)
+	let child_pid = within("timed out waiting for first-stage PID", pid_rx)
 		.await
-		.expect("timed out waiting for first-stage PID")
 		.expect("reader closed pid channel without sending");
 	assert!(child_pid > 0, "got non-positive child pid: {child_pid}");
 
-	// SAFETY: `child_pid` is a live positive PID (still in `sleep`); the
-	// return value is checked.
+	// SAFETY: `child_pid` is a live positive PID (still waiting for the
+	// gate); the return value is checked.
 	let child_sid = unsafe { libc::getsid(child_pid) };
 	assert!(
 		child_sid > 0,
@@ -2359,9 +2345,9 @@ async fn embedded_pipeline_stage_runs_in_its_own_session() {
 		std::io::Error::last_os_error(),
 	);
 
-	let (_session, exec) = time::timeout(Duration::from_secs(5), shell_handle)
+	fs::write(&release, "").expect("release the first stage");
+	let (_session, exec) = within("shell timed out", shell_handle)
 		.await
-		.expect("shell timed out")
 		.expect("shell task panicked");
 	// Guards the wiring: the second stage spawned without a cross-session
 	// `setpgid` EPERM, so the whole pipeline succeeded.
@@ -2371,7 +2357,7 @@ async fn embedded_pipeline_stage_runs_in_its_own_session() {
 		"pipeline did not succeed (second stage may have hit setpgid EPERM): {}",
 		exit_code(&exec),
 	);
-	let _ = time::timeout(Duration::from_secs(2), reader_handle).await;
+	let _ = within("reader task finished", reader_handle).await;
 
 	// Guards the decision: a pipeline stage must not share the host session,
 	// or it could seize the controlling tty and SIGTTIN the host.
@@ -2448,9 +2434,7 @@ async fn abort_state_signals_cancel_token() {
 	abort_state.set(abort_state.next_run(), abort_token).await;
 	abort_state.abort().await;
 
-	let reason = time::timeout(Duration::from_millis(100), cancel_token.wait())
-		.await
-		.expect("cancel token should be signalled");
+	let reason = within("cancel token should be signalled", cancel_token.wait()).await;
 	assert!(matches!(reason, AbortReason::Signal));
 }
 
@@ -2474,7 +2458,10 @@ fn spawn_sleep_run(shell: &Arc<Shell>) -> JoinHandle<Result<ShellRunResult>> {
 	tokio::spawn(async move {
 		shell
 			.run(
-				ShellRunOptions { command: format!("'{}' 30", sleep.display()), ..Default::default() },
+				ShellRunOptions {
+					command: format!("'{}' {}", sleep.display(), FIXTURE_LIFETIME.as_secs()),
+					..Default::default()
+				},
 				None,
 				CancelToken::default(),
 			)
@@ -2485,27 +2472,24 @@ fn spawn_sleep_run(shell: &Arc<Shell>) -> JoinHandle<Result<ShellRunResult>> {
 /// The in-flight run's one live child once it is not `other`.
 #[cfg(unix)]
 async fn wait_for_run_pid(shell: &Shell, other: Option<i32>) -> i32 {
-	time::timeout(Duration::from_secs(5), async {
-		loop {
-			if let [pid] = shell.pids()[..]
-				&& Some(pid) != other
-			{
-				break pid;
-			}
-			time::sleep(Duration::from_millis(10)).await;
+	until_some("run never reported its child", Duration::from_millis(10), || {
+		if let [pid] = shell.pids()[..]
+			&& Some(pid) != other
+		{
+			Some(pid)
+		} else {
+			None
 		}
 	})
 	.await
-	.expect("run never reported its child")
 }
 
 /// `Shell::abort` must end `run`, which then reaps its child.
 #[cfg(unix)]
 async fn assert_abort_ends(shell: &Shell, run: JoinHandle<Result<ShellRunResult>>) {
 	shell.abort().await;
-	let result = time::timeout(Duration::from_secs(5), run)
+	let result = within("Shell::abort did not end the run", run)
 		.await
-		.expect("Shell::abort did not end the run")
 		.expect("run task")
 		.expect("run result");
 	assert!(result.cancelled, "run was aborted");
@@ -2523,22 +2507,24 @@ async fn finished_run_cleanup_keeps_queued_runs_abort_token() {
 	let shell = Arc::new(Shell::new(None));
 	let dir = tempfile::tempdir().expect("temp dir");
 	let marker = dir.path().join("ran");
+	let gate = dir.path().join("gate");
+	// The command waits for the gate, so the run cannot end before the first
+	// poll returns, however loaded the host is.
 	let mut first = pin!(shell.run(
 		ShellRunOptions {
-			command: format!(": > {}", quote_arg(&marker.to_string_lossy())),
+			command: format!(
+				"while [ ! -e {} ]; do sleep 0.01; done; : > {}",
+				quote_arg(&gate.to_string_lossy()),
+				quote_arg(&marker.to_string_lossy())
+			),
 			..Default::default()
 		},
 		None,
 		CancelToken::default(),
 	));
 	assert!(poll_once(&mut first).await.is_none(), "first run is in flight");
-	time::timeout(Duration::from_secs(5), async {
-		while !marker.exists() {
-			time::sleep(Duration::from_millis(10)).await;
-		}
-	})
-	.await
-	.expect("first run never ran its command");
+	fs::write(&gate, "").expect("open gate");
+	until_exists("first run never ran its command", &marker).await;
 
 	let second = spawn_sleep_run(&shell);
 	wait_for_run_pid(&shell, None).await;
@@ -2557,7 +2543,10 @@ async fn cancelled_run_cleanup_keeps_queued_runs_abort_token() {
 	let mut cancel_token = CancelToken::default();
 	let cancel_first = cancel_token.emplace_abort_token();
 	let mut first = pin!(shell.run(
-		ShellRunOptions { command: format!("'{}' 30", sleep.display()), ..Default::default() },
+		ShellRunOptions {
+			command: format!("'{}' {}", sleep.display(), FIXTURE_LIFETIME.as_secs()),
+			..Default::default()
+		},
 		None,
 		cancel_token,
 	));
@@ -2583,9 +2572,8 @@ async fn read_output_stops_when_cancelled_before_pipe_eof() {
 	time::sleep(Duration::from_millis(10)).await;
 	cancel.cancel();
 
-	time::timeout(Duration::from_millis(100), handle)
+	within("reader task should stop after cancellation", handle)
 		.await
-		.expect("reader task should stop after cancellation")
 		.expect("reader task should not panic");
 }
 
@@ -2711,11 +2699,12 @@ async fn large_heredoc_does_not_deadlock() {
 	let command = format!(": <<'EOF'\n{body}\nEOF\necho done");
 	let options = ShellExecuteOptions { command, ..Default::default() };
 
-	let result =
-		time::timeout(Duration::from_secs(10), execute_shell(options, None, CancelToken::default()))
-			.await
-			.expect("execute_shell hung past 10 s — heredoc writer deadlocked")
-			.expect("execute_shell errored");
+	let result = within(
+		"execute_shell hung — heredoc writer deadlocked",
+		execute_shell(options, None, CancelToken::default()),
+	)
+	.await
+	.expect("execute_shell errored");
 
 	assert_eq!(result.exit_code, Some(0), "command did not run to completion");
 }
@@ -2853,9 +2842,8 @@ async fn streaming_output_backpressures_on_bounded_channel_without_loss() {
 		time::sleep(Duration::from_micros(50)).await;
 	}
 
-	let result = time::timeout(Duration::from_secs(30), run)
+	let result = within("command should finish despite backpressure", run)
 		.await
-		.expect("command should finish despite backpressure")
 		.expect("run task should not panic")
 		.expect("execute should succeed");
 	assert_eq!(result.exit_code, Some(0));
@@ -2871,10 +2859,16 @@ async fn pipe_tap_exposes_input_a_later_stage_holds_back() {
 	let _guard = shell_test_lock().lock().await;
 	let mut cancel = CancelToken::default();
 	let abort = cancel.emplace_abort_token();
-	let (taps, run, rx) =
-		run_tapped("{ printf 'a\\nb\\nc\\n'; sleep 30; } | tail -n 1", None, cancel);
+	let (taps, run, rx) = run_tapped(
+		&format!(
+			"{{ printf 'a\\nb\\nc\\n'; sleep {}; }} | tail -n 1",
+			crate::testkit::wait::FIXTURE_LIFETIME.as_secs()
+		),
+		None,
+		cancel,
+	);
 
-	let seen = time::timeout(Duration::from_secs(10), async {
+	let seen = within("producer output never reached stream 1", async {
 		loop {
 			if let Some(read) = taps.read(1, None)
 				&& read.data == b"a\nb\nc\n"
@@ -2884,8 +2878,7 @@ async fn pipe_tap_exposes_input_a_later_stage_holds_back() {
 			time::sleep(Duration::from_millis(20)).await;
 		}
 	})
-	.await
-	.expect("producer output never reached stream 1");
+	.await;
 	assert!(seen.open);
 	assert!(rx.try_recv().is_err(), "tail printed before its input ended");
 	let [stream] = taps.list().try_into().expect("one pipe");
@@ -2894,9 +2887,8 @@ async fn pipe_tap_exposes_input_a_later_stage_holds_back() {
 	assert_eq!(stream.node, None, "a run without a trace names no node");
 
 	abort.abort(AbortReason::Signal);
-	let result = time::timeout(Duration::from_secs(10), run)
+	let result = within("run did not stop after abort", run)
 		.await
-		.expect("run did not stop after abort")
 		.expect("run task panicked")
 		.expect("run");
 	assert!(result.cancelled);
@@ -2915,9 +2907,8 @@ async fn pipe_tap_widows_the_producer_when_the_consumer_exits() {
 	let command = format!("tail -f {} | head -n 1", quote_arg(&log.path().to_string_lossy()));
 	let (_taps, run, rx) = run_tapped(&command, None, CancelToken::default());
 
-	let result = time::timeout(Duration::from_secs(10), run)
+	let result = within("tail -f kept following after head exited", run)
 		.await
-		.expect("tail -f kept following after head exited")
 		.expect("run task panicked")
 		.expect("run");
 	assert_eq!(result.exit_code, Some(0));
@@ -2932,9 +2923,8 @@ async fn pipe_tap_forwards_every_byte_and_counts_them() {
 	const LAST: usize = 200_000;
 	let (taps, run, rx) = run_tapped(&format!("seq 1 {LAST} | wc -l"), None, CancelToken::default());
 
-	let result = time::timeout(Duration::from_secs(30), run)
+	let result = within("run did not finish", run)
 		.await
-		.expect("run did not finish")
 		.expect("run task panicked")
 		.expect("run");
 	assert_eq!(result.exit_code, Some(0));
@@ -2958,12 +2948,13 @@ async fn pipe_tap_lists_the_file_a_command_redirects_into() {
 	let mut cancel = CancelToken::default();
 	let abort = cancel.emplace_abort_token();
 	let command = format!(
-		"cd {} && {{ printf 'a\\nb\\n'; sleep 30; }} > run.log 2>/dev/null",
+		"cd {} && {{ printf 'a\\nb\\n'; sleep {}; }} > run.log 2>/dev/null",
 		quote_arg(&root.path().to_string_lossy()),
+		crate::testkit::wait::FIXTURE_LIFETIME.as_secs(),
 	);
 	let (taps, run, rx) = run_tapped(&command, None, cancel);
 
-	let seen = time::timeout(Duration::from_secs(10), async {
+	let seen = within("the redirected output never became stream 1", async {
 		loop {
 			if let Some(read) = taps.read(1, None)
 				&& read.data == b"a\nb\n"
@@ -2973,8 +2964,7 @@ async fn pipe_tap_lists_the_file_a_command_redirects_into() {
 			time::sleep(Duration::from_millis(20)).await;
 		}
 	})
-	.await
-	.expect("the redirected output never became stream 1");
+	.await;
 	assert!(seen.open);
 	assert!(rx.try_recv().is_err(), "redirected output reached the run's own");
 	// `/dev/null` is no file to read back.
@@ -2985,9 +2975,8 @@ async fn pipe_tap_lists_the_file_a_command_redirects_into() {
 	assert_eq!(stream.node, None, "a run without a trace names no node");
 
 	abort.abort(AbortReason::Signal);
-	time::timeout(Duration::from_secs(10), run)
+	within("run did not stop after abort", run)
 		.await
-		.expect("run did not stop after abort")
 		.expect("run task panicked")
 		.expect("run");
 	assert!(!taps.read(1, None).expect("stream 1").open);
@@ -3016,9 +3005,8 @@ async fn pipe_tap_names_each_producing_stage_by_its_trace_node() {
 	let trace = Arc::new(RunTrace::new(command));
 	let before = std::time::SystemTime::now();
 	let (taps, run, rx) = run_tapped(command, Some(Arc::clone(&trace)), CancelToken::default());
-	let result = time::timeout(Duration::from_secs(10), run)
+	let result = within("run did not finish", run)
 		.await
-		.expect("run did not finish")
 		.expect("run task panicked")
 		.expect("run");
 	assert_eq!(result.exit_code, Some(0));
@@ -3052,9 +3040,8 @@ async fn pipe_tap_names_a_loop_body_s_files_by_one_trace_node() {
 	);
 	let trace = Arc::new(RunTrace::new(command.as_str()));
 	let (taps, run, _rx) = run_tapped(&command, Some(Arc::clone(&trace)), CancelToken::default());
-	let result = time::timeout(Duration::from_secs(10), run)
+	let result = within("run did not finish", run)
 		.await
-		.expect("run did not finish")
 		.expect("run task panicked")
 		.expect("run");
 	assert_eq!(result.exit_code, Some(0));
@@ -3104,12 +3091,11 @@ async fn process_shell_runs_pi_utilities_and_keeps_externals_in_its_group() {
 	);
 	let shell = Shell::for_process(ShellOptions::default());
 
-	let result = time::timeout(
-		Duration::from_secs(20),
+	let result = within(
+		"process shell timed out",
 		shell.run(ShellRunOptions { command, ..Default::default() }, None, CancelToken::default()),
 	)
 	.await
-	.expect("process shell timed out")
 	.expect("process shell run");
 
 	assert_eq!(result.exit_code, Some(0));

@@ -58,7 +58,6 @@ struct Ran {
 	cancelled: bool,
 	stdout:    String,
 	stderr:    String,
-	elapsed:   Duration,
 }
 
 fn read_back(mut file: std::fs::File) -> String {
@@ -75,14 +74,12 @@ async fn run_with(s: &mut Session, command: &str, cancel: CancellationToken) -> 
 		stdout: Some(out.try_clone().unwrap()),
 		stderr: Some(err.try_clone().unwrap()),
 	};
-	let started = Instant::now();
 	let outcome = s.run(command, stdio, cancel).await.unwrap();
 	Ran {
 		status:    outcome.status,
 		cancelled: outcome.cancelled,
 		stdout:    read_back(out),
 		stderr:    read_back(err),
-		elapsed:   started.elapsed(),
 	}
 }
 
@@ -172,9 +169,14 @@ async fn cancel_ends_an_extra_promptly() {
 		tokio::time::sleep(Duration::from_millis(200)).await;
 		trigger.cancel();
 	});
-	let ran = run_with(&mut s, "sleep 30", cancel).await;
+	// The sleep outlives `WAIT_BOUND`, so only the cancel ends it.
+	let command = format!("sleep {}", crate::testkit::wait::FIXTURE_LIFETIME.as_secs());
+	let ran = crate::testkit::wait::within(
+		"cancelled extra did not end",
+		run_with(&mut s, &command, cancel),
+	)
+	.await;
 	assert!(ran.cancelled);
-	assert!(ran.elapsed < Duration::from_secs(5), "took {:?}", ran.elapsed);
 	// The session stays usable.
 	assert_eq!(out(&mut s, "echo alive").await, "alive\n");
 }
@@ -275,9 +277,11 @@ async fn tail_follow_stops_once_the_extra_reading_it_exits() {
 	let dir = tempfile::tempdir().unwrap();
 	std::fs::write(dir.path().join("log"), "first\nsecond\n").unwrap();
 	let mut s = session_in(dir.path(), &[]);
-	let ran = tokio::time::timeout(Duration::from_secs(20), run(&mut s, "tail -f log | head -n1"))
-		.await
-		.expect("tail -f kept following after head exited");
+	let ran = crate::testkit::wait::within(
+		"tail -f kept following after head exited",
+		run(&mut s, "tail -f log | head -n1"),
+	)
+	.await;
 	assert_eq!(ran.stdout, "first\n", "stderr: {:?}", ran.stderr);
 }
 
@@ -596,7 +600,7 @@ async fn entr_reload_replaces_the_process_and_cancel_ends_it() {
 		format!("echo a.txt | entr -r /bin/sh -c 'echo $$ >> {}; exec sleep 30'", pids.display());
 	let trigger = cancel.clone();
 	let probe = async {
-		let deadline = Instant::now() + Duration::from_secs(20);
+		let deadline = Instant::now() + crate::testkit::wait::WAIT_BOUND;
 		let mut touched = Instant::now();
 		// A change `entr` discounts right after the start is made again.
 		while started().len() < 2 {
@@ -617,7 +621,10 @@ async fn entr_reload_replaces_the_process_and_cancel_ends_it() {
 	assert!(replaced, "the first utility {} was still running beside the second", pids[0]);
 	let gone = Instant::now();
 	while pids.iter().any(|&pid| alive(pid)) {
-		assert!(gone.elapsed() < Duration::from_secs(5), "a utility of {pids:?} survived the cancel");
+		assert!(
+			gone.elapsed() < crate::testkit::wait::WAIT_BOUND,
+			"a utility of {pids:?} survived the cancel"
+		);
 		tokio::time::sleep(Duration::from_millis(20)).await;
 	}
 }
@@ -667,7 +674,7 @@ async fn watchexec_restarts_signals_and_cancels_its_command() {
 	);
 	let trigger = cancel.clone();
 	let probe = async {
-		let deadline = Instant::now() + Duration::from_secs(20);
+		let deadline = Instant::now() + crate::testkit::wait::WAIT_BOUND;
 		let mut touched = Instant::now();
 		while started().len() < 2 {
 			assert!(Instant::now() < deadline, "started {:?}", started());
@@ -687,7 +694,10 @@ async fn watchexec_restarts_signals_and_cancels_its_command() {
 	assert!(replaced, "the first command {} was still running beside the second", pids[0]);
 	let gone = Instant::now();
 	while pids.iter().any(|&pid| alive(pid)) {
-		assert!(gone.elapsed() < Duration::from_secs(5), "a command of {pids:?} survived the cancel");
+		assert!(
+			gone.elapsed() < crate::testkit::wait::WAIT_BOUND,
+			"a command of {pids:?} survived the cancel"
+		);
 		tokio::time::sleep(Duration::from_millis(20)).await;
 	}
 
@@ -703,7 +713,7 @@ async fn watchexec_restarts_signals_and_cancels_its_command() {
 	);
 	let trigger = cancel.clone();
 	let probe = async {
-		let deadline = Instant::now() + Duration::from_secs(20);
+		let deadline = Instant::now() + crate::testkit::wait::WAIT_BOUND;
 		let mut touched = Instant::now();
 		while !seen().contains("reloaded") {
 			assert!(Instant::now() < deadline, "saw {:?}", seen());

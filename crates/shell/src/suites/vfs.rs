@@ -295,7 +295,7 @@ fn drive<T>(mut poll: impl FnMut(&mut Context<'_>) -> Poll<T>) -> T {
 		if let Poll::Ready(value) = poll(&mut cx) {
 			return value;
 		}
-		let deadline = Instant::now() + Duration::from_secs(10);
+		let deadline = Instant::now() + crate::testkit::wait::WAIT_BOUND;
 		while !wakeup.woken.swap(false, Ordering::SeqCst) {
 			let left = deadline
 				.checked_duration_since(Instant::now())
@@ -483,7 +483,7 @@ fn dropping_a_pending_operation_cancels_it() {
 	let FsPoll::Pending(stalled) = fs.stat(p("mem://stall"), true) else {
 		panic!("a provider operation answered without waiting");
 	};
-	let deadline = Instant::now() + Duration::from_secs(10);
+	let deadline = Instant::now() + crate::testkit::wait::WAIT_BOUND;
 	while !mem.stalled.load(Ordering::SeqCst) {
 		assert!(Instant::now() < deadline, "the stalled operation never started");
 		thread::sleep(Duration::from_millis(1));
