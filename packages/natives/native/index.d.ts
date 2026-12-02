@@ -924,7 +924,10 @@ export declare class ShellDeadline {
   constructor(timeoutMs: number)
   /** Stop the clock until the matching `resume()`. */
   pause(): void
-  /** End one `pause()`; the last one restarts the clock with the time that was left. */
+  /**
+   * End one `pause()`; the last one restarts the clock with the time that was
+   * left.
+   */
   resume(): void
   /** Milliseconds left before the deadline elapses; `null` while paused. */
   remainingMs(): number | null
@@ -4260,10 +4263,13 @@ export interface ReplayPlan {
 }
 
 /**
- * Select one installed face covering every supplied printable character. The
- * caller supplies distinct scalars, without synthetic markers or controls.
+ * Select one installed face covering every supplied printable character.
+ *
+ * Runs on a worker: the first call reads every installed face's `cmap` and
+ * parses covering faces' outlines. The caller supplies distinct scalars,
+ * without synthetic markers or controls.
  */
-export declare function resolveSnapcompactFont(chars: string): number | null
+export declare function resolveSnapcompactFont(chars: string): Promise<number | null>
 
 /**
  * Put back a stdin console mode `enableConsoleVtInput` returned. False when
