@@ -601,6 +601,42 @@ describe("AgentSession prewalk", () => {
 		expect(created.session.getPrewalkState()?.target.id).toBe(created.target.id);
 	});
 
+	it("keeps effort selected by a model_changed subscriber during a prewalk handoff", async () => {
+		const created = createSession(run("old", "todo", "write"), { effort: Effort.High, into: Effort.Low });
+		let picked = false;
+		created.session.subscribe(event => {
+			if (event.type === "model_changed" && !picked) {
+				picked = true;
+				created.session.setThinkingLevel(Effort.Medium);
+			}
+		});
+		await created.session.prompt("old task");
+		expect(picked).toBe(true);
+		expect(created.session.model?.id).toBe(created.target.id);
+		expect(created.session.configuredThinkingLevel()).toBe(Effort.Medium);
+	});
+
+	it("/new retains handoff ownership when cycleThinkingLevel selects nothing on a non-reasoning model", async () => {
+		const nonReasoningTarget: Model = {
+			...modelOrThrow("claude-sonnet-4-6"),
+			id: "claude-non-reasoning",
+			reasoning: false,
+			thinking: undefined,
+		};
+		const created = createSession(run("old", "todo", "write"), {
+			target: nonReasoningTarget,
+			startupTarget: nonReasoningTarget,
+			effort: Effort.High,
+			into: Effort.Low,
+		});
+		await created.session.prompt("old task");
+		expect(created.session.model?.id).toBe(nonReasoningTarget.id);
+		expect(created.session.cycleThinkingLevel()).toBeUndefined();
+		expect(await created.session.newSession()).toBe(true);
+		expect(created.session.model?.id).toBe(created.primary.id);
+		expect(created.session.configuredThinkingLevel()).toBe(Effort.High);
+	});
+
 	it("/new completes and stays on the handoff model when the planning model lost its credentials", async () => {
 		const created = createSession([...run("old", "todo", "write"), say("fresh done")]);
 		await created.session.prompt("old task");
