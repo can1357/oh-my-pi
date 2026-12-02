@@ -1053,10 +1053,14 @@ describe("AgentSession advisor toggle", () => {
 		// Freeze wall time and drive only the quota alarm: the session itself
 		// still needs its real event-loop timers for prompting and disposal.
 		setSystemTime(now);
-		vi.spyOn(globalThis, "setTimeout").mockImplementation((callback, delay, ...args) => {
+		vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+			callback: (...args: unknown[]) => void,
+			delay?: number,
+			...args: unknown[]
+		) => {
 			if (delay === cooldownMs) alarm.resolve(() => callback(...args));
 			return schedule(callback, delay, ...args);
-		});
+		}) as typeof globalThis.setTimeout);
 		return { alarm: alarm.promise, cooldownMs, deadline: now + cooldownMs };
 	}
 
