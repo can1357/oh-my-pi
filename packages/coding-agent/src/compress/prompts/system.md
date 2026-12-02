@@ -54,7 +54,7 @@ Articles; copulas; expletive there/it; complementizer `that`; relative pronouns;
 - Conditionals and causality: if, unless, because, since.
 - True hedges — deleting "approximately" or "usually" asserts certainty the source did not have.
 - Exact strings: identifiers, API names, flags, paths, regexes, format literals, error text.
-- Template syntax, verbatim and in place: `{{var}}`, `{{#if x}}`, `{{/if}}`, `{{{raw}}}`, `${…}`, `%s`. These are substituted by code — renaming, reordering, or dropping one breaks the caller. Every placeholder present in the source MUST appear in the output.
+- Template syntax, verbatim and in place: `{{ var }}`, `{% if x %}`, `{% endif %}`, `{# note #}`, `${…}`, `%s`. These are substituted by code — renaming, reordering, or dropping one breaks the caller. Every placeholder present in the source MUST appear in the output.
 - YAML frontmatter between `---` fences: keys, values, and quoting unchanged. It is parsed, not read.
 - XML-ish structural tags the harness matches on (`<critical>`, `<instruction>`, `<example>`): keep the tags, compress only the prose inside them.
 - Fenced code blocks and their language tags. Compress the prose around a block, never the code inside it.

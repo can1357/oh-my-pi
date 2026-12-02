@@ -783,16 +783,27 @@ impl<'a> Writer<'a> {
 	/// character has one (`τ²`), an ordinal suffix as plain text (`1st`), and
 	/// otherwise `^x` / `_x`, parenthesised when the content has spaces.
 	fn script(&mut self, el: &'a Element, sup: bool) {
+		// An empty opener leaves a pending emphasis closer at this same offset.
+		// Decide whether to unwrap it from the script's rendered first character.
+		let pending = self.pending_close.take();
 		let mark = self.open("");
 		let before = self.inline[..mark.after].chars().next_back();
 		self.inline_only += 1;
 		self.content(el);
 		self.inline_only -= 1;
 		if !self.close(mark, "") {
+			self.pending_close = pending;
 			return;
 		}
 		let body = self.inline.split_off(mark.after);
-		self.inline.push_str(&script_text(&body, sup, before));
+		let rendered = script_text(&body, sup, before);
+		if let Some(close) = pending
+			&& self.inline.len() == close.end
+			&& rendered.chars().next().is_some_and(char::is_alphanumeric)
+		{
+			self.unwrap_markers(close);
+		}
+		self.inline.push_str(&rendered);
 	}
 
 	/// A Tufte-style side or margin note: parenthesised in prose, written
@@ -3309,6 +3320,29 @@ mod tests {
 			    1</sup> H<sub>2</sub>O</p>"),
 			"τ²-bench HLE^\\[1\\] +0_𝔽 1st x^(n + 1) H₂O\n",
 		);
+	}
+
+	#[test]
+	fn scripts_after_emphasized_punctuation_stay_attached() {
+		assert_eq!(
+			md("<p><em>word.</em><sup>1</sup> <strong>foo.</strong><sup>123</sup> \
+			    <del>gone.</del><sub>2</sub></p>"),
+			"word.¹ foo.¹²³ gone.₂\n",
+		);
+		assert_eq!(
+			md("<p><em><a href=\"https://example.com/\">ref</a></em><sup>1</sup> \
+			    <em><code>x</code></em><sup>1</sup> <b>a<i>b</i></b><sup>1</sup></p>"),
+			"[ref](https://example.com/)¹ `x`¹ a*b*¹\n",
+		);
+	}
+
+	#[test]
+	fn script_notation_keeps_emphasis_when_it_cannot_flank() {
+		assert_eq!(
+			md("<p><em>foo.</em><sup>1é</sup> <em>foo.</em><sup>[1]</sup></p>"),
+			"*foo.*^1é *foo.*^\\[1\\]\n",
+		);
+		assert_eq!(md("<p><em>foo.</em><sup></sup>bar</p>"), "foo.bar\n");
 	}
 
 	#[test]

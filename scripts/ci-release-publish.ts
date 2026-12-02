@@ -36,7 +36,8 @@
  * listing the packages that failed or were blocked.
  *
  * Intended for CI. Mutates `package.json` in place — if you run this
- * locally, expect a dirty working tree and `git restore` after.
+ * locally, expect a dirty working tree and `git restore` after. Publishing
+ * needs `OMP_NPM_NODE` (see `npmCommand`).
  */
 
 import * as fs from "node:fs/promises";
@@ -416,6 +417,23 @@ interface PublishTarget {
 }
 
 /**
+ * npm's command line, run under the Node.js binary named by `OMP_NPM_NODE`.
+ * A package script started with `bun run` finds Bun's `node` shim first on
+ * PATH (bunfig `run.bun`), and npm under Bun ran out of memory building the
+ * publish body of the 141 MB linux-x64 leaf (v19.4.0). CI exports
+ * setup-node's binary before `bun run` shadows it.
+ *
+ * @throws when `OMP_NPM_NODE` is unset or npm is not on PATH.
+ */
+function npmCommand(): string[] {
+	const node = Bun.env.OMP_NPM_NODE;
+	if (!node) throw new Error("OMP_NPM_NODE is unset; point it at the Node.js binary npm must run under");
+	const npm = Bun.which("npm");
+	if (!npm) throw new Error("npm is not on PATH");
+	return [node, npm];
+}
+
+/**
  * One package as a two-phase publish job: `pack` builds the tarball (safe to
  * run before prerequisites publish), `publish` pushes it to npm, and `discard`
  * drops the tarball when a prerequisite failed and nothing is published.
@@ -463,15 +481,16 @@ function publishTargetJob(target: PublishTarget, packLocks: KeyedMutex): Publish
 			if (!packed) throw new Error(`${name} was not packed`);
 			try {
 				const tag = npmDistTag(packed.version);
+				const npm = npmCommand();
 				// Preflight the exact packed version so reruns skip deterministically.
 				// Fail open on lookup errors; only a confirmed published version may skip publishing.
-				const preflight = await $`npm view ${`${packed.name}@${packed.version}`} version`.quiet().nothrow();
+				const preflight = await $`${npm} view ${`${packed.name}@${packed.version}`} version`.quiet().nothrow();
 				if (preflight.exitCode === 0 && preflight.stdout.toString().trim()) {
 					log(`Skipping ${packed.name} (version already published)`);
 					return;
 				}
 				log(`Publishing ${packed.name}…`);
-				const result = await $`npm publish ${packed.path} --access public --tag ${tag}`.quiet().nothrow();
+				const result = await $`${npm} publish ${packed.path} --access public --tag ${tag}`.quiet().nothrow();
 				const output = `${result.stdout.toString()}${result.stderr.toString()}`.trim();
 				if (output) log(output);
 				if (result.exitCode !== 0) {

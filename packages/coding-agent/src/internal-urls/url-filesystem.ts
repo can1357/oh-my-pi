@@ -25,6 +25,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { ToolTier } from "@oh-my-pi/pi-agent-core";
 import {
+	type ShellAccess,
 	type ShellFileChange,
 	type ShellFilesystem,
 	ShellFsFileType,
@@ -333,6 +334,12 @@ export interface InternalUrlFilesystemOptions {
 	 * and a redirection's target, once the command is done with it. Absent: changes are not tracked.
 	 */
 	onFileChange?: (change: ShellFileChange) => void;
+	/**
+	 * Receives each escalation of the run's work through the filesystem, host and URL paths alike:
+	 * `read`, then `write`, then `execute` (a program launched), each at most once and only upward.
+	 * Absent: access is not tracked.
+	 */
+	onAccess?: (access: ShellAccess) => void;
 	/** Tool call the command runs under; handler writes carry its id. */
 	toolCallId?: string;
 }
@@ -349,6 +356,7 @@ export class InternalUrlFilesystem {
 	readonly #onReply: ((text: string) => void) | undefined;
 	readonly #onWrite: ((report: UrlWriteReport) => void) | undefined;
 	readonly #onFileChange: ((change: ShellFileChange) => void) | undefined;
+	readonly #onAccess: ((access: ShellAccess) => void) | undefined;
 	readonly #toolCallId: string | undefined;
 	readonly #handles = new Map<number, VirtualNode | WriteSink>();
 	#nextHandle = 1;
@@ -367,12 +375,14 @@ export class InternalUrlFilesystem {
 		this.#onReply = options.onReply;
 		this.#onWrite = options.onWrite;
 		this.#onFileChange = options.onFileChange;
+		this.#onAccess = options.onAccess;
 		this.#toolCallId = options.toolCallId;
 	}
 
 	/** Native shell binding: URL paths reach {@link handle}; host paths stay on the native filesystem. */
 	shellFilesystem(): ShellFilesystem {
 		const onFileChange = this.#onFileChange;
+		const onAccess = this.#onAccess;
 		return {
 			handler: (error, request) =>
 				error ? Promise.resolve({ error: { code: "EIO", message: error.message } }) : this.handle(request),
@@ -381,6 +391,11 @@ export class InternalUrlFilesystem {
 				onFileChange &&
 				((error, change) => {
 					if (!error) onFileChange(change);
+				}),
+			onAccess:
+				onAccess &&
+				((error, access) => {
+					if (!error) onAccess(access);
 				}),
 		};
 	}

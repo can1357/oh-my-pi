@@ -1,10 +1,7 @@
-/**
- * The relay extension's files as omp installs them, and the checks that let a
- * relay rewrite an installed copy in place (extension self-update).
- */
+/** The relay extension's files as omp installs them, and the checks that let a relay rewrite an installed copy in place. */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { getBrowserRelayDir, isEnoent } from "@oh-my-pi/pi-utils";
+import { getBrowserRelayDir, isEnoent, isRecord } from "@oh-my-pi/pi-utils";
 import { replaceFileAtomically } from "../../../utils/atomic-file";
 import { embeddedRelayExtensionZstPath } from "./embedded-extension";
 import {
@@ -27,11 +24,8 @@ const GENERATED_EXTENSION = path.join(import.meta.dir, "extension.generated.json
 let loading: Promise<RelayExtensionBundle> | undefined;
 
 /**
- * The extension this omp installs: loaded lazily from the embedded zstd asset in
- * binaries and bundles, or read from `extension.generated.json` in a source
- * checkout. Coalesces concurrent loads without pinning the ~2 MiB bundle after
- * callers finish.
- *
+ * The extension this omp installs: the embedded zstd asset in builds, `extension.generated.json` in a source checkout.
+ * Coalesces concurrent loads without pinning the ~2 MiB bundle after callers finish.
  * @throws Error naming `bun run gen:relay-extension` when a source checkout has not generated the extension.
  */
 export function loadRelayExtension(): Promise<RelayExtensionBundle> {
@@ -64,7 +58,6 @@ type ExtensionFiles = Record<string, string | Buffer> & {
 
 /**
  * The extension files `omp browser-relay install` writes, stamped with the installing omp's version.
- *
  * @throws Error when the extension is missing (see {@link loadRelayExtension}) or lacks its manifest or service worker.
  */
 export async function relayExtensionFiles(
@@ -94,13 +87,11 @@ export function defaultRelayExtensionDir(): string {
 }
 
 /**
- * Write the extension files of `ompVersion` into `dir`. Each changed file is
- * written beside its target and renamed over it, so Chrome never reads a
- * partly written file: a reload that meets a broken manifest unloads the
- * extension until the user reloads it by hand. Publish the manifest after its
- * assets and `background.js` last, so a write that fails midway leaves the
- * worker reporting the old version. Returns whether any file was published. Callers writing several folders pass
- * one `bundle` so the extension loads once.
+ * Write the extension files of `ompVersion` into `dir`. Each changed file is written beside its target and renamed
+ * over it, so Chrome never reads a partly written file: a reload that meets a broken manifest unloads the extension
+ * until the user reloads it by hand. Publish the manifest after its assets and `background.js` last, so a write that
+ * fails midway leaves the worker reporting the old version. Returns whether any file was published. Callers writing
+ * several folders pass one `bundle` so the extension loads once.
  */
 export async function writeRelayExtension(
 	dir: string,
@@ -108,13 +99,13 @@ export async function writeRelayExtension(
 	bundle?: Promise<RelayExtensionBundle>,
 ): Promise<boolean> {
 	const files = await relayExtensionFiles(ompVersion, bundle);
+	const last = ["manifest.json", "background.js"];
+	const names = Object.keys(files).filter(name => !last.includes(name));
 	let changed = false;
-	for (const name in files) {
-		if (name === "background.js" || name === "manifest.json") continue;
+	for (const name of [...names, ...last]) {
 		if (await publishExtensionFile(path.join(dir, name), files[name]!)) changed = true;
 	}
-	if (await publishExtensionFile(path.join(dir, "manifest.json"), files["manifest.json"])) changed = true;
-	return (await publishExtensionFile(path.join(dir, "background.js"), files["background.js"])) || changed;
+	return changed;
 }
 
 async function publishExtensionFile(target: string, content: string | Buffer): Promise<boolean> {
@@ -189,9 +180,7 @@ export async function installedRelayExtensionStamp(dir: string): Promise<RelayEx
 export async function installedRelayExtensionVersion(dir: string): Promise<string> {
 	try {
 		const manifest: unknown = await Bun.file(path.join(dir, "manifest.json")).json();
-		if (typeof manifest === "object" && manifest !== null && "version_name" in manifest) {
-			return typeof manifest.version_name === "string" ? manifest.version_name : "";
-		}
+		if (isRecord(manifest) && typeof manifest.version_name === "string") return manifest.version_name;
 	} catch {
 		// Absent or unreadable: no stamp.
 	}

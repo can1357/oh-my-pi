@@ -9,7 +9,7 @@ Built for [omp](https://github.com/can1357/oh-my-pi)'s compaction pipeline, but 
 ## How it works
 
 1. Discarded history is serialized to compact text (`serializeConversation`), with per-tool-result and per-argument character caps.
-2. Text is normalized (`normalize`): ANSI sequences and decorative emoji are stripped, whitespace collapses, newline runs become full-block markers, and common symbols fold to ASCII. Snapcompact selects one installed font that covers the whole transcript. If none does, the agent uses text compaction and inline content stays text.
+2. Text is normalized (`normalize`): ANSI sequences, decorative emoji, and private-use glyphs such as Nerd Font icons are stripped; whitespace collapses, newline runs become full-block markers, and common symbols fold to ASCII. Snapcompact selects one installed font that covers the normalized transcript. If none does, the agent uses text compaction and inline content stays text.
 3. Pages of text are rasterized into PNG frames (`render` / `renderMany`). Frame width is fixed per shape; height hugs the rows actually printed, with a 64px minimum so short final frames remain valid for vision processors.
 4. Frames persist in the compaction entry's `preserveData` and are re-attached to the summary message on every context rebuild.
 

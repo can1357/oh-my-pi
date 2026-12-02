@@ -72,66 +72,30 @@ describe("ssh:// tools are exec-gated through the production approval wrapper", 
 		} as AgentToolContext;
 	}
 
-	it("read: ssh:// requires approval (exec), a local path runs (read)", async () => {
-		await expect(
-			tool("read").execute(
-				"r-ssh",
-				{ path: "ssh://localhost/etc/hostname" },
-				undefined,
-				undefined,
-				ctx("always-ask"),
-			),
-		).rejects.toThrow(APPROVAL_RE);
-		const ok = await tool("read").execute("r-local", { path: "local.txt" }, undefined, undefined, ctx("always-ask"));
-		expect(JSON.stringify(ok.content)).toContain("hello-local");
-	});
-
-	it("grep: a delimited ssh:// entry requires approval before path expansion", async () => {
-		// The wrapper sees `path` verbatim (pre-expansion), so the substring scan must trip exec here.
-		await expect(
-			tool("grep").execute(
-				"s-ssh",
-				{ pattern: "x", path: "local.txt,ssh://localhost/etc/hosts" },
-				undefined,
-				undefined,
-				ctx("always-ask"),
-			),
-		).rejects.toThrow(APPROVAL_RE);
-		const ok = await tool("grep").execute(
-			"s-local",
+	it.each([
+		["read", "always-ask", { path: "ssh://localhost/etc/hostname" }, { path: "local.txt" }, "hello-local"],
+		[
+			"grep",
+			"always-ask",
+			{ pattern: "x", path: "local.txt,ssh://localhost/etc/hosts" },
 			{ pattern: "hello", path: "." },
-			undefined,
-			undefined,
-			ctx("always-ask"),
-		);
-		expect(ok).toBeDefined();
-	});
-
-	it("glob: an ssh:// path requires approval (exec), a local glob runs (read)", async () => {
-		await expect(
-			tool("glob").execute("g-ssh", { path: "ssh://localhost/etc" }, undefined, undefined, ctx("always-ask")),
-		).rejects.toThrow(APPROVAL_RE);
-		const ok = await tool("glob").execute("g-local", { path: "*.txt" }, undefined, undefined, ctx("always-ask"));
-		expect(JSON.stringify(ok.content)).toContain("local.txt");
-	});
-
-	it("write: ssh:// requires approval (exec), a local write runs (write tier, write mode)", async () => {
-		await expect(
-			tool("write").execute(
-				"w-ssh",
-				{ path: "ssh://localhost/tmp/x", content: "x" },
-				undefined,
-				undefined,
-				ctx("write"),
-			),
-		).rejects.toThrow(APPROVAL_RE);
-		const ok = await tool("write").execute(
-			"w-local",
+			"hello-local",
+		],
+		["glob", "always-ask", { path: "ssh://localhost/etc" }, { path: "*.txt" }, "local.txt"],
+		[
+			"write",
+			"write",
+			{ path: "ssh://localhost/tmp/x", content: "x" },
 			{ path: "out.txt", content: "data\n" },
-			undefined,
-			undefined,
-			ctx("write"),
-		);
-		expect(JSON.stringify(ok.content)).toContain("out.txt");
-	});
+			"out.txt",
+		],
+	] as const)(
+		"%s requires approval for SSH before dispatch, but permits local paths",
+		async (name, mode, remote, local, marker) => {
+			const wrapped = tool(name);
+			const run = (id: string, args: object) => wrapped.execute(id, args, undefined, undefined, ctx(mode));
+			await expect(run("remote", remote)).rejects.toThrow(APPROVAL_RE);
+			expect(JSON.stringify((await run("local", local)).content)).toContain(marker);
+		},
+	);
 });

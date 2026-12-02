@@ -7,9 +7,7 @@
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import type { Block, Hit, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import {
-	boxBottom,
-	boxRow,
-	boxTop,
+	boxedSheet,
 	definePickerLook,
 	type PickerTerm,
 	pickerEntries,
@@ -17,7 +15,6 @@ import {
 	pointer,
 	scrollbar,
 	scrollWindow,
-	sheetHit,
 } from "@oh-my-pi/pi-tui/term/painters/picker";
 import { padTo, truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import type { TspPickerProps } from "@oh-my-pi/pi-wire";
@@ -91,12 +88,7 @@ function paintHistory(node: UiNode, cx: PaintContext): Block {
 		}
 	}
 	body.push("", ...keyHintRows(theme, hints(theme), inner), "");
-	const rows = [
-		boxTop(theme, width, term.title),
-		...body.map(row => boxRow(theme, width, row)),
-		boxBottom(theme, width),
-	];
-	return { rows, hits: [sheetHit(node, width, rows.length), ...hits] };
+	return boxedSheet(node, theme, width, term.title, body, hits);
 }
 
 definePickerLook("omp.history", paintHistory);

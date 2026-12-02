@@ -20,11 +20,11 @@ A successful call is not memoized by JS. Repeated calls rely on `openNativeAddon
 - `nativesDir`: `PI_NATIVES_DIR` first (trimmed, `~`-expanded, and normalized; empty or relative values are ignored), then `$XDG_DATA_HOME/omp/natives` only when `$XDG_DATA_HOME/omp` exists, otherwise `~/.omp/natives`;
 - `versionedDir`: `<nativesDir>/<packageVersion>`;
 - legacy compiled-binary directory: `%LOCALAPPDATA%/omp` (or `~/AppData/Local/omp`) on Windows, `~/.local/bin` elsewhere;
-- workspace/install/compiled mode, optional leaf directory, Windows staging policy, CPU variant, filenames, and ordered candidates.
+- workspace/install/compiled mode, optional leaf directory, Windows staging policy, the single `addonFilename` (`pi_natives.<platformTag>.node`), and ordered candidates.
 
 Compiled mode is true when a populated embedded manifest exists, `PI_COMPILED` is set, or `import.meta.url` contains a Bun embedded marker (`$bunfs`, `~BUN`, or `%7EBUN`). A non-compiled load is a workspace load when `nativeDir` is outside a `node_modules` path and the core manifest declares no platform leaf in `optionalDependencies`. A release copied into bun's install cache declares its leaf, so it is an installed package even though its path has no `node_modules` segment. Windows path classification is case-insensitive; other platforms use case-sensitive path matching.
 
-## Platforms and variants
+## Platforms and filenames
 
 Supported publish tags are:
 
@@ -37,64 +37,46 @@ Supported publish tags are:
 
 An unsupported tag is reported only after probing candidates.
 
-For x64, `PI_NATIVE_VARIANT=modern|baseline` wins. Invalid values are ignored. Otherwise the private inherited `__PI_NATIVE_VARIANT_CACHE` result is used when valid; only then does the loader detect AVX2:
+x64 addons are built for the x86-64-v2 floor; hot paths pick AVX2 and newer extensions at runtime through CPU-feature detection inside the addon, so the loader does no ISA detection.
 
-- Linux reads `/proc/cpuinfo`.
-- macOS tries `/usr/sbin/sysctl` and then `sysctl`, querying `machdep.cpu.leaf7_features` and `machdep.cpu.features`.
-- Windows under Bun first calls `kernel32.dll!IsProcessorFeaturePresent(40)` through `bun:ffi`. If FFI is unavailable, it tries non-interactive `pwsh.exe`, then `powershell.exe`, for `System.Runtime.Intrinsics.X86.Avx2`; absent/failed probes select baseline.
-
-Detection uses `Bun.spawnSync` when available, then falls back to `node:child_process`. A detected result is written to the private cache environment entry so later workers/children inherit the same decision. Non-x64 does not use or populate a variant.
-
-`getAddonFilenames()` returns:
-
-| Runtime selection    | Ordered filenames                                                                         |
-| -------------------- | ----------------------------------------------------------------------------------------- |
-| modern x64           | `pi_natives.<tag>-modern.node`, `pi_natives.<tag>-baseline.node`, `pi_natives.<tag>.node` |
-| baseline x64         | `pi_natives.<tag>-baseline.node`, `pi_natives.<tag>.node`                                 |
-| non-x64 / no variant | `pi_natives.<tag>.node`                                                                   |
+Every platform loads one file, `addonFilename = pi_natives.<tag>.node`.
 
 ## Candidate ordering
 
-`resolveLoaderCandidates()` de-duplicates paths while retaining first occurrence.
+`resolveLoaderCandidates({ addonFilename, ... })` returns one `addonFilename` path per directory, de-duplicated while retaining first occurrence.
 
 ### Installed, non-compiled package
 
-1. Every selected filename in `@oh-my-pi/pi-natives-<tag>`.
-2. For each filename, package-local `nativeDir`, then the executable directory.
+1. The leaf package `@oh-my-pi/pi-natives-<tag>`.
+2. Package-local `nativeDir`, then the executable directory.
 
-The platform leaf wins over a stale core artifact. Workspace loads deliberately skip leaf resolution. The leaf is found with `require.resolve`; when that misses (a release copied into bun's install cache, where the leaf is a version-pinned sibling `pi-natives-<tag>@<version>@@@N` of the core package), the loader takes the sibling `pi-natives-<tag>` directory in the core package's scope directory that holds a selected filename, matching the running version (`pi-natives-<tag>@<version>@@@N`, or the bare `pi-natives-<tag>`).
+The platform leaf wins over a stale core artifact. Workspace loads deliberately skip leaf resolution. The leaf is found with `require.resolve`; when that misses (a release copied into bun's install cache, where the leaf is a version-pinned sibling `pi-natives-<tag>@<version>@@@N` of the core package), the loader takes the sibling `pi-natives-<tag>` directory in the core package's scope directory that holds `addonFilename`, matching the running version (`pi-natives-<tag>@<version>@@@N`, or the bare `pi-natives-<tag>`).
 
 ### Windows `node_modules` staging
 
 When the platform is Windows, the runtime is non-compiled, and `nativeDir` contains a `node_modules` segment:
 
-1. Every selected filename in `versionedDir`.
-2. Leaf-package candidates.
-3. Package-local and executable candidates.
+1. The staged copy in `versionedDir`.
+2. The leaf package.
+3. Package-local `nativeDir`, then the executable directory.
 
-Before probing, `maybeStageNodeModulesAddon()` copies each available filename from `leafPackageDir ?? nativeDir` to a missing cache target. Existing cache files are retained. This keeps the loaded DLL handle away from the package-manager copy that an update must replace. Directory/copy failures are recorded and normal probing continues.
+Before probing, `maybeStageNodeModulesAddon()` copies `addonFilename` from `leafPackageDir ?? nativeDir` to the cache target when it is missing. Existing cache files are retained. This keeps the loaded DLL handle away from the package-manager copy that an update must replace. Directory/copy failures are recorded and normal probing continues.
 
 ### Compiled runtime
 
-1. For each filename, `versionedDir`, then the legacy user-data directory.
-2. For each filename, package-local `nativeDir`, then the executable directory.
+1. `versionedDir`, then the legacy user-data directory.
+2. Package-local `nativeDir`, then the executable directory.
 
-A successfully selected embedded candidate is prepended. Windows staging is disabled in compiled mode.
+A successfully extracted embedded addon is prepended; when the binary embeds an addon for this platform and version, the unhashed `versionedDir/<addonFilename>` path is dropped, because older builds of the same version may have written it. Windows staging is disabled in compiled mode.
 
 ## Embedded manifest and extraction
 
 `embedded-addon.js` is always `embeddedAddon = null` on disk, including the published core. Standalone binary builds replace it in memory with a manifest from `scripts/embed-native.ts` containing:
 
 - `platformTag` and package `version`;
-- `files[]` with `variant`, basename-only `filename`, decompressed `size`, and `zstdPath`, the embedded `<filename>.zst` zstd frame holding that addon.
+- `file`: basename-only `filename`, decompressed `size`, build-time content `hash`, and `zstdPath`, the embedded `<filename>.zst` zstd frame holding the addon.
 
-Extraction runs only for compiled mode with matching platform and version and a selectable file. Selection is:
-
-- non-x64: `default`, then first file;
-- modern x64: `modern`, then `baseline`;
-- baseline x64: `baseline` only.
-
-The loader creates `versionedDir` and rejects any manifest filename that is not a bare basename. Each manifest file that is already a regular file with the declared size is reused; every other one is decompressed from its zstd frame, checked against the declared size, and written through a temporary file plus rename. Unreadable frames, corrupt frames, and size mismatches are errors.
+Extraction runs only in compiled mode when the manifest's platform and version match. `extractEmbeddedAddon({ file, targetDir })` writes to `<versionedDir>/embedded-<hash>/<filename>`, so two builds of one version never share a path. It rejects a filename that is not a bare basename or a non-hex hash. A regular file already at that path with the declared size is reused; otherwise the frame is decompressed, checked against the declared size, and written through a temporary file plus rename. Unreadable frames, corrupt frames, and size mismatches are errors. After a successful load, `pruneStaleEmbeddedAddons({ targetDir, keepHash })` best-effort removes other builds' `embedded-<hash>` directories that are past the cleanup grace period and not in use.
 
 Extraction errors are accumulated; the loader continues to ordinary candidates.
 
@@ -122,7 +104,7 @@ Cache cleanup ignores read/delete failures and removes only directories named wi
 If no candidate succeeds:
 
 - an unsupported tag throws `Unsupported platform: <tag>`, the supported list, and issue guidance;
-- a supported tag throws `Failed to load pi_natives native addon for <tag>` (including the x64 variant), followed by every candidate/preparation error and mode-specific help.
+- a supported tag throws `Failed to load pi_natives native addon for <platformTag>`, followed by every candidate/preparation error and mode-specific help.
 
 Compiled help lists expected cache paths, suggests deleting the versioned directory, and prints release-download `curl` commands. Installed-package help suggests reinstalling, the local host build (`bun --cwd=packages/natives run build`), and explicit `scripts/bazel-natives.ts <target> --dest packages/natives/native` builds.
 

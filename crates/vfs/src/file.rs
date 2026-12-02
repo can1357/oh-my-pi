@@ -3,6 +3,7 @@
 use std::{
 	fmt,
 	io::{self, Read, Seek, SeekFrom, Write},
+	path::Path,
 	sync::Arc,
 	time::Duration,
 };
@@ -15,6 +16,7 @@ use crate::{
 	error::unsupported,
 	metadata::Metadata,
 	native,
+	pool::{Access, Description, Opened, Pool},
 	runtime::{CloseTicket, CloseTracker, Scope, block_on, offload, park_on},
 	types::{FileId, FileTime, Permissions},
 };
@@ -93,7 +95,7 @@ pub struct File {
 /// How reads of a host file opened through a cancellable facade observe its
 /// token.
 #[derive(Clone)]
-struct HostCancel {
+pub(crate) struct HostCancel {
 	token: CancellationToken,
 	/// Reads of the file can block for as long as no data arrives (see
 	/// [`reads_can_block`]): such a read first waits for readiness in short
@@ -103,6 +105,24 @@ struct HostCancel {
 }
 
 impl HostCancel {
+	/// For a regular file, whose reads never wait for data.
+	pub(crate) const fn regular(token: CancellationToken) -> Self {
+		Self {
+			token,
+			#[cfg(unix)]
+			poll: false,
+		}
+	}
+
+	/// Fails with [`crate::cancelled`] once the token has fired.
+	pub(crate) fn check(&self) -> io::Result<()> {
+		if self.token.is_cancelled() {
+			Err(crate::cancelled())
+		} else {
+			Ok(())
+		}
+	}
+
 	#[cfg_attr(not(unix), allow(clippy::missing_const_for_fn, reason = "const only off Unix"))]
 	fn for_file(token: CancellationToken, file: &std::fs::File) -> Self {
 		#[cfg(not(unix))]
@@ -324,9 +344,68 @@ fn select_readable(fd: std::os::fd::BorrowedFd<'_>, timeout: Duration) -> io::Re
 	}
 }
 
-/// Bytes one [`HostReader::read_to_end`] step reads into, at most; the
-/// buffer's spare capacity is zeroed one step at a time, never all at once.
+/// Bytes one [`read_to_end_sized`] step reads into, at most; the buffer's
+/// spare capacity is zeroed one step at a time, never all at once.
 const READ_STEP: usize = 256 * 1024;
+
+/// Reads `file` (a host file) through [`HostReader`] when `cancel` is set.
+pub(crate) fn read_host<T>(
+	file: &std::fs::File,
+	cancel: Option<&HostCancel>,
+	read: impl FnOnce(&mut dyn Read) -> io::Result<T>,
+) -> io::Result<T> {
+	match cancel {
+		Some(cancel) => read(&mut HostReader { file, cancel }),
+		None => read(&mut host(file)),
+	}
+}
+
+/// Like std's `impl Read for &File`, reserves the `left` bytes between the
+/// position and the end first (`None` for pipes and devices, which have no
+/// length), so a whole-file read takes one allocation of the right size
+/// instead of growing by doubling.
+pub(crate) fn read_to_end_sized(
+	reader: &mut impl Read,
+	left: Option<u64>,
+	buf: &mut Vec<u8>,
+) -> io::Result<usize> {
+	if let Some(left) = left
+		.and_then(|left| usize::try_from(left).ok())
+		.filter(|&left| left > 0)
+	{
+		buf.try_reserve_exact(left)
+			.map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+	}
+	let start = buf.len();
+	loop {
+		if buf.len() == buf.capacity() {
+			// A full buffer may sit exactly at EOF: probe before growing it.
+			let mut probe = [0; 32];
+			match reader.read(&mut probe) {
+				Ok(0) => return Ok(buf.len() - start),
+				Ok(n) => buf.extend_from_slice(&probe[..n]),
+				Err(error) if error.kind() == io::ErrorKind::Interrupted => {},
+				Err(error) => return Err(error),
+			}
+			continue;
+		}
+		let filled = buf.len();
+		let step = (buf.capacity() - filled).min(READ_STEP);
+		buf.resize(filled + step, 0);
+		match reader.read(&mut buf[filled..]) {
+			Ok(0) => {
+				buf.truncate(filled);
+				return Ok(filled - start);
+			},
+			Ok(n) => buf.truncate(filled + n),
+			Err(error) if error.kind() == io::ErrorKind::Interrupted => buf.truncate(filled),
+			Err(error) => {
+				buf.truncate(filled);
+				return Err(error);
+			},
+		}
+	}
+}
 
 /// A host file whose reads first check the opening facade's cancellation, so
 /// std's read loops (`read_to_end`) stop as well as single reads.
@@ -336,14 +415,6 @@ struct HostReader<'a> {
 }
 
 impl HostReader<'_> {
-	fn check(&self) -> io::Result<()> {
-		if self.cancel.token.is_cancelled() {
-			Err(crate::cancelled())
-		} else {
-			Ok(())
-		}
-	}
-
 	/// Waits until a read would not block, checking the token between slices.
 	/// A descriptor in non-blocking mode (`dd iflag=nonblock`) does not wait:
 	/// its read must return at once, and on Linux a FIFO with no writer
@@ -359,20 +430,17 @@ impl HostReader<'_> {
 		wait_readable(self.file.as_fd(), || self.cancel.token.is_cancelled())
 	}
 
-	/// Bytes left between the file position and the end, when the file has a
-	/// length (`None` for pipes and devices, which report 0).
-	fn remaining(&self) -> Option<usize> {
+	/// Bytes between the file position and the end.
+	fn left(&self) -> Option<u64> {
 		let len = self.file.metadata().ok()?.len();
 		let position = host(self.file).stream_position().ok()?;
-		usize::try_from(len.saturating_sub(position))
-			.ok()
-			.filter(|&n| n > 0)
+		Some(len.saturating_sub(position))
 	}
 }
 
 impl Read for HostReader<'_> {
 	fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-		self.check()?;
+		self.cancel.check()?;
 		#[cfg(unix)]
 		if self.cancel.poll {
 			self.wait_readable()?;
@@ -380,43 +448,9 @@ impl Read for HostReader<'_> {
 		host(self.file).read(buf)
 	}
 
-	/// Like std's `impl Read for &File`, reserves the bytes left in the file
-	/// first, so a whole-file read takes one allocation of the right size
-	/// instead of growing by doubling.
 	fn read_to_end(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
-		if let Some(remaining) = self.remaining() {
-			buf.try_reserve_exact(remaining)
-				.map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
-		}
-		let start = buf.len();
-		loop {
-			if buf.len() == buf.capacity() {
-				// A full buffer may sit exactly at EOF: probe before growing it.
-				let mut probe = [0; 32];
-				match self.read(&mut probe) {
-					Ok(0) => return Ok(buf.len() - start),
-					Ok(n) => buf.extend_from_slice(&probe[..n]),
-					Err(error) if error.kind() == io::ErrorKind::Interrupted => {},
-					Err(error) => return Err(error),
-				}
-				continue;
-			}
-			let filled = buf.len();
-			let step = (buf.capacity() - filled).min(READ_STEP);
-			buf.resize(filled + step, 0);
-			match self.read(&mut buf[filled..]) {
-				Ok(0) => {
-					buf.truncate(filled);
-					return Ok(filled - start);
-				},
-				Ok(n) => buf.truncate(filled + n),
-				Err(error) if error.kind() == io::ErrorKind::Interrupted => buf.truncate(filled),
-				Err(error) => {
-					buf.truncate(filled);
-					return Err(error);
-				},
-			}
-		}
+		let left = self.left();
+		read_to_end_sized(self, left, buf)
 	}
 
 	fn read_to_string(&mut self, buf: &mut String) -> io::Result<usize> {
@@ -428,7 +462,15 @@ impl Read for HostReader<'_> {
 
 enum Repr {
 	Native(std::fs::File),
+	/// One open of a host file a unit of work's [`Pool`] shares.
+	Pooled(Arc<Opened>),
 	Virtual(Arc<Shared>),
+}
+
+/// What operations that ignore the file position act on.
+enum Target<'a> {
+	Host(&'a std::fs::File),
+	Provider(&'a Shared),
 }
 
 struct Shared {
@@ -483,6 +525,7 @@ impl fmt::Debug for File {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		match &self.repr {
 			Repr::Native(file) => f.debug_tuple("File::Native").field(file).finish(),
+			Repr::Pooled(opened) => f.debug_tuple("File::Pooled").field(&opened.path()).finish(),
 			Repr::Virtual(shared) => match &shared.handle {
 				Some(handle) => f.debug_tuple("File::Virtual").field(handle).finish(),
 				None => f.write_str("File::Virtual(<closed>)"),
@@ -499,7 +542,7 @@ impl From<std::fs::File> for File {
 
 /// `&std::fs::File` implements the std I/O traits; returning it by value
 /// gives the method call a mutable receiver without `mut` bindings.
-const fn host(file: &std::fs::File) -> &std::fs::File {
+pub(crate) const fn host(file: &std::fs::File) -> &std::fs::File {
 	file
 }
 
@@ -530,7 +573,7 @@ async fn write_all_handle(handle: &dyn FileHandle, mut buf: &[u8]) -> io::Result
 	Ok(())
 }
 
-fn append_utf8(buf: &mut String, bytes: Vec<u8>) -> io::Result<usize> {
+pub(crate) fn append_utf8(buf: &mut String, bytes: Vec<u8>) -> io::Result<usize> {
 	let text = String::from_utf8(bytes).map_err(|_| {
 		io::Error::new(io::ErrorKind::InvalidData, "stream did not contain valid UTF-8")
 	})?;
@@ -591,23 +634,62 @@ impl File {
 		self
 	}
 
-	/// The host file, for fd-level fast paths (mmap, `lseek`, ...).
-	pub const fn native(&self) -> Option<&std::fs::File> {
+	/// An open for `access` of the pooled `file`, whose reads observe
+	/// `cancel`.
+	pub(crate) fn pooled(
+		file: Arc<Description>,
+		access: Access,
+		cancel: Option<CancellationToken>,
+	) -> Self {
+		Self {
+			repr:        Repr::Pooled(Arc::new(Opened::new(file, access))),
+			read_cancel: cancel.map(HostCancel::regular),
+		}
+	}
+
+	/// This freshly opened host file, opened for `access`, handed to `pool`,
+	/// which holds it open for `held`, when it is a regular file; anything
+	/// else as it is.
+	pub(crate) fn share(self, pool: &Arc<Pool>, path: &Path, held: Access, access: Access) -> Self {
+		let Self { repr, read_cancel } = self;
+		let repr = match repr {
+			Repr::Native(file) => match pool.adopt(file, path, held) {
+				Ok(pooled) => Repr::Pooled(Arc::new(Opened::new(pooled, access))),
+				Err(file) => Repr::Native(file),
+			},
+			repr => repr,
+		};
+		Self { repr, read_cancel }
+	}
+
+	/// The host file, for fd-level fast paths (mmap, `lseek`, locks, ...).
+	///
+	/// A file a unit of work shares ([`crate::Fs::begin_changes`]) first
+	/// takes a descriptor of its own, starting at its position: its locks and
+	/// offset are nobody else's, and closing the file releases them. `None`
+	/// for provider files.
+	pub fn native(&self) -> Option<&std::fs::File> {
 		match &self.repr {
 			Repr::Native(file) => Some(file),
+			Repr::Pooled(opened) => opened.claim().ok(),
 			Repr::Virtual(_) => None,
 		}
 	}
 
+	/// The owned host file; see [`Self::native`].
 	pub fn into_native(self) -> Result<std::fs::File, Self> {
 		match self.repr {
 			Repr::Native(file) => Ok(file),
+			Repr::Pooled(opened) => opened.into_native().map_err(|opened| Self {
+				repr:        Repr::Pooled(opened),
+				read_cancel: self.read_cancel,
+			}),
 			repr @ Repr::Virtual(_) => Err(Self { repr, read_cancel: self.read_cancel }),
 		}
 	}
 
 	pub const fn is_native(&self) -> bool {
-		matches!(self.repr, Repr::Native(_))
+		matches!(self.repr, Repr::Native(_) | Repr::Pooled(_))
 	}
 
 	/// A second handle sharing this one's position (`dup`).
@@ -615,10 +697,19 @@ impl File {
 		Ok(Self {
 			repr:        match &self.repr {
 				Repr::Native(file) => Repr::Native(file.try_clone()?),
+				Repr::Pooled(opened) => Repr::Pooled(Arc::clone(opened)),
 				Repr::Virtual(shared) => Repr::Virtual(Arc::clone(shared)),
 			},
 			read_cancel: self.read_cancel.clone(),
 		})
+	}
+
+	fn target(&self) -> Target<'_> {
+		match &self.repr {
+			Repr::Native(file) => Target::Host(file),
+			Repr::Pooled(opened) => Target::Host(opened.host()),
+			Repr::Virtual(shared) => Target::Provider(shared),
+		}
 	}
 
 	/// Whether the facade that opened this file has been cancelled. For
@@ -626,7 +717,7 @@ impl File {
 	/// bypass the reads that fail once it is.
 	pub fn is_cancelled(&self) -> bool {
 		match &self.repr {
-			Repr::Native(_) => self
+			Repr::Native(_) | Repr::Pooled(_) => self
 				.read_cancel
 				.as_ref()
 				.is_some_and(|cancel| cancel.token.is_cancelled()),
@@ -637,37 +728,25 @@ impl File {
 		}
 	}
 
-	/// Reads the host file `file` (this handle's own), through [`HostReader`]
-	/// when the facade that opened it is cancellable.
-	fn read_host<T>(
-		&self,
-		file: &std::fs::File,
-		read: impl FnOnce(&mut dyn Read) -> io::Result<T>,
-	) -> io::Result<T> {
-		match &self.read_cancel {
-			Some(cancel) => read(&mut HostReader { file, cancel }),
-			None => read(&mut host(file)),
-		}
-	}
-
 	pub fn metadata(&self) -> io::Result<Metadata> {
-		match &self.repr {
-			Repr::Native(file) => native::file_metadata(file),
-			Repr::Virtual(shared) => shared.run(shared.handle().metadata()),
+		match self.target() {
+			Target::Host(file) => native::file_metadata(file),
+			Target::Provider(shared) => shared.run(shared.handle().metadata()),
 		}
 	}
 
 	pub fn set_len(&self, size: u64) -> io::Result<()> {
 		match &self.repr {
 			Repr::Native(file) => file.set_len(size),
+			Repr::Pooled(opened) => opened.set_len(size),
 			Repr::Virtual(shared) => shared.run(shared.handle().set_len(size)),
 		}
 	}
 
 	pub fn set_permissions(&self, permissions: Permissions) -> io::Result<()> {
-		match &self.repr {
-			Repr::Native(file) => native::file_set_permissions(file, permissions),
-			Repr::Virtual(shared) => shared.run(shared.handle().set_permissions(permissions)),
+		match self.target() {
+			Target::Host(file) => native::file_set_permissions(file, permissions),
+			Target::Provider(shared) => shared.run(shared.handle().set_permissions(permissions)),
 		}
 	}
 
@@ -679,31 +758,31 @@ impl File {
 		modified: impl Into<FileTime>,
 	) -> io::Result<()> {
 		let (accessed, modified) = (accessed.into(), modified.into());
-		match &self.repr {
-			Repr::Native(file) => native::file_set_times(file, accessed, modified),
-			Repr::Virtual(shared) => shared.run(shared.handle().set_times(accessed, modified)),
+		match self.target() {
+			Target::Host(file) => native::file_set_times(file, accessed, modified),
+			Target::Provider(shared) => shared.run(shared.handle().set_times(accessed, modified)),
 		}
 	}
 
 	pub fn sync_all(&self) -> io::Result<()> {
-		match &self.repr {
-			Repr::Native(file) => file.sync_all(),
-			Repr::Virtual(shared) => shared.run(shared.handle().sync_all()),
+		match self.target() {
+			Target::Host(file) => file.sync_all(),
+			Target::Provider(shared) => shared.run(shared.handle().sync_all()),
 		}
 	}
 
 	pub fn sync_data(&self) -> io::Result<()> {
-		match &self.repr {
-			Repr::Native(file) => file.sync_data(),
-			Repr::Virtual(shared) => shared.run(shared.handle().sync_data()),
+		match self.target() {
+			Target::Host(file) => file.sync_data(),
+			Target::Provider(shared) => shared.run(shared.handle().sync_data()),
 		}
 	}
 
 	/// Identity of the open object; `Unsupported` when the provider has none.
 	pub fn file_id(&self) -> io::Result<FileId> {
-		match &self.repr {
-			Repr::Native(file) => native::file_id_of(file),
-			Repr::Virtual(_) => self
+		match self.target() {
+			Target::Host(file) => native::file_id_of(file),
+			Target::Provider(_) => self
 				.metadata()?
 				.file_id()
 				.ok_or_else(|| unsupported("file identity")),
@@ -713,17 +792,19 @@ impl File {
 	/// Whether another process holds a conflicting advisory write lock
 	/// (`F_GETLK`).
 	pub fn is_locked(&self) -> io::Result<bool> {
-		match &self.repr {
-			Repr::Native(file) => native::file_is_locked(file),
-			Repr::Virtual(shared) => shared.run(shared.handle().is_locked()),
+		match self.target() {
+			Target::Host(file) => native::file_is_locked(file),
+			Target::Provider(shared) => shared.run(shared.handle().is_locked()),
 		}
 	}
 
 	/// Closes this handle and reports errors that dropping would lose. The last
-	/// clone closes the provider handle; earlier clones only flush it.
+	/// clone closes the provider handle; earlier clones only flush it. A
+	/// pooled file closes once no open and no pool holds it.
 	pub fn close(self) -> io::Result<()> {
 		match self.repr {
 			Repr::Native(file) => native::close(file),
+			Repr::Pooled(opened) => opened.close(),
 			Repr::Virtual(shared) => match Arc::try_unwrap(shared) {
 				Ok(mut shared) => {
 					let handle = shared.handle.take();
@@ -751,14 +832,24 @@ impl File {
 			return Err(crate::cancelled());
 		}
 		match &self.repr {
-			Repr::Native(file) => self.read_host(file, |reader| reader.read(buf)),
+			Repr::Native(file) => {
+				read_host(file, self.read_cancel.as_ref(), |reader| reader.read(buf))
+			},
+			Repr::Pooled(opened) => {
+				opened.reading(self.read_cancel.as_ref(), |reader| reader.read(buf))
+			},
 			Repr::Virtual(shared) => shared.run(Scope::guard(Some(cancel), shared.handle().read(buf))),
 		}
 	}
 
 	pub async fn read_async(&self, buf: &mut [u8]) -> io::Result<usize> {
 		match &self.repr {
-			Repr::Native(file) => self.read_host(file, |reader| reader.read(buf)),
+			Repr::Native(file) => {
+				read_host(file, self.read_cancel.as_ref(), |reader| reader.read(buf))
+			},
+			Repr::Pooled(opened) => {
+				opened.reading(self.read_cancel.as_ref(), |reader| reader.read(buf))
+			},
 			Repr::Virtual(shared) => shared.guard(shared.handle().read(buf)).await,
 		}
 	}
@@ -766,6 +857,7 @@ impl File {
 	pub async fn write_async(&self, buf: &[u8]) -> io::Result<usize> {
 		match &self.repr {
 			Repr::Native(file) => host(file).write(buf),
+			Repr::Pooled(opened) => opened.writing(|writer| writer.write(buf)),
 			Repr::Virtual(shared) => shared.guard(shared.handle().write(buf)).await,
 		}
 	}
@@ -773,6 +865,7 @@ impl File {
 	pub async fn write_all_async(&self, buf: &[u8]) -> io::Result<()> {
 		match &self.repr {
 			Repr::Native(file) => host(file).write_all(buf),
+			Repr::Pooled(opened) => opened.writing(|writer| writer.write_all(buf)),
 			Repr::Virtual(shared) => shared.guard(write_all_handle(shared.handle(), buf)).await,
 		}
 	}
@@ -782,26 +875,25 @@ impl File {
 	/// ends) or waits for data, so on the worker it would hold the very task
 	/// that cancels it.
 	pub async fn read_to_end_async(&self, buf: &mut Vec<u8>) -> io::Result<usize> {
-		match &self.repr {
-			Repr::Native(file) => match &self.read_cancel {
-				Some(cancel) => {
-					let (file, cancel) = (file.try_clone()?, cancel.clone());
-					let (bytes, result) = offload(move || {
-						let mut bytes = Vec::new();
-						let result = HostReader { file: &file, cancel: &cancel }.read_to_end(&mut bytes);
-						Ok((bytes, result))
-					})
-					.await?;
-					if buf.is_empty() {
-						*buf = bytes;
-					} else {
-						buf.extend_from_slice(&bytes);
-					}
-					result
-				},
-				None => host(file).read_to_end(buf),
+		match (&self.repr, &self.read_cancel) {
+			(Repr::Native(file), None) => host(file).read_to_end(buf),
+			(Repr::Pooled(opened), None) => opened.reading(None, |reader| reader.read_to_end(buf)),
+			(Repr::Native(_) | Repr::Pooled(_), Some(_)) => {
+				let file = self.try_clone()?;
+				let (bytes, result) = offload(move || {
+					let mut bytes = Vec::new();
+					let result = (&file).read_to_end(&mut bytes);
+					Ok((bytes, result))
+				})
+				.await?;
+				if buf.is_empty() {
+					*buf = bytes;
+				} else {
+					buf.extend_from_slice(&bytes);
+				}
+				result
 			},
-			Repr::Virtual(shared) => shared.guard(read_to_end_handle(shared.handle(), buf)).await,
+			(Repr::Virtual(shared), _) => shared.guard(read_to_end_handle(shared.handle(), buf)).await,
 		}
 	}
 
@@ -819,7 +911,7 @@ impl File {
 
 	pub async fn flush_async(&self) -> io::Result<()> {
 		match &self.repr {
-			Repr::Native(_) => Ok(()),
+			Repr::Native(_) | Repr::Pooled(_) => Ok(()),
 			Repr::Virtual(shared) => shared.guard(shared.handle().flush()).await,
 		}
 	}
@@ -827,28 +919,30 @@ impl File {
 	pub async fn seek_async(&self, pos: SeekFrom) -> io::Result<u64> {
 		match &self.repr {
 			Repr::Native(file) => host(file).seek(pos),
+			Repr::Pooled(opened) => opened.seek(pos),
 			Repr::Virtual(shared) => shared.guard(shared.handle().seek(pos)).await,
 		}
 	}
 
 	pub async fn metadata_async(&self) -> io::Result<Metadata> {
-		match &self.repr {
-			Repr::Native(file) => native::file_metadata(file),
-			Repr::Virtual(shared) => shared.guard(shared.handle().metadata()).await,
+		match self.target() {
+			Target::Host(file) => native::file_metadata(file),
+			Target::Provider(shared) => shared.guard(shared.handle().metadata()).await,
 		}
 	}
 
 	pub async fn set_len_async(&self, size: u64) -> io::Result<()> {
 		match &self.repr {
 			Repr::Native(file) => file.set_len(size),
+			Repr::Pooled(opened) => opened.set_len(size),
 			Repr::Virtual(shared) => shared.guard(shared.handle().set_len(size)).await,
 		}
 	}
 
 	pub async fn set_permissions_async(&self, permissions: Permissions) -> io::Result<()> {
-		match &self.repr {
-			Repr::Native(file) => native::file_set_permissions(file, permissions),
-			Repr::Virtual(shared) => {
+		match self.target() {
+			Target::Host(file) => native::file_set_permissions(file, permissions),
+			Target::Provider(shared) => {
 				shared
 					.guard(shared.handle().set_permissions(permissions))
 					.await
@@ -862,9 +956,9 @@ impl File {
 		modified: impl Into<FileTime>,
 	) -> io::Result<()> {
 		let (accessed, modified) = (accessed.into(), modified.into());
-		match &self.repr {
-			Repr::Native(file) => native::file_set_times(file, accessed, modified),
-			Repr::Virtual(shared) => {
+		match self.target() {
+			Target::Host(file) => native::file_set_times(file, accessed, modified),
+			Target::Provider(shared) => {
 				shared
 					.guard(shared.handle().set_times(accessed, modified))
 					.await
@@ -873,23 +967,23 @@ impl File {
 	}
 
 	pub async fn sync_all_async(&self) -> io::Result<()> {
-		match &self.repr {
-			Repr::Native(file) => file.sync_all(),
-			Repr::Virtual(shared) => shared.guard(shared.handle().sync_all()).await,
+		match self.target() {
+			Target::Host(file) => file.sync_all(),
+			Target::Provider(shared) => shared.guard(shared.handle().sync_all()).await,
 		}
 	}
 
 	pub async fn sync_data_async(&self) -> io::Result<()> {
-		match &self.repr {
-			Repr::Native(file) => file.sync_data(),
-			Repr::Virtual(shared) => shared.guard(shared.handle().sync_data()).await,
+		match self.target() {
+			Target::Host(file) => file.sync_data(),
+			Target::Provider(shared) => shared.guard(shared.handle().sync_data()).await,
 		}
 	}
 
 	pub async fn is_locked_async(&self) -> io::Result<bool> {
-		match &self.repr {
-			Repr::Native(file) => native::file_is_locked(file),
-			Repr::Virtual(shared) => shared.guard(shared.handle().is_locked()).await,
+		match self.target() {
+			Target::Host(file) => native::file_is_locked(file),
+			Target::Provider(shared) => shared.guard(shared.handle().is_locked()).await,
 		}
 	}
 
@@ -897,6 +991,7 @@ impl File {
 	pub async fn close_async(self) -> io::Result<()> {
 		match self.repr {
 			Repr::Native(file) => native::close(file),
+			Repr::Pooled(opened) => opened.close(),
 			Repr::Virtual(shared) => match Arc::try_unwrap(shared) {
 				Ok(mut shared) => match shared.handle.take() {
 					Some(handle) => handle.close().await,
@@ -911,21 +1006,36 @@ impl File {
 impl Read for &File {
 	fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
 		match &self.repr {
-			Repr::Native(file) => self.read_host(file, |reader| reader.read(buf)),
+			Repr::Native(file) => {
+				read_host(file, self.read_cancel.as_ref(), |reader| reader.read(buf))
+			},
+			Repr::Pooled(opened) => {
+				opened.reading(self.read_cancel.as_ref(), |reader| reader.read(buf))
+			},
 			Repr::Virtual(shared) => shared.run(shared.handle().read(buf)),
 		}
 	}
 
 	fn read_to_end(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
 		match &self.repr {
-			Repr::Native(file) => self.read_host(file, |reader| reader.read_to_end(buf)),
+			Repr::Native(file) => {
+				read_host(file, self.read_cancel.as_ref(), |reader| reader.read_to_end(buf))
+			},
+			Repr::Pooled(opened) => {
+				opened.reading(self.read_cancel.as_ref(), |reader| reader.read_to_end(buf))
+			},
 			Repr::Virtual(shared) => shared.run(read_to_end_handle(shared.handle(), buf)),
 		}
 	}
 
 	fn read_to_string(&mut self, buf: &mut String) -> io::Result<usize> {
 		match &self.repr {
-			Repr::Native(file) => self.read_host(file, |reader| reader.read_to_string(buf)),
+			Repr::Native(file) => {
+				read_host(file, self.read_cancel.as_ref(), |reader| reader.read_to_string(buf))
+			},
+			Repr::Pooled(opened) => {
+				opened.reading(self.read_cancel.as_ref(), |reader| reader.read_to_string(buf))
+			},
 			Repr::Virtual(_) => {
 				let mut bytes = Vec::new();
 				self.read_to_end(&mut bytes)?;
@@ -939,6 +1049,7 @@ impl Write for &File {
 	fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
 		match &self.repr {
 			Repr::Native(file) => host(file).write(buf),
+			Repr::Pooled(opened) => opened.writing(|writer| writer.write(buf)),
 			Repr::Virtual(shared) => shared.run(shared.handle().write(buf)),
 		}
 	}
@@ -946,13 +1057,14 @@ impl Write for &File {
 	fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
 		match &self.repr {
 			Repr::Native(file) => host(file).write_all(buf),
+			Repr::Pooled(opened) => opened.writing(|writer| writer.write_all(buf)),
 			Repr::Virtual(shared) => shared.run(write_all_handle(shared.handle(), buf)),
 		}
 	}
 
 	fn flush(&mut self) -> io::Result<()> {
 		match &self.repr {
-			Repr::Native(_) => Ok(()),
+			Repr::Native(_) | Repr::Pooled(_) => Ok(()),
 			Repr::Virtual(shared) => shared.run(shared.handle().flush()),
 		}
 	}
@@ -962,6 +1074,7 @@ impl Seek for &File {
 	fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
 		match &self.repr {
 			Repr::Native(file) => host(file).seek(pos),
+			Repr::Pooled(opened) => opened.seek(pos),
 			Repr::Virtual(shared) => shared.run(shared.handle().seek(pos)),
 		}
 	}

@@ -34,18 +34,18 @@ Omit the `(scope)` if there is no clear scope. Omit the detail bullets entirely 
 {{ stat }}
 </file_changes>
 
-{{#if scope_candidates}}<scope_candidates>
+{% if scope_candidates %}<scope_candidates>
 {{ scope_candidates }}
 </scope_candidates>
-{{/if}}
-{{#if types_description}}<commit_types>
+{% endif %}
+{% if types_description %}<commit_types>
 {{ types_description }}
 </commit_types>
-{{/if}}
-{{#if user_context}}<user_context>
+{% endif %}
+{% if user_context %}<user_context>
 {{ user_context }}
 </user_context>
-{{/if}}
+{% endif %}
 <diff>
 {{ diff }}
 </diff>
