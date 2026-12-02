@@ -988,7 +988,7 @@ export const cfgDisplayShowRequestCost = register({
 		tab: "appearance",
 		group: "Display",
 		label: "Show Request Cost",
-		description: "Show per-request costs on transcript usage rows",
+		description: "Show per-request costs on transcript usage rows (requires Show Token Usage)",
 	},
 });
 

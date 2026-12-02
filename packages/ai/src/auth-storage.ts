@@ -59,6 +59,7 @@ import type { UsageLogger } from "./usage";
 import { defaultRankingStrategy, defaultUsageProvider } from "./usage/registry";
 
 export { OAUTH_ORG_POLICY_BLOCK_SCOPE } from "./auth/blocks";
+export { isSubscriptionCredential } from "./auth/pool";
 export {
 	isSameOAuthAccount,
 	isSqliteBusyError,

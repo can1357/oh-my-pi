@@ -18,7 +18,7 @@
  * Terminal look: `read-group` (`src/ui/styles/transcript/read-group.ts`), fed by {@link ReadGroupTerm}.
  */
 import * as path from "node:path";
-import type { Usage } from "@oh-my-pi/pi-ai";
+import type { RequestBillingMode, Usage } from "@oh-my-pi/pi-ai";
 import { type Accessor, computed, type JSXNode, type Signal, signal } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { formatDuration, formatNumber, isUrlLikePath, sanitizeText } from "@oh-my-pi/pi-utils";
@@ -54,8 +54,11 @@ export interface ReadUsageRow {
 	readonly timestamp?: number;
 	readonly turnElapsedMs?: number;
 	readonly showRequestCost?: boolean;
-	readonly usingSubscription?: boolean;
+	readonly billingMode?: RequestBillingMode;
 }
+
+/** Optional timing and cost display fields for {@link ReadGroup.attachUsage}. */
+export type ReadUsageOptions = Omit<ReadUsageRow, "ids" | "usage">;
 
 /** A read as the group keeps it. */
 export interface ReadEntry {
@@ -348,7 +351,7 @@ export function usageLine(row: ReadUsageRow): string {
 	if (usage.cacheRead > 0) parts.push(`${symbol("icon.cache")} ${formatNumber(usage.cacheRead)}`);
 	if (ttftMs && ttftMs > 0) parts.push(`${symbol("icon.time")} ${(ttftMs / 1000).toFixed(1)}s`);
 	if (row.showRequestCost !== false) {
-		const cost = formatRequestCost(usage.cost?.total, row.usingSubscription);
+		const cost = formatRequestCost(usage.cost?.total, row.billingMode);
 		if (cost !== undefined) parts.push(cost);
 	}
 	if (durationMs && durationMs > 100 && usage.output > 0)
@@ -550,16 +553,7 @@ export class ReadGroup {
 	}
 
 	/** One request's usage, under the last of its reads in the group. */
-	attachUsage(
-		ids: readonly string[],
-		usage: ReadUsage,
-		durationMs?: number,
-		ttftMs?: number,
-		timestamp?: number,
-		turnElapsedMs?: number,
-		showRequestCost = true,
-		usingSubscription = false,
-	): boolean {
+	attachUsage(ids: readonly string[], usage: ReadUsage, options: ReadUsageOptions = {}): boolean {
 		const present = new Set(this.#entries().map(entry => entry.id));
 		const attached = ids.filter(id => present.has(id));
 		const anchor = attached[attached.length - 1];
@@ -568,16 +562,7 @@ export class ReadGroup {
 		for (const id of attached) batch.set(id, anchor);
 		this.#batch.set(batch);
 		const rows = new Map(this.#usage());
-		rows.set(anchor, {
-			ids: attached,
-			usage,
-			durationMs,
-			ttftMs,
-			timestamp,
-			turnElapsedMs,
-			showRequestCost,
-			usingSubscription,
-		});
+		rows.set(anchor, { ids: attached, usage, ...options });
 		this.#usage.set(rows);
 		return true;
 	}

@@ -45,13 +45,15 @@ function assistantMessage(overrides: Partial<AssistantFixture> = {}): AssistantF
 	};
 }
 
-function assistantMessageWithCost(): AssistantFixture {
-	const message = assistantMessage();
+function assistantMessageWithCost(overrides: Partial<AssistantFixture> = {}): AssistantFixture {
+	const message = assistantMessage(overrides);
 	return {
+		billingMode: "metered",
 		...message,
 		usage: {
 			...message.usage,
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.25 },
+			...overrides.usage,
 		},
 	};
 }
@@ -222,6 +224,50 @@ describe("focus-attach mid-turn keeps the prompt→yield delta", () => {
 		cfgDisplayShowRequestCost.set(settings, false);
 		await driveAssistantTurn(controller, userMessage(), assistantMessageWithCost());
 		expect(transcriptText(ctx)).not.toContain("$0.250");
+	});
+
+	it("retains live cost-only rows with zero token counts when request costs are enabled", async () => {
+		const { ctx, controller } = createFixture();
+		const costOnly = assistantMessageWithCost({
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0.25, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.25 },
+			},
+		});
+		await driveAssistantTurn(controller, userMessage(), costOnly);
+		expect(transcriptText(ctx)).toContain("$0.250");
+	});
+
+	it("shows `$` live for a metered override even when the provider has a stored subscription", async () => {
+		const auth = createInMemoryAuthStorage();
+		try {
+			await auth.credentials.set("anthropic", {
+				type: "oauth",
+				access: "oauth-tok",
+				refresh: "oauth-ref",
+				expires: Date.now() + 60_000,
+			});
+			const streamState = { isStreaming: false };
+			const ctx = createInteractiveModeContext({
+				viewSession: { modelRegistry: { authStorage: auth } },
+				session: {
+					get isStreaming() {
+						return streamState.isStreaming;
+					},
+				},
+			});
+			const controller = new EventController(ctx);
+			await driveAssistantTurn(controller, userMessage(), assistantMessageWithCost({ billingMode: "metered" }));
+			const rendered = transcriptText(ctx);
+			expect(rendered).toContain("$0.250");
+			expect(rendered).not.toContain("S0.250");
+		} finally {
+			auth.close();
+		}
 	});
 
 	it.each(["next run", "same run"])("clears a stale live prompt anchor in the %s", async when => {

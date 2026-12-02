@@ -1,8 +1,10 @@
 import { describe, expect, it } from "bun:test";
-import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
+import type { RequestBillingMode } from "@oh-my-pi/pi-ai";
+import { formatCost, formatRequestCost } from "../src/modes/view-model/overlays/agent-hub-renderer";
 import { UsageRow, usageMetrics, type UsageRowProps } from "../src/ui/overlays/panels/usage-row";
+import { nativeShell } from "./helpers/native-shell";
 
-function usageRow(total: number): UsageRowProps {
+function usageRow(total: number, billingMode?: RequestBillingMode): UsageRowProps {
 	return {
 		usage: {
 			input: 4242,
@@ -11,49 +13,56 @@ function usageRow(total: number): UsageRowProps {
 			cacheWrite: 0,
 			cost: { input: total, output: 0, cacheRead: 0, cacheWrite: 0, total },
 		},
+		billingMode,
 	};
 }
 
+function nativeRowText(row: { readonly p: Record<string, unknown> }): string {
+	const spans = row.p.spans;
+	if (!Array.isArray(spans)) return "";
+	return spans.map(span => (typeof span === "object" && span && "t" in span ? String(span.t) : "")).join("");
+}
+
 describe("per-request usage cost", () => {
-	it("shows each request's cost in terminal metrics", () => {
-		expect(usageMetrics(usageRow(0.0012345))).toContainEqual({ value: "$0.0012" });
+	it("shows each request's cost in terminal metrics when billing mode is known", () => {
+		expect(usageMetrics(usageRow(0.0012345, "metered"))).toContainEqual({ value: "$0.0012" });
+		expect(usageMetrics(usageRow(0.5, "subscription"))).toContainEqual({ value: "S0.500" });
+		expect(usageMetrics(usageRow(12.34, "metered"))).toContainEqual({ value: "$12.34" });
 	});
 
-	it("omits zero cost", () => {
-		expect(usageMetrics(usageRow(0)).some(metric => metric.value.startsWith("$"))).toBe(false);
+	it("omits zero cost and unknown billing without asserting a unit", () => {
+		expect(usageMetrics(usageRow(0, "metered")).some(metric => /[$S]/.test(metric.value))).toBe(false);
+		expect(usageMetrics(usageRow(0.5, undefined)).some(metric => /[$S]/.test(metric.value))).toBe(false);
 	});
 
-	it("bounds costs below the displayed precision", () => {
-		expect(usageMetrics(usageRow(0.00001))).toContainEqual({ value: "<$0.0001" });
-	});
-	it("uses the subscription unit for request costs below display precision", () => {
-		expect(usageMetrics({ ...usageRow(0.00001), usingSubscription: true })).toContainEqual({
-			value: "S<0.0001",
-		});
-	});
-
-	it("renders a request cost in the native usage row", () => {
-		const terminal = createTestTerminal(() => ({ main: [UsageRow(usageRow(0.5))] }), { columns: 100, rows: 10 });
-		expect(terminal.screen().join("\n")).toContain("$0.500");
+	it("scopes the sub-$0.0001 precision floor to request rows without changing formatCost", () => {
+		expect(formatCost(0.00001)).toBe("$0.0000");
+		expect(formatRequestCost(0.00001, "metered")).toBe("<$0.0001");
+		expect(formatRequestCost(0.00001, "subscription")).toBe("S<0.0001");
+		expect(usageMetrics(usageRow(0.00001, "metered"))).toContainEqual({ value: "<$0.0001" });
+		expect(usageMetrics(usageRow(0.00001, "subscription"))).toContainEqual({ value: "S<0.0001" });
 	});
 
-	it("uses the subscription unit for request costs and a plain amount otherwise", () => {
-		const props = { ...usageRow(0.5), usingSubscription: true };
-		expect(usageMetrics(usageRow(0.5))).toContainEqual({ value: "$0.500" });
-		expect(usageMetrics(props)).toContainEqual({ value: "S0.500" });
-		const terminal = createTestTerminal(() => ({ main: [UsageRow(props)] }), { columns: 100, rows: 10 });
-		const screen = terminal.screen().join("\n");
-		expect(screen).toContain("S0.500");
-		expect(screen).not.toContain("$0.500");
-	});
+	it("renders request cost in the negotiated native Tern usage row", async () => {
+		await using ui = await nativeShell();
+		const readNativeRow = (props: UsageRowProps): string => {
+			const block = ui.shell.transcript.append(() => UsageRow(props));
+			const row = ui.surface().main.at(-1)!;
+			const text = ui
+				.children(row)
+				.filter(child => child.k === "text")
+				.map(nativeRowText)
+				.join("");
+			ui.shell.transcript.remove(block);
+			return text;
+		};
 
-	it("uses the subscription unit for request costs below display precision", () => {
-		expect(usageMetrics({ ...usageRow(0.00001), usingSubscription: true })).toContainEqual({
-			value: "S<0.0001",
-		});
-	});
-
-	it("uses compact formatting for larger request costs", () => {
-		expect(usageMetrics(usageRow(12.34))).toContainEqual({ value: "$12.34" });
+		expect(readNativeRow(usageRow(0.5, "metered"))).toContain("$0.500");
+		const sub = readNativeRow(usageRow(0.5, "subscription"));
+		expect(sub).toContain("S0.500");
+		expect(sub).not.toContain("$0.500");
+		const unknown = readNativeRow(usageRow(0.5, undefined));
+		expect(unknown).not.toContain("$0.500");
+		expect(unknown).not.toContain("S0.500");
 	});
 });

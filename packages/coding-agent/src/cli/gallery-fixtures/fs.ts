@@ -94,13 +94,11 @@ function renderReadGroupFixtureState(state: GalleryFixtureState, width: number, 
 		false,
 		"read-delimited",
 	);
-	component.attachUsage(
-		["read-delimited"],
-		GROUPED_READ_USAGE,
-		5300,
-		2200,
-		new Date(2026, 6, 28, 21, 5, 47).getTime(),
-	);
+	component.attachUsage(["read-delimited"], GROUPED_READ_USAGE, {
+		durationMs: 5300,
+		ttftMs: 2200,
+		timestamp: new Date(2026, 6, 28, 21, 5, 47).getTime(),
+	});
 
 	if (state === "error") {
 		component.updateResult(
@@ -108,18 +106,20 @@ function renderReadGroupFixtureState(state: GalleryFixtureState, width: number, 
 			false,
 			"read-ranges",
 		);
-		component.attachUsage(
-			["read-ranges"],
-			GROUPED_READ_USAGE,
-			4700,
-			1900,
-			new Date(2026, 6, 28, 21, 5, 52).getTime(),
-		);
+		component.attachUsage(["read-ranges"], GROUPED_READ_USAGE, {
+			durationMs: 4700,
+			ttftMs: 1900,
+			timestamp: new Date(2026, 6, 28, 21, 5, 52).getTime(),
+		});
 		return render();
 	}
 
 	component.updateResult(textResult("Read four render.ts ranges."), false, "read-ranges");
-	component.attachUsage(["read-ranges"], GROUPED_READ_USAGE, 4700, 1900, new Date(2026, 6, 28, 21, 5, 52).getTime());
+	component.attachUsage(["read-ranges"], GROUPED_READ_USAGE, {
+		durationMs: 4700,
+		ttftMs: 1900,
+		timestamp: new Date(2026, 6, 28, 21, 5, 52).getTime(),
+	});
 	return render();
 }
 

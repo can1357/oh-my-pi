@@ -150,10 +150,7 @@ export function createSessionStub(
 			configured: [],
 			configuredLevel: "user",
 		},
-		modelRegistry: {
-			find: () => undefined,
-			isUsingSubscription: () => false,
-		},
+		modelRegistry: {},
 		getToolByName: () => undefined,
 		hasBuiltInTool: () => true,
 		getLastAssistantMessage: () => undefined,

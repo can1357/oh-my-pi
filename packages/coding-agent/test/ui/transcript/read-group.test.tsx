@@ -55,8 +55,8 @@ const STEPS: Record<string, (group: ReadGroup) => void> = {
 	"read b args": group => group.updateArgs({ path: "/abs/README.md" }, "b"),
 	"read c args": group => group.updateArgs({ path: "src/a.ts:40-50" }, "c"),
 	"usage attached": group => {
-		if (group.entries().some(entry => entry.id === "x")) group.attachUsage(["x"], USAGE, 100);
-		else group.attachUsage(["a", "c"], USAGE, 1200, 300, 0, 5000);
+		if (group.entries().some(entry => entry.id === "x")) group.attachUsage(["x"], USAGE, { durationMs: 100 });
+		else group.attachUsage(["a", "c"], USAGE, { durationMs: 1200, ttftMs: 300, timestamp: 0, turnElapsedMs: 5000 });
 	},
 	"read b markdown result": group =>
 		group.updateResult(result("# Title\n\nbody text", { contentType: "text/markdown" }), false, "b"),

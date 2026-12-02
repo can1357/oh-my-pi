@@ -43,6 +43,7 @@ import { textContent } from "../../session/transcript/transcript-entry";
 import {
 	assistantHasVisibleContent,
 	assistantUsageIsBilled,
+	resolveRequestBillingMode,
 	splitAssistantMessageToolTimeline,
 } from "../../session/transcript/transcript-render-helpers";
 import type { NotificationRule } from "../../session/transcript/ttsr-notification";
@@ -2179,29 +2180,28 @@ export class EventController {
 			this.#lastAssistantComponent = lastAssistant;
 			const turnUsage = this.#turnUsage.add(event.message, this.#turnStartedAt);
 			if (turnUsage) lastAssistant.turnUsage.set(turnUsage);
-			if (cfgDisplayShowTokenUsage.get(settings) && assistantUsageIsBilled(event.message.usage)) {
+			const showRequestCost = cfgDisplayShowRequestCost.get(settings);
+			const billingMode = showRequestCost
+				? resolveRequestBillingMode(event.message, this.ctx.viewSession.modelRegistry.authStorage)
+				: undefined;
+			if (
+				cfgDisplayShowTokenUsage.get(settings) &&
+				assistantUsageIsBilled(event.message.usage, { includeCost: showRequestCost && billingMode !== undefined })
+			) {
 				const readCallIds = groupedReadUsageCallIds(event.message);
 				const turnElapsed = cfgDisplayShowTurnTime.get(settings)
 					? turnElapsedMs(this.#turnStartedAt, event.message)
 					: undefined;
-				const showRequestCost = cfgDisplayShowRequestCost.get(settings);
-				const requestModel = showRequestCost
-					? this.ctx.viewSession.modelRegistry.find(event.message.provider, event.message.model)
-					: undefined;
-				const usingSubscription =
-					requestModel !== undefined && this.ctx.viewSession.modelRegistry.isUsingSubscription(requestModel);
 				const usageAttached =
 					readCallIds !== undefined &&
-					(this.#lastReadGroup?.group?.attachUsage(
-						readCallIds,
-						event.message.usage,
-						event.message.duration,
-						event.message.ttft,
-						event.message.timestamp,
-						turnElapsed,
+					(this.#lastReadGroup?.group?.attachUsage(readCallIds, event.message.usage, {
+						durationMs: event.message.duration,
+						ttftMs: event.message.ttft,
+						timestamp: event.message.timestamp,
+						turnElapsedMs: turnElapsed,
 						showRequestCost,
-						usingSubscription,
-					) ??
+						billingMode,
+					}) ??
 						false);
 				if (!usageAttached) {
 					this.#resetReadGroup();
@@ -2216,7 +2216,7 @@ export class EventController {
 							timestamp,
 							turnElapsedMs: turnElapsed,
 							showRequestCost,
-							usingSubscription,
+							billingMode,
 						}),
 					);
 				}

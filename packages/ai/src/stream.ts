@@ -860,6 +860,11 @@ function streamSimpleRequest<TApi extends Api>(
 			};
 			const credential = typeof resolved === "object" ? resolved : undefined;
 			const credentialId = credential?.credentialId;
+			const billingMode = credential?.billingMode;
+			const stampCredential = (message: AssistantMessage): void => {
+				if (credentialId !== undefined) message.credentialId = credentialId;
+				if (billingMode !== undefined) message.billingMode = billingMode;
+			};
 			// A credential known not to offer the requested tier serves at standard
 			// speed; sending the tier anyway would only buy a rejected round trip.
 			const withheldTier = credential?.serviceTierUnavailable === true && requestOptions.serviceTier !== undefined;
@@ -878,11 +883,9 @@ function streamSimpleRequest<TApi extends Api>(
 				};
 				const inner = streamSimpleRequest(model, context, attemptOptions);
 				for await (const event of inner) {
-					if (credentialId !== undefined) {
-						if ("partial" in event) event.partial.credentialId = credentialId;
-						else if (event.type === "done") event.message.credentialId = credentialId;
-						else event.error.credentialId = credentialId;
-					}
+					if ("partial" in event) stampCredential(event.partial);
+					else if (event.type === "done") stampCredential(event.message);
+					else stampCredential(event.error);
 					if (event.type === "done") tagWithheldTier(event.message);
 					if (!emittedReplayUnsafeEvent && event.type === "start") {
 						bufferedEvents.push(event);
@@ -912,7 +915,7 @@ function streamSimpleRequest<TApi extends Api>(
 				flushBuffered();
 				if (!outer.done) {
 					const result = await inner.result();
-					if (credentialId !== undefined) result.credentialId = credentialId;
+					stampCredential(result);
 					tagWithheldTier(result);
 					outer.end(result);
 				}

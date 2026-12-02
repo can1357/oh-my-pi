@@ -14,7 +14,7 @@ import { assertProviderEnabled, providerPauseReason } from "../registry/oauth";
 import { AUTHENTICATED_SENTINEL, type ProviderDefinition } from "../registry/types";
 import type { SessionAffinity, SessionCredential } from "./affinity";
 import { type CredentialBlocks, providerTypeKey, serviceTierBlockScope } from "./blocks";
-import type { CredentialPool } from "./pool";
+import { type CredentialPool, isSubscriptionCredential } from "./pool";
 import type { ApiKeySelection } from "./rank";
 import type { CredentialSelector, OAuthResolutionResult } from "./select";
 import type {
@@ -459,8 +459,8 @@ export class KeyCascade implements KeysApi {
 		if (apiKey === undefined) return undefined;
 		const tierScope = serviceTierBlockScope(options?.serviceTier, options?.modelId);
 		return tierScope !== undefined && this.#deps.blocks.isUnstoredKeyRefused(provider, tierScope)
-			? { apiKey, serviceTierUnavailable: true }
-			: { apiKey };
+			? { apiKey, billingMode: "metered", serviceTierUnavailable: true }
+			: { apiKey, billingMode: "metered" };
 	}
 
 	/** Pin a chosen stored API key to the session and resolve its bearer. */
@@ -477,7 +477,8 @@ export class KeyCascade implements KeysApi {
 		const credentialId = this.#deps.pool.entries(provider)[selection.index]?.id;
 		const apiKey = await this.#deps.overrides.resolve(selection.credential.key);
 		if (apiKey === undefined) return undefined;
-		return { apiKey, credentialId, ...(serviceTierUnavailable ? { serviceTierUnavailable: true } : {}) };
+		const billingMode = isSubscriptionCredential(provider, selection.credential) ? "subscription" : "metered";
+		return { apiKey, credentialId, billingMode, ...(serviceTierUnavailable ? { serviceTierUnavailable: true } : {}) };
 	}
 
 	/**
@@ -513,7 +514,7 @@ export class KeyCascade implements KeysApi {
 			// As on the ordinary environment path: the request is not
 			// OAuth-authenticated, so the session's OAuth pin must not attribute it.
 			if (sessionId) this.#deps.affinity.forget(provider, sessionId);
-			return { apiKey: envKey };
+			return { apiKey: envKey, billingMode: "metered" };
 		}
 
 		const storedKey = await this.#deps.selector.selectServiceTierApiKey(
@@ -603,6 +604,7 @@ export class KeyCascade implements KeysApi {
 			return {
 				apiKey: oauthResolved.apiKey,
 				credentialId,
+				billingMode: "subscription",
 				...(credentialId !== undefined && credential.access ? { oauthAccess: credential.access } : {}),
 				...(credentialId !== undefined ? { oauthIdentity } : {}),
 				...(serviceTierUnavailable ? { serviceTierUnavailable: true } : {}),

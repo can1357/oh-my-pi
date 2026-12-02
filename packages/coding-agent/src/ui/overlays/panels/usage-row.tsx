@@ -3,7 +3,7 @@
  * A request's usage under its answer: natively one quiet line (`18:02 · Δ 6.2s · in 18K · out 640 · cache 12K ·
  * ttft 0.9s · $0.0012` or `S0.0012` for subscription estimates, throughput as a `rate`); in the terminal a dim metric strip with icons (`⤵ 18K  ⤴ 640  💾 12K`).
  */
-import type { Usage } from "@oh-my-pi/pi-ai";
+import type { RequestBillingMode, Usage } from "@oh-my-pi/pi-ai";
 import { type JSXNode, type Reactive, read } from "@oh-my-pi/pi-tui";
 import { formatDuration, formatNumber } from "@oh-my-pi/pi-utils";
 import { formatRequestCost } from "../../../modes/view-model/overlays/agent-hub-renderer";
@@ -26,8 +26,8 @@ export interface UsageRowProps {
 	readonly turnElapsedMs?: number;
 	/** Whether the request cost is visible. */
 	readonly showRequestCost?: boolean;
-	/** Whether this request used subscription billing. */
-	readonly usingSubscription?: boolean;
+	/** Billing mode of the credential that served this request; omitted when unknown. */
+	readonly billingMode?: RequestBillingMode;
 	/** The terminal's clock; 24-hour when unset. */
 	readonly hour12?: Reactive<boolean | undefined>;
 }
@@ -74,7 +74,7 @@ function sharedMetrics(props: UsageRowProps): (UsageMetric & { readonly label?: 
 	if (ttftMs && ttftMs > 0)
 		metrics.push({ label: "ttft", icon: "icon.time", value: `${(ttftMs / 1000).toFixed(1)}s` });
 	if (props.showRequestCost !== false) {
-		const cost = formatRequestCost(usage.cost?.total, props.usingSubscription);
+		const cost = formatRequestCost(usage.cost?.total, props.billingMode);
 		if (cost !== undefined) metrics.push({ value: cost });
 	}
 	return metrics;

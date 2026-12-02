@@ -39,6 +39,7 @@ function assistant(content: AssistantMessage["content"]): AssistantMessage {
 function withRequestCost(message: AssistantMessage): AssistantMessage {
 	return {
 		...message,
+		billingMode: "metered",
 		usage: {
 			...message.usage,
 			input: 10,
