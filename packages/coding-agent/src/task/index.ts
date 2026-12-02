@@ -1347,7 +1347,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		const failedSchedules: string[] = [];
 		// Items whose `wake` (else the call's) is "all" form one wave per call: their
 		// results deliver together once the last settles (see AsyncJob.deliveryGroup).
-		const wave = `wave:${toolCallId}`;
+		// The key is fresh per call: a provider may reuse a tool-call id while an earlier wave is still open.
+		const wave = `wave:${crypto.randomUUID()}`;
 		let waveCount = 0;
 		for (const spawn of asyncSpawns) {
 			const deliveryGroup = (spawn.item.wake ?? params.wake) === "all" ? wave : undefined;

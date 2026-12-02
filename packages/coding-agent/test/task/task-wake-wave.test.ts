@@ -13,8 +13,11 @@ import { mockDiscovery, taskResult, taskSession, testAgent, useJobManagers } fro
 describe("task wake waves", () => {
 	const createManager = useJobManagers();
 
-	/** Runs `params` as one call whose spawns finish when told; returns its deliveries. */
-	async function spawn(manager: AsyncJobManager, params: TaskParams, ids: string[]) {
+	/**
+	 * Runs each of `params` as one call, all under one tool-call id (as a provider may reuse one), whose spawns
+	 * finish when told; returns their deliveries.
+	 */
+	async function spawn(manager: AsyncJobManager, params: TaskParams | TaskParams[], ids: string[]) {
 		mockDiscovery([testAgent()]);
 		const gates = new Map(ids.map(id => [id, Promise.withResolvers<void>()]));
 		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async ({ id, agent }) => {
@@ -30,7 +33,7 @@ describe("task wake waves", () => {
 			{ asyncJobManager: manager, getAgentId: () => "Main" },
 		);
 		const tool = await TaskTool.create(session);
-		await tool.execute("tc-wave", params);
+		for (const call of [params].flat()) await tool.execute("tc-wave", call);
 		const finish = async (id: string) => {
 			gates.get(id)!.resolve();
 			await manager.getJob(id)?.promise;
@@ -79,5 +82,21 @@ describe("task wake waves", () => {
 		expect(delivered).toEqual(["First"]);
 		await finish("Second");
 		expect(delivered).toEqual(["First", "Second"]);
+	});
+
+	it("keeps the waves of two calls apart when they reuse a tool-call id", async () => {
+		const manager = createManager();
+		const { delivered, finish } = await spawn(
+			manager,
+			[
+				{ context: "ctx", wake: "all", tasks: [{ name: "Early", task: "A." }] },
+				{ context: "ctx", wake: "all", tasks: [{ name: "Later", task: "B." }] },
+			],
+			["Early", "Later"],
+		);
+		await finish("Early");
+		expect(delivered).toEqual(["Early"]);
+		await finish("Later");
+		expect(delivered).toEqual(["Early", "Later"]);
 	});
 });

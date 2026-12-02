@@ -880,16 +880,15 @@ describe("AsyncJobManager", () => {
 			expect(delivered).toEqual([{ jobId: done, text: "done output" }]);
 		}));
 
-	test("a cancelled job still unwinding holds its wave until its run settles", async () => {
+	test("cancelling a wave's last running job releases it at once, while that job's run still unwinds", async () => {
 		const manager = new AsyncJobManager({});
 		const delivered: string[] = [];
 		manager.registerDeliverySink("Main", jobId => {
 			delivered.push(jobId);
 		});
 		const options = { ownerId: "Main", deliveryGroup: "wave:1" };
-		const finish = Promise.withResolvers<string>();
 		const cleanup = Promise.withResolvers<void>();
-		const done = manager.register("task", "done", () => finish.promise, { ...options, id: "done" });
+		const done = manager.register("task", "done", async () => "done output", { ...options, id: "done" });
 		const stuck = manager.register(
 			"task",
 			"stuck",
@@ -900,11 +899,13 @@ describe("AsyncJobManager", () => {
 			},
 			{ ...options, id: "stuck" },
 		);
-		manager.cancel(stuck);
-		finish.resolve("done output");
 		await manager.getJob(done)?.promise;
 		await manager.drainDeliveries({ timeoutMs: 2_000 });
 		expect(delivered).toEqual([]);
+
+		manager.cancel(stuck);
+		await manager.drainDeliveries({ timeoutMs: 2_000 });
+		expect(delivered).toEqual([done]);
 
 		cleanup.resolve();
 		await manager.getJob(stuck)?.promise;

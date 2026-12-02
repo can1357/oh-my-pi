@@ -354,6 +354,22 @@ describe("wait", () => {
 		expect(manager.isJobResultConsumed(first.id)).toBe(false);
 	});
 
+	test("a wait on a wave ends once its last running job is cancelled, without waiting for that run to unwind", async () => {
+		const manager = quietManager();
+		// `waveJob` bodies ignore the abort, so `stuck` never unwinds.
+		const [done, stuck] = [waveJob(manager, "done"), waveJob(manager, "stuck")];
+		const waiting = new WaitTool(session(manager)).execute("wait", {});
+		done.resolve("done output");
+		await flushMicrotasks();
+		manager.cancel(stuck.id);
+		const result = await withTimeout(waiting, 1_000, "the wait stayed behind a cancelled run");
+		expect(result.details?.jobs?.map(job => [job.id, job.status])).toEqual([
+			[done.id, "completed"],
+			[stuck.id, "cancelled"],
+		]);
+		expect(manager.isJobResultConsumed(done.id)).toBe(true);
+	});
+
 	test("live wait updates only on changes to watched jobs, coalescing progress and preserving elapsed clocks", async () => {
 		vi.useFakeTimers();
 		const manager = quietManager();

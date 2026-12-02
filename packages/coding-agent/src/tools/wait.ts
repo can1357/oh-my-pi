@@ -17,6 +17,7 @@ import type { AsyncJob, AsyncJobManagerApi } from "../async/job-manager";
 import {
 	buildJobResult,
 	describeEvictedJob,
+	leftWave,
 	openWaves,
 	settledJobIds,
 	snapshotJobs,
@@ -295,8 +296,7 @@ export function hasWaitTool(session: ToolSession): boolean {
 
 /**
  * The running jobs among `jobs` plus every other member of their open `wake: "all"` waves (see {@link openWaves}):
- * settled ones held for the rest of their wave, and cancelled ones still unwinding. A wait watches, awaits and
- * reports a wave whole.
+ * settled ones held for the rest of their wave, and cancelled ones. A wait watches, awaits and reports a wave whole.
  */
 function waitedJobs(jobs: readonly AsyncJob[]): AsyncJob[] {
 	const open = openWaves(jobs);
@@ -305,10 +305,13 @@ function waitedJobs(jobs: readonly AsyncJob[]): AsyncJob[] {
 	);
 }
 
-/** One promise per job outside a wave and one per wave, settling once every member of it has. */
+/**
+ * One promise per job outside a wave and one per wave, settling once every member of it has left the wave
+ * (see {@link leftWave}), the same point the manager releases it.
+ */
 function settleLegs(jobs: readonly AsyncJob[]): Promise<void>[] {
 	return Array.from(Map.groupBy(jobs, job => job.deliveryGroup ?? job).values(), members =>
-		Promise.all(members.map(job => job.promise)).then(
+		Promise.all(members.map(job => (job.deliveryGroup === undefined ? job.promise : leftWave(job)))).then(
 			() => {},
 			() => {},
 		),
@@ -655,7 +658,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 				const settleTimer = setTimeout(settle.resolve, WAIT_SETTLE_WINDOW_MS);
 				try {
 					wake = await Promise.race([
-						Promise.all(waited.map(job => job.promise)).then(() => "job" as const),
+						Promise.all(settleLegs(waited)).then(() => "job" as const),
 						settle.promise.then(() => "job" as const),
 						...otherLegs,
 					]);

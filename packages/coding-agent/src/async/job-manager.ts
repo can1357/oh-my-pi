@@ -214,11 +214,10 @@ export interface AsyncJob {
 	foreground?: boolean;
 	/**
 	 * Wave key shared by the jobs one `task` call started with `wake: "all"`.
-	 * Until every job of the same owner and key has settled its run (`endTime`
-	 * set; a cancelled job still unwinding keeps the wave open, as it keeps
-	 * `wait` blocked on its promise), the completion push of every settled one
-	 * is held; the last to settle releases them all in registration order, so
-	 * the owner wakes once for the wave.
+	 * While any job of the same owner and key is still running, the completion
+	 * push of every settled one is held. The last to settle, or to be cancelled
+	 * (a cancelled job delivers nothing, so its run need not finish unwinding),
+	 * releases them all in registration order, so the owner wakes once for the wave.
 	 */
 	deliveryGroup?: string;
 	/**
@@ -712,7 +711,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 					if (!job.deliveryGroup) this.#enqueueDelivery(id, errorText);
 				}
 			}
-			if (job.deliveryGroup) this.#releaseWave(job);
+			// A cancelled job released its wave when it was cancelled.
+			if (job.deliveryGroup && job.status !== "cancelled") this.#releaseWave(job);
 			if (this.#releasedForegroundJobs.has(id)) this.#discardForegroundJob(id);
 			else this.#scheduleEviction(id);
 			for (const listener of this.#settleListeners) {
@@ -825,6 +825,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		job.status = "cancelled";
 		job.abortController.abort();
 		this.#notifyJobsChanged(id);
+		if (job.deliveryGroup) this.#releaseWave(job);
 		return true;
 	}
 
@@ -1000,6 +1001,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			job.status = "cancelled";
 			job.abortController.abort(reason);
 			this.#notifyJobsChanged(job.id);
+			if (job.deliveryGroup) this.#releaseWave(job);
 		}
 	}
 
@@ -1540,17 +1542,17 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		return this.#supersededDeliveries.has(jobId);
 	}
 
-	/** Whether a job of `job`'s wave and owner has not settled its run yet, holding the wave's completion pushes. */
+	/** Whether a job of `job`'s wave and owner is still running, holding the wave's completion pushes. */
 	#waveOpen(job: AsyncJob): boolean {
 		if (job.deliveryGroup === undefined) return false;
 		for (const member of this.#jobs.values()) {
-			if (member.endTime !== undefined || member.ownerId !== job.ownerId) continue;
+			if (member.status !== "running" || member.ownerId !== job.ownerId) continue;
 			if (member.deliveryGroup === job.deliveryGroup) return true;
 		}
 		return false;
 	}
 
-	/** Once every run of `settled`'s wave has settled, queue every held push back to back and re-arm eviction. */
+	/** Once no job of `settled`'s wave runs, queue every held push back to back and re-arm eviction. */
 	#releaseWave(settled: AsyncJob): void {
 		if (this.#waveOpen(settled)) return;
 		for (const member of this.#jobs.values()) {
@@ -1563,7 +1565,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 					member.status === "completed" ? (member.resultText ?? "") : (member.errorText ?? ""),
 				);
 			}
-			if (member === settled) continue;
+			// A job whose run has not settled (`settled` itself, or one still unwinding a cancel) arms its own eviction.
+			if (member === settled || member.endTime === undefined) continue;
 			this.#scheduleEviction(member.id, consumed ? this.#consumedResultEvictionMs : undefined);
 		}
 	}
