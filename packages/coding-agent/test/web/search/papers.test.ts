@@ -1,6 +1,8 @@
 import { afterAll, afterEach, describe, expect, it, vi } from "bun:test";
 import type { FetchImpl } from "@oh-my-pi/pi-ai";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { resolveRoleChain } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
+import { roleCandidatePool } from "@oh-my-pi/pi-coding-agent/config/model-roles";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { runSearchQuery } from "@oh-my-pi/pi-coding-agent/web/search";
@@ -295,15 +297,16 @@ describe("papers search provider", () => {
 		expect(registry.find("web", "papers")).toBeDefined();
 	});
 
-	it("does not fetch a papers host when no selector names web/papers", async () => {
+	it("leaves web/papers out of the default web chain, so no search reaches it unless a selector names it", async () => {
 		const settings = await Settings.init({ inMemory: true });
-		cfgRetryFallbackChains.set(settings, { web: [] });
 		const registry = new ModelRegistry(authStorage, undefined, { settings });
-		const calls: { url: URL; init?: RequestInit }[] = [];
-		vi.spyOn(globalThis, "fetch").mockImplementation(asGlobalFetch(indexes(allAnswering, calls)));
+		const pool = roleCandidatePool("web", settings, registry);
+		const chain = resolveRoleChain("web", settings, pool);
+		const id = (model: { provider: string; id: string }) => `${model.provider}/${model.id}`;
 
-		await runSearchQuery({ query: "retrieval" }, { modelRegistry: registry, settings }).catch(() => undefined);
-
-		expect(calls.filter(({ url }) => HOSTS[url.hostname] !== undefined)).toEqual([]);
+		// Selectable: the web role's pool resolves it, as `model: "web/papers"` does above.
+		expect(pool.map(id)).toContain("web/papers");
+		// The chain a search without a selector walks (default role, default fallbacks) never names it.
+		expect(chain.map(({ model }) => id(model))).not.toContain("web/papers");
 	});
 });
