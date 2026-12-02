@@ -1,6 +1,6 @@
 /**
  * Contract: `planAdvisorUsageLimitWait` decides whether an advisor waits out a usage-limit credential
- * block and retries, or declines so `AdvisorRuntime` latches its permanent quota state. A regression
+ * block and retries, or declines so `AdvisorRuntime` enters its quota pause. A regression
  * re-bricks the advisor on a transient 429 (issue #11947) or sleeps on a multi-hour quota window.
  */
 import { describe, expect, it } from "bun:test";

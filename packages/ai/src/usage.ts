@@ -420,6 +420,8 @@ export interface UsageFetchContext {
 	fetch: FetchImpl;
 	logger?: UsageLogger;
 	retryWait?: (delayMs: number, signal?: AbortSignal) => Promise<void>;
+	/** Report an endpoint-wide 429 and the server's `Retry-After`, so every account on the endpoint backs off. */
+	onRateLimit?: (retryAfter: string | null) => void;
 	/**
 	 * Last report cached for this exact credential cache key, when one exists.
 	 * Lets a fetcher keep a field it could not re-read this time (a failed
