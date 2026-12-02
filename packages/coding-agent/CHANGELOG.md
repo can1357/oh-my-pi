@@ -17,7 +17,7 @@
 
 ### Fixed
 
-- A failure to list the processes a session's bash calls left running no longer ends the run without its `session_stop` hooks and the other end-of-run steps; the leftover reminder and session-end cleanup are skipped with a warning instead
+- A failure to list the processes a session's bash calls left running no longer ends the run without its `session_stop` hooks and the other end-of-run steps; the leftover reminder and session-end cleanup are skipped with a warning instead ([#21435](https://github.com/can1357/oh-my-pi/pull/21435) by [@Xytronix](https://github.com/Xytronix))
 - "Approve and compact context" on a plan session too small to compact now executes on the selected (or pre-plan) model instead of staying on the plan model; `/compact` and the model picker's compact-first switch report "Nothing to compact" as a warning instead of "Compaction failed" ([#21409](https://github.com/can1357/oh-my-pi/issues/21409))
 - `omp models` / `omp models find` no longer run `!command` API keys or headers from models.yml while listing; only `omp models refresh` runs them ([#21217](https://github.com/can1357/oh-my-pi/pull/21217) by [@dev-dami](https://github.com/dev-dami))
 - A mounted tool command's output over the artifact spill threshold now reaches a pipe or redirect whole (`tool > out.json`, `tool | jq`), instead of the shortened display view with an elision marker and artifact notice ([#21396](https://github.com/can1357/oh-my-pi/issues/21396))
