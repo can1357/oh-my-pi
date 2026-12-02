@@ -50,6 +50,7 @@
 - An `ast_edit` call whose `paths` arrived as a JSON-encoded string no longer crashes omp while rendering it, nor again on every `--resume` of that session ([#21343](https://github.com/can1357/oh-my-pi/issues/21343))
 - New Hindsight seed mental models now get a full rewrite every Sunday at 03:00 UTC, so their `delta` refreshes no longer let them grow far past `max_tokens` (Hindsight 1.1 or later). Existing models keep their trigger: add the schedule with `hindsight mental-model update <bank> <id> --trigger-full-refresh-cron "0 3 * * 0"`, and shrink one now with `hindsight mental-model refresh <bank> <id> --full` ([#21353](https://github.com/can1357/oh-my-pi/pull/21353) by [@enieuwy](https://github.com/enieuwy))
 - The terminal transcript row for a background job that failed or was cancelled now says `Background job failed` / `Background job cancelled` with error/warning styling instead of a green `Background job completed` ([#21357](https://github.com/can1357/oh-my-pi/issues/21357))
+- `/debug` → Clear: artifact cache no longer deletes whole project session folders with their transcripts; it removes only artifact directories of sessions unused for 30 days, and the confirmation counts those directories ([#21361](https://github.com/can1357/oh-my-pi/issues/21361))
 
 ### Changed
 
