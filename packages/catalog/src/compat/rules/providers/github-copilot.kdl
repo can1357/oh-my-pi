@@ -80,21 +80,21 @@ provider "github-copilot" {
 			cost input=4 output=15 cache-read=0.2 cache-write=5
 			limits context=1050000 max-tokens=128000
 		}
-		model "grok-4.5-1m" name="Grok 4.5 (1M)" {
+		model "grok-4.5-1m" name="Grok 4.5 (500K)" {
 			request-model-id "grok-4.5"
 			reasoning #true
 			input "text" "image"
 			cost input=4 output=12 cache-read=1 cache-write=0
 			limits context=500000 max-tokens=128000
 		}
-		model "grok-4.6-1m" name="Grok 4.6 (1M)" {
+		model "grok-4.6-1m" name="Grok 4.6 (500K)" {
 			request-model-id "grok-4.6"
 			reasoning #true
 			input "text" "image"
 			cost input=4 output=12 cache-read=1 cache-write=0
 			limits context=500000 max-tokens=128000
 		}
-		model "grok-4.7-1m" name="Grok 4.7 (1M)" {
+		model "grok-4.7-1m" name="Grok 4.7 (500K)" {
 			request-model-id "grok-4.7"
 			reasoning #true
 			input "text" "image"
@@ -229,40 +229,15 @@ provider "github-copilot" {
 		thinking-efforts "low" "medium" "high" "xhigh"
 	}
 	// MAI Code models on Copilot: live `/models` reports `$0.25` cache write on
-	// MAI-Code-1.1-Flash, 50% promo pricing on MAI Code 2 / 2 Flash through
-	// 2027-05-18T00:00:00Z, and their exact effort ladders.
+	// MAI-Code-1.1-Flash and their exact effort ladders; promo expiry on
+	// MAI Code 2 / 2 Flash comes from live `billing.promo` alone.
 	models "mai-code-1.1-flash" {
 		cost-patch {
 			cache-write 0.25
 		}
 		thinking-efforts "low" "medium" "high"
 	}
-	models "mai-code-2" {
-		cost-patch {
-			effective-rates {
-				list-price {
-					effective-from "2027-05-18T00:00:00Z"
-					input 1
-					output 5
-					cache-read 0.05
-					cache-write 0
-				}
-			}
-		}
-		thinking-efforts "low" "medium" "high" "xhigh" "max"
-	}
-	models "mai-code-2-flash" {
-		cost-patch {
-			effective-rates {
-				list-price {
-					effective-from "2027-05-18T00:00:00Z"
-					input 0.1
-					output 0.5
-					cache-read 0.01
-					cache-write 0
-				}
-			}
-		}
+	models "mai-code-2" "mai-code-2-flash" {
 		thinking-efforts "low" "medium" "high" "xhigh" "max"
 	}
 	// Copilot bills these models in two tiers: the default tier ends at the

@@ -4567,13 +4567,19 @@ function applyCopilotPromo(cost: TokenCost, promo: unknown): ModelSpec<Api>["cos
 	const endsAt = typeof promo.ends_at === "string" ? Date.parse(promo.ends_at) : Number.NaN;
 	if (!Number.isFinite(endsAt)) return cost;
 	const factor = (100 - discountPercent) / 100;
-	const discounted: TokenCost = {
-		input: roundCopilotCost(cost.input * factor),
-		output: roundCopilotCost(cost.output * factor),
-		cacheRead: roundCopilotCost(cost.cacheRead * factor),
-		cacheWrite: roundCopilotCost(cost.cacheWrite * factor),
+	const listCost: TokenCost = {
+		input: cost.input,
+		output: cost.output,
+		cacheRead: cost.cacheRead,
+		cacheWrite: cost.cacheWrite,
 	};
-	return datedCost(discounted, [{ effectiveFrom: endsAt, ...cost }]);
+	const discounted: TokenCost = {
+		input: roundCopilotCost(listCost.input * factor),
+		output: roundCopilotCost(listCost.output * factor),
+		cacheRead: roundCopilotCost(listCost.cacheRead * factor),
+		cacheWrite: roundCopilotCost(listCost.cacheWrite * factor),
+	};
+	return datedCost(discounted, [{ effectiveFrom: endsAt, ...listCost }]);
 }
 
 /** Preferred request API advertised by Copilot's `supported_endpoints` array, if present. */
@@ -4585,6 +4591,10 @@ function copilotEndpointApi(entry: OpenAICompatibleModelRecord): Api | undefined
 	if (supported.has("/responses")) return "openai-responses";
 	if (supported.has("/chat/completions")) return "openai-completions";
 	return undefined;
+}
+
+function copilotLongContextLabel(tokens: number): string {
+	return tokens >= 1_000_000 ? `${Math.floor(tokens / 1_000_000)}M` : `${Math.round(tokens / 1_000)}K`;
 }
 
 /**
@@ -4608,7 +4618,7 @@ function createCopilotLongContextVariant(
 		...base,
 		id: `${base.id}-1m`,
 		requestModelId: base.id,
-		name: `${base.name} (1M)`,
+		name: `${base.name} (${copilotLongContextLabel(variantWindow)})`,
 		contextWindow: variantWindow,
 		contextPromotionTarget: undefined,
 	};
@@ -4739,12 +4749,15 @@ function mapCopilotModel(
 		base.reasoning = false;
 	}
 	if (discoveredEfforts.length > 0) {
+		const identity = classifyModel("github-copilot", defaults.id, { lenient: true });
 		const reviewedMode =
-			reference?.provider === "github-copilot"
-				? base.thinking?.mode
-				: resolveModelPolicy({ ...base, thinking: undefined }).thinking?.mode;
-		const mode = adaptiveThinking === true ? "anthropic-adaptive" : (reviewedMode ?? "effort");
-		base.thinking = { mode, efforts: discoveredEfforts };
+			(reference?.provider === "github-copilot" ? base.thinking?.mode : undefined) ??
+			(identity.class !== "unknown"
+				? resolveModelPolicy({ ...base, thinking: undefined }).thinking?.mode
+				: undefined);
+		const mode =
+			reviewedMode ?? (api === "anthropic-messages" && adaptiveThinking === true ? "anthropic-adaptive" : "effort");
+		base.thinking = { ...base.thinking, mode, efforts: discoveredEfforts };
 	}
 	// Cross-provider references carry wire routing (`requestModelId`, effort routing) that
 	// must not transfer; clone `thinking` so the shared reference keeps its routing.
@@ -4764,7 +4777,7 @@ function mapCopilotModel(
 		base.cost = applyCopilotPromo(defaultCost, promo);
 	}
 	if (variant) {
-		if (promo) variant.cost = applyCopilotPromo(variant.cost, promo);
+		if (defaultCost && promo) variant.cost = applyCopilotPromo(variant.cost, promo);
 		variants.push(variant);
 		base.contextPromotionTarget = `github-copilot/${variant.id}`;
 	}

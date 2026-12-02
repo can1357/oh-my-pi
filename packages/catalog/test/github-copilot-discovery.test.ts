@@ -1,10 +1,11 @@
-import { expect, it } from "bun:test";
+import { afterEach, expect, it, spyOn, vi } from "bun:test";
 import * as path from "node:path";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { resolveMaxContextWindow } from "@oh-my-pi/pi-catalog/compat/context-window";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import * as bundledReferences from "@oh-my-pi/pi-catalog/provider-models/bundled-references";
 import { githubCopilotModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import { withTempDir } from "./helpers/ucatalog1";
 
@@ -257,16 +258,149 @@ it("keeps reviewed KDL routes, Claude 4.5 thinking modes, and bundled reasoning 
 });
 
 it("bundles tiered Copilot -1m siblings with wire ids and caps base rows at default tier thresholds", () => {
-	for (const [baseId, defaultWindow, fullWindow, longCost] of [
-		["gpt-5.6-luna", 200_000, 1_050_000, { input: 0.4, output: 1.8, cacheRead: 0.04, cacheWrite: 0.5 }],
-		["gpt-6.2-sol", 272_000, 1_050_000, { input: 4, output: 15, cacheRead: 0.2, cacheWrite: 5 }],
-		["claude-haiku-5.5", 100_000, 1_000_000, { input: 0.5, output: 2.5, cacheRead: 0.05, cacheWrite: 0.625 }],
-		["grok-4.7", 200_000, 500_000, { input: 4, output: 12, cacheRead: 1, cacheWrite: 0 }],
+	for (const [baseId, defaultWindow, fullWindow, expectedName, longCost] of [
+		[
+			"gpt-5.6-luna",
+			200_000,
+			1_050_000,
+			"GPT-5.6 Luna (1M)",
+			{ input: 0.4, output: 1.8, cacheRead: 0.04, cacheWrite: 0.5 },
+		],
+		["gpt-6.2-sol", 272_000, 1_050_000, "GPT-6.2 Sol (1M)", { input: 4, output: 15, cacheRead: 0.2, cacheWrite: 5 }],
+		[
+			"claude-haiku-5.5",
+			100_000,
+			1_000_000,
+			"Claude Haiku 5.5 (1M)",
+			{ input: 0.5, output: 2.5, cacheRead: 0.05, cacheWrite: 0.625 },
+		],
+		["grok-4.7", 200_000, 500_000, "Grok 4.7 (500K)", { input: 4, output: 12, cacheRead: 1, cacheWrite: 0 }],
 	] as const) {
 		const base = getBundledModel("github-copilot", baseId);
 		const long = getBundledModel("github-copilot", `${baseId}-1m`);
 		expect(base?.contextWindow).toBe(defaultWindow);
 		expect(base && resolveMaxContextWindow(base)).toBe(fullWindow);
-		expect(long).toMatchObject({ requestModelId: baseId, contextWindow: fullWindow, cost: longCost });
+		expect(long).toMatchObject({
+			requestModelId: baseId,
+			name: expectedName,
+			contextWindow: fullWindow,
+			cost: longCost,
+		});
 	}
+});
+afterEach(() => vi.restoreAllMocks());
+
+it("ignores adaptive_thinking outside anthropic-messages and preserves Copilot reference thinking metadata", async () => {
+	const realCreateMap = bundledReferences.createBundledReferenceMap;
+	spyOn(bundledReferences, "createBundledReferenceMap").mockImplementation(((provider: string) => {
+		const refs = realCreateMap(provider);
+		if (provider === "github-copilot") {
+			const sol = refs.get("gpt-6-sol");
+			if (sol) {
+				refs.set("gpt-6-sol-routed", {
+					...sol,
+					id: "gpt-6-sol-routed",
+					requestModelId: "gpt-6-sol-wire",
+					thinking: {
+						mode: "effort",
+						efforts: [Effort.Low, Effort.Medium],
+						effortRouting: { high: "gpt-6-sol-wire-high" },
+					},
+				});
+			}
+		}
+		return refs;
+	}) as typeof realCreateMap);
+
+	const specs = await host(
+		{
+			id: "gpt-6-sol",
+			name: "GPT-6 Sol",
+			supported_endpoints: ["/responses"],
+			capabilities: {
+				type: "chat",
+				limits: { max_context_window_tokens: 1_000_000, max_prompt_tokens: 872_000, max_output_tokens: 128_000 },
+				supports: {
+					vision: true,
+					streaming: true,
+					tool_calls: true,
+					adaptive_thinking: true,
+					reasoning_effort: ["low", "medium", "high"],
+				},
+			},
+		},
+		{
+			id: "acme-responses-adaptive",
+			name: "Acme Responses Adaptive",
+			supported_endpoints: ["/responses"],
+			capabilities: {
+				type: "chat",
+				limits: { max_context_window_tokens: 500_000, max_prompt_tokens: 372_000, max_output_tokens: 128_000 },
+				supports: {
+					streaming: true,
+					tool_calls: true,
+					adaptive_thinking: true,
+					reasoning_effort: ["low", "high"],
+				},
+			},
+		},
+		{
+			id: "gpt-6-sol-routed",
+			name: "GPT-6 Sol Routed",
+			supported_endpoints: ["/responses"],
+			capabilities: {
+				type: "chat",
+				limits: { max_context_window_tokens: 1_000_000, max_prompt_tokens: 872_000, max_output_tokens: 128_000 },
+				supports: {
+					streaming: true,
+					tool_calls: true,
+					reasoning_effort: ["low", "medium", "high"],
+				},
+			},
+		},
+		{
+			id: "grok-4.7",
+			name: "Grok 4.7",
+			supported_endpoints: ["/responses"],
+			capabilities: {
+				type: "chat",
+				limits: { max_context_window_tokens: 500_000, max_prompt_tokens: 372_000, max_output_tokens: 128_000 },
+				supports: { streaming: true, tool_calls: true, reasoning_effort: ["low", "medium", "high", "xhigh"] },
+			},
+			billing: {
+				token_prices: {
+					batch_size: 1_000_000,
+					default: { max_prompt_tokens: 200_000, input_price: 200, output_price: 600, cache_read_price: 50 },
+					long_context: {
+						max_prompt_tokens: 372_000,
+						input_price: 400,
+						output_price: 1200,
+						cache_read_price: 100,
+					},
+				},
+			},
+		},
+	).fetchDynamicModels?.();
+
+	const byId = new Map(specs?.map(spec => [spec.id, buildModel(spec)]));
+	expect(byId.get("gpt-6-sol")).toMatchObject({
+		api: "openai-responses",
+		thinking: { mode: "effort", efforts: [Effort.Low, Effort.Medium, Effort.High] },
+	});
+	expect(byId.get("acme-responses-adaptive")).toMatchObject({
+		api: "openai-responses",
+		thinking: { mode: "effort", efforts: [Effort.Low, Effort.High] },
+	});
+	expect(byId.get("gpt-6-sol-routed")).toMatchObject({
+		requestModelId: "gpt-6-sol-wire",
+		thinking: {
+			mode: "effort",
+			efforts: [Effort.Low, Effort.Medium, Effort.High],
+			effortRouting: { high: "gpt-6-sol-wire-high" },
+		},
+	});
+	expect(byId.get("grok-4.7-1m")).toMatchObject({
+		name: "Grok 4.7 (500K)",
+		contextWindow: 500_000,
+	});
 });
