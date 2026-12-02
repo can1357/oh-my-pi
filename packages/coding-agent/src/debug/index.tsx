@@ -476,21 +476,21 @@ export class DebugTools {
 		const sessionsDir = getSessionsDir();
 		const stats = await getArtifactCacheStats(sessionsDir);
 		if (stats.count === 0) {
-			this.#host.showStatus("No saved tool outputs.");
+			this.#host.showStatus("Artifact cache is empty.");
 			return;
 		}
 		const sizeStr = formatBytes(stats.totalSize);
 		const oldestStr = stats.oldestDate ? stats.oldestDate.toLocaleDateString() : "unknown";
 		const confirmed = await this.#host.showHookConfirm(
-			"Remove Saved Tool Outputs",
+			"Clear Artifact Cache",
 			`Found ${stats.count} saved tool outputs (${sizeStr})\nOldest session use: ${oldestStr}\n\nRemove saved tool outputs from sessions unused for 30 days? Transcripts and other session files stay.`,
 		);
 		if (!confirmed) {
-			this.#host.showStatus("Cancelled removal of saved tool outputs.");
+			this.#host.showStatus("Cache clear cancelled.");
 			return;
 		}
 		try {
-			const result = await this.#working("Removing saved tool outputs…", () => clearArtifactCache(sessionsDir, 30));
+			const result = await this.#working("Clearing artifact cache…", () => clearArtifactCache(sessionsDir, 30));
 			const line: TspSpan[] = [
 				{
 					s: "success",
@@ -503,7 +503,7 @@ export class DebugTools {
 					nativeRendering() ? [<spacer size="sm" />, <text wrap="word" spans={line} />] : <Lines lines={[line]} />,
 			);
 		} catch (err) {
-			this.#host.showError(`Failed to remove saved tool outputs: ${errorText(err)}`);
+			this.#host.showError(`Failed to clear cache: ${errorText(err)}`);
 		}
 	}
 

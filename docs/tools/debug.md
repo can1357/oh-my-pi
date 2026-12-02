@@ -263,7 +263,7 @@ GDB example for an OpenOCD remote target:
    - `system` — formatted OS/arch/CPU/memory/version/cwd/shell/terminal dump.
    - `terminal` — formatted terminal subprotocol/geometry/scrollback state dump.
    - `protocols` — terminal protocol test: desktop-notification side effect plus a probe panel sampling special protocols.
-   - `open-artifacts` / `transcript` / `clear-cache` — artifact directory open, transcript export, artifact-cache pruning.
+   - `open-artifacts` / `transcript` / `clear-cache` — artifact directory open, transcript export, removal of saved tool outputs from sessions unused for 30 days.
 
 ## Side Effects
 
@@ -274,7 +274,7 @@ GDB example for an OpenOCD remote target:
    - Older memory reports containing `heap.heapsnapshot` must be treated as credential-bearing files. Do not share them; if one was already shared, revoke or rotate exposed provider and MCP credentials, including OAuth refresh tokens, and remove shared copies.
    - Work-profile export writes `/tmp/work-profile-<timestamp>.svg`.
    - Log source reads daily log files from the logs dir.
-   - Artifact-cache cleanup removes session artifact directories older than the cutoff.
+   - Artifact-cache cleanup removes saved tool outputs (and their staging files and replacement backups) from sessions unused for 30 days. It then removes only the folders it leaves empty. Transcripts and other session files stay.
    - `resolveRawSseDebugBuffer()` reuses an explicit `rawSseDebugBuffer` property on the owner when present, otherwise caches a buffer under a private `Symbol("debug.rawSseBuffer")` key (silently skipped when the owner is non-extensible).
 - Network
    - Socket/TCP-mode adapters bind or connect local sockets; remote attach may connect through the adapter to a remote debug port.
@@ -293,7 +293,7 @@ GDB example for an OpenOCD remote target:
    - `remote-debugger.ts` caches the live inspector endpoint and coalesces concurrent starts; the underlying Bun inspector is one-way for the process.
    - The tool is `exclusive`; concurrent debug tool calls are blocked by the scheduler.
 - User-visible prompts / interactive UI
-   - Debug selector shows confirmation before cache deletion.
+   - The debug selector asks for confirmation before removing saved tool outputs from sessions unused for 30 days. Transcripts and other session files stay.
    - Performance profiling temporarily hijacks editor Enter/Escape handlers until profiling stops.
    - Log/raw-SSE viewers replace the editor pane with custom components.
 - Background work / cancellation
@@ -384,7 +384,7 @@ GDB example for an OpenOCD remote target:
 - `RawSseDebugBuffer.recordEvent()` increments `totalEvents` before bounded retention. A snapshot can therefore show fewer retained records than total observed events.
 - Raw SSE buffer listener failures are swallowed so viewer bugs do not break capture.
 - `createDebugLogSource()` starts with the current process's log and orders other PID-qualified/rotated logs by day newest-first; `loadOlderLogs()` reverses each requested slice before concatenation.
-- `clearArtifactCache()` removes only saved tool outputs, their staging files, and their replacement backups. It checks the session folder and any nested folder with a matching transcript beside it. It keeps all other files, including transcripts, subagent transcripts, drafts, and `/btw` conversations. It removes only folders that the clear leaves empty. Session age uses the newer of the session folder and transcript modification times, not the age of individual outputs.
+- `clearArtifactCache()` removes only saved tool outputs, their staging files, and their replacement backups from sessions unused for 30 days. It checks the session folder and any nested folder with a matching transcript beside it. It keeps all other files, including transcripts, subagent transcripts, drafts, and `/btw` conversations. It removes only folders that the clear leaves empty. Session age uses the newer of the session folder and transcript modification times, not the age of individual outputs.
 - `addDirectoryToArchive()` reads artifact files as text with `Bun.file(...).text()`. Binary artifact contents are not preserved byte-for-byte in the report bundle.
 - The tool renderer truncates displayed output for the TUI preview, but the underlying text result still contains the full returned string.
 - The UI-only JavaScriptCore remote debugger is idempotent after startup and cannot be stopped because `bun:jsc` returns no handle. It binds only to `127.0.0.1`; a loopback readiness probe determines success because Bun may throw a spurious bind error on macOS even when the socket came up.
