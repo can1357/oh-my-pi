@@ -415,7 +415,7 @@ export const cfgCompactionDropUseless = register({
 export const cfgCompactionDedupeIdenticalResults = register({
 	id: "compaction.dedupeIdenticalResults",
 	type: "boolean",
-	default: true,
+	default: false,
 	ui: {
 		tab: "context",
 		group: "Compaction",
