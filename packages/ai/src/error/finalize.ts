@@ -6,6 +6,7 @@ import {
 	type RawHttpRequestDump,
 	stripRawHttpRequestDiagnostics,
 } from "../utils/http-inspector";
+import { stripRetryAfterHint } from "../utils/retry-after";
 import { addFlag, classify, classifyMessage, Flag, status } from "./flags";
 import { formatMessage } from "./format";
 import { isUsageLimitOutcome } from "./rate-limit";
@@ -64,17 +65,18 @@ export async function finalize(error: unknown, opts: FinalizeOptions = {}): Prom
 		const callerReason = opts.abortTracker
 			? opts.abortTracker.getCallerAbortReason()
 			: callerAbortReason(opts.signal);
-		message = localReason?.message ?? callerReason ?? (error == null ? "" : await formatMessage(error, opts));
+		message = localReason?.message ?? callerReason ?? (await formatMessage(error, opts));
 	} catch {
 		message = error instanceof Error ? error.message : String(error);
 	}
-	// Judge only the provider-facing text: local request-dump lines name no cause.
-	const providerText = stripRawHttpRequestDiagnostics(message);
+	// Judge only the cause: the retry hint and local request-dump lines after it name none, and stay.
+	const cause = stripRetryAfterHint(stripRawHttpRequestDiagnostics(message));
 	let blankUsageLimit = false;
-	if (!providerText.trim()) {
-		// A blank 429/402 body is opaque, a usage limit on status alone; the description replacing it is not.
-		blankUsageLimit = isUsageLimitOutcome(currentStatus, providerText);
-		message = `${describeBlankError(error, opts.provider, currentStatus)}${message.slice(providerText.length)}`;
+	if (!cause.trim()) {
+		// A blank 429/402 body is a usage limit on status alone.
+		blankUsageLimit = isUsageLimitOutcome(currentStatus, cause);
+		const description = describeBlankError(error, opts.provider, currentStatus, blankUsageLimit);
+		message = `${description}${message.slice(cause.length)}`;
 	}
 
 	// A captured status is transport context for the original error. Put it at
@@ -104,9 +106,18 @@ export async function finalize(error: unknown, opts: FinalizeOptions = {}): Prom
  * Cause text for a failure that formats to nothing: an `Error` with an empty
  * message, an error frame without a payload, or a thrown `undefined`. Names the
  * provider and whatever the error still carries (HTTP status, error code or
- * type, its cause's message), else the kind of value thrown.
+ * type, its cause's message), else the kind of value thrown. A blank usage-limit
+ * status names only the status, in a form `isOpaqueStatusBody` still reads as
+ * opaque, so text-based usage and billing checks keep their verdict.
  */
-function describeBlankError(error: unknown, provider: string | undefined, httpStatus: number | undefined): string {
+function describeBlankError(
+	error: unknown,
+	provider: string | undefined,
+	httpStatus: number | undefined,
+	usageLimit: boolean,
+): string {
+	const prefix = `${provider ?? "Provider"} request failed:`;
+	if (usageLimit) return `${prefix} HTTP ${httpStatus} (no body)`;
 	const details: string[] = [];
 	if (httpStatus !== undefined) details.push(`HTTP ${httpStatus}`);
 	if (typeof error === "object" && error !== null && "code" in error && typeof error.code === "string" && error.code) {
@@ -117,5 +128,5 @@ function describeBlankError(error: unknown, provider: string | undefined, httpSt
 	if (details.length === 0) {
 		details.push(error instanceof Error ? `${error.name} without a message` : `${String(error)} thrown`);
 	}
-	return `${provider ?? "Provider"} request failed: ${details.join(", ")}`;
+	return `${prefix} ${details.join(", ")}`;
 }

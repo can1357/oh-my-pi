@@ -561,6 +561,8 @@ export function isUsageLimitOutcome(status: number | undefined, message: string 
  */
 export function isOpaqueStatusBody(message: string): boolean {
 	const cleaned = message
+		// The `<provider> request failed:` prefix finalize() puts on a blank body.
+		.replace(/^\S+ request failed:/, "")
 		.replace(/\b(?:429|402)\b/g, "")
 		.replace(/\b(?:http|https|status|error|code|response|message)\b/gi, "")
 		.replace(/\(?\bno body\b\)?/gi, "");
