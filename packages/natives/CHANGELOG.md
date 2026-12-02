@@ -10,6 +10,10 @@
 
 - Mermaid flowchart and state diagram edges without a label now drop a zigzag when a straighter route of the same length is free ([#21131](https://github.com/can1357/oh-my-pi/pull/21131) by [@loishi](https://github.com/loishi)).
 
+### Fixed
+
+- Fixed the built-in `sed` reading an escaped `\$` or `\^` in a regex as an anchor instead of a literal `$` or `^`, so `sed 's/\$/\\$/g'` appended `\$` to every line ([#21351](https://github.com/can1357/oh-my-pi/issues/21351)).
+
 ## [19.4.1] - 2026-12-01
 
 ### Breaking Changes
