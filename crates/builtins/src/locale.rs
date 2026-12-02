@@ -45,52 +45,87 @@ pub(crate) fn codeset_is_utf8(name: &str) -> bool {
 	codeset.eq_ignore_ascii_case("utf-8") || codeset.eq_ignore_ascii_case("utf8")
 }
 
-/// Whether the shell's `LC_CTYPE` is a UTF-8 locale the system can load: the
-/// multibyte character rules GNU utilities switch on after `setlocale`.
-pub(crate) fn ctype_is_utf8(host: &Host) -> bool {
-	let Some(name) = shell_locale(host, "LC_CTYPE") else {
-		return false;
-	};
-	#[cfg(unix)]
-	if !locale_loadable(name, libc::LC_CTYPE_MASK) {
-		return false;
-	}
-	codeset_is_utf8(name)
+/// How the shell's `LC_CTYPE` reads text and takes case, from one load of the
+/// locale.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ctype {
+	/// The C locale, a locale in a codeset other than UTF-8, or one the system
+	/// cannot load: each byte is a character.
+	Bytes,
+	/// A UTF-8 locale the system can load: the multibyte character rules GNU
+	/// utilities switch on after `setlocale`.
+	Utf8,
+	/// A UTF-8 locale with Turkish case rules, whose upper case of `i` is `İ`:
+	/// `I` and the dotless `ı` are cases of each other, and `i` and `İ` are,
+	/// and no case crosses from one pair to the other.
+	Utf8Turkic,
 }
 
-/// Whether the shell's `LC_CTYPE` loads with Turkish case rules, whose
-/// upper case of `i` is `İ`, so the dotless `ı` is a case of `I` alone. The
-/// loaded locale is asked, through `newlocale` and `towupper_l`, since a name
-/// does not tell: in glibc, `crh_UA` and `ku_TR` have these rules and `az_IR`
-/// has not. No locale from the shell, or one the system cannot load, is the C
-/// locale, which has not.
+impl Ctype {
+	pub(crate) const fn is_utf8(self) -> bool {
+		!matches!(self, Self::Bytes)
+	}
+
+	pub(crate) const fn is_turkic(self) -> bool {
+		matches!(self, Self::Utf8Turkic)
+	}
+}
+
+/// The shell's `LC_CTYPE`, classified by loading it once. Whether it has
+/// Turkish case rules is asked of the loaded locale, through `newlocale` and
+/// `towupper_l`, since a name does not tell: in glibc, `crh_UA` and `ku_TR`
+/// have these rules and `az_IR` has not.
 #[cfg(unix)]
-pub(crate) fn ctype_is_turkic(host: &Host) -> bool {
+pub(crate) fn ctype(host: &Host) -> Ctype {
 	unsafe extern "C" {
 		// The libc crate binds neither `towupper_l` nor its `wint_t`, a 32-bit
 		// integer on these systems.
 		fn towupper_l(wc: u32, locale: libc::locale_t) -> u32;
 	}
-	let Some(name) = shell_locale(host, "LC_CTYPE").and_then(|name| std::ffi::CString::new(name).ok()) else {
-		return false;
+	// A name with `;` is no single locale, as `locale_loadable` reads it:
+	// `newlocale` would take it for `CATEGORY=name` pairs.
+	let Some(name) = shell_locale(host, "LC_CTYPE")
+		.filter(|name| codeset_is_utf8(name) && !name.contains(';'))
+		.and_then(|name| std::ffi::CString::new(name).ok())
+	else {
+		return Ctype::Bytes;
 	};
 	// SAFETY: `name` is a valid NUL-terminated string; a non-null result is
 	// a fresh locale object owned here, read once and freed.
 	unsafe {
 		let handle = libc::newlocale(libc::LC_CTYPE_MASK, name.as_ptr(), std::ptr::null_mut());
 		if handle.is_null() {
-			return false;
+			return Ctype::Bytes;
 		}
 		let turkic = towupper_l(u32::from('i'), handle) == u32::from('İ');
 		libc::freelocale(handle);
-		turkic
+		if turkic { Ctype::Utf8Turkic } else { Ctype::Utf8 }
 	}
 }
 
 /// Windows has no system locale to load, so no Turkish case rules.
 #[cfg(not(unix))]
-pub(crate) fn ctype_is_turkic(_host: &Host) -> bool {
-	false
+pub(crate) fn ctype(host: &Host) -> Ctype {
+	match shell_locale(host, "LC_CTYPE") {
+		Some(name) if codeset_is_utf8(name) => Ctype::Utf8,
+		_ => Ctype::Bytes,
+	}
+}
+
+/// Whether the shell's `LC_CTYPE` is a UTF-8 locale the system can load: the
+/// multibyte character rules GNU utilities switch on after `setlocale`. It
+/// takes no case, so it never asks the loaded locale for its case rules.
+pub(crate) fn ctype_is_utf8(host: &Host) -> bool {
+	let Some(name) = shell_locale(host, "LC_CTYPE").filter(|name| codeset_is_utf8(name)) else {
+		return false;
+	};
+	#[cfg(unix)]
+	if !locale_loadable(name, libc::LC_CTYPE_MASK) {
+		return false;
+	}
+	#[cfg(not(unix))]
+	let _ = name;
+	true
 }
 
 /// Whether the shell's locale is a UTF-8 one as GNU grep reads it. GNU sets
@@ -359,6 +394,38 @@ mod tests {
 			(&[("LC_CTYPE", "C.UTF-8"), ("LC_COLLATE", "")], true),
 		] {
 			assert_eq!(ask(env), expected, "{env:?}");
+		}
+	}
+
+	/// `ctype` takes `LC_CTYPE` for UTF-8 as `ctype_is_utf8` does, which is what
+	/// `sed` read before `ctype`: a value with `;` names no single locale, so
+	/// it is never given to `newlocale`, which reads it as `CATEGORY=name`
+	/// pairs and copies it onto the stack first. Failure mode: `sed` read
+	/// `LC_CTYPE=LC_TIME=C;LC_CTYPE=C.UTF-8` as a UTF-8 locale.
+	#[cfg(unix)]
+	#[test]
+	fn ctype_reads_a_value_with_a_semicolon_as_no_locale() {
+		use super::{ctype, ctype_is_utf8};
+		use crate::host::Host;
+
+		let ask = |env: &[(&str, &str)]| {
+			let (mut host, _) = Host::for_test("probe", "", "/");
+			for (key, value) in env {
+				host.set_test_var(key, value);
+			}
+			(ctype(&host).is_utf8(), ctype_is_utf8(&host))
+		};
+		if !super::locale_loadable("C.UTF-8", libc::LC_CTYPE_MASK) {
+			eprintln!("skipping: needs C.UTF-8");
+			return;
+		}
+		assert_eq!(ask(&[("LC_ALL", "C.UTF-8")]), (true, true));
+		for env in [
+			&[("LC_CTYPE", "LC_TIME=C;LC_CTYPE=C.UTF-8")][..],
+			&[("LC_ALL", "LC_TIME=C;LC_CTYPE=C.UTF-8")],
+			&[("LANG", "LC_TIME=C;LC_CTYPE=C.UTF-8")],
+		] {
+			assert_eq!(ask(env), (false, false), "{env:?}");
 		}
 	}
 }

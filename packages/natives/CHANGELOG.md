@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed the builtin `grep -i` and `sed`'s `I` flag matching the dotless `ı` with `i` in a UTF-8 locale with Turkish case rules (such as `tr_TR.UTF-8`, `az_AZ.UTF-8` or `crh_UA.UTF-8`), where GNU grep and GNU sed keep them apart; `ı` and `I` still match each other there
+- The built-in `grep -i` and `sed`'s `I` flag now keep Turkish case pairs apart in a UTF-8 locale with Turkish case rules (such as `tr_TR.UTF-8`, `az_AZ.UTF-8` or `crh_UA.UTF-8`): `I` and `ı` match each other, `i` and `İ` match each other, and no letter of one pair matches a letter of the other, as in GNU grep and GNU sed ([#21023](https://github.com/can1357/oh-my-pi/pull/21023) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.4.1] - 2026-12-01
 
