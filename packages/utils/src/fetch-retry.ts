@@ -216,9 +216,8 @@ export function extractRetryHint(
 	if (compoundResetMatch?.[1] && compoundResetMatch[2]) {
 		const hours = Number.parseFloat(compoundResetMatch[1]);
 		const minutes = Number.parseFloat(compoundResetMatch[2]);
-		if (Number.isFinite(hours) && Number.isFinite(minutes) && hours >= 0 && minutes > 0) {
-			consider(hours * 60 * 60_000 + minutes * 60_000);
-		}
+		const totalMs = (hours * 60 + minutes) * 60_000;
+		if (Number.isFinite(totalMs) && hours >= 0 && minutes >= 0 && totalMs > 0) consider(totalMs);
 	}
 	const accountResetMatch = hasStructuredQuotaDelay ? null : WILL_RESET_IN_PATTERN.exec(body);
 	if (accountResetMatch?.[1]) {

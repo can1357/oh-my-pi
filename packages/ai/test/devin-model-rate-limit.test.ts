@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, setSystemTime, vi } from "bun:test";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import type { UsageProvider, UsageReport } from "@oh-my-pi/pi-ai/usage";
@@ -43,6 +43,8 @@ describe("Devin model-specific rate limits", () => {
 	let reports: Record<string, UsageReport>;
 
 	beforeEach(async () => {
+		// A frozen clock makes each block's stored deadline exact to the minute.
+		setSystemTime(new Date("2026-12-02T19:14:43Z"));
 		unexpectedRequests = [];
 		vi.spyOn(globalThis, "fetch").mockImplementation(
 			Object.assign(
@@ -80,6 +82,7 @@ describe("Devin model-specific rate limits", () => {
 	});
 
 	afterEach(() => {
+		setSystemTime();
 		vi.restoreAllMocks();
 		storage.close();
 		expect(unexpectedRequests).toEqual([]);
@@ -96,7 +99,7 @@ describe("Devin model-specific rate limits", () => {
 	function blocks(access: string): Array<{ blockScope: string; minutes: number }> {
 		return store.listCredentialBlocks([rowId(access)]).map(block => {
 			expect(block.providerKey).toBe(PROVIDER_KEY);
-			return { blockScope: block.blockScope, minutes: Math.round((block.blockedUntilMs - Date.now()) / 60_000) };
+			return { blockScope: block.blockScope, minutes: (block.blockedUntilMs - Date.now()) / 60_000 };
 		});
 	}
 
