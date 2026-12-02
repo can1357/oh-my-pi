@@ -364,8 +364,8 @@ describe("AuthStorage usage cache: Claude endpoint", () => {
 		const { store, storage } = await setup({ usageFetch });
 		await firstReport(storage);
 		const requestsAfterRoot = usageRequests;
-		const v1 = await open(store, { usageFetch, baseUrlResolver: () => "https://api.anthropic.com/v1" });
-		await firstReport(v1);
+		const v1 = await open(store, { usageFetch });
+		await v1.usage.reports({ baseUrlResolver: () => "https://api.anthropic.com/v1" });
 		expect(usageRequests).toBe(requestsAfterRoot);
 	});
 

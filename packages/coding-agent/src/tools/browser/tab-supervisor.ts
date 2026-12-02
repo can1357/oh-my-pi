@@ -1,4 +1,5 @@
 import {
+	errorMessage,
 	getProjectDir,
 	getPuppeteerDir,
 	logger,
@@ -1698,7 +1699,7 @@ async function dispatchRun(
 					: opts.timeoutMs;
 				const reattached = await recoverWorkerTab(tab, name, recoveryTimeoutMs, reason, {
 					signal: cancellation.signal,
-				}).catch(heldOutWith(error.message));
+				}).catch(heldOutWith(errorMessage(error)));
 				if (runTimedOut) {
 					throw new ToolError(
 						reattached
