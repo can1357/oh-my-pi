@@ -274,7 +274,8 @@ describe("wait", () => {
 		expect(manager.isJobResultConsumed(job.id)).toBe(true);
 		expect(manager.isDeliverySuppressed(job.id)).toBe(true);
 		// #16052: the old "not auto-delivered" wording read as a lost completion push.
-		expect(report(result)).toContain("Delivery: delivered by this wait");
+		expect(report(result)).toContain("Delivery: delivered by this wait — it finished while you were waiting.");
+		expect(report(result)).not.toContain("with the rest of its wave");
 		expect(report(result)).not.toContain("not auto-delivered");
 	});
 
@@ -330,6 +331,8 @@ describe("wait", () => {
 			[other.id, "running"],
 		]);
 		expect(report(result)).toContain("Delivery: delivered by this wait with the rest of its wave.");
+		// Only `early` was held at entry; `late` settled mid-wait.
+		expect(report(result)).toContain("Delivery: delivered by this wait — it finished while you were waiting.");
 		expect(pushed).toEqual([]);
 	});
 

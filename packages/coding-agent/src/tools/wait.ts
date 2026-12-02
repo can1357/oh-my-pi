@@ -443,6 +443,8 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		}
 		const waited = manager ? waitedJobs(manager.getAllJobs({ ownerId: senderId })) : [];
 		const jobs = waited.filter(job => job.status === "running");
+		// Taken now: in-process rows are live objects, so a job settling mid-wait would read as held by the end.
+		const heldAtEntry = new Set(waited.filter(job => job.status !== "running").map(job => job.id));
 		// An accepted completion whose delivery has not reached the transcript
 		// yet (queued, parked on the yield queue, or skipped while an earlier
 		// wait watched it) is exactly what this wait is for: return it now.
@@ -511,6 +513,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			onUpdate,
 			startedAtMs: callStartedAt,
 			settledAtEntry,
+			heldAtEntry,
 		});
 	}
 
@@ -533,6 +536,8 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		startedAtMs: number;
 		/** Jobs already settled when this call started; see {@link JobResultOptions.settledAtEntry}. */
 		settledAtEntry: ReadonlySet<string> | undefined;
+		/** Settled wave members `waited` held when the block began; see {@link JobResultOptions.heldAtEntry}. */
+		heldAtEntry: ReadonlySet<string>;
 	}): Promise<AgentToolResult<CoordinationDetails>> {
 		const {
 			jobs,
@@ -546,6 +551,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			onUpdate,
 			startedAtMs,
 			settledAtEntry,
+			heldAtEntry,
 		} = args;
 		const streak = idle && Date.now() - idle.endedAt < WAIT_LADDER_RESET_MS ? idle : undefined;
 		// Watching a whole wave keeps its release from pushing a member while this wait reports it.
@@ -697,7 +703,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 				const result = buildJobResult(this.session, manager, "wait", reported, [], [], {
 					startedAtMs,
 					settledAtEntry,
-					heldAtEntry: new Set(waited.filter(job => job.status !== "running").map(job => job.id)),
+					heldAtEntry,
 				});
 				if (wake === "timeout" && span) {
 					// The report is one text block (`buildJobResult`); the timeout line joins it.
