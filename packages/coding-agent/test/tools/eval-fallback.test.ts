@@ -125,7 +125,7 @@ describe("EvalTool language dispatch", () => {
 		expect(resolveEvalBackends(makeSession(settings))).toEqual({
 			python: true,
 			js: false,
-			v8: true,
+			v8: false,
 		});
 	});
 

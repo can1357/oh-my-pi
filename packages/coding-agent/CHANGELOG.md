@@ -259,7 +259,7 @@
 - Added `omp render-system` to inspect the system prompt for a fresh session or pipe it into `omp spot`. It supports print mode, model and template selection, context exclusions, and viewing individual or all tool prompts.
 - Added `omp mv --virtual` to transfer sessions, prompt history, and recaps after moving a project directory yourself. Existing sessions at the destination are preserved.
 - MCP form elicitation labels an enum's choices with the `enumNames` a server pairs with its `enum` ("Allow once" instead of `ALLOW_ONCE`), and draws a server's Markdown `message` as emphasis and code instead of showing its `**` and backticks ([#21195](https://github.com/can1357/oh-my-pi/pull/21195) by [@akainth015](https://github.com/akainth015))
-- Added a sandboxed JavaScript eval backend (`language: "v8"`, `eval.v8`, `eval.v8.maxHeapMb`, `PI_V8`) running cells in an OS-sandboxed V8 isolate with no snippet approval prompt and normal approval enforcement on delegated tool calls ([#20942](https://github.com/can1357/oh-my-pi/pull/20942) by [@asuffield](https://github.com/asuffield)).
+- Added a sandboxed JavaScript eval backend (`language: "v8"`, `eval.v8`, `eval.v8MaxHeapMb`, `PI_V8`) running cells in an OS-sandboxed V8 isolate with no snippet approval prompt and normal approval enforcement on delegated tool calls ([#20942](https://github.com/can1357/oh-my-pi/pull/20942) by [@asuffield](https://github.com/asuffield)).
 
 ### Fixed
 

@@ -26,9 +26,7 @@ impl Drop for SeatbeltError {
 
 const PROFILE: &CStr = c"(version 1)
 (deny default)
-(allow process-info* (target self))
-(allow sysctl-read)
-(allow mach-priv-host-port)";
+(allow process-info* (target self))";
 
 pub fn apply_os_sandbox() -> Result<(), String> {
 	super::unix::apply_rlimits();

@@ -47,7 +47,7 @@ export async function executeV8(
 		runtimeEntered = true;
 		await executeInV8Isolate({
 			sessionKey: identity.sessionKey,
-			sessionId: options.session.getEvalSessionId?.() ?? identity.sessionKey,
+			sessionId: identity.sessionKey,
 			ownerId: identity.ownerId,
 			session: options.session,
 			reset: options.reset,

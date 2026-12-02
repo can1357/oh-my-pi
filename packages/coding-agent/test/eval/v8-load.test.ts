@@ -83,7 +83,10 @@ describe.skipIf(!hasV8Binary)("V8 sandbox parallel load tests", () => {
 		fs.mkdirSync(cwd, { recursive: true });
 		fs.mkdirSync(artifactsDir, { recursive: true });
 
-		const settings = Settings.isolated(options.settings ?? { "tools.approvalMode": "yolo" });
+		const settings = Settings.isolated({
+			"eval.v8": true,
+			...(options.settings ?? { "tools.approvalMode": "yolo" }),
+		});
 		const sessionManager = SessionManager.inMemory(cwd);
 		const runner = new ExtensionRunner([], new ExtensionRuntime(), getAgentDir(), sessionManager, modelRegistry);
 		runner.initialize(

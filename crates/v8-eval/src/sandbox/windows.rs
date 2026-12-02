@@ -130,7 +130,7 @@ fn create_sandbox_job(max_heap_mb: u64) -> Result<OwnedHandle, String> {
 			| JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
 		ext.BasicLimitInformation.ActiveProcessLimit = 1;
 		ext.ProcessMemoryLimit =
-			(max_heap_mb.saturating_add(256) as usize).saturating_mul(1024 * 1024);
+			(max_heap_mb.saturating_mul(2).saturating_add(256) as usize).saturating_mul(1024 * 1024);
 		if SetInformationJobObject(
 			job.as_raw_handle(),
 			JobObjectExtendedLimitInformation,

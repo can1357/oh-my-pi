@@ -1471,15 +1471,15 @@ function isSingleWebUrl(readPath: string): boolean {
 }
 
 function isSinglePathOnly(ctx: AgentToolContext | undefined): boolean {
-	return Boolean(ctx && "singlePathOnly" in ctx && ctx.singlePathOnly === true);
+	return ctx?.singlePathOnly === true;
 }
 
 function isNoDelimitedSplit(ctx: AgentToolContext | undefined): boolean {
-	return Boolean(ctx && "noDelimitedSplit" in ctx && ctx.noDelimitedSplit === true);
+	return ctx?.noDelimitedSplit === true;
 }
 
 function getMaxRawBytes(ctx: AgentToolContext | undefined): number | undefined {
-	return ctx && "maxRawBytes" in ctx && typeof ctx.maxRawBytes === "number" ? ctx.maxRawBytes : undefined;
+	return ctx?.maxRawBytes;
 }
 
 function isReadUrlOrInternal(part: string): boolean {
@@ -1680,9 +1680,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		const list: ReadList = { notice, entries: [] };
 		const displayReadTargets: string[] = [];
 		const displayReadTargetLinks: Array<string | null> = [];
-		const partContext = { ...toolContext, noDelimitedSplit: true } as AgentToolContext;
 		const readPart = (part: string, plainWindow?: boolean) =>
-			this.#executeInner("read-delimited-part", { path: part }, signal, undefined, partContext, plainWindow);
+			this.#executeInner("read-delimited-part", { path: part }, signal, undefined, toolContext, plainWindow, true);
 
 		for (const part of parts) {
 			try {
@@ -2411,6 +2410,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		_onUpdate?: AgentToolUpdateCallback<ReadToolDetails>,
 		toolContext?: AgentToolContext,
 		plainWindow?: boolean,
+		skipDelimitedSplit = false,
 	): Promise<AgentToolResult<ReadToolDetails>> {
 		const programmatic = toolContext?.programmatic === true;
 		let { path: readPath } = params;
@@ -2419,8 +2419,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		}
 		readPath = recoverConflictUriPrefix(readPath).path;
 		const singlePathOnly = isSinglePathOnly(toolContext);
-		const noDelimitedSplit = isNoDelimitedSplit(toolContext);
-		// Execute the exact parts analyzed by `#approvalParts` so authorization and
+		const noDelimitedSplit = skipDelimitedSplit || isNoDelimitedSplit(toolContext);
 		// multi-path fan-out can never disagree on delimiter/quote boundaries.
 		if (!singlePathOnly && !noDelimitedSplit) {
 			const approvalParts = this.#approvalParts(readPath);
