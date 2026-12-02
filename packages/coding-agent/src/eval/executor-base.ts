@@ -17,7 +17,9 @@ import {
 import { EVAL_TIMEOUT_PAUSE_OP, EVAL_TIMEOUT_RESUME_OP, isEvalTimeoutControlEvent } from "./bridge-timeout";
 import type { JsStatusEvent } from "./js/shared/types";
 import { registerPyToolBridge } from "./py/tool-bridge";
+import { type TouchScopeVars, touchScopeEnv } from "./touch-hook/env";
 import type { EvalDisplayOutput } from "./types";
+import type { FileChange } from "../tools/file-changes";
 
 /**
  * Constructor for a language executor's cancellation error. Each backend
@@ -86,6 +88,10 @@ export interface KernelExecutorBaseOptions {
 	emitStatus?: (event: JsStatusEvent) => void;
 	/** Shows the user `out://` replies of the cell's bridged tool calls; absent, those calls are refused. */
 	onReply?: (text: string) => void;
+	/** Each file the cell's `sh()` and `write()` calls change. */
+	onFileChange?: (change: FileChange) => void;
+	/** Journal the cell's file changes that are otherwise reported only when it ends (its Python's own I/O). */
+	syncFileChanges?: () => Promise<void>;
 	toolSession?: ToolSession;
 	parentToolCallId?: string;
 	bridgeSessionId?: string;
@@ -414,6 +420,10 @@ export const MANAGED_KERNEL_ENV_KEYS = [
 	"PI_TOOL_BRIDGE_TOKEN",
 	"PI_TOOL_BRIDGE_SESSION",
 	"PI_EVAL_LOCAL_ROOTS",
+	"PI_TOUCH_SOCK",
+	"PI_TOUCH_ROOTS",
+	"PI_TOUCH_SKIP",
+	"PI_TOUCH_SYNC",
 ] as const;
 
 interface ManagedKernelEnvOptions {
@@ -422,6 +432,10 @@ interface ManagedKernelEnvOptions {
 	bridgeSessionId?: string;
 	bridge?: { url: string; token: string };
 	localRoots?: Record<string, string>;
+	/** Touch channel of the cell (`PI_TOUCH_SOCK`: Unix-domain socket or Windows named pipe; see `touch-log.ts`). */
+	touchSock?: string;
+	/** Worktree scope of the cell's touch log (`PI_TOUCH_ROOTS` / `PI_TOUCH_SKIP`). */
+	touchScope?: TouchScopeVars | null;
 }
 interface ManagedKernelEnvPolicy {
 	sparse?: boolean;
@@ -437,6 +451,7 @@ export function buildManagedKernelEnvPatch(
 	policy?: ManagedKernelEnvPolicy,
 ): KernelEnvPatch {
 	const localRoots = options.localRoots;
+	const hasTouch = Boolean(options.touchSock);
 	if (policy?.sparse) {
 		const patch: Record<string, string | undefined> = {};
 		if (options.sessionFile) patch.PI_SESSION_FILE = options.sessionFile;
@@ -447,8 +462,13 @@ export function buildManagedKernelEnvPatch(
 			patch.PI_TOOL_BRIDGE_SESSION = options.bridgeSessionId ?? "";
 		}
 		if (localRoots) patch.PI_EVAL_LOCAL_ROOTS = JSON.stringify(localRoots);
+		if (options.touchSock) patch.PI_TOUCH_SOCK = options.touchSock;
+		if (hasTouch) Object.assign(patch, touchScopeEnv(options.touchScope, { sync: true }));
 		return patch;
 	}
+	const scopeVars: Record<string, string | undefined> = hasTouch
+		? touchScopeEnv(options.touchScope, { sync: true })
+		: {};
 	return {
 		PI_SESSION_FILE: options.sessionFile ?? null,
 		PI_ARTIFACTS_DIR: options.artifactsDir ?? null,
@@ -456,6 +476,10 @@ export function buildManagedKernelEnvPatch(
 		PI_TOOL_BRIDGE_TOKEN: options.bridge?.token ?? null,
 		PI_TOOL_BRIDGE_SESSION: options.bridge && options.bridgeSessionId ? options.bridgeSessionId : null,
 		PI_EVAL_LOCAL_ROOTS: localRoots && Object.keys(localRoots).length > 0 ? JSON.stringify(localRoots) : null,
+		PI_TOUCH_SOCK: options.touchSock ?? null,
+		PI_TOUCH_ROOTS: scopeVars.PI_TOUCH_ROOTS ?? null,
+		PI_TOUCH_SKIP: scopeVars.PI_TOUCH_SKIP ?? null,
+		PI_TOUCH_SYNC: scopeVars.PI_TOUCH_SYNC ?? null,
 	};
 }
 
@@ -608,6 +632,8 @@ export async function executeWithKernelBase<
 					shieldedSignal: abortShield.signal,
 					emitStatus,
 					onReply: options.onReply,
+					onFileChange: options.onFileChange,
+					syncFileChanges: options.syncFileChanges,
 					abortRequested: () => {
 						return abortShield.abortRequested;
 					},
