@@ -43,6 +43,7 @@
 - `edit` no longer writes literal carriage returns into files or file names when an `apply_patch`, `patch`, or streaming preview payload separates its rows with `\r\n` ([#21251](https://github.com/can1357/oh-my-pi/pull/21251) by [@eggpeat](https://github.com/eggpeat))
 - `/restart` and OSC 7577 terminal session restore now forward the active working directory instead of replaying a stale or relative startup `--cwd` flag ([#21257](https://github.com/can1357/oh-my-pi/pull/21257) by [@eggpeat](https://github.com/eggpeat))
 - On Windows, a Python eval cell that hits its timeout or is cancelled now stops with `KeyboardInterrupt` and keeps the kernel and its variables, instead of killing the kernel at once ([#20716](https://github.com/can1357/oh-my-pi/issues/20716))
+- Prompt images sent to a text-only model with `images.describeForTextModels` on are described for the current turn, instead of being replaced with an omitted placeholder before the vision description runs ([#21280](https://github.com/can1357/oh-my-pi/issues/21280))
 
 ### Changed
 
