@@ -4567,19 +4567,13 @@ function applyCopilotPromo(cost: TokenCost, promo: unknown): ModelSpec<Api>["cos
 	const endsAt = typeof promo.ends_at === "string" ? Date.parse(promo.ends_at) : Number.NaN;
 	if (!Number.isFinite(endsAt)) return cost;
 	const factor = (100 - discountPercent) / 100;
-	const listCost: TokenCost = {
-		input: cost.input,
-		output: cost.output,
-		cacheRead: cost.cacheRead,
-		cacheWrite: cost.cacheWrite,
-	};
 	const discounted: TokenCost = {
-		input: roundCopilotCost(listCost.input * factor),
-		output: roundCopilotCost(listCost.output * factor),
-		cacheRead: roundCopilotCost(listCost.cacheRead * factor),
-		cacheWrite: roundCopilotCost(listCost.cacheWrite * factor),
+		input: roundCopilotCost(cost.input * factor),
+		output: roundCopilotCost(cost.output * factor),
+		cacheRead: roundCopilotCost(cost.cacheRead * factor),
+		cacheWrite: roundCopilotCost(cost.cacheWrite * factor),
 	};
-	return datedCost(discounted, [{ effectiveFrom: endsAt, ...listCost }]);
+	return datedCost(discounted, [{ effectiveFrom: endsAt, ...cost }]);
 }
 
 /** Preferred request API advertised by Copilot's `supported_endpoints` array, if present. */
@@ -4757,7 +4751,9 @@ function mapCopilotModel(
 				: undefined);
 		const mode =
 			reviewedMode ?? (api === "anthropic-messages" && adaptiveThinking === true ? "anthropic-adaptive" : "effort");
-		base.thinking = { ...base.thinking, mode, efforts: discoveredEfforts };
+		// Metadata baked for the reference's transport (effort map, routing, budgets) stays only on the
+		// same transport; a different mode starts bare so `buildModel` re-derives it from KDL.
+		base.thinking = { ...(base.thinking?.mode === mode && base.thinking), mode, efforts: discoveredEfforts };
 	}
 	// Cross-provider references carry wire routing (`requestModelId`, effort routing) that
 	// must not transfer; clone `thinking` so the shared reference keeps its routing.

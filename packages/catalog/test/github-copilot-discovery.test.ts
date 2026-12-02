@@ -307,6 +307,18 @@ it("ignores adaptive_thinking outside anthropic-messages and preserves Copilot r
 						effortRouting: { high: "gpt-6-sol-wire-high" },
 					},
 				});
+				// A cross-provider reference baked for another transport.
+				refs.set("gpt-6-sol-crossref", {
+					...sol,
+					id: "gpt-6-sol-crossref",
+					provider: "anthropic",
+					thinking: {
+						mode: "anthropic-adaptive",
+						efforts: [Effort.Low, Effort.High],
+						effortMap: { high: "max" },
+						supportsDisplay: true,
+					},
+				});
 			}
 		}
 		return refs;
@@ -359,6 +371,16 @@ it("ignores adaptive_thinking outside anthropic-messages and preserves Copilot r
 			},
 		},
 		{
+			id: "gpt-6-sol-crossref",
+			name: "GPT-6 Sol Cross",
+			supported_endpoints: ["/responses"],
+			capabilities: {
+				type: "chat",
+				limits: { max_context_window_tokens: 1_000_000, max_prompt_tokens: 872_000, max_output_tokens: 128_000 },
+				supports: { streaming: true, tool_calls: true, reasoning_effort: ["low", "medium", "high"] },
+			},
+		},
+		{
 			id: "grok-4.7",
 			name: "Grok 4.7",
 			supported_endpoints: ["/responses"],
@@ -399,6 +421,11 @@ it("ignores adaptive_thinking outside anthropic-messages and preserves Copilot r
 			effortRouting: { high: "gpt-6-sol-wire-high" },
 		},
 	});
+	// Transport metadata from a reference with another thinking mode must not leak onto the Copilot row.
+	const crossref = byId.get("gpt-6-sol-crossref");
+	expect(crossref?.thinking).toMatchObject({ mode: "effort", efforts: [Effort.Low, Effort.Medium, Effort.High] });
+	expect(crossref?.thinking?.effortMap?.high).not.toBe("max");
+	expect(crossref?.thinking?.supportsDisplay).toBeUndefined();
 	expect(byId.get("grok-4.7-1m")).toMatchObject({
 		name: "Grok 4.7 (500K)",
 		contextWindow: 500_000,
