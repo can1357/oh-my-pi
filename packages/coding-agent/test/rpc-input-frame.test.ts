@@ -194,6 +194,10 @@ describe("RpcInputDispatcher", () => {
 			"a steer_subagent waiting for the subagent to accept",
 			{ id: "slow", type: "steer_subagent", subagentId: "SubagentA", message: "go" },
 		],
+		[
+			"a message_subagent reviving a parked subagent",
+			{ id: "slow", type: "message_subagent", subagentId: "SubagentA", message: "go" },
+		],
 		["a pending handoff", { id: "slow", type: "handoff" }],
 		["a pending predict_word", { id: "slow", type: "predict_word", text: "The weath", cursor: 9 }],
 	])("%s does not block a later abort", async (_name, slow) => {

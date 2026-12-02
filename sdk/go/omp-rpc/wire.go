@@ -3413,11 +3413,15 @@ type SubagentSnapshot struct {
 	Agent       string         `json:"agent"`
 	AgentSource AgentSource    `json:"agentSource"`
 	Status      SubagentStatus `json:"status"`
-	LastUpdate  int64          `json:"lastUpdate"`
-	Description *string        `json:"description,omitempty"`
-	Task        *string        `json:"task,omitempty"`
-	Assignment  *string        `json:"assignment,omitempty"`
-	SessionFile *string        `json:"sessionFile,omitempty"`
+	// The child's own session id (its `PI_SESSION_ID`).
+	SessionID   string  `json:"sessionId"`
+	LastUpdate  int64   `json:"lastUpdate"`
+	Description *string `json:"description,omitempty"`
+	Task        *string `json:"task,omitempty"`
+	Assignment  *string `json:"assignment,omitempty"`
+	SessionFile *string `json:"sessionFile,omitempty"`
+	// The child's model as `provider/modelId`.
+	Model *string `json:"model,omitempty"`
 	// Raw `AgentProgress` record.
 	Progress         map[string]json.RawMessage `json:"progress,omitempty"`
 	ParentToolCallID *string                    `json:"parentToolCallId,omitempty"`
@@ -3435,11 +3439,13 @@ func (v *SubagentSnapshot) decodeFrom(raw map[string]json.RawMessage) error {
 	d.required("agent", &out.Agent)
 	d.required("agentSource", &out.AgentSource)
 	d.required("status", &out.Status)
+	d.required("sessionId", &out.SessionID)
 	d.required("lastUpdate", &out.LastUpdate)
 	d.optional("description", &out.Description)
 	d.optional("task", &out.Task)
 	d.optional("assignment", &out.Assignment)
 	d.optional("sessionFile", &out.SessionFile)
+	d.optional("model", &out.Model)
 	d.optional("progress", &out.Progress)
 	d.optional("parentToolCallId", &out.ParentToolCallID)
 	if d.err != nil {
@@ -5206,14 +5212,18 @@ func (v *SubagentLifecycleStatus) UnmarshalJSON(data []byte) error {
 }
 
 type SubagentLifecyclePayload struct {
-	ID               string                  `json:"id"`
-	Agent            string                  `json:"agent"`
-	AgentSource      AgentSource             `json:"agentSource"`
-	Status           SubagentLifecycleStatus `json:"status"`
-	Index            int64                   `json:"index"`
-	Description      *string                 `json:"description,omitempty"`
-	SessionFile      *string                 `json:"sessionFile,omitempty"`
-	ParentToolCallID *string                 `json:"parentToolCallId,omitempty"`
+	ID          string                  `json:"id"`
+	Agent       string                  `json:"agent"`
+	AgentSource AgentSource             `json:"agentSource"`
+	Status      SubagentLifecycleStatus `json:"status"`
+	Index       int64                   `json:"index"`
+	Description *string                 `json:"description,omitempty"`
+	SessionFile *string                 `json:"sessionFile,omitempty"`
+	// The child's own session id (its `PI_SESSION_ID`); set on start.
+	SessionID *string `json:"sessionId,omitempty"`
+	// The child's model as `provider/modelId`; set on start.
+	Model            *string `json:"model,omitempty"`
+	ParentToolCallID *string `json:"parentToolCallId,omitempty"`
 	// The subagent runs as a detached background job.
 	Detached *bool `json:"detached,omitempty"`
 }
@@ -5232,6 +5242,8 @@ func (v *SubagentLifecyclePayload) decodeFrom(raw map[string]json.RawMessage) er
 	d.required("index", &out.Index)
 	d.optional("description", &out.Description)
 	d.optional("sessionFile", &out.SessionFile)
+	d.optional("sessionId", &out.SessionID)
+	d.optional("model", &out.Model)
 	d.optional("parentToolCallId", &out.ParentToolCallID)
 	d.optional("detached", &out.Detached)
 	if d.err != nil {
@@ -8453,13 +8465,25 @@ func (c Commands) CancelSubagent(ctx context.Context, p CancelSubagentCommand) (
 
 // SteerSubagentCommand holds the parameters of "steer_subagent".
 type SteerSubagentCommand struct {
+	SubagentID      string `json:"subagentId"`
+	Message         string `json:"message"`
+	OnlyIfStreaming *bool  `json:"onlyIfStreaming,omitempty"`
+}
+
+// SteerSubagent sends "steer_subagent": Send a message to a running subagent as its user. With `onlyIfStreaming`, refuse (`not_streaming`) instead of starting a turn on a subagent that is not mid-turn.
+func (c Commands) SteerSubagent(ctx context.Context, p SteerSubagentCommand) error {
+	return c.call(ctx, "steer_subagent", p, 0, nil)
+}
+
+// MessageSubagentCommand holds the parameters of "message_subagent".
+type MessageSubagentCommand struct {
 	SubagentID string `json:"subagentId"`
 	Message    string `json:"message"`
 }
 
-// SteerSubagent sends "steer_subagent": Send a message to a running subagent as its user.
-func (c Commands) SteerSubagent(ctx context.Context, p SteerSubagentCommand) error {
-	return c.call(ctx, "steer_subagent", p, 0, nil)
+// MessageSubagent sends "message_subagent": Send a message to one of this session's subagents in any state: steer a running one, revive a finished (idle or parked) one.
+func (c Commands) MessageSubagent(ctx context.Context, p MessageSubagentCommand) error {
+	return c.call(ctx, "message_subagent", p, 0, nil)
 }
 
 // LiveStartCommand holds the parameters of "live_start".

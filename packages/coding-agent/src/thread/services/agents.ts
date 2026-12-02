@@ -25,7 +25,7 @@ import { logger } from "@oh-my-pi/pi-utils";
 import { IrcBus } from "../../irc/bus";
 import { type AdoptOptions, type AgentReviver, AgentLifecycleManager } from "../../registry/agent-lifecycle";
 import { AgentRegistry, type RegistryListener } from "../../registry/agent-registry";
-import { PromptDroppedError, SessionBusyError } from "../../session/agent-session";
+import { PromptDroppedError, PromptNotStreamingError, SessionBusyError } from "../../session/agent-session";
 import type { WorkerThreadLink } from "../protocol";
 import { installPeerBridge } from "../peer-agent-session";
 import { RemoteAgentSession, SessionHostClient } from "../remote-agent-session";
@@ -65,6 +65,7 @@ export interface AgentsThreadGlobals {
 
 function registerSessionErrors(): void {
 	registerRpcError("PromptDroppedError", message => Object.assign(new PromptDroppedError(), { message }));
+	registerRpcError("PromptNotStreamingError", () => new PromptNotStreamingError());
 	registerRpcError("SessionBusyError", message => Object.assign(new SessionBusyError("continue"), { message }));
 }
 

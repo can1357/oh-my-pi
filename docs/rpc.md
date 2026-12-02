@@ -167,7 +167,8 @@ Important edge behavior from runtime:
 - `{ id?, type: "get_subagents" }`
 - `{ id?, type: "get_subagent_messages", subagentId?: string, sessionFile?: string, fromByte?: number }`
 - `{ id?, type: "cancel_subagent", subagentId: string }`
-- `{ id?, type: "steer_subagent", subagentId: string, message: string }`
+- `{ id?, type: "steer_subagent", subagentId: string, message: string, onlyIfStreaming?: boolean }`
+- `{ id?, type: "message_subagent", subagentId: string, message: string }`
 
 ### Model
 
@@ -1119,6 +1120,8 @@ Subagent forwarding defaults to `"off"`. `set_subagent_subscription` selects:
 - `"events"`: lifecycle, progress, and full subagent event frames
 
 `get_subagents` returns the registry snapshot sorted by subagent index and id.
+Each entry carries `sessionId` (the child's own `PI_SESSION_ID`) and, when known,
+`model` as `provider/modelId` (the live model while the child is running).
 `get_subagent_messages` selects a transcript by `subagentId` or a registered
 `sessionFile` (`subagentId` takes precedence); arbitrary file paths are rejected.
 `fromByte` supports incremental reads, defaults to zero, and is clamped to a
@@ -1184,6 +1187,57 @@ Failure responses:
 - the subagent drops or rejects the message before accepting it (for example
   an abort or a usage-limit preflight denial lands first) →
   `error: "Subagent refused the message: <reason>"`
+- `onlyIfStreaming: true` and the subagent's session is not mid-turn (for
+  example it is still `running` after its final answer, before the parent
+  accepts it) → `error: "not_streaming: Subagent is not mid-turn, no turn was
+  started: <id>"`. The check is made by the subagent's own session when the
+  message is dispatched (the host-side view of streaming can be stale across the
+  worker-thread bridge), so a refused message never starts a turn, even when the
+  turn ends while the message is being prepared. Without the flag, steering a
+  subagent between turns starts its next turn, as described above.
+
+### Messaging subagents in any state
+
+`message_subagent` sends a message to one of this session's subagents whether
+or not it is still running. A running subagent behaves exactly as under
+`steer_subagent`. A finished subagent (its result accepted, its session idle or
+parked with only the transcript on disk) is revived with the message through the
+same path as `write agent://<id>`; the message lands in the subagent's own
+transcript. A subagent that finishes while the steer is bringing it live is
+resumed this way once, not refused.
+
+The revived message is attributed to the fixed sender `rpc-host`, not to the
+seat's own agent id: the subagent's answer to it does not come back to the seat
+as an owner job and does not enter the seat's IRC wait or unanswered-send
+notices. Read the reply from the subagent's transcript (`get_subagent_messages`).
+`rpc-host` is not a registered agent, so the subagent cannot reply to it with
+`agent://`, and the engine's automatic relay of the woken turn's output finds no
+recipient and only logs a warning. To make a message start no turn at all, use
+`steer_subagent` with `onlyIfStreaming`; a finished subagent is by definition
+not streaming.
+
+```json
+{ "id": "req_1", "type": "message_subagent", "subagentId": "OmpWorker", "message": "Also cover the empty-input case." }
+{ "id": "req_1", "type": "response", "command": "message_subagent", "success": true }
+```
+
+The response arrives once the message is delivered (for a finished subagent,
+once it is revived and has taken the message); it does not wait for the
+subagent's reply. Like `steer_subagent`, the command starts in queue order and
+waits in the background.
+
+Only subagents this session reported through `get_subagents` are reachable,
+including finished ones whose terminal frame already pruned the roster. Failure
+responses:
+
+- missing/empty `subagentId` or blank `message` → validation error
+- unknown id, a killed (`aborted`) subagent, another session's agent, or an id
+  whose roster entry was dropped by a session reset →
+  `error: "Subagent not available: <id>"`
+- a running subagent drops or rejects the message →
+  `error: "Subagent refused the message: <reason>"`; a finished one that cannot
+  be revived or cannot take the message gives the same prefix with the delivery
+  failure
 
 ### Side questions (`/btw`)
 

@@ -1029,10 +1029,23 @@ export class RpcClient {
 	 * chat does: a mid-turn subagent is steered at its next step boundary and one
 	 * between turns starts its next turn. Resolves once the message is queued or
 	 * the subagent's turn starts; rejects when the subagent is not running or the
-	 * message is dropped or refused before that.
+	 * message is dropped or refused before that. With `onlyIfStreaming`, a
+	 * subagent that is not mid-turn is refused with a `not_streaming` error and
+	 * no turn is started.
 	 */
-	async steerSubagent(subagentId: string, message: string): Promise<void> {
-		this.#getData(await this.#send({ type: "steer_subagent", subagentId, message }));
+	async steerSubagent(subagentId: string, message: string, options?: { onlyIfStreaming?: boolean }): Promise<void> {
+		this.#getData(await this.#send({ type: "steer_subagent", subagentId, message, ...options }));
+	}
+
+	/**
+	 * Send a message to one of this session's subagents in any state. A running
+	 * subagent is steered exactly as by {@link steerSubagent}; a finished one
+	 * (idle or parked) is revived with the message, as `write agent://<id>` does.
+	 * Resolves once the message is delivered; rejects for an unknown, killed or
+	 * another session's subagent, or when the message is refused.
+	 */
+	async messageSubagent(subagentId: string, message: string): Promise<void> {
+		this.#getData(await this.#send({ type: "message_subagent", subagentId, message }));
 	}
 
 	/**

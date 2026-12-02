@@ -174,7 +174,8 @@ describe("handleRpcCancelSubagent", () => {
 		const session = {
 			state: { messages: [] },
 			agent: { state: { systemPrompt: ["test"] } },
-			model: undefined,
+			sessionId: "child-session-id",
+			model: { provider: "anthropic", id: "claude-test" },
 			extensionRunner: undefined,
 			sessionManager: { appendSessionInit: () => {} },
 			getActiveToolNames: () => ["read", "yield"],
@@ -241,5 +242,11 @@ describe("handleRpcCancelSubagent", () => {
 			"aborted",
 		]);
 		expect(registry.getSubagents()).toEqual([]);
+		// The start frame names the child's own session and model for hosts that address it.
+		const started = frames.find(frame => frame.type === "subagent_lifecycle" && frame.payload.status === "started");
+		expect(started?.type === "subagent_lifecycle" ? started.payload : undefined).toMatchObject({
+			sessionId: "child-session-id",
+			model: "anthropic/claude-test",
+		});
 	});
 });

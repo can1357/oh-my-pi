@@ -360,6 +360,8 @@ export interface ToolSession {
 	getSessionId?: () => string | null;
 	/** Id of the main session a session's spawns join when it holds one other than its own (see `spawnRootSessionId`). */
 	getRootSessionId?: () => string | undefined;
+	/** Id of the session that spawned this one as a subagent (`PI_PARENT_SESSION_ID`); undefined for a top-level session. */
+	parentSessionId?: string;
 	/** Get Hindsight runtime state for this agent session. */
 	getHindsightSessionState?: () => HindsightSessionState | undefined;
 	/** Get Mnemopi runtime state for this agent session. */

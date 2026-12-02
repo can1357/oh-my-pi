@@ -90,7 +90,8 @@ export type RpcCommand =
 	| { id?: string; type: "get_subagents" }
 	| { id?: string; type: "get_subagent_messages"; subagentId?: string; sessionFile?: string; fromByte?: number }
 	| { id?: string; type: "cancel_subagent"; subagentId: string }
-	| { id?: string; type: "steer_subagent"; subagentId: string; message: string }
+	| { id?: string; type: "steer_subagent"; subagentId: string; message: string; onlyIfStreaming?: boolean }
+	| { id?: string; type: "message_subagent"; subagentId: string; message: string }
 	// Live voice (GPT live bound to this session)
 	| { id?: string; type: "live_start"; voice?: string; instructions?: string }
 	| { id?: string; type: "live_connect"; sdpOffer: string; voice?: string; instructions?: string }
@@ -428,6 +429,10 @@ export interface RpcSubagentSnapshot {
 	task?: string;
 	assignment?: string;
 	sessionFile?: string;
+	/** The child's own session id (its `PI_SESSION_ID`). */
+	sessionId: string;
+	/** The child's model as `provider/modelId`; absent when unknown. */
+	model?: string;
 	lastUpdate: number;
 	progress?: AgentProgress;
 	parentToolCallId?: string;
@@ -556,6 +561,7 @@ export type RpcResponse =
 			data: { cancelled: boolean };
 	  }
 	| { id?: string; type: "response"; command: "steer_subagent"; success: true }
+	| { id?: string; type: "response"; command: "message_subagent"; success: true }
 
 	// Model
 	| {

@@ -133,6 +133,17 @@ describe("BashTool execution results", () => {
 		expect(message).not.toContain("[aborted]");
 	});
 
+	it("exposes the direct parent session id, empty for a top-level session", async () => {
+		const child = new BashTool({ ...makeSession(), parentSessionId: "session-parent" } as unknown as ToolSession);
+		const top = new BashTool(makeSession());
+		const command = `printf '%s|' "$PI_PARENT_SESSION_ID"`;
+		await top.execute("call-stale", { command: "export PI_PARENT_SESSION_ID=stale" });
+		const text = async (tool: BashTool) =>
+			(await tool.execute("call-parent", { command })).content.find(c => c.type === "text")?.text ?? "";
+		expect(await text(child)).toStartWith("session-parent|");
+		expect(await text(top)).toStartWith("|");
+	});
+
 	it("overrides stale shell values with the session and tool-call identities", async () => {
 		const shellSession = "session-fg";
 		const tool = new BashTool({

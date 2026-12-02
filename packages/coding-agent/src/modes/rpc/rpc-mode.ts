@@ -49,7 +49,9 @@ import {
 	textValue,
 } from "../../tools/html-form/data";
 import { type ChoiceField, type HtmlForm, parseHtmlForm, type TextField } from "../../tools/html-form/parse";
+import { executeSend } from "../../irc/messaging";
 import { AgentLifecycleManager } from "../../registry/agent-lifecycle";
+import { AgentRegistry } from "../../registry/agent-registry";
 import {
 	type WordCompletionEngine,
 	type WordCompletionMethod,
@@ -57,7 +59,12 @@ import {
 	wordCompletionQuery,
 } from "../view-model/prompt/word-completion";
 import { requestTextPrediction, textPredictionBackend } from "../../predict/client";
-import { type AgentSession, type NavigateTreeResult, SessionBusyError } from "../../session/agent-session";
+import {
+	type AgentSession,
+	type NavigateTreeResult,
+	PromptNotStreamingError,
+	SessionBusyError,
+} from "../../session/agent-session";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import { agentMesh } from "../../irc/mesh";
 import { disposeLocalMcpHost } from "../../mcp/host/local";
@@ -104,7 +111,12 @@ import {
 import { RpcSessionEventForwarder } from "./rpc-session-events";
 import { isSessionSettled } from "../../session/session-settle";
 import { RpcSessionSettleWatcher, watchedScheduledTurnProbe } from "./rpc-session-settle";
-import { RpcSubagentRegistry, readRpcSubagentTranscript, resolveOwnedLiveSubagent } from "./rpc-subagents";
+import {
+	RpcSubagentRegistry,
+	readRpcSubagentTranscript,
+	resolveOwnedLiveSubagent,
+	resolveOwnedResumableSubagent,
+} from "./rpc-subagents";
 import type {
 	RpcAbortAndRestoreQueueResult,
 	RpcCommand,
@@ -123,6 +135,7 @@ import type {
 	RpcRemoveQueuedMessageResult,
 	RpcResponse,
 	RpcSessionState,
+	RpcSubagentSnapshot,
 	RpcSubagentSubscriptionLevel,
 } from "./rpc-types";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
@@ -440,7 +453,7 @@ export function dispatchRpcControlFrame(parsed: unknown, deps: RpcInputFrameDeps
 
 /**
  * Commands that skip the serial queue entirely; see {@link dispatchRpcInputFrame}.
- * (`prompt`, `steer_subagent`, and `handoff` also run in the background, but start through
+ * (`prompt`, `steer_subagent`, `message_subagent`, and `handoff` also run in the background, but start through
  * the serial tail.) `btw_cancel` is synchronous and must overtake a `btw` still
  * starting or a long serial command; `abort_branch_summary` likewise overtakes
  * the `navigate_tree` whose summary it stops.
@@ -458,14 +471,14 @@ const BACKGROUND_COMMANDS: ReadonlySet<string> = new Set<RpcCommand["type"]>([
 /**
  * Dispatch a single parsed frame from the RPC input stream.
  *
- * `bash`, `predict_word`, `prompt`, `steer_subagent`, and `handoff` are dispatched in the
+ * `bash`, `predict_word`, `prompt`, `steer_subagent`, `message_subagent`, and `handoff` are dispatched in the
  * background so the caller can keep reading subsequent frames while one is
  * still settling: a `bash` command can run for a long time, and a `prompt`
  * command's response is held until the message is admitted, which can span
  * real wall-clock time (image normalization, a vision-model description call).
  * `steer_subagent` likewise holds its response until the subagent accepts the
  * message, which for a subagent between turns includes its whole
- * pre-`agent_start` setup. Backgrounding them lets a client send `abort_bash`
+ * pre-`agent_start` setup; `message_subagent` also waits out a parked subagent's revival. Backgrounding them lets a client send `abort_bash`
  * while a shell command runs, or `abort` (and `steer`/`follow_up`/`get_state`)
  * while a `prompt` or `steer_subagent` is still admitting. `predict_word` is
  * backgrounded too, so a cold prediction engine never stalls the command queue
@@ -510,6 +523,7 @@ export function dispatchRpcInputFrame(parsed: unknown, deps: RpcInputFrameDeps):
 		command.type === "dictation_start" ||
 		command.type === "follow_up" ||
 		command.type === "steer_subagent" ||
+		command.type === "message_subagent" ||
 		command.type === "handoff"
 	) {
 		const task = (async () => {
@@ -601,7 +615,7 @@ export class RpcUserInputGate {
 	}
 }
 
-/** Starts prompts, steers, follow-ups, `steer_subagent` and `handoff` after earlier ordinary commands, without
+/** Starts prompts, steers, follow-ups, `steer_subagent`, `message_subagent` and `handoff` after earlier ordinary commands, without
  * awaiting admission. Control frames, `bash` and `predict_word` dispatch immediately (see
  * dispatchRpcInputFrame). `acceptInput` runs synchronously in {@link dispatch}, before the
  * handler is queued, so an abort can invalidate a frame that has not started yet. */
@@ -629,7 +643,7 @@ export class RpcInputDispatcher {
 			const command = parsed as RpcCommand;
 			this.#acceptInput?.(command);
 			// Bash and predict_word retain their immediate side channel. Prompts,
-			// steers, follow-ups, steer_subagent and handoff start through the serial tail,
+			// steers, follow-ups, steer_subagent, message_subagent and handoff start through the serial tail,
 			// but dispatchRpcInputFrame doesn't await their responses.
 			if (BACKGROUND_COMMANDS.has(command.type)) {
 				dispatchRpcInputFrame(command, this.#deps);
@@ -838,6 +852,43 @@ export async function handleRpcCancelSubagent(
 }
 
 /**
+ * `get_subagents` entries with each running child's live model: the frame's model is frozen at spawn, so
+ * a running child's own session supplies the current one.
+ */
+export function withSubagentLiveModels(snapshots: RpcSubagentSnapshot[]): RpcSubagentSnapshot[] {
+	const roster = { getSubagents: () => snapshots };
+	return snapshots.map(snapshot => {
+		const liveModel = resolveOwnedLiveSubagent(roster, snapshot.id)?.session.model;
+		return liveModel ? { ...snapshot, model: `${liveModel.provider}/${liveModel.id}` } : snapshot;
+	});
+}
+
+/** Options of `steer_subagent`. */
+export interface RpcSubagentDeliveryOptions {
+	/** Deliver only to a subagent that is mid-turn; never start a turn. */
+	onlyIfStreaming?: boolean;
+}
+
+/**
+ * The sender `message_subagent` writes finished subagents under. Not a registry agent: a revived
+ * subagent's wake output must not return to the seat as an owner job, nor enter the seat's IRC wait
+ * and unanswered-send bookkeeping, as it would from `MAIN_AGENT_ID`. The host reads the reply from the
+ * subagent's transcript; the engine's relay to this id finds no recipient and only logs.
+ */
+export const RPC_HOST_SENDER_ID = "rpc-host";
+
+/** Error prefix a host matches on when `onlyIfStreaming` refuses a subagent that is not mid-turn. */
+const NOT_STREAMING_ERROR_PREFIX = "not_streaming";
+
+function notStreamingError(subagentId: string): string {
+	return `${NOT_STREAMING_ERROR_PREFIX}: Subagent is not mid-turn, no turn was started: ${subagentId}`;
+}
+
+function notRunningError(subagentId: string): string {
+	return `Subagent not running: ${subagentId}`;
+}
+
+/**
  * Handle RPC `steer_subagent`: send the host's message to a running subagent
  * as its user, the same way Agent Hub chat does: `AgentLifecycleManager.ensureLive`,
  * then `prompt(message, { streamingBehavior: "steer" })` on the subagent's own
@@ -857,13 +908,22 @@ export async function handleRpcCancelSubagent(
  * including a prompt dropped by an abort, disposal or usage preflight — is
  * returned as the error; the rest of the turn is not awaited and later
  * failures are logged. Returns an error message, or `undefined` once accepted.
+ *
+ * With `onlyIfStreaming`, a subagent whose session is not mid-turn (for example
+ * `running` after its final answer, before the parent accepts it) is refused
+ * with {@link notStreamingError} and no turn is started: `prompt()` on a
+ * non-streaming session would begin a new, unwatched turn. The check here reads
+ * `isStreaming` as the handle mirrors it (stale across a worker-thread bridge), so
+ * it is only the fast path: the flag also goes to `prompt()`, which decides inside
+ * the session and throws `PromptNotStreamingError` when the turn has ended.
  */
 export async function handleRpcSteerSubagent(
 	subagentRegistry: Pick<RpcSubagentRegistry, "getSubagents">,
 	subagentId: string,
 	message: string,
+	options: RpcSubagentDeliveryOptions = {},
 ): Promise<string | undefined> {
-	const notRunning = `Subagent not running: ${subagentId}`;
+	const notRunning = notRunningError(subagentId);
 	const owned = resolveOwnedLiveSubagent(subagentRegistry, subagentId);
 	if (!owned) return notRunning;
 	let session: AgentSessionHandle;
@@ -876,26 +936,83 @@ export async function handleRpcSteerSubagent(
 	// or the subagent may have finished in the meantime.
 	const current = resolveOwnedLiveSubagent(subagentRegistry, subagentId);
 	if (current?.ref !== owned.ref || current.session !== session) return notRunning;
+	// No await from here to `prompt`: the streaming check and the steer are one step.
+	if (options.onlyIfStreaming && !session.isStreaming) return notStreamingError(subagentId);
 
 	const accepted = Promise.withResolvers<void>();
 	const unsubscribe = session.subscribe(event => {
 		if (event.type === "agent_start") accepted.resolve();
 	});
-	session.prompt(message, { streamingBehavior: "steer", throwOnDrop: true }).then(
-		() => accepted.resolve(),
-		err => {
-			accepted.reject(err);
-			logger.warn("steer_subagent message failed", { subagentId, error: String(err) });
-		},
-	);
+	session
+		.prompt(message, {
+			streamingBehavior: "steer",
+			throwOnDrop: true,
+			// Decided inside the session: the check above reads a possibly mirrored `isStreaming`.
+			...(options.onlyIfStreaming ? { onlyIfStreaming: true } : {}),
+		})
+		.then(
+			() => accepted.resolve(),
+			err => {
+				accepted.reject(err);
+				logger.warn("steer_subagent message failed", { subagentId, error: String(err) });
+			},
+		);
 	try {
 		await accepted.promise;
 		return undefined;
 	} catch (err) {
+		if (err instanceof PromptNotStreamingError) return notStreamingError(subagentId);
 		return `Subagent refused the message: ${err instanceof Error ? err.message : String(err)}`;
 	} finally {
 		unsubscribe();
 	}
+}
+
+/**
+ * Handle RPC `message_subagent`: deliver the host's message to one of this
+ * session's subagents whatever its state. A running subagent is steered exactly
+ * as by {@link handleRpcSteerSubagent}. A finished one (`idle`, or `parked` with
+ * only its transcript on disk) is woken or revived with the message through
+ * {@link executeSend}, the same function `write agent://<id>` uses, so the
+ * message lands in the subagent's own transcript as it would from a peer agent.
+ *
+ * Only subagents this session reported are reachable: running ones through
+ * {@link resolveOwnedLiveSubagent}, finished ones through
+ * {@link resolveOwnedResumableSubagent}. Unknown, aborted (killed) and another
+ * session's agents are refused, so one session can never wake another's agent.
+ * The finished-agent ownership check and the send run with no await between
+ * them, so the ref that was verified is the ref that is messaged.
+ *
+ * The wake or revival runs under {@link RPC_HOST_SENDER_ID}, not the seat's id.
+ * A subagent that finishes while a steer is bringing it live is resumed once
+ * through the finished path instead of being refused.
+ *
+ * Resolves once the message is delivered: for a finished subagent that is once
+ * it is revived and has taken the message, not once it has answered. Returns an
+ * error message, or `undefined` once delivered.
+ */
+export async function handleRpcMessageSubagent(
+	subagentRegistry: Pick<RpcSubagentRegistry, "getSubagents" | "getTranscriptSessionFile">,
+	subagentId: string,
+	message: string,
+): Promise<string | undefined> {
+	if (resolveOwnedLiveSubagent(subagentRegistry, subagentId)) {
+		const failure = await handleRpcSteerSubagent(subagentRegistry, subagentId, message);
+		// Not running after bringing it live: it finished in the meantime. Resume it below.
+		if (failure !== notRunningError(subagentId)) return failure;
+	}
+	if (!resolveOwnedResumableSubagent(subagentRegistry, subagentId)) {
+		return `Subagent not available: ${subagentId}`;
+	}
+	// No session-file hint: the ref is already registered and verified, so no
+	// roster rescan may replace it before the send.
+	const result = await executeSend(
+		{ registry: AgentRegistry.global(), senderId: RPC_HOST_SENDER_ID },
+		{ to: subagentId, message, remote: false },
+	);
+	if (!result.isError) return undefined;
+	const text = result.content.find(item => item.type === "text")?.text;
+	return `Subagent refused the message: ${text ?? "delivery failed"}`;
 }
 
 export async function handleRpcSessionChange(
@@ -2734,7 +2851,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (!subagentRegistry) {
 					return error(id, "get_subagents", "Subagent event bus is unavailable");
 				}
-				return success(id, "get_subagents", { subagents: subagentRegistry.getSubagents() });
+				return success(id, "get_subagents", {
+					subagents: withSubagentLiveModels(subagentRegistry.getSubagents()),
+				});
 			}
 
 			case "get_subagent_messages": {
@@ -2778,8 +2897,27 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (typeof command.message !== "string" || !command.message.trim()) {
 					return error(id, "steer_subagent", "`message` is required for steer_subagent.");
 				}
-				const failure = await handleRpcSteerSubagent(subagentRegistry, command.subagentId, command.message);
+				if (command.onlyIfStreaming !== undefined && typeof command.onlyIfStreaming !== "boolean") {
+					return error(id, "steer_subagent", "`onlyIfStreaming` must be a boolean.");
+				}
+				const failure = await handleRpcSteerSubagent(subagentRegistry, command.subagentId, command.message, {
+					onlyIfStreaming: command.onlyIfStreaming,
+				});
 				return failure ? error(id, "steer_subagent", failure) : success(id, "steer_subagent");
+			}
+
+			case "message_subagent": {
+				if (!subagentRegistry) {
+					return error(id, "message_subagent", "Subagent event bus is unavailable");
+				}
+				if (typeof command.subagentId !== "string" || command.subagentId.length === 0) {
+					return error(id, "message_subagent", "`subagentId` must be a non-empty string.");
+				}
+				if (typeof command.message !== "string" || !command.message.trim()) {
+					return error(id, "message_subagent", "`message` is required for message_subagent.");
+				}
+				const failure = await handleRpcMessageSubagent(subagentRegistry, command.subagentId, command.message);
+				return failure ? error(id, "message_subagent", failure) : success(id, "message_subagent");
 			}
 
 			// =================================================================

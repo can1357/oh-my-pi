@@ -230,6 +230,7 @@ describe("AgentSession bash session ownership", () => {
 			OMP_INJECTED_TOKEN: "injected-value",
 			PI_SESSION_ID: session.sessionManager.getSessionId(),
 			PI_SESSION_FILE: session.sessionManager.getSessionFile() ?? "",
+			PI_PARENT_SESSION_ID: "",
 		};
 		expect(executeBashSpy.mock.calls.map(call => call[1]?.env)).toEqual([forwarded, forwarded]);
 		expect(cachedShellConfig.env).not.toHaveProperty("OMP_INJECTED_TOKEN");
