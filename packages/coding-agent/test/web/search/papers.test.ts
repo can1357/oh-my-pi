@@ -216,7 +216,7 @@ describe("papers search provider", () => {
 							{
 								...item,
 								abstract:
-									"<jats:p>Mortality was lower with treatment (p<0.001). Patients aged >65 had more adverse events. Hypokalemia (< 3.5 mmol/L) differed from hyperkalemia (> 5.0 mmol/L).</jats:p>",
+									'<jats:sec id="s1"><jats:p>Mortality was lower with treatment (p<0.001). Patients aged >65 had more adverse events. Hypokalemia (< 3.5 mmol/L) differed from hyperkalemia (> 5.0 mmol/L).<br/>Convergence holds when k<n and n>1000.</jats:p></jats:sec>',
 							},
 						],
 					},
@@ -225,7 +225,7 @@ describe("papers search provider", () => {
 			{ sources: ["crossref"] },
 		);
 		expect(response.sources.map(source => source.snippet)).toEqual([
-			"Crossref · 5000 citations\nMortality was lower with treatment (p<0.001). Patients aged >65 had more adverse events. Hypokalemia (< 3.5 mmol/L) differed from hyperkalemia (> 5.0 mmol/L).",
+			"Crossref · 5000 citations\nMortality was lower with treatment (p<0.001). Patients aged >65 had more adverse events. Hypokalemia (< 3.5 mmol/L) differed from hyperkalemia (> 5.0 mmol/L). Convergence holds when k<n and n>1000.",
 		]);
 	});
 

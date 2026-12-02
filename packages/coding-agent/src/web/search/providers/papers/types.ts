@@ -84,14 +84,15 @@ const ENTITIES: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"'
 
 /**
  * Plain text from an index field: JATS/HTML tags dropped, common entities
- * decoded, whitespace collapsed, capped at `max` characters. A tag opens only
- * on `<` followed by an optional `/` and a letter, so mathematical text like
- * `p<0.05` survives; entities decode after the strip, so escaped `&lt;` never reaches it.
+ * decoded, whitespace collapsed, capped at `max` characters. Only XML-shaped
+ * tags are dropped (a name, then quoted `name="value"` attributes), so
+ * mathematical text like `p<0.05` or `k<n and n>1000` survives; entities decode
+ * after the strip, so escaped `&lt;` never reaches it.
  */
 export function cleanText(value: unknown, max = 1_000): string | undefined {
 	if (typeof value !== "string") return undefined;
 	const text = value
-		.replace(/<\/?[A-Za-z][^<>]*>/g, " ")
+		.replace(/<\/?[A-Za-z][\w:.-]*(?:\s+[\w:.-]+\s*=\s*(?:"[^"]*"|'[^']*'))*\s*\/?>/g, " ")
 		.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (entity, name: string) => {
 			if (name[0] !== "#") return ENTITIES[name.toLowerCase()] ?? entity;
 			const code = name[1] === "x" || name[1] === "X" ? Number.parseInt(name.slice(2), 16) : Number(name.slice(1));
