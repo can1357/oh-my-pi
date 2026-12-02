@@ -7,6 +7,7 @@
  * connection-bound: after a reconnect they are gone and `onReconnect` sinks
  * retake them.
  */
+import { mkdirSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -172,8 +173,9 @@ function dial(): Promise<IpcConnection> {
 }
 
 /**
- * Start the shared daemon detached, in its runtime dir (created by
- * {@link readOrCreateToken} before any spawn). It outlives this process and
+ * Start the shared daemon detached, in its runtime dir, created below before
+ * any spawn (the token and state dirs are created by {@link readOrCreateToken}
+ * and the daemon itself). It outlives this process and
  * serves every project, so it never inherits this process's cwd: on Windows a
  * running process's cwd cannot be removed or renamed. Only the no-host
  * fallback pins a cwd, because its entry path is relative to it.
@@ -187,6 +189,15 @@ function dial(): Promise<IpcConnection> {
 function spawnDaemon(): void {
 	const spawn = resolveWorkerSpawnCmd(DAEMON_WORKER_ARG);
 	const cwd = spawn.cwd ?? daemonDir();
+	// The runtime dir may not exist on a fresh split install, or after the OS
+	// cleared the runtime tmpfs: creating it here (not in readOrCreateToken,
+	// which only creates the state dir) keeps Bun.spawn from throwing ENOENT
+	// on a missing cwd. Failures surface from spawn itself.
+	try {
+		mkdirSync(cwd, { recursive: true, mode: 0o700 });
+	} catch {
+		// Best effort: spawn reports an unusable cwd with its own error.
+	}
 	const env = workerEnvFromParent();
 	if (process.platform === "win32") {
 		const [application, ...args] = spawn.cmd;

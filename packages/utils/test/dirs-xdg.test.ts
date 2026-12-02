@@ -159,13 +159,14 @@ describe("XDG-aware runtime paths", () => {
 		expect(getRunDir()).toBe(path.join(runtime, "omp"));
 	});
 
-	it("prefers OMP_LOGS_DIR outright, ignoring relative values", async () => {
+	it("keeps test log isolation ahead of OMP_LOGS_DIR", async () => {
 		const override = path.join(tempRoot, "logs-override");
 		process.env.OMP_LOGS_DIR = override;
-		expect(getLogsDir()).toBe(override);
 
-		process.env.OMP_LOGS_DIR = path.join("rel", "logs");
-		expect(getLogsDir()).not.toContain(path.join("rel", "logs"));
+		// An explicit override never punches through test isolation (see the
+		// child probes below for the production override behavior).
+		expect(getLogsDir()).toContain("omp-test-logs");
+		expect(getLogsDir()).not.toContain("logs-override");
 	});
 
 	it.skipIf(!xdgPlatform)(
@@ -173,6 +174,10 @@ describe("XDG-aware runtime paths", () => {
 		async () => {
 			const legacyRun = path.join(os.homedir(), configDir, "run");
 			await fs.mkdir(legacyRun, { recursive: true });
+			// Proof of prior use: the legacy layout always wrote its store
+			// here, which is what marks the dir as deprecated (not mere existence).
+			await fs.mkdir(path.join(legacyRun, "daemon"), { recursive: true });
+			await Bun.write(path.join(legacyRun, "daemon", "daemon.db"), "db");
 			const runtime = path.join(tempRoot, "runtime");
 			await fs.mkdir(path.join(runtime, "omp"), { recursive: true });
 			process.env.XDG_RUNTIME_DIR = runtime;
@@ -257,21 +262,67 @@ describe("XDG-aware runtime paths", () => {
 		},
 	);
 
+	it.skipIf(!xdgPlatform)("ignores a bare pre-existing state-home run dir without proof of prior use", async () => {
+		const xdgState = path.join(tempRoot, "state");
+		await fs.mkdir(path.join(xdgState, "omp", "run"), { recursive: true });
+		process.env.XDG_STATE_HOME = xdgState;
+		const runtime = path.join(tempRoot, "runtime");
+		process.env.XDG_RUNTIME_DIR = runtime;
+
+		// No store, no leases: the XDG runtime root wins silently.
+		expect(getRunDir()).toBe(path.join(runtime, "omp"));
+		expect(consumeDirWarnings()).toEqual([]);
+	});
+
 	it.skipIf(!xdgPlatform)(
-		"treats a pre-existing state-home run dir as legacy instead of moving to a fresh runtime dir",
+		"treats a state-home run dir with a previous store as legacy instead of moving to a fresh runtime dir",
 		async () => {
 			const xdgState = path.join(tempRoot, "state");
-			await fs.mkdir(path.join(xdgState, "omp", "run"), { recursive: true });
+			const previous = path.join(xdgState, "omp", "run");
+			await fs.mkdir(path.join(previous, "daemon"), { recursive: true });
+			await Bun.write(path.join(previous, "daemon", "daemon.db"), "db");
 			process.env.XDG_STATE_HOME = xdgState;
 			const runtime = path.join(tempRoot, "runtime");
 			process.env.XDG_RUNTIME_DIR = runtime;
 
 			// Old processes may still hold session leases here; meet them.
-			expect(getRunDir()).toBe(path.join(xdgState, "omp", "run"));
-			expect(getDaemonDir()).toBe(path.join(xdgState, "omp", "run", "daemon"));
+			expect(getRunDir()).toBe(previous);
+			expect(getDaemonDir()).toBe(path.join(previous, "daemon"));
+			expect(getDaemonStateDir()).toBe(path.join(previous, "daemon"));
 		},
 	);
 
+	it.skipIf(!xdgPlatform)("ignores a daemon-created empty endpoint dir when resolving state", async () => {
+		const xdgState = path.join(tempRoot, "state");
+		process.env.XDG_STATE_HOME = xdgState;
+		const runtime = path.join(tempRoot, "runtime");
+		process.env.XDG_RUNTIME_DIR = runtime;
+
+		expect(getDaemonStateDir()).toBe(path.join(xdgState, "omp", "daemon"));
+
+		// The daemon itself creates the endpoint dir on startup; an empty
+		// one (no store inside) must not read back as a deprecated install.
+		await fs.mkdir(path.join(runtime, "omp", "daemon"), { recursive: true });
+		__resetRunRootCacheForTests();
+		expect(getRunDir()).toBe(path.join(runtime, "omp"));
+		expect(getDaemonStateDir()).toBe(path.join(xdgState, "omp", "daemon"));
+		expect(consumeDirWarnings()).toEqual([]);
+	});
+
+	it.skipIf(!xdgPlatform)("treats a run dir with live session leases but no store as legacy", async () => {
+		const xdgState = path.join(tempRoot, "state");
+		const previous = path.join(xdgState, "omp", "run");
+		await fs.mkdir(path.join(previous, "session-owners"), { recursive: true });
+		await Bun.write(path.join(previous, "session-owners", "lease"), "lease");
+		process.env.XDG_STATE_HOME = xdgState;
+		const runtime = path.join(tempRoot, "runtime");
+		process.env.XDG_RUNTIME_DIR = runtime;
+
+		// No store anywhere: the endpoint meets old lease-holders in the
+		// old layout, with state alongside it.
+		expect(getRunDir()).toBe(previous);
+		expect(getDaemonStateDir()).toBe(path.join(previous, "daemon"));
+	});
 	it.skipIf(!xdgPlatform)("keeps durable daemon state off the runtime tmpfs", async () => {
 		const xdgState = path.join(tempRoot, "state");
 		process.env.XDG_STATE_HOME = xdgState;
@@ -287,6 +338,9 @@ describe("XDG-aware runtime paths", () => {
 	it.skipIf(!xdgPlatform)("keeps daemon state alongside a legacy run root", async () => {
 		const legacyRun = path.join(os.homedir(), configDir, "run");
 		await fs.mkdir(legacyRun, { recursive: true });
+		// Proof of prior use (see above): an empty dir alone is not legacy.
+		await fs.mkdir(path.join(legacyRun, "daemon"), { recursive: true });
+		await Bun.write(path.join(legacyRun, "daemon", "daemon.db"), "db");
 		const runtime = path.join(tempRoot, "runtime");
 		await fs.mkdir(path.join(runtime, "omp"), { recursive: true });
 		process.env.XDG_RUNTIME_DIR = runtime;
@@ -323,6 +377,8 @@ describe("XDG-aware runtime paths", () => {
 	it.skipIf(!xdgPlatform)("drains recorded dir warnings into the log file", async () => {
 		const legacyRun = path.join(os.homedir(), configDir, "run");
 		await fs.mkdir(legacyRun, { recursive: true });
+		await fs.mkdir(path.join(legacyRun, "daemon"), { recursive: true });
+		await Bun.write(path.join(legacyRun, "daemon", "daemon.db"), "db");
 		const runtime = path.join(tempRoot, "runtime");
 		await fs.mkdir(path.join(runtime, "omp"), { recursive: true });
 		process.env.XDG_RUNTIME_DIR = runtime;
@@ -359,7 +415,8 @@ describe("XDG-aware runtime paths", () => {
 			return (JSON.parse(out) as { logsDir: string }).logsDir;
 		}
 
-		function childEnv(extra: Record<string, string>): Record<string, string | undefined> {
+		type ChildEnv = Record<string, string | undefined> & { HOME: string; PI_CONFIG_DIR: string };
+		function childEnv(extra: Record<string, string>): ChildEnv {
 			const home = path.join(tempRoot, "child-home", Snowflake.next());
 			const scrubbed: Record<string, string | undefined> = { ...process.env };
 			for (const key of [
@@ -375,50 +432,63 @@ describe("XDG-aware runtime paths", () => {
 				"OMP_PROFILE",
 				"PI_PROFILE",
 				"PI_CODING_AGENT_DIR",
+				"USERPROFILE",
 			])
 				delete scrubbed[key];
 			return {
 				...scrubbed,
 				HOME: home,
 				PI_CONFIG_DIR: `.omp-child-${Snowflake.next()}`,
+				USERPROFILE: home,
 				...extra,
 			};
 		}
 
-		it("uses legacy logs when present (default profile)", async () => {
+		it.skipIf(!xdgPlatform)("uses legacy logs when present (default profile)", async () => {
 			const env = childEnv({});
 			const legacy = path.join(env.HOME, env.PI_CONFIG_DIR, "logs");
 			await fs.mkdir(legacy, { recursive: true });
 			expect(await probeLogsDir(env)).toBe(legacy);
 		});
 
-		it("resolves XDG state logs without requiring pre-existing dirs", async () => {
+		it.skipIf(!xdgPlatform)("resolves XDG state logs without requiring pre-existing dirs", async () => {
 			const stateHome = path.join(tempRoot, "child-state");
 			const env = childEnv({ XDG_STATE_HOME: stateHome });
 			// No mkdir: the default-profile XDG target applies regardless.
 			expect(await probeLogsDir(env)).toBe(path.join(stateHome, "omp", "logs"));
 		});
 
-		it("falls back to the home state default when XDG is unset", async () => {
+		it.skipIf(!xdgPlatform)("honors an absolute OMP_LOGS_DIR", async () => {
+			const override = path.join(tempRoot, "probe-logs-override");
+			const env = childEnv({ OMP_LOGS_DIR: override });
+			expect(await probeLogsDir(env)).toBe(override);
+		});
+
+		it.skipIf(!xdgPlatform)("ignores a relative OMP_LOGS_DIR", async () => {
+			const env = childEnv({ OMP_LOGS_DIR: path.join("rel", "logs") });
+			expect(await probeLogsDir(env)).toBe(path.join(env.HOME, ".local/state", "omp", "logs"));
+		});
+
+		it.skipIf(!xdgPlatform)("falls back to the home state default when XDG is unset", async () => {
 			const env = childEnv({});
 			expect(await probeLogsDir(env)).toBe(path.join(env.HOME, ".local/state", "omp", "logs"));
 		});
 
-		it("scopes named-profile logs to the profile legacy dir", async () => {
+		it.skipIf(!xdgPlatform)("scopes named-profile logs to the profile legacy dir", async () => {
 			const env = childEnv({ OMP_PROFILE: "profile-a" });
 			const legacy = path.join(env.HOME, env.PI_CONFIG_DIR, "profiles", "profile-a", "logs");
 			await fs.mkdir(legacy, { recursive: true });
 			expect(await probeLogsDir(env)).toBe(legacy);
 		});
 
-		it("resolves named-profile logs under a migrated XDG profile path", async () => {
+		it.skipIf(!xdgPlatform)("resolves named-profile logs under a migrated XDG profile path", async () => {
 			const stateHome = path.join(tempRoot, "child-profiles");
 			await fs.mkdir(path.join(stateHome, "omp", "profiles", "profile-a"), { recursive: true });
 			const env = childEnv({ OMP_PROFILE: "profile-a", XDG_STATE_HOME: stateHome });
 			expect(await probeLogsDir(env)).toBe(path.join(stateHome, "omp", "profiles", "profile-a", "logs"));
 		});
 
-		it("disables logs XDG under a custom PI_CODING_AGENT_DIR", async () => {
+		it.skipIf(!xdgPlatform)("disables logs XDG under a custom PI_CODING_AGENT_DIR", async () => {
 			const stateHome = path.join(tempRoot, "child-agent");
 			await fs.mkdir(path.join(stateHome, "omp"), { recursive: true });
 			const env = childEnv({

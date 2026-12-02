@@ -700,25 +700,28 @@ export function getTestTempDir(prefix: string): string {
 /**
  * Get the logs directory. Resolution: `OMP_LOGS_DIR`, then — for the default
  * profile — the deprecated `<config-root>/logs` when it exists on disk, else
- * `$XDG_STATE_HOME/omp/logs` on Linux/macOS (default `~/.local/state/omp/logs`).
- * Named profiles keep their scope: `<config-root>/profiles/<name>/logs`, or
- * the strict profile-keyed XDG path when that profile was explicitly
- * migrated (never auto-scattered: see the DirResolver pinning rule). A
- * custom `PI_CODING_AGENT_DIR` disables XDG, matching DirResolver and the
- * native crash reporter. `bun test` processes get `<tmpdir>/omp-test-logs-<uid>`
+ * `$XDG_STATE_HOME/omp/logs` on Linux/macOS (default `~/.local/state/omp/logs`;
+ * under `bun test` this is always the per-user temp dir below, and an
+ * explicit `OMP_LOGS_DIR` never punches through test isolation — exercise
+ * the override through the non-test child probes instead). Named profiles
+ * keep their scope: `<config-root>/profiles/<name>/logs`, or the strict
+ * profile-keyed XDG path when that profile was explicitly migrated (never
+ * auto-scattered: see the DirResolver pinning rule). A custom
+ * `PI_CODING_AGENT_DIR` disables XDG, matching DirResolver and the native
+ * crash reporter. `bun test` processes get `<tmpdir>/omp-test-logs-<uid>`
  * instead (suffixed with the active profile when one is set), so suites never write
  * into the developer's real logs; the uid suffix
  * (as for the test session-owners dir) keeps users of a shared `/tmp` from
  * owning each other's directory.
  */
 export function getLogsDir(): string {
-	const override = resolveAbsoluteDir(process.env.OMP_LOGS_DIR);
-	if (override) return override;
 	if (isBunTestRuntime()) {
 		const profile = getActiveProfile();
 		const base = getTestTempDir("omp-test-logs");
 		return profile ? `${base}-${profile}` : base;
 	}
+	const override = resolveAbsoluteDir(process.env.OMP_LOGS_DIR);
+	if (override) return override;
 	const profile = getActiveProfile();
 	const profileRoot = getProfileConfigRoot(profile);
 	const legacyDir = path.join(profileRoot, "logs");
@@ -831,6 +834,25 @@ function isExistingDir(p: string): boolean {
 	}
 }
 
+/** True when `p` is a directory holding at least one entry (best-effort: any failure means no). */
+function isNonEmptyDir(p: string): boolean {
+	try {
+		return fs.readdirSync(p).length > 0;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Whether a run-root candidate shows prior use: an existing daemon store or
+ * live session leases. Bare directory existence is not enough — the daemon
+ * itself creates the endpoint dir on startup, so a directory the new layout
+ * just made must not read back as a deprecated install.
+ */
+function hasLegacyProof(dir: string): boolean {
+	return hasDaemonDb(path.join(dir, "daemon")) || isNonEmptyDir(path.join(dir, "session-owners"));
+}
+
 const dirWarnings: string[] = [];
 const warnedDirKeys = new Set<string>();
 
@@ -862,9 +884,9 @@ export function consumeDirWarnings(): string[] {
  * successor. When both exist, the legacy path wins and a one-time warning
  * names both so the operator knows which one is live.
  *
- * Exported for tests: `getLogsDir()` is pinned to a temp dir under
- * `bun test`, so its legacy branch is exercised through this helper plus the
- * `getRunDir()` integration path.
+ * Exported for tests: the legacy branch is exercised directly through this
+ * helper (under `bun test`, `getLogsDir()` is pinned to a temp dir) plus
+ * the `getRunDir()` integration path.
  */
 export function resolveLegacyOrXdgDir(legacyDir: string, xdgDir: string | undefined, warnKey: string): string {
 	if (isExistingDir(legacyDir)) {
@@ -937,9 +959,12 @@ function runRootEnvKey(): string {
  * holding a lease the others never check. The cache pins the decision for
  * the process lifetime (or until the environment moves), like DirResolver.
  * Besides `<config-root>/run`, the previous state-home location
- * (`$XDG_STATE_HOME/omp/run`) counts as legacy: old processes may still hold
- * leases there, so new processes must meet them instead of moving to a
- * fresh runtime dir.
+ * (`$XDG_STATE_HOME/omp/run`) counts as legacy when it shows prior use:
+ * old processes may still hold leases there, so new processes must meet
+ * them instead of moving to a fresh runtime dir. Proof of use (an existing
+ * daemon store or live session leases, see {@link hasLegacyProof}) is
+ * required — bare existence is not enough, since the daemon itself creates
+ * the endpoint dir on startup.
  */
 function resolveRunRoot(): RunRootResolution {
 	const key = runRootEnvKey();
@@ -951,7 +976,7 @@ function resolveRunRoot(): RunRootResolution {
 		resolution = { dir: override, legacy: false };
 	} else {
 		const legacyDirs = [path.join(getBaseConfigRoot(), "run"), path.join(xdgStateHome(), APP_NAME, "run")];
-		const legacy = legacyDirs.find(isExistingDir);
+		const legacy = legacyDirs.find(dir => isExistingDir(dir) && hasLegacyProof(dir));
 		const xdg = xdgRunRoot();
 		if (legacy) {
 			if (xdg && xdg !== legacy && isExistingDir(xdg)) {
@@ -977,10 +1002,11 @@ export function __resetRunRootCacheForTests(): void {
 /**
  * Shared run root for sockets, locks and per-project daemon runtime
  * (`run/daemon` endpoint, `run/session-owners`, `run/daemons/<hash>`).
- * Resolution: `OMP_RUN_DIR`, then a deprecated pre-existing run dir
- * (`<config-root>/run`, or the previous `$XDG_STATE_HOME/omp/run` location
- * old processes may still hold leases in), else the XDG-correct location.
- * Resolved once per process environment so the root cannot flip mid-process
+ * Resolution: `OMP_RUN_DIR`, then a deprecated pre-existing run dir showing
+ * prior use — `<config-root>/run`, or the previous `$XDG_STATE_HOME/omp/run`
+ * location (an existing daemon store or live session leases; old processes
+ * may still hold leases there) — else the XDG-correct location. Resolved
+ * once per process environment so the root cannot flip mid-process
  * (see {@link resolveRunRoot}). Shared across profiles. (`OMP_DAEMON_DIR`,
  * honored in coding-agent, still overrides the daemon dir itself.)
  */
@@ -1422,16 +1448,17 @@ function hasDaemonDb(dir: string): boolean {
  * and pruned by the OS, which would take registered units and module state
  * with them. Resolution: the directory already holding `daemon.db` — the
  * deprecated `<config-root>/run/daemon`, then the previous
- * `$XDG_STATE_HOME/omp/run/daemon` — so pre-split installs keep their store
- * in place; else `$XDG_STATE_HOME/omp/daemon` on Linux/macOS. When the run
- * root itself is a deprecated legacy dir, state stays alongside the
- * endpoint (the old all-in-one layout, preserved wholesale). Off-platform,
- * the daemon dir itself. (`OMP_DAEMON_DIR`, honored in coding-agent, still
- * overrides the whole daemon home: endpoint and state together.)
+ * `$XDG_STATE_HOME/omp/run/daemon`, then the split-layout home itself — so
+ * pre-split installs keep their store in place, and processes that resolve
+ * after a first daemon agree with it. With no store anywhere yet and a
+ * legacy run root (proven by live session leases), state stays alongside
+ * the endpoint in the old all-in-one layout. Else
+ * `$XDG_STATE_HOME/omp/daemon` on Linux/macOS. Off-platform, the daemon
+ * dir itself. (`OMP_DAEMON_DIR`, honored in coding-agent, still overrides
+ * the whole daemon home: endpoint and state together.)
  */
 export function getDaemonStateDir(): string {
 	if (process.platform !== "linux" && process.platform !== "darwin") return getDaemonDir();
-	if (resolveRunRoot().legacy) return getDaemonDir();
 	const previous = [
 		path.join(getBaseConfigRoot(), "run", "daemon"),
 		path.join(xdgStateHome(), APP_NAME, "run", "daemon"),
@@ -1439,7 +1466,14 @@ export function getDaemonStateDir(): string {
 	for (const dir of previous) {
 		if (hasDaemonDb(dir)) return dir;
 	}
-	return path.join(xdgStateHome(), APP_NAME, "daemon");
+	const fresh = path.join(xdgStateHome(), APP_NAME, "daemon");
+	// A store at the fresh location means another process already resolved
+	// the split layout: join it instead of splitting state across homes.
+	if (hasDaemonDb(fresh)) return fresh;
+	// Lease-only legacy (no store anywhere yet): keep state alongside the
+	// endpoint in the old all-in-one layout.
+	if (resolveRunRoot().legacy) return getDaemonDir();
+	return fresh;
 }
 
 /**
