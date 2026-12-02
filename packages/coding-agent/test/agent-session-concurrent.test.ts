@@ -533,6 +533,43 @@ describe("AgentSession concurrent prompt guard", () => {
 		expect(extensionRunner.emitSessionStop).toHaveBeenCalledTimes(9);
 	});
 
+	it("refuses a session_stop continuation while the active goal is out of budget", async () => {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const mock = createMockModel({
+			handler: () => ({ content: ["Pass"] }),
+		});
+		const agent = new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model, systemPrompt: ["Test"], tools: [] },
+			streamFn: mock.stream,
+			convertToLlm,
+		});
+		const extensionRunner = {
+			emit: vi.fn().mockResolvedValue(undefined),
+			emitBeforeAgentStart: vi.fn().mockResolvedValue(undefined),
+			hasHandlers: vi.fn((eventType: string) => eventType === "session_stop"),
+			emitSessionStop: vi.fn(() => Promise.resolve({ continue: true, additionalContext: "Run another pass." })),
+		} as unknown as ExtensionRunner;
+		const sessionManager = SessionManager.inMemory();
+		const settings = Settings.isolated();
+		const modelRegistry = sharedModelRegistry;
+		session = new AgentSession({ agent, sessionManager, settings, modelRegistry, extensionRunner });
+
+		// An active goal whose recorded usage already meets its budget revokes admission.
+		await session.goalRuntime.createGoal({ objective: "Ship the release", tokenBudget: 10 });
+		const goal = session.getGoalModeState()?.goal;
+		if (!goal) throw new Error("expected an active goal");
+		goal.tokensUsed = 10;
+
+		await session.prompt("First message");
+		await session.waitForIdle();
+
+		// The Stop hook asked to continue, but the exhausted goal revoked admission:
+		// only the initial model call ran.
+		expect(mock.calls).toHaveLength(1);
+		expect(extensionRunner.emitSessionStop).toHaveBeenCalledTimes(1);
+	});
+
 	it("caps alternating block and advisory session_stop continuations at eight", async () => {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 		const mock = createMockModel({
