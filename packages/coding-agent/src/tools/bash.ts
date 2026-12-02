@@ -1156,8 +1156,26 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			builtins: shellBuiltins(shellConfig.env),
 		});
 	}
-	/** Schema variant for the live `async.enabled` and `launch.enabled` settings and PTY availability. */
+	/** Schema variant for the live `async.enabled`/`launch.enabled` settings, PTY availability, and `tools.maxTimeout`. */
 	get parameters(): BashToolSchema {
+		const variant = this.#schemaVariant();
+		const maxTimeout = cfgToolsMaxTimeout.get(this.session.settings);
+		if (!(maxTimeout > 0)) return variant;
+		// Name the configured ceiling so the model can request a timeout it can actually get (#21328).
+		if (this.#cappedParams?.variant !== variant || this.#cappedParams.maxTimeout !== maxTimeout) {
+			const ceiling = clampTimeout("bash", TOOL_TIMEOUTS.bash.max, maxTimeout);
+			const description = `${BASH_TIMEOUT_DESCRIPTION}; configured tools.maxTimeout: ${maxTimeout}s (effective ceiling ${ceiling}s)`;
+			// Same shape as the variant, only the description differs; merge on a union loses the inference.
+			const schema = variant.merge({
+				"timeout?": type("number").describe(description),
+			}) as unknown as BashToolSchema;
+			this.#cappedParams = { variant, maxTimeout, schema };
+		}
+		return this.#cappedParams.schema;
+	}
+	#cappedParams?: { variant: BashToolSchema; maxTimeout: number; schema: BashToolSchema };
+
+	#schemaVariant(): BashToolSchema {
 		const asyncEnabled = cfgAsyncEnabled.get(this.session.settings);
 		if (this.#launchEnabled) return asyncEnabled ? bashSchemaWithAsyncAndService : bashSchemaWithService;
 		if (this.#ptyAvailable) return asyncEnabled ? bashSchemaWithAsync : bashSchemaBase;

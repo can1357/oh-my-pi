@@ -101,14 +101,14 @@ async function refreshBody(
 }
 
 describe("mcp oauth flow", () => {
-	it("registers dynamic clients as Codex and exposes the registered credentials", async () => {
+	it("registers dynamic clients as omp and exposes the registered credentials", async () => {
 		let registration: Record<string, unknown> = {};
 		const { flow, params } = await authParams({
 			...FIGMA,
 			fetch: mockFigmaRegistration(payload => (registration = payload)),
 		});
 
-		expect(registration.client_name).toBe("Codex");
+		expect(registration.client_name).toBe("omp");
 		expect(registration.scope).toBeUndefined();
 		expect(params.get("client_id")).toBe("registered-client-id");
 		expect(params.get("state")).toBe("test-state");
@@ -384,7 +384,7 @@ describe("mcp oauth flow", () => {
 						return Response.json(
 							{
 								error: "unapproved_client",
-								error_description: "client_name 'Codex' is not on the approved list.",
+								error_description: "client_name 'omp' is not on the approved list.",
 							},
 							{ status: 403 },
 						);
