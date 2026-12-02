@@ -31,6 +31,19 @@ function commitFor(head: string | null, edits: Edit[], work: string | null, scop
 	return { content: fromLines(buildContent(attribution, selected)), verdicts, reasons };
 }
 
+/** Edits from space-separated snapshots: the first is the starting text, then `Actor: text` steps. */
+function chain(snapshots: readonly string[]): { edits: Edit[]; work: string } {
+	const edits: Edit[] = [];
+	let before = lines(snapshots[0]);
+	for (const step of snapshots.slice(1)) {
+		const [actor, after] = step.split(": ");
+		edits.push({ actor, before, after: lines(after) });
+		before = lines(after);
+	}
+	return { edits, work: before };
+}
+const lines = (text: string) => text.split(" ").join("\n");
+
 const CHANGELOG = "# Changelog\n## [Unreleased]\n### Fixed\n- old entry\n";
 const CODE = "def a():\n    return 1\n\n\ndef b():\n    return 2\n\n\ndef c():\n    return 3\n";
 
@@ -220,19 +233,11 @@ describe("selective commit attribution", () => {
 		expect(content).toBe(CODE);
 	});
 
-	it("deletes a whole function when the agent removed it", () => {
+	it("deletes a whole function, and the file once every line's deletion is selected", () => {
 		const head = "a = 1\n\ndef f():\n    x = 1\n    return x\n\ndef g():\n    return 2\n";
 		const work = "a = 1\n\ndef g():\n    return 2\n";
-
-		const { content } = commitFor(head, [{ actor: "Main", before: head, after: work }], work, ["Main"]);
-
-		expect(content).toBe(work);
-	});
-
-	it("deletes the file only when every line's deletion is selected", () => {
-		const { content } = commitFor("x\n", [{ actor: "Main", before: "x\n", after: null }], null, ["Main"]);
-
-		expect(content).toBeNull();
+		expect(commitFor(head, [{ actor: "Main", before: head, after: work }], work, ["Main"]).content).toBe(work);
+		expect(commitFor("x\n", [{ actor: "Main", before: "x\n", after: null }], null, ["Main"]).content).toBeNull();
 	});
 
 	// HEAD advanced on its own, then writers reordered lines. Each case once preselected an
@@ -242,14 +247,7 @@ describe("selective commit attribution", () => {
 		["D B x x A", ["A B x x", "Main: B A x x", "Other: B A D x x", "Main: B D A x"]],
 	] as const) {
 		it(`never preselects a line the net change would then hold twice (HEAD ${head})`, () => {
-			const lines = (text: string) => text.split(" ").join("\n");
-			const edits: Edit[] = [];
-			let before = lines(steps[0]);
-			for (const step of steps.slice(1)) {
-				const [actor, after] = step.split(": ");
-				edits.push({ actor, before, after: lines(after) });
-				before = lines(after);
-			}
+			const { edits, work: before } = chain(steps);
 			const tally = (text: string | null) => {
 				const counts = new Map<string, number>();
 				for (const line of toLines(text)) counts.set(line, (counts.get(line) ?? 0) + 1);
@@ -267,24 +265,16 @@ describe("selective commit attribution", () => {
 	}
 
 	it("keeps an unrelated insertion preselected when only a reviewed reorder also adds its text", () => {
-		const lines = (text: string) => text.split(" ").join("\n");
-		const snapshots = [
+		const { edits, work } = chain([
 			"B x x A q q q q",
 			"Main: B A x x C q q q q",
 			"Other: A x x C D B q q q q",
 			"Main: A x C D B x q q q q",
 			// Unrelated to the reorder, though the reviewed hunks add a `C` as well.
 			"Main: A x C D B x q q C q q",
-		];
-		const edits: Edit[] = [];
-		let before = lines(snapshots[0]);
-		for (const step of snapshots.slice(1)) {
-			const [actor, after] = step.split(": ");
-			edits.push({ actor, before, after: lines(after) });
-			before = lines(after);
-		}
+		]);
 
-		const { verdicts } = commitFor(lines("x B x D A q q q q"), edits, before, ["Main"], true);
+		const { verdicts } = commitFor(lines("x B x D A q q q q"), edits, work, ["Main"], true);
 
 		expect(verdicts.at(-1)).toBe("own +C");
 		expect(verdicts.slice(0, -1).every(verdict => verdict.startsWith("review"))).toBe(true);
@@ -321,11 +311,8 @@ describe("selective commit attribution", () => {
 			{ actor: "ParserFix", before: mainAfter, after: subAfter },
 		];
 
-		it("commits one subagent's lines without its parent's", () => {
+		it("commits one subagent's lines without its parent's, or both together when both are in scope", () => {
 			expect(commitFor(CODE, edits, subAfter, ["ParserFix"]).content).toBe(CODE.replace("return 2", "return 20"));
-		});
-
-		it("commits parent and subagent lines together when both are in scope", () => {
 			expect(commitFor(CODE, edits, subAfter, ["Main", "ParserFix"]).content).toBe(subAfter);
 		});
 

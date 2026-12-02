@@ -5,7 +5,7 @@ import "../../../src/ui/styles/tools/write";
 import type { ToolPresenter } from "../../../src/ui/tools/contract";
 import { type WriteArgs, type WriteDetails, writePresenter } from "../../../src/ui/tools/write";
 import { ToolCall } from "../../../src/ui/transcript/tool-block";
-import { plainToolRows, type ToolScreen, toolScreenSuite } from "./screens";
+import { plainToolRows, toolScreenSuite } from "./screens";
 
 // The screen capture fed the call a spinner frame until "spinner stopped", even after
 // the args completed; the transcript spins the head only while args stream.
@@ -17,13 +17,7 @@ const capturePresenter: ToolPresenter<WriteArgs, WriteDetails> = {
 	},
 };
 
-export const writeScreen: ToolScreen = {
-	dir: "tools/write",
-	name: "write",
-	presenter: capturePresenter,
-};
-
-toolScreenSuite(writeScreen);
+toolScreenSuite({ dir: "tools/write", name: "write", presenter: capturePresenter });
 
 test("IRC writes paint the preset's direction arrow, receipt badge and error separator", () => {
 	const env = staticEnvironment(loadThemeSync("dark", { symbolPreset: "nerd" }));

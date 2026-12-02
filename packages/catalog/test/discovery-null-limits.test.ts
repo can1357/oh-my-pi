@@ -1,156 +1,59 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
+import { afterEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { __resetExtraCaCache } from "@oh-my-pi/pi-utils";
 import { fetchOpenAICompatibleModels } from "../src/discovery/openai-compatible";
 import type { FetchImpl } from "../src/types";
+import { listFetch, restoreEnvAfterEach, withTempDir } from "./helpers/ucatalog2";
 
-describe("discovery null limits", () => {
-	it("emits null for contextWindow and maxTokens when limits are unknown", async () => {
-		const mockFetch = async () => {
-			return new Response(
-				JSON.stringify({
-					data: [
-						{
-							id: "some-model",
-							name: "Some Model",
-						},
-					],
-				}),
-				{ status: 200, headers: { "Content-Type": "application/json" } },
-			);
+const discover = (fetch?: FetchImpl, timeoutMs?: number) =>
+	fetchOpenAICompatibleModels({
+		provider: "custom",
+		api: "openai-completions",
+		baseUrl: "https://gateway.example/v1",
+		fetch,
+		timeoutMs,
+	});
+const tlsOf = (init?: RequestInit) => (init as { tls?: { ca?: string | string[] } } | undefined)?.tls;
+
+describe("OpenAI-compatible discovery", () => {
+	it("emits null limits when unknown and arms an abort deadline without signal or timeoutMs", async () => {
+		const { fetch, calls } = listFetch([{ id: "some-model", name: "Some Model" }]);
+		expect(await discover(fetch)).toMatchObject([{ id: "some-model", contextWindow: null, maxTokens: null }]);
+		expect(calls[0]?.init?.signal).toBeInstanceOf(AbortSignal);
+	});
+
+	it("resolves to null instead of hanging when the endpoint never responds", async () => {
+		const stallingFetch: FetchImpl = (_url, init) => {
+			const { promise, reject } = Promise.withResolvers<Response>();
+			init?.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new Error("aborted")));
+			return promise;
 		};
-
-		const models = await fetchOpenAICompatibleModels({
-			provider: "custom",
-			api: "openai-completions",
-			baseUrl: "https://api.example.com/v1",
-			fetch: mockFetch,
-		});
-
-		expect(models).toBeDefined();
-		expect(models!.length).toBe(1);
-		expect(models![0].contextWindow).toBeNull();
-		expect(models![0].maxTokens).toBeNull();
+		expect(await discover(stallingFetch, 50)).toBeNull();
 	});
 });
 
 describe("discovery extra-CA fallback fetch", () => {
-	const SAMPLE_PEM =
-		"-----BEGIN CERTIFICATE-----\nMIIBkTCCATegAwIBAgIUF/sample/extra/ca/for/discovery/123=\n-----END CERTIFICATE-----\n";
-	const MODELS_BODY = JSON.stringify({ data: [{ id: "some-model" }] });
-
-	let tmpDir: string;
-	let originalEnv: string | undefined;
-	let originalFetch: typeof globalThis.fetch;
-
-	beforeEach(async () => {
-		__resetExtraCaCache();
-		originalEnv = Bun.env.NODE_EXTRA_CA_CERTS;
-		originalFetch = globalThis.fetch;
-		tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-discovery-ca-"));
-	});
-
-	afterEach(async () => {
+	const SAMPLE_PEM = "-----BEGIN CERTIFICATE-----\nMIIBkTCCATegAwIBAgIUF/sample=\n-----END CERTIFICATE-----\n";
+	const originalFetch = globalThis.fetch;
+	restoreEnvAfterEach("NODE_EXTRA_CA_CERTS");
+	afterEach(() => {
 		__resetExtraCaCache();
 		globalThis.fetch = originalFetch;
-		if (originalEnv === undefined) delete Bun.env.NODE_EXTRA_CA_CERTS;
-		else Bun.env.NODE_EXTRA_CA_CERTS = originalEnv;
-		await fs.rm(tmpDir, { recursive: true, force: true });
 	});
 
-	it("carries the NODE_EXTRA_CA_CERTS bundle on the fallback fetch", async () => {
-		const caPath = path.join(tmpDir, "corp.pem");
-		await Bun.write(caPath, SAMPLE_PEM);
-		Bun.env.NODE_EXTRA_CA_CERTS = caPath;
+	it("carries the NODE_EXTRA_CA_CERTS bundle on the global fallback, never on an injected fetch", async () => {
+		await withTempDir(async dir => {
+			__resetExtraCaCache();
+			Bun.env.NODE_EXTRA_CA_CERTS = path.join(dir, "corp.pem");
+			await Bun.write(Bun.env.NODE_EXTRA_CA_CERTS, SAMPLE_PEM);
+			const global = listFetch([{ id: "some-model" }]);
+			globalThis.fetch = global.fetch as typeof globalThis.fetch;
+			expect(await discover()).toHaveLength(1);
+			expect(tlsOf(global.calls[0]?.init)?.ca).toContain(SAMPLE_PEM);
 
-		const inits: (RequestInit & { tls?: { ca?: string | string[] } })[] = [];
-		globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
-			inits.push((init ?? {}) as (typeof inits)[number]);
-			return new Response(MODELS_BODY, { status: 200, headers: { "Content-Type": "application/json" } });
-		}) as typeof globalThis.fetch;
-
-		// No `fetch` injected — the wrapped globalThis.fetch fallback must be used.
-		const models = await fetchOpenAICompatibleModels({
-			provider: "custom",
-			api: "openai-completions",
-			baseUrl: "https://gateway.corp.example/v1",
+			const injected = listFetch([{ id: "some-model" }]);
+			expect(await discover(injected.fetch)).toHaveLength(1);
+			expect(tlsOf(injected.calls[0]?.init)).toBeUndefined();
 		});
-
-		expect(models).not.toBeNull();
-		expect(models!.length).toBe(1);
-		expect(inits).toHaveLength(1);
-		expect(inits[0].tls?.ca).toContain(SAMPLE_PEM);
-	});
-
-	it("leaves a caller-injected fetch untouched", async () => {
-		const caPath = path.join(tmpDir, "corp.pem");
-		await Bun.write(caPath, SAMPLE_PEM);
-		Bun.env.NODE_EXTRA_CA_CERTS = caPath;
-
-		const inits: (RequestInit & { tls?: { ca?: string | string[] } })[] = [];
-		const injectedFetch = async (_input: string | URL | Request, init?: RequestInit) => {
-			inits.push((init ?? {}) as (typeof inits)[number]);
-			return new Response(MODELS_BODY, { status: 200, headers: { "Content-Type": "application/json" } });
-		};
-
-		const models = await fetchOpenAICompatibleModels({
-			provider: "custom",
-			api: "openai-completions",
-			baseUrl: "https://gateway.corp.example/v1",
-			fetch: injectedFetch,
-		});
-
-		expect(models).not.toBeNull();
-		expect(inits).toHaveLength(1);
-		expect(inits[0].tls).toBeUndefined();
-	});
-});
-
-// Built-in OpenAI-compatible provider managers call `fetchOpenAICompatibleModels`
-// with neither a `signal` nor a `timeoutMs`; a stalled `/models` endpoint must
-// not block the awaited discovery pass forever.
-describe("OpenAI-compatible discovery deadline", () => {
-	it("arms an abort deadline when the caller supplies neither signal nor timeoutMs", async () => {
-		let received: AbortSignal | null | undefined = null;
-		const capturingFetch: FetchImpl = async (_url, init) => {
-			received = init?.signal;
-			return new Response(JSON.stringify({ data: [{ id: "m1" }] }), {
-				status: 200,
-				headers: { "content-type": "application/json" },
-			});
-		};
-
-		const models = await fetchOpenAICompatibleModels({
-			api: "openai-completions",
-			provider: "custom",
-			baseUrl: "https://stall.example/v1",
-			fetch: capturingFetch,
-		});
-
-		expect(received).toBeInstanceOf(AbortSignal);
-		expect(models).not.toBeNull();
-		expect(models?.map(model => model.id)).toEqual(["m1"]);
-	});
-
-	it("resolves to null instead of hanging when the endpoint never responds", async () => {
-		// Honors the deadline signal by rejecting on abort; never resolves otherwise.
-		const stallingFetch: FetchImpl = (_url, init) => {
-			const { promise, reject } = Promise.withResolvers<Response>();
-			const signal = init?.signal;
-			signal?.addEventListener("abort", () => reject(signal.reason ?? new Error("aborted")));
-			return promise;
-		};
-
-		const models = await fetchOpenAICompatibleModels({
-			api: "openai-completions",
-			provider: "custom",
-			baseUrl: "https://stall.example/v1",
-			fetch: stallingFetch,
-			timeoutMs: 50,
-		});
-
-		expect(models).toBeNull();
 	});
 });

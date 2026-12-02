@@ -8,7 +8,7 @@ import type { Socket } from "bun";
 import type { Browser, Page, Target } from "puppeteer-core";
 import { throwIfAborted } from "../tool-errors";
 import { ToolError } from "../tool-errors";
-import { isPuppeteerTimeout } from "./launch";
+import { isPuppeteerTimeout, privateTargetId } from "./launch";
 
 const ATTACH_TARGET_SKIP_PATTERN =
 	/request[\s_-]?handler|devtools|background[\s_-]?(?:page|host)|service[\s_-]?worker/i;
@@ -614,6 +614,8 @@ export interface CdpTarget {
 	url: string;
 	/** Whether it is the active tab of its Chrome window; only the relay reports it. */
 	shown?: boolean;
+	/** The relay listing the page, when several run: one per Chrome profile with the omp extension. */
+	relay?: string;
 }
 
 /** The adoptable pages among CDP `/json` entries; malformed, discarded, and internal entries are skipped. */
@@ -651,6 +653,26 @@ export async function listCdpTargets(cdpUrl: string, signal?: AbortSignal): Prom
 	const entries = await fetchRelayEntries(cdpUrl, signal);
 	if (!entries) throw new ToolError(`The browser at ${cdpUrl} did not list its pages (GET /json failed).`);
 	return cdpTargets(entries);
+}
+
+/**
+ * The first relay in `cdpUrls` whose Chrome has an adoptable page matching `matcher` (a target id, a URL or a title
+ * substring, as `target` takes one), or null when none lists one. Discarded and internal pages do not count: the
+ * listing hides them, and a match there would send the open to a relay that then refuses the page. A relay that
+ * does not answer is passed over.
+ */
+export async function findRelayForTarget(
+	cdpUrls: readonly string[],
+	matcher: string,
+	signal?: AbortSignal,
+): Promise<string | null> {
+	const listings = await Promise.all(cdpUrls.map(cdpUrl => fetchRelayEntries(cdpUrl, signal)));
+	const index = listings.findIndex(entries =>
+		entries?.some(
+			entry => entry.type === "page" && isAdoptableRelayEntry(entry) && relayEntryMatches(entry, matcher),
+		),
+	);
+	return index < 0 ? null : (cdpUrls[index] ?? null);
 }
 
 function relayEntryMatches(entry: RelayJsonEntry, matcher: string): boolean {
@@ -773,21 +795,29 @@ export async function pickElectronTarget(browser: Browser, options: PickTargetOp
 		}
 		targets = browser.targets();
 	}
-	let hasUnreadablePage = false;
+	// A matcher names a tab by an id, URL or title that Chromium reports without attaching. Attach only the tabs it names,
+	// so an unrelated tab whose page never resolves can neither delay nor veto them. With no named tab, attach every page.
+	const matcher = options.matcher;
+	const pages = targets.filter(target => String(target.type()) === "page");
+	const exact = matcher ? pages.filter(target => privateTargetId(target) === matcher) : [];
+	const named = exact.length > 0 ? exact : matcher ? pages.filter(target => targetNamedBy(target, matcher)) : [];
+	const unreadableUrls: string[] = [];
 	const discoveredPages = await Promise.all(
-		targets.map(async target => {
+		(named.length > 0 ? named : targets).map(async target => {
 			if (String(target.type()) !== "page") return null;
 			const page = await attachPageWithTimeout(target, PAGE_ATTACH_TIMEOUT_MS, options.signal);
 			if (!page || !(await waitForMainFrame(page, FRAME_READY_TIMEOUT_MS, options.signal))) {
-				hasUnreadablePage = true;
+				unreadableUrls.push(target.url());
 				return null;
 			}
 			return page;
 		}),
 	);
 	const usablePages = discoveredPages.filter((page): page is Page => page !== null);
-	if (hasUnreadablePage && options.matcher) {
-		throw new ToolError("A browser tab is not ready; retry after it loads to avoid selecting a different tab");
+	if (unreadableUrls.length > 0 && matcher) {
+		throw new ToolError(
+			`A browser tab is not ready; retry after it loads to avoid selecting a different tab: ${unreadableUrls.join(", ")}`,
+		);
 	}
 	if (usablePages.length > 0) return pickPageFromList(usablePages, options);
 
@@ -796,6 +826,14 @@ export async function pickElectronTarget(browser: Browser, options: PickTargetOp
 		throw new ToolError("No page targets available on the attached browser");
 	}
 	return pickPageFromList(fallbackPages, options);
+}
+
+/** Whether `matcher` names a page by the id, URL or title Chromium reports for its target, without attaching to the page. */
+function targetNamedBy(target: Target, matcher: string): boolean {
+	// Puppeteer keeps the CDP target info private; without it, a title match needs the attached page.
+	const info = (target as Target & { _getTargetInfo?(): { title?: string } })._getTargetInfo?.();
+	const entry = { id: privateTargetId(target) ?? "", type: "page", title: info?.title ?? "", url: target.url() };
+	return relayEntryMatches(entry, matcher);
 }
 
 async function enrichPages(

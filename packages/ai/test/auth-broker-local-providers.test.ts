@@ -1,8 +1,5 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
 import {
 	AuthBrokerClient,
@@ -13,16 +10,18 @@ import {
 	startAuthBroker,
 } from "@oh-my-pi/pi-ai/auth-broker";
 import { registerOAuthProvider, unregisterOAuthProviders } from "@oh-my-pi/pi-ai/registry/oauth";
-import { removeWithRetries } from "../../utils/src/temp";
+import type { OAuthCredentials } from "@oh-my-pi/pi-ai/registry/oauth/types";
+import { TempDir } from "@oh-my-pi/pi-utils";
 
 const TOKEN = "test-bearer";
 const UNSERVED = "test-unserved-oauth";
 const SOURCE = "auth-broker-local-providers-test";
+const BROKER_OPTIONS = { bind: "127.0.0.1:0", bearerTokens: [TOKEN], disableRefresher: true };
+const LOGIN = { access: "access-1", refresh: "refresh-1", email: "me@x.io" };
 const loginCallbacks = { onAuth: () => {}, onPrompt: async () => "", onProgress: () => {} };
 
 describe("logins an auth broker stores but does not serve", () => {
-	let tempDir = "";
-	let brokerStore: SqliteAuthCredentialStore;
+	let temp: TempDir;
 	let brokerStorage: AuthStorage;
 	let handle: AuthBrokerServerHandle;
 
@@ -43,20 +42,19 @@ describe("logins an auth broker stores but does not serve", () => {
 		return new RemoteAuthCredentialStore({ client, initialSnapshot: snapshot.snapshot, streamSnapshots: false });
 	};
 
+	const openAgentDb = (options?: { encrypt: false }) => SqliteAuthCredentialStore.open(temp.join("agent.db"), options);
+
 	/** A client process: broker store plus this machine's agent.db, as discovery opens it. */
 	const openClient = async () => {
 		const storage = new AuthStorage(
-			new HybridAuthCredentialStore({
-				broker: await brokerClientStore(),
-				local: await SqliteAuthCredentialStore.open(path.join(tempDir, "agent.db")),
-			}),
+			new HybridAuthCredentialStore({ broker: await brokerClientStore(), local: await openAgentDb() }),
 		);
 		await storage.credentials.reload();
 		return storage;
 	};
 
 	const readAgentDb = async (provider: string) => {
-		const agentDb = await SqliteAuthCredentialStore.open(path.join(tempDir, "agent.db"));
+		const agentDb = await openAgentDb();
 		try {
 			return agentDb.listAuthCredentials(provider).map(row => row.credential);
 		} finally {
@@ -64,16 +62,22 @@ describe("logins an auth broker stores but does not serve", () => {
 		}
 	};
 
-	beforeEach(async () => {
-		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "auth-broker-local-providers-"));
-		brokerStore = new SqliteAuthCredentialStore(new Database(":memory:"));
-		brokerStorage = new AuthStorage(brokerStore);
-		handle = startAuthBroker({
-			storage: brokerStorage,
-			bind: "127.0.0.1:0",
-			bearerTokens: [TOKEN],
-			disableRefresher: true,
+	const registerUnserved = (
+		expiresIn: number,
+		extra: { refreshToken?: (credentials: OAuthCredentials) => Promise<OAuthCredentials> } = {},
+	) =>
+		registerOAuthProvider({
+			id: UNSERVED,
+			name: "Unserved test login",
+			sourceId: SOURCE,
+			login: async () => ({ ...LOGIN, expires: Date.now() + expiresIn }),
+			...extra,
 		});
+
+	beforeEach(async () => {
+		temp = await TempDir.create("@auth-broker-local-providers-");
+		brokerStorage = new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")));
+		handle = startAuthBroker({ storage: brokerStorage, ...BROKER_OPTIONS });
 	});
 
 	afterEach(async () => {
@@ -81,7 +85,7 @@ describe("logins an auth broker stores but does not serve", () => {
 		unregisterOAuthProviders(SOURCE);
 		await handle.close();
 		brokerStorage.close();
-		await removeWithRetries(tempDir);
+		await temp.remove();
 	});
 
 	test("a broker-only client fails the upload instead of reporting a login that vanishes", async () => {
@@ -89,12 +93,7 @@ describe("logins an auth broker stores but does not serve", () => {
 		const remote = await brokerClientStore();
 		try {
 			await expect(
-				remote.upsertAuthCredential(UNSERVED, {
-					type: "oauth",
-					access: "access",
-					refresh: "refresh",
-					expires: Date.now() + 3_600_000,
-				}),
+				remote.upsertAuthCredential(UNSERVED, { type: "oauth", ...LOGIN, expires: Date.now() + 3_600_000 }),
 			).rejects.toBeInstanceOf(AuthBrokerUnservedProviderError);
 			expect(remote.listAuthCredentials(UNSERVED)).toEqual([]);
 		} finally {
@@ -103,19 +102,14 @@ describe("logins an auth broker stores but does not serve", () => {
 	});
 
 	test("the login is kept in agent.db, survives a restart, and refreshes locally", async () => {
-		const refreshToken = vi.fn(async (_credentials: { refresh: string }) => ({
+		const refreshToken = vi.fn(async (credentials: OAuthCredentials) => ({
+			...credentials,
 			access: "access-2",
 			refresh: "refresh-2",
 			expires: Date.now() + 3_600_000,
 		}));
-		registerOAuthProvider({
-			id: UNSERVED,
-			name: "Unserved test login",
-			sourceId: SOURCE,
-			// Already expired, so the first request after the restart must refresh.
-			login: async () => ({ access: "access-1", refresh: "refresh-1", expires: Date.now() - 1, email: "me@x.io" }),
-			refreshToken,
-		});
+		// Already expired, so the first request after the restart must refresh.
+		registerUnserved(-1, { refreshToken });
 		await brokerStorage.credentials.set("anthropic", [{ type: "api_key", key: "sk-broker" }]);
 		stopServing();
 
@@ -126,8 +120,7 @@ describe("logins an auth broker stores but does not serve", () => {
 		const restarted = await openClient();
 		try {
 			expect(await restarted.keys.get(UNSERVED)).toBe("access-2");
-			expect(refreshToken).toHaveBeenCalledTimes(1);
-			expect(refreshToken.mock.calls[0]?.[0]).toMatchObject({ refresh: "refresh-1" });
+			expect(refreshToken.mock.calls).toEqual([[expect.objectContaining({ refresh: "refresh-1" })]]);
 			expect(await restarted.keys.get("anthropic")).toBe("sk-broker");
 		} finally {
 			restarted.close();
@@ -139,15 +132,14 @@ describe("logins an auth broker stores but does not serve", () => {
 
 	test("a full snapshot hides broker rows for empty local routes and adopts a peer's next route", async () => {
 		await brokerStorage.credentials.upsert("fixture-empty", { type: "api_key", key: "remote" });
-		const dbPath = path.join(tempDir, "agent.db");
-		const writer = await SqliteAuthCredentialStore.open(dbPath, { encrypt: false });
+		const writer = await openAgentDb({ encrypt: false });
 		const device = "fixture-device";
 		writer.markBrokerLocalProvider("fixture-empty");
 		writer.markBrokerLocalProvider(device);
 		await writer.saveApiKey(device, "local-device");
 		const store = new HybridAuthCredentialStore({
 			broker: await brokerClientStore(),
-			local: await SqliteAuthCredentialStore.open(dbPath, { encrypt: false }),
+			local: await openAgentDb({ encrypt: false }),
 		});
 		try {
 			const initial = store.listAuthCredentials();
@@ -167,17 +159,7 @@ describe("logins an auth broker stores but does not serve", () => {
 	});
 
 	test("logging out of the last local login sends the next login back to the broker", async () => {
-		registerOAuthProvider({
-			id: UNSERVED,
-			name: "Unserved test login",
-			sourceId: SOURCE,
-			login: async () => ({
-				access: "access",
-				refresh: "refresh",
-				expires: Date.now() + 3_600_000,
-				email: "me@x.io",
-			}),
-		});
+		registerUnserved(3_600_000);
 		const serving = stopServing();
 		const client = await openClient();
 		try {

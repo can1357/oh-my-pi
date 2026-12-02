@@ -2,7 +2,7 @@ import { describe, expect, it } from "bun:test";
 import type { FetchImpl } from "@oh-my-pi/pi-ai";
 import { streamGoogle } from "@oh-my-pi/pi-ai/providers/google";
 import type { AssistantMessageEvent, Context, Model } from "@oh-my-pi/pi-ai/types";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { modelFixture, userContext } from "./helpers/uai9";
 
 // Regression for #12784: the Gemini API (public and Vertex) has no
 // `minP`/`repetitionPenalty` fields in `generationConfig`, so
@@ -10,7 +10,7 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 // `400 Unknown name "repetitionPenalty" ... Cannot find field`. Supported
 // knobs (temperature/topP/topK/presencePenalty) must still be forwarded.
 
-const context: Context = { messages: [{ role: "user", content: "hi", timestamp: 1 }] };
+const context: Context = userContext("hi", 1);
 
 function sseStop(): Response {
 	const chunk = {
@@ -29,16 +29,13 @@ async function drain(stream: AsyncIterable<AssistantMessageEvent>): Promise<void
 	}
 }
 
-const geminiModel: Model<"google-generative-ai"> = buildModel({
+const geminiModel: Model<"google-generative-ai"> = modelFixture({
 	id: "gemini-3-flash",
 	name: "Gemini 3 Flash",
 	api: "google-generative-ai",
 	provider: "google",
 	baseUrl: "https://generativelanguage.googleapis.com/v1beta",
 	reasoning: true,
-	input: ["text"],
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-	contextWindow: 200_000,
 	maxTokens: 32_000,
 });
 

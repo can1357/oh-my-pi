@@ -21,45 +21,40 @@ interface HostFixture {
 	viewUrl: string;
 }
 
-const ALPHA: HostFixture = {
-	snapshot: {
-		instanceId: "host-alpha",
-		generation: 2,
-		pid: process.pid,
-		sessionId: "sess-alpha",
-		sessionName: "Alpha Session",
-		cwd: "/tmp/work/alpha",
-		model: { provider: "test", id: "alpha-model" },
-		startedAt: 1_700_000_000_000,
-		participants: 3,
-		relayConnected: true,
-		inputRequired: true,
-		busy: true,
-		access: "control",
-	},
-	controlUrl: "https://collab.test/#alpha-CONTROL-url",
-	viewUrl: "https://collab.test/#alpha-VIEW-url",
-};
+function host(name: string, fields: Partial<CollabHostSnapshot>): HostFixture {
+	return {
+		snapshot: {
+			instanceId: `host-${name}`,
+			generation: 1,
+			pid: process.pid,
+			sessionId: `sess-${name}`,
+			sessionName: null,
+			cwd: `/tmp/work/${name}`,
+			model: null,
+			startedAt: 1_700_000_000_000,
+			participants: 1,
+			relayConnected: false,
+			inputRequired: false,
+			busy: false,
+			access: "view",
+			...fields,
+		},
+		controlUrl: `https://collab.test/#${name}-CONTROL-url`,
+		viewUrl: `https://collab.test/#${name}-VIEW-url`,
+	};
+}
 
-const BRAVO: HostFixture = {
-	snapshot: {
-		instanceId: "host-bravo",
-		generation: 7,
-		pid: process.pid,
-		sessionId: "sess-bravo",
-		sessionName: null,
-		cwd: "/tmp/work/bravo",
-		model: null,
-		startedAt: 1_700_000_100_000,
-		participants: 1,
-		relayConnected: false,
-		inputRequired: false,
-		busy: false,
-		access: "view",
-	},
-	controlUrl: "https://collab.test/#bravo-CONTROL-url",
-	viewUrl: "https://collab.test/#bravo-VIEW-url",
-};
+const ALPHA = host("alpha", {
+	generation: 2,
+	sessionName: "Alpha Session",
+	model: { provider: "test", id: "alpha-model" },
+	participants: 3,
+	relayConnected: true,
+	inputRequired: true,
+	busy: true,
+	access: "control",
+});
+const BRAVO = host("bravo", { generation: 7, startedAt: 1_700_000_100_000 });
 
 const publications: CollabHostPublication[] = [];
 const tmpDirs: string[] = [];
@@ -83,36 +78,42 @@ async function publish(dir: string, fixture: HostFixture): Promise<void> {
 	publications.push(pub);
 }
 
-interface Collector {
-	print: (line: string) => void;
-	plain: () => string;
-	calls: string[];
-}
-
-function collector(): Collector {
+/** Runs `omp collab <argv>` through parsing and the real handlers with the registry in `dir`; returns printed lines. */
+async function runCommand(argv: string[], dir: string): Promise<string[]> {
 	const calls: string[] = [];
-	return {
-		print: line => calls.push(line),
-		plain: () => Bun.stripANSI(calls.join("\n")),
-		calls,
+	const print = (line: string) => {
+		calls.push(line);
 	};
-}
-
-/** Exercise parsing and real handlers while keeping registry and output isolated. */
-async function runCommand(argv: string[], dir: string, out: Collector): Promise<void> {
 	const list = collabCli.runCollabListCommand;
 	const link = collabCli.runCollabLinkCommand;
 	const listSpy = spyOn(collabCli, "runCollabListCommand").mockImplementation(args =>
-		list({ ...args, registry: { dir } }, out.print),
+		list({ ...args, registry: { dir } }, print),
 	);
 	const linkSpy = spyOn(collabCli, "runCollabLinkCommand").mockImplementation(args =>
-		link({ ...args, registry: { dir } }, out.print),
+		link({ ...args, registry: { dir } }, print),
 	);
 	try {
 		await new Collab(argv, CONFIG).run();
 	} finally {
 		listSpy.mockRestore();
 		linkSpy.mockRestore();
+	}
+	return calls;
+}
+
+/** A registry dir publishing `fixtures`. */
+async function registryWith(...fixtures: HostFixture[]): Promise<string> {
+	const dir = await makeTmpDir();
+	for (const fixture of fixtures) await publish(dir, fixture);
+	return dir;
+}
+
+const plain = (calls: string[]) => Bun.stripANSI(calls.join("\n"));
+
+function expectNoUrls(text: string): void {
+	for (const fixture of [ALPHA, BRAVO]) {
+		expect(text).not.toContain(fixture.controlUrl);
+		expect(text).not.toContain(fixture.viewUrl);
 	}
 }
 
@@ -126,126 +127,76 @@ afterEach(async () => {
 
 describe("Collab CLI", () => {
 	it("reports no active hosts against an empty registry", async () => {
-		const dir = await makeTmpDir();
-		const out = collector();
-		await runCommand(["list"], dir, out);
-
-		expect(out.plain()).toBe("No active Collab hosts.");
+		expect(plain(await runCommand(["list"], await makeTmpDir()))).toBe("No active Collab hosts.");
 	});
 
 	it("lists host identities, sessions, generations and attention state without either capability", async () => {
-		const dir = await makeTmpDir();
-		await publish(dir, BRAVO);
-		await publish(dir, ALPHA);
-		const out = collector();
-		await runCommand(["list"], dir, out);
+		const text = plain(await runCommand(["list"], await registryWith(BRAVO, ALPHA)));
 
-		const text = out.plain();
-		expect(text).toContain("2 active Collab hosts");
-		expect(text).toContain("host-alpha  Alpha Session (sess-alpha)  /tmp/work/alpha");
-		expect(text).toContain("host-bravo  sess-bravo  /tmp/work/bravo");
-		expect(text).toContain(`pid ${process.pid}`);
-		expect(text).toContain("gen 2 · test/alpha-model");
-		expect(text).toContain("gen 7 · no model");
-		expect(text).toContain("2 guests · control · relay connected · input required · working");
-		expect(text).toContain("0 guests · view · relay reconnecting · idle");
-		expect(text.indexOf(ALPHA.snapshot.instanceId)).toBeLessThan(text.indexOf(BRAVO.snapshot.instanceId));
-		for (const fixture of [ALPHA, BRAVO]) {
-			expect(text).not.toContain(fixture.controlUrl);
-			expect(text).not.toContain(fixture.viewUrl);
+		for (const fragment of [
+			"2 active Collab hosts",
+			"host-alpha  Alpha Session (sess-alpha)  /tmp/work/alpha",
+			"host-bravo  sess-bravo  /tmp/work/bravo",
+			`pid ${process.pid}`,
+			"gen 2 · test/alpha-model",
+			"gen 7 · no model",
+			"2 guests · control · relay connected · input required · working",
+			"0 guests · view · relay reconnecting · idle",
+		]) {
+			expect(text).toContain(fragment);
 		}
+		expect(text.indexOf(ALPHA.snapshot.instanceId)).toBeLessThan(text.indexOf(BRAVO.snapshot.instanceId));
+		expectNoUrls(text);
 	});
 
 	it("renders no activity token for a host that does not report busy", async () => {
-		const dir = await makeTmpDir();
-		const legacy: HostFixture = {
-			snapshot: { ...BRAVO.snapshot, instanceId: "host-charlie", sessionId: "sess-charlie", busy: null },
-			controlUrl: "https://collab.test/#charlie-CONTROL-url",
-			viewUrl: "https://collab.test/#charlie-VIEW-url",
-		};
-		await publish(dir, legacy);
-		const out = collector();
-		await runCommand(["list"], dir, out);
-
-		const text = out.plain();
+		const text = plain(await runCommand(["list"], await registryWith(host("charlie", { busy: null }))));
 		expect(text).toContain("host-charlie");
 		// An older host reports nothing, and the row guesses nothing.
 		expect(text).not.toMatch(/working|idle/);
 	});
 
 	it("emits repeatable, two-space metadata-only JSON for list and the default action with -j", async () => {
-		const dir = await makeTmpDir();
-		await publish(dir, BRAVO);
-		await publish(dir, ALPHA);
-		const out = collector();
-		await runCommand(["list", "--json"], dir, out);
+		const dir = await registryWith(BRAVO, ALPHA);
+		const text = plain(await runCommand(["list", "--json"], dir));
 
-		const expected = { version: COLLAB_REGISTRY_VERSION, hosts: [ALPHA.snapshot, BRAVO.snapshot] };
-		expect(out.plain()).toBe(JSON.stringify(expected, null, 2));
-		for (const fixture of [ALPHA, BRAVO]) {
-			expect(out.plain()).not.toContain(fixture.controlUrl);
-			expect(out.plain()).not.toContain(fixture.viewUrl);
-		}
-		const again = collector();
-		await runCommand(["-j"], dir, again);
-		expect(again.plain()).toBe(out.plain());
-	});
-
-	it("prints only the control URL when linking by instance ID", async () => {
-		const dir = await makeTmpDir();
-		await publish(dir, ALPHA);
-		const out = collector();
-		await runCommand(["link", ALPHA.snapshot.instanceId], dir, out);
-
-		expect(out.calls).toEqual([ALPHA.controlUrl]);
-	});
-
-	it("prints only the view URL when --view is requested", async () => {
-		const dir = await makeTmpDir();
-		await publish(dir, ALPHA);
-		const out = collector();
-		await runCommand(["link", ALPHA.snapshot.instanceId, "--view"], dir, out);
-
-		expect(out.calls).toEqual([ALPHA.viewUrl]);
-		expect(out.plain()).not.toContain(ALPHA.controlUrl);
-	});
-
-	it("emits a versioned link JSON response with identity, generation and access", async () => {
-		const dir = await makeTmpDir();
-		await publish(dir, ALPHA);
-		const out = collector();
-		await runCommand(["link", ALPHA.snapshot.instanceId, "-j"], dir, out);
-
-		expect(out.plain()).toBe(
-			JSON.stringify(
-				{
-					version: COLLAB_REGISTRY_VERSION,
-					instanceId: ALPHA.snapshot.instanceId,
-					generation: ALPHA.snapshot.generation,
-					access: "control",
-					url: ALPHA.controlUrl,
-				},
-				null,
-				2,
-			),
+		expect(text).toBe(
+			JSON.stringify({ version: COLLAB_REGISTRY_VERSION, hosts: [ALPHA.snapshot, BRAVO.snapshot] }, null, 2),
 		);
+		expectNoUrls(text);
+		expect(plain(await runCommand(["-j"], dir))).toBe(text);
 	});
 
-	it("accepts a unique PID selector", async () => {
-		const dir = await makeTmpDir();
-		await publish(dir, ALPHA);
-		const out = collector();
-		await runCommand(["link", String(process.pid)], dir, out);
-
-		expect(out.calls).toEqual([ALPHA.controlUrl]);
+	it.each([
+		[[ALPHA.snapshot.instanceId], [ALPHA.controlUrl]],
+		[[ALPHA.snapshot.instanceId, "--view"], [ALPHA.viewUrl]],
+		// A unique PID selects the host too.
+		[[String(process.pid)], [ALPHA.controlUrl]],
+		[
+			[ALPHA.snapshot.instanceId, "-j"],
+			[
+				JSON.stringify(
+					{
+						version: COLLAB_REGISTRY_VERSION,
+						instanceId: "host-alpha",
+						generation: 2,
+						access: "control",
+						url: ALPHA.controlUrl,
+					},
+					null,
+					2,
+				),
+			],
+		],
+	])("link %j prints exactly the requested link", async (args, expected) => {
+		expect(await runCommand(["link", ...args], await registryWith(ALPHA))).toEqual(expected);
 	});
 
 	it.each([
 		{ code: "not_found", selector: "missing-host", fixtures: [] },
 		{ code: "ambiguous", selector: String(process.pid), fixtures: [ALPHA, BRAVO] },
 	])("surfaces $code as a nonzero failure with the registry message and no URL or stack", async testCase => {
-		const dir = await makeTmpDir();
-		for (const fixture of testCase.fixtures) await publish(dir, fixture);
+		const dir = await registryWith(...testCase.fixtures);
 		const error = await resolveCollabHostLink(testCase.selector, "control", { dir }).catch((error: unknown) => error);
 		if (!(error instanceof CollabLinkError)) throw new Error("expected a registry selection failure");
 		expect(error.code).toBe(testCase.code);
@@ -255,24 +206,19 @@ describe("Collab CLI", () => {
 			return true;
 		});
 		const previousExitCode = process.exitCode;
-		const out = collector();
 		try {
-			await runCommand(["link", testCase.selector, "--json"], dir, out);
+			expect(await runCommand(["link", testCase.selector, "--json"], dir)).toEqual([]);
 			expect(process.exitCode).toBe(1);
 			expect(errors.join("")).toBe(`error: ${error.message}\n`);
-			expect(out.calls).toEqual([]);
-			for (const fixture of [ALPHA, BRAVO]) {
-				expect(errors.join("")).not.toContain(fixture.controlUrl);
-				expect(errors.join("")).not.toContain(fixture.viewUrl);
-			}
+			expectNoUrls(errors.join(""));
 		} finally {
 			process.exitCode = previousExitCode ?? 0;
 		}
 	});
 
-	const usageRejections: string[][] = [["list", "--view"], ["list", "extra"], ["link"], ["link", "a", "b"]];
-	for (const argv of usageRejections) {
-		it(`rejects ${JSON.stringify(argv)} through the usage path before invoking the registry`, async () => {
+	it.each<[string[]]>([[["list", "--view"]], [["list", "extra"]], [["link"]], [["link", "a", "b"]]])(
+		"rejects %j through the usage path before invoking the registry",
+		async argv => {
 			const unexpected = new Error("registry must not be invoked for invalid usage");
 			const listSpy = spyOn(registry, "listCollabHosts").mockRejectedValue(unexpected);
 			const linkSpy = spyOn(registry, "resolveCollabHostLink").mockRejectedValue(unexpected);
@@ -280,6 +226,6 @@ describe("Collab CLI", () => {
 			await expect(new Collab(argv, CONFIG).run()).rejects.toBeInstanceOf(CliUsageError);
 			expect(listSpy).not.toHaveBeenCalled();
 			expect(linkSpy).not.toHaveBeenCalled();
-		});
-	}
+		},
+	);
 });

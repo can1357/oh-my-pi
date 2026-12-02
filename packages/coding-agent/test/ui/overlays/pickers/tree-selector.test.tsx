@@ -1,11 +1,8 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import { expect, test } from "bun:test";
-import { createRoot, resolveChildren } from "@oh-my-pi/pi-tui";
-import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
-import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
-import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import type { SessionMessageEntry } from "../../../../src/session/session-entries";
 import { TreeSelector, type TreeSelectorNode } from "../../../../src/ui/overlays/pickers/tree-selector";
+import { withPainted } from "../../../helpers/codingagen-11";
 import { pickerSuite } from "./harness";
 
 function userNode(id: string, parentId: string | null, text: string, timestamp: number): TreeSelectorNode {
@@ -46,45 +43,26 @@ function build(): { roots: TreeSelectorNode[]; leaf: string } {
 
 const noop = (): void => {};
 
+const tree = (roots: TreeSelectorNode[], leaf: string) => () => (
+	<TreeSelector roots={roots} currentLeafId={leaf} terminalHeight={30} onSelect={noop} onCancel={noop} />
+);
+
 test("the ASCII tree paints fork guides and active-path bullets", () => {
-	createRoot(dispose => {
-		const { roots, leaf } = build();
-		try {
-			const [node] = resolveChildren(
-				<TreeSelector roots={roots} currentLeafId={leaf} terminalHeight={30} onSelect={noop} onCancel={noop} />,
-			)();
-			const theme = loadThemeSync("dark", { symbolPreset: "ascii" });
-			const rows = paintNode(staticEnvironment(theme), node!, 120).rows.map(stripEscapes);
-			expect(rows.find(row => row.includes("branch one"))).toContain("'- [mark] user: branch one");
-			expect(rows.find(row => row.includes("branch two"))).toContain("|- * user: branch two");
-		} finally {
-			dispose();
-		}
-	});
+	const { roots, leaf } = build();
+	const rows = withPainted(tree(roots, leaf), paint => paint(120), { ascii: true });
+	expect(rows.find(row => row.includes("branch one"))).toContain("'- [mark] user: branch one");
+	expect(rows.find(row => row.includes("branch two"))).toContain("|- * user: branch two");
 });
 
 test("a session thousands of entries deep opens on its newest entry", () => {
 	// The rows were built recursively, one stack frame per entry: long sessions overflowed the stack.
 	const depth = 20_000;
-	const nodes = Array.from({ length: depth }, (_, i) => userNode(`e${i}`, i === 0 ? null : `e${i - 1}`, `prompt ${i}`, i));
+	const nodes = Array.from({ length: depth }, (_, i) =>
+		userNode(`e${i}`, i === 0 ? null : `e${i - 1}`, `prompt ${i}`, i),
+	);
 	for (let i = 1; i < depth; i++) nodes[i - 1]!.children.push(nodes[i]!);
-	createRoot(dispose => {
-		try {
-			const [node] = resolveChildren(
-				<TreeSelector
-					roots={[nodes[0]!]}
-					currentLeafId={`e${depth - 1}`}
-					terminalHeight={30}
-					onSelect={noop}
-					onCancel={noop}
-				/>,
-			)();
-			const rows = paintNode(staticEnvironment(loadThemeSync("dark")), node!, 120).rows.map(stripEscapes);
-			expect(rows.some(row => row.includes(`› • user: prompt ${depth - 1}`))).toBe(true);
-		} finally {
-			dispose();
-		}
-	});
+	const rows = withPainted(tree([nodes[0]!], `e${depth - 1}`), paint => paint(120));
+	expect(rows.some(row => row.includes(`› • user: prompt ${depth - 1}`))).toBe(true);
 });
 
 pickerSuite({

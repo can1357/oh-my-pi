@@ -1,21 +1,17 @@
-import { describe, expect, test } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
+import { expect, test } from "bun:test";
 import { clearAwsCredentialCache } from "@oh-my-pi/pi-ai/providers/aws-credentials";
 import type { BedrockMantleOptions } from "@oh-my-pi/pi-ai/providers/bedrock-mantle";
 import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry";
 import { stream, streamSimple } from "@oh-my-pi/pi-ai/stream";
-import type { Context, FetchImpl, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai/types";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { removeWithRetries } from "../../utils/src/temp";
+import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { withEnv } from "./helpers";
+import { captureRequests, testModel, userMessage } from "./helpers/uai7";
 
-const mantleModel: Model<"openai-responses"> = buildModel({
+const provider = "bedrock-mantle";
+const model = testModel({
 	id: "openai.gpt-5.6-sol",
-	name: "GPT-5.6 Sol",
 	api: "openai-responses",
-	provider: "bedrock-mantle",
+	provider,
 	baseUrl: "https://bedrock-mantle.{region}.api.aws/openai/v1",
 	reasoning: true,
 	input: ["text", "image"],
@@ -23,8 +19,7 @@ const mantleModel: Model<"openai-responses"> = buildModel({
 	contextWindow: 272_000,
 	maxTokens: 128_000,
 });
-
-const context: Context = { messages: [{ role: "user", content: "Say hello", timestamp: 0 }] };
+const context = { messages: [userMessage("Say hello")] };
 const cleanAwsEnv = {
 	AWS_BEARER_TOKEN_BEDROCK: undefined,
 	AWS_ACCESS_KEY_ID: undefined,
@@ -39,208 +34,125 @@ const cleanAwsEnv = {
 	AWS_DEFAULT_REGION: undefined,
 	AWS_EC2_METADATA_DISABLED: "true",
 };
+const sigV4 = { AWS_ACCESS_KEY_ID: "AKIDEXAMPLE", AWS_SECRET_ACCESS_KEY: "example-secret" };
+const bearer = { AWS_BEARER_TOKEN_BEDROCK: "test-token" };
+const rejected = () => new Response("captured", { status: 418 });
+const endpoint = (region: string) => `https://bedrock-mantle.${region}.api.aws/openai/v1`;
 
-interface Capture {
-	url?: string;
-	authorization?: string | null;
-	securityToken?: string | null;
-	body?: RequestInit["body"];
-}
-
-function captureFetch(capture: Capture): FetchImpl {
-	return Object.assign(
-		async (input: string | URL | Request, init?: RequestInit) => {
-			capture.url = String(input instanceof Request ? input.url : input);
-			const headers = new Headers(input instanceof Request ? input.headers : init?.headers);
-			capture.authorization = headers.get("authorization");
-			capture.securityToken = headers.get("x-amz-security-token");
-			capture.body = init?.body;
-			return new Response("captured", { status: 418 });
-		},
-		{ preconnect: fetch.preconnect },
-	);
-}
-
-async function runDirect(
-	env: Record<string, string | undefined>,
-	options: BedrockMantleOptions = {},
-): Promise<Capture> {
-	const capture: Capture = {};
-	await withEnv({ ...cleanAwsEnv, ...env }, async () => {
+function withAws(env: Record<string, string | undefined>, run: () => Promise<void>) {
+	return withEnv({ ...cleanAwsEnv, ...env }, async () => {
 		clearAwsCredentialCache();
-		await stream(mantleModel, context, { ...options, fetch: captureFetch(capture), maxTokens: 16 }).result();
-	});
-	return capture;
-}
-
-describe("Bedrock Mantle authentication", () => {
-	test("uses the configured region and Bedrock bearer token", async () => {
-		const capture = await runDirect({
-			AWS_BEARER_TOKEN_BEDROCK: "test-token",
-			AWS_REGION: "us-east-2",
-		});
-		expect(capture.url).toStartWith("https://bedrock-mantle.us-east-2.api.aws/openai/v1/responses");
-		expect(capture.authorization).toBe("Bearer test-token");
-	});
-
-	test("uses the selected profile region when environment regions are absent", async () => {
-		const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "bedrock-mantle-region-"));
 		try {
-			const configPath = path.join(tmp, "config");
-			await Bun.write(configPath, "[profile regional]\nregion = eu-west-2\n");
-			const capture = await runDirect({
-				AWS_BEARER_TOKEN_BEDROCK: "test-token",
-				AWS_PROFILE: "regional",
-				AWS_CONFIG_FILE: configPath,
-				AWS_SHARED_CREDENTIALS_FILE: path.join(tmp, "missing-credentials"),
-			});
-			expect(capture.url).toStartWith("https://bedrock-mantle.eu-west-2.api.aws/openai/v1/responses");
+			await run();
 		} finally {
-			await removeWithRetries(tmp);
+			clearAwsCredentialCache();
 		}
 	});
+}
 
-	test("prepares bearer-authenticated model discovery", async () => {
-		const capture: Capture = {};
-		await withEnv(
-			{
-				...cleanAwsEnv,
-				AWS_BEARER_TOKEN_BEDROCK: "discovery-token",
-				AWS_REGION: "eu-west-2",
-			},
-			async () => {
-				const config = getProviderDefinition("bedrock-mantle")?.prepareModelDiscovery?.({
-					fetch: captureFetch(capture),
-				});
-				expect(config?.authenticated).toBeTrue();
-				expect(config?.baseUrl).toBe("https://bedrock-mantle.eu-west-2.api.aws/openai/v1");
-				await config?.fetch?.("https://bedrock-mantle.eu-west-2.api.aws/v1/models", { method: "GET" });
-			},
-		);
-		expect(capture.authorization).toBe("Bearer discovery-token");
-		expect(capture.body).toBeUndefined();
+async function direct(env: Record<string, string | undefined>, options: BedrockMantleOptions = {}) {
+	const { fetch, requests } = captureRequests(rejected);
+	await withAws(env, async () => {
+		await stream(model, context, { ...options, fetch, maxTokens: 16 }).result();
 	});
+	expect(requests).toHaveLength(1);
+	return requests[0]!;
+}
 
-	test("does not enable account-scoped discovery for SigV4-only credentials", async () => {
-		await withEnv(
-			{
-				...cleanAwsEnv,
-				AWS_ACCESS_KEY_ID: "AKIADISCOVERY",
-				AWS_SECRET_ACCESS_KEY: "discovery-secret",
-				AWS_REGION: "eu-west-2",
-			},
-			async () => {
-				const config = getProviderDefinition("bedrock-mantle")?.prepareModelDiscovery?.({});
-				expect(config?.authenticated).toBeFalse();
-				expect(config?.baseUrl).toBeUndefined();
-			},
-		);
+test("uses the configured region and Bedrock bearer token", async () => {
+	const { url, headers } = await direct({ ...bearer, AWS_REGION: "us-east-2" });
+	expect(url).toStartWith(`${endpoint("us-east-2")}/responses`);
+	expect(headers.get("authorization")).toBe("Bearer test-token");
+});
+
+test("uses the selected profile region when environment regions are absent", async () => {
+	await using dir = await TempDir.create("@bedrock-mantle-region-");
+	const config = dir.join("config");
+	await Bun.write(config, "[profile regional]\nregion = eu-west-2\n");
+	const { url } = await direct({
+		...bearer,
+		AWS_PROFILE: "regional",
+		AWS_CONFIG_FILE: config,
+		AWS_SHARED_CREDENTIALS_FILE: dir.join("missing-credentials"),
 	});
+	expect(url).toStartWith(`${endpoint("eu-west-2")}/responses`);
+});
 
-	test("SigV4-signs with the standard AWS credential chain", async () => {
-		const capture = await runDirect({
-			AWS_ACCESS_KEY_ID: "AKIAIOSFODNN7EXAMPLE",
-			AWS_SECRET_ACCESS_KEY: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
-			AWS_SESSION_TOKEN: "test-session-token",
-			AWS_REGION: "us-west-2",
-		});
-		expect(capture.url).toStartWith("https://bedrock-mantle.us-west-2.api.aws/openai/v1/responses");
-		expect(capture.authorization).toContain("/us-west-2/bedrock-mantle/aws4_request");
-		expect(capture.securityToken).toBe("test-session-token");
+test.each([
+	["bearer token", bearer, true],
+	["SigV4-only credentials", sigV4, false],
+] as const)("gates account discovery for %s", async (_name, credentials, authenticated) => {
+	const { fetch, requests } = captureRequests(rejected);
+	await withAws({ ...credentials, AWS_REGION: "eu-west-2" }, async () => {
+		const config = getProviderDefinition(provider)?.prepareModelDiscovery?.({ fetch });
+		expect(config?.authenticated).toBe(authenticated);
+		expect(config?.baseUrl).toBe(authenticated ? endpoint("eu-west-2") : undefined);
+		if (authenticated) await config?.fetch?.("https://bedrock-mantle.eu-west-2.api.aws/v1/models", { method: "GET" });
 	});
+	if (authenticated) {
+		expect(requests[0]?.headers.get("authorization")).toBe("Bearer test-token");
+		expect(requests[0]?.body).toBeUndefined();
+	}
+});
 
-	test("invalidates cached SigV4 credentials after an authentication rejection", async () => {
-		const authorizations: string[] = [];
-		const rejectingFetch: FetchImpl = Object.assign(
-			async (input: string | URL | Request, init?: RequestInit) => {
-				const headers = new Headers(input instanceof Request ? input.headers : init?.headers);
-				authorizations.push(headers.get("authorization") ?? "");
-				return new Response("rejected", { status: 403 });
-			},
-			{ preconnect: fetch.preconnect },
-		);
-		await withEnv(
-			{
-				...cleanAwsEnv,
-				AWS_ACCESS_KEY_ID: "AKIAFIRST",
-				AWS_SECRET_ACCESS_KEY: "first-secret",
-				AWS_REGION: "us-west-2",
-			},
-			async () => {
-				clearAwsCredentialCache();
-				await stream(mantleModel, context, { fetch: rejectingFetch, maxTokens: 16 }).result();
-				Bun.env.AWS_ACCESS_KEY_ID = "AKIASECOND";
-				Bun.env.AWS_SECRET_ACCESS_KEY = "second-secret";
-				await stream(mantleModel, context, { fetch: rejectingFetch, maxTokens: 16 }).result();
-			},
-		);
-		expect(authorizations).toHaveLength(2);
-		expect(authorizations[0]).toContain("Credential=AKIAFIRST/");
-		expect(authorizations[1]).toContain("Credential=AKIASECOND/");
+test("SigV4-signs with the standard AWS credential chain and its session token", async () => {
+	const { url, headers } = await direct({
+		...sigV4,
+		AWS_SESSION_TOKEN: "test-session-token",
+		AWS_REGION: "us-west-2",
 	});
+	expect(url).toStartWith(`${endpoint("us-west-2")}/responses`);
+	expect(headers.get("authorization")).toContain("/us-west-2/bedrock-mantle/aws4_request");
+	expect(headers.get("x-amz-security-token")).toBe("test-session-token");
+});
 
-	test("streamSimple preserves AWS options and resolver-supplied keys", async () => {
-		const capture: Capture = {};
-		let resolverCalls = 0;
-		const options: SimpleStreamOptions = {
-			apiKey: async () => {
-				resolverCalls++;
-				return "resolved-token";
-			},
-			providerOptions: {
-				region: "us-east-2",
-				profile: "ignored-for-bearer",
-			},
-			fetch: captureFetch(capture),
-			maxTokens: 16,
-		};
-		await withEnv(cleanAwsEnv, async () => {
-			await streamSimple(mantleModel, context, options).result();
-		});
-		expect(resolverCalls).toBe(1);
-		expect(capture.url).toStartWith("https://bedrock-mantle.us-east-2.api.aws/openai/v1/responses");
-		expect(capture.authorization).toBe("Bearer resolved-token");
-	});
+test("invalidates cached SigV4 credentials after an authentication rejection", async () => {
+	const { fetch, requests } = captureRequests(() => new Response("rejected", { status: 403 }));
+	await withAws(
+		{ AWS_ACCESS_KEY_ID: "AKIAFIRST", AWS_SECRET_ACCESS_KEY: "first-secret", AWS_REGION: "us-west-2" },
+		async () => {
+			const options = { fetch, maxTokens: 16 };
+			await stream(model, context, options).result();
+			Bun.env.AWS_ACCESS_KEY_ID = "AKIASECOND";
+			Bun.env.AWS_SECRET_ACCESS_KEY = "second-secret";
+			await stream(model, context, options).result();
+		},
+	);
+	expect(requests.map(request => request.headers.get("authorization"))).toEqual([
+		expect.stringContaining("Credential=AKIAFIRST/"),
+		expect.stringContaining("Credential=AKIASECOND/"),
+	]);
+});
 
-	test("streamSimple falls back to SigV4 when its optional key resolver is empty", async () => {
-		const capture: Capture = {};
-		let resolverCalls = 0;
-		await withEnv(
-			{
-				...cleanAwsEnv,
-				AWS_ACCESS_KEY_ID: "AKIAIOSFODNN7EXAMPLE",
-				AWS_SECRET_ACCESS_KEY: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
-				AWS_REGION: "us-east-2",
-			},
-			async () => {
-				await streamSimple(mantleModel, context, {
-					apiKey: async () => {
-						resolverCalls++;
-						return undefined;
-					},
-					fetch: captureFetch(capture),
-					maxTokens: 16,
-				}).result();
-			},
-		);
-		expect(resolverCalls).toBe(1);
-		expect(capture.authorization).toContain("/us-east-2/bedrock-mantle/aws4_request");
-	});
-
-	test("pi-native transport wins over local Mantle authentication", async () => {
-		const capture: Capture = {};
-		const gatewayModel = {
-			...mantleModel,
-			baseUrl: "http://gateway.internal",
-			transport: "pi-native" as const,
-		};
-		await expect(
-			streamSimple(gatewayModel, context, {
-				apiKey: "gateway-token",
-				fetch: captureFetch(capture),
+test.each(["resolved-token", undefined])(
+	"honors streamSimple's optional key resolver (%j) and AWS options",
+	async token => {
+		const { fetch, requests } = captureRequests(rejected);
+		let calls = 0;
+		await withAws(token ? {} : sigV4, async () => {
+			await streamSimple(model, context, {
+				apiKey: async () => {
+					calls++;
+					return token;
+				},
+				providerOptions: { region: "us-east-2", ...(token ? { profile: "ignored-for-bearer" } : {}) },
+				fetch,
 				maxTokens: 16,
-			}).result(),
-		).rejects.toThrow("auth-gateway 418");
-		expect(capture.url).toBe("http://gateway.internal/v1/pi/stream");
-	});
+			}).result();
+		});
+		expect(calls).toBe(1);
+		expect(requests[0]?.url).toStartWith(`${endpoint("us-east-2")}/responses`);
+		const auth = requests[0]?.headers.get("authorization");
+		if (token) expect(auth).toBe(`Bearer ${token}`);
+		else expect(auth).toContain("/us-east-2/bedrock-mantle/aws4_request");
+	},
+);
+
+test("pi-native transport wins over local Mantle authentication", async () => {
+	const { fetch, requests } = captureRequests(rejected);
+	const gatewayModel = { ...model, baseUrl: "http://gateway.internal", transport: "pi-native" as const };
+	await expect(
+		streamSimple(gatewayModel, context, { apiKey: "gateway-token", fetch, maxTokens: 16 }).result(),
+	).rejects.toThrow("auth-gateway 418");
+	expect(requests[0]?.url).toBe("http://gateway.internal/v1/pi/stream");
 });
