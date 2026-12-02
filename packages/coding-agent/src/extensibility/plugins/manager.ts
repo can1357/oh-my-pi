@@ -343,12 +343,12 @@ export class PluginManager {
 							packageName = pkg.name;
 						}
 					} catch (err) {
+						// An unreadable manifest keeps the id's name, so its runtime link still resolves to the plugin.
 						if (!isEnoent(err)) {
 							logger.debug("Failed to inspect marketplace plugin package path", {
 								path: entry.installPath,
 								error: String(err),
 							});
-							return;
 						}
 					}
 
@@ -1142,7 +1142,12 @@ export class PluginManager {
 					}
 					continue;
 				}
-				throw err;
+				checks.push({
+					name: `plugin:${name}`,
+					status: "error",
+					message: `Cannot read package.json: ${err instanceof Error ? err.message : String(err)}`,
+				});
+				continue;
 			}
 			// Config-only entries are live local links whose source version may
 			// change without relinking; drift only applies to managed dependencies.
@@ -1250,9 +1255,19 @@ export class PluginManager {
 					checkedInstallPaths.add(entry.installPath);
 					const isInstalled = (dependency: string) =>
 						fs.existsSync(path.join(entry.installPath, "node_modules", dependency));
-					const missing = (await readDeclaredDependencies(entry.installPath)).filter(
-						dependency => !isInstalled(dependency),
-					);
+					let declared: string[];
+					try {
+						declared = await readDeclaredDependencies(entry.installPath);
+					} catch (error) {
+						// One unreadable manifest fails its own check, not the whole doctor run.
+						checks.push({
+							name: `marketplace:${pluginId}:dependencies`,
+							status: "error",
+							message: `Cannot read package.json: ${error instanceof Error ? error.message : String(error)}`,
+						});
+						continue;
+					}
+					const missing = declared.filter(dependency => !isInstalled(dependency));
 					if (missing.length === 0) continue;
 					let fixed = false;
 					if (options.fix) {

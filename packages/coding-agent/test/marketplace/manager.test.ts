@@ -343,6 +343,19 @@ describe("MarketplaceManager", () => {
 		expect(importCachedDependency(installed.installPath)).toEqual({ exitCode: 0, value: "42" });
 	});
 
+	it("doctor reports a cached plugin whose package.json cannot be read instead of failing", async () => {
+		writePluginWithLocalDependency(path.join(root, "marketplace"));
+		await manager.addMarketplace(path.join(root, "marketplace"));
+		const installed = await manager.installPlugin("widget", "deps-market");
+		fs.writeFileSync(path.join(installed.installPath, "package.json"), "{ not json");
+
+		const checks = await pluginManagerAt(root).doctor();
+		expect(checks.find(check => check.name === "marketplace:widget@deps-market:dependencies")).toMatchObject({
+			status: "error",
+			message: expect.stringMatching(/^Cannot read package\.json:/),
+		});
+	});
+
 	it("doctor checks a project-scope marketplace plugin's declared dependencies too", async () => {
 		const marketplace = path.join(root, "marketplace");
 		writePluginWithLocalDependency(marketplace);
