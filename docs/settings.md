@@ -1108,6 +1108,7 @@ Model/backend ordering for image generation, web search, speech, dictation, and 
 providers:
    fetch: auto
    webSearchTimeoutSeconds: 60
+   openaiExternalWebAccess: true # false: OpenAI API web search reads only its cached index
    tinyModelDevice: default
    tinyModelDtype: default
    openaiWebsockets: auto

@@ -1102,6 +1102,24 @@ export const cfgProvidersWebSearchTimeoutSeconds = register({
 	},
 });
 
+/**
+ * Whether OpenAI API web search may fetch live pages. Off sends
+ * `external_web_access: false`, so search reads only OpenAI's cached index;
+ * healthcare configurations then search only their clinical index.
+ */
+export const cfgProvidersOpenaiExternalWebAccess = register({
+	id: "providers.openaiExternalWebAccess",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "OpenAI Live Web Search",
+		description:
+			"Let OpenAI API web search fetch live pages. Off, it searches only OpenAI's cached index; healthcare models search only their clinical index.",
+	},
+});
+
 export const cfgProvidersFireworksTier = register({
 	id: "providers.fireworksTier",
 	type: "enum",
