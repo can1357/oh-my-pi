@@ -6,8 +6,9 @@ import {
 	type RawHttpRequestDump,
 	stripRawHttpRequestDiagnostics,
 } from "../utils/http-inspector";
-import { classify, classifyMessage, status } from "./flags";
+import { addFlag, classify, classifyMessage, Flag, status } from "./flags";
 import { formatMessage } from "./format";
+import { isUsageLimitOutcome } from "./rate-limit";
 
 /** Context a provider catch block hands to {@link finalize}. */
 export interface FinalizeOptions {
@@ -69,7 +70,10 @@ export async function finalize(error: unknown, opts: FinalizeOptions = {}): Prom
 	}
 	// Judge only the provider-facing text: local request-dump lines name no cause.
 	const providerText = stripRawHttpRequestDiagnostics(message);
+	let blankUsageLimit = false;
 	if (!providerText.trim()) {
+		// A blank 429/402 body is opaque, a usage limit on status alone; the description replacing it is not.
+		blankUsageLimit = isUsageLimitOutcome(currentStatus, providerText);
 		message = `${describeBlankError(error, opts.provider, currentStatus)}${message.slice(providerText.length)}`;
 	}
 
@@ -89,7 +93,7 @@ export async function finalize(error: unknown, opts: FinalizeOptions = {}): Prom
 	});
 
 	return {
-		id,
+		id: blankUsageLimit ? addFlag(id, Flag.UsageLimit) : id,
 		status: currentStatus,
 		stopReason: aborted ? "aborted" : "error",
 		message,
