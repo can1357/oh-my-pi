@@ -340,6 +340,8 @@ export async function prepareNativeCorePackage(pkgDir: string, write: boolean): 
 		"native/vcs.js",
 		"native/vcs.d.ts",
 		"native/embedded-addon.js",
+		"native/v8-eval.js",
+		"native/v8-eval.d.ts",
 		"README.md",
 		"THIRD-PARTY-NOTICES.txt",
 		...legalFiles,

@@ -841,6 +841,76 @@ export async function splitMixedUrlPathList(
 	return parts;
 }
 
+/**
+ * Synchronous counterpart to {@link splitDelimitedPathEntry} and
+ * {@link splitMixedUrlPathList} for upfront approval tier and cache-target
+ * calculation. Evaluates every candidate part whenever a delimited string
+ * does not name an existing literal file, so multi-path reads cannot hide
+ * `exec`-tier URIs (e.g. `ssh://`) or restricted folders behind a benign prefix.
+ */
+export function splitDelimitedPathEntrySync(
+	entry: string,
+	cwd: string,
+	isUrl?: (part: string) => boolean,
+): string[] | null {
+	const normalizedEntry = normalizePathLikeInput(entry);
+	if (nextPathSeparator(normalizedEntry, "mixed") < 0) return null;
+	const isRoutedUrl = (s: string): boolean => isInternalUrlPath(s) || Boolean(isUrl?.(s));
+	const existsSyncSafe = (candidate: string): boolean => {
+		try {
+			fs.statSync(resolveToCwd(candidate, cwd));
+			return true;
+		} catch {
+			return false;
+		}
+	};
+	const stripQuerySuffix = (part: string): string => {
+		const qIdx = part.indexOf("?");
+		return qIdx > 0 ? part.slice(0, qIdx) : part;
+	};
+	const splitNonEmpty = (mode: DelimitedPathSplitMode): string[] =>
+		splitTopLevelDelimitedPath(normalizedEntry, mode)
+			.map(normalizePathLikeInput)
+			.filter(part => part.length > 0);
+	const partResolvesSync = (part: string): boolean => {
+		if (isRoutedUrl(part)) return true;
+		const peeled = splitPathAndSel(stripQuerySuffix(part)).path;
+		return existsSyncSafe(parseSearchPath(peeled).basePath);
+	};
+	const routedEntry = isRoutedUrl(normalizedEntry);
+	const peeledEntry = splitPathAndSel(normalizedEntry).path;
+	if (!routedEntry) {
+		if (existsSyncSafe(normalizedEntry)) return null;
+		if (peeledEntry !== normalizedEntry && existsSyncSafe(peeledEntry)) return null;
+	}
+	if (normalizedEntry.includes(";")) {
+		const parts = splitNonEmpty("semicolon");
+		if (parts.length >= 2) {
+			const everyUrlOrExisting = parts.every(part => {
+				if (isRoutedUrl(part)) return true;
+				const partPath = splitPathAndSel(stripQuerySuffix(part)).path;
+				return !hasGlobPathChars(partPath) && existsSyncSafe(partPath);
+			});
+			return everyUrlOrExisting ? parts : null;
+		}
+	}
+	if (routedEntry) return null;
+	const queryBase = splitPathAndSel(stripQuerySuffix(normalizedEntry)).path;
+	if (queryBase !== normalizedEntry && existsSyncSafe(queryBase)) return null;
+	if (!hasGlobPathChars(peeledEntry) && existsSyncSafe(parseSearchPath(peeledEntry).basePath)) return null;
+	for (const [mode, requirement] of [
+		["comma", "some"],
+		["whitespace", "all"],
+		["mixed", "all"],
+	] as const) {
+		const parts = splitNonEmpty(mode);
+		if (parts.length < 2) continue;
+		const valid = requirement === "all" ? parts.every(partResolvesSync) : parts.some(partResolvesSync);
+		if (valid) return parts;
+	}
+	return null;
+}
+
 /** Expand delimited entries in-place while preserving unsplit entries. */
 export async function expandDelimitedPathEntries(
 	entries: readonly string[],

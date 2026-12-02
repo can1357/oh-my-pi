@@ -1,5 +1,4 @@
 import { isRecord } from "@oh-my-pi/pi-utils";
-import { MAIN_AGENT_ID } from "../registry/agent-registry";
 import { createEvalCustomTools, describeEvalTools } from "../task/eval-tools";
 import {
 	invalidModelSelectorReason,
@@ -57,8 +56,7 @@ function optionalTools(args: Record<string, unknown>): string[] | undefined {
 }
 
 function getPool(options: EvalWorkpoolBridgeOptions, name: string) {
-	const ownerId = options.session.getAgentId?.() ?? MAIN_AGENT_ID;
-	const pool = WorkPoolRegistry.global().get(ownerId, name);
+	const pool = WorkPoolRegistry.global().getForSession(options.session, name);
 	if (!pool) throw new ToolError(`unknown workpool "${name}"`);
 	return pool;
 }
@@ -95,13 +93,12 @@ export async function runEvalWorkpool(args: unknown, options: EvalWorkpoolBridge
 		const customTools = tools?.length
 			? createEvalCustomTools(options.session, await describeEvalTools(options.session, tools, options.signal))
 			: [];
-		const ownerId = options.session.getAgentId?.() ?? MAIN_AGENT_ID;
 		const registry = WorkPoolRegistry.global();
 		let name = requestedName ?? `${policy.agentName}-pool`;
 		if (!requestedName) {
 			const base = name;
 			let suffix = 2;
-			while (registry.get(ownerId, name) || options.session.asyncJobManager?.getJob(name)) {
+			while (registry.getForSession(options.session, name) || options.session.asyncJobManager?.getJob(name)) {
 				name = `${base}-${suffix++}`;
 			}
 		}

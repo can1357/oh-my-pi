@@ -1180,6 +1180,12 @@ export interface AgentToolContext {
 	 * calls dispatched outside the loop); absent when the host has no sink.
 	 */
 	addAdditionalContext?(context: string): void;
+	/** Restrict read tools to a single path (disable multi-path/glob expansion). */
+	singlePathOnly?: boolean;
+	/** Disable delimited multi-path splitting when recursing into individual read parts. */
+	noDelimitedSplit?: boolean;
+	/** Cap raw bytes returned by programmatic read calls. */
+	maxRawBytes?: number;
 	/** Present only while the matching outer tool owns its finalized stream session. */
 	[SPECULATIVE_STREAM_SESSION]?: ToolSpeculationStreamSession;
 }
@@ -1351,6 +1357,12 @@ export interface AgentTool<
 	 */
 	approvalRestrictionPaths?: (args: unknown) => readonly string[] | undefined;
 
+	/**
+	 * Whether this invocation can touch host filesystem paths (including `session.cwd`).
+	 * When `false`, restricted-folder checks skip the implicit `cwd` fallback while still
+	 * running on any inner tool calls this tool delegates to.
+	 */
+	approvalTouchesFilesystem?: (args: unknown) => boolean;
 	/** The main execution callback for this tool. */
 	execute: AgentToolExecFn<TParameters, TDetails, TTheme>;
 

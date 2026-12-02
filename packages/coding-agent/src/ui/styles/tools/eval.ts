@@ -74,7 +74,9 @@ function plural(count: unknown, one: string, many: string): string {
 function statusEventLine(theme: Theme, event: EvalStatusEvent): string {
 	const { op, ...data } = event;
 	const icon = theme.fg("muted", theme.symbols.symbol(OP_ICONS[op] ?? "icon.file"));
-	if (data.error) return `${icon} ${theme.fg("warning", op)}: ${theme.fg("dim", String(data.error))}`;
+	if (data.error) {
+		return `${icon} ${theme.fg("warning", sanitizeText(op))}: ${theme.fg("dim", sanitizeText(String(data.error)))}`;
+	}
 	const parts: string[] = [];
 	switch (op) {
 		case "mcp_progress": {
@@ -86,11 +88,11 @@ function statusEventLine(theme: Theme, event: EvalStatusEvent): string {
 		}
 		case "read":
 			parts.push(`${data.chars ?? data.bytes ?? 0} chars`);
-			if (data.path) parts.push(`from ${shortenPath(String(data.path))}`);
+			if (data.path) parts.push(`from ${sanitizeText(shortenPath(String(data.path)))}`);
 			break;
 		case "write":
 			parts.push(`${data.chars ?? data.bytes ?? 0} chars`);
-			if (data.path) parts.push(`to ${shortenPath(String(data.path))}`);
+			if (data.path) parts.push(`to ${sanitizeText(shortenPath(String(data.path)))}`);
 			break;
 		case "cat":
 			parts.push(`${data.files} ${plural(data.files, "file", "files")}`, `${data.chars} chars`);
@@ -152,18 +154,18 @@ function statusEventLine(theme: Theme, event: EvalStatusEvent): string {
 			if (data.path) parts.push(shortenPath(String(data.path)));
 			break;
 		case "log":
-			parts.push(String(data.message ?? ""));
+			parts.push(sanitizeText(String(data.message ?? "")));
 			break;
 		case "phase":
-			parts.push(String(data.title ?? ""));
+			parts.push(sanitizeText(String(data.title ?? "")));
 			break;
 		default:
-			if (data.detail !== undefined) parts.push(truncate(replaceTabs(String(data.detail)), 80));
+			if (data.detail !== undefined) parts.push(truncate(replaceTabs(sanitizeText(String(data.detail))), 80));
 			if (data.count !== undefined) parts.push(String(data.count));
-			if (data.path) parts.push(shortenPath(String(data.path)));
+			if (data.path) parts.push(sanitizeText(shortenPath(String(data.path))));
 	}
 	const desc = parts.length > 0 ? parts.join(" · ") : "";
-	return `${icon} ${theme.fg("muted", op)}${desc ? ` ${theme.fg("dim", desc)}` : ""}`;
+	return `${icon} ${theme.fg("muted", sanitizeText(op))}${desc ? ` ${theme.fg("dim", desc)}` : ""}`;
 }
 
 /** A status event's line plus, expanded, its listed items or preview. */

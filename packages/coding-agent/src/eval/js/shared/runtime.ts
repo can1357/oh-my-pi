@@ -45,7 +45,7 @@ export interface RuntimeHooks {
  * the payload with a note so echoing the result cannot flood the transcript
  * with base64.
  */
-function surfaceBridgedToolImages(value: unknown, hooks: RuntimeHooks): unknown {
+export function surfaceBridgedToolImages(value: unknown, onDisplay?: (output: EvalDisplayOutput) => void): unknown {
 	if (!isRecord(value)) return value;
 	const { images, ...rest } = value;
 	if (!Array.isArray(images) || images.length === 0) return value;
@@ -54,7 +54,7 @@ function surfaceBridgedToolImages(value: unknown, hooks: RuntimeHooks): unknown 
 		if (!isRecord(image)) continue;
 		const { data, mimeType } = image;
 		if (typeof data !== "string" || typeof mimeType !== "string") continue;
-		hooks.onDisplay({ type: "image", data, mimeType, ...evalImageMetadata(image) });
+		onDisplay?.({ type: "image", data, mimeType, ...evalImageMetadata(image) });
 		displayed++;
 	}
 	if (displayed === 0) return value;
@@ -98,6 +98,7 @@ const DECIMAL_CSV_RE = /^\d{1,3}(?:,\d{1,3})*$/;
 
 const PRELUDE_GLOBAL_KEYS = [
 	"__omp_js_prelude_loaded__",
+	"__omp_orchestration_loaded__",
 	"__omp_tools__",
 	"console",
 	"print",
@@ -495,13 +496,13 @@ export class JsRuntime {
 			__omp_call_tool__: async (name: string, args: unknown) => {
 				const hooks = this.#activeHooks("tool");
 				if (!hooks) return undefined;
-				return surfaceBridgedToolImages(await hooks.callTool(name, args), hooks);
+				return surfaceBridgedToolImages(await hooks.callTool(name, args), hooks.onDisplay);
 			},
 			__omp_prelude__: async (name: string, parameters: unknown) => {
 				const hooks = this.#activeHooks("prelude");
 				if (!hooks) return undefined;
 				const payload = { name, parameters };
-				return surfaceBridgedToolImages(await hooks.callTool("__prelude__", payload), hooks);
+				return surfaceBridgedToolImages(await hooks.callTool("__prelude__", payload), hooks.onDisplay);
 			},
 			__omp_import__: async (source: string, options?: ImportCallOptions) => {
 				const filename = this.#activeFilename();
@@ -892,4 +893,87 @@ function unquoteCell(cell: string): string {
 	const quote = cell[0];
 	if (cell.length < 2 || (quote !== "'" && quote !== '"' && quote !== "`") || cell.at(-1) !== quote) return cell;
 	return cell.slice(1, -1).replaceAll(`\\${quote}`, quote);
+}
+
+function sanitizeTableCell(cell: string): string {
+	return unquoteCell(cell).replaceAll("\r\n", " ").replaceAll("\n", " ").replaceAll("\r", " ");
+}
+
+const MAX_EVAL_TABLE_CHARS = 256 * 1024;
+const MAX_EVAL_TABLE_COL_WIDTH = 120;
+
+function truncateTableDisplayText(text: string, maxWidth: number): string {
+	if (Bun.stringWidth(text) <= maxWidth) return text;
+	let width = 0;
+	let end = 0;
+	for (const ch of text) {
+		const w = Bun.stringWidth(ch);
+		if (width + w + 1 > maxWidth) break;
+		width += w;
+		end += ch.length;
+	}
+	return `${text.slice(0, end)}…`;
+}
+
+/** Build both an aligned ASCII box table and structured EvalDisplayOutput view from raw headers/rows. */
+export function buildEvalTableView(
+	rawHeads: string[],
+	rawRows: string[][],
+): { text: string; output: EvalDisplayOutput } | undefined {
+	if (rawHeads.length === 0 || rawRows.length === 0) return undefined;
+	const heads = rawHeads.map(h =>
+		truncateTableDisplayText(
+			h.replaceAll("\r\n", " ").replaceAll("\n", " ").replaceAll("\r", " "),
+			MAX_EVAL_TABLE_COL_WIDTH,
+		),
+	);
+	const rows: string[][] = [];
+	const widths = heads.map(h => Bun.stringWidth(h));
+	const colNumeric = heads.map(() => ({ sawValue: false, numeric: true }));
+	for (const rawRow of rawRows) {
+		if (rawRow.length !== heads.length) return undefined;
+		const row: string[] = [];
+		for (let i = 0; i < heads.length; i++) {
+			const rawCell = rawRow[i];
+			const cell = truncateTableDisplayText(sanitizeTableCell(rawCell), MAX_EVAL_TABLE_COL_WIDTH);
+			row.push(cell);
+			const w = Bun.stringWidth(cell);
+			if (w > widths[i]) widths[i] = w;
+			if (rawCell !== "") {
+				colNumeric[i].sawValue = true;
+				if (colNumeric[i].numeric && !NUMERIC_CELL_RE.test(rawCell)) {
+					colNumeric[i].numeric = false;
+				}
+			}
+		}
+		rows.push(row);
+	}
+	const padCell = (cell: string, width: number) => `${cell}${" ".repeat(Math.max(0, width - Bun.stringWidth(cell)))}`;
+	const border = (l: string, m: string, r: string) => `${l}${widths.map(w => "─".repeat(w + 2)).join(m)}${r}`;
+	const renderRow = (cells: string[]) => `│ ${cells.map((c, i) => padCell(c, widths[i])).join(" │ ")} │`;
+	const lines: string[] = [border("┌", "┬", "┐"), renderRow(heads), border("├", "┼", "┤")];
+	let totalChars = lines.reduce((sum, line) => sum + line.length + 1, 0);
+	const footer = border("└", "┴", "┘");
+	const budgetForRows = Math.max(0, MAX_EVAL_TABLE_CHARS - footer.length - 64);
+	let renderedCount = 0;
+	for (const row of rows) {
+		const rendered = renderRow(row);
+		if (totalChars + rendered.length + 1 > budgetForRows) {
+			lines.push(`… (${rows.length - renderedCount} more rows omitted)`);
+			break;
+		}
+		lines.push(rendered);
+		totalChars += rendered.length + 1;
+		renderedCount++;
+	}
+	lines.push(footer);
+	const text = `${lines.join("\n")}\n`;
+	const columns: EvalTableColumn[] = heads.map((head, i) => ({
+		head: head === "(index)" || head === "(iteration index)" ? "" : head,
+		...(colNumeric[i].sawValue && colNumeric[i].numeric ? { numeric: true } : {}),
+	}));
+	return {
+		text,
+		output: { type: "view", text, view: { kind: "table", columns, rows: rows.slice(0, renderedCount) } },
+	};
 }

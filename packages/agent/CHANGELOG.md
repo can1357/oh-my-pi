@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `AgentTool.approvalTouchesFilesystem` so sandboxed tools that cannot directly access host paths skip the implicit `cwd` restricted-folder fallback while inner delegated tool calls remain gated ([#20942](https://github.com/can1357/oh-my-pi/pull/20942) by [@asuffield](https://github.com/asuffield)).
+
 ## [19.4.1] - 2026-12-01
 
 ### Fixed

@@ -1,14 +1,9 @@
 import type { Agent } from "@oh-my-pi/pi-agent-core";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
-import { disposeVmContextsByOwner } from "../eval/js/context-manager";
-import { namespaceSessionId as namespaceJsSessionId } from "../eval/js";
+import { disposeEvalKernelsByOwner } from "../eval";
 import { namespaceSessionId as namespacePythonSessionId } from "../eval/py";
-import {
-	disposeKernelSessionsByOwner,
-	executePython as executePythonCommand,
-	type PythonResult,
-} from "../eval/py/executor";
+import { executePython as executePythonCommand, type PythonResult } from "../eval/py/executor";
 import { defaultEvalSessionId } from "../eval/session-id";
 import type { ExtensionRunner } from "../extensibility/extensions";
 import type { ToolSession } from "../tools";
@@ -201,17 +196,13 @@ export class EvalRunner {
 			const idle = await this.waitForIdleUnlessDisposing();
 			this.#staleKernelReleaseQueued = false;
 			if (!idle) return;
-			// Selection runs synchronously inside both calls, before any eval work can start.
-			const sessionId = this.getSessionId();
-			const results = await Promise.allSettled([
-				disposeKernelSessionsByOwner(this.#kernelOwnerId, {
-					keepSessionId: namespacePythonSessionId(sessionId),
-				}),
-				disposeVmContextsByOwner(this.#kernelOwnerId, { keepSessionId: namespaceJsSessionId(sessionId) }),
-			]);
-			for (const result of results) {
-				if (result.status === "rejected") {
-					logger.warn("Failed to release stale eval kernels", { error: String(result.reason) });
+			// Selection runs synchronously inside all three backend disposers, before any eval work can start.
+			try {
+				await disposeEvalKernelsByOwner(this.#kernelOwnerId, { keepSessionId: this.getSessionId() });
+			} catch (error) {
+				const reasons = error instanceof AggregateError ? error.errors : [error];
+				for (const reason of reasons) {
+					logger.warn("Failed to release stale eval kernels", { error: String(reason) });
 				}
 			}
 		})();
@@ -228,13 +219,7 @@ export class EvalRunner {
 		if (!settled) {
 			logger.warn("Detaching retained eval-kernel ownership during dispose while eval execution is still active");
 		}
-		const results = await Promise.allSettled([
-			disposeKernelSessionsByOwner(this.#kernelOwnerId),
-			disposeVmContextsByOwner(this.#kernelOwnerId),
-		]);
-		const errors: unknown[] = [];
-		for (const result of results) if (result.status === "rejected") errors.push(result.reason);
-		if (errors.length > 0) throw new AggregateError(errors, "Failed to dispose one or more eval kernels");
+		await disposeEvalKernelsByOwner(this.#kernelOwnerId);
 	}
 
 	/** Resolves true once no eval work is active, or false as soon as disposal begins. */

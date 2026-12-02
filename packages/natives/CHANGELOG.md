@@ -5,6 +5,7 @@
 ### Added
 
 - `ShellDeadline`, a shell run deadline the host can pause and resume, passed to `Shell.run` as `deadline`; paused time does not count against the run.
+- Added the `omp-v8-eval` companion binary and `resolveV8EvalBinary()` export for running sandboxed V8 eval isolates ([#20942](https://github.com/can1357/oh-my-pi/pull/20942) by [@asuffield](https://github.com/asuffield)).
 
 ### Changed
 

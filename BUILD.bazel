@@ -27,9 +27,9 @@ _ADDONS = {
 [
     native_addon(
         name = "natives-" + target,
-        lib = "//crates/natives:pi_natives",
         out = out,
         platform = platform,
+        src = "//crates/natives:pi_natives",
     )
     for target, (platform, out) in _ADDONS.items()
 ]
@@ -56,4 +56,28 @@ filegroup(
         ":natives-darwin-arm64",
         ":natives-darwin-x64",
     ],
+)
+
+_V8_EVAL_BINARIES = {
+    "linux-x64": ("//bazel/platforms:linux-x64", "omp_v8_eval.linux-x64"),
+    "linux-arm64": ("//bazel/platforms:linux-arm64", "omp_v8_eval.linux-arm64"),
+    "darwin-x64": ("//bazel/platforms:darwin-x64", "omp_v8_eval.darwin-x64"),
+    "darwin-arm64": ("//bazel/platforms:darwin-arm64", "omp_v8_eval.darwin-arm64"),
+    "win32-x64": ("//bazel/platforms:win32-x64", "omp_v8_eval.win32-x64.exe"),
+    "win32-arm64": ("//bazel/platforms:win32-arm64", "omp_v8_eval.win32-arm64.exe"),
+}
+
+[
+    native_addon(
+        name = "v8-eval-" + target,
+        out = out,
+        platform = platform,
+        src = "//crates/v8-eval:omp_v8_eval",
+    )
+    for target, (platform, out) in _V8_EVAL_BINARIES.items()
+]
+
+filegroup(
+    name = "v8-eval-all",
+    srcs = [":v8-eval-" + target for target in _V8_EVAL_BINARIES],
 )

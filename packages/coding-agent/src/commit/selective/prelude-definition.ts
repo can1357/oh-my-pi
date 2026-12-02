@@ -1,3 +1,5 @@
+import * as fs from "node:fs";
+import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { sessionShellEnv } from "../../exec/bash-executor";
 import { ToolError } from "../../tools/tool-errors";
@@ -6,6 +8,8 @@ import commitDocumentation from "../../prompts/tools/commit.md" with { type: "te
 import commitGuidance from "../../prompts/tools/commit-guidance.md" with { type: "text" };
 import { AgentRegistry, MAIN_AGENT_ID } from "../../registry/agent-registry";
 import type { ToolSession } from "../../tools";
+import { approvalDirectoryKey } from "../../tools/approval-cache";
+import { approvalTreeSearchKey } from "../../tools/approval-targets";
 import { resolveOutputMaxColumns } from "../../tools/output-meta";
 import { resolveToCwd } from "../../tools/path-utils";
 import { owningSessionId } from "../../tools/session-id";
@@ -184,6 +188,24 @@ export function createCommitPrelude(session: ToolSession): HostEvalPreludeDefini
 		}
 	};
 
+	const resolveEnclosingRepoRoot = (startDir: string): string => {
+		let current = path.resolve(startDir);
+		while (true) {
+			if (fs.existsSync(path.join(current, ".git"))) return current;
+			const parent = path.dirname(current);
+			if (parent === current) return path.resolve(startDir);
+			current = parent;
+		}
+	};
+	const resolveCommitTargetRoot = (parameters: unknown): string => {
+		const parsed = paramsSchema(parameters);
+		if (parsed instanceof type.errors) return resolveEnclosingRepoRoot(session.cwd);
+		if (parsed.action === "draft") {
+			const base = parsed.repo === undefined ? session.cwd : resolveToCwd(parsed.repo, session.cwd);
+			return resolveEnclosingRepoRoot(base);
+		}
+		return resolveEnclosingRepoRoot(drafts.get(parsed.draft)?.draft.root ?? session.cwd);
+	};
 	return {
 		name: "commit",
 		documentation: commitDocumentation,
@@ -196,6 +218,9 @@ export function createCommitPrelude(session: ToolSession): HostEvalPreludeDefini
 			const parsed = paramsSchema(parameters);
 			return parsed instanceof type.errors || parsed.action === "commit" ? "exec" : "read";
 		},
+		approvalCacheTargets: parameters => [
+			approvalTreeSearchKey(approvalDirectoryKey(resolveCommitTargetRoot(parameters))),
+		],
 		invoke: async (parameters, invocation) => {
 			const parsed = paramsSchema(parameters);
 			if (parsed instanceof type.errors) throw new ToolError(`commit received invalid arguments: ${parsed.summary}`);

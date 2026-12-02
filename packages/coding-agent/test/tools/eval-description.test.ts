@@ -214,7 +214,7 @@ describe("eval tool dynamic schema", () => {
 	// resolveEvalBackends lets PI_* env flags override settings; neutralize them so the schema follows settings.
 	let savedEnv: Array<[string, string | undefined]>;
 	beforeEach(() => {
-		savedEnv = ["PI_PY", "PI_JS"].map(flag => [flag, Bun.env[flag]]);
+		savedEnv = ["PI_PY", "PI_JS", "PI_V8"].map(flag => [flag, Bun.env[flag]]);
 		for (const [flag] of savedEnv) delete Bun.env[flag];
 	});
 	afterEach(() => {

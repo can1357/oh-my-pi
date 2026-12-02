@@ -399,10 +399,10 @@ describe("system prompt tool inventory", () => {
 	});
 
 	it("omits eval guidance from tools and prompt when every eval backend is disabled", async () => {
-		const tools = await createTools(toolSession(Settings.isolated({ "eval.py": false, "eval.js": false })), [
-			"bash",
-			"eval",
-		]);
+		const tools = await createTools(
+			toolSession(Settings.isolated({ "eval.py": false, "eval.js": false, "eval.v8": false })),
+			["bash", "eval"],
+		);
 		const toolNames = tools.map(tool => tool.name);
 		expect(toolNames).toEqual(["bash"]);
 		expect(tools[0].description).not.toContain("`eval`");

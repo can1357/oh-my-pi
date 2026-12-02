@@ -1,4 +1,5 @@
-import { prompt } from "@oh-my-pi/pi-utils";
+import * as fs from "node:fs";
+import { isRecord, prompt } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../../config/settings";
 import type { HostEvalPreludeDefinition } from "../../eval/preludes";
 import relayGuidance from "../../prompts/system/browser-relay.md" with { type: "text" };
@@ -7,6 +8,8 @@ import x11Guidance from "../../prompts/system/browser-x11.md" with { type: "text
 import browserCoreDescription from "../../prompts/tools/browser-core.md" with { type: "text" };
 import browserDescription from "../../prompts/tools/browser.md" with { type: "text" };
 import type { ToolSession } from "../../sdk";
+import { withStringApp } from "../browser";
+import { resolveToCwd } from "../path-utils";
 import { redactUrlForLog } from "../../utils/redact-url";
 import { isActEnabled } from "../act/decide";
 import { withPreludeArguments } from "../prelude-arguments";
@@ -25,6 +28,12 @@ export interface BrowserDocumentationOptions {
 	/** `tab.act`/`tab.expect` are on ({@link isActEnabled}); default off. */
 	act?: boolean;
 }
+
+const BROWSER_APP_KEYWORDS = new Set(["relay", "tern", "webkit", "chromium", "own", "auto"]);
+const BROWSER_PATH_OBJECT_KEYS = ["path", "file", "files", "baseline", "output", "outputPath", "dir", "directory"];
+const BROWSER_URI_SCHEME_RE = /^[a-z][a-z0-9+.-]*:\/\//i;
+const BROWSER_FILE_URI_RE = /^file:\/\//i;
+const BROWSER_PATH_METHOD_RE = /file|state|shot|diff|trace|record|har|pdf|download|upload|save|load/i;
 
 /**
  * The browser eval documentation. Its Linux X11 notes follow the browser's host: they reach agents on Linux, and
@@ -91,6 +100,53 @@ export function createBrowserPreludeDefinition(
 		python: browserPython,
 		exports: ["browser"],
 		approval: "exec",
+		approvalRestrictionPaths: parameters => {
+			const normalized = withStringApp(parameters);
+			if (!isRecord(normalized)) return undefined;
+			const paths: string[] = [];
+			const addCandidate = (value: unknown, requireExists = false): void => {
+				if (Array.isArray(value)) {
+					for (const item of value) addCandidate(item, requireExists);
+					return;
+				}
+				if (typeof value !== "string") return;
+				const trimmed = value.trim();
+				if (!trimmed || (BROWSER_URI_SCHEME_RE.test(trimmed) && !BROWSER_FILE_URI_RE.test(trimmed))) return;
+				try {
+					const resolved = resolveToCwd(trimmed, session.cwd);
+					if (!requireExists || fs.existsSync(resolved)) paths.push(resolved);
+				} catch {
+					// Ignore non-path strings / internal URLs.
+				}
+			};
+			addCandidate(normalized.init_scripts ?? normalized.initScripts, true);
+			addCandidate(normalized.downloads);
+			addCandidate(normalized.url);
+			if (typeof normalized.app === "string" && !BROWSER_APP_KEYWORDS.has(normalized.app.trim())) {
+				addCandidate(normalized.app);
+			}
+			if (Array.isArray(normalized.chain)) {
+				for (const step of normalized.chain) {
+					if (!isRecord(step) || !Array.isArray(step.args)) continue;
+					const method = typeof step.method === "string" ? step.method : "";
+					for (const arg of step.args) {
+						if (
+							typeof arg === "string" &&
+							(BROWSER_PATH_METHOD_RE.test(method) || BROWSER_FILE_URI_RE.test(arg.trim()))
+						) {
+							addCandidate(arg);
+						} else if (Array.isArray(arg)) {
+							addCandidate(arg);
+						} else if (isRecord(arg)) {
+							for (const key of BROWSER_PATH_OBJECT_KEYS) {
+								addCandidate(arg[key]);
+							}
+						}
+					}
+				}
+			}
+			return paths.length > 0 ? paths : undefined;
+		},
 		enabled: () => cfgBrowserEnabled.get(session.settings),
 		invoke: host.invoke,
 		status: host.status,

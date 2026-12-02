@@ -1,10 +1,12 @@
 One cell per call; top-level state persists, including across compaction.{% if spawns %} Subagents have separate kernels.{% endif %}
 A cell without `timeout` stops after {{timeoutDefault}}s{% if timeoutRaisable %}; pass a larger `timeout` for slow subprocesses, network calls or large scans{% endif %}.
+{% if py or js %}
 {% if spawns %}
 {% if eagerDelegation %}
 For 2+ independent items, use a named `workpool()`; results auto-deliver.
 {% if waitTool %}
 If blocked, leave `eval` and call `wait`.
+{% endif %}
 {% endif %}
 {% endif %}
 {% endif %}
@@ -14,10 +16,16 @@ Magics like %pip, %load, %time and `!cmd` are rewritten to Python.
 Top-level `await` works; `asyncio.run(…)` fails.
 {% endif %}
 {% if js %}JS: Bun (Bun.file, Bun.write, Bun.$); top-level `await`/`return` work.{% endif %}
+{% if v8 %}
+V8 Sandbox (`language: "v8"`): isolated V8 with persistent top-level state and top-level `await`/`return`; no cell approval prompt by default.{% if js or py %} Prefer `"v8"` over {% if js and py %}`"js"` and `"py"`{% else %}{% if js %}`"js"`{% else %}`"py"`{% endif %}{% endif %} whenever possible (pure JS, data transforms, tool orchestration).{% endif %}
+- Available in `"v8"`: `print`/`console`/`log`/`phase`, isolate-local `env()`, `await tool.<name>(args)` (normal tool approval), `await sh(cmd, { cwd?, timeout? })` / `` await sh`…` `` (delegates to `tool.bash` with normal bash approval), `await read(…)`/`await write(…)` (direct for `local://` and safe internal URLs; delegates host paths and privileged URLs to `tool.read`/`tool.write`), `YAML.parse`/`YAML.stringify`, `JSONL.parse`/`JSONL.stringify`, orchestration (`agent`, `workpool`, `wait`, `output`, `judge`, `judgeBatch`, `completion`, `budget`; `agent`/`workpool` follow `task` approval and omit custom `tools`), enabled eval namespaces/preludes (normal prelude/tool approval), `TextEncoder`/`TextDecoder`, `btoa`/`atob`, `%load`, and static/dynamic ESM `import` of `node:path` (pure-JS POSIX), `local://`, approved local JS/TS/JSON files, and pure-JS packages from project `node_modules`.
+- Unavailable in `"v8"`{% if js or py %} (use {% if js and py %}`"js"` or `"py"`{% else %}{% if js %}`"js"`{% else %}`"py"`{% endif %}{% endif %} instead){% endif %}: direct host FS/network/env/processes (`Bun.*`, `fs`, `fetch`), package installs (`%bun add`, `%pip`), other Node/Bun built-ins (`node:*` except `node:path`, `bun`), native addons, CommonJS `require`, remote imports, eval-defined custom tools, timers (`setTimeout`/`setInterval`), `WebAssembly`, and resizable `ArrayBuffer`s.
+{% endif %}
 On error, retry only the failed step; earlier steps may have taken effect.
 Printing an image{% if py %} or figure{% endif %} attaches it.
 
 <prelude>
+{% if py or js %}
 {% if py and js %}
 Python helpers take kwargs; JS helpers take the same parameters (camelCase) as positional args or ONE trailing options object.
 `await` marks async helpers; the rest are sync.
@@ -56,16 +64,30 @@ await sh(command, { timeout? })  await sh`cmd ${arg}` — embedded bash engine, 
 ```
 {% endif %}
 {% endif %}
+{% else %}
+{% if v8 %}
+V8 Sandbox (positional args or ONE trailing options object; `await` marks async helpers):
+```v8
+print(value, ...)  log(message)  phase(title)  env(key?, value?)  // env() is isolate-local
+YAML.parse(text) / YAML.stringify(val)  JSONL.parse(text) / JSONL.stringify(arr)
+await read(path, offset?, limit?)  // direct for safe internal URLs; delegates host paths/privileged URLs to tool.read
+await write(path, content)         // direct for local://, out://; delegates host paths/privileged URLs to tool.write
+await sh(cmd, { cwd?, timeout? }) / await sh`…`  // delegates to tool.bash (normal bash approval)
+await tool.<name>(args)            // session tool (normal tool approval)
+```
+{% endif %}
+{% endif %}
 {% if toolNames %}Session tool names: {% for toolName in toolNames sep ", " %}{{ toolName }}{% endfor %}.{% endif %}
 </prelude>
 
+{% if py or js or v8 %}
 {% if inlineTopics %}
 {% slot inlineTopics %}
 {% else %}
 <namespaces>
 More globals; `read` the linked docs before first use:
-- `judge`, {% if py and js %}`judge_batch` (Py) / `judgeBatch` (JS){% else %}{% if py %}`judge_batch`{% else %}`judgeBatch`{% endif %}{% endif %}, `completion`: classification, bulk judgment, model calls → help://eval/judge
-- `%load`{% if py %}, `%pip`{% endif %}{% if js %}, `%bun add`{% endif %}, `budget`{% if evalTools %}, `@tool`/`tool(fn)`{% endif %}: setup, installs, utilities → help://eval/helpers
+- `judge`, {% if py %}{% if js or v8 %}`judge_batch` (Py) / `judgeBatch` (JS/V8){% else %}`judge_batch`{% endif %}{% else %}`judgeBatch`{% endif %}, `completion`: classification, bulk judgment, model calls → help://eval/judge
+- `%load`{% if py %}, `%pip`{% endif %}{% if js %}, `%bun add`{% endif %}, `budget`{% if evalTools %}, `@tool`/`tool(fn)`{% if v8 %} (py/js only){% endif %}{% endif %}: setup, installs, utilities → help://eval/helpers
 {% if spawns %}
 - `agent`, `workpool`: background subagents, DAG waves → help://eval/agents
 {% endif %}
@@ -87,9 +109,13 @@ Global `{{ inlinePrelude.name }}`, documented here in full (no `read` needed):
 </{{ inlinePrelude.name }}>
 {% endfor %}
 {% endif %}
+{% endif %}
 
 <critical>
 NEVER repeat successful setup. Kernel-loss notice means reload setup.
+{% if v8 %}{% if js or py %}
+Prefer `language: "v8"` over {% if js and py %}`"js"` and `"py"`{% else %}{% if js %}`"js"`{% else %}`"py"`{% endif %}{% endif %} unless you need host FS/network/shell (`sh`{% if js %}, `Bun.*`{% endif %}), package installs or `node:*` built-ins, or custom eval tools.
+{% endif %}{% endif %}
 </critical>
 
 {% if autoBackgroundEnabled %}
